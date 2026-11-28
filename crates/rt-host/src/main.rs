@@ -74,6 +74,7 @@
 //! | `KHAEN_JITTER_FRAMES` | `192` | 首块预填抖动水位（媒体帧；0 = 不预填） |
 //! | `KHAEN_PLAN` | 未设置 | 方案文件路径（ABI v3）；未设置时按 `KHAEN_UNLOADED` 策略运行 |
 //! | `KHAEN_UNLOADED` | `silence` | 未加载方案时的策略：`silence`（fail-closed）或 `passthrough` |
+//! | `KHAEN_START_MUTED` | `1` | 启动后立即请求用户软件静音（1/true/on）；`0` 才允许启动即输出 |
 //! | `KHAEN_RUN_SECONDS` | `0` | 按块数换算的运行秒数；0 = 一直跑（Ctrl-C 结束）。设备缺失期间块不增长，进程保持运行 |
 //! | `KHAEN_STATS_EVERY_BLOCKS` | `4000` | 每 N 块打印一次统计并轮询设备监督器（0 = 不打印） |
 //! | `KHAEN_STATUS_FILE` | 未设置 | 状态 JSON 落盘路径（每统计周期与设备状态变化时原子替换；soak 无人值守时用来取证） |
@@ -196,6 +197,18 @@ mod app {
 
     fn env_optional(key: &str) -> Option<String> {
         std::env::var(key).ok().filter(|value| !value.is_empty())
+    }
+
+    /// 读取布尔环境变量（1/true/on，0/false/off）；未设置用 default，非法值 fail-closed。
+    fn env_bool(key: &str, default: bool) -> Result<bool, ConfigError> {
+        match env_optional(key).as_deref() {
+            None => Ok(default),
+            Some("1" | "true" | "on") => Ok(true),
+            Some("0" | "false" | "off") => Ok(false),
+            Some(other) => Err(ConfigError::new(format!(
+                "{key} must be 1/true/on or 0/false/off, got {other:?}"
+            ))),
+        }
     }
 
     /// 读 SDP 文件（启动期一次；限制 64 KiB，避免误指大文件）。
@@ -435,6 +448,8 @@ mod app {
         pub control: ControlConfig,
         /// AES67 输入配置来源（SDP 文件或手工 env；channels_status 如实上报）。
         pub input_source: Aes67InputSource,
+        /// 启动后是否立即请求应用软件静音（KHAEN_START_MUTED，默认 true）。
+        pub start_muted: bool,
     }
 
     /// 设备实际速率与方案速率不一致（退出码 1：运行期拒绝，不带着错速播放）。
@@ -764,6 +779,7 @@ mod app {
         let plan_path = env_optional("KHAEN_PLAN").map(PathBuf::from);
         // 控制通道：非法值按配置错误处理（不静默回退，避免"以为开了其实没开"）。
         let control = ControlConfig::from_env().map_err(|err| ConfigError::new(err.message()))?;
+        let start_muted = env_bool("KHAEN_START_MUTED", true)?;
         let unloaded = match env_string("KHAEN_UNLOADED", "silence")?.as_str() {
             "silence" => UnloadedPolicy::Silence,
             "passthrough" => UnloadedPolicy::Passthrough,
@@ -894,6 +910,7 @@ mod app {
             stats_every,
             control,
             input_source,
+            start_muted,
         })
     }
 
@@ -1176,6 +1193,16 @@ mod app {
                 return ExitCode::from(1);
             }
         };
+
+        // 启动静音（KHAEN_START_MUTED，默认 1）：在块循环/设备打开之前登记用户静音，
+        // 避免部署/重启后 AES67 热流一到就直接出声。显式 KHAEN_START_MUTED=0 才跳过。
+        if settings.start_muted {
+            let receipt = runtime.request_mute(true);
+            println!(
+                "khaen-rt-host: startup mute requested (applied_block={}, idempotent={})",
+                receipt.applied_block, receipt.idempotent
+            );
+        }
 
         // 方案先于设备校验/加载：文件/ABI/准入错误属于不可恢复的配置类错误，必须退出
         // （即使声卡此刻不在位）；设备缺失不影响方案加载与 version/graph_id 语义。
@@ -1882,6 +1909,26 @@ mod tests {
         std::env::remove_var("KHAEN_ALSA_CAPTURE");
         std::env::remove_var("KHAEN_ALSA_CAPTURE_CHANNELS");
         std::env::remove_var("KHAEN_ALSA_CAPTURE_MAP");
+    }
+
+    #[test]
+    fn start_muted_defaults_true_and_parses_explicit_values() {
+        std::env::remove_var("KHAEN_START_MUTED");
+        let settings = app::build_settings().unwrap_or_else(|err| panic!("{}", err.message()));
+        assert!(settings.start_muted, "safe default must be muted");
+
+        std::env::set_var("KHAEN_START_MUTED", "0");
+        let settings = app::build_settings().unwrap_or_else(|err| panic!("{}", err.message()));
+        assert!(!settings.start_muted);
+
+        std::env::set_var("KHAEN_START_MUTED", "nope");
+        let err = app::build_settings().expect_err("invalid start mute must be rejected");
+        assert!(
+            err.message().contains("KHAEN_START_MUTED"),
+            "{}",
+            err.message()
+        );
+        std::env::remove_var("KHAEN_START_MUTED");
     }
 
     #[test]
