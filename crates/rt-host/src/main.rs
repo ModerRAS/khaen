@@ -1157,6 +1157,16 @@ mod app {
         }
     }
 
+    /// 启动静音策略：`start_muted` 为真时在设备/块循环开始前登记用户软件静音。
+    ///
+    /// 返回回执供 main 打印；`false` 不触碰静音状态。抽成函数便于测试，不改变 RT 路径。
+    pub(crate) fn apply_startup_mute<P: PcmOutput>(
+        runtime: &mut Runtime<P>,
+        start_muted: bool,
+    ) -> Option<khaen_host::engine::MuteReceipt> {
+        start_muted.then(|| runtime.request_mute(true))
+    }
+
     /// 数据面主循环（平台无关；`P` 为 PCM 设备类型，真机是 AlsaPcm，Windows 不实例化）。
     ///
     /// 设备生命周期交给 [`crate::recovery::drive_loop`]：声卡不在位/掉线都**不退出**，
@@ -1196,8 +1206,7 @@ mod app {
 
         // 启动静音（KHAEN_START_MUTED，默认 1）：在块循环/设备打开之前登记用户静音，
         // 避免部署/重启后 AES67 热流一到就直接出声。显式 KHAEN_START_MUTED=0 才跳过。
-        if settings.start_muted {
-            let receipt = runtime.request_mute(true);
+        if let Some(receipt) = apply_startup_mute(&mut runtime, settings.start_muted) {
             println!(
                 "khaen-rt-host: startup mute requested (applied_block={}, idempotent={})",
                 receipt.applied_block, receipt.idempotent

@@ -1067,3 +1067,23 @@ pub(crate) fn fake_runtime_config() -> RuntimeConfig {
         unloaded_policy: UnloadedPolicy::Passthrough,
     }
 }
+
+#[test]
+fn startup_mute_policy_requests_user_mute_and_applies_at_the_next_block() {
+    let mut runtime = fake_runtime();
+    assert!(!runtime.user_mute_requested());
+    let receipt = crate::app::apply_startup_mute(&mut runtime, true).expect("startup mute");
+    assert!(receipt.mute);
+    assert!(runtime.user_mute_requested());
+    assert!(
+        !runtime.muted(),
+        "request is pending until the next block boundary"
+    );
+    runtime.run_block().expect("fake runtime block");
+    assert!(runtime.muted());
+    assert!(runtime.status().muted);
+
+    let mut unmuted = fake_runtime();
+    assert!(crate::app::apply_startup_mute(&mut unmuted, false).is_none());
+    assert!(!unmuted.user_mute_requested());
+}
