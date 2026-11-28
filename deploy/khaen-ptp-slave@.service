@@ -1,8 +1,10 @@
 [Unit]
-Description=khaen PTP slave (linuxptp, software timestamping, observation-only)
+Description=khaen PTP slave (linuxptp, software timestamping, standard slave)
 Documentation=file:/opt/khaen/current/docs/PTP.md
 After=network-online.target
 Wants=network-online.target
+# PTP 与 NTP 不能同时驯服 CLOCK_REALTIME（标准 slave 由 PTP 接管）。
+Conflicts=systemd-timesyncd.service
 ConditionPathExists=/etc/khaen/ptp4l-slave.conf
 
 [Service]

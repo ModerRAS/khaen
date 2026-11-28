@@ -1,8 +1,9 @@
 # PTP（linuxptp）接收端支持（v0.1.36+）
 
 本文说明 khaen 接收端如何读取本机 PTP 状态，以及如何在 N150 上把 linuxptp 作为从钟挂起来。
-**本版只做到“可见”**：daemon 的 `/api/status.ptp` 如实上报锁状态与 offset；音频路径
-（rt-host / ASRC / ALSA）**不消费 PTP**，行为与 v0.1.35 完全一致。
+**本版是标准 PTP slave**：linuxptp 接管 `CLOCK_REALTIME`（`clock_servo pi`），
+daemon 的 `/api/status.ptp` 如实上报锁状态与 offset；音频路径（rt-host / ASRC / ALSA）
+**不消费 PTP**，行为与之前一致。
 
 ## 为什么这样做
 
@@ -43,19 +44,20 @@
 - `mode`/`interface` 从 `/proc/<pid>/cmdline`（`-S`/`-H`/`-i`）或 `-f` 配置的
   `time_stamping` 推断；拿不到就是 `null`，不影响锁状态。
 
-## N150 部署（软件时间戳）
+## N150 部署（软件时间戳，标准 slave）
 
-N150 的 `enp2s0` 是 Realtek r8169，**没有 PHC**（`/dev/ptp*` 不存在），只能软件时间戳：
+N150 的 `enp2s0` 是 Realtek r8169，**没有 PHC**（`/dev/ptp*` 不存在），只能软件时间戳。
+标准 slave 由 PTP 接管 `CLOCK_REALTIME`，所以必须先停用 NTP：
 
 ```bash
 sudo install -m 0644 /opt/khaen/current/deploy/linuxptp/ptp4l-slave.conf /etc/khaen/ptp4l-slave.conf
-# 观测模式（默认，不动系统时钟）：
-sudo systemd-run --unit=khaen-ptp-slave --collect \
-  /usr/sbin/ptp4l -S -s -i enp2s0 -f /etc/khaen/ptp4l-slave.conf
-# 或安装模板 unit：
 sudo install -m 0644 /opt/khaen/current/deploy/khaen-ptp-slave@.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl disable --now systemd-timesyncd      # 二者不能同时驯服同一个时钟
 sudo systemctl enable --now khaen-ptp-slave@enp2s0.service
 ```
+
+首次锁定 offset 较大时 linuxptp 会 step 系统时钟（实测约 60 ms），之后只 slew。
 
 验证：
 
@@ -65,17 +67,19 @@ pmc -u -b 0 'GET TIME_STATUS_NP' 'GET PARENT_DATA_SET' 'GET CURRENT_DATA_SET'
 curl -s -b session=... http://127.0.0.1:80/api/status | jq .ptp
 ```
 
-## NTP 归属（重要）
+## NTP 归属（2026-11-28 裁定：标准 slave）
 
-默认配置 `clock_servo nullf`：只观测，不改 `CLOCK_REALTIME`，因此可以与
-`systemd-timesyncd` 共存。若要 PTP 真正接管系统时钟（标准 slave）：
+PTP 接管 `CLOCK_REALTIME`，`systemd-timesyncd` 停用/禁用；unit 里加了
+`Conflicts=systemd-timesyncd.service` 防止两者同时驯服时钟。wall clock 从此跟泰山派板端
+GM（free-running）走，**不再跟互联网 UTC**——这是明确接受的代价，换来的是标准从钟语义。
 
-1. 把 `/etc/khaen/ptp4l-slave.conf` 的 `clock_servo` 改成 `pi`；
-2. 停用 `systemd-timesyncd`（二者不能同时驯服同一个时钟）；
-3. 重启 ptp4l，并用 `pmc` 观察 offset 收敛。
+只做诊断、不写系统时钟时：把 `clock_servo` 改成 `nullf`，并让 `systemd-timesyncd` 保持运行；
+不要一边 `pi` 一边开 NTP。回退：
 
-这一步会写系统时钟，属于需要明确许可的设备操作；在没有决定“wall clock 跟 PTP 还是跟互联网 UTC”
-之前，保持 `nullf` 观测模式。
+```bash
+sudo systemctl disable --now khaen-ptp-slave@enp2s0.service
+sudo systemctl enable --now systemd-timesyncd
+```
 
 ## 边界与未实现
 
