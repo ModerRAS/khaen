@@ -621,9 +621,12 @@ fn compose_channels(state: &DaemonState, now: SystemTime) -> Value {
     let input_source_value = input_source
         .and_then(|value| value.get("source"))
         .and_then(Value::as_str)
-        .filter(|source| *source == "sdp" || *source == "manual");
+        .filter(|source| *source == "sdp" || *source == "manual" || *source == "settings");
     let input_sdp_sha256 = input_source
         .and_then(|value| value.get("sdp_sha256"))
+        .and_then(Value::as_str);
+    let input_settings_sha256 = input_source
+        .and_then(|value| value.get("settings_sha256"))
         .and_then(Value::as_str);
     if capture_mode {
         reasons.insert(
@@ -634,17 +637,27 @@ fn compose_channels(state: &DaemonState, now: SystemTime) -> Value {
             "input.sdp_sha256".to_string(),
             "the runtime input is ALSA capture, so there is no AES67 SDP descriptor; the daemon leaves it null instead of reporting an unused SDP hash".to_string(),
         );
+        reasons.insert(
+            "input.settings_sha256".to_string(),
+            "the runtime input is ALSA capture, so there is no AES67 settings file; the daemon leaves it null".to_string(),
+        );
     } else {
         if input_source_value.is_none() {
             reasons.insert("input.source".to_string(), AES67_SOURCE_REASON.to_string());
         }
         if input_sdp_sha256.is_none() {
-            let reason = if input_source_value == Some("manual") {
-                AES67_MANUAL_SDP_REASON
-            } else {
-                AES67_SDP_REASON
+            let reason = match input_source_value {
+                Some("manual") => AES67_MANUAL_SDP_REASON,
+                Some("settings") => "the AES67 input came from the settings file (KHAEN_AES67_INPUT_FILE), so there is no SDP descriptor to hash; the settings file hash is reported separately as input.settings_sha256",
+                _ => AES67_SDP_REASON,
             };
             reasons.insert("input.sdp_sha256".to_string(), reason.to_string());
+        }
+        if input_source_value == Some("settings") && input_settings_sha256.is_none() {
+            reasons.insert(
+                "input.settings_sha256".to_string(),
+                "the rt-host reports a settings-file input source but not its sha256; the daemon does not fabricate the hash".to_string(),
+            );
         }
     }
     // format：channels_status.current 的格式字段（引擎/设备口径）；拿不到时退回契约 B
@@ -797,6 +810,7 @@ fn compose_channels(state: &DaemonState, now: SystemTime) -> Value {
             "map": input_map,
             "source": input_source_value,
             "sdp_sha256": input_sdp_sha256,
+            "settings_sha256": input_settings_sha256,
             "streams": input_streams.unwrap_or(Value::Null),
             "capture": input_capture.unwrap_or(Value::Null),
         },

@@ -257,7 +257,7 @@ const inputRows = computed<KvRow[]>(() => {
     },
     {
       label: t('channels.input.field.source'),
-      value: input.source === null ? null : input.source === 'sdp' ? t('channels.input.source.sdp') : t('channels.input.source.manual'),
+      value: input.source === null ? null : input.source === 'sdp' ? t('channels.input.source.sdp') : input.source === 'settings' ? t('channels.input.source.settings') : t('channels.input.source.manual'),
       reason: reasonForChannelsPath(info, 'input.source')
     },
     {

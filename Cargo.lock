@@ -436,6 +436,7 @@ dependencies = [
  "argon2",
  "axum",
  "getrandom",
+ "khaen-aoip-aes67",
  "khaen-calibration",
  "khaen-core",
  "khaen-designer",
@@ -458,6 +459,7 @@ dependencies = [
  "alsa",
  "khaen-asrc",
  "khaen-core",
+ "serde",
  "serde_json",
  "socket2",
 ]

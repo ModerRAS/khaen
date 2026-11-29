@@ -83,7 +83,7 @@ export const MOTU_KNOWN_OUTPUT_NUMBERS: readonly number[] = Object.keys(MOTU_OUT
   .sort((a, b) => a - b)
 
 /** 输入源：SDP 描述符 / 手工配置；null = 未上报（rt-host 控制通道不报来源，不猜）。 */
-export type InputSource = 'sdp' | 'manual'
+export type InputSource = 'sdp' | 'manual' | 'settings'
 
 /** 数据面当前配置（rt-host channels_status.current；docs/API.md §5 的 current 段）。 */
 export interface ChannelsCurrent {
@@ -905,7 +905,7 @@ export function parseChannelsInfo(body: unknown): ChannelsInfo {
       mode,
       channels: readNumber(input, 'channels', 'input'),
       map: readNumberArray(input, 'map', 'input'),
-      source: source === 'sdp' || source === 'manual' ? source : null,
+      source: source === 'sdp' || source === 'manual' || source === 'settings' ? source : null,
       sdp_sha256: readString(input, 'sdp_sha256', 'input'),
       streams: parseChannelsInputStreams(input, 'input'),
       capture: parseChannelsCapture(input, 'input')

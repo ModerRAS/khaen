@@ -6,6 +6,7 @@
 pub mod admission;
 pub mod aes67_bus;
 pub mod aes67_input;
+pub mod aes67_settings;
 pub mod alsa_backend;
 pub mod backend;
 pub mod capture;
@@ -22,6 +23,11 @@ pub mod supervisor;
 pub use admission::{admit, Admission, AdmissionLimits, Budget, Rejection};
 pub use aes67_bus::{
     Aes67InputBus, Aes67InputBusStats, BusBlockOutcome, BusError, MAX_BUS_STREAMS,
+};
+pub use aes67_settings::{
+    InputSettings, RuntimeInputs, SettingsError, StreamEntry,
+    DEFAULT_FILE as DEFAULT_AES67_INPUT_FILE, FILE_ENV as AES67_INPUT_FILE_ENV,
+    MAX_FILE_BYTES as MAX_AES67_INPUT_FILE_BYTES, SCHEMA as AES67_INPUT_SCHEMA,
 };
 pub use backend::{AudioBackend, BackendError, DeviceConfig, NullBackend};
 pub use capture::{

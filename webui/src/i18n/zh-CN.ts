@@ -32,6 +32,7 @@ const messages = {
     volume: '音量与静音',
     mode: '工作模式',
     channels: '方案与声道',
+    aes67: 'AES67 输入',
     routing: '路由矩阵',
     layout: '内容布局',
     speakers: "音频映射",
@@ -1262,6 +1263,7 @@ const messages = {
       captureValue: '{blocks} 块 / {frames} 帧 / {underruns} 欠载 / {xruns} xrun',
       source: {
         sdp: 'SDP 描述符（sdp）',
+        settings: '设置文件',
         manual: '手工配置（manual）'
       },
       streamsValue: '{count} 路',

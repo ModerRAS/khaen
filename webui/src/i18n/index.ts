@@ -30,7 +30,9 @@ import enRoutingEdit from './messages/routingEdit.en-US'
 import zhCalibrationEdit from './messages/calibrationEdit.zh-CN'
 import enCalibrationEdit from './messages/calibrationEdit.en-US'
 import zhChannelsEdit from './messages/channelsEdit.zh-CN'
+import zhAes67 from './messages/aes67.zh-CN'
 import enChannelsEdit from './messages/channelsEdit.en-US'
+import enAes67 from './messages/aes67.en-US'
 
 export const LOCALES = ['zh-CN', 'en-US'] as const
 export type Locale = (typeof LOCALES)[number]
@@ -81,8 +83,8 @@ export const i18n = createI18n({
   locale: detectLocale(),
   fallbackLocale: FALLBACK_LOCALE,
   messages: {
-    'zh-CN': { ...zhCN, ...zhDraftReview, ...zhMeta, ...zhMotu, ...zhMode, ...zhLayout, ...zhRoutingEdit, ...zhCalibrationEdit, ...zhChannelsEdit, ...zhSpeakerRole, ...zhSpeakerLayout, ...zhSpeakerTest },
-    'en-US': { ...enUS, ...enDraftReview, ...enMeta, ...enMotu, ...enMode, ...enLayout, ...enRoutingEdit, ...enCalibrationEdit, ...enChannelsEdit, ...enSpeakerRole, ...enSpeakerLayout, ...enSpeakerTest }
+    'zh-CN': { ...zhCN, ...zhDraftReview, ...zhMeta, ...zhMotu, ...zhMode, ...zhLayout, ...zhRoutingEdit, ...zhCalibrationEdit, ...zhChannelsEdit, ...zhAes67, ...zhSpeakerRole, ...zhSpeakerLayout, ...zhSpeakerTest },
+    'en-US': { ...enUS, ...enDraftReview, ...enMeta, ...enMotu, ...enMode, ...enLayout, ...enRoutingEdit, ...enCalibrationEdit, ...enChannelsEdit, ...enAes67, ...enSpeakerRole, ...enSpeakerLayout, ...enSpeakerTest }
   },
   missingWarn: true,
   fallbackWarn: true,

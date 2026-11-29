@@ -649,6 +649,13 @@ pub enum Aes67InputSource {
         /// SDP 原文 sha256（hex）。
         sha256: String,
     },
+    /// 设置文件（KHAEN_AES67_INPUT_FILE）；path/sha256 是设置文件的位置与原文摘要。
+    Settings {
+        /// 设置文件路径（启动时读取的原始路径字符串）。
+        path: String,
+        /// 设置文件原文 sha256（hex）。
+        sha256: String,
+    },
 }
 
 impl Aes67InputSource {
@@ -657,6 +664,12 @@ impl Aes67InputSource {
         match self {
             Self::Manual => json!({ "source": "manual", "sdp_sha256": Value::Null }),
             Self::Sdp { sha256 } => json!({ "source": "sdp", "sdp_sha256": sha256 }),
+            Self::Settings { path, sha256 } => json!({
+                "source": "settings",
+                "sdp_sha256": Value::Null,
+                "settings_path": path,
+                "settings_sha256": sha256,
+            }),
         }
     }
 }

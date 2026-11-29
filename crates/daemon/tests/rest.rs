@@ -1338,3 +1338,47 @@ fn calibration_design() -> PeqDesign {
     }
     design
 }
+
+#[tokio::test]
+async fn aes67_input_settings_save_and_read_back() {
+    let (server, _state) = spawn().await;
+    let url = format!("{}/api/aes67/input", server.base);
+
+    let body = r#"{
+        "config": {
+            "schema": "khaen-aes67-input/v1",
+            "streams": [
+                {"group":"239.69.16.150","port":5004,"payload_type":96,"channels":2,"map":[0,1]},
+                {"group":"239.69.16.151","port":5004,"payload_type":96,"channels":2,"map":[1,0]}
+            ]
+        },
+        "apply": false
+    }"#;
+    let (status, json) = request("PUT", &url, Some(body)).await;
+    assert_eq!(status, 200, "PUT /api/aes67/input must save: {json}");
+    assert_eq!(json["ok"], Value::Bool(true));
+    assert_eq!(json["saved"], Value::Bool(true));
+    assert_eq!(json["applied"], Value::Bool(false));
+    assert_eq!(json["config"]["streams"].as_array().map(Vec::len), Some(2));
+
+    let (status, snapshot) = request("GET", &url, None).await;
+    assert_eq!(status, 200, "GET /api/aes67/input must answer: {snapshot}");
+    assert_eq!(
+        snapshot["schema"],
+        Value::String("khaen-aes67-input/v1".to_string())
+    );
+    assert_eq!(snapshot["exists"], Value::Bool(true));
+    assert_eq!(snapshot["validation"]["ok"], Value::Bool(true));
+    assert_eq!(
+        snapshot["config"]["streams"][1]["group"],
+        Value::String("239.69.16.151".to_string())
+    );
+
+    let invalid = r#"{"config":{"schema":"khaen-aes67-input/v1","streams":[]}}"#;
+    let (status, error) = request("PUT", &url, Some(invalid)).await;
+    assert_eq!(status, 400, "empty stream list must be rejected: {error}");
+    assert_eq!(
+        error["error"]["code"],
+        Value::String("bad_request".to_string())
+    );
+}

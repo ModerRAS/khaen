@@ -1,0 +1,405 @@
+//! AES67 输入设置文件（控制面写入，rt-host 启动时读取）。
+//!
+//! 一个 JSON 文件描述完整的多流 AES67 输入：第一路是主流，其余是 additional streams。
+//! 这是应用设置（daemon Web UI）与数据面（rt-host 启动配置）之间的唯一持久化格式；
+//! 运行期热重配多流尚未实现，改文件后需要重启 rt-host。
+//!
+//! 文件格式（schema 固定，未知字段 fail-closed）：
+//!
+//! {
+//!   "schema": "khaen-aes67-input/v1",
+//!   "streams": [
+//!     {"group":"239.69.16.150","port":5004,"payload_type":96,"channels":8,
+//!      "map":[0,1,2,3,4,5,6,7]},
+//!     {"group":"239.69.16.151","port":5004,"payload_type":96,"channels":8,
+//!      "map":[8,9,10,11,12,13,14,15],"jitter_frames":192,"name":"NSP height"}
+//!   ]
+//! }
+//!
+//! 设计边界：
+//! - 文件只描述输入流；采样率/块长/输入总线宽度来自 rt-host 启动参数，不在文件里重复；
+//! - "map" 是 RTP 声道 -> 输入总线槽位（0 起始）；槽位必须 < 输入宽度；
+//! - 流可以写到相同槽位（总线按样本相加），但 "group:port" 端点必须唯一；
+//! - "name" 只是 UI/诊断标签，不参与音频路径；不会从 SDP 猜值。
+
+use std::fmt;
+use std::net::Ipv4Addr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::aes67_bus::MAX_BUS_STREAMS;
+use crate::aes67_input::Aes67InputConfig;
+
+/// 设置文件的 schema（版本化；不兼容变更必须换字符串）。
+pub const SCHEMA: &str = "khaen-aes67-input/v1";
+/// rt-host 读取设置文件的路径环境变量。
+pub const FILE_ENV: &str = "KHAEN_AES67_INPUT_FILE";
+/// 生产默认路径（daemon 的 state dir；systemd StateDirectory=khaen）。
+pub const DEFAULT_FILE: &str = "/var/lib/khaen/aes67-input.json";
+/// 设置文件上限（防御误指大文件；正常文件 < 4 KiB）。
+pub const MAX_FILE_BYTES: u64 = 64 * 1024;
+/// 单路 name 的字符上限（UI 标签；非协议字段）。
+pub const MAX_NAME_CHARS: usize = 64;
+/// 文件里最多几路流（含主流；与输入总线上限一致）。
+pub const MAX_STREAMS: usize = MAX_BUS_STREAMS;
+
+/// 设置文件解析/校验错误（稳定文案由调用方原样展示）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsError {
+    message: String,
+}
+
+impl SettingsError {
+    /// 构造失败原因。
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+
+    /// 人读原因。
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
+/// 设置文件里的一路流。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamEntry {
+    /// 组播组或单播本端地址（IPv4 字符串）。
+    pub group: String,
+    /// RTP 端口（通常 5004）。
+    pub port: u16,
+    /// RTP 动态 payload type（96..=127）。
+    pub payload_type: u8,
+    /// RTP 声道数（AES67 每流 1..=8）。
+    pub channels: usize,
+    /// RTP 声道 i -> 输入总线槽位（长度必须等于 channels）。
+    pub map: Vec<u16>,
+    /// 抖动环预填帧数；缺省 = rt-host 的 KHAEN_JITTER_FRAMES。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jitter_frames: Option<usize>,
+    /// UI/诊断标签（可选；不参与音频路径）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// 完整设置文件。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputSettings {
+    /// 固定 schema。
+    pub schema: String,
+    /// 流列表；第一路是主流，至少 1 路。
+    pub streams: Vec<StreamEntry>,
+}
+
+/// 解析后的运行时输入流（交给 RuntimeConfig）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeInputs {
+    /// 主流（streams[0]）。
+    pub primary: Aes67InputConfig,
+    /// 额外流（streams[1..]）。
+    pub additional: Vec<Aes67InputConfig>,
+}
+
+impl InputSettings {
+    /// 解析并做结构校验（schema/字段/数量；不做运行时宽度校验，后者需要启动参数）。
+    pub fn from_json(text: &str) -> Result<Self, SettingsError> {
+        let settings: Self = serde_json::from_str(text)
+            .map_err(|error| SettingsError::new(format!("settings JSON is not valid: {error}")))?;
+        settings.validate_structure()?;
+        Ok(settings)
+    }
+
+    /// 从流列表构造（调用方已解析/校验过每个字段；仍跑结构校验）。
+    pub fn new(streams: Vec<StreamEntry>) -> Result<Self, SettingsError> {
+        let settings = Self {
+            schema: SCHEMA.to_string(),
+            streams,
+        };
+        settings.validate_structure()?;
+        Ok(settings)
+    }
+
+    /// 结构校验：schema、流数、name/端点唯一性。
+    pub fn validate_structure(&self) -> Result<(), SettingsError> {
+        if self.schema != SCHEMA {
+            return Err(SettingsError::new(format!(
+                "settings schema is {:?}, expected {:?}",
+                self.schema, SCHEMA
+            )));
+        }
+        if self.streams.is_empty() {
+            return Err(SettingsError::new(
+                "settings must contain at least one stream",
+            ));
+        }
+        if self.streams.len() > MAX_STREAMS {
+            return Err(SettingsError::new(format!(
+                "settings has {} streams, limit {MAX_STREAMS}",
+                self.streams.len()
+            )));
+        }
+        let mut endpoints: Vec<(Ipv4Addr, u16)> = Vec::with_capacity(self.streams.len());
+        for (index, stream) in self.streams.iter().enumerate() {
+            let group: Ipv4Addr = stream.group.parse().map_err(|_| {
+                SettingsError::new(format!(
+                    "streams[{index}].group must be an IPv4 address string"
+                ))
+            })?;
+            if group.is_unspecified() {
+                return Err(SettingsError::new(format!(
+                    "streams[{index}].group must be a concrete IPv4 address, not 0.0.0.0"
+                )));
+            }
+            if stream.port == 0 {
+                return Err(SettingsError::new(format!(
+                    "streams[{index}].port must be 1..=65535"
+                )));
+            }
+            if !(96..=127).contains(&stream.payload_type) {
+                return Err(SettingsError::new(format!(
+                    "streams[{index}].payload_type must be in 96..=127"
+                )));
+            }
+            if stream.channels == 0 {
+                return Err(SettingsError::new(format!(
+                    "streams[{index}].channels must be a positive integer"
+                )));
+            }
+            if stream.map.len() != stream.channels {
+                return Err(SettingsError::new(format!(
+                    "streams[{index}].map has {} entries but channels is {}",
+                    stream.map.len(),
+                    stream.channels
+                )));
+            }
+            if let Some(name) = &stream.name {
+                validate_name(index, name)?;
+            }
+            if endpoints.contains(&(group, stream.port)) {
+                return Err(SettingsError::new(format!(
+                    "streams[{index}] duplicates another stream's group/port ({}:{})",
+                    stream.group, stream.port
+                )));
+            }
+            endpoints.push((group, stream.port));
+        }
+        Ok(())
+    }
+
+    /// 按 rt-host 启动参数展开成运行时配置；每个流跑 Aes67InputConfig::validate。
+    pub fn build_runtime(
+        &self,
+        sample_rate: u32,
+        block_frames: usize,
+        output_channels: usize,
+        default_jitter_frames: usize,
+    ) -> Result<RuntimeInputs, SettingsError> {
+        self.validate_structure()?;
+        let mut configs = Vec::with_capacity(self.streams.len());
+        for (index, stream) in self.streams.iter().enumerate() {
+            let group: Ipv4Addr = stream.group.parse().map_err(|_| {
+                SettingsError::new(format!(
+                    "streams[{index}].group must be an IPv4 address string"
+                ))
+            })?;
+            let config = Aes67InputConfig {
+                multicast_addr: group,
+                port: stream.port,
+                payload_type: stream.payload_type,
+                sample_rate,
+                channels: stream.channels,
+                channels_map: stream.map.clone(),
+                output_channels,
+                block_frames,
+                jitter_target_frames: stream.jitter_frames.unwrap_or(default_jitter_frames),
+            };
+            config.validate().map_err(|error| {
+                SettingsError::new(format!("streams[{index}] is invalid: {error}"))
+            })?;
+            configs.push(config);
+        }
+        let primary = configs.remove(0);
+        Ok(RuntimeInputs {
+            primary,
+            additional: configs,
+        })
+    }
+
+    /// 稳定 JSON（pretty；控制面写入文件/API 返回共用）。
+    pub fn to_json_pretty(&self) -> Result<String, SettingsError> {
+        serde_json::to_string_pretty(self)
+            .map(|text| text + "\n")
+            .map_err(|error| SettingsError::new(format!("settings serialization failed: {error}")))
+    }
+
+    /// 读文件（大小/UTF-8/JSON 校验；错误信息带路径）。
+    pub fn from_file(path: &std::path::Path) -> Result<Self, SettingsError> {
+        let metadata = std::fs::metadata(path).map_err(|error| {
+            SettingsError::new(format!(
+                "settings file {} cannot stat: {error}",
+                path.display()
+            ))
+        })?;
+        if !metadata.is_file() {
+            return Err(SettingsError::new(format!(
+                "settings file {} is not a regular file",
+                path.display()
+            )));
+        }
+        if metadata.len() > MAX_FILE_BYTES {
+            return Err(SettingsError::new(format!(
+                "settings file {} is {} bytes, limit {MAX_FILE_BYTES}",
+                path.display(),
+                metadata.len()
+            )));
+        }
+        let bytes = std::fs::read(path).map_err(|error| {
+            SettingsError::new(format!(
+                "settings file {} cannot read: {error}",
+                path.display()
+            ))
+        })?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            SettingsError::new(format!(
+                "settings file {} is not valid UTF-8",
+                path.display()
+            ))
+        })?;
+        Self::from_json(&text).map_err(|error| {
+            SettingsError::new(format!(
+                "settings file {} is invalid: {}",
+                path.display(),
+                error.message()
+            ))
+        })
+    }
+}
+
+fn validate_name(index: usize, name: &str) -> Result<(), SettingsError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(SettingsError::new(format!(
+            "streams[{index}].name must not be empty"
+        )));
+    }
+    if trimmed.chars().count() > MAX_NAME_CHARS {
+        return Err(SettingsError::new(format!(
+            "streams[{index}].name exceeds {MAX_NAME_CHARS} characters"
+        )));
+    }
+    if name.chars().any(|ch| ch.is_control()) {
+        return Err(SettingsError::new(format!(
+            "streams[{index}].name must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn two_streams() -> InputSettings {
+        InputSettings {
+            schema: SCHEMA.to_string(),
+            streams: vec![
+                StreamEntry {
+                    group: "239.69.16.150".into(),
+                    port: 5004,
+                    payload_type: 96,
+                    channels: 8,
+                    map: (0..8).collect(),
+                    jitter_frames: None,
+                    name: Some("NSP main".into()),
+                },
+                StreamEntry {
+                    group: "239.69.16.151".into(),
+                    port: 5004,
+                    payload_type: 96,
+                    channels: 8,
+                    map: (8..16).collect(),
+                    jitter_frames: Some(192),
+                    name: Some("NSP height".into()),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn two_nsp_streams_build_primary_and_additional() {
+        let settings = two_streams();
+        let runtime = settings.build_runtime(48_000, 128, 22, 192).expect("valid");
+        assert_eq!(
+            runtime.primary.multicast_addr,
+            Ipv4Addr::new(239, 69, 16, 150)
+        );
+        assert_eq!(runtime.primary.channels_map, (0..8).collect::<Vec<_>>());
+        assert_eq!(runtime.additional.len(), 1);
+        assert_eq!(
+            runtime.additional[0].multicast_addr,
+            Ipv4Addr::new(239, 69, 16, 151)
+        );
+        assert_eq!(
+            runtime.additional[0].channels_map,
+            (8..16).collect::<Vec<_>>()
+        );
+        assert_eq!(runtime.additional[0].jitter_target_frames, 192);
+    }
+
+    #[test]
+    fn json_round_trip_is_strict_and_keeps_names() {
+        let text = two_streams().to_json_pretty().expect("json");
+        let parsed = InputSettings::from_json(&text).expect("parse");
+        assert_eq!(parsed, two_streams());
+    }
+
+    #[test]
+    fn unknown_schema_and_fields_are_rejected() {
+        let mut wrong = two_streams();
+        wrong.schema = "khaen-aes67-input/v2".into();
+        assert!(wrong.validate_structure().is_err());
+        let bad_json = r#"{"schema":"khaen-aes67-input/v1","streams":[],"extra":1}"#;
+        assert!(InputSettings::from_json(bad_json).is_err());
+        let bad_stream = r#"{"schema":"khaen-aes67-input/v1","streams":[{"group":"239.69.16.150","port":5004,"payload_type":96,"channels":1,"map":[0],"typo":1}]}"#;
+        assert!(InputSettings::from_json(bad_stream).is_err());
+    }
+
+    #[test]
+    fn duplicate_endpoint_map_length_and_slot_range_fail() {
+        let mut duplicate = two_streams();
+        duplicate.streams[1].group = "239.69.16.150".into();
+        assert!(duplicate.validate_structure().is_err());
+
+        let mut bad_map = two_streams();
+        bad_map.streams[0].map.pop();
+        assert!(bad_map.validate_structure().is_err());
+
+        let mut bad_slot = two_streams();
+        bad_slot.streams[0].map[0] = 64;
+        let error = bad_slot
+            .build_runtime(48_000, 128, 22, 192)
+            .expect_err("slot out of range");
+        assert!(error.message().contains("channels_map"), "{error}");
+    }
+
+    #[test]
+    fn name_is_ui_label_only_and_bounded() {
+        let mut settings = two_streams();
+        settings.streams[0].name = Some("x".repeat(MAX_NAME_CHARS + 1));
+        assert!(settings.validate_structure().is_err());
+        settings.streams[0].name = Some("ok".into());
+        assert!(settings.validate_structure().is_ok());
+    }
+}

@@ -75,6 +75,7 @@
 // 大号 status fixture（serde_json::json!）在测试里需要更深的宏递归。
 #![recursion_limit = "256"]
 
+pub mod aes67;
 /// 新增端点共用的 M1 错误体（docs/API.md §11-A）。
 mod api_error;
 /// 音频通道 profile 后端（T71，docs/API.md §12）：模型/校验/存储/方案生成/只读能力探测。
@@ -181,6 +182,8 @@ impl From<auth::AuthError> for DaemonError {
 pub struct DaemonState {
     control: Mutex<ControlState>,
     device: Mutex<DeviceMonitor>,
+    /// AES67 输入设置与 SAP 发现（控制面；不进入实时音频路径）。
+    aes67: aes67::Aes67Hub,
     /// 认证/会话存储（argon2id PHC + 会话 + 登录限速）。
     auth: Mutex<auth::AuthStore>,
     /// 进程启动时刻（`/healthz` 的 `uptime_s`）。
@@ -239,6 +242,7 @@ impl DaemonState {
             device: Mutex::new(DeviceMonitor::disabled(
                 "device supervisor is not wired: no probe/rate-control configured in this process",
             )),
+            aes67: aes67::Aes67Hub::new(&state_dir),
             auth: Mutex::new(auth::AuthStore::load(auth_config)?),
             started: std::time::Instant::now(),
             bind: bind::default_addr(),
@@ -408,6 +412,11 @@ impl DaemonState {
         self.calibration.status()
     }
 
+    /// AES67 输入设置 / SAP 发现共享状态。
+    pub fn aes67(&self) -> &aes67::Aes67Hub {
+        &self.aes67
+    }
+
     /// 状态目录（auth.json / uploads / wizard.json 同源）。
     pub fn state_dir(&self) -> &std::path::Path {
         &self.state_dir
@@ -523,6 +532,8 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .merge(motu::routes())
         // T71 音频通道 profile（§12：profile 两阶段 + 方案生成 + 声卡输入能力只读探测）。
         .merge(audio_profile::routes())
+        // AES67 输入设置（持久化 + 重启应用）与 SAP 发现。
+        .merge(aes67::routes())
         // T71 通道识别测试音代理（§12.2/§12.6：daemon 安全门 + rt-host test_tone 转发）。
         .merge(speaker_test::routes())
         // 非 /api 的 GET/HEAD 走内嵌静态资源 + SPA 回退；未知 /api/* 返回结构化 JSON 404。

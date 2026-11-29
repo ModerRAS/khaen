@@ -30,6 +30,7 @@ const messages: Messages = {
     volume: 'Volume & mute',
     mode: 'Operating mode',
     channels: 'Plan & channels',
+    aes67: 'AES67 input',
     routing: 'Routing matrix',
     layout: 'Content layout',
     speakers: "Speaker layout",
@@ -1265,6 +1266,7 @@ const messages: Messages = {
       captureValue: '{blocks} blocks / {frames} frames / {underruns} underruns / {xruns} xruns',
       source: {
         sdp: 'SDP descriptor (sdp)',
+        settings: 'settings file',
         manual: 'Manual configuration (manual)'
       },
       streamsValue: '{count} stream(s)',

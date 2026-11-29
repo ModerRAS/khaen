@@ -101,8 +101,20 @@
 - **输入模式 / 采集统计（IO I4c，加法字段）**：rt-host `channels_status.input_mode` 为 `"aes67"` 或 `"alsa_capture"`；`input.capture` 是采集统计对象（`device/blocks_captured/frames_captured/frames_delivered/blocks_skipped/frames_dropped/partial_blocks/queue_full/underruns/xruns/read_errors/recycle_full/running/last_error`；AES67 模式或快照不可用为 `null` + `reasons.input.capture.stats`）。采集模式下没有 AES67 收流：`input_streams` 是空数组、`input.source=null`，daemon `/api/channels.input.mode/capture` 透传并把 `input.channels/map/source/sdp_sha256` 给 `null` + 说明原因（不把未使用的 AES67 配置当当前输入）。daemon 与 rt-host 版本不一致时各加法字段按旧行为降级为 `null` + `reasons`。
 - **多路 AES67（IO I3c，加法字段）**：rt-host 启动时可用 `KHAEN_AES67_ADDITIONAL_STREAMS` 配多路流（Linux 支持多个组播组共用同一 UDP 端口，如 NSP `239.69.16.150/151:5004`；非 Linux 不承诺）；`channels_status.input_streams` 是只读数组（第一项 `primary:true`，字段 `group/port/payload_type/channels/map/output_channels/jitter_frames/stats`；`stats` 来自运行时快照，含 `packets/frames_received/frames_filled/underruns/overruns/lost/late/malformed/foreign_payloads/ssrc/jitter_fill/asrc_bypasses`，快照不可用时为 `null` + `reasons.input_streams.stats`），daemon `/api/channels.input.streams` 透传，rt-host status 文件同名字段为每路统计数组（无 config）；旧 rt-host 不报 → `null` + `reasons.input.streams`，不编造流表。`channels_status.current` 仍是主流视图。**多流运行时的 channels 热重配未实现**：prepare/commit 会 fail-closed（`reconfigure_failed`, `stage:"multi_input"`），改流表需重启 rt-host。
 - **输入/输出宽度**：`channels_status.current` 同时给出 `channels`（输出）与 `content_channels`（输入）；`channels_prepare` 可只改其中一个。2 输入 → 22 输出的热重配写法是 `{channels:22, content_channels:2}`（并给出匹配的 `aes67_channels`/`aes67_map` 或 `sdp`）。`channels` 变化的 diff 会同时出现在 `channels` 和 `content_channels`（旧客户端只给 `channels` 时输入跟随）；`content_channels` 显式变化只出现在自己的 diff。
-- **输入来源**：`input.source` / `input.sdp_sha256` 来自 rt-host `channels_status` 的加法字段 `input_source:{source:"sdp"|"manual", sdp_sha256}`（启动配置来源；SDP 摘要为原文 sha256）。旧 rt-host 不报 → `null` + `reasons.input.source`；`manual` 时 `sdp_sha256` 为 null 并有明确原因，不编造。
+- **输入来源**：`input.source` / `input.sdp_sha256` 来自 rt-host `channels_status` 的加法字段 `input_source:{source:"sdp"|"manual"|"settings", sdp_sha256?, settings_sha256?}`（启动配置来源；SDP 摘要为原文 sha256，settings 来源时 `input.settings_sha256` 是 `KHAEN_AES67_INPUT_FILE` 原文 sha256，`sdp_sha256` 为 null + 原因）。旧 rt-host 不报 → `null` + `reasons.input.source`；`manual` 时 `sdp_sha256` 为 null 并有明确原因，不编造。
 - **当前值来源**：`mapping` 优先取 rt-host 控制 status 的 `readback.routing`（真实已加载 base plan 的 lane->DAC，即使方案由别的 daemon/重启前准备）；拿不到或形状不完整（越界、DAC 重复占用等）时退回 daemon 在 prepare/upload 时记录的方案 routing。两条来源都不可用、方案图被 channels_commit 丢弃或 mirror 未记录时 `mapping=null`，UI 必须显示“当前值未知”并给原因，禁止用旧值冒充当前值。
+
+## 5.6 AES67 输入设置与 SAP 发现
+| 方法 | 路径 | 请求 | 成功响应 |
+|---|---|---|---|
+| GET | `/api/aes67/input` | — | 恒 200：{schema:"khaen-aes67-input/v1", available, path, exists, config, sha256, validation:{ok,errors}, apply:{allowed,reason,target}, reason} |
+| PUT | `/api/aes67/input` | {config:{schema:"khaen-aes67-input/v1",streams:[...]}, apply?:bool} | 保存回执：{ok,saved,changed,requested_apply,applied,path,sha256,config,validation,restart,reason} |
+| GET | `/api/aes67/sap` | — | 恒 200：{schema:"khaen-aes67-sap/v1", available, reason, sessions:[{key,name,sdp_sha256,received_ms,announce_period_ms,profile,profile_error?}], counters} |
+
+- 设置文件：默认 KHAEN_STATE_DIR/aes67-input.json（可用 KHAEN_AES67_INPUT_FILE 覆盖），rt-host 启动时读取同一路径；streams[0] 是主流，其余是额外流；每项 {group,port,payload_type,channels,map,jitter_frames?,name?}，map 是 RTP 声道 -> 输入总线槽位，必须与 channels 等长且槽位 < rt-host 输入宽度。文件不合法时 daemon 的 validation.ok=false 并给逐条原因。
+- PUT 的 apply=false（缺省）只原子落盘；apply=true 只有 daemon 的 KHAEN_ALLOW_RESTART=1 才允许，并调用 systemctl restart khaen-rt-host（当前运行期多流热重配未实现，流表变化必须重启数据面）。保存成功但重启失败时 ok=false, saved=true, applied=false，响应带稳定原因。
+- SAP：daemon 懒启动 RFC 2974 监听（224.2.127.254:9875，KHAEN_SAP_INTERFACE 可指定接口），只做发现，不自动改配置；profile 是 khaen_aoip_aes67::input_profile 的确定性 JSON（destination/port/payload_type/channels/channel_order/...），无法解析时 profile=null + profile_error 稳定码。
+- 兼容：旧的 KHAEN_AES67_GROUP/KHAEN_AES67_ADDITIONAL_STREAMS 启动配置仍可用；rt-host 检测到 KHAEN_AES67_INPUT_FILE 时以设置文件为准（与 KHAEN_AES67_SDP/KHAEN_AES67_ADDITIONAL_STREAMS 同时给出会 fail-closed，标量 KHAEN_AES67_GROUP 等被忽略并打印警告）。
 
 ## 6. 方案文件上传
 | 方法 | 路径 | 请求 | 成功响应 |

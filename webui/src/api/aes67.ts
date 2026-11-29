@@ -1,0 +1,425 @@
+/**
+ * AES67 输入设置 / SAP 发现 REST 客户端。
+ *
+ * 契约来源：crates/daemon/src/aes67.rs（本仓库实现）与 docs/API.md §5.6。
+ * - GET  /api/aes67/input -> khaen-aes67-input/v1 快照：path/exists/config/sha256/
+ *   validation/apply（是否允许自动重启 rt-host）；文件不存在时 config=null + reason。
+ * - PUT  /api/aes67/input {config, apply} -> 保存回执；apply=true 且守护进程允许重启时
+ *   重启 khaen-rt-host（输入流拓扑变化需要重启数据面；运行期多流热重配未实现）。
+ *   保存成功但重启失败时 ok=false + saved=true，前端不得显示“已生效”。
+ * - GET  /api/aes67/sap -> khaen-aes67-sap/v1：SAP 发现的会话 + SDP 输入描述符。
+ *   SAP 只做发现，不自动应用。
+ *
+ * 纪律：所有响应运行时校验；缺失字段保持 null，不伪造 group/port/map。
+ */
+import type { ApiClient } from './client.ts'
+
+/** 输入设置 schema。 */
+export const AES67_INPUT_SCHEMA = 'khaen-aes67-input/v1'
+/** SAP 发现响应 schema。 */
+export const AES67_SAP_SCHEMA = 'khaen-aes67-sap/v1'
+/** 路径。 */
+export const AES67_PATHS = {
+  input: '/api/aes67/input',
+  sap: '/api/aes67/sap'
+} as const
+
+/** 设置文件里的一路流。 */
+export interface Aes67StreamSettings {
+  group: string
+  port: number
+  payload_type: number
+  channels: number
+  map: number[]
+  jitter_frames?: number | null
+  name?: string | null
+}
+
+/** 完整设置文件。 */
+export interface Aes67InputSettings {
+  schema: string
+  streams: Aes67StreamSettings[]
+}
+
+/** 校验结果。 */
+export interface Aes67Validation {
+  ok: boolean
+  errors: string[]
+}
+
+/** 自动应用能力（来自 daemon 的 KHAEN_ALLOW_RESTART）。 */
+export interface Aes67ApplyPolicy {
+  allowed: boolean
+  reason: string | null
+  target: string
+}
+
+/** GET /api/aes67/input。 */
+export interface Aes67InputSnapshot {
+  schema: string
+  available: boolean
+  path: string
+  exists: boolean
+  config: Aes67InputSettings | null
+  sha256: string | null
+  validation: Aes67Validation
+  apply: Aes67ApplyPolicy
+  reason: string | null
+}
+
+/** 重启回执。 */
+export interface Aes67RestartReceipt {
+  ok: boolean
+  target: string
+  reason?: string | null
+  restarted_at?: string | null
+}
+
+/** PUT /api/aes67/input 回执。 */
+export interface Aes67PutReceipt {
+  schema: string
+  ok: boolean
+  saved: boolean
+  changed: boolean
+  requested_apply: boolean
+  applied: boolean
+  path: string
+  sha256: string
+  config: Aes67InputSettings
+  validation: Aes67Validation
+  restart: Aes67RestartReceipt | null
+  reason: string | null
+}
+
+/** SAP 发现的单个会话（profile 来自 khaen_aoip_aes67::input_profile 的 to_json）。 */
+export interface Aes67SapSession {
+  key: string
+  name: string
+  sdp_sha256: string
+  received_ms: number
+  announce_period_ms: number
+  profile: Record<string, unknown> | null
+  profile_error?: string
+}
+
+/** SAP 发现计数。 */
+export interface Aes67SapCounters {
+  datagrams: number
+  announcements: number
+  deletions: number
+  accepted: number
+  rejected: number
+  parse_errors: number
+  expired: number
+}
+
+/** GET /api/aes67/sap。 */
+export interface Aes67SapSnapshot {
+  schema: string
+  available: boolean
+  reason: string | null
+  sessions: Aes67SapSession[]
+  counters: Aes67SapCounters | null
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function asString(value: unknown): string | null {
+  return typeof value === 'string' ? value : null
+}
+
+function asNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function asBoolean(value: unknown): boolean | null {
+  return typeof value === 'boolean' ? value : null
+}
+
+function parseStream(value: unknown, index: number): Aes67StreamSettings {
+  if (!isRecord(value)) {
+    throw new Error('aes67 settings streams[' + index + '] is not an object')
+  }
+  const group = asString(value.group)
+  const port = asNumber(value.port)
+  const payloadType = asNumber(value.payload_type)
+  const channels = asNumber(value.channels)
+  if (group === null || port === null || payloadType === null || channels === null) {
+    throw new Error('aes67 settings streams[' + index + '] is missing group/port/payload_type/channels')
+  }
+  if (!Array.isArray(value.map) || value.map.some((item) => typeof item !== 'number')) {
+    throw new Error('aes67 settings streams[' + index + '].map must be a number array')
+  }
+  const jitter = asNumber(value.jitter_frames)
+  const name = asString(value.name)
+  return {
+    group,
+    port,
+    payload_type: payloadType,
+    channels,
+    map: value.map.slice() as number[],
+    jitter_frames: jitter === null ? null : jitter,
+    name
+  }
+}
+
+function parseSettings(value: unknown): Aes67InputSettings {
+  if (!isRecord(value)) {
+    throw new Error('aes67 settings is not an object')
+  }
+  const schema = asString(value.schema)
+  if (schema === null) {
+    throw new Error('aes67 settings schema is missing')
+  }
+  if (!Array.isArray(value.streams)) {
+    throw new Error('aes67 settings streams is not an array')
+  }
+  return {
+    schema,
+    streams: value.streams.map((item, index) => parseStream(item, index))
+  }
+}
+
+function parseValidation(value: unknown): Aes67Validation {
+  if (!isRecord(value)) {
+    return { ok: false, errors: ['validation is missing'] }
+  }
+  const ok = asBoolean(value.ok) === true
+  const errors = Array.isArray(value.errors)
+    ? value.errors.filter((item): item is string => typeof item === 'string')
+    : []
+  return { ok, errors }
+}
+
+function parseApplyPolicy(value: unknown): Aes67ApplyPolicy {
+  if (!isRecord(value)) {
+    return { allowed: false, reason: 'apply capability is missing', target: 'khaen-rt-host' }
+  }
+  return {
+    allowed: asBoolean(value.allowed) === true,
+    reason: asString(value.reason),
+    target: asString(value.target) ?? 'khaen-rt-host'
+  }
+}
+
+function parseInputSnapshot(value: unknown): Aes67InputSnapshot {
+  if (!isRecord(value)) {
+    throw new Error('aes67 input response is not an object')
+  }
+  const schema = asString(value.schema)
+  if (schema !== AES67_INPUT_SCHEMA) {
+    throw new Error('unexpected aes67 input schema: ' + String(value.schema))
+  }
+  const configValue = value.config
+  const config = configValue === null || configValue === undefined ? null : parseSettings(configValue)
+  return {
+    schema,
+    available: asBoolean(value.available) === true,
+    path: asString(value.path) ?? '',
+    exists: asBoolean(value.exists) === true,
+    config,
+    sha256: asString(value.sha256),
+    validation: parseValidation(value.validation),
+    apply: parseApplyPolicy(value.apply),
+    reason: asString(value.reason)
+  }
+}
+
+function parseRestartReceipt(value: unknown): Aes67RestartReceipt | null {
+  if (!isRecord(value)) {
+    return null
+  }
+  return {
+    ok: asBoolean(value.ok) === true,
+    target: asString(value.target) ?? 'khaen-rt-host',
+    reason: asString(value.reason),
+    restarted_at: asString(value.restarted_at)
+  }
+}
+
+function parsePutReceipt(value: unknown): Aes67PutReceipt {
+  if (!isRecord(value)) {
+    throw new Error('aes67 PUT response is not an object')
+  }
+  const schema = asString(value.schema)
+  if (schema !== AES67_INPUT_SCHEMA) {
+    throw new Error('unexpected aes67 PUT schema: ' + String(value.schema))
+  }
+  return {
+    schema,
+    ok: asBoolean(value.ok) === true,
+    saved: asBoolean(value.saved) === true,
+    changed: asBoolean(value.changed) === true,
+    requested_apply: asBoolean(value.requested_apply) === true,
+    applied: asBoolean(value.applied) === true,
+    path: asString(value.path) ?? '',
+    sha256: asString(value.sha256) ?? '',
+    config: parseSettings(value.config),
+    validation: parseValidation(value.validation),
+    restart: parseRestartReceipt(value.restart),
+    reason: asString(value.reason)
+  }
+}
+
+function parseProfile(value: unknown): Record<string, unknown> | null {
+  return isRecord(value) ? value : null
+}
+
+function parseSapSession(value: unknown, index: number): Aes67SapSession {
+  if (!isRecord(value)) {
+    throw new Error('aes67 SAP sessions[' + index + '] is not an object')
+  }
+  const key = asString(value.key)
+  if (key === null) {
+    throw new Error('aes67 SAP sessions[' + index + '].key is missing')
+  }
+  return {
+    key,
+    name: asString(value.name) ?? key,
+    sdp_sha256: asString(value.sdp_sha256) ?? '',
+    received_ms: asNumber(value.received_ms) ?? 0,
+    announce_period_ms: asNumber(value.announce_period_ms) ?? 0,
+    profile: parseProfile(value.profile),
+    profile_error: asString(value.profile_error) ?? undefined
+  }
+}
+
+function parseCounters(value: unknown): Aes67SapCounters | null {
+  if (!isRecord(value)) {
+    return null
+  }
+  return {
+    datagrams: asNumber(value.datagrams) ?? 0,
+    announcements: asNumber(value.announcements) ?? 0,
+    deletions: asNumber(value.deletions) ?? 0,
+    accepted: asNumber(value.accepted) ?? 0,
+    rejected: asNumber(value.rejected) ?? 0,
+    parse_errors: asNumber(value.parse_errors) ?? 0,
+    expired: asNumber(value.expired) ?? 0
+  }
+}
+
+function parseSapSnapshot(value: unknown): Aes67SapSnapshot {
+  if (!isRecord(value)) {
+    throw new Error('aes67 SAP response is not an object')
+  }
+  if (asString(value.schema) !== AES67_SAP_SCHEMA) {
+    throw new Error('unexpected aes67 SAP schema: ' + String(value.schema))
+  }
+  const sessions = Array.isArray(value.sessions)
+    ? value.sessions.map((item, index) => parseSapSession(item, index))
+    : []
+  return {
+    schema: AES67_SAP_SCHEMA,
+    available: asBoolean(value.available) === true,
+    reason: asString(value.reason),
+    sessions,
+    counters: parseCounters(value.counters)
+  }
+}
+
+/** 后端返回的会话名/端口对 UI 不够时，从 profile 中取标准字段。 */
+export function sapProfileText(profile: Record<string, unknown> | null): string {
+  if (profile === null) {
+    return ''
+  }
+  const parts: string[] = []
+  const destination = asString(profile.destination)
+  const port = asNumber(profile.port)
+  const channels = asNumber(profile.channels)
+  const encoding = asString(profile.encoding)
+  const rate = asNumber(profile.sample_rate_hz)
+  const ptime = asNumber(profile.effective_ptime_us)
+  if (destination !== null) {
+    parts.push(destination)
+  }
+  if (port !== null) {
+    parts.push(String(port))
+  }
+  if (channels !== null) {
+    parts.push(String(channels) + 'ch')
+  }
+  if (encoding !== null) {
+    parts.push(encoding)
+  }
+  if (rate !== null) {
+    parts.push(String(rate) + 'Hz')
+  }
+  if (ptime !== null) {
+    parts.push(String(ptime) + 'us')
+  }
+  return parts.join(' / ')
+}
+
+/** 从 SAP profile 生成默认 map（RTP 声道 -> 总线槽位 0..n-1）。 */
+export function defaultMap(channels: number): number[] {
+  const count = Number.isFinite(channels) && channels > 0 ? Math.min(Math.trunc(channels), 8) : 0
+  return Array.from({ length: count }, (_, index) => index)
+}
+
+/** 校验一份设置（UI 本地早期提示；最终以后端 validation 为准）。 */
+export function validateSettings(settings: Aes67InputSettings): string[] {
+  const errors: string[] = []
+  if (settings.schema !== AES67_INPUT_SCHEMA) {
+    errors.push('schema must be ' + AES67_INPUT_SCHEMA)
+  }
+  if (settings.streams.length === 0) {
+    errors.push('at least one stream is required')
+  }
+  const endpoints = new Set<string>()
+  settings.streams.forEach((stream, index) => {
+    const prefix = 'streams[' + index + ']'
+    const octets = stream.group.split('.')
+    if (octets.length !== 4 || octets.some((part) => !/^\d+$/.test(part) || Number(part) > 255)) {
+      errors.push(prefix + '.group must be an IPv4 address')
+    }
+    if (!Number.isInteger(stream.port) || stream.port < 1 || stream.port > 65535) {
+      errors.push(prefix + '.port must be 1..=65535')
+    }
+    if (!Number.isInteger(stream.payload_type) || stream.payload_type < 96 || stream.payload_type > 127) {
+      errors.push(prefix + '.payload_type must be 96..=127')
+    }
+    if (!Number.isInteger(stream.channels) || stream.channels < 1 || stream.channels > 8) {
+      errors.push(prefix + '.channels must be 1..=8')
+    }
+    if (stream.map.length !== stream.channels) {
+      errors.push(prefix + '.map length must equal channels')
+    }
+    if (stream.map.some((slot) => !Number.isInteger(slot) || slot < 0)) {
+      errors.push(prefix + '.map entries must be non-negative integers')
+    }
+    const endpoint = stream.group + ':' + String(stream.port)
+    if (endpoints.has(endpoint)) {
+      errors.push(prefix + ' duplicates endpoint ' + endpoint)
+    }
+    endpoints.add(endpoint)
+  })
+  return errors
+}
+
+/** API 工厂（单测注入假 client）。 */
+export interface Aes67Api {
+  getInput(): Promise<Aes67InputSnapshot>
+  putInput(settings: Aes67InputSettings, apply: boolean): Promise<Aes67PutReceipt>
+  getSap(): Promise<Aes67SapSnapshot>
+}
+
+/** 用共享 ApiClient 构造。 */
+export function createAes67Api(client: ApiClient): Aes67Api {
+  return {
+    async getInput(): Promise<Aes67InputSnapshot> {
+      const body = await client.get<unknown>(AES67_PATHS.input)
+      return parseInputSnapshot(body)
+    },
+    async putInput(settings: Aes67InputSettings, apply: boolean): Promise<Aes67PutReceipt> {
+      const body = await client.put<unknown>(AES67_PATHS.input, { config: settings, apply })
+      return parsePutReceipt(body)
+    },
+    async getSap(): Promise<Aes67SapSnapshot> {
+      const body = await client.get<unknown>(AES67_PATHS.sap)
+      return parseSapSnapshot(body)
+    }
+  }
+}

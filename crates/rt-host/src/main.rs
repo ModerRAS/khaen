@@ -71,6 +71,9 @@
 //! | `KHAEN_AES67_PAYLOAD_TYPE` | `96` | 期望的 RTP 动态 payload type（96..=127） |
 //! | `KHAEN_AES67_CHANNELS` | `2` | RTP 流声道数 |
 //! | `KHAEN_AES67_MAP` | `0,1` | RTP 声道 → 输出声道位置（逗号分隔，长度必须等于 RTP 声道数） |
+//! | `KHAEN_AES67_SDP` | 未设置 | 单流参数改从 SDP 文件读取（与标量 AES67 env 冲突 fail-closed） |
+//! | `KHAEN_AES67_ADDITIONAL_STREAMS` | 未设置 | 额外 AES67 流的 JSON 数组（旧多流配置；与 `KHAEN_AES67_INPUT_FILE` 互斥） |
+//! | `KHAEN_AES67_INPUT_FILE` | 未设置 | 完整多流设置文件（`khaen-aes67-input/v1`；daemon 的「AES67 输入」页写入，优先级最高） |
 //! | `KHAEN_JITTER_FRAMES` | `192` | 首块预填抖动水位（媒体帧；0 = 不预填） |
 //! | `KHAEN_PLAN` | 未设置 | 方案文件路径（ABI v3）；未设置时按 `KHAEN_UNLOADED` 策略运行 |
 //! | `KHAEN_UNLOADED` | `silence` | 未加载方案时的策略：`silence`（fail-closed）或 `passthrough` |
@@ -658,14 +661,89 @@ mod app {
             bytes,
         })
     }
-    pub fn build_settings() -> Result<Settings, ConfigError> {
-        let alsa_device = env_string("KHAEN_ALSA_DEVICE", "default")?;
-        let sample_rate: u32 = env_parse("KHAEN_SAMPLE_RATE", 48_000)?;
-        let block_frames: usize = env_parse("KHAEN_BLOCK_FRAMES", 128)?;
-        let channels: usize = env_parse("KHAEN_CHANNELS", 2)?;
-        // IO I1：输入/输出宽度可分开启动；KHAEN_CHANNELS 仍同时设置两者（向后兼容）。
-        let input_channels: usize = env_parse("KHAEN_INPUT_CHANNELS", channels)?;
-        let output_channels: usize = env_parse("KHAEN_OUTPUT_CHANNELS", channels)?;
+
+    /// 读取 KHAEN_AES67_INPUT_FILE（大小/UTF-8/JSON 校验），返回解析结果、原文与 sha256。
+    pub(crate) fn read_input_settings_file(
+        path: &str,
+    ) -> Result<(khaen_host::InputSettings, String, String), ConfigError> {
+        const MAX_BYTES: u64 = khaen_host::MAX_AES67_INPUT_FILE_BYTES;
+        let metadata = std::fs::metadata(path).map_err(|error| {
+            ConfigError::new(format!(
+                "KHAEN_AES67_INPUT_FILE {path} cannot stat: {error}"
+            ))
+        })?;
+        if !metadata.is_file() {
+            return Err(ConfigError::new(format!(
+                "KHAEN_AES67_INPUT_FILE {path} is not a regular file"
+            )));
+        }
+        if metadata.len() > MAX_BYTES {
+            return Err(ConfigError::new(format!(
+                "KHAEN_AES67_INPUT_FILE {path} is {} bytes, limit {MAX_BYTES}",
+                metadata.len()
+            )));
+        }
+        let bytes = std::fs::read(path).map_err(|error| {
+            ConfigError::new(format!(
+                "KHAEN_AES67_INPUT_FILE {path} cannot read: {error}"
+            ))
+        })?;
+        let text = String::from_utf8(bytes.clone()).map_err(|_| {
+            ConfigError::new(format!("KHAEN_AES67_INPUT_FILE {path} is not valid UTF-8"))
+        })?;
+        let settings = khaen_host::InputSettings::from_json(&text).map_err(|error| {
+            ConfigError::new(format!(
+                "KHAEN_AES67_INPUT_FILE {path} is invalid: {}",
+                error.message()
+            ))
+        })?;
+        let sha256 = khaen_core::sha256::sha256_hex(&bytes);
+        Ok((settings, text, sha256))
+    }
+
+    /// 解析 AES67 输入：优先设置文件（KHAEN_AES67_INPUT_FILE），否则 SDP/env。
+    fn build_aes67_inputs(
+        sample_rate: u32,
+        block_frames: usize,
+        input_channels: usize,
+    ) -> Result<(Aes67InputConfig, Vec<Aes67InputConfig>, Aes67InputSource), ConfigError> {
+        let jitter_frames: usize = env_parse("KHAEN_JITTER_FRAMES", 192)?;
+        if let Some(path) = env_optional(khaen_host::AES67_INPUT_FILE_ENV) {
+            if env_optional("KHAEN_AES67_SDP").is_some() {
+                return Err(ConfigError::new(
+                    "KHAEN_AES67_INPUT_FILE cannot be combined with KHAEN_AES67_SDP; choose one input source",
+                ));
+            }
+            if env_optional("KHAEN_AES67_ADDITIONAL_STREAMS").is_some() {
+                return Err(ConfigError::new(
+                    "KHAEN_AES67_INPUT_FILE cannot be combined with KHAEN_AES67_ADDITIONAL_STREAMS; the settings file already lists every stream",
+                ));
+            }
+            for legacy in [
+                "KHAEN_AES67_GROUP",
+                "KHAEN_AES67_PORT",
+                "KHAEN_AES67_PAYLOAD_TYPE",
+                "KHAEN_AES67_CHANNELS",
+                "KHAEN_AES67_MAP",
+            ] {
+                if env_optional(legacy).is_some() {
+                    eprintln!(
+                        "khaen-rt-host: {legacy} is ignored because KHAEN_AES67_INPUT_FILE is set"
+                    );
+                }
+            }
+            let (settings, _text, sha256) = read_input_settings_file(&path)?;
+            let runtime = settings
+                .build_runtime(sample_rate, block_frames, input_channels, jitter_frames)
+                .map_err(|error| {
+                    ConfigError::new(format!(
+                        "KHAEN_AES67_INPUT_FILE {path} is invalid: {}",
+                        error.message()
+                    ))
+                })?;
+            let input_source = Aes67InputSource::Settings { path, sha256 };
+            return Ok((runtime.primary, runtime.additional, input_source));
+        }
 
         // IO I2a：可选 SDP 文件作为 AES67 单流参数来源。显式 env 与 SDP 冲突时
         // fail-closed，不静默让其中一边获胜。SDP 只解析；设备/网络动作仍由 host 接收器做。
@@ -772,23 +850,6 @@ mod app {
                     )
                 }
             };
-        let jitter_frames: usize = env_parse("KHAEN_JITTER_FRAMES", 192)?;
-        let run_seconds: u64 = env_parse("KHAEN_RUN_SECONDS", 0)?;
-        let stats_every: u64 = env_parse("KHAEN_STATS_EVERY_BLOCKS", 4000)?;
-        let status_file = env_optional("KHAEN_STATUS_FILE").map(PathBuf::from);
-        let plan_path = env_optional("KHAEN_PLAN").map(PathBuf::from);
-        // 控制通道：非法值按配置错误处理（不静默回退，避免"以为开了其实没开"）。
-        let control = ControlConfig::from_env().map_err(|err| ConfigError::new(err.message()))?;
-        let start_muted = env_bool("KHAEN_START_MUTED", true)?;
-        let unloaded = match env_string("KHAEN_UNLOADED", "silence")?.as_str() {
-            "silence" => UnloadedPolicy::Silence,
-            "passthrough" => UnloadedPolicy::Passthrough,
-            other => {
-                return Err(ConfigError::new(format!(
-                    "KHAEN_UNLOADED must be silence or passthrough, got {other:?}"
-                )))
-            }
-        };
 
         let input = Aes67InputConfig {
             multicast_addr: group,
@@ -824,6 +885,36 @@ mod app {
             }
             None => Vec::new(),
         };
+        Ok((input, additional_inputs, input_source))
+    }
+
+    pub fn build_settings() -> Result<Settings, ConfigError> {
+        let alsa_device = env_string("KHAEN_ALSA_DEVICE", "default")?;
+        let sample_rate: u32 = env_parse("KHAEN_SAMPLE_RATE", 48_000)?;
+        let block_frames: usize = env_parse("KHAEN_BLOCK_FRAMES", 128)?;
+        let channels: usize = env_parse("KHAEN_CHANNELS", 2)?;
+        // IO I1：输入/输出宽度可分开启动；KHAEN_CHANNELS 仍同时设置两者（向后兼容）。
+        let input_channels: usize = env_parse("KHAEN_INPUT_CHANNELS", channels)?;
+        let output_channels: usize = env_parse("KHAEN_OUTPUT_CHANNELS", channels)?;
+        let (input, additional_inputs, input_source) =
+            build_aes67_inputs(sample_rate, block_frames, input_channels)?;
+        let run_seconds: u64 = env_parse("KHAEN_RUN_SECONDS", 0)?;
+        let stats_every: u64 = env_parse("KHAEN_STATS_EVERY_BLOCKS", 4000)?;
+        let status_file = env_optional("KHAEN_STATUS_FILE").map(PathBuf::from);
+        let plan_path = env_optional("KHAEN_PLAN").map(PathBuf::from);
+        // 控制通道：非法值按配置错误处理（不静默回退，避免"以为开了其实没开"）。
+        let control = ControlConfig::from_env().map_err(|err| ConfigError::new(err.message()))?;
+        let start_muted = env_bool("KHAEN_START_MUTED", true)?;
+        let unloaded = match env_string("KHAEN_UNLOADED", "silence")?.as_str() {
+            "silence" => UnloadedPolicy::Silence,
+            "passthrough" => UnloadedPolicy::Passthrough,
+            other => {
+                return Err(ConfigError::new(format!(
+                    "KHAEN_UNLOADED must be silence or passthrough, got {other:?}"
+                )))
+            }
+        };
+
         // IO I4b：可选 ALSA 采集输入（Some = 用本机 capture 替代 AES67 收包）。
         // 与 SDP/多流互斥：两套输入来源同时配置会含糊，按配置错误拒绝而不是静默忽略。
         let capture = match env_optional("KHAEN_ALSA_CAPTURE") {
@@ -836,6 +927,11 @@ mod app {
                 if env_optional("KHAEN_AES67_ADDITIONAL_STREAMS").is_some() {
                     return Err(ConfigError::new(
                         "KHAEN_ALSA_CAPTURE cannot be combined with KHAEN_AES67_ADDITIONAL_STREAMS; choose one input source",
+                    ));
+                }
+                if env_optional(khaen_host::AES67_INPUT_FILE_ENV).is_some() {
+                    return Err(ConfigError::new(
+                        "KHAEN_ALSA_CAPTURE cannot be combined with KHAEN_AES67_INPUT_FILE; choose one input source",
                     ));
                 }
                 let capture_channels: usize =
@@ -1896,6 +1992,45 @@ mod tests {
         assert_eq!(error.code(), app::STARTUP_PLAN_REJECTED);
         assert_eq!(error.exit_code(), 1);
         assert!(error.message().contains("lanes"), "{}", error.message());
+    }
+
+    #[test]
+    fn input_settings_file_builds_two_same_port_streams() {
+        let path = std::env::temp_dir().join(format!(
+            "khaen-aes67-input-{}-{}.json",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let text = r#"{
+  "schema": "khaen-aes67-input/v1",
+  "streams": [
+    {"group":"239.69.16.150","port":5004,"payload_type":96,"channels":8,"map":[0,1,2,3,4,5,6,7]},
+    {"group":"239.69.16.151","port":5004,"payload_type":96,"channels":8,"map":[8,9,10,11,12,13,14,15],"name":"NSP height"}
+  ]
+}"#;
+        std::fs::write(&path, text).expect("write settings");
+        let (settings, raw, sha256) =
+            app::read_input_settings_file(path.to_str().expect("utf8 path"))
+                .unwrap_or_else(|error| panic!("{}", error.message()));
+        assert_eq!(raw, text);
+        assert_eq!(sha256.len(), 64);
+        let runtime = settings
+            .build_runtime(48_000, 128, 22, 192)
+            .expect("runtime inputs");
+        assert_eq!(
+            runtime.primary.multicast_addr,
+            std::net::Ipv4Addr::new(239, 69, 16, 150)
+        );
+        assert_eq!(runtime.additional.len(), 1);
+        assert_eq!(
+            runtime.additional[0].multicast_addr,
+            std::net::Ipv4Addr::new(239, 69, 16, 151)
+        );
+        assert_eq!(
+            runtime.additional[0].channels_map,
+            (8..16).collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

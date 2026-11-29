@@ -97,6 +97,10 @@ const USED: Array<{ method: string; path: string; where: string }> = [
   // §5 /api/channels 数据面热重配
   { method: 'GET', path: '/api/channels', where: '方案与声道页/路由当前值' },
   { method: 'PUT', path: '/api/channels', where: '热重配 prepare/commit/abort' },
+  // §5.6 AES67 输入设置与 SAP 发现
+  { method: 'GET', path: '/api/aes67/input', where: 'AES67 输入设置页（快照）' },
+  { method: 'PUT', path: '/api/aes67/input', where: 'AES67 输入设置页（保存/应用）' },
+  { method: 'GET', path: '/api/aes67/sap', where: 'AES67 输入设置页（SAP 发现）' },
   // §6 方案上传
   { method: 'POST', path: '/api/plan/upload', where: '方案文件上传' },
   // §7 校准

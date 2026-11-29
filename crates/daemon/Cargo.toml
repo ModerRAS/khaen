@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 khaen-core = { path = "../core" }
 khaen-host = { path = "../host" }
+# SAP 发现（RFC 2974）与 SDP→输入描述符：控制面只读发现，不碰实时音频路径。
+khaen-aoip-aes67 = { path = "../aoip-aes67" }
 # 校准 job 生产后端（T70h-b）：JobManager 状态机 + 离线闭环 backend（daemon 生产代码依赖）。
 khaen-calibration = { path = "../calibration" }
 # job 索引持久化（daemon 自己的审计缓存，state 目录下的 jobs-index.json）。

@@ -1,0 +1,52 @@
+/**
+ * i18n 分片：AES67 输入设置页（zh-CN）。
+ * 顶层命名空间 aes67Page.* 由本文件独占。
+ */
+export default {
+  aes67Page: {
+    title: 'AES67 输入',
+    subtitle: '配置多路 AES67 接收流与通道映射；SAP 只做发现，应用设置需要重启 rt-host（当前多流热重配未实现）。',
+    reload: '重新读取',
+    currentTitle: '当前设置',
+    currentDesc: '来自 daemon 的设置文件（/api/aes67/input）；文件不存在时显示原因，不伪造流表。',
+    fileState: '设置文件',
+    fileExists: '存在',
+    fileMissing: '不存在',
+    applyCapability: '自动应用',
+    applyAllowed: '允许：保存后可重启 rt-host',
+    applyDisabled: '未启用：只能保存，需手动重启',
+    streamsTitle: '输入流与通道映射',
+    streamsDesc: '第一路是主流，其余为额外流；map 是 RTP 声道 → 输入总线槽位（0 起始），槽位不能越界。',
+    addStream: '添加流',
+    stream: '流',
+    remove: '删除',
+    group: '组播组',
+    port: '端口',
+    payloadType: 'PT',
+    channels: 'RTP 声道',
+    map: '通道映射（逗号分隔）',
+    name: '名称',
+    namePlaceholder: '可选标签',
+    defaultStreamName: 'AES67 流',
+    saveDraft: '保存',
+    saveAndRestart: '保存并重启 rt-host',
+    unsaved: '有未保存修改',
+    applied: '已保存并重启 rt-host',
+    savedNotApplied: '已保存；重启 rt-host 后生效',
+    applyFailed: '保存成功但重启失败，设置尚未生效',
+    keepAtLeastOne: '至少保留一路输入流',
+    confirmRestart: '将保存设置并重启 khaen-rt-host。输入流拓扑变化需要重启数据面，重启期间静音。',
+    confirmRestartTitle: '应用 AES67 设置',
+    confirm: '应用',
+    sapTitle: 'SAP 发现',
+    sapDesc: '监听 RFC 2974 SAP 通告，列出可用的发送端；点“添加”只写入草稿，不自动应用。',
+    refreshSap: '刷新发现',
+    sapUnavailable: 'SAP 监听不可用',
+    sapName: '会话名',
+    sapProfile: 'SDP 描述',
+    sapKey: 'SAP key',
+    sapAdd: '添加',
+    sapEmpty: '未发现 SAP 会话（发送端可能在广播中，稍后刷新）。',
+    profileUnavailable: 'SDP 无法解析为输入描述符'
+  }
+}

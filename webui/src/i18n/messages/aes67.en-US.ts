@@ -1,0 +1,52 @@
+/**
+ * i18n shard: AES67 input settings page (en-US).
+ * Top-level namespace aes67Page.* is owned by this file.
+ */
+export default {
+  aes67Page: {
+    title: 'AES67 input',
+    subtitle: 'Configure multiple AES67 receive streams and channel maps. SAP only discovers senders; applying settings restarts rt-host (multi-stream hot reconfiguration is not implemented).',
+    reload: 'Reload',
+    currentTitle: 'Current settings',
+    currentDesc: 'Settings file reported by the daemon (/api/aes67/input); when the file is missing the reason is shown instead of a fabricated stream list.',
+    fileState: 'Settings file',
+    fileExists: 'exists',
+    fileMissing: 'missing',
+    applyCapability: 'Automatic apply',
+    applyAllowed: 'allowed: save can restart rt-host',
+    applyDisabled: 'disabled: save only, restart manually',
+    streamsTitle: 'Input streams and channel maps',
+    streamsDesc: 'The first stream is primary, the rest are additional. map is RTP channel -> input-bus slot (0-based); slots must be in range.',
+    addStream: 'Add stream',
+    stream: 'Stream',
+    remove: 'Remove',
+    group: 'Group',
+    port: 'Port',
+    payloadType: 'PT',
+    channels: 'RTP channels',
+    map: 'Channel map (comma separated)',
+    name: 'Name',
+    namePlaceholder: 'optional label',
+    defaultStreamName: 'AES67 stream',
+    saveDraft: 'Save',
+    saveAndRestart: 'Save and restart rt-host',
+    unsaved: 'Unsaved changes',
+    applied: 'Saved and restarted rt-host',
+    savedNotApplied: 'Saved; takes effect after rt-host restart',
+    applyFailed: 'Saved, but restart failed; settings are not active',
+    keepAtLeastOne: 'Keep at least one input stream',
+    confirmRestart: 'This saves the settings and restarts khaen-rt-host. Stream topology changes require a data-plane restart; output stays muted during the restart.',
+    confirmRestartTitle: 'Apply AES67 settings',
+    confirm: 'Apply',
+    sapTitle: 'SAP discovery',
+    sapDesc: 'Listens for RFC 2974 SAP announcements and lists reachable senders; Add only writes a draft, it does not apply automatically.',
+    refreshSap: 'Refresh discovery',
+    sapUnavailable: 'SAP listener unavailable',
+    sapName: 'Session name',
+    sapProfile: 'SDP descriptor',
+    sapKey: 'SAP key',
+    sapAdd: 'Add',
+    sapEmpty: 'No SAP sessions discovered yet (the sender may still be announcing; refresh later).',
+    profileUnavailable: 'SDP cannot be parsed into an input profile'
+  }
+}

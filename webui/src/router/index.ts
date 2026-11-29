@@ -23,6 +23,7 @@ import ModeView from '@/views/ModeView.vue'
 import LayoutView from '@/views/LayoutView.vue'
 import SpeakerLayoutView from '@/views/SpeakerLayoutView.vue'
 import FormatView from '@/views/FormatView.vue'
+import Aes67View from '@/views/Aes67View.vue'
 import ChannelsView from '@/views/ChannelsView.vue'
 import RoutingView from '@/views/RoutingView.vue'
 import CalibrationView from '@/views/CalibrationView.vue'
@@ -63,6 +64,7 @@ export const navItems: NavItem[] = [
   { name: 'volume', path: '/volume', titleKey: 'nav.volume', icon: 'Headset', group: 'main' },
   { name: 'mode', path: '/mode', titleKey: 'nav.mode', icon: 'SwitchButton', group: 'main' },
   { name: 'channels', path: '/channels', titleKey: 'nav.channels', icon: 'Files', group: 'main' },
+  { name: 'aes67', path: '/aes67', titleKey: 'nav.aes67', icon: 'Connection', group: 'main' },
   { name: 'routing', path: '/routing', titleKey: 'nav.routing', icon: 'Share', group: 'main' },
   { name: 'layout', path: '/layout', titleKey: 'nav.layout', icon: 'Grid', group: 'main' },
   { name: 'speakers', path: '/speakers', titleKey: 'nav.speakers', icon: 'Connection', group: 'main' },
@@ -118,6 +120,12 @@ const routes: RouteRecordRaw[] = [
         name: 'channels',
         component: ChannelsView,
         meta: { requiresAuth: true, titleKey: 'nav.channels' }
+      },
+      {
+        path: 'aes67',
+        name: 'aes67',
+        component: Aes67View,
+        meta: { requiresAuth: true, titleKey: 'nav.aes67' }
       },
       {
         path: 'routing',
