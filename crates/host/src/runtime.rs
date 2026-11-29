@@ -378,12 +378,28 @@ impl UdpPacketSource {
         } else {
             SocketAddrV4::new(input.multicast_addr, input.port)
         };
-        let socket = UdpSocket::bind(local).map_err(|err| {
-            ReceiverError::new(
-                codes::RECEIVER_BIND,
-                format!("bind udp {local} failed: {err}"),
-            )
-        })?;
+        let socket = if multicast {
+            #[cfg(target_os = "linux")]
+            {
+                bind_reusable_multicast_socket(local)?
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                UdpSocket::bind(local).map_err(|err| {
+                    ReceiverError::new(
+                        codes::RECEIVER_BIND,
+                        format!("bind udp {local} failed: {err}"),
+                    )
+                })?
+            }
+        } else {
+            UdpSocket::bind(local).map_err(|err| {
+                ReceiverError::new(
+                    codes::RECEIVER_BIND,
+                    format!("bind udp {local} failed: {err}"),
+                )
+            })?
+        };
         let timeout = Duration::from_millis(receiver.recv_timeout_ms.max(1));
         socket.set_read_timeout(Some(timeout)).map_err(|err| {
             ReceiverError::new(
@@ -432,6 +448,45 @@ impl PacketSource for UdpPacketSource {
     fn rcvbuf_applied(&self) -> bool {
         self.rcvbuf_applied
     }
+}
+
+/// Linux 组播收包 socket：允许同一 UDP 端口上多个组播组（NSP 16.150/16.151:5004）。
+///
+/// 默认 std UdpSocket::bind 不允许两个 socket bind 同一端口；NSP 两路流用同一端口，
+/// 必须 SO_REUSEADDR。又因为 Linux 的 IP_MULTICAST_ALL 默认会把本机加入的所有组播组
+/// 都投递给每个同端口 socket，这里显式置 0，保证流 0 只收 16.150、流 1 只收 16.151。
+/// 只影响组播路径；单播/非 Linux 仍走 std bind。
+#[cfg(target_os = "linux")]
+fn bind_reusable_multicast_socket(local: SocketAddrV4) -> Result<UdpSocket, ReceiverError> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|err| {
+        ReceiverError::new(
+            codes::RECEIVER_BIND,
+            format!("create udp socket for {local} failed: {err}"),
+        )
+    })?;
+    socket.set_reuse_address(true).map_err(|err| {
+        ReceiverError::new(
+            codes::RECEIVER_SOCKET,
+            format!("set SO_REUSEADDR for {local} failed: {err}"),
+        )
+    })?;
+    let address: SocketAddr = local.into();
+    socket.bind(&address.into()).map_err(|err| {
+        ReceiverError::new(
+            codes::RECEIVER_BIND,
+            format!("bind udp {local} failed: {err}"),
+        )
+    })?;
+    // 每个流的 socket 只接受自己显式 join 的组；否则同端口两个 socket 会互相收到对方组。
+    socket.set_multicast_all_v4(false).map_err(|err| {
+        ReceiverError::new(
+            codes::RECEIVER_SOCKET,
+            format!("set IP_MULTICAST_ALL=0 for {local} failed: {err}"),
+        )
+    })?;
+    Ok(socket.into())
 }
 
 /// best-effort 设置 SO_RCVBUF：Linux 用平台 FFI（std 没有 setsockopt），其它平台不生效。
@@ -2726,3 +2781,18 @@ pub struct ReconfigureFailure {
 /// Linux 上可直接出声的运行时（真实 ALSA PCM）。
 #[cfg(target_os = "linux")]
 pub type LinuxRuntime = Runtime<crate::alsa_backend::AlsaPcm>;
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_multicast_tests {
+    use super::*;
+
+    #[test]
+    fn same_port_multicast_sockets_bind_with_reuse() {
+        let first = bind_reusable_multicast_socket(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+            .expect("first multicast socket");
+        let port = first.local_addr().expect("first local addr").port();
+        let second = bind_reusable_multicast_socket(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))
+            .expect("second socket on the same port");
+        assert_eq!(second.local_addr().expect("second local addr").port(), port);
+    }
+}

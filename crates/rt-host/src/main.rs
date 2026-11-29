@@ -1129,7 +1129,7 @@ mod app {
         let device = &status.device;
         println!(
             "blocks={} recv_pkts={} fill={} underruns={} xruns={} out_errors={} \
-             state={} device_state={} pcm={} absent_since={:?} reopen_attempts={} \
+             state={} device_state={} supervisor_state={} absent_since={:?} reopen_attempts={} \
              plan_rate={} device_rate={:?} rate_asserted={} graph={:?} last_error={:?}",
             status.blocks,
             status.receiver.packets_received,
@@ -1138,12 +1138,12 @@ mod app {
             status.output.xruns,
             status.output_errors,
             status.state.as_str(),
-            device.state.as_str(),
             if lifecycle.is_absent() {
                 "absent"
             } else {
                 "present"
             },
+            device.state.as_str(),
             lifecycle.absent_since_ms(),
             lifecycle.reopen_attempts(),
             status.plan_rate,

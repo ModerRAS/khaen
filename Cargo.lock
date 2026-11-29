@@ -459,6 +459,7 @@ dependencies = [
  "khaen-asrc",
  "khaen-core",
  "serde_json",
+ "socket2",
 ]
 
 [[package]]
