@@ -1334,6 +1334,83 @@ mod asrc_unit_tests {
         assert_eq!(input.stats().asrc_bypasses, 1);
     }
 
+    /// ASRC 路径同样会在欠载后把 read_frame 推前；旧时间戳包仍会 late，
+    /// 连续 4 个后才重锚。这个测试锁定“ASRC 吸收漂移，但不吸收断流时间线”的边界。
+    #[test]
+    fn asrc_underrun_still_late_reanchors() {
+        let mut input =
+            Aes67Input::new_with_asrc(config(), Some(Interpolation::Poly)).expect("input");
+        let packet_frames = input.config().block_frames;
+        let samples = vec![0i32; packet_frames * input.config().channels];
+
+        // 先喂 4 包，满足 ASRC 的预填目标（2 x block_frames）。
+        for index in 0..4u16 {
+            let timestamp = u32::from(index) * packet_frames as u32;
+            let packet = tests_packet(index, timestamp, &samples);
+            assert!(matches!(
+                input.feed_packet(&packet),
+                Ok(FeedOutcome::Accepted { .. })
+            ));
+        }
+        let mut out = vec![0.0f32; input.samples_per_block()];
+        assert_eq!(input.fill_block(&mut out).status, BlockStatus::Filled);
+
+        // 不再喂包，让 ASRC 路径连续欠载；read_frame 会继续前进。
+        let threshold = input.late_reanchor_threshold();
+        for _ in 0..64 {
+            if input.read_frame > 2 * threshold {
+                break;
+            }
+            let _ = input.fill_block(&mut out);
+        }
+        assert!(
+            input.read_frame > 2 * threshold,
+            "read_frame={} threshold={}",
+            input.read_frame,
+            threshold
+        );
+        let read_before = input.read_frame;
+
+        // 4 个连续旧时间戳包：前 3 个 late，第 4 个重锚。
+        for sequence in 4..7u16 {
+            let packet = tests_packet(sequence, 0, &samples);
+            assert!(matches!(
+                input.feed_packet(&packet),
+                Ok(FeedOutcome::Late { .. })
+            ));
+        }
+        let packet = tests_packet(7, 0, &samples);
+        assert!(matches!(
+            input.feed_packet(&packet),
+            Ok(FeedOutcome::Reanchored { .. })
+        ));
+        assert!(input.read_frame < read_before);
+        assert_eq!(input.stats().late, 3);
+        assert_eq!(input.stats().reanchors, 1);
+        assert_eq!(input.stats().asrc_bypasses, 0);
+        assert!(input.asrc_enabled());
+        assert!(input.asrc_status().is_some());
+
+        // 重锚后喂 3 包（0 已被第 4 个旧包接受，再补 128/256），应恢复输出。
+        for (sequence, timestamp) in [(8u16, 128u32), (9, 256), (10, 384)] {
+            let packet = tests_packet(sequence, timestamp, &samples);
+            assert!(matches!(
+                input.feed_packet(&packet),
+                Ok(FeedOutcome::Accepted { .. })
+            ));
+        }
+        assert_eq!(input.fill_block(&mut out).status, BlockStatus::Filled);
+    }
+
+    #[test]
+    fn low_latency_target_keeps_ring_capacity_bounded() {
+        let mut config = config();
+        config.jitter_target_frames = 192;
+        let capacity = config.capacity_frames().expect("capacity");
+        assert_eq!(capacity, 512);
+        assert_eq!(asrc_target_fill(&config, capacity), 192);
+    }
+
     /// 组一个最小 RTP 包（测试用；与 integration test 的构造保持同一格式）。
     fn tests_packet(sequence: u16, timestamp: u32, samples: &[i32]) -> Vec<u8> {
         let mut bytes = vec![0u8; RTP_HEADER_LEN + samples.len() * L24_SAMPLE_BYTES];
