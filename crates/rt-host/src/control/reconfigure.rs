@@ -897,6 +897,7 @@ impl ChannelsState {
                     "overruns": stats.overruns,
                     "lost": stats.lost,
                     "late": stats.late,
+                    "reanchors": stats.reanchors,
                     "malformed": stats.malformed,
                     "foreign_payloads": stats.foreign_payloads,
                     "ssrc": stats.ssrc,

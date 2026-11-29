@@ -1129,6 +1129,7 @@ impl ControlCore {
                 "frames_filled": status.input.frames_filled,
                 "lost": status.input.lost,
                 "late": status.input.late,
+                "reanchors": status.input.reanchors,
                 "underruns": status.input.underruns,
                 "overruns": status.input.overruns,
                 "malformed": status.input.malformed,

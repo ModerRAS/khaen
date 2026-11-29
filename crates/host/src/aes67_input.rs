@@ -47,6 +47,8 @@
 //! - `poly`：rubato Async + Cubic 多项式插值（默认推荐，±500 ppm 近 1:1 足够）；
 //! - `sinc`：rubato Async + sinc 抗混叠插值（更高成本/延迟的备用）；
 //! - 非法值按配置错误处理（不静默回退）；
+//! - 播放游标明显超前（连续 late，例如欠载后游标继续前进或发送端时间线台阶）时，按
+//!   当前包重建时间线并累计 [Aes67InputStats::reanchors]；小范围乱序仍按 late 丢弃。
 //! - ASRC 处理失败时本块自动回退到原输入路径并累计 [Aes67InputStats::asrc_bypasses]，
 //!   fail-closed 语义不变（欠载仍整块静音、不输出半块）；换流（SSRC/时间戳跳变）会 reset
 //!   重采样器与控制环路并重新尝试启用。
@@ -97,6 +99,13 @@ pub const MAX_RTP_CHANNELS: usize = 8;
 pub const MAX_OUTPUT_CHANNELS: usize = 64;
 /// 时间戳跳变阈值（秒）：与上一包时间戳偏离超过该值视为新流并重置。
 pub const TS_JUMP_RESET_SEC: u32 = 10;
+/// 连续 late 的播放游标超前阈值（块数）：超过该值才重建时间线。
+///
+/// 正常乱序/单包迟到不应触发重锚；只有播放游标已经跑过 RTP 时间戳一截（例如欠载后
+/// 继续前进、或发送端时间线台阶）才值得清环重来。4 块在 48k/128 帧下约 10.7 ms。
+const LATE_REANCHOR_BLOCK_FRAMES: u64 = 4;
+/// 连续 late 包数达到该值才重锚；防止单个重复/迟到的旧包把时间线拉回去。
+const LATE_REANCHOR_STREAK: u32 = 4;
 /// ASRC 开关环境变量：`off`（默认）|`poly`|`sinc`，大小写不敏感。
 pub const ASRC_ENV: &str = "KHAEN_ASRC";
 /// ASRC 默认目标水位（块数）：2 块 ≈ 5.3 ms @128 帧；host 实际取 min(该值, 环容量/2)。
@@ -299,6 +308,11 @@ pub enum FeedOutcome {
         /// 本包帧数。
         frames: usize,
     },
+    /// 播放游标已远离 RTP 时间戳：按本包重建时间线后写入（连续 late 的自愈）。
+    Reanchored {
+        /// 本包帧数。
+        frames: usize,
+    },
     /// 重复包（与最近序号相同），丢弃。
     Duplicate,
     /// 过期包（帧号已低于播放游标，或早于锚点），丢弃。
@@ -322,6 +336,7 @@ impl FeedOutcome {
             FeedOutcome::Accepted { .. } => "accepted",
             FeedOutcome::Restarted { .. } => "restarted",
             FeedOutcome::TimestampJump { .. } => "timestamp_jump",
+            FeedOutcome::Reanchored { .. } => "reanchored",
             FeedOutcome::Duplicate => "duplicate",
             FeedOutcome::Late { .. } => "late",
             FeedOutcome::Overflow { .. } => "overflow",
@@ -413,6 +428,8 @@ pub struct Aes67InputStats {
     pub lost: u64,
     /// 过期丢弃的包数。
     pub late: u64,
+    /// 播放游标超前触发的时间线重锚次数（连续 late 的自愈；不是丢包）。
+    pub reanchors: u64,
     /// 欠载/预热静音块数（每次 fill_block 未填满一块即 +1）。
     pub underruns: u64,
     /// 抖动环窗口溢出丢弃的包数。
@@ -480,6 +497,8 @@ pub struct Aes67Input {
     missing: [u16; MISSING_TRACK_PACKETS],
     /// 缺口表当前条目数。
     missing_len: usize,
+    /// 连续被判 late 的包数（连续 late 自愈用；接受/换流时清零）。
+    late_streak: u32,
     /// 累积统计（jitter_fill/ssrc/asrc 在快照时填）。
     stats: Aes67InputStats,
     /// 可选 ASRC：None = KHAEN_ASRC=off；Some 时 fill_block 走重采样路径。
@@ -553,6 +572,7 @@ impl Aes67Input {
             last_seq: None,
             missing: [0u16; MISSING_TRACK_PACKETS],
             missing_len: 0,
+            late_streak: 0,
             stats: Aes67InputStats::default(),
             asrc,
             #[cfg(test)]
@@ -667,6 +687,27 @@ impl Aes67Input {
         } else {
             self.restart_stream(header.ssrc, header.timestamp);
         }
+
+        // 重复序号先于连续 late 判定处理：重复旧包不能触发时间线重锚。
+        if self.last_seq == Some(header.sequence) {
+            self.stats.duplicates = self.stats.duplicates.saturating_add(1);
+            return Ok(FeedOutcome::Duplicate);
+        }
+
+        // 连续 late 的自愈：播放游标已经明显跑过 RTP 时间戳时，继续丢包只会永久 late；
+        // 连续 4 个这样的包后按本包重建时间线并接受它。小范围乱序（lead 不超过 4 块）
+        // 仍按原 late 语义丢弃；单个重复/迟到的旧包不会把时间线拉回去。
+        let offset_before = i64::from(header.timestamp.wrapping_sub(self.ts0) as i32);
+        let threshold = self.late_reanchor_threshold();
+        let late_lead = i128::from(self.read_frame) - i128::from(offset_before);
+        if self.read_frame > threshold && late_lead > i128::from(threshold) {
+            self.late_streak = self.late_streak.saturating_add(1);
+            if self.late_streak >= LATE_REANCHOR_STREAK {
+                self.stats.reanchors = self.stats.reanchors.saturating_add(1);
+                self.restart_stream(header.ssrc, header.timestamp);
+                restart = Some(RestartKind::Late);
+            }
+        }
         self.last_ts = Some(header.timestamp);
 
         // 序号缺口估算：前向跳变登记缺口（lost += gap）；乱序补齐时回退 lost。
@@ -731,11 +772,13 @@ impl Aes67Input {
             self.set_valid(absolute);
         }
         self.stats.frames_received = self.stats.frames_received.saturating_add(frames_u64);
+        self.late_streak = 0;
         self.advance_watermark();
 
         Ok(match restart {
             Some(RestartKind::Ssrc) => FeedOutcome::Restarted { frames },
             Some(RestartKind::Timestamp) => FeedOutcome::TimestampJump { frames },
+            Some(RestartKind::Late) => FeedOutcome::Reanchored { frames },
             None => FeedOutcome::Accepted { frames },
         })
     }
@@ -948,6 +991,7 @@ impl Aes67Input {
         self.read_frame = 0;
         self.written_upto = 0;
         self.prefill_done = false;
+        self.late_streak = 0;
         // 换流后 ASRC 复位（清重采样器状态/控制器积分/bypass 标记），新流重新尝试启用。
         if let Some(state) = &mut self.asrc {
             state.asrc.reset();
@@ -1012,6 +1056,13 @@ impl Aes67Input {
         }
     }
 
+    /// 连续 late 时触发时间线重锚的阈值（帧）。
+    fn late_reanchor_threshold(&self) -> u64 {
+        (self.config.block_frames as u64)
+            .saturating_mul(LATE_REANCHOR_BLOCK_FRAMES)
+            .max(1)
+    }
+
     /// 时间戳跳变判定的有符号差（wrap 安全）。
     fn timestamp_step(previous: u32, current: u32) -> i64 {
         i64::from(current.wrapping_sub(previous) as i32)
@@ -1025,6 +1076,8 @@ enum RestartKind {
     Ssrc,
     /// 时间戳大跳变。
     Timestamp,
+    /// 播放游标超前（连续 late 自愈）。
+    Late,
 }
 
 /// 解析后的 RTP 头（本模块最小实现；字段只保留输入后端用到的部分）。
