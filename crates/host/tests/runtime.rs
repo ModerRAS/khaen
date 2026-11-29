@@ -1879,3 +1879,45 @@ fn user_mute_does_not_block_calibration_bypass_playback() {
     assert!(runtime.user_mute_requested());
     assert!(runtime.calibration_bypass());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn two_multicast_streams_share_one_udp_port() {
+    // NSP 生产是两路 8ch、同一 UDP 端口、不同组播组（239.69.16.150/151:5004）。
+    // 旧 std bind 会让第二路 EADDRINUSE；Linux 路径必须 SO_REUSEADDR + IP_MULTICAST_ALL=0。
+    let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("probe udp port");
+    let port = probe.local_addr().expect("probe addr").port();
+    drop(probe);
+
+    let receiver = ReceiverConfig::default();
+    let first = test_multicast_input(Ipv4Addr::new(239, 69, 99, 30), port);
+    let second = test_multicast_input(Ipv4Addr::new(239, 69, 99, 31), port);
+    let first_socket = UdpPacketSource::bind(&first, &receiver).expect("first multicast bind");
+    let second_socket = UdpPacketSource::bind(&second, &receiver).expect("second multicast bind");
+    assert_eq!(
+        first_socket.socket_addr().expect("first addr").port(),
+        port,
+        "first stream must bind the requested UDP port"
+    );
+    assert_eq!(
+        second_socket.local_addr().expect("second addr").port(),
+        port,
+        "second stream must bind the same UDP port"
+    );
+    // 不需要发包：本测试只锁定“同一端口可共存”，发包分发由 Linux 内核语义保证。
+}
+
+#[cfg(target_os = "linux")]
+fn test_multicast_input(group: Ipv4Addr, port: u16) -> Aes67InputConfig {
+    Aes67InputConfig {
+        multicast_addr: group,
+        port,
+        payload_type: 96,
+        sample_rate: 48_000,
+        channels: 8,
+        channels_map: (0..8).collect(),
+        output_channels: 8,
+        block_frames: 128,
+        jitter_target_frames: 192,
+    }
+}
