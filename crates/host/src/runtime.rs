@@ -608,6 +608,16 @@ impl Aes67Receiver {
         let handle = thread::Builder::new()
             .name(String::from("khaen-aes67-rx"))
             .spawn(move || {
+                // 收包线程的 RT 优先级是 opt-in；默认不设置（保持现有测试/平台行为）。
+                match khaen_core::realtime::init_current_thread_from_env("KHAEN_RX_RT_PRIORITY") {
+                    Ok(Some(priority)) => {
+                        eprintln!("khaen-aes67-rx: SCHED_FIFO priority {priority} requested")
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!("khaen-aes67-rx: realtime scheduling not applied: {error}")
+                    }
+                }
                 receiver_loop(source, producer, thread_stop, thread_counters, packet_bytes)
             })
             .map_err(|err| {

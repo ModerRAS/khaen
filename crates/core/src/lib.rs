@@ -3,6 +3,7 @@
 pub mod crc32c;
 pub mod kernels;
 pub mod plan;
+pub mod realtime;
 pub mod rt;
 pub mod sha256;
 

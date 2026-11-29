@@ -427,6 +427,9 @@ dependencies = [
 [[package]]
 name = "khaen-core"
 version = "0.1.43"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "khaen-daemon"

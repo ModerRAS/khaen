@@ -13,8 +13,11 @@ ExecStart=/opt/khaen/current/bin/khaen-rt-host
 EnvironmentFile=-/etc/khaen/rt-host.env
 Restart=on-failure
 RestartSec=2
-# 实时优先级：暂不在这里声明（未做 RLIMIT_RTPRIO 与 SCHED_FIFO 的实测）。
-# 真机 RT 调度认证属于 T70f 后续；当前验证工具以普通优先级运行，如实记录这个缺口。
+# 实时优先级：RT 调度本身由进程内 KHAEN_RT_PRIORITY/KHAEN_RX_RT_PRIORITY 显式开启，
+# 未设置时保持普通调度（默认不改变既有行为）。unit 只授予尝试 RT 所需的权限，
+# 真机 SCHED_FIFO 与 xrun 长稳仍需在设备上认证（见 docs/DEPLOY.md）。
+LimitRTPRIO=95
+LimitMEMLOCK=infinity
 Nice=-10
 NoNewPrivileges=yes
 ProtectSystem=strict

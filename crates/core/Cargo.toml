@@ -6,3 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# RT thread scheduling + mlockall；只用于 Linux 真机，Windows 构建不引入。
+libc = "0.2"

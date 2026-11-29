@@ -340,6 +340,20 @@ pub fn drive_loop_with_control<P: PcmOutput + 'static, C: LoopPacer>(
     pacer: &mut C,
     bridge: &mut crate::control::ControlBridge,
 ) -> (ExitCode, DeviceLifecycle) {
+    // RT 调度/内存锁是 opt-in：未设置 env 时行为与之前一致。失败只记录，不阻断数据面。
+    match khaen_core::realtime::init_current_thread_from_env("KHAEN_RT_PRIORITY") {
+        Ok(Some(priority)) => {
+            eprintln!("khaen-rt-host: block thread SCHED_FIFO priority {priority} requested")
+        }
+        Ok(None) => {}
+        Err(error) => eprintln!("khaen-rt-host: realtime scheduling not applied: {error}"),
+    }
+    match khaen_core::realtime::init_memory_lock_from_env("KHAEN_MLOCK") {
+        Ok(true) => eprintln!("khaen-rt-host: mlockall applied"),
+        Ok(false) => {}
+        Err(error) => eprintln!("khaen-rt-host: mlockall not applied: {error}"),
+    }
+
     let (plan_rate, block_frames, sample_rate) = {
         let engine = &runtime.config().engine;
         (
