@@ -781,9 +781,11 @@ impl Aes67Input {
             // 只有「环里一帧都没有、而生产者时间轴跑到窗口外」才是时间轴跳变（真 wedge）。
             // 环里还有未消费数据时提前重锚会毁掉预填进度（预填门 = jitter 目标，环容量只比它
             // 多一个块）：连续流会在预填完成前把窗口写满，此时必须按"环满"丢弃、让预填走完。
-            let ahead = frame_start.saturating_sub(read_frame);
-            let empty = self.written_upto <= read_frame;
-            if empty && ahead > self.capacity as u64 {
+            // 判据：新包位置与「已连续写入位置」之间出现一个容量以上的空洞 = 时间轴跳变
+            // （中间那些帧永远没人补，继续丢包只会永久卡死）。环只是暂时满（包紧挨着
+            // 已写入末尾）时按原「环满」语义丢弃，不影响预填/正常抖动。
+            let gap = frame_start.saturating_sub(self.written_upto);
+            if gap > self.capacity as u64 {
                 self.future_streak = self.future_streak.saturating_add(1);
             } else {
                 self.future_streak = 0;
