@@ -418,6 +418,21 @@ impl InProcessCalEngine {
         }
     }
 
+    /// capture sample 0 与 render frame 0 的相对关系（>0 = 采集先起）。
+    ///
+    /// 这里的方向必须与 FakeEngine/arecord 引擎及 capture.rs 的 seed 契约一致：
+    /// render 0 在采集的第 seed 个 sample，而不是负数。
+    fn capture_seed(
+        capture_elapsed: std::time::Duration,
+        playback_elapsed: std::time::Duration,
+        sample_rate: u32,
+    ) -> f64 {
+        capture_elapsed
+            .saturating_sub(playback_elapsed)
+            .as_secs_f64()
+            * sample_rate as f64
+    }
+
     /// 预渲染整段扫频为帧交错 f32。
     fn render_playback(
         &self,
@@ -584,15 +599,16 @@ impl StageAudioEngine for InProcessCalEngine {
                 ));
             }
         }
-        // seed：capture sample 0 对应的 render frame（capture 先起 → 负值）。
-        let elapsed_seconds = capture_first
-            .elapsed()
-            .saturating_sub(playback_started.elapsed())
-            .as_secs_f64();
-        let seed = -(elapsed_seconds * request.sample_rate as f64);
-        // 需要覆盖：|seed| + timeline + post 尾巴（+ 0.2 s 裕量）。
+        // seed：render frame 0 对应的 capture sample 索引（采集先起 → 正值；
+        // 与 FakeEngine/arecord 引擎及 capture.rs 的 seed 契约一致）。
+        let seed = capture_seed(
+            capture_first.elapsed(),
+            playback_started.elapsed(),
+            request.sample_rate,
+        );
+        // 需要覆盖：seed（render 0 之前的采集）+ timeline + post 尾巴（+ 0.2 s 裕量）。
         let rate = request.sample_rate.max(1) as f64;
-        let target_frames = (-seed).max(0.0).ceil() as u64
+        let target_frames = seed.max(0.0).ceil() as u64
             + request.expected_capture_frames
             + (self.post_seconds.max(0.0) * rate).ceil() as u64
             + (0.2 * rate).ceil() as u64;
@@ -696,5 +712,27 @@ pub fn build_factory(
                 Box::new(FakeCalFactory::new())
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn capture_seed_is_positive_when_capture_starts_first() {
+        // capture 先起 1.2 s：render 0 在采集第 57600 个 sample（正值），不是 -57600。
+        let seed =
+            InProcessCalEngine::capture_seed(Duration::from_millis(1_200), Duration::ZERO, 48_000);
+        assert_eq!(seed, 57_600.0);
+
+        // playback 已先开始：saturating_sub 归零，不产生负 seed。
+        let seed = InProcessCalEngine::capture_seed(
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+            48_000,
+        );
+        assert_eq!(seed, 0.0);
     }
 }

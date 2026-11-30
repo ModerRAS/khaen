@@ -1465,7 +1465,10 @@ pub struct AudioCaptureResult {
     pub xruns: u64,
     /// 播放欠载（underrun）数。
     pub underruns: u64,
-    /// 估计 seed：capture sample 0 对应的 render frame（负值 = 采集早于 render 0）。
+    /// 估计 seed：render frame 0 对应的 capture sample 索引。
+    ///
+    /// **正值 = 采集早于 render 0**（采集先起，render 0 在采集的第 seed 个 sample）；
+    /// 所有引擎（fake / arecord / rt-host in-process）共用这一方向，capture.rs 也按此解释。
     pub seed_render_frame: f64,
     /// 会话墙钟秒数。
     pub wall_seconds: f64,
