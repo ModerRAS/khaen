@@ -1994,7 +1994,7 @@ pub(crate) async fn put_wizard(
     }
     let hub = state.calibration();
     let load = hub.wizard().load();
-    let outcome = match wizard::apply_wizard_patch(&load.stored, hub.uploads(), &value) {
+    let outcome = match wizard::apply_wizard_patch(&load.stored, hub.uploads(), hub.mic(), &value) {
         Ok(outcome) => outcome,
         Err(error) => return error.into_response(),
     };

@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
+use super::mic::MicProfileStore;
 use super::rt_host_backend::{COMPILE_REPORT_ARTIFACT_NAME, DESIGN_ARTIFACT, PLAN_ARTIFACT_NAME};
 use super::service::{
     CalibrationError, CalibrationStatus, JobRecord, JobState, JOB_KIND_SINGLE_POINT_RT_HOST,
@@ -454,6 +455,7 @@ pub struct WizardPatchOutcome {
 pub fn apply_wizard_patch(
     current: &WizardStored,
     uploads: &UploadStore,
+    mic: &MicProfileStore,
     payload: &Value,
 ) -> Result<WizardPatchOutcome, CalibrationError> {
     let object = payload.as_object().ok_or_else(|| {
@@ -467,7 +469,11 @@ pub fn apply_wizard_patch(
             "mic_cal_sha256" => {
                 next.mic_cal_sha256 = match parse_upload_id_field(value, "mic_cal_sha256")? {
                     Some(sha256) => {
-                        if uploads.lookup(&sha256)?.is_none() {
+                        // 麦克风校准文件由 POST /api/calibration/mic/calibration 存进
+                        // MicProfileStore；旧流程也可能把它当普通上传（/uploads）。
+                        // 两处任一存在即可，不能只看 UploadStore（否则真实上传会被误判 404）。
+                        let in_mic_store = mic.lookup_calibration(&sha256)?.is_some();
+                        if !in_mic_store && uploads.lookup(&sha256)?.is_none() {
                             return Err(CalibrationError::upload_not_found(&sha256)
                                 .with_detail("field", json!("mic_cal_sha256")));
                         }
@@ -1516,6 +1522,7 @@ mod tests {
     fn patch_rejects_unknown_fields_and_bad_enums() {
         let dir = temp_dir("patch");
         let uploads = UploadStore::new(&dir);
+        let mic = MicProfileStore::new(&dir);
         let current = WizardStored::default();
         for (payload, field) in [
             (json!({"nope": 1}), "nope"),
@@ -1538,7 +1545,8 @@ mod tests {
                 "single_point.min_bands",
             ),
         ] {
-            let error = apply_wizard_patch(&current, &uploads, &payload).expect_err("rejected");
+            let error =
+                apply_wizard_patch(&current, &uploads, &mic, &payload).expect_err("rejected");
             assert_eq!(
                 error.code(),
                 super::super::service::code::INVALID_REQUEST,
@@ -1557,15 +1565,22 @@ mod tests {
     fn patch_requires_referenced_uploads_to_exist() {
         let dir = temp_dir("uploads");
         let uploads = UploadStore::new(&dir);
+        let mic = MicProfileStore::new(&dir);
         let current = WizardStored::default();
         let missing_id = "a".repeat(64);
-        let error = apply_wizard_patch(&current, &uploads, &json!({"mic_cal_sha256": missing_id}))
-            .expect_err("missing upload");
+        let error = apply_wizard_patch(
+            &current,
+            &uploads,
+            &mic,
+            &json!({"mic_cal_sha256": missing_id}),
+        )
+        .expect_err("missing upload");
         assert_eq!(error.code(), super::super::service::code::UPLOAD_NOT_FOUND);
         let (record, _) = uploads.save(b"cal-file-bytes").expect("save");
         let outcome = apply_wizard_patch(
             &current,
             &uploads,
+            &mic,
             &json!({
                 "mic_cal_sha256": record.upload_id,
                 "mic_cal_filename": "umik-1-cal.txt",
@@ -1585,6 +1600,37 @@ mod tests {
         assert_eq!(
             outcome.stored.measurement.baseline_upload_id,
             outcome.stored.mic_cal_sha256
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn patch_accepts_mic_calibration_uploaded_through_the_mic_endpoint() {
+        let dir = temp_dir("mic-upload");
+        let uploads = UploadStore::new(&dir);
+        let mic = MicProfileStore::new(&dir);
+        let record = mic
+            .store_calibration(
+                "umik-1.txt",
+                b"SERNO: 12345
+
+1000.000000 0.011
+2000 0.0
+",
+            )
+            .expect("store mic calibration");
+        // /api/calibration/mic/calibration 不写 UploadStore；wizard PUT 必须认 MicProfileStore。
+        assert!(uploads.lookup(&record.sha256).expect("lookup").is_none());
+        let outcome = apply_wizard_patch(
+            &WizardStored::default(),
+            &uploads,
+            &mic,
+            &json!({"mic_cal_sha256": record.sha256}),
+        )
+        .expect("mic-store sha accepted");
+        assert_eq!(
+            outcome.stored.mic_cal_sha256.as_deref(),
+            Some(record.sha256.as_str())
         );
         let _ = std::fs::remove_dir_all(dir);
     }
