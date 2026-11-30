@@ -111,8 +111,9 @@ function shortId(id: string | null): string {
 
 function truthForJob(job: CalibrationJobSummary): TruthKind {
   // 引擎未上报/非 real_audio 时不能把行标成实测（job 状态不决定真实性）。
+  // 排队/运行中的 job 引擎来源尚不存在 -> 「未上报」（不是「未接入」，也不是实测）。
   if (job.status === 'queued' || job.status === 'running') {
-    return 'notWired'
+    return 'unreported'
   }
   return engineTruthOf(engineText.value)
 }

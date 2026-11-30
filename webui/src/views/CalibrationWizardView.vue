@@ -13,7 +13,11 @@
  *   solve/design/apply 属 C3b2，本步不显示 PASS、不伪造 plan；
  * - 进度全部来自真实 job 状态轮询（stores/calibration.ts），无定时器假进度；
  * - 刷新恢复：配置/上传草稿/job 状态来自后端（?step= 记住当前步）；失败/中断保留已完成步骤；
- * - mock/fixture 引擎的数据由 VerdictBadge/JobResultPanel 标「示意」，不冒充实测。
+ * - mock/fixture 引擎的数据由 VerdictBadge/JobResultPanel 标「示意」，不冒充实测；
+ * - engine 为 null 是**未上报**（daemon 只在 job 成功终态回填），不是「未接入」，更不是实测：
+ *   引擎字段显示「—」+ 未上报徽标 + 可见原因，步骤行标「未上报」而不是「未接入」；
+ * - 第 5 步展示结构化安全故障（优先 job 自己的 fault，否则 /api/status 顶层 fault）：
+ *   scope / recoverability / action / calibration_bypassable 原样展示，不把「可恢复」写成「已恢复」。
  */
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -27,6 +31,7 @@ import GateCard from '@/components/calibration/GateCard.vue'
 import UploadCard from '@/components/calibration/UploadCard.vue'
 import JobTimeline from '@/components/calibration/JobTimeline.vue'
 import JobResultPanel from '@/components/calibration/JobResultPanel.vue'
+import FaultPanel from '@/components/FaultPanel.vue'
 import ApplyPanel, { type BeforePlan } from '@/components/calibration/ApplyPanel.vue'
 import { useStatusPolling } from '@/composables/useStatusPolling'
 import {
@@ -74,6 +79,7 @@ import {
   uploadCalibrationMeasurement
 } from '@/stores/calibration'
 import { reasonForPath, runStateLabelKey } from '@/api/status'
+import type { FaultView } from '@/api/fault'
 import {
   MAX_WAV_BYTES,
   checkCalibrationWavFormat,
@@ -561,8 +567,37 @@ const anyJobActive = computed(() => job.value !== null && isJobActive(job.value.
 const rtHostStartDisabled = computed(
   () => !rtHostAvailable.value || state.busy.createJob || anyJobActive.value || micState.busy.status
 )
-/** 只有 daemon 明确报 real_audio 才算实测；engine 缺失/合成按未接入/示意显示，不冒充。 */
+/**
+ * 只有 daemon 明确报 real_audio 才算实测；合成引擎 = 示意；engine 缺失 = **未上报**（unreported）——
+ * 运行中/早期失败的 rt-host job 引擎字段必然为 null（daemon 只在成功终态从 measurement.json 回填），
+ * 这是「没报」，不能写成「未接入」，更不能标成实测。
+ */
 const rtHostTruth = computed<TruthKind>(() => engineTruth(rtHostJob.value?.engine ?? null))
+/** engine 未上报时给徽标 tooltip / 可见说明的原因（说清「为什么是 null」）。 */
+const rtHostEngineReason = computed<string | null>(() =>
+  rtHostJob.value !== null && rtHostJob.value.engine === null
+    ? t('calibration.engine.unreportedReason')
+    : null
+)
+/** 本 job 详情自己上报的故障（后端 job 顶层 fault；当前 daemon 不报 = 未上报）。 */
+const rtHostJobFault = computed<FaultView>(
+  () => rtHostJob.value?.fault ?? { status: 'unreported', reason: null }
+)
+/**
+ * 第 5 步要展示的故障：job 自己上报了就用它（本 job 的伴随故障），否则用 /api/status 的当前运行时故障。
+ * 两者都不编造：status 还没加载时不渲染（避免把「页面还没取到」写成「未上报」）。
+ */
+const step5Fault = computed<{ view: FaultView; titleKey: string; descKey: string } | null>(() => {
+  const jobFault = rtHostJobFault.value
+  if (jobFault.status === 'reported' || jobFault.status === 'malformed') {
+    return { view: jobFault, titleKey: 'fault.jobTitle', descKey: 'fault.jobDesc' }
+  }
+  const status = statusData.value
+  if (status === null) {
+    return null
+  }
+  return { view: status.fault, titleKey: 'fault.wizardTitle', descKey: 'fault.wizardDesc' }
+})
 const rtHostProgress = computed<number | null>(() => {
   const progress = rtHostJob.value?.progress ?? null
   if (progress === null) {
@@ -1426,11 +1461,18 @@ watch(
                   </div>
                   <div class="fact-list__row">
                     <dt class="fact-list__label">{{ t('calibration.wizard.measure.realtime.engine') }}</dt>
-                    <dd class="fact-list__value mono">{{ rtHostJob.engine ?? t('common.notWired') }}</dd>
+                    <dd class="fact-list__value mono">
+                      <template v-if="rtHostJob.engine !== null">{{ rtHostJob.engine }}</template>
+                      <template v-else>
+                        <span class="mono">{{ t('common.dash') }}</span>
+                        <TruthTag kind="unreported" :reason="rtHostEngineReason" />
+                      </template>
+                    </dd>
                   </div>
                 </dl>
+                <p v-if="rtHostJob.engine === null" class="aux-text">{{ t('calibration.engine.unreportedReason') }}</p>
                 <el-progress v-if="rtHostProgress !== null" :percentage="rtHostProgress" />
-                <JobTimeline :steps="rtHostJob.steps" :truth="rtHostTruth" />
+                <JobTimeline :steps="rtHostJob.steps" :truth="rtHostTruth" :truth-reason="rtHostEngineReason" />
 
                 <div v-if="rtHostJob.status === 'failed'" class="banner banner--danger" role="alert">
                   <div class="wizard-notice">
@@ -1445,6 +1487,13 @@ watch(
                     <span>{{ t('calibration.wizard.measure.realtime.jobCancelledDesc') }}</span>
                   </div>
                 </div>
+
+                <FaultPanel
+                  v-if="step5Fault !== null"
+                  :view="step5Fault.view"
+                  :title-key="step5Fault.titleKey"
+                  :desc-key="step5Fault.descKey"
+                />
 
                 <section v-if="rtHostJob.artifacts.length > 0" class="artifact-block">
                   <h4 class="artifact-block__title">{{ t('calibration.wizard.measure.realtime.artifacts') }}</h4>

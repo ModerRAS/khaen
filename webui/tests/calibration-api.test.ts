@@ -778,10 +778,16 @@ test('job helpers classify active/terminal/duration/verdict/truth', () => {
   assert.equal(verdictTone('INCOMPLETE'), 'warn')
   assert.equal(verdictTone(null), null)
 
+  // 引擎三态契约（W-ui / task-84）：缺失 = 未上报（不是「未接入」，也不是实测）。
   assert.equal(engineTruth('synthetic'), 'demo')
   assert.equal(engineTruth('mock'), 'demo')
+  assert.equal(engineTruth('Synthetic'), 'demo')
   assert.equal(engineTruth('real_audio'), 'actual')
-  assert.equal(engineTruth(null), 'notWired')
+  assert.equal(engineTruth('REAL_AUDIO'), 'actual')
+  assert.equal(engineTruth(null), 'unreported')
+  assert.equal(engineTruth(undefined), 'unreported')
+  assert.equal(engineTruth(''), 'unreported')
+  // 结果数值的徽标不受引擎缺失影响（真实离线 job 的结果仍是真实计算）。
   assert.equal(jobResultTruth('synthetic'), 'demo')
   assert.equal(jobResultTruth(null), 'actual')
   assert.equal(JOB_POLL_INTERVAL_MS, 1500)

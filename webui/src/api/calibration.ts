@@ -26,6 +26,7 @@
  */
 import { ApiClient, ApiError } from './client.ts'
 import type { RawBytesResponse } from './client.ts'
+import { parseFaultView, type FaultView } from './fault.ts'
 import type { TruthKind } from '../types/ui.ts'
 
 /** 端点 schema 标识（与 daemon 契约一致）。 */
@@ -262,6 +263,12 @@ export interface CalibrationJob extends CalibrationJobSummary {
   result: CalibrationJobResult | null
   /** daemon 的 apply 明细对象（缺失时由 apply_state/applied_version 合成）。 */
   apply: CalibrationJobApply | null
+  /**
+   * 【加法】job 级结构化安全故障（详情顶层 fault，与 /api/status 的 fault 同形状）。
+   * 当前 daemon（v0.1.48）的 job_json 不报该字段 -> unreported（未上报，不是「无故障」）；
+   * 后端以后加了就自动显示。主展示源仍是 /api/status 顶层 fault（概览与第 5 步）。
+   */
+  fault: FaultView
 }
 
 export interface CalibrationJobResponse {
@@ -1065,7 +1072,9 @@ function parseJobObject(
       path + '.inputs_rt_host'
     ),
     result: parseJobResult(jobRecord.result ?? fallback?.result, endpoint, path + '.result'),
-    apply: applyRecord === null ? null : parseJobApply(applyRecord, applyState, appliedVersion, endpoint, path + '.apply')
+    apply: applyRecord === null ? null : parseJobApply(applyRecord, applyState, appliedVersion, endpoint, path + '.apply'),
+    // 【加法】job 级 fault：宽容可选解析（当前后端不报 = 未上报；不伪造「无故障」）。
+    fault: parseFaultView(jobRecord.fault ?? fallback?.fault, { path: path + '.fault' })
   }
 }
 
@@ -1794,14 +1803,17 @@ export function verdictTone(verdict: CalibrationVerdict | null | undefined): 'ok
 }
 
 /**
- * job/列表引擎标识 -> TruthTag：
- * - 缺失 = 未接入（daemon 未上报引擎来源）；
- * - 只有 daemon 明确上报 real_audio 才算实测；
- * - 其它任何引擎标识（例如 mock 后端上报的 synthetic）一律按「示意」显示，不冒充实测。
+ * job/列表引擎标识 -> TruthTag 三态（不得把「没报」写成「未接入」）：
+ * - **缺失 = 未上报（unreported）**：daemon 只在 job 成功终态从 measurement.json 回填 engine
+ *   （crates/daemon/src/calibration/backend.rs 的 collect_rt_host_completion），运行中与早期失败
+ *   （如 sweep_capture 阶段失败）的 job engine 必然为 null；这是「未上报」，不是「能力未接入」，
+ *   也不是实测；
+ * - 只有 daemon 明确上报 real_audio 才算实测（actual）；
+ * - 其它任何引擎标识（例如 mock 后端上报的 synthetic）一律按「示意」（demo）显示，不冒充实测。
  */
 export function engineTruth(engine: string | null | undefined): TruthKind {
   if (typeof engine !== 'string' || engine.length === 0) {
-    return 'notWired'
+    return 'unreported'
   }
   return engine.toLowerCase() === 'real_audio' ? 'actual' : 'demo'
 }
@@ -1813,8 +1825,8 @@ export function isSyntheticEngine(engine: string | null | undefined): boolean {
 
 /**
  * job 结果数值的 TruthTag：mock/fixture 引擎 = 示意；其余（真实离线闭环）= 实测。
- * 注意与 engineTruth 的区别：engine 缺失表示"引擎来源未上报"（徽标未接入），
- * 不代表 job 结果不存在——真实 daemon 的离线 job 结果仍是真实计算。
+ * 注意与 engineTruth 的区别：这里判的是**结果数值**（result.measured/simulated 已先被 resultTruth 判过），
+ * engine 缺失（unreported）不代表结果不存在——真实 daemon 的离线 job 结果仍是真实计算。
  */
 export function jobResultTruth(engine: string | null | undefined): TruthKind {
   return isSyntheticEngine(engine) ? 'demo' : 'actual'

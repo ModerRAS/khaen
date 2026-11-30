@@ -8,6 +8,8 @@
  * - 过期：host_link.connected=false 或 status_age_ms > 2000 -> 黄色 stale 徽标 + 警示条。
  * - 401 交给共享 ApiClient / session store 统一跳登录（本页不自行处理）。
  * - 8 张卡按 PLAN §11.4 顺序：运行状态 / 输入 / 输出 / 方案 / 格式与设备 / AES67 / 最近校准 / 控制通道。
+ * - 状态带下方单独展示结构化安全故障（/api/status 顶层 fault）：有锁存故障时逐字段如实展示
+ *   scope/recoverability/action/calibration_bypassable；未上报与「无故障」分开说，不混用。
  */
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -17,6 +19,7 @@ import PanelCard from '@/components/PanelCard.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import StatRow from '@/components/StatRow.vue'
 import TruthTag from '@/components/TruthTag.vue'
+import FaultPanel from '@/components/FaultPanel.vue'
 import { annotateGapById, gapLocaleOf, type GapId } from '@/api/capabilityGaps'
 import { useStatusPolling } from '@/composables/useStatusPolling'
 import {
@@ -32,6 +35,7 @@ import {
   uptimeParts,
   type StatusResponse
 } from '@/api/status'
+import type { FaultView } from '@/api/fault'
 import {
   formatClock,
   formatDecimal,
@@ -237,6 +241,15 @@ const lastUpdateText = computed(() => {
   const time = clockText(state.loadedAt)
   return time === null ? t('overview.band.neverUpdated') : t('overview.band.lastUpdate', { time })
 })
+
+/**
+ * 结构化安全故障视图（/api/status 顶层 fault 已由 parseStatusResponse 归一化）。
+ * 解析层保证：reported / none / unreported / malformed 四态分明；页面不做二次推断。
+ * data 存在时 fault 必然存在，这里的兜底只在理论上可达（保持类型非空）。
+ */
+const faultView = computed<FaultView>(
+  () => data.value?.fault ?? { status: 'unreported', reason: null }
+)
 
 /* ------------------------------------------------------------------ 警示条 */
 
@@ -713,6 +726,8 @@ function onRefresh(): void {
         <StatusBadge :kind="hostBadge.kind" :label="t('overview.band.hostLink')" :value="hostBadge.value" />
         <span class="status-band__meta">{{ lastUpdateText }}</span>
       </div>
+
+      <FaultPanel :view="faultView" title-key="fault.title" desc-key="fault.desc" />
 
       <div class="card-grid">
         <PanelCard

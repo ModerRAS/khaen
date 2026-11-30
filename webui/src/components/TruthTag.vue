@@ -1,5 +1,10 @@
 <script setup lang="ts">
-/** 数据真实性标签（PLAN §11.5）：实测 / 示意 / 未接入。非实测数据必须带；null 字段用 reason 说明原因。 */
+/**
+ * 数据真实性标签（PLAN §11.5）：实测 / 示意 / 未接入 / 未上报。非实测数据必须带；null 字段用 reason 说明原因。
+ *
+ * 「未接入」= daemon 明确声明能力未接（wired=false / 503 not_wired）；
+ * 「未上报」= 后端没有给该字段（例如 job 未到成功终态时 engine=null）。两者不得混用。
+ */
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { TruthKind } from '@/types/ui'
@@ -16,7 +21,8 @@ const { t } = useI18n({ useScope: 'global' })
 const LABEL_KEYS: Record<TruthKind, string> = {
   actual: 'truth.actual',
   demo: 'truth.demo',
-  notWired: 'truth.notWired'
+  notWired: 'truth.notWired',
+  unreported: 'truth.unreported'
 }
 
 const label = computed(() => t(LABEL_KEYS[props.kind]))
@@ -62,5 +68,13 @@ const tooltip = computed(() => {
   border-color: var(--khaen-border);
   background: var(--khaen-muted-soft);
   color: var(--khaen-muted);
+}
+
+/* 未上报：虚线边框 + 次文本色，与「未接入」的实线灰底区分（不是同一件事）。 */
+.truth-tag--unreported {
+  border-style: dashed;
+  border-color: var(--khaen-border-strong);
+  background: transparent;
+  color: var(--khaen-text-secondary);
 }
 </style>

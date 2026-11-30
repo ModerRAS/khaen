@@ -87,7 +87,68 @@ const messages = {
   truth: {
     actual: '实测',
     demo: '示意',
-    notWired: '未接入'
+    notWired: '未接入',
+    unreported: '未上报'
+  },
+  fault: {
+    title: '运行时故障',
+    desc: '来自 /api/status 顶层 fault（rt-host 结构化安全故障）；null = rt-host 明确上报当前没有锁存故障。',
+    wizardTitle: '运行时故障（/api/status）',
+    wizardDesc:
+      '本步测量所处的运行时故障：字段来自 /api/status 顶层 fault（不是本 job 的回执）；「可恢复」只表示恢复类别，不代表已恢复。',
+    jobTitle: '本 job 上报的故障',
+    jobDesc: '来自本 job 详情顶层 fault 字段；后端未上报该字段时改用 /api/status 的运行时故障。',
+    none: '无锁存故障（rt-host 明确上报 fault = null）。',
+    unreportedReason: '故障未上报：{reason}',
+    unreportedNoReason: '故障未上报：后端没有提供结构化 fault（旧 rt-host 或 file 回退）；这不等于「没有故障」。',
+    malformed: '故障字段结构异常，无法解析（{detail}）；不据此推断是否发生过故障。',
+    unknownValueHint: '（后端未定义的取值，原样显示）',
+    recoverableNote: '「可恢复」只表示恢复类别，故障此刻尚未清除——不写成「已恢复」。',
+    field: {
+      scope: '作用域',
+      recoverability: '恢复类别',
+      recoverable: '可恢复',
+      action: '建议动作',
+      bypass: '可由校准绕过',
+      block: '首次发现块号',
+      reason: '原因码',
+      message: '后端说明'
+    },
+    scope: {
+      input: '输入',
+      output: '输出',
+      processor: '处理器',
+      device: '设备',
+      plan: '方案',
+      config: '配置'
+    },
+    recoverability: {
+      automatic: '自动恢复',
+      controlPlane: '需控制面操作',
+      restartRequired: '需重启进程',
+      hardwareRequired: '需人工处理硬件'
+    },
+    recoverabilityHint: {
+      automatic: '数据面条件恢复后自动清除（例如输入重新有流、欠载计数归零）。',
+      controlPlane: '需要控制面显式动作才能清除（例如重试设备或重载方案）。',
+      restartRequired: '需要改配置/方案并重启进程。',
+      hardwareRequired: '需要硬件/现场人工处理（例如设备不在位）。'
+    },
+    action: {
+      enterCalibrationOrResumeInput: '进入校准或恢复输入后继续',
+      retryDevice: '重试设备',
+      reloadPlan: '重载方案',
+      restartProcess: '重启进程',
+      manualOnly: '只能人工处理'
+    },
+    recoverable: {
+      yes: '可恢复（尚未恢复）',
+      no: '不可自动恢复'
+    },
+    bypass: {
+      yes: '是：校准会先暂停输入并清掉仅输入域的锁存故障',
+      no: '否：校准不会绕过该故障（保持 fail-closed）'
+    }
   },
   login: {
     pageTitle: '登录',
@@ -638,7 +699,9 @@ const messages = {
       none: '—'
     },
     engine: {
-      label: '引擎：{engine}'
+      label: '引擎：{engine}',
+      unreportedReason:
+        '引擎来源未上报：daemon 只在 job 成功终态从 measurement.json 回填 engine，运行中或失败时为 null；这不表示校准引擎未接入。'
     },
     jobStatus: {
       queued: '排队中',

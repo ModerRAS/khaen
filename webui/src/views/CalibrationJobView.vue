@@ -48,6 +48,11 @@ const job = computed<CalibrationJob | null>(() => state.job)
 const phase = computed(() => state.jobPhase)
 const error = computed(() => state.jobError)
 const truth = computed(() => resultTruth(job.value?.result ?? null, job.value?.engine ?? null))
+/**
+ * engine 为 null 是「未上报」而不是「未接入」：daemon 只在成功终态从 measurement.json 回填 engine，
+ * 运行中/早期失败的 job 必然为 null。这里给出可见原因（与「未接入」的 daemon 明确声明区分）。
+ */
+const engineUnreported = computed(() => job.value !== null && job.value.engine === null)
 /** 503/501 类错误显示「未接入（NOT_AVAILABLE）+ 原因」，不弹假数据/假错误。 */
 const unavailable = computed(() => error.value?.category === 'not_wired')
 const unavailableReason = computed(() => error.value?.detail ?? t('calibrationEdit.list.notAvailableNoReason'))
@@ -190,9 +195,16 @@ onBeforeUnmount(() => {
           </div>
           <div class="job-page__fact">
             <dt>{{ t('calibration.job.engine') }}</dt>
-            <dd class="mono">{{ job.engine ?? t('common.notWired') }}</dd>
+            <dd class="mono">
+              <template v-if="job.engine !== null">{{ job.engine }}</template>
+              <template v-else>
+                <span class="mono">{{ t('common.dash') }}</span>
+                <TruthTag kind="unreported" :reason="t('calibration.engine.unreportedReason')" />
+              </template>
+            </dd>
           </div>
         </dl>
+        <p v-if="engineUnreported" class="aux-text">{{ t('calibration.engine.unreportedReason') }}</p>
       </section>
 
       <div v-if="job.error" class="banner banner--danger" role="alert">

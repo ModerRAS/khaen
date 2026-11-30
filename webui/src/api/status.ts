@@ -12,6 +12,7 @@
  *   output{blocks,xruns,out_errors,bytes_written}
  *   device{id,card,state,rate_readback}
  *   calibration{active_job,last_job_id,last_verdict}
+ *   fault{reason,scope,recoverability,recoverable,action,calibration_bypassable,block,message} | null
  *   not_wired[{path,reason}] + reasons{field:reason}
  *
  * 纪律：
@@ -23,6 +24,7 @@
  * - 纯函数（校验/派生）不依赖 Vue / DOM，Node 单测可直接覆盖；组件只消费派生结果。
  */
 import { ApiClient, ApiError } from './client.ts'
+import { parseFaultView, type FaultView } from './fault.ts'
 import type { StatusKind } from '../types/ui.ts'
 
 /** 概览页聚合端点的 schema 标识（PLAN §4.4）。 */
@@ -198,6 +200,13 @@ export interface StatusResponse {
   daemon: StatusDaemon
   host_link: StatusHostLink
   state: StatusRunState
+  /**
+   * 结构化安全故障（【加法】字段：rt-host control status 顶层 fault 原样转发）。
+   * 四态分离：reported = 有锁存故障；none = rt-host 明确上报 null（确无锁存故障）；
+   * unreported = 旧 rt-host / file 回退没有该字段（原因在 reasons.fault）；malformed = 给了但不是对象。
+   * 「未上报」不等于「没有故障」，页面不得把两者混用。
+   */
+  fault: FaultView
   /**
    * 运行模式（rt-host 控制 status 的顶层 mode，如 off / aes67）。
    * null = 未上报；原因在 reasons.mode。不得用 host_link.mode 或提交回执顶替。
@@ -586,6 +595,7 @@ export function parseStatusResponse(body: unknown): StatusResponse {
   if (root.schema !== STATUS_SCHEMA) {
     throw invalidResponse('schema must be "' + STATUS_SCHEMA + '"')
   }
+  const reasons = parseReasons(root.reasons)
   return {
     schema: STATUS_SCHEMA,
     daemon: parseDaemon(root.daemon),
@@ -599,8 +609,11 @@ export function parseStatusResponse(body: unknown): StatusResponse {
     output: parseOutput(root.output),
     device: parseDevice(root.device),
     calibration: parseCalibration(root.calibration),
+    // fault 是【加法】字段：宽容解析（未知枚举原样透传、缺字段=未上报），不让旧/新 rt-host
+    // 因为这一个字段的差异把整个概览页打成 invalid_response。
+    fault: parseFaultView(root.fault, { path: 'fault', reason: reasons['fault'] ?? null }),
     not_wired: parseNotWired(root.not_wired),
-    reasons: parseReasons(root.reasons)
+    reasons
   }
 }
 

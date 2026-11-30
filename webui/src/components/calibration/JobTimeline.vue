@@ -2,6 +2,7 @@
 /**
  * 校准 job 步骤时间线（PLAN §4.7：compile→levels→closed_loop→bundle，不允许跳步直接成功）。
  * 所有状态/时间/sha 都来自 daemon 的 job 详情；缺失显示「—」，不补假进度。
+ * truth 标的是该 job 的**数据引擎真实性**（actual/demo/unreported），不是步骤状态本身。
  */
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -13,7 +14,10 @@ import type { TruthKind } from '@/types/ui'
 
 const props = defineProps<{
   steps: CalibrationStep[]
+  /** 该 job 数据引擎的真实性（由调用方判定，见 api/calibration.ts engineTruth）。 */
   truth: TruthKind
+  /** 真实性徽标的补充原因（tooltip）：例如 engine 未上报时说明「为什么没报」，不写成未接入。 */
+  truthReason?: string | null
 }>()
 
 const { t, locale } = useI18n({ useScope: 'global' })
@@ -65,7 +69,7 @@ function iconFor(status: CalibrationStep['status']) {
         <div class="job-timeline__head">
           <span class="job-timeline__name">{{ stepLabel(step.name) }}</span>
           <span class="job-timeline__status">{{ statusLabel(step.status) }}</span>
-          <TruthTag :kind="props.truth" />
+          <TruthTag :kind="props.truth" :reason="props.truthReason ?? null" />
         </div>
         <p class="job-timeline__meta">
           <span>{{ t('calibration.job.started') }}: {{ timeText(step.started_at) }}</span>

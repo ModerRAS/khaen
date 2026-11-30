@@ -85,7 +85,69 @@ const messages: Messages = {
   truth: {
     actual: 'Measured',
     demo: 'Illustrative',
-    notWired: 'Not wired'
+    notWired: 'Not wired',
+    unreported: 'Not reported'
+  },
+  fault: {
+    title: 'Runtime fault',
+    desc: 'Top-level fault from /api/status (structured rt-host safety fault); null means the rt-host explicitly reports no latched fault.',
+    wizardTitle: 'Runtime fault (/api/status)',
+    wizardDesc:
+      'The runtime fault this measurement runs under; these fields come from the /api/status top-level fault, not from this job reply. "Recoverable" only names the recovery category, not that it has been recovered.',
+    jobTitle: 'Fault reported by this job',
+    jobDesc: 'Top-level fault field of this job detail; when the backend does not report it the /api/status runtime fault is shown instead.',
+    none: 'No latched fault (the rt-host explicitly reports fault = null).',
+    unreportedReason: 'Fault not reported: {reason}',
+    unreportedNoReason:
+      'Fault not reported: the backend did not provide a structured fault (older rt-host or file fallback); this is not the same as "no fault".',
+    malformed: 'The fault field is malformed and cannot be parsed ({detail}); no conclusion is drawn about whether a fault occurred.',
+    unknownValueHint: ' (value not defined by the backend; shown as-is)',
+    recoverableNote: '"Recoverable" only names the recovery category; the fault is still latched - it is not written as "recovered".',
+    field: {
+      scope: 'Scope',
+      recoverability: 'Recoverability',
+      recoverable: 'Recoverable',
+      action: 'Suggested action',
+      bypass: 'Bypassable by calibration',
+      block: 'First block',
+      reason: 'Reason code',
+      message: 'Backend message'
+    },
+    scope: {
+      input: 'Input',
+      output: 'Output',
+      processor: 'Processor',
+      device: 'Device',
+      plan: 'Plan',
+      config: 'Config'
+    },
+    recoverability: {
+      automatic: 'Automatic',
+      controlPlane: 'Control-plane action',
+      restartRequired: 'Restart required',
+      hardwareRequired: 'Hardware required'
+    },
+    recoverabilityHint: {
+      automatic: 'Clears by itself once the data path recovers (for example input flows again and the underrun counter resets).',
+      controlPlane: 'Needs an explicit control-plane action to clear (for example retrying the device or reloading the plan).',
+      restartRequired: 'Needs a configuration/plan change and a process restart.',
+      hardwareRequired: 'Needs hardware or on-site manual handling (for example a missing device).'
+    },
+    action: {
+      enterCalibrationOrResumeInput: 'Enter calibration or resume input',
+      retryDevice: 'Retry device',
+      reloadPlan: 'Reload plan',
+      restartProcess: 'Restart process',
+      manualOnly: 'Manual handling only'
+    },
+    recoverable: {
+      yes: 'Recoverable (not yet recovered)',
+      no: 'Not automatically recoverable'
+    },
+    bypass: {
+      yes: 'Yes: calibration first pauses input and clears input-only latched faults',
+      no: 'No: calibration will not bypass this fault (stays fail-closed)'
+    }
   },
   login: {
     pageTitle: 'Sign in',
@@ -638,7 +700,9 @@ const messages: Messages = {
       none: '—'
     },
     engine: {
-      label: 'engine: {engine}'
+      label: 'engine: {engine}',
+      unreportedReason:
+        'Engine source not reported: the daemon only backfills engine from measurement.json once the job reaches a successful terminal state, so it is null while running or after an early failure; this does not mean the calibration engine is not wired.'
     },
     jobStatus: {
       queued: 'Queued',
