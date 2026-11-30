@@ -857,6 +857,18 @@ fn clip_retry_exhausts_and_fails_honestly_when_every_attempt_clips() {
         .path()
         .join(format!("{session}-ch0"))
         .join("clip-retry.json");
+    // 门禁失败也必须先把采集落盘：没有 capture.raw 就无法判断"为什么这一遍没过门"。
+    let capture_path = dir
+        .path()
+        .join(format!("{session}-ch0"))
+        .join("capture.raw");
+    let capture = std::fs::read(&capture_path)
+        .unwrap_or_else(|error| panic!("failed measurement must keep its capture: {error}"));
+    assert!(!capture.is_empty(), "kept capture must not be empty");
+    assert!(
+        message.contains("capture kept at"),
+        "failure must say where the capture went: {message}"
+    );
     let text = std::fs::read_to_string(&retry_path).expect("clip-retry artifact");
     let value: serde_json::Value = serde_json::from_str(&text).expect("clip-retry json");
     let attempts = value["attempts"].as_array().expect("attempts");

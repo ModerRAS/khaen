@@ -2400,10 +2400,32 @@ fn run_measure_worker(args: WorkerArgs) {
             break;
         };
         let _ = write_clip_retry_artifact(&channel_dir, &attempts, attempt_level, true);
-        // 门禁与之前完全一致（采用的那一遍自己过门）；失败时补上削波重测记录以便定位。
+        // 门禁与之前完全一致（采用的那一遍自己过门）；失败时必须先留下证据：
+        // 这些采集（capture.raw/wav/timeline/report）是判断"为什么这一遍没过门"的唯一依据，
+        // 2026-11-30 两次真机失败就是因为门禁先失败、采集没落盘，只能靠猜。
         if let Err(mut error) = evaluate_protection(&output.summary, &channel_stage) {
+            let mut evidence = Vec::new();
+            let kept = match write_capture_artifacts(
+                &channel_dir,
+                *channel,
+                &output,
+                channel_stage.devices.capture_channels,
+                STAGE_UMIK_SAMPLE_RATE_HZ,
+                &mut evidence,
+            ) {
+                Ok(()) => format!(
+                    "capture kept at {} ({})",
+                    channel_dir.join("capture.raw").display(),
+                    evidence
+                        .iter()
+                        .map(|artifact| artifact.role)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                Err(io_error) => format!("capture could not be kept: {io_error}"),
+            };
             error.message = format!(
-                "{}; clip_retry: attempts={} final_level={attempt_level} dBFS{}",
+                "{}; clip_retry: attempts={} final_level={attempt_level} dBFS{}; {kept}",
                 error.message,
                 attempts.len(),
                 if attempts.len() > 1 {
