@@ -51,7 +51,7 @@ use khaen_host::safety::RuntimeState;
 use serde_json::{json, Map, Value};
 
 use crate::control::reconfigure::{ReconfigGate, RECONFIGURING_LABEL};
-use crate::control::snapshot::{RuntimeSnapshot, SharedSnapshot};
+use crate::control::snapshot::{fault_json, RuntimeSnapshot, SharedSnapshot};
 
 use engine::{CalEngineFactory, CalProgress};
 
@@ -985,6 +985,10 @@ impl CalibrationCore {
                 .is_some_and(|snapshot| snapshot.status.output_stage.program_mute_applied);
         json!({
             "device": device,
+            "fault": snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.status.fault.as_ref())
+                .map(fault_json),
             "ok": true,
             "mode": self.mode.as_str(),
             "capture_source": if self.mode == CalMode::Calibration { "cal" } else { "program" },
@@ -1541,16 +1545,37 @@ impl CalibrationCore {
     /// 安全故障/设备缺失会真正堵住可闻路径；**用户静音不在此列**——cal_enter 会记录它、
     /// 自动进入软件静音+校准旁路，cal_leave 再恢复。这里只拒绝“旁路也救不了”的状态。
     fn ensure_safety_allows_audible(&self, snapshot: &RuntimeSnapshot) -> Result<(), ControlError> {
-        if snapshot.status.state == RuntimeState::Faulted || snapshot.lifecycle.is_absent() {
+        if snapshot.lifecycle.is_absent() {
             return Err(ControlError::new(
                 error::AUDIO_BLOCKED,
                 format!(
-                    "output is safety-latched or device-absent (state={:?}, muted={}, program_mute={}): an audible sweep would be silent, so the measurement is rejected instead of fabricating data",
+                    "output device is absent (state={:?}, muted={}, program_mute={}): an audible sweep would be silent, so the measurement is rejected instead of fabricating data",
                     snapshot.status.state,
                     snapshot.status.muted,
                     snapshot.status.output_stage.program_mute_applied
                 ),
             ));
+        }
+        if snapshot.status.state == RuntimeState::Faulted {
+            // 输入域 underrun/overrun 可由 cal_enter 暂停输入后绕过；输出/处理器/方案/设备
+            // 故障仍必须拒绝。没有带作用域的 fault 记录时保持旧的 fail-closed 行为。
+            let bypassable = snapshot
+                .status
+                .fault
+                .as_ref()
+                .is_some_and(|fault| fault.calibration_bypassable());
+            if !bypassable {
+                return Err(ControlError::new(
+                    error::AUDIO_BLOCKED,
+                    format!(
+                        "output is safety-faulted (state={:?}, muted={}, program_mute={}, fault={:?}): an audible sweep would be silent or unsafe, so the measurement is rejected instead of fabricating data",
+                        snapshot.status.state,
+                        snapshot.status.muted,
+                        snapshot.status.output_stage.program_mute_applied,
+                        snapshot.status.fault.as_ref().map(|fault| (fault.reason, fault.scope, fault.action))
+                    ),
+                ));
+            }
         }
         Ok(())
     }

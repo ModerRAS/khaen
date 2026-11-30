@@ -271,6 +271,14 @@ impl<P: PcmOutput> ControlTarget for Runtime<P> {
 
     fn calibration_enter(&mut self) -> Result<bool, String> {
         let prior_mute = self.user_mute_requested();
+        // 输入域故障（无 AES67 流导致的 underrun/overrun）可以由校准暂停输入绕过；
+        // 输出/处理器/方案/设备故障不允许从这里清掉。
+        self.clear_input_fault_for_calibration().map_err(|err| {
+            format!(
+                "clear input fault for calibration failed: [{:?}] {err}",
+                err.code()
+            )
+        })?;
         self.pause_input().map_err(|err| {
             format!(
                 "pause AES67 input for calibration failed: [{:?}] {err}",

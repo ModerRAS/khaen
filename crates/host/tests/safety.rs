@@ -49,10 +49,18 @@ fn consecutive_underruns_trigger_safe_mute() {
     assert!(supervisor.requires_mute());
     let status = supervisor.status();
     assert_eq!(status.consecutive_underruns, 3);
+    let fault = status.last_fault.as_ref().unwrap();
+    assert_eq!(fault.reason, FaultReason::Underrun);
+    assert_eq!(fault.scope, khaen_host::safety::FaultScope::Input);
     assert_eq!(
-        status.last_fault.as_ref().unwrap().reason,
-        FaultReason::Underrun
+        fault.recoverability,
+        khaen_host::safety::Recoverability::Automatic
     );
+    assert_eq!(
+        fault.action,
+        khaen_host::safety::RecoveryAction::EnterCalibrationOrResumeInput
+    );
+    assert!(fault.calibration_bypassable());
 }
 
 #[test]

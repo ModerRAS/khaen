@@ -40,7 +40,9 @@ use khaen_host::runtime::{
     codes, PacketSource, ReceiverConfig, Runtime, RuntimeConfig, RuntimeError, SupervisorOptions,
     UdpPacketSource, UnloadedPolicy,
 };
-use khaen_host::safety::{RuntimeState, SafetyPolicy};
+use khaen_host::safety::{
+    FaultReason, FaultScope, Recoverability, RecoveryAction, RuntimeState, SafetyPolicy,
+};
 use khaen_host::supervisor::{
     ClockSource, DeviceProbe, DeviceSupervisor, LifecycleState, ProbeError, RateControl,
     StreamControl, SupervisorErrorCode, SupervisorPolicy,
@@ -1210,6 +1212,67 @@ fn recovered_underrun_fault_is_cleared_only_explicitly() {
     assert_eq!(runtime.status().state, RuntimeState::Running);
     assert!(!runtime.clear_recovered_underrun_fault());
 }
+#[test]
+fn input_fault_is_structured_and_calibration_can_bypass_it() {
+    let (mut runtime, _handle) = runtime_for(1, 4);
+    for _ in 0..3 {
+        let _ = runtime.run_block().expect("block");
+    }
+    runtime.poll_device();
+    let status = runtime.status();
+    assert_eq!(status.state, RuntimeState::Faulted);
+    let fault = status.fault.expect("fault record");
+    assert_eq!(fault.reason, FaultReason::Underrun);
+    assert_eq!(fault.scope, FaultScope::Input);
+    assert_eq!(fault.recoverability, Recoverability::Automatic);
+    assert_eq!(fault.action, RecoveryAction::EnterCalibrationOrResumeInput);
+    assert!(fault.calibration_bypassable());
+
+    // 校准入口：只允许输入域故障；先暂停输入，再清锁存。
+    runtime
+        .clear_input_fault_for_calibration()
+        .expect("input fault should be bypassable");
+    let status = runtime.status();
+    assert_eq!(status.state, RuntimeState::Running);
+    assert!(status.input_paused);
+    assert!(
+        status.fault.is_none(),
+        "cleared fault must not keep being reported as active"
+    );
+}
+
+#[test]
+fn pending_input_fault_can_be_cleared_before_poll() {
+    let (mut runtime, _handle) = runtime_for(1, 4);
+    for _ in 0..3 {
+        let _ = runtime.run_block().expect("block");
+    }
+    // 还没有 poll_device：故障只在 pending_fault，安全状态仍是 Running/Muted。
+    assert!(runtime.has_pending_fault());
+    assert_ne!(runtime.status().state, RuntimeState::Faulted);
+    runtime
+        .clear_input_fault_for_calibration()
+        .expect("pending input fault should be bypassable");
+    assert!(!runtime.has_pending_fault());
+    assert!(runtime.status().input_paused);
+    assert_ne!(runtime.status().state, RuntimeState::Faulted);
+}
+
+#[test]
+fn output_or_device_fault_is_not_calibration_bypassable() {
+    let (mut runtime, _handle) = runtime_for(1, 4);
+    runtime.report_device_loss("test device loss");
+    let status = runtime.status();
+    assert_eq!(status.state, RuntimeState::Faulted);
+    let fault = status.fault.expect("fault record");
+    assert_eq!(fault.scope, FaultScope::Device);
+    assert!(!fault.calibration_bypassable());
+    assert!(
+        runtime.clear_input_fault_for_calibration().is_err(),
+        "device fault must not be cleared by the calibration bypass"
+    );
+}
+
 #[test]
 fn udp_source_reports_stable_socket_error_codes() {
     // bind 失败：先占住一个端口，再让 UdpPacketSource 绑同一个端口。

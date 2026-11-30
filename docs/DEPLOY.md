@@ -70,6 +70,11 @@ daemon 进程是设备生命周期状态机的**唯一 owner**（`Absent → Enu
 | `KHAEN_DEVICE_POLL_MS` | 轮询间隔（默认 500） | 500 |
 
 - 状态查询：`GET /api/device`（`state/plan_rate/device_rate/rate_asserted/attempts/last_error/safety`）；`POST /api/device/retry` 只清退避与锁存，**不会**自动解除安全静音。
+- 结构化故障：`GET /api/status.fault`（socket 主路径；`null` = 明确无锁存故障）给
+  `reason/scope/recoverability/recoverable/action/calibration_bypassable/block/message`，
+  直接说明“哪些能恢复、下一步做什么”。输入域 underrun/overrun（`ERR_RUNTIME_INPUT_UNDERRUN`）
+  在 `cal_enter` 时会先暂停输入再清除，因此没有 AES67 输入也能做本地校准测量；
+  其它 scope 的故障仍 fail-closed。契约见 `docs/CONTRACTS.md` B.1.1。
 - 安全联动 fail-closed：监督器锁存后 `safety.requires_mute=true`，daemon 每次轮询重新下发静音；用户在锁存期间解除静音也会在下一轮被压回去，恢复必须先把链路拉回 `Streaming`。
 - 真实 MOTU 辅助脚本（读/写速率、拉起控制通道）属于装机产物，**当前仓库未提供，设备侧为 NOT_RUN**；本机测试覆盖的是监督器语义 + daemon 接线（假组件）。
 

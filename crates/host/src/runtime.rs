@@ -97,7 +97,10 @@ use crate::engine::{
 use crate::graph::{CompileError, PlanGraph};
 use crate::output_stage::{OutputStage, OutputStageStatus};
 use crate::ring::{self, Consumer, Producer};
-use crate::safety::{FaultReason, RuntimeState, SafetyPolicy, SafetySupervisor};
+use crate::safety::{
+    FaultReason, FaultRecord, FaultScope, Recoverability, RecoveryAction, RuntimeState,
+    SafetyPolicy, SafetySupervisor,
+};
 use crate::supervisor::{
     ClockSource, CommandRateControl, DeviceProbe, DeviceSupervisor, LifecycleState, MonotonicClock,
     NullStream, RateControl, StreamControl, SupervisorPolicy, SupervisorStatus, SysfsProbe,
@@ -1169,6 +1172,11 @@ impl fmt::Debug for PlanDraft {
 pub struct RuntimeStatus {
     /// 安全监督器状态（是否需要静音以它为准）。
     pub state: RuntimeState,
+    /// 当前**锁存中**的安全故障（原因/作用域/恢复策略/块号/说明）；没有锁存故障时为 None。
+    ///
+    /// 只暴露活动故障：清除后不能让上层把旧记录当成“现在仍然 faulted”。历史原因可看
+    /// `last_error`/日志；这里不重复提供已恢复的旧故障。
+    pub fault: Option<FaultRecord>,
     /// 已处理的块数（含欠载/安全静音块）。
     pub blocks: u64,
     /// 主流 AES67 输入统计快照（含 jitter 水位/SSRC；多流时等价于 input_streams[0]）。
@@ -1216,6 +1224,15 @@ pub struct RuntimeStatus {
 // 运行时
 // ===========================================================================
 
+/// 块路径只记录 Copy 的待上报故障；控制路径再补充作用域/恢复策略并转给安全监督器。
+///
+/// 不在块路径分配 String；`block` 让控制路径能补出“第几块发生”的可读记录。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingFault {
+    reason: FaultReason,
+    block: u64,
+}
+
 /// 单进程运行时：AES67 收包线程 → SPSC → Aes67Input → SlotEngine → AlsaOutputBackend。
 ///
 /// # 线程
@@ -1248,8 +1265,8 @@ pub struct Runtime<P: PcmOutput> {
     output_errors: u64,
     consecutive_underruns: u32,
     consecutive_overruns: u32,
-    /// 待上报给安全监督器的故障（RT 路径只写这个 Copy 枚举，不构造 String）。
-    pending_fault: Option<FaultReason>,
+    /// 待上报给安全监督器的故障（RT 路径只写这个 Copy 记录，不构造 String）。
+    pending_fault: Option<PendingFault>,
     /// 最近一次故障原因（留到控制路径清除，供"已恢复的欠载"判定；只写 Copy 枚举）。
     last_fault_reason: Option<FaultReason>,
     /// 设备丢失标记：块路径的 backend 写失败把它置位，控制路径恢复设备后显式清除
@@ -1784,10 +1801,20 @@ impl<P: PcmOutput> Runtime<P> {
         self.last_error = Some(codes::BACKEND);
         self.device_fault = true;
         self.last_fault_reason = Some(FaultReason::Internal);
-        if self.pending_fault == Some(FaultReason::Internal) {
+        if self
+            .pending_fault
+            .is_some_and(|pending| pending.reason == FaultReason::Internal)
+        {
             self.pending_fault = None;
         }
-        self.safety.note_processor_fault(message);
+        self.safety.note_fault(
+            FaultReason::Internal,
+            FaultScope::Device,
+            Recoverability::ControlPlane,
+            RecoveryAction::RetryDevice,
+            message,
+            self.blocks,
+        );
     }
 
     /// 控制路径：设备恢复后清除"设备丢失"造成的安全故障。
@@ -1800,7 +1827,10 @@ impl<P: PcmOutput> Runtime<P> {
             return false;
         }
         self.device_fault = false;
-        if self.pending_fault == Some(FaultReason::Internal) {
+        if self
+            .pending_fault
+            .is_some_and(|pending| pending.reason == FaultReason::Internal)
+        {
             self.pending_fault = None;
         }
         self.consecutive_underruns = 0;
@@ -1935,8 +1965,16 @@ impl<P: PcmOutput> Runtime<P> {
     /// 不是 RT 安全（DeviceSupervisor::poll 会做系统调用/外部命令，安全监督器构造
     /// 故障文本会分配）；由控制线程按固定节拍调用，每次最多推进一步。
     pub fn poll_device(&mut self) -> SupervisorStatus {
-        if let Some(reason) = self.pending_fault.take() {
-            self.safety.note_processor_fault(fault_message(reason));
+        if let Some(pending) = self.pending_fault.take() {
+            let (scope, recoverability, action) = pending.reason.default_policy();
+            self.safety.note_fault(
+                pending.reason,
+                scope,
+                recoverability,
+                action,
+                fault_message(pending.reason),
+                pending.block,
+            );
         }
         self.driver.poll(&mut self.safety)
     }
@@ -1970,6 +2008,50 @@ impl<P: PcmOutput> Runtime<P> {
         } else {
             false
         }
+    }
+
+    /// 控制路径：为进入校准模式清除“仅输入域”的安全故障。
+    ///
+    /// 只允许输入 underrun/overrun 这类可校准绕过的锁存故障；先暂停输入（不再产生欠载），
+    /// 再清安全锁存。输出/处理器/方案/设备故障一律拒绝，仍保持 fail-closed。
+    ///
+    /// 失败时保持原状态；调用方（cal_enter）不应继续进入校准模式。
+    pub fn clear_input_fault_for_calibration(&mut self) -> Result<(), RuntimeError> {
+        // 块线程刚发现欠载、控制路径还没 poll 时，故障可能只在 pending_fault 里；
+        // 也必须能清掉，否则 CalEnter 之后下一次 poll 会把它重新升级成锁存故障。
+        if let Some(pending) = self.pending_fault {
+            let (scope, _, _) = pending.reason.default_policy();
+            if scope != FaultScope::Input {
+                return Err(RuntimeError::Config(
+                    "cannot enter calibration with a pending non-input fault",
+                ));
+            }
+        }
+        if self.safety.state() == RuntimeState::Faulted {
+            let fault = self.safety.status().last_fault.ok_or(RuntimeError::Config(
+                "safety is faulted without a fault record",
+            ))?;
+            if !fault.calibration_bypassable() {
+                return Err(RuntimeError::Config(
+                    "cannot enter calibration with a non-input/non-bypassable safety fault",
+                ));
+            }
+        }
+        if !self.backend.is_started() {
+            return Err(RuntimeError::Config(
+                "cannot enter calibration while the output device is not started",
+            ));
+        }
+        // 先停输入，避免清锁存后到 cal_enter 之间又累计欠载。
+        self.pause_input()?;
+        self.pending_fault = None;
+        if self.safety.state() == RuntimeState::Faulted {
+            self.safety
+                .clear_fault()
+                .map_err(|_| RuntimeError::Config("clear input fault: safety was not faulted"))?;
+        }
+        self.last_fault_reason = None;
+        Ok(())
     }
 
     /// 用户静音请求：块边界生效（回执里的 applied_block 是生效块号）。
@@ -2016,6 +2098,11 @@ impl<P: PcmOutput> Runtime<P> {
         let device_error = device.last_error.as_ref().map(|err| err.code.as_str());
         RuntimeStatus {
             state: self.safety.state(),
+            fault: if self.safety.state() == RuntimeState::Faulted {
+                self.safety.status().last_fault
+            } else {
+                None
+            },
             blocks: self.blocks,
             input: self
                 .input
@@ -2556,10 +2643,13 @@ impl<P: PcmOutput> Runtime<P> {
         self.commit_plan(draft)
     }
 
-    /// RT 路径把连续故障升级成待上报故障（只写 Copy 枚举，不分配）。
+    /// RT 路径把连续故障升级成待上报故障（只写 Copy 记录，不分配）。
     fn note_fault(&mut self, reason: FaultReason) {
         if self.pending_fault.is_none() {
-            self.pending_fault = Some(reason);
+            self.pending_fault = Some(PendingFault {
+                reason,
+                block: self.blocks,
+            });
         }
         if self.last_fault_reason.is_none() {
             self.last_fault_reason = Some(reason);

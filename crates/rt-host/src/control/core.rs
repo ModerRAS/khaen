@@ -42,7 +42,7 @@ use super::reconfigure::{
     shared_tracker, ChannelsCommitEffect, ChannelsConfig, ChannelsState, ReconfigGate,
     SharedReconfigure, CHANNELS_OPS,
 };
-use super::snapshot::SharedSnapshot;
+use super::snapshot::{fault_json, SharedSnapshot};
 use super::test_tone::{self, TestToneRequest, TestToneSlot};
 
 /// commit/mute 等块边界动作等一次 ack 的上限。
@@ -1028,6 +1028,7 @@ impl ControlCore {
                 "device_rate": Value::Null,
                 "rate_asserted": Value::Null,
                 "last_error": Value::Null,
+                "fault": Value::Null,
                 "output_errors": Value::Null,
                 "output_started": Value::Null,
                 "device_rate": Value::Null,
@@ -1122,6 +1123,7 @@ impl ControlCore {
             "device_rate": status.device_rate,
             "rate_asserted": status.rate_asserted,
             "last_error": status.last_error,
+            "fault": status.fault.as_ref().map(fault_json),
             "output_errors": status.output_errors,
             "output_started": status.output_started,
             "input": {

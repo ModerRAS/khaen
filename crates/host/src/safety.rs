@@ -62,6 +62,119 @@ impl FaultReason {
             FaultReason::Internal => "internal",
         }
     }
+
+    /// 该原因的默认作用域/恢复策略。
+    ///
+    /// 输入欠载/溢出是**输入域**故障：输入恢复后可自动恢复；本地校准也可以把输入暂停后
+    /// 绕过它继续测量。其它故障不得用校准绕过。
+    pub fn default_policy(self) -> (FaultScope, Recoverability, RecoveryAction) {
+        match self {
+            FaultReason::Underrun | FaultReason::Overrun => (
+                FaultScope::Input,
+                Recoverability::Automatic,
+                RecoveryAction::EnterCalibrationOrResumeInput,
+            ),
+            FaultReason::ProcessorFault => (
+                FaultScope::Processor,
+                Recoverability::ControlPlane,
+                RecoveryAction::RestartProcess,
+            ),
+            FaultReason::CommitFailed => (
+                FaultScope::Plan,
+                Recoverability::RestartRequired,
+                RecoveryAction::ReloadPlan,
+            ),
+            FaultReason::Internal => (
+                FaultScope::Processor,
+                Recoverability::RestartRequired,
+                RecoveryAction::ManualOnly,
+            ),
+        }
+    }
+}
+
+/// 故障作用域：决定“这个故障能不能被某个能力绕过”。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultScope {
+    /// AES67/采集输入（欠载/溢出/无流）。校准可暂停输入绕过。
+    Input,
+    /// 输出设备/ALSA 写路径。校准也必须先修好输出。
+    Output,
+    /// 处理器/图执行。校准也不能绕过。
+    Processor,
+    /// 设备生命周期（absent/reopen）。等待设备恢复。
+    Device,
+    /// 方案 ABI/准入/换图。
+    Plan,
+    /// 环境/配置错误。
+    Config,
+}
+
+impl FaultScope {
+    /// 稳定字符串。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FaultScope::Input => "input",
+            FaultScope::Output => "output",
+            FaultScope::Processor => "processor",
+            FaultScope::Device => "device",
+            FaultScope::Plan => "plan",
+            FaultScope::Config => "config",
+        }
+    }
+}
+
+/// 恢复类别：谁能让这个故障消失。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recoverability {
+    /// 条件恢复后自动清除（例如输入重新有流后欠载计数归零）。
+    Automatic,
+    /// 需要控制面显式动作（retry/暂停输入/重新 enter 等）。
+    ControlPlane,
+    /// 需要改配置/方案并重启进程。
+    RestartRequired,
+    /// 需要硬件/现场处理（设备不在位）。
+    HardwareRequired,
+}
+
+impl Recoverability {
+    /// 稳定字符串。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Recoverability::Automatic => "automatic",
+            Recoverability::ControlPlane => "control_plane",
+            Recoverability::RestartRequired => "restart_required",
+            Recoverability::HardwareRequired => "hardware_required",
+        }
+    }
+}
+
+/// 推荐的恢复动作；这是“怎么恢复”的稳定提示，不是强制执行器。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryAction {
+    /// 输入恢复后继续，或在测量时进入校准暂停输入。
+    EnterCalibrationOrResumeInput,
+    /// 重新尝试/重开设备。
+    RetryDevice,
+    /// 重新加载/编译方案。
+    ReloadPlan,
+    /// 重启进程。
+    RestartProcess,
+    /// 只能人工处理。
+    ManualOnly,
+}
+
+impl RecoveryAction {
+    /// 稳定字符串。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RecoveryAction::EnterCalibrationOrResumeInput => "enter_calibration_or_resume_input",
+            RecoveryAction::RetryDevice => "retry_device",
+            RecoveryAction::ReloadPlan => "reload_plan",
+            RecoveryAction::RestartProcess => "restart_process",
+            RecoveryAction::ManualOnly => "manual_only",
+        }
+    }
 }
 
 /// 安全策略阈值。
@@ -83,14 +196,34 @@ impl Default for SafetyPolicy {
 }
 
 /// 一条故障记录。
+///
+/// 除原因分类外，记录作用域、恢复类别和推荐动作；这样上层不需要再从
+/// `state == faulted` 猜“这个故障能不能绕过/怎么恢复”。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FaultRecord {
     /// 原因分类。
     pub reason: FaultReason,
+    /// 作用域（输入/输出/处理器/设备/方案/配置）。
+    pub scope: FaultScope,
+    /// 恢复类别。
+    pub recoverability: Recoverability,
+    /// 推荐恢复动作。
+    pub action: RecoveryAction,
     /// 发生在第几块（0 表示非音频线程触发）。
     pub block: u64,
     /// 人看的说明。
     pub message: String,
+}
+
+impl FaultRecord {
+    /// 该故障是否允许用“进入校准并暂停输入”来绕过。
+    ///
+    /// 只允许输入域、且推荐动作包含校准的故障。输出/处理器/方案/设备故障一律不允许；
+    /// 这是本地测量不被 AES67 输入缺失卡死的唯一入口。
+    pub fn calibration_bypassable(&self) -> bool {
+        self.scope == FaultScope::Input
+            && self.action == RecoveryAction::EnterCalibrationOrResumeInput
+    }
 }
 
 /// 安全状态快照（给 status 用）。
@@ -296,11 +429,30 @@ impl SafetySupervisor {
     }
 
     fn enter_fault(&mut self, reason: FaultReason, message: impl Into<String>) {
+        let (scope, recoverability, action) = reason.default_policy();
+        self.note_fault(reason, scope, recoverability, action, message, self.blocks);
+    }
+
+    /// 记录一条带作用域/恢复策略的故障（控制路径调用；会分配 message）。
+    ///
+    /// `block` 是故障发生时已完成的块号，允许调用方在块路径只记录 Copy 枚举后补报。
+    pub fn note_fault(
+        &mut self,
+        reason: FaultReason,
+        scope: FaultScope,
+        recoverability: Recoverability,
+        action: RecoveryAction,
+        message: impl Into<String>,
+        block: u64,
+    ) {
         self.total_faults += 1;
         self.state = RuntimeState::Faulted;
         self.last_fault = Some(FaultRecord {
             reason,
-            block: self.blocks,
+            scope,
+            recoverability,
+            action,
+            block,
             message: message.into(),
         });
     }

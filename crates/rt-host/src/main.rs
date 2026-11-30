@@ -1527,6 +1527,7 @@ mod tests {
     fn status() -> RuntimeStatus {
         RuntimeStatus {
             state: RuntimeState::Running,
+            fault: None,
             blocks: 12,
             input: khaen_host::aes67_input::Aes67InputStats {
                 packets: 34,

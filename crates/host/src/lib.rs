@@ -49,8 +49,8 @@ pub use runtime::{
     SupervisorOptions, UdpPacketSource, UnloadedPolicy,
 };
 pub use safety::{
-    FaultReason, FaultRecord, RecoveryError, RuntimeState, SafetyPolicy, SafetyStatus,
-    SafetySupervisor,
+    FaultReason, FaultRecord, FaultScope, Recoverability, RecoveryAction, RecoveryError,
+    RuntimeState, SafetyPolicy, SafetyStatus, SafetySupervisor,
 };
 // 控制面的输入是方案 ABI v3 与方案文件 sha256；这里重导出，避免上层（daemon/测试）再直接依赖
 // khaen-core，也保证"校验用的 sha256 实现"只有一份。

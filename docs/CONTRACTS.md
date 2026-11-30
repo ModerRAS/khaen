@@ -130,6 +130,22 @@
 - `not_wired`：对象数组 `{"op": "...", "reason": "..."}`，reason 不得为空。
 - `reasons`：`status` 的附加字段；凡是当前没有数据来源的字段（值为 null）必须在这里给出原因，禁止编造数值。
 - `input_source`：`channels_status` 的加法字段 `{source:"sdp"|"manual", sdp_sha256}`，描述启动时 AES67 输入配置来源（SDP 文件附原文 sha256；手工 env 时 `sdp_sha256:null`）；旧 rt-host 不报时 daemon 给 null + 原因，不编造。
+- `fault`：`status` 的加法字段，结构化安全故障；当前无锁存故障时显式 `null`。有故障时：
+  `{reason, scope, recoverability, recoverable, action, calibration_bypassable, block, message}`，
+  取值见下。旧 rt-host/状态文件不报该字段时 daemon 给 `null` + `reasons.fault`，**不得把“没报”当成“没有故障”**。
+  - `reason`：`underrun` / `overrun` / `processor_fault` / `commit_failed` / `internal`（稳定枚举字符串）。
+  - `scope`：`input` / `output` / `processor` / `device` / `plan` / `config`，指出故障归属。
+  - `recoverability`：`automatic`（数据面自行恢复）/ `control_plane`（控制面显式操作可清）/
+    `restart_required`（需重启进程或重载方案）/ `hardware_required`（硬件/人工处理）。
+  - `recoverable`：`recoverability` 为 `automatic` 或 `control_plane` 时为 `true`，
+    `restart_required` / `hardware_required` 时为 `false` 的布尔投影，方便 UI 直接判断。
+  - `action`：`enter_calibration_or_resume_input` / `retry_device` / `reload_plan` /
+    `restart_process` / `manual_only`，给控制面/UI 的下一步动作。
+  - `calibration_bypassable`：仅 `scope=input` 且 `action=enter_calibration_or_resume_input`
+    （underrun/overrun）为 `true`：`cal_enter` 会先暂停输入、清掉这一类锁存故障再进入校准，
+    使“没有 AES67 输入”的阿本地测量不再被输入欠载永久挡住。输入以外的故障一律拒绝，
+    仍保持 fail-closed。
+  - `block`：故障首次被块路径发现的块号（无则为 `null`）；`message`：人读描述，不承诺稳定。
 - `readback`：`status` 的加法字段，控制面 `base_plan`（启动时加载或最近一次 commit）的只读回读（`available/source:"base_plan"/sample_rate/block_size/content{in_channels,out_lanes,folds}/crossover{lanes,filters[{lane,taps}]}/matrix{rows,cols,decimation,interpolation,taps}/protection{lanes,entries[{lane,delay_samples,polarity,gain_db,peq_bands}]}/routing{dac_channels,routes[{lane,dac}]}`）。只给控制面语义，不复制 FIR/矩阵系数；没有已加载方案时 `available:false` + `reason`，不返回默认布局。
 
 ### B.1.2 语义界面（surface）

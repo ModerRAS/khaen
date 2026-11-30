@@ -346,6 +346,54 @@ fn device_str<'a>(status: &'a Value, key: &str) -> Option<&'a str> {
     status.get("device")?.get(key)?.as_str()
 }
 
+/// 从 cal_status 回执取结构化 fault（顶层优先；兼容旧回执里放在 device.fault）。
+fn fault_of(status: &Value) -> Option<&Value> {
+    status
+        .get("fault")
+        .filter(|value| !value.is_null())
+        .or_else(|| {
+            status
+                .get("device")?
+                .get("fault")
+                .filter(|value| !value.is_null())
+        })
+}
+
+/// 该 fault 是否允许 cal_enter 通过“暂停输入”绕过。
+///
+/// 以 rt-host 的显式 `calibration_bypassable` 为准，并逐项复核 scope/reason/action：
+/// 任一不一致（例如输出域故障误报 true）都拒绝，保持 fail-closed。旧 rt-host 没有该布尔
+/// 字段时按等价字段兼容。缺一不可。
+fn fault_calibration_bypassable(status: &Value) -> bool {
+    let Some(fault) = fault_of(status) else {
+        return false;
+    };
+    if fault.get("calibration_bypassable").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    let scope = fault.get("scope").and_then(Value::as_str);
+    let reason = fault.get("reason").and_then(Value::as_str);
+    let action = fault.get("action").and_then(Value::as_str);
+    scope == Some("input")
+        && matches!(reason, Some("underrun") | Some("overrun"))
+        && action == Some("enter_calibration_or_resume_input")
+}
+
+/// 人看的 fault 摘要（稳定字段；没有返回 None）。
+fn fault_message(status: &Value) -> Option<String> {
+    let fault = fault_of(status)?;
+    Some(format!(
+        "fault reason={:?} scope={:?} action={:?} recoverability={:?}",
+        fault.get("reason").and_then(Value::as_str).unwrap_or("-"),
+        fault.get("scope").and_then(Value::as_str).unwrap_or("-"),
+        fault.get("action").and_then(Value::as_str).unwrap_or("-"),
+        fault
+            .get("recoverability")
+            .and_then(Value::as_str)
+            .unwrap_or("-"),
+    ))
+}
+
 /// 真实测量 job backend：一个 job 一个实例（含本次 leave/measure 状态）。
 pub struct RtHostJobBackend {
     link: Arc<HostLink>,
@@ -640,10 +688,21 @@ impl RtHostJobBackend {
         }
         // 用户静音不再拒绝：rt-host cal_enter 会记录原状态、自动暂停输入并开校准旁路，
         // 测量结束 cal_leave 原样恢复。这里只拒绝真正堵住可闻路径的安全故障。
-        if device_str(&status.raw, "state") == Some("faulted") {
+        //
+        // 输入域 underrun/overrun 有结构化 fault（scope=input、action=enter_calibration_or_resume_input）
+        // 时，cal_enter 会暂停输入并清该输入故障；这是本地校准不被 AES67 缺流卡死的入口。
+        // 输出/处理器/方案/设备故障没有该标志，仍然拒绝。
+        if device_str(&status.raw, "state") == Some("faulted")
+            && !fault_calibration_bypassable(&status.raw)
+        {
+            let reason = fault_message(&status.raw).unwrap_or_else(|| {
+                "no structured fault record: treating the latch as non-bypassable".to_string()
+            });
             return Err(StageFailure::failed(
                 UNAVAILABLE,
-                "rt-host output is safety-faulted (state=faulted): an audible sweep would be silent, so the measurement is rejected instead of fabricating data",
+                format!(
+                    "rt-host output is safety-faulted (state=faulted): an audible sweep would be silent, so the measurement is rejected instead of fabricating data ({reason})"
+                ),
             ));
         }
         Ok(())
@@ -1785,6 +1844,35 @@ mod tests {
         assert_eq!(status.simulated, None);
         assert_eq!(status.umik, None);
         assert_eq!(status.measure_result, None);
+    }
+
+    #[test]
+    fn only_input_faults_are_calibration_bypassable() {
+        let input = json!({
+            "fault": {
+                "reason": "underrun",
+                "scope": "input",
+                "recoverability": "automatic",
+                "action": "enter_calibration_or_resume_input",
+                "calibration_bypassable": true,
+            }
+        });
+        assert!(fault_calibration_bypassable(&input));
+
+        // device.fault 兼容路径。
+        let legacy = json!({"device": {"fault": input["fault"].clone()}});
+        assert!(fault_calibration_bypassable(&legacy));
+
+        for fault in [
+            json!({"reason": "processor_fault", "scope": "processor", "action": "restart_process", "calibration_bypassable": false}),
+            json!({"reason": "underrun", "scope": "output", "action": "retry_device", "calibration_bypassable": false}),
+            json!({"reason": "commit_failed", "scope": "plan", "action": "reload_plan", "calibration_bypassable": false}),
+            // 自相矛盾的回执（flag=true 但 scope=output）也不能放行。
+            json!({"reason": "underrun", "scope": "output", "action": "enter_calibration_or_resume_input", "calibration_bypassable": true}),
+        ] {
+            assert!(!fault_calibration_bypassable(&json!({"fault": fault})));
+        }
+        assert!(!fault_calibration_bypassable(&json!({})));
     }
 
     #[test]

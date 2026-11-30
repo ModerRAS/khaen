@@ -9,6 +9,8 @@ use std::time::Instant;
 
 use khaen_host::engine::EngineConfig;
 use khaen_host::runtime::RuntimeStatus;
+use khaen_host::safety::FaultRecord;
+use serde_json::{json, Value};
 
 use crate::recovery::DeviceLifecycle;
 
@@ -51,6 +53,24 @@ impl RuntimeSnapshot {
             None => false,
         }
     }
+}
+
+/// 故障记录 → 稳定的 JSON 视图（控制 status / cal_status / 诊断共用）。
+///
+/// `recoverable` 是对 `recoverability` 的布尔投影，方便 UI/旧调用方直接判断；详细恢复类别
+/// 仍在 `recoverability`。`calibration_bypassable` 只对输入域故障为 true。
+pub fn fault_json(fault: &FaultRecord) -> Value {
+    json!({
+        "reason": fault.reason.as_str(),
+        "scope": fault.scope.as_str(),
+        "recoverability": fault.recoverability.as_str(),
+        "recoverable": fault.recoverability != khaen_host::safety::Recoverability::RestartRequired
+            && fault.recoverability != khaen_host::safety::Recoverability::HardwareRequired,
+        "action": fault.action.as_str(),
+        "calibration_bypassable": fault.calibration_bypassable(),
+        "block": fault.block,
+        "message": fault.message,
+    })
 }
 
 /// 周期发布间隔（毫秒）：publish_every 块 * 块长 / 采样率。

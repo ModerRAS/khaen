@@ -344,6 +344,7 @@ impl ControlTarget for FakeTarget {
             } else {
                 RuntimeState::Running
             },
+            fault: None,
             blocks: self.engine.stats().blocks,
             input: khaen_host::aes67_input::Aes67InputStats::default(),
             input_streams: vec![khaen_host::aes67_input::Aes67InputStats::default()],

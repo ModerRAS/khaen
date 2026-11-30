@@ -331,6 +331,10 @@ fn aggregate_at(sources: &StatusSources<'_>, now: SystemTime) -> Value {
     // 不把状态文件/本地默认值当前值（文件 schema 没有，process 目标没有 rt-host）。
     let readback = readback_value(sources.link, &mut reasons);
 
+    // 安全故障（结构化）：socket 主路径原样转发 rt-host 的加法字段 fault（null = 无故障，
+    // 是真实状态）；file/process/旧 rt-host 没有该字段 → null + 原因，不制造“无故障”假象。
+    let fault = fault_value(source, sources.link, &mut reasons);
+
     // 编码：socket 主路径读 rt-host 自报的 format.encoding；file/process/旧 rt-host → null + 原因。
     let format_encoding = format_encoding_value(source, sources.link, &mut reasons);
     for path in [
@@ -518,6 +522,9 @@ fn aggregate_at(sources: &StatusSources<'_>, now: SystemTime) -> Value {
             "safe": rt.state_safe,
             "last_error": rt.state_last_error,
         },
+        // 结构化安全故障（加法字段）：reason/scope/recoverability/recoverable/action/
+        // calibration_bypassable/block/message；null = 当前没有锁存故障。
+        "fault": fault,
         "muted": state_muted,
         "safe": state_safe,
         "reconfigure": reconfigure,
@@ -602,6 +609,38 @@ fn format_encoding_value(
     } else {
         insert_reason(reasons, "format.encoding", ENCODING_REASON);
     }
+    Value::Null
+}
+
+/// 结构化安全故障：socket 主路径转发 rt-host control status 的顶层 `fault` 加法字段。
+///
+/// 与 `state.last_error` 的区别：后者是自由文本/稳定码，无法判断“能不能恢复、该做什么”；
+/// `fault` 的 scope/recoverability/action/calibration_bypassable 才是机器可读的恢复策略。
+/// 状态文件 schema 不落该字段，旧 rt-host 也不报：一律 null + 原因，不假装“没有故障”。
+fn fault_value(source: Source, link: &LinkSnapshot, reasons: &mut Map<String, Value>) -> Value {
+    if source == Source::Socket {
+        if let LinkSnapshot::Socket { status, .. } = link {
+            if let Some(fault) = status.get("fault") {
+                // 显式 null = rt-host 明确报告当前没有锁存故障；原样透传。
+                return fault.clone();
+            }
+            insert_reason(
+                reasons,
+                "fault",
+                "rt-host control status does not report a structured fault (older rt-host?); update or restart rt-host",
+            );
+            return Value::Null;
+        }
+    }
+    let reason = match source {
+        Source::File => {
+            "the rt-host status file (khaen-rt-status/v1) does not report structured faults; only the control status op does"
+        }
+        _ => {
+            "rt-host control status is unavailable, so no structured fault is available; state.last_error may still carry the free-form error"
+        }
+    };
+    insert_reason(reasons, "fault", reason);
     Value::Null
 }
 
@@ -1793,6 +1832,8 @@ mod tests {
             "silent": false,
             "mute": false,
             "safe_mode": false,
+            // 新 rt-host 明确报告“当前没有锁存故障”；字段存在即真实状态，不登记缺口。
+            "fault": Value::Null,
             "actual_version": 7,
             "mode": "aes67",
             "format": { "sample_rate": 48_000, "block_size": 256, "channels": 24, "encoding": "S24_3LE" },
@@ -2017,6 +2058,7 @@ mod tests {
             "calibration",
             "daemon",
             "device",
+            "fault",
             "format",
             "host_link",
             "input",
@@ -2432,6 +2474,13 @@ mod tests {
         assert_eq!(body["state"]["safe"], json!(false));
         assert_eq!(body["state"]["last_error"], Value::Null);
         assert!(body["reasons"].get("state.last_error").is_none());
+        // 显式 fault:null 是“没有锁存故障”的真实状态，不是缺口。
+        assert_eq!(body["fault"], Value::Null);
+        assert!(
+            body["reasons"].get("fault").is_none(),
+            "rt-host 明确报告无故障，不该登记缺口原因: {}",
+            body["reasons"]
+        );
         assert_eq!(at(&body, "plan.graph_id"), &json!("cafebabe0011"));
         assert_eq!(at(&body, "plan.version"), &json!(7));
         assert!(body["reasons"].get("plan.version").is_none());
@@ -2503,6 +2552,33 @@ mod tests {
     }
 
     #[test]
+    fn socket_status_forwards_the_structured_fault() {
+        let mut status = full_socket_status();
+        status["fault"] = json!({
+            "reason": "underrun",
+            "scope": "input",
+            "recoverability": "automatic",
+            "recoverable": true,
+            "action": "enter_calibration_or_resume_input",
+            "calibration_bypassable": true,
+            "block": 12,
+            "message": "3 consecutive input underruns (no AES67 input)",
+        });
+        let body = aggregate_socket(&status, SystemTime::now());
+        assert_eq!(at(&body, "fault.reason"), &json!("underrun"));
+        assert_eq!(at(&body, "fault.scope"), &json!("input"));
+        assert_eq!(at(&body, "fault.recoverability"), &json!("automatic"));
+        assert_eq!(at(&body, "fault.recoverable"), &json!(true));
+        assert_eq!(
+            at(&body, "fault.action"),
+            &json!("enter_calibration_or_resume_input")
+        );
+        assert_eq!(at(&body, "fault.calibration_bypassable"), &json!(true));
+        assert_eq!(at(&body, "fault.block"), &json!(12));
+        assert!(body["reasons"].get("fault").is_none());
+    }
+
+    #[test]
     fn socket_status_without_readback_is_null_with_reason() {
         let mut status = full_socket_status();
         status
@@ -2560,6 +2636,9 @@ mod tests {
         // 这个旧/裁剪的 status 响应没有顶层 mode：null + 原因，不编造。
         assert_eq!(body["mode"], Value::Null);
         assert!(reason_of(&body, "mode").contains("does not report"));
+        // 旧/裁剪响应也没有结构化 fault：null + 原因，不把“没报”当成“没有故障”。
+        assert_eq!(body["fault"], Value::Null);
+        assert!(reason_of(&body, "fault").contains("does not report a structured fault"));
         assert!(reason_of(&body, "host_link.age_ms").contains("first runtime snapshot"));
         assert_eq!(body["state"]["value"], json!("starting"));
         assert_eq!(body["state"]["muted"], Value::Null);
