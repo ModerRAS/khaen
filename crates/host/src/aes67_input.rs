@@ -771,8 +771,12 @@ impl Aes67Input {
             // 就不是「环暂时满」，而是生产者时间轴跑到了前面 —— 只丢包不可能自愈
             // （生产者与游标同速前进，差值恒定）。连续 FUTURE_REANCHOR_STREAK 个这样的包后，
             // 丢掉环内旧数据、按本包时间戳重建时间线，并按新时间线接受这个包。
+            // 只有「环里一帧都没有、而生产者时间轴跑到窗口外」才是时间轴跳变（真 wedge）。
+            // 环里还有未消费数据时提前重锚会毁掉预填进度（预填门 = jitter 目标，环容量只比它
+            // 多一个块）：连续流会在预填完成前把窗口写满，此时必须按"环满"丢弃、让预填走完。
             let ahead = frame_start.saturating_sub(read_frame);
-            if ahead > self.capacity as u64 {
+            let empty = self.written_upto <= read_frame;
+            if empty && ahead > self.capacity as u64 {
                 self.future_streak = self.future_streak.saturating_add(1);
             } else {
                 self.future_streak = 0;

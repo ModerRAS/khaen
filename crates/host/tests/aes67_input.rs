@@ -707,6 +707,10 @@ fn forward_timestamp_jump_reanchors_to_latest_instead_of_wedging() {
     for _ in 0..4 {
         let _ = fill_ok(&mut input);
     }
+    // 抽干环：真实 wedge 的状态是「环空 + 播放游标已经跑过所有已写帧」（欠载时游标照常前进）。
+    for _ in 0..4 {
+        let _ = fill(&mut input);
+    }
     let before = input.stats();
     assert_eq!(before.future_reanchors, 0);
 
