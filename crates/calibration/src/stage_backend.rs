@@ -47,9 +47,9 @@ use crate::legacy_format as format;
 use crate::legacy_format::{DitherCfg, FormatConfig, KhaenHwParamsV1};
 
 use crate::capture::{
-    self, CaptureError, ElectricalReferenceCapture, ElectricalReferenceChannel,
-    ElectricalReferenceConfig, OnsetConfig, ReferencePlan, RepeatGrid, UmikCapture,
-    UmikCaptureConfig,
+    self, AcousticCaptureReport, CaptureError, ElectricalReferenceCapture,
+    ElectricalReferenceChannel, ElectricalReferenceConfig, OnsetConfig, ReferencePlan, RepeatGrid,
+    UmikCapture, UmikCaptureConfig,
 };
 use crate::ir_extract::{extract_irs, IrExtractConfig};
 use crate::job::{
@@ -3325,12 +3325,28 @@ pub fn protection_gates(
         passed: summary.total_slots > 0
             && summary.valid_slots > 0
             && (!protection.require_all_onsets || summary.all_onsets_valid),
+        // 失败原因必须能区分「采集到的是静音」与「有信号但起点检不出」：
+        // 没有电平/噪声/SNR 时，这条错误只能说明 onset 不对，无法判断下一步该查哪。
         detail: format!(
-            "valid_slots={}/{} all_valid={} require_all={}",
+            "valid_slots={}/{} all_valid={} require_all={} capture_peak={:.1} dBFS noise_floor={} \
+             snr_db={} xruns={} underruns={} seed_render_frame={:.0} drive_level={:.1} dBFS",
             summary.valid_slots,
             summary.total_slots,
             summary.all_onsets_valid,
-            protection.require_all_onsets
+            protection.require_all_onsets,
+            summary.capture_peak_dbfs,
+            summary
+                .noise_floor_dbfs
+                .map(|value| format!("{value:.1} dBFS"))
+                .unwrap_or_else(|| "unavailable".to_string()),
+            summary
+                .snr_db
+                .map(|value| format!("{value:.1} dB"))
+                .unwrap_or_else(|| "unavailable".to_string()),
+            summary.xruns,
+            summary.underruns,
+            summary.seed_render_frame,
+            summary.drive_level_dbfs,
         ),
     });
     let snr_detail = match &summary.snr {
@@ -3363,6 +3379,112 @@ pub fn protection_gates(
     });
     gates
 }
+
+/// 质量门失败时的 onset 诊断（逐槽/逐遍），用于回答「为什么这个声道检不出起点」：
+/// 是采集到静音、是电平太低、还是过阈点落到了搜索窗外。
+///
+/// 只写已有事实（检测到的起点/峰值/搜索窗），没有检测到的一遍明确写 missing-N，
+/// 不猜原因。真实事件依据（2026-11-30 N150 job-0008）：rt-host 每一遍测 1 个声道，
+/// 5 个声道里 ch4 的 valid_slots=0/1，但失败回执只有 "valid_slots=0/1"，
+/// 没有声道名、没有电平、没有哪一遍失败，无法定位 —— 这条诊断就是为了让下一次失败可定位。
+fn onset_failure_diagnostics(
+    summary: &MeasurementSummary,
+    report: &AcousticCaptureReport,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(512);
+    let timebase = &report.timebase;
+    let _ = write!(
+        out,
+        "session={} channel_slots={} capture_peak={:.1} dBFS noise_floor={} snr_db={} seed={:.0} \
+         detection=[",
+        summary.session_id,
+        timebase.slots.len(),
+        summary.capture_peak_dbfs,
+        summary
+            .noise_floor_dbfs
+            .map(|value| format!("{value:.1}"))
+            .unwrap_or_else(|| "unavailable".to_string()),
+        summary
+            .snr_db
+            .map(|value| format!("{value:.1}"))
+            .unwrap_or_else(|| "unavailable".to_string()),
+        summary.seed_render_frame,
+    );
+    for (index, slot) in timebase.slots.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{slot={} speaker={} channel={} repeats={} detected={}",
+            slot.session_slot,
+            slot.speaker,
+            slot.channel,
+            slot.repeats,
+            slot.repeat_starts.len(),
+        );
+        if let Some(lag) = slot.lag_samples {
+            let _ = write!(out, " lag={lag:.0}");
+        }
+        out.push_str(" starts=[");
+        for (repeat, start) in slot.repeat_starts.iter().enumerate() {
+            if repeat > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{start:.0}");
+        }
+        out.push(']');
+        let peaks: Vec<String> = timebase
+            .onsets
+            .iter()
+            .filter(|onset| onset.session_slot == slot.session_slot)
+            .map(|onset| format!("{:.1}", onset.local_peak_dbfs))
+            .collect();
+        let _ = write!(out, " lf_peak_dbfs=[{}]", peaks.join(","));
+        let windows: Vec<String> = timebase
+            .onsets
+            .iter()
+            .filter(|onset| onset.session_slot == slot.session_slot)
+            .map(|onset| format!("{}..{}", onset.search_start_sample, onset.search_end_sample))
+            .collect();
+        let _ = write!(out, " search=[{}]", windows.join(","));
+        out.push('}');
+    }
+    out.push(']');
+    // 结论只能由两个已测数字推出：采集峰值 vs 噪声底。峰值贴着噪声底说明这一遍根本没有
+    // 扫频进入麦克风（设备输出/混音/接线问题），而不是检测器阈值问题；两者要分开说，
+    // 否则会把人引去调 onset 参数。
+    out.push_str("; verdict=");
+    out.push_str(&onset_failure_verdict(
+        summary.capture_peak_dbfs,
+        summary.noise_floor_dbfs,
+    ));
+    out
+}
+
+/// 由「采集峰值 vs 噪声底」得出的失败归类（只写这两个数字能推出的结论）。
+fn onset_failure_verdict(capture_peak_dbfs: f64, noise_floor_dbfs: Option<f64>) -> String {
+    match noise_floor_dbfs {
+        Some(floor) if capture_peak_dbfs <= floor + SILENT_CHANNEL_MARGIN_DB => format!(
+            "no_sweep_reached_microphone (capture peak {capture_peak_dbfs:.1} dBFS is within              {SILENT_CHANNEL_MARGIN_DB:.0} dB of the {floor:.1} dBFS noise floor: this channel              produced no audible signal during the whole session — check the device output              routing/mixer state and the speaker wiring; tuning onset thresholds cannot fix this)"
+        ),
+        Some(floor) => format!(
+            "signal_present_but_onsets_incomplete (capture peak {capture_peak_dbfs:.1} dBFS is              {:.1} dB above the {floor:.1} dBFS noise floor: the channel did emit the sweep, so              read the per-repeat levels/windows above before changing any threshold)",
+            capture_peak_dbfs - floor
+        ),
+        None => format!(
+            "noise_floor_unavailable (capture peak {capture_peak_dbfs:.1} dBFS; the SNR estimator              could not establish a noise floor, so silence cannot be ruled out from these numbers)"
+        ),
+    }
+}
+
+/// 判定「这一遍根本没有信号」的裕量（dB）：采集峰值与噪声底之差不超过该值即视为静音。
+///
+/// 依据：真实 N150 会话（2026-11-30）里正常声道的 capture_peak −18.0…−21.3 dBFS、
+/// noise_floor −72.0…−72.8 dBFS（差 50 dB 以上）；用 6 dB 作门既不会把正常声道误判成静音，
+/// 也不会把「只有一点点串音」的声道当成有效测量。
+const SILENT_CHANNEL_MARGIN_DB: f64 = 6.0;
 
 /// 逐项质量门 → 首个失败的 StageFailure（全过返回 Ok）。
 pub fn evaluate_protection(
@@ -3851,6 +3973,10 @@ pub fn run_acoustic_measurement_with_playback(
             // 噪声压过扫频时 T62 会诚实报 NoOnsets；若 SNR 本身已低于门，SNR 门是更可行动的
             // 判据（且与旧行为一致），优先返回 E_STAGE_SNR_BELOW_MIN，并保留 onset 原因。
             // T3 实测（snr≈17.5 > 15 dB）时 NoOnsets 仍原样上抛，不会被掩盖。
+            let capture_peak_dbfs = dbfs_of(capture_samples.iter().fold(0.0f64, |peak, sample| {
+                peak.max(sample.abs().min(1.0) as f64)
+            }))
+            .max(capture::SILENCE_DBFS);
             if matches!(error, CaptureError::NoOnsets { .. })
                 && snr_db
                     .map(|snr| snr < config.protection.min_snr_db)
@@ -3859,12 +3985,20 @@ pub fn run_acoustic_measurement_with_playback(
                 return Err(StageFailure::failed(
                     E_SNR_BELOW_MIN,
                     format!(
-                        "T62 capture: {error}; snr_db={snr_db:?} min={} dB (noise dominates onset detection)",
+                        "T62 capture: {error}; snr_db={snr_db:?} min={} dB capture_peak={capture_peak_dbfs:.1} \
+                         dBFS drive_level={level:.1} dBFS (noise dominates onset detection)",
                         config.protection.min_snr_db
                     ),
                 ));
             }
-            return Err(capture_failure(error));
+            let mut failure = capture_failure(error);
+            failure.message = format!(
+                "{}; capture_peak={capture_peak_dbfs:.1} dBFS snr_db={snr_db:?} drive_level={level:.1} dBFS \
+                 (if capture_peak is far below drive_level minus the room loss the channel never reproduced \
+                 the sweep; otherwise the onset band has no usable energy)",
+                failure.message
+            );
+            return Err(failure);
         }
     };
     let summary = MeasurementSummary {
@@ -3911,7 +4045,16 @@ pub fn run_acoustic_measurement_with_playback(
         ),
     };
     if enforce_protection {
-        evaluate_protection(&summary, config)?;
+        if let Err(mut failure) = evaluate_protection(&summary, config) {
+            // 门禁失败必须可定位：附上逐槽/逐遍 onset 诊断（声道、检测到的遍数、LF 峰值、
+            // 搜索窗、采集峰值/噪声/SNR/seed）。没有这些，失败回执只剩一个计数。
+            failure.message = format!(
+                "{}; {}",
+                failure.message,
+                onset_failure_diagnostics(&summary, &report)
+            );
+            return Err(failure);
+        }
     }
     Ok(MeasurementOutput {
         summary,

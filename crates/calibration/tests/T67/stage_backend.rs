@@ -472,6 +472,105 @@ fn t67_retry_path_keeps_extension() {
 }
 
 // ---------------------------------------------------------------------------
+// onset 失败诊断（2026-11-30 N150 job-0008：失败回执只有一个 valid_slots=0/1 计数，
+// 无法判断是「没有声音」还是「有声音但起点检不出」）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn t67_onset_failure_verdict_separates_silence_from_detector_failure() {
+    // 真实 N150 会话数字（2026-11-30 job-0008）：正常声道 peak −18.0 dBFS / noise −72.0 dBFS。
+    let verdict = onset_failure_verdict(-18.0, Some(-72.0));
+    assert!(
+        verdict.starts_with("signal_present_but_onsets_incomplete"),
+        "a loud capture must not be blamed on silence: {verdict}"
+    );
+    assert!(
+        verdict.contains("54.0 dB above"),
+        "verdict must state the measured margin: {verdict}"
+    );
+
+    // 峰值贴着噪声底 = 这一遍根本没有扫频进入麦克风（设备输出/混音/接线），
+    // 结论必须明确说调阈值治不了，避免把人引向错误的排查方向。
+    let silent = onset_failure_verdict(-70.5, Some(-72.0));
+    assert!(
+        silent.starts_with("no_sweep_reached_microphone"),
+        "a capture at the noise floor must be reported as no signal: {silent}"
+    );
+    assert!(silent.contains("tuning onset thresholds cannot fix this"));
+    // 边界：正好等于噪声底 + 裕量算静音，比它高 0.1 dB 就不算。
+    assert!(
+        onset_failure_verdict(-72.0 + SILENT_CHANNEL_MARGIN_DB, Some(-72.0))
+            .starts_with("no_sweep_reached_microphone")
+    );
+    assert!(
+        onset_failure_verdict(-72.0 + SILENT_CHANNEL_MARGIN_DB + 0.1, Some(-72.0))
+            .starts_with("signal_present_but_onsets_incomplete")
+    );
+
+    // 噪声底不可用（SNR 估计失败）时不得假装能判定静音。
+    let unknown = onset_failure_verdict(-80.0, None);
+    assert!(
+        unknown.starts_with("noise_floor_unavailable"),
+        "verdict must not claim silence without a noise floor: {unknown}"
+    );
+}
+
+#[test]
+fn t67_onset_gate_detail_carries_levels_and_setup() {
+    let config = acoustic_config();
+    let summary = MeasurementSummary {
+        schema: STAGE_BACKEND_SCHEMA,
+        mode: StageMeasurementMode::AcousticUmik,
+        session_id: "cal-000009-pass01-ch4".to_string(),
+        sample_rate: 48_000,
+        block_frames: 128,
+        playback_channels: 22,
+        capture_channels: 2,
+        drive_level_dbfs: -3.0,
+        k_main_trim_db: 0.0,
+        capture_peak_dbfs: -71.5,
+        clipped_samples: 0,
+        nonfinite_samples: 0,
+        capture_frames: 1_077_888,
+        capture_seconds: 22.456,
+        timeline_frames: 936_320,
+        noise_floor_dbfs: Some(-72.0),
+        snr_db: Some(0.5),
+        snr: None,
+        xruns: 0,
+        underruns: 0,
+        seed_render_frame: 59_954.0,
+        valid_slots: 0,
+        total_slots: 1,
+        all_onsets_valid: false,
+        engine: "rt-host-in-process-alsa".to_string(),
+        wall_seconds: 22.6,
+        notes: "in-process".to_string(),
+    };
+    let gates = protection_gates(&summary, &config);
+    let onsets = gates
+        .iter()
+        .find(|gate| gate.name == "onsets")
+        .expect("onsets gate");
+    assert!(!onsets.passed);
+    for needle in [
+        "valid_slots=0/1",
+        "capture_peak=-71.5 dBFS",
+        "noise_floor=-72.0 dBFS",
+        "snr_db=0.5 dB",
+        "seed_render_frame=59954",
+        "drive_level=-3.0 dBFS",
+    ] {
+        assert!(
+            onsets.detail.contains(needle),
+            "onset gate detail must carry {needle:?}: {}",
+            onsets.detail
+        );
+    }
+}
+
+
+// ---------------------------------------------------------------------------
 // 板端 smoke 一步式入口（fake 干跑证据包）
 // ---------------------------------------------------------------------------
 
