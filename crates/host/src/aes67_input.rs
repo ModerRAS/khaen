@@ -1458,7 +1458,7 @@ mod asrc_unit_tests {
         // 计算：max(4×block=512, target 192 + 4×block 512 = 704, MIN 512) → 2 的幂 1024。
         assert_eq!(capacity, 1024);
         assert!(
-            capacity <= MAX_CAPACITY_FRAMES && capacity >= config.jitter_target_frames as usize,
+            capacity <= MAX_CAPACITY_FRAMES && capacity >= config.jitter_target_frames,
             "capacity {capacity} must stay bounded and above the prefill target"
         );
         assert_eq!(asrc_target_fill(&config, capacity), 192);
