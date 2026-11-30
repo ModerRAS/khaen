@@ -1156,7 +1156,13 @@ impl CalibrationCore {
             None => self.mic_or_error()?,
         };
         let options = self.resolve_options(request)?;
-        let stage = self.build_stage_config(&mic, &options, audible)?;
+        // probe 必须用本次请求的 mic.capture_device：会话覆盖在 probe 通过后才落地，
+        // 不能在这里读 session_capture_device（否则会去打开 env/config 的默认 hw:0,0）。
+        let capture_device = mic_override
+            .as_ref()
+            .map(|over| over.capture_device.clone())
+            .unwrap_or_else(|| self.effective_capture_device().to_string());
+        let stage = self.build_stage_config(&mic, &options, audible, &capture_device)?;
         let progress = Arc::new(CalProgress::new());
         let created = self
             .factory
@@ -1307,7 +1313,8 @@ impl CalibrationCore {
             }
         };
         let mic = self.mic_or_error()?;
-        let stage = self.build_stage_config(&mic, &options, audible)?;
+        let capture_device = self.effective_capture_device().to_string();
+        let stage = self.build_stage_config(&mic, &options, audible, &capture_device)?;
         let engine = {
             let mut slot = lock(&self.engine_slot);
             slot.take()
@@ -1689,6 +1696,7 @@ impl CalibrationCore {
         mic: &UmikDeviceConfig,
         options: &SessionOptions,
         audible: bool,
+        capture_device: &str,
     ) -> Result<StageBackendConfig, ControlError> {
         if !self.runtime_format_supported() {
             return Err(ControlError::new(
@@ -1720,7 +1728,7 @@ impl CalibrationCore {
                     )
                 },
             )?,
-            capture_device: self.effective_capture_device().to_string(),
+            capture_device: capture_device.to_string(),
             capture_channels: self.config.capture_channels,
             capture_channel: self.config.capture_channel,
             sample_rate: STAGE_UMIK_SAMPLE_RATE_HZ,

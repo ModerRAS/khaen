@@ -928,6 +928,13 @@ fn enter_mic_override_works_without_env_declaration_and_measure_uses_it() {
     }));
     assert_eq!(entered["mode"], json!("calibration"), "{entered}");
     assert_eq!(entered["umik"]["device"], json!("hw:UMIK9,0"));
+    // probe 必须打开本次请求的采集设备，而不是 env/config 的默认 hw:0,0。
+    assert!(
+        entered["probe"]["notes"]
+            .as_str()
+            .is_some_and(|notes| notes.contains("hw:UMIK9,0")),
+        "probe used the wrong capture device: {entered}"
+    );
     assert_eq!(entered["umik"]["declared"], json!(true));
     assert_eq!(entered["umik"]["declaration"]["orientation"], json!("0deg"));
     assert_eq!(entered["umik"]["missing_reason"], serde_json::Value::Null);

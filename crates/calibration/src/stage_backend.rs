@@ -1627,8 +1627,11 @@ impl StageAudioEngine for FakeEngine {
             capture_max_channels: devices.capture_channels,
             playback_sample_rates: vec![devices.sample_rate],
             notes: format!(
-                "fake-synth: playback {}ch, capture {}ch @ {} Hz",
-                devices.playback_channels, devices.capture_channels, devices.sample_rate
+                "fake-synth: playback {}ch, capture {}ch @ {} Hz (capture device {})",
+                devices.playback_channels,
+                devices.capture_channels,
+                devices.sample_rate,
+                devices.capture_device
             ),
         })
     }
