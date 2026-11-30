@@ -1099,6 +1099,7 @@ mod app {
                         "lost": stream.lost,
                         "late": stream.late,
                         "reanchors": stream.reanchors,
+                        "future_reanchors": stream.future_reanchors,
                         "malformed": stream.malformed,
                         "foreign_payloads": stream.foreign_payloads,
                         "ssrc": stream.ssrc,

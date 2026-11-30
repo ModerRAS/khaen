@@ -106,6 +106,15 @@ pub const TS_JUMP_RESET_SEC: u32 = 10;
 const LATE_REANCHOR_BLOCK_FRAMES: u64 = 4;
 /// 连续 late 包数达到该值才重锚；防止单个重复/迟到的旧包把时间线拉回去。
 const LATE_REANCHOR_STREAK: u32 = 4;
+
+/// 连续「超前」包达到这个数量就丢弃环内旧数据、按最新时间戳重锚。
+///
+/// 为什么需要它：发送端一次前向时间戳跳变（重开流、HAL 重启、seek、上层重配）会让生产者的
+/// 媒体时间轴整体前移；此后生产者与播放游标以同样速率前进、差值恒定，落在窗口外的包永远进不来，
+/// 只能永久 overrun（实测 2026-11-30 21:42 后 100 % overrun、每块欠载、fail-closed 静音，
+/// 重启进程才恢复）。实时接收端不该等：抖动只有毫秒级，超出环窗口就是时间轴错了，
+/// 直接跟到最新时间（丢旧数据、不猜）才是正确行为。
+const FUTURE_REANCHOR_STREAK: u32 = 2;
 /// ASRC 开关环境变量：`off`（默认）|`poly`|`sinc`，大小写不敏感。
 pub const ASRC_ENV: &str = "KHAEN_ASRC";
 /// ASRC 默认目标水位（块数）：2 块 ≈ 5.3 ms @128 帧；host 实际取 min(该值, 环容量/2)。
@@ -430,6 +439,8 @@ pub struct Aes67InputStats {
     pub late: u64,
     /// 播放游标超前触发的时间线重锚次数（连续 late 的自愈；不是丢包）。
     pub reanchors: u64,
+    /// 前向时间戳跳变触发的「跟到最新时间」重锚次数（丢弃环内旧数据，不丢后续流）。
+    pub future_reanchors: u64,
     /// 欠载/预热静音块数（每次 fill_block 未填满一块即 +1）。
     pub underruns: u64,
     /// 抖动环窗口溢出丢弃的包数。
@@ -499,6 +510,8 @@ pub struct Aes67Input {
     missing_len: usize,
     /// 连续被判 late 的包数（连续 late 自愈用；接受/换流时清零）。
     late_streak: u32,
+    /// 连续超前到窗口外的包数（前向时间戳跳变自愈用；接受/换流时清零）。
+    future_streak: u32,
     /// 累积统计（jitter_fill/ssrc/asrc 在快照时填）。
     stats: Aes67InputStats,
     /// 可选 ASRC：None = KHAEN_ASRC=off；Some 时 fill_block 走重采样路径。
@@ -573,6 +586,7 @@ impl Aes67Input {
             missing: [0u16; MISSING_TRACK_PACKETS],
             missing_len: 0,
             late_streak: 0,
+            future_streak: 0,
             stats: Aes67InputStats::default(),
             asrc,
             #[cfg(test)]
@@ -743,7 +757,7 @@ impl Aes67Input {
             self.stats.late = self.stats.late.saturating_add(1);
             return Ok(FeedOutcome::Late { frames });
         }
-        let frame_start = offset as u64;
+        let mut frame_start = offset as u64;
         let frames_u64 = frames as u64;
         let read_frame = self.read_frame;
         let window_end = read_frame.saturating_add(self.capacity as u64);
@@ -753,8 +767,26 @@ impl Aes67Input {
             return Ok(FeedOutcome::Late { frames });
         }
         if frame_start >= window_end || frame_start.saturating_add(frames_u64) > window_end {
-            self.stats.overruns = self.stats.overruns.saturating_add(1);
-            return Ok(FeedOutcome::Overflow { frames });
+            // 前向跳变的自愈（与 late_streak 对称）：包落在窗口之外且超出一个整环容量，
+            // 就不是「环暂时满」，而是生产者时间轴跑到了前面 —— 只丢包不可能自愈
+            // （生产者与游标同速前进，差值恒定）。连续 FUTURE_REANCHOR_STREAK 个这样的包后，
+            // 丢掉环内旧数据、按本包时间戳重建时间线，并按新时间线接受这个包。
+            let ahead = frame_start.saturating_sub(read_frame);
+            if ahead > self.capacity as u64 {
+                self.future_streak = self.future_streak.saturating_add(1);
+            } else {
+                self.future_streak = 0;
+            }
+            if self.future_streak >= FUTURE_REANCHOR_STREAK {
+                self.stats.future_reanchors = self.stats.future_reanchors.saturating_add(1);
+                self.stats.reanchors = self.stats.reanchors.saturating_add(1);
+                self.restart_stream(header.ssrc, header.timestamp);
+                restart = Some(RestartKind::Future);
+                frame_start = 0;
+            } else {
+                self.stats.overruns = self.stats.overruns.saturating_add(1);
+                return Ok(FeedOutcome::Overflow { frames });
+            }
         }
 
         let payload = &pkt[parsed.payload_offset..parsed.payload_offset + parsed.payload_len];
@@ -773,12 +805,13 @@ impl Aes67Input {
         }
         self.stats.frames_received = self.stats.frames_received.saturating_add(frames_u64);
         self.late_streak = 0;
+        self.future_streak = 0;
         self.advance_watermark();
 
         Ok(match restart {
             Some(RestartKind::Ssrc) => FeedOutcome::Restarted { frames },
             Some(RestartKind::Timestamp) => FeedOutcome::TimestampJump { frames },
-            Some(RestartKind::Late) => FeedOutcome::Reanchored { frames },
+            Some(RestartKind::Late | RestartKind::Future) => FeedOutcome::Reanchored { frames },
             None => FeedOutcome::Accepted { frames },
         })
     }
@@ -992,6 +1025,7 @@ impl Aes67Input {
         self.written_upto = 0;
         self.prefill_done = false;
         self.late_streak = 0;
+        self.future_streak = 0;
         // 换流后 ASRC 复位（清重采样器状态/控制器积分/bypass 标记），新流重新尝试启用。
         if let Some(state) = &mut self.asrc {
             state.asrc.reset();
@@ -1078,6 +1112,8 @@ enum RestartKind {
     Timestamp,
     /// 播放游标超前（连续 late 自愈）。
     Late,
+    /// 生产者时间轴超前到窗口外（前向跳变自愈：丢旧数据、跟到最新时间）。
+    Future,
 }
 
 /// 解析后的 RTP 头（本模块最小实现；字段只保留输入后端用到的部分）。

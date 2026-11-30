@@ -689,3 +689,73 @@ fn default_config_and_names_are_stable() {
     );
     assert_eq!(InputError::BadConfig("x").to_string(), "bad config: x");
 }
+
+#[test]
+fn forward_timestamp_jump_reanchors_to_latest_instead_of_wedging() {
+    // 背景（2026-11-30 真机）：Zidoo 桥的 RTP 时间戳发生一次前向跳变（SSRC 不变、幅度 < 10 s
+    // 重置阈值）后，接收端 100% overrun、每块欠载、fail-closed 静音，只能重启进程才好。
+    // 原因：包落在窗口之外没有自愈路径，而生产者与播放游标同速前进 → 差值恒定、永远进不来。
+    // 实时接收端应「丢掉环里旧数据、跟到最新时间」，不是等。
+    let mut input = Aes67Input::new(config(1, 1, 4)).expect("input");
+    let chunk = [0i32; 4];
+    for index in 0..8u16 {
+        let outcome = input
+            .feed_packet(&packet(index, 1000 + u32::from(index) * 4, &chunk))
+            .expect("feed");
+        assert_eq!(outcome, FeedOutcome::Accepted { frames: 4 });
+    }
+    for _ in 0..4 {
+        let _ = fill_ok(&mut input);
+    }
+    let before = input.stats();
+    assert_eq!(before.future_reanchors, 0);
+
+    // 前向跳变 +2 s（96_000 帧）：远大于环容量，但低于 TS_JUMP_RESET_SEC（10 s）重置阈值。
+    let jumped = 1000 + 8 * 4 + 96_000;
+    assert_eq!(
+        input.feed_packet(&packet(8, jumped, &chunk)).expect("feed"),
+        FeedOutcome::Overflow { frames: 4 },
+        "第一个超前包仍按溢出丢弃"
+    );
+    assert_eq!(
+        input
+            .feed_packet(&packet(9, jumped + 4, &chunk))
+            .expect("feed"),
+        FeedOutcome::Reanchored { frames: 4 },
+        "连续第二个超前包必须重锚并接受，而不是继续丢"
+    );
+    let after = input.stats();
+    assert_eq!(after.future_reanchors, 1, "必须记为前向重锚");
+    assert_eq!(after.reanchors, 1);
+    assert!(
+        after.frames_received > before.frames_received,
+        "重锚后必须继续收帧（{} → {}）",
+        before.frames_received,
+        after.frames_received
+    );
+
+    // 新时间线上后续包正常写入。
+    for index in 10..14u16 {
+        let timestamp = jumped + 4 + u32::from(index - 9) * 4;
+        let outcome = input
+            .feed_packet(&packet(index, timestamp, &chunk))
+            .expect("feed");
+        assert!(
+            matches!(
+                outcome,
+                FeedOutcome::Accepted { .. } | FeedOutcome::Reanchored { .. }
+            ),
+            "重锚后必须回到正常接收，实际 {outcome:?}"
+        );
+    }
+    // 丢旧数据、跟最新时间之后，输出必须能继续填满（否则等于永久卡死）。
+    let mut filled = 0;
+    for _ in 0..6 {
+        let (status, _) = fill(&mut input);
+        if status == BlockStatus::Filled {
+            filled += 1;
+        }
+    }
+    assert!(filled > 0, "重锚后必须能继续出块");
+    assert!(input.stats().frames_filled > before.frames_filled);
+}
