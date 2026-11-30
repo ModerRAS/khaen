@@ -198,15 +198,46 @@ impl SweepOutput {
     }
 }
 
+/// 扫频方向（扫频"先后"顺序，不是频率范围）。
+///
+/// 口径（用户 2026-11-30 裁决）：
+/// - **标准校准永远是升序**（20 Hz → 20 kHz）：低频最先出现，房间/单元的时基与 IR 提取
+///   都按这个顺序标定的，不改；
+/// - **降序只用于专项测试**（分频点测试、削波点探测）：低频放到扫频尾部，于是
+///   "起点在哪个频段"永远落在所有声道都能重放的 HF，而最容易削波的低频与起点在时间上
+///   分开，两件事可以分别观测。
+///
+/// [start_hz] / [end_hz] 始终表示**频率范围的下界/上界**（校验仍是 end_hz > start_hz），
+/// 方向只决定先播哪一个：升序 start→end，降序 end→start。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepDirection {
+    /// 低频 → 高频（标准校准）。
+    Ascending,
+    /// 高频 → 低频（分频点 / 削波点专项测试）。
+    Descending,
+}
+
+impl SweepDirection {
+    /// 机器名（JSON/证据用）。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SweepDirection::Ascending => "ascending",
+            SweepDirection::Descending => "descending",
+        }
+    }
+}
+
 /// 扫频参数（对应 CONTRACT §2.2 measurement.sweep + T48 StimulusInfo 子集）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SweepStimulus {
     /// 激励类型。
     pub kind: SweepKind,
-    /// 起始频率（Hz）。
+    /// 频率范围下界（Hz；恒为较小值）。
     pub start_hz: f64,
-    /// 结束频率（Hz，≤ min(20000, fs/2−1)）。
+    /// 频率范围上界（Hz，≤ min(20000, fs/2−1)；恒为较大值）。
     pub end_hz: f64,
+    /// 扫频方向（默认升序；降序见 [SweepDirection] 的口径说明）。
+    pub direction: SweepDirection,
     /// 单遍名义时长（秒；实际按 block 对齐，见 SweepActualStimulus）。
     pub seconds: f64,
     /// 数字驱动电平（dBFS，−60..=0；实际生效见 SweepLevelInfo）。
@@ -234,12 +265,65 @@ impl SweepStimulus {
             kind: SweepKind::LogSweep,
             start_hz,
             end_hz,
+            direction: SweepDirection::Ascending,
             seconds,
             level_dbfs,
             fade_ms,
             repeats,
             repeat_gap_seconds,
         }
+    }
+
+    /// 反序（高频 → 低频）log sweep：参数与 [Self::log_sweep] 同义，
+    /// [SweepStimulus::start_hz]/[SweepStimulus::end_hz] 仍是频率范围的下界/上界。
+    ///
+    /// 只给专项测试用（分频点 / 削波点）：标准校准必须保持 [Self::log_sweep] 的升序口径。
+    pub fn descending_log_sweep(
+        start_hz: f64,
+        end_hz: f64,
+        seconds: f64,
+        level_dbfs: f64,
+        fade_ms: f64,
+        repeats: u32,
+        repeat_gap_seconds: f64,
+    ) -> Self {
+        let mut stimulus = Self::log_sweep(
+            start_hz,
+            end_hz,
+            seconds,
+            level_dbfs,
+            fade_ms,
+            repeats,
+            repeat_gap_seconds,
+        );
+        stimulus.direction = SweepDirection::Descending;
+        stimulus
+    }
+
+    /// 该方向下的（起始频率, 终止频率）：升序 start→end，降序 end→start。
+    pub const fn sweep_bounds(&self) -> (f64, f64) {
+        match self.direction {
+            SweepDirection::Ascending => (self.start_hz, self.end_hz),
+            SweepDirection::Descending => (self.end_hz, self.start_hz),
+        }
+    }
+
+    /// 归一化时间 u∈[0,1] 处的瞬时频率（Hz）：
+    /// 升序 f0·(f1/f0)^u，降序 f1·(f0/f1)^u。
+    pub fn instantaneous_hz(&self, u: f64) -> f64 {
+        let (from, to) = self.sweep_bounds();
+        from * (to / from).powf(u)
+    }
+
+    /// 归一化时间 u∈[0,1] 处的 log sweep 瞬时相位（弧度，未乘电平）。
+    ///
+    /// 升序分支与历史实现逐位相同（f0 = start_hz、log_ratio = ln(end/start)，乘除顺序不变），
+    /// 因此引入方向字段不改变任何既有采集/证据。
+    pub fn log_sweep_phase(&self, u: f64, duration_seconds: f64) -> f64 {
+        let (from, to) = self.sweep_bounds();
+        let log_ratio = (to / from).ln();
+        2.0 * std::f64::consts::PI * from * duration_seconds / log_ratio
+            * ((u * log_ratio).exp() - 1.0)
     }
 
     /// T1 环回默认：20 Hz–20 kHz / 5 s / −12 dBFS / 10 ms fade / 1 遍 / gap 0.2 s。
@@ -604,9 +688,10 @@ impl SweepTimeline {
         push_json_str(&mut out, self.stimulus.kind.as_str());
         let _ = write!(
             out,
-            ",\"start_hz\":{},\"end_hz\":{},\"seconds\":{},\"level_dbfs\":{},\"fade_ms\":{},\"repeats\":{},\"repeat_gap_seconds\":{}}}",
+            ",\"start_hz\":{},\"end_hz\":{},\"direction\":{},\"seconds\":{},\"level_dbfs\":{},\"fade_ms\":{},\"repeats\":{},\"repeat_gap_seconds\":{}}}",
             json_number(self.stimulus.start_hz),
             json_number(self.stimulus.end_hz),
+            quoted(self.stimulus.direction.as_str()),
             json_number(self.stimulus.seconds),
             json_number(self.stimulus.level_dbfs),
             json_number(self.stimulus.fade_ms),
@@ -1613,12 +1698,13 @@ impl SweepPlayer {
         let fs = self.timeline.sample_rate as f64;
         let frames = segment.sweep_frames as f64;
         let duration = frames / fs;
-        let f0 = self.timeline.stimulus.start_hz;
-        let f1 = self.timeline.stimulus.end_hz;
-        let log_ratio = (f1 / f0).ln();
         let time = t as f64 / fs;
-        let phase = 2.0 * std::f64::consts::PI * f0 * duration / log_ratio
-            * ((time / duration * log_ratio).exp() - 1.0);
+        // 方向只改 from/to 的取法；升序分支与历史实现逐位一致
+        // （见 SweepStimulus::log_sweep_phase 的注释）。
+        let phase = self
+            .timeline
+            .stimulus
+            .log_sweep_phase(time / duration, duration);
         let envelope = segment_envelope(segment, t);
         let sample = self.timeline.level.peak_linear * envelope * phase.sin();
         if !sample.is_finite() {
@@ -2171,6 +2257,96 @@ mod tests {
         let time = t as f64 / fs;
         2.0 * std::f64::consts::PI * f0 * duration / log_ratio
             * ((time / duration * log_ratio).exp() - 1.0)
+    }
+
+    /// 方向字段不能改变升序波形的任何一个 bit（既有采集/证据必须逐位不变）。
+    #[test]
+    fn sweep_direction_keeps_ascending_phase_bit_identical() {
+        let stimulus = SweepStimulus::log_sweep(20.0, 20_000.0, 5.0, -12.0, 10.0, 3, 0.5);
+        let duration = 5.0_f64;
+        // 历史实现（引入 direction 之前 sample_at 里的原样表达式）。
+        let legacy = |u: f64| {
+            let f0 = 20.0_f64;
+            let f1 = 20_000.0_f64;
+            let log_ratio = (f1 / f0).ln();
+            2.0 * std::f64::consts::PI * f0 * duration / log_ratio * ((u * log_ratio).exp() - 1.0)
+        };
+        for step in 0..=64 {
+            let u = step as f64 / 64.0;
+            let expected = legacy(u);
+            let actual = stimulus.log_sweep_phase(u, duration);
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "ascending phase must stay bit-identical at u={u}"
+            );
+        }
+        assert_eq!(stimulus.direction, SweepDirection::Ascending);
+        assert_eq!(stimulus.sweep_bounds(), (20.0, 20_000.0));
+    }
+
+    /// 降序 stimuli：瞬时频率从 end_hz 单调降到 start_hz，生成的波形也确实是先高后低。
+    #[test]
+    fn sweep_direction_descending_generates_high_to_low_waveform() {
+        let stimulus = SweepStimulus::descending_log_sweep(100.0, 1_000.0, 0.5, -12.0, 2.0, 1, 0.2);
+        assert_eq!(stimulus.direction, SweepDirection::Descending);
+        assert_eq!(stimulus.sweep_bounds(), (1_000.0, 100.0));
+        assert!((stimulus.instantaneous_hz(0.0) - 1_000.0).abs() < 1e-9);
+        assert!((stimulus.instantaneous_hz(1.0) - 100.0).abs() < 1e-9);
+        let mut previous = f64::INFINITY;
+        for step in 0..=100 {
+            let hz = stimulus.instantaneous_hz(step as f64 / 100.0);
+            assert!(
+                hz < previous,
+                "descending sweep must be monotonic: {hz} vs {previous}"
+            );
+            previous = hz;
+        }
+
+        let mut config = short_config(1, 1);
+        config.stimulus = stimulus;
+        config.pre_seconds = 0.2;
+        config.post_seconds = 0.2;
+        let (_report, sink, timeline) = run_ok(config);
+        let segment = timeline
+            .segments
+            .iter()
+            .find(|segment| segment.kind == SweepSegmentKind::Sweep)
+            .expect("sweep segment");
+        let channel = timeline.outputs[segment.output_index.expect("output") as usize].channel;
+        let samples = segment_channel(&sink, segment, channel as usize);
+        let peak = samples
+            .iter()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!(peak <= timeline.level.peak_linear as f32 + 1e-6);
+        assert!(peak > 0.9 * timeline.level.peak_linear as f32);
+        assert!(samples.iter().all(|sample| sample.is_finite()));
+        let window = (0.010 * timeline.sample_rate as f64) as usize;
+        let head = zero_crossings(&samples[..window]);
+        let tail = zero_crossings(&samples[samples.len() - window..]);
+        assert!(
+            head > tail * 4,
+            "descending sweep must start high and end low: head crossings {head} vs tail {tail}"
+        );
+    }
+
+    /// 方向必须如实出现在时间轴 JSON 里（证据可追溯；升序也要显式写出来）。
+    #[test]
+    fn sweep_direction_is_reported_in_timeline_json() {
+        let ascending = compiled(&short_config(1, 1));
+        let json = ascending.to_json();
+        assert!(json.contains("\"direction\":\"ascending\""), "{json}");
+
+        let mut config = short_config(1, 1);
+        config.stimulus =
+            SweepStimulus::descending_log_sweep(100.0, 1_000.0, 0.05, -12.0, 2.0, 1, 0.2);
+        assert!(
+            config.validate().is_ok(),
+            "descending stimulus must validate"
+        );
+        let descending = compiled(&config);
+        let json = descending.to_json();
+        assert!(json.contains("\"direction\":\"descending\""), "{json}");
     }
 
     fn zero_crossings(samples: &[f32]) -> usize {
