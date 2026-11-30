@@ -115,8 +115,9 @@ pub const DEFAULT_LEVEL_DBFS: f64 = -12.0;
 pub const DEFAULT_CAPTURE_CHANNELS: u16 = 2;
 /// 采集读块选中的通道（2ch 时取第 1 路；T62 契约仍是 1ch dense）。
 pub const DEFAULT_CAPTURE_CHANNEL: u16 = 0;
-/// 默认 ALSA buffer 帧数（旧 cal_umik：512）。
-pub const DEFAULT_BUFFER_FRAMES: u32 = 512;
+/// 默认 ALSA 采集 buffer 帧数（4096 = 85 ms @48k；512 在 22ch 输出 + 播放启动命令的
+/// 短暂停顿下会 xrun，snd_pcm_readi 返回 EPIPE）。旧 cal_umik 用 512，已实测不够。
+pub const DEFAULT_BUFFER_FRAMES: u32 = 4096;
 /// 默认 settle（ms；T62/T67 板端口径 1200）。
 pub const DEFAULT_SETTLE_MS: u64 = 1_200;
 /// cal_enter 请求内 mic 覆盖的校准文件上限（1 MiB；与 daemon MicProfile 上传限制一致）。

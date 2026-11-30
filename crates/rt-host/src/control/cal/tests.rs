@@ -157,6 +157,8 @@ fn config_defaults_come_from_legacy_constants() {
     assert_eq!(config.umik_device, super::DEFAULT_UMIK_DEVICE);
     assert_eq!(config.capture_channels, 2);
     assert_eq!(config.capture_channel, Some(0));
+    // 22ch 输出 + 播放启动命令的短暂停顿下，512 帧（10.7 ms）会 UMIK overrun（EPIPE）。
+    assert_eq!(super::DEFAULT_BUFFER_FRAMES, 4096);
     assert_eq!(config.engine, CalEngineKind::Auto);
     // 没有声明时不能猜 mic：mic=None + 原因点名环境变量。
     assert!(config.mic.is_none());
