@@ -71,6 +71,7 @@ pub mod single_point_bundle;
 pub mod single_point_job;
 pub mod single_point_scene;
 pub mod sweep;
+pub mod warmup;
 pub mod wav;
 
 pub mod capture;

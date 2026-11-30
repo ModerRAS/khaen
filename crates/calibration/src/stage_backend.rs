@@ -65,6 +65,7 @@ use crate::sweep::{
     SweepConfig, SweepError, SweepOutput, SweepPlayer, SweepProtection, SweepSessionKind,
     SweepStimulus, SweepTimeline, PLACEHOLDER_GRAPH_ID,
 };
+use crate::warmup::{WarmupReport, WarmupRequest, WarmupState, WarmupTracker};
 
 // ---------------------------------------------------------------------------
 // 常量与稳定错误码
@@ -1524,6 +1525,18 @@ pub trait StageAudioEngine: Send {
         request: &AudioSessionRequest,
         playback: &mut dyn PlaybackSource,
     ) -> Result<AudioCaptureResult, StageError>;
+
+    /// 电平校准（可选能力）：播白噪声把音箱叫醒，再用 PID 把采集电平对到目标，
+    /// 返回本次应采用的扫频驱动电平。
+    ///
+    /// 默认实现如实返回 `E_STAGE_WARMUP_UNSUPPORTED`：没实现这条能力的引擎必须说「没做」，
+    /// 不允许假装做过（AGENTS.md 第 5 节：能力上报必须真实）。
+    fn run_warmup(&mut self, _request: &WarmupRequest) -> Result<WarmupReport, StageError> {
+        Err(StageError::new(
+            crate::warmup::E_WARMUP_UNSUPPORTED,
+            "engine does not implement level calibration (white-noise wake-up + PID)",
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1555,6 +1568,8 @@ pub struct FakeEngineConfig {
     pub force_timeout: bool,
     /// 强制采集削波（峰值档位 1.0，负向用例）。
     pub force_clip: bool,
+    /// 强制采集静音（"音箱一直没醒"的负向用例：引擎正常，但麦克风永远只有底噪）。
+    pub force_silent_capture: bool,
     /// 噪声 LCG 种子（确定性）。
     pub noise_seed: u64,
 }
@@ -1573,6 +1588,7 @@ impl Default for FakeEngineConfig {
             force_unavailable: false,
             force_timeout: false,
             force_clip: false,
+            force_silent_capture: false,
             noise_seed: 0x5EED_5EED_5EED_5EED,
         }
     }
@@ -1740,6 +1756,9 @@ impl StageAudioEngine for FakeEngine {
                 if self.config.force_clip && capture_pos == self.config.preroll_frames {
                     sample = 1.0;
                 }
+                if self.config.force_silent_capture {
+                    sample = 0.0;
+                }
                 let sample = sample.clamp(-1.0, 1.0) as f32;
                 for channel in 0..capture_channels {
                     if channel == capture_channel {
@@ -1772,6 +1791,43 @@ impl StageAudioEngine for FakeEngine {
                 self.config.noise_dbfs
             ),
         })
+    }
+
+    /// 电平校准（离线合成）：底噪取 `noise_dbfs`，1 s 后「醒来」，醒来后采集正好落在目标。
+    ///
+    /// `force_timeout` 时永远不醒 → 如实返回 `timed_out` 报告（调用方据此失败）。
+    fn run_warmup(&mut self, request: &WarmupRequest) -> Result<WarmupReport, StageError> {
+        request.validate().map_err(|detail| {
+            StageError::new(E_CAPTURE_FAILED, format!("fake warmup: {detail}"))
+        })?;
+        if self.config.force_unavailable {
+            return Err(StageError::unavailable(
+                "fake engine: devices forced unavailable",
+            ));
+        }
+        let mut tracker = WarmupTracker::new(*request);
+        let floor = self.config.noise_dbfs;
+        let wake_seconds = if self.config.force_timeout {
+            f64::INFINITY
+        } else {
+            1.0
+        };
+        let mut elapsed = 0.0;
+        loop {
+            elapsed += 0.1;
+            let rms = if elapsed >= wake_seconds {
+                request.target_rms_dbfs
+            } else {
+                floor
+            };
+            match tracker.push_block(rms, elapsed) {
+                WarmupState::Ready | WarmupState::TimedOut => return Ok(tracker.report(true)),
+                WarmupState::WaitingForSignal | WarmupState::Aligning => {}
+            }
+            if elapsed > request.timeout_seconds + request.pid_seconds + 1.0 {
+                return Ok(tracker.report(true));
+            }
+        }
     }
 }
 
@@ -3806,6 +3862,234 @@ fn extract_channel_dense(
         out.extend_from_slice(&interleaved[offset..offset + bytes_per_sample]);
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// 白噪声电平校准（每个声道测量前：先叫醒音箱，再用 PID 对准采集电平）
+// ---------------------------------------------------------------------------
+//
+// 背景（2026-11-30 用户口径 + 真机证据）：主动低音炮/有源音箱在待机时接到扫频会整遍不出声
+// （N150 job-0011 ch7：三遍里第 1 遍宽带 RMS = 采集静音段），单纯「重测」既浪费窗口也不保证
+// 下一次就醒。因此在扫频之前先播白噪声：没有电平就一直播到有电平（最多 WARMUP_TIMEOUT_SECONDS），
+// 醒了之后用 PID 把采集宽带 RMS 对到目标（WARMUP_PID_SECONDS 内），再用这个电平去扫频。
+//
+// 为什么按「会话」推进而不是一次长会话：引擎 seam 只有 run_session（播放+采集一次），
+// 每次会话之间 PID 才有机会改电平；会话长度 0.6 s 兼顾 aplay/arecord 启动开销与收敛速度。
+
+/// 一次电平校准会话的时长（秒）。
+pub const WARMUP_SESSION_SECONDS: f64 = 0.6;
+
+/// 白噪声播放源（只激励目标通道；其它通道静音）。
+pub struct WarmupPlaybackSource {
+    block_frames: usize,
+    channels: u16,
+    channel: usize,
+    level_dbfs: f64,
+    silent: bool,
+    blocks_done: usize,
+    blocks_total: usize,
+    playback_format: FormatConfig,
+}
+
+impl WarmupPlaybackSource {
+    /// 构造：blocks_total 由 total_frames 推出。
+    pub fn new(
+        config: &StageBackendConfig,
+        channel: usize,
+        level_dbfs: f64,
+        total_frames: u64,
+    ) -> Result<Self, StageFailure> {
+        let block_frames = config.devices.block_frames as usize;
+        if block_frames == 0 || config.devices.playback_channels == 0 {
+            return Err(invalid(
+                "warmup",
+                "warmup playback geometry has zero block/channels",
+            ));
+        }
+        let blocks_total = ((total_frames as usize) + block_frames - 1) / block_frames;
+        Ok(WarmupPlaybackSource {
+            block_frames,
+            channels: config.devices.playback_channels,
+            channel,
+            level_dbfs,
+            silent: false,
+            blocks_done: 0,
+            blocks_total,
+            playback_format: playback_format_config(&config.devices)?,
+        })
+    }
+
+    /// 改电平（PID 每步调用）。
+    pub fn set_level(&mut self, level_dbfs: f64) {
+        self.level_dbfs = level_dbfs;
+    }
+
+    /// 重置到开头（每个会话复用同一个源）。
+    pub fn rewind(&mut self) {
+        self.blocks_done = 0;
+    }
+
+    /// 静音模式（用来先测播放前底噪）。
+    pub fn set_silent(&mut self, silent: bool) {
+        self.silent = silent;
+    }
+}
+
+impl PlaybackSource for WarmupPlaybackSource {
+    fn total_frames(&self) -> u64 {
+        (self.blocks_total * self.block_frames) as u64
+    }
+
+    fn block_frames(&self) -> u32 {
+        self.block_frames as u32
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn next_block(
+        &mut self,
+        planar: &mut [f32],
+        bytes: &mut Vec<u8>,
+    ) -> Result<Option<u32>, StageError> {
+        if self.blocks_done >= self.blocks_total {
+            return Ok(None);
+        }
+        let channels = self.channels as usize;
+        if planar.len() < self.block_frames * channels {
+            return Err(StageError::new(
+                E_PLAYBACK_FAILED,
+                "warmup playback buffer too small for block",
+            ));
+        }
+        let seed = 0x5EED_0000_0000_0001u64 ^ ((self.blocks_done as u64) << 32);
+        if self.silent {
+            for sample in planar[..self.block_frames * channels].iter_mut() {
+                *sample = 0.0;
+            }
+        } else {
+            planar[..self.block_frames * channels].copy_from_slice(
+                &crate::warmup::render_white_noise(
+                    self.block_frames,
+                    channels,
+                    self.channel,
+                    self.level_dbfs,
+                    seed,
+                ),
+            );
+        }
+        let period_bytes = self.block_frames * channels * 3;
+        bytes.clear();
+        bytes.resize(period_bytes, 0);
+        format::convert_playback_strided(
+            &self.playback_format,
+            planar,
+            bytes.as_mut_slice(),
+            self.block_frames,
+        )
+        .map_err(|status| {
+            StageError::new(
+                E_PLAYBACK_FAILED,
+                format!("warmup T22 convert_playback rejected: {status:?}"),
+            )
+        })?;
+        self.blocks_done += 1;
+        Ok(Some(self.block_frames as u32))
+    }
+}
+
+/// 从设备交错字节里算单通道宽带 RMS（dBFS；S24_3LE）。
+fn capture_rms_dbfs(raw: &[u8], config: &StageBackendConfig) -> f64 {
+    let channel = config.devices.capture_channel.unwrap_or(0);
+    let dense = extract_channel_dense(raw, config.devices.capture_channels, channel, 3);
+    let mut sum = 0.0f64;
+    let mut count = 0u64;
+    for chunk in dense.chunks_exact(3) {
+        let sign = if chunk[2] & 0x80 != 0 { 0xFF } else { 0x00 };
+        let code = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], sign]);
+        let value = f64::from(code) / 8_388_608.0;
+        sum += value * value;
+        count += 1;
+    }
+    if count == 0 {
+        return -120.0;
+    }
+    let rms = (sum / count as f64).sqrt();
+    if !rms.is_finite() || rms <= 1.0e-12 {
+        -120.0
+    } else {
+        (20.0 * rms.log10()).max(-120.0)
+    }
+}
+
+/// 单声道白噪声电平校准：反复「播白噪 + 采集」，直到音箱醒来并（PID）对准电平。
+///
+/// 返回报告；`report.timed_out == true` 表示这个声道从头到尾没有电平，调用方必须如实失败
+/// （`E_STAGE_WARMUP_NO_SIGNAL`），不得继续扫频。
+pub fn run_acoustic_warmup(
+    config: &StageBackendConfig,
+    engine: &mut dyn StageAudioEngine,
+    channel: u32,
+    requested_level_dbfs: f64,
+    cancel: &CancelToken,
+) -> Result<WarmupReport, StageFailure> {
+    config.validate()?;
+    let request = WarmupRequest::for_drive_level(channel, requested_level_dbfs);
+    request
+        .validate()
+        .map_err(|detail| invalid("warmup", detail))?;
+    let session_frames =
+        ((f64::from(config.devices.sample_rate)) * WARMUP_SESSION_SECONDS).round() as u64;
+    let session_frames = session_frames.max(u64::from(config.devices.block_frames));
+    let mut source = WarmupPlaybackSource::new(
+        config,
+        channel as usize,
+        request.start_level_dbfs,
+        session_frames,
+    )?;
+    let mut tracker = WarmupTracker::new(request);
+    let mut session_request = base_audio_request(config, session_frames);
+    session_request.expected_capture_frames = session_frames;
+    // 先跑一段**静音**会话测播放前底噪：白噪从第一块就开播的话，前 3 块底噪会被测成
+    // 白噪本身，之后所有电平都"不够响"，永远等不到唤醒。
+    source.set_silent(true);
+    source.rewind();
+    let floor_capture = engine
+        .run_session(&session_request, &mut source)
+        .map_err(|error| {
+            let failure = error.stage_failure();
+            StageFailure::failed(failure.code, failure.message)
+        })?;
+    tracker.set_noise_floor(capture_rms_dbfs(&floor_capture.raw, config));
+    source.set_silent(false);
+    let mut elapsed = 0.0;
+    loop {
+        if cancel.is_requested() {
+            return Err(StageFailure::failed(
+                E_CANCELLED,
+                "level calibration cancelled by job cancel token",
+            ));
+        }
+        source.set_level(tracker.level_dbfs());
+        source.rewind();
+        let capture = engine
+            .run_session(&session_request, &mut source)
+            .map_err(|error| {
+                let failure = error.stage_failure();
+                StageFailure::failed(failure.code, failure.message)
+            })?;
+        let rms = capture_rms_dbfs(&capture.raw, config);
+        elapsed += WARMUP_SESSION_SECONDS;
+        match tracker.push_block(rms, elapsed) {
+            WarmupState::Ready | WarmupState::TimedOut => break,
+            WarmupState::WaitingForSignal | WarmupState::Aligning => {}
+        }
+        if elapsed > request.timeout_seconds + request.pid_seconds + 1.0 {
+            break;
+        }
+    }
+    Ok(tracker.report(false))
 }
 
 /// 声学 UMIK 测量（T61 timeline + T62 finalize）；返回 raw/报告 + 汇总，并执行保护门。

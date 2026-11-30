@@ -2307,11 +2307,42 @@ fn run_measure_worker(args: WorkerArgs) {
             format!("C{channel}"),
             *channel,
         )];
+        // 白噪声电平校准（用户 2026-11-30 口径）：轮到这个音箱时先播白噪声，
+        // 没声音就一直播（最多 20 s）直到它醒；醒了用 PID 把采集电平对到目标（≤5 s），
+        // 再用这个电平去扫频。从头到尾没声音 = 如实失败，不继续扫频、不给假数据。
+        let warmup = match khaen_calibration::stage_backend::run_acoustic_warmup(
+            &channel_stage,
+            &mut *engine,
+            *channel,
+            options.level_dbfs,
+            &cancel,
+        ) {
+            Ok(report) => {
+                write_warmup_artifact(&channel_dir, &report);
+                if report.timed_out {
+                    failure = Some(CalFailure {
+                        code: khaen_calibration::warmup::E_WARMUP_NO_SIGNAL.to_string(),
+                        stage_code: Some(khaen_calibration::warmup::E_WARMUP_NO_SIGNAL.to_string()),
+                        message: format!("channel {channel}: {}", report.summary()),
+                        cancelled: false,
+                    });
+                    break;
+                }
+                Some(report)
+            }
+            Err(error) => {
+                failure = Some(CalFailure::from_stage(&error));
+                break;
+            }
+        };
         // 削波检测 + 逐次降 6 dB 重测（用户 2026-11-30 口径）。
         // 先在 enforce_protection=false 下拿 summary，自己判"太热"；接受后再跑质量门，
         // 门禁语义与之前完全一致（只有"采用哪一遍"变了）。
         let ceiling = channel_stage.protection.peak_ceiling_dbfs;
-        let mut attempt_level = options.level_dbfs;
+        let mut attempt_level = warmup
+            .as_ref()
+            .map(|report| report.drive_level_dbfs)
+            .unwrap_or(options.level_dbfs);
         let mut attempts: Vec<Value> = Vec::new();
         let mut accepted: Option<MeasurementOutput> = None;
         let mut attempt_error: Option<CalFailure> = None;
@@ -3154,6 +3185,28 @@ fn write_clip_retry_artifact(
         "attempts": attempts,
     });
     write_json_file(channel_dir, "clip-retry.json", &value)
+}
+
+/// 电平校准记录（白噪声唤醒 + PID 对准；写在通道产物目录）。
+///
+/// 为什么留档：这一段决定"这一遍扫频用的电平从哪来"，审计时必须能看到等待时长、
+/// 底噪、实测电平与是否收敛；失败（没醒）也写，说明为什么这个声道没测成。
+fn write_warmup_artifact(channel_dir: &Path, report: &khaen_calibration::warmup::WarmupReport) {
+    if let Err(error) = fs::create_dir_all(channel_dir) {
+        eprintln!(
+            "cal: warmup artifact dir {} not created: {error}",
+            channel_dir.display()
+        );
+        return;
+    }
+    match serde_json::from_str::<Value>(&report.to_json()) {
+        Ok(value) => {
+            if let Err(error) = write_json_file(channel_dir, "warmup.json", &value) {
+                eprintln!("cal: warmup artifact not written: {error}");
+            }
+        }
+        Err(error) => eprintln!("cal: warmup report json not parseable: {error}"),
+    }
 }
 
 fn write_error_artifact(

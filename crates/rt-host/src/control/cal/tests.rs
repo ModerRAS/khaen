@@ -816,6 +816,64 @@ fn clip_retry_policy_steps_six_db_and_respects_floor() {
 }
 
 #[test]
+fn warmup_timeout_fails_honestly_when_the_speaker_never_wakes() {
+    let dir = TempDir::new("warmup-timeout");
+    // force_silent_capture：引擎正常、设备正常，但麦克风永远只有底噪 —— 就是"这个音箱
+    // 从头到尾没被叫醒"。此时必须如实报 E_STAGE_WARMUP_NO_SIGNAL，不许继续扫频、
+    // 不许拿一遍静音采集去凑成绩。
+    let factory_config = FakeEngineConfig {
+        force_silent_capture: true,
+        ..FakeEngineConfig::default()
+    };
+    let mut harness = fake_harness_with(
+        dir.path(),
+        Box::new(FakeCalFactory::with_config(factory_config)),
+    );
+    publish_snapshot(&mut harness);
+    harness.call_json(&json!({
+        "op": "cal_enter",
+        "audible": true,
+        "channels": [0],
+        "layout": "mono-1.0",
+    }));
+    let response = harness.call_json(&json!({
+        "op": "cal_measure",
+        "audible": true,
+        "wait_ms": 300_000,
+    }));
+    assert_err(&response, error::MEASURE_FAILED);
+    let message = response["message"].as_str().expect("message");
+    assert!(
+        message.contains("E_STAGE_WARMUP_NO_SIGNAL"),
+        "a speaker that never wakes must be reported as such: {message}"
+    );
+    assert!(
+        message.contains("never woke up"),
+        "message must say the speaker never woke up: {message}"
+    );
+    let status = harness.call_json(&json!({ "op": "cal_status" }));
+    let session = status["measure"]["session_id"]
+        .as_str()
+        .expect("session id");
+    let channel_dir = dir.path().join(format!("{session}-ch0"));
+    let warmup_path = channel_dir.join("warmup.json");
+    let warmup: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&warmup_path).expect("warmup.json must be kept as evidence"),
+    )
+    .expect("warmup.json parses");
+    assert_eq!(warmup["timed_out"], json!(true));
+    assert_eq!(warmup["channel"], json!(0));
+    assert!(
+        !channel_dir.join("capture.raw").exists(),
+        "no sweep capture may exist when the WARMUP gate failed"
+    );
+    assert!(
+        !channel_dir.join("clip-retry.json").exists(),
+        "clip retry must not run before the level is calibrated"
+    );
+}
+
+#[test]
 fn clip_retry_exhausts_and_fails_honestly_when_every_attempt_clips() {
     let dir = TempDir::new("clip-retry");
     // force_clip：无论电平多少都削波 —— 重测必然走到上限，然后由削波门如实失败。
