@@ -226,6 +226,27 @@ pub const ONSET_ENVELOPE_TAU_SECONDS: f64 = 0.002;
 pub const ONSET_LF_HOLD_SECONDS: f64 = 0.100;
 /// 宽带包络（精化起点）过阈后的保持时间（秒）。
 pub const ONSET_WIDE_HOLD_SECONDS: f64 = 0.005;
+/// onset 判定频带：首选 LF（40–200 Hz），LF 受限的声道回退到 MID（300–3000 Hz）。
+///
+/// 依据（用户 2026-11-30 现场说明 + N150 实测）：4.1.2 布局的第 5/6 个声道是**天空声道**，
+/// 低频下潜差；而 LF 带检测器要求该带在扫频里出现过阈能量。真实测量里 floor 声道
+/// ch0 的 LF 带峰值 −20.2 dBFS，而 MID 带只有 −41.4 dBFS（LF 比 MID 高 21 dB），
+/// 所以「哪个带能代表这个声道真正重放出来的扫频」必须逐声道判定，不能一律用 LF。
+///
+/// 判定只用实测包络峰值（见 select_onset_band），不用「检测失败」当信号 ——
+/// 用失败回退会把「搜索窗配错」这类真实错误也悄悄放大成 3 s 前向窗而掩盖掉。
+pub const ONSET_MID_BAND_LOW_HZ: f64 = 300.0;
+/// 回退带的上边带（Hz）。
+pub const ONSET_MID_BAND_HIGH_HZ: f64 = 3_000.0;
+/// 回退带的前向搜索窗（秒）：20 Hz→20 kHz / 5 s 的 log sweep 到 300 Hz 要 1.44 s、
+/// 到 900 Hz 要 2.7 s；3.0 s 覆盖到约 900 Hz（该带在天空声道上也已明显高于噪声）。
+pub const ONSET_MID_SEARCH_FORWARD_SECONDS: f64 = 3.0;
+/// 频带选择裕量（dB）：LF 带峰值比 MID 带低超过该值时改用 MID 带。
+///
+/// 边界选择依据：真实 floor 声道 LF 比 MID 高 21 dB（选 LF 无疑）；天空声道按现场说明
+/// 低频下潜差，LF 明显弱于 MID。6 dB 让「LF 与 MID 相当或更强」的声道保持现有行为
+/// （现有全部回归夹具都是这一类），只在 LF 明显不可用时才换带。
+pub const ONSET_BAND_SELECTION_MARGIN_DB: f64 = 6.0;
 /// 包络峰值下限（低于此视为无信号）。
 pub const ONSET_ENVELOPE_MIN_PEAK: f64 = 1.0e-9;
 /// 相邻 repeat 间隔容差（比例）。
@@ -363,6 +384,10 @@ pub enum OnsetMethod {
     /// 带限 LF 包络阈值（40–200 Hz）+ 噪声底双门；宽带包络在同阈值上做起点精化。
     /// 修复 20 Hz 起扫 + 房间低频滚降时的 T62 NoOnsets（见 DESIGN）。
     BandlimitedLfThreshold,
+    /// 带限 MID 包络阈值（300–3000 Hz）：低频下潜差的声道（4.1.2 的天空声道等）回退用它。
+    /// 代价：过阈点比 LF 晚（扫频到 300 Hz 要 1.44 s），绝对 lag 因此带固定偏置；
+    /// 报告按 onset 逐条记录方法，不把两种方法的 lag 混为一谈。
+    BandlimitedMidThreshold,
 }
 
 impl OnsetMethod {
@@ -371,6 +396,7 @@ impl OnsetMethod {
         match self {
             OnsetMethod::ThresholdFraction => "threshold_fraction",
             OnsetMethod::BandlimitedLfThreshold => "bandlimited_lf_threshold",
+            OnsetMethod::BandlimitedMidThreshold => "bandlimited_mid_threshold",
         }
     }
 }
@@ -2500,8 +2526,10 @@ struct OnsetHit {
     local_peak_dbfs: f64,
     search_start: u64,
     search_end: u64,
-    /// 是否用宽带包络精化了起点（false = 仅带限 LF 包络检出点，绝对时刻精度较差）。
+    /// 是否用宽带包络精化了起点（false = 仅带限包络检出点，绝对时刻精度较差）。
     wide_refined: bool,
+    /// 实际检出的频带方法（LF / MID），报告必须如实标注。
+    method: OnsetMethod,
 }
 
 // ---------------------------------------------------------------------------
@@ -2644,12 +2672,16 @@ fn onset_noise_floor(envelope: &[f32], sample_rate_hz: f64, first_expected: f64)
 
 /// onset 检测所需的预计算包络（每个采集流只算一次）。
 struct OnsetEnvelope {
-    /// 带限 LF 包络（40–200 Hz；阈值检测参考）。
+    /// 带限 LF 包络（40–200 Hz；floor 声道的阈值检测参考）。
     lf: Vec<f32>,
+    /// 带限 MID 包络（300–3000 Hz；低频下潜差的声道改用这条）。
+    mid: Vec<f32>,
     /// 宽带包络（起点精化）。
     wide: Vec<f32>,
-    /// LF 包稳健噪声底（线性幅度）。
+    /// LF 带稳健噪声底（线性幅度）。
     lf_noise: f64,
+    /// MID 带稳健噪声底（线性幅度）。
+    mid_noise: f64,
 }
 
 impl OnsetEnvelope {
@@ -2663,9 +2695,180 @@ impl OnsetEnvelope {
             sample_rate,
             Some((ONSET_LF_BAND_LOW_HZ, ONSET_LF_BAND_HIGH_HZ)),
         );
+        let mid = onset_envelope(
+            samples,
+            sample_rate,
+            Some((ONSET_MID_BAND_LOW_HZ, ONSET_MID_BAND_HIGH_HZ)),
+        );
         let wide = onset_envelope(samples, sample_rate, None);
         let lf_noise = onset_noise_floor(&lf, sample_rate, first_expected);
-        Some(Self { lf, wide, lf_noise })
+        let mid_noise = onset_noise_floor(&mid, sample_rate, first_expected);
+        Some(Self {
+            lf,
+            mid,
+            wide,
+            lf_noise,
+            mid_noise,
+        })
+    }
+
+    /// 无噪声模板用：两个带的噪声底都置 0（阈值只由峰值比例决定）。
+    fn clear_noise(&mut self) {
+        self.lf_noise = 0.0;
+        self.mid_noise = 0.0;
+    }
+}
+
+/// 阈值检测使用的频带。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnsetBand {
+    /// 40–200 Hz（floor / 全频声道）。
+    Lf,
+    /// 300–3000 Hz（低频下潜差的声道）。
+    Mid,
+}
+
+impl OnsetBand {
+    fn envelope(self, envelope: &OnsetEnvelope) -> &[f32] {
+        match self {
+            OnsetBand::Lf => &envelope.lf,
+            OnsetBand::Mid => &envelope.mid,
+        }
+    }
+
+    fn noise(self, envelope: &OnsetEnvelope) -> f64 {
+        match self {
+            OnsetBand::Lf => envelope.lf_noise,
+            OnsetBand::Mid => envelope.mid_noise,
+        }
+    }
+
+    fn method(self) -> OnsetMethod {
+        match self {
+            OnsetBand::Lf => OnsetMethod::BandlimitedLfThreshold,
+            OnsetBand::Mid => OnsetMethod::BandlimitedMidThreshold,
+        }
+    }
+
+    /// 前向搜索窗：回退带要到更高的扫频频率才过阈，窗必须更宽。
+    fn forward_seconds(self, config: &OnsetConfig) -> f64 {
+        match self {
+            OnsetBand::Lf => config.search_forward_seconds,
+            OnsetBand::Mid => config
+                .search_forward_seconds
+                .max(ONSET_MID_SEARCH_FORWARD_SECONDS),
+        }
+    }
+
+    /// 参考峰值前视长度：LF 用固定 2 s（覆盖带内峰值）；回退带的峰值就在前向窗末尾之后，
+    /// 前视取整个前向窗，保证阈值参考到的是该带真正出现过的最强扫频段。
+    fn reference_lookahead_seconds(self, config: &OnsetConfig) -> f64 {
+        match self {
+            OnsetBand::Lf => ONSET_REFERENCE_LOOKAHEAD_SECONDS,
+            OnsetBand::Mid => self.forward_seconds(config),
+        }
+    }
+}
+
+/// 频带的检测几何（搜索窗 + 参考峰值窗）。
+struct BandWindow {
+    start: u64,
+    end: u64,
+    reference_end: u64,
+}
+
+fn band_window(
+    band: OnsetBand,
+    envelope: &OnsetEnvelope,
+    expected: f64,
+    lower_bound: u64,
+    config: &OnsetConfig,
+    sample_rate_hz: u32,
+) -> Option<BandWindow> {
+    let length = band.envelope(envelope).len();
+    if length == 0 || envelope.wide.len() != length || sample_rate_hz == 0 {
+        return None;
+    }
+    let sample_rate = sample_rate_hz as f64;
+    let half = ((config.search_half_window_seconds * sample_rate).round() as u64).max(1);
+    let forward = ((band.forward_seconds(config) * sample_rate).round() as u64).max(1);
+    let last = (length - 1) as u64;
+    let center = expected.max(0.0).round() as u64;
+    let start = center.saturating_sub(half).max(lower_bound);
+    if start > last {
+        return None;
+    }
+    let end = center.saturating_add(forward).min(last);
+    if end <= start {
+        return None;
+    }
+    let look = ((band.reference_lookahead_seconds(config) * sample_rate).round() as u64).max(1);
+    let reference_end = center.saturating_add(look).min(last);
+    Some(BandWindow {
+        start,
+        end,
+        reference_end,
+    })
+}
+
+/// 该频带在参考窗内的包络峰值（线性幅度）。
+fn band_peak(band: OnsetBand, envelope: &OnsetEnvelope, window: &BandWindow) -> f64 {
+    let band_envelope = band.envelope(envelope);
+    let mut peak = 0.0f64;
+    for index in window.start..=window.reference_end {
+        let value = band_envelope[index as usize] as f64;
+        if value > peak {
+            peak = value;
+        }
+    }
+    peak
+}
+
+/// 逐声道选择检测频带（只看实测包络峰值，不看检测是否成功）。
+///
+/// 规则：LF 带峰值比 MID 带峰值低超过 [ONSET_BAND_SELECTION_MARGIN_DB] 时用 MID，
+/// 否则保持 LF（现有全部回归夹具与真实 floor 声道都属于这一类）。
+/// 任一频带峰值不可用（非有限/低于最小峰值门）时退回 LF，行为与引入本函数前一致。
+fn select_onset_band(
+    envelope: &OnsetEnvelope,
+    expected: f64,
+    lower_bound: u64,
+    config: &OnsetConfig,
+    sample_rate_hz: u32,
+) -> OnsetBand {
+    let lf_window = band_window(
+        OnsetBand::Lf,
+        envelope,
+        expected,
+        lower_bound,
+        config,
+        sample_rate_hz,
+    );
+    let mid_window = band_window(
+        OnsetBand::Mid,
+        envelope,
+        expected,
+        lower_bound,
+        config,
+        sample_rate_hz,
+    );
+    let (Some(lf_window), Some(mid_window)) = (lf_window, mid_window) else {
+        return OnsetBand::Lf;
+    };
+    let lf_peak = band_peak(OnsetBand::Lf, envelope, &lf_window);
+    let mid_peak = band_peak(OnsetBand::Mid, envelope, &mid_window);
+    if !lf_peak.is_finite()
+        || !mid_peak.is_finite()
+        || mid_peak <= ONSET_ENVELOPE_MIN_PEAK
+        || lf_peak <= 0.0
+    {
+        return OnsetBand::Lf;
+    }
+    let margin_db = 20.0 * (lf_peak / mid_peak).log10();
+    if margin_db < -ONSET_BAND_SELECTION_MARGIN_DB {
+        OnsetBand::Mid
+    } else {
+        OnsetBand::Lf
     }
 }
 
@@ -2748,17 +2951,24 @@ fn sweep_template_sample(grid: &RepeatGrid, t: f64) -> f64 {
 /// 模板按检测器窗口同构构造：前置 search_half_window 静音（使 expected 对齐模板里的
 /// sweep 起点），再放同参数 log-sweep，尾部补静音避免截断振铃进入参考窗。模板无噪声，
 /// 因此噪声底显式置 0（与无噪声合成采集一致）。
-fn compute_onset_template_bias(grid: &RepeatGrid, config: &OnsetConfig) -> f64 {
+fn compute_onset_template_bias(grid: &RepeatGrid, config: &OnsetConfig) -> OnsetTemplateBias {
+    let none = OnsetTemplateBias {
+        lf_samples: 0.0,
+        mid_samples: 0.0,
+    };
     if grid.sweep_frames == 0 || !finite_positive(grid.peak_linear) || grid.sample_rate_hz == 0 {
-        return 0.0;
+        return none;
     }
     let sample_rate = grid.sample_rate_hz as f64;
     let half = ((config.search_half_window_seconds * sample_rate).round() as u64).max(1) as usize;
     let tail = ((0.1 * sample_rate).round() as u64).max(1) as usize;
-    let wanted = ((ONSET_REFERENCE_LOOKAHEAD_SECONDS + 0.1) * sample_rate).round() as u64;
+    // 模板长度要同时覆盖两个带的前视：LF 2.0 s、回退带 3.0 s（+0.1 s 余量）。
+    let wanted = ((ONSET_MID_SEARCH_FORWARD_SECONDS.max(ONSET_REFERENCE_LOOKAHEAD_SECONDS) + 0.1)
+        * sample_rate)
+        .round() as u64;
     let length = (grid.sweep_frames).min(wanted) as usize;
     if length < 16 {
-        return 0.0;
+        return none;
     }
     let mut template = vec![0.0f32; half + length + tail];
     for index in 0..length {
@@ -2766,12 +2976,35 @@ fn compute_onset_template_bias(grid: &RepeatGrid, config: &OnsetConfig) -> f64 {
     }
     let mut envelope = match OnsetEnvelope::build(&template, grid.sample_rate_hz, half as f64) {
         Some(envelope) => envelope,
-        None => return 0.0,
+        None => return none,
     };
-    envelope.lf_noise = 0.0;
-    match detect_onset(&envelope, half as f64, 0, config, grid.sample_rate_hz) {
-        Some(hit) if hit.onset_sample.is_finite() => (hit.onset_sample - half as f64).max(0.0),
-        _ => 0.0,
+    envelope.clear_noise();
+    let bias = |band: OnsetBand| -> f64 {
+        match detect_onset_band(&envelope, band, half as f64, 0, config, grid.sample_rate_hz) {
+            Some(hit) if hit.onset_sample.is_finite() => (hit.onset_sample - half as f64).max(0.0),
+            _ => 0.0,
+        }
+    };
+    OnsetTemplateBias {
+        lf_samples: bias(OnsetBand::Lf),
+        mid_samples: bias(OnsetBand::Mid),
+    }
+}
+
+/// 阈值法的固定系统偏置（样本），按检出频带分开：回退带的过阈点本来就更晚，
+/// 两个带必须各扣各的常数，不能共用 LF 的偏置。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OnsetTemplateBias {
+    lf_samples: f64,
+    mid_samples: f64,
+}
+
+impl OnsetTemplateBias {
+    fn for_method(self, method: OnsetMethod) -> f64 {
+        match method {
+            OnsetMethod::BandlimitedMidThreshold => self.mid_samples,
+            OnsetMethod::BandlimitedLfThreshold | OnsetMethod::ThresholdFraction => self.lf_samples,
+        }
     }
 }
 
@@ -2782,62 +3015,52 @@ fn compute_onset_template_bias(grid: &RepeatGrid, config: &OnsetConfig) -> f64 {
 /// 解耦的固定前视，不再被 ±half 窗内的 HF/电平涨落拖动）。LF 包第一处过阈给出粗检点，
 /// 再从搜索窗起点到粗检点之间找宽带包第一处过阈作为真实起点（粗检只负责“有没有”
 /// 与“候选区”，宽带包负责绝对时刻；模板偏置用同一条路径扣掉常数系统偏移）。
-fn detect_onset(
+/// 指定频带上的阈值检测（噪声底双门）+ 宽带包络起点精化。
+fn detect_onset_band(
     envelope: &OnsetEnvelope,
+    band: OnsetBand,
     expected: f64,
     lower_bound: u64,
     config: &OnsetConfig,
     sample_rate_hz: u32,
 ) -> Option<OnsetHit> {
-    if envelope.lf.is_empty() || envelope.wide.len() != envelope.lf.len() || sample_rate_hz == 0 {
-        return None;
-    }
+    let window = band_window(
+        band,
+        envelope,
+        expected,
+        lower_bound,
+        config,
+        sample_rate_hz,
+    )?;
+    let band_envelope = band.envelope(envelope);
     let sample_rate = sample_rate_hz as f64;
-    let half = ((config.search_half_window_seconds * sample_rate).round() as u64).max(1);
-    let forward = ((config.search_forward_seconds * sample_rate).round() as u64).max(1);
-    let last = (envelope.lf.len() - 1) as u64;
-    let center = expected.max(0.0).round() as u64;
-    let start = center.saturating_sub(half).max(lower_bound);
-    if start > last {
+    let peak = band_peak(band, envelope, &window);
+    if !peak.is_finite() || peak <= ONSET_ENVELOPE_MIN_PEAK {
         return None;
     }
-    let end = center.saturating_add(forward).min(last);
-    if end <= start {
-        return None;
-    }
-    let look = ((ONSET_REFERENCE_LOOKAHEAD_SECONDS * sample_rate).round() as u64).max(1);
-    let reference_end = center.saturating_add(look).min(last);
-    let mut lf_peak = 0.0f64;
-    for index in start..=reference_end {
-        let value = envelope.lf[index as usize] as f64;
-        if value > lf_peak {
-            lf_peak = value;
-        }
-    }
-    if !lf_peak.is_finite() || lf_peak <= ONSET_ENVELOPE_MIN_PEAK {
-        return None;
-    }
-    let noise_floor = envelope.lf_noise * 10.0f64.powf(config.noise_gate_db / 20.0);
-    let gate = (lf_peak * config.threshold_fraction).max(noise_floor);
+    let noise_floor = band.noise(envelope) * 10.0f64.powf(config.noise_gate_db / 20.0);
+    let gate = (peak * config.threshold_fraction).max(noise_floor);
     if !gate.is_finite() || gate <= 0.0 {
         return None;
     }
-    let lf_hold = ((ONSET_LF_HOLD_SECONDS * sample_rate).round() as u64).max(1);
-    let coarse = first_crossing(&envelope.lf, start, end, gate, lf_hold)?;
+    let band_hold = ((ONSET_LF_HOLD_SECONDS * sample_rate).round() as u64).max(1);
+    let coarse = first_crossing(band_envelope, window.start, window.end, gate, band_hold)?;
     let coarse_index = coarse.round().max(0.0) as u64;
     let wide_hold = ((ONSET_WIDE_HOLD_SECONDS * sample_rate).round() as u64).max(1);
     let mut onset = coarse;
     let mut wide_refined = false;
-    if let Some(wide) = first_crossing(&envelope.wide, start, coarse_index, gate, wide_hold) {
+    if let Some(wide) = first_crossing(&envelope.wide, window.start, coarse_index, gate, wide_hold)
+    {
         onset = wide;
         wide_refined = true;
     }
     Some(OnsetHit {
         onset_sample: onset,
-        local_peak_dbfs: dbfs_of(lf_peak),
-        search_start: start,
-        search_end: end,
+        local_peak_dbfs: dbfs_of(peak),
+        search_start: window.start,
+        search_end: window.end,
         wide_refined,
+        method: band.method(),
     })
 }
 
@@ -3182,17 +3405,34 @@ pub fn estimate_capture_timebase(
     for (session_slot, slot) in grid.slots.iter().enumerate() {
         let mut repeat_starts: Vec<f64> = Vec::with_capacity(slot.repeat_render_frames.len());
         let mut lower_bound = 0u64;
+        // 频带按**槽位**（= 一个声道）选一次：不能逐遍换带，否则同一 slot 内不同遍的
+        // 方法与固定偏置会不一致，repeat 间隔算出来的 ppm 直接是假的。
+        let slot_band = slot
+            .repeat_render_frames
+            .first()
+            .map(|render_frame| {
+                select_onset_band(
+                    &envelope,
+                    seed + *render_frame as f64,
+                    0,
+                    config,
+                    stream.sample_rate_hz,
+                )
+            })
+            .unwrap_or(OnsetBand::Lf);
         for (repeat, render_frame) in slot.repeat_render_frames.iter().enumerate() {
             let expected_capture_sample = seed + *render_frame as f64;
-            let hit = detect_onset(
+            let hit = detect_onset_band(
                 &envelope,
+                slot_band,
                 expected_capture_sample,
                 lower_bound,
                 config,
                 stream.sample_rate_hz,
             );
             if let Some(hit) = hit {
-                let onset_capture_sample = (hit.onset_sample - onset_bias).max(0.0);
+                let onset_capture_sample =
+                    (hit.onset_sample - onset_bias.for_method(hit.method)).max(0.0);
                 lower_bound = hit.onset_sample.round().max(0.0) as u64 + 1;
                 repeat_starts.push(onset_capture_sample);
                 onsets.push(RepeatOnset {
@@ -3202,7 +3442,7 @@ pub fn estimate_capture_timebase(
                     expected_render_frame: *render_frame,
                     expected_capture_sample,
                     onset_capture_sample,
-                    method: OnsetMethod::BandlimitedLfThreshold,
+                    method: hit.method,
                     wide_refined: hit.wide_refined,
                     local_peak_dbfs: hit.local_peak_dbfs,
                     search_start_sample: hit.search_start,

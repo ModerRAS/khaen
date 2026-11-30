@@ -1605,3 +1605,77 @@ fn umik_capture_onset_fix_config_is_configurable_and_validated() {
         assert_eq!(bad.validate().unwrap_err().code(), "E_CAPTURE_CONFIG");
     }
 }
+
+/// 低频下潜差的声道（4.1.2 天空声道，用户 2026-11-30 现场说明）必须回退到 MID 带检起点，
+/// 而不是让 require_all_onsets 把整次测量判死。
+///
+/// 真实依据：N150 job-0008 在前 4 个 floor 声道通过后，恰好卡在默认 channels 的第 5 个
+/// （4.1.2 的第一只天空声道）onset 上；同一版实测里 floor 声道的 LF 带峰值 −20.2 dBFS、
+/// MID 带只有 −41.4 dBFS（LF 高 21 dB），说明「用哪个带」必须逐声道判。
+///
+/// 这里只断言「选对带 + 检得到 + 逐遍间隔与注入一致」：MID 过阈时刻本来就晚于真实起点
+/// （扫频要到 300 Hz），绝对 lag 由 T49 绝对时轴负责，本模块只保证相对 repeat 时基。
+#[test]
+fn umik_capture_onset_fix_falls_back_to_mid_band_for_lf_limited_channels() {
+    let timeline = t62_onset_fix_timeline(3);
+    let grid = t62_grid(&timeline);
+    let (room, truth) = t62_room_shaped_samples(&grid, 0.0, T62_INJECTED_LAG_SAMPLES);
+    // 模拟低频下潜差的天空声道：两级二阶高通 1.2 kHz 把 40–200 Hz 压到检测不可用，
+    // 300–3000 Hz 仍保留（天空声道中高频正常）。
+    let mut limited = room;
+    for _ in 0..2 {
+        let highpass = Biquad::highpass(1_200.0, FS as f64);
+        let mut state = BiquadState::default();
+        for sample in limited.iter_mut() {
+            *sample = highpass.step(&mut state, *sample as f64) as f32;
+        }
+    }
+
+    let stream = t62_encode_umik(&grid, &limited, SampleFormat::S24_3LE, 1024);
+    let timebase =
+        estimate_capture_timebase(&stream, &grid, &OnsetConfig::default()).expect("mid fallback");
+    assert_eq!(timebase.onsets.len(), grid.repeat_count());
+    assert_eq!(timebase.onsets_invalid_slots, 0);
+    assert!(timebase.all_slots_valid);
+    for onset in &timebase.onsets {
+        assert_eq!(
+            onset.method,
+            OnsetMethod::BandlimitedMidThreshold,
+            "LF-limited channel must be reported with the mid-band method, not silently as LF"
+        );
+        assert!(
+            onset.wide_refined,
+            "the wideband envelope must still refine the absolute crossing"
+        );
+    }
+    // repeat 间隔与注入真值一致（两个带的固定偏置在差值里抵消）。
+    for pairs in timebase.onsets.windows(2) {
+        let detected = pairs[1].onset_capture_sample - pairs[0].onset_capture_sample;
+        let injected = (truth[1] - truth[0]).abs();
+        assert!(
+            (detected - injected).abs() <= 480.0,
+            "repeat interval {detected} vs injected {injected} (must be within 10 ms)"
+        );
+    }
+    assert!(timebase.clock.residual_rms_samples < ONSET_RESIDUAL_MAX_SAMPLES);
+}
+
+/// 频带选择只看实测包络峰值：floor 声道（LF 明显强于 MID）必须保持 LF 方法，
+/// 不能因为 MID 也能检出就悄悄换带（换带会改变 lag 的物理含义）。
+#[test]
+fn umik_capture_onset_band_selection_keeps_lf_for_floor_channels() {
+    let timeline = t62_onset_fix_timeline(2);
+    let grid = t62_grid(&timeline);
+    let (room, _) = t62_room_shaped_samples(&grid, 0.0, T62_INJECTED_LAG_SAMPLES);
+    let stream = t62_encode_umik(&grid, &room, SampleFormat::S24_3LE, 1024);
+    let timebase =
+        estimate_capture_timebase(&stream, &grid, &OnsetConfig::default()).expect("lf channel");
+    assert!(!timebase.onsets.is_empty());
+    for onset in &timebase.onsets {
+        assert_eq!(
+            onset.method,
+            OnsetMethod::BandlimitedLfThreshold,
+            "a channel whose LF band is the strongest must stay on the LF detector"
+        );
+    }
+}
