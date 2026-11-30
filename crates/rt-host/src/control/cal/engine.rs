@@ -601,7 +601,7 @@ impl StageAudioEngine for InProcessCalEngine {
         }
         // seed：render frame 0 对应的 capture sample 索引（采集先起 → 正值；
         // 与 FakeEngine/arecord 引擎及 capture.rs 的 seed 契约一致）。
-        let seed = capture_seed(
+        let seed = Self::capture_seed(
             capture_first.elapsed(),
             playback_started.elapsed(),
             request.sample_rate,
