@@ -736,6 +736,152 @@ fn measure_failure_reports_stage_code_and_writes_error_artifact_only() {
 }
 
 // ===========================================================================
+// 削波检测 + 逐次降 6 dB 重测（用户 2026-11-30 口径）
+// ===========================================================================
+
+#[test]
+fn clip_retry_policy_steps_six_db_and_respects_floor() {
+    let ceiling = -1.0;
+    // 正常峰值（不热）：不重测。
+    assert_eq!(
+        super::clip_retry_level(
+            -12.0,
+            super::ClipEvidence {
+                capture_peak_dbfs: -18.0,
+                clipped_samples: 0,
+            },
+            ceiling
+        ),
+        None
+    );
+    // 硬削波：必定重测，步长 6 dB。
+    assert_eq!(
+        super::clip_retry_level(
+            -6.0,
+            super::ClipEvidence {
+                capture_peak_dbfs: -1.0,
+                clipped_samples: 12,
+            },
+            ceiling
+        ),
+        Some(-12.0)
+    );
+    // 峰值贴近保护门（ceiling - headroom 以内）：算"太热"，一样降。
+    assert_eq!(
+        super::clip_retry_level(
+            -12.0,
+            super::ClipEvidence {
+                capture_peak_dbfs: -5.0,
+                clipped_samples: 0,
+            },
+            ceiling
+        ),
+        Some(-18.0)
+    );
+    // 边界：正好等于 ceiling - headroom 不算热（严格大于才判）。
+    assert_eq!(
+        super::clip_retry_level(
+            -12.0,
+            super::ClipEvidence {
+                capture_peak_dbfs: -1.0 - super::CLIP_PEAK_HEADROOM_DB,
+                clipped_samples: 0,
+            },
+            ceiling
+        ),
+        None
+    );
+    // 降到地板以下就不再降（如实失败，不无限重测）。
+    assert_eq!(
+        super::clip_retry_level(
+            super::CLIP_RETRY_MIN_LEVEL_DBFS,
+            super::ClipEvidence {
+                capture_peak_dbfs: 0.0,
+                clipped_samples: 3,
+            },
+            ceiling
+        ),
+        None
+    );
+    // 理由文案必须点到"削波样本数"或"贴近门限"，不能只说"太热"。
+    let hard = super::ClipEvidence {
+        capture_peak_dbfs: -1.0,
+        clipped_samples: 12,
+    };
+    assert!(hard.reason(ceiling).contains("clipped 12 samples"));
+    let hot = super::ClipEvidence {
+        capture_peak_dbfs: -5.0,
+        clipped_samples: 0,
+    };
+    assert!(hot.reason(ceiling).contains("within 6 dB"));
+}
+
+#[test]
+fn clip_retry_exhausts_and_fails_honestly_when_every_attempt_clips() {
+    let dir = TempDir::new("clip-retry");
+    // force_clip：无论电平多少都削波 —— 重测必然走到上限，然后由削波门如实失败。
+    let factory_config = FakeEngineConfig {
+        force_clip: true,
+        ..FakeEngineConfig::default()
+    };
+    let mut harness = fake_harness_with(
+        dir.path(),
+        Box::new(FakeCalFactory::with_config(factory_config)),
+    );
+    publish_snapshot(&mut harness);
+    harness.call_json(&json!({
+        "op": "cal_enter",
+        "audible": true,
+        "channels": [0],
+        "layout": "mono-1.0",
+    }));
+    let response = harness.call_json(&json!({
+        "op": "cal_measure",
+        "audible": true,
+        "wait_ms": 300_000,
+    }));
+    assert_err(&response, error::MEASURE_FAILED);
+    let message = response["message"].as_str().expect("message");
+    assert!(
+        message.contains("E_STAGE_CAPTURE_CLIP"),
+        "clip gate must still be the final verdict: {message}"
+    );
+    assert!(
+        message.contains("clip_retry: attempts="),
+        "failure must report how many levels were tried: {message}"
+    );
+    let status = harness.call_json(&json!({ "op": "cal_status" }));
+    let session = status["measure"]["session_id"]
+        .as_str()
+        .expect("session id");
+    let retry_path = dir
+        .path()
+        .join(format!("{session}-ch0"))
+        .join("clip-retry.json");
+    let text = std::fs::read_to_string(&retry_path).expect("clip-retry artifact");
+    let value: serde_json::Value = serde_json::from_str(&text).expect("clip-retry json");
+    let attempts = value["attempts"].as_array().expect("attempts");
+    assert_eq!(
+        attempts.len() as u64,
+        super::CLIP_RETRY_MAX_STEPS as u64 + 1,
+        "every allowed level must be tried exactly once: {value}"
+    );
+    assert_eq!(value["step_db"], json!(super::CLIP_RETRY_STEP_DB));
+    // 每次都比上一次低 6 dB，且每一次都被判 too_hot。
+    let mut previous: Option<f64> = None;
+    for attempt in attempts {
+        let level = attempt["level_dbfs"].as_f64().expect("level");
+        if let Some(previous) = previous {
+            assert!(
+                (previous - level - super::CLIP_RETRY_STEP_DB).abs() < 1.0e-9,
+                "levels must step down by exactly {:.0} dB: {value}",
+                super::CLIP_RETRY_STEP_DB
+            );
+        }
+        previous = Some(level);
+    }
+}
+
+// ===========================================================================
 // cal_enter mic override（C2：daemon 转发 UI MicProfile；仅本会话生效）
 // ===========================================================================
 

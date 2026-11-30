@@ -39,9 +39,10 @@ use khaen_calibration::capture::{
 use khaen_calibration::ir_extract::{extract_irs, DeconvolvedIr, IrExtractConfig};
 use khaen_calibration::job::{CancelToken, StageFailure};
 use khaen_calibration::stage_backend::{
-    encode_wav_pcm24_interleaved, run_acoustic_measurement, MeasurementOutput, StageAudioEngine,
-    StageBackendConfig, StageDeviceConfig, StageError, StageLevelConfig, StageMeasurementMode,
-    StageProtectionConfig, StageSweepConfig, DEFAULT_APPLY_SETTLE_MS, STAGE_UMIK_SAMPLE_RATE_HZ,
+    encode_wav_pcm24_interleaved, evaluate_protection, run_acoustic_measurement, MeasurementOutput,
+    StageAudioEngine, StageBackendConfig, StageDeviceConfig, StageError, StageLevelConfig,
+    StageMeasurementMode, StageProtectionConfig, StageSweepConfig, DEFAULT_APPLY_SETTLE_MS,
+    STAGE_UMIK_SAMPLE_RATE_HZ,
 };
 use khaen_calibration::sweep::PLACEHOLDER_GRAPH_ID;
 use khaen_host::control::{error as host_error, ControlError};
@@ -144,6 +145,77 @@ pub const LEGACY_SWEEP_POST_SECONDS: f64 = 1.5;
 pub const SWEEP_REPEATS: u32 = 3;
 /// 遍间静音（s；T61/T62 声学口径）。
 pub const SWEEP_REPEAT_GAP_SECONDS: f64 = 0.5;
+
+// ---------------------------------------------------------------------------
+// 削波检测与降电平重测（用户 2026-11-30 口径）
+// ---------------------------------------------------------------------------
+//
+// 背景：4.1.2 的天空声道音量大时会先削波，而削波会污染扫频（起点模糊、IR 失真），
+// 用这样的一遍去做校准等于把过载当成房间特性。要求：检测到太热就**每次降 6 dB 重测**，
+// 直到拿到"削波没那么厉害"的那一遍。
+//
+// 口径边界（必须如实、不掩盖）：
+// - 只在一遍测量**自己报告**了削波证据时才降电平：ADC 硬削波样本数 > 0，或采集峰值
+//   进入保护门 ceiling 的 CLIP_PEAK_HEADROOM_DB 以内；
+// - 降电平有下限与次数上限，降到地板仍热就如实失败（保留全部尝试记录）；
+// - 每一次尝试的电平/峰值/削波数都写进产物，最终采用的那一遍明确标注；
+// - 不因为别的门（例如 onset/SNR）失败而降电平 —— 那会掩盖真实问题。
+
+/// 每次降电平的步长（dB）。
+pub const CLIP_RETRY_STEP_DB: f64 = 6.0;
+/// 最多降几次（3 次 = 最多比起始电平低 18 dB）。
+pub const CLIP_RETRY_MAX_STEPS: u32 = 3;
+/// 降电平的下限（dBFS）：低于它就没有测量信噪比可言，宁可如实失败。
+pub const CLIP_RETRY_MIN_LEVEL_DBFS: f64 = -48.0;
+/// "太热"的判据：采集峰值进入峰值门的这么多 dB 以内即视为接近削波。
+pub const CLIP_PEAK_HEADROOM_DB: f64 = 6.0;
+
+/// 一次测量的削波证据（只从 summary 实测字段来）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipEvidence {
+    /// 采集峰值（dBFS）。
+    pub capture_peak_dbfs: f64,
+    /// ADC 硬削波样本数。
+    pub clipped_samples: u64,
+}
+
+impl ClipEvidence {
+    /// 是否太热（硬削波，或峰值贴近保护门）。
+    pub fn too_hot(self, ceiling_dbfs: f64) -> bool {
+        self.clipped_samples > 0 || self.capture_peak_dbfs > ceiling_dbfs - CLIP_PEAK_HEADROOM_DB
+    }
+
+    /// 一句人读原因（产物/日志用）。
+    pub fn reason(self, ceiling_dbfs: f64) -> String {
+        if self.clipped_samples > 0 {
+            format!(
+                "ADC clipped {} samples (capture peak {:.1} dBFS, ceiling {:.1} dBFS)",
+                self.clipped_samples, self.capture_peak_dbfs, ceiling_dbfs
+            )
+        } else {
+            format!(
+                "capture peak {:.1} dBFS is within {:.0} dB of the {:.1} dBFS ceiling",
+                self.capture_peak_dbfs, CLIP_PEAK_HEADROOM_DB, ceiling_dbfs
+            )
+        }
+    }
+}
+
+/// 这一遍太热时，下一遍该用多少 dBFS；不需要/不能再降返回 None。
+pub fn clip_retry_level(
+    current_level_dbfs: f64,
+    evidence: ClipEvidence,
+    ceiling_dbfs: f64,
+) -> Option<f64> {
+    if !evidence.too_hot(ceiling_dbfs) {
+        return None;
+    }
+    let next = current_level_dbfs - CLIP_RETRY_STEP_DB;
+    if next < CLIP_RETRY_MIN_LEVEL_DBFS {
+        return None;
+    }
+    Some(next)
+}
 
 /// 稳定错误码（ControlError.code 必须是 &'static str）。
 pub mod error {
@@ -2235,31 +2307,122 @@ fn run_measure_worker(args: WorkerArgs) {
             format!("C{channel}"),
             *channel,
         )];
-        let measurement = run_acoustic_measurement(
-            &channel_stage,
-            &mut *engine,
-            &channel_session,
-            &options.layout,
-            options.level_dbfs,
-            &cancel,
-            true,
-        );
-        match measurement {
-            Err(error) => {
-                let cal_failure = CalFailure::from_stage(&error);
-                let _ = write_error_artifact(&channel_dir, &cal_failure, None);
-                failure = Some(cal_failure);
-                break;
-            }
-            Ok(output) => {
-                progress.set_phase("extracting_ir");
-                match finish_channel(&config, *channel, &channel_session, &channel_dir, &output) {
-                    Ok(measurement) => channels.push(measurement),
-                    Err(error) => {
-                        failure = Some(error);
-                        break;
-                    }
+        // 削波检测 + 逐次降 6 dB 重测（用户 2026-11-30 口径）。
+        // 先在 enforce_protection=false 下拿 summary，自己判"太热"；接受后再跑质量门，
+        // 门禁语义与之前完全一致（只有"采用哪一遍"变了）。
+        let ceiling = channel_stage.protection.peak_ceiling_dbfs;
+        let mut attempt_level = options.level_dbfs;
+        let mut attempts: Vec<Value> = Vec::new();
+        let mut accepted: Option<MeasurementOutput> = None;
+        let mut attempt_error: Option<CalFailure> = None;
+        for attempt in 0..=CLIP_RETRY_MAX_STEPS {
+            let measurement = run_acoustic_measurement(
+                &channel_stage,
+                &mut *engine,
+                &channel_session,
+                &options.layout,
+                attempt_level,
+                &cancel,
+                false,
+            );
+            let output = match measurement {
+                Ok(output) => output,
+                Err(error) => {
+                    let cal_failure = CalFailure::from_stage(&error);
+                    attempts.push(json!({
+                        "attempt": attempt,
+                        "level_dbfs": json_f64(attempt_level),
+                        "accepted": false,
+                        "error": cal_failure.to_json(),
+                    }));
+                    attempt_error = Some(cal_failure);
+                    break;
                 }
+            };
+            let evidence = ClipEvidence {
+                capture_peak_dbfs: output.summary.capture_peak_dbfs,
+                clipped_samples: output.summary.clipped_samples,
+            };
+            // 迭代上限必须和策略对齐：最后一次尝试不能再"继续重测"，否则会掉出循环。
+            let can_retry = attempt < CLIP_RETRY_MAX_STEPS;
+            match clip_retry_level(attempt_level, evidence, ceiling) {
+                Some(next) if can_retry => {
+                    attempts.push(json!({
+                        "attempt": attempt,
+                        "level_dbfs": json_f64(attempt_level),
+                        "capture_peak_dbfs": json_f64(evidence.capture_peak_dbfs),
+                        "clipped_samples": evidence.clipped_samples,
+                        "accepted": false,
+                        "rejected": "too_hot",
+                        "reason": evidence.reason(ceiling),
+                    }));
+                    progress.set_phase("attenuating");
+                    attempt_level = next;
+                }
+                // None = 不需要再降；Some(_) 但已到步数上限 = 只能采用这一遍（如实记 still_hot）。
+                other => {
+                    let still_hot = match other {
+                        Some(_) => true,
+                        None => evidence.too_hot(ceiling),
+                    };
+                    attempts.push(json!({
+                        "attempt": attempt,
+                        "level_dbfs": json_f64(attempt_level),
+                        "capture_peak_dbfs": json_f64(evidence.capture_peak_dbfs),
+                        "clipped_samples": evidence.clipped_samples,
+                        "accepted": true,
+                        "still_hot": still_hot,
+                        "note": if still_hot {
+                            "no further step allowed (floor/step limit): keep this capture and let the \
+                             protection gates decide — the clip gate still fails on real clipping"
+                        } else {
+                            "not too hot"
+                        },
+                    }));
+                    accepted = Some(output);
+                    break;
+                }
+            }
+        }
+        if let Some(error) = attempt_error {
+            let _ = write_clip_retry_artifact(&channel_dir, &attempts, attempt_level, false);
+            let _ = write_error_artifact(&channel_dir, &error, None);
+            failure = Some(error);
+            break;
+        }
+        let Some(output) = accepted else {
+            let error = CalFailure::new(
+                "measurement_failed",
+                "internal: no calibration attempt produced a capture",
+            );
+            let _ = write_error_artifact(&channel_dir, &error, None);
+            failure = Some(error);
+            break;
+        };
+        let _ = write_clip_retry_artifact(&channel_dir, &attempts, attempt_level, true);
+        // 门禁与之前完全一致（采用的那一遍自己过门）；失败时补上削波重测记录以便定位。
+        if let Err(mut error) = evaluate_protection(&output.summary, &channel_stage) {
+            error.message = format!(
+                "{}; clip_retry: attempts={} final_level={attempt_level} dBFS{}",
+                error.message,
+                attempts.len(),
+                if attempts.len() > 1 {
+                    " (level was reduced after clipping evidence)"
+                } else {
+                    ""
+                }
+            );
+            let cal_failure = CalFailure::from_stage(&error);
+            let _ = write_error_artifact(&channel_dir, &cal_failure, None);
+            failure = Some(cal_failure);
+            break;
+        }
+        progress.set_phase("extracting_ir");
+        match finish_channel(&config, *channel, &channel_session, &channel_dir, &output) {
+            Ok(measurement) => channels.push(measurement),
+            Err(error) => {
+                failure = Some(error);
+                break;
             }
         }
     }
@@ -2940,6 +3103,35 @@ fn write_json_file(dir: &Path, name: &str, value: &Value) -> Result<(), String> 
     let text = serde_json::to_string_pretty(value)
         .map_err(|error| format!("serialize {}: {error}", path.display()))?;
     fs::write(&path, text).map_err(|error| format!("write {}: {error}", path.display()))
+}
+
+/// 削波重测记录（每次尝试的电平/峰值/削波与是否采用），写在通道产物目录。
+///
+/// 为什么单独成文件：最终被采用的量测只有一份，但"为什么降到这个电平"是审计信息，
+/// 不能只在日志里。仍然只在通道目录下，不参与 manifest sha 白名单之外的东西。
+fn write_clip_retry_artifact(
+    channel_dir: &Path,
+    attempts: &[Value],
+    final_level_dbfs: f64,
+    accepted: bool,
+) -> Result<(), String> {
+    if let Err(error) = fs::create_dir_all(channel_dir) {
+        return Err(format!(
+            "create artifact dir {}: {error}",
+            channel_dir.display()
+        ));
+    }
+    let value = json!({
+        "schema": "khaen-rt-host.clip-retry/v1",
+        "step_db": json_f64(CLIP_RETRY_STEP_DB),
+        "max_steps": CLIP_RETRY_MAX_STEPS,
+        "min_level_dbfs": json_f64(CLIP_RETRY_MIN_LEVEL_DBFS),
+        "peak_headroom_db": json_f64(CLIP_PEAK_HEADROOM_DB),
+        "final_level_dbfs": json_f64(final_level_dbfs),
+        "accepted": accepted,
+        "attempts": attempts,
+    });
+    write_json_file(channel_dir, "clip-retry.json", &value)
 }
 
 fn write_error_artifact(
