@@ -1365,6 +1365,45 @@ fn t62_room_shaped_samples(
     (samples, truth)
 }
 
+
+/// "低频晚到"夹具：把采集重建成「高频从扫频起点就有 + 低频要到 +1.0 s 之后才出来」。
+///
+/// 物理对应（2026-11-30 N150 实测，4.1.2 天空声道）：低频下潜差的小箱在 20–80 Hz 几乎不
+/// 发声，带限 LF(40–200 Hz) 包络要到扫频 +0.995 s 才过阈；地板箱在 +0.735 s。
+///
+/// 做法：高频路径 = 原采集过 400 Hz 高通（完全没有 LF）；低频路径 = 原采集过 250 Hz 低通，
+/// 再乘 1.00→1.40 s 的斜坡。两路相加后，LF 包络的过阈点被稳定推到 1.0 s 之前不可能出现、
+/// 1.5 s 之内必然出现的位置 —— 正是真机那次"差几毫秒越界"的形态。
+fn t62_delayed_lf_samples(room: &[f32], grid: &RepeatGrid, truth: &[f64]) -> Vec<f32> {
+    let highpass = Biquad::highpass(400.0, FS as f64);
+    let lowpass = Biquad::lowpass(250.0, FS as f64);
+    let mut high_state = BiquadState::default();
+    let mut low_state = BiquadState::default();
+    let ramp_start = 1.00 * FS as f64;
+    let ramp_end = 1.40 * FS as f64;
+    let mut out = Vec::with_capacity(room.len());
+    for (index, sample) in room.iter().enumerate() {
+        let value = *sample as f64;
+        let high = highpass.step(&mut high_state, value);
+        let low = lowpass.step(&mut low_state, value);
+        // 该样本属于哪一遍的开始：取最近的上一个 truth 起点。
+        let onset = truth
+            .iter()
+            .copied()
+            .filter(|value| *value <= index as f64)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let since = index as f64 - onset;
+        let gain = if since.is_finite() && since > 0.0 {
+            ((since - ramp_start) / (ramp_end - ramp_start)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        out.push((high + low * gain) as f32);
+    }
+    let _ = grid;
+    out
+}
+
 fn t62_noise_only_samples(grid: &RepeatGrid) -> Vec<f32> {
     let total = grid.total_frames as usize + FS as usize + 2048;
     let noise_rms = 10.0f64.powf(-72.0 / 20.0);
@@ -1576,13 +1615,14 @@ fn umik_capture_onset_fix_real_failing_capture_offline() {
 fn umik_capture_onset_fix_config_is_configurable_and_validated() {
     let config = OnsetConfig::default();
     assert_eq!(config.threshold_fraction, 0.1);
-    assert_eq!(config.search_forward_seconds, 1.0);
+    // 2026-11-30 真机：天空声道 LF 过阈在 +0.995 s，1.0 s 窗差几毫秒越界 → 默认窗放宽到 1.5 s。
+    assert_eq!(config.search_forward_seconds, 1.5);
     assert_eq!(config.noise_gate_db, 6.0);
     assert!(config.validate().is_ok());
 
     let relaxed = OnsetConfig {
         threshold_fraction: 0.05,
-        search_forward_seconds: 1.5,
+        search_forward_seconds: 2.0,
         noise_gate_db: 10.0,
         ..OnsetConfig::default()
     };
@@ -1605,3 +1645,58 @@ fn umik_capture_onset_fix_config_is_configurable_and_validated() {
         assert_eq!(bad.validate().unwrap_err().code(), "E_CAPTURE_CONFIG");
     }
 }
+
+/// 低频"晚到"的声道（4.1.2 天空声道）必须在默认前向窗内把 3 遍起点全部检出。
+///
+/// 真机依据（2026-11-30 N150，job-0010 + v0.1.53 保留的采集，离线复算）：
+/// - ch4 天空声道 LF(40–200 Hz) 峰值 −23.1 dBFS、噪声底 −76.2（比噪声高 53 dB）→ 低频不缺；
+/// - 但 LF 包络过阈在扫频 +0.995 s（地板 ch0 为 +0.735 s）；
+/// - 旧默认前向窗 1.0 s：3 遍只中 2 → E_STAGE_CAPTURE_ONSET_INVALID；
+/// - 窗宽改 1.5 s 用同一份采集复算：3/3 命中。
+///
+/// 这条测试把这个现象钉住：1.0 s 窗必须复现失败，默认窗（1.5 s）必须 3/3 且 repeat 间隔正确。
+#[test]
+fn umik_capture_onset_fix_detects_delayed_lf_start_with_wider_forward_window() {
+    let timeline = t62_onset_fix_timeline(3);
+    let grid = t62_grid(&timeline);
+    let (room, truth) = t62_room_shaped_samples(&grid, 0.0, T62_INJECTED_LAG_SAMPLES);
+    let delayed = t62_delayed_lf_samples(&room, &grid, &truth);
+    let stream = t62_encode_umik(&grid, &delayed, SampleFormat::S24_3LE, 1024);
+
+    // 旧窗口（1.0 s）必须复现真机症状：不能 3 遍全部检出（要么一个都没检出，要么 slot 无效）。
+    let narrow = OnsetConfig {
+        search_forward_seconds: 1.0,
+        ..OnsetConfig::default()
+    };
+    let narrow_result = estimate_capture_timebase(&stream, &grid, &narrow);
+    let narrow_ok = narrow_result
+        .as_ref()
+        .map(|timebase| timebase.onsets.len() == grid.repeat_count())
+        .unwrap_or(false);
+    assert!(
+        !narrow_ok,
+        "the 1.0 s window must reproduce the real failure (3/3 detected means the fixture does not \
+         model a late LF onset): {:?}",
+        narrow_result.map(|timebase| timebase.onsets.len())
+    );
+
+    // 新默认窗口（1.5 s）必须 3/3 检出，且 repeat 间隔与注入真值一致。
+    let timebase =
+        estimate_capture_timebase(&stream, &grid, &OnsetConfig::default()).expect("wider window");
+    assert_eq!(timebase.onsets.len(), grid.repeat_count());
+    assert_eq!(timebase.onsets_invalid_slots, 0);
+    assert!(timebase.all_slots_valid);
+    for onset in &timebase.onsets {
+        assert_eq!(onset.method, OnsetMethod::BandlimitedLfThreshold);
+    }
+    for pairs in timebase.onsets.windows(2) {
+        let detected = pairs[1].onset_capture_sample - pairs[0].onset_capture_sample;
+        let injected = (truth[1] - truth[0]).abs();
+        assert!(
+            (detected - injected).abs() <= 480.0,
+            "repeat interval {detected} vs injected {injected} (must be within 10 ms)"
+        );
+    }
+    assert!(timebase.clock.residual_rms_samples < ONSET_RESIDUAL_MAX_SAMPLES);
+}
+

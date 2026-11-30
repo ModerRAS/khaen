@@ -192,11 +192,23 @@ pub const DEFAULT_ONSET_SEARCH_HALF_WINDOW_SECONDS: f64 = 0.25;
 pub const MIN_ONSET_SEARCH_HALF_WINDOW_SECONDS: f64 = 0.02;
 /// onset 搜索半窗上限（秒）。
 pub const MAX_ONSET_SEARCH_HALF_WINDOW_SECONDS: f64 = 2.0;
-/// 默认 onset 前向搜索窗（秒）：20 Hz 起扫 + 房间低频滚降时，带限 LF 包络第一处过阈
-/// 可能落在 expected 之后约 0.6 s；只搜 ±half 会把真实起点排除在窗外（T62 NoOnsets 根因）。
-pub const DEFAULT_ONSET_SEARCH_FORWARD_SECONDS: f64 = 1.0;
+/// 默认 onset 前向搜索窗（秒）。
+///
+/// 历史：20 Hz 起扫 + 房间低频滚降时，带限 LF 包络第一处过阈可能落在 expected 之后约
+/// 0.6 s；只搜 ±half 会把真实起点排除在窗外（T62 NoOnsets 根因），所以前向窗从 0 放开到 1.0 s。
+///
+/// 2026-11-30 真机实测（N150，v0.1.53，−12 dBFS，4.1.2 天空声道）：低频下潜差的小箱在
+/// 扫频开头（20–80 Hz）几乎不发声，带限 LF 包络要到 **+0.995 s** 才过阈；1.0 s 窗下前两遍
+/// 险过、第三遍差几毫秒越界 → 3 遍只中 2 → require_all_onsets 判死（E_STAGE_CAPTURE_ONSET_INVALID）。
+/// 同一份真实采集把窗宽改成 1.5 s 复算：3/3 全部检出（+1.06/+1.25/+1.25 s）。
+///
+/// 取值依据：仍须小于「音频整体晚到」这类真实失配的判据（现有负例为 +2.2 s），1.5 s 留 0.7 s 余量。
+pub const DEFAULT_ONSET_SEARCH_FORWARD_SECONDS: f64 = 1.5;
 /// 前向搜索窗下限（秒）。
 pub const MIN_ONSET_SEARCH_FORWARD_SECONDS: f64 = 0.05;
+/// 前向窗上限的守卫（秒）：窗的终点必须留在下一遍起点之前这么多，避免把下一遍的扫频
+/// 当成这一遍的起点（短扫频 + 短间隔时会撞上）。
+pub const ONSET_REPEAT_GUARD_SECONDS: f64 = 0.1;
 /// 前向搜索窗上限（秒）。
 pub const MAX_ONSET_SEARCH_FORWARD_SECONDS: f64 = 2.0;
 /// 默认 onset 阈值：参考包络（带限 LF）峰值的 10%。20 Hz 起扫 + 房间低频滚降时，起始
@@ -2769,7 +2781,8 @@ fn compute_onset_template_bias(grid: &RepeatGrid, config: &OnsetConfig) -> f64 {
         None => return 0.0,
     };
     envelope.lf_noise = 0.0;
-    match detect_onset(&envelope, half as f64, 0, config, grid.sample_rate_hz) {
+    // 模板是单遍的无噪声信号，没有"下一遍"，不需要间隔上限。
+    match detect_onset(&envelope, half as f64, 0, config, grid.sample_rate_hz, None) {
         Some(hit) if hit.onset_sample.is_finite() => (hit.onset_sample - half as f64).max(0.0),
         _ => 0.0,
     }
@@ -2782,19 +2795,29 @@ fn compute_onset_template_bias(grid: &RepeatGrid, config: &OnsetConfig) -> f64 {
 /// 解耦的固定前视，不再被 ±half 窗内的 HF/电平涨落拖动）。LF 包第一处过阈给出粗检点，
 /// 再从搜索窗起点到粗检点之间找宽带包第一处过阈作为真实起点（粗检只负责“有没有”
 /// 与“候选区”，宽带包负责绝对时刻；模板偏置用同一条路径扣掉常数系统偏移）。
+/// [cap_forward_seconds]：由本 slot 的 repeat 间隔推出的前向窗上限。
+///
+/// 前向窗绝不能越过下一遍的起点，否则"这一遍缺失/过阈太晚"会被下一遍的扫频当成命中：
+/// 真实配置（5 s 扫频 + 0.5 s 间隔 = 5.5 s）里 1.5 s 窗毫无问题，但短扫频夹具
+/// （0.5 s 扫频 + 0.5 s 间隔 = 1.0 s）里 1.5 s 窗会越界，把"缺一遍"误判成"检到了"。
 fn detect_onset(
     envelope: &OnsetEnvelope,
     expected: f64,
     lower_bound: u64,
     config: &OnsetConfig,
     sample_rate_hz: u32,
+    cap_forward_seconds: Option<f64>,
 ) -> Option<OnsetHit> {
     if envelope.lf.is_empty() || envelope.wide.len() != envelope.lf.len() || sample_rate_hz == 0 {
         return None;
     }
     let sample_rate = sample_rate_hz as f64;
     let half = ((config.search_half_window_seconds * sample_rate).round() as u64).max(1);
-    let forward = ((config.search_forward_seconds * sample_rate).round() as u64).max(1);
+    let forward_seconds = match cap_forward_seconds {
+        Some(cap) if cap > 0.0 => config.search_forward_seconds.min(cap),
+        _ => config.search_forward_seconds,
+    };
+    let forward = ((forward_seconds * sample_rate).round() as u64).max(1);
     let last = (envelope.lf.len() - 1) as u64;
     let center = expected.max(0.0).round() as u64;
     let start = center.saturating_sub(half).max(lower_bound);
@@ -3182,6 +3205,17 @@ pub fn estimate_capture_timebase(
     for (session_slot, slot) in grid.slots.iter().enumerate() {
         let mut repeat_starts: Vec<f64> = Vec::with_capacity(slot.repeat_render_frames.len());
         let mut lower_bound = 0u64;
+        // 前向窗上限：不能越过下一遍的起点。间隔由本 slot 的前两遍 render frame 差得出；
+        // 只有一遍时没有"下一遍"，不加限制（保持既有行为）。
+        let cap_forward_seconds = slot
+            .repeat_render_frames
+            .windows(2)
+            .next()
+            .map(|pair| (pair[1].saturating_sub(pair[0])) as f64 / stream.sample_rate_hz as f64)
+            .map(|interval| {
+                interval - config.search_half_window_seconds - ONSET_REPEAT_GUARD_SECONDS
+            })
+            .filter(|cap| *cap > 0.0);
         for (repeat, render_frame) in slot.repeat_render_frames.iter().enumerate() {
             let expected_capture_sample = seed + *render_frame as f64;
             let hit = detect_onset(
@@ -3190,6 +3224,7 @@ pub fn estimate_capture_timebase(
                 lower_bound,
                 config,
                 stream.sample_rate_hz,
+                cap_forward_seconds,
             );
             if let Some(hit) = hit {
                 let onset_capture_sample = (hit.onset_sample - onset_bias).max(0.0);
