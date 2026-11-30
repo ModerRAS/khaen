@@ -237,13 +237,20 @@ impl Aes67InputConfig {
 
     /// 由配置推导抖动环容量（帧，2 的幂）。
     ///
-    /// max(4 × block_frames, jitter_target_frames + block_frames, MIN_CAPACITY_FRAMES)
+    /// max(4 × block_frames, jitter_target_frames + 4 × block_frames, MIN_CAPACITY_FRAMES)
     /// 向上取到 2 的幂；超过上限返回 BadConfig。
+    ///
+    /// 为什么预填目标之外还要留 4 块余量：容量只影响内存、不影响延迟（延迟由预填目标决定），
+    /// 但余量太小会让正常抖动同时触发 overrun 与 underrun（2026-11-30 N150 实测：目标 1024、
+    /// 容量 1152 时 ~44 包/s overrun，且 jitter_fill 在 816–1008 抖动时每块欠载）。
     fn capacity_frames(&self) -> Result<usize, InputError> {
         let wanted = self
             .block_frames
             .saturating_mul(4)
-            .max(self.jitter_target_frames.saturating_add(self.block_frames))
+            .max(
+                self.jitter_target_frames
+                    .saturating_add(self.block_frames.saturating_mul(4)),
+            )
             .max(MIN_CAPACITY_FRAMES);
         if wanted > MAX_CAPACITY_FRAMES {
             return Err(InputError::BadConfig(
@@ -1447,7 +1454,13 @@ mod asrc_unit_tests {
         let mut config = config();
         config.jitter_target_frames = 192;
         let capacity = config.capacity_frames().expect("capacity");
-        assert_eq!(capacity, 512);
+        // 低延迟仍然有界：容量只买余量（内存），延迟由预填目标 192 帧决定。
+        // 计算：max(4×block=512, target 192 + 4×block 512 = 704, MIN 512) → 2 的幂 1024。
+        assert_eq!(capacity, 1024);
+        assert!(
+            capacity <= MAX_CAPACITY_FRAMES && capacity >= config.jitter_target_frames as usize,
+            "capacity {capacity} must stay bounded and above the prefill target"
+        );
         assert_eq!(asrc_target_fill(&config, capacity), 192);
     }
 

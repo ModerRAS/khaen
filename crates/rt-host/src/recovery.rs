@@ -403,13 +403,14 @@ pub fn drive_loop_with_control<P: PcmOutput + 'static, C: LoopPacer>(
             match result {
                 Ok(()) => {
                     blocks = blocks.saturating_add(1);
-                    if runtime.has_pending_fault() {
-                        runtime.poll_device();
-                        if runtime.clear_recovered_underrun_fault() {
-                            println!(
-                                "khaen-rt-host: cleared recovered input-underrun fault at block {blocks}; resuming"
-                            );
-                        }
+                    // 自愈必须每块尝试、不能再挂在 has_pending_fault() 上：
+                    // pending_fault 一旦被 take 清空就永远为 false，锁存后的故障再也没有地方去清，
+                    // 一次瞬态欠载就会永久 fail-closed（2026-11-30 N150 实测：1% underrun 导致
+                    // 整机长时间静音，只有重启才恢复）。
+                    if runtime.clear_recovered_underrun_fault() {
+                        println!(
+                            "khaen-rt-host: cleared recovered input-underrun fault at block {blocks}; resuming"
+                        );
                     }
                     if options.stats_every != 0 && blocks.is_multiple_of(options.stats_every) {
                         // 验证工具的让步点：状态打印与 supervise 轮询都在块线程上（见模块文档）。
