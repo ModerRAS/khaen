@@ -304,13 +304,13 @@ fn timestamp_jump_resets_stream_and_counts() {
 #[test]
 fn underrun_outputs_silence_and_counts() {
     let mut input = Aes67Input::new(config(1, 1, 4)).expect("input");
-    // 预热（没有任何包）：整块静音，不 panic，统计增加。
+    // 预热（没有任何包）：整块静音，不 panic；按 2026-12-01 判据**不计** underrun（暖机不是故障）。
     let mut out = vec![9.0f32; 4];
     let warmup = input.fill_block(&mut out);
     assert_eq!(warmup.status, BlockStatus::Warmup);
     assert_eq!(warmup.frames, 0);
     assert!(out.iter().all(|&value| value == 0.0));
-    assert_eq!(input.stats().underruns, 1);
+    assert_eq!(input.stats().underruns, 0, "暖机阶段不计欠载");
     // 一块数据 → 填满。
     assert_eq!(
         input
@@ -324,7 +324,8 @@ fn underrun_outputs_silence_and_counts() {
     let underrun = input.fill_block(&mut out);
     assert_eq!(underrun.status, BlockStatus::Underrun);
     assert!(out.iter().all(|&value| value == 0.0));
-    assert_eq!(input.stats().underruns, 2);
+    // 只有这里的真欠载计数（此前的暖机不再计入）。
+    assert_eq!(input.stats().underruns, 1);
 }
 
 #[test]

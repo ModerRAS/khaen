@@ -1777,7 +1777,8 @@ fn open_device_restarts_jitter_prefill_after_device_loss() {
         warmup.iter().all(|sample| sample.to_bits() == 0),
         "prefill gate must output silence"
     );
-    assert_eq!(runtime.status().input.underruns, 1);
+    // 预填门（Warmup）按 2026-12-01 判据不算欠载；这里只断言静音与水位。
+    assert_eq!(runtime.status().input.underruns, 0, "预填暖机不计欠载");
     assert_eq!(runtime.input().jitter_fill(), 4);
 
     // 凑够水位：第二块播放第一包的 4 帧。
@@ -1819,7 +1820,8 @@ fn open_device_restarts_jitter_prefill_after_device_loss() {
         warmup.iter().all(|sample| sample.to_bits() == 0),
         "prefill must restart after device reopen"
     );
-    assert_eq!(runtime.status().input.underruns, 1);
+    // 重开后的预填同样是暖机，不计欠载（判据见 2026-12-01 round 50）。
+    assert_eq!(runtime.status().input.underruns, 0);
     assert_eq!(runtime.input().jitter_fill(), 4);
 
     handle.send(packet(4, 504, &[5500, 6600, 7700, 8800]));
