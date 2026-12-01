@@ -608,6 +608,11 @@ impl Aes67Input {
             .is_some_and(|state| !state.asrc.is_bypassed())
     }
 
+    /// 诊断：内部游标快照（read_frame, written_upto, prefill_done）。
+    pub fn cursor_state(&self) -> (u64, u64, bool) {
+        (self.read_frame, self.written_upto, self.prefill_done)
+    }
+
     /// ASRC 目标水位（帧）；未启用 ASRC 时为 None。
     pub fn asrc_target_fill_frames(&self) -> Option<usize> {
         self.asrc.as_ref().map(|state| state.target_fill_frames)

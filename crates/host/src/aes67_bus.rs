@@ -265,6 +265,12 @@ impl Aes67InputBus {
         let mut underrun = 0usize;
         for (index, input) in self.inputs.iter_mut().enumerate() {
             let outcome = input.fill_block(&mut self.scratch);
+            bus_fill_trace(
+                index,
+                &outcome.status,
+                input.cursor_state(),
+                input.jitter_fill(),
+            );
             match outcome.status {
                 BlockStatus::Filled => {
                     filled += 1;
@@ -320,4 +326,33 @@ impl Aes67InputBus {
             streams: self.inputs.iter().map(Aes67Input::stats).collect(),
         }
     }
+}
+
+/// 取块侧诊断（`KHAEN_FEED_TRACE=1`）：每 500 块打印每流的 status 与游标，
+/// 用于判定 fill_block 是否真的进了消费分支。
+fn bus_fill_trace(
+    index: usize,
+    status: &BlockStatus,
+    cursor: (u64, u64, bool),
+    jitter_fill: usize,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var("KHAEN_FEED_TRACE")
+            .map(|value| value == "1")
+            .unwrap_or(false)
+    }) {
+        return;
+    }
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    if n % 500 != 0 {
+        return;
+    }
+    eprintln!(
+        "khaen-busfill: stream={} status={:?} read={} written={} prefill_done={} jitter_fill={}",
+        index, status, cursor.0, cursor.1, cursor.2, jitter_fill
+    );
 }
