@@ -939,7 +939,9 @@ impl Aes67Input {
         );
         if !self.prefill_done {
             if available < gate {
-                self.stats.underruns = self.stats.underruns.saturating_add(1);
+                // 预填暖机阶段（环里还没攒够 gate 帧）**不计 underrun**：这是设计行为，
+                // 不是故障。2026-12-01 N150 实测：每次启动都会因此记 ~775 次假 underrun，
+                // 把「underrun ≈ 0」的判据完全淹没（真欠载发生在 prefill_done 之后）。
                 return BlockOutcome {
                     status: BlockStatus::Warmup,
                     frames: 0,
