@@ -404,6 +404,7 @@ pub fn drive_loop_with_control<P: PcmOutput + 'static, C: LoopPacer>(
             match result {
                 Ok(()) => {
                     blocks = blocks.saturating_add(1);
+                    block_rate_trace(blocks);
                     // 诊断：KHAEN_BLOCK_TRACE=1 时只在「慢块」上打印（每块耗时 ≥8 ms），
                     // 用来抓 RT 线程被周期性阻塞的那一块（正常块 ≈2.7 ms @128/48k）。
                     let took = block_started.elapsed();
@@ -1239,5 +1240,39 @@ mod tests {
             state.write_ok.load(Ordering::SeqCst) > writes_after_tone,
             "program blocks must resume after the speaker test tone auto-ends"
         );
+    }
+}
+
+/// 块节拍诊断（`KHAEN_BLOCK_RATE_TRACE=1`）：每 5 s 用单调时钟打印真实块速率。
+///
+/// 为什么必须进程内：状态盘更新间隔 ≈1.3 s，外部轮询读累计计数最多落后一个周期，
+/// 会带来 ±7% 的陈旧度误差（2026-12-01 实测同一设备两次读数 360 vs 384 块/s）。
+fn block_rate_trace(blocks: u64) {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var("KHAEN_BLOCK_RATE_TRACE")
+            .map(|value| value == "1")
+            .unwrap_or(false)
+    });
+    if !enabled {
+        return;
+    }
+    static STATE: OnceLock<Mutex<(Instant, u64)>> = OnceLock::new();
+    let state = STATE.get_or_init(|| Mutex::new((Instant::now(), blocks)));
+    if let Ok(mut guard) = state.lock() {
+        let elapsed = guard.0.elapsed();
+        if elapsed >= std::time::Duration::from_secs(5) {
+            let delta = blocks.saturating_sub(guard.1);
+            let rate = delta as f64 / elapsed.as_secs_f64();
+            eprintln!(
+                "khaen-block-rate: blocks={} dt_ms={} blocks_per_s={:.2}",
+                blocks,
+                elapsed.as_millis(),
+                rate
+            );
+            *guard = (Instant::now(), blocks);
+        }
     }
 }
