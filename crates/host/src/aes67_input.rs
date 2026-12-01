@@ -1556,6 +1556,7 @@ mod asrc_unit_tests {
 }
 
 /// 预填/取块诊断（`KHAEN_FEED_TRACE=1`）：每 500 次调用打印一行。
+#[allow(clippy::items_after_test_module)]
 fn block_trace(
     available: u64,
     gate: u64,
@@ -1576,7 +1577,7 @@ fn block_trace(
     }
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let n = COUNT.fetch_add(1, Ordering::Relaxed);
-    if n % 500 != 0 {
+    if !n.is_multiple_of(500) {
         return;
     }
     eprintln!(
