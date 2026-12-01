@@ -293,6 +293,15 @@ pub struct ReceiverConfig {
     pub rcvbuf_bytes: Option<usize>,
 }
 
+/// 默认请求的 socket 收包缓冲（4 MiB）。
+///
+/// 为什么不再用系统默认（约 208 KiB）：AES67 是 1000 pps 的突发流，收包线程一旦被调度延迟
+/// 几十毫秒，默认缓冲就会溢出；而内核丢弃发生在 socket 层，应用只能通过 Udp 的
+/// RcvbufErrors 间接看到，很容易被误判成网络丢包（2026-12-01 实测：同一窗口普通 socket
+/// 收满 10,223 包、rt-host 只计到 9,182，而 rcvbuf_bytes 默认是 None，SO_RCVBUF 根本
+/// 没设上）。4 MiB 约等于 1000 pps × 300 B 下 3.6 s 的余量。
+pub const DEFAULT_RCVBUF_BYTES: usize = 4 << 20;
+
 impl Default for ReceiverConfig {
     fn default() -> Self {
         Self {
@@ -300,7 +309,7 @@ impl Default for ReceiverConfig {
             packet_bytes: DEFAULT_PACKET_BYTES,
             recv_timeout_ms: DEFAULT_RECV_TIMEOUT_MS,
             interface: None,
-            rcvbuf_bytes: None,
+            rcvbuf_bytes: Some(DEFAULT_RCVBUF_BYTES),
         }
     }
 }
