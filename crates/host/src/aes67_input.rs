@@ -772,12 +772,28 @@ impl Aes67Input {
         let mut frame_start = offset as u64;
         let frames_u64 = frames as u64;
         let read_frame = self.read_frame;
-        let window_end = read_frame.saturating_add(self.capacity as u64);
+        let mut window_end = read_frame.saturating_add(self.capacity as u64);
         if frame_start < read_frame {
             // 整包过期：不写半包（避免覆盖已消费帧），与 aoip crate 的 late 语义一致。
             self.stats.late = self.stats.late.saturating_add(1);
             return Ok(FeedOutcome::Late { frames });
         }
+        // 环滑动：整包位置仍在窗口内、只是“尾部放不下”时，丢最旧帧让位（跟最新时间），
+        // 绝不整包丢弃 —— 整包丢弃会冻结连续水位（written_upto），后续每个包都比它更远，
+        // 于是连锁溢出，直到一次重锚把整环清空（2026-12-01 实测：184~639 次溢出/12 s）。
+        if frame_start < window_end && frame_start.saturating_add(frames_u64) > window_end {
+            let need = frame_start
+                .saturating_add(frames_u64)
+                .saturating_sub(window_end);
+            if need <= frames_u64 && frame_start >= read_frame.saturating_add(need) {
+                self.advance_read(need);
+                // 滑动本身是数据损失，必须如实计数（overrun = 因环满而丢掉的帧所属的包），
+                // 否则会掩盖漂移问题（对照测试要求：关闭 ASRC 且发送端偏快时必须能观测到损失）。
+                self.stats.overruns = self.stats.overruns.saturating_add(1);
+                window_end = self.read_frame.saturating_add(self.capacity as u64);
+            }
+        }
+
         if frame_start >= window_end || frame_start.saturating_add(frames_u64) > window_end {
             // 前向跳变的自愈（与 late_streak 对称）：包落在窗口之外且超出一个整环容量，
             // 就不是「环暂时满」，而是生产者时间轴跑到了前面 —— 只丢包不可能自愈
