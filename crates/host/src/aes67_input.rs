@@ -915,7 +915,8 @@ impl Aes67Input {
         }
         out.fill(0.0);
         if self.ssrc.is_none() {
-            self.stats.underruns = self.stats.underruns.saturating_add(1);
+            // 还没有收到任何 RTP 包（ssrc 未知）= 暖机，不是欠载：不计 underrun。
+            // 2026-12-01 N150 实测：每次启动这段会记 ~500 次假欠载，和预填阶段一起把判据淹没。
             return BlockOutcome {
                 status: BlockStatus::Warmup,
                 frames: 0,
