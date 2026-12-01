@@ -303,6 +303,67 @@ fn persist_status<P: PcmOutput>(
     }
 }
 
+/// 状态落盘的消费者：块线程只把「一次写盘」塞进有界通道，真正的 `/proc` 读取与 JSON 写盘
+/// （单次 ≈40 ms，eMMC）在独立线程完成。
+///
+/// 为什么必须这样：`stats_every` 到点时的写盘会阻塞块线程 40 ms，而输出缓冲只有 512 帧（10.7 ms）——
+/// 2026-12-01 N150 实测：每次落盘后紧跟一次 overrun 突发（6/25/24 包）并触发重锚，正是「RT 线程做了 IO」。
+type StatusJob = Box<dyn FnOnce() + Send>;
+
+fn spawn_status_writer() -> (
+    std::sync::mpsc::SyncSender<StatusJob>,
+    std::thread::JoinHandle<()>,
+) {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<StatusJob>(1);
+    let handle = std::thread::Builder::new()
+        .name("khaen-status-writer".to_string())
+        .spawn(move || {
+            while let Ok(job) = rx.recv() {
+                job();
+            }
+        })
+        .expect("spawn status writer thread");
+    (tx, handle)
+}
+
+/// 把一次状态落盘排进写线程（通道满则丢弃本次：宁可少一次状态更新，也不阻塞块线程）。
+fn enqueue_status<P: PcmOutput>(
+    tx: &std::sync::mpsc::SyncSender<StatusJob>,
+    runtime: &Runtime<P>,
+    options: &LoopOptions,
+    lifecycle: &DeviceLifecycle,
+    bridge: &crate::control::ControlBridge,
+) {
+    let Some(path) = options.status_file.clone() else {
+        return;
+    };
+    let status = runtime.status();
+    let lifecycle = lifecycle.clone();
+    let engine = runtime.config().engine.clone();
+    let tracker = bridge
+        .reconfigure()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let tone = bridge.test_tone().cloned();
+    let job: StatusJob = Box::new(move || {
+        if let Err(error) = write_status_file_ext(
+            &path,
+            &status,
+            &lifecycle,
+            Some(&engine),
+            Some(&tracker),
+            tone.as_deref(),
+        ) {
+            eprintln!(
+                "khaen-rt-host: cannot write status file {}: {error}",
+                path.display()
+            );
+        }
+    });
+    let _ = tx.try_send(job);
+}
+
 /// 数据面主循环（平台无关；`P` 为 PCM 设备类型，真机是 AlsaPcm，测试用脚本化假设备）。
 ///
 /// 无控制通道的入口：等价于 [drive_loop_with_control] + 一个 disabled 的控制桥
@@ -385,6 +446,9 @@ pub fn drive_loop_with_control<P: PcmOutput + 'static, C: LoopPacer>(
         bridge.publish(runtime, &lifecycle);
     }
 
+    // 状态落盘线程（块线程只入队，不做 IO）。
+    let (status_tx, status_worker) = spawn_status_writer();
+
     loop {
         // 段计时（KHAEN_BLOCK_RATE_TRACE=1 才打印）：区分「块内」与块外开销。
         let iter_start = std::time::Instant::now();
@@ -446,7 +510,7 @@ pub fn drive_loop_with_control<P: PcmOutput + 'static, C: LoopPacer>(
                                 "khaen-rt-host: safety requires mute; continuing (fail-closed blocks are silent)"
                             );
                         }
-                        persist_status(runtime, options, &lifecycle, bridge);
+                        enqueue_status(&status_tx, runtime, options, &lifecycle, bridge);
                     }
                     bridge.maybe_publish(runtime, &lifecycle);
                     let post_ns = block_started
@@ -526,7 +590,9 @@ pub fn drive_loop_with_control<P: PcmOutput + 'static, C: LoopPacer>(
         }
     }
 
-    // 结束：打印最终状态、落盘、停收包线程。
+    // 结束：关闭写线程（等它把最后一次任务写完），再打印最终状态、落盘、停收包线程。
+    drop(status_tx);
+    let _ = status_worker.join();
     bridge.publish(runtime, &lifecycle);
     let status = runtime.status();
     print_status(&status, &lifecycle);
