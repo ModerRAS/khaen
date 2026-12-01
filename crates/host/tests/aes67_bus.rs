@@ -199,7 +199,8 @@ fn overlapping_slots_are_summed_in_f64_and_underrun_is_zero() {
     let stats = bus.stats();
     assert_eq!(stats.filled_blocks, 1);
     assert_eq!(stats.silent_blocks, 0);
-    assert_eq!(stats.streams[1].underruns, 1);
+    // 未收到首包的流处于暖机状态（ssrc 未知），按 2026-12-01 的判据修正**不计** underrun。
+    assert_eq!(stats.streams[1].underruns, 0, "暖机阶段不计欠载");
 }
 
 #[test]
