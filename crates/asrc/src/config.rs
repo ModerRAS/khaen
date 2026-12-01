@@ -5,9 +5,14 @@
 
 use crate::error::AsrcError;
 
-/// 默认允许的最大比率修正（ppm）。±500 ppm 覆盖常见消费级/板载时钟偏差
-/// （晶振通常 ±100 ppm 以内，加上温漂/老化后仍远小于该值）。
-pub const DEFAULT_MAX_PPM: f64 = 500.0;
+/// 默认允许的最大比率修正（ppm）。
+///
+/// 实测定标（2026-12-01 N150）：Zidoo AES67 桥实际投递速率 998.59 pps（理论 1000 pps），
+/// 相当于 **−1410 ppm** 的时钟偏差；MOTU USB 声卡的消费时钟同样不在 ±100 ppm 级别。
+/// 原来的 ±500 ppm 会让控制器长期饱和（设备状态里 ratio_ppm 一直顶在 500），
+/// 结果是抖动环被慢慢抽干 → 欠载 → 播放游标前跳 → late 丢包的正反馈，整条流永远锁不住。
+/// 非 PTP 锁定的接收端必须留出几千 ppm 的调节余量；上限仍由 MAX_CONFIGURABLE_PPM 约束。
+pub const DEFAULT_MAX_PPM: f64 = 2_000.0;
 /// 默认抖动环目标水位（块数）：2 块 ≈ 5.3 ms @128 帧。
 pub const DEFAULT_TARGET_BLOCKS: usize = 2;
 /// fill 测量低通时间常数（秒）：滤掉收包节拍造成的锯齿。
