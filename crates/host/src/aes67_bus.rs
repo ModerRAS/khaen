@@ -270,6 +270,7 @@ impl Aes67InputBus {
                 &outcome.status,
                 input.cursor_state(),
                 input.jitter_fill(),
+                input.stats(),
             );
             match outcome.status {
                 BlockStatus::Filled => {
@@ -335,6 +336,7 @@ fn bus_fill_trace(
     status: &BlockStatus,
     cursor: (u64, u64, bool),
     jitter_fill: usize,
+    stats: Aes67InputStats,
 ) {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::OnceLock;
@@ -352,7 +354,7 @@ fn bus_fill_trace(
         return;
     }
     eprintln!(
-        "khaen-busfill: stream={} status={:?} read={} written={} prefill_done={} jitter_fill={}",
-        index, status, cursor.0, cursor.1, cursor.2, jitter_fill
+        "khaen-busfill: stream={} status={:?} read={} written={} prefill_done={} jitter_fill={} packets={} late={} ov={} un={} re={}",
+        index, status, cursor.0, cursor.1, cursor.2, jitter_fill, stats.packets, stats.late, stats.overruns, stats.underruns, stats.reanchors
     );
 }
