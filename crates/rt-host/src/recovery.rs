@@ -1334,7 +1334,6 @@ mod tests {
 /// 会带来 ±7% 的陈旧度误差（2026-12-01 实测同一设备两次读数 360 vs 384 块/s）。
 #[allow(clippy::items_after_test_module)]
 /// stats 分支分段耗时（`KHAEN_STATS_TRACE=1`）：每 5 s 打印 poll/status/print/enqueue 的均值与峰值。
-#[allow(clippy::items_after_test_module)]
 fn stats_trace(poll_ns: u128, status_ns: u128, print_ns: u128, enq_ns: u128) {
     use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
