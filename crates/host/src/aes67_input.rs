@@ -114,7 +114,7 @@ const LATE_REANCHOR_STREAK: u32 = 4;
 /// 只能永久 overrun（实测 2026-11-30 21:42 后 100 % overrun、每块欠载、fail-closed 静音，
 /// 重启进程才恢复）。实时接收端不该等：抖动只有毫秒级，超出环窗口就是时间轴错了，
 /// 直接跟到最新时间（丢旧数据、不猜）才是正确行为。
-const FUTURE_REANCHOR_STREAK: u32 = 2;
+const FUTURE_REANCHOR_STREAK: u32 = 50;
 /// ASRC 开关环境变量：`off`（默认）|`poly`|`sinc`，大小写不敏感。
 pub const ASRC_ENV: &str = "KHAEN_ASRC";
 /// ASRC 默认目标水位（块数）：2 块 ≈ 5.3 ms @128 帧；host 实际取 min(该值, 环容量/2)。
@@ -807,6 +807,15 @@ impl Aes67Input {
                 );
             }
             if self.future_streak >= FUTURE_REANCHOR_STREAK {
+                if std::env::var("KHAEN_FEED_TRACE")
+                    .map(|v| v == "1")
+                    .unwrap_or(false)
+                {
+                    eprintln!(
+                        "khaen-reanchor: kind=Future seq={} frame_start={} read={} written={} gap={}",
+                        header.sequence, frame_start, read_frame, self.written_upto, gap
+                    );
+                }
                 self.stats.future_reanchors = self.stats.future_reanchors.saturating_add(1);
                 self.stats.reanchors = self.stats.reanchors.saturating_add(1);
                 self.restart_stream(header.ssrc, header.timestamp);
