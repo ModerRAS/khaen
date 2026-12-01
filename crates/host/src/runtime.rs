@@ -785,12 +785,24 @@ fn receiver_loop<S: PacketSource>(
     packet_bytes: usize,
 ) {
     let recv_len = packet_bytes.min(MAX_PACKET_BYTES);
+    // 诊断开关：KHAEN_RECV_TRACE=1 时每 5 s 打一次收包计数，用于定位「内核说收到、
+    // 应用说少收」这类差额（默认关闭，零成本：只在循环里做整数自增）。
+    let trace = std::env::var("KHAEN_RECV_TRACE")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    let mut trace_loops: u64 = 0;
+    let mut trace_ok: u64 = 0;
+    let mut trace_err: u64 = 0;
+    let mut trace_push_fail: u64 = 0;
+    let mut trace_last = std::time::Instant::now();
     while !stop.load(Ordering::Acquire) {
+        trace_loops = trace_loops.saturating_add(1);
         let mut slot = PacketSlot::new();
         match source.recv(&mut slot.bytes[..recv_len]) {
             Ok(len) => {
                 let len = len.min(recv_len);
                 slot.len = len as u16;
+                trace_ok = trace_ok.saturating_add(1);
                 if producer.push(slot) {
                     // 先 push 再计数：块线程/测试看到计数时槽位已经可见。
                     counters.packets_received.fetch_add(1, Ordering::Relaxed);
@@ -798,6 +810,7 @@ fn receiver_loop<S: PacketSource>(
                         .bytes_received
                         .fetch_add(u64::try_from(len).unwrap_or(0), Ordering::Relaxed);
                 } else {
+                    trace_push_fail = trace_push_fail.saturating_add(1);
                     counters.queue_full_drops.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -806,11 +819,23 @@ fn receiver_loop<S: PacketSource>(
                 | io::ErrorKind::TimedOut
                 | io::ErrorKind::Interrupted => {}
                 _ => {
+                    trace_err = trace_err.saturating_add(1);
                     counters.recv_errors.fetch_add(1, Ordering::Relaxed);
                     // 持续错误（网卡消失等）时不要忙等烧 CPU；停止标志在下一轮检查。
                     thread::sleep(Duration::from_millis(1));
                 }
             },
+        }
+        if trace && trace_last.elapsed() >= std::time::Duration::from_secs(5) {
+            eprintln!(
+                "khaen-recv-trace: loops={} ok={} err={} push_fail={} recv_len={}",
+                trace_loops, trace_ok, trace_err, trace_push_fail, recv_len
+            );
+            trace_loops = 0;
+            trace_ok = 0;
+            trace_err = 0;
+            trace_push_fail = 0;
+            trace_last = std::time::Instant::now();
         }
     }
 }
