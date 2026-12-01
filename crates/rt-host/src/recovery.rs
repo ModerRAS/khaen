@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use khaen_host::alsa_backend::PcmOutput;
 use khaen_host::backend::BackendError;
-use khaen_host::runtime::{Runtime, RuntimeError};
+use khaen_host::runtime::{Runtime, RuntimeError, RuntimeStatus};
 
 use crate::app::{
     check_device_rate, device_pcm_index, print_status, read_cards_text, read_hw_rate,
@@ -329,6 +329,7 @@ fn spawn_status_writer() -> (
 /// 把一次状态落盘排进写线程（通道满则丢弃本次：宁可少一次状态更新，也不阻塞块线程）。
 fn enqueue_status<P: PcmOutput>(
     tx: &std::sync::mpsc::SyncSender<StatusJob>,
+    status: &RuntimeStatus,
     runtime: &Runtime<P>,
     options: &LoopOptions,
     lifecycle: &DeviceLifecycle,
@@ -337,7 +338,7 @@ fn enqueue_status<P: PcmOutput>(
     let Some(path) = options.status_file.clone() else {
         return;
     };
-    let status = runtime.status();
+    let status = status.clone();
     let lifecycle = lifecycle.clone();
     let engine = runtime.config().engine.clone();
     let tracker = bridge
@@ -496,21 +497,32 @@ pub fn drive_loop_with_control<P: PcmOutput + 'static, C: LoopPacer>(
                         );
                     }
                     if options.stats_every != 0 && blocks.is_multiple_of(options.stats_every) {
-                        // 验证工具的让步点：状态打印与 supervise 轮询都在块线程上（见模块文档）。
+                        // 分段计时（KHAEN_STATS_TRACE=1）：定位「每次 stats 40 ms 卡顿」到底在哪一段。
+                        // 2026-12-01 N150 实测：overrun 突发与 stats 周期严格 1:1，说明块线程里
+                        // 仍有阻塞式工作；把写盘搬到写线程后依然如此，故必须先量出 poll/status/print/enqueue 的份额。
+                        let stats_t0 = std::time::Instant::now();
                         runtime.poll_device();
+                        let poll_ns = stats_t0.elapsed().as_nanos();
                         if runtime.clear_recovered_underrun_fault() {
                             println!(
                                 "khaen-rt-host: cleared recovered input-underrun fault at block {blocks}; resuming"
                             );
                         }
+                        let t_status = std::time::Instant::now();
                         let status = runtime.status();
+                        let status_ns = t_status.elapsed().as_nanos();
+                        let t_print = std::time::Instant::now();
                         print_status(&status, &lifecycle);
+                        let print_ns = t_print.elapsed().as_nanos();
                         if status.state.requires_mute() {
                             eprintln!(
                                 "khaen-rt-host: safety requires mute; continuing (fail-closed blocks are silent)"
                             );
                         }
-                        enqueue_status(&status_tx, runtime, options, &lifecycle, bridge);
+                        let t_enq = std::time::Instant::now();
+                        enqueue_status(&status_tx, &status, runtime, options, &lifecycle, bridge);
+                        let enq_ns = t_enq.elapsed().as_nanos();
+                        stats_trace(poll_ns, status_ns, print_ns, enq_ns);
                     }
                     bridge.maybe_publish(runtime, &lifecycle);
                     let post_ns = block_started
@@ -1320,6 +1332,72 @@ mod tests {
 ///
 /// 为什么必须进程内：状态盘更新间隔 ≈1.3 s，外部轮询读累计计数最多落后一个周期，
 /// 会带来 ±7% 的陈旧度误差（2026-12-01 实测同一设备两次读数 360 vs 384 块/s）。
+#[allow(clippy::items_after_test_module)]
+/// stats 分支分段耗时（`KHAEN_STATS_TRACE=1`）：每 5 s 打印 poll/status/print/enqueue 的均值与峰值。
+#[allow(clippy::items_after_test_module)]
+fn stats_trace(poll_ns: u128, status_ns: u128, print_ns: u128, enq_ns: u128) {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var("KHAEN_STATS_TRACE")
+            .map(|value| value == "1")
+            .unwrap_or(false)
+    });
+    if !enabled {
+        return;
+    }
+    #[derive(Default)]
+    struct W {
+        start: Option<Instant>,
+        n: u64,
+        poll: u128,
+        status: u128,
+        print: u128,
+        enq: u128,
+        poll_max: u128,
+        status_max: u128,
+        print_max: u128,
+        enq_max: u128,
+    }
+    static STATE: OnceLock<Mutex<W>> = OnceLock::new();
+    let state = STATE.get_or_init(|| Mutex::new(W::default()));
+    if let Ok(mut w) = state.lock() {
+        if w.start.is_none() {
+            w.start = Some(Instant::now());
+        }
+        w.n += 1;
+        w.poll += poll_ns;
+        w.status += status_ns;
+        w.print += print_ns;
+        w.enq += enq_ns;
+        w.poll_max = w.poll_max.max(poll_ns);
+        w.status_max = w.status_max.max(status_ns);
+        w.print_max = w.print_max.max(print_ns);
+        w.enq_max = w.enq_max.max(enq_ns);
+        let elapsed = w.start.map(|t| t.elapsed()).unwrap_or_default();
+        if elapsed >= std::time::Duration::from_secs(5) {
+            let n = w.n.max(1) as f64;
+            eprintln!(
+                "khaen-stats-trace: n={} mean_us poll={:.0} status={:.0} print={:.0} enqueue={:.0} | max_us poll={:.0} status={:.0} print={:.0} enqueue={:.0}",
+                w.n,
+                w.poll as f64 / n / 1000.0,
+                w.status as f64 / n / 1000.0,
+                w.print as f64 / n / 1000.0,
+                w.enq as f64 / n / 1000.0,
+                w.poll_max as f64 / 1000.0,
+                w.status_max as f64 / 1000.0,
+                w.print_max as f64 / 1000.0,
+                w.enq_max as f64 / 1000.0
+            );
+            *w = W {
+                start: Some(Instant::now()),
+                ..W::default()
+            };
+        }
+    }
+}
+
 #[allow(clippy::items_after_test_module)]
 fn block_rate_trace(blocks: u64, took: std::time::Duration, pre_ns: u128, post_ns: u128) {
     use std::sync::{Mutex, OnceLock};
