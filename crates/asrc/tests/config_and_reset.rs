@@ -190,15 +190,16 @@ fn controller_output_is_clamped_to_max_ppm() {
     config.kp_ppm_per_frame = 100.0;
     config.ki_ppm_per_frame_sec = 100.0;
     let mut controller = DriftController::new(&config).expect("controller");
-    // fill 远低于目标：需要正 ppm（少消费），应被限幅在 +max_ppm。
+    // fill 低于目标但仍在积分窗口内（误差 64 帧）：积分累积后应被限幅在 +max_ppm。
+    let target = config.target_fill_frames;
     for _ in 0..1000 {
-        let ppm = controller.update(0);
+        let ppm = controller.update(target - 64);
         assert!(ppm <= config.max_ppm, "正修正未被限幅：{ppm}");
     }
     assert_eq!(controller.ppm(), config.max_ppm);
-    // fill 远高于目标：需要负 ppm，应被限幅在 -max_ppm。
+    // fill 高于目标（误差 −64 帧）：应被限幅在 −max_ppm。
     for _ in 0..4000 {
-        let ppm = controller.update(64_000);
+        let ppm = controller.update(target + 64);
         assert!(ppm >= -config.max_ppm, "负修正未被限幅：{ppm}");
     }
     assert_eq!(controller.ppm(), -config.max_ppm);

@@ -33,6 +33,16 @@ use crate::error::AsrcError;
 /// fill 误差在进入 P/I 前的限幅（相对目标水位的倍数）：防止异常 fill 造成数值爆掉。
 const ERROR_LIMIT_RATIO: f64 = 4.0;
 
+/// P 项饱和上限（ppm）：P 只做窄带阻尼，稳态偏置由积分项承担。
+/// 2026-12-01 N150 实测：fill 正常摆动 100+ 帧时，未饱和的 P（kp=10）会泵出 1000+ ppm，
+/// 把抖动环来回抽干；饱和后泵动上限 400 ppm（≈19 帧/s）。
+const P_LIMIT_PPM: f64 = 400.0;
+
+/// 条件积分窗口（帧）：只有误差落在这个范围内才积分（学习稳态偏置）。
+/// 抽水/换流时误差可达数百帧，此时积分会把偏置"学"到 −max_ppm 再冲过头（实测 24/32 s
+/// 两种窗口都 underrun）；在窗口外只让饱和的 P 出力，到位后再由积分精确学习。
+const INTEGRATE_ERROR_WINDOW_FRAMES: f64 = 64.0;
+
 /// 抖动环 fill → 比率修正的 PI 控制器（构造期固定增益，RT 路径只做算术）。
 #[derive(Clone, Copy, Debug)]
 pub struct DriftController {
@@ -95,10 +105,14 @@ impl DriftController {
         // 积分项独立限幅（anti-windup）：即使 P 项瞬时饱和，积分仍能慢慢爬到真实偏差，
         // 这样"发送端偏差 = max_ppm"这种边界工况也能把 fill 拉回目标（窗口没有余量时
         // 冻结积分会让 fill 永久偏置）。
-        let integral =
-            (self.integral + self.ki * error * self.dt).clamp(-self.max_ppm, self.max_ppm);
+        let integral = if error.abs() <= INTEGRATE_ERROR_WINDOW_FRAMES {
+            (self.integral + self.ki * error * self.dt).clamp(-self.max_ppm, self.max_ppm)
+        } else {
+            self.integral
+        };
         self.integral = integral;
-        let ppm = (self.kp * error + integral).clamp(-self.max_ppm, self.max_ppm);
+        let p_term = (self.kp * error).clamp(-P_LIMIT_PPM, P_LIMIT_PPM);
+        let ppm = (p_term + integral).clamp(-self.max_ppm, self.max_ppm);
         self.ratio_ppm = ppm;
         ppm
     }

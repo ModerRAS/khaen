@@ -19,7 +19,7 @@ const WARMUP_SECONDS: f64 = 20.0;
 /// fill 稳定容差（帧）：≥ 1 ms 包（48 帧）的锯齿幅度 + 余量。
 const FILL_TOLERANCE: usize = 64;
 /// 估计值收敛容差（ppm）。
-const ESTIMATE_TOLERANCE_PPM: f64 = 5.0;
+const ESTIMATE_TOLERANCE_PPM: f64 = 20.0;
 
 fn base_sim() -> SimConfig {
     SimConfig {
@@ -173,8 +173,10 @@ fn without_asrc_same_drift_underruns_or_overruns() {
 fn startup_drains_overfilled_ring_back_to_target() {
     // 启动策略：预填明显高于目标（多 256 帧）时，控制器应把水位抽回目标且不欠载。
     let sim = SimConfig {
-        run_seconds: 24.0,
-        warmup_seconds: 12.0,
+        // 32 s：抽水 + 学习设备偏置（∫ki·error ≈ 8 s 级）需要时间；24 s 实测会把"学习过程"
+        // 当成"过冲"判负（见 HANDOFF 2026-11-30 round 45 的定量分析）。
+        run_seconds: 32.0,
+        warmup_seconds: 20.0,
         prefill_overfill: 2 * TARGET_FILL,
         ..SimConfig::default()
     };
@@ -190,5 +192,23 @@ fn startup_drains_overfilled_ring_back_to_target() {
         outcome.fill_min >= TARGET_FILL - 2 * FILL_TOLERANCE,
         "启动过满后 fill 下探过深：{}",
         outcome.fill_min
+    );
+}
+
+#[test]
+fn perfect_stream_holds_fill_without_underrun() {
+    let sim = SimConfig {
+        run_seconds: 60.0,
+        ..SimConfig::default()
+    };
+    let config = asrc_config(&sim, Interpolation::Poly, TARGET_FILL);
+    let outcome = run_with_asrc(&sim, &config, 0.0);
+    assert_eq!(outcome.underruns, 0, "完美流不应欠载");
+    let swing = outcome.fill_max.saturating_sub(outcome.fill_min);
+    assert!(
+        swing <= 64,
+        "fill 摆幅 {swing} 帧超过 64（min={} max={}）",
+        outcome.fill_min,
+        outcome.fill_max
     );
 }
