@@ -501,7 +501,8 @@ pub fn drive_loop_with_control<P: PcmOutput + 'static, C: LoopPacer>(
                         // 2026-12-01 N150 实测：overrun 突发与 stats 周期严格 1:1，说明块线程里
                         // 仍有阻塞式工作；把写盘搬到写线程后依然如此，故必须先量出 poll/status/print/enqueue 的份额。
                         let stats_t0 = std::time::Instant::now();
-                        runtime.poll_device();
+                        // 只升级待报故障（≈ns 级）；设备探测（≈30 ms）交给错误路径/absent 分支做完整 poll_device。
+                        runtime.drain_pending_fault();
                         let poll_ns = stats_t0.elapsed().as_nanos();
                         if runtime.clear_recovered_underrun_fault() {
                             println!(

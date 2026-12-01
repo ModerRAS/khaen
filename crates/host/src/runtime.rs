@@ -2013,6 +2013,28 @@ impl<P: PcmOutput> Runtime<P> {
         self.driver.poll(&mut self.safety)
     }
 
+    /// 块线程可用的廉价钱版本：只把块路径的待报故障升级到安全监督器，**不做设备探测**。
+    ///
+    /// 2026-12-01 N150 实测：`poll_device` 里的 `driver.poll` 单次 ≈29.6 ms（跑外部探测命令），
+    /// 而输出缓冲只有 512 帧（10.7 ms）——放进块线程就必然周期性 overrun + 重锚。
+    /// 设备丢失/重开由 `run_block` 的错误路径和 absent 分支处理，它们仍调用完整的 `poll_device`。
+    /// 返回是否有待报故障被升级。
+    pub fn drain_pending_fault(&mut self) -> bool {
+        let Some(pending) = self.pending_fault.take() else {
+            return false;
+        };
+        let (scope, recoverability, action) = pending.reason.default_policy();
+        self.safety.note_fault(
+            pending.reason,
+            scope,
+            recoverability,
+            action,
+            fault_message(pending.reason),
+            pending.block,
+        );
+        true
+    }
+
     /// 请求设备监督器立即重试（清除锁存/退避）。
     pub fn request_device_retry(&mut self) {
         self.driver.request_retry();
