@@ -806,6 +806,22 @@ impl Aes67Input {
                     frames
                 );
             }
+            if self.future_streak <= 3
+                && std::env::var("KHAEN_FEED_TRACE")
+                    .map(|v| v == "1")
+                    .unwrap_or(false)
+            {
+                eprintln!(
+                    "khaen-cycle: streak={} seq={} frame_start={} read={} written={} gap={} available={}",
+                    self.future_streak,
+                    header.sequence,
+                    frame_start,
+                    read_frame,
+                    self.written_upto,
+                    gap,
+                    self.written_upto.saturating_sub(read_frame)
+                );
+            }
             if self.future_streak >= FUTURE_REANCHOR_STREAK {
                 if std::env::var("KHAEN_FEED_TRACE")
                     .map(|v| v == "1")
