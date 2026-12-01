@@ -392,6 +392,7 @@ pub fn drive_loop_with_control<P: PcmOutput + 'static, C: LoopPacer>(
             break;
         }
         if runtime.device_started() {
+            let block_started = std::time::Instant::now();
             // 校准播放（T70f-c）优先：音频线程只把预渲染扫频块写到设备，不跑节目图；
             // 扫频写完后继续写收尾静音，直到控制面显式 CalPlaybackEnd（引擎侧收完尾巴）。
             let calibration = runtime.calibration_playback_active();
@@ -403,6 +404,21 @@ pub fn drive_loop_with_control<P: PcmOutput + 'static, C: LoopPacer>(
             match result {
                 Ok(()) => {
                     blocks = blocks.saturating_add(1);
+                    // 诊断：KHAEN_BLOCK_TRACE=1 时只在「慢块」上打印（每块耗时 ≥8 ms），
+                    // 用来抓 RT 线程被周期性阻塞的那一块（正常块 ≈2.7 ms @128/48k）。
+                    let took = block_started.elapsed();
+                    if took >= std::time::Duration::from_millis(8)
+                        && std::env::var("KHAEN_BLOCK_TRACE")
+                            .map(|v| v == "1")
+                            .unwrap_or(false)
+                    {
+                        eprintln!(
+                            "khaen-block-trace: block={} took_us={} pending_fault={}",
+                            blocks,
+                            took.as_micros(),
+                            runtime.has_pending_fault()
+                        );
+                    }
                     // 自愈必须每块尝试、不能再挂在 has_pending_fault() 上：
                     // pending_fault 一旦被 take 清空就永远为 false，锁存后的故障再也没有地方去清，
                     // 一次瞬态欠载就会永久 fail-closed（2026-11-30 N150 实测：1% underrun 导致
