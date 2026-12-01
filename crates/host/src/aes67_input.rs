@@ -878,12 +878,20 @@ impl Aes67Input {
         }
         let block = self.config.block_frames as u64;
         let available = self.written_upto.saturating_sub(self.read_frame);
+        // ASRC 启用时预填到它自己的目标水位（控制器目标），否则沿用原 jitter_target 语义。
+        let gate = match &self.asrc {
+            Some(state) => state.target_fill_frames as u64,
+            None => block.max(self.config.jitter_target_frames as u64),
+        };
+        block_trace(
+            available,
+            gate,
+            self.prefill_done,
+            self.read_frame,
+            self.written_upto,
+            self.asrc.is_some(),
+        );
         if !self.prefill_done {
-            // ASRC 启用时预填到它自己的目标水位（控制器目标），否则沿用原 jitter_target 语义。
-            let gate = match &self.asrc {
-                Some(state) => state.target_fill_frames as u64,
-                None => block.max(self.config.jitter_target_frames as u64),
-            };
             if available < gate {
                 self.stats.underruns = self.stats.underruns.saturating_add(1);
                 return BlockOutcome {
@@ -1499,4 +1507,34 @@ mod asrc_unit_tests {
         }
         bytes
     }
+}
+
+/// 预填/取块诊断（`KHAEN_FEED_TRACE=1`）：每 500 次调用打印一行。
+fn block_trace(
+    available: u64,
+    gate: u64,
+    prefill_done: bool,
+    read_frame: u64,
+    written: u64,
+    has_asrc: bool,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var("KHAEN_FEED_TRACE")
+            .map(|value| value == "1")
+            .unwrap_or(false)
+    }) {
+        return;
+    }
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    if n % 500 != 0 {
+        return;
+    }
+    eprintln!(
+        "khaen-fill-trace: n={} available={} gate={} prefill_done={} read={} written={} asrc={}",
+        n, available, gate, prefill_done, read_frame, written, has_asrc
+    );
 }
