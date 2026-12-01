@@ -386,6 +386,8 @@ pub fn drive_loop_with_control<P: PcmOutput + 'static, C: LoopPacer>(
     }
 
     loop {
+        // 段计时（KHAEN_BLOCK_RATE_TRACE=1 才打印）：区分「块内」与块外开销。
+        let iter_start = std::time::Instant::now();
         // 块边界：先执行控制线程排队的命令（mute / 换图 / 热重配），再用 ack 唤醒等待中的控制线程。
         bridge.poll_commands(runtime, &mut lifecycle, pacer.now_ms());
         if target_blocks != 0 && blocks >= target_blocks {
@@ -393,6 +395,7 @@ pub fn drive_loop_with_control<P: PcmOutput + 'static, C: LoopPacer>(
         }
         if runtime.device_started() {
             let block_started = std::time::Instant::now();
+            let pre_ns = block_started.duration_since(iter_start).as_nanos();
             // 校准播放（T70f-c）优先：音频线程只把预渲染扫频块写到设备，不跑节目图；
             // 扫频写完后继续写收尾静音，直到控制面显式 CalPlaybackEnd（引擎侧收完尾巴）。
             let calibration = runtime.calibration_playback_active();
@@ -407,7 +410,6 @@ pub fn drive_loop_with_control<P: PcmOutput + 'static, C: LoopPacer>(
                     // 诊断：KHAEN_BLOCK_TRACE=1 时只在「慢块」上打印（每块耗时 ≥8 ms），
                     // 用来抓 RT 线程被周期性阻塞的那一块（正常块 ≈2.7 ms @128/48k）。
                     let took = block_started.elapsed();
-                    block_rate_trace(blocks, took);
                     if took >= std::time::Duration::from_millis(8)
                         && std::env::var("KHAEN_BLOCK_TRACE")
                             .map(|v| v == "1")
@@ -447,6 +449,11 @@ pub fn drive_loop_with_control<P: PcmOutput + 'static, C: LoopPacer>(
                         persist_status(runtime, options, &lifecycle, bridge);
                     }
                     bridge.maybe_publish(runtime, &lifecycle);
+                    let post_ns = block_started
+                        .elapsed()
+                        .as_nanos()
+                        .saturating_sub(took.as_nanos());
+                    block_rate_trace(blocks, took, pre_ns, post_ns);
                 }
                 Err(error) => {
                     if !is_recoverable_device_loss(&error) {
@@ -1247,7 +1254,8 @@ mod tests {
 ///
 /// 为什么必须进程内：状态盘更新间隔 ≈1.3 s，外部轮询读累计计数最多落后一个周期，
 /// 会带来 ±7% 的陈旧度误差（2026-12-01 实测同一设备两次读数 360 vs 384 块/s）。
-fn block_rate_trace(blocks: u64, took: std::time::Duration) {
+#[allow(clippy::items_after_test_module)]
+fn block_rate_trace(blocks: u64, took: std::time::Duration, pre_ns: u128, post_ns: u128) {
     use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -1266,6 +1274,8 @@ fn block_rate_trace(blocks: u64, took: std::time::Duration) {
         count: u64,
         sum_ns: u128,
         max_ns: u128,
+        sum_pre_ns: u128,
+        sum_post_ns: u128,
         over_4ms: u64,
         over_100us: u64,
     }
@@ -1278,6 +1288,8 @@ fn block_rate_trace(blocks: u64, took: std::time::Duration) {
             count: 0,
             sum_ns: 0,
             max_ns: 0,
+            sum_pre_ns: 0,
+            sum_post_ns: 0,
             over_4ms: 0,
             over_100us: 0,
         })
@@ -1285,6 +1297,8 @@ fn block_rate_trace(blocks: u64, took: std::time::Duration) {
     if let Ok(mut window) = state.lock() {
         window.count = window.count.saturating_add(1);
         window.sum_ns = window.sum_ns.saturating_add(ns);
+        window.sum_pre_ns = window.sum_pre_ns.saturating_add(pre_ns);
+        window.sum_post_ns = window.sum_post_ns.saturating_add(post_ns);
         window.max_ns = window.max_ns.max(ns);
         if ns >= 4_000_000 {
             window.over_4ms = window.over_4ms.saturating_add(1);
@@ -1301,12 +1315,16 @@ fn block_rate_trace(blocks: u64, took: std::time::Duration) {
             } else {
                 window.sum_ns as f64 / window.count as f64 / 1000.0
             };
+            let mean_pre_us = window.sum_pre_ns as f64 / window.count as f64 / 1000.0;
+            let mean_post_us = window.sum_post_ns as f64 / window.count as f64 / 1000.0;
             eprintln!(
-                "khaen-block-rate: blocks={} dt_ms={} blocks_per_s={:.2} mean_block_us={:.1} max_block_us={:.1} over4ms={} over100us={}",
+                "khaen-block-rate: blocks={} dt_ms={} blocks_per_s={:.2} mean_block_us={:.1} mean_pre_us={:.1} mean_post_us={:.1} max_block_us={:.1} over4ms={} over100us={}",
                 blocks,
                 elapsed.as_millis(),
                 rate,
                 mean_us,
+                mean_pre_us,
+                mean_post_us,
                 window.max_ns as f64 / 1000.0,
                 window.over_4ms,
                 window.over_100us
@@ -1317,6 +1335,8 @@ fn block_rate_trace(blocks: u64, took: std::time::Duration) {
                 count: 0,
                 sum_ns: 0,
                 max_ns: 0,
+                sum_pre_ns: 0,
+                sum_post_ns: 0,
                 over_4ms: 0,
                 over_100us: 0,
             };

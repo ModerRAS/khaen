@@ -348,7 +348,7 @@ fn bus_fill_trace(
     }
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let n = COUNT.fetch_add(1, Ordering::Relaxed);
-    if n % 500 != 0 {
+    if !n.is_multiple_of(500) {
         return;
     }
     eprintln!(
