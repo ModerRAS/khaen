@@ -790,6 +790,22 @@ impl Aes67Input {
             } else {
                 self.future_streak = 0;
             }
+            if std::env::var("KHAEN_FEED_TRACE")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+            {
+                eprintln!(
+                    "khaen-feed-trace: seq={} frame_start={} read={} written={} cap={} ahead={} gap={} frames={}",
+                    header.sequence,
+                    frame_start,
+                    read_frame,
+                    self.written_upto,
+                    self.capacity,
+                    frame_start.saturating_sub(read_frame),
+                    frame_start.saturating_sub(self.written_upto),
+                    frames
+                );
+            }
             if self.future_streak >= FUTURE_REANCHOR_STREAK {
                 self.stats.future_reanchors = self.stats.future_reanchors.saturating_add(1);
                 self.stats.reanchors = self.stats.reanchors.saturating_add(1);
