@@ -178,7 +178,12 @@ impl AsyncResampler {
         config.validate()?;
         // 构造时给 rubato 的比率范围比控制器限幅留 1 ppm 余量：控制器被 clamp 在
         // ±max_ppm，浮点换算后不会顶到 rubato 的端点而报 RatioOutOfBounds。
-        let max_relative = 1.0 + (config.max_ppm + 1.0) * 1e-6;
+        // rubato 的允许区间是 [1/max_relative, max_relative]（相对标称比率），**下界是倒数**：
+        // 原来写成 1 + (max_ppm+1)*1e-6，导致负向只允许到 -(1 - 1/max_relative)*1e6 ≈ -1997.9 ppm，
+        // 而控制器被 clamp 在 -max_ppm = -2000 ppm —— 一旦稳态偏差接近 -1900 ppm（N150 实测），
+        // 控制器就撞到 rubato 下界报 RatioOutOfBounds，ASRC 直接 bypass（2026-12-01 实测：设备
+        // ratio_ppm 长期贴 -1997 并周期性失效）。取倒数后下界正好等于 1 - max_ppm*1e-6，与限幅一致。
+        let max_relative = 1.0 / (1.0 - (config.max_ppm + 1.0) * 1e-6);
         let inner = match config.interp {
             Interpolation::Poly => Async::<f32>::new_poly(
                 1.0,
