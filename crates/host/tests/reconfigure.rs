@@ -198,6 +198,8 @@ fn base_config(device: &str) -> RuntimeConfig {
         safety: SafetyPolicy {
             max_consecutive_underruns: 10_000,
             max_consecutive_overruns: 10_000,
+            // 测试不依赖自动恢复：调到无穷大保持"必须显式 clear"的行为。
+            auto_clear_clean_blocks: u32::MAX,
         },
         receiver: ReceiverConfig::default(),
         supervisor: SupervisorOptions::default(),

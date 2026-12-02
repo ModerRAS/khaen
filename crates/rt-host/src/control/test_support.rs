@@ -385,6 +385,8 @@ impl ControlTarget for FakeTarget {
             },
             input_paused: self.input_paused,
             last_error: None,
+            fault_latched: false,
+            fault_auto_clear_blocks_left: 0,
         }
     }
 
@@ -955,6 +957,7 @@ pub(crate) fn fake_runtime() -> Runtime<FakePcm> {
         safety: SafetyPolicy {
             max_consecutive_underruns: 10_000,
             max_consecutive_overruns: 10_000,
+            auto_clear_clean_blocks: 1_875,
         },
         receiver: ReceiverConfig::default(),
         supervisor: SupervisorOptions::default(),

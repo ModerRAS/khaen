@@ -1252,6 +1252,15 @@ pub struct RuntimeStatus {
     /// 数据面错误码见 codes；设备错误码见 SupervisorErrorCode::as_str
     /// （如 device_absent）。成功块不清数据面错误（最近一次错误语义）。
     pub last_error: Option<&'static str>,
+    /// 故障是否仍锁存（`state == faulted`）。
+    ///
+    /// 与 `fault` 的区别：`fault` 只在**当前**处于 Faulted 时有值（现役故障），
+    /// `fault_latched` 明确回答"输出是否仍被安全静音锁着"。输入域故障在连续正常块后
+    /// 会自动解除（见 SafetyPolicy::auto_clear_clean_blocks），此时两者同时变 false，
+    /// 但历史故障记录仍可由 status 的 fault 字段之外的渠道查看。
+    pub fault_latched: bool,
+    /// 自动恢复还差多少个正常块（0 = 不适用：未锁存，或该故障不可自动恢复）。
+    pub fault_auto_clear_blocks_left: u32,
 }
 
 // ===========================================================================
@@ -2151,6 +2160,7 @@ impl<P: PcmOutput> Runtime<P> {
     /// 状态快照（非实时路径；会克隆设备监督器的错误文本）。
     pub fn status(&self) -> RuntimeStatus {
         let device = self.driver.status();
+        let safety = self.safety.status();
         let device_error = device.last_error.as_ref().map(|err| err.code.as_str());
         RuntimeStatus {
             state: self.safety.state(),
@@ -2185,6 +2195,8 @@ impl<P: PcmOutput> Runtime<P> {
             output_stage: self.output_stage.status(),
             input_paused: self.input_paused,
             last_error: self.last_error.or(device_error),
+            fault_latched: safety.fault_latched,
+            fault_auto_clear_blocks_left: safety.auto_clear_blocks_left,
             device,
         }
     }

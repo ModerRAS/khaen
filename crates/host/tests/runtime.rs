@@ -1026,6 +1026,8 @@ fn device_supervisor_transitions_are_visible_in_runtime_status() {
     config.safety = SafetyPolicy {
         max_consecutive_underruns: 1000,
         max_consecutive_overruns: 1000,
+        // 本测试验证"必须显式恢复"，因此关掉自动恢复。
+        auto_clear_clean_blocks: u32::MAX,
     };
     let (source, handle) = fake_source();
     let mut runtime =

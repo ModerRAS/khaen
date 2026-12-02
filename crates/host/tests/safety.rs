@@ -131,3 +131,112 @@ fn user_mute_is_independent_of_fault_state() {
     assert_eq!(supervisor.state(), RuntimeState::Running);
     assert!(!supervisor.requires_mute());
 }
+
+// ---- 输入域故障自愈（v0.1.88）---------------------------------------------
+//
+// 背景：AES67 源偶发一连串欠载会进 Faulted（fail-closed），而 daemon 没有清除端点，
+// 输入恢复后状态仍旧锁死，用户只能重启 rt-host。这里验证：只有 Recoverability::Automatic
+// 的故障会在连续正常块后自动解除，处理器/切图故障仍然必须显式恢复。
+
+#[test]
+fn automatic_input_fault_clears_after_clean_blocks() {
+    let policy = SafetyPolicy {
+        auto_clear_clean_blocks: 4,
+        ..SafetyPolicy::default()
+    };
+    let mut supervisor = SafetySupervisor::new(policy);
+    supervisor.start();
+    for _ in 0..3 {
+        supervisor.note_underrun();
+    }
+    assert_eq!(supervisor.status().state, RuntimeState::Faulted);
+    assert!(supervisor.status().fault_latched);
+    for _ in 0..3 {
+        supervisor.note_block_ok();
+    }
+    let status = supervisor.status();
+    assert_eq!(status.state, RuntimeState::Faulted, "未到阈值不得恢复");
+    assert_eq!(status.auto_clear_blocks_left, 1);
+    supervisor.note_block_ok();
+    let status = supervisor.status();
+    assert_eq!(status.state, RuntimeState::Running);
+    assert!(!status.fault_latched);
+    assert!(!supervisor.fault_requires_mute());
+    // 故障记录与累计计数保留：界面仍能显示"曾发生过，已自动恢复"。
+    assert_eq!(status.total_faults, 1);
+    assert_eq!(
+        status.last_fault.map(|fault| fault.reason),
+        Some(FaultReason::Underrun)
+    );
+}
+
+#[test]
+fn automatic_clear_restores_user_mute_state() {
+    let policy = SafetyPolicy {
+        auto_clear_clean_blocks: 2,
+        ..SafetyPolicy::default()
+    };
+    let mut supervisor = SafetySupervisor::new(policy);
+    supervisor.start();
+    supervisor.set_user_mute(true);
+    assert_eq!(supervisor.status().state, RuntimeState::Muted);
+    for _ in 0..3 {
+        supervisor.note_underrun();
+    }
+    assert_eq!(supervisor.status().state, RuntimeState::Faulted);
+    for _ in 0..2 {
+        supervisor.note_block_ok();
+    }
+    // 自动恢复不能顺手把用户静音解掉。
+    assert_eq!(supervisor.status().state, RuntimeState::Muted);
+    assert!(supervisor.requires_mute());
+    assert!(supervisor.user_mute_requested());
+}
+
+#[test]
+fn non_automatic_fault_never_auto_clears() {
+    let policy = SafetyPolicy {
+        auto_clear_clean_blocks: 2,
+        ..SafetyPolicy::default()
+    };
+    let mut supervisor = SafetySupervisor::new(policy);
+    supervisor.start();
+    supervisor.note_processor_fault("graph execution failed");
+    assert_eq!(supervisor.status().state, RuntimeState::Faulted);
+    for _ in 0..64 {
+        supervisor.note_block_ok();
+    }
+    assert_eq!(
+        supervisor.status().state,
+        RuntimeState::Faulted,
+        "处理器故障必须显式恢复"
+    );
+    assert_eq!(supervisor.status().auto_clear_blocks_left, 0);
+    supervisor
+        .clear_fault()
+        .expect("explicit clear still works");
+    assert_eq!(supervisor.status().state, RuntimeState::Running);
+}
+
+#[test]
+fn new_fault_resets_auto_clear_progress() {
+    let policy = SafetyPolicy {
+        auto_clear_clean_blocks: 4,
+        ..SafetyPolicy::default()
+    };
+    let mut supervisor = SafetySupervisor::new(policy);
+    supervisor.start();
+    for _ in 0..3 {
+        supervisor.note_underrun();
+    }
+    for _ in 0..3 {
+        supervisor.note_block_ok();
+    }
+    assert_eq!(supervisor.status().auto_clear_blocks_left, 1);
+    // 又掉一次：倒计时从头开始，不允许半途累积成"已恢复"。
+    for _ in 0..3 {
+        supervisor.note_underrun();
+    }
+    assert_eq!(supervisor.status().state, RuntimeState::Faulted);
+    assert_eq!(supervisor.status().auto_clear_blocks_left, 4);
+}

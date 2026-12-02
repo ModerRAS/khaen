@@ -4,7 +4,9 @@
 //! - 故障后**不能**让音频线程崩，也不能继续用坏系数：进 Faulted 安全静音，输出静音。
 //! - 切图失败时保留 **last-good**（上一个成功生效的版本），失败版本绝不变成现役。
 //! - 欠载/溢出按连续次数判定；偶发一次不算故障，连续超阈值才进安全静音。
-//! - 恢复必须显式调用 `clear_fault`，不允许"下一次成功就自动恢复"。
+//! - 恢复分两类：`Recoverability::Automatic` 的域内故障（输入欠载/溢出）在连续
+//!   `auto_clear_clean_blocks` 个正常块后自动解除（保留故障记录与计数，用于"已恢复"判定）；
+//!   其余故障（处理器/切图/内部）必须显式调用 `clear_fault`，不允许"下一次成功就自动恢复"。
 
 /// 运行时状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +186,12 @@ pub struct SafetyPolicy {
     pub max_consecutive_underruns: u32,
     /// 连续溢出达到该次数即进安全静音。
     pub max_consecutive_overruns: u32,
+    /// 输入域自动恢复阈值：进入 Faulted 后连续这么多个正常块，自动解除
+    /// `Recoverability::Automatic` 的故障（默认 1875 块 ≈ 48 kHz/128 帧下 5 s）。
+    ///
+    /// 为什么需要：AES67 源偶发一连串欠载会把运行时长年锁在 fail-closed 的 faulted 上，
+    /// 而 daemon 没有清除端点，用户只能重启进程；输入流恢复后状态却仍是红的。
+    pub auto_clear_clean_blocks: u32,
 }
 
 impl Default for SafetyPolicy {
@@ -191,6 +199,7 @@ impl Default for SafetyPolicy {
         Self {
             max_consecutive_underruns: 3,
             max_consecutive_overruns: 3,
+            auto_clear_clean_blocks: 1_875,
         }
     }
 }
@@ -247,6 +256,10 @@ pub struct SafetyStatus {
     pub last_fault: Option<FaultRecord>,
     /// 用户静音请求。
     pub user_mute: bool,
+    /// 故障是否仍锁存（`state == faulted`）；自动恢复后变 false，但 `last_fault` 保留。
+    pub fault_latched: bool,
+    /// 自动恢复还差多少个正常块（0 = 不适用：非 Faulted 或该故障不可自动恢复）。
+    pub auto_clear_blocks_left: u32,
 }
 
 /// 恢复失败的 reason。
@@ -279,6 +292,8 @@ pub struct SafetySupervisor {
     last_good_version: Option<u64>,
     last_fault: Option<FaultRecord>,
     user_mute: bool,
+    /// 进入 Faulted 之后累计的连续正常块数（自动恢复用；任何故障/欠载都会清零）。
+    clean_blocks: u32,
 }
 
 impl SafetySupervisor {
@@ -295,6 +310,7 @@ impl SafetySupervisor {
             last_good_version: None,
             last_fault: None,
             user_mute: false,
+            clean_blocks: 0,
         }
     }
 
@@ -336,6 +352,33 @@ impl SafetySupervisor {
         if self.state == RuntimeState::Idle {
             self.state = RuntimeState::Running;
         }
+        self.clean_blocks = self.clean_blocks.saturating_add(1);
+        self.auto_clear_if_recovered();
+    }
+
+    /// 输入域故障自愈：连续正常块达到阈值后解除锁存（保留 `last_fault`/总计数）。
+    ///
+    /// 只对 `Recoverability::Automatic` 生效——处理器/切图/内部故障照旧要求显式恢复。
+    fn auto_clear_if_recovered(&mut self) {
+        if self.state != RuntimeState::Faulted {
+            return;
+        }
+        let automatic = self
+            .last_fault
+            .as_ref()
+            .is_some_and(|fault| fault.recoverability == Recoverability::Automatic);
+        if !automatic || self.clean_blocks < self.policy.auto_clear_clean_blocks {
+            return;
+        }
+        // 恢复后状态与显式 clear_fault 一致，但不清故障记录：上层据此显示"已自动恢复"。
+        self.state = if self.user_mute {
+            RuntimeState::Muted
+        } else {
+            RuntimeState::Running
+        };
+        self.consecutive_underruns = 0;
+        self.consecutive_overruns = 0;
+        self.clean_blocks = 0;
     }
 
     /// 记录一次欠载；返回是否因此进入安全静音。
@@ -425,10 +468,24 @@ impl SafetySupervisor {
             last_good_version: self.last_good_version,
             last_fault: self.last_fault.clone(),
             user_mute: self.user_mute,
+            fault_latched: self.state == RuntimeState::Faulted,
+            auto_clear_blocks_left: if self.state == RuntimeState::Faulted
+                && self
+                    .last_fault
+                    .as_ref()
+                    .is_some_and(|fault| fault.recoverability == Recoverability::Automatic)
+            {
+                self.policy
+                    .auto_clear_clean_blocks
+                    .saturating_sub(self.clean_blocks)
+            } else {
+                0
+            },
         }
     }
 
     fn enter_fault(&mut self, reason: FaultReason, message: impl Into<String>) {
+        self.clean_blocks = 0;
         let (scope, recoverability, action) = reason.default_policy();
         self.note_fault(reason, scope, recoverability, action, message, self.blocks);
     }
@@ -447,6 +504,7 @@ impl SafetySupervisor {
     ) {
         self.total_faults += 1;
         self.state = RuntimeState::Faulted;
+        self.clean_blocks = 0;
         self.last_fault = Some(FaultRecord {
             reason,
             scope,

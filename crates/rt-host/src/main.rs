@@ -1068,6 +1068,8 @@ mod app {
             "present"
         };
         let safe = status.state.requires_mute() || lifecycle.is_absent();
+        // 输入域故障自愈倒计时（块数）：界面据此显示"正在恢复，约 N 秒后自动解除"。
+        let auto_clear_in = status.fault_auto_clear_blocks_left;
         let format_json = match format {
             Some(format) => serde_json::json!({
                 "block_frames": format.block_frames,
@@ -1155,6 +1157,7 @@ mod app {
             concat!(
                 "{{\"schema\":\"khaen-rt-status/v1\",\"blocks\":{},",
                 "\"state\":\"{}\",\"muted\":{},\"safe\":{},\"program_mute\":{},\"calibration_bypass\":{},\"input_paused\":{},",
+                "\"fault_latched\":{},\"fault_auto_clear_in\":{},",
                 "\"plan_rate\":{},\"device_rate\":{},\"rate_asserted\":{},",
                 "\"input\":{{\"packets\":{},\"underruns\":{},\"jitter_fill\":{},\"reanchors\":{},\"ssrc\":{},\"asrc\":{}}},",
                 "\"output\":{{\"xruns\":{},\"blocks_written\":{},\"bytes_written\":{}}},",
@@ -1170,6 +1173,8 @@ mod app {
             status.output_stage.program_mute_applied,
             status.output_stage.calibration_bypass,
             status.input_paused,
+            status.fault_latched,
+            auto_clear_in,
             status.plan_rate,
             device_rate,
             status.rate_asserted,
@@ -1566,6 +1571,8 @@ mod tests {
             output_stage: Default::default(),
             input_paused: false,
             last_error: None,
+            fault_latched: false,
+            fault_auto_clear_blocks_left: 0,
         }
     }
 
