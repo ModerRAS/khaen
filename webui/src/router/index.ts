@@ -98,6 +98,12 @@ const routes: RouteRecordRaw[] = [
         meta: { requiresAuth: true, titleKey: 'nav.overview' }
       },
       {
+        path: 'redesign',
+        name: 'redesign',
+        component: () => import('../views/RedesignPreviewView.vue'),
+        meta: { requiresAuth: true, titleKey: 'nav.overview' }
+      },
+      {
         path: 'volume',
         name: 'volume',
         component: VolumeView,
