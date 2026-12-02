@@ -521,6 +521,22 @@ fn aggregate_at(sources: &StatusSources<'_>, now: SystemTime) -> Value {
             "muted": rt.state_muted,
             "safe": rt.state_safe,
             "last_error": rt.state_last_error,
+            // 输入域故障自愈（加法字段，rt-host v0.1.90+）：latched=false 表示安全静音已自动解除，
+            // 但 fault 记录仍在；auto_clear_in 是还差多少个正常块（0 = 不适用）。
+            // 旧 rt-host 不报这两个字段时给 null，不把“没报”当成“未锁存”。
+            "fault_latched": match &sources.link {
+                LinkSnapshot::Socket { status, .. } => {
+                    status.get("fault_latched").cloned().unwrap_or(Value::Null)
+                }
+                _ => Value::Null,
+            },
+            "fault_auto_clear_in": match &sources.link {
+                LinkSnapshot::Socket { status, .. } => status
+                    .get("fault_auto_clear_in")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                _ => Value::Null,
+            },
         },
         // 结构化安全故障（加法字段）：reason/scope/recoverability/recoverable/action/
         // calibration_bypassable/block/message；null = 当前没有锁存故障。
