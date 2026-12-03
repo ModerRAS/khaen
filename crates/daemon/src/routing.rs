@@ -1,0 +1,385 @@
+//! GET /api/routing（T92）：只读路由矩阵（WebUI 路由页的数据源）。
+//!
+//! 响应形状（新加法端点，既有端点不变）：
+//! {ok, schema, rows:[{id,label}], columns:[{id,label}], crosspoints:[{from,to,gain_db,polarity,delay_ms,muted}],
+//! reasons:{字段路径:原因}, source}。
+//!
+//! 数据来源只有既有真实来源，不编数值（AGENTS.md `5）：
+//! - **rt-host channels status**（`channels_status` op，经 `host_link` 控制 socket；主来源）：
+//!   `current.content_channels` = 内容声道数（矩阵行），`current.channels` = 输出通道数（DAC 列），
+//!   `input_mode` 只用于给内容声道挑角色名的来源。`source="rt-host-channels-status"`。
+//! - **daemon 方案库的解码方案结构**（`plan_store`；prepare/upload 时解码的 ABI v3 元数据，
+//!   与 POST /api/plan/inspect 读同一份 `PlanRecord`）：按 rt-host 控制 status 报告的
+//!   `graph_id` 关联，取 `content.in_channels`（行）与 `routing.dac_channels`（列）。
+//!   只有 channels status 整体不可用（socket 断 / 旧 rt-host 不支持该 op / process 目标）时才用。
+//!   `source="plan-inspect"`。
+//! - 两者都没有：`rows`/`columns` 空数组、`source=null`，并按字段路径写 `reasons`。
+//!
+//! 一次响应只用一个来源（不混拼）：来源优先级如上；行/列都取自同一个来源，缺哪一侧就
+//! 空数组 + `reasons`，不拿另一个来源的值补半张矩阵（来源标注会失真）。
+//!
+//! **crosspoints 恒为空数组**：现有任何来源都不报“每个交点的 gain_db/polarity/delay_ms/muted”——
+//! 方案 ABI v3 的 routing 段只有 (lane, dac) 连通性（`khaen_core::plan::RoutingSection`），
+//! rt-host 的 `readback.routing` 与 channels status 也只报 lane->DAC 绑定与 AES67 map；
+//! per-lane 的 gain/polarity/delay 在方案 protection 段，是 lane 级处理值，**不是**
+//! 内容声道 -> DAC 的交点值。所以这里如实给空数组 + `reasons.crosspoints`，
+//! **绝不用 0.0 dB / normal / 0 ms 假填**。页面要看当前 lane -> DAC 连通性请用
+//! GET /api/channels 的 `mapping`（同一条路径的既有来源）。
+//!
+//! `rows[i].label` 的来源：daemon audio profile 里**运行中输入模式对应的已启用输入源**的
+//! 通道角色（`sources[].channels[].role`，与 /api/channels 的加法字段 `input_roles` 同源）。
+//! profile 不可读 / 输入模式未知 / 该源没有角色时 `label=null` + `reasons["rows.labels"]`，
+//! 绝不按“lane i -> DAC i”之类的约定猜名字。`columns[i].label` 是生成式显示名 `DAC <i>`
+//! （下标是真数据，不是编造值）。
+//!
+//! 认证：路由在 `lib.rs::router` 里注册，挂在全局 `auth::guard` 中间件之下，与其它 /api
+//! 端点同一守卫（未登录 401；GET 不需要 CSRF 头）；本模块不重复实现认证。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::{json, Map, Value};
+
+use crate::api_error::ApiError;
+use crate::audio_profile::model::{AudioProfile, SourceKind, SpeakerRole};
+use crate::audio_profile::store::CurrentProfile;
+use crate::host_link::{LinkSnapshot, WireReply};
+use crate::DaemonState;
+
+/// `/api/routing` 响应的 schema。
+pub const SCHEMA: &str = "khaen-routing/v1";
+/// `source`：行/列来自 rt-host channels status（主来源）。
+pub const SOURCE_CHANNELS_STATUS: &str = "rt-host-channels-status";
+/// `source`：行/列来自 daemon 方案库的解码方案结构（与 /api/plan/inspect 同源的回退）。
+pub const SOURCE_PLAN_INSPECT: &str = "plan-inspect";
+/// process 目标（`KHAEN_RT_TARGET=process`）没有 rt-host channels status 的原因（稳定文案）。
+pub const PROCESS_TARGET_REASON: &str = "KHAEN_RT_TARGET=process: control ops act on the daemon process-internal engine, which has no rt-host channels status and no data-plane routing matrix; /api/routing only reads the real rt-host data plane";
+/// crosspoints 为空数组的原因（稳定文案；绝不 0.0 假填）。
+pub const CROSSPOINTS_REASON: &str = "no source reports a per-crosspoint routing matrix: the ABI v3 plan routing section only carries lane -> DAC connectivity (dac_channels + routes[lane,dac]) and the rt-host channels status / control status readback report only that routing table plus the AES67 input map; per-lane gain/polarity/delay live in the plan protection section and are not content-channel -> DAC crosspoint values, so crosspoints stays empty instead of being filled with 0 dB / normal / 0 ms placeholders (current lane -> DAC connectivity is available from GET /api/channels mapping)";
+/// 行/列主来源不可用、方案库也关联不到时的公共说明片段。
+const NO_PLAN_RECORD: &str =
+    "no decoded plan record in the daemon plan library is associated with it";
+
+/// 组装 /api/routing 路由（挂到全局 auth 中间件之下）。
+pub fn routes() -> Router<Arc<DaemonState>> {
+    Router::new().route("/api/routing", get(get_routing))
+}
+
+/// GET /api/routing：只读路由矩阵（`ok` 恒 true；拿不到的字段空 + `reasons`，不 500）。
+pub(crate) async fn get_routing(State(state): State<Arc<DaemonState>>) -> Response {
+    let worker = Arc::clone(&state);
+    // socket 往返是阻塞 IO：放到 blocking 线程池，不卡 axum reactor（与 /api/status 同做法）。
+    match tokio::task::spawn_blocking(move || compose(&worker)).await {
+        Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+        Err(join_error) => {
+            ApiError::internal(format!("routing snapshot task failed: {join_error}"))
+                .into_response()
+        }
+    }
+}
+
+/// channels_status 的探测结果：拿到文档，或拿不到的人读原因。
+struct ChannelsProbe {
+    /// rt-host 的 channels_status 响应体（拿到时）。
+    document: Option<Value>,
+    /// 没拿到的原因（拿到时为 None）。
+    reason: Option<String>,
+}
+
+/// 聚合主体：同步（socket 往返），只读，不缓存。
+fn compose(state: &DaemonState) -> Value {
+    let snapshot = state.host_link().status_snapshot();
+    let probe = probe_channels_status(state, &snapshot);
+    // rt-host 控制 status 报的当前图 id（方案库关联键）；process/断链时为 None。
+    let graph_id = match &snapshot {
+        LinkSnapshot::Socket { status, .. } => status
+            .get("graph_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        _ => None,
+    };
+    let current = probe
+        .document
+        .as_ref()
+        .and_then(|document| document.get("current"))
+        .filter(|value| value.is_object());
+    let input_mode = probe
+        .document
+        .as_ref()
+        .and_then(|document| document.get("input_mode"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    // 1) 主来源：rt-host channels status 的 current。
+    let mut rows = current.and_then(|current| channel_count(current.get("content_channels")));
+    let mut columns = current.and_then(|current| channel_count(current.get("channels")));
+    let mut source = if rows.is_some() || columns.is_some() {
+        Some(SOURCE_CHANNELS_STATUS)
+    } else {
+        None
+    };
+
+    // 2) 回退：方案库按 graph_id 关联到的解码方案结构（channels status 整体不可用时才用）。
+    let mut plan_record_used = false;
+    if source.is_none() {
+        if let Some(record) = graph_id
+            .as_deref()
+            .and_then(|graph_id| state.plans().plan_by_graph_id(graph_id))
+        {
+            rows = record.in_channels.filter(|count| *count > 0);
+            columns = record.dac_channels.filter(|count| *count > 0);
+            plan_record_used = rows.is_some() || columns.is_some();
+            if plan_record_used {
+                source = Some(SOURCE_PLAN_INSPECT);
+            }
+        }
+    }
+
+    let mut reasons: BTreeMap<String, String> = BTreeMap::new();
+    // 行/列缺失原因：说明试过的来源与真实原因（不为了“好看”编通道数）。
+    let plan_hint = if plan_record_used {
+        String::new()
+    } else {
+        match &graph_id {
+            Some(graph_id) => format!(
+                "{NO_PLAN_RECORD} (graph_id {graph_id}: the plan library only holds plans prepared/uploaded through this daemon since it started)"
+            ),
+            None => format!(
+                "{NO_PLAN_RECORD}: the rt-host control status does not report a live graph_id, so a decoded plan cannot be associated"
+            ),
+        }
+    };
+    let field_reason = |field: &str, what: &str| -> String {
+        match probe.reason.as_deref() {
+            Some(reason) => {
+                format!("the rt-host channels status is unavailable ({reason}); {plan_hint}")
+            }
+            None => format!(
+                "the rt-host channels status does not report a usable current.{field} (a positive {what} count); the {what} count is not fabricated"
+            ),
+        }
+    };
+    if rows.is_none() {
+        reasons.insert(
+            "rows".to_string(),
+            field_reason("content_channels", "content channel"),
+        );
+    }
+    if columns.is_none() {
+        reasons.insert(
+            "columns".to_string(),
+            field_reason("channels", "output channel"),
+        );
+    }
+
+    // 3) 行名：audio profile 的输入角色（只在 rows 真的有内容声道时才去挑名字）。
+    let row_count = rows.unwrap_or(0);
+    let labels = if row_count > 0 {
+        content_channel_labels(state, input_mode.as_deref(), &mut reasons)
+    } else {
+        BTreeMap::new()
+    };
+    let named = labels
+        .keys()
+        .filter(|channel| **channel < row_count)
+        .count();
+    if row_count > 0 && named < usize::from(row_count) && !reasons.contains_key("rows.labels") {
+        reasons.insert(
+            "rows.labels".to_string(),
+            format!(
+                "the audio profile names {named} of {row_count} content channels; channels without a role keep label=null (no name is invented)"
+            ),
+        );
+    }
+
+    // 4) 来源为 null 时说明为什么整张矩阵都没有真值来源。
+    let source = match source {
+        Some(source) => Value::String(source.to_string()),
+        None => {
+            let channels_part = match probe.reason.as_deref() {
+                Some(reason) => format!("the rt-host channels status is unavailable ({reason}); "),
+                None => String::new(),
+            };
+            reasons.insert(
+                "source".to_string(),
+                format!("no routing matrix source is available: {channels_part}{plan_hint}"),
+            );
+            Value::Null
+        }
+    };
+
+    // 5) 交点：没有 per-crosspoint 数据源 -> 恒空数组 + 原因（绝不 0.0 假填）。
+    reasons.insert("crosspoints".to_string(), CROSSPOINTS_REASON.to_string());
+
+    json!({
+        "ok": true,
+        "schema": SCHEMA,
+        "rows": rows_json(row_count, &labels),
+        "columns": columns_json(columns.unwrap_or(0)),
+        "crosspoints": Value::Array(Vec::new()),
+        "reasons": reasons_json(&reasons),
+        "source": source,
+    })
+}
+
+/// 探一次 channels_status（rt-host 目标且 socket 可用时才真的发请求）。
+fn probe_channels_status(state: &DaemonState, snapshot: &LinkSnapshot) -> ChannelsProbe {
+    match snapshot {
+        LinkSnapshot::Socket { .. } => {
+            match state.host_link().call(json!({ "op": "channels_status" })) {
+                Ok(WireReply::Success(body)) => ChannelsProbe {
+                    document: Some(body),
+                    reason: None,
+                },
+                Ok(WireReply::Failure { code, message, .. }) => ChannelsProbe {
+                    document: None,
+                    reason: Some(format!(
+                        "rt-host rejected channels_status with {code}: {message}"
+                    )),
+                },
+                Err(error) => ChannelsProbe {
+                    document: None,
+                    reason: Some(error.message),
+                },
+            }
+        }
+        LinkSnapshot::Unavailable { reason, .. } => ChannelsProbe {
+            document: None,
+            reason: Some(format!(
+                "the rt-host control socket is unavailable ({reason})"
+            )),
+        },
+        LinkSnapshot::Process => ChannelsProbe {
+            document: None,
+            reason: Some(PROCESS_TARGET_REASON.to_string()),
+        },
+    }
+}
+
+/// 内容声道的角色名（audio profile 的已启用输入源，按 rt-host 报的运行中输入模式选源）。
+///
+/// 拿不到名字时（profile 损坏 / 输入模式未知 / 该源没有角色）返回空表并写
+/// `reasons["rows.labels"]`；绝不按约定猜名字。
+fn content_channel_labels(
+    state: &DaemonState,
+    input_mode: Option<&str>,
+    reasons: &mut BTreeMap<String, String>,
+) -> BTreeMap<u16, String> {
+    let profile = match state.audio_profile().current() {
+        CurrentProfile::Default { .. } => AudioProfile::default(),
+        CurrentProfile::Saved(saved) => saved.profile,
+        CurrentProfile::Unreadable { reason } => {
+            reasons.insert(
+                "rows.labels".to_string(),
+                format!(
+                    "the saved audio profile is unreadable ({reason}); content channel names are unknown"
+                ),
+            );
+            return BTreeMap::new();
+        }
+    };
+    let wanted = match input_mode {
+        Some("aes67") => Some(SourceKind::Aes67),
+        Some("alsa_capture") => Some(SourceKind::Device),
+        _ => None,
+    };
+    let Some(kind) = wanted else {
+        reasons.insert(
+            "rows.labels".to_string(),
+            match input_mode {
+                Some(other) => format!(
+                    "the rt-host reports an unknown runtime input mode {other:?}; the daemon cannot tell which profile input source names the content channels"
+                ),
+                None => "the rt-host reports no runtime input mode (channels status unavailable or older rt-host); the daemon cannot tell which profile input source names the content channels".to_string(),
+            },
+        );
+        return BTreeMap::new();
+    };
+    let Some(source) = profile
+        .sources
+        .iter()
+        .find(|source| source.enabled && source.kind == kind)
+    else {
+        reasons.insert(
+            "rows.labels".to_string(),
+            format!(
+                "the audio profile has no enabled {} input source, so content channel names are unknown",
+                kind.as_str()
+            ),
+        );
+        return BTreeMap::new();
+    };
+    let labels: BTreeMap<u16, String> = source
+        .channels
+        .iter()
+        .filter(|channel| channel.role != SpeakerRole::None)
+        .map(|channel| (channel.channel, channel.role.as_str().to_string()))
+        .collect();
+    if labels.is_empty() {
+        reasons.insert(
+            "rows.labels".to_string(),
+            format!(
+                "the audio profile's enabled {} input source has no channel roles, so content channel names are unknown",
+                kind.as_str()
+            ),
+        );
+    }
+    labels
+}
+
+/// 矩阵行（内容声道）：`id` 优先用角色名（与 `label` 同源），角色名重复/缺失时退回下标字符串，
+/// 保证 `id` 唯一（页面用它做行键）。
+fn rows_json(count: u16, labels: &BTreeMap<u16, String>) -> Value {
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    let mut rows: Vec<Value> = Vec::with_capacity(usize::from(count));
+    for index in 0..count {
+        let label = labels.get(&index).cloned();
+        // 首选角色名；角色名重复时退回下标字符串，下标也被占用时用显式前缀保证唯一。
+        let mut id = label.clone().unwrap_or_else(|| index.to_string());
+        if used.contains(&id) {
+            id = index.to_string();
+        }
+        if used.contains(&id) {
+            id = format!("in:{index}");
+        }
+        used.insert(id.clone());
+        rows.push(json!({
+            "id": id,
+            "label": match &label {
+                Some(name) => Value::String(name.clone()),
+                None => Value::Null,
+            },
+        }));
+    }
+    Value::Array(rows)
+}
+
+/// 矩阵列（输出通道 / DAC）：`id` 是 0-based DAC 下标，`label` 是生成式显示名。
+fn columns_json(count: u16) -> Value {
+    Value::Array(
+        (0..count)
+            .map(|index| json!({ "id": index, "label": format!("DAC {index}") }))
+            .collect(),
+    )
+}
+
+/// 从 JSON 里取正的通道数；缺失/非数字/0/超出 u16 都返回 None（不编数值）。
+fn channel_count(value: Option<&Value>) -> Option<u16> {
+    value
+        .and_then(Value::as_u64)
+        .and_then(|count| u16::try_from(count).ok())
+        .filter(|count| *count > 0)
+}
+
+fn reasons_json(reasons: &BTreeMap<String, String>) -> Value {
+    let mut object = Map::new();
+    for (path, reason) in reasons {
+        object.insert(path.clone(), Value::String(reason.clone()));
+    }
+    Value::Object(object)
+}

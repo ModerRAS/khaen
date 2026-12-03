@@ -59,6 +59,11 @@
 //!   本地镜像记在 `channels_mirror`（最近一次成功 commit + 方案路由失效标记）。
 //!   process 目标（`KHAEN_RT_TARGET=process`）没有数据面热重配，PUT 任何阶段都 501
 //!   `host_link_unsupported` + reason（不假成功）。
+//! - `/api/routing`：T92 只读路由矩阵（见 `routing` 模块）。`rows`=内容声道、
+//!   `columns`=DAC 输出，来源是 rt-host channels status（`current.content_channels` /
+//!   `current.channels`），整体不可用时回退方案库的解码方案结构（`source="plan-inspect"`）；
+//!   `crosspoints` 恒为空数组 + `reasons.crosspoints`（现有来源没有 per-crosspoint 的
+//!   gain/polarity/delay，**绝不 0.0 假填**）。认证与其它 /api 端点同一中间件。
 //! - `/api/motu`：T57 MOTU 控制面（见 `motu` 模块）。GET 恒 200：检测对象
 //!   （detected/model/control_reachable/reason）+ mute/vol 现状，设备读不到就 null + reasons，
 //!   Windows/无设备 detected=false 不报错。POST/PUT `/api/motu/volume` 两阶段：prepare 只校验
@@ -98,6 +103,9 @@ pub mod motu;
 pub mod plan_api;
 /// 方案库（T55）：上传内容寻址存储 + 已 prepare/commit 方案元数据与生效历史。
 pub mod plan_store;
+/// GET /api/routing（T92）：只读路由矩阵（行=内容声道、列=DAC 输出）；数据只取自
+/// rt-host channels status 与方案库解码结构，缺什么就给空数组 + reasons，绝不编交点值。
+pub mod routing;
 /// 通道识别测试音代理（T71，docs/API.md §12.2/§12.6）：daemon 侧安全门 + rt-host test_tone 转发。
 pub mod speaker_test;
 pub mod status;
@@ -528,6 +536,8 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         // T55 M4 后端（channels 两阶段、plan upload/history）。
         .merge(channels::routes())
         .merge(plan_api::routes())
+        // T92 只读路由矩阵（GET /api/routing）。
+        .merge(routing::routes())
         // T57 MOTU 控制面（/api/motu 检测 + /api/motu/volume 两阶段）。
         .merge(motu::routes())
         // T71 音频通道 profile（§12：profile 两阶段 + 方案生成 + 声卡输入能力只读探测）。
