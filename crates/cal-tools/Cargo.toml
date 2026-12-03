@@ -37,8 +37,14 @@ path = "src/bin/scene_plan.rs"
 name = "khaen-sweep"
 path = "src/bin/sweep.rs"
 
+[[bin]]
+name = "khaen-cal-step"
+path = "src/bin/cal_step.rs"
+
 [dependencies]
 khaen-calibration = { path = "../calibration" }
+khaen-designer = { path = "../designer" }
+khaen-modal-design = { path = "../modal-design" }
 khaen-core = { path = "../core" }
 khaen-mimo-design = { path = "../mimo-design" }
 serde_json = "1"

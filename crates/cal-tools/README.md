@@ -243,6 +243,84 @@ mimo 一次运行会同时写出 B2/B3 两套 FIR；手动把全部 `fir/*.csv` 
 
 ---
 
+# khaen-cal-step（一键测量自检：L1 / L2 / L3，离线）
+
+"明早 08:30 只跑命令、不改代码"用的自检 CLI：把采集链、扫频测量链、分频/FIR 三条判据
+压成三个子命令。全部离线：只读 WAV、只写产物，不打开声卡、不发声、不连设备。
+
+## L1 采集链自检
+
+    khaen-cal-step l1 --wav quiet1.wav --wav quiet2.wav --wav quiet3.wav --out out/l1
+    # 现场要现录时（显式给 --cmd，工具只接线、不猜设备）：
+    khaen-cal-step l1 --wav rec.wav --out out/l1 --record-seconds 10 \
+        --cmd "arecord -D hw:1,0 -f S32_LE -r 48000 -c 1 -d 10 rec.wav"
+
+判据（CLI 可覆盖）：本底噪声 `<= --noise-max-dbfs`（默认 -70 dBFS A）、多文件 IR 峰位置漂移
+`<= --drift-max-samples`（默认 1 样本）、多文件 1 kHz 电平极差 `<= --level-tolerance-db`（默认 0.2 dB）。
+
+- 本底噪声 = 逐 8192 帧块（Hann、50% overlap）A 计权均方里**最安静的 5% 块**的平均；
+  A 计权用 IEC 61672 解析式（1 kHz 归一 0 dB）。先录静音再放激励的文件也能正确取到安静段。
+- 0 dBFS = 满幅正弦 RMS（-20 dBFS 振幅正弦读 -20.000 dBFS）；报告同时给 Z 计权与块中位数。
+- 1 kHz 电平 = 1/3 oct 带（中心 1000 Hz，891..1122 Hz）的块中位数均方。
+- 漂移：给 `--ref-wav`（播放用的扫频 WAV）时用参考激励反卷积 IR 的直达声峰位置差；
+  不给时用两段采集的归一化互相关峰位差（method 写进报告）。
+- `--record-seconds` 只是录音命令的超时预算（+20 s），工具本身不验证设备。
+
+## L2 扫频 -> IR -> PEQ 拟合 -> 残差
+
+    khaen-cal-step l2 --wav capture.wav --ref-wav sweep.wav --out out/l2
+    # 没有 sweep WAV 时按参数合成同一条扫频当参考（与 khaen-sweep 同公式）：
+    khaen-cal-step l2 --wav capture.wav --out out/l2 --sweep-seconds 5 --sweep-start-hz 20 --sweep-end-hz 20000
+
+判据：拟合后残差 RMS `<= --residual-max-db`（默认 1.5 dB）。
+
+- 复用 `khaen-calibration`：Farina 反卷积（deconvolve）、前 100 ms 直达声取 IR、
+  `fit_peq`（模态段 + 宽带段 + 目标 FIR + trim/headroom）。
+- 产物：`l2_ir.csv`（IR 样本）、`l2_peq.json`（`khaen-modal-peq/v1` 参数化 PEQ）、
+  `l2_fit_report.json`（`khaen-peq-fit/v1` 完整报告）、`l2_residual.csv`（逐 1/24 oct
+  预测-实测偏差 = "预测 vs 实测偏差"证据）。
+- 残差口径：fit_peq 报告里 P 后残差 RMS，modal 带 [20,250] Hz 与 wide 带 [250,16000] Hz
+  各一个，判定取较大者。
+
+## L3 分频 / FIR 判据
+
+    khaen-cal-step l3 --wav low.wav --wav high.wav --crossover-hz 80 --out out/l3
+    # 支路是扫频录音时给参考激励：
+    khaen-cal-step l3 --wav low.wav --wav high.wav --ref-wav sweep.wav --crossover-hz 80 --out out/l3
+    # 单文件全频模式（只判交叉点连续性与群延迟恒定，不判两侧斜率）：
+    khaen-cal-step l3 --wav full.wav --crossover-hz 80 --out out/l3
+
+判据（CLI 可覆盖）：
+
+| 判据 | 默认 | 口径 |
+| --- | --- | --- |
+| 交叉点两侧差 | <= 1 dB | 两支路在 fc 处的**绝对**电平差（同一采集增益下才有意义） |
+| 斜率偏差 | <= 2 dB/oct | 低音 fc*2..fc*4、高音 fc/4..fc/2 的每 octave 幅度差与目标（-24 / +24 dB/oct，LR4）比 |
+| 群延迟恒定 | <= 0.2 ms | 各自通带窗内 `-dphi/domega` 的极差 |
+
+- 输入 WAV 是"该支路的冲激响应"时直接 FFT；是扫频录音时加 `--ref-wav` 先反卷积。
+- 产物：`l3_response.csv`（逐 1/24 oct 的幅度/群延迟，两条支路并列）。
+
+## 产物与退出码
+
+每个 `--out DIR` 内：`lN.json` / `lN.md` + 证据 CSV/JSON。落盘 JSON 统一 schema：
+
+    {"schema":"khaen-cal-step/v1","tool":"khaen-cal-step","step":"l1|l2|l3",
+     "pass":bool,"criteria":{...},"measurements":{...},"warnings":[...],
+     "artifacts":[{"path":"...","sha256":"..."}]}
+
+- 每个产物**写盘前**先打印 `[write] <路径>`；报告里给每个产物的 sha256；
+  报告 JSON 自身的 sha256 打在 stdout（`[lN] json sha256: ...`），便于人工留证。
+- stdout 末尾给 `[lN] verdict: PASS|FAIL`、`criteria`、`measurements` 与一行 `[lN] summary: {json}`。
+- 退出码：0 = 判据全过；1 = 判据未过（产物照样写）；2 = 用法/输入错误；3 = 写产物失败。
+
+## 诚实边界
+
+- 本工具只做**离线判定**：不录音（`--cmd` 除外，且由调用方显式给）、不发声、不下发方案、不碰设备。
+- 判据是工程自检阈值（dBFS/样本/ms），不是声压级校准；真机测量、下发、复测仍是 T42 设备侧流程（NOT_RUN）。
+
+---
+
 # 相关：khaen-analyze（离线诊断工具链）
 
 本 README 里的工具是**判定/证据路径**；测量前后的诊断（录音是否中途掉音、各带绝对电平、两段
