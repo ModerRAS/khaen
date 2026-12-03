@@ -416,7 +416,8 @@ pub fn design_fir_by_frequency_sampling(
         }
         // 输入 c 是"含公共延迟"的目标 C(f)=F(f)e^{-jwD}；插值对象是去延迟的 F，
         // 最后再乘回 e^{-jwD}（否则会双重延迟，δ_D 落到支撑之外 → 响应被截断）。
-        let undelay = Cx::exp_pos_j(phase_d(k));
+        // phase_d(k) = -wD，故去延迟因子是 e^{+jwD} = exp(-j·phase_d(k))。
+        let undelay = Cx::exp_neg_j(phase_d(k));
         ctrl.push((k, c[i].mul(undelay)));
     }
     let band_lo = ctrl.first().map(|(k, _)| *k).unwrap_or(1);
@@ -449,7 +450,8 @@ pub fn design_fir_by_frequency_sampling(
             0.0
         };
         let fv = Cx::new(v0.re + (v1.re - v0.re) * t, v0.im + (v1.im - v0.im) * t);
-        let rot = Cx::exp_neg_j(phase_d(j));
+        // 与 undelay 成对：插值出的 F 在这里乘回 e^{-jwD} = exp(+j·phase_d(j))。
+        let rot = Cx::exp_pos_j(phase_d(j));
         let g = fv.mul(rot);
         re[j] = g.re;
         im[j] = g.im;

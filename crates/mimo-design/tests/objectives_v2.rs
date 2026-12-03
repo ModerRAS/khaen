@@ -209,6 +209,11 @@ fn seat_std_objective_beats_emodal_on_seat_std_metric() {
 /// 且本 crate 不再依赖 khaen-room-sim 夹具加载器，因此改为同一管线的合成场景
 /// （本文件 make_input()）并冻结迁移时（legacy 等价实现）的计算结果：
 /// 同一算术路径必须逐位不变，任何数值漂移都会让本测试失败。
+///
+/// T95（2026-12-03）重采：fir.rs 的 undelay/rot 成对修正（T94-S1）改变了带内
+/// 目标插值的相位，B2/B3 的实际 FIR 与整条流水线指标随之改变；此前冻结值带着
+/// “延迟被乘两次”的偏差（恒等目标在稀疏网格上被做成 -1.16…-2.77 dB，B2/B3
+/// 的 E_modal 改善量因此虚高）。B1 为解析单 tap，不受影响；CV 选中的 λ 不变。
 #[test]
 fn default_emodal_pipeline_is_frozen_on_synthetic_scene() {
     let input = make_input();
@@ -226,29 +231,30 @@ fn default_emodal_pipeline_is_frozen_on_synthetic_scene() {
     }
 }
 
-/// 合成场景 + 默认 RunConfig 的冻结值（采集自 legacy/pre-rewrite 等价实现，2026-11-25）。
+/// 合成场景 + 默认 RunConfig 的冻结值（T95 修复 T94-S1 后重采，2026-12-03；
+/// 原值采集自 legacy/pre-rewrite 等价实现，2026-11-25）。
 const FROZEN_DEFAULT_EMODAL: &[(&[&str], f64)] = &[
     (&["variants", "B1", "design", "e_modal_db"], 0.0),
     (&["variants", "B1", "design", "e_modal"], 6.0),
-    (&["variants", "B2", "design", "e_modal"], 0.6562714470363735),
+    (&["variants", "B2", "design", "e_modal"], 2.7423514848076964),
     (
         &["variants", "B2", "design", "e_modal_db"],
-        -9.610677409374752,
+        -3.4002813321619563,
     ),
-    (&["variants", "B2", "design", "r_max"], 0.3353295686734495),
+    (&["variants", "B2", "design", "r_max"], 0.5975522968586794),
     (
         &["variants", "B2", "holdout", "e_modal_db"],
-        -9.610677409374752,
+        -3.400281332161956,
     ),
-    (&["variants", "B3", "design", "e_modal"], 0.6504557198150847),
+    (&["variants", "B3", "design", "e_modal"], 2.6785585235998486),
     (
         &["variants", "B3", "design", "e_modal_db"],
-        -9.649335133515581,
+        -3.502501107075031,
     ),
-    (&["variants", "B3", "design", "r_max"], 0.33325082176568244),
+    (&["variants", "B3", "design", "r_max"], 0.5903656325182857),
     (
         &["variants", "B3", "holdout", "e_modal_db"],
-        -9.649335133515581,
+        -3.502501107075031,
     ),
     (&["cv", "selected_lambda_rel"], 0.1),
 ];

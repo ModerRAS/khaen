@@ -382,17 +382,21 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 /// Linux（交付平台 / CI）参考值，采集自 GitHub Actions。
+///
+/// T95（2026-12-03）修复 fir.rs 的 undelay/rot 成对符号后，所有 B2/B3 的 FIR 设计
+/// 都改变，这三项摘要随之失效；本机无 Linux 环境（未安装 WSL），无法在本地重采。
+/// 这组值仍是 T95 之前的，CI 首次跑 T95 后请用失败信息里的实测 digest/len 更新（NOT_RUN）。
 const LINUX_REFERENCE: [(u64, usize); 3] = [
     (995094248796349378, 63825),
     (7011038975251436606, 63013),
     (436522828036799515, 57671),
 ];
 
-/// Windows（开发机）参考值。
+/// Windows（开发机）参考值（T95 修复 T94-S1 后重采，2026-12-03）。
 const WINDOWS_REFERENCE: [(u64, usize); 3] = [
-    (9438548629171444640, 63838),
-    (17911713529853422224, 63011),
-    (11619756330895966557, 57686),
+    (14428344210141508591, 63819),
+    (4896938522624530757, 63039),
+    (1108420410653787479, 57716),
 ];
 
 /// 既有目标（M>=2 design）的 report.json 冻结摘要。
@@ -400,6 +404,9 @@ const WINDOWS_REFERENCE: [(u64, usize); 3] = [
 /// 注意：迭代求解器的收敛步数受平台 libm 末位影响，Windows 与 Linux 的解在
 /// 第 7~10 位有效数字上可能不同（实测 JSON 规范化到 10 位后仍差 13 字节），
 /// 所以摘要**按平台**冻结：交付平台是 Linux（CI 与设备），Windows 只是开发机。
+///
+/// T95（2026-12-03）：fir.rs undelay/rot 成对修正后 Windows 参考值已重采；
+/// Linux 参考值无法在本机重采（见 LINUX_REFERENCE 的说明）。
 #[test]
 fn existing_v2_objectives_report_digests_frozen() {
     let mut input = make_input(); // 3 design + 2 holdout，不是单点

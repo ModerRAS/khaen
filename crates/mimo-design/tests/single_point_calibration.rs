@@ -137,7 +137,7 @@ fn default_config_report_digest_is_frozen() {
     );
     assert!(!text.contains("\"outcome\""), "默认配置不应出现 outcome 块");
     assert!(!text.contains("\"safety\""), "默认配置不应出现 safety 块");
-    // 冻结摘要（预置值来自本改动前的 HEAD 代码，逐位一致）
+    // 冻结摘要（T95 修复 T94-S1 后重采：B2/B3 的 FIR 目标插值相位改变 → 报告数值变）
     let digest = fnv1a64(text.as_bytes());
     assert_eq!(
         digest, DEFAULT_REPORT_FNV1A_64,
@@ -146,8 +146,11 @@ fn default_config_report_digest_is_frozen() {
     );
 }
 
-/// 本改动前（HEAD）代码在同一场景/默认配置下 report.json 的 FNV-1a 摘要。
-const DEFAULT_REPORT_FNV1A_64: u64 = 17512025112655759668;
+/// 同一场景/默认配置下 report.json 的 FNV-1a 摘要。
+///
+/// 2026-12-03 随 T95（fir.rs undelay/rot 成对修正）重采；旧值 17512025112655759668
+/// 带着 T94-S1 的双重延迟偏差。
+const DEFAULT_REPORT_FNV1A_64: u64 = 8780926733411033733;
 
 /// ① 低 SNR 频段被排除且报 Unknown（不被当成"无能力"）。
 #[test]

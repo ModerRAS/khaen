@@ -9,8 +9,8 @@
 //! 2. 恒等目标 + 每 bin 都是控制点（连续网格）时必须精确等于 δ_D（含群延迟 D）；
 //! 3. 带内 +6.02 dB 目标在控制频点上由真实 FIR 响应实现（不用理想 F 冒充），
 //!    且 Σ|h| 有界；
-//! 4. #[ignore]：稀疏 log 网格 + D>0 时同一恒等目标本应也是平坦 0 dB，
-//!    当前实现不成立（见 AUDIT.md 的 T94-S1）。该用例先 ignore，修好后 un-ignore。
+//! 4. 稀疏 log 网格 + D>0 时同一恒等目标必须也是平坦 0 dB（T94-S1 回归；
+//!    T95 修正 fir.rs 的 undelay/rot 成对相位后成立，原先因双重延迟而失败）。
 //!
 //! synthetic only：不碰设备、不读文件；与 SIMULATED 口径一致。
 
@@ -141,17 +141,29 @@ fn t94_band_boost_on_contiguous_grid_is_realized_with_bounded_taps() {
     assert_flat_at(&h, &[1_000.0, 5_000.0], 0.0, 0.1);
 }
 
-/// 已知缺陷（AUDIT.md T94-S1），修好后删除 #[ignore]。
+/// T94-S1 回归：稀疏 log 网格 + D>0 时恒等目标必须平坦 0 dB。
 ///
-/// 稀疏 log 网格 + D>0 时 design_fir_by_frequency_sampling 在带内把目标乘上多余的
-/// e^{-j2πfD/fs} 相位再插值（fir.rs 的 undelay/rot 两处符号与注释相反），
-/// 于是"恒等目标"也被实现成控制点 -1.16…-2.77 dB、Σ|h|=1.58。
-/// 本用例记录应当成立的不变式；当前实现下会失败。
+/// 此前 design_fir_by_frequency_sampling 在带内把目标乘了两次 e^{-j2πfD/fs} 再插值
+/// （undelay/rot 两处符号与注释相反），控制点之间残留多余相位，于是"恒等目标"
+/// 被实现成控制点 -1.16…-2.77 dB、Σ|h|=1.58。T95 成对修正后恒等目标精确为 δ_D。
 #[test]
-#[ignore = "known defect T94-S1: sparse log grid + delay>0 realises identity as -2.5 dB"]
 fn t94_identity_target_on_sparse_log_grid_must_be_flat() {
     let bins: Vec<usize> = (30..=341).step_by(10).collect();
     let freqs = freqs_of(&bins);
     let h = design(&bins, 1.0, DELAY);
     assert_flat_at(&h, &freqs, 0.0, 0.1);
+    // 频带外（不插值）也必须是同一延迟的直通。
+    assert_flat_at(&h, &[1_000.0, 5_000.0], 0.0, 1e-6);
+    // "恒等目标 = 精确 δ_D"：时域只有一个单位 tap，其余为 0。
+    let sum_abs: f64 = h.iter().map(|v| v.abs()).sum();
+    assert!(
+        (sum_abs - 1.0).abs() <= 1e-6,
+        "sum |h| = {sum_abs} (identity must be a single unit tap)"
+    );
+    assert!((h[DELAY] - 1.0).abs() <= 1e-6, "h[D] = {}", h[DELAY]);
+    for (index, value) in h.iter().enumerate() {
+        if index != DELAY {
+            assert!(value.abs() <= 1e-6, "h[{index}] = {value}");
+        }
+    }
 }
