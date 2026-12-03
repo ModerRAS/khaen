@@ -406,7 +406,9 @@ version = "0.1.91"
 dependencies = [
  "khaen-calibration",
  "khaen-core",
+ "khaen-designer",
  "khaen-mimo-design",
+ "khaen-modal-design",
  "khaen-plan-builder",
  "serde_json",
 ]
