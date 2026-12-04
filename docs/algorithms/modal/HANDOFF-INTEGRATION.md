@@ -14,7 +14,8 @@
 ```
 
 - `g_c`、`d_c` 见 `reference/presets.json`（`fr_priority_7ch` / `balanced_4ch`）；
-- `h[n]` 由 `cut_eq_design.py` 从**该房间实测总响应**生成，不可跨房间复用。
+- `h[n]` 由 `reference/cut_eq_design.py` 从**该房间实测总响应**生成，不可跨房间复用。
+- 测量/验证脚本在 `reference/measure_total.py`、`reference/apply_fir.py`；设备上临时用的 `/var/tmp/measure_3way.py`、`/var/tmp/measure_4way.py` 属一次性跑数脚本，不入库。
 
 ## 2. 参数文件格式（建议）
 
