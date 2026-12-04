@@ -46,6 +46,8 @@ pub struct RunConfig {
     pub safety: SafetyConfig,
     /// T97 延迟自由度层（默认关闭 → 旧行为逐位一致）
     pub delay: crate::delay::DelayConfig,
+    /// T99 实现感知 FIR 设计层（默认关闭 → 旧行为逐位一致）
+    pub impl_aware: crate::impl_aware::ImplAwareConfig,
 }
 
 impl Default for RunConfig {
@@ -66,6 +68,7 @@ impl Default for RunConfig {
             authority: AuthorityConfig::default(),
             safety: SafetyConfig::default(),
             delay: crate::delay::DelayConfig::default(),
+            impl_aware: crate::impl_aware::ImplAwareConfig::default(),
         }
     }
 }
@@ -1139,6 +1142,17 @@ pub fn run_scene(input: &SceneInput, cfg: &RunConfig) -> Result<SceneRun, String
             ]),
         ),
     ]);
+    // T99 实现感知设计报告（默认关闭时不出现 → 旧报告逐字段一致）
+    if cfg.impl_aware.enabled {
+        for (key, ia) in [
+            ("B2", &outcome.b2.impl_aware),
+            ("B3", &outcome.b3.impl_aware),
+        ] {
+            if let Some(json) = ia {
+                add_variant_field(&mut variants, key, "impl_aware", json.clone());
+            }
+        }
+    }
     // 4.4 三态：B2/B3 各自的 FULL/PARTIAL/NONE + 逐项残差（仅在安全钳位启用时出现）
     if cfg.safety.enabled {
         for (key, variant) in [("B2", &outcome.b2), ("B3", &outcome.b3)] {
@@ -1485,6 +1499,20 @@ pub fn run_scene(input: &SceneInput, cfg: &RunConfig) -> Result<SceneRun, String
         report_fields.push((
             "authority".to_string(),
             w.json(&cfg.authority, &input.source_ids),
+        ));
+    }
+    if cfg.impl_aware.enabled {
+        report_fields.push((
+            "impl_aware".to_string(),
+            Json::obj(vec![
+                ("config", cfg.impl_aware.json()),
+                (
+                    "per_variant",
+                    Json::str(
+                        "see variants.B2.impl_aware / variants.B3.impl_aware for per-variant fit residuals, pressure residuals and realizability advice",
+                    ),
+                ),
+            ]),
         ));
     }
     if cfg.safety.enabled {
@@ -1860,6 +1888,8 @@ struct FirVariantResult {
     pre_safety_metrics: Option<objective::ObjMetrics>,
     /// 安全钳位前的目标函数值（与 pre_safety_metrics 同源）
     pre_safety_objective_value: Option<f64>,
+    /// T99 实现感知重拟合报告（默认关闭时 None）
+    impl_aware: Option<Json>,
 }
 
 struct VariantOutcome {
@@ -1947,6 +1977,73 @@ fn predicted_status(
         return "INCOMPLETE";
     }
     "PREDICTED_PARTIAL"
+}
+
+/// T99：把已经解出的理想逐 bin F 用**加权最小二乘**重新实现成 FIR（方案 A），并可选地
+/// 再交替回代压力目标（方案 B）。默认关闭时原样返回，且不产生任何报告字段。
+///
+/// 产物形制不变（taps / 公共设计延迟 / 实因果支撑），因此块边界生效语义不变；本函数只
+/// 在离线设计期分配，不进 RT 路径。
+fn maybe_refit_impl_aware(
+    d: solve::FirDesign,
+    freqs_hz: &[f64],
+    fs: f64,
+    plan: &BandPlan,
+    cfg: &RunConfig,
+    h_design: &[Vec<Vec<Cx>>],
+    pressure_target: &[Vec<Cx>],
+) -> Result<(solve::FirDesign, Option<Json>), String> {
+    if !cfg.impl_aware.enabled {
+        return Ok((d, None));
+    }
+    let importance = crate::impl_aware::importance_weights(freqs_hz, plan);
+    // 带外 passthrough 锚点：从带内最高控制点的 1.5 倍到 0.95·Nyquist。
+    let band_hi = freqs_hz.iter().cloned().fold(0.0f64, f64::max);
+    let anchors = crate::impl_aware::anchor_grid(
+        (band_hi * 1.5).max(250.0),
+        0.95 * fs / 2.0,
+        cfg.impl_aware.anchor_points_per_octave,
+    );
+    let input = crate::impl_aware::RefitInput {
+        freqs_hz,
+        fs,
+        taps: cfg.taps,
+        delay_samples: cfg.delay_samples,
+        cap: 10.0f64.powf(solve::F_MAG_CAP_DB / 20.0),
+        f_resp: &d.f_resp,
+        anchor_hz: &anchors,
+        h_design: Some(h_design),
+        pressure_target: Some(pressure_target),
+        plan: Some(plan),
+    };
+    let out = crate::impl_aware::refit(&input, &cfg.impl_aware, &importance)?;
+    let realiz = crate::impl_aware::assess(
+        cfg.taps,
+        freqs_hz,
+        fs,
+        &out.stats.fit_residual_db,
+        out.stats.pressure_error_band_db,
+        out.stats.ta_proxy_db,
+        cfg.impl_aware.realizability_threshold_db,
+    );
+    let json = crate::impl_aware::report_json(&cfg.impl_aware, &out.stats, &realiz);
+    Ok((
+        solve::FirDesign {
+            taps: d.taps,
+            h: out.h,
+            g_actual: out.g_actual,
+            weights: d.weights,
+            f_resp: d.f_resp,
+        },
+        Some(json),
+    ))
+}
+
+/// 把「实数幅度目标 A(f)」复制成每 mic 的压力目标（[mic][bin]）。
+fn real_pressure_target(a_bin: &[f64], n_mics: usize) -> Vec<Vec<Cx>> {
+    (0..n_mics)
+        .map(|_| a_bin.iter().map(|a| Cx::new(*a, 0.0)).collect())
+        .collect()
 }
 
 fn design_obj_value(
@@ -2302,6 +2399,15 @@ fn compute_emodal_variants(
         cfg.nfft,
         opts,
     )?;
+    let (d2, impl_aware_b2) = maybe_refit_impl_aware(
+        d2,
+        &input.freqs_hz,
+        fs,
+        plan,
+        cfg,
+        h_design,
+        &real_pressure_target(&a_target, h_design.len()),
+    )?;
     let (h2, g2, c2) = constraints::enforce_fir_constraints(
         &d2.h,
         &input.freqs_hz,
@@ -2346,6 +2452,15 @@ fn compute_emodal_variants(
         cfg.irls_iterations,
         cfg.nfft,
         opts,
+    )?;
+    let (d3, impl_aware_b3) = maybe_refit_impl_aware(
+        d3,
+        &input.freqs_hz,
+        fs,
+        plan,
+        cfg,
+        h_design,
+        &real_pressure_target(&a_target, h_design.len()),
     )?;
     let (h3, g3, c3) = constraints::enforce_fir_constraints(
         &d3.h,
@@ -2397,6 +2512,7 @@ fn compute_emodal_variants(
             safety: None,
             pre_safety_metrics: None,
             pre_safety_objective_value: None,
+            impl_aware: impl_aware_b2,
         },
         b3: FirVariantResult {
             p_after: p_b3,
@@ -2412,6 +2528,7 @@ fn compute_emodal_variants(
             safety: None,
             pre_safety_metrics: None,
             pre_safety_objective_value: None,
+            impl_aware: impl_aware_b3,
         },
         cv,
     })
@@ -2464,6 +2581,15 @@ fn compute_v2_variants(
         cfg.lambda_b2_rel * h_scale,
         cfg,
         opts,
+    )?;
+    let (d2, impl_aware_b2) = maybe_refit_impl_aware(
+        d2,
+        &input.freqs_hz,
+        fs,
+        plan,
+        cfg,
+        h_design,
+        &real_pressure_target(&a_bin_b2, h_design.len()),
     )?;
     let (h2, g2, c2) = constraints::enforce_fir_constraints(
         &d2.h,
@@ -2627,6 +2753,7 @@ fn compute_v2_variants(
         fir_files: Vec<(String, String)>,
         feasibility: FeasibilityResult,
         objective_value: f64,
+        impl_aware: Option<Json>,
     }
     let mut chosen: Option<Chosen> = None;
     let mut first_any: Option<Chosen> = None;
@@ -2643,6 +2770,17 @@ fn compute_v2_variants(
             c.lambda_rel * h_scale,
             cfg,
             opts,
+        )?;
+        let a_band_chosen = objective::band_targets(p_b0_design, plan, c.level);
+        let a_bin_chosen = objective::target_per_bin(&input.freqs_hz, plan, &a_band_chosen);
+        let (d, impl_aware_b3) = maybe_refit_impl_aware(
+            d,
+            &input.freqs_hz,
+            fs,
+            plan,
+            cfg,
+            h_design,
+            &real_pressure_target(&a_bin_chosen, h_design.len()),
         )?;
         let (h, g, cons) = constraints::enforce_fir_constraints(
             &d.h,
@@ -2663,8 +2801,6 @@ fn compute_v2_variants(
         feas.feasible = feas.design_check.violations.is_empty() && c.cv_feasible;
         let objv = design_obj_value(&p_after, p_b0, design, plan, e_k0, alpha, obj_cfg);
         let files = make_fir_files(input, cfg, &h, "");
-        let a_band_chosen = objective::band_targets(p_b0_design, plan, c.level);
-        let a_bin_chosen = objective::target_per_bin(&input.freqs_hz, plan, &a_band_chosen);
         let entry = Chosen {
             idx,
             p_after,
@@ -2674,6 +2810,7 @@ fn compute_v2_variants(
             fir_files: files,
             feasibility: feas.clone(),
             objective_value: objv,
+            impl_aware: impl_aware_b3,
         };
         if feas.feasible {
             chosen = Some(entry);
@@ -2757,6 +2894,7 @@ fn compute_v2_variants(
             safety: None,
             pre_safety_metrics: None,
             pre_safety_objective_value: None,
+            impl_aware: impl_aware_b2,
         },
         b3: FirVariantResult {
             p_after: chosen.p_after,
@@ -2772,6 +2910,7 @@ fn compute_v2_variants(
             safety: None,
             pre_safety_metrics: None,
             pre_safety_objective_value: None,
+            impl_aware: chosen.impl_aware,
         },
         cv,
     })

@@ -12,6 +12,13 @@
 
 use crate::solve::Cx;
 
+/// FIR 抽头上限。
+///
+/// T99 起由 4096 放宽到 32768：实现感知 FIR 设计（src/impl_aware.rs）与长抽头抽头预算
+/// 实验需要 8192/16384/32768 档。放宽只影响此前**必然报错**的输入（>4096），
+/// 不改变任何既有 taps ≤ 4096 路径的数值行为。
+pub const MAX_TAPS: usize = 32_768;
+
 /// 频率（Hz）→ 角频率（rad/sample）。
 #[inline]
 fn omega(f_hz: f64, fs: f64) -> f64 {
@@ -100,7 +107,7 @@ pub fn levinson_solve(ac: &[f64], b: &[f64]) -> Result<Vec<f64>, String> {
 /// - freqs_hz: 精确频点（Hz），长度 K；
 /// - fs: 采样率；
 /// - c: 目标复响应 C(f_k)，长度 K；
-/// - taps: FIR 长度 L（<= 4096）；
+/// - taps: FIR 长度 L（<= MAX_TAPS）；
 /// - diag_load_rel: 对角加载 = diag_load_rel · g[0]，契约默认 1e-9。
 pub fn design_real_fir(
     freqs_hz: &[f64],
@@ -109,8 +116,11 @@ pub fn design_real_fir(
     taps: usize,
     diag_load_rel: f64,
 ) -> Result<Vec<f64>, String> {
-    if taps == 0 || taps > 4096 {
-        return Err(format!("design_real_fir: taps={} 超出 (0,4096]", taps));
+    if taps == 0 || taps > MAX_TAPS {
+        return Err(format!(
+            "design_real_fir: taps={} 超出 (0,{}]",
+            taps, MAX_TAPS
+        ));
     }
     if freqs_hz.len() != c.len() {
         return Err(format!(
@@ -188,8 +198,11 @@ pub struct FirBasis {
 
 impl FirBasis {
     pub fn new(freqs_hz: &[f64], fs: f64, taps: usize) -> Result<FirBasis, String> {
-        if taps == 0 || taps > 4096 {
-            return Err(format!("FirBasis::new: taps={} 超出 (0,4096]", taps));
+        if taps == 0 || taps > MAX_TAPS {
+            return Err(format!(
+                "FirBasis::new: taps={} 超出 (0,{}]",
+                taps, MAX_TAPS
+            ));
         }
         if freqs_hz.is_empty() {
             return Err("FirBasis::new: 空频点".to_string());
@@ -385,8 +398,11 @@ pub fn design_fir_by_frequency_sampling(
     delay_samples: usize,
     nfft: usize,
 ) -> Result<Vec<f64>, String> {
-    if taps == 0 || taps > 4096 {
-        return Err(format!("frequency_sampling: taps={} 超出 (0,4096]", taps));
+    if taps == 0 || taps > MAX_TAPS {
+        return Err(format!(
+            "frequency_sampling: taps={} 超出 (0,{}]",
+            taps, MAX_TAPS
+        ));
     }
     if nfft < 2 || (nfft & (nfft - 1)) != 0 {
         return Err(format!("frequency_sampling: NFFT={} 必须是 2 的幂", nfft));

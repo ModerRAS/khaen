@@ -6,7 +6,7 @@
 //!
 //! 模块：
 //! - solve：复数值类型 + N<=4 复高斯消元 + 逐频点加权岭最小二乘 + IRLS MIMO FIR 设计；
-//! - fir：实对称 Toeplitz 正规方程 + Levinson-Durbin O(L²) + 精确频点响应；
+//! - fir：实对称 Toeplitz 正规方程 + Levinson-Durbin O(L²) + 精确频点响应 + 频域采样；
 //! - target：design 空间 RMS 目标 A(f)（功率域 1/12 oct 平滑、相位 0、beta 缩放）；
 //! - baseline：B0 RAW 与 B1 delay/gain/polarity 坐标下降；
 //! - constraints：增益帽 / headroom 缩放 / E_effort / 峰值界报告；
@@ -15,7 +15,8 @@
 //! - quality：4.1 测量质量门（逐 1/3 oct SNR → Known/Unknown，Unknown 排除拟合、不等于能力不足）；
 //! - authority：4.4 权威加权（正则项 Γ_s(f) = Γ0/|H_s(f)|²，默认关闭）；
 //! - limits：4.4 安全钳位（单段 +3 dB / 正向和 6 dB / 预测峰值 −1 dBFS）+ FULL/PARTIAL/NONE；
-//! - pipeline：场景级编排（B0/B1/B2/B3 + 3 折 design-only CV 选 λ + report.json）。
+//! - pipeline：场景级编排（B0/B1/B2/B3 + 3 折 design-only CV 选 λ + report.json）；
+//! - impl_aware：T99 实现感知 FIR 设计（加权最小二乘 / 交替优化，默认关闭）+ 目标可实现在性建议。
 //!
 //! 所有产物必须标注 SIMULATED / UNPROVEN；predicted 不得写成 PASS。指标口径以旧仓
 //! `rt-stack/spec/mimo-objective-v1.md` 为准（该 spec 未随 v2 迁入；历史实现见
@@ -54,6 +55,7 @@ pub mod emperor;
 pub mod evaluate;
 pub mod fill;
 pub mod fir;
+pub mod impl_aware;
 pub mod limits;
 pub mod objective;
 pub mod pipeline;
@@ -69,6 +71,10 @@ pub use evaluate::{BandPlan, EModal, HoldoutEvaluation, SpatialStats};
 pub use fill::{
     donor_criterion, evaluate_bands, taps_requirements, FillConfig, FillDesign, FillSolver,
     SinglePointH,
+};
+pub use impl_aware::{
+    assess, importance_weights, FirFit, FitWeighting, ImplAwareConfig, ImplAwareMode,
+    Realizability, RefitInput, RefitOutput, RefitStats,
 };
 pub use limits::{
     clamp_solution, predicted_peak_dbfs, ClampHit, ClampInput, LimitKind, OutcomeState, Residual,

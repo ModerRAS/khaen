@@ -270,6 +270,11 @@ pub struct FirDesign {
     pub g_actual: Vec<Vec<Cx>>,
     /// 该轮最终使用的 design 点权重 w_m（长度 = design 点数）
     pub weights: Vec<f64>,
+    /// 逐 bin 理想复权重 F(f_k)，[bin][source]，**未含**公共设计延迟。
+    ///
+    /// T99：实现感知设计（crate::impl_aware）需要它把「理想解」用加权最小二乘重新
+    /// 实现成 FIR，而不是用频域采样（log-f 插值 + 截断）。不改变任何既有数值路径。
+    pub f_resp: Vec<Vec<Cx>>,
 }
 
 /// 由目标幅度 A(f) 与 λ 设计一轮 MIMO FIR（不含 IRLS 外迭代）。
@@ -708,6 +713,7 @@ pub fn design_mimo_once_w_with(
         h: hs,
         g_actual: gs,
         weights: vec![],
+        f_resp,
     })
 }
 
@@ -792,6 +798,7 @@ pub fn design_mimo_once_multi_targets_with(
         h: hs,
         g_actual: gs,
         weights: vec![],
+        f_resp,
     })
 }
 
@@ -876,6 +883,7 @@ pub fn design_mimo_once_with(
         h: hs,
         g_actual: gs,
         weights: weights.to_vec(),
+        f_resp,
     })
 }
 
