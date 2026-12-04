@@ -44,6 +44,8 @@ pub struct RunConfig {
     pub authority: AuthorityConfig,
     /// 4.4 安全钳位 + 三态输出（默认关闭 → 旧行为逐位一致）
     pub safety: SafetyConfig,
+    /// T97 延迟自由度层（默认关闭 → 旧行为逐位一致）
+    pub delay: crate::delay::DelayConfig,
 }
 
 impl Default for RunConfig {
@@ -63,6 +65,7 @@ impl Default for RunConfig {
             quality: QualityConfig::default(),
             authority: AuthorityConfig::default(),
             safety: SafetyConfig::default(),
+            delay: crate::delay::DelayConfig::default(),
         }
     }
 }
@@ -809,11 +812,43 @@ pub fn run_scene(input: &SceneInput, cfg: &RunConfig) -> Result<SceneRun, String
     let b1_constraints =
         constraints::report_b1(&b1.params, b1.level_ratio_db, baseline::LEVEL_TOLERANCE_DB)?;
 
+    // ---- T97 延迟自由度层（默认关闭；开启时只影响 B2/B3 的设计植物，B0/B1 不动）----
+    // 先在设计点上搜每源整数延迟（最大化设计点 × 频点的相干增益），再把延迟并入
+    // 植物 H' = H·e^{−jωd_i} 供 B2/B3 求解；评价压力也用 H'（物理含义 = 延迟加在
+    // 每源 FIR 之后）。关闭时什么都不做：h_scene/h_design_eff 直接借用原数据。
+    let delay_search: Option<crate::delay::DelaySearch> = if cfg.delay.enabled {
+        Some(crate::delay::search_delays(
+            &h_design,
+            &input.freqs_hz,
+            fs,
+            &cfg.delay,
+        )?)
+    } else {
+        None
+    };
+    let delayed_scene: Option<Vec<Vec<Vec<Cx>>>> = match &delay_search {
+        Some(search) => Some(crate::delay::h_with_delays(
+            &input.h,
+            &input.freqs_hz,
+            fs,
+            &search.delays_samples,
+        )?),
+        None => None,
+    };
+    let h_scene: &[Vec<Vec<Cx>>] = delayed_scene.as_deref().unwrap_or(&input.h);
+    let h_design_eff_owned: Option<Vec<Vec<Vec<Cx>>>> = if delayed_scene.is_some() {
+        Some(select_rows(h_scene, design))
+    } else {
+        None
+    };
+    let h_design_eff: &[Vec<Vec<Cx>>] = h_design_eff_owned.as_deref().unwrap_or(&h_design);
+
     // ---- B2/B3：按 objective 分派（emodal 保持 v1 冻结路径；其余 v2 目标 + 可行化）----
     let mut outcome = if cfg.objective.kind == ObjectiveKind::EModal {
         compute_emodal_variants(
             input,
-            &h_design,
+            h_design_eff,
+            h_scene,
             &p_b0_design,
             &p_b0,
             cfg,
@@ -826,7 +861,8 @@ pub fn run_scene(input: &SceneInput, cfg: &RunConfig) -> Result<SceneRun, String
     } else {
         compute_v2_variants(
             input,
-            &h_design,
+            h_design_eff,
+            h_scene,
             &p_b0_design,
             &p_b0,
             cfg,
@@ -839,8 +875,28 @@ pub fn run_scene(input: &SceneInput, cfg: &RunConfig) -> Result<SceneRun, String
     };
     // ---- 4.4 安全钳位 + FULL/PARTIAL/NONE（默认关闭 = 旧行为逐位一致）----
     if cfg.safety.enabled {
-        apply_safety_limits(&mut outcome.b2, input, cfg, fs, &plan, &p_b0, &e_k0, &alpha)?;
-        apply_safety_limits(&mut outcome.b3, input, cfg, fs, &plan, &p_b0, &e_k0, &alpha)?;
+        apply_safety_limits(
+            &mut outcome.b2,
+            input,
+            h_scene,
+            cfg,
+            fs,
+            &plan,
+            &p_b0,
+            &e_k0,
+            &alpha,
+        )?;
+        apply_safety_limits(
+            &mut outcome.b3,
+            input,
+            h_scene,
+            cfg,
+            fs,
+            &plan,
+            &p_b0,
+            &e_k0,
+            &alpha,
+        )?;
     }
     let p_b2 = &outcome.b2.p_after;
     let p_b3 = &outcome.b3.p_after;
@@ -1275,6 +1331,17 @@ pub fn run_scene(input: &SceneInput, cfg: &RunConfig) -> Result<SceneRun, String
             cfg.objective.beta
         ));
     }
+    if let Some(search) = &delay_search {
+        all_notes.push(format!(
+            "T97 delay layer: ON; per-source integer delays d_i in 0..={} samples ({:.1} ms max) searched on design points by maximizing mean coherent gain G (before {:.4} -> after {:.4}, {:+.3} dB, {} candidates); B2/B3 are designed and evaluated against H' = H*exp(-j*2*pi*f*d_i/fs); B0/B1 unchanged. The per-bin complex LS is gauge-invariant under source phase rotation (F -> F*exp(+j*w*d_i), pressure unchanged), so the delay layer cannot change the ideal target attainment; only FIR realization effects remain. FIR CSVs are designed for the delayed plant and require d_i applied after each source FIR (plan protection-delay stage; compiler integration NOT_RUN).",
+            cfg.delay.max_delay_samples(fs),
+            cfg.delay.max_delay_ms,
+            search.coherence_before,
+            search.coherence_after,
+            search.coherence_gain_db,
+            search.candidates_evaluated
+        ));
+    }
     if design.len() < 2 {
         all_notes.push(
             "4.3 M=1 degenerate branch: only 1 design point -> seat_std undefined (reported null, value defined as 0, no NaN/Inf); inter-source null depth identically 0 dB (null_depth_defined = false); CV has no in/out folds -> B3 uses nominal target_level + B2 lambda (cv_skipped = true). Single-point valley control is carried by the null-depth IRLS weights 1+k_null*((A-|P|)/A)^2."
@@ -1443,6 +1510,59 @@ pub fn run_scene(input: &SceneInput, cfg: &RunConfig) -> Result<SceneRun, String
                 outcome.b3.objective_value,
                 input.design_mics.len(),
             ),
+        ));
+    }
+    // ---- T97 延迟自由度层报告（默认关闭时不出现 → 旧报告逐字段一致）----
+    if let Some(search) = &delay_search {
+        let a_target_t97 = target::build_target(&input.freqs_hz, &p_b0_design, cfg.target_beta);
+        let ta_json = |p: &[Vec<Cx>], mics: &[usize]| -> Json {
+            let ta = evaluate::target_attainment(p, mics, &plan, &a_target_t97);
+            Json::Obj(vec![
+                ("error_db".to_string(), Json::num(ta.error_db)),
+                ("level_offset_db".to_string(), Json::num(ta.level_offset_db)),
+                (
+                    "max_abs_error_db".to_string(),
+                    Json::num(ta.max_abs_error_db),
+                ),
+                ("valid_cells".to_string(), Json::Num(ta.valid_cells as f64)),
+                ("valid_bands".to_string(), Json::Num(ta.valid_bands as f64)),
+                (
+                    "per_band_dev_db".to_string(),
+                    Json::Arr(ta.per_band_dev_db.iter().map(|v| Json::num(*v)).collect()),
+                ),
+            ])
+        };
+        let ta_design = Json::Obj(vec![
+            ("B0".to_string(), ta_json(&p_b0, design)),
+            ("B1".to_string(), ta_json(&p_b1, design)),
+            ("B2".to_string(), ta_json(&outcome.b2.p_after, design)),
+            ("B3".to_string(), ta_json(&outcome.b3.p_after, design)),
+        ]);
+        let ta_holdout = Json::Obj(vec![
+            ("B0".to_string(), ta_json(&p_b0, holdout)),
+            ("B1".to_string(), ta_json(&p_b1, holdout)),
+            ("B2".to_string(), ta_json(&outcome.b2.p_after, holdout)),
+            ("B3".to_string(), ta_json(&outcome.b3.p_after, holdout)),
+        ]);
+        report_fields.push((
+            "delay".to_string(),
+            Json::Obj(vec![
+                ("config".to_string(), cfg.delay.json(fs)),
+                ("search".to_string(), search.json(fs, &input.source_ids)),
+                (
+                    "target_attainment".to_string(),
+                    Json::Obj(vec![
+                        ("design".to_string(), ta_design),
+                        ("holdout".to_string(), ta_holdout),
+                        (
+                            "note".to_string(),
+                            Json::str(
+                                "T97 target attainment: level-normalized weighted RMS deviation of realized band levels vs target A(f) = beta * smoothed B0 design spatial RMS; per-band equal weight, per-point equal weight; level_offset_db is the overall offset removed by the normalization (negative = under-driven).",
+                            ),
+                        ),
+                    ]),
+                ),
+            ]),
         ));
     }
     let report = Json::Obj(report_fields);
@@ -1869,6 +1989,7 @@ fn make_fir_files(
 fn apply_safety_limits(
     variant: &mut FirVariantResult,
     input: &SceneInput,
+    h_scene: &[Vec<Vec<Cx>>],
     cfg: &RunConfig,
     fs: f64,
     plan: &BandPlan,
@@ -1892,7 +2013,7 @@ fn apply_safety_limits(
     variant.pre_safety_metrics = Some(pre_metrics);
     let clamp_input = limits::ClampInput {
         h: &variant.h,
-        h_matrix: &input.h,
+        h_matrix: h_scene,
         p_b0,
         target_a: &variant.target_a,
         freqs_hz: &input.freqs_hz,
@@ -1915,7 +2036,7 @@ fn apply_safety_limits(
     )?;
     variant.fir_files = make_fir_files(input, cfg, &h_final, &variant.fir_prefix);
     variant.h = h_final;
-    variant.p_after = solve::pressure(&input.h, &g_final);
+    variant.p_after = solve::pressure(h_scene, &g_final);
     variant.constraints = cons;
     variant.objective_value = design_obj_value(
         &variant.p_after,
@@ -2149,6 +2270,7 @@ fn cv_json_v1(fold_scores: &[FoldScore], selected_lambda_rel: f64, cfg: &RunConf
 fn compute_emodal_variants(
     input: &SceneInput,
     h_design: &[Vec<Vec<Cx>>],
+    h_scene: &[Vec<Vec<Cx>>],
     p_b0_design: &[Vec<Cx>],
     p_b0: &[Vec<Cx>],
     cfg: &RunConfig,
@@ -2188,7 +2310,7 @@ fn compute_emodal_variants(
         cfg.delay_samples,
         true,
     )?;
-    let p_b2 = solve::pressure(&input.h, &g2);
+    let p_b2 = solve::pressure(h_scene, &g2);
     let objv2 = design_obj_value(&p_b2, p_b0, design, plan, e_k0, alpha, &cfg.objective);
     let check2 = objective::rise_check(&p_b2, p_b0, design, plan, max_rise);
     let feas2 = FeasibilityResult {
@@ -2233,7 +2355,7 @@ fn compute_emodal_variants(
         cfg.delay_samples,
         true,
     )?;
-    let p_b3 = solve::pressure(&input.h, &g3);
+    let p_b3 = solve::pressure(h_scene, &g3);
     let objv3 = design_obj_value(&p_b3, p_b0, design, plan, e_k0, alpha, &cfg.objective);
     let (fold_rises, fold_violations) = emodal_fold_rises(
         h_design,
@@ -2310,6 +2432,7 @@ struct V2Candidate {
 fn compute_v2_variants(
     input: &SceneInput,
     h_design: &[Vec<Vec<Cx>>],
+    h_scene: &[Vec<Vec<Cx>>],
     p_b0_design: &[Vec<Cx>],
     p_b0: &[Vec<Cx>],
     cfg: &RunConfig,
@@ -2350,7 +2473,7 @@ fn compute_v2_variants(
         cfg.delay_samples,
         true,
     )?;
-    let p_b2 = solve::pressure(&input.h, &g2);
+    let p_b2 = solve::pressure(h_scene, &g2);
     let objv2 = design_obj_value(&p_b2, p_b0, design, plan, e_k0, alpha, obj_cfg);
     let check2 = objective::rise_check(&p_b2, p_b0, design, plan, max_rise);
     let feas2 = FeasibilityResult {
@@ -2529,7 +2652,7 @@ fn compute_v2_variants(
             cfg.delay_samples,
             true,
         )?;
-        let p_after = solve::pressure(&input.h, &g);
+        let p_after = solve::pressure(h_scene, &g);
         let chk = objective::rise_check(&p_after, p_b0, design, plan, max_rise);
         let mut feas = FeasibilityResult {
             design_check: chk,

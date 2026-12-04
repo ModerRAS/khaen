@@ -440,6 +440,119 @@ pub fn mean_spatial_std_db(p: &[Vec<Cx>], mics: &[usize], plan: &BandPlan) -> f6
     }
 }
 
+/// 目标达成度（T97）：滤波后实际频响 vs 目标曲线的**电平归一化**加权偏差。
+///
+/// 口径（设计决策，报告 §2 冻结）：
+/// - 在 evaluated 1/3 oct 带上比较**带内平均功率**（与 seat_std 的带宽口径一致）；
+/// - 每个 (点, 带) 的偏差 dev = 20·log10(|P|/A) 用 10·log10(功率比) 计算：
+///   dev_mb = 10·log10(mean_{k∈b}|P_m(f_k)|² / mean_{k∈b}A(f_k)²)；
+/// - **电平归一化**：先减去所有 (点, 带) 偏差的加权平均（= 整体电平偏移），只保留
+///   谱形与座位间的相对偏差。这样"整体把声音压小"不会改善本指标；偏移本身单独报告
+///   （level_offset_db，负值 = 欠压）。若需要看"是否达到目标电平"，读 level_offset_db。
+/// - 加权：每带等权、每点等权（w=1）。带权/点权若将来需要再加显式参数。
+///
+/// 返回的 error_db 是归一化后的加权 RMS 偏差（dB）；0 = 谱形与座位间完全匹配目标。
+#[derive(Clone, Debug, Default)]
+pub struct TargetAttainment {
+    /// 电平归一化后的加权 RMS 偏差（dB，越小越好）。
+    pub error_db: f64,
+    /// 归一化前所有 (点,带) 偏差的均值（dB）：+ 表示整体比目标响，− 表示整体偏小。
+    pub level_offset_db: f64,
+    /// 归一化后 |偏差| 的最大值（dB）。
+    pub max_abs_error_db: f64,
+    /// 每带跨点平均的原始偏差（dB，未归一化），长度 = plan.len()。
+    pub per_band_dev_db: Vec<f64>,
+    /// 有效 (点, 带) 单元数（功率 > 0 且目标 > 0）。
+    pub valid_cells: usize,
+    /// 有效带的个数。
+    pub valid_bands: usize,
+    /// 点（mic）数。
+    pub n_points: usize,
+}
+
+/// 计算目标达成度（见 [TargetAttainment] 的口径）。目标 A 为实数幅度（长度 = 频点数）。
+pub fn target_attainment(
+    p_after: &[Vec<Cx>],
+    mics: &[usize],
+    plan: &BandPlan,
+    target_a: &[f64],
+) -> TargetAttainment {
+    let mut cell_devs: Vec<(usize, f64)> = Vec::new(); // (band, dev)
+    let mut band_sum = vec![0.0f64; plan.len()];
+    let mut band_cnt = vec![0usize; plan.len()];
+    let mut n_points = 0usize;
+    for &m in mics {
+        if m >= p_after.len() {
+            continue;
+        }
+        n_points += 1;
+        for (b, bins) in plan.bins.iter().enumerate() {
+            if bins.is_empty() {
+                continue;
+            }
+            let mut e_after = 0.0f64;
+            let mut e_target = 0.0f64;
+            for &k in bins {
+                if k >= p_after[m].len() || k >= target_a.len() {
+                    continue;
+                }
+                e_after += p_after[m][k].norm_sqr();
+                e_target += target_a[k] * target_a[k];
+            }
+            let n = bins.len() as f64;
+            e_after /= n;
+            e_target /= n;
+            if e_after > 0.0 && e_target > 0.0 {
+                let dev = 10.0 * (e_after / e_target).log10();
+                cell_devs.push((b, dev));
+                band_sum[b] += dev;
+                band_cnt[b] += 1;
+            }
+        }
+    }
+    let per_band_dev_db: Vec<f64> = (0..plan.len())
+        .map(|b| {
+            if band_cnt[b] > 0 {
+                band_sum[b] / band_cnt[b] as f64
+            } else {
+                f64::NAN
+            }
+        })
+        .collect();
+    let valid_cells = cell_devs.len();
+    let valid_bands = band_cnt.iter().filter(|c| **c > 0).count();
+    if valid_cells == 0 {
+        return TargetAttainment {
+            error_db: f64::NAN,
+            level_offset_db: f64::NAN,
+            max_abs_error_db: f64::NAN,
+            per_band_dev_db,
+            valid_cells,
+            valid_bands,
+            n_points,
+        };
+    }
+    let level_offset_db = cell_devs.iter().map(|(_, d)| *d).sum::<f64>() / valid_cells as f64;
+    let mut var = 0.0f64;
+    let mut max_abs = 0.0f64;
+    for (_, d) in &cell_devs {
+        let e = *d - level_offset_db;
+        var += e * e;
+        if e.abs() > max_abs {
+            max_abs = e.abs();
+        }
+    }
+    TargetAttainment {
+        error_db: (var / valid_cells as f64).sqrt(),
+        level_offset_db,
+        max_abs_error_db: max_abs,
+        per_band_dev_db,
+        valid_cells,
+        valid_bands,
+        n_points,
+    }
+}
+
 /// 每个（mic, band）的 after/before 能量比 → dB。
 pub fn point_band_deltas_db(
     p_before: &[Vec<Cx>],
@@ -655,6 +768,69 @@ mod tests {
         assert!(ev.severe_regression);
         assert_eq!(ev.severe_cases.len(), 1);
         assert_eq!(ev.severe_cases[0].0, 2);
+    }
+
+    #[test]
+    fn target_attainment_perfect_match_is_zero() {
+        let plan = BandPlan::from_centers(&[40.0, 50.0], &[40.0, 50.0]);
+        let a = [2.0f64, 0.5];
+        // 每点每带恰好等于目标幅度（相位任意，指标只看幅度）
+        let p: Vec<Vec<Cx>> = (0..3)
+            .map(|mi| {
+                a.iter()
+                    .enumerate()
+                    .map(|(k, v)| {
+                        Cx::new(*v, 0.0).scale(if (mi + k) % 2 == 0 { 1.0 } else { -1.0 })
+                    })
+                    .collect()
+            })
+            .collect();
+        let ta = target_attainment(&p, &[0, 1, 2], &plan, &a);
+        assert!(ta.error_db.abs() < 1e-12, "err={}", ta.error_db);
+        assert!(ta.level_offset_db.abs() < 1e-12);
+        assert!(ta.max_abs_error_db.abs() < 1e-12);
+        assert_eq!(ta.valid_cells, 6);
+        assert_eq!(ta.valid_bands, 2);
+    }
+
+    #[test]
+    fn target_attainment_level_normalization_ignores_global_gain() {
+        let plan = BandPlan::from_centers(&[40.0], &[40.0]);
+        let a = [1.0f64];
+        // 两个点电平 1 和 3：归一化前偏移 = 均值，归一化后 RMS = |20log10(3)|/2 的 RMS
+        let p = vec![vec![Cx::new(1.0, 0.0)], vec![Cx::new(3.0, 0.0)]];
+        let ta = target_attainment(&p, &[0, 1], &plan, &a);
+        let d1 = 20.0 * 3.0f64.log10();
+        assert!(
+            (ta.level_offset_db - d1 / 2.0).abs() < 1e-12,
+            "offset={}",
+            ta.level_offset_db
+        );
+        assert!(
+            (ta.error_db - d1 / 2.0).abs() < 1e-12,
+            "err={}",
+            ta.error_db
+        );
+        // 整体缩 6 dB：error 不变，offset 下移 6 dB（电平归一化生效）
+        let half = 10.0f64.powf(-6.0 / 20.0);
+        let p2: Vec<Vec<Cx>> = p
+            .iter()
+            .map(|row| row.iter().map(|v| v.scale(half)).collect())
+            .collect();
+        let ta2 = target_attainment(&p2, &[0, 1], &plan, &a);
+        assert!((ta2.error_db - ta.error_db).abs() < 1e-12);
+        assert!((ta2.level_offset_db - (ta.level_offset_db - 6.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn target_attainment_skips_zero_power_cells() {
+        let plan = BandPlan::from_centers(&[40.0], &[40.0]);
+        let a = [1.0f64];
+        let p = vec![vec![Cx::zero()], vec![Cx::new(1.0, 0.0)]];
+        let ta = target_attainment(&p, &[0, 1], &plan, &a);
+        assert_eq!(ta.valid_cells, 1);
+        assert!(ta.error_db.abs() < 1e-12);
+        assert_eq!(ta.n_points, 2);
     }
 
     #[test]

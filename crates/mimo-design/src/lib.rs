@@ -49,6 +49,7 @@ pub mod authority;
 pub mod baseline;
 pub mod constraints;
 pub mod decay;
+pub mod delay;
 pub mod emperor;
 pub mod evaluate;
 pub mod fill;
@@ -63,6 +64,7 @@ pub mod target;
 
 pub use authority::{authority_weights, AuthorityConfig, AuthorityWeights};
 pub use decay::{candidate_b_target, evaluate_decay, fit_path_firs, t20_from_ir, Grid, MatrixMode};
+pub use delay::{h_with_delays, mean_coherence, search_delays, DelayConfig, DelaySearch};
 pub use evaluate::{BandPlan, EModal, HoldoutEvaluation, SpatialStats};
 pub use fill::{
     donor_criterion, evaluate_bands, taps_requirements, FillConfig, FillDesign, FillSolver,
