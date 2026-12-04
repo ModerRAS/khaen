@@ -18,6 +18,17 @@ Design rule (both modes): 1/16-octave smoothing, target = median magnitude 40..1
 gain clipped to [10^(-18/20), 1]  (cut only, never boost), linear-phase FIR,
 tap budget >= 16384 (8192 is useless: 5.75 dB realization error).
 
+C) --inverse (with --total-ir)   magnitude-inverse compensation, the strongest stage:
+   flattens the measured total response by boosting dips up to --boost-db (default 12).
+   Measured need: 8.4 dB (7 speakers) / 11.2 dB (4 speakers); more is useless (saturates).
+   Prediction (65536 taps): 1 Hz spread 3.75 -> 0.88 dB, 1/3 octave 1.12 -> 0.16 dB;
+   cross-validated on independent measurements to +-0.11 dB.  Latency = taps/2 / fs
+   (65536 -> 0.68 s), so suitable for music/video playback with A/V offset, not live.
+   NOTE: unlike A), this boosts power at the dip frequencies -- check headroom.
+
+Both A) and C) report the spread in two conventions: 1 Hz (percentile of the raw
+response) and 1/3 octave smoothed.  Report both to avoid metric disputes.
+
 Usage:
   python3 cut_eq_design.py --total-ir meas.npz --band 20 200 --taps 32768 --out eq.json
   python3 cut_eq_design.py --ir-dir DIR --channels 0,1,2,3,4,5,7 --out align.json
@@ -40,6 +51,18 @@ def band_spread(mag, f, lo, hi):
     s = (f >= lo) & (f <= hi)
     d = 20*np.log10(np.maximum(mag[s], 1e-12)); d -= np.median(d)
     return float(np.percentile(d, 95) - np.percentile(d, 5))
+
+
+def band_spread_oct(mag, f, lo, hi, frac=3):
+    """Spread after 1/3-octave smoothing (the metric audio papers usually report)."""
+    sm = np.zeros_like(mag)
+    for i, fi in enumerate(f):
+        if fi < 5:
+            sm[i] = mag[5]; continue
+        a = np.searchsorted(f, fi*2**(-1/(2*frac)))
+        b = np.searchsorted(f, fi*2**(1/(2*frac))); b = max(b, a+1)
+        sm[i] = np.mean(mag[a:b])
+    return band_spread(sm, f, lo, hi)
 
 
 def design_cut_eq(mag, f, lo, hi, frac=16, cut_db=18.0, boosts=0.0):
@@ -79,6 +102,43 @@ def design_from_total(total_ir, band, taps):
                 taps=taps, fir=fir, note='prediction validated on hardware to 0.06 dB')
 
 
+def design_inverse_one(total_ir, band, taps, boost_db=12.0, frac=0):
+    """Magnitude-inverse compensation: flatten the measured total response.
+
+    boost_db caps the lift applied to dips.  Unlike the cut-only EQ this DOES boost,
+    so watch power headroom.  Prediction on hardware (cut-only stage) was accurate to
+    0.06 dB; the inverse stage is more sensitive (see docs, cross-validation +-0.11 dB).
+    """
+    f = np.fft.rfftfreq(N, 1/FS)
+    x = np.zeros(N); x[:min(len(total_ir), N)] = total_ir[:N]
+    H = np.fft.rfft(x, N); mag = np.abs(H)
+    s = (f >= band[0]) & (f <= band[1])
+    if frac:
+        sm = np.zeros_like(mag)
+        for i, fi in enumerate(f):
+            if fi < 5:
+                sm[i] = mag[5]; continue
+            a = np.searchsorted(f, fi*2**(-1/(2*frac)))
+            b = np.searchsorted(f, fi*2**(1/(2*frac))); b = max(b, a+1)
+            sm[i] = np.mean(mag[a:b])
+    else:
+        sm = mag
+    sel = (f >= 40) & (f <= 160)
+    tgt = np.median(sm[sel])
+    G = np.ones(len(f), dtype=complex)
+    G[s] = np.clip(tgt/np.maximum(sm[s], 1e-12), 0.0, 10**(boost_db/20))
+    fir = realize(G, taps)
+    R = np.abs(np.fft.rfft(fir, N))
+    after = band_spread(mag*R, f, *band)
+    after3 = band_spread_oct(mag*R, f, *band)
+    return dict(mode='total-ir magnitude inverse', boost_cap_db=boost_db, smoothing_oct=frac,
+                spread_before=band_spread(mag, f, *band),
+                spread_before_13oct=band_spread_oct(mag, f, *band),
+                spread_after_pred=after, spread_after_pred_13oct=after3,
+                gain_peak_db=float(20*np.log10(np.abs(G[s]).max())),
+                taps=taps, fir=fir)
+
+
 def design_align(ir_dir, channels, band, taps):
     f = np.fft.rfftfreq(N, 1/FS)
     s = (f >= band[0]) & (f <= band[1])
@@ -116,12 +176,23 @@ if __name__ == '__main__':
     ap.add_argument('--ir-dir')
     ap.add_argument('--channels', default='0,1,2,3,4,5,7')
     ap.add_argument('--taps', type=int, default=32768)
+    ap.add_argument('--inverse', action='store_true',
+                    help='magnitude-inverse compensation (boost allowed); needs --total-ir')
+    ap.add_argument('--boost-db', type=float, default=12.0,
+                    help='boost cap for --inverse (dB); measured need: 8.4 dB (7spk), 11.2 dB (4spk)')
+    ap.add_argument('--smooth-oct', type=float, default=0.0,
+                    help='smoothing before inversion, octaves (0 = per-bin, most aggressive)')
     ap.add_argument('--band', type=float, nargs=2, default=[20.0, 200.0])
     ap.add_argument('--out', default='cut_eq_out.json')
     a = ap.parse_args()
     if a.total_ir:
         ir, fs = load_ir(a.total_ir)
-        r = design_from_total(ir, tuple(a.band), a.taps)
+        if a.inverse:
+            taps = a.taps if a.taps != 32768 else 65536
+            r = design_inverse_one(ir, tuple(a.band), taps, boost_db=a.boost_db,
+                                   frac=int(round(1.0/a.smooth_oct)) if a.smooth_oct > 0 else 0)
+        else:
+            r = design_from_total(ir, tuple(a.band), a.taps)
     elif a.ir_dir:
         r = design_align(a.ir_dir, [int(x) for x in a.channels.split(',')], tuple(a.band), a.taps)
     else:
