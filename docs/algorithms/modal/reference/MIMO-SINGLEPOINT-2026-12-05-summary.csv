@@ -1,0 +1,15 @@
+config,raw_tag,note,spread_third_oct_db,spread_1hz_db
+flat,f4,基准：7 只同信号,12.089,18.070
+inv6,invq,单点逆 65536 tap,4.967,10.263
+mimo16k,ms16k,l×1 MIMO 16384 tap,6.708,11.873
+mimo16k+c1,m16c1,推荐：MIMO + 公共修正,3.926,6.652
+mimo16k+c1_rep2,m16c1_b,推荐配置重复 2,3.929,6.653
+mimo16k+c1_rep3,m16c1_c,推荐配置重复 3,3.903,6.659
+lam=3e-2,lam3e2,被否：正则过小,8.727,13.549
+lam=3e-1,lam3e1,被否：正则过大,6.739,10.964
+c1_minphase,c1min,被否：最小相位修正,4.356,9.856
+c1_4096tap,c1a4k,被否：修正缩到 4096,9.585,14.527
+c1_2048tap,c1a2k,被否：修正缩到 2048,11.516,15.389
+"V=[1,1,1.6]",vw16,被否：位置加权,6.725,12.171
+recommended@-6dB,lvl6,推荐配置降 6 dB 播放（SNR 检查）,4.882,7.695
+recommended@-12dB,lvl12,推荐配置降 12 dB 播放（SNR 检查）,4.939,8.058
