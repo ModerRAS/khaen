@@ -54,3 +54,30 @@ python3 measure_total.py --channels 0,1,2,3,4,5,7 --level-db -24 --out t1.npz
 
 - 播放：MOTU UltraLite-mk5 `hw:CARD=UltraLitemk5`，22ch / S24_3LE / 48k；
 - 采集：UMIK-1 `hw:CARD=U18dB`，**只支持 2ch / S24_3LE / 48k**。
+
+## 系数文件：2026-12-07 修正延迟估计后的两套（新增）
+
+> 与 2026-12-05 的三套并列。**这两套用的是修正后的管线**（`N = fs/df = 524288` 估到达时间），
+> 2026-12-05 三套是旧管线（`N = 2*(len(f)-1)`，时间轴压缩约 24 倍）。两者不可混用。
+
+| 文件 | 内容 | 实测（2026-12-07 同会话） |
+| --- | --- | --- |
+| `fir_v05_noc1_20261207.npz` | d0=5 ms，仅 7 路 MIMO，无 c1 | **B=3.75 dB**，峰延迟 20.3 ms |
+| `fir_y05_c1min_20261207.npz` | 同上 + c1（实测残余、最小相位、带外 0 dB） | **B=2.30 dB**，峰延迟 21.6 ms |
+
+口径：B = 1/3-oct 七带（50…200 Hz）p95−p5；无滤波基准同会话 10.19 dB。
+
+npz 内除 `ir` 外还存了完整复现信息：`c1`、`residual_f`/`residual_db`（构造 c1 用的实测残余）、
+`d0_ms`、`taps`、`delay_mode`、`plant_sha256`、`sweep_sha256`、`lam`、`gain_max_db`、以及 `cost_*` 代价轴。
+
+### 复核
+
+```bash
+python verify_filters_v2.py     # sha + 元数据 + 由 ir 重算代价轴，全部通过退出码 0
+```
+
+**已验证的溯源**：用参考 npz 重新卷积生成的播放 WAV，与当天实际播放的 WAV 逐样本最大差 **1 LSB**
+（满刻度 1.19e-07），0.114% 的样本差 1 LSB，**没有任何样本差 ≥2 LSB**——即数值上是同一段音频。
+
+**复现完整管线还需要** `H_seq.npz`（plant）与 `sweep_hi.npy`（激励），两者不入库，sha256 见
+`../DATA-TAGS.md` 与各 npz 的 `plant_sha256` / `sweep_sha256` 字段。
