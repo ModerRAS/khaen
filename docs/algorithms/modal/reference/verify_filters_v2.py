@@ -16,7 +16,8 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FS = 48000.0
-FILES = ['fir_v05_noc1_20261207.npz', 'fir_y05_c1min_20261207.npz']
+FILES = ['fir_v05_noc1_20261207.npz', 'fir_y05_c1min_20261207.npz',
+         'fir_f8_c1min_20261208.npz', 'fir_f4_c1min_20261208.npz']
 
 
 def sha256(p):
