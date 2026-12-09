@@ -123,34 +123,34 @@ pub enum FoldSumming {
 /// 预测结果里的非致命观察：不影响数字本身，但使用者必须知道。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PredictionNote {
-    /// 内容段 folds 为空：**没有任何内容声道能到达任何 lane**，这个方案播放时全是静音，
-    /// 实测只会读到本底。预测仍会算（给出滤波链本身的响应），但调用方必须先知道这一点——
-    /// 它和「有交叉路由、电平按假设加权」是两件事，不能合并成一个笼统的提示。
+    /// 内容段 folds 为空：**没有任何内容声道能到达任何 lane**。
     ///
-    /// 出厂初始态就是空表，所以这**不是错误**；daemon 会在校准作业启动前拦。
-    NoContentRouting,
+    /// **不是错误**——出厂初始态就是空表；daemon 会在校准作业启动前拦。
+    /// 预测仍会返回（按声明的 [`ExcitationAssumption`] 算），但那描述的是**激励假设**，
+    /// 不是这条路由能产生的信号：这条方案播放起来是静音，实测只会读到本底。
+    NoContentExcitation,
     /// 路由不是一一对应（有 lane 没落到任何 DAC，或多个 lane 落到同一个 DAC）：
-    /// 逐 lane 的电平不受影响，但"预测的 lane"和"实测的输出通道"不再一一对应。
-    RoutingNotOneToOne,
+    /// 逐 lane 的电平不受影响，但「预测的 lane」和「实测的输出通道」不再一一对应。
+    ManyToOneDac,
 }
 
 impl PredictionNote {
     /// 稳定提示码。
     pub fn code(self) -> &'static str {
         match self {
-            Self::NoContentRouting => "W_PLAN_LEVELS_NO_CONTENT_ROUTING",
-            Self::RoutingNotOneToOne => "W_PLAN_LEVELS_ROUTING_NOT_ONE_TO_ONE",
+            Self::NoContentExcitation => "no_content_excitation",
+            Self::ManyToOneDac => "many_to_one_dac",
         }
     }
 
     /// 人读说明。
     pub fn message(self) -> &'static str {
         match self {
-            Self::NoContentRouting => {
-                "plan content has no folds: no content channel reaches any lane, so playback would be silent; the levels below describe the filter chain only"
+            Self::NoContentExcitation => {
+                "no content channel reaches any lane (empty folds): playback would be silent, so these levels describe the declared excitation assumption rather than a measurable signal"
             }
-            Self::RoutingNotOneToOne => {
-                "plan routing is not one-to-one; per-lane levels are unaffected but lanes and output channels do not correspond"
+            Self::ManyToOneDac => {
+                "routing is not one-to-one: per-lane levels are unaffected but predicted lanes and measured output channels do not correspond"
             }
         }
     }
@@ -469,11 +469,11 @@ fn lane_excitation(
         .map(|content| content.folds.as_slice())
         .unwrap_or(&[]);
     if folds.is_empty() {
-        notes.push(PredictionNote::NoContentRouting);
+        notes.push(PredictionNote::NoContentExcitation);
     }
     if let Some(routing) = plan.routing.as_ref() {
         if !routing_is_one_to_one(routing, lanes) {
-            notes.push(PredictionNote::RoutingNotOneToOne);
+            notes.push(PredictionNote::ManyToOneDac);
         }
     }
     let base_db = excitation.channel_dbfs;

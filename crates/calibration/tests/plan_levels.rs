@@ -311,9 +311,7 @@ fn content_and_routing_do_not_block_but_matrix_does() {
     let PredictedLevels::Levels(predicted) = outcome else {
         panic!("non-identity routing must still predict");
     };
-    assert!(predicted
-        .notes
-        .contains(&PredictionNote::RoutingNotOneToOne));
+    assert!(predicted.notes.contains(&PredictionNote::ManyToOneDac));
     assert!((predicted.levels.points[0].bands[0].level_db.unwrap() - 3.0).abs() <= 1e-5);
 
     // 3) 矩阵非恒等仍然算不出来：那是 lane 之间的混音，激励假设吸收不了。
@@ -536,7 +534,7 @@ fn empty_folds_still_predicts_and_notes_it() {
     let PredictedLevels::Levels(predicted) = outcome else {
         panic!("empty folds must still predict");
     };
-    assert_eq!(predicted.notes, vec![PredictionNote::NoContentRouting]);
+    assert_eq!(predicted.notes, vec![PredictionNote::NoContentExcitation]);
     for point in &predicted.levels.points {
         assert!(point.bands[0].level_db.expect("excited").abs() <= 1e-9);
     }
@@ -660,7 +658,7 @@ fn routing_not_one_to_one_only_produces_a_note() {
     else {
         panic!("many-to-one routing must still predict");
     };
-    assert_eq!(predicted.notes, vec![PredictionNote::RoutingNotOneToOne]);
+    assert_eq!(predicted.notes, vec![PredictionNote::ManyToOneDac]);
     for point in &predicted.levels.points {
         assert!(point.bands[0].level_db.expect("excited").abs() <= 1e-9);
     }
