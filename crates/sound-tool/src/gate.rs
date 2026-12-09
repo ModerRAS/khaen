@@ -15,8 +15,11 @@ pub const WINDOWS: [(u32, u32, u32, u32); 2] = [(9, 0, 11, 0), (15, 0, 17, 0)];
 /// 连续发声上限（秒）。用户 2026-11-26 明确要求：任何可听试验连续发声不超过 10 秒。
 pub const MAX_CONTINUOUS_S: f64 = 10.0;
 
-/// 单日累计发声配额（秒）。防止再出现 2026-12-05 那种周六连做 6 小时、断断续续 108 次的场面。
-pub const DAILY_BUDGET_S: f64 = 180.0;
+/// 单日累计发声配额（秒）。用户 2026-12-09 定：10 分钟。
+///
+/// 原先设 180 秒是为了防 2026-12-05 那种周六连做 6 小时、断断续续 108 次；
+/// 但 3 分钟做不了几组测量。改为 600 秒后仍然只有原来那种跑法的 1/36。
+pub const DAILY_BUDGET_S: f64 = 600.0;
 
 /// 本地时区偏移（秒）。
 pub const TZ_OFFSET_S: i64 = 8 * 3600;
@@ -301,8 +304,8 @@ mod tests {
     #[test]
     fn daily_budget_is_enforced() {
         let t = ep(2026, 12, 9, 9, 30, 0);
-        // 配额 180 s：176+3=179 允许，178+3=181 拒绝
-        assert!(check(t, 3.0, 176.0).is_ok());
-        assert!(matches!(check(t, 3.0, 178.0), Err(Deny::OverBudget { .. })));
+        // 配额 600 s：594+3=597 允许，598+3=601 拒绝
+        assert!(check(t, 3.0, 594.0).is_ok());
+        assert!(matches!(check(t, 3.0, 598.0), Err(Deny::OverBudget { .. })));
     }
 }
