@@ -164,6 +164,29 @@ fn main() {
     let admission = khaen_host::admission::admit(&plan, &Default::default());
     let budget = &admission.budget;
 
+    let crossover_lanes: Vec<_> = plan
+        .crossover
+        .as_ref()
+        .map(|section| {
+            section
+                .filters
+                .iter()
+                .map(|filter| json!({"lane": filter.lane, "taps": filter.coeffs.len()}))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let protection_delays: Vec<_> = plan
+        .protection
+        .as_ref()
+        .map(|section| {
+            section
+                .entries
+                .iter()
+                .map(|entry| json!({"lane": entry.lane, "delay": entry.delay, "polarity": entry.polarity, "peq": entry.peq.len()}))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
     if args.json {
         let doc = json!({
             "ok": canonical_ok && admission.accepted,
@@ -174,6 +197,8 @@ fn main() {
             "sample_rate": plan.sample_rate,
             "stages": plan.stage_count(),
             "canonical_ok": canonical_ok,
+            "crossover_lanes": crossover_lanes,
+            "protection_delays": protection_delays,
             "admission": {
                 "accepted": admission.accepted,
                 "lanes": budget.lanes,
