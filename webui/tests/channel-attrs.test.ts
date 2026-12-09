@@ -132,3 +132,21 @@ test('非对象回执抛 invalid_response', () => {
     return error instanceof ApiError && error.code === 'invalid_response'
   })
 })
+
+test('真实形状：attr 永远是对象，判「未配置分频」看字段为 null 而不是 attr === null', () => {
+  const parsed = parseChannelAttrs({ channels: [NO_DESIGN] })
+  const row = parsed.rows[0]
+  assert.notEqual(row.attr, null)
+  assert.equal(typeof row.attr, 'object')
+  // 判据：分频相关字段为 null + 有对应原因
+  assert.equal(row.attr?.mode, null)
+  assert.equal(row.attr?.hpf_hz, null)
+  assert.ok(row.attr?.hpf_hz === null && 'hpf_hz' in row.missingReasons)
+})
+
+test('只有旧 daemon 完全没有 attr 键时 attr 才为 null（防御分支，真机不出现）', () => {
+  const parsed = parseChannelAttrs({ channels: [{ id: 'c', index: 0 }] })
+  const row = parsed.rows[0]
+  assert.equal(row.attr, null)
+  assert.equal(row.attrWired, false)
+})
