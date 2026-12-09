@@ -103,10 +103,10 @@ pub use closed_loop_run::{
     MANIFEST_SCHEMA as CLOSED_LOOP_RUN_MANIFEST_SCHEMA, TOOL_NAME as CLOSED_LOOP_RUN_TOOL_NAME,
 };
 pub use crossover::{
-    assign_bands, single_channel_mask, summarize, validate as validate_crossover,
-    validate_passbands, validate_pairs, BandAssignment, BandCoverage, BandOwner,
-    ChannelPassband, CrossoverError, CrossoverPair, CrossoverWarning, FilterFamily, FilterSpec,
-    Polarity, INPUT as CROSSOVER_INPUT, PAIR as CROSSOVER_PAIR, PASSBAND as CROSSOVER_PASSBAND,
+    assign_bands, single_channel_mask, summarize, validate as validate_crossover, validate_pairs,
+    validate_passbands, BandAssignment, BandCoverage, BandOwner, ChannelPassband, CrossoverError,
+    CrossoverPair, CrossoverWarning, FilterFamily, FilterSpec, Polarity, INPUT as CROSSOVER_INPUT,
+    PAIR as CROSSOVER_PAIR, PASSBAND as CROSSOVER_PASSBAND,
 };
 pub use deconvolve::deconvolve;
 pub use fir_plan::{
