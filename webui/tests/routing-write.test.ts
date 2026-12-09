@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { ApiError } from '../src/api/client.ts'
 import type { ApiClient } from '../src/api/client.ts'
 import { applyRoutingPreset, putRouting, ROUTING_PATH, ROUTING_PRESET_PATH } from '../src/api/routingMatrix.ts'
 
@@ -39,4 +40,28 @@ test('applyRoutingPreset: POST :preset，body 只有 name/expected_version/reque
   assert.equal(calls[0].path, ROUTING_PRESET_PATH)
   assert.deepEqual(calls[0].body, { request_id: 'req-2', expected_version: 5, name: 'center_downmix' })
   assert.equal(result.changed, 6)
+})
+
+test('preset 成功时返回应用后的全量 cells（不是 diff）', async () => {
+  const cells = [
+    { connected: true, gain_db: -3.0, in_channel: 'c0', out_channel: 'motu:0' },
+    { connected: true, gain_db: 0, in_channel: 'c1', out_channel: 'motu:1' }
+  ]
+  const { client } = recordingClient({ version: 5, apply_at: 'block_boundary', changed: 3, graph_id: 'b1c2', cells })
+  const result = await applyRoutingPreset(client, { name: 'lfe_assign', expected_version: 4, request_id: 'req-3' })
+  assert.equal(result.cells.length, 2)
+  assert.equal(result.cells[1].out_channel, 'motu:1')
+  assert.equal(result.version, 5)
+})
+
+test('409 版本冲突：抛出 ApiError，绝不把“无 cells”当成功', async () => {
+  const client = {
+    async request() {
+      throw new ApiError({ status: 409, code: 'version_conflict', message: 'expected_version 4 != current 6' })
+    }
+  } as unknown as ApiClient
+  await assert.rejects(
+    () => applyRoutingPreset(client, { name: 'fanout', expected_version: 4, request_id: 'req-4' }),
+    (error: unknown) => error instanceof ApiError && error.status === 409 && error.code === 'version_conflict'
+  )
 })
