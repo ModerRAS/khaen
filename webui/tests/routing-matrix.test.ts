@@ -3,65 +3,70 @@ import assert from 'node:assert/strict'
 import { ApiError } from '../src/api/client.ts'
 import { parseRouting } from '../src/api/routingMatrix.ts'
 
-const EMPTY = {
-  graph_id: null,
-  graph_id_status: 'unknown',
+/** 真实响应（daemon 03ba083 测试导出，不是 mock）。 */
+const REAL = {
+  ok: true,
+  schema: 'khaen-routing/v1',
+  source: 'rt-host-channels-status',
+  graph_id: 'graph-demo',
   version: 0,
   config_version: 0,
-  inputs: [],
+  rows: [{ id: 'L', label: 'L' }, { id: 'R', label: 'R' }],
+  columns: [{ id: 0, label: 'DAC 0' }, { id: 1, label: 'DAC 1' }],
+  inputs: [{ id: 'c0', label: 'L', source: 'aes67-1:0' }],
   outputs: ['motu:0', 'motu:1'],
-  cells: [],
-  latency: null,
-  reasons: { routing: '尚未配置任何路由' }
+  cells: [
+    { connected: true, gain_db: -6.0, in_channel: 'c0', out_channel: 'motu:0' },
+    { connected: false, gain_db: -3.0, in_channel: 'c0', out_channel: 'motu:1' }
+  ],
+  crosspoints: [],
+  pending_draft: null,
+  latency: {
+    total_samples: 511,
+    total_ms: 10.6,
+    admission_samples: 1022,
+    budget_samples: 8192,
+    parts: { crossover_samples: 511, matrix_samples: 0, protection_samples: 511 },
+    delay_parts: { user_ms: 0.0, align_samples: 511, total_samples: 511 }
+  },
+  reasons: { crosspoints: 'legacy field' }
 }
 
-test('空表：cells=[] 合法空态，不抛错，empty=true', () => {
-  const parsed = parseRouting(EMPTY)
+test('真实响应：物理延迟与预算延迟是两个数（511 / 1022）', () => {
+  const parsed = parseRouting(REAL)
+  assert.equal(parsed.latency?.total_samples, 511)
+  assert.equal(parsed.latency?.admission_samples, 1022)
+  assert.equal(parsed.latency?.total_ms, 10.6)
+  assert.equal(parsed.latency?.parts.crossover_samples, 511)
+  assert.equal(parsed.latency?.delay_parts?.align_samples, 511)
+})
+
+test('真实响应：connected:false 保留最后一次增益（−3.0，不是 null）', () => {
+  const parsed = parseRouting(REAL)
+  const off = parsed.cells.find((cell) => cell.out_channel === 'motu:1')
+  assert.ok(off)
+  assert.equal(off.connected, false)
+  assert.equal(off.gain_db, -3.0)
+})
+
+test('真实响应：inputs.source 与 label 都可用，cells 非空', () => {
+  const parsed = parseRouting(REAL)
+  assert.deepEqual(parsed.inputs, [{ id: 'c0', source: 'aes67-1:0', label: 'L' }])
+  assert.equal(parsed.empty, false)
+  assert.deepEqual(parsed.outputs, ['motu:0', 'motu:1'])
+})
+
+test('空表：cells:[] 是合法空态，latency 仍可存在', () => {
+  const parsed = parseRouting({ ...REAL, cells: [], reasons: { routing: '尚未配置任何路由' } })
   assert.equal(parsed.empty, true)
-  assert.deepEqual(parsed.cells, [])
   assert.equal(parsed.reasons.routing, '尚未配置任何路由')
+  assert.equal(parsed.latency?.total_samples, 511)
+})
+
+test('latency 为 null（拿不到 plan_rate）时不编数，状态 unknown', () => {
+  const parsed = parseRouting({ ...REAL, latency: null, graph_id_status: undefined })
   assert.equal(parsed.latency, null)
   assert.equal(parsed.graph_id_status, 'unknown')
-})
-
-test('断开的路由保留最后一次增益（不是 null）', () => {
-  const parsed = parseRouting({
-    ...EMPTY,
-    cells: [{ in_channel: 'c0', out_channel: 'motu:0', gain_db: -6.5, connected: false }]
-  })
-  assert.equal(parsed.cells.length, 1)
-  assert.equal(parsed.cells[0].gain_db, -6.5)
-  assert.equal(parsed.cells[0].connected, false)
-  assert.equal(parsed.empty, false)
-})
-
-test('inputs 对象数组 / outputs 字符串数组', () => {
-  const parsed = parseRouting({
-    ...EMPTY,
-    inputs: [{ id: 'c0', source: 'motu:0', label: 'L 左前置' }],
-    outputs: ['motu:0']
-  })
-  assert.deepEqual(parsed.inputs, [{ id: 'c0', source: 'motu:0', label: 'L 左前置' }])
-  assert.deepEqual(parsed.outputs, ['motu:0'])
-})
-
-test('latency 存在时解析 parts 与两个口径值', () => {
-  const parsed = parseRouting({
-    ...EMPTY,
-    graph_id: 'b1c2',
-    graph_id_status: 'active',
-    latency: {
-      total_samples: 2431,
-      total_ms: 50.6,
-      admission_samples: 2942,
-      budget_samples: 8192,
-      parts: { crossover_samples: 511, matrix_samples: 0, protection_samples: 1920, align_samples: 511, user_samples: 1920 }
-    }
-  })
-  assert.equal(parsed.latency?.total_samples, 2431)
-  assert.equal(parsed.latency?.admission_samples, 2942)
-  assert.equal(parsed.latency?.parts.align_samples, 511)
-  assert.equal(parsed.graph_id_status, 'active')
 })
 
 test('非对象回执抛 invalid_response', () => {

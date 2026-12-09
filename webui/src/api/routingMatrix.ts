@@ -28,12 +28,18 @@ export interface RoutingCell {
 
 export type GraphIdStatus = 'active' | 'stale' | 'unknown'
 
+/** latency.parts：三段（真实响应只有这三项）。 */
 export interface LatencyParts {
   crossover_samples: number | null
   matrix_samples: number | null
   protection_samples: number | null
+}
+
+/** latency.delay_parts：per-lane 拆分（与 parts 不同层，真实响应如此）。 */
+export interface LatencyDelayParts {
+  user_ms: number | null
   align_samples: number | null
-  user_samples: number | null
+  total_samples: number | null
 }
 
 export interface LatencyInfo {
@@ -42,6 +48,7 @@ export interface LatencyInfo {
   budget_samples: number
   total_ms: number
   parts: LatencyParts
+  delay_parts: LatencyDelayParts | null
 }
 
 export interface RoutingMatrix {
@@ -105,6 +112,7 @@ function parseLatency(raw: unknown): LatencyInfo | null {
   const totalMs = num(raw.total_ms)
   if (total === null || totalMs === null) return null
   const parts = isRecord(raw.parts) ? raw.parts : {}
+  const delayParts = isRecord(raw.delay_parts) ? raw.delay_parts : null
   return {
     total_samples: total,
     admission_samples: num(raw.admission_samples) ?? total,
@@ -113,10 +121,15 @@ function parseLatency(raw: unknown): LatencyInfo | null {
     parts: {
       crossover_samples: num(parts.crossover_samples),
       matrix_samples: num(parts.matrix_samples),
-      protection_samples: num(parts.protection_samples),
-      align_samples: num(parts.align_samples),
-      user_samples: num(parts.user_samples)
-    }
+      protection_samples: num(parts.protection_samples)
+    },
+    delay_parts: delayParts === null
+      ? null
+      : {
+          user_ms: num(delayParts.user_ms),
+          align_samples: num(delayParts.align_samples),
+          total_samples: num(delayParts.total_samples)
+        }
   }
 }
 
