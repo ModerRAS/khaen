@@ -89,6 +89,7 @@ const messages: Messages = {
     dirty: '{n} changes',
     undo: 'Undo',
     reset: 'Revert',
+    waiting: 'Waiting for apply…',
     apply: 'Apply',
   },
   shell: {

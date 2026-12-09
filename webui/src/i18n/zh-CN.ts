@@ -91,6 +91,7 @@ const messages = {
     dirty: '{n} 项改动',
     undo: '撤销',
     reset: '恢复原值',
+    waiting: '等待生效…',
     apply: '应用',
   },
   shell: {
