@@ -734,7 +734,13 @@ fn iir_peq(
     let mut sections: Vec<PeqSection> = Vec::new();
     // HP 分支 = 分频段在最前（HPF -> 校准 PEQ）；目前没有校准 PEQ，HPF 段在队首。
     if design.hpf_hz > 0.0 {
-        for stage in iir_stages(design.hpf_type) {
+        let stages = iir_stages(design.hpf_type).ok_or_else(|| {
+            CompileError::range(
+                format!("channels[{}].hpf_type", channel.id),
+                iir_type_message(design.hpf_type),
+            )
+        })?;
+        for stage in stages {
             let section = stage
                 .build(design.hpf_hz, sample_rate, true)
                 .map_err(|message| {
@@ -761,7 +767,13 @@ fn iir_peq(
     }
     // LP 分支 = 分频段放最后（校准 PEQ -> LPF）。
     if design.lpf_hz > 0.0 {
-        for stage in iir_stages(design.lpf_type) {
+        let stages = iir_stages(design.lpf_type).ok_or_else(|| {
+            CompileError::range(
+                format!("channels[{}].lpf_type", channel.id),
+                iir_type_message(design.lpf_type),
+            )
+        })?;
+        for stage in stages {
             let section = stage
                 .build(design.lpf_hz, sample_rate, false)
                 .map_err(|message| {
@@ -772,6 +784,17 @@ fn iir_peq(
         }
     }
     Ok(sections)
+}
+
+/// IIR 模式不支持该类型时的 422 message（SPEC v22）。
+fn iir_type_message(filter_type: FilterType) -> String {
+    if filter_type == FilterType::Lr8 {
+        return "IIR 模式不支持 LR8，请改用 LR4 或切到线性相位".to_string();
+    }
+    format!(
+        "IIR 模式不支持 {}，只能选 LR2/LR4/BW2/BW4；更高阶请切到线性相位（mode=fir）",
+        filter_type.as_str()
+    )
 }
 
 /// 低音炮角色判定（LFE / Sub / 以 SW 开头的自定义角色）。
@@ -811,7 +834,12 @@ impl IirStage {
 ///
 /// 这样 LR4 = 两个 Q=0.7071 的 biquad（每支在 fc 都是 −3 dB，和起来 −6 dB，与 LR 定义一致），
 /// LR2 = 两个 1 阶节（不是 Q=0.7071 的二阶），LR6 = (1 阶 + Q=0.5774) 两遍。
-fn iir_stages(filter_type: FilterType) -> Vec<IirStage> {
+/// 只有 [`CrossoverMode::IIR_TYPES`] 里的族/阶会走到这里（其余在 [`lane_plan`] 就被拒绝），
+/// 所以 LR8 这类分支**故意不存在**：不给一个永远不会被执行、却看起来“支持 LR8”的实现。
+fn iir_stages(filter_type: FilterType) -> Option<Vec<IirStage>> {
+    if !CrossoverMode::Iir.allowed_types().contains(&filter_type) {
+        return None;
+    }
     let order = filter_type.order();
     let (butterworth_order, passes) = if filter_type.is_lr() {
         (order / 2, 2)
@@ -820,7 +848,7 @@ fn iir_stages(filter_type: FilterType) -> Vec<IirStage> {
     };
     let mut stages = Vec::new();
     if butterworth_order == 0 {
-        return stages;
+        return Some(stages);
     }
     for _ in 0..passes {
         if butterworth_order % 2 == 1 {
@@ -832,7 +860,7 @@ fn iir_stages(filter_type: FilterType) -> Vec<IirStage> {
             stages.push(IirStage::Biquad(1.0 / (2.0 * theta.cos())));
         }
     }
-    stages
+    Some(stages)
 }
 
 /// 双线性变换的一阶高通/低通（用 biquad 表示：b2 = a2 = 0）。
@@ -1327,10 +1355,10 @@ mod tests {
         // LR2 = 两个 1 阶节（不是 Q=0.7071 的二阶！）。
         assert_eq!(
             iir_stages(FilterType::Lr2),
-            vec![IirStage::FirstOrder, IirStage::FirstOrder]
+            Some(vec![IirStage::FirstOrder, IirStage::FirstOrder])
         );
         // LR4 = 两个 Q=0.7071 的 biquad（每支 fc 处 -3 dB，和起来 -6 dB）。
-        let lr4 = iir_stages(FilterType::Lr4);
+        let lr4 = iir_stages(FilterType::Lr4).expect("LR4 is allowed in IIR");
         assert_eq!(lr4.len(), 2);
         for stage in &lr4 {
             match stage {
@@ -1341,22 +1369,30 @@ mod tests {
             }
         }
         // BW4 = Q 0.5412 / 1.3066。
-        let bw4 = iir_stages(FilterType::Bw4);
+        let bw4 = iir_stages(FilterType::Bw4).expect("BW4 is allowed in IIR");
         assert_eq!(bw4.len(), 2);
         assert!(matches!(bw4[0], IirStage::Biquad(q) if (q - 0.541_196).abs() < 1e-5));
         assert!(matches!(bw4[1], IirStage::Biquad(q) if (q - 1.306_563).abs() < 1e-5));
-        // LR6 = (1 阶 + Q=0.5774) 两遍。
-        assert_eq!(
-            iir_stages(FilterType::Lr6),
-            vec![
-                IirStage::FirstOrder,
-                IirStage::Biquad(1.0 / (2.0 * (std::f64::consts::PI / 6.0).cos())),
-                IirStage::FirstOrder,
-                IirStage::Biquad(1.0 / (2.0 * (std::f64::consts::PI / 6.0).cos())),
-            ]
-        );
-        // 一阶 BW1 就是一个 1 阶节。
-        assert_eq!(iir_stages(FilterType::Bw1), vec![IirStage::FirstOrder]);
+        // SPEC v22：IIR 只允许 LR2/LR4/BW2/BW4，其它一律拒绝（没有“看起来支持”的分支）。
+        for rejected in [
+            FilterType::Lr6,
+            FilterType::Lr8,
+            FilterType::Bw1,
+            FilterType::Bw3,
+            FilterType::Bw5,
+            FilterType::Bw6,
+            FilterType::Bw7,
+            FilterType::Bw8,
+        ] {
+            assert!(
+                iir_stages(rejected).is_none(),
+                "{rejected:?} must not be buildable in IIR mode"
+            );
+        }
+        // 允许的四个恰好是 IIR_TYPES。
+        for allowed in FilterType::IIR_TYPES {
+            assert!(iir_stages(allowed).is_some(), "{allowed:?} must build");
+        }
     }
 
     /// 一阶节在 fc 处是 -3.01 dB（用幅度响应验证，锁住 b0/b1/a1 的推导）。

@@ -106,6 +106,19 @@ fn compose(state: &DaemonState) -> Value {
         .iter()
         .map(|kind| json!(kind.as_str()))
         .collect();
+    // 校验用的同一份常量（CrossoverMode::allowed_types），不要两处各写一份。
+    let mut types_by_mode = Map::new();
+    for mode in CrossoverMode::ALL {
+        types_by_mode.insert(
+            mode.as_str().to_string(),
+            Value::Array(
+                mode.allowed_types()
+                    .iter()
+                    .map(|kind| json!(kind.as_str()))
+                    .collect(),
+            ),
+        );
+    }
     let taps_options: Vec<Value> = CROSSOVER_TAPS_OPTIONS
         .iter()
         .map(|taps| json!(taps))
@@ -134,6 +147,7 @@ fn compose(state: &DaemonState) -> Value {
         // 分频域：族/阶来自 designer，taps 来自运行期卷积核上限。
         "crossover_modes": modes,
         "crossover_types": types,
+        "crossover_types_by_mode": Value::Object(types_by_mode),
         "crossover_taps_min": MIN_CROSSOVER_TAPS,
         "crossover_taps_max": MAX_CROSSOVER_TAPS,
         "crossover_taps_default": DEFAULT_CROSSOVER_TAPS,

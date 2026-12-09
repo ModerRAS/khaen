@@ -145,6 +145,15 @@ pub enum FilterType {
 }
 
 impl FilterType {
+    /// IIR 模式允许的类型：biquad 级联能表达的族/阶（LR2/LR4/BW2/BW4）。
+    ///
+    /// LR6/LR8 与奇数阶 BW 需要一阶节或更多级联，当前 IIR 引擎只按 biquad 级联实现，
+    /// 所以**在 IIR 下拒绝**（SPEC v22）；要更高阶请切 mode=fir（designer 的幅频原型）。
+    pub const IIR_TYPES: [Self; 4] = [Self::Lr2, Self::Lr4, Self::Bw2, Self::Bw4];
+
+    /// FIR 模式允许的类型：designer 的完整幅频原型域（LR2/LR4/LR6/LR8 + BW1..BW8）。
+    pub const FIR_TYPES: [Self; 12] = Self::ALL;
+
     /// 全部合法类型（顺序与 designer 的 ALL 一致）。
     pub const ALL: [Self; 12] = [
         Self::Lr2,
@@ -250,6 +259,14 @@ pub enum CrossoverMode {
 impl CrossoverMode {
     /// 全部合法模式（顺序固定：IIR 默认、FIR 可选；线性相位由 FIR 表达，不是独立 mode）。
     pub const ALL: [Self; 2] = [Self::Iir, Self::Fir];
+
+    /// 该模式允许的分频类型（校验与 /api/limits 的 crossover_types_by_mode 同源）。
+    pub fn allowed_types(self) -> &'static [FilterType] {
+        match self {
+            Self::Iir => &FilterType::IIR_TYPES,
+            Self::Fir => &FilterType::FIR_TYPES,
+        }
+    }
 
     /// 稳定字符串。
     pub fn as_str(self) -> &'static str {
