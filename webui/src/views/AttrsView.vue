@@ -1,29 +1,185 @@
 <script setup lang="ts">
 /**
- * 通道属性页（P1 骨架）——页面已接入路由与侧栏，数据待后端接口就位。
- * 数据归属与联动见 HANDOFF/20261201-khaen-webui-redesign/FRONTEND-SPEC.md。
+ * 通道属性页（/attrs）——回显 /api/channels 的 channels[].attr（API-SPEC v37 §3.9）。
+ *
+ * 只读纪律：
+ * - 前端不推导属性，只显示后端算出来的值；缺失就是「未上报」，不回落默认值；
+ * - **极性三列都要显示**：user / crossover / effective。
+ *   LR2 自动反相(−1) 叠加用户手动反相(−1) = effective +1（同相），只显示结果会被以为「我的反相没生效」；
+ * - `latency_ms` 为 null = 没有固定延迟要补偿（IIR），显示「无固定延迟」，不写成 0 ms；
+ * - 区分两种缺失：没有 channels 数组 = 旧 daemon（未接入）；attr: null + 原因 = 已接入但该通道没算。
  */
+import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { Refresh } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import PanelCard from '@/components/PanelCard.vue'
+import { ApiError } from '@/api/client'
+import { fetchChannelAttrs, type ChannelAttrRow, type ChannelAttrsSnapshot } from '@/api/channelAttrs'
 
 const { t } = useI18n({ useScope: 'global' })
+
+const snapshot = ref<ChannelAttrsSnapshot | null>(null)
+const loading = ref(false)
+const error = ref<string | null>(null)
+
+const rows = computed<ChannelAttrRow[]>(() => snapshot.value?.rows ?? [])
+const isEmpty = computed(() => snapshot.value !== null && !snapshot.value.channelsMissing && rows.value.length === 0)
+const notWired = computed(() => snapshot.value?.channelsMissing === true)
+
+function polarityText(value: 1 | -1 | null): string {
+  if (value === null) {
+    return t('attrsPage.missing')
+  }
+  return value === -1 ? t('attrsPage.polarity.inverted') : t('attrsPage.polarity.normal')
+}
+
+function numText(value: number | null, digits = 1): string {
+  return value === null ? '—' : value.toFixed(digits)
+}
+
+function filterText(type: string | null, hz: number | null): string {
+  if (type === null && hz === null) {
+    return '—'
+  }
+  if (hz === null) {
+    return type ?? '—'
+  }
+  return type === null ? String(hz) : t('attrsPage.filterCell', { type, hz })
+}
+
+function latencyText(value: number | null): string {
+  return value === null ? t('attrsPage.noFixedLatency') : numText(value) + ' ms'
+}
+
+function channelLabel(row: ChannelAttrRow): string {
+  return row.name ?? row.id
+}
+
+function channelMeta(row: ChannelAttrRow): string {
+  const parts: string[] = []
+  if (row.role !== null) {
+    parts.push(row.role)
+  }
+  if (row.sink_id !== null) {
+    parts.push(row.sink_id)
+  }
+  return parts.join(' · ')
+}
+
+async function load(): Promise<void> {
+  loading.value = true
+  error.value = null
+  try {
+    snapshot.value = await fetchChannelAttrs()
+  } catch (cause) {
+    snapshot.value = null
+    error.value = cause instanceof ApiError ? cause.code : String(cause)
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(load)
 </script>
 
 <template>
   <div class="page">
-    <PageHeader title-key="nav.attrs" subtitle-key="pages.pendingDesc" />
-    <PanelCard :title-key="'nav.attrs'" truth="notWired" :desc-key="'pages.pendingDesc'">
-      <p class="pending">{{ t('pages.pendingDesc') }}</p>
+    <PageHeader title-key="nav.attrs" subtitle-key="attrsPage.subtitle">
+      <template #actions>
+        <span v-if="snapshot && snapshot.configVersion !== null" class="meta">
+          {{ t('attrsPage.version', { version: snapshot.configVersion }) }}
+        </span>
+        <span v-if="snapshot && snapshot.calibratedAt" class="meta">
+          {{ t('attrsPage.calibratedAt', { time: snapshot.calibratedAt }) }}
+        </span>
+        <el-button size="small" :loading="loading" @click="load">
+          <el-icon v-if="!loading"><Refresh /></el-icon>
+          <span>{{ t('attrsPage.refresh') }}</span>
+        </el-button>
+      </template>
+    </PageHeader>
+
+    <PanelCard :title-key="'nav.attrs'" truth="actual">
+      <p v-if="loading && snapshot === null" class="muted">{{ t('attrsPage.loading') }}</p>
+      <p v-else-if="error !== null" class="error">{{ t('attrsPage.failed', { reason: error }) }}</p>
+
+      <div v-else-if="notWired" class="empty">
+        <p class="empty__title">{{ t('attrsPage.notWiredTitle') }}</p>
+        <p class="empty__hint">{{ t('attrsPage.notWiredHint') }}</p>
+      </div>
+
+      <div v-else-if="isEmpty" class="empty">
+        <p class="empty__title">{{ t('attrsPage.emptyTitle') }}</p>
+        <p class="empty__hint">{{ t('attrsPage.emptyHint') }}</p>
+      </div>
+
+      <div v-else class="scroll">
+        <table class="attr-table">
+          <thead>
+            <tr>
+              <th scope="col">{{ t('attrsPage.table.channel') }}</th>
+              <th scope="col">{{ t('attrsPage.table.polarityUser') }}</th>
+              <th scope="col">{{ t('attrsPage.table.polarityCrossover') }}</th>
+              <th scope="col">{{ t('attrsPage.table.polarityEffective') }}</th>
+              <th scope="col">{{ t('attrsPage.table.delay') }}</th>
+              <th scope="col">{{ t('attrsPage.table.level') }}</th>
+              <th scope="col">{{ t('attrsPage.table.hpf') }}</th>
+              <th scope="col">{{ t('attrsPage.table.lpf') }}</th>
+              <th scope="col">{{ t('attrsPage.table.latency') }}</th>
+              <th scope="col">{{ t('attrsPage.table.source') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in rows" :key="row.id">
+              <th scope="row">
+                <span class="chan">{{ channelLabel(row) }}</span>
+                <span v-if="channelMeta(row)" class="chan__meta">{{ channelMeta(row) }}</span>
+              </th>
+              <template v-if="row.attr">
+                <td>{{ polarityText(row.attr.polarity_user) }}</td>
+                <td>
+                  {{ polarityText(row.attr.polarity_crossover) }}
+                  <span v-if="row.attr.polarity_auto_inverted" class="tag">{{ t('attrsPage.autoInverted') }}</span>
+                </td>
+                <td :class="row.attr.polarity_effective === -1 ? 'pol--inv' : 'pol--pos'">
+                  {{ polarityText(row.attr.polarity_effective) }}
+                </td>
+                <td>{{ numText(row.attr.delay_ms, 2) }}</td>
+                <td>{{ numText(row.attr.level_db, 1) }}</td>
+                <td>{{ filterText(row.attr.hpf_type, row.attr.hpf_hz) }}</td>
+                <td>{{ filterText(row.attr.lpf_type, row.attr.lpf_hz) }}</td>
+                <td class="muted">{{ latencyText(row.attr.latency_ms) }}</td>
+                <td class="muted">{{ row.attr.source ?? '—' }}</td>
+              </template>
+              <td v-else :colspan="9" class="missing">
+                {{ row.missingReason ?? t('attrsPage.reasonTitle') }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </PanelCard>
   </div>
 </template>
 
 <style scoped>
-.pending {
-  margin: 0;
-  color: var(--khaen-text-muted, #8a96a3);
-  font-size: 13px;
-  line-height: 1.7;
-}
+.page { display: flex; flex-direction: column; gap: 12px; }
+.meta { font-size: 12px; color: var(--khaen-text-muted, #8a96a3); }
+.muted { color: var(--khaen-text-muted, #8a96a3); font-size: 12px; }
+.error { margin: 0; font-size: 12px; color: #e06c75; }
+.empty { padding: 16px; border: 1px dashed var(--khaen-border, #2a3542); border-radius: 8px; }
+.empty__title { margin: 0 0 4px; font-size: 13px; font-weight: 600; }
+.empty__hint { margin: 0; font-size: 12px; color: var(--khaen-text-muted, #8a96a3); }
+.scroll { overflow-x: auto; }
+.attr-table { border-collapse: collapse; font-size: 12px; width: 100%; }
+.attr-table th, .attr-table td { border: 1px solid var(--khaen-border, #2a3542); padding: 6px 8px; text-align: center; white-space: nowrap; }
+.attr-table thead th { background: rgba(255, 255, 255, 0.03); font-weight: 600; }
+.attr-table tbody th { text-align: left; font-weight: 500; }
+.chan { display: block; }
+.chan__meta { display: block; font-size: 11px; color: var(--khaen-text-muted, #8a96a3); }
+.tag { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 999px; font-size: 10px; border: 1px solid rgba(216, 160, 58, 0.5); color: #d8a03a; }
+.pol--inv { color: #d8a03a; font-weight: 600; }
+.pol--pos { color: #5ec27a; font-weight: 600; }
+.missing { text-align: left; color: var(--khaen-text-muted, #8a96a3); }
 </style>
