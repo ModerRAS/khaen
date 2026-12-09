@@ -11,7 +11,10 @@
 //! # 诚实边界
 //!
 //! - 只覆盖保护段（PEQ + 每 lane 增益）与 crossover 的每 lane FIR；内容布局 / 矩阵 /
-//!   路由必须是恒等段，否则返回 E_PLAN_LEVELS_PLAN 而不是悄悄少算。
+//!   路由必须是恒等段。非恒等时**不再是"算不出来"的硬错误**：[`predict_levels`]
+//!   返回 [`PredictedLevels::NotPredictable`] 并给出分原因码，调用方据此显示
+//!   "暂不支持交叉路由 / 未路由"，而不是悄悄少算。[`predicted_levels`] 是它的
+//!   薄包装：非恒等时仍返回 E_PLAN_LEVELS_PLAN，既有调用方行为不变。
 //! - FIR 只按幅度计算：冲激响应的因果群延迟不改变幅度响应，但真机对相/对齐需要另行处理。
 //! - 预测是**相对频响**（0 dB = 方案外无滤波），不含房间、单元与麦克风响应；
 //!   实测侧必须用同一参考归一化（实测带电平 - 实测参考电平）后再喂闭环对账。
@@ -75,11 +78,134 @@ impl std::fmt::Display for PlanLevelsError {
 
 impl std::error::Error for PlanLevelsError {}
 
+/// 预测电平的两种结果：能算，或者能明确说出为什么不能算。
+#[derive(Clone, Debug, PartialEq)]
+pub enum PredictedLevels {
+    /// 内容布局 / 矩阵 / 路由都是恒等段，逐 lane 预测成立。
+    Levels(LevelSet),
+    /// 方案结构合法，但上述某段不是恒等段，逐 lane 预测不成立。
+    NotPredictable(NotPredictable),
+}
+
+/// 不能预测的稳定原因；同一个方案可能同时命中多条。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotPredictableReason {
+    /// 内容段 folds 为空：没有任何内容声道路由到任何 lane，全部 lane 会静音。
+    NoContentRouting,
+    /// 内容段 folds 非恒等：存在交叉路由，单个 lane 的电平不再由单路决定。
+    CrossRouting,
+    /// 矩阵段非恒等。
+    MatrixNotIdentity,
+    /// 路由段非恒等。
+    RoutingNotIdentity,
+}
+
+impl NotPredictableReason {
+    /// 稳定原因码（UI / 报告据此区分提示语）。
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NoContentRouting => "E_PLAN_LEVELS_NO_CONTENT_ROUTING",
+            Self::CrossRouting => "E_PLAN_LEVELS_CROSS_ROUTING",
+            Self::MatrixNotIdentity => "E_PLAN_LEVELS_MATRIX_NOT_IDENTITY",
+            Self::RoutingNotIdentity => "E_PLAN_LEVELS_ROUTING_NOT_IDENTITY",
+        }
+    }
+
+    /// 命中的方案段：content / matrix / routing。
+    pub fn section(self) -> &'static str {
+        match self {
+            Self::NoContentRouting | Self::CrossRouting => "content",
+            Self::MatrixNotIdentity => "matrix",
+            Self::RoutingNotIdentity => "routing",
+        }
+    }
+
+    /// 人读说明。
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NoContentRouting => {
+                "no content channel is routed to any lane (empty folds): every lane would be silent"
+            }
+            Self::CrossRouting => {
+                "content folds are not identity (cross routing): a lane level is no longer decided by one content channel"
+            }
+            Self::MatrixNotIdentity => {
+                "plan matrix section is not identity; predicted levels only cover protection PEQ"
+            }
+            Self::RoutingNotIdentity => {
+                "plan routing section is not identity; predicted levels only cover protection PEQ"
+            }
+        }
+    }
+}
+
+/// “不可预测”的完整说明：原因非空，按 content → matrix → routing 顺序。
+#[derive(Clone, Debug, PartialEq)]
+pub struct NotPredictable {
+    reasons: Vec<NotPredictableReason>,
+}
+
+impl NotPredictable {
+    /// 命中的原因（非空）。
+    pub fn reasons(&self) -> &[NotPredictableReason] {
+        &self.reasons
+    }
+
+    /// 稳定原因码列表。
+    pub fn codes(&self) -> Vec<&'static str> {
+        self.reasons.iter().map(|reason| reason.code()).collect()
+    }
+
+    /// 命中的方案段（去重，保持 content → matrix → routing 顺序）。
+    pub fn sections(&self) -> Vec<&'static str> {
+        let mut sections: Vec<&'static str> = Vec::new();
+        for reason in &self.reasons {
+            let section = reason.section();
+            if !sections.contains(&section) {
+                sections.push(section);
+            }
+        }
+        sections
+    }
+
+    /// 人读说明；多条原因以 "; " 连接。
+    pub fn message(&self) -> String {
+        self.reasons
+            .iter()
+            .map(|reason| reason.message())
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+impl std::fmt::Display for NotPredictable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.message())
+    }
+}
+
 /// 从方案推出每个 lane 的预测带域电平（中心频率升序）。
 ///
 /// `centers_hz` 必须非空、有限、严格升序、两两不同，且全部低于 Nyquist 频率；
 /// 返回的 LevelSet 采样率取自方案，测点按 lane 升序，名字为 L00 / L01 / ...
+///
+/// 这是 [`predict_levels`] 的薄包装：内容布局 / 矩阵 / 路由不是恒等段时，仍按旧口径
+/// 返回 `E_PLAN_LEVELS_PLAN`，既有调用方（闭环 / 离线作业 / CLI）行为不变。
 pub fn predicted_levels(plan: &Plan, centers_hz: &[f64]) -> Result<LevelSet, PlanLevelsError> {
+    match predict_levels(plan, centers_hz)? {
+        PredictedLevels::Levels(levels) => Ok(levels),
+        PredictedLevels::NotPredictable(reason) => {
+            Err(PlanLevelsError::new(PLAN, reason.message()))
+        }
+    }
+}
+
+/// 从方案推出每个 lane 的预测带域电平，并把“段非恒等”作为正常返回值而不是错误。
+///
+/// 真错误（采样率不支持、频带非法、protection 缺失 / 不完整、系数非有限）仍是 `Err`；
+/// 只有内容布局 / 矩阵 / 路由不是恒等段这一种情况返回
+/// [`PredictedLevels::NotPredictable`]，让调用方显示“暂不支持交叉路由 / 未路由”。
+pub fn predict_levels(plan: &Plan, centers_hz: &[f64]) -> Result<PredictedLevels, PlanLevelsError> {
     if !SAMPLE_RATES_HZ.contains(&plan.sample_rate) {
         return Err(PlanLevelsError::new(
             PLAN,
@@ -91,7 +217,6 @@ pub fn predicted_levels(plan: &Plan, centers_hz: &[f64]) -> Result<LevelSet, Pla
     }
     let sample_rate_hz = f64::from(plan.sample_rate);
     validate_centers(centers_hz, sample_rate_hz)?;
-    require_identity_sections(plan)?;
 
     let protection = plan.protection.as_ref().ok_or_else(|| {
         PlanLevelsError::new(PLAN, "plan has no protection section (nothing to predict)")
@@ -101,6 +226,12 @@ pub fn predicted_levels(plan: &Plan, centers_hz: &[f64]) -> Result<LevelSet, Pla
         return Err(PlanLevelsError::new(PLAN, "plan protection has zero lanes"));
     }
     let fir_by_lane = crossover_filters_by_lane(plan, lanes)?;
+    // 走到这里方案结构已经合法；剩下的只是"段是否恒等"这一语义边界。
+    // 它不是错误，而是"逐 lane 预测这个前提不成立"，因此走正常返回值。
+    let reasons = non_identity_reasons(plan);
+    if !reasons.is_empty() {
+        return Ok(PredictedLevels::NotPredictable(NotPredictable { reasons }));
+    }
     let mut per_lane: Vec<Option<Vec<f64>>> = vec![None; lanes];
     for entry in &protection.entries {
         let lane = usize::from(entry.lane);
@@ -169,10 +300,10 @@ pub fn predicted_levels(plan: &Plan, centers_hz: &[f64]) -> Result<LevelSet, Pla
                 .collect(),
         });
     }
-    Ok(LevelSet {
+    Ok(PredictedLevels::Levels(LevelSet {
         sample_rate_hz,
         points,
-    })
+    }))
 }
 
 /// lane 序号到测点名：L00 / L01 / ...
@@ -218,34 +349,57 @@ fn validate_centers(centers_hz: &[f64], sample_rate_hz: f64) -> Result<(), PlanL
     Ok(())
 }
 
-/// 内容布局 / 矩阵 / 路由必须是恒等段；crossover 的每 lane FIR 计入预测
-/// （见 crossover_filters_by_lane）。
-fn require_identity_sections(plan: &Plan) -> Result<(), PlanLevelsError> {
+/// 逐段判定内容布局 / 矩阵 / 路由是否恒等；返回命中的原因（空 = 全部恒等）。
+/// crossover 的每 lane FIR 不参与这个判定，它计入预测本身（见 crossover_filters_by_lane）。
+fn non_identity_reasons(plan: &Plan) -> Vec<NotPredictableReason> {
+    let mut reasons = Vec::new();
     if let Some(content) = plan.content.as_ref() {
-        if !content_is_identity(content) {
-            return Err(PlanLevelsError::new(
-                PLAN,
-                "plan content section is not identity; predicted levels only cover protection PEQ",
-            ));
+        match content_routing(content) {
+            ContentRouting::Identity => {}
+            ContentRouting::EmptyFolds => reasons.push(NotPredictableReason::NoContentRouting),
+            ContentRouting::Crossed => reasons.push(NotPredictableReason::CrossRouting),
         }
     }
     if let Some(matrix) = plan.matrix.as_ref() {
         if !matrix_is_identity(matrix) {
-            return Err(PlanLevelsError::new(
-                PLAN,
-                "plan matrix section is not identity; predicted levels only cover protection PEQ",
-            ));
+            reasons.push(NotPredictableReason::MatrixNotIdentity);
         }
     }
     if let Some(routing) = plan.routing.as_ref() {
         if !routing_is_identity(routing) {
-            return Err(PlanLevelsError::new(
-                PLAN,
-                "plan routing section is not identity; predicted levels only cover protection PEQ",
-            ));
+            reasons.push(NotPredictableReason::RoutingNotIdentity);
         }
     }
-    Ok(())
+    reasons
+}
+
+/// 内容段的三种形态；空 folds 与交叉路由要分开报，因为它们对"静音"与"算不准"
+/// 是两种完全不同的后果，UI 提示也不一样。
+enum ContentRouting {
+    /// folds 为空：没有任何内容声道路由到任何 lane。
+    EmptyFolds,
+    /// 严格恒等：第 i 条 fold 恰是 {i, i, 1.0}，且条数等于输入声道数。
+    Identity,
+    /// 其余（交叉路由、增益非 1、声道数对不上）。
+    Crossed,
+}
+
+fn content_routing(content: &ContentSection) -> ContentRouting {
+    if content.folds.is_empty() {
+        return ContentRouting::EmptyFolds;
+    }
+    let is_identity = content.in_channels == content.out_lanes
+        && usize::from(content.in_channels) == content.folds.len()
+        && content.folds.iter().enumerate().all(|(index, fold)| {
+            usize::from(fold.src) == index
+                && usize::from(fold.dst) == index
+                && (fold.gain - 1.0).abs() <= 1e-12
+        });
+    if is_identity {
+        ContentRouting::Identity
+    } else {
+        ContentRouting::Crossed
+    }
 }
 
 /// 取出每 lane 的 crossover FIR（未出现的 lane = 恒等）；校验引用/重复/系数有限。
@@ -315,19 +469,6 @@ fn fir_magnitude_db(
     }
     Ok(20.0 * magnitude.log10())
 }
-fn content_is_identity(content: &ContentSection) -> bool {
-    if content.in_channels != content.out_lanes
-        || usize::from(content.in_channels) != content.folds.len()
-    {
-        return false;
-    }
-    content.folds.iter().enumerate().all(|(index, fold)| {
-        usize::from(fold.src) == index
-            && usize::from(fold.dst) == index
-            && (fold.gain - 1.0).abs() <= 1e-12
-    })
-}
-
 fn matrix_is_identity(matrix: &MatrixSection) -> bool {
     let lanes = usize::from(matrix.rows);
     if usize::from(matrix.cols) != lanes

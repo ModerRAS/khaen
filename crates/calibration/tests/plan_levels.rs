@@ -5,7 +5,8 @@ use khaen_calibration::closed_loop::{
     Verdict,
 };
 use khaen_calibration::plan_levels::{
-    predicted_levels, BAD_INPUT, CONFIG, DEFAULT_CENTERS_HZ, PLAN,
+    predict_levels, predicted_levels, NotPredictableReason, PredictedLevels, BAD_INPUT, CONFIG,
+    DEFAULT_CENTERS_HZ, PLAN,
 };
 use khaen_core::plan::{
     ContentSection, CrossoverFilter, CrossoverSection, Fold, MatrixSection, PeqSection, Plan,
@@ -462,4 +463,184 @@ fn predicted_levels_round_trip_through_levels_json_shape() {
     let report = compare(&levels, &rebuilt, &ClosedLoopConfig::default()).expect("compare");
     assert_eq!(report.verdict, Verdict::Pass);
     assert_eq!(report.max_abs_delta_db, Some(0.0));
+}
+// ---------------------------------------------------------------------------
+// 段非恒等：软着陆（NotPredictable）而不是硬报错。
+// 背景：路由改成"纯路由表 + 默认空表"之后，内容段和路由段天然不再是恒等的，
+// 硬报错会让"什么都没配"的初始状态也算不出来，所以改成返回分原因码。
+// ---------------------------------------------------------------------------
+
+fn identity_content(channels: u16) -> ContentSection {
+    ContentSection {
+        in_channels: channels,
+        out_lanes: channels,
+        folds: (0..channels)
+            .map(|channel| Fold {
+                src: channel,
+                dst: channel,
+                gain: 1.0,
+            })
+            .collect(),
+    }
+}
+
+fn identity_routing(channels: u16) -> RoutingSection {
+    RoutingSection {
+        dac_channels: channels,
+        routes: (0..channels).map(|channel| (channel, channel)).collect(),
+    }
+}
+
+fn fixture_plan_with(
+    lanes: u16,
+    content: ContentSection,
+    routing: RoutingSection,
+    entries: Vec<ProtectionEntry>,
+) -> Plan {
+    PlanBuilder::new(PlanConfig::new(128, RATE, lanes))
+        .set_content(content)
+        .set_crossover_identity(lanes)
+        .set_matrix_identity(lanes)
+        .set_protection(ProtectionSection { lanes, entries })
+        .set_routing(routing)
+        .build()
+        .expect("fixture plan")
+}
+
+fn two_entries() -> Vec<ProtectionEntry> {
+    vec![entry(0, 0.0, vec![]), entry(1, 0.0, vec![])]
+}
+
+#[test]
+fn empty_folds_are_reported_as_no_content_routing() {
+    // 默认空路由表：没有任何内容声道路由到 lane，跟"交叉路由算不准"是两回事。
+    // 前者后果是全部静音，后者后果是电平不可预测，UI 提示必须区分。
+    let content = ContentSection {
+        in_channels: 2,
+        out_lanes: 2,
+        folds: vec![],
+    };
+    let plan = fixture_plan_with(2, content, identity_routing(2), two_entries());
+    let outcome = predict_levels(&plan, &[1_000.0]).expect("structurally valid plan");
+    let PredictedLevels::NotPredictable(reason) = outcome else {
+        panic!("empty folds must not be predictable");
+    };
+    assert_eq!(reason.reasons(), &[NotPredictableReason::NoContentRouting]);
+    assert_eq!(reason.codes(), vec!["E_PLAN_LEVELS_NO_CONTENT_ROUTING"]);
+    assert_eq!(reason.sections(), vec!["content"]);
+    assert!(
+        reason.message().contains("empty folds"),
+        "{}",
+        reason.message()
+    );
+}
+
+#[test]
+fn crossed_folds_are_reported_as_cross_routing() {
+    // 交叉路由（含 0.7071 折叠增益）：单个 lane 的电平不再由单路内容声道决定。
+    let content = ContentSection {
+        in_channels: 2,
+        out_lanes: 2,
+        folds: vec![
+            Fold {
+                src: 0,
+                dst: 0,
+                gain: std::f32::consts::FRAC_1_SQRT_2,
+            },
+            Fold {
+                src: 0,
+                dst: 1,
+                gain: std::f32::consts::FRAC_1_SQRT_2,
+            },
+            Fold {
+                src: 1,
+                dst: 0,
+                gain: std::f32::consts::FRAC_1_SQRT_2,
+            },
+            Fold {
+                src: 1,
+                dst: 1,
+                gain: std::f32::consts::FRAC_1_SQRT_2,
+            },
+        ],
+    };
+    let plan = fixture_plan_with(2, content, identity_routing(2), two_entries());
+    let outcome = predict_levels(&plan, &[1_000.0]).expect("structurally valid plan");
+    let PredictedLevels::NotPredictable(reason) = outcome else {
+        panic!("crossed folds must not be predictable");
+    };
+    assert_eq!(reason.reasons(), &[NotPredictableReason::CrossRouting]);
+    assert_eq!(reason.codes(), vec!["E_PLAN_LEVELS_CROSS_ROUTING"]);
+    // 旧口径仍然硬报错，既有调用方（闭环 / 离线作业 / CLI）行为不变。
+    assert_eq!(
+        predicted_levels(&plan, &[1_000.0]).unwrap_err().code(),
+        PLAN
+    );
+}
+
+#[test]
+fn non_identity_routing_is_reported_on_its_own_section() {
+    // 内容段恒等、只换 DAC 顺序：原因必须只落在 routing，不牵连 content。
+    let routing = RoutingSection {
+        dac_channels: 2,
+        routes: vec![(0, 1), (1, 0)],
+    };
+    let plan = fixture_plan_with(2, identity_content(2), routing, two_entries());
+    let outcome = predict_levels(&plan, &[1_000.0]).expect("structurally valid plan");
+    let PredictedLevels::NotPredictable(reason) = outcome else {
+        panic!("swapped routing must not be predictable");
+    };
+    assert_eq!(
+        reason.reasons(),
+        &[NotPredictableReason::RoutingNotIdentity]
+    );
+    assert_eq!(reason.sections(), vec!["routing"]);
+}
+
+#[test]
+fn multiple_reasons_are_all_reported_in_section_order() {
+    // 空表 + 换线同时成立时，两条原因都要报出来，顺序 content -> routing。
+    let content = ContentSection {
+        in_channels: 2,
+        out_lanes: 2,
+        folds: vec![],
+    };
+    let routing = RoutingSection {
+        dac_channels: 2,
+        routes: vec![(0, 1), (1, 0)],
+    };
+    let plan = fixture_plan_with(2, content, routing, two_entries());
+    let outcome = predict_levels(&plan, &[1_000.0]).expect("structurally valid plan");
+    let PredictedLevels::NotPredictable(reason) = outcome else {
+        panic!("empty folds + swapped routing must not be predictable");
+    };
+    assert_eq!(
+        reason.reasons(),
+        &[
+            NotPredictableReason::NoContentRouting,
+            NotPredictableReason::RoutingNotIdentity
+        ]
+    );
+    assert_eq!(reason.sections(), vec!["content", "routing"]);
+}
+
+#[test]
+fn identity_sections_stay_predictable() {
+    let plan = fixture_plan(2, two_entries());
+    let outcome = predict_levels(&plan, &[1_000.0]).expect("identity plan");
+    assert!(matches!(outcome, PredictedLevels::Levels(_)), "{outcome:?}");
+}
+
+#[test]
+fn real_plan_errors_are_still_errors_when_sections_are_not_identity() {
+    // 非恒等不是挡箭牌：采样率非法仍然是 Err，不能退化成"不可预测"。
+    let content = ContentSection {
+        in_channels: 2,
+        out_lanes: 2,
+        folds: vec![],
+    };
+    let mut plan = fixture_plan_with(2, content, identity_routing(2), two_entries());
+    plan.sample_rate = 44_100;
+    let error = predict_levels(&plan, &[1_000.0]).expect_err("bad sample rate is a real error");
+    assert_eq!(error.code(), PLAN);
 }
