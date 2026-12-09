@@ -172,3 +172,54 @@ export async function fetchBass(client: ApiClient = new ApiClient()): Promise<Ba
   const raw = await client.request<unknown>('GET', BASS_PATH, { timeoutMs: 10000 })
   return parseBass(raw)
 }
+
+/**
+ * PUT /api/bass —— **整表替换**（daemon bass.rs:114-271 源码确认）：
+ * - 顶层只允许 `relations` / `role_crossovers` / `expected_version` / `request_id`；
+ * - **`crossovers` 已被显式拒绝**（它是 GET 的通道对字段，不是写入字段）：传了会 422 并说明；
+ * - 必须先 GET 再改（读-改-写），带 `expected_version` 做乐观锁，409 后重新 GET 再重放。
+ */
+export interface BassWriteBody {
+  relations?: unknown[]
+  role_crossovers?: BassRoleCrossover[]
+  expected_version: number
+  request_id: string
+}
+
+export interface BassWriteResult {
+  version: number | null
+  config_version: number | null
+  role_crossovers: unknown[]
+  relations: unknown[]
+}
+
+/** 写入时只发这四个顶层字段之一/几，绝不多发（daemon 对未知 key 一律 422）。 */
+export function bassWritePayload(body: BassWriteBody): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    expected_version: body.expected_version,
+    request_id: body.request_id
+  }
+  if (body.relations !== undefined) {
+    payload.relations = body.relations
+  }
+  if (body.role_crossovers !== undefined) {
+    payload.role_crossovers = body.role_crossovers
+  }
+  return payload
+}
+
+export async function putBass(client: ApiClient, body: BassWriteBody): Promise<BassWriteResult> {
+  const raw = await client.request<unknown>('PUT', BASS_PATH, {
+    body: bassWritePayload(body),
+    timeoutMs: 15000
+  })
+  if (!isRecord(raw)) {
+    throw new ApiError({ status: 0, code: 'invalid_response', message: '/api/bass write response is not an object' })
+  }
+  return {
+    version: num(raw.version),
+    config_version: num(raw.config_version),
+    role_crossovers: Array.isArray(raw.role_crossovers) ? raw.role_crossovers : [],
+    relations: Array.isArray(raw.relations) ? raw.relations : []
+  }
+}
