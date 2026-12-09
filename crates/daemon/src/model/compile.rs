@@ -79,24 +79,39 @@ impl CompileConfig {
 }
 
 /// 延迟派生对象（§3.15；GET /api/routing 与 GET /api/channels 顶层）。
+///
+/// 两个总量**必须都给**（SPEC v11）：
+/// - [`Self::total_samples`] = **物理延迟** = max over lane(自身分频群延迟 + protection.delay)
+///   = D_max + max(用户 delay 样本)（UI 展示用这个，`total_ms` 由它换算）；
+/// - [`Self::admission_samples`] = **预算口径** = crossover_max + matrix + protection_max，
+///   admission 用的是跨级相加（`crates/host/src/admission.rs` 的 total），编译前校验用这个。
+///
+/// 两者只在“每条 lane 都补了 D_max”的简单情形下相等；FIR lane 自身带 D_self 时物理延迟
+/// 恒为 D_max + 用户延迟，而 admission 口径会把 D_max 与 protection 各算一遍。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Latency {
-    /// 分频滤波器的最大群延迟（样本；IIR 为 0）。
+    /// 分频滤波器的最大群延迟（样本；IIR 为 0）= D_max = crossover_max。
     pub crossover_samples: u64,
     /// 矩阵段群延迟（样本；identity 为 0）。
     pub matrix_samples: u64,
-    /// 所有 lane 的最大 protection.delay（样本）。
+    /// 所有 lane 的最大 protection.delay（样本，含对齐补偿）。
     pub protection_samples: u64,
-    /// 三者相加。
+    /// 物理延迟（样本）：D_max + max(用户 delay 样本)。
     pub total_samples: u64,
+    /// 预算口径（样本）：crossover + matrix + protection。
+    pub admission_samples: u64,
     /// 预算（样本）。
     pub budget_samples: u64,
     /// 采样率（换算 ms 用）。
     pub sample_rate: u32,
+    /// 所有 lane 里最大的用户 delay（ms，原值；`delay_parts.user_ms`）。
+    pub user_delay_ms: f64,
+    /// 对齐补偿（样本）= D_max（`delay_parts.align_samples`）。
+    pub align_samples: u64,
 }
 
 impl Latency {
-    /// 毫秒值。
+    /// 物理延迟的毫秒值。
     pub fn total_ms(&self) -> f64 {
         if self.sample_rate == 0 {
             0.0
@@ -110,11 +125,17 @@ impl Latency {
         serde_json::json!({
             "total_samples": self.total_samples,
             "total_ms": round1(self.total_ms()),
+            "admission_samples": self.admission_samples,
             "budget_samples": self.budget_samples,
             "parts": {
                 "crossover_samples": self.crossover_samples,
                 "matrix_samples": self.matrix_samples,
                 "protection_samples": self.protection_samples,
+            },
+            "delay_parts": {
+                "user_ms": round1(self.user_delay_ms),
+                "align_samples": self.align_samples,
+                "total_samples": self.total_samples,
             },
         })
     }
@@ -248,14 +269,17 @@ pub fn compile(model: &Model, config: &CompileConfig) -> Result<Compiled, Compil
             ),
         ));
     }
-    let latency = latency_of(&plan, protection_max_delay, config);
-    if latency.total_samples > latency.budget_samples {
+    let latency = latency_of(&plan, &lane_plans, protection_max_delay, config);
+    // 预算判定用 admission 口径（跨级相加），不是物理延迟。
+    if latency.admission_samples > latency.budget_samples {
         return Err(CompileError::range(
             "latency",
             format!(
-                "declared latency is {} samples ({} ms), above the {} samples budget",
-                latency.total_samples,
-                round1(latency.total_ms()),
+                "admission latency is {} samples (crossover {} + matrix {} + protection {}), above the {} samples budget",
+                latency.admission_samples,
+                latency.crossover_samples,
+                latency.matrix_samples,
+                latency.protection_samples,
                 latency.budget_samples
             ),
         ));
@@ -1058,8 +1082,13 @@ fn identity_matrix(lanes: u16) -> MatrixSection {
     }
 }
 
-/// 延迟派生对象（§3.15：三段相加）。
-fn latency_of(plan: &Plan, protection_samples: u64, config: &CompileConfig) -> Latency {
+/// 延迟派生对象（§3.15：物理延迟与 admission 口径两个总量）。
+fn latency_of(
+    plan: &Plan,
+    lane_plans: &[LanePlan],
+    protection_samples: u64,
+    config: &CompileConfig,
+) -> Latency {
     let crossover_samples = plan
         .crossover
         .as_ref()
@@ -1077,13 +1106,114 @@ fn latency_of(plan: &Plan, protection_samples: u64, config: &CompileConfig) -> L
         .as_ref()
         .map(|matrix| u64::from(matrix.taps / 2) * u64::from(matrix.decimation))
         .unwrap_or(0);
+    let user_samples_max = lane_plans
+        .iter()
+        .map(|lane| lane.delay_user)
+        .max()
+        .unwrap_or(0);
+    let user_delay_ms = if config.sample_rate == 0 {
+        0.0
+    } else {
+        user_samples_max as f64 * 1000.0 / f64::from(config.sample_rate)
+    };
     Latency {
         crossover_samples,
         matrix_samples,
         protection_samples,
-        total_samples: crossover_samples + matrix_samples + protection_samples,
+        // 物理延迟：每条 lane 都是 D_self + (user + D_max - D_self) = user + D_max。
+        total_samples: crossover_samples + user_samples_max,
+        admission_samples: crossover_samples + matrix_samples + protection_samples,
         budget_samples: CompileConfig::latency_budget_samples(),
         sample_rate: config.sample_rate,
+        user_delay_ms,
+        align_samples: crossover_samples,
+    }
+}
+
+/// 单 lane 的 FIR 抽头总数（HPF+LPF 卷成一条：单侧 = taps，两侧 = 2*taps-1）。
+///
+/// 非 FIR、或该 lane 没有分频时返回 `None`（没有滤波器就没有群延迟）。
+pub fn fir_lane_length(design: &Design) -> Option<usize> {
+    if design.mode != CrossoverMode::Fir || !(design.hpf_hz > 0.0 || design.lpf_hz > 0.0) {
+        return None;
+    }
+    let taps = design.taps.unwrap_or(DEFAULT_CROSSOVER_TAPS) as usize;
+    let mut length = 0usize;
+    if design.hpf_hz > 0.0 {
+        length = taps;
+    }
+    if design.lpf_hz > 0.0 {
+        length = if length == 0 { taps } else { length + taps - 1 };
+    }
+    if length == 0 {
+        None
+    } else {
+        Some(length)
+    }
+}
+
+/// 只按模型算延迟派生对象（GET 用；不编译整份方案）。
+///
+/// 与 [`compile`] 的 [`latency_of`] **同一套公式**（§3.15 / SPEC v11）：
+/// - `crossover_samples` = max over FIR lane of `(coeffs-1)/2`（= D_max；IIR lane 为 0）；
+/// - `matrix_samples` = `(taps/2)*decimation`，identity matrix 恒为 0；
+/// - `protection_samples` = max over lane of `用户 delay 样本 + (D_max - D_self)`
+///   （IIR / 无分频 lane 的 D_self = 0，所以补整段 D_max）；
+/// - `total_samples` = **物理延迟** = `D_max + max(用户 delay 样本)`（UI 展示口径）；
+/// - `admission_samples` = **预算口径** = crossover + matrix + protection（跨级相加）；
+/// - `total_ms` 用传进来的采样率换算，`delay_parts` 透出 user_ms / align_samples / total_samples。
+///
+/// `lanes` 必须传**真实** DAC 数：非分频 lane 也要补 D_max，lane 数少了会把延迟算小。
+/// 采样率由调用方从当前 plan 的 rate 取；拿不到时不要调用本函数（不要假定 48000）。
+pub fn latency_of_model(model: &Model, lanes: u16, sample_rate: u32) -> Latency {
+    let mut d_self: Vec<u64> = Vec::with_capacity(usize::from(lanes));
+    for lane in 0..lanes {
+        let value = model
+            .channel_at(lane)
+            .and_then(|channel| channel.design.as_ref())
+            .and_then(fir_lane_length)
+            .map(group_delay)
+            .unwrap_or(0);
+        d_self.push(value);
+    }
+    let d_max = d_self.iter().copied().max().unwrap_or(0);
+    let mut protection_samples = 0u64;
+    for lane in 0..lanes {
+        let delay_ms = model
+            .channel_at(lane)
+            .map(|channel| channel.hot.delay_ms)
+            .unwrap_or(0.0);
+        let user_samples = if delay_ms.is_finite() && delay_ms > 0.0 {
+            (delay_ms * f64::from(sample_rate) / 1000.0).round() as u64
+        } else {
+            0
+        };
+        let compensation = d_max.saturating_sub(d_self[usize::from(lane)]);
+        protection_samples = protection_samples.max(user_samples + compensation);
+    }
+    let matrix_samples = 0u64;
+    let user_delay_ms = (0..lanes)
+        .filter_map(|lane| model.channel_at(lane))
+        .map(|channel| channel.hot.delay_ms)
+        .filter(|delay| delay.is_finite() && *delay > 0.0)
+        .fold(0.0_f64, f64::max);
+    let user_samples_max = if user_delay_ms > 0.0 {
+        (user_delay_ms * f64::from(sample_rate) / 1000.0).round() as u64
+    } else {
+        0
+    };
+    Latency {
+        crossover_samples: d_max,
+        matrix_samples,
+        protection_samples,
+        // 物理延迟：D_max + 最大用户 delay（每条 lane 都是 user + D_max）。
+        total_samples: d_max + user_samples_max,
+        // admission 口径：cross_max + matrix + protection_max（跨级相加）。
+        admission_samples: d_max + matrix_samples + protection_samples,
+        budget_samples: CompileConfig::latency_budget_samples(),
+        sample_rate,
+        user_delay_ms,
+        align_samples: d_max,
     }
 }
 
