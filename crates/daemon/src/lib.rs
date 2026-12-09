@@ -86,6 +86,8 @@ mod api_error;
 /// 音频通道 profile 后端（T71，docs/API.md §12）：模型/校验/存储/方案生成/只读能力探测。
 pub mod audio_profile;
 pub mod auth;
+/// GET/PUT /api/bass（新契约）：低音分配关系与按角色的分频，走与路由相同的落地管线。
+pub mod bass;
 pub mod bind;
 /// 校准 REST 层（T36）：jobs / uploads / artifacts / wizard。
 pub mod calibration;
@@ -112,6 +114,8 @@ pub mod plan_store;
 /// GET /api/routing（T92）：只读路由矩阵（行=内容声道、列=DAC 输出）；数据只取自
 /// rt-host channels status 与方案库解码结构，缺什么就给空数组 + reasons，绝不编交点值。
 pub mod routing;
+/// GET /api/sinks（新契约）：输出端点（DAC 设备）清单，来源是模型通道 + 设备监督器快照。
+pub mod sinks;
 /// 通道识别测试音代理（T71，docs/API.md §12.2/§12.6）：daemon 侧安全门 + rt-host test_tone 转发。
 pub mod speaker_test;
 pub mod status;
@@ -551,6 +555,9 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .merge(channels::routes())
         // 新契约 §3.16：取值范围与预算（只读）。
         .merge(limits::routes())
+        // 新契约：输出端点清单与低音分配。
+        .merge(sinks::routes())
+        .merge(bass::routes())
         .merge(plan_api::routes())
         // T92 只读路由矩阵（GET /api/routing）。
         .merge(routing::routes())

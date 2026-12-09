@@ -1485,6 +1485,9 @@ mod tests {
             admission.rejections
         );
         let budget = &admission.budget;
+        // 注意：这里的 mem 比 DSP 的 3 段 selftest（content/matrix/routing，4032B）多约 312B，
+        // 差的就是 22 条 protection 条目（每条约 14B）。这个差是**预期的**，不是泄漏：
+        // 本实现始终显式发 protection 段（空保护项 = bypass），DSP 的 selftest fixture 没有这一段。
         println!(
             "empty plan (22 lanes): lanes={} dac={} coeffs={} state={} latency={} mem={}B",
             budget.lanes,

@@ -113,6 +113,9 @@ fn compose(state: &DaemonState) -> Value {
     json!({
         "ok": true,
         "schema": SCHEMA,
+        // model.json 的 schema 常量（与存储层同源）：前端据此判断模型是否兼容，
+        // 不必再为这一条单独发一次 GET /api/routing。
+        "model_schema": crate::model::MODEL_SCHEMA,
         // 来自 AdmissionLimits：生产是后端可配字段，前端不得硬编码。
         "max_plan_bytes": limits.max_plan_bytes,
         "max_coefficients": limits.max_coefficients,
