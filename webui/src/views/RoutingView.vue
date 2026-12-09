@@ -29,6 +29,7 @@ import StatRow from '@/components/StatRow.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import TruthTag from '@/components/TruthTag.vue'
 import DraftReview from '@/components/control/DraftReview.vue'
+import RoutingMatrixPanel from '@/components/routing/RoutingMatrixPanel.vue'
 import ControlErrorNotice from '@/components/control/ControlErrorNotice.vue'
 import { useStatusPolling } from '@/composables/useStatusPolling'
 import { isStatusStale, reasonForPath, runStateKind, runStateLabelKey } from '@/api/status'
@@ -603,6 +604,8 @@ void loadRouting()
         </el-button>
       </template>
     </PageHeader>
+
+    <RoutingMatrixPanel />
 
     <!-- 状态整体不可用：保留重试入口，不渲染假数据 -->
     <div v-if="statusFatal" class="banner banner--danger" role="alert">
