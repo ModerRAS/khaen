@@ -1,0 +1,15 @@
+[package]
+name = "khaen-mimo-controller"
+description = "Offline l x 1 MIMO low-frequency controller design: per-bin closed-form normal equations, gain-cap lambda scan, FIR realisation and holdout protocol (port of tmp/_lead/mimo/design.py)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+khaen-metrics = { path = "../metrics" }
+realfft = "3"
+
+[dev-dependencies]
+# 对拍工具（examples/parity.rs）用：读取 Python 侧 dump 的 JSON。
+# 只在开发期用，不进发布依赖树。
+serde_json = "1"

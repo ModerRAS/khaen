@@ -1,0 +1,13 @@
+[package]
+name = "khaen-budget"
+description = "Gain-budgeted low-frequency correction: smoothed target curve, minimum/linear-phase FIR realisation, late-energy and flatness evaluation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+khaen-metrics = { path = "../metrics" }
+realfft = "3"
+
+[dev-dependencies]
+serde_json = "1"

@@ -20,6 +20,11 @@ members = [
   "crates/analyze",
   "crates/sound-tool",
   "crates/render",
+  "crates/metrics",
+  "crates/td-design",
+  "crates/admm-design",
+  "crates/budget",
+  "crates/mimo-controller",
 ]
 
 [workspace.package]

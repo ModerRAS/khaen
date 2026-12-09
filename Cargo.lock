@@ -372,6 +372,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "khaen-admm-design"
+version = "0.1.91"
+dependencies = [
+ "khaen-metrics",
+ "khaen-mimo-controller",
+ "realfft",
+ "serde_json",
+]
+
+[[package]]
 name = "khaen-analyze"
 version = "0.1.91"
 dependencies = [
@@ -398,6 +408,15 @@ version = "0.1.91"
 dependencies = [
  "khaen-core",
  "khaen-host",
+]
+
+[[package]]
+name = "khaen-budget"
+version = "0.1.91"
+dependencies = [
+ "khaen-metrics",
+ "realfft",
+ "serde_json",
 ]
 
 [[package]]
@@ -471,6 +490,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "khaen-metrics"
+version = "0.1.91"
+dependencies = [
+ "realfft",
+]
+
+[[package]]
+name = "khaen-mimo-controller"
+version = "0.1.91"
+dependencies = [
+ "khaen-metrics",
+ "realfft",
+ "serde_json",
+]
+
+[[package]]
 name = "khaen-mimo-design"
 version = "0.1.91"
 
@@ -524,6 +559,16 @@ dependencies = [
 [[package]]
 name = "khaen-sound"
 version = "0.1.91"
+
+[[package]]
+name = "khaen-td-design"
+version = "0.1.91"
+dependencies = [
+ "khaen-metrics",
+ "khaen-mimo-controller",
+ "realfft",
+ "serde_json",
+]
 
 [[package]]
 name = "libc"

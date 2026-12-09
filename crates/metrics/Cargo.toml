@@ -1,0 +1,9 @@
+[package]
+name = "khaen-metrics"
+description = "One unified metric vocabulary for low-frequency MIMO evaluation: band levels, spread, peak/dip, EDC/T20/T30, tail ratio, pre-ringing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+realfft = "3"
