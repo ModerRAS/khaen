@@ -358,6 +358,8 @@ pub(crate) async fn preset_routing(
 fn preset_routing_sync(state: &DaemonState, payload: Value) -> Result<Value, ModelError> {
     use crate::model::{MAX_CELL_GAIN_DB, MIN_CELL_GAIN_DB};
 
+    // 与 PUT 同一条防线：预设在同一个 UI 区域，漏一个就还是打地鼠。
+    // 未知顶层字段在解析最前面就拒（任何字段校验之前）。
     let object = payload.as_object().ok_or_else(|| {
         ModelError::new(
             StatusCode::BAD_REQUEST,
@@ -365,6 +367,12 @@ fn preset_routing_sync(state: &DaemonState, payload: Value) -> Result<Value, Mod
             "the request body must be a JSON object",
         )
     })?;
+    crate::model::reject_unknown_fields(
+        object,
+        &["name", "expected_version", "request_id"],
+        "POST /api/routing:preset",
+        "applies one preset by writing cells (see GET /api/routing for the resulting table)",
+    )?;
     let request_id = optional_request_id(object)?;
     if let Some(id) = &request_id {
         if let Some(replay) = state.model().replay(id) {
@@ -1096,6 +1104,29 @@ mod tests {
         assert_eq!(body["inputs"][0]["source"], json!("aes67-1:0"));
         assert_eq!(body["outputs"], json!(["motu:0", "motu:1"]));
         assert_eq!(body["reasons"].get("routing"), None);
+    }
+
+    /// 预设与 PUT 同一条防线：未知顶层字段 422，field 指向该 key。
+    #[test]
+    fn preset_rejects_unknown_top_level_fields() {
+        let (_dir, state) = state("preset-unknown");
+        let mode = preset_routing_sync(&state, json!({ "name": "fanout", "mode": "patch" }))
+            .expect_err("mode must be rejected");
+        assert_eq!(mode.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(mode.code(), "invalid_range");
+        assert_eq!(mode.field(), Some("mode"));
+        let foo = preset_routing_sync(&state, json!({ "name": "fanout", "foo": 1 }))
+            .expect_err("foo must be rejected");
+        assert_eq!(foo.field(), Some("foo"));
+        // 正常调用（只要一个带 role 的输出即可 fanout；没有 cells 时不新增任何格子）。
+        let mut model = state.model().snapshot().model;
+        crate::model::ensure_structure(&state, &mut model);
+        model.channels[0].role = Some("L".to_string());
+        state.model().save(model).expect("save model");
+        let ok = preset_routing_sync(&state, json!({ "name": "fanout", "request_id": "p-1" }))
+            .expect("a preset with only allowed fields must pass");
+        assert_eq!(ok["ok"], json!(true));
+        assert_eq!(ok["cells"], json!([]));
     }
 
     /// 未知顶层字段一律 422（mode:"patch" 这个坑的通用防线）。
