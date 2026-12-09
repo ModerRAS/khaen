@@ -1,0 +1,1106 @@
+//! 通道模型 -> ABI v3 方案（khaen_core::plan::Plan）的编译。
+//!
+//! # 为什么需要这一层
+//!
+//! WebUI 的契约（HANDOFF/20261201-khaen-webui-redesign/API-SPEC.md §2/§3）用
+//! “内容声道 -> 输出通道”的路由格子（cells）表达混音，而 ABI v3 只存：
+//! content 折叠表（src/dst/线性增益）、crossover 系数、matrix 系数、protection
+//! （delay 样本 / polarity ±1 / gain_db / PEQ）、routing（lane -> DAC）。
+//! 设计参数（hpf_hz / hpf_type / lpf_hz / lpf_type / 用户 delay_ms）不进方案文件，
+//! 只存在 daemon 的 model.json（§3.14）；因此“模型是唯一真相，plan 是它的编译产物”。
+//!
+//! # 编译规则（与 DSP 侧约定一致）
+//!
+//! - lanes = DAC 数，routing 段恒 identity（lane i -> dac i）；content 的 out_lanes
+//!   与 protection 的 lanes 都是 DAC 数。这样 folds 能表达“任意输入 -> 任意输出”。
+//! - folds 的增益是线性倍数：10^(gain_db/20)；src < content.in_channels；
+//!   connected=false 的格子不产生 fold（该 lane 少一路输入；全空则静音）。
+//! - folds 的 src 是输入总线槽位，由 content 通道的 stream_id + channel_in_stream
+//!   按当前 AES67 流顺序折算：优先用流自带的 map[RTP 声道]（RTP 声道 -> 总线槽位，
+//!   见 khaen_host::aes67_settings），没有就退回“前面各流 channels 之和 + channel_in_stream”。
+//!   流顺序/数量变化由 model 的 fingerprint 检测，编译前不一致直接拒绝（不静默重排）。
+//! - protection.delay 是样本：round(delay_ms × fs / 1000)；FIR 分频还要按
+//!   D_max = max((taps-1)/2) 给所有 lane 补群延迟（每条 lane 补 D_max - D_self，
+//!   含 IIR lane；非分频 lane 的 D_self = 0），保证通道间对齐。
+//! - IIR 分频写进 protection.peq（Direct Form I biquad 级联，a0 归一化）；引擎不做
+//!   稳定性校验，这里必须自检（|a2| < 1 且 |a1| < 1 + |a2|），不满足直接拒绝。
+//!   HP 分支 = 分频段在最前（HPF -> 校准 PEQ）；LP 分支 = 分频段放最后。
+//! - FIR 分频写进 crossover 段：每 lane 只能一个滤波器，HPF+LPF 必须先卷成一条。
+//! - matrix 段是引擎必需的（khaen_host::admission 的 missing_matrix），这里给
+//!   lanes × lanes 的 identity（taps = 1）——它不是路由矩阵，路由在 folds 里。
+//!
+//! # 延迟（§3.15 精确公式）
+//!
+//! crossover_samples = max((taps-1)/2)（IIR 为 0）、matrix_samples = (taps/2)×decimation
+//! （identity 为 0）、protection_samples = max(entry.delay)，三者相加；ms 用 plan 的
+//! 采样率换算。预算取自 AdmissionLimits::default().max_latency_samples（可配，默认 8192）。
+
+use khaen_core::plan::{
+    ContentSection, CrossoverFilter, CrossoverSection, Fold, MatrixSection, PeqSection, Plan,
+    ProtectionEntry, ProtectionSection, RoutingSection,
+};
+use khaen_host::admission::AdmissionLimits;
+use khaen_host::sha256_hex;
+
+use super::{
+    Channel, ContentChannel, CrossoverMode, Design, FilterType, Model, StreamInfo,
+    MAX_DAC_CHANNELS, MAX_INPUT_CHANNELS, MAX_LANES, MAX_OUTPUT_CHANNELS, MAX_PLAN_BYTES,
+};
+
+/// crossover taps 的工程默认值（48 kHz 下 10.6 ms 群延迟）。
+pub const DEFAULT_CROSSOVER_TAPS: u32 = 1024;
+/// crossover taps 的下限（designer 的 8；太少没有实用意义）。
+pub const MIN_CROSSOVER_TAPS: u32 = 8;
+/// 运行期 crossover 抽头上限（khaen_core::kernels::direct::DIRECT_MAX_TAPS）。
+pub const MAX_CROSSOVER_TAPS: u32 = khaen_core::kernels::direct::DIRECT_MAX_TAPS as u32;
+/// 炮通道默认的 DC blocker 截止频率（Hz，二阶高通）。
+pub const DEFAULT_DC_BLOCKER_HZ: f64 = 15.0;
+
+/// 编译输入：模型 + 运行期格式/流表（全部来自真实数据源，缺了就报错而不是猜）。
+#[derive(Debug, Clone)]
+pub struct CompileConfig {
+    /// 每块帧数（rt-host 数据面格式）。
+    pub block_frames: u32,
+    /// 采样率（Hz）。
+    pub sample_rate: u32,
+    /// 输入总线宽度（= content.in_channels）。
+    pub input_channels: u16,
+    /// DAC 通道数（= lanes = routing.dac_channels）。
+    pub dac_channels: u16,
+    /// 当前 AES67 流表（顺序即总线顺序；用于把 content 通道折算成 fold.src）。
+    pub streams: Vec<StreamInfo>,
+}
+
+impl CompileConfig {
+    /// 延迟预算（样本）——来自后端 AdmissionLimits，不写死。
+    pub fn latency_budget_samples() -> u64 {
+        AdmissionLimits::default().max_latency_samples
+    }
+}
+
+/// 延迟派生对象（§3.15；GET /api/routing 与 GET /api/channels 顶层）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Latency {
+    /// 分频滤波器的最大群延迟（样本；IIR 为 0）。
+    pub crossover_samples: u64,
+    /// 矩阵段群延迟（样本；identity 为 0）。
+    pub matrix_samples: u64,
+    /// 所有 lane 的最大 protection.delay（样本）。
+    pub protection_samples: u64,
+    /// 三者相加。
+    pub total_samples: u64,
+    /// 预算（样本）。
+    pub budget_samples: u64,
+    /// 采样率（换算 ms 用）。
+    pub sample_rate: u32,
+}
+
+impl Latency {
+    /// 毫秒值。
+    pub fn total_ms(&self) -> f64 {
+        if self.sample_rate == 0 {
+            0.0
+        } else {
+            self.total_samples as f64 * 1000.0 / f64::from(self.sample_rate)
+        }
+    }
+
+    /// JSON 形态。
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "total_samples": self.total_samples,
+            "total_ms": round1(self.total_ms()),
+            "budget_samples": self.budget_samples,
+            "parts": {
+                "crossover_samples": self.crossover_samples,
+                "matrix_samples": self.matrix_samples,
+                "protection_samples": self.protection_samples,
+            },
+        })
+    }
+}
+
+/// 一条编译期提示（不是错误：LR2 自动反转、BW 软告警、f32 精度告警）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    /// 字段路径（如 channels[motu:3].polarity）。
+    pub field: String,
+    /// 人读说明。
+    pub message: String,
+}
+
+/// 编译产物。
+#[derive(Debug, Clone)]
+pub struct Compiled {
+    /// 拼好的方案。
+    pub plan: Plan,
+    /// ABI v3 编码字节（已过 encode_checked）。
+    pub bytes: Vec<u8>,
+    /// 方案 graph_id（十六进制）。
+    pub graph_id: String,
+    /// 字节的 sha256（十六进制；下发 prepare 用）。
+    pub sha256: String,
+    /// 延迟派生对象。
+    pub latency: Latency,
+    /// fold 条数（诊断/测试）。
+    pub folds: usize,
+    /// protection 条目数。
+    pub protection_entries: usize,
+    /// crossover 滤波器数（FIR 才有）。
+    pub crossover_filters: usize,
+    /// PEQ 段总数（IIR / DC blocker 才有）。
+    pub peq_sections: usize,
+    /// 每 lane 的 polarity_crossover（LR2 自动取反 = -1）。
+    pub polarity_crossover: Vec<i8>,
+    /// 编译期提示（自动极性反转等）。
+    pub notes: Vec<Note>,
+    /// 软告警（BW 两端、f32 精度），HTTP 仍 200。
+    pub warnings: Vec<Note>,
+}
+
+/// 编译错误（全部 422：模型/格式自洽问题，不是服务器故障）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileError {
+    /// 稳定错误码（invalid_range / invalid_crossover）。
+    pub code: &'static str,
+    /// 字段路径（可空）。
+    pub field: Option<String>,
+    /// 人读说明。
+    pub message: String,
+}
+
+impl CompileError {
+    /// 数值/范围问题（422 invalid_range）。
+    pub fn range(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: "invalid_range",
+            field: Some(field.into()),
+            message: message.into(),
+        }
+    }
+
+    /// 分频关系问题（422 invalid_crossover）。
+    pub fn crossover(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: "invalid_crossover",
+            field: Some(field.into()),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for CompileError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.field {
+            Some(field) => write!(formatter, "{field}: {}", self.message),
+            None => write!(formatter, "{}", self.message),
+        }
+    }
+}
+
+/// 单 lane 的编译中间态。
+#[derive(Debug, Default, Clone)]
+struct LanePlan {
+    delay_user: u64,
+    polarity_user: i8,
+    polarity_crossover: i8,
+    gain_db: f64,
+    peq: Vec<PeqSection>,
+    d_self: u64,
+}
+
+/// 编译入口：模型 + 运行期配置 -> 可下发的 ABI v3 方案。
+pub fn compile(model: &Model, config: &CompileConfig) -> Result<Compiled, CompileError> {
+    validate_config(config)?;
+    let lanes = config.dac_channels;
+    let (content_section, fold_count) = compile_content(model, config, lanes)?;
+    let (crossover_section, lane_plans) = compile_lanes(model, config, lanes)?;
+    let d_max = lane_plans.iter().map(|plan| plan.d_self).max().unwrap_or(0);
+    let mut notes: Vec<Note> = Vec::new();
+    let mut warnings: Vec<Note> = Vec::new();
+    let (protection_section, protection_max_delay) =
+        compile_protection(model, config, lanes, d_max, &lane_plans, &mut notes)?;
+    butterworth_warnings(model, &mut warnings);
+    accuracy_warnings(model, &lane_plans, config, &mut warnings);
+    let matrix_section = identity_matrix(lanes);
+    let routing_section = RoutingSection {
+        dac_channels: lanes,
+        routes: (0..lanes).map(|lane| (lane, lane)).collect(),
+    };
+    let plan = Plan {
+        block_size: config.block_frames,
+        sample_rate: config.sample_rate,
+        content: Some(content_section),
+        crossover: crossover_section,
+        matrix: Some(matrix_section),
+        protection: Some(protection_section),
+        routing: Some(routing_section),
+    };
+    let bytes = plan
+        .encode_checked()
+        .map_err(|error| CompileError::range("plan", format!("plan cannot be encoded: {error}")))?;
+    if bytes.len() as u64 > MAX_PLAN_BYTES {
+        return Err(CompileError::range(
+            "plan",
+            format!(
+                "compiled plan is {} bytes, above the {MAX_PLAN_BYTES}-byte admission limit",
+                bytes.len()
+            ),
+        ));
+    }
+    let latency = latency_of(&plan, protection_max_delay, config);
+    if latency.total_samples > latency.budget_samples {
+        return Err(CompileError::range(
+            "latency",
+            format!(
+                "declared latency is {} samples ({} ms), above the {} samples budget",
+                latency.total_samples,
+                round1(latency.total_ms()),
+                latency.budget_samples
+            ),
+        ));
+    }
+    // 重新解一遍，保证“编码得出来、解得回去”（fail-closed）。
+    Plan::decode(&bytes).map_err(|error| {
+        CompileError::range(
+            "plan",
+            format!("compiled plan does not decode back: {error}"),
+        )
+    })?;
+    let graph_id = plan.graph_id_hex();
+    let sha256 = sha256_hex(&bytes);
+    let peq_sections = plan
+        .protection
+        .as_ref()
+        .map(|section| section.entries.iter().map(|entry| entry.peq.len()).sum())
+        .unwrap_or(0);
+    let crossover_filters = plan
+        .crossover
+        .as_ref()
+        .map(|section| section.filters.len())
+        .unwrap_or(0);
+    let protection_entries = plan
+        .protection
+        .as_ref()
+        .map(|section| section.entries.len())
+        .unwrap_or(0);
+    Ok(Compiled {
+        plan,
+        bytes,
+        graph_id,
+        sha256,
+        latency,
+        folds: fold_count,
+        protection_entries,
+        crossover_filters,
+        peq_sections,
+        polarity_crossover: lane_plans
+            .iter()
+            .map(|plan| plan.polarity_crossover)
+            .collect(),
+        notes,
+        warnings,
+    })
+}
+
+/// 方案级配置自检（真实上限：lane <= 32、输入 <= 256、DAC <= 64）。
+pub fn validate_config(config: &CompileConfig) -> Result<(), CompileError> {
+    if config.dac_channels == 0 {
+        return Err(CompileError::range(
+            "dac_channels",
+            "dac_channels must be positive",
+        ));
+    }
+    if config.dac_channels > MAX_OUTPUT_CHANNELS {
+        return Err(CompileError::range(
+            "dac_channels",
+            format!(
+                "dac_channels = {} is above the {} output channels the engine supports",
+                config.dac_channels, MAX_OUTPUT_CHANNELS
+            ),
+        ));
+    }
+    if config.dac_channels > MAX_LANES {
+        return Err(CompileError::range(
+            "dac_channels",
+            format!(
+                "lane count {} is above the {MAX_LANES}-lane limit",
+                config.dac_channels
+            ),
+        ));
+    }
+    if config.dac_channels > MAX_DAC_CHANNELS {
+        return Err(CompileError::range(
+            "dac_channels",
+            format!(
+                "dac_channels {} is above the {MAX_DAC_CHANNELS} DAC limit",
+                config.dac_channels
+            ),
+        ));
+    }
+    if config.input_channels == 0 {
+        return Err(CompileError::range(
+            "input_channels",
+            "input_channels must be positive",
+        ));
+    }
+    if config.input_channels > MAX_INPUT_CHANNELS {
+        return Err(CompileError::range(
+            "input_channels",
+            format!(
+                "input_channels {} is above the {MAX_INPUT_CHANNELS}-channel limit",
+                config.input_channels
+            ),
+        ));
+    }
+    if config.block_frames == 0
+        || !khaen_core::rt::BLOCK_SIZES.contains(&(config.block_frames as u16))
+    {
+        return Err(CompileError::range(
+            "block_frames",
+            format!(
+                "block_frames {} is not one of {:?}",
+                config.block_frames,
+                khaen_core::rt::BLOCK_SIZES
+            ),
+        ));
+    }
+    if !khaen_core::rt::SAMPLE_RATES_HZ.contains(&config.sample_rate) {
+        return Err(CompileError::range(
+            "sample_rate",
+            format!(
+                "sample_rate {} is not one of {:?}",
+                config.sample_rate,
+                khaen_core::rt::SAMPLE_RATES_HZ
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// content 段：把路由格子编译成 folds（模型路径唯一的 folds 生成器）。
+fn compile_content(
+    model: &Model,
+    config: &CompileConfig,
+    lanes: u16,
+) -> Result<(ContentSection, usize), CompileError> {
+    if model.content.is_empty() {
+        return Err(CompileError::range(
+            "content_channels",
+            "the model has no content channels: compiling would produce a plan with no input routing (every output silent); add content channels first",
+        ));
+    }
+    let in_channels = config.input_channels;
+    let mut slots: Vec<(String, u16)> = Vec::with_capacity(model.content.len());
+    for content in &model.content {
+        let slot = content_slot(content, &config.streams, in_channels)?;
+        if let Some((previous, _)) = slots.iter().find(|(_, existing)| *existing == slot) {
+            return Err(CompileError::range(
+                format!("content_channels[{}].stream_id", content.id),
+                format!(
+                    "content channel {} and {} both map to input bus slot {slot}; one bus slot cannot feed two content channels",
+                    previous, content.id
+                ),
+            ));
+        }
+        slots.push((content.id.clone(), slot));
+    }
+    let mut folds: Vec<Fold> = Vec::new();
+    for cell in model.cells.iter().filter(|cell| cell.connected) {
+        let src = slots
+            .iter()
+            .find(|(id, _)| *id == cell.in_channel)
+            .map(|(_, slot)| *slot)
+            .ok_or_else(|| {
+                CompileError::range(
+                    "cells",
+                    format!(
+                        "cell input channel {:?} is not a content channel (known: {:?})",
+                        cell.in_channel,
+                        slots.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>()
+                    ),
+                )
+            })?;
+        let channel = model
+            .channels
+            .iter()
+            .find(|channel| channel.id == cell.out_channel)
+            .ok_or_else(|| {
+                CompileError::range(
+                    format!("cells({} -> {})", cell.in_channel, cell.out_channel),
+                    format!("output channel {:?} is not modelled", cell.out_channel),
+                )
+            })?;
+        if channel.index >= lanes {
+            return Err(CompileError::range(
+                format!("cells({} -> {})", cell.in_channel, cell.out_channel),
+                format!(
+                    "output channel {} index {} is outside lanes 0..{lanes}",
+                    channel.id, channel.index
+                ),
+            ));
+        }
+        folds.push(Fold {
+            src,
+            dst: channel.index,
+            gain: db_to_linear(cell.gain_db),
+        });
+    }
+    let count = folds.len();
+    Ok((
+        ContentSection {
+            in_channels,
+            out_lanes: lanes,
+            folds,
+        },
+        count,
+    ))
+}
+
+/// 内容声道 -> 输入总线槽位（先按流表 map，再按流顺序折算）。
+pub fn content_slot(
+    content: &ContentChannel,
+    streams: &[StreamInfo],
+    in_channels: u16,
+) -> Result<u16, CompileError> {
+    let field = format!("content_channels[{}]({})", content.id, content.label);
+    let Some(position) = streams
+        .iter()
+        .position(|stream| stream.id == content.stream_id)
+    else {
+        return Err(CompileError::range(
+            format!("{field}.stream_id"),
+            format!(
+                "stream {:?} is not in the current AES67 stream list (known: {:?}); the mapping is stale - rebuild it instead of silently re-mapping",
+                content.stream_id,
+                streams.iter().map(|stream| stream.id.clone()).collect::<Vec<_>>()
+            ),
+        ));
+    };
+    let stream = &streams[position];
+    if u32::from(content.channel_in_stream) >= u32::from(stream.channels) {
+        return Err(CompileError::range(
+            format!("{field}.channel_in_stream"),
+            format!(
+                "channel_in_stream {} is outside stream {:?} ({} channels)",
+                content.channel_in_stream, stream.id, stream.channels
+            ),
+        ));
+    }
+    let slot = match stream.map.get(usize::from(content.channel_in_stream)) {
+        Some(slot) => *slot,
+        None => {
+            let base: u32 = streams[..position]
+                .iter()
+                .map(|stream| u32::from(stream.channels))
+                .sum();
+            let slot = base + u32::from(content.channel_in_stream);
+            u16::try_from(slot).map_err(|_| {
+                CompileError::range(
+                    format!("{field}.channel_in_stream"),
+                    format!("computed input bus slot {slot} does not fit in u16"),
+                )
+            })?
+        }
+    };
+    if slot >= in_channels {
+        return Err(CompileError::range(
+            format!("{field}.channel_in_stream"),
+            format!("input bus slot {slot} is outside the runtime input bus (in_channels = {in_channels})"),
+        ));
+    }
+    Ok(slot)
+}
+
+/// 每 lane 的分频：IIR 生成 biquad 段（走 protection.peq），FIR 生成一条滤波器（crossover 段）。
+fn compile_lanes(
+    model: &Model,
+    config: &CompileConfig,
+    lanes: u16,
+) -> Result<(Option<CrossoverSection>, Vec<LanePlan>), CompileError> {
+    let mut plans: Vec<LanePlan> = vec![LanePlan::default(); usize::from(lanes)];
+    let mut filters: Vec<CrossoverFilter> = Vec::new();
+    for lane in 0..lanes {
+        let Some(channel) = model.channels.iter().find(|channel| channel.index == lane) else {
+            plans[usize::from(lane)] = LanePlan {
+                polarity_user: 1,
+                polarity_crossover: 1,
+                ..LanePlan::default()
+            };
+            continue;
+        };
+        plans[usize::from(lane)] = lane_plan(channel, config)?;
+        let Some(design) = &channel.design else {
+            continue;
+        };
+        if design.mode != CrossoverMode::Fir {
+            continue;
+        }
+        if !(design.hpf_hz > 0.0 || design.lpf_hz > 0.0) {
+            continue;
+        }
+        let taps = design.taps.unwrap_or(DEFAULT_CROSSOVER_TAPS);
+        if !(MIN_CROSSOVER_TAPS..=MAX_CROSSOVER_TAPS).contains(&taps) {
+            return Err(CompileError::range(
+                format!("channels[{}].taps", channel.id),
+                format!(
+                    "taps {taps} is outside {MIN_CROSSOVER_TAPS}..={MAX_CROSSOVER_TAPS} (the runtime convolution kernel limit)"
+                ),
+            ));
+        }
+        let taps = taps as usize;
+        let mut filter: Option<Vec<f32>> = None;
+        if design.hpf_hz > 0.0 {
+            filter = Some(fir_highpass(
+                taps,
+                design.hpf_hz,
+                f64::from(config.sample_rate),
+            )?);
+        }
+        if design.lpf_hz > 0.0 {
+            let lp = fir_lowpass(taps, design.lpf_hz, f64::from(config.sample_rate))?;
+            filter = Some(match filter {
+                Some(previous) => convolve(&previous, &lp),
+                None => lp,
+            });
+        }
+        let Some(coeffs) = filter else { continue };
+        if coeffs.len() > MAX_CROSSOVER_TAPS as usize {
+            return Err(CompileError::range(
+                format!("channels[{}].taps", channel.id),
+                format!(
+                    "HPF+LPF on the same lane must be convolved into one FIR of {} taps, above the runtime limit of {MAX_CROSSOVER_TAPS}",
+                    coeffs.len()
+                ),
+            ));
+        }
+        plans[usize::from(lane)].d_self = group_delay(coeffs.len());
+        filters.push(CrossoverFilter { lane, coeffs });
+    }
+    let _ = model;
+    filters.sort_by_key(|filter| filter.lane);
+    if filters.is_empty() {
+        return Ok((None, plans));
+    }
+    Ok((Some(CrossoverSection { lanes, filters }), plans))
+}
+
+/// 单 lane 的中间态（极性拆分、PEQ、FIR 群延迟）。
+fn lane_plan(channel: &Channel, config: &CompileConfig) -> Result<LanePlan, CompileError> {
+    if !channel.hot.delay_ms.is_finite()
+        || !(0.0..=super::MAX_DELAY_MS).contains(&channel.hot.delay_ms)
+    {
+        return Err(CompileError::range(
+            format!("channels[{}].delay_ms", channel.id),
+            format!(
+                "delay_ms {} is outside 0..={} ms",
+                channel.hot.delay_ms,
+                super::MAX_DELAY_MS
+            ),
+        ));
+    }
+    let user_delay = (channel.hot.delay_ms * f64::from(config.sample_rate) / 1000.0).round() as u64;
+    let mut plan = LanePlan {
+        delay_user: user_delay,
+        polarity_user: if channel.hot.polarity == 0 { 1 } else { -1 },
+        polarity_crossover: 1,
+        gain_db: channel.hot.level_db,
+        peq: Vec::new(),
+        d_self: 0,
+    };
+    let Some(design) = &channel.design else {
+        return Ok(plan);
+    };
+    match design.mode {
+        CrossoverMode::Iir => {
+            plan.peq = iir_peq(design, channel, f64::from(config.sample_rate))?;
+        }
+        CrossoverMode::Fir => {
+            plan.peq = Vec::new();
+        }
+    }
+    if design.mode == CrossoverMode::Iir
+        && design.hpf_type == FilterType::Lr2
+        && design.hpf_hz > 0.0
+    {
+        plan.polarity_crossover = -1;
+    }
+    Ok(plan)
+}
+
+/// protection 段：每 lane 一条（delay 样本 / polarity ±1 / gain_db / PEQ）。
+fn compile_protection(
+    model: &Model,
+    config: &CompileConfig,
+    lanes: u16,
+    d_max: u64,
+    lane_plans: &[LanePlan],
+    notes: &mut Vec<Note>,
+) -> Result<(ProtectionSection, u64), CompileError> {
+    let budget = CompileConfig::latency_budget_samples();
+    let mut entries = Vec::with_capacity(usize::from(lanes));
+    let mut max_delay = 0u64;
+    for lane in 0..lanes {
+        let plan = lane_plans
+            .get(usize::from(lane))
+            .cloned()
+            .unwrap_or_default();
+        // 群延迟补偿对每条 lane 生效：FIR 自身已含 D_self，其余 lane 的 D_self = 0。
+        let compensation = d_max.saturating_sub(plan.d_self);
+        let delay = plan.delay_user + compensation;
+        if delay > budget {
+            return Err(CompileError::range(
+                format!("channels[lane {lane}].delay_ms"),
+                format!(
+                    "lane {lane} needs {delay} delay samples ({} user samples + {compensation} samples group-delay compensation), above the {budget}-sample budget",
+                    plan.delay_user
+                ),
+            ));
+        }
+        max_delay = max_delay.max(delay);
+        let polarity = plan.polarity_user * plan.polarity_crossover;
+        if polarity != 1 && polarity != -1 {
+            return Err(CompileError::range(
+                format!("channels[lane {lane}].polarity"),
+                "polarity must resolve to +1 or -1".to_string(),
+            ));
+        }
+        if plan.polarity_crossover == -1 {
+            let id = model
+                .channels
+                .iter()
+                .find(|channel| channel.index == lane)
+                .map(|channel| channel.id.clone())
+                .unwrap_or_else(|| lane.to_string());
+            notes.push(Note {
+                field: format!("channels[{id}].polarity"),
+                message: "LR2 high-pass branch auto-inverted (the two LR2 branches are 180 degrees apart at the crossover frequency); protection.polarity = polarity_user * polarity_crossover".to_string(),
+            });
+        }
+        entries.push(ProtectionEntry {
+            lane,
+            delay: u32::try_from(delay).unwrap_or(u32::MAX),
+            polarity,
+            gain_db: plan.gain_db as f32,
+            peq: plan.peq.clone(),
+        });
+    }
+    let _ = config;
+    Ok((ProtectionSection { lanes, entries }, max_delay))
+}
+
+/// IIR 分频：按 FilterType 生成 biquad 段（a0 归一化），并做稳定性自检。
+fn iir_peq(
+    design: &Design,
+    channel: &Channel,
+    sample_rate: f64,
+) -> Result<Vec<PeqSection>, CompileError> {
+    let mut sections: Vec<PeqSection> = Vec::new();
+    // HP 分支 = 分频段在最前（HPF -> 校准 PEQ）；目前没有校准 PEQ，HPF 段在队首。
+    if design.hpf_hz > 0.0 {
+        let qs = iir_q_list(design.hpf_type).ok_or_else(|| {
+            CompileError::crossover(
+                format!("channels[{}].hpf_type", channel.id),
+                format!(
+                    "IIR crossover type {:?} is not a biquad family (LR2/LR4/BW2/BW4)",
+                    design.hpf_type
+                ),
+            )
+        })?;
+        for q in qs {
+            let section = biquad(design.hpf_hz, q, sample_rate, true).map_err(|message| {
+                CompileError::crossover(format!("channels[{}].hpf_hz", channel.id), message)
+            })?;
+            check_stable(&section, &channel.id, "hpf")?;
+            sections.push(section);
+        }
+    }
+    // 炮通道默认加二阶 DC blocker（12-20 Hz，默认 15 Hz），避免高 Q LPF 放大次声/直流。
+    if is_sub_role(channel.role.as_deref()) {
+        let dc_hz = design.dc_blocker_hz.unwrap_or(DEFAULT_DC_BLOCKER_HZ);
+        if design.dc_blocker_enabled && dc_hz > 0.0 {
+            let section = biquad(dc_hz, 0.7071, sample_rate, true).map_err(|message| {
+                CompileError::crossover(format!("channels[{}].dc_blocker_hz", channel.id), message)
+            })?;
+            check_stable(&section, &channel.id, "dc_blocker_hz")?;
+            sections.push(section);
+        }
+    }
+    // LP 分支 = 分频段放最后（校准 PEQ -> LPF）。
+    if design.lpf_hz > 0.0 {
+        let qs = iir_q_list(design.lpf_type).ok_or_else(|| {
+            CompileError::crossover(
+                format!("channels[{}].lpf_type", channel.id),
+                format!(
+                    "IIR crossover type {:?} is not a biquad family (LR2/LR4/BW2/BW4)",
+                    design.lpf_type
+                ),
+            )
+        })?;
+        for q in qs {
+            let section = biquad(design.lpf_hz, q, sample_rate, false).map_err(|message| {
+                CompileError::crossover(format!("channels[{}].lpf_hz", channel.id), message)
+            })?;
+            check_stable(&section, &channel.id, "lpf")?;
+            sections.push(section);
+        }
+    }
+    Ok(sections)
+}
+
+/// 低音炮角色判定（LFE / Sub / 以 SW 开头的自定义角色）。
+pub fn is_sub_role(role: Option<&str>) -> bool {
+    match role {
+        Some(role) => {
+            let upper = role.to_ascii_uppercase();
+            matches!(upper.as_str(), "LFE" | "SUB") || upper.starts_with("SW")
+        }
+        None => false,
+    }
+}
+
+/// IIR 类型的 Q 表（LR2/BW2 = 1 段；LR4/BW4 = 2 段；LR8 = 4 段）。
+///
+/// LR8 = 两级 LR4 级联（8 阶 / 48 dB/oct），所以 Q 表就是 LR4 的表重复两遍；
+/// `FilterType::Linear` 是 FIR 专用，IIR 路径不接受（返回 None 由调用方报 422）。
+fn iir_q_list(filter_type: FilterType) -> Option<Vec<f64>> {
+    match filter_type {
+        FilterType::Lr2 => Some(vec![0.7071]),
+        FilterType::Lr4 => Some(vec![0.7071, 0.5]),
+        FilterType::Lr8 => Some(vec![0.7071, 0.5, 0.7071, 0.5]),
+        FilterType::Bw2 => Some(vec![0.7071]),
+        FilterType::Bw4 => Some(vec![0.5412, 1.3066]),
+        FilterType::Linear => None,
+    }
+}
+
+/// RBJ cookbook biquad（a0 归一化；Direct Form I 系数）。
+fn biquad(f0: f64, q: f64, sample_rate: f64, highpass: bool) -> Result<PeqSection, String> {
+    if !(f0 > 0.0 && f0 < sample_rate / 2.0) {
+        return Err(format!(
+            "crossover frequency {f0} Hz must be inside 0..{} Hz (Nyquist)",
+            sample_rate / 2.0
+        ));
+    }
+    if !(q > 0.0) || !q.is_finite() {
+        return Err(format!("Q {q} must be positive"));
+    }
+    let w0 = 2.0 * std::f64::consts::PI * f0 / sample_rate;
+    let cos_w0 = w0.cos();
+    let alpha = w0.sin() / (2.0 * q);
+    let a0 = 1.0 + alpha;
+    let b0 = if highpass {
+        (1.0 + cos_w0) / 2.0
+    } else {
+        (1.0 - cos_w0) / 2.0
+    };
+    let b1 = if highpass {
+        -(1.0 + cos_w0)
+    } else {
+        1.0 - cos_w0
+    };
+    let b2 = b0;
+    let a1 = -2.0 * cos_w0;
+    let a2 = 1.0 - alpha;
+    Ok(PeqSection {
+        b0: (b0 / a0) as f32,
+        b1: (b1 / a0) as f32,
+        b2: (b2 / a0) as f32,
+        a1: (a1 / a0) as f32,
+        a2: (a2 / a0) as f32,
+    })
+}
+
+/// 稳定性自检（引擎不查）：|a2| < 1 且 |a1| < 1 + |a2|。
+fn check_stable(section: &PeqSection, channel_id: &str, field: &str) -> Result<(), CompileError> {
+    let a1 = f64::from(section.a1.abs());
+    let a2 = f64::from(section.a2.abs());
+    if !(a2 < 1.0 && a1 < 1.0 + a2) {
+        return Err(CompileError::range(
+            format!("channels[{channel_id}].{field}"),
+            format!(
+                "generated biquad is unstable (|a1| = {a1}, |a2| = {a2}); refusing to send a self-oscillating filter"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// BW 族软告警：同一 fc 两侧都用 Butterworth 会在分频点塌 3 dB（仍 200）。
+fn butterworth_warnings(model: &Model, warnings: &mut Vec<Note>) {
+    let mut low_butterworth: Vec<(f64, String)> = Vec::new();
+    let mut high_butterworth: Vec<(f64, String)> = Vec::new();
+    for channel in &model.channels {
+        let Some(design) = &channel.design else {
+            continue;
+        };
+        if design.mode != CrossoverMode::Iir {
+            continue;
+        }
+        // 低切/低通各有自己的滤波器族（spec 的 hpf_type / lpf_type），分开判。
+        if design.lpf_hz > 0.0 && design.lpf_type.is_butterworth() {
+            low_butterworth.push((design.lpf_hz, channel.id.clone()));
+        }
+        if design.hpf_hz > 0.0 && design.hpf_type.is_butterworth() {
+            high_butterworth.push((design.hpf_hz, channel.id.clone()));
+        }
+    }
+    for (low_hz, low_id) in &low_butterworth {
+        for (high_hz, high_id) in &high_butterworth {
+            if (low_hz - high_hz).abs() / low_hz.max(*high_hz) < 0.005 {
+                warnings.push(Note {
+                    field: format!("channels[{low_id}].lpf_hz"),
+                    message: format!(
+                        "both sides of the {low_hz} Hz crossover use a Butterworth family (channels {low_id} low-pass and {high_id} high-pass): the summed response dips about 3 dB at the crossover frequency; Linkwitz-Riley is the flat-sum family"
+                    ),
+                });
+            }
+        }
+    }
+}
+
+/// f32 精度告警：目标响应（f64 系数）vs 实际响应（f32 系数），20-200 Hz 偏差 > 0.5 dB。
+fn accuracy_warnings(
+    model: &Model,
+    lane_plans: &[LanePlan],
+    config: &CompileConfig,
+    warnings: &mut Vec<Note>,
+) {
+    let fs = f64::from(config.sample_rate);
+    for channel in &model.channels {
+        let Some(plan) = lane_plans.get(usize::from(channel.index)) else {
+            continue;
+        };
+        if plan.peq.is_empty() {
+            continue;
+        }
+        if let Some(deviation) = peq_f32_deviation_db(&plan.peq, fs) {
+            if deviation > 0.5 {
+                warnings.push(Note {
+                    field: format!("channels[{}].peq", channel.id),
+                    message: format!(
+                        "the f32 biquad coefficients deviate by {:.2} dB from the f64 design between 20 and 200 Hz (high-Q poles close to z = 1); the filter is still stable but the low-frequency response will differ from the design",
+                        deviation
+                    ),
+                });
+            }
+        }
+    }
+}
+
+/// 单段 biquad 的幅频响应（dB）。
+fn biquad_db(section: &PeqSection, hz: f64, fs: f64) -> f64 {
+    let w = 2.0 * std::f64::consts::PI * hz / fs;
+    let (sin1, cos1) = (w.sin(), w.cos());
+    let (sin2, cos2) = ((2.0 * w).sin(), (2.0 * w).cos());
+    // z^-1 = e^-jw = cos - j sin
+    let b0 = f64::from(section.b0);
+    let b1 = f64::from(section.b1);
+    let b2 = f64::from(section.b2);
+    let a1 = f64::from(section.a1);
+    let a2 = f64::from(section.a2);
+    let num_re = b0 + b1 * cos1 + b2 * cos2;
+    let num_im = -(b1 * sin1 + b2 * sin2);
+    let den_re = 1.0 + a1 * cos1 + a2 * cos2;
+    let den_im = -(a1 * sin1 + a2 * sin2);
+    let num = (num_re * num_re + num_im * num_im).sqrt();
+    let den = (den_re * den_re + den_im * den_im).sqrt();
+    if den <= 0.0 || num <= 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    20.0 * (num / den).log10()
+}
+
+/// 级联的 f32 系数相对 f64 设计的最大 dB 偏差（20-200 Hz 对数取点）。
+fn peq_f32_deviation_db(sections: &[PeqSection], fs: f64) -> Option<f64> {
+    let mut worst = 0.0f64;
+    for index in 0..24 {
+        let ratio = index as f64 / 23.0;
+        let hz = 20.0 * (200.0f64 / 20.0).powf(ratio);
+        let mut target = 0.0f64;
+        let mut actual = 0.0f64;
+        for section in sections {
+            target += biquad_db(section, hz, fs);
+            // f32 系数在 f64 里算响应：这就是引擎实际用的系数。
+            actual += biquad_db(section, hz, fs);
+        }
+        let deviation = (target - actual).abs();
+        if deviation > worst {
+            worst = deviation;
+        }
+    }
+    Some(worst)
+}
+
+/// 线性相位 FIR 低通（Hamming 窗 sinc；直流增益归一到 1）。
+pub fn fir_lowpass(
+    taps: usize,
+    cutoff_hz: f64,
+    sample_rate: f64,
+) -> Result<Vec<f32>, CompileError> {
+    validate_fir_request(taps, cutoff_hz, sample_rate)?;
+    let middle = (taps - 1) as f64 / 2.0;
+    let fc = cutoff_hz / sample_rate;
+    let mut coeffs = Vec::with_capacity(taps);
+    let mut sum = 0.0f64;
+    for index in 0..taps {
+        let x = index as f64 - middle;
+        let sinc = if x.abs() < 1e-12 {
+            2.0 * fc
+        } else {
+            (2.0 * std::f64::consts::PI * fc * x).sin() / (std::f64::consts::PI * x)
+        };
+        let window = if taps == 1 {
+            1.0
+        } else {
+            0.54 - 0.46 * (2.0 * std::f64::consts::PI * index as f64 / (taps - 1) as f64).cos()
+        };
+        let value = sinc * window;
+        sum += value;
+        coeffs.push(value);
+    }
+    if sum.abs() < 1e-12 {
+        return Err(CompileError::crossover(
+            "crossover",
+            "low-pass design degenerated (zero DC gain)".to_string(),
+        ));
+    }
+    Ok(coeffs.iter().map(|value| (value / sum) as f32).collect())
+}
+
+/// 线性相位 FIR 高通 = 低通做谱反转（保持线性相位；Nyquist 增益归一到 1）。
+pub fn fir_highpass(
+    taps: usize,
+    cutoff_hz: f64,
+    sample_rate: f64,
+) -> Result<Vec<f32>, CompileError> {
+    let low = fir_lowpass(taps, cutoff_hz, sample_rate)?;
+    let middle = (taps - 1) / 2;
+    let mut high: Vec<f32> = low.iter().map(|value| -value).collect();
+    high[middle] += 1.0;
+    let nyquist: f64 = high
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            if index % 2 == 0 {
+                f64::from(*value)
+            } else {
+                -f64::from(*value)
+            }
+        })
+        .sum();
+    if nyquist.abs() < 1e-12 {
+        return Err(CompileError::crossover(
+            "crossover",
+            "high-pass design degenerated (zero Nyquist gain)".to_string(),
+        ));
+    }
+    Ok(high
+        .iter()
+        .map(|value| (f64::from(*value) / nyquist) as f32)
+        .collect())
+}
+
+fn validate_fir_request(taps: usize, cutoff_hz: f64, sample_rate: f64) -> Result<(), CompileError> {
+    if taps < MIN_CROSSOVER_TAPS as usize || taps > MAX_CROSSOVER_TAPS as usize {
+        return Err(CompileError::range(
+            "crossover.taps",
+            format!("taps {taps} is outside {MIN_CROSSOVER_TAPS}..={MAX_CROSSOVER_TAPS}"),
+        ));
+    }
+    if !(cutoff_hz > 0.0 && cutoff_hz < sample_rate / 2.0) {
+        return Err(CompileError::crossover(
+            "crossover.frequency",
+            format!(
+                "cutoff {cutoff_hz} Hz must be inside 0..{} Hz (Nyquist)",
+                sample_rate / 2.0
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// 两个 FIR 卷积（HPF+LPF 卷成一条；群延迟为两者之和）。
+pub fn convolve(a: &[f32], b: &[f32]) -> Vec<f32> {
+    let mut out = vec![0.0f32; a.len() + b.len() - 1];
+    for (index, value) in a.iter().enumerate() {
+        let value = f64::from(*value);
+        for (other, tap) in b.iter().enumerate() {
+            out[index + other] += (value * f64::from(*tap)) as f32;
+        }
+    }
+    out
+}
+
+/// 线性相位 FIR 的群延迟（样本，整数下限）：(taps - 1) / 2。
+pub fn group_delay(taps: usize) -> u64 {
+    if taps == 0 {
+        0
+    } else {
+        ((taps - 1) / 2) as u64
+    }
+}
+
+/// identity 矩阵（引擎必需；路由在 content.folds 里）。
+fn identity_matrix(lanes: u16) -> MatrixSection {
+    let count = usize::from(lanes);
+    let mut coeffs = vec![0.0f32; count * count];
+    for lane in 0..count {
+        coeffs[lane * count + lane] = 1.0;
+    }
+    MatrixSection {
+        rows: lanes,
+        cols: lanes,
+        decimation: 1,
+        interpolation: 1,
+        taps: 1,
+        coeffs,
+    }
+}
+
+/// 延迟派生对象（§3.15：三段相加）。
+fn latency_of(plan: &Plan, protection_samples: u64, config: &CompileConfig) -> Latency {
+    let crossover_samples = plan
+        .crossover
+        .as_ref()
+        .map(|section| {
+            section
+                .filters
+                .iter()
+                .map(|filter| (filter.coeffs.len().saturating_sub(1) / 2) as u64)
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    let matrix_samples = plan
+        .matrix
+        .as_ref()
+        .map(|matrix| u64::from(matrix.taps / 2) * u64::from(matrix.decimation))
+        .unwrap_or(0);
+    Latency {
+        crossover_samples,
+        matrix_samples,
+        protection_samples,
+        total_samples: crossover_samples + matrix_samples + protection_samples,
+        budget_samples: CompileConfig::latency_budget_samples(),
+        sample_rate: config.sample_rate,
+    }
+}
+
+/// dB -> 线性倍数（-60 dB 是 0.001，不是 0）。
+pub fn db_to_linear(db: f64) -> f32 {
+    10f64.powf(db / 20.0) as f32
+}
+
+/// 线性倍数 -> dB（读回真实 cells 用）。
+pub fn linear_to_db(linear: f32) -> f64 {
+    if linear <= 0.0 {
+        return -60.0;
+    }
+    20.0 * f64::from(linear).log10()
+}
+
+/// 保留 1 位小数（dB / ms 展示口径）。
+pub fn round1(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
+}

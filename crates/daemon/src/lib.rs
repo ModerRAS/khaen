@@ -97,6 +97,10 @@ pub mod device;
 /// daemon → rt-host 控制通道代理（T70f-b）：契约 B 行 JSON 客户端 + 诚实降级。
 pub mod host_link;
 mod meta;
+/// 通道模型（model.json）：WebUI 新契约的唯一真相（路由表 / 通道属性 / 低音 / 版本 / 幂等）。
+///
+/// 纯显式路由：每个 connected cell 编译成一条 `Fold`，不做 audio_profile 的自动推导。
+pub mod model;
 /// MOTU UltraLite-mk5 控制面（独立可选模块）：/api/motu 检测 + 两阶段音量；**不参与输出/mute/校准**。
 pub mod motu;
 /// M4 方案 REST（T55）：POST /api/plan/upload、GET /api/plan/history。
@@ -226,6 +230,8 @@ pub struct DaemonState {
     motu: motu::MotuHub,
     /// 音频通道 profile（T71）：已保存 profile（audio-profile.json）+ prepare 草稿。
     audio_profile: audio_profile::AudioProfileStore,
+    /// 通道模型（model.json）：路由表 / 通道属性 / 低音 / config_version / 24h 幂等表。
+    model: model::ModelStore,
     /// 通道识别测试音（T71）：服务端安全门配置 + 可注入墙钟（生产由 main 从环境变量解析）。
     speaker_test: speaker_test::SpeakerTestRuntime,
 }
@@ -267,6 +273,7 @@ impl DaemonState {
             // Windows/无设备时检测如实 detected=false，不建立任何连接。
             motu: motu::MotuHub::new(std::sync::Arc::new(motu::NativeMotu::default())),
             audio_profile: audio_profile::AudioProfileStore::new(&state_dir),
+            model: model::ModelStore::new(&state_dir),
             speaker_test: speaker_test::SpeakerTestRuntime::new(
                 speaker_test::SpeakerTestConfig::disabled_default(),
             ),
@@ -321,6 +328,11 @@ impl DaemonState {
     /// 音频通道 profile 存储（/api/audio-profile 与 /api/channels 的角色加法字段使用）。
     pub fn audio_profile(&self) -> &audio_profile::AudioProfileStore {
         &self.audio_profile
+    }
+
+    /// 通道模型存储（/api/routing、/api/channels、/api/limits、/api/bass 的真相来源）。
+    pub fn model(&self) -> &model::ModelStore {
+        &self.model
     }
 
     /// 测试音运行时配置（/api/speaker-test 安全门与 /api/meta 能力条目使用）。

@@ -1,0 +1,1280 @@
+//! 控制面通道模型（model）：WebUI 新契约的唯一真相。
+//!
+//! # 为什么有这一层
+//!
+//! ABI v3 的 crossover 段只存系数、不存 hpf_hz/hpf_type，protection 段只存样本延迟，
+//! content 段只有 (src, dst, 线性增益)。因此“低切 80 Hz / LR4”这类**设计参数**只能由
+//! daemon 自己保存（API-SPEC §3.14）。本模块持有：
+//!
+//! - 内容声道（content channels，id = c0..）：来自当前 AES67 流表的流内通道；
+//! - 输出通道（output channels，id = motu:0..）：每 DAC 一条，含热参数与结构参数；
+//! - 路由格子（cells）：内容声道 -> 输出通道的显式增益表，**没有隐式推导**；
+//! - 低音分配关系与按角色的分频设计；
+//! - 版本号（config_version）、fingerprint（流表/格式指纹）、24h 幂等表。
+//!
+//! # 写入语义
+//!
+//! 所有写接口走同一条管线：校验 -> 乐观锁（expected_version）-> 幂等（request_id）->
+//! 改候选模型 -> 编译（model::compile）-> 落盘 -> 既有 prepare/commit 下发；下发失败
+//! 回滚 model.json 并返回 apply_failed。校验失败不做任何部分写入。
+//!
+//! # 读语义
+//!
+//! 读不到的数据一律 null + reasons，不编数值：模型缺失/损坏时 GET 仍 200（结构化降级），
+//! 写请求则 fail-closed（不会覆盖读不懂的文件）。
+
+use std::collections::BTreeMap;
+
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use crate::host_link::{Target, WireReply};
+use crate::DaemonState;
+
+pub mod compile;
+pub mod store;
+
+pub use compile::{compile, CompileConfig, CompileError, Compiled, Latency, Note};
+pub use store::{ModelStore, StoreError};
+
+/// model.json 的 schema。
+pub const MODEL_SCHEMA: &str = "khaen-model/v1";
+/// 输出源（DAC 设备）在通道 id 里的 sink 前缀。
+pub const DEFAULT_SINK_ID: &str = "motu";
+/// 输入通道上限（admission 默认 max_input_channels）。
+pub const MAX_INPUT_CHANNELS: u16 = 256;
+/// DAC 通道上限（admission 默认 max_dac_channels）。
+pub const MAX_DAC_CHANNELS: u16 = 64;
+/// lane 上限（admission 默认 max_lanes）。
+pub const MAX_LANES: u16 = 32;
+/// 引擎实际支持的输出通道数（khaen_core::rt::MAX_OUTPUT_CHANNELS）。
+pub const MAX_OUTPUT_CHANNELS: u16 = khaen_core::rt::MAX_OUTPUT_CHANNELS as u16;
+/// 方案文件上限（admission 默认 max_plan_bytes）。
+pub const MAX_PLAN_BYTES: u64 = 4 * 1024 * 1024;
+/// 用户延迟上限（ms，契约 §2）。
+pub const MAX_DELAY_MS: f64 = 50.0;
+/// 电平范围（dB，契约 §2）。
+pub const MIN_LEVEL_DB: f64 = -30.0;
+/// 电平范围上限（dB，契约 §2）。
+pub const MAX_LEVEL_DB: f64 = 10.0;
+/// 单格增益范围（dB，契约 §2：-60 只是“静音但连接”）。
+pub const MIN_CELL_GAIN_DB: f64 = -60.0;
+/// 单格增益上限（dB）。
+pub const MAX_CELL_GAIN_DB: f64 = 0.0;
+/// 主箱低切上限（Hz，契约 §3.7）。
+pub const MAIN_HPF_MAX_HZ: f64 = 200.0;
+/// 炮低通上限（Hz，契约 §3.7）。
+pub const SUB_LPF_MAX_HZ: f64 = 300.0;
+/// 幂等键存活时间（24h，契约 §3.3）。
+pub const IDEMPOTENCY_TTL_SECS: u64 = 24 * 60 * 60;
+
+/// 参数来源（契约 §2 的 Source）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    /// 出厂/默认。
+    #[default]
+    Default,
+    /// 校准写入。
+    Calibration,
+    /// 用户手改。
+    Manual,
+}
+
+impl Source {
+    /// 稳定字符串。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Calibration => "calibration",
+            Self::Manual => "manual",
+        }
+    }
+}
+
+/// 分频滤波器族（契约 §2 的 hpf_type/lpf_type）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FilterType {
+    /// Linkwitz-Riley 2 阶。
+    #[serde(rename = "LR2")]
+    Lr2,
+    /// Linkwitz-Riley 4 阶。
+    #[serde(rename = "LR4")]
+    Lr4,
+    /// Linkwitz-Riley 8 阶。
+    #[serde(rename = "LR8")]
+    Lr8,
+    /// Butterworth 2 阶。
+    #[serde(rename = "BW2")]
+    Bw2,
+    /// Butterworth 4 阶。
+    #[serde(rename = "BW4")]
+    Bw4,
+    /// 线性相位（只有 FIR 有意义）。
+    #[serde(rename = "linear")]
+    Linear,
+}
+
+impl FilterType {
+    /// 阶数（LR2/BW2 = 2，LR4/BW4 = 4，LR8 = 8，linear = 0）。
+    pub fn order(self) -> u32 {
+        match self {
+            Self::Lr2 | Self::Bw2 => 2,
+            Self::Lr4 | Self::Bw4 => 4,
+            Self::Lr8 => 8,
+            Self::Linear => 0,
+        }
+    }
+
+    /// 是否 Linkwitz-Riley 族。
+    pub fn is_lr(self) -> bool {
+        matches!(self, Self::Lr2 | Self::Lr4 | Self::Lr8)
+    }
+
+    /// 是否偶数阶 Butterworth（BW2/BW4）。
+    pub fn is_butterworth(self) -> bool {
+        matches!(self, Self::Bw2 | Self::Bw4)
+    }
+
+    /// 字符串（响应里用）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lr2 => "LR2",
+            Self::Lr4 => "LR4",
+            Self::Lr8 => "LR8",
+            Self::Bw2 => "BW2",
+            Self::Bw4 => "BW4",
+            Self::Linear => "linear",
+        }
+    }
+}
+
+/// 分频实现模式（§v8：IIR 默认，FIR 可选）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CrossoverMode {
+    /// biquad 级联（写 protection.peq，无群延迟预算）。
+    #[default]
+    Iir,
+    /// 线性相位 FIR（写 crossover 段，D=(taps-1)/2 要补偿）。
+    Fir,
+}
+
+impl CrossoverMode {
+    /// 稳定字符串。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Iir => "iir",
+            Self::Fir => "fir",
+        }
+    }
+}
+
+/// 热参数（将来可走 L2 参数块；改它不需要重算系数）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Hot {
+    /// 用户/校准设定的极性（0 = 正相，1 = 反相）。
+    #[serde(default)]
+    pub polarity: u8,
+    /// 分频/自动补偿产生的极性因子（+1 / -1；与 polarity 分开存，测量页要看 effective）。
+    #[serde(default = "one_i8")]
+    pub polarity_crossover: i8,
+    /// 延迟（ms，0..=50）。
+    #[serde(default)]
+    pub delay_ms: f64,
+    /// 电平（dB，-30..=10）。
+    #[serde(default)]
+    pub level_db: f64,
+    /// 参数来源。
+    #[serde(default)]
+    pub source: Source,
+}
+
+fn one_i8() -> i8 {
+    1
+}
+
+impl Default for Hot {
+    fn default() -> Self {
+        Self {
+            polarity: 0,
+            polarity_crossover: 1,
+            delay_ms: 0.0,
+            level_db: 0.0,
+            source: Source::Default,
+        }
+    }
+}
+
+impl Hot {
+    /// 有效极性（= polarity_user * polarity_crossover）。
+    pub fn polarity_effective(&self) -> i8 {
+        let user = if self.polarity == 0 { 1 } else { -1 };
+        user * self.polarity_crossover
+    }
+}
+
+/// 结构参数（分频/PEQ/FIR；改它要重算系数并换图）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Design {
+    /// 低切截止（Hz；0 = 关）。
+    pub hpf_hz: f64,
+    /// 低切滤波器族。
+    pub hpf_type: FilterType,
+    /// 低通截止（Hz；0 = 关）。
+    pub lpf_hz: f64,
+    /// 低通滤波器族。
+    pub lpf_type: FilterType,
+    /// FIR 抽头数（IIR 忽略；None = 未填，落盘时按默认 1024）。
+    #[serde(default)]
+    pub taps: Option<u32>,
+    /// 实现模式。
+    #[serde(default)]
+    pub mode: CrossoverMode,
+    /// 参数来源。
+    #[serde(default)]
+    pub source: Source,
+    /// 炮通道自动 DC blocker（默认开）。
+    #[serde(default = "default_true")]
+    pub dc_blocker_enabled: bool,
+    /// DC blocker 截止（Hz；None = 默认 15 Hz）。
+    #[serde(default)]
+    pub dc_blocker_hz: Option<f64>,
+    /// 关闭 LR 自动反相（默认开 = 自动）。
+    #[serde(default)]
+    pub auto_invert_disabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Design {
+    /// 是否有任何分频（hpf 或 lpf 非 0）。
+    pub fn is_active(&self) -> bool {
+        self.hpf_hz > 0.0 || self.lpf_hz > 0.0
+    }
+}
+
+/// 一个输出通道（DAC）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Channel {
+    /// 通道 id（motu:<index>）。
+    pub id: String,
+    /// 输出源 id。
+    pub sink_id: String,
+    /// DAC 下标。
+    pub index: u16,
+    /// 角色（L / C / SW-A / 自定义；可以为 null）。
+    #[serde(default)]
+    pub role: Option<String>,
+    /// 显示名。
+    #[serde(default)]
+    pub name: String,
+    /// 热参数。
+    #[serde(default)]
+    pub hot: Hot,
+    /// 结构参数（None = 未配置分频）。
+    #[serde(default)]
+    pub design: Option<Design>,
+}
+
+impl Channel {
+    /// 构造一条默认通道。
+    pub fn new(index: u16, sink_id: &str) -> Self {
+        Self {
+            id: format!("{sink_id}:{index}"),
+            sink_id: sink_id.to_string(),
+            index,
+            role: None,
+            name: String::new(),
+            hot: Hot::default(),
+            design: None,
+        }
+    }
+}
+
+/// 一个内容声道（输入侧）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContentChannel {
+    /// id（c0..）。
+    pub id: String,
+    /// 显示名。
+    #[serde(default)]
+    pub label: String,
+    /// 所属 AES67 流 id（流表里的稳定标识）。
+    pub stream_id: String,
+    /// 流内通道下标（RTP 声道号）。
+    pub channel_in_stream: u16,
+}
+
+/// AES67 流（运行期真实流表的投影；fingerprint 用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamInfo {
+    /// 稳定 id（settings 的 name，缺省 aes67-<group>）。
+    pub id: String,
+    /// 组播组 / 单播地址。
+    pub group: String,
+    /// RTP 端口。
+    pub port: u16,
+    /// RTP payload type。
+    pub payload_type: u8,
+    /// RTP 声道数。
+    pub channels: u16,
+    /// RTP 声道 -> 输入总线槽位。
+    pub map: Vec<u16>,
+}
+
+/// 一条路由格子（内容声道 -> 输出通道）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Cell {
+    /// 内容声道 id（cN）。
+    pub in_channel: String,
+    /// 输出通道 id（motu:N）。
+    pub out_channel: String,
+    /// 增益（dB，-60..0）。
+    pub gain_db: f64,
+    /// 是否连接（唯一断开语义）。
+    #[serde(default = "default_true")]
+    pub connected: bool,
+    /// 最后一次 connected:true 的增益（断开时保留，重连原样恢复）。
+    #[serde(default)]
+    pub last_connected_gain_db: Option<f64>,
+    /// 连接建立时的配置版本。
+    #[serde(default)]
+    pub connected_at_version: Option<u64>,
+}
+
+impl Cell {
+    /// 读回时展示的增益：断开时用最后连接值（§3.3 定稿）。
+    pub fn display_gain_db(&self) -> f64 {
+        if self.connected {
+            self.gain_db
+        } else {
+            self.last_connected_gain_db.unwrap_or(self.gain_db)
+        }
+    }
+}
+
+/// 低音分配关系（from_role -> to_sub）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BassRelation {
+    /// 源角色。
+    pub from_role: String,
+    /// 目标炮角色。
+    pub to_sub: String,
+    /// 是否启用。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// 按角色的分频设计（没有对应通道时暂存；GET 时合并到 crossovers）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoleCrossover {
+    /// 角色名。
+    pub role: String,
+    /// 低切（Hz；0 = 关）。
+    pub hpf_hz: f64,
+    /// 低切类型。
+    pub hpf_type: FilterType,
+    /// 低通（Hz；0 = 关）。
+    pub lpf_hz: f64,
+    /// 低通类型。
+    pub lpf_type: FilterType,
+    /// FIR 抽头。
+    #[serde(default)]
+    pub taps: Option<u32>,
+    /// 实现模式。
+    #[serde(default)]
+    pub mode: CrossoverMode,
+    /// 参数来源。
+    #[serde(default)]
+    pub source: Source,
+}
+
+/// 低音分配。
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Bass {
+    /// 分配关系。
+    #[serde(default)]
+    pub relations: Vec<BassRelation>,
+    /// 没有对应通道的角色级分频。
+    #[serde(default)]
+    pub crossovers: Vec<RoleCrossover>,
+}
+
+/// 流表指纹里的一路流。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamFingerprint {
+    /// 稳定 id。
+    pub id: String,
+    /// 组播组。
+    pub group: String,
+    /// 端口。
+    pub port: u16,
+    /// payload type。
+    pub payload_type: u8,
+    /// 声道数。
+    pub channels: u16,
+    /// 总线槽位映射。
+    pub map: Vec<u16>,
+}
+
+/// 编译前置指纹（流表/顺序 + 输入宽度 + 格式）。不一致 -> 409/422，不静默重编。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fingerprint {
+    /// 流表（顺序敏感）。
+    #[serde(default)]
+    pub streams: Vec<StreamFingerprint>,
+    /// 输入总线宽度。
+    #[serde(default)]
+    pub input_channels: u16,
+    /// 块长。
+    #[serde(default)]
+    pub block_frames: u32,
+    /// 采样率。
+    #[serde(default)]
+    pub sample_rate: u32,
+    /// 摘要（sha256 十六进制；比较用）。
+    #[serde(default)]
+    pub digest: String,
+}
+
+/// 通道模型。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Model {
+    /// schema。
+    #[serde(default = "default_schema")]
+    pub schema: String,
+    /// 配置版本（commit 成功后 +1）。
+    #[serde(default)]
+    pub version: u64,
+    /// DAC 通道数（= lanes）。
+    #[serde(default)]
+    pub dac_channels: u16,
+    /// 内容声道。
+    #[serde(default, rename = "content_channels")]
+    pub content: Vec<ContentChannel>,
+    /// 输出通道。
+    #[serde(default)]
+    pub channels: Vec<Channel>,
+    /// 路由格子。
+    #[serde(default)]
+    pub cells: Vec<Cell>,
+    /// 低音分配。
+    #[serde(default)]
+    pub bass: Bass,
+    /// 编译前置指纹。
+    #[serde(default)]
+    pub fingerprint: Option<Fingerprint>,
+    /// 最近一次校准时刻（RFC3339；没有就是 null）。
+    #[serde(default)]
+    pub calibrated_at: Option<String>,
+    /// 最近一次修改时刻（RFC3339）。
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    /// 种子来源（seeded / profile / manual）。
+    #[serde(default)]
+    pub seeded_from: Option<String>,
+}
+
+fn default_schema() -> String {
+    MODEL_SCHEMA.to_string()
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Self::empty(0)
+    }
+}
+
+impl Model {
+    /// 空模型（指定 DAC 数；通道自动补齐 motu:0..N-1）。
+    pub fn empty(dac_channels: u16) -> Self {
+        let mut model = Self {
+            schema: MODEL_SCHEMA.to_string(),
+            version: 0,
+            dac_channels,
+            content: Vec::new(),
+            channels: Vec::new(),
+            cells: Vec::new(),
+            bass: Bass::default(),
+            fingerprint: None,
+            calibrated_at: None,
+            updated_at: None,
+            seeded_from: None,
+        };
+        model.ensure_channels();
+        model
+    }
+
+    /// 补齐/清理输出通道（0..dac_channels，id 与 sink 固定）。
+    pub fn ensure_channels(&mut self) {
+        self.channels.sort_by_key(|channel| channel.index);
+        let mut rebuilt: Vec<Channel> = Vec::with_capacity(usize::from(self.dac_channels));
+        for index in 0..self.dac_channels {
+            let mut channel = self
+                .channels
+                .iter()
+                .find(|channel| channel.index == index)
+                .cloned()
+                .unwrap_or_else(|| Channel::new(index, DEFAULT_SINK_ID));
+            if channel.id.is_empty() {
+                channel.id = format!("{DEFAULT_SINK_ID}:{index}");
+            }
+            channel.sink_id = DEFAULT_SINK_ID.to_string();
+            rebuilt.push(channel);
+        }
+        self.channels = rebuilt;
+    }
+
+    /// 按 id 找输出通道。
+    pub fn channel(&self, id: &str) -> Option<&Channel> {
+        self.channels.iter().find(|channel| channel.id == id)
+    }
+
+    /// 按 index 找输出通道。
+    pub fn channel_at(&self, index: u16) -> Option<&Channel> {
+        self.channels.iter().find(|channel| channel.index == index)
+    }
+
+    /// 角色 -> 通道列表。
+    pub fn channels_with_role(&self, role: &str) -> Vec<&Channel> {
+        self.channels
+            .iter()
+            .filter(|channel| channel.role.as_deref() == Some(role))
+            .collect()
+    }
+
+    /// 写入前把模型整理成规范形态（通道补齐、内容声道 id 重排）。
+    pub fn normalize(&mut self) {
+        self.ensure_channels();
+        // 内容声道 id 必须是 c0..cN-1 且按输入总线槽位顺序（只重排 id，不改流内下标）。
+        for (position, content) in self.content.iter_mut().enumerate() {
+            content.id = format!("c{position}");
+            if content.label.is_empty() {
+                content.label = format!("{}/{}", content.stream_id, content.channel_in_stream);
+            }
+        }
+        // 去掉指向不存在通道/内容声道的格子（防御；正常不会产生）。
+        let content_ids: Vec<String> = self
+            .content
+            .iter()
+            .map(|content| content.id.clone())
+            .collect();
+        let channel_ids: Vec<String> = self
+            .channels
+            .iter()
+            .map(|channel| channel.id.clone())
+            .collect();
+        self.cells.retain(|cell| {
+            content_ids.contains(&cell.in_channel) && channel_ids.contains(&cell.out_channel)
+        });
+        self.cells.sort_by(|left, right| {
+            (left.in_channel.as_str(), left.out_channel.as_str())
+                .cmp(&(right.in_channel.as_str(), right.out_channel.as_str()))
+        });
+        self.cells.dedup_by(|left, right| {
+            left.in_channel == right.in_channel && left.out_channel == right.out_channel
+        });
+    }
+
+    /// 当前单元格子的规范键。
+    pub fn cell_key(cell: &Cell) -> (String, String) {
+        (cell.in_channel.clone(), cell.out_channel.clone())
+    }
+}
+// ---------------------------------------------------------------------------
+// 错误 envelope（API-SPEC §1：{error:{code,message,field,details}}）
+// ---------------------------------------------------------------------------
+
+/// 新契约端点的统一错误（错误码表见 API-SPEC §1）。
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+    field: Option<String>,
+    details: Value,
+}
+
+impl ApiError {
+    /// 构造（无 field / 无 details）。
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            field: None,
+            details: Value::Null,
+        }
+    }
+
+    /// 追加字段路径（§1 的 error.field）。
+    pub fn with_field(mut self, field: impl Into<String>) -> Self {
+        self.field = Some(field.into());
+        self
+    }
+
+    /// 追加结构化 details。
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = details;
+        self
+    }
+
+    /// 422 invalid_range（数值/范围/关系不合法）。
+    pub fn invalid_range(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_range", message).with_field(field)
+    }
+
+    /// 422 invalid_crossover（低切/低通关系非法）。
+    pub fn invalid_crossover(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_crossover",
+            message,
+        )
+        .with_field(field)
+    }
+
+    /// 422 role_conflict（同一角色分配给多个通道）。
+    pub fn role_conflict(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNPROCESSABLE_ENTITY, "role_conflict", message)
+    }
+
+    /// 409 version_conflict（乐观锁）。
+    pub fn version_conflict(expected: u64, actual: u64) -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "version_conflict",
+            format!("expected_version {expected} does not match the current config_version {actual}; reload and retry"),
+        )
+        .with_details(json!({ "expected_version": expected, "config_version": actual }))
+    }
+
+    /// 404 not_found。
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", message)
+    }
+
+    /// 409 conflict_busy（校准任务在跑）。
+    pub fn conflict_busy(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "conflict_busy", message)
+    }
+
+    /// 409 format_changing（采样率/块长正在切换，重试即可；不是重启 rt-host）。
+    pub fn format_changing(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "format_changing", message)
+    }
+
+    /// 500 apply_failed（块边界写入失败，已回滚）。
+    pub fn apply_failed(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "apply_failed", message)
+    }
+
+    /// 503 device_offline（rt-host/设备不可达）。
+    pub fn device_offline(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "device_offline", message)
+    }
+
+    /// 500 internal_error。
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", message)
+    }
+
+    /// 稳定错误码（测试断言用）。
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
+
+    /// HTTP 状态（测试断言用）。
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = json!({
+            "ok": false,
+            "error": {
+                "code": self.code,
+                "message": self.message,
+                "field": self.field,
+                "details": self.details,
+            }
+        });
+        (self.status, Json(body)).into_response()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 运行期格式 / 流表探测
+// ---------------------------------------------------------------------------
+
+/// 运行期真实格式与流表（写路径的编译输入；读路径的 reasons 来源）。
+#[derive(Debug, Clone)]
+pub struct Runtime {
+    /// 块长（帧）。
+    pub block_frames: u32,
+    /// 采样率。
+    pub sample_rate: u32,
+    /// 输入总线宽度。
+    pub input_channels: u16,
+    /// DAC 通道数。
+    pub dac_channels: u16,
+    /// AES67 流表（顺序即总线顺序）。
+    pub streams: Vec<StreamInfo>,
+    /// 来源（process-engine / rt-host-channels-status / rt-host-control-status）。
+    pub source: &'static str,
+    /// rt-host 报的 AES67 接收通道数（拿不到为 None）。
+    pub aes67_channels: Option<u16>,
+    /// 运行期输入模式（aes67 / alsa_capture；拿不到为 None）。
+    pub input_mode: Option<String>,
+}
+
+impl Runtime {
+    /// 编译配置。
+    pub fn compile_config(&self) -> CompileConfig {
+        CompileConfig {
+            block_frames: self.block_frames,
+            sample_rate: self.sample_rate,
+            input_channels: self.input_channels,
+            dac_channels: self.dac_channels,
+            streams: self.streams.clone(),
+        }
+    }
+}
+
+/// 探一次运行期格式（process 目标用进程内引擎配置；rt-host 目标用 channels_status）。
+pub fn probe_runtime(state: &DaemonState) -> (Option<Runtime>, BTreeMap<String, String>) {
+    let mut reasons = BTreeMap::new();
+    let mut streams_reason: Option<String> = None;
+    let runtime = if state.host_link().target() == Target::Process {
+        let config = state.engine_config();
+        let (streams, reason) = streams_for(&state, config.input_channels as u16);
+        streams_reason = reason;
+        Some(Runtime {
+            block_frames: config.block_frames as u32,
+            sample_rate: config.sample_rate,
+            input_channels: config.input_channels as u16,
+            dac_channels: config.output_channels as u16,
+            streams,
+            source: "process-engine",
+            aes67_channels: None,
+            input_mode: Some("aes67".to_string()),
+        })
+    } else if let Some(document) = channels_status_document(state) {
+        let current = document.get("current");
+        let format = document.get("format");
+        let input_channels = current
+            .and_then(|current| current.get("content_channels"))
+            .and_then(Value::as_u64)
+            .and_then(|value| u16::try_from(value).ok());
+        let dac_channels = current
+            .and_then(|current| current.get("channels"))
+            .and_then(Value::as_u64)
+            .and_then(|value| u16::try_from(value).ok());
+        let sample_rate = format
+            .and_then(|format| format.get("sample_rate"))
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok());
+        let block_frames = format
+            .and_then(|format| format.get("block_frames"))
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok());
+        let aes67_channels = current
+            .and_then(|current| current.get("aes67_channels"))
+            .and_then(Value::as_u64)
+            .and_then(|value| u16::try_from(value).ok());
+        let input_mode = document
+            .get("input_mode")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        match (input_channels, dac_channels, sample_rate, block_frames) {
+            (Some(input_channels), Some(dac_channels), Some(sample_rate), Some(block_frames)) => {
+                let (streams, reason) =
+                    streams_for(&state, aes67_channels.unwrap_or(input_channels));
+                streams_reason = reason;
+                Some(Runtime {
+                    block_frames,
+                    sample_rate,
+                    input_channels,
+                    dac_channels,
+                    streams,
+                    source: "rt-host-channels-status",
+                    aes67_channels,
+                    input_mode,
+                })
+            }
+            _ => {
+                reasons.insert(
+                    "runtime".to_string(),
+                    "the rt-host channels status does not report a usable content_channels/channels/sample_rate/block_frames set".to_string(),
+                );
+                None
+            }
+        }
+    } else {
+        streams_reason = None;
+        reasons.insert(
+            "runtime".to_string(),
+            "the rt-host channels status is unavailable (control socket down or older rt-host): the runtime format and AES67 stream list are unknown".to_string(),
+        );
+        None
+    };
+    if let Some(reason) = streams_reason {
+        reasons.insert("streams".to_string(), reason);
+    }
+    (runtime, reasons)
+}
+
+/// 取一次 channels_status（rt-host 目标；失败返回 None，原因由 caller 统一给）。
+fn channels_status_document(state: &DaemonState) -> Option<Value> {
+    match state.host_link().call(json!({ "op": "channels_status" })) {
+        Ok(WireReply::Success(body)) => Some(body),
+        _ => None,
+    }
+}
+
+/// 当前 AES67 流表（settings 文件）或退回“运行期输入总线”这一条合成流。
+fn streams_for(state: &DaemonState, width: u16) -> (Vec<StreamInfo>, Option<String>) {
+    let path = state.aes67().settings_path();
+    match khaen_host::aes67_settings::InputSettings::from_file(path) {
+        Ok(settings) => {
+            let streams = settings
+                .streams
+                .iter()
+                .map(|stream| StreamInfo {
+                    id: stream
+                        .name
+                        .clone()
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or_else(|| format!("aes67-{}", stream.group)),
+                    group: stream.group.clone(),
+                    port: stream.port,
+                    payload_type: stream.payload_type,
+                    channels: stream.channels as u16,
+                    map: stream.map.clone(),
+                })
+                .collect();
+            (streams, None)
+        }
+        Err(error) => {
+            let width = width.max(1);
+            let streams = vec![StreamInfo {
+                id: "bus".to_string(),
+                group: "runtime-input-bus".to_string(),
+                port: 0,
+                payload_type: 0,
+                channels: width,
+                map: (0..width).collect(),
+            }];
+            (
+                streams,
+                Some(format!(
+                    "the AES67 input settings file {} is unreadable ({error}); content channels fall back to the runtime input bus slots (id bus, slots 0..{width})",
+                    path.display()
+                )),
+            )
+        }
+    }
+}
+
+/// 由运行期格式 + 流表生成编译指纹（顺序敏感）。
+pub fn fingerprint_of(runtime: &Runtime) -> Fingerprint {
+    let streams: Vec<StreamFingerprint> = runtime
+        .streams
+        .iter()
+        .map(|stream| StreamFingerprint {
+            id: stream.id.clone(),
+            group: stream.group.clone(),
+            port: stream.port,
+            payload_type: stream.payload_type,
+            channels: stream.channels,
+            map: stream.map.clone(),
+        })
+        .collect();
+    let mut canonical = String::new();
+    canonical.push_str(&format!(
+        "in={}|bf={}|sr={}|",
+        runtime.input_channels, runtime.block_frames, runtime.sample_rate
+    ));
+    for stream in &streams {
+        canonical.push_str(&format!(
+            "{}|{}|{}|{}|{}|{:?};",
+            stream.id, stream.group, stream.port, stream.payload_type, stream.channels, stream.map
+        ));
+    }
+    Fingerprint {
+        streams,
+        input_channels: runtime.input_channels,
+        block_frames: runtime.block_frames,
+        sample_rate: runtime.sample_rate,
+        digest: khaen_host::sha256_hex(canonical.as_bytes()),
+    }
+}
+
+/// 指纹比较：不一致时返回人读原因（调用方决定 409/422）。
+pub fn fingerprint_mismatch(model: &Model, runtime: &Runtime) -> Option<String> {
+    let Some(recorded) = &model.fingerprint else {
+        return None;
+    };
+    let live = fingerprint_of(runtime);
+    if recorded.digest == live.digest {
+        return None;
+    }
+    Some(format!(
+        "the AES67 stream layout or runtime format changed since the content mapping was built (recorded digest {}, live digest {}): recorded streams {:?} / in_channels {} / {} Hz / block {} vs live streams {:?} / in_channels {} / {} Hz / block {}; rebuild the content mapping instead of silently re-mapping",
+        recorded.digest,
+        live.digest,
+        recorded.streams.iter().map(|stream| stream.id.clone()).collect::<Vec<_>>(),
+        recorded.input_channels,
+        recorded.sample_rate,
+        recorded.block_frames,
+        live.streams,
+        live.input_channels,
+        live.sample_rate,
+        live.block_frames
+    ))
+}
+// ---------------------------------------------------------------------------
+// 种子（model.json 不存在时）
+// ---------------------------------------------------------------------------
+
+/// 由运行期格式生成初始模型：通道按 DAC 补齐、内容声道按当前流表展开、**路由表为空**。
+///
+/// 空表是刻意选择（用户裁决）：新控制面里路由矩阵是唯一真相，不存在隐式推导；
+/// 空表编译出来的就是“所有 lane 无输入”（静音），GET 返回空 cells + reasons。
+pub fn seed_model(runtime: &Runtime) -> Model {
+    let mut model = Model::empty(runtime.dac_channels);
+    model.content = content_from_streams(&runtime.streams, runtime.input_channels);
+    model.fingerprint = Some(fingerprint_of(runtime));
+    model.seeded_from = Some("runtime".to_string());
+    model
+}
+
+/// 按流表把内容声道展开成 c0..（只取落在输入总线宽度内的槽位）。
+pub fn content_from_streams(streams: &[StreamInfo], input_channels: u16) -> Vec<ContentChannel> {
+    let mut content = Vec::new();
+    for stream in streams {
+        for channel in 0..stream.channels {
+            let slot = stream
+                .map
+                .get(usize::from(channel))
+                .copied()
+                .unwrap_or(channel);
+            if slot >= input_channels {
+                continue;
+            }
+            let id = format!("c{}", content.len());
+            let label = if stream.group == "runtime-input-bus" {
+                format!("input bus {slot}")
+            } else if stream.id.starts_with("aes67-") {
+                format!("{} ch{}", stream.group, channel)
+            } else {
+                format!("{} ch{}", stream.id, channel)
+            };
+            content.push(ContentChannel {
+                id,
+                label,
+                stream_id: stream.id.clone(),
+                channel_in_stream: channel,
+            });
+        }
+    }
+    content
+}
+
+// ---------------------------------------------------------------------------
+// 视图（GET 响应片段）
+// ---------------------------------------------------------------------------
+
+/// 一个通道的 attr（§3.4）+ 缺失原因（§3.5.1）。
+pub fn attr_json(channel: &Channel) -> (Value, Map<String, Value>) {
+    let mut missing = Map::new();
+    let design = channel.design.as_ref();
+    let (hpf_hz, hpf_type, lpf_hz, lpf_type, taps, mode) = match design {
+        Some(design) => (
+            json!(design.hpf_hz),
+            json!(design.hpf_type.as_str()),
+            json!(design.lpf_hz),
+            json!(design.lpf_type.as_str()),
+            json!(design.taps),
+            json!(design.mode.as_str()),
+        ),
+        None => {
+            let reason = json!("no crossover design parameters are stored for this channel in model.json (ABI v3 only carries coefficients, so hpf/lpf cannot be reconstructed from the plan); null means unknown - 0 would mean off");
+            missing.insert("hpf_hz".to_string(), reason.clone());
+            missing.insert("hpf_type".to_string(), reason.clone());
+            missing.insert("lpf_hz".to_string(), reason.clone());
+            missing.insert("lpf_type".to_string(), reason.clone());
+            (
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            )
+        }
+    };
+    let source = design
+        .map(|design| design.source)
+        .unwrap_or(channel.hot.source);
+    let attr = json!({
+        "polarity": channel.hot.polarity,
+        "polarity_user": if channel.hot.polarity == 0 { 1 } else { -1 },
+        "polarity_crossover": channel.hot.polarity_crossover,
+        "polarity_effective": channel.hot.polarity_effective(),
+        "delay_ms": compile::round1(channel.hot.delay_ms),
+        "level_db": compile::round1(channel.hot.level_db),
+        "hpf_hz": hpf_hz,
+        "hpf_type": hpf_type,
+        "lpf_hz": lpf_hz,
+        "lpf_type": lpf_type,
+        "taps": taps,
+        "mode": mode,
+        "source": source.as_str(),
+    });
+    (attr, missing)
+}
+
+/// GET /api/channels 的 channels 数组 + 缺失原因（reasons 用 attr.<id>.<field> 键）。
+pub fn channels_array(model: &Model) -> (Value, BTreeMap<String, String>) {
+    let mut reasons = BTreeMap::new();
+    let mut channels = Vec::with_capacity(model.channels.len());
+    for channel in &model.channels {
+        let (attr, missing) = attr_json(channel);
+        let mut attr_missing = Map::new();
+        for (field, reason) in missing {
+            if let Some(reason) = reason.as_str() {
+                reasons.insert(format!("attr.{}.{field}", channel.id), reason.to_string());
+                attr_missing.insert(field, json!(reason));
+            }
+        }
+        channels.push(json!({
+            "id": channel.id,
+            "sink_id": channel.sink_id,
+            "index": channel.index,
+            "role": channel.role,
+            "name": channel.name,
+            "attr": attr,
+            "attr_missing_reason": Value::Object(attr_missing),
+        }));
+    }
+    (Value::Array(channels), reasons)
+}
+
+/// GET /api/routing 的契约字段（latency 由调用方算好传入）。
+pub fn routing_view(model: &Model, graph_id: Option<&str>, latency: Option<Value>) -> Value {
+    let inputs: Vec<Value> = model
+        .content
+        .iter()
+        .map(|content| {
+            json!({
+                "id": content.id,
+                "source": format!("{}:{}", content.stream_id, content.channel_in_stream),
+                "label": content.label,
+            })
+        })
+        .collect();
+    let outputs: Vec<Value> = model
+        .channels
+        .iter()
+        .map(|channel| json!(channel.id))
+        .collect();
+    let cells: Vec<Value> = model
+        .cells
+        .iter()
+        .map(|cell| {
+            json!({
+                "in_channel": cell.in_channel,
+                "out_channel": cell.out_channel,
+                "gain_db": compile::round1(cell.display_gain_db()),
+                "connected": cell.connected,
+            })
+        })
+        .collect();
+    json!({
+        "graph_id": graph_id,
+        "version": model.version,
+        "config_version": model.version,
+        "inputs": inputs,
+        "outputs": outputs,
+        "cells": cells,
+        "pending_draft": Value::Null,
+        "latency": latency,
+    })
+}
+
+/// GET /api/bass 的契约字段。
+pub fn bass_view(model: &Model, sample_rate: u32) -> Value {
+    let mut crossovers: Vec<Value> = Vec::new();
+    for channel in &model.channels {
+        let Some(design) = &channel.design else {
+            continue;
+        };
+        if !design.is_active() {
+            continue;
+        }
+        crossovers.push(crossover_json(model, Some(channel), design, sample_rate));
+    }
+    for role_crossover in &model.bass.crossovers {
+        crossovers.push(role_crossover_json(role_crossover, sample_rate));
+    }
+    let relations: Vec<Value> = model
+        .bass
+        .relations
+        .iter()
+        .map(|relation| {
+            json!({
+                "from_role": relation.from_role,
+                "to_sub": relation.to_sub,
+                "enabled": relation.enabled,
+            })
+        })
+        .collect();
+    json!({
+        "relations": relations,
+        "crossovers": crossovers,
+        "calibration_suggestion": Value::Null,
+        "version": model.version,
+        "config_version": model.version,
+    })
+}
+
+fn crossover_json(
+    model: &Model,
+    channel: Option<&Channel>,
+    design: &Design,
+    sample_rate: u32,
+) -> Value {
+    let taps = match design.mode {
+        CrossoverMode::Fir => Some(design.taps.unwrap_or(compile::DEFAULT_CROSSOVER_TAPS)),
+        CrossoverMode::Iir => None,
+    };
+    let latency_ms = taps.map(|taps| {
+        let samples = compile::group_delay(taps as usize);
+        if sample_rate == 0 {
+            0.0
+        } else {
+            compile::round1(samples as f64 * 1000.0 / f64::from(sample_rate))
+        }
+    });
+    json!({
+        "channel_id": channel.map(|channel| channel.id.clone()),
+        "role": channel.and_then(|channel| channel.role.clone()),
+        "hpf_hz": design.hpf_hz,
+        "hpf_type": design.hpf_type.as_str(),
+        "lpf_hz": design.lpf_hz,
+        "lpf_type": design.lpf_type.as_str(),
+        "mode": design.mode.as_str(),
+        "taps": taps,
+        "latency_ms": latency_ms,
+        "source": design.source.as_str(),
+        "dc_blocker_hz": design.dc_blocker_hz,
+        "auto_invert": !design.auto_invert_disabled,
+    })
+    .clone()
+    .clone()
+    .as_object()
+    .map(|object| {
+        let _ = model;
+        Value::Object(object.clone())
+    })
+    .unwrap_or(Value::Null)
+}
+
+fn role_crossover_json(role_crossover: &RoleCrossover, sample_rate: u32) -> Value {
+    let design = Design {
+        hpf_hz: role_crossover.hpf_hz,
+        hpf_type: role_crossover.hpf_type,
+        lpf_hz: role_crossover.lpf_hz,
+        lpf_type: role_crossover.lpf_type,
+        taps: role_crossover.taps,
+        mode: role_crossover.mode,
+        source: role_crossover.source,
+        dc_blocker_enabled: true,
+        dc_blocker_hz: None,
+        auto_invert_disabled: false,
+    };
+    let mut value = crossover_json_owned(&design, sample_rate);
+    if let Some(object) = value.as_object_mut() {
+        object.insert("channel_id".to_string(), Value::Null);
+        object.insert("role".to_string(), json!(role_crossover.role));
+    }
+    value
+}
+
+fn crossover_json_owned(design: &Design, sample_rate: u32) -> Value {
+    let taps = match design.mode {
+        CrossoverMode::Fir => Some(design.taps.unwrap_or(compile::DEFAULT_CROSSOVER_TAPS)),
+        CrossoverMode::Iir => None,
+    };
+    let latency_ms = taps.map(|taps| {
+        let samples = compile::group_delay(taps as usize);
+        if sample_rate == 0 {
+            0.0
+        } else {
+            compile::round1(samples as f64 * 1000.0 / f64::from(sample_rate))
+        }
+    });
+    json!({
+        "channel_id": Value::Null,
+        "role": Value::Null,
+        "hpf_hz": design.hpf_hz,
+        "hpf_type": design.hpf_type.as_str(),
+        "lpf_hz": design.lpf_hz,
+        "lpf_type": design.lpf_type.as_str(),
+        "mode": design.mode.as_str(),
+        "taps": taps,
+        "latency_ms": latency_ms,
+        "source": design.source.as_str(),
+        "dc_blocker_hz": design.dc_blocker_hz,
+        "auto_invert": !design.auto_invert_disabled,
+    })
+}
+
+/// GET /api/limits（上限唯一来源；前端不写死数值）。
+pub fn limits_json(runtime: Option<&Runtime>) -> Value {
+    let admission = khaen_host::admission::AdmissionLimits::default();
+    let sample_rate = runtime.map(|runtime| runtime.sample_rate).unwrap_or(48_000);
+    let mut crossover_latency = Map::new();
+    for taps in [512usize, 1024, 2048, 4096] {
+        let samples = compile::group_delay(taps);
+        let hz = runtime.map(|runtime| runtime.sample_rate).unwrap_or(48_000);
+        crossover_latency.insert(
+            taps.to_string(),
+            json!(compile::round1(samples as f64 * 1000.0 / f64::from(hz))),
+        );
+    }
+    json!({
+        "ok": true,
+        "schema": "khaen-limits/v1",
+        "lanes_max": admission.max_lanes,
+        "input_channels_max": admission.max_input_channels,
+        "dac_channels_max": admission.max_dac_channels,
+        "plan_bytes_max": admission.max_plan_bytes,
+        "coefficients_max": admission.max_coefficients,
+        "matrix_cells_max": admission.max_matrix_cells,
+        "matrix_taps_per_cell_max": admission.max_matrix_taps_per_cell,
+        "latency_samples_max": admission.max_latency_samples,
+        "crossover_taps_min": compile::MIN_CROSSOVER_TAPS,
+        "crossover_taps_max": compile::MAX_CROSSOVER_TAPS,
+        "crossover_taps_default": compile::DEFAULT_CROSSOVER_TAPS,
+        "crossover_latency_ms": Value::Object(crossover_latency),
+        "crossover_modes": ["iir", "fir"],
+        "crossover_types": ["LR2", "LR4", "LR8", "BW2", "BW4", "linear"],
+        "block_frames": runtime.map(|runtime| runtime.block_frames),
+        "sample_rate": sample_rate,
+        "delay_ms_max": MAX_DELAY_MS,
+        "level_db_min": MIN_LEVEL_DB,
+        "level_db_max": MAX_LEVEL_DB,
+        "cell_gain_db_min": MIN_CELL_GAIN_DB,
+        "cell_gain_db_max": MAX_CELL_GAIN_DB,
+    })
+}
