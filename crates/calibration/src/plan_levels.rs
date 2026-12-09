@@ -123,8 +123,12 @@ pub enum FoldSumming {
 /// 预测结果里的非致命观察：不影响数字本身，但使用者必须知道。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PredictionNote {
-    /// 内容段没有 folds：按 [`FoldSumming::IgnoreFolds`] 口径算（每 lane 独立激励），不是错误。
-    NoFolds,
+    /// 内容段 folds 为空：**没有任何内容声道能到达任何 lane**，这个方案播放时全是静音，
+    /// 实测只会读到本底。预测仍会算（给出滤波链本身的响应），但调用方必须先知道这一点——
+    /// 它和「有交叉路由、电平按假设加权」是两件事，不能合并成一个笼统的提示。
+    ///
+    /// 出厂初始态就是空表，所以这**不是错误**；daemon 会在校准作业启动前拦。
+    NoContentRouting,
     /// 路由不是一一对应（有 lane 没落到任何 DAC，或多个 lane 落到同一个 DAC）：
     /// 逐 lane 的电平不受影响，但"预测的 lane"和"实测的输出通道"不再一一对应。
     RoutingNotOneToOne,
@@ -134,7 +138,7 @@ impl PredictionNote {
     /// 稳定提示码。
     pub fn code(self) -> &'static str {
         match self {
-            Self::NoFolds => "W_PLAN_LEVELS_NO_FOLDS",
+            Self::NoContentRouting => "W_PLAN_LEVELS_NO_CONTENT_ROUTING",
             Self::RoutingNotOneToOne => "W_PLAN_LEVELS_ROUTING_NOT_ONE_TO_ONE",
         }
     }
@@ -142,8 +146,8 @@ impl PredictionNote {
     /// 人读说明。
     pub fn message(self) -> &'static str {
         match self {
-            Self::NoFolds => {
-                "plan content has no folds; every lane is assumed to be excited independently"
+            Self::NoContentRouting => {
+                "plan content has no folds: no content channel reaches any lane, so playback would be silent; the levels below describe the filter chain only"
             }
             Self::RoutingNotOneToOne => {
                 "plan routing is not one-to-one; per-lane levels are unaffected but lanes and output channels do not correspond"
@@ -465,7 +469,7 @@ fn lane_excitation(
         .map(|content| content.folds.as_slice())
         .unwrap_or(&[]);
     if folds.is_empty() {
-        notes.push(PredictionNote::NoFolds);
+        notes.push(PredictionNote::NoContentRouting);
     }
     if let Some(routing) = plan.routing.as_ref() {
         if !routing_is_one_to_one(routing, lanes) {

@@ -536,7 +536,7 @@ fn empty_folds_still_predicts_and_notes_it() {
     let PredictedLevels::Levels(predicted) = outcome else {
         panic!("empty folds must still predict");
     };
-    assert_eq!(predicted.notes, vec![PredictionNote::NoFolds]);
+    assert_eq!(predicted.notes, vec![PredictionNote::NoContentRouting]);
     for point in &predicted.levels.points {
         assert!(point.bands[0].level_db.expect("excited").abs() <= 1e-9);
     }
