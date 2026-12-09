@@ -273,6 +273,8 @@ for (const { locale, parsed } of targets) {
 /** 已知命名空间 = 源语言顶层键，用于识别源码里的键字面量与过滤误报。 */
 const namespaces = new Set([...source.entries.keys()].map((key) => key.split('.')[0]))
 const KEY_LITERAL = /['"]([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)['"]/g
+/** t('a.b') / $t('a.b') 形式的键：命名空间未知时也报错，堵住"新命名空间整片跳过"。 */
+const TCALL = /\$?\bt\(\s*['"]([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)['"]/g
 
 const sourceFiles = walkFiles(
   join(ROOT, 'src'),
@@ -285,9 +287,28 @@ for (const file of sourceFiles) {
   const relativePath = relative(ROOT, file).replace(/\\/g, '/')
   const text = readFileSync(file, 'utf8')
   if (!relativePath.startsWith('src/i18n/')) {
+    for (const call of text.matchAll(TCALL)) {
+      const key = call[1]
+      if (!namespaces.has(key.split('.')[0])) {
+        fail(relativePath + ': t() 引用了未定义的命名空间 ' + key.split('.')[0] + '（键 ' + key + '）')
+        continue
+      }
+      scannedKeys.add(key)
+      if (!source.entries.has(key)) {
+        fail(relativePath + ': t() 引用了不存在的键 ' + key)
+      }
+      for (const { locale, parsed } of targets) {
+        if (!parsed.entries.has(key)) {
+          fail(relativePath + ': 键 ' + key + ' 在 ' + locale + ' 缺失')
+        }
+      }
+    }
+
     for (const match of text.matchAll(KEY_LITERAL)) {
       const key = match[1]
       if (!namespaces.has(key.split('.')[0])) {
+        // 普通字符串字面量可能是对象属性名（row.label 之类），这里只跳过；
+        // 新命名空间缺失由下面的 TCALL（t()/$t() 调用）负责报错。
         continue
       }
       scannedKeys.add(key)

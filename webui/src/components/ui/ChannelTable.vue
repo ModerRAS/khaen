@@ -89,7 +89,7 @@ const localeId = computed(() => (locale.value === 'en-US' ? 'en-US' : 'zh-CN'))
 
 /** 属性列（顺序即表头顺序；文案键与单元格一一对应）。 */
 const ATTR_COLUMNS: readonly { key: string; labelKey: string }[] = [
-  { key: 'polarity', labelKey: 'ui.channelTable.polarity' },
+  { key: 'polarity', labelKey: 'ui.channelTable.polarityLabel' },
   { key: 'delay', labelKey: 'ui.channelTable.delay' },
   { key: 'level', labelKey: 'ui.channelTable.level' },
   { key: 'hpf', labelKey: 'ui.channelTable.hpf' },
