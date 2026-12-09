@@ -1519,6 +1519,177 @@ const messages = {
       }
     }
   },
+  planPage: {
+    subtitle: '只读展示当前方案：布局、通道角色与通道名。数据来自 GET /api/status 与 GET /api/channels；本页没有任何写入口。',
+    actions: {
+      refresh: '刷新'
+    },
+    updated: {
+      last: '最后更新 {time}',
+      never: '尚未刷新'
+    },
+    notice: {
+      statusUnavailable: '/api/status 不可用：方案与布局信息无法读取（不用旧值冒充当前值）。',
+      channelsUnavailable: '/api/channels 不可用：通道角色与 lane 映射无法读取。',
+      statusStale: '/api/status 刷新失败：{message}（显示的是最后一次成功数据）',
+      channelsStale: '/api/channels 刷新失败：{message}（显示的是最后一次成功数据）'
+    },
+    reason: {
+      notReported: '后端没有上报该字段（reasons 也没有给出原因）',
+      noSource: '该接口没有返回数据（未接入或不可用）'
+    },
+    plan: {
+      title: '方案',
+      desc: '来自 /api/status.plan 的方案元数据；缺失字段显示「未上报」并带后端原因，不编数值。',
+      field: {
+        version: '方案版本',
+        graphId: 'graph_id',
+        sha256: 'sha256',
+        latency: '延迟（samples）',
+        appliedAt: '应用时间',
+        source: '方案来源',
+        channelsVersion: '通道接口上报的版本',
+        channelsGraphId: '通道接口上报的 graph_id'
+      }
+    },
+    layout: {
+      title: '布局',
+      desc: '来自 /api/status.readback（控制面 base_plan 的只读回读）：内容布局、分频、矩阵与 DAC 路由；加法字段缺失标「未接入」，字段为 null 标「未上报」。',
+      laneSuffix: 'lane',
+      foldsValue: '{count} 项',
+      matrixValue: '{rows} × {cols}',
+      field: {
+        sampleRate: '采样率',
+        blockFrames: '块长',
+        inChannels: '输入声道数',
+        outLanes: '输出 lane 数',
+        folds: '折叠项（folds）',
+        crossoverLanes: '分频 lane 数',
+        crossoverFilters: '分频滤波器数',
+        matrix: '矩阵（rows × cols）',
+        dacChannels: 'DAC 声道数',
+        routes: '路由条目',
+        source: '回读来源'
+      },
+      unavailableTitle: '没有布局回读数据',
+      unavailableDesc: '该 daemon 的 /api/status 不含 readback 加法字段（旧版本或链路降级）：页面不拿默认布局或上次值冒充当前布局。',
+      notAvailableReason: '布局回读不可用：{reason}'
+    },
+    channel: {
+      title: '角色与通道名',
+      desc: 'lane → DAC → 角色：lane/DAC 来自 /api/channels.mapping，角色来自 §12.2 加法字段 speaker_roles（canonical 代码 + speakerRole.* 本地化名）。只读。',
+      count: '{count} 条通道',
+      table: {
+        lane: 'lane',
+        dac: 'DAC（0-based）',
+        output: 'MOTU 物理输出',
+        name: '通道名（角色）',
+        enabled: '启用'
+      },
+      roleText: '{code} {name}',
+      outputValue: '{label} · OUT {channel}',
+      unknownOutput: 'OUT {channel}',
+      roleUnreported: '后端未上报角色（/api/channels.speaker_roles 缺失）',
+      roleMissing: '该 DAC 没有角色记录（speaker_roles 未包含它）',
+      mappingUnknown: '当前方案的 routing 段未知（mapping=null）：不画 lane → DAC 映射，也不假设直通。',
+      dacMapFallback: 'mapping 未上报：lane → DAC 取自 output.dac_map（同一路由的 DAC 视角），不是页面推测的直通。',
+      empty: '当前方案没有 lane → DAC 映射条目。'
+    },
+    edit: {
+      title: '编辑入口',
+      desc: '布局、角色与通道名的写入口尚未接入；本页保持只读，不渲染假操作。',
+      action: '编辑方案',
+      pending: '待接入：方案编辑（布局、角色、通道名写入）与版本切换接口尚未接入。'
+    }
+  },
+  devicesPage: {
+    subtitle: '只读：输出汇（MOTU 物理输出）与输入汇（AES67 接收）的通道数、格式与采样率，以及通道 → 角色映射。数据来自 GET /api/motu、GET /api/channels 与 GET /api/status；缺字段标「未上报」并给出原因。',
+    actions: {
+      refresh: '刷新'
+    },
+    updated: {
+      last: '最后更新 {time}',
+      never: '尚未刷新'
+    },
+    notice: {
+      statusUnavailable: '/api/status 不可用：格式、采样率与 AES67 参数无法读取。',
+      motuUnavailable: '/api/motu 不可用：设备识别与物理输出声道数无法读取。',
+      channelsUnavailable: '/api/channels 不可用：输出与输入声道、角色映射无法读取。',
+      statusStale: '/api/status 刷新失败：{message}（显示的是最后一次成功数据）',
+      motuStale: '/api/motu 刷新失败：{message}（显示的是最后一次成功数据）',
+      channelsStale: '/api/channels 刷新失败：{message}（显示的是最后一次成功数据）'
+    },
+    reason: {
+      notReported: '后端没有上报该字段（reasons 也没有给出原因）',
+      sourceUnavailable: '该接口没有返回数据（未接入或不可用）'
+    },
+    output: {
+      title: '输出汇（MOTU 物理输出）',
+      desc: '设备侧来自 GET /api/motu（识别、物理输出声道数、设备采样率）；数据面侧来自 GET /api/channels（输出声道、DAC 映射）与 GET /api/status.format（编码、块长、采样率）。',
+      field: {
+        detected: '设备识别',
+        model: '设备型号',
+        controlReachable: '控制通道可达',
+        physicalChannels: 'MOTU 物理输出声道数',
+        dataPlaneChannels: '数据面输出声道数',
+        fedDacs: '已喂入 DAC',
+        deviceRate: '设备采样率',
+        planRate: '数据面采样率（plan）',
+        encoding: '编码格式',
+        blockFrames: '块长'
+      },
+      fedDacsValue: '{count} 个',
+      detected: {
+        yes: '已识别',
+        no: '未识别'
+      },
+      reachable: {
+        yes: '可达',
+        no: '不可达'
+      }
+    },
+    input: {
+      title: '输入汇（AES67 接收）',
+      desc: '接收声道、通道映射与输入来源来自 GET /api/channels.input；组播组、端口、载荷类型来自 GET /api/status.format.aes67；运行模式来自 /api/status.mode。',
+      field: {
+        source: '输入来源',
+        channels: '接收声道数',
+        map: '通道映射',
+        sdpSha: 'SDP sha256',
+        group: '组播组',
+        port: '端口',
+        payloadType: '载荷类型（PT）',
+        aes67Channels: 'AES67 声道数',
+        aes67Map: 'AES67 通道映射',
+        mode: '运行模式'
+      },
+      source: {
+        sdp: 'SDP 描述符（sdp）',
+        manual: '手工配置（manual）'
+      }
+    },
+    mapping: {
+      title: '通道 → 角色映射（只读）',
+      desc: '来自 /api/channels 的 speaker_roles（dac → canonical 角色）与 output.dac_map（每个 DAC 被哪条 lane 喂入）。角色显示 = canonical 代码 + 本地化名；无 lane 喂入是合法形态，不补 0。',
+      count: '{count} 个 DAC',
+      openPlan: '去方案页',
+      table: {
+        dac: 'DAC（0-based）',
+        output: 'MOTU 物理输出',
+        role: '角色',
+        lane: '喂入 lane',
+        enabled: '启用'
+      },
+      roleText: '{code} {name}',
+      outputValue: '{label} · OUT {channel}',
+      unknownOutput: 'OUT {channel}',
+      roleUnreported: '后端未上报角色（/api/channels.speaker_roles 缺失）：映射表不显示角色，不编造。',
+      roleMissing: '该 DAC 没有角色记录（speaker_roles 未包含它）',
+      laneNone: '无 lane 喂入',
+      laneUnreported: '后端未上报 DAC 映射（dac_map 缺失）',
+      empty: 'daemon 未上报输出声道或角色（/api/channels 未接入或不可用）。'
+    }
+  },
   unit: {
     db: 'dB',
     hz: 'Hz',

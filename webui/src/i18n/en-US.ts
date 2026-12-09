@@ -1523,6 +1523,177 @@ const messages: Messages = {
       }
     }
   },
+  planPage: {
+    subtitle: 'Read-only view of the current plan: layout, channel roles and channel names. Data comes from GET /api/status and GET /api/channels; this page has no write entry point.',
+    actions: {
+      refresh: 'Refresh'
+    },
+    updated: {
+      last: 'Last updated {time}',
+      never: 'Not refreshed yet'
+    },
+    notice: {
+      statusUnavailable: '/api/status is unavailable: plan and layout facts cannot be read (no stale value is passed off as current).',
+      channelsUnavailable: '/api/channels is unavailable: channel roles and the lane mapping cannot be read.',
+      statusStale: '/api/status refresh failed: {message} (showing the last successful snapshot)',
+      channelsStale: '/api/channels refresh failed: {message} (showing the last successful snapshot)'
+    },
+    reason: {
+      notReported: 'The backend did not report this field (reasons gives no reason either)',
+      noSource: 'This endpoint returned no data (not wired or unavailable)'
+    },
+    plan: {
+      title: 'Plan',
+      desc: 'Plan metadata from /api/status.plan; missing fields show "not reported" plus the backend reason, no invented values.',
+      field: {
+        version: 'Plan version',
+        graphId: 'graph_id',
+        sha256: 'sha256',
+        latency: 'Latency (samples)',
+        appliedAt: 'Applied at',
+        source: 'Plan source',
+        channelsVersion: 'Version reported by the channels endpoint',
+        channelsGraphId: 'graph_id reported by the channels endpoint'
+      }
+    },
+    layout: {
+      title: 'Layout',
+      desc: 'From /api/status.readback (read-only readback of the control-plane base_plan): content layout, crossover, matrix and DAC routing. A missing additive field is "not wired"; a null field is "not reported".',
+      laneSuffix: 'lane',
+      foldsValue: '{count} fold(s)',
+      matrixValue: '{rows} × {cols}',
+      field: {
+        sampleRate: 'Sample rate',
+        blockFrames: 'Block size',
+        inChannels: 'Input channels',
+        outLanes: 'Output lanes',
+        folds: 'Folds',
+        crossoverLanes: 'Crossover lanes',
+        crossoverFilters: 'Crossover filters',
+        matrix: 'Matrix (rows × cols)',
+        dacChannels: 'DAC channels',
+        routes: 'Routes',
+        source: 'Readback source'
+      },
+      unavailableTitle: 'No layout readback',
+      unavailableDesc: 'This daemon /api/status has no readback additive field (older version or degraded link): the page does not pass a default layout or a previous value off as the current one.',
+      notAvailableReason: 'Layout readback is unavailable: {reason}'
+    },
+    channel: {
+      title: 'Roles and channel names',
+      desc: 'lane → DAC → role: lane/DAC come from /api/channels.mapping, roles from the §12.2 additive field speaker_roles (canonical code + speakerRole.* localized name). Read-only.',
+      count: '{count} channel(s)',
+      table: {
+        lane: 'Lane',
+        dac: 'DAC (0-based)',
+        output: 'MOTU physical output',
+        name: 'Channel name (role)',
+        enabled: 'Enabled'
+      },
+      roleText: '{code} {name}',
+      outputValue: '{label} · OUT {channel}',
+      unknownOutput: 'OUT {channel}',
+      roleUnreported: 'The backend did not report roles (/api/channels.speaker_roles is missing)',
+      roleMissing: 'No role record for this DAC (speaker_roles does not include it)',
+      mappingUnknown: 'The routing section of the current plan is unknown (mapping=null): no lane → DAC mapping is drawn and no pass-through is assumed.',
+      dacMapFallback: 'mapping is not reported: lane → DAC comes from output.dac_map (the DAC-side view of the same routing), not a guessed pass-through.',
+      empty: 'The current plan has no lane → DAC mapping entries.'
+    },
+    edit: {
+      title: 'Edit entry point',
+      desc: 'The write entry for layout, roles and channel names is not wired yet; this page stays read-only and renders no fake action.',
+      action: 'Edit plan',
+      pending: 'Not wired: plan editing (layout, roles, channel names) and version switching are not connected yet.'
+    }
+  },
+  devicesPage: {
+    subtitle: 'Read-only: channel count, format and sample rate for the output sinks (MOTU physical outputs) and input sinks (AES67 receive), plus the channel → role mapping. Data comes from GET /api/motu, GET /api/channels and GET /api/status; missing fields show "not reported" with a reason.',
+    actions: {
+      refresh: 'Refresh'
+    },
+    updated: {
+      last: 'Last updated {time}',
+      never: 'Not refreshed yet'
+    },
+    notice: {
+      statusUnavailable: '/api/status is unavailable: format, sample rate and AES67 parameters cannot be read.',
+      motuUnavailable: '/api/motu is unavailable: device detection and physical output channel count cannot be read.',
+      channelsUnavailable: '/api/channels is unavailable: output/input channels and the role mapping cannot be read.',
+      statusStale: '/api/status refresh failed: {message} (showing the last successful snapshot)',
+      motuStale: '/api/motu refresh failed: {message} (showing the last successful snapshot)',
+      channelsStale: '/api/channels refresh failed: {message} (showing the last successful snapshot)'
+    },
+    reason: {
+      notReported: 'The backend did not report this field (reasons gives no reason either)',
+      sourceUnavailable: 'This endpoint returned no data (not wired or unavailable)'
+    },
+    output: {
+      title: 'Output sinks (MOTU physical outputs)',
+      desc: 'Device side comes from GET /api/motu (detection, physical output channels, device sample rate); data-plane side from GET /api/channels (output channels, DAC map) and GET /api/status.format (encoding, block size, sample rate).',
+      field: {
+        detected: 'Device detection',
+        model: 'Device model',
+        controlReachable: 'Control link reachable',
+        physicalChannels: 'MOTU physical output channels',
+        dataPlaneChannels: 'Data-plane output channels',
+        fedDacs: 'DACs fed',
+        deviceRate: 'Device sample rate',
+        planRate: 'Data-plane sample rate (plan)',
+        encoding: 'Encoding',
+        blockFrames: 'Block size'
+      },
+      fedDacsValue: '{count}',
+      detected: {
+        yes: 'Detected',
+        no: 'Not detected'
+      },
+      reachable: {
+        yes: 'Reachable',
+        no: 'Unreachable'
+      }
+    },
+    input: {
+      title: 'Input sinks (AES67 receive)',
+      desc: 'Receive channels, channel map and input source come from GET /api/channels.input; multicast group, port and payload type from GET /api/status.format.aes67; run mode from /api/status.mode.',
+      field: {
+        source: 'Input source',
+        channels: 'Receive channels',
+        map: 'Channel map',
+        sdpSha: 'SDP sha256',
+        group: 'Multicast group',
+        port: 'Port',
+        payloadType: 'Payload type (PT)',
+        aes67Channels: 'AES67 channels',
+        aes67Map: 'AES67 channel map',
+        mode: 'Run mode'
+      },
+      source: {
+        sdp: 'SDP descriptor (sdp)',
+        manual: 'Manual configuration (manual)'
+      }
+    },
+    mapping: {
+      title: 'Channel → role mapping (read-only)',
+      desc: 'speaker_roles from /api/channels (dac → canonical role) and output.dac_map (which lane feeds each DAC). Roles show the canonical code plus the localized name; a DAC with no feeding lane is a valid state, not lane 0.',
+      count: '{count} DAC(s)',
+      openPlan: 'Open plan page',
+      table: {
+        dac: 'DAC (0-based)',
+        output: 'MOTU physical output',
+        role: 'Role',
+        lane: 'Feeding lane',
+        enabled: 'Enabled'
+      },
+      roleText: '{code} {name}',
+      outputValue: '{label} · OUT {channel}',
+      unknownOutput: 'OUT {channel}',
+      roleUnreported: 'The backend did not report roles (/api/channels.speaker_roles is missing): the table shows no role and invents none.',
+      roleMissing: 'No role record for this DAC (speaker_roles does not include it)',
+      laneNone: 'No lane feeding it',
+      laneUnreported: 'The backend did not report the DAC map (dac_map is missing)',
+      empty: 'The daemon did not report output channels or roles (/api/channels not wired or unavailable).'
+    }
+  },
   unit: {
     db: 'dB',
     hz: 'Hz',
