@@ -287,7 +287,10 @@ fn medfilt3(x: &[f64]) -> Vec<f64> {
 }
 
 /// 线性插值分位数（与 np.percentile 默认 linear 一致）。
-fn percentile_linear(values: &[f64], q: f64) -> f64 {
+///
+/// 2026-12-09 放宽到 crate 内可见：离线测量的平坦度 B 也用同一个 p95−p5 口径，
+/// 不再另写一份插值（两份实现对 7 个点时会在偶数/奇数上分叉）。
+pub(crate) fn percentile_linear(values: &[f64], q: f64) -> f64 {
     if values.is_empty() {
         return f64::NAN;
     }
@@ -302,7 +305,10 @@ fn percentile_linear(values: &[f64], q: f64) -> f64 {
 }
 
 /// 最小二乘直线拟合，返回 (slope, intercept, r2)。
-fn linear_fit(xs: &[f64], ys: &[f64]) -> Option<(f64, f64, f64)> {
+///
+/// 2026-12-09 放宽到 crate 内可见：离线测量的 EDT/T20/T30 用 np.polyfit(deg=1) 同款
+/// 最小二乘斜率，直接复用它而不是再写一遍法方程。
+pub(crate) fn linear_fit(xs: &[f64], ys: &[f64]) -> Option<(f64, f64, f64)> {
     let n = xs.len();
     if n < 2 || ys.len() != n {
         return None;
