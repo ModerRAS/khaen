@@ -16,6 +16,8 @@ export const CHANNELS_PATH = '/api/channels'
 export type Polarity = 1 | -1
 
 export interface ChannelAttr {
+  /** 原始热参数极性（±1），与规范化后的 polarity_user 可能不同（LR 自动反相时）。 */
+  polarity_raw: Polarity | null
   polarity_user: Polarity | null
   polarity_crossover: Polarity | null
   polarity_effective: Polarity | null
@@ -32,8 +34,10 @@ export interface ChannelAttr {
    * **缺失 = 1**（v34 修 Q 表 bug 之前保存的设计），不是 0/null；当前写入 = 2。
    * rev<2 的通道频响与新版不同（LR4 旧实现 fc 处 −9 dB），UI 提示重算但**不自动改声音**。
    */
-  iir_coeffs_rev: number
+  /** 2=当前；1=老设计（字段缺失）；null=没有分频设计（不是 1！）。 */
+  iir_coeffs_rev: number | null
   source: string | null
+  mode: string | null
 }
 
 /**
@@ -50,8 +54,9 @@ export function isInverted(value: Polarity | null | undefined): boolean {
 export const CURRENT_IIR_COEFFS_REV = 2
 
 /** 该通道的系数是否早于当前版本（需要提示重算，但不自动改）。 */
-export function needsRecalc(rev: number): boolean {
-  return rev < CURRENT_IIR_COEFFS_REV
+export function needsRecalc(rev: number | null): boolean {
+  // null = 没有分频设计，不是“旧系数”，不该提示重算。
+  return rev !== null && rev < CURRENT_IIR_COEFFS_REV
 }
 
 export interface ChannelAttrRow {
@@ -61,8 +66,11 @@ export interface ChannelAttrRow {
   role: string | null
   name: string | null
   attr: ChannelAttr | null
-  /** attr 缺失时的原因（后端原文）；attr 存在时通常为 null。 */
-  missingReason: string | null
+  /**
+   * 按**字段名**组织的原因对象（后端真实形状）：
+   * `{"hpf_hz":"...","latency_ms":"..."}`。attr 永远不是 null，缺的是单个字段。
+   */
+  missingReasons: Record<string, string>
   /** 响应里是否存在 attr 键：false = 旧 daemon 未接入，true + attr null = 已接入但未算。 */
   attrWired: boolean
 }
@@ -91,6 +99,20 @@ function bool(value: unknown): boolean | null {
   return typeof value === 'boolean' ? value : null
 }
 
+function reasonsOf(value: unknown): Record<string, string> {
+  if (!isRecord(value)) {
+    return {}
+  }
+  const out: Record<string, string> = {}
+  for (const [key, text] of Object.entries(value)) {
+    const parsed = str(text)
+    if (parsed !== null) {
+      out[key] = parsed
+    }
+  }
+  return out
+}
+
 function polarity(value: unknown): Polarity | null {
   return value === 1 || value === -1 ? value : null
 }
@@ -106,10 +128,29 @@ function attrSource(channel: Record<string, unknown>): Record<string, unknown> |
   return null
 }
 
+function resolveCoeffsRev(inner: Record<string, unknown>, design: Record<string, unknown>): number | null {
+  for (const holder of [inner, design]) {
+    if ('iir_coeffs_rev' in holder) {
+      const value = holder.iir_coeffs_rev
+      if (value === null) {
+        // explicit null = no crossover design (not a legacy revision)
+        return null
+      }
+      const parsed = num(value)
+      if (parsed !== null) {
+        return parsed
+      }
+    }
+  }
+  // field absent = legacy design saved before rev tracking existed
+  return 1
+}
+
 function parseAttr(source: Record<string, unknown>): ChannelAttr {
   const inner = isRecord(source.attr) ? source.attr : source
   const design = isRecord(source.design) ? source.design : inner
   return {
+    polarity_raw: polarity(inner.polarity),
     polarity_user: polarity(inner.polarity_user ?? design.polarity_user ?? inner.polarity),
     polarity_crossover: polarity(inner.polarity_crossover ?? design.polarity_crossover),
     polarity_effective: polarity(inner.polarity_effective ?? design.polarity_effective ?? inner.polarity),
@@ -121,9 +162,10 @@ function parseAttr(source: Record<string, unknown>): ChannelAttr {
     lpf_hz: num(inner.lpf_hz ?? design.lpf_hz),
     lpf_type: str(inner.lpf_type ?? design.lpf_type),
     latency_ms: num(inner.latency_ms ?? design.latency_ms),
-    // 缺失按 1 处理（不是 0、不是 null）：那些是旧版本存下来的设计。
-    iir_coeffs_rev: num(inner.iir_coeffs_rev ?? design.iir_coeffs_rev) ?? 1,
-    source: str(inner.source ?? design.source)
+    // 缺字段 = 1（老设计）；显式 null = 没有分频设计，两者不能混。
+    iir_coeffs_rev: resolveCoeffsRev(inner, design),
+    source: str(inner.source ?? design.source),
+    mode: str(inner.mode ?? design.mode)
   }
 }
 
@@ -142,7 +184,7 @@ export function parseChannelAttrs(raw: unknown): ChannelAttrsSnapshot {
       role: str(channel.role),
       name: str(channel.name),
       attr: source === null ? null : parseAttr(source),
-      missingReason: str(channel.attr_missing_reason),
+      missingReasons: reasonsOf(channel.attr_missing_reason),
       attrWired: 'attr' in channel || source !== null
     }
   })

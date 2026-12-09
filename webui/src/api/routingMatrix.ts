@@ -183,11 +183,30 @@ export interface RoutingWriteResult {
   cells: RoutingCell[]
 }
 
+/**
+ * PUT /api/routing 的**整表替换**语义（daemon routing.rs:614-627 源码确认）：
+ * - 服务端把 `cells` 当作**完整路由表**写入，不是增量 patch；
+ * - 因此改一格必须带上其余所有格子，否则未出现的格子会被删除；
+ * - body 里没有 `mode` 字段（传了也被忽略），只有 `cells` / `expected_version` / `request_id`。
+ */
 export interface RoutingWriteBody {
-  mode: 'patch' | 'replace'
   expected_version: number
   request_id: string
   cells: RoutingCell[]
+}
+
+/** 把一次改动合并进整表：同 (in_channel, out_channel) 覆盖，其余保持。 */
+export function mergeCells(base: RoutingCell[], changed: RoutingCell[]): RoutingCell[] {
+  const key = (cell: { in_channel: string; out_channel: string }): string =>
+    cell.in_channel + '|' + cell.out_channel
+  const next = new Map<string, RoutingCell>()
+  for (const cell of base) {
+    next.set(key(cell), cell)
+  }
+  for (const cell of changed) {
+    next.set(key(cell), cell)
+  }
+  return [...next.values()]
 }
 
 function parseWriteResult(raw: unknown): RoutingWriteResult {
@@ -206,7 +225,10 @@ function parseWriteResult(raw: unknown): RoutingWriteResult {
 
 /** PUT /api/routing：patch 只改给出的格子；未出现在 cells 里的保持不变。 */
 export async function putRouting(client: ApiClient, body: RoutingWriteBody): Promise<RoutingWriteResult> {
-  const raw = await client.request<unknown>('PUT', ROUTING_PATH, { body, timeoutMs: 15000 })
+  const raw = await client.request<unknown>('PUT', ROUTING_PATH, {
+    body: { expected_version: body.expected_version, request_id: body.request_id, cells: body.cells },
+    timeoutMs: 15000
+  })
   return parseWriteResult(raw)
 }
 

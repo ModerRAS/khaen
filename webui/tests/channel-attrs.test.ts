@@ -3,136 +3,132 @@ import assert from 'node:assert/strict'
 import { ApiError } from '../src/api/client.ts'
 import { CURRENT_IIR_COEFFS_REV, isInverted, needsRecalc, parseChannelAttrs } from '../src/api/channelAttrs.ts'
 
-/** 形状按 daemon 0552bbf 的说明构造；真实样例到达后替换。 */
-const REAL = {
-  ok: true,
-  config_version: 7,
-  calibrated_at: '2026-12-09T18:00:00Z',
-  channels: [
-    {
-      id: 'ch-0',
-      sink_id: 'motu:0',
-      index: 0,
-      role: 'L',
-      name: '左主',
-      attr: {
-        polarity_user: -1,
-        polarity_crossover: -1,
-        polarity_effective: 1,
-        polarity_auto_inverted: true,
-        delay_ms: 2.9,
-        level_db: -1.5,
-        hpf_hz: 60,
-        hpf_type: 'LR4',
-        lpf_hz: null,
-        lpf_type: null,
-        latency_ms: 10.6,
-        source: 'calibration'
-      },
-      attr_missing_reason: null
-    },
-    {
-      id: 'ch-1',
-      sink_id: 'motu:1',
-      index: 1,
-      role: 'R',
-      name: null,
-      attr: null,
-      attr_missing_reason: 'no calibration design for this channel'
-    }
-  ]
+/** daemon seeded 真响应里的一条：没有分频设计，attr 仍是对象、分频字段为 null + 按字段名组织的原因。 */
+const NO_DESIGN = {
+  id: 'motu:2',
+  index: 2,
+  name: '',
+  role: null,
+  sink_id: 'motu',
+  attr: {
+    delay_ms: 0,
+    hpf_hz: null,
+    hpf_type: null,
+    iir_coeffs_rev: null,
+    latency_ms: null,
+    level_db: 0,
+    lpf_hz: null,
+    lpf_type: null,
+    mode: null,
+    polarity: 1,
+    polarity_auto_inverted: false,
+    polarity_crossover: 1,
+    polarity_effective: 1,
+    polarity_user: 1,
+    source: 'default',
+    taps: null
+  },
+  attr_missing_reason: {
+    hpf_hz: 'no crossover design parameters are stored for this channel; null means unknown - 0 would mean off',
+    latency_ms: 'no crossover design parameters are stored for this channel'
+  }
 }
 
-test('双反相：user=−1 与 crossover=−1 时 effective=+1，三列都要保留', () => {
-  const snapshot = parseChannelAttrs(REAL)
-  const first = snapshot.rows[0].attr
-  assert.ok(first)
-  assert.equal(first.polarity_user, -1)
-  assert.equal(first.polarity_crossover, -1)
-  assert.equal(first.polarity_effective, 1)
-  assert.equal(first.polarity_auto_inverted, true)
+/** 双反相抵消：用户 −1，LR 自动 −1，effective +1。 */
+const DOUBLE_INVERT = {
+  id: 'motu:0',
+  index: 0,
+  name: 'L',
+  role: 'L',
+  sink_id: 'motu',
+  attr: {
+    delay_ms: 2.9,
+    hpf_hz: 80,
+    hpf_type: 'LR4',
+    iir_coeffs_rev: 2,
+    latency_ms: 0,
+    level_db: -1.5,
+    lpf_hz: null,
+    lpf_type: null,
+    mode: 'iir',
+    polarity: -1,
+    polarity_auto_inverted: false,
+    polarity_crossover: -1,
+    polarity_effective: 1,
+    polarity_user: -1,
+    source: 'calibration',
+    taps: null
+  },
+  attr_missing_reason: {}
+}
+
+test('attr 永远不是 null：没设计时是对象 + 按字段名组织的原因', () => {
+  const parsed = parseChannelAttrs({ channels: [NO_DESIGN] })
+  const row = parsed.rows[0]
+  assert.ok(row.attr)
+  assert.equal(row.attr.hpf_hz, null)
+  assert.match(row.missingReasons.hpf_hz, /null means unknown/)
+  assert.match(row.missingReasons.latency_ms, /no crossover design/)
 })
 
-test('IIR 的 latency_ms = 0.0 是已知零，必须保留为 0（不是 null）', () => {
-  const snapshot = parseChannelAttrs(REAL)
-  assert.equal(snapshot.rows[0].attr?.latency_ms, 10.6)
-  const iir = parseChannelAttrs({ channels: [{ id: 'c', attr: { latency_ms: 0 } }] })
-  assert.equal(iir.rows[0].attr?.latency_ms, 0)
-  // 0 与 null 语义不同：0 = 已知无固定延迟；null = 没有设计/未知
-  assert.notEqual(iir.rows[0].attr?.latency_ms, null)
+test('双反相：user=−1、crossover=−1、effective=+1，且保留原始 polarity', () => {
+  const parsed = parseChannelAttrs({ channels: [DOUBLE_INVERT] })
+  const attr = parsed.rows[0].attr
+  assert.ok(attr)
+  assert.equal(attr.polarity_user, -1)
+  assert.equal(attr.polarity_crossover, -1)
+  assert.equal(attr.polarity_effective, 1)
+  assert.equal(attr.polarity_raw, -1)
+  assert.equal(isInverted(attr.polarity_effective), false)
 })
 
-test('没有设计时 latency_ms 为 null（unknown，与 IIR 的 0 区分）', () => {
-  const noDesign = parseChannelAttrs({ channels: [{ id: 'c', attr: null, attr_missing_reason: 'no design' }] })
-  assert.equal(noDesign.rows[0].attr, null)
+test('⚠️ 真值陷阱：−1 必须判“反相”，不能被 Boolean(−1)=true 读成正相', () => {
+  assert.equal(Boolean(-1), true)
+  assert.equal(isInverted(-1), true)
+  assert.equal(isInverted(1), false)
+  assert.equal(isInverted(null), false)
 })
 
-test('attr:null + attr_missing_reason：已接入但未上报，原因保留', () => {
-  const snapshot = parseChannelAttrs(REAL)
-  const second = snapshot.rows[1]
-  assert.equal(second.attr, null)
-  assert.equal(second.attrWired, true)
-  assert.match(second.missingReason ?? '', /no calibration design/)
+test('latency_ms：IIR=0 是已知零；没设计是 null（两者不合并）', () => {
+  const iir = parseChannelAttrs({ channels: [DOUBLE_INVERT] }).rows[0].attr
+  assert.equal(iir?.latency_ms, 0)
+  const none = parseChannelAttrs({ channels: [NO_DESIGN] }).rows[0].attr
+  assert.equal(none?.latency_ms, null)
 })
 
-test('旧 daemon 没有 channels 数组：channelsMissing=true，不编行', () => {
-  const snapshot = parseChannelAttrs({ ok: true })
-  assert.equal(snapshot.channelsMissing, true)
-  assert.deepEqual(snapshot.rows, [])
+test('iir_coeffs_rev：显式 null=没有设计（不提示），缺失=1（旧设计，提示），2=当前', () => {
+  const noDesign = parseChannelAttrs({ channels: [NO_DESIGN] }).rows[0].attr
+  assert.equal(noDesign?.iir_coeffs_rev, null)
+  assert.equal(needsRecalc(noDesign?.iir_coeffs_rev ?? null), false)
+
+  const legacy = parseChannelAttrs({ channels: [{ id: 'c', attr: { latency_ms: 0 } }] }).rows[0].attr
+  assert.equal(legacy?.iir_coeffs_rev, 1)
+  assert.equal(needsRecalc(legacy?.iir_coeffs_rev ?? null), true)
+
+  const current = parseChannelAttrs({ channels: [DOUBLE_INVERT] }).rows[0].attr
+  assert.equal(current?.iir_coeffs_rev, CURRENT_IIR_COEFFS_REV)
+  assert.equal(needsRecalc(current?.iir_coeffs_rev ?? null), false)
 })
 
-test('极性只接受 ±1，其它值不猜（0 / 2 / "−1" 都当缺失）', () => {
-  const snapshot = parseChannelAttrs({
+test('极性只接受 ±1，其它值不猜（0 / 2 / 字符串都当缺失）', () => {
+  const parsed = parseChannelAttrs({
     channels: [{ id: 'c', attr: { polarity_user: 0, polarity_crossover: 2, polarity_effective: '-1' } }]
   })
-  const attr = snapshot.rows[0].attr
+  const attr = parsed.rows[0].attr
   assert.ok(attr)
   assert.equal(attr.polarity_user, null)
   assert.equal(attr.polarity_crossover, null)
   assert.equal(attr.polarity_effective, null)
 })
 
+test('旧 daemon 没有 channels 数组：channelsMissing=true，不编行', () => {
+  const parsed = parseChannelAttrs({ ok: true })
+  assert.equal(parsed.channelsMissing, true)
+  assert.deepEqual(parsed.rows, [])
+})
+
 test('非对象回执抛 invalid_response', () => {
   assert.throws(() => parseChannelAttrs(null), (error: unknown) => {
     return error instanceof ApiError && error.code === 'invalid_response'
   })
-})
-
-test('⚠️ 真值陷阱：−1 必须判“反相”，不能被 Boolean(−1)=true 读成正相', () => {
-  // 这条测试就是防 Boolean(polarity) 写法：
-  assert.equal(Boolean(-1), true) // 说明为什么不能用 truthiness
-  assert.equal(isInverted(-1), true)
-  assert.equal(isInverted(1), false)
-  assert.equal(isInverted(null), false)
-})
-
-test('解析后的极性只可能是 ±1 或 null，不会变成布尔', () => {
-  const snapshot = parseChannelAttrs({
-    channels: [{ id: 'c', attr: { polarity_user: -1, polarity_effective: -1 } }]
-  })
-  const attr = snapshot.rows[0].attr
-  assert.ok(attr)
-  assert.equal(typeof attr.polarity_user, 'number')
-  assert.equal(attr.polarity_user, -1)
-  assert.equal(isInverted(attr.polarity_effective), true)
-})
-
-test('iir_coeffs_rev：缺失按 1 处理（不是 0、不是 null）', () => {
-  const parsed = parseChannelAttrs({ channels: [{ id: 'c', attr: { latency_ms: 0 } }] })
-  assert.equal(parsed.rows[0].attr?.iir_coeffs_rev, 1)
-  assert.equal(needsRecalc(1), true)
-})
-
-test('iir_coeffs_rev=2 是当前版本，不提示重算', () => {
-  const parsed = parseChannelAttrs({ channels: [{ id: 'c', attr: { iir_coeffs_rev: 2 } }] })
-  assert.equal(parsed.rows[0].attr?.iir_coeffs_rev, 2)
-  assert.equal(needsRecalc(CURRENT_IIR_COEFFS_REV), false)
-})
-
-test('旧设计 rev=1 需要提示重算，但数值原样保留（不自动改）', () => {
-  const parsed = parseChannelAttrs({ channels: [{ id: 'c', attr: { iir_coeffs_rev: 1, hpf_hz: 60 } }] })
-  const attr = parsed.rows[0].attr
-  assert.ok(attr)
-  assert.equal(needsRecalc(attr.iir_coeffs_rev), true)
-  assert.equal(attr.hpf_hz, 60)
 })

@@ -55,16 +55,32 @@ function filterText(type: string | null, hz: number | null): string {
   return type === null ? String(hz) : t('attrsPage.filterCell', { type, hz })
 }
 
-function latencyText(value: number | null): string {
+/**
+ * latency_ms 的三种真实取值（daemon 确认）：
+ * - `0`：IIR 有设计，已知没有固定延迟；
+ * - `null` + missingReasons.latency_ms：FIR 有设计但采样率未知（待定，不是“无”）；
+ * - `null` 且没有原因：没有分频设计（无）。
+ */
+function latencyText(value: number | null, reasons: Record<string, string>): string {
   if (value === null) {
-    // null = 没有设计/没有配置（known-unknown），不写成 0
-    return t('attrsPage.missing')
+    return 'latency_ms' in reasons ? t('attrsPage.latencyPending') : t('attrsPage.missing')
   }
   if (value === 0) {
-    // 0 是已知事实（IIR 没有固定延迟），不是“未知”
     return t('attrsPage.latencyZero', { value: '0.0' })
   }
   return numText(value) + ' ms'
+}
+
+function reasonFor(reasons: Record<string, string>, field: string): string {
+  return reasons[field] ?? ''
+}
+
+function anyReason(reasons: Record<string, string>): string {
+  const keys = Object.keys(reasons)
+  if (keys.length === 0) {
+    return ''
+  }
+  return keys.map((key) => key + ': ' + reasons[key]).join('\n')
 }
 
 function channelLabel(row: ChannelAttrRow): string {
@@ -151,6 +167,13 @@ onMounted(load)
                 <span class="chan">{{ channelLabel(row) }}</span>
                 <span v-if="channelMeta(row)" class="chan__meta">{{ channelMeta(row) }}</span>
                 <span
+                  v-if="anyReason(row.missingReasons)"
+                  class="tag"
+                  :title="anyReason(row.missingReasons)"
+                >
+                  {{ t('attrsPage.partial') }}
+                </span>
+                <span
                   v-if="row.attr && needsRecalc(row.attr.iir_coeffs_rev)"
                   class="tag tag--warn"
                   :title="t('attrsPage.coeffsStaleTitle', {
@@ -162,7 +185,9 @@ onMounted(load)
                 </span>
               </th>
               <template v-if="row.attr">
-                <td>{{ polarityText(row.attr.polarity_user) }}</td>
+                <td :title="row.attr.polarity_raw === null ? '' : t('attrsPage.rawPolarity', { value: row.attr.polarity_raw })">
+                  {{ polarityText(row.attr.polarity_user) }}
+                </td>
                 <td>
                   {{ polarityText(row.attr.polarity_crossover) }}
                   <span v-if="row.attr.polarity_auto_inverted" class="tag">{{ t('attrsPage.autoInverted') }}</span>
@@ -172,13 +197,17 @@ onMounted(load)
                 </td>
                 <td>{{ numText(row.attr.delay_ms, 2) }}</td>
                 <td>{{ numText(row.attr.level_db, 1) }}</td>
-                <td>{{ filterText(row.attr.hpf_type, row.attr.hpf_hz) }}</td>
-                <td>{{ filterText(row.attr.lpf_type, row.attr.lpf_hz) }}</td>
-                <td class="muted">{{ latencyText(row.attr.latency_ms) }}</td>
+                <td :title="reasonFor(row.missingReasons, 'hpf_hz')">
+                  {{ filterText(row.attr.hpf_type, row.attr.hpf_hz) }}
+                </td>
+                <td :title="reasonFor(row.missingReasons, 'lpf_hz')">
+                  {{ filterText(row.attr.lpf_type, row.attr.lpf_hz) }}
+                </td>
+                <td class="muted">{{ latencyText(row.attr.latency_ms, row.missingReasons) }}</td>
                 <td class="muted">{{ row.attr.source ?? '—' }}</td>
               </template>
               <td v-else :colspan="9" class="missing">
-                {{ row.missingReason ?? t('attrsPage.reasonTitle') }}
+                {{ anyReason(row.missingReasons) || t('attrsPage.reasonTitle') }}
               </td>
             </tr>
           </tbody>

@@ -18,7 +18,9 @@ import { ApiClient, ApiError } from '@/api/client'
 import {
   applyRoutingPreset,
   fetchRouting,
+  mergeCells,
   putRouting,
+  type RoutingCell,
   type RoutingMatrix,
   type RoutingPresetName
 } from '@/api/routingMatrix'
@@ -175,11 +177,12 @@ async function writeCells(
   const target = cellKey(cells[0].in_channel, cells[0].out_channel)
   saving.value = target
   try {
+    // PUT 是整表替换：把改动合并进当前全表，避免“改一格，其余全被删”。
+    const merged: RoutingCell[] = mergeCells(current.cells, cells as RoutingCell[])
     const result = await putRouting(client, {
-      mode: 'patch',
       expected_version: current.version,
       request_id: requestId(tag),
-      cells
+      cells: merged
     })
     matrix.value = {
       ...current,
