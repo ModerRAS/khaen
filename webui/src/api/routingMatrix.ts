@@ -11,6 +11,7 @@
 import { ApiError, type ApiClient } from './client.ts'
 
 export const ROUTING_PATH = '/api/routing'
+export const ROUTING_PRESET_PATH = '/api/routing:preset'
 
 export interface RoutingInput {
   id: string
@@ -149,4 +150,55 @@ export function parseRouting(raw: unknown): RoutingMatrix {
 export async function fetchRouting(client: ApiClient): Promise<RoutingMatrix> {
   const raw = await client.request<unknown>('GET', ROUTING_PATH, { timeoutMs: 10000 })
   return parseRouting(raw)
+}
+
+/** 预设名（API-SPEC v29 §3.3.1）。 */
+export type RoutingPresetName = 'center_downmix' | 'lfe_assign' | 'fanout'
+
+export interface RoutingWriteResult {
+  version: number | null
+  config_version: number | null
+  apply_at: string
+  changed: number | null
+  graph_id: string | null
+  cells: RoutingCell[]
+}
+
+export interface RoutingWriteBody {
+  mode: 'patch' | 'replace'
+  expected_version: number
+  request_id: string
+  cells: RoutingCell[]
+}
+
+function parseWriteResult(raw: unknown): RoutingWriteResult {
+  if (!isRecord(raw)) {
+    throw new ApiError({ status: 0, code: 'invalid_response', message: 'routing write response is not an object' })
+  }
+  return {
+    version: num(raw.version),
+    config_version: num(raw.config_version),
+    apply_at: str(raw.apply_at) ?? 'block_boundary',
+    changed: num(raw.changed),
+    graph_id: str(raw.graph_id),
+    cells: parseCells(raw.cells)
+  }
+}
+
+/** PUT /api/routing：patch 只改给出的格子；未出现在 cells 里的保持不变。 */
+export async function putRouting(client: ApiClient, body: RoutingWriteBody): Promise<RoutingWriteResult> {
+  const raw = await client.request<unknown>('PUT', ROUTING_PATH, { body, timeoutMs: 15000 })
+  return parseWriteResult(raw)
+}
+
+/** POST /api/routing:preset：把预设条目写进 cells，返回与 PUT 同形状。 */
+export async function applyRoutingPreset(
+  client: ApiClient,
+  args: { name: RoutingPresetName; expected_version: number; request_id: string }
+): Promise<RoutingWriteResult> {
+  const raw = await client.request<unknown>('POST', ROUTING_PRESET_PATH, {
+    body: { request_id: args.request_id, expected_version: args.expected_version, name: args.name },
+    timeoutMs: 15000
+  })
+  return parseWriteResult(raw)
 }
