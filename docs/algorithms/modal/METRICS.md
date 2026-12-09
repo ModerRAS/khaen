@@ -540,3 +540,52 @@ T194 曾判「d0 太小导致响应绕回缓冲区末尾」，T195 又用错误�
 
 **「累积能量百分比」看不见「先降后升」。** 判断衰减形状必须直接看随时间变化的包络曲线。
 此前一直用「100 ms 后剩多少能量」，所以这个问题拖到用户提问才被发现。
+## 11. 绘图规范（2026-12-09 用户指出中文乱码后立）
+
+### 11.1 事故
+
+2026-12-09 画的衰减包络图，**所有中文标签渲染成方框**（用户直接指出）。
+原因：matplotlib 默认字体不含中文字形，而我从没设 `font.family`。
+本机 `SimHei` / `Microsoft YaHei` / `SimSun` 全都装了，纯粹是没用上。
+
+### 11.2 硬规则
+
+**任何图必须走统一绘图配置，不许临时写死。** 配置在 `tmp/_lead/bench/plotstyle.py`：
+
+```python
+import plotstyle
+used = plotstyle.setup(11)          # 自动挑第一个可用的中文字体
+```
+
+它做三件事：
+
+1. 按优先级挑中文字体：`Microsoft YaHei` → `SimHei` → `SimSun` → `DengXian` → …，并回退到 `DejaVu Sans`；
+2. 设 `axes.unicode_minus = False`，否则负号也会变方框；
+3. 统一字号、DPI、`savefig.bbox='tight'`。
+
+### 11.3 自检：缺字形必须报错，不许静默出方框
+
+画图脚本开头加一行：
+
+```python
+import warnings
+warnings.simplefilter('error', UserWarning)   # 缺字形告警 -> 直接失败
+```
+
+matplotlib 缺字形时会发 `UserWarning: Glyph xxx missing from font`，
+设成 error 后**图存不出来**，就不会再把方框图交出去。
+
+### 11.4 其它已发现的绘图问题
+
+| 问题 | 表现 | 修法 |
+| --- | --- | --- |
+| 中文方框 | 标签全是 □□□ | 设 `font.family`（见上） |
+| 负号方框 | −20 显示成 □20 | `axes.unicode_minus = False` |
+| 颜色条压坐标轴 | 右下图 z 轴标签被色条盖住 | `fig.subplots_adjust(right=0.88)` 或用 `constrained_layout` |
+| 注释压曲线 | 说明文字盖在数据上 | 手工调 `xytext`，并在渲染后看图确认 |
+
+### 11.5 教训
+
+**「图能生成」不等于「图能看」。** 之前的流程是 `savefig` 后直接交付，
+没有「渲染出来看一眼」这一步，所以中文全变方框也没发现。
+**现在规则：任何交付给用户的图，必须先 `read_image` 看一遍再发。**
