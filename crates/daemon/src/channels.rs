@@ -447,6 +447,10 @@ fn degraded_channels_body(reason: &str) -> Value {
         // T71 加法字段：profile 不可用时如实空数组 + 原因（不编角色）。
         "speaker_roles": [],
         "input_roles": [],
+        // 新契约加法字段：模型不可用时如实空数组 + null（不编属性/版本）。
+        "channels": [],
+        "config_version": Value::Null,
+        "calibrated_at": Value::Null,
         "not_wired": [{ "path": "channels", "reason": reason }],
         "reasons": { "channels": reason, "speaker_roles": reason, "input_roles": reason },
     })
@@ -794,6 +798,27 @@ fn compose_channels(state: &DaemonState, now: SystemTime) -> Value {
     let routing_known = mapping_trusted && routing.is_some();
     // T71 加法字段：profile 的物理输出角色 / 已启用输入通道角色（给 routing/channels 页显示角色名）。
     let (speaker_roles, input_roles) = profile_role_fields(state, &mut reasons);
+    // 新契约加法字段：每通道 attr（热参数 + 分频设计，来自 model.json）+ config_version。
+    // 采样率取**同一份**响应里 format 的值（不另取一次快照，避免两个数对不上）。
+    let model_snapshot = state.model().snapshot();
+    if let Some(error) = &model_snapshot.error {
+        reasons.insert("model".to_string(), error.message());
+    }
+    let model = &model_snapshot.model;
+    let plan_sample_rate = format
+        .get("sample_rate")
+        .and_then(Value::as_u64)
+        .and_then(|rate| u32::try_from(rate).ok())
+        .filter(|rate| *rate > 0);
+    let (channel_attrs, attr_reasons) = crate::model::channels_array(model, plan_sample_rate);
+    for (field, reason) in attr_reasons {
+        reasons.insert(field, reason);
+    }
+    let config_version = model.version;
+    let calibrated_at = match &model.calibrated_at {
+        Some(at) => Value::String(at.clone()),
+        None => Value::Null,
+    };
     json!({
         "ok": true,
         "schema": SCHEMA,
@@ -837,6 +862,9 @@ fn compose_channels(state: &DaemonState, now: SystemTime) -> Value {
         "applied": applied,
         "speaker_roles": speaker_roles,
         "input_roles": input_roles,
+        "channels": channel_attrs,
+        "config_version": config_version,
+        "calibrated_at": calibrated_at,
         "hot_reconfigure": {
             "wired": hot_wired,
             "reason": hot_reason,
@@ -2074,6 +2102,155 @@ fn abort_channels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- 新契约加法字段（attr / config_version / calibrated_at）的端到端形状 ----
+
+    /// 测试用临时目录（Drop 时递归删除）。
+    struct ContractTempDir(std::path::PathBuf);
+
+    impl ContractTempDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static COUNTER: AtomicU32 = AtomicU32::new(0);
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "khaen-daemon-channels-{}-{tag}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for ContractTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 假 rt-host：只答 status / channels_status。
+    #[derive(Debug)]
+    struct ContractRtHost {
+        channels_status: Value,
+    }
+
+    impl crate::host_link::Transport for ContractRtHost {
+        fn exchange(
+            &self,
+            request: &Value,
+            _timeout: std::time::Duration,
+        ) -> Result<WireReply, crate::host_link::TransportError> {
+            match request.get("op").and_then(Value::as_str) {
+                Some("channels_status") => Ok(WireReply::Success(self.channels_status.clone())),
+                Some("status") => Ok(WireReply::Success(json!({ "ok": true, "graph_id": null }))),
+                other => Ok(WireReply::Failure {
+                    code: "unsupported".to_string(),
+                    message: format!("op {other:?} is not served by this test rt-host"),
+                    body: json!({ "ok": false, "error": "unsupported" }),
+                }),
+            }
+        }
+    }
+
+    fn contract_state(tag: &str) -> DaemonState {
+        let dir = ContractTempDir::new(tag);
+        let state = DaemonState::new_with_auth(
+            khaen_host::EngineConfig {
+                block_frames: 128,
+                sample_rate: 48_000,
+                input_channels: 3,
+                output_channels: 3,
+            },
+            crate::auth::AuthConfig::for_tests(&dir.0),
+        )
+        .expect("daemon state");
+        // 目录随 TempDir 一起删；DaemonState 只在测试期间用它。
+        std::mem::forget(dir);
+        let link = crate::host_link::HostLink::with_transport(
+            crate::host_link::HostLinkConfig::rt_host("/nonexistent/test.sock"),
+            std::sync::Arc::new(ContractRtHost {
+                channels_status: json!({
+                    "ok": true,
+                    "input_mode": "aes67",
+                    "current": {
+                        "content_channels": 3,
+                        "channels": 3,
+                        "sample_rate": 48_000,
+                        "block_frames": 128,
+                        "plan_rate": 48_000,
+                    },
+                    "format": { "sample_rate": 48_000, "block_frames": 128 },
+                    "device": { "name": "MOTU UltraLite-mk5", "state": "present" },
+                }),
+            }),
+        );
+        state.with_host_link(link)
+    }
+
+    #[test]
+    fn channels_response_carries_model_attr_and_config_version() {
+        use crate::model::{
+            Channel as ModelChannel, CrossoverMode, Design, FilterType, Model, Source,
+        };
+
+        let state = contract_state("attr");
+        let mut model = Model::empty(3);
+        let fir = Design {
+            hpf_hz: 80.0,
+            hpf_type: FilterType::Lr4,
+            lpf_hz: 0.0,
+            lpf_type: FilterType::Lr4,
+            taps: Some(1024),
+            mode: CrossoverMode::Fir,
+            source: Source::Manual,
+            dc_blocker_enabled: true,
+            dc_blocker_hz: None,
+            auto_invert_disabled: false,
+        };
+        let iir = Design {
+            hpf_hz: 80.0,
+            hpf_type: FilterType::Lr4,
+            lpf_hz: 0.0,
+            lpf_type: FilterType::Lr4,
+            taps: None,
+            mode: CrossoverMode::Iir,
+            source: Source::Manual,
+            dc_blocker_enabled: true,
+            dc_blocker_hz: None,
+            auto_invert_disabled: false,
+        };
+        model.channels[0].design = Some(fir);
+        model.channels[1].design = Some(iir);
+        model.channels[2] = ModelChannel::new(2, crate::model::DEFAULT_SINK_ID);
+        state.model().save(model).expect("save model");
+
+        let body = compose_channels(&state, std::time::SystemTime::now());
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["config_version"], json!(0));
+        assert_eq!(body["calibrated_at"], Value::Null);
+        // 旧字段仍在（本步不动既有形状）。
+        assert!(body["mapping"].is_null() || body["mapping"].is_object());
+        assert!(body["format"]["sample_rate"].is_number());
+
+        let channels = body["channels"].as_array().expect("channels array");
+        assert_eq!(channels.len(), 3);
+        assert_eq!(channels[0]["id"], json!("motu:0"));
+        // FIR：latency_ms 用当前 plan 采样率换算（1024 taps -> 511 样本 -> 10.6 ms）。
+        assert_eq!(channels[0]["attr"]["mode"], json!("fir"));
+        assert_eq!(channels[0]["attr"]["latency_ms"], json!(10.6));
+        assert_eq!(channels[0]["attr"]["taps"], json!(1024));
+        // IIR：latency_ms 必须是 null（v11：IIR 没有群延迟预算，null != 0）。
+        assert_eq!(channels[1]["attr"]["mode"], json!("iir"));
+        assert_eq!(channels[1]["attr"]["latency_ms"], Value::Null);
+        // 极性统一 ±1（不是 0/1）。
+        assert_eq!(channels[1]["attr"]["polarity"], json!(1));
+        assert_eq!(channels[1]["attr"]["polarity_effective"], json!(1));
+        assert_eq!(channels[1]["attr"]["polarity_auto_inverted"], json!(false));
+        // 没有设计参数的通道：null + reasons["attr.motu:2.hpf_hz"]。
+        assert_eq!(channels[2]["attr"]["hpf_hz"], Value::Null);
+        assert_eq!(channels[2]["attr"]["latency_ms"], Value::Null);
+        assert!(body["reasons"]["attr.motu:2.hpf_hz"].is_string());
+    }
 
     fn object(value: Value) -> Map<String, Value> {
         value.as_object().expect("object").clone()

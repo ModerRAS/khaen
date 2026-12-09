@@ -626,7 +626,7 @@ fn lane_plan(channel: &Channel, config: &CompileConfig) -> Result<LanePlan, Comp
     let user_delay = (channel.hot.delay_ms * f64::from(config.sample_rate) / 1000.0).round() as u64;
     let mut plan = LanePlan {
         delay_user: user_delay,
-        polarity_user: if channel.hot.polarity == 0 { 1 } else { -1 },
+        polarity_user: channel.hot.polarity_user(),
         polarity_crossover: 1,
         gain_db: channel.hot.level_db,
         peq: Vec::new(),

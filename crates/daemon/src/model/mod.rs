@@ -176,9 +176,9 @@ impl CrossoverMode {
 /// 热参数（将来可走 L2 参数块；改它不需要重算系数）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Hot {
-    /// 用户/校准设定的极性（0 = 正相，1 = 反相）。
-    #[serde(default)]
-    pub polarity: u8,
+    /// 用户/校准设定的极性，**统一用 ±1**（+1 正相 / -1 反相；没有 0/1 编码）。
+    #[serde(default = "one_i8")]
+    pub polarity: i8,
     /// 分频/自动补偿产生的极性因子（+1 / -1；与 polarity 分开存，测量页要看 effective）。
     #[serde(default = "one_i8")]
     pub polarity_crossover: i8,
@@ -200,7 +200,7 @@ fn one_i8() -> i8 {
 impl Default for Hot {
     fn default() -> Self {
         Self {
-            polarity: 0,
+            polarity: 1,
             polarity_crossover: 1,
             delay_ms: 0.0,
             level_db: 0.0,
@@ -210,10 +210,18 @@ impl Default for Hot {
 }
 
 impl Hot {
+    /// 用户极性（规范化到 ±1；0 或越界值按正相处理）。
+    pub fn polarity_user(&self) -> i8 {
+        if self.polarity < 0 {
+            -1
+        } else {
+            1
+        }
+    }
+
     /// 有效极性（= polarity_user * polarity_crossover）。
     pub fn polarity_effective(&self) -> i8 {
-        let user = if self.polarity == 0 { 1 } else { -1 };
-        user * self.polarity_crossover
+        self.polarity_user() * self.polarity_crossover
     }
 }
 
@@ -549,9 +557,18 @@ impl Model {
             .collect()
     }
 
-    /// 写入前把模型整理成规范形态（通道补齐、内容声道 id 重排）。
+    /// 写入前把模型整理成规范形态（通道补齐、极性编码、内容声道 id 重排）。
     pub fn normalize(&mut self) {
         self.ensure_channels();
+        // 极性统一 ±1（旧文件里的 0 表示正相，这里升级；越界值一律按正相）。
+        for channel in &mut self.channels {
+            channel.hot.polarity = if channel.hot.polarity < 0 { -1 } else { 1 };
+            channel.hot.polarity_crossover = if channel.hot.polarity_crossover < 0 {
+                -1
+            } else {
+                1
+            };
+        }
         // 内容声道 id 必须是 c0..cN-1 且按输入总线槽位顺序（只重排 id，不改流内下标）。
         for (position, content) in self.content.iter_mut().enumerate() {
             content.id = format!("c{position}");
@@ -994,7 +1011,10 @@ pub fn content_from_streams(streams: &[StreamInfo], input_channels: u16) -> Vec<
 // ---------------------------------------------------------------------------
 
 /// 一个通道的 attr（§3.4）+ 缺失原因（§3.5.1）。
-pub fn attr_json(channel: &Channel) -> (Value, Map<String, Value>) {
+///
+/// `sample_rate` 是当前 plan 的采样率（拿不到传 `None`）：FIR 的 `latency_ms` 要用它换算。
+/// **IIR 的 `latency_ms` 恒为 `null`**（SPEC v11：IIR 没有群延迟预算，null ≠ 0）。
+pub fn attr_json(channel: &Channel, sample_rate: Option<u32>) -> (Value, Map<String, Value>) {
     let mut missing = Map::new();
     let design = channel.design.as_ref();
     let (hpf_hz, hpf_type, lpf_hz, lpf_type, taps, mode) = match design {
@@ -1012,6 +1032,7 @@ pub fn attr_json(channel: &Channel) -> (Value, Map<String, Value>) {
             missing.insert("hpf_type".to_string(), reason.clone());
             missing.insert("lpf_hz".to_string(), reason.clone());
             missing.insert("lpf_type".to_string(), reason.clone());
+            missing.insert("latency_ms".to_string(), reason.clone());
             (
                 Value::Null,
                 Value::Null,
@@ -1022,14 +1043,46 @@ pub fn attr_json(channel: &Channel) -> (Value, Map<String, Value>) {
             )
         }
     };
+    // FIR 的群延迟（D=(taps-1)/2 样本）；IIR 恒 null（v11）。
+    let latency_ms = match design {
+        Some(design) => match design.mode {
+            CrossoverMode::Iir => Value::Null,
+            CrossoverMode::Fir => match sample_rate {
+                Some(rate) => {
+                    let samples =
+                        compile::group_delay(compile::fir_lane_length(design).unwrap_or(0));
+                    json!(compile::round1(samples as f64 * 1000.0 / f64::from(rate)))
+                }
+                None => {
+                    missing.insert(
+                        "latency_ms".to_string(),
+                        json!("the current plan sample rate is unknown, so the FIR group delay cannot be converted to milliseconds (the daemon does not assume 48000 Hz)"),
+                    );
+                    Value::Null
+                }
+            },
+        },
+        None => Value::Null,
+    };
+    // LR2 高通分支在分频点与低通相差 180 度，编译期自动取反（只读派生，v10）。
+    let polarity_auto_inverted = design
+        .map(|design| {
+            design.mode == CrossoverMode::Iir
+                && design.hpf_type == FilterType::Lr2
+                && design.hpf_hz > 0.0
+        })
+        .unwrap_or(false);
     let source = design
         .map(|design| design.source)
         .unwrap_or(channel.hot.source);
     let attr = json!({
-        "polarity": channel.hot.polarity,
-        "polarity_user": if channel.hot.polarity == 0 { 1 } else { -1 },
+        // 极性全部用 ±1（+1 正相 / -1 反相）：polarity = 用户设定，polarity_crossover =
+        // 分频自动取反因子，polarity_effective = 两者相乘（只读派生）。
+        "polarity": channel.hot.polarity_user(),
+        "polarity_user": channel.hot.polarity_user(),
         "polarity_crossover": channel.hot.polarity_crossover,
         "polarity_effective": channel.hot.polarity_effective(),
+        "polarity_auto_inverted": polarity_auto_inverted,
         "delay_ms": compile::round1(channel.hot.delay_ms),
         "level_db": compile::round1(channel.hot.level_db),
         "hpf_hz": hpf_hz,
@@ -1038,17 +1091,21 @@ pub fn attr_json(channel: &Channel) -> (Value, Map<String, Value>) {
         "lpf_type": lpf_type,
         "taps": taps,
         "mode": mode,
+        "latency_ms": latency_ms,
         "source": source.as_str(),
     });
     (attr, missing)
 }
 
 /// GET /api/channels 的 channels 数组 + 缺失原因（reasons 用 attr.<id>.<field> 键）。
-pub fn channels_array(model: &Model) -> (Value, BTreeMap<String, String>) {
+pub fn channels_array(
+    model: &Model,
+    sample_rate: Option<u32>,
+) -> (Value, BTreeMap<String, String>) {
     let mut reasons = BTreeMap::new();
     let mut channels = Vec::with_capacity(model.channels.len());
     for channel in &model.channels {
-        let (attr, missing) = attr_json(channel);
+        let (attr, missing) = attr_json(channel, sample_rate);
         let mut attr_missing = Map::new();
         for (field, reason) in missing {
             if let Some(reason) = reason.as_str() {

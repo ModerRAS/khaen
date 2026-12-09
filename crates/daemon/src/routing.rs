@@ -412,6 +412,103 @@ mod tests {
         assert_eq!(body["outputs"], json!(["motu:0", "motu:1"]));
         assert_eq!(body["reasons"].get("routing"), None);
     }
+
+    /// 假 rt-host：只答 channels_status / status（不碰 socket、不碰设备）。
+    #[derive(Debug)]
+    struct FakeRtHost {
+        channels_status: Value,
+    }
+
+    impl crate::host_link::Transport for FakeRtHost {
+        fn exchange(
+            &self,
+            request: &Value,
+            _timeout: std::time::Duration,
+        ) -> Result<WireReply, crate::host_link::TransportError> {
+            match request.get("op").and_then(Value::as_str) {
+                Some("channels_status") => Ok(WireReply::Success(self.channels_status.clone())),
+                Some("status") => Ok(WireReply::Success(json!({
+                    "ok": true,
+                    "graph_id": "graph-demo",
+                    "actual_version": 7,
+                }))),
+                other => Ok(WireReply::Failure {
+                    code: "unsupported".to_string(),
+                    message: format!("op {other:?} is not served by this test rt-host"),
+                    body: json!({ "ok": false, "error": "unsupported" }),
+                }),
+            }
+        }
+    }
+
+    fn channels_status() -> Value {
+        json!({
+            "ok": true,
+            "input_mode": "aes67",
+            "current": {
+                "content_channels": 2,
+                "channels": 2,
+                "sample_rate": 48_000,
+                "block_frames": 128,
+                "plan_rate": 48_000,
+                "aes67_channels": 2,
+            },
+            "format": { "sample_rate": 48_000, "block_frames": 128 },
+            "device": { "name": "MOTU UltraLite-mk5", "state": "present" },
+        })
+    }
+
+    /// 带一条 FIR 分频（1024 taps）的模型：D_max = (1024-1)/2 = 511。
+    fn saved_model_with_fir() -> Model {
+        let mut model = saved_model();
+        model.channels[0].design = Some(crate::model::Design {
+            hpf_hz: 80.0,
+            hpf_type: crate::model::FilterType::Lr4,
+            lpf_hz: 0.0,
+            lpf_type: crate::model::FilterType::Lr4,
+            taps: Some(1024),
+            mode: crate::model::CrossoverMode::Fir,
+            source: crate::model::Source::Manual,
+            dc_blocker_enabled: true,
+            dc_blocker_hz: None,
+            auto_invert_disabled: false,
+        });
+        model
+    }
+
+    /// rt-host 可达时的完整响应（前端解析器用；测试里原样打印）。
+    #[test]
+    fn documented_response_shape() {
+        let (dir, state) = state("documented");
+        let link = crate::host_link::HostLink::with_transport(
+            crate::host_link::HostLinkConfig::rt_host("/nonexistent/test.sock"),
+            std::sync::Arc::new(FakeRtHost {
+                channels_status: channels_status(),
+            }),
+        );
+        let state = state.with_host_link(link);
+        state
+            .model()
+            .save(saved_model_with_fir())
+            .expect("save model");
+        let body = compose(&state);
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["config_version"], json!(0));
+        assert_eq!(body["cells"].as_array().map(Vec::len), Some(2));
+        // 空 cells 的 reasons 不应出现（有格子）。
+        assert_eq!(body["reasons"].get("routing"), None);
+        // 1024 taps 的 FIR：物理延迟 = D_max + 0 = 511；admission = 2*D_max = 1022
+        // （另一条 lane 的 protection.delay 补了整段 D_max）。
+        assert_eq!(body["latency"]["total_samples"], json!(511));
+        assert_eq!(body["latency"]["admission_samples"], json!(1022));
+        assert_eq!(body["latency"]["parts"]["crossover_samples"], json!(511));
+        assert_eq!(body["latency"]["parts"]["protection_samples"], json!(511));
+        assert_eq!(body["latency"]["delay_parts"]["align_samples"], json!(511));
+        assert_eq!(body["latency"]["delay_parts"]["user_ms"], json!(0.0));
+        assert_eq!(body["latency"]["total_ms"], json!(10.6));
+        println!("{}", serde_json::to_string_pretty(&body).expect("json"));
+        let _ = dir;
+    }
 }
 
 /// 探一次 channels_status（rt-host 目标且 socket 可用时才真的发请求）。
