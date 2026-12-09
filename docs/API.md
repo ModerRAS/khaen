@@ -51,6 +51,11 @@
 | GET | `/api/plan/history` | `{ok, schema:"khaen-plan-history/v1", current:{...}, entries:[{version,graph_id,sha256,committed_at?},...], versions（= entries 别名）}`；v0.1.11 真 daemon 另带 `source`（daemon-process/rt-host/file/none）、`pagination`、`reasons`（缺失字段原因） |
 | POST | `/api/plan/inspect` | 请求 `{plan_path, plan_sha256?}`；响应 `{ok, decoded, admission, graph_id, budget}`（只读试运行） |
 | GET | `/api/routing` | `{ok, schema:"khaen-routing/v1", rows:[{id,label}], columns:[{id,label}], crosspoints:[], reasons:{}, source}`：rows=内容声道（rt-host channels status `current.content_channels`；回退方案库解码结构 `source="plan-inspect"`），columns=DAC 输出（`current.channels`），crosspoints 恒空 + `reasons.crosspoints`（现有来源没有 per-crosspoint 的 gain/polarity/delay，不 0.0 假填）；拿不到 rows/columns/source 时空数组/null + reasons |
+| PUT | `/api/routing` | 请求整表替换 `{cells:[{in,out,gain_db,connected}], expected_version?, request_id?}`；`gain_db ∈ [-60,0]`（-60=已连接但静音），断开只由 `connected:false` 表达；成功后经 apply_model 编译→prepare→commit，返回 `{ok, cells, version, config_version, apply_at, graph_id}`；`request_id` 幂等，`expected_version` 不符 → 409 `version_conflict` |
+| GET | `/api/sinks` | `{ok, schema, sinks:[{id, channel_count, channels:[], roles:{}}], config_version, device}`：按 model 的 `sink_id` 分组；`device` 原样透传设备监督器快照，未接线时 `{wired:false,...}` + `reasons`，不编 `detected` |
+| GET | `/api/limits` | `{ok, schema, model_schema:"khaen-model/v1", max_*, crossover_modes, crossover_types_by_mode:{iir,fir}, taps_min|max|default|options, crossover_latency_ms}`：能力上限全部取自实现常量，不是文档假设 |
+| GET | `/api/bass` | `{ok, schema, relations:[], crossovers:[], calibration_suggestion:null, version, config_version, sample_rate, latency_ms?}`：采样率未知时 `latency_ms=null` + `reasons` |
+| PUT | `/api/bass` | 请求整表替换 `{relations:[], crossovers:[], expected_version?, request_id?}`；角色必须在该通道 `role` 中真实存在否则 422，`hpf < lpf`，`taps` 仅对 `fir` 有效；与 `PUT /api/routing` 走同一条 apply_model 管线（版本 +1、`request_id` 幂等、`expected_version` 乐观锁 409） |
 | GET | `/api/motu` | `{schema:"khaen-motu/v1", detected, model, card_id, card_index, control_reachable, reason, reason_detail, channel_count, channels:[{channel,name,datastore}], mute, vol:[{channel,linear,db}], state:{...}, read_error, write:{status,single_key,readback,two_phase,batch,max_channels_per_request,reason}, not_wired:[], reasons:{}, cache:{age_ms,stale,last_error}}`（只读；`ok` 可缺省） | **`cache` 为【加法】字段**：有近期请求时 daemon 后台约 2 秒刷新一次，约 30 秒无请求后停止；瞬时读失败保留上一份成功快照并置 `stale=true`/`last_error`，不把已知字段清成 null。
 | GET | `/api/calibration/wizard` | `{ok, schema, config, defaults, saved, updated_at, reasons}`（PUT 同形 + `set_fields`；详见 §7） |
 | GET | `/api/calibration/wizard/state` | `{ok, schema, current_step, steps:[{step,key,status,reason,task}], active_job_id, last_job_id, measurement, snapshot, updated_at, reasons}`（8 步 gate 由 daemon 判定；详见 §7） |
@@ -93,6 +98,7 @@
 |---|---|---|---|
 | GET | `/api/channels` | — | 恒 200 只读快照（字段见下） |
 | PUT | `/api/channels` | `{stage:"prepare"|"commit"|"abort", ...}`（见下） | 两阶段回执（见下） |
+| PUT | `/api/channels/{id}` | 单通道 `{...}`：改 role/label/`polarity_user`/delay/PEQ/分频设计，整图重编下发 | `{ok, channel:{...}, version, config_version, apply_at, graph_id}`；未知通道 404、校验失败 422、`expected_version` 不符 409 |
 
 - GET `/api/channels`：恒 200；`{ok, schema:"khaen-channels/v1", target, runtime_mode, current:{channels,content_channels,sample_rate,block_frames,aes67_group,aes67_port,aes67_payload_type,aes67_channels,aes67_map,jitter_frames,device}, device:{name,probe,state}, format:{...}, generation, busy, pending, last_gap_ms, last_result, applied:{...}, input:{channels,map,source,sdp_sha256,streams}, output:{channels,dac_map,channels_source}, mapping, plan:{graph_id,...}, hot_reconfigure:{wired,reason}, not_wired, reasons}`（`target`/`runtime_mode` 是 v0.1.11 真 daemon 实际字段：控制目标与 process/rt-host 运行时模式）。
 - PUT `/api/channels` 请求 `{stage:"prepare"|"commit"|"abort", ...}`：
