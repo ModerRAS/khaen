@@ -3,7 +3,9 @@
 //! # 语义
 //!
 //! - `relations` 是“哪个角色也送进哪个炮”的显式关系（`from_role -> to_sub`，可禁用）；
-//! - `crossovers` 是按角色的分频设计（没有对应通道时先存在模型里，编译到通道时生效）；
+//! - `role_crossovers` 是**角色级**的分频设计（没有对应通道时先存在模型里，编译到通道时生效）；
+//!   PUT 的规范字段名就是 `role_crossovers`；`crossovers` 只是旧别名（GET 的 `crossovers` 是
+//!   **通道对**数组，两同名不同义，同时出现一律 422）。
 //! - 两者都只是**模型里的一段数据**，不触发任何自动推导：PUT 只改模型里这两段，
 //!   然后走与 PUT /api/routing 完全相同的落地管线（编译 -> prepare -> commit -> 版本 +1）。
 //!
@@ -156,7 +158,18 @@ fn put_bass_sync(state: &DaemonState, payload: Value) -> Result<Value, ApiError>
     if let Some(relations) = object.get("relations") {
         candidate.bass.relations = parse_relations(relations, &known_roles)?;
     }
-    if let Some(crossovers) = object.get("crossovers") {
+    // 契约漂移修正：GET 的 crossovers 是**通道对**，PUT 的分频是**角色级**设计。
+    // 规范字段名是 role_crossovers（与 GET 响应同名同义）；crossovers 保留为旧别名，
+    // 只有在没有 role_crossovers 时才生效；两者同时出现一律 422（不同义，不能猜）。
+    let role_crossovers = object.get("role_crossovers");
+    let legacy_crossovers = object.get("crossovers");
+    if role_crossovers.is_some() && legacy_crossovers.is_some() {
+        return Err(ApiError::invalid_range(
+            "crossovers",
+            "crossovers 与 role_crossovers 语义冲突：PUT 只接受 role_crossovers（crossovers 是 GET 的通道对字段）",
+        ));
+    }
+    if let Some(crossovers) = role_crossovers.or(legacy_crossovers) {
         candidate.bass.crossovers = parse_crossovers(crossovers, &known_roles)?;
     }
     let applied = crate::model::apply_model(state, candidate)?;
@@ -240,13 +253,13 @@ fn parse_relations(value: &Value, known_roles: &[String]) -> Result<Vec<BassRela
 fn parse_crossovers(value: &Value, known_roles: &[String]) -> Result<Vec<RoleCrossover>, ApiError> {
     let array = value.as_array().ok_or_else(|| {
         ApiError::invalid_range(
-            "crossovers",
-            "crossovers must be an array of {role, hpf_hz, hpf_type, lpf_hz, lpf_type, taps, mode}",
+            "role_crossovers",
+            "role_crossovers must be an array of {role, hpf_hz, hpf_type, lpf_hz, lpf_type, taps, mode}",
         )
     })?;
     let mut crossovers = Vec::with_capacity(array.len());
     for (index, entry) in array.iter().enumerate() {
-        let field = format!("crossovers[{index}]");
+        let field = format!("role_crossovers[{index}]");
         let object = entry.as_object().ok_or_else(|| {
             ApiError::invalid_range(field.clone(), "each crossover must be an object")
         })?;
@@ -463,6 +476,57 @@ mod tests {
         .expect("replay");
         assert_eq!(replay["duplicate"], json!(true));
         assert_eq!(state.model().version(), 1);
+    }
+
+    /// 规范字段名 role_crossovers 能写入（与 GET 响应同名同义）。
+    #[test]
+    fn put_accepts_the_canonical_role_crossovers_field() {
+        let (_dir, state) = state("role-crossovers");
+        let mut model = state.model().snapshot().model;
+        crate::model::ensure_structure(&state, &mut model);
+        model.channels[0].role = Some("L".to_string());
+        state.model().save(model).expect("save");
+        let body = put_bass_sync(
+            &state,
+            json!({ "role_crossovers": [{ "role": "L", "hpf_hz": 80.0, "mode": "iir", "taps": null }] }),
+        )
+        .expect("PUT role_crossovers");
+        assert_eq!(body["role_crossovers"].as_array().map(Vec::len), Some(1));
+        assert_eq!(body["role_crossovers"][0]["role"], json!("L"));
+        // GET 的 crossovers 仍是**通道对**数组（不是角色级），这里没有成对的通道所以是空。
+        assert_eq!(body["crossovers"], json!([]));
+    }
+
+    /// 旧别名 crossovers 仍然能写入（后端不急着删，前端可以慢慢改名）。
+    #[test]
+    fn put_still_accepts_the_legacy_crossovers_alias() {
+        let (_dir, state) = state("legacy-crossovers");
+        let mut model = state.model().snapshot().model;
+        crate::model::ensure_structure(&state, &mut model);
+        model.channels[0].role = Some("L".to_string());
+        state.model().save(model).expect("save");
+        let body = put_bass_sync(
+            &state,
+            json!({ "crossovers": [{ "role": "L", "hpf_hz": 80.0, "mode": "iir", "taps": null }] }),
+        )
+        .expect("PUT legacy crossovers");
+        assert_eq!(body["role_crossovers"].as_array().map(Vec::len), Some(1));
+    }
+
+    /// 两个字段同时出现 -> 422（同名不同义，不能猜）。
+    #[test]
+    fn put_rejects_both_crossovers_and_role_crossovers() {
+        let (_dir, state) = state("both-crossovers");
+        let error = put_bass_sync(
+            &state,
+            json!({
+                "crossovers": [],
+                "role_crossovers": []
+            }),
+        )
+        .expect_err("both fields must be rejected");
+        assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error.code(), "invalid_range");
     }
 
     /// SPEC v29：mode=iir 且 taps 非 null -> 422（calibration 侧看不到这个字段）；
