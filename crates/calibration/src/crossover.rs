@@ -21,10 +21,20 @@
 //!
 //! # 输入来源
 //!
-//! 本模块**不读 daemon 类型**，只定义 calibration 侧的输入形状；daemon 侧的
-//! `GET /api/channels`（每通道 `hpf_hz/hpf_type/lpf_hz/lpf_type/is_subwoofer`）与
-//! `crossover_pairs` 映射到这里即可。daemon 约定 `fc = 0` 表示该侧滤波器关闭，
-//! 这里对应 [`FilterSpec::off`]（`fc_hz = None`）。
+//! 本模块**不读 daemon 类型**，只定义 calibration 侧的输入形状。daemon 侧对应的是
+//! `GET /api/channels` 的每通道 `hpf_hz/hpf_type/lpf_hz/lpf_type/is_subwoofer`。
+//! daemon 约定 `hz = 0` 表示该侧滤波器关闭，这里对应 [`FilterSpec::off`]（`fc_hz = None`）。
+//!
+//! # 与 daemon 写入字段的关系（2026-12-09 核对，勿再按旧名）
+//!
+//! `PUT /api/bass` 的规范字段是 **`role_crossovers`**（角色级），元素形状
+//! `{role, hpf_hz, hpf_type, lpf_hz, lpf_type, taps, mode}`：**同一个 role 同时给出
+//! 高音侧的 HPF 与低音侧的 LPF，且允许 `hpf_hz < lpf_hz`（重叠/留缝的重叠带设计）**。
+//! `compile.rs` 就是这样分别建 HPF 与 LPF 的。
+//!
+//! **已知缺口**：本模块的 [`CrossoverPairSpec`] 只有**一个** `fc_hz`，无法表示
+//! `hpf_hz != lpf_hz` 的情况；把它当成「daemon 线上字段」是错的，它只是通道对视图。
+//! 真正的适配（两个角频率 → 判定带）尚未实现，调用方不得假设两者等价。
 
 use std::fmt;
 
@@ -860,8 +870,10 @@ pub fn judge_pair_sum_spec(
 }
 
 // ---------------------------------------------------------------------------
-// daemon 契约：crossover_pairs（输入）与 excluded_bands（输出）
-// 形状由 daemon lead 2026-12-09 固定，不要自行改字段名。
+// 本模块的**内部**输入形状（不是 daemon 线上字段）。
+// 2026-12-09 核对：daemon `PUT /api/bass` 的字段是 `role_crossovers`（角色级、带
+// hpf_hz/lpf_hz 两个角频率），与本模块的单 `fc_hz` 通道对视图**不同层、不同形状**，
+// 旧注释里的 `crossover_pairs` 在 daemon 里从未存在过。输出侧 `excluded_bands` 另行对接。
 // ---------------------------------------------------------------------------
 
 /// 分频实现方式（daemon `mode` 字段）。
@@ -899,12 +911,16 @@ pub struct CrossoverSide {
     pub mode: CrossoverMode,
 }
 
-/// daemon `crossover_pairs` 的一项。
+/// 一个分频对（calibration 侧的通道对视图，**不是** daemon 的 `role_crossovers` 元素）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct CrossoverPairSpec {
     /// 稳定 key（前端当 key 用）。本模块只要求非空且唯一，不校验拼法。
     pub id: String,
     /// 交叉频率（Hz）。
+    ///
+    /// **只支持两侧共用同一个角频率**。daemon 的 `role_crossovers` 允许高音侧
+    /// `hpf_hz` 与低音侧 `lpf_hz` 不相等（`hpf_hz < lpf_hz`），此字段无法表达，
+    /// 是已知缺口（见模块文档）。
     pub fc_hz: f64,
     /// 低频侧。
     pub low: CrossoverSide,
@@ -912,7 +928,7 @@ pub struct CrossoverPairSpec {
     pub high: CrossoverSide,
 }
 
-/// 校验一份 `crossover_pairs`。
+/// 校验一组分频对。
 ///
 /// 规则（daemon lead 2026-12-09 固定）：
 /// - `family` 只能是 `LR` / `BW`；
