@@ -24,7 +24,7 @@ const messages = {
       mode: 'Mode',
       taps: 'taps',
       latency: 'Group delay',
-      latencyHint: 'Looked up from /api/limits by taps; shows pending when the sample rate is unknown. Per-channel latency lives on the Channel attributes page.',
+      latencyHint: 'Takes the larger of the two channels attr.latency_ms (the backend already accounts for the real convolution length: 2×taps−1 when both filters are on). Unknown shows as pending — never derived from taps, which would halve it.',
       band: '{family}{order}'
     },
     roles: {

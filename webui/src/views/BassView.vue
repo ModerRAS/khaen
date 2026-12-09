@@ -16,8 +16,7 @@ import PageHeader from '@/components/PageHeader.vue'
 import PanelCard from '@/components/PanelCard.vue'
 import { ApiError } from '@/api/client'
 import { fetchBass, type BassSnapshot } from '@/api/bass'
-import { crossoverLatencyMs } from '@/api/limits'
-import { ensureLimits, limitsState, limitsValue } from '@/stores/limits'
+import { fetchChannelAttrs } from '@/api/channelAttrs'
 
 const { t } = useI18n({ useScope: 'global' })
 
@@ -25,8 +24,7 @@ const snapshot = ref<BassSnapshot | null>(null)
 const loading = ref(false)
 const error = ref<string | null>(null)
 
-const limits = computed(() => limitsValue())
-const limitsKnown = computed(() => limitsState.source === 'server')
+const channelLatency = ref(new Map<string, number | null>())
 const sampleRateUnknown = computed(() => snapshot.value !== null && snapshot.value.sampleRate === null)
 
 function limitOrPending(hz: number | null, type: string | null): string {
@@ -50,13 +48,19 @@ function bandText(band: { family: string | null; order: number | null } | null):
   return t('bassPage.pairs.band', { family: band.family, order: band.order ?? '' })
 }
 
-/** 群延迟：fir 的 taps 查 limits 对照表；拿不到对照表 = 待定（绝不自己按 48 kHz 算）。 */
-function pairLatency(taps: number | null): string {
-  if (taps === null) {
-    return t('bassPage.dash')
+/**
+ * 群延迟：**只显示后端给的 attr.latency_ms**，不按 taps 推算。
+ * 原因：taps 是**单侧**设计长度；同一通道 hpf+lpf 同时启用时实际卷积长度是 2×taps−1、群延迟约翻倍，
+ * 用 taps 查表会少显示一半（DSP 实测：1024 taps 双侧 → 2047 长度、D=1023）。
+ */
+function pairLatency(low: string | null, high: string | null): string {
+  const values = [low, high]
+    .map((channel) => (channel === null ? null : channelLatency.value.get(channel) ?? null))
+    .filter((value): value is number => typeof value === 'number')
+  if (values.length === 0) {
+    return t('bassPage.roles.latencyPending')
   }
-  const ms = limitsKnown.value ? crossoverLatencyMs(limits.value, taps) : null
-  return ms === null ? t('bassPage.roles.latencyPending') : ms.toFixed(1) + ' ms'
+  return Math.max(...values).toFixed(1) + ' ms'
 }
 
 function roleLatency(value: number | null): string {
@@ -70,8 +74,13 @@ async function load(): Promise<void> {
   loading.value = true
   error.value = null
   try {
-    await ensureLimits()
-    snapshot.value = await fetchBass()
+    const [bass, channels] = await Promise.all([fetchBass(), fetchChannelAttrs()])
+    const map = new Map<string, number | null>()
+    for (const row of channels.rows) {
+      map.set(row.id, row.attr?.latency_ms ?? null)
+    }
+    channelLatency.value = map
+    snapshot.value = bass
   } catch (cause) {
     snapshot.value = null
     error.value = cause instanceof ApiError ? cause.code : String(cause)
@@ -140,7 +149,7 @@ onMounted(load)
                 </td>
                 <td>{{ modeText(pair.high?.mode ?? null) }}</td>
                 <td>{{ pair.high?.taps ?? '—' }}</td>
-                <td class="muted">{{ pairLatency(pair.high?.taps ?? null) }}</td>
+                <td class="muted">{{ pairLatency(pair.low?.channel ?? null, pair.high?.channel ?? null) }}</td>
               </tr>
             </tbody>
           </table>
