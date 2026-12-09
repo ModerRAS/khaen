@@ -63,32 +63,49 @@ def t10_ms(impulse: np.ndarray, band=(50.0, 200.0)) -> float:
 
 
 def find_second_bump(impulse: np.ndarray, band=(50.0, 200.0),
-                     within_ms: float = 600.0, min_rise_db: float = 1.0):
-    """检测衰减包络里的「先降后升」。
+                     within_ms: float = 600.0, min_prominence_db: float = 3.0,
+                     smooth_ms: float = 8.0):
+    """检测衰减包络里的「先降后升」，返回**最显著**的那次抬升。
 
-    返回 (谷位置 ms, 二次峰位置 ms, 抬升 dB)，找不到返回 None。
+    返回 (谷位置ms, 二次峰ms, 抬升dB)；找不到返回 None。
 
-    为什么需要它：用户 2026-12-09 报告「音量降一块又抬起来」，而
-    late_energy_fraction() 完全看不出来。这个函数直接看包络形状。
+    为什么需要它：用户 2026-12-09 报告「音量降一块又抬起来」，
+    而 late_energy_fraction() 是累积量，完全看不出来。
+
+    三个坑（都踩过）：
+    1. 比较必须在 **dB 域**。早先拿阈值在线性幅度上比，1 dB 被当成 6 dB。
+    2. 必须取**最显著**的抬升，不能取第一个：早期版本遇到最早的小起伏就 return，
+       把 341 ms 档那个 20 dB 的大鼓包（300 ms 处）整个漏掉。
+    3. 必须避开信号两端：滑动平均在边界会被压低，制造出假谷假峰。
+       这里裁掉两端各 60 ms 再找。
     """
+    from scipy.signal import find_peaks
+
     hb = bandpass_linear(impulse, band[0], band[1])
-    env = envelope(hb)
+    env = envelope(hb, smooth_ms)
     peak = int(np.argmax(env))
-    seg = env[peak: peak + int(within_ms * 1e-3 * FS)]
-    if len(seg) < 100:
+    if env[peak] <= 0:
         return None
-    smooth = np.convolve(seg, np.ones(25) / 25, mode="same")
-    valley = 0
-    for i in range(1, len(smooth)):
-        if smooth[i] < smooth[valley]:
-            valley = i
-        elif smooth[i] - smooth[valley] > min_rise_db:
-            crest = i
-            while crest + 1 < len(smooth) and smooth[crest + 1] > smooth[crest]:
-                crest += 1
-            return (valley / FS * 1000, crest / FS * 1000,
-                    float(smooth[crest] - smooth[valley]))
-    return None
+
+    seg = env[peak: peak + int(within_ms * 1e-3 * FS)]
+    level_db = 20 * np.log10(seg / seg[0] + 1e-30)
+
+    # 裁掉两端：滑动平均在边界不可靠
+    margin = int(60e-3 * FS)
+    if len(level_db) < 2 * margin + 100:
+        return None
+    smooth = np.convolve(level_db, np.ones(25) / 25, mode="same")
+    core = smooth[margin:-margin]
+    offset = margin
+
+    crests, props = find_peaks(core, prominence=min_prominence_db)
+    best = None
+    for k, c in enumerate(crests):
+        left = int(props["left_bases"][k])
+        rise = core[c] - core[left]
+        if best is None or rise > best[2]:
+            best = ((left + offset) / FS * 1000, (c + offset) / FS * 1000, float(rise))
+    return best
 
 
 def summary(impulse: np.ndarray) -> dict:
