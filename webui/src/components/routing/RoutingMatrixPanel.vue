@@ -1,23 +1,24 @@
 <script setup lang="ts">
 /**
- * 新路由矩阵面板（GET /api/routing，API-SPEC v33）——content 通道 → DAC 的真相视图。
+ * 新路由矩阵面板（GET/PUT /api/routing，API-SPEC v35）——content 通道 → DAC 的真相视图 + 逐格编辑。
  *
  * 纪律：
  * - cells 是唯一事实：没有条目 = 没有路由；空表合法（全部静音），不补直通；
  * - 断开连接保留最后一次 gain_db（后端如此返回），显示为灰行并注明；
  * - 延迟只显示 total_ms（物理），准入是另一口径，不混用、不用「≈2×D_max」估算；
  * - latency=null 时写「后端未上报」，不编 48000；
- * - 写入口只做预设套用（POST /api/routing:preset，expected_version 必带）：
- *   成功用响应里的全量 cells 直接重画；409 走错误分支，绝不把空 cells 当成功。
+ * - 写入一律带 expected_version + request_id：成功用响应里的全量 cells 重画（不是本地 diff 猜测）；
+ *   409 走版本冲突提示，绝不把空 cells 当成功；不做乐观更新（写失败要能看出来）。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
-import { Refresh } from '@element-plus/icons-vue'
+import { Close, Refresh } from '@element-plus/icons-vue'
 import { ApiClient, ApiError } from '@/api/client'
 import {
   applyRoutingPreset,
   fetchRouting,
+  putRouting,
   type RoutingMatrix,
   type RoutingPresetName
 } from '@/api/routingMatrix'
@@ -29,6 +30,9 @@ const matrix = ref<RoutingMatrix | null>(null)
 const loading = ref(false)
 const error = ref<string | null>(null)
 const applying = ref<RoutingPresetName | null>(null)
+const editing = ref<{ key: string; gain: number | null } | null>(null)
+const editInput = ref<HTMLInputElement | null>(null)
+const saving = ref<string | null>(null)
 
 const PRESETS: RoutingPresetName[] = ['center_downmix', 'lfe_assign', 'fanout']
 
@@ -43,8 +47,12 @@ const cellMap = computed(() => {
   return map
 })
 
+function cellKey(input: string, output: string): string {
+  return input + '|' + output
+}
+
 function cellFor(input: string, output: string): { gain: number | null; connected: boolean } {
-  return cellMap.value.get(input + '|' + output) ?? { gain: null, connected: false }
+  return cellMap.value.get(cellKey(input, output)) ?? { gain: null, connected: false }
 }
 
 function gainText(gain: number | null): string {
@@ -75,6 +83,18 @@ async function load(): Promise<void> {
   }
 }
 
+function requestId(prefix: string): string {
+  return prefix + '-' + String(Date.now()) + '-' + Math.random().toString(36).slice(2, 8)
+}
+
+function reportWriteError(cause: unknown): void {
+  if (cause instanceof ApiError && cause.status === 409) {
+    ElMessage.error(t('routingMatrix.presetConflict'))
+  } else {
+    ElMessage.error(t('routingMatrix.failed', { reason: cause instanceof ApiError ? cause.code : String(cause) }))
+  }
+}
+
 async function applyPreset(name: RoutingPresetName): Promise<void> {
   const current = matrix.value
   if (current === null || current.version === null || applying.value !== null) {
@@ -85,7 +105,7 @@ async function applyPreset(name: RoutingPresetName): Promise<void> {
     const result = await applyRoutingPreset(client, {
       name,
       expected_version: current.version,
-      request_id: 'preset-' + name + '-' + String(Date.now())
+      request_id: requestId('preset-' + name)
     })
     matrix.value = {
       ...current,
@@ -95,14 +115,96 @@ async function applyPreset(name: RoutingPresetName): Promise<void> {
     }
     ElMessage.success(t('routingMatrix.presetApplied', { changed: result.changed ?? result.cells.length }))
   } catch (cause) {
-    if (cause instanceof ApiError && cause.status === 409) {
-      ElMessage.error(t('routingMatrix.presetConflict'))
-    } else {
-      ElMessage.error(t('routingMatrix.failed', { reason: cause instanceof ApiError ? cause.code : String(cause) }))
-    }
+    reportWriteError(cause)
   } finally {
     applying.value = null
   }
+}
+
+/** 点格子：断开的先连上（用上次增益，没有就 0 dB），已连的直接进入编辑。 */
+function beginEdit(input: string, output: string): void {
+  if (!canWrite.value || saving.value !== null) {
+    return
+  }
+  const cell = cellFor(input, output)
+  if (!cell.connected) {
+    void writeCells([{ in_channel: input, out_channel: output, gain_db: cell.gain ?? 0, connected: true }], 'connect')
+    return
+  }
+  editing.value = { key: cellKey(input, output), gain: cell.gain }
+  void nextTick(() => {
+    editInput.value?.focus()
+    editInput.value?.select()
+  })
+}
+
+function setEditInput(el: unknown): void {
+  editInput.value = (el as HTMLInputElement | null) ?? null
+}
+
+function cancelEdit(): void {
+  editing.value = null
+}
+
+async function commitEdit(input: string, output: string): Promise<void> {
+  const current = editing.value
+  if (current === null) {
+    return
+  }
+  const value = Number(current.gain)
+  if (!Number.isFinite(value)) {
+    cancelEdit()
+    return
+  }
+  editing.value = null
+  await writeCells([{ in_channel: input, out_channel: output, gain_db: clampGain(value), connected: true }], 'gain')
+}
+
+function clampGain(value: number): number {
+  return Math.min(0, Math.max(-60, value))
+}
+
+async function writeCells(
+  cells: Array<{ in_channel: string; out_channel: string; gain_db: number; connected: boolean }>,
+  tag: string
+): Promise<void> {
+  const current = matrix.value
+  if (current === null || current.version === null) {
+    return
+  }
+  const target = cellKey(cells[0].in_channel, cells[0].out_channel)
+  saving.value = target
+  try {
+    const result = await putRouting(client, {
+      mode: 'patch',
+      expected_version: current.version,
+      request_id: requestId(tag),
+      cells
+    })
+    matrix.value = {
+      ...current,
+      cells: result.cells,
+      version: result.version ?? current.version,
+      empty: result.cells.length === 0
+    }
+    ElMessage.success(t('routingMatrix.cellSaved'))
+  } catch (cause) {
+    reportWriteError(cause)
+  } finally {
+    saving.value = null
+  }
+}
+
+/** 断开：connected:false 但把当前增益带回去，后端会保留它作为“最后一次连接值”。 */
+async function disconnect(input: string, output: string): Promise<void> {
+  const cell = cellFor(input, output)
+  if (!cell.connected) {
+    return
+  }
+  await writeCells(
+    [{ in_channel: input, out_channel: output, gain_db: cell.gain ?? 0, connected: false }],
+    'disconnect'
+  )
 }
 
 onMounted(load)
@@ -173,11 +275,41 @@ onMounted(load)
               </th>
               <td
                 v-for="output in matrix.outputs"
-                :key="input.id + '|' + output"
-                :class="{ 'rm__cell--off': !cellFor(input.id, output).connected }"
+                :key="cellKey(input.id, output)"
+                class="rm__cell"
+                :class="{
+                  'rm__cell--off': !cellFor(input.id, output).connected,
+                  'rm__cell--busy': saving === cellKey(input.id, output)
+                }"
                 :title="cellTitle(input.id, output)"
+                @click="beginEdit(input.id, output)"
               >
-                {{ gainText(cellFor(input.id, output).gain) }}
+                <input
+                  v-if="editing !== null && editing.key === cellKey(input.id, output)"
+                  :ref="setEditInput"
+                  v-model="editing.gain"
+                  class="rm__input"
+                  type="number"
+                  min="-60"
+                  max="0"
+                  step="0.5"
+                  @click.stop
+                  @keydown.enter.prevent="commitEdit(input.id, output)"
+                  @keydown.esc.prevent="cancelEdit"
+                  @blur="commitEdit(input.id, output)"
+                />
+                <template v-else>
+                  <span>{{ gainText(cellFor(input.id, output).gain) }}</span>
+                  <button
+                    v-if="cellFor(input.id, output).connected && canWrite"
+                    class="rm__cut"
+                    type="button"
+                    :title="t('routingMatrix.table.disconnect')"
+                    @click.stop="disconnect(input.id, output)"
+                  >
+                    <el-icon><Close /></el-icon>
+                  </button>
+                </template>
               </td>
             </tr>
           </tbody>
@@ -196,7 +328,7 @@ onMounted(load)
           </span>
         </span>
         <span v-else class="rm__muted">{{ t('routingMatrix.latency.unknown') }}</span>
-        <span class="rm__muted">· {{ t('routingMatrix.editNotWired') }}</span>
+        <span class="rm__muted">· {{ t('routingMatrix.editHint') }}</span>
       </footer>
     </template>
   </section>
@@ -225,6 +357,12 @@ onMounted(load)
 .rm__table tbody th { text-align: left; font-weight: 500; }
 .rm__in-label { display: block; }
 .rm__in-source { display: block; font-size: 11px; color: var(--khaen-text-muted, #8a96a3); }
+.rm__cell { cursor: pointer; position: relative; min-width: 72px; }
+.rm__cell:hover { background: rgba(255, 255, 255, 0.05); }
 .rm__cell--off { color: var(--khaen-text-muted, #8a96a3); opacity: 0.55; }
+.rm__cell--busy { opacity: 0.4; }
+.rm__cut { position: absolute; top: 1px; right: 1px; display: none; border: 0; background: transparent; color: #e06c75; cursor: pointer; padding: 0; line-height: 1; }
+.rm__cell:hover .rm__cut { display: inline-flex; }
+.rm__input { width: 64px; background: #0d1319; color: inherit; border: 1px solid #3a4c60; border-radius: 4px; padding: 2px 4px; font: inherit; text-align: center; }
 .rm__foot { display: flex; gap: 8px; flex-wrap: wrap; font-size: 12px; }
 </style>

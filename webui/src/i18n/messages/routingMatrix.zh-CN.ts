@@ -34,6 +34,7 @@ const messages = {
       none: '—',
       disconnected: '未连接（保留最后一次增益 {gain} dB）',
       gain: '{gain} dB',
+      disconnect: '断开（保留当前增益）',
     },
     latency: {
       title: '延迟',
@@ -42,6 +43,8 @@ const messages = {
       unknown: '后端未上报延迟',
     },
     editNotWired: '逐格编辑增益尚未接入',
+    editHint: '点格子改增益，右上角 × 断开',
+    cellSaved: '已保存',
     refresh: '刷新',
   },
 }

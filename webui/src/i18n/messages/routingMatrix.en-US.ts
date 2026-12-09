@@ -29,6 +29,7 @@ const messages = {
       none: '—',
       disconnected: 'not connected (last gain {gain} dB)',
       gain: '{gain} dB',
+      disconnect: 'Disconnect (keep current gain)',
     },
     latency: {
       title: 'Latency',
@@ -37,6 +38,8 @@ const messages = {
       unknown: 'the backend did not report latency',
     },
     editNotWired: 'Per-cell gain editing is not wired yet',
+    editHint: 'Click a cell to edit gain, × disconnects',
+    cellSaved: 'Saved',
     refresh: 'Refresh',
   },
 }
