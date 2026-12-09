@@ -243,10 +243,22 @@ pub fn compile(model: &Model, config: &CompileConfig) -> Result<Compiled, Compil
         compile_protection(model, config, lanes, d_max, &lane_plans, &mut notes)?;
     butterworth_warnings(model, &mut warnings);
     accuracy_warnings(model, &lane_plans, config, &mut warnings);
+    // 三段必须显式（DSP 2026-12-09 核实引擎与 admission 的默认行为）：
+    //   content   缺省 -> lane == channel 恒等（隐式路由），必须显式，空路由用 folds: []
+    //   routing   缺省 -> lane i -> dac i 恒等（隐式出声），必须显式，空路由用 routes: []
+    //   matrix    缺省 -> admission 直接 missing_matrix 拒收，必须显式（不做 MIMO 时发恒等）
+    // crossover 缺省 -> 整段直通（等于没有滤波），可以省；protection 缺省 -> bypass，可以省。
+    // 本函数对 matrix/protection 恒发 Some，crossover 只在有 FIR 滤波器时才 Some。
     let matrix_section = identity_matrix(lanes);
+    // routing 段同样必须显式：一条 fold 都没有时给空 routes（不是 None，也不是隐式恒等）。
+    // 有 fold 时 lanes = DAC 数、lane i -> dac i（这样 folds 才能表达任意输入 -> 任意输出）。
     let routing_section = RoutingSection {
         dac_channels: lanes,
-        routes: (0..lanes).map(|lane| (lane, lane)).collect(),
+        routes: if fold_count > 0 {
+            (0..lanes).map(|lane| (lane, lane)).collect()
+        } else {
+            Vec::new()
+        },
     };
     let plan = Plan {
         block_size: config.block_frames,
@@ -408,12 +420,9 @@ fn compile_content(
     config: &CompileConfig,
     lanes: u16,
 ) -> Result<(ContentSection, usize), CompileError> {
-    if model.content.is_empty() {
-        return Err(CompileError::range(
-            "content_channels",
-            "the model has no content channels: compiling would produce a plan with no input routing (every output silent); add content channels first",
-        ));
-    }
+    // 没有内容声道不是错误：那就是“没有任何输入”的空方案。**必须显式给出 content 段**
+    // （folds 为空数组），否则引擎会按 ContentStage::compile(None) 回落到 lane == channel
+    // 的恒等映射——等于隐式路由（DSP 2026-12-09 报的编译前提）。
     let in_channels = config.input_channels;
     let mut slots: Vec<(String, u16)> = Vec::with_capacity(model.content.len());
     for content in &model.content {
@@ -1404,5 +1413,101 @@ mod tests {
         let json = latency.to_json();
         assert_eq!(json["total_samples"], json!(991));
         assert_eq!(json["delay_parts"]["total_samples"], json!(991));
+    }
+
+    /// 空模型必须编译出**显式**的空 content / routing 段（不能是 None）。
+    ///
+    /// 引擎在段缺失时回落到恒等映射（content: lane == channel，routing: lane i -> dac i），
+    /// 那等于“没有 cells 却把输入接到了输出”——隐式路由。这里锁住：段必须在、条目必须空。
+    #[test]
+    fn empty_model_compiles_to_explicit_empty_sections() {
+        let model = Model::empty(2);
+        let config = CompileConfig {
+            block_frames: 128,
+            sample_rate: 48_000,
+            input_channels: 2,
+            dac_channels: 2,
+            streams: Vec::new(),
+        };
+        let compiled = compile(&model, &config).expect("an empty routing table must still compile");
+        assert_eq!(compiled.folds, 0);
+        let plan = khaen_core::plan::Plan::decode(&compiled.bytes).expect("decode");
+        let content = plan
+            .content
+            .as_ref()
+            .expect("content section must be explicit");
+        assert!(content.folds.is_empty(), "no cells -> no folds");
+        assert_eq!(content.in_channels, 2);
+        assert_eq!(content.out_lanes, 2);
+        let routing = plan
+            .routing
+            .as_ref()
+            .expect("routing section must be explicit");
+        assert_eq!(routing.dac_channels, 2);
+        assert!(routing.routes.is_empty(), "no folds -> no routes");
+        // 其它段：matrix 必须显式（admission 缺它就 missing_matrix 拒收），恒等形状；
+        // protection 恒有（空保护项 = bypass）；crossover 只有 FIR 分频才出现（整段直通）。
+        let matrix = plan
+            .matrix
+            .as_ref()
+            .expect("matrix section must be explicit");
+        assert_eq!(matrix.rows, 2);
+        assert_eq!(matrix.cols, 2);
+        assert_eq!(
+            (matrix.taps, matrix.decimation, matrix.interpolation),
+            (1, 1, 1)
+        );
+        assert_eq!(matrix.coeffs, vec![1.0, 0.0, 0.0, 1.0]);
+        assert!(plan.protection.is_some());
+        assert!(plan.crossover.is_none());
+        // 空方案必须过 admission（否则“删光路由”这个合法操作会被预算层拒收）。
+        let admission =
+            khaen_host::admission::admit(&plan, &khaen_host::admission::AdmissionLimits::default());
+        assert!(
+            admission.accepted,
+            "an empty routing table must pass admission, got {:?}",
+            admission.rejections
+        );
+    }
+
+    /// 有 fold 时 routing 必须是 identity（lane i -> dac i），否则 fold 到不了 DAC。
+    #[test]
+    fn routing_is_identity_when_any_fold_exists() {
+        let mut model = Model::empty(2);
+        model.content = vec![ContentChannel {
+            id: "c0".to_string(),
+            label: "L".to_string(),
+            stream_id: "aes67-1".to_string(),
+            channel_in_stream: 0,
+        }];
+        model.cells = vec![crate::model::Cell {
+            in_channel: "c0".to_string(),
+            out_channel: "motu:1".to_string(),
+            gain_db: 0.0,
+            connected: true,
+            last_connected_gain_db: Some(0.0),
+            connected_at_version: Some(1),
+        }];
+        let config = CompileConfig {
+            block_frames: 128,
+            sample_rate: 48_000,
+            input_channels: 2,
+            dac_channels: 2,
+            streams: vec![StreamInfo {
+                id: "aes67-1".to_string(),
+                group: "239.69.1.1".to_string(),
+                port: 5_004,
+                payload_type: 98,
+                channels: 2,
+                map: vec![0, 1],
+            }],
+        };
+        let compiled = compile(&model, &config).expect("compile");
+        let plan = khaen_core::plan::Plan::decode(&compiled.bytes).expect("decode");
+        let routing = plan.routing.as_ref().expect("routing");
+        assert_eq!(routing.routes, vec![(0, 0), (1, 1)]);
+        let content = plan.content.as_ref().expect("content");
+        assert_eq!(content.folds.len(), 1);
+        assert_eq!(content.folds[0].dst, 1);
     }
 }
