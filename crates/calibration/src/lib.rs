@@ -69,6 +69,7 @@ pub mod phase_fit;
 pub mod plan_compile;
 pub mod plan_levels;
 pub mod plant;
+pub mod plant_audit;
 pub mod positions;
 pub mod render_spec;
 pub mod rt60;
