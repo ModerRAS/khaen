@@ -593,6 +593,13 @@ fn put_routing_sync(state: &DaemonState, payload: Value) -> Result<Value, ModelE
             "the request body must be a JSON object",
         )
     })?;
+    // 未知顶层字段一律拒（契约样例多写一个 key 就会静默改变语义）。
+    crate::model::reject_unknown_fields(
+        object,
+        &["cells", "expected_version", "request_id"],
+        "PUT /api/routing",
+        "replaces the whole table (send [] to clear)",
+    )?;
     let request_id = optional_request_id(object)?;
     if let Some(id) = &request_id {
         if let Some(replay) = state.model().replay(id) {
@@ -1089,6 +1096,27 @@ mod tests {
         assert_eq!(body["inputs"][0]["source"], json!("aes67-1:0"));
         assert_eq!(body["outputs"], json!(["motu:0", "motu:1"]));
         assert_eq!(body["reasons"].get("routing"), None);
+    }
+
+    /// 未知顶层字段一律 422（mode:"patch" 这个坑的通用防线）。
+    #[test]
+    fn put_rejects_unknown_top_level_fields() {
+        let (_dir, state) = state("put-unknown");
+        let mode = put_routing_sync(&state, json!({ "mode": "patch", "cells": [] }))
+            .expect_err("mode must be rejected");
+        assert_eq!(mode.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(mode.code(), "invalid_range");
+        assert_eq!(mode.field(), Some("mode"));
+        let foo = put_routing_sync(&state, json!({ "foo": 1, "cells": [] }))
+            .expect_err("any unknown field must be rejected");
+        assert_eq!(foo.field(), Some("foo"));
+        // 允许集合内照常通过。
+        let ok = put_routing_sync(
+            &state,
+            json!({ "cells": [], "expected_version": 0, "request_id": "r-ok" }),
+        )
+        .expect("allowed fields must pass");
+        assert_eq!(ok["config_version"], json!(1));
     }
 
     /// PUT：整表替换 + 版本 +1 + request_id 幂等 + 乐观锁（process 目标，真实两阶段）。

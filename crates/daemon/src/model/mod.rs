@@ -825,6 +825,11 @@ impl ApiError {
         self.code
     }
 
+    /// 字段路径（测试断言用；没有就是 None）。
+    pub fn field(&self) -> Option<&str> {
+        self.field.as_deref()
+    }
+
     /// HTTP 状态（测试断言用）。
     pub fn status(&self) -> StatusCode {
         self.status
@@ -844,6 +849,39 @@ impl IntoResponse for ApiError {
         });
         (self.status, Json(body)).into_response()
     }
+}
+
+/// 拒绝未知顶层字段（契约漂移的防线）。
+///
+/// 今天最贵的坑不是某个值错了，而是**契约样例多写了一个字段、服务端静默忽略**：
+/// 客户端以为在打补丁，服务端在整表覆盖，两边都不报错。所以允许集合之外的 key 一律 422，
+/// field 指向那个 key，message 列出允许集合——宁可拒绝，也不要静默接受。
+///
+/// 语义等价于 serde 的 `deny_unknown_fields`，但这两个端点是**手写 Value 解析**（不是 serde
+/// 结构体）：为了这条去改解析方式会把现有的错误体与 field 路径全换掉，风险远大于收益，
+/// 所以在手写入口做白名单。检查**放在解析最前面**，保证“字段名拼错”永远先被报出来。
+///
+/// 取舍（代码注释层面记着，不写进接口文档）：**以后给写接口加字段是破坏性变更**——老客户端
+/// 带新字段会被 422。这是有意的：宁可 422，也不要“拼错了却成功”。
+/// 读接口相反，保持宽松：GET 响应多出字段不校验、不报错（加字段不是破坏性变更）。
+pub fn reject_unknown_fields(
+    object: &Map<String, Value>,
+    allowed: &[&str],
+    endpoint: &str,
+    hint: &str,
+) -> Result<(), ApiError> {
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(ApiError::invalid_range(
+                key.clone(),
+                format!(
+                    "unknown field {key:?}: {endpoint} accepts only {{{}}} and {hint}",
+                    allowed.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

@@ -119,6 +119,19 @@ fn put_bass_sync(state: &DaemonState, payload: Value) -> Result<Value, ApiError>
             "the request body must be a JSON object",
         )
     })?;
+    // 未知顶层字段一律拒（与 PUT /api/routing 同一条防线）。
+    crate::model::reject_unknown_fields(
+        object,
+        &[
+            "relations",
+            "role_crossovers",
+            "crossovers",
+            "expected_version",
+            "request_id",
+        ],
+        "PUT /api/bass",
+        "replaces the whole bass table (relations / role_crossovers)",
+    )?;
     let request_id = match object.get("request_id") {
         None | Some(Value::Null) => None,
         Some(Value::String(id)) if !id.trim().is_empty() => Some(id.trim().to_string()),
@@ -527,6 +540,21 @@ mod tests {
         .expect_err("both fields must be rejected");
         assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(error.code(), "invalid_range");
+    }
+
+    /// 未知顶层字段一律 422（与 PUT /api/routing 同一条防线）。
+    #[test]
+    fn put_rejects_unknown_top_level_fields() {
+        let (_dir, state) = state("unknown");
+        let unknown =
+            put_bass_sync(&state, json!({ "foo": 1 })).expect_err("unknown field must be rejected");
+        assert_eq!(unknown.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(unknown.code(), "invalid_range");
+        assert_eq!(unknown.field(), Some("foo"));
+        // 允许集合内照常通过。
+        let ok = put_bass_sync(&state, json!({ "relations": [], "role_crossovers": [] }))
+            .expect("allowed fields must pass");
+        assert_eq!(ok["relations"], json!([]));
     }
 
     /// SPEC v29：mode=iir 且 taps 非 null -> 422（calibration 侧看不到这个字段）；
