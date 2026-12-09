@@ -41,6 +41,24 @@ path = "src/bin/sweep.rs"
 name = "khaen-cal-step"
 path = "src/bin/cal_step.rs"
 
+# 2026-12-09：把 tmp 里的 Python 测量链路搬进仓库（用户要求不再写 Python）。
+[[bin]]
+name = "khaen-cal-metrics"
+path = "src/bin/cal_metrics.rs"
+
+[[bin]]
+name = "khaen-cal-plant"
+path = "src/bin/cal_plant.rs"
+
+[[bin]]
+name = "khaen-level-ramp"
+path = "src/bin/level_ramp.rs"
+
+# 校准 -> 渲染的桥（2026-12-09 集成要求：reference_dbfs 必须由校准链路产出）。
+[[bin]]
+name = "khaen-render-levels"
+path = "src/bin/render_levels.rs"
+
 [dependencies]
 khaen-calibration = { path = "../calibration" }
 khaen-designer = { path = "../designer" }
@@ -51,3 +69,6 @@ serde_json = "1"
 
 [dev-dependencies]
 khaen-plan-builder = { path = "../plan-builder" }
+# 测试用：证明「校准 -> 渲染」的 1/3 倍频程口径与 crates/render/src/band.rs 逐值一致，
+# 并且产出的 spec 能被 render 的解析器接受（生产代码不依赖 render）。
+khaen-render = { path = "../render" }
