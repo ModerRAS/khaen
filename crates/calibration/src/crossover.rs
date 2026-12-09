@@ -544,6 +544,297 @@ pub fn single_channel_mask(assignments: &[BandAssignment]) -> Vec<bool> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// 交接带求和对判定（分步计划第 3 步）
+// ---------------------------------------------------------------------------
+
+/// 一条复频响（同一频率栅格上的 re/im）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComplexResponse {
+    /// 频率（Hz，严格升序）。
+    pub freq_hz: Vec<f64>,
+    /// 实部。
+    pub re: Vec<f64>,
+    /// 虚部。
+    pub im: Vec<f64>,
+}
+
+impl ComplexResponse {
+    /// 在 `freq_hz` 处线性插值出 (re, im)。超出范围返回 None。
+    fn interpolate(&self, freq_hz: f64) -> Option<(f64, f64)> {
+        let first = *self.freq_hz.first()?;
+        let last = *self.freq_hz.last()?;
+        if freq_hz < first || freq_hz > last || self.freq_hz.len() < 2 {
+            return None;
+        }
+        let upper = self.freq_hz.partition_point(|&grid| grid < freq_hz);
+        let upper = upper.min(self.freq_hz.len() - 1);
+        let lower = upper.saturating_sub(1);
+        let span = self.freq_hz[upper] - self.freq_hz[lower];
+        let t = if span.abs() <= f64::EPSILON {
+            0.0
+        } else {
+            (freq_hz - self.freq_hz[lower]) / span
+        };
+        Some((
+            self.re[lower] + (self.re[upper] - self.re[lower]) * t,
+            self.im[lower] + (self.im[upper] - self.im[lower]) * t,
+        ))
+    }
+}
+
+/// 交接带判据阈值。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PairSumLimits {
+    /// 参与判定的交接带总宽度（octave）。默认 1/3，即 fc 两侧各 1/6 oct。
+    pub band_octaves: f64,
+    /// 带内求和幅度 p95−p5 的上限（dB）。
+    pub max_flatness_db: f64,
+    /// 带内求和幅度相对中位数的最大偏差上限（dB）。
+    pub max_deviation_db: f64,
+    /// fc 处两通道相对相位的容差（度）。
+    pub max_phase_error_deg: f64,
+}
+
+impl Default for PairSumLimits {
+    fn default() -> Self {
+        Self {
+            band_octaves: 1.0 / 3.0,
+            max_flatness_db: 1.5,
+            max_deviation_db: 3.0,
+            max_phase_error_deg: 45.0,
+        }
+    }
+}
+
+/// 一对喇叭交接带的求和对判定结果。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairSumVerdict {
+    /// 交叉频率（Hz）。
+    pub fc_hz: f64,
+    /// 滤波器族（用于诊断）。
+    pub family: FilterFamily,
+    /// 阶数。
+    pub order: u8,
+    /// 设计施加的求和极性（诊断用，不参与判定）。
+    pub designed_polarity: Polarity,
+    /// 实际参与判定的交接带（Hz）。
+    pub band_hz: (f64, f64),
+    /// 落在交接带内的采样点数。
+    pub points_in_band: usize,
+    /// 带内求和幅度平坦度（p95−p5，dB）。
+    pub flatness_db: f64,
+    /// 带内求和幅度相对中位数的最大偏差（dB）。
+    pub max_deviation_db: f64,
+    /// fc 处两通道的相对相位（度，归一到 (-180, 180]）。
+    pub phase_at_fc_deg: f64,
+    /// 平坦度是否合格。
+    pub flatness_ok: bool,
+    /// 最大偏差是否合格。
+    pub deviation_ok: bool,
+    /// fc 处相对相位是否合格（设计目标是**同相求和**，期望 0°）。
+    pub phase_ok: bool,
+}
+
+impl PairSumVerdict {
+    /// 三条判据是否全部通过。
+    pub fn passed(&self) -> bool {
+        self.flatness_ok && self.deviation_ok && self.phase_ok
+    }
+
+    /// 未通过的判据（稳定码），全部通过时为空。
+    pub fn failures(&self) -> Vec<&'static str> {
+        let mut failures = Vec::new();
+        if !self.flatness_ok {
+            failures.push("E_XOVR_PAIR_FLATNESS");
+        }
+        if !self.deviation_ok {
+            failures.push("E_XOVR_PAIR_DEVIATION");
+        }
+        if !self.phase_ok {
+            failures.push("E_XOVR_PAIR_PHASE");
+        }
+        failures
+    }
+}
+
+fn angular_distance_deg(a: f64, b: f64) -> f64 {
+    let mut delta = (a - b) % 360.0;
+    if delta > 180.0 {
+        delta -= 360.0;
+    }
+    if delta < -180.0 {
+        delta += 360.0;
+    }
+    delta.abs()
+}
+
+/// 线性插值分位数（`p` 取 0..=1）。
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return f64::NAN;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let position = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let lower = position.floor() as usize;
+    let upper = (lower + 1).min(sorted.len() - 1);
+    let frac = position - lower as f64;
+    sorted[lower] + (sorted[upper] - sorted[lower]) * frac
+}
+
+/// 判定一对喇叭在交接带上的求和是否合格。
+///
+/// # 口径
+///
+/// - 输入是**两通道将要被求和的那份复响应**，也就是**已经施加过设计极性**的响应。
+///   因此 fc 处的期望相对相位恒为 **0°**——分频的设计目标就是同相求和。
+///   `designed_polarity` 只作诊断记录（LR 同相；偶数阶 BW 反相），不参与判定。
+/// - 判定只覆盖 `[fc·2^(-w/2), fc·2^(+w/2)]` 这一段（`w = band_octaves`），
+///   通带内的单喇叭判定归 `closed_loop`——**同一频带不允许两边同时出结论**。
+/// - 两条响应必须同栅格；栅格不一致直接报错，不做插值对齐（静默重采样会伪造结论）。
+pub fn judge_pair_sum(
+    low: &ComplexResponse,
+    high: &ComplexResponse,
+    pair: &CrossoverPair,
+    limits: &PairSumLimits,
+) -> Result<PairSumVerdict, CrossoverError> {
+    if low.freq_hz.len() != low.re.len() || low.freq_hz.len() != low.im.len() {
+        return Err(CrossoverError::new(
+            INPUT,
+            "low response arrays differ in length",
+        ));
+    }
+    if high.freq_hz.len() != high.re.len() || high.freq_hz.len() != high.im.len() {
+        return Err(CrossoverError::new(
+            INPUT,
+            "high response arrays differ in length",
+        ));
+    }
+    if low.freq_hz.len() != high.freq_hz.len() || low.freq_hz != high.freq_hz {
+        return Err(CrossoverError::new(
+            INPUT,
+            "responses are not on the same frequency grid; resampling here would fabricate a verdict",
+        ));
+    }
+    if low.freq_hz.len() < 3 {
+        return Err(CrossoverError::new(
+            INPUT,
+            "need at least 3 frequency points to judge a crossover band",
+        ));
+    }
+    if !pair.fc_hz.is_finite() || pair.fc_hz <= 0.0 {
+        return Err(CrossoverError::new(
+            INPUT,
+            format!("crossover fc {} Hz must be finite and > 0", pair.fc_hz),
+        ));
+    }
+    if !limits.band_octaves.is_finite() || limits.band_octaves <= 0.0 {
+        return Err(CrossoverError::new(
+            INPUT,
+            format!(
+                "band_octaves {} must be finite and > 0",
+                limits.band_octaves
+            ),
+        ));
+    }
+
+    // fc 必须在栅格范围内——先判这个，别让它被"带内点数不足"掩盖成另一个错误。
+    let first_hz = low.freq_hz[0];
+    let last_hz = low.freq_hz[low.freq_hz.len() - 1];
+    if pair.fc_hz < first_hz || pair.fc_hz > last_hz {
+        return Err(CrossoverError::new(
+            INPUT,
+            format!(
+                "fc {} Hz is outside the response range {first_hz}..{last_hz} Hz",
+                pair.fc_hz
+            ),
+        ));
+    }
+
+    let half = limits.band_octaves / 2.0;
+    let lo_hz = pair.fc_hz * 2.0_f64.powf(-half);
+    let hi_hz = pair.fc_hz * 2.0_f64.powf(half);
+
+    let mut magnitudes_db: Vec<f64> = Vec::new();
+    for (index, &freq_hz) in low.freq_hz.iter().enumerate() {
+        if freq_hz < lo_hz || freq_hz > hi_hz {
+            continue;
+        }
+        let re = low.re[index] + high.re[index];
+        let im = low.im[index] + high.im[index];
+        let magnitude = re.hypot(im);
+        if magnitude <= 0.0 || !magnitude.is_finite() {
+            return Err(CrossoverError::new(
+                PAIR,
+                format!("summed magnitude at {freq_hz} Hz is zero or not finite"),
+            ));
+        }
+        magnitudes_db.push(20.0 * magnitude.log10());
+    }
+    if magnitudes_db.len() < 3 {
+        return Err(CrossoverError::new(
+            PAIR,
+            format!(
+                "only {} points fall inside the crossover band {lo_hz}..{hi_hz} Hz; need at least 3",
+                magnitudes_db.len()
+            ),
+        ));
+    }
+    let points_in_band = magnitudes_db.len();
+    magnitudes_db.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let flatness_db = percentile(&magnitudes_db, 0.95) - percentile(&magnitudes_db, 0.05);
+    let median = percentile(&magnitudes_db, 0.5);
+    let max_deviation_db = magnitudes_db
+        .iter()
+        .map(|value| (value - median).abs())
+        .fold(0.0_f64, f64::max);
+
+    let low_at_fc = low.interpolate(pair.fc_hz).ok_or_else(|| {
+        CrossoverError::new(
+            INPUT,
+            format!("fc {} Hz is outside the low response range", pair.fc_hz),
+        )
+    })?;
+    let high_at_fc = high.interpolate(pair.fc_hz).ok_or_else(|| {
+        CrossoverError::new(
+            INPUT,
+            format!("fc {} Hz is outside the high response range", pair.fc_hz),
+        )
+    })?;
+    let phase_at_fc_deg =
+        (low_at_fc.1.atan2(low_at_fc.0) - high_at_fc.1.atan2(high_at_fc.0)).to_degrees();
+    let mut phase_at_fc_deg = phase_at_fc_deg % 360.0;
+    if phase_at_fc_deg > 180.0 {
+        phase_at_fc_deg -= 360.0;
+    }
+    if phase_at_fc_deg <= -180.0 {
+        phase_at_fc_deg += 360.0;
+    }
+
+    let designed_polarity = FilterSpec {
+        fc_hz: Some(pair.fc_hz),
+        family: pair.family,
+        order: pair.order,
+    }
+    .summing_polarity();
+
+    Ok(PairSumVerdict {
+        fc_hz: pair.fc_hz,
+        family: pair.family,
+        order: pair.order,
+        designed_polarity,
+        band_hz: (lo_hz, hi_hz),
+        points_in_band,
+        flatness_db,
+        max_deviation_db,
+        phase_at_fc_deg,
+        flatness_ok: flatness_db <= limits.max_flatness_db,
+        deviation_ok: max_deviation_db <= limits.max_deviation_db,
+        phase_ok: angular_distance_deg(phase_at_fc_deg, 0.0) <= limits.max_phase_error_deg,
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,5 +1109,152 @@ mod tests {
     fn summary_counts(assignments: &[BandAssignment]) -> (usize, usize, usize) {
         let coverage = summarize(assignments);
         (coverage.single, coverage.pair, coverage.gap)
+    }
+}
+
+#[cfg(test)]
+mod pair_sum_tests {
+    use super::*;
+
+    fn grid(from_hz: f64, to_hz: f64, count: usize) -> Vec<f64> {
+        (0..count)
+            .map(|index| from_hz + (to_hz - from_hz) * index as f64 / (count - 1) as f64)
+            .collect()
+    }
+
+    fn centred(freqs: &[f64], fc_hz: f64, shape: impl Fn(f64) -> (f64, f64)) -> ComplexResponse {
+        let mut response = ComplexResponse {
+            freq_hz: freqs.to_vec(),
+            re: Vec::with_capacity(freqs.len()),
+            im: Vec::with_capacity(freqs.len()),
+        };
+        for &freq in freqs {
+            let (re, im) = shape((freq / fc_hz).log2());
+            response.re.push(re);
+            response.im.push(im);
+        }
+        response
+    }
+
+    fn lr_pair(fc_hz: f64) -> CrossoverPair {
+        CrossoverPair {
+            low_channel: "SW".to_string(),
+            high_channel: "MAIN".to_string(),
+            fc_hz,
+            family: FilterFamily::LinkwitzRiley,
+            order: 4,
+        }
+    }
+
+    #[test]
+    fn flat_in_phase_sum_passes() {
+        let freqs = grid(40.0, 160.0, 49);
+        // 两侧各 0.5 同相求和 = 1.0，恒平坦、fc 处相位差 0。
+        let low = centred(&freqs, 80.0, |_| (0.5, 0.0));
+        let high = centred(&freqs, 80.0, |_| (0.5, 0.0));
+        let verdict =
+            judge_pair_sum(&low, &high, &lr_pair(80.0), &PairSumLimits::default()).expect("judge");
+        assert!(verdict.passed(), "{verdict:?}");
+        assert!(verdict.flatness_db.abs() <= 1e-9, "{verdict:?}");
+        assert!(verdict.phase_at_fc_deg.abs() <= 1e-9, "{verdict:?}");
+        assert_eq!(verdict.designed_polarity, Polarity::Normal);
+        assert!(verdict.band_hz.0 < 80.0 && verdict.band_hz.1 > 80.0);
+    }
+
+    #[test]
+    fn inverted_phase_fails_the_phase_criterion() {
+        let freqs = grid(40.0, 160.0, 49);
+        let low = centred(&freqs, 80.0, |_| (0.5, 0.0));
+        let high = centred(&freqs, 80.0, |_| (-0.45, 0.0));
+        let verdict =
+            judge_pair_sum(&low, &high, &lr_pair(80.0), &PairSumLimits::default()).expect("judge");
+        assert!(verdict.phase_ok == false, "{verdict:?}");
+        assert!(
+            (verdict.phase_at_fc_deg - 180.0).abs() <= 1e-9,
+            "{verdict:?}"
+        );
+        assert_eq!(verdict.failures(), vec!["E_XOVR_PAIR_PHASE"]);
+    }
+
+    #[test]
+    fn a_dip_inside_the_band_fails_flatness() {
+        let freqs = grid(40.0, 160.0, 49);
+        let low = centred(&freqs, 80.0, |_| (0.5, 0.0));
+        // 高频侧在 fc 附近塌掉 -> 求和出现 6 dB 凹陷。
+        let high = centred(&freqs, 80.0, |octave| {
+            let weight = (octave.abs() * 6.0).min(1.0);
+            (0.5 * weight, 0.0)
+        });
+        let verdict =
+            judge_pair_sum(&low, &high, &lr_pair(80.0), &PairSumLimits::default()).expect("judge");
+        assert!(!verdict.flatness_ok, "{verdict:?}");
+        assert!(verdict.failures().contains(&"E_XOVR_PAIR_FLATNESS"));
+        assert!(verdict.flatness_db > 3.0, "{verdict:?}");
+    }
+
+    #[test]
+    fn butterworth_even_order_reports_its_designed_polarity() {
+        let freqs = grid(40.0, 160.0, 49);
+        let low = centred(&freqs, 80.0, |_| (0.5, 0.0));
+        let high = centred(&freqs, 80.0, |_| (0.5, 0.0));
+        let pair = CrossoverPair {
+            low_channel: "SW".to_string(),
+            high_channel: "MAIN".to_string(),
+            fc_hz: 80.0,
+            family: FilterFamily::Butterworth,
+            order: 4,
+        };
+        let verdict = judge_pair_sum(&low, &high, &pair, &PairSumLimits::default()).expect("judge");
+        // 诊断字段：偶数阶 BW 的设计极性是反相；但判定仍要求「实际求和同相」。
+        assert_eq!(verdict.designed_polarity, Polarity::Inverted);
+        assert!(verdict.phase_ok, "{verdict:?}");
+    }
+
+    #[test]
+    fn mismatched_grids_are_rejected_instead_of_resampled() {
+        let low = centred(&grid(40.0, 160.0, 49), 80.0, |_| (0.5, 0.0));
+        let high = centred(&grid(40.0, 160.0, 48), 80.0, |_| (0.5, 0.0));
+        let error = judge_pair_sum(&low, &high, &lr_pair(80.0), &PairSumLimits::default())
+            .expect_err("different grids must be rejected");
+        assert_eq!(error.code(), INPUT);
+        assert!(error.message().contains("same frequency grid"), "{error}");
+    }
+
+    #[test]
+    fn too_few_points_and_out_of_range_fc_are_rejected() {
+        let freqs = grid(40.0, 160.0, 49);
+        let low = centred(&freqs, 80.0, |_| (0.5, 0.0));
+        let high = centred(&freqs, 80.0, |_| (0.5, 0.0));
+
+        // 带宽极窄 -> 带内不足 3 点。
+        let narrow = PairSumLimits {
+            band_octaves: 0.001,
+            ..PairSumLimits::default()
+        };
+        let error =
+            judge_pair_sum(&low, &high, &lr_pair(80.0), &narrow).expect_err("too few points");
+        assert_eq!(error.code(), PAIR);
+
+        // fc 在栅格之外。
+        let error = judge_pair_sum(&low, &high, &lr_pair(1000.0), &PairSumLimits::default())
+            .expect_err("fc outside range");
+        assert_eq!(error.code(), INPUT);
+    }
+
+    #[test]
+    fn phase_wraps_across_the_180_boundary() {
+        // 350° 与 0° 的实际距离是 10°，不是 350°。
+        assert!((angular_distance_deg(350.0, 0.0) - 10.0).abs() <= 1e-9);
+        assert!((angular_distance_deg(-350.0, 0.0) - 10.0).abs() <= 1e-9);
+        assert!((angular_distance_deg(180.0, 0.0) - 180.0).abs() <= 1e-9);
+    }
+
+    #[test]
+    fn percentile_interpolates_between_ranks() {
+        let sorted = [0.0, 1.0, 2.0, 3.0, 4.0];
+        assert!((percentile(&sorted, 0.5) - 2.0).abs() <= 1e-12);
+        assert!((percentile(&sorted, 0.0) - 0.0).abs() <= 1e-12);
+        assert!((percentile(&sorted, 1.0) - 4.0).abs() <= 1e-12);
+        assert!(percentile(&[], 0.5).is_nan());
     }
 }
