@@ -410,6 +410,7 @@ dependencies = [
  "khaen-mimo-design",
  "khaen-modal-design",
  "khaen-plan-builder",
+ "khaen-render",
  "serde_json",
 ]
 
@@ -492,6 +493,10 @@ dependencies = [
  "khaen-core",
  "khaen-host",
 ]
+
+[[package]]
+name = "khaen-render"
+version = "0.1.91"
 
 [[package]]
 name = "khaen-room-sim"

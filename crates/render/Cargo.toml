@@ -1,0 +1,12 @@
+[package]
+name = "khaen-render"
+description = "R&D playback renderer: compose the MOTU 22-channel measurement WAV from FIR coefficients + the SPL calibration product (wake prelude, per-channel gain, peak ceiling)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "khaen-render"
+path = "src/main.rs"
+
+[dependencies]

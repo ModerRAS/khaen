@@ -19,6 +19,7 @@ members = [
   "crates/asrc",
   "crates/analyze",
   "crates/sound-tool",
+  "crates/render",
 ]
 
 [workspace.package]
