@@ -5,6 +5,7 @@
 //!   khaen-cal-plant --dir S1500 --tag PL3 --sweep sweep_hi.npy --out plant_PL3.json
 //!       [--fmax 1000] [--tailwin 1.5] [--nfft 524288] [--reg 0.001]
 //!       [--onset-nfft 2097152] [--umik-channels 2] [--motu-channels 0,1]
+//!       [--play-period 5.0] [--pre-roll 2048]
 //!
 //! 默认读 `<dir>/<tag>_umik.raw`（2 通道 S24_3LE，取 ch0）与
 //! `<dir>/<tag>_motu.raw`（20 通道，取 --motu-channels 指定的两路），
@@ -66,6 +67,10 @@ fn run() -> Result<u8, CliError> {
             "--reg" => config.reg = args.f64("--reg")?,
             "--min-gap" => config.min_gap_seconds = args.f64("--min-gap")?,
             "--onset-nfft" => config.onset_nfft = args.usize("--onset-nfft")?,
+            // 播放栅格：给出周期后所有喇叭共用一个时基（见 plant::play_period_seconds 文档）。
+            // 不给则退回旧的逐喇叭检测起点行为。
+            "--play-period" => config.play_period_seconds = Some(args.f64("--play-period")?),
+            "--pre-roll" => config.pre_roll_frames = args.usize("--pre-roll")?,
             "--umik-channels" => umik_channels = args.usize("--umik-channels")?,
             "--motu-channels" => motu_channels = args.usize("--motu-channels")?,
             "--motu-take" => {
@@ -112,6 +117,14 @@ fn run() -> Result<u8, CliError> {
             "E_USAGE",
             "--motu-take must name at least one channel",
         ));
+    }
+    if let Some(period) = config.play_period_seconds {
+        if !period.is_finite() || period <= 0.0 {
+            return Err(CliError::new(
+                "E_USAGE",
+                format!("--play-period {period} must be finite and > 0 seconds"),
+            ));
+        }
     }
     let _ = DEFAULT_BANDPASS_TAPS; // 说明性引用：plant 不使用带限抽头。
 
@@ -200,6 +213,14 @@ fn run() -> Result<u8, CliError> {
     ));
     text.push_str(&format!(",\"fmax_hz\":{}", json_number(config.fmax_hz)));
     text.push_str(&format!(",\"reg\":{}", json_number(config.reg)));
+    // 时基 provenance：必须写进产物。否则「逐喇叭重定相位零点」的 H 和「公共栅格」的 H
+    // 在文件里长得一模一样——2026-12-09 那次失效正是因为这一点才难查。
+    text.push_str(",\"play_period_seconds\":");
+    match plant.play_period_seconds {
+        Some(period) => text.push_str(&json_number(period)),
+        None => text.push_str("null"),
+    }
+    text.push_str(&format!(",\"pre_roll_frames\":{}", plant.pre_roll_frames));
     text.push_str(&format!(",\"n_mics\":{}", plant.n_mics));
     text.push_str(&format!(",\"n_speakers\":{}", plant.n_speakers));
     text.push_str(",\"speaker_channels\":");
@@ -231,6 +252,12 @@ fn run() -> Result<u8, CliError> {
         text.push_str(&json_array_usize(&mic.onsets));
         text.push_str(",\"onsets_seconds\":");
         text.push_str(&json_array(&mic.onsets_seconds));
+        // onsets = 本次实际使用的时基；detected_onsets = 互相关检测值。
+        // 两者之差就是「若按旧路径做，时基误差会有多大」。
+        text.push_str(",\"detected_onsets\":");
+        text.push_str(&json_array_usize(&mic.detected_onsets));
+        text.push_str(",\"detected_onsets_seconds\":");
+        text.push_str(&json_array(&mic.detected_onsets_seconds));
         text.push('}');
     }
     text.push(']');
