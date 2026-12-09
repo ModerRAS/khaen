@@ -385,7 +385,9 @@ mod tests {
         assert_eq!(body["pending_draft"], Value::Null);
         assert_eq!(body["version"], json!(0));
         assert_eq!(body["config_version"], json!(0));
-        // latency 没有 plan_rate 时必须 null + 原因（不假定 48000）。
+        // latency 为 null 只因为**这个测试用的是 process 目标**（没有 rt-host channels status，
+        // 拿不到 current.plan_rate）；生产 rt-host 可达时，即使 cells 为空也会给完整 latency
+        // 对象。null 不是空表的默认值——空表照样有通道数与预算。
         assert_eq!(body["latency"], Value::Null);
         assert!(body["reasons"]["latency"].is_string());
         // 旧字段一个都没丢。

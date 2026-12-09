@@ -643,9 +643,12 @@ fn lane_plan(channel: &Channel, config: &CompileConfig) -> Result<LanePlan, Comp
             plan.peq = Vec::new();
         }
     }
+    // 家族极性（designer 裁决）：LR2/LR6、BW 奇数阶、BW2/BW6 的两支在 fc 相差 180 度，
+    // 统一让 HP 支反相回到同相。只在 IIR 下做：FIR 是线性相位（相位为 0），两支本就在同相，
+    // 再翻一次反而错。
     if design.mode == CrossoverMode::Iir
-        && design.hpf_type == FilterType::Lr2
         && design.hpf_hz > 0.0
+        && design.hpf_type.inverts_highpass()
     {
         plan.polarity_crossover = -1;
     }
@@ -698,7 +701,7 @@ fn compile_protection(
                 .unwrap_or_else(|| lane.to_string());
             notes.push(Note {
                 field: format!("channels[{id}].polarity"),
-                message: "LR2 high-pass branch auto-inverted (the two LR2 branches are 180 degrees apart at the crossover frequency); protection.polarity = polarity_user * polarity_crossover".to_string(),
+                message: "high-pass branch auto-inverted by the family polarity rule (LR2/LR6, odd-order BW and BW2/BW6 put the two branches 180 degrees apart at the crossover frequency); protection.polarity = polarity_user * polarity_crossover".to_string(),
             });
         }
         entries.push(ProtectionEntry {
@@ -722,19 +725,12 @@ fn iir_peq(
     let mut sections: Vec<PeqSection> = Vec::new();
     // HP 分支 = 分频段在最前（HPF -> 校准 PEQ）；目前没有校准 PEQ，HPF 段在队首。
     if design.hpf_hz > 0.0 {
-        let qs = iir_q_list(design.hpf_type).ok_or_else(|| {
-            CompileError::crossover(
-                format!("channels[{}].hpf_type", channel.id),
-                format!(
-                    "IIR crossover type {:?} is not a biquad family (LR2/LR4/BW2/BW4)",
-                    design.hpf_type
-                ),
-            )
-        })?;
-        for q in qs {
-            let section = biquad(design.hpf_hz, q, sample_rate, true).map_err(|message| {
-                CompileError::crossover(format!("channels[{}].hpf_hz", channel.id), message)
-            })?;
+        for stage in iir_stages(design.hpf_type) {
+            let section = stage
+                .build(design.hpf_hz, sample_rate, true)
+                .map_err(|message| {
+                    CompileError::crossover(format!("channels[{}].hpf_hz", channel.id), message)
+                })?;
             check_stable(&section, &channel.id, "hpf")?;
             sections.push(section);
         }
@@ -752,19 +748,12 @@ fn iir_peq(
     }
     // LP 分支 = 分频段放最后（校准 PEQ -> LPF）。
     if design.lpf_hz > 0.0 {
-        let qs = iir_q_list(design.lpf_type).ok_or_else(|| {
-            CompileError::crossover(
-                format!("channels[{}].lpf_type", channel.id),
-                format!(
-                    "IIR crossover type {:?} is not a biquad family (LR2/LR4/BW2/BW4)",
-                    design.lpf_type
-                ),
-            )
-        })?;
-        for q in qs {
-            let section = biquad(design.lpf_hz, q, sample_rate, false).map_err(|message| {
-                CompileError::crossover(format!("channels[{}].lpf_hz", channel.id), message)
-            })?;
+        for stage in iir_stages(design.lpf_type) {
+            let section = stage
+                .build(design.lpf_hz, sample_rate, false)
+                .map_err(|message| {
+                    CompileError::crossover(format!("channels[{}].lpf_hz", channel.id), message)
+                })?;
             check_stable(&section, &channel.id, "lpf")?;
             sections.push(section);
         }
@@ -783,29 +772,89 @@ pub fn is_sub_role(role: Option<&str>) -> bool {
     }
 }
 
-/// IIR 类型的 Q 表（LR2/BW2 = 1 段；LR4/BW4 = 2 段；LR8 = 4 段）。
-///
-/// LR8 = 两级 LR4 级联（8 阶 / 48 dB/oct），所以 Q 表就是 LR4 的表重复两遍；
-/// `FilterType::Linear` 是 FIR 专用，IIR 路径不接受（返回 None 由调用方报 422）。
-fn iir_q_list(filter_type: FilterType) -> Option<Vec<f64>> {
-    match filter_type {
-        FilterType::Lr2 => Some(vec![0.7071]),
-        FilterType::Lr4 => Some(vec![0.7071, 0.5]),
-        FilterType::Lr8 => Some(vec![0.7071, 0.5, 0.7071, 0.5]),
-        FilterType::Bw2 => Some(vec![0.7071]),
-        FilterType::Bw4 => Some(vec![0.5412, 1.3066]),
-        FilterType::Linear => None,
+/// IIR 分频的一段级联：1 阶节，或 Q 值给定的 biquad。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum IirStage {
+    /// 一阶节（奇数阶 Butterworth 的尾巴）。
+    FirstOrder,
+    /// 二阶节（Q = 1/(2cos θ)）。
+    Biquad(f64),
+}
+
+impl IirStage {
+    fn build(self, cutoff_hz: f64, sample_rate: f64, highpass: bool) -> Result<PeqSection, String> {
+        match self {
+            Self::FirstOrder => first_order(cutoff_hz, sample_rate, highpass),
+            Self::Biquad(q) => biquad(cutoff_hz, q, sample_rate, highpass),
+        }
     }
+}
+
+/// IIR 分频的级联段（族/阶 -> 1 阶节 + biquad）。
+///
+/// 定义（designer §4.1）：`LR_n = |BW_(n/2)|²`，等价于把 n/2 阶 Butterworth **级联两遍**；
+/// BW_n 就是 n 阶 Butterworth 本身。Butterworth n 阶 = floor(n/2) 个
+/// `Q = 1/(2·cos(π(2k+1)/(2n)))` 的 biquad，奇数阶再加一个 1 阶节。
+///
+/// 这样 LR4 = 两个 Q=0.7071 的 biquad（每支在 fc 都是 −3 dB，和起来 −6 dB，与 LR 定义一致），
+/// LR2 = 两个 1 阶节（不是 Q=0.7071 的二阶），LR6 = (1 阶 + Q=0.5774) 两遍。
+fn iir_stages(filter_type: FilterType) -> Vec<IirStage> {
+    let order = filter_type.order();
+    let (butterworth_order, passes) = if filter_type.is_lr() {
+        (order / 2, 2)
+    } else {
+        (order, 1)
+    };
+    let mut stages = Vec::new();
+    if butterworth_order == 0 {
+        return stages;
+    }
+    for _ in 0..passes {
+        if butterworth_order % 2 == 1 {
+            stages.push(IirStage::FirstOrder);
+        }
+        for k in 0..(butterworth_order / 2) {
+            let theta = std::f64::consts::PI * (2.0 * f64::from(k) + 1.0)
+                / (2.0 * f64::from(butterworth_order));
+            stages.push(IirStage::Biquad(1.0 / (2.0 * theta.cos())));
+        }
+    }
+    stages
+}
+
+/// 双线性变换的一阶高通/低通（用 biquad 表示：b2 = a2 = 0）。
+fn first_order(cutoff_hz: f64, sample_rate: f64, highpass: bool) -> Result<PeqSection, String> {
+    biquad_limits(cutoff_hz, sample_rate)?;
+    let k = (std::f64::consts::PI * cutoff_hz / sample_rate).tan();
+    let norm = 1.0 / (1.0 + k);
+    let (b0, b1) = if highpass {
+        (norm, -norm)
+    } else {
+        (k * norm, k * norm)
+    };
+    Ok(PeqSection {
+        b0: b0 as f32,
+        b1: b1 as f32,
+        b2: 0.0,
+        a1: (-(1.0 - k) * norm) as f32,
+        a2: 0.0,
+    })
+}
+
+/// 截止频率/Q 的公共前置检查（一阶节与 biquad 共用）。
+fn biquad_limits(cutoff_hz: f64, sample_rate: f64) -> Result<(), String> {
+    if !(cutoff_hz > 0.0 && cutoff_hz < sample_rate / 2.0) {
+        return Err(format!(
+            "crossover frequency {cutoff_hz} Hz must be inside 0..{} Hz (Nyquist)",
+            sample_rate / 2.0
+        ));
+    }
+    Ok(())
 }
 
 /// RBJ cookbook biquad（a0 归一化；Direct Form I 系数）。
 fn biquad(f0: f64, q: f64, sample_rate: f64, highpass: bool) -> Result<PeqSection, String> {
-    if !(f0 > 0.0 && f0 < sample_rate / 2.0) {
-        return Err(format!(
-            "crossover frequency {f0} Hz must be inside 0..{} Hz (Nyquist)",
-            sample_rate / 2.0
-        ));
-    }
+    biquad_limits(f0, sample_rate)?;
     if !(q > 0.0) || !q.is_finite() {
         return Err(format!("Q {q} must be positive"));
     }
@@ -862,10 +911,11 @@ fn butterworth_warnings(model: &Model, warnings: &mut Vec<Note>) {
             continue;
         }
         // 低切/低通各有自己的滤波器族（spec 的 hpf_type / lpf_type），分开判。
-        if design.lpf_hz > 0.0 && design.lpf_type.is_butterworth() {
+        // 只有**偶数阶** BW 在 fc 会抬高 +3 dB（SPEC v10）；奇数阶 BW 平坦、LR 全阶平坦，不提示。
+        if design.lpf_hz > 0.0 && design.lpf_type.sum_bump_at_fc_db() > 0.0 {
             low_butterworth.push((design.lpf_hz, channel.id.clone()));
         }
-        if design.hpf_hz > 0.0 && design.hpf_type.is_butterworth() {
+        if design.hpf_hz > 0.0 && design.hpf_type.sum_bump_at_fc_db() > 0.0 {
             high_butterworth.push((design.hpf_hz, channel.id.clone()));
         }
     }
@@ -1233,4 +1283,126 @@ pub fn linear_to_db(linear: f32) -> f64 {
 /// 保留 1 位小数（dB / ms 展示口径）。
 pub fn round1(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::model::{CrossoverMode, Design, FilterType, Model, Source};
+
+    fn design(mode: CrossoverMode, hpf: FilterType, lpf: FilterType) -> Design {
+        Design {
+            hpf_hz: 80.0,
+            hpf_type: hpf,
+            // 单侧分频（只低切）：taps 就是 1024。两侧都开会卷成 2*taps-1 = 2047。
+            lpf_hz: 0.0,
+            lpf_type: lpf,
+            taps: Some(DEFAULT_CROSSOVER_TAPS),
+            mode,
+            source: Source::Manual,
+            dc_blocker_enabled: false,
+            dc_blocker_hz: None,
+            auto_invert_disabled: false,
+        }
+    }
+
+    /// IIR 段表必须是“BW_(n/2) 级联两遍”的定义，不是随手抄的 Q 值。
+    #[test]
+    fn iir_stages_follow_the_linkwitz_riley_definition() {
+        // LR2 = 两个 1 阶节（不是 Q=0.7071 的二阶！）。
+        assert_eq!(
+            iir_stages(FilterType::Lr2),
+            vec![IirStage::FirstOrder, IirStage::FirstOrder]
+        );
+        // LR4 = 两个 Q=0.7071 的 biquad（每支 fc 处 -3 dB，和起来 -6 dB）。
+        let lr4 = iir_stages(FilterType::Lr4);
+        assert_eq!(lr4.len(), 2);
+        for stage in &lr4 {
+            match stage {
+                IirStage::Biquad(q) => assert!((q - 0.707_106_78).abs() < 1e-6, "Q={q}"),
+                other => panic!("LR4 must be biquads, got {other:?}"),
+            }
+        }
+        // BW4 = Q 0.5412 / 1.3066。
+        let bw4 = iir_stages(FilterType::Bw4);
+        assert_eq!(bw4.len(), 2);
+        assert!(matches!(bw4[0], IirStage::Biquad(q) if (q - 0.541_196).abs() < 1e-5));
+        assert!(matches!(bw4[1], IirStage::Biquad(q) if (q - 1.306_563).abs() < 1e-5));
+        // LR6 = (1 阶 + Q=0.5774) 两遍。
+        assert_eq!(
+            iir_stages(FilterType::Lr6),
+            vec![
+                IirStage::FirstOrder,
+                IirStage::Biquad(1.0 / (2.0 * (std::f64::consts::PI / 6.0).cos())),
+                IirStage::FirstOrder,
+                IirStage::Biquad(1.0 / (2.0 * (std::f64::consts::PI / 6.0).cos())),
+            ]
+        );
+        // 一阶 BW1 就是一个 1 阶节。
+        assert_eq!(iir_stages(FilterType::Bw1), vec![IirStage::FirstOrder]);
+    }
+
+    /// 一阶节在 fc 处是 -3.01 dB（用幅度响应验证，锁住 b0/b1/a1 的推导）。
+    #[test]
+    fn first_order_is_minus_three_db_at_cutoff() {
+        let rate = 48_000.0;
+        let fc = 1_000.0;
+        let section = first_order(fc, rate, true).expect("highpass");
+        let w = 2.0 * std::f64::consts::PI * fc / rate;
+        let (b0, b1) = (f64::from(section.b0), f64::from(section.b1));
+        let a1 = f64::from(section.a1);
+        let (cos_w, sin_w) = (w.cos(), w.sin());
+        let re = b0 + b1 * cos_w;
+        let im = -b1 * sin_w;
+        let dre = 1.0 + a1 * cos_w;
+        let dim = -a1 * sin_w;
+        let magnitude = (re * re + im * im).sqrt() / (dre * dre + dim * dim).sqrt();
+        let db = 20.0 * magnitude.log10();
+        assert!(
+            (db + 3.010_3).abs() < 0.01,
+            "first-order highpass should be -3.01 dB at fc, got {db} dB"
+        );
+    }
+
+    /// 延迟两个口径必须都算对（v11）：1024 taps、0 ms -> total=511、admission=1022。
+    #[test]
+    fn latency_reports_physical_and_admission_totals() {
+        let mut model = Model::empty(2);
+        model.channels[0].design =
+            Some(design(CrossoverMode::Fir, FilterType::Lr4, FilterType::Lr4));
+        let latency = latency_of_model(&model, 2, 48_000);
+        assert_eq!(latency.crossover_samples, 511);
+        assert_eq!(latency.protection_samples, 511);
+        assert_eq!(latency.total_samples, 511);
+        assert_eq!(latency.admission_samples, 1022);
+        assert_eq!(latency.align_samples, 511);
+        let json = latency.to_json();
+        assert_eq!(json["total_samples"], json!(511));
+        assert_eq!(json["delay_parts"]["total_samples"], json!(511));
+        assert_eq!(json["total_ms"], json!(10.6));
+        // 512 taps -> 255 / 510。
+        model.channels[0].design.as_mut().expect("design").taps = Some(512);
+        let latency = latency_of_model(&model, 2, 48_000);
+        assert_eq!(latency.total_samples, 255);
+        assert_eq!(latency.admission_samples, 510);
+    }
+
+    /// 用户 delay 非 0 时，物理延迟必须跟着加，且两个口径各算一次。
+    #[test]
+    fn user_delay_is_counted_in_both_totals() {
+        let mut model = Model::empty(2);
+        model.channels[0].design =
+            Some(design(CrossoverMode::Fir, FilterType::Lr4, FilterType::Lr4));
+        model.channels[1].hot.delay_ms = 10.0;
+        let latency = latency_of_model(&model, 2, 48_000);
+        // 10 ms = 480 样本；物理 = D_max + user，admission = D_max + matrix + max(protection)。
+        assert_eq!(latency.total_samples, 511 + 480);
+        assert_eq!(latency.admission_samples, 511 + 0 + 991);
+        assert_eq!(latency.user_delay_ms, 10.0);
+        let json = latency.to_json();
+        assert_eq!(json["total_samples"], json!(991));
+        assert_eq!(json["delay_parts"]["total_samples"], json!(991));
+    }
 }

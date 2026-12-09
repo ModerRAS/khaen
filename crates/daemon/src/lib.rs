@@ -96,6 +96,8 @@ pub mod channels_mirror;
 pub mod device;
 /// daemon → rt-host 控制通道代理（T70f-b）：契约 B 行 JSON 客户端 + 诚实降级。
 pub mod host_link;
+/// GET /api/limits（新契约 §3.16）：范围与预算的唯一事实源（admission / designer / 运行期格式）。
+pub mod limits;
 mod meta;
 /// 通道模型（model.json）：WebUI 新契约的唯一真相（路由表 / 通道属性 / 低音 / 版本 / 幂等）。
 ///
@@ -547,6 +549,8 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .merge(system::routes())
         // T55 M4 后端（channels 两阶段、plan upload/history）。
         .merge(channels::routes())
+        // 新契约 §3.16：取值范围与预算（只读）。
+        .merge(limits::routes())
         .merge(plan_api::routes())
         // T92 只读路由矩阵（GET /api/routing）。
         .merge(routing::routes())

@@ -18,6 +18,9 @@ serde = { version = "1", features = ["derive"] }
 khaen-motu-cuemix = { path = "../motu-cuemix" }
 # 方案组装器（T71，docs/API.md §12.3）：把 profile 拼成 ABI v3 方案（内部 path 依赖，无外部新 crate）。
 khaen-plan-builder = { path = "../plan-builder" }
+# designer 的 crossover 类型域（LR2/LR4/LR6/LR8、BW1..BW8 的族/阶/极性/抬高裁决）是 model 的
+# 唯一真相：/api/limits 的 crossover_types 与 IIR 分频的段数/极性都从这里读，不在 daemon 里另抄一张表。
+khaen-designer = { path = "../designer" }
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "io-util"] }
 serde_json = "1"
@@ -32,4 +35,4 @@ alsa = "0.12"
 
 [dev-dependencies]
 # 校准产物 → 控制面两阶段下发的端到端测试：编译真实校准方案并通过 REST 下发/回滚。
-khaen-designer = { path = "../designer" }
+# （khaen-designer 已在 [dependencies] 里，测试直接用。）

@@ -95,7 +95,13 @@ impl Source {
     }
 }
 
-/// 分频滤波器族（契约 §2 的 hpf_type/lpf_type）。
+/// 分频滤波器族（契约 `2 的 hpf_type/lpf_type）。
+///
+/// **类型域直接取自 designer**（khaen_designer::crossover::CrossoverType）：
+/// LR2/LR4/LR6/LR8 与 BW1..BW8，阶数指总阶。族/阶的判断（是否 LR、是否偶数阶、
+/// 在 fc 抬高多少 dB、HP 支要不要反相）一律问 designer，本模块不另存一张表。
+///
+/// **没有 "linear" 类型**：线性相位由 `mode = fir` 表达（SPEC v10）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FilterType {
     /// Linkwitz-Riley 2 阶。
@@ -104,51 +110,127 @@ pub enum FilterType {
     /// Linkwitz-Riley 4 阶。
     #[serde(rename = "LR4")]
     Lr4,
+    /// Linkwitz-Riley 6 阶。
+    #[serde(rename = "LR6")]
+    Lr6,
     /// Linkwitz-Riley 8 阶。
     #[serde(rename = "LR8")]
     Lr8,
+    /// Butterworth 1 阶。
+    #[serde(rename = "BW1")]
+    Bw1,
     /// Butterworth 2 阶。
     #[serde(rename = "BW2")]
     Bw2,
+    /// Butterworth 3 阶。
+    #[serde(rename = "BW3")]
+    Bw3,
     /// Butterworth 4 阶。
     #[serde(rename = "BW4")]
     Bw4,
-    /// 线性相位（只有 FIR 有意义）。
-    #[serde(rename = "linear")]
-    Linear,
+    /// Butterworth 5 阶。
+    #[serde(rename = "BW5")]
+    Bw5,
+    /// Butterworth 6 阶。
+    #[serde(rename = "BW6")]
+    Bw6,
+    /// Butterworth 7 阶。
+    #[serde(rename = "BW7")]
+    Bw7,
+    /// Butterworth 8 阶。
+    #[serde(rename = "BW8")]
+    Bw8,
 }
 
 impl FilterType {
-    /// 阶数（LR2/BW2 = 2，LR4/BW4 = 4，LR8 = 8，linear = 0）。
-    pub fn order(self) -> u32 {
+    /// 全部合法类型（顺序与 designer 的 ALL 一致）。
+    pub const ALL: [Self; 12] = [
+        Self::Lr2,
+        Self::Lr4,
+        Self::Lr6,
+        Self::Lr8,
+        Self::Bw1,
+        Self::Bw2,
+        Self::Bw3,
+        Self::Bw4,
+        Self::Bw5,
+        Self::Bw6,
+        Self::Bw7,
+        Self::Bw8,
+    ];
+
+    /// 对应的 designer 类型（族/阶语义的唯一真相）。
+    pub fn designer(self) -> khaen_designer::crossover::CrossoverType {
+        use khaen_designer::crossover::CrossoverType;
         match self {
-            Self::Lr2 | Self::Bw2 => 2,
-            Self::Lr4 | Self::Bw4 => 4,
-            Self::Lr8 => 8,
-            Self::Linear => 0,
+            Self::Lr2 => CrossoverType::Lr2,
+            Self::Lr4 => CrossoverType::Lr4,
+            Self::Lr6 => CrossoverType::Lr6,
+            Self::Lr8 => CrossoverType::Lr8,
+            Self::Bw1 => CrossoverType::Bw1,
+            Self::Bw2 => CrossoverType::Bw2,
+            Self::Bw3 => CrossoverType::Bw3,
+            Self::Bw4 => CrossoverType::Bw4,
+            Self::Bw5 => CrossoverType::Bw5,
+            Self::Bw6 => CrossoverType::Bw6,
+            Self::Bw7 => CrossoverType::Bw7,
+            Self::Bw8 => CrossoverType::Bw8,
         }
+    }
+
+    /// 从 designer 类型反查。
+    pub fn from_designer(kind: khaen_designer::crossover::CrossoverType) -> Self {
+        use khaen_designer::crossover::CrossoverType;
+        match kind {
+            CrossoverType::Lr2 => Self::Lr2,
+            CrossoverType::Lr4 => Self::Lr4,
+            CrossoverType::Lr6 => Self::Lr6,
+            CrossoverType::Lr8 => Self::Lr8,
+            CrossoverType::Bw1 => Self::Bw1,
+            CrossoverType::Bw2 => Self::Bw2,
+            CrossoverType::Bw3 => Self::Bw3,
+            CrossoverType::Bw4 => Self::Bw4,
+            CrossoverType::Bw5 => Self::Bw5,
+            CrossoverType::Bw6 => Self::Bw6,
+            CrossoverType::Bw7 => Self::Bw7,
+            CrossoverType::Bw8 => Self::Bw8,
+        }
+    }
+
+    /// 解析类型字符串（大小写不敏感、去空白）；未知返回 None（调用方报 422）。
+    pub fn parse(text: &str) -> Option<Self> {
+        let norm = text.trim().to_ascii_uppercase();
+        Self::ALL.into_iter().find(|kind| kind.as_str() == norm)
+    }
+
+    /// 阶数（总阶：LR4 = 4、BW3 = 3）。
+    pub fn order(self) -> u32 {
+        self.designer().order() as u32
     }
 
     /// 是否 Linkwitz-Riley 族。
     pub fn is_lr(self) -> bool {
-        matches!(self, Self::Lr2 | Self::Lr4 | Self::Lr8)
+        self.designer().is_linkwitz_riley()
     }
 
-    /// 是否偶数阶 Butterworth（BW2/BW4）。
+    /// 是否 Butterworth 族。
     pub fn is_butterworth(self) -> bool {
-        matches!(self, Self::Bw2 | Self::Bw4)
+        self.designer().is_butterworth()
+    }
+
+    /// HP 支是否要整体反相（designer 的家族极性裁决：LR2/LR6、BW 奇数阶、BW2/BW6 反相）。
+    pub fn inverts_highpass(self) -> bool {
+        !self.designer().analytic_polarity().is_same()
+    }
+
+    /// fc 处两支相加的理论抬高（dB；偶数阶 BW = +3.0103，其余 0）。
+    pub fn sum_bump_at_fc_db(self) -> f64 {
+        self.designer().analytic_sum_bump_at_fc_db()
     }
 
     /// 字符串（响应里用）。
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Lr2 => "LR2",
-            Self::Lr4 => "LR4",
-            Self::Lr8 => "LR8",
-            Self::Bw2 => "BW2",
-            Self::Bw4 => "BW4",
-            Self::Linear => "linear",
-        }
+        self.designer().as_str()
     }
 }
 
@@ -164,6 +246,9 @@ pub enum CrossoverMode {
 }
 
 impl CrossoverMode {
+    /// 全部合法模式（顺序固定：IIR 默认、FIR 可选；线性相位由 FIR 表达，不是独立 mode）。
+    pub const ALL: [Self; 2] = [Self::Iir, Self::Fir];
+
     /// 稳定字符串。
     pub fn as_str(self) -> &'static str {
         match self {
@@ -1068,8 +1153,8 @@ pub fn attr_json(channel: &Channel, sample_rate: Option<u32>) -> (Value, Map<Str
     let polarity_auto_inverted = design
         .map(|design| {
             design.mode == CrossoverMode::Iir
-                && design.hpf_type == FilterType::Lr2
                 && design.hpf_hz > 0.0
+                && design.hpf_type.inverts_highpass()
         })
         .unwrap_or(false);
     let source = design
