@@ -18,13 +18,13 @@ import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 import AppShell from '@/components/AppShell.vue'
 import LoginView from '@/views/LoginView.vue'
 import OverviewView from '@/views/OverviewView.vue'
+import PlanView from '@/views/PlanView.vue'
+import DevicesView from '@/views/DevicesView.vue'
+import BassView from '@/views/BassView.vue'
+import AttrsView from '@/views/AttrsView.vue'
 import VolumeView from '@/views/VolumeView.vue'
-import ModeView from '@/views/ModeView.vue'
-import LayoutView from '@/views/LayoutView.vue'
-import SpeakerLayoutView from '@/views/SpeakerLayoutView.vue'
 import FormatView from '@/views/FormatView.vue'
 import Aes67View from '@/views/Aes67View.vue'
-import ChannelsView from '@/views/ChannelsView.vue'
 import RoutingView from '@/views/RoutingView.vue'
 import CalibrationView from '@/views/CalibrationView.vue'
 import CalibrationWizardView from '@/views/CalibrationWizardView.vue'
@@ -62,13 +62,13 @@ export interface NavItem {
 export const navItems: NavItem[] = [
   { name: 'overview', path: '/', titleKey: 'nav.overview', icon: 'Odometer', group: 'main' },
   { name: 'volume', path: '/volume', titleKey: 'nav.volume', icon: 'Headset', group: 'main' },
-  { name: 'mode', path: '/mode', titleKey: 'nav.mode', icon: 'SwitchButton', group: 'main' },
-  { name: 'channels', path: '/channels', titleKey: 'nav.channels', icon: 'Files', group: 'main' },
-  { name: 'aes67', path: '/aes67', titleKey: 'nav.aes67', icon: 'Connection', group: 'main' },
-  { name: 'routing', path: '/routing', titleKey: 'nav.routing', icon: 'Share', group: 'main' },
-  { name: 'layout', path: '/layout', titleKey: 'nav.layout', icon: 'Grid', group: 'main' },
-  { name: 'speakers', path: '/speakers', titleKey: 'nav.speakers', icon: 'Connection', group: 'main' },
-  { name: 'format', path: '/format', titleKey: 'nav.format', icon: 'DataLine', group: 'main' },
+  { name: 'plan', path: '/plan', titleKey: 'nav.plan', icon: 'Files', group: 'main' },
+  { name: 'aes67', path: '/aes67', titleKey: 'nav.aes67', icon: 'Share', group: 'main' },
+  { name: 'devices', path: '/devices', titleKey: 'nav.devices', icon: 'Connection', group: 'main' },
+  { name: 'routing', path: '/routing', titleKey: 'nav.routing', icon: 'Grid', group: 'main' },
+  { name: 'bass', path: '/bass', titleKey: 'nav.bass', icon: 'DataLine', group: 'main' },
+  { name: 'attrs', path: '/attrs', titleKey: 'nav.attrs', icon: 'SwitchButton', group: 'main' },
+  { name: 'format', path: '/format', titleKey: 'nav.format', icon: 'SetUp', group: 'main' },
   { name: 'calibration', path: '/calibration', titleKey: 'nav.calibration', icon: 'Timer', group: 'main' },
   { name: 'system', path: '/system', titleKey: 'nav.system', icon: 'Monitor', group: 'system' },
   { name: 'logs', path: '/system/logs', titleKey: 'nav.logs', icon: 'Document', group: 'system' }
@@ -104,22 +104,38 @@ const routes: RouteRecordRaw[] = [
         meta: { requiresAuth: true, titleKey: 'nav.volume' }
       },
       {
-        path: 'mode',
-        name: 'mode',
-        component: ModeView,
-        meta: { requiresAuth: true, titleKey: 'nav.mode' }
+        path: 'plan',
+        name: 'plan',
+        component: PlanView,
+        meta: { requiresAuth: true, titleKey: 'nav.plan' }
       },
+      {
+        path: 'devices',
+        name: 'devices',
+        component: DevicesView,
+        meta: { requiresAuth: true, titleKey: 'nav.devices' }
+      },
+      {
+        path: 'bass',
+        name: 'bass',
+        component: BassView,
+        meta: { requiresAuth: true, titleKey: 'nav.bass' }
+      },
+      {
+        path: 'attrs',
+        name: 'attrs',
+        component: AttrsView,
+        meta: { requiresAuth: true, titleKey: 'nav.attrs' }
+      },
+      { path: 'mode', redirect: '/plan' },
+      { path: 'channels', redirect: '/plan' },
+      { path: 'layout', redirect: '/plan' },
+      { path: 'speakers', redirect: '/plan' },
       {
         path: 'format',
         name: 'format',
         component: FormatView,
         meta: { requiresAuth: true, titleKey: 'nav.format' }
-      },
-      {
-        path: 'channels',
-        name: 'channels',
-        component: ChannelsView,
-        meta: { requiresAuth: true, titleKey: 'nav.channels' }
       },
       {
         path: 'aes67',
@@ -132,18 +148,6 @@ const routes: RouteRecordRaw[] = [
         name: 'routing',
         component: RoutingView,
         meta: { requiresAuth: true, titleKey: 'nav.routing' }
-      },
-      {
-        path: 'layout',
-        name: 'layout',
-        component: LayoutView,
-        meta: { requiresAuth: true, titleKey: 'nav.layout' }
-      },
-      {
-        path: 'speakers',
-        name: 'speakers',
-        component: SpeakerLayoutView,
-        meta: { requiresAuth: true, titleKey: 'nav.speakers' }
       },
       {
         path: 'calibration',

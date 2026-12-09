@@ -9,7 +9,7 @@ import enUS from '../src/i18n/en-US.ts'
 /**
  * 导航/路由注册契约（task-62 前端地区）：
  * - 侧栏每一项都必须有对应 route record（防"菜单加了但路由没注册"）；
- * - 五个语义界面（volume/mode/routing/layout/format）与校准/系统页全部注册；
+ * - 12 页信息架构（含 plan/devices/bass/attrs）与校准/系统页全部注册；
  * - 每个 nav.* title key 在 zh-CN / en-US 都存在（i18n-check 之外的二道防线，明确 fail-fast）；
  * - 路由守卫仍是 requiresAuth（除 /login 公开）。
  *
@@ -75,12 +75,13 @@ test('the five semantic surfaces and auxiliary pages are all registered', () => 
   for (const expected of [
     'overview',
     'volume',
-    'mode',
+    'plan',
+    'aes67',
+    'devices',
     'routing',
-    'layout',
-    'speakers',
+    'bass',
+    'attrs',
     'format',
-    'channels',
     'calibration',
     'calibration-wizard',
     'calibration-job',

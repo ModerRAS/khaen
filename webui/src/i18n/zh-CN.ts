@@ -30,6 +30,10 @@ const messages = {
   nav: {
     overview: '概览',
     volume: '音量与静音',
+    plan: '方案',
+    devices: '设备与映射',
+    bass: '低音分配',
+    attrs: '通道属性',
     mode: '工作模式',
     channels: '方案与声道',
     aes67: 'AES67 输入',
@@ -44,6 +48,21 @@ const messages = {
   navGroup: {
     main: '主功能',
     system: '系统'
+  },
+  pages: {
+    pendingDesc: '页面骨架已就位，等待后端接口接入。数据归属与联动见 HANDOFF FRONTEND-SPEC。',
+    pendingTruth: '待接入',
+  },
+  valueSource: {
+    calibration: '校准',
+    manual: '手动',
+    default: '默认',
+  },
+  applyBar: {
+    dirty: '{n} 项改动',
+    undo: '撤销',
+    reset: '恢复原值',
+    apply: '应用',
   },
   shell: {
     collapse: '收起侧栏',

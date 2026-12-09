@@ -28,6 +28,10 @@ const messages: Messages = {
   nav: {
     overview: 'Overview',
     volume: 'Volume & mute',
+    plan: 'Plan',
+    devices: 'Devices & mapping',
+    bass: 'Bass allocation',
+    attrs: 'Channel attributes',
     mode: 'Operating mode',
     channels: 'Plan & channels',
     aes67: 'AES67 input',
@@ -42,6 +46,21 @@ const messages: Messages = {
   navGroup: {
     main: 'Main',
     system: 'System'
+  },
+  pages: {
+    pendingDesc: 'Skeleton ready; waiting for backend endpoints. See FRONTEND-SPEC for data ownership.',
+    pendingTruth: 'Not wired',
+  },
+  valueSource: {
+    calibration: 'Calibration',
+    manual: 'Manual',
+    default: 'Default',
+  },
+  applyBar: {
+    dirty: '{n} changes',
+    undo: 'Undo',
+    reset: 'Revert',
+    apply: 'Apply',
   },
   shell: {
     collapse: 'Collapse sidebar',

@@ -26,6 +26,7 @@ import {
   Loading,
   Odometer,
   Refresh,
+  SetUp,
   Share,
   Sunny,
   SwitchButton,
@@ -61,6 +62,7 @@ const ICONS: Record<string, Component> = {
   Share,
   Grid,
   DataLine,
+  SetUp,
   Timer,
   Monitor,
   Document
