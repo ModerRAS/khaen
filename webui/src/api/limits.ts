@@ -1,9 +1,11 @@
 /**
- * GET /api/limits —— 上限的唯一来源（API-SPEC v13 §3.16）。
+ * GET /api/limits —— 上限的唯一来源（API-SPEC v37 §3.16，daemon 7c9151b）。
  *
  * 纪律：
- * - 前端**不得硬编码**这些数值；拿不到时用 DEFAULT_LIMITS 兜底，但必须把 source 标成 'default'，
- *   页面要显示「上限未上报，使用内置默认值」，不许伪装成后端值；
+ * - 前端**不得硬编码**这些数值；静态上限拿不到时用 DEFAULT_LIMITS 兜底并把 source 标成 'default'，
+ *   页面必须显示「上限未上报，使用内置默认值」，不许伪装成后端值；
+ * - **运行期字段（block_frames / sample_rate / crossover_latency_ms）随快照可能为 null**：
+ *   这时保留 null，绝不回落到默认 48000 / 128 —— 那是编数据；
  * - 缓存 60s（页面切换不重复打接口）；
  * - 结构不合法 → ApiError(invalid_response)，不当成"能力齐全"。
  */
@@ -13,47 +15,72 @@ export const LIMITS_PATH = '/api/limits'
 export const LIMITS_TTL_MS = 60_000
 
 export type CrossoverMode = 'iir' | 'fir'
-export type CrossoverSlopeType = 'LR2' | 'LR4' | 'BW2' | 'BW4'
+/** 分频类型（daemon 的 FilterType::ALL；iir 可用集合见 crossover_types_by_mode）。 */
+export type CrossoverSlopeType =
+  | 'LR2' | 'LR4' | 'LR6' | 'LR8'
+  | 'BW1' | 'BW2' | 'BW3' | 'BW4' | 'BW5' | 'BW6' | 'BW7' | 'BW8'
 
 export interface DaemonLimits {
-  max_lanes: number
-  max_input_channels: number
-  max_dac_channels: number
+  /** model.json 的 schema 常量（判断模型兼容性，不必再拉 /api/routing）。 */
+  model_schema: string | null
   max_plan_bytes: number
   max_coefficients: number
   max_matrix_cells: number
   max_matrix_taps_per_cell: number
   max_latency_samples: number
+  max_lanes: number
+  max_input_channels: number
+  max_dac_channels: number
+  max_delay_ms: number
+  min_level_db: number
+  max_level_db: number
+  min_cell_gain_db: number
+  max_cell_gain_db: number
+  crossover_modes: string[]
+  crossover_types: string[]
+  /** 模式 → 允许的类型（iir 目前只有 LR2/LR4/BW2/BW4；fir 有 12 个）。 */
+  crossover_types_by_mode: Record<string, string[]>
   crossover_taps_min: number
   crossover_taps_max: number
   crossover_taps_default: number
-  crossover_modes: CrossoverMode[]
-  crossover_types: CrossoverSlopeType[]
   crossover_taps_options: number[]
-  crossover_latency_ms: Record<string, number>
-  block_frames: number
-  sample_rate: number
+  /** taps → ms 对照（按当前 plan_rate 算）；拿不到采样率时为 null + reasons。 */
+  crossover_latency_ms: Record<string, number> | null
+  block_frames: number | null
+  sample_rate: number | null
+  reasons: Record<string, string>
 }
 
-/** 内置默认值（仅在后端未实现 /api/limits 时使用，必须标注来源）。 */
+/** 内置默认值：**只用于后端没有 /api/limits 的降级显示**，且运行期字段保持 null。 */
 export const DEFAULT_LIMITS: DaemonLimits = {
-  max_lanes: 32,
-  max_input_channels: 256,
-  max_dac_channels: 64,
+  model_schema: null,
   max_plan_bytes: 4194304,
   max_coefficients: 1_000_000,
   max_matrix_cells: 65536,
   max_matrix_taps_per_cell: 4096,
   max_latency_samples: 8192,
+  max_lanes: 32,
+  max_input_channels: 256,
+  max_dac_channels: 64,
+  max_delay_ms: 1000,
+  min_level_db: -60,
+  max_level_db: 12,
+  min_cell_gain_db: -60,
+  max_cell_gain_db: 0,
+  crossover_modes: ['iir', 'fir'],
+  crossover_types: ['LR2', 'LR4', 'LR6', 'LR8', 'BW1', 'BW2', 'BW3', 'BW4', 'BW5', 'BW6', 'BW7', 'BW8'],
+  crossover_types_by_mode: {
+    iir: ['LR2', 'LR4', 'BW2', 'BW4'],
+    fir: ['LR2', 'LR4', 'LR6', 'LR8', 'BW1', 'BW2', 'BW3', 'BW4', 'BW5', 'BW6', 'BW7', 'BW8']
+  },
   crossover_taps_min: 8,
   crossover_taps_max: 16384,
   crossover_taps_default: 1024,
-  crossover_modes: ['iir', 'fir'],
-  crossover_types: ['LR2', 'LR4', 'BW2', 'BW4'],
   crossover_taps_options: [512, 1024, 2048, 4096],
-  crossover_latency_ms: { '512': 5.3, '1024': 10.6, '2048': 21.3, '4096': 42.6 },
-  block_frames: 128,
-  sample_rate: 48000
+  crossover_latency_ms: null,
+  block_frames: null,
+  sample_rate: null,
+  reasons: {}
 }
 
 export interface LimitsResult {
@@ -71,37 +98,122 @@ function num(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
-/** 解析 /api/limits 回执：缺字段用默认值补齐，但整体来源仍是 server。 */
+function str(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null
+}
+
+function numArray(value: unknown): number[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is number => typeof item === 'number' && Number.isFinite(item))
+    : []
+}
+
+function strArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string' && item.length > 0)
+    : []
+}
+
+function typesByMode(value: unknown): Record<string, string[]> {
+  if (!isRecord(value)) {
+    return {}
+  }
+  const out: Record<string, string[]> = {}
+  for (const [mode, types] of Object.entries(value)) {
+    out[mode] = strArray(types)
+  }
+  return out
+}
+
+function latencyTable(value: unknown): Record<string, number> | null {
+  if (!isRecord(value)) {
+    return null
+  }
+  const out: Record<string, number> = {}
+  for (const [taps, ms] of Object.entries(value)) {
+    const parsed = num(ms)
+    if (parsed !== null) {
+      out[taps] = parsed
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null
+}
+
+function reasonsOf(value: unknown): Record<string, string> {
+  if (!isRecord(value)) {
+    return {}
+  }
+  const out: Record<string, string> = {}
+  for (const [key, text] of Object.entries(value)) {
+    const parsed = str(text)
+    if (parsed !== null) {
+      out[key] = parsed
+    }
+  }
+  return out
+}
+
+/**
+ * 解析 /api/limits 回执。
+ * 静态上限缺字段时用默认值补齐（来源仍是 server，因为其余字段确实来自后端）；
+ * 运行期字段缺失 → 保持 null，不编数值。
+ */
 export function parseLimits(raw: unknown): DaemonLimits {
   if (!isRecord(raw)) {
     throw new ApiError({ status: 0, code: 'invalid_response', message: '/api/limits response is not an object' })
   }
-  const pick = <K extends keyof DaemonLimits>(key: K, fallback: DaemonLimits[K]): DaemonLimits[K] => {
-    const value = raw[key as string]
-    if (Array.isArray(value) || isRecord(value)) return value as DaemonLimits[K]
-    if (typeof value === 'number' || typeof value === 'string') return value as DaemonLimits[K]
-    return fallback
-  }
-  const merged: DaemonLimits = {
-    max_lanes: num(raw.max_lanes) ?? DEFAULT_LIMITS.max_lanes,
-    max_input_channels: num(raw.max_input_channels) ?? DEFAULT_LIMITS.max_input_channels,
-    max_dac_channels: num(raw.max_dac_channels) ?? DEFAULT_LIMITS.max_dac_channels,
+  const modes = strArray(raw.crossover_modes)
+  const types = strArray(raw.crossover_types)
+  const byMode = typesByMode(raw.crossover_types_by_mode)
+  const options = numArray(raw.crossover_taps_options)
+  return {
+    model_schema: str(raw.model_schema) ?? DEFAULT_LIMITS.model_schema,
     max_plan_bytes: num(raw.max_plan_bytes) ?? DEFAULT_LIMITS.max_plan_bytes,
     max_coefficients: num(raw.max_coefficients) ?? DEFAULT_LIMITS.max_coefficients,
     max_matrix_cells: num(raw.max_matrix_cells) ?? DEFAULT_LIMITS.max_matrix_cells,
     max_matrix_taps_per_cell: num(raw.max_matrix_taps_per_cell) ?? DEFAULT_LIMITS.max_matrix_taps_per_cell,
     max_latency_samples: num(raw.max_latency_samples) ?? DEFAULT_LIMITS.max_latency_samples,
+    max_lanes: num(raw.max_lanes) ?? DEFAULT_LIMITS.max_lanes,
+    max_input_channels: num(raw.max_input_channels) ?? DEFAULT_LIMITS.max_input_channels,
+    max_dac_channels: num(raw.max_dac_channels) ?? DEFAULT_LIMITS.max_dac_channels,
+    max_delay_ms: num(raw.max_delay_ms) ?? DEFAULT_LIMITS.max_delay_ms,
+    min_level_db: num(raw.min_level_db) ?? DEFAULT_LIMITS.min_level_db,
+    max_level_db: num(raw.max_level_db) ?? DEFAULT_LIMITS.max_level_db,
+    min_cell_gain_db: num(raw.min_cell_gain_db) ?? DEFAULT_LIMITS.min_cell_gain_db,
+    max_cell_gain_db: num(raw.max_cell_gain_db) ?? DEFAULT_LIMITS.max_cell_gain_db,
+    crossover_modes: modes.length > 0 ? modes : DEFAULT_LIMITS.crossover_modes,
+    crossover_types: types.length > 0 ? types : DEFAULT_LIMITS.crossover_types,
+    crossover_types_by_mode:
+      Object.keys(byMode).length > 0 ? byMode : DEFAULT_LIMITS.crossover_types_by_mode,
     crossover_taps_min: num(raw.crossover_taps_min) ?? DEFAULT_LIMITS.crossover_taps_min,
     crossover_taps_max: num(raw.crossover_taps_max) ?? DEFAULT_LIMITS.crossover_taps_max,
     crossover_taps_default: num(raw.crossover_taps_default) ?? DEFAULT_LIMITS.crossover_taps_default,
-    crossover_modes: pick('crossover_modes', DEFAULT_LIMITS.crossover_modes),
-    crossover_types: pick('crossover_types', DEFAULT_LIMITS.crossover_types),
-    crossover_taps_options: pick('crossover_taps_options', DEFAULT_LIMITS.crossover_taps_options),
-    crossover_latency_ms: pick('crossover_latency_ms', DEFAULT_LIMITS.crossover_latency_ms),
-    block_frames: num(raw.block_frames) ?? DEFAULT_LIMITS.block_frames,
-    sample_rate: num(raw.sample_rate) ?? DEFAULT_LIMITS.sample_rate
+    crossover_taps_options: options.length > 0 ? options : DEFAULT_LIMITS.crossover_taps_options,
+    // 运行期字段：null 就是 null，不回落。
+    crossover_latency_ms: latencyTable(raw.crossover_latency_ms),
+    block_frames: num(raw.block_frames),
+    sample_rate: num(raw.sample_rate),
+    reasons: reasonsOf(raw.reasons)
   }
-  return merged
+}
+
+/** 某模式下可选的分频类型（拿不到 by_mode 时退回全集，但调用方应标注来源）。 */
+export function crossoverTypesFor(limits: DaemonLimits, mode: CrossoverMode): string[] {
+  const listed = limits.crossover_types_by_mode[mode]
+  if (Array.isArray(listed) && listed.length > 0) {
+    return listed
+  }
+  return limits.crossover_types
+}
+
+/** taps → ms；没有对照表（采样率未知）时返回 null。 */
+export function crossoverLatencyMs(limits: DaemonLimits, taps: number): number | null {
+  const table = limits.crossover_latency_ms
+  if (table === null) {
+    return null
+  }
+  const hit = table[String(taps)]
+  return typeof hit === 'number' && Number.isFinite(hit) ? hit : null
 }
 
 /** 拉取上限；404/网络错误返回 default 来源 + 原因，不抛出（页面降级显示）。 */
