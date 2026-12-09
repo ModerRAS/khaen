@@ -928,6 +928,89 @@ pub struct CrossoverPairSpec {
     pub high: CrossoverSide,
 }
 
+/// 从 daemon 的 `hpf_type` / `lpf_type` 字符串构造分频对的一侧。
+///
+/// daemon 的取值是 `LR2`/`LR4`/`LR6`/`LR8`/`BW1`..`BW8`（大小写不敏感）。这里**直接复用**
+/// `khaen_designer::crossover::CrossoverType` 的解析，不另写一份：两处各自解释
+/// 「BW3 是什么」迟早会分叉。
+pub fn side_from_daemon_type(
+    channel: impl Into<String>,
+    type_text: &str,
+    mode: CrossoverMode,
+) -> Result<CrossoverSide, CrossoverError> {
+    let kind = khaen_designer::crossover::CrossoverType::parse(type_text).map_err(|_| {
+        CrossoverError::new(
+            INPUT,
+            format!("unknown crossover type {type_text:?}; allowed: LR2/LR4/LR6/LR8 and BW1..BW8"),
+        )
+    })?;
+    let family = if kind.is_linkwitz_riley() {
+        FilterFamily::LinkwitzRiley
+    } else {
+        FilterFamily::Butterworth
+    };
+    let order = u8::try_from(kind.order()).map_err(|_| {
+        CrossoverError::new(
+            INPUT,
+            format!("crossover type {type_text:?} has an order above 255"),
+        )
+    })?;
+    Ok(CrossoverSide {
+        channel: channel.into(),
+        family,
+        order,
+        mode,
+    })
+}
+
+/// daemon `role_crossovers[i]` 的一对角落频率 → 本模块要求的单角频率。
+///
+/// daemon 允许高音侧 `hpf_hz` 小于低音侧 `lpf_hz`（重叠带设计）。本模块的
+/// [`CrossoverPairSpec`] 只有一个 `fc_hz`，**表达不了两侧不同的角频率**，所以：
+///
+/// - 两侧相等（相对误差 1e-9 内）→ 返回该角频率；
+/// - 两侧不等 → **明确报错**，不拿其中一个凑数。判据不适用必须说出来，
+///   不能算出一个看起来正常的错结论。
+/// - 一侧为 0（只有一半滤波器）或两侧都为 0 → 报错：这不是一个分频对。
+pub fn shared_corner_hz(hpf_hz: f64, lpf_hz: f64) -> Result<f64, CrossoverError> {
+    for (name, value) in [("hpf_hz", hpf_hz), ("lpf_hz", lpf_hz)] {
+        if !value.is_finite() || value < 0.0 {
+            return Err(CrossoverError::new(
+                INPUT,
+                format!("{name} {value} is not a finite non-negative corner frequency"),
+            ));
+        }
+    }
+    if hpf_hz == 0.0 && lpf_hz == 0.0 {
+        return Err(CrossoverError::new(
+            INPUT,
+            "hpf_hz and lpf_hz are both 0: no crossover is configured for this role",
+        ));
+    }
+    if hpf_hz == 0.0 || lpf_hz == 0.0 {
+        let (zero, other) = if hpf_hz == 0.0 {
+            ("hpf_hz", lpf_hz)
+        } else {
+            ("lpf_hz", hpf_hz)
+        };
+        return Err(CrossoverError::new(
+            INPUT,
+            format!("{zero} is 0 while the other side is {other} Hz: a half-open crossover is not a pair"),
+        ));
+    }
+    let scale = hpf_hz.max(lpf_hz);
+    if (hpf_hz - lpf_hz).abs() <= 1e-9 * scale {
+        return Ok(0.5 * (hpf_hz + lpf_hz));
+    }
+    Err(CrossoverError::new(
+        INPUT,
+        format!(
+            "hpf_hz {hpf_hz} and lpf_hz {lpf_hz} differ: CrossoverPairSpec has a single fc_hz and \
+             cannot represent a pair with two corner frequencies (known gap, see module docs)"
+        ),
+    ))
+}
+
 /// 校验一组分频对。
 ///
 /// 规则（daemon lead 2026-12-09 固定）：
@@ -1790,5 +1873,70 @@ mod contract_tests {
         assert_eq!(ExcludedReason::NoExcitation.as_str(), "no_excitation");
         assert_eq!(ExcludedReason::OutOfRange.as_str(), "out_of_range");
         assert_eq!(ExcludedReason::PairMismatch.as_str(), "pair_mismatch");
+    }
+}
+
+#[cfg(test)]
+mod daemon_bridge_tests {
+    use super::*;
+    use khaen_designer::crossover::CrossoverType;
+
+    #[test]
+    fn every_daemon_type_maps_to_a_family_and_order_that_accepts_it() {
+        for kind in CrossoverType::ALL {
+            let text = kind.as_str();
+            let side = side_from_daemon_type("motu:1", text, CrossoverMode::Iir).expect(text);
+            assert!(side.family.accepts_order(side.order), "{text} -> {side:?}");
+            assert_eq!(usize::from(side.order), kind.order(), "{text}");
+            let expected = if kind.is_linkwitz_riley() {
+                FilterFamily::LinkwitzRiley
+            } else {
+                FilterFamily::Butterworth
+            };
+            assert_eq!(side.family, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn type_text_is_case_insensitive_and_unknown_text_is_rejected() {
+        let lower = side_from_daemon_type("motu:1", "bw3", CrossoverMode::Iir).expect("bw3");
+        assert_eq!((lower.family, lower.order), (FilterFamily::Butterworth, 3));
+        let error = side_from_daemon_type("motu:1", "LR3", CrossoverMode::Iir).expect_err("LR3");
+        assert_eq!(error.code(), INPUT);
+        assert!(
+            error.message().contains("unknown crossover type"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn equal_corners_collapse_to_one_fc() {
+        assert_eq!(shared_corner_hz(80.0, 80.0).expect("equal"), 80.0);
+    }
+
+    #[test]
+    fn asymmetric_corners_are_refused_with_both_values_named() {
+        let error = shared_corner_hz(80.0, 100.0).expect_err("asymmetric");
+        assert_eq!(error.code(), INPUT);
+        let text = error.message();
+        assert!(text.contains("80") && text.contains("100"), "{text}");
+        assert!(text.contains("cannot represent"), "{text}");
+    }
+
+    #[test]
+    fn half_open_and_absent_crossovers_are_refused() {
+        assert_eq!(
+            shared_corner_hz(0.0, 100.0).expect_err("hpf=0").code(),
+            INPUT
+        );
+        assert_eq!(
+            shared_corner_hz(80.0, 0.0).expect_err("lpf=0").code(),
+            INPUT
+        );
+        assert_eq!(shared_corner_hz(0.0, 0.0).expect_err("none").code(), INPUT);
+        assert_eq!(
+            shared_corner_hz(f64::NAN, 80.0).expect_err("nan").code(),
+            INPUT
+        );
     }
 }

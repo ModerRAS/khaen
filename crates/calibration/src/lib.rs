@@ -103,13 +103,13 @@ pub use closed_loop_run::{
     MANIFEST_SCHEMA as CLOSED_LOOP_RUN_MANIFEST_SCHEMA, TOOL_NAME as CLOSED_LOOP_RUN_TOOL_NAME,
 };
 pub use crossover::{
-    assign_bands, judge_pair_sum, judge_pair_sum_spec, pair_from_spec, single_channel_mask,
-    summarize, validate as validate_crossover, validate_pair_specs, validate_pairs,
-    validate_passbands, BandAssignment, BandCoverage, BandOwner, ChannelPassband, ComplexResponse,
-    CrossoverError, CrossoverMode, CrossoverPair, CrossoverPairSpec, CrossoverSide,
-    CrossoverWarning, ExcludedBand, ExcludedBands, ExcludedReason, FilterFamily, FilterSpec,
-    PairSumLimits, PairSumVerdict, Polarity, INPUT as CROSSOVER_INPUT, PAIR as CROSSOVER_PAIR,
-    PASSBAND as CROSSOVER_PASSBAND,
+    assign_bands, judge_pair_sum, judge_pair_sum_spec, pair_from_spec, shared_corner_hz,
+    side_from_daemon_type, single_channel_mask, summarize, validate as validate_crossover,
+    validate_pair_specs, validate_pairs, validate_passbands, BandAssignment, BandCoverage,
+    BandOwner, ChannelPassband, ComplexResponse, CrossoverError, CrossoverMode, CrossoverPair,
+    CrossoverPairSpec, CrossoverSide, CrossoverWarning, ExcludedBand, ExcludedBands,
+    ExcludedReason, FilterFamily, FilterSpec, PairSumLimits, PairSumVerdict, Polarity,
+    INPUT as CROSSOVER_INPUT, PAIR as CROSSOVER_PAIR, PASSBAND as CROSSOVER_PASSBAND,
 };
 pub use deconvolve::deconvolve;
 pub use fir_plan::{
