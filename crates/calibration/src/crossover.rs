@@ -634,6 +634,11 @@ pub struct PairSumVerdict {
     pub deviation_ok: bool,
     /// fc 处相对相位是否合格（设计目标是**同相求和**，期望 0°）。
     pub phase_ok: bool,
+    /// 两侧不是对称分频（family/order 不一致）。
+    ///
+    /// **这不是失败**：不对称分频是合法配置（例如低音 LR4、主箱 LR2）。
+    /// 它只是提示——平坦度判据对不对称分频可能不适用，由 UI 决定要不要弱化提示。
+    pub pair_mismatch: bool,
 }
 
 impl PairSumVerdict {
@@ -833,7 +838,25 @@ pub fn judge_pair_sum(
         flatness_ok: flatness_db <= limits.max_flatness_db,
         deviation_ok: max_deviation_db <= limits.max_deviation_db,
         phase_ok: angular_distance_deg(phase_at_fc_deg, 0.0) <= limits.max_phase_error_deg,
+        pair_mismatch: false,
     })
+}
+
+/// 用 daemon 契约项判定交接带，并标注两侧是否对称。
+///
+/// 与 [`judge_pair_sum`] 的唯一区别：多算一个 `pair_mismatch` 标记。
+/// **不对称不参与 pass/fail**——它是提示，不是失败。
+pub fn judge_pair_sum_spec(
+    low: &ComplexResponse,
+    high: &ComplexResponse,
+    spec: &CrossoverPairSpec,
+    limits: &PairSumLimits,
+) -> Result<PairSumVerdict, CrossoverError> {
+    let pair = pair_from_spec(spec);
+    let mut verdict = judge_pair_sum(low, high, &pair, limits)?;
+    verdict.pair_mismatch =
+        spec.low.family != spec.high.family || spec.low.order != spec.high.order;
+    Ok(verdict)
 }
 
 // ---------------------------------------------------------------------------
@@ -952,19 +975,9 @@ pub fn validate_pair_specs(specs: &[CrossoverPairSpec]) -> Result<(), CrossoverE
                 }
             }
         }
-        if spec.low.family != spec.high.family || spec.low.order != spec.high.order {
-            return Err(CrossoverError::new(
-                INPUT,
-                format!(
-                    "pair {}: sides disagree on {} order {} vs {} order {}",
-                    spec.id,
-                    spec.low.family.as_str(),
-                    spec.low.order,
-                    spec.high.family.as_str(),
-                    spec.high.order
-                ),
-            ));
-        }
+        // 注意：**不校验两侧 family/order 一致**。低音用 LR4、主箱用 LR2 是合法配置
+        // （保护下限不同）。判据该由求和结果说话，不由前置校验替它下结论——
+        // 不一致时在 judge_pair_sum_spec() 的结果里给 pair_mismatch 标记。
     }
     Ok(())
 }
@@ -1653,12 +1666,44 @@ mod contract_tests {
     }
 
     #[test]
-    fn sides_must_agree_on_family_and_order() {
+    fn asymmetric_families_are_allowed_and_only_flagged() {
+        // daemon lead 2026-12-09：低音 LR4 + 主箱 LR2 是合法配置（保护下限不同）。
+        // 判据该由求和结果说话，前置校验不许替它下结论。
         let mut spec = sample_spec();
-        spec.high = side("motu:2", FilterFamily::Butterworth, 4, CrossoverMode::Iir);
-        let error = validate_pair_specs(&[spec]).expect_err("family mismatch");
-        assert_eq!(error.code(), INPUT);
-        assert!(error.message().contains("disagree"), "{error}");
+        spec.high = side("motu:2", FilterFamily::LinkwitzRiley, 2, CrossoverMode::Iir);
+        assert!(
+            validate_pair_specs(&[spec.clone()]).is_ok(),
+            "asymmetric family/order must not be rejected"
+        );
+
+        let freqs: Vec<f64> = (0..49)
+            .map(|index| 40.0 + (160.0_f64 - 40.0) * index as f64 / 48.0)
+            .collect();
+        let flat = |_octave: f64| (0.5_f64, 0.0_f64);
+        let mut low = ComplexResponse {
+            freq_hz: freqs.clone(),
+            re: Vec::new(),
+            im: Vec::new(),
+        };
+        let mut high = low.clone();
+        for &freq in &freqs {
+            let (re, im) = flat((freq / 80.0).log2());
+            low.re.push(re);
+            low.im.push(im);
+            high.re.push(re);
+            high.im.push(im);
+        }
+        let verdict =
+            judge_pair_sum_spec(&low, &high, &spec, &PairSumLimits::default()).expect("judge");
+        assert!(verdict.pair_mismatch, "{verdict:?}");
+        // 标记不影响 pass/fail：判据只看求和结果。
+        assert!(verdict.passed(), "{verdict:?}");
+        assert!(verdict.failures().is_empty(), "{verdict:?}");
+
+        // 对称的一对则不带标记。
+        let symmetric = judge_pair_sum_spec(&low, &high, &sample_spec(), &PairSumLimits::default())
+            .expect("judge");
+        assert!(!symmetric.pair_mismatch, "{symmetric:?}");
     }
 
     #[test]
