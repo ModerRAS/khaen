@@ -24,6 +24,7 @@ const messages = {
       mode: 'Mode',
       taps: 'taps',
       latency: 'Group delay',
+      latencyHint: 'Looked up from /api/limits by taps; shows pending when the sample rate is unknown. Per-channel latency lives on the Channel attributes page.',
       band: '{family}{order}'
     },
     roles: {

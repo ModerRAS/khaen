@@ -124,7 +124,7 @@ onMounted(load)
                 <th>{{ t('bassPage.pairs.high') }}</th>
                 <th>{{ t('bassPage.pairs.mode') }}</th>
                 <th>{{ t('bassPage.pairs.taps') }}</th>
-                <th>{{ t('bassPage.pairs.latency') }}</th>
+                <th :title="t('bassPage.pairs.latencyHint')">{{ t('bassPage.pairs.latency') }}</th>
               </tr>
             </thead>
             <tbody>

@@ -24,6 +24,7 @@ const messages = {
       mode: '模式',
       taps: 'taps',
       latency: '群延迟',
+      latencyHint: '由 taps 查 /api/limits 的对照表；采样率未知时显示「待定」。每条通道的实际延迟以「通道属性」页为准。',
       band: '{family}{order}'
     },
     roles: {
