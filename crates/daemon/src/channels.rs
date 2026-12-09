@@ -1095,7 +1095,13 @@ fn compose_channels(state: &DaemonState, now: SystemTime) -> Value {
         reasons.insert("model".to_string(), error.message());
     }
     let mut model = model_snapshot.model.clone();
-    crate::model::ensure_structure(state, &mut model);
+    // 本响应的 output.channels 就是运行期 DAC 数：用它建骨架，不再发第二次 channels_status。
+    crate::model::ensure_structure_with(
+        &mut model,
+        output_channels
+            .and_then(|count| u16::try_from(count).ok())
+            .unwrap_or(0),
+    );
     let model = &model;
     let plan_sample_rate = format
         .get("sample_rate")

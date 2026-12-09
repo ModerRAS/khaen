@@ -261,7 +261,12 @@ fn compose(state: &DaemonState) -> Value {
         reasons.insert("model".to_string(), error.message());
     }
     let mut model = model_snapshot.model.clone();
-    crate::model::ensure_structure(state, &mut model);
+    // columns 就是运行期 DAC 数：有它就别再发第二次 channels_status；没有（process 目标或
+    // 旧 rt-host）才退回本地运行期探测。
+    match columns {
+        Some(dac_channels) => crate::model::ensure_structure_with(&mut model, dac_channels),
+        None => crate::model::ensure_structure(state, &mut model),
+    }
     let model = &model;
     if model.cells.is_empty() {
         reasons.insert("routing".to_string(), NO_ROUTING_CONFIGURED.to_string());

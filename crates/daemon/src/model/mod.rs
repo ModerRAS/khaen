@@ -846,10 +846,15 @@ pub fn ensure_structure(state: &DaemonState, model: &mut Model) {
     }
     let (runtime, _) = probe_runtime(state);
     let Some(runtime) = runtime else { return };
-    if runtime.dac_channels == 0 {
+    ensure_structure_with(model, runtime.dac_channels);
+}
+
+/// 同上，但 DAC 数由调用方给（已经取过一次运行期快照的路径用它，避免重复探测）。
+pub fn ensure_structure_with(model: &mut Model, dac_channels: u16) {
+    if !model.channels.is_empty() || model.dac_channels > 0 || dac_channels == 0 {
         return;
     }
-    model.dac_channels = runtime.dac_channels;
+    model.dac_channels = dac_channels;
     model.ensure_channels();
 }
 
