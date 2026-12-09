@@ -329,10 +329,12 @@ fn parse_crossovers(value: &Value, known_roles: &[String]) -> Result<Vec<RoleCro
         let taps = match object.get("taps") {
             None | Some(Value::Null) => None,
             Some(value) => {
+                // 只有这一层看得见 JSON：calibration 拿到的是类型化的 mode，taps 在那一步
+                // 已经被丢掉，所以 iir + 非 null taps 必须在这里拒（v29）。
                 if mode != CrossoverMode::Fir {
                     return Err(ApiError::invalid_range(
                         format!("{field}.taps"),
-                        "taps only applies to mode=fir",
+                        "iir 模式不接受 taps，请删掉该字段",
                     ));
                 }
                 let taps = value.as_u64().ok_or_else(|| {
@@ -461,6 +463,30 @@ mod tests {
         .expect("replay");
         assert_eq!(replay["duplicate"], json!(true));
         assert_eq!(state.model().version(), 1);
+    }
+
+    /// SPEC v29：mode=iir 且 taps 非 null -> 422（calibration 侧看不到这个字段）；
+    /// taps=null 通过。
+    #[test]
+    fn iir_rejects_a_non_null_tap_count() {
+        let (_dir, state) = state("taps");
+        let mut model = state.model().snapshot().model;
+        crate::model::ensure_structure(&state, &mut model);
+        model.channels[0].role = Some("L".to_string());
+        state.model().save(model).expect("save");
+        let rejected = put_bass_sync(
+            &state,
+            json!({ "crossovers": [{ "role": "L", "mode": "iir", "taps": 0 }] }),
+        )
+        .expect_err("iir + taps must be rejected");
+        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(rejected.code(), "invalid_range");
+        let accepted = put_bass_sync(
+            &state,
+            json!({ "crossovers": [{ "role": "L", "mode": "iir", "taps": null }] }),
+        )
+        .expect("iir + taps=null must pass");
+        assert_eq!(accepted["crossovers"].as_array().map(Vec::len), Some(0));
     }
 
     /// 有角色的通道：关系可以写入，落盘后 GET 读得到（模型是唯一真相）。

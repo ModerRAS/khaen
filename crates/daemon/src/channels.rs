@@ -324,27 +324,29 @@ fn put_channel_sync(
                 design.taps = None;
             } else {
                 match (taps.as_u64(), design.mode) {
-                (Some(taps), CrossoverMode::Fir) => {
-                    let taps = u32::try_from(taps).unwrap_or(u32::MAX);
-                    if !(crate::model::compile::MIN_CROSSOVER_TAPS
-                        ..=crate::model::compile::MAX_CROSSOVER_TAPS)
-                        .contains(&taps)
-                    {
+                    (Some(taps), CrossoverMode::Fir) => {
+                        let taps = u32::try_from(taps).unwrap_or(u32::MAX);
+                        if !(crate::model::compile::MIN_CROSSOVER_TAPS
+                            ..=crate::model::compile::MAX_CROSSOVER_TAPS)
+                            .contains(&taps)
+                        {
+                            return Err(ApiError::invalid_range(
+                                field("taps"),
+                                format!(
+                                    "taps {taps} is outside {}..={}",
+                                    crate::model::compile::MIN_CROSSOVER_TAPS,
+                                    crate::model::compile::MAX_CROSSOVER_TAPS
+                                ),
+                            ));
+                        }
+                        design.taps = Some(taps);
+                    }
+                    (Some(_), CrossoverMode::Iir) => {
                         return Err(ApiError::invalid_range(
                             field("taps"),
-                            format!(
-                                "taps {taps} is outside {}..={}",
-                                crate::model::compile::MIN_CROSSOVER_TAPS,
-                                crate::model::compile::MAX_CROSSOVER_TAPS
-                            ),
-                        ));
+                            "iir 模式不接受 taps，请删掉该字段",
+                        ))
                     }
-                    design.taps = Some(taps);
-                }
-                (Some(_), CrossoverMode::Iir) => return Err(ApiError::invalid_range(
-                    field("taps"),
-                    "taps only applies to mode=fir: IIR crossovers are biquads without a tap count",
-                )),
                     (None, _) => {
                         return Err(ApiError::invalid_range(
                             field("taps"),
