@@ -119,13 +119,20 @@ fn put_bass_sync(state: &DaemonState, payload: Value) -> Result<Value, ApiError>
             "the request body must be a JSON object",
         )
     })?;
+    // GET 的 crossovers 是**通道对**，PUT 的是**角色级**设计：同一个名字两种语义。
+    // 契约 v45 起 PUT 只接受 role_crossovers，旧名 crossovers 明确拒绝（别名只会让误用更晚发生）。
+    if object.get("crossovers").is_some() {
+        return Err(ApiError::invalid_range(
+            "crossovers",
+            "crossovers is GET's channel-pair field; PUT /api/bass takes role_crossovers (role-level designs) - send {\"role_crossovers\": [...]}",
+        ));
+    }
     // 未知顶层字段一律拒（与 PUT /api/routing 同一条防线）。
     crate::model::reject_unknown_fields(
         object,
         &[
             "relations",
             "role_crossovers",
-            "crossovers",
             "expected_version",
             "request_id",
         ],
@@ -171,18 +178,7 @@ fn put_bass_sync(state: &DaemonState, payload: Value) -> Result<Value, ApiError>
     if let Some(relations) = object.get("relations") {
         candidate.bass.relations = parse_relations(relations, &known_roles)?;
     }
-    // 契约漂移修正：GET 的 crossovers 是**通道对**，PUT 的分频是**角色级**设计。
-    // 规范字段名是 role_crossovers（与 GET 响应同名同义）；crossovers 保留为旧别名，
-    // 只有在没有 role_crossovers 时才生效；两者同时出现一律 422（不同义，不能猜）。
-    let role_crossovers = object.get("role_crossovers");
-    let legacy_crossovers = object.get("crossovers");
-    if role_crossovers.is_some() && legacy_crossovers.is_some() {
-        return Err(ApiError::invalid_range(
-            "crossovers",
-            "crossovers 与 role_crossovers 语义冲突：PUT 只接受 role_crossovers（crossovers 是 GET 的通道对字段）",
-        ));
-    }
-    if let Some(crossovers) = role_crossovers.or(legacy_crossovers) {
+    if let Some(crossovers) = object.get("role_crossovers") {
         candidate.bass.crossovers = parse_crossovers(crossovers, &known_roles)?;
     }
     let applied = crate::model::apply_model(state, candidate)?;
@@ -476,7 +472,7 @@ mod tests {
         assert_eq!(state.model().version(), 0);
         let body = put_bass_sync(
             &state,
-            json!({ "request_id": "bass-1", "expected_version": 0, "relations": [], "crossovers": [] }),
+            json!({ "request_id": "bass-1", "expected_version": 0, "relations": [], "role_crossovers": [] }),
         )
         .expect("PUT empty bass tables");
         assert_eq!(body["config_version"], json!(1));
@@ -484,7 +480,7 @@ mod tests {
         // 幂等重放不再 +1。
         let replay = put_bass_sync(
             &state,
-            json!({ "request_id": "bass-1", "expected_version": 0, "relations": [], "crossovers": [] }),
+            json!({ "request_id": "bass-1", "expected_version": 0, "relations": [], "role_crossovers": [] }),
         )
         .expect("replay");
         assert_eq!(replay["duplicate"], json!(true));
@@ -510,23 +506,21 @@ mod tests {
         assert_eq!(body["crossovers"], json!([]));
     }
 
-    /// 旧别名 crossovers 仍然能写入（后端不急着删，前端可以慢慢改名）。
+    /// 旧别名 crossovers 已删除（契约 v45）：它和 GET 的通道对同名字，留着只会让误用更晚发生。
     #[test]
-    fn put_still_accepts_the_legacy_crossovers_alias() {
+    fn put_rejects_the_legacy_crossovers_alias() {
         let (_dir, state) = state("legacy-crossovers");
-        let mut model = state.model().snapshot().model;
-        crate::model::ensure_structure(&state, &mut model);
-        model.channels[0].role = Some("L".to_string());
-        state.model().save(model).expect("save");
-        let body = put_bass_sync(
+        let error = put_bass_sync(
             &state,
             json!({ "crossovers": [{ "role": "L", "hpf_hz": 80.0, "mode": "iir", "taps": null }] }),
         )
-        .expect("PUT legacy crossovers");
-        assert_eq!(body["role_crossovers"].as_array().map(Vec::len), Some(1));
+        .expect_err("legacy alias must be rejected");
+        assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error.code(), "invalid_range");
+        assert_eq!(error.field(), Some("crossovers"));
     }
 
-    /// 两个字段同时出现 -> 422（同名不同义，不能猜）。
+    /// 两个字段同时出现 -> 422，且仍然指向 crossovers（不猜哪个是意图）。
     #[test]
     fn put_rejects_both_crossovers_and_role_crossovers() {
         let (_dir, state) = state("both-crossovers");
@@ -540,6 +534,7 @@ mod tests {
         .expect_err("both fields must be rejected");
         assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(error.code(), "invalid_range");
+        assert_eq!(error.field(), Some("crossovers"));
     }
 
     /// 未知顶层字段一律 422（与 PUT /api/routing 同一条防线）。
@@ -568,14 +563,14 @@ mod tests {
         state.model().save(model).expect("save");
         let rejected = put_bass_sync(
             &state,
-            json!({ "crossovers": [{ "role": "L", "mode": "iir", "taps": 0 }] }),
+            json!({ "role_crossovers": [{ "role": "L", "mode": "iir", "taps": 0 }] }),
         )
         .expect_err("iir + taps must be rejected");
         assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(rejected.code(), "invalid_range");
         let accepted = put_bass_sync(
             &state,
-            json!({ "crossovers": [{ "role": "L", "mode": "iir", "taps": null }] }),
+            json!({ "role_crossovers": [{ "role": "L", "mode": "iir", "taps": null }] }),
         )
         .expect("iir + taps=null must pass");
         assert_eq!(accepted["crossovers"].as_array().map(Vec::len), Some(0));
