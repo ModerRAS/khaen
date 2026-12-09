@@ -14,25 +14,21 @@ import { useI18n } from 'vue-i18n'
 import { Refresh } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import PanelCard from '@/components/PanelCard.vue'
-import { ApiError } from '@/api/client'
-import { fetchBass, type BassSnapshot } from '@/api/bass'
+import { ElMessage } from 'element-plus'
+import { ApiClient, ApiError } from '@/api/client'
+import { fetchBass, writeBassRebase, type BassRelation, type BassSnapshot } from '@/api/bass'
 import { fetchChannelAttrs } from '@/api/channelAttrs'
 
 const { t } = useI18n({ useScope: 'global' })
 
+const client = new ApiClient()
 const snapshot = ref<BassSnapshot | null>(null)
+const savingKey = ref<string | null>(null)
 const loading = ref(false)
 const error = ref<string | null>(null)
 
 const channelLatency = ref(new Map<string, number | null>())
 const sampleRateUnknown = computed(() => snapshot.value !== null && snapshot.value.sampleRate === null)
-
-function limitOrPending(hz: number | null, type: string | null): string {
-  if (hz === null && type === null) {
-    return t('bassPage.off')
-  }
-  return [type ?? '', hz === null ? '' : String(hz) + ' Hz'].join(' ').trim()
-}
 
 function modeText(mode: string | null): string {
   if (mode === null) {
@@ -72,6 +68,76 @@ function roleLatency(value: number | null): string {
     return t('bassPage.roles.latencyPending')
   }
   return value.toFixed(1) + ' ms'
+}
+
+function requestId(tag: string): string {
+  return tag + '-' + String(Date.now()) + '-' + Math.random().toString(36).slice(2, 8)
+}
+
+function reportWriteError(cause: unknown): void {
+  if (cause instanceof ApiError && cause.status === 409) {
+    ElMessage.error(t('bassPage.write.conflict'))
+    return
+  }
+  if (cause instanceof ApiError) {
+    ElMessage.error(cause.message)
+    return
+  }
+  ElMessage.error(String(cause))
+}
+
+/** 关系开关：整表替换 relations（服务端按数组覆盖），带 expected_version，409 自动重读重放。 */
+async function toggleRelation(index: number): Promise<void> {
+  const current = snapshot.value
+  if (current === null || current.relations[index] === undefined) {
+    return
+  }
+  const next: BassRelation[] = current.relations.map((item, position) =>
+    position === index ? { ...item, enabled: !(item.enabled ?? true) } : item
+  )
+  savingKey.value = 'relation-' + String(index)
+  try {
+    await writeBassRebase(client, { relations: next }, { requestId: (attempt) => requestId('bass-rel-a' + attempt) })
+    ElMessage.success(t('bassPage.write.saved'))
+    await load()
+  } catch (cause) {
+    reportWriteError(cause)
+  } finally {
+    savingKey.value = null
+  }
+}
+
+/** 角色级分频点：本地只校验“非负 + hpf<lpf”，上限交给服务端（不硬编码后端常量）。 */
+async function commitRoleHz(index: number, field: 'hpf_hz' | 'lpf_hz', raw: string): Promise<void> {
+  const current = snapshot.value
+  const role = current?.roleCrossovers[index]
+  if (current === null || role === undefined) {
+    return
+  }
+  const value = Number(raw)
+  if (!Number.isFinite(value) || value < 0) {
+    ElMessage.error(t('bassPage.write.invalidNumber'))
+    return
+  }
+  const nextHpf = field === 'hpf_hz' ? value : role.hpf_hz ?? 0
+  const nextLpf = field === 'lpf_hz' ? value : role.lpf_hz ?? 0
+  if (nextHpf > 0 && nextLpf > 0 && nextHpf >= nextLpf) {
+    ElMessage.error(t('bassPage.write.hpfAboveLpf'))
+    return
+  }
+  const next = current.roleCrossovers.map((item, position) =>
+    position === index ? { ...item, [field]: value } : item
+  )
+  savingKey.value = 'role-' + String(index)
+  try {
+    await writeBassRebase(client, { roleCrossovers: next }, { requestId: (attempt) => requestId('bass-role-a' + attempt) })
+    ElMessage.success(t('bassPage.write.saved'))
+    await load()
+  } catch (cause) {
+    reportWriteError(cause)
+  } finally {
+    savingKey.value = null
+  }
 }
 
 async function load(): Promise<void> {
@@ -183,8 +249,30 @@ onMounted(load)
               <tr v-for="(role, index) in snapshot.roleCrossovers" :key="role.role ?? index">
                 <td>{{ role.role ?? '—' }}</td>
                 <td>{{ modeText(role.mode) }}</td>
-                <td>{{ limitOrPending(role.hpf_hz, role.hpf_type) }}</td>
-                <td>{{ limitOrPending(role.lpf_hz, role.lpf_type) }}</td>
+                <td>
+                  <el-input-number
+                    :model-value="role.hpf_hz ?? 0"
+                    :min="0"
+                    :step="5"
+                    size="small"
+                    controls-position="right"
+                    :disabled="savingKey !== null"
+                    @change="(value: number | undefined) => commitRoleHz(index, 'hpf_hz', String(value ?? 0))"
+                  />
+                  <span class="band">{{ role.hpf_type ?? 'LR4' }}</span>
+                </td>
+                <td>
+                  <el-input-number
+                    :model-value="role.lpf_hz ?? 0"
+                    :min="0"
+                    :step="5"
+                    size="small"
+                    controls-position="right"
+                    :disabled="savingKey !== null"
+                    @change="(value: number | undefined) => commitRoleHz(index, 'lpf_hz', String(value ?? 0))"
+                  />
+                  <span class="band">{{ role.lpf_type ?? 'LR4' }}</span>
+                </td>
                 <td>
                   <span v-if="role.auto_invert === true" class="tag">{{ t('bassPage.roles.autoInvert') }}</span>
                   <span v-else class="muted">—</span>
@@ -218,9 +306,13 @@ onMounted(load)
                 <td>{{ relation.from_role ?? '—' }}</td>
                 <td>{{ relation.to_sub ?? '—' }}</td>
                 <td :title="relation.enabled === false ? t('bassPage.relations.disabledHint') : ''">
-                  <span v-if="relation.enabled === null">—</span>
-                  <span v-else-if="relation.enabled">{{ t('common.yes') }}</span>
-                  <span v-else class="tag tag--off">{{ t('bassPage.relations.disabled') }}</span>
+                  <el-switch
+                    :model-value="relation.enabled ?? true"
+                    :loading="savingKey === 'relation-' + index"
+                    :disabled="savingKey !== null"
+                    @change="toggleRelation(index)"
+                  />
+                  <span v-if="relation.enabled === false" class="tag tag--off">{{ t('bassPage.relations.disabled') }}</span>
                 </td>
               </tr>
             </tbody>
@@ -232,7 +324,7 @@ onMounted(load)
         <p class="muted">{{ t('bassPage.suggestion.unavailable') }}</p>
       </PanelCard>
 
-      <p class="muted">{{ t('bassPage.readOnly') }}</p>
+      <p class="muted">{{ t('bassPage.write.hint') }}</p>
     </template>
   </div>
 </template>

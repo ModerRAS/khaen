@@ -53,6 +53,13 @@ const messages = {
       title: '校准建议',
       unavailable: '本期未实现：后端该字段恒为 null，没有计算逻辑，页面不做入口。'
     },
+    write: {
+      hint: '可编辑项：低音关系开关、角色级分频点。保存会整表提交并带版本锁；409 会自动重读重放本次改动。',
+      saved: '已保存',
+      conflict: '版本冲突：已重新读取最新配置，请再试一次',
+      invalidNumber: '请输入非负数字',
+      hpfAboveLpf: '下限（HPF）必须低于上限（LPF）'
+    },
     mode: { iir: 'IIR', fir: 'FIR' },
     off: '关闭',
     dash: '—'

@@ -223,3 +223,73 @@ export async function putBass(client: ApiClient, body: BassWriteBody): Promise<B
     relations: Array.isArray(raw.relations) ? raw.relations : []
   }
 }
+
+/** PUT 只接受这些字段（bass.rs:262-400 校验）；额外字段不发，避免被 422 或静默忽略。 */
+export interface RoleCrossoverPayload {
+  role: string
+  hpf_hz: number
+  hpf_type: string
+  lpf_hz: number
+  lpf_type: string
+  mode: 'iir' | 'fir'
+  taps: number | null
+}
+
+export function toRoleCrossoverPayload(item: BassRoleCrossover): RoleCrossoverPayload | null {
+  if (item.role === null) {
+    return null
+  }
+  const mode = item.mode === 'fir' ? 'fir' : 'iir'
+  return {
+    role: item.role,
+    hpf_hz: item.hpf_hz ?? 0,
+    hpf_type: item.hpf_type ?? 'LR4',
+    lpf_hz: item.lpf_hz ?? 0,
+    lpf_type: item.lpf_type ?? 'LR4',
+    mode,
+    // iir 必须为 null（daemon 对 iir + 非 null taps 直接 422）
+    taps: mode === 'fir' ? item.taps ?? 1024 : null
+  }
+}
+
+/**
+ * 读-改-写低音表：GET → 应用本次 patch（数组按键合并）→ PUT(带 expected_version)。
+ * 409 → 重新 GET 新表 → 在新表上重放同一个 patch；不拿旧表重发（否则覆盖别人的改动）。
+ */
+export async function writeBassRebase(
+  client: ApiClient,
+  patch: { relations?: BassRelation[]; roleCrossovers?: BassRoleCrossover[] },
+  options: { requestId: (attempt: number) => string; maxAttempts?: number }
+): Promise<BassWriteResult> {
+  const maxAttempts = options.maxAttempts ?? 2
+  let attempt = 0
+  for (;;) {
+    attempt += 1
+    const current = await fetchBass(client)
+    const version = current.version
+    if (version === null) {
+      throw new ApiError({ status: 0, code: 'invalid_response', message: 'bass version is unknown; refusing to write' })
+    }
+    const body: BassWriteBody = { expected_version: version, request_id: options.requestId(attempt) }
+    if (patch.relations !== undefined) {
+      body.relations = patch.relations.map((relation) => ({
+        from_role: relation.from_role,
+        to_sub: relation.to_sub,
+        enabled: relation.enabled ?? true
+      }))
+    }
+    if (patch.roleCrossovers !== undefined) {
+      body.role_crossovers = patch.roleCrossovers
+        .map(toRoleCrossoverPayload)
+        .filter((item): item is RoleCrossoverPayload => item !== null) as unknown as BassRoleCrossover[]
+    }
+    try {
+      return await putBass(client, body)
+    } catch (error) {
+      const conflict = error instanceof ApiError && error.status === 409
+      if (!conflict || attempt >= maxAttempts) {
+        throw error
+      }
+    }
+  }
+}

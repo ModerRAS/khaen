@@ -53,6 +53,13 @@ const messages = {
       title: 'Calibration suggestion',
       unavailable: 'Not implemented: the backend always returns null here and has no computation, so this page offers no entry point.'
     },
+    write: {
+      hint: 'Editable: sub-relation switches and role-level crossover points. Saving submits the whole table with a version lock; on 409 it re-reads and replays this change.',
+      saved: 'Saved',
+      conflict: 'Version conflict: the latest config was re-read, please try again',
+      invalidNumber: 'Enter a non-negative number',
+      hpfAboveLpf: 'The high-pass must stay below the low-pass'
+    },
     mode: { iir: 'IIR', fir: 'FIR' },
     off: 'off',
     dash: '—'
