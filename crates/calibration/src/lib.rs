@@ -110,8 +110,9 @@ pub use plan_compile::{
     compile_peq_design, CompiledPlan, PlanCompileError, PlanCompileOptions, PLAN_ARTIFACT_PATH,
 };
 pub use plan_levels::{
-    lane_name, predict_levels, predicted_levels, NotPredictable, NotPredictableReason,
-    PlanLevelsError, PredictedLevels, DEFAULT_CENTERS_HZ, TOOL_NAME as PLAN_LEVELS_TOOL_NAME,
+    lane_name, predict_levels, predict_levels_with, predicted_levels, ExcitationAssumption,
+    FoldSumming, NotPredictable, NotPredictableReason, PlanLevelsError, PredictedLevelSet,
+    PredictedLevels, PredictionNote, DEFAULT_CENTERS_HZ, TOOL_NAME as PLAN_LEVELS_TOOL_NAME,
 };
 pub use single_point_bundle::{
     build_bundle, design_digest, verify_bundle, write_bundle, BundleError, BundleFile, PlanBundle,
