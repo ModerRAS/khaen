@@ -1,0 +1,13 @@
+[package]
+name = "khaen-sound"
+description = "R&D measurement tool: the only sanctioned path to the speakers. Refuses outside the allowed hours, caps continuous playback and daily budget, and logs every use. Not part of the production chain."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "khaen-sound"
+path = "src/main.rs"
+
+# 零依赖：交叉编译到 x86_64-unknown-linux-musl 只需要 rust-lld，不引入任何 C 库。
+[dependencies]
