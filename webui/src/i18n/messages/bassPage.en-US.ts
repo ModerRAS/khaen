@@ -36,7 +36,8 @@ const messages = {
       autoInvert: 'Auto-invert',
       source: 'Source',
       latency: 'Latency',
-      latencyPending: 'pending (sample rate unknown)'
+      latencyPending: 'pending (sample rate unknown)',
+      latencyPendingHint: 'Pending is not zero: it means the backend could not produce a number (e.g. unknown sample rate), not that there is no latency.'
     },
     relations: {
       title: 'Sub relations',

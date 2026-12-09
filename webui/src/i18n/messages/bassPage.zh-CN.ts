@@ -36,7 +36,8 @@ const messages = {
       autoInvert: '自动反相',
       source: '来源',
       latency: '延迟',
-      latencyPending: '待定（采样率未知）'
+      latencyPending: '待定（采样率未知）',
+      latencyPendingHint: '待定 ≠ 0：这是“后端没能给出数值”（例如采样率未知），不是“没有延迟”。'
     },
     relations: {
       title: '低音关系',
