@@ -373,7 +373,10 @@ fn read_from_disk(dir: &Path) -> (Model, bool, Option<StoreError>) {
 }
 
 /// 解码并校验 schema（schema 缺失或不符一律 fail-closed）。
-fn decode(bytes: &[u8]) -> Result<Model, StoreError> {
+///
+/// 公开是为了让离线工具（examples/plan-dump）用**同一条**校验路径读 model.json，
+/// 而不是各自 from_slice 出一份“能读但不可信”的模型。
+pub fn decode(bytes: &[u8]) -> Result<Model, StoreError> {
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|error| StoreError::Decode(format!("invalid JSON: {error}")))?;
     let schema = value.get("schema").and_then(Value::as_str);
