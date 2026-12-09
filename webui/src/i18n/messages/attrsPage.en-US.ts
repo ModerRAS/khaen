@@ -34,7 +34,7 @@ const messages = {
     partial: 'Some fields not reported',
     rawPolarity: 'Raw hot-parameter polarity: {value}',
     coeffsStale: 'Coefficients updated — recalculate',
-    coeffsStaleTitle: 'This channel keeps a design saved with IIR coefficients rev {rev} (current rev {current}). Its response differs from the new version; only a recalculation updates it, and the system will not change the sound on its own.',
+    coeffsStaleTitle: 'This channel keeps a design saved with IIR coefficients rev {rev} (current rev {current}). Its response differs from the new version; recalculating updates the saved design only. Whether it is live depends on the config version and graph_id_status — two independent facts.',
     filterCell: '{type} {hz} Hz',
     missing: 'not reported',
     refresh: 'Refresh'

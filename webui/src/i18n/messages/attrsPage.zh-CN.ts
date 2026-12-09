@@ -34,7 +34,7 @@ const messages = {
     partial: '部分字段未上报',
     rawPolarity: '原始热参数极性：{value}',
     coeffsStale: '系数已更新，建议重算',
-    coeffsStaleTitle: '该通道保存的设计用的是 rev {rev} 的 IIR 系数（当前 rev {current}）。频响与新版不同，重算才会更新；系统不会自动改声音。',
+    coeffsStaleTitle: '该通道保存的设计用的是 rev {rev} 的 IIR 系数（当前 rev {current}）。频响与新版不同，重算会更新「保存的设计」；是否已下发生效要看配置版本与图状态（graph_id_status），两者是独立事实。',
     filterCell: '{type} {hz} Hz',
     missing: '未上报',
     refresh: '刷新'
