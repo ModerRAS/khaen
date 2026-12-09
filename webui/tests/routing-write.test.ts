@@ -132,3 +132,14 @@ test('整表合并写入：409 后重新 GET，只重放本次 delta，别人的
   assert.equal(sent.find((c) => c.out_channel === 'motu:2')?.gain_db, -12)
   assert.equal(sent.find((c) => c.out_channel === 'motu:0')?.gain_db, -3)  // 本次 delta 生效
 })
+
+test('PUT 只发三个顶层字段（daemon 对未知顶层字段一律 422）', async () => {
+  const { client, calls } = recordingClient({ version: 2, apply_at: 'block_boundary', changed: 1, cells: [] })
+  await putRouting(client, {
+    expected_version: 1,
+    request_id: 'req-keys',
+    cells: [{ in_channel: 'c0', out_channel: 'motu:0', gain_db: -3, connected: true }]
+  })
+  const body = calls[0].body as Record<string, unknown>
+  assert.deepEqual(Object.keys(body).sort(), ['cells', 'expected_version', 'request_id'])
+})
