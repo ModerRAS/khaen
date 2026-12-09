@@ -1,0 +1,54 @@
+/** i18n fragment: bassPage (en-US) — key parity with zh-CN. */
+
+const messages = {
+  bassPage: {
+    subtitle:
+      'Bass assignment: channel-pair crossovers, role-level designs and sub relations. Data comes from /api/bass; when the sample rate is unknown every latency shows "pending" instead of assuming 48 kHz. This page is read-only for now.',
+    version: 'config version {version}',
+    sampleRate: 'sample rate {hz} Hz',
+    sampleRateUnknown: 'sample rate not reported',
+    sampleRateHint: 'The runtime sample rate is unknown, so crossover latency cannot be converted to milliseconds — shown as "pending" rather than assuming 48 kHz.',
+    loading: 'Reading bass assignment…',
+    failed: 'Could not read: {reason}',
+    notWiredTitle: 'The backend did not report bass data',
+    notWiredHint: 'This daemon version has no crossovers/relations arrays in /api/bass.',
+    readOnly: 'Read-only: writing (changing crossover points, applying suggestions) is not wired yet',
+    pairs: {
+      title: 'Channel-pair crossovers',
+      empty: 'No channel-pair crossover yet',
+      emptyHint: 'Pairs are written by the bass assignment flow; until one exists this is empty.',
+      low: 'Low channel',
+      high: 'High channel',
+      fc: 'Crossover',
+      type: 'Type',
+      mode: 'Mode',
+      taps: 'taps',
+      latency: 'Group delay',
+      band: '{family}{order}'
+    },
+    roles: {
+      title: 'Role-level designs',
+      empty: 'No role-level design yet',
+      role: 'Role',
+      hpf: 'HPF',
+      lpf: 'LPF',
+      autoInvert: 'Auto-invert',
+      source: 'Source',
+      latency: 'Latency',
+      latencyPending: 'pending (sample rate unknown)'
+    },
+    relations: {
+      title: 'Sub relations',
+      empty: 'No sub relation yet',
+      emptyHint: 'A relation reads "L bass goes to SW-A"; an empty list is a legal state, not a failure.',
+      from: 'From role',
+      to: 'Sub',
+      enabled: 'Enabled'
+    },
+    mode: { iir: 'IIR', fir: 'FIR' },
+    off: 'off',
+    dash: '—'
+  }
+}
+
+export default messages

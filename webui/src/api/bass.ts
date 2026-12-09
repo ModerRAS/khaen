@@ -1,26 +1,62 @@
 /**
- * GET /api/bass（khaen-bass/v1）。真机空模型原文已进测试。
+ * GET /api/bass（khaen-bass/v1）——低音分配页的唯一数据源。
  *
- * 空模型：`{calibration_suggestion:null, config_version:0, crossovers:[], ok:true, reasons:{sample_rate}, relations:[], sample_rate:null, schema, version:0}`
- *
- * 纪律：
- * - `sample_rate: null` = 运行期采样率未知 ⇒ **taps→ms 与分频延迟一律不显示数字**，写「未上报」；
- * - `crossovers` / `relations` 元素结构未定稿：本模块只解析顶层，元素透传；
- * - `calibration_suggestion` 恒为 null（当前不实现入口），非 null 时页面也不解析，避免编字段。
+ * 真实响应（daemon 真进程 + seed 模型）已逐字进测试，形状要点：
+ * - `crossovers[]` 是**通道对**：`{id:"motu:0|motu:1", fc_hz, low{channel,family,mode,order,taps}, high{...}}`；
+ * - `role_crossovers[]` 是**角色级设计**：含 `auto_invert` / `latency_ms` / `mode` / `taps`；
+ * - `relations[]` 是**低音关系**：`{from_role:"L", to_sub:"SW-A", enabled}`；
+ * - `sample_rate: null` = 运行期未知 ⇒ 分频延迟只能显示「待定」，**不假设 48000**；
+ * - `calibration_suggestion` 目前恒为 null（未实现入口）。
  */
 import { ApiClient, ApiError } from './client.ts'
 
 export const BASS_PATH = '/api/bass'
 
+export interface BassBand {
+  channel: string | null
+  family: string | null
+  mode: string | null
+  order: number | null
+  taps: number | null
+}
+
+export interface BassCrossover {
+  id: string
+  fc_hz: number | null
+  low: BassBand | null
+  high: BassBand | null
+}
+
+export interface BassRoleCrossover {
+  role: string | null
+  channel_id: string | null
+  mode: string | null
+  taps: number | null
+  hpf_hz: number | null
+  hpf_type: string | null
+  lpf_hz: number | null
+  lpf_type: string | null
+  dc_blocker_hz: number | null
+  latency_ms: number | null
+  auto_invert: boolean | null
+  source: string | null
+}
+
+export interface BassRelation {
+  from_role: string | null
+  to_sub: string | null
+  enabled: boolean | null
+}
+
 export interface BassSnapshot {
-  crossovers: unknown[]
-  relations: unknown[]
+  crossovers: BassCrossover[]
+  roleCrossovers: BassRoleCrossover[]
+  relations: BassRelation[]
   calibrationSuggestion: unknown | null
   sampleRate: number | null
   version: number | null
   configVersion: number | null
   reasons: Record<string, string>
-  /** crossovers/relations 数组缺失（旧 daemon）时为 true。 */
   listsMissing: boolean
 }
 
@@ -34,6 +70,23 @@ function num(value: unknown): number | null {
 
 function str(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null
+}
+
+function bool(value: unknown): boolean | null {
+  return typeof value === 'boolean' ? value : null
+}
+
+function bandOf(value: unknown): BassBand | null {
+  if (!isRecord(value)) {
+    return null
+  }
+  return {
+    channel: str(value.channel),
+    family: str(value.family),
+    mode: str(value.mode),
+    order: num(value.order),
+    taps: num(value.taps)
+  }
 }
 
 function reasonsOf(value: unknown): Record<string, string> {
@@ -50,15 +103,62 @@ function reasonsOf(value: unknown): Record<string, string> {
   return out
 }
 
+function parseCrossover(value: unknown): BassCrossover | null {
+  if (!isRecord(value)) {
+    return null
+  }
+  return {
+    id: str(value.id) ?? '',
+    fc_hz: num(value.fc_hz),
+    low: bandOf(value.low),
+    high: bandOf(value.high)
+  }
+}
+
+function parseRoleCrossover(value: unknown): BassRoleCrossover | null {
+  if (!isRecord(value)) {
+    return null
+  }
+  return {
+    role: str(value.role),
+    channel_id: str(value.channel_id),
+    mode: str(value.mode),
+    taps: num(value.taps),
+    hpf_hz: num(value.hpf_hz),
+    hpf_type: str(value.hpf_type),
+    lpf_hz: num(value.lpf_hz),
+    lpf_type: str(value.lpf_type),
+    dc_blocker_hz: num(value.dc_blocker_hz),
+    latency_ms: num(value.latency_ms),
+    auto_invert: bool(value.auto_invert),
+    source: str(value.source)
+  }
+}
+
+function parseRelation(value: unknown): BassRelation | null {
+  if (!isRecord(value)) {
+    return null
+  }
+  return {
+    from_role: str(value.from_role),
+    to_sub: str(value.to_sub),
+    enabled: bool(value.enabled)
+  }
+}
+
 export function parseBass(raw: unknown): BassSnapshot {
   if (!isRecord(raw)) {
     throw new ApiError({ status: 0, code: 'invalid_response', message: '/api/bass response is not an object' })
   }
   const crossovers = Array.isArray(raw.crossovers) ? raw.crossovers : null
   const relations = Array.isArray(raw.relations) ? raw.relations : null
+  const roleCrossovers = Array.isArray(raw.role_crossovers) ? raw.role_crossovers : []
   return {
-    crossovers: crossovers ?? [],
-    relations: relations ?? [],
+    crossovers: (crossovers ?? []).map(parseCrossover).filter((item): item is BassCrossover => item !== null),
+    roleCrossovers: roleCrossovers
+      .map(parseRoleCrossover)
+      .filter((item): item is BassRoleCrossover => item !== null),
+    relations: (relations ?? []).map(parseRelation).filter((item): item is BassRelation => item !== null),
     calibrationSuggestion: raw.calibration_suggestion ?? null,
     sampleRate: num(raw.sample_rate),
     version: num(raw.version),

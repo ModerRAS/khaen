@@ -1,29 +1,231 @@
 <script setup lang="ts">
 /**
- * 低音分配页（P1 骨架）——页面已接入路由与侧栏，数据待后端接口就位。
- * 数据归属与联动见 HANDOFF/20261201-khaen-webui-redesign/FRONTEND-SPEC.md。
+ * 低音分配页（/bass）——通道对分频 + 角色级设计 + 低音关系，数据来自 /api/bass。
+ *
+ * 纪律：
+ * - 采样率未知（sample_rate: null）时，任何“样本→毫秒”的换算都不做，延迟显示「待定」；
+ * - taps→ms 优先查 /api/limits 的对照表（后端按当前 plan_rate 算），查不到也显示「待定」，
+ *   不用 (taps−1)/2/fs 自己算（两处舍入会不一致）；
+ * - 空数组是合法状态（还没有配置），不是故障；
+ * - 本页只读：写入（PUT /api/bass）尚未接入，明确标注，不放假按钮。
  */
+import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { Refresh } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import PanelCard from '@/components/PanelCard.vue'
+import { ApiError } from '@/api/client'
+import { fetchBass, type BassSnapshot } from '@/api/bass'
+import { crossoverLatencyMs } from '@/api/limits'
+import { ensureLimits, limitsState, limitsValue } from '@/stores/limits'
 
 const { t } = useI18n({ useScope: 'global' })
+
+const snapshot = ref<BassSnapshot | null>(null)
+const loading = ref(false)
+const error = ref<string | null>(null)
+
+const limits = computed(() => limitsValue())
+const limitsKnown = computed(() => limitsState.source === 'server')
+const sampleRateUnknown = computed(() => snapshot.value !== null && snapshot.value.sampleRate === null)
+
+function limitOrPending(hz: number | null, type: string | null): string {
+  if (hz === null && type === null) {
+    return t('bassPage.off')
+  }
+  return [type ?? '', hz === null ? '' : String(hz) + ' Hz'].join(' ').trim()
+}
+
+function modeText(mode: string | null): string {
+  if (mode === null) {
+    return t('bassPage.dash')
+  }
+  return mode === 'iir' ? t('bassPage.mode.iir') : mode === 'fir' ? t('bassPage.mode.fir') : mode
+}
+
+function bandText(band: { family: string | null; order: number | null } | null): string {
+  if (band === null || band.family === null) {
+    return t('bassPage.dash')
+  }
+  return t('bassPage.pairs.band', { family: band.family, order: band.order ?? '' })
+}
+
+/** 群延迟：fir 的 taps 查 limits 对照表；拿不到对照表 = 待定（绝不自己按 48 kHz 算）。 */
+function pairLatency(taps: number | null): string {
+  if (taps === null) {
+    return t('bassPage.dash')
+  }
+  const ms = limitsKnown.value ? crossoverLatencyMs(limits.value, taps) : null
+  return ms === null ? t('bassPage.roles.latencyPending') : ms.toFixed(1) + ' ms'
+}
+
+function roleLatency(value: number | null): string {
+  if (value === null) {
+    return t('bassPage.roles.latencyPending')
+  }
+  return value.toFixed(1) + ' ms'
+}
+
+async function load(): Promise<void> {
+  loading.value = true
+  error.value = null
+  try {
+    await ensureLimits()
+    snapshot.value = await fetchBass()
+  } catch (cause) {
+    snapshot.value = null
+    error.value = cause instanceof ApiError ? cause.code : String(cause)
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(load)
 </script>
 
 <template>
   <div class="page">
-    <PageHeader title-key="nav.bass" subtitle-key="pages.pendingDesc" />
-    <PanelCard :title-key="'nav.bass'" truth="notWired" :desc-key="'pages.pendingDesc'">
-      <p class="pending">{{ t('pages.pendingDesc') }}</p>
-    </PanelCard>
+    <PageHeader title-key="nav.bass" subtitle-key="bassPage.subtitle">
+      <template #actions>
+        <span v-if="snapshot && snapshot.configVersion !== null" class="meta">
+          {{ t('bassPage.version', { version: snapshot.configVersion }) }}
+        </span>
+        <span class="meta" :class="{ 'meta--warn': sampleRateUnknown }">
+          {{
+            snapshot && snapshot.sampleRate !== null
+              ? t('bassPage.sampleRate', { hz: snapshot.sampleRate })
+              : t('bassPage.sampleRateUnknown')
+          }}
+        </span>
+        <el-button size="small" :loading="loading" @click="load">
+          <el-icon v-if="!loading"><Refresh /></el-icon>
+          <span>{{ t('common.refresh') }}</span>
+        </el-button>
+      </template>
+    </PageHeader>
+
+    <p v-if="loading && snapshot === null" class="muted">{{ t('bassPage.loading') }}</p>
+    <p v-else-if="error !== null" class="error">{{ t('bassPage.failed', { reason: error }) }}</p>
+
+    <template v-else-if="snapshot !== null">
+      <p v-if="sampleRateUnknown" class="notice">{{ t('bassPage.sampleRateHint') }}</p>
+
+      <PanelCard :title-key="'bassPage.pairs.title'" truth="actual">
+        <div v-if="snapshot.crossovers.length === 0" class="empty">
+          <p class="empty__title">{{ t('bassPage.pairs.empty') }}</p>
+          <p class="empty__hint">{{ t('bassPage.pairs.emptyHint') }}</p>
+        </div>
+        <div v-else class="scroll">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th>{{ t('bassPage.pairs.fc') }}</th>
+                <th>{{ t('bassPage.pairs.low') }}</th>
+                <th>{{ t('bassPage.pairs.high') }}</th>
+                <th>{{ t('bassPage.pairs.mode') }}</th>
+                <th>{{ t('bassPage.pairs.taps') }}</th>
+                <th>{{ t('bassPage.pairs.latency') }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="pair in snapshot.crossovers" :key="pair.id">
+                <td>{{ pair.fc_hz === null ? '—' : pair.fc_hz + ' Hz' }}</td>
+                <td>
+                  {{ pair.low?.channel ?? '—' }}
+                  <span class="band">{{ bandText(pair.low) }}</span>
+                </td>
+                <td>
+                  {{ pair.high?.channel ?? '—' }}
+                  <span class="band">{{ bandText(pair.high) }}</span>
+                </td>
+                <td>{{ modeText(pair.high?.mode ?? null) }}</td>
+                <td>{{ pair.high?.taps ?? '—' }}</td>
+                <td class="muted">{{ pairLatency(pair.high?.taps ?? null) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </PanelCard>
+
+      <PanelCard :title-key="'bassPage.roles.title'" truth="actual">
+        <div v-if="snapshot.roleCrossovers.length === 0" class="empty">
+          <p class="empty__title">{{ t('bassPage.roles.empty') }}</p>
+        </div>
+        <div v-else class="scroll">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th>{{ t('bassPage.roles.role') }}</th>
+                <th>{{ t('bassPage.pairs.mode') }}</th>
+                <th>{{ t('bassPage.roles.hpf') }}</th>
+                <th>{{ t('bassPage.roles.lpf') }}</th>
+                <th>{{ t('bassPage.roles.autoInvert') }}</th>
+                <th>{{ t('bassPage.roles.latency') }}</th>
+                <th>{{ t('bassPage.roles.source') }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(role, index) in snapshot.roleCrossovers" :key="role.role ?? index">
+                <td>{{ role.role ?? '—' }}</td>
+                <td>{{ modeText(role.mode) }}</td>
+                <td>{{ limitOrPending(role.hpf_hz, role.hpf_type) }}</td>
+                <td>{{ limitOrPending(role.lpf_hz, role.lpf_type) }}</td>
+                <td>
+                  <span v-if="role.auto_invert === true" class="tag">{{ t('bassPage.roles.autoInvert') }}</span>
+                  <span v-else class="muted">—</span>
+                </td>
+                <td class="muted">{{ roleLatency(role.latency_ms) }}</td>
+                <td class="muted">{{ role.source ?? '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </PanelCard>
+
+      <PanelCard :title-key="'bassPage.relations.title'" truth="actual">
+        <div v-if="snapshot.relations.length === 0" class="empty">
+          <p class="empty__title">{{ t('bassPage.relations.empty') }}</p>
+          <p class="empty__hint">{{ t('bassPage.relations.emptyHint') }}</p>
+        </div>
+        <div v-else class="scroll">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th>{{ t('bassPage.relations.from') }}</th>
+                <th>{{ t('bassPage.relations.to') }}</th>
+                <th>{{ t('bassPage.relations.enabled') }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(relation, index) in snapshot.relations" :key="index">
+                <td>{{ relation.from_role ?? '—' }}</td>
+                <td>{{ relation.to_sub ?? '—' }}</td>
+                <td>{{ relation.enabled === null ? '—' : relation.enabled ? t('common.yes') : t('common.no') }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </PanelCard>
+
+      <p class="muted">{{ t('bassPage.readOnly') }}</p>
+    </template>
   </div>
 </template>
 
 <style scoped>
-.pending {
-  margin: 0;
-  color: var(--khaen-text-muted, #8a96a3);
-  font-size: 13px;
-  line-height: 1.7;
-}
+.page { display: flex; flex-direction: column; gap: 12px; }
+.meta { font-size: 12px; color: var(--khaen-text-muted, #8a96a3); }
+.meta--warn { color: #d8a03a; }
+.muted { color: var(--khaen-text-muted, #8a96a3); font-size: 12px; }
+.notice { margin: 0; padding: 8px 12px; border: 1px solid rgba(216, 160, 58, 0.4); border-radius: 8px; font-size: 12px; color: #d8a03a; }
+.error { margin: 0; font-size: 12px; color: #e06c75; }
+.empty { padding: 14px; border: 1px dashed var(--khaen-border, #2a3542); border-radius: 8px; }
+.empty__title { margin: 0 0 4px; font-size: 13px; font-weight: 600; }
+.empty__hint { margin: 0; font-size: 12px; color: var(--khaen-text-muted, #8a96a3); }
+.scroll { overflow-x: auto; }
+.tbl { border-collapse: collapse; font-size: 12px; width: 100%; }
+.tbl th, .tbl td { border: 1px solid var(--khaen-border, #2a3542); padding: 6px 8px; text-align: center; white-space: nowrap; }
+.tbl thead th { background: rgba(255, 255, 255, 0.03); font-weight: 600; }
+.band { display: inline-block; margin-left: 6px; color: var(--khaen-text-muted, #8a96a3); }
+.tag { display: inline-block; padding: 0 6px; border-radius: 999px; font-size: 10px; border: 1px solid rgba(216, 160, 58, 0.5); color: #d8a03a; }
 </style>

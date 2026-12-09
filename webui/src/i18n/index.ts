@@ -37,6 +37,8 @@ import zhRoutingMatrix from './messages/routingMatrix.zh-CN'
 import enRoutingMatrix from './messages/routingMatrix.en-US'
 import zhAttrsPage from './messages/attrsPage.zh-CN'
 import enAttrsPage from './messages/attrsPage.en-US'
+import zhBassPage from './messages/bassPage.zh-CN'
+import enBassPage from './messages/bassPage.en-US'
 
 export const LOCALES = ['zh-CN', 'en-US'] as const
 export type Locale = (typeof LOCALES)[number]
@@ -87,8 +89,8 @@ export const i18n = createI18n({
   locale: detectLocale(),
   fallbackLocale: FALLBACK_LOCALE,
   messages: {
-    'zh-CN': { ...zhCN, ...zhDraftReview, ...zhMeta, ...zhMotu, ...zhMode, ...zhLayout, ...zhRoutingEdit, ...zhCalibrationEdit, ...zhChannelsEdit, ...zhAes67, ...zhRoutingMatrix, ...zhAttrsPage, ...zhSpeakerRole, ...zhSpeakerLayout, ...zhSpeakerTest },
-    'en-US': { ...enUS, ...enDraftReview, ...enMeta, ...enMotu, ...enMode, ...enLayout, ...enRoutingEdit, ...enCalibrationEdit, ...enChannelsEdit, ...enAes67, ...enRoutingMatrix, ...enAttrsPage, ...enSpeakerRole, ...enSpeakerLayout, ...enSpeakerTest }
+    'zh-CN': { ...zhCN, ...zhDraftReview, ...zhMeta, ...zhMotu, ...zhMode, ...zhLayout, ...zhRoutingEdit, ...zhCalibrationEdit, ...zhChannelsEdit, ...zhAes67, ...zhRoutingMatrix, ...zhAttrsPage, ...zhBassPage, ...zhSpeakerRole, ...zhSpeakerLayout, ...zhSpeakerTest },
+    'en-US': { ...enUS, ...enDraftReview, ...enMeta, ...enMotu, ...enMode, ...enLayout, ...enRoutingEdit, ...enCalibrationEdit, ...enChannelsEdit, ...enAes67, ...enRoutingMatrix, ...enAttrsPage, ...enBassPage, ...enSpeakerRole, ...enSpeakerLayout, ...enSpeakerTest }
   },
   missingWarn: true,
   fallbackWarn: true,
