@@ -1437,6 +1437,11 @@ mod tests {
         };
         let compiled = compile(&model, &config).expect("an empty routing table must still compile");
         assert_eq!(compiled.folds, 0);
+        // 调试/对拍用：设了 KHAEN_EMPTY_PLAN_DUMP 就把这份空方案写出去，
+        // 便于跑 khaen-host 的 plan-check 示例与 DSP 的基准数据逐字段比对。
+        if let Ok(path) = std::env::var("KHAEN_EMPTY_PLAN_DUMP") {
+            std::fs::write(&path, &compiled.bytes).expect("dump the empty plan");
+        }
         let plan = khaen_core::plan::Plan::decode(&compiled.bytes).expect("decode");
         // canonical 往返必须逐字节一致（设备侧用同一份编码器；不一致说明模型里有非规范形态）。
         assert_eq!(
