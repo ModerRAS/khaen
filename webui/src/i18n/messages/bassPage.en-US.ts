@@ -43,7 +43,13 @@ const messages = {
       emptyHint: 'A relation reads "L bass goes to SW-A"; an empty list is a legal state, not a failure.',
       from: 'From role',
       to: 'Sub',
-      enabled: 'Enabled'
+      enabled: 'Enabled',
+      disabled: 'kept but inactive',
+      disabledHint: 'This relation still exists but does not take effect right now (same nature as connected:false in routing).',
+    },
+    suggestion: {
+      title: 'Calibration suggestion',
+      unavailable: 'Not implemented: the backend always returns null here and has no computation, so this page offers no entry point.'
     },
     mode: { iir: 'IIR', fir: 'FIR' },
     off: 'off',

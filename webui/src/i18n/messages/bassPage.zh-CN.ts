@@ -43,7 +43,13 @@ const messages = {
       emptyHint: '关系形如「L 的低音送到 SW-A」；没有配置时为空，不是故障。',
       from: '来源角色',
       to: '低音单元',
-      enabled: '启用'
+      enabled: '启用',
+      disabled: '保留但不生效',
+      disabledHint: '这条关系还在，但当前不生效（与路由里 connected:false 同性质）。',
+    },
+    suggestion: {
+      title: '校准建议',
+      unavailable: '本期未实现：后端该字段恒为 null，没有计算逻辑，页面不做入口。'
     },
     mode: { iir: 'IIR', fir: 'FIR' },
     off: '关闭',

@@ -200,11 +200,19 @@ onMounted(load)
               <tr v-for="(relation, index) in snapshot.relations" :key="index">
                 <td>{{ relation.from_role ?? '—' }}</td>
                 <td>{{ relation.to_sub ?? '—' }}</td>
-                <td>{{ relation.enabled === null ? '—' : relation.enabled ? t('common.yes') : t('common.no') }}</td>
+                <td :title="relation.enabled === false ? t('bassPage.relations.disabledHint') : ''">
+                  <span v-if="relation.enabled === null">—</span>
+                  <span v-else-if="relation.enabled">{{ t('common.yes') }}</span>
+                  <span v-else class="tag tag--off">{{ t('bassPage.relations.disabled') }}</span>
+                </td>
               </tr>
             </tbody>
           </table>
         </div>
+      </PanelCard>
+
+      <PanelCard :title-key="'bassPage.suggestion.title'" truth="notWired">
+        <p class="muted">{{ t('bassPage.suggestion.unavailable') }}</p>
       </PanelCard>
 
       <p class="muted">{{ t('bassPage.readOnly') }}</p>
@@ -227,5 +235,6 @@ onMounted(load)
 .tbl th, .tbl td { border: 1px solid var(--khaen-border, #2a3542); padding: 6px 8px; text-align: center; white-space: nowrap; }
 .tbl thead th { background: rgba(255, 255, 255, 0.03); font-weight: 600; }
 .band { display: inline-block; margin-left: 6px; color: var(--khaen-text-muted, #8a96a3); }
+.tag--off { border-color: rgba(138, 150, 163, 0.5); color: var(--khaen-text-muted, #8a96a3); }
 .tag { display: inline-block; padding: 0 6px; border-radius: 999px; font-size: 10px; border: 1px solid rgba(216, 160, 58, 0.5); color: #d8a03a; }
 </style>
