@@ -8,7 +8,8 @@
 //! 3. crossover 的 taps==1 && coeffs[0]==1.0 折叠为直通，不产生延迟。
 
 use khaen_core::plan::{
-    ContentSection, CrossoverFilter, CrossoverSection, MatrixSection, Plan, RoutingSection,
+    ContentSection, CrossoverFilter, CrossoverSection, MatrixSection, Plan, ProtectionEntry,
+    ProtectionSection, RoutingSection,
 };
 
 const FS: u32 = 48_000;
@@ -98,4 +99,25 @@ fn identity_crossover_filter_costs_no_latency() {
     assert!(admission.accepted, "{}", admission.summary());
     // taps==1 且 coeffs[0]==1.0 → (1-1)/2 = 0，无延迟。
     assert_eq!(admission.budget.latency_samples, 0);
+}
+
+#[test]
+fn polarity_zero_is_rejected_not_normalized() {
+    // 极性只允许 +1/-1；0 必须被拒，不允许"静默纠正成 +1"。
+    let mut plan = base_plan();
+    plan.protection = Some(ProtectionSection {
+        lanes: LANES,
+        entries: vec![ProtectionEntry {
+            lane: 0,
+            delay: 0,
+            polarity: 0,
+            gain_db: 0.0,
+            peq: Vec::new(),
+        }],
+    });
+    let codes = rejection_codes(&plan);
+    assert!(
+        codes.iter().any(|c| c == "protection_polarity"),
+        "polarity=0 必须被 protection_polarity 拒绝；实际 rejections = {codes:?}"
+    );
 }
