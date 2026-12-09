@@ -2588,15 +2588,16 @@ mod tests {
         assert_eq!(channels[0]["attr"]["mode"], json!("fir"));
         assert_eq!(channels[0]["attr"]["latency_ms"], json!(10.6));
         assert_eq!(channels[0]["attr"]["taps"], json!(1024));
-        // IIR：latency_ms 必须是 null（v11：IIR 没有群延迟预算，null != 0）。
+        // IIR：latency_ms 是 0.0（SPEC v26），不是 null。
         assert_eq!(channels[1]["attr"]["mode"], json!("iir"));
-        assert_eq!(channels[1]["attr"]["latency_ms"], Value::Null);
+        assert_eq!(channels[1]["attr"]["latency_ms"], json!(0.0));
         // 极性统一 ±1（不是 0/1）。
         assert_eq!(channels[1]["attr"]["polarity"], json!(1));
         assert_eq!(channels[1]["attr"]["polarity_effective"], json!(1));
         assert_eq!(channels[1]["attr"]["polarity_auto_inverted"], json!(false));
         // 没有设计参数的通道：null + reasons["attr.motu:2.hpf_hz"]。
         assert_eq!(channels[2]["attr"]["hpf_hz"], Value::Null);
+        // 没有 design 的通道：latency_ms 是 null（未知），不是 0（0 表示“已知没有延迟”）。
         assert_eq!(channels[2]["attr"]["latency_ms"], Value::Null);
         assert!(body["reasons"]["attr.motu:2.hpf_hz"].is_string());
     }

@@ -108,6 +108,8 @@ pub struct Latency {
     pub user_delay_ms: f64,
     /// 对齐补偿（样本）= D_max（`delay_parts.align_samples`）。
     pub align_samples: u64,
+    /// 最大用户 delay 换算成样本（`parts.user_samples`）。
+    pub user_samples: u64,
 }
 
 impl Latency {
@@ -131,6 +133,9 @@ impl Latency {
                 "crossover_samples": self.crossover_samples,
                 "matrix_samples": self.matrix_samples,
                 "protection_samples": self.protection_samples,
+                // SPEC v28：三段之外，对齐补偿与用户手工延迟也单独给（前端要拆开显示）。
+                "align_samples": self.align_samples,
+                "user_samples": self.user_samples,
             },
             "delay_parts": {
                 "user_ms": round1(self.user_delay_ms),
@@ -1218,6 +1223,7 @@ fn latency_of(
         sample_rate: config.sample_rate,
         user_delay_ms,
         align_samples: crossover_samples,
+        user_samples: user_samples_max,
     }
 }
 
@@ -1305,6 +1311,7 @@ pub fn latency_of_model(model: &Model, lanes: u16, sample_rate: u32) -> Latency 
         sample_rate,
         user_delay_ms,
         align_samples: d_max,
+        user_samples: user_samples_max,
     }
 }
 
@@ -1438,6 +1445,31 @@ mod tests {
         let latency = latency_of_model(&model, 2, 48_000);
         assert_eq!(latency.total_samples, 255);
         assert_eq!(latency.admission_samples, 510);
+    }
+
+    /// SPEC v28：crossover_samples == 0 当且仅当没有任何 FIR 分频 lane；
+    /// 只要有一条 FIR，就必须等于它的 (taps-1)/2。
+    #[test]
+    fn crossover_samples_tracks_the_fir_lane_exactly() {
+        // 没有 design（或全是 IIR）：0。
+        let mut model = Model::empty(2);
+        assert_eq!(latency_of_model(&model, 2, 48_000).crossover_samples, 0);
+        model.channels[0].design =
+            Some(design(CrossoverMode::Iir, FilterType::Lr4, FilterType::Lr4));
+        assert_eq!(latency_of_model(&model, 2, 48_000).crossover_samples, 0);
+        // 一条 1024 taps 的 FIR：(1024-1)/2 = 511。
+        let mut fir = design(CrossoverMode::Fir, FilterType::Lr4, FilterType::Lr4);
+        fir.taps = Some(1024);
+        model.channels[1].design = Some(fir.clone());
+        assert_eq!(latency_of_model(&model, 2, 48_000).crossover_samples, 511);
+        // 有两条 FIR 时取最大：2048 taps -> 1023。
+        fir.taps = Some(2048);
+        model.channels[0].design = Some(fir);
+        assert_eq!(latency_of_model(&model, 2, 48_000).crossover_samples, 1023);
+        // parts 里同时给出 align_samples 与 user_samples。
+        let json = latency_of_model(&model, 2, 48_000).to_json();
+        assert_eq!(json["parts"]["align_samples"], json!(1023));
+        assert_eq!(json["parts"]["user_samples"], json!(0));
     }
 
     /// 用户 delay 非 0 时，物理延迟必须跟着加，且两个口径各算一次。

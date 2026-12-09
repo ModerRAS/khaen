@@ -89,7 +89,10 @@ pub const NO_PLAN_RATE: &str = "the rt-host channels status does not report curr
 
 /// 组装 /api/routing 路由（挂到全局 auth 中间件之下）。
 pub fn routes() -> Router<Arc<DaemonState>> {
-    Router::new().route("/api/routing", get(get_routing).put(put_routing))
+    Router::new()
+        .route("/api/routing", get(get_routing).put(put_routing))
+        // 预设：只是往 cells 写条目的语法糖，落地走与 PUT 相同的管线。
+        .route("/api/routing:preset", axum::routing::post(preset_routing))
 }
 
 /// PUT /api/routing：整表替换（乐观锁 + request_id 幂等 + 块边界落地）。
@@ -291,7 +294,15 @@ fn compose(state: &DaemonState) -> Value {
             None
         }
     };
-    let view = routing_view(model, graph_id.as_deref(), latency);
+    // SPEC v26：graph_id 与 latency 必须来自**同一份** status 快照；有 graph_id 却没有延迟的
+    // 响应会误导前端。latency 缺失时 graph_id 一并置 null（状态 unknown），不单独报一个图。
+    let (reported_graph_id, graph_id_status) = match (&graph_id, &latency) {
+        (Some(id), Some(_)) => (Some(id.clone()), "active"),
+        (Some(_), None) => (None, "unknown"),
+        (None, Some(_)) => (None, "pending"),
+        (None, None) => (None, "unknown"),
+    };
+    let view = routing_view(model, reported_graph_id.as_deref(), latency);
 
     let mut body = json!({
         "ok": true,
@@ -303,7 +314,264 @@ fn compose(state: &DaemonState) -> Value {
         "source": source,
     });
     merge_object(&mut body, view);
+    if let Some(object) = body.as_object_mut() {
+        object.insert(
+            "graph_id_status".to_string(),
+            Value::String(graph_id_status.to_string()),
+        );
+    }
     body
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/routing:preset：预设只往 cells 写条目
+// ---------------------------------------------------------------------------
+
+/// 预设名：中置下混。
+pub const PRESET_CENTER_DOWNMIX: &str = "center_downmix";
+/// 预设名：低音也送进炮。
+pub const PRESET_LFE_ASSIGN: &str = "lfe_assign";
+/// 预设名：把现有内容展开到所有**有角色**的输出。
+pub const PRESET_FANOUT: &str = "fanout";
+/// 全部合法预设（顺序固定）。
+pub const PRESETS: [&str; 3] = [PRESET_CENTER_DOWNMIX, PRESET_LFE_ASSIGN, PRESET_FANOUT];
+
+/// POST /api/routing:preset：把一个预设**写进 cells**，然后走与 PUT 完全相同的落地管线。
+///
+/// 语义（SPEC v14 / Lead 裁决）：预设只是“往 cells 里加条目”的语法糖，效果**只体现在 cells 里**；
+/// 响应里不会出现 downmix_applied 之类的字段，也不会调用 audio_profile 的旧推导。
+pub(crate) async fn preset_routing(
+    State(state): State<Arc<DaemonState>>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let worker = Arc::clone(&state);
+    match tokio::task::spawn_blocking(move || preset_routing_sync(&worker, payload)).await {
+        Ok(Ok(body)) => (StatusCode::OK, Json(body)).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(join_error) => {
+            ModelError::internal(format!("routing preset task failed: {join_error}"))
+                .into_response()
+        }
+    }
+}
+
+fn preset_routing_sync(state: &DaemonState, payload: Value) -> Result<Value, ModelError> {
+    use crate::model::{MAX_CELL_GAIN_DB, MIN_CELL_GAIN_DB};
+
+    let object = payload.as_object().ok_or_else(|| {
+        ModelError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "the request body must be a JSON object",
+        )
+    })?;
+    let request_id = optional_request_id(object)?;
+    if let Some(id) = &request_id {
+        if let Some(replay) = state.model().replay(id) {
+            return Ok(replay);
+        }
+    }
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            ModelError::new(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "missing field: name",
+            )
+            .with_field("name")
+        })?
+        .trim()
+        .to_string();
+    if !PRESETS.contains(&name.as_str()) {
+        return Err(ModelError::invalid_range(
+            "name",
+            format!("unknown preset {name:?}; allowed: {PRESETS:?}"),
+        ));
+    }
+    let snapshot = state.model().snapshot();
+    if let Some(expected) = object.get("expected_version") {
+        let expected = expected.as_u64().ok_or_else(|| {
+            ModelError::invalid_range(
+                "expected_version",
+                "expected_version must be an integer config_version",
+            )
+        })?;
+        if expected != snapshot.version() {
+            return Err(ModelError::version_conflict(expected, snapshot.version()));
+        }
+    }
+    let mut candidate = snapshot.model.clone();
+    crate::model::ensure_structure(state, &mut candidate);
+
+    let role_of = |id: &str| {
+        candidate
+            .channel(id)
+            .and_then(|channel| channel.role.clone())
+    };
+    let mut cells = candidate.cells.clone();
+    let mut added = 0usize;
+    match name.as_str() {
+        PRESET_CENTER_DOWNMIX => {
+            // 中置内容也送到 L/R，各低 3 dB（-3 dB ≈ 等功率下混；下限 -60 表示“连接但静音”）。
+            let centers: Vec<String> = candidate
+                .channels
+                .iter()
+                .filter(|channel| channel.role.as_deref() == Some("C"))
+                .map(|channel| channel.id.clone())
+                .collect();
+            let targets: Vec<String> = candidate
+                .channels
+                .iter()
+                .filter(|channel| matches!(channel.role.as_deref(), Some("L") | Some("R")))
+                .map(|channel| channel.id.clone())
+                .collect();
+            if centers.is_empty() || targets.is_empty() {
+                return Err(ModelError::invalid_range(
+                    "name",
+                    "center_downmix needs a \"C\" channel and at least one \"L\"/\"R\" channel; assign those roles first",
+                ));
+            }
+            for cell in candidate.cells.iter().filter(|cell| cell.connected) {
+                if !centers.contains(&cell.out_channel) {
+                    continue;
+                }
+                let gain = (cell.gain_db - 3.0).clamp(MIN_CELL_GAIN_DB, MAX_CELL_GAIN_DB);
+                for target in &targets {
+                    if add_cell(
+                        &mut cells,
+                        &cell.in_channel,
+                        target,
+                        gain,
+                        snapshot.version(),
+                    ) {
+                        added += 1;
+                    }
+                }
+            }
+        }
+        PRESET_LFE_ASSIGN => {
+            // L/R 的内容也送进炮，**沿用原增益**（不衰减：+6 dB 来自同相求和，正确手段是给
+            // L/R 加 HPF，压低炮反而让 LFE 内容少 6 dB）。
+            let subs: Vec<String> = candidate
+                .channels
+                .iter()
+                .filter(|channel| {
+                    channel
+                        .role
+                        .as_deref()
+                        .is_some_and(|role| crate::model::compile::is_sub_role(Some(role)))
+                })
+                .map(|channel| channel.id.clone())
+                .collect();
+            if subs.is_empty() {
+                return Err(ModelError::invalid_range(
+                    "name",
+                    "lfe_assign needs a subwoofer channel (role LFE or SW*); assign that role first",
+                ));
+            }
+            for cell in candidate.cells.iter().filter(|cell| cell.connected) {
+                if !matches!(role_of(&cell.out_channel).as_deref(), Some("L") | Some("R")) {
+                    continue;
+                }
+                for sub in &subs {
+                    if add_cell(
+                        &mut cells,
+                        &cell.in_channel,
+                        sub,
+                        cell.gain_db,
+                        snapshot.version(),
+                    ) {
+                        added += 1;
+                    }
+                }
+            }
+        }
+        _ => {
+            // fanout：只展开到**有角色**的输出（不展开到全部 22 路）。
+            let targets: Vec<String> = candidate
+                .channels
+                .iter()
+                .filter(|channel| channel.role.is_some())
+                .map(|channel| channel.id.clone())
+                .collect();
+            if targets.is_empty() {
+                return Err(ModelError::invalid_range(
+                    "name",
+                    "fanout needs at least one output channel with a role; assign roles first",
+                ));
+            }
+            for cell in candidate.cells.iter().filter(|cell| cell.connected) {
+                for target in &targets {
+                    if add_cell(
+                        &mut cells,
+                        &cell.in_channel,
+                        target,
+                        cell.gain_db,
+                        snapshot.version(),
+                    ) {
+                        added += 1;
+                    }
+                }
+            }
+            // 超过矩阵上限就整条拒绝（不许部分展开）。
+            let limit = khaen_host::admission::AdmissionLimits::default().max_matrix_cells;
+            if cells.len() as u64 > limit {
+                return Err(ModelError::invalid_range(
+                    "cells",
+                    format!(
+                        "fanout would need {} crosspoints, above the {limit}-crosspoint matrix limit; nothing was written (presets never apply partially)",
+                        cells.len()
+                    ),
+                ));
+            }
+        }
+    }
+    candidate.cells = cells;
+    candidate.normalize();
+    let applied = crate::model::apply_model(state, candidate)?;
+    let body = json!({
+        "ok": true,
+        "schema": SCHEMA,
+        "version": applied.model.version,
+        "config_version": applied.model.version,
+        "graph_id": applied.graph_id,
+        "apply_at": applied.apply_at,
+        "changed": added,
+        "cells": crate::model::cells_json(&applied.model),
+        "latency": applied.latency,
+        "pending_draft": Value::Null,
+    });
+    if let Some(id) = request_id {
+        state.model().remember(&id, body.clone());
+    }
+    Ok(body)
+}
+
+/// 追加一条已连接的格子（已存在同 (in,out) 就跳过，绝不覆盖用户手调值）。
+fn add_cell(
+    cells: &mut Vec<crate::model::Cell>,
+    in_channel: &str,
+    out_channel: &str,
+    gain_db: f64,
+    version: u64,
+) -> bool {
+    if cells
+        .iter()
+        .any(|cell| cell.in_channel == in_channel && cell.out_channel == out_channel)
+    {
+        return false;
+    }
+    cells.push(crate::model::Cell {
+        in_channel: in_channel.to_string(),
+        out_channel: out_channel.to_string(),
+        gain_db,
+        connected: true,
+        last_connected_gain_db: Some(gain_db),
+        connected_at_version: Some(version),
+    });
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -411,8 +679,11 @@ fn parse_cells(
         let object = entry.as_object().ok_or_else(|| {
             ModelError::invalid_range(field.to_string(), "each cell must be an object")
         })?;
+        // 请求侧同时接受 in/out 别名（前端 SPEC 用过这两个名字）；响应里只出现
+        // in_channel/out_channel，不吐两份。
         let in_channel = object
             .get("in_channel")
+            .or_else(|| object.get("in"))
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| {
@@ -429,6 +700,7 @@ fn parse_cells(
         }
         let out_channel = object
             .get("out_channel")
+            .or_else(|| object.get("out"))
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| {

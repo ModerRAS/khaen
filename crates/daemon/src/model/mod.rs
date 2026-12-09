@@ -1333,7 +1333,8 @@ pub fn content_from_streams(streams: &[StreamInfo], input_channels: u16) -> Vec<
 /// 一个通道的 attr（§3.4）+ 缺失原因（§3.5.1）。
 ///
 /// `sample_rate` 是当前 plan 的采样率（拿不到传 `None`）：FIR 的 `latency_ms` 要用它换算。
-/// **IIR 的 `latency_ms` 恒为 `null`**（SPEC v11：IIR 没有群延迟预算，null ≠ 0）。
+/// **IIR 的 `latency_ms` 恒为 `0.0`**（SPEC v26：biquad 级联没有线性相位延迟）；
+/// FIR 是 `(taps-1)/2 / fs * 1000`，拿不到采样率时才 null + 原因。
 pub fn attr_json(channel: &Channel, sample_rate: Option<u32>) -> (Value, Map<String, Value>) {
     let mut missing = Map::new();
     let design = channel.design.as_ref();
@@ -1366,7 +1367,8 @@ pub fn attr_json(channel: &Channel, sample_rate: Option<u32>) -> (Value, Map<Str
     // FIR 的群延迟（D=(taps-1)/2 样本）；IIR 恒 null（v11）。
     let latency_ms = match design {
         Some(design) => match design.mode {
-            CrossoverMode::Iir => Value::Null,
+            // SPEC v26：IIR 的群延迟是 0.0（biquad 级联没有 FIR 的线性相位延迟），不是 null。
+            CrossoverMode::Iir => json!(0.0),
             CrossoverMode::Fir => match sample_rate {
                 Some(rate) => {
                     let samples =
@@ -1498,19 +1500,15 @@ pub fn routing_view(model: &Model, graph_id: Option<&str>, latency: Option<Value
 
 /// GET /api/bass 的契约字段。
 pub fn bass_view(model: &Model, sample_rate: u32) -> Value {
-    let mut crossovers: Vec<Value> = Vec::new();
-    for channel in &model.channels {
-        let Some(design) = &channel.design else {
-            continue;
-        };
-        if !design.is_active() {
-            continue;
-        }
-        crossovers.push(crossover_json(model, Some(channel), design, sample_rate));
-    }
-    for role_crossover in &model.bass.crossovers {
-        crossovers.push(role_crossover_json(role_crossover, sample_rate));
-    }
+    // 契约 v29：crossovers 是**通道对**（低通侧 + 高通侧），fc 相同且两侧都配了分频才成对。
+    let crossovers = crossover_pairs(model);
+    // 按角色的分频（没有对应通道时的暂存）放在单独字段，不混进通道对数组。
+    let role_crossovers: Vec<Value> = model
+        .bass
+        .crossovers
+        .iter()
+        .map(|role_crossover| role_crossover_json(role_crossover, sample_rate))
+        .collect();
     let relations: Vec<Value> = model
         .bass
         .relations
@@ -1526,52 +1524,63 @@ pub fn bass_view(model: &Model, sample_rate: u32) -> Value {
     json!({
         "relations": relations,
         "crossovers": crossovers,
+        "role_crossovers": role_crossovers,
         "calibration_suggestion": Value::Null,
         "version": model.version,
         "config_version": model.version,
     })
 }
 
-fn crossover_json(
-    model: &Model,
-    channel: Option<&Channel>,
-    design: &Design,
-    sample_rate: u32,
-) -> Value {
-    let taps = match design.mode {
-        CrossoverMode::Fir => Some(design.taps.unwrap_or(compile::DEFAULT_CROSSOVER_TAPS)),
-        CrossoverMode::Iir => None,
-    };
-    let latency_ms = taps.map(|taps| {
-        let samples = compile::group_delay(taps as usize);
-        if sample_rate == 0 {
-            0.0
-        } else {
-            compile::round1(samples as f64 * 1000.0 / f64::from(sample_rate))
+/// 通道对：低通侧 lpf_hz == 高通侧 hpf_hz（两者都 > 0）才配对。
+///
+/// 形状（SPEC v29 定死）：
+/// `{"id":"motu:2|motu:3","fc_hz":80.0,"low":{...},"high":{...}}`，分支里
+/// `family ∈ LR|BW`、`order`、`mode ∈ iir|fir`、`taps`（fir 为整数、iir 必须 null）。
+fn crossover_pairs(model: &Model) -> Value {
+    let mut pairs: Vec<Value> = Vec::new();
+    for low in &model.channels {
+        let Some(low_design) = &low.design else {
+            continue;
+        };
+        if !low_design.is_active() || low_design.lpf_hz <= 0.0 {
+            continue;
         }
-    });
+        let fc_hz = low_design.lpf_hz;
+        for high in &model.channels {
+            if high.index <= low.index {
+                continue;
+            }
+            let Some(high_design) = &high.design else {
+                continue;
+            };
+            if !high_design.is_active() || (high_design.hpf_hz - fc_hz).abs() > 1e-6 {
+                continue;
+            }
+            pairs.push(json!({
+                // 前端拿 id 当 key：low|high 的稳定拼法。
+                "id": format!("{}|{}", low.id, high.id),
+                "fc_hz": compile::round1(fc_hz),
+                "low": crossover_branch(low, low_design, low_design.lpf_type),
+                "high": crossover_branch(high, high_design, high_design.hpf_type),
+            }));
+        }
+    }
+    Value::Array(pairs)
+}
+
+/// 分频对的一侧。
+fn crossover_branch(channel: &Channel, design: &Design, filter_type: FilterType) -> Value {
     json!({
-        "channel_id": channel.map(|channel| channel.id.clone()),
-        "role": channel.and_then(|channel| channel.role.clone()),
-        "hpf_hz": design.hpf_hz,
-        "hpf_type": design.hpf_type.as_str(),
-        "lpf_hz": design.lpf_hz,
-        "lpf_type": design.lpf_type.as_str(),
+        "channel": channel.id,
+        "family": if filter_type.is_lr() { "LR" } else { "BW" },
+        "order": filter_type.order(),
         "mode": design.mode.as_str(),
-        "taps": taps,
-        "latency_ms": latency_ms,
-        "source": design.source.as_str(),
-        "dc_blocker_hz": design.dc_blocker_hz,
-        "auto_invert": !design.auto_invert_disabled,
+        // fir 给整数 taps（缺省是工程默认值），iir 必须 null（不是 0）。
+        "taps": match design.mode {
+            CrossoverMode::Fir => json!(design.taps.unwrap_or(compile::DEFAULT_CROSSOVER_TAPS)),
+            CrossoverMode::Iir => Value::Null,
+        },
     })
-    .clone()
-    .clone()
-    .as_object()
-    .map(|object| {
-        let _ = model;
-        Value::Object(object.clone())
-    })
-    .unwrap_or(Value::Null)
 }
 
 fn role_crossover_json(role_crossover: &RoleCrossover, sample_rate: u32) -> Value {
