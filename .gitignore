@@ -10,3 +10,14 @@ dist/
 evidence/
 artifacts/
 HANDOFF/
+
+# docs/algorithms/AGENTS.md 要求把「证据摘要（CSV 摘要 + sha256，不放原始 WAV）」放在
+# docs/algorithms/evidence/；但上面第 10 行的 evidence/ 是全局忽略（针对原始证据目录）。
+# 只放行该目录下的 Markdown 摘要，原始数据仍被忽略。2026-12-09 加。
+!docs/algorithms/evidence/
+!docs/algorithms/evidence/*.md
+docs/algorithms/evidence/*.csv
+docs/algorithms/evidence/*.raw
+docs/algorithms/evidence/*.wav
+docs/algorithms/evidence/*.npy
+docs/algorithms/evidence/*.npz
