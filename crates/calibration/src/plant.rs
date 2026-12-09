@@ -41,6 +41,28 @@ pub const PLANT_FMAX_HZ: f64 = 1000.0;
 /// 自检：0–50 Hz 能量占比超过这个百分比就判该喇叭异常（与 build_plant3.py 同阈值）。
 pub const PLANT_SELF_CHECK_MAX_LOW_PCT: f64 = 5.0;
 
+/// 设计频段（50–200 Hz）的信噪比下限（dB）。
+///
+/// **2026-12-09 新增**：旧判据（0–50 Hz 能量占比 >5%）是错的，而且错得比最初判断更彻底。
+///
+/// 根因（用户 2026-12-09 指出）：**除了低音炮，其它音箱在 0–50 Hz 几乎不发声**，
+/// 这一频段对它们来说只有本底噪声。所以：
+/// - 旧判据实际语义是「这只喇叭不像低音炮就判异常」，正好反了；
+///   真正会被抓出来的只有低音炮，而它本来该在 0–50 Hz 有能量。
+/// - 实测 0–50 Hz 信噪比 PL3 10.0 / PL4 6.6 / PL6 6.4 / PL5 0.5 dB，
+///   而设计频段 50–200 Hz 有 22–47 dB —— 差距来自「该频段有没有信号」，不是电平。
+/// - 同批录音电平越低旧占比越高（0.17% @−0.9 dBFS → 54.7% @−36 dBFS），
+///   因为信号更弱而噪声不变，占比自然上升。
+///
+/// 正确的判据是**设计频段（50–200 Hz）的信噪比**：所有喇叭在这个带里都有输出，
+/// 低于阈值说明这份采集在该带被噪声污染，plant 不可用于设计。
+///
+/// 改判设计频段的信噪比：低于此值说明该频段被噪声污染，plant 不可用于设计。
+pub const PLANT_SELF_CHECK_MIN_SNR_DB: f64 = 20.0;
+
+/// 设计频段（Hz）。当前所有低频设计的判据都落在这个带里。
+pub const PLANT_DESIGN_BAND_HZ: (f64, f64) = (50.0, 200.0);
+
 /// 互相关的默认最小变换长度（2^21；与 Python 的 `1<<21` 同值）。
 pub const PLANT_ONSET_NFFT: usize = 1 << 21;
 
@@ -128,6 +150,11 @@ pub struct PlantMicInput {
     pub channel: usize,
     /// 样本（已归一化到 [-1, 1)）。
     pub samples: Vec<f64>,
+    /// 扫频开始之前的静音段（可选；用于算设计频段信噪比）。
+    ///
+    /// 2026-12-09 加：plant 自检原来只看 0–50 Hz 占比，而那一段基本是噪声，
+    /// 于是"电平越低越像坏喇叭"。有了静音段才能直接算设计频段的信噪比。
+    pub quiet: Option<Vec<f64>>,
 }
 
 /// 频率轴（Hz）：取 DFT 网格上 0..=fmax 的频点。
@@ -219,11 +246,18 @@ pub struct SpeakerCheck {
     pub speaker: usize,
     /// IR 峰值下标（在自检用的逆变换里）。
     pub ir_peak: usize,
-    /// 0–50 Hz 能量占比（%）。
+    /// 0–50 Hz 能量占比（%）。**仅作诊断记录**：扫频在该频段几乎没能量，
+    /// 这个数字基本反映电平高低而不是喇叭好坏（见 PLANT_SELF_CHECK_MIN_SNR_DB 的说明）。
     pub low_pct: f64,
     /// 50–200 Hz 能量占比（%）。
     pub mid_pct: f64,
-    /// 是否判为异常（低频能量过高）。
+    /// 设计频段（50–200 Hz）的信噪比（dB）。调用方拿不到静音段时为 None。
+    pub design_band_snr_db: Option<f64>,
+    /// 是否判为异常。
+    ///
+    /// 2026-12-09 起判据改为**设计频段信噪比不足**（[`design_band_snr_db`] <
+    /// [`PLANT_SELF_CHECK_MIN_SNR_DB`]），不再用低频占比。
+    /// 低频占比过高只说明电平低，不代表这只喇叭有问题。
     pub bad: bool,
 }
 
@@ -238,6 +272,52 @@ pub struct PlantMicReport {
     pub onsets: Vec<usize>,
     /// 检测到的扫频起点（秒，便于人读）。
     pub onsets_seconds: Vec<f64>,
+}
+
+/// 从一段录音的「扫频开始之前」的静音段，估计噪声在设计频段内的功率占比。
+///
+/// 为什么需要它：plant 自检原来只看 0–50 Hz 能量占比，但扫频在该频段几乎没能量，
+/// 那一列基本是噪声。2026-12-09 实测：同一批录音电平越低该占比越高
+/// （0.17% @−0.9 dBFS → 54.7% @−36 dBFS），说明它反映的是信噪比而不是喇叭缺陷。
+/// 要判断「这份 plant 能不能用」，必须直接比「设计频段的信号」与「设计频段的噪声」。
+///
+/// 返回：**单位样本**在设计频段内的平均功率（线性）。
+///
+/// 必须与信号侧用同一口径（同一采样率、同一窗长、同样除以样本数）才能相除成信噪比；
+/// 拿它去比 IR 频谱的占比是量纲错误（IR 是另一个域，频谱形状由 H 决定，与录音电平无关）。
+pub fn band_power_per_sample(
+    segment: &[f64],
+    sample_rate_hz: f64,
+    design_band_hz: (f64, f64),
+) -> Option<f64> {
+    if segment.len() < 64 || !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
+        return None;
+    }
+    // 用 2 的幂做变换长度，避免引入额外的补零偏差。
+    let nfft = segment.len().next_power_of_two().max(1024);
+    let mut buf = vec![0.0f64; nfft];
+    buf[..segment.len()].copy_from_slice(segment);
+    let spectrum = rfft(&buf, nfft);
+    let band_freq = sample_rate_hz / nfft as f64;
+    let (lo, hi) = design_band_hz;
+    let mut total = 0.0f64;
+    let mut band = 0.0f64;
+    let mut band_bins = 0usize;
+    for (bin, value) in spectrum.iter().enumerate() {
+        let power = value.norm_sqr();
+        total += power;
+        let freq = bin as f64 * band_freq;
+        if freq >= lo && freq <= hi {
+            band += power;
+            band_bins += 1;
+        }
+    }
+    if band_bins == 0 || !band.is_finite() {
+        return None;
+    }
+    let _ = total;
+    // 除以窗内样本数：得到"每样本带内功率"，与信号侧同口径。
+    Some(band / band_bins as f64 * spectrum.len() as f64 / segment.len() as f64)
 }
 
 /// 构建好的 plant。
@@ -360,7 +440,43 @@ pub fn build_plant(
         });
     }
 
-    let checks = plant_self_check(&h_re, &h_im, &f, config.sample_rate_hz, n_speakers, bins)?;
+    // 设计频段信噪比：逐喇叭比较「扫频窗」与「静音窗」的单位样本带内功率。
+    // 两者来自同一段录音、同一采样率、同一口径，相除才有意义。
+    let design_snr = mics.first().zip(reports.first()).and_then(|(mic, report)| {
+        let quiet_power = mic
+            .quiet
+            .as_ref()
+            .and_then(|q| band_power_per_sample(q, config.sample_rate_hz, PLANT_DESIGN_BAND_HZ))?;
+        let win = sweep.len() + (config.tailwin_seconds * config.sample_rate_hz) as usize;
+        let mut values = Vec::with_capacity(n_speakers);
+        for start in report.onsets.iter().take(n_speakers) {
+            let end = (*start + win).min(mic.samples.len());
+            let value = if end > *start {
+                band_power_per_sample(
+                    &mic.samples[*start..end],
+                    config.sample_rate_hz,
+                    PLANT_DESIGN_BAND_HZ,
+                )
+                .map(|power| 10.0 * (power / quiet_power.max(1e-30)).log10())
+            } else {
+                None
+            };
+            values.push(value.unwrap_or(f64::NAN));
+        }
+        while values.len() < n_speakers {
+            values.push(f64::NAN);
+        }
+        Some(values)
+    });
+    let checks = plant_self_check_with_noise(
+        &h_re,
+        &h_im,
+        &f,
+        config.sample_rate_hz,
+        n_speakers,
+        bins,
+        design_snr.as_deref(),
+    )?;
     let self_check_ok = checks.iter().all(|check| !check.bad);
     Ok(PlantBuild {
         sample_rate_hz: config.sample_rate_hz,
@@ -393,6 +509,24 @@ pub fn plant_self_check(
     sample_rate_hz: f64,
     n_speakers: usize,
     bins: usize,
+) -> Result<Vec<SpeakerCheck>, String> {
+    plant_self_check_with_noise(h_re, h_im, f, sample_rate_hz, n_speakers, bins, None)
+}
+
+/// 带静音段参考的自检。
+///
+/// `noise_power`：静音段在「设计频段」内的平均功率与整段平均功率之比（线性），
+/// 由 [`noise_reference`] 从录音的扫频前静音段算出。给了它才能算设计频段信噪比，
+/// 判据也才落在 [`PLANT_SELF_CHECK_MIN_SNR_DB`] 上；不给则 `design_band_snr_db` 为 None，
+/// 回退到旧的低频占比判据（并如实标注这是旧口径）。
+pub fn plant_self_check_with_noise(
+    h_re: &[f64],
+    h_im: &[f64],
+    f: &[f64],
+    sample_rate_hz: f64,
+    n_speakers: usize,
+    bins: usize,
+    design_band_snr_db: Option<&[f64]>,
 ) -> Result<Vec<SpeakerCheck>, String> {
     if f.len() < 2 || bins == 0 {
         return Err("plant_self_check: frequency axis is too short".to_string());
@@ -451,12 +585,21 @@ pub fn plant_self_check(
         }
         let low_pct = 100.0 * low / total.max(1e-30);
         let mid_pct = 100.0 * mid / total.max(1e-30);
+        let design_band_snr_db = design_band_snr_db
+            .and_then(|values| values.get(speaker).copied())
+            .filter(|value| value.is_finite());
         checks.push(SpeakerCheck {
             speaker,
             ir_peak: peak,
             low_pct,
             mid_pct,
-            bad: low_pct > PLANT_SELF_CHECK_MAX_LOW_PCT,
+            design_band_snr_db,
+            // 2026-12-09 起：有静音段参考就按设计频段信噪比判；
+            // 没有才退回旧的低频占比判据（并保留旧阈值语义）。
+            bad: match design_band_snr_db {
+                Some(snr) => snr < PLANT_SELF_CHECK_MIN_SNR_DB,
+                None => low_pct > PLANT_SELF_CHECK_MAX_LOW_PCT,
+            },
         });
     }
     Ok(checks)
@@ -557,6 +700,7 @@ mod tests {
             label: "umik".to_string(),
             channel: 0,
             samples,
+            quiet: None,
         }];
         let plant = build_plant(&mics, &sweep, &config).expect("plant");
         assert_eq!(plant.n_mics, 1);
@@ -603,10 +747,14 @@ mod tests {
         }
     }
 
+    /// 旧判据（无静音段参考时的回退口径）。
+    ///
+    /// **2026-12-09 更正**：这个判据本身是错的——除了低音炮，其它音箱在 0–50 Hz
+    /// 本来就不发声，所以"低频占比高"反过来说才是有问题的信号。
+    /// 保留这条测试是为了锁住回退路径的行为，不再代表推荐判据。
     #[test]
-    fn plant_self_check_flags_low_frequency_pile_up() {
+    fn legacy_low_pct_criterion_still_works_as_fallback() {
         // 造一条「只有低频」的 H：0–50 Hz 平坦，50 Hz 以上为 0。
-        // 这正是 PL3 第 7 只喇叭 97.4% 低频能量的形态。
         let bins = 64usize;
         let df = RATE / 8_192.0;
         let f: Vec<f64> = (0..bins).map(|bin| bin as f64 * df).collect();
@@ -621,6 +769,71 @@ mod tests {
             checks[0].low_pct
         );
         assert!(checks[0].bad);
+    }
+
+    #[test]
+    fn self_check_uses_design_band_snr_when_noise_reference_is_given() {
+        // 设计与故障的真实形态（2026-12-09 PL3/PL4 实测）：
+        // 同一条 H 在「有静音参考」时按设计频段信噪比判；
+        // 信噪比达标就不该因为 0–50 Hz 占比高而被判坏（那正是低音炮的正常形态）。
+        let bins = 64usize;
+        let df = RATE / 8_192.0;
+        let f: Vec<f64> = (0..bins).map(|bin| bin as f64 * df).collect();
+        let h_re = vec![1.0f64; bins];
+        let h_im = vec![0.0f64; bins];
+        // 低音炮形态：0–50 Hz 占比很高（旧判据会判坏），但设计频段信噪比 45 dB。
+        let good_snr = [45.0f64];
+        let checks = plant_self_check_with_noise(&h_re, &h_im, &f, RATE, 1, bins, Some(&good_snr))
+            .expect("checks");
+        assert!(
+            checks[0].low_pct > PLANT_SELF_CHECK_MAX_LOW_PCT,
+            "这条 H 的低频占比本来就高（低音炮形态），实际 {}",
+            checks[0].low_pct
+        );
+        assert!(
+            !checks[0].bad,
+            "设计频段信噪比 45 dB 达标，不该判坏：{:?}",
+            checks[0]
+        );
+        assert_eq!(checks[0].design_band_snr_db, Some(45.0));
+    }
+
+    #[test]
+    fn self_check_flags_speaker_whose_design_band_is_buried_in_noise() {
+        // PL3 低音炮那次：3 s 扫频段比本底高不了多少，设计频段信噪比只有 4.2 dB。
+        let bins = 64usize;
+        let df = RATE / 8_192.0;
+        let f: Vec<f64> = (0..bins).map(|bin| bin as f64 * df).collect();
+        let h_re = vec![1.0f64; bins];
+        let h_im = vec![0.0f64; bins];
+        let buried = [4.2f64];
+        let checks = plant_self_check_with_noise(&h_re, &h_im, &f, RATE, 1, bins, Some(&buried))
+            .expect("checks");
+        assert!(
+            checks[0].bad,
+            "信噪比 4.2 dB 低于 {} dB，必须判坏",
+            PLANT_SELF_CHECK_MIN_SNR_DB
+        );
+    }
+
+    #[test]
+    fn band_power_per_sample_scales_with_amplitude_squared() {
+        // 关键性质：这个量必须与幅度平方成正比，否则两边相除不成信噪比。
+        let rate = 48_000.0;
+        let n = 4_096usize;
+        let tone = |amp: f64| -> Vec<f64> {
+            (0..n)
+                .map(|i| amp * (2.0 * std::f64::consts::PI * 100.0 * i as f64 / rate).sin())
+                .collect()
+        };
+        let a = band_power_per_sample(&tone(0.5), rate, PLANT_DESIGN_BAND_HZ).expect("a");
+        let b = band_power_per_sample(&tone(0.25), rate, PLANT_DESIGN_BAND_HZ).expect("b");
+        assert!(a > 0.0 && b > 0.0, "100 Hz 在带内，功率必须为正");
+        let ratio = a / b;
+        assert!(
+            (ratio - 4.0).abs() < 0.05,
+            "幅度减半应得到 1/4 功率，实际比值 {ratio}"
+        );
     }
 
     #[test]
@@ -639,6 +852,7 @@ mod tests {
             label: "motu".to_string(),
             channel: 1,
             samples,
+            quiet: None,
         }];
         let plant = build_plant(&mics, &sweep, &config).expect("plant");
         assert_eq!(plant.mics[0].onsets.len(), 1);
@@ -659,6 +873,7 @@ mod tests {
             label: "umik".to_string(),
             channel: 0,
             samples: vec![0.1f64; 4_000],
+            quiet: None,
         }];
         let mut config = test_config();
         config.nfft = 1_000; // 非 2 的幂

@@ -132,10 +132,32 @@ fn run() -> Result<u8, CliError> {
     let motu_bytes = std::fs::read(&motu_path).map_err(|error| {
         CliError::new("E_INPUT", format!("read {}: {error}", motu_path.display()))
     })?;
+    // 扫频前的静音段：用来算设计频段信噪比（plant 自检的判据）。
+    // 取第 1 段起点前 --quiet-lead 秒；不足则退到「文件开头到第一个起点的一半」。
+    let umik_onsets = khaen_calibration::plant::find_onsets(
+        &umik.samples,
+        &sweep,
+        config.speaker_channels.len(),
+        (config.min_gap_seconds * config.sample_rate_hz) as usize,
+        config.onset_nfft,
+    )
+    .map(|(onsets, _)| onsets)
+    .unwrap_or_default();
+    let quiet = umik_onsets.first().and_then(|first| {
+        // 取起点之前最多 2 s 作噪声参考；扫频前导一般有 2.5 s 静音。
+        let want = (2.0 * config.sample_rate_hz) as usize;
+        let usable = (*first).min(want);
+        if usable < 64 {
+            None
+        } else {
+            Some(umik.samples[*first - usable..*first].to_vec())
+        }
+    });
     let mut mics = vec![PlantMicInput {
         label: "umik".to_string(),
         channel: 0,
         samples: umik.samples,
+        quiet,
     }];
     for channel in &motu_taken {
         let decoded = decode_s24_3le(
@@ -150,6 +172,7 @@ fn run() -> Result<u8, CliError> {
             label: "motu".to_string(),
             channel: *channel,
             samples: decoded.samples,
+            quiet: None,
         });
     }
     drop(umik_bytes);
@@ -221,6 +244,10 @@ fn run() -> Result<u8, CliError> {
         text.push_str(&format!(",\"ir_peak\":{}", check.ir_peak));
         text.push_str(&format!(",\"low_pct\":{}", json_number(check.low_pct)));
         text.push_str(&format!(",\"mid_pct\":{}", json_number(check.mid_pct)));
+        match check.design_band_snr_db {
+            Some(snr) => text.push_str(&format!(",\"design_band_snr_db\":{}", json_number(snr))),
+            None => text.push_str(",\"design_band_snr_db\":null"),
+        }
         text.push_str(&format!(",\"bad\":{}", check.bad));
         text.push('}');
     }
