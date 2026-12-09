@@ -53,11 +53,18 @@ test('双反相：user=−1 与 crossover=−1 时 effective=+1，三列都要�
   assert.equal(first.polarity_auto_inverted, true)
 })
 
-test('IIR 的 latency_ms 为 null 时保持 null（不显示成 0）', () => {
+test('IIR 的 latency_ms = 0.0 是已知零，必须保留为 0（不是 null）', () => {
   const snapshot = parseChannelAttrs(REAL)
   assert.equal(snapshot.rows[0].attr?.latency_ms, 10.6)
-  const iir = parseChannelAttrs({ channels: [{ id: 'c', attr: { latency_ms: null } }] })
-  assert.equal(iir.rows[0].attr?.latency_ms, null)
+  const iir = parseChannelAttrs({ channels: [{ id: 'c', attr: { latency_ms: 0 } }] })
+  assert.equal(iir.rows[0].attr?.latency_ms, 0)
+  // 0 与 null 语义不同：0 = 已知无固定延迟；null = 没有设计/未知
+  assert.notEqual(iir.rows[0].attr?.latency_ms, null)
+})
+
+test('没有设计时 latency_ms 为 null（unknown，与 IIR 的 0 区分）', () => {
+  const noDesign = parseChannelAttrs({ channels: [{ id: 'c', attr: null, attr_missing_reason: 'no design' }] })
+  assert.equal(noDesign.rows[0].attr, null)
 })
 
 test('attr:null + attr_missing_reason：已接入但未上报，原因保留', () => {

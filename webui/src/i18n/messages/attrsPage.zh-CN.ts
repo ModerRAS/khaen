@@ -28,6 +28,7 @@ const messages = {
     },
     polarity: { normal: '正相', inverted: '反相' },
     noFixedLatency: '无固定延迟',
+    latencyZero: '{value} ms · 无固定延迟',
     autoInverted: '分频自动反相',
     filterCell: '{type} {hz} Hz',
     missing: '未上报',

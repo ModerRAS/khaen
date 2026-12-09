@@ -28,6 +28,7 @@ const messages = {
     },
     polarity: { normal: 'In phase', inverted: 'Inverted' },
     noFixedLatency: 'no fixed latency',
+    latencyZero: '{value} ms · no fixed latency',
     autoInverted: 'auto-inverted by crossover',
     filterCell: '{type} {hz} Hz',
     missing: 'not reported',

@@ -54,7 +54,15 @@ function filterText(type: string | null, hz: number | null): string {
 }
 
 function latencyText(value: number | null): string {
-  return value === null ? t('attrsPage.noFixedLatency') : numText(value) + ' ms'
+  if (value === null) {
+    // null = 没有设计/没有配置（known-unknown），不写成 0
+    return t('attrsPage.missing')
+  }
+  if (value === 0) {
+    // 0 是已知事实（IIR 没有固定延迟），不是“未知”
+    return t('attrsPage.latencyZero', { value: '0.0' })
+  }
+  return numText(value) + ' ms'
 }
 
 function channelLabel(row: ChannelAttrRow): string {
