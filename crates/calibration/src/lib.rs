@@ -53,6 +53,7 @@
 pub mod band_levels;
 pub mod closed_loop;
 pub mod closed_loop_run;
+pub mod crossover;
 pub mod deconvolve;
 pub mod fir_plan;
 pub mod ir_distance;
@@ -99,6 +100,12 @@ pub use closed_loop::{
 pub use closed_loop_run::{
     build_run_bundle, ClosedLoopRunError, RunBundle, RunConfig, RunInputs,
     MANIFEST_SCHEMA as CLOSED_LOOP_RUN_MANIFEST_SCHEMA, TOOL_NAME as CLOSED_LOOP_RUN_TOOL_NAME,
+};
+pub use crossover::{
+    assign_bands, single_channel_mask, summarize, validate as validate_crossover,
+    validate_passbands, validate_pairs, BandAssignment, BandCoverage, BandOwner,
+    ChannelPassband, CrossoverError, CrossoverPair, CrossoverWarning, FilterFamily, FilterSpec,
+    Polarity, INPUT as CROSSOVER_INPUT, PAIR as CROSSOVER_PAIR, PASSBAND as CROSSOVER_PASSBAND,
 };
 pub use deconvolve::deconvolve;
 pub use fir_plan::{
