@@ -30,6 +30,8 @@ const messages = {
     noFixedLatency: 'no fixed latency',
     latencyZero: '{value} ms · no fixed latency',
     autoInverted: 'auto-inverted by crossover',
+    coeffsStale: 'Coefficients updated — recalculate',
+    coeffsStaleTitle: 'This channel keeps a design saved with IIR coefficients rev {rev} (current rev {current}). Its response differs from the new version; only a recalculation updates it, and the system will not change the sound on its own.',
     filterCell: '{type} {hz} Hz',
     missing: 'not reported',
     refresh: 'Refresh'

@@ -16,8 +16,10 @@ import PageHeader from '@/components/PageHeader.vue'
 import PanelCard from '@/components/PanelCard.vue'
 import { ApiError } from '@/api/client'
 import {
+  CURRENT_IIR_COEFFS_REV,
   fetchChannelAttrs,
   isInverted,
+  needsRecalc,
   type ChannelAttrRow,
   type ChannelAttrsSnapshot
 } from '@/api/channelAttrs'
@@ -148,6 +150,16 @@ onMounted(load)
               <th scope="row">
                 <span class="chan">{{ channelLabel(row) }}</span>
                 <span v-if="channelMeta(row)" class="chan__meta">{{ channelMeta(row) }}</span>
+                <span
+                  v-if="row.attr && needsRecalc(row.attr.iir_coeffs_rev)"
+                  class="tag tag--warn"
+                  :title="t('attrsPage.coeffsStaleTitle', {
+                    rev: row.attr.iir_coeffs_rev,
+                    current: CURRENT_IIR_COEFFS_REV
+                  })"
+                >
+                  {{ t('attrsPage.coeffsStale') }}
+                </span>
               </th>
               <template v-if="row.attr">
                 <td>{{ polarityText(row.attr.polarity_user) }}</td>
@@ -191,6 +203,7 @@ onMounted(load)
 .attr-table tbody th { text-align: left; font-weight: 500; }
 .chan { display: block; }
 .chan__meta { display: block; font-size: 11px; color: var(--khaen-text-muted, #8a96a3); }
+.tag--warn { margin-left: 6px; border-color: rgba(224, 108, 117, 0.5); color: #e06c75; }
 .tag { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 999px; font-size: 10px; border: 1px solid rgba(216, 160, 58, 0.5); color: #d8a03a; }
 .pol--inv { color: #d8a03a; font-weight: 600; }
 .pol--pos { color: #5ec27a; font-weight: 600; }

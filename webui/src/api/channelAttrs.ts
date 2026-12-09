@@ -27,6 +27,12 @@ export interface ChannelAttr {
   lpf_hz: number | null
   lpf_type: string | null
   latency_ms: number | null
+  /**
+   * 该通道保存设计时用的 IIR 系数生成版本。
+   * **缺失 = 1**（v34 修 Q 表 bug 之前保存的设计），不是 0/null；当前写入 = 2。
+   * rev<2 的通道频响与新版不同（LR4 旧实现 fc 处 −9 dB），UI 提示重算但**不自动改声音**。
+   */
+  iir_coeffs_rev: number
   source: string | null
 }
 
@@ -38,6 +44,14 @@ export interface ChannelAttr {
  */
 export function isInverted(value: Polarity | null | undefined): boolean {
   return value === -1
+}
+
+/** 当前系数生成版本（rev 2 = LR4 修正为两级 Q0.7071 之后的版本）。 */
+export const CURRENT_IIR_COEFFS_REV = 2
+
+/** 该通道的系数是否早于当前版本（需要提示重算，但不自动改）。 */
+export function needsRecalc(rev: number): boolean {
+  return rev < CURRENT_IIR_COEFFS_REV
 }
 
 export interface ChannelAttrRow {
@@ -107,6 +121,8 @@ function parseAttr(source: Record<string, unknown>): ChannelAttr {
     lpf_hz: num(inner.lpf_hz ?? design.lpf_hz),
     lpf_type: str(inner.lpf_type ?? design.lpf_type),
     latency_ms: num(inner.latency_ms ?? design.latency_ms),
+    // 缺失按 1 处理（不是 0、不是 null）：那些是旧版本存下来的设计。
+    iir_coeffs_rev: num(inner.iir_coeffs_rev ?? design.iir_coeffs_rev) ?? 1,
     source: str(inner.source ?? design.source)
   }
 }

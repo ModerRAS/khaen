@@ -30,6 +30,8 @@ const messages = {
     noFixedLatency: '无固定延迟',
     latencyZero: '{value} ms · 无固定延迟',
     autoInverted: '分频自动反相',
+    coeffsStale: '系数已更新，建议重算',
+    coeffsStaleTitle: '该通道保存的设计用的是 rev {rev} 的 IIR 系数（当前 rev {current}）。频响与新版不同，重算才会更新；系统不会自动改声音。',
     filterCell: '{type} {hz} Hz',
     missing: '未上报',
     refresh: '刷新'

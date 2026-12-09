@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { ApiError } from '../src/api/client.ts'
-import { isInverted, parseChannelAttrs } from '../src/api/channelAttrs.ts'
+import { CURRENT_IIR_COEFFS_REV, isInverted, needsRecalc, parseChannelAttrs } from '../src/api/channelAttrs.ts'
 
 /** 形状按 daemon 0552bbf 的说明构造；真实样例到达后替换。 */
 const REAL = {
@@ -115,4 +115,24 @@ test('解析后的极性只可能是 ±1 或 null，不会变成布尔', () => {
   assert.equal(typeof attr.polarity_user, 'number')
   assert.equal(attr.polarity_user, -1)
   assert.equal(isInverted(attr.polarity_effective), true)
+})
+
+test('iir_coeffs_rev：缺失按 1 处理（不是 0、不是 null）', () => {
+  const parsed = parseChannelAttrs({ channels: [{ id: 'c', attr: { latency_ms: 0 } }] })
+  assert.equal(parsed.rows[0].attr?.iir_coeffs_rev, 1)
+  assert.equal(needsRecalc(1), true)
+})
+
+test('iir_coeffs_rev=2 是当前版本，不提示重算', () => {
+  const parsed = parseChannelAttrs({ channels: [{ id: 'c', attr: { iir_coeffs_rev: 2 } }] })
+  assert.equal(parsed.rows[0].attr?.iir_coeffs_rev, 2)
+  assert.equal(needsRecalc(CURRENT_IIR_COEFFS_REV), false)
+})
+
+test('旧设计 rev=1 需要提示重算，但数值原样保留（不自动改）', () => {
+  const parsed = parseChannelAttrs({ channels: [{ id: 'c', attr: { iir_coeffs_rev: 1, hpf_hz: 60 } }] })
+  const attr = parsed.rows[0].attr
+  assert.ok(attr)
+  assert.equal(needsRecalc(attr.iir_coeffs_rev), true)
+  assert.equal(attr.hpf_hz, 60)
 })
