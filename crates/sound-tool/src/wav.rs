@@ -59,6 +59,18 @@ impl WavInfo {
         m as f32 / full
     }
 
+    /// 全文件绝对峰值（0..1 满量程）。
+    pub fn peak_abs(&self) -> f32 {
+        let mut m = 0f32;
+        for i in 0..self.frames {
+            let p = self.frame_peak(i);
+            if p > m {
+                m = p;
+            }
+        }
+        m
+    }
+
     /// 最长连续发声时长（秒）。
     ///
     /// 必须按**块 RMS 包络**判定，不能按瞬时采样：扫频/正弦每个过零点都会掉到

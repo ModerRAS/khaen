@@ -20,6 +20,13 @@ const ENV_WINDOW_S: f64 = 0.02;
 /// 包络门限：相对满量程正弦 RMS 的 0.01，约 -37 dBFS。低于它算静音。
 /// 用来把"文件多长"和"连续响多久"分开。
 const ENV_THRESHOLD_RMS: f32 = 0.01;
+/// 渲染电平上限（dBFS）。
+///
+/// 2026-12-09 教训：那天我把播放文件归一化到峰值 0.90（-0.9 dBFS），
+/// 比用户惯用的电平高了二十多 dB，MOTU 输入直接被打到满量程（137 个样本顶住），
+/// 现场听得见削波。用户明确：正常应该设 -24 或 -30 dBFS。
+/// 所以把上限做进闸门，超过就拒绝，不依赖每次记得。
+const MAX_PEAK_DBFS: f64 = -24.0;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -257,27 +264,51 @@ fn cmd_play(args: &[String]) -> i32 {
         }
     };
     let run_s = w.longest_run_s(ENV_WINDOW_S, ENV_THRESHOLD_RMS);
+    let peak_db = 20.0 * (w.peak_abs() as f64).log10();
     let now = gate::now_epoch();
     let audit = Audit::from_env();
     let used = audit.used_today_s();
 
-    if let Err(d) = gate::check(now, run_s, used) {
-        return deny(path, &d);
-    }
-
     println!(
-        "文件 {} ：{} 声道 / {} bit / {} Hz / 时长 {:.2} s / 最长连续有声 {:.2} s",
+        "文件 {} ：{} 声道 / {} bit / {} Hz / 时长 {:.2} s / 最长连续有声 {:.2} s / 峰值 {:.1} dBFS",
         path,
         w.channels,
         w.bits,
         w.sample_rate,
         w.duration_s(),
-        run_s
+        run_s,
+        peak_db
     );
+    if peak_db > MAX_PEAK_DBFS {
+        let msg = format!(
+            "电平 {peak_db:.1} dBFS 超过上限 {MAX_PEAK_DBFS:.0} dBFS（重新渲染到 -24 或更低）"
+        );
+        if dry {
+            println!("DRY-RUN 真的跑的话会被拒绝: {msg}");
+            return 3;
+        }
+        let _ = audit.append("play", path, &extra("denied", "-", 0.0, &msg));
+        eprintln!("REFUSED  {msg}");
+        return 3;
+    }
+
+    let verdict = gate::check(now, run_s, used);
+    // --dry-run 只做评估、不碰设备，所以不因窗口提前退出：它要把"会不会被拒"也报出来。
     if dry {
-        println!("DRY-RUN 全部检查通过，未播放（不出声）");
         let _ = audit.append("play", path, &extra("dry_run", "-", 0.0, "dry-run"));
-        return 0;
+        return match &verdict {
+            Ok(()) => {
+                println!("DRY-RUN 全部检查通过，未播放（不出声）");
+                0
+            }
+            Err(d) => {
+                println!("DRY-RUN 真的跑的话会被拒绝: {d}");
+                3
+            }
+        };
+    }
+    if let Err(d) = verdict {
+        return deny(path, &d);
     }
 
     let _ = audit.append(
@@ -349,9 +380,7 @@ fn cmd_measure(args: &[String]) -> i32 {
     let now = gate::now_epoch();
     let audit = Audit::from_env();
     let used = audit.used_today_s();
-    if let Err(d) = gate::check(now, run_s, used) {
-        return deny(wavp, &d);
-    }
+    let verdict = gate::check(now, run_s, used);
     let total = lead + w.duration_s() + tail;
     println!(
         "measure tag={tag} 文件 {:.2} s 最长连续 {:.2} s 总录 {:.2} s",
@@ -360,9 +389,20 @@ fn cmd_measure(args: &[String]) -> i32 {
         total
     );
     if dry {
-        println!("DRY-RUN 检查通过，未录音未播放");
         let _ = audit.append("measure", tag, &extra("dry_run", "-", 0.0, "dry-run"));
-        return 0;
+        return match &verdict {
+            Ok(()) => {
+                println!("DRY-RUN 检查通过，未录音未播放");
+                0
+            }
+            Err(d) => {
+                println!("DRY-RUN 真的跑的话会被拒绝: {d}");
+                3
+            }
+        };
+    }
+    if let Err(d) = verdict {
+        return deny(wavp, &d);
     }
     let _ = std::fs::create_dir_all(outdir);
     let mic_path = std::path::Path::new(outdir).join(format!("{tag}_umik.raw"));
@@ -378,7 +418,8 @@ fn cmd_measure(args: &[String]) -> i32 {
         ),
     );
 
-    let dur = format!("{:.2}", total);
+    // arecord 的 -d 只吃整数秒，传 "45.00" 会被拒；向上取整。
+    let dur = format!("{}", total.ceil() as u64);
     let mut recs = Vec::new();
     for (name, dev, ch, path) in [
         ("mic", mic_dev, "2", &mic_path),
