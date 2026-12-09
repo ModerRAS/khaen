@@ -74,3 +74,39 @@ test('非对象回执抛 invalid_response', () => {
     return error instanceof ApiError && error.code === 'invalid_response'
   })
 })
+
+test('源码事实（compile.rs:126-145）：parts 五个键与 delay_parts 同时存在', () => {
+  const parsed = parseRouting({
+    cells: [],
+    inputs: [],
+    outputs: [],
+    version: 1,
+    latency: {
+      total_samples: 991,
+      total_ms: 20.6,
+      admission_samples: 2047,
+      budget_samples: 8192,
+      parts: {
+        crossover_samples: 1023,
+        matrix_samples: 0,
+        protection_samples: 1023,
+        align_samples: 1023,
+        user_samples: 0
+      },
+      delay_parts: { user_ms: 0.0, align_samples: 1023, total_samples: 991 }
+    }
+  })
+  assert.equal(parsed.latency?.parts.align_samples, 1023)
+  assert.equal(parsed.latency?.parts.user_samples, 0)
+  assert.equal(parsed.latency?.delay_parts?.align_samples, 1023)
+})
+
+test('只给三个键的旧形状也能解析（不崩，缺的为 null）', () => {
+  const parsed = parseRouting({
+    cells: [], inputs: [], outputs: [], version: 1,
+    latency: { total_samples: 511, total_ms: 10.6, admission_samples: 1022, budget_samples: 8192,
+      parts: { crossover_samples: 511, matrix_samples: 0, protection_samples: 511 } }
+  })
+  assert.equal(parsed.latency?.parts.align_samples, null)
+  assert.equal(parsed.latency?.delay_parts, null)
+})

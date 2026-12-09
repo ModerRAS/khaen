@@ -33,6 +33,10 @@ export interface LatencyParts {
   crossover_samples: number | null
   matrix_samples: number | null
   protection_samples: number | null
+  /** 对齐补偿（= D_max）；与 delay_parts.align_samples 同值，两处都要读得出来。 */
+  align_samples: number | null
+  /** 最大用户 delay 换算成样本。 */
+  user_samples: number | null
 }
 
 /** latency.delay_parts：per-lane 拆分（与 parts 不同层，真实响应如此）。 */
@@ -121,7 +125,9 @@ function parseLatency(raw: unknown): LatencyInfo | null {
     parts: {
       crossover_samples: num(parts.crossover_samples),
       matrix_samples: num(parts.matrix_samples),
-      protection_samples: num(parts.protection_samples)
+      protection_samples: num(parts.protection_samples),
+      align_samples: num(parts.align_samples),
+      user_samples: num(parts.user_samples)
     },
     delay_parts: delayParts === null
       ? null
