@@ -95,7 +95,297 @@ const MAX_JSON_BODY: usize = 64 * 1024;
 
 /// 组装 /api/channels 路由（挂到全局 auth 中间件之下）。
 pub fn routes() -> Router<Arc<DaemonState>> {
-    Router::new().route("/api/channels", get(get_channels).put(put_channels))
+    Router::new()
+        .route("/api/channels", get(get_channels).put(put_channels))
+        // 新契约：单通道属性写入（热参数 + 分频设计），走 model.json 的同一套落地管线。
+        .route("/api/channels/{id}", axum::routing::put(put_channel))
+}
+
+// ---------------------------------------------------------------------------
+// PUT /api/channels/{id}：单通道属性写入（新契约）
+// ---------------------------------------------------------------------------
+
+/// PUT /api/channels/{id}：改一个输出通道的热参数/分频设计，然后整图重编下发。
+///
+/// body 字段与 GET 的 attr 同名（前端拿到什么就能改什么）：
+/// $role$/$name$/$polarity$/$delay_ms$/$level_db$/$hpf_hz$/$hpf_type$/$lpf_hz$/$lpf_type$/$taps$/$mode$，
+/// 外加 $request_id$ 与 $expected_version$。缺省的字段保持不变。
+pub(crate) async fn put_channel(
+    State(state): State<Arc<DaemonState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let worker = Arc::clone(&state);
+    match tokio::task::spawn_blocking(move || put_channel_sync(&worker, &id, payload)).await {
+        Ok(Ok(body)) => (StatusCode::OK, Json(body)).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(join_error) => {
+            crate::model::ApiError::internal(format!("channel write task failed: {join_error}"))
+                .into_response()
+        }
+    }
+}
+
+fn put_channel_sync(
+    state: &DaemonState,
+    id: &str,
+    payload: Value,
+) -> Result<Value, crate::model::ApiError> {
+    use crate::model::{
+        ApiError, CrossoverMode, Design, FilterType, Hot, MAIN_HPF_MAX_HZ, MAX_DELAY_MS,
+        MAX_LEVEL_DB, MIN_LEVEL_DB, SUB_LPF_MAX_HZ,
+    };
+    let object = payload.as_object().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "the request body must be a JSON object",
+        )
+    })?;
+    let request_id = match object.get("request_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if !value.trim().is_empty() => Some(value.trim().to_string()),
+        Some(_) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "field request_id must be a non-empty string",
+            )
+            .with_field("request_id"))
+        }
+    };
+    if let Some(value) = &request_id {
+        if let Some(replay) = state.model().replay(value) {
+            return Ok(replay);
+        }
+    }
+    let snapshot = state.model().snapshot();
+    if let Some(expected) = object.get("expected_version") {
+        let expected = expected.as_u64().ok_or_else(|| {
+            ApiError::invalid_range(
+                "expected_version",
+                "expected_version must be an integer config_version",
+            )
+        })?;
+        if expected != snapshot.version() {
+            return Err(ApiError::version_conflict(expected, snapshot.version()));
+        }
+    }
+    let mut candidate = snapshot.model.clone();
+    // 模型从未配置过通道时按运行期 DAC 数建骨架（cells 仍为空 = 静音；这不是路由兜底）。
+    crate::model::ensure_structure(state, &mut candidate);
+    let Some(channel) = candidate
+        .channels
+        .iter_mut()
+        .find(|channel| channel.id == id)
+    else {
+        return Err(ApiError::not_found(format!(
+            "unknown output channel {id:?} (known: {:?})",
+            candidate
+                .channels
+                .iter()
+                .map(|channel| channel.id.clone())
+                .collect::<Vec<_>>()
+        )));
+    };
+    let field = |name: &str| format!("channels[{id}].{name}");
+    if let Some(role) = object.get("role") {
+        channel.role = match role {
+            Value::Null => None,
+            Value::String(role) if !role.trim().is_empty() => Some(role.trim().to_string()),
+            _ => {
+                return Err(ApiError::invalid_range(
+                    field("role"),
+                    "role must be a non-empty string or null",
+                ))
+            }
+        };
+    }
+    if let Some(name) = object.get("name") {
+        channel.name = match name {
+            Value::String(name) => name.clone(),
+            _ => {
+                return Err(ApiError::invalid_range(
+                    field("name"),
+                    "name must be a string",
+                ))
+            }
+        };
+    }
+    let number = |key: &str| -> Option<f64> { object.get(key).and_then(Value::as_f64) };
+    let hot = &mut channel.hot;
+    if let Some(polarity) = object.get("polarity") {
+        let polarity = polarity.as_i64().ok_or_else(|| {
+            ApiError::invalid_range(field("polarity"), "polarity must be +1 or -1")
+        })?;
+        if polarity != 1 && polarity != -1 {
+            return Err(ApiError::invalid_range(
+                field("polarity"),
+                format!(
+                    "polarity {polarity} is not +1 or -1 (this API uses +-1 everywhere, never 0/1)"
+                ),
+            ));
+        }
+        hot.polarity = polarity as i8;
+    }
+    if let Some(level_db) = number("level_db") {
+        if !(MIN_LEVEL_DB..=MAX_LEVEL_DB).contains(&level_db) {
+            return Err(ApiError::invalid_range(
+                field("level_db"),
+                format!("level_db {level_db} is outside {MIN_LEVEL_DB}..={MAX_LEVEL_DB}"),
+            ));
+        }
+        hot.level_db = level_db;
+    }
+    if let Some(delay_ms) = number("delay_ms") {
+        if !(0.0..=MAX_DELAY_MS).contains(&delay_ms) {
+            return Err(ApiError::invalid_range(
+                field("delay_ms"),
+                format!("delay_ms {delay_ms} is outside 0..={MAX_DELAY_MS}"),
+            ));
+        }
+        hot.delay_ms = delay_ms;
+    }
+    // 分频设计：给了任何一个设计字段就确保 design 存在，缺省字段沿用现值。
+    let design_touched = ["hpf_hz", "hpf_type", "lpf_hz", "lpf_type", "taps", "mode"]
+        .iter()
+        .any(|key| object.contains_key(*key));
+    if design_touched {
+        let mut design = channel.design.clone().unwrap_or(Design {
+            hpf_hz: 0.0,
+            hpf_type: FilterType::Lr4,
+            lpf_hz: 0.0,
+            lpf_type: FilterType::Lr4,
+            taps: None,
+            mode: CrossoverMode::default(),
+            source: crate::model::Source::Manual,
+            dc_blocker_enabled: true,
+            dc_blocker_hz: None,
+            auto_invert_disabled: false,
+        });
+        if let Some(hpf_hz) = number("hpf_hz") {
+            if !(0.0..=MAIN_HPF_MAX_HZ).contains(&hpf_hz) {
+                return Err(ApiError::invalid_range(
+                    field("hpf_hz"),
+                    format!("hpf_hz {hpf_hz} is outside 0..={MAIN_HPF_MAX_HZ} (0 disables the high-pass)"),
+                ));
+            }
+            design.hpf_hz = hpf_hz;
+        }
+        if let Some(lpf_hz) = number("lpf_hz") {
+            if !(0.0..=SUB_LPF_MAX_HZ).contains(&lpf_hz) {
+                return Err(ApiError::invalid_range(
+                    field("lpf_hz"),
+                    format!(
+                        "lpf_hz {lpf_hz} is outside 0..={SUB_LPF_MAX_HZ} (0 disables the low-pass)"
+                    ),
+                ));
+            }
+            design.lpf_hz = lpf_hz;
+        }
+        for (key, slot) in [("hpf_type", true), ("lpf_type", false)] {
+            if let Some(kind) = object.get(key) {
+                let text = kind.as_str().ok_or_else(|| {
+                    ApiError::invalid_range(field(key), "type must be a string such as LR4 / BW3")
+                })?;
+                let parsed = FilterType::parse(text).ok_or_else(|| {
+                    ApiError::invalid_range(
+                        field(key),
+                        format!(
+                            "unknown crossover type {text:?}; allowed: {:?}",
+                            FilterType::ALL.map(|kind| kind.as_str())
+                        ),
+                    )
+                })?;
+                if slot {
+                    design.hpf_type = parsed;
+                } else {
+                    design.lpf_type = parsed;
+                }
+            }
+        }
+        if let Some(mode) = object.get("mode") {
+            let text = mode.as_str().ok_or_else(|| {
+                ApiError::invalid_range(field("mode"), "mode must be \"iir\" or \"fir\"")
+            })?;
+            design.mode = match text.trim().to_ascii_lowercase().as_str() {
+                "iir" => CrossoverMode::Iir,
+                "fir" => CrossoverMode::Fir,
+                other => {
+                    return Err(ApiError::invalid_range(
+                        field("mode"),
+                        format!("unknown mode {other:?}; allowed: \"iir\" or \"fir\""),
+                    ))
+                }
+            };
+        }
+        if let Some(taps) = object.get("taps") {
+            if taps.is_null() {
+                design.taps = None;
+            } else {
+                match (taps.as_u64(), design.mode) {
+                (Some(taps), CrossoverMode::Fir) => {
+                    let taps = u32::try_from(taps).unwrap_or(u32::MAX);
+                    if !(crate::model::compile::MIN_CROSSOVER_TAPS
+                        ..=crate::model::compile::MAX_CROSSOVER_TAPS)
+                        .contains(&taps)
+                    {
+                        return Err(ApiError::invalid_range(
+                            field("taps"),
+                            format!(
+                                "taps {taps} is outside {}..={}",
+                                crate::model::compile::MIN_CROSSOVER_TAPS,
+                                crate::model::compile::MAX_CROSSOVER_TAPS
+                            ),
+                        ));
+                    }
+                    design.taps = Some(taps);
+                }
+                (Some(_), CrossoverMode::Iir) => return Err(ApiError::invalid_range(
+                    field("taps"),
+                    "taps only applies to mode=fir: IIR crossovers are biquads without a tap count",
+                )),
+                    (None, _) => {
+                        return Err(ApiError::invalid_range(
+                            field("taps"),
+                            "taps must be a positive integer or null",
+                        ))
+                    }
+                }
+            }
+        }
+        if design.hpf_hz > 0.0 && design.lpf_hz > 0.0 && design.hpf_hz >= design.lpf_hz {
+            return Err(ApiError::invalid_crossover(
+                field("hpf_hz"),
+                format!(
+                    "hpf_hz {} must be below lpf_hz {} on the same channel",
+                    design.hpf_hz, design.lpf_hz
+                ),
+            ));
+        }
+        design.source = crate::model::Source::Manual;
+        channel.design = Some(design);
+    }
+    let _ = Hot::default();
+    candidate.normalize();
+    let applied = crate::model::apply_model(state, candidate)?;
+    let body = json!({
+        "ok": true,
+        "schema": SCHEMA,
+        "config_version": applied.model.version,
+        "version": applied.model.version,
+        "graph_id": applied.graph_id,
+        "apply_at": applied.apply_at,
+        "channel": crate::model::channels_array(&applied.model, Some(48_000)).0
+            .as_array()
+            .and_then(|channels| channels.iter().find(|channel| channel["id"] == json!(id)).cloned())
+            .unwrap_or(Value::Null),
+        "latency": applied.latency,
+    });
+    if let Some(value) = request_id {
+        state.model().remember(&value, body.clone());
+    }
+    Ok(body)
 }
 
 // ===========================================================================
@@ -804,7 +1094,9 @@ fn compose_channels(state: &DaemonState, now: SystemTime) -> Value {
     if let Some(error) = &model_snapshot.error {
         reasons.insert("model".to_string(), error.message());
     }
-    let model = &model_snapshot.model;
+    let mut model = model_snapshot.model.clone();
+    crate::model::ensure_structure(state, &mut model);
+    let model = &model;
     let plan_sample_rate = format
         .get("sample_rate")
         .and_then(Value::as_u64)
@@ -2185,6 +2477,57 @@ mod tests {
             }),
         );
         state.with_host_link(link)
+    }
+
+    /// PUT /api/channels/{id}：改热参数/分频 -> 整图重编 -> 版本 +1；未知通道 404。
+    #[test]
+    fn put_channel_updates_attr_and_bumps_the_version() {
+        let dir = ContractTempDir::new("put-channel");
+        let state = DaemonState::new_with_auth(
+            khaen_host::EngineConfig {
+                block_frames: 128,
+                sample_rate: 48_000,
+                input_channels: 2,
+                output_channels: 2,
+            },
+            crate::auth::AuthConfig::for_tests(&dir.0),
+        )
+        .expect("daemon state");
+        std::mem::forget(dir);
+        let state = state.with_host_link(crate::host_link::HostLink::process());
+
+        let body = put_channel_sync(
+            &state,
+            "motu:0",
+            json!({ "level_db": -6.0, "polarity": -1, "delay_ms": 5.0, "request_id": "ch-1" }),
+        )
+        .expect("PUT channel");
+        assert_eq!(body["config_version"], json!(1));
+        assert_eq!(body["channel"]["attr"]["level_db"], json!(-6.0));
+        assert_eq!(body["channel"]["attr"]["polarity"], json!(-1));
+        assert_eq!(body["channel"]["attr"]["delay_ms"], json!(5.0));
+        // 幂等重放。
+        let replay = put_channel_sync(
+            &state,
+            "motu:0",
+            json!({ "level_db": -6.0, "polarity": -1, "delay_ms": 5.0, "request_id": "ch-1" }),
+        )
+        .expect("replay");
+        assert_eq!(replay["duplicate"], json!(true));
+        assert_eq!(state.model().version(), 1);
+        // 未知通道 404。
+        let unknown = put_channel_sync(&state, "motu:9", json!({ "level_db": 0.0 }))
+            .expect_err("unknown channel");
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        // 极性只接受 ±1（不接受 0/1 编码）。
+        let bad_polarity =
+            put_channel_sync(&state, "motu:0", json!({ "polarity": 0 })).expect_err("polarity 0");
+        assert_eq!(bad_polarity.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        // IIR 不接受 taps（taps 只对 fir 有意义）。
+        let bad_taps = put_channel_sync(&state, "motu:0", json!({ "mode": "iir", "taps": 1024 }))
+            .expect_err("taps on iir");
+        assert_eq!(bad_taps.code(), "invalid_range");
+        assert_eq!(state.model().version(), 1);
     }
 
     #[test]

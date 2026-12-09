@@ -65,6 +65,7 @@ use crate::api_error::ApiError;
 use crate::audio_profile::model::{AudioProfile, SourceKind, SpeakerRole};
 use crate::audio_profile::store::CurrentProfile;
 use crate::host_link::{LinkSnapshot, WireReply};
+use crate::model::ApiError as ModelError;
 use crate::model::{self, routing_view};
 use crate::DaemonState;
 
@@ -88,7 +89,23 @@ pub const NO_PLAN_RATE: &str = "the rt-host channels status does not report curr
 
 /// 组装 /api/routing 路由（挂到全局 auth 中间件之下）。
 pub fn routes() -> Router<Arc<DaemonState>> {
-    Router::new().route("/api/routing", get(get_routing))
+    Router::new().route("/api/routing", get(get_routing).put(put_routing))
+}
+
+/// PUT /api/routing：整表替换（乐观锁 + request_id 幂等 + 块边界落地）。
+pub(crate) async fn put_routing(
+    State(state): State<Arc<DaemonState>>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let worker = Arc::clone(&state);
+    // 编译 + prepare/commit 都是阻塞路径：放到 blocking 线程池。
+    match tokio::task::spawn_blocking(move || put_routing_sync(&worker, payload)).await {
+        Ok(Ok(body)) => (StatusCode::OK, Json(body)).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(join_error) => {
+            ApiError::internal(format!("routing write task failed: {join_error}")).into_response()
+        }
+    }
 }
 
 /// GET /api/routing：只读路由矩阵（`ok` 恒 true；拿不到的字段空 + `reasons`，不 500）。
@@ -243,7 +260,9 @@ fn compose(state: &DaemonState) -> Value {
     if let Some(error) = &model_snapshot.error {
         reasons.insert("model".to_string(), error.message());
     }
-    let model = &model_snapshot.model;
+    let mut model = model_snapshot.model.clone();
+    crate::model::ensure_structure(state, &mut model);
+    let model = &model;
     if model.cells.is_empty() {
         reasons.insert("routing".to_string(), NO_ROUTING_CONFIGURED.to_string());
     }
@@ -282,6 +301,227 @@ fn compose(state: &DaemonState) -> Value {
     body
 }
 
+// ---------------------------------------------------------------------------
+// PUT /api/routing：整表替换
+// ---------------------------------------------------------------------------
+
+/// PUT /api/routing 的同步主体（写入语义见 API-SPEC `4）。
+///
+/// - request_id 幂等：命中就原样返回首次响应并补 duplicate:true，不再编译/下发；
+/// - expected_version 乐观锁：与当前 config_version 不符 -> 409 version_conflict；
+/// - cells 是**整表**：请求里的数组就是最终路由表，没出现的格子等于不存在；
+/// - 校验失败（未知内容声道/输出通道、增益越界、重复格子）-> 422，且不做任何部分写入；
+/// - 落地是 prepare -> commit 两阶段，版本只在 commit 成功后 +1。
+fn put_routing_sync(state: &DaemonState, payload: Value) -> Result<Value, ModelError> {
+    let object = payload.as_object().ok_or_else(|| {
+        ModelError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "the request body must be a JSON object",
+        )
+    })?;
+    let request_id = optional_request_id(object)?;
+    if let Some(id) = &request_id {
+        if let Some(replay) = state.model().replay(id) {
+            return Ok(replay);
+        }
+    }
+    let snapshot = state.model().snapshot();
+    if let Some(expected) = object.get("expected_version") {
+        let expected = expected.as_u64().ok_or_else(|| {
+            ModelError::invalid_range(
+                "expected_version",
+                "expected_version must be an integer config_version",
+            )
+        })?;
+        if expected != snapshot.version() {
+            return Err(ModelError::version_conflict(expected, snapshot.version()));
+        }
+    }
+    let cells_value = object.get("cells").ok_or_else(|| {
+        ModelError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "missing field: cells (PUT /api/routing replaces the whole table; send [] to clear it)",
+        )
+        .with_field("cells")
+    })?;
+    let mut base = snapshot.model.clone();
+    crate::model::ensure_structure(state, &mut base);
+    let cells = parse_cells(cells_value, &base)?;
+    let changed = count_changed_cells(&snapshot.model.cells, &cells);
+    let mut candidate = base;
+    candidate.cells = cells;
+    candidate.normalize();
+    let applied = crate::model::apply_model(state, candidate)?;
+    let body = json!({
+        "ok": true,
+        "schema": SCHEMA,
+        "version": applied.model.version,
+        "config_version": applied.model.version,
+        "graph_id": applied.graph_id,
+        "apply_at": applied.apply_at,
+        "changed": changed,
+        "cells": crate::model::cells_json(&applied.model),
+        "latency": applied.latency,
+        "pending_draft": Value::Null,
+    });
+    if let Some(id) = request_id {
+        state.model().remember(&id, body.clone());
+    }
+    Ok(body)
+}
+
+/// request_id 字段（缺省/null 表示不做幂等；给了就必须是非空字符串）。
+fn optional_request_id(object: &Map<String, Value>) -> Result<Option<String>, ModelError> {
+    match object.get("request_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) if !id.trim().is_empty() => Ok(Some(id.trim().to_string())),
+        Some(_) => Err(ModelError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "field request_id must be a non-empty string",
+        )
+        .with_field("request_id")),
+    }
+}
+
+/// 解析并校验 cells（整表）。任何一条不合法都 422，且不做部分写入。
+fn parse_cells(
+    value: &Value,
+    model: &crate::model::Model,
+) -> Result<Vec<crate::model::Cell>, ModelError> {
+    use crate::model::{Cell, MAX_CELL_GAIN_DB, MIN_CELL_GAIN_DB};
+    let array = value.as_array().ok_or_else(|| {
+        ModelError::invalid_range(
+            "cells",
+            "cells must be an array of {in_channel, out_channel, gain_db, connected}",
+        )
+    })?;
+    let content_ids: Vec<&str> = model.content.iter().map(|c| c.id.as_str()).collect();
+    let mut cells: Vec<Cell> = Vec::with_capacity(array.len());
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    for (index, entry) in array.iter().enumerate() {
+        let field = format!("cells[{index}]");
+        let object = entry.as_object().ok_or_else(|| {
+            ModelError::invalid_range(field.to_string(), "each cell must be an object")
+        })?;
+        let in_channel = object
+            .get("in_channel")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                ModelError::invalid_range(
+                    format!("{field}.in_channel"),
+                    "in_channel must be a content channel id (c0..)",
+                )
+            })?;
+        if !content_ids.contains(&in_channel.as_str()) {
+            return Err(ModelError::invalid_range(
+                format!("{field}.in_channel"),
+                format!("unknown content channel {in_channel:?}; known: {content_ids:?}"),
+            ));
+        }
+        let out_channel = object
+            .get("out_channel")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                ModelError::invalid_range(
+                    format!("{field}.out_channel"),
+                    "out_channel must be an output channel id (motu:N)",
+                )
+            })?;
+        if model.channel(&out_channel).is_none() {
+            return Err(ModelError::invalid_range(
+                format!("{field}.out_channel"),
+                format!("unknown output channel {out_channel:?}"),
+            ));
+        }
+        if !seen.insert((in_channel.clone(), out_channel.clone())) {
+            return Err(ModelError::invalid_range(
+                field,
+                format!(
+                    "duplicate cell {in_channel} -> {out_channel}: a routing table holds at most one gain per pair"
+                ),
+            ));
+        }
+        let gain_db = object
+            .get("gain_db")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| {
+                ModelError::invalid_range(
+                    format!("{field}.gain_db"),
+                    "gain_db must be a number in [-60, 0] (-60 means connected but silent)",
+                )
+            })?;
+        if !(MIN_CELL_GAIN_DB..=MAX_CELL_GAIN_DB).contains(&gain_db) {
+            return Err(ModelError::invalid_range(
+                format!("{field}.gain_db"),
+                format!("gain_db {gain_db} is outside {MIN_CELL_GAIN_DB}..={MAX_CELL_GAIN_DB}"),
+            ));
+        }
+        let connected =
+            match object.get("connected") {
+                None => true,
+                Some(Value::Bool(connected)) => *connected,
+                Some(_) => return Err(ModelError::invalid_range(
+                    format!("{field}.connected"),
+                    "connected must be a boolean (disconnecting is connected:false, not gain -inf)",
+                )),
+            };
+        let previous = model
+            .cells
+            .iter()
+            .find(|cell| cell.in_channel == in_channel && cell.out_channel == out_channel);
+        let last_connected_gain_db = if connected {
+            Some(gain_db)
+        } else {
+            previous
+                .and_then(|cell| cell.last_connected_gain_db)
+                .or(Some(gain_db))
+        };
+        cells.push(Cell {
+            in_channel,
+            out_channel,
+            gain_db,
+            connected,
+            last_connected_gain_db,
+            connected_at_version: if connected {
+                Some(model.version)
+            } else {
+                previous.and_then(|cell| cell.connected_at_version)
+            },
+        });
+    }
+    Ok(cells)
+}
+
+/// 与旧表相比有多少条格子新增/删除/改了增益或连接状态。
+fn count_changed_cells(previous: &[crate::model::Cell], next: &[crate::model::Cell]) -> usize {
+    let mut changed = 0;
+    for cell in next {
+        match previous
+            .iter()
+            .find(|old| old.in_channel == cell.in_channel && old.out_channel == cell.out_channel)
+        {
+            Some(old)
+                if old.connected == cell.connected && (old.gain_db - cell.gain_db).abs() < 1e-9 => {
+            }
+            _ => changed += 1,
+        }
+    }
+    for old in previous {
+        if !next
+            .iter()
+            .any(|cell| old.in_channel == cell.in_channel && old.out_channel == cell.out_channel)
+        {
+            changed += 1;
+        }
+    }
+    changed
+}
+
 /// 把模型视图的键并进响应对象（新契约字段做加法，旧字段一个不删）。
 fn merge_object(target: &mut Value, addition: Value) {
     let (Value::Object(target), Value::Object(addition)) = (&mut *target, addition) else {
@@ -289,227 +529,6 @@ fn merge_object(target: &mut Value, addition: Value) {
     };
     for (key, value) in addition {
         target.insert(key, value);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    use khaen_host::EngineConfig;
-
-    use super::*;
-    use crate::model::{Cell, ContentChannel, Model};
-
-    /// 测试用临时目录（Drop 时递归删除）。
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            static COUNTER: AtomicU32 = AtomicU32::new(0);
-            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "khaen-daemon-routing-{}-{tag}-{unique}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// process 目标的 daemon 状态（不碰 socket/设备；state_dir 指向临时目录）。
-    fn state(tag: &str) -> (TempDir, DaemonState) {
-        let dir = TempDir::new(tag);
-        let build = DaemonState::new_with_auth(
-            EngineConfig {
-                block_frames: 128,
-                sample_rate: 48_000,
-                input_channels: 22,
-                output_channels: 22,
-            },
-            crate::auth::AuthConfig::for_tests(&dir.0),
-        )
-        .expect("daemon state");
-        let state = build.with_host_link(crate::host_link::HostLink::process());
-        (dir, state)
-    }
-
-    fn saved_model() -> Model {
-        let mut model = Model::empty(2);
-        model.content = vec![ContentChannel {
-            id: "c0".to_string(),
-            label: "L".to_string(),
-            stream_id: "aes67-1".to_string(),
-            channel_in_stream: 0,
-        }];
-        model.cells = vec![
-            Cell {
-                in_channel: "c0".to_string(),
-                out_channel: "motu:0".to_string(),
-                gain_db: -6.0,
-                connected: true,
-                last_connected_gain_db: Some(-6.0),
-                connected_at_version: Some(1),
-            },
-            Cell {
-                in_channel: "c0".to_string(),
-                out_channel: "motu:1".to_string(),
-                gain_db: -60.0,
-                connected: false,
-                last_connected_gain_db: Some(-3.0),
-                connected_at_version: Some(1),
-            },
-        ];
-        model
-    }
-
-    #[test]
-    fn empty_routing_table_is_not_an_error() {
-        let (_dir, state) = state("empty");
-        let body = compose(&state);
-        // 默认空路由表：200 + 空 cells + reason，不是 404/500。
-        assert_eq!(body["ok"], json!(true));
-        assert_eq!(body["schema"], json!(SCHEMA));
-        assert_eq!(body["cells"], json!([]));
-        assert_eq!(body["reasons"]["routing"], json!(NO_ROUTING_CONFIGURED));
-        // 新契约字段齐全（值来自空模型，不是编造）。
-        assert_eq!(body["inputs"], json!([]));
-        assert_eq!(body["outputs"], json!([]));
-        assert_eq!(body["pending_draft"], Value::Null);
-        assert_eq!(body["version"], json!(0));
-        assert_eq!(body["config_version"], json!(0));
-        // latency 为 null 只因为**这个测试用的是 process 目标**（没有 rt-host channels status，
-        // 拿不到 current.plan_rate）；生产 rt-host 可达时，即使 cells 为空也会给完整 latency
-        // 对象。null 不是空表的默认值——空表照样有通道数与预算。
-        assert_eq!(body["latency"], Value::Null);
-        assert!(body["reasons"]["latency"].is_string());
-        // 旧字段一个都没丢。
-        assert!(body["rows"].is_array());
-        assert!(body["columns"].is_array());
-        assert!(body["crosspoints"].is_array());
-        assert!(body["reasons"]["crosspoints"].is_string());
-    }
-
-    #[test]
-    fn saved_model_cells_keep_gain_when_disconnected() {
-        let (_dir, state) = state("saved");
-        state.model().save(saved_model()).expect("save model");
-        let body = compose(&state);
-        assert_eq!(body["cells"][0]["in_channel"], json!("c0"));
-        assert_eq!(body["cells"][0]["out_channel"], json!("motu:0"));
-        assert_eq!(body["cells"][0]["gain_db"], json!(-6.0));
-        assert_eq!(body["cells"][0]["connected"], json!(true));
-        // 断开只由 connected:false 表达，gain_db 用 last_connected_gain_db（不是 null）。
-        assert_eq!(body["cells"][1]["connected"], json!(false));
-        assert_eq!(body["cells"][1]["gain_db"], json!(-3.0));
-        assert_eq!(body["inputs"][0]["id"], json!("c0"));
-        assert_eq!(body["inputs"][0]["source"], json!("aes67-1:0"));
-        assert_eq!(body["outputs"], json!(["motu:0", "motu:1"]));
-        assert_eq!(body["reasons"].get("routing"), None);
-    }
-
-    /// 假 rt-host：只答 channels_status / status（不碰 socket、不碰设备）。
-    #[derive(Debug)]
-    struct FakeRtHost {
-        channels_status: Value,
-    }
-
-    impl crate::host_link::Transport for FakeRtHost {
-        fn exchange(
-            &self,
-            request: &Value,
-            _timeout: std::time::Duration,
-        ) -> Result<WireReply, crate::host_link::TransportError> {
-            match request.get("op").and_then(Value::as_str) {
-                Some("channels_status") => Ok(WireReply::Success(self.channels_status.clone())),
-                Some("status") => Ok(WireReply::Success(json!({
-                    "ok": true,
-                    "graph_id": "graph-demo",
-                    "actual_version": 7,
-                }))),
-                other => Ok(WireReply::Failure {
-                    code: "unsupported".to_string(),
-                    message: format!("op {other:?} is not served by this test rt-host"),
-                    body: json!({ "ok": false, "error": "unsupported" }),
-                }),
-            }
-        }
-    }
-
-    fn channels_status() -> Value {
-        json!({
-            "ok": true,
-            "input_mode": "aes67",
-            "current": {
-                "content_channels": 2,
-                "channels": 2,
-                "sample_rate": 48_000,
-                "block_frames": 128,
-                "plan_rate": 48_000,
-                "aes67_channels": 2,
-            },
-            "format": { "sample_rate": 48_000, "block_frames": 128 },
-            "device": { "name": "MOTU UltraLite-mk5", "state": "present" },
-        })
-    }
-
-    /// 带一条 FIR 分频（1024 taps）的模型：D_max = (1024-1)/2 = 511。
-    fn saved_model_with_fir() -> Model {
-        let mut model = saved_model();
-        model.channels[0].design = Some(crate::model::Design {
-            hpf_hz: 80.0,
-            hpf_type: crate::model::FilterType::Lr4,
-            lpf_hz: 0.0,
-            lpf_type: crate::model::FilterType::Lr4,
-            taps: Some(1024),
-            mode: crate::model::CrossoverMode::Fir,
-            source: crate::model::Source::Manual,
-            dc_blocker_enabled: true,
-            dc_blocker_hz: None,
-            auto_invert_disabled: false,
-        });
-        model
-    }
-
-    /// rt-host 可达时的完整响应（前端解析器用；测试里原样打印）。
-    #[test]
-    fn documented_response_shape() {
-        let (dir, state) = state("documented");
-        let link = crate::host_link::HostLink::with_transport(
-            crate::host_link::HostLinkConfig::rt_host("/nonexistent/test.sock"),
-            std::sync::Arc::new(FakeRtHost {
-                channels_status: channels_status(),
-            }),
-        );
-        let state = state.with_host_link(link);
-        state
-            .model()
-            .save(saved_model_with_fir())
-            .expect("save model");
-        let body = compose(&state);
-        assert_eq!(body["ok"], json!(true));
-        assert_eq!(body["config_version"], json!(0));
-        assert_eq!(body["cells"].as_array().map(Vec::len), Some(2));
-        // 空 cells 的 reasons 不应出现（有格子）。
-        assert_eq!(body["reasons"].get("routing"), None);
-        // 1024 taps 的 FIR：物理延迟 = D_max + 0 = 511；admission = 2*D_max = 1022
-        // （另一条 lane 的 protection.delay 补了整段 D_max）。
-        assert_eq!(body["latency"]["total_samples"], json!(511));
-        assert_eq!(body["latency"]["admission_samples"], json!(1022));
-        assert_eq!(body["latency"]["parts"]["crossover_samples"], json!(511));
-        assert_eq!(body["latency"]["parts"]["protection_samples"], json!(511));
-        assert_eq!(body["latency"]["delay_parts"]["align_samples"], json!(511));
-        assert_eq!(body["latency"]["delay_parts"]["user_ms"], json!(0.0));
-        assert_eq!(body["latency"]["total_ms"], json!(10.6));
-        println!("{}", serde_json::to_string_pretty(&body).expect("json"));
-        let _ = dir;
     }
 }
 
@@ -668,4 +687,284 @@ fn reasons_json(reasons: &BTreeMap<String, String>) -> Value {
         object.insert(path.clone(), Value::String(reason.clone()));
     }
     Value::Object(object)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use khaen_host::EngineConfig;
+
+    use super::*;
+    use crate::model::{Cell, ContentChannel, Model};
+
+    /// 测试用临时目录（Drop 时递归删除）。
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU32 = AtomicU32::new(0);
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "khaen-daemon-routing-{}-{tag}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// process 目标的 daemon 状态（不碰 socket/设备；state_dir 指向临时目录）。
+    fn state(tag: &str) -> (TempDir, DaemonState) {
+        let dir = TempDir::new(tag);
+        let build = DaemonState::new_with_auth(
+            EngineConfig {
+                block_frames: 128,
+                sample_rate: 48_000,
+                input_channels: 22,
+                output_channels: 22,
+            },
+            crate::auth::AuthConfig::for_tests(&dir.0),
+        )
+        .expect("daemon state");
+        let state = build.with_host_link(crate::host_link::HostLink::process());
+        (dir, state)
+    }
+
+    fn saved_model() -> Model {
+        let mut model = Model::empty(2);
+        model.content = vec![ContentChannel {
+            id: "c0".to_string(),
+            label: "L".to_string(),
+            stream_id: "aes67-1".to_string(),
+            channel_in_stream: 0,
+        }];
+        model.cells = vec![
+            Cell {
+                in_channel: "c0".to_string(),
+                out_channel: "motu:0".to_string(),
+                gain_db: -6.0,
+                connected: true,
+                last_connected_gain_db: Some(-6.0),
+                connected_at_version: Some(1),
+            },
+            Cell {
+                in_channel: "c0".to_string(),
+                out_channel: "motu:1".to_string(),
+                gain_db: -60.0,
+                connected: false,
+                last_connected_gain_db: Some(-3.0),
+                connected_at_version: Some(1),
+            },
+        ];
+        model
+    }
+
+    #[test]
+    fn empty_routing_table_is_not_an_error() {
+        let (_dir, state) = state("empty");
+        let body = compose(&state);
+        // 默认空路由表：200 + 空 cells + reason，不是 404/500。
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["schema"], json!(SCHEMA));
+        assert_eq!(body["cells"], json!([]));
+        assert_eq!(body["reasons"]["routing"], json!(NO_ROUTING_CONFIGURED));
+        // 新契约字段齐全：内容声道为空（没有 cells 就没有输入），但输出通道按**运行期 DAC 数**
+        // 建骨架列出（结构事实，不是编造的路由）；cells 仍然是空数组。
+        assert_eq!(body["inputs"], json!([]));
+        assert_eq!(body["outputs"].as_array().map(Vec::len), Some(22));
+        assert_eq!(body["outputs"][0], json!("motu:0"));
+        assert_eq!(body["pending_draft"], Value::Null);
+        assert_eq!(body["version"], json!(0));
+        assert_eq!(body["config_version"], json!(0));
+        // latency 为 null 只因为**这个测试用的是 process 目标**（没有 rt-host channels status，
+        // 拿不到 current.plan_rate）；生产 rt-host 可达时，即使 cells 为空也会给完整 latency
+        // 对象。null 不是空表的默认值——空表照样有通道数与预算。
+        assert_eq!(body["latency"], Value::Null);
+        assert!(body["reasons"]["latency"].is_string());
+        // 旧字段一个都没丢。
+        assert!(body["rows"].is_array());
+        assert!(body["columns"].is_array());
+        assert!(body["crosspoints"].is_array());
+        assert!(body["reasons"]["crosspoints"].is_string());
+    }
+
+    #[test]
+    fn saved_model_cells_keep_gain_when_disconnected() {
+        let (_dir, state) = state("saved");
+        state.model().save(saved_model()).expect("save model");
+        let body = compose(&state);
+        assert_eq!(body["cells"][0]["in_channel"], json!("c0"));
+        assert_eq!(body["cells"][0]["out_channel"], json!("motu:0"));
+        assert_eq!(body["cells"][0]["gain_db"], json!(-6.0));
+        assert_eq!(body["cells"][0]["connected"], json!(true));
+        // 断开只由 connected:false 表达，gain_db 用 last_connected_gain_db（不是 null）。
+        assert_eq!(body["cells"][1]["connected"], json!(false));
+        assert_eq!(body["cells"][1]["gain_db"], json!(-3.0));
+        assert_eq!(body["inputs"][0]["id"], json!("c0"));
+        assert_eq!(body["inputs"][0]["source"], json!("aes67-1:0"));
+        assert_eq!(body["outputs"], json!(["motu:0", "motu:1"]));
+        assert_eq!(body["reasons"].get("routing"), None);
+    }
+
+    /// PUT：整表替换 + 版本 +1 + request_id 幂等 + 乐观锁（process 目标，真实两阶段）。
+    #[test]
+    fn put_replaces_the_table_and_bumps_the_version() {
+        let (_dir, state) = state("put");
+        // 空表也是合法写入：编译成“显式空 content/routing + 恒等 matrix”，引擎全静音。
+        let body = put_routing_sync(
+            &state,
+            json!({ "request_id": "req-1", "expected_version": 0, "cells": [] }),
+        )
+        .expect("PUT an empty table");
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["config_version"], json!(1));
+        assert_eq!(body["version"], json!(1));
+        assert_eq!(body["cells"], json!([]));
+        assert_eq!(body["changed"], json!(0));
+        assert_eq!(body["duplicate"], Value::Null);
+        // 幂等：同一 request_id 重放首次响应，不再下发、不再 +1。
+        let replay = put_routing_sync(
+            &state,
+            json!({ "request_id": "req-1", "expected_version": 0, "cells": [] }),
+        )
+        .expect("replay");
+        assert_eq!(replay["duplicate"], json!(true));
+        assert_eq!(replay["config_version"], json!(1));
+        assert_eq!(state.model().version(), 1);
+        // 乐观锁：旧版本 -> 409 version_conflict（带 expected/actual）。
+        let stale = put_routing_sync(
+            &state,
+            json!({ "request_id": "req-2", "expected_version": 0, "cells": [] }),
+        )
+        .expect_err("stale expected_version must be rejected");
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        assert_eq!(stale.code(), "version_conflict");
+    }
+
+    /// PUT 的校验失败必须 422 且**不改任何状态**（不做部分写入）。
+    #[test]
+    fn put_rejects_unknown_channels_without_writing() {
+        let (_dir, state) = state("put-invalid");
+        let unknown = put_routing_sync(
+            &state,
+            json!({ "cells": [{ "in_channel": "c9", "out_channel": "motu:0", "gain_db": -6.0, "connected": true }] }),
+        )
+        .expect_err("unknown content channel");
+        assert_eq!(unknown.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(unknown.code(), "invalid_range");
+        assert_eq!(state.model().version(), 0);
+        let out_of_range = put_routing_sync(
+            &state,
+            json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": 3.0, "connected": true }] }),
+        )
+        .expect_err("gain above 0");
+        assert_eq!(out_of_range.code(), "invalid_range");
+        assert_eq!(state.model().version(), 0);
+        assert!(!state.model().snapshot().exists);
+    }
+
+    /// 假 rt-host：只答 channels_status / status（不碰 socket、不碰设备）。
+    #[derive(Debug)]
+    struct FakeRtHost {
+        channels_status: Value,
+    }
+
+    impl crate::host_link::Transport for FakeRtHost {
+        fn exchange(
+            &self,
+            request: &Value,
+            _timeout: std::time::Duration,
+        ) -> Result<WireReply, crate::host_link::TransportError> {
+            match request.get("op").and_then(Value::as_str) {
+                Some("channels_status") => Ok(WireReply::Success(self.channels_status.clone())),
+                Some("status") => Ok(WireReply::Success(json!({
+                    "ok": true,
+                    "graph_id": "graph-demo",
+                    "actual_version": 7,
+                }))),
+                other => Ok(WireReply::Failure {
+                    code: "unsupported".to_string(),
+                    message: format!("op {other:?} is not served by this test rt-host"),
+                    body: json!({ "ok": false, "error": "unsupported" }),
+                }),
+            }
+        }
+    }
+
+    fn channels_status() -> Value {
+        json!({
+            "ok": true,
+            "input_mode": "aes67",
+            "current": {
+                "content_channels": 2,
+                "channels": 2,
+                "sample_rate": 48_000,
+                "block_frames": 128,
+                "plan_rate": 48_000,
+                "aes67_channels": 2,
+            },
+            "format": { "sample_rate": 48_000, "block_frames": 128 },
+            "device": { "name": "MOTU UltraLite-mk5", "state": "present" },
+        })
+    }
+
+    /// 带一条 FIR 分频（1024 taps）的模型：D_max = (1024-1)/2 = 511。
+    fn saved_model_with_fir() -> Model {
+        let mut model = saved_model();
+        model.channels[0].design = Some(crate::model::Design {
+            hpf_hz: 80.0,
+            hpf_type: crate::model::FilterType::Lr4,
+            lpf_hz: 0.0,
+            lpf_type: crate::model::FilterType::Lr4,
+            taps: Some(1024),
+            mode: crate::model::CrossoverMode::Fir,
+            source: crate::model::Source::Manual,
+            dc_blocker_enabled: true,
+            dc_blocker_hz: None,
+            auto_invert_disabled: false,
+        });
+        model
+    }
+
+    /// rt-host 可达时的完整响应（前端解析器用；测试里原样打印）。
+    #[test]
+    fn documented_response_shape() {
+        let (dir, state) = state("documented");
+        let link = crate::host_link::HostLink::with_transport(
+            crate::host_link::HostLinkConfig::rt_host("/nonexistent/test.sock"),
+            std::sync::Arc::new(FakeRtHost {
+                channels_status: channels_status(),
+            }),
+        );
+        let state = state.with_host_link(link);
+        state
+            .model()
+            .save(saved_model_with_fir())
+            .expect("save model");
+        let body = compose(&state);
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["config_version"], json!(0));
+        assert_eq!(body["cells"].as_array().map(Vec::len), Some(2));
+        // 空 cells 的 reasons 不应出现（有格子）。
+        assert_eq!(body["reasons"].get("routing"), None);
+        // 1024 taps 的 FIR：物理延迟 = D_max + 0 = 511；admission = 2*D_max = 1022
+        // （另一条 lane 的 protection.delay 补了整段 D_max）。
+        assert_eq!(body["latency"]["total_samples"], json!(511));
+        assert_eq!(body["latency"]["admission_samples"], json!(1022));
+        assert_eq!(body["latency"]["parts"]["crossover_samples"], json!(511));
+        assert_eq!(body["latency"]["parts"]["protection_samples"], json!(511));
+        assert_eq!(body["latency"]["delay_parts"]["align_samples"], json!(511));
+        assert_eq!(body["latency"]["delay_parts"]["user_ms"], json!(0.0));
+        assert_eq!(body["latency"]["total_ms"], json!(10.6));
+        println!("{}", serde_json::to_string_pretty(&body).expect("json"));
+        let _ = dir;
+    }
 }

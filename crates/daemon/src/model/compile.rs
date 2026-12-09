@@ -748,9 +748,13 @@ fn iir_peq(
     if is_sub_role(channel.role.as_deref()) {
         let dc_hz = design.dc_blocker_hz.unwrap_or(DEFAULT_DC_BLOCKER_HZ);
         if design.dc_blocker_enabled && dc_hz > 0.0 {
-            let section = biquad(dc_hz, 0.7071, sample_rate, true).map_err(|message| {
-                CompileError::crossover(format!("channels[{}].dc_blocker_hz", channel.id), message)
-            })?;
+            let section = biquad(dc_hz, std::f64::consts::FRAC_1_SQRT_2, sample_rate, true)
+                .map_err(|message| {
+                    CompileError::crossover(
+                        format!("channels[{}].dc_blocker_hz", channel.id),
+                        message,
+                    )
+                })?;
             check_stable(&section, &channel.id, "dc_blocker_hz")?;
             sections.push(section);
         }
@@ -864,7 +868,7 @@ fn biquad_limits(cutoff_hz: f64, sample_rate: f64) -> Result<(), String> {
 /// RBJ cookbook biquad（a0 归一化；Direct Form I 系数）。
 fn biquad(f0: f64, q: f64, sample_rate: f64, highpass: bool) -> Result<PeqSection, String> {
     biquad_limits(f0, sample_rate)?;
-    if !(q > 0.0) || !q.is_finite() {
+    if q <= 0.0 || !q.is_finite() {
         return Err(format!("Q {q} must be positive"));
     }
     let w0 = 2.0 * std::f64::consts::PI * f0 / sample_rate;
@@ -1330,7 +1334,9 @@ mod tests {
         assert_eq!(lr4.len(), 2);
         for stage in &lr4 {
             match stage {
-                IirStage::Biquad(q) => assert!((q - 0.707_106_78).abs() < 1e-6, "Q={q}"),
+                IirStage::Biquad(q) => {
+                    assert!((q - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6, "Q={q}")
+                }
                 other => panic!("LR4 must be biquads, got {other:?}"),
             }
         }
@@ -1408,7 +1414,7 @@ mod tests {
         let latency = latency_of_model(&model, 2, 48_000);
         // 10 ms = 480 样本；物理 = D_max + user，admission = D_max + matrix + max(protection)。
         assert_eq!(latency.total_samples, 511 + 480);
-        assert_eq!(latency.admission_samples, 511 + 0 + 991);
+        assert_eq!(latency.admission_samples, 511 + 991);
         assert_eq!(latency.user_delay_ms, 10.0);
         let json = latency.to_json();
         assert_eq!(json["total_samples"], json!(991));
@@ -1421,29 +1427,35 @@ mod tests {
     /// 那等于“没有 cells 却把输入接到了输出”——隐式路由。这里锁住：段必须在、条目必须空。
     #[test]
     fn empty_model_compiles_to_explicit_empty_sections() {
-        let model = Model::empty(2);
+        let model = Model::empty(22);
         let config = CompileConfig {
             block_frames: 128,
             sample_rate: 48_000,
-            input_channels: 2,
-            dac_channels: 2,
+            input_channels: 22,
+            dac_channels: 22,
             streams: Vec::new(),
         };
         let compiled = compile(&model, &config).expect("an empty routing table must still compile");
         assert_eq!(compiled.folds, 0);
         let plan = khaen_core::plan::Plan::decode(&compiled.bytes).expect("decode");
+        // canonical 往返必须逐字节一致（设备侧用同一份编码器；不一致说明模型里有非规范形态）。
+        assert_eq!(
+            plan.encode(),
+            compiled.bytes,
+            "canonical roundtrip must be byte-identical"
+        );
         let content = plan
             .content
             .as_ref()
             .expect("content section must be explicit");
         assert!(content.folds.is_empty(), "no cells -> no folds");
-        assert_eq!(content.in_channels, 2);
-        assert_eq!(content.out_lanes, 2);
+        assert_eq!(content.in_channels, 22);
+        assert_eq!(content.out_lanes, 22);
         let routing = plan
             .routing
             .as_ref()
             .expect("routing section must be explicit");
-        assert_eq!(routing.dac_channels, 2);
+        assert_eq!(routing.dac_channels, 22);
         assert!(routing.routes.is_empty(), "no folds -> no routes");
         // 其它段：matrix 必须显式（admission 缺它就 missing_matrix 拒收），恒等形状；
         // protection 恒有（空保护项 = bypass）；crossover 只有 FIR 分频才出现（整段直通）。
@@ -1451,13 +1463,17 @@ mod tests {
             .matrix
             .as_ref()
             .expect("matrix section must be explicit");
-        assert_eq!(matrix.rows, 2);
-        assert_eq!(matrix.cols, 2);
+        assert_eq!(matrix.rows, 22);
+        assert_eq!(matrix.cols, 22);
         assert_eq!(
             (matrix.taps, matrix.decimation, matrix.interpolation),
             (1, 1, 1)
         );
-        assert_eq!(matrix.coeffs, vec![1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(matrix.coeffs.len(), 22 * 22, "22x22x1 = 484 f32");
+        for lane in 0..22usize {
+            assert_eq!(matrix.coeffs[lane * 22 + lane], 1.0);
+            assert_eq!(matrix.coeffs[lane * 22 + (lane + 1) % 22], 0.0);
+        }
         assert!(plan.protection.is_some());
         assert!(plan.crossover.is_none());
         // 空方案必须过 admission（否则“删光路由”这个合法操作会被预算层拒收）。
@@ -1468,6 +1484,20 @@ mod tests {
             "an empty routing table must pass admission, got {:?}",
             admission.rejections
         );
+        let budget = &admission.budget;
+        println!(
+            "empty plan (22 lanes): lanes={} dac={} coeffs={} state={} latency={} mem={}B",
+            budget.lanes,
+            budget.dac_channels,
+            budget.coefficients,
+            budget.state_samples,
+            budget.latency_samples,
+            budget.memory_bytes
+        );
+        assert_eq!(budget.lanes, 22);
+        assert_eq!(budget.dac_channels, 22);
+        assert_eq!(budget.coefficients, 484);
+        assert_eq!(budget.latency_samples, 0);
     }
 
     /// 有 fold 时 routing 必须是 identity（lane i -> dac i），否则 fold 到不了 DAC。

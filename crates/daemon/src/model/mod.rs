@@ -37,7 +37,9 @@ use crate::DaemonState;
 pub mod compile;
 pub mod store;
 
-pub use compile::{compile, CompileConfig, CompileError, Compiled, Latency, Note};
+pub use compile::{
+    compile, latency_of_model, CompileConfig, CompileError, Compiled, Latency, Note,
+};
 pub use store::{ModelStore, StoreError};
 
 /// model.json 的 schema。
@@ -814,6 +816,217 @@ impl IntoResponse for ApiError {
 }
 
 // ---------------------------------------------------------------------------
+// 写路径：编译 -> 下发（prepare/commit）-> 版本 +1
+// ---------------------------------------------------------------------------
+
+/// 模型从未配置过输出通道时的**结构**初始化：按运行期 DAC 数建 motu:0..N-1 骨架。
+///
+/// 这不是路由兜底，也不违反“空 cells 就是静音”：cells 仍然为空（静音），只是让通道 id
+/// 与 attr 有地方可写、GET 能列出真实 DAC 数。已经配过通道（dac_channels > 0）的模型一律不动。
+pub fn ensure_structure(state: &DaemonState, model: &mut Model) {
+    if !model.channels.is_empty() || model.dac_channels > 0 {
+        return;
+    }
+    let (runtime, _) = probe_runtime(state);
+    let Some(runtime) = runtime else { return };
+    if runtime.dac_channels == 0 {
+        return;
+    }
+    model.dac_channels = runtime.dac_channels;
+    model.ensure_channels();
+}
+
+/// 一次成功落地后的结果（PUT 响应要用的字段）。
+#[derive(Debug, Clone)]
+pub struct Applied {
+    /// 已生效并落盘的模型（version 已 +1）。
+    pub model: Model,
+    /// 方案 graph_id。
+    pub graph_id: String,
+    /// 块边界说明（取 commit 回执的 applied_block，拿不到给稳定字符串）。
+    pub apply_at: Value,
+    /// 延迟派生对象（与 GET 同口径，采样率取同一份运行期快照）。
+    pub latency: Value,
+}
+
+/// 把候选模型编译成方案并在块边界落地，成功后 config_version +1。
+///
+/// 顺序（失败不留半截状态）：
+/// 1. 编译（纯校验 + 生成字节，不改变任何状态）；
+/// 2. 内容寻址落盘 + prepare（草稿，不改变正在跑的音频）；
+/// 3. 写 model.json（版本不变）；
+/// 4. commit（块边界换图）；
+/// 5. 成功 -> 版本 +1 再写一次；失败 -> 把 model.json 恢复成提交前的模型。
+///
+/// 任何一步失败都返回结构化 ApiError，绝不假装成功。
+pub fn apply_model(state: &DaemonState, candidate: Model) -> Result<Applied, ApiError> {
+    let (runtime, probe_reasons) = probe_runtime(state);
+    let Some(runtime) = runtime else {
+        let detail = probe_reasons
+            .get("runtime")
+            .cloned()
+            .unwrap_or_else(|| "runtime format is unknown".to_string());
+        return Err(ApiError::device_offline(format!(
+            "the runtime format (block_frames/sample_rate/channels) is unknown, so the model cannot be compiled: {detail}"
+        )));
+    };
+    let config = runtime.compile_config();
+    let compiled = compile(&candidate, &config).map_err(|error| {
+        let mut api = ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            error.code,
+            error.message.clone(),
+        );
+        if let Some(field) = &error.field {
+            api = api.with_field(field.clone());
+        }
+        api
+    })?;
+
+    let previous = state.model().snapshot().model;
+    let now = crate::status::rfc3339_utc(std::time::SystemTime::now());
+    let (record, _fresh) = state
+        .plans()
+        .store_upload(&compiled.bytes, &now)
+        .map_err(|error| ApiError::internal(error.message()))?;
+    let Some(plan_path) = record.path.clone() else {
+        return Err(ApiError::internal(
+            "the compiled plan has no local path: prepare needs a file the control plane can read",
+        ));
+    };
+    let token = prepare_plan(state, &plan_path, &record.sha256)?;
+
+    // 下发前的状态先落盘（版本不变）：这时音频还没换图。
+    let mut staged = candidate.clone();
+    staged.updated_at = Some(now.clone());
+    state
+        .model()
+        .save(staged.clone())
+        .map_err(|error| ApiError::internal(error.message()))?;
+
+    let receipt = match commit_plan(state, &token) {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            // 回滚：磁盘与内存都回到提交前的模型（版本不变）。
+            let _ = state.model().save(previous.clone());
+            return Err(error);
+        }
+    };
+
+    let mut applied = staged;
+    applied.version = previous.version.saturating_add(1);
+    let applied = state
+        .model()
+        .save(applied)
+        .map_err(|error| ApiError::apply_failed(error.message()))?;
+
+    let apply_at = receipt
+        .get("applied_block")
+        .or_else(|| receipt.get("block"))
+        .cloned()
+        .filter(|value| !value.is_null())
+        .unwrap_or_else(|| json!("next-block-boundary"));
+    let latency = latency_of_model(&applied, applied.dac_channels, runtime.sample_rate).to_json();
+    Ok(Applied {
+        model: applied,
+        graph_id: record.graph_id,
+        apply_at,
+        latency,
+    })
+}
+
+/// 第一阶段：prepare（草稿；process 目标走进程内控制面，rt-host 走控制 socket）。
+fn prepare_plan(
+    state: &DaemonState,
+    plan_path: &std::path::Path,
+    sha256: &str,
+) -> Result<String, ApiError> {
+    let path = plan_path.to_string_lossy().to_string();
+    match state.host_link().target() {
+        Target::Process => {
+            let body = state
+                .control()
+                .prepare_json(&path, sha256)
+                .map_err(|error| {
+                    ApiError::device_offline(format!("prepare rejected: {error:?}"))
+                })?;
+            token_of(&body)
+                .ok_or_else(|| ApiError::internal("prepare answered ok without an engine_token"))
+        }
+        Target::RtHost => {
+            let reply = state.host_link().call(json!({
+                "op": "prepare",
+                "plan_path": path,
+                "plan_sha256": sha256,
+            }));
+            match reply {
+                Ok(WireReply::Success(body)) => token_of(&body).ok_or_else(|| {
+                    ApiError::internal("rt-host prepare answered ok without an engine_token")
+                }),
+                Ok(WireReply::Failure {
+                    code,
+                    message,
+                    body,
+                    ..
+                }) => Err(control_failure(&code, &message, &body, "prepare")),
+                Err(error) => Err(ApiError::device_offline(format!(
+                    "rt-host control socket is unavailable for prepare: {}",
+                    error.message
+                ))),
+            }
+        }
+    }
+}
+
+/// 第二阶段：commit（块边界换图）。
+fn commit_plan(state: &DaemonState, token: &str) -> Result<Value, ApiError> {
+    match state.host_link().target() {
+        Target::Process => state
+            .control()
+            .commit_json(token)
+            .map_err(|error| ApiError::apply_failed(format!("commit rejected: {error:?}"))),
+        Target::RtHost => match state
+            .host_link()
+            .call(json!({ "op": "commit", "engine_token": token }))
+        {
+            Ok(WireReply::Success(body)) => Ok(body),
+            Ok(WireReply::Failure {
+                code,
+                message,
+                body,
+                ..
+            }) => Err(control_failure(&code, &message, &body, "commit")),
+            Err(error) => Err(ApiError::device_offline(format!(
+                "rt-host control socket is unavailable for commit: {}",
+                error.message
+            ))),
+        },
+    }
+}
+
+fn token_of(body: &Value) -> Option<String> {
+    body.get("engine_token")
+        .or_else(|| body.get("token"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// 控制面业务失败 -> 结构化 ApiError（状态码按既有错误码表映射）。
+fn control_failure(code: &str, message: &str, body: &Value, phase: &str) -> ApiError {
+    let (status, api_code) = match code {
+        "admission_rejected" => (StatusCode::CONFLICT, "admission_rejected"),
+        "engine_token_invalid" | "no_draft" => (StatusCode::CONFLICT, "engine_token_invalid"),
+        "bad_request" => (StatusCode::BAD_REQUEST, "bad_request"),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "apply_failed"),
+    };
+    ApiError::new(status, api_code, message.to_string()).with_details(json!({
+        "phase": phase,
+        "control_code": code,
+        "control_body": body,
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // 运行期格式 / 流表探测
 // ---------------------------------------------------------------------------
 
@@ -857,7 +1070,7 @@ pub fn probe_runtime(state: &DaemonState) -> (Option<Runtime>, BTreeMap<String, 
     let mut streams_reason: Option<String> = None;
     let runtime = if state.host_link().target() == Target::Process {
         let config = state.engine_config();
-        let (streams, reason) = streams_for(&state, config.input_channels as u16);
+        let (streams, reason) = streams_for(state, config.input_channels as u16);
         streams_reason = reason;
         Some(Runtime {
             block_frames: config.block_frames as u32,
@@ -899,7 +1112,7 @@ pub fn probe_runtime(state: &DaemonState) -> (Option<Runtime>, BTreeMap<String, 
         match (input_channels, dac_channels, sample_rate, block_frames) {
             (Some(input_channels), Some(dac_channels), Some(sample_rate), Some(block_frames)) => {
                 let (streams, reason) =
-                    streams_for(&state, aes67_channels.unwrap_or(input_channels));
+                    streams_for(state, aes67_channels.unwrap_or(input_channels));
                 streams_reason = reason;
                 Some(Runtime {
                     block_frames,
@@ -1182,6 +1395,25 @@ pub fn attr_json(channel: &Channel, sample_rate: Option<u32>) -> (Value, Map<Str
     (attr, missing)
 }
 
+/// 路由格子数组（PUT /api/routing 的回执与 GET 的 cells 共用同一形状）。
+pub fn cells_json(model: &Model) -> Value {
+    Value::Array(
+        model
+            .cells
+            .iter()
+            .map(|cell| {
+                json!({
+                    "in_channel": cell.in_channel,
+                    "out_channel": cell.out_channel,
+                    // 断开时返回最后一次连接值（不是 null，也不是 -60 假值）。
+                    "gain_db": compile::round1(cell.display_gain_db()),
+                    "connected": cell.connected,
+                })
+            })
+            .collect(),
+    )
+}
+
 /// GET /api/channels 的 channels 数组 + 缺失原因（reasons 用 attr.<id>.<field> 键）。
 pub fn channels_array(
     model: &Model,
@@ -1229,18 +1461,7 @@ pub fn routing_view(model: &Model, graph_id: Option<&str>, latency: Option<Value
         .iter()
         .map(|channel| json!(channel.id))
         .collect();
-    let cells: Vec<Value> = model
-        .cells
-        .iter()
-        .map(|cell| {
-            json!({
-                "in_channel": cell.in_channel,
-                "out_channel": cell.out_channel,
-                "gain_db": compile::round1(cell.display_gain_db()),
-                "connected": cell.connected,
-            })
-        })
-        .collect();
+    let cells = cells_json(model);
     json!({
         "graph_id": graph_id,
         "version": model.version,
