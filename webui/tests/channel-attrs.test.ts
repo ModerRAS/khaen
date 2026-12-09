@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { ApiError } from '../src/api/client.ts'
-import { parseChannelAttrs } from '../src/api/channelAttrs.ts'
+import { isInverted, parseChannelAttrs } from '../src/api/channelAttrs.ts'
 
 /** 形状按 daemon 0552bbf 的说明构造；真实样例到达后替换。 */
 const REAL = {
@@ -89,4 +89,23 @@ test('非对象回执抛 invalid_response', () => {
   assert.throws(() => parseChannelAttrs(null), (error: unknown) => {
     return error instanceof ApiError && error.code === 'invalid_response'
   })
+})
+
+test('⚠️ 真值陷阱：−1 必须判“反相”，不能被 Boolean(−1)=true 读成正相', () => {
+  // 这条测试就是防 Boolean(polarity) 写法：
+  assert.equal(Boolean(-1), true) // 说明为什么不能用 truthiness
+  assert.equal(isInverted(-1), true)
+  assert.equal(isInverted(1), false)
+  assert.equal(isInverted(null), false)
+})
+
+test('解析后的极性只可能是 ±1 或 null，不会变成布尔', () => {
+  const snapshot = parseChannelAttrs({
+    channels: [{ id: 'c', attr: { polarity_user: -1, polarity_effective: -1 } }]
+  })
+  const attr = snapshot.rows[0].attr
+  assert.ok(attr)
+  assert.equal(typeof attr.polarity_user, 'number')
+  assert.equal(attr.polarity_user, -1)
+  assert.equal(isInverted(attr.polarity_effective), true)
 })

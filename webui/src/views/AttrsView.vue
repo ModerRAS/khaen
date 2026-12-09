@@ -15,7 +15,12 @@ import { Refresh } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import PanelCard from '@/components/PanelCard.vue'
 import { ApiError } from '@/api/client'
-import { fetchChannelAttrs, type ChannelAttrRow, type ChannelAttrsSnapshot } from '@/api/channelAttrs'
+import {
+  fetchChannelAttrs,
+  isInverted,
+  type ChannelAttrRow,
+  type ChannelAttrsSnapshot
+} from '@/api/channelAttrs'
 
 const { t } = useI18n({ useScope: 'global' })
 
@@ -31,7 +36,7 @@ function polarityText(value: 1 | -1 | null): string {
   if (value === null) {
     return t('attrsPage.missing')
   }
-  return value === -1 ? t('attrsPage.polarity.inverted') : t('attrsPage.polarity.normal')
+  return isInverted(value) ? t('attrsPage.polarity.inverted') : t('attrsPage.polarity.normal')
 }
 
 function numText(value: number | null, digits = 1): string {
@@ -142,7 +147,7 @@ onMounted(load)
                   {{ polarityText(row.attr.polarity_crossover) }}
                   <span v-if="row.attr.polarity_auto_inverted" class="tag">{{ t('attrsPage.autoInverted') }}</span>
                 </td>
-                <td :class="row.attr.polarity_effective === -1 ? 'pol--inv' : 'pol--pos'">
+                <td :class="isInverted(row.attr.polarity_effective) ? 'pol--inv' : 'pol--pos'">
                   {{ polarityText(row.attr.polarity_effective) }}
                 </td>
                 <td>{{ numText(row.attr.delay_ms, 2) }}</td>

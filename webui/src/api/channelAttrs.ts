@@ -30,6 +30,16 @@ export interface ChannelAttr {
   source: string | null
 }
 
+/**
+ * 极性是否为“反相”。
+ *
+ * ⚠️ 反面模式：不要写 `Boolean(polarity)` 或 `if (polarity)` —— `Boolean(-1) === true`，
+ * 会把“反相”判成“正相”，界面看起来一切正常，实际全错。极性是 ±1 的**符号**，不是布尔。
+ */
+export function isInverted(value: Polarity | null | undefined): boolean {
+  return value === -1
+}
+
 export interface ChannelAttrRow {
   id: string
   sink_id: string | null
