@@ -66,6 +66,22 @@ pub const PLANT_DESIGN_BAND_HZ: (f64, f64) = (50.0, 200.0);
 /// 互相关的默认最小变换长度（2^21；与 Python 的 `1<<21` 同值）。
 pub const PLANT_ONSET_NFFT: usize = 1 << 21;
 
+/// 播放栅格模式下的默认前置余量（帧）。
+///
+/// 含义：切窗起点取 `onsets[0] + k*period - pre_roll_frames`。为什么必须往回退一段：
+///
+/// 1. **0 号喇叭不一定最早到**。`common = onsets[0]` 只是"检测到的第一段"，它自己
+///    含 0 号喇叭的传播延迟；若别的喇叭更早到（离麦更近），它的直达声会落在
+///    窗口起点**之前**而被切掉，那段 H 的幅度和相位都会坏。
+/// 2. **互相关定位本身有偏差**。2026-12-09 实测（PL4/PL6，48 kHz）：
+///    检测起点相对理想 5 s 栅格的累计偏差到 −765 样本；跨喇叭真实传播时延
+///    展布 17 ms ≈ 816 样本。两者相加约 1.6 k，2048 留了约 30% 余量。
+///
+/// 这个余量是**公共常数**：所有喇叭同样后移，在"相对"设计里完全抵消
+/// （`sum_l H_l` 只差一个共同的线性相位 `e^{-j2πf·pre_roll/sr}`），
+/// 因此不会引入偏差——它只影响"窗里放得下多少尾音"。
+pub const PLANT_PRE_ROLL_FRAMES: usize = 2048;
+
 /// plant 构建配置。
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlantConfig {
@@ -88,6 +104,38 @@ pub struct PlantConfig {
     pub onset_nfft: usize,
     /// 每只喇叭对应的播放通道（写进产物，供渲染侧对应）。
     pub speaker_channels: Vec<usize>,
+    /// 播放栅格周期（s）。默认 `None`。
+    ///
+    /// # `None`（旧行为，**有缺陷**）
+    ///
+    /// **NOTE(legacy-defect)**：逐喇叭用互相关检测到的起点切窗，等价于把每只喇叭的
+    /// 相位零点都重置到它**自己**的检测起点。于是喇叭之间真实的传播时延被抹掉，
+    /// 窗里只剩下「检测误差」这一点残差。后果：
+    ///
+    /// - 幅度 `|H|` 不受影响（每段都是「扫频 ⊛ 房间 IR」，与窗口起点无关）；
+    /// - `sum_l H_l` 不再等于「7 只同时播放」时的传递函数，**MIMO 的相位预测无效**。
+    ///
+    /// 2026-12-09 实测（mic0/UMIK，50–200 Hz，PL4/PL6）：`sum_l H_l` 与真实同时播放
+    /// 相差 **9.3 dB / 15.0 dB**，形状相关 **0.403 / 0.259**。
+    /// 真机上 MIMO/sysIR 设计在仿真里 J 很小、上机却失效，这就是根因之一。
+    ///
+    /// # `Some(period)`（栅格模式）
+    ///
+    /// 所有喇叭共用同一个时间零点（`onsets[0]`），按录好的播放栅格切窗：
+    /// `start_k = onsets[0] + round(k*period*sr) - pre_roll_frames`。
+    /// 于是窗内每只喇叭的 IR 起点 = 它的真实传播延迟 + 同一个常数
+    /// （`pre_roll_frames` 减去播放起点相对 `onsets[0]` 的偏差）；公共常数在相对设计里
+    /// 抵消，`sum_l H_l` 恢复成真实同时播放的响应（只差一个公共线性相位）。
+    ///
+    /// 前提：录音确实是按这个周期播放的。`tmp/_lead/bench/mk_plant3.py` 写出的
+    /// `play_plant3.wav` 段长 = 144000 扫频 + 96000 间隔 = 240000 样本 = **5.000 s**，
+    /// 所以 7 段 plant 采集就是 `period = 5.0`；换成别的播放器/间隔就必须改这个值。
+    pub play_period_seconds: Option<f64>,
+    /// 栅格模式下的前置余量（帧）。`play_period_seconds` 为 `None` 时忽略。
+    ///
+    /// 必须覆盖「跨喇叭传播时延展布 + 互相关定位偏差」，见 [`PLANT_PRE_ROLL_FRAMES`]。
+    /// 默认 2048 样本 = 42.7 ms @48 kHz。
+    pub pre_roll_frames: usize,
 }
 
 impl Default for PlantConfig {
@@ -101,6 +149,10 @@ impl Default for PlantConfig {
             min_gap_seconds: PLANT_ONSET_MIN_GAP_SECONDS,
             onset_nfft: PLANT_ONSET_NFFT,
             speaker_channels: PLANT_SPEAKER_CHANNELS.to_vec(),
+            // 默认保持旧行为：不能悄悄改掉既有 plant 产物的语义。
+            // 需要正确时基的调用方必须显式给 Some(period)，并把这两个值写进产物 provenance。
+            play_period_seconds: None,
+            pre_roll_frames: PLANT_PRE_ROLL_FRAMES,
         }
     }
 }
@@ -132,12 +184,79 @@ impl PlantConfig {
         if self.speaker_channels.is_empty() {
             return Err("plant: speaker_channels must not be empty".to_string());
         }
+        if let Some(period) = self.play_period_seconds {
+            if !(period.is_finite() && period > 0.0) {
+                return Err(format!(
+                    "plant: play_period_seconds {period} must be a finite value > 0"
+                ));
+            }
+            if self.play_period_frames().unwrap_or(0) == 0 {
+                return Err(format!(
+                    "plant: play_period_seconds {period} rounds to 0 frames at {} Hz",
+                    self.sample_rate_hz
+                ));
+            }
+        }
         Ok(())
     }
 
     /// 每段切窗长度（帧）。
     pub fn window_frames(&self, sweep_frames: usize) -> usize {
         sweep_frames + (self.tailwin_seconds * self.sample_rate_hz).round() as usize
+    }
+
+    /// 播放栅格的周期（帧）。`None` 表示不用栅格（旧行为）。
+    pub fn play_period_frames(&self) -> Option<usize> {
+        self.play_period_seconds
+            .map(|period| (period * self.sample_rate_hz).round() as usize)
+    }
+
+    /// 每只喇叭的切窗起点（帧）。
+    ///
+    /// - `play_period_seconds = None`：直接用互相关检测到的起点（旧行为，
+    ///   见字段文档里的 NOTE(legacy-defect)）。检测到的起点不足 `n_speakers` 个时
+    ///   只返回检测到的那些——缺的段在 [`build_plant`] 里留 0，不补也不 panic。
+    /// - `play_period_seconds = Some(period)`：`common = onsets[0]`，
+    ///   `start_k = common + k*period_frames - pre_roll_frames`，
+    ///   残差恒为 0（不再由检测定位，检测只用来定公共零点）。
+    ///
+    /// 栅格模式下「装不下」必须**报错**，不能静默截断：静默截断会让某只喇叭的窗里
+    /// 少一段扫频，反卷积出来的 |H| 系统性偏低，而产物里没有任何提示——
+    /// 2026-12-09 那次失效之所以难查，正是因为有缺陷的中间产物看起来完全正常。
+    pub fn window_starts(
+        &self,
+        onsets: &[usize],
+        n_speakers: usize,
+        n_samples: usize,
+        sweep_frames: usize,
+    ) -> Result<Vec<usize>, String> {
+        let Some(period_frames) = self.play_period_frames() else {
+            return Ok(onsets.iter().copied().take(n_speakers).collect());
+        };
+        let Some(common) = onsets.first().copied() else {
+            return Err(
+                "plant: play grid mode needs at least one detected onset to anchor the grid"
+                    .to_string(),
+            );
+        };
+        let pre_roll = self.pre_roll_frames;
+        if common < pre_roll {
+            return Err(format!(
+                "plant: first onset {common} is smaller than pre_roll_frames {pre_roll}; refusing to truncate the pre-roll"
+            ));
+        }
+        let mut starts = Vec::with_capacity(n_speakers);
+        for speaker in 0..n_speakers {
+            let start = common + speaker * period_frames - pre_roll;
+            let end = start + sweep_frames;
+            if end > n_samples {
+                return Err(format!(
+                    "plant: speaker {speaker} window {start}..{end} runs past {n_samples} samples (play period {period_frames} frames, pre_roll {pre_roll}); refusing to truncate the sweep"
+                ));
+            }
+            starts.push(start);
+        }
+        Ok(starts)
     }
 }
 
@@ -268,10 +387,24 @@ pub struct PlantMicReport {
     pub label: String,
     /// 取自 raw 的通道。
     pub channel: usize,
-    /// 检测到的扫频起点（样本）。
+    /// 本次构建**实际使用的时基**：每段反卷积窗口的起点（样本）。
+    ///
+    /// - `play_period_seconds = None`（旧行为）：等于互相关检测到的起点；
+    /// - `play_period_seconds = Some(period)`：`onsets[k] = onsets[0] + k*period - pre_roll`，
+    ///   与检测值无关（残差恒为 0）。
+    ///
+    /// 2026-12-09 起这个字段的语义是「时基」。它以前等于检测值，是因为旧路径直接拿
+    /// 检测值当时基——那正是缺陷本身。需要看检测结果请读 [`PlantMicReport::detected_onsets`]。
     pub onsets: Vec<usize>,
-    /// 检测到的扫频起点（秒，便于人读）。
+    /// 本次构建实际使用的时基（秒，便于人读）。
     pub onsets_seconds: Vec<f64>,
+    /// 互相关**检测**到的扫频起点（样本，诊断用）。
+    ///
+    /// 栅格模式下它只用来锚定公共零点（`detected_onsets[0]`），不再决定每段的窗口起点；
+    /// 两者之差就是「如果按旧路径做，误差会有多大」。
+    pub detected_onsets: Vec<usize>,
+    /// 互相关检测到的扫频起点（秒，便于人读）。
+    pub detected_onsets_seconds: Vec<f64>,
 }
 
 /// 从一段录音的「扫频开始之前」的静音段，估计噪声在设计频段内的功率占比。
@@ -335,6 +468,13 @@ pub struct PlantBuild {
     pub n_speakers: usize,
     /// 每只喇叭的播放通道。
     pub speaker_channels: Vec<usize>,
+    /// 构建这份 H 用的播放栅格周期（s）。`None` = 旧行为，时基不可用于 MIMO 相位设计。
+    ///
+    /// 必须写进产物 provenance：否则一份「逐喇叭重定相位零点」的 H 和一份「公共栅格」的 H
+    /// 在文件里长得一模一样——这正是 2026-12-09 那次失效难查的原因之一。
+    pub play_period_seconds: Option<f64>,
+    /// 构建这份 H 用的前置余量（帧）。
+    pub pre_roll_frames: usize,
     /// 频率轴（Hz）。
     pub f: Vec<f64>,
     /// H 实部，C 序 [mic][speaker][bin]。
@@ -413,16 +553,24 @@ pub fn build_plant(
                     && mic.samples.len() - *onset >= sweep_frames.min(mic.samples.len())
             })
             .collect();
-        let onsets_seconds: Vec<f64> = onsets
+        let detected_onsets_seconds: Vec<f64> = onsets
             .iter()
             .map(|onset| *onset as f64 / config.sample_rate_hz)
             .collect();
-        for (speaker, onset) in onsets.iter().enumerate().take(n_speakers) {
+        // 真正用来切窗的起点（时基）：旧行为 = 检测到的起点；
+        // 栅格模式 = 公共零点 + k*period - pre_roll。两者必须分开记录，
+        // 否则「检测到的」会被当成「时基」——2026-12-09 的根因。
+        let starts = config.window_starts(&onsets, n_speakers, mic.samples.len(), sweep_frames)?;
+        let starts_seconds: Vec<f64> = starts
+            .iter()
+            .map(|start| *start as f64 / config.sample_rate_hz)
+            .collect();
+        for (speaker, start) in starts.iter().enumerate().take(n_speakers) {
             // 零填充到 nfft：Python 侧也是 np.zeros(nfft) 后填前 L 个。
             let mut segment = vec![0.0f64; config.nfft];
-            let available = mic.samples.len().saturating_sub(*onset);
+            let available = mic.samples.len().saturating_sub(*start);
             let copy = window.min(config.nfft).min(available);
-            segment[..copy].copy_from_slice(&mic.samples[*onset..*onset + copy]);
+            segment[..copy].copy_from_slice(&mic.samples[*start..*start + copy]);
             let spectrum = deconvolve_spectrum(&segment, sweep, config.nfft, config.reg);
             let real: Vec<f64> = spectrum.iter().map(|value| value.re).collect();
             let imag: Vec<f64> = spectrum.iter().map(|value| value.im).collect();
@@ -435,8 +583,10 @@ pub fn build_plant(
         reports.push(PlantMicReport {
             label: mic.label.clone(),
             channel: mic.channel,
-            onsets,
-            onsets_seconds,
+            onsets: starts,
+            onsets_seconds: starts_seconds,
+            detected_onsets: onsets,
+            detected_onsets_seconds,
         });
     }
 
@@ -449,6 +599,8 @@ pub fn build_plant(
             .and_then(|q| band_power_per_sample(q, config.sample_rate_hz, PLANT_DESIGN_BAND_HZ))?;
         let win = sweep.len() + (config.tailwin_seconds * config.sample_rate_hz) as usize;
         let mut values = Vec::with_capacity(n_speakers);
+        // report.onsets 是**实际时基**（栅格模式下已含前置余量），信噪比必须和
+        // 产生 H 的那段窗同口径。
         for start in report.onsets.iter().take(n_speakers) {
             let end = (*start + win).min(mic.samples.len());
             let value = if end > *start {
@@ -485,6 +637,8 @@ pub fn build_plant(
         n_mics: mics.len(),
         n_speakers,
         speaker_channels: config.speaker_channels.clone(),
+        play_period_seconds: config.play_period_seconds,
+        pre_roll_frames: config.pre_roll_frames,
         f,
         h_re,
         h_im,
@@ -645,6 +799,9 @@ mod tests {
             // 测试用小互相关长度：2^21 在 debug 构建下是几秒的量级。
             onset_nfft: 16_384,
             speaker_channels: vec![0, 1, 2],
+            // 默认保持旧行为；要测栅格的测试自己改成 Some(...)。
+            play_period_seconds: None,
+            pre_roll_frames: PLANT_PRE_ROLL_FRAMES,
         }
     }
 
@@ -887,5 +1044,244 @@ mod tests {
         let config = test_config();
         assert!(build_plant(&[], &sweep, &config).is_err());
         assert!(build_plant(&mics, &[], &config).is_err());
+    }
+
+    // ---------- 播放栅格（时基）修复的回归测试 ----------
+
+    /// 默认必须是旧行为：不能悄悄改掉既有 plant 产物的语义。
+    #[test]
+    fn play_grid_is_opt_in_and_defaults_to_the_legacy_path() {
+        let config = PlantConfig::default();
+        assert_eq!(config.play_period_seconds, None);
+        assert_eq!(config.pre_roll_frames, PLANT_PRE_ROLL_FRAMES);
+        assert_eq!(config.play_period_frames(), None);
+        let mut bad = config;
+        bad.play_period_seconds = Some(0.0);
+        assert!(bad.validate().is_err(), "周期 0 必须被拒绝");
+        bad.play_period_seconds = Some(f64::NAN);
+        assert!(bad.validate().is_err(), "NaN 周期必须被拒绝");
+    }
+
+    /// `window_starts` 的算术：栅格模式下残差恒为 0，与检测值无关。
+    #[test]
+    fn grid_window_starts_ignore_per_speaker_detection() {
+        let mut config = test_config();
+        config.play_period_seconds = Some(0.1); // 4800 帧
+        config.pre_roll_frames = 128;
+        // 检测值故意带 ±600 样本的抖动：2026-12-09 PL4/PL6 实测就是这个量级
+        // （检测起点相对 5 s 网格的累计偏差到 −765 样本）。
+        let onsets = [5_000usize, 9_247, 14_911];
+        let starts = config
+            .window_starts(&onsets, 3, 100_000, 2_048)
+            .expect("starts");
+        for (speaker, start) in starts.iter().enumerate() {
+            assert_eq!(
+                *start,
+                onsets[0] + speaker * 4_800 - 128,
+                "speaker {speaker}: 栅格起点必须精确等于公共零点 + k*period - pre_roll"
+            );
+        }
+        // 旧行为：直接照抄检测值（这正是 NOTE(legacy-defect) 描述的那条路径）。
+        let mut legacy = config;
+        legacy.play_period_seconds = None;
+        assert_eq!(
+            legacy
+                .window_starts(&onsets, 3, 100_000, 2_048)
+                .expect("legacy"),
+            vec![5_000, 9_247, 14_911]
+        );
+    }
+
+    /// 栅格模式下「装不下」必须报错，不能静默截断。
+    ///
+    /// 静默截断会让某只喇叭的窗里少一段扫频，反卷积出来的 |H| 系统性偏低，
+    /// 而产物里没有任何提示——2026-12-09 那次失效难查，正是因为坏掉的中间产物
+    /// 看起来完全正常。
+    #[test]
+    fn grid_mode_refuses_to_truncate() {
+        let mut config = test_config();
+        config.play_period_seconds = Some(0.1);
+        config.pre_roll_frames = 2_048;
+        // 公共零点在 pre_roll 之内。
+        let err = config
+            .window_starts(&[1_000], 3, 400_000, 2_048)
+            .expect_err("must reject");
+        assert!(err.contains("pre_roll"), "{err}");
+        // 最后一段窗跑出录音末尾。
+        config.pre_roll_frames = 128;
+        let err = config
+            .window_starts(&[5_000], 3, 12_000, 2_048)
+            .expect_err("must reject");
+        assert!(err.contains("runs past"), "{err}");
+        // 一个起点都没有：栅格没有公共零点，也必须报错。
+        let err = config
+            .window_starts(&[], 3, 400_000, 2_048)
+            .expect_err("must reject");
+        assert!(err.contains("at least one detected onset"), "{err}");
+    }
+
+    /// 相对 0 号喇叭的延迟（样本）：在 `H_k` 与 `H_0` 的互谱上搜 τ，使
+    /// `Σ_b H_k(f_b)·conj(H_0(f_b))·e^{j2πf_b τ/sr}` 的幅度最大。
+    ///
+    /// 为什么不拟合相位斜率：真实延迟 770 样本在 900 Hz 已是 90 rad，相位绕很多圈，
+    /// 线性拟合会绕晕。时域搜索的物理意义就是「以 0 号喇叭的 IR 为参考，
+    /// 看 k 号喇叭的 IR 落在第几个样本」。
+    fn relative_delay_samples(
+        h_re: &[f64],
+        h_im: &[f64],
+        f: &[f64],
+        bins: usize,
+        speaker: usize,
+    ) -> isize {
+        let mut best = (0isize, f64::NEG_INFINITY);
+        for tau in -200isize..=1_200 {
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            for bin in 0..bins {
+                let freq = f[bin];
+                if !(300.0..=900.0).contains(&freq) {
+                    continue;
+                }
+                let (ar, ai) = (h_re[speaker * bins + bin], h_im[speaker * bins + bin]);
+                let (br, bi) = (h_re[bin], h_im[bin]);
+                // H_k · conj(H_0)
+                let xr = ar * br + ai * bi;
+                let xi = ai * br - ar * bi;
+                let theta = 2.0 * std::f64::consts::PI * freq * tau as f64 / RATE;
+                let (sin, cos) = theta.sin_cos();
+                re += xr * cos - xi * sin;
+                im += xr * sin + xi * cos;
+            }
+            let mag = re * re + im * im;
+            if mag > best.1 {
+                best = (tau, mag);
+            }
+        }
+        best.0
+    }
+
+    /// **时基本体的回归**：造一条「已知真实传播延迟」的 3 喇叭录音，
+    /// 证明旧行为把相对延迟抹成 0，栅格模式如实还原。
+    ///
+    /// 这是 2026-12-09 那次失效的最小复现：plant 的 |H| 一直是对的，
+    /// 错的是「每只喇叭的相位零点被重置到它自己的检测起点」。
+    #[test]
+    fn build_plant_keeps_true_relative_delays_only_in_grid_mode() {
+        let sweep = short_sweep(2_048, 0.5);
+        let period_frames = 4_800usize; // 0.1 s
+        let pre_roll = 256usize;
+        let base = 6_000usize; // 0 号喇叭的播放起点
+                               // 真实传播延迟（相对 0 号喇叭）。量级取自 2026-12-09 PL4/PL6 实测 17 ms ≈ 816 样本。
+        let true_delay = [0usize, 200, 770];
+        let gains = [1.0f64, 0.7, 0.5];
+        let n_samples = 20_000usize;
+        let mut samples = vec![0.0f64; n_samples];
+        let mut echoes = Vec::new();
+        for speaker in 0..3 {
+            let position = base + speaker * period_frames + true_delay[speaker];
+            echoes.push(position);
+            let echo = delayed(&sweep, position, n_samples);
+            for (slot, value) in samples.iter_mut().zip(echo.iter()) {
+                *slot += gains[speaker] * value;
+            }
+        }
+        let mics = vec![PlantMicInput {
+            label: "umik".to_string(),
+            channel: 0,
+            samples,
+            quiet: None,
+        }];
+        let mut config = test_config();
+        // df = 48000/65536 = 0.732 Hz：τ 的周期模糊边界 1/df = 1365 样本，
+        // 大于下面的搜索上界 1200，所以时域搜出来的峰是唯一的。
+        config.nfft = 65_536;
+        config.min_gap_seconds = 0.01;
+        // 尾音窗必须盖得住「前置余量 + 最大跨喇叭延迟」（256 + 770 = 1026 帧），
+        // 否则栅格窗会在扫频尾部截断——那是调用方的配置错误，生产里
+        // tailwin 1.5 s = 72000 帧远大于 2048 + 816，不存在这个问题。
+        config.tailwin_seconds = 0.05; // 2400 帧
+
+        let legacy = build_plant(&mics, &sweep, &config).expect("legacy plant");
+        let mut grid = config.clone();
+        grid.play_period_seconds = Some(period_frames as f64 / RATE);
+        grid.pre_roll_frames = pre_roll;
+        let fixed = build_plant(&mics, &sweep, &grid).expect("grid plant");
+
+        // 检测没变，变的只是怎么切窗——这正是这次修复的全部内容。
+        assert_eq!(
+            legacy.mics[0].detected_onsets,
+            fixed.mics[0].detected_onsets
+        );
+        for (got, want) in legacy.mics[0].detected_onsets.iter().zip(echoes.iter()) {
+            assert!(
+                (*got as i64 - *want as i64).abs() <= 2,
+                "onset {got} should be ~{want}"
+            );
+        }
+        // 旧路径：时基 = 检测起点 → 窗内 IR 起点恒为 0 → 相对延迟被抹掉。
+        assert_eq!(legacy.mics[0].onsets, legacy.mics[0].detected_onsets);
+        assert_eq!(legacy.play_period_seconds, None);
+        // 栅格路径：时基 = 公共零点 + k*period - pre_roll，残差恒为 0。
+        for (speaker, start) in fixed.mics[0].onsets.iter().enumerate() {
+            assert_eq!(
+                *start,
+                fixed.mics[0].detected_onsets[0] + speaker * period_frames - pre_roll,
+                "speaker {speaker}"
+            );
+        }
+        assert_eq!(fixed.play_period_seconds, Some(period_frames as f64 / RATE));
+        assert_eq!(fixed.pre_roll_frames, pre_roll);
+
+        let bins = legacy.f.len();
+        let measure = |plant: &PlantBuild| -> Vec<isize> {
+            (0..3)
+                .map(|speaker| {
+                    relative_delay_samples(&plant.h_re, &plant.h_im, &plant.f, bins, speaker)
+                })
+                .collect()
+        };
+        // 幅度不能被这次修复弄坏。两条断言：
+        // (1) 两种模式的 |H| **逐点完全相同**——时移只改相位、不改幅度，
+        //     所以只要栅格窗把整段扫频装进去了，|H| 就必须一模一样；
+        //     装不下（切掉扫频头/尾）会立刻让这条断言炸掉。
+        // (2) 带内 |H| 的峰值仍等于增益（正则化只压低、不抬高，峰值处 P≈max|X|²）。
+        for speaker in 0..3 {
+            for bin in 0..bins {
+                let index = speaker * bins + bin;
+                let a = (legacy.h_re[index].powi(2) + legacy.h_im[index].powi(2)).sqrt();
+                let b = (fixed.h_re[index].powi(2) + fixed.h_im[index].powi(2)).sqrt();
+                assert!(
+                    (a - b).abs() <= 1e-9 * a.max(1e-12),
+                    "speaker {speaker} bin {bin}: 时基修复不得改变 |H|（{a} -> {b}）"
+                );
+            }
+            let peak = (0..bins)
+                .filter(|bin| (300.0..=900.0).contains(&fixed.f[*bin]))
+                .map(|bin| {
+                    let index = speaker * bins + bin;
+                    (fixed.h_re[index].powi(2) + fixed.h_im[index].powi(2)).sqrt()
+                })
+                .fold(f64::NEG_INFINITY, f64::max);
+            let gain = gains[speaker];
+            assert!(
+                (peak / gain - 1.0).abs() < 0.02,
+                "speaker {speaker}: 带内 |H| 峰值 {peak} 应≈增益 {gain}（窗里必须装得下整段扫频）"
+            );
+        }
+        // 旧行为：相对延迟 ≈ 0（真实值 0/200/770 样本）。
+        for (speaker, delay) in measure(&legacy).iter().enumerate() {
+            assert!(
+                delay.abs() <= 4,
+                "旧路径应把相对延迟抹成 0，speaker {speaker} 却测出 {delay} 样本"
+            );
+        }
+        // 修复后：相对延迟必须是真实值（±2 样本）。
+        for (speaker, delay) in measure(&fixed).iter().enumerate() {
+            let want = true_delay[speaker] as isize;
+            assert!(
+                (delay - want).abs() <= 2,
+                "栅格模式必须还原真实相对延迟：speaker {speaker} 应为 {want} 样本，实测 {delay}"
+            );
+        }
     }
 }
