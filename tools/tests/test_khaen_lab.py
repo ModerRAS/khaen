@@ -143,6 +143,49 @@ def test_qc() -> int:
     return failures
 
 
+
+
+def test_no_folding() -> int:
+    """回归测试：设计器不许再产生循环折叠造成的假鼓包。
+
+    详见 docs/algorithms/modal/BUMP-ROOT-CAUSE-2026-12-09.md。
+    判据：341 ms 那档，150-350 ms 的能量占比**最大值**必须 < 5%。
+    折叠版：最大 49.2%、平均 33.3%；截断版：最大 4.0%、平均 1.9%。
+    用最大值而不是单通道：不同通道残余差别很大（通道2剩4.0%，通道0剩0.9%），
+    拿单通道的数报整体会低估。
+    """
+    print()
+    print("=== 循环折叠回归测试 ===")
+    bench = os.path.join(DATA, "bench")
+    if bench not in sys.path:
+        sys.path.insert(0, bench)
+    try:
+        import pipeline_v2 as P
+    except Exception as exc:                        # noqa: BLE001
+        print("  跳过（无法导入 pipeline_v2: %s）" % exc)
+        return 0
+
+    plant = os.path.join(DATA, "H_seq.npz")
+    if not os.path.exists(plant):
+        print("  跳过（传递函数文件不存在）")
+        return 0
+
+    _, fq, Hc, delta, _, _ = P.load_plant(plant)
+    failures = 0
+    for taps, limit in ((16384, 5.0), (8192, 2.0)):
+        irs, _ = P.design_mimo(fq, Hc, delta, d0_ms=5.0, taps=taps, truncate=True)
+        lateness = []
+        for s in range(irs.shape[0]):
+            e = irs[s] ** 2
+            span = int(0.15 * 48000), int(0.35 * 48000)
+            lateness.append(100 * e[span[0]:span[1]].sum() / e.sum())
+        worst = max(lateness)
+        ok = worst < limit
+        failures += 0 if ok else 1
+        print("  %d 点：150-350ms 最大能量占比 %.1f%%（上限 %.0f%%）%s"
+              % (taps, worst, limit, "OK" if ok else "FAIL"))
+    return failures
+
 def main() -> int:
     print("=== 1. 平坦度 B（对方法不敏感，验证绝对值）===")
     f = test_flatness()
@@ -151,6 +194,7 @@ def main() -> int:
     f += test_late_energy()
     f += test_t10_ordering()
     f += test_qc()
+    f += test_no_folding()
     print()
     print("失败 %d 项" % f)
     return 0 if f == 0 else 1
