@@ -243,3 +243,41 @@ export async function applyRoutingPreset(
   })
   return parseWriteResult(raw)
 }
+
+/**
+ * 读-改-写（整表替换）+ 冲突重放。
+ *
+ * 为什么必须这样：
+ * - PUT 是整表替换，若不带 `expected_version`，就是“最后写入者赢”，别人的改动会被静默覆盖；
+ * - 409 之后**不能拿旧 base 重发**（那等于把握手冲突又覆盖一次，而且这次不报错）；
+ * - 正确顺序：409 → 重新 GET 全表 → 在**新表**上只重放用户那一次 delta → 再 PUT（带新 expected_version）。
+ */
+export async function writeCellsRebase(
+  client: ApiClient,
+  delta: RoutingCell[],
+  options: { requestId: (attempt: number) => string; maxAttempts?: number }
+): Promise<{ matrix: RoutingMatrix; result: RoutingWriteResult; attempts: number }> {
+  const maxAttempts = options.maxAttempts ?? 2
+  let attempt = 0
+  for (;;) {
+    attempt += 1
+    const matrix = await fetchRouting(client)
+    if (matrix.version === null) {
+      throw new ApiError({ status: 0, code: 'invalid_response', message: 'routing version is unknown; refusing to write' })
+    }
+    try {
+      const result = await putRouting(client, {
+        expected_version: matrix.version,
+        request_id: options.requestId(attempt),
+        cells: mergeCells(matrix.cells, delta)
+      })
+      return { matrix, result, attempts: attempt }
+    } catch (error) {
+      const conflict = error instanceof ApiError && error.status === 409
+      if (!conflict || attempt >= maxAttempts) {
+        throw error
+      }
+      // 回到循环顶部：重新 GET 新表，再在新表上重放同一个 delta。
+    }
+  }
+}

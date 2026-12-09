@@ -18,8 +18,7 @@ import { ApiClient, ApiError } from '@/api/client'
 import {
   applyRoutingPreset,
   fetchRouting,
-  mergeCells,
-  putRouting,
+  writeCellsRebase,
   type RoutingCell,
   type RoutingMatrix,
   type RoutingPresetName
@@ -177,17 +176,14 @@ async function writeCells(
   const target = cellKey(cells[0].in_channel, cells[0].out_channel)
   saving.value = target
   try {
-    // PUT 是整表替换：把改动合并进当前全表，避免“改一格，其余全被删”。
-    const merged: RoutingCell[] = mergeCells(current.cells, cells as RoutingCell[])
-    const result = await putRouting(client, {
-      expected_version: current.version,
-      request_id: requestId(tag),
-      cells: merged
+    // 读-改-写：整表替换 + expected_version 乐观锁；409 时自动重读新表并重放本次 delta。
+    const { matrix: fresh, result } = await writeCellsRebase(client, cells as RoutingCell[], {
+      requestId: (attempt) => requestId(tag + '-a' + attempt)
     })
     matrix.value = {
-      ...current,
+      ...fresh,
       cells: result.cells,
-      version: result.version ?? current.version,
+      version: result.version ?? fresh.version,
       empty: result.cells.length === 0
     }
     ElMessage.success(t('routingMatrix.cellSaved'))

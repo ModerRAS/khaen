@@ -2,7 +2,14 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { ApiError } from '../src/api/client.ts'
 import type { ApiClient } from '../src/api/client.ts'
-import { applyRoutingPreset, mergeCells, putRouting, ROUTING_PATH, ROUTING_PRESET_PATH } from '../src/api/routingMatrix.ts'
+import {
+  applyRoutingPreset,
+  mergeCells,
+  putRouting,
+  writeCellsRebase,
+  ROUTING_PATH,
+  ROUTING_PRESET_PATH
+} from '../src/api/routingMatrix.ts'
 
 function recordingClient(payload: unknown): { client: ApiClient; calls: Array<{ method: string; path: string; body?: unknown }> } {
   const calls: Array<{ method: string; path: string; body?: unknown }> = []
@@ -80,4 +87,48 @@ test('mergeCells：改一格必须带上其余格子（PUT 是整表替换，不
   // 未改动的两条必须还在，否则服务端会把它们删掉
   assert.equal(merged.find((c) => c.out_channel === 'motu:1' && c.in_channel === 'c0')?.gain_db, -6.5)
   assert.equal(merged.find((c) => c.in_channel === 'c1')?.connected, false)
+})
+
+test('整表合并写入：409 后重新 GET，只重放本次 delta，别人的改动必须还在', async () => {
+  // 第一次 GET：version 7，表里有 A/B 两条；PUT 时服务端已变成 version 8（别人加了 C）→ 409
+  // 第二次 GET：version 8，表里 A/B/C；PUT 应带上 A/B/C + 本次 delta（改 A 的增益）
+  let gets = 0
+  let puts = 0
+  const otherCell = { connected: true, gain_db: -12, in_channel: 'c2', out_channel: 'motu:2' }
+  const client = {
+    async request(method: string, path: string, options?: { body?: { cells?: unknown[]; expected_version?: number } }) {
+      if (method === 'GET') {
+        gets += 1
+        const cells = gets === 1
+          ? [
+              { connected: true, gain_db: 0, in_channel: 'c0', out_channel: 'motu:0' },
+              { connected: true, gain_db: -6.5, in_channel: 'c1', out_channel: 'motu:1' }
+            ]
+          : [
+              { connected: true, gain_db: 0, in_channel: 'c0', out_channel: 'motu:0' },
+              { connected: true, gain_db: -6.5, in_channel: 'c1', out_channel: 'motu:1' },
+              otherCell
+            ]
+        return { cells, inputs: [], outputs: [], version: gets === 1 ? 7 : 8, graph_id_status: 'active', reasons: {} }
+      }
+      puts += 1
+      const body = options?.body ?? {}
+      if (puts === 1) {
+        assert.equal(body.expected_version, 7)
+        throw new ApiError({ status: 409, code: 'version_conflict', message: 'expected 7 != current 8' })
+      }
+      return { version: 9, apply_at: 'block_boundary', changed: 1, cells: body.cells }
+    }
+  } as unknown as import('../src/api/client.ts').ApiClient
+
+  const delta = [{ in_channel: 'c0', out_channel: 'motu:0', gain_db: -3, connected: true }]
+  const { result, attempts } = await writeCellsRebase(client, delta, {
+    requestId: (attempt) => 'req-a' + attempt
+  })
+  assert.equal(attempts, 2)   // 第二次尝试
+  assert.equal(gets, 2)       // 409 后必须重新 GET
+  const sent = result.cells as Array<{ in_channel: string; out_channel: string; gain_db: number }>
+  assert.equal(sent.length, 3)                       // 别人的 C 还在
+  assert.equal(sent.find((c) => c.out_channel === 'motu:2')?.gain_db, -12)
+  assert.equal(sent.find((c) => c.out_channel === 'motu:0')?.gain_db, -3)  // 本次 delta 生效
 })
