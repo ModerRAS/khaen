@@ -835,6 +835,313 @@ pub fn judge_pair_sum(
         phase_ok: angular_distance_deg(phase_at_fc_deg, 0.0) <= limits.max_phase_error_deg,
     })
 }
+
+// ---------------------------------------------------------------------------
+// daemon 契约：crossover_pairs（输入）与 excluded_bands（输出）
+// 形状由 daemon lead 2026-12-09 固定，不要自行改字段名。
+// ---------------------------------------------------------------------------
+
+/// 分频实现方式（daemon `mode` 字段）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrossoverMode {
+    /// `mode = "iir"`：`taps` 必须为 null。
+    Iir,
+    /// `mode = "fir"`：`taps` 必须是正整数。
+    Fir {
+        /// 抽头数。
+        taps: usize,
+    },
+}
+
+impl CrossoverMode {
+    /// 契约里的字符串。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Iir => "iir",
+            Self::Fir { .. } => "fir",
+        }
+    }
+}
+
+/// 分频对的一侧（daemon `low` / `high` 对象）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CrossoverSide {
+    /// 通道标识（与 `GET /api/channels` 一致，例如 `motu:3`）。
+    pub channel: String,
+    /// 滤波器族。
+    pub family: FilterFamily,
+    /// 阶数。
+    pub order: u8,
+    /// 实现方式。
+    pub mode: CrossoverMode,
+}
+
+/// daemon `crossover_pairs` 的一项。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CrossoverPairSpec {
+    /// 稳定 key（前端当 key 用）。本模块只要求非空且唯一，不校验拼法。
+    pub id: String,
+    /// 交叉频率（Hz）。
+    pub fc_hz: f64,
+    /// 低频侧。
+    pub low: CrossoverSide,
+    /// 高频侧。
+    pub high: CrossoverSide,
+}
+
+/// 校验一份 `crossover_pairs`。
+///
+/// 规则（daemon lead 2026-12-09 固定）：
+/// - `family` 只能是 `LR` / `BW`；
+/// - `mode` 只能是 `iir` / `fir`；**fir 时 taps 是正整数，iir 时 taps 必须是 null**（不能填 0）；
+/// - `id` 非空且唯一；
+/// - 两侧通道不能相同；低音炮规则由 [`validate_pairs`] 另行判定（此处不重复）。
+pub fn validate_pair_specs(specs: &[CrossoverPairSpec]) -> Result<(), CrossoverError> {
+    let mut seen_ids: Vec<&str> = Vec::new();
+    for spec in specs {
+        if spec.id.trim().is_empty() {
+            return Err(CrossoverError::new(
+                INPUT,
+                "crossover pair id must not be empty",
+            ));
+        }
+        if seen_ids.contains(&spec.id.as_str()) {
+            return Err(CrossoverError::new(
+                INPUT,
+                format!("duplicate crossover pair id {}", spec.id),
+            ));
+        }
+        seen_ids.push(spec.id.as_str());
+        if !spec.fc_hz.is_finite() || spec.fc_hz <= 0.0 {
+            return Err(CrossoverError::new(
+                INPUT,
+                format!(
+                    "pair {}: fc {} Hz must be finite and > 0",
+                    spec.id, spec.fc_hz
+                ),
+            ));
+        }
+        if spec.low.channel == spec.high.channel {
+            return Err(CrossoverError::new(
+                INPUT,
+                format!("pair {}: low and high are the same channel", spec.id),
+            ));
+        }
+        for side in [&spec.low, &spec.high] {
+            if !side.family.accepts_order(side.order) {
+                return Err(CrossoverError::new(
+                    INPUT,
+                    format!(
+                        "pair {}: {} order {} is not supported by family {}",
+                        spec.id,
+                        side.channel,
+                        side.order,
+                        side.family.as_str()
+                    ),
+                ));
+            }
+            if let CrossoverMode::Fir { taps } = side.mode {
+                if taps == 0 {
+                    return Err(CrossoverError::new(
+                        INPUT,
+                        format!(
+                            "pair {}: {} is fir but taps is 0 (use mode=iir with taps=null for IIR)",
+                            spec.id, side.channel
+                        ),
+                    ));
+                }
+            }
+        }
+        if spec.low.family != spec.high.family || spec.low.order != spec.high.order {
+            return Err(CrossoverError::new(
+                INPUT,
+                format!(
+                    "pair {}: sides disagree on {} order {} vs {} order {}",
+                    spec.id,
+                    spec.low.family.as_str(),
+                    spec.low.order,
+                    spec.high.family.as_str(),
+                    spec.high.order
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 把 daemon 的一项转成本模块的 [`CrossoverPair`]。
+pub fn pair_from_spec(spec: &CrossoverPairSpec) -> CrossoverPair {
+    CrossoverPair {
+        low_channel: spec.low.channel.clone(),
+        high_channel: spec.high.channel.clone(),
+        fc_hz: spec.fc_hz,
+        family: spec.low.family,
+        order: spec.low.order,
+    }
+}
+
+/// 一个未参与判定的频带的`原因`（闭集）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExcludedReason {
+    /// 只有单侧响应。
+    SingleBand,
+    /// 无喇叭覆盖。
+    Gap,
+    /// 无激励（例如空 folds 下该 lane 没有驱动）。
+    NoExcitation,
+    /// 超出该通道通带／响应范围。
+    OutOfRange,
+    /// 该频带落在分频对上但两侧不构成已声明的一对。
+    PairMismatch,
+}
+
+impl ExcludedReason {
+    /// 契约字符串（闭集）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SingleBand => "single_band",
+            Self::Gap => "gap",
+            Self::NoExcitation => "no_excitation",
+            Self::OutOfRange => "out_of_range",
+            Self::PairMismatch => "pair_mismatch",
+        }
+    }
+
+    /// 人读短语（用于拼接 reason）。
+    fn phrase(self) -> &'static str {
+        match self {
+            Self::SingleBand => "只有单侧响应",
+            Self::Gap => "无喇叭覆盖",
+            Self::NoExcitation => "无激励",
+            Self::OutOfRange => "超出范围",
+            Self::PairMismatch => "分频对不匹配",
+        }
+    }
+
+    /// 固定顺序（保证 reason 与 JSON 输出确定）。
+    fn order(self) -> u8 {
+        match self {
+            Self::SingleBand => 0,
+            Self::Gap => 1,
+            Self::NoExcitation => 2,
+            Self::OutOfRange => 3,
+            Self::PairMismatch => 4,
+        }
+    }
+}
+
+/// 一个未参与判定的频带。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExcludedBand {
+    /// 相关通道。
+    pub channel: String,
+    /// 频带下界（Hz）。
+    pub f_lo_hz: f64,
+    /// 频带上界（Hz）。
+    pub f_hi_hz: f64,
+    /// 原因（闭集）。
+    pub why: ExcludedReason,
+}
+
+/// 未参与判定的频带集合。
+///
+/// **`count` 由 `bands` 长度直接得出，结构上不可能不一致**——不需要靠注释提醒。
+/// 「不允许静默丢掉某段却不报」：构造后任何被排除的频带都在 `bands` 里。
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ExcludedBands {
+    bands: Vec<ExcludedBand>,
+}
+
+impl ExcludedBands {
+    /// 由频带列表构造。
+    pub fn new(bands: Vec<ExcludedBand>) -> Self {
+        Self { bands }
+    }
+
+    /// 未参与判定的频带数。
+    pub fn count(&self) -> usize {
+        self.bands.len()
+    }
+
+    /// 频带列表。
+    pub fn bands(&self) -> &[ExcludedBand] {
+        &self.bands
+    }
+
+    /// 是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.bands.is_empty()
+    }
+
+    /// 人读的一句话；空集合时 `None`。
+    pub fn reason(&self) -> Option<String> {
+        if self.bands.is_empty() {
+            return None;
+        }
+        let mut counts: Vec<(u8, ExcludedReason, usize)> = Vec::new();
+        for band in &self.bands {
+            match counts.iter_mut().find(|(_, reason, _)| *reason == band.why) {
+                Some((_, _, count)) => *count += 1,
+                None => counts.push((band.why.order(), band.why, 1)),
+            }
+        }
+        counts.sort_by_key(|(order, _, _)| *order);
+        let parts: Vec<String> = counts
+            .iter()
+            .map(|(_, reason, count)| format!("{count} 个{}", reason.phrase()))
+            .collect();
+        Some(format!(
+            "有 {} 个频带未参与判定：{}",
+            self.bands.len(),
+            parts.join("，")
+        ))
+    }
+
+    /// 契约 JSON（`{"count","reason","bands":[...]}`）。
+    pub fn to_json(&self) -> String {
+        let mut text = String::new();
+        text.push_str(&format!("{{\"count\":{}", self.count()));
+        text.push_str(",\"reason\":");
+        match self.reason() {
+            Some(reason) => {
+                text.push('"');
+                text.push_str(&json_escape(&reason));
+                text.push('"');
+            }
+            None => text.push_str("null"),
+        }
+        text.push_str(",\"bands\":[");
+        for (index, band) in self.bands.iter().enumerate() {
+            if index > 0 {
+                text.push(',');
+            }
+            text.push_str(&format!(
+                "{{\"channel\":\"{}\",\"f_lo_hz\":{},\"f_hi_hz\":{},\"why\":\"{}\"}}",
+                json_escape(&band.channel),
+                band.f_lo_hz,
+                band.f_hi_hz,
+                band.why.as_str()
+            ));
+        }
+        text.push_str("]}");
+        text
+    }
+}
+
+fn json_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1256,5 +1563,171 @@ mod pair_sum_tests {
         assert!((percentile(&sorted, 0.0) - 0.0).abs() <= 1e-12);
         assert!((percentile(&sorted, 1.0) - 4.0).abs() <= 1e-12);
         assert!(percentile(&[], 0.5).is_nan());
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    fn side(channel: &str, family: FilterFamily, order: u8, mode: CrossoverMode) -> CrossoverSide {
+        CrossoverSide {
+            channel: channel.to_string(),
+            family,
+            order,
+            mode,
+        }
+    }
+
+    /// daemon lead 2026-12-09 给的样例（id = "motu:2|motu:3"，low=motu:3 / high=motu:2）。
+    fn sample_spec() -> CrossoverPairSpec {
+        CrossoverPairSpec {
+            id: "motu:2|motu:3".to_string(),
+            fc_hz: 80.0,
+            low: side("motu:3", FilterFamily::LinkwitzRiley, 4, CrossoverMode::Iir),
+            high: side("motu:2", FilterFamily::LinkwitzRiley, 4, CrossoverMode::Iir),
+        }
+    }
+
+    #[test]
+    fn documented_sample_pair_passes() {
+        assert!(validate_pair_specs(&[sample_spec()]).is_ok());
+        let pair = pair_from_spec(&sample_spec());
+        assert_eq!(pair.low_channel, "motu:3");
+        assert_eq!(pair.high_channel, "motu:2");
+        assert_eq!(pair.fc_hz, 80.0);
+        assert_eq!(pair.family, FilterFamily::LinkwitzRiley);
+        assert_eq!(pair.order, 4);
+    }
+
+    #[test]
+    fn fir_requires_positive_taps_and_iir_is_distinct() {
+        let mut spec = sample_spec();
+        spec.low = side(
+            "motu:3",
+            FilterFamily::LinkwitzRiley,
+            4,
+            CrossoverMode::Fir { taps: 4096 },
+        );
+        spec.high = spec.low.clone();
+        spec.high.channel = "motu:2".to_string();
+        assert!(validate_pair_specs(&[spec.clone()]).is_ok());
+
+        // taps = 0 是「该用 iir 却写成 fir」的典型错误，必须拒。
+        spec.low = side(
+            "motu:3",
+            FilterFamily::LinkwitzRiley,
+            4,
+            CrossoverMode::Fir { taps: 0 },
+        );
+        let error = validate_pair_specs(&[spec]).expect_err("fir taps 0 must be rejected");
+        assert_eq!(error.code(), INPUT);
+        assert!(error.message().contains("taps is 0"), "{error}");
+        assert_eq!(CrossoverMode::Iir.as_str(), "iir");
+    }
+
+    #[test]
+    fn duplicate_ids_empty_ids_and_same_channel_are_rejected() {
+        let mut duplicate = sample_spec();
+        assert_eq!(
+            validate_pair_specs(&[sample_spec(), duplicate.clone()])
+                .expect_err("duplicate id")
+                .code(),
+            INPUT
+        );
+        duplicate.id = "  ".to_string();
+        assert_eq!(
+            validate_pair_specs(&[duplicate])
+                .expect_err("empty id")
+                .code(),
+            INPUT
+        );
+        let mut same = sample_spec();
+        same.high = same.low.clone();
+        assert_eq!(
+            validate_pair_specs(&[same])
+                .expect_err("same channel")
+                .code(),
+            INPUT
+        );
+    }
+
+    #[test]
+    fn sides_must_agree_on_family_and_order() {
+        let mut spec = sample_spec();
+        spec.high = side("motu:2", FilterFamily::Butterworth, 4, CrossoverMode::Iir);
+        let error = validate_pair_specs(&[spec]).expect_err("family mismatch");
+        assert_eq!(error.code(), INPUT);
+        assert!(error.message().contains("disagree"), "{error}");
+    }
+
+    #[test]
+    fn odd_linkwitz_riley_order_is_rejected() {
+        let mut spec = sample_spec();
+        spec.low.order = 3;
+        spec.high.order = 3;
+        assert_eq!(validate_pair_specs(&[spec]).expect_err("LR3").code(), INPUT);
+    }
+
+    fn band(channel: &str, lo: f64, hi: f64, why: ExcludedReason) -> ExcludedBand {
+        ExcludedBand {
+            channel: channel.to_string(),
+            f_lo_hz: lo,
+            f_hi_hz: hi,
+            why,
+        }
+    }
+
+    #[test]
+    fn excluded_bands_count_always_equals_bands_length() {
+        // 契约硬约束：count 恒等于 bands.length。这里用代码结构保证，再用测试锁死。
+        let excluded = ExcludedBands::new(vec![
+            band("motu:5", 35.0, 75.0, ExcludedReason::SingleBand),
+            band("motu:1", 18000.0, 20000.0, ExcludedReason::NoExcitation),
+        ]);
+        assert_eq!(excluded.count(), excluded.bands().len());
+        assert_eq!(excluded.count(), 2);
+        let json = excluded.to_json();
+        assert!(json.starts_with("{\"count\":2"), "{json}");
+        assert!(json.contains("\"why\":\"single_band\""), "{json}");
+        assert!(json.contains("\"why\":\"no_excitation\""), "{json}");
+    }
+
+    #[test]
+    fn empty_excluded_bands_serialise_to_zero_null_and_empty_array() {
+        let excluded = ExcludedBands::default();
+        assert!(excluded.is_empty());
+        assert_eq!(excluded.count(), 0);
+        assert!(excluded.reason().is_none());
+        assert_eq!(
+            excluded.to_json(),
+            "{\"count\":0,\"reason\":null,\"bands\":[]}"
+        );
+    }
+
+    #[test]
+    fn reason_groups_by_why_in_a_fixed_order() {
+        let excluded = ExcludedBands::new(vec![
+            band("a", 1.0, 2.0, ExcludedReason::Gap),
+            band("b", 3.0, 4.0, ExcludedReason::SingleBand),
+            band("c", 5.0, 6.0, ExcludedReason::SingleBand),
+        ]);
+        let reason = excluded.reason().expect("reason");
+        // 固定顺序：single_band 在 gap 之前；同类合并计数。
+        assert!(reason.contains("有 3 个频带未参与判定"), "{reason}");
+        assert!(reason.contains("2 个只有单侧响应"), "{reason}");
+        assert!(reason.contains("1 个无喇叭覆盖"), "{reason}");
+        let single = reason.find("只有单侧响应").expect("single");
+        let gap = reason.find("无喇叭覆盖").expect("gap");
+        assert!(single < gap, "{reason}");
+    }
+
+    #[test]
+    fn excluded_reason_closed_set_strings_are_stable() {
+        assert_eq!(ExcludedReason::SingleBand.as_str(), "single_band");
+        assert_eq!(ExcludedReason::Gap.as_str(), "gap");
+        assert_eq!(ExcludedReason::NoExcitation.as_str(), "no_excitation");
+        assert_eq!(ExcludedReason::OutOfRange.as_str(), "out_of_range");
+        assert_eq!(ExcludedReason::PairMismatch.as_str(), "pair_mismatch");
     }
 }
