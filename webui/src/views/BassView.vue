@@ -63,6 +63,10 @@ function pairLatency(low: string | null, high: string | null): string {
   return Math.max(...values).toFixed(1) + ' ms'
 }
 
+function pairLatencyPending(low: string | null, high: string | null): boolean {
+  return [low, high].every((channel) => channel === null || channelLatency.value.get(channel) == null)
+}
+
 function roleLatency(value: number | null): string {
   if (value === null) {
     return t('bassPage.roles.latencyPending')
@@ -149,7 +153,9 @@ onMounted(load)
                 </td>
                 <td>{{ modeText(pair.high?.mode ?? null) }}</td>
                 <td>{{ pair.high?.taps ?? '—' }}</td>
-                <td class="muted">{{ pairLatency(pair.low?.channel ?? null, pair.high?.channel ?? null) }}</td>
+                <td class="muted" :title="pairLatencyPending(pair.low?.channel ?? null, pair.high?.channel ?? null) ? t('bassPage.roles.latencyPendingHint') : ''">
+                  {{ pairLatency(pair.low?.channel ?? null, pair.high?.channel ?? null) }}
+                </td>
               </tr>
             </tbody>
           </table>
@@ -183,7 +189,9 @@ onMounted(load)
                   <span v-if="role.auto_invert === true" class="tag">{{ t('bassPage.roles.autoInvert') }}</span>
                   <span v-else class="muted">—</span>
                 </td>
-                <td class="muted">{{ roleLatency(role.latency_ms) }}</td>
+                <td class="muted" :title="role.latency_ms === null ? t('bassPage.roles.latencyPendingHint') : ''">
+                  {{ roleLatency(role.latency_ms) }}
+                </td>
                 <td class="muted">{{ role.source ?? '—' }}</td>
               </tr>
             </tbody>
