@@ -1207,6 +1207,7 @@ mod tests {
             dc_blocker_enabled: true,
             dc_blocker_hz: None,
             auto_invert_disabled: false,
+            iir_coeffs_rev: crate::model::Design::CURRENT_IIR_COEFFS_REV,
         });
         model
     }

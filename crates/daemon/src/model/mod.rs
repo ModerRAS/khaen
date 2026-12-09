@@ -358,6 +358,17 @@ pub struct Design {
     /// 关闭 LR 自动反相（默认开 = 自动）。
     #[serde(default)]
     pub auto_invert_disabled: bool,
+    /// 这份设计是按哪一版 IIR 系数生成规则写下的（当前 = 2）。
+    ///
+    /// v34 之前的 LR4 系数用错了 Q 表（0.7071 + 0.5，fc 处 −9 dB 而不是 −6 dB），
+    /// 所以**老数据一律算 rev 1**：缺失该字段时 serde 回落到 1，不是 0、不是 null。
+    /// 任何落盘的重算（apply_model）都会把带设计的通道置成 2。
+    #[serde(default = "one_u8")]
+    pub iir_coeffs_rev: u8,
+}
+
+fn one_u8() -> u8 {
+    1
 }
 
 fn default_true() -> bool {
@@ -365,6 +376,9 @@ fn default_true() -> bool {
 }
 
 impl Design {
+    /// 当前 IIR 系数生成规则的版本号（写入/重算后落盘的值）。
+    pub const CURRENT_IIR_COEFFS_REV: u8 = 2;
+
     /// 是否有任何分频（hpf 或 lpf 非 0）。
     pub fn is_active(&self) -> bool {
         self.hpf_hz > 0.0 || self.lpf_hz > 0.0
@@ -882,6 +896,14 @@ pub struct Applied {
 ///
 /// 任何一步失败都返回结构化 ApiError，绝不假装成功。
 pub fn apply_model(state: &DaemonState, candidate: Model) -> Result<Applied, ApiError> {
+    // 任何一次落盘都会用**当前**系数规则重编整份方案，所以带设计的通道一律升到当前 rev
+    // （老 model.json 里缺失的字段按 1 读，第一次写入后变 2）。
+    let mut candidate = candidate;
+    for channel in &mut candidate.channels {
+        if let Some(design) = &mut channel.design {
+            design.iir_coeffs_rev = Design::CURRENT_IIR_COEFFS_REV;
+        }
+    }
     let (runtime, probe_reasons) = probe_runtime(state);
     let Some(runtime) = runtime else {
         let detail = probe_reasons
@@ -1414,6 +1436,9 @@ pub fn attr_json(channel: &Channel, sample_rate: Option<u32>) -> (Value, Map<Str
         "taps": taps,
         "mode": mode,
         "latency_ms": latency_ms,
+        // 这份设计是按哪一版 IIR 系数规则写的（老数据 = 1，重算后 = 2）。
+        // 没有分频设计的通道给 null（“没有系数”不等于“旧系数”）。
+        "iir_coeffs_rev": design.map(|design| json!(design.iir_coeffs_rev)),
         "source": source.as_str(),
     });
     (attr, missing)
@@ -1595,6 +1620,8 @@ fn role_crossover_json(role_crossover: &RoleCrossover, sample_rate: u32) -> Valu
         dc_blocker_enabled: true,
         dc_blocker_hz: None,
         auto_invert_disabled: false,
+        // 角色级分频是旧口径的暂存设计：按老数据读成 rev 1，写入时由 apply_model 升级。
+        iir_coeffs_rev: 1,
     };
     let mut value = crossover_json_owned(&design, sample_rate);
     if let Some(object) = value.as_object_mut() {

@@ -262,6 +262,7 @@ fn put_channel_sync(
             dc_blocker_enabled: true,
             dc_blocker_hz: None,
             auto_invert_disabled: false,
+            iir_coeffs_rev: Design::CURRENT_IIR_COEFFS_REV,
         });
         if let Some(hpf_hz) = number("hpf_hz") {
             if !(0.0..=MAIN_HPF_MAX_HZ).contains(&hpf_hz) {
@@ -2487,6 +2488,81 @@ mod tests {
         state.with_host_link(link)
     }
 
+    /// SPEC：attr.iir_coeffs_rev —— 老 model.json（没有该字段）读出来是 1，写入后是 2。
+    #[test]
+    fn iir_coeffs_rev_is_one_for_old_models_and_two_after_a_write() {
+        use crate::model::{Design, FilterType};
+
+        // PUT 走真实的进程内两阶段（prepare/commit），所以这里用 process 目标。
+        let state = contract_state("iir-rev").with_host_link(crate::host_link::HostLink::process());
+        let design = Design {
+            hpf_hz: 80.0,
+            hpf_type: FilterType::Lr4,
+            lpf_hz: 0.0,
+            lpf_type: FilterType::Lr4,
+            taps: None,
+            mode: crate::model::CrossoverMode::Iir,
+            source: crate::model::Source::Manual,
+            dc_blocker_enabled: true,
+            dc_blocker_hz: None,
+            auto_invert_disabled: false,
+            iir_coeffs_rev: Design::CURRENT_IIR_COEFFS_REV,
+        };
+        // 手工写一份“老” model.json：设计里**没有** iir_coeffs_rev 字段。
+        let mut design_value = serde_json::to_value(&design).expect("design");
+        design_value
+            .as_object_mut()
+            .expect("object")
+            .remove("iir_coeffs_rev");
+        let old_channel = |index: u16, design: Option<serde_json::Value>| {
+            json!({
+                "id": format!("motu:{index}"),
+                "sink_id": "motu",
+                "index": index,
+                "role": null,
+                "name": "",
+                "hot": {},
+                "design": design,
+            })
+        };
+        let old = json!({
+            "schema": "khaen-model/v1",
+            "version": 3,
+            "dac_channels": 3,
+            "content_channels": [],
+            "channels": [
+                old_channel(0, Some(design_value.clone())),
+                old_channel(1, Some(design_value)),
+                old_channel(2, None),
+            ],
+            "cells": [],
+            "bass": { "relations": [], "crossovers": [] },
+        });
+        std::fs::write(
+            state.state_dir().join("model.json"),
+            serde_json::to_vec(&old).expect("encode"),
+        )
+        .expect("write old model.json");
+        state.model().reload();
+
+        let body = compose_channels(&state, std::time::SystemTime::now());
+        let channels = body["channels"].as_array().expect("channels");
+        // 老数据：缺失字段按 1 读（不是 0、不是 null）。
+        assert_eq!(channels[0]["attr"]["iir_coeffs_rev"], json!(1));
+        assert_eq!(channels[1]["attr"]["iir_coeffs_rev"], json!(1));
+        // 没有分频设计的通道：null（本实现的选择：没有系数 != 旧系数）。
+        assert_eq!(channels[2]["attr"]["iir_coeffs_rev"], Value::Null);
+
+        // 任何一次落盘重算都把带设计的通道升到 2。
+        let applied =
+            put_channel_sync(&state, "motu:0", json!({ "level_db": -3.0 })).expect("PUT channel");
+        assert_eq!(applied["channel"]["attr"]["iir_coeffs_rev"], json!(2));
+        let body = compose_channels(&state, std::time::SystemTime::now());
+        let channels = body["channels"].as_array().expect("channels");
+        assert_eq!(channels[0]["attr"]["iir_coeffs_rev"], json!(2));
+        assert_eq!(channels[1]["attr"]["iir_coeffs_rev"], json!(2));
+    }
+
     /// PUT /api/channels/{id}：改热参数/分频 -> 整图重编 -> 版本 +1；未知通道 404。
     #[test]
     fn put_channel_updates_attr_and_bumps_the_version() {
@@ -2557,6 +2633,7 @@ mod tests {
             dc_blocker_enabled: true,
             dc_blocker_hz: None,
             auto_invert_disabled: false,
+            iir_coeffs_rev: crate::model::Design::CURRENT_IIR_COEFFS_REV,
         };
         let iir = Design {
             hpf_hz: 80.0,
@@ -2569,6 +2646,7 @@ mod tests {
             dc_blocker_enabled: true,
             dc_blocker_hz: None,
             auto_invert_disabled: false,
+            iir_coeffs_rev: crate::model::Design::CURRENT_IIR_COEFFS_REV,
         };
         model.channels[0].design = Some(fir);
         model.channels[1].design = Some(iir);

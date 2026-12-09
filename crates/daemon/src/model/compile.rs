@@ -1353,6 +1353,7 @@ mod tests {
             dc_blocker_enabled: false,
             dc_blocker_hz: None,
             auto_invert_disabled: false,
+            iir_coeffs_rev: Design::CURRENT_IIR_COEFFS_REV,
         }
     }
 
