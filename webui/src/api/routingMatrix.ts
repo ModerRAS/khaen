@@ -1,0 +1,152 @@
+/**
+ * GET /api/routing —— 纯路由矩阵（API-SPEC v29 §3.2/§3.3）。
+ *
+ * 关键语义（不要自行"补全"）：
+ * - `cells` 是唯一真相：没有 cell 的 (in,out) 就是没有路由；空表 200 + cells:[] + reasons.routing 是**合法空态**，
+ *   不是 404/故障；空表 ⇒ 全静音；
+ * - `cells[].gain_db` 在 connected:false 时是**最后一次连接的值**（不是 null）；
+ * - `latency` 整体可为 null（拿不到 status 快照）：此时必须看 `graph_id_status`，不许用默认 48000 编数；
+ * - 旧字段（rows/columns/crosspoints/source/ok）保留但不由本模块解释，前端不再依赖。
+ */
+import { ApiError, type ApiClient } from './client.ts'
+
+export const ROUTING_PATH = '/api/routing'
+
+export interface RoutingInput {
+  id: string
+  source: string
+  label: string
+}
+
+export interface RoutingCell {
+  in_channel: string
+  out_channel: string
+  gain_db: number
+  connected: boolean
+}
+
+export type GraphIdStatus = 'active' | 'stale' | 'unknown'
+
+export interface LatencyParts {
+  crossover_samples: number | null
+  matrix_samples: number | null
+  protection_samples: number | null
+  align_samples: number | null
+  user_samples: number | null
+}
+
+export interface LatencyInfo {
+  total_samples: number
+  admission_samples: number
+  budget_samples: number
+  total_ms: number
+  parts: LatencyParts
+}
+
+export interface RoutingMatrix {
+  graph_id: string | null
+  graph_id_status: GraphIdStatus
+  version: number | null
+  config_version: number | null
+  inputs: RoutingInput[]
+  outputs: string[]
+  cells: RoutingCell[]
+  latency: LatencyInfo | null
+  reasons: Record<string, string>
+  /** 空表 = 合法空态（不是故障）。 */
+  empty: boolean
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function str(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null
+}
+
+function num(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function parseInputs(raw: unknown): RoutingInput[] {
+  if (!Array.isArray(raw)) return []
+  return raw.flatMap((item) => {
+    if (!isRecord(item)) return []
+    const id = str(item.id)
+    const source = str(item.source)
+    if (id === null || source === null) return []
+    return [{ id, source, label: str(item.label) ?? id }]
+  })
+}
+
+function parseCells(raw: unknown): RoutingCell[] {
+  if (!Array.isArray(raw)) return []
+  return raw.flatMap((item) => {
+    if (!isRecord(item)) return []
+    const inCh = str(item.in_channel)
+    const outCh = str(item.out_channel)
+    if (inCh === null || outCh === null) return []
+    const gain = num(item.gain_db)
+    return [{
+      in_channel: inCh,
+      out_channel: outCh,
+      // 断开时后端给的是最后连接值；缺失才回落 0，且不改 connected 语义
+      gain_db: gain ?? 0,
+      connected: item.connected === true
+    }]
+  })
+}
+
+function parseLatency(raw: unknown): LatencyInfo | null {
+  if (!isRecord(raw)) return null
+  const total = num(raw.total_samples)
+  const totalMs = num(raw.total_ms)
+  if (total === null || totalMs === null) return null
+  const parts = isRecord(raw.parts) ? raw.parts : {}
+  return {
+    total_samples: total,
+    admission_samples: num(raw.admission_samples) ?? total,
+    budget_samples: num(raw.budget_samples) ?? 0,
+    total_ms: totalMs,
+    parts: {
+      crossover_samples: num(parts.crossover_samples),
+      matrix_samples: num(parts.matrix_samples),
+      protection_samples: num(parts.protection_samples),
+      align_samples: num(parts.align_samples),
+      user_samples: num(parts.user_samples)
+    }
+  }
+}
+
+export function parseRouting(raw: unknown): RoutingMatrix {
+  if (!isRecord(raw)) {
+    throw new ApiError({ status: 0, code: 'invalid_response', message: '/api/routing response is not an object' })
+  }
+  const cells = parseCells(raw.cells)
+  const outputs = Array.isArray(raw.outputs) ? raw.outputs.filter((v): v is string => typeof v === 'string') : []
+  const reasonsRaw = isRecord(raw.reasons) ? raw.reasons : {}
+  const reasons: Record<string, string> = {}
+  for (const [key, value] of Object.entries(reasonsRaw)) {
+    if (typeof value === 'string') reasons[key] = value
+  }
+  return {
+    graph_id: str(raw.graph_id),
+    graph_id_status: raw.graph_id_status === 'active' || raw.graph_id_status === 'stale'
+      ? raw.graph_id_status
+      : 'unknown',
+    version: num(raw.version),
+    config_version: num(raw.config_version),
+    inputs: parseInputs(raw.inputs),
+    outputs,
+    cells,
+    latency: parseLatency(raw.latency),
+    reasons,
+    empty: cells.length === 0
+  }
+}
+
+export async function fetchRouting(client: ApiClient): Promise<RoutingMatrix> {
+  const raw = await client.request<unknown>('GET', ROUTING_PATH, { timeoutMs: 10000 })
+  return parseRouting(raw)
+}
