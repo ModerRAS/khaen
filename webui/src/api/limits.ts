@@ -206,7 +206,13 @@ export function crossoverTypesFor(limits: DaemonLimits, mode: CrossoverMode): st
   return limits.crossover_types
 }
 
-/** taps → ms；没有对照表（采样率未知）时返回 null。 */
+/**
+ * taps → ms（**单侧估算**）。
+ *
+ * 只对“某通道只开 HPF 或只开 LPF”成立。同一通道 hpf 与 lpf 同时存在时，两侧 FIR 卷积后长度是
+ * `2*taps-1`、群延迟近似翻倍（seed 实例：hpf 80 + lpf 20000 + 1024 taps → 2047 系数、D=1023）。
+ * **实际每通道延迟以 channels[].attr.latency_ms 为准**，本函数只用于单侧估算或展示上限。
+ */
 export function crossoverLatencyMs(limits: DaemonLimits, taps: number): number | null {
   const table = limits.crossover_latency_ms
   if (table === null) {
