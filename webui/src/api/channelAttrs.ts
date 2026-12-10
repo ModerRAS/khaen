@@ -196,6 +196,28 @@ export function parseChannelAttrs(raw: unknown): ChannelAttrsSnapshot {
   }
 }
 
+/** 单通道可写字段（docs/API.md §5 PUT /api/channels/{id}；实现吃 polarity，不是 polarity_user）。 */
+export interface ChannelAttrPatch {
+  polarity?: 1 | -1
+  delay_ms?: number
+  level_db?: number
+}
+
+/**
+ * 改一个通道的属性。daemon 会「整图重编下发」，所以调用方必须**批量串行**，
+ * 不要每个输入框都发一次（会把 rt-host 拖进 busy）。
+ */
+export async function putChannelAttrs(
+  id: string,
+  patch: ChannelAttrPatch,
+  client: ApiClient = new ApiClient()
+): Promise<void> {
+  await client.request<unknown>('PUT', CHANNELS_PATH + '/' + encodeURIComponent(id), {
+    body: patch,
+    timeoutMs: 20000
+  })
+}
+
 export async function fetchChannelAttrs(client: ApiClient = new ApiClient()): Promise<ChannelAttrsSnapshot> {
   const raw = await client.request<unknown>('GET', CHANNELS_PATH, { timeoutMs: 10000 })
   return parseChannelAttrs(raw)

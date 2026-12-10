@@ -11,6 +11,7 @@ import { useRouter } from 'vue-router'
 import {
   CURRENT_IIR_COEFFS_REV,
   fetchChannelAttrs,
+  putChannelAttrs,
   isInverted,
   needsRecalc,
   type ChannelAttrRow,
@@ -50,19 +51,78 @@ function setEdit(row: ChannelAttrRow, field: 'delay_ms' | 'level_db', raw: strin
   edits.value = { ...edits.value, [row.id]: { ...base, [field]: value } }
 }
 
-const changeCount = computed<number>(() => {
-  let count = 0
+interface PendingChange {
+  id: string
+  label: string
+  patch: { delay_ms?: number; level_db?: number }
+}
+
+const pendingChanges = computed<PendingChange[]>(() => {
+  const list: PendingChange[] = []
   for (const row of rows.value) {
     const mine = edits.value[row.id]
     if (mine === undefined) continue
-    if (mine.delay_ms !== (row.attr?.delay_ms ?? null)) count += 1
-    if (mine.level_db !== (row.attr?.level_db ?? null)) count += 1
+    const patch: PendingChange['patch'] = {}
+    if (mine.delay_ms !== (row.attr?.delay_ms ?? null) && mine.delay_ms !== null) patch.delay_ms = mine.delay_ms
+    if (mine.level_db !== (row.attr?.level_db ?? null) && mine.level_db !== null) patch.level_db = mine.level_db
+    if (Object.keys(patch).length === 0) continue
+    list.push({ id: row.id, label: row.name ?? row.id, patch })
   }
-  return count
+  return list
 })
+
+const changeCount = computed<number>(() => pendingChanges.value.length)
+
+const applying = ref(false)
+const progress = ref<{ done: number; total: number } | null>(null)
+const applyError = ref<string | null>(null)
 
 function undoEdits(): void {
   edits.value = {}
+  applyError.value = null
+}
+
+/**
+ * 批量应用：**逐通道串行** PUT /api/channels/{id}（daemon 会整图重编）。
+ * 中途失败就地停，显示「已应用 n/m，第 n+1 项失败：原因」；409 直接提示稍后再试。
+ * 成功后重新 GET 回读，用回读值刷新表格（不拿本地草稿当结果）。
+ */
+async function applyEdits(): Promise<void> {
+  const list = pendingChanges.value
+  if (list.length === 0 || applying.value) return
+  applying.value = true
+  applyError.value = null
+  progress.value = { done: 0, total: list.length }
+  let done = 0
+  for (const change of list) {
+    try {
+      await putChannelAttrs(change.id, change.patch)
+      done += 1
+      progress.value = { done, total: list.length }
+    } catch (cause) {
+      const error = cause as { status?: number; code?: string; detail?: string | null; reason?: string | null }
+      const reasonText = error.detail ?? error.reason ?? error.code ?? String(cause)
+      if (error.status === 409) {
+        applyError.value = t('attrsPanel.applyBusy')
+      } else {
+        applyError.value = t('attrsPanel.applyFailedAt', {
+          done,
+          total: list.length,
+          next: done + 1,
+          reason: reasonText
+        })
+      }
+      progress.value = null
+      applying.value = false
+      // 已经成功的部分要如实反映：重新回读，别让本地草稿冒充结果
+      await load()
+      return
+    }
+  }
+  progress.value = null
+  applying.value = false
+  edits.value = {}
+  await load()
 }
 
 /** 触屏没有 hover：点单元格用 bottom sheet 展示同一份说明（与 title 文本一致）。 */
@@ -170,12 +230,20 @@ onMounted(load)
         <span>{{ t('attrsPanel.showUnassigned') }}</span>
       </label>
       <span class="k-spacer" />
-      <span class="k-small k-dim">{{ t('attrsPanel.changes', { count: changeCount }) }}</span>
-      <button class="k-btn k-btn--sm" type="button" :disabled="changeCount === 0" @click="undoEdits">
+      <span v-if="progress !== null" class="k-small k-dim">
+        {{ t('attrsPanel.applying', { done: progress.done, total: progress.total }) }}
+      </span>
+      <span v-else class="k-small k-dim">{{ t('attrsPanel.changes', { count: changeCount }) }}</span>
+      <button class="k-btn k-btn--sm" type="button" :disabled="changeCount === 0 || applying" @click="undoEdits">
         {{ t('attrsPanel.undo') }}
       </button>
-      <button class="k-btn primary k-btn--sm" type="button" disabled :title="t('attrsPanel.noWriteApi')">
-        {{ t('attrsPanel.apply') }}
+      <button
+        class="k-btn primary k-btn--sm"
+        type="button"
+        :disabled="changeCount === 0 || applying"
+        @click="applyEdits"
+      >
+        {{ applying ? t('common.loading') : t('attrsPanel.apply') }}
       </button>
     </div>
 

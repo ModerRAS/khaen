@@ -207,6 +207,19 @@ const server = createServer(async (request, response) => {
     json(response, API[url.pathname])
     return
   }
+  // 单通道写入（docs/API.md §5 PUT /api/channels/{id}）：预览里回 idempotent 成功
+  if (url.pathname.startsWith('/api/channels/') && request.method === 'PUT') {
+    const id = url.pathname.slice('/api/channels/'.length)
+    json(response, {
+      ok: true,
+      channel: { id },
+      version: 8,
+      config_version: 8,
+      apply_at: new Date().toISOString(),
+      graph_id: 'graph-preview'
+    })
+    return
+  }
   if (url.pathname.startsWith('/api/calibration/jobs/')) {
     const id = url.pathname.slice('/api/calibration/jobs/'.length)
     const detail = calibrationJobDetails[id]
