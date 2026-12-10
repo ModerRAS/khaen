@@ -468,8 +468,12 @@ pub fn run(
                 )
                 .map_err(|error| RunError::Io(format!("写 {}: {error}", wakeup_wav.display())))?;
                 log.line(&format!(
-                    "  唤醒前奏 {:.1} s（{:.0} -> {:.0} Hz）",
-                    config.wakeup.seconds, config.wakeup.f_lo_hz, config.wakeup.f_hi_hz
+                    "  唤醒前奏 {:.1} s：{}（{:.0}–{:.0} Hz，种子 {}）",
+                    config.wakeup.seconds,
+                    config.wakeup.signal_id(),
+                    config.wakeup.f_lo_hz,
+                    config.wakeup.f_hi_hz,
+                    config.wakeup.seed
                 ));
                 gap_keeper.wait(log);
                 let mut outcome =
@@ -493,6 +497,7 @@ pub fn run(
                         audible_total_s += output.planned_s;
                         outcome.executed = true;
                         outcome.audible_s = output.planned_s;
+                        outcome.signal = config.wakeup.signal_id().to_string();
                         for (mic, _position) in &mapping {
                             let mic_spec = &plan.mics[*mic];
                             let Some(stream) = plan.stream_of(mic_spec) else {
@@ -795,6 +800,7 @@ fn wakeup_json(measurement: &Measurement) -> Json {
                     ("executed".to_string(), Json::Bool(item.executed)),
                     ("requested_s".to_string(), Json::Num(item.requested_s)),
                     ("audible_s".to_string(), Json::Num(item.audible_s)),
+                    ("signal".to_string(), Json::s(&item.signal)),
                     ("responded".to_string(), Json::Bool(item.responded())),
                     (
                         "slowest_startup_ms".to_string(),
