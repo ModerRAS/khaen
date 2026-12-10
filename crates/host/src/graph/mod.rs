@@ -76,6 +76,9 @@ mod matrix;
 mod protection;
 mod routing;
 
+/// 重采样器每相抽头数（与 `matrix` 段共用；admission 的延迟口径必须与之同源）。
+pub(crate) use matrix::RESAMPLE_TAPS_PER_PHASE;
+
 use content::ContentStage;
 use crossover::CrossoverStage;
 use matrix::MatrixStage;

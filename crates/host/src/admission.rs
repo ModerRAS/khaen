@@ -261,9 +261,64 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
                 ),
             ));
         }
-        // 矩阵在低采样率域跑：群延迟换算回全采样率要乘抽取因子。
+        // 矩阵在低采样率域跑：延迟必须与引擎同源，不能只算中间那段 FIR。
+        //
+        // 引擎口径（graph::matrix::MatrixStage::estimated_latency_samples）：
+        //   抽取器群延迟（全速率样本） + (taps−1)/2 × F + 插值器群延迟（全速率样本）
+        // 其中单侧重采样滤波器长度 = RESAMPLE_TAPS_PER_PHASE × F，
+        // 群延迟 = (len−1)/2，两侧相加正好是 (TAPS_PER_PHASE×F − 1)。
+        // 旧实现只取 `(taps/2)×F`，漏掉两端重采样器（F=16 时少报约 255 样本 ≈ 5.3 ms）。
         let decimation = u64::from(matrix.decimation.max(1));
-        matrix_latency = (u64::from(matrix.taps) / 2) * decimation;
+        let interpolation = u64::from(matrix.interpolation.max(1));
+        if decimation > 1 || interpolation > 1 {
+            let taps_per_phase = crate::graph::RESAMPLE_TAPS_PER_PHASE as u64;
+            // 抽取器：decimation=F, interpolation=1 → 长度 = taps_per_phase×F，群延迟在**输入**样本。
+            let decimator_len = taps_per_phase.saturating_mul(decimation);
+            // 插值器：decimation=1, interpolation=F → 长度 = taps_per_phase×F，群延迟在**输出**样本。
+            let interpolator_len = taps_per_phase.saturating_mul(interpolation);
+            let decimator_delay = (decimator_len.saturating_sub(1)) as f64 / 2.0;
+            let interpolator_delay = (interpolator_len.saturating_sub(1)) as f64 / 2.0;
+            let low_rate_fir = u64::from(matrix.taps.saturating_sub(1)) as f64 / 2.0;
+            matrix_latency =
+                (decimator_delay + low_rate_fir * decimation as f64 + interpolator_delay).round()
+                    as u64;
+        } else {
+            matrix_latency = (u64::from(matrix.taps) / 2) * decimation;
+        }
+        // 低速率域不允许跨 lane 耦合。
+        //
+        // 抽取—插值往返会把每条输出 lane 带限到 `0.9 × min(fs)/2`（F=16 时约 1.35 kHz），
+        // 矩阵混进来的高频**无法恢复，只会被静默删除**。当前 ABI 没有任何字段能表达
+        // 「这条 lane 只承载低频」，所以宁可拒绝，也不让一个计划悄悄把主箱变成低音喇叭。
+        // 多带矩阵（每带独立速率 + 段内求和）落地后解除本条。
+        if (decimation > 1 || interpolation > 1)
+            && matrix.coeffs.len() as u64 == expected
+            && matrix.rows as usize * matrix.cols as usize > 0
+        {
+            let taps = matrix.taps as usize;
+            let cols = matrix.cols as usize;
+            let mut coupled = false;
+            for row in 0..matrix.rows as usize {
+                for col in 0..cols {
+                    if row == col || coupled {
+                        continue;
+                    }
+                    let start = (row * cols + col) * taps;
+                    if matrix.coeffs[start..start + taps].iter().any(|c| *c != 0.0) {
+                        coupled = true;
+                    }
+                }
+            }
+            if coupled {
+                rejections.push(Rejection::new(
+                    "matrix_low_rate_coupling",
+                    format!(
+                        "matrix mixes lanes at decimation {} / interpolation {}: the low-rate domain band-limits every output to about 0.45 * input rate, so mixed-in content above that is silently removed; only a lane-diagonal low-rate matrix is accepted until multi-band support exists",
+                        matrix.decimation, matrix.interpolation
+                    ),
+                ));
+            }
+        }
         matrix_state = (u64::from(matrix.taps.saturating_sub(1))) * budget.matrix_cells;
         if budget.matrix_cells > limits.max_matrix_cells {
             rejections.push(Rejection::new(

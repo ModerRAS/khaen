@@ -39,13 +39,22 @@ fn base_plan() -> Plan {
                 },
             ],
         }),
+        // 低速率矩阵必须是 lane 对角的：F>1 时跨 lane 耦合会被新的 admission 拒绝
+        // （见 matrix_low_rate_coupling：低速率域带限 ~0.45×输入速率，混进来的高频会被静默删除）。
         matrix: Some(MatrixSection {
             rows: 2,
             cols: 2,
             decimation: 8,
-            interpolation: 32,
+            interpolation: 8,
             taps: 4,
-            coeffs: vec![1.0; 16],
+            coeffs: {
+                let mut coeffs = vec![0.0f32; 16];
+                // 对角格：单位冲激；非对角格：全零。
+                // 格子起始下标 = (row * cols + col) * taps。
+                coeffs[0] = 1.0;
+                coeffs[12] = 1.0;
+                coeffs
+            },
         }),
         protection: Some(ProtectionSection {
             lanes: 2,
@@ -87,8 +96,12 @@ fn reasonable_plan_is_admitted_with_budget() {
     assert_eq!(budget.coefficients, 25);
     assert_eq!(budget.lanes, 2);
     assert_eq!(budget.dac_channels, 2);
-    // 分频 GD 0 + 矩阵 (4/2)*8 = 16 + 保护延迟 12
-    assert_eq!(budget.latency_samples, 28);
+    // 分频 GD 0 + 矩阵 139 + 保护延迟 12 = 151
+    //
+    // 矩阵 139 = 抽取器群延迟 63.5（长度 16×8=128）
+    //          + (taps−1)/2 × F = 1.5×8 = 12
+    //          + 插值器群延迟 63.5。旧公式只取中间那段（16），少报 123 样本。
+    assert_eq!(budget.latency_samples, 151);
     assert!(budget.state_samples > 0);
     assert!(budget.memory_bytes > budget.plan_bytes);
 }
@@ -117,7 +130,7 @@ fn latency_budget_is_enforced() {
         .iter()
         .find(|rejection| rejection.code == "latency")
         .expect("latency rejection");
-    assert!(latency.detail.contains("28"), "{}", latency.detail);
+    assert!(latency.detail.contains("151"), "{}", latency.detail);
 }
 
 #[test]
