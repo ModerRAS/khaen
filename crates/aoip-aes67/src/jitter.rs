@@ -38,6 +38,22 @@
 //! 而一旦生效，就是恰好 1 块的目标位移 = 一次 2.67 ms 的不连续（跳帧或 NotDue）。
 //! 所以调整必须**罕见**（宽滞回），而不是"小幅多次"——后者只会把小事件堆成一串。
 //!
+//! ## 偏差量代表什么（口径约束：别拿它当网络延迟）
+//! `dev = (now_ns − origin_ns) − frames_to_ns(frame)` 里的 `origin_ns` 是**首包到达时刻**，
+//! 它本身就带抖动，会把整条偏差曲线**整体平移**。因此：
+//! - **绝对偏差不是"路径延迟"**，不能拿 `min_dev` 去解释网络延迟；
+//! - 控制器只能用在窗口内的**差值**：`spread = max_dev − min_dev`，
+//!   以及"当前偏差相对 `min_dev` 的抬升量"。
+//!
+//! ## 控制器启动（避免开局抬价）
+//! 锚点即首包，它的偏差恒为 0；启动瞬间的包偏差通常偏大。若把热身窗口喂进控制器，
+//! 开局就会看到一个很大的 spread → **把缓冲抬上去，之后很难降回来**。
+//! 所以：**前 2–3 秒只测量不决策**，状态标 `Starting`。
+//!
+//! ## latency 与 ASRC fill 的隔离是结构性的，不是纪律
+//! 本 crate（`khaen-aoip-aes67`）**零依赖**，拿不到 `khaen-asrc`，因此在这里**写不到**
+//! ASRC 的 `target_fill`。这条由依赖方向保证，并有单元测试锁住（见 `probe_tests`）。
+//!
 //! ## 流重启
 //! SSRC 变化或时间戳跳变 > 10 s 视为新流：writer 清空环 + 重置锚点/游标并递增
 //! `epoch`；reader 在下一个 `read_block` 检测 epoch 变化后按新原点继续（best-effort
@@ -1515,5 +1531,23 @@ mod probe_tests {
         // B 从没取过窗口，所以它的窗口样本数就是全部 40 包。
         let window = reader_b.take_probe_window().expect("b has samples");
         assert_eq!(window.samples, 40);
+    }
+
+    /// 「调 latency 时禁止改 ASRC 的 `target_fill`」不能只写成注释。
+    ///
+    /// 本 crate 目前**零依赖**，因此物理上够不到 `khaen-asrc`：这条约束由依赖方向保证，
+    /// 而不是由谁的记性保证。下面的测试锁住它——**加依赖的那一刻就会红**。
+    #[test]
+    fn this_crate_cannot_reach_asrc_fill_target() {
+        let manifest = include_str!("../Cargo.toml");
+        assert!(
+            !manifest.contains("khaen-asrc"),
+            "aoip crate started depending on khaen-asrc: the latency/fill isolation (see module doc) \
+             is now only a convention. Either keep them apart or move the latency controller out of here."
+        );
+        assert!(
+            !manifest.contains("khaen-host"),
+            "aoip crate started depending on khaen-host: the ASRC fill target lives there."
+        );
     }
 }
