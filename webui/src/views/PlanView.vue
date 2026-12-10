@@ -10,12 +10,55 @@ import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import RefreshButton from '@/components/RefreshButton.vue'
 import { createChannelsApi, type PlanHistoryEntry } from '@/api/channels'
+import { fetchChannelAttrs, type ChannelAttrsSnapshot } from '@/api/channelAttrs'
+import { createAes67Api, type Aes67StreamSettings } from '@/api/aes67'
 import { ApiClient, ApiError } from '@/api/client'
 import { refreshStatus, statusState } from '@/stores/status'
 
 const { t } = useI18n({ useScope: 'global' })
 const client = new ApiClient()
 const api = createChannelsApi(client)
+
+/**
+ * 三个 tab 对应 channels-demo.html 的三件事：方案版本 / 结构 / 通道属性。
+ * 这里只**读**；编辑各自归 AES67 输入、设备与映射、通道属性三页（单一编辑者原则）。
+ */
+type PlanTab = 'plan' | 'struct' | 'attr'
+const tab = ref<PlanTab>('plan')
+const attrs = ref<ChannelAttrsSnapshot | null>(null)
+const streams = ref<Aes67StreamSettings[]>([])
+const structLoading = ref(false)
+const structError = ref<string | null>(null)
+
+const aes67Api = createAes67Api(client)
+
+const usedDacs = computed(() => attrs.value === null ? 0 : attrs.value.rows.filter((row) => row.role !== null).length)
+const channelCount = computed(() => attrs.value === null ? null : attrs.value.rows.length)
+
+function polarityText(row: { attr: { polarity_effective: number | null } | null }): string {
+  const value = row.attr?.polarity_effective ?? null
+  if (value === null) return t('planV2.unknown')
+  return value === -1 ? '−1' : '+1'
+}
+
+function msText(value: number | null): string {
+  return value === null ? t('planV2.unknown') : value.toFixed(1)
+}
+
+async function loadKinds(): Promise<void> {
+  if (structLoading.value) return
+  structLoading.value = true
+  structError.value = null
+  try {
+    const [attrSnapshot, input] = await Promise.all([fetchChannelAttrs(client), aes67Api.getInput()])
+    attrs.value = attrSnapshot
+    streams.value = input.config === null ? [] : input.config.streams
+  } catch (err) {
+    structError.value = err instanceof ApiError ? err.message : String(err)
+  } finally {
+    structLoading.value = false
+  }
+}
 
 const history = ref<PlanHistoryEntry[]>([])
 const loading = ref(false)
@@ -56,6 +99,7 @@ async function load(): Promise<void> {
 onMounted(() => {
   void refreshStatus()
   void load()
+  void loadKinds()
 })
 </script>
 
@@ -69,7 +113,26 @@ onMounted(() => {
       <RefreshButton :busy="loading" @click="load" />
     </header>
 
-    <section class="k-card">
+    <nav class="k-tabs" role="tablist">
+      <button
+        v-for="item in ([
+          { id: 'plan', key: 'planV2.tab.plan' },
+          { id: 'struct', key: 'planV2.tab.struct' },
+          { id: 'attr', key: 'planV2.tab.attr' }
+        ] as const)"
+        :key="item.id"
+        class="k-tab"
+        :class="{ on: tab === item.id }"
+        type="button"
+        role="tab"
+        :aria-selected="tab === item.id"
+        @click="tab = item.id"
+      >
+        {{ t(item.key) }}
+      </button>
+    </nav>
+
+    <section v-if="tab === 'plan'" class="k-card">
       <div class="k-between">
         <h3>{{ t('planV2.current') }}</h3>
         <span class="k-badge">{{ t('planV2.sourceTag', { source: source ?? t('planV2.unknown') }) }}</span>
@@ -111,7 +174,7 @@ onMounted(() => {
       </div>
     </section>
 
-    <section class="k-card">
+    <section v-if="tab === 'plan'" class="k-card">
       <div class="k-between">
         <h3>{{ t('planV2.history') }}</h3>
         <span class="k-small k-dim">{{ t('planV2.historyHint') }}</span>
@@ -144,6 +207,98 @@ onMounted(() => {
         </tbody>
       </table>
     </section>
+    <section v-if="tab === 'struct'" class="k-card struct">
+      <div class="k-between">
+        <h3>{{ t('planV2.struct.inputs') }}</h3>
+        <span class="k-small k-dim">{{ t('planV2.struct.readonlyHint') }}</span>
+      </div>
+
+      <p v-if="structError !== null" class="k-small k-dim">{{ t('planV2.unknown') }}: {{ structError }}</p>
+      <p v-else-if="streams.length === 0" class="k-empty solo">
+        <span class="t">{{ t('planV2.struct.noStreams') }}</span>
+      </p>
+      <table v-else class="k-table struct__table">
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>{{ t('planV2.struct.group') }}</th>
+            <th>{{ t('planV2.struct.port') }}</th>
+            <th>PT</th>
+            <th>{{ t('planV2.struct.channels') }}</th>
+            <th>{{ t('planV2.struct.map') }}</th>
+            <th>{{ t('planV2.struct.name') }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="(stream, index) in streams" :key="index">
+            <td class="k-mono dim">{{ index + 1 }}</td>
+            <td class="k-mono">{{ stream.group }}</td>
+            <td class="k-mono">{{ stream.port }}</td>
+            <td class="k-mono">{{ stream.payload_type }}</td>
+            <td class="k-mono">{{ stream.channels }}</td>
+            <td class="k-mono">{{ stream.map.length === 0 ? t('planV2.unknown') : stream.map[0] }}</td>
+            <td>{{ stream.name ?? t('planV2.unknown') }}</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p class="k-small k-dim struct__foot">{{ t('planV2.struct.summary', { streams: streams.length, channels: streams.reduce((sum, item) => sum + item.channels, 0) }) }}</p>
+      <p class="k-small k-dim">{{ t('planV2.struct.editHint') }}</p>
+    </section>
+
+    <section v-if="tab === 'struct'" class="k-card struct">
+      <div class="k-between">
+        <h3>{{ t('planV2.struct.outputs') }}</h3>
+        <span class="k-small k-dim">{{ t('planV2.struct.usedHint', { used: usedDacs, total: channelCount ?? t('planV2.unknown') }) }}</span>
+      </div>
+      <div class="k-chips">
+        <span v-for="row in attrs ? attrs.rows : []" :key="row.id" class="k-chip" :class="{ on: row.role !== null }">
+          {{ row.index === null ? row.id : row.index + ' · ' + (row.role ?? t('planV2.struct.unassigned')) }}
+        </span>
+      </div>
+      <p class="k-small k-dim">{{ t('planV2.struct.outputEditHint') }}</p>
+    </section>
+
+    <section v-if="tab === 'attr'" class="k-card struct">
+      <div class="k-between">
+        <h3>{{ t('planV2.attr.title') }}</h3>
+        <span class="k-small k-dim">{{ t('planV2.attr.readonlyHint') }}</span>
+      </div>
+
+      <p v-if="attrs === null || attrs.channelsMissing" class="k-empty solo">
+        <span class="t">{{ t('planV2.attr.unavailable') }}</span>
+      </p>
+      <table v-else class="k-table struct__table">
+        <thead>
+          <tr>
+            <th>DAC</th>
+            <th>{{ t('planV2.attr.label') }}</th>
+            <th>{{ t('planV2.attr.polarity') }}</th>
+            <th>{{ t('planV2.attr.delay') }}</th>
+            <th>{{ t('planV2.attr.level') }}</th>
+            <th>HPF</th>
+            <th>LPF</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="row in attrs.rows" :key="row.id">
+            <td class="k-mono dim">{{ row.index ?? t('planV2.unknown') }}</td>
+            <td>
+              <strong>{{ row.role ?? t('planV2.attr.unassigned') }}</strong>
+              <span v-if="row.name" class="k-small k-dim"> {{ row.name }}</span>
+            </td>
+            <td class="k-mono">{{ polarityText(row) }}</td>
+            <td class="k-mono">{{ msText(row.attr?.delay_ms ?? null) }}</td>
+            <td class="k-mono">{{ msText(row.attr?.level_db ?? null) }}</td>
+            <td class="k-mono">{{ row.attr?.hpf_hz === null || row.attr?.hpf_hz === undefined ? t('common.dash') : row.attr.hpf_hz + ' Hz' }}</td>
+            <td class="k-mono">{{ row.attr?.lpf_hz === null || row.attr?.lpf_hz === undefined ? t('common.dash') : row.attr.lpf_hz + ' Hz' }}</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p class="k-small k-dim">{{ t('planV2.attr.editHint') }}</p>
+    </section>
+
   </div>
 </template>
 

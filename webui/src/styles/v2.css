@@ -701,3 +701,21 @@ html[data-theme] .el-button.is-text {
 .format-v2 .fatal { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .format-v2 .fatal__title { font-weight: 600; }
 .format-v2 .restart-title { margin: 0 0 4px; font-weight: 600; }
+
+/* --- tab 条（方案页：方案 / 结构 / 通道属性） ------------------------------ */
+.k-tabs { display: flex; gap: 6px; }
+.k-tab {
+  appearance: none;
+  border: 1px solid var(--khaen-border-strong);
+  background: transparent;
+  color: var(--khaen-text-secondary);
+  border-radius: 10px;
+  padding: 7px 14px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.k-tab:hover { background: var(--khaen-panel-hover); color: var(--khaen-text); }
+.k-tab.on { background: var(--khaen-chip); color: var(--khaen-text); border-color: var(--khaen-border-strong); font-weight: 600; }
+.k-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.struct__table { margin-top: 12px; }
+.struct__foot { margin-top: 10px; }

@@ -2,6 +2,38 @@
 
 const messages = {
   planV2: {
+    tab: {
+      plan: 'Plan',
+      struct: 'Structure',
+      attr: 'Attributes'
+    },
+    struct: {
+      inputs: 'Input channels',
+      outputs: 'Output channels',
+      readonlyHint: 'read-only: edit on the AES67 input page',
+      noStreams: 'no AES67 input stream',
+      group: 'group',
+      port: 'port',
+      channels: 'channels',
+      map: 'map start',
+      name: 'name',
+      summary: '{streams} streams · {channels} channels',
+      editHint: 'Changing these needs a hot reconfig: edit on the AES67 input page (single editor).',
+      usedHint: 'used {used} / {total}',
+      unassigned: 'unassigned',
+      outputEditHint: 'Assign DAC roles on the Devices & mapping page; changing roles also needs a hot reconfig.'
+    },
+    attr: {
+      title: 'Channel attributes',
+      readonlyHint: 'read-only: edit on the channel attributes page',
+      unavailable: 'daemon did not report channels[]; attributes unavailable',
+      label: 'label',
+      polarity: 'polarity',
+      delay: 'delay ms',
+      level: 'level dB',
+      unassigned: 'unassigned',
+      editHint: 'Polarity and filters take effect at the block boundary (no hot reconfig): edit on the Channel attributes page.'
+    },
     title: 'Plan',
     sub: 'Answers only «which processing plan is in use»',
     readonly: 'Read-only',
