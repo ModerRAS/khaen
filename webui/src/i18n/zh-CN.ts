@@ -746,8 +746,9 @@ const messages = {
       }
     },
     pageTitle: '校准',
-    subtitle:
-      '校准 job 列表与 8 步向导（P1 离线闭环）。数据来自 daemon 的校准 REST（/api/calibration/*）；后端未接入时如实显示「未接入」，不展示假数据。',
+    subtitle: '只回答「房间调好了吗」',
+    subtitleHint:
+      '校准 job 列表与 8 步向导。数据来自 daemon 的校准 REST（/api/calibration/*）；后端未接入时该功能静默禁用，不展示假数据。',
     verdict: {
       none: '—'
     },
@@ -1638,7 +1639,8 @@ const messages = {
     }
   },
   devicesPage: {
-    subtitle: '只读：输出汇（MOTU 物理输出）与输入汇（AES67 接收）的通道数、格式与采样率，以及通道 → 角色映射。数据来自 GET /api/motu、GET /api/channels 与 GET /api/status；缺字段标「未上报」并给出原因。',
+    subtitle: '只回答「有哪些设备、各几路」',
+    subtitleHint: '只读：输出汇（MOTU 物理输出）与输入汇（AES67 接收）的通道数、格式与采样率，以及通道 → 角色映射。数据来自 GET /api/motu、GET /api/channels 与 GET /api/status。',
     actions: {
       refresh: '刷新'
     },

@@ -69,6 +69,102 @@ const API = {
     reasons: {}
   },
   '/api/sinks': { ok: true, schema: 'khaen-sinks/v1', sinks: [], config_version: 7, device: { wired: false, reason: 'preview' } },
+  '/api/aes67/input': {
+    ok: true,
+    schema: 'khaen-aes67-input/v1',
+    available: true,
+    path: '/var/lib/khaen/aes67-input.json',
+    exists: true,
+    sha256: 'a1b2c3d4e5f60718',
+    config: {
+      schema: 'khaen-aes67-input/v1',
+      streams: [
+        { name: 'Zidoo', group: '239.69.67.1', port: 5004, payload_type: 97, channels: 2, map: [0, 1], jitter_frames: 8 },
+        { name: 'NSP 8ch', group: '239.69.99.1', port: 5099, payload_type: 97, channels: 8, map: [2, 3, 4, 5, 6, 7, 8, 9], jitter_frames: 8 }
+      ]
+    },
+    validation: { ok: true, errors: [] },
+    apply: { allowed: true, reason: null, target: 'rt-host' },
+    reason: null
+  },
+  '/api/aes67/sap': {
+    ok: true,
+    schema: 'khaen-aes67-sap/v1',
+    available: true,
+    reason: null,
+    counters: { datagrams: 18422, announcements: 96, deletions: 2, accepted: 4, rejected: 0, parse_errors: 0, expired: 1 },
+    sessions: [
+      {
+        key: 'sap-1', name: 'Zidoo AES67', sdp_sha256: '11aa22bb33cc44dd',
+        received_ms: 420, announce_period_ms: 30000,
+        profile: { group: '239.69.67.1', port: 5004, payload_type: 97, channels: 2 }
+      },
+      {
+        key: 'sap-2', name: 'NSP 8ch', sdp_sha256: '55ee66ff77008899',
+        received_ms: 810, announce_period_ms: 30000,
+        profile: { group: '239.69.99.1', port: 5099, payload_type: 97, channels: 8 }
+      }
+    ]
+  },
+  '/api/calibration/jobs': {
+    ok: true,
+    schema: 'khaen-calibration-jobs/v1',
+    available: true,
+    total: 2,
+    limit: 20,
+    offset: 0,
+    jobs: [
+      {
+        id: 'cal-2026-12-10-a1',
+        kind: 'calibration',
+        status: 'succeeded',
+        verdict: 'PASS',
+        created_at: '2026-12-10T14:02:00Z',
+        started_at: '2026-12-10T14:02:05Z',
+        finished_at: '2026-12-10T14:09:30Z',
+        duration_ms: 445000,
+        progress: 1,
+        error: null,
+        reason: null
+      },
+      {
+        id: 'cal-2026-12-09-b7',
+        kind: 'calibration',
+        status: 'failed',
+        verdict: null,
+        created_at: '2026-12-09T20:14:00Z',
+        started_at: '2026-12-09T20:14:04Z',
+        finished_at: '2026-12-09T20:15:10Z',
+        duration_ms: 66000,
+        progress: 0.35,
+        error: { code: 'measurement_incomplete', message: 'capture ended early' },
+        reason: null
+      }
+    ],
+    reason: null
+  },
+  '/api/calibration/wizard': {
+    ok: true,
+    schema: 'khaen-calibration-wizard/v1',
+    available: true,
+    config: null,
+    defaults: null,
+    saved: false,
+    updated_at: null,
+    reasons: {}
+  },
+  '/api/calibration/wizard/state': {
+    ok: true,
+    schema: 'khaen-calibration-wizard-state/v1',
+    current_step: 1,
+    steps: [],
+    active_job_id: null,
+    last_job_id: null,
+    measurement: null,
+    snapshot: null,
+    updated_at: null,
+    reasons: {}
+  },
   '/api/motu': {
     ok: true,
     schema: 'khaen-motu/v1',
@@ -129,7 +225,7 @@ const server = createServer(async (request, response) => {
   }
   if (url.pathname.startsWith('/api/')) {
     response.writeHead(404, { 'Content-Type': 'application/json' })
-    response.end(JSON.stringify({ ok: false, error: { code: 'not_found', message: 'preview stub' } }))
+    response.end(JSON.stringify({ ok: false, error: { code: 'not_found', message: 'endpoint not provided by this preview' } }))
     return
   }
   const relative = normalize(url.pathname === '/' ? '/index.html' : url.pathname).replace(/^([/\\])+/, '')

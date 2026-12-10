@@ -747,8 +747,9 @@ const messages: Messages = {
       }
     },
     pageTitle: 'Calibration',
-    subtitle:
-      'Calibration jobs and the 8-step wizard (P1 offline closed loop). Data comes from the daemon calibration REST (/api/calibration/*); when the backend is not wired the page says so instead of showing fake data.',
+    subtitle: 'Answers only «is the room calibrated»',
+    subtitleHint:
+      'Calibration jobs and the 8-step wizard. Data comes from the daemon calibration REST (/api/calibration/*); when the backend is not wired the feature is silently disabled instead of showing fake data.',
     verdict: {
       none: '—'
     },
@@ -1642,7 +1643,8 @@ const messages: Messages = {
     }
   },
   devicesPage: {
-    subtitle: 'Read-only: channel count, format and sample rate for the output sinks (MOTU physical outputs) and input sinks (AES67 receive), plus the channel → role mapping. Data comes from GET /api/motu, GET /api/channels and GET /api/status; missing fields show "not reported" with a reason.',
+    subtitle: 'Answers only «which devices exist and how many lanes each has»',
+    subtitleHint: 'Read-only: channel count, format and sample rate for the output sinks (MOTU physical outputs) and input sinks (AES67 receive), plus the channel → role mapping. Data comes from GET /api/motu, /api/channels and /api/status.',
     actions: {
       refresh: 'Refresh'
     },

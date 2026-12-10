@@ -208,7 +208,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="calibration-page">
-    <PageHeader title-key="calibration.pageTitle" subtitle-key="calibration.subtitle">
+    <PageHeader title-key="calibration.pageTitle" subtitle-key="calibration.subtitle" hint-key="calibration.subtitleHint">
       <template #actions>
         <el-button plain :loading="state.busy.jobs" :disabled="state.busy.jobs" @click="refresh">
           <el-icon v-if="!state.busy.jobs"><Refresh /></el-icon>

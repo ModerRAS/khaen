@@ -5,7 +5,8 @@
 export default {
   aes67Page: {
     title: 'AES67 input',
-    subtitle: 'Configure multiple AES67 receive streams and channel maps. SAP only discovers senders; applying settings restarts rt-host (multi-stream hot reconfiguration is not implemented).',
+    subtitle: 'Answers only «which streams are received and how they map to channels»',
+    subtitleHint: 'Configure multiple AES67 receive streams and channel maps. SAP only discovers senders; applying settings restarts rt-host (multi-stream hot reconfigure is not implemented).',
     reload: 'Reload',
     currentTitle: 'Current settings',
     currentDesc: 'Settings file reported by the daemon (/api/aes67/input); when the file is missing the reason is shown instead of a fabricated stream list.',

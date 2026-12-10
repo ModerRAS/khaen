@@ -255,7 +255,7 @@ function sessionProfileText(session: Aes67SapSession): string {
 
 <template>
   <div class="aes67-page">
-    <PageHeader title-key="aes67Page.title" subtitle-key="aes67Page.subtitle">
+    <PageHeader title-key="aes67Page.title" subtitle-key="aes67Page.subtitle" hint-key="aes67Page.subtitleHint">
       <template #actions>
         <el-button :loading="loading" plain @click="loadInput">
           <el-icon><Refresh /></el-icon>

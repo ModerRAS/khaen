@@ -5,7 +5,8 @@
 export default {
   aes67Page: {
     title: 'AES67 输入',
-    subtitle: '配置多路 AES67 接收流与通道映射；SAP 只做发现，应用设置需要重启 rt-host（当前多流热重配未实现）。',
+    subtitle: '只回答「收哪几路、怎么映射到通道」',
+    subtitleHint: '配置多路 AES67 接收流与通道映射；SAP 只做发现，应用设置需要重启 rt-host（当前多流热重配未实现）。',
     reload: '重新读取',
     currentTitle: '当前设置',
     currentDesc: '来自 daemon 的设置文件（/api/aes67/input）；文件不存在时显示原因，不伪造流表。',

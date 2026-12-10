@@ -361,7 +361,7 @@ function openPlan(): void {
 
 <template>
   <div class="devices-page">
-    <PageHeader title-key="nav.devices" subtitle-key="devicesPage.subtitle">
+    <PageHeader title-key="nav.devices" subtitle-key="devicesPage.subtitle" hint-key="devicesPage.subtitleHint">
       <template #actions>
         <span class="devices-page__updated">{{ lastUpdateText }}</span>
         <el-button
