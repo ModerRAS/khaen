@@ -46,6 +46,7 @@ import {
   retryDeviceReadback
 } from '@/stores/control'
 import { formatClock, formatDecimal, formatInteger, shortenId, toRateUnit } from '@/utils/format'
+import { clearPendingLayer, setPendingLayer, type PendingEntry } from '@/stores/pending'
 import type { StatusKind } from '@/types/ui'
 
 const { t, locale } = useI18n({ useScope: 'global' })
@@ -303,16 +304,69 @@ const selectedBlock = ref<number | undefined>(undefined)
 
 function onRateSelect(value: unknown): void {
   selectedRate.value = typeof value === 'number' ? value : undefined
+  publishPending()
 }
 
 function onBlockSelect(value: unknown): void {
   selectedBlock.value = typeof value === 'number' ? value : undefined
+  publishPending()
 }
 
 /** 还原实际值 = 清空本地选择（不写设备，也不动服务端草稿）。 */
 function onRevertToActual(): void {
   selectedRate.value = undefined
   selectedBlock.value = undefined
+  publishPending()
+}
+
+/** 把本页草稿登记到顶栏「未应用的改动」，应用走 prepare→commit 同一条路径。 */
+function publishPending(): void {
+  const entries: PendingEntry[] = []
+  const format = data.value?.format
+  if (selectedRate.value !== undefined) {
+    entries.push({
+      key: 'format.sample_rate',
+      label: t('formatPage.current.field.planRate'),
+      from: format?.plan_rate === null || format?.plan_rate === undefined ? t('common.dash') : String(format.plan_rate),
+      to: String(selectedRate.value)
+    })
+  }
+  if (selectedBlock.value !== undefined) {
+    entries.push({
+      key: 'format.block_frames',
+      label: t('formatPage.current.field.blockFrames'),
+      from: format?.block_frames === null || format?.block_frames === undefined ? t('common.dash') : String(format.block_frames),
+      to: String(selectedBlock.value)
+    })
+  }
+  if (entries.length === 0) {
+    clearPendingLayer('format')
+    return
+  }
+  setPendingLayer({
+    key: 'format',
+    group: t('nav.format'),
+    entries,
+    apply: async (): Promise<void> => {
+      const patch = formatPatch.value
+      if (Object.keys(patch).length === 0) {
+        return
+      }
+      await prepareFormat(patch)
+      const ack: ControlCommitAck | null = await commitControlDraft()
+      if (ack === null) {
+        throw new Error(t('formatPage.apply.commitFailed'))
+      }
+      selectedRate.value = undefined
+      selectedBlock.value = undefined
+      await refresh()
+    },
+    discard: (): void => {
+      selectedRate.value = undefined
+      selectedBlock.value = undefined
+      clearPendingLayer('format')
+    }
+  })
 }
 
 const formatPatch = computed<FormatPatch>(() => {

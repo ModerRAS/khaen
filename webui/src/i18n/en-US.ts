@@ -1352,6 +1352,7 @@ const messages: Messages = {
       }
     },
     apply: {
+      commitFailed: 'commit failed: the daemon returned no commit receipt; the page draft is kept.',
       titleV2: 'Apply',
       src: 'only 48k / 96k and 64 / 128',
       editable: 'editable',

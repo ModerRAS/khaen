@@ -1348,6 +1348,7 @@ const messages = {
       }
     },
     apply: {
+      commitFailed: '提交失败：daemon 没有返回提交回执，本页草稿仍保留。',
       titleV2: '应用',
       src: '只支持 48k / 96k 与 64 / 128',
       editable: '可编辑',
