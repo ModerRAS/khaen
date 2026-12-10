@@ -42,7 +42,7 @@ const messages = {
     engineCardTitle: '引擎（启动 / 停止）',
     modeOffNote: '切换后本页与概览页都会回读 /api/status：off 时应显示「未运行」，设备通道/速率也随之消失。',
     engineFailed: '配置已提交，但引擎进程没变：{reason}',
-    engineUnsupported: '引擎启停未启用（需要 KHAEN_ALLOW_ENGINE_CONTROL=1），当前只能看到状态，不能切换。',
+    engineUnsupported: '配置已切换，但引擎未启停：{reason}（需 KHAEN_ALLOW_ENGINE_CONTROL=1）',
     engineAudibleNote: '注意：启动引擎只是让它占住声卡，不等于可以出声；出声仍受操作窗口约束。',
     modeDone: '已切到 {mode}，引擎状态：{state}',
     modeFailed: '切换失败：{reason}',

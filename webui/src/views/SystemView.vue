@@ -17,6 +17,7 @@ import { systemInfoState, refreshSystemInfo } from '@/stores/system'
 import { statusState, refreshStatus } from '@/stores/status'
 import { ApiClient, ApiError } from '@/api/client'
 import { controlEngine, createSystemApi, fetchCoeffJson, formatVersionLabel, versionConsistency } from '@/api/system'
+import { abortControlDraft, commitControlDraft, controlState, prepareMode } from '@/stores/control'
 import type { RunMode } from '@/api/control'
 
 const { t } = useI18n({ useScope: 'global' })
@@ -96,12 +97,24 @@ async function switchMode(target: RunMode): Promise<void> {
   modeTarget.value = target
   const action = target === 'aes67' ? 'start' : 'stop'
   try {
-    // 只走 POST /api/system/engine（surface=mode 不再使用）；结果是唯一事实来源
-    const ack = await controlEngine(client, action)
-    stepConfig.value = null
-    if (!ack.ok) {
-      stepEngine.value = t('sysV2.modeStepEngineNot', { reason: ack.reason ?? t('sysV2.unknown') })
-      ElMessage.error(t('sysV2.engineFailed', { reason: ack.reason ?? t('sysV2.unknown') }))
+    // 第一步：提交模式配置（两阶段，失败即 abort，不碰引擎）
+    const draft = await prepareMode(target)
+    if (draft === null) {
+      ElMessage.error(t('sysV2.modeFailed', { reason: controlState.error?.detail ?? controlState.error?.code ?? 'prepare' }))
+      return
+    }
+    const ack = await commitControlDraft()
+    if (ack === null) {
+      await abortControlDraft()
+      ElMessage.error(t('sysV2.modeFailed', { reason: controlState.error?.detail ?? controlState.error?.code ?? 'commit' }))
+      return
+    }
+    stepConfig.value = t('sysV2.modeStepConfigDone', { mode: target })
+    // 第二步：真正启停 khaen-rt-host；两段都成功才算成功，403 是半成功
+    const engineAck = await controlEngine(client, action)
+    if (!engineAck.ok) {
+      stepEngine.value = t('sysV2.modeStepEngineNot', { reason: engineAck.reason ?? t('sysV2.unknown') })
+      ElMessage.error(t('sysV2.engineFailed', { reason: engineAck.reason ?? t('sysV2.unknown') }))
       return
     }
     stepEngine.value = t('sysV2.modeStepEngineDone', { action })
@@ -110,8 +123,10 @@ async function switchMode(target: RunMode): Promise<void> {
   } catch (cause) {
     await reload()
     if (cause instanceof ApiError && cause.status === 403) {
-      stepEngine.value = t('sysV2.engineUnsupported')
-      ElMessage.error(t('sysV2.engineUnsupported'))
+      const details = typeof cause.details === 'object' && cause.details !== null ? (cause.details as Record<string, unknown>) : {}
+      const reason = typeof details.reason === 'string' ? details.reason : cause.message
+      stepEngine.value = t('sysV2.engineUnsupported', { reason })
+      ElMessage.error(t('sysV2.engineUnsupported', { reason }))
     } else if (cause instanceof ApiError) {
       const details = typeof cause.details === 'object' && cause.details !== null ? (cause.details as Record<string, unknown>) : {}
       const reason = typeof details.reason === 'string' ? details.reason : cause.message

@@ -42,7 +42,7 @@ const messages = {
     engineCardTitle: 'Engine (start / stop)',
     modeOffNote: 'After switching, both this page and the overview re-read /api/status: with off the engine shows "not running" and device channels/rate disappear.',
     engineFailed: 'config committed, but the engine process did not change: {reason}',
-    engineUnsupported: 'Engine start/stop is disabled (KHAEN_ALLOW_ENGINE_CONTROL=1 required); you can see the state but cannot switch it.',
+    engineUnsupported: 'Config switched, but the engine was not started/stopped: {reason} (KHAEN_ALLOW_ENGINE_CONTROL=1 required)',
     engineAudibleNote: 'Note: starting the engine only claims the sound card; it does not make sound allowed. Audible work still obeys the operating window.',
     modeDone: 'switched to {mode}; engine state: {state}',
     modeFailed: 'switch failed: {reason}',
