@@ -14,6 +14,7 @@ const messages = {
     tab: {
       plan: 'Plan',
       adm: {
+      noActions: 'read-only: this card offers no recompile/retry button; actions live elsewhere (plan upload or release).',
       title: 'Admission (read-only)',
       hint: 'Raw admission / compile from GET /api/channels; rejection codes are shown untranslated.',
       accepted: 'admission.accepted',

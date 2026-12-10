@@ -14,6 +14,7 @@ const messages = {
     tab: {
       plan: '方案',
       adm: {
+      noActions: '只读：本卡不提供重新编译/重试按钮，动作在别处（上传方案或发版）。',
       title: '方案准入（只读）',
       hint: '来自 GET /api/channels 的 admission / compile 原文；拒绝原因不翻译。',
       accepted: 'admission.accepted',

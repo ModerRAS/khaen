@@ -51,10 +51,10 @@ async function loadKinds(): Promise<void> {
   structLoading.value = true
   structError.value = null
   try {
-    const [attrSnapshot, input, channelsInfo] = await Promise.all([fetchChannelAttrs(client), aes67Api.getInput(), api.fetchChannels()])
+    const [attrSnapshot, input, channelsInfo] = await Promise.all([fetchChannelAttrs(client), aes67Api.getInput(), client.get<unknown>('/api/channels')])
     attrs.value = attrSnapshot
     streams.value = input.config === null ? [] : input.config.streams
-    const raw = channelsInfo as unknown as Record<string, unknown>
+    const raw = typeof channelsInfo === 'object' && channelsInfo !== null ? (channelsInfo as Record<string, unknown>) : {}
     admission.value = typeof raw.admission === 'object' && raw.admission !== null ? (raw.admission as Record<string, unknown>) : null
     compile.value = typeof raw.compile === 'object' && raw.compile !== null ? (raw.compile as Record<string, unknown>) : null
   } catch (err) {
@@ -348,6 +348,37 @@ onMounted(() => {
 
       <p class="k-small k-dim struct__foot">{{ t('planV2.struct.summary', { streams: streams.length, channels: streams.reduce((sum, item) => sum + item.channels, 0) }) }}</p>
       <p class="k-small k-dim">{{ t('planV2.struct.editHint') }}</p>
+    </section>
+
+    <section v-if="tab === 'struct'" class="k-card">
+      <div class="k-between">
+        <h3>{{ t('planV2.tab.adm.title') }}</h3>
+        <span class="k-small k-dim">{{ t('planV2.tab.adm.hint') }}</span>
+      </div>
+      <table class="k-table">
+        <tbody>
+          <tr>
+            <td class="dim">{{ t('planV2.tab.adm.accepted') }}</td>
+            <td class="k-mono">{{ admission === null || typeof admission.accepted !== 'boolean' ? t('planV2.unknown') : String(admission.accepted) }}</td>
+          </tr>
+          <tr>
+            <td class="dim">{{ t('planV2.tab.adm.rejections') }}</td>
+            <td>
+              <p v-if="admission === null || !Array.isArray(admission.rejections) || admission.rejections.length === 0" class="k-small k-dim">{{ t('planV2.tab.adm.none') }}</p>
+              <ul v-else class="adm-list">
+                <li v-for="(entry, index) in admission.rejections as Array<Record<string, unknown>>" :key="index" class="k-mono k-small">
+                  {{ String(entry.code ?? t('planV2.unknown')) }} — {{ String(entry.detail ?? t('planV2.unknown')) }}
+                </li>
+              </ul>
+            </td>
+          </tr>
+          <tr>
+            <td class="dim">{{ t('planV2.tab.adm.compiled') }}</td>
+            <td><pre class="k-mono k-small adm-raw">{{ compile === null ? t('planV2.unknown') : JSON.stringify(compile) }}</pre></td>
+          </tr>
+        </tbody>
+      </table>
+      <p class="k-small k-dim">{{ t('planV2.tab.adm.noActions') }}</p>
     </section>
 
     <section v-if="tab === 'struct'" class="k-card struct">

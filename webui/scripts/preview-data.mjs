@@ -59,6 +59,8 @@ export const routing = {
 export const channels = {
   ok: true,
   schema: 'khaen-channels/v1',
+  admission: { accepted: true, rejections: [] },
+  compile: { compiled: true, error_message: null },
   config_version: 7,
   calibrated_at: null,
   channels: outputs.map((id, index) => {
