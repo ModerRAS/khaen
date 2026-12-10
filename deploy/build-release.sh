@@ -75,6 +75,18 @@ if [[ -z "${KHAEN_BUILD_COMMIT:-}" ]]; then
 fi
 echo "==> build version ${KHAEN_BUILD_VERSION} commit ${KHAEN_BUILD_COMMIT:0:12}"
 
+# 控制台必须在编译 daemon 之前构建：crates/daemon/build.rs 在编译期把仓库根 webui/dist
+# 编进二进制（include_bytes!），而 webui/dist 自 2026-12-10 起不再入库（见根 .gitignore）。
+# 前端构建与目标架构无关，交叉编译时也只在本机跑一次。
+if [[ "${KHAEN_SKIP_WEBUI:-0}" != "1" ]]; then
+  if ! command -v pnpm >/dev/null 2>&1; then
+    echo "pnpm 未安装：daemon 编译需要 webui/dist，请先装 pnpm（或 KHAEN_SKIP_WEBUI=1 且 dist 已存在）" >&2
+    exit 2
+  fi
+  echo "==> build webui (daemon embeds webui/dist)"
+  ( cd "${ROOT}/webui" && pnpm install --frozen-lockfile && pnpm build )
+fi
+
 echo "==> build ${TARGET} on ${HOST} with RUSTFLAGS='${CPU_FLAGS}'"
 export RUSTFLAGS="${CPU_FLAGS}${RUSTFLAGS:+ ${RUSTFLAGS}}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
