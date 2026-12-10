@@ -1,0 +1,5 @@
+# cargo 别名：`cargo xtask <cmd>` 等价于 `cargo run -p xtask -- <cmd>`。
+# 为什么不叫 cargo-xtask：那需要把二进制装进 PATH，Windows/Linux/CI 三处都要多一步；
+# 别名只依赖仓库内的定义，克隆下来就能用。
+[alias]
+xtask = "run --quiet --package xtask --"
