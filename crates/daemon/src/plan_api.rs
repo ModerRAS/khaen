@@ -42,6 +42,7 @@ pub fn routes() -> Router<Arc<DaemonState>> {
     Router::new()
         .route("/api/plan/upload", post(upload))
         .route("/api/plan/history", axum::routing::get(history))
+        .route("/api/plan/{sha256}", axum::routing::get(download))
 }
 
 fn api_error(
@@ -538,6 +539,67 @@ fn reasons_json(reasons: &BTreeMap<String, String>) -> Value {
         object.insert(path.clone(), Value::String(reason.clone()));
     }
     Value::Object(object)
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/plan/{sha256}
+// ---------------------------------------------------------------------------
+
+/// GET /api/plan/{sha256}：把已存下的方案字节原样还给调用方（内容寻址字节流）。
+///
+/// 只接受 64 位小写十六进制（与上传时的 sha256 同形），避免路径穿越；
+/// 未命中 404 not_found（不是 500），IO 失败 500 internal_error。
+pub(crate) async fn download(
+    State(state): State<Arc<DaemonState>>,
+    axum::extract::Path(sha): axum::extract::Path<String>,
+) -> Response {
+    let valid = sha.len() == 64
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !valid {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "code": "invalid_request",
+                    "message": "path parameter sha256 must be 64 lowercase hex characters",
+                    "details": {"field": "sha256"},
+                }
+            })),
+        )
+            .into_response();
+    }
+    let path = state.plans().dir().join(format!("{sha}.plan"));
+    match std::fs::read(&path) {
+        Ok(bytes) => (
+            [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+            bytes,
+        )
+            .into_response(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": {
+                    "code": "not_found",
+                    "message": format!("plan {sha} is not stored on this daemon"),
+                    "details": {"sha256": sha},
+                }
+            })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": {
+                    "code": "internal_error",
+                    "message": format!("cannot read plan {sha}: {error}"),
+                    "details": {"sha256": sha},
+                }
+            })),
+        )
+            .into_response(),
+    }
 }
 
 #[cfg(test)]

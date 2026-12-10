@@ -49,6 +49,7 @@
 | GET | `/api/device` | 设备监督器快照 `{wired, state, source, ...}`（process 目标时才有 `target`；`ok` 可缺省），不可用给 null+reason |
 | GET | `/api/coeff` | 当前已生效方案 `{ok, version, graph_id, ...}` |
 | GET | `/api/plan/history` | `{ok, schema:"khaen-plan-history/v1", current:{...}, entries:[{version,graph_id,sha256,committed_at?},...], versions（= entries 别名）}`；v0.1.11 真 daemon 另带 `source`（daemon-process/rt-host/file/none）、`pagination`、`reasons`（缺失字段原因） |
+| GET | `/api/plan/{sha256}` | 路径参数 = 64 位小写十六进制 | 已实现：把该 sha 对应的方案字节原样返回（`application/octet-stream`），用于「下载方案」。未存过 404 `not_found`；路径参数非法 400 `invalid_request`；读文件失败 500 `internal_error` |
 | POST | `/api/plan/inspect` | 请求 `{plan_path, plan_sha256?}`；响应 `{ok, decoded, admission, graph_id, budget}`（只读试运行） |
 | GET | `/api/routing` | `{ok, schema:"khaen-routing/v1", rows:[{id,label}], columns:[{id,label}], crosspoints:[], reasons:{}, source}`：rows=内容声道（rt-host channels status `current.content_channels`；回退方案库解码结构 `source="plan-inspect"`），columns=DAC 输出（`current.channels`），crosspoints 恒空 + `reasons.crosspoints`（现有来源没有 per-crosspoint 的 gain/polarity/delay，不 0.0 假填）；拿不到 rows/columns/source 时空数组/null + reasons |
 | PUT | `/api/routing` | 请求整表替换 `{cells:[{in_channel,out_channel,gain_db,connected}], expected_version?, request_id?}`（请求接受 `in`/`out` 作为别名，**响应只出现 `in_channel`/`out_channel`**）；`gain_db ∈ [-60,0]`（-60=已连接但静音），断开只由 `connected:false` 表达；成功后经 apply_model 编译→prepare→commit，返回 `{ok, cells, version, config_version, apply_at, graph_id}`；`request_id` 幂等，`expected_version` 不符 → 409 `version_conflict` |
