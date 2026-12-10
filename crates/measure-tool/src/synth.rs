@@ -228,8 +228,8 @@ impl SynthEmitter {
             for speaker in 0..n_speakers {
                 let base =
                     lead_samples + rng.range_i64(config.base_arrival.0, config.base_arrival.1);
-                for mic in 0..n_mics {
-                    let stream_lag = config.stream_lag(plan.mics[mic].stream.as_str());
+                for (mic, mic_spec) in plan.mics.iter().enumerate().take(n_mics) {
+                    let stream_lag = config.stream_lag(mic_spec.stream.as_str());
                     let mic_dev =
                         rng.range_i64(-config.mic_spread_samples, config.mic_spread_samples);
                     let index = (position * n_speakers + speaker) * n_mics + mic;

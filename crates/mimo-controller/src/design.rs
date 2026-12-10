@@ -567,8 +567,8 @@ pub fn design(plant: &Plant, taps: usize, options: &DesignOptions) -> Result<Des
     let mut d_im = vec![0.0f64; p * bins];
     for point in 0..p {
         let delay = d0 + plant.delta_s[point];
-        for bin in 0..bins {
-            let phase = -2.0 * std::f64::consts::PI * delay * plant.f[bin];
+        for (bin, &freq) in plant.f.iter().enumerate().take(bins) {
+            let phase = -2.0 * std::f64::consts::PI * delay * freq;
             let offset = point * bins + bin;
             d_re[offset] = a * phase.cos();
             d_im[offset] = a * phase.sin();
@@ -827,8 +827,8 @@ pub fn evaluate(
     let mut d_im = vec![0.0f64; p * bins];
     for point in 0..p {
         let delay = d0 + plant.delta_s[point];
-        for bin in 0..bins {
-            let phase = -2.0 * std::f64::consts::PI * delay * plant.f[bin];
+        for (bin, &freq) in plant.f.iter().enumerate().take(bins) {
+            let phase = -2.0 * std::f64::consts::PI * delay * freq;
             let offset = point * bins + bin;
             d_re[offset] = target_amp * phase.cos();
             d_im[offset] = target_amp * phase.sin();
