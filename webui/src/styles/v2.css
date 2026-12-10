@@ -595,6 +595,9 @@ html[data-theme] .el-button--primary:not(.is-text):not(.is-link) {
   --el-button-hover-text-color: var(--khaen-ok-text);
   --el-button-active-bg-color: #12351f;
   --el-button-active-border-color: var(--khaen-ok-line);
+  --el-button-disabled-bg-color: #12351f;
+  --el-button-disabled-border-color: var(--khaen-ok-line);
+  --el-button-disabled-text-color: rgba(200, 247, 217, 0.45);
   border-radius: var(--khaen-radius-control);
 }
 
