@@ -16,6 +16,7 @@ import { ElMessage } from 'element-plus'
 import { ApiClient, ApiError } from '@/api/client'
 import { fetchBass, writeBassRebase, type BassRelation, type BassSnapshot } from '@/api/bass'
 import { fetchChannelAttrs } from '@/api/channelAttrs'
+import { clearPendingLayer, setPendingLayer, type PendingEntry } from '@/stores/pending'
 
 const { t } = useI18n({ useScope: 'global' })
 
@@ -24,6 +25,9 @@ const snapshot = ref<BassSnapshot | null>(null)
 const savingKey = ref<string | null>(null)
 const loading = ref(false)
 const error = ref<string | null>(null)
+/** 本地草稿：改动只落这里，统一由顶栏「应用」下发，不再逐项写。 */
+const draft = ref<BassSnapshot | null>(null)
+const view = computed<BassSnapshot | null>(() => draft.value ?? snapshot.value)
 
 const channelLatency = ref(new Map<string, number | null>())
 const sampleRateUnknown = computed(() => snapshot.value !== null && snapshot.value.sampleRate === null)
@@ -72,42 +76,22 @@ function requestId(tag: string): string {
   return tag + '-' + String(Date.now()) + '-' + Math.random().toString(36).slice(2, 8)
 }
 
-function reportWriteError(cause: unknown): void {
-  if (cause instanceof ApiError && cause.status === 409) {
-    ElMessage.error(t('bassPage.write.conflict'))
-    return
-  }
-  if (cause instanceof ApiError) {
-    ElMessage.error(cause.message)
-    return
-  }
-  ElMessage.error(String(cause))
-}
-
 /** 关系开关：整表替换 relations（服务端按数组覆盖），带 expected_version，409 自动重读重放。 */
 async function toggleRelation(index: number): Promise<void> {
-  const current = snapshot.value
+  const current = view.value
   if (current === null || current.relations[index] === undefined) {
     return
   }
   const next: BassRelation[] = current.relations.map((item, position) =>
     position === index ? { ...item, enabled: !(item.enabled ?? true) } : item
   )
-  savingKey.value = 'relation-' + String(index)
-  try {
-    await writeBassRebase(client, { relations: next }, { requestId: (attempt) => requestId('bass-rel-a' + attempt) })
-    ElMessage.success(t('bassPage.write.saved'))
-    await load()
-  } catch (cause) {
-    reportWriteError(cause)
-  } finally {
-    savingKey.value = null
-  }
+  draft.value = { ...current, relations: next }
+  publishPending()
 }
 
 /** 角色级分频点：本地只校验“非负 + hpf<lpf”，上限交给服务端（不硬编码后端常量）。 */
 async function commitRoleHz(index: number, field: 'hpf_hz' | 'lpf_hz', raw: string): Promise<void> {
-  const current = snapshot.value
+  const current = view.value
   const role = current?.roleCrossovers[index]
   if (current === null || role === undefined) {
     return
@@ -126,16 +110,73 @@ async function commitRoleHz(index: number, field: 'hpf_hz' | 'lpf_hz', raw: stri
   const next = current.roleCrossovers.map((item, position) =>
     position === index ? { ...item, [field]: value } : item
   )
-  savingKey.value = 'role-' + String(index)
-  try {
-    await writeBassRebase(client, { roleCrossovers: next }, { requestId: (attempt) => requestId('bass-role-a' + attempt) })
-    ElMessage.success(t('bassPage.write.saved'))
-    await load()
-  } catch (cause) {
-    reportWriteError(cause)
-  } finally {
-    savingKey.value = null
+  draft.value = { ...current, roleCrossovers: next }
+  publishPending()
+}
+
+/** 登记到顶栏清单：整表一次写入（relations + roleCrossovers），应用后回读比对。 */
+function publishPending(): void {
+  const target = draft.value
+  const base = snapshot.value
+  if (target === null || base === null) {
+    clearPendingLayer('bass')
+    return
   }
+  const entries: PendingEntry[] = []
+  target.relations.forEach((relation, index) => {
+    const before = base.relations[index]
+    if (before !== undefined && (before.enabled ?? true) !== (relation.enabled ?? true)) {
+      entries.push({
+        key: 'relation.' + String(index),
+        label: 'relation ' + String(index + 1),
+        from: String(before.enabled ?? true),
+        to: String(relation.enabled ?? true)
+      })
+    }
+  })
+  target.roleCrossovers.forEach((role, index) => {
+    const before = base.roleCrossovers[index]
+    if (before === undefined) return
+    for (const field of ['hpf_hz', 'lpf_hz'] as const) {
+      if ((before[field] ?? null) !== (role[field] ?? null)) {
+        entries.push({
+          key: 'role.' + String(index) + '.' + field,
+          label: role.role + ' · ' + field,
+          from: before[field] === null ? t('bassPage.dash') : String(before[field]),
+          to: role[field] === null ? t('bassPage.dash') : String(role[field])
+        })
+      }
+    }
+  })
+  if (entries.length === 0) {
+    clearPendingLayer('bass')
+    return
+  }
+  setPendingLayer({
+    key: 'bass',
+    group: t('nav.bass'),
+    entries,
+    apply: async (): Promise<void> => {
+      await writeBassRebase(client, { relations: target.relations, roleCrossovers: target.roleCrossovers }, { requestId: (attempt) => requestId('bass-apply-a' + attempt) })
+      await load()
+      const live = snapshot.value
+      let bad = 0
+      target.relations.forEach((relation, index) => {
+        const got = live?.relations[index]
+        if (got === undefined || (got.enabled ?? true) !== (relation.enabled ?? true)) bad += 1
+      })
+      target.roleCrossovers.forEach((role, index) => {
+        const got = live?.roleCrossovers[index]
+        if (got === undefined || (got.hpf_hz ?? null) !== (role.hpf_hz ?? null) || (got.lpf_hz ?? null) !== (role.lpf_hz ?? null)) bad += 1
+      })
+      if (bad > 0) throw new Error(t('bassPage.write.readbackMismatch', { count: bad }))
+      draft.value = null
+    },
+    discard: (): void => {
+      draft.value = null
+      clearPendingLayer('bass')
+    }
+  })
 }
 
 async function load(): Promise<void> {
@@ -171,15 +212,15 @@ onMounted(load)
       <RefreshButton :busy="loading" @click="load" />
     </header>
 
-    <p v-if="loading && snapshot === null" class="muted">{{ t('bassPage.loading') }}</p>
+    <p v-if="loading && view === null" class="muted">{{ t('bassPage.loading') }}</p>
     <p v-else-if="error !== null" class="error">{{ t('bassPage.failed', { reason: error }) }}</p>
 
-    <template v-else-if="snapshot !== null">
+    <template v-else-if="view !== null">
       <p v-if="sampleRateUnknown" class="notice">{{ t('bassPage.sampleRateHint') }}</p>
 
       <section class="k-card">
       <h3>{{ t('bassPage.pairs.title') }}</h3>
-        <div v-if="snapshot.crossovers.length === 0" class="k-empty">
+        <div v-if="view.crossovers.length === 0" class="k-empty">
           <p class="t">{{ t('bassPage.pairs.empty') }}</p>
           <p class="h">{{ t('bassPage.pairs.emptyHint') }}</p>
         </div>
@@ -196,7 +237,7 @@ onMounted(load)
               </tr>
             </thead>
             <tbody>
-              <tr v-for="pair in snapshot.crossovers" :key="pair.id">
+              <tr v-for="pair in view.crossovers" :key="pair.id">
                 <td>{{ pair.fc_hz === null ? '—' : pair.fc_hz + ' Hz' }}</td>
                 <td>
                   {{ pair.low?.channel ?? '—' }}
@@ -219,7 +260,7 @@ onMounted(load)
 
       <section class="k-card">
       <h3>{{ t('bassPage.roles.title') }}</h3>
-        <div v-if="snapshot.roleCrossovers.length === 0" class="k-empty">
+        <div v-if="view.roleCrossovers.length === 0" class="k-empty">
           <p class="t">{{ t('bassPage.roles.empty') }}</p>
         </div>
         <div v-else class="scroll">
@@ -236,7 +277,7 @@ onMounted(load)
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(role, index) in snapshot.roleCrossovers" :key="role.role ?? index">
+              <tr v-for="(role, index) in view.roleCrossovers" :key="role.role ?? index">
                 <td>{{ role.role ?? '—' }}</td>
                 <td>{{ modeText(role.mode) }}</td>
                 <td>
@@ -279,7 +320,7 @@ onMounted(load)
 
       <section class="k-card">
       <h3>{{ t('bassPage.relations.title') }}</h3>
-        <div v-if="snapshot.relations.length === 0" class="k-empty">
+        <div v-if="view.relations.length === 0" class="k-empty">
           <p class="t">{{ t('bassPage.relations.empty') }}</p>
           <p class="h">{{ t('bassPage.relations.emptyHint') }}</p>
         </div>
@@ -293,7 +334,7 @@ onMounted(load)
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(relation, index) in snapshot.relations" :key="index">
+              <tr v-for="(relation, index) in view.relations" :key="index">
                 <td>{{ relation.from_role ?? '—' }}</td>
                 <td>{{ relation.to_sub ?? '—' }}</td>
                 <td :title="relation.enabled === false ? t('bassPage.relations.disabledHint') : ''">

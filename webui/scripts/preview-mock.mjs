@@ -345,6 +345,20 @@ const server = createServer(async (request, response) => {
     json(response, { ok: true, version: 8, changed: (body.cells ?? []).length, cells: body.cells ?? [] })
     return
   }
+  if (url.pathname === '/api/bass' && request.method === 'PUT') {
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    let body = {}
+    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { body = {} }
+    const fixture = API['/api/bass']
+    if (fixture && typeof fixture === 'object') {
+      if (Array.isArray(body.relations)) fixture.relations = body.relations
+      if (Array.isArray(body.roleCrossovers)) fixture.roleCrossovers = body.roleCrossovers
+      fixture.version = (fixture.version ?? 0) + 1
+    }
+    json(response, { ok: true, version: fixture?.version ?? 9 })
+    return
+  }
   if (url.pathname === '/api/surface' && request.method === 'POST') {
     // POST /api/surface {surface:'mode', data:{mode}} —— 只签草稿，commit 才生效
     const chunks = []

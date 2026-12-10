@@ -57,6 +57,7 @@ const messages = {
       unavailable: 'Not implemented: the backend always returns null here and has no computation, so this page offers no entry point.'
     },
     write: {
+    readbackMismatch: 'readback differs from expectation: {count} item(s) did not take effect as written (the daemon accepted it but the readback differs; the draft is kept so you can retry).',
       hint: 'Editable: sub-relation switches and role-level crossover points. Saving submits the whole table with a version lock; on 409 it re-reads and replays this change.',
       saved: 'Saved',
       conflict: 'Version conflict: the latest config was re-read, please try again',
