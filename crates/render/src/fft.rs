@@ -65,8 +65,8 @@ impl Fft {
         let n = self.n;
         assert_eq!(re.len(), n, "re 长度应等于 FFT 长度");
         assert_eq!(im.len(), n, "im 长度应等于 FFT 长度");
-        for i in 0..n {
-            let j = self.rev[i] as usize;
+        for (i, &rev) in self.rev.iter().enumerate() {
+            let j = rev as usize;
             if i < j {
                 re.swap(i, j);
                 im.swap(i, j);

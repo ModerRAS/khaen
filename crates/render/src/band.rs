@@ -147,9 +147,10 @@ impl Spectrum {
         }
         let k_lo = ((lo / self.bin_hz).ceil() as isize).max(0) as usize;
         let k_hi = ((hi / self.bin_hz).floor() as isize).max(0) as usize;
+        let end = k_hi.min(self.ms.len().saturating_sub(1));
         let mut acc = 0.0;
-        for k in k_lo..=k_hi.min(self.ms.len().saturating_sub(1)) {
-            acc += self.ms[k];
+        if k_lo <= end {
+            acc = self.ms[k_lo..=end].iter().sum();
         }
         acc
     }
