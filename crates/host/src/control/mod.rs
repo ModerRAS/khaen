@@ -1315,10 +1315,18 @@ impl ControlState {
                 "filters": crossover
                     .filters
                     .iter()
-                    .map(|filter| json!({
-                        "lane": filter.lane,
-                        "taps": filter.coeffs.len(),
-                    }))
+                    .map(|filter| {
+                        // `taps` 对 IIR 记录恒为 0，只看它会把「IIR 分频」读成「空滤波器」；
+                        // 因此显式上报记录类型与段数（能力上报必须真实，不许靠调用方猜）。
+                        let kind = if filter.is_iir() { "iir" } else { "fir" };
+                        json!({
+                            "lane": filter.lane,
+                            "kind": kind,
+                            "taps": filter.coeffs.len(),
+                            "biquads": filter.biquads.len(),
+                            "invert": filter.invert,
+                        })
+                    })
                     .collect::<Vec<_>>(),
             })
         });
@@ -1329,6 +1337,8 @@ impl ControlState {
                 "decimation": matrix.decimation,
                 "interpolation": matrix.interpolation,
                 "taps": matrix.taps,
+                // 低频带：只在非空时出现，避免给老客户端凭空多一个字段而不说明。
+                "bands": matrix.bands.len(),
             })
         });
         let protection = plan.protection.as_ref().map(|protection| {
