@@ -40,6 +40,7 @@
 
 pub mod capture;
 pub mod clock;
+pub mod group;
 pub mod http_sdp;
 pub mod iface;
 pub mod input_profile;
