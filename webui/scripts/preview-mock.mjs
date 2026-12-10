@@ -220,6 +220,26 @@ const API = {
     restart: { allowed: true, reason: null, target: 'rt-host', last_restarted_at: null },
     reasons: {}
   },
+  '/api/system/logs': {
+    ok: true,
+    schema: 'khaen-system-logs/v1',
+    unit: 'daemon',
+    unit_name: 'khaen-daemon',
+    requested_lines: 200,
+    lines: [
+      'Dec 10 09:52:39 n150 khaen-daemon[812]: started',
+      'Dec 10 09:52:40 n150 khaen-rt-host[905]: SCHED_FIFO 60 requested',
+      'Dec 10 10:03:12 n150 khaen-rt-host[905]: input underrun ×2 (source jitter), auto-recovered',
+      'Dec 10 10:03:12 n150 khaen-daemon[812]: warning: host link status aged 1500 ms (retrying)',
+      'Dec 10 14:32:21 n150 khaen-rt-host[905]: safety requires mute; continuing',
+      'Dec 10 14:32:22 n150 khaen-daemon[812]: error: device readback failed once (code io_error), retried ok',
+      'Dec 10 15:01:05 n150 khaen-daemon[812]: apply: graph_id=graph-preview version=7',
+      'Dec 10 15:01:05 n150 khaen-rt-host[905]: committed, latency 511 samples'
+    ],
+    truncated: false,
+    source: 'journalctl',
+    reason: null
+  },
   '/api/coeff': {
     ok: true,
     schema: 'khaen-coeff/v1',
