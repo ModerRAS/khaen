@@ -48,11 +48,22 @@ const API = {
   '/api/sinks': { ok: true, schema: 'khaen-sinks/v1', sinks: [], config_version: 7, device: { wired: false, reason: 'preview' } },
   '/api/status': {
     ok: true,
-    daemon: { version: 'preview', uptime_s: 1, bind: '127.0.0.1' },
-    host_link: { connected: true, mode: 'socket', target: 'preview', age_ms: 0 },
-    format: { sample_rate: 48000, block_frames: 128, encoding: 'pcm24' },
-    muted: false,
-    safe: false,
+    schema: 'khaen-status/v1',
+    daemon: { version: 'preview', uptime_s: 3600, bind: '127.0.0.1' },
+    host_link: { connected: true, since: null, socket: '/run/khaen/rt-host.sock', status_age_ms: 12 },
+    state: { value: 'running', muted: false, safe: false, last_error: null },
+    plan: { graph_id: 'graph-preview', sha256: null, version: 7, latency_samples: 511, applied_at: null, source: 'rt-host' },
+    format: {
+      plan_rate: 48000,
+      device_rate: 48000,
+      rate_asserted: true,
+      block_frames: 128,
+      channels: 22,
+      encoding: 'pcm24',
+      aes67: { channels: 10, map: null, pt: 97, group: '239.69.67.1', port: 5004 }
+    },
+    input: { packets: 89591290, underruns: 0, jitter_fill: 263, ssrc: null, queue_full_drops: 0, recv_errors: 0 },
+    output: { blocks: 2912040, xruns: 0, out_errors: 0, bytes_written: null },
     not_wired: [],
     reasons: {}
   },
