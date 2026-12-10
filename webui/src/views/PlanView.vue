@@ -35,6 +35,9 @@ const attrs = ref<ChannelAttrsSnapshot | null>(null)
 const streams = ref<Aes67StreamSettings[]>([])
 const structLoading = ref(false)
 const structError = ref<string | null>(null)
+/** 方案准入/编译（只读，原文展示）：来源 GET /api/channels 的 admission / compile 组。 */
+const admission = ref<Record<string, unknown> | null>(null)
+const compile = ref<Record<string, unknown> | null>(null)
 
 const aes67Api = createAes67Api(client)
 
@@ -48,9 +51,12 @@ async function loadKinds(): Promise<void> {
   structLoading.value = true
   structError.value = null
   try {
-    const [attrSnapshot, input] = await Promise.all([fetchChannelAttrs(client), aes67Api.getInput()])
+    const [attrSnapshot, input, channelsInfo] = await Promise.all([fetchChannelAttrs(client), aes67Api.getInput(), api.fetchChannels()])
     attrs.value = attrSnapshot
     streams.value = input.config === null ? [] : input.config.streams
+    const raw = channelsInfo as unknown as Record<string, unknown>
+    admission.value = typeof raw.admission === 'object' && raw.admission !== null ? (raw.admission as Record<string, unknown>) : null
+    compile.value = typeof raw.compile === 'object' && raw.compile !== null ? (raw.compile as Record<string, unknown>) : null
   } catch (err) {
     structError.value = err instanceof ApiError ? err.message : String(err)
   } finally {

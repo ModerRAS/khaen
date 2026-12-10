@@ -13,7 +13,16 @@ const messages = {
   rollbackFailed: '回滚失败：{reason}',
     tab: {
       plan: '方案',
-      struct: '结构',
+      adm: {
+      title: '方案准入（只读）',
+      hint: '来自 GET /api/channels 的 admission / compile 原文；拒绝原因不翻译。',
+      accepted: 'admission.accepted',
+      compiled: 'compile.compiled',
+      compiledFalse: 'false（编译未完成或失败；daemon 未区分原因时如实显示子字段）',
+      rejections: '拒绝原因（原文 code — detail）',
+      none: 'daemon 未上报拒绝项'
+    },
+    struct: '结构',
       attr: '通道属性'
     },
     struct: {

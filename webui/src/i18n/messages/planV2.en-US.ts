@@ -13,7 +13,16 @@ const messages = {
   rollbackFailed: 'rollback failed: {reason}',
     tab: {
       plan: 'Plan',
-      struct: 'Structure',
+      adm: {
+      title: 'Admission (read-only)',
+      hint: 'Raw admission / compile from GET /api/channels; rejection codes are shown untranslated.',
+      accepted: 'admission.accepted',
+      compiled: 'compile.compiled',
+      compiledFalse: 'false (compile did not finish or failed; sub-fields shown as reported)',
+      rejections: 'rejections (raw code — detail)',
+      none: 'the daemon reported no rejections'
+    },
+    struct: 'Structure',
       attr: 'Attributes'
     },
     struct: {
