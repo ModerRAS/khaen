@@ -17,6 +17,7 @@ const messages = {
     failedReason: '测试失败：{reason}'
   },
   attrsPanel: {
+    editable: '可编辑',
     bannerTitle: '最近一次校准',
     bannerValue: '{time} · 版本 {version}',
     bannerUnknown: 'daemon 未上报校准时间',

@@ -20,6 +20,7 @@ import LoginView from '@/views/LoginView.vue'
 import OverviewView from '@/views/OverviewView.vue'
 import PlanView from '@/views/PlanView.vue'
 import DevicesView from '@/views/DevicesView.vue'
+import ChannelAttrsView from '@/views/ChannelAttrsView.vue'
 import BassView from '@/views/BassView.vue'
 import VolumeView from '@/views/VolumeView.vue'
 import FormatView from '@/views/FormatView.vue'
@@ -120,11 +121,12 @@ const routes: RouteRecordRaw[] = [
         component: BassView,
         meta: { requiresAuth: true, titleKey: 'nav.bass' }
       },
-      // 通道属性 = 方案与声道的 tab③（深链到同一个页面，不另做一份实现）
+      // 通道属性页：正文是共享的 ChannelAttrsEditor（与方案页 tab③ 同一组件）
       {
         path: 'attrs',
         name: 'attrs',
-        redirect: { name: 'plan', query: { tab: 'attr' } }
+        component: ChannelAttrsView,
+        meta: { requiresAuth: true, titleKey: 'nav.attrs' }
       },
       { path: 'mode', redirect: '/plan' },
       { path: 'channels', redirect: '/plan' },

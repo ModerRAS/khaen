@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 通道属性面板 —— 方案与声道 tab③ 与 /attrs 深链共用同一份实现。
+ * 通道属性编辑器 —— **唯一实现**：方案与声道 tab③ 与「通道属性」导航页都渲染它（单一编辑者原则）。
  * 数据：GET /api/channels 的 channels[].attr。只回显后端值；缺失 = 未上报 + 原因。
  * 极性显示 effective，tooltip 给出 用户 × 分频 → 生效；latency_ms 是引擎内部延迟，只放 tooltip。
  * 延迟/电平的写入接口 daemon 尚未提供（docs/API.md 无 /api/attrs），所以「应用」如实禁用。
@@ -17,7 +17,7 @@ import {
   type ChannelAttrsSnapshot
 } from '@/api/channelAttrs'
 import { ApiError } from '@/api/client'
-import SpeakerTestButton from '@/components/attrs/SpeakerTestButton.vue'
+import SpeakerTestButton from '@/components/channelAttrs/SpeakerTestButton.vue'
 
 const { t } = useI18n({ useScope: 'global' })
 const router = useRouter()

@@ -32,7 +32,7 @@ import {
 } from '@/stores/audioProfile'
 import { loadRouting, routingState } from '@/stores/routing'
 import { formatInteger } from '@/utils/format'
-import SpeakerTestButton from '@/components/attrs/SpeakerTestButton.vue'
+import SpeakerTestButton from '@/components/channelAttrs/SpeakerTestButton.vue'
 
 const { t, locale } = useI18n({ useScope: 'global' })
 const localeId = computed(() => (locale.value === 'en-US' ? 'en-US' : 'zh-CN'))

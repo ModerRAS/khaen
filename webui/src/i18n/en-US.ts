@@ -15,6 +15,7 @@ const messages: Messages = {
     failedReason: 'test failed: {reason}'
   },
   attrsPanel: {
+    editable: 'editable',
     bannerTitle: 'Latest calibration',
     bannerValue: '{time} · version {version}',
     bannerUnknown: 'daemon did not report a calibration time',

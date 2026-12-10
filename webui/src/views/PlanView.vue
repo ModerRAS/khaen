@@ -13,7 +13,7 @@ import RefreshButton from '@/components/RefreshButton.vue'
 import { createChannelsApi, type PlanHistoryEntry } from '@/api/channels'
 import { fetchChannelAttrs, type ChannelAttrsSnapshot } from '@/api/channelAttrs'
 import { createAes67Api, type Aes67StreamSettings } from '@/api/aes67'
-import ChannelAttrsPanel from '@/components/attrs/ChannelAttrsPanel.vue'
+import ChannelAttrsEditor from '@/components/channelAttrs/ChannelAttrsEditor.vue'
 import { ApiClient, ApiError } from '@/api/client'
 import { refreshStatus, statusState } from '@/stores/status'
 
@@ -263,7 +263,7 @@ onMounted(() => {
         <h3>{{ t('planV2.attr.title') }}</h3>
         <span class="k-small k-dim">{{ t('planV2.attr.sharedHint') }}</span>
       </div>
-      <ChannelAttrsPanel />
+      <ChannelAttrsEditor />
     </section>
 
   </div>
