@@ -480,10 +480,21 @@ async function apply(): Promise<boolean> {
       gain_db: cell.gain_db,
       connected: cell.connected
     }))
-    const { result } = await writeCellsRebase(client, delta, {
+    await writeCellsRebase(client, delta, {
       requestId: (attempt) => requestId('apply-a' + attempt)
     })
-    matrix.value = { ...(matrix.value as RoutingMatrix), cells: result.cells, version: result.version ?? matrix.value?.version ?? null }
+    await load()
+    // 回读为准：按 daemon 回读的矩阵逐格比对，不一致就报错并保留草稿（可重试）
+    const live = new Map((matrix.value?.cells ?? []).map((cell) => [cell.in_channel + ':' + cell.out_channel, cell]))
+    const mismatched = drafts.filter((draft) => {
+      const cell = live.get(draft.in_channel + ':' + draft.out_channel)
+      return cell === undefined || cell.gain_db !== draft.gain_db || cell.connected !== draft.connected
+    })
+    if (mismatched.length > 0) {
+      lastApplyError.value = t('routingV2.readbackMismatch', { count: mismatched.length })
+      ElMessage.error(lastApplyError.value)
+      return false
+    }
     clearDraft()
     ElMessage.success(t('routingV2.toastApply', { count: drafts.length }))
     return true

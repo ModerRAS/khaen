@@ -65,8 +65,9 @@ const messages = {
     sheetConnect: '连接 / 保存',
     sheetDisconnect: '断开',
     sheetClose: '关闭',
-    roleUnassigned: '未分配'
-  }
+    roleUnassigned: '未分配',
+    readbackMismatch: '回读与预期不一致：{count} 格未按写入生效（daemon 收下了，但回读矩阵不是这个值；草稿已保留，可核对后重试）。'
+  },
 }
 
 export default messages

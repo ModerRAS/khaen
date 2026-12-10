@@ -65,8 +65,9 @@ const messages = {
     sheetConnect: 'Connect / save',
     sheetDisconnect: 'Disconnect',
     sheetClose: 'Close',
-    roleUnassigned: 'unassigned'
-  }
+    roleUnassigned: 'unassigned',
+    readbackMismatch: 'readback differs from expectation: {count} cell(s) did not take effect as written (the daemon accepted it but the readback matrix shows another value; the draft is kept so you can retry).'
+  },
 }
 
 export default messages
