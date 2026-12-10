@@ -209,8 +209,39 @@ pub struct ContentSection {
 pub struct CrossoverFilter {
     /// 目标 lane。
     pub lane: u16,
-    /// 系数。
+    /// FIR 系数（IIR 记录时为空）。
     pub coeffs: Vec<f32>,
+    /// IIR：biquad 级联（FIR 记录时为空）。
+    pub biquads: Vec<PeqSection>,
+    /// 本 lane 分频支路的极性（家族极性补偿存这里，不再乘进 protection.polarity）。
+    pub invert: bool,
+}
+
+impl CrossoverFilter {
+    /// FIR 记录（与 v3 既有语义完全一致）。
+    pub fn fir(lane: u16, coeffs: Vec<f32>) -> Self {
+        Self {
+            lane,
+            coeffs,
+            biquads: Vec::new(),
+            invert: false,
+        }
+    }
+
+    /// IIR 记录：按 lane 的 biquad 级联（Direct Form I，a0 已归一化）。
+    pub fn iir(lane: u16, biquads: Vec<PeqSection>, invert: bool) -> Self {
+        Self {
+            lane,
+            coeffs: Vec::new(),
+            biquads,
+            invert,
+        }
+    }
+
+    /// 是 IIR 记录吗。
+    pub fn is_iir(&self) -> bool {
+        !self.biquads.is_empty()
+    }
 }
 
 /// 分频区段。
@@ -706,6 +737,18 @@ fn decode_content(data: &[u8]) -> Result<ContentSection, PlanError> {
     })
 }
 
+/// 仅供测试：把 crossover 段单独编码成载荷字节（用于逐字节锁定线格式）。
+#[doc(hidden)]
+pub fn encode_crossover_for_test(section: &CrossoverSection) -> Result<Vec<u8>, PlanError> {
+    encode_crossover(section)
+}
+
+/// 仅供测试：把 crossover 段载荷单独解码（用于验证拒绝路径的文本）。
+#[doc(hidden)]
+pub fn decode_crossover_for_test(data: &[u8]) -> Result<CrossoverSection, PlanError> {
+    decode_crossover(data)
+}
+
 fn encode_crossover(section: &CrossoverSection) -> Result<Vec<u8>, PlanError> {
     let filter_count =
         u16::try_from(section.filters.len()).map_err(|_| PlanError::TooManyCrossoverFilters {
@@ -716,6 +759,27 @@ fn encode_crossover(section: &CrossoverSection) -> Result<Vec<u8>, PlanError> {
     put_u16(&mut out, section.lanes);
     put_u16(&mut out, filter_count);
     for filter in &section.filters {
+        // IIR 记录：lane 的 bit15 置位，布局为 lane | taps(=5n) | flags(u16) | 5n x f32。
+        // FIR 记录字节与 v3 逐字节一致（bit15 从不置位）。
+        if !filter.biquads.is_empty() {
+            let n = filter.biquads.len();
+            let taps = u32::try_from(n * 5).map_err(|_| PlanError::CrossoverTapsTooLong {
+                lane: filter.lane,
+                taps: n * 5,
+                limit: MAX_CROSSOVER_TAPS,
+            })?;
+            put_u16(&mut out, 0x8000 | filter.lane);
+            put_u32(&mut out, taps);
+            put_u16(&mut out, u16::from(filter.invert));
+            for section in &filter.biquads {
+                put_f32(&mut out, section.b0);
+                put_f32(&mut out, section.b1);
+                put_f32(&mut out, section.b2);
+                put_f32(&mut out, section.a1);
+                put_f32(&mut out, section.a2);
+            }
+            continue;
+        }
         let taps =
             u32::try_from(filter.coeffs.len()).map_err(|_| PlanError::CrossoverTapsTooLong {
                 lane: filter.lane,
@@ -744,16 +808,40 @@ fn decode_crossover(data: &[u8]) -> Result<CrossoverSection, PlanError> {
     let count = reader.u16()? as usize;
     let mut filters = Vec::with_capacity(count);
     for _ in 0..count {
-        let lane = reader.u16()?;
+        let lane_raw = reader.u16()?;
         let taps = reader.u32()? as usize;
         if taps > 1 << 20 {
             return Err(PlanError::BadPayload("crossover taps out of range"));
+        }
+        if lane_raw & 0x8000 != 0 {
+            // IIR 记录。任何本版不认识的位都明确拒绝，不得回落成 lane 越界。
+            let lane = lane_raw & 0x7fff;
+            let flags = reader.u16()?;
+            if flags & !1 != 0 {
+                return Err(PlanError::BadPayload("unsupported crossover record kind"));
+            }
+            if taps == 0 || taps % 5 != 0 {
+                return Err(PlanError::BadPayload(
+                    "crossover IIR taps must be a multiple of 5",
+                ));
+            }
+            let mut biquads = Vec::with_capacity(taps / 5);
+            for _ in 0..taps / 5 {
+                let b0 = reader.f32()?;
+                let b1 = reader.f32()?;
+                let b2 = reader.f32()?;
+                let a1 = reader.f32()?;
+                let a2 = reader.f32()?;
+                biquads.push(PeqSection { b0, b1, b2, a1, a2 });
+            }
+            filters.push(CrossoverFilter::iir(lane, biquads, flags & 1 != 0));
+            continue;
         }
         let mut coeffs = Vec::with_capacity(taps);
         for _ in 0..taps {
             coeffs.push(reader.f32()?);
         }
-        filters.push(CrossoverFilter { lane, coeffs });
+        filters.push(CrossoverFilter::fir(lane_raw, coeffs));
     }
     reader.finish()?;
     Ok(CrossoverSection { lanes, filters })

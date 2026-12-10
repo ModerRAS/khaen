@@ -33,14 +33,8 @@ fn sample_plan() -> Plan {
         crossover: Some(CrossoverSection {
             lanes: 4,
             filters: vec![
-                CrossoverFilter {
-                    lane: 0,
-                    coeffs: vec![0.5, 0.25, -0.125],
-                },
-                CrossoverFilter {
-                    lane: 3,
-                    coeffs: vec![1.0],
-                },
+                CrossoverFilter::fir(0, vec![0.5, 0.25, -0.125]),
+                CrossoverFilter::fir(3, vec![1.0]),
             ],
         }),
         matrix: Some(MatrixSection {
@@ -272,10 +266,7 @@ fn nan_coefficient_is_preserved_bit_exactly() {
         sample_rate: 48_000,
         crossover: Some(CrossoverSection {
             lanes: 1,
-            filters: vec![CrossoverFilter {
-                lane: 0,
-                coeffs: vec![f32::NAN, f32::INFINITY, -0.0],
-            }],
+            filters: vec![CrossoverFilter::fir(0, vec![f32::NAN, f32::INFINITY, -0.0])],
         }),
         ..Plan::default()
     };

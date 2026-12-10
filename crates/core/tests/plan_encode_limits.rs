@@ -44,14 +44,8 @@ fn full_plan() -> Plan {
         crossover: Some(CrossoverSection {
             lanes: 4,
             filters: vec![
-                CrossoverFilter {
-                    lane: 0,
-                    coeffs: vec![0.5, 0.25, -0.125],
-                },
-                CrossoverFilter {
-                    lane: 3,
-                    coeffs: vec![1.0],
-                },
+                CrossoverFilter::fir(0, vec![0.5, 0.25, -0.125]),
+                CrossoverFilter::fir(3, vec![1.0]),
             ],
         }),
         matrix: Some(MatrixSection {
@@ -184,13 +178,7 @@ fn too_many_crossover_filters_is_rejected() {
     let plan = Plan {
         crossover: Some(CrossoverSection {
             lanes: 1,
-            filters: vec![
-                CrossoverFilter {
-                    lane: 0,
-                    coeffs: vec![1.0],
-                };
-                MAX_SECTION_ENTRIES + 1
-            ],
+            filters: vec![CrossoverFilter::fir(0, vec![1.0]); MAX_SECTION_ENTRIES + 1],
         }),
         ..base_plan()
     };
@@ -210,10 +198,7 @@ fn crossover_taps_beyond_decoder_limit_are_rejected() {
     let plan = Plan {
         crossover: Some(CrossoverSection {
             lanes: 1,
-            filters: vec![CrossoverFilter {
-                lane: 0,
-                coeffs: vec![0.0; taps],
-            }],
+            filters: vec![CrossoverFilter::fir(0, vec![0.0; taps])],
         }),
         ..base_plan()
     };
