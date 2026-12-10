@@ -175,8 +175,16 @@ fn synth_roundtrip_recovers_the_known_response() {
     // (位置, 喇叭) 差出上百样本（仿真里 base_arrival 600..960）。所以端到端的残差是
     // 位置差 + 流延迟的混合；精确恢复由 offsets 单元测试用受控数据覆盖。
     assert_eq!(measurement.offsets.relative[0], 0);
-    for mic in 1..measurement.n_mics {
-        let estimated = measurement.offsets.relative[mic];
+    let tail = measurement.n_mics.saturating_sub(1);
+    for (mic, estimated) in measurement
+        .offsets
+        .relative
+        .iter()
+        .enumerate()
+        .skip(1)
+        .take(tail)
+    {
+        let estimated = *estimated;
         assert!(estimated < 0, "mic {mic} 应当比基准更早（{estimated}）");
         assert!(
             (estimated + 173).abs() <= 200,
