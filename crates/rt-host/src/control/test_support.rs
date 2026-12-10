@@ -81,10 +81,7 @@ pub(crate) fn identity_plan_with_gain(gain_db: f32) -> Plan {
         })
         .collect();
     let filters: Vec<CrossoverFilter> = (0..lanes)
-        .map(|lane| CrossoverFilter {
-            lane,
-            coeffs: vec![1.0],
-        })
+        .map(|lane| CrossoverFilter::fir(lane, vec![1.0]))
         .collect();
     let mut matrix_coeffs = vec![0.0f32; usize::from(lanes) * usize::from(lanes)];
     for lane in 0..usize::from(lanes) {
@@ -149,10 +146,7 @@ pub(crate) fn wide_plan(lanes: u16) -> Plan {
         })
         .collect();
     let filters: Vec<CrossoverFilter> = (0..lanes)
-        .map(|lane| CrossoverFilter {
-            lane,
-            coeffs: vec![1.0],
-        })
+        .map(|lane| CrossoverFilter::fir(lane, vec![1.0]))
         .collect();
     let mut matrix_coeffs = vec![0.0f32; usize::from(lanes) * usize::from(lanes)];
     for lane in 0..usize::from(lanes) {

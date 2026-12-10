@@ -96,10 +96,7 @@ fn identity_plan(block_frames: u32, channels: u16) -> Plan {
         crossover: Some(CrossoverSection {
             lanes,
             filters: (0..lanes)
-                .map(|lane| CrossoverFilter {
-                    lane,
-                    coeffs: vec![1.0],
-                })
+                .map(|lane| CrossoverFilter::fir(lane, vec![1.0]))
                 .collect(),
         }),
         matrix: Some(MatrixSection {
@@ -583,14 +580,8 @@ fn busy_plan(block_frames: u32) -> Plan {
         crossover: Some(CrossoverSection {
             lanes: 2,
             filters: vec![
-                CrossoverFilter {
-                    lane: 0,
-                    coeffs: vec![0.5, 0.25, 0.125],
-                },
-                CrossoverFilter {
-                    lane: 1,
-                    coeffs: vec![1.0],
-                },
+                CrossoverFilter::fir(0, vec![0.5, 0.25, 0.125]),
+                CrossoverFilter::fir(1, vec![1.0]),
             ],
         }),
         matrix: Some(MatrixSection {

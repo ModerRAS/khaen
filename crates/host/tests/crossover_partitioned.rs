@@ -162,7 +162,7 @@ fn crossover_plan(block_frames: u32, lanes: u16, filters: Vec<(u16, Vec<f32>)>) 
             lanes,
             filters: filters
                 .into_iter()
-                .map(|(lane, coeffs)| CrossoverFilter { lane, coeffs })
+                .map(|(lane, coeffs)| CrossoverFilter::fir(lane, coeffs))
                 .collect(),
         }),
         matrix: Some(identity_matrix(lanes)),

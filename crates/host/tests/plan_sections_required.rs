@@ -90,10 +90,7 @@ fn identity_crossover_filter_costs_no_latency() {
     let mut plan = base_plan();
     plan.crossover = Some(CrossoverSection {
         lanes: LANES,
-        filters: vec![CrossoverFilter {
-            lane: 3,
-            coeffs: vec![1.0],
-        }],
+        filters: vec![CrossoverFilter::fir(3, vec![1.0])],
     });
     let admission = khaen_host::admission::admit(&plan, &Default::default());
     assert!(admission.accepted, "{}", admission.summary());

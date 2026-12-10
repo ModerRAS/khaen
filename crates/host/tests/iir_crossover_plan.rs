@@ -143,10 +143,7 @@ fn fir_plan() -> Plan {
     let mut plan = base_plan();
     plan.crossover = Some(CrossoverSection {
         lanes: LANES,
-        filters: vec![CrossoverFilter {
-            lane: 3,
-            coeffs: vec![1.0e-4f32; 1024],
-        }],
+        filters: vec![CrossoverFilter::fir(3, vec![1.0e-4f32; 1024])],
     });
     plan
 }

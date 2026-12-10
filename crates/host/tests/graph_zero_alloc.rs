@@ -79,14 +79,8 @@ fn busy_plan() -> Plan {
         crossover: Some(CrossoverSection {
             lanes: 2,
             filters: vec![
-                CrossoverFilter {
-                    lane: 0,
-                    coeffs: long_fir(2048),
-                },
-                CrossoverFilter {
-                    lane: 1,
-                    coeffs: vec![1.0],
-                },
+                CrossoverFilter::fir(0, long_fir(2048)),
+                CrossoverFilter::fir(1, vec![1.0]),
             ],
         }),
         matrix: Some(MatrixSection {

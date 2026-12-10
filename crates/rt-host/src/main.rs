@@ -1849,7 +1849,7 @@ mod tests {
                 if lane == 0 {
                     coeffs[0] = 1.0;
                 }
-                CrossoverFilter { lane, coeffs }
+                CrossoverFilter::fir(lane, coeffs)
             })
             .collect();
         let mut matrix_coeffs = vec![0.0f32; usize::from(lanes) * usize::from(lanes)];

@@ -332,10 +332,7 @@ fn identity_plan(channels: u16, block_frames: u32, sample_rate: u32) -> Plan {
         crossover: Some(CrossoverSection {
             lanes,
             filters: (0..lanes)
-                .map(|lane| CrossoverFilter {
-                    lane,
-                    coeffs: vec![1.0],
-                })
+                .map(|lane| CrossoverFilter::fir(lane, vec![1.0]))
                 .collect(),
         }),
         matrix: Some(MatrixSection {

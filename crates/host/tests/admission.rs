@@ -29,14 +29,8 @@ fn base_plan() -> Plan {
         crossover: Some(CrossoverSection {
             lanes: 2,
             filters: vec![
-                CrossoverFilter {
-                    lane: 0,
-                    coeffs: vec![0.5, 0.5],
-                },
-                CrossoverFilter {
-                    lane: 1,
-                    coeffs: vec![0.5, 0.5],
-                },
+                CrossoverFilter::fir(0, vec![0.5, 0.5]),
+                CrossoverFilter::fir(1, vec![0.5, 0.5]),
             ],
         }),
         // 低速率矩阵必须是 lane 对角的：F>1 时跨 lane 耦合会被新的 admission 拒绝
