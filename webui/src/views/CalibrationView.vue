@@ -26,12 +26,15 @@ import {
   loadCalibrationWizard,
   loadCalibrationWizardState,
   saveCalibrationWizard,
+  uploadCalibrationMeasurement,
   uploadCalibrationMicCal,
+  createCalibrationJob,
   startCalibrationJobPolling,
   stopCalibrationJobPolling
 } from '@/stores/calibration'
 import {
   RT_HOST_JOB_STEP_NAMES,
+  type CalibrationUploadResult,
   engineTruth as engineTruthOf,
   isJobActive,
   type CalibrationJob,
@@ -52,6 +55,11 @@ const levelText = ref('')
 const starting = ref(false)
 const micBusy = ref(false)
 const micInput = ref<HTMLInputElement | null>(null)
+const baselineInput = ref<HTMLInputElement | null>(null)
+const appliedInput = ref<HTMLInputElement | null>(null)
+const baselineUpload = ref<CalibrationUploadResult | null>(null)
+const appliedUpload = ref<CalibrationUploadResult | null>(null)
+const offlineBusy = ref(false)
 const saving = ref(false)
 
 /** 已保存的测量设置（daemon 回读；null = 还没读到）。 */
@@ -251,6 +259,88 @@ async function openJob(id: string): Promise<void> {
   go(5)
 }
 
+/** 向导 gate 事实：device_check / layout_channels 的当前状态（daemon 判定，前端只展示）。 */
+const gateFacts = computed(() => {
+  const gates = state.wizardState?.steps ?? []
+  return ['device_check', 'layout_channels']
+    .map((key) => gates.find((gate) => gate.key === key) ?? null)
+    .filter((gate): gate is NonNullable<typeof gate> => gate !== null)
+})
+
+const planSha = computed(() => statusState.data?.plan?.sha256 ?? null)
+
+async function uploadMeasurementFile(event: Event, role: 'baseline' | 'applied'): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0] ?? null
+  input.value = ''
+  if (file === null || offlineBusy.value) return
+  offlineBusy.value = true
+  try {
+    const bytes = await file.arrayBuffer()
+    const result = await uploadCalibrationMeasurement({ bytes, filename: file.name, contentType: file.type || 'audio/wav', role })
+    if (!result.ok) {
+      ElMessage.error(t('calibV2.measureUploadFailed', { reason: result.error.detail ?? result.error.code }))
+      return
+    }
+    if (role === 'baseline') baselineUpload.value = result.value
+    else appliedUpload.value = result.value
+    ElMessage.success(t('calibV2.measureUploadOk', { sha: result.value.sha256.slice(0, 12) }))
+    await saveMeasurementDraft()
+  } finally {
+    offlineBusy.value = false
+  }
+}
+
+/** 把两段上传写进向导 measurement 草稿（daemon 会在 state.measurement 里回读）。 */
+async function saveMeasurementDraft(): Promise<void> {
+  const base = config.value
+  if (base === null) return
+  const result = await saveCalibrationWizard(base, {
+    baseline_upload_id: baselineUpload.value?.upload_id ?? null,
+    applied_upload_id: appliedUpload.value?.upload_id ?? null,
+    plan_sha: planSha.value
+  })
+  if (!result.ok) {
+    ElMessage.error(t('calibV2.saveFailed', { reason: result.error.detail ?? result.error.code }))
+  }
+}
+
+/** 离线 job：用两段录音 + 方案 sha 起 compile→levels→closed_loop→bundle，不发声。 */
+async function startOffline(): Promise<void> {
+  if (offlineBusy.value) return
+  const centers = parseCenters()
+  const tolerance = Number(toleranceText.value)
+  const minBands = Number(minBandsText.value)
+  const baseline = baselineUpload.value
+  const applied = appliedUpload.value
+  const sha = planSha.value
+  if (centers === null || baseline === null || applied === null || sha === null) {
+    ElMessage.warning(t('calibV2.offlineMissing'))
+    return
+  }
+  offlineBusy.value = true
+  try {
+    const result = await createCalibrationJob({
+      plan_sha: sha,
+      baseline_upload_id: baseline.upload_id,
+      applied_upload_id: applied.upload_id,
+      centers_hz: centers,
+      tolerance_db: tolerance,
+      min_bands: minBands
+    })
+    if (!result.ok) {
+      ElMessage.error(t('calibV2.startFailed', { reason: result.error.detail ?? result.error.code }))
+      return
+    }
+    go(4)
+    await loadCalibrationJob(result.value.job_id)
+    startCalibrationJobPolling(result.value.job_id)
+    ElMessage.success(t('calibV2.started', { id: shortenId(result.value.job_id) }))
+  } finally {
+    offlineBusy.value = false
+  }
+}
+
 onMounted(() => {
   void loadCalibrationJobs()
   void loadCalibrationWizardState()
@@ -349,6 +439,11 @@ function stepNames(): readonly string[] {
     <section v-else-if="step === 3" class="k-card">
       <h3>{{ t('calibV2.s3.title') }}</h3>
       <p class="k-small k-dim">{{ t('calibV2.s3.hint') }}</p>
+      <div v-if="gateFacts.length > 0" class="k-row chips gate-facts">
+        <span v-for="gate in gateFacts" :key="gate.key" class="k-chip" :class="{ on: gate.status === 'passed' }" :title="gate.reason ?? ''">
+          {{ gate.key }} · {{ gate.status }}
+        </span>
+      </div>
       <div class="facts">
         <div>
           <div class="t">{{ t('calibV2.s3.stages') }}</div>
@@ -417,6 +512,39 @@ function stepNames(): readonly string[] {
           <span class="k-spacer" />
           <button class="k-btn ghost" type="button" :disabled="saving" @click="saveSettings">
             {{ saving ? t('calibV2.saving') : t('calibV2.s3.save') }}
+          </button>
+        </div>
+      </details>
+
+      <details class="settings offline">
+        <summary>{{ t('calibV2.s3.offlineTitle') }}</summary>
+        <p class="k-small k-dim">{{ t('calibV2.s3.offlineHint') }}</p>
+        <div class="facts">
+          <div>
+            <div class="t">{{ t('calibV2.s3.planSha') }}</div>
+            <div class="v k-mono">{{ planSha === null ? t('calibV2.unreported') : planSha.slice(0, 12) + '…' }}</div>
+          </div>
+          <div>
+            <div class="t">{{ t('calibV2.s3.baseline') }}</div>
+            <div class="v k-mono">{{ baselineUpload === null ? t('calibV2.unreported') : baselineUpload.sha256.slice(0, 12) + '…' }}</div>
+          </div>
+          <div>
+            <div class="t">{{ t('calibV2.s3.applied') }}</div>
+            <div class="v k-mono">{{ appliedUpload === null ? t('calibV2.unreported') : appliedUpload.sha256.slice(0, 12) + '…' }}</div>
+          </div>
+        </div>
+        <div class="k-row actions">
+          <button class="k-btn ghost" type="button" :disabled="offlineBusy" @click="baselineInput?.click()">
+            {{ t('calibV2.s3.uploadBaseline') }}
+          </button>
+          <input ref="baselineInput" class="hidden-file" type="file" accept=".wav,audio/wav" @change="uploadMeasurementFile($event, 'baseline')" />
+          <button class="k-btn ghost" type="button" :disabled="offlineBusy" @click="appliedInput?.click()">
+            {{ t('calibV2.s3.uploadApplied') }}
+          </button>
+          <input ref="appliedInput" class="hidden-file" type="file" accept=".wav,audio/wav" @change="uploadMeasurementFile($event, 'applied')" />
+          <span class="k-spacer" />
+          <button class="k-btn primary" type="button" :disabled="offlineBusy" @click="startOffline">
+            {{ t('calibV2.s3.startOffline') }}
           </button>
         </div>
       </details>

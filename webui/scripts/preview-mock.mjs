@@ -122,7 +122,16 @@ const API = {
     ok: true,
     schema: 'khaen-calibration-wizard-state/v1',
     current_step: 1,
-    steps: [],
+    steps: [
+      { step: 1, key: 'device_check', status: 'passed', reason: null, task: null },
+      { step: 2, key: 'layout_channels', status: 'blocked', reason: 'assign roles for all outputs first', task: null },
+      { step: 3, key: 'mic_settings', status: 'passed', reason: null, task: null },
+      { step: 4, key: 'positions', status: 'passed', reason: null, task: null },
+      { step: 5, key: 'measurement', status: 'blocked', reason: 'no measurement uploaded yet', task: null },
+      { step: 6, key: 'analysis', status: 'blocked', reason: 'measurement required', task: null },
+      { step: 7, key: 'design', status: 'not_available', reason: 'design stage is not wired for rt-host', task: 'C3b2a' },
+      { step: 8, key: 'review_apply', status: 'blocked', reason: 'design required', task: null }
+    ],
     active_job_id: null,
     last_job_id: null,
     measurement: null,
