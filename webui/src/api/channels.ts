@@ -1829,3 +1829,9 @@ export function classifyChannelsError(error: unknown): ChannelsErrorInfo {
     ...(failure !== undefined ? { failure } : {})
   }
 }
+
+/** 方案字节下载（T284）：GET /api/plan/{sha256}，只认 64 位小写十六进制，字节原样返回。 */
+export async function fetchPlanBytes(client: ApiClient, sha256: string): Promise<ArrayBuffer> {
+  const raw = await client.getRawBytes('/api/plan/' + encodeURIComponent(sha256))
+  return raw.bytes
+}

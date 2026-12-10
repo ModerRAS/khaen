@@ -12,7 +12,7 @@ import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 import RefreshButton from '@/components/RefreshButton.vue'
-import { createChannelsApi, type PlanHistoryEntry } from '@/api/channels'
+import { createChannelsApi, fetchPlanBytes, type PlanHistoryEntry } from '@/api/channels'
 import { fetchChannelAttrs, type ChannelAttrsSnapshot } from '@/api/channelAttrs'
 import { createAes67Api, type Aes67StreamSettings } from '@/api/aes67'
 import ChannelAttrsEditor from '@/components/channelAttrs/ChannelAttrsEditor.vue'
@@ -153,6 +153,31 @@ async function rollbackTo(entry: PlanHistoryEntry): Promise<void> {
   }
 }
 
+/** 方案字节下载（T284）：只认 64 位小写十六进制 sha；字节原样落盘，不改后缀/mime。 */
+const planSha = computed<string | null>(() => {
+  const sha = plan.value?.sha256 ?? null
+  return sha !== null && /^[0-9a-f]{64}$/.test(sha) ? sha : null
+})
+
+async function downloadPlan(): Promise<void> {
+  const sha = planSha.value
+  if (sha === null) return
+  try {
+    const bytes = await fetchPlanBytes(client, sha)
+    const blob = new Blob([bytes], { type: 'application/octet-stream' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'plan-' + sha.slice(0, 8) + '.plan'
+    link.click()
+    URL.revokeObjectURL(url)
+    ElMessage.success(t('planV2.downloadDone', { file: link.download }))
+  } catch (cause) {
+    const err = cause instanceof ApiError ? cause : null
+    ElMessage.error(t('planV2.downloadFailed', { reason: err?.message ?? String(cause) }))
+  }
+}
+
 function openHistoryRaw(): void {
   window.open('/api/plan/history', '_blank', 'noopener')
 }
@@ -227,7 +252,7 @@ onMounted(() => {
       </div>
 
       <div class="k-row actions">
-        <button class="k-btn ghost" type="button" disabled :title="t('planV2.downloadUnavailable')">
+        <button class="k-btn ghost" type="button" :disabled="planSha === null" :title="planSha === null ? t('planV2.downloadUnavailable') : t('planV2.downloadHint')" @click="downloadPlan">
           {{ t('planV2.download') }}
         </button>
         <button class="k-btn ghost" type="button" :disabled="busy" @click="pickPlanFile">

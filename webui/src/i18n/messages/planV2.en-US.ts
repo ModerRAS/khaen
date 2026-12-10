@@ -68,7 +68,10 @@ const messages = {
     notAvailable: 'Not wired yet',
     unknown: 'unknown',
     refresh: 'Refresh',
-    empty: 'No history versions'
+    empty: 'No history versions',
+    downloadHint: 'download the raw bytes of the active plan (GET /api/plan/{sha256})',
+    downloadDone: 'downloaded {file}',
+    downloadFailed: 'download failed: {reason}',
   }
 }
 

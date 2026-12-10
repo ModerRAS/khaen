@@ -68,7 +68,10 @@ const messages = {
     notAvailable: '该操作尚未接入',
     unknown: '未知',
     refresh: '刷新',
-    empty: '没有历史版本'
+    empty: '没有历史版本',
+    downloadHint: '下载当前生效方案的原始字节（GET /api/plan/{sha256}）',
+    downloadDone: '已下载 {file}',
+    downloadFailed: '下载失败：{reason}',
   }
 }
 

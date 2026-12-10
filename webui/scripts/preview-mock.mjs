@@ -285,6 +285,14 @@ const server = createServer(async (request, response) => {
     json(response, API[url.pathname])
     return
   }
+  // GET /api/plan/{sha256}（T284）：只认 64 位小写十六进制，字节原样返回
+  const planMatch = /^\/api\/plan\/([0-9a-f]{64})$/.exec(url.pathname)
+  if (planMatch && request.method === 'GET') {
+    const bytes = Buffer.from('KHAENPLN\u0000preview-plan-bytes', 'utf8')
+    response.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': bytes.length })
+    response.end(bytes)
+    return
+  }
   // 单通道写入（docs/API.md §5 PUT /api/channels/{id}）：预览里回 idempotent 成功
   if (url.pathname.startsWith('/api/channels/') && request.method === 'PUT') {
     const id = url.pathname.slice('/api/channels/'.length)
