@@ -1,5 +1,8 @@
 <script setup lang="ts">
-/** 页面头部：标题 + 说明 + 右侧操作区（PLAN §11.5 PageHeader）。 */
+/**
+ * 页面头部（终版设计 prototype-v2 的 .pagehead）。
+ * 标题 28px + 说明 13px + 右侧操作区；窄屏自动换行。
+ */
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 
@@ -17,22 +20,21 @@ const subtitle = computed(() => (props.subtitleKey ? t(props.subtitleKey) : ''))
 </script>
 
 <template>
-  <div class="page-header">
-    <div>
-      <h1 class="page-header__title">{{ title }}</h1>
-      <p v-if="subtitle" class="page-header__subtitle">{{ subtitle }}</p>
-    </div>
-    <div class="page-header__actions">
+  <header class="k-pagehead">
+    <h1>{{ title }}</h1>
+    <div v-if="subtitle" class="sub">{{ subtitle }}</div>
+    <span class="k-spacer" />
+    <div class="k-pagehead__actions">
       <slot name="actions" />
     </div>
-  </div>
+  </header>
 </template>
 
 <style scoped>
-.page-header__actions {
+.k-pagehead__actions {
   display: flex;
   align-items: center;
-  gap: var(--khaen-space-2);
+  gap: 8px;
   flex-wrap: wrap;
 }
 </style>

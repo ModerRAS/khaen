@@ -25,6 +25,12 @@ const LABEL_KEYS: Record<TruthKind, string> = {
   unreported: 'truth.unreported'
 }
 
+/**
+ * 终版纪律：**能力没有就静默禁用 + tooltip，不在界面上写「未接入 / 未上报」这类标签**。
+ * 只有「示意数据」必须保留可见（防止把 mock 当成实测），所以 demo 仍然渲染。
+ */
+const hidden = computed(() => props.kind === 'notWired' || props.kind === 'unreported')
+
 const label = computed(() => t(LABEL_KEYS[props.kind]))
 const tooltip = computed(() => {
   if (typeof props.reason === 'string' && props.reason.length > 0) {
@@ -35,10 +41,17 @@ const tooltip = computed(() => {
 </script>
 
 <template>
-  <span class="truth-tag" :class="'truth-tag--' + props.kind" :title="tooltip">{{ label }}</span>
+  <span v-if="hidden" class="truth-hidden" :title="tooltip" aria-hidden="true" />
+  <span v-else class="truth-tag" :class="'truth-tag--' + props.kind" :title="tooltip">{{ label }}</span>
 </template>
 
 <style scoped>
+.truth-hidden {
+  display: inline-block;
+  width: 0;
+  height: 20px;
+}
+
 .truth-tag {
   display: inline-flex;
   align-items: center;

@@ -1,8 +1,12 @@
 <script setup lang="ts">
-/** 面板卡片：标题行（标题 + TruthTag + 可选「详情」）+ 内容（PLAN §11.4/§11.5）。 */
+/**
+ * 面板卡片（终版设计 prototype-v2 的 .card）。
+ *
+ * 纪律：终版界面**不在卡片上挂「实测/未接入」徽标**——能力没有就静默禁用 + tooltip，
+ * 不把内部状态写成一排标签给用户看。truth 参数保留只为兼容旧调用点，不参与渲染。
+ */
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import TruthTag from './TruthTag.vue'
 import type { TruthKind } from '@/types/ui'
 
 const props = defineProps<{
@@ -10,96 +14,41 @@ const props = defineProps<{
   titleKey: string
   /** 说明 i18n 键（可选，显示在标题下）。 */
   descKey?: string
-  /** 数据真实性标签。 */
-  truth: TruthKind
-  /** 右侧「详情」链接文案键（可选；未落地页面不传）。 */
+  /** 旧参数：保留兼容，不再渲染徽标。 */
+  truth?: TruthKind
+  /** 右侧「详情」链接文案键（可选）。 */
   detailKey?: string
 }>()
 
 const { t } = useI18n({ useScope: 'global' })
 
 const title = computed(() => t(props.titleKey))
-const desc = computed(() => (props.descKey ? t(props.descKey) : ''))
+/** 说明键缺失时 t() 会回显键名：这种情况按「没有说明」处理，不把键名印到界面上。 */
+const desc = computed(() => {
+  if (!props.descKey) return ''
+  const text = t(props.descKey)
+  return text === props.descKey ? '' : text
+})
 </script>
 
 <template>
-  <section class="panel-card" :class="{ 'panel-card--not-wired': props.truth === 'notWired' }">
-    <header class="panel-card__head">
-      <div class="panel-card__heading">
-        <h2 class="panel-card__title">{{ title }}</h2>
-        <TruthTag :kind="props.truth" />
-      </div>
-      <div class="panel-card__head-actions">
-        <slot name="actions" />
-      </div>
-    </header>
-    <p v-if="desc" class="panel-card__desc">{{ desc }}</p>
-    <div class="panel-card__body">
+  <section class="k-card">
+    <div class="k-between">
+      <h3>{{ title }}</h3>
+      <slot name="actions" />
+    </div>
+    <p v-if="desc" class="hint">{{ desc }}</p>
+    <div class="k-card__body">
       <slot />
     </div>
   </section>
 </template>
 
 <style scoped>
-.panel-card {
+.k-card__body {
   display: flex;
   flex-direction: column;
-  gap: var(--khaen-space-2);
-  min-height: 150px;
-  padding: var(--khaen-space-4);
-  border: 1px solid var(--khaen-border);
-  border-radius: var(--khaen-radius-panel);
-  background: var(--khaen-panel);
-  box-shadow: var(--khaen-shadow-card);
-  transition: border-color var(--khaen-transition), background var(--khaen-transition);
-}
-
-.panel-card:hover {
-  border-color: var(--khaen-border-strong);
-}
-
-.panel-card__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--khaen-space-2);
-  min-height: 24px;
-}
-
-.panel-card__heading {
-  display: flex;
-  align-items: center;
-  gap: var(--khaen-space-2);
-  min-width: 0;
-}
-
-.panel-card__title {
-  font-size: var(--khaen-font-card-title);
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.panel-card__head-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--khaen-space-1);
-  flex: none;
-}
-
-.panel-card__desc {
-  color: var(--khaen-text-muted);
-  font-size: var(--khaen-font-aux);
-}
-
-.panel-card__body {
-  display: flex;
-  flex-direction: column;
-  gap: var(--khaen-space-2);
-}
-
-.panel-card--not-wired {
-  border-style: dashed;
+  gap: 8px;
+  margin-top: 12px;
 }
 </style>

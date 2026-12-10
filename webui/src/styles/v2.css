@@ -98,6 +98,8 @@
 }
 
 .k-pagehead h1 {
+  flex: 0 0 auto;
+  white-space: nowrap;
   margin: 0;
   font-size: var(--khaen-font-page-title);
   font-weight: 700;
@@ -105,8 +107,13 @@
 }
 
 .k-pagehead .sub {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: var(--khaen-font-small);
   color: var(--khaen-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .k-spacer {
