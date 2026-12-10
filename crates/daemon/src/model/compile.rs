@@ -35,6 +35,8 @@
 //! （identity 为 0）、protection_samples = max(entry.delay)，三者相加；ms 用 plan 的
 //! 采样率换算。预算取自 AdmissionLimits::default().max_latency_samples（可配，默认 8192）。
 
+use std::collections::BTreeMap;
+
 use khaen_core::plan::{
     ContentSection, CrossoverFilter, CrossoverSection, Fold, MatrixSection, PeqSection, Plan,
     ProtectionEntry, ProtectionSection, RoutingSection,
@@ -42,6 +44,7 @@ use khaen_core::plan::{
 use khaen_host::admission::AdmissionLimits;
 use khaen_host::sha256_hex;
 
+use super::calibration::CalibrationEq;
 use super::{
     Channel, ContentChannel, CrossoverMode, Design, FilterType, Model, StreamInfo,
     MAX_DAC_CHANNELS, MAX_INPUT_CHANNELS, MAX_LANES, MAX_OUTPUT_CHANNELS, MAX_PLAN_BYTES,
@@ -69,6 +72,13 @@ pub struct CompileConfig {
     pub dac_channels: u16,
     /// 当前 AES67 流表（顺序即总线顺序；用于把 content 通道折算成 fold.src）。
     pub streams: Vec<StreamInfo>,
+    /// 本次编译用的校准产物取舍（None = 不读产物、不加模态 EQ）。
+    ///
+    /// 只有 apply 路径会传 Some：它先把 <state_dir>/calibration/apply-plan.json 解析成
+    /// [CalibrationEq]，再交给编译。传 `Some(Off { .. })` 与 `None` 编出来的**方案字节完全一致**，
+    /// 区别只在 notes：前者把“为什么没用模态 EQ”写进编译提示（运营可见），后者是纯编译入口
+    /// （测试/工具用它对比“完全没有校准层”的基准）。
+    pub calibration: Option<CalibrationEq>,
 }
 
 impl CompileConfig {
@@ -213,6 +223,18 @@ impl CompileError {
             message: message.into(),
         }
     }
+
+    /// 校准产物/模态 EQ 问题（422 invalid_calibration）。
+    ///
+    /// 两类来源：产物自相矛盾（例如 modal index 越界——只有知道通道拓扑的 daemon 能查出来）
+    /// 与每 lane PEQ 段数超引擎上限。两者都必须让编译失败，不许挑一半用、不许截断。
+    pub fn calibration(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: "invalid_calibration",
+            field: Some(field.into()),
+            message: message.into(),
+        }
+    }
 }
 
 impl std::fmt::Display for CompileError {
@@ -238,9 +260,19 @@ struct LanePlan {
 /// 编译入口：模型 + 运行期配置 -> 可下发的 ABI v3 方案。
 pub fn compile(model: &Model, config: &CompileConfig) -> Result<Compiled, CompileError> {
     validate_config(config)?;
+    // 校准产物自相矛盾（例如 modal index 越界）必须**编译失败**：挑一半用等于把段挂到
+    // 错误的通道上。读不到/读不懂产物不在这里报错（那只是“没有模态 EQ”，见 calibration::resolve）。
+    if let Some(CalibrationEq::Invalid { reason, .. }) = config.calibration.as_ref() {
+        return Err(CompileError::calibration(
+            "calibration.modal_eq",
+            reason.clone(),
+        ));
+    }
+    let calibration_lanes = config.calibration.as_ref().and_then(CalibrationEq::lanes);
     let lanes = config.dac_channels;
     let (content_section, fold_count) = compile_content(model, config, lanes)?;
-    let (crossover_section, lane_plans) = compile_lanes(model, config, lanes)?;
+    let (crossover_section, lane_plans) = compile_lanes(model, config, lanes, calibration_lanes)?;
+    check_peq_limits(model, &lane_plans, config)?;
     let d_max = lane_plans.iter().map(|plan| plan.d_self).max().unwrap_or(0);
     let mut notes: Vec<Note> = Vec::new();
     let mut warnings: Vec<Note> = Vec::new();
@@ -248,6 +280,13 @@ pub fn compile(model: &Model, config: &CompileConfig) -> Result<Compiled, Compil
         compile_protection(model, config, lanes, d_max, &lane_plans, &mut notes)?;
     butterworth_warnings(model, &mut warnings);
     accuracy_warnings(model, &lane_plans, config, &mut warnings);
+    // 校准取舍进 notes：用了哪次校准（session/指纹）或为什么没用（缺产物/指纹或采样率不符）。
+    if let Some(calibration) = config.calibration.as_ref() {
+        notes.push(Note {
+            field: "calibration.modal_eq".to_string(),
+            message: calibration.note_text(),
+        });
+    }
     // 三段必须显式（DSP 2026-12-09 核实引擎与 admission 的默认行为）：
     //   content   缺省 -> lane == channel 恒等（隐式路由），必须显式，空路由用 folds: []
     //   routing   缺省 -> lane i -> dac i 恒等（隐式出声），必须显式，空路由用 routes: []
@@ -342,6 +381,47 @@ pub fn compile(model: &Model, config: &CompileConfig) -> Result<Compiled, Compil
         notes,
         warnings,
     })
+}
+
+/// 每 lane PEQ 段数上限自检（modal bands + IIR 分频段 + DC blocker 的总和）。
+///
+/// 上限来自 plan ABI v3 的 u16 计数域（khaen_core::plan::MAX_SECTION_ENTRIES，= 65535）：
+/// 编码器在超限时会返回 TooManyPeqSections，但那条错误不带 lane 归属与“谁贡献了多少段”；
+/// 这里先自己查一遍，给出能直接定位到 lane 的明确错误（**不截断**：少一段都不是算法侧
+/// 验证过的那条 EQ）。
+fn check_peq_limits(
+    model: &Model,
+    lane_plans: &[LanePlan],
+    config: &CompileConfig,
+) -> Result<(), CompileError> {
+    let limit = khaen_core::plan::MAX_SECTION_ENTRIES;
+    let calibration_lanes = config.calibration.as_ref().and_then(CalibrationEq::lanes);
+    for (lane, plan) in lane_plans.iter().enumerate() {
+        if plan.peq.len() <= limit {
+            continue;
+        }
+        let lane = lane as u16;
+        let modal = calibration_lanes
+            .and_then(|lanes| lanes.get(&lane))
+            .map(Vec::len)
+            .unwrap_or(0);
+        let field = model
+            .channels
+            .iter()
+            .find(|channel| channel.index == lane)
+            .map(|channel| format!("channels[{}].peq", channel.id))
+            .unwrap_or_else(|| format!("channels[lane {lane}].peq"));
+        return Err(CompileError::calibration(
+            field,
+            format!(
+                "lane {lane} would need {} PEQ sections ({} from the IIR crossover + DC blocker, {} from the calibration modal EQ), above the engine's per-lane limit of {limit}; the calibration bands are not truncated",
+                plan.peq.len(),
+                plan.peq.len() - modal,
+                modal
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// 方案级配置自检（真实上限：lane <= 32、输入 <= 256、DAC <= 64）。
@@ -555,19 +635,32 @@ fn compile_lanes(
     model: &Model,
     config: &CompileConfig,
     lanes: u16,
+    calibration_lanes: Option<&BTreeMap<u16, Vec<PeqSection>>>,
 ) -> Result<(Option<CrossoverSection>, Vec<LanePlan>), CompileError> {
     let mut plans: Vec<LanePlan> = vec![LanePlan::default(); usize::from(lanes)];
     let mut filters: Vec<CrossoverFilter> = Vec::new();
+    let modal_at = |lane: u16| -> Vec<PeqSection> {
+        calibration_lanes
+            .and_then(|lanes| lanes.get(&lane))
+            .cloned()
+            .unwrap_or_default()
+    };
     for lane in 0..lanes {
         let Some(channel) = model.channels.iter().find(|channel| channel.index == lane) else {
-            plans[usize::from(lane)] = LanePlan {
+            let mut plan = LanePlan {
                 polarity_user: 1,
                 polarity_crossover: 1,
                 ..LanePlan::default()
             };
+            // 通道没建模也要把该 lane 的模态段接上（否则 22 路里没写过的通道会静默丢校准）。
+            plan.peq = modal_at(lane);
+            plans[usize::from(lane)] = plan;
             continue;
         };
-        plans[usize::from(lane)] = lane_plan(channel, config)?;
+        let modal = calibration_lanes
+            .and_then(|lanes| lanes.get(&lane))
+            .map(Vec::as_slice);
+        plans[usize::from(lane)] = lane_plan(channel, config, modal)?;
         let Some(design) = &channel.design else {
             continue;
         };
@@ -624,7 +717,17 @@ fn compile_lanes(
 }
 
 /// 单 lane 的中间态（极性拆分、PEQ、FIR 群延迟）。
-fn lane_plan(channel: &Channel, config: &CompileConfig) -> Result<LanePlan, CompileError> {
+///
+/// `modal` 是该 lane 的校准模态段（按 DAC 序号取，join key = index）：
+/// - IIR 分频：接在 HPF/DC blocker 之后、LPF 之前（HP 分支是 HPF -> 校准 PEQ，LP 分支是
+///   校准 PEQ -> LPF，与本文档 §编译规则 的顺序一致）；
+/// - FIR 分频 / 没有分频设计：模态段同样进 protection.peq（模态 EQ 与分频实现方式无关，
+///   不能让 FIR 通道静默丢掉校准）。
+fn lane_plan(
+    channel: &Channel,
+    config: &CompileConfig,
+    modal: Option<&[PeqSection]>,
+) -> Result<LanePlan, CompileError> {
     if !channel.hot.delay_ms.is_finite()
         || !(0.0..=super::MAX_DELAY_MS).contains(&channel.hot.delay_ms)
     {
@@ -646,15 +749,17 @@ fn lane_plan(channel: &Channel, config: &CompileConfig) -> Result<LanePlan, Comp
         peq: Vec::new(),
         d_self: 0,
     };
+    let modal = modal.unwrap_or(&[]);
     let Some(design) = &channel.design else {
+        plan.peq = modal.to_vec();
         return Ok(plan);
     };
     match design.mode {
         CrossoverMode::Iir => {
-            plan.peq = iir_peq(design, channel, f64::from(config.sample_rate))?;
+            plan.peq = iir_peq(design, channel, f64::from(config.sample_rate), modal)?;
         }
         CrossoverMode::Fir => {
-            plan.peq = Vec::new();
+            plan.peq = modal.to_vec();
         }
     }
     // 家族极性（designer 裁决）：LR2/LR6、BW 奇数阶、BW2/BW6 的两支在 fc 相差 180 度，
@@ -731,13 +836,18 @@ fn compile_protection(
 }
 
 /// IIR 分频：按 FilterType 生成 biquad 段（a0 归一化），并做稳定性自检。
+///
+/// 段顺序 = [HPF 分频段] -> [炮通道 DC blocker] -> [校准模态 EQ] -> [LPF 分频段]：
+/// 这就是本文档“HP 分支 = 分频段在最前（HPF -> 校准 PEQ）；LP 分支 = 分频段放最后
+/// （校准 PEQ -> LPF）”的落点。模态段的系数来自校准产物，**原样使用、不重算、不截断**。
 fn iir_peq(
     design: &Design,
     channel: &Channel,
     sample_rate: f64,
+    modal: &[PeqSection],
 ) -> Result<Vec<PeqSection>, CompileError> {
     let mut sections: Vec<PeqSection> = Vec::new();
-    // HP 分支 = 分频段在最前（HPF -> 校准 PEQ）；目前没有校准 PEQ，HPF 段在队首。
+    // HP 分支 = 分频段在最前（HPF -> 校准 PEQ）。
     if design.hpf_hz > 0.0 {
         let stages = iir_stages(design.hpf_type).ok_or_else(|| {
             CompileError::range(
@@ -770,6 +880,8 @@ fn iir_peq(
             sections.push(section);
         }
     }
+    // 校准模态 EQ：HPF/DC blocker 之后、LPF 之前（系数原样来自校准产物）。
+    sections.extend_from_slice(modal);
     // LP 分支 = 分频段放最后（校准 PEQ -> LPF）。
     if design.lpf_hz > 0.0 {
         let stages = iir_stages(design.lpf_type).ok_or_else(|| {
@@ -1503,6 +1615,7 @@ mod tests {
             input_channels: 22,
             dac_channels: 22,
             streams: Vec::new(),
+            calibration: None,
         };
         let compiled = compile(&model, &config).expect("an empty routing table must still compile");
         assert_eq!(compiled.folds, 0);
@@ -1600,6 +1713,7 @@ mod tests {
             sample_rate: 48_000,
             input_channels: 2,
             dac_channels: 2,
+            calibration: None,
             streams: vec![StreamInfo {
                 id: "aes67-1".to_string(),
                 group: "239.69.1.1".to_string(),

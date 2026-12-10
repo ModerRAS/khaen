@@ -160,6 +160,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("khaen-daemon {}", outcome.line());
     });
 
+    // 校准产物（模态 EQ）现状：启动时只读一行——有没有产物、是哪次校准（session/指纹）、
+    // 与当前 model.json 的配置指纹对不对得上。编译时还会再读一次（那是唯一的真相时刻）。
+    println!(
+        "khaen-daemon {}",
+        khaen_daemon::model::calibration::startup_report(
+            &khaen_daemon::model::calibration::CalibrationStore::new(state.state_dir()),
+            &state.model().model(),
+        )
+    );
+
     // PTP（linuxptp）只读探针：后台刷新 /api/status.ptp；非 Linux no-op。
     khaen_daemon::system::ptp::start_background_probe();
 

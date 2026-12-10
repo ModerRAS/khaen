@@ -379,6 +379,8 @@ fn put_channel_sync(
         "version": applied.model.version,
         "graph_id": applied.graph_id,
         "apply_at": applied.apply_at,
+        // 加法字段：这次写入编译时用到的校准（模态 EQ）取舍与追溯（未用 -> used:false + reason）。
+        "calibration": applied.calibration,
         "channel": crate::model::channels_array(&applied.model, Some(48_000)).0
             .as_array()
             .and_then(|channels| channels.iter().find(|channel| channel["id"] == json!(id)).cloned())
@@ -1115,6 +1117,14 @@ fn compose_channels(state: &DaemonState, now: SystemTime) -> Value {
     for (field, reason) in attr_reasons {
         reasons.insert(field, reason);
     }
+    // 加法字段：校准产物（模态 EQ）的只读回读——用/不用 + 原因。读路径不落盘、不改模型；
+    // 读不到产物只写 reasons，不编数值（编译时用的是同一份 calibration::resolve 判据）。
+    let calibration_store = crate::model::calibration::CalibrationStore::new(state.state_dir());
+    let (calibration, calibration_reason) =
+        crate::model::calibration::readout(&calibration_store, model, plan_sample_rate);
+    if let Some(reason) = calibration_reason {
+        reasons.insert("calibration.modal_eq".to_string(), reason);
+    }
     let config_version = model.version;
     let calibrated_at = match &model.calibrated_at {
         Some(at) => Value::String(at.clone()),
@@ -1164,6 +1174,7 @@ fn compose_channels(state: &DaemonState, now: SystemTime) -> Value {
         "speaker_roles": speaker_roles,
         "input_roles": input_roles,
         "channels": channel_attrs,
+        "calibration": calibration,
         "config_version": config_version,
         "calibrated_at": calibrated_at,
         "hot_reconfigure": {

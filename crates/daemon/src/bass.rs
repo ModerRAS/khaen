@@ -188,6 +188,7 @@ fn put_bass_sync(state: &DaemonState, payload: Value) -> Result<Value, ApiError>
         object.insert("schema".to_string(), json!(SCHEMA));
         object.insert("graph_id".to_string(), json!(applied.graph_id));
         object.insert("apply_at".to_string(), applied.apply_at);
+        object.insert("calibration".to_string(), applied.calibration.clone());
         object.insert("version".to_string(), json!(applied.model.version));
         object.insert("config_version".to_string(), json!(applied.model.version));
     }

@@ -54,6 +54,7 @@ use serde_json::{json, Map, Value};
 use crate::host_link::{Target, WireReply};
 use crate::DaemonState;
 
+pub mod calibration;
 pub mod compile;
 pub mod store;
 
@@ -970,16 +971,22 @@ pub struct Applied {
     pub apply_at: Value,
     /// 延迟派生对象（与 GET 同口径，采样率取同一份运行期快照）。
     pub latency: Value,
+    /// 本次编译对校准产物的取舍与追溯（用了哪次校准 session_id / 指纹，或为什么没用 + 原因）。
+    ///
+    /// 写接口把它原样放进响应（加法字段）；apply 校准的回执也用它（再补延迟写入与产物安装信息）。
+    /// plan 文件（ABI v3）没有放元数据的段，所以追溯信息只能走回执这一侧。
+    pub calibration: Value,
 }
 
 /// 把候选模型编译成方案并在块边界落地，成功后 config_version +1。
 ///
 /// 顺序（失败不留半截状态）：
-/// 1. 编译（纯校验 + 生成字节，不改变任何状态）；
-/// 2. 内容寻址落盘 + prepare（草稿，不改变正在跑的音频）；
-/// 3. 写 model.json（版本不变）；
-/// 4. commit（块边界换图）；
-/// 5. 成功 -> 版本 +1 再写一次；失败 -> 把 model.json 恢复成提交前的模型。
+/// 1. 读校准产物并做模态 EQ 取舍（读不到 = 没有模态 EQ，不报错、不编数据）；
+/// 2. 编译（纯校验 + 生成字节，不改变任何状态）；
+/// 3. 内容寻址落盘 + prepare（草稿，不改变正在跑的音频）；
+/// 4. 写 model.json（版本不变）；
+/// 5. commit（块边界换图）；
+/// 6. 成功 -> 版本 +1 再写一次；失败 -> 把 model.json 恢复成提交前的模型。
 ///
 /// 任何一步失败都返回结构化 ApiError，绝不假装成功。
 pub fn apply_model(state: &DaemonState, candidate: Model) -> Result<Applied, ApiError> {
@@ -991,29 +998,131 @@ pub fn apply_model(state: &DaemonState, candidate: Model) -> Result<Applied, Api
             design.iir_coeffs_rev = Design::CURRENT_IIR_COEFFS_REV;
         }
     }
-    let (runtime, probe_reasons) = probe_runtime(state);
-    let Some(runtime) = runtime else {
-        let detail = probe_reasons
-            .get("runtime")
-            .cloned()
-            .unwrap_or_else(|| "runtime format is unknown".to_string());
-        return Err(ApiError::device_offline(format!(
-            "the runtime format (block_frames/sample_rate/channels) is unknown, so the model cannot be compiled: {detail}"
-        )));
-    };
-    let config = runtime.compile_config();
-    let compiled = compile(&candidate, &config).map_err(|error| {
-        let mut api = ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            error.code,
-            error.message.clone(),
-        );
-        if let Some(field) = &error.field {
-            api = api.with_field(field.clone());
-        }
-        api
-    })?;
+    let runtime = require_runtime(state)?;
+    let mut config = runtime.compile_config();
+    // 编译时读校准产物：读不到/读不懂 -> 模态 EQ 关闭 + notes 里写原因（不报错、不编数据）。
+    // 指纹/采样率不符 -> 同样关闭（不静默套旧 EQ）；产物自相矛盾 -> 编译报错（fail-closed）。
+    let store = calibration::CalibrationStore::new(state.state_dir());
+    config.calibration = Some(calibration::resolve_for_compile(
+        &store,
+        &candidate,
+        runtime.dac_channels,
+        Some(runtime.sample_rate),
+    ));
+    apply_candidate(state, candidate, &config, None)
+}
 
+/// 校准产物原子 apply：延迟写入 + 产物落盘是**一次动作**。
+///
+/// 顺序（任一失败整体回退，不留半截）：
+/// 1. 解析 + 校验产物（schema/指纹前缀/band 系数）；坏产物 422，不动任何状态；
+/// 2. 在内存里准备两份写入：候选 model（延迟写入）与产物字节（暂存临时文件）；
+/// 3. 编译（模态 EQ 用**这一份**产物做取舍；自相矛盾/超限 -> 422，什么都不写）；
+/// 4. prepare；
+/// 5. 写 model.json（版本不变）；
+/// 6. commit；
+/// 7. 成功 -> 版本 +1 落盘，再把暂存的产物 rename 到正式路径
+///    （<state_dir>/calibration/apply-plan.json）；产物安装失败 -> model.json 退回提交前
+///    （旧产物原样保留，与新回退的 model 描述同一套配置）。
+///
+/// “commit 成功后才真正落盘产物”是这里的关键：临时文件在编译前就写好（失败即删），
+/// 正式路径只有块边界换图成功之后才会出现新内容；任一失败都不会留下半截。
+pub fn apply_calibration_artifact(state: &DaemonState, bytes: &[u8]) -> Result<Applied, ApiError> {
+    let artifact = calibration::CalibrationArtifact::parse(bytes).map_err(|problem| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_calibration",
+            format!(
+                "the calibration artifact is unusable ({}: {}); nothing was written",
+                problem.kind, problem.message
+            ),
+        )
+    })?;
+    let runtime = require_runtime(state)?;
+    let snapshot = state.model().snapshot();
+    let mut candidate = snapshot.model.clone();
+    ensure_structure_with(&mut candidate, runtime.dac_channels);
+    fill_content_from_runtime(&mut candidate, &runtime);
+    let delay_plan = calibration::plan_delay_writes(&candidate, &artifact).map_err(|problem| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_calibration",
+            format!(
+                "the calibration artifact cannot be applied ({}: {}); nothing was written",
+                problem.kind, problem.message
+            ),
+        )
+        .with_field("delay.channels")
+    })?;
+    calibration::apply_delay_plan(&mut candidate, &delay_plan);
+    candidate.normalize();
+    // 模态 EQ 用**这一份**产物做取舍（它还没落盘；判据与编译时读盘完全相同）。
+    let store = calibration::CalibrationStore::new(state.state_dir());
+    let artifact_path = store.path();
+    let artifact_sha256 = khaen_host::sha256_hex(bytes);
+    let outcome = calibration::resolve_artifact(
+        &artifact,
+        Some(artifact_path.as_path()),
+        Some(artifact_sha256.clone()),
+        &candidate,
+        runtime.dac_channels,
+        Some(runtime.sample_rate),
+    );
+    let mut config = runtime.compile_config();
+    config.calibration = Some(outcome);
+    // 先暂存产物（commit 成功后才安装；失败时 Drop 删临时文件，正式路径不变）。
+    let mut pending = store.stage(bytes).map_err(|error| {
+        ApiError::internal(format!(
+            "cannot stage the calibration artifact (nothing was applied): {error}"
+        ))
+    })?;
+    let applied = apply_candidate(state, candidate, &config, Some(&mut pending))?;
+    // 回执：把“这次用了哪次校准/指纹、写了哪些延迟、产物落在哪”一次给出。
+    let mut calibration = applied.calibration.clone();
+    if let Some(object) = calibration.as_object_mut() {
+        object.insert(
+            "artifact_install".to_string(),
+            json!({
+                "path": pending.path().display().to_string(),
+                "sha256": artifact_sha256,
+                "persisted": true,
+            }),
+        );
+        object.insert("delay_writes".to_string(), delay_plan.to_json());
+    }
+    let mut applied = applied;
+    applied.calibration = calibration;
+    Ok(applied)
+}
+
+/// 探运行期格式；拿不到就是 503 device_offline（与既有写路径同一份语义）。
+fn require_runtime(state: &DaemonState) -> Result<Runtime, ApiError> {
+    let (runtime, probe_reasons) = probe_runtime(state);
+    match runtime {
+        Some(runtime) => Ok(runtime),
+        None => {
+            let detail = probe_reasons
+                .get("runtime")
+                .cloned()
+                .unwrap_or_else(|| "runtime format is unknown".to_string());
+            Err(ApiError::device_offline(format!(
+                "the runtime format (block_frames/sample_rate/channels) is unknown, so the model cannot be compiled: {detail}"
+            )))
+        }
+    }
+}
+
+/// 候选模型 -> 编译 -> prepare -> 落盘 -> commit 的公共事务。
+///
+/// pending 是校准 apply 的暂存产物：commit 成功后才会在正式路径出现；安装失败时把
+/// model.json（磁盘 + 内存）退回提交前，不留下“model 新、产物旧”的半截状态。
+fn apply_candidate(
+    state: &DaemonState,
+    candidate: Model,
+    config: &CompileConfig,
+    pending: Option<&mut calibration::PendingArtifact>,
+) -> Result<Applied, ApiError> {
+    let compiled = compile(&candidate, config).map_err(compile_error)?;
     let previous = state.model().snapshot().model;
     let now = crate::status::rfc3339_utc(std::time::SystemTime::now());
     let (record, _fresh) = state
@@ -1051,19 +1160,48 @@ pub fn apply_model(state: &DaemonState, candidate: Model) -> Result<Applied, Api
         .save(applied)
         .map_err(|error| ApiError::apply_failed(error.message()))?;
 
+    if let Some(pending) = pending {
+        if let Err(error) = pending.install() {
+            // 块边界已经换图，但“两份写入”里的产物没落成：把 model.json 退回提交前，
+            // 旧产物文件保持原样——两份文件仍然描述同一套配置，不掉进半截状态。
+            let _ = state.model().save(previous);
+            return Err(ApiError::apply_failed(format!(
+                "the calibration artifact could not be installed after commit ({error}); model.json was rolled back and the previous artifact was left in place"
+            )));
+        }
+    }
+
     let apply_at = receipt
         .get("applied_block")
         .or_else(|| receipt.get("block"))
         .cloned()
         .filter(|value| !value.is_null())
         .unwrap_or_else(|| json!("next-block-boundary"));
-    let latency = latency_of_model(&applied, applied.dac_channels, runtime.sample_rate).to_json();
+    let latency = latency_of_model(&applied, applied.dac_channels, config.sample_rate).to_json();
     Ok(Applied {
         model: applied,
         graph_id: record.graph_id,
         apply_at,
         latency,
+        calibration: config
+            .calibration
+            .as_ref()
+            .map(|calibration| calibration.to_json())
+            .unwrap_or(Value::Null),
     })
+}
+
+/// 编译错误 -> 422（模型/格式自洽问题，不是服务器故障）。
+fn compile_error(error: CompileError) -> ApiError {
+    let mut api = ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        error.code,
+        error.message.clone(),
+    );
+    if let Some(field) = &error.field {
+        api = api.with_field(field.clone());
+    }
+    api
 }
 
 /// 第一阶段：prepare（草稿；process 目标走进程内控制面，rt-host 走控制 socket）。
@@ -1191,6 +1329,9 @@ impl Runtime {
             input_channels: self.input_channels,
             dac_channels: self.dac_channels,
             streams: self.streams.clone(),
+            // 校准产物由写路径（apply_model / apply_calibration_artifact）单独解析后填入：
+            // 探测运行期格式的地方不该顺带读状态目录。
+            calibration: None,
         }
     }
 }

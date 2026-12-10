@@ -160,6 +160,8 @@ fn run() -> Result<(), Failure> {
         input_channels,
         dac_channels,
         streams,
+        // plan-dump 只编“模型本身”，不读校准产物（校准是写路径的职责）。
+        calibration: None,
     };
     let compiled = compile(&model, &config).map_err(|error| {
         format!(
