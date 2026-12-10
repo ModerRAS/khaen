@@ -80,6 +80,28 @@ impl AdaptiveLatency {
         Some(decision)
     }
 
+    /// 一步到位：限速决策 → 把新目标交给调用方，**调用方不需要知道决策结构**。
+    ///
+    /// 返回是否真的发生了一次调整（用于计数/日志，不参与控制）。
+    /// `apply` 只在有决策时被调用一次；没有决策时一次都不调，因此 `disabled` 下
+    /// 连回调都不会触发。
+    pub fn poll_and_apply<F: FnOnce(u64)>(
+        &mut self,
+        window: Option<crate::input_probe::ProbeWindow>,
+        now_ns: u64,
+        block_frames: u64,
+        block_ns: u64,
+        apply: F,
+    ) -> bool {
+        match self.poll_limited(window, now_ns, block_frames, block_ns) {
+            Some(decision) => {
+                apply(decision.target_frames);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// 吃一个窗口，实必要时产出一条决策。**不应用**——应用由调用方在块边界做。
     pub fn poll(
         &mut self,
