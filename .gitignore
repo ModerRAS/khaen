@@ -21,3 +21,6 @@ docs/algorithms/evidence/*.raw
 docs/algorithms/evidence/*.wav
 docs/algorithms/evidence/*.npy
 docs/algorithms/evidence/*.npz
+# docs/algorithms/modal/reference/ 有 v1 Python 参考实现，跑一次就会生成字节码，不得入库（2026-12-10 加）。
+__pycache__/
+*.pyc
