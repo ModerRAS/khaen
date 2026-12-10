@@ -529,7 +529,8 @@ onBeforeUnmount(() => {
       <button type="button" @click="menuSetGain(0)">{{ t('routingV2.menuZero') }}</button>
       <button type="button" @click="menuSetGain(-60)">{{ t('routingV2.menuMute') }}</button>
     </div>
-  </div>
+  
+</div>
 </template>
 
 <style scoped>
