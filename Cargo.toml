@@ -25,6 +25,7 @@ members = [
   "crates/admm-design",
   "crates/budget",
   "crates/mimo-controller",
+  "crates/measure-tool",
 ]
 
 [workspace.package]

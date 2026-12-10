@@ -1,0 +1,15 @@
+[package]
+name = "khaen-measure"
+description = "Measurement orchestration: multi-point/multi-mic plan, gated bursts, stream offsets, read-only device snapshot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "khaen-measure"
+path = "src/main.rs"
+
+# 零外部依赖：只用 std + 本仓库的 path 依赖，便于交叉编译到 N150。
+[dependencies]
+khaen-calibration = { path = "../calibration" }
+khaen-sound = { path = "../sound-tool" }
