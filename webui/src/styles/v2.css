@@ -636,7 +636,7 @@ html[data-theme] .el-button.is-text {
   height: 34px;
   padding: 0;
   border-radius: 999px;
-  background: transparent;
+  background: var(--khaen-chip);
   border: 1px solid var(--khaen-border-strong);
   color: var(--khaen-text-secondary);
   cursor: pointer;
