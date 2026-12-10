@@ -43,7 +43,7 @@ import { refreshStatus, statusState } from '@/stores/status'
 import { isStatusStale } from '@/api/status'
 import { loadReleaseVersion, releaseVersionState } from '@/stores/version'
 
-import { applyAllPending, discardAllPending, pendingCount, pendingGroups } from '@/stores/pending'
+import { applyAllPending, discardAllPending, pendingApplying, pendingCount, pendingGroups } from '@/stores/pending'
 const { t } = useI18n({ useScope: 'global' })
 const route = useRoute()
 const router = useRouter()
@@ -433,17 +433,22 @@ async function discardAll(): Promise<void> {
       </div>
       <div class="app-content">
         <!-- 页面状态跨页保留：草稿要能在「未应用的改动」里累积（同页回来不丢输入） -->
-        <router-view v-slot="{ Component }">
-          <keep-alive>
-            <component :is="Component" />
-          </keep-alive>
-        </router-view>
+        <div class="page-lock" :class="{ locked: pendingApplying }">
+          <p v-if="pendingApplying" class="lock-note" role="status">{{ t('pending.locked') }}</p>
+          <router-view v-slot="{ Component }">
+            <keep-alive>
+              <component :is="Component" />
+            </keep-alive>
+          </router-view>
+        </div>
       </div>
     </main>
   </div>
 </template>
 
 <style scoped>
+.page-lock.locked :deep(*) { pointer-events: none; }
+.page-lock .lock-note { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 60; padding: 6px 12px; border-radius: 8px; background: rgba(251,191,36,.15); color: #fbbf24; font-size: 12px; }
 .pending-chip {
   position: fixed;
   bottom: 18px;

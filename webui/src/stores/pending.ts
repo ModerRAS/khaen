@@ -12,7 +12,7 @@
  * - apply 是真正写设备那一步（页内已有的 prepare→commit 逻辑），失败要 throw；
  * - discard 清本地草稿（不写设备）。
  */
-import { computed, reactive } from 'vue'
+import { computed, reactive, ref } from 'vue'
 
 export interface PendingEntry {
   /** 稳定键（同页内唯一） */
@@ -65,9 +65,24 @@ export interface ApplyAllResult {
   reason: string | null
 }
 
+/**
+ * 应用顺序写死（lead 2026-12-10）：routing → attrs → profile → 其余 → mode。
+ * mode 单列最后，因为它可能触发引擎启停，失败语义与配置不同。
+ */
+const APPLY_ORDER = ['routing', 'attrs', 'profile', 'format', 'bass', 'volume'] as const
+
+function orderIndex(key: string): number {
+  const index = (APPLY_ORDER as readonly string[]).indexOf(key)
+  return index < 0 ? APPLY_ORDER.length + 1 : index
+}
+
+/** 应用进行中：页面据此锁住编辑（禁止改一个正在应用的层）。 */
+export const pendingApplying = ref(false)
+
 /** 串行应用全部层；遇到失败即停（已应用的组如实报，不显示全部成功）。 */
 export async function applyAllPending(onProgress?: (group: string, index: number, total: number) => void): Promise<ApplyAllResult> {
-  const order = [...layers.values()]
+  const order = [...layers.values()].sort((a, b) => orderIndex(a.key) - orderIndex(b.key))
+  pendingApplying.value = true
   const applied: string[] = []
   for (let index = 0; index < order.length; index += 1) {
     const layer = order[index]
@@ -77,9 +92,11 @@ export async function applyAllPending(onProgress?: (group: string, index: number
       applied.push(layer.group)
       layers.delete(layer.key)
     } catch (cause) {
+      pendingApplying.value = false
       return { appliedGroups: applied, failedGroup: layer.group, reason: cause instanceof Error ? cause.message : String(cause) }
     }
   }
+  pendingApplying.value = false
   return { appliedGroups: applied, failedGroup: null, reason: null }
 }
 

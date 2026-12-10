@@ -357,9 +357,22 @@ function publishPending(): void {
       if (ack === null) {
         throw new Error(t('formatPage.apply.commitFailed'))
       }
+      const expectedRate = patch.sample_rate ?? null
+      const expectedBlock = patch.chunksize ?? null
       selectedRate.value = undefined
       selectedBlock.value = undefined
       await refresh()
+      const format = data.value?.format
+      const gotRate = format?.plan_rate ?? null
+      const gotBlock = format?.block_frames ?? null
+      if ((expectedRate !== null && gotRate !== expectedRate) || (expectedBlock !== null && gotBlock !== expectedBlock)) {
+        throw new Error(t('formatPage.apply.readbackMismatch', {
+          rate: expectedRate === null ? t('common.dash') : expectedRate,
+          block: expectedBlock === null ? t('common.dash') : expectedBlock,
+          gotRate: gotRate === null ? t('common.dash') : gotRate,
+          gotBlock: gotBlock === null ? t('common.dash') : gotBlock
+        }))
+      }
     },
     discard: (): void => {
       selectedRate.value = undefined

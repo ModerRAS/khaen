@@ -12,6 +12,7 @@ const messages = {
     progress: 'applying {group} ({index}/{total})…',
     partial: 'applied {applied}/{total} groups; {group} failed: {reason}',
     done: 'applied {count} group(s)',
+    locked: 'Applying — hold edits; changing a layer midway desyncs it from the groups already applied.',
     discarded: 'discarded all changes'
   }
 }

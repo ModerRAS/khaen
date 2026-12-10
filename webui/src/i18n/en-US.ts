@@ -1353,6 +1353,7 @@ const messages: Messages = {
     },
     apply: {
       commitFailed: 'commit failed: the daemon returned no commit receipt; the page draft is kept.',
+      readbackMismatch: 'readback differs from expectation: expected {rate} Hz / {block} frames, daemon reports {gotRate} Hz / {gotBlock} frames.',
       titleV2: 'Apply',
       src: 'only 48k / 96k and 64 / 128',
       editable: 'editable',
