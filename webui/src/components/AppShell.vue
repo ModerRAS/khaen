@@ -43,7 +43,7 @@ import { refreshStatus, statusState } from '@/stores/status'
 import { isStatusStale } from '@/api/status'
 import { loadReleaseVersion, releaseVersionState } from '@/stores/version'
 
-import { applyAllPending, discardAllPending, pendingApplying, pendingCount, pendingGroups } from '@/stores/pending'
+import { applyAllPending, discardAllPending, lastApplyNotice, pendingApplying, pendingCount, pendingGroups, setLastApplyNotice } from '@/stores/pending'
 const { t } = useI18n({ useScope: 'global' })
 const route = useRoute()
 const router = useRouter()
@@ -252,6 +252,7 @@ async function applyAll(): Promise<void> {
       pendingProgress.value = t('pending.progress', { group, index, total })
     })
     if (result.failedGroup !== null) {
+      setLastApplyNotice(t('pending.partial', { applied: result.appliedGroups.length, total: result.appliedGroups.length + 1, group: result.failedGroup, reason: result.reason ?? '' }))
       pendingError.value = t('pending.partial', {
         applied: result.appliedGroups.length,
         total: result.appliedGroups.length + 1,
@@ -433,6 +434,10 @@ async function discardAll(): Promise<void> {
       </div>
       <div class="app-content">
         <!-- 页面状态跨页保留：草稿要能在「未应用的改动」里累积（同页回来不丢输入） -->
+        <p v-if="lastApplyNotice" class="apply-notice" role="status">
+          {{ lastApplyNotice }}
+          <button type="button" class="notice-close" @click="setLastApplyNotice(null)">×</button>
+        </p>
         <div class="page-lock" :class="{ locked: pendingApplying }">
           <p v-if="pendingApplying" class="lock-note" role="status">{{ t('pending.locked') }}</p>
           <router-view v-slot="{ Component }">
@@ -447,6 +452,8 @@ async function discardAll(): Promise<void> {
 </template>
 
 <style scoped>
+.apply-notice { margin: 0 0 10px; padding: 8px 12px; border-radius: 8px; border: 1px solid rgba(251,191,36,.35); background: rgba(251,191,36,.12); color: #fbbf24; font-size: 12px; display: flex; gap: 8px; align-items: center; }
+.notice-close { margin-left: auto; background: none; border: 0; color: inherit; cursor: pointer; font-size: 14px; line-height: 1; }
 .page-lock.locked :deep(*) { pointer-events: none; }
 .page-lock .lock-note { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 60; padding: 6px 12px; border-radius: 8px; background: rgba(251,191,36,.15); color: #fbbf24; font-size: 12px; }
 .pending-chip {

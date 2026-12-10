@@ -76,6 +76,16 @@ function orderIndex(key: string): number {
   return index < 0 ? APPLY_ORDER.length + 1 : index
 }
 
+/** 最近一次应用结果（半成功要留痕，不能只靠 toast；关掉弹窗后仍可在顶栏看到）。 */
+const LAST_RESULT_KEY = 'khaen.lastResult.v1'
+export const lastApplyNotice = ref<string | null>(window.localStorage.getItem(LAST_RESULT_KEY))
+
+export function setLastApplyNotice(text: string | null): void {
+  lastApplyNotice.value = text
+  if (text === null) window.localStorage.removeItem(LAST_RESULT_KEY)
+  else window.localStorage.setItem(LAST_RESULT_KEY, text)
+}
+
 /** 应用进行中：页面据此锁住编辑（禁止改一个正在应用的层）。 */
 export const pendingApplying = ref(false)
 

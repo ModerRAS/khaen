@@ -16,6 +16,7 @@ import PasswordChangeCard from '@/components/system/PasswordChangeCard.vue'
 import { systemInfoState, refreshSystemInfo } from '@/stores/system'
 import { statusState, refreshStatus } from '@/stores/status'
 import { ApiClient, ApiError } from '@/api/client'
+import { setLastApplyNotice } from '@/stores/pending'
 import { controlEngine, createSystemApi, fetchCoeffJson, formatVersionLabel, versionConsistency } from '@/api/system'
 import { abortControlDraft, commitControlDraft, controlState, prepareMode } from '@/stores/control'
 import type { RunMode } from '@/api/control'
@@ -113,11 +114,13 @@ async function switchMode(target: RunMode): Promise<void> {
     // 第二步：真正启停 khaen-rt-host；两段都成功才算成功，403 是半成功
     const engineAck = await controlEngine(client, action)
     if (!engineAck.ok) {
-      stepEngine.value = t('sysV2.modeStepEngineNot', { reason: engineAck.reason ?? t('sysV2.unknown') })
+      stepEngine.value = t('sysV2.engineFailed', { reason: engineAck.reason ?? t('sysV2.unknown') })
+      setLastApplyNotice(t('sysV2.engineFailed', { reason: engineAck.reason ?? t('sysV2.unknown') }))
       ElMessage.error(t('sysV2.engineFailed', { reason: engineAck.reason ?? t('sysV2.unknown') }))
       return
     }
     stepEngine.value = t('sysV2.modeStepEngineDone', { action })
+    setLastApplyNotice(null)
     await reload()
     ElMessage.success(t(action === 'start' ? 'sysV2.modeDoneStart' : 'sysV2.modeDoneStop', { mode: target }))
   } catch (cause) {
@@ -126,6 +129,7 @@ async function switchMode(target: RunMode): Promise<void> {
       const details = typeof cause.details === 'object' && cause.details !== null ? (cause.details as Record<string, unknown>) : {}
       const reason = typeof details.reason === 'string' ? details.reason : cause.message
       stepEngine.value = t('sysV2.engineUnsupported', { reason })
+      setLastApplyNotice(t('sysV2.engineUnsupported', { reason }))
       ElMessage.error(t('sysV2.engineUnsupported', { reason }))
     } else if (cause instanceof ApiError) {
       const details = typeof cause.details === 'object' && cause.details !== null ? (cause.details as Record<string, unknown>) : {}
