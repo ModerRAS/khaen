@@ -155,13 +155,29 @@ pub fn measure_command(bin: &Path, request: &EmitRequest) -> Vec<String> {
     ]
 }
 
+/// 从 `khaen-sound measure` 的 stdout 里切出 JSON 部分。
+///
+/// **为什么不能直接解析整段**：该二进制先往 stdout 打一行人读的文本
+/// （`measure tag=... 文件 ... s 最长连续 ... s`），再把 JSON 打在同一路 stdout 上。
+/// 直接 `parse(整段)` 会在 `@0` 失败——2026-12-10 首次真机运行就是这么失败的：
+/// 声音发了、采集文件也写了，但 7/7 组全被判失败。
+///
+/// JSON 是最后一段且以 `{` 开头，所以从第一个 `{` 切到结尾。
+fn json_tail(stdout: &str) -> &str {
+    match stdout.find('{') {
+        Some(index) => &stdout[index..],
+        None => stdout.trim(),
+    }
+}
+
 /// 解析 khaen-sound measure 的 stdout（JSON），把 measure_key 映射回流名。
 pub fn parse_measure_output(
     stdout: &str,
     streams: &[StreamSpec],
     wanted: &[String],
 ) -> Result<Vec<(String, PathBuf)>, EmitError> {
-    let json = Json::parse(stdout.trim()).map_err(|error| EmitError::Parse(error.to_string()))?;
+    let json =
+        Json::parse(json_tail(stdout)).map_err(|error| EmitError::Parse(error.to_string()))?;
     let mut captures = Vec::new();
     for name in wanted {
         let Some(spec) = streams.iter().find(|spec| &spec.name == name) else {
@@ -206,7 +222,7 @@ impl Emitter for SoundMeasureEmitter {
             });
         }
         let captures = parse_measure_output(&stdout, &self.streams, &request.streams)?;
-        let planned_s = Json::parse(stdout.trim())
+        let planned_s = Json::parse(json_tail(&stdout))
             .ok()
             .and_then(|json| json.get_f64("planned_s"))
             .unwrap_or(request.burst_s);
@@ -476,6 +492,30 @@ mod tests {
                 .unwrap_or_else(|| panic!("缺 {flag}"));
             assert_eq!(command[index + 1], value, "{flag}");
         }
+    }
+
+    #[test]
+    fn measure_output_tolerates_the_text_prelude_on_stdout() {
+        // 2026-12-10 真机事故：khaen-sound measure 先往 stdout 打一行人读的文本，
+        // 再打 JSON。解析器当时把整段当 JSON，导致 @0 失败、7/7 组判失败——
+        // 而声音已经发了、采集文件也写了。这条测试锁住"文本前缀不能致命"。
+        let stdout = concat!(
+            "measure tag=s1_ch0_spk0 文件 9.00 s 最长连续 5.00 s 总录 9.00 s\n",
+            "{\n",
+            "  \"tag\": \"s1_ch0_spk0\",\n",
+            "  \"ok\": true,\n",
+            "  \"mic\": {\"path\": \"/tmp/u.raw\", \"peak\": 0.12, \"clipped\": false},\n",
+            "  \"out\": {\"path\": \"/tmp/m.raw\", \"peak\": 0.12, \"clipped\": false},\n",
+            "  \"planned_s\": 5.000\n",
+            "}",
+        );
+        let streams = default_streams();
+        let captures =
+            parse_measure_output(stdout, &streams, &["motu".to_string(), "umik".to_string()])
+                .expect("带文本前缀的输出也必须能解析");
+        assert_eq!(captures.len(), 2);
+        assert_eq!(captures[0].1, std::path::PathBuf::from("/tmp/m.raw"));
+        assert_eq!(captures[1].1, std::path::PathBuf::from("/tmp/u.raw"));
     }
 
     #[test]
