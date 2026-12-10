@@ -487,7 +487,12 @@ impl CompensationReport {
                 .enumerate()
             {
                 out.push_str("    ");
-                out.push_str(&channel.to_json());
+                out.push_str(&format!(
+                    "{{\"channel\": \"{}\", \"index\": {}, \"bands\": {}}}",
+                    escape(&channel.channel),
+                    channel.index,
+                    channel.to_json_bands()
+                ));
                 if index + 1 < self.apply_plan.modal_eq.bands_per_channel.len() {
                     out.push(',');
                 }
@@ -771,7 +776,14 @@ pub struct ChannelModalBands {
 }
 
 impl ChannelModalBands {
-    fn to_json(&self) -> String {
+    /// 只输出 bands 数组（供 [`CalibrationArtifact::to_json`] 使用）。
+    ///
+    /// 字段照 @@designer::modal_peq::ModalBand@@ 的实际定义：
+    /// type / freq_hz / q / gain_db，外加已算好的 b[3] 与 a[3]。
+    /// 带上 b/a 是因为 daemon 要把它拼进 @@core::plan::PeqSection@@，
+    /// 而那里要的就是 (b0,b1,b2,a1,a2)——不带就得在 daemon 侧重算一遍系数，
+    /// 那等于把 designer 的契约复制一份到另一个 crate。
+    pub fn to_json_bands(&self) -> String {
         let bands = self
             .bands
             .iter()
@@ -792,12 +804,7 @@ impl ChannelModalBands {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        format!(
-            "{{\"channel\": \"{}\", \"index\": {}, \"bands\": [{}]}}",
-            escape(&self.channel),
-            self.index,
-            bands
-        )
+        format!("[{bands}]")
     }
 }
 
@@ -948,6 +955,240 @@ impl CalibrationApplyPlan {
             }
         }
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 校准产物（**权威 JSON schema**，daemon 的 model::compile 按它拼 per_lane peq）
+// ---------------------------------------------------------------------------
+
+/// 单通道模态 EQ 段数上限。
+///
+/// 两个约束取小：designer 的 `MAX_BIQUADS_PER_CHANNEL`（32），
+/// 与 plan ABI v3 的 u16 计数域（65535）。**限制来自 designer 那边**，
+/// 所以这里直接钉 32——超了 admission 会拒，不如在这里先说清楚。
+pub const MAX_MODAL_BANDS_PER_CHANNEL: usize = 32;
+
+/// 一次校准的完整产物。
+///
+/// # schema 是约定，不是建议
+///
+/// 字段名已与 daemon 定死（见 `to_json`）。**改字段名等于改契约**：
+/// 真要改，先改这份文档与 `to_json`，再改 daemon，顺序不能反。
+///
+/// # 为什么 `modal_eq.include` 保留
+///
+/// 当前恒为 `true`。它存在的意义是「这次校准到底带没带模态 EQ」这件事
+/// 在产物里可判定——将来「只校延迟、不校 EQ」时不用靠外部约定猜。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalibrationArtifact {
+    /// 会话标识（哪一次校准）。
+    pub session_id: String,
+    /// 延迟补偿建议。
+    pub delay: DelayProposal,
+    /// 模态 EQ 段。
+    pub modal_eq: ModalEqSection,
+    /// 配置指纹（分频 / 极性 / 路由的摘要）。
+    pub config_fingerprint: String,
+    /// 额外说明（延迟建议里的 notes 之外再补充的）。
+    pub notes: Vec<String>,
+}
+
+impl CalibrationArtifact {
+    /// 装订并做前置校验。
+    pub fn new(
+        session_id: impl Into<String>,
+        delay: DelayProposal,
+        modal_eq: ModalEqSection,
+        config_fingerprint: impl Into<String>,
+    ) -> Result<Self, DelayProposalError> {
+        let artifact = Self {
+            session_id: session_id.into(),
+            delay,
+            modal_eq,
+            config_fingerprint: config_fingerprint.into(),
+            notes: Vec::new(),
+        };
+        artifact.validate()?;
+        Ok(artifact)
+    }
+
+    /// 前置校验：schema 里每个"必须可信"的字段都要过。
+    pub fn validate(&self) -> Result<(), DelayProposalError> {
+        if self.session_id.trim().is_empty() || self.session_id.chars().count() > 128 {
+            return Err(DelayProposalError::new(
+                INPUT,
+                "session_id must be non-empty and <= 128 chars",
+            ));
+        }
+        if self.config_fingerprint.trim().is_empty() {
+            return Err(DelayProposalError::new(
+                INPUT,
+                "config_fingerprint must not be empty: an artifact without it cannot be tied to a configuration",
+            ));
+        }
+        if !self.config_fingerprint.starts_with(FINGERPRINT_PREFIX) {
+            return Err(DelayProposalError::new(
+                INPUT,
+                format!(
+                    "config_fingerprint {:?} does not start with {:?}",
+                    self.config_fingerprint, FINGERPRINT_PREFIX
+                ),
+            ));
+        }
+        if self.modal_eq.include {
+            for channel in &self.modal_eq.bands_per_channel {
+                if channel.bands.len() > MAX_MODAL_BANDS_PER_CHANNEL {
+                    return Err(DelayProposalError::new(
+                        INPUT,
+                        format!(
+                            "channel {} has {} modal bands, above the designer limit {}; admission would reject it",
+                            channel.channel,
+                            channel.bands.len(),
+                            MAX_MODAL_BANDS_PER_CHANNEL
+                        ),
+                    ));
+                }
+                for band in &channel.bands {
+                    if !band.freq_hz.is_finite() || band.freq_hz <= 0.0 {
+                        return Err(DelayProposalError::new(
+                            INPUT,
+                            format!(
+                                "channel {} band freq {} Hz must be finite and > 0",
+                                channel.channel, band.freq_hz
+                            ),
+                        ));
+                    }
+                    if !band.q.is_finite() || band.q <= 0.0 {
+                        return Err(DelayProposalError::new(
+                            INPUT,
+                            format!(
+                                "channel {} band Q {} must be finite and > 0",
+                                channel.channel, band.q
+                            ),
+                        ));
+                    }
+                    if !band.gain_db.is_finite() {
+                        return Err(DelayProposalError::new(
+                            INPUT,
+                            format!(
+                                "channel {} band gain {} dB is not finite",
+                                channel.channel, band.gain_db
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 要写进 model 的延迟（供调用方与产物一起原子提交）。
+    pub fn delay_writes(&self) -> Vec<ChannelDelayWrite> {
+        self.delay.apply_delays()
+    }
+
+    /// 输出**权威 JSON**（daemon 按此解析）。
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\n");
+        out.push_str(&format!("  \"schema\": \"{SCHEMA}\",\n"));
+        out.push_str(&format!(
+            "  \"session_id\": \"{}\",\n",
+            escape(&self.session_id)
+        ));
+        out.push_str(&format!(
+            "  \"sample_rate\": {},\n",
+            num(self.delay.sample_rate_hz)
+        ));
+        out.push_str(&format!(
+            "  \"config_fingerprint\": \"{}\",\n",
+            escape(&self.config_fingerprint)
+        ));
+
+        // delay
+        out.push_str("  \"delay\": {\n");
+        out.push_str(&format!(
+            "    \"reference_channel\": \"{}\",\n",
+            escape(&self.delay.reference_channel)
+        ));
+        out.push_str("    \"channels\": [");
+        if !self.delay.channels.is_empty() {
+            out.push('\n');
+            for (index, channel) in self.delay.channels.iter().enumerate() {
+                out.push_str(&format!(
+                    "      {{\"channel\": \"{}\", \"arrival_ms\": {}, \"current_delay_ms\": {}, \"proposed_delay_ms\": {}, \"delta_ms\": {}, \"exceeds_limit\": {}}}",
+                    escape(&channel.channel),
+                    num(channel.arrival_ms),
+                    num(channel.current_delay_ms),
+                    num(channel.proposed_delay_ms),
+                    num(channel.delta_ms),
+                    channel.exceeds_limit
+                ));
+                if index + 1 < self.delay.channels.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str("    ");
+        }
+        out.push_str("]\n  },\n");
+
+        // modal_eq
+        out.push_str("  \"modal_eq\": {\n");
+        out.push_str(&format!("    \"include\": {},\n", self.modal_eq.include));
+        out.push_str("    \"channels\": [");
+        if !self.modal_eq.bands_per_channel.is_empty() {
+            out.push('\n');
+            for (index, channel) in self.modal_eq.bands_per_channel.iter().enumerate() {
+                // to_json_bands() 自带方括号，这里不能再包一层
+                out.push_str(&format!(
+                    "      {{\"channel\": \"{}\", \"index\": {}, \"bands\": {}}}",
+                    escape(&channel.channel),
+                    channel.index,
+                    channel.to_json_bands()
+                ));
+                if index + 1 < self.modal_eq.bands_per_channel.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str("    ");
+        }
+        out.push_str("]\n  },\n");
+
+        // excluded
+        out.push_str("  \"excluded\": [");
+        if !self.delay.excluded.is_empty() {
+            out.push('\n');
+            for (index, channel) in self.delay.excluded.iter().enumerate() {
+                out.push_str(&format!(
+                    "    {{\"channel\": \"{}\", \"why\": \"{}\"}}",
+                    escape(&channel.channel),
+                    channel.why.as_str()
+                ));
+                if index + 1 < self.delay.excluded.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str("  ");
+        }
+        out.push_str("],\n");
+
+        // notes
+        let mut notes: Vec<String> = self.delay.notes.clone();
+        notes.extend(self.notes.iter().cloned());
+        out.push_str(&format!(
+            "  \"notes\": [{}]\n",
+            notes
+                .iter()
+                .map(|note| format!("\"{}\"", escape(note)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        out.push('}');
+        out
     }
 }
 
@@ -1455,5 +1696,127 @@ mod tests {
         assert!(json.contains("\"type\": \"peaking\""), "{json}");
         assert!(json.contains("63"), "{json}");
         assert!(json.contains("\"all_passed\": true"), "{json}");
+    }
+
+    // --- 新增：权威产物 JSON schema ---
+
+    fn sample_artifact() -> CalibrationArtifact {
+        use khaen_designer::modal_peq::{BandType, ChannelPeq};
+
+        let arrivals = vec![
+            ChannelArrival::new("motu:3", 0.010_000, 0.0),
+            ChannelArrival::new("motu:0", 0.014_330, 0.0),
+            ChannelArrival::missing_arrival("motu:5", 0.0),
+        ];
+        let delay = propose_delays(&arrivals, 48_000.0, DEFAULT_MAX_DELAY_MS).expect("proposal");
+
+        let mut channel = ChannelPeq::new("SUB1", 0).expect("channel");
+        channel.push_band(
+            ModalBand::from_params(BandType::Peaking, 63.0, 8.0, -4.5, 48_000.0).expect("band"),
+        );
+        let modal_eq = ModalEqSection::from_channel_peq(&[channel]);
+
+        CalibrationArtifact::new(
+            "cal-2026-12-10-a",
+            delay,
+            modal_eq,
+            config_fingerprint(&[cfg("SUB1", 60.0, 1)], &[]),
+        )
+        .expect("artifact")
+    }
+
+    #[test]
+    fn artifact_json_matches_the_agreed_top_level_schema() {
+        let json = sample_artifact().to_json();
+        for needle in [
+            "\"schema\": \"khaen-delay-proposal/v1\"",
+            "\"session_id\": \"cal-2026-12-10-a\"",
+            "\"sample_rate\": 48000",
+            "\"config_fingerprint\": \"fnv1a64:",
+            "\"delay\": {",
+            "\"reference_channel\": \"motu:3\"",
+            "\"modal_eq\": {",
+            "\"include\": true",
+            "\"excluded\": [",
+            "\"notes\": [",
+        ] {
+            assert!(json.contains(needle), "缺 {needle} 于\n{json}");
+        }
+        // delay.channels 的字段一个都不能少
+        for needle in [
+            "\"arrival_ms\"",
+            "\"current_delay_ms\"",
+            "\"proposed_delay_ms\"",
+            "\"delta_ms\"",
+            "\"exceeds_limit\"",
+        ] {
+            assert!(json.contains(needle), "缺 {needle} 于\n{json}");
+        }
+        // band 字段照 designer 的定义
+        for needle in [
+            "\"type\": \"peaking\"",
+            "\"freq_hz\"",
+            "\"q\"",
+            "\"gain_db\"",
+            "\"b\": [",
+            "\"a\": [",
+        ] {
+            assert!(json.contains(needle), "缺 {needle} 于\n{json}");
+        }
+        // 缺数据的通道必须出现在 excluded
+        assert!(json.contains("\"why\": \"no_arrival_data\""), "{json}");
+    }
+
+    #[test]
+    fn artifact_requires_a_session_id() {
+        let base = sample_artifact();
+        let mut artifact = base.clone();
+        artifact.session_id = String::new();
+        assert_eq!(
+            artifact.validate().expect_err("empty session").code(),
+            INPUT
+        );
+
+        let mut too_long = base;
+        too_long.session_id = "x".repeat(129);
+        assert_eq!(too_long.validate().expect_err("long session").code(), INPUT);
+    }
+
+    #[test]
+    fn artifact_rejects_more_bands_than_the_designer_allows() {
+        use khaen_designer::modal_peq::BandType;
+
+        let mut artifact = sample_artifact();
+        let band =
+            ModalBand::from_params(BandType::Peaking, 63.0, 8.0, -4.5, 48_000.0).expect("band");
+        artifact.modal_eq.bands_per_channel[0].bands = vec![band; MAX_MODAL_BANDS_PER_CHANNEL + 1];
+        let error = artifact.validate().expect_err("over the limit");
+        assert_eq!(error.code(), INPUT);
+        assert!(error.message().contains("designer limit"), "{error}");
+    }
+
+    #[test]
+    fn artifact_delay_writes_exclude_over_limit_channels() {
+        let artifact = sample_artifact();
+        let writes = artifact.delay_writes();
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert!(writes
+            .iter()
+            .all(|write| write.channel.starts_with("motu:")));
+    }
+
+    #[test]
+    fn artifact_band_array_is_not_double_nested() {
+        // 2026-12-10 打印真实样例才发现：曾输出 "bands": [[{...}]] 多套了一层方括号。
+        // 这种错不会被解析器报错（合法 JSON），只会让 daemon 拿到嵌套数组。
+        let json = sample_artifact().to_json();
+        assert!(
+            json.contains("\"bands\": [{\"type\""),
+            "bands 必须是对象数组，不能是数组的数组\n{json}"
+        );
+        assert!(
+            !json.contains("\"bands\": [["),
+            "bands 被多套了一层\n{json}"
+        );
     }
 }

@@ -96,6 +96,21 @@ pub const UMIK_CAPTURE_SCHEMA: &str = "khaen-umik-capture/v1";
 pub const UMIK_TIMEBASE_SCHEMA: &str = "khaen-umik-timebase/v1";
 
 /// P1 口径：UMIK 是独立 USB ADC 单通道采集（DSP-HOST-DECISION §2.2）。
+///
+/// **这是「消耗几个声道」，不是「arecord 开几个声道」。** 两者不是一回事，别混：
+///
+/// - UMIK-1 在 ALSA 层暴露 **2 声道**（`/proc/asound/card*/stream0` 里 `Channels: 2`）。
+///   2026-12-10 N150 实测：`arecord -c 1` 直接被拒（`Channels count non available`）。
+///   正确的采集命令是：
+///
+///   ```text
+///   arecord -D hw:CARD=U18dB -f S24_3LE -c 2 -r 48000 -t raw -d <秒> <out.raw>
+///   ```
+///
+///   然后**显式选 ch0**。
+/// - 设备侧读取宽度由 `stage_backend` 的 `devices.capture_channels` 决定；
+///   UMIK-1 必须是 **2**，且同时声明 `devices.capture_channel = Some(0)`（不猜）。
+/// - 本常量只用于 manifest 声明「最终交给下游的是 1 路」。
 pub const UMIK_REQUIRED_CHANNELS: u16 = 1;
 /// UMIK-1 硬件只支持 48 kHz（96k 需换麦克风，旧 calibrate 对 --mic umik 且 rate!=48000 直接报错）。
 pub const UMIK1_NATIVE_SAMPLE_RATE_HZ: u32 = 48_000;
@@ -694,7 +709,11 @@ pub struct UmikDeviceConfig {
     pub clock_domain: String,
     /// 采样率（UMIK-1 只支持 48 kHz）。
     pub sample_rate_hz: u32,
-    /// 采集通道数（P1 必须 1）。
+    /// 交给下游的**消耗**声道数（P1 必须 1）。
+    ///
+    /// 不是 arecord 的 `-c`。设备读取宽度看 `stage_backend` 的
+    /// `devices.capture_channels`——UMIK-1 在 ALSA 层是 2 声道，用 `-c 1` 会被拒
+    /// （`Channels count non available`，2026-12-10 N150 实测）。
     pub channels: u16,
     /// 采集样本格式（S24_3LE / S32_LE / F32_LE）。
     pub sample_format: SampleFormat,
