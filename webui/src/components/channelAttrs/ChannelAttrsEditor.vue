@@ -20,6 +20,7 @@ import {
 import { ApiError } from '@/api/client'
 import SpeakerTestCard from '@/components/channelAttrs/SpeakerTestCard.vue'
 import Sheet from '@/components/Sheet.vue'
+import ChangeList from '@/components/ChangeList.vue'
 
 const { t } = useI18n({ useScope: 'global' })
 const router = useRouter()
@@ -73,6 +74,31 @@ const pendingChanges = computed<PendingChange[]>(() => {
 })
 
 const changeCount = computed<number>(() => pendingChanges.value.length)
+
+/** 页内变更清单：按 通道 · 字段 展开，旧值取 daemon 回读。 */
+const changeItems = computed(() => {
+  const items: { key: string; label: string; from: string; to: string }[] = []
+  for (const row of rows.value) {
+    const mine = edits.value[row.id]
+    if (mine === undefined) continue
+    const fields = [
+      { key: 'delay_ms' as const, title: t('attrsPanel.colDelay') },
+      { key: 'level_db' as const, title: t('attrsPanel.colLevel') }
+    ]
+    for (const field of fields) {
+      const before = row.attr?.[field.key] ?? null
+      const after = mine[field.key]
+      if (after === null || after === before) continue
+      items.push({
+        key: row.id + ':' + field.key,
+        label: `${row.name ?? row.id} · ${field.title}`,
+        from: before === null ? t('attrsPanel.unknown') : String(before),
+        to: String(after)
+      })
+    }
+  }
+  return items
+})
 
 const applying = ref(false)
 const progress = ref<{ done: number; total: number } | null>(null)
@@ -254,6 +280,8 @@ onMounted(load)
         {{ applying ? t('common.loading') : t('attrsPanel.apply') }}
       </button>
     </div>
+
+    <ChangeList :items="changeItems" :open="changeItems.length > 0" />
 
     <p v-if="loading && snapshot === null" class="k-small k-dim">{{ t('attrsPanel.loading') }}</p>
     <p v-else-if="error !== null" class="k-small error">{{ t('attrsPanel.failed', { reason: error }) }}</p>

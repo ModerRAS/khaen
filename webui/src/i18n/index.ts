@@ -53,6 +53,8 @@ import zhSysV2 from './messages/sysV2.zh-CN'
 import enSysV2 from './messages/sysV2.en-US'
 import zhLogsV2 from './messages/logsV2.zh-CN'
 import enLogsV2 from './messages/logsV2.en-US'
+import zhChangeList from './messages/changeList.zh-CN'
+import enChangeList from './messages/changeList.en-US'
 
 export const LOCALES = ['zh-CN', 'en-US'] as const
 export type Locale = (typeof LOCALES)[number]
@@ -103,8 +105,8 @@ export const i18n = createI18n({
   locale: detectLocale(),
   fallbackLocale: FALLBACK_LOCALE,
   messages: {
-    'zh-CN': { ...zhCN, ...zhDraftReview, ...zhMeta, ...zhMotu, ...zhMode, ...zhLayout, ...zhRoutingEdit, ...zhCalibrationEdit, ...zhChannelsEdit, ...zhAes67, ...zhRoutingMatrix, ...zhAttrsPage, ...zhBassPage, ...zhRoutingV2, ...zhOverviewV2, ...zhVolumeV2, ...zhPlanV2, ...zhCalibV2, ...zhSysV2, ...zhLogsV2, ...zhSpeakerRole, ...zhSpeakerLayout, ...zhSpeakerTest },
-    'en-US': { ...enUS, ...enDraftReview, ...enMeta, ...enMotu, ...enMode, ...enLayout, ...enRoutingEdit, ...enCalibrationEdit, ...enChannelsEdit, ...enAes67, ...enRoutingMatrix, ...enAttrsPage, ...enBassPage, ...enRoutingV2, ...enOverviewV2, ...enVolumeV2, ...enPlanV2, ...enCalibV2, ...enSysV2, ...enLogsV2, ...enSpeakerRole, ...enSpeakerLayout, ...enSpeakerTest }
+    'zh-CN': { ...zhCN, ...zhDraftReview, ...zhMeta, ...zhMotu, ...zhMode, ...zhLayout, ...zhRoutingEdit, ...zhCalibrationEdit, ...zhChannelsEdit, ...zhAes67, ...zhRoutingMatrix, ...zhAttrsPage, ...zhBassPage, ...zhRoutingV2, ...zhOverviewV2, ...zhVolumeV2, ...zhPlanV2, ...zhCalibV2, ...zhSysV2, ...zhLogsV2, ...zhChangeList, ...zhSpeakerRole, ...zhSpeakerLayout, ...zhSpeakerTest },
+    'en-US': { ...enUS, ...enDraftReview, ...enMeta, ...enMotu, ...enMode, ...enLayout, ...enRoutingEdit, ...enCalibrationEdit, ...enChannelsEdit, ...enAes67, ...enRoutingMatrix, ...enAttrsPage, ...enBassPage, ...enRoutingV2, ...enOverviewV2, ...enVolumeV2, ...enPlanV2, ...enCalibV2, ...enSysV2, ...enLogsV2, ...enChangeList, ...enSpeakerRole, ...enSpeakerLayout, ...enSpeakerTest }
   },
   missingWarn: true,
   fallbackWarn: true,

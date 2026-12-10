@@ -1735,6 +1735,7 @@ const messages = {
         colRole: '角色',
         colName: '名称',
         nameHint: '角色由音频映射决定',
+      changeLabel: 'DAC {dac} · 角色',
       roleAria: 'DAC {dac} 的角色',
       readback: 'daemon：{role}',
         colTest: '测试',

@@ -23,6 +23,7 @@ const messages = {
     presetFanout: 'Fan-out (all assigned outputs)',
     mixDownA: 'Mix Down A',
     expandAll: 'Expand all',
+    unconnected: 'not connected',
     collapseAll: 'Collapse all',
     revert: 'Revert to live',
     apply: 'Apply',

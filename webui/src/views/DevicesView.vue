@@ -14,6 +14,7 @@ import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import RefreshButton from '@/components/RefreshButton.vue'
+import ChangeList from '@/components/ChangeList.vue'
 import { useStatusPolling } from '@/composables/useStatusPolling'
 import { useMotuPolling } from '@/components/motu/useMotuPolling'
 import {
@@ -100,6 +101,26 @@ const presetChanges = computed<number>(() => {
     if (before === undefined || before.role !== output.role || before.enabled !== output.enabled) count += 1
   }
   return count
+})
+
+/** 页内变更清单：角色变更（旧值取 daemon 回读 profile）。 */
+const changeItems = computed(() => {
+  const base = baseProfile.value
+  const draft = presetProfile.value
+  if (base === null || draft === null) return []
+  const items: { key: string; label: string; from: string; to: string }[] = []
+  for (const output of draft.outputs) {
+    const before = base.outputs.find((item) => item.dac === output.dac)
+    if (before === undefined) continue
+    if (before.role === output.role && before.enabled === output.enabled) continue
+    items.push({
+      key: String(output.dac),
+      label: t('devicesPage.v2.mapping.changeLabel', { dac: output.dac }),
+      from: before.role === 'None' ? t('devicesPage.v2.mapping.unassigned') : roleLabel(before.role as SpeakerRole),
+      to: output.role === 'None' ? t('devicesPage.v2.mapping.unassigned') : roleLabel(output.role as SpeakerRole)
+    })
+  }
+  return items
 })
 
 const usedCount = computed(() => profileRows.value.filter((row) => row.enabled).length)
@@ -316,6 +337,8 @@ function onRefresh(): void {
           </tr>
         </tbody>
       </table>
+
+      <ChangeList :items="changeItems" :open="changeItems.length > 0" />
 
       <div v-if="presetChanges > 0" class="k-between summary">
         <span class="k-small">{{ t('devicesPage.v2.preset.changes', { count: presetChanges }) }}</span>

@@ -25,6 +25,7 @@ import {
 } from '@/api/routingMatrix'
 import { fetchChannelAttrs } from '@/api/channelAttrs'
 import Sheet from '@/components/Sheet.vue'
+import ChangeList from '@/components/ChangeList.vue'
 import { createAes67Api } from '@/api/aes67'
 import { useViewport } from '@/composables/useViewport'
 
@@ -228,6 +229,24 @@ interface ColumnBand {
 }
 
 const orderedColumns = computed<Column[]>(() => bands.value.flatMap((band) => band.columns))
+
+/** 页内变更清单：旧值一律取 daemon 回读（serverCell），新值取本地草稿。 */
+const changeItems = computed(() => {
+  const items: { key: string; label: string; from: string; to: string }[] = []
+  for (const [key, cell] of pending.value) {
+    const before = serverCell(cell.in_channel, cell.out_channel)
+    const inputLabel = matrix.value?.inputs.find((input) => input.id === cell.in_channel)?.label ?? cell.in_channel
+    const column = orderedColumns.value.find((item) => item.id === cell.out_channel)
+    const outLabel = column === undefined ? cell.out_channel : `${column.index} ${column.label}`
+    items.push({
+      key,
+      label: `${inputLabel} → ${outLabel}`,
+      from: before.connected ? `${(before.gain ?? 0).toFixed(1)} dB` : t('routingV2.unconnected'),
+      to: cell.connected ? `${cell.gain_db.toFixed(1)} dB` : t('routingV2.unconnected')
+    })
+  }
+  return items
+})
 
 const bands = computed<ColumnBand[]>(() => {
   const order: ColumnGroup[] = ['main', 'sub', 'unused']
@@ -552,6 +571,8 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div>
+
+      <ChangeList :items="changeItems" />
 
       <div class="k-between k-small footer">
         <span class="k-muted">{{ t('routingV2.draft', { count: pending.size }) }}</span>

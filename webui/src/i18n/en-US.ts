@@ -1739,6 +1739,7 @@ const messages: Messages = {
         colRole: 'role',
         colName: 'name',
         nameHint: 'role comes from the audio mapping',
+      changeLabel: 'DAC {dac} · role',
       roleAria: 'role of DAC {dac}',
       readback: 'daemon: {role}',
         colTest: 'test',

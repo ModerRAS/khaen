@@ -23,6 +23,7 @@ const messages = {
     presetFanout: '全通（送所有已分配输出）',
     mixDownA: 'Mix Down A',
     expandAll: '展开全部',
+    unconnected: '未连接',
     collapseAll: '折叠全部',
     revert: '还原实际',
     apply: '应用',
