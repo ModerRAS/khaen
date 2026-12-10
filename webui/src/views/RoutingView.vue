@@ -24,9 +24,10 @@ import {
   type RoutingPresetName
 } from '@/api/routingMatrix'
 import { fetchChannelAttrs } from '@/api/channelAttrs'
+import { createAes67Api } from '@/api/aes67'
 import { useViewport } from '@/composables/useViewport'
 
-const { t } = useI18n({ useScope: 'global' })
+const { t, te } = useI18n({ useScope: 'global' })
 const client = new ApiClient()
 const { isMobile } = useViewport()
 
@@ -91,6 +92,52 @@ interface StreamGroup {
   label: string
   source: string
   inputs: Array<{ id: string; label: string; index: number | null }>
+}
+
+/**
+ * 流名称/PT 来自 AES67 输入设置（GET /api/aes67/input）。
+ * 本页自己拉，不依赖「别的页面预热过的全局状态」；拉不到就只显示 组播:端口，不猜名字。
+ */
+interface StreamInfo {
+  name: string | null
+  pt: number | null
+  channels: number | null
+}
+const streamInfo = ref<Map<string, StreamInfo>>(new Map())
+const aes67Api = createAes67Api(client)
+
+async function loadStreamInfo(): Promise<void> {
+  try {
+    const input = await aes67Api.getInput()
+    const next = new Map<string, StreamInfo>()
+    for (const stream of input.config?.streams ?? []) {
+      const name = typeof stream.name === 'string' && stream.name.length > 0 ? stream.name : null
+      next.set(`${stream.group}:${stream.port}`, { name, pt: stream.payload_type ?? null, channels: stream.channels ?? null })
+    }
+    streamInfo.value = next
+  } catch {
+    streamInfo.value = new Map()
+  }
+}
+
+/** 折叠行标题：有名字用名字，没有就老老实实显示 组播:端口。 */
+function streamTitle(group: StreamGroup): string {
+  const info = streamInfo.value.get(group.id)
+  return info?.name ?? group.label
+}
+
+/** 折叠行副标题：声道数 · 组播:端口 · PT（缺什么就不写什么）。 */
+function streamMetaText(group: StreamGroup): string {
+  const info = streamInfo.value.get(group.id)
+  const channels = info?.channels ?? group.inputs.length
+  const parts = [`${channels} ch`]
+  if (info?.name != null) {
+    parts.push(group.id)
+  }
+  if (info?.pt != null) {
+    parts.push(`PT ${info.pt}`)
+  }
+  return parts.join(' · ')
 }
 
 const streams = computed<StreamGroup[]>(() => {
@@ -197,6 +244,16 @@ const bands = computed<ColumnBand[]>(() => {
 })
 
 /* ------------------------------------------------------------- 交互 */
+
+/** 列头第二行：角色代号 + 本地化名字（名字缺失就只显示代号，不编）。 */
+function roleText(column: Column): string {
+  const role = column.role
+  if (role === null) {
+    return '—'
+  }
+  const key = `routingV2.roleNames.${role}`
+  return te(key) ? `${role} ${t(key)}` : role
+}
 
 function gainText(gain: number | null, connected: boolean): string {
   if (!connected || gain === null) {
@@ -385,6 +442,7 @@ const readonly = computed(() => matrix.value === null || matrix.value.version ==
 
 onMounted(() => {
   void load()
+  void loadStreamInfo()
   window.addEventListener('click', closeMenu)
 })
 
@@ -457,7 +515,7 @@ onBeforeUnmount(() => {
               <th class="corner" />
               <th v-for="column in orderedColumns" :key="column.id" class="oh">
                 <span class="dn">{{ column.index }}</span>
-                <span class="lb">{{ column.label }}</span>
+                <span class="lb">{{ roleText(column) }}</span>
               </th>
             </tr>
           </thead>
@@ -465,8 +523,8 @@ onBeforeUnmount(() => {
             <template v-for="group in streams" :key="group.id">
               <tr class="grow" :class="{ open: openStreams.has(group.id) }" @click="toggleStream(group.id)">
                 <td class="rh gname" :colspan="orderedColumns.length + 1">
-                  <span class="car">▸</span><b>{{ group.label }}</b>
-                  <span class="meta">{{ t('routingV2.streamMeta', { count: group.inputs.length }) }}</span>
+                  <span class="car">▸</span><b>{{ streamTitle(group) }}</b>
+                  <span class="meta">{{ streamMetaText(group) }}</span>
                   <span class="sum">{{ t('routingV2.streamSum', { count: streamConnected(group) }) }}</span>
                 </td>
               </tr>

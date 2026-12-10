@@ -2,6 +2,16 @@
 
 const messages = {
   routingV2: {
+    roleNames: {
+      L: '左前置',
+      R: '右前置',
+      C: '中置',
+      LFE: '低频',
+      SL: '左环绕',
+      SR: '右环绕',
+      'SW-A': '低音炮A',
+      'SW-B': '低音炮B'
+    },
     title: '路由矩阵',
     sub: '行按流折叠 · 点流名展开通道 · 列按用途分组',
     editable: '可编辑',

@@ -2,6 +2,16 @@
 
 const messages = {
   routingV2: {
+    roleNames: {
+      L: 'front left',
+      R: 'front right',
+      C: 'center',
+      LFE: 'low frequency',
+      SL: 'surround left',
+      SR: 'surround right',
+      'SW-A': 'sub A',
+      'SW-B': 'sub B'
+    },
     title: 'Routing matrix',
     sub: 'Rows fold by stream · click a stream name to expand · columns grouped by use',
     editable: 'Editable',
