@@ -719,3 +719,27 @@ html[data-theme] .el-button.is-text {
 .k-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
 .struct__table { margin-top: 12px; }
 .struct__foot { margin-top: 10px; }
+
+/* --- AES67 页：三段式（流列表 / 参数+SDP / SAP 发现） --------------------- */
+.aes67-v2 { display: flex; flex-direction: column; gap: 16px; }
+.aes67-v2 .count { margin-left: 8px; }
+.aes67-v2 .tools { gap: 8px; }
+.aes67-v2 .streams tr { cursor: pointer; }
+.aes67-v2 .streams tr.on td { background: var(--khaen-panel-hover); color: var(--khaen-text); }
+.aes67-v2 .foot { margin-top: 12px; }
+.aes67-v2 .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+.aes67-v2 .fields label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--khaen-text-dim); }
+.aes67-v2 .actions { margin-top: 16px; gap: 10px; }
+.aes67-v2 .derive { margin-top: 8px; }
+.aes67-v2 .sdp {
+  margin: 10px 0 0;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--khaen-border);
+  background: var(--khaen-bg);
+  color: var(--khaen-text-secondary);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
+}

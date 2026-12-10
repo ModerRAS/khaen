@@ -9,17 +9,13 @@
  *   （当前运行期多流热重配未实现，流表变化必须重启数据面）。
  * - 所有写操作串行；失败保留草稿并显示后端原因，不显示“已生效”。
  */
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Delete, Upload } from '@element-plus/icons-vue'
-import PageHeader from '@/components/PageHeader.vue'
 import RefreshButton from '@/components/RefreshButton.vue'
-import PanelCard from '@/components/PanelCard.vue'
 import {
   AES67_INPUT_SCHEMA,
   createAes67Api,
-  sapProfileText,
   validateSettings,
   type Aes67Issue,
   type Aes67InputSettings,
@@ -153,6 +149,126 @@ function nextSlot(): number {
   return slot
 }
 
+/** 当前选中的流（原型是「点表格行 → 下方参数跟着变」）。 */
+const selectedIndex = ref(0)
+
+const selectedStream = computed<Aes67StreamSettings | null>(
+  () => draft.streams[selectedIndex.value] ?? null
+)
+
+watch(
+  () => draft.streams.length,
+  (length) => {
+    if (selectedIndex.value >= length) {
+      selectedIndex.value = length === 0 ? 0 : length - 1
+    }
+  }
+)
+
+/**
+ * 每条流的状态：**只看 SAP 有没有同一目的地址的在线通告**。
+ * 有 = 在线（发送端正在播并通告）；没有 = 等待数据。
+ * 不拿「配置文件里有这条」冒充在线。
+ */
+function streamOnline(stream: Aes67StreamSettings): boolean {
+  const sessions = sap.value?.sessions ?? []
+  return sessions.some((session) => {
+    const profile = session.profile
+    if (profile === null) return false
+    const destination = typeof profile.destination === 'string' ? profile.destination : null
+    const port = typeof profile.port === 'number' ? profile.port : null
+    return destination === stream.group && port === stream.port
+  })
+}
+
+/** 参数 → SDP 单向派生：改参数这里立刻重算，SDP 不能反向编辑。 */
+const sdpText = computed<string>(() => {
+  const stream = selectedStream.value
+  if (stream === null) return ''
+  const rate = snapshot.value?.config === null || snapshot.value?.config === undefined ? 48000 : 48000
+  const channels = Math.max(1, Math.min(8, stream.channels))
+  return [
+    'v=0',
+    'o=- 0 0 IN IP4 ' + stream.group,
+    's=' + (stream.name === null || stream.name === undefined || stream.name.length === 0 ? 'khaen stream' : stream.name),
+    'c=IN IP4 ' + stream.group + '/32',
+    't=0 0',
+    'm=audio ' + String(stream.port) + ' RTP/AVP ' + String(stream.payload_type),
+    'a=rtpmap:' + String(stream.payload_type) + ' L24/' + String(rate) + '/' + String(channels),
+    'a=ptime:1',
+    'a=ts-refclk:ptp=IEEE1588-2008:00-00-00-00-00-00:0',
+    'a=mediaclk:direct=0'
+  ].join('\n')
+})
+
+const copied = ref(false)
+async function copySdp(): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(sdpText.value)
+    copied.value = true
+    window.setTimeout(() => { copied.value = false }, 1200)
+  } catch {
+    copied.value = false
+  }
+}
+
+const selectedName = computed<string>(() => {
+  const stream = selectedStream.value
+  if (stream === null) return t('aes67Page.paramsTitleEmpty')
+  return stream.name === null || stream.name === undefined || stream.name.length === 0 ? t('aes67Page.unnamed') : stream.name
+})
+
+function removeSelected(): void {
+  removeStream(selectedIndex.value)
+}
+
+function sessionField(session: Aes67SapSession, key: string): string | number | null {
+  const profile = session.profile
+  if (profile === null || profile === undefined) return null
+  const value = profile[key]
+  return typeof value === 'string' || typeof value === 'number' ? value : null
+}
+
+function sessionSource(session: Aes67SapSession): string {
+  const destination = sessionField(session, 'destination')
+  const port = sessionField(session, 'port')
+  if (destination === null) return t('aes67Page.unknown')
+  return port === null ? String(destination) : String(destination) + ':' + String(port)
+}
+
+function sessionChannels(session: Aes67SapSession): string {
+  const channels = sessionField(session, 'channels')
+  return channels === null ? t('aes67Page.unknown') : String(channels)
+}
+
+/** SAP 会话是否已经在草稿里（按 目的地址:端口 判重）。 */
+function streamFromSession(session: Aes67SapSession): boolean {
+  const destination = sessionField(session, 'destination')
+  const port = sessionField(session, 'port')
+  if (destination === null || port === null) return false
+  return draft.streams.some((stream) => stream.group === String(destination) && stream.port === Number(port))
+}
+
+const sapCounters = computed<string>(() => {
+  const counters = sap.value?.counters ?? null
+  if (counters === null) return t('aes67Page.sapCountersUnknown')
+  return t('aes67Page.sapCounters', {
+    accepted: counters.accepted,
+    announcements: counters.announcements,
+    expired: counters.expired
+  })
+})
+
+const validationErrors = computed(() => localErrors())
+
+const draftChanged = computed(() => {
+  const current = snapshot.value?.config
+  if (current === null || current === undefined) {
+    return draft.streams.length > 0
+  }
+  return JSON.stringify(current) !== JSON.stringify({ schema: draft.schema, streams: draft.streams })
+})
+
 function addStream(): void {
   draft.streams.push({
     group: '239.69.0.1',
@@ -250,169 +366,195 @@ async function save(apply: boolean): Promise<void> {
 }
 
 const applyAllowed = computed(() => snapshot.value?.apply.allowed === true)
-const applyReason = computed(() => snapshot.value?.apply.reason ?? '')
-const validationErrors = computed(() => localErrors())
-const draftChanged = computed(() => {
-  const current = snapshot.value?.config
-  if (current === null || current === undefined) {
-    return draft.streams.length > 0
-  }
-  return JSON.stringify(current) !== JSON.stringify({ schema: draft.schema, streams: draft.streams })
-})
 
-function sessionProfileText(session: Aes67SapSession): string {
-  const text = sapProfileText(session.profile)
-  if (text.length > 0) {
-    return text
-  }
-  return session.profile_error ?? t('aes67Page.profileUnavailable')
-}
 </script>
 
 <template>
-  <div class="aes67-page">
-    <PageHeader title-key="aes67Page.title" subtitle-key="aes67Page.subtitle" hint-key="aes67Page.subtitleHint">
-      <template #actions>
-        <RefreshButton :busy="loading" :label="t('aes67Page.reload')" @click="loadInput" />
-      </template>
-    </PageHeader>
+  <div class="aes67-v2">
+    <header class="k-pagehead">
+      <h1>{{ t('aes67Page.title') }}</h1>
+      <div class="sub">{{ t('aes67Page.subtitle') }}</div>
+      <span class="k-spacer" />
+      <span class="k-own" :class="{ 'k-own--readonly': !applyAllowed }">{{ t('aes67Page.editable') }}</span>
+      <RefreshButton :busy="loading" :label="t('aes67Page.reload')" @click="loadInput" />
+    </header>
 
     <el-alert v-if="error" :title="error" type="error" show-icon :closable="false" />
+    <p v-if="validationErrors.length > 0" class="banner banner--warn" role="status">
+      {{ validationErrors.join('; ') }}
+    </p>
 
-    <PanelCard title-key="aes67Page.currentTitle" desc-key="aes67Page.currentDesc" truth="actual">
-      <template #actions>
-        <span class="aes67-path">{{ snapshot?.path ?? '-' }}</span>
-      </template>
-      <div class="aes67-current">
-        <div class="aes67-current__row">
-          <span class="aes67-current__label">{{ t('aes67Page.fileState') }}</span>
-          <span>{{ snapshot === null ? '-' : snapshot.exists ? t('aes67Page.fileExists') : t('aes67Page.fileMissing') }}</span>
-          <span v-if="snapshot?.sha256" class="aes67-current__hash">sha256 {{ snapshot.sha256.slice(0, 16) }}…</span>
-        </div>
-        <div v-if="snapshot?.reason" class="aes67-current__reason">{{ snapshot.reason }}</div>
-        <div class="aes67-current__row">
-          <span class="aes67-current__label">{{ t('aes67Page.applyCapability') }}</span>
-          <span>{{ applyAllowed ? t('aes67Page.applyAllowed') : t('aes67Page.applyDisabled') }}</span>
-          <span v-if="applyReason" class="aes67-current__reason">{{ applyReason }}</span>
+    <section class="k-card">
+      <div class="k-between">
+        <h3>
+          {{ t('aes67Page.listTitle') }}
+          <span class="k-small k-dim count">{{ t('aes67Page.streamCount', { count: draft.streams.length }) }}</span>
+        </h3>
+        <div class="k-row tools">
+          <button class="k-btn k-btn--sm" type="button" @click="addStream">+ {{ t('aes67Page.addStream') }}</button>
+          <button class="k-btn k-btn--sm" type="button" :disabled="sapLoading" @click="loadSap">
+            {{ t('aes67Page.scanSap') }}
+          </button>
         </div>
       </div>
-    </PanelCard>
 
-    <PanelCard title-key="aes67Page.streamsTitle" desc-key="aes67Page.streamsDesc" truth="actual">
-      <template #actions>
-        <el-button plain size="small" @click="addStream">
-          <el-icon><Plus /></el-icon>
-          <span>{{ t('aes67Page.addStream') }}</span>
-        </el-button>
-      </template>
-      <div class="aes67-streams">
-        <div v-for="(stream, index) in draft.streams" :key="index" class="aes67-stream">
-          <div class="aes67-stream__head">
-            <strong>{{ t('aes67Page.stream') }} {{ index + 1 }}</strong>
-            <el-button text type="danger" size="small" @click="removeStream(index)">
-              <el-icon><Delete /></el-icon>
-              <span>{{ t('aes67Page.remove') }}</span>
-            </el-button>
-          </div>
-          <div class="aes67-stream__grid">
+      <table class="k-table streams">
+        <thead>
+          <tr>
+            <th>{{ t('aes67Page.name') }}</th>
+            <th>{{ t('aes67Page.group') }}</th>
+            <th>{{ t('aes67Page.port') }}</th>
+            <th>{{ t('aes67Page.payloadType') }}</th>
+            <th>{{ t('aes67Page.channels') }}</th>
+            <th>{{ t('aes67Page.status') }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr
+            v-for="(stream, index) in draft.streams"
+            :key="index"
+            :class="{ on: selectedIndex === index }"
+            @click="selectedIndex = index"
+          >
+            <td>{{ stream.name === null || stream.name === undefined || stream.name.length === 0 ? t('aes67Page.unnamed') : stream.name }}</td>
+            <td class="k-mono">{{ stream.group }}</td>
+            <td class="k-mono">{{ stream.port }}</td>
+            <td class="k-mono">{{ stream.payload_type }}</td>
+            <td class="k-mono">{{ stream.channels }}</td>
+            <td>
+              <span class="k-chip" :class="{ on: streamOnline(stream) }">
+                {{ streamOnline(stream) ? t('aes67Page.statusOnline') : t('aes67Page.statusWaiting') }}
+              </span>
+            </td>
+          </tr>
+          <tr v-if="draft.streams.length === 0">
+            <td colspan="6" class="k-dim">{{ t('aes67Page.streamEmpty') }}</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="k-between foot k-small k-dim">
+        <span class="k-mono">{{ snapshot?.path ?? t('aes67Page.unknown') }}</span>
+        <span>{{ snapshot === null || !snapshot.exists ? t('aes67Page.fileMissing') : t('aes67Page.fileExists') }}</span>
+      </div>
+    </section>
+
+    <section class="k-grid c2">
+      <div class="k-card">
+        <h3>{{ t('aes67Page.paramsTitle', { name: selectedName }) }}</h3>
+
+        <div v-if="selectedStream === null" class="k-empty solo">
+          <span class="t">{{ t('aes67Page.selectStream') }}</span>
+        </div>
+
+        <template v-else>
+          <div class="fields">
+            <label>
+              <span>{{ t('aes67Page.name') }}</span>
+              <el-input v-model="selectedStream.name" :placeholder="t('aes67Page.namePlaceholder')" />
+            </label>
             <label>
               <span>{{ t('aes67Page.group') }}</span>
-              <el-input v-model="stream.group" placeholder="239.69.16.150" />
+              <el-input v-model="selectedStream.group" placeholder="239.69.16.150" />
             </label>
             <label>
               <span>{{ t('aes67Page.port') }}</span>
-              <el-input-number v-model="stream.port" :min="1" :max="65535" controls-position="right" />
+              <el-input-number v-model="selectedStream.port" :min="1" :max="65535" controls-position="right" />
             </label>
             <label>
               <span>{{ t('aes67Page.payloadType') }}</span>
-              <el-input-number v-model="stream.payload_type" :min="96" :max="127" controls-position="right" />
+              <el-input-number v-model="selectedStream.payload_type" :min="96" :max="127" controls-position="right" />
             </label>
             <label>
               <span>{{ t('aes67Page.channels') }}</span>
               <el-input-number
-                :model-value="stream.channels"
+                :model-value="selectedStream.channels"
                 :min="1"
                 :max="8"
                 controls-position="right"
-                @update:model-value="(value: number | undefined) => onChannelsChange(stream, value)"
+                @update:model-value="(value: number | undefined) => onChannelsChange(selectedStream as Aes67StreamSettings, value)"
               />
             </label>
             <label>
               <span>{{ t('aes67Page.map') }}</span>
               <el-input
-                :model-value="mapText(stream)"
-                :placeholder="'0,1,2,3'"
-                @update:model-value="(value: string) => setMap(stream, value)"
+                :model-value="mapText(selectedStream)"
+                placeholder="0,1,2,3"
+                @update:model-value="(value: string) => setMap(selectedStream as Aes67StreamSettings, value)"
               />
             </label>
-            <label>
-              <span>{{ t('aes67Page.name') }}</span>
-              <el-input v-model="stream.name" :placeholder="t('aes67Page.namePlaceholder')" />
-            </label>
+          </div>
+
+          <div class="k-row actions">
+            <button class="k-btn primary" type="button" :disabled="saving || !applyAllowed" @click="save(true)">
+              {{ saving ? t('common.loading') : t('aes67Page.applyHot') }}
+            </button>
+            <button class="k-btn ghost" type="button" :disabled="draft.streams.length <= 1" @click="removeSelected">
+              {{ t('aes67Page.removeThis') }}
+            </button>
+            <span v-if="draftChanged" class="k-small k-dim">{{ t('aes67Page.unsaved') }}</span>
+          </div>
+        </template>
+      </div>
+
+      <div class="k-card">
+        <div class="k-between">
+          <h3>{{ t('aes67Page.sdpTitle') }}</h3>
+          <div class="k-row tools">
+            <span class="k-badge">{{ t('aes67Page.sdpAuto') }}</span>
+            <button class="k-btn k-btn--sm" type="button" :disabled="sdpText.length === 0" @click="copySdp">
+              {{ copied ? t('aes67Page.sdpCopied') : t('aes67Page.sdpCopy') }}
+            </button>
           </div>
         </div>
+        <p class="k-small k-dim derive">{{ t('aes67Page.sdpDerive') }}</p>
+        <pre class="sdp k-mono">{{ sdpText === '' ? t('aes67Page.selectStream') : sdpText }}</pre>
       </div>
-      <el-alert
-        v-if="validationErrors.length > 0"
-        class="aes67-validation"
-        :title="validationErrors.join('; ')"
-        type="warning"
-        show-icon
-        :closable="false"
-      />
-      <div class="aes67-actions">
-        <el-button :loading="saving" :disabled="saving" @click="save(false)">
-          <el-icon><Upload /></el-icon>
-          <span>{{ t('aes67Page.saveDraft') }}</span>
-        </el-button>
-        <el-button type="primary" :loading="saving" :disabled="saving || !applyAllowed" @click="save(true)">
-          <span>{{ t('aes67Page.saveAndRestart') }}</span>
-        </el-button>
-        <span v-if="draftChanged" class="aes67-dirty">{{ t('aes67Page.unsaved') }}</span>
-      </div>
-      <el-alert
-        v-if="receipt"
-        class="aes67-receipt"
-        :title="receipt.applied ? t('aes67Page.applied') : receipt.saved ? t('aes67Page.savedNotApplied') : (receipt.reason ?? t('aes67Page.applyFailed'))"
-        :type="receipt.applied ? 'success' : 'info'"
-        show-icon
-        :closable="false"
-      />
-    </PanelCard>
+    </section>
 
-    <PanelCard title-key="aes67Page.sapTitle" desc-key="aes67Page.sapDesc" truth="actual">
-      <template #actions>
+    <section class="k-card">
+      <div class="k-between">
+        <h3>{{ t('aes67Page.sapTitle') }}</h3>
         <RefreshButton :busy="sapLoading" :label="t('aes67Page.refreshSap')" @click="loadSap" />
-      </template>
-      <el-alert
-        v-if="sap && !sap.available"
-        :title="sap.reason ?? t('aes67Page.sapUnavailable')"
-        type="info"
-        show-icon
-        :closable="false"
-      />
-      <el-table v-else-if="sap && sap.sessions.length > 0" :data="sap.sessions" size="small">
-        <el-table-column prop="name" :label="t('aes67Page.sapName')" min-width="150" />
-        <el-table-column :label="t('aes67Page.sapProfile')" min-width="260">
-          <template #default="scope">
-            <span>{{ sessionProfileText(scope.row as Aes67SapSession) }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column :label="t('aes67Page.sapKey')" min-width="160">
-          <template #default="scope">
-            <code>{{ (scope.row as Aes67SapSession).key }}</code>
-          </template>
-        </el-table-column>
-        <el-table-column width="120" align="right">
-          <template #default="scope">
-            <el-button size="small" @click="addFromSap(scope.row as Aes67SapSession)">
-              {{ t('aes67Page.sapAdd') }}
-            </el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-      <p v-else class="aes67-empty">{{ t('aes67Page.sapEmpty') }}</p>
-    </PanelCard>
+      </div>
+      <p class="k-small k-dim">{{ t('aes67Page.sapDesc') }}</p>
+
+      <table class="k-table sap">
+        <thead>
+          <tr>
+            <th>{{ t('aes67Page.sapName') }}</th>
+            <th>{{ t('aes67Page.sapSource') }}</th>
+            <th>{{ t('aes67Page.channels') }}</th>
+            <th>PT</th>
+            <th>{{ t('aes67Page.sapAction') }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="session in sap === null ? [] : sap.sessions" :key="session.key">
+            <td>{{ session.name }}</td>
+            <td class="k-mono">{{ sessionSource(session) }}</td>
+            <td class="k-mono">{{ sessionChannels(session) }}</td>
+            <td class="k-mono">{{ t('common.dash') }}</td>
+            <td>
+              <span v-if="streamFromSession(session)" class="k-chip on">{{ t('aes67Page.sapAdded') }}</span>
+              <button v-else class="k-btn k-btn--sm" type="button" @click="addFromSap(session)">{{ t('aes67Page.sapJoin') }}</button>
+            </td>
+          </tr>
+          <tr v-if="sap !== null && sap.sessions.length === 0">
+            <td colspan="5" class="k-dim">{{ t('aes67Page.sapEmpty') }}</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="k-between foot k-small k-dim">
+        <span>{{ sapCounters }}</span>
+        <span class="k-mono">GET /api/aes67/sap</span>
+      </div>
+    </section>
+
+    <p v-if="receipt" class="banner" :class="receipt.applied ? 'banner--ok' : 'banner--info'" role="status">
+      {{ receipt.applied ? t('aes67Page.applied') : receipt.saved ? t('aes67Page.savedNotApplied') : (receipt.reason ?? t('aes67Page.applyFailed')) }}
+    </p>
   </div>
 </template>
 
