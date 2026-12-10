@@ -772,12 +772,16 @@ pub fn config_fingerprint(channels: &[ChannelConfigEntry], routing: &[RoutingCel
 /// 一个通道的模态 EQ 段。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChannelModalBands {
-    /// 通道标识。
+    /// designer 侧通道名，**固定为 `CH<index>`**（[`designer_channel_name`]）。
     ///
-    /// **命名受 designer 契约约束**：段来自 `ChannelPeq`，其名字必须匹配
-    /// `^[A-Z][A-Z0-9]*$`（CONTRACT 5 规则 3），例如 `SUB1`、`L`。
-    /// daemon 侧若用 `motu:3` 这类 id，需要自己建立 id 到通道名的映射——
-    /// 本模块不做猜测性转换（把 `motu:3` 变成 `MOTU3` 会造出一个不存在的通道）。
+    /// 这是 lead 2026-12-10 定死的约定，不是转换：`motu:0` 对应 `CH0`、
+    /// `motu:3` 对应 `CH3`，**1:1 按下标**，不需要任何启发式。
+    /// 段本身来自 `ChannelPeq`（其名字须匹配 `^[A-Z][A-Z0-9]*$`，CONTRACT 5 规则 3），
+    /// 但**绑定按 index、不按名字**，所以这里统一由 [`designer_channel_name`] 生成；
+    /// 与 daemon 真实 id 的连接走产物里的 `channel_map`。
+    ///
+    /// 下游**必须**按 `channel_map` 反查，不得再从 `motu:N` 推导（把 `motu:3`
+    /// 变成 `MOTU3` 会造出一个不存在的通道）。
     pub channel: String,
     /// 通道序号（designer 契约里用）。
     pub index: u32,
@@ -838,12 +842,15 @@ impl Default for ModalEqSection {
 
 impl ModalEqSection {
     /// 由 designer 算好的 ChannelPeq 直接装进来——**不重算、不改系数**。
+    ///
+    /// 通道名统一改写为 `CH<index>`（[`designer_channel_name`]）：绑定按 index，
+    /// 不按 designer 自己起的名，所以这里不做「保留原名」的兼容。
     pub fn from_channel_peq(channels: &[ChannelPeq]) -> Self {
         Self {
             bands_per_channel: channels
                 .iter()
                 .map(|channel| ChannelModalBands {
-                    channel: channel.name.clone(),
+                    channel: designer_channel_name(channel.index),
                     index: channel.index,
                     bands: channel.bands.clone(),
                 })
@@ -979,6 +986,32 @@ impl CalibrationApplyPlan {
 /// 所以这里直接钉 32——超了 admission 会拒，不如在这里先说清楚。
 pub const MAX_MODAL_BANDS_PER_CHANNEL: usize = 32;
 
+/// designer 侧通道名 = `CH<index>`，index 就是 DAC 序号。
+///
+/// **这是约定，不是转换**：`motu:0` 对应 `CH0`、`motu:3` 对应 `CH3`，1:1 按下标，
+/// 不需要任何启发式。产物里必须带显式 `channel_map`，下游按它反查、**不得再推导**。
+pub fn designer_channel_name(index: u32) -> String {
+    format!("CH{index}")
+}
+
+/// 一条通道映射：designer 通道名 -> daemon 通道 id。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelMapEntry {
+    /// designer 侧的通道名（必须是 `CH<index>`）。
+    pub designer: String,
+    /// daemon 侧的通道 id（如 `motu:0`）。
+    pub daemon: String,
+}
+
+impl ChannelMapEntry {
+    /// 按 `CH<index>` 约定造一条。
+    pub fn new(index: u32, daemon: impl Into<String>) -> Self {
+        Self {
+            designer: designer_channel_name(index),
+            daemon: daemon.into(),
+        }
+    }
+}
 /// 校准产物的**诊断**块（可选，compile 侧可忽略）。
 ///
 /// 存在的理由：`all_passed` 里有一条是「没有缺口带」，但只给一个计数的话，
@@ -1030,6 +1063,11 @@ pub struct CalibrationArtifact {
     pub notes: Vec<String>,
     /// 可选诊断（分频对判定与缺口带逐条；compile 侧可忽略）。
     pub diagnostics: Option<CalibrationDiagnostics>,
+    /// 显式通道映射（designer `CH<index>` -> daemon `motu:N`）。
+    ///
+    /// **下游必须按它反查，不得再推导。** 有模态 EQ 段却没有对应映射时
+    /// `validate()` 会拒——没有映射就挂不回正确的通道。
+    pub channel_map: Vec<ChannelMapEntry>,
 }
 
 impl CalibrationArtifact {
@@ -1039,6 +1077,7 @@ impl CalibrationArtifact {
         delay: DelayProposal,
         modal_eq: ModalEqSection,
         config_fingerprint: impl Into<String>,
+        channel_map: Vec<ChannelMapEntry>,
     ) -> Result<Self, DelayProposalError> {
         let artifact = Self {
             session_id: session_id.into(),
@@ -1047,9 +1086,16 @@ impl CalibrationArtifact {
             config_fingerprint: config_fingerprint.into(),
             notes: Vec::new(),
             diagnostics: None,
+            channel_map,
         };
         artifact.validate()?;
         Ok(artifact)
+    }
+
+    /// 附上通道映射（designer `CH<index>` -> daemon `motu:N`）。
+    pub fn with_channel_map(mut self, channel_map: Vec<ChannelMapEntry>) -> Self {
+        self.channel_map = channel_map;
+        self
     }
 
     /// 附上诊断块（分频对判定与缺口带逐条）。
@@ -1081,7 +1127,59 @@ impl CalibrationArtifact {
                 ),
             ));
         }
+        // 通道映射：designer 的 CH<index> -> daemon 的 motu:N，1:1 按下标。
+        //
+        // 校验三件事：① 每段都是 CH<index>（约定）；② 每段在映射里都有条目
+        // （没有就挂不回通道）；③ 名字与 daemon id 都不许重复（重复即歧义）。
+        let mut seen_designer: Vec<&str> = Vec::new();
+        let mut seen_daemon: Vec<&str> = Vec::new();
+        for entry in &self.channel_map {
+            if entry.designer.trim().is_empty() || entry.daemon.trim().is_empty() {
+                return Err(DelayProposalError::new(
+                    INPUT,
+                    "channel_map entries must have non-empty designer and daemon names",
+                ));
+            }
+            if seen_designer.contains(&entry.designer.as_str()) {
+                return Err(DelayProposalError::new(
+                    INPUT,
+                    format!("channel_map maps {:?} more than once", entry.designer),
+                ));
+            }
+            if seen_daemon.contains(&entry.daemon.as_str()) {
+                return Err(DelayProposalError::new(
+                    INPUT,
+                    format!(
+                        "channel_map maps more than one designer channel to {:?}",
+                        entry.daemon
+                    ),
+                ));
+            }
+            seen_designer.push(&entry.designer);
+            seen_daemon.push(&entry.daemon);
+        }
         if self.modal_eq.include {
+            for channel in &self.modal_eq.bands_per_channel {
+                let expected = designer_channel_name(channel.index);
+                if channel.channel != expected {
+                    return Err(DelayProposalError::new(
+                        INPUT,
+                        format!(
+                            "modal EQ channel {:?} (index {}) must be named {:?}: binding is by index, not by name",
+                            channel.channel, channel.index, expected
+                        ),
+                    ));
+                }
+                if !seen_designer.contains(&channel.channel.as_str()) {
+                    return Err(DelayProposalError::new(
+                        INPUT,
+                        format!(
+                            "modal EQ channel {} has no channel_map entry; the daemon cannot reverse-lookup it",
+                            channel.channel
+                        ),
+                    ));
+                }
+            }
             for channel in &self.modal_eq.bands_per_channel {
                 if channel.bands.len() > MAX_MODAL_BANDS_PER_CHANNEL {
                     return Err(DelayProposalError::new(
@@ -1232,6 +1330,24 @@ impl CalibrationArtifact {
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+        // 显式通道映射：下游按它反查，不得再推导
+        out.push_str("  \"channel_map\": {");
+        if !self.channel_map.is_empty() {
+            out.push('\n');
+            for (index, entry) in self.channel_map.iter().enumerate() {
+                out.push_str(&format!(
+                    "    \"{}\": \"{}\"",
+                    escape(&entry.designer),
+                    escape(&entry.daemon)
+                ));
+                if index + 1 < self.channel_map.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str("  ");
+        }
+        out.push_str("},\n");
         // 可选诊断：缺口带**逐条**列出，不只给计数
         match &self.diagnostics {
             None => out.push_str("  \"diagnostics\": null\n"),
@@ -1681,7 +1797,7 @@ mod tests {
         assert!(section.include);
         assert_eq!(section.total_bands(), 1);
         let kept = &section.bands_per_channel[0];
-        assert_eq!(kept.channel, "SUB1");
+        assert_eq!(kept.channel, "CH3");
         assert_eq!(kept.index, 3);
         // 系数必须原样保留，不重算
         assert_eq!(kept.bands[0].b, band.b);
@@ -1807,7 +1923,8 @@ mod tests {
             "cal-2026-12-10-a",
             delay,
             modal_eq,
-            config_fingerprint(&[cfg("SUB1", 60.0, 1)], &[]),
+            config_fingerprint(&[cfg("CH0", 60.0, 1)], &[]),
+            vec![ChannelMapEntry::new(0, "motu:0")],
         )
         .expect("artifact")
     }
@@ -1826,6 +1943,7 @@ mod tests {
             "\"include\": true",
             "\"excluded\": [",
             "\"notes\": [",
+            "\"channel_map\": {",
         ] {
             assert!(json.contains(needle), "缺 {needle} 于\n{json}");
         }
@@ -1953,6 +2071,55 @@ mod tests {
         // 阈值必须带「未标定」
         assert!(json.contains("\"calibrated\": false"), "{json}");
         assert!(json.contains("\"gap\": 2"), "{json}");
+    }
+
+    #[test]
+    fn channel_map_is_explicit_and_reverse_lookup_ready() {
+        // lead 2026-12-10：designer 侧名字固定 CH<index>，1:1 按下标；
+        // 产物必须带显式映射，下游不得再从 motu:N 推导。
+        let artifact = sample_artifact();
+        assert_eq!(designer_channel_name(0), "CH0");
+        assert_eq!(designer_channel_name(3), "CH3");
+        assert_eq!(designer_channel_name(10), "CH10");
+        assert_eq!(artifact.modal_eq.bands_per_channel[0].channel, "CH0");
+
+        let json = artifact.to_json();
+        assert!(json.contains("\"channel_map\": {"), "{json}");
+        assert!(json.contains("\"CH0\": \"motu:0\""), "{json}");
+    }
+
+    #[test]
+    fn artifact_rejects_modal_bands_without_a_channel_map_entry() {
+        let mut artifact = sample_artifact();
+        artifact.channel_map.clear();
+        let error = artifact.validate().expect_err("no map");
+        assert_eq!(error.code(), INPUT);
+        assert!(error.message().contains("reverse-lookup"), "{error}");
+    }
+
+    #[test]
+    fn artifact_rejects_a_channel_name_that_breaks_the_convention() {
+        let mut artifact = sample_artifact();
+        artifact.modal_eq.bands_per_channel[0].channel = "SUB1".to_string();
+        let error = artifact.validate().expect_err("convention");
+        assert_eq!(error.code(), INPUT);
+        assert!(error.message().contains("CH0"), "{error}");
+    }
+
+    #[test]
+    fn artifact_rejects_an_ambiguous_channel_map() {
+        let mut duplicated = sample_artifact();
+        duplicated
+            .channel_map
+            .push(ChannelMapEntry::new(1, "motu:0"));
+        assert_eq!(duplicated.validate().expect_err("dup daemon").code(), INPUT);
+
+        let mut twice = sample_artifact();
+        twice.channel_map = vec![
+            ChannelMapEntry::new(0, "motu:0"),
+            ChannelMapEntry::new(0, "motu:1"),
+        ];
+        assert_eq!(twice.validate().expect_err("dup designer").code(), INPUT);
     }
 
     #[test]
