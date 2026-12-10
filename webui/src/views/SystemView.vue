@@ -16,7 +16,7 @@ import PasswordChangeCard from '@/components/system/PasswordChangeCard.vue'
 import { systemInfoState, refreshSystemInfo } from '@/stores/system'
 import { statusState, refreshStatus } from '@/stores/status'
 import { ApiClient, ApiError } from '@/api/client'
-import { createSystemApi, fetchCoeffJson, formatVersionLabel, versionConsistency } from '@/api/system'
+import { controlEngine, createSystemApi, fetchCoeffJson, formatVersionLabel, versionConsistency } from '@/api/system'
 import { abortControlDraft, commitControlDraft, controlState, prepareMode } from '@/stores/control'
 import type { RunMode } from '@/api/control'
 
@@ -86,6 +86,7 @@ async function switchMode(target: RunMode): Promise<void> {
   switching.value = true
   modeTarget.value = target
   try {
+    // 第一步：提交模式配置（两阶段，失败即 abort，不动进程）
     const draft = await prepareMode(target)
     if (draft === null) {
       ElMessage.error(t('sysV2.modeFailed', { reason: controlState.error?.detail ?? controlState.error?.code ?? 'prepare' }))
@@ -97,9 +98,29 @@ async function switchMode(target: RunMode): Promise<void> {
       ElMessage.error(t('sysV2.modeFailed', { reason: controlState.error?.detail ?? controlState.error?.code ?? 'commit' }))
       return
     }
-    await reload()
-    const now = engineState.value ?? t('sysV2.unknown')
-    ElMessage.success(t('sysV2.modeDone', { mode: target, state: now }))
+    // 第二步：真正启停 khaen-rt-host；失败原样显示 daemon 给的 reason，不写「已切换」
+    const action = target === 'aes67' ? 'start' : 'stop'
+    try {
+      const engineAck = await controlEngine(client, action)
+      await reload()
+      if (!engineAck.ok) {
+        ElMessage.error(t('sysV2.engineFailed', { reason: engineAck.reason ?? t('sysV2.unknown') }))
+        return
+      }
+      const now = engineState.value ?? t('sysV2.unknown')
+      ElMessage.success(t('sysV2.modeDone', { mode: target, state: now }))
+    } catch (cause) {
+      await reload()
+      if (cause instanceof ApiError && cause.status === 403) {
+        ElMessage.error(t('sysV2.engineUnsupported'))
+      } else if (cause instanceof ApiError) {
+        const details = typeof cause.details === 'object' && cause.details !== null ? (cause.details as Record<string, unknown>) : {}
+        const reason = typeof details.reason === 'string' ? details.reason : cause.message
+        ElMessage.error(t('sysV2.engineFailed', { reason }))
+      } else {
+        ElMessage.error(t('sysV2.engineFailed', { reason: String(cause) }))
+      }
+    }
   } catch (cause) {
     ElMessage.error(t('sysV2.modeFailed', { reason: cause instanceof ApiError ? cause.message : String(cause) }))
   } finally {
@@ -282,6 +303,7 @@ onMounted(() => {
         </div>
       </div>
       <p class="k-small k-dim">{{ t('sysV2.modeOffNote') }}</p>
+      <p class="k-small k-dim">{{ t('sysV2.engineAudibleNote') }}</p>
     </section>
 
     <section class="k-card">

@@ -802,6 +802,35 @@ export function createSystemApi(client: ApiClient): SystemApi {
 }
 
 /** 控制面 op「当前系数」（GET /api/coeff）：只读诊断数据，原样下载，不解析成结构化模型。 */
+/** POST /api/system/engine 的动作（作用对象固定 khaen-rt-host）。 */
+export type EngineAction = 'start' | 'stop'
+
+/** 引擎启停回执：changed=false 表示 systemctl 说本来就是这个状态。 */
+export interface EngineControlAck {
+  ok: boolean
+  action: EngineAction
+  unit: string
+  changed: boolean
+  reason: string | null
+}
+
+/**
+ * 启停 khaen-rt-host（daemon f27703e，受 KHAEN_ALLOW_ENGINE_CONTROL 开关约束）。
+ * 失败原样抛 ApiError：403 unsupported 表示策略未开，503 表示 systemctl 失败，
+ * 调用方必须把 error.details.reason 显示出来，不得改写为成功。
+ */
+export async function controlEngine(client: ApiClient, action: EngineAction): Promise<EngineControlAck> {
+  const body = await client.post<unknown>('/api/system/engine', { action })
+  const record = typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : {}
+  return {
+    ok: record.ok === true,
+    action,
+    unit: typeof record.unit === 'string' ? record.unit : 'khaen-rt-host',
+    changed: record.changed === true,
+    reason: typeof record.reason === 'string' ? record.reason : null
+  }
+}
+
 export async function fetchCoeffJson(client: ApiClient): Promise<unknown> {
   return client.get<unknown>('/api/coeff')
 }

@@ -272,9 +272,9 @@ const API = {
 let pendingMode = null
 let pendingProfile = null
 
-function json(response, body) {
+function json(response, body, status = 200) {
   const text = JSON.stringify(body)
-  response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(text) })
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(text) })
   response.end(text)
 }
 
@@ -356,6 +356,27 @@ const server = createServer(async (request, response) => {
       graph_id: 'graph-preview',
       applies_to: 'rt-host'
     })
+    return
+  }
+  if (url.pathname === '/api/system/engine' && request.method === 'POST') {
+    // POST /api/system/engine {action:'start'|'stop'} —— daemon f27703e 契约；403 表示策略未开
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    let body = {}
+    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { body = {} }
+    if (body.action !== 'start' && body.action !== 'stop') {
+      json(response, { ok: false, error: { code: 'bad_request', message: 'action must be start or stop', details: { field: 'action' } } }, 400)
+      return
+    }
+    // 预览默认策略未开，用来演示「只能切配置、进程不会变」的真实 403 文案
+    if (process.env.MOCK_ENGINE_ALLOW !== '1') {
+      json(response, { ok: false, error: { code: 'unsupported', message: 'engine control disabled', details: { reason: 'engine control disabled: set KHAEN_ALLOW_ENGINE_CONTROL=1 on the daemon host' } } }, 403)
+      return
+    }
+    if (API['/api/status'] && API['/api/status'].state) {
+      API['/api/status'].state.value = body.action === 'start' ? 'aes67' : 'off'
+    }
+    json(response, { ok: true, action: body.action, unit: 'khaen-rt-host', changed: true, reason: null })
     return
   }
   if (url.pathname === '/api/prepare' && request.method === 'POST') {
