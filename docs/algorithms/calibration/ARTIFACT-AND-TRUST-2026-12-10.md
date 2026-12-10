@@ -137,3 +137,21 @@ dry-run 复核（合成出口，不发声）：`发声 4 次，累计可听 20.0
 - `audible_total_s` 与实际发声时长对不上（本轮已发生过一次）；
 - 为让校准「生效」而放宽 `a0 == 1`、`index` 唯一性或 `u16` 边界；
 - 把「残余风险」写成「已解决」。
+
+## 7. 注意：本文件描述的是**产物契约**，不是「模态 EQ 已能生效」
+
+产物 schema、四道校验、daemon 侧的读取与合并都已就绪，但**链路里还缺两段**（2026-12-10 离线取证）：
+
+1. **没有「实测响应 → 模态 EQ 设计」的算法**：
+   全仓 grep `cut_eq|band_spread|design_cut` 零命中；`designer::modal_peq` 只有 `ModalBand::from_params`
+   （按**给定** freq/Q/gain 造段），没有「给一条 |H(f)|，返回该削哪些峰」的实现。
+   参考实现是 v1 Python：`docs/algorithms/modal/reference/cut_eq_design.py`。
+2. **没有 `apply-plan.json` 的写入者**：
+   grep 显示该文件名只出现在 daemon 常量与测试替身里；`propose_delays` / `CalibrationArtifact::to_json`
+   都没有生产调用方。`khaen-measure` 只产出 `H_measured.*` / `groups.json` / `failures.json`。
+
+另外，**「有没有变好」的尺子（`band_spread` 1 Hz p95−p5、`band_spread_oct` 1/3 oct）Rust 侧也没有**；
+没有它，任何新实现都无法与 v1 的历史数字（12.92 → 3.81 dB）比较。
+
+落地形式（v1 连续曲线 + 长 FIR vs 现有产物的离散 biquad 段）是**待裁决的决策**，不是实现细节：
+详见 `HANDOFF/20261203-khaen-cal-mimo-validation/MODAL-EQ-GAP-20261210.md`。
