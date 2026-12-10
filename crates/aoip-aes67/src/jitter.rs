@@ -21,6 +21,22 @@
 //!   不半块、不阻塞）；target 已越过 writer 水位（调度停顿）→ 跳帧并计数。
 //! - 过期帧（`frame < read_frame`）由 producer 丢弃并计数，不覆盖消费者已读区。
 //!
+//! ## 控制回路分工（硬约束：改之前先读）
+//! - `latency_frames` 是**播放偏移**，只由延迟控制器改；
+//! - ASRC 的 `target_fill` 是**环内水位**，只由它自己的 PI 环改；
+//! - **调 latency 时禁止改 `target_fill`**：两个回路抢同一个水位，最后必然是
+//!   「缓冲在动、ASRC 在追、谁也稳不住」。
+//! - 延迟控制器的目标函数是：**给定抖动/丢包下，把欠载概率压到 < ε 的最小延迟**。
+//!   它不是「最大吞吐 + 最小 RTT」——那是 BBR 的目标，两者不等价。
+//!
+//! ## 调整 latency 的瞬态（纯偏移，但有三种不同后果）
+//! - **调大**：`target` 回退到 `read_frame` 之前 → 该块 `NotDue`（不出数据），`not_due++`；
+//! - **调小 ≥ 1 block**：`target` 前进越过 `read_frame` → **跳帧**，`resync_blocks += 跳过的块数`；
+//! - **调小但数据未到**：`written < end` → **整块静音欠载**，`underruns++`。
+//!
+//! 所以只有「**每次调整 < 1 block**」才能同时避免跳帧与 NotDue；步长是安全性的关键，
+//! 不是"调慢一点更平滑"的审美问题。
+//!
 //! ## 流重启
 //! SSRC 变化或时间戳跳变 > 10 s 视为新流：writer 清空环 + 重置锚点/游标并递增
 //! `epoch`；reader 在下一个 `read_block` 检测 epoch 变化后按新原点继续（best-effort
@@ -1418,5 +1434,85 @@ mod probe_tests {
         assert_eq!(second.samples, 1);
         assert_eq!(second.min_ns, -9);
         assert_eq!(second.max_ns, -9);
+    }
+
+    fn header(seq: u16, timestamp: u32, ssrc: u32) -> Header {
+        Header {
+            version: 2,
+            padding: false,
+            extension: false,
+            csrc_count: 0,
+            marker: false,
+            payload_type: 96,
+            sequence: seq,
+            timestamp,
+            ssrc,
+        }
+    }
+
+    fn samples_for(frames: usize, channels: usize, start: u64) -> Vec<i32> {
+        let mut samples = vec![0i32; frames * channels];
+        for frame in 0..frames {
+            for channel in 0..channels {
+                samples[frame * channels + channel] =
+                    ((start + frame as u64) as i32) * 7 + channel as i32;
+            }
+        }
+        samples
+    }
+
+    /// 本步最重要的不变量：**读不读探针，输出逐样本一致**。
+    ///
+    /// 探针没有「开关」——它常驻写 3 个原子。可被破坏的不是「开/关」，而是
+    /// 「读取探针这件事本身会不会影响播放」。所以对照组只差一个动作：
+    /// A 每包取走窗口，B 从不取走，然后逐块逐样本比对。
+    #[test]
+    fn draining_probe_does_not_change_output() {
+        // 环容量 8192 帧：40 包 × 128 帧 = 5120 帧必须放得下（512 会在第 5 包溢出）。
+        let config = JitterConfig::new(2, 48_000, 128, 8_192, 4_000).expect("config");
+        let block_ns = crate::clock::frames_to_ns(128, 48_000);
+
+        let (writer_a, reader_a) = channel(config).expect("a");
+        let (writer_b, mut reader_b) = channel(config).expect("b");
+        let mut reader_a = reader_a;
+
+        let seed = 1_000_000_000u64;
+        for i in 0..40u64 {
+            let now = seed + i * block_ns + 1_000;
+            let header = header(i as u16, (i * 128) as u32, 0x1234_5678);
+            let samples = samples_for(128, 2, i * 128);
+            assert!(matches!(
+                writer_a.push_interleaved(now, &header, &samples),
+                PushResult::Accepted { .. }
+            ));
+            assert!(matches!(
+                writer_b.push_interleaved(now, &header, &samples),
+                PushResult::Accepted { .. }
+            ));
+            // A：每包读走（会清窗）；B：从不读。
+            if i > 0 {
+                assert!(reader_a.take_probe_window().is_some(), "window at i={i}");
+            }
+        }
+
+        let origin = reader_a.origin_ns().expect("anchored");
+        assert_eq!(reader_b.origin_ns(), Some(origin), "same anchor");
+        let latency = reader_a.latency_frames();
+        assert_eq!(reader_b.latency_frames(), latency);
+
+        let mut out_a = vec![0i32; 128 * 2];
+        let mut out_b = vec![0i32; 128 * 2];
+        for k in 0..20u64 {
+            let now = origin + crate::clock::frames_to_ns(latency + k * 128, 48_000) + 1_000;
+            let ra = reader_a.read_block(now, &mut out_a).expect("a");
+            let rb = reader_b.read_block(now, &mut out_b).expect("b");
+            assert_eq!(ra.status, rb.status, "status at k={k}");
+            assert_eq!(ra.frames, rb.frames, "frames at k={k}");
+            assert_eq!(out_a, out_b, "samples at k={k}");
+        }
+
+        // B 从没取过窗口，所以它的窗口样本数就是全部 40 包。
+        let window = reader_b.take_probe_window().expect("b has samples");
+        assert_eq!(window.samples, 40);
     }
 }
