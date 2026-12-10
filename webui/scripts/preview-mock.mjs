@@ -401,6 +401,47 @@ const server = createServer(async (request, response) => {
       return
     }
   }
+  if (url.pathname === '/api/calibration/wizard' && request.method === 'PUT') {
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    let body = {}
+    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { body = {} }
+    json(response, {
+      ok: true,
+      schema: 'khaen-calibration-wizard/v1',
+      config: {
+        mic_cal_sha256: body.mic_cal_sha256 ?? null,
+        mic_cal_filename: body.mic_cal_filename ?? null,
+        orientation: body.orientation ?? null,
+        target_mode: body.target_mode ?? null,
+        single_point: body.single_point ?? { centers_hz: [], tolerance_db: 3, min_bands: 5 }
+      },
+      defaults: {
+        mic_cal_sha256: null, mic_cal_filename: null, orientation: null, target_mode: null,
+        single_point: { centers_hz: [63, 125, 250, 500, 1000, 2000, 4000, 8000], tolerance_db: 3, min_bands: 5 }
+      },
+      saved: true,
+      updated_at: new Date().toISOString(),
+      set_fields: ['orientation', 'target_mode', 'single_point'],
+      reasons: {}
+    })
+    return
+  }
+  if (url.pathname === '/api/calibration/uploads' && request.method === 'POST') {
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    const bytes = Buffer.concat(chunks)
+    json(response, {
+      ok: true,
+      schema: 'khaen-calibration-upload/v1',
+      upload_id: 'upl-preview-1',
+      sha256: 'ab'.repeat(32),
+      bytes: bytes.length,
+      created: true
+    })
+    return
+  }
+
   if (url.pathname.startsWith('/api/')) {
     response.writeHead(404, { 'Content-Type': 'application/json' })
     response.end(JSON.stringify({ ok: false, error: { code: 'not_found', message: 'endpoint not provided by this preview' } }))

@@ -10,7 +10,7 @@
  * - rt-host job 是**一次单点测量**，没有「逐点添加/重测/删除」的 API，第 4 步如实标注，不画假点位；
  * - 预计时长 daemon 不上报 → 显示「未上报」。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import RefreshButton from '@/components/RefreshButton.vue'
@@ -23,7 +23,10 @@ import {
   createCalibrationRtHostJob,
   loadCalibrationJob,
   loadCalibrationJobs,
+  loadCalibrationWizard,
   loadCalibrationWizardState,
+  saveCalibrationWizard,
+  uploadCalibrationMicCal,
   startCalibrationJobPolling,
   stopCalibrationJobPolling
 } from '@/stores/calibration'
@@ -47,6 +50,104 @@ const audible = ref(false)
 const channelsText = ref('')
 const levelText = ref('')
 const starting = ref(false)
+const micBusy = ref(false)
+const micInput = ref<HTMLInputElement | null>(null)
+const saving = ref(false)
+
+/** 已保存的测量设置（daemon 回读；null = 还没读到）。 */
+const config = computed(() => state.wizard?.config ?? null)
+const orientation = ref<'0deg' | '90deg'>('0deg')
+const targetMode = ref<'flat' | 'tilt10'>('flat')
+const centersText = ref('63,125,250,500,1000,2000,4000,8000')
+const toleranceText = ref('3')
+const minBandsText = ref('5')
+
+function syncSettingsFromDaemon(): void {
+  const value = config.value
+  if (value === null) return
+  if (value.orientation !== null) orientation.value = value.orientation
+  if (value.target_mode !== null) targetMode.value = value.target_mode
+  if (value.single_point.centers_hz.length > 0) centersText.value = value.single_point.centers_hz.join(',')
+  toleranceText.value = String(value.single_point.tolerance_db)
+  minBandsText.value = String(value.single_point.min_bands)
+}
+
+function parseCenters(): number[] | null {
+  const parts = centersText.value.split(',').map((part) => part.trim()).filter((part) => part.length > 0)
+  const values = parts.map((part) => Number(part))
+  if (values.length === 0 || values.some((value) => !Number.isFinite(value) || value <= 0)) return null
+  return values
+}
+
+/** 保存测量设置：麦克风朝向 / 目标曲线 / 单点测量频段，都是向导 config 的真实字段。 */
+async function saveSettings(): Promise<void> {
+  if (saving.value) return
+  const centers = parseCenters()
+  if (centers === null) { ElMessage.error(t('calibV2.badCenters')); return }
+  const tolerance = Number(toleranceText.value)
+  const minBands = Number(minBandsText.value)
+  if (!Number.isFinite(tolerance) || tolerance <= 0 || !Number.isInteger(minBands) || minBands <= 0) {
+    ElMessage.error(t('calibV2.badNumbers'))
+    return
+  }
+  saving.value = true
+  try {
+    const base = config.value
+    const result = await saveCalibrationWizard({
+      mic_cal_sha256: base?.mic_cal_sha256 ?? null,
+      mic_cal_filename: base?.mic_cal_filename ?? null,
+      orientation: orientation.value,
+      target_mode: targetMode.value,
+      single_point: { centers_hz: centers, tolerance_db: tolerance, min_bands: minBands }
+    })
+    if (!result.ok) {
+      ElMessage.error(t('calibV2.saveFailed', { reason: result.error.detail ?? result.error.code }))
+      return
+    }
+    ElMessage.success(t('calibV2.savedFields', { fields: result.value.set_fields.join(', ') || t('calibV2.unknown') }))
+    await loadCalibrationWizard()
+    syncSettingsFromDaemon()
+  } finally {
+    saving.value = false
+  }
+}
+
+/** 上传麦克风校准文件；成功后把 sha/文件名写进向导 config（daemon 回读为准）。 */
+async function onMicCalFile(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0] ?? null
+  input.value = ''
+  if (file === null || micBusy.value) return
+  micBusy.value = true
+  try {
+    const bytes = await file.arrayBuffer()
+    const result = await uploadCalibrationMicCal({ bytes, filename: file.name, contentType: file.type || 'text/plain' })
+    if (!result.ok) {
+      ElMessage.error(t('calibV2.micFailed', { reason: result.error.detail ?? result.error.code }))
+      return
+    }
+    const save = await saveCalibrationWizard({
+      mic_cal_sha256: result.value.sha256,
+      mic_cal_filename: file.name,
+      orientation: orientation.value,
+      target_mode: targetMode.value,
+      single_point: {
+        centers_hz: parseCenters() ?? [],
+        tolerance_db: Number(toleranceText.value),
+        min_bands: Number(minBandsText.value)
+      }
+    })
+    if (!save.ok) {
+      ElMessage.error(t('calibV2.saveFailed', { reason: save.error.detail ?? save.error.code }))
+      return
+    }
+    ElMessage.success(t('calibV2.micOk', { sha: result.value.sha256.slice(0, 12) }))
+    await loadCalibrationWizard()
+    syncSettingsFromDaemon()
+  } finally {
+    micBusy.value = false
+  }
+}
 
 const list = computed<CalibrationJobSummary[]>(() => state.jobs?.jobs ?? [])
 const activeJob = computed<CalibrationJobSummary | null>(() => list.value.find((job) => isJobActive(job.status)) ?? null)
@@ -153,8 +254,11 @@ async function openJob(id: string): Promise<void> {
 onMounted(() => {
   void loadCalibrationJobs()
   void loadCalibrationWizardState()
+  void loadCalibrationWizard()
   void refreshStatus()
 })
+
+watch(config, () => syncSettingsFromDaemon(), { immediate: true })
 
 onBeforeUnmount(() => {
   stopCalibrationJobPolling()
@@ -267,6 +371,56 @@ function stepNames(): readonly string[] {
           <input v-model="levelText" type="number" min="-60" max="-1" step="1" :placeholder="t('calibV2.s3.levelAuto')" />
         </label>
       </div>
+      <details class="settings">
+        <summary>{{ t('calibV2.s3.settingsTitle') }}</summary>
+        <p class="k-small k-dim">{{ t('calibV2.s3.settingsHint') }}</p>
+        <div class="facts">
+          <div>
+            <div class="t">{{ t('calibV2.s3.micCal') }}</div>
+            <div class="v k-mono">{{ config?.mic_cal_filename ?? t('calibV2.unreported') }}</div>
+            <div class="k-small k-dim">{{ config?.mic_cal_sha256 === null || config?.mic_cal_sha256 === undefined ? '' : config.mic_cal_sha256.slice(0, 12) }}</div>
+          </div>
+          <div>
+            <div class="t">{{ t('calibV2.s3.orientation') }}</div>
+            <select v-model="orientation" class="small-select">
+              <option value="0deg">0°</option>
+              <option value="90deg">90°</option>
+            </select>
+          </div>
+          <div>
+            <div class="t">{{ t('calibV2.s3.targetMode') }}</div>
+            <select v-model="targetMode" class="small-select">
+              <option value="flat">{{ t('calibV2.s3.targetFlat') }}</option>
+              <option value="tilt10">{{ t('calibV2.s3.targetTilt') }}</option>
+            </select>
+          </div>
+        </div>
+        <div class="k-row inputs">
+          <label class="field wide">
+            <span>{{ t('calibV2.s3.centers') }}</span>
+            <input v-model="centersText" type="text" inputmode="numeric" />
+          </label>
+          <label class="field narrow">
+            <span>{{ t('calibV2.s3.tolerance') }}</span>
+            <input v-model="toleranceText" type="number" step="0.5" min="0.5" />
+          </label>
+          <label class="field narrow">
+            <span>{{ t('calibV2.s3.minBands') }}</span>
+            <input v-model="minBandsText" type="number" step="1" min="1" />
+          </label>
+        </div>
+        <div class="k-row actions">
+          <button class="k-btn ghost" type="button" :disabled="micBusy" @click="micInput?.click()">
+            {{ micBusy ? t('calibV2.s3.uploading') : t('calibV2.s3.micChoose') }}
+          </button>
+          <input ref="micInput" class="hidden-file" type="file" accept=".txt,.cal,.csv" @change="onMicCalFile" />
+          <span class="k-spacer" />
+          <button class="k-btn ghost" type="button" :disabled="saving" @click="saveSettings">
+            {{ saving ? t('calibV2.saving') : t('calibV2.s3.save') }}
+          </button>
+        </div>
+      </details>
+
       <div class="k-row actions">
         <button class="k-btn ghost" type="button" @click="go(2)">{{ t('calibV2.back') }}</button>
         <span class="k-spacer" />
@@ -346,6 +500,9 @@ function stepNames(): readonly string[] {
 </template>
 
 <style scoped>
+.hidden-file { display: none; }
+.field.wide input { width: 460px; max-width: 100%; }
+
 .calib-v2 { display: flex; flex-direction: column; gap: 14px; }
 .k-steps { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
 .k-step {

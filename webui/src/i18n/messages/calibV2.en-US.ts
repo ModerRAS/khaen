@@ -44,6 +44,19 @@ const messages = {
       busy: 'a job is already running ({id}): the daemon answers 409; wait or cancel it first.'
     },
     s3: {
+      settingsTitle: 'Measurement settings (mic / target / bands)',
+      settingsHint: 'These are real wizard-config fields: the daemon reads them back after saving; nothing is kept in the browser.',
+      micCal: 'Microphone calibration file',
+      orientation: 'UMIK orientation',
+      targetMode: 'Target curve',
+      targetFlat: 'flat',
+      targetTilt: 'gentle tilt (tilt10)',
+      centers: 'Measurement bands Hz (comma separated)',
+      tolerance: 'Tolerance dB',
+      minBands: 'Minimum bands',
+      micChoose: 'Upload mic calibration…',
+      uploading: 'uploading…',
+      save: 'Save measurement settings',
       title: 'Step 3 · Stages and parameters',
       hint: 'rt-host single-point measurement: validate → sweep_capture → quality_check → solve_g → compile → bundle',
       stages: 'Will run',
@@ -53,6 +66,13 @@ const messages = {
       levelAuto: 'empty = decided by rt-host',
       start: 'Start calibration'
     },
+    saving: 'saving…',
+    badCenters: 'bands must be positive numbers separated by commas',
+    badNumbers: 'tolerance must be positive and minimum bands a positive integer',
+    saveFailed: 'save failed: {reason}',
+    savedFields: 'saved: {fields}',
+    micOk: 'microphone calibration uploaded (sha256 {sha}…)',
+    micFailed: 'upload failed: {reason}',
     starting: 'starting…',
     s4: {
       loadingDetail: 'loading job detail ({id})…',

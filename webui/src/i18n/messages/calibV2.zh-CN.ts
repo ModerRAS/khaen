@@ -44,6 +44,19 @@ const messages = {
       busy: '已有任务在跑（{id}）：daemon 会回 409，先等它结束或取消。'
     },
     s3: {
+      settingsTitle: '测量设置（麦克风 / 目标曲线 / 频段）',
+      settingsHint: '这些是向导 config 的真实字段：保存后 daemon 回读，不保存在浏览器里。',
+      micCal: '麦克风校准文件',
+      orientation: 'UMIK 朝向',
+      targetMode: '目标曲线',
+      targetFlat: '平直 flat',
+      targetTilt: '轻微倾斜 tilt10',
+      centers: '测量频段 Hz（逗号分隔）',
+      tolerance: '容差 dB',
+      minBands: '最少频段数',
+      micChoose: '上传麦克风校准…',
+      uploading: '上传中…',
+      save: '保存测量设置',
       title: '第 3 步 · 阶段与参数',
       hint: 'rt-host 单点测量：validate → sweep_capture → quality_check → solve_g → compile → bundle',
       stages: '将运行',
@@ -53,6 +66,13 @@ const messages = {
       levelAuto: '留空 = rt-host 自己决定',
       start: '开始校准'
     },
+    saving: '保存中…',
+    badCenters: '频段必须是以逗号分隔的正数',
+    badNumbers: '容差必须是正数，最少频段数必须是正整数',
+    saveFailed: '保存失败：{reason}',
+    savedFields: '已保存：{fields}',
+    micOk: '麦克风校准已上传（sha256 {sha}…）',
+    micFailed: '上传失败：{reason}',
     starting: '正在开始…',
     s4: {
       loadingDetail: '正在读取任务详情（{id}）…',
