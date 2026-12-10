@@ -124,6 +124,20 @@ pub struct Aes67InputBus {
 }
 
 impl Aes67InputBus {
+    /// 每块调用一次：把每一路的自适应延迟轮询推进一步。
+    ///
+    /// **默认全部 disabled，零成本**：关闭时 `Aes67Input::poll_adaptive` 第一行返回。
+    /// 时间由各路自己按 `block_ns` 累计（块路径没有时钟）。
+    /// 返回本轮是否发生了任何调整（只用于计数，不参与控制）。
+    pub fn poll_adaptive(&mut self, block_ns: u64) -> bool {
+        let block_frames = self.block_frames as u64;
+        let mut adjusted = false;
+        for input in &mut self.inputs {
+            adjusted |= input.poll_adaptive(block_frames, block_ns);
+        }
+        adjusted
+    }
+
     /// 用默认 ASRC 策略（读 `KHAEN_ASRC`，与单路输入一致）构造总线。
     pub fn new(streams: Vec<Aes67InputConfig>) -> Result<Self, BusError> {
         let inputs = streams
