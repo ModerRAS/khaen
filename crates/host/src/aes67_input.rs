@@ -653,6 +653,28 @@ impl Aes67Input {
         self.config.block_frames * self.config.output_channels
     }
 
+    /// 运行期改抖动环目标水位（帧）。**仅自适应路径调用；关闭时无人调用。**
+    ///
+    /// 语义边界：把 setpoint 交给 ASRC 的 PI 环，由它用变比平滑吃过去——
+    /// 因此这条路径**不丢块、不跳帧**，与 `aoip::jitter` 的块边界调整完全不同。
+    /// 调用方负责限速（每次 ≤1 ptime、间隔 ≥1 s、不叠加）。
+    ///
+    /// 没有 ASRC 的配置（`asrc` 为 None）时什么都不做：那种配置下水位由 prefill 决定。
+    pub fn set_target_fill_frames(&mut self, frames: usize) {
+        let block = self.config.block_frames;
+        if let Some(state) = self.asrc.as_mut() {
+            let max = self.capacity.saturating_sub(4 * block).max(block);
+            let clamped = frames.clamp(block, max);
+            state.target_fill_frames = clamped;
+            state.asrc.set_target_fill_frames(clamped);
+        }
+    }
+
+    /// 当前目标水位（帧）；没有 ASRC 时返回 `None`。自适应关闭时即构造期固定值。
+    pub fn current_target_fill_frames(&self) -> Option<usize> {
+        self.asrc.as_ref().map(|state| state.target_fill_frames)
+    }
+
     /// 取走本窗口的到达偏差统计（**非 RT 线程**调用；热路径只写）。
     ///
     /// 偏差 = (本次到达 - 上次到达) - 按 RTP 时间戳差推算的理想时长：
@@ -1429,6 +1451,27 @@ mod asrc_unit_tests {
             Err(InputError::BadConfig("KHAEN_ASRC must be off|poly|sinc"))
         );
         assert!(parse_asrc_interp(Some("")).is_err());
+    }
+
+    #[test]
+    fn set_target_fill_frames_clamps_and_default_stays_construction_value() {
+        let mut input =
+            Aes67Input::new_with_asrc(config(), Some(Interpolation::Poly)).expect("input");
+        // 默认路径从不调用 setter ⇒ 与构造期一致。
+        let constructed = input.asrc_target_fill_frames().expect("asrc");
+        assert_eq!(input.current_target_fill_frames(), Some(constructed));
+
+        // 想设成 0/超大值都会被夹进 [block, capacity-4*block]。
+        input.set_target_fill_frames(0);
+        assert!(input.current_target_fill_frames().expect("asrc") >= 1);
+        input.set_target_fill_frames(usize::MAX);
+        let high = input.current_target_fill_frames().expect("asrc");
+        assert!(high > 0 && high < usize::MAX);
+
+        // 设一个正常值：内部 ASRC 控制器同步收到（具体值受 clamp 影响，只断言范围内）。
+        input.set_target_fill_frames(512);
+        let set = input.current_target_fill_frames().expect("asrc");
+        assert!(set > 0 && set <= high, "set={set} high={high}");
     }
 
     #[test]
