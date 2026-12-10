@@ -52,10 +52,10 @@ const pending = ref(new Map<string, PendingCell>())
 
 /** 预设按钮顺序与 API 的 preset 名一一对应（不另起名字，避免"按钮名 ≠ 实际写入"）。 */
 /** 预设按钮与 API preset 名一一对应（按钮名 = 实际写入的预设，不另起名字）。 */
-const PRESETS: Array<{ name: RoutingPresetName; key: string }> = [
-  { name: 'center_downmix', key: 'routingV2.presetCenter' },
-  { name: 'lfe_assign', key: 'routingV2.presetLfe' },
-  { name: 'fanout', key: 'routingV2.presetFanout' }
+const PRESETS: Array<{ name: RoutingPresetName; key: string; hint: string }> = [
+  { name: 'center_downmix', hint: 'routingV2.presetCenterHint', key: 'routingV2.presetCenter' },
+  { name: 'lfe_assign', hint: 'routingV2.presetLfeHint', key: 'routingV2.presetLfe' },
+  { name: 'fanout', hint: 'routingV2.presetFanoutHint', key: 'routingV2.presetFanout' }
 ]
 
 function cellKey(input: string, output: string): string {
@@ -550,6 +550,7 @@ onBeforeUnmount(() => {
         class="k-btn k-btn--sm ghost"
         type="button"
         :disabled="readonly"
+        :title="t(preset.hint)"
         @click="applyPreset(preset.name)"
       >
         {{ t(preset.key) }}
