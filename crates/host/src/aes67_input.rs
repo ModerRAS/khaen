@@ -83,6 +83,8 @@ use std::net::Ipv4Addr;
 pub use khaen_asrc::Interpolation;
 use khaen_asrc::{Asrc, AsrcConfig, AsrcError, AsrcStatus};
 
+use crate::input_probe::{LatencyProbe, ProbeWindow};
+
 use crate::engine::MAX_BLOCK_FRAMES;
 
 /// RTP 版本号（RFC 3550 v=2）。
@@ -509,6 +511,10 @@ pub struct Aes67Input {
     ts0: u32,
     /// 上一包时间戳（跳变检测用；换流后为 None）。
     last_ts: Option<u32>,
+    /// 到达偏差探针（RT 侧只写；窗口由非 RT 线程取走）。
+    probe: LatencyProbe,
+    /// 上一包的（到达时刻, RTP 时间戳），用于算相邻包的时间轴偏差。
+    probe_last: Option<(u64, u32)>,
     /// 最近接收序号（单调，用于丢包估算）。
     last_seq: Option<u16>,
     /// 序号缺口跟踪表（固定容量，乱序补齐时回退 lost）。
@@ -589,6 +595,8 @@ impl Aes67Input {
             ssrc: None,
             ts0: 0,
             last_ts: None,
+            probe: LatencyProbe::new(),
+            probe_last: None,
             last_seq: None,
             missing: [0u16; MISSING_TRACK_PACKETS],
             missing_len: 0,
@@ -645,6 +653,14 @@ impl Aes67Input {
         self.config.block_frames * self.config.output_channels
     }
 
+    /// 取走本窗口的到达偏差统计（**非 RT 线程**调用；热路径只写）。
+    ///
+    /// 偏差 = (本次到达 - 上次到达) - 按 RTP 时间戳差推算的理想时长：
+    /// 正 = 迟到、负 = 早到。换流后的第一包不采样。
+    pub fn take_probe_window(&self) -> Option<ProbeWindow> {
+        self.probe.take_window()
+    }
+
     /// 当前抖动环内连续可播放帧数（水位 − 播放游标）。
     pub fn jitter_fill(&self) -> usize {
         self.written_upto
@@ -672,6 +688,15 @@ impl Aes67Input {
     ///
     /// 实时约束：不分配、不加锁、不做 IO、不 panic；错误经 Err/计数上报。
     pub fn feed_packet(&mut self, pkt: &[u8]) -> Result<FeedOutcome, InputError> {
+        self.feed_packet_at(pkt, 0)
+    }
+
+    /// 同上，但带上**到达时刻**（`now_ns`，来自媒体时钟），用于测量到达偏差。
+    ///
+    /// `now_ns == 0` 时等价于 [`Self::feed_packet`]（不采样、不改变任何行为）。
+    /// 偏差定义：`(本次到达 - 上次到达) - 按 RTP 时间戳差推算的理想时长`，
+    /// 正 = 迟到、负 = 早到。换流后的第一包不采样（时间轴不连续）。
+    pub fn feed_packet_at(&mut self, pkt: &[u8], now_ns: u64) -> Result<FeedOutcome, InputError> {
         let parsed = match parse_rtp(pkt) {
             Ok(parsed) => parsed,
             Err(error) => {
@@ -693,6 +718,20 @@ impl Aes67Input {
                 return Err(error);
             }
         };
+
+        // 到达偏差探针：只在调用方给了到达时刻、且仍是同一路流时采样。
+        if now_ns != 0 && self.ssrc == Some(header.ssrc) {
+            if let Some((last_now, last_ts)) = self.probe_last {
+                let arrival_ns = now_ns.saturating_sub(last_now) as i128;
+                let ts_step = header.timestamp.wrapping_sub(last_ts) as i32 as i128;
+                let rate = i128::from(self.config.sample_rate);
+                let ideal_ns = (ts_step * 1_000_000_000i128) / rate;
+                let deviation = arrival_ns - ideal_ns;
+                self.probe
+                    .record(deviation.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
+            }
+            self.probe_last = Some((now_ns, header.timestamp));
+        }
 
         // 流选择：首包锚定；SSRC 变化/时间戳大跳变按新流重置（不把旧流样本混入）。
         let mut restart = None;
@@ -1105,6 +1144,7 @@ impl Aes67Input {
         self.ssrc = Some(ssrc);
         self.ts0 = timestamp;
         self.last_ts = None;
+        self.probe_last = None;
         self.last_seq = None;
         self.missing_len = 0;
         self.read_frame = 0;
