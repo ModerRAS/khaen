@@ -2,6 +2,15 @@
 
 const messages = {
   planV2: {
+    writable: 'writable: upload and rollback',
+  downloadUnavailable: 'the daemon exposes no plan download endpoint (upload/history/inspect only)',
+  uploadTooBig: 'file exceeds the 4 MiB limit; not uploaded',
+  uploadBadMagic: 'not a khaen plan file (missing KHAENPLN header); not uploaded',
+  uploadOk: 'uploaded and stored (sha256 {sha}…), not yet active',
+  uploadFailed: 'upload failed: {reason}',
+  rollbackHint: 'rollback creates a new version; history is kept',
+  rollbackOk: 'rolled back: new version on top of v{version}; history kept',
+  rollbackFailed: 'rollback failed: {reason}',
     tab: {
       plan: 'Plan',
       struct: 'Structure',

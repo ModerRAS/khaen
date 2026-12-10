@@ -2,6 +2,15 @@
 
 const messages = {
   planV2: {
+    writable: '可写：上传与回滚',
+  downloadUnavailable: 'daemon 没有方案下载端点（只有上传/历史/预览）',
+  uploadTooBig: '文件超过 4 MiB 上限，未上传',
+  uploadBadMagic: '不是 khaen 方案文件（缺少 KHAENPLN 头），未上传',
+  uploadOk: '已上传并落盘（sha256 {sha}…），尚未生效',
+  uploadFailed: '上传失败：{reason}',
+  rollbackHint: '回滚会创建一个新版本，历史保留',
+  rollbackOk: '已回滚：新版本基于 v{version}，历史保留',
+  rollbackFailed: '回滚失败：{reason}',
     tab: {
       plan: '方案',
       struct: '结构',

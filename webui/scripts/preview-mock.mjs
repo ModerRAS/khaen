@@ -8,6 +8,7 @@
  * 纪律：假数据只放在 scripts/preview-data.mjs，页面代码不认识它。
  */
 import { createServer } from 'node:http'
+import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { extname, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -192,6 +193,17 @@ const API = {
     reasons: {}
   },
   '/api/meta': { ok: true, version: 'preview', schema: 'khaen-meta/v1' },
+  '/api/plan/history': {
+    ok: true,
+    schema: 'khaen-plan-history/v1',
+    current: { version: 7, graph_id: 'graph-preview' },
+    available_versions: [4, 5, 6],
+    entries: [
+      { version: 7, source: 'commit', recorded_at: '2026-12-09T21:14:03Z', graph_id: 'graph-preview', latency_samples: 511 },
+      { version: 6, source: 'commit', recorded_at: '2026-12-09T19:02:41Z', graph_id: 'graph-preview', latency_samples: 511 },
+      { version: 5, source: 'commit', recorded_at: '2026-12-08T16:44:10Z', graph_id: 'graph-preview', latency_samples: 511 }
+    ]
+  },
   '/healthz': { ok: true, version: 'preview' }
 }
 
@@ -218,6 +230,40 @@ const server = createServer(async (request, response) => {
       apply_at: new Date().toISOString(),
       graph_id: 'graph-preview'
     })
+    return
+  }
+  // 方案上传 / 回滚 / 共享 commit：预览里全部回「真实形状」的成功回执
+  if (url.pathname === '/api/plan/upload' && request.method === 'POST') {
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    const bytes = Buffer.concat(chunks)
+    const sha = createHash('sha256').update(bytes).digest('hex')
+    json(response, {
+      ok: true,
+      sha256: sha,
+      stored_path: '/var/lib/khaen/plans/' + sha + '.bin',
+      dedup: false,
+      graph_id: null,
+      segments: ['content', 'crossover', 'matrix', 'protection', 'routing'],
+      segment_count: 5,
+      latency_samples: 511
+    })
+    return
+  }
+  if (url.pathname === '/api/rollback' && request.method === 'POST') {
+    json(response, {
+      ok: true,
+      surface: 'rollback',
+      engine_token: 'preview-rollback-token',
+      planned_version: 8,
+      rolled_back_to: 6,
+      changed: true,
+      graph_id: 'graph-preview'
+    })
+    return
+  }
+  if (url.pathname === '/api/commit' && request.method === 'POST') {
+    json(response, { ok: true, applied: true, version: 8, graph_id: 'graph-preview' })
     return
   }
   if (url.pathname.startsWith('/api/calibration/jobs/')) {

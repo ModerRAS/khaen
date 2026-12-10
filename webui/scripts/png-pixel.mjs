@@ -9,6 +9,7 @@
  * 输出: 每点一行 hex + rgb
  */
 import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { inflateSync } from 'node:zlib'
 
 export function decodePng(buf) {
@@ -73,7 +74,8 @@ export function pixelAt(img, x, y) {
   return [img.data[i], img.data[i + 1], img.data[i + 2]]
 }
 
-const args = process.argv.slice(2)
+const isMain = process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.argv[1]
+const args = isMain ? process.argv.slice(2) : []
 if (args.length >= 3) {
   const img = decodePng(readFileSync(args[0]))
   for (let i = 1; i + 1 < args.length; i += 2) {

@@ -4,7 +4,9 @@
  *
  * 只回答「用哪一套方案」，不展示声道结构（那是「设备与映射 / 通道属性」的事）。
  * 数据：GET /api/status.plan（当前生效方案）+ GET /api/plan/history（历史版本）。
- * 写入：回滚/上传/下载尚未接入 —— 按终版纪律**静默禁用 + tooltip**，不在页面上写说明文。
+ * 写入：上传（POST /api/plan/upload）与回滚（POST /api/rollback + POST /api/commit 两阶段）已接入；
+ * 下载无 daemon 端点（`grep .route("/api/plan"` 只有 upload/history/inspect）→ 按钮禁用 + tooltip。
+ * 每次写完都回读 /api/status.plan 与 /api/plan/history，界面只渲染回读值。
  */
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -15,6 +17,7 @@ import { fetchChannelAttrs, type ChannelAttrsSnapshot } from '@/api/channelAttrs
 import { createAes67Api, type Aes67StreamSettings } from '@/api/aes67'
 import ChannelAttrsEditor from '@/components/channelAttrs/ChannelAttrsEditor.vue'
 import { ApiClient, ApiError } from '@/api/client'
+import { ElMessage } from 'element-plus'
 import { refreshStatus, statusState } from '@/stores/status'
 
 const { t } = useI18n({ useScope: 'global' })
@@ -55,6 +58,11 @@ async function loadKinds(): Promise<void> {
   }
 }
 
+/** 上传/回滚串行：同一时刻只允许一个写操作在飞，避免两次 reconfig 交错。 */
+const busy = ref(false)
+const fileInput = ref<HTMLInputElement | null>(null)
+const PLAN_UPLOAD_MAX_BYTES = 4 * 1024 * 1024
+
 const history = ref<PlanHistoryEntry[]>([])
 const loading = ref(false)
 const error = ref<string | null>(null)
@@ -91,6 +99,64 @@ async function load(): Promise<void> {
   }
 }
 
+function reason(err: unknown): string {
+  return err instanceof ApiError ? `${err.code}: ${err.message}` : String(err)
+}
+
+/** 上传前本地校验：大小 + KHAENPLN 魔数；ABI 版本由 daemon 解码校验，失败如实回显。 */
+function pickPlanFile(): void {
+  fileInput.value?.click()
+}
+
+async function onPlanFile(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0] ?? null
+  input.value = ''
+  if (file === null || busy.value) return
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  if (bytes.byteLength > PLAN_UPLOAD_MAX_BYTES) {
+    ElMessage.error(t('planV2.uploadTooBig'))
+    return
+  }
+  const magic = new TextDecoder().decode(bytes.subarray(0, 8))
+  if (magic !== 'KHAENPLN') {
+    ElMessage.error(t('planV2.uploadBadMagic'))
+    return
+  }
+  busy.value = true
+  try {
+    const ack = await api.uploadPlan(bytes, file.name)
+    ElMessage.success(t('planV2.uploadOk', { sha: ack.sha256.slice(0, 12) }))
+    await refreshStatus()
+    await load()
+  } catch (err) {
+    ElMessage.error(t('planV2.uploadFailed', { reason: reason(err) }))
+  } finally {
+    busy.value = false
+  }
+}
+
+/** 回滚 = daemon 创建一个新版本（历史不删）；草稿签发 token，commit 才生效。 */
+async function rollbackTo(entry: PlanHistoryEntry): Promise<void> {
+  if (busy.value) return
+  busy.value = true
+  try {
+    const draft = await api.rollbackPlan(entry.version)
+    await api.commit(draft.engine_token)
+    ElMessage.success(t('planV2.rollbackOk', { version: entry.version }))
+    await refreshStatus()
+    await load()
+  } catch (err) {
+    ElMessage.error(t('planV2.rollbackFailed', { reason: reason(err) }))
+  } finally {
+    busy.value = false
+  }
+}
+
+function openHistoryRaw(): void {
+  window.open('/api/plan/history', '_blank', 'noopener')
+}
+
 onMounted(() => {
   const wanted = String(route.query.tab ?? '')
   if (wanted === 'struct' || wanted === 'attr' || wanted === 'plan') {
@@ -108,7 +174,7 @@ onMounted(() => {
       <h1>{{ t('planV2.title') }}</h1>
       <div class="sub">{{ t('planV2.sub') }}</div>
       <span class="k-spacer" />
-      <span class="k-own k-own--readonly">{{ t('planV2.readonly') }}</span>
+      <span class="k-own">{{ t('planV2.writable') }}</span>
       <RefreshButton :busy="loading" @click="load" />
     </header>
 
@@ -161,15 +227,16 @@ onMounted(() => {
       </div>
 
       <div class="k-row actions">
-        <button class="k-btn ghost" type="button" disabled :title="t('planV2.notAvailable')">
+        <button class="k-btn ghost" type="button" disabled :title="t('planV2.downloadUnavailable')">
           {{ t('planV2.download') }}
         </button>
-        <button class="k-btn ghost" type="button" disabled :title="t('planV2.notAvailable')">
+        <button class="k-btn ghost" type="button" :disabled="busy" @click="pickPlanFile">
           {{ t('planV2.upload') }}
         </button>
-        <button class="k-btn ghost" type="button" disabled :title="t('planV2.notAvailable')">
+        <button class="k-btn ghost" type="button" @click="openHistoryRaw">
           {{ t('planV2.openHistory') }}
         </button>
+        <input ref="fileInput" class="hidden-file" type="file" accept=".bin,.plan" @change="onPlanFile" />
       </div>
     </section>
 
@@ -198,7 +265,14 @@ onMounted(() => {
             <td class="k-mono">{{ timeText(entry) }}</td>
             <td>
               <span v-if="entry.version === version" class="k-badge ok">{{ t('planV2.currentRow') }}</span>
-              <button v-else class="k-btn k-btn--sm ghost" type="button" disabled :title="t('planV2.notAvailable')">
+              <button
+                v-else
+                class="k-btn k-btn--sm ghost"
+                type="button"
+                :disabled="busy"
+                :title="t('planV2.rollbackHint')"
+                @click="rollbackTo(entry)"
+              >
                 {{ t('planV2.rollback') }}
               </button>
             </td>
@@ -270,6 +344,10 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.hidden-file {
+  display: none;
+}
+
 .plan-v2 {
   display: flex;
   flex-direction: column;
