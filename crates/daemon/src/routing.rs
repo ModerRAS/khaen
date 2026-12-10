@@ -47,6 +47,11 @@
 //! - `latency` 用 §3.15 的三段公式（crossover → matrix → protection，total 相加），
 //!   `total_ms` 用**同一份** channels status 快照里的 `current.plan_rate`；拿不到就是
 //!   null + `reasons.latency`，不假定 48000 Hz。
+//! - `inputs[]` 的真值是 model.json 的 `content_channels`。**新装**（还没写过 model.json）
+//!   时磁盘上没有内容声道，此时用运行期流表**只读推导**出同样的 inputs 给前端看，并写
+//!   `reasons.inputs` 说明“已推导但尚未写入模型，首次写路由时会落盘”；GET **绝不**写
+//!   model.json。运行期也拿不到时 inputs 保持 `[]` + `reasons.inputs`：不编造通道。
+//!   见 [`crate::model::ensure_structure`] / [`crate::model::seed_model_at_startup`]。
 //!
 //! 认证：路由在 `lib.rs::router` 里注册，挂在全局 `auth::guard` 中间件之下，与其它 /api
 //! 端点同一守卫（未登录 401；GET 不需要 CSRF 头）；本模块不重复实现认证。
@@ -86,6 +91,15 @@ const NO_PLAN_RECORD: &str =
 pub const NO_ROUTING_CONFIGURED: &str = "尚未配置任何路由";
 /// 拿不到当前 plan 采样率时的 latency 原因（绝不假定 48000 Hz）。
 pub const NO_PLAN_RATE: &str = "the rt-host channels status does not report current.plan_rate, so the derived latency cannot be converted to milliseconds with the live plan rate; the daemon does not assume 48000 Hz and reports latency=null instead";
+/// model.json 里还没有内容声道、本次响应按运行期流表**只读推导**出 inputs 时的说明。
+///
+/// GET 是只读路径：推导结果只进响应，不写 model.json；第一次写路由（PUT /api/routing、
+/// 通道、低音等写路径）时才随整份模型落盘 —— 这就是“新装能从零建矩阵”的那一步。
+pub const CONTENT_DERIVED_REASON: &str =
+    "内容声道由运行期流表推导，尚未写入模型；首次写入路由时会落盘";
+/// 运行期流表可用但一条内容声道都折算不出来时的说明（不编造通道）。
+pub const CONTENT_STREAMS_EMPTY_REASON: &str =
+    "运行期流表（AES67 输入设置/输入总线）没有给出任何落在输入总线宽度内的内容声道，模型里也没有内容声道；不编造通道，先确认 AES67 流配置";
 
 /// 组装 /api/routing 路由（挂到全局 auth 中间件之下）。
 pub fn routes() -> Router<Arc<DaemonState>> {
@@ -264,11 +278,61 @@ fn compose(state: &DaemonState) -> Value {
         reasons.insert("model".to_string(), error.message());
     }
     let mut model = model_snapshot.model.clone();
+    // 磁盘上的模型有没有内容声道（decision 在下面：GET 只推导、不写盘）。
+    let stored_content = model.content.len();
+    // 一次运行期探测同时服务两件事：DAC 骨架（columns 没报时）与内容声道只读推导。
+    // columns 已经报了 DAC 数、且模型已有内容声道时不探测（正常情况下零额外开销）。
+    let (runtime, runtime_reasons) = if columns.is_none() || model.content.is_empty() {
+        match &probe.document {
+            // 复用刚取到的 channels_status 文档：一次 GET 只发一次控制请求（不新增 op）。
+            Some(document) => crate::model::runtime_from_channels_status(state, document),
+            None => crate::model::probe_runtime(state),
+        }
+    } else {
+        (None, BTreeMap::new())
+    };
     // columns 就是运行期 DAC 数：有它就别再发第二次 channels_status；没有（process 目标或
-    // 旧 rt-host）才退回本地运行期探测。
-    match columns {
-        Some(dac_channels) => crate::model::ensure_structure_with(&mut model, dac_channels),
-        None => crate::model::ensure_structure(state, &mut model),
+    // 旧 rt-host）才用上面那次探测的运行期格式。
+    match (columns, &runtime) {
+        (Some(dac_channels), _) => crate::model::ensure_structure_with(&mut model, dac_channels),
+        (None, Some(runtime)) => {
+            crate::model::ensure_structure_with(&mut model, runtime.dac_channels)
+        }
+        (None, None) => {}
+    }
+    // 内容声道：model.json 里还没有时按运行期流表**只读**推导给前端看（GET 绝不写模型）。
+    // 空 cells 仍然是静音；这里补的只是“有哪些输入”，不补任何连接。
+    if stored_content == 0 {
+        // 磁盘上没有内容声道：要么把运行期的流表只读推导成 inputs（并说明还没落盘），
+        // 要么保持空表 + 原因。两条路都不写 model.json。
+        if !model.content.is_empty() {
+            reasons.insert("inputs".to_string(), CONTENT_DERIVED_REASON.to_string());
+        } else {
+            match &runtime {
+                Some(runtime) => {
+                    if crate::model::fill_content_from_runtime(&mut model, runtime) {
+                        reasons.insert("inputs".to_string(), CONTENT_DERIVED_REASON.to_string());
+                    } else {
+                        reasons.insert(
+                            "inputs".to_string(),
+                            CONTENT_STREAMS_EMPTY_REASON.to_string(),
+                        );
+                    }
+                }
+                None => {
+                    let detail = runtime_reasons.get("runtime").cloned().unwrap_or_else(|| {
+                        "the runtime format (block_frames/sample_rate/channels) is unknown"
+                            .to_string()
+                    });
+                    reasons.insert(
+                        "inputs".to_string(),
+                        format!(
+                            "模型没有内容声道，且运行期流表不可用（{detail}）；不编造通道：等运行期可用后第一次写入路由时会按流表补齐并落盘"
+                        ),
+                    );
+                }
+            }
+        }
     }
     let model = &model;
     if model.cells.is_empty() {
@@ -1030,6 +1094,53 @@ mod tests {
         (dir, state)
     }
 
+    /// process 目标的 daemon 状态，输入/输出宽度由调用方定（新装场景按运行期流表折算内容声道）。
+    fn state_with_shape(
+        tag: &str,
+        input_channels: u16,
+        output_channels: u16,
+    ) -> (TempDir, DaemonState) {
+        let dir = TempDir::new(tag);
+        let build = DaemonState::new_with_auth(
+            EngineConfig {
+                block_frames: 128,
+                sample_rate: 48_000,
+                input_channels: usize::from(input_channels),
+                output_channels: usize::from(output_channels),
+            },
+            crate::auth::AuthConfig::for_tests(&dir.0),
+        )
+        .expect("daemon state");
+        let state = build.with_host_link(crate::host_link::HostLink::process());
+        (dir, state)
+    }
+
+    /// 连不上的 rt-host（socket 不存在）：验证“运行期不可用”的降级路径。
+    #[derive(Debug)]
+    struct DownRtHost;
+
+    impl crate::host_link::Transport for DownRtHost {
+        fn exchange(
+            &self,
+            _request: &Value,
+            _timeout: std::time::Duration,
+        ) -> Result<WireReply, crate::host_link::TransportError> {
+            Err(crate::host_link::TransportError::Connect(
+                "no rt-host socket in this test".to_string(),
+            ))
+        }
+    }
+
+    /// rt-host 目标、但控制通道不可用（新装 + rt-host 还没起起来）。
+    fn state_with_down_runtime(tag: &str) -> (TempDir, DaemonState) {
+        let (dir, state) = state_with_shape(tag, 2, 2);
+        let link = crate::host_link::HostLink::with_transport(
+            crate::host_link::HostLinkConfig::rt_host("/nonexistent/khaen-test.sock"),
+            std::sync::Arc::new(DownRtHost),
+        );
+        (dir, state.with_host_link(link))
+    }
+
     fn saved_model() -> Model {
         let mut model = Model::empty(2);
         model.content = vec![ContentChannel {
@@ -1068,9 +1179,17 @@ mod tests {
         assert_eq!(body["schema"], json!(SCHEMA));
         assert_eq!(body["cells"], json!([]));
         assert_eq!(body["reasons"]["routing"], json!(NO_ROUTING_CONFIGURED));
-        // 新契约字段齐全：内容声道为空（没有 cells 就没有输入），但输出通道按**运行期 DAC 数**
-        // 建骨架列出（结构事实，不是编造的路由）；cells 仍然是空数组。
-        assert_eq!(body["inputs"], json!([]));
+        // 新契约字段齐全：新装（没有 model.json）时内容声道按**运行期流表**只读推导出来
+        // （process 目标 = 22 宽的运行期输入总线），输出通道按运行期 DAC 数建骨架；
+        // cells 仍然是空数组（空表 = 静音）。推导结果不落盘，只在 reasons.inputs 里说明。
+        assert_eq!(body["inputs"].as_array().map(Vec::len), Some(22));
+        assert_eq!(body["inputs"][0]["id"], json!("c0"));
+        assert_eq!(body["inputs"][0]["source"], json!("bus:0"));
+        assert_eq!(body["reasons"]["inputs"], json!(CONTENT_DERIVED_REASON));
+        assert!(
+            !state.model().snapshot().exists,
+            "GET must not write model.json"
+        );
         assert_eq!(body["outputs"].as_array().map(Vec::len), Some(22));
         assert_eq!(body["outputs"][0], json!("motu:0"));
         assert_eq!(body["pending_draft"], Value::Null);
@@ -1104,6 +1223,8 @@ mod tests {
         assert_eq!(body["inputs"][0]["source"], json!("aes67-1:0"));
         assert_eq!(body["outputs"], json!(["motu:0", "motu:1"]));
         assert_eq!(body["reasons"].get("routing"), None);
+        // 磁盘上的模型已经有内容声道：不需要只读推导，也没有“尚未写入模型”的说明。
+        assert_eq!(body["reasons"].get("inputs"), None);
     }
 
     /// 预设与 PUT 同一条防线：未知顶层字段 422，field 指向该 key。
@@ -1186,12 +1307,15 @@ mod tests {
     }
 
     /// PUT 的校验失败必须 422 且**不改任何状态**（不做部分写入）。
+    ///
+    /// 内容声道现在来自运行期流表（process 目标 = 22 宽的运行期输入总线，c0..c21），
+    /// 所以“未知内容声道”要用真正不存在的 id（c99）：校验仍然是严格的，不是放宽。
     #[test]
     fn put_rejects_unknown_channels_without_writing() {
         let (_dir, state) = state("put-invalid");
         let unknown = put_routing_sync(
             &state,
-            json!({ "cells": [{ "in_channel": "c9", "out_channel": "motu:0", "gain_db": -6.0, "connected": true }] }),
+            json!({ "cells": [{ "in_channel": "c99", "out_channel": "motu:0", "gain_db": -6.0, "connected": true }] }),
         )
         .expect_err("unknown content channel");
         assert_eq!(unknown.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -1303,5 +1427,210 @@ mod tests {
         assert_eq!(body["latency"]["total_ms"], json!(10.6));
         println!("{}", serde_json::to_string_pretty(&body).expect("json"));
         let _ = dir;
+    }
+
+    // -----------------------------------------------------------------------
+    // 新装种子 / 结构补齐（P0：全新状态目录里路由矩阵从零可建）
+    // -----------------------------------------------------------------------
+
+    /// 空模型 + 运行期一条 2 声道输入流：`ensure_structure` 补出 c0/c1，cells 仍是空表。
+    #[test]
+    fn empty_model_gains_content_channels_from_the_runtime_without_cells() {
+        let (_dir, state) = state_with_shape("structure", 2, 2);
+        let mut model = state.model().snapshot().model;
+        assert!(model.content.is_empty(), "a fresh model has no content");
+        assert!(model.channels.is_empty(), "a fresh model has no channels");
+        crate::model::ensure_structure(&state, &mut model);
+        let ids: Vec<&str> = model
+            .content
+            .iter()
+            .map(|content| content.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["c0", "c1"]);
+        assert_eq!(model.content[0].stream_id, "bus");
+        assert_eq!(model.content[0].channel_in_stream, 0);
+        assert_eq!(model.content[1].channel_in_stream, 1);
+        assert_eq!(model.dac_channels, 2);
+        assert_eq!(model.channels.len(), 2);
+        assert_eq!(model.channels[0].id, "motu:0");
+        // 铁律：空 cells = 静音；结构补齐不补任何连接。
+        assert!(model.cells.is_empty());
+        // 只读路径不落盘。
+        assert!(!state.model().snapshot().exists);
+    }
+
+    /// 启动种子：没有 model.json 时生成初始模型（骨架 + 内容声道 + 指纹）落盘，cells 恒空。
+    #[test]
+    fn startup_seed_writes_an_initial_model_with_empty_cells() {
+        let (_dir, state) = state_with_shape("seed-absent", 2, 2);
+        assert!(!state.model().snapshot().exists);
+        let outcome = crate::model::seed_model_at_startup(&state);
+        assert_eq!(
+            outcome,
+            crate::model::SeedOutcome::Seeded {
+                content: 2,
+                channels: 2,
+            }
+        );
+        let path = state.model().path();
+        let raw: Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("model.json")).expect("json");
+        assert_eq!(raw["dac_channels"], json!(2));
+        assert_eq!(raw["channels"][0]["id"], json!("motu:0"));
+        assert_eq!(raw["channels"][1]["id"], json!("motu:1"));
+        assert_eq!(raw["content_channels"][0]["id"], json!("c0"));
+        assert_eq!(raw["content_channels"][1]["id"], json!("c1"));
+        assert_eq!(raw["cells"], json!([]));
+        assert_eq!(raw["version"], json!(0));
+        assert_eq!(raw["seeded_from"], json!("runtime"));
+        assert!(
+            raw["fingerprint"].is_object(),
+            "seed records the fingerprint"
+        );
+        // 幂等：再跑一次什么都不改（绝不覆盖已有模型）。
+        assert_eq!(
+            crate::model::seed_model_at_startup(&state),
+            crate::model::SeedOutcome::Kept {
+                content: 2,
+                channels: 2,
+            }
+        );
+    }
+
+    /// 有 model.json 但 content 为空（0.1.92 新装现场）+ 运行期可用：装载后补齐并落盘。
+    #[test]
+    fn startup_seed_fills_missing_content_channels_and_persists_them() {
+        let (_dir, state) = state_with_shape("seed-fill", 2, 2);
+        state
+            .model()
+            .save(Model::empty(2))
+            .expect("save a channels-only model");
+        let path = state.model().path();
+        let before: Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("model.json")).expect("json");
+        assert_eq!(before["content_channels"], json!([]));
+        assert_eq!(before["channels"].as_array().map(Vec::len), Some(2));
+        let outcome = crate::model::seed_model_at_startup(&state);
+        assert_eq!(
+            outcome,
+            crate::model::SeedOutcome::Filled {
+                content: 2,
+                channels: 2,
+            }
+        );
+        // 落盘：不经缓存重读文件，确认 content_channels 真的写进 model.json。
+        state.model().reload();
+        let snapshot = state.model().snapshot();
+        let ids: Vec<&str> = snapshot
+            .model
+            .content
+            .iter()
+            .map(|content| content.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["c0", "c1"]);
+        assert!(snapshot.model.cells.is_empty());
+        // 种子不是一次 commit：版本号不动。
+        assert_eq!(snapshot.model.version, 0);
+        let after: Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("model.json")).expect("json");
+        assert_eq!(after["content_channels"][0]["id"], json!("c0"));
+        assert_eq!(after["content_channels"][1]["channel_in_stream"], json!(1));
+        assert_eq!(after["cells"], json!([]));
+        assert!(after["fingerprint"].is_object());
+    }
+
+    /// P0 现场：新装直接 PUT c0 必须成功（0.1.92 是 422 `known: []`），并把 content 落盘。
+    #[test]
+    fn put_routing_accepts_a_derived_content_channel_and_persists_the_content() {
+        let (_dir, state) = state_with_shape("put-derived", 2, 2);
+        assert!(!state.model().snapshot().exists);
+        let body = put_routing_sync(
+            &state,
+            json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true }] }),
+        )
+        .expect("c0 must exist once the runtime stream table builds the structure");
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["cells"].as_array().map(Vec::len), Some(1));
+        assert_eq!(body["cells"][0]["in_channel"], json!("c0"));
+        assert_eq!(body["cells"][0]["out_channel"], json!("motu:0"));
+        assert_eq!(body["config_version"], json!(1));
+        // 落盘：model.json 里 content_channels 已持久化（不是只在内存里）。
+        let raw: Value =
+            serde_json::from_slice(&std::fs::read(state.model().path()).expect("model.json"))
+                .expect("json");
+        let ids: Vec<Value> = raw["content_channels"]
+            .as_array()
+            .expect("content channels")
+            .iter()
+            .map(|content| content["id"].clone())
+            .collect();
+        assert_eq!(ids, vec![json!("c0"), json!("c1")]);
+        assert_eq!(raw["cells"].as_array().map(Vec::len), Some(1));
+        assert_eq!(raw["cells"][0]["in_channel"], json!("c0"));
+    }
+
+    /// GET /api/routing：model.json 没有内容声道时只读推导 inputs，说明“尚未落盘”且不写盘。
+    #[test]
+    fn routing_get_derives_content_channels_read_only_and_says_so() {
+        let (_dir, state) = state_with_shape("get-derived", 2, 2);
+        let body = compose(&state);
+        assert_eq!(body["inputs"].as_array().map(Vec::len), Some(2));
+        assert_eq!(body["inputs"][0]["id"], json!("c0"));
+        assert_eq!(body["inputs"][0]["source"], json!("bus:0"));
+        assert_eq!(body["inputs"][1]["id"], json!("c1"));
+        assert_eq!(body["inputs"][1]["source"], json!("bus:1"));
+        assert_eq!(body["reasons"]["inputs"], json!(CONTENT_DERIVED_REASON));
+        // 空 cells 仍然是静音；GET 绝不写 model.json。
+        assert_eq!(body["cells"], json!([]));
+        assert_eq!(body["outputs"].as_array().map(Vec::len), Some(2));
+        assert!(!state.model().snapshot().exists);
+        assert!(!state.model().path().exists());
+    }
+
+    /// 运行期不可用：content 保持空、GET 不编造通道并给出 reasons.inputs，种子延后不落盘。
+    #[test]
+    fn runtime_unavailable_keeps_content_empty_and_explains_it() {
+        let (_dir, state) = state_with_down_runtime("rt-down");
+        // 结构补齐拿不到运行期 -> 什么都不补。
+        let mut model = state.model().snapshot().model;
+        crate::model::ensure_structure(&state, &mut model);
+        assert!(model.content.is_empty(), "no channel is invented");
+        assert!(model.channels.is_empty());
+        assert!(model.cells.is_empty());
+        // 启动种子：延后（不落盘、不阻塞）。
+        let outcome = crate::model::seed_model_at_startup(&state);
+        assert!(
+            matches!(outcome, crate::model::SeedOutcome::Deferred { .. }),
+            "expected a deferred seed, got {outcome:?}"
+        );
+        assert!(!state.model().path().exists());
+        // GET：inputs 空 + reasons.inputs 说明原因（绝不出现编造通道）。
+        let body = compose(&state);
+        assert_eq!(body["inputs"], json!([]));
+        assert_eq!(body["outputs"], json!([]));
+        assert_eq!(body["cells"], json!([]));
+        let reason = body["reasons"]["inputs"]
+            .as_str()
+            .expect("reasons.inputs must explain the empty inputs");
+        assert!(
+            reason.contains("运行期流表不可用"),
+            "unexpected reason: {reason}"
+        );
+        // P0 的那个 422 仍然如实发生（没有内容声道就没有合法 in_channel）：不靠编造绕过。
+        let rejected = put_routing_sync(
+            &state,
+            json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": 0.0 }] }),
+        )
+        .expect_err("with no runtime there is no content channel");
+        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(rejected.code(), "invalid_range");
+        assert_eq!(rejected.field(), Some("cells[0].in_channel"));
+        assert!(
+            rejected.message().contains("known: []"),
+            "the error must stay honest about the empty channel list: {}",
+            rejected.message()
+        );
+        // 失败的写不做任何落盘。
+        assert!(!state.model().path().exists());
     }
 }

@@ -150,6 +150,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let state = Arc::new(state);
 
+    // 新装种子（model.json 不存在时）：用运行期快照生成初始模型（DAC 骨架 + 内容声道 + 指纹），
+    // cells 恒空（= 静音），不补任何连接。rt-host 还没起来时**不阻塞启动**：后台线程只尝试一次，
+    // 运行期不可用就延后 —— 第一次写路由时由写路径补齐内容声道，并随那次写的整份模型落盘。
+    // 读路径（GET /api/routing）永远不写 model.json，只做只读推导 + reasons.inputs。
+    let seed_state = Arc::clone(&state);
+    std::thread::spawn(move || {
+        let outcome = khaen_daemon::model::seed_model_at_startup(&seed_state);
+        println!("khaen-daemon {}", outcome.line());
+    });
+
     // PTP（linuxptp）只读探针：后台刷新 /api/status.ptp；非 Linux no-op。
     khaen_daemon::system::ptp::start_background_probe();
 

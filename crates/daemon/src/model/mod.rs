@@ -22,6 +22,26 @@
 //!
 //! 读不到的数据一律 null + reasons，不编数值：模型缺失/损坏时 GET 仍 200（结构化降级），
 //! 写请求则 fail-closed（不会覆盖读不懂的文件）。
+//!
+//! # 结构补齐与种子（新装路由矩阵从零可建）
+//!
+//! 背景：全新状态目录里 `content` 只能由手写 model.json 才有，于是 GET /api/routing 的
+//! inputs 是 `[]`、PUT 任何格子都 422 `unknown content channel`，新装根本建不起路由矩阵
+//! （N150 真机实测）。根因是 `seed_model` 是死代码、`ensure_structure` 只补 channels。
+//!
+//! 选择：控制面能知道的“有哪些输入/输出”全部来自**运行期快照**（rt-host channels_status
+//! 与 AES67 流表），所以
+//!
+//! - [`ensure_structure`]：内存里补 DAC 骨架，并在 `content` 为空时按运行期流表补内容声道；
+//! - [`seed_model_at_startup`]：model.json 不存在时用同一份运行期快照生成初始模型并落盘；
+//!   已存在但缺内容声道时补齐后落盘（版本号不动）；
+//! - 读路径（GET）只做**只读推导**，绝不写 model.json。
+//!
+//! 两者都**只补“有哪些输入/输出”，不补任何连接**：`cells` 恒为空 = 全部静音，不存在路由
+//! 兜底/默认连接。运行期拿不到时宁可留空 + reasons，也不编造通道。
+//!
+//! 被否掉的备选：① 前端自己编 c0..cN（真相分叉，且与流表脱节）；② 启动时阻塞等 rt-host
+//! （daemon 起不来）；③ content 为空时给一条默认连接（违反“空 cells = 静音”铁律）。
 
 use std::collections::BTreeMap;
 
@@ -830,6 +850,11 @@ impl ApiError {
         self.field.as_deref()
     }
 
+    /// 人读说明（测试断言用；顺便让“不编造通道”这类文案可被测试钉住）。
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
     /// HTTP 状态（测试断言用）。
     pub fn status(&self) -> StatusCode {
         self.status
@@ -888,17 +913,25 @@ pub fn reject_unknown_fields(
 // 写路径：编译 -> 下发（prepare/commit）-> 版本 +1
 // ---------------------------------------------------------------------------
 
-/// 模型从未配置过输出通道时的**结构**初始化：按运行期 DAC 数建 motu:0..N-1 骨架。
+/// 模型从未配置过输出通道时的**结构**初始化：按运行期 DAC 数建 motu:0..N-1 骨架，
+/// 并在 `content` 为空时按运行期流表补内容声道（`c0..`）。
 ///
 /// 这不是路由兜底，也不违反“空 cells 就是静音”：cells 仍然为空（静音），只是让通道 id
-/// 与 attr 有地方可写、GET 能列出真实 DAC 数。已经配过通道（dac_channels > 0）的模型一律不动。
+/// 与 attr 有地方可写、GET 能列出真实 DAC 数与真实内容声道。已经配过通道
+/// （dac_channels > 0 / channels 非空）的模型**不会被改通道**；内容声道只在空表时补，
+/// 已有内容声道一律不动。
+///
+/// 运行期快照拿不到（rt-host 还没起来 / 探测失败）时**什么都不补**：宁可留空 + reasons，
+/// 也不编造通道。本函数只改内存、不落盘（GET 是只读路径）；写路径补完之后随整份模型落盘。
 pub fn ensure_structure(state: &DaemonState, model: &mut Model) {
-    if !model.channels.is_empty() || model.dac_channels > 0 {
+    let needs_channels = model.channels.is_empty() && model.dac_channels == 0;
+    if !needs_channels && !model.content.is_empty() {
         return;
     }
     let (runtime, _) = probe_runtime(state);
     let Some(runtime) = runtime else { return };
     ensure_structure_with(model, runtime.dac_channels);
+    fill_content_from_runtime(model, &runtime);
 }
 
 /// 同上，但 DAC 数由调用方给（已经取过一次运行期快照的路径用它，避免重复探测）。
@@ -908,6 +941,22 @@ pub fn ensure_structure_with(model: &mut Model, dac_channels: u16) {
     }
     model.dac_channels = dac_channels;
     model.ensure_channels();
+}
+
+/// 用运行期快照补内容声道（只补**空表**；不落盘、不补任何连接）。
+///
+/// 返回是否真的补上了。流表为空、或折算不出落在输入总线宽度内的槽位时保持空表：
+/// 调用方据此写 reasons —— 内容声道不是猜出来的，宁可空也不编造。
+pub fn fill_content_from_runtime(model: &mut Model, runtime: &Runtime) -> bool {
+    if !model.content.is_empty() {
+        return false;
+    }
+    let content = content_from_streams(&runtime.streams, runtime.input_channels);
+    if content.is_empty() {
+        return false;
+    }
+    model.content = content;
+    true
 }
 
 /// 一次成功落地后的结果（PUT 响应要用的字段）。
@@ -1148,13 +1197,14 @@ impl Runtime {
 
 /// 探一次运行期格式（process 目标用进程内引擎配置；rt-host 目标用 channels_status）。
 pub fn probe_runtime(state: &DaemonState) -> (Option<Runtime>, BTreeMap<String, String>) {
-    let mut reasons = BTreeMap::new();
-    let mut streams_reason: Option<String> = None;
-    let runtime = if state.host_link().target() == Target::Process {
+    if state.host_link().target() == Target::Process {
         let config = state.engine_config();
-        let (streams, reason) = streams_for(state, config.input_channels as u16);
-        streams_reason = reason;
-        Some(Runtime {
+        let mut reasons = BTreeMap::new();
+        let (streams, streams_reason) = streams_for(state, config.input_channels as u16);
+        if let Some(reason) = streams_reason {
+            reasons.insert("streams".to_string(), reason);
+        }
+        let runtime = Runtime {
             block_frames: config.block_frames as u32,
             sample_rate: config.sample_rate,
             input_channels: config.input_channels as u16,
@@ -1163,70 +1213,84 @@ pub fn probe_runtime(state: &DaemonState) -> (Option<Runtime>, BTreeMap<String, 
             source: "process-engine",
             aes67_channels: None,
             input_mode: Some("aes67".to_string()),
-        })
-    } else if let Some(document) = channels_status_document(state) {
-        let current = document.get("current");
-        let format = document.get("format");
-        let input_channels = current
-            .and_then(|current| current.get("content_channels"))
-            .and_then(Value::as_u64)
-            .and_then(|value| u16::try_from(value).ok());
-        let dac_channels = current
-            .and_then(|current| current.get("channels"))
-            .and_then(Value::as_u64)
-            .and_then(|value| u16::try_from(value).ok());
-        let sample_rate = format
-            .and_then(|format| format.get("sample_rate"))
-            .and_then(Value::as_u64)
-            .and_then(|value| u32::try_from(value).ok());
-        let block_frames = format
-            .and_then(|format| format.get("block_frames"))
-            .and_then(Value::as_u64)
-            .and_then(|value| u32::try_from(value).ok());
-        let aes67_channels = current
-            .and_then(|current| current.get("aes67_channels"))
-            .and_then(Value::as_u64)
-            .and_then(|value| u16::try_from(value).ok());
-        let input_mode = document
-            .get("input_mode")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        match (input_channels, dac_channels, sample_rate, block_frames) {
-            (Some(input_channels), Some(dac_channels), Some(sample_rate), Some(block_frames)) => {
-                let (streams, reason) =
-                    streams_for(state, aes67_channels.unwrap_or(input_channels));
-                streams_reason = reason;
-                Some(Runtime {
-                    block_frames,
-                    sample_rate,
-                    input_channels,
-                    dac_channels,
-                    streams,
-                    source: "rt-host-channels-status",
-                    aes67_channels,
-                    input_mode,
-                })
-            }
-            _ => {
-                reasons.insert(
-                    "runtime".to_string(),
-                    "the rt-host channels status does not report a usable content_channels/channels/sample_rate/block_frames set".to_string(),
-                );
-                None
-            }
-        }
-    } else {
-        streams_reason = None;
+        };
+        return (Some(runtime), reasons);
+    }
+    let Some(document) = channels_status_document(state) else {
+        let mut reasons = BTreeMap::new();
         reasons.insert(
             "runtime".to_string(),
             "the rt-host channels status is unavailable (control socket down or older rt-host): the runtime format and AES67 stream list are unknown".to_string(),
         );
-        None
+        return (None, reasons);
     };
-    if let Some(reason) = streams_reason {
-        reasons.insert("streams".to_string(), reason);
+    runtime_from_channels_status(state, &document)
+}
+
+/// 由**一份** channels_status 文档构造运行期（格式 + AES67 流表）。
+///
+/// 已经拿到文档的读路径（GET /api/routing）用它：内容声道的只读推导与 DAC 骨架共用
+/// 这一份快照，不再发第二次控制请求（一次响应只用一个来源，来源也只有一个时间点的值）。
+/// 拿不到可用的 content_channels/channels/sample_rate/block_frames 时返回 None + 原因，
+/// 调用方据此写 reasons（绝不编运行期格式）。
+pub fn runtime_from_channels_status(
+    state: &DaemonState,
+    document: &Value,
+) -> (Option<Runtime>, BTreeMap<String, String>) {
+    let mut reasons = BTreeMap::new();
+    let current = document.get("current");
+    let format = document.get("format");
+    let input_channels = current
+        .and_then(|current| current.get("content_channels"))
+        .and_then(Value::as_u64)
+        .and_then(|value| u16::try_from(value).ok());
+    let dac_channels = current
+        .and_then(|current| current.get("channels"))
+        .and_then(Value::as_u64)
+        .and_then(|value| u16::try_from(value).ok());
+    let sample_rate = format
+        .and_then(|format| format.get("sample_rate"))
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok());
+    let block_frames = format
+        .and_then(|format| format.get("block_frames"))
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok());
+    let aes67_channels = current
+        .and_then(|current| current.get("aes67_channels"))
+        .and_then(Value::as_u64)
+        .and_then(|value| u16::try_from(value).ok());
+    let input_mode = document
+        .get("input_mode")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    match (input_channels, dac_channels, sample_rate, block_frames) {
+        (Some(input_channels), Some(dac_channels), Some(sample_rate), Some(block_frames)) => {
+            let (streams, streams_reason) =
+                streams_for(state, aes67_channels.unwrap_or(input_channels));
+            if let Some(reason) = streams_reason {
+                reasons.insert("streams".to_string(), reason);
+            }
+            let runtime = Runtime {
+                block_frames,
+                sample_rate,
+                input_channels,
+                dac_channels,
+                streams,
+                source: "rt-host-channels-status",
+                aes67_channels,
+                input_mode,
+            };
+            (Some(runtime), reasons)
+        }
+        _ => {
+            reasons.insert(
+                "runtime".to_string(),
+                "the rt-host channels status does not report a usable content_channels/channels/sample_rate/block_frames set".to_string(),
+            );
+            (None, reasons)
+        }
     }
-    (runtime, reasons)
 }
 
 /// 取一次 channels_status（rt-host 目标；失败返回 None，原因由 caller 统一给）。
@@ -1352,6 +1416,164 @@ pub fn seed_model(runtime: &Runtime) -> Model {
     model.fingerprint = Some(fingerprint_of(runtime));
     model.seeded_from = Some("runtime".to_string());
     model
+}
+
+/// 启动种子 / 结构补齐的结果（main 只打印一行；测试直接断言）。
+///
+/// 为什么单独列结果：启动路径**不允许**为了种子阻塞或失败 —— rt-host 可能还没起来、
+/// 状态目录可能不可写。这几种情况都必须如实报出来，而且绝不覆盖读不懂的 model.json。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeedOutcome {
+    /// model.json 已存在且内容声道齐备：一个字都不改。
+    Kept {
+        /// 现有内容声道数。
+        content: usize,
+        /// 现有输出通道数。
+        channels: usize,
+    },
+    /// model.json 已存在但缺内容声道：按运行期补齐并落盘（cells 与版本号不动）。
+    Filled {
+        /// 补齐后的内容声道数。
+        content: usize,
+        /// 输出通道数（没动）。
+        channels: usize,
+    },
+    /// model.json 不存在：按运行期生成初始模型并落盘（骨架 + 内容声道 + 指纹，cells 恒空）。
+    Seeded {
+        /// 内容声道数。
+        content: usize,
+        /// 输出通道数。
+        channels: usize,
+    },
+    /// 运行期快照不可用：不落盘、不阻塞启动（稍后由第一次写路由补齐并落盘）。
+    Deferred {
+        /// 拿不到运行期的原因。
+        reason: String,
+    },
+    /// 磁盘层面不可用（model.json 读不懂 / 写不进）：如实报告，绝不覆盖。
+    Failed {
+        /// 失败原因。
+        reason: String,
+    },
+}
+
+impl SeedOutcome {
+    /// 启动日志的一行（与 main 其它 `khaen-daemon ...` 行同风格）。
+    pub fn line(&self) -> String {
+        match self {
+            Self::Kept { content, channels } => format!(
+                "model seed skipped: model.json already has {content} content channel(s) and {channels} output channel(s); nothing was changed"
+            ),
+            Self::Filled { content, channels } => format!(
+                "model seed filled content channels from the live runtime: content={content} channels={channels} (cells and config_version unchanged)"
+            ),
+            Self::Seeded { content, channels } => format!(
+                "model seeded from the live runtime: content={content} channels={channels} cells=0 (an empty table means silence; no connection is added)"
+            ),
+            Self::Deferred { reason } => format!(
+                "model seed deferred (the routing matrix is still rebuilt from the runtime on the first write): {reason}"
+            ),
+            Self::Failed { reason } => format!("model seed failed: {reason}"),
+        }
+    }
+}
+
+/// 启动种子 / 结构补齐：model.json 不存在时按运行期快照生成初始模型，缺内容声道时补齐。
+///
+/// 幂等；三种情形（全部只补“有哪些输入/输出”，`cells` 一律不动 —— 空表就是静音）：
+///
+/// 1. 没有 model.json：生成初始模型（DAC 骨架 + 内容声道 + 指纹）并落盘，版本号仍是 0
+///    （没有 commit 过），`cells` 为空；
+/// 2. 有 model.json 但 `content` 为空（新装现场）：按运行期流表补齐后落盘，
+///    channels / cells / 版本号一行都不动；
+/// 3. 有 model.json 且内容齐备：什么都不做（绝不覆盖用户模型）。
+///
+/// 运行期拿不到 -> [`SeedOutcome::Deferred`]：不落盘、不阻塞启动。稍后第一次写路由
+/// （PUT /api/routing、通道、低音等写路径）时的 [`ensure_structure`] 会补上内容声道，
+/// 并由那次写随整份模型落盘。这是**唯一**允许“延后落盘”的路径：读路径永远不写 model.json
+/// （GET /api/routing 只做只读推导 + reasons.inputs）。
+pub fn seed_model_at_startup(state: &DaemonState) -> SeedOutcome {
+    let snapshot = state.model().snapshot();
+    if snapshot.exists {
+        if let Some(error) = &snapshot.error {
+            // fail-closed：读不懂的文件绝不覆盖（与写路径同一条防线）。
+            return SeedOutcome::Failed {
+                reason: format!(
+                    "{} ({} was left untouched)",
+                    error.message(),
+                    state.model().path().display()
+                ),
+            };
+        }
+        if !snapshot.model.content.is_empty() {
+            return SeedOutcome::Kept {
+                content: snapshot.model.content.len(),
+                channels: snapshot.model.channels.len(),
+            };
+        }
+        let runtime = match seed_runtime(state) {
+            Ok(runtime) => runtime,
+            Err(outcome) => return outcome,
+        };
+        let mut model = snapshot.model.clone();
+        // 文件里连输出通道骨架也没有（半截模型）时同样按运行期补齐：只补结构，不补连接。
+        ensure_structure_with(&mut model, runtime.dac_channels);
+        if !fill_content_from_runtime(&mut model, &runtime) {
+            return SeedOutcome::Deferred {
+                reason: "the runtime stream table yields no content channel inside the input bus; nothing was written (no channel is invented)".to_string(),
+            };
+        }
+        if model.fingerprint.is_none() {
+            model.fingerprint = Some(fingerprint_of(&runtime));
+        }
+        if model.seeded_from.is_none() {
+            model.seeded_from = Some("runtime".to_string());
+        }
+        return match state.model().save(model) {
+            Ok(saved) => SeedOutcome::Filled {
+                content: saved.content.len(),
+                channels: saved.channels.len(),
+            },
+            Err(error) => SeedOutcome::Failed {
+                reason: error.message(),
+            },
+        };
+    }
+    let runtime = match seed_runtime(state) {
+        Ok(runtime) => runtime,
+        Err(outcome) => return outcome,
+    };
+    let seeded = seed_model(&runtime);
+    if seeded.channels.is_empty() && seeded.content.is_empty() {
+        // 运行期没有任何可记录的结构：不写空文件（写了反而挡住后续种子）。
+        return SeedOutcome::Deferred {
+            reason:
+                "the runtime reports neither output channels nor input streams; nothing was written"
+                    .to_string(),
+        };
+    }
+    match state.model().save(seeded) {
+        Ok(saved) => SeedOutcome::Seeded {
+            content: saved.content.len(),
+            channels: saved.channels.len(),
+        },
+        Err(error) => SeedOutcome::Failed {
+            reason: error.message(),
+        },
+    }
+}
+
+/// 种子的运行期来源（拿不到 -> `Deferred`，原因取自探测）。
+fn seed_runtime(state: &DaemonState) -> Result<Runtime, SeedOutcome> {
+    let (runtime, reasons) = probe_runtime(state);
+    match runtime {
+        Some(runtime) => Ok(runtime),
+        None => Err(SeedOutcome::Deferred {
+            reason: reasons.get("runtime").cloned().unwrap_or_else(|| {
+                "the runtime format (block_frames/sample_rate/channels) is unknown".to_string()
+            }),
+        }),
+    }
 }
 
 /// 按流表把内容声道展开成 c0..（只取落在输入总线宽度内的槽位）。

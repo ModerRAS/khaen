@@ -199,3 +199,72 @@ async fn routing_falls_back_to_the_decoded_plan_when_channels_status_fails() {
     assert!(!reasons.contains_key("rows"), "{body}");
     assert!(!reasons.contains_key("columns"), "{body}");
 }
+
+// ---------------------------------------------------------------------------
+// ⑤ 新装（全新状态目录）+ rt-host 可达：inputs 按运行期流表只读推导，PUT c0 能落地
+//    （0.1.92 的 P0：inputs=[]，PUT 任何格子 422 `known: []`，新装建不起路由矩阵）
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn fresh_state_dir_can_route_a_runtime_content_channel() {
+    let fake =
+        FakeTransport::with_rt_status_and_channels(rt_status("graph-fresh"), channels_status(2, 2));
+    let link = support::injected_link(Arc::clone(&fake));
+    // 自动 setup/login 的服务；model.json 由本测试自己检查（daemon 测试进程不跑 main 的种子线程）。
+    let server = support::spawn_with_link(link, None).await;
+    let model_path = server.state_dir.join("model.json");
+
+    // 1) GET /api/routing：磁盘上还没有 model.json，inputs 仍按**同一份** channels_status 推导。
+    let response = support::request(&server, "GET", "/api/routing").await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json();
+    assert_eq!(body["inputs"].as_array().map(Vec::len), Some(2), "{body}");
+    assert_eq!(body["inputs"][0]["id"], json!("c0"));
+    assert_eq!(body["inputs"][0]["source"], json!("bus:0"));
+    assert_eq!(body["inputs"][1]["id"], json!("c1"));
+    assert!(
+        body["reasons"]["inputs"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("首次写入路由时会落盘")),
+        "derived inputs must be explained: {body}"
+    );
+    // 推导只补“有哪些输入”，不补任何连接：空 cells 仍然是静音。
+    assert_eq!(body["cells"], json!([]));
+    assert!(!model_path.exists(), "GET must not write model.json");
+    // 一次 GET 仍然只发 status + channels_status 两个控制请求（复用同一份文档，不额外往返）。
+    let ops: Vec<String> = fake
+        .calls()
+        .iter()
+        .filter_map(|call| call["op"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(ops, vec!["status", "channels_status"], "{body}");
+
+    // 2) PUT c0 -> motu:0：0.1.92 这里是 422 `known: []`；现在必须 200 并把内容声道落盘。
+    let response = support::request_json(
+        &server,
+        "PUT",
+        "/api/routing",
+        &json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true }] })
+            .to_string(),
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json();
+    assert_eq!(body["cells"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["cells"][0]["in_channel"], json!("c0"));
+    assert_eq!(body["cells"][0]["out_channel"], json!("motu:0"));
+    assert_eq!(body["config_version"], json!(1));
+
+    // 3) 落盘：model.json 里 content_channels 已持久化（不是只活在内存里）。
+    let raw = std::fs::read(&model_path).expect("the first routing write persists model.json");
+    let stored: Value = serde_json::from_slice(&raw).expect("model.json json");
+    let ids: Vec<Value> = stored["content_channels"]
+        .as_array()
+        .expect("content channels")
+        .iter()
+        .map(|content| content["id"].clone())
+        .collect();
+    assert_eq!(ids, vec![json!("c0"), json!("c1")]);
+    assert_eq!(stored["cells"].as_array().map(Vec::len), Some(1));
+    assert_eq!(stored["cells"][0]["in_channel"], json!("c0"));
+}
