@@ -17,7 +17,7 @@ import {
   type ChannelAttrsSnapshot
 } from '@/api/channelAttrs'
 import { ApiError } from '@/api/client'
-import SpeakerTestButton from '@/components/channelAttrs/SpeakerTestButton.vue'
+import SpeakerTestCard from '@/components/channelAttrs/SpeakerTestCard.vue'
 
 const { t } = useI18n({ useScope: 'global' })
 const router = useRouter()
@@ -196,7 +196,6 @@ onMounted(load)
           <th>{{ t('attrsPanel.colHpf') }}</th>
           <th>{{ t('attrsPanel.colLpf') }}</th>
           <th>{{ t('attrsPanel.colSource') }}</th>
-          <th>{{ t('attrsPanel.colTest') }}</th>
         </tr>
       </thead>
       <tbody>
@@ -251,7 +250,6 @@ onMounted(load)
           <td class="k-mono">{{ filterText(row.attr?.hpf_type ?? null, row.attr?.hpf_hz ?? null) }}</td>
           <td class="k-mono">{{ filterText(row.attr?.lpf_type ?? null, row.attr?.lpf_hz ?? null) }}</td>
           <td class="k-dim">{{ row.attr?.source ?? t('attrsPanel.unknown') }}</td>
-          <td><SpeakerTestButton :dac="row.index ?? -1" /></td>
         </tr>
       </tbody>
     </table>
@@ -265,6 +263,8 @@ onMounted(load)
         </button>
       </div>
     </div>
+
+    <SpeakerTestCard :rows="visibleRows" />
 
     <p class="k-small k-dim foot">{{ t('attrsPanel.footDelay') }}</p>
     <p class="k-small k-dim foot">{{ t('attrsPanel.footFilters') }}</p>

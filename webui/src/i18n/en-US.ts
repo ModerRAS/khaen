@@ -6,9 +6,13 @@ import type { Messages } from './zh-CN'
 
 const messages: Messages = {
   speakerTestUi: {
-    test: 'Test',
+    cardTitle: 'Speaker test',
+    cardHint: 'click once to play 2 s of -30 dBFS noise; only one speaker sounds at a time.',
+    testAll: 'Test all in order',
+    stopAll: 'Stop',
+    play: 'Play',
     stop: 'Stop',
-    hint: 'play 2 s of -30 dBFS noise to identify this speaker',
+    unassigned: 'unassigned',
     busy: 'calibration is running; try again later',
     notWired: 'speaker test is not wired: {reason}',
     failed: 'test failed',
