@@ -12,8 +12,6 @@
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Refresh } from '@element-plus/icons-vue'
-import PageHeader from '@/components/PageHeader.vue'
-import PanelCard from '@/components/PanelCard.vue'
 import { ElMessage } from 'element-plus'
 import { ApiClient, ApiError } from '@/api/client'
 import { fetchBass, writeBassRebase, type BassRelation, type BassSnapshot } from '@/api/bass'
@@ -164,24 +162,16 @@ onMounted(load)
 
 <template>
   <div class="page">
-    <PageHeader title-key="nav.bass" subtitle-key="bassPage.subtitle">
-      <template #actions>
-        <span v-if="snapshot && snapshot.configVersion !== null" class="meta">
-          {{ t('bassPage.version', { version: snapshot.configVersion }) }}
-        </span>
-        <span class="meta" :class="{ 'meta--warn': sampleRateUnknown }">
-          {{
-            snapshot && snapshot.sampleRate !== null
-              ? t('bassPage.sampleRate', { hz: snapshot.sampleRate })
-              : t('bassPage.sampleRateUnknown')
-          }}
-        </span>
-        <el-button size="small" :loading="loading" @click="load">
-          <el-icon v-if="!loading"><Refresh /></el-icon>
-          <span>{{ t('common.refresh') }}</span>
-        </el-button>
-      </template>
-    </PageHeader>
+    <header class="k-pagehead">
+      <h1>{{ t('bassPage.title') }}</h1>
+      <div class="sub">{{ t('bassPage.sub') }}</div>
+      <span class="k-spacer" />
+      <span v-if="sampleRateUnknown" class="k-badge warn">{{ t('bassPage.sampleRateUnknown') }}</span>
+      <span class="k-own">{{ t('bassPage.editable') }}</span>
+      <button class="k-btn k-btn--sm ghost" type="button" :disabled="loading" @click="load">
+        <el-icon v-if="!loading"><Refresh /></el-icon>
+      </button>
+    </header>
 
     <p v-if="loading && snapshot === null" class="muted">{{ t('bassPage.loading') }}</p>
     <p v-else-if="error !== null" class="error">{{ t('bassPage.failed', { reason: error }) }}</p>
@@ -189,13 +179,14 @@ onMounted(load)
     <template v-else-if="snapshot !== null">
       <p v-if="sampleRateUnknown" class="notice">{{ t('bassPage.sampleRateHint') }}</p>
 
-      <PanelCard :title-key="'bassPage.pairs.title'" truth="actual">
-        <div v-if="snapshot.crossovers.length === 0" class="empty">
-          <p class="empty__title">{{ t('bassPage.pairs.empty') }}</p>
-          <p class="empty__hint">{{ t('bassPage.pairs.emptyHint') }}</p>
+      <section class="k-card">
+      <h3>{{ t('bassPage.pairs.title') }}</h3>
+        <div v-if="snapshot.crossovers.length === 0" class="k-empty">
+          <p class="t">{{ t('bassPage.pairs.empty') }}</p>
+          <p class="h">{{ t('bassPage.pairs.emptyHint') }}</p>
         </div>
         <div v-else class="scroll">
-          <table class="tbl">
+          <table class="k-table">
             <thead>
               <tr>
                 <th>{{ t('bassPage.pairs.fc') }}</th>
@@ -226,14 +217,15 @@ onMounted(load)
             </tbody>
           </table>
         </div>
-      </PanelCard>
+      </section>
 
-      <PanelCard :title-key="'bassPage.roles.title'" truth="actual">
-        <div v-if="snapshot.roleCrossovers.length === 0" class="empty">
-          <p class="empty__title">{{ t('bassPage.roles.empty') }}</p>
+      <section class="k-card">
+      <h3>{{ t('bassPage.roles.title') }}</h3>
+        <div v-if="snapshot.roleCrossovers.length === 0" class="k-empty">
+          <p class="t">{{ t('bassPage.roles.empty') }}</p>
         </div>
         <div v-else class="scroll">
-          <table class="tbl">
+          <table class="k-table">
             <thead>
               <tr>
                 <th>{{ t('bassPage.roles.role') }}</th>
@@ -285,15 +277,16 @@ onMounted(load)
             </tbody>
           </table>
         </div>
-      </PanelCard>
+      </section>
 
-      <PanelCard :title-key="'bassPage.relations.title'" truth="actual">
-        <div v-if="snapshot.relations.length === 0" class="empty">
-          <p class="empty__title">{{ t('bassPage.relations.empty') }}</p>
-          <p class="empty__hint">{{ t('bassPage.relations.emptyHint') }}</p>
+      <section class="k-card">
+      <h3>{{ t('bassPage.relations.title') }}</h3>
+        <div v-if="snapshot.relations.length === 0" class="k-empty">
+          <p class="t">{{ t('bassPage.relations.empty') }}</p>
+          <p class="h">{{ t('bassPage.relations.emptyHint') }}</p>
         </div>
         <div v-else class="scroll">
-          <table class="tbl">
+          <table class="k-table">
             <thead>
               <tr>
                 <th>{{ t('bassPage.relations.from') }}</th>
@@ -318,11 +311,12 @@ onMounted(load)
             </tbody>
           </table>
         </div>
-      </PanelCard>
+      </section>
 
-      <PanelCard :title-key="'bassPage.suggestion.title'" truth="notWired">
+      <section class="k-card">
+      <h3>{{ t('bassPage.suggestion.title') }}</h3>
         <p class="muted">{{ t('bassPage.suggestion.unavailable') }}</p>
-      </PanelCard>
+      </section>
 
       <p class="muted">{{ t('bassPage.write.hint') }}</p>
     </template>

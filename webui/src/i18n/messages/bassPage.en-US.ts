@@ -2,6 +2,9 @@
 
 const messages = {
   bassPage: {
+    title: 'Bass assignment',
+    sub: 'Answers «whose bass goes to which sub», plus crossover points and low-cut',
+    editable: 'Editable',
     subtitle:
       'Bass assignment: channel-pair crossovers, role-level designs and sub relations. Data comes from /api/bass; when the sample rate is unknown every latency shows "pending" instead of assuming 48 kHz. This page is read-only for now.',
     version: 'config version {version}',

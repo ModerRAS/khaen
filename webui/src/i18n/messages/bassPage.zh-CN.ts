@@ -2,6 +2,9 @@
 
 const messages = {
   bassPage: {
+    title: '低音分配',
+    sub: '只回答「谁的低音进哪只炮」，以及分频点、低切在哪',
+    editable: '可编辑',
     subtitle:
       '低音分配：通道对分频、角色级设计、低音关系。数据来自 /api/bass；采样率未知时延迟一律显示「待定」，不假设 48 kHz。本页当前只读，写入尚未接入。',
     version: '配置版本 {version}',

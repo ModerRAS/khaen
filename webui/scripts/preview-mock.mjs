@@ -38,9 +38,32 @@ const API = {
     schema: 'khaen-bass/v1',
     version: 7,
     config_version: 7,
-    crossovers: [],
-    role_crossovers: [],
-    relations: [],
+    crossovers: [
+      {
+        id: 'motu:0|motu:1',
+        fc_hz: 80,
+        low: { channel: 'motu:0', family: 'LR', mode: 'iir', order: 4, taps: null },
+        high: { channel: 'motu:1', family: 'LR', mode: 'iir', order: 4, taps: null }
+      },
+      {
+        id: 'motu:0|motu:3',
+        fc_hz: 80,
+        low: { channel: 'motu:0', family: 'LR', mode: 'iir', order: 4, taps: null },
+        high: { channel: 'motu:3', family: 'LR', mode: 'fir', order: 4, taps: 1024 }
+      }
+    ],
+    role_crossovers: [
+      {
+        role: 'C', channel_id: null, mode: 'iir', taps: null,
+        hpf_hz: 80, hpf_type: 'LR4', lpf_hz: 0, lpf_type: 'LR4',
+        dc_blocker_hz: null, latency_ms: null, auto_invert: true, source: 'manual'
+      }
+    ],
+    relations: [
+      { from_role: 'L', to_sub: 'SW-A', enabled: true },
+      { from_role: 'R', to_sub: 'SW-B', enabled: true },
+      { from_role: 'C', to_sub: 'SW-A', enabled: false }
+    ],
     calibration_suggestion: null,
     sample_rate: 48000,
     reasons: {}
