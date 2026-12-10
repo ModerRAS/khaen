@@ -5,7 +5,7 @@
  * /routing（路由矩阵，可编辑两阶段）、/layout（内容布局，可编辑两阶段）、/speakers（音频映射/Speaker Layout）、
  * /format（音频格式）、
  * /channels（方案与声道）、/calibration（校准列表）、
- * /calibration/wizard（8 步向导）、/calibration/jobs/:id（job 详情）、/system（系统信息）、/system/logs（日志）。
+ * /system（系统信息）、/system/logs（日志）。
  * 菜单里已没有灰显页面；未注册的深链由 catch-all 重定向回 /（后续里程碑接入时再补 route record）。
  *
  * 守卫（M1 起真实生效）：
@@ -27,8 +27,6 @@ import FormatView from '@/views/FormatView.vue'
 import Aes67View from '@/views/Aes67View.vue'
 import RoutingView from '@/views/RoutingView.vue'
 import CalibrationView from '@/views/CalibrationView.vue'
-import CalibrationWizardView from '@/views/CalibrationWizardView.vue'
-import CalibrationJobView from '@/views/CalibrationJobView.vue'
 import SystemView from '@/views/SystemView.vue'
 import SystemLogsView from '@/views/SystemLogsView.vue'
 import { ensureSession, setUnauthorizedHandler } from '@/stores/session'
@@ -155,18 +153,6 @@ const routes: RouteRecordRaw[] = [
         name: 'calibration',
         component: CalibrationView,
         meta: { requiresAuth: true, titleKey: 'nav.calibration' }
-      },
-      {
-        path: 'calibration/wizard',
-        name: 'calibration-wizard',
-        component: CalibrationWizardView,
-        meta: { requiresAuth: true, titleKey: 'calibration.wizard.pageTitle' }
-      },
-      {
-        path: 'calibration/jobs/:id',
-        name: 'calibration-job',
-        component: CalibrationJobView,
-        meta: { requiresAuth: true, titleKey: 'calibration.job.pageTitle' }
       },
       {
         path: 'system',

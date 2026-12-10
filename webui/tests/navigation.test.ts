@@ -70,7 +70,7 @@ test('every sidebar item has a registered route and a paired i18n title', () => 
   }
 })
 
-test('the five semantic surfaces and auxiliary pages are all registered', () => {
+test('the twelve redesign pages are all registered', () => {
   const names = parseRouteNames()
   for (const expected of [
     'overview',
@@ -83,8 +83,6 @@ test('the five semantic surfaces and auxiliary pages are all registered', () => 
     'attrs',
     'format',
     'calibration',
-    'calibration-wizard',
-    'calibration-job',
     'system',
     'logs'
   ]) {
