@@ -27,6 +27,44 @@ const loading = ref(false)
 const error = ref<string | null>(null)
 const showUnassigned = ref(true)
 
+/**
+ * 延迟 / 电平的本地草稿：可编辑、可撤销、有「N 项改动」计数。
+ * 但 daemon 没有属性写入端点（docs/API.md 无 /api/attrs），所以「应用」如实禁用——
+ * 不把本地改动伪装成已生效。
+ */
+const edits = ref<Record<string, { delay_ms: number | null; level_db: number | null }>>({})
+
+function edited(row: ChannelAttrRow, field: 'delay_ms' | 'level_db'): number | null {
+  const mine = edits.value[row.id]
+  if (mine !== undefined) return mine[field]
+  return (row.attr?.[field] ?? null)
+}
+
+function setEdit(row: ChannelAttrRow, field: 'delay_ms' | 'level_db', raw: string): void {
+  const parsed = raw.trim() === '' ? null : Number(raw)
+  const value = parsed === null || Number.isFinite(parsed) ? parsed : (row.attr?.[field] ?? null)
+  const base = edits.value[row.id] ?? {
+    delay_ms: row.attr?.delay_ms ?? null,
+    level_db: row.attr?.level_db ?? null
+  }
+  edits.value = { ...edits.value, [row.id]: { ...base, [field]: value } }
+}
+
+const changeCount = computed<number>(() => {
+  let count = 0
+  for (const row of rows.value) {
+    const mine = edits.value[row.id]
+    if (mine === undefined) continue
+    if (mine.delay_ms !== (row.attr?.delay_ms ?? null)) count += 1
+    if (mine.level_db !== (row.attr?.level_db ?? null)) count += 1
+  }
+  return count
+})
+
+function undoEdits(): void {
+  edits.value = {}
+}
+
 /** 触屏没有 hover：点单元格用 bottom sheet 展示同一份说明（与 title 文本一致）。 */
 const sheet = ref<{ title: string; lines: string[] } | null>(null)
 
@@ -72,8 +110,9 @@ function delayTooltip(row: ChannelAttrRow): string {
   return t('attrsPanel.latencyTooltip', { ms: latency.toFixed(1) })
 }
 
-function numText(value: number | null, digits = 1): string {
-  return value === null ? t('attrsPanel.unknown') : value.toFixed(digits)
+/** 输入框占位：值未知时写「未知」，不显示成 0。 */
+function editPlaceholder(value: number | null): string {
+  return value === null ? t('attrsPanel.unknown') : ''
 }
 
 function filterText(type: string | null, hz: number | null): string {
@@ -131,8 +170,8 @@ onMounted(load)
         <span>{{ t('attrsPanel.showUnassigned') }}</span>
       </label>
       <span class="k-spacer" />
-      <span class="k-small k-dim">{{ t('attrsPanel.changes', { count: 0 }) }}</span>
-      <button class="k-btn k-btn--sm" type="button" disabled :title="t('attrsPanel.noWriteApi')">
+      <span class="k-small k-dim">{{ t('attrsPanel.changes', { count: changeCount }) }}</span>
+      <button class="k-btn k-btn--sm" type="button" :disabled="changeCount === 0" @click="undoEdits">
         {{ t('attrsPanel.undo') }}
       </button>
       <button class="k-btn primary k-btn--sm" type="button" disabled :title="t('attrsPanel.noWriteApi')">
@@ -187,12 +226,28 @@ onMounted(load)
           >
             {{ row.attr === null || row.attr.polarity_effective === null ? t('attrsPanel.unknown') : row.attr.polarity_effective > 0 ? '+1' : '−1' }}
           </td>
-          <td
-            class="k-mono tap"
-            :title="delayTooltip(row)"
-            @click="openSheet(t('attrsPanel.colDelay'), delayTooltip(row))"
-          >{{ numText(row.attr?.delay_ms ?? null, 2) }}</td>
-          <td class="k-mono">{{ numText(row.attr?.level_db ?? null, 1) }}</td>
+          <td class="k-mono edit-cell">
+            <input
+              class="edit-input"
+              type="number"
+              step="0.01"
+              :value="edited(row, 'delay_ms') ?? ''"
+              :placeholder="editPlaceholder(row.attr?.delay_ms ?? null)"
+              :title="delayTooltip(row)"
+              @input="setEdit(row, 'delay_ms', ($event.target as HTMLInputElement).value)"
+              @click="openSheet(t('attrsPanel.colDelay'), delayTooltip(row))"
+            />
+          </td>
+          <td class="k-mono edit-cell">
+            <input
+              class="edit-input"
+              type="number"
+              step="0.1"
+              :value="edited(row, 'level_db') ?? ''"
+              :placeholder="editPlaceholder(row.attr?.level_db ?? null)"
+              @input="setEdit(row, 'level_db', ($event.target as HTMLInputElement).value)"
+            />
+          </td>
           <td class="k-mono">{{ filterText(row.attr?.hpf_type ?? null, row.attr?.hpf_hz ?? null) }}</td>
           <td class="k-mono">{{ filterText(row.attr?.lpf_type ?? null, row.attr?.lpf_hz ?? null) }}</td>
           <td class="k-dim">{{ row.attr?.source ?? t('attrsPanel.unknown') }}</td>
@@ -234,5 +289,18 @@ onMounted(load)
 .tag--warn { border-color: var(--khaen-danger); color: var(--khaen-danger); }
 .foot { margin: 0; }
 .tap { cursor: pointer; }
+.edit-cell { padding: 2px 4px; }
+.edit-input {
+  width: 76px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--khaen-border);
+  background: var(--khaen-bg);
+  color: var(--khaen-text);
+  font-family: var(--khaen-font-mono);
+  font-size: 12px;
+  text-align: right;
+}
+.edit-input:focus { outline: 1px solid var(--khaen-border-strong); }
 .error { color: var(--khaen-danger); }
 </style>
