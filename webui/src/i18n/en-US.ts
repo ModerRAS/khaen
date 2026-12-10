@@ -1652,6 +1652,50 @@ const messages: Messages = {
     }
   },
   devicesPage: {
+    v2: {
+      editable: 'editable',
+      input: {
+        title: 'Input pools',
+        candidates: 'join one or more capture devices (ALSA card / AES67 stream)',
+        desc: 'a multi-channel card usually has a dozen inputs; every joined input appears in the content-channel mapping',
+        colPool: 'input pool',
+        colChannels: 'channels',
+        colContent: 'content channel',
+        colName: 'name (editable)',
+        nameHint: 'daemon has no rename endpoint yet',
+        aes67: 'AES67 input streams · {count} ch',
+        deviceUnknown: 'device not detected'
+      },
+      output: {
+        title: 'Output devices to join',
+        source: 'ALSA devices detected by the daemon',
+        unknown: 'unknown device',
+        channelsRate: '· {channels} ch · {rate}',
+        joined: 'joined',
+        moreNote: 'the daemon manages one output device today; adding a second one needs a device-discovery API first.',
+        joinedCount: '{used} / {total} channels joined'
+      },
+      mapping: {
+        title: 'Joined output pools',
+        desc: 'pick a layout preset to fill roles, then adjust row by row; changing roles needs a hot reconfig',
+        colPool: 'output pool',
+        colChannel: 'channel',
+        colRole: 'role',
+        colName: 'name (editable)',
+        nameHint: 'role comes from the audio mapping',
+        unassigned: 'unassigned'
+      },
+      preset: {
+        label: 'layout preset',
+        clear: 'Clear roles',
+        changes: '{count} changes',
+        apply: 'Apply and hot reconfig',
+        discard: 'Discard',
+        applied: 'applied ({count} changes)',
+        prepareFailed: 'prepare failed: the daemon returned no draft',
+        applyFailed: 'apply failed: the draft did not take effect'
+      }
+    },
     subtitle: 'Answers only «which devices exist and how many lanes each has»',
     subtitleHint: 'Read-only: channel count, format and sample rate for the output sinks (MOTU physical outputs) and input sinks (AES67 receive), plus the channel → role mapping. Data comes from GET /api/motu, /api/channels and /api/status.',
     actions: {

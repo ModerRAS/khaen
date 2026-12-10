@@ -89,7 +89,28 @@ export const channels = {
       },
       attr_missing_reason: {}
     }
-  })
+  }),
+  output: { channels: 22, dac_map: Array.from({ length: 22 }, (_unused, index) => (index < 10 ? index : null)) },
+  input: {
+    channels: 10,
+    map: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    source: 'aes67',
+    sdp_sha256: 'ab'.repeat(32)
+  },
+  device: {
+    name: 'hw:CARD=UltraLite-mk5',
+    state: 'running',
+    probe: { available: true, sample_rate: 48000, channels: 22, reason: null }
+  },
+  format: {
+    channels: 22,
+    sample_rate: 48000,
+    block_frames: 128,
+    plan_rate: 48000,
+    device: 'hw:CARD=UltraLite-mk5',
+    source: 'rt-host'
+  },
+  runtime_mode: 'aes67'
 }
 
 export const limits = {

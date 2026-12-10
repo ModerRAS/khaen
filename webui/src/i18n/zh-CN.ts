@@ -1648,6 +1648,50 @@ const messages = {
     }
   },
   devicesPage: {
+    v2: {
+      editable: '可编辑',
+      input: {
+        title: '输入汇',
+        candidates: '可加入多个采集设备（ALSA 卡 / AES67 流）',
+        desc: '一块多通道声卡通常有十几路输入；加入后每个输入通道都会出现在内容声道映射里',
+        colPool: '输入汇',
+        colChannels: '通道',
+        colContent: '内容声道',
+        colName: '名称（可改）',
+        nameHint: 'daemon 未提供重命名接口',
+        aes67: 'AES67 输入流 · {count} 声道',
+        deviceUnknown: '设备未识别'
+      },
+      output: {
+        title: '可加入的输出设备',
+        source: '后端探测到的 ALSA 设备',
+        unknown: '未识别设备',
+        channelsRate: '· {channels} 通道 · {rate}',
+        joined: '已加入',
+        moreNote: '当前 daemon 只管理一台输出设备；添加第二台需要后端先提供设备发现接口。',
+        joinedCount: '已加入 {used} / {total} 通道'
+      },
+      mapping: {
+        title: '已加入的输出汇',
+        desc: '选一个布局预设自动填角色，之后可逐行改；改角色要热重配',
+        colPool: '输出汇',
+        colChannel: '通道',
+        colRole: '角色',
+        colName: '名称（可改）',
+        nameHint: '角色由音频映射决定',
+        unassigned: '未分配'
+      },
+      preset: {
+        label: '布局预设',
+        clear: '清空角色',
+        changes: '{count} 项改动',
+        apply: '应用并热重配',
+        discard: '放弃',
+        applied: '已应用（{count} 项改动）',
+        prepareFailed: '准备失败：后端没有给出草稿',
+        applyFailed: '应用失败：草稿未生效'
+      }
+    },
     subtitle: '只回答「有哪些设备、各几路」',
     subtitleHint: '只读：输出汇（MOTU 物理输出）与输入汇（AES67 接收）的通道数、格式与采样率，以及通道 → 角色映射。数据来自 GET /api/motu、GET /api/channels 与 GET /api/status。',
     actions: {
