@@ -54,7 +54,17 @@ pub struct ChannelArrival {
     pub channel: String,
     /// 相对到达时间（秒）。`None` = 测不到。
     pub arrival_seconds: Option<f64>,
-    /// 该通道当前已生效的延迟（毫秒）。
+    /// 该通道**用户/上次校准设置的**延迟（毫秒），唯一正确来源是 `model.hot.delay_ms`。
+    ///
+    /// # 不能拿这两个代替（都算错）
+    ///
+    /// - **`channels[].attr.latency_ms`**：那是**分频延迟**（IIR=0，FIR=群延迟），
+    ///   不是用户延迟。拿它当 current 会**重复计算**——FIR 通道的群延迟会被再补一遍。
+    /// - **`plan.protection.delay_samples`**：那是「已含对齐补偿后的总数」，
+    ///   同样不能当用户延迟用。
+    ///
+    /// 本模块只负责算「在现有基础上还要加多少」，不负责解释延迟从哪来；
+    /// 调用方喂错，结果就是错的，而且不会报错。
     pub current_delay_ms: f64,
     /// 是否有该通道的 plant 数据。
     pub plant_present: bool,
@@ -969,6 +979,32 @@ impl CalibrationApplyPlan {
 /// 所以这里直接钉 32——超了 admission 会拒，不如在这里先说清楚。
 pub const MAX_MODAL_BANDS_PER_CHANNEL: usize = 32;
 
+/// 校准产物的**诊断**块（可选，compile 侧可忽略）。
+///
+/// 存在的理由：`all_passed` 里有一条是「没有缺口带」，但只给一个计数的话，
+/// 判定结论追不到「具体是哪个频段没人管」。所以缺口必须**逐条**带出：
+/// channel / f_lo_hz / f_hi_hz / why。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalibrationDiagnostics {
+    /// 带数覆盖统计。
+    pub band_coverage: BandCoverage,
+    /// 未参与判定的频带（**逐条**，不是计数）。
+    pub excluded_bands: ExcludedBands,
+    /// 判定阈值（经验值，未在本房间标定）。
+    pub thresholds: PairSumLimits,
+}
+
+impl CalibrationDiagnostics {
+    /// 缺口带（逐条）。
+    pub fn gap_bands(&self) -> Vec<&crate::crossover::ExcludedBand> {
+        self.excluded_bands
+            .bands()
+            .iter()
+            .filter(|band| band.why == crate::crossover::ExcludedReason::Gap)
+            .collect()
+    }
+}
+
 /// 一次校准的完整产物。
 ///
 /// # schema 是约定，不是建议
@@ -992,6 +1028,8 @@ pub struct CalibrationArtifact {
     pub config_fingerprint: String,
     /// 额外说明（延迟建议里的 notes 之外再补充的）。
     pub notes: Vec<String>,
+    /// 可选诊断（分频对判定与缺口带逐条；compile 侧可忽略）。
+    pub diagnostics: Option<CalibrationDiagnostics>,
 }
 
 impl CalibrationArtifact {
@@ -1008,9 +1046,16 @@ impl CalibrationArtifact {
             modal_eq,
             config_fingerprint: config_fingerprint.into(),
             notes: Vec::new(),
+            diagnostics: None,
         };
         artifact.validate()?;
         Ok(artifact)
+    }
+
+    /// 附上诊断块（分频对判定与缺口带逐条）。
+    pub fn with_diagnostics(mut self, diagnostics: CalibrationDiagnostics) -> Self {
+        self.diagnostics = Some(diagnostics);
+        self
     }
 
     /// 前置校验：schema 里每个"必须可信"的字段都要过。
@@ -1180,13 +1225,55 @@ impl CalibrationArtifact {
         let mut notes: Vec<String> = self.delay.notes.clone();
         notes.extend(self.notes.iter().cloned());
         out.push_str(&format!(
-            "  \"notes\": [{}]\n",
+            "  \"notes\": [{}],\n",
             notes
                 .iter()
                 .map(|note| format!("\"{}\"", escape(note)))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+        // 可选诊断：缺口带**逐条**列出，不只给计数
+        match &self.diagnostics {
+            None => out.push_str("  \"diagnostics\": null\n"),
+            Some(diagnostics) => {
+                out.push_str("  \"diagnostics\": {\n");
+                out.push_str(&format!(
+                    "    \"band_coverage\": {{\"single\": {}, \"pair\": {}, \"gap\": {}, \"total\": {}}},\n",
+                    diagnostics.band_coverage.single,
+                    diagnostics.band_coverage.pair,
+                    diagnostics.band_coverage.gap,
+                    diagnostics.band_coverage.total()
+                ));
+                out.push_str(&format!(
+                    "    \"thresholds\": {{\"band_octaves\": {}, \"max_flatness_db\": {}, \"max_deviation_db\": {}, \"max_phase_error_deg\": {}, \"calibrated\": false}},\n",
+                    num(diagnostics.thresholds.band_octaves),
+                    num(diagnostics.thresholds.max_flatness_db),
+                    num(diagnostics.thresholds.max_deviation_db),
+                    num(diagnostics.thresholds.max_phase_error_deg)
+                ));
+                out.push_str("    \"excluded_bands\": [");
+                let bands = diagnostics.excluded_bands.bands();
+                if !bands.is_empty() {
+                    out.push('\n');
+                    for (index, band) in bands.iter().enumerate() {
+                        out.push_str(&format!(
+                            "      {{\"channel\": \"{}\", \"f_lo_hz\": {}, \"f_hi_hz\": {}, \"why\": \"{}\"}}",
+                            escape(&band.channel),
+                            num(band.f_lo_hz),
+                            num(band.f_hi_hz),
+                            band.why.as_str()
+                        ));
+                        if index + 1 < bands.len() {
+                            out.push(',');
+                        }
+                        out.push('\n');
+                    }
+                    out.push_str("    ");
+                }
+                out.push_str("]\n");
+                out.push_str("  }\n");
+            }
+        }
         out.push('}');
         out
     }
@@ -1818,5 +1905,59 @@ mod tests {
             !json.contains("\"bands\": [["),
             "bands 被多套了一层\n{json}"
         );
+    }
+
+    #[test]
+    fn diagnostics_list_gap_bands_individually_not_as_a_count() {
+        use crate::crossover::{ExcludedBand, ExcludedBands, ExcludedReason};
+
+        let mut artifact = sample_artifact();
+        let diagnostics = CalibrationDiagnostics {
+            band_coverage: BandCoverage {
+                single: 8,
+                pair: 2,
+                gap: 2,
+            },
+            excluded_bands: ExcludedBands::new(vec![
+                ExcludedBand {
+                    channel: "motu:0".to_string(),
+                    f_lo_hz: 40.0,
+                    f_hi_hz: 50.0,
+                    why: ExcludedReason::Gap,
+                },
+                ExcludedBand {
+                    channel: "motu:7".to_string(),
+                    f_lo_hz: 50.0,
+                    f_hi_hz: 63.0,
+                    why: ExcludedReason::Gap,
+                },
+            ]),
+            thresholds: PairSumLimits::default(),
+        };
+        assert_eq!(diagnostics.gap_bands().len(), 2);
+        artifact = artifact.with_diagnostics(diagnostics);
+
+        let json = artifact.to_json();
+        // 逐条：channel / f_lo_hz / f_hi_hz / why 四项都要在
+        for needle in [
+            "\"channel\": \"motu:0\"",
+            "\"f_lo_hz\": 40",
+            "\"f_hi_hz\": 50",
+            "\"why\": \"gap\"",
+            "\"channel\": \"motu:7\"",
+            "\"f_lo_hz\": 50",
+            "\"f_hi_hz\": 63",
+        ] {
+            assert!(json.contains(needle), "缺 {needle} 于\n{json}");
+        }
+        // 阈值必须带「未标定」
+        assert!(json.contains("\"calibrated\": false"), "{json}");
+        assert!(json.contains("\"gap\": 2"), "{json}");
+    }
+
+    #[test]
+    fn artifact_without_diagnostics_emits_null() {
+        let json = sample_artifact().to_json();
+        assert!(json.contains("\"diagnostics\": null"), "{json}");
     }
 }
