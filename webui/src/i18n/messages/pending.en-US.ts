@@ -2,10 +2,10 @@
 
 const messages = {
   pending: {
-    chip: 'Unapplied changes {count}',
+    chip: 'Unapplied changes {count} (local draft)',
     open: 'Open unapplied changes ({count})',
     title: 'Unapplied changes',
-    hint: 'Edits stay in local drafts; nothing is sent until "Apply (takes effect now)", which pushes page by page. khaen has no "saved but inactive" step.',
+    hint: 'Edits live only in a browser-local draft (restored after refresh); nothing reaches the device until "Apply (takes effect now)", which pushes page by page. khaen has no "saved but inactive" step.',
     apply: 'Apply (takes effect now)',
     applying: 'applying…',
     discard: 'Discard all',

@@ -78,14 +78,48 @@ function hasDraft(): boolean {
   return pending.value.size > 0
 }
 
+const DRAFT_KEY = ['khaen', 'draft', 'v1', 'routing'].join('.')
+
+/** 草稿落 localStorage（仅本地草稿，不代表设备已写）。 */
+function persistDraft(): void {
+  try {
+    const cells = [...pending.value.values()].map((cell) => ({ i: cell.in_channel, o: cell.out_channel, g: cell.gain_db, c: cell.connected }))
+    if (cells.length === 0) window.localStorage.removeItem(DRAFT_KEY)
+    else window.localStorage.setItem(DRAFT_KEY, JSON.stringify(cells))
+  } catch {
+    // 忽略隐私模式/配额问题
+  }
+}
+
+function restoreDraft(): void {
+  try {
+    const raw = window.localStorage.getItem(DRAFT_KEY)
+    if (raw === null || pending.value.size > 0) return
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return
+    const next = new Map<string, PendingCell>()
+    for (const item of parsed) {
+      if (item === null || typeof item !== 'object') continue
+      const c = item as { i?: unknown; o?: unknown; g?: unknown; c?: unknown }
+      if (typeof c.i !== 'string' || typeof c.o !== 'string' || typeof c.g !== 'number' || typeof c.c !== 'boolean') continue
+      next.set(cellKey(c.i, c.o), { in_channel: c.i, out_channel: c.o, gain_db: c.g, connected: c.c })
+    }
+    if (next.size > 0) pending.value = next
+  } catch {
+    // 坏草稿忽略
+  }
+}
+
 function markDraft(next: PendingCell): void {
   const copy = new Map(pending.value)
   copy.set(cellKey(next.in_channel, next.out_channel), next)
   pending.value = copy
+  persistDraft()
 }
 
 function clearDraft(): void {
   pending.value = new Map()
+  persistDraft()
 }
 
 /* ------------------------------------------------------------ 行：按流 */
@@ -423,6 +457,7 @@ async function load(): Promise<void> {
   } finally {
     loading.value = false
   }
+  restoreDraft()
 }
 
 function requestId(tag: string): string {

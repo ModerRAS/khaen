@@ -5,7 +5,7 @@
  * 极性显示 effective，tooltip 给出 用户 × 分频 → 生效；latency_ms 是引擎内部延迟，只放 tooltip。
  * 延迟/电平的写入接口 daemon 尚未提供（docs/API.md 无 /api/attrs），所以「应用」如实禁用。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import {
@@ -53,6 +53,7 @@ function setEdit(row: ChannelAttrRow, field: 'delay_ms' | 'level_db', raw: strin
     level_db: row.attr?.level_db ?? null
   }
   edits.value = { ...edits.value, [row.id]: { ...base, [field]: value } }
+  persistDraft()
   publishPending()
 }
 
@@ -107,9 +108,37 @@ const applying = ref(false)
 const progress = ref<{ done: number; total: number } | null>(null)
 const applyError = ref<string | null>(null)
 
+const DRAFT_KEY = ['khaen', 'draft', 'v1', 'attrs'].join('.')
+
+/** 草稿落 localStorage（key 带 schema 版本）；只存本地草稿，绝不代表设备已写。 */
+function persistDraft(): void {
+  try {
+    if (Object.keys(edits.value).length === 0) window.localStorage.removeItem(DRAFT_KEY)
+    else window.localStorage.setItem(DRAFT_KEY, JSON.stringify(edits.value))
+  } catch {
+    // 隐私模式/配额不足：失败不影响使用，只是刷新后不恢复
+  }
+}
+
+function restoreDraft(): void {
+  if (Object.keys(edits.value).length > 0) return
+  try {
+    const raw = window.localStorage.getItem(DRAFT_KEY)
+    if (raw === null) return
+    const parsed: unknown = JSON.parse(raw)
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      edits.value = parsed as Record<string, { delay_ms: number | null; level_db: number | null }>
+      publishPending()
+    }
+  } catch {
+    // 坏草稿直接忽略（不阻塞页面）
+  }
+}
+
 function undoEdits(): void {
   edits.value = {}
   applyError.value = null
+  persistDraft()
   clearPendingLayer('attrs')
 }
 
@@ -206,6 +235,7 @@ async function applyEdits(): Promise<boolean> {
   progress.value = null
   applying.value = false
   edits.value = {}
+  persistDraft()
   await load()
   return true
 }
@@ -315,7 +345,10 @@ async function load(): Promise<void> {
   }
 }
 
-onMounted(load)
+onMounted(async () => {
+  await load()
+  restoreDraft()
+})
 </script>
 
 <template>

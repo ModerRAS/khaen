@@ -151,7 +151,53 @@ watch(baseProfile, (profile) => {
   if (profile === null || presetSeeded.value) return
   presetSeeded.value = true
   presetProfile.value = applyLayoutPreset(profile, '5.1.4')
+  restoreDraft(profile)
 }, { immediate: true })
+
+const DRAFT_KEY = ['khaen', 'draft', 'v1', 'profile'].join('.')
+
+/** 草稿落 localStorage（仅本地草稿，不代表设备已写）。 */
+function persistDraft(): void {
+  try {
+    const draft = presetProfile.value
+    if (draft === null || !presetTouched.value) {
+      window.localStorage.removeItem(DRAFT_KEY)
+      return
+    }
+    const roles = draft.outputs.map((output) => [output.dac, output.role, output.enabled] as const)
+    window.localStorage.setItem(DRAFT_KEY, JSON.stringify(roles))
+  } catch {
+    // 忽略隐私模式/配额问题
+  }
+}
+
+function restoreDraft(base: AudioProfile): void {
+  try {
+    const raw = window.localStorage.getItem(DRAFT_KEY)
+    if (raw === null) return
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed) || parsed.length === 0) return
+    const next = { ...base, outputs: base.outputs.map((output) => ({ ...output })) }
+    let touched = false
+    for (const item of parsed) {
+      if (!Array.isArray(item) || item.length < 2) continue
+      const [dac, role, enabled] = item as [unknown, unknown, unknown]
+      if (typeof dac !== 'number' || typeof role !== 'string') continue
+      const target = next.outputs.find((output) => output.dac === dac)
+      if (target === undefined) continue
+      target.role = role as SpeakerRole
+      target.enabled = enabled === true
+      touched = true
+    }
+    if (touched) {
+      presetProfile.value = next
+      presetTouched.value = true
+      presetId.value = null
+    }
+  } catch {
+    // 坏草稿忽略
+  }
+}
 
 function pickPreset(id: string): void {
   const base = baseProfile.value
@@ -170,6 +216,7 @@ function clearRoles(): void {
     ...base,
     outputs: base.outputs.map((output) => ({ ...output, enabled: false, role: 'None' as const }))
   }
+  persistDraft()
 }
 
 /** daemon 回读的角色（当前实际值，不拿草稿冒充）。 */
@@ -197,12 +244,14 @@ function setRole(dac: number, value: string): void {
     )
   }
   presetId.value = null
+  persistDraft()
 }
 
 function discardPreset(): void {
   presetProfile.value = null
   presetId.value = null
   presetTouched.value = false
+  persistDraft()
 }
 
 async function applyPreset(): Promise<boolean> {
