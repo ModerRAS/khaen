@@ -16,6 +16,7 @@ const messages = {
     apply: 'Apply',
     drop: 'Discard',
     busy: 'Working…',
+    deviceTitle: 'Device volume (MOTU)',
     muteTitle: 'Mute',
     muteSrc: '/api/mute, takes effect immediately',
     muted: 'Muted',

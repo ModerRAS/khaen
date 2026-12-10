@@ -16,6 +16,7 @@ const messages = {
     apply: '应用',
     drop: '放弃',
     busy: '处理中…',
+    deviceTitle: '设备音量（MOTU）',
     muteTitle: '静音',
     muteSrc: '/api/mute，立即生效',
     muted: '已静音',

@@ -359,44 +359,65 @@ export function defaultMap(channels: number): number[] {
   return Array.from({ length: count }, (_, index) => index)
 }
 
+/** 校验问题码：文案由调用方按 i18n 渲染，这里不产出任何用户可见文字。 */
+export type Aes67IssueCode =
+  | 'schema'
+  | 'noStreams'
+  | 'group'
+  | 'port'
+  | 'payloadType'
+  | 'channels'
+  | 'mapLength'
+  | 'mapEntries'
+  | 'duplicateEndpoint'
+
+export interface Aes67Issue {
+  code: Aes67IssueCode
+  /** 第几路流（0 基）；schema/noStreams 没有 */
+  index?: number
+  /** duplicateEndpoint 的端点文本 */
+  endpoint?: string
+  /** schema 的期望值 */
+  expected?: string
+}
+
 /** 校验一份设置（UI 本地早期提示；最终以后端 validation 为准）。 */
-export function validateSettings(settings: Aes67InputSettings): string[] {
-  const errors: string[] = []
+export function validateSettings(settings: Aes67InputSettings): Aes67Issue[] {
+  const issues: Aes67Issue[] = []
   if (settings.schema !== AES67_INPUT_SCHEMA) {
-    errors.push('schema must be ' + AES67_INPUT_SCHEMA)
+    issues.push({ code: 'schema', expected: AES67_INPUT_SCHEMA })
   }
   if (settings.streams.length === 0) {
-    errors.push('at least one stream is required')
+    issues.push({ code: 'noStreams' })
   }
   const endpoints = new Set<string>()
   settings.streams.forEach((stream, index) => {
-    const prefix = 'streams[' + index + ']'
     const octets = stream.group.split('.')
     if (octets.length !== 4 || octets.some((part) => !/^\d+$/.test(part) || Number(part) > 255)) {
-      errors.push(prefix + '.group must be an IPv4 address')
+      issues.push({ code: 'group', index })
     }
     if (!Number.isInteger(stream.port) || stream.port < 1 || stream.port > 65535) {
-      errors.push(prefix + '.port must be 1..=65535')
+      issues.push({ code: 'port', index })
     }
     if (!Number.isInteger(stream.payload_type) || stream.payload_type < 96 || stream.payload_type > 127) {
-      errors.push(prefix + '.payload_type must be 96..=127')
+      issues.push({ code: 'payloadType', index })
     }
     if (!Number.isInteger(stream.channels) || stream.channels < 1 || stream.channels > 8) {
-      errors.push(prefix + '.channels must be 1..=8')
+      issues.push({ code: 'channels', index })
     }
     if (stream.map.length !== stream.channels) {
-      errors.push(prefix + '.map length must equal channels')
+      issues.push({ code: 'mapLength', index })
     }
     if (stream.map.some((slot) => !Number.isInteger(slot) || slot < 0)) {
-      errors.push(prefix + '.map entries must be non-negative integers')
+      issues.push({ code: 'mapEntries', index })
     }
     const endpoint = stream.group + ':' + String(stream.port)
     if (endpoints.has(endpoint)) {
-      errors.push(prefix + ' duplicates endpoint ' + endpoint)
+      issues.push({ code: 'duplicateEndpoint', index, endpoint })
     }
     endpoints.add(endpoint)
   })
-  return errors
+  return issues
 }
 
 /** API 工厂（单测注入假 client）。 */

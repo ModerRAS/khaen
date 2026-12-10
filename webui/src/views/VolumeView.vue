@@ -21,6 +21,12 @@ import {
   setControlMute
 } from '@/stores/control'
 import { refreshStatus, statusState } from '@/stores/status'
+import { controlState } from '@/stores/control'
+import DraftReview from '@/components/control/DraftReview.vue'
+import MotuDeviceCard from '@/components/motu/MotuDeviceCard.vue'
+import MotuVolumeReadback from '@/components/motu/MotuVolumeReadback.vue'
+import MotuVolumeControl from '@/components/motu/MotuVolumeControl.vue'
+import { useMotuPolling } from '@/components/motu/useMotuPolling'
 import type { GainEntry } from '@/api/control'
 
 const { t } = useI18n({ useScope: 'global' })
@@ -28,6 +34,23 @@ const { t } = useI18n({ useScope: 'global' })
 const draftDb = ref(0)
 const appliedDb = ref<number | null>(null)
 const busy = ref(false)
+
+// MOTU 设备音量：设备侧音量（dB）与逐 lane 保护增益是两个东西，页面上必须分开显示。
+const { state: motuState, refresh: refreshMotu } = useMotuPolling()
+
+/** 只认 surface=volume 的草稿，别的页面留下的草稿不在这里渲染。 */
+const volumeDraft = computed(() =>
+  controlState.draft !== null && controlState.draft.surface === 'volume' ? controlState.draft : null
+)
+
+function onRefreshMotu(): void {
+  void refreshMotu()
+}
+
+function onRefreshPage(): void {
+  void refreshStatus()
+  void refreshMotu()
+}
 
 const data = computed(() => statusState.data)
 const muted = computed<boolean | null>(() => data.value?.state.muted ?? null)
@@ -122,7 +145,7 @@ onMounted(() => {
       <div class="sub">{{ t('volumeV2.sub') }}</div>
       <span class="k-spacer" />
       <span class="k-own">{{ t('volumeV2.editable') }}</span>
-      <button class="k-btn k-btn--sm ghost" type="button" :disabled="statusState.refreshing" @click="refreshStatus">
+      <button class="k-btn k-btn--sm ghost" type="button" :disabled="statusState.refreshing" @click="onRefreshPage">
         <el-icon><Refresh /></el-icon>
       </button>
     </header>
@@ -190,6 +213,28 @@ onMounted(() => {
         </div>
       </div>
     </section>
+
+    <section class="k-card motu">
+      <h3>{{ t('volumeV2.deviceTitle') }}</h3>
+      <p class="k-small k-dim motu-note">{{ t('motu.gainsSeparation') }}</p>
+      <MotuDeviceCard
+        :status="motuState.status"
+        :error="motuState.error"
+        :loaded-at="motuState.loadedAt"
+        :busy="motuState.refreshing"
+        @refresh="onRefreshMotu"
+      />
+      <MotuVolumeReadback :status="motuState.status" />
+      <MotuVolumeControl :status="motuState.status" />
+    </section>
+
+    <DraftReview
+      v-if="volumeDraft !== null"
+      :draft="volumeDraft"
+      :busy="busy"
+      @commit="onApply"
+      @abort="onDrop"
+    />
   </div>
 </template>
 
@@ -245,6 +290,16 @@ onMounted(() => {
 
 .mute-state.is-muted {
   color: var(--khaen-danger);
+}
+
+.motu {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.motu-note {
+  margin: 0;
 }
 
 .mute-btn {

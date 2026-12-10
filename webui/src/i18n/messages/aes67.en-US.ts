@@ -48,6 +48,17 @@ export default {
     sapKey: 'SAP key',
     sapAdd: 'Add',
     sapEmpty: 'No SAP sessions discovered yet (the sender may still be announcing; refresh later).',
-    profileUnavailable: 'SDP cannot be parsed into an input profile'
+    profileUnavailable: 'SDP cannot be parsed into an input profile',
+    issue: {
+      schema: 'settings schema is wrong (expected {expected}); reload the page and retry',
+      noStreams: 'at least one input stream is required',
+      group: 'stream {index}: group is not a valid IPv4 address',
+      port: 'stream {index}: port must be 1-65535',
+      payloadType: 'stream {index}: payload type must be 96-127',
+      channels: 'stream {index}: channels must be 1-8',
+      mapLength: 'stream {index}: map length must equal channels',
+      mapEntries: 'stream {index}: map entries must be non-negative integers',
+      duplicateEndpoint: 'stream {index}: reuses the endpoint {endpoint}'
+    }
   }
 }

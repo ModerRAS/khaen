@@ -20,6 +20,7 @@ import {
   createAes67Api,
   sapProfileText,
   validateSettings,
+  type Aes67Issue,
   type Aes67InputSettings,
   type Aes67InputSnapshot,
   type Aes67PutReceipt,
@@ -189,8 +190,22 @@ function addFromSap(session: Aes67SapSession): void {
   })
 }
 
+function issueText(issue: Aes67Issue): string {
+  const vars: Record<string, string> = {}
+  if (issue.index !== undefined) {
+    vars.index = String(issue.index + 1)
+  }
+  if (issue.endpoint !== undefined) {
+    vars.endpoint = issue.endpoint
+  }
+  if (issue.expected !== undefined) {
+    vars.expected = issue.expected
+  }
+  return t('aes67Page.issue.' + issue.code, vars)
+}
+
 function localErrors(): string[] {
-  return validateSettings(draft)
+  return validateSettings(draft).map(issueText)
 }
 
 async function save(apply: boolean): Promise<void> {

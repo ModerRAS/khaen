@@ -48,6 +48,17 @@ export default {
     sapKey: 'SAP key',
     sapAdd: '添加',
     sapEmpty: '未发现 SAP 会话（发送端可能在广播中，稍后刷新）。',
-    profileUnavailable: 'SDP 无法解析为输入描述符'
+    profileUnavailable: 'SDP 无法解析为输入描述符',
+    issue: {
+      schema: '设置结构不对（期望 {expected}），刷新页面后重试',
+      noStreams: '至少要有一路输入流',
+      group: '第 {index} 路：组播地址不是合法的 IPv4',
+      port: '第 {index} 路：端口必须在 1–65535',
+      payloadType: '第 {index} 路：payload type 必须在 96–127',
+      channels: '第 {index} 路：声道数必须在 1–8',
+      mapLength: '第 {index} 路：映射表长度必须等于声道数',
+      mapEntries: '第 {index} 路：映射目标必须是非负整数',
+      duplicateEndpoint: '第 {index} 路：与前面某一路重复使用了 {endpoint}'
+    }
   }
 }

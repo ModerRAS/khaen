@@ -170,18 +170,38 @@ const API = {
     schema: 'khaen-motu/v1',
     detected: true,
     model: 'UltraLite mk5',
-    card_id: 0,
+    card_id: 'UL5L-0123',
     card_index: 0,
     control_reachable: true,
-    reason: null,
-    reason_detail: null,
-    channel_count: 22,
-    channels: [],
+    reason: 'detected',
+    reason_detail: 'ready',
+    channel_count: 2,
+    channels: [
+      { channel: 1, name: 'Main 1', datastore: { key: 'koBusFader', index: 0 } },
+      { channel: 2, name: 'Main 2', datastore: { key: 'koBusFader', index: 1 } }
+    ],
     mute: false,
-    vol: [],
-    state: { sample_rate_hz: 48000 },
+    vol: [
+      { channel: 1, name: 'Main 1', datastore: { key: 'koBusFader', index: 0 }, linear: 1, db: 0 },
+      { channel: 2, name: 'Main 2', datastore: { key: 'koBusFader', index: 1 }, linear: 0.5, db: -6.020599913279624 }
+    ],
+    state: {
+      sample_rate_hz: 48000,
+      main_trim: 31,
+      main_bus_mute: false,
+      device: { model_id: 'UL5L', name: 'UltraLite mk5', version: '1.0.0', api_version: 10 },
+      missing: []
+    },
     read_error: null,
-    write: { status: 'ok', single_key: true, readback: true, two_phase: true, batch: false, max_channels_per_request: 2, reason: null },
+    write: {
+      status: 'wired',
+      single_key: true,
+      readback: true,
+      two_phase: true,
+      batch: false,
+      max_channels_per_request: 2,
+      reason: null
+    },
     not_wired: [],
     reasons: {},
     cache: { age_ms: 400, stale: false, last_error: null }

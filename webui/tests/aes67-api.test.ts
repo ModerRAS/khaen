@@ -28,15 +28,30 @@ test('validateSettings accepts two same-port streams and their maps', () => {
 test('validateSettings rejects duplicate endpoints and map/channel mismatch', () => {
   const duplicate = settings()
   duplicate.streams[1].group = duplicate.streams[0].group
-  assert.ok(validateSettings(duplicate).some((error) => error.includes('duplicates endpoint')))
+  assert.ok(validateSettings(duplicate).some((issue) => issue.code === 'duplicateEndpoint'))
 
   const badMap = settings()
   badMap.streams[0].map.pop()
-  assert.ok(validateSettings(badMap).some((error) => error.includes('map length')))
+  assert.ok(validateSettings(badMap).some((issue) => issue.code === 'mapLength'))
 
   const badGroup = settings()
   badGroup.streams[0].group = '239.69.16'
-  assert.ok(validateSettings(badGroup).some((error) => error.includes('IPv4')))
+  assert.ok(validateSettings(badGroup).some((issue) => issue.code === 'group'))
+})
+
+test('validateSettings never carries user-visible prose: only codes and params', () => {
+  const empty = settings()
+  empty.streams = []
+  empty.schema = 'wrong/v0'
+  const issues = validateSettings(empty)
+  assert.ok(issues.length >= 2)
+  const allowed = new Set(['code', 'index', 'endpoint', 'expected'])
+  for (const issue of issues) {
+    for (const key of Object.keys(issue)) {
+      assert.ok(allowed.has(key), 'unexpected issue field: ' + key)
+    }
+    assert.equal(typeof issue.code, 'string')
+  }
 })
 
 test('defaultMap and SAP profile text never invent a stream map', () => {
