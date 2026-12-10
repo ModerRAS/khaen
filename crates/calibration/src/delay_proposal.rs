@@ -31,6 +31,8 @@
 
 use std::fmt;
 
+use khaen_designer::modal_peq::{ChannelPeq, ModalBand};
+
 use crate::crossover::{BandCoverage, ExcludedBands, PairSumLimits, PairSumVerdict};
 
 /// JSON schema 标识（daemon 端点按它对齐）。
@@ -350,16 +352,19 @@ pub struct CompensationReport {
     pub band_coverage: BandCoverage,
     /// 判定阈值（**原样带出，让人看得见这是经验值**）。
     pub thresholds: PairSumLimits,
+    /// 随本次校准一起落地的载荷（延迟写入 + 模态 EQ + 配置指纹）。
+    pub apply_plan: CalibrationApplyPlan,
 }
 
 impl CompensationReport {
-    /// 装订三部分产物。
+    /// 装订产物。`apply_plan` 由 [`CalibrationApplyPlan::from_proposal`] 生成。
     pub fn new(
         delay_proposal: DelayProposal,
         crossover_pairs: Vec<PairSumVerdict>,
         excluded_bands: ExcludedBands,
         band_coverage: BandCoverage,
         thresholds: PairSumLimits,
+        apply_plan: CalibrationApplyPlan,
     ) -> Self {
         Self {
             delay_proposal,
@@ -367,6 +372,7 @@ impl CompensationReport {
             excluded_bands,
             band_coverage,
             thresholds,
+            apply_plan,
         }
     }
 
@@ -381,6 +387,7 @@ impl CompensationReport {
                 .iter()
                 .all(|channel| !channel.exceeds_limit)
             && self.band_coverage.gap == 0
+            && self.apply_plan.validate().is_ok()
     }
 
     /// 输出 JSON（schema 见模块文档；本 crate 不引入 serde，故手写）。
@@ -444,6 +451,51 @@ impl CompensationReport {
             num(self.thresholds.max_deviation_db),
             num(self.thresholds.max_phase_error_deg)
         ));
+        // 随本次校准一起落地的载荷：配置指纹 / 延迟写入 / 模态 EQ
+        out.push_str(&format!(
+            "  \"config_fingerprint\": \"{}\",\n",
+            escape(&self.apply_plan.config_fingerprint)
+        ));
+        out.push_str("  \"delay_writes\": [");
+        if !self.apply_plan.delay_writes.is_empty() {
+            out.push('\n');
+            for (index, write) in self.apply_plan.delay_writes.iter().enumerate() {
+                out.push_str(&format!(
+                    "    {{\"channel\": \"{}\", \"delay_ms\": {}}}",
+                    escape(&write.channel),
+                    num(write.delay_ms)
+                ));
+                if index + 1 < self.apply_plan.delay_writes.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str("  ");
+        }
+        out.push_str("],\n");
+        out.push_str(&format!(
+            "  \"modal_eq\": {{\"include\": {}, \"bands_per_channel\": [",
+            self.apply_plan.modal_eq.include
+        ));
+        if !self.apply_plan.modal_eq.bands_per_channel.is_empty() {
+            out.push('\n');
+            for (index, channel) in self
+                .apply_plan
+                .modal_eq
+                .bands_per_channel
+                .iter()
+                .enumerate()
+            {
+                out.push_str("    ");
+                out.push_str(&channel.to_json());
+                if index + 1 < self.apply_plan.modal_eq.bands_per_channel.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str("  ");
+        }
+        out.push_str("]},\n");
         out.push_str(&format!("  \"all_passed\": {}\n", self.all_passed()));
         out.push('}');
         out
@@ -567,6 +619,336 @@ fn escape(text: &str) -> String {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// 随校准一起落地的载荷：延迟写入 + 模态 EQ + 配置指纹
+// ---------------------------------------------------------------------------
+
+/// 一条要写进 model 的延迟（对应 `channel.hot.delay_ms`）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelDelayWrite {
+    /// 通道标识。
+    pub channel: String,
+    /// 目标延迟（毫秒）。
+    pub delay_ms: f64,
+}
+
+impl DelayProposal {
+    /// 转成「可 apply 的形式」：只含**有测量数据且未超上限**的通道。
+    ///
+    /// 超限通道**不写进去**——它的建议值不可信（要么测量坏了，要么上限该改），
+    /// 悄悄写一个超限值会让 model 的 0..=MAX 校验在更晚的时候炸掉。
+    /// 被排除的通道同理不在其中。
+    pub fn apply_delays(&self) -> Vec<ChannelDelayWrite> {
+        self.channels
+            .iter()
+            .filter(|channel| !channel.exceeds_limit)
+            .map(|channel| ChannelDelayWrite {
+                channel: channel.channel.clone(),
+                delay_ms: channel.proposed_delay_ms,
+            })
+            .collect()
+    }
+}
+
+/// 参与配置指纹的一条通道配置。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelConfigEntry {
+    /// 通道标识。
+    pub channel: String,
+    /// 高通截止频率（Hz；0 = 关闭）。
+    pub hpf_hz: f64,
+    /// 高通类型字符串（如 LR4 / BW3；空 = 关闭）。
+    pub hpf_type: String,
+    /// 低通截止频率（Hz；0 = 关闭）。
+    pub lpf_hz: f64,
+    /// 低通类型字符串。
+    pub lpf_type: String,
+    /// 极性（+1 / -1）。
+    pub polarity: i32,
+}
+
+/// 路由矩阵的一格。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoutingCellEntry {
+    /// 源通道。
+    pub from: String,
+    /// 目的通道。
+    pub to: String,
+    /// 增益（dB）。
+    pub gain_db: f64,
+}
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+/// 指纹前缀（便于识别算法；换算法必须换前缀，否则新旧指纹不可比）。
+pub const FINGERPRINT_PREFIX: &str = "fnv1a64";
+
+fn fnv1a64(seed: u64, text: &str) -> u64 {
+    let mut hash = seed;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn canonical_f64(value: f64) -> String {
+    if !value.is_finite() {
+        return "nan".to_string();
+    }
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let text = format!("{value:.6}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// 配置指纹：分频 / 极性 / 路由的摘要。
+///
+/// **为什么需要它**：校准产物里的模态 EQ 与延迟是**针对某一套配置**算出来的。
+/// 配置一变（改分频、翻极性、动路由），旧产物就不再对应新系统——
+/// 指纹让「这份产物属于哪套配置」变成可判定的，而不是靠人回想。
+///
+/// 口径：
+/// - **与顺序无关**：通道按名字排序、路由格按 (from, to) 排序后再喂哈希，
+///   否则同一套配置换个填写顺序就会得出不同指纹，等于没有。
+/// - 前缀是 `fnv1a64:`，换算法必须换前缀。
+/// - 仅覆盖**配置**，不含测量数据本身；测量变了但配置没变时指纹相同（这是刻意的）。
+pub fn config_fingerprint(channels: &[ChannelConfigEntry], routing: &[RoutingCellEntry]) -> String {
+    let mut lines: Vec<String> = channels
+        .iter()
+        .map(|entry| {
+            format!(
+                "ch|{}|{}|{}|{}|{}|{}",
+                entry.channel,
+                canonical_f64(entry.hpf_hz),
+                entry.hpf_type,
+                canonical_f64(entry.lpf_hz),
+                entry.lpf_type,
+                entry.polarity
+            )
+        })
+        .collect();
+    lines.sort();
+
+    let mut routes: Vec<String> = routing
+        .iter()
+        .map(|cell| {
+            format!(
+                "rt|{}|{}|{}",
+                cell.from,
+                cell.to,
+                canonical_f64(cell.gain_db)
+            )
+        })
+        .collect();
+    routes.sort();
+
+    let mut hash = FNV_OFFSET_BASIS;
+    for line in lines.iter().chain(routes.iter()) {
+        hash = fnv1a64(hash, line);
+        hash = fnv1a64(hash, "\n");
+    }
+    format!("{FINGERPRINT_PREFIX}:{hash:016x}")
+}
+
+/// 一个通道的模态 EQ 段。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelModalBands {
+    /// 通道标识。
+    ///
+    /// **命名受 designer 契约约束**：段来自 `ChannelPeq`，其名字必须匹配
+    /// `^[A-Z][A-Z0-9]*$`（CONTRACT 5 规则 3），例如 `SUB1`、`L`。
+    /// daemon 侧若用 `motu:3` 这类 id，需要自己建立 id 到通道名的映射——
+    /// 本模块不做猜测性转换（把 `motu:3` 变成 `MOTU3` 会造出一个不存在的通道）。
+    pub channel: String,
+    /// 通道序号（designer 契约里用）。
+    pub index: u32,
+    /// 级联的双二阶段（**直接来自 khaen_designer::modal_peq，本模块不重算系数**）。
+    pub bands: Vec<ModalBand>,
+}
+
+impl ChannelModalBands {
+    fn to_json(&self) -> String {
+        let bands = self
+            .bands
+            .iter()
+            .map(|band| {
+                format!(
+                    "{{\"type\": \"{}\", \"freq_hz\": {}, \"q\": {}, \"gain_db\": {}, \"b\": [{}, {}, {}], \"a\": [{}, {}, {}]}}",
+                    band.band_type.as_str(),
+                    num(band.freq_hz),
+                    num(band.q),
+                    num(band.gain_db),
+                    num(band.b[0]),
+                    num(band.b[1]),
+                    num(band.b[2]),
+                    num(band.a[0]),
+                    num(band.a[1]),
+                    num(band.a[2])
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{{\"channel\": \"{}\", \"index\": {}, \"bands\": [{}]}}",
+            escape(&self.channel),
+            self.index,
+            bands
+        )
+    }
+}
+
+/// 模态 EQ 段（随校准产物一起落地）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModalEqSection {
+    /// 每通道的段。
+    pub bands_per_channel: Vec<ChannelModalBands>,
+    /// 本次校准是否包含模态 EQ。
+    pub include: bool,
+}
+
+impl Default for ModalEqSection {
+    fn default() -> Self {
+        Self {
+            bands_per_channel: Vec::new(),
+            include: true,
+        }
+    }
+}
+
+impl ModalEqSection {
+    /// 由 designer 算好的 ChannelPeq 直接装进来——**不重算、不改系数**。
+    pub fn from_channel_peq(channels: &[ChannelPeq]) -> Self {
+        Self {
+            bands_per_channel: channels
+                .iter()
+                .map(|channel| ChannelModalBands {
+                    channel: channel.name.clone(),
+                    index: channel.index,
+                    bands: channel.bands.clone(),
+                })
+                .collect(),
+            include: true,
+        }
+    }
+
+    /// 总段数。
+    pub fn total_bands(&self) -> usize {
+        self.bands_per_channel
+            .iter()
+            .map(|channel| channel.bands.len())
+            .sum()
+    }
+}
+
+/// 一次校准落地时**必须同时完成**的两件事的载荷。
+///
+/// # 原子性
+///
+/// 写 model（延迟）与写产物（模态 EQ 段）**必须作为一次动作完成**：
+/// 任一步失败则整体不落地，不留半截。
+///
+/// 本类型只负责把两半打包并做**前置自洽校验**；真正的原子提交由调用方保证——
+/// 它应当先在内存里同时准备好两份写入，再一起提交（或先写临时文件、最后一次性 rename）。
+/// **不要**先写 model 再算产物，那正是会产生半截状态的做法。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalibrationApplyPlan {
+    /// 要写进 model 的延迟（channel.hot.delay_ms）。
+    pub delay_writes: Vec<ChannelDelayWrite>,
+    /// 要写进产物的模态 EQ 段。
+    pub modal_eq: ModalEqSection,
+    /// 配置指纹（这份产物属于哪套配置）。
+    pub config_fingerprint: String,
+}
+
+impl CalibrationApplyPlan {
+    /// 从建议 + 模态 EQ + 指纹装订。
+    pub fn from_proposal(
+        proposal: &DelayProposal,
+        modal_eq: ModalEqSection,
+        config_fingerprint: impl Into<String>,
+    ) -> Self {
+        Self {
+            delay_writes: proposal.apply_delays(),
+            modal_eq,
+            config_fingerprint: config_fingerprint.into(),
+        }
+    }
+
+    /// 前置自洽校验：不通过就**不该开始落地**（避免写到一半才发现）。
+    pub fn validate(&self) -> Result<(), DelayProposalError> {
+        if self.config_fingerprint.trim().is_empty() {
+            return Err(DelayProposalError::new(
+                INPUT,
+                "config_fingerprint must not be empty: an artifact without it cannot be tied to a configuration",
+            ));
+        }
+        if !self.config_fingerprint.starts_with(FINGERPRINT_PREFIX) {
+            return Err(DelayProposalError::new(
+                INPUT,
+                format!(
+                    "config_fingerprint {:?} does not start with {:?}; a different algorithm must use a different prefix",
+                    self.config_fingerprint, FINGERPRINT_PREFIX
+                ),
+            ));
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        for write in &self.delay_writes {
+            if seen.contains(&write.channel.as_str()) {
+                return Err(DelayProposalError::new(
+                    INPUT,
+                    format!("duplicate delay write for channel {}", write.channel),
+                ));
+            }
+            seen.push(write.channel.as_str());
+            if !write.delay_ms.is_finite() || write.delay_ms < 0.0 {
+                return Err(DelayProposalError::new(
+                    INPUT,
+                    format!(
+                        "channel {} delay_ms {} must be finite and >= 0",
+                        write.channel, write.delay_ms
+                    ),
+                ));
+            }
+        }
+        if self.modal_eq.include {
+            for channel in &self.modal_eq.bands_per_channel {
+                for band in &channel.bands {
+                    if !band.freq_hz.is_finite() || band.freq_hz <= 0.0 {
+                        return Err(DelayProposalError::new(
+                            INPUT,
+                            format!(
+                                "channel {} band freq {} Hz must be finite and > 0",
+                                channel.channel, band.freq_hz
+                            ),
+                        ));
+                    }
+                    if !band.q.is_finite() || band.q <= 0.0 {
+                        return Err(DelayProposalError::new(
+                            INPUT,
+                            format!(
+                                "channel {} band Q {} must be finite and > 0",
+                                channel.channel, band.q
+                            ),
+                        ));
+                    }
+                    if !band.gain_db.is_finite() {
+                        return Err(DelayProposalError::new(
+                            INPUT,
+                            format!(
+                                "channel {} band gain {} dB is not finite",
+                                channel.channel, band.gain_db
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -795,6 +1177,14 @@ mod tests {
         assert!(!json.contains("4.330000"), "{json}");
     }
 
+    fn sample_plan(proposal: &DelayProposal) -> CalibrationApplyPlan {
+        CalibrationApplyPlan::from_proposal(
+            proposal,
+            ModalEqSection::default(),
+            "fnv1a64:0000000000000000",
+        )
+    }
+
     fn sample_verdict() -> PairSumVerdict {
         PairSumVerdict {
             fc_hz: 80.0,
@@ -820,6 +1210,7 @@ mod tests {
             ChannelArrival::new("motu:0", 0.004_33, 0.0),
         ];
         let proposal = propose_delays(&arrivals, 48_000.0, DEFAULT_MAX_DELAY_MS).expect("proposal");
+        let plan = sample_plan(&proposal);
         let report = CompensationReport::new(
             proposal,
             vec![sample_verdict()],
@@ -830,6 +1221,7 @@ mod tests {
                 gap: 0,
             },
             PairSumLimits::default(),
+            plan,
         );
         assert!(report.all_passed());
         let json = report.to_json();
@@ -846,6 +1238,7 @@ mod tests {
     fn compensation_report_is_not_passing_when_a_gap_band_exists() {
         let arrivals = vec![ChannelArrival::new("a", 0.0, 0.0)];
         let proposal = propose_delays(&arrivals, 48_000.0, DEFAULT_MAX_DELAY_MS).expect("proposal");
+        let plan = sample_plan(&proposal);
         let report = CompensationReport::new(
             proposal,
             vec![sample_verdict()],
@@ -856,7 +1249,211 @@ mod tests {
                 gap: 1,
             },
             PairSumLimits::default(),
+            plan,
         );
         assert!(!report.all_passed(), "有缺口带就不能算全通过");
+    }
+
+    // --- 新增：可 apply 形式 / 指纹 / 模态 EQ / 原子载荷 ---
+
+    #[test]
+    fn apply_delays_skips_excluded_and_over_limit_channels() {
+        let arrivals = vec![
+            ChannelArrival::new("a", 0.000, 0.0),
+            ChannelArrival::new("b", 0.004, 0.0),
+            ChannelArrival::new("c", 0.080, 0.0), // 超 50 ms 上限
+            ChannelArrival::missing_arrival("d", 0.0),
+        ];
+        let proposal = propose_delays(&arrivals, 48_000.0, DEFAULT_MAX_DELAY_MS).expect("proposal");
+        let writes = proposal.apply_delays();
+        // c 超限、d 被排除 -> 只剩 a、b
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert_eq!(writes[0].channel, "a");
+        assert!((writes[0].delay_ms).abs() < 1e-9);
+        assert_eq!(writes[1].channel, "b");
+        assert!((writes[1].delay_ms - 4.0).abs() < 1e-9);
+        assert!(
+            !writes.iter().any(|write| write.channel == "c"),
+            "{writes:?}"
+        );
+        assert!(
+            !writes.iter().any(|write| write.channel == "d"),
+            "{writes:?}"
+        );
+    }
+
+    fn cfg(channel: &str, hpf: f64, polarity: i32) -> ChannelConfigEntry {
+        ChannelConfigEntry {
+            channel: channel.to_string(),
+            hpf_hz: hpf,
+            hpf_type: "LR4".to_string(),
+            lpf_hz: 0.0,
+            lpf_type: String::new(),
+            polarity,
+        }
+    }
+
+    fn route(from: &str, to: &str, gain_db: f64) -> RoutingCellEntry {
+        RoutingCellEntry {
+            from: from.to_string(),
+            to: to.to_string(),
+            gain_db,
+        }
+    }
+
+    #[test]
+    fn fingerprint_ignores_input_order() {
+        let channels = vec![cfg("b", 80.0, 1), cfg("a", 60.0, -1)];
+        let routing = vec![route("a", "x", 0.0), route("b", "y", -3.0)];
+        let forward = config_fingerprint(&channels, &routing);
+
+        let channels_rev = vec![cfg("a", 60.0, -1), cfg("b", 80.0, 1)];
+        let routing_rev = vec![route("b", "y", -3.0), route("a", "x", 0.0)];
+        let backward = config_fingerprint(&channels_rev, &routing_rev);
+
+        assert_eq!(forward, backward, "同一套配置换顺序必须得到同一指纹");
+        assert!(forward.starts_with("fnv1a64:"), "{forward}");
+    }
+
+    #[test]
+    fn fingerprint_changes_when_the_configuration_changes() {
+        let channels = vec![cfg("a", 60.0, 1), cfg("b", 80.0, 1)];
+        let routing = vec![route("a", "x", 0.0)];
+        let base = config_fingerprint(&channels, &routing);
+
+        // 改分频
+        let mut changed = channels.clone();
+        changed[0].hpf_hz = 70.0;
+        assert_ne!(base, config_fingerprint(&changed, &routing), "改分频必须变");
+
+        // 翻极性
+        let mut flipped = channels.clone();
+        flipped[1].polarity = -1;
+        assert_ne!(base, config_fingerprint(&flipped, &routing), "翻极性必须变");
+
+        // 动路由
+        let routing_changed = vec![route("a", "x", -3.0)];
+        assert_ne!(
+            base,
+            config_fingerprint(&channels, &routing_changed),
+            "改路由必须变"
+        );
+    }
+
+    #[test]
+    fn modal_eq_section_takes_designer_bands_verbatim() {
+        use khaen_designer::modal_peq::{BandType, ChannelPeq};
+
+        let mut channel = ChannelPeq::new("SUB1", 3).expect("channel");
+        let band =
+            ModalBand::from_params(BandType::Peaking, 63.0, 8.0, -4.5, 48_000.0).expect("band");
+        channel.push_band(band.clone());
+
+        let section = ModalEqSection::from_channel_peq(&[channel]);
+        assert!(section.include);
+        assert_eq!(section.total_bands(), 1);
+        let kept = &section.bands_per_channel[0];
+        assert_eq!(kept.channel, "SUB1");
+        assert_eq!(kept.index, 3);
+        // 系数必须原样保留，不重算
+        assert_eq!(kept.bands[0].b, band.b);
+        assert_eq!(kept.bands[0].a, band.a);
+    }
+
+    #[test]
+    fn apply_plan_validation_rejects_a_missing_or_foreign_fingerprint() {
+        let arrivals = vec![ChannelArrival::new("a", 0.0, 0.0)];
+        let proposal = propose_delays(&arrivals, 48_000.0, DEFAULT_MAX_DELAY_MS).expect("proposal");
+
+        let empty = CalibrationApplyPlan::from_proposal(&proposal, ModalEqSection::default(), "");
+        assert_eq!(empty.validate().expect_err("empty").code(), INPUT);
+
+        let foreign = CalibrationApplyPlan::from_proposal(
+            &proposal,
+            ModalEqSection::default(),
+            "sha256:deadbeef",
+        );
+        assert_eq!(foreign.validate().expect_err("prefix").code(), INPUT);
+
+        let good = sample_plan(&proposal);
+        assert!(good.validate().is_ok());
+    }
+
+    #[test]
+    fn apply_plan_validation_rejects_duplicate_writes_and_bad_bands() {
+        let arrivals = vec![ChannelArrival::new("a", 0.0, 0.0)];
+        let proposal = propose_delays(&arrivals, 48_000.0, DEFAULT_MAX_DELAY_MS).expect("proposal");
+
+        let mut duplicated = sample_plan(&proposal);
+        duplicated.delay_writes = vec![
+            ChannelDelayWrite {
+                channel: "a".to_string(),
+                delay_ms: 1.0,
+            },
+            ChannelDelayWrite {
+                channel: "a".to_string(),
+                delay_ms: 2.0,
+            },
+        ];
+        assert_eq!(duplicated.validate().expect_err("dup").code(), INPUT);
+
+        // 非有限的段频点必须被拒（否则会写进产物里变成 NaN）
+        use khaen_designer::modal_peq::BandType;
+        let bad_band =
+            ModalBand::from_params(BandType::Peaking, 63.0, 8.0, -4.5, 48_000.0).expect("band");
+        let mut section = ModalEqSection::default();
+        let mut bad = bad_band;
+        bad.freq_hz = f64::NAN;
+        section.bands_per_channel.push(ChannelModalBands {
+            channel: "a".to_string(),
+            index: 0,
+            bands: vec![bad],
+        });
+        let mut plan = sample_plan(&proposal);
+        plan.modal_eq = section;
+        assert_eq!(plan.validate().expect_err("bad band").code(), INPUT);
+    }
+
+    #[test]
+    fn report_json_carries_fingerprint_and_modal_eq() {
+        use khaen_designer::modal_peq::{BandType, ChannelPeq};
+
+        let arrivals = vec![
+            ChannelArrival::new("motu:3", 0.000, 0.0),
+            ChannelArrival::new("motu:0", 0.004, 0.0),
+        ];
+        let proposal = propose_delays(&arrivals, 48_000.0, DEFAULT_MAX_DELAY_MS).expect("proposal");
+
+        let mut channel = ChannelPeq::new("SUB1", 0).expect("channel");
+        channel.push_band(
+            ModalBand::from_params(BandType::Peaking, 63.0, 8.0, -4.5, 48_000.0).expect("band"),
+        );
+        let section = ModalEqSection::from_channel_peq(&[channel]);
+        let fingerprint = config_fingerprint(&[cfg("motu:0", 60.0, 1)], &[]);
+        let plan = CalibrationApplyPlan::from_proposal(&proposal, section, fingerprint);
+
+        let report = CompensationReport::new(
+            proposal,
+            vec![sample_verdict()],
+            ExcludedBands::new(Vec::new()),
+            BandCoverage {
+                single: 10,
+                pair: 2,
+                gap: 0,
+            },
+            PairSumLimits::default(),
+            plan,
+        );
+        let json = report.to_json();
+        assert!(
+            json.contains("\"config_fingerprint\": \"fnv1a64:"),
+            "{json}"
+        );
+        assert!(json.contains("\"delay_writes\""), "{json}");
+        assert!(json.contains("\"modal_eq\": {\"include\": true"), "{json}");
+        assert!(json.contains("\"bands_per_channel\""), "{json}");
+        assert!(json.contains("\"type\": \"peaking\""), "{json}");
+        assert!(json.contains("63"), "{json}");
+        assert!(json.contains("\"all_passed\": true"), "{json}");
     }
 }

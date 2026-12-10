@@ -114,8 +114,9 @@ pub use crossover::{
 };
 pub use deconvolve::deconvolve;
 pub use delay_proposal::{
-    propose_delays, ChannelArrival, CompensationReport, DelayProposal, DelayProposalChannel,
-    DelayProposalError, ExcludedChannel, ExclusionReason,
+    config_fingerprint, propose_delays, CalibrationApplyPlan, ChannelArrival, ChannelConfigEntry,
+    ChannelDelayWrite, ChannelModalBands, CompensationReport, DelayProposal, DelayProposalChannel,
+    DelayProposalError, ExcludedChannel, ExclusionReason, ModalEqSection, RoutingCellEntry,
 };
 pub use fir_plan::{
     compile_fir_plan, CompiledFirPlan, FirPlanConfig, FirPlanError, LaneFir,
