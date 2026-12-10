@@ -55,6 +55,7 @@ pub mod closed_loop;
 pub mod closed_loop_run;
 pub mod crossover;
 pub mod deconvolve;
+pub mod delay_proposal;
 pub mod fir_plan;
 pub mod ir_distance;
 pub mod ir_extract;
@@ -112,6 +113,10 @@ pub use crossover::{
     INPUT as CROSSOVER_INPUT, PAIR as CROSSOVER_PAIR, PASSBAND as CROSSOVER_PASSBAND,
 };
 pub use deconvolve::deconvolve;
+pub use delay_proposal::{
+    propose_delays, ChannelArrival, CompensationReport, DelayProposal, DelayProposalChannel,
+    DelayProposalError, ExcludedChannel, ExclusionReason,
+};
 pub use fir_plan::{
     compile_fir_plan, CompiledFirPlan, FirPlanConfig, FirPlanError, LaneFir,
     BAD_INPUT as FIR_PLAN_BAD_INPUT, BUILD as FIR_PLAN_BUILD, CONFIG as FIR_PLAN_CONFIG,
