@@ -10,7 +10,7 @@
  * - 电平两阶段：准备只生成草稿，应用才在块边界生效，放弃丢弃；
  * - 拿不到当前值就显示「未知」，不补 0。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import RefreshButton from '@/components/RefreshButton.vue'
 import { ElMessage } from 'element-plus'
@@ -28,6 +28,7 @@ import MotuVolumeReadback from '@/components/motu/MotuVolumeReadback.vue'
 import MotuVolumeControl from '@/components/motu/MotuVolumeControl.vue'
 import { useMotuPolling } from '@/components/motu/useMotuPolling'
 import type { GainEntry } from '@/api/control'
+import { clearPendingLayer, setPendingLayer, type PendingEntry } from '@/stores/pending'
 
 const { t } = useI18n({ useScope: 'global' })
 
@@ -132,6 +133,42 @@ async function onToggleMute(): Promise<void> {
     busy.value = false
   }
 }
+
+/** 电平草稿登记到顶栏清单：应用 = prepare(volume) → commit，两步都在这里，避免两个入口分叉。 */
+function publishPending(): void {
+  if (laneCount.value === null) {
+    clearPendingLayer('volume')
+    return
+  }
+  const entry: PendingEntry = {
+    key: 'level',
+    label: t('volumeV2.levelTitle'),
+    from: appliedDb.value === null ? t('volumeV2.unknown') : fmt(appliedDb.value),
+    to: fmt(draftDb.value)
+  }
+  setPendingLayer({
+    key: 'volume',
+    group: t('nav.volume'),
+    entries: [entry],
+    apply: async (): Promise<void> => {
+      await prepareVolume(buildGains())
+      const ack = await commitControlDraft()
+      if (ack === null) {
+        throw new Error(t('volumeV2.unknown'))
+      }
+      appliedDb.value = draftDb.value
+      await refreshStatus()
+    },
+    discard: (): void => {
+      draftDb.value = appliedDb.value ?? 0
+      clearPendingLayer('volume')
+    }
+  })
+}
+
+watch([draftDb, appliedDb, laneCount], () => {
+  publishPending()
+})
 
 onMounted(() => {
   void refreshStatus()

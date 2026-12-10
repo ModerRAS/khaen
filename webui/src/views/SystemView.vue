@@ -38,6 +38,9 @@ const engineState = computed(() => status.value?.state?.value ?? null)
 
 const modeTarget = ref<RunMode | null>(null)
 const switching = ref(false)
+/** 两步结果分开记：配置一步、引擎一步，半成功时两行都看得到。 */
+const stepConfig = ref<string | null>(null)
+const stepEngine = ref<string | null>(null)
 
 const versionText = computed(() => {
   const value = info.value?.release_version ?? info.value?.crate_version ?? null
@@ -94,30 +97,37 @@ async function switchMode(target: RunMode): Promise<void> {
     }
     const ack = await commitControlDraft()
     if (ack === null) {
+      stepConfig.value = null
       await abortControlDraft()
       ElMessage.error(t('sysV2.modeFailed', { reason: controlState.error?.detail ?? controlState.error?.code ?? 'commit' }))
       return
     }
-    // 第二步：真正启停 khaen-rt-host；失败原样显示 daemon 给的 reason，不写「已切换」
+    stepConfig.value = t('sysV2.modeStepConfigDone', { mode: target })
+    // 第二步：真正启停 khaen-rt-host；失败原样显示 daemon 给的 reason，不写「已全部生效」
     const action = target === 'aes67' ? 'start' : 'stop'
     try {
       const engineAck = await controlEngine(client, action)
       await reload()
       if (!engineAck.ok) {
+        stepEngine.value = t('sysV2.modeStepEngineNot', { reason: engineAck.reason ?? t('sysV2.unknown') })
         ElMessage.error(t('sysV2.engineFailed', { reason: engineAck.reason ?? t('sysV2.unknown') }))
         return
       }
+      stepEngine.value = t('sysV2.modeStepEngineDone', { action })
       const now = engineState.value ?? t('sysV2.unknown')
       ElMessage.success(t('sysV2.modeDone', { mode: target, state: now }))
     } catch (cause) {
       await reload()
       if (cause instanceof ApiError && cause.status === 403) {
+        stepEngine.value = t('sysV2.engineUnsupported')
         ElMessage.error(t('sysV2.engineUnsupported'))
       } else if (cause instanceof ApiError) {
+        stepEngine.value = t('sysV2.modeStepEngineNot', { reason: cause.message })
         const details = typeof cause.details === 'object' && cause.details !== null ? (cause.details as Record<string, unknown>) : {}
         const reason = typeof details.reason === 'string' ? details.reason : cause.message
         ElMessage.error(t('sysV2.engineFailed', { reason }))
       } else {
+        stepEngine.value = t('sysV2.modeStepEngineNot', { reason: String(cause) })
         ElMessage.error(t('sysV2.engineFailed', { reason: String(cause) }))
       }
     }
@@ -288,6 +298,8 @@ onMounted(() => {
           {{ t('sysV2.modeOff') }}
         </button>
       </div>
+      <p v-if="stepConfig" class="k-small step">{{ stepConfig }}</p>
+      <p v-if="stepEngine" class="k-small step">{{ stepEngine }}</p>
       <div class="facts">
         <div>
           <div class="t">{{ t('sysV2.engineState') }}</div>
