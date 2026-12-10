@@ -19,6 +19,7 @@ import { useMotuPolling } from '@/components/motu/useMotuPolling'
 import {
   LAYOUT_PRESETS,
   SPEAKER_ROLES,
+  isSpeakerRole,
   applyLayoutPreset,
   type AudioProfile,
   type SpeakerRole
@@ -125,6 +126,32 @@ function clearRoles(): void {
     ...base,
     outputs: base.outputs.map((output) => ({ ...output, enabled: false, role: 'None' as const }))
   }
+}
+
+/** daemon 回读的角色（当前实际值，不拿草稿冒充）。 */
+function readbackRole(dac: number): SpeakerRole | null {
+  const base = baseProfile.value
+  if (base === null) return null
+  const hit = base.outputs.find((output) => output.dac === dac)
+  return hit === undefined ? null : (hit.role as SpeakerRole)
+}
+
+/**
+ * 逐通道改角色：写进同一个 audio-profile 草稿，走 prepare → apply 两阶段（与预设同一条路径）。
+ * 预设只能表达标准布局；真实房间里某只炮/环绕位置不对时必须能单独改。
+ */
+function setRole(dac: number, value: string): void {
+  const base = baseProfile.value
+  if (base === null) return
+  if (!isSpeakerRole(value)) return
+  const current = presetProfile.value ?? { ...base, outputs: base.outputs.map((output) => ({ ...output })) }
+  presetProfile.value = {
+    ...current,
+    outputs: current.outputs.map((output) =>
+      output.dac === dac ? { ...output, role: value, enabled: value !== 'None' } : output
+    )
+  }
+  presetId.value = null
 }
 
 function discardPreset(): void {
@@ -271,9 +298,19 @@ function onRefresh(): void {
           <tr v-for="row in profileRows" :key="row.dac">
             <td>{{ deviceName ?? t('devicesPage.v2.output.unknown') }}</td>
             <td class="k-mono">{{ row.dac }}</td>
-            <td>
-              <span v-if="row.roleText === null" class="k-dim">{{ t('devicesPage.v2.mapping.unassigned') }}</span>
-              <strong v-else>{{ row.roleText }}</strong>
+            <td class="role-cell">
+              <select
+                class="role-select"
+                :value="row.role"
+                :aria-label="t('devicesPage.v2.mapping.roleAria', { dac: row.dac })"
+                :disabled="baseProfile === null || applying"
+                @change="setRole(row.dac, ($event.target as HTMLSelectElement).value)"
+              >
+                <option v-for="role in SPEAKER_ROLES" :key="role" :value="role">
+                  {{ role === 'None' ? t('devicesPage.v2.mapping.unassigned') : roleLabel(role) }}
+                </option>
+              </select>
+              <div class="k-small k-dim readback">{{ t('devicesPage.v2.mapping.readback', { role: readbackRole(row.dac) === null ? t('common.dash') : readbackRole(row.dac) === 'None' ? t('devicesPage.v2.mapping.unassigned') : roleLabel(readbackRole(row.dac) as SpeakerRole) }) }}</div>
             </td>
             <td class="k-dim">{{ t('devicesPage.v2.mapping.nameHint') }}</td>
           </tr>
@@ -296,6 +333,17 @@ function onRefresh(): void {
 </template>
 
 <style scoped>
+.role-cell { white-space: nowrap; }
+.role-select {
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--khaen-border);
+  background: var(--khaen-bg);
+  color: var(--khaen-text);
+  font-size: 12px;
+}
+.readback { margin-top: 2px; font-size: 10px; }
+
 .devices-v2 {
   display: flex;
   flex-direction: column;

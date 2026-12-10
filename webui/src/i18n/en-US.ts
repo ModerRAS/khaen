@@ -1739,6 +1739,8 @@ const messages: Messages = {
         colRole: 'role',
         colName: 'name',
         nameHint: 'role comes from the audio mapping',
+      roleAria: 'role of DAC {dac}',
+      readback: 'daemon: {role}',
         colTest: 'test',
         unassigned: 'unassigned'
       },

@@ -261,6 +261,7 @@ const API = {
 }
 
 let pendingMode = null
+let pendingProfile = null
 
 function json(response, body) {
   const text = JSON.stringify(body)
@@ -289,6 +290,27 @@ const server = createServer(async (request, response) => {
     return
   }
   // 方案上传 / 回滚 / 共享 commit：预览里全部回「真实形状」的成功回执
+  if (url.pathname === '/api/audio-profile' && request.method === 'PUT') {
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    let body = {}
+    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { body = {} }
+    if (body.stage === 'commit') {
+      json(response, { ok: true, applied: true, saved: true, revision: 9, profile: pendingProfile })
+    } else if (body.stage === 'abort') {
+      json(response, { ok: true, aborted: true })
+    } else {
+      pendingProfile = body.profile ?? null
+      json(response, {
+        ok: true,
+        token: 'tok-profile-preview',
+        profile: body.profile ?? null,
+        validation: { ok: true, errors: [] },
+        diff: { outputs_changed: true, inputs_changed: false, downmix_changed: false, fanout_changed: false }
+      })
+    }
+    return
+  }
   if (url.pathname === '/api/surface' && request.method === 'POST') {
     // POST /api/surface {surface:'mode', data:{mode}} —— 只签草稿，commit 才生效
     const chunks = []
