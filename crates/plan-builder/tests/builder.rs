@@ -59,14 +59,8 @@ fn identity_expected() -> Plan {
         crossover: Some(CrossoverSection {
             lanes: CHANNELS,
             filters: vec![
-                CrossoverFilter {
-                    lane: 0,
-                    coeffs: vec![1.0],
-                },
-                CrossoverFilter {
-                    lane: 1,
-                    coeffs: vec![1.0],
-                },
+                CrossoverFilter::fir(0, vec![1.0]),
+                CrossoverFilter::fir(1, vec![1.0]),
             ],
         }),
         matrix: Some(MatrixSection {

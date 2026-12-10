@@ -316,10 +316,7 @@ impl PlanBuilder {
         self.crossover = Some(CrossoverSection {
             lanes,
             filters: (0..lanes)
-                .map(|lane| CrossoverFilter {
-                    lane,
-                    coeffs: vec![1.0],
-                })
+                .map(|lane| CrossoverFilter::fir(lane, vec![1.0]))
                 .collect(),
         });
         self
@@ -334,10 +331,9 @@ impl PlanBuilder {
             lanes: channels,
             filters: Vec::new(),
         });
-        crossover.filters.push(CrossoverFilter {
-            lane,
-            coeffs: coeffs.into(),
-        });
+        crossover
+            .filters
+            .push(CrossoverFilter::fir(lane, coeffs.into()));
         self
     }
 

@@ -208,13 +208,7 @@ fn zero_crossover_lanes_is_rejected() {
 #[test]
 fn abi_limits_are_enforced_for_crossover_filters() {
     let builder = with_crossover(identity(), |crossover| {
-        crossover.filters = vec![
-            CrossoverFilter {
-                lane: 0,
-                coeffs: vec![1.0],
-            };
-            MAX_CROSSOVER_FILTERS + 1
-        ];
+        crossover.filters = vec![CrossoverFilter::fir(0, vec![1.0]); MAX_CROSSOVER_FILTERS + 1];
     });
     assert_error(
         &builder,
@@ -226,10 +220,7 @@ fn abi_limits_are_enforced_for_crossover_filters() {
 #[test]
 fn crossover_lane_out_of_range_is_rejected() {
     let builder = with_crossover(identity(), |crossover| {
-        crossover.filters.push(CrossoverFilter {
-            lane: 2,
-            coeffs: vec![1.0],
-        });
+        crossover.filters.push(CrossoverFilter::fir(2, vec![1.0]));
     });
     assert_error(
         &builder,
@@ -241,10 +232,7 @@ fn crossover_lane_out_of_range_is_rejected() {
 #[test]
 fn duplicate_crossover_lane_is_rejected() {
     let builder = with_crossover(identity(), |crossover| {
-        crossover.filters.push(CrossoverFilter {
-            lane: 0,
-            coeffs: vec![1.0],
-        });
+        crossover.filters.push(CrossoverFilter::fir(0, vec![1.0]));
     });
     assert_error(
         &builder,
