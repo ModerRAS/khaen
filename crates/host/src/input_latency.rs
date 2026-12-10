@@ -197,4 +197,40 @@ mod tests {
             .poll(Some(window), 1_000_000, 128, 2_666_666)
             .is_none());
     }
+    /// 限速是最后一个安全属性：同一秒内最多一次调整，关闭时回调一次都不触发。
+    #[test]
+    fn poll_and_apply_is_rate_limited_and_silent_when_disabled() {
+        let window = crate::input_probe::ProbeWindow {
+            min_ns: 0,
+            max_ns: 100_000_000,
+            samples: 9600,
+        };
+
+        let mut disabled = AdaptiveLatency::disabled();
+        let mut applied = 0usize;
+        let fired = disabled.poll_and_apply(Some(window), 1_000_000_000, 128, 2_666_666, |_| {
+            applied += 1
+        });
+        assert!(!fired);
+        assert_eq!(applied, 0);
+
+        let mut config = ControllerConfig {
+            enabled: true,
+            startup_ns: 0,
+            deadband_frames: 1,
+            cooldown_ns: 0,
+            min_frames: 0,
+            ..ControllerConfig::default()
+        };
+        config.calm_windows = 1;
+        let mut adaptive = AdaptiveLatency::enabled(config, 192);
+        adaptive.set_min_interval_ns(1_000_000_000);
+
+        let mut calls = 0usize;
+        let _ =
+            adaptive.poll_and_apply(Some(window), 1_000_000_000, 128, 2_666_666, |_| calls += 1);
+        let _ =
+            adaptive.poll_and_apply(Some(window), 1_000_000_001, 128, 2_666_666, |_| calls += 1);
+        assert!(calls <= 1, "同一秒内最多一次调整，实际 {calls}");
+    }
 }
