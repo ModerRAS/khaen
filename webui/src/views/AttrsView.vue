@@ -11,8 +11,8 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Refresh } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import RefreshButton from '@/components/RefreshButton.vue'
 import PanelCard from '@/components/PanelCard.vue'
 import { ApiError } from '@/api/client'
 import {
@@ -124,10 +124,7 @@ onMounted(load)
         <span v-if="snapshot && snapshot.calibratedAt" class="meta">
           {{ t('attrsPage.calibratedAt', { time: snapshot.calibratedAt }) }}
         </span>
-        <el-button size="small" :loading="loading" @click="load">
-          <el-icon v-if="!loading"><Refresh /></el-icon>
-          <span>{{ t('attrsPage.refresh') }}</span>
-        </el-button>
+        <RefreshButton :busy="loading" :label="t('attrsPage.refresh')" @click="load" />
       </template>
     </PageHeader>
 

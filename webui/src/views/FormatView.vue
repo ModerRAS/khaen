@@ -23,8 +23,8 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
-import { Refresh } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import RefreshButton from '@/components/RefreshButton.vue'
 import PanelCard from '@/components/PanelCard.vue'
 import StatRow from '@/components/StatRow.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
@@ -495,17 +495,7 @@ function onRefresh(): void {
     <PageHeader title-key="formatPage.pageTitle" subtitle-key="formatPage.subtitle" hint-key="formatPage.subtitleHint">
       <template #actions>
         <span class="format-page__updated">{{ lastUpdateText }}</span>
-        <el-button
-          type="primary"
-          plain
-          :loading="refreshing"
-          :disabled="refreshing"
-          :aria-label="t('formatPage.actions.refresh')"
-          @click="onRefresh"
-        >
-          <el-icon v-if="!refreshing"><Refresh /></el-icon>
-          <span>{{ t('formatPage.actions.refresh') }}</span>
-        </el-button>
+        <RefreshButton :busy="refreshing" :label="t('formatPage.actions.refresh')" @click="onRefresh" />
       </template>
     </PageHeader>
 

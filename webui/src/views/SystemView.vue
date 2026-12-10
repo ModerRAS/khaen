@@ -16,8 +16,9 @@ import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Download, Refresh } from '@element-plus/icons-vue'
+import { Download } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import RefreshButton from '@/components/RefreshButton.vue'
 import PanelCard from '@/components/PanelCard.vue'
 import StatRow from '@/components/StatRow.vue'
 import TruthTag from '@/components/TruthTag.vue'
@@ -436,17 +437,7 @@ watch(
     <PageHeader title-key="system.pageTitle" subtitle-key="system.subtitle">
       <template #actions>
         <span class="system-page__updated">{{ lastUpdateText }}</span>
-        <el-button
-          type="primary"
-          plain
-          :loading="refreshing"
-          :disabled="refreshing"
-          :aria-label="t('system.actions.refresh')"
-          @click="onRefresh"
-        >
-          <el-icon v-if="!refreshing"><Refresh /></el-icon>
-          <span>{{ t('system.actions.refresh') }}</span>
-        </el-button>
+        <RefreshButton :busy="refreshing" :label="t('system.actions.refresh')" @click="onRefresh" />
         <el-button :loading="downloading" :disabled="downloading" @click="downloadDiagnostics">
           <el-icon v-if="!downloading"><Download /></el-icon>
           <span>{{ downloading ? t('system.actions.downloading') : t('system.actions.downloadDiagnostics') }}</span>

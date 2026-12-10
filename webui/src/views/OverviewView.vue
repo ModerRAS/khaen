@@ -7,7 +7,7 @@
  */
 import { computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Refresh } from '@element-plus/icons-vue'
+import RefreshButton from '@/components/RefreshButton.vue'
 import { refreshStatus, statusState } from '@/stores/status'
 
 const { t } = useI18n({ useScope: 'global' })
@@ -74,9 +74,7 @@ onMounted(() => {
       <div class="sub">{{ t('overviewV2.sub') }}</div>
       <span class="k-spacer" />
       <span class="k-own k-own--readonly">{{ t('overviewV2.readonly') }}</span>
-      <button class="k-btn k-btn--sm ghost" type="button" :disabled="statusState.refreshing" @click="refreshStatus">
-        <el-icon><Refresh /></el-icon>
-      </button>
+      <RefreshButton :busy="statusState.refreshing" @click="refreshStatus" />
     </header>
 
     <p v-if="statusState.data === null && statusState.phase === 'loading'" class="k-small k-dim">

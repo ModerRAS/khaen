@@ -8,7 +8,7 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Refresh } from '@element-plus/icons-vue'
+import RefreshButton from '@/components/RefreshButton.vue'
 import { createChannelsApi, type PlanHistoryEntry } from '@/api/channels'
 import { ApiClient, ApiError } from '@/api/client'
 import { refreshStatus, statusState } from '@/stores/status'
@@ -66,9 +66,7 @@ onMounted(() => {
       <div class="sub">{{ t('planV2.sub') }}</div>
       <span class="k-spacer" />
       <span class="k-own k-own--readonly">{{ t('planV2.readonly') }}</span>
-      <button class="k-btn k-btn--sm ghost" type="button" :disabled="loading" @click="load">
-        <el-icon><Refresh /></el-icon>
-      </button>
+      <RefreshButton :busy="loading" @click="load" />
     </header>
 
     <section class="k-card">

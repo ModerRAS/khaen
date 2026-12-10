@@ -1,3 +1,4 @@
+
 /* khaen v2 组件层
  *
  * 来源：HANDOFF/20261201-khaen-webui-redesign/prototype-v2/styles.css（终版设计）。
@@ -621,4 +622,45 @@ html[data-theme] .el-button.is-text {
   --el-button-text-color: var(--khaen-text-secondary);
   --el-button-hover-text-color: var(--khaen-text);
   border-radius: var(--khaen-radius-nav);
+}
+
+/* --- 页头刷新圆钮：全站唯一外观 -------------------------------------------
+   工具类操作 = 中性描边圆钮、仅图标；主操作才用实心强调色。
+   .el-button--primary 一律不在此列，避免把「准备/应用」画成圆钮。 */
+.k-iconbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  min-width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 999px;
+  background: transparent;
+  border: 1px solid var(--khaen-border-strong);
+  color: var(--khaen-text-secondary);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.k-iconbtn:hover:not(:disabled) {
+  background: var(--khaen-panel-hover);
+  color: var(--khaen-text);
+}
+
+.k-iconbtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.k-iconbtn .el-icon {
+  font-size: 16px;
+}
+
+.k-iconbtn .k-spin {
+  animation: k-spin 1s linear infinite;
+}
+
+@keyframes k-spin {
+  to { transform: rotate(360deg); }
 }

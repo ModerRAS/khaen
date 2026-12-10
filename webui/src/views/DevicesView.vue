@@ -17,8 +17,8 @@
 import { computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { Refresh } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import RefreshButton from '@/components/RefreshButton.vue'
 import PanelCard from '@/components/PanelCard.vue'
 import StatRow from '@/components/StatRow.vue'
 import TruthTag from '@/components/TruthTag.vue'
@@ -364,17 +364,7 @@ function openPlan(): void {
     <PageHeader title-key="nav.devices" subtitle-key="devicesPage.subtitle" hint-key="devicesPage.subtitleHint">
       <template #actions>
         <span class="devices-page__updated">{{ lastUpdateText }}</span>
-        <el-button
-          type="primary"
-          plain
-          :loading="refreshing"
-          :disabled="refreshing"
-          :aria-label="t('devicesPage.actions.refresh')"
-          @click="onRefresh"
-        >
-          <el-icon v-if="!refreshing"><Refresh /></el-icon>
-          <span>{{ t('devicesPage.actions.refresh') }}</span>
-        </el-button>
+        <RefreshButton :busy="refreshing" :label="t('devicesPage.actions.refresh')" @click="onRefresh" />
       </template>
     </PageHeader>
 

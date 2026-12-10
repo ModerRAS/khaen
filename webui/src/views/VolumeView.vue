@@ -12,8 +12,8 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import RefreshButton from '@/components/RefreshButton.vue'
 import { ElMessage } from 'element-plus'
-import { Refresh } from '@element-plus/icons-vue'
 import {
   abortControlDraft,
   commitControlDraft,
@@ -145,9 +145,7 @@ onMounted(() => {
       <div class="sub">{{ t('volumeV2.sub') }}</div>
       <span class="k-spacer" />
       <span class="k-own">{{ t('volumeV2.editable') }}</span>
-      <button class="k-btn k-btn--sm ghost" type="button" :disabled="statusState.refreshing" @click="onRefreshPage">
-        <el-icon><Refresh /></el-icon>
-      </button>
+      <RefreshButton :busy="statusState.refreshing" @click="onRefreshPage" />
     </header>
 
     <section class="k-grid c2">

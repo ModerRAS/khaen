@@ -184,7 +184,7 @@ function parseSettings(value: unknown): Aes67InputSettings {
 
 function parseValidation(value: unknown): Aes67Validation {
   if (!isRecord(value)) {
-    return { ok: false, errors: ['validation is missing'] }
+    return { ok: false, errors: [] }
   }
   const ok = asBoolean(value.ok) === true
   const errors = Array.isArray(value.errors)
@@ -195,7 +195,7 @@ function parseValidation(value: unknown): Aes67Validation {
 
 function parseApplyPolicy(value: unknown): Aes67ApplyPolicy {
   if (!isRecord(value)) {
-    return { allowed: false, reason: 'apply capability is missing', target: 'khaen-rt-host' }
+    return { allowed: false, reason: null, target: 'khaen-rt-host' }
   }
   return {
     allowed: asBoolean(value.allowed) === true,

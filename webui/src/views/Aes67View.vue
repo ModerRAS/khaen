@@ -12,8 +12,9 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Refresh, Plus, Delete, Upload } from '@element-plus/icons-vue'
+import { Plus, Delete, Upload } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import RefreshButton from '@/components/RefreshButton.vue'
 import PanelCard from '@/components/PanelCard.vue'
 import {
   AES67_INPUT_SCHEMA,
@@ -272,10 +273,7 @@ function sessionProfileText(session: Aes67SapSession): string {
   <div class="aes67-page">
     <PageHeader title-key="aes67Page.title" subtitle-key="aes67Page.subtitle" hint-key="aes67Page.subtitleHint">
       <template #actions>
-        <el-button :loading="loading" plain @click="loadInput">
-          <el-icon><Refresh /></el-icon>
-          <span>{{ t('aes67Page.reload') }}</span>
-        </el-button>
+        <RefreshButton :busy="loading" :label="t('aes67Page.reload')" @click="loadInput" />
       </template>
     </PageHeader>
 
@@ -384,10 +382,7 @@ function sessionProfileText(session: Aes67SapSession): string {
 
     <PanelCard title-key="aes67Page.sapTitle" desc-key="aes67Page.sapDesc" truth="actual">
       <template #actions>
-        <el-button :loading="sapLoading" plain size="small" @click="loadSap">
-          <el-icon><Refresh /></el-icon>
-          <span>{{ t('aes67Page.refreshSap') }}</span>
-        </el-button>
+        <RefreshButton :busy="sapLoading" :label="t('aes67Page.refreshSap')" @click="loadSap" />
       </template>
       <el-alert
         v-if="sap && !sap.available"

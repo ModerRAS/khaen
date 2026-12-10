@@ -12,8 +12,9 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Refresh } from '@element-plus/icons-vue'
+import { Plus } from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
+import RefreshButton from '@/components/RefreshButton.vue'
 import PanelCard from '@/components/PanelCard.vue'
 import VerdictBadge from '@/components/calibration/VerdictBadge.vue'
 import TruthTag from '@/components/TruthTag.vue'
@@ -210,10 +211,7 @@ onBeforeUnmount(() => {
   <div class="calibration-page">
     <PageHeader title-key="calibration.pageTitle" subtitle-key="calibration.subtitle" hint-key="calibration.subtitleHint">
       <template #actions>
-        <el-button plain :loading="state.busy.jobs" :disabled="state.busy.jobs" @click="refresh">
-          <el-icon v-if="!state.busy.jobs"><Refresh /></el-icon>
-          <span>{{ t('common.refresh') }}</span>
-        </el-button>
+        <RefreshButton :busy="state.busy.jobs" :disabled="state.busy.jobs" @click="refresh" />
         <el-button type="primary" :disabled="unavailable" @click="openWizard">
           <el-icon><Plus /></el-icon>
           <span>{{ t('calibration.list.newWizard') }}</span>

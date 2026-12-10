@@ -11,7 +11,7 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Refresh } from '@element-plus/icons-vue'
+import RefreshButton from '@/components/RefreshButton.vue'
 import { ElMessage } from 'element-plus'
 import { ApiClient, ApiError } from '@/api/client'
 import { fetchBass, writeBassRebase, type BassRelation, type BassSnapshot } from '@/api/bass'
@@ -168,9 +168,7 @@ onMounted(load)
       <span class="k-spacer" />
       <span v-if="sampleRateUnknown" class="k-badge warn">{{ t('bassPage.sampleRateUnknown') }}</span>
       <span class="k-own">{{ t('bassPage.editable') }}</span>
-      <button class="k-btn k-btn--sm ghost" type="button" :disabled="loading" @click="load">
-        <el-icon v-if="!loading"><Refresh /></el-icon>
-      </button>
+      <RefreshButton :busy="loading" @click="load" />
     </header>
 
     <p v-if="loading && snapshot === null" class="muted">{{ t('bassPage.loading') }}</p>
