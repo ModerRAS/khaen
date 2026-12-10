@@ -24,9 +24,11 @@ import {
   type RoutingPresetName
 } from '@/api/routingMatrix'
 import { fetchChannelAttrs } from '@/api/channelAttrs'
+import { useViewport } from '@/composables/useViewport'
 
 const { t } = useI18n({ useScope: 'global' })
 const client = new ApiClient()
+const { isMobile } = useViewport()
 
 const matrix = ref<RoutingMatrix | null>(null)
 const roles = ref(new Map<string, string>())
@@ -218,11 +220,19 @@ function onCellClick(input: string, output: string): void {
 }
 
 function onWheel(event: WheelEvent, input: string, output: string): void {
+  // 触屏没有滚轮语义：手机上靠点开面板输入，避免误触改增益。
+  if (isMobile.value) {
+    return
+  }
   event.preventDefault()
   adjust(input, output, event.deltaY < 0 ? 0.5 : -0.5)
 }
 
 function onAltClick(event: MouseEvent, input: string, output: string): void {
+  if (isMobile.value) {
+    openSheet(input, output)
+    return
+  }
   if (!event.altKey) {
     onCellClick(input, output)
     return
@@ -235,6 +245,39 @@ function onAltClick(event: MouseEvent, input: string, output: string): void {
 }
 
 const menu = ref<{ x: number; y: number; input: string; output: string } | null>(null)
+
+/** 手机端：点格子弹出面板（代替滚轮调增益 / Alt 断开 / 右键菜单）。 */
+const sheet = ref<{ input: string; output: string; gain: number } | null>(null)
+
+function openSheet(input: string, output: string): void {
+  const current = shown(input, output)
+  sheet.value = { input, output, gain: current.connected ? current.gain ?? 0 : 0 }
+}
+
+function closeSheet(): void {
+  sheet.value = null
+}
+
+function sheetConnect(): void {
+  const target = sheet.value
+  if (target === null) return
+  markDraft({ in_channel: target.input, out_channel: target.output, gain_db: clamp(target.gain), connected: true })
+  sheet.value = null
+}
+
+function sheetDisconnect(): void {
+  const target = sheet.value
+  if (target === null) return
+  const current = shown(target.input, target.output)
+  if (current.connected) {
+    markDraft({ in_channel: target.input, out_channel: target.output, gain_db: current.gain ?? 0, connected: false })
+  }
+  sheet.value = null
+}
+
+function clamp(value: number): number {
+  return Math.min(0, Math.max(-60, Math.round(value * 10) / 10))
+}
 
 function onContextMenu(event: MouseEvent, input: string, output: string): void {
   event.preventDefault()
@@ -384,7 +427,9 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <div class="k-kbar">
+    <p v-if="isMobile" class="mobile-hint">{{ t('routingV2.mobileHint') }}</p>
+
+    <div v-if="!isMobile" class="k-kbar">
       <span class="k-kb">🖱 <b>{{ t('routingV2.kbarWheel') }}</b>{{ t('routingV2.kbarWheelRest') }}</span>
       <span class="k-kb">⌥ <b>{{ t('routingV2.kbarAlt') }}</b>{{ t('routingV2.kbarAltRest') }}</span>
       <span class="k-kb">☰ <b>{{ t('routingV2.kbarMenu') }}</b>{{ t('routingV2.kbarMenuRest') }}</span>
@@ -454,6 +499,23 @@ onBeforeUnmount(() => {
         <span class="k-mono">
           {{ t('routingV2.summary', { streams: streams.length, channels: matrix.inputs.length, outputs: matrix.outputs.length }) }}
         </span>
+      </div>
+    </div>
+
+    <div v-if="sheet !== null" class="sheet-backdrop" @click.self="closeSheet">
+      <div class="sheet" role="dialog" aria-modal="true">
+        <div class="sheet__head">
+          <span class="sheet__title">{{ sheet.input }} → {{ sheet.output }}</span>
+          <button type="button" class="sheet__close" :aria-label="t('routingV2.sheetClose')" @click="closeSheet">×</button>
+        </div>
+        <label class="sheet__field">
+          <span>{{ t('routingV2.sheetGain') }}</span>
+          <input v-model.number="sheet.gain" type="number" min="-60" max="0" step="0.5" inputmode="decimal" />
+        </label>
+        <div class="sheet__actions">
+          <button type="button" class="k-btn primary" @click="sheetConnect">{{ t('routingV2.sheetConnect') }}</button>
+          <button type="button" class="k-btn danger" @click="sheetDisconnect">{{ t('routingV2.sheetDisconnect') }}</button>
+        </div>
       </div>
     </div>
 
@@ -535,5 +597,131 @@ onBeforeUnmount(() => {
 
 .ctxmenu button:hover {
   background: var(--khaen-panel-hover);
+}
+
+.mobile-hint {
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border-radius: var(--khaen-radius-table);
+  background: var(--khaen-warn-bg);
+  border: 1px solid var(--khaen-warn-line);
+  color: var(--khaen-warn-text);
+  font-size: var(--khaen-font-small);
+}
+
+/* 底部面板：触屏唯一编辑入口（滚轮/右键在手机上不成立） */
+.sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 3200;
+  display: flex;
+  align-items: flex-end;
+  background: rgba(0, 0, 0, 0.5);
+}
+
+.sheet {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 18px 26px;
+  background: var(--khaen-panel);
+  border-top-left-radius: var(--khaen-radius-panel);
+  border-top-right-radius: var(--khaen-radius-panel);
+  border-top: 1px solid var(--khaen-border-strong);
+}
+
+.sheet__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sheet__title {
+  font-family: var(--khaen-font-mono);
+  font-size: var(--khaen-font-body);
+  color: var(--khaen-text);
+}
+
+.sheet__close {
+  width: 44px;
+  height: 44px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--khaen-chip);
+  color: var(--khaen-text);
+  font-size: 22px;
+  line-height: 1;
+}
+
+.sheet__field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: var(--khaen-font-small);
+  color: var(--khaen-text-secondary);
+}
+
+.sheet__field input {
+  width: 120px;
+  height: 44px;
+  padding: 0 12px;
+  border-radius: 12px;
+  border: 1px solid var(--khaen-border-strong);
+  background: var(--khaen-tile);
+  color: var(--khaen-text);
+  font-family: var(--khaen-font-mono);
+  font-size: var(--khaen-font-body);
+  text-align: right;
+}
+
+.sheet__actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.sheet__actions .k-btn {
+  min-height: 48px;
+}
+
+@media (max-width: 767px) {
+  .routing-v2 {
+    padding: 0;
+  }
+
+  .routing-v2 .k-pagehead {
+    margin-bottom: 12px;
+  }
+
+  .routing-v2 .k-pagehead .sub {
+    display: none;
+  }
+
+  .toolbar {
+    gap: 8px;
+  }
+
+  .toolbar .k-btn {
+    min-height: 44px;
+  }
+
+  /* 矩阵自身横向滚动，页面不整体溢出 */
+  .k-mx-wrap {
+    max-width: 100%;
+    max-height: 60vh;
+  }
+
+  .k-mx tr.child td.c {
+    width: 56px;
+    height: 44px;
+    font-size: 13px;
+  }
+
+  .k-mx td.rh {
+    min-width: 120px;
+  }
 }
 </style>

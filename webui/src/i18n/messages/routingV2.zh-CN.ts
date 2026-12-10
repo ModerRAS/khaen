@@ -46,6 +46,11 @@ const messages = {
     latency: '总延迟 {ms}',
     latencyUnknown: '延迟未上报',
     noStream: '内容声道',
+    mobileHint: '建议横屏或到桌面编辑；点格子可调增益',
+    sheetGain: '增益 dB',
+    sheetConnect: '连接 / 保存',
+    sheetDisconnect: '断开',
+    sheetClose: '关闭',
     roleUnassigned: '未分配'
   }
 }

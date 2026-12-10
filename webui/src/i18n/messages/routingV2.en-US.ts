@@ -46,6 +46,11 @@ const messages = {
     latency: 'total {ms}',
     latencyUnknown: 'latency not reported',
     noStream: 'Content channels',
+    mobileHint: 'Landscape or desktop recommended; tap a cell to edit gain',
+    sheetGain: 'Gain dB',
+    sheetConnect: 'Connect / save',
+    sheetDisconnect: 'Disconnect',
+    sheetClose: 'Close',
     roleUnassigned: 'unassigned'
   }
 }

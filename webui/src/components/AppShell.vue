@@ -85,7 +85,6 @@ const signingOut = ref(false)
 /** <1280 自动折叠；用户显式折叠优先。 */
 const collapsed = computed(() => !isMobile.value && (isNarrow.value || userCollapsed.value))
 
-const pageTitle = computed(() => t(route.meta.titleKey ?? 'nav.overview'))
 
 
 const hostLinkHealth = computed<'ok' | 'stale' | 'unknown'>(() => {
@@ -250,7 +249,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
       <el-button text class="touch-target" :aria-label="t('shell.menu')" @click="drawerOpen = true">
         <el-icon :size="20"><Menu /></el-icon>
       </el-button>
-      <span class="topbar__title">{{ pageTitle }}</span>
     </header>
 
     <aside v-if="!isMobile || drawerOpen" class="app-sidebar">
