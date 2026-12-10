@@ -652,12 +652,12 @@ mod tests {
                 ..SynthConfig::default()
             },
         );
-        let dir = temp_dir("wakeup-planned");
+        let dir = temp_dir("longer-burst");
         let request = EmitRequest {
             setup: 0,
             speaker: 0,
             tag: "s1_ch7_wake".to_string(),
-            wav: dir.join("_wakeup.wav"),
+            wav: dir.join("_burst.wav"),
             capture_dir: dir.clone(),
             lead_s: 0.1,
             tail_s: 0.1,
