@@ -1751,7 +1751,8 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
         unassigned: 'unassigned'
       },
       preset: {
-        label: 'layout preset',
+      readbackMismatch: 'readback differs from expectation: {count} output(s) did not take effect as written (the daemon accepted it but the readback role/enabled differs; the draft is kept so you can retry).',
+label: 'layout preset',
         clear: 'Clear roles',
         changes: '{count} changes',
         apply: 'Apply and hot reconfig',

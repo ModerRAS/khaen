@@ -269,9 +269,19 @@ async function applyPreset(): Promise<boolean> {
       ElMessage.error(t('devicesPage.v2.preset.applyFailed'))
       return false
     }
+    await loadAudioProfile(true)
+    // 回读为准：逐通道比对 role/enabled，不一致就报错并保留草稿（可重试）
+    const live = new Map((baseProfile.value?.outputs ?? []).map((output) => [output.dac, output]))
+    const mismatched = draft.outputs.filter((output) => {
+      const got = live.get(output.dac)
+      return got === undefined || got.role !== output.role || got.enabled !== output.enabled
+    })
+    if (mismatched.length > 0) {
+      ElMessage.error(t('devicesPage.v2.preset.readbackMismatch', { count: mismatched.length }))
+      return false
+    }
     ElMessage.success(t('devicesPage.v2.preset.applied', { count: presetChanges.value }))
     discardPreset()
-    await loadAudioProfile(true)
     return true
   } catch {
     ElMessage.error(t('devicesPage.v2.preset.applyFailed'))

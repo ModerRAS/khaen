@@ -1747,6 +1747,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
         unassigned: '未分配'
       },
       preset: {
+      readbackMismatch: '回读与预期不一致：{count} 个输出未按写入生效（daemon 收下了，但回读角色/启用状态不是这个值；草稿已保留，可核对后重试）。',
         label: '布局预设',
         clear: '清空角色',
         changes: '{count} 项改动',
