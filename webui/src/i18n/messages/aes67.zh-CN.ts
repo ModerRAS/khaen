@@ -24,6 +24,8 @@ export default {
     sdpCopy: '复制',
     sdpCopied: '已复制',
     sdpDerive: '参数 → SDP 是单向派生的：改参数后这里立刻重算',
+    sdpNoRefclk: 'PTP 时钟标识 daemon 未上报时，SDP 里不写 a=ts-refclk 行（不编造设备标识）',
+    sdpNoRate: '采样率 daemon 未上报时，SDP 里不写 a=rtpmap 行',
     sapSource: '来源',
     sapAction: '操作',
     sapAdded: '已加入',

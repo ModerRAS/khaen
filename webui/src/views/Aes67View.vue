@@ -26,6 +26,7 @@ import {
   type Aes67StreamSettings
 } from '@/api/aes67.ts'
 import { apiClient } from '@/stores/session.ts'
+import { refreshStatus, statusState } from '@/stores/status'
 
 const { t } = useI18n({ useScope: 'global' })
 const api = createAes67Api(apiClient)
@@ -104,6 +105,8 @@ async function loadSap(): Promise<void> {
 }
 
 onMounted(() => {
+  // 采样率来自 /api/status：SDP 需要它，所以进页面就拉一次（不靠别的页面预热）
+  void refreshStatus()
   void loadInput()
   void loadSap()
 })
@@ -182,24 +185,48 @@ function streamOnline(stream: Aes67StreamSettings): boolean {
 }
 
 /** 参数 → SDP 单向派生：改参数这里立刻重算，SDP 不能反向编辑。 */
+/** 采样率取 /api/status 的方案速率（拿不到再取设备速率）；都没有就是 null。 */
+const sampleRate = computed<number | null>(() => {
+  const format = statusState.data?.format ?? null
+  if (format === null) return null
+  return format.plan_rate ?? format.device_rate ?? null
+})
+
 const sdpText = computed<string>(() => {
   const stream = selectedStream.value
   if (stream === null) return ''
-  const rate = snapshot.value?.config === null || snapshot.value?.config === undefined ? 48000 : 48000
+  // 采样率取 /api/status 的当前值；拿不到就如实标注未上报（不在这里写死 48000 冒充真值）
+  const rate = sampleRate.value
   const channels = Math.max(1, Math.min(8, stream.channels))
-  return [
+  const rateText = rate === null ? null : 'L24/' + String(rate) + '/' + String(channels)
+  const lines: string[] = [
     'v=0',
-    'o=- 0 0 IN IP4 ' + stream.group,
+    'o=- ' + sdpSessionId(stream) + ' ' + sdpSessionId(stream) + ' IN IP4 ' + stream.group,
     's=' + (stream.name === null || stream.name === undefined || stream.name.length === 0 ? 'khaen stream' : stream.name),
     'c=IN IP4 ' + stream.group + '/32',
     't=0 0',
-    'm=audio ' + String(stream.port) + ' RTP/AVP ' + String(stream.payload_type),
-    'a=rtpmap:' + String(stream.payload_type) + ' L24/' + String(rate) + '/' + String(channels),
-    'a=ptime:1',
-    'a=ts-refclk:ptp=IEEE1588-2008:00-00-00-00-00-00:0',
-    'a=mediaclk:direct=0'
-  ].join('\n')
+    'm=audio ' + String(stream.port) + ' RTP/AVP ' + String(stream.payload_type)
+  ]
+  if (rateText !== null) {
+    lines.push('a=rtpmap:' + String(stream.payload_type) + ' ' + rateText)
+  }
+  lines.push('a=ptime:1');
+  'a=mediaclk:direct=0'
+  return lines.join('\n')
 })
+
+/**
+ * SDP 的 session id：由 group:port 确定性派生（同一路流每次生成结果一致）。
+ * 这是**本地生成的标识**，不是从设备读来的——不冒充 daemon 的 session id。
+ */
+function sdpSessionId(stream: Aes67StreamSettings): string {
+  let hash = 0
+  const text = stream.group + ':' + String(stream.port)
+  for (let index = 0; index < text.length; index += 1) {
+    hash = (hash * 31 + text.charCodeAt(index)) % 4294967291
+  }
+  return String(hash)
+}
 
 const copied = ref(false)
 async function copySdp(): Promise<void> {
@@ -234,6 +261,12 @@ function sessionSource(session: Aes67SapSession): string {
   const port = sessionField(session, 'port')
   if (destination === null) return t('aes67Page.unknown')
   return port === null ? String(destination) : String(destination) + ':' + String(port)
+}
+
+/** SAP 通告里的 PT（a=rtpmap 的第一个参数）；没解析出来就如实「未知」。 */
+function sessionPt(session: Aes67SapSession): string {
+  const pt = sessionField(session, 'payload_type')
+  return pt === null ? t('aes67Page.unknown') : String(pt)
 }
 
 function sessionChannels(session: Aes67SapSession): string {
@@ -508,6 +541,8 @@ const applyAllowed = computed(() => snapshot.value?.apply.allowed === true)
           </div>
         </div>
         <p class="k-small k-dim derive">{{ t('aes67Page.sdpDerive') }}</p>
+        <p class="k-small k-dim derive">{{ t('aes67Page.sdpNoRefclk') }}</p>
+        <p v-if="sampleRate === null" class="k-small k-dim derive">{{ t('aes67Page.sdpNoRate') }}</p>
         <pre class="sdp k-mono">{{ sdpText === '' ? t('aes67Page.selectStream') : sdpText }}</pre>
       </div>
     </section>
@@ -534,7 +569,7 @@ const applyAllowed = computed(() => snapshot.value?.apply.allowed === true)
             <td>{{ session.name }}</td>
             <td class="k-mono">{{ sessionSource(session) }}</td>
             <td class="k-mono">{{ sessionChannels(session) }}</td>
-            <td class="k-mono">{{ t('common.dash') }}</td>
+            <td class="k-mono">{{ sessionPt(session) }}</td>
             <td>
               <span v-if="streamFromSession(session)" class="k-chip on">{{ t('aes67Page.sapAdded') }}</span>
               <button v-else class="k-btn k-btn--sm" type="button" @click="addFromSap(session)">{{ t('aes67Page.sapJoin') }}</button>

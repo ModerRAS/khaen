@@ -97,12 +97,12 @@ const API = {
       {
         key: 'sap-1', name: 'Zidoo AES67', sdp_sha256: '11aa22bb33cc44dd',
         received_ms: 420, announce_period_ms: 30000,
-        profile: { destination: '239.69.67.1', port: 5004, channels: 2, encoding: 'L24', sample_rate_hz: 48000, effective_ptime_us: 1000 }
+        profile: { destination: '239.69.67.1', port: 5004, payload_type: 97, channels: 2, encoding: 'L24', sample_rate_hz: 48000, effective_ptime_us: 1000 }
       },
       {
         key: 'sap-2', name: 'NSP 8ch', sdp_sha256: '55ee66ff77008899',
         received_ms: 810, announce_period_ms: 30000,
-        profile: { destination: '239.69.99.1', port: 5099, channels: 8, encoding: 'L24', sample_rate_hz: 48000, effective_ptime_us: 1000 }
+        profile: { destination: '239.69.99.1', port: 5099, payload_type: 97, channels: 8, encoding: 'L24', sample_rate_hz: 48000, effective_ptime_us: 1000 }
       }
     ]
   },

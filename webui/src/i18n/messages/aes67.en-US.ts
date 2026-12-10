@@ -24,6 +24,8 @@ export default {
     sdpCopy: 'Copy',
     sdpCopied: 'Copied',
     sdpDerive: 'parameters -> SDP is a one-way derivation: editing parameters recomputes this immediately',
+    sdpNoRefclk: 'the daemon does not report a PTP clock id, so no a=ts-refclk line is emitted (no invented identity)',
+    sdpNoRate: 'the daemon did not report a sample rate, so no a=rtpmap line is emitted',
     sapSource: 'source',
     sapAction: 'action',
     sapAdded: 'added',
