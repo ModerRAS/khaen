@@ -69,6 +69,27 @@ const API = {
     reasons: {}
   },
   '/api/sinks': { ok: true, schema: 'khaen-sinks/v1', sinks: [], config_version: 7, device: { wired: false, reason: 'preview' } },
+  '/api/motu': {
+    ok: true,
+    schema: 'khaen-motu/v1',
+    detected: true,
+    model: 'UltraLite mk5',
+    card_id: 0,
+    card_index: 0,
+    control_reachable: true,
+    reason: null,
+    reason_detail: null,
+    channel_count: 22,
+    channels: [],
+    mute: false,
+    vol: [],
+    state: { sample_rate_hz: 48000 },
+    read_error: null,
+    write: { status: 'ok', single_key: true, readback: true, two_phase: true, batch: false, max_channels_per_request: 2, reason: null },
+    not_wired: [],
+    reasons: {},
+    cache: { age_ms: 400, stale: false, last_error: null }
+  },
   '/api/status': {
     ok: true,
     schema: 'khaen-status/v1',
