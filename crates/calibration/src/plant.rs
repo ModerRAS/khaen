@@ -32,7 +32,14 @@ pub const PLANT_NFFT: usize = 1 << 19;
 /// 每段反卷积的正则化（相对 max|X|^2；Python 侧 reg = 1e-3 * max|X|^2）。
 pub const PLANT_REG: f64 = 1e-3;
 
-/// 7 只炮接在 MOTU 的哪些物理通道上（通道 6 空着，与 khaen_lab.io 同表）。
+/// 7 个**播放通道**接在 MOTU 的哪些物理通道上（ch6 空着，与 khaen_lab.io 同表）。
+///
+/// **注意：这不是 7 只低音炮。** 7 个通道 = 5.1.2 的 6 只卫星箱（ch0–ch5）
+/// + **1 只低音炮（ch7）**。依据 `docs/algorithms/calibration/measurement-protocol-2026-12-09.md`
+/// 的逐声道声压级表，该表明确标注 `ch7（低音炮）`。
+///
+/// 这条区别会改变结论：卫星箱在 20–200 Hz 远低于其通带，其低频响应相对低音炮
+/// 天然带约 180° 相移——**在那个频段比较它们的极性没有意义**，不能据此判断接线错误。
 pub const PLANT_SPEAKER_CHANNELS: [usize; 7] = [0, 1, 2, 3, 4, 5, 7];
 
 /// 频率轴上限（Hz）。既有网格 H3.npz 是 0..999.9 Hz 共 10923 点。
