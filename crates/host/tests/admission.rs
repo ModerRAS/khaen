@@ -252,3 +252,81 @@ fn zero_block_size_and_bad_polarity_are_rejected() {
     assert!(found.contains(&"block_size"), "{found:?}");
     assert!(found.contains(&"protection_polarity"), "{found:?}");
 }
+// ===========================================================================
+// 低频带（MatrixSection.bands）准入
+// ===========================================================================
+
+fn plan_with_bands(bands: Vec<khaen_core::plan::MatrixBand>) -> Plan {
+    let mut plan = base_plan();
+    if let Some(matrix) = plan.matrix.as_mut() {
+        matrix.bands = bands;
+    }
+    plan
+}
+
+fn valid_band(taps: u32, decimation: u8) -> khaen_core::plan::MatrixBand {
+    khaen_core::plan::MatrixBand {
+        decimation,
+        interpolation: decimation,
+        taps,
+        coeffs: vec![0.0f32; 4 * taps as usize],
+    }
+}
+
+#[test]
+fn valid_band_is_admitted_and_does_not_trip_the_main_axis_coupling_rule() {
+    // 主轴是 lane 对角的低速率矩阵；带里的跨 lane 系数**不应该**触发
+    // matrix_low_rate_coupling —— 带本身就是「只承载低频」的显式声明。
+    let mut band = valid_band(4, 8);
+    band.coeffs[1] = 0.25; // 非对角格非零：主轴会因此被拒，带不会。
+    let admission = admit(&plan_with_bands(vec![band]), &AdmissionLimits::default());
+    assert!(
+        !codes(&admission.rejections).contains(&"matrix_low_rate_coupling"),
+        "低频带不应受主轴的低速率耦合限制: {:?}",
+        codes(&admission.rejections)
+    );
+    assert!(
+        admission.rejections.is_empty(),
+        "合法低频带不应被拒: {:?}",
+        codes(&admission.rejections)
+    );
+}
+
+#[test]
+fn band_coefficient_count_mismatch_is_rejected() {
+    let mut band = valid_band(4, 8);
+    band.coeffs.pop();
+    let admission = admit(&plan_with_bands(vec![band]), &AdmissionLimits::default());
+    assert!(codes(&admission.rejections).contains(&"matrix_band_coefficients"));
+}
+
+#[test]
+fn band_taps_over_limit_are_rejected() {
+    // 主轴 4 taps 放行；带 5 taps 越限（上限压到 4）。
+    let mut band = valid_band(4, 8);
+    band.taps = 5;
+    band.coeffs = vec![0.0f32; 4 * 5];
+    let limits = AdmissionLimits {
+        max_matrix_taps_per_cell: 4,
+        ..AdmissionLimits::default()
+    };
+    let admission = admit(&plan_with_bands(vec![band]), &limits);
+    assert!(codes(&admission.rejections).contains(&"matrix_band_taps"));
+}
+
+#[test]
+fn band_variable_ratio_is_rejected() {
+    let mut band = valid_band(4, 8);
+    band.interpolation = 16;
+    let admission = admit(&plan_with_bands(vec![band]), &AdmissionLimits::default());
+    assert!(codes(&admission.rejections).contains(&"matrix_band_rates"));
+}
+
+#[test]
+fn too_many_bands_are_rejected() {
+    let bands = (0..=khaen_host::admission::MAX_MATRIX_BANDS)
+        .map(|_| valid_band(1, 1))
+        .collect();
+    let admission = admit(&plan_with_bands(bands), &AdmissionLimits::default());
+    assert!(codes(&admission.rejections).contains(&"matrix_bands"));
+}

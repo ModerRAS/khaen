@@ -25,6 +25,12 @@ pub const DEFAULT_MAX_INPUT_CHANNELS: u16 = 256;
 /// DAC 通道数上限。
 pub const DEFAULT_MAX_DAC_CHANNELS: u16 = 64;
 
+/// **③ matrix** 段低频带个数上限。
+///
+/// 带是「一路低通单独走矩阵」的载体；实际用途（主箱低频 + 若干辅助低音）远小于此值，
+/// 这里只是挡住把 65535 个带塞进一个 plan 再让 RT 线程算爆。
+pub const MAX_MATRIX_BANDS: u16 = 64;
+
 /// 准入预算上限。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmissionLimits {
@@ -263,6 +269,64 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
         }
         coefficients += matrix.coeffs.len() as u64;
         convolution_taps += matrix.coeffs.len() as u64;
+        // 低频带：行/列继承本段（`MatrixBand` 没有自己的 rows/cols，因此不可能与主矩阵不一致），
+        // 但要挡住带数、每带抽头、系数个数与速率。
+        if !matrix.bands.is_empty() {
+            if matrix.bands.len() as u64 > u64::from(MAX_MATRIX_BANDS) {
+                rejections.push(Rejection::new(
+                    "matrix_bands",
+                    format!("{} bands, limit {MAX_MATRIX_BANDS}", matrix.bands.len()),
+                ));
+            }
+            let cells = u64::from(matrix.rows) * u64::from(matrix.cols);
+            for (index, band) in matrix.bands.iter().enumerate() {
+                if band.taps == 0 {
+                    rejections.push(Rejection::new(
+                        "matrix_band_taps",
+                        format!("band {index} has zero taps"),
+                    ));
+                    continue;
+                }
+                if band.taps > limits.max_matrix_taps_per_cell {
+                    rejections.push(Rejection::new(
+                        "matrix_band_taps",
+                        format!(
+                            "band {index}: {} taps per cell, limit {}",
+                            band.taps, limits.max_matrix_taps_per_cell
+                        ),
+                    ));
+                }
+                let band_expected = cells * u64::from(band.taps);
+                if band.coeffs.len() as u64 != band_expected {
+                    rejections.push(Rejection::new(
+                        "matrix_band_coefficients",
+                        format!(
+                            "band {index}: {} coefficients, expected rows*cols*taps = {band_expected}",
+                            band.coeffs.len()
+                        ),
+                    ));
+                }
+                if band.decimation == 0 || band.interpolation == 0 {
+                    rejections.push(Rejection::new(
+                        "matrix_band_rates",
+                        format!(
+                            "band {index}: decimation {} / interpolation {} must be non-zero",
+                            band.decimation, band.interpolation
+                        ),
+                    ));
+                } else if band.decimation != band.interpolation {
+                    rejections.push(Rejection::new(
+                        "matrix_band_rates",
+                        format!(
+                            "band {index}: decimation {} / interpolation {} must match (variable ratio is not supported)",
+                            band.decimation, band.interpolation
+                        ),
+                    ));
+                }
+                coefficients += band.coeffs.len() as u64;
+                convolution_taps += band.coeffs.len() as u64;
+            }
+        }
         if matrix.decimation == 0 || matrix.interpolation == 0 {
             rejections.push(Rejection::new(
                 "matrix_rates",
@@ -303,9 +367,10 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
         // 矩阵从别的 lane 混进来的高频**不会被削低，而是被无声抹掉**：电平表看不出来、
         // 耳朵只会在「为什么高频没了」时才发现，而且事后无法从 plan 上判断是哪一步丢的。
         //
-        // 解除条件：矩阵段支持多带（每带独立速率 + 段内求和）之后，
-        // 让低频带只写低频、高频带另走全速率通路，本规则随之取消。
-        // 在那之前放宽，等于允许一个「悄悄把主箱变成低音喇叭」的计划通过准入。
+        // **范围收窄（T289）**：本条只约束**主轴**（`matrix.coeffs` / `matrix.taps`）。
+        // 多带（`MatrixSection.bands`）已经落地，**低频带不受本条约束**——
+        // 带就是「这条通路只承载低频」的显式声明，正是本规则要保护的那种意图的表达方式。
+        // 换句话说：想让跨 lane 的混音只作用在低频上，就把它放进带里，而不是放宽主轴。
         //
         // 抽取—插值往返会把每条输出 lane 带限到 `0.9 × min(fs)/2`（F=16 时约 1.35 kHz），
         // 矩阵混进来的高频**无法恢复，只会被静默删除**。当前 ABI 没有任何字段能表达
