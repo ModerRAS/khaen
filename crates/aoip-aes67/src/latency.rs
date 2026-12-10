@@ -7,6 +7,15 @@
 //!   恰好一次 2.67 ms 的不连续（跳帧或 NotDue）。所以是「宽滞回、少调整」：
 //!   **上调一次到位，下调小步慢走**。
 //!
+//! ## 死区与稳态（T292 定稿）
+//! `deadband_frames` 只加一次（在 `needed_frames` 里），比较不再重复加减：
+//! - **稳态落点** = 迟到 + 死区（默认迟到 0 ⇒ 1 块 = 2.67 ms）；
+//! - **上调门槛** = 目标 − 死区：缓冲区被吃掉一块就抬价，**赶在欠载之前**；
+//! - **下调门槛** = 目标 > 迟到 + 死区：保留一块余量，不贴着极限跑。
+//!
+//! 修之前死区生效两次（落点 2×死区 = 5.33 ms、上调门槛 = 迟到 > 目标，即欠载之后
+//! 才反应），见 `tests/adaptive_controller.rs` 的实测对照。
+//!
 //! 目标函数：**给定抖动/丢包下，把欠载概率压到 < ε 的最小延迟**。
 //! 它不是 BBR 的「最大吞吐 + 最小 RTT」——两者不等价，写混会朝错的方向收敛。
 //!
@@ -29,6 +38,9 @@ pub struct ControllerConfig {
     /// 死区（帧）：取 max(1 block, 1 ptime)，由调用方算好传进来。
     ///
     /// 它不是"防抖"——它是**与分辨率匹配**的取值：小于一块的调整可能完全不生效。
+    ///
+    /// **只在 `needed_frames` 里加一次**（T292）：稳态落点 = 迟到 + 1 个死区，
+    /// 上调门槛 = 目标 − 1 个死区（欠载之前一块），下调门槛 = 目标 > 迟到 + 1 个死区。
     pub deadband_frames: u64,
     /// 连续多少个平静窗口后才允许下调。
     pub calm_windows: u32,
@@ -162,11 +174,19 @@ impl Controller {
                 next_change_ns,
                 calm,
             } => {
-                let deadband = self.config.deadband_frames;
                 let mut calm = calm;
 
+                // 死区**只在 `needed_frames` 里加一次**（T292 修正）。
+                //
+                // 曾经这里再各加减一次死区（`needed > target + deadband`、
+                // `needed + deadband < target`），等于死区生效两次：稳态落点是
+                // 2×deadband（默认 2 块 = 5.33 ms），而且上调门槛化简成「迟到 > 目标」
+                // ——欠载已经发生之后才抬价。现在两个比较都是与 `needed` 直接比：
+                // - 上调门槛 = 目标 − 死区（缓冲区被吃掉一块时就抬，赶在欠载之前）；
+                // - 下调门槛 = 目标 > 迟到 + 死区（保留一块余量，不贴着极限跑）。
+
                 // 上调：一次到位。每次调整都是一次可听事件，分多步只会堆事件。
-                if needed > self.target_frames.saturating_add(deadband) {
+                if needed > self.target_frames {
                     self.target_frames = needed;
                     self.phase = Phase::Steady {
                         next_change_ns: now_ns.saturating_add(self.config.cooldown_ns),
@@ -180,7 +200,7 @@ impl Controller {
                 }
 
                 // 下调：跌慢。必须连续平静若干窗口、过了冷却，且一次只降一块。
-                if needed.saturating_add(deadband) < self.target_frames {
+                if needed < self.target_frames {
                     calm = calm.saturating_add(1);
                     if calm >= self.config.calm_windows && now_ns >= next_change_ns {
                         let lowered = self.target_frames.saturating_sub(block_frames).max(needed);
@@ -383,22 +403,21 @@ mod tests {
         controller.observe(window(max_ns), now_ns, BLOCK_FRAMES, BLOCK_NS)
     }
 
-    /// 稳态不动：观测恒为「准时」时，预热之后一次决策都不许再发生。
+    /// 稳态不动：目标已经等于「迟到 + 死区」那个固定点时，预热之后一次决策都不许再发生。
     #[test]
     fn steady_state_does_not_move() {
-        let mut c = Controller::new(config(), 256);
+        // 128 = 零迟到时的固定点（死区恰好 1 块），不是随便挑的数。
+        let mut c = Controller::new(config(), BLOCK_FRAMES);
         let started = feed(&mut c, 0, 3_000_000_000).expect("startup");
         assert_eq!(started.reason, Reason::Startup);
-        // 零迟到 ⇒ needed = 死区 1 块（128）< 现有目标 2 块（256）：启动决策不改数值。
-        assert_eq!(started.target_frames, 256);
-        let settled = c.target_frames();
+        assert_eq!(started.target_frames, BLOCK_FRAMES);
         for step in 0..200u64 {
             assert!(
                 feed(&mut c, 0, 3_000_000_000 + (step + 1) * 5_000_000).is_none(),
                 "steady window {step} produced a decision"
             );
         }
-        assert_eq!(c.target_frames(), settled);
+        assert_eq!(c.target_frames(), BLOCK_FRAMES);
     }
 
     /// 漂移方向：迟到 → 上调；平静 → 下调。方向反了这条立刻红。
@@ -442,7 +461,7 @@ mod tests {
                 assert_eq!(adj.reason, Reason::Lower);
                 steps.push(previous - adj.target_frames);
                 previous = adj.target_frames;
-                if adj.target_frames <= 2 * deadband {
+                if adj.target_frames <= deadband {
                     break;
                 }
             }
@@ -516,40 +535,44 @@ mod tests {
 
     // ---- 已发现缺陷：只钉现状，不在这里修 -------------------------------
 
-    /// NOTE(legacy-defect): **死区被算两次**。
+    /// 死区**只生效一次**（T292 修正，原缺陷已修）。
     ///
-    /// `needed_frames` 已经把 `deadband_frames` 加进目标（:212-220），而稳态的两个
-    /// 比较又各加减一次（上调 :169、下调 :183）。后果有两个：
-    /// 1. 观测恒为 0 时稳态落点是 **2×deadband**（默认 2 块 = 256 帧 = 5.33 ms），
-    ///    不是文档写的「1 块滞回」；
-    /// 2. 上调门槛化简成「迟到 > 当前目标」，也就是**欠载已经发生之后**才抬价
-    ///    （迟到 2 块 + 目标 2 块时一律不抬）。
-    ///
-    /// 按缺陷钉住，修法要单独决策（要么 needed 不加死区，要么比较不加）。
+    /// 修之前 `needed_frames` 加一次死区、两个比较再各加减一次：稳态落点 2×死区
+    /// （默认 2 块 = 5.33 ms），上调门槛化简成「迟到 > 目标」，即**欠载已经发生
+    /// 之后**才抬价。现在：落点 = 迟到 + 1 个死区，上调门槛 = 目标 − 1 个死区。
     #[test]
-    fn legacy_deadband_is_counted_twice() {
+    fn deadband_applies_exactly_once() {
         let deadband = config().deadband_frames;
+
+        // ① 落点：观测恒为 0 ⇒ 目标稳定在 1 个死区，不是 2 个。
         let mut c = Controller::new(config(), 1_024);
         feed(&mut c, 0, 3_000_000_000).expect("startup");
-
-        // 一路平静，直到不再动。
         for i in 1..40_000u64 {
-            let now = 3_000_000_000 + i * 1_000_000;
-            if let Some(adj) = feed(&mut c, 0, now) {
-                assert_eq!(adj.reason, Reason::Lower);
-            }
+            let _ = feed(&mut c, 0, 3_000_000_000 + i * 1_000_000);
         }
-        let floor = c.target_frames();
         assert_eq!(
-            floor,
-            2 * deadband,
-            "稳态落点 = 2×deadband（{deadband}）而不是 1×"
+            c.target_frames(),
+            deadband,
+            "稳态落点必须 = 1×deadband：实测 {}，期望 {deadband}",
+            c.target_frames()
         );
 
-        // 上调边界：迟到恰好等于目标（2 块）不抬，超过一块（3 块）才抬。
-        assert!(feed(&mut c, 2 * BLOCK_NS as i64, 80_000_000_000).is_none());
-        let raise = feed(&mut c, 3 * BLOCK_NS as i64, 81_000_000_000).expect("raise");
+        // ② 上调门槛 = 目标 − 死区：目标 2 块时，迟到吃掉那块余量就抬（赶在欠载前）。
+        let mut c = Controller::new(config(), 2 * BLOCK_FRAMES);
+        feed(&mut c, 0, 3_000_000_000).expect("startup");
+        assert!(
+            feed(&mut c, BLOCK_NS as i64, 4_000_000_000).is_none(),
+            "迟到恰好一块 = 余量刚好吃完，还不该动（实测有决策，阈值无决策）"
+        );
+        let raise = feed(&mut c, BLOCK_NS as i64 + 1, 4_500_000_000).expect("raise");
         assert_eq!(raise.reason, Reason::Raise);
+        assert_eq!(
+            raise.target_frames,
+            3 * BLOCK_FRAMES,
+            "迟到超一块 ⇒ 抬到 3 块：实测 {}，期望 {}",
+            raise.target_frames,
+            3 * BLOCK_FRAMES
+        );
     }
 
     /// NOTE(legacy-defect): **预热结束一定发一条 Adjustment，即使目标没变**。

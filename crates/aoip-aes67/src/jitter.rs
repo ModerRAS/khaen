@@ -45,6 +45,17 @@
 //! - 控制器只能用在窗口内的**差值**：`spread = max_dev − min_dev`，
 //!   以及"当前偏差相对 `min_dev` 的抬升量"。
 //!
+//! **采样口径（T292 修正）**：探针记的是**所有到达时刻可归因的包**——被接纳的、
+//! 时间戳晚于游标被丢弃的（`Late`）都记。只记被接纳的包会造成功能性失明：迟到
+//! 超过目标的包整包被丢，永远走不到采样点，窗口里于是"一片安静"，控制器对
+//! **持续迟到**（正是它存在的理由）完全无反应。实测修前 4 ms 目标 + 10 ms 常数
+//! 偏移：600 块 598 次欠载、596 包 `Late`，`max_ns` 恒 0、零 Raise。
+//!
+//! 三个**不采样**的例外，各有理由：时间戳早于首包（`frame_offset < 0`，属于上一
+//! 纪元/OOO 前置包，当成迟到会算出整个流时长的假偏差）、环窗口溢出（producer 过快，
+//! 不是网络迟到）、以及"首个包本身"（它就是原点，偏差恒 0）。因此**开机即存在**的
+//! 常数偏移会被原点整体吸收、看不见；能看见的是"流开始之后出现的偏移"。
+//!
 //! ## 控制器启动（避免开局抬价）
 //! 锚点即首包，它的偏差恒为 0；启动瞬间的包偏差通常偏大。若把热身窗口喂进控制器，
 //! 开局就会看到一个很大的 spread → **把缓冲抬上去，之后很难降回来**。
@@ -605,6 +616,22 @@ impl Shared {
     }
 }
 
+/// 记一个到达偏差样本（RT 热路径：3 次原子操作，无分配）。
+///
+/// 偏差 = (now − origin) − frames_to_ns(首帧绝对帧号)：正 = 迟到，负 = 早到。
+///
+/// **被丢弃的迟到包也必须记**：只采信"被接纳的包"会让控制器看不见持续迟到——
+/// 迟到超过目标的包整包被丢、永远走不到采样点，于是探针窗口里一片安静。
+/// T292 实测（修前）：4 ms 目标下 +8/+10/+20 ms 常数偏移，600 块里 596 包被判
+/// `Late`、598 块欠载，探针 `max_ns` 始终是 0，一条 Raise 都没有。
+#[inline]
+fn record_deviation(shared: &Shared, now_ns: u64, frame_start: u64) {
+    let origin_ns = shared.origin_ns.load(Ordering::Relaxed);
+    let elapsed_ns = now_ns.saturating_sub(origin_ns);
+    let ideal_ns = crate::clock::frames_to_ns(frame_start, shared.rate_hz);
+    shared.probe.record(elapsed_ns as i64 - ideal_ns as i64);
+}
+
 /// 构造一对 writer/reader（启动期一次性分配；返回的两个句柄可跨线程 move）。
 pub fn channel(config: JitterConfig) -> Result<(JitterWriter, JitterReader), JitterError> {
     config.validate()?;
@@ -848,6 +875,8 @@ impl JitterWriter {
         let frame_start = frame_offset as u64;
         let read_frame = shared.read_frame.load(Ordering::Acquire);
         if frame_start.saturating_add(frames_u64) <= read_frame {
+            // 整包已在游标之前：**丢弃，但必须让控制器看见它有多晚**。
+            record_deviation(shared, now_ns, frame_start);
             shared.stats.late_packets.fetch_add(1, Ordering::Relaxed);
             shared
                 .stats
@@ -860,7 +889,8 @@ impl JitterWriter {
             return PushResult::Overflow { frames };
         }
         if frame_start < read_frame {
-            // 部分过期：整包丢弃（不写半包，避免覆盖已消费帧）。
+            // 部分过期：整包丢弃（不写半包，避免覆盖已消费帧）；偏差照记。
+            record_deviation(shared, now_ns, frame_start);
             shared.stats.late_packets.fetch_add(1, Ordering::Relaxed);
             shared
                 .stats
@@ -870,13 +900,8 @@ impl JitterWriter {
         }
 
         // 到达偏差探针（自适应缓冲的测量输入；零分配，仅 3 次原子操作）。
-        //
-        // 理想到达时刻 = origin_ns + frames_to_ns(首帧绝对帧号)；偏差为正表示迟到。
         // 早到的包必须保留负号（RTprop 取最小值），所以按有符号比较。
-        let origin_ns = shared.origin_ns.load(Ordering::Relaxed);
-        let elapsed_ns = now_ns.saturating_sub(origin_ns);
-        let ideal_ns = crate::clock::frames_to_ns(frame_start, shared.rate_hz);
-        shared.probe.record(elapsed_ns as i64 - ideal_ns as i64);
+        record_deviation(shared, now_ns, frame_start);
 
         // 写入样本（直接解码进环；SPSC 安全性见 Shared 的 SAFETY 注释）。
         let channels = shared.channels;
@@ -1515,6 +1540,24 @@ mod probe_tests {
         }
     }
 
+    /// 推一个 2ch 包（本模块只做探针断言，样本内容不参与校验）。
+    fn push_block(
+        writer: &JitterWriter,
+        now_ns: u64,
+        seq: u16,
+        timestamp: u32,
+        frames: usize,
+        start: u64,
+    ) -> PushResult {
+        let samples = samples_for(frames, 2, start);
+        writer.push_interleaved(now_ns, &header(seq, timestamp, 31), &samples)
+    }
+
+    /// 时钟推进到第 index 块（加 1 µs 避免 floor 误差）。
+    fn block_time(origin: u64, latency_frames: u64, block: usize, index: u64) -> u64 {
+        origin + crate::clock::frames_to_ns(latency_frames + index * block as u64, 48_000) + 1_000
+    }
+
     fn samples_for(frames: usize, channels: usize, start: u64) -> Vec<i32> {
         let mut samples = vec![0i32; frames * channels];
         for frame in 0..frames {
@@ -1524,6 +1567,63 @@ mod probe_tests {
             }
         }
         samples
+    }
+
+    /// 被丢弃的迟到包**也必须进探针**（T292 修正）。
+    ///
+    /// 只采信"被接纳的包"会让控制器对持续迟到失明：迟到超过目标的包整包被丢、
+    /// 永远走不到采样点。修前实测 4 ms 目标 + 10 ms 常数偏移：600 块 598 次欠载、
+    /// 596 包 `Late`、`max_ns` 恒 0、零 Raise。
+    #[test]
+    fn dropped_late_packets_are_still_sampled() {
+        let config = JitterConfig::aes67_default(2).expect("config");
+        let (writer, mut reader) = channel(config).expect("channel");
+        let origin = 5_000u64;
+        for index in 0..4u16 {
+            assert!(matches!(
+                push_block(
+                    &writer,
+                    origin,
+                    index,
+                    index as u32 * 48,
+                    48,
+                    index as u64 * 48
+                ),
+                PushResult::Accepted { .. }
+            ));
+        }
+        // 读两块，游标到 256。
+        let latency = reader.latency_frames();
+        let mut out = vec![0i32; 256];
+        for index in 0..2u64 {
+            let _ = reader.read_block(block_time(origin, latency, 128, index), &mut out);
+        }
+        assert_eq!(reader.read_frame(), 256);
+        assert!(reader.take_probe_window().is_some(), "先清掉接纳路径的样本");
+
+        // ① 整包越过游标（帧 0..48 全在游标之前）：Late，但偏差 10 ms 要被记下。
+        let late = push_block(&writer, origin + 10_000_000, 4, 0, 48, 0);
+        assert!(matches!(late, PushResult::Late { frames } if frames == 48));
+        let window = reader
+            .take_probe_window()
+            .expect("被丢弃的迟到包必须进探针");
+        assert_eq!(
+            window.max_ns, 10_000_000,
+            "实测 {} ns，期望 10 ms（帧 0 的理想时刻 = origin）",
+            window.max_ns
+        );
+        assert_eq!(window.samples, 1);
+
+        // ② 部分过期（帧 240..288 跨游标 256）：同样 Late、同样记偏差
+        // （理想时刻 = frames_to_ns(240) = 5 ms，10 ms 到达 ⇒ 偏差 5 ms）。
+        let partial = push_block(&writer, origin + 10_000_000, 5, 240, 48, 240);
+        assert!(matches!(partial, PushResult::Late { frames } if frames == 48));
+        let window = reader.take_probe_window().expect("部分过期也要进探针");
+        assert_eq!(
+            window.max_ns, 5_000_000,
+            "实测 {} ns，期望 5 ms",
+            window.max_ns
+        );
     }
 
     /// 本步最重要的不变量：**读不读探针，输出逐样本一致**。

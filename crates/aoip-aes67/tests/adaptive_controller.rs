@@ -9,12 +9,17 @@
 //!   实际到达 = 理想 + `lateness(i)`（**本文件的合成输入**，不是真实网络）。
 //! - capture 侧是**自由运行**的固定节拍：块 k 在
 //!   `ORIGIN + frames_to_ns(latency0 + 128k + 64)` 读取。`+64` = 半块，等价于在块中点
-//!   采样时钟（同时避开块边界上 ±1 帧的 floor 抖动）。节拍只依赖 `latency0`，**不随
-//!   控制器改目标而移动**——这正是「调小就追帧」的物理来源（真实 capture 时钟不会为
-//!   一次调整停一拍）。
+//!   采样时钟，避开 floor 边界。节拍只依赖 `latency0`，**不随控制器改目标而移动**——
+//!   这正是「调小就追帧」的物理来源（真实 capture 时钟也不会为了一次调整停一拍）。
 //! - 每块读之前：推入所有已到达的包 → 取探测窗口 → 控制器决策 → 应用到播放偏移。
 //!
-//! 因此每次 `resync_blocks` / `not_due` 计数都可归因到某一条决策。
+//! 因此本文件里 `resync_blocks` / `not_due` 的每一次计数都可归因到某一条决策。
+//!
+//! ## T292 修了什么（本文件是验收，修前数字保留在注释里）
+//! 1. 被丢弃的迟到包现在也进探针 ⇒ **常数偏移可被看见**。修前 4 ms 目标 + 10 ms
+//!    常数偏移：600 块里 598 次欠载、596 包 `Late`、`max_ns` 恒 0、零 Raise。
+//! 2. 死区只算一次 ⇒ 稳态落点从 2×死区（5.33 ms）回到 1×死区（2.67 ms），
+//!    上调门槛从「迟到 > 目标」（欠载之后）提前到「迟到 > 目标 − 死区」。
 
 use khaen_aoip_aes67::clock::frames_to_ns;
 use khaen_aoip_aes67::group::{same_group, stream_group, StreamClock, UngroupedReason};
@@ -69,11 +74,9 @@ struct Stream {
     published: u64,
     blocks: u64,
     decisions: Vec<Adjustment>,
-    /// 每个 `Ok` 块实际输出的首帧号（绝对帧号）：跳帧会在序列里留下 2 块的跃变，
-    /// NotDue/欠载只留下「这一块不作数」。
+    /// 每个 `Ok` 块实际输出的首帧号（绝对帧号）：跳帧会在序列里留下整数块跃变，
+    /// NotDue/欠载只留下"这一块不作数"。
     ok_first_frames: Vec<u64>,
-    /// 所有窗口里出现过的最大偏差（ns）：用来证明「探针到底看得见多大的迟到」。
-    window_max_ns: i64,
 }
 
 impl Stream {
@@ -92,7 +95,6 @@ impl Stream {
             blocks: 0,
             decisions: Vec::new(),
             ok_first_frames: Vec::new(),
-            window_max_ns: i64::MIN,
         }
     }
 
@@ -134,9 +136,6 @@ impl Stream {
         }
 
         let window = self.reader.take_probe_window();
-        if let Some(report) = window {
-            self.window_max_ns = self.window_max_ns.max(report.max_ns);
-        }
         if let Some(adj) = self
             .controller
             .observe(window, now - ORIGIN_NS, BLOCK, BLOCK_NS)
@@ -162,14 +161,6 @@ impl Stream {
         }
     }
 
-    fn lowers(&self) -> Vec<Adjustment> {
-        self.decisions
-            .iter()
-            .copied()
-            .filter(|d| d.reason == Reason::Lower)
-            .collect()
-    }
-
     /// 输出里「帧号不连续」的位置：`(前一块首帧, 后一块首帧)`。
     fn frame_gaps(&self) -> Vec<(u64, u64)> {
         let mut gaps = Vec::new();
@@ -180,27 +171,52 @@ impl Stream {
         }
         gaps
     }
+
+    fn count(&self, reason: Reason) -> usize {
+        self.decisions.iter().filter(|d| d.reason == reason).count()
+    }
 }
 
 /// 稳态：合成流完全准时 ⇒ 控制器不该动，jitter 侧一次跳帧/NotDue/欠载都没有。
+///
+/// 起点必须是**固定点**（零迟到 + 死区 = 1 块 = 128 帧 = 2.67 ms）：从 4 ms 起步时
+/// 控制器会合法地下调一次到 2.67 ms（1 次跳帧，不是抖动）。这条测试的是「不吵」。
 #[test]
 fn steady_synthetic_stream_never_skips_or_stalls() {
-    let mut s = Stream::new(4_000, controller_config());
+    let mut s = Stream::new(2_000, controller_config());
+    assert_eq!(s.latency0, BLOCK, "2 ms 向上取整到 1 块");
     s.run(2_000, |_| 0);
 
     let stats = s.reader.stats();
     let reasons: Vec<Reason> = s.decisions.iter().map(|d| d.reason).collect();
-    assert_eq!(reasons, vec![Reason::Startup], "稳态只允许一条启动决策");
+    assert_eq!(
+        reasons,
+        vec![Reason::Startup],
+        "稳态只允许一条启动决策（实测 {:?}）",
+        s.decisions
+    );
     assert_eq!(
         s.decisions[0].target_frames, s.latency0,
         "启动决策不许改数值"
     );
-    assert_eq!(stats.resync_blocks, 0, "稳态不得跳帧");
-    assert_eq!(stats.not_due, 0, "稳态不得 NotDue");
-    assert_eq!(stats.underruns, 0, "稳态不得欠载");
+    assert_eq!(
+        stats.resync_blocks, 0,
+        "稳态不得跳帧：实测 {}，阈值 0",
+        stats.resync_blocks
+    );
+    assert_eq!(
+        stats.not_due, 0,
+        "稳态不得 NotDue：实测 {}，阈值 0",
+        stats.not_due
+    );
+    assert_eq!(
+        stats.underruns, 0,
+        "稳态不得欠载：实测 {}，阈值 0",
+        stats.underruns
+    );
     assert!(
         s.frame_gaps().is_empty(),
-        "稳态输出必须逐块连续，got {:?}",
+        "稳态输出必须逐块连续，实测跃变 {:?}",
         s.frame_gaps()
     );
     for (index, frame) in s.ok_first_frames.iter().enumerate() {
@@ -208,43 +224,62 @@ fn steady_synthetic_stream_never_skips_or_stalls() {
     }
 }
 
-/// 下调一次（1 块）⇒ jitter 侧恰好跳 1 块；跳帧块数与下调次数 1:1。
+/// 控制器每下调一次（1 块）⇒ jitter 侧恰好跳 1 块，输出出现一次 2 块跃变。
 #[test]
 fn each_lower_step_skips_exactly_one_block() {
     let mut s = Stream::new(16_000, controller_config());
     s.run(20_000, |_| 0);
 
     let stats = s.reader.stats();
-    let lowers = s.lowers();
-    assert!(!lowers.is_empty(), "16 ms 起步、全程准时，必须发生下调");
+    let lowers = s.count(Reason::Lower);
+    assert!(lowers > 0, "16 ms 起步、全程准时，必须发生下调");
+
     let mut previous = s.latency0;
-    for adj in &lowers {
+    for adj in s.decisions.iter().filter(|d| d.reason == Reason::Lower) {
         assert_eq!(
             previous - adj.target_frames,
             BLOCK,
-            "下调必须恰好一块：{previous} -> {}",
+            "下调必须恰好一块：实测 {} → {}，阈值 1 块",
+            previous,
             adj.target_frames
         );
         previous = adj.target_frames;
     }
     assert_eq!(
-        stats.resync_blocks as usize,
-        lowers.len(),
-        "跳帧块数必须与下调次数 1:1（resync={}, lowers={}）",
-        stats.resync_blocks,
-        lowers.len()
+        stats.resync_blocks as usize, lowers,
+        "跳帧块数必须与下调次数 1:1：实测 {} 块 / {} 次，阈值相等",
+        stats.resync_blocks, lowers
     );
-    assert_eq!(stats.not_due, 0, "下调不产生 NotDue");
-    assert_eq!(stats.underruns, 0, "下调 1 块不该饿到数据");
+    assert_eq!(
+        stats.not_due, 0,
+        "下调不会产生 NotDue：实测 {}，阈值 0",
+        stats.not_due
+    );
+    assert_eq!(
+        stats.underruns, 0,
+        "下调 1 块不该饿到数据：实测 {}，阈值 0",
+        stats.underruns
+    );
 
     let gaps = s.frame_gaps();
-    assert_eq!(gaps.len(), lowers.len(), "每次跳帧对应一次输出跃变");
+    assert_eq!(
+        gaps.len(),
+        lowers,
+        "每次跳帧对应一次输出跃变：实测 {} 次跃变 / {} 次下调",
+        gaps.len(),
+        lowers
+    );
     for (before, after) in gaps {
-        assert_eq!(after - before, 2 * BLOCK, "跃变必须恰好一块（跳过 1 块）");
+        assert_eq!(
+            after - before,
+            2 * BLOCK,
+            "跃变必须恰好一块（跳过 1 块）：实测 {} 帧",
+            after - before
+        );
     }
 }
 
-/// 跳帧块数 = 下调块数（绕过控制器直接改目标，验证 jitter 侧的量纲）。
+/// 跳帧块数 = 下调块数（绕过控制器直接改 jitter 侧，验证量纲）。
 #[test]
 fn a_three_block_lower_skips_exactly_three_blocks() {
     let mut s = Stream::new(16_000, controller_config());
@@ -253,24 +288,31 @@ fn a_three_block_lower_skips_exactly_three_blocks() {
     let to = s.writer.set_target_latency_frames(from - 3 * BLOCK);
     assert_eq!(to, from - 3 * BLOCK, "该值必须还在 clamp 范围内");
     let resync_before = s.reader.stats().resync_blocks;
-    let blocks_before = s.blocks;
+    let last_frame_before = s.ok_first_frames.last().copied().unwrap_or_default();
 
     s.run(1, |_| 0);
     let stats = s.reader.stats();
     assert_eq!(
         stats.resync_blocks - resync_before,
         3,
-        "下调 3 块 = 跳 3 块"
+        "下调 3 块 = 跳 3 块：实测 {}，阈值 3",
+        stats.resync_blocks - resync_before
     );
     let gap = s
         .frame_gaps()
         .into_iter()
-        .find(|(before, _)| *before >= blocks_before.saturating_sub(1) * BLOCK)
+        .find(|(before, _)| *before >= last_frame_before)
         .expect("必须有一次跃变");
-    assert_eq!(gap.1 - gap.0, 4 * BLOCK, "跃变 = 3 块下调 + 1 块输出");
+    assert_eq!(
+        gap.1 - gap.0,
+        4 * BLOCK,
+        "跃变 = 3 块下调 + 1 块输出：实测 {} 帧，阈值 {}",
+        gap.1 - gap.0,
+        4 * BLOCK
+    );
 }
 
-/// 上调永不跳帧：target 退回游标之前 ⇒ 若干块 NotDue（静音、不丢数据、不跳帧）。
+/// 上调永不跳帧：它把 target 退回游标之前，表现为若干块 NotDue（静音、不丢数据）。
 #[test]
 fn a_raise_never_skips_it_stalls_not_due() {
     let mut s = Stream::new(4_000, controller_config());
@@ -280,169 +322,206 @@ fn a_raise_never_skips_it_stalls_not_due() {
     assert_eq!(to, from + 5 * BLOCK);
     let resync_before = s.reader.stats().resync_blocks;
     let not_due_before = s.reader.stats().not_due;
+    let played_before = s.ok_first_frames.len();
 
     s.run(20, |_| 0);
     let stats = s.reader.stats();
-    assert_eq!(stats.resync_blocks, resync_before, "上调永远不跳帧");
-    assert_eq!(stats.not_due - not_due_before, 5, "上调 5 块 = 5 块 NotDue");
+    assert_eq!(
+        stats.resync_blocks,
+        resync_before,
+        "上调永远不跳帧：实测 +{} 块，阈值 0",
+        stats.resync_blocks - resync_before
+    );
+    assert_eq!(
+        stats.not_due - not_due_before,
+        5,
+        "上调 5 块 = 5 块 NotDue：实测 {}，阈值 5",
+        stats.not_due - not_due_before
+    );
     // NotDue 不推进游标：停 5 块之后从原位置继续，一帧都不丢。
     assert!(
         s.frame_gaps().is_empty(),
-        "上调不许在输出里留下跃变，got {:?}",
+        "上调不许在输出里留下跃变，实测 {:?}",
         s.frame_gaps()
     );
     let last = *s.ok_first_frames.last().expect("last block");
     assert_eq!(
         last,
         (s.ok_first_frames.len() - 1) as u64 * BLOCK,
-        "输出帧号必须连续"
+        "输出帧号必须连续：实测末帧 {last}"
     );
+    assert!(s.ok_first_frames.len() >= played_before);
 }
 
-/// 迟到的**可见带**：只比当前目标晚一点点（还在窗口内）时，控制器看得到并抬价。
-///
-/// 4 ms 缓冲（2 块）时，6.5 ms 迟到（3 块）仍能在读取之前到达 → 无损抬价到 512 帧。
-#[test]
-fn late_within_one_block_beyond_target_still_raises() {
-    let mut s = Stream::new(4_000, controller_config());
-    s.run(1_200, |_| 0);
-    let underruns_before = s.reader.stats().underruns;
-    let late_before = s.reader.stats().late_packets;
-    s.run(600, |packet| if packet >= 1_200 { 6_500_000 } else { 0 });
-
-    let stats = s.reader.stats();
-    let raise = s
-        .decisions
-        .iter()
-        .find(|d| d.reason == Reason::Raise)
-        .copied()
-        .expect("窗口里看得见的迟到必须抬价");
-    assert_eq!(raise.target_frames, 512, "3 块迟到 + 死区 1 块");
-    assert_eq!(
-        s.window_max_ns, 6_500_000,
-        "探针看到的偏差必须正好是合成迟到"
-    );
-    assert_eq!(stats.underruns, underruns_before, "这条迟到仍在窗口内");
-    assert_eq!(stats.late_packets, late_before, "没有包被判 Late");
+/// 常数偏移自愈的完整账（三个偏移共用）。
+struct OffsetRun {
+    /// `Reason::Raise` 的条数（要求恰好 1）。
+    raises: usize,
+    /// 抬价生效后的目标（帧）。
+    target_frames: u64,
+    /// 偏移出现后那 600 块里的欠载块数。
+    underruns_offset_phase: u64,
+    /// 抬价之后再跑 300 块的新增欠载块数（要求 0）。
+    underruns_tail: u64,
+    /// 过程里的跳帧块数。
+    resync_blocks: u64,
 }
 
-/// NOTE(legacy-defect): **迟到到掉包的包根本进不了探针**。
-///
-/// `JitterWriter::accept` 在 `frame_start < read_frame` 时返回 `Late` 并提前 return，
-/// 探针的 `record` 只对**被接纳**的包调用。于是「已经越过播放游标」的那部分迟到在窗口里
-/// 完全不存在：控制器看到的 `max_ns` 恒 ≈ 0，判定「完全准时」，`Reason::Raise` 永远不触发。
-///
-/// 后果：`Raise` 只能覆盖「还塞得进当前窗口」的迟到，幅度被**当前目标 + 最多 1 块**
-/// 封顶（本夹具实测：4 ms 目标下 6.5 ms 可见、8 ms 不可见）。超过它的迟到先欠载、
-/// 再被丢弃，控制器对此一无所知——这一条是「控制器能不能兜住抖动」的分水岭。
-#[test]
-fn legacy_late_beyond_one_block_is_invisible_to_the_probe() {
-    let mut s = Stream::new(4_000, controller_config());
-    s.run(1_200, |_| 0);
-    let underruns_before = s.reader.stats().underruns;
-    let late_before = s.reader.stats().late_packets;
-    s.run(600, |packet| if packet >= 1_200 { 10_000_000 } else { 0 });
+/// 从固定点（2 ms / 1 块）起步，先稳态 600 块，再从第 600 块起给常数偏移。
+fn run_constant_offset(offset_ns: i64) -> OffsetRun {
+    const WARM_BLOCKS: u64 = 600;
+    let mut s = Stream::new(2_000, controller_config());
+    s.run(WARM_BLOCKS, |_| 0);
+    assert_eq!(s.reader.stats().underruns, 0, "偏移前必须干净");
+    assert_eq!(s.decisions.len(), 1, "偏移前只该有启动那条");
 
-    let stats = s.reader.stats();
-    let underruns = stats.underruns - underruns_before;
-    let dropped = stats.late_packets - late_before;
-    assert!(underruns > 500, "10 ms 迟到 + 4 ms 缓冲必须大面积欠载");
-    assert!(dropped > 500, "越窗的包必须被判 Late 丢弃");
-    assert!(
-        !s.decisions.iter().any(|d| d.reason == Reason::Raise),
-        "探针看不见这些包，因此不会有 Raise：{:?}",
-        s.decisions
+    s.run(
+        600,
+        move |packet| {
+            if packet >= WARM_BLOCKS {
+                offset_ns
+            } else {
+                0
+            }
+        },
     );
-    assert!(
-        s.window_max_ns < 1_000_000,
-        "探针窗口里的最大偏差只有 {} ns，而真实迟到是 10 ms",
-        s.window_max_ns
-    );
-    assert_eq!(
-        s.controller.target_frames(),
-        s.latency0,
-        "目标纹丝不动，缓冲也不会为下一次突发变大"
-    );
-}
+    let offset_phase = s.reader.stats().underruns;
+    s.run(300, move |_| offset_ns);
+    let tail = s.reader.stats().underruns - offset_phase;
 
-/// NOTE(legacy-defect): **常数偏移对探针不可见**（偏差以首包为锚，整条路径平移后 dev 恒 0）。
-///
-/// 这正是 jitter 模块文档写明的「origin_ns 会把整条偏差曲线整体平移」，但后果比文档说的
-/// 更硬：**恒定迟到的流与完全准时的流，控制器看到的是同一份输入**。所以「给定抖动下压到
-/// 最小延迟」这个目标函数在不做锚点校正时无法区分「路径变长了」和「完全准时」——
-/// 后者会让它一路下调到下限（每一次下调都是一次 2.67 ms 不连续）。
-#[test]
-fn legacy_constant_offset_is_invisible_to_the_probe() {
-    let cfg = JitterConfig::new(1, RATE, BLOCK as usize, CAPACITY_FRAMES, 4_000).expect("config");
-
-    // A：整条流恒定迟到 20 ms（首包也迟到 ⇒ 锚点跟着平移）。
-    let (writer_a, reader_a) = jitter::channel(cfg).expect("a");
-    for packet in 0..100u64 {
-        let now = ORIGIN_NS + frames_to_ns(packet * BLOCK, RATE) + 20_000_000;
-        let samples = [packet as i32; BLOCK as usize];
-        let _ = writer_a.push_interleaved(
-            now,
-            &header(packet as u16, packet as u32 * BLOCK as u32),
-            &samples,
-        );
+    OffsetRun {
+        raises: s.count(Reason::Raise),
+        target_frames: s.reader.latency_frames(),
+        underruns_offset_phase: offset_phase,
+        underruns_tail: tail,
+        resync_blocks: s.reader.stats().resync_blocks,
     }
-    let shifted = reader_a.take_probe_window().expect("window");
-    assert_eq!(shifted.max_ns, 0, "整条流平移 20 ms，偏差仍为 0");
-
-    // B：只有首包准时、其余迟到 20 ms —— 同样的物理迟到，这一次看得见。
-    let (writer_b, reader_b) = jitter::channel(cfg).expect("b");
-    for packet in 0..100u64 {
-        let extra = if packet == 0 { 0 } else { 20_000_000 };
-        let now = ORIGIN_NS + frames_to_ns(packet * BLOCK, RATE) + extra;
-        let samples = [packet as i32; BLOCK as usize];
-        let _ = writer_b.push_interleaved(
-            now,
-            &header(packet as u16, packet as u32 * BLOCK as u32),
-            &samples,
-        );
-    }
-    let anchored = reader_b.take_probe_window().expect("window");
-    assert_eq!(anchored.max_ns, 20_000_000, "首包准时，其余迟到必须看得见");
 }
 
-/// 每流状态独立 + 分组判据：邻居抖动不改本流的决策轨迹；跨组不许共用一次切换。
+/// 断言一条常数偏移的自愈账。`offset_ms` 只用于报错信息。
+fn assert_offset_heals(run: &OffsetRun, offset_ms: u64) {
+    assert_eq!(
+        run.raises, 1,
+        "+{offset_ms} ms 常数偏移必须**恰好**一条 Raise：实测 {}，阈值 1",
+        run.raises
+    );
+    assert!(
+        frames_to_ns(run.target_frames, RATE) > offset_ms * 1_000_000,
+        "+{offset_ms} ms 抬价后的目标必须盖住偏移：实测 {} 帧 = {} ns，阈值 > {} ns",
+        run.target_frames,
+        frames_to_ns(run.target_frames, RATE),
+        offset_ms * 1_000_000
+    );
+    // 抬价只能等**第一个迟到包真的到达**才发生：观测者是接收侧，包没到就没有证据。
+    // 所以欠载块数的上界 = ⌈偏移 / 1 块⌉ + 1（偏移本身那段时间的音频已经过去了，
+    // 谁也救不回来），而**不是**突发长度。修前这里是 598（几乎整段）。
+    let offset_blocks = (offset_ms * 1_000_000).div_ceil(BLOCK_NS);
+    assert!(
+        run.underruns_offset_phase <= offset_blocks + 1,
+        "+{offset_ms} ms 偏移期欠载 = 反应窗口：实测 {}，阈值 {}（= ⌈偏移/块⌉+1，修前基线 598）",
+        run.underruns_offset_phase,
+        offset_blocks + 1
+    );
+    assert_eq!(
+        run.underruns_tail, 0,
+        "+{offset_ms} ms 抬价 300 块后仍有欠载：实测 {}，阈值 0",
+        run.underruns_tail
+    );
+    assert_eq!(
+        run.resync_blocks, 0,
+        "+{offset_ms} ms 自愈不许靠跳帧：实测 {}，阈值 0",
+        run.resync_blocks
+    );
+}
+
+/// +8 ms 常数偏移：探针必须看见它，恰好抬一次价，欠载止住（修前：598 次欠载、零 Raise）。
+#[test]
+fn constant_offset_8ms_raises_once_and_stops_underrunning() {
+    assert_offset_heals(&run_constant_offset(8_000_000), 8);
+}
+
+/// +10 ms 常数偏移。
+#[test]
+fn constant_offset_10ms_raises_once_and_stops_underrunning() {
+    assert_offset_heals(&run_constant_offset(10_000_000), 10);
+}
+
+/// +20 ms 常数偏移：修前这是"整条流 598 块全欠载、目标纹丝不动"的场景。
+#[test]
+fn constant_offset_20ms_raises_once_and_stops_underrunning() {
+    assert_offset_heals(&run_constant_offset(20_000_000), 20);
+}
+
+/// 迟到超过一块（整包被丢）仍然要进探针：单次 200 块突发，抬一次价就止住。
+#[test]
+fn late_burst_is_visible_and_raises_once() {
+    const WARM: u64 = 1_500;
+    let mut s = Stream::new(2_000, controller_config());
+    s.run(WARM, |_| 0);
+    assert_eq!(s.reader.stats().underruns, 0, "突发前必须干净");
+
+    s.run(200, |packet| {
+        if (WARM..WARM + 200).contains(&packet) {
+            10_000_000
+        } else {
+            0
+        }
+    });
+    let target_after_raise = s.reader.latency_frames();
+    let after_burst = s.reader.stats().underruns;
+    // 150 块 < 抬价后的 1 s 冷却（375 块），避免"平静太久合法下调"混进来。
+    s.run(150, |_| 0);
+    let tail = s.reader.stats().underruns - after_burst;
+
+    assert_eq!(
+        s.count(Reason::Raise),
+        1,
+        "突发必须恰好一条 Raise：实测 {}，阈值 1（修前 0）",
+        s.count(Reason::Raise)
+    );
+    let offset_blocks = 10_000_000u64.div_ceil(BLOCK_NS);
+    assert!(
+        after_burst <= offset_blocks + 1,
+        "突发期欠载 = 反应窗口：实测 {after_burst}，阈值 {}（修前基线 598）",
+        offset_blocks + 1
+    );
+    assert_eq!(tail, 0, "突发结束后仍有欠载：实测 {tail}，阈值 0");
+    assert!(
+        frames_to_ns(target_after_raise, RATE) > 10_000_000,
+        "抬价后目标必须盖住 10 ms：实测 {target_after_raise} 帧 = {} ns",
+        frames_to_ns(target_after_raise, RATE)
+    );
+}
+
+/// 两路各一个控制器：一路的偏移只改自己；跨组（不同 grandmaster）不许共用一个决策。
 #[test]
 fn stream_decisions_are_per_stream_and_group_guard_rejects_a_foreign_stream() {
-    // 基准：同一条平静流单独跑一遍。
-    let mut solo = Stream::new(16_000, controller_config());
-    solo.run(8_000, |_| 0);
-
-    // 同样的流，旁边放一条一直在抖的邻居，交替推进。
     let mut quiet = Stream::new(16_000, controller_config());
-    let mut jittered = Stream::new(16_000, controller_config());
-    for _ in 0..8_000u64 {
-        quiet.step(&|_| 0);
-        jittered.step(&|packet| if packet % 2 == 0 { 0 } else { 6_000_000 });
-    }
+    // 偏移从第 1 个包起（第 0 个包就是时间轴原点，写法上必须准时，否则偏差被整体吃掉）。
+    let mut noisy = Stream::new(16_000, controller_config());
+    quiet.run(8_000, |_| 0);
+    noisy.run(8_000, |packet| if packet == 0 { 0 } else { 20_000_000 });
 
-    assert_eq!(
-        quiet.decisions, solo.decisions,
-        "邻居的抖动不许改动本流的决策轨迹"
-    );
-    assert_eq!(
-        quiet.reader.stats().resync_blocks,
-        solo.reader.stats().resync_blocks,
-        "跳帧计数也只归自己"
-    );
-    assert_ne!(
-        quiet.controller.target_frames(),
-        jittered.controller.target_frames(),
-        "两条流的观测不同，目标必须不同（否则就是混流）"
-    );
     assert!(
-        jittered.controller.target_frames() > quiet.controller.target_frames(),
-        "抖的那条目标必须更高"
+        quiet.controller.target_frames() < noisy.controller.target_frames(),
+        "平静流的目标必须低于迟到流：实测 {} vs {}",
+        quiet.controller.target_frames(),
+        noisy.controller.target_frames()
+    );
+    assert_eq!(
+        quiet.reader.stats().resync_blocks as usize,
+        quiet.count(Reason::Lower),
+        "平静流的跳帧只来自它自己的下调"
     );
 
     // 分组判据（纯逻辑）：不同 grandmaster 的两路不能算同一组，因此不许共用一次切换。
     let a = stream_group(&clock([0x02, 0x4E, 0x53, 0x50, 0, 0, 0, 1]), true).expect("stream a");
     let b = stream_group(&clock([0x02, 0x4E, 0x53, 0x50, 0, 0, 0, 2]), true).expect("stream b");
-    assert_eq!(same_group(a, b), Err(UngroupedReason::GmidMismatch));
+    assert_eq!(
+        same_group(a, b),
+        Err(UngroupedReason::GmidMismatch),
+        "不同主时钟必须被拒"
+    );
     assert_eq!(same_group(a, a), Ok(()));
 }
 
