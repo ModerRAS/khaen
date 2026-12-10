@@ -5,7 +5,7 @@
  * 极性显示 effective，tooltip 给出 用户 × 分频 → 生效；latency_ms 是引擎内部延迟，只放 tooltip。
  * 延迟/电平的写入接口 daemon 尚未提供（docs/API.md 无 /api/attrs），所以「应用」如实禁用。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import {
@@ -22,6 +22,7 @@ import { ApiError } from '@/api/client'
 import SpeakerTestCard from '@/components/channelAttrs/SpeakerTestCard.vue'
 import Sheet from '@/components/Sheet.vue'
 import ChangeList from '@/components/ChangeList.vue'
+import { setPendingLayer, clearPendingLayer } from '@/stores/pending'
 
 const { t } = useI18n({ useScope: 'global' })
 const router = useRouter()
@@ -52,6 +53,7 @@ function setEdit(row: ChannelAttrRow, field: 'delay_ms' | 'level_db', raw: strin
     level_db: row.attr?.level_db ?? null
   }
   edits.value = { ...edits.value, [row.id]: { ...base, [field]: value } }
+  publishPending()
 }
 
 interface PendingChange {
@@ -108,6 +110,7 @@ const applyError = ref<string | null>(null)
 function undoEdits(): void {
   edits.value = {}
   applyError.value = null
+  clearPendingLayer('attrs')
 }
 
 /**
@@ -127,9 +130,9 @@ interface AppliedStep {
   old: Partial<ChannelAttrPatch>
 }
 
-async function applyEdits(): Promise<void> {
+async function applyEdits(): Promise<boolean> {
   const list = pendingChanges.value
-  if (list.length === 0 || applying.value) return
+  if (list.length === 0 || applying.value) return true
   const lookup = new Map(rows.value.map((row) => [row.id, row]))
   applying.value = true
   applyError.value = null
@@ -197,13 +200,33 @@ async function applyEdits(): Promise<void> {
       }
       // 无论回滚成败，都回读一次：界面显示以 daemon 为准
       await load()
-      return
+      return false
     }
   }
   progress.value = null
   applying.value = false
   edits.value = {}
   await load()
+  return true
+}
+
+/** 把本页草稿登记/更新到跨页清单（编辑时调用；不依赖 watch，避免初始化顺序问题）。 */
+function publishPending(): void {
+  const items = changeItems.value
+  if (items.length === 0) {
+    clearPendingLayer('attrs')
+    return
+  }
+  setPendingLayer({
+    key: 'attrs',
+    group: t('nav.attrs'),
+    entries: items,
+    apply: async () => {
+      const ok = await applyEdits()
+      if (!ok) throw new Error(applyError.value ?? 'attrs apply failed')
+    },
+    discard: () => undoEdits()
+  })
 }
 
 /** 触屏没有 hover：点单元格用 bottom sheet 展示同一份说明（与 title 文本一致）。 */

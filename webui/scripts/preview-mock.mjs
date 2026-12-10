@@ -329,6 +329,14 @@ const server = createServer(async (request, response) => {
     }
     return
   }
+  if (url.pathname === '/api/routing' && request.method === 'PUT') {
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    let body = {}
+    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { body = {} }
+    json(response, { ok: true, version: 8, changed: (body.cells ?? []).length, cells: body.cells ?? [] })
+    return
+  }
   if (url.pathname === '/api/surface' && request.method === 'POST') {
     // POST /api/surface {surface:'mode', data:{mode}} —— 只签草稿，commit 才生效
     const chunks = []

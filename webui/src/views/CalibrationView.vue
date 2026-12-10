@@ -636,7 +636,7 @@ function stepNames(): readonly string[] {
 .k-step {
   border: 1px solid var(--khaen-border);
   border-radius: 12px;
-  background: var(--khaen-card);
+  background: var(--khaen-panel);
   padding: 10px 12px;
 }
 .k-step .n { font-size: 10px; letter-spacing: .08em; color: var(--khaen-text-muted); }

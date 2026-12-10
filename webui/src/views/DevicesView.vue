@@ -15,6 +15,7 @@ import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import RefreshButton from '@/components/RefreshButton.vue'
 import ChangeList from '@/components/ChangeList.vue'
+import { setPendingLayer, clearPendingLayer } from '@/stores/pending'
 import { useStatusPolling } from '@/composables/useStatusPolling'
 import { useMotuPolling } from '@/components/motu/useMotuPolling'
 import {
@@ -68,6 +69,8 @@ const baseProfile = computed<AudioProfile | null>(() => editingProfile(audioProf
 const presetProfile = ref<AudioProfile | null>(null)
 const presetId = ref<string | null>('5.1.4')
 const presetSeeded = ref(false)
+/** 用户是否真的动过草稿：只有动过才进「未应用的改动」（默认预设只是预计算，不算改动）。 */
+const presetTouched = ref(false)
 const applying = ref(false)
 
 const profileRows = computed(() => {
@@ -107,7 +110,7 @@ const presetChanges = computed<number>(() => {
 const changeItems = computed(() => {
   const base = baseProfile.value
   const draft = presetProfile.value
-  if (base === null || draft === null) return []
+  if (base === null || draft === null || !presetTouched.value) return []
   const items: { key: string; label: string; from: string; to: string }[] = []
   for (const output of draft.outputs) {
     const before = base.outputs.find((item) => item.dac === output.dac)
@@ -123,6 +126,24 @@ const changeItems = computed(() => {
   return items
 })
 
+// 跨页清单：角色/预设草稿登记给「未应用的改动」。
+watch(changeItems, (items) => {
+  if (items.length === 0) {
+    clearPendingLayer('profile')
+    return
+  }
+  setPendingLayer({
+    key: 'profile',
+    group: t('nav.devices'),
+    entries: items,
+    apply: async () => {
+      const ok = await applyPreset()
+      if (!ok) throw new Error(t('devicesPage.v2.preset.applyFailed'))
+    },
+    discard: () => discardPreset()
+  })
+}, { immediate: true })
+
 const usedCount = computed(() => profileRows.value.filter((row) => row.enabled).length)
 
 /** 首次拿到 profile 时按原型默认选中 5.1.4 并预计算草稿（不自动写设备）。 */
@@ -135,6 +156,7 @@ watch(baseProfile, (profile) => {
 function pickPreset(id: string): void {
   const base = baseProfile.value
   if (base === null) return
+  presetTouched.value = true
   presetId.value = id
   presetProfile.value = applyLayoutPreset(base, id)
 }
@@ -142,6 +164,7 @@ function pickPreset(id: string): void {
 function clearRoles(): void {
   const base = baseProfile.value
   if (base === null) return
+  presetTouched.value = true
   presetId.value = null
   presetProfile.value = {
     ...base,
@@ -164,6 +187,7 @@ function readbackRole(dac: number): SpeakerRole | null {
 function setRole(dac: number, value: string): void {
   const base = baseProfile.value
   if (base === null) return
+  presetTouched.value = true
   if (!isSpeakerRole(value)) return
   const current = presetProfile.value ?? { ...base, outputs: base.outputs.map((output) => ({ ...output })) }
   presetProfile.value = {
@@ -178,28 +202,31 @@ function setRole(dac: number, value: string): void {
 function discardPreset(): void {
   presetProfile.value = null
   presetId.value = null
+  presetTouched.value = false
 }
 
-async function applyPreset(): Promise<void> {
+async function applyPreset(): Promise<boolean> {
   const draft = presetProfile.value
-  if (draft === null || applying.value) return
+  if (draft === null || applying.value) return true
   applying.value = true
   try {
     const prepared = await prepareAudioProfile(draft)
     if (prepared === null) {
       ElMessage.error(t('devicesPage.v2.preset.prepareFailed'))
-      return
+      return false
     }
     const outcome = await applyAudioProfile()
     if (outcome === null) {
       ElMessage.error(t('devicesPage.v2.preset.applyFailed'))
-      return
+      return false
     }
     ElMessage.success(t('devicesPage.v2.preset.applied', { count: presetChanges.value }))
     discardPreset()
     await loadAudioProfile(true)
+    return true
   } catch {
     ElMessage.error(t('devicesPage.v2.preset.applyFailed'))
+    return false
   } finally {
     applying.value = false
   }

@@ -11,7 +11,7 @@
  * - PUT 是**整表替换**：提交时先 GET 全表再合并 delta，带 expected_version；409 自动重读重放；
  * - cells 是唯一事实：没有条目 = 没有路由，空表合法（全静音）。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { ApiClient, ApiError } from '@/api/client'
@@ -26,6 +26,7 @@ import {
 import { fetchChannelAttrs } from '@/api/channelAttrs'
 import Sheet from '@/components/Sheet.vue'
 import ChangeList from '@/components/ChangeList.vue'
+import { setPendingLayer, clearPendingLayer } from '@/stores/pending'
 import { createAes67Api } from '@/api/aes67'
 import { useViewport } from '@/composables/useViewport'
 
@@ -248,6 +249,24 @@ const changeItems = computed(() => {
   return items
 })
 
+// 跨页清单：把本页草稿登记给「未应用的改动」，统一由顶栏串行应用。
+watch(changeItems, (items) => {
+  if (items.length === 0) {
+    clearPendingLayer('routing')
+    return
+  }
+  setPendingLayer({
+    key: 'routing',
+    group: t('routingV2.title'),
+    entries: items,
+    apply: async () => {
+      const ok = await apply()
+      if (!ok) throw new Error(lastApplyError.value ?? 'routing apply failed')
+    },
+    discard: () => clearDraft()
+  })
+}, { immediate: true })
+
 const bands = computed<ColumnBand[]>(() => {
   const order: ColumnGroup[] = ['main', 'sub', 'unused']
   const labels: Record<ColumnGroup, string> = {
@@ -410,11 +429,14 @@ function requestId(tag: string): string {
   return tag + '-' + String(Date.now()) + '-' + Math.random().toString(36).slice(2, 8)
 }
 
-async function apply(): Promise<void> {
+const lastApplyError = ref<string | null>(null)
+
+async function apply(): Promise<boolean> {
   const drafts = [...pending.value.values()]
   if (drafts.length === 0) {
-    return
+    return true
   }
+  lastApplyError.value = null
   applying.value = true
   try {
     const delta: RoutingCell[] = drafts.map((cell) => ({
@@ -429,13 +451,16 @@ async function apply(): Promise<void> {
     matrix.value = { ...(matrix.value as RoutingMatrix), cells: result.cells, version: result.version ?? matrix.value?.version ?? null }
     clearDraft()
     ElMessage.success(t('routingV2.toastApply', { count: drafts.length }))
+    return true
   } catch (cause) {
     if (cause instanceof ApiError && cause.status === 409) {
       ElMessage.error(t('routingV2.toastConflict'))
       await load()
     } else {
-      ElMessage.error(t('routingV2.failed', { reason: cause instanceof ApiError ? cause.code : String(cause) }))
+      lastApplyError.value = cause instanceof ApiError ? cause.code : String(cause)
+      ElMessage.error(t('routingV2.failed', { reason: lastApplyError.value }))
     }
+    return false
   } finally {
     applying.value = false
   }

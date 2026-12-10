@@ -234,7 +234,7 @@ h3 { margin: 0 0 8px; font-size: 15px; }
 .k-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 .k-tile {
   border: 1px solid var(--khaen-border); border-radius: 12px;
-  background: var(--khaen-card); padding: 12px 14px;
+  background: var(--khaen-panel); padding: 12px 14px;
 }
 .k-tile .t { font-size: 11px; color: var(--khaen-text-muted); }
 .k-tile .v { font-size: 20px; color: var(--khaen-text); margin-top: 4px; word-break: break-all; }

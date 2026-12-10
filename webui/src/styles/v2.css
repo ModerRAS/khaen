@@ -752,7 +752,7 @@ html[data-theme] .el-button.is-text {
 }
 .k-sheet {
   width: min(560px, 100%);
-  background: var(--khaen-card);
+  background: var(--khaen-panel);
   border: 1px solid var(--khaen-border-strong);
   border-radius: 16px 16px 0 0;
   padding: 16px 18px 22px;

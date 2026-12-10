@@ -9,6 +9,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import {
   ArrowLeft,
@@ -42,6 +43,7 @@ import { refreshStatus, statusState } from '@/stores/status'
 import { isStatusStale } from '@/api/status'
 import { loadReleaseVersion, releaseVersionState } from '@/stores/version'
 
+import { applyAllPending, discardAllPending, pendingCount, pendingGroups } from '@/stores/pending'
 const { t } = useI18n({ useScope: 'global' })
 const route = useRoute()
 const router = useRouter()
@@ -234,6 +236,52 @@ onBeforeUnmount(() => {
   }
 })
 onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
+/* --- 跨页「未应用的改动」：顶栏常驻入口 + 一次性应用/放弃（OpenWrt 式，P2 必做） --- */
+const pendingOpen = ref(false)
+const pendingBusy = ref(false)
+const pendingError = ref<string | null>(null)
+const pendingProgress = ref<string | null>(null)
+
+async function applyAll(): Promise<void> {
+  if (pendingBusy.value || pendingCount.value === 0) return
+  pendingBusy.value = true
+  pendingError.value = null
+  pendingProgress.value = null
+  try {
+    const result = await applyAllPending((group, index, total) => {
+      pendingProgress.value = t('pending.progress', { group, index, total })
+    })
+    if (result.failedGroup !== null) {
+      pendingError.value = t('pending.partial', {
+        applied: result.appliedGroups.length,
+        total: result.appliedGroups.length + 1,
+        group: result.failedGroup,
+        reason: result.reason ?? t('common.unknown')
+      })
+      return
+    }
+    pendingOpen.value = false
+    ElMessage.success(t('pending.done', { count: result.appliedGroups.length }))
+    await refreshStatus()
+  } finally {
+    pendingBusy.value = false
+    pendingProgress.value = null
+  }
+}
+
+async function discardAll(): Promise<void> {
+  if (pendingBusy.value) return
+  pendingBusy.value = true
+  pendingError.value = null
+  try {
+    await discardAllPending()
+    pendingOpen.value = false
+    ElMessage.info(t('pending.discarded'))
+  } finally {
+    pendingBusy.value = false
+  }
+}
+
 </script>
 
 <template>
@@ -326,6 +374,56 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
       </div>
     </aside>
 
+    <Teleport to="body">
+    <button
+      v-if="pendingCount > 0"
+      type="button"
+      class="pending-chip"
+      :aria-label="t('pending.open', { count: pendingCount })"
+      @click="pendingOpen = true"
+    >
+      {{ t('pending.chip', { count: pendingCount }) }}
+    </button>
+
+    <div v-if="pendingOpen" class="pending-mask" @click.self="pendingOpen = false">
+      <div
+        class="pending-panel"
+        role="dialog"
+        aria-modal="true"
+        style="width: min(620px, 100%); max-height: 80vh; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 16px 18px; border-radius: 14px; border: 1px solid var(--khaen-border-strong); background: var(--khaen-panel)"
+      >
+        <div class="k-between">
+          <h3>{{ t('pending.title') }}</h3>
+          <button type="button" class="k-btn k-btn--sm ghost" @click="pendingOpen = false">×</button>
+        </div>
+        <p class="k-small k-dim">{{ t('pending.hint') }}</p>
+
+        <div v-for="group in pendingGroups" :key="group.key" class="pending-group">
+          <div class="pending-group__name">{{ group.group }} · {{ group.entries.length }}</div>
+          <table class="k-table">
+            <tbody>
+              <tr v-for="entry in group.entries" :key="entry.key">
+                <td>{{ entry.label }}</td>
+                <td class="k-mono">{{ entry.from }} → {{ entry.to }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p v-if="pendingProgress !== null" class="k-small k-dim">{{ pendingProgress }}</p>
+        <p v-if="pendingError !== null" class="k-small pending-error">{{ pendingError }}</p>
+
+        <div class="k-row pending-actions">
+          <button type="button" class="k-btn ghost" :disabled="pendingBusy" @click="discardAll">{{ t('pending.discard') }}</button>
+          <span class="k-spacer" />
+          <button type="button" class="k-btn primary" :disabled="pendingBusy" @click="applyAll">
+            {{ pendingBusy ? t('pending.applying') : t('pending.apply') }}
+          </button>
+        </div>
+      </div>
+    </div>
+    </Teleport>
+
     <div v-if="drawerOpen" class="drawer-backdrop" @click="drawerOpen = false" />
 
     <main class="app-main">
@@ -334,13 +432,52 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
         <button type="button" class="k-btn k-btn--sm" @click="reloadPage">{{ t('common.refresh') }}</button>
       </div>
       <div class="app-content">
-        <router-view />
+        <!-- 页面状态跨页保留：草稿要能在「未应用的改动」里累积（同页回来不丢输入） -->
+        <router-view v-slot="{ Component }">
+          <keep-alive>
+            <component :is="Component" />
+          </keep-alive>
+        </router-view>
       </div>
     </main>
   </div>
 </template>
 
 <style scoped>
+.pending-chip {
+  position: fixed;
+  bottom: 18px;
+  right: 18px;
+  z-index: 40;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--khaen-ok-line);
+  background: var(--khaen-ok-bg);
+  color: var(--khaen-ok-text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.pending-mask {
+  position: fixed; inset: 0; z-index: 3600;
+  display: flex; align-items: flex-start; justify-content: flex-end;
+  background: rgba(0, 0, 0, 0.5);
+  padding: 64px 18px 18px;
+}
+.pending-panel {
+  width: min(620px, 100%);
+  max-height: 80vh;
+  overflow-y: auto;
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 16px 18px;
+  border-radius: 14px;
+  border: 1px solid var(--khaen-border-strong);
+  background: var(--khaen-panel);
+}
+.pending-panel h3 { margin: 0; font-size: 15px; }
+.pending-group__name { font-size: 12px; color: var(--khaen-text-muted); margin: 6px 0 4px; }
+.pending-error { color: var(--khaen-danger); }
+.pending-actions { margin-top: 6px; gap: 8px; }
+
 .topbar__version {
   display: inline-flex;
   align-items: baseline;

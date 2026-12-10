@@ -54,7 +54,7 @@ withDefaults(defineProps<{ items: ChangeItem[]; open?: boolean }>(), { open: fal
   border: 1px solid var(--khaen-border);
   border-radius: 10px;
   padding: 10px 14px;
-  background: var(--khaen-card);
+  background: var(--khaen-panel);
 }
 .change-list summary { cursor: pointer; font-size: 13px; color: var(--khaen-text-secondary); }
 .change-list table { margin-top: 8px; }
