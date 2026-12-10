@@ -270,6 +270,35 @@ pub struct MatrixSection {
     pub coeffs: Vec<f32>,
 }
 
+/// 一个**低频带矩阵**：自带速率与系数，结果**累加**到主矩阵的输出 rows。
+///
+/// 用途：把「低通支路走 MIMO、高通支路直通、两者相加」表达出来——
+/// 主矩阵负责全速率直通，本结构负责低频那一段的跨 lane 分配，
+/// 两者的输出在 matrix 段内**求和**（routing 不允许同一 DAC 有两个来源，
+/// 所以求和只能在矩阵段内完成）。
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct MatrixBand {
+    /// 抽取因子（>1 即低频带；抽取器自带抗混叠，输入不需要额外先滤波）。
+    pub decimation: u8,
+    /// 插值因子。
+    pub interpolation: u8,
+    /// 每格抽头数。
+    pub taps: u32,
+    /// 系数，行优先，长度 rows*cols*taps。
+    pub coeffs: Vec<f32>,
+}
+
+/// 低频带矩阵段：若干带，各自独立速率，结果累加到同一组输出 rows。
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct MatrixBandsSection {
+    /// 输出行数（必须与主矩阵 rows 一致；admission 校验）。
+    pub rows: u16,
+    /// 输入列数（必须与主矩阵 cols 一致）。
+    pub cols: u16,
+    /// 各低频带。
+    pub bands: Vec<MatrixBand>,
+}
+
 /// 单段 PEQ（biquad）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PeqSection {
