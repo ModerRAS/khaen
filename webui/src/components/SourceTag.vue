@@ -23,7 +23,7 @@ const labelKey = computed(() => `valueSource.${props.source}`)
   line-height: 18px;
   border: 1px solid transparent;
 }
-.source-tag--calibration { color: #4ade80; background: #132a1d; border-color: #2f7d4f; }
-.source-tag--manual { color: #fbbf24; background: #2a2310; border-color: #7a5c14; }
-.source-tag--default { color: #8a96a3; background: #121820; border-color: #232c36; }
+.source-tag--calibration { color: var(--khaen-ok-text); background: var(--khaen-ok-bg); border-color: var(--khaen-ok-line); }
+.source-tag--manual { color: var(--khaen-warn-text); background: var(--khaen-warn-bg); border-color: var(--khaen-warn-line); }
+.source-tag--default { color: var(--khaen-text-secondary); background: var(--khaen-tile); border-color: var(--khaen-border); }
 </style>

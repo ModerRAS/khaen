@@ -219,22 +219,22 @@ onMounted(load)
 
 <style scoped>
 .page { display: flex; flex-direction: column; gap: 12px; }
-.meta { font-size: 12px; color: var(--khaen-text-muted, #8a96a3); }
-.muted { color: var(--khaen-text-muted, #8a96a3); font-size: 12px; }
-.error { margin: 0; font-size: 12px; color: #e06c75; }
-.empty { padding: 16px; border: 1px dashed var(--khaen-border, #2a3542); border-radius: 8px; }
+.meta { font-size: 12px; color: var(--khaen-text-muted); }
+.muted { color: var(--khaen-text-muted); font-size: 12px; }
+.error { margin: 0; font-size: var(--khaen-font-small); color: var(--khaen-danger); }
+.empty { padding: 16px; border: 1px dashed var(--khaen-border); border-radius: 8px; }
 .empty__title { margin: 0 0 4px; font-size: 13px; font-weight: 600; }
-.empty__hint { margin: 0; font-size: 12px; color: var(--khaen-text-muted, #8a96a3); }
+.empty__hint { margin: 0; font-size: 12px; color: var(--khaen-text-muted); }
 .scroll { overflow-x: auto; }
 .attr-table { border-collapse: collapse; font-size: 12px; width: 100%; }
-.attr-table th, .attr-table td { border: 1px solid var(--khaen-border, #2a3542); padding: 6px 8px; text-align: center; white-space: nowrap; }
+.attr-table th, .attr-table td { border: 1px solid var(--khaen-border); padding: 6px 8px; text-align: center; white-space: nowrap; }
 .attr-table thead th { background: rgba(255, 255, 255, 0.03); font-weight: 600; }
 .attr-table tbody th { text-align: left; font-weight: 500; }
 .chan { display: block; }
-.chan__meta { display: block; font-size: 11px; color: var(--khaen-text-muted, #8a96a3); }
-.tag--warn { margin-left: 6px; border-color: rgba(224, 108, 117, 0.5); color: #e06c75; }
-.tag { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 999px; font-size: 10px; border: 1px solid rgba(216, 160, 58, 0.5); color: #d8a03a; }
-.pol--inv { color: #d8a03a; font-weight: 600; }
-.pol--pos { color: #5ec27a; font-weight: 600; }
-.missing { text-align: left; color: var(--khaen-text-muted, #8a96a3); }
+.chan__meta { display: block; font-size: 11px; color: var(--khaen-text-muted); }
+.tag--warn { margin-left: 6px; border-color: var(--khaen-danger); color: var(--khaen-danger); }
+.tag { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: var(--khaen-radius-tag); font-size: var(--khaen-font-micro-xs); border: 1px solid var(--khaen-warn-line); color: var(--khaen-warning); }
+.pol--inv { color: var(--khaen-warning); font-weight: 600; }
+.pol--pos { color: var(--khaen-success); font-weight: 600; }
+.missing { text-align: left; color: var(--khaen-text-muted); }
 </style>

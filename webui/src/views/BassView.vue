@@ -325,19 +325,19 @@ onMounted(load)
 
 <style scoped>
 .page { display: flex; flex-direction: column; gap: 12px; }
-.meta { font-size: 12px; color: var(--khaen-text-muted, #8a96a3); }
-.meta--warn { color: #d8a03a; }
-.muted { color: var(--khaen-text-muted, #8a96a3); font-size: 12px; }
-.notice { margin: 0; padding: 8px 12px; border: 1px solid rgba(216, 160, 58, 0.4); border-radius: 8px; font-size: 12px; color: #d8a03a; }
-.error { margin: 0; font-size: 12px; color: #e06c75; }
-.empty { padding: 14px; border: 1px dashed var(--khaen-border, #2a3542); border-radius: 8px; }
+.meta { font-size: 12px; color: var(--khaen-text-muted); }
+.meta--warn { color: var(--khaen-warning); }
+.muted { color: var(--khaen-text-muted); font-size: 12px; }
+.notice { margin: 0; padding: 8px 12px; border: 1px solid var(--khaen-warn-line); border-radius: var(--khaen-radius-table); font-size: var(--khaen-font-small); color: var(--khaen-warn-text); background: var(--khaen-warn-bg); }
+.error { margin: 0; font-size: var(--khaen-font-small); color: var(--khaen-danger); }
+.empty { padding: 14px; border: 1px dashed var(--khaen-border); border-radius: 8px; }
 .empty__title { margin: 0 0 4px; font-size: 13px; font-weight: 600; }
-.empty__hint { margin: 0; font-size: 12px; color: var(--khaen-text-muted, #8a96a3); }
+.empty__hint { margin: 0; font-size: 12px; color: var(--khaen-text-muted); }
 .scroll { overflow-x: auto; }
 .tbl { border-collapse: collapse; font-size: 12px; width: 100%; }
-.tbl th, .tbl td { border: 1px solid var(--khaen-border, #2a3542); padding: 6px 8px; text-align: center; white-space: nowrap; }
+.tbl th, .tbl td { border: 1px solid var(--khaen-border); padding: 6px 8px; text-align: center; white-space: nowrap; }
 .tbl thead th { background: rgba(255, 255, 255, 0.03); font-weight: 600; }
-.band { display: inline-block; margin-left: 6px; color: var(--khaen-text-muted, #8a96a3); }
-.tag--off { border-color: rgba(138, 150, 163, 0.5); color: var(--khaen-text-muted, #8a96a3); }
-.tag { display: inline-block; padding: 0 6px; border-radius: 999px; font-size: 10px; border: 1px solid rgba(216, 160, 58, 0.5); color: #d8a03a; }
+.band { display: inline-block; margin-left: 6px; color: var(--khaen-text-muted); }
+.tag--off { border-color: var(--khaen-border-strong); color: var(--khaen-text-muted); }
+.tag { display: inline-block; padding: 0 6px; border-radius: var(--khaen-radius-tag); font-size: var(--khaen-font-micro-xs); border: 1px solid var(--khaen-warn-line); color: var(--khaen-warning); }
 </style>

@@ -41,5 +41,5 @@ const value = computed({
 
 <style scoped>
 .number-field { display: inline-flex; align-items: center; gap: 6px; }
-.number-field__unit { color: #6b7785; font-size: 11px; }
+.number-field__unit { color: var(--khaen-text-muted); font-size: var(--khaen-font-micro); }
 </style>

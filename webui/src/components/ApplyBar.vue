@@ -31,6 +31,6 @@ const { t } = useI18n({ useScope: 'global' })
 
 <style scoped>
 .apply-bar { display: flex; align-items: center; gap: 8px; }
-.apply-bar__count { color: #8a96a3; font-size: 12px; }
-.apply-bar__pending { color: #fbbf24; font-size: 12px; }
+.apply-bar__count { color: var(--khaen-text-secondary); font-size: var(--khaen-font-small); }
+.apply-bar__pending { color: var(--khaen-warning); font-size: var(--khaen-font-small); }
 </style>
