@@ -5,6 +5,15 @@
 import type { Messages } from './zh-CN'
 
 const messages: Messages = {
+  speakerTestUi: {
+    test: 'Test',
+    stop: 'Stop',
+    hint: 'play 2 s of -30 dBFS noise to identify this speaker',
+    busy: 'calibration is running; try again later',
+    notWired: 'speaker test is not wired: {reason}',
+    failed: 'test failed',
+    failedReason: 'test failed: {reason}'
+  },
   attrsPanel: {
     bannerTitle: 'Latest calibration',
     bannerValue: '{time} · version {version}',
@@ -25,6 +34,7 @@ const messages: Messages = {
     colHpf: 'HPF',
     colLpf: 'LPF',
     colSource: 'source',
+    colTest: 'test',
     polarityTooltip: 'user {user} × crossover {crossover} → effective {effective}',
     latencyTooltip: 'engine latency {ms} ms',
     latencyPending: 'engine latency pending (sample rate unknown)',
@@ -1719,6 +1729,7 @@ const messages: Messages = {
         colRole: 'role',
         colName: 'name (editable)',
         nameHint: 'role comes from the audio mapping',
+        colTest: 'test',
         unassigned: 'unassigned'
       },
       preset: {

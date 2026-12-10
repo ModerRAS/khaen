@@ -32,6 +32,7 @@ import {
 } from '@/stores/audioProfile'
 import { loadRouting, routingState } from '@/stores/routing'
 import { formatInteger } from '@/utils/format'
+import SpeakerTestButton from '@/components/attrs/SpeakerTestButton.vue'
 
 const { t, locale } = useI18n({ useScope: 'global' })
 const localeId = computed(() => (locale.value === 'en-US' ? 'en-US' : 'zh-CN'))
@@ -257,6 +258,7 @@ function onRefresh(): void {
             <th>{{ t('devicesPage.v2.mapping.colChannel') }}</th>
             <th>{{ t('devicesPage.v2.mapping.colRole') }}</th>
             <th>{{ t('devicesPage.v2.mapping.colName') }}</th>
+            <th>{{ t('devicesPage.v2.mapping.colTest') }}</th>
           </tr>
         </thead>
         <tbody>
@@ -268,6 +270,7 @@ function onRefresh(): void {
               <strong v-else>{{ row.roleText }}</strong>
             </td>
             <td class="k-dim">{{ t('devicesPage.v2.mapping.nameHint') }}</td>
+            <td><SpeakerTestButton :dac="row.dac" /></td>
           </tr>
         </tbody>
       </table>

@@ -7,6 +7,15 @@
  * - 后端稳定错误码（如 E_DEVICE_RATE_MISMATCH）在前端映射成本地化文案，原始 message 只作详情。
  */
 const messages = {
+  speakerTestUi: {
+    test: '测试',
+    stop: '停止',
+    hint: '播 2 秒 −30 dBFS 噪声，确认这只喇叭',
+    busy: '正在校准，稍后再试',
+    notWired: '后端未接入喇叭测试：{reason}',
+    failed: '测试失败',
+    failedReason: '测试失败：{reason}'
+  },
   attrsPanel: {
     bannerTitle: '最近一次校准',
     bannerValue: '{time} · 版本 {version}',
@@ -27,6 +36,7 @@ const messages = {
     colHpf: 'HPF',
     colLpf: 'LPF',
     colSource: '来源',
+    colTest: '测试',
     polarityTooltip: '用户 {user} × 分频 {crossover} → 生效 {effective}',
     latencyTooltip: '引擎内部延迟 {ms} ms',
     latencyPending: '引擎延迟待定（采样率未知）',
@@ -1715,6 +1725,7 @@ const messages = {
         colRole: '角色',
         colName: '名称（可改）',
         nameHint: '角色由音频映射决定',
+        colTest: '测试',
         unassigned: '未分配'
       },
       preset: {
