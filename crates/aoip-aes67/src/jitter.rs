@@ -54,6 +54,11 @@
 //! 本 crate（`khaen-aoip-aes67`）**零依赖**，拿不到 `khaen-asrc`，因此在这里**写不到**
 //! ASRC 的 `target_fill`。这条由依赖方向保证，并有单元测试锁住（见 `probe_tests`）。
 //!
+//! ## controller 必须住在本 crate（设计约束，不是实现细节）
+//! 上面那条隔离依赖「本 crate 零依赖」这一事实。**一旦把延迟控制器挪到 `khaen-host`，
+//! 那里本来就依赖 `khaen-asrc`，隔离立即失效——而且挪的人在编译期收不到任何提示。**
+//! 所以「controller 住在 `khaen-aoip-aes67`」必须当作约束来守，不是当作习惯来记。
+//!
 //! ## 流重启
 //! SSRC 变化或时间戳跳变 > 10 s 视为新流：writer 清空环 + 重置锚点/游标并递增
 //! `epoch`；reader 在下一个 `read_block` 检测 epoch 变化后按新原点继续（best-effort
