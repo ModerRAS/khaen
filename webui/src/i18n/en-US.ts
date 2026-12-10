@@ -1712,7 +1712,7 @@ const messages: Messages = {
         colPool: 'input pool',
         colChannels: 'channels',
         colContent: 'content channel',
-        colName: 'name (editable)',
+        colName: 'name',
         nameHint: 'daemon has no rename endpoint yet',
         aes67: 'AES67 input streams · {count} ch',
         deviceUnknown: 'device not detected'
@@ -1730,9 +1730,9 @@ const messages: Messages = {
         title: 'Joined output pools',
         desc: 'pick a layout preset to fill roles, then adjust row by row; changing roles needs a hot reconfig',
         colPool: 'output pool',
-        colChannel: 'channel',
+        colChannel: 'channel (DAC)',
         colRole: 'role',
-        colName: 'name (editable)',
+        colName: 'name',
         nameHint: 'role comes from the audio mapping',
         colTest: 'test',
         unassigned: 'unassigned'

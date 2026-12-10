@@ -6,7 +6,7 @@
  * ③ 已加入的输出汇（设备 chip + 布局预设 + 角色表）
  *
  * 纪律：
- * - 布局预设来自 api/audioProfile 的 LAYOUT_PRESETS（与后端同一张表），不在这里另写一份；
+ * - 布局预设来自前端唯一的 api/audioProfile.ts:LAYOUT_PRESETS（daemon 没有预设表，只校验角色上限）；
  * - 应用走 audio-profile 两阶段（prepare → apply），失败不假成功；
  * - 字段缺失一律「未上报/未知」，不补 0、不猜。
  */
@@ -270,7 +270,7 @@ function onRefresh(): void {
         <tbody>
           <tr v-for="row in profileRows" :key="row.dac">
             <td>{{ deviceName ?? t('devicesPage.v2.output.unknown') }}</td>
-            <td class="k-mono">{{ row.channel }}</td>
+            <td class="k-mono">{{ row.dac }}</td>
             <td>
               <span v-if="row.roleText === null" class="k-dim">{{ t('devicesPage.v2.mapping.unassigned') }}</span>
               <strong v-else>{{ row.roleText }}</strong>

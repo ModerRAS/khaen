@@ -1708,7 +1708,7 @@ const messages = {
         colPool: '输入汇',
         colChannels: '通道',
         colContent: '内容声道',
-        colName: '名称（可改）',
+        colName: '名称',
         nameHint: 'daemon 未提供重命名接口',
         aes67: 'AES67 输入流 · {count} 声道',
         deviceUnknown: '设备未识别'
@@ -1726,9 +1726,9 @@ const messages = {
         title: '已加入的输出汇',
         desc: '选一个布局预设自动填角色，之后可逐行改；改角色要热重配',
         colPool: '输出汇',
-        colChannel: '通道',
+        colChannel: '通道（DAC）',
         colRole: '角色',
-        colName: '名称（可改）',
+        colName: '名称',
         nameHint: '角色由音频映射决定',
         colTest: '测试',
         unassigned: '未分配'
