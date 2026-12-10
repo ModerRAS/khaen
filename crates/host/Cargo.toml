@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 khaen-core = { path = "../core" }
+# T285：自适应延迟的决策逻辑只有一份，住在零依赖的 aoip crate 里（见 input_latency 模块文档）。
+khaen-aoip-aes67 = { path = "../aoip-aes67" }
 # T41：AES67 输入 ASRC（rubato 异步重采样 + 抖动环漂移控制）。
 khaen-asrc = { path = "../asrc" }
 serde = { version = "1", features = ["derive"] }

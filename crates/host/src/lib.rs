@@ -13,6 +13,7 @@ pub mod capture;
 pub mod control;
 pub mod engine;
 pub mod graph;
+pub mod input_latency;
 pub mod input_probe;
 pub mod output_stage;
 pub mod owner;
