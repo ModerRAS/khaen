@@ -472,6 +472,10 @@ struct Shared {
     last_ts: AtomicU32,
     /// 到达偏差探针（自适应缓冲的测量输入；RT 侧只写）。
     probe: LatencyProbe,
+    /// 已预约的目标延迟（0 = 无预约）。
+    pending_frames: AtomicU64,
+    /// 预约生效的 PTP 时刻（0 = 无预约）。
+    pending_at_ns: AtomicU64,
     stats: Stats,
 }
 
@@ -627,6 +631,8 @@ pub fn channel(config: JitterConfig) -> Result<(JitterWriter, JitterReader), Jit
         seq_last: AtomicU32::new(u32::MAX),
         last_ts: AtomicU32::new(u32::MAX),
         probe: LatencyProbe::new(),
+        pending_frames: AtomicU64::new(0),
+        pending_at_ns: AtomicU64::new(0),
         stats: Stats::default(),
     });
     Ok((
@@ -665,6 +671,26 @@ impl JitterWriter {
     /// 目标延迟帧数。
     pub fn latency_frames(&self) -> u64 {
         self.shared.latency_frames.load(Ordering::Relaxed)
+    }
+
+    /// 预约在 PTP 时刻 `effective_at_ns` 把目标延迟切到 `frames`（组内同步切换用）。
+    ///
+    /// 由 **consumer 在块边界**执行（见 `read_block` 的 `apply_pending`），因此
+    /// 「同一墙钟时刻之前，组内没有任何流先切」是结构保证，不需要跨线程同步。
+    /// 返回实际会在该时刻生效的值（已 clamp）。
+    pub fn schedule_target_latency_frames(&self, frames: u64, effective_at_ns: u64) -> u64 {
+        let block = self.shared.block_frames as u64;
+        let max = self
+            .shared
+            .capacity_frames
+            .saturating_sub(4 * block)
+            .max(block);
+        let value = frames.clamp(block, max);
+        self.shared.pending_frames.store(value, Ordering::Release);
+        self.shared
+            .pending_at_ns
+            .store(effective_at_ns, Ordering::Release);
+        value
     }
 
     /// 请求"内部重锚"：下一个到达的包被当作新流首包（重置 ts0/游标/水位）。
@@ -996,6 +1022,22 @@ impl JitterReader {
         self.shared.epoch()
     }
 
+    /// 越过预约时刻就把目标延迟切过去（consumer 单线程，无锁）。
+    ///
+    /// 在 `read_block` 的**每个块边界**检查，所以切换精度 = 一个块，且所有流的
+    /// 切换都绑定在同一个 PTP 时刻上。
+    fn apply_pending(&self, now_ns: u64) {
+        let at = self.shared.pending_at_ns.load(Ordering::Acquire);
+        if at == 0 || now_ns < at {
+            return;
+        }
+        let frames = self.shared.pending_frames.swap(0, Ordering::AcqRel);
+        self.shared.pending_at_ns.store(0, Ordering::Release);
+        if frames != 0 {
+            self.shared.latency_frames.store(frames, Ordering::Relaxed);
+        }
+    }
+
     /// 热路径：按媒体时钟取一个固定块（交错 i32，满量程）。
     ///
     /// `now_ns` 来自 `MediaClock`（每块读一次）。缓冲不足时 `out[..block*channels]`
@@ -1023,6 +1065,7 @@ impl JitterReader {
                 frames: 0,
             });
         }
+        self.apply_pending(now_ns);
         let origin = shared.origin_ns.load(Ordering::Acquire);
         if now_ns <= origin {
             shared.stats.warmups.fetch_add(1, Ordering::Relaxed);
@@ -1553,6 +1596,46 @@ mod probe_tests {
         assert!(
             !manifest.contains("khaen-host"),
             "aoip crate started depending on khaen-host: the ASRC fill target lives there."
+        );
+    }
+
+    /// 「同一墙钟时刻之前没有任何流先切」是结构保证：预约只在 consumer 的块边界执行。
+    #[test]
+    fn scheduled_latency_switches_only_after_effective_time() {
+        let config = JitterConfig::new(2, 48_000, 128, 8_192, 4_000).expect("config");
+        let (writer, mut reader) = channel(config).expect("channel");
+        let block_ns = crate::clock::frames_to_ns(128, 48_000);
+
+        // 先喂足够多的包，让环里有数据。
+        let seed = 1_000_000_000u64;
+        for i in 0..8u64 {
+            let now = seed + i * block_ns + 1_000;
+            let header = header(i as u16, (i * 128) as u32, 0x1111_2222);
+            let samples = samples_for(128, 2, i * 128);
+            writer.push_interleaved(now, &header, &samples);
+        }
+        let origin = reader.origin_ns().expect("anchored");
+        let before = reader.latency_frames();
+        let target = before + 256;
+        let effective_at = origin + 100 * block_ns;
+        assert_eq!(
+            writer.schedule_target_latency_frames(target, effective_at),
+            target
+        );
+
+        let mut out = vec![0i32; 128 * 2];
+        // 生效前：读到的是旧值。
+        reader
+            .read_block(effective_at - block_ns, &mut out)
+            .expect("read");
+        assert_eq!(reader.latency_frames(), before, "must not switch early");
+
+        // 越过生效时刻：切换。
+        reader.read_block(effective_at, &mut out).expect("read");
+        assert_eq!(
+            reader.latency_frames(),
+            target,
+            "switch at the effective block"
         );
     }
 }
