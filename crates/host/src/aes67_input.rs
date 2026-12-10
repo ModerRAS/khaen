@@ -520,6 +520,8 @@ pub struct Aes67Input {
     adaptive: AdaptiveLatency,
     /// 自适应控制器的累计时间（ns）。块路径没有时钟，所以按块时长自己累计。
     adaptive_elapsed_ns: u64,
+    /// 本窗口内发生过流重启（reanchor）：跨重启的窗口必须作废，否则会造出假的巨大偏差。
+    probe_restarted: bool,
     /// 最近接收序号（单调，用于丢包估算）。
     last_seq: Option<u16>,
     /// 序号缺口跟踪表（固定容量，乱序补齐时回退 lost）。
@@ -604,6 +606,7 @@ impl Aes67Input {
             probe_last: None,
             adaptive: AdaptiveLatency::disabled(),
             adaptive_elapsed_ns: 0,
+            probe_restarted: false,
             last_seq: None,
             missing: [0u16; MISSING_TRACK_PACKETS],
             missing_len: 0,
@@ -694,7 +697,8 @@ impl Aes67Input {
         if !self.adaptive.is_enabled() {
             return false;
         }
-        let window = self.probe.take_window();
+        // 走 take_probe_window 以继承「跨重启窗口作废」的保护。
+        let window = self.take_probe_window();
         match self
             .adaptive
             .poll_limited(window, now_ns, block_frames, block_ns)
@@ -711,7 +715,15 @@ impl Aes67Input {
     ///
     /// 偏差 = (本次到达 - 上次到达) - 按 RTP 时间戳差推算的理想时长：
     /// 正 = 迟到、负 = 早到。换流后的第一包不采样。
-    pub fn take_probe_window(&self) -> Option<ProbeWindow> {
+    pub fn take_probe_window(&mut self) -> Option<ProbeWindow> {
+        if self.probe_restarted {
+            // 跨流重启的窗口作废：重启会清环 + 重置锚点，把它当抖动会让控制器
+            // 一路把 setpoint 抬到上限，而抬上去对重启毫无帮助。
+            // 设备实测 92 分钟内 reanchor 134 次（≈41 s 一次），这条必须挡住。
+            self.probe_restarted = false;
+            let _ = self.probe.take_window(); // 清掉，避免残留到下一个窗口
+            return None;
+        }
         self.probe.take_window()
     }
 
@@ -1199,6 +1211,7 @@ impl Aes67Input {
         self.ts0 = timestamp;
         self.last_ts = None;
         self.probe_last = None;
+        self.probe_restarted = true;
         self.last_seq = None;
         self.missing_len = 0;
         self.read_frame = 0;
