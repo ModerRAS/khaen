@@ -101,6 +101,10 @@ const messages = {
     hostLinkNotWired: '控制通道未接入',
     hostLinkConnected: '控制通道已连接',
     hostLinkStale: '控制通道状态过期',
+    footerWeb: 'web {version}',
+    footerDaemon: 'daemon {version}',
+    footerDaemonUnknown: 'daemon —',
+    upgradeAvailable: '有新版本，点此刷新',
   },
   topbar: {
     runState: '运行状态',

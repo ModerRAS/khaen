@@ -544,3 +544,32 @@ html[data-theme='light'] .k-btn.primary { color: var(--khaen-ok-text); }
   padding: 12px 8px 4px;
   border-top: 1px solid var(--khaen-border);
 }
+
+/* 侧栏底部版本行（v2 页脚「web · daemon」） */
+.sidebar-version {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 12px 0;
+  font-size: var(--khaen-font-micro);
+  color: var(--khaen-text-muted);
+}
+
+.sidebar-version__dot {
+  opacity: 0.6;
+}
+
+/* 升级提示条 */
+.upgrade-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 10px 16px;
+  border-radius: var(--khaen-radius-control);
+  background: var(--khaen-ok-bg);
+  border: 1px solid var(--khaen-ok-line);
+  color: var(--khaen-ok-text);
+  font-size: var(--khaen-font-small);
+}

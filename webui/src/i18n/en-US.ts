@@ -99,6 +99,10 @@ const messages: Messages = {
     hostLinkNotWired: 'Control link not wired',
     hostLinkConnected: 'Control link connected',
     hostLinkStale: 'Control link status is stale',
+    footerWeb: 'web {version}',
+    footerDaemon: 'daemon {version}',
+    footerDaemonUnknown: 'daemon —',
+    upgradeAvailable: 'A new version is available — click to refresh',
   },
   topbar: {
     runState: 'Run state',

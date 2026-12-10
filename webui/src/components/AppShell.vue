@@ -40,7 +40,7 @@ import { setLocale } from '@/i18n'
 import { logout } from '@/stores/session'
 import { refreshStatus, statusState } from '@/stores/status'
 import { isStatusStale } from '@/api/status'
-import { loadReleaseVersion } from '@/stores/version'
+import { loadReleaseVersion, releaseVersionState } from '@/stores/version'
 
 const { t } = useI18n({ useScope: 'global' })
 const route = useRoute()
@@ -63,6 +63,9 @@ const ICONS: Record<string, Component> = {
   Monitor,
   Document
 }
+
+/** 前端包版本（构建期注入；未注入时为 local）。 */
+const webVersion = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : 'local'
 
 const COLLAPSE_KEY = 'khaen.sidebar'
 
@@ -186,12 +189,50 @@ watch(
   }
 )
 
+/* ------------------------------------------------ 版本可见：60s 轮询 /healthz */
+
+/** 60s 轮询 daemon release 版本；变化说明设备换了包，提示刷新（不自动 reload，避免打断操作）。 */
+const POLL_MS = 60_000
+let pollTimer: number | null = null
+let lastSeenVersion: string | null = null
+const upgradeAvailable = ref(false)
+
+function checkVersion(): void {
+  const current = releaseVersionState.version
+  if (current === null) {
+    return
+  }
+  if (lastSeenVersion === null) {
+    lastSeenVersion = current
+    return
+  }
+  if (current !== lastSeenVersion) {
+    upgradeAvailable.value = true
+  }
+}
+
+function reloadPage(): void {
+  window.location.reload()
+}
+
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   // 顶栏/侧栏版本号 = release 版本（来自匿名 /healthz；失败保持「—」，绝不拿 webui 版本冒充）。
   void loadReleaseVersion()
   // 能力快照预热（GET /api/meta）：页面首屏即可按真实能力渲染入口；失败保持 unknown 由页面标注。
   void ensureMeta()
+
+  lastSeenVersion = releaseVersionState.version
+  pollTimer = window.setInterval(() => {
+    void loadReleaseVersion(true).then(checkVersion)
+  }, POLL_MS)
+})
+
+onBeforeUnmount(() => {
+  if (pollTimer !== null) {
+    window.clearInterval(pollTimer)
+    pollTimer = null
+  }
 })
 onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 </script>
@@ -241,6 +282,12 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
         </a>
       </nav>
 
+      <div v-if="!collapsed" class="sidebar-version">
+        <span>{{ t('shell.footerWeb', { version: webVersion }) }}</span>
+        <span class="sidebar-version__dot">·</span>
+        <span>{{ releaseVersionState.label === null ? t('shell.footerDaemonUnknown') : t('shell.footerDaemon', { version: releaseVersionState.label }) }}</span>
+      </div>
+
       <div class="sidebar-footer">
         <span class="connection-dot" :class="hostLinkDotClass" :title="hostLinkText" aria-hidden="true" />
         <span class="k-spacer" />
@@ -284,6 +331,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
     <div v-if="drawerOpen" class="drawer-backdrop" @click="drawerOpen = false" />
 
     <main class="app-main">
+      <div v-if="upgradeAvailable" class="upgrade-bar" role="status">
+        <span>{{ t('shell.upgradeAvailable') }}</span>
+        <button type="button" class="k-btn k-btn--sm" @click="reloadPage">{{ t('common.refresh') }}</button>
+      </div>
       <div class="app-content">
         <router-view />
       </div>
