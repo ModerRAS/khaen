@@ -83,6 +83,7 @@ use std::net::Ipv4Addr;
 pub use khaen_asrc::Interpolation;
 use khaen_asrc::{Asrc, AsrcConfig, AsrcError, AsrcStatus};
 
+use crate::input_latency::AdaptiveLatency;
 use crate::input_probe::{LatencyProbe, ProbeWindow};
 
 use crate::engine::MAX_BLOCK_FRAMES;
@@ -515,6 +516,8 @@ pub struct Aes67Input {
     probe: LatencyProbe,
     /// 上一包的（到达时刻, RTP 时间戳），用于算相邻包的时间轴偏差。
     probe_last: Option<(u64, u32)>,
+    /// 自适应延迟（**默认 disabled**；关闭时不取窗口、不决策、不写 setpoint）。
+    adaptive: AdaptiveLatency,
     /// 最近接收序号（单调，用于丢包估算）。
     last_seq: Option<u16>,
     /// 序号缺口跟踪表（固定容量，乱序补齐时回退 lost）。
@@ -597,6 +600,7 @@ impl Aes67Input {
             last_ts: None,
             probe: LatencyProbe::new(),
             probe_last: None,
+            adaptive: AdaptiveLatency::disabled(),
             last_seq: None,
             missing: [0u16; MISSING_TRACK_PACKETS],
             missing_len: 0,
@@ -673,6 +677,27 @@ impl Aes67Input {
     /// 当前目标水位（帧）；没有 ASRC 时返回 `None`。自适应关闭时即构造期固定值。
     pub fn current_target_fill_frames(&self) -> Option<usize> {
         self.asrc.as_ref().map(|state| state.target_fill_frames)
+    }
+
+    /// 自适应延迟一次轮询：取窗口 → 限速决策 → 写 setpoint。
+    ///
+    /// **默认关闭时零成本**：先看 `is_enabled()`，关闭时连窗口都不取（窗口留给状态出口），
+    /// 因此默认路径与今天逐样本一致。
+    pub fn poll_adaptive(&mut self, now_ns: u64, block_frames: u64, block_ns: u64) -> bool {
+        if !self.adaptive.is_enabled() {
+            return false;
+        }
+        let window = self.probe.take_window();
+        match self
+            .adaptive
+            .poll_limited(window, now_ns, block_frames, block_ns)
+        {
+            Some(decision) => {
+                self.set_target_fill_frames(decision.target_frames as usize);
+                true
+            }
+            None => false,
+        }
     }
 
     /// 取走本窗口的到达偏差统计（**非 RT 线程**调用；热路径只写）。
