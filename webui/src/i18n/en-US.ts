@@ -34,6 +34,8 @@ const messages: Messages = {
     apply: 'Apply',
     applying: 'applying {done}/{total}',
     applyBusy: 'engine busy (409): retry later; applied channels are not rolled back',
+    applyRolledBack: '{failure}; rolled back the previous {rolled} change(s) in reverse order, nothing took effect.',
+    applyRollbackFailed: '{failure}; rolling back the applied changes **failed** ({reason}): refresh and check these dirty channels by hand: {dirty}',
     applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
     colDevice: 'device',
     colChannel: 'channel',

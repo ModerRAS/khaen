@@ -288,6 +288,15 @@ const server = createServer(async (request, response) => {
   // 单通道写入（docs/API.md §5 PUT /api/channels/{id}）：预览里回 idempotent 成功
   if (url.pathname.startsWith('/api/channels/') && request.method === 'PUT') {
     const id = url.pathname.slice('/api/channels/'.length)
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    let patch = {}
+    try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { patch = {} }
+    if (patch.delay_ms === 99) {
+      response.writeHead(400, { 'Content-Type': 'application/json' })
+      response.end(JSON.stringify({ ok: false, error: { code: 'invalid_range', message: 'delay_ms out of range (preview failure hook)' } }))
+      return
+    }
     json(response, {
       ok: true,
       channel: { id },

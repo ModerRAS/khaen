@@ -36,6 +36,8 @@ const messages = {
     apply: '应用',
     applying: '应用中 {done}/{total}',
     applyBusy: '引擎正忙（409）：稍后再点应用，已应用的通道不会回滚',
+    applyRolledBack: '{failure}；已按相反顺序回滚前 {rolled} 项，未生效。',
+    applyRollbackFailed: '{failure}；且已应用的部分**回滚失败**（{reason}）：请刷新后人工核对脏通道：{dirty}',
     applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
     colDevice: '设备',
     colChannel: '通道',

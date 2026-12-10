@@ -15,7 +15,8 @@ import {
   isInverted,
   needsRecalc,
   type ChannelAttrRow,
-  type ChannelAttrsSnapshot
+  type ChannelAttrsSnapshot,
+  type ChannelAttrPatch
 } from '@/api/channelAttrs'
 import { ApiError } from '@/api/client'
 import SpeakerTestCard from '@/components/channelAttrs/SpeakerTestCard.vue'
@@ -111,37 +112,90 @@ function undoEdits(): void {
 
 /**
  * 批量应用：**逐通道串行** PUT /api/channels/{id}（daemon 会整图重编）。
- * 中途失败就地停，显示「已应用 n/m，第 n+1 项失败：原因」；409 直接提示稍后再试。
- * 成功后重新 GET 回读，用回读值刷新表格（不拿本地草稿当结果）。
+ *
+ * 部分失败语义（lead 2026-12-10 要求）：
+ * - 应用前先记下每个通道的**旧值**（来自最近一次 GET 回读）；
+ * - 第 n 项失败时，按**相反顺序**把已成功的 n−1 项 PUT 回旧值；
+ * - 回滚成功 → 「第 n 项失败（原因），已回滚前 n−1 项，未生效」；
+ * - 回滚中途又失败 → 同时写「已应用 a 项且回滚失败（原因）」+ 列出脏通道，请人工核对；
+ * - 全程不出现「已全部应用」。
  */
+interface AppliedStep {
+  id: string
+  label: string
+  patch: ChannelAttrPatch
+  old: Partial<ChannelAttrPatch>
+}
+
 async function applyEdits(): Promise<void> {
   const list = pendingChanges.value
   if (list.length === 0 || applying.value) return
+  const lookup = new Map(rows.value.map((row) => [row.id, row]))
   applying.value = true
   applyError.value = null
   progress.value = { done: 0, total: list.length }
-  let done = 0
+  const applied: AppliedStep[] = []
   for (const change of list) {
     try {
       await putChannelAttrs(change.id, change.patch)
-      done += 1
-      progress.value = { done, total: list.length }
+      const row = lookup.get(change.id)
+      const old: Partial<ChannelAttrPatch> = {}
+      for (const field of Object.keys(change.patch) as (keyof ChannelAttrPatch)[]) {
+        old[field] = ((row?.attr as Record<string, number | null> | null | undefined)?.[field] ?? null) as never;
+      }
+      applied.push({ id: change.id, label: change.label, patch: change.patch, old })
+      progress.value = { done: applied.length, total: list.length }
     } catch (cause) {
       const error = cause as { status?: number; code?: string; detail?: string | null; reason?: string | null }
       const reasonText = error.detail ?? error.reason ?? error.code ?? String(cause)
-      if (error.status === 409) {
-        applyError.value = t('attrsPanel.applyBusy')
-      } else {
-        applyError.value = t('attrsPanel.applyFailedAt', {
-          done,
-          total: list.length,
-          next: done + 1,
-          reason: reasonText
-        })
+      const failureText =
+        error.status === 409
+          ? t('attrsPanel.applyBusy')
+          : t('attrsPanel.applyFailedAt', {
+              done: applied.length,
+              total: list.length,
+              next: applied.length + 1,
+              reason: reasonText
+            })
+
+      // 回滚已成功的项：反序、逐通道、只用旧值；旧值未知的通道无法恢复，记为脏。
+      const dirty: string[] = []
+      let rollbackReason: string | null = null
+      for (const step of [...applied].reverse()) {
+        const restore: ChannelAttrPatch = {}
+        for (const field of Object.keys(step.patch) as (keyof ChannelAttrPatch)[]) {
+          const value = step.old[field]
+          if (value === null || value === undefined) {
+            dirty.push(step.label)
+            continue
+          }
+          restore[field] = value as never
+        }
+        if (Object.keys(restore).length === 0) continue
+        try {
+          await putChannelAttrs(step.id, restore)
+        } catch (rollbackCause) {
+          const rollbackError = rollbackCause as { detail?: string | null; code?: string; reason?: string | null }
+          rollbackReason = rollbackError.detail ?? rollbackError.reason ?? rollbackError.code ?? String(rollbackCause)
+          dirty.push(step.label)
+        }
       }
+
       progress.value = null
       applying.value = false
-      // 已经成功的部分要如实反映：重新回读，别让本地草稿冒充结果
+      if (dirty.length > 0) {
+        applyError.value = t('attrsPanel.applyRollbackFailed', {
+          failure: failureText,
+          reason: rollbackReason ?? t('attrsPanel.unknown'),
+          dirty: dirty.join(', ')
+        })
+      } else {
+        applyError.value = t('attrsPanel.applyRolledBack', {
+          failure: failureText,
+          rolled: applied.length
+        })
+      }
+      // 无论回滚成败，都回读一次：界面显示以 daemon 为准
       await load()
       return
     }
@@ -282,6 +336,8 @@ onMounted(load)
     </div>
 
     <ChangeList :items="changeItems" :open="changeItems.length > 0" />
+
+    <p v-if="applyError !== null" class="k-small error" role="alert">{{ applyError }}</p>
 
     <p v-if="loading && snapshot === null" class="k-small k-dim">{{ t('attrsPanel.loading') }}</p>
     <p v-else-if="error !== null" class="k-small error">{{ t('attrsPanel.failed', { reason: error }) }}</p>
