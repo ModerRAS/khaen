@@ -67,6 +67,39 @@ fn convert(window: crate::input_probe::ProbeWindow) -> khaen_aoip_aes67::jitter:
     }
 }
 
+/// 状态出口（给 status JSON / 界面用）。字段名与 `input_buffers` 契约一致。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdaptiveStatus {
+    /// `fixed` | `adaptive`
+    pub mode: &'static str,
+    /// `default` | `config`（让用户知道这个值是他设的还是默认的）
+    pub mode_source: &'static str,
+    /// 当前目标延迟（帧）。关闭时为调用方给的固定值。
+    pub target_frames: u64,
+    /// 是否仍在启动预热（界面显示「预热中」）。
+    pub starting: bool,
+}
+
+impl AdaptiveLatency {
+    /// 出状态。关闭时 `mode = "fixed"`、`mode_source = "default"`、`starting = false`。
+    pub fn status(&self, fixed_frames: u64) -> AdaptiveStatus {
+        match &self.controller {
+            None => AdaptiveStatus {
+                mode: "fixed",
+                mode_source: "default",
+                target_frames: fixed_frames,
+                starting: false,
+            },
+            Some(controller) => AdaptiveStatus {
+                mode: "adaptive",
+                mode_source: "config",
+                target_frames: controller.target_frames(),
+                starting: controller.is_starting(),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
