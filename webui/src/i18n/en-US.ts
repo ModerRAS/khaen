@@ -10,7 +10,7 @@ const messages: Messages = {
     kindSine: 'sine 1 kHz',
     kindNoise: 'noise',
     cardTitle: 'Speaker test',
-    cardHint: 'click once to play 2 s of -30 dBFS noise; only one speaker sounds at a time.',
+    cardHint: 'click once to play 1.5 s at -30 dBFS; only one speaker sounds at a time.',
     testAll: 'Test all in order',
     stopAll: 'Stop',
     play: 'Play',

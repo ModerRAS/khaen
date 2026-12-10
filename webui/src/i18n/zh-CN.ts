@@ -12,7 +12,7 @@ const messages = {
     kindSine: '正弦 1 kHz',
     kindNoise: '噪声',
     cardTitle: '逐喇叭测试',
-    cardHint: '每行点一次播 2 秒 −30 dBFS 噪声，确认这只喇叭接的是哪个口；同一时刻只响一只。',
+    cardHint: '每行点一次播 1.5 秒 −30 dBFS，确认这只喇叭接的是哪个口；同一时刻只响一只。',
     testAll: '全部依次测',
     stopAll: '停止',
     play: '播放',
