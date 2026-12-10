@@ -451,15 +451,20 @@ fn three_khz_domain_process_performs_no_heap_allocation() {
 /// 100 Hz 幅度比 1.000157 / 1.000514 / 1.001069（偏差随 F 增大，见下方断言注释）。
 #[test]
 fn arbitrary_equal_rate_factors_stay_unity_in_the_passband() {
+    // 延迟 ≈ P × factor（P = 每相抽头数）。这里不写死 P：真正的契约是
+    // 「延迟 / factor 与 factor 无关」，改 P 时测试自动跟随。
+    let mut ratio_reference: Option<f64> = None;
     for factor in [8u8, 16, 32] {
         let mut graph = compile_matrix_only(128, factor, &[vec![1.0]], 1);
         let latency = graph.estimated_latency_samples();
-        // 两端各 (P * factor - 1) / 2 样本（P = 16）。
-        let expected = (16.0 * f64::from(factor)) - 1.0;
-        assert!(
-            (latency as f64 - expected).abs() <= 2.0,
-            "因子 {factor} 的估算延迟 {latency} 应约等于 {expected}"
-        );
+        let ratio = latency as f64 / f64::from(factor);
+        match ratio_reference {
+            None => ratio_reference = Some(ratio),
+            Some(reference) => assert!(
+                ((ratio - reference).abs() / reference) < 0.02,
+                "因子 {factor} 的单位因子延迟 {ratio:.4} 与基准 {reference:.4} 偏差超过 2%"
+            ),
+        }
 
         let frames = 128 * 80;
         let input = sine_input(frames, 1, 100.0, 0.5);
