@@ -124,3 +124,193 @@ export const limits = {
   sample_rate: 48000,
   reasons: {}
 }
+
+/**
+ * 校准 job 列表 + 两个 job 详情（成功 / 失败）。
+ *
+ * 形状来自 docs/API.md §7 与 src/api/calibration.ts 的解析器：
+ * - 列表是 summary（无 steps/artifacts）；详情才有 steps/artifacts/result/apply；
+ * - rt-host 真实测量的 6 步用 RT_HOST_JOB_STEP_NAMES（离线 job 是 4 步）；
+ * - 8 步是**向导**（/api/calibration/wizard/state），不是 job 的步数，两者不要混。
+ */
+const stepAt = (name, startSec, lenSec) => ({
+  name,
+  status: 'succeeded',
+  started_at: new Date(Date.UTC(2026, 11, 10, 14, 2, startSec)).toISOString(),
+  finished_at: new Date(Date.UTC(2026, 11, 10, 14, 2, startSec + lenSec)).toISOString(),
+  sha256: null,
+  detail: null
+})
+
+const ARTIFACTS = [
+  {
+    name: 'measurement-L.wav',
+    sha256: '3f'.repeat(32),
+    bytes: 2880544,
+    content_type: 'audio/wav',
+    downloadable: true
+  },
+  {
+    name: 'measurement-R.wav',
+    sha256: '7a'.repeat(32),
+    bytes: 2880544,
+    content_type: 'audio/wav',
+    downloadable: true
+  },
+  {
+    name: 'plan.json',
+    sha256: 'c1'.repeat(32),
+    bytes: 8123,
+    content_type: 'application/json',
+    downloadable: true
+  },
+  {
+    name: 'report.md',
+    sha256: 'e4'.repeat(32),
+    bytes: 2140,
+    content_type: 'text/markdown',
+    downloadable: true
+  }
+]
+
+const BANDS = [
+  { hz: 63, predicted_db: -6.2, observed_db: -5.8, delta_db: 0.4, missing: false },
+  { hz: 125, predicted_db: -3.1, observed_db: -3.4, delta_db: -0.3, missing: false },
+  { hz: 250, predicted_db: -1.4, observed_db: -1.6, delta_db: -0.2, missing: false },
+  { hz: 500, predicted_db: -0.6, observed_db: -0.5, delta_db: 0.1, missing: false },
+  { hz: 1000, predicted_db: 0, observed_db: -0.2, delta_db: -0.2, missing: false },
+  { hz: 2000, predicted_db: -0.4, observed_db: -0.9, delta_db: -0.5, missing: false },
+  { hz: 4000, predicted_db: -1.2, observed_db: -1.9, delta_db: -0.7, missing: false },
+  { hz: 8000, predicted_db: -2.8, observed_db: null, delta_db: null, missing: true }
+]
+
+export const calibrationJobs = {
+  ok: true,
+  schema: 'khaen-calibration-jobs/v1',
+  available: true,
+  total: 2,
+  limit: 20,
+  offset: 0,
+  engine: 'real_audio',
+  active_job_id: null,
+  jobs: [
+    {
+      id: 'cal-2026-12-10-a1',
+      kind: 'calibration',
+      status: 'succeeded',
+      verdict: 'PASS',
+      created_at: '2026-12-10T14:02:00Z',
+      started_at: '2026-12-10T14:02:05Z',
+      finished_at: '2026-12-10T14:09:30Z',
+      duration_ms: 445000,
+      progress: 1,
+      error: null,
+      reason: null
+    },
+    {
+      id: 'cal-2026-12-09-b7',
+      kind: 'calibration',
+      status: 'failed',
+      verdict: null,
+      created_at: '2026-12-09T20:14:00Z',
+      started_at: '2026-12-09T20:14:04Z',
+      finished_at: '2026-12-09T20:15:10Z',
+      duration_ms: 66000,
+      progress: 0.35,
+      error: { code: 'measurement_incomplete', message: 'capture ended early' },
+      reason: null
+    }
+  ],
+  reasons: {}
+}
+
+export const calibrationJobDetails = {
+  'cal-2026-12-10-a1': {
+    ok: true,
+    schema: 'khaen-calibration-job/v1',
+    reasons: {},
+    job: {
+      ...calibrationJobs.jobs[0],
+      engine: 'real_audio',
+      step: null,
+      apply_state: 'applied',
+      applied_version: 7,
+      steps: [
+        stepAt('validate', 5, 4),
+        stepAt('sweep_capture', 9, 212),
+        stepAt('quality_check', 221, 6),
+        stepAt('solve_g', 227, 121),
+        stepAt('compile', 348, 12),
+        stepAt('bundle', 360, 5)
+      ],
+      artifacts: ARTIFACTS,
+      inputs: {
+        plan_sha: 'c1'.repeat(32),
+        baseline_upload_id: 'up-2026-12-10-0901',
+        applied_upload_id: 'up-2026-12-10-1400',
+        centers_hz: [63, 125, 250, 500, 1000, 2000, 4000, 8000],
+        tolerance_db: 3,
+        min_bands: 6
+      },
+      inputs_rt_host: { audible: true, channels: [0, 1], level_dbfs: -18 },
+      result: {
+        verdict: 'PASS',
+        max_delta_db: 0.7,
+        compared_bands: 7,
+        missing_bands: 1,
+        violations: [],
+        bands: BANDS,
+        design: { residual: 'FULL', admission: { accepted: true, code: null, reason: null } },
+        plan: { sha256: 'c1'.repeat(32), graph_id: 'graph-preview' },
+        measured: {
+          baseline_upload_id: 'up-2026-12-10-0901',
+          applied_upload_id: 'up-2026-12-10-1400',
+          sample_rate_hz: 48000,
+          source: 'rt-host capture'
+        },
+        simulated: null
+      },
+      apply: {
+        state: 'applied',
+        applied_version: 7,
+        previous_version: 6,
+        applied_at: '2026-12-10T14:10:02Z',
+        plan_sha256: 'c1'.repeat(32)
+      },
+      fault: null
+    }
+  },
+  'cal-2026-12-09-b7': {
+    ok: true,
+    schema: 'khaen-calibration-job/v1',
+    reasons: {},
+    job: {
+      ...calibrationJobs.jobs[1],
+      engine: 'real_audio',
+      step: 'sweep_capture',
+      apply_state: 'not_applied',
+      applied_version: null,
+      steps: [
+        stepAt('validate', 4, 3),
+        {
+          name: 'sweep_capture',
+          status: 'failed',
+          started_at: '2026-12-09T20:14:08Z',
+          finished_at: '2026-12-09T20:15:10Z',
+          sha256: null,
+          detail: 'capture ended early: 2 of 8 bands'
+        },
+        { name: 'quality_check', status: 'skipped', started_at: null, finished_at: null, sha256: null, detail: null },
+        { name: 'solve_g', status: 'skipped', started_at: null, finished_at: null, sha256: null, detail: null },
+        { name: 'compile', status: 'skipped', started_at: null, finished_at: null, sha256: null, detail: null },
+        { name: 'bundle', status: 'skipped', started_at: null, finished_at: null, sha256: null, detail: null }
+      ],
+      artifacts: [ARTIFACTS[0]],
+      inputs: null,
+      inputs_rt_host: { audible: true, channels: [0, 1], level_dbfs: -18 },
+      result: null,
+      apply: null,
+      fault: null
+    }
+  }
+}

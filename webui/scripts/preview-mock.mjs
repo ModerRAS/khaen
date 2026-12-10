@@ -11,7 +11,7 @@ import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { extname, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { channels, limits, routing } from './preview-data.mjs'
+import { calibrationJobDetails, calibrationJobs, channels, limits, routing } from './preview-data.mjs'
 
 const root = join(fileURLToPath(new URL('..', import.meta.url)), 'dist')
 const portArg = process.argv.indexOf('--port')
@@ -106,43 +106,7 @@ const API = {
       }
     ]
   },
-  '/api/calibration/jobs': {
-    ok: true,
-    schema: 'khaen-calibration-jobs/v1',
-    available: true,
-    total: 2,
-    limit: 20,
-    offset: 0,
-    jobs: [
-      {
-        id: 'cal-2026-12-10-a1',
-        kind: 'calibration',
-        status: 'succeeded',
-        verdict: 'PASS',
-        created_at: '2026-12-10T14:02:00Z',
-        started_at: '2026-12-10T14:02:05Z',
-        finished_at: '2026-12-10T14:09:30Z',
-        duration_ms: 445000,
-        progress: 1,
-        error: null,
-        reason: null
-      },
-      {
-        id: 'cal-2026-12-09-b7',
-        kind: 'calibration',
-        status: 'failed',
-        verdict: null,
-        created_at: '2026-12-09T20:14:00Z',
-        started_at: '2026-12-09T20:14:04Z',
-        finished_at: '2026-12-09T20:15:10Z',
-        duration_ms: 66000,
-        progress: 0.35,
-        error: { code: 'measurement_incomplete', message: 'capture ended early' },
-        reason: null
-      }
-    ],
-    reason: null
-  },
+  '/api/calibration/jobs': calibrationJobs,
   '/api/calibration/wizard': {
     ok: true,
     schema: 'khaen-calibration-wizard/v1',
@@ -242,6 +206,14 @@ const server = createServer(async (request, response) => {
   if (url.pathname in API) {
     json(response, API[url.pathname])
     return
+  }
+  if (url.pathname.startsWith('/api/calibration/jobs/')) {
+    const id = url.pathname.slice('/api/calibration/jobs/'.length)
+    const detail = calibrationJobDetails[id]
+    if (detail !== undefined) {
+      json(response, detail)
+      return
+    }
   }
   if (url.pathname.startsWith('/api/')) {
     response.writeHead(404, { 'Content-Type': 'application/json' })
