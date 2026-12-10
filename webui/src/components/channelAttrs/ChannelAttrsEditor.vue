@@ -183,6 +183,13 @@ function filterText(type: string | null, hz: number | null): string {
   return type === null ? hzText : type + ' ' + hzText
 }
 
+/** HPF/LPF 的缺失原因单独做成 tooltip：daemon 明确说「ABI v3 只带系数，分频参数无法反推」。 */
+function filterTitle(row: ChannelAttrRow, kind: 'hpf' | 'lpf'): string {
+  const keys = kind === 'hpf' ? ['hpf_hz', 'hpf_type'] : ['lpf_hz', 'lpf_type']
+  const lines = keys.map((key) => row.missingReasons[key]).filter((line): line is string => typeof line === 'string' && line.length > 0)
+  return lines.length === 0 ? filterText(row.attr?.[`${kind}_type`] ?? null, row.attr?.[`${kind}_hz`] ?? null) : lines.join('\n')
+}
+
 function anyReason(reasons: Record<string, string>): string {
   const keys = Object.keys(reasons)
   return keys.length === 0 ? '' : keys.map((key) => key + ': ' + reasons[key]).join('\n')
@@ -316,8 +323,8 @@ onMounted(load)
               @input="setEdit(row, 'level_db', ($event.target as HTMLInputElement).value)"
             />
           </td>
-          <td class="k-mono">{{ filterText(row.attr?.hpf_type ?? null, row.attr?.hpf_hz ?? null) }}</td>
-          <td class="k-mono">{{ filterText(row.attr?.lpf_type ?? null, row.attr?.lpf_hz ?? null) }}</td>
+          <td class="k-mono" :title="filterTitle(row, 'hpf')">{{ filterText(row.attr?.hpf_type ?? null, row.attr?.hpf_hz ?? null) }}</td>
+          <td class="k-mono" :title="filterTitle(row, 'lpf')">{{ filterText(row.attr?.lpf_type ?? null, row.attr?.lpf_hz ?? null) }}</td>
           <td class="k-dim">{{ row.attr?.source ?? t('attrsPanel.unknown') }}</td>
         </tr>
       </tbody>

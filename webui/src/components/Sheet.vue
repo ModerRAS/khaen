@@ -4,6 +4,9 @@
  *
  * 之前路由页和通道属性页各写了一份 mask+底部卡，两份必然漂移；
  * 这里收成唯一实现：遮罩点击关闭、卡片内点击不冒泡、标题 + 关闭按钮固定，内容走 slot。
+ *
+ * Teleport 到 body 是必需的：祖先元素带 transform/filter 时 position:fixed 会退化成行内块，
+ * 实测通道属性页里 sheet 因此掉到表格末尾并被裁掉。
  */
 withDefaults(
   defineProps<{
@@ -18,8 +21,6 @@ const emit = defineEmits<{ (event: 'close'): void }>()
 </script>
 
 <template>
-  <!-- Teleport：祖先元素上的 transform/filter 会让 position:fixed 失效（被当成 inline 渲染，
-       实测通道属性页里 sheet 会掉到表格末尾并被裁掉），挂到 body 才稳。 -->
   <Teleport to="body">
     <div class="k-sheet-mask" @click.self="emit('close')">
     <div class="k-sheet" role="dialog" aria-modal="true" @click.stop>
