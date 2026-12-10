@@ -1093,6 +1093,8 @@ export interface SpeakerTestRequest {
   /** 毫秒；UI 上限 3s，服务端硬上限 10s。 */
   ms: number
   kind: SpeakerTestKind
+  /** 正弦频率（只有 kind=sine；缺省由 rt-host 用 1 kHz）。 */
+  freq_hz?: number
   /** dBFS；默认 -30，可选 -40/-30/-20，服务端硬上限 -12、下限 -60。 */
   db: number
   /** 必须显式 true（防误触自动出声）。 */

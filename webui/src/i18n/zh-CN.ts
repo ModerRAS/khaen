@@ -8,6 +8,9 @@
  */
 const messages = {
   speakerTestUi: {
+    kind: '测试音类型',
+    kindSine: '正弦 1 kHz',
+    kindNoise: '噪声',
     cardTitle: '逐喇叭测试',
     cardHint: '每行点一次播 2 秒 −30 dBFS 噪声，确认这只喇叭接的是哪个口；同一时刻只响一只。',
     testAll: '全部依次测',

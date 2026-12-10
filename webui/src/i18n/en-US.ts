@@ -6,6 +6,9 @@ import type { Messages } from './zh-CN'
 
 const messages: Messages = {
   speakerTestUi: {
+    kind: 'tone',
+    kindSine: 'sine 1 kHz',
+    kindNoise: 'noise',
     cardTitle: 'Speaker test',
     cardHint: 'click once to play 2 s of -30 dBFS noise; only one speaker sounds at a time.',
     testAll: 'Test all in order',

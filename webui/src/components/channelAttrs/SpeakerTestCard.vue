@@ -27,6 +27,8 @@ const props = withDefaults(
 
 const { t } = useI18n({ useScope: 'global' })
 
+/** 默认正弦 1 kHz：噪声更容易在低频激出房间共振，默认值选不吓人的那个。 */
+const kind = ref<'sine' | 'noise'>('sine')
 const activeDac = ref<number | null>(null)
 const busy = ref(false)
 const inline = ref<string | null>(null)
@@ -70,7 +72,15 @@ async function play(dac: number): Promise<boolean> {
     await stopSpeakerTest()
     activeDac.value = null
   }
-  const ack = await startSpeakerTest({ dac, ms: props.singleMs, kind: 'noise', db: -30, audible: true, confirm: true })
+  const ack = await startSpeakerTest({
+    dac,
+    ms: props.singleMs,
+    kind: kind.value,
+    ...(kind.value === 'sine' ? { freq_hz: 1000 } : {}),
+    db: -30,
+    audible: true,
+    confirm: true
+  })
   if (ack === null) {
     inline.value = errorText()
     return false
@@ -142,9 +152,15 @@ onBeforeUnmount(() => {
   <section class="k-card speaker-test">
     <div class="k-between">
       <h3>{{ t('speakerTestUi.cardTitle') }}</h3>
-      <button class="k-btn k-btn--sm" type="button" :disabled="testableRows.length === 0" @click="runAll">
-        {{ runningAll ? t('speakerTestUi.stopAll') : t('speakerTestUi.testAll') }}
-      </button>
+      <div class="k-row tools">
+        <select v-model="kind" class="kind-select" :aria-label="t('speakerTestUi.kind')">
+          <option value="sine">{{ t('speakerTestUi.kindSine') }}</option>
+          <option value="noise">{{ t('speakerTestUi.kindNoise') }}</option>
+        </select>
+        <button class="k-btn k-btn--sm" type="button" :disabled="testableRows.length === 0" @click="runAll">
+          {{ runningAll ? t('speakerTestUi.stopAll') : t('speakerTestUi.testAll') }}
+        </button>
+      </div>
     </div>
     <p class="k-small k-dim">{{ t('speakerTestUi.cardHint') }}</p>
     <p v-if="inline !== null" class="k-small inline-msg">{{ inline }}</p>
@@ -190,6 +206,15 @@ onBeforeUnmount(() => {
   color: var(--khaen-text-dim);
   font-size: 12px;
 }
+.kind-select {
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--khaen-border);
+  background: var(--khaen-bg);
+  color: var(--khaen-text);
+  font-size: 12px;
+}
+.tools { gap: 8px; }
 .inline-msg {
   color: var(--khaen-warning);
 }
