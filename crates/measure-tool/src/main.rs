@@ -148,6 +148,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         fade_s: opt_f64(args, "--fade", 0.01)?,
         amp_db: opt_f64(args, "--amp-db", -24.0)?,
     };
+    // 唤醒前奏必须与本次测量扫频同幅度（不能更响），所以先取出来。
+    let sweep_amp_db = sweep.amp_db;
     let config_path = opt(args, "--config").map(PathBuf::from);
     let config = match &config_path {
         None => None,
@@ -205,6 +207,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         wakeup: khaen_measure::wakeup::WakeupConfig {
             enabled: !flag(args, "--no-wakeup"),
             seconds: opt_f64(args, "--wakeup-s", 8.0)?,
+            // 前奏是 8 s 持续低频，不能比测量扫频更响：直接跟本次 --sweep 幅度对齐。
+            amp_db: sweep_amp_db,
             // 唤醒的预录/尾巴与正式测量一致，否则启动时间基准会差一截。
             lead_s: opt_f64(args, "--lead", 1.5)?,
             tail_s: opt_f64(args, "--tail", 1.5)?,

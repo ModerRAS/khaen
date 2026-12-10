@@ -331,6 +331,18 @@ pub fn run(
         .wakeup
         .check(config.max_burst_s)
         .map_err(RunError::Config)?;
+    // 唤醒前奏不得比测量扫频更响。
+    //
+    // 前奏是 8 s **持续低频**，是整个流程里最容易扰邻的一段；低音炮只需要「有能量」被叫醒，
+    // 不需要更响。把它设成比测量还响，是纯粹的风险没有对应的收益，所以在启动前直接拒。
+    if config.wakeup.enabled && config.wakeup.amp_db > config.sweep.amp_db + 1e-9 {
+        return Err(RunError::Config(format!(
+            "唤醒前奏 {:.1} dBFS 高于测量扫频 {:.1} dBFS —— 前奏是 {:.1} s 持续低频，不能比测量更响",
+            config.wakeup.amp_db,
+            config.sweep.amp_db,
+            config.wakeup.seconds
+        )));
+    }
 
     // 变换长度必须装得下整个峰位窗：否则采集会被截断到 nfft，直达声绕回窗口头部，
     // 每组都会"峰位越界 + SNR 崩"（Python 版默认 nfft=2^19 >= 采集窗，所以没暴露）。
@@ -1419,6 +1431,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_wakeup_prelude_louder_than_the_measurement_sweep_is_refused() {
+        // 前奏是 8 s 持续低频，是整个流程里最容易扰邻的一段。
+        // 它只需要有能量把炮叫醒，不需要比测量更响——更响是纯风险、零收益。
+        let dir =
+            std::env::temp_dir().join(format!("khaen-measure-wakeup-loud-{}", std::process::id()));
+        let plan = small_plan();
+        let mut config = config_with(&dir);
+        config.sweep.amp_db = -24.0;
+        config.wakeup.enabled = true;
+        config.wakeup.seconds = 0.05;
+        config.wakeup.amp_db = -12.0;
+        let mut emitter = NeverEmitter { calls: 0 };
+        let mut log = Log::memory();
+        let error = run(&plan, &config, &mut emitter, &mut log).expect_err("必须拒绝");
+        assert!(matches!(error, RunError::Config(_)), "{error:?}");
+        assert!(error.to_string().contains("高于测量扫频"), "{error}");
+        assert_eq!(emitter.calls, 0, "拒绝必须在发出任何一次之前");
+
+        // 同幅度放行
+        config.wakeup.amp_db = -24.0;
+        assert!(config.wakeup.check(config.max_burst_s).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn wakeup_attempts_one_extra_burst_before_the_first_sweep() {
         // 唤醒阶段的编排位置：每次运行的每只喇叭**只放一次**，且必须在正式扫频之前。

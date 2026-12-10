@@ -30,11 +30,16 @@ pub struct WakeupConfig {
     pub enabled: bool,
     /// 低频前奏时长（秒）。默认 8.0——实测 ch7 需要这么久才响应。
     pub seconds: f64,
-    /// 前奏扫频下界（Hz）。
+    /// 前奏扫频下界（Hz）。25 Hz 是协议文档实测有效的频带下沿。
     pub f_lo_hz: f64,
-    /// 前奏扫频上界（Hz）。
+    /// 前奏扫频上界（Hz）。90 Hz 是实测有效的频带上沿。
     pub f_hi_hz: f64,
-    /// 前奏幅度（dBFS 峰值）。默认与测量扫频一致。
+    /// 前奏幅度（dBFS 峰值）。
+    ///
+    /// **不得高于测量扫频幅度**（`run()` 会在启动前拒掉更高的值）。
+    /// 理由：前奏是 **8 s 持续低频**，是整个流程里最容易扰邻的一段；
+    /// 低音炮的唤醒只需要「有能量」，不需要「更响」，把它做成最响的信号是纯粹的风险，
+    /// 没有对应的收益。`main` 会把这里的值直接对齐到本次的 `--sweep` 幅度。
     pub amp_db: f64,
     /// 前奏淡入淡出（秒），防止起止爆音。
     pub fade_s: f64,
@@ -49,9 +54,10 @@ impl Default for WakeupConfig {
         WakeupConfig {
             enabled: true,
             seconds: 8.0,
-            f_lo_hz: 20.0,
-            f_hi_hz: 120.0,
-            amp_db: -12.0,
+            f_lo_hz: 25.0,
+            f_hi_hz: 90.0,
+            // 与 SweepSpec 的默认幅度一致（-24 dBFS）；不得更高，见字段文档。
+            amp_db: -24.0,
             fade_s: 0.05,
             lead_s: 1.5,
             tail_s: 0.5,
