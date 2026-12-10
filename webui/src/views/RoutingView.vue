@@ -24,6 +24,7 @@ import {
   type RoutingPresetName
 } from '@/api/routingMatrix'
 import { fetchChannelAttrs } from '@/api/channelAttrs'
+import Sheet from '@/components/Sheet.vue'
 import { createAes67Api } from '@/api/aes67'
 import { useViewport } from '@/composables/useViewport'
 
@@ -560,22 +561,21 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-if="sheet !== null" class="sheet-backdrop" @click.self="closeSheet">
-      <div class="sheet" role="dialog" aria-modal="true">
-        <div class="sheet__head">
-          <span class="sheet__title">{{ sheet.input }} → {{ sheet.output }}</span>
-          <button type="button" class="sheet__close" :aria-label="t('routingV2.sheetClose')" @click="closeSheet">×</button>
-        </div>
-        <label class="sheet__field">
-          <span>{{ t('routingV2.sheetGain') }}</span>
-          <input v-model.number="sheet.gain" type="number" min="-60" max="0" step="0.5" inputmode="decimal" />
-        </label>
-        <div class="sheet__actions">
-          <button type="button" class="k-btn primary" @click="sheetConnect">{{ t('routingV2.sheetConnect') }}</button>
-          <button type="button" class="k-btn danger" @click="sheetDisconnect">{{ t('routingV2.sheetDisconnect') }}</button>
-        </div>
-      </div>
-    </div>
+    <Sheet
+      v-if="sheet !== null"
+      :title="`${sheet.input} → ${sheet.output}`"
+      :close-label="t('routingV2.sheetClose')"
+      @close="closeSheet"
+    >
+      <label class="sheet-field">
+        <span>{{ t('routingV2.sheetGain') }}</span>
+        <input v-model.number="sheet.gain" type="number" min="-60" max="0" step="0.5" inputmode="decimal" />
+      </label>
+      <template #actions>
+        <button type="button" class="k-btn primary" @click="sheetConnect">{{ t('routingV2.sheetConnect') }}</button>
+        <button type="button" class="k-btn danger" @click="sheetDisconnect">{{ t('routingV2.sheetDisconnect') }}</button>
+      </template>
+    </Sheet>
 
     <div
       v-if="menu !== null"
@@ -668,83 +668,6 @@ onBeforeUnmount(() => {
   font-size: var(--khaen-font-small);
 }
 
-/* 底部面板：触屏唯一编辑入口（滚轮/右键在手机上不成立） */
-.sheet-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 3200;
-  display: flex;
-  align-items: flex-end;
-  background: rgba(0, 0, 0, 0.5);
-}
-
-.sheet {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  padding: 18px 18px 26px;
-  background: var(--khaen-panel);
-  border-top-left-radius: var(--khaen-radius-panel);
-  border-top-right-radius: var(--khaen-radius-panel);
-  border-top: 1px solid var(--khaen-border-strong);
-}
-
-.sheet__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.sheet__title {
-  font-family: var(--khaen-font-mono);
-  font-size: var(--khaen-font-body);
-  color: var(--khaen-text);
-}
-
-.sheet__close {
-  width: 44px;
-  height: 44px;
-  border: 0;
-  border-radius: 12px;
-  background: var(--khaen-chip);
-  color: var(--khaen-text);
-  font-size: 22px;
-  line-height: 1;
-}
-
-.sheet__field {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  font-size: var(--khaen-font-small);
-  color: var(--khaen-text-secondary);
-}
-
-.sheet__field input {
-  width: 120px;
-  height: 44px;
-  padding: 0 12px;
-  border-radius: 12px;
-  border: 1px solid var(--khaen-border-strong);
-  background: var(--khaen-tile);
-  color: var(--khaen-text);
-  font-family: var(--khaen-font-mono);
-  font-size: var(--khaen-font-body);
-  text-align: right;
-}
-
-.sheet__actions {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 12px;
-}
-
-.sheet__actions .k-btn {
-  min-height: 48px;
-}
 
 @media (max-width: 767px) {
   .routing-v2 {
@@ -782,5 +705,25 @@ onBeforeUnmount(() => {
   .k-mx td.rh {
     min-width: 120px;
   }
+}
+.sheet-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: var(--khaen-font-small);
+  color: var(--khaen-text-secondary);
+}
+
+.sheet-field input {
+  width: 120px;
+  height: 44px;
+  padding: 0 12px;
+  border-radius: 12px;
+  border: 1px solid var(--khaen-border-strong);
+  background: var(--khaen-bg);
+  color: var(--khaen-text);
+  font-family: var(--khaen-font-mono);
+  text-align: right;
 }
 </style>

@@ -19,6 +19,7 @@ import {
 } from '@/api/channelAttrs'
 import { ApiError } from '@/api/client'
 import SpeakerTestCard from '@/components/channelAttrs/SpeakerTestCard.vue'
+import Sheet from '@/components/Sheet.vue'
 
 const { t } = useI18n({ useScope: 'global' })
 const router = useRouter()
@@ -322,15 +323,9 @@ onMounted(load)
       </tbody>
     </table>
 
-    <div v-if="sheet !== null" class="k-sheet-mask" @click="sheet = null">
-      <div class="k-sheet" @click.stop>
-        <h3>{{ sheet.title }}</h3>
-        <p v-for="(line, index) in sheet.lines" :key="index">{{ line }}</p>
-        <button class="k-btn k-btn--sm close" type="button" @click="sheet = null">
-          {{ t('common.close') }}
-        </button>
-      </div>
-    </div>
+    <Sheet v-if="sheet !== null" :title="sheet.title" :close-label="t('common.close')" @close="sheet = null">
+      <p v-for="(line, index) in sheet.lines" :key="index" class="sheet-line">{{ line }}</p>
+    </Sheet>
 
     <SpeakerTestCard :rows="rows" :single-ms="1500" :sweep-ms="1200" />
 
@@ -356,6 +351,7 @@ onMounted(load)
 .tag { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 999px; font-size: 10px; border: 1px solid var(--khaen-warn-line); color: var(--khaen-warning); }
 .tag--warn { border-color: var(--khaen-danger); color: var(--khaen-danger); }
 .foot { margin: 0; }
+.sheet-line { margin: 0; font-size: 13px; color: var(--khaen-text-secondary); line-height: 1.55; }
 .tap { cursor: pointer; }
 .edit-cell { padding: 2px 4px; }
 .edit-input {
