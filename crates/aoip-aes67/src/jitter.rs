@@ -319,6 +319,87 @@ impl Stats {
     }
 }
 
+/// 一个窗口内的到达偏差统计（非 RT 线程取走）。
+///
+/// `min_ns` 可以为负：负值表示包比时间轴推算的**更早**到。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeWindow {
+    /// 窗口内最小偏差（ns，负 = 早到）。
+    pub min_ns: i64,
+    /// 窗口内最大偏差（ns，正 = 迟到）。
+    pub max_ns: i64,
+    /// 窗口内样本数（包数）。
+    pub samples: u64,
+}
+
+/// RT 侧到达偏差探针（零分配、仅原子操作）。
+///
+/// 偏差 = (now_ns - origin_ns) - frames_to_ns(frame_start)：
+/// 理想到达时刻由首包锚点 + RTP 时间戳推出，偏差即迟到多少 ns。
+/// 窗口内最小偏差约等于该路径 RTprop 的代理；窗口内最大偏差约等于近期抖动上界。
+///
+/// **热路径只写**：每包 3 次原子操作（fetch_min / fetch_max / fetch_add）。
+/// 窗口由**非 RT 线程**用 [`LatencyProbe::take_window`] 取走并清零——这就是衰减。
+///
+/// 有符号值用符号翻位编码成 u64 再比较，因此 fetch_min / fetch_max 直接给出
+/// 有符号最值，无需 CAS 循环。
+#[derive(Debug)]
+pub(crate) struct LatencyProbe {
+    min_ns: AtomicU64,
+    max_ns: AtomicU64,
+    samples: AtomicU64,
+}
+
+impl LatencyProbe {
+    fn new() -> Self {
+        Self {
+            min_ns: AtomicU64::new(u64::MAX),
+            max_ns: AtomicU64::new(0),
+            samples: AtomicU64::new(0),
+        }
+    }
+
+    /// 有符号 -> 无符号的保序编码（i64::MIN 映射 0，i64::MAX 映射 u64::MAX）。
+    #[inline]
+    fn encode(dev_ns: i64) -> u64 {
+        (dev_ns as u64) ^ (1u64 << 63)
+    }
+
+    #[inline]
+    fn decode(raw: u64) -> i64 {
+        (raw ^ (1u64 << 63)) as i64
+    }
+
+    /// RT 热路径：记一个样本。
+    #[inline]
+    fn record(&self, dev_ns: i64) {
+        use Ordering::Relaxed;
+        let encoded = Self::encode(dev_ns);
+        self.min_ns.fetch_min(encoded, Relaxed);
+        self.max_ns.fetch_max(encoded, Relaxed);
+        self.samples.fetch_add(1, Relaxed);
+    }
+
+    /// 非 RT 线程：取走本窗口统计并清零（无样本返回 None）。
+    ///
+    /// 先取最值再取计数：若恰好有包落在两次 swap 之间，它只会被算进**下一个**窗口，
+    /// 不会丢失也不会重复计入同一窗口。
+    fn take_window(&self) -> Option<ProbeWindow> {
+        use Ordering::Relaxed;
+        let min_raw = self.min_ns.swap(u64::MAX, Relaxed);
+        let max_raw = self.max_ns.swap(0, Relaxed);
+        let samples = self.samples.swap(0, Relaxed);
+        if samples == 0 || min_raw == u64::MAX || max_raw == 0 {
+            return None;
+        }
+        Some(ProbeWindow {
+            min_ns: Self::decode(min_raw),
+            max_ns: Self::decode(max_raw),
+            samples,
+        })
+    }
+}
+
 /// writer/reader 共享状态（SPSC：单 producer + 单 consumer）。
 struct Shared {
     channels: usize,
@@ -351,6 +432,8 @@ struct Shared {
     seq_last: AtomicU32,
     /// 最近接收时间戳（u32::MAX = 无）。
     last_ts: AtomicU32,
+    /// 到达偏差探针（自适应缓冲的测量输入；RT 侧只写）。
+    probe: LatencyProbe,
     stats: Stats,
 }
 
@@ -505,6 +588,7 @@ pub fn channel(config: JitterConfig) -> Result<(JitterWriter, JitterReader), Jit
         epoch: AtomicU32::new(0),
         seq_last: AtomicU32::new(u32::MAX),
         last_ts: AtomicU32::new(u32::MAX),
+        probe: LatencyProbe::new(),
         stats: Stats::default(),
     });
     Ok((
@@ -721,6 +805,15 @@ impl JitterWriter {
             return PushResult::Late { frames };
         }
 
+        // 到达偏差探针（自适应缓冲的测量输入；零分配，仅 3 次原子操作）。
+        //
+        // 理想到达时刻 = origin_ns + frames_to_ns(首帧绝对帧号)；偏差为正表示迟到。
+        // 早到的包必须保留负号（RTprop 取最小值），所以按有符号比较。
+        let origin_ns = shared.origin_ns.load(Ordering::Relaxed);
+        let elapsed_ns = now_ns.saturating_sub(origin_ns);
+        let ideal_ns = crate::clock::frames_to_ns(frame_start, shared.rate_hz);
+        shared.probe.record(elapsed_ns as i64 - ideal_ns as i64);
+
         // 写入样本（直接解码进环；SPSC 安全性见 Shared 的 SAFETY 注释）。
         let channels = shared.channels;
         let mask = shared.mask;
@@ -834,6 +927,13 @@ impl JitterReader {
         } else {
             None
         }
+    }
+
+    /// 取走本窗口的到达偏差统计（**非 RT 线程**调用；RT 侧只写不清）。
+    ///
+    /// 每次调用都会清零窗口，因此调用频率即窗口长度。返回 None 表示窗口内无样本。
+    pub fn take_probe_window(&self) -> Option<ProbeWindow> {
+        self.shared.probe.take_window()
     }
 
     /// 当前可读的连续帧数（水位 - 播放游标；诊断/测试等待用）。
@@ -1271,5 +1371,52 @@ mod tests {
             .read_block(block_time(origin, latency, 128, 0), &mut out)
             .unwrap();
         assert_eq!(again.status, BlockStatus::NotDue);
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn encode_decode_is_order_preserving() {
+        for value in [i64::MIN, -1_000_000, -1, 0, 1, 1_000_000, i64::MAX] {
+            assert_eq!(LatencyProbe::decode(LatencyProbe::encode(value)), value);
+        }
+        assert!(LatencyProbe::encode(-5) < LatencyProbe::encode(0));
+        assert!(LatencyProbe::encode(0) < LatencyProbe::encode(5));
+        assert_eq!(LatencyProbe::encode(i64::MIN), 0);
+        assert_eq!(LatencyProbe::encode(i64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn window_reports_signed_min_and_max() {
+        let probe = LatencyProbe::new();
+        assert!(probe.take_window().is_none(), "empty window is None");
+        probe.record(0);
+        probe.record(-250_000);
+        probe.record(1_500_000);
+        let window = probe.take_window().expect("window");
+        assert_eq!(window.min_ns, -250_000);
+        assert_eq!(window.max_ns, 1_500_000);
+        assert_eq!(window.samples, 3);
+        assert!(
+            probe.take_window().is_none(),
+            "window is cleared after take"
+        );
+    }
+
+    #[test]
+    fn successive_windows_are_independent() {
+        let probe = LatencyProbe::new();
+        probe.record(7);
+        let first = probe.take_window().expect("first window");
+        assert_eq!(first.samples, 1);
+        assert_eq!(first.min_ns, 7);
+        probe.record(-9);
+        let second = probe.take_window().expect("second window");
+        assert_eq!(second.samples, 1);
+        assert_eq!(second.min_ns, -9);
+        assert_eq!(second.max_ns, -9);
     }
 }
