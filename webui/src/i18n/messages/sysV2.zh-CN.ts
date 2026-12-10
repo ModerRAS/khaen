@@ -28,7 +28,7 @@ const messages = {
     noDevices: '没有枚举到声卡（/proc/asound 为空）',
     notRunning: '未运行',
     modeTitle: '模式',
-    modeWritable: '可写（两阶段：prepare → commit）',
+    modeWritable: '可写（启动 / 停止，调用 POST /api/system/engine）',
     modeHint: 'off = 不播放（fail-closed）；aes67 = 接收 AES67 流并按方案播放',
     modeAes67: 'aes67',
     modeOff: 'off',

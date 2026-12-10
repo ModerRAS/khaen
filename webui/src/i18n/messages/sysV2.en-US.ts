@@ -28,7 +28,7 @@ const messages = {
     noDevices: 'no sound cards enumerated (/proc/asound is empty)',
     notRunning: 'not running',
     modeTitle: 'Mode',
-    modeWritable: 'writable (two-phase: prepare → commit)',
+    modeWritable: 'writable (start / stop via POST /api/system/engine)',
     modeHint: 'off = no playback (fail-closed); aes67 = receive AES67 streams and play the plan',
     modeAes67: 'aes67',
     modeOff: 'off',
