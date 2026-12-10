@@ -423,3 +423,79 @@ fn split_input_output_widths_build_and_compile() {
         "input width mismatch must fail"
     );
 }
+// =============================================================================================
+// 低频带与 IIR 分频的生产端（T291）
+// =============================================================================================
+
+#[test]
+fn add_matrix_band_creates_matrix_and_roundtrips() {
+    use khaen_core::plan::MatrixBand;
+    let plan = PlanBuilder::new(config())
+        .add_matrix_band(16, 16, 2, vec![0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        .build()
+        .expect("build");
+    let matrix = plan.matrix.clone().expect("matrix 应被自动创建");
+    assert_eq!(matrix.rows, CHANNELS);
+    assert_eq!(matrix.cols, CHANNELS);
+    assert_eq!(matrix.bands.len(), 1);
+    assert_eq!(
+        matrix.bands[0],
+        MatrixBand {
+            decimation: 16,
+            interpolation: 16,
+            taps: 2,
+            coeffs: vec![0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        }
+    );
+    // 编码 → 解码后低频带仍在，且字节可复现。
+    let bytes = plan.encode();
+    let back = Plan::decode(&bytes).expect("decode");
+    assert_eq!(back.matrix.as_ref().unwrap().bands, matrix.bands);
+    assert_eq!(back.encode(), bytes);
+}
+
+#[test]
+fn clear_matrix_bands_keeps_the_main_axis() {
+    let plan = PlanBuilder::new(config())
+        .add_matrix_band(16, 16, 1, vec![1.0, 0.0, 0.0, 1.0])
+        .clear_matrix_bands()
+        .build()
+        .expect("build");
+    let matrix = plan.matrix.clone().expect("matrix");
+    assert!(matrix.bands.is_empty());
+    // 主轴仍是 identity：对角 1、其余 0。
+    assert_eq!(matrix.taps, 1);
+    assert_eq!(matrix.coeffs, vec![1.0, 0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn add_crossover_iir_produces_an_iir_record() {
+    use khaen_core::plan::PeqSection;
+    let section = |b0: f32| PeqSection {
+        b0,
+        b1: 0.0,
+        b2: 0.0,
+        a1: 0.0,
+        a2: 0.0,
+    };
+    let plan = PlanBuilder::new(config())
+        .set_matrix_identity(CHANNELS)
+        .add_crossover_iir(0, vec![section(1.0), section(0.5)], true)
+        .build()
+        .expect("build");
+    let crossover = plan.crossover.clone().expect("crossover");
+    assert_eq!(crossover.lanes, CHANNELS);
+    let filter = &crossover.filters[0];
+    assert!(filter.is_iir());
+    assert!(filter.coeffs.is_empty());
+    assert!(filter.invert);
+    assert_eq!(filter.biquads.len(), 2);
+    // IIR 记录必须能穿过 ABI 往返，且仍是 IIR。
+    let bytes = plan.encode();
+    let back = Plan::decode(&bytes).expect("decode");
+    let decoded = &back.crossover.unwrap().filters[0];
+    assert!(decoded.is_iir());
+    assert!(decoded.invert);
+    assert_eq!(decoded.lane, 0);
+    assert_eq!(decoded.biquads.len(), 2);
+}

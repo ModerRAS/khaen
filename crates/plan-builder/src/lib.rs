@@ -62,8 +62,8 @@ mod validate;
 pub use error::{BuildStage, PlanBuildError, PlanBuildErrorCode};
 
 use khaen_core::plan::{
-    ContentSection, CrossoverFilter, CrossoverSection, Fold, MatrixSection, Plan, ProtectionEntry,
-    ProtectionSection, RoutingSection,
+    ContentSection, CrossoverFilter, CrossoverSection, Fold, MatrixBand, MatrixSection, PeqSection,
+    Plan, ProtectionEntry, ProtectionSection, RoutingSection,
 };
 
 /// content 区段折叠表项数上限（ABI v3 的计数域是 u16）。
@@ -76,6 +76,9 @@ pub const MAX_CROSSOVER_FILTERS: usize = u16::MAX as usize;
 ///
 /// 与 khaen_core::plan 的解码器防护一致（超过它的方案 encode 得出来、decode 不回去）。
 pub const MAX_CROSSOVER_TAPS: usize = 1 << 20;
+
+/// 每 lane 的 IIR 分频 biquad 段数上限（与 host 准入默认值 `max_crossover_biquads_per_lane` 同口径）。
+pub const MAX_CROSSOVER_BIQUADS_PER_LANE: usize = 64;
 
 /// 矩阵系数总数上限。
 ///
@@ -334,6 +337,59 @@ impl PlanBuilder {
         crossover
             .filters
             .push(CrossoverFilter::fir(lane, coeffs.into()));
+        self
+    }
+
+    /// 追加一条 IIR 分频记录（LR4 等 biquad 级联）。
+    ///
+    /// `biquads` 按级联顺序排列，`a0` 必须已归一化；`invert` 是本 lane 支路的极性。
+    /// 与 [`Self::add_crossover_filter`] 同语义：crossover 缺席时以 `config.output_channels`
+    /// 为 lanes 建段再追加；同 lane 重复会在 build 报错。
+    pub fn add_crossover_iir(
+        mut self,
+        lane: u16,
+        biquads: impl Into<Vec<PeqSection>>,
+        invert: bool,
+    ) -> Self {
+        let channels = self.config.output_channels;
+        let crossover = self.crossover.get_or_insert_with(|| CrossoverSection {
+            lanes: channels,
+            filters: Vec::new(),
+        });
+        crossover
+            .filters
+            .push(CrossoverFilter::iir(lane, biquads.into(), invert));
+        self
+    }
+
+    /// 给 matrix 区段追加一条低频带（各自独立速率，结果在段内累加到主轴输出）。
+    ///
+    /// matrix 缺席时先建 identity 矩阵（lanes = `config.output_channels`）。
+    /// 带没有自己的行列数，沿用本段的 `rows`/`cols`；`coeffs` 长度必须是
+    /// `rows * cols * taps`，否则 build / 准入会拒绝。
+    pub fn add_matrix_band(
+        mut self,
+        decimation: u8,
+        interpolation: u8,
+        taps: u32,
+        coeffs: impl Into<Vec<f32>>,
+    ) -> Self {
+        let channels = self.config.output_channels;
+        let matrix = self.matrix.get_or_insert_with(|| identity_matrix(channels));
+        matrix.bands.push(MatrixBand {
+            decimation,
+            interpolation,
+            taps,
+            coeffs: coeffs.into(),
+        });
+        self
+    }
+
+    /// 清空 matrix 区段上的所有低频带（主轴不变）。
+    pub fn clear_matrix_bands(mut self) -> Self {
+        if let Some(matrix) = self.matrix.as_mut() {
+            matrix.bands.clear();
+        }
         self
     }
 

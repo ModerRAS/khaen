@@ -12,9 +12,9 @@ use khaen_core::plan::{
 use khaen_core::rt::{BLOCK_SIZES, SAMPLE_RATES_HZ};
 
 use crate::{
-    BuildStage, PlanBuildError, PlanBuildErrorCode, PlanBuilder, PlanConfig, MAX_CROSSOVER_FILTERS,
-    MAX_CROSSOVER_TAPS, MAX_FOLDS, MAX_MATRIX_COEFFICIENTS, MAX_PEQ_SECTIONS,
-    MAX_PROTECTION_ENTRIES, MAX_ROUTES,
+    BuildStage, PlanBuildError, PlanBuildErrorCode, PlanBuilder, PlanConfig,
+    MAX_CROSSOVER_BIQUADS_PER_LANE, MAX_CROSSOVER_FILTERS, MAX_CROSSOVER_TAPS, MAX_FOLDS,
+    MAX_MATRIX_COEFFICIENTS, MAX_PEQ_SECTIONS, MAX_PROTECTION_ENTRIES, MAX_ROUTES,
 };
 
 fn err(code: PlanBuildErrorCode, stage: BuildStage, detail: impl Into<String>) -> PlanBuildError {
@@ -159,11 +159,47 @@ fn validate_crossover(crossover: &CrossoverSection) -> Result<(), PlanBuildError
             ));
         }
         seen[lane] = true;
+        // IIR 记录：`coeffs` 必须为空、biquad 段数受上限约束（与 host 准入同口径）。
+        if filter.is_iir() {
+            if !filter.coeffs.is_empty() {
+                return Err(err(
+                    PlanBuildErrorCode::EmptyCrossoverFilter,
+                    BuildStage::Crossover,
+                    format!(
+                        "crossover IIR record for lane {} must not carry FIR taps",
+                        filter.lane
+                    ),
+                ));
+            }
+            if filter.biquads.len() > MAX_CROSSOVER_BIQUADS_PER_LANE {
+                return Err(err(
+                    PlanBuildErrorCode::CrossoverTapsTooLong,
+                    BuildStage::Crossover,
+                    format!(
+                        "crossover filter for lane {} has {} biquads, limit {}",
+                        filter.lane,
+                        filter.biquads.len(),
+                        MAX_CROSSOVER_BIQUADS_PER_LANE
+                    ),
+                ));
+            }
+            continue;
+        }
         if filter.coeffs.is_empty() {
             return Err(err(
                 PlanBuildErrorCode::EmptyCrossoverFilter,
                 BuildStage::Crossover,
                 format!("crossover filter for lane {} has no taps", filter.lane),
+            ));
+        }
+        if filter.invert {
+            return Err(err(
+                PlanBuildErrorCode::EmptyCrossoverFilter,
+                BuildStage::Crossover,
+                format!(
+                    "crossover FIR record for lane {} must not set polarity invert",
+                    filter.lane
+                ),
             ));
         }
         if filter.coeffs.len() > MAX_CROSSOVER_TAPS {
