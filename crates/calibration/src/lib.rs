@@ -56,6 +56,7 @@ pub mod closed_loop_run;
 pub mod crossover;
 pub mod deconvolve;
 pub mod delay_proposal;
+pub mod envelope;
 pub mod fir_plan;
 pub mod ir_distance;
 pub mod ir_extract;
@@ -72,6 +73,7 @@ pub mod plan_levels;
 pub mod plant;
 pub mod plant_audit;
 pub mod positions;
+pub mod recording;
 pub mod render_spec;
 pub mod rt60;
 pub mod single_point_bundle;
@@ -79,6 +81,7 @@ pub mod single_point_job;
 pub mod single_point_scene;
 pub mod spread;
 pub mod sweep;
+pub mod sweep_thd;
 pub mod warmup;
 pub mod wav;
 
@@ -121,6 +124,13 @@ pub use delay_proposal::{
     ExcludedChannel, ExclusionReason, ModalEqSection, RoutingCellEntry,
     MAX_MODAL_BANDS_PER_CHANNEL,
 };
+pub use envelope::{
+    compute_envelope, mimo_constraints, BandwidthProxyLimit, ConstraintSource,
+    EnvelopeConfig as SafetyEnvelopeConfig, EnvelopeCoverage, EnvelopeInput as SafetyEnvelopeInput,
+    EnvelopePoint as SafetyEnvelopePoint, LimitTier, MeasuredLimit, MimoBandConstraint,
+    MimoEnvelopeConstraints, MimoEnvelopeSource, NotRunReason as EnvelopeNotRunReason,
+    ProxyReason as EnvelopeProxyReason, SafetyEnvelope,
+};
 pub use fir_plan::{
     compile_fir_plan, CompiledFirPlan, FirPlanConfig, FirPlanError, LaneFir,
     BAD_INPUT as FIR_PLAN_BAD_INPUT, BUILD as FIR_PLAN_BUILD, CONFIG as FIR_PLAN_CONFIG,
@@ -134,6 +144,9 @@ pub use plan_levels::{
     FoldSumming, NotPredictable, NotPredictableReason, PlanLevelsError, PredictedLevelSet,
     PredictedLevels, PredictionNote, DEFAULT_CENTERS_HZ, TOOL_NAME as PLAN_LEVELS_TOOL_NAME,
 };
+pub use recording::{
+    RecordingError, RecordingProvenance, RetainedRecording, FLOAT_BITS as RECORDING_WAV_FLOAT_BITS,
+};
 pub use single_point_bundle::{
     build_bundle, design_digest, verify_bundle, write_bundle, BundleError, BundleFile, PlanBundle,
     Provenance, BUNDLE_SCHEMA, MANIFEST_SCHEMA, REPORT_SCHEMA,
@@ -145,5 +158,11 @@ pub use single_point_scene::{
 pub use spread::{
     band_spread, band_spread_oct, octave_smooth, percentile_linear, DEFAULT_SMOOTH_FRAC, MAG_FLOOR,
     SMOOTH_FALLBACK_INDEX, SMOOTH_MIN_HZ, SPREAD_HIGH_PERCENTILE, SPREAD_LOW_PERCENTILE,
+};
+pub use sweep_thd::{
+    analyze as analyze_sweep_thd, analyze_timeline as analyze_sweep_thd_timeline,
+    HarmonicComponent as ThdHarmonicComponent, HarmonicWindow as ThdHarmonicWindow,
+    SweepShape as ThdSweepShape, SweepThdAnalysis, SweepThdConfig, SweepThdError, ThdNotRunReason,
+    ThdPoint, ThdStatus,
 };
 pub use wav::{parse_wav, read_wav_file, Wav, WavError};
