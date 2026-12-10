@@ -136,6 +136,23 @@ pub(crate) struct MatrixStage {
     mode: MatrixMode,
     /// 行优先排列的格子（`rows * cols`），Identity 模式下为空。
     cells: Vec<MatrixCell>,
+    /// 低频带子矩阵：各自独立速率，结果累加到主轴输出。
+    bands: Vec<LowRateBand>,
+    /// 低频带累加用的临时输出平面（`rows * chunk_frames`）。
+    band_out: Vec<f32>,
+    /// 临时输出平面的行跨度（= `chunk_frames`）。
+    band_stride: usize,
+}
+
+/// 低频带子矩阵：独立速率、独立历史，输出累加到主轴输出。
+#[derive(Debug)]
+struct LowRateBand {
+    /// 低速率域的每格抽头数。
+    taps: usize,
+    /// 行优先排列的格子（`rows * cols`）。
+    cells: Vec<MatrixCell>,
+    /// 抽取 / 插值状态。
+    low: LowRateState,
 }
 
 impl MatrixStage {
@@ -206,6 +223,67 @@ impl MatrixStage {
                 "matrix decimation must divide the processing chunk size",
             ));
         }
+        let cells = Self::build_cells(&section.coeffs, rows, cols, taps);
+        // 低频带：与主矩阵共用 rows/cols，各自独立速率；结果在 process 里累加到主轴输出。
+        let mut bands = Vec::with_capacity(section.bands.len());
+        for band in &section.bands {
+            let band_taps = band.taps as usize;
+            if band_taps == 0 {
+                return Err(CompileError::InvalidSection(
+                    "matrix band taps must be positive",
+                ));
+            }
+            let band_expected = rows
+                .checked_mul(cols)
+                .and_then(|cells| cells.checked_mul(band_taps))
+                .ok_or(CompileError::InvalidSection(
+                    "matrix band coefficient count overflow",
+                ))?;
+            if band.coeffs.len() != band_expected {
+                return Err(CompileError::InvalidSection(
+                    "matrix band coefficient count mismatch",
+                ));
+            }
+            for coeff in &band.coeffs {
+                if !coeff.is_finite() {
+                    return Err(CompileError::NonFiniteCoefficient("matrix band"));
+                }
+            }
+            let band_decimation = usize::from(band.decimation);
+            let band_interpolation = usize::from(band.interpolation);
+            if band_decimation == 0 || band_interpolation == 0 {
+                return Err(CompileError::InvalidSection(
+                    "matrix band decimation and interpolation must be positive",
+                ));
+            }
+            if band_decimation > MAX_MATRIX_RATE_FACTOR
+                || band_interpolation > MAX_MATRIX_RATE_FACTOR
+            {
+                return Err(CompileError::UnsupportedRates {
+                    decimation: band.decimation,
+                    interpolation: band.interpolation,
+                });
+            }
+            if band_decimation != band_interpolation {
+                return Err(CompileError::UnsupportedRates {
+                    decimation: band.decimation,
+                    interpolation: band.interpolation,
+                });
+            }
+            if band_decimation > 1 && !is_multiple(chunk_frames, band_decimation) {
+                return Err(CompileError::InvalidSection(
+                    "matrix band decimation must divide the processing chunk size",
+                ));
+            }
+            let band_cells = Self::build_cells(&band.coeffs, rows, cols, band_taps);
+            let band_low = Self::compile_low_rate(band_decimation, cols, rows, chunk_frames)?;
+            bands.push(LowRateBand {
+                taps: band_taps,
+                cells: band_cells,
+                low: band_low,
+            });
+        }
+        let band_out = vec![0.0f32; rows * chunk_frames];
         // identity 判据：rows == cols、taps == 1、对角 1.0 其余 0（只在全速率形态成立）。
         let identity = decimation == 1
             && rows == cols
@@ -224,25 +302,10 @@ impl MatrixStage {
                 taps,
                 mode: MatrixMode::Identity,
                 cells: Vec::new(),
+                bands,
+                band_out,
+                band_stride: chunk_frames,
             });
-        }
-        let mut cells = Vec::with_capacity(rows * cols);
-        for row in 0..rows {
-            for col in 0..cols {
-                let base = (row * cols + col) * taps;
-                let coeffs = section.coeffs[base..base + taps].to_vec();
-                let silent = coeffs.iter().all(|coeff| *coeff == 0.0);
-                let hist = if silent {
-                    Vec::new()
-                } else {
-                    vec![0.0f32; taps - 1]
-                };
-                cells.push(MatrixCell {
-                    coeffs,
-                    hist,
-                    silent,
-                });
-            }
         }
         let mode = if decimation == 1 {
             MatrixMode::FullRate
@@ -260,7 +323,33 @@ impl MatrixStage {
             taps,
             mode,
             cells,
+            bands,
+            band_out,
+            band_stride: chunk_frames,
         })
+    }
+
+    /// 把一段行优先系数切成格子（静音格子不分配历史）。
+    fn build_cells(coeffs: &[f32], rows: usize, cols: usize, taps: usize) -> Vec<MatrixCell> {
+        let mut cells = Vec::with_capacity(rows * cols);
+        for row in 0..rows {
+            for col in 0..cols {
+                let base = (row * cols + col) * taps;
+                let cell_coeffs = coeffs[base..base + taps].to_vec();
+                let silent = cell_coeffs.iter().all(|coeff| *coeff == 0.0);
+                let hist = if silent {
+                    Vec::new()
+                } else {
+                    vec![0.0f32; taps - 1]
+                };
+                cells.push(MatrixCell {
+                    coeffs: cell_coeffs,
+                    hist,
+                    silent,
+                });
+            }
+        }
+        cells
     }
 
     /// 编译低速率域：每列一个抽取器、每行一个插值器，并一次性分配低速率平面。
@@ -334,10 +423,14 @@ impl MatrixStage {
             taps,
             mode,
             cells,
+            bands,
+            band_out,
+            band_stride,
         } = self;
         let rows = *rows;
         let cols = *cols;
         let taps = *taps;
+        let band_stride = *band_stride;
         match mode {
             MatrixMode::Identity => {
                 let mut lane = 0;
@@ -353,6 +446,38 @@ impl MatrixStage {
             MatrixMode::LowRate(low) => {
                 Self::low_rate_matrix(cells, low, cols, rows, taps, input, output, stride, frames);
             }
+        }
+        // 低频带：各自跑一遍低速率域，结果**累加**到主轴输出（不覆盖主轴已有的内容）。
+        // 这是「低通支路走矩阵、高通支路直通、两路在多路矩阵段内求和」的落点：
+        // 路由段禁止两条 lane 汇到同一个 DAC，所以求和只能发生在段内。
+        let mut index = 0;
+        while index < bands.len() {
+            {
+                let band = &mut bands[index];
+                Self::low_rate_matrix(
+                    &mut band.cells,
+                    &mut band.low,
+                    cols,
+                    rows,
+                    band.taps,
+                    input,
+                    band_out,
+                    band_stride,
+                    frames,
+                );
+            }
+            let mut row = 0;
+            while row < rows {
+                let source = &band_out[row * band_stride..row * band_stride + frames];
+                let target = &mut output[row * stride..row * stride + frames];
+                let mut frame = 0;
+                while frame < frames {
+                    target[frame] += source[frame];
+                    frame += 1;
+                }
+                row += 1;
+            }
+            index += 1;
         }
     }
 
