@@ -17,7 +17,6 @@ import { systemInfoState, refreshSystemInfo } from '@/stores/system'
 import { statusState, refreshStatus } from '@/stores/status'
 import { ApiClient, ApiError } from '@/api/client'
 import { controlEngine, createSystemApi, fetchCoeffJson, formatVersionLabel, versionConsistency } from '@/api/system'
-import { abortControlDraft, commitControlDraft, controlState, prepareMode } from '@/stores/control'
 import type { RunMode } from '@/api/control'
 
 const { t } = useI18n({ useScope: 'global' })
@@ -71,6 +70,13 @@ const services = computed(() => {
 
 const devices = computed(() => info.value?.devices ?? [])
 
+/** khaen-rt-host 进程的真实状态（来自 /api/system/info.services），null 表示没上报。 */
+const engineProcess = computed<string>(() => {
+  const state = info.value?.services?.rt_host
+  if (state === undefined || state === null || state.active === null) return t('sysV2.unknown')
+  return state.active ? 'active' : 'inactive'
+})
+
 /** 设备行：没运行时不展示通道/速率，显示「未运行」——避免把上一次的数值当成现在的。 */
 function deviceChannels(device: { channels: number | null; rates: number[] | null }): string {
   if (engineOff.value) return t('sysV2.notRunning')
@@ -88,51 +94,33 @@ async function switchMode(target: RunMode): Promise<void> {
   if (switching.value || target === engineState.value) return
   switching.value = true
   modeTarget.value = target
+  const action = target === 'aes67' ? 'start' : 'stop'
   try {
-    // 第一步：提交模式配置（两阶段，失败即 abort，不动进程）
-    const draft = await prepareMode(target)
-    if (draft === null) {
-      ElMessage.error(t('sysV2.modeFailed', { reason: controlState.error?.detail ?? controlState.error?.code ?? 'prepare' }))
+    // 只走 POST /api/system/engine（surface=mode 不再使用）；结果是唯一事实来源
+    const ack = await controlEngine(client, action)
+    stepConfig.value = null
+    if (!ack.ok) {
+      stepEngine.value = t('sysV2.modeStepEngineNot', { reason: ack.reason ?? t('sysV2.unknown') })
+      ElMessage.error(t('sysV2.engineFailed', { reason: ack.reason ?? t('sysV2.unknown') }))
       return
     }
-    const ack = await commitControlDraft()
-    if (ack === null) {
-      stepConfig.value = null
-      await abortControlDraft()
-      ElMessage.error(t('sysV2.modeFailed', { reason: controlState.error?.detail ?? controlState.error?.code ?? 'commit' }))
-      return
-    }
-    stepConfig.value = t('sysV2.modeStepConfigDone', { mode: target })
-    // 第二步：真正启停 khaen-rt-host；失败原样显示 daemon 给的 reason，不写「已全部生效」
-    const action = target === 'aes67' ? 'start' : 'stop'
-    try {
-      const engineAck = await controlEngine(client, action)
-      await reload()
-      if (!engineAck.ok) {
-        stepEngine.value = t('sysV2.modeStepEngineNot', { reason: engineAck.reason ?? t('sysV2.unknown') })
-        ElMessage.error(t('sysV2.engineFailed', { reason: engineAck.reason ?? t('sysV2.unknown') }))
-        return
-      }
-      stepEngine.value = t('sysV2.modeStepEngineDone', { action })
-      const now = engineState.value ?? t('sysV2.unknown')
-      ElMessage.success(t('sysV2.modeDone', { mode: target, state: now }))
-    } catch (cause) {
-      await reload()
-      if (cause instanceof ApiError && cause.status === 403) {
-        stepEngine.value = t('sysV2.engineUnsupported')
-        ElMessage.error(t('sysV2.engineUnsupported'))
-      } else if (cause instanceof ApiError) {
-        stepEngine.value = t('sysV2.modeStepEngineNot', { reason: cause.message })
-        const details = typeof cause.details === 'object' && cause.details !== null ? (cause.details as Record<string, unknown>) : {}
-        const reason = typeof details.reason === 'string' ? details.reason : cause.message
-        ElMessage.error(t('sysV2.engineFailed', { reason }))
-      } else {
-        stepEngine.value = t('sysV2.modeStepEngineNot', { reason: String(cause) })
-        ElMessage.error(t('sysV2.engineFailed', { reason: String(cause) }))
-      }
-    }
+    stepEngine.value = t('sysV2.modeStepEngineDone', { action })
+    await reload()
+    ElMessage.success(t('sysV2.modeDone', { mode: target, state: engineState.value ?? t('sysV2.unknown') }))
   } catch (cause) {
-    ElMessage.error(t('sysV2.modeFailed', { reason: cause instanceof ApiError ? cause.message : String(cause) }))
+    await reload()
+    if (cause instanceof ApiError && cause.status === 403) {
+      stepEngine.value = t('sysV2.engineUnsupported')
+      ElMessage.error(t('sysV2.engineUnsupported'))
+    } else if (cause instanceof ApiError) {
+      const details = typeof cause.details === 'object' && cause.details !== null ? (cause.details as Record<string, unknown>) : {}
+      const reason = typeof details.reason === 'string' ? details.reason : cause.message
+      stepEngine.value = t('sysV2.modeStepEngineNot', { reason })
+      ElMessage.error(t('sysV2.engineFailed', { reason }))
+    } else {
+      stepEngine.value = t('sysV2.modeStepEngineNot', { reason: String(cause) })
+      ElMessage.error(t('sysV2.engineFailed', { reason: String(cause) }))
+    }
   } finally {
     switching.value = false
     modeTarget.value = null
@@ -274,7 +262,7 @@ onMounted(() => {
 
     <section class="k-card mode">
       <div class="k-between">
-        <h3>{{ t('sysV2.modeTitle') }}</h3>
+        <h3>{{ t('sysV2.engineCardTitle') }}</h3>
         <span class="k-small k-dim">{{ t('sysV2.modeWritable') }}</span>
       </div>
       <p class="k-small k-dim">{{ t('sysV2.modeHint') }}</p>
@@ -301,6 +289,10 @@ onMounted(() => {
       <p v-if="stepConfig" class="k-small step">{{ stepConfig }}</p>
       <p v-if="stepEngine" class="k-small step">{{ stepEngine }}</p>
       <div class="facts">
+        <div>
+          <div class="t">{{ t('sysV2.engineProcess') }}</div>
+          <div class="v">{{ engineProcess }}</div>
+        </div>
         <div>
           <div class="t">{{ t('sysV2.engineState') }}</div>
           <div class="v">{{ engineState ?? t('sysV2.unknown') }}</div>
