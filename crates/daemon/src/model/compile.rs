@@ -653,7 +653,10 @@ fn compile_lanes(
                 ..LanePlan::default()
             };
             // 通道没建模也要把该 lane 的模态段接上（否则 22 路里没写过的通道会静默丢校准）。
-            plan.peq = modal_at(lane);
+            // 这条路径绕过 iir_peq，所以稳定性校验必须在这里也做一次（同一条防线，两个入口）。
+            let modal = modal_at(lane);
+            check_modal_stable(&modal, &format!("lane {lane}"))?;
+            plan.peq = modal;
             plans[usize::from(lane)] = plan;
             continue;
         };
@@ -750,6 +753,10 @@ fn lane_plan(
         d_self: 0,
     };
     let modal = modal.unwrap_or(&[]);
+    // 模态段来自外部校准产物，**在这个入口统一做稳定性校验**：
+    // 下面三条路径（无设计 / FIR / IIR）都会把 modal 原样接进 plan.peq，
+    // 漏掉任何一条，一个 |a2| >= 1 的段就能一路进 plan 让 DF-I 发散（引擎不查稳定性）。
+    check_modal_stable(modal, &channel.id)?;
     let Some(design) = &channel.design else {
         plan.peq = modal.to_vec();
         return Ok(plan);
@@ -881,6 +888,11 @@ fn iir_peq(
         }
     }
     // 校准模态 EQ：HPF/DC blocker 之后、LPF 之前（系数原样来自校准产物）。
+    //
+    // 稳定性必须在这里同样检查：模态段来自**外部产物**（校准产物里的 modal_eq.channels[].bands），
+    // 产物校验只查「是不是有限数」，不查极点；一个 |a2| >= 1 的段会让 DF-I 递归发散，
+    // 而引擎侧不查（见 check_stable 注释）。所以编译期是最后一道防线。
+    // 稳定性已在 lane_plan 入口统一校验（见 check_modal_stable 的说明）。
     sections.extend_from_slice(modal);
     // LP 分支 = 分频段放最后（校准 PEQ -> LPF）。
     if design.lpf_hz > 0.0 {
@@ -1040,6 +1052,17 @@ fn biquad(f0: f64, q: f64, sample_rate: f64, highpass: bool) -> Result<PeqSectio
         a1: (a1 / a0) as f32,
         a2: (a2 / a0) as f32,
     })
+}
+
+/// 校准模态段的稳定性自检（外部产物 → 编译期最后一道防线）。
+///
+/// 两个入口都必须过这里：`lane_plan -> iir_peq`（通道已建模），以及
+/// `compile_lanes` 里「通道没建模、模态段直接挂到 plan.peq」的那条路径。
+fn check_modal_stable(modal: &[PeqSection], channel_id: &str) -> Result<(), CompileError> {
+    for (index, band) in modal.iter().enumerate() {
+        check_stable(band, channel_id, &format!("modal_eq[{index}]"))?;
+    }
+    Ok(())
 }
 
 /// 稳定性自检（引擎不查）：|a2| < 1 且 |a1| < 1 + |a2|。
@@ -1730,5 +1753,51 @@ mod tests {
         let content = plan.content.as_ref().expect("content");
         assert_eq!(content.folds.len(), 1);
         assert_eq!(content.folds[0].dst, 1);
+    }
+
+    /// 模态段来自**外部校准产物**：不稳定系数必须在编译期被拒，
+    /// 不能一路进 plan 让 DF-I 递归发散（引擎侧不查稳定性）。
+    #[test]
+    fn unstable_modal_band_never_reaches_the_plan() {
+        let model = Model::empty(2);
+        let config = CompileConfig {
+            block_frames: 128,
+            sample_rate: 48_000,
+            input_channels: 2,
+            dac_channels: 2,
+            streams: Vec::new(),
+            calibration: None,
+        };
+        let mut lanes: BTreeMap<u16, Vec<PeqSection>> = BTreeMap::new();
+        lanes.insert(
+            0,
+            vec![PeqSection {
+                b0: 1.0,
+                b1: 0.0,
+                b2: 0.0,
+                a1: 0.0,
+                a2: 1.2,
+            }],
+        );
+        let error = compile_lanes(&model, &config, 2, Some(&lanes))
+            .expect_err("an unstable modal band must be rejected at compile time");
+        let text = format!("{error:?}");
+        assert!(text.contains("modal_eq[0]"), "{text}");
+
+        // 稳定的一段可以通过，而且真的进了该 lane 的 peq。
+        let mut stable_lanes: BTreeMap<u16, Vec<PeqSection>> = BTreeMap::new();
+        stable_lanes.insert(
+            0,
+            vec![PeqSection {
+                b0: 1.0,
+                b1: 0.0,
+                b2: 0.0,
+                a1: -0.5,
+                a2: 0.2,
+            }],
+        );
+        let (_, plans) =
+            compile_lanes(&model, &config, 2, Some(&stable_lanes)).expect("stable band is fine");
+        assert_eq!(plans[0].peq.len(), 1);
     }
 }
