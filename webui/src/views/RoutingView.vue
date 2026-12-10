@@ -1,1344 +1,539 @@
 <script setup lang="ts">
 /**
- * 路由矩阵页（task-68）——「输入 → 矩阵域 → DAC 输出」只读诊断 + lane → DAC 可编辑两阶段。
+ * 路由矩阵页（终版设计 prototype-v2/routing.html）。
  *
- * 当前值（唯一来源）：GET /api/channels 的 mapping（daemon 在 prepare/upload 时记录的方案 routing
- * 镜像，不是数据面实时回读）；页面标注来源/语义/版本/读取时间。mapping=null 时显示「当前值未知」+
- * 原因，不用 dac_map / 旧值 / 默认值冒充当前值（docs/API.md §5 末条、§9.7、§11 G3/G6）。
- * mapping 非 null 时预填编辑表（lane → 0-based DAC）。speaker_roles 是 /api/channels 的【加法】字段
- * （§12.2，后端已实现）：有就原样显示 canonical 角色，没有/null 就不显示，不编造。
+ * 结构：页头（可编辑标记）→ 工具条（预设 / 展开 / 折叠 / 还原 / 应用）→ 交互提示 → 矩阵卡片。
+ * 矩阵：行按流折叠（点流名展开通道），列按用途分组（主声道 / 低音炮 / 未使用）。
+ * 交互：滚轮调增益 · Alt+单击断开 · 右键菜单。
  *
- * 可编辑两阶段（写入口复用控制面，docs/API.md §1/§4）：
- * - 本地 validateRoutingPatch（api/control.ts；本页再补 dac 上界）校验；
- * - POST /api/surface {surface:"routing", data:{routes, dac_channels?}} → stores/control.prepareRouting；
- * - DraftReview 展示可选回执（changed/diff/current/target/admission… 缺失显示「服务端未上报」）；
- * - POST /api/commit {engine_token} 生效 / POST /api/abort {engine_token} 丢弃；
- * - 409 no_base_plan 引导先 prepare+commit 方案；engine_token_invalid 由 control store 清草稿并提示；
- *   501/503 显示原因、不假成功；401 交给会话 store。
- *
- * 只读诊断仍保留 /api/status + /api/channels + /api/plan/history 摘要。
+ * 写入纪律（与 API-SPEC 一致）：
+ * - 编辑先进本地草稿（pending），点「应用」才一次提交，避免滚轮每档都打网络；
+ * - PUT 是**整表替换**：提交时先 GET 全表再合并 delta，带 expected_version；409 自动重读重放；
+ * - cells 是唯一事实：没有条目 = 没有路由，空表合法（全静音）。
  */
-import { computed, reactive, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
-import { Delete, Plus, Refresh } from '@element-plus/icons-vue'
-import PageHeader from '@/components/PageHeader.vue'
-import PanelCard from '@/components/PanelCard.vue'
-import StatRow from '@/components/StatRow.vue'
-import StatusBadge from '@/components/StatusBadge.vue'
-import TruthTag from '@/components/TruthTag.vue'
-import DraftReview from '@/components/control/DraftReview.vue'
-import RoutingMatrixPanel from '@/components/routing/RoutingMatrixPanel.vue'
-import ControlErrorNotice from '@/components/control/ControlErrorNotice.vue'
-import { useStatusPolling } from '@/composables/useStatusPolling'
-import { isStatusStale, reasonForPath, runStateKind, runStateLabelKey } from '@/api/status'
-import { MOTU_KNOWN_OUTPUT_NUMBERS, motuOutputLabelKey } from '@/api/channels'
+import { ApiClient, ApiError } from '@/api/client'
 import {
-  buildPlanSummary,
-  buildRoutingChain,
-  currentRoutingSource,
-  reasonForRoutingChannelsPath,
-  speakerRoleForDac,
-  validateRoutingDraft
-} from '@/api/routing'
-import type { ControlCommitAck, ControlDraft } from '@/api/control'
-import {
-  createInitialRoutingEditorState,
-  createRoutingEditorController,
-  loadRouting,
-  refreshRouting,
-  routingState
-} from '@/stores/routing'
-import {
-  abortControlDraft,
-  commitControlDraft,
-  controlState,
-  prepareRouting
-} from '@/stores/control'
-import { ensureMeta, metaCapabilityReason, metaSurfaceState } from '@/stores/meta'
-import { formatClock, formatInteger, formatTimestamp, shortenId } from '@/utils/format'
-import type { StatusKind } from '@/types/ui'
+  applyRoutingPreset,
+  fetchRouting,
+  writeCellsRebase,
+  type RoutingCell,
+  type RoutingMatrix,
+  type RoutingPresetName
+} from '@/api/routingMatrix'
+import { fetchChannelAttrs } from '@/api/channelAttrs'
 
-const { t, locale } = useI18n({ useScope: 'global' })
-const router = useRouter()
-const { state: statusState, refresh: refreshStatus } = useStatusPolling()
+const { t } = useI18n({ useScope: 'global' })
+const client = new ApiClient()
 
-const localeId = computed(() => (locale.value === 'en-US' ? 'en-US' : 'zh-CN'))
-const data = computed(() => statusState.data)
-const channels = computed(() => routingState.channels)
-const channelsError = computed(() => routingState.channelsError)
-const history = computed(() => routingState.history)
-const historyError = computed(() => routingState.historyError)
-const refreshing = computed(() => routingState.refreshing || statusState.refreshing)
+const matrix = ref<RoutingMatrix | null>(null)
+const roles = ref(new Map<string, string>())
+const loading = ref(false)
+const error = ref<string | null>(null)
+const applying = ref(false)
+const openStreams = ref(new Set<string>())
 
-const chain = computed(() => buildRoutingChain(data.value, channels.value))
-const plan = computed(() => buildPlanSummary(data.value, channels.value, history.value))
-const currentSource = computed(() =>
-  currentRoutingSource(channels.value, data.value?.readback ?? null)
-)
-
-const statusFatal = computed(() => statusState.phase === 'error' && data.value === null)
-const channelsFatal = computed(
-  () => routingState.channelsPhase === 'error' && channels.value === null && channelsError.value !== null
-)
-/** 有任一侧事实来源就渲染诊断卡片（另一侧缺失按字段「未接入」）。 */
-const hasFacts = computed(() => data.value !== null || channels.value !== null)
-
-/* ------------------------------------------------------------- 格式化工具 */
-
-function intText(value: number | null | undefined): string | null {
-  return formatInteger(value ?? null, localeId.value)
+interface PendingCell {
+  in_channel: string
+  out_channel: string
+  gain_db: number
+  connected: boolean
 }
 
-function timeText(iso: string | null): string | null {
-  return formatTimestamp(iso, localeId.value)
+const pending = ref(new Map<string, PendingCell>())
+
+/** 预设按钮顺序与 API 的 preset 名一一对应（不另起名字，避免"按钮名 ≠ 实际写入"）。 */
+/** 预设按钮与 API preset 名一一对应（按钮名 = 实际写入的预设，不另起名字）。 */
+const PRESETS: Array<{ name: RoutingPresetName; key: string }> = [
+  { name: 'center_downmix', key: 'routingV2.presetCenter' },
+  { name: 'lfe_assign', key: 'routingV2.presetLfe' },
+  { name: 'fanout', key: 'routingV2.presetFanout' }
+]
+
+function cellKey(input: string, output: string): string {
+  return input + '|' + output
 }
 
-function clockText(epochMs: number | null): string | null {
-  return formatClock(epochMs, localeId.value)
+/** 服务端值。 */
+function serverCell(input: string, output: string): { gain: number | null; connected: boolean } {
+  const hit = matrix.value?.cells.find((cell) => cell.in_channel === input && cell.out_channel === output)
+  return hit ? { gain: hit.gain_db, connected: hit.connected } : { gain: null, connected: false }
 }
 
-/** 通道映射数组 → "0, 1"；null 项显示「—」（不编造 0）。 */
-function mapText(map: ReadonlyArray<number | null> | null): string | null {
-  if (map === null || map.length === 0) {
-    return null
-  }
-  return map.map((value) => (value === null ? t('common.dash') : String(value))).join(', ')
+/** 显示值 = 草稿优先。 */
+function shown(input: string, output: string): { gain: number | null; connected: boolean } {
+  const draft = pending.value.get(cellKey(input, output))
+  return draft ? { gain: draft.gain_db, connected: draft.connected } : serverCell(input, output)
 }
 
-function sourceText(source: 'sdp' | 'manual' | null): string | null {
-  if (source === 'sdp') {
-    return t('routing.chain.input.sourceSdp')
-  }
-  if (source === 'manual') {
-    return t('routing.chain.input.sourceManual')
-  }
-  return null
+function hasDraft(): boolean {
+  return pending.value.size > 0
 }
 
-function statusReason(path: string): string | null {
-  return reasonForPath(data.value, path)
+function markDraft(next: PendingCell): void {
+  const copy = new Map(pending.value)
+  copy.set(cellKey(next.in_channel, next.out_channel), next)
+  pending.value = copy
 }
 
-function channelsReason(path: string): string | null {
-  return reasonForRoutingChannelsPath(channels.value, path)
+function clearDraft(): void {
+  pending.value = new Map()
 }
 
-/** /api/channels 整体不可用时的兜底原因（字段级 reason 缺失时用）。 */
-const noChannelsReason = computed(() =>
-  channelsError.value !== null ? t(channelsError.value.i18nKey) : t('routingEdit.current.sourceUnknown')
-)
+/* ------------------------------------------------------------ 行：按流 */
 
-const lastUpdateText = computed(() => {
-  if (routingState.loadedAt === null) {
-    return t('routing.updated.never')
-  }
-  const time = clockText(routingState.loadedAt)
-  return time === null ? t('routing.updated.never') : t('routing.updated.last', { time })
-})
-
-/** 当前值未知时的原因（后端 reasons 优先，其次本地化兜底；不得编造原因）。 */
-const currentUnknownReason = computed<string>(() => {
-  const source = currentSource.value
-  if (source.reason !== null) {
-    return source.reason
-  }
-  if (channels.value === null && channelsError.value !== null) {
-    return t(channelsError.value.i18nKey)
-  }
-  return t('routingEdit.current.unknownReason')
-})
-
-/* ------------------------------------------------------------ 顶部状态带 */
-
-const hostLinkBadge = computed<{ kind: StatusKind; value: string }>(() => {
-  const current = data.value
-  if (current === null) {
-    return { kind: 'unknown', value: t('routing.band.hostLinkUnknown') }
-  }
-  if (isStatusStale(current)) {
-    return {
-      kind: current.host_link.connected === false ? 'faulted' : 'muted',
-      value: t('routing.band.hostLinkStale')
-    }
-  }
-  if (current.host_link.connected === true) {
-    return { kind: 'running', value: t('routing.band.hostLinkOk') }
-  }
-  return { kind: 'unknown', value: t('routing.band.hostLinkUnknown') }
-})
-
-const runStateBadge = computed<{ kind: StatusKind; value: string | undefined }>(() => {
-  if (data.value === null) {
-    return { kind: 'unknown', value: undefined }
-  }
-  const key = runStateLabelKey(data.value.state)
-  return {
-    kind: runStateKind(data.value.state),
-    value: key !== null ? t(key) : data.value.state.value ?? undefined
-  }
-})
-
-const planVersionText = computed(() => {
-  const version = plan.value.version
-  return version === null ? null : 'v' + (intText(version) ?? String(version))
-})
-
-const matrixLanesText = computed(() => intText(chain.value.matrix.lanes.value))
-const outputChannelsText = computed(() => intText(chain.value.output.channels.value))
-const routedLanesText = computed(() => intText(chain.value.matrix.routedLanes.value))
-
-const knownLabelsText = computed(() =>
-  MOTU_KNOWN_OUTPUT_NUMBERS.map(
-    (channel) => channel + ' ' + t(motuOutputLabelKey(channel) ?? 'routing.lanes.unknownLabel', { channel })
-  ).join(' / ')
-)
-
-/* ------------------------------------------------------------------ 告警 */
-
-interface NoticeBanner {
-  tone: 'warn' | 'danger' | 'info'
-  text: string
-}
-
-const notices = computed<NoticeBanner[]>(() => {
-  const banners: NoticeBanner[] = []
-  if (statusState.error !== null) {
-    banners.push({
-      tone: 'warn',
-      text: t('routing.notice.statusRefreshFailed', { message: t(statusState.error.i18nKey) })
-    })
-  }
-  if (data.value !== null && isStatusStale(data.value)) {
-    banners.push({ tone: 'warn', text: t('routing.notice.hostLinkDown') })
-  }
-  if (channelsError.value !== null && channels.value !== null) {
-    banners.push({
-      tone: 'warn',
-      text: t('routing.notice.channelsRefreshFailed', { message: t(channelsError.value.i18nKey) })
-    })
-  }
-  if (historyError.value !== null) {
-    banners.push({
-      tone: 'info',
-      text: t('routing.notice.historyUnavailable', { message: t(historyError.value.i18nKey) })
-    })
-  }
-  if (data.value !== null && data.value.plan.version === null && data.value.plan.graph_id === null) {
-    banners.push({ tone: 'info', text: t('routing.notice.noPlan') })
-  }
-  return banners
-})
-
-/* ------------------------------------------------------------ 卡片真实性标签 */
-
-const chainTruth = computed(() =>
-  chain.value.input.channels.value !== null ||
-  chain.value.matrix.lanes.value !== null ||
-  chain.value.output.channels.value !== null
-    ? ('actual' as const)
-    : ('notWired' as const)
-)
-
-const planTruth = computed(() =>
-  plan.value.version !== null ||
-  plan.value.latencySamples !== null ||
-  plan.value.graphId !== null
-    ? ('actual' as const)
-    : ('notWired' as const)
-)
-
-const notWiredTruth = computed(() => (hasFacts.value ? ('actual' as const) : ('notWired' as const)))
-
-const notWiredEntries = computed<Array<{ source: string; path: string; reason: string }>>(() => {
-  const entries: Array<{ source: string; path: string; reason: string }> = []
-  for (const entry of channels.value?.not_wired ?? []) {
-    entries.push({ source: t('routing.notWired.source.channels'), path: entry.path, reason: entry.reason })
-  }
-  for (const entry of data.value?.not_wired ?? []) {
-    entries.push({ source: t('routing.notWired.source.status'), path: entry.path, reason: entry.reason })
-  }
-  return entries
-})
-
-/* ------------------------------------------------- 当前值来源（只读诊断卡） */
-
-interface KvRow {
+interface StreamGroup {
+  id: string
   label: string
-  value: string | null
-  copy?: string | null
-  reason?: string | null
-  tone?: 'ok' | 'warn' | 'bad' | null
+  source: string
+  inputs: Array<{ id: string; label: string; index: number | null }>
 }
 
-const routingKnownText = computed(() => {
-  const known = currentSource.value.routingKnown
-  if (known === null) {
-    return null
+const streams = computed<StreamGroup[]>(() => {
+  const groups = new Map<string, StreamGroup>()
+  for (const input of matrix.value?.inputs ?? []) {
+    const source = input.source ?? ''
+    const streamId = source.includes(':') ? source.slice(0, source.lastIndexOf(':')) : source
+    const id = streamId.length > 0 ? streamId : 'content'
+    const existing = groups.get(id)
+    const entry = { id: input.id, label: input.label ?? input.id, index: null as number | null }
+    if (existing) {
+      existing.inputs.push(entry)
+    } else {
+      groups.set(id, {
+        id,
+        label: id === 'content' ? t('routingV2.noStream') : id,
+        source,
+        inputs: [entry]
+      })
+    }
   }
-  return known ? t('common.yes') : t('common.no')
+  return [...groups.values()]
 })
 
-const currentRows = computed<KvRow[]>(() => {
-  const source = currentSource.value
-  const readbackSource = data.value?.readback?.source ?? t('common.dash')
-  return [
-    {
-      label: t('routingEdit.current.source'),
-      value: source.known
-        ? source.source === 'base_plan'
-          ? t('routingEdit.current.sourceBasePlan', { source: readbackSource })
-          : t('routingEdit.current.sourceValue')
-        : t('routingEdit.current.sourceUnknown'),
-      reason: source.known ? null : currentUnknownReason.value
-    },
-    {
-      label: t('routingEdit.current.semantics'),
-      value: source.known
-        ? source.source === 'base_plan'
-          ? t('routingEdit.current.semanticsBasePlan')
-          : t('routingEdit.current.semanticsValue')
-        : null,
-      reason: source.known ? null : currentUnknownReason.value
-    },
-    {
-      label: t('routingEdit.current.planVersion'),
-      value: intText(source.planVersion),
-      reason: source.planVersion === null ? (channelsReason('plan') ?? currentUnknownReason.value) : null
-    },
-    {
-      label: t('routingEdit.current.graphId'),
-      value: shortenId(source.planGraphId, 10, 6),
-      copy: source.planGraphId,
-      reason: source.planGraphId === null ? (channelsReason('plan') ?? currentUnknownReason.value) : null
-    },
-    {
-      label: t('routingEdit.current.dacChannels'),
-      value: intText(source.dacChannels),
-      reason: source.dacChannels === null ? channelsReason('output.channels') : null
-    },
-    {
-      label: t('routingEdit.current.routes'),
-      value: source.rows === null ? null : String(source.rows.length),
-      reason: source.rows === null ? (channelsReason('mapping') ?? currentUnknownReason.value) : null
-    },
-    {
-      label: t('routingEdit.current.routingKnown'),
-      value: routingKnownText.value,
-      reason: routingKnownText.value === null ? channelsReason('plan') : null
-    },
-    {
-      label: t('routingEdit.current.readAt'),
-      value: clockText(routingState.loadedAt),
-      reason: routingState.loadedAt === null ? t('routing.updated.never') : null
+function streamConnected(group: StreamGroup): number {
+  let count = 0
+  for (const input of group.inputs) {
+    for (const output of matrix.value?.outputs ?? []) {
+      if (shown(input.id, output).connected) {
+        count += 1
+      }
     }
-  ]
-})
+  }
+  return count
+}
 
-/* ------------------------------------------------------------- 编辑草稿 */
+function toggleStream(id: string): void {
+  const next = new Set(openStreams.value)
+  if (next.has(id)) {
+    next.delete(id)
+  } else {
+    next.add(id)
+  }
+  openStreams.value = next
+}
 
-const editorState = reactive(createInitialRoutingEditorState())
-const editor = createRoutingEditorController(editorState, { current: () => currentSource.value })
+function expandAll(): void {
+  openStreams.value = new Set(streams.value.map((group) => group.id))
+}
 
-/** 刷新时若草稿未被手动编辑，则重新用当前值预填；手动编辑过的草稿不被刷新覆盖。 */
-watch(
-  () => routingState.channels,
-  () => {
-    if (!editorState.dirty) {
-      editor.prefill()
+function collapseAll(): void {
+  openStreams.value = new Set()
+}
+
+/* --------------------------------------------------------- 列：按用途 */
+
+type ColumnGroup = 'main' | 'sub' | 'unused'
+
+interface Column {
+  id: string
+  index: number
+  label: string
+  role: string | null
+  group: ColumnGroup
+}
+
+const columns = computed<Column[]>(() =>
+  (matrix.value?.outputs ?? []).map((output) => {
+    const dac = output.includes(':') ? Number(output.split(':').pop()) : NaN
+    const role = roles.value.get(output) ?? null
+    const group: ColumnGroup = role === null ? 'unused' : role.toUpperCase().startsWith('SW') ? 'sub' : 'main'
+    return {
+      id: output,
+      index: Number.isFinite(dac) ? dac : 0,
+      label: role ?? '—',
+      role,
+      group
     }
-  },
-  { immediate: true }
-)
-
-const dacBound = computed<number | null>(() =>
-  editorState.explicitDacChannels && editorState.dacChannels !== null
-    ? editorState.dacChannels
-    : currentSource.value.dacChannels
-)
-
-const dacMax = computed(() => (dacBound.value === null ? 65535 : Math.max(0, dacBound.value - 1)))
-
-const validationKey = computed<string | null>(() =>
-  validateRoutingDraft(editorState.rows, {
-    explicitDacChannels: editorState.explicitDacChannels ? editorState.dacChannels : undefined,
-    knownDacChannels: currentSource.value.dacChannels
   })
 )
 
-const validationText = computed<string | null>(() => {
-  const key = validationKey.value
-  if (key === null) {
-    return null
+interface ColumnBand {
+  group: ColumnGroup
+  label: string
+  count: number
+  columns: Column[]
+}
+
+const orderedColumns = computed<Column[]>(() => bands.value.flatMap((band) => band.columns))
+
+const bands = computed<ColumnBand[]>(() => {
+  const order: ColumnGroup[] = ['main', 'sub', 'unused']
+  const labels: Record<ColumnGroup, string> = {
+    main: t('routingV2.groupMain'),
+    sub: t('routingV2.groupSub'),
+    unused: t('routingV2.groupUnused')
   }
-  if (key === 'dac_range') {
-    return t('routingEdit.edit.validation.dac_range', {
-      channels: intText(dacBound.value) ?? t('common.dash')
+  return order
+    .map((group) => {
+      const cols = columns.value.filter((column) => column.group === group)
+      return { group, label: labels[group], count: cols.length, columns: cols }
     })
-  }
-  return t('routingEdit.edit.validation.' + key)
+    .filter((band) => band.count > 0)
 })
 
-const inheritDacText = computed(() =>
-  currentSource.value.dacChannels === null
-    ? t('routingEdit.edit.dacChannelsUnknown')
-    : t('routingEdit.edit.inheritDacValue', { value: intText(currentSource.value.dacChannels) ?? t('common.dash') })
-)
+/* ------------------------------------------------------------- 交互 */
 
-const prefillTimeText = computed(() =>
-  editorState.prefilledAt === null ? null : clockText(editorState.prefilledAt)
-)
-
-/** DAC 物理输出标签（1-based MOTU 输出位；未知位置显示 OUT n，不猜）。 */
-function dacOutputLabel(dac: number): string | null {
-  if (!Number.isInteger(dac) || dac < 0) {
-    return null
+function gainText(gain: number | null, connected: boolean): string {
+  if (!connected || gain === null) {
+    return ''
   }
-  const channel = dac + 1
-  const key = motuOutputLabelKey(channel)
-  return key === null ? t('routing.lanes.unknownLabel', { channel }) : t(key)
+  return gain.toFixed(1)
 }
 
-/** speaker_roles（§12.2 加法字段）：有则原样显示 canonical 角色，缺失/null 显示「—」。 */
-function dacRoleText(dac: number): string | null {
-  const role = speakerRoleForDac(channels.value, dac)
-  return role === null ? null : role.role
+function adjust(input: string, output: string, delta: number): void {
+  const current = shown(input, output)
+  const base = current.connected ? current.gain ?? 0 : 0
+  const nextGain = Math.min(0, Math.max(-60, Math.round((base + delta) * 10) / 10))
+  markDraft({ in_channel: input, out_channel: output, gain_db: nextGain, connected: true })
 }
 
-function toInteger(value: unknown): number | null {
-  const raw = Array.isArray(value) ? value[0] : value
-  return typeof raw === 'number' && Number.isFinite(raw) ? Math.trunc(raw) : null
+function onCellClick(input: string, output: string): void {
+  const current = shown(input, output)
+  if (!current.connected) {
+    markDraft({ in_channel: input, out_channel: output, gain_db: 0, connected: true })
+  }
 }
 
-function onLaneChange(index: number, value: unknown): void {
-  editor.setLane(index, toInteger(value))
+function onWheel(event: WheelEvent, input: string, output: string): void {
+  event.preventDefault()
+  adjust(input, output, event.deltaY < 0 ? 0.5 : -0.5)
 }
 
-function onDacChange(index: number, value: unknown): void {
-  editor.setDac(index, toInteger(value))
-}
-
-function onExplicitDacChange(value: unknown): void {
-  editor.setExplicitDacChannels(value === true)
-}
-
-function onDacChannelsChange(value: unknown): void {
-  editor.setDacChannels(toInteger(value))
-}
-
-function onPrefill(): void {
-  if (!currentSource.value.known) {
+function onAltClick(event: MouseEvent, input: string, output: string): void {
+  if (!event.altKey) {
+    onCellClick(input, output)
     return
   }
-  if (editor.prefill(true)) {
-    ElMessage.success(t('routingEdit.toast.prefilled'))
+  const current = shown(input, output)
+  if (!current.connected) {
+    return
   }
+  markDraft({ in_channel: input, out_channel: output, gain_db: current.gain ?? 0, connected: false })
 }
 
-function onAddRow(): void {
-  editor.addRow()
+const menu = ref<{ x: number; y: number; input: string; output: string } | null>(null)
+
+function onContextMenu(event: MouseEvent, input: string, output: string): void {
+  event.preventDefault()
+  menu.value = { x: event.clientX, y: event.clientY, input, output }
 }
 
-function onClearDraft(): void {
-  editor.clear()
+function closeMenu(): void {
+  menu.value = null
 }
 
-/* ----------------------------------------------------------- 能力 / 两阶段 */
+function menuDisconnect(): void {
+  const target = menu.value
+  menu.value = null
+  if (target === null) return
+  const current = shown(target.input, target.output)
+  if (!current.connected) return
+  markDraft({ in_channel: target.input, out_channel: target.output, gain_db: current.gain ?? 0, connected: false })
+}
 
-const capability = computed(() => metaSurfaceState('routing'))
-const capabilityReason = computed(() => metaCapabilityReason({ surface: 'routing' }))
-const capabilityText = computed(() => {
-  if (capability.value === 'wired') {
-    return t('routingEdit.meta.wired')
-  }
-  if (capability.value === 'not_wired') {
-    return t('routingEdit.meta.notWired')
-  }
-  return t('routingEdit.meta.unknown')
-})
-const capabilityTagType = computed<'success' | 'warning' | 'danger'>(() => {
-  if (capability.value === 'wired') {
-    return 'success'
-  }
-  return capability.value === 'not_wired' ? 'danger' : 'warning'
-})
+function menuSetGain(gain: number): void {
+  const target = menu.value
+  menu.value = null
+  if (target === null) return
+  markDraft({ in_channel: target.input, out_channel: target.output, gain_db: gain, connected: true })
+}
 
-const busy = computed(() => controlState.busy !== null)
-const prepareBusy = computed(() => controlState.busy === 'prepare')
-const controlError = computed(() => controlState.error)
-const noBasePlan = computed(() => controlError.value?.category === 'no_base_plan')
-const tokenInvalid = computed(() => controlError.value?.category === 'token_invalid')
+/* ------------------------------------------------------------- 数据 */
 
-const routingDraft = computed<ControlDraft | null>(() => {
-  const draft = controlState.draft
-  return draft !== null && draft.surface === 'routing' ? draft : null
-})
-
-const foreignDraft = computed<ControlDraft | null>(() => {
-  const draft = controlState.draft
-  return draft !== null && draft.surface !== 'routing' ? draft : null
-})
-
-const canPrepare = computed(
-  () =>
-    !busy.value &&
-    routingDraft.value === null &&
-    capability.value !== 'not_wired' &&
-    editorState.rows.length > 0 &&
-    validationKey.value === null
-)
-
-const commitReceipt = ref<ControlCommitAck | null>(null)
-
-const commitRows = computed<KvRow[]>(() => {
-  const ack = commitReceipt.value
-  if (ack === null) {
-    return []
-  }
-  return [
-    {
-      label: t('routingEdit.receipt.version'),
-      value: intText(ack.version),
-      reason: ack.version === null ? t('routingEdit.receipt.changedUnreported') : null
-    },
-    {
-      label: t('routingEdit.receipt.appliedBlock'),
-      value: intText(ack.applied_block),
-      reason: ack.applied_block === null ? t('routingEdit.receipt.changedUnreported') : null
-    },
-    {
-      label: t('routingEdit.receipt.graphId'),
-      value: shortenId(ack.graph_id, 10, 6),
-      copy: ack.graph_id,
-      reason: ack.graph_id === null ? t('routingEdit.receipt.changedUnreported') : null
-    },
-    {
-      label: t('routingEdit.receipt.changed'),
-      value:
-        ack.changed === null
-          ? t('routingEdit.receipt.changedUnreported')
-          : ack.changed
-            ? t('common.yes')
-            : t('common.no')
-    },
-    {
-      label: t('routingEdit.receipt.at'),
-      value: clockText(controlState.lastCommitAt)
+async function load(): Promise<void> {
+  loading.value = true
+  error.value = null
+  try {
+    const [routing, channels] = await Promise.all([fetchRouting(client), fetchChannelAttrs(client)])
+    matrix.value = routing
+    const map = new Map<string, string>()
+    for (const row of channels.rows) {
+      if (row.sink_id !== null && row.role !== null) {
+        map.set(row.sink_id, row.role)
+      }
     }
-  ]
+    roles.value = map
+    openStreams.value = new Set(routing.inputs.length > 0 ? [streams.value[0]?.id ?? ''] : [])
+    clearDraft()
+  } catch (cause) {
+    matrix.value = null
+    error.value = cause instanceof ApiError ? cause.code : String(cause)
+  } finally {
+    loading.value = false
+  }
+}
+
+function requestId(tag: string): string {
+  return tag + '-' + String(Date.now()) + '-' + Math.random().toString(36).slice(2, 8)
+}
+
+async function apply(): Promise<void> {
+  const drafts = [...pending.value.values()]
+  if (drafts.length === 0) {
+    return
+  }
+  applying.value = true
+  try {
+    const delta: RoutingCell[] = drafts.map((cell) => ({
+      in_channel: cell.in_channel,
+      out_channel: cell.out_channel,
+      gain_db: cell.gain_db,
+      connected: cell.connected
+    }))
+    const { result } = await writeCellsRebase(client, delta, {
+      requestId: (attempt) => requestId('apply-a' + attempt)
+    })
+    matrix.value = { ...(matrix.value as RoutingMatrix), cells: result.cells, version: result.version ?? matrix.value?.version ?? null }
+    clearDraft()
+    ElMessage.success(t('routingV2.toastApply', { count: drafts.length }))
+  } catch (cause) {
+    if (cause instanceof ApiError && cause.status === 409) {
+      ElMessage.error(t('routingV2.toastConflict'))
+      await load()
+    } else {
+      ElMessage.error(t('routingV2.failed', { reason: cause instanceof ApiError ? cause.code : String(cause) }))
+    }
+  } finally {
+    applying.value = false
+  }
+}
+
+async function applyPreset(name: RoutingPresetName): Promise<void> {
+  const current = matrix.value
+  if (current === null || current.version === null) return
+  try {
+    const result = await applyRoutingPreset(client, {
+      name,
+      expected_version: current.version,
+      request_id: requestId('preset-' + name)
+    })
+    matrix.value = { ...current, cells: result.cells, version: result.version ?? current.version }
+    clearDraft()
+    ElMessage.success(t('routingV2.toastApply', { count: result.changed ?? result.cells.length }))
+  } catch (cause) {
+    ElMessage.error(t('routingV2.failed', { reason: cause instanceof ApiError ? cause.code : String(cause) }))
+  }
+}
+
+const readonly = computed(() => matrix.value === null || matrix.value.version === null)
+
+onMounted(() => {
+  void load()
+  window.addEventListener('click', closeMenu)
 })
 
-const receiptTruth = computed(() => (commitReceipt.value === null ? ('notWired' as const) : ('actual' as const)))
-const draftTruth = computed(() => (routingDraft.value === null ? ('notWired' as const) : ('actual' as const)))
-const editorTruth = computed(() => (capability.value === 'not_wired' ? ('notWired' as const) : ('actual' as const)))
-const sourceTruth = computed(() => (currentSource.value.known ? ('actual' as const) : ('notWired' as const)))
-
-async function onPrepare(): Promise<void> {
-  const error = editor.validate()
-  if (error !== null || capability.value === 'not_wired' || routingDraft.value !== null) {
-    return
-  }
-  const draft = await prepareRouting(editor.buildPatch())
-  if (draft !== null) {
-    // 新草稿会替换旧 intent：上一次 commit 回执不再代表当前草稿，先清掉避免误读。
-    commitReceipt.value = null
-    ElMessage.success(t('routingEdit.toast.prepared'))
-  }
-}
-
-async function onCommit(): Promise<void> {
-  if (routingDraft.value === null) {
-    return
-  }
-  const ack = await commitControlDraft()
-  if (ack === null) {
-    return
-  }
-  commitReceipt.value = ack
-  ElMessage.success(t('routingEdit.toast.committed'))
-  await Promise.all([refreshRouting(), refreshStatus()])
-  // commit 成功后当前值可能变了：强制按新的 /api/channels.mapping 重建草稿。
-  editor.prefill(true)
-}
-
-async function onAbort(): Promise<void> {
-  if (routingDraft.value === null) {
-    return
-  }
-  const ack = await abortControlDraft()
-  if (ack !== null) {
-    ElMessage.success(t('routingEdit.toast.aborted'))
-  }
-}
-
-/* ------------------------------------------------------------------ 操作 */
-
-function openChannels(): void {
-  void router.push({ name: 'channels' })
-}
-
-function onRefresh(): void {
-  void refreshRouting()
-  void refreshStatus()
-}
-
-void ensureMeta()
-void loadRouting()
+onBeforeUnmount(() => {
+  window.removeEventListener('click', closeMenu)
+})
 </script>
+
 <template>
-  <div class="routing-page">
-    <PageHeader title-key="routing.pageTitle" subtitle-key="routingEdit.subtitle">
-      <template #actions>
-        <span class="routing-page__updated">{{ lastUpdateText }}</span>
-        <el-button
-          type="primary"
-          plain
-          :loading="refreshing"
-          :disabled="refreshing"
-          :aria-label="t('routing.actions.refresh')"
-          @click="onRefresh"
-        >
-          <el-icon v-if="!refreshing"><Refresh /></el-icon>
-          <span>{{ t('routing.actions.refresh') }}</span>
-        </el-button>
-      </template>
-    </PageHeader>
+  <div class="routing-v2">
+    <header class="k-pagehead">
+      <h1>{{ t('routingV2.title') }}</h1>
+      <div class="sub">{{ t('routingV2.sub') }}</div>
+      <span class="k-spacer" />
+      <span class="k-own" :class="{ 'k-own--readonly': readonly }">
+        {{ readonly ? t('routingV2.readonly') : t('routingV2.editable') }}
+      </span>
+    </header>
 
-    <RoutingMatrixPanel />
-
-    <!-- 状态整体不可用：保留重试入口，不渲染假数据 -->
-    <div v-if="statusFatal" class="banner banner--danger" role="alert">
-      <span>{{ t('routing.statusUnavailable') }}</span>
-      <el-button size="small" @click="onRefresh">{{ t('common.retry') }}</el-button>
+    <div class="k-row toolbar">
+      <span class="k-small k-dim">{{ t('routingV2.preset') }}</span>
+      <button
+        v-for="preset in PRESETS"
+        :key="preset.name"
+        class="k-btn k-btn--sm ghost"
+        type="button"
+        :disabled="readonly"
+        @click="applyPreset(preset.name)"
+      >
+        {{ t(preset.key) }}
+      </button>
+      <span class="k-spacer" />
+      <button class="k-btn k-btn--sm ghost" type="button" @click="expandAll">{{ t('routingV2.expandAll') }}</button>
+      <button class="k-btn k-btn--sm ghost" type="button" @click="collapseAll">{{ t('routingV2.collapseAll') }}</button>
+      <button class="k-btn k-btn--sm ghost" type="button" :disabled="!hasDraft()" @click="clearDraft">
+        {{ t('routingV2.revert') }}
+      </button>
+      <button class="k-btn k-btn--sm primary" type="button" :disabled="!hasDraft() || applying" @click="apply">
+        {{ t('routingV2.apply') }}
+      </button>
     </div>
 
-    <!-- /api/channels 不可用：当前值无法读取（不展示假映射，也不用旧值冒充当前值） -->
-    <div v-if="channelsFatal" class="banner banner--warn routing-page__not-wired" role="status">
-      <div class="routing-page__not-wired-text">
-        <span class="routing-page__not-wired-title">{{ t('routingEdit.current.unavailableTitle') }}</span>
-        <span>
-          {{ t('routingEdit.current.unavailableDesc', { message: t(channelsError!.i18nKey) }) }}
-        </span>
-        <span v-if="channelsError!.detail" class="aux-text mono">{{ channelsError!.code }} — {{ channelsError!.detail }}</span>
+    <div class="k-kbar">
+      <span class="k-kb">🖱 <b>{{ t('routingV2.kbarWheel') }}</b>{{ t('routingV2.kbarWheelRest') }}</span>
+      <span class="k-kb">⌥ <b>{{ t('routingV2.kbarAlt') }}</b>{{ t('routingV2.kbarAltRest') }}</span>
+      <span class="k-kb">☰ <b>{{ t('routingV2.kbarMenu') }}</b>{{ t('routingV2.kbarMenuRest') }}</span>
+    </div>
+
+    <p v-if="loading && matrix === null" class="k-small k-dim">{{ t('routingV2.loading') }}</p>
+    <p v-else-if="error !== null" class="error">{{ t('routingV2.failed', { reason: error }) }}</p>
+
+    <div v-else-if="matrix !== null" class="k-card">
+      <div v-if="matrix.inputs.length === 0" class="k-empty">
+        <div class="t">{{ t('routingV2.emptyTitle') }}</div>
+        <div class="h">{{ t('routingV2.emptyHint') }}</div>
       </div>
-      <el-button size="small" @click="onRefresh">{{ t('common.retry') }}</el-button>
-    </div>
 
-    <p v-for="banner in notices" :key="banner.text" class="banner" :class="'banner--' + banner.tone" role="status">
-      {{ banner.text }}
-    </p>
-
-    <ControlErrorNotice :error="controlError" :show-retry="false" />
-
-    <!-- no_base_plan（409）：routing 补丁需要已生效方案作为基线 -->
-    <div v-if="noBasePlan" class="banner banner--warn routing-page__guide" role="status">
-      <span>{{ t('routingEdit.error.noBasePlanGuide') }}</span>
-      <el-button size="small" @click="openChannels">{{ t('routingEdit.error.goChannels') }}</el-button>
-    </div>
-    <!-- engine_token_invalid（409）：control store 已清掉本地草稿 -->
-    <div v-if="tokenInvalid" class="banner banner--warn routing-page__guide" role="status">
-      <span>{{ t('routingEdit.error.tokenInvalidGuide') }}</span>
-      <el-button size="small" @click="onRefresh">{{ t('common.retry') }}</el-button>
-    </div>
-
-    <div v-if="data" class="status-band">
-      <StatusBadge :kind="hostLinkBadge.kind" :label="t('routing.band.hostLink')" :value="hostLinkBadge.value" />
-      <span class="status-band__divider" aria-hidden="true" />
-      <StatusBadge :kind="runStateBadge.kind" :label="t('routing.band.runState')" :value="runStateBadge.value" />
-      <span class="status-band__divider" aria-hidden="true" />
-      <span class="routing-page__band-item">
-        <span class="routing-page__band-label">{{ t('routing.band.planVersion') }}</span>
-        <span class="mono">{{ planVersionText ?? t('common.dash') }}</span>
-      </span>
-      <span class="status-band__divider" aria-hidden="true" />
-      <span class="routing-page__band-item">
-        <span class="routing-page__band-label">{{ t('routing.band.matrixLanes') }}</span>
-        <span class="mono">{{ matrixLanesText ?? t('common.dash') }}</span>
-      </span>
-      <span class="status-band__divider" aria-hidden="true" />
-      <span class="routing-page__band-item">
-        <span class="routing-page__band-label">{{ t('routing.band.outputChannels') }}</span>
-        <span class="mono">{{ outputChannelsText ?? t('common.dash') }}</span>
-      </span>
-      <span class="status-band__divider" aria-hidden="true" />
-      <span class="routing-page__band-item">
-        <span class="routing-page__band-label">{{ t('routing.band.routedLanes') }}</span>
-        <span class="mono">{{ routedLanesText ?? t('common.dash') }}</span>
-      </span>
-      <span class="status-band__meta">{{ lastUpdateText }}</span>
-    </div>
-
-    <div v-if="hasFacts" class="grid-12 routing-grid">
-      <!-- ① 只读诊断：输入 → 矩阵域 → DAC 输出 -->
-      <PanelCard
-        class="routing-grid__span-12"
-        title-key="routing.chain.title"
-        desc-key="routing.chain.desc"
-        :truth="chainTruth"
-      >
-        <div class="routing-chain">
-          <section class="routing-chain__node" :aria-label="t('routing.chain.input.title')">
-            <header class="routing-chain__head">
-              <span class="routing-chain__step" aria-hidden="true">1</span>
-              <h3 class="routing-chain__title">{{ t('routing.chain.input.title') }}</h3>
-            </header>
-            <ul class="kv-list">
-              <StatRow
-                :label="t('routing.chain.input.channels')"
-                :value="intText(chain.input.channels.value)"
-                :reason="chain.input.channels.reason ?? (channels === null ? noChannelsReason : null)"
-              />
-              <StatRow
-                :label="t('routing.chain.input.map')"
-                :value="mapText(chain.input.map.value)"
-                :reason="chain.input.map.reason ?? (channels === null ? noChannelsReason : null)"
-              />
-              <StatRow
-                :label="t('routing.chain.input.source')"
-                :value="sourceText(chain.input.source.value)"
-                :reason="chain.input.source.reason ?? (channels === null ? noChannelsReason : null)"
-              />
-            </ul>
-          </section>
-
-          <div class="routing-chain__arrow" aria-hidden="true">
-            <el-icon :size="18">&#8594;</el-icon>
-          </div>
-
-          <section class="routing-chain__node" :aria-label="t('routing.chain.matrix.title')">
-            <header class="routing-chain__head">
-              <span class="routing-chain__step" aria-hidden="true">2</span>
-              <h3 class="routing-chain__title">{{ t('routing.chain.matrix.title') }}</h3>
-            </header>
-            <ul class="kv-list">
-              <StatRow
-                :label="t('routing.chain.matrix.lanes')"
-                :value="matrixLanesText"
-                :reason="chain.matrix.lanes.reason"
-              />
-              <StatRow
-                :label="t('routing.chain.matrix.routedLanes')"
-                :value="intText(chain.matrix.routedLanes.value)"
-                :reason="chain.matrix.routedLanes.reason ?? (channels === null ? noChannelsReason : null)"
-              />
-              <StatRow
-                :label="t('routing.chain.matrix.routes')"
-                :value="intText(chain.matrix.routes.value)"
-                :reason="chain.matrix.routes.reason ?? (channels === null ? noChannelsReason : null)"
-              />
-            </ul>
-          </section>
-
-          <div class="routing-chain__arrow" aria-hidden="true">
-            <el-icon :size="18">&#8594;</el-icon>
-          </div>
-
-          <section class="routing-chain__node" :aria-label="t('routing.chain.output.title')">
-            <header class="routing-chain__head">
-              <span class="routing-chain__step" aria-hidden="true">3</span>
-              <h3 class="routing-chain__title">{{ t('routing.chain.output.title') }}</h3>
-            </header>
-            <ul class="kv-list">
-              <StatRow
-                :label="t('routing.chain.output.channels')"
-                :value="outputChannelsText"
-                :reason="chain.output.channels.reason ?? (channels === null ? noChannelsReason : null)"
-              />
-              <StatRow
-                :label="t('routing.chain.output.dacMap')"
-                :value="mapText(chain.output.dacMap.value)"
-                :copy="chain.output.dacMap.value === null ? null : mapText(chain.output.dacMap.value)"
-                :reason="chain.output.dacMap.reason ?? (channels === null ? noChannelsReason : null)"
-              />
-              <StatRow
-                :label="t('routing.chain.output.knownLabels')"
-                :value="t('routing.chain.output.knownLabelsValue', { count: intText(chain.output.knownLabels) ?? '0' })"
-                :reason="null"
-              />
-            </ul>
-            <p class="routing-chain__labels aux-text">{{ knownLabelsText }}</p>
-          </section>
-        </div>
-        <p class="aux-text routing-chain__note">{{ t('routing.chain.note') }}</p>
-      </PanelCard>
-
-      <!-- ② 当前值来源（/api/channels.mapping；标注来源/语义/版本/读取时间） -->
-      <PanelCard
-        class="routing-grid__span-5"
-        title-key="routingEdit.current.title"
-        desc-key="routingEdit.current.desc"
-        :truth="sourceTruth"
-      >
-        <div v-if="!currentSource.known" class="banner banner--warn routing-current__unknown" role="status">
-          <div class="routing-current__unknown-text">
-            <strong>{{ t('routingEdit.current.unknownTitle') }}</strong>
-            <span>{{ currentUnknownReason }}</span>
-          </div>
-          <TruthTag kind="notWired" :reason="currentUnknownReason" />
-        </div>
-        <p
-          v-else-if="currentSource.rows !== null && currentSource.rows.length === 0"
-          class="aux-text routing-current__known-zero"
-        >
-          {{ t('routingEdit.current.knownZero') }}
-        </p>
-        <ul class="kv-list">
-          <StatRow
-            v-for="row in currentRows"
-            :key="row.label"
-            :label="row.label"
-            :value="row.value"
-            :copy="row.copy ?? null"
-            :reason="row.reason ?? null"
-            :tone="row.tone ?? null"
-          />
-        </ul>
-        <p v-if="currentSource.known" class="aux-text">{{ t('routingEdit.current.knownHint') }}</p>
-        <p v-if="channelsError !== null && channels !== null" class="aux-text">
-          {{ t('routingEdit.current.staleHint', { message: t(channelsError.i18nKey) }) }}
-        </p>
-      </PanelCard>
-
-      <!-- ③ 可编辑 lane → DAC 两阶段 -->
-      <PanelCard
-        class="routing-grid__span-7"
-        title-key="routingEdit.edit.title"
-        desc-key="routingEdit.edit.desc"
-        :truth="editorTruth"
-      >
-        <template #actions>
-          <span class="aux-text">{{ t('routingEdit.edit.toolbar.count', { count: editorState.rows.length }) }}</span>
-        </template>
-
-        <div class="routing-edit__capability">
-          <span class="aux-text">{{ t('routingEdit.meta.label') }}</span>
-          <el-tag size="small" :type="capabilityTagType">{{ capabilityText }}</el-tag>
-        </div>
-        <p v-if="capability === 'not_wired' && capabilityReason !== null" class="banner banner--warn" role="status">
-          {{ t('routingEdit.meta.reason', { reason: capabilityReason }) }}
-        </p>
-
-        <div v-if="!currentSource.known" class="banner banner--warn routing-current__unknown" role="status">
-          <span>{{ t('routingEdit.edit.unknownCurrent', { reason: currentUnknownReason }) }}</span>
-        </div>
-
-        <div class="routing-edit__toolbar">
-          <el-button
-            size="small"
-            :disabled="busy || !currentSource.known"
-            :title="currentSource.known ? undefined : t('routingEdit.current.unknownTitle')"
-            @click="onPrefill"
-          >
-            {{ t('routingEdit.edit.toolbar.prefill') }}
-          </el-button>
-          <el-button size="small" :disabled="busy" @click="onAddRow">
-            <el-icon><Plus /></el-icon>
-            <span>{{ t('routingEdit.edit.toolbar.add') }}</span>
-          </el-button>
-          <el-button size="small" :disabled="busy || editorState.rows.length === 0" @click="onClearDraft">
-            {{ t('routingEdit.edit.toolbar.clear') }}
-          </el-button>
-        </div>
-
-        <p v-if="editorState.dirty" class="aux-text">{{ t('routingEdit.edit.editedHint') }}</p>
-        <p v-else-if="prefillTimeText !== null" class="aux-text">
-          {{ t('routingEdit.edit.prefilled', { time: prefillTimeText }) }}
-        </p>
-
-        <div v-if="editorState.rows.length > 0" class="routing-table__wrap">
-          <table class="routing-table">
-            <thead>
-              <tr>
-                <th>{{ t('routingEdit.edit.table.lane') }}</th>
-                <th>{{ t('routingEdit.edit.table.dac') }}</th>
-                <th>{{ t('routingEdit.edit.table.output') }}</th>
-                <th>{{ t('routingEdit.edit.table.role') }}</th>
-                <th>{{ t('routingEdit.edit.table.actions') }}</th>
+      <div v-else class="k-mx-wrap">
+        <table class="k-mx">
+          <thead>
+            <tr>
+              <th class="gh corner">{{ t('routingV2.corner') }}</th>
+              <th v-for="band in bands" :key="band.group" :colspan="band.count" class="gh">
+                {{ band.label }}<span class="cnt">{{ band.count }}</span>
+              </th>
+            </tr>
+            <tr>
+              <th class="corner" />
+              <th v-for="column in orderedColumns" :key="column.id" class="oh">
+                <span class="dn">{{ column.index }}</span>
+                <span class="lb">{{ column.label }}</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            <template v-for="group in streams" :key="group.id">
+              <tr class="grow" :class="{ open: openStreams.has(group.id) }" @click="toggleStream(group.id)">
+                <td class="rh gname" :colspan="orderedColumns.length + 1">
+                  <span class="car">▸</span><b>{{ group.label }}</b>
+                  <span class="meta">{{ t('routingV2.streamMeta', { count: group.inputs.length }) }}</span>
+                  <span class="sum">{{ t('routingV2.streamSum', { count: streamConnected(group) }) }}</span>
+                </td>
               </tr>
-            </thead>
-            <tbody>
-              <tr v-for="(row, index) in editorState.rows" :key="index">
-                <td>
-                  <el-input-number
-                    size="small"
-                    :model-value="row.lane"
-                    :min="0"
-                    :step="1"
-                    :precision="0"
-                    :disabled="busy"
-                    :aria-label="t('routingEdit.edit.table.lane')"
-                    @change="onLaneChange(index, $event)"
-                  />
-                </td>
-                <td>
-                  <el-input-number
-                    size="small"
-                    :model-value="row.dac"
-                    :min="0"
-                    :max="dacMax"
-                    :step="1"
-                    :precision="0"
-                    :disabled="busy"
-                    :aria-label="t('routingEdit.edit.table.dac')"
-                    @change="onDacChange(index, $event)"
-                  />
-                </td>
-                <td class="mono">{{ dacOutputLabel(row.dac) ?? t('common.dash') }}</td>
-                <td class="mono">{{ dacRoleText(row.dac) ?? t('common.dash') }}</td>
-                <td>
-                  <el-button
-                    size="small"
-                    text
-                    type="danger"
-                    :disabled="busy"
-                    :aria-label="t('routingEdit.edit.table.remove')"
-                    @click="editor.removeRow(index)"
+              <template v-if="openStreams.has(group.id)">
+                <tr v-for="input in group.inputs" :key="input.id" class="child">
+                  <td class="rh"><b>{{ input.label }}</b><span class="ci">{{ t('routingV2.channelIndex', { index: input.id }) }}</span></td>
+                  <td
+                    v-for="column in orderedColumns"
+                    :key="column.id"
+                    class="c"
+                    :class="{ sel: pending.has(cellKey(input.id, column.id)) }"
+                    @click="onAltClick($event, input.id, column.id)"
+                    @wheel="onWheel($event, input.id, column.id)"
+                    @contextmenu="onContextMenu($event, input.id, column.id)"
                   >
-                    <el-icon><Delete /></el-icon>
-                  </el-button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <p v-else class="aux-text">{{ t('routingEdit.edit.noRows') }}</p>
+                    <b v-if="shown(input.id, column.id).connected" :class="{ n: (shown(input.id, column.id).gain ?? 0) <= -60 }">
+                      {{ gainText(shown(input.id, column.id).gain, shown(input.id, column.id).connected) }}
+                    </b>
+                    <span v-else class="e">·</span>
+                  </td>
+                </tr>
+              </template>
+            </template>
+          </tbody>
+        </table>
+      </div>
 
-        <div class="routing-edit__dac">
-          <el-checkbox
-            :model-value="editorState.explicitDacChannels"
-            :disabled="busy"
-            @change="onExplicitDacChange"
-          >
-            {{ t('routingEdit.edit.explicitDac') }}
-          </el-checkbox>
-          <template v-if="editorState.explicitDacChannels">
-            <span class="routing-edit__label">{{ t('routingEdit.edit.dacChannels') }}</span>
-            <el-input-number
-              size="small"
-              :model-value="editorState.dacChannels"
-              :min="1"
-              :step="1"
-              :precision="0"
-              :disabled="busy"
-              :aria-label="t('routingEdit.edit.dacChannels')"
-              @change="onDacChannelsChange"
-            />
-          </template>
-          <span v-else class="aux-text">{{ t('routingEdit.edit.inheritDac') }} · {{ inheritDacText }}</span>
-        </div>
-        <p class="aux-text">{{ t('routingEdit.edit.dacChannelsHint') }}</p>
-
-        <p v-if="validationText !== null" class="routing-edit__invalid" role="alert">{{ validationText }}</p>
-
-        <div class="routing-edit__actions">
-          <el-button type="primary" :loading="prepareBusy" :disabled="!canPrepare" @click="onPrepare">
-            {{ prepareBusy ? t('routingEdit.edit.preparing') : t('routingEdit.edit.prepare') }}
-          </el-button>
-          <span v-if="capability === 'not_wired'" class="aux-text">{{ t('routingEdit.edit.prepareBlockedMeta') }}</span>
-          <span v-else-if="routingDraft !== null" class="aux-text">{{ t('routingEdit.edit.prepareBlockedDraft') }}</span>
-          <span v-else-if="foreignDraft !== null" class="aux-text">
-            {{ t('routingEdit.edit.foreignDraft', { surface: foreignDraft.surface ?? t('common.unknown') }) }}
-          </span>
-        </div>
-        <p v-if="capability === 'not_wired' && capabilityReason !== null" class="aux-text">
-          {{ t('routingEdit.edit.prepareBlockedMetaReason', { reason: capabilityReason }) }}
-        </p>
-        <p v-else-if="capability === 'unknown'" class="aux-text">{{ t('routingEdit.meta.unknown') }}</p>
-        <p class="aux-text">{{ t('routingEdit.edit.laneHint') }}</p>
-      </PanelCard>
-
-      <!-- ④ 草稿审查 + commit/abort -->
-      <PanelCard
-        class="routing-grid__span-7"
-        title-key="routingEdit.draft.title"
-        desc-key="routingEdit.draft.desc"
-        :truth="draftTruth"
-      >
-        <DraftReview
-          v-if="routingDraft !== null"
-          :draft="routingDraft"
-          :busy="busy"
-          @commit="onCommit"
-          @abort="onAbort"
-        />
-        <template v-else>
-          <p class="aux-text">{{ t('routingEdit.draft.empty') }}</p>
-          <p class="aux-text">{{ t('routingEdit.draft.abortHint') }}</p>
-        </template>
-      </PanelCard>
-
-      <!-- ⑤ commit 回执（以服务端回执为准） -->
-      <PanelCard
-        class="routing-grid__span-5"
-        title-key="routingEdit.receipt.title"
-        desc-key="routingEdit.receipt.desc"
-        :truth="receiptTruth"
-      >
-        <ul v-if="commitRows.length > 0" class="kv-list">
-          <StatRow
-            v-for="row in commitRows"
-            :key="row.label"
-            :label="row.label"
-            :value="row.value"
-            :copy="row.copy ?? null"
-            :reason="row.reason ?? null"
-          />
-        </ul>
-        <p v-else class="aux-text">{{ t('routingEdit.receipt.empty') }}</p>
-      </PanelCard>
-
-      <!-- ⑥ 只读诊断：计划内 routing 段摘要 -->
-      <PanelCard
-        class="routing-grid__span-5"
-        title-key="routing.plan.title"
-        desc-key="routing.plan.desc"
-        :truth="planTruth"
-      >
-        <ul class="kv-list">
-          <StatRow
-            :label="t('routing.plan.field.version')"
-            :value="planVersionText"
-            :reason="plan.versionReason ?? t('routing.plan.versionReason')"
-          />
-          <StatRow
-            :label="t('routing.plan.field.latency')"
-            :value="intText(plan.latencySamples)"
-            :reason="plan.latencyReason ?? t('routing.plan.latencyReason')"
-          />
-          <StatRow
-            :label="t('routing.plan.field.segments')"
-            :value="intText(plan.segments)"
-            :reason="plan.segmentsReason ?? t('routingEdit.plan.segmentsReason')"
-          />
-          <StatRow
-            :label="t('routing.plan.field.graphId')"
-            :value="shortenId(plan.graphId, 10, 6)"
-            :copy="plan.graphId"
-            :reason="statusReason('plan.graph_id') ?? channelsReason('plan')"
-          />
-          <StatRow
-            :label="t('routing.plan.field.appliedAt')"
-            :value="timeText(plan.appliedAt)"
-            :reason="statusReason('plan.applied_at')"
-          />
-          <StatRow
-            :label="t('routing.plan.field.source')"
-            :value="plan.planSource"
-            :reason="statusReason('plan.source')"
-          />
-          <StatRow
-            :label="t('routing.plan.field.historyCurrent')"
-            :value="intText(plan.historyCurrentVersion)"
-            :reason="historyError !== null ? t(historyError.i18nKey) : history === null ? t('routing.plan.historyReason') : null"
-          />
-        </ul>
-        <p class="aux-text routing-plan__note">{{ t('routingEdit.plan.segmentsNote') }}</p>
-      </PanelCard>
-
-      <!-- ⑦ 后端上报的未接入能力 -->
-      <PanelCard
-        class="routing-grid__span-7"
-        title-key="routing.notWired.title"
-        desc-key="routing.notWired.desc"
-        :truth="notWiredTruth"
-      >
-        <ul v-if="notWiredEntries.length > 0" class="routing-not-wired">
-          <li v-for="entry in notWiredEntries" :key="entry.source + entry.path" class="routing-not-wired__item">
-            <span class="routing-not-wired__source mono">{{ entry.source }}</span>
-            <span class="mono routing-not-wired__path">{{ entry.path }}</span>
-            <span class="aux-text">{{ entry.reason }}</span>
-          </li>
-        </ul>
-        <p v-else class="aux-text">{{ t('routing.notWired.empty') }}</p>
-      </PanelCard>
+      <div class="k-between k-small footer">
+        <span class="k-muted">{{ t('routingV2.draft', { count: pending.size }) }}</span>
+        <span class="k-mono">
+          {{ t('routingV2.summary', { streams: streams.length, channels: matrix.inputs.length, outputs: matrix.outputs.length }) }}
+        </span>
+      </div>
     </div>
 
     <div
-      v-else-if="statusState.phase === 'loading' || routingState.channelsPhase === 'loading'"
-      class="banner banner--info"
-      aria-busy="true"
+      v-if="menu !== null"
+      class="ctxmenu"
+      :style="{ left: menu.x + 'px', top: menu.y + 'px' }"
+      @click.stop
     >
-      {{ t('common.loading') }}
+      <button type="button" @click="menuDisconnect">{{ t('routingV2.menuDisconnect') }}</button>
+      <button type="button" @click="menuSetGain(0)">{{ t('routingV2.menuZero') }}</button>
+      <button type="button" @click="menuSetGain(-60)">{{ t('routingV2.menuMute') }}</button>
     </div>
   </div>
 </template>
 
 <style scoped>
-.routing-page {
+.routing-v2 {
   display: flex;
   flex-direction: column;
-  gap: var(--khaen-space-4);
-  min-width: 0;
 }
 
-.routing-page__updated {
-  color: var(--khaen-text-muted);
-  font-size: var(--khaen-font-aux);
-  font-family: var(--khaen-font-mono);
-  white-space: nowrap;
-}
-
-.routing-page__not-wired {
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--khaen-space-3);
+.toolbar {
   flex-wrap: wrap;
+  margin-bottom: 12px;
+  gap: 10px;
 }
 
-.routing-page__not-wired-text {
-  display: flex;
-  flex-direction: column;
-  gap: var(--khaen-space-1);
-  min-width: 0;
-  overflow-wrap: anywhere;
+.corner {
+  text-align: left;
+  padding-left: 10px;
+  min-width: 150px;
 }
 
-.routing-page__not-wired-title {
-  font-weight: 600;
-}
-
-.routing-page__guide {
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--khaen-space-3);
-  flex-wrap: wrap;
-}
-
-.routing-page__band-item {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 6px;
-}
-
-.routing-page__band-label {
+.k-mx thead tr:first-child th.gh {
   color: var(--khaen-text-secondary);
-  font-size: 11px;
 }
 
-.routing-grid__span-12 {
-  grid-column: span 12;
-}
-
-.routing-grid__span-7 {
-  grid-column: span 7;
-}
-
-.routing-grid__span-5 {
-  grid-column: span 5;
-}
-
-/* --------------------------------------------------------------- 路由链 */
-
-.routing-chain {
-  display: flex;
-  align-items: stretch;
-  gap: var(--khaen-space-2);
-}
-
-.routing-chain__node {
-  flex: 1 1 0;
-  display: flex;
-  flex-direction: column;
-  gap: var(--khaen-space-2);
-  min-width: 0;
-  padding: var(--khaen-space-3);
-  border: 1px solid var(--khaen-border);
-  border-radius: var(--khaen-radius-panel);
-  background: var(--khaen-panel-hover);
-}
-
-.routing-chain__head {
-  display: flex;
-  align-items: center;
-  gap: var(--khaen-space-2);
-}
-
-.routing-chain__step {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  background: var(--khaen-accent-soft);
-  color: var(--khaen-accent);
-  font-size: 11px;
-  font-weight: 600;
-  flex: none;
-}
-
-.routing-chain__title {
-  font-size: var(--khaen-font-aux);
-  font-weight: 600;
-  color: var(--khaen-text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.routing-chain__arrow {
-  display: flex;
-  align-items: center;
-  justify-content: center;
+.cnt {
+  margin-left: 6px;
   color: var(--khaen-text-muted);
-  flex: none;
+  font-size: var(--khaen-font-micro-xs);
 }
 
-.routing-chain__labels {
-  overflow-wrap: anywhere;
+.footer {
+  margin-top: 10px;
 }
 
-.routing-chain__note {
-  margin-top: var(--khaen-space-2);
+.error {
+  margin: 0;
+  font-size: var(--khaen-font-small);
+  color: var(--khaen-danger);
 }
 
-/* ----------------------------------------------------------- 当前值来源 */
-
-.routing-current__unknown {
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--khaen-space-2);
-  flex-wrap: wrap;
-}
-
-.routing-current__unknown-text {
+.ctxmenu {
+  position: fixed;
+  z-index: 3000;
+  min-width: 150px;
+  padding: 6px;
   display: flex;
   flex-direction: column;
   gap: 2px;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.routing-current__known-zero {
-  color: var(--khaen-text-secondary);
-}
-
-/* --------------------------------------------------------------- 编辑表 */
-
-.routing-edit__capability {
-  display: flex;
-  align-items: center;
-  gap: var(--khaen-space-2);
-  flex-wrap: wrap;
-}
-
-.routing-edit__toolbar {
-  display: flex;
-  align-items: center;
-  gap: var(--khaen-space-2);
-  flex-wrap: wrap;
-}
-
-.routing-edit__dac {
-  display: flex;
-  align-items: center;
-  gap: var(--khaen-space-2);
-  flex-wrap: wrap;
-}
-
-.routing-edit__label {
-  color: var(--khaen-text-secondary);
-  font-size: var(--khaen-font-aux);
-}
-
-.routing-edit__invalid {
-  color: var(--khaen-danger);
-  font-size: var(--khaen-font-aux);
-}
-
-.routing-edit__actions {
-  display: flex;
-  align-items: center;
-  gap: var(--khaen-space-2);
-  flex-wrap: wrap;
-}
-
-.routing-edit__actions :deep(.el-button) {
-  min-height: 36px;
-}
-
-.routing-table__wrap {
-  max-height: 420px;
-  overflow: auto;
-}
-
-.routing-table {
-  width: 100%;
-  min-width: 420px;
-  border-collapse: collapse;
-  font-size: var(--khaen-font-aux);
-}
-
-.routing-table th {
-  position: sticky;
-  top: 0;
-  padding: 6px 8px;
-  border-bottom: 1px solid var(--khaen-border-strong);
   background: var(--khaen-panel);
-  color: var(--khaen-text-secondary);
-  font-weight: 600;
+  border: 1px solid var(--khaen-border-strong);
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.ctxmenu button {
+  padding: 8px 10px;
   text-align: left;
-  white-space: nowrap;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--khaen-text);
+  font-size: var(--khaen-font-small);
+  cursor: pointer;
 }
 
-.routing-table td {
-  padding: 6px 8px;
-  border-bottom: 1px dashed var(--khaen-border);
-  overflow-wrap: anywhere;
-}
-
-/* ------------------------------------------------------------- 计划摘要 */
-
-.routing-plan__note {
-  margin-top: var(--khaen-space-2);
-}
-
-/* --------------------------------------------------------- 未接入条目 */
-
-.routing-not-wired {
-  display: flex;
-  flex-direction: column;
-  gap: var(--khaen-space-2);
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.routing-not-wired__item {
-  display: flex;
-  align-items: baseline;
-  gap: var(--khaen-space-2);
-  flex-wrap: wrap;
-  font-size: var(--khaen-font-aux);
-  overflow-wrap: anywhere;
-}
-
-.routing-not-wired__source {
-  color: var(--khaen-text-muted);
-  font-size: 11px;
-  flex: none;
-}
-
-.routing-not-wired__path {
-  flex: none;
-}
-
-@media (max-width: 1279px) {
-  .routing-grid__span-7,
-  .routing-grid__span-5 {
-    grid-column: span 12;
-  }
-}
-
-@media (max-width: 767px) {
-  .routing-chain {
-    flex-direction: column;
-  }
-
-  .routing-chain__arrow {
-    transform: rotate(90deg);
-    padding: 2px 0;
-  }
+.ctxmenu button:hover {
+  background: var(--khaen-panel-hover);
 }
 </style>

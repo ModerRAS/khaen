@@ -1,0 +1,53 @@
+/** i18n 分片：routingV2（zh-CN）—— 终版设计（prototype-v2）的路由矩阵页。 */
+
+const messages = {
+  routingV2: {
+    title: '路由矩阵',
+    sub: '行按流折叠 · 点流名展开通道 · 列按用途分组',
+    editable: '可编辑',
+    readonly: '只读',
+    preset: '下混预设',
+    mixDownB: 'Mix Down B',
+    presetCenter: '中置下混',
+    presetLfe: 'LFE 分配',
+    presetFanout: '全通',
+    mixDownA: 'Mix Down A',
+    expandAll: '展开全部',
+    collapseAll: '折叠全部',
+    revert: '还原实际',
+    apply: '应用',
+    kbarWheel: '滚轮',
+    kbarWheelRest: '调增益',
+    kbarAlt: 'Alt+单击',
+    kbarAltRest: '断开',
+    kbarMenu: '右键',
+    kbarMenuRest: '菜单',
+    corner: '输入 \\ 输出',
+    groupMain: '主声道',
+    groupSub: '低音炮',
+    groupUnused: '未使用',
+    streamMeta: '{count} ch',
+    streamSum: '{count} 路已连',
+    channelIndex: ' · ch{index}',
+    draft: '草稿：{count} 项改动',
+    summary: '{streams} 条流 · {channels} 声道 · {outputs} 输出',
+    menuDisconnect: '断开',
+    menuZero: '设为 0 dB',
+    menuMute: '设为 −60 dB',
+    toastConnected: '已连接 {input} → {output}（{gain} dB）',
+    toastDisconnected: '已断开 {input} → {output}',
+    toastGain: '{input} → {output}：{gain} dB',
+    toastApply: '已应用 {count} 项改动',
+    toastConflict: '版本冲突，已重新读取后重试',
+    failed: '读取失败：{reason}',
+    loading: '正在读取路由…',
+    emptyTitle: '还没有任何路由',
+    emptyHint: '套用一个下混预设开始，或直接点交点建立连接。',
+    latency: '总延迟 {ms}',
+    latencyUnknown: '延迟未上报',
+    noStream: '内容声道',
+    roleUnassigned: '未分配'
+  }
+}
+
+export default messages

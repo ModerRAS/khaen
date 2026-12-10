@@ -1,93 +1,138 @@
 /* khaen design tokens
  *
- * 深色为默认（产品主用），浅色通过 html[data-theme='light'] 覆盖。
- * 依据：HANDOFF/20261126-khaen-webui-plan/PLAN.md §11.1（设计语言）与 §12.1（双主题 token）。
- * 纪律：组件与页面只引用变量，不写死颜色/字号/间距；新增 token 必须两套主题都给值。
+ * 视觉基准：HANDOFF/20261201-khaen-webui-redesign/prototype-v2/styles.css（**终版设计**）。
+ * 纪律：组件只引用变量，不写死颜色/字号/间距；新增 token 必须两套主题都给值。
+ *
+ * 与 v2 原型的对应：
+ *   --v2-* 原值  →  --khaen-* 语义名（下文逐条注明）
  */
 
 :root {
-  /* 表面 / 边框 */
-  --khaen-bg: #0f1115;
-  --khaen-panel: #161a22;
-  --khaen-panel-hover: #1c2230;
-  --khaen-border: #262d3a;
-  --khaen-border-strong: #33405a;
+  /* ---------------- 表面（v2: bg/side/card/chip/tile） ---------------- */
+  --khaen-bg: #0f1216;          /* v2 --bg */
+  --khaen-side: #151a20;        /* v2 --side：侧栏 */
+  --khaen-panel: #161c23;       /* v2 --card：卡片 */
+  --khaen-panel-hover: #1b232c; /* v2 .navitem:hover */
+  --khaen-tile: #121820;        /* v2 .tile：瓦片/表头底 */
+  --khaen-chip: #1d2833;        /* v2 --chip：按钮/徽标底 */
+  --khaen-border: #232c36;      /* v2 --line */
+  --khaen-border-strong: #2c3a48; /* v2 .btn 边框 */
+  --khaen-row-line: #1b232c;    /* v2 表格行分隔 */
 
-  /* 文本 */
-  --khaen-text: #e8ecf3;
-  --khaen-text-secondary: #9aa4b2;
-  --khaen-text-muted: #6b7480;
+  /* ---------------- 文本（v2: text/muted/dim/sub） ---------------- */
+  --khaen-text: #e8eef6;
+  --khaen-text-secondary: #8fa3b8; /* v2 --muted */
+  --khaen-text-dim: #7d8fa3;       /* v2 --dim：卡片 hint */
+  --khaen-text-muted: #5f7183;     /* v2 --sub：最弱一级 */
 
-  /* 语义色（含 16% 透明底色，用于徽标/提示条） */
-  --khaen-accent: #4f8cff;
-  --khaen-accent-soft: rgba(79, 140, 255, 0.16);
-  --khaen-success: #3fb950;
-  --khaen-success-soft: rgba(63, 185, 80, 0.16);
-  --khaen-warning: #d29922;
-  --khaen-warning-soft: rgba(210, 153, 34, 0.16);
-  --khaen-danger: #f85149;
-  --khaen-danger-soft: rgba(248, 81, 73, 0.16);
-  --khaen-muted: #6b7480;
-  --khaen-muted-soft: rgba(107, 116, 128, 0.16);
+  /* ---------------- 语义色（v2: green/amber/red/blue/purple） ---------------- */
+  --khaen-accent: #60a5fa;         /* v2 --blue */
+  --khaen-accent-soft: rgba(96, 165, 250, 0.16);
+  --khaen-success: #4ade80;
+  --khaen-success-soft: rgba(74, 222, 128, 0.14);
+  --khaen-warning: #fbbf24;
+  --khaen-warning-soft: rgba(251, 191, 36, 0.14);
+  --khaen-danger: #f87171;
+  --khaen-danger-soft: rgba(248, 113, 113, 0.14);
+  --khaen-purple: #a78bfa;
+  --khaen-muted: #5f7183;
+  --khaen-muted-soft: rgba(95, 113, 131, 0.16);
 
-  /* 间距标尺 4 / 8 / 12 / 16 / 24 / 32 */
+  /* 状态底色（v2 .pill/.badge 的深色底） */
+  --khaen-ok-bg: #12351f;
+  --khaen-ok-line: #2f7d4f;
+  --khaen-ok-text: #9be7b4;
+  --khaen-warn-bg: #33280c;
+  --khaen-warn-line: #7a5b12;
+  --khaen-warn-text: #fde68a;
+  --khaen-bad-bg: #3a1414;
+  --khaen-bad-line: #7f2b2b;
+  --khaen-bad-text: #fca5a5;
+
+  /* ---------------- 间距（v2 实际用到的一档） ---------------- */
   --khaen-space-1: 4px;
   --khaen-space-2: 8px;
   --khaen-space-3: 12px;
   --khaen-space-4: 16px;
+  --khaen-space-5: 20px;
   --khaen-space-6: 24px;
   --khaen-space-8: 32px;
 
-  /* 字号 */
-  --khaen-font-page-title: 20px;
-  --khaen-font-card-title: 14px;
-  --khaen-font-body: 13px;
-  --khaen-font-metric: 32px;
-  --khaen-font-aux: 12px;
+  /* ---------------- 字号（v2: 28 / 20 / 16 / 13 / 11 / 10.5） ---------------- */
+  --khaen-font-page-title: 28px;
+  --khaen-font-brand: 20px;
+  --khaen-font-card-title: 16px;
+  --khaen-font-body: 16px;
+  --khaen-font-metric: 40px;
+  --khaen-font-small: 13px;
+  --khaen-font-micro: 11px;
+  --khaen-font-micro-xs: 10.5px;
 
-  /* 圆角 / 阴影 / 动效 */
-  --khaen-radius-panel: 10px;
-  --khaen-radius-button: 6px;
-  --khaen-radius-tag: 4px;
+  /* 旧名保留（现有页面在用），值随 v2 字号档位 */
+  --khaen-font-aux: 13px;
+
+  /* ---------------- 圆角 / 阴影 / 动效（v2: 18 / 14 / 12 / 10） ---------------- */
+  --khaen-radius-panel: 18px;
+  --khaen-radius-control: 14px;
+  --khaen-radius-table: 12px;
+  --khaen-radius-nav: 10px;
+  --khaen-radius-tag: 999px;
+  --khaen-radius-button: 14px;
   --khaen-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.4);
   --khaen-transition: 150ms ease-out;
 
-  /* 字体栈（系统字体，不引外网字体） */
-  --khaen-font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei',
-    'PingFang SC', sans-serif;
-  --khaen-font-mono: ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, 'Liberation Mono', monospace;
+  /* ---------------- 字体栈 ---------------- */
+  --khaen-font-sans: 'Segoe UI', 'Noto Sans SC', 'PingFang SC', -apple-system, BlinkMacSystemFont, sans-serif;
+  --khaen-font-mono: ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace;
 
-  /* 版式尺寸 */
+  /* ---------------- 版式尺寸（v2: 侧栏 232 / 主区 28×32 / 内容 1400） ---------------- */
   --khaen-header-h: 56px;
-  --khaen-sidebar-w: 224px;
+  --khaen-sidebar-w: 232px;
   --khaen-sidebar-w-collapsed: 64px;
-  --khaen-content-max: 1440px;
+  --khaen-content-max: 1400px;
   --khaen-banner-h: 40px;
 
   color-scheme: dark;
 }
 
+/* 浅色主题：同一套形状与字号，只换表面与文本；语义色取浅底可读版本。 */
 html[data-theme='light'] {
-  --khaen-bg: #f5f7fb;
+  --khaen-bg: #f4f6fa;
+  --khaen-side: #eef1f6;
   --khaen-panel: #ffffff;
-  --khaen-panel-hover: #eef2f8;
-  --khaen-border: #d8dee9;
-  --khaen-border-strong: #b9c4d6;
+  --khaen-panel-hover: #e7ecf3;
+  --khaen-tile: #f7f9fc;
+  --khaen-chip: #eaeef5;
+  --khaen-border: #d9e0ea;
+  --khaen-border-strong: #c2ccda;
+  --khaen-row-line: #e8edf4;
 
-  --khaen-text: #1c2330;
-  --khaen-text-secondary: #5b6472;
-  --khaen-text-muted: #8a93a0;
+  --khaen-text: #1b2330;
+  --khaen-text-secondary: #55606f;
+  --khaen-text-dim: #6b7787;
+  --khaen-text-muted: #8c97a6;
 
-  --khaen-accent: #2f6feb;
-  --khaen-accent-soft: rgba(47, 111, 235, 0.12);
-  --khaen-success: #1a7f37;
-  --khaen-success-soft: rgba(26, 127, 55, 0.12);
-  --khaen-warning: #9a6700;
-  --khaen-warning-soft: rgba(154, 103, 0, 0.12);
-  --khaen-danger: #cf222e;
-  --khaen-danger-soft: rgba(207, 34, 46, 0.12);
-  --khaen-muted: #8a93a0;
-  --khaen-muted-soft: rgba(138, 147, 160, 0.16);
+  --khaen-accent: #2563eb;
+  --khaen-accent-soft: rgba(37, 99, 235, 0.12);
+  --khaen-success: #15803d;
+  --khaen-success-soft: rgba(21, 128, 61, 0.12);
+  --khaen-warning: #a16207;
+  --khaen-warning-soft: rgba(161, 98, 7, 0.12);
+  --khaen-danger: #dc2626;
+  --khaen-danger-soft: rgba(220, 38, 38, 0.12);
+  --khaen-purple: #7c3aed;
+  --khaen-muted: #8c97a6;
+  --khaen-muted-soft: rgba(140, 151, 166, 0.16);
+
+  --khaen-ok-bg: #e8f7ee;
+  --khaen-ok-line: #8fd4a8;
+  --khaen-ok-text: #14663a;
+  --khaen-warn-bg: #fdf5e3;
+  --khaen-warn-line: #e6c476;
+  --khaen-warn-text: #7a5207;
+  --khaen-bad-bg: #fdeaea;
+  --khaen-bad-line: #f0a6a6;
+  --khaen-bad-text: #9b1c1c;
 
   --khaen-shadow-card: 0 1px 2px rgba(15, 17, 21, 0.08);
 
@@ -96,17 +141,16 @@ html[data-theme='light'] {
 
 /* --------------------------------------------------------------------------
  * Element Plus 变量映射：让组件库的表面/文本/主色跟随 khaen token。
- * 选择器与 EP 的 html.dark 同优先级（0,1,1），且本文件在 EP CSS 之后导入，故生效。
  * -------------------------------------------------------------------------- */
 
 html[data-theme='dark'] {
   --el-color-primary: var(--khaen-accent);
-  --el-color-primary-light-3: #3f6fc4;
-  --el-color-primary-light-5: #32589b;
-  --el-color-primary-light-7: #25406e;
-  --el-color-primary-light-8: #1e3459;
-  --el-color-primary-light-9: #172844;
-  --el-color-primary-dark-2: #7ba8ff;
+  --el-color-primary-light-3: #4a8be0;
+  --el-color-primary-light-5: #3d74bd;
+  --el-color-primary-light-7: #2f5a94;
+  --el-color-primary-light-8: #284a78;
+  --el-color-primary-light-9: #21395c;
+  --el-color-primary-dark-2: #8fc0ff;
 
   --el-bg-color: var(--khaen-panel);
   --el-bg-color-page: var(--khaen-bg);
@@ -115,7 +159,7 @@ html[data-theme='dark'] {
   --el-text-color-regular: var(--khaen-text);
   --el-text-color-secondary: var(--khaen-text-secondary);
   --el-text-color-placeholder: var(--khaen-text-muted);
-  --el-text-color-disabled: var(--khaen-muted);
+  --el-text-color-disabled: var(--khaen-text-muted);
   --el-border-color: var(--khaen-border);
   --el-border-color-light: var(--khaen-border);
   --el-border-color-lighter: var(--khaen-border);

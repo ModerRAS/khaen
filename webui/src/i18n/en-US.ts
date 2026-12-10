@@ -1096,7 +1096,7 @@ const messages: Messages = {
     },
     receipt: {
       title: 'Two-phase receipt',
-      desc: 'prepare only creates a draft; commit applies it at the block boundary and abort discards it. Receipts come from the daemon control plane (T70f-b proxies rt-host), not from page-side inference.',
+      desc: 'prepare only creates a draft; commit applies it at the block boundary and abort discards it. Receipts come from the daemon control plane (proxying rt-host), not from page-side inference.',
       draftTitle: 'Draft (prepared)',
       empty: 'No draft has been prepared yet.',
       commitTitle: 'Commit receipt',
@@ -1190,7 +1190,7 @@ const messages: Messages = {
     },
     master: {
       title: 'Master volume (NOT_AVAILABLE)',
-      desc: 'The control protocol (T70f-a/b) has no master volume op',
+      desc: 'The control protocol has no master volume op',
       reason:
         'The control plane has no master volume: /api/surface volume only accepts per-lane protection gains （lane, gain_db）; there is no single-master field, storage or readback. Pretending "write every lane" were a master would overwrite per-lane trims, so the page offers per-lane gain drafts instead.',
       field: {
@@ -1198,7 +1198,7 @@ const messages: Messages = {
         task: 'Task',
         readback: 'Current master volume readback'
       },
-      sourceValue: 'daemon control plane (T70f-b proxies rt-host)',
+      sourceValue: 'daemon control plane (proxying rt-host)',
       taskValue: 'R',
       replacedBy: 'Alternative: use the per-lane gain editor on the right; the current gains cannot be read back (no read endpoint).'
     },
@@ -1541,7 +1541,7 @@ const messages: Messages = {
       latencyReason: 'The plan latency is unreadable (neither status nor history has a value)',
       historyReason: 'Plan history has not been read or is unavailable',
       segmentsReason:
-        'No read-only endpoint reports the applied plan section list/count: the daemon reports segments/segment_count only in the POST /api/plan/upload ack (T55); /api/status and /api/plan/history do not contain it. This page never passes the route count off as the segment count; the upload/view entry is on /channels.',
+        'No read-only endpoint reports the applied plan section list/count: the daemon reports segments/segment_count only in the POST /api/plan/upload ack; /api/status and /api/plan/history do not contain it. This page never passes the route count off as the segment count; the upload/view entry is on /channels.',
     },
     notWired: {
       title: 'Capabilities reported as not wired by the backend',

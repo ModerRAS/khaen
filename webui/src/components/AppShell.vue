@@ -23,7 +23,6 @@ import {
   Menu,
   Monitor,
   Moon,
-  Loading,
   Odometer,
   Refresh,
   SetUp,
@@ -33,20 +32,17 @@ import {
   Timer,
   User
 } from '@element-plus/icons-vue'
-import { navGroups, type NavItem } from '@/router'
+import { navItems, type NavItem } from '@/router'
 import { ensureMeta } from '@/stores/meta'
 import { useTheme, type ThemeMode } from '@/composables/useTheme'
 import { useViewport } from '@/composables/useViewport'
 import { setLocale } from '@/i18n'
 import { logout } from '@/stores/session'
 import { refreshStatus, statusState } from '@/stores/status'
-import { isStatusStale, runStateKind, runStateLabelKey } from '@/api/status'
-import { loadReleaseVersion, releaseVersionState } from '@/stores/version'
-import { formatDecimal, toRateUnit } from '@/utils/format'
-import StatusBadge from './StatusBadge.vue'
-import type { StatusKind } from '@/types/ui'
+import { isStatusStale } from '@/api/status'
+import { loadReleaseVersion } from '@/stores/version'
 
-const { t, locale } = useI18n({ useScope: 'global' })
+const { t } = useI18n({ useScope: 'global' })
 const route = useRoute()
 const router = useRouter()
 const { isMobile, isNarrow } = useViewport()
@@ -88,37 +84,6 @@ const collapsed = computed(() => !isMobile.value && (isNarrow.value || userColla
 
 const pageTitle = computed(() => t(route.meta.titleKey ?? 'nav.overview'))
 
-/* ------------------------------------------ 顶栏徽标 / 侧栏链路：接真实 /api/status */
-
-const runStateBadge = computed<{ kind: StatusKind; value: string | undefined }>(() => {
-  const current = statusState.data?.state ?? null
-  const key = runStateLabelKey(current)
-  const fallback = current !== null && current.value !== null ? current.value : undefined
-  return { kind: runStateKind(current), value: key !== null ? t(key) : fallback }
-})
-
-const planBadge = computed<string | undefined>(() => {
-  const version = statusState.data?.plan.version ?? null
-  return version === null ? undefined : 'v' + String(version)
-})
-
-const planBadgeKind = computed<StatusKind>(() => (planBadge.value === undefined ? 'unknown' : 'safe'))
-
-const deviceRateBadge = computed<string | undefined>(() => {
-  const unit = toRateUnit(statusState.data?.format.device_rate ?? null)
-  if (unit === null) {
-    return undefined
-  }
-  const value = formatDecimal(unit.value, 2, locale.value === 'en-US' ? 'en-US' : 'zh-CN')
-  return value === null ? undefined : value + ' ' + t(unit.unitKey)
-})
-
-const deviceRateBadgeKind = computed<StatusKind>(() => {
-  if (deviceRateBadge.value === undefined) {
-    return 'unknown'
-  }
-  return statusState.data?.format.rate_asserted === false ? 'muted' : 'safe'
-})
 
 const hostLinkHealth = computed<'ok' | 'stale' | 'unknown'>(() => {
   const current = statusState.data
@@ -240,69 +205,54 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
       'is-drawer-open': drawerOpen
     }"
   >
-    <header class="app-header">
-      <el-button
-        v-if="isMobile"
-        text
-        class="touch-target"
-        :aria-label="t('shell.menu')"
-        @click="drawerOpen = true"
-      >
+    <header v-if="isMobile" class="app-header">
+      <el-button text class="touch-target" :aria-label="t('shell.menu')" @click="drawerOpen = true">
         <el-icon :size="20"><Menu /></el-icon>
       </el-button>
-      <el-button
-        v-else
-        text
-        class="touch-target"
-        :aria-label="collapsed ? t('shell.expand') : t('shell.collapse')"
-        @click="toggleCollapsed"
-      >
-        <el-icon :size="18"><ArrowRight v-if="collapsed" /><ArrowLeft v-else /></el-icon>
-      </el-button>
-
       <span class="topbar__title">{{ pageTitle }}</span>
-      <span
-        class="topbar__version mono"
-        :title="t('topbar.versionHint')"
-        :aria-label="t('topbar.version') + ' ' + (releaseVersionState.label ?? t('common.dash'))"
-      >
-        <span class="topbar__version-label">{{ t('topbar.version') }}</span>
-        <span>{{ releaseVersionState.label ?? t('common.dash') }}</span>
-      </span>
-      <span class="topbar__spacer" />
+    </header>
 
-      <div class="topbar__badges">
-        <StatusBadge :kind="runStateBadge.kind" :label="t('topbar.runState')" :value="runStateBadge.value" />
-        <StatusBadge :kind="planBadgeKind" :label="t('topbar.plan')" :value="planBadge" />
-        <StatusBadge :kind="deviceRateBadgeKind" :label="t('topbar.deviceRate')" :value="deviceRateBadge" />
+    <aside v-if="!isMobile || drawerOpen" class="app-sidebar">
+      <div class="brand">
+        <span class="brand__name">khaen<span class="brand__dot">·</span>dsp</span>
+        <el-button
+          v-if="!isMobile"
+          text
+          class="brand__collapse"
+          :aria-label="collapsed ? t('shell.expand') : t('shell.collapse')"
+          @click="toggleCollapsed"
+        >
+          <el-icon :size="16"><ArrowRight v-if="collapsed" /><ArrowLeft v-else /></el-icon>
+        </el-button>
       </div>
 
-      <div class="topbar__actions">
-        <el-tooltip :content="t('common.refresh')" placement="bottom">
-          <el-button
-            text
-            class="touch-target"
-            :aria-label="t('common.refresh')"
-            :loading="statusState.refreshing"
-            :disabled="statusState.refreshing"
-            @click="onRefresh"
-          >
-            <el-icon v-if="!statusState.refreshing" :size="18"><Refresh /></el-icon>
-          </el-button>
-        </el-tooltip>
-
-        <el-tooltip
-          :content="themeResolved === 'dark' ? t('theme.toggleToLight') : t('theme.toggleToDark')"
-          placement="bottom"
+      <nav class="nav">
+        <a
+          v-for="item in navItems"
+          :key="item.name"
+          class="nav-item"
+          :class="{ 'is-active': route.name === item.name }"
+          :href="item.path"
+          :title="navTitle(item)"
+          @click.prevent="navigate(item)"
         >
-          <el-button text class="touch-target" :aria-label="t('topbar.themeToggle')" @click="toggleTheme">
-            <el-icon :size="18"><Sunny v-if="themeResolved === 'dark'" /><Moon v-else /></el-icon>
-          </el-button>
-        </el-tooltip>
+          <el-icon :size="20"><component :is="ICONS[item.icon]" /></el-icon>
+          <span v-if="!collapsed" class="nav-item__label">{{ t(item.titleKey) }}</span>
+        </a>
+      </nav>
 
+      <div class="sidebar-footer">
+        <span class="connection-dot" :class="hostLinkDotClass" :title="hostLinkText" aria-hidden="true" />
+        <span class="k-spacer" />
+        <el-button text class="touch-target" :aria-label="t('common.refresh')" :loading="statusState.refreshing" @click="onRefresh">
+          <el-icon v-if="!statusState.refreshing" :size="16"><Refresh /></el-icon>
+        </el-button>
+        <el-button text class="touch-target" :aria-label="t('topbar.themeToggle')" @click="toggleTheme">
+          <el-icon :size="16"><Sunny v-if="themeResolved === 'dark'" /><Moon v-else /></el-icon>
+        </el-button>
         <el-dropdown trigger="click" @command="onMenuCommand">
           <el-button text class="touch-target" :aria-label="t('topbar.userMenu')">
-            <el-icon :size="18"><User /></el-icon>
+            <el-icon :size="16"><User /></el-icon>
           </el-button>
           <template #dropdown>
             <el-dropdown-menu>
@@ -324,65 +274,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
                   <span>{{ t('theme.light') }}</span>
                 </span>
               </el-dropdown-item>
-              <el-dropdown-item divided command="locale:zh-CN">
-                <span class="menu-line">
-                  <el-icon v-if="locale === 'zh-CN'"><Check /></el-icon>
-                  <span>{{ t('locale.zhCN') }}</span>
-                </span>
-              </el-dropdown-item>
-              <el-dropdown-item command="locale:en-US">
-                <span class="menu-line">
-                  <el-icon v-if="locale === 'en-US'"><Check /></el-icon>
-                  <span>{{ t('locale.enUS') }}</span>
-                </span>
-              </el-dropdown-item>
-              <el-dropdown-item divided command="system:password">
-                <span class="menu-line">
-                  <span>{{ t('topbar.changePassword') }}</span>
-                </span>
-              </el-dropdown-item>
-              <el-dropdown-item divided command="auth:logout" :disabled="signingOut">
-                <span class="menu-line">
-                  <span>{{ t('topbar.logout') }}</span>
-                  <el-icon v-if="signingOut" class="is-loading"><Loading /></el-icon>
-                </span>
-              </el-dropdown-item>
+              <el-dropdown-item command="logout" divided>{{ t('topbar.logout') }}</el-dropdown-item>
             </el-dropdown-menu>
           </template>
         </el-dropdown>
-      </div>
-    </header>
-
-    <aside v-if="!isMobile || drawerOpen" class="app-sidebar">
-      <div class="brand">
-        <span class="brand__mark" aria-hidden="true">KH</span>
-        <div v-if="!collapsed" class="brand__text">
-          <div class="brand__name">{{ t('app.name') }}</div>
-          <div class="brand__version">{{ t('app.version', { version: releaseVersionState.label ?? t('common.dash') }) }}</div>
-        </div>
-      </div>
-
-      <template v-for="group in navGroups" :key="group.key">
-        <div v-if="!collapsed" class="nav-group__label">{{ t(group.labelKey) }}</div>
-        <nav class="nav">
-          <a
-            v-for="item in group.items"
-            :key="item.name"
-            class="nav-item"
-            :class="{ 'is-active': route.name === item.name }"
-            :href="item.path"
-            :title="navTitle(item)"
-            @click.prevent="navigate(item)"
-          >
-            <el-icon :size="18"><component :is="ICONS[item.icon]" /></el-icon>
-            <span v-if="!collapsed" class="nav-item__label">{{ t(item.titleKey) }}</span>
-          </a>
-        </nav>
-      </template>
-
-      <div class="sidebar-footer">
-        <span class="connection-dot" :class="hostLinkDotClass" aria-hidden="true" />
-        <span v-if="!collapsed">{{ hostLinkText }}</span>
       </div>
     </aside>
 

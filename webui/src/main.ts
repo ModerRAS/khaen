@@ -13,6 +13,7 @@ import 'element-plus/dist/index.css'
 import 'element-plus/theme-chalk/dark/css-vars.css'
 import '@/styles/tokens.css'
 import '@/styles/main.css'
+import '@/styles/v2.css'
 
 import App from '@/App.vue'
 import { router } from '@/router'

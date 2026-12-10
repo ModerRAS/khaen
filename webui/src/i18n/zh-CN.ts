@@ -1095,7 +1095,7 @@ const messages = {
     },
     receipt: {
       title: '两阶段回执',
-      desc: 'prepare 只准备草稿，commit 才在块边界生效，abort 丢弃。回执来自 daemon 控制面（T70f-b 转发 rt-host），不是页面推断。',
+      desc: 'prepare 只准备草稿，commit 才在块边界生效，abort 丢弃。回执来自 daemon 控制面转发的 rt-host 结果，不是页面推断。',
       draftTitle: '草稿（已准备）',
       empty: '尚未准备任何草稿。',
       commitTitle: '提交回执',
@@ -1187,7 +1187,7 @@ const messages = {
     },
     master: {
       title: '主音量（NOT_AVAILABLE）',
-      desc: '控制协议（T70f-a/b）没有 master volume op',
+      desc: '控制协议里没有 master volume op',
       reason:
         '控制面没有主音量：/api/surface volume 只接受逐 lane 保护增益 （lane, gain_db），没有单一主音量的字段、存储或回读接口。把「写所有 lane」伪装成主音量会覆盖逐 lane 修剪，因此页面不提供主音量控件，改为逐 lane 增益草稿。',
       field: {
@@ -1195,7 +1195,7 @@ const messages = {
         task: '对应任务',
         readback: '当前主音量回读'
       },
-      sourceValue: 'daemon 控制面（T70f-b 转发 rt-host）',
+      sourceValue: 'daemon 控制面（转发 rt-host）',
       taskValue: 'R',
       replacedBy: '替代方案：用右侧「逐 lane 增益」逐个设置并提交；当前实际增益不可读（无读接口）。'
     },
@@ -1537,7 +1537,7 @@ const messages = {
       latencyReason: '方案延迟不可读（status 与历史都没有值）',
       historyReason: '方案历史尚未读取或不可用',
       segmentsReason:
-        '当前生效方案的区段清单/区段数没有任何只读接口上报：daemon 只在 POST /api/plan/upload 的回执里报告 segments/segment_count（T55），/api/status 与 /api/plan/history 都不含它。本页不把路由条目数冒充区段数；上传/查看入口在 /channels。',
+        '当前生效方案的区段清单/区段数没有任何只读接口上报：daemon 只在 POST /api/plan/upload 的回执里报告 segments/segment_count，/api/status 与 /api/plan/history 都不含它。本页不把路由条目数冒充区段数；上传/查看入口在 /channels。',
     },
     notWired: {
       title: '后端上报的未接入能力',

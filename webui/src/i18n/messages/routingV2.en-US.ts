@@ -1,0 +1,53 @@
+/** i18n fragment: routingV2 (en-US) — key parity with zh-CN. */
+
+const messages = {
+  routingV2: {
+    title: 'Routing matrix',
+    sub: 'Rows fold by stream · click a stream name to expand · columns grouped by use',
+    editable: 'Editable',
+    readonly: 'Read-only',
+    preset: 'Downmix preset',
+    mixDownB: 'Mix Down B',
+    presetCenter: 'Center downmix',
+    presetLfe: 'LFE assign',
+    presetFanout: 'Fan-out',
+    mixDownA: 'Mix Down A',
+    expandAll: 'Expand all',
+    collapseAll: 'Collapse all',
+    revert: 'Revert to live',
+    apply: 'Apply',
+    kbarWheel: 'Wheel',
+    kbarWheelRest: 'adjust gain',
+    kbarAlt: 'Alt+click',
+    kbarAltRest: 'disconnect',
+    kbarMenu: 'Right-click',
+    kbarMenuRest: 'menu',
+    corner: 'Input \\ Output',
+    groupMain: 'Main',
+    groupSub: 'Subwoofers',
+    groupUnused: 'Unused',
+    streamMeta: '{count} ch',
+    streamSum: '{count} connected',
+    channelIndex: ' · ch{index}',
+    draft: 'Draft: {count} change(s)',
+    summary: '{streams} streams · {channels} channels · {outputs} outputs',
+    menuDisconnect: 'Disconnect',
+    menuZero: 'Set to 0 dB',
+    menuMute: 'Set to −60 dB',
+    toastConnected: 'Connected {input} → {output} ({gain} dB)',
+    toastDisconnected: 'Disconnected {input} → {output}',
+    toastGain: '{input} → {output}: {gain} dB',
+    toastApply: 'Applied {count} change(s)',
+    toastConflict: 'Version conflict — re-read and retried',
+    failed: 'Could not read: {reason}',
+    loading: 'Reading routing…',
+    emptyTitle: 'No routes yet',
+    emptyHint: 'Apply a downmix preset to start, or click a crosspoint to connect.',
+    latency: 'total {ms}',
+    latencyUnknown: 'latency not reported',
+    noStream: 'Content channels',
+    roleUnassigned: 'unassigned'
+  }
+}
+
+export default messages
