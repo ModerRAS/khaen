@@ -286,11 +286,10 @@ export interface LayoutPreset {
 
 export const LAYOUT_PRESETS: readonly LayoutPreset[] = [
   { id: '2.0', roles: ['L', 'R'] },
-  { id: '5.1', roles: ['L', 'R', 'C', 'LFE', 'Ls', 'Rs'] },
-  { id: '7.1', roles: ['L', 'R', 'C', 'LFE', 'Ls', 'Rs', 'Lb', 'Rb'] },
-  { id: '5.1.2', roles: ['L', 'R', 'C', 'LFE', 'Ls', 'Rs', 'Tfl', 'Tfr'] },
-  { id: '5.1.4', roles: ['L', 'R', 'C', 'LFE', 'Ls', 'Rs', 'Tfl', 'Tfr', 'Tml', 'Tmr'] },
-  { id: '7.1.4', roles: ['L', 'R', 'C', 'LFE', 'Ls', 'Rs', 'Lb', 'Rb', 'Tfl', 'Tfr', 'Tml', 'Tmr'] },
+  { id: '5.1', roles: ['L', 'R', 'C', 'Ls', 'Rs', 'LFE'] },
+  { id: '5.1.2', roles: ['L', 'R', 'C', 'Ls', 'Rs', 'LFE', 'Tfl', 'Tfr'] },
+  { id: '5.1.4', roles: ['L', 'R', 'C', 'Ls', 'Rs', 'LFE', 'Tfl', 'Tfr', 'Tml', 'Tmr'] },
+  { id: '7.1.4', roles: ['L', 'R', 'C', 'Ls', 'Rs', 'Lb', 'Rb', 'LFE', 'Tfl', 'Tfr', 'Tml', 'Tmr'] },
   {
     id: '9.1.6',
     roles: ['L', 'R', 'C', 'Lw', 'Rw', 'Ls', 'Rs', 'Lb', 'Rb', 'LFE', 'Tfl', 'Tfr', 'Tml', 'Tmr', 'Trl', 'Trr']

@@ -27,6 +27,14 @@ const loading = ref(false)
 const error = ref<string | null>(null)
 const showUnassigned = ref(true)
 
+/** 触屏没有 hover：点单元格用 bottom sheet 展示同一份说明（与 title 文本一致）。 */
+const sheet = ref<{ title: string; lines: string[] } | null>(null)
+
+function openSheet(title: string, text: string): void {
+  if (text.length === 0) return
+  sheet.value = { title, lines: text.split('\n') }
+}
+
 const rows = computed<ChannelAttrRow[]>(() => snapshot.value?.rows ?? [])
 const visibleRows = computed<ChannelAttrRow[]>(() =>
   showUnassigned.value ? rows.value : rows.value.filter((row) => row.role !== null)
@@ -173,12 +181,17 @@ onMounted(load)
             <span v-else>{{ row.role }}</span>
           </td>
           <td
-            :class="row.attr && isInverted(row.attr.polarity_effective) ? 'pol--inv' : 'pol--pos'"
+            :class="[row.attr && isInverted(row.attr.polarity_effective) ? 'pol--inv' : 'pol--pos', 'tap']"
             :title="polarityTooltip(row)"
+            @click="openSheet(t('attrsPanel.colPolarity'), polarityTooltip(row))"
           >
             {{ row.attr === null || row.attr.polarity_effective === null ? t('attrsPanel.unknown') : row.attr.polarity_effective > 0 ? '+1' : '−1' }}
           </td>
-          <td class="k-mono" :title="delayTooltip(row)">{{ numText(row.attr?.delay_ms ?? null, 2) }}</td>
+          <td
+            class="k-mono tap"
+            :title="delayTooltip(row)"
+            @click="openSheet(t('attrsPanel.colDelay'), delayTooltip(row))"
+          >{{ numText(row.attr?.delay_ms ?? null, 2) }}</td>
           <td class="k-mono">{{ numText(row.attr?.level_db ?? null, 1) }}</td>
           <td class="k-mono">{{ filterText(row.attr?.hpf_type ?? null, row.attr?.hpf_hz ?? null) }}</td>
           <td class="k-mono">{{ filterText(row.attr?.lpf_type ?? null, row.attr?.lpf_hz ?? null) }}</td>
@@ -187,6 +200,16 @@ onMounted(load)
         </tr>
       </tbody>
     </table>
+
+    <div v-if="sheet !== null" class="k-sheet-mask" @click="sheet = null">
+      <div class="k-sheet" @click.stop>
+        <h3>{{ sheet.title }}</h3>
+        <p v-for="(line, index) in sheet.lines" :key="index">{{ line }}</p>
+        <button class="k-btn k-btn--sm close" type="button" @click="sheet = null">
+          {{ t('common.close') }}
+        </button>
+      </div>
+    </div>
 
     <p class="k-small k-dim foot">{{ t('attrsPanel.footDelay') }}</p>
     <p class="k-small k-dim foot">{{ t('attrsPanel.footFilters') }}</p>
@@ -210,5 +233,6 @@ onMounted(load)
 .tag { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 999px; font-size: 10px; border: 1px solid var(--khaen-warn-line); color: var(--khaen-warning); }
 .tag--warn { border-color: var(--khaen-danger); color: var(--khaen-danger); }
 .foot { margin: 0; }
+.tap { cursor: pointer; }
 .error { color: var(--khaen-danger); }
 </style>

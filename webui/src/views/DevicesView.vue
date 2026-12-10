@@ -10,7 +10,7 @@
  * - 应用走 audio-profile 两阶段（prepare → apply），失败不假成功；
  * - 字段缺失一律「未上报/未知」，不补 0、不猜。
  */
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import RefreshButton from '@/components/RefreshButton.vue'
@@ -65,7 +65,8 @@ const rateText = computed<string>(() => {
 /* ---------------------------------------------------------------- 角色与预设 */
 const baseProfile = computed<AudioProfile | null>(() => editingProfile(audioProfileState.snapshot))
 const presetProfile = ref<AudioProfile | null>(null)
-const presetId = ref<string | null>(null)
+const presetId = ref<string | null>('5.1.4')
+const presetSeeded = ref(false)
 const applying = ref(false)
 
 const profileRows = computed(() => {
@@ -102,6 +103,13 @@ const presetChanges = computed<number>(() => {
 })
 
 const usedCount = computed(() => profileRows.value.filter((row) => row.enabled).length)
+
+/** 首次拿到 profile 时按原型默认选中 5.1.4 并预计算草稿（不自动写设备）。 */
+watch(baseProfile, (profile) => {
+  if (profile === null || presetSeeded.value) return
+  presetSeeded.value = true
+  presetProfile.value = applyLayoutPreset(profile, '5.1.4')
+}, { immediate: true })
 
 function pickPreset(id: string): void {
   const base = baseProfile.value
