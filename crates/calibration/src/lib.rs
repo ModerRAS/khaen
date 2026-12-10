@@ -77,6 +77,7 @@ pub mod rt60;
 pub mod single_point_bundle;
 pub mod single_point_job;
 pub mod single_point_scene;
+pub mod spread;
 pub mod sweep;
 pub mod warmup;
 pub mod wav;
@@ -140,5 +141,9 @@ pub use single_point_bundle::{
 pub use single_point_scene::{
     fir_artifact_path, run_single_point_scene, write_scene_artifacts, SceneArtifacts,
     SceneBridgeError, SceneSummary, FIR_ARTIFACT_DIR, METRICS_ARTIFACT_PATH, REPORT_ARTIFACT_PATH,
+};
+pub use spread::{
+    band_spread, band_spread_oct, octave_smooth, percentile_linear, DEFAULT_SMOOTH_FRAC, MAG_FLOOR,
+    SMOOTH_FALLBACK_INDEX, SMOOTH_MIN_HZ, SPREAD_HIGH_PERCENTILE, SPREAD_LOW_PERCENTILE,
 };
 pub use wav::{parse_wav, read_wav_file, Wav, WavError};
