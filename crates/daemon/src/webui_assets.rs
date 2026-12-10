@@ -12,7 +12,8 @@
 //! - `WEBUI_PACKAGE_VERSION`：构建期从 `webui/package.json` 的 `version` 提取的控制台版本
 //!   （`/api/meta` 的 `web_version`；读不到时回退 workspace 版本）。
 //!
-//! 改前端源码后必须 `cd webui && pnpm build` 并把 `webui/dist` 一起提交（见 `webui/README.md`）；
+//! 改前端源码后必须重建 `webui/dist`（`cargo xtask ui`，见 `webui/README.md`）；dist **不入库**
+//! （`.gitignore` 已忽略），由 CI/release 在 `cargo` 之前现构建；
 //! 只改源码不重建时 daemon 发出去的仍是旧表（`rerun-if-changed` 会在 dist 变化后自动重编）。
 
 include!(concat!(env!("OUT_DIR"), "/webui_assets_table.rs"));

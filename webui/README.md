@@ -539,20 +539,33 @@ mock 的 `/healthz` 返回 **release 版本**（mismatch/consistent 为 v0.1.2�
 mock 只实现 PLAN §4.1/§4.2/§4.4 与 M3/M4 控制面契约（M3b/T58 路由页不新增端点：复用上述 status/channels/history fixture 组合），
 用于前端自测，**不能替代真实 Rust/axum 后端**。
 
-## 构建与 dist 入库
+## 构建与 dist（不入库）
 
-`webui/dist/` 是**提交进仓库**的构建产物：daemon 在编译期把它整个编进二进制，
-所以没有 Node 工具链的人也能直接 `cargo build` 出带控制台的 daemon。
+`webui/dist/` **不再提交进仓库**（`.gitignore` 已忽略 `webui/dist/`）。daemon 在编译期把它整个
+`include_bytes!` 编进二进制，所以 dist 必须**在磁盘上存在**，但它由构建产生，不属于源码。
+
+推荐一条命令（仓库根执行）：
+
+```bash
+cargo xtask ui          # pnpm install --frozen-lockfile + vite build -> webui/dist
+cargo xtask ui-check    # 构建到临时目录，与 webui/dist 逐字节比对（不写仓库，跑完即删）
+```
+
+手工等价：
 
 ```bash
 cd webui
-pnpm install --offline --frozen-lockfile   # 首次或依赖变更（提交 pnpm-lock.yaml）
-pnpm build                                 # 产物写入 webui/dist/
+pnpm install --offline --frozen-lockfile
+pnpm build
 ```
 
-纪律：**改完 `src/`、`public/`、`index.html` 或 `vite.config.ts`，必须重新 `pnpm build` 并一起提交 `dist/`。**
-构建必须**确定性**：构建信息只来自 `KHAEN_WEBUI_BUILD_ID`（缺省 `local`），不使用任何时间戳；
-连续两次 `pnpm build` 的 dist 逐文件 SHA256 必须一致（本任务已校验：7 个文件全部一致）。
+纪律：
+
+- **改完 `src/`、`public/`、`index.html` 或 `vite.config.ts`，必须重建 `webui/dist`**，
+  否则 daemon 内嵌的仍是旧资源；`cargo xtask ui-check` 用真实字节比对来防这件事；
+- 构建必须**确定性**：构建信息只来自 `KHAEN_WEBUI_BUILD_ID`（缺省 `local`），不使用时间戳；
+  连续两次 `pnpm build` 的 dist 逐文件 SHA256 必须一致（7 个文件已校验一致）；
+- CI 的 `check` job 与 `release.yml` 都在跑 `cargo` 之前自己构建前端，不依赖仓库里的 dist。
 
 ## 门禁（提交前必须全绿）
 
