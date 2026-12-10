@@ -235,6 +235,38 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
                     format!("filter lane {} >= lanes {}", filter.lane, crossover.lanes),
                 ));
             }
+            // IIR 记录：按 biquad 段数与独立额度计数（分频有自己的上限，不占模态 EQ 的额度）。
+            if filter.is_iir() {
+                if !filter.coeffs.is_empty() {
+                    rejections.push(Rejection::new(
+                        "crossover_iir_record",
+                        format!("lane {}: IIR record must not carry FIR taps", filter.lane),
+                    ));
+                    continue;
+                }
+                let sections = filter.biquads.len() as u64;
+                if sections > u64::from(limits.max_crossover_biquads_per_lane) {
+                    rejections.push(Rejection::new(
+                        "crossover_biquads",
+                        format!(
+                            "lane {}: {sections} biquads, limit {}",
+                            filter.lane, limits.max_crossover_biquads_per_lane
+                        ),
+                    ));
+                }
+                // 每段 5 个系数（b0/b1/b2/a1/a2），每段 2 个状态。
+                coefficients += sections * 5;
+                convolution_taps += sections * 5;
+                crossover_state += sections * 2;
+                // IIR 没有线性相位群延迟；延迟由 crossover_latency（FIR）与矩阵统一计。
+                continue;
+            }
+            if filter.invert {
+                rejections.push(Rejection::new(
+                    "crossover_invert",
+                    format!("lane {}: FIR record sets polarity invert", filter.lane),
+                ));
+            }
             if filter.coeffs.is_empty() {
                 rejections.push(Rejection::new(
                     "crossover_taps",

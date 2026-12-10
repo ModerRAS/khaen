@@ -84,6 +84,7 @@ use khaen_core::kernels::direct::{
 use khaen_core::kernels::dispatch::{direct_block_f32_optimized, partitioned_block_f32_optimized};
 use khaen_core::kernels::partitioned::{partitioned_block_f32, PartitionedLayout, PartitionedPlan};
 use khaen_core::plan::CrossoverSection;
+use khaen_core::plan::PeqSection;
 
 use super::{CompileError, KernelPath};
 
@@ -171,6 +172,22 @@ enum LaneFir {
     /// 指针（22 lane 省 ~16 KiB）；解析开销在 RT 路径上只是一次指针解引用。
     Direct(Box<DirectFir>),
     Partitioned(Box<PartitionedFir>),
+    /// IIR：biquad 级联（Direct Form II transposed）+ 极性。
+    Iir(Box<IirLane>),
+}
+
+/// 单 lane 的 IIR 分频支路。
+///
+/// 状态按段存 `z1, z2`（DF-II transposed），跨块保留；级联在块内就地计算
+/// （DF-II transposed 的 y 只依赖当前 x 与该段状态，覆盖 x 不影响正确性）。
+#[derive(Debug)]
+struct IirLane {
+    /// biquad 级联（a0 已归一化）。
+    sections: Vec<PeqSection>,
+    /// 每段 2 个状态：`[z1, z2]`。
+    state: Vec<f32>,
+    /// 本支路极性。
+    invert: bool,
 }
 
 /// crossover 段状态：每 lane 可选的一条 FIR。
@@ -204,6 +221,32 @@ impl CrossoverStage {
                 }
                 if filters[lane].is_some() {
                     return Err(CompileError::InvalidSection("duplicate crossover lane"));
+                }
+                if filter.is_iir() {
+                    if !filter.coeffs.is_empty() {
+                        return Err(CompileError::InvalidSection(
+                            "crossover IIR record must not carry FIR taps",
+                        ));
+                    }
+                    for section in &filter.biquads {
+                        for coeff in [section.b0, section.b1, section.b2, section.a1, section.a2] {
+                            if !coeff.is_finite() {
+                                return Err(CompileError::NonFiniteCoefficient("crossover iir"));
+                            }
+                        }
+                    }
+                    filters[lane] = Some(LaneFir::Iir(Box::new(IirLane {
+                        sections: filter.biquads.clone(),
+                        state: vec![0.0f32; filter.biquads.len() * 2],
+                        invert: filter.invert,
+                    })));
+                    continue;
+                }
+                if filter.invert {
+                    // FIR 记录的 flags.bit0 目前无语义；静默忽略会让 plan 与执行不一致，直接拒绝。
+                    return Err(CompileError::InvalidSection(
+                        "crossover FIR record must not set polarity invert",
+                    ));
                 }
                 if filter.coeffs.is_empty() {
                     return Err(CompileError::InvalidSection("crossover filter has no taps"));
@@ -351,6 +394,33 @@ impl CrossoverStage {
                     // 编译期已保证参数合法；若内核仍报错则本 lane 静音（fail-safe，不 panic）。
                     if !status.is_ok() {
                         out.fill(0.0);
+                    }
+                }
+                Some(LaneFir::Iir(fir)) => {
+                    let inp = &input[base..base + frames];
+                    let out = &mut output[base..base + frames];
+                    out.copy_from_slice(inp);
+                    // 级联：每段就地过一遍（DF-II transposed）。
+                    let mut index = 0;
+                    while index < fir.sections.len() {
+                        let section = fir.sections[index];
+                        let mut z1 = fir.state[index * 2];
+                        let mut z2 = fir.state[index * 2 + 1];
+                        for sample in out.iter_mut() {
+                            let x = *sample;
+                            let y = section.b0 * x + z1;
+                            z1 = section.b1 * x - section.a1 * y + z2;
+                            z2 = section.b2 * x - section.a2 * y;
+                            *sample = y;
+                        }
+                        fir.state[index * 2] = z1;
+                        fir.state[index * 2 + 1] = z2;
+                        index += 1;
+                    }
+                    if fir.invert {
+                        for sample in out.iter_mut() {
+                            *sample = -*sample;
+                        }
                     }
                 }
                 Some(LaneFir::Partitioned(fir)) => {
