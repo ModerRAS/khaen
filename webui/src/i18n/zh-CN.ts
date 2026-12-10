@@ -1263,6 +1263,9 @@ const messages = {
       refreshFailed: '刷新失败：{message}（最后成功更新 {time}）。仍在显示最后一次成功获取的数据。'
     },
     current: {
+      titleV2: '当前实际',
+      asserted: '已断言',
+      notAsserted: '未断言',
       title: '当前格式（/api/status）',
       desc: '方案速率、设备速率回读、块长与声道数来自 /api/status。AES67 组地址、端口、载荷类型和映射来自 /api/channels.current。编码没有数据源。',
       sourceHint: '速率与块长来自 /api/status；AES67 来自 /api/channels.current（不读 status 里恒为空的 format.aes67）。',
@@ -1287,6 +1290,12 @@ const messages = {
       }
     },
     apply: {
+      titleV2: '应用',
+      src: '只支持 48k / 96k 与 64 / 128',
+      editable: '可编辑',
+      prepareAction: '准备格式',
+      revert: '还原实际值',
+      twoPhaseNote: '准备只生成服务端草稿；点「应用」才在块边界生效，放弃则丢弃草稿。',
       title: '应用格式（两阶段）',
       desc: 'prepare → commit；后端返回 changed / device_restart_required 如实显示。',
       field: {

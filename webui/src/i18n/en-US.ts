@@ -1267,6 +1267,9 @@ const messages: Messages = {
       refreshFailed: 'Refresh failed: {message} (last successful update {time}). The last successful data is still shown.'
     },
     current: {
+      titleV2: 'Current actual',
+      asserted: 'asserted',
+      notAsserted: 'not asserted',
       title: 'Current format (/api/status)',
       desc: 'Plan rate, device rate readback, block length and channel count come from /api/status. The AES67 group, port, payload type and map come from /api/channels current. Encoding has no data source.',
       sourceHint: 'Rate and block length come from /api/status. AES67 comes from /api/channels current (not the always-empty format.aes67 on status).',
@@ -1291,6 +1294,12 @@ const messages: Messages = {
       }
     },
     apply: {
+      titleV2: 'Apply',
+      src: 'only 48k / 96k and 64 / 128',
+      editable: 'editable',
+      prepareAction: 'Prepare format',
+      revert: 'Revert to actual',
+      twoPhaseNote: 'Prepare only creates a server-side draft; Apply takes effect at the block boundary, Drop discards the draft.',
       title: 'Apply format (two-phase)',
       desc: 'prepare → commit; the backend changed / device_restart_required fields are shown as-is.',
       field: {

@@ -23,11 +23,8 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
-import PageHeader from '@/components/PageHeader.vue'
 import RefreshButton from '@/components/RefreshButton.vue'
-import PanelCard from '@/components/PanelCard.vue'
 import StatRow from '@/components/StatRow.vue'
-import StatusBadge from '@/components/StatusBadge.vue'
 import ControlErrorNotice from '@/components/control/ControlErrorNotice.vue'
 import { useStatusPolling } from '@/composables/useStatusPolling'
 import { isStatusStale, reasonForPath, runStateKind, runStateLabelKey } from '@/api/status'
@@ -279,6 +276,11 @@ const currentRows = computed<KvRow[]>(() => {
   ]
 })
 
+/** 卡片里的事实行：AES67 归 AES67 页，「方案速率」已经是上面的大数字。 */
+const factRows = computed<KvRow[]>(() =>
+  currentRows.value.filter((row) => !row.label.includes('AES67') && row.label !== t('formatPage.current.field.planRate'))
+)
+
 const currentTruth = computed(() => {
   const current = data.value
   if (current === null) {
@@ -305,6 +307,12 @@ function onRateSelect(value: unknown): void {
 
 function onBlockSelect(value: unknown): void {
   selectedBlock.value = typeof value === 'number' ? value : undefined
+}
+
+/** 还原实际值 = 清空本地选择（不写设备，也不动服务端草稿）。 */
+function onRevertToActual(): void {
+  selectedRate.value = undefined
+  selectedBlock.value = undefined
 }
 
 const formatPatch = computed<FormatPatch>(() => {
@@ -491,17 +499,24 @@ function onRefresh(): void {
 </script>
 
 <template>
-  <div class="format-page">
-    <PageHeader title-key="formatPage.pageTitle" subtitle-key="formatPage.subtitle" hint-key="formatPage.subtitleHint">
-      <template #actions>
-        <span class="format-page__updated">{{ lastUpdateText }}</span>
-        <RefreshButton :busy="refreshing" :label="t('formatPage.actions.refresh')" @click="onRefresh" />
-      </template>
-    </PageHeader>
+  <div class="format-v2">
+    <header class="k-pagehead">
+      <h1>{{ t('formatPage.pageTitle') }}</h1>
+      <div class="sub">{{ t('formatPage.subtitle') }}</div>
+      <span class="k-spacer" />
+      <span class="k-small k-dim">{{ t('formatPage.band.runState') }} · {{ runStateBadgeText }}</span>
+      <span class="k-small k-dim">{{ t('formatPage.band.deviceRate') }} · {{ rateBadge.value }}</span>
+      <span class="k-small k-dim">{{ t('formatPage.band.planVersion') }} · {{ planVersionText ?? t('common.dash') }}</span>
+      <span class="k-small k-dim mono">{{ lastUpdateText }}</span>
+      <span class="k-own" :class="{ 'k-own--readonly': writeLocked }">
+        {{ writeLocked ? t('formatPage.apply.lockedHint') : t('formatPage.apply.editable') }}
+      </span>
+      <RefreshButton :busy="refreshing" :label="t('formatPage.actions.refresh')" @click="onRefresh" />
+    </header>
 
-    <div v-if="data === null && statusState.phase === 'error'" class="banner banner--danger format-page__fatal" role="alert">
-      <div class="format-page__fatal-text">
-        <span class="format-page__fatal-title">{{ t('formatPage.error.title') }}</span>
+    <div v-if="data === null && statusState.phase === 'error'" class="banner banner--danger" role="alert">
+      <div class="fatal">
+        <span class="fatal__title">{{ t('formatPage.error.title') }}</span>
         <span>{{ statusState.error === null ? t('error.status.unknown') : t(statusState.error.i18nKey) }}</span>
       </div>
       <el-button type="primary" :loading="refreshing" @click="onRefresh">{{ t('common.retry') }}</el-button>
@@ -513,132 +528,133 @@ function onRefresh(): void {
       {{ banner.text }}
     </p>
 
-    <div v-if="data" class="status-band">
-      <StatusBadge :kind="runState" :label="t('formatPage.band.runState')" :value="runStateBadgeText" />
-      <span class="status-band__divider" aria-hidden="true" />
-      <StatusBadge :kind="rateBadge.kind" :label="t('formatPage.band.deviceRate')" :value="rateBadge.value" />
-      <span class="status-band__divider" aria-hidden="true" />
-      <StatusBadge
-        :kind="rateAsserted === true ? 'safe' : rateAsserted === false ? 'muted' : 'unknown'"
-        :label="t('formatPage.band.rateAsserted')"
-        :value="rateAsserted === null ? undefined : rateAsserted ? t('common.yes') : t('common.no')"
-      />
-      <span class="status-band__divider" aria-hidden="true" />
-      <StatusBadge :kind="planVersionText === null ? 'unknown' : 'safe'" :label="t('formatPage.band.planVersion')" :value="planVersionText ?? undefined" />
-      <span class="status-band__meta">{{ lastUpdateText }}</span>
-    </div>
-
-    <div v-if="data" class="grid-12 format-grid">
-      <PanelCard class="format-grid__span-7" title-key="formatPage.current.title" desc-key="format.current.desc" :truth="currentTruth">
-        <div v-if="rateAsserted === false" class="banner banner--warn format-current__warn" role="status">
+    <section v-if="data" class="k-grid c2">
+      <div class="k-card" :data-truth="currentTruth">
+        <h3>{{ t('formatPage.current.titleV2') }}</h3>
+        <div class="src">status.format</div>
+        <div class="big-value">
+          {{ data.format.plan_rate === null ? t('common.dash') : formatInteger(data.format.plan_rate, localeId) + ' Hz' }}
+        </div>
+        <div class="facts">
+          <div v-for="row in factRows" :key="row.label" class="fact">
+            <span class="k-small k-dim">{{ row.label }}</span>
+            <span class="mono">{{ row.value === null ? t('common.dash') : row.value }}</span>
+          </div>
+        </div>
+        <div v-if="rateAsserted === false" class="inline-warn" role="status">
           <span>{{ t('formatPage.current.rateNotAsserted') }}</span>
-          <el-button size="small" :loading="controlBusy === 'retry'" :disabled="controlBusy !== null" @click="onRetryReadback">
+          <button class="k-btn k-btn--sm" type="button" :disabled="controlBusy !== null" @click="onRetryReadback">
             {{ t('formatPage.current.retryReadback') }}
-          </el-button>
+          </button>
+        </div>
+      </div>
+
+      <div class="k-card">
+        <h3>{{ t('formatPage.apply.titleV2') }}</h3>
+        <div class="src">{{ t('formatPage.apply.src') }}</div>
+        <div class="pick">
+          <div class="pick__label k-small k-dim">{{ t('formatPage.apply.field.sampleRate') }}</div>
+          <div class="chips">
+            <button
+              v-for="rate in SUPPORTED_SAMPLE_RATES_HZ"
+              :key="rate"
+              class="k-chip"
+              :class="{ on: selectedRate === rate }"
+              type="button"
+              :disabled="writeLocked || controlBusy !== null"
+              @click="onRateSelect(rate)"
+            >
+              {{ formatInteger(rate, localeId) }}
+            </button>
+          </div>
+        </div>
+        <div class="pick">
+          <div class="pick__label k-small k-dim">{{ t('formatPage.apply.field.block') }}</div>
+          <div class="chips">
+            <button
+              v-for="frames in SUPPORTED_BLOCK_SIZES"
+              :key="frames"
+              class="k-chip"
+              :class="{ on: selectedBlock === frames }"
+              type="button"
+              :disabled="writeLocked || controlBusy !== null"
+              @click="onBlockSelect(frames)"
+            >
+              {{ formatInteger(frames, localeId) }} {{ t('formatPage.apply.frames') }}
+            </button>
+          </div>
+        </div>
+        <div class="k-row actions">
+          <button class="k-btn primary" type="button" :disabled="!canPrepare || prepareBusy" @click="onPrepareFormat">
+            {{ prepareBusy ? t('common.loading') : t('formatPage.apply.prepareAction') }}
+          </button>
+          <button class="k-btn ghost" type="button" :disabled="!hasPatch" @click="onRevertToActual">
+            {{ t('formatPage.apply.revert') }}
+          </button>
+        </div>
+        <p class="k-small k-dim note">
+          {{ hasPatch ? t('formatPage.apply.twoPhaseNote') : t('formatPage.apply.selectHint') }}
+        </p>
+      </div>
+    </section>
+
+    <section v-if="formatDraft !== null || controlState.lastCommit !== null" class="k-card receipts">
+      <h3>{{ t('control.receipt.title') }}</h3>
+      <div v-if="formatDraft !== null" class="receipt-block">
+        <div class="receipt-head">
+          <span>{{ t('control.receipt.draftTitle') }}</span>
+          <span class="k-small k-dim mono">{{ shortenId(formatDraft.engine_token, 8, 4) }}</span>
         </div>
         <ul class="kv-list">
           <StatRow
-            v-for="row in currentRows"
+            v-for="row in draftRows"
             :key="row.label"
             :label="row.label"
             :value="row.value"
             :copy="row.copy ?? null"
             :reason="row.reason ?? null"
-            :tone="row.tone ?? null"
           />
         </ul>
-        <p class="aux-text">{{ t('formatPage.current.sourceHint') }}</p>
-      </PanelCard>
-
-      <PanelCard class="format-grid__span-5" title-key="formatPage.apply.title" desc-key="format.apply.desc" :truth="formatDraft !== null || controlState.lastCommit !== null ? 'actual' : 'notWired'">
-        <fieldset class="format-apply__group">
-          <legend class="format-apply__legend">{{ t('formatPage.apply.field.sampleRate') }}</legend>
-          <el-radio-group
-            :model-value="selectedRate"
-            :disabled="writeLocked || controlBusy !== null"
-            @change="onRateSelect"
-          >
-            <el-radio-button v-for="rate in SUPPORTED_SAMPLE_RATES_HZ" :key="rate" :value="rate">
-              {{ formatInteger(rate, localeId) }} Hz
-            </el-radio-button>
-          </el-radio-group>
-        </fieldset>
-        <fieldset class="format-apply__group">
-          <legend class="format-apply__legend">{{ t('formatPage.apply.field.block') }}</legend>
-          <el-radio-group
-            :model-value="selectedBlock"
-            :disabled="writeLocked || controlBusy !== null"
-            @change="onBlockSelect"
-          >
-            <el-radio-button v-for="frames in SUPPORTED_BLOCK_SIZES" :key="frames" :value="frames">
-              {{ formatInteger(frames, localeId) }} {{ t('formatPage.apply.frames') }}
-            </el-radio-button>
-          </el-radio-group>
-        </fieldset>
-        <p class="aux-text">{{ t('formatPage.apply.note') }}</p>
-        <div class="format-apply__actions">
-          <el-button type="primary" :loading="prepareBusy" :disabled="!canPrepare" @click="onPrepareFormat">
-            {{ t('control.actions.prepare') }}
-          </el-button>
-          <span v-if="writeLocked" class="aux-text">{{ t('formatPage.apply.lockedHint') }}</span>
-          <span v-else-if="!hasPatch" class="aux-text">{{ t('formatPage.apply.selectHint') }}</span>
+        <div class="k-row actions">
+          <button class="k-btn primary" type="button" :disabled="controlBusy !== null && !commitBusy" @click="onCommit">
+            {{ commitBusy ? t('control.actions.committing') : t('control.actions.commit') }}
+          </button>
+          <button class="k-btn ghost" type="button" :disabled="controlBusy !== null && !abortBusy" @click="onAbort">
+            {{ abortBusy ? t('control.actions.aborting') : t('control.actions.abort') }}
+          </button>
         </div>
-
-        <template v-if="formatDraft !== null">
-          <h3 class="format-apply__subheading">{{ t('control.receipt.draftTitle') }}</h3>
-          <ul class="kv-list">
-            <StatRow
-              v-for="row in draftRows"
-              :key="row.label"
-              :label="row.label"
-              :value="row.value"
-              :copy="row.copy ?? null"
-              :reason="row.reason ?? null"
-            />
-          </ul>
-          <div class="format-apply__actions">
-            <el-button type="primary" :loading="commitBusy" :disabled="controlBusy !== null && !commitBusy" @click="onCommit">
-              {{ commitBusy ? t('control.actions.committing') : t('control.actions.commit') }}
-            </el-button>
-            <el-button :loading="abortBusy" :disabled="controlBusy !== null && !abortBusy" @click="onAbort">
-              {{ abortBusy ? t('control.actions.aborting') : t('control.actions.abort') }}
-            </el-button>
+      </div>
+      <div v-if="controlState.lastCommit !== null" class="receipt-block">
+        <div class="receipt-head">
+          <span>{{ t('control.receipt.commitTitle') }}</span>
+          <span class="k-small k-dim mono">{{ controlState.lastCommitAt === null ? t('common.dash') : formatClock(controlState.lastCommitAt, localeId) }}</span>
+        </div>
+        <ul class="kv-list">
+          <StatRow
+            v-for="row in commitRows"
+            :key="row.label"
+            :label="row.label"
+            :value="row.value"
+            :copy="row.copy ?? null"
+            :reason="row.reason ?? null"
+          />
+          <StatRow
+            :label="t('formatPage.apply.field.controlFormat')"
+            :value="appliedFormatText"
+            :reason="appliedFormatText === null ? t('formatPage.apply.noControlReceipt') : null"
+          />
+        </ul>
+        <div v-if="commitDeviceRestart" class="banner banner--warn" role="status">
+          <div>
+            <p class="restart-title">{{ t('formatPage.apply.restartTitle') }}</p>
+            <p class="k-small k-dim">{{ t('formatPage.apply.restartDesc') }}</p>
           </div>
-          <p class="aux-text">{{ t('control.receipt.commitHint') }}</p>
-        </template>
-
-        <template v-if="controlState.lastCommit !== null">
-          <h3 class="format-apply__subheading">{{ t('control.receipt.commitTitle') }}</h3>
-          <ul class="kv-list">
-            <StatRow
-              v-for="row in commitRows"
-              :key="row.label"
-              :label="row.label"
-              :value="row.value"
-              :copy="row.copy ?? null"
-              :reason="row.reason ?? null"
-            />
-            <StatRow :label="t('control.receipt.at')" :value="formatClock(controlState.lastCommitAt, localeId)" :reason="null" />
-            <StatRow
-              :label="t('formatPage.apply.field.controlFormat')"
-              :value="appliedFormatText"
-              :reason="appliedFormatText === null ? t('formatPage.apply.noControlReceipt') : null"
-            />
-          </ul>
-          <div v-if="commitDeviceRestart" class="banner banner--warn format-apply__restart" role="status">
-            <div>
-              <p class="format-apply__restart-title">{{ t('formatPage.apply.restartTitle') }}</p>
-              <p class="aux-text">{{ t('formatPage.apply.restartDesc') }}</p>
-            </div>
-            <el-button size="small" @click="goToRestart">{{ t('control.deviceRestart.goto') }}</el-button>
-          </div>
-        </template>
-      </PanelCard>
-
-      <PanelCard class="format-grid__span-12" title-key="control.receipt.title" desc-key="control.receipt.desc" :truth="historyRows.length > 0 ? 'actual' : 'notWired'">
-        <h3 class="format-apply__subheading">{{ t('control.history.title') }}</h3>
-        <p v-if="historyRows.length === 0" class="aux-text">{{ t('control.history.empty') }}</p>
-        <ul v-else class="control-history">
+          <el-button size="small" @click="goToRestart">{{ t('control.deviceRestart.goto') }}</el-button>
+        </div>
+      </div>
+      <div v-if="historyRows.length > 0" class="receipt-block">
+        <div class="receipt-head">{{ t('control.history.title') }}</div>
+        <ul class="control-history">
           <li v-for="(entry, index) in historyRows" :key="index" class="control-history__item">
             <span class="control-history__time mono">{{ historyTime(entry.at) }}</span>
             <span class="control-history__action">{{ actionText(entry.action) }}</span>
@@ -649,14 +665,15 @@ function onRefresh(): void {
             <span v-if="entry.code !== null" class="control-history__meta mono">{{ entry.code }}</span>
           </li>
         </ul>
-      </PanelCard>
-    </div>
+      </div>
+    </section>
 
     <div v-else-if="statusState.phase === 'loading'" class="banner banner--info" aria-busy="true">
       {{ t('common.loading') }}
     </div>
   </div>
 </template>
+
 
 <style scoped>
 .format-page {
