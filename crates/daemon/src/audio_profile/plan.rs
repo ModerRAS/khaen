@@ -264,10 +264,7 @@ pub fn generate(
     .set_crossover(CrossoverSection {
         lanes: lane_count,
         filters: (0..lane_count)
-            .map(|lane| CrossoverFilter {
-                lane,
-                coeffs: vec![1.0],
-            })
+            .map(|lane| CrossoverFilter::fir(lane, vec![1.0]))
             .collect(),
     })
     .set_matrix(identity_matrix(lane_count))

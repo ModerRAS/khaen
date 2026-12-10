@@ -45,10 +45,7 @@ pub fn identity_plan() -> Plan {
         crossover: Some(CrossoverSection {
             lanes,
             filters: (0..lanes)
-                .map(|lane| CrossoverFilter {
-                    lane,
-                    coeffs: vec![1.0],
-                })
+                .map(|lane| CrossoverFilter::fir(lane, vec![1.0]))
                 .collect(),
         }),
         matrix: Some(MatrixSection {

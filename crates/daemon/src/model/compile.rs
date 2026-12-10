@@ -709,7 +709,7 @@ fn compile_lanes(
             ));
         }
         plans[usize::from(lane)].d_self = group_delay(coeffs.len());
-        filters.push(CrossoverFilter { lane, coeffs });
+        filters.push(CrossoverFilter::fir(lane, coeffs));
     }
     let _ = model;
     filters.sort_by_key(|filter| filter.lane);

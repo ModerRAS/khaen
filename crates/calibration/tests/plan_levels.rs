@@ -338,10 +338,7 @@ fn crossover_fir_contributes_to_predicted_levels() {
     let mut plan = fixture_plan(1, vec![entry(0, 0.0, vec![])]);
     plan.crossover = Some(CrossoverSection {
         lanes: 1,
-        filters: vec![CrossoverFilter {
-            lane: 0,
-            coeffs: vec![2.0],
-        }],
+        filters: vec![CrossoverFilter::fir(0, vec![2.0])],
     });
     let levels = predicted_levels(&plan, &[100.0, 1_000.0, 10_000.0]).expect("levels");
     for band in &levels.points[0].bands {
@@ -352,10 +349,7 @@ fn crossover_fir_contributes_to_predicted_levels() {
     let mut lowpass = fixture_plan(1, vec![entry(0, 0.0, vec![])]);
     lowpass.crossover = Some(CrossoverSection {
         lanes: 1,
-        filters: vec![CrossoverFilter {
-            lane: 0,
-            coeffs: vec![0.5, 0.5],
-        }],
+        filters: vec![CrossoverFilter::fir(0, vec![0.5, 0.5])],
     });
     let centers = [100.0, 1_000.0, 10_000.0, 20_000.0];
     let levels = predicted_levels(&lowpass, &centers).expect("levels");
@@ -377,10 +371,7 @@ fn crossover_fir_contributes_to_predicted_levels() {
     let mut two_lanes = fixture_plan(2, vec![entry(0, 0.0, vec![]), entry(1, 0.0, vec![])]);
     two_lanes.crossover = Some(CrossoverSection {
         lanes: 2,
-        filters: vec![CrossoverFilter {
-            lane: 1,
-            coeffs: vec![2.0],
-        }],
+        filters: vec![CrossoverFilter::fir(1, vec![2.0])],
     });
     let levels = predicted_levels(&two_lanes, &[1_000.0]).expect("levels");
     assert!((levels.points[0].bands[0].level_db.unwrap()).abs() <= 1e-12);
@@ -390,10 +381,7 @@ fn crossover_fir_contributes_to_predicted_levels() {
     let mut out_of_range = fixture_plan(1, vec![entry(0, 0.0, vec![])]);
     out_of_range.crossover = Some(CrossoverSection {
         lanes: 1,
-        filters: vec![CrossoverFilter {
-            lane: 3,
-            coeffs: vec![1.0],
-        }],
+        filters: vec![CrossoverFilter::fir(3, vec![1.0])],
     });
     assert_eq!(
         predicted_levels(&out_of_range, &[1_000.0])
@@ -405,14 +393,8 @@ fn crossover_fir_contributes_to_predicted_levels() {
     duplicate.crossover = Some(CrossoverSection {
         lanes: 1,
         filters: vec![
-            CrossoverFilter {
-                lane: 0,
-                coeffs: vec![1.0],
-            },
-            CrossoverFilter {
-                lane: 0,
-                coeffs: vec![1.0],
-            },
+            CrossoverFilter::fir(0, vec![1.0]),
+            CrossoverFilter::fir(0, vec![1.0]),
         ],
     });
     assert_eq!(
