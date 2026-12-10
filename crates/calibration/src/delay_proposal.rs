@@ -607,8 +607,60 @@ fn verdict_json(verdict: &PairSumVerdict) -> String {
     )
 }
 
+/// 检查一个模态段的双二阶段系数：6 个都得有限，且 `a0` 必须是 1。
+///
+/// # 为什么必须查这两条
+///
+/// 1. **非有限系数会写出非法 JSON**（见 [`num`]）；更要紧的是它说明数据已经坏了，
+///    只是坏得还没来得及被发现。
+/// 2. **`a0` 必须等于 1。** designer 的 `ModalBand::from_params` 已按 a0 归一化
+///    （`a: [1.0, raw_a[1] / a0, raw_a[2] / a0]`），daemon 侧是**直接套用**、不再归一化。
+///    所以 `a0 != 1` 只可能来自手搓或坏数据；放过去等于让 daemon 静默算错增益。
+///
+/// 注意：`ModalBand` 的字段是 `pub`，调用方拿到之后可以改；所以这两条
+/// 不能只在 `from_params` 里保证，必须在产物出门前再查一遍。
+fn check_band_coefficients(channel: &str, band: &ModalBand) -> Result<(), DelayProposalError> {
+    for (index, value) in band.b.iter().enumerate() {
+        if !value.is_finite() {
+            return Err(DelayProposalError::new(
+                INPUT,
+                format!("channel {channel} band b[{index}] = {value} is not finite"),
+            ));
+        }
+    }
+    for (index, value) in band.a.iter().enumerate() {
+        if !value.is_finite() {
+            return Err(DelayProposalError::new(
+                INPUT,
+                format!("channel {channel} band a[{index}] = {value} is not finite"),
+            ));
+        }
+    }
+    if (band.a[0] - 1.0).abs() > 1e-9 {
+        return Err(DelayProposalError::new(
+            INPUT,
+            format!(
+                "channel {channel} band a0 = {} but every band must be normalized to a0 = 1: \
+                 the daemon applies the coefficients as-is",
+                band.a[0]
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// JSON 数字：有限值用最短表示，避免 4.33 变成 4.330000000000001。
+///
+/// **非有限值输出 `null`，绝不输出 `NaN` / `inf`。** 原因：`NaN` 不是 JSON 数字，
+/// 会让整份产物解析失败，而报错位置看起来只是「JSON 语法错」，完全看不出是哪个字段
+/// 坏了——正是「错的数据看起来正常」的反面：坏得太晚，也坏得太模糊。
+///
+/// [`CalibrationApplyPlan::validate`] 与 [`CalibrationArtifact::validate`] 会先拦掉
+/// 非有限系数；这里只是兜底，保证 `to_json` 在任何输入下都吐出**可解析**的 JSON。
 fn num(value: f64) -> String {
+    if !value.is_finite() {
+        return "null".to_string();
+    }
     if value == 0.0 {
         return "0".to_string();
     }
@@ -971,6 +1023,7 @@ impl CalibrationApplyPlan {
                             ),
                         ));
                     }
+                    check_band_coefficients(&channel.channel, band)?;
                 }
             }
         }
@@ -1146,6 +1199,7 @@ impl CalibrationArtifact {
                             ),
                         ));
                     }
+                    check_band_coefficients(&channel.channel, band)?;
                 }
             }
         }
@@ -1932,6 +1986,44 @@ mod tests {
         let error = artifact.validate().expect_err("duplicate index");
         assert_eq!(error.code(), INPUT);
         assert!(error.message().contains("join key"), "{error}");
+    }
+    #[test]
+    fn artifact_rejects_non_finite_band_coefficients() {
+        // ModalBand 的字段是 pub，from_params 之后仍可被改坏；
+        // 坏系数必须在这里被拦下，而不是拼成 "NaN" 让 daemon 解析失败。
+        let mut artifact = sample_artifact();
+        artifact.modal_eq.bands_per_channel[0].bands[0].b[0] = f64::NAN;
+        let error = artifact.validate().expect_err("NaN coefficient");
+        assert_eq!(error.code(), INPUT);
+        assert!(error.message().contains("b[0]"), "{error}");
+    }
+
+    #[test]
+    fn artifact_rejects_a_band_that_is_not_normalized_to_a0_one() {
+        // designer 归一化到 a0 = 1，daemon 直接套用；a0 != 1 等于静默算错增益。
+        let mut artifact = sample_artifact();
+        artifact.modal_eq.bands_per_channel[0].bands[0].a[0] = 2.0;
+        let error = artifact.validate().expect_err("a0");
+        assert_eq!(error.code(), INPUT);
+        assert!(error.message().contains("a0 = 1"), "{error}");
+    }
+
+    #[test]
+    fn a_corrupt_band_never_produces_invalid_json() {
+        // 兜底：即使校验被绕过，to_json 也只能吐可解析的 JSON。
+        let mut artifact = sample_artifact();
+        artifact.modal_eq.bands_per_channel[0].bands[0].a[1] = f64::INFINITY;
+        let json = artifact.to_json();
+        assert!(!json.contains("NaN"), "{json}");
+        assert!(!json.contains("inf"), "{json}");
+        assert!(json.contains("\"a\": [1, null"), "{json}");
+
+        // 真正的判据：用真实解析器过一遍，而不是靠字符串里没出现 NaN
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json).expect("artifact JSON must always parse");
+        let a = &parsed["modal_eq"]["channels"][0]["bands"][0]["a"];
+        assert!(a[0].is_number(), "{json}");
+        assert!(a[1].is_null(), "{json}");
     }
     #[test]
     fn artifact_rejects_more_bands_than_the_designer_allows() {
