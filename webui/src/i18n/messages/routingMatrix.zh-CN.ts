@@ -21,9 +21,9 @@ const messages = {
     emptyHint: '当前所有输出都是静音。套用一个预设作为起点，或稍后手动连接。',
     presetLabel: '套用预设',
     preset: {
-      center_downmix: '中置下混',
-      lfe_assign: 'LFE 分配',
-      fanout: '全通（每个输入送所有输出）',
+      center_downmix: '中置并入 L/R（−3 dB）',
+      lfe_assign: 'L/R 并入低音炮',
+      fanout: '全通（每个输入送所有已分配输出）',
     },
     presetApplied: '预设已生效：改动 {changed} 条',
     presetConflict: '版本冲突：页面上的版本已过期，请刷新后重试',

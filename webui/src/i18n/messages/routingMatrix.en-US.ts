@@ -16,9 +16,9 @@ const messages = {
     emptyHint: 'Every output is currently silent. Apply a preset as a starting point, or connect manually later.',
     presetLabel: 'Apply preset',
     preset: {
-      center_downmix: 'Center downmix',
-      lfe_assign: 'LFE assign',
-      fanout: 'Fan-out (every input to every output)',
+      center_downmix: 'Center into L/R (−3 dB)',
+      lfe_assign: 'L/R into subwoofers',
+      fanout: 'Fan-out (every input to all assigned outputs)',
     },
     presetApplied: 'Preset applied: {changed} cell(s) changed',
     presetConflict: 'Version conflict: this page is out of date, refresh and retry',

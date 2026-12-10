@@ -107,7 +107,7 @@ const messages = {
     diffOutputs: "Outputs",
     diffInputs: "Inputs",
     diffDownmix: "Downmix",
-    diffFanout: "Fan-out",
+    diffFanout: "Fan-out (all assigned outputs)",
     commit: "Confirm save",
     abort: "Discard draft",
     changed: "Changed",

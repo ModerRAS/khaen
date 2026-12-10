@@ -112,6 +112,12 @@ function findRootObject(source, filePath) {
   return rootExpression
 }
 
+/**
+ * intlify 未命中 key 时生成的哈希形态（例如 routingV2.expandAll）会被误当成文案写进 value。
+ * 这种值在截图里几乎看不出来，但在 lint 里一秒就能抓到，所以直接判红。
+ */
+const PLACEHOLDER_VALUE = /^[a-z]{4,}[A-Z][a-zA-Z]*$/
+
 /** 把一个消息对象文件解析成扁平键表（并检测重复键 / 非字符串叶子）。 */
 function parseMessageFile(filePath) {
   const label = relative(ROOT, filePath).replace(/\\/g, '/')
@@ -152,6 +158,12 @@ function parseMessageFile(filePath) {
       }
       if (value.text.trim().length === 0) {
         fail(label + ': ' + fullKey + ' 的值不能为空')
+      }
+      if (PLACEHOLDER_VALUE.test(value.text)) {
+        fail(label + ': ' + fullKey + ' 的值像 intlify 未命中 key 的哈希（' + JSON.stringify(value.text) + '），不是文案')
+      }
+      if (value.text === fullKey) {
+        fail(label + ': ' + fullKey + ' 的值等于自己的键（文案漏写）')
       }
       entries.set(fullKey, value.text)
     }
