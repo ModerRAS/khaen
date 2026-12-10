@@ -67,7 +67,7 @@ fn low_rate_branch_and_direct_branch_align_to_zero_samples() {
     // 低频支路：抽取→FIR→插值（生产路径）。
     let low_peak = impulse_peak(&base(identity_matrix(FACTOR), None));
     let reported = {
-        let mut graph = PlanGraph::compile(
+        let graph = PlanGraph::compile(
             &base(identity_matrix(FACTOR), None),
             &config(),
             &AdmissionLimits::default(),
@@ -92,7 +92,17 @@ fn low_rate_branch_and_direct_branch_align_to_zero_samples() {
     };
     let direct_peak = impulse_peak(&base(identity_matrix(1), Some(protection)));
     let residual = direct_peak as i64 - low_peak as i64;
-    println!("低频支路峰 {low_peak}，直通支路峰 {direct_peak}，残余延迟差 {residual} 样本");
+    println!("\n两支路延迟（冲激响应峰位置，单位：全采样率样本）");
+    println!("{:>16} | {:>10} | {:>12}", "支路", "峰位置", "对齐要求");
+    println!(
+        "{:>16} | {:>10} | {:>12}",
+        "低频（抽取16）", low_peak, reported
+    );
+    println!(
+        "{:>16} | {:>10} | {:>12}",
+        "直通+保护延迟", direct_peak, low_peak
+    );
+    println!("残余延迟差 = {residual} 样本（要求恰好 0，无容差）");
     assert_eq!(
         residual, 0,
         "两支路残余延迟差实测 {residual} 样本（低频 {low_peak} vs 直通 {direct_peak}），要求恰好 0"
