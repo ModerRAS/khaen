@@ -119,7 +119,7 @@ async function switchMode(target: RunMode): Promise<void> {
     }
     stepEngine.value = t('sysV2.modeStepEngineDone', { action })
     await reload()
-    ElMessage.success(t('sysV2.modeDone', { mode: target, state: engineState.value ?? t('sysV2.unknown') }))
+    ElMessage.success(t(action === 'start' ? 'sysV2.modeDoneStart' : 'sysV2.modeDoneStop', { mode: target }))
   } catch (cause) {
     await reload()
     if (cause instanceof ApiError && cause.status === 403) {
