@@ -14,8 +14,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # 工具链固定版本：CI 以前用 @stable，上游升级会让 clippy 新增 lint 把主干判红
+      # （2026-12-10 一晚出现 4 次 needless_range_loop 回归）。固定版本 = 升级必须显式提交。
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.99.1"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       # webui/dist 不再入库（见 .gitignore）：daemon 在编译期 include_bytes! 内嵌它，

@@ -1,0 +1,6 @@
+[toolchain]
+# 与 .github/workflows/{ci,release}.yml 保持一致。
+# 固定版本而不是 stable：上游 clippy 新增 lint 会让主干突然变红，
+# 而那种“回归”与本仓库改动无关，排查成本却极高（2026-12-10 一晚 4 次）。
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]
