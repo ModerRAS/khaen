@@ -292,8 +292,12 @@ impl Emitter for SynthEmitter {
             )));
         }
         let reference = self.sweep.samples();
-        let burst_s = reference.len() as f64 / FS;
-        let window = (self.config.lead_s + burst_s + self.config.tail_s).ceil();
+        // 时长一律以**请求**为准，不能用自己的扫频长度：
+        // 唤醒前奏是 8 s 而扫频是 5 s，用后者会把可听时长算少 3 s，
+        // 而 audible_total_s 是要对声音预算负责的数字，算少等于给预算造假。
+        // （合成波形仍由扫频参考卷积而来——dry-run 只为验证编排，不追求预听真实性。）
+        let burst_s = request.burst_s.max(0.0);
+        let window = (request.lead_s + burst_s + request.tail_s).ceil();
         let frames = (window * FS) as usize + (FS as usize) / 4;
         if frames == 0 {
             return Err(EmitError::Io("合成窗口为 0".to_string()));
@@ -630,5 +634,43 @@ mod tests {
                 "index {index}: {left} vs {right}"
             );
         }
+    }
+
+    #[test]
+    fn planned_s_follows_the_request_not_the_sweep_length() {
+        // 唤醒前奏 8 s 而扫频 5 s：可听时长必须按**请求**算。
+        // 用扫频长度算会把总可听时长算少 3 s/次，而 audible_total_s 是给声音预算用的数字。
+        let plan = Plan::default();
+        let sweep = short_sweep();
+        let mut emitter = SynthEmitter::new(
+            &plan,
+            &sweep,
+            SynthConfig {
+                lead_s: 0.1,
+                tail_s: 0.1,
+                noise_sigma: 0.0,
+                ..SynthConfig::default()
+            },
+        );
+        let dir = temp_dir("wakeup-planned");
+        let request = EmitRequest {
+            setup: 0,
+            speaker: 0,
+            tag: "s1_ch7_wake".to_string(),
+            wav: dir.join("_wakeup.wav"),
+            capture_dir: dir.clone(),
+            lead_s: 0.1,
+            tail_s: 0.1,
+            // 比扫频长：唤醒前奏的真实时长
+            burst_s: 8.0,
+            streams: plan.setup_streams(0),
+        };
+        let output = emitter.emit(&request).expect("emit");
+        assert_eq!(output.planned_s, 8.0, "planned_s 必须等于请求的 burst_s");
+        assert!(
+            output.planned_s > sweep.seconds,
+            "这个测试只有在请求长于扫频时才有意义"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

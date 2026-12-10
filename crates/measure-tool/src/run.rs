@@ -26,6 +26,7 @@ use crate::log::Log;
 use crate::offsets::{self, OffsetEstimate};
 use crate::plan::{Plan, FS};
 use crate::sweep::SweepSpec;
+use crate::wakeup::{WakeupConfig, WakeupOutcome};
 
 /// 产物 schema（H_measured.meta.json 的 schema 字段）。
 pub const H_SCHEMA: &str = "khaen-measure/H/v1";
@@ -51,6 +52,8 @@ pub struct RunConfig {
     pub f_max_hz: f64,
     /// 是否保留原始采集
     pub keep_raw: bool,
+    /// 低音炮唤醒阶段（正式测量前的低频前奏）。
+    pub wakeup: WakeupConfig,
 }
 
 impl Default for RunConfig {
@@ -65,6 +68,7 @@ impl Default for RunConfig {
             nfft: crate::plan::N_FFT,
             f_max_hz: 1_000.0,
             keep_raw: true,
+            wakeup: WakeupConfig::default(),
         }
     }
 }
@@ -145,6 +149,8 @@ pub struct Measurement {
     pub audible_total_s: f64,
     /// 实际最小静音间隔（秒；没有第二组时为 None）
     pub min_gap_observed_s: Option<f64>,
+    /// 逐喇叭的唤醒阶段结果（未开启时为空；产物里要写明「未执行」）。
+    pub wakeup: Vec<WakeupOutcome>,
 }
 
 impl Measurement {
@@ -321,6 +327,10 @@ pub fn run(
             config.nfft
         )));
     }
+    config
+        .wakeup
+        .check(config.max_burst_s)
+        .map_err(RunError::Config)?;
 
     // 变换长度必须装得下整个峰位窗：否则采集会被截断到 nfft，直达声绕回窗口头部，
     // 每组都会"峰位越界 + SNR 崩"（Python 版默认 nfft=2^19 >= 采集窗，所以没暴露）。
@@ -367,6 +377,8 @@ pub fn run(
     let mut gap_keeper = GapKeeper::new(config.min_gap_s);
     let mut bursts = 0usize;
     let mut audible_total_s = 0.0f64;
+    let mut wakeups: Vec<WakeupOutcome> = Vec::new();
+    let mut woken: Vec<usize> = Vec::new();
 
     log.line(&format!(
         "{} | 出口：{}",
@@ -382,6 +394,7 @@ pub fn run(
     ));
 
     let burst_wav = outdir.join("_burst.wav");
+    let wakeup_wav = outdir.join("_wakeup.wav");
     for setup_index in 0..plan.setups.len() {
         let mapping = plan.setup_mapping(setup_index);
         if mapping.is_empty() {
@@ -426,6 +439,110 @@ pub fn run(
                 speaker.name,
                 speaker.ch
             ));
+            // ---- 唤醒阶段 ----
+            //
+            // 每只喇叭在**整轮运行里只做一次**（换 setup 不重做）：唤醒是功放/炮的待机状态，
+            // 一旦被叫醒就保持，重复做只是白烧声音预算（7 只 x 8 s x N 个 setup）。
+            //
+            // 不做唤醒的后果不是报错，而是**静音被当成测量结果**：见 wakeup 模块文档。
+            if config.wakeup.enabled && !woken.contains(&speaker_index) {
+                let prelude = crate::wakeup::prelude_samples(&config.wakeup, FS);
+                crate::sweep::write_play_wav(
+                    &wakeup_wav,
+                    &prelude,
+                    speaker.ch,
+                    crate::plan::NCH_PLAY,
+                    FS as u32,
+                )
+                .map_err(|error| RunError::Io(format!("写 {}: {error}", wakeup_wav.display())))?;
+                log.line(&format!(
+                    "  唤醒前奏 {:.1} s（{:.0} -> {:.0} Hz）",
+                    config.wakeup.seconds, config.wakeup.f_lo_hz, config.wakeup.f_hi_hz
+                ));
+                gap_keeper.wait(log);
+                let mut outcome =
+                    WakeupOutcome::skipped(&speaker.name, speaker.ch, config.wakeup.seconds);
+                let request = EmitRequest {
+                    setup: setup_index,
+                    speaker: speaker_index,
+                    tag: format!("s{}_spk{}_wake", setup_index + 1, speaker.name),
+                    wav: wakeup_wav.clone(),
+                    capture_dir: capture_dir.clone(),
+                    lead_s: config.wakeup.lead_s,
+                    tail_s: config.wakeup.tail_s,
+                    burst_s: config.wakeup.burst_s(),
+                    streams: streams.clone(),
+                };
+                match emitter.emit(&request) {
+                    Ok(output) => {
+                        gap_keeper.record_end();
+                        // 唤醒也是声音：必须计入可听总量与发声次数，否则预算账是假的。
+                        bursts += 1;
+                        audible_total_s += output.planned_s;
+                        outcome.executed = true;
+                        outcome.audible_s = output.planned_s;
+                        for (mic, _position) in &mapping {
+                            let mic_spec = &plan.mics[*mic];
+                            let Some(stream) = plan.stream_of(mic_spec) else {
+                                continue;
+                            };
+                            let Some(path) = output.capture_of(&stream.name) else {
+                                log.line(&format!("    !! 流 {} 没有唤醒采集文件", stream.name));
+                                continue;
+                            };
+                            let recording = match read_s24_3le_file(
+                                path,
+                                stream.nch,
+                                ChannelSelection::Single(mic_spec.ch),
+                            ) {
+                                Ok(recording) => recording,
+                                Err(error) => {
+                                    log.line(&format!(
+                                        "    !! 唤醒采集读取失败 {}: {error}",
+                                        path.display()
+                                    ));
+                                    continue;
+                                }
+                            };
+                            let judged = crate::wakeup::analyze_stream(
+                                &stream.name,
+                                &mic_spec.name,
+                                &recording.samples,
+                                &config.wakeup,
+                                &plan.gates,
+                                FS,
+                            );
+                            log.line(&format!(
+                                "    {:9} 唤醒 {:<8} 启动={:<9} 峰值={:.4} 噪声={:.5}",
+                                mic_spec.name,
+                                if judged.responded { "OK" } else { "无响应" },
+                                match judged.startup_ms {
+                                    Some(ms) => format!("{ms:.0} ms"),
+                                    None => "-".to_string(),
+                                },
+                                judged.peak,
+                                judged.noise_rms
+                            ));
+                            outcome.streams.push(judged);
+                        }
+                        if !outcome.responded() {
+                            log.line(&format!(
+                                "    !! 唤醒后 {} 仍无响应：这只喇叭的数据不可信，不要当有效测量用",
+                                speaker.name
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        gap_keeper.record_end();
+                        log.line(&format!(
+                            "  !! 唤醒发声失败：{error} —— 继续测量，但本喇叭结果存疑"
+                        ));
+                    }
+                }
+                woken.push(speaker_index);
+                wakeups.push(outcome);
+            }
+
             gap_keeper.wait(log);
             let request = EmitRequest {
                 setup: setup_index,
@@ -646,12 +763,63 @@ pub fn run(
         bursts,
         audible_total_s,
         min_gap_observed_s: gap_keeper.min(),
+        wakeup: wakeups,
     };
 
     write_artifacts(plan, config, &measurement, log)?;
     Ok(measurement)
 }
 
+/// 唤醒阶段的 JSON（产物里必须写明「执行了没有、启动了多久」）。
+fn wakeup_json(measurement: &Measurement) -> Json {
+    Json::Arr(
+        measurement
+            .wakeup
+            .iter()
+            .map(|item| {
+                obj(vec![
+                    ("speaker".to_string(), Json::s(&item.speaker)),
+                    ("channel".to_string(), Json::Num(item.channel as f64)),
+                    ("executed".to_string(), Json::Bool(item.executed)),
+                    ("requested_s".to_string(), Json::Num(item.requested_s)),
+                    ("audible_s".to_string(), Json::Num(item.audible_s)),
+                    ("responded".to_string(), Json::Bool(item.responded())),
+                    (
+                        "slowest_startup_ms".to_string(),
+                        match item.slowest_startup_ms() {
+                            Some(value) => Json::Num(value),
+                            None => Json::Null,
+                        },
+                    ),
+                    (
+                        "streams".to_string(),
+                        Json::Arr(
+                            item.streams
+                                .iter()
+                                .map(|stream| {
+                                    obj(vec![
+                                        ("stream".to_string(), Json::s(&stream.stream)),
+                                        ("mic".to_string(), Json::s(&stream.mic)),
+                                        ("responded".to_string(), Json::Bool(stream.responded)),
+                                        (
+                                            "startup_ms".to_string(),
+                                            match stream.startup_ms {
+                                                Some(value) => Json::Num(value),
+                                                None => Json::Null,
+                                            },
+                                        ),
+                                        ("peak".to_string(), Json::Num(stream.peak)),
+                                        ("noise_rms".to_string(), Json::Num(stream.noise_rms)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ])
+            })
+            .collect(),
+    )
+}
 /// 写产物（H_measured.bin / H_measured.meta.json / groups.json / failures.json）。
 pub fn write_artifacts(
     plan: &Plan,
@@ -699,6 +867,11 @@ pub fn write_artifacts(
             "audible_total_s".to_string(),
             Json::Num(measurement.audible_total_s),
         ),
+        (
+            "wakeup_executed".to_string(),
+            Json::Bool(measurement.wakeup.iter().any(|item| item.executed)),
+        ),
+        ("wakeup".to_string(), wakeup_json(measurement)),
         (
             "h_layout".to_string(),
             Json::s("pos, speaker, bin -> (f32 re, f32 im) little-endian"),
@@ -1036,9 +1209,29 @@ pub fn summarize(plan: &Plan, measurement: &Measurement) -> String {
         .unwrap_or_else(|| "n/a（只有一组）".to_string());
     let _ = writeln!(
         out,
-        "发声 {} 次，累计可听 {:.2} s，最小静音间隔 {}",
+        "发声 {} 次（含唤醒），累计可听 {:.2} s，最小静音间隔 {}",
         measurement.bursts, measurement.audible_total_s, min_gap
     );
+    // 唤醒阶段必须显式出现在摘要里：没写就等于「不知道做没做」，
+    // 而低音炮没被唤醒时测到的静音会算出看似正常的延迟。
+    if measurement.wakeup.is_empty() {
+        let _ = writeln!(out, "唤醒阶段：未执行（未开启或无喇叭）");
+    } else {
+        let _ = writeln!(out, "唤醒阶段：");
+        for item in &measurement.wakeup {
+            let state = if !item.executed {
+                "未执行".to_string()
+            } else if item.responded() {
+                match item.slowest_startup_ms() {
+                    Some(ms) => format!("已唤醒（最慢启动 {ms:.0} ms）"),
+                    None => "已唤醒".to_string(),
+                }
+            } else {
+                "!! 无响应 —— 该喇叭数据不可信".to_string()
+            };
+            let _ = writeln!(out, "  ch{} {:6} : {}", item.channel, item.speaker, state);
+        }
+    }
     if !failed.is_empty() {
         let _ = writeln!(out, "失败清单（前 20 条）：");
         for group in failed.iter().take(20) {
@@ -1150,6 +1343,12 @@ mod tests {
             nfft: 32_768,
             f_max_hz: 500.0,
             keep_raw: false,
+            // 这些测试验证的是 H 组装与编排；唤醒阶段单独测，
+            // 开着它会让「发声次数/emit 调用数」的断言多出一次前奏。
+            wakeup: WakeupConfig {
+                enabled: false,
+                ..WakeupConfig::default()
+            },
             ..RunConfig::default()
         }
     }
@@ -1221,6 +1420,27 @@ mod tests {
     }
 
     #[test]
+    fn wakeup_attempts_one_extra_burst_before_the_first_sweep() {
+        // 唤醒阶段的编排位置：每次运行的每只喇叭**只放一次**，且必须在正式扫频之前。
+        // 这里的出口永远失败，所以只看「多了一次尝试」与「产物里有这条记录」。
+        let dir = std::env::temp_dir().join(format!("khaen-measure-wakeup-{}", std::process::id()));
+        let plan = small_plan();
+        let mut config = config_with(&dir);
+        config.wakeup.enabled = true;
+        config.wakeup.seconds = 0.05;
+        let mut emitter = NeverEmitter { calls: 0 };
+        let mut log = Log::memory();
+        let measurement = run(&plan, &config, &mut emitter, &mut log).expect("整轮不中断");
+        assert_eq!(emitter.calls, 2, "1 次唤醒 + 1 次扫频");
+        assert_eq!(measurement.wakeup.len(), 1, "每只喇叭只唤醒一次");
+        assert_eq!(measurement.wakeup[0].channel, plan.speakers[0].ch);
+        // 唤醒发声失败：不能算成已执行，也不能计入可听时长
+        assert!(!measurement.wakeup[0].executed);
+        assert_eq!(measurement.bursts, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn frequency_selection_matches_f_max() {
         let dir = std::env::temp_dir().join(format!("khaen-measure-bins-{}", std::process::id()));
         let mut config = config_with(&dir);
@@ -1243,6 +1463,7 @@ mod tests {
             bursts: 1,
             audible_total_s: 0.05,
             min_gap_observed_s: None,
+            wakeup: Vec::new(),
         };
         assert_eq!(measurement.n_bins(), 342);
         assert!((measurement.frequency_hz(1) - FS / 16_384.0).abs() < 1e-12);
