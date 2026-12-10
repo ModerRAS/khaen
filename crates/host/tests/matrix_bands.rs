@@ -203,3 +203,16 @@ fn high_frequency_content_is_unaffected_by_low_band() {
     }
     assert!(worst < 0.02, "低频带不应改动 10 kHz 内容，最大偏差 {worst}");
 }
+/// 端到端：带段经过 `Plan::encode` / `Plan::decode` 往返后，执行结果逐样本不变。
+#[test]
+fn bands_survive_a_plan_roundtrip() {
+    let mut matrix = identity_matrix();
+    matrix.bands.push(band(16, 2, 1.0));
+    let plan = plan_with(matrix);
+    let bytes = plan.encode();
+    let decoded = Plan::decode(&bytes).expect("decode");
+    let input = sine(2048, 0.5);
+    let mut direct = compile(&plan);
+    let mut roundtrip = compile(&decoded);
+    assert_eq!(run(&mut direct, &input), run(&mut roundtrip, &input));
+}

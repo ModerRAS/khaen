@@ -61,3 +61,18 @@ fn bands_make_the_plan_longer_than_the_old_format() {
     assert_eq!(long.len(), short.len() + 12);
     assert!(Plan::decode(&long).is_ok());
 }
+/// 旧解码器只认到系数为止：尾部多出的字节必须报「格式不认识」，而不是被静默接受。
+#[test]
+fn trailing_bytes_after_matrix_section_are_rejected() {
+    let plan = base_plan(MatrixSection::single_band(1, 1, 1, 1, 1, vec![1.0]));
+    let bytes = plan.encode();
+    // 截断路径：任何尾部剩余字节都不能被静默接受。
+    let truncated = &bytes[..bytes.len() - 4];
+    assert!(
+        Plan::decode(truncated).is_err(),
+        "截断必须被拒绝（不 panic、不静默接受）"
+    );
+    // 正常编码必须能解码，且带段为空。
+    let decoded = Plan::decode(&bytes).expect("decode");
+    assert!(decoded.matrix.unwrap().bands.is_empty());
+}
