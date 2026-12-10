@@ -326,7 +326,8 @@ struct Shared {
     block_frames: usize,
     capacity_frames: u64,
     mask: u64,
-    latency_frames: u64,
+    /// 目标延迟（帧）。运行时可调（自适应缓冲），读侧每块原子读取。
+    latency_frames: AtomicU64,
     /// 环样本区（交错 i32，满量程）。仅由 SPSC 游标隔离访问（见模块头）。
     samples: std::cell::UnsafeCell<Box<[i32]>>,
     /// 帧有效位图（word = frame/64），支撑乱序补齐。
@@ -374,7 +375,10 @@ impl fmt::Debug for Shared {
             .field("rate_hz", &self.rate_hz)
             .field("block_frames", &self.block_frames)
             .field("capacity_frames", &self.capacity_frames)
-            .field("latency_frames", &self.latency_frames)
+            .field(
+                "latency_frames",
+                &self.latency_frames.load(Ordering::Relaxed),
+            )
             .field("anchored", &self.anchored.load(Ordering::Relaxed))
             .field("read_frame", &self.read_frame.load(Ordering::Relaxed))
             .field("written_upto", &self.written_upto.load(Ordering::Relaxed))
@@ -486,7 +490,7 @@ pub fn channel(config: JitterConfig) -> Result<(JitterWriter, JitterReader), Jit
         block_frames: config.block_frames,
         capacity_frames: config.capacity_frames as u64,
         mask: config.capacity_frames as u64 - 1,
-        latency_frames: config.latency_frames(),
+        latency_frames: AtomicU64::new(config.latency_frames()),
         samples: std::cell::UnsafeCell::new(vec![0i32; config.total_samples()].into_boxed_slice()),
         valid: (0..config.capacity_frames / 64)
             .map(|_| AtomicU64::new(0))
@@ -521,9 +525,24 @@ pub struct JitterWriter {
 }
 
 impl JitterWriter {
+    /// 运行时调整目标延迟（帧）：**增大**只是让读取晚一点（安全）；**减小**会让读取追赶
+    /// （可能跳帧，由调用方只在稳定期小幅下调）。clamp 到 [block, capacity − 4·block]。
+    /// 返回实际生效值（可能与入参不同）。
+    pub fn set_target_latency_frames(&self, frames: u64) -> u64 {
+        let block = self.shared.block_frames as u64;
+        let max = self
+            .shared
+            .capacity_frames
+            .saturating_sub(4 * block)
+            .max(block);
+        let value = frames.clamp(block, max);
+        self.shared.latency_frames.store(value, Ordering::Relaxed);
+        value
+    }
+
     /// 目标延迟帧数。
     pub fn latency_frames(&self) -> u64 {
-        self.shared.latency_frames
+        self.shared.latency_frames.load(Ordering::Relaxed)
     }
 
     /// 请求"内部重锚"：下一个到达的包被当作新流首包（重置 ts0/游标/水位）。
@@ -795,7 +814,7 @@ impl JitterReader {
 
     /// 目标延迟帧数。
     pub fn latency_frames(&self) -> u64 {
-        self.shared.latency_frames
+        self.shared.latency_frames.load(Ordering::Relaxed)
     }
 
     /// 媒体速率。
@@ -875,7 +894,7 @@ impl JitterReader {
             });
         }
         let elapsed = ns_to_frames(now_ns - origin, shared.rate_hz);
-        let latency = shared.latency_frames;
+        let latency = shared.latency_frames.load(Ordering::Relaxed);
         let block_u64 = block as u64;
         let target = elapsed.saturating_sub(latency) / block_u64 * block_u64;
         let mut read_frame = shared.read_frame.load(Ordering::Acquire);
