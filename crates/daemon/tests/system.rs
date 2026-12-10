@@ -136,6 +136,22 @@ impl SystemProbe for FakeProbe {
             .push(unit.to_string());
         self.restart_result.clone()
     }
+
+    fn start_service(&self, unit: &str) -> Result<(), String> {
+        self.restarts
+            .lock()
+            .expect("restarts")
+            .push(format!("start:{unit}"));
+        self.restart_result.clone()
+    }
+
+    fn stop_service(&self, unit: &str) -> Result<(), String> {
+        self.restarts
+            .lock()
+            .expect("restarts")
+            .push(format!("stop:{unit}"));
+        self.restart_result.clone()
+    }
 }
 
 fn good_service(pid: u32) -> ServiceSnapshot {
@@ -496,6 +512,48 @@ async fn password_change_reuses_auth_semantics_and_rotates_the_session() {
         200,
         "新会话必须可用: {}",
         response.body_text()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// /api/system/engine
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn engine_control_is_disabled_by_default_and_rejects_unknown_actions() {
+    let server = spawn_healthy().await;
+    let response = support::request_json(
+        &server,
+        "POST",
+        "/api/system/engine",
+        &serde_json::json!({"action": "start"}).to_string(),
+    )
+    .await;
+    assert_eq!(response.status, 403, "{}", response.body_text());
+    let body = response.json();
+    assert!(body["error"]["details"]["reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("KHAEN_ALLOW_ENGINE_CONTROL")));
+
+    // action 只接受 start/stop：其它值 400，缺字段 400。
+    let response = support::request_json(
+        &server,
+        "POST",
+        "/api/system/engine",
+        &serde_json::json!({"action": "restart"}).to_string(),
+    )
+    .await;
+    assert_eq!(response.status, 400, "{}", response.body_text());
+    assert_eq!(
+        response.json()["error"]["details"]["field"],
+        Value::String("action".into())
+    );
+
+    let response = support::request_json(&server, "POST", "/api/system/engine", "{}").await;
+    assert_eq!(response.status, 400, "{}", response.body_text());
+    assert_eq!(
+        response.json()["error"]["details"]["field"],
+        Value::String("action".into())
     );
 }
 

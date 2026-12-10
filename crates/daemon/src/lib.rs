@@ -225,6 +225,7 @@ pub struct DaemonState {
     build: system::BuildInfo,
     /// rt-host 重启开关（T46：KHAEN_ALLOW_RESTART，启动时解析；handler 不读环境）。
     restart: system::RestartPolicy,
+    engine: system::RestartPolicy,
     /// 最近一次成功重启 rt-host 的时刻（RFC3339；进程内，不持久化）。
     last_restart: Mutex<Option<String>>,
     /// 方案库（T55）：上传内容寻址存储 + 已 prepare/commit 方案元数据 + 生效历史。
@@ -272,6 +273,7 @@ impl DaemonState {
             system: Arc::new(system::NativeProbe::default()),
             build: system::BuildInfo::from_build(),
             restart: system::RestartPolicy::from_env(),
+            engine: system::engine_policy_from_env(),
             last_restart: Mutex::new(None),
             plans: plan_store::PlanStore::new(&state_dir),
             channels_mirror: channels_mirror::ChannelsMirror::new(),
@@ -405,6 +407,17 @@ impl DaemonState {
     /// 重启能力（/api/system/info 的 restart，/api/system/restart 的守卫）。
     pub fn restart_policy(&self) -> &system::RestartPolicy {
         &self.restart
+    }
+
+    /// 引擎启停能力（/api/system/engine 的守卫；KHAEN_ALLOW_ENGINE_CONTROL，默认关闭）。
+    pub fn engine_policy(&self) -> &system::RestartPolicy {
+        &self.engine
+    }
+
+    /// 注入引擎启停能力（测试用）。
+    pub fn with_engine_policy(mut self, policy: system::RestartPolicy) -> Self {
+        self.engine = policy;
+        self
     }
 
     /// 最近一次成功重启 rt-host 的时刻（RFC3339；从未重启为 None）。

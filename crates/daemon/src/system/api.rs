@@ -683,6 +683,98 @@ pub(crate) async fn password(
 }
 
 // ---------------------------------------------------------------------------
+// POST /api/system/engine
+// ---------------------------------------------------------------------------
+
+/// POST /api/system/engine：{action:"start"|"stop"}，作用对象是引擎 khaen-rt-host
+/// （它独占 ALSA 声卡，所以"停引擎"=释放声卡）。只有 KHAEN_ALLOW_ENGINE_CONTROL=1 才启用。
+///
+/// 注意：**启动引擎不等于可以出声**——出声仍受操作窗口约束，本端点只管进程状态。
+pub(crate) async fn engine(
+    State(state): State<Arc<DaemonState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let payload: Value = match serde_json::from_slice::<Value>(&body) {
+        Ok(value) if value.is_null() => Value::Object(Map::new()),
+        Ok(value) => value,
+        Err(error) => {
+            return invalid_request(
+                format!("request body must be valid JSON: {error}"),
+                json!({"field": "<body>"}),
+            )
+        }
+    };
+    let Some(object) = payload.as_object() else {
+        return invalid_request(
+            "request body must be a JSON object",
+            json!({"field": "<body>"}),
+        );
+    };
+    let action = match object.get("action") {
+        Some(Value::String(action)) => action.clone(),
+        Some(_) => {
+            return invalid_request("field action must be a string", json!({"field": "action"}))
+        }
+        None => return invalid_request("missing field: action", json!({"field": "action"})),
+    };
+    if action != "start" && action != "stop" {
+        return invalid_request(
+            format!("field action must be \"start\" or \"stop\", got {action:?}"),
+            json!({"field": "action"}),
+        );
+    }
+    let policy = state.engine_policy().clone();
+    if !policy.allowed() {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            code::UNSUPPORTED,
+            "starting/stopping the engine is disabled",
+            json!({
+                "reason": policy.reason().unwrap_or("engine control is not enabled"),
+                "action": action,
+                "unit": RT_HOST_UNIT,
+            }),
+        );
+    }
+    let probe = Arc::clone(state.system_probe());
+    let unit = RT_HOST_UNIT;
+    let start = action == "start";
+    let outcome = tokio::task::spawn_blocking(move || {
+        if start {
+            probe.start_service(unit)
+        } else {
+            probe.stop_service(unit)
+        }
+    })
+    .await;
+    match outcome {
+        Ok(Ok(())) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "action": action,
+                "unit": RT_HOST_UNIT,
+                "changed": true,
+                "reason": Value::Null,
+            })),
+        )
+            .into_response(),
+        Ok(Err(reason)) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            code::UNSUPPORTED,
+            "systemctl could not change the engine state",
+            json!({"reason": reason, "action": action, "unit": RT_HOST_UNIT}),
+        ),
+        Err(join_error) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            code::UNSUPPORTED,
+            "engine control task failed",
+            json!({"reason": join_error.to_string(), "action": action, "unit": RT_HOST_UNIT}),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // POST /api/system/restart
 // ---------------------------------------------------------------------------
 

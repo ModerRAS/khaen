@@ -216,6 +216,7 @@
 |---|---|---|---|
 | POST | `/api/system/password` | `{current, new}` | `{ok}` |
 | POST | `/api/system/restart` | `{confirm}`（或 `{target:"rt-host"}`） | 已实现：`KHAEN_ALLOW_RESTART=1` 时经 systemctl 重启 rt-host 并返回回执；未启用返回 403 `restart_disabled`；daemon 自重启 501 `unsupported`；非法 target 501。**UI 必须如实显示 403/501 原因，不得假装已重启** |
+| POST | `/api/system/engine` | `{action:"start"\|"stop"}` | 已实现：启停引擎 `khaen-rt-host`（它独占 ALSA 声卡，停引擎=释放声卡）。`KHAEN_ALLOW_ENGINE_CONTROL=1` 时经 systemctl 执行并返回回执；未启用返回 403 `unsupported` + reason；systemctl 失败返回 503 + reason；非法 action 400。**启动引擎不等于可以出声**（出声仍受操作窗口约束）；UI 必须如实显示 403/503 原因，不得假装已切换 |
 
 ## 9. UI 行为约定（前端必须遵守）
 1. 每个页面先 `GET /api/meta`（或缓存的 capability）决定展示哪些入口；`not_wired` 的能力显示原因，不渲染可点击的假操作。

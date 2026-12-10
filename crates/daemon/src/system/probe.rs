@@ -98,6 +98,10 @@ pub trait SystemProbe: fmt::Debug + Send + Sync {
     fn logs(&self, unit: &str, lines: usize) -> Result<Vec<String>, String>;
     /// systemctl restart unit（失败返回原因）。
     fn restart_service(&self, unit: &str) -> Result<(), String>;
+    /// systemctl start unit（失败返回原因；已在运行不算错）。
+    fn start_service(&self, unit: &str) -> Result<(), String>;
+    /// systemctl stop unit（失败返回原因；已停止不算错）。
+    fn stop_service(&self, unit: &str) -> Result<(), String>;
 }
 
 /// 采集路径根（生产 /proc 与 /etc；测试注入临时目录）。
@@ -272,6 +276,19 @@ impl NativeProbe {
         self.runner
             .run(&argv, timeout)
             .map_err(|error| format!("systemctl {} is unavailable: {error}", args.join(" ")))
+    }
+
+    /// 对 unit 执行一条动作（start/stop/restart），失败带 unit 与命令原因。
+    fn unit_action(&self, action: &str, unit: &str) -> Result<(), String> {
+        let output = self.systemctl(&[action, unit], RESTART_TIMEOUT)?.clone();
+        if output.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "systemctl {action} {unit} {}",
+                output.failure_reason()
+            ))
+        }
     }
 
     /// 单张声卡的 stream 描述符汇总（channels 取各 Altset 最大值，rates 取并集排序）。
@@ -452,15 +469,15 @@ impl SystemProbe for NativeProbe {
     }
 
     fn restart_service(&self, unit: &str) -> Result<(), String> {
-        let output = self.systemctl(&["restart", unit], RESTART_TIMEOUT)?.clone();
-        if output.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "systemctl restart {unit} {}",
-                output.failure_reason()
-            ))
-        }
+        self.unit_action("restart", unit)
+    }
+
+    fn start_service(&self, unit: &str) -> Result<(), String> {
+        self.unit_action("start", unit)
+    }
+
+    fn stop_service(&self, unit: &str) -> Result<(), String> {
+        self.unit_action("stop", unit)
     }
 }
 

@@ -52,6 +52,9 @@ pub const MAX_LOG_LINES: usize = probe::MAX_LOG_LINES;
 pub const RESTART_TARGET: &str = "rt-host";
 /// 重启开关的环境变量（启动时解析进 DaemonState，handler 不读环境）。
 pub const RESTART_ENV: &str = "KHAEN_ALLOW_RESTART";
+
+/// 引擎启停（start/stop khaen-rt-host）的开关；默认关闭。
+pub const ENGINE_ENV: &str = "KHAEN_ALLOW_ENGINE_CONTROL";
 /// rt-host 的 systemd unit 名。
 pub const RT_HOST_UNIT: &str = probe::RT_HOST_UNIT;
 /// daemon 的 systemd unit 名。
@@ -150,6 +153,26 @@ impl Default for RestartPolicy {
     }
 }
 
+/// 引擎启停能力（KHAEN_ALLOW_ENGINE_CONTROL；fail-closed，只有明确开启才允许）。
+///
+/// 复用 RestartPolicy 的形状（allowed + reason），只是文案与开关不同：
+/// 默认允许 daemon 随意起停声卡是危险的，必须显式打开。
+pub fn engine_policy_from_env() -> RestartPolicy {
+    let raw = std::env::var(ENGINE_ENV).ok();
+    match raw.as_deref().map(str::trim) {
+        Some("1") => RestartPolicy::enabled(),
+        Some("0") => RestartPolicy::disabled(format!(
+            "{ENGINE_ENV}=0: starting/stopping the engine is explicitly disabled"
+        )),
+        None | Some("") => RestartPolicy::disabled(format!(
+            "{ENGINE_ENV} is not set: starting/stopping the engine is disabled (set {ENGINE_ENV}=1 to enable)"
+        )),
+        Some(other) => RestartPolicy::disabled(format!(
+            "{ENGINE_ENV}={other:?} is not recognized: only \"1\" enables engine control"
+        )),
+    }
+}
+
 /// 组装 /api/system/* 路由（挂到全局 auth 中间件之下；/healthz 由 lib::router 直接注册）。
 pub fn routes() -> Router<Arc<DaemonState>> {
     Router::new()
@@ -158,4 +181,5 @@ pub fn routes() -> Router<Arc<DaemonState>> {
         .route("/api/system/diagnostics", get(api::diagnostics))
         .route("/api/system/password", post(api::password))
         .route("/api/system/restart", post(api::restart))
+        .route("/api/system/engine", post(api::engine))
 }
