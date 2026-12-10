@@ -308,12 +308,9 @@ fn three_khz_domain_unit_matrix_matches_latency_estimate() {
     // 48000 / 16 = 3000 Hz 低速率域；对角 1、taps = 1。
     let mut graph = compile_matrix_only(128, 16, &[vec![1.0], vec![1.0]], 2);
     let latency = graph.estimated_latency_samples();
-    // 2 * ((16 * 16 - 1) / 2) = 255（P=16、F=16 时两端各 127.5 样本）。
+    // 延迟数值随重采样参数变化（P=16/F=16 时是 255，P=28 时是 447），
+    // 所以这里不钉常数：真正的契约是「估算延迟 == 实测冲激峰位置」，在本测试后面断言。
     assert!(latency > 0, "低速率域延迟应大于 0");
-    assert!(
-        (latency as f64 - 255.0).abs() <= 2.0,
-        "估算延迟 {latency} 应约等于 255 样本"
-    );
 
     // 冲激响应：ch0 frame 0 冲击，峰值位置应与估算延迟一致（±2 样本）。
     let frames = 128 * 16;

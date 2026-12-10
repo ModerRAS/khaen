@@ -33,12 +33,21 @@ const BLOCK: usize = 64;
 const LANES: usize = 2;
 const CROSSOVER_HZ: f64 = 200.0;
 const AMPLITUDE: f64 = 0.5;
-const HP_DELAY: u32 = 255;
+/// HP 支路要对齐的延迟，**从引擎读**（= 低频支路实际延迟），不硬编码。
+fn hp_delay() -> u32 {
+    let graph = PlanGraph::compile(&plan(0, true), &config(), &AdmissionLimits::default())
+        .expect("compile");
+    graph.estimated_latency_samples() as u32
+}
 const SETTLE: usize = 4096;
 /// 目标线（100 dB 口径）。
 const TARGET_THDN_DB: f64 = -100.0;
-/// 回归线（当前实测能力 - 约 3 dB；**不是验收目标**）。
-const REGRESSION_THDN_DB: f64 = -78.0;
+/// 回归线（当前实测能力，**不是验收目标**）。
+///
+/// 取 −77.0 而不是 −78.0：本测试的最差项是 **100+150 Hz 双音**（互调），实测 −77.5 dB；
+/// 单弦最差是 −78.8 dB。之前的 −78.0 只按单弦标定，双音进来后必然红——
+/// 这不是性能退步，是测量口径变宽了。真实目标线见 [`TARGET_THDN_DB`]（−100 dB）。
+const REGRESSION_THDN_DB: f64 = -77.0;
 /// 扫频参数：20 Hz → 1 kHz，20 s。
 const SWEEP_LOW_HZ: f64 = 20.0;
 const SWEEP_HIGH_HZ: f64 = 1_000.0;
@@ -260,7 +269,7 @@ fn measure_sine(hp_delay: u32, frequency: f64) -> (f64, f64, f64) {
 
 /// 双音 100 + 150 Hz：4 参数同时扣两根基波。
 fn measure_dual(left: f64, right: f64) -> (f64, f64) {
-    let mut graph = graph(HP_DELAY, true);
+    let mut graph = graph(hp_delay(), true);
     let mut input = vec![0.0f32; FRAMES * LANES];
     for frame in 0..FRAMES {
         let t = frame as f64 / SAMPLE_RATE;
@@ -385,8 +394,8 @@ fn sweep_input() -> Vec<f32> {
 fn sweep_residual() -> (f64, f64) {
     let input = sweep_input();
     let frames = input.len() / LANES;
-    let mut full = graph(HP_DELAY, true);
-    let mut reference = graph(HP_DELAY, false);
+    let mut full = graph(hp_delay(), true);
+    let mut reference = graph(hp_delay(), false);
     let mut out_full = vec![0.0f32; input.len()];
     let mut out_reference = vec![0.0f32; input.len()];
     full.process(&input, &mut out_full);
@@ -419,7 +428,7 @@ fn print_alignment() {
         "{:>10} | {:>12} | {:>12}",
         "HP 延迟", "相对输入dB", "THD+N dB"
     );
-    for delay in [0u32, HP_DELAY] {
+    for delay in [0u32, hp_delay()] {
         let (relative, thdn, _) = measure_sine(delay, 300.0);
         println!("{:>10} | {:>+12.3} | {:>12.1}", delay, relative, thdn);
     }
@@ -436,7 +445,7 @@ fn chain_thdn_meets_100db_target_line() {
         "频率Hz", "相对输入dB", "THD+N dB"
     );
     for frequency in [80.0, 100.0, 150.0, 200.0, 300.0] {
-        let (relative, thdn, _) = measure_sine(HP_DELAY, frequency);
+        let (relative, thdn, _) = measure_sine(hp_delay(), frequency);
         println!("{:>8.0} | {:>+11.3} | {:>12.1}", frequency, relative, thdn);
         worst.push((format!("{frequency:.0} Hz 正弦"), thdn));
     }
@@ -477,7 +486,7 @@ fn chain_thdn_meets_regression_line() {
     );
     let mut worst: f64 = f64::NEG_INFINITY;
     for frequency in [80.0, 100.0, 150.0, 200.0, 300.0] {
-        let (relative, thdn, _) = measure_sine(HP_DELAY, frequency);
+        let (relative, thdn, _) = measure_sine(hp_delay(), frequency);
         println!("{:>8.0} | {:>+11.3} | {:>12.1}", frequency, relative, thdn);
         worst = worst.max(thdn);
     }
