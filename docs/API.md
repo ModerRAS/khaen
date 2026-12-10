@@ -99,7 +99,7 @@
 |---|---|---|---|
 | GET | `/api/channels` | — | 恒 200 只读快照（字段见下） |
 | PUT | `/api/channels` | `{stage:"prepare"|"commit"|"abort", ...}`（见下） | 两阶段回执（见下） |
-| PUT | `/api/channels/{id}` | 单通道 `{...}`：改 role/label/`polarity_user`/delay/PEQ/分频设计，整图重编下发 | `{ok, channel:{...}, version, config_version, apply_at, graph_id}`；未知通道 404、校验失败 422、`expected_version` 不符 409 |
+| PUT | `/api/channels/{id}` | 单通道 `{...}`：改 `polarity`(±1) / `level_db` / `delay_ms` / 分频设计(`hpf_hz`,`hpf_type`,`lpf_hz`,`lpf_type`,`taps`,`mode`) / `name`,`role`,`label`，整图重编下发 | `{ok, channel:{...}, version, config_version, apply_at, graph_id}`；未知通道 404、校验失败 422、`expected_version` 不符 409 |
 
 - GET `/api/channels`：恒 200；`{ok, schema:"khaen-channels/v1", target, runtime_mode, current:{channels,content_channels,sample_rate,block_frames,aes67_group,aes67_port,aes67_payload_type,aes67_channels,aes67_map,jitter_frames,device}, device:{name,probe,state}, format:{...}, generation, busy, pending, last_gap_ms, last_result, applied:{...}, input:{channels,map,source,sdp_sha256,streams}, output:{channels,dac_map,channels_source}, mapping, plan:{graph_id,...}, hot_reconfigure:{wired,reason}, not_wired, reasons}`（`target`/`runtime_mode` 是 v0.1.11 真 daemon 实际字段：控制目标与 process/rt-host 运行时模式）。
 - PUT `/api/channels` 请求 `{stage:"prepare"|"commit"|"abort", ...}`：
