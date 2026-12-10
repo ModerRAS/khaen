@@ -64,6 +64,7 @@ fn identity_expected() -> Plan {
             ],
         }),
         matrix: Some(MatrixSection {
+            bands: Vec::new(),
             rows: CHANNELS,
             cols: CHANNELS,
             decimation: 1,

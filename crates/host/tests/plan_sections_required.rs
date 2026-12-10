@@ -24,6 +24,7 @@ fn identity_matrix() -> MatrixSection {
         coeffs[i * lanes + i] = 1.0;
     }
     MatrixSection {
+        bands: Vec::new(),
         rows: LANES,
         cols: LANES,
         decimation: 1,

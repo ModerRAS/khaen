@@ -79,6 +79,7 @@ fn matrix_identity() -> MatrixSection {
         coeffs[i * n + i] = 1.0;
     }
     MatrixSection {
+        bands: Vec::new(),
         rows: LANES,
         cols: LANES,
         decimation: 1,

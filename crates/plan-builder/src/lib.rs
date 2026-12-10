@@ -354,6 +354,7 @@ impl PlanBuilder {
         coeffs: impl Into<Vec<f32>>,
     ) -> Self {
         self.matrix = Some(MatrixSection {
+            bands: Vec::new(),
             rows,
             cols,
             decimation,
@@ -483,6 +484,7 @@ fn identity_matrix(lanes: u16) -> MatrixSection {
         coeffs[lane * count + lane] = 1.0;
     }
     MatrixSection {
+        bands: Vec::new(),
         rows: lanes,
         cols: lanes,
         decimation: 1,

@@ -63,6 +63,7 @@ fn identity_plan() -> Plan {
                 .collect(),
         }),
         matrix: Some(MatrixSection {
+            bands: Vec::new(),
             rows: lanes,
             cols: lanes,
             decimation: 1,

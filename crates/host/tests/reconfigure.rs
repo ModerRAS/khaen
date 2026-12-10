@@ -266,6 +266,7 @@ fn identity_plan(channels: u16, block_frames: u32, sample_rate: u32) -> Plan {
                 .collect(),
         }),
         matrix: Some(MatrixSection {
+            bands: Vec::new(),
             rows: lanes,
             cols: lanes,
             decimation: 1,

@@ -1875,6 +1875,7 @@ mod tests {
             }),
             crossover: Some(CrossoverSection { lanes, filters }),
             matrix: Some(MatrixSection {
+                bands: Vec::new(),
                 rows: lanes,
                 cols: lanes,
                 decimation: 1,

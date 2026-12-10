@@ -84,6 +84,7 @@ fn busy_plan() -> Plan {
             ],
         }),
         matrix: Some(MatrixSection {
+            bands: Vec::new(),
             rows: 2,
             cols: 2,
             decimation: 1,

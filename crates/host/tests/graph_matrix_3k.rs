@@ -154,6 +154,7 @@ fn matrix_only_plan(block_frames: u32, factor: u8, lanes: &[Vec<f32>], sample_ra
         content: None,
         crossover: None,
         matrix: Some(MatrixSection {
+            bands: Vec::new(),
             rows: channels as u16,
             cols: channels as u16,
             decimation: factor,

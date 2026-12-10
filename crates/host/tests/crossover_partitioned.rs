@@ -141,6 +141,7 @@ fn identity_matrix(lanes: u16) -> MatrixSection {
         coeffs[lane * count + lane] = 1.0;
     }
     MatrixSection {
+        bands: Vec::new(),
         rows: lanes,
         cols: lanes,
         decimation: 1,

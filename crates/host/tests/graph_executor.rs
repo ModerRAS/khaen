@@ -100,6 +100,7 @@ fn identity_plan(block_frames: u32, channels: u16) -> Plan {
                 .collect(),
         }),
         matrix: Some(MatrixSection {
+            bands: Vec::new(),
             rows: lanes,
             cols: lanes,
             decimation: 1,
@@ -237,6 +238,7 @@ fn content_folds_sum_channels_and_map_lanes() {
         }),
         crossover: None,
         matrix: Some(MatrixSection {
+            bands: Vec::new(),
             rows: 2,
             cols: 1,
             decimation: 1,
@@ -439,6 +441,7 @@ fn routing_maps_lanes_and_keeps_unmapped_dacs_silent() {
         }),
         crossover: None,
         matrix: Some(MatrixSection {
+            bands: Vec::new(),
             rows: 3,
             cols: 3,
             decimation: 1,
@@ -499,6 +502,7 @@ fn full_rate_matrix_matches_naive_convolution_reference() {
         content: None,
         crossover: None,
         matrix: Some(MatrixSection {
+            bands: Vec::new(),
             rows: rows as u16,
             cols: cols as u16,
             decimation: 1,
@@ -585,6 +589,7 @@ fn busy_plan(block_frames: u32) -> Plan {
             ],
         }),
         matrix: Some(MatrixSection {
+            bands: Vec::new(),
             rows: 2,
             cols: 2,
             decimation: 1,
@@ -793,6 +798,7 @@ fn split_2_to_22_plan(block_frames: u32) -> Plan {
         }),
         crossover: None,
         matrix: Some(MatrixSection {
+            bands: Vec::new(),
             rows: lanes,
             cols: lanes,
             decimation: 1,

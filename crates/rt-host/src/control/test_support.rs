@@ -106,6 +106,7 @@ pub(crate) fn identity_plan_with_gain(gain_db: f32) -> Plan {
         }),
         crossover: Some(CrossoverSection { lanes, filters }),
         matrix: Some(MatrixSection {
+            bands: Vec::new(),
             rows: lanes,
             cols: lanes,
             decimation: 1,
@@ -171,6 +172,7 @@ pub(crate) fn wide_plan(lanes: u16) -> Plan {
         }),
         crossover: Some(CrossoverSection { lanes, filters }),
         matrix: Some(MatrixSection {
+            bands: Vec::new(),
             rows: lanes,
             cols: lanes,
             decimation: 1,

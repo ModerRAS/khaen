@@ -42,6 +42,7 @@ fn identity_plan(lanes: u16, with_matrix: bool) -> Plan {
         crossover: None,
         matrix: if with_matrix {
             Some(MatrixSection {
+                bands: Vec::new(),
                 rows: lanes,
                 cols: lanes,
                 decimation: 1,

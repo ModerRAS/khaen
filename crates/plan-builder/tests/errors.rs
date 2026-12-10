@@ -576,6 +576,7 @@ fn lane_count_mismatch_is_rejected() {
 #[test]
 fn content_absent_lanes_are_decoupled_from_input_but_output_width_still_checked() {
     let builder = PlanBuilder::new(config()).set_matrix(MatrixSection {
+        bands: Vec::new(),
         rows: 3,
         cols: 3,
         decimation: 1,

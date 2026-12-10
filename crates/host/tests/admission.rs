@@ -36,6 +36,7 @@ fn base_plan() -> Plan {
         // 低速率矩阵必须是 lane 对角的：F>1 时跨 lane 耦合会被新的 admission 拒绝
         // （见 matrix_low_rate_coupling：低速率域带限 ~0.45×输入速率，混进来的高频会被静默删除）。
         matrix: Some(MatrixSection {
+            bands: Vec::new(),
             rows: 2,
             cols: 2,
             decimation: 8,
