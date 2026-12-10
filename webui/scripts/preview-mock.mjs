@@ -215,7 +215,8 @@ function json(response, body) {
 
 const server = createServer(async (request, response) => {
   const url = new URL(request.url ?? '/', 'http://localhost')
-  if (url.pathname in API) {
+  // 只读端点固定返回 fixture；写方法必须落到下面的处理器（否则 POST 会被 GET 睁眼说 200）。
+  if ((request.method === 'GET' || request.method === 'HEAD') && url.pathname in API) {
     json(response, API[url.pathname])
     return
   }
@@ -248,6 +249,11 @@ const server = createServer(async (request, response) => {
       segment_count: 5,
       latency_samples: 511
     })
+    return
+  }
+  if (url.pathname === '/api/calibration/jobs' && request.method === 'POST') {
+    response.writeHead(202, { 'Content-Type': 'application/json', Location: '/api/calibration/jobs/cal-2026-12-10-a1' })
+    response.end(JSON.stringify({ ok: true, job_id: 'cal-2026-12-10-a1', location: '/api/calibration/jobs/cal-2026-12-10-a1' }))
     return
   }
   if (url.pathname === '/api/rollback' && request.method === 'POST') {

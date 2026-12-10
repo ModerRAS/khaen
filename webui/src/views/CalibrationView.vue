@@ -1,610 +1,388 @@
 <script setup lang="ts">
 /**
- * 校准列表页（PLAN §6.7 / §11.4；任务 T37）。
+ * 校准向导（终版设计 prototype-v2/calibration-demo3.html）——5 步：类型 / 可闻授权 / 参数 / 运行 / 结果。
  *
- * - 数据来自 daemon：GET /api/calibration/jobs（分页）+ GET /api/calibration/wizard/state（摘要）；
- * - 后端未接入（available=false / 503 not_wired）如实显示 NOT_AVAILABLE + 原因 + 任务号，不展示假数据；
- * - 空态区分「真的没有 job」与「后端未接入」；
- * - 列表行操作：详情 / 取消（active job，二次确认）；应用/回滚在 job 详情页（带 before/after 确认）；
- * - 有 active job 时 5s 刷新列表；页面隐藏暂停。
+ * 数据：GET /api/calibration/jobs + /api/calibration/wizard/state（gate 事实）+ job 详情轮询。
+ * 写入：POST /api/calibration/jobs（rt-host 真实测量，audible 必须显式 true）、cancel、apply/rollback。
+ *
+ * 如实呈现的边界（不是没做，是 daemon 没有）：
+ * - job kind 只有 single_point_offline / single_point_rt_host 两种，所以「复测 retest」「emperor 多阶段」禁用并写明原因；
+ * - rt-host job 是**一次单点测量**，没有「逐点添加/重测/删除」的 API，第 4 步如实标注，不画假点位；
+ * - 预计时长 daemon 不上报 → 显示「未上报」。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus } from '@element-plus/icons-vue'
-import PageHeader from '@/components/PageHeader.vue'
+import { ElMessage } from 'element-plus'
 import RefreshButton from '@/components/RefreshButton.vue'
-import PanelCard from '@/components/PanelCard.vue'
-import VerdictBadge from '@/components/calibration/VerdictBadge.vue'
-import TruthTag from '@/components/TruthTag.vue'
+import JobTimeline from '@/components/calibration/JobTimeline.vue'
+import JobResultPanel from '@/components/calibration/JobResultPanel.vue'
+import ApplyPanel from '@/components/calibration/ApplyPanel.vue'
 import {
   calibrationState,
   cancelCalibrationJob,
+  createCalibrationRtHostJob,
+  loadCalibrationJob,
   loadCalibrationJobs,
-  loadCalibrationWizardState
+  loadCalibrationWizardState,
+  startCalibrationJobPolling,
+  stopCalibrationJobPolling
 } from '@/stores/calibration'
 import {
-  JOBS_PAGE_SIZE,
+  RT_HOST_JOB_STEP_NAMES,
   engineTruth as engineTruthOf,
   isJobActive,
-  jobDurationMs,
+  type CalibrationJob,
   type CalibrationJobSummary
 } from '@/api/calibration'
-import { formatDecimal, formatTimestamp, shortenId } from '@/utils/format'
-import type { TruthKind } from '@/types/ui'
+import { statusState, refreshStatus } from '@/stores/status'
+import { shortenId } from '@/utils/format'
 
-const { t, locale } = useI18n({ useScope: 'global' })
-const router = useRouter()
-
-const localeId = computed(() => (locale.value === 'en-US' ? 'en-US' : 'zh-CN'))
+const { t } = useI18n({ useScope: 'global' })
 const state = calibrationState
-const jobs = computed(() => state.jobs)
-const phase = computed(() => state.jobsPhase)
-const error = computed(() => state.jobsError)
+
+type Step = 1 | 2 | 3 | 4 | 5
+const step = ref<Step>(1)
+const label = ref('')
+const audible = ref(false)
+const channelsText = ref('')
+const levelText = ref('')
+const starting = ref(false)
+
 const list = computed<CalibrationJobSummary[]>(() => state.jobs?.jobs ?? [])
-const total = computed(() => state.jobs?.total ?? 0)
-const offset = ref(0)
-const cancelling = ref<string | null>(null)
-let refreshTimer: number | null = null
+const activeJob = computed<CalibrationJobSummary | null>(() => list.value.find((job) => isJobActive(job.status)) ?? null)
+const lastJob = computed<CalibrationJobSummary | null>(() => list.value.find((job) => !isJobActive(job.status)) ?? null)
+/** 详情视角的 job：只有轮询/载入过详情才有 steps/result，列表行不含这些字段。 */
+const job = computed<CalibrationJob | null>(() => state.job)
+/** 列表里最新的那条（可能只有摘要），用于「有没有任务在跑」的判断。 */
+const latest = computed<CalibrationJobSummary | null>(() => activeJob.value ?? lastJob.value)
+const running = computed(() => job.value !== null && isJobActive(job.value.status))
+const engineTruth = computed(() => (job.value === null ? null : engineTruthOf(job.value.engine)))
+/** 软件静音状态：可闻授权这一步必须让用户看到「现在会不会出声」。 */
+const muted = computed(() => statusState.data?.state?.muted ?? null)
+const jobCount = computed(() => state.jobs?.total ?? list.value.length)
 
-const activeJob = computed(() => list.value.find((job) => isJobActive(job.status)) ?? null)
-const lastJob = computed(() => list.value.find((job) => !isJobActive(job.status)) ?? null)
-const measurement = computed(() => state.wizardState?.measurement ?? null)
-const currentWizardStep = computed(() => state.wizardState?.current_step ?? null)
-const unavailable = computed(() => phase.value === 'unavailable')
-/** 原因优先取 daemon 列表的 reason（available=false 时必给），其次 reasons.jobs / 错误详情；不硬编码里程碑号。 */
-const unavailableReason = computed(
-  () =>
-    state.jobs?.reason ??
-    state.jobs?.reasons['jobs'] ??
-    state.jobs?.reasons['engine'] ??
-    error.value?.detail ??
-    error.value?.code ??
-    null
-)
-const unavailableReasonText = computed(() =>
-  unavailableReason.value === null
-    ? t('calibrationEdit.list.notAvailableNoReason')
-    : t('calibrationEdit.list.notAvailableReason', { reason: unavailableReason.value })
-)
-const engineText = computed(() => state.jobs?.engine ?? null)
-/** synthetic/mock 引擎标「示意」，只有 real_audio 才是实测；缺失=未上报。 */
-const engineTruth = computed<TruthKind>(() => engineTruthOf(engineText.value))
+const steps = computed<{ id: Step; n: string; title: string; state: 'done' | 'now' | 'todo' }[]>(() => {
+  const now = step.value
+  return ([
+    { id: 1 as Step, n: 'STEP 1', title: t('calibV2.step.type') },
+    { id: 2 as Step, n: 'STEP 2', title: t('calibV2.step.audible') },
+    { id: 3 as Step, n: 'STEP 3', title: t('calibV2.step.params') },
+    { id: 4 as Step, n: 'STEP 4', title: t('calibV2.step.run') },
+    { id: 5 as Step, n: 'STEP 5', title: t('calibV2.step.result') }
+  ]).map((item) => ({ ...item, state: item.id < now ? 'done' : item.id === now ? 'now' : 'todo' }))
+})
 
-const page = computed(() => Math.floor(offset.value / JOBS_PAGE_SIZE) + 1)
-const pageCount = computed(() => Math.max(1, Math.ceil(total.value / JOBS_PAGE_SIZE)))
-const hasPrev = computed(() => offset.value > 0)
-const hasNext = computed(() => offset.value + JOBS_PAGE_SIZE < total.value)
-
-const STATUS_TONE: Record<string, string> = {
-  queued: 'muted',
-  running: 'accent',
-  succeeded: 'ok',
-  failed: 'bad',
-  cancelled: 'warn'
+function go(target: Step): void {
+  step.value = target
 }
 
-function statusLabel(status: string): string {
-  return t('calibration.jobStatus.' + status)
+/** 「下一步」只在可前进时有效：类型必须是 full（另外两种 daemon 没有）。 */
+function next(): void {
+  if (step.value === 1) go(2)
+  else if (step.value === 2) go(3)
 }
 
-function statusTone(status: string): string {
-  return STATUS_TONE[status] ?? 'muted'
-}
-
-function timeText(iso: string | null): string {
-  return formatTimestamp(iso, localeId.value) ?? t('common.dash')
-}
-
-function durationText(job: CalibrationJobSummary): string {
-  const ms = jobDurationMs(job)
-  if (ms === null) {
-    return t('common.dash')
-  }
-  const seconds = formatDecimal(ms / 1000, 1, localeId.value) ?? t('common.dash')
-  return seconds + ' ' + t('unit.s')
-}
-
-function shortId(id: string | null): string {
-  return shortenId(id, 12, 6) ?? t('common.dash')
-}
-
-function truthForJob(job: CalibrationJobSummary): TruthKind {
-  // 引擎未上报/非 real_audio 时不能把行标成实测（job 状态不决定真实性）。
-  // 排队/运行中的 job 引擎来源尚不存在 -> 「未上报」（不是「未接入」，也不是实测）。
-  if (job.status === 'queued' || job.status === 'running') {
-    return 'unreported'
-  }
-  return engineTruthOf(engineText.value)
-}
-
-async function refresh(): Promise<void> {
-  await Promise.all([loadCalibrationJobs({ limit: JOBS_PAGE_SIZE, offset: offset.value }), loadCalibrationWizardState()])
-}
-
-function scheduleRefresh(): void {
-  stopRefreshTimer()
-  if (document.visibilityState === 'hidden') {
+/** 开始校准：rt-host 单点测量；audible 必须为 true（daemon 拒绝静默请求）。 */
+async function start(): Promise<void> {
+  if (starting.value) return
+  if (!audible.value) {
+    ElMessage.warning(t('calibV2.needAudible'))
     return
   }
-  if (activeJob.value === null) {
+  const channels = channelsText.value
+    .split(',')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0)
+    .map((part) => Number(part))
+  if (channels.some((value) => !Number.isInteger(value) || value < 0 || value > 21)) {
+    ElMessage.error(t('calibV2.badChannels'))
     return
   }
-  refreshTimer = window.setInterval(() => {
-    void loadCalibrationJobs({ limit: JOBS_PAGE_SIZE, offset: offset.value })
-  }, 5000)
-}
-
-function stopRefreshTimer(): void {
-  if (refreshTimer !== null) {
-    window.clearInterval(refreshTimer)
-    refreshTimer = null
-  }
-}
-
-function onVisibilityChange(): void {
-  if (document.visibilityState === 'hidden') {
-    stopRefreshTimer()
+  const level = levelText.value.trim().length === 0 ? null : Number(levelText.value)
+  if (level !== null && (!Number.isFinite(level) || level > -1 || level < -60)) {
+    ElMessage.error(t('calibV2.badLevel'))
     return
   }
-  void refresh()
-}
-
-function goPage(nextOffset: number): void {
-  offset.value = Math.max(0, nextOffset)
-  void loadCalibrationJobs({ limit: JOBS_PAGE_SIZE, offset: offset.value })
-}
-
-function openJob(job: CalibrationJobSummary): void {
-  void router.push({ name: 'calibration-job', params: { id: job.id } })
-}
-
-function openWizard(): void {
-  void router.push({ name: 'calibration-wizard' })
-}
-
-async function onCancel(job: CalibrationJobSummary): Promise<void> {
-  if (cancelling.value !== null) {
-    return
-  }
+  starting.value = true
   try {
-    await ElMessageBox.confirm(
-      t('calibration.list.cancelConfirm.message', { id: job.id }),
-      t('calibration.list.cancelConfirm.title'),
-      {
-        confirmButtonText: t('calibration.list.cancelConfirm.ok'),
-        cancelButtonText: t('common.cancel'),
-        type: 'warning'
-      }
-    )
-  } catch {
-    return
-  }
-  cancelling.value = job.id
-  const result = await cancelCalibrationJob(job.id)
-  cancelling.value = null
-  if (result.ok === true) {
-    ElMessage.success(t('calibration.list.cancelConfirm.done'))
-    await refresh()
+    const result = await createCalibrationRtHostJob({
+      audible: true,
+      ...(channels.length > 0 ? { channels } : {}),
+      ...(level !== null ? { level_dbfs: level } : {})
+    })
+    if (!result.ok) {
+      ElMessage.error(t('calibV2.startFailed', { reason: result.error.detail ?? result.error.code }))
+      return
+    }
+    go(4)
+    await loadCalibrationJob(result.value.job_id)
+    startCalibrationJobPolling(result.value.job_id)
+    ElMessage.success(t('calibV2.started', { id: shortenId(result.value.job_id) }))
+  } finally {
+    starting.value = false
   }
 }
 
-watch(activeJob, () => scheduleRefresh())
-watch(
-  () => state.jobsPhase,
-  () => scheduleRefresh()
-)
+async function cancel(): Promise<void> {
+  if (job.value === null) return
+  const result = await cancelCalibrationJob(job.value.id)
+  if (result.ok) {
+    ElMessage.success(t('calibV2.cancelled'))
+    await loadCalibrationJobs()
+  } else {
+    ElMessage.error(t('calibV2.cancelFailed', { reason: result.error.detail ?? result.error.code }))
+  }
+}
+
+/** 重新开始：停轮询、清选择，回到第 1 步；历史 job 仍在下方列表里。 */
+function restart(): void {
+  stopCalibrationJobPolling()
+  audible.value = false
+  channelsText.value = ''
+  levelText.value = ''
+  label.value = ''
+  go(1)
+}
+
+/** 点历史行：载入详情并跳到结果页（只读回看）。 */
+async function openJob(id: string): Promise<void> {
+  await loadCalibrationJob(id)
+  go(5)
+}
 
 onMounted(() => {
-  document.addEventListener('visibilitychange', onVisibilityChange)
-  void refresh()
+  void loadCalibrationJobs()
+  void loadCalibrationWizardState()
+  void refreshStatus()
 })
 
 onBeforeUnmount(() => {
-  document.removeEventListener('visibilitychange', onVisibilityChange)
-  stopRefreshTimer()
+  stopCalibrationJobPolling()
 })
+
+const summaryFields = computed(() => [
+  { key: 'calibV2.jobId', value: job.value === null ? t('calibV2.unknown') : job.value.id },
+  { key: 'calibV2.jobKind', value: job.value?.kind ?? t('calibV2.unknown') },
+  { key: 'calibV2.colEngine', value: job.value?.engine ?? t('calibV2.unreported') },
+  { key: 'calibV2.colStatus', value: job.value?.status ?? t('calibV2.unknown') }
+])
+
+function stepNames(): readonly string[] {
+  return RT_HOST_JOB_STEP_NAMES
+}
 </script>
 
 <template>
-  <div class="calibration-page">
-    <PageHeader title-key="calibration.pageTitle" subtitle-key="calibration.subtitle" hint-key="calibration.subtitleHint">
-      <template #actions>
-        <RefreshButton :busy="state.busy.jobs" :disabled="state.busy.jobs" @click="refresh" />
-        <el-button type="primary" :disabled="unavailable" @click="openWizard">
-          <el-icon><Plus /></el-icon>
-          <span>{{ t('calibration.list.newWizard') }}</span>
-        </el-button>
-      </template>
-    </PageHeader>
+  <div class="calib-v2">
+    <header class="k-pagehead">
+      <h1>{{ t('calibV2.title') }}</h1>
+      <div class="sub">{{ t('calibV2.sub') }}</div>
+      <span class="k-spacer" />
+      <span class="k-own" :class="{ 'k-own--readonly': !running }">
+        {{ running ? t('calibV2.running') : t('calibV2.idle') }}
+      </span>
+      <RefreshButton :busy="state.jobsPhase === 'loading'" @click="loadCalibrationJobs()" />
+    </header>
 
-    <div v-if="unavailable" class="banner banner--warn" role="status">
-      <strong>NOT_AVAILABLE · {{ t('calibrationEdit.list.notAvailableTitle') }}</strong>
-      <span>{{ unavailableReasonText }}</span>
-      <TruthTag kind="notWired" />
-    </div>
-
-    <div v-if="phase === 'error' && error" class="banner banner--danger" role="alert">
-      <span>{{ t(error.i18nKey) }}</span>
-      <span v-if="error && error.detail" class="aux-text">— {{ error.detail }}</span>
-      <el-button size="small" @click="refresh">{{ t('common.retry') }}</el-button>
-    </div>
-
-    <div class="calibration-summary">
-      <PanelCard
-        title-key="calibration.list.summary.lastJob"
-        :truth="lastJob === null ? 'notWired' : 'actual'"
-      >
-        <template v-if="lastJob">
-          <div class="calibration-summary__row">
-            <button type="button" class="calibration-summary__id mono" @click="openJob(lastJob)">
-              {{ shortId(lastJob.id) }}
-            </button>
-            <VerdictBadge :verdict="lastJob.verdict" :engine="state.jobs?.engine ?? null" :truth="engineTruth" />
-            <span v-if="engineText === null" class="aux-text">{{ t('calibrationEdit.list.engineUnknownReason') }}</span>
-          </div>
-          <p class="aux-text">
-            {{ statusLabel(lastJob.status) }} · {{ timeText(lastJob.created_at) }} · {{ durationText(lastJob) }}
-          </p>
-        </template>
-        <p v-else class="aux-text">{{ unavailable ? t('calibration.list.summary.backendNotWired') : t('calibration.list.summary.none') }}</p>
-      </PanelCard>
-
-      <PanelCard
-        title-key="calibration.list.summary.wizard"
-        :truth="currentWizardStep === null ? 'notWired' : 'actual'"
-      >
-        <p v-if="currentWizardStep !== null" class="calibration-summary__metric mono">
-          {{ t('calibration.list.summary.wizardStep', { step: currentWizardStep }) }}
-        </p>
-        <p v-else class="aux-text">{{ t('common.notWired') }}</p>
-        <p v-if="state.wizardState" class="aux-text">
-          {{ t('calibration.list.summary.gatesPassed', {
-            passed: state.wizardState.steps.filter((gate) => gate.status === 'passed').length,
-            total: state.wizardState.steps.length
-          }) }}
-        </p>
-        <el-button size="small" plain @click="openWizard">{{ t('calibration.list.summary.openWizard') }}</el-button>
-      </PanelCard>
-
-      <PanelCard
-        title-key="calibration.list.summary.uploads"
-        :truth="measurement && (measurement.baseline_upload_id || measurement.applied_upload_id) ? 'actual' : 'notWired'"
-      >
-        <dl v-if="measurement" class="calibration-summary__uploads">
-          <div class="calibration-summary__upload">
-            <dt>{{ t('calibration.list.summary.baseline') }}</dt>
-            <dd class="mono">{{ shortId(measurement.baseline_sha256) }}</dd>
-          </div>
-          <div class="calibration-summary__upload">
-            <dt>{{ t('calibration.list.summary.applied') }}</dt>
-            <dd class="mono">{{ shortId(measurement.applied_sha256) }}</dd>
-          </div>
-        </dl>
-        <p v-else class="aux-text">{{ t('common.notWired') }}</p>
-      </PanelCard>
-    </div>
-
-    <section class="calibration-table-card">
-      <header class="calibration-table-card__head">
-        <h2 class="calibration-table-card__title">{{ t('calibration.list.title') }}</h2>
-        <span class="calibration-table-card__engine">
-          <span>{{ t('calibration.list.engine') }}</span>
-          <span class="mono">{{ engineText ?? t('calibration.list.engineUnknown') }}</span>
-          <TruthTag :kind="engineTruth" />
-        </span>
-      </header>
-
-      <div v-if="phase === 'loading' && jobs === null" class="calibration-table-card__loading" aria-busy="true">
-        <el-skeleton :rows="4" animated />
+    <nav class="k-steps" role="list">
+      <div v-for="item in steps" :key="item.id" class="k-step" :class="item.state" role="listitem">
+        <div class="n">{{ item.n }}</div>
+        <div class="t">{{ item.title }}</div>
       </div>
+    </nav>
 
-      <div v-else-if="list.length === 0" class="calibration-empty">
-        <p class="calibration-empty__title">
-          {{ unavailable ? t('calibration.list.emptyUnavailableTitle') : t('calibration.list.emptyTitle') }}
-        </p>
-        <p class="aux-text">
-          {{ unavailable ? unavailableReasonText : t('calibration.list.emptyDesc') }}
-        </p>
-        <el-button type="primary" plain :disabled="unavailable" @click="openWizard">
-          {{ t('calibration.list.newWizard') }}
-        </el-button>
+    <!-- 第 1 步 -->
+    <section v-if="step === 1" class="k-card">
+      <h3>{{ t('calibV2.s1.title') }}</h3>
+      <p class="k-small k-dim">{{ t('calibV2.s1.hint') }}</p>
+      <div class="k-row chips">
+        <span class="k-chip on">{{ t('calibV2.kindFull') }}</span>
+        <span class="k-chip off" :title="t('calibV2.retestWhy')">{{ t('calibV2.kindRetest') }}</span>
+        <span class="k-chip off" :title="t('calibV2.emperorWhy')">{{ t('calibV2.kindEmperor') }}</span>
       </div>
+      <label class="field">
+        <span>{{ t('calibV2.label') }}</span>
+        <input v-model="label" type="text" :placeholder="t('calibV2.labelPlaceholder')" maxlength="60" />
+      </label>
+      <p class="k-small k-dim">{{ t('calibV2.s1.targetNote') }}</p>
+      <div class="k-row actions">
+        <span class="k-spacer" />
+        <button class="k-btn primary" type="button" @click="next">{{ t('calibV2.next') }}</button>
+      </div>
+    </section>
 
-      <template v-else>
-        <div class="calibration-table-wrap">
-          <table class="calibration-table">
-            <caption class="sr-only">{{ t('calibration.list.title') }}</caption>
-            <thead>
-              <tr>
-                <th scope="col">{{ t('calibration.list.table.id') }}</th>
-                <th scope="col">{{ t('calibration.list.table.kind') }}</th>
-                <th scope="col">{{ t('calibration.list.table.status') }}</th>
-                <th scope="col">{{ t('calibration.list.table.verdict') }}</th>
-                <th scope="col">{{ t('calibration.list.table.created') }}</th>
-                <th scope="col">{{ t('calibration.list.table.duration') }}</th>
-                <th scope="col">{{ t('calibration.list.table.actions') }}</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="job in list" :key="job.id">
-                <td>
-                  <button type="button" class="calibration-table__id mono" @click="openJob(job)">
-                    {{ shortId(job.id) }}
-                  </button>
-                  <TruthTag
-                    :kind="truthForJob(job)"
-                    :reason="engineText === null ? t('calibrationEdit.list.engineUnknownReason') : null"
-                  />
-                </td>
-                <td class="mono">{{ job.kind }}</td>
-                <td>
-                  <span class="calibration-status" :class="'calibration-status--' + statusTone(job.status)">
-                    <span class="calibration-status__dot" aria-hidden="true" />
-                    {{ statusLabel(job.status) }}
-                  </span>
-                </td>
-                <td><VerdictBadge :verdict="job.verdict" :engine="state.jobs?.engine ?? null" :truth="engineTruth" /></td>
-                <td class="mono">{{ timeText(job.created_at) }}</td>
-                <td class="mono">{{ durationText(job) }}</td>
-                <td class="calibration-table__actions">
-                  <el-button size="small" plain @click="openJob(job)">{{ t('calibration.list.action.detail') }}</el-button>
-                  <el-button
-                    v-if="isJobActive(job.status)"
-                    size="small"
-                    plain
-                    type="warning"
-                    :loading="cancelling === job.id"
-                    @click="onCancel(job)"
-                  >
-                    {{ t('calibration.list.action.cancel') }}
-                  </el-button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+    <!-- 第 2 步 -->
+    <section v-else-if="step === 2" class="k-card">
+      <h3>{{ t('calibV2.s2.title') }}</h3>
+      <p class="k-small k-dim">{{ t('calibV2.s2.hint') }}</p>
+      <div class="facts">
+        <div>
+          <div class="t">{{ t('calibV2.s2.muteNow') }}</div>
+          <div class="v">{{ muted === null ? t('calibV2.unreported') : muted ? t('calibV2.muted') : t('calibV2.notMuted') }}</div>
         </div>
+        <div>
+          <div class="t">{{ t('calibV2.s2.after') }}</div>
+          <div class="v">{{ t('calibV2.s2.restore') }}</div>
+        </div>
+        <div>
+          <div class="t">{{ t('calibV2.s2.jobs') }}</div>
+          <div class="v">{{ jobCount }}</div>
+        </div>
+      </div>
+      <label class="check">
+        <input v-model="audible" type="checkbox" />
+        <span>{{ t('calibV2.s2.confirm') }}</span>
+      </label>
+      <p v-if="activeJob !== null" class="k-small warn">{{ t('calibV2.s2.busy', { id: activeJob.id }) }}</p>
+      <div class="k-row actions">
+        <button class="k-btn ghost" type="button" @click="go(1)">{{ t('calibV2.back') }}</button>
+        <span class="k-spacer" />
+        <button class="k-btn primary" type="button" :disabled="!audible" @click="next">{{ t('calibV2.next') }}</button>
+      </div>
+    </section>
 
-        <footer class="calibration-pager">
-          <span class="aux-text">
-            {{ t('calibration.list.pageInfo', { page, pages: pageCount, total }) }}
-          </span>
-          <div class="calibration-pager__actions">
-            <el-button size="small" plain :disabled="!hasPrev" @click="goPage(offset - JOBS_PAGE_SIZE)">
-              {{ t('calibration.list.pager.prev') }}
-            </el-button>
-            <el-button size="small" plain :disabled="!hasNext" @click="goPage(offset + JOBS_PAGE_SIZE)">
-              {{ t('calibration.list.pager.next') }}
-            </el-button>
+    <!-- 第 3 步 -->
+    <section v-else-if="step === 3" class="k-card">
+      <h3>{{ t('calibV2.s3.title') }}</h3>
+      <p class="k-small k-dim">{{ t('calibV2.s3.hint') }}</p>
+      <div class="facts">
+        <div>
+          <div class="t">{{ t('calibV2.s3.stages') }}</div>
+          <div class="k-row chips tight">
+            <span v-for="name in stepNames()" :key="name" class="k-chip">{{ t('calibration.step.jobNames.' + name) }}</span>
           </div>
-        </footer>
+        </div>
+        <div>
+          <div class="t">{{ t('calibV2.s3.estimate') }}</div>
+          <div class="v">{{ t('calibV2.unreported') }}</div>
+        </div>
+      </div>
+      <div class="k-row inputs">
+        <label class="field">
+          <span>{{ t('calibV2.s3.channels') }}</span>
+          <input v-model="channelsText" type="text" inputmode="numeric" placeholder="0,1,2" />
+        </label>
+        <label class="field">
+          <span>{{ t('calibV2.s3.level') }}</span>
+          <input v-model="levelText" type="number" min="-60" max="-1" step="1" :placeholder="t('calibV2.s3.levelAuto')" />
+        </label>
+      </div>
+      <div class="k-row actions">
+        <button class="k-btn ghost" type="button" @click="go(2)">{{ t('calibV2.back') }}</button>
+        <span class="k-spacer" />
+        <button class="k-btn primary" type="button" :disabled="starting" @click="start">
+          {{ starting ? t('calibV2.starting') : t('calibV2.s3.start') }}
+        </button>
+      </div>
+    </section>
+
+    <!-- 第 4 步 -->
+    <section v-else-if="step === 4" class="k-card">
+      <div class="k-between">
+        <h3>{{ t('calibV2.s4.title') }}</h3>
+        <span class="k-small k-dim">{{ job?.status ?? latest?.status ?? t('calibV2.unknown') }}</span>
+      </div>
+      <p class="k-small k-dim">{{ t('calibV2.s4.hint') }}</p>
+
+      <p v-if="job === null" class="k-small k-dim">{{ latest === null ? t('calibV2.s4.noJob') : t('calibV2.s4.loadingDetail', { id: latest.id }) }}</p>
+      <template v-else>
+        <JobTimeline :steps="job.steps" :truth="engineTruth ?? 'unreported'" />
+        <p class="k-small k-dim">{{ t('calibV2.s4.singlePoint') }}</p>
+        <div class="k-row actions">
+          <button class="k-btn danger" type="button" :disabled="!running" @click="cancel">{{ t('calibV2.cancel') }}</button>
+          <span class="k-spacer" />
+          <button class="k-btn primary" type="button" :disabled="running" @click="go(5)">{{ t('calibV2.s4.toResult') }}</button>
+        </div>
       </template>
+    </section>
+
+    <!-- 第 5 步 -->
+    <section v-else class="k-card">
+      <div class="k-between">
+        <h3>{{ t('calibV2.s5.title') }}</h3>
+        <span class="k-small k-dim">{{ t('calibV2.s5.hint') }}</span>
+      </div>
+      <p v-if="job === null" class="k-small k-dim">{{ t('calibV2.s4.noJob') }}</p>
+      <template v-else>
+        <div class="facts">
+          <div v-for="field in summaryFields" :key="field.key">
+            <div class="t">{{ t(field.key) }}</div>
+            <div class="v k-mono">{{ field.value }}</div>
+          </div>
+        </div>
+        <JobResultPanel :job="job" :show-design="true" />
+        <ApplyPanel :job="job" :before-plan="null" />
+        <div class="k-row actions">
+          <button class="k-btn ghost" type="button" @click="restart">{{ t('calibV2.s5.restart') }}</button>
+        </div>
+      </template>
+    </section>
+
+    <section class="k-card history">
+      <details>
+        <summary>{{ t('calibV2.history', { count: jobCount }) }}</summary>
+        <p v-if="list.length === 0" class="k-small k-dim">{{ t('calibV2.historyEmpty') }}</p>
+        <table v-else class="k-table">
+          <thead>
+            <tr>
+              <th>{{ t('calibV2.colId') }}</th>
+              <th>{{ t('calibV2.jobKind') }}</th>
+              <th>{{ t('calibV2.colStatus') }}</th>
+              <th>{{ t('calibV2.colCreated') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="entry in list" :key="entry.id" class="rowlink" @click="openJob(entry.id)">
+              <td class="k-mono">{{ shortenId(entry.id) }}</td>
+              <td>{{ entry.kind }}</td>
+              <td>{{ entry.status }}</td>
+              <td class="k-mono">{{ entry.created_at === null ? t('calibV2.unknown') : entry.created_at.replace('T', ' ').slice(5, 16) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </details>
     </section>
   </div>
 </template>
 
 <style scoped>
-.calibration-page {
-  display: flex;
-  flex-direction: column;
-  gap: var(--khaen-space-4);
-  min-width: 0;
-}
-
-.calibration-summary {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--khaen-space-4);
-}
-
-.calibration-summary__row {
-  display: flex;
-  align-items: center;
-  gap: var(--khaen-space-2);
-  flex-wrap: wrap;
-}
-
-.calibration-summary__id {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--khaen-accent);
-  cursor: pointer;
-  font-size: var(--khaen-font-body);
-  min-height: 32px;
-}
-
-.calibration-summary__metric {
-  font-size: 22px;
-  font-weight: 600;
-}
-
-.calibration-summary__uploads {
-  display: flex;
-  flex-direction: column;
-  gap: var(--khaen-space-1);
-  margin: 0;
-}
-
-.calibration-summary__upload {
-  display: flex;
-  justify-content: space-between;
-  gap: var(--khaen-space-2);
-  font-size: var(--khaen-font-aux);
-  border-bottom: 1px dashed var(--khaen-border);
-  padding-bottom: 2px;
-}
-
-.calibration-summary__upload dt {
-  color: var(--khaen-text-secondary);
-}
-
-.calibration-summary__upload dd {
-  margin: 0;
-}
-
-.calibration-table-card {
-  display: flex;
-  flex-direction: column;
-  gap: var(--khaen-space-3);
-  padding: var(--khaen-space-4);
+.calib-v2 { display: flex; flex-direction: column; gap: 14px; }
+.k-steps { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+.k-step {
   border: 1px solid var(--khaen-border);
-  border-radius: var(--khaen-radius-panel);
-  background: var(--khaen-panel);
-  box-shadow: var(--khaen-shadow-card);
-  min-width: 0;
+  border-radius: 12px;
+  background: var(--khaen-card);
+  padding: 10px 12px;
 }
-
-.calibration-table-card__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--khaen-space-3);
-  flex-wrap: wrap;
+.k-step .n { font-size: 10px; letter-spacing: .08em; color: var(--khaen-text-muted); }
+.k-step .t { font-size: 13px; color: var(--khaen-text); margin-top: 2px; }
+.k-step.now { border-color: var(--khaen-ok-line); box-shadow: inset 0 0 0 1px var(--khaen-ok-line); }
+.k-step.done .n { color: var(--khaen-success); }
+.k-step.now .t { color: var(--khaen-ok-text); }
+h3 { margin: 0 0 4px; font-size: 15px; }
+.chips { gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.chips.tight { margin-top: 6px; }
+.k-chip { border: 1px solid var(--khaen-border); border-radius: 999px; padding: 4px 10px; font-size: 12px; color: var(--khaen-text-secondary); }
+.k-chip.on { border-color: var(--khaen-ok-line); background: var(--khaen-ok-bg); color: var(--khaen-ok-text); }
+.k-chip.off { opacity: .45; cursor: not-allowed; }
+.field { display: flex; flex-direction: column; gap: 6px; margin-top: 14px; font-size: 12px; color: var(--khaen-text-secondary); }
+.field input {
+  width: 260px; padding: 9px 12px; border-radius: 9px;
+  border: 1px solid var(--khaen-border); background: var(--khaen-bg); color: var(--khaen-text);
+  font-family: var(--khaen-font-mono);
 }
-
-.calibration-table-card__title {
-  font-size: var(--khaen-font-card-title);
-  font-weight: 600;
-}
-
-.calibration-table-card__engine {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--khaen-space-2);
-  color: var(--khaen-text-secondary);
-  font-size: var(--khaen-font-aux);
-  flex-wrap: wrap;
-}
-
-.calibration-table-card__loading {
-  padding: var(--khaen-space-3);
-}
-
-.calibration-table-wrap {
-  overflow-x: auto;
-  border: 1px solid var(--khaen-border);
-  border-radius: var(--khaen-radius-button);
-}
-
-.calibration-table {
-  width: 100%;
-  min-width: 720px;
-  border-collapse: collapse;
-  font-size: var(--khaen-font-aux);
-}
-
-.calibration-table th,
-.calibration-table td {
-  padding: 8px 10px;
-  text-align: left;
-  border-bottom: 1px solid var(--khaen-border);
-  white-space: nowrap;
-}
-
-.calibration-table th {
-  position: sticky;
-  top: 0;
-  background: var(--khaen-panel-hover);
-  color: var(--khaen-text-secondary);
-  font-weight: 500;
-}
-
-.calibration-table tbody tr:last-child td {
-  border-bottom: 0;
-}
-
-.calibration-table__id {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--khaen-accent);
-  cursor: pointer;
-  font-size: var(--khaen-font-aux);
-  min-height: 32px;
-}
-
-.calibration-table__actions {
-  display: flex;
-  gap: var(--khaen-space-1);
-}
-
-.calibration-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.calibration-status__dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--khaen-muted);
-}
-
-.calibration-status--ok .calibration-status__dot {
-  background: var(--khaen-success);
-}
-
-.calibration-status--bad .calibration-status__dot {
-  background: var(--khaen-danger);
-}
-
-.calibration-status--warn .calibration-status__dot {
-  background: var(--khaen-warning);
-}
-
-.calibration-status--accent .calibration-status__dot {
-  background: var(--khaen-accent);
-}
-
-.calibration-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: var(--khaen-space-2);
-  padding: var(--khaen-space-6) var(--khaen-space-3);
-}
-
-.calibration-empty__title {
-  font-weight: 600;
-}
-
-.calibration-pager {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--khaen-space-3);
-  flex-wrap: wrap;
-}
-
-.calibration-pager__actions {
-  display: flex;
-  gap: var(--khaen-space-1);
-}
-
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
-}
-
-@media (max-width: 1279px) {
-  .calibration-summary {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
+.inputs { gap: 16px; flex-wrap: wrap; }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 14px 0; }
+.facts .t { font-size: 11px; color: var(--khaen-text-muted); }
+.facts .v { font-size: 13px; color: var(--khaen-text); margin-top: 2px; word-break: break-all; }
+.check { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--khaen-text-secondary); }
+.actions { margin-top: 18px; }
+.warn { color: var(--khaen-warning); }
+.history summary { cursor: pointer; font-size: 13px; color: var(--khaen-text-secondary); }
+.history table { margin-top: 10px; }
+.rowlink { cursor: pointer; }
 @media (max-width: 767px) {
-  .calibration-table-card {
-    padding: var(--khaen-space-3);
-  }
+  .k-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .field input { width: 100%; }
 }
 </style>
