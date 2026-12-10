@@ -264,7 +264,7 @@ onMounted(load)
       </div>
     </div>
 
-    <SpeakerTestCard :rows="visibleRows" />
+    <SpeakerTestCard :rows="rows" :single-ms="1500" :sweep-ms="1200" />
 
     <p class="k-small k-dim foot">{{ t('attrsPanel.footDelay') }}</p>
     <p class="k-small k-dim foot">{{ t('attrsPanel.footFilters') }}</p>

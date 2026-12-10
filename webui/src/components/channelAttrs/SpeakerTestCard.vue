@@ -14,9 +14,16 @@ import { useI18n } from 'vue-i18n'
 import { audioProfileState, startSpeakerTest, stopSpeakerTest } from '@/stores/audioProfile'
 import type { ChannelAttrRow } from '@/api/channelAttrs'
 
-const props = defineProps<{
-  rows: ChannelAttrRow[]
-}>()
+const props = withDefaults(
+  defineProps<{
+    rows: ChannelAttrRow[]
+    /** 单次播放时长（ms）：默认 1500（lead 裁决）。 */
+    singleMs?: number
+    /** 「全部依次测」每只时长（ms）：默认 1200。 */
+    sweepMs?: number
+  }>(),
+  { singleMs: 1500, sweepMs: 1200 }
+)
 
 const { t } = useI18n({ useScope: 'global' })
 
@@ -63,7 +70,7 @@ async function play(dac: number): Promise<boolean> {
     await stopSpeakerTest()
     activeDac.value = null
   }
-  const ack = await startSpeakerTest({ dac, ms: 2000, kind: 'noise', db: -30, audible: true, confirm: true })
+  const ack = await startSpeakerTest({ dac, ms: props.singleMs, kind: 'noise', db: -30, audible: true, confirm: true })
   if (ack === null) {
     inline.value = errorText()
     return false
@@ -91,14 +98,14 @@ async function onRow(dac: number): Promise<void> {
       timer = window.setTimeout(() => {
         activeDac.value = null
         timer = null
-      }, 2000)
+      }, props.singleMs)
     }
   } finally {
     busy.value = false
   }
 }
 
-/** 全部依次测：用户点击才开始；每只 2 s、间隔 0.3 s；随时可停。 */
+/** 全部依次测：用户点击才开始；每只 1.2 s、间隔 0.4 s；随时可停。 */
 async function runAll(): Promise<void> {
   if (runningAll.value) {
     cancelled = true
@@ -116,10 +123,10 @@ async function runAll(): Promise<void> {
       timer = window.setTimeout(() => {
         timer = null
         resolve()
-      }, 2300)
+      }, props.sweepMs + 100)
     })
     activeDac.value = null
-    await new Promise<void>((resolve) => window.setTimeout(resolve, 300))
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 400))
   }
   activeDac.value = null
   runningAll.value = false
