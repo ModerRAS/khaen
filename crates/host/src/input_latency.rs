@@ -14,18 +14,28 @@ use khaen_aoip_aes67::latency::{Adjustment, Controller, ControllerConfig};
 /// 生产链的自适应延迟（默认就是 disabled，即「固定 4 ms、每路自锚」不变）。
 pub struct AdaptiveLatency {
     controller: Option<Controller>,
+    /// 两次决策之间允许的最小间隔（ns）。默认 1 s。
+    min_interval_ns: u64,
+    /// 下一次允许决策的时刻（ns；0 = 从未决策过）。
+    next_allowed_ns: u64,
 }
 
 impl AdaptiveLatency {
     /// 默认状态：关闭。不分配、不决策、不改变任何行为。
     pub fn disabled() -> Self {
-        Self { controller: None }
+        Self {
+            controller: None,
+            min_interval_ns: 1_000_000_000,
+            next_allowed_ns: 0,
+        }
     }
 
     /// 显式开启（只有配置说了才走这里）。
     pub fn enabled(config: ControllerConfig, target_frames: u64) -> Self {
         Self {
             controller: Some(Controller::new(config, target_frames)),
+            min_interval_ns: 1_000_000_000,
+            next_allowed_ns: 0,
         }
     }
 
@@ -46,7 +56,31 @@ impl AdaptiveLatency {
             .is_some_and(Controller::is_starting)
     }
 
-    /// 吃一个窗口，必要时产出一条决策。**不应用**——应用由调用方在块边界做。
+    /// 设置两次决策之间的最小间隔（ns）。生产上建议 1 s：setpoint 换了要让 PI 环先收敛，
+    /// 不允许两次调整叠在一起（叠加会让环一直追一个移动的目标）。
+    pub fn set_min_interval_ns(&mut self, min_interval_ns: u64) {
+        self.min_interval_ns = min_interval_ns.max(1);
+    }
+
+    /// 带限速的 poll：距上次决策不足 `min_interval_ns` 时直接返回 None。
+    ///
+    /// 这是调用方唯一需要的入口——限速逻辑放在这里，而不是让每个调用方各写一遍。
+    pub fn poll_limited(
+        &mut self,
+        window: Option<crate::input_probe::ProbeWindow>,
+        now_ns: u64,
+        block_frames: u64,
+        block_ns: u64,
+    ) -> Option<Adjustment> {
+        if self.next_allowed_ns != 0 && now_ns < self.next_allowed_ns {
+            return None;
+        }
+        let decision = self.poll(window, now_ns, block_frames, block_ns)?;
+        self.next_allowed_ns = now_ns.saturating_add(self.min_interval_ns);
+        Some(decision)
+    }
+
+    /// 吃一个窗口，实必要时产出一条决策。**不应用**——应用由调用方在块边界做。
     pub fn poll(
         &mut self,
         window: Option<crate::input_probe::ProbeWindow>,
