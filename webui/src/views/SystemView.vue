@@ -17,6 +17,8 @@ import { systemInfoState, refreshSystemInfo } from '@/stores/system'
 import { statusState, refreshStatus } from '@/stores/status'
 import { ApiClient, ApiError } from '@/api/client'
 import { createSystemApi, fetchCoeffJson, formatVersionLabel, versionConsistency } from '@/api/system'
+import { abortControlDraft, commitControlDraft, controlState, prepareMode } from '@/stores/control'
+import type { RunMode } from '@/api/control'
 
 const { t } = useI18n({ useScope: 'global' })
 const client = new ApiClient()
@@ -32,6 +34,10 @@ const errorText = computed<string | null>(() => {
 
 /** 引擎当前是不是在跑（off = 不播放，fail-closed）。 */
 const engineOff = computed(() => status.value?.state?.value === 'off')
+const engineState = computed(() => status.value?.state?.value ?? null)
+
+const modeTarget = ref<RunMode | null>(null)
+const switching = ref(false)
 
 const versionText = computed(() => {
   const value = info.value?.release_version ?? info.value?.crate_version ?? null
@@ -72,6 +78,34 @@ function deviceChannels(device: { channels: number | null; rates: number[] | nul
 
 async function reload(): Promise<void> {
   await Promise.all([refreshSystemInfo(), refreshStatus()])
+}
+
+/** 切模式：prepare 签草稿 → commit 生效 → 回读 status/info（界面必须能看见变化）。 */
+async function switchMode(target: RunMode): Promise<void> {
+  if (switching.value || target === engineState.value) return
+  switching.value = true
+  modeTarget.value = target
+  try {
+    const draft = await prepareMode(target)
+    if (draft === null) {
+      ElMessage.error(t('sysV2.modeFailed', { reason: controlState.error?.detail ?? controlState.error?.code ?? 'prepare' }))
+      return
+    }
+    const ack = await commitControlDraft()
+    if (ack === null) {
+      await abortControlDraft()
+      ElMessage.error(t('sysV2.modeFailed', { reason: controlState.error?.detail ?? controlState.error?.code ?? 'commit' }))
+      return
+    }
+    await reload()
+    const now = engineState.value ?? t('sysV2.unknown')
+    ElMessage.success(t('sysV2.modeDone', { mode: target, state: now }))
+  } catch (cause) {
+    ElMessage.error(t('sysV2.modeFailed', { reason: cause instanceof ApiError ? cause.message : String(cause) }))
+  } finally {
+    switching.value = false
+    modeTarget.value = null
+  }
 }
 
 const coeffBusy = ref(false)
@@ -207,6 +241,49 @@ onMounted(() => {
       </table>
     </section>
 
+    <section class="k-card mode">
+      <div class="k-between">
+        <h3>{{ t('sysV2.modeTitle') }}</h3>
+        <span class="k-small k-dim">{{ t('sysV2.modeWritable') }}</span>
+      </div>
+      <p class="k-small k-dim">{{ t('sysV2.modeHint') }}</p>
+      <div class="k-row chips">
+        <button
+          class="k-chip"
+          :class="{ on: engineState === 'aes67' }"
+          type="button"
+          :disabled="switching"
+          @click="switchMode('aes67')"
+        >
+          {{ t('sysV2.modeAes67') }}
+        </button>
+        <button
+          class="k-chip"
+          :class="{ on: engineState === 'off' }"
+          type="button"
+          :disabled="switching"
+          @click="switchMode('off')"
+        >
+          {{ t('sysV2.modeOff') }}
+        </button>
+      </div>
+      <div class="facts">
+        <div>
+          <div class="t">{{ t('sysV2.engineState') }}</div>
+          <div class="v">{{ engineState ?? t('sysV2.unknown') }}</div>
+        </div>
+        <div>
+          <div class="t">{{ t('sysV2.planRate') }}</div>
+          <div class="v">{{ status?.format?.plan_rate ?? t('sysV2.unknown') }}</div>
+        </div>
+        <div>
+          <div class="t">{{ t('sysV2.channels') }}</div>
+          <div class="v">{{ status?.format?.channels ?? t('sysV2.unknown') }}</div>
+        </div>
+      </div>
+      <p class="k-small k-dim">{{ t('sysV2.modeOffNote') }}</p>
+    </section>
+
     <section class="k-card">
       <div class="k-between">
         <h3>{{ t('sysV2.diagTitle') }}</h3>
@@ -234,7 +311,7 @@ h3 { margin: 0 0 8px; font-size: 15px; }
 .k-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 .k-tile {
   border: 1px solid var(--khaen-border); border-radius: 12px;
-  background: var(--khaen-panel); padding: 12px 14px;
+  background: var(--khaen-card); padding: 12px 14px;
 }
 .k-tile .t { font-size: 11px; color: var(--khaen-text-muted); }
 .k-tile .v { font-size: 20px; color: var(--khaen-text); margin-top: 4px; word-break: break-all; }
