@@ -234,9 +234,28 @@ async function applyEdits(): Promise<boolean> {
   }
   progress.value = null
   applying.value = false
+  await load()
+  // 回读为准：daemon 接受了不等于生效，逐项比对；不一致就明说，不当成功。
+  const after = new Map(rows.value.map((row) => [row.id, row]))
+  const mismatched: string[] = []
+  for (const step of applied) {
+    const row = after.get(step.id)
+    for (const field of Object.keys(step.patch) as (keyof ChannelAttrPatch)[]) {
+      const expected = step.patch[field]
+      const got = ((row?.attr as Record<string, number | null> | null | undefined)?.[field] ?? null) as number | null
+      if (expected !== undefined && got !== expected) {
+        mismatched.push(step.label)
+        break
+      }
+    }
+  }
+  if (mismatched.length > 0) {
+    applyError.value = t('attrsPanel.attrsReadbackMismatch', { dirty: mismatched.join(', ') })
+    persistDraft()
+    return false
+  }
   edits.value = {}
   persistDraft()
-  await load()
   return true
 }
 
