@@ -116,7 +116,7 @@ onMounted(load)
 
 <template>
   <div class="page">
-    <PageHeader title-key="nav.attrs" subtitle-key="attrsPage.subtitle">
+    <PageHeader title-key="nav.attrs" subtitle-key="attrsPage.subtitle" hint-key="attrsPage.subtitleHint">
       <template #actions>
         <span v-if="snapshot && snapshot.configVersion !== null" class="meta">
           {{ t('attrsPage.version', { version: snapshot.configVersion }) }}

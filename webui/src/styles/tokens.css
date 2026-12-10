@@ -144,13 +144,14 @@ html[data-theme='light'] {
  * -------------------------------------------------------------------------- */
 
 html[data-theme='dark'] {
-  --el-color-primary: var(--khaen-accent);
-  --el-color-primary-light-3: #4a8be0;
-  --el-color-primary-light-5: #3d74bd;
-  --el-color-primary-light-7: #2f5a94;
-  --el-color-primary-light-8: #284a78;
-  --el-color-primary-light-9: #21395c;
-  --el-color-primary-dark-2: #8fc0ff;
+  /* v2 没有蓝色主按钮：EP 主色阶直接取绿色系，禁用的主按钮才不会漏出蓝色 */
+  --el-color-primary: #4ade80;
+  --el-color-primary-light-3: #3aa864;
+  --el-color-primary-light-5: #2c7d4c;
+  --el-color-primary-light-7: #1f5735;
+  --el-color-primary-light-8: #17422a;
+  --el-color-primary-light-9: #123020;
+  --el-color-primary-dark-2: #86e8a8;
 
   --el-bg-color: var(--khaen-panel);
   --el-bg-color-page: var(--khaen-bg);
@@ -173,13 +174,13 @@ html[data-theme='dark'] {
 }
 
 html[data-theme='light'] {
-  --el-color-primary: var(--khaen-accent);
-  --el-color-primary-light-3: #6f97f1;
-  --el-color-primary-light-5: #9db8f5;
-  --el-color-primary-light-7: #c8d8fa;
-  --el-color-primary-light-8: #dde6fc;
-  --el-color-primary-light-9: #eef3fe;
-  --el-color-primary-dark-2: #2659bc;
+  --el-color-primary: #15803d;
+  --el-color-primary-light-3: #4a9e6b;
+  --el-color-primary-light-5: #84bd9c;
+  --el-color-primary-light-7: #bcdcc8;
+  --el-color-primary-light-8: #d6ebde;
+  --el-color-primary-light-9: #edf6f0;
+  --el-color-primary-dark-2: #0f5f2d;
 
   --el-bg-color: var(--khaen-panel);
   --el-bg-color-page: var(--khaen-bg);

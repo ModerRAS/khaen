@@ -2,8 +2,9 @@
 
 const messages = {
   attrsPage: {
-    subtitle:
-      '回显 daemon 算出的通道属性，前端不推导、不补值。极性三列都显示：用户值、分频自动补偿、最终生效值——LR2 自动反相叠加手动反相时最终是同相，只显示结果会让人以为自己的反相没生效。',
+    subtitle: '只回答「每个通道被设成了什么」',
+    subtitleHint:
+      '回显 daemon 算出的通道属性，前端不推导、不补值。极性三列都显示：用户值、分频自动补偿、最终生效值——LR2 自动反相叠加手动反相时最终是同相。',
     source: '来源',
     version: '配置版本 {version}',
     calibratedAt: '校准时间 {time}',

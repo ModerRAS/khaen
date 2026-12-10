@@ -1238,8 +1238,9 @@ const messages: Messages = {
   },
   formatPage: {
     pageTitle: 'Audio format',
-    subtitle:
-      'Current actual format (/api/status) and two-phase format changes (prepare → commit). Format is an engine configuration: commit rebuilds the engine and drops the running graph; a real device must restart rt-host to reopen PCM before it runs at the new rate.',
+    subtitle: 'Answers only «are sample rate and block size right»',
+    subtitleHint:
+      'The current format comes from /api/status; changing it goes through prepare → commit. Commit rebuilds the engine and drops the running graph; a real device must restart rt-host to reopen PCM before it runs at the new rate.',
     actions: {
       refresh: 'Refresh'
     },

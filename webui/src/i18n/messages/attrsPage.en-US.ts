@@ -2,8 +2,9 @@
 
 const messages = {
   attrsPage: {
-    subtitle:
-      'Echoes the channel attributes computed by the daemon; the UI derives nothing and fills nothing. All three polarity columns are shown: user, crossover compensation and effective. When LR2 auto-inversion stacks with a manual inversion the result is in phase, and showing only the result would make users think their inversion did not apply.',
+    subtitle: 'Answers only «what each channel is set to»',
+    subtitleHint:
+      'Echoes the channel attributes computed by the daemon; nothing is derived or filled in. All three polarity columns are shown: user, crossover compensation and effective.',
     source: 'Source',
     version: 'config version {version}',
     calibratedAt: 'calibrated {time}',

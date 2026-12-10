@@ -580,3 +580,42 @@ html[data-theme='light'] .k-btn.primary { color: var(--khaen-ok-text); }
   color: var(--khaen-ok-text);
   font-size: var(--khaen-font-small);
 }
+
+/* ---------------------------------------------------------------- Element Plus 对齐
+ * v2 里没有蓝色主按钮：主色是绿，次按钮是中性描边，工具按钮是中性图标钮。
+ * 统一在这里覆盖，避免 12 页里各写各的。
+ */
+
+html[data-theme] .el-button--primary:not(.is-text):not(.is-link) {
+  --el-button-bg-color: var(--khaen-ok-bg);
+  --el-button-border-color: var(--khaen-ok-line);
+  --el-button-text-color: var(--khaen-ok-text);
+  --el-button-hover-bg-color: #17462a;
+  --el-button-hover-border-color: var(--khaen-ok-line);
+  --el-button-hover-text-color: var(--khaen-ok-text);
+  --el-button-active-bg-color: #12351f;
+  --el-button-active-border-color: var(--khaen-ok-line);
+  border-radius: var(--khaen-radius-control);
+}
+
+html[data-theme='light'] .el-button--primary:not(.is-text):not(.is-link) {
+  --el-button-hover-bg-color: #cdebd8;
+  --el-button-active-bg-color: #b9e2c8;
+}
+
+html[data-theme] .el-button:not(.el-button--primary):not(.is-text):not(.is-link) {
+  --el-button-bg-color: var(--khaen-chip);
+  --el-button-border-color: var(--khaen-border-strong);
+  --el-button-text-color: var(--khaen-text);
+  --el-button-hover-bg-color: var(--khaen-panel-hover);
+  --el-button-hover-border-color: var(--khaen-border-strong);
+  --el-button-hover-text-color: var(--khaen-text);
+  border-radius: var(--khaen-radius-control);
+}
+
+/* 工具按钮：统一成中性图标钮（刷新/主题/用户等） */
+html[data-theme] .el-button.is-text {
+  --el-button-text-color: var(--khaen-text-secondary);
+  --el-button-hover-text-color: var(--khaen-text);
+  border-radius: var(--khaen-radius-nav);
+}

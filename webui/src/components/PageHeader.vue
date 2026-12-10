@@ -9,19 +9,22 @@ import { useI18n } from 'vue-i18n'
 const props = defineProps<{
   /** 标题 i18n 键。 */
   titleKey: string
-  /** 说明 i18n 键（可选）。 */
+  /** 说明 i18n 键（可选）：**一句话**，不要在页头写长解释。 */
   subtitleKey?: string
+  /** 详细说明 i18n 键（可选）：作为标题 tooltip，长句放这里而不是副标题。 */
+  hintKey?: string
 }>()
 
 const { t } = useI18n({ useScope: 'global' })
 
 const title = computed(() => t(props.titleKey))
 const subtitle = computed(() => (props.subtitleKey ? t(props.subtitleKey) : ''))
+const hint = computed(() => (props.hintKey ? t(props.hintKey) : ''))
 </script>
 
 <template>
   <header class="k-pagehead">
-    <h1>{{ title }}</h1>
+    <h1 :title="hint">{{ title }}</h1>
     <div v-if="subtitle" class="sub">{{ subtitle }}</div>
     <span class="k-spacer" />
     <div class="k-pagehead__actions">

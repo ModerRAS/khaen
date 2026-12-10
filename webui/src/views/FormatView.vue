@@ -492,7 +492,7 @@ function onRefresh(): void {
 
 <template>
   <div class="format-page">
-    <PageHeader title-key="formatPage.pageTitle" subtitle-key="formatPage.subtitle">
+    <PageHeader title-key="formatPage.pageTitle" subtitle-key="formatPage.subtitle" hint-key="formatPage.subtitleHint">
       <template #actions>
         <span class="format-page__updated">{{ lastUpdateText }}</span>
         <el-button

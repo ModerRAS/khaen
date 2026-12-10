@@ -1234,8 +1234,9 @@ const messages = {
   },
   formatPage: {
     pageTitle: '音频格式',
-    subtitle:
-      '当前实际格式（/api/status）与两阶段格式变更（prepare → commit）。格式属于控制面引擎配置：commit 会重建引擎并丢弃正在跑的图，真实设备需重启 rt-host 重开 PCM 后才按新速率运行。',
+    subtitle: '只回答「采样率和块长对吗」',
+    subtitleHint:
+      '当前实际格式来自 /api/status；改格式走 prepare → commit 两阶段。commit 会重建引擎并丢弃正在运行的图，真实设备需重启 rt-host 重开 PCM 后才按新速率运行。',
     actions: {
       refresh: '刷新'
     },
