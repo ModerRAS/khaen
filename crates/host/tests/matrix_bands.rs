@@ -178,3 +178,28 @@ fn band_rate_must_divide_the_block_size() {
         "块长不能被速率整除必须在编译期拒绝"
     );
 }
+/// 高频内容**不受**低频带影响：10 kHz 正弦上，单位低频带（F=16，通带约 1.35 kHz）的贡献应可忽略。
+#[test]
+fn high_frequency_content_is_unaffected_by_low_band() {
+    let frames = 4096;
+    let mut input = vec![0.0f32; frames * CHANNELS];
+    for frame in 0..frames {
+        let value = (2.0 * std::f64::consts::PI * 10_000.0 * frame as f64 / SAMPLE_RATE as f64)
+            .sin() as f32
+            * 0.5;
+        for channel in 0..CHANNELS {
+            input[frame * CHANNELS + channel] = value;
+        }
+    }
+    let mut plain = compile(&plan_with(identity_matrix()));
+    let mut matrix = identity_matrix();
+    matrix.bands.push(band(16, 2, 1.0));
+    let mut with_band = compile(&plan_with(matrix));
+    let baseline = run(&mut plain, &input);
+    let with = run(&mut with_band, &input);
+    let mut worst = 0.0f32;
+    for index in baseline.len() / 2..baseline.len() {
+        worst = worst.max((with[index] - baseline[index]).abs());
+    }
+    assert!(worst < 0.02, "低频带不应改动 10 kHz 内容，最大偏差 {worst}");
+}

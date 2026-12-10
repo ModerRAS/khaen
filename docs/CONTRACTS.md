@@ -21,9 +21,19 @@
 | --- | --- | --- |
 | 1 | content | 内容布局映射：输入通道数、输出 lane 数、折叠增益表 |
 | 2 | crossover | 每 lane 的滤波器组（类型、taps、系数） |
-| 3 | matrix | 满矩阵：行列数、抽取/插值因子、系数（按行优先） |
+| 3 | matrix | 满矩阵：行列数、抽取/插值因子、系数（按行优先）；可选尾部追加低频带（见 A.2.1） |
 | 4 | protection | 每 lane：延迟（样本）、极性、增益、PEQ 段、保护滤波器 |
 | 5 | routing | lane → DAC 通道映射，空通道填静音 |
+
+### A.2.1 matrix 段载荷与低频带（bands）
+
+matrix 段载荷固定为 `rows u16 | cols u16 | decimation u8 | interpolation u8 | taps u32 | count u32 | count×f32`。
+`bands` 为空时**到此为止**，与引入低频带之前逐字节一致（旧 plan 不变）。
+
+`bands` 非空时，在系数之后追加：`band_count u16`，随后每个带一段
+`decimation u8 | interpolation u8 | taps u32 | rows×cols×taps × f32`。
+带没有自己的行列数，**沿用本段的 `rows`/`cols`**；带的结果在执行时**累加**到主轴输出（段内求和）。
+旧解码器读到系数就 `finish()`，多出的尾部字节返回 `BadPayload("trailing bytes")`，即「格式不认识」。
 
 区段在文件中按 kind 升序（1 content → 2 crossover → 3 matrix → 4 protection → 5 routing）排列，
 每个 kind 至多一次；这是规范形式，见 A.3。
