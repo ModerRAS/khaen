@@ -1,0 +1,52 @@
+/** i18n 分片：sysV2（zh-CN）—— 终版设计的「系统信息」页。 */
+
+const messages = {
+  sysV2: {
+    title: '系统信息',
+    sub: '模型里的「健康页」：只回答服务 / 设备 / 版本正常吗',
+    partialEditable: '部分可编辑',
+    unknown: '未知',
+    uptimeDays: '{days} d {hours} h',
+    uptimeHours: '{hours} h',
+    versionMismatch: 'crate 与 release 版本不一致',
+    loadFailed: '读取失败：{reason}',
+    tile: { version: '版本', uptime: '运行时间', bind: '绑定', web: 'Web' },
+    services: '服务',
+    serviceName: '单元',
+    serviceActive: '运行',
+    serviceEnabled: '自启',
+    servicePid: 'PID',
+    active: 'active',
+    inactive: 'inactive',
+    enabled: 'enabled',
+    disabled: 'disabled',
+    devices: '设备',
+    colCard: '卡',
+    colDriver: '驱动',
+    colModel: '型号',
+    colChannels: '通道 / 速率',
+    noDevices: '没有枚举到声卡（/proc/asound 为空）',
+    notRunning: '未运行',
+    modeTitle: '模式',
+    modeWritable: '可写（两阶段：prepare → commit）',
+    modeHint: 'off = 不播放（fail-closed）；aes67 = 接收 AES67 流并按方案播放',
+    modeAes67: 'aes67',
+    modeOff: 'off',
+    engineState: '引擎状态',
+    planRate: '方案采样率',
+    channels: '输出通道',
+    modeOffNote: '切换后本页与概览页都会回读 /api/status：off 时应显示「未运行」，设备通道/速率也随之消失。',
+    modeDone: '已切到 {mode}，引擎状态：{state}',
+    modeFailed: '切换失败：{reason}',
+    diagTitle: '诊断',
+    diagDebugOnly: '调试用途',
+    coeff: '导出当前系数',
+    coeffHint: 'GET /api/coeff 原样下载（只读，不改变运行态）。',
+    coeffFailed: '导出失败：{reason}',
+    diagnostics: '下载诊断包',
+    diagFailed: '下载失败：{reason}',
+    advanced: '高级：修改口令'
+  }
+}
+
+export default messages

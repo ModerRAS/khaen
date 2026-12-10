@@ -128,7 +128,7 @@ const routes: RouteRecordRaw[] = [
         component: ChannelAttrsView,
         meta: { requiresAuth: true, titleKey: 'nav.attrs' }
       },
-      { path: 'mode', redirect: '/plan' },
+      { path: 'mode', redirect: '/system' },
       { path: 'channels', redirect: '/plan' },
       { path: 'layout', redirect: '/plan' },
       { path: 'speakers', redirect: '/plan' },

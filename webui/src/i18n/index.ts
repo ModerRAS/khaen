@@ -49,6 +49,8 @@ import zhPlanV2 from './messages/planV2.zh-CN'
 import enPlanV2 from './messages/planV2.en-US'
 import zhCalibV2 from './messages/calibV2.zh-CN'
 import enCalibV2 from './messages/calibV2.en-US'
+import zhSysV2 from './messages/sysV2.zh-CN'
+import enSysV2 from './messages/sysV2.en-US'
 
 export const LOCALES = ['zh-CN', 'en-US'] as const
 export type Locale = (typeof LOCALES)[number]
@@ -99,8 +101,8 @@ export const i18n = createI18n({
   locale: detectLocale(),
   fallbackLocale: FALLBACK_LOCALE,
   messages: {
-    'zh-CN': { ...zhCN, ...zhDraftReview, ...zhMeta, ...zhMotu, ...zhMode, ...zhLayout, ...zhRoutingEdit, ...zhCalibrationEdit, ...zhChannelsEdit, ...zhAes67, ...zhRoutingMatrix, ...zhAttrsPage, ...zhBassPage, ...zhRoutingV2, ...zhOverviewV2, ...zhVolumeV2, ...zhPlanV2, ...zhCalibV2, ...zhSpeakerRole, ...zhSpeakerLayout, ...zhSpeakerTest },
-    'en-US': { ...enUS, ...enDraftReview, ...enMeta, ...enMotu, ...enMode, ...enLayout, ...enRoutingEdit, ...enCalibrationEdit, ...enChannelsEdit, ...enAes67, ...enRoutingMatrix, ...enAttrsPage, ...enBassPage, ...enRoutingV2, ...enOverviewV2, ...enVolumeV2, ...enPlanV2, ...enCalibV2, ...enSpeakerRole, ...enSpeakerLayout, ...enSpeakerTest }
+    'zh-CN': { ...zhCN, ...zhDraftReview, ...zhMeta, ...zhMotu, ...zhMode, ...zhLayout, ...zhRoutingEdit, ...zhCalibrationEdit, ...zhChannelsEdit, ...zhAes67, ...zhRoutingMatrix, ...zhAttrsPage, ...zhBassPage, ...zhRoutingV2, ...zhOverviewV2, ...zhVolumeV2, ...zhPlanV2, ...zhCalibV2, ...zhSysV2, ...zhSpeakerRole, ...zhSpeakerLayout, ...zhSpeakerTest },
+    'en-US': { ...enUS, ...enDraftReview, ...enMeta, ...enMotu, ...enMode, ...enLayout, ...enRoutingEdit, ...enCalibrationEdit, ...enChannelsEdit, ...enAes67, ...enRoutingMatrix, ...enAttrsPage, ...enBassPage, ...enRoutingV2, ...enOverviewV2, ...enVolumeV2, ...enPlanV2, ...enCalibV2, ...enSysV2, ...enSpeakerRole, ...enSpeakerLayout, ...enSpeakerTest }
   },
   missingWarn: true,
   fallbackWarn: true,

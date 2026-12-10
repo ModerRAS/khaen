@@ -800,3 +800,8 @@ export function createSystemApi(client: ApiClient): SystemApi {
     }
   }
 }
+
+/** 控制面 op「当前系数」（GET /api/coeff）：只读诊断数据，原样下载，不解析成结构化模型。 */
+export async function fetchCoeffJson(client: ApiClient): Promise<unknown> {
+  return client.get<unknown>('/api/coeff')
+}

@@ -1,0 +1,52 @@
+/** i18n fragment: sysV2 (en-US) — the "system" health page from the final design. */
+
+const messages = {
+  sysV2: {
+    title: 'System',
+    sub: 'the health page: are services, devices and versions fine?',
+    partialEditable: 'partly writable',
+    unknown: 'unknown',
+    uptimeDays: '{days} d {hours} h',
+    uptimeHours: '{hours} h',
+    versionMismatch: 'crate and release versions differ',
+    loadFailed: 'load failed: {reason}',
+    tile: { version: 'Version', uptime: 'Uptime', bind: 'Bind', web: 'Web' },
+    services: 'Services',
+    serviceName: 'Unit',
+    serviceActive: 'Active',
+    serviceEnabled: 'Enabled',
+    servicePid: 'PID',
+    active: 'active',
+    inactive: 'inactive',
+    enabled: 'enabled',
+    disabled: 'disabled',
+    devices: 'Devices',
+    colCard: 'Card',
+    colDriver: 'Driver',
+    colModel: 'Model',
+    colChannels: 'Channels / rate',
+    noDevices: 'no sound cards enumerated (/proc/asound is empty)',
+    notRunning: 'not running',
+    modeTitle: 'Mode',
+    modeWritable: 'writable (two-phase: prepare → commit)',
+    modeHint: 'off = no playback (fail-closed); aes67 = receive AES67 streams and play the plan',
+    modeAes67: 'aes67',
+    modeOff: 'off',
+    engineState: 'Engine state',
+    planRate: 'Plan rate',
+    channels: 'Output channels',
+    modeOffNote: 'After switching, both this page and the overview re-read /api/status: with off the engine shows "not running" and device channels/rate disappear.',
+    modeDone: 'switched to {mode}; engine state: {state}',
+    modeFailed: 'switch failed: {reason}',
+    diagTitle: 'Diagnostics',
+    diagDebugOnly: 'debug only',
+    coeff: 'Export current coefficients',
+    coeffHint: 'GET /api/coeff downloaded verbatim (read-only, does not change runtime).',
+    coeffFailed: 'export failed: {reason}',
+    diagnostics: 'Download diagnostics',
+    diagFailed: 'download failed: {reason}',
+    advanced: 'Advanced: change password'
+  }
+}
+
+export default messages

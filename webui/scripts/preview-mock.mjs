@@ -193,6 +193,39 @@ const API = {
     reasons: {}
   },
   '/api/meta': { ok: true, version: 'preview', schema: 'khaen-meta/v1' },
+  '/api/system/info': {
+    ok: true,
+    schema: 'khaen-system-info/v1',
+    crate_version: '0.1.94',
+    release_version: 'v0.1.94',
+    commit: 'df18f1e',
+    build_profile: 'release',
+    rustc: '1.83.0',
+    target: 'x86_64-unknown-linux-gnu',
+    bind: '0.0.0.0:80',
+    state_dir: '/var/lib/khaen',
+    rt_status_file: '/run/khaen/rt-host-status.json',
+    uptime_s: 277440,
+    hostname: 'n150',
+    kernel: '6.12.0',
+    os: 'Debian 13',
+    services: {
+      daemon: { active: true, enabled: true, pid: 812 },
+      rt_host: { active: true, enabled: true, pid: 905 }
+    },
+    devices: [
+      { card_id: 'hw:CARD=MOTU', driver: 'MOTU', model: 'UltraLite mk5', channels: 22, rates: [48000] }
+    ],
+    host_link: { connected: true, since: null, socket: '/run/khaen/rt-host.sock', status_age_ms: 12 },
+    restart: { allowed: true, reason: null, target: 'rt-host', last_restarted_at: null },
+    reasons: {}
+  },
+  '/api/coeff': {
+    ok: true,
+    schema: 'khaen-coeff/v1',
+    note: 'preview: 仅示意结构，不是真实系数',
+    sections: []
+  },
   '/api/plan/history': {
     ok: true,
     schema: 'khaen-plan-history/v1',
@@ -206,6 +239,8 @@ const API = {
   },
   '/healthz': { ok: true, version: 'preview' }
 }
+
+let pendingMode = null
 
 function json(response, body) {
   const text = JSON.stringify(body)
@@ -234,6 +269,46 @@ const server = createServer(async (request, response) => {
     return
   }
   // 方案上传 / 回滚 / 共享 commit：预览里全部回「真实形状」的成功回执
+  if (url.pathname === '/api/surface' && request.method === 'POST') {
+    // POST /api/surface {surface:'mode', data:{mode}} —— 只签草稿，commit 才生效
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    try {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+      pendingMode = body?.data?.mode ?? body?.mode ?? null
+    } catch {
+      pendingMode = null
+    }
+    json(response, {
+      ok: true,
+      surface: 'mode',
+      engine_token: 'preview-mode-token',
+      planned_version: 8,
+      changed: true,
+      graph_id: 'graph-preview',
+      applies_to: 'rt-host'
+    })
+    return
+  }
+  if (url.pathname === '/api/prepare' && request.method === 'POST') {
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    try {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+      pendingMode = typeof body.mode === 'string' ? body.mode : null
+    } catch {
+      pendingMode = null
+    }
+    json(response, {
+      ok: true,
+      surface: 'mode',
+      engine_token: 'preview-mode-token',
+      planned_version: 8,
+      changed: true,
+      graph_id: 'graph-preview'
+    })
+    return
+  }
   if (url.pathname === '/api/plan/upload' && request.method === 'POST') {
     const chunks = []
     for await (const chunk of request) chunks.push(chunk)
@@ -260,7 +335,7 @@ const server = createServer(async (request, response) => {
     json(response, {
       ok: true,
       surface: 'rollback',
-      engine_token: 'preview-rollback-token',
+      engine_token: 'preview-mode-token',
       planned_version: 8,
       rolled_back_to: 6,
       changed: true,
@@ -269,7 +344,11 @@ const server = createServer(async (request, response) => {
     return
   }
   if (url.pathname === '/api/commit' && request.method === 'POST') {
-    json(response, { ok: true, applied: true, version: 8, graph_id: 'graph-preview' })
+    // 让模式切换有可见后果：commit 后 /api/status 的 state.value 跟着变
+    if (pendingMode !== null) {
+      API['/api/status'].state.value = pendingMode === 'off' ? 'off' : 'running'
+    }
+    json(response, { ok: true, applied: true, version: 8, graph_id: 'graph-preview', mode: pendingMode ?? 'aes67', changed: true })
     return
   }
   if (url.pathname.startsWith('/api/calibration/jobs/')) {
