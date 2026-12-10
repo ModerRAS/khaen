@@ -518,6 +518,8 @@ pub struct Aes67Input {
     probe_last: Option<(u64, u32)>,
     /// 自适应延迟（**默认 disabled**；关闭时不取窗口、不决策、不写 setpoint）。
     adaptive: AdaptiveLatency,
+    /// 自适应控制器的累计时间（ns）。块路径没有时钟，所以按块时长自己累计。
+    adaptive_elapsed_ns: u64,
     /// 最近接收序号（单调，用于丢包估算）。
     last_seq: Option<u16>,
     /// 序号缺口跟踪表（固定容量，乱序补齐时回退 lost）。
@@ -601,6 +603,7 @@ impl Aes67Input {
             probe: LatencyProbe::new(),
             probe_last: None,
             adaptive: AdaptiveLatency::disabled(),
+            adaptive_elapsed_ns: 0,
             last_seq: None,
             missing: [0u16; MISSING_TRACK_PACKETS],
             missing_len: 0,
@@ -683,7 +686,11 @@ impl Aes67Input {
     ///
     /// **默认关闭时零成本**：先看 `is_enabled()`，关闭时连窗口都不取（窗口留给状态出口），
     /// 因此默认路径与今天逐样本一致。
-    pub fn poll_adaptive(&mut self, now_ns: u64, block_frames: u64, block_ns: u64) -> bool {
+    pub fn poll_adaptive(&mut self, block_frames: u64, block_ns: u64) -> bool {
+        // 块路径没有时钟，也不该为此引入一个：控制器只需要「经过了多久」，
+        // 每块累加 block_ns 既单调又不受 NTP 跳变影响。
+        self.adaptive_elapsed_ns = self.adaptive_elapsed_ns.saturating_add(block_ns);
+        let now_ns = self.adaptive_elapsed_ns;
         if !self.adaptive.is_enabled() {
             return false;
         }
