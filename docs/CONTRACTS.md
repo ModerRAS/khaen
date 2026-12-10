@@ -35,6 +35,18 @@ matrix 段载荷固定为 `rows u16 | cols u16 | decimation u8 | interpolation u
 带没有自己的行列数，**沿用本段的 `rows`/`cols`**；带的结果在执行时**累加**到主轴输出（段内求和）。
 旧解码器读到系数就 `finish()`，多出的尾部字节返回 `BadPayload("trailing bytes")`，即「格式不认识」。
 
+### A.2.2 crossover 段的两种记录（FIR / IIR）
+
+crossover 段的每条记录以 `lane u16` 开头。**bit15 是记录类型标记**：
+
+- `bit15 == 0`（FIR，v3 既有语义，字节从未改变）：`lane u16 | taps u32 | taps × f32`。
+- `bit15 == 1`（IIR）：`(0x8000\|lane) u16 | taps u32 | flags u16 | taps × f32`，其中
+  `taps = 5 × biquad 段数`（每段按 `b0 b1 b2 a1 a2` 连续存放，`a0` 已归一化），
+  `flags` 的 bit0 = 该 lane 支路极性取反，其余位必须为 0（否则 `BadPayload("unsupported crossover record kind")`）。
+
+因为标记只占 lane 的高位，**FIR 记录的字节与引入 IIR 之前逐字节一致**；lane 的可用范围是 0–32767。
+执行语义：IIR 记录在 ④ crossover 段按 DF-II transposed 级联跑满采样率，然后应用极性；FIR 记录仍走卷积路径。
+
 区段在文件中按 kind 升序（1 content → 2 crossover → 3 matrix → 4 protection → 5 routing）排列，
 每个 kind 至多一次；这是规范形式，见 A.3。
 
