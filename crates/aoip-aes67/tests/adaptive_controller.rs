@@ -493,6 +493,38 @@ fn late_burst_is_visible_and_raises_once() {
     );
 }
 
+/// 慢漂移（时钟偏差，不是阶跃）：每块 +2 µs（≈750 ppm），10.7 s 累计 8 ms。
+///
+/// 这是控制器真正要应对的那一类（发送端与接收端晶振不同）。因为迟到是**逐渐**
+/// 累积的，第一个增量就能被探针看到，抬价永远发生在第一个包被丢弃之前 ⇒ 零欠载。
+#[test]
+fn slow_drift_heals_without_any_underrun() {
+    let mut s = Stream::new(2_000, controller_config());
+    s.run(4_000, |packet| packet as i64 * 2_000);
+    let stats = s.reader.stats();
+    assert!(
+        s.count(Reason::Raise) >= 2,
+        "8 ms 的累积漂移必须多次抬价：实测 {} 条 Raise，阈值 ≥2",
+        s.count(Reason::Raise)
+    );
+    assert_eq!(
+        stats.underruns, 0,
+        "慢漂移必须零欠载自愈：实测 {}，阈值 0",
+        stats.underruns
+    );
+    assert_eq!(
+        stats.resync_blocks, 0,
+        "慢漂移不许靠跳帧：实测 {}，阈值 0",
+        stats.resync_blocks
+    );
+    assert!(
+        frames_to_ns(s.reader.latency_frames(), RATE) >= 8_000_000,
+        "目标必须追上 8 ms 漂移：实测 {} 帧 = {} ns",
+        s.reader.latency_frames(),
+        frames_to_ns(s.reader.latency_frames(), RATE)
+    );
+}
+
 /// 两路各一个控制器：一路的偏移只改自己；跨组（不同 grandmaster）不许共用一个决策。
 #[test]
 fn stream_decisions_are_per_stream_and_group_guard_rejects_a_foreign_stream() {
