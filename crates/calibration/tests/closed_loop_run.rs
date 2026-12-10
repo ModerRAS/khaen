@@ -336,6 +336,7 @@ fn invalid_config_and_plan_are_stable_codes() {
     // 非恒等矩阵段：预测电平拒绝，运行包给方案错误。
     let mut plan = fixture_plan();
     plan.matrix = Some(khaen_core::plan::MatrixSection {
+        bands: Vec::new(),
         rows: 1,
         cols: 1,
         decimation: 1,

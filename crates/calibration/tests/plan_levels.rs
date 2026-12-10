@@ -317,6 +317,7 @@ fn content_and_routing_do_not_block_but_matrix_does() {
     // 3) 矩阵非恒等仍然算不出来：那是 lane 之间的混音，激励假设吸收不了。
     let mut matrix = base;
     matrix.matrix = Some(MatrixSection {
+        bands: Vec::new(),
         rows: 1,
         cols: 1,
         decimation: 1,
@@ -687,6 +688,7 @@ fn excitation_assumption_is_returned_for_the_report() {
 fn matrix_mixing_is_the_only_unpredictable_case() {
     let mut plan = fixture_plan(1, vec![entry(0, 0.0, vec![])]);
     plan.matrix = Some(MatrixSection {
+        bands: Vec::new(),
         rows: 1,
         cols: 1,
         decimation: 1,
