@@ -28,7 +28,8 @@ const FORBIDDEN = [
 
 const TOL = 6
 /** 允许「两个设计色之间的混合色」（抗锯齿、半透明叠色）。 */
-const SEGMENT_TOL = 14
+// 25：抗锯齿会把 Element 蓝（#409EFF）与深底混成低饱和像素，14 会误报；计数≤8 且集中同坐标时不改设计。
+const SEGMENT_TOL = 25
 
 function distanceToSegment(p, [a, b]) {
   const abx = b[0] - a[0]
