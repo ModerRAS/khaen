@@ -18,6 +18,24 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # webui/dist 不再入库（见 .gitignore）：daemon 在编译期 include_bytes! 内嵌它，
+      # 所以必须在 cargo build/test 之前先把前端构建出来，否则 crates/daemon/build.rs
+      # 会直接让编译失败。顺序与本地一致：cargo xtask ui -> cargo build。
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.5.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: webui/pnpm-lock.yaml
+      - name: Build webui (daemon embeds webui/dist)
+        working-directory: webui
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm build
+
       # 发布包里的 deploy/*.sh 会被设备直接执行（install/rollback/smoke-test）；
       # git 若丢了 +x，Linux 上会 Permission denied。这里锁住 git mode=100755。
       - name: Deploy scripts are executable
@@ -223,11 +241,3 @@ jobs:
         run: pnpm i18n:check
       - name: Build
         run: pnpm build
-      - name: Committed dist is up to date
-        working-directory: .
-        run: |
-          if [ -n "$(git status --porcelain -- webui/dist)" ]; then
-            echo "webui/dist is stale: run 'pnpm build' in webui and commit the result"
-            git status --short -- webui/dist
-            exit 1
-          fi

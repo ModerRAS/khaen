@@ -2,8 +2,10 @@
 **/target/
 node_modules/
 dist/
-!webui/dist/
-!webui/dist/**
+# webui/dist 不再入库（2026-12-10）：它是 vite 的构建产物，daemon 在编译期
+# include_bytes! 内嵌它。以前靠「提交 dist + CI 比对 git status」防内嵌旧 bundle；
+# 现在改由 cargo xtask ui / CI 构建，产物不入库。
+webui/dist/
 *.pcap
 *.wav
 !*/tests/fixtures/*.wav

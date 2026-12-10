@@ -2,7 +2,8 @@
 //!
 //! - dist 位置相对 `CARGO_MANIFEST_DIR`（`crates/daemon`）：`../../webui/dist`，即仓库根
 //!   `webui/dist`（Windows 上为 `C:\WorkSpace\Audio\khaen\webui\dist`）。
-//! - `webui/dist` 是提交进仓库的构建产物（见 `webui/README.md`），本脚本只读、不生成。
+//! - `webui/dist` **不再入库**（2026-12-10 起，见仓库根 `.gitignore`）：它由
+//!   `cargo xtask ui` 或 CI 在编译前生成，本脚本只读、不生成。
 //! - 生成 `$OUT_DIR/webui_assets_table.rs`：`(url_path, content_type, bytes)` 表，bytes 用
 //!   `include_bytes!` 在编译期编进二进制；运行期不读磁盘、不需要 Node/反向代理。
 //! - `rerun-if-changed` 指向 dist 目录与每个文件：前端重新构建后 `cargo build` 自动重编。
@@ -29,7 +30,7 @@ fn main() {
 
     if !dist.is_dir() {
         panic!(
-            "webui/dist 不存在（{}）：控制台构建产物必须提交在仓库里（见 webui/README.md），daemon 需要把它内嵌进二进制",
+            "webui/dist 不存在（{}）：先构建控制台再编译 daemon（dist 自 2026-12-10 起不入库）。\n             修复：cargo xtask ui   （等价：cd webui && pnpm install --frozen-lockfile && pnpm build）",
             dist.display()
         );
     }
@@ -39,7 +40,7 @@ fn main() {
     files.sort();
     if files.is_empty() {
         panic!(
-            "webui/dist 为空（{}）：先构建控制台（见 webui/README.md）",
+            "webui/dist 为空（{}）：先构建控制台（cargo xtask ui）",
             dist.display()
         );
     }
