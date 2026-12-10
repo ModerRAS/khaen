@@ -38,6 +38,12 @@ pub struct AdmissionLimits {
     pub max_matrix_taps_per_cell: u32,
     /// 延迟估算上限（全采样率样本）。
     pub max_latency_samples: u64,
+    /// 每 lane 的 biquad 上限（IIR 分频用）。
+    ///
+    /// 当前**没有任何 per-lane biquad 上限**：`plan.rs` 的 u16 计数域是 65535，
+    /// admission 只按系数总量计，实际会把 block 线程算爆。64 段 × 22 lane 约 900k MAC/块，
+    /// 在 2.667 ms 预算内是安全的；65535 段则不可能。
+    pub max_biquads_per_lane: u32,
     /// lane 数上限。
     pub max_lanes: u16,
     /// 输入通道数上限。
@@ -54,6 +60,7 @@ impl Default for AdmissionLimits {
             max_matrix_cells: DEFAULT_MAX_MATRIX_CELLS,
             max_matrix_taps_per_cell: DEFAULT_MAX_MATRIX_TAPS_PER_CELL,
             max_latency_samples: DEFAULT_MAX_LATENCY_SAMPLES,
+            max_biquads_per_lane: 64,
             max_lanes: DEFAULT_MAX_LANES,
             max_input_channels: DEFAULT_MAX_INPUT_CHANNELS,
             max_dac_channels: DEFAULT_MAX_DAC_CHANNELS,
