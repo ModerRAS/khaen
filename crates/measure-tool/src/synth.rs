@@ -293,7 +293,7 @@ impl Emitter for SynthEmitter {
         }
         let reference = self.sweep.samples();
         // 时长一律以**请求**为准，不能用自己的扫频长度：
-        // 唤醒前奏是 8 s 而扫频是 5 s，用后者会把可听时长算少 3 s，
+        // 请求时长可能长于扫频（如更长的前奏），用后者会把可听时长算少，
         // 而 audible_total_s 是要对声音预算负责的数字，算少等于给预算造假。
         // （合成波形仍由扫频参考卷积而来——dry-run 只为验证编排，不追求预听真实性。）
         let burst_s = request.burst_s.max(0.0);
@@ -638,8 +638,8 @@ mod tests {
 
     #[test]
     fn planned_s_follows_the_request_not_the_sweep_length() {
-        // 唤醒前奏 8 s 而扫频 5 s：可听时长必须按**请求**算。
-        // 用扫频长度算会把总可听时长算少 3 s/次，而 audible_total_s 是给声音预算用的数字。
+        // 请求时长比扫频长的情况（如将来更长的前奏）：可听时长必须按**请求**算。
+        // 用扫频长度算会把总可听时长算少，而 audible_total_s 是给声音预算用的数字。
         let plan = Plan::default();
         let sweep = short_sweep();
         let mut emitter = SynthEmitter::new(
@@ -661,7 +661,7 @@ mod tests {
             capture_dir: dir.clone(),
             lead_s: 0.1,
             tail_s: 0.1,
-            // 比扫频长：唤醒前奏的真实时长
+            // 比扫频长：模拟一个比扫频更长的请求
             burst_s: 8.0,
             streams: plan.setup_streams(0),
         };

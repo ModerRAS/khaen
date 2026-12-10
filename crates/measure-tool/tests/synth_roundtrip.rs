@@ -69,12 +69,6 @@ fn run_config(outdir: &Path) -> RunConfig {
         nfft: 32_768,
         f_max_hz: 500.0,
         keep_raw: false,
-        // 唤醒阶段单独测（wakeup 单测 + dry-run 端到端）；这一轮只验 H 往返，
-        // 开着它会让「发声次数/可听时长」的断言多出 8 s 前奏，与本测试目的无关。
-        wakeup: khaen_measure::wakeup::WakeupConfig {
-            enabled: false,
-            ..khaen_measure::wakeup::WakeupConfig::default()
-        },
     }
 }
 

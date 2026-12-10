@@ -41,8 +41,6 @@ const USAGE: &str = "khaen-measure —— 多点多麦测量编排（Python run_
   --f-max 1000          H 的频率上限（Hz；0 = 全带）
   --peak-min 0.05 --snr-min 30
   --no-keep-raw         不保留原始采集
-  --wakeup-s <秒>       低音炮唤醒前奏时长（默认 8.0；实测 ch7 需要这么久才响应）
-  --no-wakeup           跳过唤醒阶段（低音炮数据将不可信）
 
 run 的出口:
   --execute             真的发声（必须显式给）
@@ -148,8 +146,6 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         fade_s: opt_f64(args, "--fade", 0.01)?,
         amp_db: opt_f64(args, "--amp-db", -24.0)?,
     };
-    // 唤醒前奏必须与本次测量扫频同幅度（不能更响），所以先取出来。
-    let sweep_amp_db = sweep.amp_db;
     let config_path = opt(args, "--config").map(PathBuf::from);
     let config = match &config_path {
         None => None,
@@ -204,16 +200,6 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         nfft: opt_usize(args, "--nfft", khaen_measure::plan::N_FFT)?,
         f_max_hz: opt_f64(args, "--f-max", 1_000.0)?,
         keep_raw: !flag(args, "--no-keep-raw"),
-        wakeup: khaen_measure::wakeup::WakeupConfig {
-            enabled: !flag(args, "--no-wakeup"),
-            seconds: opt_f64(args, "--wakeup-s", 8.0)?,
-            // 前奏是 8 s 持续低频，不能比测量扫频更响：直接跟本次 --sweep 幅度对齐。
-            amp_db: sweep_amp_db,
-            // 唤醒的预录/尾巴与正式测量一致，否则启动时间基准会差一截。
-            lead_s: opt_f64(args, "--lead", 1.5)?,
-            tail_s: opt_f64(args, "--tail", 1.5)?,
-            ..khaen_measure::wakeup::WakeupConfig::default()
-        },
     };
     Ok(Parsed {
         plan,

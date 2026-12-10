@@ -116,6 +116,21 @@ pub enum GateFailure {
     },
     /// 采集为空（文件缺失/零长度）
     EmptyCapture,
+    /// 采集电平贴着噪声地板：这只喇叭很可能**根本没响**。
+    ///
+    /// 与 [`GateFailure::CapturePeak`] 的分工：那条用**绝对**门限（峰值 < peak_min），
+    /// 这条用**相对**噪声地板（峰值 <= k × 噪声 RMS）。换一套增益/前端之后绝对门限会失效，
+    /// 相对判定仍然成立。
+    ///
+    /// 为什么必须有这条：低音炮没被叫醒时测到的是静音，而绝对门限可能刚好漏过；
+    /// 那样延迟与模态 EQ 会照常按静音算出来，**且不报错**——这是唯一会真正害人的情况。
+    /// 命中即表示**该喇叭数据不可信**，不得当成正常测量参与后续计算。
+    AtNoiseFloor {
+        /// 采集峰值
+        cap_peak: f64,
+        /// 噪声地板（RMS）
+        noise_rms: f64,
+    },
 }
 
 impl std::fmt::Display for GateFailure {
@@ -128,6 +143,14 @@ impl std::fmt::Display for GateFailure {
                 )
             }
             GateFailure::Snr { value, min } => write!(f, "SNR {value:.1} dB < {min:.1} dB"),
+            GateFailure::AtNoiseFloor {
+                cap_peak,
+                noise_rms,
+            } => write!(
+                f,
+                "采集峰值 {cap_peak:.5} 仅 {:.1}× 噪声地板 {noise_rms:.5}（疑似该喇叭未响/低音炮未唤醒，数据不可信）",
+                cap_peak / noise_rms
+            ),
             GateFailure::PeakPosition { index, lo, hi } => {
                 write!(f, "IR 峰位 {index} 不在预期窗 [{lo}, {hi}]")
             }
@@ -241,6 +264,18 @@ pub fn judge(metrics: &GroupMetrics, lead_s: f64, gates: &Gates) -> Vec<GateFail
         reasons.push(GateFailure::Snr {
             value: metrics.snr_db,
             min: gates.snr_min,
+        });
+    }
+    // 相对判定：峰值贴着噪声地板 = 这只喇叭没响。
+    //
+    // 绝对门限（peak_min）挡不住的情况：低音炮未被叫醒时，采集里有的是环境噪声，
+    // 峰值可能刚好在 peak_min 之上，于是整组"通过"，延迟和模态 EQ 照着静音算。
+    // 用「峰值 / 噪声地板」判定与增益无关，是这类静默唯一可靠的识别方式。
+    const NOISE_FLOOR_RATIO: f64 = 4.0;
+    if metrics.noise_rms > 0.0 && metrics.cap_peak <= metrics.noise_rms * NOISE_FLOOR_RATIO {
+        reasons.push(GateFailure::AtNoiseFloor {
+            cap_peak: metrics.cap_peak,
+            noise_rms: metrics.noise_rms,
         });
     }
     let (lo, hi) = peak_window(lead_s, gates);
@@ -453,9 +488,11 @@ mod tests {
             clipped: 7,
         };
         let reasons = judge(&bad, 1.5, &gates);
-        assert_eq!(reasons.len(), 4);
+        // 峰值 0.0 / 噪声地板 1.0：除了绝对门限，相对判定（贴着噪声地板）也会命中。
+        assert_eq!(reasons.len(), 5);
         let text = reasons_text(&reasons);
         assert!(text.contains("capture_peak"));
+        assert!(text.contains("数据不可信"), "{text}");
         assert!(text.contains("SNR"));
         assert!(text.contains("IR 峰位"));
         assert!(text.contains("削波样本 7 个"));
@@ -471,5 +508,44 @@ mod tests {
         assert_eq!(noise_window(1.5, &gates(), 100), 100);
         // 采集为空也至少 1
         assert_eq!(noise_window(1.5, &gates(), 0), 1);
+    }
+    #[test]
+    fn a_level_sitting_on_the_noise_floor_is_flagged_untrustworthy() {
+        // 低音炮没被叫醒时测到的是静音：采集峰值贴着噪声地板。
+        // 绝对门限（peak_min）可能刚好放它过去，所以必须有相对判定——
+        // 否则延迟与模态 EQ 会照着静音算出来，且不报错。
+        let gates = gates();
+        let metrics = |noise_rms: f64| GroupMetrics {
+            ir: vec![0.0],
+            spectrum: vec![C64::new(0.0, 0.0)],
+            peak_idx: 72_000,
+            peak_ir: 1.0,
+            noise_rms,
+            snr_db: 99.0,   // 即便 SNR 被算成很高，也不该放过静音
+            cap_peak: 0.06, // 高于 peak_min(0.05)，绝对门限会放行
+            clipped: 0,
+        };
+
+        let silent = judge(&metrics(0.02), 1.5, &gates);
+        assert!(
+            silent
+                .iter()
+                .any(|reason| matches!(reason, GateFailure::AtNoiseFloor { .. })),
+            "{silent:?}"
+        );
+        assert!(
+            reasons_text(&silent).contains("数据不可信"),
+            "{}",
+            reasons_text(&silent)
+        );
+
+        // 同样的绝对电平、但噪声地板低 -> 正常数据，不得被标
+        let healthy = judge(&metrics(1e-4), 1.5, &gates);
+        assert!(
+            healthy
+                .iter()
+                .all(|reason| !matches!(reason, GateFailure::AtNoiseFloor { .. })),
+            "{healthy:?}"
+        );
     }
 }

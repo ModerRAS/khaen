@@ -42,7 +42,6 @@ pub mod preflight;
 pub mod run;
 pub mod sweep;
 pub mod synth;
-pub mod wakeup;
 
 pub use device::{compare, DeviceSnapshot, SnapshotConfig, StateComparison};
 pub use emit::{EmitError, EmitOutput, EmitRequest, Emitter};
@@ -58,4 +57,3 @@ pub use plan::{
 pub use run::{run, Measurement, RunConfig, RunError};
 pub use sweep::SweepSpec;
 pub use synth::{SynthConfig, SynthEmitter, SynthTruth};
-pub use wakeup::{WakeupConfig, WakeupOutcome, WakeupStream};
