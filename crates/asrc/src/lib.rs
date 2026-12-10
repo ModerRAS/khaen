@@ -67,6 +67,21 @@ pub struct Asrc {
     blocks: u64,
 }
 
+impl Asrc {
+    /// 运行期改目标水位（帧）。仅供自适应延迟控制器调用；默认路径从不调用。
+    ///
+    /// 语义边界：这里只改 PI 环的 setpoint，**不动比率、不重置积分**——
+    /// 让环自己用变比平滑地追过去，因此不会丢块、不会跳帧。
+    pub fn set_target_fill_frames(&mut self, frames: usize) {
+        self.controller.set_target_fill_frames(frames);
+    }
+
+    /// 当前目标水位（帧）。
+    pub fn target_fill_frames(&self) -> f64 {
+        self.controller.target_fill_frames()
+    }
+}
+
 impl std::fmt::Debug for Asrc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Asrc")

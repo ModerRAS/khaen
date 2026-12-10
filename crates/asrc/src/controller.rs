@@ -127,6 +127,22 @@ impl DriftController {
         self.updates = 0;
     }
 
+    /// 运行期改目标水位（帧）。
+    ///
+    /// **不重置积分项、不重置滤波后的 fill**：setpoint 改变后 PI 环应当把偏差当作
+    /// 正常误差去追；重置积分会让它在换点时先反向冲一下，随后再花几个周期追回来。
+    /// `error_limit` 与 setpoint 同比例更新，否则新水位下误差窗口与旧水位失配。
+    pub fn set_target_fill_frames(&mut self, frames: usize) {
+        let target = (frames as f64).max(1.0);
+        self.target_fill = target;
+        self.error_limit = target * ERROR_LIMIT_RATIO;
+    }
+
+    /// 当前目标水位（帧）。
+    pub fn target_fill_frames(&self) -> f64 {
+        self.target_fill
+    }
+
     /// 当前施加的比率修正（ppm）。
     pub fn ppm(&self) -> f64 {
         self.ratio_ppm
