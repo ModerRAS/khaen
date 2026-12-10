@@ -1946,6 +1946,13 @@ impl<P: PcmOutput> Runtime<P> {
                     }
                 }
             }
+            // 1b) 自适应延迟：每块推进一次。**默认全关**——每路 disabled 时第一行返回，零成本；
+            //     时间由各路按 block_ns 自己累计（块路径没有时钟，见 Aes67Input::poll_adaptive）。
+            {
+                let rate = self.config.engine.sample_rate.max(1) as u64;
+                let block_ns = (self.config.engine.block_frames as u64) * 1_000_000_000 / rate;
+                let _adjusted = self.input.poll_adaptive(block_ns);
+            }
             // 2) 取一块输入；至少一路有数据即视为已填（断流流按 0 贡献，不 gate 其它流）。
             match self.input.fill_block(&mut self.block) {
                 Ok(outcome) => outcome.filled_streams > 0,
