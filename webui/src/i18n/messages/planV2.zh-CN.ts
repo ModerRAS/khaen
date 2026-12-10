@@ -24,6 +24,7 @@ const messages = {
       outputEditHint: 'DAC 角色在「设备与映射」页分配；改角色同样要热重配。'
     },
     attr: {
+    sharedHint: '与「通道属性」页共用同一份实现',
       title: '通道属性',
       readonlyHint: '只读：编辑在通道属性页',
       unavailable: 'daemon 未上报 channels[]，通道属性不可用',

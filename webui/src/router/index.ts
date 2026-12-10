@@ -21,7 +21,6 @@ import OverviewView from '@/views/OverviewView.vue'
 import PlanView from '@/views/PlanView.vue'
 import DevicesView from '@/views/DevicesView.vue'
 import BassView from '@/views/BassView.vue'
-import AttrsView from '@/views/AttrsView.vue'
 import VolumeView from '@/views/VolumeView.vue'
 import FormatView from '@/views/FormatView.vue'
 import Aes67View from '@/views/Aes67View.vue'
@@ -121,11 +120,11 @@ const routes: RouteRecordRaw[] = [
         component: BassView,
         meta: { requiresAuth: true, titleKey: 'nav.bass' }
       },
+      // 通道属性 = 方案与声道的 tab③（深链到同一个页面，不另做一份实现）
       {
         path: 'attrs',
         name: 'attrs',
-        component: AttrsView,
-        meta: { requiresAuth: true, titleKey: 'nav.attrs' }
+        redirect: { name: 'plan', query: { tab: 'attr' } }
       },
       { path: 'mode', redirect: '/plan' },
       { path: 'channels', redirect: '/plan' },

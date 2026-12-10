@@ -1,0 +1,211 @@
+<script setup lang="ts">
+/**
+ * 通道属性面板 —— 方案与声道 tab③ 与 /attrs 深链共用同一份实现。
+ * 数据：GET /api/channels 的 channels[].attr。只回显后端值；缺失 = 未上报 + 原因。
+ * 极性显示 effective，tooltip 给出 用户 × 分频 → 生效；latency_ms 是引擎内部延迟，只放 tooltip。
+ * 延迟/电平的写入接口 daemon 尚未提供（docs/API.md 无 /api/attrs），所以「应用」如实禁用。
+ */
+import { computed, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { useRouter } from 'vue-router'
+import {
+  CURRENT_IIR_COEFFS_REV,
+  fetchChannelAttrs,
+  isInverted,
+  needsRecalc,
+  type ChannelAttrRow,
+  type ChannelAttrsSnapshot
+} from '@/api/channelAttrs'
+import { ApiError } from '@/api/client'
+
+const { t } = useI18n({ useScope: 'global' })
+const router = useRouter()
+
+const snapshot = ref<ChannelAttrsSnapshot | null>(null)
+const loading = ref(false)
+const error = ref<string | null>(null)
+const showUnassigned = ref(true)
+
+const rows = computed<ChannelAttrRow[]>(() => snapshot.value?.rows ?? [])
+const visibleRows = computed<ChannelAttrRow[]>(() =>
+  showUnassigned.value ? rows.value : rows.value.filter((row) => row.role !== null)
+)
+const isEmpty = computed(() => snapshot.value !== null && !snapshot.value.channelsMissing && rows.value.length === 0)
+const notWired = computed(() => snapshot.value?.channelsMissing === true)
+const calibratedAt = computed<string | null>(() => snapshot.value?.calibratedAt ?? null)
+
+function deviceOf(row: ChannelAttrRow): string {
+  const sink = row.sink_id
+  if (sink === null) return t('attrsPanel.unknown')
+  const head = sink.split(':')[0]
+  return head.length === 0 ? t('attrsPanel.unknown') : head.toUpperCase()
+}
+
+function channelOf(row: ChannelAttrRow): string {
+  return row.index === null ? row.id : String(row.index + 1)
+}
+
+function polarityTooltip(row: ChannelAttrRow): string {
+  const attr = row.attr
+  if (attr === null) return ''
+  return t('attrsPanel.polarityTooltip', {
+    user: attr.polarity_user ?? '—',
+    crossover: attr.polarity_crossover ?? '—',
+    effective: attr.polarity_effective ?? '—'
+  })
+}
+
+function delayTooltip(row: ChannelAttrRow): string {
+  const latency = row.attr?.latency_ms ?? null
+  if (latency === null) {
+    return 'latency_ms' in row.missingReasons ? t('attrsPanel.latencyPending') : t('attrsPanel.latencyNone')
+  }
+  return t('attrsPanel.latencyTooltip', { ms: latency.toFixed(1) })
+}
+
+function numText(value: number | null, digits = 1): string {
+  return value === null ? t('attrsPanel.unknown') : value.toFixed(digits)
+}
+
+function filterText(type: string | null, hz: number | null): string {
+  if (type === null && hz === null) return t('attrsPanel.unknown')
+  const hzText = String(hz) + ' Hz'
+  if (hz === null) return type ?? t('attrsPanel.unknown')
+  return type === null ? hzText : type + ' ' + hzText
+}
+
+function anyReason(reasons: Record<string, string>): string {
+  const keys = Object.keys(reasons)
+  return keys.length === 0 ? '' : keys.map((key) => key + ': ' + reasons[key]).join('\n')
+}
+
+function goCalibration(): void {
+  void router.push({ name: 'calibration' })
+}
+
+async function load(): Promise<void> {
+  loading.value = true
+  error.value = null
+  try {
+    snapshot.value = await fetchChannelAttrs()
+  } catch (cause) {
+    snapshot.value = null
+    error.value = cause instanceof ApiError ? cause.code : String(cause)
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(load)
+</script>
+
+<template>
+  <div class="attrs-panel">
+    <div class="calib-banner" role="status">
+      <div class="calib-banner__main">
+        <strong>{{ t('attrsPanel.bannerTitle') }}</strong>
+        <span class="k-small k-dim">
+          {{
+            calibratedAt === null
+              ? t('attrsPanel.bannerUnknown')
+              : t('attrsPanel.bannerValue', { time: calibratedAt, version: snapshot?.configVersion ?? '—' })
+          }}
+        </span>
+      </div>
+      <p class="k-small k-dim calib-banner__note">{{ t('attrsPanel.bannerNote') }}</p>
+      <button class="k-btn k-btn--sm" type="button" @click="goCalibration">{{ t('attrsPanel.gotoCalibration') }}</button>
+    </div>
+
+    <div class="toolbar">
+      <label class="toggle">
+        <input v-model="showUnassigned" type="checkbox" />
+        <span>{{ t('attrsPanel.showUnassigned') }}</span>
+      </label>
+      <span class="k-spacer" />
+      <span class="k-small k-dim">{{ t('attrsPanel.changes', { count: 0 }) }}</span>
+      <button class="k-btn k-btn--sm" type="button" disabled :title="t('attrsPanel.noWriteApi')">
+        {{ t('attrsPanel.undo') }}
+      </button>
+      <button class="k-btn primary k-btn--sm" type="button" disabled :title="t('attrsPanel.noWriteApi')">
+        {{ t('attrsPanel.apply') }}
+      </button>
+    </div>
+
+    <p v-if="loading && snapshot === null" class="k-small k-dim">{{ t('attrsPanel.loading') }}</p>
+    <p v-else-if="error !== null" class="k-small error">{{ t('attrsPanel.failed', { reason: error }) }}</p>
+    <p v-else-if="notWired" class="k-small k-dim">{{ t('attrsPanel.notWired') }}</p>
+    <p v-else-if="isEmpty" class="k-small k-dim">{{ t('attrsPanel.empty') }}</p>
+
+    <table v-else class="k-table attrs">
+      <thead>
+        <tr>
+          <th>{{ t('attrsPanel.colDevice') }}</th>
+          <th>{{ t('attrsPanel.colChannel') }}</th>
+          <th>{{ t('attrsPanel.colRole') }}</th>
+          <th>{{ t('attrsPanel.colPolarity') }}</th>
+          <th>{{ t('attrsPanel.colDelay') }}</th>
+          <th>{{ t('attrsPanel.colLevel') }}</th>
+          <th>{{ t('attrsPanel.colHpf') }}</th>
+          <th>{{ t('attrsPanel.colLpf') }}</th>
+          <th>{{ t('attrsPanel.colSource') }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr v-for="row in visibleRows" :key="row.id">
+          <td>{{ deviceOf(row) }}</td>
+          <td class="k-mono">
+            {{ channelOf(row) }}
+            <span v-if="anyReason(row.missingReasons)" class="tag" :title="anyReason(row.missingReasons)">
+              {{ t('attrsPanel.partial') }}
+            </span>
+            <span
+              v-if="row.attr && needsRecalc(row.attr.iir_coeffs_rev)"
+              class="tag tag--warn"
+              :title="t('attrsPanel.coeffsStaleTitle', { rev: row.attr.iir_coeffs_rev, current: CURRENT_IIR_COEFFS_REV })"
+            >
+              {{ t('attrsPanel.coeffsStale') }}
+            </span>
+          </td>
+          <td>
+            <span v-if="row.role === null" class="k-dim">{{ t('attrsPanel.unassigned') }}</span>
+            <span v-else>{{ row.role }}</span>
+          </td>
+          <td
+            :class="row.attr && isInverted(row.attr.polarity_effective) ? 'pol--inv' : 'pol--pos'"
+            :title="polarityTooltip(row)"
+          >
+            {{ row.attr === null || row.attr.polarity_effective === null ? t('attrsPanel.unknown') : row.attr.polarity_effective > 0 ? '+1' : '−1' }}
+          </td>
+          <td class="k-mono" :title="delayTooltip(row)">{{ numText(row.attr?.delay_ms ?? null, 2) }}</td>
+          <td class="k-mono">{{ numText(row.attr?.level_db ?? null, 1) }}</td>
+          <td class="k-mono">{{ filterText(row.attr?.hpf_type ?? null, row.attr?.hpf_hz ?? null) }}</td>
+          <td class="k-mono">{{ filterText(row.attr?.lpf_type ?? null, row.attr?.lpf_hz ?? null) }}</td>
+          <td class="k-dim">{{ row.attr?.source ?? t('attrsPanel.unknown') }}</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <p class="k-small k-dim foot">{{ t('attrsPanel.footDelay') }}</p>
+    <p class="k-small k-dim foot">{{ t('attrsPanel.footFilters') }}</p>
+  </div>
+</template>
+
+<style scoped>
+.attrs-panel { display: flex; flex-direction: column; gap: 12px; }
+.calib-banner {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 10px 12px; border-radius: 12px;
+  border: 1px solid var(--khaen-border); background: var(--khaen-chip);
+}
+.calib-banner__main { display: flex; align-items: baseline; gap: 8px; }
+.calib-banner__note { margin: 0; flex: 1 1 320px; }
+.toolbar { display: flex; align-items: center; gap: 10px; }
+.toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--khaen-text-secondary); }
+.attrs { margin-top: 4px; }
+.pol--inv { color: var(--khaen-warning); font-weight: 600; }
+.pol--pos { color: var(--khaen-success); font-weight: 600; }
+.tag { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 999px; font-size: 10px; border: 1px solid var(--khaen-warn-line); color: var(--khaen-warning); }
+.tag--warn { border-color: var(--khaen-danger); color: var(--khaen-danger); }
+.foot { margin: 0; }
+.error { color: var(--khaen-danger); }
+</style>

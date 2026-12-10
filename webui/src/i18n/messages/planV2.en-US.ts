@@ -24,6 +24,7 @@ const messages = {
       outputEditHint: 'Assign DAC roles on the Devices & mapping page; changing roles also needs a hot reconfig.'
     },
     attr: {
+    sharedHint: 'same component as the Channel attributes page',
       title: 'Channel attributes',
       readonlyHint: 'read-only: edit on the channel attributes page',
       unavailable: 'daemon did not report channels[]; attributes unavailable',

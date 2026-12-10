@@ -8,14 +8,17 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useRoute } from 'vue-router'
 import RefreshButton from '@/components/RefreshButton.vue'
 import { createChannelsApi, type PlanHistoryEntry } from '@/api/channels'
 import { fetchChannelAttrs, type ChannelAttrsSnapshot } from '@/api/channelAttrs'
 import { createAes67Api, type Aes67StreamSettings } from '@/api/aes67'
+import ChannelAttrsPanel from '@/components/attrs/ChannelAttrsPanel.vue'
 import { ApiClient, ApiError } from '@/api/client'
 import { refreshStatus, statusState } from '@/stores/status'
 
 const { t } = useI18n({ useScope: 'global' })
+const route = useRoute()
 const client = new ApiClient()
 const api = createChannelsApi(client)
 
@@ -35,15 +38,7 @@ const aes67Api = createAes67Api(client)
 const usedDacs = computed(() => attrs.value === null ? 0 : attrs.value.rows.filter((row) => row.role !== null).length)
 const channelCount = computed(() => attrs.value === null ? null : attrs.value.rows.length)
 
-function polarityText(row: { attr: { polarity_effective: number | null } | null }): string {
-  const value = row.attr?.polarity_effective ?? null
-  if (value === null) return t('planV2.unknown')
-  return value === -1 ? '−1' : '+1'
-}
 
-function msText(value: number | null): string {
-  return value === null ? t('planV2.unknown') : value.toFixed(1)
-}
 
 async function loadKinds(): Promise<void> {
   if (structLoading.value) return
@@ -97,6 +92,10 @@ async function load(): Promise<void> {
 }
 
 onMounted(() => {
+  const wanted = String(route.query.tab ?? '')
+  if (wanted === 'struct' || wanted === 'attr' || wanted === 'plan') {
+    tab.value = wanted
+  }
   void refreshStatus()
   void load()
   void loadKinds()
@@ -262,41 +261,9 @@ onMounted(() => {
     <section v-if="tab === 'attr'" class="k-card struct">
       <div class="k-between">
         <h3>{{ t('planV2.attr.title') }}</h3>
-        <span class="k-small k-dim">{{ t('planV2.attr.readonlyHint') }}</span>
+        <span class="k-small k-dim">{{ t('planV2.attr.sharedHint') }}</span>
       </div>
-
-      <p v-if="attrs === null || attrs.channelsMissing" class="k-empty solo">
-        <span class="t">{{ t('planV2.attr.unavailable') }}</span>
-      </p>
-      <table v-else class="k-table struct__table">
-        <thead>
-          <tr>
-            <th>DAC</th>
-            <th>{{ t('planV2.attr.label') }}</th>
-            <th>{{ t('planV2.attr.polarity') }}</th>
-            <th>{{ t('planV2.attr.delay') }}</th>
-            <th>{{ t('planV2.attr.level') }}</th>
-            <th>HPF</th>
-            <th>LPF</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="row in attrs.rows" :key="row.id">
-            <td class="k-mono dim">{{ row.index ?? t('planV2.unknown') }}</td>
-            <td>
-              <strong>{{ row.role ?? t('planV2.attr.unassigned') }}</strong>
-              <span v-if="row.name" class="k-small k-dim"> {{ row.name }}</span>
-            </td>
-            <td class="k-mono">{{ polarityText(row) }}</td>
-            <td class="k-mono">{{ msText(row.attr?.delay_ms ?? null) }}</td>
-            <td class="k-mono">{{ msText(row.attr?.level_db ?? null) }}</td>
-            <td class="k-mono">{{ row.attr?.hpf_hz === null || row.attr?.hpf_hz === undefined ? t('common.dash') : row.attr.hpf_hz + ' Hz' }}</td>
-            <td class="k-mono">{{ row.attr?.lpf_hz === null || row.attr?.lpf_hz === undefined ? t('common.dash') : row.attr.lpf_hz + ' Hz' }}</td>
-          </tr>
-        </tbody>
-      </table>
-
-      <p class="k-small k-dim">{{ t('planV2.attr.editHint') }}</p>
+      <ChannelAttrsPanel />
     </section>
 
   </div>
