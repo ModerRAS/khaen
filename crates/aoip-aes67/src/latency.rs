@@ -16,6 +16,11 @@
 //! 修之前死区生效两次（落点 2×死区 = 5.33 ms、上调门槛 = 迟到 > 目标，即欠载之后
 //! 才反应），见 `tests/adaptive_controller.rs` 的实测对照。
 //!
+//! ## 决策即事件（T292）
+//! 上层按「一次调整 = 一次可听事件」计数，所以 `observe` **只在目标值真的变化时**
+//! 返回 `Some`：预热结束若 `needed <= target`，只切状态、不产决策（曾经无条件发
+//! 一条 `Startup` no-op，被算成一次调整，生产链还会多写一次 setpoint）。
+//!
 //! 目标函数：**给定抖动/丢包下，把欠载概率压到 < ε 的最小延迟**。
 //! 它不是 BBR 的「最大吞吐 + 最小 RTT」——两者不等价，写混会朝错的方向收敛。
 //!
@@ -35,7 +40,8 @@ pub struct ControllerConfig {
     pub min_frames: u64,
     /// 目标上限（帧）。
     pub max_frames: u64,
-    /// 死区（帧）：取 max(1 block, 1 ptime)，由调用方算好传进来。
+    /// 死区（帧）。按块**向上取整**并至少 1 块（T292）：传 ptime 级的值（如 48 帧）
+    /// 也等于 1 块，不会因为按块对齐被整除掉。
     ///
     /// 它不是"防抖"——它是**与分辨率匹配**的取值：小于一块的调整可能完全不生效。
     ///
@@ -46,6 +52,18 @@ pub struct ControllerConfig {
     pub calm_windows: u32,
     /// 两次调整之间的最小间隔（ns）。
     pub cooldown_ns: u64,
+}
+
+impl ControllerConfig {
+    /// 生效的目标上下界。`min_frames > max_frames`（配置写错）时收敛成单点，
+    /// 不让 `clamp` panic——这个类型在接收链路上，宁可退化也不许崩。
+    fn bounds(&self) -> (u64, u64) {
+        if self.min_frames <= self.max_frames {
+            (self.min_frames, self.max_frames)
+        } else {
+            (self.max_frames, self.max_frames)
+        }
+    }
 }
 
 impl Default for ControllerConfig {
@@ -65,7 +83,7 @@ impl Default for ControllerConfig {
 /// 这次决策为什么发生（机读；界面显示人话由上层映射）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
-    /// 预热结束，按观测直接定初值。
+    /// 预热结束，按观测直接定初值。**只有目标真的变了才会发这一条**。
     Startup,
     /// 观测到的迟到超出死区 → 一次跳到目标。
     Raise,
@@ -101,6 +119,14 @@ pub struct Controller {
 
 impl Controller {
     /// 新建。target_frames 是**当前实际目标**（固定模式下就是 4 ms 对应的帧数）。
+    ///
+    /// 构造期就把目标夹进 `[min_frames, max_frames]`（T292）：调用方给的值可能是
+    /// 旧配置、或上游 clamp 之前的残留。之前只在 `needed` 里夹、从不回头修
+    /// `target_frames`，于是 `new(cfg, 4096)` + `max_frames = 1536` 会带着越界
+    /// 目标长期运行，只能靠「每次 1 块」慢慢爬回来。
+    ///
+    /// 注意上下界是**控制器自己的** `[min_frames, max_frames]`；jitter 环的物理
+    /// 边界 `[block, capacity − 4·block]` 归应用方（两者对账需要「回读生效值」通道）。
     pub fn new(config: ControllerConfig, target_frames: u64) -> Self {
         let phase = if config.enabled {
             Phase::Starting {
@@ -112,14 +138,15 @@ impl Controller {
                 calm: 0,
             }
         };
+        let (low, high) = config.bounds();
         Self {
             config,
             phase,
-            target_frames,
+            target_frames: target_frames.clamp(low, high),
         }
     }
 
-    /// 当前目标（帧）。未启用时恒等于构造时给的值。
+    /// 当前目标（帧）。未启用时恒等于构造时给的值（已按 `[min, max]` 夹过）。
     pub fn target_frames(&self) -> u64 {
         self.target_frames
     }
@@ -159,13 +186,20 @@ impl Controller {
                 }
                 // 预热结束**只上调、绝不下调**：下调永远是危险方向（可能跳帧/欠载），
                 // 而且要经过平静窗口与冷却才允许发生。
-                self.target_frames = self.target_frames.max(needed);
+                let new_target = self.target_frames.max(needed);
                 self.phase = Phase::Steady {
                     next_change_ns: now_ns.saturating_add(self.config.cooldown_ns),
                     calm: 0,
                 };
+                if new_target == self.target_frames {
+                    // **数值没变 = 没有事件**（T292）：上层按「一次调整 = 一次可听
+                    // 事件」计数，发一条 no-op 会把 0 变化算成一次调整；生产链还会
+                    // 拿它写一次 setpoint。预热状态照样结束（上面已经切到 Steady）。
+                    return None;
+                }
+                self.target_frames = new_target;
                 Some(Adjustment {
-                    target_frames: self.target_frames,
+                    target_frames: new_target,
                     reason: Reason::Startup,
                     at_ns: now_ns,
                 })
@@ -228,15 +262,19 @@ impl Controller {
         }
     }
 
-    /// 观测需要的目标：迟到上界按块向上取整 + 死区，再夹到 [min, max]、块对齐。
+    /// 观测需要的目标：迟到上界 + 死区，两者都按**块**取整，再夹到 [min, max]。
     fn needed_frames(&self, window: ProbeWindow, block_frames: u64, block_ns: u64) -> u64 {
         let lateness_ns = window.max_ns.max(0) as u64;
         let blocks = ceil_div(lateness_ns, block_ns);
+        // 死区按块**向上取整**并至少 1 块（T292）：块下的死区在按块对齐时会被整除掉
+        // （48 帧死区曾经与 0 完全等价），等于"配了但没生效"。向上取整保证配的余量
+        // 一定兑现，且「不动作」仍是安全侧（多留余量只会更少调整）。
+        let deadband_blocks = self.config.deadband_frames.div_ceil(block_frames).max(1);
         let raw = blocks
-            .saturating_mul(block_frames)
-            .saturating_add(self.config.deadband_frames);
-        let aligned = raw / block_frames * block_frames;
-        aligned.clamp(self.config.min_frames, self.config.max_frames)
+            .saturating_add(deadband_blocks)
+            .saturating_mul(block_frames);
+        let (low, high) = self.config.bounds();
+        raw.clamp(low, high)
     }
 }
 
@@ -408,9 +446,12 @@ mod tests {
     fn steady_state_does_not_move() {
         // 128 = 零迟到时的固定点（死区恰好 1 块），不是随便挑的数。
         let mut c = Controller::new(config(), BLOCK_FRAMES);
-        let started = feed(&mut c, 0, 3_000_000_000).expect("startup");
-        assert_eq!(started.reason, Reason::Startup);
-        assert_eq!(started.target_frames, BLOCK_FRAMES);
+        // 目标已经等于 needed（128）：启动只切状态，不发决策。
+        assert!(
+            feed(&mut c, 0, 3_000_000_000).is_none(),
+            "启动时数值不变 ⇒ 不许发决策"
+        );
+        assert!(!c.is_starting(), "预热必须照样结束");
         for step in 0..200u64 {
             assert!(
                 feed(&mut c, 0, 3_000_000_000 + (step + 1) * 5_000_000).is_none(),
@@ -424,7 +465,10 @@ mod tests {
     #[test]
     fn drift_direction_follows_the_observation() {
         let mut c = Controller::new(config(), 256);
-        feed(&mut c, 0, 3_000_000_000).expect("startup");
+        assert!(
+            feed(&mut c, 0, 3_000_000_000).is_none(),
+            "启动时数值不变 ⇒ 不许发决策"
+        );
         let base = c.target_frames();
 
         // 迟到 16 ms → 上调。
@@ -452,7 +496,10 @@ mod tests {
     fn lower_step_is_always_exactly_one_block() {
         let deadband = config().deadband_frames;
         let mut c = Controller::new(config(), 1_024);
-        feed(&mut c, 0, 3_000_000_000).expect("startup");
+        assert!(
+            feed(&mut c, 0, 3_000_000_000).is_none(),
+            "启动时数值不变 ⇒ 不许发决策"
+        );
         let mut previous = c.target_frames();
         let mut steps = Vec::new();
         for i in 1..40_000u64 {
@@ -481,7 +528,10 @@ mod tests {
     #[test]
     fn raise_is_one_unbounded_jump_not_a_block_ramp() {
         let mut c = Controller::new(config(), 256);
-        feed(&mut c, 0, 3_000_000_000).expect("startup");
+        assert!(
+            feed(&mut c, 0, 3_000_000_000).is_none(),
+            "启动时数值不变 ⇒ 不许发决策"
+        );
         let before = c.target_frames();
         let raise = feed(&mut c, 16_000_000, 4_000_000_000).expect("raise");
         assert_eq!(raise.reason, Reason::Raise);
@@ -495,7 +545,10 @@ mod tests {
     #[test]
     fn cooldown_blocks_a_second_lower() {
         let mut c = Controller::new(config(), 640);
-        feed(&mut c, 0, 3_000_000_000).expect("startup");
+        assert!(
+            feed(&mut c, 0, 3_000_000_000).is_none(),
+            "启动时数值不变 ⇒ 不许发决策"
+        );
         let t0 = 4_000_000_000;
         assert!(feed(&mut c, 0, t0 + 5_000_000).is_none());
         assert!(feed(&mut c, 0, t0 + 10_000_000).is_none());
@@ -515,8 +568,8 @@ mod tests {
     fn controllers_are_per_stream_state() {
         let mut a = Controller::new(config(), 256);
         let mut b = Controller::new(config(), 256);
-        feed(&mut a, 0, 3_000_000_000).expect("a startup");
-        feed(&mut b, 0, 3_000_000_000).expect("b startup");
+        assert!(feed(&mut a, 0, 3_000_000_000).is_none());
+        assert!(feed(&mut b, 0, 3_000_000_000).is_none());
 
         let raised = feed(&mut a, 16_000_000, 4_000_000_000).expect("a raises");
         assert!(raised.target_frames > 256);
@@ -546,7 +599,10 @@ mod tests {
 
         // ① 落点：观测恒为 0 ⇒ 目标稳定在 1 个死区，不是 2 个。
         let mut c = Controller::new(config(), 1_024);
-        feed(&mut c, 0, 3_000_000_000).expect("startup");
+        assert!(
+            feed(&mut c, 0, 3_000_000_000).is_none(),
+            "启动时数值不变 ⇒ 不许发决策"
+        );
         for i in 1..40_000u64 {
             let _ = feed(&mut c, 0, 3_000_000_000 + i * 1_000_000);
         }
@@ -559,7 +615,10 @@ mod tests {
 
         // ② 上调门槛 = 目标 − 死区：目标 2 块时，迟到吃掉那块余量就抬（赶在欠载前）。
         let mut c = Controller::new(config(), 2 * BLOCK_FRAMES);
-        feed(&mut c, 0, 3_000_000_000).expect("startup");
+        assert!(
+            feed(&mut c, 0, 3_000_000_000).is_none(),
+            "启动时数值不变 ⇒ 不许发决策"
+        );
         assert!(
             feed(&mut c, BLOCK_NS as i64, 4_000_000_000).is_none(),
             "迟到恰好一块 = 余量刚好吃完，还不该动（实测有决策，阈值无决策）"
@@ -575,70 +634,114 @@ mod tests {
         );
     }
 
-    /// NOTE(legacy-defect): **预热结束一定发一条 Adjustment，即使目标没变**。
+    /// 预热结束**只在目标真的变化时**才发决策（T292 修正，原缺陷已修）。
     ///
-    /// 上层按「一次调整 = 一次可听事件」计数（见 jitter 模块文档），这条把 0 变化的
-    /// 决策算成一次事件；生产链还会拿它写一次 setpoint，值相同但下游有自己的 clamp，
-    /// 可能变成真变化。建议上层按 `target_frames` 去重，或在 `needed <= target` 时
-    /// 只切状态、不产决策。
+    /// 修之前无条件发一条 `Reason::Startup`：上层按「一次调整 = 一次可听事件」计数
+    /// 会把 0 变化算成一次调整，生产链还会多写一次 setpoint。
     #[test]
-    fn legacy_startup_reports_a_noop_adjustment() {
+    fn startup_is_silent_when_nothing_changes() {
         let mut c = Controller::new(config(), 1_024);
         let before = c.target_frames();
-        let adj = feed(&mut c, 0, 3_000_000_000).expect("预热结束必发决策");
-        assert_eq!(adj.reason, Reason::Startup);
-        assert_eq!(adj.target_frames, before, "数值根本没变");
-        assert_eq!(c.target_frames(), before);
-        assert!(!c.is_starting());
+        assert!(
+            feed(&mut c, 0, 3_000_000_000).is_none(),
+            "数值没变：实测有决策，期望 None"
+        );
+        assert_eq!(c.target_frames(), before, "目标不许被 no-op 改动");
+        assert!(!c.is_starting(), "预热必须照样结束");
+        // 预热结束之后的下一个平静窗口同样安静（状态确实切过去了）。
+        assert!(feed(&mut c, 0, 4_000_000_000).is_none());
     }
 
-    /// NOTE(legacy-defect): 构造期目标**只被 `max()` 抬，从不向 max_frames 收敛**。
+    /// 构造期就把初始目标夹进 `[min_frames, max_frames]`（T292 修正，原缺陷已修）。
     ///
-    /// `Controller::new(config, target)` 直接收下调用方给的数；预热结束那一行是
-    /// `target.max(needed)`，没有 `clamp`。传一个比 `max_frames` 大的初值
-    /// （配置改小、继承旧配置、从 jitter 的 clamp 值写回）之后，控制器会带着越界
-    /// 目标继续跑，只能靠「每次 1 块」慢慢爬回来（默认 3 块平静 + 1 s 冷却）。
+    /// 修之前 `Controller::new(cfg, 4096)` + `max_frames = 1536` 会带着越界目标
+    /// 长期运行：预热那一行只有 `max()`，没有 `clamp()`，只能靠「每次 1 块」慢慢
+    /// 爬回来（默认 3 块平静 + 1 s 冷却 = 20 块要 20 s）。
     #[test]
-    fn legacy_startup_never_clamps_down_to_max() {
+    fn new_clamps_the_initial_target() {
         let cfg = config();
-        let mut c = Controller::new(cfg, 4_096);
-        let adj = feed(&mut c, 0, 3_000_000_000).expect("startup");
-        assert_eq!(adj.target_frames, 4_096);
-        assert!(
-            c.target_frames() > cfg.max_frames,
-            "target {} 越过了 max_frames {}",
+        let c = Controller::new(cfg, 4_096);
+        assert_eq!(
+            c.target_frames(),
+            cfg.max_frames,
+            "越界初值必须收敛到 max_frames：实测 {}，期望 {}",
             c.target_frames(),
             cfg.max_frames
         );
+
+        // 下限方向同样收敛（min_frames = 128）。
+        let c = Controller::new(cfg, 64);
+        assert_eq!(
+            c.target_frames(),
+            cfg.min_frames,
+            "低于 min_frames 的初值必须抬上来：实测 {}，期望 {}",
+            c.target_frames(),
+            cfg.min_frames
+        );
+
+        // 夹过的值在预热结束后也不许反弹。
+        let mut c = Controller::new(cfg, 4_096);
+        assert!(feed(&mut c, 0, 3_000_000_000).is_none(), "无变化不发决策");
+        assert_eq!(c.target_frames(), cfg.max_frames);
+
+        // 配置写错（min > max）不 panic，收敛到上限。
+        let broken = ControllerConfig {
+            min_frames: 2_048,
+            max_frames: 1_024,
+            ..config()
+        };
+        let c = Controller::new(broken, 1_500);
+        assert_eq!(
+            c.target_frames(),
+            1_024,
+            "min > max 时按上限收敛，不许 panic"
+        );
     }
 
-    /// NOTE(legacy-defect): **小于一块的 deadband 被对齐吞掉**，等价于 0。
+    /// 小于一块的 deadband 按**块向上取整并至少 1 块**（T292 修正，原缺陷已修）。
     ///
-    /// `needed_frames` 最后一步是 `raw / block_frames * block_frames`，`raw` 里的
-    /// `deadband_frames` 不足一块时被整除掉。调用方若照文档「取 max(1 block, 1 ptime)」
-    /// 传 ptime = 48 帧，死区实际是 0：文档说的「与分辨率匹配」只在 deadband ≥ 1 块时成立。
+    /// 修之前 `raw / block_frames * block_frames` 把不足一块的死区整除掉：照文档
+    /// 「取 max(1 block, 1 ptime)」传 ptime = 48 帧时，死区实际等于 0，配了不生效。
     #[test]
-    fn legacy_sub_block_deadband_is_truncated_away() {
-        fn drive(deadband: u64) -> Vec<(Reason, u64)> {
+    fn sub_block_deadband_rounds_up_to_one_block() {
+        /// 观测恒为 1 块迟到时，稳态落点（= 迟到 + 生效死区）。
+        fn floor_with(deadband: u64) -> u64 {
             let mut c = Controller::new(
                 ControllerConfig {
                     deadband_frames: deadband,
                     min_frames: 0,
                     ..config()
                 },
-                512,
+                1_024,
             );
-            let mut out = Vec::new();
-            for i in 0..40u64 {
-                if let Some(adj) = feed(&mut c, 100_000, i * 1_000_000_000) {
-                    out.push((adj.reason, adj.target_frames));
-                }
+            let _ = feed(&mut c, 0, 2_000_000_000);
+            for i in 1..40u64 {
+                let _ = feed(&mut c, 0, 2_000_000_000 + i * 1_000_000_000);
             }
-            out
+            c.target_frames()
         }
-        let sub_block = drive(48);
-        assert!(!sub_block.is_empty(), "40 个窗口里必须有决策");
-        assert_eq!(sub_block, drive(0), "48 帧死区与 0 帧死区行为完全相同");
+
+        // 48 帧（1 ms ptime）必须按 1 块生效，与显式配 1 块同效。
+        assert_eq!(
+            floor_with(48),
+            BLOCK_FRAMES,
+            "48 帧死区必须等于 1 块：实测 {}，期望 {}",
+            floor_with(48),
+            BLOCK_FRAMES
+        );
+        assert_eq!(
+            floor_with(48),
+            floor_with(BLOCK_FRAMES),
+            "48 帧死区与 128 帧死区必须同效"
+        );
+        // 2.5 块向上取整到 3 块（宁可多留余量，也不让配的余量打折）。
+        assert_eq!(
+            floor_with(320),
+            3 * BLOCK_FRAMES,
+            "320 帧死区必须向上取整到 3 块：实测 {}，期望 {}",
+            floor_with(320),
+            3 * BLOCK_FRAMES
+        );
     }
 
     /// NOTE(legacy-defect): **同一个数两个主人**（setpoint 与播放偏移的耦合）。
@@ -647,29 +750,37 @@ mod tests {
     /// `host::aes67_input` 里被写进 **ASRC 的 setpoint**（`target_fill_frames`）——
     /// 一个数、两条物理含义、两个下游各自还有一套 clamp。控制器只往下发、不回读
     /// 实际生效值，所以内部那份可以和真实值分叉，而它下一次决策还拿分叉后的值做比较。
-    /// 这里用真实 jitter 侧 API 把分叉钉成数字（死区 < 1 块时才会走到，见上一条）。
+    ///
+    /// 这里把分叉钉成数字：控制器自己的界是 `[min_frames, max_frames]`，jitter 环的
+    /// 物理界是 `capacity − 4·block`；两者之间没有对账通道，同一个数可以差 320 帧。
+    /// **修法（回读生效值 / apply-ack）由 lead 在 host + asrc 侧做**，这里只钉现状。
     #[test]
     fn legacy_target_is_one_copy_for_two_owners() {
+        // 控制器允许到 8192，jitter 环只到 8192 − 4×128 = 7680。
         let mut c = Controller::new(
             ControllerConfig {
-                deadband_frames: 0,
                 min_frames: 0,
+                max_frames: 8_192,
                 ..config()
             },
-            192,
+            8_000,
         );
-        feed(&mut c, 0, 2_000_000_000).expect("startup");
-        for i in 1..60u64 {
-            let _ = feed(&mut c, 0, 2_000_000_000 + i * 1_000_000_000);
-        }
-        assert_eq!(c.target_frames(), 0, "控制器认为目标 = 0 帧");
+        assert!(feed(&mut c, 0, 2_000_000_000).is_none(), "无变化不发决策");
+        assert_eq!(c.target_frames(), 8_000, "控制器认为目标 = 8000 帧");
 
-        // jitter 侧把同一个 0 clamp 到 [1 块, capacity-4 块]：0 帧不是可表达的播放偏移。
         let jitter_config = JitterConfig::aes67_default(1).expect("config");
         let (writer, reader) = jitter::channel(jitter_config).expect("channel");
         let applied = writer.set_target_latency_frames(c.target_frames());
-        assert_eq!(applied, BLOCK_FRAMES);
-        assert_eq!(reader.latency_frames(), BLOCK_FRAMES);
-        assert_ne!(applied, c.target_frames(), "同一变量，两份值，无人对账");
+        assert_eq!(
+            applied, 7_680,
+            "jitter 侧 clamp 到 capacity − 4·block：实测 {applied}，期望 7680"
+        );
+        assert_eq!(reader.latency_frames(), 7_680);
+        assert_ne!(
+            applied,
+            c.target_frames(),
+            "同一变量两份值，无人对账：实测 {applied} vs {}",
+            c.target_frames()
+        );
     }
 }

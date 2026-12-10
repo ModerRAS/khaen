@@ -188,16 +188,10 @@ fn steady_synthetic_stream_never_skips_or_stalls() {
     s.run(2_000, |_| 0);
 
     let stats = s.reader.stats();
-    let reasons: Vec<Reason> = s.decisions.iter().map(|d| d.reason).collect();
-    assert_eq!(
-        reasons,
-        vec![Reason::Startup],
-        "稳态只允许一条启动决策（实测 {:?}）",
+    assert!(
+        s.decisions.is_empty(),
+        "稳态（目标已是固定点）一条决策都不许有：实测 {:?}",
         s.decisions
-    );
-    assert_eq!(
-        s.decisions[0].target_frames, s.latency0,
-        "启动决策不许改数值"
     );
     assert_eq!(
         stats.resync_blocks, 0,
@@ -373,7 +367,11 @@ fn run_constant_offset(offset_ns: i64) -> OffsetRun {
     let mut s = Stream::new(2_000, controller_config());
     s.run(WARM_BLOCKS, |_| 0);
     assert_eq!(s.reader.stats().underruns, 0, "偏移前必须干净");
-    assert_eq!(s.decisions.len(), 1, "偏移前只该有启动那条");
+    assert!(
+        s.decisions.is_empty(),
+        "偏移前不该有任何决策（启动数值不变）：实测 {:?}",
+        s.decisions
+    );
 
     s.run(
         600,
