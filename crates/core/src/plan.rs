@@ -253,6 +253,30 @@ pub struct CrossoverSection {
     pub filters: Vec<CrossoverFilter>,
 }
 
+impl MatrixSection {
+    /// 构造单带矩阵段（无低频带）。
+    ///
+    /// 这是给「只想要一个满速率矩阵」的调用方用的迁移入口：编出来的字节与加 `bands` 字段前**逐字节一致**。
+    pub fn single_band(
+        rows: u16,
+        cols: u16,
+        decimation: u8,
+        interpolation: u8,
+        taps: u32,
+        coeffs: Vec<f32>,
+    ) -> Self {
+        Self {
+            rows,
+            cols,
+            decimation,
+            interpolation,
+            taps,
+            coeffs,
+            bands: Vec::new(),
+        }
+    }
+}
+
 /// 满矩阵区段。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MatrixSection {
@@ -260,6 +284,8 @@ pub struct MatrixSection {
     pub rows: u16,
     /// 列数（输入 lane）。
     pub cols: u16,
+    /// 低频带：各自独立速率，结果累加到本段输出（空 = 单带，字节与加字段前一致）。
+    pub bands: Vec<MatrixBand>,
     /// 抽取因子。
     pub decimation: u8,
     /// 插值因子。
@@ -785,6 +811,10 @@ impl<'a> Reader<'a> {
         Ok(f32::from_bits(self.u32()?))
     }
 
+    fn has_remaining(&self) -> bool {
+        self.pos < self.data.len()
+    }
+
     fn finish(&self) -> Result<(), PlanError> {
         if self.pos == self.data.len() {
             Ok(())
@@ -915,7 +945,7 @@ fn decode_crossover(data: &[u8]) -> Result<CrossoverSection, PlanError> {
             if flags & !1 != 0 {
                 return Err(PlanError::BadPayload("unsupported crossover record kind"));
             }
-            if taps == 0 || taps % 5 != 0 {
+            if taps == 0 || !taps.is_multiple_of(5) {
                 return Err(PlanError::BadPayload(
                     "crossover IIR taps must be a multiple of 5",
                 ));
@@ -964,6 +994,25 @@ fn encode_matrix(section: &MatrixSection) -> Result<Vec<u8>, PlanError> {
     for coeff in &section.coeffs {
         put_f32(&mut out, *coeff);
     }
+    if !section.bands.is_empty() {
+        let band_count = u16::try_from(section.bands.len())
+            .map_err(|_| PlanError::BadPayload("too many matrix bands"))?;
+        put_u16(&mut out, band_count);
+        let cells = u64::from(section.rows) * u64::from(section.cols);
+        for band in &section.bands {
+            out.push(band.decimation);
+            out.push(band.interpolation);
+            put_u32(&mut out, band.taps);
+            if band.coeffs.len() as u64 != cells * u64::from(band.taps) {
+                return Err(PlanError::BadPayload(
+                    "matrix band coefficient count mismatch",
+                ));
+            }
+            for coeff in &band.coeffs {
+                put_f32(&mut out, *coeff);
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -988,6 +1037,36 @@ fn decode_matrix(data: &[u8]) -> Result<MatrixSection, PlanError> {
     for _ in 0..len {
         coeffs.push(reader.f32()?);
     }
+    let mut bands = Vec::new();
+    if reader.has_remaining() {
+        let band_count = reader.u16()? as usize;
+        for _ in 0..band_count {
+            let band_decimation = reader.u8()?;
+            let band_interpolation = reader.u8()?;
+            let band_taps = reader.u32()?;
+            let expected = (rows as usize)
+                .checked_mul(cols as usize)
+                .and_then(|cells| cells.checked_mul(band_taps as usize))
+                .ok_or(PlanError::BadPayload(
+                    "matrix band coefficient count overflow",
+                ))?;
+            if expected > 1 << 22 {
+                return Err(PlanError::BadPayload(
+                    "matrix band coefficient count out of range",
+                ));
+            }
+            let mut band_coeffs = Vec::with_capacity(expected);
+            for _ in 0..expected {
+                band_coeffs.push(reader.f32()?);
+            }
+            bands.push(MatrixBand {
+                decimation: band_decimation,
+                interpolation: band_interpolation,
+                taps: band_taps,
+                coeffs: band_coeffs,
+            });
+        }
+    }
     reader.finish()?;
     Ok(MatrixSection {
         rows,
@@ -996,6 +1075,7 @@ fn decode_matrix(data: &[u8]) -> Result<MatrixSection, PlanError> {
         interpolation,
         taps,
         coeffs,
+        bands,
     })
 }
 

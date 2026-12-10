@@ -280,6 +280,7 @@ fn malicious_matrix_dimensions_are_rejected_without_panic() {
         block_size: 128,
         sample_rate: 48_000,
         matrix: Some(MatrixSection {
+            bands: Vec::new(),
             rows: 1,
             cols: 1,
             decimation: 1,

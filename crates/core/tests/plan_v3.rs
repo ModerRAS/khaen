@@ -38,6 +38,7 @@ fn sample_plan() -> Plan {
             ],
         }),
         matrix: Some(MatrixSection {
+            bands: Vec::new(),
             rows: 4,
             cols: 2,
             decimation: 8,

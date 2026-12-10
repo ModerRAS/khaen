@@ -49,6 +49,7 @@ fn full_plan() -> Plan {
             ],
         }),
         matrix: Some(MatrixSection {
+            bands: Vec::new(),
             rows: 4,
             cols: 2,
             decimation: 8,
@@ -217,6 +218,7 @@ fn matrix_coefficients_beyond_decoder_limit_are_rejected() {
     let count = usize::try_from(MAX_MATRIX_COEFFICIENTS).expect("u32 count fits usize") + 1;
     let plan = Plan {
         matrix: Some(MatrixSection {
+            bands: Vec::new(),
             rows: 1,
             cols: 1,
             decimation: 1,
