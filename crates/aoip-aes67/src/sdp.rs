@@ -505,6 +505,41 @@ impl SdpDocument {
     }
 }
 
+/// 会话名长度上限（字节；与展示层截断一致，防止通告方塞超长字符串）。
+pub const MAX_SESSION_NAME_BYTES: usize = 128;
+
+/// 从原始 SDP 文本取 `s=` 会话名——**不要求整份 SDP 能解析通过**。
+///
+/// 为什么单独存在：SAP 通告里 `s=` 是给用户看「这是谁的流」的唯一线索，
+/// 而 profile 校验（通道顺序、编码、ptime…）失败时整份解析会 Err，
+/// 名字如果只挂在成功结果上就会一起丢掉。这里只读 `s=` 行，与整份解析解耦。
+///
+/// 规则：取第一条 `s=` 的值并 trim；空或 `-`（SDP 约定的「无名字」）返回 None；
+/// 去掉控制字符；超过 [MAX_SESSION_NAME_BYTES] 截断。
+pub fn session_name(text: &str) -> Option<String> {
+    let raw = text
+        .lines()
+        .find_map(|line| line.strip_prefix("s="))?
+        .trim();
+    if raw.is_empty() || raw == "-" {
+        return None;
+    }
+    let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.len() <= MAX_SESSION_NAME_BYTES {
+        return Some(cleaned.to_string());
+    }
+    // 按字符边界截断，绝不切在多字节序列中间。
+    let mut end = MAX_SESSION_NAME_BYTES;
+    while end > 0 && !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(cleaned[..end].to_string())
+}
+
 /// 解析单会话 SDP 文本（见模块头覆盖字段）。
 pub fn parse_sdp(text: &str) -> Result<Session<'_>, SdpError> {
     if text.trim().is_empty() {
@@ -1378,5 +1413,34 @@ a=ts-refclk:ptp=IEEE1588-2008:0\r\n";
                 .unwrap_err(),
             SdpError::BadDirection
         );
+    }
+
+    #[test]
+    fn session_name_is_readable_without_a_full_parse() {
+        // 现场：整份 SDP 因为 channel-order 校验失败，但 `s=` 完好。
+        let text = "v=0\r\ns=NSP-flp01\r\nm=audio 5004 RTP/AVP 96\r\n";
+        assert_eq!(session_name(text).as_deref(), Some("NSP-flp01"));
+    }
+
+    #[test]
+    fn session_name_honours_the_sdp_placeholder_and_missing_line() {
+        assert_eq!(session_name("v=0\r\ns=-\r\n"), None);
+        assert_eq!(session_name("v=0\r\ns=\r\n"), None);
+        assert_eq!(session_name("v=0\r\nm=audio 5004 RTP/AVP 96\r\n"), None);
+    }
+
+    #[test]
+    fn session_name_strips_controls_and_truncates_on_char_boundaries() {
+        assert_eq!(session_name("s=ab\u{7}c\r\n").as_deref(), Some("abc"));
+        let long = format!("s={}\r\n", "x".repeat(MAX_SESSION_NAME_BYTES + 50));
+        assert_eq!(
+            session_name(&long).map(|name| name.len()),
+            Some(MAX_SESSION_NAME_BYTES)
+        );
+        // 多字节：截断必须落在字符边界上，不能产生半个汉字。
+        let cjk = format!("s={}\r\n", "汉".repeat(MAX_SESSION_NAME_BYTES));
+        let truncated = session_name(&cjk).expect("name");
+        assert!(truncated.len() <= MAX_SESSION_NAME_BYTES);
+        assert!(truncated.chars().all(|ch| ch == '汉'));
     }
 }

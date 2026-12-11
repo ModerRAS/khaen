@@ -30,6 +30,7 @@ use serde_json::{json, Map, Value};
 
 use khaen_aoip_aes67::input_profile::InputProfile;
 use khaen_aoip_aes67::sap::{SapMonitor, SapMonitorConfig};
+use khaen_aoip_aes67::sdp;
 
 use crate::api_error::{read_json_body, ApiError};
 use crate::system::RestartPolicy;
@@ -397,6 +398,28 @@ pub(crate) async fn put_input(State(state): State<Arc<DaemonState>>, body: Bytes
 }
 
 /// GET /api/aes67/sap
+/// 条目显示名：**不能依赖 profile 解析成功**。
+///
+/// profile 只是校验（通道顺序/编码/ptime…），它失败时 `s=` 依然在 SDP 原文里，
+/// 名字丢了用户就分不清这是谁的流（现场：`s=NSP-flp01` 显示成 `192.168.63.63:252d`）。
+/// 取不到名字才回落到 key。
+fn sap_entry_name(key: &str, sdp_text: &str, profile_name: Option<&str>) -> String {
+    profile_name
+        .map(str::to_string)
+        .or_else(|| sdp::session_name(sdp_text))
+        .unwrap_or_else(|| key.to_string())
+}
+
+/// 发送端 IP：SAP key 形如 `192.168.63.63:252d`。
+///
+/// 加法字段：让用户能对上「这条流是哪台机器发的」，取不到就是 null（不编）。
+fn sap_entry_origin(key: &str) -> Value {
+    key.split(':')
+        .next()
+        .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+        .map_or(Value::Null, |ip| Value::String(ip.to_string()))
+}
+
 pub(crate) async fn get_sap(State(state): State<Arc<DaemonState>>) -> Response {
     let hub = state.aes67();
     let body = match hub.sap_monitor() {
@@ -418,10 +441,12 @@ pub(crate) async fn get_sap(State(state): State<Arc<DaemonState>>) -> Response {
                         Ok(profile) => {
                             let profile_json = serde_json::from_str::<Value>(&profile.to_json())
                                 .unwrap_or(Value::Null);
-                            let name = profile.session_name.clone().unwrap_or_else(|| key.clone());
+                            let name =
+                                sap_entry_name(&key, &session.sdp, profile.session_name.as_deref());
                             json!({
                                 "key": key,
                                 "name": name,
+                                "origin": sap_entry_origin(&key),
                                 "sdp_sha256": sdp_sha256,
                                 "received_ms": session.received_ms,
                                 "announce_period_ms": session.announce_period_ms,
@@ -430,7 +455,9 @@ pub(crate) async fn get_sap(State(state): State<Arc<DaemonState>>) -> Response {
                         }
                         Err(error) => json!({
                             "key": key,
-                            "name": key,
+                            // 与成功路径同源：先看 SDP 的 `s=`，取不到才回落 key。
+                            "name": sap_entry_name(&key, &session.sdp, None),
+                            "origin": sap_entry_origin(&key),
                             "sdp_sha256": sdp_sha256,
                             "received_ms": session.received_ms,
                             "announce_period_ms": session.announce_period_ms,
@@ -521,5 +548,62 @@ mod tests {
         object.insert("unexpected".to_string(), json!(true));
         // 顶层未知字段目前忽略（只严格校验 config）；这里是记录性断言，不当作错误。
         assert!(parse_put_config(&object, engine()).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod sap_name_tests {
+    use super::{sap_entry_name, sap_entry_origin};
+    use serde_json::Value;
+
+    /// 现场复现：`s=NSP-flp01` 但 channel-order 数量对不上（profile 必然失败）。
+    /// 名字必须仍然可读——这正是用户看到「name 变成 key」的那条。
+    const BAD_ORDER_SDP: &str = "v=0\r\n\
+s=NSP-flp01\r\n\
+o=- 1 1 IN IP4 192.168.63.63\r\n\
+c=IN IP4 239.69.16.150/32\r\n\
+m=audio 5004 RTP/AVP 96\r\n\
+a=rtpmap:96 L24/48000/8\r\n\
+a=ptime:1\r\n\
+a=ts-refclk:ptp=IEEE1588-2008:0\r\n\
+a=fmtp:96 channel-order=SMPTE2110.(51,U03)\r\n";
+
+    #[test]
+    fn name_survives_a_profile_that_fails_to_parse() {
+        // 先确认这份 SDP 真的解析不了（否则这条测试就自我安慰了）。
+        assert!(
+            khaen_aoip_aes67::input_profile::InputProfile::from_sdp_text(BAD_ORDER_SDP).is_err(),
+            "这份 SDP 必须是失败样本"
+        );
+        assert_eq!(
+            sap_entry_name("192.168.63.63:252d", BAD_ORDER_SDP, None),
+            "NSP-flp01"
+        );
+    }
+
+    #[test]
+    fn name_falls_back_to_key_without_an_s_line() {
+        let sdp = BAD_ORDER_SDP.replace("s=NSP-flp01\r\n", "");
+        assert_eq!(
+            sap_entry_name("192.168.63.63:252d", &sdp, None),
+            "192.168.63.63:252d"
+        );
+    }
+
+    #[test]
+    fn profile_name_wins_when_the_profile_parsed() {
+        assert_eq!(
+            sap_entry_name("k", BAD_ORDER_SDP, Some("from-profile")),
+            "from-profile"
+        );
+    }
+
+    #[test]
+    fn origin_is_the_sender_ip_or_null() {
+        assert_eq!(
+            sap_entry_origin("192.168.63.63:252d"),
+            Value::String("192.168.63.63".to_string())
+        );
+        assert_eq!(sap_entry_origin("not-an-ip:1"), Value::Null);
     }
 }
