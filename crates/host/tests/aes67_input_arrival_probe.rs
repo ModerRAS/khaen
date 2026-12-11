@@ -150,7 +150,13 @@ fn arrival_timestamps_drive_probe_and_startup_raise() {
     assert_eq!(record.at_ns, 4_000_000_000);
     assert_eq!(input.underruns_after_decrease(), 0, "上调不进入下调归因");
 
-    // 进入稳态后再遇到一次 3 ms 的迟到尖峰：needed = 384 > 256 ⇒ Raise（一次到位）。
+    // 进入稳态后再遇到一次 3.5 ms 的**单包**迟到尖峰（T320a 起口径是 p2p）：
+    // 逐包偏差里这次尖峰表现为「本包 +3.000 ms、下一包 −2.667 ms」——下一包的到达时刻
+    // 早于尖峰包，host 的逐包探针用 saturating_sub 把负间隔截成 0，于是偏差 = −1 块，
+    // 所以窗口（20 个样本）p2p = 3.000 − (−2.667) = 5.667 ms
+    // ⇒ ceil(5.667 / 2.6667) = 3 块 + 1 块死区 = 4 块 = **512 帧**（256 → 512，一次到位）。
+    // 旧口径「只用窗口 max」只看到 3.000 ms ⇒ 2 块 + 1 = 3 块 = 384 帧；T320a 换成
+    // p2p（对首包锚点平移不变、把「先早后晚」的摆动也算进抖动跨度）后一致地偏保守一块。
     feed_range(&mut input, 40, 20, |index| {
         let spike = if index == 45 { 3_500_000u64 } else { 0 };
         nominal_arrival(index)
@@ -160,12 +166,12 @@ fn arrival_timestamps_drive_probe_and_startup_raise() {
     assert!(input.poll_adaptive_at(BLOCK as u64, BLOCK_NS, 5_100_000_000));
     let snapshot = input.adaptive_snapshot();
     assert_eq!(snapshot.adjustments, 2);
-    assert_eq!(snapshot.target_frames, 384);
+    assert_eq!(snapshot.target_frames, 512);
     let recent = input.recent_adjustments();
     assert_eq!(recent.len(), 2);
     let raise = recent.as_slice()[1];
     assert_eq!(raise.before_frames, 256);
-    assert_eq!(raise.after_frames, 384);
+    assert_eq!(raise.after_frames, 512);
     assert_eq!(raise.reason, Reason::Raise);
     assert_eq!(raise.at_ns, 5_100_000_000);
 }
