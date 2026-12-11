@@ -20,6 +20,12 @@ use std::net::Ipv4Addr;
 
 use khaen_host::aes67_input::{Aes67Input, Aes67InputConfig, BlockStatus, FeedOutcome};
 
+// 到达形态模型（造流器）在 `tests/support/`：T347 的 ASRC 场景复用**同一份**，保证两条路径
+// 跑的是同一条到达序列（`tests/` 下每个文件是独立测试 crate，不能直接 use 别的文件）。
+mod support;
+
+use support::FieldArrival;
+
 const PT: u8 = 98;
 const SSRC: u32 = 0x0bad_cafe;
 /// 现场 ptime = 2 ms @48k（与 128 帧块不是整数倍，这正是现场形态）。
@@ -414,69 +420,6 @@ fn lost_packet_hole_is_concealed_with_equal_silence() {
 // ---------------------------------------------------------------------------
 // 现场到达形态 + 10 ms 固定缓冲：发送端算术的回归判据
 // ---------------------------------------------------------------------------
-
-/// 现场到达形态模型（可复现、无外部依赖）。
-///
-/// 标称发送间隔严格 2 ms（500 pps）；到达延迟 = 一个有界的「尖峰 + 衰减」过程（网络/收包
-/// 路径的排队延迟），因此：
-/// - 平均到达间隔严格 2.000 ms（延迟过程有界 ⇒ 长期 Δdelay = 0）；
-/// - 单次到达间隔最大 2 ms + 4.538 ms = **6.538 ms**（现场实测最大值，且没有 >8 ms 的洞）；
-/// - 6% 的包带 0.4–1.45 ms 小尖峰（对应现场 p95 3.111 / p99 3.451 ms）；
-/// - 每 25000 个包左右一个 2.538–4.538 ms 大尖峰（对应现场 29661 包里只出现一次的
-///   max 6.538 ms —— 极值必须罕见，否则模型就不是现场了）；
-/// - 尖峰之后按 7/8 衰减：接下来几个包间隔 < 2 ms（接收侧成串到达），这正是现场
-///   「平均 500 pps」与「p50 略高于 2 ms」并存的形态。
-///
-/// 媒体速率 +0.2 ppm（发送端没有快慢）在 5 分钟里只累积约 3 帧（<1% 缓冲），这里不建模。
-struct FieldArrival {
-    state: u64,
-    rng: u64,
-}
-
-impl FieldArrival {
-    fn new() -> Self {
-        Self {
-            state: 0,
-            rng: 0x9e37_79b9_7f4a_7c15,
-        }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        // xorshift64*：确定性、无依赖。
-        let mut x = self.rng;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.rng = x;
-        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    fn next_f64(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
-    }
-
-    /// 下一个到达间隔（ns）：2 ms + Δdelay，Δ ∈ [-2 ms, +4.538 ms]，且延迟有界。
-    fn next_gap_ns(&mut self) -> u64 {
-        const NOMINAL_NS: i64 = 2_000_000;
-        const MAX_EXTRA_NS: u64 = 4_538_000;
-        let roll = self.next_f64();
-        let spike = if roll < 0.00004 {
-            // 每 25000 包一次的大尖峰：对应现场 max 6.538 ms（29661 包出现 1 次）。
-            2_538_000 + (self.next_f64() * 2_000_000.0) as u64
-        } else if roll < 0.06004 {
-            // 6% 小尖峰：对应现场 p95 3.111 / p99 3.451 ms。
-            900_000 + (self.next_f64() * 550_000.0) as u64
-        } else {
-            0
-        };
-        let decayed = self.state * 7 / 8;
-        let target = (decayed + spike).min(MAX_EXTRA_NS);
-        let delta = target as i64 - self.state as i64;
-        self.state = target;
-        let gap = NOMINAL_NS + delta;
-        u64::try_from(gap.max(200_000)).expect("gap")
-    }
-}
 
 /// 一次「现场到达形态」仿真的结果（5 分钟、500 pps、0.12% 丢包）。
 struct FieldRun {

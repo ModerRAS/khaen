@@ -50,8 +50,11 @@
 //! - 欠载块仍然计入 [Aes67InputStats::underruns]（**按块**计数，语义不变），
 //!   [Aes67InputStats::media_credit_frames] 给出"输出时间轴领先媒体时间轴"的净帧数。
 //!
-//! ASRC 路径不变：它按 `input_frames_next()` 固定输入块喂重采样器、由 fill 控制器吸收
-//! 漂移（见下文 ASRC 一节），本任务的解耦只作用于原路径（`KHAEN_ASRC=off`，现场 fixed 模式）。
+//! ASRC 路径（T347 起）用**同一套口径**（见下文 ASRC 一节）：它仍按 `input_frames_next()`
+//! 固定输入块喂重采样器、仍由 fill 控制器吸收漂移，但这一块输入是**拼**出来的 ——
+//! 真实可用媒体 + 丢包空洞的等长补位静音 + 「真的还没到」的补 0，媒体游标只前进前两者。
+//! 旧的「缺帧补 0 之后照样 `advance_read(need)`」等于把没到达的媒体一起烧掉：ASRC 打开后
+//! underruns 又回到 ~110 次/分钟（T343 只修了原路径，而生产配置是 `KHAEN_ASRC=poly`）。
 //!
 //! # 与引擎的接线
 //!
@@ -73,8 +76,14 @@
 //! - 播放游标明显超前（连续 late，例如欠载后游标继续前进或发送端时间线台阶）时，按
 //!   当前包重建时间线并累计 [Aes67InputStats::reanchors]；小范围乱序仍按 late 丢弃。
 //! - ASRC 处理失败时本块自动回退到原输入路径并累计 [Aes67InputStats::asrc_bypasses]，
-//!   fail-closed 语义不变（欠载仍整块静音、不输出半块）；换流（SSRC/时间戳跳变）会 reset
-//!   重采样器与控制环路并重新尝试启用。
+//!   fail-closed 语义不变（失败时游标/计数一帧都不提交，回退拿到的环状态与失败前一致）；
+//!   换流（SSRC/时间戳跳变）会 reset 重采样器与控制环路并重新尝试启用；
+//! - **T347：输入块拼装（不偷媒体 + 等长补位）**。重采样器每块要 `input_frames_next()` 帧
+//!   输入，这一块按「真实可用媒体 → 丢包空洞的等长静音（丢多少补多少）→ 剩余补 0」拼成，
+//!   媒体游标只前进前两者。因此 `silence_inserted_frames` / `hole_concealed_frames` /
+//!   `hole_skipped_frames` / `media_credit_frames` 在 ASRC 开启时同样真实更新（按**喂进
+//!   重采样器的帧**计：输出块恒为 block_frames，输入帧数随比率变化，两者只差 ppm 级）；
+//!   比率环与 `target_fill_frames` 语义**未改动**，变的只是「喂进去的样本从哪来」。
 //!
 //! 启用且未 bypass 时 [Aes67InputStats::asrc] 暴露 `input.asrc` 快照（enabled/ratio_ppm/
 //! ppm_estimate/fill_frames/last_error）；rt-host 的 status 写盘函数负责把它序列化。
@@ -561,16 +570,20 @@ pub struct BlockOutcome {
     /// 其余被静音补齐）。
     ///
     /// 口径：`frames + silence_frames = block_frames`（Warmup 除外，它整块静音且不算欠载）。
+    /// **ASRC 路径（T347）例外**：那一块输出恒为 block_frames 帧、输入为 `input_frames_next()`
+    /// 帧，这三项按**喂进重采样器的媒体帧域**报，所以和是 `input_frames_next()`（与
+    /// block_frames 只差重采样比率的 ppm 级）。
     pub frames: usize,
     /// 本块用静音输出的帧数（Warmup = block_frames；Filled/Underrun = block_frames − 媒体帧）。
     ///
-    /// 其中一部分是「已确认丢失空洞的等长补位」（见 `concealed_frames`），其余是欠载补齐。
+    /// 其中一部分是「已确认丢失空洞的等长补位」（见 `concealed_frames`），其余是欠载补齐
+    /// （真的没到）。ASRC 路径按喂进重采样器的帧计（见 `frames`）。
     pub silence_frames: usize,
     /// 本块静音里属于**已确认丢失空洞**的帧数（0 = 没有丢包空洞经过本块）。
     ///
     /// 口径：`concealed_frames <= silence_frames`。丢多少补多少 ⇒ 时间轴对齐、缓冲水位不变；
     /// 累计值见 [Aes67InputStats::hole_concealed_frames]，不改变
-    /// [Aes67InputStats::media_credit_frames]。
+    /// [Aes67InputStats::media_credit_frames]。ASRC 路径（T347）同口径，按喂进重采样器的帧计。
     pub concealed_frames: usize,
     /// 累积统计快照（含 jitter_fill 当前水位；Copy，不分配）。
     pub stats: Aes67InputStats,
@@ -1232,13 +1245,16 @@ pub struct Aes67InputStats {
     pub session_started_unix_ms: u64,
     /// 欠载块数（每次 fill_block 环内连续可用帧不足一块即 +1；**按块**计数，语义不变）。
     ///
-    /// T343 之后欠载块不再整块静音：块内先放实际可用媒体、其余静音补齐。
+    /// T343 之后欠载块不再整块静音：块内先放实际可用媒体、其余静音补齐。ASRC 路径（T347）
+    /// 同口径：只有「重采样器要的 `input_frames_next()` 帧里真有没到的帧」才计一次。
     pub underruns: u64,
     /// 输出里用静音补上的帧数（累计；预填暖机块不计）：欠载补齐 + 丢包空洞的等长补位。
     ///
-    /// 口径：`silence_inserted_frames = Σ(block_frames − 本块媒体帧)`。它与
+    /// 口径：`silence_inserted_frames = Σ(块长 − 本块媒体帧)`。它与
     /// [Aes67InputStats::hole_concealed_frames] 的差 = **真的没到**（欠载）造成的静音；
     /// 现场两者一起读就能分开「网络丢包（该补）」与「缓冲不够（该加延迟）」。
+    /// ASRC 路径（T347）按**喂进重采样器的帧**计（块长 = `input_frames_next()`）——输出块恒为
+    /// block_frames，两者只差重采样比率的 ppm 级，因此这条差式在两条路径上同一个读法。
     pub silence_inserted_frames: u64,
     /// 已确认丢失空洞的**等长静音补位**帧数（累计；属于 `silence_inserted_frames` 的一部分）。
     ///
@@ -1256,7 +1272,7 @@ pub struct Aes67InputStats {
     ///
     /// 口径：`media_credit_frames = Σ欠载补齐静音 − Σ环满滑动丢掉的帧`（本会话）。
     /// 等长补位（[Aes67InputStats::hole_concealed_frames]）**不**计入：补位让两条时间轴一起走，
-    /// 相对位置不变。
+    /// 相对位置不变。ASRC 路径（T347）同口径：只有「补 0 且没推进媒体游标」的帧算欠账。
     /// - `> 0` = 输出时间轴领先媒体时间轴（缺的媒体后来到了，环里多攒了同样多 = 多出的延迟）；
     /// - `= 0` = 两条时间轴对齐；
     /// - `< 0` = 媒体游标反而领先（丢了还没播的媒体，例如环满滑动）。
@@ -1349,8 +1365,8 @@ pub struct RxGapStats {
     pub packets_after_gap_max: u32,
     /// 星期打开期间（含收尾突发）被判 late 的包数：一次空洞造成的连锁规模。
     pub late_drops_in_gap: u64,
-    /// 一次游标前进的最大帧数（ASRC = `input_frames_next()`；原路径 = 块长或
-    /// 「本块媒体 + 跨过的丢包空洞」；环满滑动只记滑动量）。
+    /// 一次游标前进的最大帧数（原路径 = 块长或「本块媒体 + 跨过的丢包空洞」；ASRC 路径 =
+    /// 「本块媒体 + 跨过的丢包空洞」≤ `input_frames_next()`；环满滑动只记滑动量）。
     pub read_advance_max_frames: u64,
     /// 最近一次读游标前进的帧数。
     pub read_advance_last_frames: u64,
@@ -2433,7 +2449,8 @@ impl Aes67Input {
     /// 欠载时先用实际可用媒体、其余静音补齐（T343：媒体游标只前进实际可用帧，不再因为
     /// 「块必须满」烧掉还没到达的媒体，见模块文档「欠载：媒体时间轴与输出时间轴解耦」）。
     ///
-    /// 启用 ASRC 时走重采样路径（固定输出 block_frames 帧、输入帧数随比率变化）；
+    /// 启用 ASRC 时走重采样路径（固定输出 block_frames 帧、输入帧数随比率变化）；T347 起这条
+    /// 路径的输入块同样按「媒体 + 等长补位 + 补 0」拼装，媒体游标不越过还没到达的媒体。
     /// ASRC 处理失败时本块自动回退原路径并累计 asrc_bypasses（fail-closed 语义不变）。
     ///
     /// 实时约束：不分配、不加锁、不做 IO、不 panic。
@@ -2482,7 +2499,7 @@ impl Aes67Input {
         // T343：预填阶段如果游标卡在**已确认丢失**的空洞上，先跨过去（丢包不是要等的东西）；
         // 没有这一步，一次启动期的丢包就会让连续水位冻结、预填门永远等不到干净的一块媒体。
         // 预填完成后不再「跨过」：空洞按**等长静音**补上，媒体时间轴跟着输出一起走
-        // （见 fill_block_legacy），这样缓冲水位/延迟都不会被丢包偷走。
+        // （见 fill_block_legacy / fill_block_asrc），这样缓冲水位/延迟都不会被丢包偷走。
         if !self.prefill_done {
             self.skip_hole_during_prefill();
         }
@@ -2567,10 +2584,29 @@ impl Aes67Input {
         outcome
     }
 
-    /// ASRC 路径：从抖动环取 `input_frames_next()` 帧（缺帧补 0），固定输出一块。
+    /// ASRC 路径：把 `input_frames_next()` 帧输入**拼**成「真实媒体 + 等长补位 + 补 0」，
+    /// 固定输出一块（T347：与 legacy 同口径，媒体游标不越过还没到达的媒体）。
     ///
-    /// 欠载（环内连续帧不足）时仍推进重采样器（缺帧按静音），但整块输出静音并计 underruns，
-    /// 与原有"不输出半块"的欠载语义一致；返回 Err 表示 ASRC 自身失败（调用方回退原路径）。
+    /// 拼块顺序就是优先级：
+    /// 1. 环里连续可用的媒体（`written_upto − read_frame`）：真的喂给重采样器，游标前进同样的帧数；
+    /// 2. 游标卡在**已确认丢失**的空洞上（[Self::hole_len_at]）：喂等长静音并推进游标，计入
+    ///    [Aes67InputStats::hole_concealed_frames]（丢多少补多少，媒体时间轴跟着输出时钟走，
+    ///    与 legacy 完全同一口径）；
+    /// 3. 两者都不够 `input_frames_next()`：剩下的帧补 0 但**不推进游标**（媒体还没到，不能偷），
+    ///    计入 [Aes67InputStats::silence_inserted_frames] 与
+    ///    [Aes67InputStats::media_credit_frames]（输出时间轴领先媒体时间轴）。
+    ///
+    /// 为什么必须这样拼：rubato `Async`（FixedAsync::Output）按 `input_frames_next()` 吃固定
+    /// 输入块、固定输出 `block_frames` 帧，本层没有「喂半块」的 API。旧实现把缺的帧补 0 之后
+    /// 照样 `advance_read(need)`，等于连同没到达的媒体一起烧掉 —— 随后正常到达的包全被判
+    /// `late`、连续 late 触发重锚清环，形成「欠载 → late → 重锚 → 水位更低 → 更多欠载」的
+    /// 自持回路（现场 110 次/分钟；T343 只修了原路径，而生产配置是 `KHAEN_ASRC=poly`）。
+    ///
+    /// 比率环与目标水位（[AsrcState::target_fill_frames]、`update_fill`）**一个字都没改**：
+    /// 控制器看到的仍是「消费后的连续水位」，变的只是喂进重采样器的样本从哪来。
+    ///
+    /// 返回 Err 表示 ASRC 自身失败（调用方回退原路径）。**失败时一帧都不提交**：游标与计数都在
+    /// `process()` / `update_fill()` 成功之后才落地，回退路径拿到的环状态与失败前一致。
     fn fill_block_asrc(
         &mut self,
         state: &mut AsrcState,
@@ -2578,46 +2614,96 @@ impl Aes67Input {
         now_ns: u64,
     ) -> Result<BlockOutcome, AsrcError> {
         let need = state.asrc.input_frames_next();
-        let capacity = self.capacity;
-        if need > capacity {
+        let capacity = self.capacity as u64;
+        if need > self.capacity {
             return Err(AsrcError::Process("input chunk exceeds jitter ring"));
         }
         let channels = self.config.channels;
-        let available = self
-            .written_upto
-            .saturating_sub(self.read_frame)
-            .min(capacity as u64) as usize;
-        let frames_in_ring = available.min(need);
+        let mask = self.mask;
+        let read_before = self.read_frame;
+        // 本地游标（**不改 self**）：ASRC 失败要能整块回退，重采样器没成功就不许消耗媒体。
+        let mut cursor = read_before;
+        let mut watermark = self.written_upto;
+        let mut position = 0usize;
+        let mut media = 0usize;
+        let mut concealed = 0usize;
         {
             let input = state.asrc.input_mut();
-            for frame in 0..frames_in_ring {
-                let position = ((self.read_frame + frame as u64) & self.mask as u64) as usize;
-                let source = position * channels;
+            while position < need {
+                let available = watermark.saturating_sub(cursor).min(capacity) as usize;
+                let take = available.min(need - position);
+                if take > 0 {
+                    for frame in 0..take {
+                        let slot = ((cursor + frame as u64) & mask as u64) as usize;
+                        let source = slot * channels;
+                        let destination = position + frame;
+                        for channel in 0..channels {
+                            input.channel_mut(channel)[destination] =
+                                self.samples[source + channel];
+                        }
+                    }
+                    cursor += take as u64;
+                    position += take;
+                    media += take;
+                }
+                if position == need {
+                    break;
+                }
+                // 连续可用媒体用完了：先看游标是不是卡在「已确认丢失」的空洞上（丢多少补多少
+                // 静音、时间轴照常走），不是的话说明媒体真的还没到 → 补 0、游标不动。
+                let Some(hole) = self.hole_len_at(cursor, self.written_max) else {
+                    break;
+                };
+                let patch = (hole as usize).min(need - position);
                 for channel in 0..channels {
-                    input.channel_mut(channel)[frame] = self.samples[source + channel];
+                    input.clear_range(channel, position, position + patch);
+                }
+                cursor += patch as u64;
+                position += patch;
+                concealed += patch;
+                // 洞后面那一帧是有效的：连续水位必须立刻跟上，否则下一块会把「游标处有效、
+                // 水位 == 游标」看成假欠载（与 legacy 的 advance_watermark 同一处理）。
+                self.scan_watermark(cursor, &mut watermark);
+            }
+            if position < need {
+                // 媒体真的还没到：剩下的补 0，**游标不动**（不偷还没到达的媒体）。
+                for channel in 0..channels {
+                    input.clear_range(channel, position, need);
                 }
             }
-            for channel in 0..channels {
-                input.clear_range(channel, frames_in_ring, need);
-            }
         }
+        let pad = need - position;
         let outcome = state.asrc.process()?;
         if outcome.output_frames != self.config.block_frames {
             return Err(AsrcError::Process("resampler output size mismatch"));
         }
-        // 媒体时间前进 need 帧（缺帧按静音补；游标照常前进，不倒退）。
-        //
-        // T343 边界（**解释性决定**）：ASRC 路径保持原语义不动 —— 重采样器每块按
-        // `input_frames_next()` 消费固定输入块、由 fill 控制器吸收漂移（feed 水位高就加速
-        // 抽干）；把游标收窄到「真的到的那部分」会与重采样器的输入相位脱节，属于 ASRC 的
-        // 设计而不是欠载语义，本任务不碰（现场是 KHAEN_ASRC=off 的原路径）。
-        self.advance_read(need as u64);
-        self.note_read_advance(need as u64);
-        let fill = self
-            .written_upto
-            .saturating_sub(self.read_frame)
-            .min(capacity as u64) as usize;
+        // 控制器反馈量：**消费后**的连续水位（与旧实现同值：旧实现也是 advance 之后取
+        // jitter_fill()）。这里用本地游标算，好在 update_fill 失败时还没提交任何状态。
+        let fill = watermark.saturating_sub(cursor).min(capacity) as usize;
         state.asrc.update_fill(fill)?;
+        // ---- 到这里 ASRC 已经成功：提交游标与记账（失败路径一帧都没动）----
+        if cursor > read_before {
+            self.advance_read(cursor - read_before);
+            self.advance_watermark();
+        }
+        self.note_read_advance(self.read_frame.saturating_sub(read_before));
+        if concealed > 0 {
+            self.note_hole_concealed(u64::try_from(concealed).unwrap_or(u64::MAX));
+        }
+        if pad > 0 {
+            let pad_frames = u64::try_from(pad).unwrap_or(u64::MAX);
+            self.stats.silence_inserted_frames = self
+                .stats
+                .silence_inserted_frames
+                .saturating_add(pad_frames);
+            self.media_credit_frames = self
+                .media_credit_frames
+                .saturating_add(i64::try_from(pad).unwrap_or(i64::MAX));
+        }
+        self.stats.frames_filled = self
+            .stats
+            .frames_filled
+            .saturating_add(u64::try_from(media).unwrap_or(u64::MAX));
         // T319：ASRC 运行状态（每秒最多一条；没有时钟就不记，不伪造时刻）。
         if self.input_probe && !state.asrc.is_bypassed() && self.snapshot.probe_asrc_due(now_ns) {
             let status = state.asrc.status(fill);
@@ -2628,21 +2714,14 @@ impl Aes67Input {
                 fill_frames: fill as u64,
             });
         }
-        if frames_in_ring < need {
-            // 欠载：out 已预先清零，整块静音（不输出半块）。
+        // 真的没到（不是丢包）：按块计一次欠载（与原路径同口径）。重采样器输出照常给出
+        // （媒体部分是真的），调用方按 status 决定是否整块硬静音；媒体游标**不**往前
+        // 走 pad 帧 —— 那些帧还没到，等它们到了下一块再取。
+        if pad > 0 {
             self.stats.underruns = self.stats.underruns.saturating_add(1);
             self.snapshot.note_underrun();
             // 自适应控制器的失败记忆/欠载抬升证据（关闭时零成本）。
             self.adaptive.note_underrun(now_ns);
-            return Ok(BlockOutcome {
-                status: BlockStatus::Underrun,
-                frames: 0,
-                // ASRC 欠载：整块静音（重采样器输出被丢弃）——沿用旧语义，不计原路径口径的
-                // silence_inserted_frames（见字段文档）。
-                silence_frames: self.config.block_frames,
-                concealed_frames: 0,
-                stats: self.stats(),
-            });
         }
         let output = state.asrc.output();
         let out_channels = self.config.output_channels;
@@ -2652,15 +2731,18 @@ impl Aes67Input {
                 out[destination + usize::from(slot)] = output.channel(rtp_channel)[frame];
             }
         }
-        self.stats.frames_filled = self
-            .stats
-            .frames_filled
-            .saturating_add(self.config.block_frames as u64);
+        // 输出块恒为 block_frames 帧（输出时间轴）；下面三项按**喂进重采样器的帧**（媒体帧域）
+        // 报：frames + silence_frames = input_frames_next()，与 block_frames 只差比率 ppm。
+        // 媒体→静音的交界由插值器平滑，所以这里不假装能量出「第几帧开始是纯静音」。
         Ok(BlockOutcome {
-            status: BlockStatus::Filled,
-            frames: self.config.block_frames,
-            silence_frames: 0,
-            concealed_frames: 0,
+            status: if pad > 0 {
+                BlockStatus::Underrun
+            } else {
+                BlockStatus::Filled
+            },
+            frames: media,
+            silence_frames: need - media,
+            concealed_frames: concealed,
             stats: self.stats(),
         })
     }
@@ -2774,30 +2856,52 @@ impl Aes67Input {
     /// 游标正卡在一个**已确认丢失**的空洞上时，返回这段空洞的帧数（[None] = 不是空洞）。
     ///
     /// 判据：
-    /// 1. 洞之后已经写过 ≥ 一块媒体（`written_max − read_frame >= block_frames`）：连一整块
+    /// 1. 洞之后已经写过 ≥ 一块媒体（`written_max − cursor >= block_frames`）：连一整块
     ///    都到了，说明卡住的是**确实丢了**的帧，而不是还在路上的包（晚到/重排）；
-    /// 2. 从 `read_frame` 起找下一个有效帧：找到 ⇒ 空洞长度就是这段无效帧数（**精确值，不猜**）。
+    /// 2. 从 `cursor` 起找下一个有效帧：找到 ⇒ 空洞长度就是这段无效帧数（**精确值，不猜**）。
     ///
     /// 为什么需要它：`written_upto` 是**连续**水位，一次真丢包就会让它在空洞处永久冻结。
     /// 丢了 96 帧就补 96 帧静音（时间轴照常走），否则要么水位冻结退化成永久静音，要么
     /// 跳过这 96 帧（= 把延迟白送 2 ms，缓冲会被一点点抽干）。2026-12-01 现场链
     /// （边界包 → 水位冻结 → 连锁溢出 → 重锚清环）与本次 5 分钟仿真都指向这一条。
-    fn hole_len_at_cursor(&self) -> Option<u64> {
+    ///
+    /// 为什么带 `cursor` 参数：ASRC 路径（T347）拼块时游标是**本地**变量（ASRC 失败要能整块
+    /// 回退，一帧都不提交），判据本身与读写 `self.read_frame` 的原路径完全一致。
+    fn hole_len_at(&self, cursor: u64, written_max: u64) -> Option<u64> {
         let block = self.config.block_frames as u64;
-        let beyond = self.written_max.saturating_sub(self.read_frame);
+        let beyond = written_max.saturating_sub(cursor);
         if beyond < block {
             return None;
         }
         // 只在环窗口内找（跨过一个整环的空洞没有可比长度：那说明时间轴本身错了，交给重锚路径）。
         let limit = beyond.min(self.capacity as u64);
         let mut hole = 0u64;
-        while hole < limit && !self.valid_bit(self.read_frame + hole) {
+        while hole < limit && !self.valid_bit(cursor + hole) {
             hole += 1;
         }
         if hole == 0 || hole >= limit {
             return None;
         }
         Some(hole)
+    }
+
+    /// 播放游标处是不是**已确认丢失**的空洞；是则返回洞长（[Self::hole_len_at] 的游标版）。
+    fn hole_len_at_cursor(&self) -> Option<u64> {
+        self.hole_len_at(self.read_frame, self.written_max)
+    }
+
+    /// [Self::advance_watermark] 的**本地游标**版本：从 `*watermark` 起扫连续有效帧。
+    ///
+    /// ASRC 路径（T347）拼块阶段不许改 `self`（ASRC 失败要能整块回退），但跨过空洞之后连续
+    /// 水位必须立刻接上：否则下一块会把「游标处有效、水位 == 游标」看成假欠载。
+    fn scan_watermark(&self, cursor: u64, watermark: &mut u64) {
+        if *watermark < cursor {
+            *watermark = cursor;
+        }
+        let limit = cursor.saturating_add(self.capacity as u64);
+        while *watermark < limit && self.valid_bit(*watermark) {
+            *watermark += 1;
+        }
     }
 
     /// 预填阶段：游标卡在**已确认丢失**的空洞上时就跨过去（返回跨过的帧数；0 = 没有洞）。
@@ -3050,7 +3154,8 @@ impl Aes67Input {
     ///
     /// T343 之后本函数**不再**承担「欠载把水位拖到游标」的职责：正常消费与欠载只消费
     /// 已经连续写入的帧，水位不动；只有「声明这段帧永久不再等」时水位才跟上游标：
-    /// 预填阶段跨过的丢包空洞、环满滑动、ASRC 固定输入块。
+    /// 预填阶段跨过的丢包空洞、环满滑动。ASRC 路径（T347）也只前进「真的喂进重采样器的
+    /// 媒体 + 跨过的空洞」，不再按 `input_frames_next()` 抢跑。
     fn advance_read(&mut self, frames: u64) {
         let end = self.read_frame.saturating_add(frames);
         self.clear_valid(self.read_frame, frames);
@@ -3487,16 +3592,19 @@ mod asrc_unit_tests {
         assert_eq!(input.stats().asrc_bypasses, 1);
     }
 
-    /// ASRC 路径同样会在欠载后把 read_frame 推前；旧时间戳包仍会 late，
-    /// 连续 4 个后才重锚。这个测试锁定“ASRC 吸收漂移，但不吸收断流时间线”的边界。
+    /// T347：ASRC 路径欠载**不再把 read_frame 推前**（旧行为是 advance_read(need)），
+    /// 因此欠载之后接着媒体时间轴喂的包不会被判 late，也不会触发重锚清环。
+    ///
+    /// 旧测试（asrc_underrun_still_late_reanchors）锁定的是被本任务推翻的语义，
+    /// 现在按新语义重写：欠载 = 媒体游标不动 + 记账真实更新。
     #[test]
-    fn asrc_underrun_still_late_reanchors() {
+    fn asrc_underrun_does_not_advance_the_media_cursor() {
         let mut input =
             Aes67Input::new_with_asrc(config(), Some(Interpolation::Poly)).expect("input");
         let packet_frames = input.config().block_frames;
         let samples = vec![0i32; packet_frames * input.config().channels];
 
-        // 先喂 4 包，满足 ASRC 的预填目标（2 x block_frames）。
+        // 先喂 4 包 = 512 帧（= 环容量），满足 ASRC 的预填目标（2 x block_frames）。
         for index in 0..4u16 {
             let timestamp = u32::from(index) * packet_frames as u32;
             let packet = tests_packet(index, timestamp, &samples);
@@ -3506,52 +3614,74 @@ mod asrc_unit_tests {
             ));
         }
         let mut out = vec![0.0f32; input.samples_per_block()];
-        assert_eq!(input.fill_block(&mut out).status, BlockStatus::Filled);
-
-        // 不再喂包，让 ASRC 路径连续欠载；read_frame 会继续前进。
-        let threshold = input.late_reanchor_threshold();
-        for _ in 0..64 {
-            if input.read_frame > 2 * threshold {
+        // 把 512 帧媒体真的播完：一块块取，第一次真欠载就停。
+        let mut drained = 0u64;
+        loop {
+            let outcome = input.fill_block(&mut out);
+            if outcome.status == BlockStatus::Underrun {
                 break;
             }
-            let _ = input.fill_block(&mut out);
+            assert_eq!(outcome.status, BlockStatus::Filled, "{outcome:?}");
+            drained += 1;
+            assert!(drained < 16, "512 帧媒体应该在 4~5 块内播完");
         }
-        assert!(
-            input.read_frame > 2 * threshold,
-            "read_frame={} threshold={}",
-            input.read_frame,
-            threshold
+        assert_eq!(
+            input.cursor_state().0,
+            4 * packet_frames as u64,
+            "媒体一帧不丢：游标停在收到的媒体末尾"
         );
-        let read_before = input.read_frame;
+        let (read_before, written_before) = (input.read_frame, input.written_upto);
+        let underruns_before = input.stats().underruns;
 
-        // 4 个连续旧时间戳包：前 3 个 late，第 4 个重锚。
-        for sequence in 4..7u16 {
-            let packet = tests_packet(sequence, 0, &samples);
-            assert!(matches!(
-                input.feed_packet(&packet),
-                Ok(FeedOutcome::Late { .. })
-            ));
+        // 不再喂包：连续 6 次欠载，媒体游标一帧都不许动。
+        for underrun in 0..6 {
+            let outcome = input.fill_block(&mut out);
+            assert_eq!(outcome.status, BlockStatus::Underrun, "underrun {underrun}");
+            assert_eq!(
+                outcome.frames, 0,
+                "环里没有媒体：本块一帧真实媒体都没喂进去"
+            );
+            assert!(
+                outcome.silence_frames > 0,
+                "ASRC 块的静音帧按喂进重采样器的帧报：{outcome:?}"
+            );
+            assert_eq!(outcome.concealed_frames, 0, "这里没有丢包空洞");
         }
-        let packet = tests_packet(7, 0, &samples);
-        assert!(matches!(
-            input.feed_packet(&packet),
-            Ok(FeedOutcome::Reanchored { .. })
-        ));
-        assert!(input.read_frame < read_before);
-        assert_eq!(input.stats().late, 3);
-        assert_eq!(input.stats().reanchors, 1);
+        assert_eq!(
+            (input.read_frame, input.written_upto),
+            (read_before, written_before),
+            "T347：欠载不推进媒体游标（旧行为 = 每块 +input_frames_next()）"
+        );
+        let stats = input.stats();
+        assert_eq!(stats.underruns, underruns_before + 6);
+        let starved = stats
+            .silence_inserted_frames
+            .saturating_sub(stats.hole_concealed_frames);
+        assert!(starved > 0, "欠载补齐静音必须真的记到账上");
+        assert_eq!(
+            stats.media_credit_frames,
+            i64::try_from(starved).unwrap_or(i64::MAX),
+            "净欠账 = 欠载补齐静音（ASRC 路径也要真实更新，不许恒 0）"
+        );
+        assert_eq!(stats.hole_concealed_frames, 0, "这里没有丢包空洞");
+        assert_eq!(stats.late, 0, "欠载本身不产生 late");
+        assert_eq!(stats.reanchors, 0);
+        assert_eq!(stats.session_index, 0, "没有 late 连击就不该重锚清环");
+
+        // 恢复：接着**媒体时间轴**（512 起）喂 4 包，必须全部 Accepted（旧行为：全 late）。
+        for index in 4..8u16 {
+            let timestamp = u32::from(index) * packet_frames as u32;
+            let packet = tests_packet(index, timestamp, &samples);
+            assert!(
+                matches!(input.feed_packet(&packet), Ok(FeedOutcome::Accepted { .. })),
+                "T347：欠载后恢复包不许因为游标被推前而判 late（seq={index}）"
+            );
+        }
+        assert_eq!(input.stats().late, 0);
         assert_eq!(input.stats().asrc_bypasses, 0);
         assert!(input.asrc_enabled());
         assert!(input.asrc_status().is_some());
-
-        // 重锚后喂 3 包（0 已被第 4 个旧包接受，再补 128/256），应恢复输出。
-        for (sequence, timestamp) in [(8u16, 128u32), (9, 256), (10, 384)] {
-            let packet = tests_packet(sequence, timestamp, &samples);
-            assert!(matches!(
-                input.feed_packet(&packet),
-                Ok(FeedOutcome::Accepted { .. })
-            ));
-        }
+        // 媒体回来了：下一块必须重新是 Filled（欠载不改变时间线，环里立即有整整一块）。
         assert_eq!(input.fill_block(&mut out).status, BlockStatus::Filled);
     }
 
