@@ -110,8 +110,9 @@ fn stream(
     }
 }
 
+/// 显式关掉输入事件探针（T319）：测试不依赖进程环境变量，零分配门禁覆盖的就是关闭态。
 fn make_bus(streams: Vec<Aes67InputConfig>) -> Aes67InputBus {
-    Aes67InputBus::new_with_asrc(streams, None).expect("bus")
+    Aes67InputBus::new_with_asrc_and_probe(streams, None, false).expect("bus")
 }
 
 fn fill(bus: &mut Aes67InputBus) -> (usize, Vec<f32>) {
@@ -295,6 +296,9 @@ fn bus_feed_and_fill_do_not_allocate_after_construction() {
     bus.feed_packet(0, &packet_a).expect("a");
     bus.feed_packet(1, &packet_b).expect("b");
 
+    // T319：探针关闭态也必须零分配（关闭时热路径只多一次 bool 判断）。
+    assert!(!bus.probe_enabled(), "本测试覆盖的必须是探针关闭态");
+
     // **第一次 fill_block 也在计量窗口内**（回归覆盖 eeb5415：诊断开关曾在该路径里
     // 惰性 `std::env::var` 分配 String，导致首块分配；现在开关在构造期读入 bool）。
     let before = allocation_count();
@@ -302,4 +306,58 @@ fn bus_feed_and_fill_do_not_allocate_after_construction() {
     bus.fill_block(&mut out).expect("fill");
     bus.fill_block(&mut out).expect("fill again");
     assert_eq!(allocation_count(), before, "RT feed/fill must not allocate");
+}
+
+/// T319：探针**开启**时 feed/fill 同样零分配（事件环在构造期一次分配，热路径只写预分配槽位）。
+#[test]
+fn bus_feed_and_fill_with_probe_on_do_not_allocate() {
+    let mut bus = Aes67InputBus::new_with_asrc_and_probe(
+        vec![
+            stream(2, 4, 128, &[0, 1], PT_A, 5004),
+            stream(2, 4, 128, &[2, 3], PT_B, 5006),
+        ],
+        None,
+        true,
+    )
+    .expect("bus");
+    assert!(bus.probe_enabled());
+    // 预分配全部包与输出缓冲：计量窗口内只做喂包/取块。
+    let packets_a: Vec<Vec<u8>> = (0..200u16)
+        .map(|index| {
+            packet(
+                PT_A,
+                index,
+                u32::from(index) * 256,
+                0x1111_1111,
+                &[0.25; 256],
+            )
+        })
+        .collect();
+    let packets_b: Vec<Vec<u8>> = (0..200u16)
+        .map(|index| {
+            packet(
+                PT_B,
+                index,
+                u32::from(index) * 256,
+                0x2222_2222,
+                &[0.5; 256],
+            )
+        })
+        .collect();
+    let mut out = vec![0.0f32; bus.samples_per_block()];
+    bus.feed_packet(0, &packets_a[0]).expect("warmup a");
+    bus.feed_packet(1, &packets_b[0]).expect("warmup b");
+    let _ = bus.fill_block_at(&mut out, 1_000).expect("warmup fill");
+    let before = allocation_count();
+    for index in 1..packets_a.len() {
+        let at_ns = 2_000 + index as u64 * 1_000_000;
+        bus.feed_packet_at(0, &packets_a[index], at_ns).expect("a");
+        bus.feed_packet_at(1, &packets_b[index], at_ns).expect("b");
+        bus.fill_block_at(&mut out, at_ns).expect("fill");
+    }
+    assert_eq!(
+        allocation_count(),
+        before,
+        "探针开启时 RT feed/fill 也不得分配"
+    );
 }

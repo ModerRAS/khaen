@@ -1111,6 +1111,9 @@ mod app {
     /// `stream_id` 为 null 的原因（只有测试入口会缺启动输入表）。
     pub(crate) const INPUT_STREAM_ID_REASON: &str =
         "the status file was written without the startup input table, so this stream cannot be identified";
+    /// `input_streams[].probe.enabled` 为 null 的原因（只有测试/旧入口不带输入快照）。
+    pub(crate) const INPUT_EVENT_PROBE_ABSENT_REASON: &str =
+        "the status file was written without the runtime's input snapshot (test/legacy entry), so the input event probe state is unknown rather than off";
 
     /// 到达偏差探针的只读视图（毫秒；负 = 早到）。
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1159,6 +1162,8 @@ mod app {
         pub recent_adjustments: Vec<AdjustmentView>,
         /// "最近一次下调"期间发生的欠载块数（fixed 恒 0）。
         pub underruns_after_decrease: u64,
+        /// 输入事件探针快照（T319；关闭时 enabled == false、events 为空）。
+        pub input_probe: khaen_host::input_probe::InputProbeSnapshot,
     }
 
     /// 调整原因 → 稳定字符串（与 `input_buffers[].adjustments[].reason` 契约一致）。
@@ -1199,6 +1204,7 @@ mod app {
                 })
                 .collect(),
             underruns_after_decrease: snapshot.underruns_after_decrease,
+            input_probe: snapshot.input_probe,
         }
     }
 
@@ -1431,11 +1437,13 @@ mod app {
             None => "null".to_string(),
         };
         // IO I3d：每路 AES67 输入统计（加法字段；顺序与 channels_status.input_streams 一致）。
+        // T319：每项再加 `probe`（输入事件探针）；关闭时只有一个键，不占体积。
         let input_streams_json: serde_json::Value = serde_json::Value::Array(
             status
                 .input_streams
                 .iter()
-                .map(|stream| {
+                .enumerate()
+                .map(|(index, stream)| {
                     serde_json::json!({
                         "packets": stream.packets,
                         "frames_received": stream.frames_received,
@@ -1455,6 +1463,12 @@ mod app {
                         "expected_ssrc": stream.expected_ssrc,
                         "jitter_fill": stream.jitter_fill,
                         "asrc_bypasses": stream.asrc_bypasses,
+                        // 关闭时：{"enabled": false}（只有这一个键）；开启时带 dropped 与最近事件。
+                        "probe": render_input_probe(
+                            input_buffers
+                                .and_then(|buffers| buffers.views.get(index))
+                                .map(|view| &view.input_probe),
+                        ),
                     })
                 })
                 .collect(),
@@ -1560,6 +1574,124 @@ mod app {
         let temporary = path.with_extension("tmp");
         std::fs::write(&temporary, json.as_bytes())?;
         std::fs::rename(&temporary, path)
+    }
+
+    /// 输入事件探针 → JSON（T319）：**关闭时只有一个键** `{"enabled": false}`，不占体积。
+    ///
+    /// 开启时给 `dropped`（环形缓冲被覆盖的旧记录数，不是音频丢帧）与最近 ≤32 条事件，
+    /// 顺序是旧 → 新（最新在后），每条字段与 host 的 `ProbeEvent` 一一对应。
+    /// 没有输入快照（只有测试/旧入口）时 `enabled` 为 null + 原因，不编成 off。
+    pub(crate) fn render_input_probe(
+        probe: Option<&khaen_host::input_probe::InputProbeSnapshot>,
+    ) -> serde_json::Value {
+        match probe {
+            Some(snapshot) if snapshot.enabled => {
+                let events: Vec<serde_json::Value> =
+                    snapshot.events.iter().map(probe_event_json).collect();
+                serde_json::json!({
+                    "enabled": true,
+                    "dropped": snapshot.dropped,
+                    "events": events,
+                })
+            }
+            Some(_) => serde_json::json!({ "enabled": false }),
+            None => serde_json::json!({
+                "enabled": serde_json::Value::Null,
+                "reason": INPUT_EVENT_PROBE_ABSENT_REASON,
+            }),
+        }
+    }
+
+    /// 一条探针记录 → JSON（字段名与 host 的 `ProbeEvent` 变体一一对应；`at_ns == 0` = 无时钟）。
+    pub(crate) fn probe_event_json(
+        event: &khaen_host::input_probe::ProbeEvent,
+    ) -> serde_json::Value {
+        use khaen_host::input_probe::ProbeEvent;
+        match *event {
+            ProbeEvent::Reanchor {
+                at_ns,
+                trigger,
+                seq,
+                frame_start,
+                read,
+                written,
+                gap,
+                capacity,
+            } => serde_json::json!({
+                "kind": "reanchor",
+                "trigger": trigger.name(),
+                "at_ns": at_ns,
+                "seq": seq,
+                "frame_start": frame_start,
+                "read": read,
+                "written": written,
+                "gap": gap,
+                "capacity": capacity,
+            }),
+            ProbeEvent::Overrun {
+                at_ns,
+                seq,
+                frame_start,
+                read,
+                written,
+                gap,
+                capacity,
+            } => serde_json::json!({
+                "kind": "overrun",
+                "at_ns": at_ns,
+                "seq": seq,
+                "frame_start": frame_start,
+                "read": read,
+                "written": written,
+                "gap": gap,
+                "capacity": capacity,
+            }),
+            ProbeEvent::LateDrop { at_ns, seq, frames } => serde_json::json!({
+                "kind": "late_drop",
+                "at_ns": at_ns,
+                "seq": seq,
+                "frames": frames,
+            }),
+            ProbeEvent::PrefillDone { at_ns, fill_frames } => serde_json::json!({
+                "kind": "prefill_done",
+                "at_ns": at_ns,
+                "fill_frames": fill_frames,
+            }),
+            ProbeEvent::AsrcState {
+                at_ns,
+                ratio_ppm,
+                ppm_estimate,
+                fill_frames,
+            } => serde_json::json!({
+                "kind": "asrc_state",
+                "at_ns": at_ns,
+                "ratio_ppm": ratio_ppm,
+                "ppm_estimate": ppm_estimate,
+                "fill_frames": fill_frames,
+            }),
+            ProbeEvent::Underrun {
+                at_ns,
+                stream,
+                read,
+                written,
+            } => serde_json::json!({
+                "kind": "underrun",
+                "at_ns": at_ns,
+                "stream": stream,
+                "read": read,
+                "written": written,
+            }),
+            ProbeEvent::BlockStall {
+                at_ns,
+                stream,
+                blocks,
+            } => serde_json::json!({
+                "kind": "block_stall",
+                "at_ns": at_ns,
+                "stream": stream,
+                "blocks": blocks,
+            }),
+        }
     }
 
     /// 把文本编码成 JSON 字符串字面量（含两侧引号）；引号/反斜杠/控制字符都转义。
@@ -2048,6 +2180,8 @@ mod tests {
             probe: None,
             recent_adjustments: Vec::new(),
             underruns_after_decrease: 0,
+            // 探针默认关闭（生产默认）；需要时用 probed_view 打开。
+            input_probe: khaen_host::input_probe::InputProbeSnapshot::default(),
         }
     }
 
@@ -2067,7 +2201,53 @@ mod tests {
             probe,
             recent_adjustments: recent,
             underruns_after_decrease: 0,
+            input_probe: khaen_host::input_probe::InputProbeSnapshot::default(),
         }
+    }
+
+    /// 打开了输入事件探针的视图（生产由 [app::input_buffer_view] 从 host 快照转出）。
+    fn probed_view(
+        events: &[khaen_host::input_probe::ProbeEvent],
+        dropped: u64,
+    ) -> app::InputBufferView {
+        let mut view = fixed_view(192);
+        view.input_probe = khaen_host::input_probe::InputProbeSnapshot {
+            enabled: true,
+            dropped,
+            events: khaen_host::input_probe::ProbeLog::from_events(events),
+        };
+        view
+    }
+
+    /// 用真实渲染路径写一份状态文件再读回 JSON（probe 的输入只有视图这一条来源）。
+    fn write_status_with_views(views: &[app::InputBufferView]) -> serde_json::Value {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "khaen-rt-host-status-probe-{}-{}.json",
+            std::process::id(),
+            views.len()
+        ));
+        let mut runtime = status();
+        runtime.input_streams = vec![fixed_stats(0, 192); views.len()];
+        let ids: Vec<app::InputStreamId> = (0..views.len())
+            .map(|index| app::InputStreamId {
+                stream_id: format!("239.69.16.{}:5004", 150 + index),
+            })
+            .collect();
+        let buffers = buffers(&ids, views);
+        app::write_status_file_ext(
+            &path,
+            &runtime,
+            &DeviceLifecycle::new(),
+            None,
+            None,
+            None,
+            Some(&buffers),
+        )
+        .expect("write status file");
+        let text = std::fs::read_to_string(&path).expect("read status file");
+        let _ = std::fs::remove_file(&path);
+        serde_json::from_str(&text).expect("status file must be valid JSON")
     }
 
     fn buffers<'a>(
@@ -2229,6 +2409,175 @@ mod tests {
         println!(
             "input_buffers sample: {}",
             serde_json::to_string_pretty(entry).expect("json")
+        );
+    }
+
+    // ==== T319：输入事件探针（input_streams[].probe）====
+
+    /// 关闭时只有一个键（不占体积；读方按 enabled 分流）。
+    #[test]
+    fn probe_disabled_renders_only_the_enabled_key() {
+        let doc = write_status_with_views(&[fixed_view(192)]);
+        let probe = &doc["input_streams"][0]["probe"];
+        assert_eq!(probe, &serde_json::json!({ "enabled": false }));
+        assert_eq!(
+            probe.as_object().map(serde_json::Map::len),
+            Some(1),
+            "关闭时 probe 只允许 enabled 一个键"
+        );
+        assert!(
+            doc["input_streams"][0]["packets"].is_number(),
+            "其它字段保持原样（纯增量字段）"
+        );
+    }
+
+    /// 开启时：dropped + 事件数组，顺序旧 → 新，字段名与 host 结构一一对应。
+    #[test]
+    fn probe_enabled_renders_structured_events_in_time_order() {
+        use khaen_host::input_probe::{ProbeEvent, ReanchorTrigger};
+        let events = [
+            ProbeEvent::PrefillDone {
+                at_ns: 1_000,
+                fill_frames: 192,
+            },
+            ProbeEvent::Reanchor {
+                at_ns: 2_000,
+                trigger: ReanchorTrigger::Future,
+                seq: 16_419,
+                frame_start: 1_200,
+                read: 0,
+                written: 48,
+                gap: 1_152,
+                capacity: 1_152,
+            },
+            ProbeEvent::Reanchor {
+                at_ns: 3_000,
+                trigger: ReanchorTrigger::Late,
+                seq: 16_420,
+                frame_start: -256,
+                read: 4_096,
+                written: 4_200,
+                gap: 4_352,
+                capacity: 1_152,
+            },
+            ProbeEvent::Overrun {
+                at_ns: 4_000,
+                seq: 16_421,
+                frame_start: 5_200,
+                read: 4_096,
+                written: 5_100,
+                gap: 64,
+                capacity: 1_152,
+            },
+            ProbeEvent::LateDrop {
+                at_ns: 5_000,
+                seq: 16_422,
+                frames: 128,
+            },
+            ProbeEvent::AsrcState {
+                at_ns: 6_000,
+                ratio_ppm: -120,
+                ppm_estimate: -35,
+                fill_frames: 384,
+            },
+            ProbeEvent::Underrun {
+                at_ns: 7_000,
+                stream: 1,
+                read: 8_192,
+                written: 8_192,
+            },
+            ProbeEvent::BlockStall {
+                at_ns: 8_000,
+                stream: 1,
+                blocks: 8,
+            },
+        ];
+        let doc = write_status_with_views(&[fixed_view(192), probed_view(&events, 5)]);
+        let probe = &doc["input_streams"][1]["probe"];
+        assert_eq!(probe["enabled"], serde_json::json!(true));
+        assert_eq!(probe["dropped"], serde_json::json!(5));
+        let list = probe["events"].as_array().expect("events array");
+        assert_eq!(list.len(), events.len());
+        // 顺序按时间：最新在后。
+        let times: Vec<u64> = list
+            .iter()
+            .map(|event| event["at_ns"].as_u64().expect("at_ns"))
+            .collect();
+        assert_eq!(
+            times,
+            (1u64..=8).map(|index| index * 1_000).collect::<Vec<_>>()
+        );
+        let kinds: Vec<&str> = list
+            .iter()
+            .map(|event| event["kind"].as_str().expect("kind"))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "prefill_done",
+                "reanchor",
+                "reanchor",
+                "overrun",
+                "late_drop",
+                "asrc_state",
+                "underrun",
+                "block_stall",
+            ]
+        );
+        // reanchor：两个方向各一份，字段与 host 结构一一对应。
+        assert_eq!(list[1]["trigger"], serde_json::json!("future"));
+        assert_eq!(list[1]["seq"], serde_json::json!(16_419));
+        assert_eq!(list[1]["frame_start"], serde_json::json!(1_200));
+        assert_eq!(list[1]["read"], serde_json::json!(0));
+        assert_eq!(list[1]["written"], serde_json::json!(48));
+        assert_eq!(list[1]["gap"], serde_json::json!(1_152));
+        assert_eq!(list[1]["capacity"], serde_json::json!(1_152));
+        assert_eq!(list[2]["trigger"], serde_json::json!("late"));
+        assert!(
+            list[2]["frame_start"].as_i64().expect("frame_start") < 0,
+            "早于锚点的包必须如实给负数帧号"
+        );
+        // 其它事件的载荷字段。
+        assert_eq!(list[0]["fill_frames"], serde_json::json!(192));
+        assert_eq!(list[3]["gap"], serde_json::json!(64));
+        assert_eq!(list[4]["frames"], serde_json::json!(128));
+        assert_eq!(list[5]["ratio_ppm"], serde_json::json!(-120));
+        assert_eq!(list[5]["ppm_estimate"], serde_json::json!(-35));
+        assert_eq!(list[5]["fill_frames"], serde_json::json!(384));
+        assert_eq!(list[6]["stream"], serde_json::json!(1));
+        assert_eq!(list[6]["read"], serde_json::json!(8_192));
+        assert_eq!(list[7]["blocks"], serde_json::json!(8));
+        for event in list {
+            assert!(
+                event["at_ns"].is_u64(),
+                "每条事件都必须带单调时刻 ns: {event}"
+            );
+        }
+        // 现场取数用的样例（--nocapture 可见；字段名/类型即契约）。
+        println!(
+            "T319 input_streams sample: {}",
+            serde_json::to_string(probe).expect("json")
+        );
+    }
+
+    /// 只有测试/旧入口不带输入快照：probe 如实给 null + 原因（不编成 off）。
+    #[test]
+    fn probe_without_input_snapshot_is_null_with_reason() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "khaen-rt-host-status-probe-none-{}.json",
+            std::process::id()
+        ));
+        let runtime = status();
+        app::write_status_file(&path, &runtime, &DeviceLifecycle::new()).expect("write");
+        let text = std::fs::read_to_string(&path).expect("read");
+        let _ = std::fs::remove_file(&path);
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let probe = &doc["input_streams"][0]["probe"];
+        assert!(probe["enabled"].is_null());
+        assert_eq!(
+            probe["reason"],
+            serde_json::json!(app::INPUT_EVENT_PROBE_ABSENT_REASON)
         );
     }
 

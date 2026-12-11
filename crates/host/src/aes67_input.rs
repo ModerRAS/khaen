@@ -101,7 +101,9 @@ pub use khaen_asrc::Interpolation;
 use khaen_asrc::{Asrc, AsrcConfig, AsrcError, AsrcStatus};
 
 use crate::input_latency::AdaptiveLatency;
-use crate::input_probe::{LatencyProbe, ProbeWindow};
+use crate::input_probe::{
+    InputProbeRing, InputProbeSnapshot, LatencyProbe, ProbeEvent, ProbeWindow, ReanchorTrigger,
+};
 use khaen_aoip_aes67::latency::{ControllerConfig, Reason};
 
 use crate::engine::MAX_BLOCK_FRAMES;
@@ -638,6 +640,8 @@ pub struct AdaptiveSnapshot {
     /// 计数 +1。它不是"下调导致的欠载"的因果证明（本环里 setpoint 经 ASRC 比率环平滑，
     /// 不会直接丢块），只是"下调之后确实欠载了"这一可观测事实。
     pub underruns_after_decrease: u64,
+    /// 输入事件探针快照（T319）：关闭时 enabled == false 且 events 为空（不占体积）。
+    pub input_probe: InputProbeSnapshot,
 }
 
 /// 单条调整记录的 seqlock 槽：`seq` 偶数 = 已写完（值 = 2 × (记录序号 + 1)），奇数 = 写入中。
@@ -766,15 +770,36 @@ pub struct AdaptiveSnapshotCell {
     adjustments: AdjustmentRing,
     underruns_after_decrease: AtomicU64,
     decrease_pending: AtomicBool,
+    /// 输入事件探针环（T319；`KHAEN_INPUT_PROBE=1` 才有，关闭时 None = 零分配）。
+    ///
+    /// 为什么放在这个单元里而不是 `Aes67Input` 里：状态文件由独立写盘线程渲染，拿不到
+    /// `&mut Aes67Input`（块线程是唯一 owner）；这里全是原子量，可以在块线程写入的同时
+    /// 被任意线程读快照，且在**构造期**一次分配。
+    probe: Option<Box<InputProbeRing>>,
+    /// `AsrcState` 事件的 1 s 限速：最近一次记录时刻（ns）；0 = 还没记过。
+    probe_asrc_at_ns: AtomicU64,
 }
 
 impl AdaptiveSnapshotCell {
     /// 构造空快照单元（构造期一次；热路径不调用）。
+    ///
+    /// 探针关闭：不分配事件环（`probe = None`），热路径连原子操作都没有。
     pub fn new(
         mode: &'static str,
         mode_source: &'static str,
         target_frames: u64,
         starting: bool,
+    ) -> Self {
+        Self::new_with_probe(mode, mode_source, target_frames, starting, false)
+    }
+
+    /// 同 [Self::new]，但按开关决定是否**构造期一次**分配事件环（`probe = true` 才有）。
+    pub fn new_with_probe(
+        mode: &'static str,
+        mode_source: &'static str,
+        target_frames: u64,
+        starting: bool,
+        probe: bool,
     ) -> Self {
         Self {
             mode,
@@ -787,6 +812,8 @@ impl AdaptiveSnapshotCell {
             adjustments: AdjustmentRing::new(),
             underruns_after_decrease: AtomicU64::new(0),
             decrease_pending: AtomicBool::new(false),
+            probe: probe.then(|| Box::new(InputProbeRing::new())),
+            probe_asrc_at_ns: AtomicU64::new(0),
         }
     }
 
@@ -842,6 +869,7 @@ impl AdaptiveSnapshotCell {
             probe: self.peek_probe(),
             recent_adjustments: self.adjustments.snapshot(total),
             underruns_after_decrease: self.underruns_after_decrease.load(Ordering::Relaxed),
+            input_probe: self.probe_snapshot(),
         }
     }
 
@@ -874,6 +902,48 @@ impl AdaptiveSnapshotCell {
     /// 任意线程："最近一次下调"期间发生的欠载块数。
     pub fn underruns_after_decrease(&self) -> u64 {
         self.underruns_after_decrease.load(Ordering::Relaxed)
+    }
+
+    /// 输入事件探针是否开启（构造期固定）。
+    pub fn probe_enabled(&self) -> bool {
+        self.probe.is_some()
+    }
+
+    /// RT 热路径：发布一条探针记录（一次 seqlock 发布；关闭时什么都不做）。
+    ///
+    /// 调用方通常已用 `Aes67Input::input_probe`（普通 bool）挡过一次分支，这里再兜一次是
+    /// 为了让"关闭时零写入"成为结构保证而不是调用点约定。
+    #[inline]
+    pub(crate) fn record_probe(&self, event: ProbeEvent) {
+        if let Some(ring) = self.probe.as_ref() {
+            ring.record(event);
+        }
+    }
+
+    /// RT：`AsrcState` 事件限速（每秒最多一条）。`at_ns == 0`（没有时钟）不记。
+    #[inline]
+    pub(crate) fn probe_asrc_due(&self, at_ns: u64) -> bool {
+        if at_ns == 0 || self.probe.is_none() {
+            return false;
+        }
+        let last = self.probe_asrc_at_ns.load(Ordering::Relaxed);
+        if last != 0 && at_ns.saturating_sub(last) < 1_000_000_000 {
+            return false;
+        }
+        self.probe_asrc_at_ns.store(at_ns, Ordering::Relaxed);
+        true
+    }
+
+    /// 任意线程：探针快照（关闭时 enabled == false、events 为空；纯读、不分配、不加锁）。
+    pub fn probe_snapshot(&self) -> InputProbeSnapshot {
+        match self.probe.as_ref() {
+            Some(ring) => InputProbeSnapshot {
+                enabled: true,
+                dropped: ring.dropped(),
+                events: ring.snapshot(),
+            },
+            None => InputProbeSnapshot::default(),
+        }
     }
 }
 
@@ -1010,6 +1080,14 @@ pub struct Aes67Input {
     /// `std::env::var` 会分配 `String`，让"首次调用"分配（`tests/aes67_bus.rs` 与
     /// `tests/aes67_input.rs` 的零分配门禁会抓到）。代价：改环境变量要重建输入/重启进程。
     trace: bool,
+    /// 输入事件探针开关（T319，`KHAEN_INPUT_PROBE=1`）：**构造期读一次**存 bool。
+    ///
+    /// 关闭时（默认）热路径只多这一次可预测的 bool 判断：零分配、零原子、零格式化。
+    /// 开启时记录写进构造期已分配好的环（在 `snapshot` 单元里），不阻塞、不影响音频数据、
+    /// 不影响 RT 时间预算（环满只 `dropped += 1`）。
+    input_probe: bool,
+    /// 探针开启时的“连续无数据块数”（只用于 `BlockStall` 事件；关闭时不更新）。
+    probe_stall_blocks: u32,
     /// 测试用：下一次 fill_block 强制 ASRC 失败（验证自动 bypass 路径）。
     #[cfg(test)]
     asrc_fail_next: bool,
@@ -1040,9 +1118,28 @@ impl Aes67Input {
     /// 显式指定插值方式的新建（测试与需要绕过环境变量的接线用）。
     ///
     /// `interp = None` 等价于 `KHAEN_ASRC=off`（原路径，逐字节不变）。
+    /// 探针开关按 `KHAEN_INPUT_PROBE` 读一次；要确定性开关用
+    /// [`Self::new_with_asrc_and_probe`]（测试不碰进程环境变量）。
     pub fn new_with_asrc(
         config: Aes67InputConfig,
         interp: Option<Interpolation>,
+    ) -> Result<Self, InputError> {
+        Self::new_with_asrc_and_probe(config, interp, probe_enabled_from_env()?)
+    }
+
+    /// 默认 ASRC 策略 + 显式探针开关（总线用：一遍 env 读出开关，再逐流构造）。
+    pub fn new_with_probe(config: Aes67InputConfig, probe: bool) -> Result<Self, InputError> {
+        Self::new_with_asrc_and_probe(config, asrc_interp_from_env()?, probe)
+    }
+
+    /// 显式指定插值方式 + 探针开关的新建（测试/需要确定性行为的接线用）。
+    ///
+    /// `probe = false` 时**不分配**事件环，热路径零额外开销；`probe = true` 时构造期一次
+    /// 分配 256 条记录的环，热路径只写预分配槽位。
+    pub fn new_with_asrc_and_probe(
+        config: Aes67InputConfig,
+        interp: Option<Interpolation>,
+        probe: bool,
     ) -> Result<Self, InputError> {
         config.validate()?;
         let capacity = config.capacity_frames()?;
@@ -1088,11 +1185,12 @@ impl Aes67Input {
         // 快照单元在配置被移进结构体之前构造：状态出口（rt-host）拿到的 mode/target 初值
         // 就与 stats() 完全一致。
         let adaptive_status = adaptive_ctl.status(config.jitter_target_frames as u64);
-        let snapshot = Arc::new(AdaptiveSnapshotCell::new(
+        let snapshot = Arc::new(AdaptiveSnapshotCell::new_with_probe(
             adaptive_status.mode,
             adaptive_status.mode_source,
             adaptive_status.target_frames,
             adaptive_status.starting,
+            probe,
         ));
         Ok(Self {
             config,
@@ -1123,9 +1221,16 @@ impl Aes67Input {
             trace: std::env::var(FEED_TRACE_ENV)
                 .map(|value| value == "1")
                 .unwrap_or(false),
+            input_probe: probe,
+            probe_stall_blocks: 0,
             #[cfg(test)]
             asrc_fail_next: false,
         })
+    }
+
+    /// 输入事件探针是否开启（构造期固定；块路径据此决定要不要读时钟）。
+    pub fn probe_enabled(&self) -> bool {
+        self.input_probe
     }
 
     /// 当前是否有效启用 ASRC（已构造且未被 bypass）。
@@ -1450,6 +1555,19 @@ impl Aes67Input {
         if self.read_frame > threshold && late_lead > i128::from(threshold) {
             self.late_streak = self.late_streak.saturating_add(1);
             if self.late_streak >= LATE_REANCHOR_STREAK {
+                if self.input_probe {
+                    // 记录“为什么重锚”：游标超出了这个包多远、当时环里还有多少数据。
+                    self.probe_event(ProbeEvent::Reanchor {
+                        at_ns: now_ns,
+                        trigger: ReanchorTrigger::Late,
+                        seq: header.sequence,
+                        frame_start: offset_before,
+                        read: self.read_frame,
+                        written: self.written_upto,
+                        gap: u64::try_from(late_lead).unwrap_or(0),
+                        capacity: self.capacity as u64,
+                    });
+                }
                 self.stats.reanchors = self.stats.reanchors.saturating_add(1);
                 self.restart_stream(header.ssrc, header.timestamp);
                 restart = Some(RestartKind::Late);
@@ -1488,6 +1606,13 @@ impl Aes67Input {
         let offset = i64::from(header.timestamp.wrapping_sub(self.ts0) as i32);
         if offset < 0 {
             self.stats.late = self.stats.late.saturating_add(1);
+            if self.input_probe {
+                self.probe_event(ProbeEvent::LateDrop {
+                    at_ns: now_ns,
+                    seq: header.sequence,
+                    frames: u32::try_from(frames).unwrap_or(u32::MAX),
+                });
+            }
             return Ok(FeedOutcome::Late { frames });
         }
         let mut frame_start = offset as u64;
@@ -1497,6 +1622,13 @@ impl Aes67Input {
         if frame_start < read_frame {
             // 整包过期：不写半包（避免覆盖已消费帧），与 aoip crate 的 late 语义一致。
             self.stats.late = self.stats.late.saturating_add(1);
+            if self.input_probe {
+                self.probe_event(ProbeEvent::LateDrop {
+                    at_ns: now_ns,
+                    seq: header.sequence,
+                    frames: u32::try_from(frames).unwrap_or(u32::MAX),
+                });
+            }
             return Ok(FeedOutcome::Late { frames });
         }
         // 环滑动：整包位置仍在窗口内、只是“尾部放不下”时，丢最旧帧让位（跟最新时间），
@@ -1511,6 +1643,17 @@ impl Aes67Input {
                 // 滑动本身是数据损失，必须如实计数（overrun = 因环满而丢掉的帧所属的包），
                 // 否则会掩盖漂移问题（对照测试要求：关闭 ASRC 且发送端偏快时必须能观测到损失）。
                 self.stats.overruns = self.stats.overruns.saturating_add(1);
+                if self.input_probe {
+                    self.probe_event(ProbeEvent::Overrun {
+                        at_ns: now_ns,
+                        seq: header.sequence,
+                        frame_start,
+                        read: read_frame,
+                        written: self.written_upto,
+                        gap: need,
+                        capacity: self.capacity as u64,
+                    });
+                }
                 window_end = self.read_frame.saturating_add(self.capacity as u64);
             }
         }
@@ -1564,6 +1707,18 @@ impl Aes67Input {
                         header.sequence, frame_start, read_frame, self.written_upto, gap
                     );
                 }
+                if self.input_probe {
+                    self.probe_event(ProbeEvent::Reanchor {
+                        at_ns: now_ns,
+                        trigger: ReanchorTrigger::Future,
+                        seq: header.sequence,
+                        frame_start: frame_start as i64,
+                        read: read_frame,
+                        written: self.written_upto,
+                        gap,
+                        capacity: self.capacity as u64,
+                    });
+                }
                 self.stats.future_reanchors = self.stats.future_reanchors.saturating_add(1);
                 self.stats.reanchors = self.stats.reanchors.saturating_add(1);
                 self.restart_stream(header.ssrc, header.timestamp);
@@ -1571,6 +1726,17 @@ impl Aes67Input {
                 frame_start = 0;
             } else {
                 self.stats.overruns = self.stats.overruns.saturating_add(1);
+                if self.input_probe {
+                    self.probe_event(ProbeEvent::Overrun {
+                        at_ns: now_ns,
+                        seq: header.sequence,
+                        frame_start,
+                        read: read_frame,
+                        written: self.written_upto,
+                        gap,
+                        capacity: self.capacity as u64,
+                    });
+                }
                 return Ok(FeedOutcome::Overflow { frames });
             }
         }
@@ -1612,6 +1778,16 @@ impl Aes67Input {
     ///
     /// 实时约束：不分配、不加锁、不做 IO、不 panic。
     pub fn fill_block(&mut self, out: &mut [f32]) -> BlockOutcome {
+        self.fill_block_at(out, 0, 0)
+    }
+
+    /// 同 [Self::fill_block]，但带上**块时刻**（`now_ns`，单调钟 ns）与**流下标**（`stream`）。
+    ///
+    /// 这两个参数只服务输入事件探针（T319）：探针关闭时它们不被读取，路径与
+    /// [Self::fill_block] 等价（只多两次赋值）。`now_ns == 0` = 调用方没有时钟
+    /// （事件记 `at_ns = 0`，不伪造时刻）；生产块路径由 `runtime` 在**探针开启时**
+    /// 才读一次时钟，关闭时连 `Instant::now()` 都不调用。
+    pub fn fill_block_at(&mut self, out: &mut [f32], now_ns: u64, stream: u16) -> BlockOutcome {
         let expected = self.samples_per_block();
         if out.len() != expected {
             out.fill(0.0);
@@ -1628,6 +1804,9 @@ impl Aes67Input {
         if self.ssrc.is_none() {
             // 还没有收到任何 RTP 包（ssrc 未知）= 暖机，不是欠载：不计 underrun。
             // 2026-12-01 N150 实测：每次启动这段会记 ~500 次假欠载，和预填阶段一起把判据淹没。
+            if self.input_probe {
+                self.probe_fill_outcome(now_ns, stream, BlockStatus::Warmup);
+            }
             return BlockOutcome {
                 status: BlockStatus::Warmup,
                 frames: 0,
@@ -1655,6 +1834,9 @@ impl Aes67Input {
                 // 预填暖机阶段（环里还没攒够 gate 帧）**不计 underrun**：这是设计行为，
                 // 不是故障。2026-12-01 N150 实测：每次启动都会因此记 ~775 次假 underrun，
                 // 把「underrun ≈ 0」的判据完全淹没（真欠载发生在 prefill_done 之后）。
+                if self.input_probe {
+                    self.probe_fill_outcome(now_ns, stream, BlockStatus::Warmup);
+                }
                 return BlockOutcome {
                     status: BlockStatus::Warmup,
                     frames: 0,
@@ -1662,6 +1844,13 @@ impl Aes67Input {
                 };
             }
             self.prefill_done = true;
+            if self.input_probe {
+                // 首次预填达标 = 真正开始出声的时刻：后续欠载/重锚都相对它才有意义。
+                self.probe_event(ProbeEvent::PrefillDone {
+                    at_ns: now_ns,
+                    fill_frames: available,
+                });
+            }
         }
         if let Some(mut state) = self.asrc.take() {
             if !state.asrc.is_bypassed() {
@@ -1671,11 +1860,14 @@ impl Aes67Input {
                         .asrc
                         .note_bypass(AsrcError::Process("injected failure"));
                 } else {
-                    match self.fill_block_asrc(&mut state, out) {
+                    match self.fill_block_asrc(&mut state, out, now_ns) {
                         Ok(mut outcome) => {
                             self.asrc = Some(state);
                             // fill_block_asrc 期间 asrc 被 take 出 self，这里补上含 asrc 的快照。
                             outcome.stats = self.stats();
+                            if self.input_probe {
+                                self.probe_fill_outcome(now_ns, stream, outcome.status);
+                            }
                             return outcome;
                         }
                         Err(error) => {
@@ -1687,7 +1879,11 @@ impl Aes67Input {
             }
             self.asrc = Some(state);
         }
-        self.fill_block_legacy(out)
+        let outcome = self.fill_block_legacy(out);
+        if self.input_probe {
+            self.probe_fill_outcome(now_ns, stream, outcome.status);
+        }
+        outcome
     }
 
     /// ASRC 路径：从抖动环取 `input_frames_next()` 帧（缺帧补 0），固定输出一块。
@@ -1698,6 +1894,7 @@ impl Aes67Input {
         &mut self,
         state: &mut AsrcState,
         out: &mut [f32],
+        now_ns: u64,
     ) -> Result<BlockOutcome, AsrcError> {
         let need = state.asrc.input_frames_next();
         let capacity = self.capacity;
@@ -1734,6 +1931,16 @@ impl Aes67Input {
             .saturating_sub(self.read_frame)
             .min(capacity as u64) as usize;
         state.asrc.update_fill(fill)?;
+        // T319：ASRC 运行状态（每秒最多一条；没有时钟就不记，不伪造时刻）。
+        if self.input_probe && !state.asrc.is_bypassed() && self.snapshot.probe_asrc_due(now_ns) {
+            let status = state.asrc.status(fill);
+            self.snapshot.record_probe(ProbeEvent::AsrcState {
+                at_ns: now_ns,
+                ratio_ppm: status.ratio_ppm.round() as i32,
+                ppm_estimate: status.ppm_estimate.round() as i32,
+                fill_frames: fill as u64,
+            });
+        }
         if frames_in_ring < need {
             // 欠载：out 已预先清零，整块静音（不输出半块）。
             self.stats.underruns = self.stats.underruns.saturating_add(1);
@@ -1800,6 +2007,50 @@ impl Aes67Input {
             status: BlockStatus::Filled,
             frames: self.config.block_frames,
             stats: self.stats(),
+        }
+    }
+
+    /// RT：发布一条探针记录（关闭时一次可预测的 bool 判断直接返回）。
+    #[inline]
+    fn probe_event(&mut self, event: ProbeEvent) {
+        if self.input_probe {
+            self.snapshot.record_probe(event);
+        }
+    }
+
+    /// RT：块结果的探针记账（`Underrun` 每次一条；`BlockStall` 每段 1/2/4/8/… 块一条）。
+    ///
+    /// `BlockStall` 按 2 的幂记：既看得到“还在卡、卡了多久”，写入量又有界
+    /// （1 小时断流也只有约 30 条事件，不会淹掉环形缓冲）。
+    fn probe_fill_outcome(&mut self, at_ns: u64, stream: u16, status: BlockStatus) {
+        match status {
+            BlockStatus::Filled => self.probe_stall_blocks = 0,
+            BlockStatus::Underrun => {
+                let (read, written) = (self.read_frame, self.written_upto);
+                self.probe_event(ProbeEvent::Underrun {
+                    at_ns,
+                    stream,
+                    read,
+                    written,
+                });
+                self.probe_stall(at_ns, stream);
+            }
+            BlockStatus::Warmup => self.probe_stall(at_ns, stream),
+            // 输出长度不对是配置/程序错误，不是“没有数据”，不记成断流。
+            BlockStatus::WrongOutputLength { .. } => {}
+        }
+    }
+
+    /// RT：连续无数据块计数（每段第 1/2/4/8/… 块记一条）。
+    fn probe_stall(&mut self, at_ns: u64, stream: u16) {
+        self.probe_stall_blocks = self.probe_stall_blocks.saturating_add(1);
+        let blocks = self.probe_stall_blocks;
+        if blocks == 1 || blocks.is_power_of_two() {
+            self.probe_event(ProbeEvent::BlockStall {
+                at_ns,
+                stream,
+                blocks,
+            });
         }
     }
 
@@ -2046,6 +2297,14 @@ fn asrc_interp_from_env() -> Result<Option<Interpolation>, InputError> {
             Err(InputError::BadConfig("KHAEN_ASRC must be valid UTF-8"))
         }
     }
+}
+
+/// 读环境变量 `KHAEN_INPUT_PROBE`（未设置 = 关；非 Unicode/非法值 = 配置错误）。
+///
+/// 只在**构造期**调用：热路径不查 env（`std::env::var` 会分配 `String`，会让首块分配）。
+/// 非法值不静默回退：诊断开关拼错了就会有人以为“打开了却没数据”。
+pub fn probe_enabled_from_env() -> Result<bool, InputError> {
+    crate::input_probe::probe_enabled_from_env().map_err(InputError::BadConfig)
 }
 
 /// 由输入配置与抖动环容量推导 ASRC 目标水位（帧）。

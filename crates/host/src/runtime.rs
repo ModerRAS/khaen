@@ -2072,14 +2072,23 @@ impl<P: PcmOutput> Runtime<P> {
             // 1b) 自适应延迟：每块推进一次。**默认全关**——没有一路启用时连时钟都不读；
             //     启用时时钟与收包到达时刻同一个钟（MonotonicNsClock，ns），控制器用真实时间
             //     做预热/冷却，调整记录的 at_ns 与探针样本可直接对时。
-            if self.input.adaptive_enabled() {
+            //
+            // T319：输入事件探针同理——**只在开启时**读一次时钟；关闭时这里只多一次
+            // bool 读，与引入探针之前逐块等价（不读 Instant、不分配、不写事件）。
+            let adaptive_on = self.input.adaptive_enabled();
+            let probe_on = self.input.probe_enabled();
+            let now_ns = if adaptive_on || probe_on {
+                self.clock.now_ns()
+            } else {
+                0
+            };
+            if adaptive_on {
                 let rate = self.config.engine.sample_rate.max(1) as u64;
                 let block_ns = (self.config.engine.block_frames as u64) * 1_000_000_000 / rate;
-                let now_ns = self.clock.now_ns();
                 let _adjusted = self.input.poll_adaptive_at(block_ns, now_ns);
             }
             // 2) 取一块输入；至少一路有数据即视为已填（断流流按 0 贡献，不 gate 其它流）。
-            match self.input.fill_block(&mut self.block) {
+            match self.input.fill_block_at(&mut self.block, now_ns) {
                 Ok(outcome) => outcome.filled_streams > 0,
                 Err(_) => {
                     self.last_error = Some(codes::CONFIG);

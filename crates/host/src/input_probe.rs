@@ -1,12 +1,23 @@
-//! 输入缓冲到达偏差探针（RT 侧只写原子；窗口由非 RT 线程取走）。
+//! 输入侧探针（RT 侧只写原子/预分配槽位；非 RT 线程读快照）。本模块装两套互不依赖的探针：
 //!
-//! 与 `khaen-aoip-aes67::jitter` 的同名探针语义一致（那条属于独立接收器工具，
-//! 不是 rt-host 的生产链）。本模块服务生产链 `crate::aes67_input`。
+//! 1. [LatencyProbe]：到达偏差的**窗口统计**（每个样本 3 次原子操作、无分支、零分配）。
+//!    与 khaen-aoip-aes67::jitter 的同名探针语义一致（那条属于独立接收器工具，
+//!    不是 rt-host 的生产链）。本模块服务生产链 crate::aes67_input。
 //!
-//! 偏差 = (到达时刻 − 锚点) − 按 RTP 时间戳推算的理想时长。**早到为负**，
-//! 所以用符号翻位编码后仍可用 `fetch_min` / `fetch_max`，保持 3 次原子操作、零 CAS、零分配。
+//!    偏差 = (到达时刻 − 锚点) − 按 RTP 时间戳推算的理想时长。**早到为负**，
+//!    所以用符号翻位编码后仍可用 fetch_min / fetch_max，保持 3 次原子操作、零 CAS、零分配。
+//!    「衰减」不在这里做：take_window 是 swap 语义，调用频率即窗口长度。
 //!
-//! 「衰减」不在这里做：`take_window` 是 swap 语义，调用频率即窗口长度。
+//! 2. [InputProbeRing]（T319）：**启动期开关**的**事件环形缓冲**，用来回答“实际工作流程是不是
+//!    符合需求”（时间线重锚 / 环满溢出 / 乱序丢弃 / 预填完成 / ASRC 状态 / 欠载 / 连续无数据块），
+//!    每条都带单调时刻 ns 与当时的游标数字，不再靠 grep 裸日志。
+//!
+//!    为什么用固定长度记录 + 环形缓冲：这是 RT 路径，不能 String、不能分配、不能锁。
+//!    记录是 Copy 枚举（数字字段），槽位是构造期一次分配好的 AtomicU64 数组，
+//!    写入 = 一次 seqlock 发布（无 CAS 循环）；读侧一次只取最近 [PROBE_STATUS_EVENTS] 条。
+//!
+//!    **关闭（默认）时**：构造期不分配环（Option<Box<..>> 为 None），热路径只多一次
+//!    布尔判断；没有任何原子操作、格式化或分配。开关由 [INPUT_PROBE_ENV] 在构造期读一次。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -66,7 +77,7 @@ impl LatencyProbe {
         self.samples.fetch_add(1, Relaxed);
     }
 
-    /// 非 RT 线程：取走本窗口统计并清零（无样本返回 `None`）。
+    /// 非 RT 线程：取走本窗口统计并清零（无样本返回 None）。
     ///
     /// 先取最值再取计数：落在两次 swap 之间的包只会进下一个窗口，不会丢失、不会重复。
     pub fn take_window(&self) -> Option<ProbeWindow> {
@@ -82,6 +93,529 @@ impl LatencyProbe {
             max_ns: Self::decode(max_raw),
             samples,
         })
+    }
+}
+
+// ==============================================================================================================
+// T319：输入事件探针（启动期开关；关闭时零分配、零原子、零格式化）
+// ==============================================================================================================
+
+/// 输入事件探针开关环境变量：1/true/on/yes 打开；未设置/0/false/off/no 关闭。
+///
+/// **构造期读一次**存 bool：热路径不查 env（std::env::var 会分配 String）。
+/// 代价：改开关必须重建输入/重启进程——诊断开关本来就该在启动配置期定下来。
+pub const INPUT_PROBE_ENV: &str = "KHAEN_INPUT_PROBE";
+
+/// 环形缓冲容量（条）：开启时构造期一次分配；写满后覆盖最旧，覆盖次数记进 dropped。
+///
+/// 为什么 256：现场一次重锚周期（5–9 s）× 每周期事件数（个位数）≈ 几十条，
+/// 256 条足够覆盖数分钟的历史；单流开销 256 × 72 B ≈ 18 KB（只在开启时占）。
+pub const PROBE_RING_CAPACITY: usize = 256;
+
+/// 状态出口一次给出的最多事件条数（最近这些条，装不下就只给最新的 32 条）。
+pub const PROBE_STATUS_EVENTS: usize = 32;
+
+/// reanchor 的触发方向：播放游标落后（Late，连续 late 自愈）或生产者时间轴跑到前面（Future）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReanchorTrigger {
+    /// 播放游标已明显跑过 RTP 时间戳：连续 late 的自愈重锚。
+    Late,
+    /// 包落在环窗口之外且出现一个容量以上的空洞：前向时间戳跳变的自愈重锚。
+    Future,
+}
+
+impl ReanchorTrigger {
+    /// 稳定名字（JSON/证据用）。
+    pub const fn name(self) -> &'static str {
+        match self {
+            ReanchorTrigger::Late => "late",
+            ReanchorTrigger::Future => "future",
+        }
+    }
+}
+
+/// 一条固定长度的探针记录（Copy；**不含 String**，字段全是数字）。
+///
+/// 字段语义（都是“记录那一刻”的原始数字，不做推断）：
+///
+/// - at_ns：单调时刻（ns）。**0 = 调用方没给时钟**（只有直接调 fill_block / feed_packet
+///   的测试路径会这样；生产的收包路径与块路径都带真实时刻）。
+/// - seq：RTP 序号；frame_start：本包在媒体时间轴上的起始帧（负数 = 早于锚点）。
+/// - read / written：播放游标 / 连续写入水位（帧）。
+/// - gap：触发本事件的距离——Reanchor = 游标超出该包的距离；Overrun = 为腾位置
+///   丢掉的帧数（环滑动）或该包与已写入水位之间的空洞（整包丢弃）。
+/// - capacity：抖动环容量（帧）。
+/// - stream：流下标（总线里第几路，0 = 主流）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeEvent {
+    /// 时间线重建（重锚）：清环、按本包时间戳重新锚定。
+    Reanchor {
+        /// 单调时刻（ns）。
+        at_ns: u64,
+        /// 触发方向（late / future）。
+        trigger: ReanchorTrigger,
+        /// 触发本事件的 RTP 序号。
+        seq: u16,
+        /// 本包在（旧）媒体时间轴上的起始帧。
+        frame_start: i64,
+        /// 记录时刻的播放游标（帧）。
+        read: u64,
+        /// 记录时刻的连续写入水位（帧）。
+        written: u64,
+        /// 触发距离（帧）。
+        gap: u64,
+        /// 抖动环容量（帧）。
+        capacity: u64,
+    },
+    /// 环满：为跟最新时间丢掉最旧帧（滑动）或整包丢弃（溢出）。
+    Overrun {
+        /// 单调时刻（ns）。
+        at_ns: u64,
+        /// 本包 RTP 序号。
+        seq: u16,
+        /// 本包在媒体时间轴上的起始帧。
+        frame_start: u64,
+        /// 记录时刻的播放游标（帧）。
+        read: u64,
+        /// 记录时刻的连续写入水位（帧）。
+        written: u64,
+        /// 丢掉的帧数（滑动）或空洞大小（整包丢弃）。
+        gap: u64,
+        /// 抖动环容量（帧）。
+        capacity: u64,
+    },
+    /// 乱序/过期丢弃（整包按 late 语义丢弃，不写半包）。
+    LateDrop {
+        /// 单调时刻（ns）。
+        at_ns: u64,
+        /// 本包 RTP 序号。
+        seq: u16,
+        /// 本包帧数。
+        frames: u32,
+    },
+    /// 首次预填达到 gate 的时刻（之后才开始真正出声）。
+    PrefillDone {
+        /// 单调时刻（ns）。
+        at_ns: u64,
+        /// 达标时的水位（帧）。
+        fill_frames: u64,
+    },
+    /// ASRC 运行状态（每秒最多一条；at_ns == 0 不记，避免伪造时刻）。
+    AsrcState {
+        /// 单调时刻（ns）。
+        at_ns: u64,
+        /// 当前施加的比率修正（ppm，整数化）。
+        ratio_ppm: i32,
+        /// 估计的稳态时钟偏差修正（ppm，整数化）。
+        ppm_estimate: i32,
+        /// 抖动环 fill（帧）。
+        fill_frames: u64,
+    },
+    /// 一次欠载块（整块静音、播放游标照常前进）。
+    Underrun {
+        /// 单调时刻（ns）。
+        at_ns: u64,
+        /// 流下标。
+        stream: u16,
+        /// 检测后的播放游标（帧）。
+        read: u64,
+        /// 检测后的连续写入水位（帧）。
+        written: u64,
+    },
+    /// 连续多少块没有数据（每段第 1/2/4/8/… 块记一条，增长可读且写入有界）。
+    BlockStall {
+        /// 单调时刻（ns）。
+        at_ns: u64,
+        /// 流下标。
+        stream: u16,
+        /// 截至记录时刻的连续无数据块数。
+        blocks: u32,
+    },
+}
+
+impl ProbeEvent {
+    /// 稳定事件名（JSON kind 字段与证据用）。
+    pub const fn kind(self) -> &'static str {
+        match self {
+            ProbeEvent::Reanchor { .. } => "reanchor",
+            ProbeEvent::Overrun { .. } => "overrun",
+            ProbeEvent::LateDrop { .. } => "late_drop",
+            ProbeEvent::PrefillDone { .. } => "prefill_done",
+            ProbeEvent::AsrcState { .. } => "asrc_state",
+            ProbeEvent::Underrun { .. } => "underrun",
+            ProbeEvent::BlockStall { .. } => "block_stall",
+        }
+    }
+
+    /// 记录时刻（ns；0 = 调用方没给时钟）。
+    pub const fn at_ns(self) -> u64 {
+        match self {
+            ProbeEvent::Reanchor { at_ns, .. }
+            | ProbeEvent::Overrun { at_ns, .. }
+            | ProbeEvent::LateDrop { at_ns, .. }
+            | ProbeEvent::PrefillDone { at_ns, .. }
+            | ProbeEvent::AsrcState { at_ns, .. }
+            | ProbeEvent::Underrun { at_ns, .. }
+            | ProbeEvent::BlockStall { at_ns, .. } => at_ns,
+        }
+    }
+}
+
+/// 空槽占位（快照里未使用的尾部；读侧只按 len 解释，不会把它当记录给出）。
+pub const EMPTY_PROBE_EVENT: ProbeEvent = ProbeEvent::PrefillDone {
+    at_ns: 0,
+    fill_frames: 0,
+};
+
+/// 最近 ≤[PROBE_STATUS_EVENTS] 条探针记录的快照（Copy：不分配、不加锁；旧 → 新）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeLog {
+    entries: [ProbeEvent; PROBE_STATUS_EVENTS],
+    len: usize,
+}
+
+impl Default for ProbeLog {
+    fn default() -> Self {
+        Self {
+            entries: [EMPTY_PROBE_EVENT; PROBE_STATUS_EVENTS],
+            len: 0,
+        }
+    }
+}
+
+impl ProbeLog {
+    /// 记录条数（0 = 一条都还没有）。
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// 是否没有任何记录。
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// 按时间顺序（旧 → 新）遍历。
+    pub fn iter(&self) -> impl Iterator<Item = &ProbeEvent> {
+        self.entries[..self.len].iter()
+    }
+
+    /// 按时间顺序（旧 → 新）的切片。
+    pub fn as_slice(&self) -> &[ProbeEvent] {
+        &self.entries[..self.len]
+    }
+
+    /// 构造/测试用：从给定记录造一份快照（超过容量则只保留最新部分）。
+    pub fn from_events(events: &[ProbeEvent]) -> Self {
+        let start = events.len().saturating_sub(PROBE_STATUS_EVENTS);
+        let mut log = Self::default();
+        for (index, event) in events[start..].iter().enumerate() {
+            log.entries[index] = *event;
+        }
+        log.len = events.len() - start;
+        log
+    }
+}
+
+/// 输入事件探针快照（Copy；**关闭时** enabled == false 且 events 为空、dropped == 0）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputProbeSnapshot {
+    /// 探针是否开启（构造期开关）。
+    pub enabled: bool,
+    /// 环形缓冲写满后被覆盖、来不及被读走的旧记录数（**不是音频丢帧**）。
+    pub dropped: u64,
+    /// 最近 ≤32 条记录（旧 → 新）。
+    pub events: ProbeLog,
+}
+
+// ---- 槽位编码：一条记录 = 1 个标记字 + 1 个时刻字 + 最多 6 个载荷字 ----
+
+const TAG_REANCHOR: u64 = 1;
+const TAG_OVERRUN: u64 = 2;
+const TAG_LATE_DROP: u64 = 3;
+const TAG_PREFILL_DONE: u64 = 4;
+const TAG_ASRC_STATE: u64 = 5;
+const TAG_UNDERRUN: u64 = 6;
+const TAG_BLOCK_STALL: u64 = 7;
+
+/// 槽位字数量：[0] = 标记（低 8 位种类，高 8 位方向），[1] = at_ns，[2..8] = 载荷。
+const PROBE_WORDS: usize = 8;
+
+/// 一条记录 → 定长字数组（纯整数搬运，无分配）。
+fn encode_event(event: ProbeEvent) -> [u64; PROBE_WORDS] {
+    let mut words = [0u64; PROBE_WORDS];
+    match event {
+        ProbeEvent::Reanchor {
+            at_ns,
+            trigger,
+            seq,
+            frame_start,
+            read,
+            written,
+            gap,
+            capacity,
+        } => {
+            words[0] = TAG_REANCHOR | ((trigger as u64) << 8);
+            words[1] = at_ns;
+            words[2] = u64::from(seq);
+            words[3] = frame_start as u64;
+            words[4] = read;
+            words[5] = written;
+            words[6] = gap;
+            words[7] = capacity;
+        }
+        ProbeEvent::Overrun {
+            at_ns,
+            seq,
+            frame_start,
+            read,
+            written,
+            gap,
+            capacity,
+        } => {
+            words[0] = TAG_OVERRUN;
+            words[1] = at_ns;
+            words[2] = u64::from(seq);
+            words[3] = frame_start;
+            words[4] = read;
+            words[5] = written;
+            words[6] = gap;
+            words[7] = capacity;
+        }
+        ProbeEvent::LateDrop { at_ns, seq, frames } => {
+            words[0] = TAG_LATE_DROP;
+            words[1] = at_ns;
+            words[2] = u64::from(seq);
+            words[3] = u64::from(frames);
+        }
+        ProbeEvent::PrefillDone { at_ns, fill_frames } => {
+            words[0] = TAG_PREFILL_DONE;
+            words[1] = at_ns;
+            words[2] = fill_frames;
+        }
+        ProbeEvent::AsrcState {
+            at_ns,
+            ratio_ppm,
+            ppm_estimate,
+            fill_frames,
+        } => {
+            words[0] = TAG_ASRC_STATE;
+            words[1] = at_ns;
+            words[2] = ratio_ppm as u64;
+            words[3] = ppm_estimate as u64;
+            words[4] = fill_frames;
+        }
+        ProbeEvent::Underrun {
+            at_ns,
+            stream,
+            read,
+            written,
+        } => {
+            words[0] = TAG_UNDERRUN;
+            words[1] = at_ns;
+            words[2] = u64::from(stream);
+            words[3] = read;
+            words[4] = written;
+        }
+        ProbeEvent::BlockStall {
+            at_ns,
+            stream,
+            blocks,
+        } => {
+            words[0] = TAG_BLOCK_STALL;
+            words[1] = at_ns;
+            words[2] = u64::from(stream);
+            words[3] = u64::from(blocks);
+        }
+    }
+    words
+}
+
+/// 定长字数组 → 一条记录（未知标记按 LateDrop{0,0,0} 兜底，只可能出现在撕裂读里）。
+fn decode_event(words: [u64; PROBE_WORDS]) -> ProbeEvent {
+    let at_ns = words[1];
+    match words[0] & 0xff {
+        TAG_REANCHOR => ProbeEvent::Reanchor {
+            at_ns,
+            trigger: if (words[0] >> 8) & 0xff == 0 {
+                ReanchorTrigger::Late
+            } else {
+                ReanchorTrigger::Future
+            },
+            seq: words[2] as u16,
+            frame_start: words[3] as i64,
+            read: words[4],
+            written: words[5],
+            gap: words[6],
+            capacity: words[7],
+        },
+        TAG_OVERRUN => ProbeEvent::Overrun {
+            at_ns,
+            seq: words[2] as u16,
+            frame_start: words[3],
+            read: words[4],
+            written: words[5],
+            gap: words[6],
+            capacity: words[7],
+        },
+        TAG_LATE_DROP => ProbeEvent::LateDrop {
+            at_ns,
+            seq: words[2] as u16,
+            frames: words[3] as u32,
+        },
+        TAG_PREFILL_DONE => ProbeEvent::PrefillDone {
+            at_ns,
+            fill_frames: words[2],
+        },
+        TAG_ASRC_STATE => ProbeEvent::AsrcState {
+            at_ns,
+            ratio_ppm: words[2] as i32,
+            ppm_estimate: words[3] as i32,
+            fill_frames: words[4],
+        },
+        TAG_UNDERRUN => ProbeEvent::Underrun {
+            at_ns,
+            stream: words[2] as u16,
+            read: words[3],
+            written: words[4],
+        },
+        TAG_BLOCK_STALL => ProbeEvent::BlockStall {
+            at_ns,
+            stream: words[2] as u16,
+            blocks: words[3] as u32,
+        },
+        _ => ProbeEvent::LateDrop {
+            at_ns,
+            seq: 0,
+            frames: 0,
+        },
+    }
+}
+
+/// 单条记录的 seqlock 槽：seq 偶数 = 已写完（值 = 2 × (记录序号 + 1)），奇数 = 写入中。
+#[derive(Debug)]
+struct ProbeSlot {
+    seq: AtomicU64,
+    words: [AtomicU64; PROBE_WORDS],
+}
+
+impl ProbeSlot {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            words: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
+
+/// 输入事件环形缓冲（RT 唯一写；任意线程读；无锁、无分配、不阻塞）。
+///
+/// 只在 KHAEN_INPUT_PROBE=1 时由构造函数 Box 起来：关闭时整条路径连这个盒子都不存在，
+/// 因此“关闭 = 零分配、零原子、零格式化”是结构上的保证，不是靠运行时判断。
+#[derive(Debug)]
+pub struct InputProbeRing {
+    slots: [ProbeSlot; PROBE_RING_CAPACITY],
+    /// 累计发布条数（含已被覆盖的）。
+    count: AtomicU64,
+    /// 因环满而被覆盖的旧记录数。
+    dropped: AtomicU64,
+}
+
+impl Default for InputProbeRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InputProbeRing {
+    /// 构造空环（启动期一次；热路径不调用）。分配 256 个槽位 ≈ 18 KB。
+    pub fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| ProbeSlot::new()),
+            count: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    /// RT 热路径：发布一条记录（1 次计数自增 + 9 次 relaxed 写 + 1 次 release 写；无 CAS、无分配）。
+    ///
+    /// 环满时覆盖最旧记录并只给 dropped += 1：**不阻塞、不影响音频数据、不影响 RT 时间预算**。
+    #[inline]
+    pub fn record(&self, event: ProbeEvent) {
+        let index = self.count.fetch_add(1, Ordering::Relaxed);
+        if index >= PROBE_RING_CAPACITY as u64 {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        let slot = &self.slots[(index % PROBE_RING_CAPACITY as u64) as usize];
+        let seq = index.wrapping_add(1).wrapping_mul(2);
+        slot.seq.store(seq.wrapping_sub(1), Ordering::Relaxed);
+        for (word, value) in slot.words.iter().zip(encode_event(event)) {
+            word.store(value, Ordering::Relaxed);
+        }
+        slot.seq.store(seq, Ordering::Release);
+    }
+
+    /// 任意线程：读最近 ≤[PROBE_STATUS_EVENTS] 条（旧 → 新）。
+    ///
+    /// 正在被覆盖的那条会被跳过，不给出撕裂数值；因此并发写入时最多短暂少 1 条。
+    pub fn snapshot(&self) -> ProbeLog {
+        let total = self.count.load(Ordering::Relaxed);
+        let start = total.saturating_sub(PROBE_STATUS_EVENTS as u64);
+        let mut entries = [EMPTY_PROBE_EVENT; PROBE_STATUS_EVENTS];
+        let mut len = 0usize;
+        for index in start..total {
+            let slot = &self.slots[(index % PROBE_RING_CAPACITY as u64) as usize];
+            let seq = slot.seq.load(Ordering::Acquire);
+            // 空槽（0）/ 写入中（奇数）/ 已被更新的记录覆盖（seq 对不上）都跳过。
+            if seq == 0 || !seq.is_multiple_of(2) || seq / 2 != index.wrapping_add(1) {
+                continue;
+            }
+            let mut words = [0u64; PROBE_WORDS];
+            for (word, atom) in words.iter_mut().zip(slot.words.iter()) {
+                *word = atom.load(Ordering::Relaxed);
+            }
+            if slot.seq.load(Ordering::Acquire) != seq {
+                continue;
+            }
+            entries[len] = decode_event(words);
+            len += 1;
+        }
+        ProbeLog { entries, len }
+    }
+
+    /// 累计发布条数（含已被覆盖的）。
+    pub fn total(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    /// 因环满而被覆盖的旧记录数。
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// 读环境变量 KHAEN_INPUT_PROBE（未设置 = 关；非 Unicode/非法值 = 点名原因）。
+///
+/// 只在**构造期**调用：热路径不查 env（std::env::var 会分配 String，会让首块分配）。
+pub fn probe_enabled_from_env() -> Result<bool, &'static str> {
+    match std::env::var(INPUT_PROBE_ENV) {
+        Ok(value) => parse_probe_enabled(Some(&value)),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => Err("KHAEN_INPUT_PROBE must be valid UTF-8"),
+    }
+}
+
+/// 解析 KHAEN_INPUT_PROBE 取值（大小写不敏感、允许首尾空白）。
+///
+/// 未设置/0/false/off/no/空串 = 关闭；1/true/on/yes = 开启；
+/// 其它值返回点名原因（不静默回退成关闭或开启）。
+pub fn parse_probe_enabled(value: Option<&str>) -> Result<bool, &'static str> {
+    match value {
+        None => Ok(false),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "false" | "off" | "no" => Ok(false),
+            "1" | "true" | "on" | "yes" => Ok(true),
+            _ => Err("KHAEN_INPUT_PROBE must be 0|1 (unset/0 = off)"),
+        },
     }
 }
 
@@ -125,5 +659,156 @@ mod tests {
         assert_eq!(second.samples, 1);
         assert_eq!(second.min_ns, -9);
         assert_eq!(second.max_ns, -9);
+    }
+
+    // ==== T319：事件探针 ====
+
+    #[test]
+    fn probe_switch_parsing_is_strict_and_defaults_off() {
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some(" off "),
+            Some("FALSE"),
+            Some("no"),
+        ] {
+            assert_eq!(parse_probe_enabled(off), Ok(false), "input {off:?}");
+        }
+        for on in [Some("1"), Some(" true "), Some("ON"), Some("Yes")] {
+            assert_eq!(parse_probe_enabled(on), Ok(true), "input {on:?}");
+        }
+        for bad in [Some("2"), Some("verbose"), Some("enabled")] {
+            assert!(parse_probe_enabled(bad).is_err(), "input {bad:?}");
+        }
+    }
+
+    /// 每种事件编码 → 解码后逐字段相同（含负 ppm、负帧号、u16/u32 边界）。
+    #[test]
+    fn every_event_round_trips_through_the_slot_encoding() {
+        let events = [
+            ProbeEvent::Reanchor {
+                at_ns: 1_700_000_000_123,
+                trigger: ReanchorTrigger::Late,
+                seq: 65_535,
+                frame_start: -1_152,
+                read: 12_345,
+                written: 13_000,
+                gap: 1_200,
+                capacity: 1_152,
+            },
+            ProbeEvent::Reanchor {
+                at_ns: 42,
+                trigger: ReanchorTrigger::Future,
+                seq: 16_419,
+                frame_start: 1200,
+                read: 0,
+                written: 48,
+                gap: 1152,
+                capacity: 1152,
+            },
+            ProbeEvent::Overrun {
+                at_ns: 7,
+                seq: 3,
+                frame_start: 4_000,
+                read: 3_000,
+                written: 3_500,
+                gap: 47,
+                capacity: 1_152,
+            },
+            ProbeEvent::LateDrop {
+                at_ns: 9,
+                seq: 12,
+                frames: 256,
+            },
+            ProbeEvent::PrefillDone {
+                at_ns: 11,
+                fill_frames: 192,
+            },
+            ProbeEvent::AsrcState {
+                at_ns: 13,
+                ratio_ppm: -1000,
+                ppm_estimate: 1_000_000,
+                fill_frames: 384,
+            },
+            ProbeEvent::Underrun {
+                at_ns: 15,
+                stream: 1,
+                read: 99,
+                written: 99,
+            },
+            ProbeEvent::BlockStall {
+                at_ns: 17,
+                stream: 2,
+                blocks: 8,
+            },
+        ];
+        for event in events {
+            let decoded = decode_event(encode_event(event));
+            assert_eq!(decoded, event, "{event:?}");
+            assert_eq!(decoded.kind(), event.kind());
+            assert_eq!(decoded.at_ns(), event.at_ns());
+        }
+    }
+
+    /// 环形缓冲：写满后覆盖最旧、dropped 只加 1；快照只给最近 32 条且顺序是旧 → 新。
+    #[test]
+    fn ring_keeps_newest_events_and_counts_evictions() {
+        let ring = InputProbeRing::new();
+        assert!(ring.snapshot().is_empty());
+        assert_eq!(ring.dropped(), 0);
+        let total = PROBE_RING_CAPACITY + 40;
+        for index in 0..total {
+            ring.record(ProbeEvent::LateDrop {
+                at_ns: index as u64,
+                seq: index as u16,
+                frames: 1,
+            });
+        }
+        let log = ring.snapshot();
+        assert_eq!(log.len(), PROBE_STATUS_EVENTS);
+        let first = log.as_slice().first().copied().expect("first");
+        assert_eq!(first.at_ns(), (total - PROBE_STATUS_EVENTS) as u64);
+        let last = log.as_slice().last().copied().expect("last");
+        assert_eq!(last.at_ns(), (total - 1) as u64);
+        assert_eq!(ring.total(), total as u64);
+        assert_eq!(ring.dropped(), (total - PROBE_RING_CAPACITY) as u64);
+    }
+
+    /// 快照长度随实际写入增长（不是永远 32 条），且尾部不被当作记录给出。
+    #[test]
+    fn ring_snapshot_length_tracks_written_events() {
+        let ring = InputProbeRing::new();
+        for index in 0..3u64 {
+            ring.record(ProbeEvent::PrefillDone {
+                at_ns: index + 1,
+                fill_frames: 192,
+            });
+        }
+        let log = ring.snapshot();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log.as_slice()[2].at_ns(), 3);
+    }
+
+    #[test]
+    fn probe_log_from_events_keeps_the_newest_part() {
+        let events: Vec<ProbeEvent> = (0..(PROBE_STATUS_EVENTS + 5) as u64)
+            .map(|index| ProbeEvent::BlockStall {
+                at_ns: index,
+                stream: 0,
+                blocks: 1,
+            })
+            .collect();
+        let log = ProbeLog::from_events(&events);
+        assert_eq!(log.len(), PROBE_STATUS_EVENTS);
+        assert_eq!(log.as_slice()[0].at_ns(), 5);
+    }
+
+    #[test]
+    fn closed_probe_snapshot_is_off_with_no_events() {
+        let snapshot = InputProbeSnapshot::default();
+        assert!(!snapshot.enabled);
+        assert_eq!(snapshot.dropped, 0);
+        assert!(snapshot.events.is_empty());
     }
 }

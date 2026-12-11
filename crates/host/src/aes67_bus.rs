@@ -18,6 +18,7 @@ use crate::aes67_input::{
     AdaptiveSnapshot, AdaptiveSnapshotCell, Aes67Input, Aes67InputConfig, Aes67InputStats,
     BlockStatus, FeedOutcome, InputError,
 };
+use crate::input_probe::probe_enabled_from_env;
 use khaen_asrc::Interpolation;
 
 /// 一条输入总线最多容纳的 AES67 流数（内存/诊断预算；不是协议上限）。
@@ -189,6 +190,10 @@ pub struct Aes67InputBus {
     /// 让"首次 fill_block"分配（eeb5415 引入的缺陷，被 `tests/aes67_bus.rs` 的零分配门禁抓到）。
     /// 代价：改环境变量要重建总线/重启进程才生效——诊断开关本来就该在启动配置期定下来。
     trace: bool,
+    /// 输入事件探针开关（`KHAEN_INPUT_PROBE=1`）：**构造期读一次**存 bool。
+    ///
+    /// 关闭时块路径只多这一次可预测的 bool 判断：不读时钟、不写事件、零分配。
+    probe_enabled: bool,
 }
 
 impl Aes67InputBus {
@@ -217,36 +222,54 @@ impl Aes67InputBus {
     }
 
     /// 用默认 ASRC 策略（读 `KHAEN_ASRC`，与单路输入一致）构造总线。
+    ///
+    /// 输入事件探针开关按 `KHAEN_INPUT_PROBE` 在**构造期**读一次（全部流共用一个开关）。
     pub fn new(streams: Vec<Aes67InputConfig>) -> Result<Self, BusError> {
+        let probe = probe_from_env()?;
         let inputs = streams
             .iter()
             .enumerate()
             .map(|(index, config)| {
-                Aes67Input::new(config.clone()).map_err(|error| BusError::Stream { index, error })
+                Aes67Input::new_with_probe(config.clone(), probe)
+                    .map_err(|error| BusError::Stream { index, error })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Self::from_inputs(streams, inputs)
+        Self::from_inputs(streams, inputs, probe)
     }
 
     /// 显式指定 ASRC 插值方式构造总线（测试/需要绕过环境变量的接线用）。
+    ///
+    /// 探针开关仍按 `KHAEN_INPUT_PROBE` 读一次；要确定性开关用
+    /// [`Self::new_with_asrc_and_probe`]。
     pub fn new_with_asrc(
         streams: Vec<Aes67InputConfig>,
         interp: Option<Interpolation>,
+    ) -> Result<Self, BusError> {
+        let probe = probe_from_env()?;
+        Self::new_with_asrc_and_probe(streams, interp, probe)
+    }
+
+    /// 显式指定 ASRC 插值方式 + 探针开关（测试不碰进程环境变量；构造期一次分配事件环）。
+    pub fn new_with_asrc_and_probe(
+        streams: Vec<Aes67InputConfig>,
+        interp: Option<Interpolation>,
+        probe: bool,
     ) -> Result<Self, BusError> {
         let inputs = streams
             .iter()
             .enumerate()
             .map(|(index, config)| {
-                Aes67Input::new_with_asrc(config.clone(), interp)
+                Aes67Input::new_with_asrc_and_probe(config.clone(), interp, probe)
                     .map_err(|error| BusError::Stream { index, error })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Self::from_inputs(streams, inputs)
+        Self::from_inputs(streams, inputs, probe)
     }
 
     fn from_inputs(
         streams: Vec<Aes67InputConfig>,
         inputs: Vec<Aes67Input>,
+        probe_enabled: bool,
     ) -> Result<Self, BusError> {
         let Some(first) = streams.first() else {
             return Err(BusError::BadConfig("input bus needs at least one stream"));
@@ -308,7 +331,13 @@ impl Aes67InputBus {
             silent_blocks: 0,
             over_range_samples: 0,
             trace,
+            probe_enabled,
         })
+    }
+
+    /// 输入事件探针是否开启（构造期固定；块路径据此决定要不要读时钟）。
+    pub fn probe_enabled(&self) -> bool {
+        self.probe_enabled
     }
 
     /// 输入总线宽度（帧交错声道数）。
@@ -391,6 +420,18 @@ impl Aes67InputBus {
     /// 每个流先独立 fill_block（未映射槽为 0，欠载/预热整块为 0），再按样本相加。
     /// 所有流都无数据时输出静音但照常返回（不 gate、不 panic）。
     pub fn fill_block(&mut self, out: &mut [f32]) -> Result<BusBlockOutcome, BusError> {
+        self.fill_block_at(out, 0)
+    }
+
+    /// 同 [Self::fill_block]，但带上**块时刻**（`now_ns`，单调钟 ns）。
+    ///
+    /// 这个参数只服务输入事件探针（T319）：探针关闭时不读取（各流只多一次赋值），
+    /// 由 `runtime` 在探针开启时才读一次时钟。每路事件带自己的流下标。
+    pub fn fill_block_at(
+        &mut self,
+        out: &mut [f32],
+        now_ns: u64,
+    ) -> Result<BusBlockOutcome, BusError> {
         let expected = self.blocks_frames_samples();
         if out.len() != expected {
             return Err(BusError::BufferLength {
@@ -403,7 +444,8 @@ impl Aes67InputBus {
         let mut warmup = 0usize;
         let mut underrun = 0usize;
         for (index, input) in self.inputs.iter_mut().enumerate() {
-            let outcome = input.fill_block(&mut self.scratch);
+            let stream = u16::try_from(index).unwrap_or(u16::MAX);
+            let outcome = input.fill_block_at(&mut self.scratch, now_ns, stream);
             bus_fill_trace(
                 self.trace,
                 index,
@@ -467,6 +509,11 @@ impl Aes67InputBus {
             streams: self.inputs.iter().map(Aes67Input::stats).collect(),
         }
     }
+}
+
+/// 读 `KHAEN_INPUT_PROBE`：总线级开关（bus 的 `BadConfig` 带点名原因，不静默回退）。
+fn probe_from_env() -> Result<bool, BusError> {
+    probe_enabled_from_env().map_err(BusError::BadConfig)
 }
 
 /// 取块侧诊断（`KHAEN_FEED_TRACE=1`，构造期已读进 `Aes67InputBus::trace`）：
