@@ -220,10 +220,7 @@ fn crossover_fir_plan_is_accepted_and_contributes() {
         .set_content_identity(1)
         .set_crossover_filters(
             1,
-            vec![khaen_core::plan::CrossoverFilter {
-                lane: 0,
-                coeffs: vec![2.0],
-            }],
+            vec![khaen_core::plan::CrossoverFilter::fir(0, vec![2.0])],
         )
         .set_matrix_identity(1)
         .set_protection(ProtectionSection {
@@ -256,14 +253,7 @@ fn non_identity_matrix_plan_is_rejected() {
     let plan = PlanBuilder::new(PlanConfig::new(128, RATE, 1))
         .set_content_identity(1)
         .set_crossover_identity(1)
-        .set_matrix(MatrixSection {
-            rows: 1,
-            cols: 1,
-            decimation: 1,
-            interpolation: 1,
-            taps: 1,
-            coeffs: vec![0.5],
-        })
+        .set_matrix(MatrixSection::single_band(1, 1, 1, 1, 1, vec![0.5]))
         .set_protection(ProtectionSection {
             lanes: 1,
             entries: vec![entry(0, 0.0, vec![])],
