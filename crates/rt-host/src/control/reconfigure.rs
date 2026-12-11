@@ -921,6 +921,10 @@ impl ChannelsState {
                 "map": config.channels_map,
                 "output_channels": config.output_channels,
                 "jitter_frames": config.jitter_target_frames,
+                // T311：缓冲模式来自配置（fixed 缺省 / adaptive 显式开启），不是猜的。
+                // 与状态文件 input_buffers[].mode/mode_source 同口径（host AdaptiveStatus）。
+                "mode": if config.adaptive { "adaptive" } else { "fixed" },
+                "mode_source": if config.adaptive { "config" } else { "default" },
                 "stats": stats_json,
             })
         }
@@ -934,7 +938,8 @@ impl ChannelsState {
             output_channels: self.current.content_channels,
             block_frames: self.current.block_frames,
             jitter_target_frames: self.current.jitter_frames,
-            adaptive: false,
+            // 主流是否自适应来自启动配置：热重配不改变缓冲模式（to_config 沿用 base）。
+            adaptive: self.base_config.input.adaptive,
         };
         let mut streams = Vec::with_capacity(1 + self.base_config.additional_inputs.len());
         streams.push(stream(&primary_config, true, stats.and_then(|s| s.first())));

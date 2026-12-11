@@ -211,6 +211,35 @@ fn channels_status_reports_startup_input_streams() {
     );
 }
 
+/// T311：channels_status 的每流条带出缓冲模式（fixed 缺省 / adaptive 显式），
+/// 与状态文件 input_buffers[].mode 同口径；模式来自配置，不是猜的。
+#[test]
+fn channels_status_reports_buffer_mode_from_config() {
+    let single = ChannelsState::new(
+        fake_runtime_config(),
+        None,
+        Arc::new(FakeProbe::new(FakeProbeState::default())),
+        shared_tracker(),
+        AdmissionLimits::default(),
+    );
+    let status = single.status_json(None);
+    assert_eq!(status["input_streams"][0]["mode"], json!("fixed"));
+    assert_eq!(status["input_streams"][0]["mode_source"], json!("default"));
+
+    let mut config = fake_runtime_config();
+    config.input.adaptive = true;
+    let adaptive = ChannelsState::new(
+        config,
+        None,
+        Arc::new(FakeProbe::new(FakeProbeState::default())),
+        shared_tracker(),
+        AdmissionLimits::default(),
+    );
+    let status = adaptive.status_json(None);
+    assert_eq!(status["input_streams"][0]["mode"], json!("adaptive"));
+    assert_eq!(status["input_streams"][0]["mode_source"], json!("config"));
+}
+
 #[test]
 fn channels_status_reports_capture_mode_without_fabricating_aes67_streams() {
     let mut config = fake_runtime_config();

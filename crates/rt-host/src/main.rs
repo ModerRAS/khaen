@@ -702,6 +702,28 @@ mod app {
         Ok((settings, text, sha256))
     }
 
+    /// 设置文件（已解析）→ 运行时输入表（主流 + 额外流）。
+    ///
+    /// 这是 rt-host settings 路径的**唯一实现**；抽成纯函数是为了能在测试里锁住
+    /// `latency_ms`/`mode` 在 rt-host 侧的落点（T311 验收：默认等价 + 毫秒/模式真的进 config）。
+    /// 逐流校验（1–50 ms、未知 mode 拒绝、map 长度等）全部由 host 的 build_runtime 做，
+    /// 这里不重复、也不 clamp（界面上写的数字必须和实际一致）。
+    pub(crate) fn runtime_inputs_from_settings(
+        settings: &khaen_host::InputSettings,
+        sample_rate: u32,
+        block_frames: usize,
+        input_channels: usize,
+        default_jitter_frames: usize,
+    ) -> Result<(Aes67InputConfig, Vec<Aes67InputConfig>), khaen_host::SettingsError> {
+        let runtime = settings.build_runtime(
+            sample_rate,
+            block_frames,
+            input_channels,
+            default_jitter_frames,
+        )?;
+        Ok((runtime.primary, runtime.additional))
+    }
+
     /// 解析 AES67 输入：优先设置文件（KHAEN_AES67_INPUT_FILE），否则 SDP/env。
     fn build_aes67_inputs(
         sample_rate: u32,
@@ -734,16 +756,21 @@ mod app {
                 }
             }
             let (settings, _text, sha256) = read_input_settings_file(&path)?;
-            let runtime = settings
-                .build_runtime(sample_rate, block_frames, input_channels, jitter_frames)
-                .map_err(|error| {
-                    ConfigError::new(format!(
-                        "KHAEN_AES67_INPUT_FILE {path} is invalid: {}",
-                        error.message()
-                    ))
-                })?;
+            let (primary, additional) = runtime_inputs_from_settings(
+                &settings,
+                sample_rate,
+                block_frames,
+                input_channels,
+                jitter_frames,
+            )
+            .map_err(|error| {
+                ConfigError::new(format!(
+                    "KHAEN_AES67_INPUT_FILE {path} is invalid: {}",
+                    error.message()
+                ))
+            })?;
             let input_source = Aes67InputSource::Settings { path, sha256 };
-            return Ok((runtime.primary, runtime.additional, input_source));
+            return Ok((primary, additional, input_source));
         }
 
         // IO I2a：可选 SDP 文件作为 AES67 单流参数来源。显式 env 与 SDP 冲突时
@@ -1027,11 +1054,130 @@ mod app {
         status: &RuntimeStatus,
         lifecycle: &DeviceLifecycle,
     ) -> std::io::Result<()> {
-        write_status_file_ext(path, status, lifecycle, None, None, None)
+        write_status_file_ext(path, status, lifecycle, None, None, None, None)
+    }
+
+    /// 一路输入的稳定标识（来自启动配置，**不是**运行期猜的）。
+    ///
+    /// `stream_id` 用配置里真实存在的端点 `group:port`：稳定、可对应界面/日志、与
+    /// `input_streams` 的顺序一一对应（主流在前，additional 按配置顺序）。
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct InputStreamId {
+        /// 端点文本（`group:port`）。
+        pub stream_id: String,
+    }
+
+    /// 从运行时配置逐流展开标识（顺序与 `RuntimeStatus.input_streams` 一致）。
+    ///
+    /// 运行时配置在热重配后会被更新（`Runtime::config()` 读的是当前值），所以这里
+    /// 跟随的是**当前生效**的端点，而不是启动时的快照。
+    pub(crate) fn input_stream_ids(config: &RuntimeConfig) -> Vec<InputStreamId> {
+        let mut ids = Vec::with_capacity(1 + config.additional_inputs.len());
+        ids.push(InputStreamId {
+            stream_id: format!("{}:{}", config.input.multicast_addr, config.input.port),
+        });
+        for input in &config.additional_inputs {
+            ids.push(InputStreamId {
+                stream_id: format!("{}:{}", input.multicast_addr, input.port),
+            });
+        }
+        ids
+    }
+
+    // ==== input_buffers 里「没有数据源」的字段：null + 具体原因（不编数值）====
+    //
+    // 纪律：能给出真实值的字段一律给真实值；没有数据来源的一律 null，并写明为什么。
+    // 下面这几条原因就是答案的一部分——host 侧接线完成后（公开 API 另派任务），
+    // 这里只把 null 换成真值、不改字段名/形状。
+
+    /// `probe` 为 null 的原因。
+    pub(crate) const INPUT_PROBE_REASON: &str =
+        "host does not export arrival timestamps or a non-RT probe snapshot for this ring (adaptive mode consumes the window on the RT block path; fixed mode keeps it inside the ring); min/max/samples are therefore unknown, not zero";
+    /// `alignment` 为 null 的原因。
+    pub(crate) const INPUT_ALIGNMENT_REASON: &str =
+        "cross-stream alignment needs per-stream SDP ts-refclk/mediaclk plus a locked PTP clock; the runtime input table carries neither (PTP is NOT_WIRED in this build), so no group is invented";
+    /// `adjustments` 为 null（计数 > 0）的原因。
+    pub(crate) const INPUT_ADJUSTMENTS_REASON: &str =
+        "host exports only the adjustment count (adjustments_count); the per-decision target/time/reason list is not retained, so the array is null instead of being synthesized";
+    /// `counters.not_due`/`skips`/`underruns_after_decrease` 为 null 的原因。
+    pub(crate) const INPUT_COUNTERS_REASON: &str =
+        "the production ring reports Filled/Warmup/Underrun only: there are no not_due/skips counters and no post-decrease attribution, so those three counters are null (underruns itself is real)";
+    /// `stream_id` 为 null 的原因（只有测试入口会缺启动输入表）。
+    pub(crate) const INPUT_STREAM_ID_REASON: &str =
+        "the status file was written without the startup input table, so this stream cannot be identified";
+
+    /// 构建 `input_buffers`（每路一项；字段名/类型是契约，host 侧接入后只填值）。
+    ///
+    /// 真实值来源：`AdaptiveInputStats`（mode/mode_source/target_frames/starting/adjustments
+    /// 计数）与 `Aes67InputStats`（underruns）——都是 host 已导出的快照，这里只整形不改数。
+    /// `adjustments` 的语义：计数为 0 时给 `[]`（事实：一次调整都没有），计数 > 0 时
+    /// 没有逐次事件来源 ⇒ null + `adjustments_reason`。
+    pub(crate) fn render_input_buffers(
+        streams: &[khaen_host::aes67_input::Aes67InputStats],
+        ids: Option<&[InputStreamId]>,
+        plan_rate: u32,
+    ) -> serde_json::Value {
+        // 速率未知（方案未加载）时按 1 处理只为避免除零；此时 target_ms 由调用方
+        // 的 plan_rate 语义决定，不作为延迟结论使用。
+        let rate = f64::from(plan_rate.max(1));
+        serde_json::Value::Array(
+            streams
+                .iter()
+                .enumerate()
+                .map(|(index, stream)| {
+                    let adaptive = stream.adaptive;
+                    let frames = adaptive.target_frames;
+                    let target_ms = frames as f64 * 1000.0 / rate;
+                    let stream_id = ids.and_then(|ids| ids.get(index));
+                    let adjustments = if adaptive.adjustments == 0 {
+                        serde_json::json!([])
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    serde_json::json!({
+                        "stream_id": match stream_id {
+                            Some(id) => serde_json::json!(id.stream_id),
+                            None => serde_json::Value::Null,
+                        },
+                        "stream_id_reason": match stream_id {
+                            Some(_) => serde_json::Value::Null,
+                            None => serde_json::json!(INPUT_STREAM_ID_REASON),
+                        },
+                        "mode": adaptive.mode,
+                        "mode_source": adaptive.mode_source,
+                        "target_ms": target_ms,
+                        "latency_frames": frames,
+                        "starting": adaptive.starting,
+                        "probe": serde_json::Value::Null,
+                        "probe_reason": INPUT_PROBE_REASON,
+                        "alignment": serde_json::Value::Null,
+                        "alignment_reason": INPUT_ALIGNMENT_REASON,
+                        "adjustments": adjustments,
+                        "adjustments_count": adaptive.adjustments,
+                        "adjustments_reason": if adaptive.adjustments == 0 {
+                            serde_json::Value::Null
+                        } else {
+                            serde_json::json!(INPUT_ADJUSTMENTS_REASON)
+                        },
+                        "counters": {
+                            "not_due": serde_json::Value::Null,
+                            "skips": serde_json::Value::Null,
+                            "underruns": stream.underruns,
+                            "underruns_after_decrease": serde_json::Value::Null,
+                        },
+                        "counters_reason": INPUT_COUNTERS_REASON,
+                    })
+                })
+                .collect(),
+        )
     }
 
     /// 增量版状态文件写入：`format`（数据面块长/速率/通道）与 `reconfigure`（M3b 热重配
     /// generation/last_gap_ms/last_result/在飞）是向后兼容的纯增量字段。
+    ///
+    /// `input_ids`（T311）是启动输入表逐流展开的标识：与 `status.input_streams` 同序；
+    /// 只有测试入口会传 None（此时 `input_buffers[].stream_id` 为 null + 原因）。
+    #[allow(clippy::too_many_arguments)]
     pub fn write_status_file_ext(
         path: &Path,
         status: &RuntimeStatus,
@@ -1039,6 +1185,7 @@ mod app {
         format: Option<&EngineConfig>,
         reconfigure: Option<&crate::control::ReconfigureTracker>,
         test_tone: Option<&crate::control::test_tone::TestToneSlot>,
+        input_ids: Option<&[InputStreamId]>,
     ) -> std::io::Result<()> {
         let graph_id = match status.graph.graph_id.as_deref() {
             Some(id) => json_string(id),
@@ -1114,36 +1261,11 @@ mod app {
                 .collect(),
         );
         let input_streams_json = input_streams_json.to_string();
-        // T294：自适应缓冲的可观测视图（界面唯一能看到「它现在在干什么」的地方）。
-        // probe / alignment 目前不在快照里，按仓库规则给 null + 原因，不编数。
-        let input_buffers_json: serde_json::Value = serde_json::Value::Array(
-            status
-                .input_streams
-                .iter()
-                .map(|stream| {
-                    let frames = stream.adaptive.target_frames;
-                    let rate = f64::from(status.plan_rate.max(1));
-                    serde_json::json!({
-                        "mode": stream.adaptive.mode,
-                        "mode_source": stream.adaptive.mode_source,
-                        "target_ms": frames as f64 * 1000.0 / rate,
-                        "latency_frames": frames,
-                        "starting": stream.adaptive.starting,
-                        "adjustments": stream.adaptive.adjustments,
-                        "probe": serde_json::Value::Null,
-                        "alignment": serde_json::Value::Null,
-                        "probe_reason": "the probe window is consumed by the adaptive controller every block and is not retained for status",
-                        "counters": {
-                            "underruns": stream.underruns,
-                            "late": stream.late,
-                            "overruns": stream.overruns,
-                            "reanchors": stream.reanchors,
-                        },
-                    })
-                })
-                .collect(),
-        );
-        let input_buffers_json = input_buffers_json.to_string();
+        // T311：每路接收缓冲的可观测视图（形状一次定死；host 侧接入前没有数据源的字段
+        // 一律 null + 具体原因，不填 0、不造假样本——见 render_input_buffers 的常量）。
+        let input_buffers_doc =
+            render_input_buffers(&status.input_streams, input_ids, status.plan_rate);
+        let input_buffers_json = input_buffers_doc.to_string();
         // 通道识别测试音（加法字段；没有控制通道时为 null，读方按不可用处理）。
         let test_tone_json = match test_tone {
             Some(slot) => slot.status_json().to_string(),
@@ -1524,7 +1646,9 @@ mod app {
 mod tests {
     use super::app;
     use crate::recovery::DeviceLifecycle;
-    use khaen_host::aes67_input::AsrcInputStats;
+    use khaen_host::aes67_input::{
+        AdaptiveInputStats, Aes67InputConfig, Aes67InputStats, AsrcInputStats,
+    };
     use khaen_host::alsa_backend::AlsaStats;
     use khaen_host::runtime::{ReceiverStats, RuntimeStatus};
     use khaen_host::safety::RuntimeState;
@@ -1607,6 +1731,231 @@ mod tests {
             fault_latched: false,
             fault_auto_clear_blocks_left: 0,
         }
+    }
+
+    // ==== T311：设置文件 → 运行时输入表（latency_ms / mode 的 rt-host 侧落点）====
+
+    /// 设置文件文本 → 运行时输入表（与 `build_aes67_inputs` 的 settings 分支同一实现）。
+    fn runtime_inputs(text: &str) -> Result<(Aes67InputConfig, Vec<Aes67InputConfig>), String> {
+        let settings =
+            khaen_host::InputSettings::from_json(text).map_err(|error| error.to_string())?;
+        app::runtime_inputs_from_settings(&settings, 48_000, 128, 16, 192)
+            .map_err(|error| error.to_string())
+    }
+
+    fn two_streams(primary_extra: &str, second_extra: &str) -> String {
+        format!(
+            r#"{{"schema":"khaen-aes67-input/v1","streams":[{{"group":"239.69.16.150","port":5004,"payload_type":96,"channels":2,"map":[0,1]{primary_extra}}},{{"group":"239.69.16.151","port":5004,"payload_type":96,"channels":2,"map":[2,3]{second_extra}}}]}}"#
+        )
+    }
+
+    /// 默认等价：不配 latency_ms/mode ⇒ 与引入该字段之前逐字段一致（固定 192 帧、adaptive=false）。
+    #[test]
+    fn settings_default_matches_the_previous_fixed_input_config() {
+        let (primary, additional) = runtime_inputs(&two_streams("", "")).expect("default settings");
+        let expected = Aes67InputConfig {
+            multicast_addr: std::net::Ipv4Addr::new(239, 69, 16, 150),
+            port: 5004,
+            payload_type: 96,
+            sample_rate: 48_000,
+            channels: 2,
+            channels_map: vec![0, 1],
+            output_channels: 16,
+            block_frames: 128,
+            jitter_target_frames: 192,
+            adaptive: false,
+        };
+        assert_eq!(primary, expected, "缺省配置必须与旧行为逐字段一致");
+        assert_eq!(additional.len(), 1);
+        assert!(!additional[0].adaptive, "缺省每路自锚（fixed）");
+        assert_eq!(
+            additional[0].jitter_target_frames, 192,
+            "缺省仍是 4 ms = 192 帧"
+        );
+    }
+
+    /// latency_ms 按毫秒换算成帧（不 clamp、不取整成错值）；mode=adaptive 只影响写了它那一路。
+    #[test]
+    fn settings_latency_and_mode_reach_the_runtime_config() {
+        let (primary, additional) = runtime_inputs(&two_streams(
+            r#","latency_ms":8.0,"mode":"adaptive""#,
+            r#","latency_ms":2.5"#,
+        ))
+        .expect("explicit settings");
+        assert!(primary.adaptive, "mode=adaptive 必须进 config");
+        assert_eq!(primary.jitter_target_frames, 384, "8 ms @48k = 384 帧");
+        assert!(!additional[0].adaptive, "第二路没写 mode ⇒ fixed");
+        assert_eq!(
+            additional[0].jitter_target_frames, 120,
+            "2.5 ms @48k = 120 帧"
+        );
+    }
+
+    /// 越界/未知 mode 必须报错（点名字段与范围），不静默 clamp、不静默 fixed。
+    #[test]
+    fn settings_reject_out_of_range_latency_and_unknown_mode() {
+        for (extra, needle) in [
+            (r#","latency_ms":0.5"#, "latency_ms"),
+            (r#","latency_ms":60.0"#, "latency_ms"),
+            (r#","mode":"bogus""#, "mode"),
+        ] {
+            let error = runtime_inputs(&two_streams(extra, "")).expect_err("must reject");
+            assert!(
+                error.contains(needle),
+                "错误必须点名 {needle}，实际: {error}"
+            );
+        }
+    }
+
+    // ==== T311：input_buffers（形状一次定死；无源字段 null + 具体原因）====
+
+    fn fixed_stats(underruns: u64, target_frames: u64) -> Aes67InputStats {
+        Aes67InputStats {
+            underruns,
+            adaptive: AdaptiveInputStats {
+                mode: "fixed",
+                mode_source: "default",
+                target_frames,
+                starting: false,
+                adjustments: 0,
+            },
+            ..Aes67InputStats::default()
+        }
+    }
+
+    fn adaptive_stats(target_frames: u64, starting: bool, adjustments: u64) -> Aes67InputStats {
+        Aes67InputStats {
+            adaptive: AdaptiveInputStats {
+                mode: "adaptive",
+                mode_source: "config",
+                target_frames,
+                starting,
+                adjustments,
+            },
+            ..Aes67InputStats::default()
+        }
+    }
+
+    /// 默认（fixed、无调整）每流一项：真实值照给，没有数据源的字段 null + 原因（不填 0）。
+    #[test]
+    fn input_buffers_default_fixed_streams_have_no_fabricated_numbers() {
+        let ids = vec![app::InputStreamId {
+            stream_id: "239.69.16.150:5004".to_string(),
+        }];
+        let doc = app::render_input_buffers(&[fixed_stats(5, 192)], Some(&ids), 48_000);
+        let entry = &doc[0];
+        assert_eq!(entry["stream_id"], serde_json::json!("239.69.16.150:5004"));
+        assert!(entry["stream_id_reason"].is_null());
+        assert_eq!(entry["mode"], serde_json::json!("fixed"));
+        assert_eq!(entry["mode_source"], serde_json::json!("default"));
+        assert_eq!(entry["latency_frames"], serde_json::json!(192), "默认 4 ms");
+        assert_eq!(entry["target_ms"], serde_json::json!(4.0));
+        assert_eq!(entry["starting"], serde_json::json!(false));
+        // 没有数据源：null + 非空原因，绝不许填 0。
+        for (field, reason) in [("probe", "probe_reason"), ("alignment", "alignment_reason")] {
+            assert!(entry[field].is_null(), "{field} must be null");
+            assert!(
+                entry[reason].as_str().is_some_and(|text| !text.is_empty()),
+                "{reason} must explain the null"
+            );
+        }
+        for counter in ["not_due", "skips", "underruns_after_decrease"] {
+            assert!(
+                entry["counters"][counter].is_null(),
+                "counters.{counter} must be null, not 0"
+            );
+        }
+        assert_eq!(
+            entry["counters"]["underruns"],
+            serde_json::json!(5),
+            "underruns 是真实值"
+        );
+        assert!(
+            entry["counters_reason"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+            "缺三个计数器时必须给原因"
+        );
+        // 0 次调整 = 事实上的空列表（可与「未知」区分）；计数恒为真实值。
+        assert_eq!(entry["adjustments"], serde_json::json!([]));
+        assert_eq!(entry["adjustments_count"], serde_json::json!(0));
+        assert!(entry["adjustments_reason"].is_null());
+    }
+
+    /// adaptive 有调整次数但 host 不导出逐次事件 ⇒ null + 原因，不编事件。
+    #[test]
+    fn input_buffers_adaptive_stream_reports_count_but_no_invented_events() {
+        let doc = app::render_input_buffers(&[adaptive_stats(384, true, 3)], None, 48_000);
+        let entry = &doc[0];
+        // 没有启动输入表 ⇒ stream_id null + 原因（测试入口才会缺）。
+        assert!(entry["stream_id"].is_null());
+        assert!(entry["stream_id_reason"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()));
+        assert_eq!(entry["mode"], serde_json::json!("adaptive"));
+        assert_eq!(entry["mode_source"], serde_json::json!("config"));
+        assert_eq!(entry["target_ms"], serde_json::json!(8.0));
+        assert_eq!(entry["starting"], serde_json::json!(true));
+        assert_eq!(entry["adjustments_count"], serde_json::json!(3));
+        assert!(
+            entry["adjustments"].is_null(),
+            "没有逐次事件来源时必须是 null，不许编"
+        );
+        assert!(entry["adjustments_reason"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()));
+    }
+
+    /// 状态文件：每流一项、与 input_streams 同序、单行 JSON。
+    #[test]
+    fn status_file_reports_input_buffers_per_stream() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "khaen-rt-host-status-buffers-{}.json",
+            std::process::id()
+        ));
+        let mut runtime = status();
+        runtime.plan_rate = 48_000;
+        runtime.input_streams = vec![fixed_stats(2, 192), adaptive_stats(288, false, 1)];
+        let ids = vec![
+            app::InputStreamId {
+                stream_id: "239.69.16.150:5004".to_string(),
+            },
+            app::InputStreamId {
+                stream_id: "239.69.16.151:5004".to_string(),
+            },
+        ];
+        app::write_status_file_ext(
+            &path,
+            &runtime,
+            &DeviceLifecycle::new(),
+            None,
+            None,
+            None,
+            Some(&ids),
+        )
+        .expect("write status file");
+        let text = std::fs::read_to_string(&path).expect("read status file");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(text.matches('\n').count(), 1, "must be a single line");
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        let buffers = doc["input_buffers"]
+            .as_array()
+            .expect("input_buffers array");
+        assert_eq!(buffers.len(), 2, "每流一项");
+        assert_eq!(
+            buffers[0]["stream_id"],
+            serde_json::json!("239.69.16.150:5004")
+        );
+        assert_eq!(buffers[0]["latency_frames"], serde_json::json!(192));
+        assert_eq!(buffers[0]["target_ms"], serde_json::json!(4.0));
+        assert_eq!(
+            buffers[1]["stream_id"],
+            serde_json::json!("239.69.16.151:5004")
+        );
+        assert_eq!(buffers[1]["mode"], serde_json::json!("adaptive"));
+        assert_eq!(buffers[1]["target_ms"], serde_json::json!(6.0));
+        assert!(buffers[1]["probe"].is_null());
     }
 
     #[test]
@@ -1766,6 +2115,7 @@ mod tests {
             Some(&format),
             Some(&tracker),
             Some(&test_tone),
+            None,
         )
         .expect("write status file with deltas");
         let text = std::fs::read_to_string(&path).expect("read status file");

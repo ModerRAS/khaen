@@ -36,8 +36,8 @@ use khaen_host::backend::BackendError;
 use khaen_host::runtime::{Runtime, RuntimeError, RuntimeStatus};
 
 use crate::app::{
-    check_device_rate, device_pcm_index, print_status, read_cards_text, read_hw_rate,
-    resolve_card_index, write_status_file_ext,
+    check_device_rate, device_pcm_index, input_stream_ids, print_status, read_cards_text,
+    read_hw_rate, resolve_card_index, write_status_file_ext,
 };
 
 /// 第一次重开前的退避（毫秒）。
@@ -288,6 +288,8 @@ fn persist_status<P: PcmOutput>(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     let test_tone = bridge.test_tone().map(|slot| slot.as_ref());
+    // T311：input_buffers 的 stream_id 来自当前生效的输入表（与 input_streams 同序）。
+    let input_ids = input_stream_ids(runtime.config());
     if let Err(error) = write_status_file_ext(
         path,
         &status,
@@ -295,6 +297,7 @@ fn persist_status<P: PcmOutput>(
         Some(&runtime.config().engine),
         Some(&tracker),
         test_tone,
+        Some(&input_ids),
     ) {
         eprintln!(
             "khaen-rt-host: cannot write status file {}: {error}",
@@ -347,6 +350,8 @@ fn enqueue_status<P: PcmOutput>(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     let tone = bridge.test_tone().cloned();
+    // T311：输入标识在块线程侧取快照（非 RT 的少量分配），随作业 move 到写盘线程。
+    let input_ids = input_stream_ids(runtime.config());
     let job: StatusJob = Box::new(move || {
         if let Err(error) = write_status_file_ext(
             &path,
@@ -355,6 +360,7 @@ fn enqueue_status<P: PcmOutput>(
             Some(&engine),
             Some(&tracker),
             tone.as_deref(),
+            Some(&input_ids),
         ) {
             eprintln!(
                 "khaen-rt-host: cannot write status file {}: {error}",
