@@ -1567,7 +1567,23 @@ pub fn analyze_recording(
     sweep: &[f64],
     p: &LabParams,
     peak_ref: usize,
-) -> (Resp, f64, f64) {
+) -> Result<(Resp, f64, f64)> {
+    if sweep.is_empty() {
+        bail!("扫频为空，无法反卷积");
+    }
+    // 宁可拒绝，不许静默降级：录音不够长时 deconvolve 会把尾部补零，
+    // 于是「尾巴消失了」会被当成「衰减很好」，直接污染 EDC。
+    let avail = mic.len() as i64 - sweep.len() as i64 + 1;
+    if avail < p.seg as i64 {
+        bail!(
+            "录音 {} 采样，扣掉扫频 {} 后只剩 {} 采样，不足一个评价窗 {} 采样；\
+             尾部会被补零、EDC 会假性偏好——拒绝出数",
+            mic.len(),
+            sweep.len(),
+            avail.max(0),
+            p.seg
+        );
+    }
     let h = crate::dsp::deconvolve(mic, sweep, p.fs, SWEEP_BAND);
     let pk = argmax_abs(&h) as i64;
     let mut seg = vec![0.0f64; p.seg];
@@ -1583,7 +1599,7 @@ pub fn analyze_recording(
     let resp = evaluate(&seg, idx, &seg_fft, p.fs, p.eval_band());
     let edt_s = edt_ms(&seg, idx, p.fs) / 1e3;
     let mic_peak = mic.iter().fold(0.0f64, |a, v| a.max(v.abs()));
-    (resp, edt_s, 20.0 * mic_peak.max(1e-300).log10())
+    Ok((resp, edt_s, 20.0 * mic_peak.max(1e-300).log10()))
 }
 
 /// 在目录里找某方案的录音：按 .wav / .raw / .f64 顺序找第一个存在的。
@@ -1634,6 +1650,11 @@ fn compare_usage() -> String {
         "",
         "  录音必须与 bench 的扫频一致：一整段 25 s 对数扫频，五路同播。",
         "  支持 <scheme>.wav / .raw（UMIK S24_3LE）/ .f64，按这个顺序找。",
+        "",
+        "  录音太短（扣掉扫频后不足一个评价窗）会**拒绝出数**并标 REJECTED：",
+        "  补零会让尾部看起来消失，EDC 假性偏好，宁可拒绝也不给错数。",
+        "",
+        "  退出码：0=每一步都测到；6=一条都没测到；7=只测到一部分（含被拒）。",
     ]
     .join("\n")
 }
@@ -1703,7 +1724,19 @@ pub fn compare(data_dir: &Path, rest: &[String]) -> Result<i32> {
             continue;
         }
         let mic = io::read_audio(&wav).with_context(|| format!("读录音 {}", wav.display()))?;
-        let (resp, edt_s, mic_peak_db) = analyze_recording(&mic, &sweep, &p, peak_ref);
+        let (resp, edt_s, mic_peak_db) = match analyze_recording(&mic, &sweep, &p, peak_ref) {
+            Ok(v) => v,
+            Err(e) => {
+                println!(
+                    "{scheme:<22} {p50s:>10} {:>10} {:>8} {pedts:>9} {:>9} {:>8}  拒绝：{e}",
+                    "-", "-", "-", "-"
+                );
+                rows.push(
+                    json!({"scheme": scheme, "status": "REJECTED", "reason": format!("{e}")}),
+                );
+                continue;
+            }
+        };
         let m50 = resp.edc[1];
         let d50 = p50.map(|v| m50 - v);
         let d_edt_ms = p_edt.map(|v| (edt_s - v) * 1e3);
@@ -1725,6 +1758,8 @@ pub fn compare(data_dir: &Path, rest: &[String]) -> Result<i32> {
             "mic_peak_dbfs": mic_peak_db, "measured": resp.to_json(),
         }));
     }
+    let total = steps.len();
+    let rejected = rows.iter().filter(|r| r["status"] == "REJECTED").count();
     let out = rec_dir.join("compare.json");
     std::fs::write(
         &out,
@@ -1739,12 +1774,18 @@ pub fn compare(data_dir: &Path, rest: &[String]) -> Result<i32> {
     )?;
     println!();
     println!(
-        "  实测 {measured}/{} 步；已写 {}",
-        steps.len(),
+        "  实测 {measured}/{total} 步（拒 {rejected} 步）；已写 {}",
         out.display()
     );
     println!("  评价口径与 bench 相同（metrics::evaluate，EDC 分母=段首，按 peak_idx 对齐）。");
-    Ok(if measured == 0 { 6 } else { 0 })
+    // 只有「每一步都测到了」才给 0：缺录音或录音被拒都算没做完，不能静默当成功。
+    Ok(if measured == total {
+        0
+    } else if measured == 0 {
+        6
+    } else {
+        7
+    })
 }
 
 #[cfg(test)]
@@ -1769,7 +1810,7 @@ mod compare_tests {
         let fft = Fft::new(nfft);
         let mut rec = fft.convolve(&y, &sweep, y.len() + sweep.len() - 1);
         rec.truncate(y.len() + sweep.len() - 1);
-        let (resp, _edt, _pk) = analyze_recording(&rec, &sweep, &p, peak_ref);
+        let (resp, _edt, _pk) = analyze_recording(&rec, &sweep, &p, peak_ref).expect("反卷积评价");
         // 直接对 y 评价作为参照
         let seg_fft = Fft::new(p.seg);
         let want = evaluate(&y, peak_ref, &seg_fft, p.fs, p.eval_band());
@@ -1834,7 +1875,7 @@ mod compare_tests {
         let mut rec = fft.convolve(&y, &sweep, y.len() + sweep.len() - 1);
         rec.truncate(y.len() + sweep.len() - 1);
 
-        let (got, _edt, _pk) = analyze_recording(&rec, &sweep, &p, idx);
+        let (got, _edt, _pk) = analyze_recording(&rec, &sweep, &p, idx).expect("反卷积评价");
         let d = (got.edc[1] - want.edc[1]).abs();
         assert!(
             d < 1.0,
@@ -1844,6 +1885,19 @@ mod compare_tests {
             d
         );
     }
+    /// 录音太短必须拒绝，不能补零后给出好看的数字（宁可拒绝，不许静默降级）。
+    #[test]
+    fn short_recording_is_rejected() {
+        let p = LabParams::default();
+        let sweep = make_sweep(p.fs, SWEEP_BAND.0, SWEEP_BAND.1, 2.0, 10.0);
+        // 只录到扫频结束，没有衰减尾巴可评
+        let mic = vec![0.001f64; sweep.len()];
+        match analyze_recording(&mic, &sweep, &p, 4800) {
+            Ok(_) => panic!("短录音应被拒绝，返回 Ok 说明在静默降级"),
+            Err(e) => println!("  拒绝信息：{e}"),
+        }
+    }
+
     /// 端到端演练：**渲染出的 WAV** 经 plant 声学 -> 模拟录音 -> 反卷积 -> 指标，
     /// 必须和 bench 直接由滤波器算出的预测一致。
     /// 这条守的是渲染链路：通道映射（LANE_PHYS）、整体定标、24 bit 量化。
@@ -1913,7 +1967,45 @@ mod compare_tests {
             }
         }
 
-        let (got, _edt, _pk) = analyze_recording(&rec, &sweep, &p, cfg.lookahead);
+        // ---- 再走一遍设备真实格式：lead 2.5 s + 录音 + tail 3.5 s，
+        // 写成 2 声道 S24_3LE raw（khaen-sound measure 的 mic 产物就是这个格式），
+        // 再用 io::read_audio 读回来。这一段覆盖 read_umik_mono 的解交织与前导对齐。
+        let lead = (2.5 * p.fs) as usize;
+        let tailn = (3.5 * p.fs) as usize;
+        let mut full = vec![0.0f64; lead + rec.len() + tailn];
+        full[lead..lead + rec.len()].copy_from_slice(&rec);
+        let mut bytes = Vec::with_capacity(full.len() * 6);
+        for v in full.iter() {
+            let s = (v.clamp(-0.9999, 0.9999) * 8_388_607.0).round() as i32;
+            let u = (s & 0xFF_FFFF) as u32;
+            bytes.extend_from_slice(&[
+                (u & 0xFF) as u8,
+                ((u >> 8) & 0xFF) as u8,
+                ((u >> 16) & 0xFF) as u8,
+            ]);
+            bytes.extend_from_slice(&[0, 0, 0]);
+        }
+        let raw_path = out.join(format!("{}.raw", plan.id));
+        std::fs::write(&raw_path, &bytes).expect("写模拟设备录音");
+        let mic = io::read_audio(&raw_path).expect("读回设备 raw");
+        assert_eq!(mic.len(), full.len(), "2 声道解交织后长度应等于帧数");
+        let (dev, _edt2, _pk2) =
+            analyze_recording(&mic, &sweep, &p, cfg.lookahead).expect("设备格式反卷积评价");
+        let dd = (dev.edc[1] - pred.edc[1]).abs();
+        println!(
+            "  设备格式（2ch raw + 前导 2.5 s + 尾 3.5 s）：EDC50 {:.2} vs 预测 {:.2}（差 {:.2} dB）",
+            dev.edc[1], pred.edc[1], dd
+        );
+        let _ = std::fs::remove_file(&raw_path);
+        assert!(
+            dd < 1.0,
+            "设备 raw 格式往返 EDC50 应与预测一致：{:.2} vs {:.2}（差 {:.2} dB）",
+            dev.edc[1],
+            pred.edc[1],
+            dd
+        );
+        let (got, _edt, _pk) =
+            analyze_recording(&rec, &sweep, &p, cfg.lookahead).expect("反卷积评价");
         let d = (got.edc[1] - pred.edc[1]).abs();
         println!(
             "  渲染往返：EDC50 录音 {:.2} vs 预测 {:.2}（差 {:.2} dB）",
