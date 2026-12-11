@@ -931,16 +931,17 @@ mod batch_ffi {
         msg_flags: i32,
     }
 
-    /// 与 Linux 64 位 `struct mmsghdr` 对应（msghdr + u32 msg_len + 尾部对齐）。
-    #[repr(C)]
     // SAFETY（T334）：三个 C 布局结构里的裸指针只指向 RecvBatch 自己持有的堆缓冲
     // （slab / control / iovecs），不指向线程栈、不跨线程共享；接收线程创建、使用、释放
     // 全在同一个线程里，跨线程移动 RecvBatch 时堆地址不变，因此实现 Send 是安全的。
     // 不加这段，Linux 上 UdpPacketSource 无法 move 进接收线程（CI clippy 报 E0277）。
+    // 注意：这三行必须在 #[repr(C)] 之前，否则属性会挂到 impl 块上（T334 第一次 CI 就栽在这）。
     unsafe impl Send for Iovec {}
     unsafe impl Send for Msghdr {}
     unsafe impl Send for Mmsghdr {}
 
+    /// 与 Linux 64 位 `struct mmsghdr` 对应（msghdr + u32 msg_len + 尾部对齐）。
+    #[repr(C)]
     #[derive(Debug)]
     struct Mmsghdr {
         msg_hdr: Msghdr,
