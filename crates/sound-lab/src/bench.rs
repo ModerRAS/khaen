@@ -2452,6 +2452,61 @@ mod mechanism_tests {
         println!();
     }
 
+    /// 准入上限倒逼的设计取舍：主矩阵每格 ≤4096 tap（`admission`），
+    /// 而 100 ms 前视是 4800 样本 —— 想用「主矩阵直通 + 低频带」部署，前视就得压到 4095 以内。
+    /// 这里量化压下去要付多少 EDC。
+    #[test]
+    #[ignore = "慢（多次求解），诊断用"]
+    fn lookahead_vs_admission_limit() {
+        let dir = std::path::PathBuf::from(DEFAULT_PLANTS_DIR);
+        if !dir.join("plant_0.f64").exists() {
+            eprintln!("跳过：没有 plant 数据 {}", dir.display());
+            return;
+        }
+        let p = LabParams::default();
+        let design_fft = Fft::new(p.nf);
+        let plants = load_plants(&design_fft, &dir, LANE_PHYS.len()).expect("读 plant");
+        let plant_time = plants.time;
+        println!();
+        println!("  前视 vs 准入上限（主矩阵每格上限 4096 tap）");
+        println!(
+            "  {:>12} {:>10} {:>10} {:>12}",
+            "前视 ms", "d0 样本", "filter_len", "EDC50"
+        );
+        for la in [100.0f64, 85.0, 80.0, 64.0] {
+            let cfg = make_cfg(&p, la, 38.0);
+            let alloc = Allocation {
+                weighting: Weighting::PerLane,
+                support: 1.0,
+                ..Allocation::default()
+            };
+            let sol = match solve_joint_with(&plant_time, &cfg, &alloc) {
+                Ok(v) => v,
+                Err(e) => {
+                    println!("  {la:>12.0}   求解失败: {e}");
+                    continue;
+                }
+            };
+            let flen = sol.filters[0][0].len();
+            let rows: Vec<Vec<f64>> = (0..sol.filters.len())
+                .map(|j| row_of(&sol.filters, j, flen))
+                .collect();
+            let y = total_response(&plant_time, &rows, p.seg).expect("预测响应");
+            let e50 = measure(&y, &p).0.edc[1];
+            let fits = cfg.lookahead <= 4096;
+            println!(
+                "  {la:>12.0} {:>10} {flen:>10} {e50:>12.2}{}",
+                cfg.lookahead,
+                if fits {
+                    ""
+                } else {
+                    "  （主矩阵装不下）"
+                }
+            );
+        }
+        println!();
+    }
+
     /// 降采样低频带等价性：把 48 kHz 的行和滤波器按 16 倍抽取再理想插值回来，
     /// 看还原误差与 EDC 是否变化。若等价，部署可以用 1/16 的系数（契约的 MatrixBand）。
     #[test]
