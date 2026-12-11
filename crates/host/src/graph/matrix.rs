@@ -613,11 +613,15 @@ impl MatrixStage {
     }
 
     /// 估算 matrix 段的延迟（全采样率样本）：重采样滤波器群延迟 + 矩阵 FIR 群延迟。
+    /// 本段各支路里**最慢**的一条的延迟（全采样率样本）。
+    ///
+    /// 段内多条支路（主轴 + 各低频带）是求和关系，延迟不同就会在输出上梳状干涉。
+    /// 本函数报的是最大值：调用方要用它去给别的支路补延迟（例如保护段的延迟线），
+    /// 所以不能只看主轴——低频带自带「抽取 + FIR + 插值」，往往比主轴慢得多。
     pub(crate) fn estimated_latency_samples(&self) -> u64 {
-        let matrix_low_rate_samples = (self.taps.saturating_sub(1)) as f64 / 2.0;
-        match &self.mode {
+        let main = match &self.mode {
             MatrixMode::Identity => 0,
-            MatrixMode::FullRate => round_samples(matrix_low_rate_samples),
+            MatrixMode::FullRate => round_samples((self.taps.saturating_sub(1)) as f64 / 2.0),
             MatrixMode::LowRate(low) => {
                 let factor = low.factor as f64;
                 let decimator_delay = low
@@ -629,10 +633,33 @@ impl MatrixStage {
                     .first()
                     .map_or(0.0, RationalResampler::group_delay_output_samples);
                 round_samples(
-                    decimator_delay + matrix_low_rate_samples * factor + interpolator_delay,
+                    decimator_delay
+                        + (self.taps.saturating_sub(1)) as f64 / 2.0 * factor
+                        + interpolator_delay,
                 )
             }
+        };
+        let mut worst = main;
+        for band in &self.bands {
+            let factor = band.low.factor as f64;
+            let decimator_delay = band
+                .low
+                .decimators
+                .first()
+                .map_or(0.0, RationalResampler::group_delay_input_samples);
+            let interpolator_delay = band
+                .low
+                .interpolators
+                .first()
+                .map_or(0.0, RationalResampler::group_delay_output_samples);
+            let band_delay = round_samples(
+                decimator_delay
+                    + (band.taps.saturating_sub(1)) as f64 / 2.0 * factor
+                    + interpolator_delay,
+            );
+            worst = worst.max(band_delay);
         }
+        worst
     }
 }
 

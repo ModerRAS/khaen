@@ -29,13 +29,8 @@ const FACTOR: u8 = 16;
 const AMPLITUDE: f32 = 0.5;
 const FRAMES: usize = 16384;
 const SETTLE: usize = 4096;
-/// 设计延迟**从引擎读**，不硬编码：改重采样参数（每相抽头 / 因子）时测试自动跟随，
-/// 硬编码会把「设计常数」当成「设计契约」，参数一动就红在错误的地方。
-fn design_latency() -> usize {
-    let mut graph =
-        PlanGraph::compile(&plan(), &config(), &AdmissionLimits::default()).expect("compile");
-    graph.estimated_latency_samples() as usize
-}
+// 每个测试都从自己编译出来的图读延迟（`estimated_latency_samples`），不硬编码：
+// 硬编码会把「设计常数」当成「设计契约」，参数一动就红在错误的地方。
 /// 目标线（100 dB 口径）。
 const TARGET_GAIN_DB: f64 = 0.01;
 const TARGET_IMAGE_DB: f64 = -100.0;

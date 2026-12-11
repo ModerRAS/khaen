@@ -216,3 +216,67 @@ fn bands_survive_a_plan_roundtrip() {
     let mut roundtrip = compile(&decoded);
     assert_eq!(run(&mut direct, &input), run(&mut roundtrip, &input));
 }
+/// 低频带的延迟必须体现在方案自报延迟里。
+///
+/// 修前：`estimated_latency_samples()` 只看主轴，主轴是 identity 时报 0，
+/// 而低频带实际有「抽取 + FIR + 插值」的延迟——调用方据此对齐别的支路就会错位。
+#[test]
+fn band_delay_is_reported_by_the_plan() {
+    let plain = {
+        let graph = compile(&plan_with(identity_matrix()));
+        graph.estimated_latency_samples()
+    };
+    // 用对称 FIR（taps=3、中点=1）测延迟：线性相位假设下群延迟 = (taps-1)/2 × F = 16，
+    // 非对称系数（如 [1,0]）的真实延迟是 0，与线性相位估算对不上，不适合做这条断言。
+    let symmetric = || {
+        let taps = 3usize;
+        let mut coeffs = vec![0.0f32; CHANNELS * CHANNELS * taps];
+        for lane in 0..CHANNELS {
+            coeffs[(lane * CHANNELS + lane) * taps + 1] = 1.0;
+        }
+        MatrixBand {
+            decimation: 16,
+            interpolation: 16,
+            taps: taps as u32,
+            coeffs,
+        }
+    };
+    let mut matrix = identity_matrix();
+    matrix.bands.push(symmetric());
+    let with_band = {
+        let graph = compile(&plan_with(matrix));
+        graph.estimated_latency_samples()
+    };
+    assert!(
+        with_band > plain,
+        "带延迟未计入：无带 {plain}，有带 {with_band}"
+    );
+    // 冲激峰位置必须等于自报延迟（整数样本，允许 ±1 的取整差）。
+    // 主轴必须静音，否则它在 0 帧就有输出，峰会被主轴挡住。
+    let mut silent = vec![0.0f32; CHANNELS * CHANNELS];
+    let mut band_only =
+        MatrixSection::single_band(CHANNELS as u16, CHANNELS as u16, 1, 1, 1, silent.clone());
+    band_only.bands.push(symmetric());
+    let mut graph = compile(&plan_with(band_only));
+    let _ = &mut silent;
+    let mut input = vec![0.0f32; 8192 * CHANNELS];
+    input[0] = 1.0;
+    input[1] = 1.0;
+    let mut output = vec![0.0f32; input.len()];
+    graph.process(&input, &mut output);
+    let mut peak = 0usize;
+    let mut best = 0.0f32;
+    for frame in 0..8192 {
+        let value = output[frame * CHANNELS].abs();
+        if value > best {
+            best = value;
+            peak = frame;
+        }
+    }
+    let reported = with_band as i64;
+    let measured = peak as i64;
+    assert!(
+        (reported - measured).abs() <= 1,
+        "自报延迟 {reported} 与冲激峰 {measured} 不一致"
+    );
+}
