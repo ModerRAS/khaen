@@ -43,9 +43,9 @@ import { refreshStatus, statusState } from '@/stores/status'
 import { isStatusStale } from '@/api/status'
 import { loadReleaseVersion, releaseVersionState } from '@/stores/version'
 
-import { applyAllPending, discardAllPending, lastApplyNotice, pendingApplying, pendingCount, pendingGroups, setLastApplyNotice } from '@/stores/pending'
+import { appliedRecords, applyAllPending, discardAllPending, lastApplyNotice, pendingApplying, pendingCount, pendingGroups, setLastApplyNotice } from '@/stores/pending'
 import { liveLabel, startLiveStream } from '@/stores/live'
-const { t } = useI18n({ useScope: 'global' })
+const { t, locale } = useI18n({ useScope: 'global' })
 const route = useRoute()
 const router = useRouter()
 const { isMobile, isNarrow } = useViewport()
@@ -250,6 +250,11 @@ const pendingBusy = ref(false)
 const pendingError = ref<string | null>(null)
 const pendingProgress = ref<string | null>(null)
 
+/** 已生效记录的时间（本地时区，24 小时制）。 */
+function appliedTime(at: number): string {
+  return new Date(at).toLocaleTimeString(locale.value === 'en-US' ? 'en-US' : 'zh-CN', { hour12: false })
+}
+
 function explainReason(reason: string): string {
   return /forbidden/i.test(reason) ? t('pending.forbiddenHint') + ' (' + reason + ')' : reason
 }
@@ -389,13 +394,13 @@ async function discardAll(): Promise<void> {
 
     <Teleport to="body">
     <button
-      v-if="pendingCount > 0"
+      v-if="pendingCount > 0 || appliedRecords.length > 0"
       type="button"
       class="pending-chip"
-      :aria-label="t('pending.open', { count: pendingCount })"
+      :aria-label="pendingCount > 0 ? t('pending.open', { count: pendingCount }) : t('pending.openApplied', { count: appliedRecords.length })"
       @click="pendingOpen = true"
     >
-      {{ t('pending.chip', { count: pendingCount }) }}
+      {{ pendingCount > 0 ? t('pending.chip', { count: pendingCount }) : t('pending.chipApplied', { count: appliedRecords.length }) }}
     </button>
 
     <div v-if="pendingOpen" class="pending-mask" @click.self="pendingOpen = false">
@@ -423,10 +428,25 @@ async function discardAll(): Promise<void> {
           </table>
         </div>
 
+        <div v-if="appliedRecords.length > 0" class="pending-applied">
+          <div class="pending-group__name">{{ t('pending.appliedTitle') }}</div>
+          <div v-for="record in appliedRecords" :key="record.key + '-' + record.at" class="pending-applied__row">
+            <div class="k-between">
+              <span>{{ record.group }}</span>
+              <span class="k-small k-dim">{{ appliedTime(record.at) }} · {{ t('pending.appliedBadge') }}</span>
+            </div>
+            <ul class="pending-applied__list">
+              <li v-for="entry in record.entries" :key="entry.key" class="k-small k-mono">
+                {{ entry.label }} · {{ entry.from }} → {{ entry.to }}
+              </li>
+            </ul>
+          </div>
+        </div>
+
         <p v-if="pendingProgress !== null" class="k-small k-dim">{{ pendingProgress }}</p>
         <p v-if="pendingError !== null" class="k-small pending-error">{{ pendingError }}</p>
 
-        <div class="k-row pending-actions">
+        <div v-if="pendingCount > 0" class="k-row pending-actions">
           <button type="button" class="k-btn ghost" :disabled="pendingBusy" @click="discardAll">{{ t('pending.discard') }}</button>
           <span class="k-spacer" />
           <button type="button" class="k-btn primary" :disabled="pendingBusy" @click="applyAll">
@@ -505,6 +525,9 @@ async function discardAll(): Promise<void> {
 .pending-group__name { font-size: 12px; color: var(--khaen-text-muted); margin: 6px 0 4px; }
 .pending-error { color: var(--khaen-danger); }
 .pending-actions { margin-top: 6px; gap: 8px; }
+.pending-applied { margin-top: 8px; }
+.pending-applied__row { padding: 6px 0; border-top: 1px dashed rgba(143,163,184,.25); }
+.pending-applied__list { margin: 4px 0 0; padding-left: 16px; color: var(--khaen-text-secondary); }
 
 .topbar__version {
   display: inline-flex;

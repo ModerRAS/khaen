@@ -11,7 +11,7 @@ const messages = {
     fullScale: 'Full scale (0.0 dB)',
     belowFull: '{db} dB below full scale',
     draftNone: 'Draft: none',
-    draftValue: 'Draft: {db} dB (not applied)',
+    draftValue: 'Draft: {db} (not applied)',
     prepare: 'Prepare',
     apply: 'Apply',
     drop: 'Discard',

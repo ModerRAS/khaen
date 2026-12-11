@@ -269,6 +269,7 @@ const API = {
   '/healthz': { ok: true, version: 'preview' }
 }
 
+let pendingFormat = null
 let pendingMode = null
 let pendingProfile = null
 
@@ -449,18 +450,22 @@ const server = createServer(async (request, response) => {
     return
   }
   if (url.pathname === '/api/surface' && request.method === 'POST') {
-    // POST /api/surface {surface:'mode', data:{mode}} —— 只签草稿，commit 才生效
+    // POST /api/surface {surface, data} —— 只签草稿，commit 才生效
     const chunks = []
     for await (const chunk of request) chunks.push(chunk)
+    let surface = 'mode'
     try {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
-      pendingMode = body?.data?.mode ?? body?.mode ?? null
+      surface = typeof body?.surface === 'string' ? body.surface : 'mode'
+      if (surface === 'mode') {
+        pendingMode = body?.data?.mode ?? body?.mode ?? null
+      }
     } catch {
       pendingMode = null
     }
     json(response, {
       ok: true,
-      surface: 'mode',
+      surface,
       engine_token: 'preview-mode-token',
       planned_version: 8,
       changed: true,
@@ -543,10 +548,42 @@ const server = createServer(async (request, response) => {
     })
     return
   }
+  if (url.pathname === '/api/format' && request.method === 'POST') {
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    let body = {}
+    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { body = {} }
+    const format = API['/api/status'].format
+    pendingFormat = {
+      sample_rate: typeof body.sample_rate === 'number' ? body.sample_rate : format.plan_rate,
+      block_frames: typeof body.chunksize === 'number' ? body.chunksize : format.block_frames
+    }
+    json(response, {
+      ok: true,
+      surface: 'format',
+      engine_token: 'mock-engine-token-format',
+      planned_version: 9,
+      changed: true,
+      format: { sample_rate: pendingFormat.sample_rate, block_size: pendingFormat.block_frames, channels: format.channels },
+      device_restart_required: true
+    })
+    return
+  }
+  if (url.pathname === '/api/abort' && request.method === 'POST') {
+    pendingFormat = null
+    pendingMode = null
+    json(response, { ok: true, aborted: true, aborted_surface: null })
+    return
+  }
   if (url.pathname === '/api/commit' && request.method === 'POST') {
     // 让模式切换有可见后果：commit 后 /api/status 的 state.value 跟着变
     if (pendingMode !== null) {
       API['/api/status'].state.value = pendingMode === 'off' ? 'off' : 'running'
+    }
+    if (pendingFormat !== null) {
+      API['/api/status'].format.plan_rate = pendingFormat.sample_rate
+      API['/api/status'].format.block_frames = pendingFormat.block_frames
+      pendingFormat = null
     }
     json(response, { ok: true, applied: true, version: 8, graph_id: 'graph-preview', mode: pendingMode ?? 'aes67', changed: true })
     return

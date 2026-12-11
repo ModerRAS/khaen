@@ -47,7 +47,7 @@ import {
   retryDeviceReadback
 } from '@/stores/control'
 import { formatClock, formatDecimal, formatInteger, shortenId, toRateUnit } from '@/utils/format'
-import { clearPendingLayer, setPendingLayer, type PendingEntry } from '@/stores/pending'
+import { applyPendingLayer, clearPendingLayer, setPendingLayer, type PendingEntry } from '@/stores/pending'
 import type { StatusKind } from '@/types/ui'
 
 const { t, locale } = useI18n({ useScope: 'global' })
@@ -399,8 +399,6 @@ async function applyFormatPatch(): Promise<void> {
   }
   const expectedRate = patch.sample_rate ?? null
   const expectedBlock = patch.chunksize ?? null
-  selectedRate.value = undefined
-  selectedBlock.value = undefined
   await refresh()
   const format = data.value?.format
   const gotRate = format?.plan_rate ?? null
@@ -415,14 +413,22 @@ async function applyFormatPatch(): Promise<void> {
       })
     )
   }
+  selectedRate.value = undefined
+  selectedBlock.value = undefined
+  publishPending()
 }
 
+/** 一步应用：和右下角面板共用 applyPendingLayer('format')；成功后记「已生效」。 */
 async function onApplyFormat(): Promise<void> {
   if (controlState.busy !== null) {
     return
   }
   try {
-    await applyFormatPatch()
+    publishPending()
+    const applied = await applyPendingLayer('format')
+    if (!applied) {
+      await applyFormatPatch()
+    }
     ElMessage.success(t('formatPage.apply.applied'))
   } catch (cause) {
     const reason = cause instanceof ApiError

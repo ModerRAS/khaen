@@ -3,9 +3,13 @@
 const messages = {
   pending: {
     chip: '未应用的改动 {count}（本地草稿）',
+    chipApplied: '已生效 {count}',
+    openApplied: '查看已生效记录（{count}）',
+    appliedTitle: '已生效记录（本次会话）',
+    appliedBadge: '已生效',
     open: '打开未应用的改动（{count}）',
     title: '未应用的改动',
-    hint: '所有编辑只落本地草稿（存在浏览器里，刷新后可恢复）；点「应用（立即生效）」才按页串行下发到设备。khaen 没有「保存但未生效」这一档。',
+    hint: '所有编辑先落本地草稿；页面里的「应用」和右下角面板走同一次提交（prepare→commit）。成功后该条移到「已生效记录」并带时间——khaen 没有「保存但未生效」这一档。',
     apply: '应用（立即生效）',
     applying: '正在应用…',
     discard: '放弃全部',

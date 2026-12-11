@@ -8,6 +8,8 @@
  * - 放弃全部时，若某页已经 prepare 过（拿到 engine_token 未 commit），必须 abort 释放。
  *
  * 每页向这里登记一个 layer：{ key, group, entries, apply, discard }。
+ * 页面主按钮也走 applyPendingLayer(key)：和右下角面板共用同一条 commit 路径；
+ * 成功后该层从「待提交」移到「已生效记录」（带时间），角标立刻清零。
  * - entries 是给人看的：位置 · 旧值 → 新值；
  * - apply 是真正写设备那一步（页内已有的 prepare→commit 逻辑），失败要 throw；
  * - discard 清本地草稿（不写设备）。
@@ -103,6 +105,49 @@ export function setLastApplyNotice(text: string | null): void {
 /** 应用进行中：页面据此锁住编辑（禁止改一个正在应用的层）。 */
 export const pendingApplying = ref(false)
 
+/** 已生效记录（本次会话）：面板里给用户看「什么时候、哪一页、改了什么、已生效」。 */
+export interface AppliedRecord {
+  key: string
+  group: string
+  entries: PendingEntry[]
+  /** 生效时间（毫秒时间戳） */
+  at: number
+}
+
+const MAX_APPLIED_RECORDS = 20
+export const appliedRecords = ref<AppliedRecord[]>([])
+
+function recordApplied(layer: PendingLayer): void {
+  appliedRecords.value = [
+    { key: layer.key, group: layer.group, entries: layer.entries, at: Date.now() },
+    ...appliedRecords.value
+  ].slice(0, MAX_APPLIED_RECORDS)
+}
+
+async function applyLayer(layer: PendingLayer): Promise<void> {
+  await layer.apply()
+  recordApplied(layer)
+  layers.delete(layer.key)
+}
+
+/**
+ * 应用单层（页面主按钮 / 右下角面板共用）：
+ * 成功 → 记一条「已生效」并清掉待提交；失败 → 保留该层（可重试），不写记录。
+ */
+export async function applyPendingLayer(key: string): Promise<boolean> {
+  const layer = layers.get(key)
+  if (layer === undefined) {
+    return false
+  }
+  pendingApplying.value = true
+  try {
+    await applyLayer(layer)
+    return true
+  } finally {
+    pendingApplying.value = false
+  }
+}
+
 /** 串行应用全部层；遇到失败即停（已应用的组如实报，不显示全部成功）。 */
 export async function applyAllPending(onProgress?: (group: string, index: number, total: number) => void): Promise<ApplyAllResult> {
   const order = [...layers.values()].sort((a, b) => orderIndex(a.key) - orderIndex(b.key))
@@ -112,9 +157,8 @@ export async function applyAllPending(onProgress?: (group: string, index: number
     const layer = order[index]
     onProgress?.(layer.group, index + 1, order.length)
     try {
-      await layer.apply()
+      await applyLayer(layer)
       applied.push(layer.group)
-      layers.delete(layer.key)
     } catch (cause) {
       pendingApplying.value = false
       return { appliedGroups: applied, failedGroup: layer.group, reason: cause instanceof Error ? cause.message : String(cause) }
@@ -139,4 +183,5 @@ export async function discardAllPending(): Promise<void> {
 /** 仅用于测试/登出清理。 */
 export function resetPendingLayers(): void {
   layers.clear()
+  appliedRecords.value = []
 }

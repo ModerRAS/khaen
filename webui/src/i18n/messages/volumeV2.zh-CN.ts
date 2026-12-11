@@ -11,7 +11,7 @@ const messages = {
     fullScale: '满刻度（0.0 dB）',
     belowFull: '低于满刻度 {db} dB',
     draftNone: '草稿：无',
-    draftValue: '草稿：{db} dB（未应用）',
+    draftValue: '草稿：{db}（未应用）',
     prepare: '准备',
     apply: '应用',
     drop: '放弃',

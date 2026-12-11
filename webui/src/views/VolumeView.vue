@@ -29,7 +29,7 @@ import MotuVolumeReadback from '@/components/motu/MotuVolumeReadback.vue'
 import MotuVolumeControl from '@/components/motu/MotuVolumeControl.vue'
 import { useMotuPolling } from '@/components/motu/useMotuPolling'
 import type { GainEntry } from '@/api/control'
-import { clearPendingLayer, setPendingLayer, type PendingEntry } from '@/stores/pending'
+import { applyPendingLayer, clearPendingLayer, setPendingLayer, type PendingEntry } from '@/stores/pending'
 
 const { t } = useI18n({ useScope: 'global' })
 
@@ -57,7 +57,11 @@ function onRefreshPage(): void {
 const data = computed(() => statusState.data)
 const muted = computed<boolean | null>(() => data.value?.state.muted ?? null)
 const laneCount = computed(() => data.value?.format.channels ?? null)
-const draftActive = computed(() => appliedDb.value !== null && appliedDb.value !== draftDb.value)
+/**
+ * 有草稿 = 目标值不等于已应用值。已应用值未知（appliedDb=null，daemon 没有逐 lane 回读）时，
+ * 以全 0 dB 为起点比较：否则用户拖了滑块也永远不算草稿，页面「应用」会变成空操作。
+ */
+const draftActive = computed(() => draftDb.value !== (appliedDb.value ?? 0))
 const shownDb = computed(() => draftDb.value)
 
 function fmt(db: number): string {
@@ -80,20 +84,19 @@ function buildGains(): GainEntry[] {
   return Array.from({ length: count }, (_, lane) => ({ lane, gain_db: draftDb.value }))
 }
 
-/** 一步应用：没有草稿就先 prepare，再 commit；绝不要求用户先点「准备」。 */
+/**
+ * 一步应用：和右下角「未应用的改动」面板走**同一条** applyPendingLayer('volume')
+ * （内部 prepare→commit），成功后该层立刻变成「已生效记录」，角标清零。
+ */
 async function onApply(): Promise<void> {
   if (busy.value) return
   busy.value = true
   try {
-    if (volumeDraft.value === null) {
-      await prepareVolume(buildGains())
+    publishPending()
+    const applied = await applyPendingLayer('volume')
+    if (!applied) {
+      return
     }
-    const ack = await commitControlDraft()
-    if (ack === null) {
-      throw new Error(t('volumeV2.commitMissing'))
-    }
-    appliedDb.value = draftDb.value
-    await refreshStatus()
     ElMessage.success(t('volumeV2.applyDone'))
   } catch (cause) {
     ElMessage.error(t('volumeV2.applyFailed', { reason: describeError(cause) }))
@@ -139,7 +142,7 @@ async function onToggleMute(): Promise<void> {
 
 /** 电平草稿登记到顶栏清单：应用 = prepare(volume) → commit，两步都在这里，避免两个入口分叉。 */
 function publishPending(): void {
-  if (laneCount.value === null) {
+  if (laneCount.value === null || !draftActive.value) {
     clearPendingLayer('volume')
     return
   }

@@ -3,9 +3,13 @@
 const messages = {
   pending: {
     chip: 'Unapplied changes {count} (local draft)',
+    chipApplied: '{count} applied',
+    openApplied: 'View applied records ({count})',
+    appliedTitle: 'Applied this session',
+    appliedBadge: 'applied',
     open: 'Open unapplied changes ({count})',
     title: 'Unapplied changes',
-    hint: 'Edits live only in a browser-local draft (restored after refresh); nothing reaches the device until "Apply (takes effect now)", which pushes page by page. khaen has no "saved but inactive" step.',
+    hint: 'Edits stay local until applied; the page\'s Apply button and this panel run the same commit. After success the entry moves to Applied with a timestamp — khaen has no saved-but-inactive state.',
     apply: 'Apply (takes effect now)',
     applying: 'applying…',
     discard: 'Discard all',

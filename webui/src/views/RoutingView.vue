@@ -30,7 +30,7 @@ import {
 import { fetchChannelAttrs } from '@/api/channelAttrs'
 import Sheet from '@/components/Sheet.vue'
 import ChangeList from '@/components/ChangeList.vue'
-import { setPendingLayer, clearPendingLayer } from '@/stores/pending'
+import { applyPendingLayer, setPendingLayer, clearPendingLayer } from '@/stores/pending'
 import { createAes67Api } from '@/api/aes67'
 import { useViewport } from '@/composables/useViewport'
 
@@ -591,7 +591,7 @@ function sheetApply(): void {
     connected: target.connected,
     filter
   })
-  void apply().then((ok) => {
+  void applyThroughRegistry().then((ok) => {
     if (ok) sheet.value = null
   })
 }
@@ -755,6 +755,19 @@ function requestId(tag: string): string {
 
 const lastApplyError = ref<string | null>(null)
 
+/** 页面「应用」与右下角面板走同一条 applyPendingLayer('routing')；成功后登记「已生效」。 */
+async function applyThroughRegistry(): Promise<boolean> {
+  try {
+    if (await applyPendingLayer('routing')) {
+      return true
+    }
+  } catch {
+    // apply() 已经弹过 daemon 原文；这里只把结果告诉调用方
+    return false
+  }
+  return apply()
+}
+
 async function apply(): Promise<boolean> {
   const drafts = [...pending.value.values()]
   if (drafts.length === 0) {
@@ -890,7 +903,7 @@ onBeforeUnmount(() => {
       <button class="k-btn k-btn--sm ghost" type="button" :disabled="!hasDraft()" @click="clearDraft">
         {{ t('routingV2.revert') }}
       </button>
-      <button class="k-btn k-btn--sm primary" type="button" :disabled="!hasDraft() || applying" @click="apply">
+      <button class="k-btn k-btn--sm primary" type="button" :disabled="!hasDraft() || applying" @click="applyThroughRegistry">
         {{ t('routingV2.apply') }}
       </button>
     </div>
