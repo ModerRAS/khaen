@@ -201,6 +201,7 @@ impl PlanBuilder {
                 src: channel,
                 dst: channel,
                 gain: 1.0,
+                filter: None,
             })
             .collect();
         Self::new(config)
@@ -276,6 +277,7 @@ impl PlanBuilder {
                     src: channel,
                     dst: channel,
                     gain: 1.0,
+                    filter: None,
                 })
                 .collect(),
         });

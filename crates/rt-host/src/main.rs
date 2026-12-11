@@ -1874,6 +1874,7 @@ mod tests {
                 src: lane,
                 dst: lane,
                 gain: 1.0,
+                filter: None,
             })
             .collect();
         let filters: Vec<CrossoverFilter> = (0..lanes)

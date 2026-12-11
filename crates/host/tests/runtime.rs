@@ -327,6 +327,7 @@ fn identity_plan(channels: u16, block_frames: u32, sample_rate: u32) -> Plan {
                     src: lane,
                     dst: lane,
                     gain: 1.0,
+                    filter: None,
                 })
                 .collect(),
         }),

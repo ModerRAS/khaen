@@ -293,6 +293,7 @@ fn content_and_routing_do_not_block_but_matrix_does() {
             src: 0,
             dst: 0,
             gain: 0.5,
+            filter: None,
         }],
     });
     let outcome = predict_levels(&content, &[1_000.0]).expect("content must not block");
@@ -465,6 +466,7 @@ fn identity_content(channels: u16) -> ContentSection {
                 src: channel,
                 dst: channel,
                 gain: 1.0,
+                filter: None,
             })
             .collect(),
     }
@@ -533,6 +535,7 @@ fn crossed_folds_still_predicts_under_ignore_folds() {
                 src,
                 dst,
                 gain: std::f32::consts::FRAC_1_SQRT_2,
+                filter: None,
             });
         }
     }
@@ -565,16 +568,19 @@ fn fold_weighting_is_opt_in_and_changes_levels() {
                 src: 0,
                 dst: 0,
                 gain: std::f32::consts::FRAC_1_SQRT_2,
+                filter: None,
             },
             Fold {
                 src: 1,
                 dst: 0,
                 gain: std::f32::consts::FRAC_1_SQRT_2,
+                filter: None,
             },
             Fold {
                 src: 0,
                 dst: 1,
                 gain: 1.0,
+                filter: None,
             },
         ],
     };
@@ -608,6 +614,7 @@ fn lane_without_any_fold_is_reported_as_unexcited() {
             src: 0,
             dst: 0,
             gain: 1.0,
+            filter: None,
         }],
     };
     let plan = fixture_plan_with(2, content, identity_routing(2), two_entries());

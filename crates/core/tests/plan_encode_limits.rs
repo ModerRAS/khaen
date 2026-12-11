@@ -33,11 +33,13 @@ fn full_plan() -> Plan {
                     src: 0,
                     dst: 0,
                     gain: 1.0,
+                    filter: None,
                 },
                 Fold {
                     src: 2,
                     dst: 0,
                     gain: 0.5,
+                    filter: None,
                 },
             ],
         }),
@@ -129,6 +131,7 @@ fn fold_count_at_the_u16_limit_is_accepted() {
             src: 0,
             dst: 0,
             gain: 1.0,
+            filter: None,
         };
         MAX_SECTION_ENTRIES
     ];
@@ -159,6 +162,7 @@ fn too_many_folds_is_rejected() {
                     src: 0,
                     dst: 0,
                     gain: 1.0,
+                    filter: None,
                 };
                 MAX_SECTION_ENTRIES + 1
             ],

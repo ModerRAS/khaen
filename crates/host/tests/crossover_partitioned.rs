@@ -128,6 +128,7 @@ fn identity_content(channels: u16) -> ContentSection {
                 src: lane,
                 dst: lane,
                 gain: 1.0,
+                filter: None,
             })
             .collect(),
     }

@@ -182,6 +182,45 @@ impl SectionKind {
     }
 }
 
+/// 折叠项滤波器的种类（低切 = 切掉低频，高切 = 切掉高频）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldFilterKind {
+    /// 低切：保留高频。
+    LowCut,
+    /// 高切：保留低频。
+    HighCut,
+}
+
+/// 折叠项滤波器的实现形态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldFilterMode {
+    /// 双二阶级联（LR2/LR4/BW2/… 都由段数与 Q 表达）。
+    Iir,
+    /// 直接给抽头的 FIR。
+    Fir,
+}
+
+/// 一条 fold 上的可选滤波器。
+///
+/// **存系数，不存设计参数**：主机不做滤波器设计（`khaen-designer` 不在 host 的依赖图里），
+/// 而且同一频率在 daemon 与主机各算一遍必然出现两套实现，会出现「界面写 60 Hz、
+/// 主机实际 58.3 Hz」这种永远查不出来的问题。`label` 只用于显示与审计。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FoldFilter {
+    /// 低切还是高切。
+    pub kind: FoldFilterKind,
+    /// IIR 还是 FIR。
+    pub mode: FoldFilterMode,
+    /// 语义标签（`FilterType` 的数值，供界面显示；不参与计算）。
+    pub label: u8,
+    /// 设计频率（Hz）。仅用于显示与审计；实际响应由下面的系数决定。
+    pub hz: f32,
+    /// IIR：biquad 级联（`a0` 已归一化）。FIR 时为空。
+    pub sections: Vec<PeqSection>,
+    /// FIR：抽头。IIR 时为空。
+    pub taps: Vec<f32>,
+}
+
 /// 内容折叠项：把源通道按增益并入目标 lane。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fold {
@@ -191,6 +230,20 @@ pub struct Fold {
     pub dst: u16,
     /// 线性增益。
     pub gain: f32,
+    /// 可选滤波器（`None` = 无滤波，编码字节与引入本字段前一致）。
+    pub filter: Option<FoldFilter>,
+}
+
+impl Fold {
+    /// 不带滤波器的折叠项——既有代码的迁移入口，字节与加字段前一致。
+    pub fn new(src: u16, dst: u16, gain: f32) -> Self {
+        Self {
+            src,
+            dst,
+            gain,
+            filter: None,
+        }
+    }
 }
 
 /// 内容布局区段。
@@ -775,6 +828,7 @@ fn decode_content(data: &[u8]) -> Result<ContentSection, PlanError> {
             src: reader.u16()?,
             dst: reader.u16()?,
             gain: reader.f32()?,
+            filter: None,
         });
     }
     reader.finish()?;

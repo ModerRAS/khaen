@@ -68,11 +68,13 @@ fn busy_plan() -> Plan {
                     src: 0,
                     dst: 0,
                     gain: 0.75,
+                    filter: None,
                 },
                 Fold {
                     src: 1,
                     dst: 1,
                     gain: 1.0,
+                    filter: None,
                 },
             ],
         }),

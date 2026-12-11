@@ -27,11 +27,13 @@ fn content_only_plan() -> Plan {
                     src: 0,
                     dst: 0,
                     gain: 1.0,
+                    filter: None,
                 },
                 Fold {
                     src: 1,
                     dst: 0,
                     gain: 0.5,
+                    filter: None,
                 },
             ],
         }),

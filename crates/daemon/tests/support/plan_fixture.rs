@@ -39,6 +39,7 @@ pub fn identity_plan() -> Plan {
                     src: lane,
                     dst: lane,
                     gain: 1.0,
+                    filter: None,
                 })
                 .collect(),
         }),

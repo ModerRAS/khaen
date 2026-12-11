@@ -53,17 +53,20 @@ fn content() -> ContentSection {
             src,
             dst: lane,
             gain: 1.0,
+            filter: None,
         });
     }
     folds.push(Fold {
         src: 0,
         dst: 3,
         gain: 0.501_187_2,
+        filter: None,
     }); // L → 炮：-6 dB
     folds.push(Fold {
         src: 1,
         dst: 3,
         gain: 0.501_187_2,
+        filter: None,
     }); // R → 炮：-6 dB
     ContentSection {
         in_channels: IN_CH,

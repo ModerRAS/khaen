@@ -140,6 +140,7 @@ fn abi_limits_are_enforced_for_folds() {
                 src: 0,
                 dst: 0,
                 gain: 1.0,
+                filter: None,
             };
             MAX_FOLDS + 1
         ];
@@ -158,6 +159,7 @@ fn fold_source_out_of_range_is_rejected() {
             src: 2,
             dst: 0,
             gain: 1.0,
+            filter: None,
         });
     });
     assert_error(
@@ -174,6 +176,7 @@ fn fold_destination_out_of_range_is_rejected() {
             src: 0,
             dst: 2,
             gain: 1.0,
+            filter: None,
         });
     });
     assert_error(

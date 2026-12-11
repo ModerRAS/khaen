@@ -78,6 +78,7 @@ fn plan(taps: &[f32]) -> Plan {
                 src: 0,
                 dst: 0,
                 gain: 1.0,
+                filter: None,
             }],
         }),
         crossover: Some(CrossoverSection {

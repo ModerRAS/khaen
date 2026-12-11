@@ -368,6 +368,7 @@ pub fn apply_surface_patch(base: &Plan, surface: &str, data: &Value) -> Result<P
                     src,
                     dst,
                     gain: gain as f32,
+                    filter: None,
                 });
             }
             content.folds = parsed;

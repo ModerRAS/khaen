@@ -68,6 +68,7 @@ fn plan() -> Plan {
                     src: lane as u16,
                     dst: lane as u16,
                     gain: 1.0,
+                    filter: None,
                 })
                 .collect(),
         }),

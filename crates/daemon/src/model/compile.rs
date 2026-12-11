@@ -562,6 +562,7 @@ fn compile_content(
             src,
             dst: channel.index,
             gain: db_to_linear(cell.gain_db),
+            filter: None,
         });
     }
     let count = folds.len();

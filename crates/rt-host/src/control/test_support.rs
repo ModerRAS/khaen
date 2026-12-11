@@ -78,6 +78,7 @@ pub(crate) fn identity_plan_with_gain(gain_db: f32) -> Plan {
             src: lane,
             dst: lane,
             gain: 1.0,
+            filter: None,
         })
         .collect();
     let filters: Vec<CrossoverFilter> = (0..lanes)
@@ -144,6 +145,7 @@ pub(crate) fn wide_plan(lanes: u16) -> Plan {
             src: lane,
             dst: lane,
             gain: 1.0,
+            filter: None,
         })
         .collect();
     let filters: Vec<CrossoverFilter> = (0..lanes)

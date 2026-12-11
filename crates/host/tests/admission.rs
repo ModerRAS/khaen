@@ -18,11 +18,13 @@ fn base_plan() -> Plan {
                     src: 0,
                     dst: 0,
                     gain: 1.0,
+                    filter: None,
                 },
                 Fold {
                     src: 1,
                     dst: 1,
                     gain: 1.0,
+                    filter: None,
                 },
             ],
         }),
@@ -189,6 +191,7 @@ fn over_abi_limit_plan_is_rejected_not_panicked() {
             src: (index % 2) as u16,
             dst: (index % 2) as u16,
             gain: 1.0,
+            filter: None,
         })
         .collect();
     if let Some(content) = &mut plan.content {
@@ -214,6 +217,7 @@ fn out_of_range_references_are_rejected() {
             src: 5,
             dst: 0,
             gain: 1.0,
+            filter: None,
         }],
     });
     if let Some(routing) = &mut plan.routing {

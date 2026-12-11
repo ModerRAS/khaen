@@ -148,6 +148,7 @@ pub fn generate(
                     src: channel.channel,
                     dst: lane.lane,
                     gain,
+                    filter: None,
                 });
                 folds_preview.push(json!({
                     "source": source.kind.as_str(),
@@ -182,6 +183,7 @@ pub fn generate(
                         src: channel.channel,
                         dst: lane.lane,
                         gain,
+                        filter: None,
                     });
                     folds_preview.push(json!({
                         "source": source.as_str(),
@@ -219,6 +221,7 @@ pub fn generate(
                         src: channel.channel,
                         dst: lane.lane,
                         gain,
+                        filter: None,
                     });
                     folds_preview.push(json!({
                         "source": source.as_str(),

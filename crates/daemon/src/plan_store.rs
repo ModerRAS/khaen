@@ -673,6 +673,7 @@ mod tests {
                         src: lane,
                         dst: lane,
                         gain: 1.0,
+                        filter: None,
                     })
                     .collect(),
             }),
