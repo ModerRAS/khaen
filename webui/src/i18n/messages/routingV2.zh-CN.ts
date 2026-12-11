@@ -73,6 +73,7 @@ const messages = {
     colLpf: '低通 Hz',
     colLpfType: '低通类型',
     filterInvalid: '低切必须小于低通（两个都填时）。',
+    filterHzTooHigh: '频率必须小于采样率的一半（上限 {limit} Hz）。',
     filterInvalidNumber: '滤波频率必须是非负数，留空表示不启用。',
     filterMismatch: '回读与预期不一致：{count} 个列的滤波未按写入生效（草稿已保留，可核对后重试）。',
     filterHpf: '低切',

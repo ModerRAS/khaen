@@ -73,6 +73,7 @@ const messages = {
     colLpf: 'LPF Hz',
     colLpfType: 'LPF type',
     filterInvalid: 'HPF must be lower than LPF when both are set.',
+    filterHzTooHigh: 'Frequency must be below half the sample rate (limit {limit} Hz).',
     filterInvalidNumber: 'Filter frequency must be a non-negative number; leave empty to disable.',
     filterMismatch: 'readback differs from expectation: {count} column(s) did not take effect as written (the draft is kept so you can retry).',
     filterHpf: 'HPF',

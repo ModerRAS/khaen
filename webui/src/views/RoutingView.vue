@@ -16,6 +16,7 @@ import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { ApiError } from '@/api/client'
 import { apiClient } from '@/stores/session'
+import { refreshStatus, statusState } from '@/stores/status'
 import {
   applyRoutingPreset,
   fetchRouting,
@@ -96,7 +97,8 @@ function cellFilter(input: string, output: string): CellFilter | null {
 function filterMark(input: string, output: string): string {
   const filter = cellFilter(input, output)
   if (filter === null) return ''
-  return (filter.kind === 'low_cut' ? '↓' : '↑') + String(Math.round(filter.hz)) + (filter.mode === 'fir' ? '·F' : '')
+  const hz = Number.isInteger(filter.hz) ? String(filter.hz) : filter.hz.toFixed(1)
+  return (filter.kind === 'low_cut' ? '↓' : '↑') + hz + (filter.mode === 'fir' ? '·F' : '')
 }
 
 function filterTitle(input: string, output: string): string {
@@ -571,6 +573,13 @@ function menuSaveFilter(): void {
     ElMessage.error(t('routingV2.filterInvalidNumber'))
     return
   }
+  // 采样率未知时不做上限判断（不编数值）；已知就必须 < fs/2
+  const rate = statusState.data?.format.plan_rate ?? null
+  const limit = rate === null ? null : rate / 2
+  if (limit !== null && hz >= limit) {
+    ElMessage.error(t('routingV2.filterHzTooHigh', { limit: String(limit) }))
+    return
+  }
   const isFir = menuAlgo.value === 'FIR'
   const taps = isFir ? Number(menuTaps.value) : null
   if (isFir && (!Number.isFinite(taps) || taps === null || taps <= 0)) {
@@ -715,6 +724,7 @@ const readonly = computed(() => matrix.value === null || matrix.value.version ==
 
 onMounted(() => {
   restoreAppliedFilters()
+  void refreshStatus()
   void load()
   void loadStreamInfo()
   window.addEventListener('click', closeMenu)
@@ -875,7 +885,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="row">
             <span>{{ t('routingV2.freqHz') }}</span>
-            <input v-model="menuHz" type="number" min="0" step="1" placeholder="Hz" />
+            <input v-model="menuHz" type="number" min="0" step="any" placeholder="Hz" inputmode="decimal" />
           </div>
           <div class="row">
             <span>{{ t('routingV2.filterAlgo') }}</span>
