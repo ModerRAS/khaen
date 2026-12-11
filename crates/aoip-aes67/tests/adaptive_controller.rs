@@ -15,6 +15,17 @@
 //!
 //! 因此本文件里 `resync_blocks` / `not_due` 的每一次计数都可归因到某一条决策。
 //!
+//! ## T320a（第 1 步）之后的接线（本文件已按新语义驱动控制器）
+//! 抬升**只**由欠载窗口触发（[`Controller::on_underrun_window`]）：上一块读到
+//! `BlockStatus::Underrun` 时，这一块的观测就是「欠载窗口」——那时停指针是免费的，
+//! 抬目标不额外产生缺口。正常播放期的窗口只喂「证据触发的下调判定」
+//! （[`Controller::consider_drain`]），证据由本文件的场景显式给出（`Stream::evidence`）——
+//! **真实证据通道（p2p 基线下降 / 10 min 稳定 / reanchor）由第 3 步接**。
+//!
+//! 因此旧口径里「常数偏移 → 探针 max 直接抬价、零欠载自愈」的账不再成立：
+//! 那个自愈发生在**正常播放期**，正是新设计禁止的方向（升延迟只能在欠载窗口免费抬，
+//! 正常播放期抬必然多出一次缺口）。本文件现在钉的是「抬价搭在已经发生的欠载上」。
+//!
 //! ## T292 修了什么（本文件是验收，修前数字保留在注释里）
 //! 1. 被丢弃的迟到包现在也进探针 ⇒ **常数偏移可被看见**。修前 4 ms 目标 + 10 ms
 //!    常数偏移：600 块里 598 次欠载、596 包 `Late`、`max_ns` 恒 0、零 Raise。
@@ -24,7 +35,9 @@
 use khaen_aoip_aes67::clock::frames_to_ns;
 use khaen_aoip_aes67::group::{same_group, stream_group, StreamClock, UngroupedReason};
 use khaen_aoip_aes67::jitter::{self, BlockStatus, JitterConfig, JitterReader, JitterWriter};
-use khaen_aoip_aes67::latency::{Adjustment, Controller, ControllerConfig, Reason};
+use khaen_aoip_aes67::latency::{
+    Adjustment, Controller, ControllerConfig, DrainDecision, DrainEvidence, Reason,
+};
 use khaen_aoip_aes67::rtp::Header;
 use khaen_aoip_aes67::sdp::{MediaClk, PtpRefClk, RefClk};
 
@@ -74,6 +87,10 @@ struct Stream {
     published: u64,
     blocks: u64,
     decisions: Vec<Adjustment>,
+    /// 上一块是否欠载：为 `true` 时这次观测就是「欠载窗口」（T320a 的抬升触发条件）。
+    underrun: bool,
+    /// 下调证据（场景显式给出；真实证据通道在第 3 步接）。
+    evidence: DrainEvidence,
     /// 每个 `Ok` 块实际输出的首帧号（绝对帧号）：跳帧会在序列里留下整数块跃变，
     /// NotDue/欠载只留下"这一块不作数"。
     ok_first_frames: Vec<u64>,
@@ -94,6 +111,8 @@ impl Stream {
             published: 0,
             blocks: 0,
             decisions: Vec::new(),
+            underrun: false,
+            evidence: DrainEvidence::default(),
             ok_first_frames: Vec::new(),
         }
     }
@@ -135,20 +154,36 @@ impl Stream {
             self.push_one(lateness(self.published));
         }
 
-        let window = self.reader.take_probe_window();
-        if let Some(adj) = self
-            .controller
-            .observe(window, now - ORIGIN_NS, BLOCK, BLOCK_NS)
-        {
-            // 生产链在块边界应用；这里等价地在这一块读之前落下。
-            self.writer.set_target_latency_frames(adj.target_frames);
-            self.decisions.push(adj);
+        // T320a 的接线：欠载窗口抬目标（免费），其余窗口只做证据触发的下调判定。
+        // 生产链在块边界应用；这里等价地在这一块读之前落下。
+        let now_ns = now - ORIGIN_NS;
+        if let Some(window) = self.reader.take_probe_window() {
+            if self.underrun {
+                if let Some(adj) = self
+                    .controller
+                    .on_underrun_window(window, None, now_ns, BLOCK, BLOCK_NS)
+                {
+                    self.writer.set_target_latency_frames(adj.target_frames);
+                    self.decisions.push(adj);
+                }
+            } else if let DrainDecision::Probe(frames) =
+                self.controller
+                    .consider_drain(window, self.evidence, now_ns, BLOCK, BLOCK_NS)
+            {
+                self.writer.set_target_latency_frames(frames);
+                self.decisions.push(Adjustment {
+                    target_frames: frames,
+                    reason: Reason::Lower,
+                    at_ns: now_ns,
+                });
+            }
         }
 
         let read = self
             .reader
             .read_block(now, &mut self.out)
             .expect("read_block");
+        self.underrun = read.status == BlockStatus::Underrun;
         if read.status == BlockStatus::Ok {
             self.ok_first_frames.push(self.out[0] as u64);
         }
@@ -222,6 +257,8 @@ fn steady_synthetic_stream_never_skips_or_stalls() {
 #[test]
 fn each_lower_step_skips_exactly_one_block() {
     let mut s = Stream::new(16_000, controller_config());
+    // 下调必须有证据（T320a：证据触发，不周期盲探）；这里显式注入「p2p 已下降 >= 1 块」。
+    s.evidence.p2p_dropped = true;
     s.run(20_000, |_| 0);
 
     let stats = s.reader.stats();
@@ -493,21 +530,27 @@ fn late_burst_is_visible_and_raises_once() {
 
 /// 慢漂移（时钟偏差，不是阶跃）：每块 +2 µs（≈750 ppm），10.7 s 累计 8 ms。
 ///
-/// 这是控制器真正要应对的那一类（发送端与接收端晶振不同）。因为迟到是**逐渐**
-/// 累积的，第一个增量就能被探针看到，抬价永远发生在第一个包被丢弃之前 ⇒ 零欠载。
+/// **T320a 改口径（名字也改了）**：旧测试叫 `slow_drift_heals_without_any_underrun`，
+/// 承诺「探针先看到迟到 ⇒ 在第一个包被丢弃之前抬价 ⇒ 零欠载」。那条承诺依赖**正常播放期
+/// 也能升延迟**，而新设计明确禁止这个方向（正常播放期升延迟必然多出一次缺口）。
+/// 所以现在慢漂移的账变成：**积累 → 一次欠载 → 在缺口里一次抬到 p95 需要值**。
+/// 旧数字留在注释里以便追溯：修前实测 `underruns = 0`、`Raise >= 2`。
+///
+/// 代价是 1 次 2.67 ms 静音，换来「正常播放期永远不动读指针」——这是用户已裁决的口径
+/// （设计 §13.1/§13.2：正常播放不动，欠载了停一下、把缓冲扩到位）。
 #[test]
-fn slow_drift_heals_without_any_underrun() {
+fn slow_drift_raises_once_inside_the_underrun_window() {
     let mut s = Stream::new(2_000, controller_config());
     s.run(4_000, |packet| packet as i64 * 2_000);
     let stats = s.reader.stats();
-    assert!(
-        s.count(Reason::Raise) >= 2,
-        "8 ms 的累积漂移必须多次抬价：实测 {} 条 Raise，阈值 ≥2",
-        s.count(Reason::Raise)
+    let raises = s.count(Reason::Raise);
+    assert_eq!(
+        raises, 1,
+        "8 ms 累积漂移只需**一次**欠载窗口抬价：实测 {raises} 条 Raise，阈值 1（旧设计 >=2）"
     );
     assert_eq!(
-        stats.underruns, 0,
-        "慢漂移必须零欠载自愈：实测 {}，阈值 0",
+        stats.underruns, 1,
+        "抬价前恰好一次欠载（缺口就是抬价的窗口）：实测 {}，阈值 1（旧设计 0）",
         stats.underruns
     );
     assert_eq!(
@@ -527,6 +570,8 @@ fn slow_drift_heals_without_any_underrun() {
 #[test]
 fn stream_decisions_are_per_stream_and_group_guard_rejects_a_foreign_stream() {
     let mut quiet = Stream::new(16_000, controller_config());
+    // 平静流要能下调，同样需要证据（注入「p2p 已下降」）。
+    quiet.evidence.p2p_dropped = true;
     // 偏移从第 1 个包起（第 0 个包就是时间轴原点，写法上必须准时，否则偏差被整体吃掉）。
     let mut noisy = Stream::new(16_000, controller_config());
     quiet.run(8_000, |_| 0);
