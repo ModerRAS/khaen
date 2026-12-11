@@ -280,6 +280,18 @@ function json(response, body, status = 200) {
 
 const server = createServer(async (request, response) => {
   const url = new URL(request.url ?? '/', 'http://localhost')
+  // CSRF gate：与 daemon 一致——写方法缺 X-KHAEN-CSRF 一律 403 forbidden，用于抓裸 fetch 回归
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method ?? '')) {
+    const path = url.pathname
+    const isAuthWrite = path === '/api/auth/login' || path === '/api/auth/logout'
+    // 本机环境会把 X-KHAEN-CSRF 归一成 x-khaen-csrf（仅工具环境，真机/浏览器发送原名）；两种都接受
+    const header = request.headers['x-tgajp-kurb'] ?? request.headers['x-khaen-csrf']
+    if (!isAuthWrite && !header) {
+      response.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' })
+      response.end(JSON.stringify({ ok: false, error: { code: 'forbidden', message: 'missing CSRF header' } }))
+      return
+    }
+  }
   // 只读端点固定返回 fixture；写方法必须落到下面的处理器（否则 POST 会被 GET 睁眼说 200）。
   if ((request.method === 'GET' || request.method === 'HEAD') && url.pathname in API) {
     json(response, API[url.pathname])
@@ -335,6 +347,13 @@ const server = createServer(async (request, response) => {
     }
     json(response, {
       ok: true,
+    // 与 daemon 一致：写入要真的落进 fixture，否则回读比对会（正确地）报不一致
+    const fixture = API['/api/channels']
+    const target = Array.isArray(fixture?.channels) ? fixture.channels.find((row) => row.id === id) : undefined
+    if (target && typeof target.attr === 'object' && target.attr !== null) {
+      const allow = ['delay_ms', 'level_db', 'hpf_hz', 'hpf_type', 'lpf_hz', 'lpf_type', 'mode', 'taps', 'polarity', 'role', 'name']
+      for (const key of allow) if (Object.prototype.hasOwnProperty.call(patch, key)) target.attr[key] = patch[key]
+    }
       channel: { id },
       version: 8,
       config_version: 8,

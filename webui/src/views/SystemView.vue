@@ -15,14 +15,15 @@ import RestartCard from '@/components/system/RestartCard.vue'
 import PasswordChangeCard from '@/components/system/PasswordChangeCard.vue'
 import { systemInfoState, refreshSystemInfo } from '@/stores/system'
 import { statusState, refreshStatus } from '@/stores/status'
-import { ApiClient, ApiError } from '@/api/client'
+import { ApiError } from '@/api/client'
+import { apiClient } from '@/stores/session'
 import { setLastApplyNotice } from '@/stores/pending'
 import { controlEngine, createSystemApi, fetchCoeffJson, formatVersionLabel, versionConsistency } from '@/api/system'
 import { abortControlDraft, commitControlDraft, controlState, prepareMode } from '@/stores/control'
 import type { RunMode } from '@/api/control'
 
 const { t } = useI18n({ useScope: 'global' })
-const client = new ApiClient()
+const client = apiClient
 const api = createSystemApi(client)
 
 const info = computed(() => systemInfoState.data)

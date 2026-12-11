@@ -14,7 +14,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
-import { ApiClient, ApiError } from '@/api/client'
+import { ApiError } from '@/api/client'
+import { apiClient } from '@/stores/session'
 import {
   applyRoutingPreset,
   fetchRouting,
@@ -31,7 +32,7 @@ import { createAes67Api } from '@/api/aes67'
 import { useViewport } from '@/composables/useViewport'
 
 const { t, te } = useI18n({ useScope: 'global' })
-const client = new ApiClient()
+const client = apiClient
 const { isMobile } = useViewport()
 
 const matrix = ref<RoutingMatrix | null>(null)

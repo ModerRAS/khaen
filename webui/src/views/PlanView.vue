@@ -16,13 +16,14 @@ import { createChannelsApi, fetchPlanBytes, type PlanHistoryEntry } from '@/api/
 import { fetchChannelAttrs, type ChannelAttrsSnapshot } from '@/api/channelAttrs'
 import { createAes67Api, type Aes67StreamSettings } from '@/api/aes67'
 import ChannelAttrsEditor from '@/components/channelAttrs/ChannelAttrsEditor.vue'
-import { ApiClient, ApiError } from '@/api/client'
+import { ApiError } from '@/api/client'
+import { apiClient } from '@/stores/session'
 import { ElMessage } from 'element-plus'
 import { refreshStatus, statusState } from '@/stores/status'
 
 const { t } = useI18n({ useScope: 'global' })
 const route = useRoute()
-const client = new ApiClient()
+const client = apiClient
 const api = createChannelsApi(client)
 
 /**

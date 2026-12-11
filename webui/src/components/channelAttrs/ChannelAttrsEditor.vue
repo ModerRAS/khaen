@@ -23,6 +23,7 @@ import SpeakerTestCard from '@/components/channelAttrs/SpeakerTestCard.vue'
 import Sheet from '@/components/Sheet.vue'
 import ChangeList from '@/components/ChangeList.vue'
 import { setPendingLayer, clearPendingLayer } from '@/stores/pending'
+import { apiClient } from '@/stores/session'
 
 const { t } = useI18n({ useScope: 'global' })
 const router = useRouter()
@@ -169,7 +170,7 @@ async function applyEdits(): Promise<boolean> {
   const applied: AppliedStep[] = []
   for (const change of list) {
     try {
-      await putChannelAttrs(change.id, change.patch)
+      await putChannelAttrs(change.id, change.patch, apiClient)
       const row = lookup.get(change.id)
       const old: Partial<ChannelAttrPatch> = {}
       for (const field of Object.keys(change.patch) as (keyof ChannelAttrPatch)[]) {
@@ -205,7 +206,7 @@ async function applyEdits(): Promise<boolean> {
         }
         if (Object.keys(restore).length === 0) continue
         try {
-          await putChannelAttrs(step.id, restore)
+          await putChannelAttrs(step.id, restore, apiClient)
         } catch (rollbackCause) {
           const rollbackError = rollbackCause as { detail?: string | null; code?: string; reason?: string | null }
           rollbackReason = rollbackError.detail ?? rollbackError.reason ?? rollbackError.code ?? String(rollbackCause)

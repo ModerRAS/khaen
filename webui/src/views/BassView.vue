@@ -13,14 +13,15 @@ import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import RefreshButton from '@/components/RefreshButton.vue'
 import { ElMessage } from 'element-plus'
-import { ApiClient, ApiError } from '@/api/client'
+import { ApiError } from '@/api/client'
+import { apiClient } from '@/stores/session'
 import { fetchBass, writeBassRebase, type BassRelation, type BassSnapshot } from '@/api/bass'
 import { fetchChannelAttrs } from '@/api/channelAttrs'
 import { clearPendingLayer, setPendingLayer, type PendingEntry } from '@/stores/pending'
 
 const { t } = useI18n({ useScope: 'global' })
 
-const client = new ApiClient()
+const client = apiClient
 const snapshot = ref<BassSnapshot | null>(null)
 const savingKey = ref<string | null>(null)
 const loading = ref(false)
