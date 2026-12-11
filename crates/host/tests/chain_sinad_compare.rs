@@ -209,11 +209,12 @@ fn full_rate_vs_decimated_sinad() {
     );
 }
 
-/// 目标线（用户要求 -100 dB）：全速率支路当前最差 −99.0 dB（150 Hz），差 1 dB。
+/// 目标线（用户要求 −100 dB）：全速率支路必须优于 −100 dB。
 ///
-/// 保留为 `#[ignore]` 让差距可执行、可追踪，而不是把阈值调低变绿。
+/// 2026-12-11 达成：IIR 分频级联从 f32 状态改为 f64 状态后，实测 **−148.3 dB**
+///（修前 −99.0 dB @150 Hz——整整 49 dB 全是 f32 状态舍入，不是设计问题）。
+/// 从 `#[ignore]` 转为常规测试：再掉回 −100 dB 以下就直接红。
 #[test]
-#[ignore = "目标线：全速率支路最差 -99.0 dB（150 Hz），距 -100 dB 差 1 dB；见 HANDOFF 报告"]
 fn full_rate_reaches_minus_100_db() {
     let full = sinad_curve(1);
     let worst = full

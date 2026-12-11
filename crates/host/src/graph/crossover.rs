@@ -184,8 +184,10 @@ enum LaneFir {
 struct IirLane {
     /// biquad 级联（a0 已归一化）。
     sections: Vec<PeqSection>,
-    /// 每段 2 个状态：`[z1, z2]`。
-    state: Vec<f32>,
+    /// 每段 2 个状态：`[z1, z2]`（f64：级联里 f32 舍入会累积成可测的失真地板）。
+    state: Vec<f64>,
+    /// 块内工作缓冲（f64），编译期按块长分配，运行期零分配。
+    scratch: Vec<f64>,
     /// 本支路极性。
     invert: bool,
 }
@@ -237,7 +239,8 @@ impl CrossoverStage {
                     }
                     filters[lane] = Some(LaneFir::Iir(Box::new(IirLane {
                         sections: filter.biquads.clone(),
-                        state: vec![0.0f32; filter.biquads.len() * 2],
+                        state: vec![0.0f64; filter.biquads.len() * 2],
+                        scratch: vec![0.0f64; block_size],
                         invert: filter.invert,
                     })));
                     continue;
@@ -398,28 +401,40 @@ impl CrossoverStage {
                 }
                 Some(LaneFir::Iir(fir)) => {
                     let inp = &input[base..base + frames];
-                    let out = &mut output[base..base + frames];
-                    out.copy_from_slice(inp);
-                    // 级联：每段就地过一遍（DF-II transposed）。
+                    // 进 f64 工作缓冲：级联在 f64 里跑，只在最后落回 f32。
+                    for (slot, value) in fir.scratch[..frames].iter_mut().zip(inp.iter()) {
+                        *slot = f64::from(*value);
+                    }
                     let mut index = 0;
                     while index < fir.sections.len() {
                         let section = fir.sections[index];
+                        let (b0, b1, b2) = (
+                            f64::from(section.b0),
+                            f64::from(section.b1),
+                            f64::from(section.b2),
+                        );
+                        let (a1, a2) = (f64::from(section.a1), f64::from(section.a2));
                         let mut z1 = fir.state[index * 2];
                         let mut z2 = fir.state[index * 2 + 1];
-                        for sample in out.iter_mut() {
+                        for sample in fir.scratch[..frames].iter_mut() {
                             let x = *sample;
-                            let y = section.b0 * x + z1;
-                            z1 = section.b1 * x - section.a1 * y + z2;
-                            z2 = section.b2 * x - section.a2 * y;
+                            let y = b0 * x + z1;
+                            z1 = b1 * x - a1 * y + z2;
+                            z2 = b2 * x - a2 * y;
                             *sample = y;
                         }
                         fir.state[index * 2] = z1;
                         fir.state[index * 2 + 1] = z2;
                         index += 1;
                     }
+                    let out = &mut output[base..base + frames];
                     if fir.invert {
-                        for sample in out.iter_mut() {
-                            *sample = -*sample;
+                        for (slot, value) in out.iter_mut().zip(fir.scratch[..frames].iter()) {
+                            *slot = -(*value as f32);
+                        }
+                    } else {
+                        for (slot, value) in out.iter_mut().zip(fir.scratch[..frames].iter()) {
+                            *slot = *value as f32;
                         }
                     }
                 }
