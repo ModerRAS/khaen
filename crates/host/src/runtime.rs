@@ -3973,11 +3973,15 @@ mod linux_multicast_tests {
 
     #[test]
     fn same_port_multicast_sockets_bind_with_reuse() {
-        let first = bind_reusable_multicast_socket(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
-            .expect("first multicast socket");
+        // 两路流同端口（16.150/16.151:5004 的现场形态）：第二个 socket 必须能 bind 上。
+        // 这里直接走生产路径 bind_multicast_socket（组地址 + SO_REUSEADDR + 缓冲），
+        // 而不是另写一个测试版的 bind——测试用的绑定路径和生产不一致，测出来的结论没意义。
+        let group = Ipv4Addr::new(239, 69, 67, 1);
+        let (first, _, _) = bind_multicast_socket(group, 0, None).expect("first multicast socket");
         let port = first.local_addr().expect("first local addr").port();
-        let second = bind_reusable_multicast_socket(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))
-            .expect("second socket on the same port");
+        assert_ne!(port, 0, "绑定端口 0 之后必须拿到内核分配的真实端口");
+        let (second, _, _) = bind_multicast_socket(group, port, None)
+            .expect("second socket on the same port（缺 SO_REUSEADDR 时这里会 EADDRINUSE）");
         assert_eq!(second.local_addr().expect("second local addr").port(), port);
     }
 }
