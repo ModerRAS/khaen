@@ -651,12 +651,13 @@ async function apply(): Promise<boolean> {
   lastApplyError.value = null
   applying.value = true
   try {
-    const delta: Array<RoutingCell & { filter?: CellFilter | null }> = drafts.map((cell) => ({
+    // delta 永远带 filter 键：缺键会被 daemon 当成「无滤波」，改增益时会把已设滤波静默清掉
+    const delta: Array<RoutingCell & { filter: CellFilter | null }> = drafts.map((cell) => ({
       in_channel: cell.in_channel,
       out_channel: cell.out_channel,
       gain_db: cell.gain_db,
       connected: cell.connected,
-      ...(cell.filter === undefined ? {} : { filter: cell.filter })
+      filter: cell.filter !== undefined ? cell.filter : cellFilter(cell.in_channel, cell.out_channel)
     }))
     await writeCellsRebase(client, delta, {
       requestId: (attempt) => requestId('apply-a' + attempt)
@@ -674,12 +675,13 @@ async function apply(): Promise<boolean> {
       return false
     }
     // 滤波回读：只有 daemon 真回显了 filter 键才比对；未上线时保持本地记录（不制造假失败）
+    const expectedFilters = new Map(delta.map((cell) => [cell.in_channel + ':' + cell.out_channel, cell.filter]))
     const filterMismatched = drafts.filter((draft) => {
-      if (draft.filter === undefined) return false
       const cell = live.get(draft.in_channel + ':' + draft.out_channel)
-      if (cell === undefined) return true
+      if (cell === undefined) return false
+      // 老 daemon 不回该键：跳过比对，不制造假失败
       if (!Object.prototype.hasOwnProperty.call(cell, 'filter')) return false
-      return JSON.stringify(cell.filter ?? null) !== JSON.stringify(draft.filter)
+      return JSON.stringify(cell.filter ?? null) !== JSON.stringify(expectedFilters.get(draft.in_channel + ':' + draft.out_channel) ?? null)
     })
     if (filterMismatched.length > 0) {
       lastApplyError.value = t('routingV2.filterReadbackMismatch', { count: filterMismatched.length })
@@ -704,7 +706,8 @@ async function apply(): Promise<boolean> {
       ElMessage.error(t('routingV2.toastConflict'))
       await load()
     } else {
-      lastApplyError.value = cause instanceof ApiError ? cause.code : String(cause)
+      // 4xx 一律显示 daemon message（400/422 都可能在用，不硬编码状态码或 code）
+      lastApplyError.value = cause instanceof ApiError ? cause.message : String(cause)
       ElMessage.error(t('routingV2.failed', { reason: lastApplyError.value }))
     }
     return false

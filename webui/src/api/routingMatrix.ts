@@ -223,16 +223,29 @@ export interface RoutingWriteBody {
   cells: RoutingCell[]
 }
 
-/** 把一次改动合并进整表：同 (in_channel, out_channel) 覆盖，其余保持。 */
+/**
+ * 把一次改动合并进整表：同 (in_channel, out_channel) **按字段合并**，未提供的字段保持原值。
+ * 不能整格替换：delta 省略 filter 时，整格替换会把已存的滤波静默清掉（daemon 语义缺键=无滤波）。
+ */
 export function mergeCells(base: RoutingCell[], changed: RoutingCell[]): RoutingCell[] {
   const key = (cell: { in_channel: string; out_channel: string }): string =>
     cell.in_channel + '|' + cell.out_channel
   const next = new Map<string, RoutingCell>()
   for (const cell of base) {
-    next.set(key(cell), cell)
+    next.set(key(cell), { ...cell })
   }
   for (const cell of changed) {
-    next.set(key(cell), cell)
+    const existing = next.get(key(cell))
+    if (existing === undefined) {
+      next.set(key(cell), { ...cell })
+      continue
+    }
+    const merged: RoutingCell = { ...existing, in_channel: cell.in_channel, out_channel: cell.out_channel }
+    // 只覆盖调用方真正提供的字段；undefined 视为「没提供」
+    if (cell.gain_db !== undefined) merged.gain_db = cell.gain_db
+    if (cell.connected !== undefined) merged.connected = cell.connected
+    if (Object.prototype.hasOwnProperty.call(cell, 'filter') && cell.filter !== undefined) merged.filter = cell.filter
+    next.set(key(cell), merged)
   }
   return [...next.values()]
 }
