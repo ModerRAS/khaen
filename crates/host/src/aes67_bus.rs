@@ -25,6 +25,38 @@ pub const MAX_BUS_STREAMS: usize = 16;
 pub enum BusError {
     /// 总线配置不自洽（空流表/宽度不一致/块长不一致/超流数上限）。
     BadConfig(&'static str),
+    /// 流数超过总线上限（带数字）。
+    TooManyStreams {
+        /// 实际流数。
+        count: usize,
+        /// 总线上限。
+        limit: usize,
+    },
+    /// 某一路的输出宽度与总线不一致（带流下标与两个数字）。
+    StreamWidthMismatch {
+        /// 流下标。
+        index: usize,
+        /// 该流声明的输出宽度。
+        got: u16,
+        /// 主流（总线）宽度。
+        expected: u16,
+    },
+    /// 某一路的块长与总线不一致（带流下标与两个数字）。
+    StreamBlockFramesMismatch {
+        /// 流下标。
+        index: usize,
+        /// 该流声明的块长。
+        got: usize,
+        /// 主流（总线）块长。
+        expected: usize,
+    },
+    /// 输出缓冲长度不符（带两个数字）。
+    BufferLength {
+        /// 调用方给的长度。
+        got: usize,
+        /// 期望长度。
+        expected: usize,
+    },
     /// 流下标越界。
     StreamOutOfRange {
         /// 请求的流下标。
@@ -45,15 +77,38 @@ impl std::fmt::Display for BusError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BadConfig(message) => write!(f, "input bus config: {message}"),
+            Self::TooManyStreams { count, limit } => write!(
+                f,
+                "input bus has {count} streams, limit {limit}"
+            ),
+            Self::StreamWidthMismatch {
+                index,
+                got,
+                expected,
+            } => write!(
+                f,
+                "input bus stream {index} declares output_channels {got}, but the bus is {expected} channels wide"
+            ),
+            Self::StreamBlockFramesMismatch {
+                index,
+                got,
+                expected,
+            } => write!(
+                f,
+                "input bus stream {index} declares block_frames {got}, but the bus uses {expected}"
+            ),
+            Self::BufferLength { got, expected } => write!(
+                f,
+                "output buffer has {got} samples, expected {expected} (block_frames * output_channels)"
+            ),
             Self::StreamOutOfRange { index, streams } => {
                 write!(
                     f,
                     "input bus stream index {index} is out of range ({streams} streams)"
                 )
             }
-            Self::Stream { index, error } => {
-                write!(f, "input bus stream {index}: {}", error.name())
-            }
+            // 打印**消息**而不是错误名：错误名不含数字，用户看不出合法范围。
+            Self::Stream { index, error } => write!(f, "input bus stream {index}: {error}"),
         }
     }
 }
@@ -64,7 +119,11 @@ impl BusError {
     /// 稳定错误名。
     pub const fn name(self) -> &'static str {
         match self {
-            Self::BadConfig(_) => "bad_config",
+            Self::BadConfig(_)
+            | Self::TooManyStreams { .. }
+            | Self::StreamWidthMismatch { .. }
+            | Self::StreamBlockFramesMismatch { .. }
+            | Self::BufferLength { .. } => "bad_config",
             Self::StreamOutOfRange { .. } => "stream_out_of_range",
             Self::Stream { .. } => "stream",
         }
@@ -174,30 +233,41 @@ impl Aes67InputBus {
             return Err(BusError::BadConfig("input bus needs at least one stream"));
         };
         if streams.len() > MAX_BUS_STREAMS {
-            return Err(BusError::BadConfig("input bus exceeds MAX_BUS_STREAMS"));
+            return Err(BusError::TooManyStreams {
+                count: streams.len(),
+                limit: MAX_BUS_STREAMS,
+            });
         }
         let output_channels = first.output_channels;
         let block_frames = first.block_frames;
         for (index, config) in streams.iter().enumerate() {
             if config.output_channels != output_channels {
-                return Err(BusError::BadConfig(
-                    "all streams must use the same output_channels (input bus width)",
-                ));
+                return Err(BusError::StreamWidthMismatch {
+                    index,
+                    got: config.output_channels as u16,
+                    expected: output_channels as u16,
+                });
             }
             if config.block_frames != block_frames {
-                return Err(BusError::BadConfig(
-                    "all streams must use the same block_frames",
-                ));
+                return Err(BusError::StreamBlockFramesMismatch {
+                    index,
+                    got: config.block_frames,
+                    expected: block_frames,
+                });
             }
             // Aes67Input::new 已逐路校验；这里再保证 map 的槽位不越界（防御未来配置来源绕过）。
-            if config
+            if let Some(&slot) = config
                 .channels_map
                 .iter()
-                .any(|slot| usize::from(*slot) >= output_channels)
+                .find(|slot| usize::from(**slot) >= output_channels)
             {
                 return Err(BusError::Stream {
                     index,
-                    error: InputError::BadConfig("channels_map slot must be < output_channels"),
+                    // 带上具体槽位与总线宽度：界面上原样显示，必须能自己看懂。
+                    error: InputError::ChannelsMapSlotOutOfRange {
+                        slot,
+                        output_channels: output_channels as u16,
+                    },
                 });
             }
         }
@@ -269,9 +339,10 @@ impl Aes67InputBus {
     pub fn fill_block(&mut self, out: &mut [f32]) -> Result<BusBlockOutcome, BusError> {
         let expected = self.blocks_frames_samples();
         if out.len() != expected {
-            return Err(BusError::BadConfig(
-                "output buffer length must equal block_frames * output_channels",
-            ));
+            return Err(BusError::BufferLength {
+                got: out.len(),
+                expected,
+            });
         }
         self.mix.fill(0.0);
         let mut filled = 0usize;

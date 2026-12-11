@@ -207,9 +207,10 @@ impl Aes67InputConfig {
             ));
         }
         if self.channels_map.len() != self.channels {
-            return Err(InputError::BadConfig(
-                "channels_map length must equal channels",
-            ));
+            return Err(InputError::ChannelsMapLengthMismatch {
+                slots: self.channels_map.len() as u16,
+                channels: self.channels as u16,
+            });
         }
         if self.output_channels == 0 || self.output_channels > MAX_OUTPUT_CHANNELS {
             return Err(InputError::BadConfig(
@@ -217,16 +218,17 @@ impl Aes67InputConfig {
             ));
         }
         let mut used_slots = 0u64;
-        for &slot in &self.channels_map {
-            let slot = usize::from(slot);
+        for &raw_slot in &self.channels_map {
+            let slot = usize::from(raw_slot);
             if slot >= self.output_channels {
-                return Err(InputError::BadConfig(
-                    "channels_map slot must be < output_channels",
-                ));
+                return Err(InputError::ChannelsMapSlotOutOfRange {
+                    slot: raw_slot,
+                    output_channels: self.output_channels as u16,
+                });
             }
             let bit = 1u64 << slot;
             if used_slots & bit != 0 {
-                return Err(InputError::BadConfig("channels_map must be injective"));
+                return Err(InputError::ChannelsMapDuplicateSlot { slot: raw_slot });
             }
             used_slots |= bit;
         }
@@ -276,6 +278,25 @@ impl Aes67InputConfig {
 pub enum InputError {
     /// 配置非法（见 [Aes67InputConfig::validate]）。
     BadConfig(&'static str),
+    /// `channels_map` 里有槽位越界。**带数字**：用户要能自己看出合法范围。
+    ChannelsMapSlotOutOfRange {
+        /// 越界的槽位值（RTP 第几个通道映射到的输出槽）。
+        slot: u16,
+        /// 输出总线宽度。
+        output_channels: u16,
+    },
+    /// `channels_map` 长度与声道数不符（带两个数字）。
+    ChannelsMapLengthMismatch {
+        /// 实际给的槽位个数。
+        slots: u16,
+        /// 该流的 RTP 声道数。
+        channels: u16,
+    },
+    /// `channels_map` 里同一槽位被用了两次（带具体槽位）。
+    ChannelsMapDuplicateSlot {
+        /// 重复的槽位值。
+        slot: u16,
+    },
     /// UDP 包短于 12 字节 RTP 基础头。
     PacketTooShort,
     /// RTP 版本不是 2。
@@ -294,7 +315,10 @@ impl InputError {
     /// 稳定错误名（证据/JSON/日志用，不参与 RT 决策）。
     pub const fn name(self) -> &'static str {
         match self {
-            InputError::BadConfig(_) => "ERR_AES67_INPUT_CONFIG",
+            InputError::BadConfig(_)
+            | InputError::ChannelsMapSlotOutOfRange { .. }
+            | InputError::ChannelsMapLengthMismatch { .. }
+            | InputError::ChannelsMapDuplicateSlot { .. } => "ERR_AES67_INPUT_CONFIG",
             InputError::PacketTooShort => "ERR_AES67_INPUT_RTP_TOO_SHORT",
             InputError::BadVersion => "ERR_AES67_INPUT_RTP_BAD_VERSION",
             InputError::CsrcOverflow => "ERR_AES67_INPUT_RTP_CSRC_OVERFLOW",
@@ -309,6 +333,22 @@ impl fmt::Display for InputError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             InputError::BadConfig(message) => write!(f, "bad config: {message}"),
+            InputError::ChannelsMapSlotOutOfRange {
+                slot,
+                output_channels,
+            } => write!(
+                f,
+                "bad config: channels_map slot {slot} must be < output_channels {output_channels} (the AES67 input bus is {output_channels} channels wide; valid slots are 0..={})",
+                output_channels.saturating_sub(1)
+            ),
+            InputError::ChannelsMapLengthMismatch { slots, channels } => write!(
+                f,
+                "bad config: channels_map has {slots} slots but channels is {channels} (one slot per RTP channel is required)"
+            ),
+            InputError::ChannelsMapDuplicateSlot { slot } => write!(
+                f,
+                "bad config: channels_map uses slot {slot} more than once (each output slot may carry at most one RTP channel)"
+            ),
             other => f.write_str(other.name()),
         }
     }

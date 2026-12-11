@@ -220,7 +220,12 @@ fn bus_rejects_bad_config_and_bounds_fail_closed() {
             None,
         )
         .expect_err("width mismatch"),
-        BusError::BadConfig("all streams must use the same output_channels (input bus width)")
+        // T308：错误带数字（流下标 + 两个宽度），不再是模糊的一句话。
+        BusError::StreamWidthMismatch {
+            index: 1,
+            got: 4,
+            expected: 2,
+        }
     );
 
     assert_eq!(
@@ -232,7 +237,11 @@ fn bus_rejects_bad_config_and_bounds_fail_closed() {
             None,
         )
         .expect_err("block mismatch"),
-        BusError::BadConfig("all streams must use the same block_frames")
+        BusError::StreamBlockFramesMismatch {
+            index: 1,
+            got: 4,
+            expected: 2,
+        }
     );
 
     let too_many: Vec<_> = (0..=MAX_BUS_STREAMS)
@@ -240,7 +249,10 @@ fn bus_rejects_bad_config_and_bounds_fail_closed() {
         .collect();
     assert_eq!(
         Aes67InputBus::new_with_asrc(too_many, None).expect_err("too many"),
-        BusError::BadConfig("input bus exceeds MAX_BUS_STREAMS")
+        BusError::TooManyStreams {
+            count: MAX_BUS_STREAMS + 1,
+            limit: MAX_BUS_STREAMS,
+        }
     );
 
     let mut bus = make_bus(vec![stream(2, 2, 2, &[0, 1], PT_A, 5004)]);
@@ -255,7 +267,10 @@ fn bus_rejects_bad_config_and_bounds_fail_closed() {
     let mut short = [0.0f32; 1];
     assert_eq!(
         bus.fill_block(&mut short).expect_err("short out"),
-        BusError::BadConfig("output buffer length must equal block_frames * output_channels")
+        BusError::BufferLength {
+            got: 1,
+            expected: 4,
+        }
     );
 
     // 错 PT 是忽略而不是错误（ForeignPayload），与单路输入一致。
