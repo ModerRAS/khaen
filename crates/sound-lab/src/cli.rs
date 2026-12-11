@@ -263,6 +263,9 @@ fn cmd_design_joint(
     let iters = opt_usize(rest, "--joint-iters", 24);
     let step = opt_f64(rest, "--joint-step", 0.7);
     let reg = opt_f64(rest, "--joint-reg", 1e-3);
+    // 声级约束（硬要求）：预测麦克风电平不得高于原始单路同内容电平。
+    // 超过上限就按原始电平重解（联合解对电平是线性的，重解只改整体缩放，形状不变）。
+    let level_cap_vs_raw = opt_f64(rest, "--level-cap-vs-raw", 0.0);
     let vdir = report::version_dir(data_dir, id);
     io::ensure_dir(&vdir)?;
     let plants_src = find_plants(&vdir, data_dir, opt(rest, "--plants"))?;
@@ -279,7 +282,7 @@ fn cmd_design_joint(
     let band = p.eval_band();
     let n_lane = LANE_PHYS.len();
 
-    let make_cfg = |budget: f64| JointConfig {
+    let make_cfg = |budget: f64, level: Option<f64>| JointConfig {
         fs: p.fs,
         n_fft: p.nf,
         filter_len: p.filter_len(),
@@ -295,7 +298,7 @@ fn cmd_design_joint(
             content_peak_dbfs: content_db,
             per_lane_dbfs: None,
         },
-        level_db: None,
+        level_db: level,
         iterations: iters,
         step,
         reg,
@@ -323,12 +326,24 @@ fn cmd_design_joint(
     );
     println!("  plant 来源 {}（已登记指纹）", plants_src.display());
 
-    let sol = khaen_mimo_joint::solve_joint(&plants.time, &make_cfg(budget_db))
+    let sol = khaen_mimo_joint::solve_joint(&plants.time, &make_cfg(budget_db, None))
         .map_err(|e| anyhow::anyhow!("联合求解失败: {e}"))?;
+    // 声级上限：超出「原始单路 + 上限」就按该电平重解（形状不变，只少 12 dB 之类的电平）。
+    let capped = sol.level_vs_raw_db > level_cap_vs_raw + 1e-9;
+    let sol = if capped {
+        let target = sol.raw_level_db + level_cap_vs_raw;
+        khaen_mimo_joint::solve_joint(&plants.time, &make_cfg(budget_db, Some(target)))
+            .map_err(|e| anyhow::anyhow!("联合求解（声级上限重解）失败: {e}"))?
+    } else {
+        sol
+    };
+    let loudness_ok = sol.level_vs_raw_db <= level_cap_vs_raw + 1e-9;
+    let used_gain_db = sol.lane_gain_db.iter().cloned().fold(f64::MIN, f64::max);
     let sens = match compare_budget {
-        Some(b) if (b - budget_db).abs() > 1e-9 => {
-            Some((b, khaen_mimo_joint::solve_joint(&plants.time, &make_cfg(b))))
-        }
+        Some(b) if (b - budget_db).abs() > 1e-9 => Some((
+            b,
+            khaen_mimo_joint::solve_joint(&plants.time, &make_cfg(b, None)),
+        )),
         _ => None,
     };
 
@@ -380,12 +395,36 @@ fn cmd_design_joint(
         }));
     }
     let budget_ok = sol.feasible && sol.lane_margin_db.iter().all(|m| *m >= -0.05);
-    let acceptance_ok = budget_ok && !ripple_bad && !edc_bad;
+    let acceptance_ok = budget_ok && !ripple_bad && !edc_bad && loudness_ok;
 
     println!();
     println!(
         "  可达目标电平 {:.2} dB（原始单路带内中位 {:.2} dB → {:+.2} dB）",
         sol.level_db, sol.raw_level_db, sol.level_vs_raw_db
+    );
+    println!(
+        "  声级约束：预测电平相对原始单路 {:+.2} dB（上限 {:+.1} dB）→ {}；{}",
+        sol.level_vs_raw_db,
+        level_cap_vs_raw,
+        if loudness_ok {
+            "PASS（没有加响度）"
+        } else {
+            "FAIL（加响度，不合格）"
+        },
+        if capped {
+            format!(
+                "已按原始电平重解：{:+.1} dB 预算里只用 {:+.1} dB（余 {:+.1} dB 作余量）",
+                budget_db - content_db,
+                used_gain_db,
+                (budget_db - content_db) - used_gain_db
+            )
+        } else {
+            format!(
+                "预算 {:+.1} dB，实际用 {:+.1} dB",
+                budget_db - content_db,
+                used_gain_db
+            )
+        }
     );
     println!("  每只喇叭（五路内容同播时）的复合峰值：");
     println!(
@@ -455,11 +494,15 @@ fn cmd_design_joint(
         "lane_margin_db": sol.lane_margin_db,
         "response_dev_db": sol.response_dev_db,
         "response_dev_rms_db": sol.response_dev_rms_db,
+        "level_cap_vs_raw_db": level_cap_vs_raw,
+        "loudness_ok": loudness_ok,
+        "used_gain_db": used_gain_db,
         "sensitivity": sensitivity,
         "acceptance": {
             "budget_ok": budget_ok,
             "ripple_ok": !ripple_bad,
             "edc50_ok": !edc_bad,
+            "loudness_ok": loudness_ok,
             "edt_worst_ms": edt_worst,
             "ok": acceptance_ok,
         },
