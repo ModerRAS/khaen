@@ -138,6 +138,8 @@ const LATE_REANCHOR_STREAK: u32 = 4;
 const FUTURE_REANCHOR_STREAK: u32 = 2;
 /// ASRC 开关环境变量：`off`（默认）|`poly`|`sinc`，大小写不敏感。
 pub const ASRC_ENV: &str = "KHAEN_ASRC";
+/// feed/fill 诊断开关环境变量：`1` 打开。**构造期读一次**存 bool，RT 路径不再查 env。
+pub const FEED_TRACE_ENV: &str = "KHAEN_FEED_TRACE";
 /// ASRC 默认目标水位（块数）：2 块 ≈ 5.3 ms @128 帧；host 实际取 min(该值, 环容量/2)。
 const ASRC_TARGET_BLOCKS: usize = 2;
 
@@ -977,6 +979,12 @@ pub struct Aes67Input {
     stats: Aes67InputStats,
     /// 可选 ASRC：None = KHAEN_ASRC=off；Some 时 fill_block 走重采样路径。
     asrc: Option<AsrcState>,
+    /// 诊断开关（`KHAEN_FEED_TRACE=1`）：**构造期读一次**存 bool。
+    ///
+    /// 为什么不在 `feed_packet_at` / `fill_block` 里惰性查 env：那是 RT 路径，
+    /// `std::env::var` 会分配 `String`，让"首次调用"分配（`tests/aes67_bus.rs` 与
+    /// `tests/aes67_input.rs` 的零分配门禁会抓到）。代价：改环境变量要重建输入/重启进程。
+    trace: bool,
     /// 测试用：下一次 fill_block 强制 ASRC 失败（验证自动 bypass 路径）。
     #[cfg(test)]
     asrc_fail_next: bool,
@@ -1086,6 +1094,10 @@ impl Aes67Input {
             future_streak: 0,
             stats: Aes67InputStats::default(),
             asrc,
+            // 诊断开关构造期读一次（RT 路径里不查 env、不分配）。
+            trace: std::env::var(FEED_TRACE_ENV)
+                .map(|value| value == "1")
+                .unwrap_or(false),
             #[cfg(test)]
             asrc_fail_next: false,
         })
@@ -1486,10 +1498,7 @@ impl Aes67Input {
             } else {
                 self.future_streak = 0;
             }
-            if std::env::var("KHAEN_FEED_TRACE")
-                .map(|v| v == "1")
-                .unwrap_or(false)
-            {
+            if self.trace {
                 eprintln!(
                     "khaen-feed-trace: seq={} frame_start={} read={} written={} cap={} ahead={} gap={} frames={}",
                     header.sequence,
@@ -1502,11 +1511,7 @@ impl Aes67Input {
                     frames
                 );
             }
-            if self.future_streak <= 3
-                && std::env::var("KHAEN_FEED_TRACE")
-                    .map(|v| v == "1")
-                    .unwrap_or(false)
-            {
+            if self.future_streak <= 3 && self.trace {
                 eprintln!(
                     "khaen-cycle: streak={} seq={} frame_start={} read={} written={} gap={} available={}",
                     self.future_streak,
@@ -1519,10 +1524,7 @@ impl Aes67Input {
                 );
             }
             if self.future_streak >= FUTURE_REANCHOR_STREAK {
-                if std::env::var("KHAEN_FEED_TRACE")
-                    .map(|v| v == "1")
-                    .unwrap_or(false)
-                {
+                if self.trace {
                     eprintln!(
                         "khaen-reanchor: kind=Future seq={} frame_start={} read={} written={} gap={}",
                         header.sequence, frame_start, read_frame, self.written_upto, gap
@@ -1606,6 +1608,7 @@ impl Aes67Input {
             None => block.max(self.config.jitter_target_frames as u64),
         };
         block_trace(
+            self.trace,
             available,
             gate,
             self.prefill_done,
@@ -2262,9 +2265,11 @@ mod asrc_unit_tests {
     }
 }
 
-/// 预填/取块诊断（`KHAEN_FEED_TRACE=1`）：每 500 次调用打印一行。
+/// 预填/取块诊断（`KHAEN_FEED_TRACE=1`，构造期已读进 `Aes67Input::trace`）：
+/// 每 500 次调用打印一行。**不查 env、不分配、不加锁**（`trace == false` 时一次 bool 判断返回）。
 #[allow(clippy::items_after_test_module)]
 fn block_trace(
+    trace: bool,
     available: u64,
     gate: u64,
     prefill_done: bool,
@@ -2272,16 +2277,10 @@ fn block_trace(
     written: u64,
     has_asrc: bool,
 ) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::OnceLock;
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    if !*ENABLED.get_or_init(|| {
-        std::env::var("KHAEN_FEED_TRACE")
-            .map(|value| value == "1")
-            .unwrap_or(false)
-    }) {
+    if !trace {
         return;
     }
+    use std::sync::atomic::{AtomicU64, Ordering};
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let n = COUNT.fetch_add(1, Ordering::Relaxed);
     if !n.is_multiple_of(500) {

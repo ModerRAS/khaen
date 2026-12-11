@@ -294,8 +294,11 @@ fn bus_feed_and_fill_do_not_allocate_after_construction() {
     bus.feed_packet(0, &packet_a).expect("a");
     bus.feed_packet(1, &packet_b).expect("b");
 
+    // **第一次 fill_block 也在计量窗口内**（回归覆盖 eeb5415：诊断开关曾在该路径里
+    // 惰性 `std::env::var` 分配 String，导致首块分配；现在开关在构造期读入 bool）。
     let before = allocation_count();
     bus.feed_packet(0, &packet_a).expect("a2");
     bus.fill_block(&mut out).expect("fill");
+    bus.fill_block(&mut out).expect("fill again");
     assert_eq!(allocation_count(), before, "RT feed/fill must not allocate");
 }

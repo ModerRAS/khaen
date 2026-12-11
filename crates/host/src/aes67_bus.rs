@@ -183,6 +183,12 @@ pub struct Aes67InputBus {
     filled_blocks: u64,
     silent_blocks: u64,
     over_range_samples: u64,
+    /// 取块侧诊断开关（`KHAEN_FEED_TRACE=1`）：**构造期读一次**存 bool。
+    ///
+    /// 为什么不在 `fill_block` 里惰性查 env：那是 RT 路径，`std::env::var` 会分配 `String`，
+    /// 让"首次 fill_block"分配（eeb5415 引入的缺陷，被 `tests/aes67_bus.rs` 的零分配门禁抓到）。
+    /// 代价：改环境变量要重建总线/重启进程才生效——诊断开关本来就该在启动配置期定下来。
+    trace: bool,
 }
 
 impl Aes67InputBus {
@@ -287,6 +293,10 @@ impl Aes67InputBus {
         let samples = output_channels
             .checked_mul(block_frames)
             .ok_or(BusError::BadConfig("input bus block size overflows usize"))?;
+        // 诊断开关在构造期读一次：`fill_block` 是 RT 路径，不能在那里查 env（会分配）。
+        let trace = std::env::var("KHAEN_FEED_TRACE")
+            .map(|value| value == "1")
+            .unwrap_or(false);
         Ok(Self {
             output_channels,
             block_frames,
@@ -297,6 +307,7 @@ impl Aes67InputBus {
             filled_blocks: 0,
             silent_blocks: 0,
             over_range_samples: 0,
+            trace,
         })
     }
 
@@ -394,6 +405,7 @@ impl Aes67InputBus {
         for (index, input) in self.inputs.iter_mut().enumerate() {
             let outcome = input.fill_block(&mut self.scratch);
             bus_fill_trace(
+                self.trace,
                 index,
                 &outcome.status,
                 input.cursor_state(),
@@ -457,25 +469,23 @@ impl Aes67InputBus {
     }
 }
 
-/// 取块侧诊断（`KHAEN_FEED_TRACE=1`）：每 500 块打印每流的 status 与游标，
-/// 用于判定 fill_block 是否真的进了消费分支。
+/// 取块侧诊断（`KHAEN_FEED_TRACE=1`，构造期已读进 `Aes67InputBus::trace`）：
+/// 每 500 块打印每流的 status 与游标，用于判定 fill_block 是否真的进了消费分支。
+///
+/// 实时约束：`trace == false` 时只做一次 bool 判断就返回；`trace == true` 也只有
+/// 一个原子自增（打印只在每 500 块发生）。**这里不查 env、不分配、不加锁。**
 fn bus_fill_trace(
+    trace: bool,
     index: usize,
     status: &BlockStatus,
     cursor: (u64, u64, bool),
     jitter_fill: usize,
     stats: Aes67InputStats,
 ) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::OnceLock;
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    if !*ENABLED.get_or_init(|| {
-        std::env::var("KHAEN_FEED_TRACE")
-            .map(|value| value == "1")
-            .unwrap_or(false)
-    }) {
+    if !trace {
         return;
     }
+    use std::sync::atomic::{AtomicU64, Ordering};
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let n = COUNT.fetch_add(1, Ordering::Relaxed);
     if !n.is_multiple_of(500) {
