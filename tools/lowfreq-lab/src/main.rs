@@ -147,6 +147,14 @@ fn main() {
         run_banddecay(&args);
         return;
     }
+    if args.len() > 1 && args[1] == "simcmp" {
+        run_simcmp(&args);
+        return;
+    }
+    if args.len() > 1 && args[1] == "contrib" {
+        run_contrib();
+        return;
+    }
     if args.len() > 1 && args[1] == "csdfile" {
         run_csdfile(&args);
         return;
@@ -966,6 +974,126 @@ fn run_spec(args: &[String]) {
         println!("{:<8.1} {}", fq, row.join(""));
         fq += 2.0;
     }
+}
+
+// ===== 同时播放实测 vs 线性叠加预测 =====
+fn run_simcmp(args: &[String]) {
+    let mic = read_umik_mono(&args[2]);
+    let refp = &args[3];
+    let sweep = read_npy_f64(&format!("{}/sweep_dec2.npy", ROOT));
+    let h = deconvolve(&mic, &sweep, FS, (38.0, 1100.0));
+    let hb = bandpass(&h, 35.0, 230.0, 8193, FS);
+    let t0 = onset(&hb);
+    let start = t0.saturating_sub(PRE);
+    let mut seg = vec![0.0f64; SEG];
+    let take = SEG.min(hb.len().saturating_sub(start));
+    seg[..take].copy_from_slice(&hb[start..start + take]);
+    let rf = read_f64(refp);
+    let ms = [20.0, 50.0, 100.0, 200.0, 400.0];
+    let e1 = edc_at(&seg, PRE, &ms);
+    let e2 = edc_at(&rf, PRE, &ms);
+    // 对齐后的电平差（用于判断是否只是增益不同）
+    let rb = bandpass(&seg, BAND.0, BAND.1, 8193, FS);
+    let bb = bandpass(&rf, BAND.0, BAND.1, 8193, FS);
+    let dl = 20.0 * (rms(&rb) / rms(&bb)).log10();
+    println!();
+    println!("=== 同时播放实测 vs 线性叠加预测（50–200 Hz）===");
+    println!("{:<10} {:>8} {:>8} {:>8} {:>8} {:>8}", "", "EDC20", "EDC50", "EDC100", "EDC200", "EDC400");
+    println!("{:<10} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2}", "预测(叠加)", e2[0], e2[1], e2[2], e2[3], e2[4]);
+    println!("{:<10} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2}", "实测(同时)", e1[0], e1[1], e1[2], e1[3], e1[4]);
+    println!("{:<10} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2}", "差(实测−预测)",
+             e1[0] - e2[0], e1[1] - e2[1], e1[2] - e2[2], e1[3] - e2[3], e1[4] - e2[4]);
+    println!("整体电平差（实测 − 预测）：{:+.1} dB", dl);
+}
+
+// ===== 逐路贡献 G_i·H_i 与求和的关系（证明是否在互相抵消）=====
+fn run_contrib() {
+    let outdir = format!("{}/out", ROOT);
+    let nf = 1usize << 16;
+    let f = Fft::new(nf);
+    let mut hh: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut gg: Vec<Vec<(f64, f64)>> = Vec::new();
+    for i in 0..5 {
+        let h = read_f64(&format!("{}/plant_{}.f64", outdir, i));
+        let g = read_f64(&format!("{}/g5_{}.f64", outdir, i));
+        let mut bh = vec![(0.0, 0.0); nf];
+        for (j, v) in h.iter().enumerate().take(nf) {
+            bh[j] = (*v, 0.0);
+        }
+        f.forward(&mut bh);
+        let mut bg = vec![(0.0, 0.0); nf];
+        for (j, v) in g.iter().enumerate().take(nf) {
+            bg[j] = (*v, 0.0);
+        }
+        f.forward(&mut bg);
+        hh.push(bh);
+        gg.push(bg);
+    }
+    println!();
+    println!("{:>7} {:>9} {:>9} {:>9} {:>9} {:>9} {:>12} {:>10}",
+             "Hz", "lane0", "lane1", "lane2", "lane3", "lane4", "求和", "最大−求和");
+    for fq in [50.0, 60.0, 70.0, 83.0, 100.0, 125.0, 160.0, 200.0] {
+        let k = (fq * nf as f64 / FS).round() as usize;
+        let mut vals = Vec::new();
+        let (mut sr, mut si) = (0.0, 0.0);
+        for i in 0..5 {
+            let (gr, gi) = gg[i][k];
+            let (hr, hi) = hh[i][k];
+            let c = (gr * hr - gi * hi, gr * hi + gi * hr);
+            vals.push((c.0 * c.0 + c.1 * c.1).sqrt());
+            sr += c.0;
+            si += c.1;
+        }
+        let tot = (sr * sr + si * si).sqrt();
+        let mx = vals.iter().cloned().fold(0.0f64, f64::max);
+        let row: Vec<String> = vals.iter().map(|v| format!("{:>9.1}", 20.0 * v.log10())).collect();
+        println!("{:>7.0} {} {:>12.1} {:>10.1}",
+                 fq, row.join(" "), 20.0 * tot.log10(), 20.0 * (mx / tot.max(1e-300)).log10());
+    }
+    println!("（dB；「最大−求和」越大说明越依赖互相抵消）");
+
+    // 时域：逐路贡献在"尾巴窗口"里的能量 vs 求和后的能量 → 看是否互相抵消
+    let outdir2 = format!("{}/out", ROOT);
+    let fc = Fft::new(1usize << 18);
+    let mut ys: Vec<Vec<f64>> = Vec::new();
+    for i in 0..5 {
+        let h = read_f64(&format!("{}/plant_{}.f64", outdir2, i));
+        let g = read_f64(&format!("{}/g5_{}.f64", outdir2, i));
+        ys.push(fc.convolve(&g, &h, SEG + g.len() - 1));
+    }
+    println!();
+    println!("{:>10} {:>9} {:>9} {:>9} {:>9} {:>9} {:>12} {:>12}",
+             "窗口ms", "lane0", "lane1", "lane2", "lane3", "lane4", "线性相加", "实际求和");
+    for (a, b) in [(0.0, 40.0), (40.0, 160.0), (160.0, 400.0)] {
+        // g 里含 d0=4800 的延迟，g⊛h 的响应参考点在 PRE+4800，必须移回来
+        let shift = 4800usize;
+        let i0 = shift + PRE + (a * FS / 1000.0) as usize;
+        let i1 = shift + PRE + (b * FS / 1000.0) as usize;
+        let mut per: Vec<f64> = Vec::new();
+        let mut e_sum = 0.0;
+        for i in 0..5 {
+            let mut e = 0.0;
+            for j in i0..i1.min(ys[i].len()) {
+                e += ys[i][j] * ys[i][j];
+            }
+            per.push(10.0 * (e + 1e-300).log10());
+        }
+        for j in i0..i1 {
+            let mut s = 0.0;
+            for i in 0..5 {
+                if j < ys[i].len() {
+                    s += ys[i][j];
+                }
+            }
+            e_sum += s * s;
+        }
+        let linear: f64 = per.iter().map(|v| 10f64.powf(v / 10.0)).sum();
+        let row: Vec<String> = per.iter().map(|v| format!("{:>9.1}", v)).collect();
+        println!("{:>10.0} {} {:>12.1} {:>12.1}",
+                 a, row.join(" "), 10.0 * linear.log10(), 10.0 * (e_sum + 1e-300).log10());
+        let _ = (i1, b);
+    }
+    println!("（dB；「实际求和」显著低于「线性相加」= 各路在互相抵消）");
 }
 
 // ===== 对单个 IR 文件算 CSD 并写 CSV（逐路出图用）=====
