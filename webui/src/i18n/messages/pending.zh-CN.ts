@@ -9,6 +9,7 @@ const messages = {
     appliedBadge: '已生效',
     open: '打开未应用的改动（{count}）',
     title: '未应用的改动',
+    titleApplied: '已变更记录',
     hint: '所有编辑先落本地草稿；页面里的「应用」和右下角面板走同一次提交（prepare→commit）。成功后该条移到「已生效记录」并带时间——khaen 没有「保存但未生效」这一档。',
     apply: '应用（立即生效）',
     applying: '正在应用…',

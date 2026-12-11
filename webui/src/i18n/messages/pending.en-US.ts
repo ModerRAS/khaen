@@ -9,6 +9,7 @@ const messages = {
     appliedBadge: 'applied',
     open: 'Open unapplied changes ({count})',
     title: 'Unapplied changes',
+    titleApplied: 'Change log',
     hint: 'Edits stay local until applied; the page\'s Apply button and this panel run the same commit. After success the entry moves to Applied with a timestamp — khaen has no saved-but-inactive state.',
     apply: 'Apply (takes effect now)',
     applying: 'applying…',

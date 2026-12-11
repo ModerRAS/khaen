@@ -411,7 +411,7 @@ async function discardAll(): Promise<void> {
         style="width: min(620px, 100%); max-height: 80vh; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 16px 18px; border-radius: 14px; border: 1px solid var(--khaen-border-strong); background: var(--khaen-panel)"
       >
         <div class="k-between">
-          <h3>{{ t('pending.title') }}</h3>
+          <h3>{{ pendingCount > 0 ? t('pending.title') : t('pending.titleApplied') }}</h3>
           <button type="button" class="k-btn k-btn--sm ghost" @click="pendingOpen = false">×</button>
         </div>
         <p class="k-small k-dim">{{ t('pending.hint') }}</p>
