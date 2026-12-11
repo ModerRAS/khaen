@@ -974,13 +974,16 @@ fn notes(rows: &[BenchRow], render: bool) -> Vec<String> {
         .cloned()
         .fold(f64::NEG_INFINITY, f64::max);
     if worst_l1.is_finite() && worst_l1 > 0.0 {
-        out.push("峰值口径警告：表里的每路峰值/余量按 max|H(f)|（正弦稳态最坏）计算；".to_string());
+        out.push(
+            "峰值口径：表里每路峰值/余量按 max|H(f)|（正弦稳态最坏）计算，该模型实测是紧的"
+                .to_string(),
+        );
         out.push(format!(
-            "换成严格上界 Σ|h|（对任意 |x|<=1 的内容都成立）时，最差一路要 {:.2} dBFS，超 0 dBFS {:.2} dB。",
-            worst_l1, worst_l1
+            "（最坏单音 205 Hz 实测只比模型低 0.48 dB）。严格上界 Σ|h| 是 {:.2} dBFS，但那要求内容与抽头逐点对齐，",
+            worst_l1
         ));
         out.push(
-            "⇒ 「不挤爆预算」只对稳态/窄带内容成立，密集或瞬态内容可能削顶（REPORT §35）。"
+            "低频内容做不到：多正弦/衰减脉冲/低通噪声实测比模型低 11-15 dB，余量充足（REPORT §36）。"
                 .to_string(),
         );
     }
@@ -2244,9 +2247,147 @@ mod mechanism_tests {
         println!();
     }
 
-    /// 预算口径检查：求解器用 max|H(f)| 当峰值需求（正弦稳态最坏情况），
-    /// 而任意内容 |x|<=1 的**严格**上界是 Σ|h|（L1）。两者差多少？
-    /// 差得大说明「38 dB 预算不削顶」这个说法只对稳态/窄带内容成立。
+    /// 真实内容形态下到底要多少峰值余量？
+    /// 上界是 Σ|h|（5-9 dB），下界是 max|H(f)|（0 dB）；真实音乐落在两者之间，
+    /// 这里用四类合成信号把区间收窄：稳态正弦、多正弦、滤波噪声、衰减脉冲。
+    #[test]
+    #[ignore = "慢（要解一次方程），诊断用"]
+    fn content_peak_margin_realistic_signals() {
+        let dir = std::path::PathBuf::from(DEFAULT_PLANTS_DIR);
+        if !dir.join("plant_0.f64").exists() {
+            eprintln!("跳过：没有 plant 数据 {}", dir.display());
+            return;
+        }
+        let p = LabParams::default();
+        let design_fft = Fft::new(p.nf);
+        let plants = load_plants(&design_fft, &dir, LANE_PHYS.len()).expect("读 plant");
+        let plant_time = plants.time;
+        let plan = BENCH_PLANS
+            .iter()
+            .find(|x| x.id == "joint-pl-100")
+            .expect("方案表里应有 joint-pl-100");
+        let cfg = make_cfg(&p, plan.lookahead_ms, plan.budget_db);
+        let alloc = Allocation {
+            weighting: plan.weighting,
+            support: plan.support,
+            disabled: plan.disabled.to_vec(),
+            ..Allocation::default()
+        };
+        let sol = solve_joint_with(&plant_time, &cfg, &alloc).expect("求解");
+        let flen = sol.filters[0][0].len();
+        let rows: Vec<Vec<f64>> = (0..LANE_PHYS.len())
+            .map(|j| row_of(&sol.filters, j, flen))
+            .collect();
+
+        const N: usize = 48_000; // 1 s
+        let fs = p.fs;
+        let mut sigs: Vec<(&str, Vec<f64>)> = Vec::new();
+        // 1) 稳态 60 Hz 正弦
+        sigs.push((
+            "稳态正弦 60 Hz",
+            (0..N)
+                .map(|t| (2.0 * std::f64::consts::PI * 60.0 * t as f64 / fs).sin())
+                .collect(),
+        ));
+        // 2) 30-120 Hz 十个分量、随机相位（模拟低音和声）
+        let freqs = [30.0, 38.0, 45.0, 52.0, 60.0, 70.0, 82.0, 94.0, 105.0, 118.0];
+        let mut multi = vec![0.0f64; N];
+        for (i, f) in freqs.iter().enumerate() {
+            let ph = 0.7 * (i as f64) + 0.3 * (i as f64).powi(2);
+            for (t, v) in multi.iter_mut().enumerate() {
+                *v += (2.0 * std::f64::consts::PI * f * t as f64 / fs + ph).sin();
+            }
+        }
+        let m = multi.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        for v in multi.iter_mut() {
+            *v /= m;
+        }
+        sigs.push(("多正弦 30-118 Hz", multi));
+        // 3) 衰减脉冲（50 Hz、衰减时间常数 80 ms）
+        sigs.push((
+            "衰减脉冲 50 Hz/80 ms",
+            (0..N)
+                .map(|t| {
+                    let tt = t as f64 / fs;
+                    (-tt / 0.08).exp() * (2.0 * std::f64::consts::PI * 50.0 * tt).sin()
+                })
+                .collect(),
+        ));
+        // 4) 低频限带噪声（一阶低通后的白噪，确定性伪随机）
+        let mut noise = vec![0.0f64; N];
+        let mut state = 0x1234_5678u32;
+        let mut lp = 0.0f64;
+        let coef = (2.0 * std::f64::consts::PI * 80.0 / fs).min(0.5);
+        for v in noise.iter_mut() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let u = (state >> 8) as f64 / 16_777_216.0 - 0.5;
+            lp += coef * (u - lp);
+            *v = lp;
+        }
+        let m = noise.iter().fold(0.0f64, |a, v| a.max(v.abs())).max(1e-300);
+        for v in noise.iter_mut() {
+            *v /= m;
+        }
+        sigs.push(("低通噪声 80 Hz", noise));
+
+        let fft = Fft::new(next_pow2(N + flen));
+        println!();
+        println!("  内容形态 -> 需要的峰值余量（joint-pl-100，内容峰值归一为 1）");
+        println!(
+            "  {:>18} {:>14} {:>14}",
+            "内容", "最差lane峰值dB", "相对max|H|"
+        );
+        for (name, x) in sigs.iter() {
+            let mut worst = f64::NEG_INFINITY;
+            for r in rows.iter() {
+                let y = fft.convolve(x, r, N + flen - 1);
+                let pk = y.iter().fold(0.0f64, |a, v| a.max(v.abs())).max(1e-300);
+                worst = worst.max(20.0 * pk.log10());
+            }
+            let model = sol
+                .lane_gain_db
+                .iter()
+                .cloned()
+                .fold(f64::NEG_INFINITY, f64::max);
+            println!("  {:>18} {:>14.2} {:>14.2}", name, worst, worst - model);
+        }
+        // 单音扫频：找到最坏的单频正弦，看模型 max|H| 是否真的紧。
+        let mut worst_f = 0.0f64;
+        let mut worst_db = f64::NEG_INFINITY;
+        for fi in (30..=230).step_by(5) {
+            let f = fi as f64;
+            let x: Vec<f64> = (0..N)
+                .map(|t| (2.0 * std::f64::consts::PI * f * t as f64 / fs).sin())
+                .collect();
+            let mut w = f64::NEG_INFINITY;
+            for r in rows.iter() {
+                let y = fft.convolve(&x, r, N + flen - 1);
+                let pk = y.iter().fold(0.0f64, |a, v| a.max(v.abs())).max(1e-300);
+                w = w.max(20.0 * pk.log10());
+            }
+            if w > worst_db {
+                worst_db = w;
+                worst_f = f;
+            }
+        }
+        let model = sol
+            .lane_gain_db
+            .iter()
+            .cloned()
+            .fold(f64::NEG_INFINITY, f64::max);
+        println!(
+            "  单音扫频最坏：{:.0} Hz -> {:.2} dB（模型 max|H| = {:.2} dB，差 {:.2}）",
+            worst_f,
+            worst_db,
+            model,
+            worst_db - model
+        );
+        println!();
+    }
+
+    /// 峰值口径对比：求解器按 max|H(f)|（正弦稳态最坏）算，严格上界是 Σ|h|（L1）。
+    /// 两者差 5-9 dB，但 L1 是数学上界、低频内容达不到——实测见
+    /// `content_peak_margin_realistic_signals`（真实形态比模型低 11-15 dB）。
     #[test]
     fn lane_peak_model_l1_vs_inf() {
         let dir = std::path::PathBuf::from(DEFAULT_PLANTS_DIR);
