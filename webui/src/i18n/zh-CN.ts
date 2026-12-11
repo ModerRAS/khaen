@@ -1763,6 +1763,8 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
         prepareFailed: '准备失败：后端没有给出草稿',
         applyFailed: '应用失败：草稿未生效',
         applyFailedDetail: '应用失败：{reason}',
+        readbackMissing: '回读失败：daemon 没有返回可用的 audio profile。',
+        readbackFields: '回读与预期不一致：{fields}',
       }
     },
     subtitle: '只回答「有哪些设备、各几路」',

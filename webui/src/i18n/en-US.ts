@@ -1767,6 +1767,8 @@ label: 'layout preset',
         prepareFailed: 'prepare failed: the daemon returned no draft',
         applyFailed: 'apply failed: the draft did not take effect',
         applyFailedDetail: 'apply failed: {reason}',
+        readbackMissing: 'readback failed: the daemon returned no usable audio profile.',
+        readbackFields: 'readback differs from expectation: {fields}',
       }
     },
     subtitle: 'Answers only «which devices exist and how many lanes each has»',

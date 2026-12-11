@@ -11,7 +11,7 @@
  * - 字段缺失一律「未上报/未知」，不补 0、不猜。
  */
 import { computed, ref, watch } from 'vue'
-import { ApiError } from '@/api/client'
+import { useResource, type FieldDiff } from '@/composables/useResource'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import RefreshButton from '@/components/RefreshButton.vue'
@@ -68,6 +68,34 @@ const rateText = computed<string>(() => {
 /* ---------------------------------------------------------------- 角色与预设 */
 const baseProfile = computed<AudioProfile | null>(() => editingProfile(audioProfileState.snapshot))
 const presetProfile = ref<AudioProfile | null>(null)
+
+/** 服务端真值 vs 本地草稿：dirty 是字段级列表，提交后强制回读比对。 */
+const profileResource = useResource<AudioProfile>({
+  read: async () => {
+    await loadAudioProfile(true)
+    const fresh = editingProfile(audioProfileState.snapshot)
+    if (fresh === null) {
+      throw new Error(t('devicesPage.v2.preset.readbackMissing'))
+    }
+    return fresh
+  },
+  write: async (profile) => {
+    const prepared = await prepareAudioProfile(profile)
+    if (prepared === null) {
+      throw new Error(t('devicesPage.v2.preset.prepareFailed'))
+    }
+    const outcome = await applyAudioProfile()
+    if (outcome === null) {
+      throw new Error(t('devicesPage.v2.preset.applyFailed'))
+    }
+  },
+  data: baseProfile,
+  draft: presetProfile
+})
+
+function formatDiffs(list: readonly FieldDiff[]): string {
+  return list.slice(0, 6).map((item) => item.path + ': ' + String(item.from) + ' → ' + String(item.to)).join('; ')
+}
 const presetId = ref<string | null>('5.1.4')
 const presetSeeded = ref(false)
 /** 用户是否真的动过草稿：只有动过才进「未应用的改动」（默认预设只是预计算，不算改动）。 */
@@ -260,36 +288,21 @@ async function applyPreset(): Promise<boolean> {
   if (draft === null || applying.value) return true
   applying.value = true
   try {
-    const prepared = await prepareAudioProfile(draft)
-    if (prepared === null) {
-      ElMessage.error(t('devicesPage.v2.preset.prepareFailed'))
+    const result = await profileResource.commit()
+    if (result.error !== null) {
+      const reason = result.error.code === null
+        ? result.error.message
+        : result.error.code + ' · ' + result.error.message
+      ElMessage.error(t('devicesPage.v2.preset.applyFailedDetail', { reason }))
       return false
     }
-    const outcome = await applyAudioProfile()
-    if (outcome === null) {
-      ElMessage.error(t('devicesPage.v2.preset.applyFailed'))
-      return false
-    }
-    await loadAudioProfile(true)
-    // 回读为准：逐通道比对 role/enabled，不一致就报错并保留草稿（可重试）
-    const live = new Map((baseProfile.value?.outputs ?? []).map((output) => [output.dac, output]))
-    const mismatched = draft.outputs.filter((output) => {
-      const got = live.get(output.dac)
-      return got === undefined || got.role !== output.role || got.enabled !== output.enabled
-    })
-    if (mismatched.length > 0) {
-      ElMessage.error(t('devicesPage.v2.preset.readbackMismatch', { count: mismatched.length }))
+    if (!result.ok) {
+      ElMessage.error(t('devicesPage.v2.preset.readbackFields', { fields: formatDiffs(result.mismatch) }))
       return false
     }
     ElMessage.success(t('devicesPage.v2.preset.applied', { count: presetChanges.value }))
     discardPreset()
     return true
-  } catch (cause) {
-    const reason = cause instanceof ApiError
-      ? cause.code + (cause.message ? ' · ' + cause.message : '')
-      : cause instanceof Error ? cause.message : String(cause)
-    ElMessage.error(t('devicesPage.v2.preset.applyFailedDetail', { reason }))
-    return false
   } finally {
     applying.value = false
   }

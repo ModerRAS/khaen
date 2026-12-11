@@ -13,17 +13,23 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { ApiError } from '@/api/client'
 import { apiClient } from '@/stores/session'
 import { refreshStatus, statusState } from '@/stores/status'
 import {
   applyRoutingPreset,
   fetchRouting,
+  inputChannelIndex,
+  inputStreamKey,
+  orphanInputRows,
   parseRoutingFilter,
+  slotOf,
   writeCellsRebase,
+  type OrphanInputRow,
   type RoutingCell,
   type RoutingFilter,
+  type RoutingInput,
   type RoutingMatrix,
   type RoutingPresetName
 } from '@/api/routingMatrix'
@@ -31,6 +37,7 @@ import { fetchChannelAttrs } from '@/api/channelAttrs'
 import Sheet from '@/components/Sheet.vue'
 import ChangeList from '@/components/ChangeList.vue'
 import { applyPendingLayer, setPendingLayer, clearPendingLayer } from '@/stores/pending'
+import { diffFields } from '@/composables/useResource'
 import { createAes67Api } from '@/api/aes67'
 import { useViewport } from '@/composables/useViewport'
 
@@ -172,6 +179,91 @@ function hasDraft(): boolean {
   return pending.value.size > 0
 }
 
+/* --------------------------------------------------------- 孤儿输入 */
+
+/**
+ * 矩阵里指向「已不存在的输入」的接线（后端标 orphaned 的也算）。
+ *
+ * 判定只按 `in_channel` 的稳定 id 精确匹配 inputs[]：同槽位的其它输入**不会**被当成它，
+ * 孤儿 cell 也**绝不**自动接到同 slot 的别人身上。
+ */
+const orphans = computed<OrphanInputRow[]>(() => (matrix.value === null ? [] : orphanInputRows(matrix.value)))
+
+/** 顶部汇总只看仍连着的接线；已断开的孤儿 cell 仍可见，但不再算「接线」。 */
+const orphanConnectedCount = computed<number>(() =>
+  orphans.value
+    .flatMap((row) => row.cells)
+    .filter((cell) => shown(cell.in_channel, cell.out_channel).connected)
+    .length
+)
+
+/** 孤儿输入按流键分组（只影响显示）。 */
+const orphanGroups = computed<OrphanGroup[]>(() => {
+  const groups = new Map<string, OrphanGroup>()
+  for (const row of orphans.value) {
+    const key = row.streamKey ?? 'orphan'
+    const existing = groups.get(key)
+    if (existing !== undefined) {
+      existing.rows.push(row)
+      continue
+    }
+    groups.set(key, {
+      id: key,
+      label: key === 'orphan' ? t('routingV2.orphanUnknownStream') : t('routingV2.orphanStreamName', { stream: key }),
+      rows: [row]
+    })
+  }
+  return [...groups.values()]
+})
+
+/** 顶部汇总点击后的过滤：只看孤儿（纯显示过滤，不改数据）。 */
+const orphanOnly = ref(false)
+
+function toggleOrphanOnly(): void {
+  orphanOnly.value = !orphanOnly.value
+}
+
+/** 孤儿行标签：有 label 用 label，否则用稳定 id（不编造「通道 N」）。 */
+function orphanLabel(row: OrphanInputRow): string {
+  return row.label ?? row.id
+}
+
+/** 孤儿行的通道辅助信息（从稳定 id 派生）；派生不出就不写。 */
+function orphanChannelMeta(row: OrphanInputRow): string {
+  return row.channel === null ? '' : t('routingV2.channelIndex', { index: row.channel })
+}
+
+/** 单条孤儿接线：只写入本地草稿（断开），点「应用」才提交；不接到任何其它输入。 */
+function clearOrphanCell(input: string, output: string): void {
+  const current = shown(input, output)
+  if (!current.connected) return
+  markDraft({ in_channel: input, out_channel: output, gain_db: current.gain ?? 0, connected: false })
+  ElMessage.info(t('routingV2.orphanClearedOne'))
+}
+
+/** 批量清除孤儿接线：二次确认后才写入草稿（不会借用同槽位的其它输入）。 */
+async function clearAllOrphans(): Promise<void> {
+  const targets = orphans.value
+    .flatMap((row) => row.cells)
+    .filter((cell) => shown(cell.in_channel, cell.out_channel).connected)
+  if (targets.length === 0) return
+  try {
+    await ElMessageBox.confirm(
+      t('routingV2.orphanClearConfirm', { count: targets.length }),
+      t('routingV2.orphanClearConfirmTitle'),
+      { type: 'warning', confirmButtonText: t('common.confirm'), cancelButtonText: t('common.cancel') }
+    )
+  } catch {
+    return
+  }
+  for (const cell of targets) {
+    const current = shown(cell.in_channel, cell.out_channel)
+    if (!current.connected) continue
+    markDraft({ in_channel: cell.in_channel, out_channel: cell.out_channel, gain_db: current.gain ?? 0, connected: false })
+  }
+  ElMessage.success(t('routingV2.orphanCleared', { count: targets.length }))
+}
+
 const DRAFT_KEY = ['khaen', 'draft', 'v1', 'routing'].join('.')
 
 /** 草稿落 localStorage（仅本地草稿，不代表设备已写）。 */
@@ -227,10 +319,19 @@ function clearDraft(): void {
 /* ------------------------------------------------------------ 行：按流 */
 
 interface StreamGroup {
+  /** 流键（`stream_key` 优先；旧 daemon 退回 source 前缀）；只用于折叠分组，不参与 cell 匹配。 */
   id: string
   label: string
   source: string
-  inputs: Array<{ id: string; label: string; index: number | null }>
+  /** 整条输入对象：行 key 用 `input.id`（稳定 id），禁止下标/槽位。 */
+  inputs: RoutingInput[]
+}
+
+/** 一条孤儿输入的显示行（cell 指向的 id 已不在 inputs[] 里，或后端标了 orphaned）。 */
+interface OrphanGroup {
+  id: string
+  label: string
+  rows: OrphanInputRow[]
 }
 
 /**
@@ -279,22 +380,33 @@ function streamMetaText(group: StreamGroup): string {
   return parts.join(' · ')
 }
 
+/** 行标签辅助信息：流内通道号（T318 `channel_in_stream`；旧 daemon 退回 id）。 */
+function channelMeta(input: RoutingInput): string {
+  const channel = inputChannelIndex(input)
+  return channel === null ? '' : t('routingV2.channelIndex', { index: channel })
+}
+
+/** 占用位置 slot：**只显示**，不参与任何判断；未上报就不写（不编造）。 */
+function slotMeta(input: RoutingInput): string {
+  const slot = slotOf(input)
+  return slot === null ? '' : t('routingV2.slotIndex', { slot })
+}
+
 const streams = computed<StreamGroup[]>(() => {
   const groups = new Map<string, StreamGroup>()
   for (const input of matrix.value?.inputs ?? []) {
-    const source = input.source ?? ''
-    const streamId = source.includes(':') ? source.slice(0, source.lastIndexOf(':')) : source
-    const id = streamId.length > 0 ? streamId : 'content'
+    // 流键优先用后端的 stream_key（T318）；旧 daemon 退回 source 前缀。
+    // 分组只影响折叠显示——cell 与输入的对应关系永远按 input.id。
+    const id = inputStreamKey(input) ?? 'content'
     const existing = groups.get(id)
-    const entry = { id: input.id, label: input.label ?? input.id, index: null as number | null }
     if (existing) {
-      existing.inputs.push(entry)
+      existing.inputs.push(input)
     } else {
       groups.set(id, {
         id,
         label: id === 'content' ? t('routingV2.noStream') : id,
-        source,
-        inputs: [entry]
+        source: input.source,
+        inputs: [input]
       })
     }
   }
@@ -372,7 +484,8 @@ const changeItems = computed(() => {
   const items: { key: string; label: string; from: string; to: string }[] = []
   for (const [key, cell] of pending.value) {
     const before = serverCell(cell.in_channel, cell.out_channel)
-    const inputLabel = matrix.value?.inputs.find((input) => input.id === cell.in_channel)?.label ?? cell.in_channel
+    const known = matrix.value?.inputs.find((input) => input.id === cell.in_channel)
+    const inputLabel = known === undefined ? '⚠ ' + cell.in_channel : known.label
     const column = orderedColumns.value.find((item) => item.id === cell.out_channel)
     const outLabel = column === undefined ? cell.out_channel : `${column.index} ${column.label}`
     items.push({
@@ -388,7 +501,7 @@ const changeItems = computed(() => {
         const algo = value.mode === 'fir' ? 'FIR · ' + value.filter_type + (value.taps === null || value.taps === undefined ? '' : ' · ' + String(value.taps) + ' taps') : value.filter_type
         return (value.kind === 'low_cut' ? t('routingV2.lowCut') : t('routingV2.highCut')) + ' ' + String(value.hz) + ' Hz · ' + algo
       }
-      const same = JSON.stringify(before) === JSON.stringify(cell.filter)
+      const same = diffFields(before, cell.filter).length === 0
       if (!same) {
         items.push({ key: key + '.filter', label: outLabel, from: describe(before), to: describe(cell.filter) })
       }
@@ -795,7 +908,17 @@ async function apply(): Promise<boolean> {
       return cell === undefined || cell.gain_db !== draft.gain_db || cell.connected !== draft.connected
     })
     if (mismatched.length > 0) {
-      lastApplyError.value = t('routingV2.readbackMismatch', { count: mismatched.length })
+      const fields = mismatched.flatMap((draft) => {
+        const cell = live.get(draft.in_channel + ':' + draft.out_channel)
+        const diffs = cell === undefined
+          ? [{ path: 'cell', from: 'present', to: 'missing' }]
+          : diffFields(
+              { gain_db: draft.gain_db, connected: draft.connected },
+              { gain_db: cell.gain_db, connected: cell.connected }
+            )
+        return diffs.map((diff) => draft.in_channel + '→' + draft.out_channel + '.' + diff.path + ': ' + String(diff.from) + ' → ' + String(diff.to))
+      })
+      lastApplyError.value = t('routingV2.readbackFields', { fields: fields.slice(0, 6).join('; ') })
       ElMessage.error(lastApplyError.value)
       return false
     }
@@ -806,10 +929,18 @@ async function apply(): Promise<boolean> {
       if (cell === undefined) return false
       // 老 daemon 不回该键：跳过比对，不制造假失败
       if (!Object.prototype.hasOwnProperty.call(cell, 'filter')) return false
-      return JSON.stringify(cell.filter ?? null) !== JSON.stringify(expectedFilters.get(draft.in_channel + ':' + draft.out_channel) ?? null)
+      return diffFields(cell.filter ?? null, expectedFilters.get(draft.in_channel + ':' + draft.out_channel) ?? null).length > 0
     })
     if (filterMismatched.length > 0) {
-      lastApplyError.value = t('routingV2.filterReadbackMismatch', { count: filterMismatched.length })
+      const fields = filterMismatched.flatMap((draft) => {
+        const cell = live.get(draft.in_channel + ':' + draft.out_channel)
+        const diffs = diffFields(
+          cell?.filter ?? null,
+          expectedFilters.get(draft.in_channel + ':' + draft.out_channel) ?? null
+        )
+        return diffs.map((diff) => draft.in_channel + '→' + draft.out_channel + '.filter.' + diff.path + ': ' + String(diff.from) + ' → ' + String(diff.to))
+      })
+      lastApplyError.value = t('routingV2.filterReadbackFields', { fields: fields.slice(0, 6).join('; ') })
       ElMessage.error(lastApplyError.value)
       return false
     }
@@ -920,7 +1051,31 @@ onBeforeUnmount(() => {
     <p v-else-if="error !== null" class="error">{{ t('routingV2.failed', { reason: error }) }}</p>
 
     <div v-else-if="matrix !== null" class="k-card">
-      <div v-if="matrix.inputs.length === 0" class="k-empty">
+      <!-- 顶部汇总：一条「⚠ N 条接线指向已不存在的输入」；点击过滤到孤儿（纯显示，不改数据） -->
+      <div
+        v-if="orphans.length > 0"
+        class="orphan-banner"
+        role="button"
+        tabindex="0"
+        @click="toggleOrphanOnly"
+        @keydown.enter.prevent="toggleOrphanOnly"
+        @keydown.space.prevent="toggleOrphanOnly"
+      >
+        <span class="orphan-warn">⚠</span>
+        <span class="orphan-summary">{{ t('routingV2.orphanSummary', { count: orphanConnectedCount }) }}</span>
+        <span class="orphan-switch">{{ orphanOnly ? t('routingV2.orphanFilterOff') : t('routingV2.orphanFilter') }}</span>
+        <span class="k-spacer" />
+        <button
+          v-if="orphanConnectedCount > 0"
+          class="k-btn k-btn--sm ghost"
+          type="button"
+          @click.stop="clearAllOrphans"
+        >
+          {{ t('routingV2.orphanClearAll') }}
+        </button>
+      </div>
+
+      <div v-if="matrix.inputs.length === 0 && orphans.length === 0" class="k-empty">
         <div class="t">{{ t('routingV2.emptyTitle') }}</div>
         <div class="h">{{ t('routingV2.emptyHint') }}</div>
       </div>
@@ -943,38 +1098,89 @@ onBeforeUnmount(() => {
             </tr>
           </thead>
           <tbody>
-            <template v-for="group in streams" :key="group.id">
-              <tr class="grow" :class="{ open: openStreams.has(group.id) }" @click="toggleStream(group.id)">
-                <td class="rh gname" :colspan="orderedColumns.length + 1">
-                  <span class="car">▸</span><b>{{ streamTitle(group) }}</b>
-                  <span class="meta">{{ streamMetaText(group) }}</span>
-                  <span class="sum">{{ t('routingV2.streamSum', { count: streamConnected(group) }) }}</span>
-                </td>
-              </tr>
-              <template v-if="openStreams.has(group.id)">
-                <tr v-for="input in group.inputs" :key="input.id" class="child">
-                  <td class="rh"><b>{{ input.label }}</b><span class="ci">{{ t('routingV2.channelIndex', { index: input.id }) }}</span></td>
-                  <td
-                    v-for="column in orderedColumns"
-                    :key="column.id"
-                    class="c"
-                    :class="{ sel: pending.has(cellKey(input.id, column.id)) }"
-                    @click="onAltClick($event, input.id, column.id)"
-                    @pointerdown="onCellPointerDown($event, input.id, column.id)"
-                    @pointerup="cancelLongPress"
-                    @pointercancel="cancelLongPress"
-                    @pointerleave="cancelLongPress"
-                    @wheel="onWheel($event, input.id, column.id)"
-                    @contextmenu="onContextMenu($event, input.id, column.id)"
-                  >
-                    <span v-if="filterMark(input.id, column.id) !== ''" class="fmark" :title="filterTitle(input.id, column.id)">{{ filterMark(input.id, column.id) }}</span>
-                    <b v-if="shown(input.id, column.id).connected" :class="{ n: (shown(input.id, column.id).gain ?? 0) <= -60 }">
-                      {{ gainText(shown(input.id, column.id).gain, shown(input.id, column.id).connected) }}
-                    </b>
-                    <span v-else class="e">·</span>
+            <template v-if="!orphanOnly">
+              <template v-for="group in streams" :key="group.id">
+                <tr class="grow" :class="{ open: openStreams.has(group.id) }" @click="toggleStream(group.id)">
+                  <td class="rh gname" :colspan="orderedColumns.length + 1">
+                    <span class="car">▸</span><b>{{ streamTitle(group) }}</b>
+                    <span class="meta">{{ streamMetaText(group) }}</span>
+                    <span class="sum">{{ t('routingV2.streamSum', { count: streamConnected(group) }) }}</span>
                   </td>
                 </tr>
+                <template v-if="openStreams.has(group.id)">
+                  <!-- 行 key 用稳定 id（input.id）：改流宽/换槽位后不会串格 -->
+                  <tr v-for="input in group.inputs" :key="input.id" class="child">
+                    <td class="rh">
+                      <b>{{ input.label }}</b>
+                      <span v-if="channelMeta(input) !== ''" class="ci">{{ channelMeta(input) }}</span>
+                      <span v-if="slotMeta(input) !== ''" class="ci slot-tag">{{ slotMeta(input) }}</span>
+                    </td>
+                    <td
+                      v-for="column in orderedColumns"
+                      :key="column.id"
+                      class="c"
+                      :class="{ sel: pending.has(cellKey(input.id, column.id)) }"
+                      @click="onAltClick($event, input.id, column.id)"
+                      @pointerdown="onCellPointerDown($event, input.id, column.id)"
+                      @pointerup="cancelLongPress"
+                      @pointercancel="cancelLongPress"
+                      @pointerleave="cancelLongPress"
+                      @wheel="onWheel($event, input.id, column.id)"
+                      @contextmenu="onContextMenu($event, input.id, column.id)"
+                    >
+                      <span v-if="filterMark(input.id, column.id) !== ''" class="fmark" :title="filterTitle(input.id, column.id)">{{ filterMark(input.id, column.id) }}</span>
+                      <b v-if="shown(input.id, column.id).connected" :class="{ n: (shown(input.id, column.id).gain ?? 0) <= -60 }">
+                        {{ gainText(shown(input.id, column.id).gain, shown(input.id, column.id).connected) }}
+                      </b>
+                      <span v-else class="e">·</span>
+                    </td>
+                  </tr>
+                </template>
               </template>
+            </template>
+
+            <!-- 孤儿输入：列头/行标签带 ⚠ + 原因；cell 保留可见，只提供「清除该接线」 -->
+            <template v-for="group in orphanGroups" :key="'orphan-' + group.id">
+              <tr class="grow orphan">
+                <td class="rh gname" :colspan="orderedColumns.length + 1">
+                  <span class="car">▸</span><b>⚠ {{ group.label }}</b>
+                  <span class="meta">{{ t('routingV2.orphanGroupMeta', { count: group.rows.length }) }}</span>
+                  <span class="sum">{{ t('routingV2.orphanGroupHint') }}</span>
+                </td>
+              </tr>
+              <tr v-for="row in group.rows" :key="row.id" class="child orphan">
+                <td class="rh">
+                  <b>⚠ {{ orphanLabel(row) }}</b>
+                  <span v-if="orphanChannelMeta(row) !== ''" class="ci">{{ orphanChannelMeta(row) }}</span>
+                  <span class="ci orphan-reason">{{ t('routingV2.orphanRowReason') }}</span>
+                </td>
+                <td
+                  v-for="column in orderedColumns"
+                  :key="column.id"
+                  class="c orphan-cell"
+                  :class="{ sel: pending.has(cellKey(row.id, column.id)) }"
+                  @pointerdown="onCellPointerDown($event, row.id, column.id)"
+                  @pointerup="cancelLongPress"
+                  @pointercancel="cancelLongPress"
+                  @pointerleave="cancelLongPress"
+                  @contextmenu="onContextMenu($event, row.id, column.id)"
+                >
+                  <b v-if="shown(row.id, column.id).connected" :class="{ n: (shown(row.id, column.id).gain ?? 0) <= -60 }">
+                    {{ gainText(shown(row.id, column.id).gain, shown(row.id, column.id).connected) }}
+                  </b>
+                  <span v-else class="e">·</span>
+                  <button
+                    v-if="shown(row.id, column.id).connected"
+                    class="orphan-clear"
+                    type="button"
+                    :title="t('routingV2.orphanClearCell')"
+                    :aria-label="t('routingV2.orphanClearCell')"
+                    @click.stop="clearOrphanCell(row.id, column.id)"
+                  >
+                    ✕
+                  </button>
+                </td>
+              </tr>
             </template>
           </tbody>
         </table>
@@ -1114,6 +1320,51 @@ onBeforeUnmount(() => {
 <style scoped>
 .fmark { position: absolute; top: 2px; right: 3px; font-size: 9px; line-height: 1; padding: 1px 3px; border-radius: 4px; background: var(--khaen-chip); color: var(--khaen-accent); }
 .c { position: relative; }
+
+/* 孤儿输入：只读展示 + 逐格「清除该接线」；绝不自动接到同 slot 的其它输入 */
+.orphan-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border-radius: var(--khaen-radius-table);
+  border: 1px solid var(--khaen-warn-line);
+  background: var(--khaen-warn-bg);
+  color: var(--khaen-warn-text);
+  font-size: var(--khaen-font-small);
+  cursor: pointer;
+}
+.orphan-banner:focus-visible { outline: 2px solid var(--khaen-accent); outline-offset: 2px; }
+.orphan-warn { font-weight: 700; }
+.orphan-summary { font-weight: 600; }
+.orphan-switch { text-decoration: underline; text-underline-offset: 2px; }
+.orphan-banner .k-btn { margin-left: auto; }
+tr.orphan .gname { color: var(--khaen-warn-text); }
+tr.child.orphan td.rh { color: var(--khaen-warn-text); }
+.orphan-reason { display: block; margin-top: 2px; font-size: var(--khaen-font-micro-xs); color: var(--khaen-text-muted); }
+.slot-tag { color: var(--khaen-text-muted); }
+.orphan-cell { opacity: 0.9; }
+.orphan-clear {
+  position: absolute;
+  top: 1px;
+  right: 2px;
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0 4px;
+  border: 1px solid var(--khaen-warn-line);
+  border-radius: 6px;
+  background: var(--khaen-warn-bg);
+  color: var(--khaen-warn-text);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+.orphan-clear:hover { filter: brightness(1.15); }
+@media (pointer: coarse) {
+  .orphan-clear { min-width: 32px; min-height: 32px; font-size: 14px; }
+}
 .ctxfilter { border-top: 1px solid var(--khaen-line); margin-top: 4px; padding-top: 4px; display: grid; gap: 4px; max-width: 260px; }
 .ctxfilter .row { display: flex; align-items: center; gap: 4px; }
 .ctxfilter .row span { min-width: 40px; font-size: 11px; color: var(--khaen-muted); }
