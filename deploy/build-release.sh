@@ -66,7 +66,7 @@ fi
 # 构建期版本注入（daemon/build.rs → /healthz 的 version；CI tag 构建会预先导出）：
 # 本地默认取根 Cargo.toml 的 workspace version 与 git HEAD，保证 /healthz 报 release 版本而不是 crate 版本。
 if [[ -z "${KHAEN_BUILD_VERSION:-}" ]]; then
-  KHAEN_BUILD_VERSION="$(grep -m1 '^version = ' Cargo.toml | cut -d'\"' -f2)"
+  KHAEN_BUILD_VERSION="$(grep -m1 '^version = ' Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p')"
   export KHAEN_BUILD_VERSION
 fi
 if [[ -z "${KHAEN_BUILD_COMMIT:-}" ]]; then
@@ -93,6 +93,7 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
 
 cargo build --release --locked \
   --target "${TARGET}" \
-  -p khaen-daemon -p khaen-rt-host -p khaen-cal-tools -p khaen-calibration -p khaen-analyze
+  -p khaen-daemon -p khaen-rt-host -p khaen-cal-tools -p khaen-calibration -p khaen-analyze \
+  -p khaen-sound
 
 echo "==> built: ${CARGO_TARGET_DIR}/${TARGET}/release"
