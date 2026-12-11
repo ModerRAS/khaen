@@ -2093,7 +2093,7 @@ impl<P: PcmOutput> Runtime<P> {
                 Err(_) => {
                     self.last_error = Some(codes::CONFIG);
                     self.note_fault(FaultReason::Underrun);
-                    return Err(RuntimeError::Input(InputError::BadConfig(
+                    return Err(RuntimeError::Input(InputError::config(
                         "input bus fill_block rejected its own preallocated block",
                     )));
                 }

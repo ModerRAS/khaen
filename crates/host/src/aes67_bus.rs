@@ -25,7 +25,10 @@ use khaen_asrc::Interpolation;
 pub const MAX_BUS_STREAMS: usize = 16;
 
 /// 多流输入总线错误（稳定名字供证据/日志；不参与 RT 决策）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// T320c：**不**是 `Copy` —— `InputError::BadConfig` 改成携带 `String`（配置原因要带具体数字），
+/// `Stream { error: InputError }` 因此也不再 `Copy`。改 `InputError` 的 payload 前先看这里。
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BusError {
     /// 总线配置不自洽（空流表/宽度不一致/块长不一致/超流数上限）。
     BadConfig(&'static str),
@@ -121,7 +124,9 @@ impl std::error::Error for BusError {}
 
 impl BusError {
     /// 稳定错误名。
-    pub const fn name(self) -> &'static str {
+    ///
+    /// 接 `&self`：`BusError` 不再是 `Copy`（见类型文档），按值取会从借用里移出去。
+    pub fn name(&self) -> &'static str {
         match self {
             Self::BadConfig(_)
             | Self::TooManyStreams { .. }
@@ -467,7 +472,7 @@ impl Aes67InputBus {
                     // scratch 长度由构造期固定，不可能走到这里；按配置错误上报而不是静默。
                     return Err(BusError::Stream {
                         index,
-                        error: InputError::BadConfig(
+                        error: InputError::config(
                             "stream fill_block reported a wrong output length",
                         ),
                     });

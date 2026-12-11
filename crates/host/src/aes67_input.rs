@@ -212,27 +212,41 @@ impl Default for Aes67InputConfig {
 
 impl Aes67InputConfig {
     /// 校验配置；不合法时返回点名原因（fail-closed）。
+    ///
+    /// 文案**必须带具体数字**（实际填的值 / 合法区间 / 上限常量值）：这条消息在界面/日志里
+    /// 原样显示，用户要能自己看出「我填了什么、错在哪、合法范围是多少」。
+    /// 措辞与采集侧（`CaptureConfig::validate`）保持一致，同一类错误两处读起来是一样的。
     pub fn validate(&self) -> Result<(), InputError> {
         if self.multicast_addr.is_unspecified() {
-            return Err(InputError::BadConfig(
-                "multicast_addr must be a concrete IPv4 destination (multicast group or unicast local address, not 0.0.0.0)",
-            ));
+            return Err(InputError::config(format!(
+                "multicast_addr {} is not a concrete destination (use a multicast group such as 239.69.0.1 or a unicast local address; 0.0.0.0 means INADDR_ANY)",
+                self.multicast_addr
+            )));
         }
         if self.port == 0 {
-            return Err(InputError::BadConfig("port must be non-zero"));
+            return Err(InputError::config(format!(
+                "port {} must be in 1..={} (0 is not a valid RTP port)",
+                self.port,
+                u16::MAX
+            )));
         }
         if !(96..=127).contains(&self.payload_type) {
-            return Err(InputError::BadConfig(
-                "payload_type must be a dynamic RTP type in 96..=127",
-            ));
+            return Err(InputError::config(format!(
+                "payload_type {} must be a dynamic RTP type in 96..=127",
+                self.payload_type
+            )));
         }
         if self.sample_rate == 0 {
-            return Err(InputError::BadConfig("sample_rate must be positive"));
+            return Err(InputError::config(format!(
+                "sample_rate {} must be positive",
+                self.sample_rate
+            )));
         }
         if self.channels == 0 || self.channels > MAX_RTP_CHANNELS {
-            return Err(InputError::BadConfig(
-                "channels must be in 1..=MAX_RTP_CHANNELS",
-            ));
+            return Err(InputError::config(format!(
+                "channels {} must be in 1..={MAX_RTP_CHANNELS}",
+                self.channels
+            )));
         }
         if self.channels_map.len() != self.channels {
             return Err(InputError::ChannelsMapLengthMismatch {
@@ -241,9 +255,10 @@ impl Aes67InputConfig {
             });
         }
         if self.output_channels == 0 || self.output_channels > MAX_OUTPUT_CHANNELS {
-            return Err(InputError::BadConfig(
-                "output_channels must be in 1..=MAX_OUTPUT_CHANNELS",
-            ));
+            return Err(InputError::config(format!(
+                "output_channels {} must be in 1..={MAX_OUTPUT_CHANNELS}",
+                self.output_channels
+            )));
         }
         let mut used_slots = 0u64;
         for &raw_slot in &self.channels_map {
@@ -261,14 +276,16 @@ impl Aes67InputConfig {
             used_slots |= bit;
         }
         if self.block_frames == 0 || self.block_frames > MAX_BLOCK_FRAMES {
-            return Err(InputError::BadConfig(
-                "block_frames must be in 1..=MAX_BLOCK_FRAMES",
-            ));
+            return Err(InputError::config(format!(
+                "block_frames {} must be in 1..={MAX_BLOCK_FRAMES}",
+                self.block_frames
+            )));
         }
         if self.jitter_target_frames > MAX_CAPACITY_FRAMES {
-            return Err(InputError::BadConfig(
-                "jitter_target_frames exceeds jitter ring limit",
-            ));
+            return Err(InputError::config(format!(
+                "jitter_target_frames {} exceeds the jitter ring limit {MAX_CAPACITY_FRAMES}",
+                self.jitter_target_frames
+            )));
         }
         // 容量按目标深度 + 一块余量推导；超上限即拒绝（不允许静默截断预填目标）。
         let _ = self.capacity_frames()?;
@@ -293,19 +310,26 @@ impl Aes67InputConfig {
             )
             .max(MIN_CAPACITY_FRAMES);
         if wanted > MAX_CAPACITY_FRAMES {
-            return Err(InputError::BadConfig(
-                "jitter_target_frames too large for jitter ring",
-            ));
+            return Err(InputError::config(format!(
+                "jitter_target_frames {} with block_frames {} needs a jitter ring of {wanted} frames, above the limit {MAX_CAPACITY_FRAMES}",
+                self.jitter_target_frames, self.block_frames
+            )));
         }
         Ok(wanted.next_power_of_two())
     }
 }
 
-/// AES67 输入错误（Copy；稳定错误名供日志/证据使用）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// AES67 输入错误（稳定错误名供日志/证据使用；**不是** `Copy`：配置原因携带 `String`）。
+///
+/// 失去 `Copy` 的连锁影响（T320c）：`aes67_bus::BusError` 持有本类型，它的 `Copy` 也跟着去掉。
+/// 改本类型的 payload 前先扫一遍所有持有它的类型，否则会在别的模块里静默炸掉编译。
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputError {
     /// 配置非法（见 [Aes67InputConfig::validate]）。
-    BadConfig(&'static str),
+    ///
+    /// 携带 `String`（不是 `&'static str`）：通道数/块长/端口/采样率这类原因必须能带
+    /// **具体数字**，静态文案给不出来；构造请走 [`InputError::config`]。
+    BadConfig(String),
     /// `channels_map` 里有槽位越界。**带数字**：用户要能自己看出合法范围。
     ChannelsMapSlotOutOfRange {
         /// 越界的槽位值（RTP 第几个通道映射到的输出槽）。
@@ -340,8 +364,21 @@ pub enum InputError {
 }
 
 impl InputError {
+    /// 配置错误（构造期；允许 `format!` 带上具体数字）。
+    ///
+    /// 为什么是 `String` 而不是 `&'static str`（T320c，与 `CaptureError` 同一套写法）：
+    /// 用户在界面上需要看到「填的值 / 合法区间」，静态文案只能写常量名
+    /// （例如 `channels must be in 1..=MAX_RTP_CHANNELS`），看不出具体数值。
+    /// 只有配置改错/构造期才会分配，实时路径不构造 `InputError`。
+    pub fn config(reason: impl Into<String>) -> Self {
+        InputError::BadConfig(reason.into())
+    }
+
     /// 稳定错误名（证据/JSON/日志用，不参与 RT 决策）。
-    pub const fn name(self) -> &'static str {
+    ///
+    /// 接 `&self` 而不是 `self`：`BadConfig` 携带 `String`，本类型不再是 `Copy`，
+    /// 按值取会从借用里移出去（调用方大量是 `&InputError`）。
+    pub fn name(&self) -> &'static str {
         match self {
             InputError::BadConfig(_)
             | InputError::ChannelsMapSlotOutOfRange { .. }
@@ -2282,7 +2319,9 @@ fn parse_asrc_interp(value: Option<&str>) -> Result<Option<Interpolation>, Input
             }
             match Interpolation::parse(trimmed) {
                 Some(interp) => Ok(Some(interp)),
-                None => Err(InputError::BadConfig("KHAEN_ASRC must be off|poly|sinc")),
+                None => Err(InputError::config(format!(
+                    "KHAEN_ASRC value {trimmed:?} must be off|poly|sinc"
+                ))),
             }
         }
     }
@@ -2293,9 +2332,10 @@ fn asrc_interp_from_env() -> Result<Option<Interpolation>, InputError> {
     match std::env::var(ASRC_ENV) {
         Ok(value) => parse_asrc_interp(Some(&value)),
         Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err(InputError::BadConfig("KHAEN_ASRC must be valid UTF-8"))
-        }
+        Err(std::env::VarError::NotUnicode(raw)) => Err(InputError::config(format!(
+            "KHAEN_ASRC value is not valid UTF-8 ({} bytes)",
+            raw.len()
+        ))),
     }
 }
 
@@ -2304,7 +2344,7 @@ fn asrc_interp_from_env() -> Result<Option<Interpolation>, InputError> {
 /// 只在**构造期**调用：热路径不查 env（`std::env::var` 会分配 `String`，会让首块分配）。
 /// 非法值不静默回退：诊断开关拼错了就会有人以为“打开了却没数据”。
 pub fn probe_enabled_from_env() -> Result<bool, InputError> {
-    crate::input_probe::probe_enabled_from_env().map_err(InputError::BadConfig)
+    crate::input_probe::probe_enabled_from_env().map_err(InputError::config)
 }
 
 /// 由输入配置与抖动环容量推导 ASRC 目标水位（帧）。
@@ -2322,11 +2362,11 @@ fn asrc_target_fill(config: &Aes67InputConfig, capacity_frames: usize) -> usize 
     desired.min(capacity_frames / 2).max(config.block_frames)
 }
 
-/// ASRC 构造错误 → 输入配置错误（保留点名原因；其余归为通用构造失败）。
+/// ASRC 构造错误 → 输入配置错误（保留点名原因；其余带上 ASRC 错误名，便于对着日志定位）。
 fn map_asrc_error(error: AsrcError) -> InputError {
     match error {
-        AsrcError::BadConfig(reason) => InputError::BadConfig(reason),
-        _ => InputError::BadConfig("ASRC construction failed"),
+        AsrcError::BadConfig(reason) => InputError::config(reason),
+        other => InputError::config(format!("ASRC construction failed: {}", other.name())),
     }
 }
 
@@ -2364,11 +2404,32 @@ mod asrc_unit_tests {
             parse_asrc_interp(Some("Sinc")),
             Ok(Some(Interpolation::Sinc))
         );
+        // T320c：非法值必须把**实际填的值**回显出来，否则用户不知道是哪个取值被拒。
+        let error = parse_asrc_interp(Some("bogus")).expect_err("bogus is not off|poly|sinc");
         assert_eq!(
-            parse_asrc_interp(Some("bogus")),
-            Err(InputError::BadConfig("KHAEN_ASRC must be off|poly|sinc"))
+            error.to_string(),
+            "bad config: KHAEN_ASRC value \"bogus\" must be off|poly|sinc"
         );
-        assert!(parse_asrc_interp(Some("")).is_err());
+        assert_eq!(error.name(), "ERR_AES67_INPUT_CONFIG");
+        let empty = parse_asrc_interp(Some("")).expect_err("empty value is rejected");
+        assert_eq!(
+            empty.to_string(),
+            "bad config: KHAEN_ASRC value \"\" must be off|poly|sinc"
+        );
+    }
+
+    /// ASRC 构造失败也必须点名到 ASRC 错误码（原来只有一句 "ASRC construction failed"）。
+    #[test]
+    fn asrc_construction_error_names_the_asrc_code() {
+        assert_eq!(
+            map_asrc_error(AsrcError::Construction("rubato rejected its parameters")).to_string(),
+            "bad config: ASRC construction failed: ERR_ASRC_CONSTRUCTION"
+        );
+        // BadConfig 原因原样透传（原因由 asrc crate 给出，本层不重写）。
+        assert_eq!(
+            map_asrc_error(AsrcError::BadConfig("chunk_size must be >= 1")).to_string(),
+            "bad config: chunk_size must be >= 1"
+        );
     }
 
     #[test]

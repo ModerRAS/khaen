@@ -699,7 +699,7 @@ fn default_config_and_names_are_stable() {
         InputError::PacketTooShort.to_string(),
         "ERR_AES67_INPUT_RTP_TOO_SHORT"
     );
-    assert_eq!(InputError::BadConfig("x").to_string(), "bad config: x");
+    assert_eq!(InputError::config("x").to_string(), "bad config: x");
 }
 
 #[test]
