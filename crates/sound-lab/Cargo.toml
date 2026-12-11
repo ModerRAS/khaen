@@ -1,0 +1,19 @@
+[package]
+name = "khaen-sound-lab"
+description = "低频支援实验链路（lab）：设计 / 激励 / 被控对象 / 校验 / 版本登记。纯计算与落盘，不打开任何音频设备。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "khaen_sound_lab"
+path = "src/lib.rs"
+
+# 依赖只用纯 Rust crate，保证 x86_64-unknown-linux-musl 静态可编（无 C 库）。
+[dependencies]
+anyhow = "1"
+num-complex = "0.4"
+rustfft = "6.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
