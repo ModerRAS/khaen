@@ -129,3 +129,28 @@ fn content_from_streams_uses_slots_not_sequence() {
     assert_eq!(ids.last(), Some(&"c10"));
     assert!(!ids.contains(&"c2"), "槽位 2 没被用，不产生空洞 id");
 }
+
+/// 现场回归（2026-12-11，0.2.3 设备）：运行期 content_channels 只有 **2**，
+/// 而 8ch 流的 map 用到槽位 3..10。旧实现按 slot >= input_channels 静默丢弃，
+/// 于是矩阵里只剩 c0/c1，用户根本没有格子可接。
+///
+/// 派生必须按**实际用到的最大槽位**给出 10 条；宽度事实交给建 plan 时扩宽。
+#[test]
+fn narrow_runtime_width_does_not_drop_stream_channels() {
+    let mut model = model_with(Vec::new());
+    let outcome = merge_content_from_runtime(&mut model, &runtime(two_streams(), 2));
+    assert_eq!(
+        outcome.added, 10,
+        "宽度 2 时仍应派生 10 条（c0,c1,c3..c10）"
+    );
+    let ids: Vec<&str> = model.content.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["c0", "c1", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"]
+    );
+    let wide = khaen_daemon::model::input_width_for_streams(&two_streams(), 2);
+    assert_eq!(
+        wide, 11,
+        "建 plan 时输入总线必须扩到 11 格（最大槽位 10 + 1）"
+    );
+}

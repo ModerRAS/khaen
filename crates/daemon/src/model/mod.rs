@@ -1856,9 +1856,28 @@ fn seed_runtime(state: &DaemonState) -> Result<Runtime, SeedOutcome> {
 ///
 /// **id 取自 map 的槽位值，不是顺序号**：重排 map 时已有 cell 的 `in_channel` 仍然指向
 /// 同一个物理槽位，不会因为「流内顺序变了」而集体错位。
+/// 承载这些流所需的输入总线宽度：至少 `input_channels`，且不小于「用到过的最大槽位 + 1」。
+///
+/// 派生与建 plan 都用它，避免「配置里合法的槽位被静默丢弃」这类现场问题。
+pub fn input_width_for_streams(streams: &[StreamInfo], input_channels: u16) -> u16 {
+    let max_slot = streams
+        .iter()
+        .flat_map(|stream| stream.map.iter().copied())
+        .max();
+    match max_slot {
+        Some(slot) => input_channels.max(slot.saturating_add(1)),
+        None => input_channels,
+    }
+}
+
 pub fn content_from_streams(streams: &[StreamInfo], input_channels: u16) -> Vec<ContentChannel> {
     let mut by_slot: std::collections::BTreeMap<u16, ContentChannel> =
         std::collections::BTreeMap::new();
+    // 宽度只作参考，**不当过滤器**：现场（2026-12-11）输入总线只有 2 格宽，而 8ch 流的
+    // map 用到槽位 3..10；若按 `slot >= input_channels` 静默丢弃，矩阵里就只剩 c0/c1，
+    // 用户根本没有格子可接。这里按**实际用到的最大槽位**派生，超宽事实由调用方决定
+    // 是否扩宽输入总线（[`input_width_for_streams`]），不在此处无声吞掉。
+    let width = input_width_for_streams(streams, input_channels);
     for stream in streams {
         for channel in 0..stream.channels {
             let slot = stream
@@ -1866,7 +1885,7 @@ pub fn content_from_streams(streams: &[StreamInfo], input_channels: u16) -> Vec<
                 .get(usize::from(channel))
                 .copied()
                 .unwrap_or(channel);
-            if slot >= input_channels {
+            if slot >= width {
                 continue;
             }
             let label = if stream.group == "runtime-input-bus" {
