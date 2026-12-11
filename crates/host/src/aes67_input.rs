@@ -56,6 +56,21 @@
 //! 启用且未 bypass 时 [Aes67InputStats::asrc] 暴露 `input.asrc` 快照（enabled/ratio_ppm/
 //! ppm_estimate/fill_frames/last_error）；rt-host 的 status 写盘函数负责把它序列化。
 //!
+//! # 到达时刻与自适应延迟（T312）
+//!
+//! `feed_packet_at(pkt, now_ns)` 的 `now_ns` 必须是**收包处取的单调钟时刻**（见
+//! `runtime::MonotonicNsClock`，单位 ns），不得用块计数/块时长合成：合成序列会把网络抖动
+//! 抹平，让自适应控制器对着假数据做决策。fixed 模式下到达时刻照常采样（只写原子量，
+//! 不改变音频输出）；adaptive 模式的控制器窗口因此才非空。
+//! `poll_adaptive_at(.., now_ns)` 的 `now_ns` 必须与到达时刻同一个钟：预热/冷却与调整记录
+//! 的 `at_ns` 才能与探针样本对时。
+//!
+//! 非 RT 快照（不分配、不加锁、可给状态线程并发读）：[Aes67Input::adaptive_snapshot]、
+//! [Aes67Input::peek_probe_window]（不消费窗口）、[Aes67Input::recent_adjustments]；
+//! 也可以把 [Aes67Input::adaptive_snapshot_cell] 的 `Arc` clone 出去长期持有。
+//! 本环没有 NotDue/跳块语义，因此不提供 `not_due`/`skips` 计数（见
+//! [NOT_DUE_ABSENT_REASON] / [SKIPS_ABSENT_REASON]），不伪造数值。
+//!
 //! # 待与 aoip crate 统一
 //!
 //! host 目前不依赖 khaen-aoip-aes67（Cargo.toml 不在本任务写范围），因此本模块内的
@@ -79,13 +94,15 @@
 
 use core::fmt;
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
 
 pub use khaen_asrc::Interpolation;
 use khaen_asrc::{Asrc, AsrcConfig, AsrcError, AsrcStatus};
 
 use crate::input_latency::AdaptiveLatency;
 use crate::input_probe::{LatencyProbe, ProbeWindow};
-use khaen_aoip_aes67::latency::ControllerConfig;
+use khaen_aoip_aes67::latency::{ControllerConfig, Reason};
 
 use crate::engine::MAX_BLOCK_FRAMES;
 
@@ -508,6 +525,351 @@ impl Default for AdaptiveInputStats {
     }
 }
 
+/// 最近调整记录的保存条数（[AdjustmentLogSnapshot] 最多给出这么多条）。
+pub const ADJUSTMENT_HISTORY: usize = 16;
+
+/// 本环没有 `not_due` 计数的原因（状态出口给 null + 这句话，不伪造数值）。
+pub const NOT_DUE_ABSENT_REASON: &str =
+    "the host production ring has no NotDue status: an adaptive setpoint change is absorbed by the ASRC ratio loop and never withholds a whole block, so a not_due counter has no data source on this path";
+
+/// 本环没有 `skips` 计数的原因（状态出口给 null + 这句话，不伪造数值）。
+pub const SKIPS_ABSENT_REASON: &str =
+    "the host production ring never skips whole blocks: samples land at their absolute RTP frame index and the read cursor advances monotonically, so a skip counter has no data source on this path";
+
+/// 一次自适应调整的可观测记录（Copy；RT 只写、任意线程只读）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdjustmentRecord {
+    /// 调整前的目标延迟（帧）。
+    pub before_frames: u64,
+    /// 调整后的目标延迟（帧）。
+    pub after_frames: u64,
+    /// 为什么调整（[Reason]：Startup / Raise / Lower）。
+    pub reason: Reason,
+    /// 决策发生的时刻（ns；与收包到达时刻同一个单调钟）。
+    pub at_ns: u64,
+}
+
+/// 空槽占位（快照里未使用的尾部；Reader 只按 `len` 解释，不会把它当记录给出）。
+const EMPTY_ADJUSTMENT: AdjustmentRecord = AdjustmentRecord {
+    before_frames: 0,
+    after_frames: 0,
+    reason: Reason::Startup,
+    at_ns: 0,
+};
+
+/// 最近 ≤[ADJUSTMENT_HISTORY] 次调整的快照（Copy：不分配、不加锁；旧 → 新）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdjustmentLogSnapshot {
+    entries: [AdjustmentRecord; ADJUSTMENT_HISTORY],
+    len: usize,
+}
+
+impl AdjustmentLogSnapshot {
+    /// 记录条数（0 = 一次调整都还没有）。
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// 是否没有任何调整记录。
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// 按时间顺序（旧 → 新）遍历。
+    pub fn iter(&self) -> impl Iterator<Item = &AdjustmentRecord> {
+        self.entries[..self.len].iter()
+    }
+
+    /// 按时间顺序（旧 → 新）的切片。
+    pub fn as_slice(&self) -> &[AdjustmentRecord] {
+        &self.entries[..self.len]
+    }
+}
+
+/// 到达偏差探针的非消费快照（给状态出口用；**不消费窗口**）。
+///
+/// 语义：`min_ms/max_ms/samples` 是**自上次时间线重建**（换流/重锚）以来累计的到达偏差样本。
+/// 为什么不按"当前窗口"：adaptive 模式下窗口每块都被控制器取走（`take_probe_window` 是
+/// swap 语义），若这里也跟着清零，10 Hz 的状态出口几乎只能看到 1–2 个包；累计值对
+/// "这条流抖了多少"仍然是事实，且读它不改变控制器的任何状态。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProbeWindowPeek {
+    /// 窗口内最小偏差（毫秒；负 = 早到）。
+    pub min_ms: f64,
+    /// 窗口内最大偏差（毫秒；正 = 迟到）。
+    pub max_ms: f64,
+    /// 样本数（包数）。
+    pub samples: u64,
+}
+
+/// 自适应缓冲的非 RT 快照（Copy：不分配、不加锁、不阻塞块线程）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdaptiveSnapshot {
+    /// `fixed` | `adaptive`。
+    pub mode: &'static str,
+    /// `default` | `config`。
+    pub mode_source: &'static str,
+    /// 当前目标延迟（帧）；fixed 时即构造期固定值。
+    pub target_frames: u64,
+    /// 是否仍在启动预热（false = 控制器已进入 Running/Steady）。
+    pub starting: bool,
+    /// 已经生效的调整次数（一次调整 = 一次可听事件）。
+    pub adjustments: u64,
+    /// 到达偏差探针的累计快照；没有样本为 `None`（不是 0）。
+    pub probe: Option<ProbeWindowPeek>,
+    /// 最近 ≤16 次调整（旧 → 新）。
+    pub recent_adjustments: AdjustmentLogSnapshot,
+    /// "最近一次调整是下调"期间发生的欠载块数（fixed 恒 0；本环真实数据来源）。
+    ///
+    /// 归因规则：一次 `Lower` 决策把标记置位，下一次任意决策把它清掉；期间每个欠载块
+    /// 计数 +1。它不是"下调导致的欠载"的因果证明（本环里 setpoint 经 ASRC 比率环平滑，
+    /// 不会直接丢块），只是"下调之后确实欠载了"这一可观测事实。
+    pub underruns_after_decrease: u64,
+}
+
+/// 单条调整记录的 seqlock 槽：`seq` 偶数 = 已写完（值 = 2 × (记录序号 + 1)），奇数 = 写入中。
+#[derive(Debug)]
+struct AdjustmentSlot {
+    seq: AtomicU64,
+    before_frames: AtomicU64,
+    after_frames: AtomicU64,
+    at_ns: AtomicU64,
+    reason: AtomicU8,
+}
+
+impl AdjustmentSlot {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            before_frames: AtomicU64::new(0),
+            after_frames: AtomicU64::new(0),
+            at_ns: AtomicU64::new(0),
+            reason: AtomicU8::new(0),
+        }
+    }
+}
+
+/// 最近 16 次调整的定长环（RT 唯一写；任意线程读；无锁、无分配）。
+#[derive(Debug)]
+struct AdjustmentRing {
+    slots: [AdjustmentSlot; ADJUSTMENT_HISTORY],
+    count: AtomicU64,
+}
+
+impl AdjustmentRing {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| AdjustmentSlot::new()),
+            count: AtomicU64::new(0),
+        }
+    }
+
+    /// RT：发布一条记录（5 次 relaxed 写 + 1 次 release 写；无 CAS 循环）。
+    fn record(&self, record: AdjustmentRecord) {
+        let index = self.count.fetch_add(1, Ordering::Relaxed);
+        let slot = &self.slots[(index % ADJUSTMENT_HISTORY as u64) as usize];
+        let seq = index.wrapping_add(1).wrapping_mul(2);
+        slot.seq.store(seq.wrapping_sub(1), Ordering::Relaxed);
+        slot.before_frames
+            .store(record.before_frames, Ordering::Relaxed);
+        slot.after_frames
+            .store(record.after_frames, Ordering::Relaxed);
+        slot.at_ns.store(record.at_ns, Ordering::Relaxed);
+        slot.reason
+            .store(reason_code(record.reason), Ordering::Relaxed);
+        slot.seq.store(seq, Ordering::Release);
+    }
+
+    /// 任意线程：读最近 ≤16 条（旧 → 新）。正在被覆盖的那条会被跳过，不给出撕裂数值。
+    ///
+    /// `total` 由调用方先读一次再传进来：同一次快照里"累计次数"与"最近记录"必须来自
+    /// 同一个总数，否则并发写会让记录条数短暂大于总次数（读侧看到不自洽的组合）。
+    fn snapshot(&self, total: u64) -> AdjustmentLogSnapshot {
+        let start = total.saturating_sub(ADJUSTMENT_HISTORY as u64);
+        let mut entries = [EMPTY_ADJUSTMENT; ADJUSTMENT_HISTORY];
+        let mut len = 0usize;
+        for index in start..total {
+            let position = (index % ADJUSTMENT_HISTORY as u64) as usize;
+            let slot = &self.slots[position];
+            let seq = slot.seq.load(Ordering::Acquire);
+            // 空槽（0）/ 写入中（奇数）/ 已被更新的记录覆盖（seq 对不上）都跳过。
+            if seq == 0 || !seq.is_multiple_of(2) || seq / 2 != index.wrapping_add(1) {
+                continue;
+            }
+            let record = AdjustmentRecord {
+                before_frames: slot.before_frames.load(Ordering::Relaxed),
+                after_frames: slot.after_frames.load(Ordering::Relaxed),
+                reason: reason_from_code(slot.reason.load(Ordering::Relaxed)),
+                at_ns: slot.at_ns.load(Ordering::Relaxed),
+            };
+            if slot.seq.load(Ordering::Acquire) != seq {
+                continue;
+            }
+            entries[len] = record;
+            len += 1;
+        }
+        AdjustmentLogSnapshot { entries, len }
+    }
+}
+
+/// 调整原因 → 单字节（0 = 无效；写者只会写 1..=3）。
+fn reason_code(reason: Reason) -> u8 {
+    match reason {
+        Reason::Startup => 1,
+        Reason::Raise => 2,
+        Reason::Lower => 3,
+    }
+}
+
+/// 单字节 → 调整原因（0/未知按 Startup 兜底，只可能出现在撕裂读里，正常路径不会命中）。
+fn reason_from_code(code: u8) -> Reason {
+    match code {
+        2 => Reason::Raise,
+        3 => Reason::Lower,
+        _ => Reason::Startup,
+    }
+}
+
+/// 自适应状态的无锁共享单元：RT 只写原子量，任意线程只读。
+///
+/// 为什么单独抽出来：rt-host 的块线程是 `Runtime`/`Aes67Input` 的唯一 owner，状态出口
+/// 拿不到 `&mut Aes67Input`，也不允许阻塞块线程。这里全部是原子量 + **构造期预分配**的
+/// 定长数组：首块之后不再分配；[AdaptiveSnapshotCell::snapshot] 是纯读，不分配、不加锁，
+/// 可以与 `feed_packet_at` / `poll_adaptive_at` 并发调用。
+///
+/// 写者只有一个（持有 `Aes67Input` 的块线程），所以没有 CAS 循环；每条调整记录自带
+/// seqlock，单次快照在写入过程中最多少给一条，不会给出撕裂的数值组合。
+#[derive(Debug)]
+pub struct AdaptiveSnapshotCell {
+    /// `fixed` | `adaptive`（构造期固定，不可变）。
+    mode: &'static str,
+    /// `default` | `config`（构造期固定，不可变）。
+    mode_source: &'static str,
+    target_frames: AtomicU64,
+    starting: AtomicBool,
+    probe_min_ns: AtomicI64,
+    probe_max_ns: AtomicI64,
+    probe_samples: AtomicU64,
+    adjustments: AdjustmentRing,
+    underruns_after_decrease: AtomicU64,
+    decrease_pending: AtomicBool,
+}
+
+impl AdaptiveSnapshotCell {
+    /// 构造空快照单元（构造期一次；热路径不调用）。
+    pub fn new(
+        mode: &'static str,
+        mode_source: &'static str,
+        target_frames: u64,
+        starting: bool,
+    ) -> Self {
+        Self {
+            mode,
+            mode_source,
+            target_frames: AtomicU64::new(target_frames),
+            starting: AtomicBool::new(starting),
+            probe_min_ns: AtomicI64::new(i64::MAX),
+            probe_max_ns: AtomicI64::new(i64::MIN),
+            probe_samples: AtomicU64::new(0),
+            adjustments: AdjustmentRing::new(),
+            underruns_after_decrease: AtomicU64::new(0),
+            decrease_pending: AtomicBool::new(false),
+        }
+    }
+
+    /// RT 热路径：记一个到达偏差样本（3 次原子操作，无分配、无锁）。
+    #[inline]
+    pub(crate) fn record_arrival(&self, deviation_ns: i64) {
+        let ordering = Ordering::Relaxed;
+        self.probe_min_ns.fetch_min(deviation_ns, ordering);
+        self.probe_max_ns.fetch_max(deviation_ns, ordering);
+        self.probe_samples.fetch_add(1, ordering);
+    }
+
+    /// 时间线重建（换流/重锚）：跨重建的到达偏差没有可比性，累计值清零。
+    pub(crate) fn clear_probe(&self) {
+        let ordering = Ordering::Relaxed;
+        self.probe_min_ns.store(i64::MAX, ordering);
+        self.probe_max_ns.store(i64::MIN, ordering);
+        self.probe_samples.store(0, ordering);
+    }
+
+    /// 发布控制器的当前目标与预热状态（每次自适应轮询后调用；2 次原子写）。
+    pub(crate) fn publish_target(&self, target_frames: u64, starting: bool) {
+        self.target_frames.store(target_frames, Ordering::Relaxed);
+        self.starting.store(starting, Ordering::Relaxed);
+    }
+
+    /// RT：记一次真正生效的调整（seqlock 写一条；同时维护"下调之后欠载"归因标记）。
+    pub(crate) fn record_adjustment(&self, record: AdjustmentRecord) {
+        self.adjustments.record(record);
+        let pending = record.reason == Reason::Lower;
+        self.decrease_pending.store(pending, Ordering::Relaxed);
+    }
+
+    /// RT：一个欠载块。只有"最近一次调整是下调"时才计入 `underruns_after_decrease`。
+    #[inline]
+    pub(crate) fn note_underrun(&self) {
+        if self.decrease_pending.load(Ordering::Relaxed) {
+            self.underruns_after_decrease
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 任意线程：读完整快照（纯读、不分配、不加锁）。
+    pub fn snapshot(&self) -> AdaptiveSnapshot {
+        // 计数只读一次：累计次数与最近记录必须同源，否则并发写会让两者短暂不自洽。
+        let total = self.adjustments.count.load(Ordering::Relaxed);
+        AdaptiveSnapshot {
+            mode: self.mode,
+            mode_source: self.mode_source,
+            target_frames: self.target_frames.load(Ordering::Relaxed),
+            starting: self.starting.load(Ordering::Relaxed),
+            adjustments: total,
+            probe: self.peek_probe(),
+            recent_adjustments: self.adjustments.snapshot(total),
+            underruns_after_decrease: self.underruns_after_decrease.load(Ordering::Relaxed),
+        }
+    }
+
+    /// 任意线程：探针累计快照（不消费窗口；没有样本返回 `None`）。
+    pub fn peek_probe(&self) -> Option<ProbeWindowPeek> {
+        let samples = self.probe_samples.load(Ordering::Relaxed);
+        let min_ns = self.probe_min_ns.load(Ordering::Relaxed);
+        let max_ns = self.probe_max_ns.load(Ordering::Relaxed);
+        if samples == 0 || min_ns == i64::MAX || max_ns == i64::MIN {
+            return None;
+        }
+        Some(ProbeWindowPeek {
+            min_ms: min_ns as f64 / 1_000_000.0,
+            max_ms: max_ns as f64 / 1_000_000.0,
+            samples,
+        })
+    }
+
+    /// 任意线程：已经生效的调整次数。
+    pub fn adjustments(&self) -> u64 {
+        self.adjustments.count.load(Ordering::Relaxed)
+    }
+
+    /// 任意线程：最近 ≤16 次调整（旧 → 新）。
+    pub fn recent_adjustments(&self) -> AdjustmentLogSnapshot {
+        let total = self.adjustments.count.load(Ordering::Relaxed);
+        self.adjustments.snapshot(total)
+    }
+
+    /// 任意线程："最近一次下调"期间发生的欠载块数。
+    pub fn underruns_after_decrease(&self) -> u64 {
+        self.underruns_after_decrease.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for AdaptiveSnapshotCell {
+    fn default() -> Self {
+        Self::new("fixed", "default", 0, false)
+    }
+}
+
 /// AES67 输入累积统计（Copy 快照；jitter_fill/ssrc/asrc 是快照值，其余为累计值）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Aes67InputStats {
@@ -594,10 +956,11 @@ pub struct Aes67Input {
     probe_last: Option<(u64, u32)>,
     /// 自适应延迟（**默认 disabled**；关闭时不取窗口、不决策、不写 setpoint）。
     adaptive: AdaptiveLatency,
-    /// 自适应控制器的累计时间（ns）。块路径没有时钟，所以按块时长自己累计。
+    /// 自适应控制器的累计时间（ns）。无时钟调用方的兼容路径按块时长自己累计；
+    /// 生产块路径用 [Self::poll_adaptive_at] 传入与收包到达时刻同一个单调钟的时刻。
     adaptive_elapsed_ns: u64,
-    /// 自适应控制器实际生效过的调整次数（状态出口用）。
-    adaptive_adjustments: u64,
+    /// 自适应状态的无锁快照单元（RT 只写原子量，状态线程只读；构造期一次分配）。
+    snapshot: Arc<AdaptiveSnapshotCell>,
     /// 本窗口内发生过流重启（reanchor）：跨重启的窗口必须作废，否则会造出假的巨大偏差。
     probe_restarted: bool,
     /// 最近接收序号（单调，用于丢包估算）。
@@ -689,6 +1052,15 @@ impl Aes67Input {
         } else {
             AdaptiveLatency::disabled()
         };
+        // 快照单元在配置被移进结构体之前构造：状态出口（rt-host）拿到的 mode/target 初值
+        // 就与 stats() 完全一致。
+        let adaptive_status = adaptive_ctl.status(config.jitter_target_frames as u64);
+        let snapshot = Arc::new(AdaptiveSnapshotCell::new(
+            adaptive_status.mode,
+            adaptive_status.mode_source,
+            adaptive_status.target_frames,
+            adaptive_status.starting,
+        ));
         Ok(Self {
             config,
             capacity,
@@ -705,7 +1077,7 @@ impl Aes67Input {
             probe_last: None,
             adaptive: adaptive_ctl,
             adaptive_elapsed_ns: 0,
-            adaptive_adjustments: 0,
+            snapshot,
             probe_restarted: false,
             last_seq: None,
             missing: [0u16; MISSING_TRACK_PACKETS],
@@ -789,27 +1161,70 @@ impl Aes67Input {
     ///
     /// **默认关闭时零成本**：先看 `is_enabled()`，关闭时连窗口都不取（窗口留给状态出口），
     /// 因此默认路径与今天逐样本一致。
+    ///
+    /// 时间基准：本方法用 `adaptive_elapsed_ns`（按 `block_ns` 累计）当"现在"，只适合
+    /// 没有时钟的调用方（测试/离线）。生产块路径必须用 [Self::poll_adaptive_at]：它传入
+    /// **与收包到达时刻同一个单调钟**的 ns，预热/冷却与调整记录的 `at_ns` 才是真实时间。
     pub fn poll_adaptive(&mut self, block_frames: u64, block_ns: u64) -> bool {
-        // 块路径没有时钟，也不该为此引入一个：控制器只需要「经过了多久」，
-        // 每块累加 block_ns 既单调又不受 NTP 跳变影响。
         self.adaptive_elapsed_ns = self.adaptive_elapsed_ns.saturating_add(block_ns);
         let now_ns = self.adaptive_elapsed_ns;
+        self.poll_adaptive_inner(block_frames, block_ns, now_ns)
+    }
+
+    /// 带单调时钟时刻的轮询（**生产块路径用**）。
+    ///
+    /// `now_ns` 与 [Self::feed_packet_at] 的到达时刻必须是同一个钟、同一单位（ns）：
+    /// 收包线程在 socket 收到包时取一次，块线程在轮询时取一次，两者可以互相比较。
+    /// `now_ns == 0` 时退回 [Self::poll_adaptive] 的按块累计（无时钟调用方的兼容路径）。
+    pub fn poll_adaptive_at(&mut self, block_frames: u64, block_ns: u64, now_ns: u64) -> bool {
+        self.adaptive_elapsed_ns = self.adaptive_elapsed_ns.saturating_add(block_ns);
+        let now_ns = if now_ns == 0 {
+            self.adaptive_elapsed_ns
+        } else {
+            now_ns
+        };
+        self.poll_adaptive_inner(block_frames, block_ns, now_ns)
+    }
+
+    /// 轮询主体：一分两路，`poll_adaptive` 与 `poll_adaptive_at` 共用同一段决策代码。
+    fn poll_adaptive_inner(&mut self, block_frames: u64, block_ns: u64, now_ns: u64) -> bool {
         if !self.adaptive.is_enabled() {
             return false;
         }
         // 走 take_probe_window 以继承「跨重启窗口作废」的保护。
         let window = self.take_probe_window();
+        let before = self.adaptive.target_frames().unwrap_or(0);
         match self
             .adaptive
             .poll_limited(window, now_ns, block_frames, block_ns)
         {
             Some(decision) => {
                 self.set_target_fill_frames(decision.target_frames as usize);
-                self.adaptive_adjustments = self.adaptive_adjustments.saturating_add(1);
+                self.snapshot.record_adjustment(AdjustmentRecord {
+                    before_frames: before,
+                    after_frames: decision.target_frames,
+                    reason: decision.reason,
+                    at_ns: decision.at_ns,
+                });
+                self.publish_adaptive_state();
                 true
             }
-            None => false,
+            None => {
+                // 预热结束但目标没变时控制器也会切到 Steady：状态出口必须如实反映。
+                self.publish_adaptive_state();
+                false
+            }
         }
+    }
+
+    /// 把控制器的当前目标/预热状态发布到快照单元（fixed 模式下恒为构造期值）。
+    fn publish_adaptive_state(&self) {
+        let target = self
+            .adaptive
+            .target_frames()
+            .unwrap_or(self.config.jitter_target_frames as u64);
+        self.snapshot
+            .publish_target(target, self.adaptive.is_starting());
     }
 
     /// 取走本窗口的到达偏差统计（**非 RT 线程**调用；热路径只写）。
@@ -853,9 +1268,50 @@ impl Aes67Input {
             mode_source: adaptive.mode_source,
             target_frames: adaptive.target_frames,
             starting: adaptive.starting,
-            adjustments: self.adaptive_adjustments,
+            adjustments: self.snapshot.adjustments(),
         };
         stats
+    }
+
+    // -----------------------------------------------------------------------
+    // 非 RT 快照 API（给 rt-host / 状态出口用）
+    // -----------------------------------------------------------------------
+
+    /// 自适应缓冲的非 RT 快照：**不分配、不加锁、不阻塞块线程**。
+    ///
+    /// 与 [Self::stats] 的区别：这里额外给出探针累计窗口、最近 ≤16 次调整（含
+    /// before/after/reason/at_ns）与"下调之后欠载"计数——都是 [Self::stats] 的
+    /// `AdaptiveInputStats` 装不下的可观测事实。`&self` 即可调用，不需要 `&mut`。
+    pub fn adaptive_snapshot(&self) -> AdaptiveSnapshot {
+        self.snapshot.snapshot()
+    }
+
+    /// 共享快照单元（构造后 clone 给状态线程；RT 只写原子量，读侧不阻塞 RT）。
+    ///
+    /// rt-host 的块线程是 `Aes67Input` 的唯一 owner，状态线程拿不到 `&mut`；把
+    /// `Arc<AdaptiveSnapshotCell>` clone 出去后，两边并发读/写不需要任何锁。
+    pub fn adaptive_snapshot_cell(&self) -> &Arc<AdaptiveSnapshotCell> {
+        &self.snapshot
+    }
+
+    /// 到达偏差探针的累计快照（**不消费窗口**；还没有样本返回 `None`）。
+    pub fn peek_probe_window(&self) -> Option<ProbeWindowPeek> {
+        self.snapshot.peek_probe()
+    }
+
+    /// 最近 ≤16 次调整（旧 → 新；不消费、不分配）。
+    pub fn recent_adjustments(&self) -> AdjustmentLogSnapshot {
+        self.snapshot.recent_adjustments()
+    }
+
+    /// "最近一次调整为下调"期间发生的欠载块数（fixed 模式恒 0）。
+    pub fn underruns_after_decrease(&self) -> u64 {
+        self.snapshot.underruns_after_decrease()
+    }
+
+    /// 当前是否启用了自适应（关闭时块路径连时钟都不读）。
+    pub fn adaptive_enabled(&self) -> bool {
+        self.adaptive.is_enabled()
     }
 
     /// 喂一个 UDP 载荷（完整 RTP 包）到抖动环。
@@ -904,8 +1360,11 @@ impl Aes67Input {
                 let rate = i128::from(self.config.sample_rate);
                 let ideal_ns = (ts_step * 1_000_000_000i128) / rate;
                 let deviation = arrival_ns - ideal_ns;
-                self.probe
-                    .record(deviation.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
+                let deviation = deviation.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                self.probe.record(deviation);
+                // 同一份样本再镜像到无锁快照单元：状态出口（rt-host）只能读它，
+                // 读它不会消费控制器的窗口。
+                self.snapshot.record_arrival(deviation);
             }
             self.probe_last = Some((now_ns, header.timestamp));
         }
@@ -1241,6 +1700,7 @@ impl Aes67Input {
         if frames_in_ring < need {
             // 欠载：out 已预先清零，整块静音（不输出半块）。
             self.stats.underruns = self.stats.underruns.saturating_add(1);
+            self.snapshot.note_underrun();
             return Ok(BlockOutcome {
                 status: BlockStatus::Underrun,
                 frames: 0,
@@ -1273,6 +1733,7 @@ impl Aes67Input {
         if available < block {
             // 欠载：整块静音 + 播放游标前进；缺口内的已到帧丢弃（与 aoip 语义一致）。
             self.stats.underruns = self.stats.underruns.saturating_add(1);
+            self.snapshot.note_underrun();
             self.advance_read(block);
             return BlockOutcome {
                 status: BlockStatus::Underrun,
@@ -1323,6 +1784,9 @@ impl Aes67Input {
         self.last_ts = None;
         self.probe_last = None;
         self.probe_restarted = true;
+        // 跨时间线重建的到达偏差没有可比性：累计探针快照一并清零（控制器窗口由
+        // probe_restarted 在同一轮取窗口时作废）。
+        self.snapshot.clear_probe();
         self.last_seq = None;
         self.missing_len = 0;
         self.read_frame = 0;

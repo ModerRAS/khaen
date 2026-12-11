@@ -3,18 +3,26 @@
 //! 把三块已经就位的组件接成一条可跑的通路：
 //!
 //! 收包线程（std::net::UdpSocket）      SPSC（ring::channel，无锁）        RT / 块线程
-//! recv() → RTP datagram → push → [已分配 PacketSlot 槽位] → pop → feed_packet()
+//! recv() → RTP datagram + 到达时刻 → push → [已分配 PacketSlot 槽位] → pop → feed_packet_at()
 //!                                                                  fill_block()
 //!                                                                  SlotEngine::run_block()
 //!                                                                  safety 安全静音
 //!                                                                  AlsaOutputBackend::playout()
+//!
+//! # 到达时刻（T312）
+//!
+//! 收包线程在 `PacketSource::recv` 返回后立刻用 [`MonotonicNsClock`] 打一个 ns 时刻，
+//! 随 `PacketSlot` 一起过无锁 SPSC；块线程把同一份时刻原样交给
+//! `Aes67Input::feed_packet_at`，自适应轮询也用这个钟取 `now_ns`。
+//! 该时钟是进程内 [`std::time::Instant`]（Linux CLOCK_MONOTONIC / Windows QPC）：跨线程
+//! 可比较、不分配、不加锁。**禁止**用块序号/块时长合成到达时刻（那会把网络抖动抹平）。
 //!
 //! # 线程与职责
 //!
 //! | 线程 | 入口 | 允许做的事 |
 //! | --- | --- | --- |
 //! | 收包线程 | Aes67Receiver | socket 收包、把整包拷进 SPSC（不解析、不分配、不碰 RT 状态） |
-//! | 块线程（RT） | Runtime::run_block | 从 SPSC 取包 → Aes67Input::feed_packet / fill_block → SlotEngine::run_block → 写后端 |
+//! | 块线程（RT） | Runtime::run_block | 从 SPSC 取包（含到达时刻）→ Aes67Input::feed_packet_at / fill_block → SlotEngine::run_block → 写后端 |
 //! | 控制线程 | Runtime::poll_device / Runtime::status / Runtime::prepare_plan / Runtime::commit_plan | 设备生命周期、状态快照、方案解码/准入/编译（允许 IO 与堆分配） |
 //!
 //! # 为什么 SPSC 里搬的是原始 RTP 包，而不是解码后的块
@@ -77,14 +85,15 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use khaen_core::plan::{Plan, PlanError};
 
 use crate::admission::{Admission, AdmissionLimits};
 use crate::aes67_bus::{Aes67InputBus, Aes67InputBusStats};
 use crate::aes67_input::{
-    Aes67Input, Aes67InputConfig, Aes67InputStats, FeedOutcome, InputError, L24_SAMPLE_BYTES,
+    AdaptiveSnapshot, AdaptiveSnapshotCell, Aes67Input, Aes67InputConfig, Aes67InputStats,
+    FeedOutcome, InputError, L24_SAMPLE_BYTES,
 };
 use crate::alsa_backend::{AlsaOutputBackend, AlsaStats, PcmOutput};
 use crate::backend::{AudioBackend, BackendError, DeviceConfig};
@@ -559,12 +568,17 @@ pub struct ReceiverStats {
     pub running: bool,
 }
 
-/// SPSC 槽位：定长字节数组 + 长度。
+/// SPSC 槽位：定长字节数组 + 长度 + **到达时刻**。
 ///
 /// 定长是为了让 push/pop 只做值移动：收包线程 push 不分配，块线程 pop 不释放。
 /// 槽位上限 MAX_PACKET_BYTES，由配置校验保证。
+///
+/// `arrival_ns` 在 `PacketSource::recv` 返回后立刻用 [MonotonicNsClock] 取（真正从 socket
+/// 收到包的那一行之后），随槽位一起过无锁环，块线程原样交给 `feed_packet_at`。
+/// **不得**用块计数/块时长合成：合成序列会让自适应控制器把假抖动当真抖动。
 struct PacketSlot {
     len: u16,
+    arrival_ns: u64,
     bytes: [u8; MAX_PACKET_BYTES],
 }
 
@@ -572,8 +586,45 @@ impl PacketSlot {
     fn new() -> Self {
         Self {
             len: 0,
+            arrival_ns: 0,
             bytes: [0u8; MAX_PACKET_BYTES],
         }
+    }
+}
+
+/// 进程内单调时钟（纳秒）：收包线程与 RT 块线程共用的**同一个钟、同一单位**。
+///
+/// 为什么不用墙钟/PTP：这里要的是"两次收包之间过了多久"，墙钟会被 NTP 跳变污染；
+/// 为什么不用块时长累计：块时长是媒体时间，会掩盖真实到达抖动（任务明确禁止合成）。
+/// 底层是 [`std::time::Instant`]（Linux CLOCK_MONOTONIC / vDSO；Windows QPC）：进程内单调、
+/// 跨线程可直接比较、不分配、不加锁。`now_ns` 只做一次 `elapsed()`，可放在块路径。
+#[derive(Clone, Copy, Debug)]
+pub struct MonotonicNsClock {
+    origin: Instant,
+}
+
+impl MonotonicNsClock {
+    /// 以当前时刻为原点（构造期一次；之后每次 `now_ns` 都是纯读）。
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+
+    /// 自原点以来的纳秒数（单调；最小返回 1，0 保留给"没有到达时刻"的哨兵）。
+    #[inline]
+    pub fn now_ns(&self) -> u64 {
+        // 0 在 feed_packet_at 里是"没有时刻"；进程刚启动的极短窗口里 elapsed 可能真是 0，
+        // 这里抬成 1，保证收包线程打的时刻永远不会被当成"没时间戳"。
+        u64::try_from(self.origin.elapsed().as_nanos())
+            .unwrap_or(u64::MAX)
+            .max(1)
+    }
+}
+
+impl Default for MonotonicNsClock {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -604,9 +655,22 @@ impl Aes67Receiver {
     /// 启动收包线程，返回接收器（SPSC 消费端在它内部，用 next_packet 取包）。
     ///
     /// source 必须满足 PacketSource 的空闲时有限时间返回契约，否则 stop() 无法 join。
+    /// 收包线程给每个 datagram 打一个到达时刻，默认用自己新建的 [MonotonicNsClock]
+    /// （同一进程内所有 `Instant` 都可比较；Runtime 装配时会让所有路共用同一个钟，见
+    /// `Aes67Receiver::spawn_with_clock`）。
     pub fn spawn<S: PacketSource + 'static>(
         source: S,
         config: &ReceiverConfig,
+    ) -> Result<Self, RuntimeError> {
+        Self::spawn_with_clock(source, config, MonotonicNsClock::new())
+    }
+
+    /// 同 [Self::spawn]，但收包线程用调用方给的单调钟（Runtime 内所有路共用同一个钟，
+    /// 因此各路的到达时刻可以互相比较）。
+    pub(crate) fn spawn_with_clock<S: PacketSource + 'static>(
+        source: S,
+        config: &ReceiverConfig,
+        clock: MonotonicNsClock,
     ) -> Result<Self, RuntimeError> {
         config.validate().map_err(RuntimeError::Config)?;
         let (producer, consumer) = ring::channel::<PacketSlot>(config.pending_packets);
@@ -630,7 +694,14 @@ impl Aes67Receiver {
                         eprintln!("khaen-aes67-rx: realtime scheduling not applied: {error}")
                     }
                 }
-                receiver_loop(source, producer, thread_stop, thread_counters, packet_bytes)
+                receiver_loop(
+                    source,
+                    producer,
+                    thread_stop,
+                    thread_counters,
+                    packet_bytes,
+                    clock,
+                )
             })
             .map_err(|err| {
                 RuntimeError::Receiver(ReceiverError::new(
@@ -648,15 +719,21 @@ impl Aes67Receiver {
         })
     }
 
-    /// 块线程（RT 安全）取一个包到调用方预分配缓冲；无包返回 None。
+    /// 块线程（RT 安全）取一个包到调用方预分配缓冲，并带上它的**到达时刻**（ns）。
     ///
     /// 零分配、无锁、不阻塞：最多把槽位里的字节拷进 buf。buf 小于包长时截断
-    /// （RTP 解析会按 malformed 计数，不会 panic）。
-    pub fn next_packet(&mut self, buf: &mut [u8]) -> Option<usize> {
+    /// （RTP 解析会按 malformed 计数，不会 panic）。到达时刻来自收包线程在 `recv`
+    /// 返回后立刻取的单调钟，原样透传给 `feed_packet_at`，不做任何合成/插值。
+    pub fn next_packet_at(&mut self, buf: &mut [u8]) -> Option<(usize, u64)> {
         let slot = self.consumer.pop()?;
         let len = usize::from(slot.len).min(buf.len());
         buf[..len].copy_from_slice(&slot.bytes[..len]);
-        Some(len)
+        Some((len, slot.arrival_ns))
+    }
+
+    /// 同 [Self::next_packet_at]，但丢弃到达时刻（只关心"有包"的调用方，例如暂停/恢复时抽干环）。
+    pub fn next_packet(&mut self, buf: &mut [u8]) -> Option<usize> {
+        self.next_packet_at(buf).map(|(len, _)| len)
     }
 
     /// 统计快照。
@@ -776,13 +853,17 @@ fn udp_source_factory() -> SourceFactory {
     })
 }
 
-/// 收包线程主循环：读一个 datagram → 拷进 SPSC 槽位 → 满则计数丢弃。
+/// 收包线程主循环：读一个 datagram → **打到达时刻** → 拷进 SPSC 槽位 → 满则计数丢弃。
+///
+/// 时刻在这里取（`source.recv` 返回后的第一件事）：这是整条链上"真正收到包"的位置。
+/// 取的是单调钟，不是"当前块序号 × 块时长"——后者会把网络抖动抹平成 0。
 fn receiver_loop<S: PacketSource>(
     mut source: S,
     producer: Producer<PacketSlot>,
     stop: Arc<AtomicBool>,
     counters: Arc<ReceiverCounters>,
     packet_bytes: usize,
+    clock: MonotonicNsClock,
 ) {
     let recv_len = packet_bytes.min(MAX_PACKET_BYTES);
     // 诊断开关：KHAEN_RECV_TRACE=1 时每 5 s 打一次收包计数，用于定位「内核说收到、
@@ -802,6 +883,8 @@ fn receiver_loop<S: PacketSource>(
             Ok(len) => {
                 let len = len.min(recv_len);
                 slot.len = len as u16;
+                // 到达时刻：紧贴 recv 返回，早于任何拷贝/RTP 解析/入队。
+                slot.arrival_ns = clock.now_ns();
                 trace_ok = trace_ok.saturating_add(1);
                 if producer.push(slot) {
                     // 先 push 再计数：块线程/测试看到计数时槽位已经可见。
@@ -1304,6 +1387,8 @@ pub struct Runtime<P: PcmOutput> {
     out_block: Vec<f32>,
     /// 单包缓冲（receiver.packet_bytes），构造期分配；块线程复用它接收 SPSC 包。
     packet_buf: Vec<u8>,
+    /// 进程内单调钟：所有收包线程与块线程共用（到达时刻与自适应轮询时刻同一基准）。
+    clock: MonotonicNsClock,
     blocks: u64,
     output_errors: u64,
     consecutive_underruns: u32,
@@ -1549,10 +1634,21 @@ impl<P: PcmOutput> Runtime<P> {
                 .map_err(RuntimeError::Backend)?;
         }
         let safety = SafetySupervisor::new(config.safety.clone());
-        let receiver = Aes67Receiver::spawn(BoxedSource(sources.remove(0)), &config.receiver)?;
+        // 一个 Runtime 一个钟：主流/额外流的收包线程与块线程都从这里取时刻，
+        // 因此到达时刻与 poll_adaptive_at 的 now_ns 同基准、可互相比较。
+        let clock = MonotonicNsClock::new();
+        let receiver = Aes67Receiver::spawn_with_clock(
+            BoxedSource(sources.remove(0)),
+            &config.receiver,
+            clock,
+        )?;
         let mut additional_receivers = Vec::with_capacity(sources.len());
         for source in sources {
-            additional_receivers.push(Aes67Receiver::spawn(BoxedSource(source), &config.receiver)?);
+            additional_receivers.push(Aes67Receiver::spawn_with_clock(
+                BoxedSource(source),
+                &config.receiver,
+                clock,
+            )?);
         }
         let capture = match (&config.capture, injected_capture) {
             (Some(capture_config), Some(source)) => Some(
@@ -1587,6 +1683,7 @@ impl<P: PcmOutput> Runtime<P> {
             block,
             out_block,
             packet_buf,
+            clock,
             blocks: 0,
             output_errors: 0,
             consecutive_underruns: 0,
@@ -1622,6 +1719,23 @@ impl<P: PcmOutput> Runtime<P> {
     /// 多流输入总线累计统计（控制面快照；会分配每路统计）。
     pub fn input_bus_stats(&self) -> Aes67InputBusStats {
         self.input.stats()
+    }
+
+    /// 输入路（0 = 主流，1.. = additional_inputs）的自适应非 RT 快照。
+    ///
+    /// **不分配、不加锁、不阻塞块线程**；越界返回 `None`。状态出口/rt-host 用这个
+    /// 拿探针累计窗口、最近 ≤16 次调整（before/after/reason/at_ns）与
+    /// `underruns_after_decrease`。
+    pub fn input_adaptive_snapshot(&self, stream: usize) -> Option<AdaptiveSnapshot> {
+        self.input.adaptive_snapshot(stream)
+    }
+
+    /// 输入路的自适应快照单元（可 clone 给状态线程：RT 只写原子量，读侧不加锁）。
+    ///
+    /// 典型用法：块线程启动时 `let cell = runtime.input_adaptive_snapshot_cell(0)?;`
+    /// 交给统计/状态线程，之后它只读 `cell.snapshot()`，完全不碰 `&mut Runtime`。
+    pub fn input_adaptive_snapshot_cell(&self, stream: usize) -> Option<Arc<AdaptiveSnapshotCell>> {
+        self.input.adaptive_snapshot_cell(stream).cloned()
     }
 
     /// 块引擎视图。
@@ -1765,12 +1879,17 @@ impl<P: PcmOutput> Runtime<P> {
             sources.push(factory(input, &self.config.receiver)?);
         }
         let fresh_input = Aes67InputBus::new(streams).map_err(RuntimeError::Bus)?;
-        let primary = Aes67Receiver::spawn(BoxedSource(sources.remove(0)), &self.config.receiver)?;
+        let primary = Aes67Receiver::spawn_with_clock(
+            BoxedSource(sources.remove(0)),
+            &self.config.receiver,
+            self.clock,
+        )?;
         let mut additional = Vec::with_capacity(sources.len());
         for source in sources {
-            additional.push(Aes67Receiver::spawn(
+            additional.push(Aes67Receiver::spawn_with_clock(
                 BoxedSource(source),
                 &self.config.receiver,
+                self.clock,
             )?);
         }
         self.receiver = primary;
@@ -1921,9 +2040,12 @@ impl<P: PcmOutput> Runtime<P> {
             let outcome = capture.fill_block(&mut self.block);
             outcome.status == CaptureFillStatus::Filled
         } else {
-            while let Some(len) = self.receiver.next_packet(&mut self.packet_buf) {
+            // 到达时刻（收包线程在 recv 返回后取的单调钟）随包一起出队，原样交给
+            // feed_packet_at：探针因此真的采样，自适应控制器才有窗口可用。
+            while let Some((len, arrival_ns)) = self.receiver.next_packet_at(&mut self.packet_buf) {
                 if let Ok(FeedOutcome::Overflow { .. }) =
-                    self.input.feed_packet(0, &self.packet_buf[..len])
+                    self.input
+                        .feed_packet_at(0, &self.packet_buf[..len], arrival_ns)
                 {
                     self.consecutive_overruns = self.consecutive_overruns.saturating_add(1);
                     if self.consecutive_overruns >= self.config.safety.max_consecutive_overruns {
@@ -1932,11 +2054,12 @@ impl<P: PcmOutput> Runtime<P> {
                 }
             }
             for index in 0..self.additional_receivers.len() {
-                while let Some(len) =
-                    self.additional_receivers[index].next_packet(&mut self.packet_buf)
+                while let Some((len, arrival_ns)) =
+                    self.additional_receivers[index].next_packet_at(&mut self.packet_buf)
                 {
                     if let Ok(FeedOutcome::Overflow { .. }) =
-                        self.input.feed_packet(index + 1, &self.packet_buf[..len])
+                        self.input
+                            .feed_packet_at(index + 1, &self.packet_buf[..len], arrival_ns)
                     {
                         self.consecutive_overruns = self.consecutive_overruns.saturating_add(1);
                         if self.consecutive_overruns >= self.config.safety.max_consecutive_overruns
@@ -1946,12 +2069,14 @@ impl<P: PcmOutput> Runtime<P> {
                     }
                 }
             }
-            // 1b) 自适应延迟：每块推进一次。**默认全关**——每路 disabled 时第一行返回，零成本；
-            //     时间由各路按 block_ns 自己累计（块路径没有时钟，见 Aes67Input::poll_adaptive）。
-            {
+            // 1b) 自适应延迟：每块推进一次。**默认全关**——没有一路启用时连时钟都不读；
+            //     启用时时钟与收包到达时刻同一个钟（MonotonicNsClock，ns），控制器用真实时间
+            //     做预热/冷却，调整记录的 at_ns 与探针样本可直接对时。
+            if self.input.adaptive_enabled() {
                 let rate = self.config.engine.sample_rate.max(1) as u64;
                 let block_ns = (self.config.engine.block_frames as u64) * 1_000_000_000 / rate;
-                let _adjusted = self.input.poll_adaptive(block_ns);
+                let now_ns = self.clock.now_ns();
+                let _adjusted = self.input.poll_adaptive_at(block_ns, now_ns);
             }
             // 2) 取一块输入；至少一路有数据即视为已填（断流流按 0 贡献，不 gate 其它流）。
             match self.input.fill_block(&mut self.block) {
@@ -2591,7 +2716,7 @@ impl<P: PcmOutput> Runtime<P> {
             )));
         };
         let source = factory(&config.input, &config.receiver)?;
-        Aes67Receiver::spawn(BoxedSource(source), &config.receiver)
+        Aes67Receiver::spawn_with_clock(BoxedSource(source), &config.receiver, self.clock)
     }
 
     // -----------------------------------------------------------------------

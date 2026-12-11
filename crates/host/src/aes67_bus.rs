@@ -12,8 +12,11 @@
 //!
 //! 本模块只做“多流 → 一条输入总线”；把总线接到 Runtime/rt-host/daemon 的配置面属于后续切片。
 
+use std::sync::Arc;
+
 use crate::aes67_input::{
-    Aes67Input, Aes67InputConfig, Aes67InputStats, BlockStatus, FeedOutcome, InputError,
+    AdaptiveSnapshot, AdaptiveSnapshotCell, Aes67Input, Aes67InputConfig, Aes67InputStats,
+    BlockStatus, FeedOutcome, InputError,
 };
 use khaen_asrc::Interpolation;
 
@@ -185,16 +188,26 @@ pub struct Aes67InputBus {
 impl Aes67InputBus {
     /// 每块调用一次：把每一路的自适应延迟轮询推进一步。
     ///
-    /// **默认全部 disabled，零成本**：关闭时 `Aes67Input::poll_adaptive` 第一行返回。
-    /// 时间由各路自己按 `block_ns` 累计（块路径没有时钟）。
-    /// 返回本轮是否发生了任何调整（只用于计数，不参与控制）。
-    pub fn poll_adaptive(&mut self, block_ns: u64) -> bool {
+    /// `now_ns` 是**与收包到达时刻同一个单调钟**的时刻（ns）：块路径每块取一次，
+    /// 全路共用。返回本轮是否发生了任何调整（只用于计数，不参与控制）。
+    pub fn poll_adaptive_at(&mut self, block_ns: u64, now_ns: u64) -> bool {
         let block_frames = self.block_frames as u64;
         let mut adjusted = false;
         for input in &mut self.inputs {
-            adjusted |= input.poll_adaptive(block_frames, block_ns);
+            adjusted |= input.poll_adaptive_at(block_frames, block_ns, now_ns);
         }
         adjusted
+    }
+
+    /// 同 [Self::poll_adaptive_at]，但没有时钟时刻：各路按 `block_ns` 自己累计。
+    /// **没有配置自适应时零成本**（每路第一行返回）。
+    pub fn poll_adaptive(&mut self, block_ns: u64) -> bool {
+        self.poll_adaptive_at(block_ns, 0)
+    }
+
+    /// 是否至少有一路启用了自适应（false 时块路径连时钟都不读）。
+    pub fn adaptive_enabled(&self) -> bool {
+        self.inputs.iter().any(Aes67Input::adaptive_enabled)
     }
 
     /// 用默认 ASRC 策略（读 `KHAEN_ASRC`，与单路输入一致）构造总线。
@@ -316,20 +329,50 @@ impl Aes67InputBus {
         self.inputs.get(index)
     }
 
-    /// 喂一个 RTP 包给指定流。
+    /// 喂一个 RTP 包给指定流，并带上**到达时刻**（`arrival_ns`，单调钟，ns）。
+    ///
+    /// `arrival_ns` 必须是收包处取的真实时钟，**不得**用块计数/块时长合成：
+    /// 合成出来的到达序列会让自适应控制器把"假抖动"当成真抖动。
+    /// `arrival_ns == 0` 等价于不带时刻（不采样探针）。
     ///
     /// 实时约束：不分配、不加锁、不做 IO、不 panic。
-    pub fn feed_packet(&mut self, stream: usize, packet: &[u8]) -> Result<FeedOutcome, BusError> {
+    pub fn feed_packet_at(
+        &mut self,
+        stream: usize,
+        packet: &[u8],
+        arrival_ns: u64,
+    ) -> Result<FeedOutcome, BusError> {
         let Some(input) = self.inputs.get_mut(stream) else {
             return Err(BusError::StreamOutOfRange {
                 index: stream,
                 streams: self.inputs.len(),
             });
         };
-        input.feed_packet(packet).map_err(|error| BusError::Stream {
-            index: stream,
-            error,
-        })
+        input
+            .feed_packet_at(packet, arrival_ns)
+            .map_err(|error| BusError::Stream {
+                index: stream,
+                error,
+            })
+    }
+
+    /// 喂一个 RTP 包给指定流（不带到达时刻；探针不采样）。
+    ///
+    /// 实时约束：不分配、不加锁、不做 IO、不 panic。
+    pub fn feed_packet(&mut self, stream: usize, packet: &[u8]) -> Result<FeedOutcome, BusError> {
+        self.feed_packet_at(stream, packet, 0)
+    }
+
+    /// 某一路的自适应非 RT 快照（不分配、不加锁；越界返回 `None`）。
+    pub fn adaptive_snapshot(&self, stream: usize) -> Option<AdaptiveSnapshot> {
+        self.inputs.get(stream).map(Aes67Input::adaptive_snapshot)
+    }
+
+    /// 某一路的快照单元（可 clone 给状态线程；越界返回 `None`）。
+    pub fn adaptive_snapshot_cell(&self, stream: usize) -> Option<&Arc<AdaptiveSnapshotCell>> {
+        self.inputs
+            .get(stream)
+            .map(Aes67Input::adaptive_snapshot_cell)
     }
 
     /// 输出一块混音后的帧交错 f32（长度必须 = samples_per_block）。
