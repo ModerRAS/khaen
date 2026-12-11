@@ -2247,7 +2247,132 @@ mod mechanism_tests {
         println!();
     }
 
-    /// 天花板差距归因：距带限理想值 −28.35 dB 还差 0.77 dB，是结构性还是可调回来的？
+    /// 实验设计检查：窗口只有一次机会，单次测量的 EDC50 抖动有多大？
+    /// 拿彩排录音加真实误差（增益抖动、噪声底、对齐偏移），看 EDC50 的分散度。
+    /// 目的：判断 +2.50 dB 的差异在这个噪声下能不能被分辨。
+    #[test]
+    #[ignore = "慢（一次求解 + 24 次反卷积），诊断用"]
+    fn measurement_uncertainty_trials() {
+        let dir = std::path::PathBuf::from(DEFAULT_PLANTS_DIR);
+        if !dir.join("plant_0.f64").exists() {
+            eprintln!("跳过：没有 plant 数据 {}", dir.display());
+            return;
+        }
+        let p = LabParams::default();
+        let design_fft = Fft::new(p.nf);
+        let plants = load_plants(&design_fft, &dir, LANE_PHYS.len()).expect("读 plant");
+        let plant_time = plants.time;
+        let plan = BENCH_PLANS
+            .iter()
+            .find(|x| x.id == "joint-pl-100")
+            .expect("方案表里应有 joint-pl-100");
+        let cfg = make_cfg(&p, plan.lookahead_ms, plan.budget_db);
+        let alloc = Allocation {
+            weighting: plan.weighting,
+            support: plan.support,
+            disabled: plan.disabled.to_vec(),
+            ..Allocation::default()
+        };
+        let sol = solve_joint_with(&plant_time, &cfg, &alloc).expect("求解");
+        let flen = sol.filters[0][0].len();
+        let rows: Vec<Vec<f64>> = (0..LANE_PHYS.len())
+            .map(|j| row_of(&sol.filters, j, flen))
+            .collect();
+
+        // 与彩排相同：WAV = 扫频 ⊛ 行和滤波器；麦克风录音 = Σ_j(WAV_j ⊛ plant_j)
+        let sweep = make_sweep(p.fs, SWEEP_BAND.0, SWEEP_BAND.1, 3.0, 10.0);
+        let cfft = Fft::new(next_pow2(sweep.len() + flen));
+        let mut rec = vec![0.0f64; sweep.len() + flen + plant_time[0].len()];
+        for (j, pj) in plant_time.iter().enumerate() {
+            let wav = cfft.convolve(&sweep, &rows[j], sweep.len() + flen - 1);
+            let fft2 = Fft::new(next_pow2(wav.len() + pj.len()));
+            let part = fft2.convolve(&wav, pj, wav.len() + pj.len() - 1);
+            for (t, v) in part.iter().enumerate() {
+                rec[t] += v;
+            }
+        }
+        rec.truncate(rec.iter().rposition(|v| v.abs() > 0.0).map_or(1, |i| i + 1));
+        let peak = rec.iter().fold(0.0f64, |a, v| a.max(v.abs())).max(1e-300);
+        for v in rec.iter_mut() {
+            *v /= peak;
+        }
+
+        // 确定性伪随机
+        let mut state = 0x2468_ACE1u32;
+        let mut rnd = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f64 / 16_777_216.0 - 0.5
+        };
+
+        let trials = 12;
+        let mut modes: Vec<(&str, Vec<f64>)> = Vec::new();
+        for mode in [
+            "仅增益 ±0.5 dB",
+            "仅对齐 ±2 采样",
+            "仅噪声 -40 dB",
+            "三者叠加",
+        ] {
+            let mut vals = Vec::with_capacity(trials);
+            for _ in 0..trials {
+                let use_gain = mode.contains("增益") || mode.contains("叠加");
+                let use_shift = mode.contains("对齐") || mode.contains("叠加");
+                let use_noise = mode.contains("噪声") || mode.contains("叠加");
+                let g = if use_gain {
+                    10f64.powf(rnd() / 20.0)
+                } else {
+                    1.0
+                };
+                let shift = if use_shift {
+                    ((4.0 * rnd()).round() as i32).clamp(-2, 2)
+                } else {
+                    0
+                };
+                let mut mic = vec![0.0f64; rec.len()];
+                for (t, v) in rec.iter().enumerate() {
+                    let dst = t as i64 + shift as i64;
+                    if dst >= 0 && (dst as usize) < mic.len() {
+                        let amp = 0.01;
+                        let n = if use_noise { amp * rnd() } else { 0.0 };
+                        mic[dst as usize] = v * g + n;
+                    }
+                }
+                if let Ok((resp, _e, _pk)) = analyze_recording(&mic, &sweep, &p, cfg.lookahead) {
+                    vals.push(resp.edc[1]);
+                }
+            }
+            modes.push((mode, vals));
+        }
+        println!();
+        println!("  单次测量抖动（各 {} 次，EDC50）", trials);
+        println!(
+            "  {:>16} {:>10} {:>10} {:>10}",
+            "误差源", "均值", "标准差", "跨度"
+        );
+        for (name, vals) in modes.iter() {
+            if vals.len() < 3 {
+                println!("  {name:>16}   有效样本不足");
+                continue;
+            }
+            let n = vals.len() as f64;
+            let mean = vals.iter().sum::<f64>() / n;
+            let sd = (vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
+            let min = vals.iter().cloned().fold(f64::INFINITY, f64::min);
+            let max = vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            println!("  {name:>16} {mean:>10.2} {sd:>10.3} {:>10.2}", max - min);
+        }
+        // 增益与整体对齐都应当被口径吃掉：这两项抖动必须接近 0。
+        if let Some((_, v)) = modes.iter().find(|(m, _)| *m == "仅增益 ±0.5 dB") {
+            let n = v.len() as f64;
+            if n >= 3.0 {
+                let mean = v.iter().sum::<f64>() / n;
+                let sd = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
+                assert!(sd < 0.01, "EDC 必须对整体增益不变，实测标准差 {sd:.4} dB");
+            }
+        }
+        println!();
+    }
+
+    /// 天花板差距归因    /// 天花板差距归因：距带限理想值 −28.35 dB 还差 0.77 dB，是结构性还是可调回来的？
     /// 逐个旋钮单独变：正则、迭代轮数、滤波器尾巴长度。
     #[test]
     #[ignore = "慢（多次求解），诊断用"]
