@@ -60,7 +60,7 @@ const messages = {
     latency: '总延迟 {ms}',
     latencyUnknown: '延迟未上报',
     noStream: '内容声道',
-    mobileHint: '建议横屏或到桌面编辑；点格子可调增益',
+    mobileHint: '点格子打开设置（增益 / 滤波 / 断开）；长按格子等于右键菜单；左右滑动看更多输出。',
     sheetGain: '增益 dB',
     sheetConnect: '连接 / 保存',
     sheetDisconnect: '断开',

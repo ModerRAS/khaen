@@ -60,7 +60,7 @@ const messages = {
     latency: 'total {ms}',
     latencyUnknown: 'latency not reported',
     noStream: 'Content channels',
-    mobileHint: 'Landscape or desktop recommended; tap a cell to edit gain',
+    mobileHint: 'Tap a cell for gain / filter / disconnect; long-press opens the context menu; swipe sideways for more outputs.',
     sheetGain: 'Gain dB',
     sheetConnect: 'Connect / save',
     sheetDisconnect: 'Disconnect',
