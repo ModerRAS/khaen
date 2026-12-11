@@ -18,6 +18,7 @@ import * as session from './session'
 import * as status from './status'
 import * as system from './system'
 import * as version from './version'
+import * as drafts from './drafts'
 
 export const useAudioProfileStore = defineStore('audioProfile', () => ({ ...audioProfile }))
 export const useCalibrationStore = defineStore('calibration', () => ({ ...calibration }))
@@ -52,4 +53,5 @@ export function installStoreRegistry(): void {
   useStatusStore()
   useSystemStore()
   useVersionStore()
+  drafts.useDraftInspectorStore()
 }

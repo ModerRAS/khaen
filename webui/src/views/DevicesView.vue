@@ -36,6 +36,7 @@ import {
 } from '@/stores/audioProfile'
 import { loadRouting, routingState } from '@/stores/routing'
 import { formatInteger } from '@/utils/format'
+import { useDraftInspectorStore } from '@/stores/drafts'
 
 const { t, locale } = useI18n({ useScope: 'global' })
 const localeId = computed(() => (locale.value === 'en-US' ? 'en-US' : 'zh-CN'))
@@ -70,6 +71,7 @@ const baseProfile = computed<AudioProfile | null>(() => editingProfile(audioProf
 const presetProfile = ref<AudioProfile | null>(null)
 
 /** 服务端真值 vs 本地草稿：dirty 是字段级列表，提交后强制回读比对。 */
+const draftInspector = useDraftInspectorStore()
 const profileResource = useResource<AudioProfile>({
   read: async () => {
     await loadAudioProfile(true)
@@ -90,7 +92,8 @@ const profileResource = useResource<AudioProfile>({
     }
   },
   data: baseProfile,
-  draft: presetProfile
+  draft: presetProfile,
+  report: (dirty) => draftInspector.report('devices.profile', dirty)
 })
 
 function formatDiffs(list: readonly FieldDiff[]): string {

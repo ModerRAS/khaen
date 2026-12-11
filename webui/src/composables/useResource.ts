@@ -10,7 +10,7 @@
  * 纪律：视图不得给 data 赋值（data 已 readonly 包装）；提交失败必须把 daemon 的
  * code/message 原样带出，不能吞成「未知错误」。
  */
-import { computed, readonly, ref, type ComputedRef, type Ref } from 'vue'
+import { computed, readonly, ref, watch, type ComputedRef, type Ref } from 'vue'
 
 export interface FieldDiff {
   /** 字段路径，例如 streams[0].channels、outputs[2].role */
@@ -40,6 +40,8 @@ export interface UseResourceOptions<T> {
   data?: Ref<T | null> | ComputedRef<T | null>
   /** 可选：外部已有的草稿 ref */
   draft?: Ref<T | null>
+  /** 可选：把字段级 dirty 报告给 devtools（例如 Pinia 的 draftInspector）。 */
+  report?: (dirty: FieldDiff[]) => void
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -119,6 +121,9 @@ export function useResource<T>(options: UseResourceOptions<T>): Resource<T> {
   const draftRef: Ref<T | null> = options.draft ?? internalDraft
 
   const dirty = computed<FieldDiff[]>(() => diffFields(dataSource.value, draftRef.value))
+  if (options.report !== undefined) {
+    watch(dirty, (value) => options.report?.(value.map((item) => ({ ...item }))), { immediate: true })
+  }
 
   async function load(): Promise<T | null> {
     const fresh = await options.read()
