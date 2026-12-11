@@ -180,6 +180,19 @@ function historyTime(at: number): string {
   return formatClock(at, localeId.value) ?? t('common.dash')
 }
 
+/** 一步应用：内部 prepare→commit；用户不需要先点「准备草稿」。 */
+async function onApply(): Promise<void> {
+  if (!canPrepare.value) {
+    return
+  }
+  const prepared = await prepareMotuVolume(selection.value, db.value)
+  if (prepared === null) {
+    ElMessage.error(t('motu.control.prepareFailed'))
+    return
+  }
+  await onCommit()
+}
+
 async function onPrepare(): Promise<void> {
   if (!canPrepare.value) {
     return
@@ -279,12 +292,12 @@ function onDismissError(): void {
     <div class="motu-control__actions">
       <el-button
         type="primary"
-        :loading="busy === 'prepare'"
+        :loading="busy !== null"
         :disabled="!canPrepare"
-        data-testid="motu-prepare"
-        @click="onPrepare"
+        data-testid="motu-apply"
+        @click="onApply"
       >
-        {{ t('motu.control.prepare') }}
+        {{ t('motu.control.apply') }}
       </el-button>
       <span class="aux-text">{{ previewText }}</span>
     </div>

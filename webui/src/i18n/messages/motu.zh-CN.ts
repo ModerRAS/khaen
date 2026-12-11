@@ -107,6 +107,7 @@ const messages = {
       dbLabel: '目标音量（dB，≤ 0 dB）',
       dbHint: '0 dB = 线性 1.0；{min} dB 及以下量化后为静音。',
       prepare: '准备草稿（prepare）',
+    apply: '应用（写入设备）',
       preview: '本地预览：{channels} → {db} dB（提交后以服务端回执为准）',
       locked: '设备不可写（{reason}）：prepare 已禁用，不发送请求。',
       currentReadback: '设备当前回读：{channels} = {value}',

@@ -27,6 +27,7 @@ import RefreshButton from '@/components/RefreshButton.vue'
 import StatRow from '@/components/StatRow.vue'
 import ControlErrorNotice from '@/components/control/ControlErrorNotice.vue'
 import { useStatusPolling } from '@/composables/useStatusPolling'
+import { ApiError } from '@/api/client'
 import { isStatusStale, reasonForPath, runStateKind, runStateLabelKey } from '@/api/status'
 import { aes67FromChannels } from '@/api/formatAes67'
 import { annotateGapById, gapLocaleOf } from '@/api/capabilityGaps'
@@ -348,31 +349,7 @@ function publishPending(): void {
     group: t('nav.format'),
     entries,
     apply: async (): Promise<void> => {
-      const patch = formatPatch.value
-      if (Object.keys(patch).length === 0) {
-        return
-      }
-      await prepareFormat(patch)
-      const ack: ControlCommitAck | null = await commitControlDraft()
-      if (ack === null) {
-        throw new Error(t('formatPage.apply.commitFailed'))
-      }
-      const expectedRate = patch.sample_rate ?? null
-      const expectedBlock = patch.chunksize ?? null
-      selectedRate.value = undefined
-      selectedBlock.value = undefined
-      await refresh()
-      const format = data.value?.format
-      const gotRate = format?.plan_rate ?? null
-      const gotBlock = format?.block_frames ?? null
-      if ((expectedRate !== null && gotRate !== expectedRate) || (expectedBlock !== null && gotBlock !== expectedBlock)) {
-        throw new Error(t('formatPage.apply.readbackMismatch', {
-          rate: expectedRate === null ? t('common.dash') : expectedRate,
-          block: expectedBlock === null ? t('common.dash') : expectedBlock,
-          gotRate: gotRate === null ? t('common.dash') : gotRate,
-          gotBlock: gotBlock === null ? t('common.dash') : gotBlock
-        }))
-      }
+      await applyFormatPatch()
     },
     discard: (): void => {
       selectedRate.value = undefined
@@ -403,17 +380,55 @@ const formatDraft = computed<ControlDraft | null>(() =>
   controlState.draft !== null && controlState.draft.surface === 'format' ? controlState.draft : null
 )
 
-const prepareBusy = computed(() => controlState.busy === 'prepare')
 const commitBusy = computed(() => controlState.busy === 'commit')
 const abortBusy = computed(() => controlState.busy === 'abort')
 
-async function onPrepareFormat(): Promise<void> {
-  if (!canPrepare.value) {
+/** 一步应用：prepare→commit→回读校验；同时供顶栏「未应用的改动」使用。 */
+async function applyFormatPatch(): Promise<void> {
+  const patch = formatPatch.value
+  if (Object.keys(patch).length === 0) {
     return
   }
-  const draft = await prepareFormat(formatPatch.value)
-  if (draft !== null) {
-    ElMessage.success(t('formatPage.apply.prepared'))
+  const draft = await prepareFormat(patch)
+  if (draft === null) {
+    throw new Error(t('formatPage.apply.prepareFailed'))
+  }
+  const ack = await commitControlDraft()
+  if (ack === null) {
+    throw new Error(t('formatPage.apply.commitFailed'))
+  }
+  const expectedRate = patch.sample_rate ?? null
+  const expectedBlock = patch.chunksize ?? null
+  selectedRate.value = undefined
+  selectedBlock.value = undefined
+  await refresh()
+  const format = data.value?.format
+  const gotRate = format?.plan_rate ?? null
+  const gotBlock = format?.block_frames ?? null
+  if ((expectedRate !== null && gotRate !== expectedRate) || (expectedBlock !== null && gotBlock !== expectedBlock)) {
+    throw new Error(
+      t('formatPage.apply.readbackMismatch', {
+        rate: expectedRate === null ? t('common.dash') : expectedRate,
+        block: expectedBlock === null ? t('common.dash') : expectedBlock,
+        gotRate: gotRate === null ? t('common.dash') : gotRate,
+        gotBlock: gotBlock === null ? t('common.dash') : gotBlock
+      })
+    )
+  }
+}
+
+async function onApplyFormat(): Promise<void> {
+  if (controlState.busy !== null) {
+    return
+  }
+  try {
+    await applyFormatPatch()
+    ElMessage.success(t('formatPage.apply.applied'))
+  } catch (cause) {
+    const reason = cause instanceof ApiError
+      ? cause.code + (cause.message ? ' · ' + cause.message : '')
+      : cause instanceof Error ? cause.message : String(cause)
+    ElMessage.error(t('formatPage.apply.applyFailed', { reason }))
   }
 }
 
@@ -652,8 +667,8 @@ function onRefresh(): void {
           </div>
         </div>
         <div class="k-row actions">
-          <button class="k-btn primary" type="button" :disabled="!canPrepare || prepareBusy" @click="onPrepareFormat">
-            {{ prepareBusy ? t('common.loading') : t('formatPage.apply.prepareAction') }}
+          <button class="k-btn primary" type="button" :disabled="!canPrepare || controlBusy !== null" @click="onApplyFormat">
+            {{ controlBusy !== null ? t('common.loading') : t('formatPage.apply.applyAction') }}
           </button>
           <button class="k-btn ghost" type="button" :disabled="!hasPatch" @click="onRevertToActual">
             {{ t('formatPage.apply.revert') }}

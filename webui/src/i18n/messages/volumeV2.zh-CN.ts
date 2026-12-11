@@ -30,7 +30,9 @@ const messages = {
     handle: '拖动滑块调整电平',
     prepareDone: '已准备草稿',
     applyDone: '已应用到系统',
-    dropDone: '已放弃草稿'
+    dropDone: '已放弃草稿',
+    commitMissing: '提交失败：daemon 没有返回提交回执。',
+    applyFailed: '应用失败：{reason}',
   }
 }
 

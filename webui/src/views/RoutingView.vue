@@ -1232,8 +1232,7 @@ onBeforeUnmount(() => {
     -webkit-overflow-scrolling: touch;
   }
 
-  /* 横向滚动时固定左侧输出名：td 的 position:sticky 在本页表格里不生效，
-     改用 scroll 事件写 --pin 做 translateX 固定（实测 left 保持 44px）。 */
+  /* pin the first column on horizontal scroll (sticky td does not work in this table; --pin + translateX does) */
   .k-mx th.corner,
   .k-mx td.rh {
     transform: translateX(var(--pin, 0px));

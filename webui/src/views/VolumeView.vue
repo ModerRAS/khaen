@@ -20,6 +20,7 @@ import {
   prepareVolume,
   setControlMute
 } from '@/stores/control'
+import { ApiError } from '@/api/client'
 import { refreshStatus, statusState } from '@/stores/status'
 import { controlState } from '@/stores/control'
 import DraftReview from '@/components/control/DraftReview.vue'
@@ -79,32 +80,34 @@ function buildGains(): GainEntry[] {
   return Array.from({ length: count }, (_, lane) => ({ lane, gain_db: draftDb.value }))
 }
 
-async function onPrepare(): Promise<void> {
+/** 一步应用：没有草稿就先 prepare，再 commit；绝不要求用户先点「准备」。 */
+async function onApply(): Promise<void> {
   if (busy.value) return
   busy.value = true
   try {
-    await prepareVolume(buildGains())
+    if (volumeDraft.value === null) {
+      await prepareVolume(buildGains())
+    }
+    const ack = await commitControlDraft()
+    if (ack === null) {
+      throw new Error(t('volumeV2.commitMissing'))
+    }
     appliedDb.value = draftDb.value
-    ElMessage.success(t('volumeV2.prepareDone'))
-  } catch {
-    ElMessage.error(t('volumeV2.unknown'))
+    await refreshStatus()
+    ElMessage.success(t('volumeV2.applyDone'))
+  } catch (cause) {
+    ElMessage.error(t('volumeV2.applyFailed', { reason: describeError(cause) }))
   } finally {
     busy.value = false
   }
 }
 
-async function onApply(): Promise<void> {
-  if (busy.value) return
-  busy.value = true
-  try {
-    await commitControlDraft()
-    ElMessage.success(t('volumeV2.applyDone'))
-    await refreshStatus()
-  } catch {
-    ElMessage.error(t('volumeV2.unknown'))
-  } finally {
-    busy.value = false
+/** daemon 的 code + message 原样显示，不吞成「未知错误」。 */
+function describeError(cause: unknown): string {
+  if (cause instanceof ApiError) {
+    return cause.code + (cause.message ? ' · ' + cause.message : '')
   }
+  return cause instanceof Error ? cause.message : String(cause)
 }
 
 async function onDrop(): Promise<void> {
@@ -114,8 +117,8 @@ async function onDrop(): Promise<void> {
     await abortControlDraft()
     appliedDb.value = null
     ElMessage.success(t('volumeV2.dropDone'))
-  } catch {
-    ElMessage.error(t('volumeV2.unknown'))
+  } catch (cause) {
+    ElMessage.error(t('volumeV2.applyFailed', { reason: describeError(cause) }))
   } finally {
     busy.value = false
   }
@@ -204,8 +207,7 @@ onMounted(() => {
         />
 
         <div class="k-row actions">
-          <button class="k-btn" type="button" :disabled="busy" @click="onPrepare">{{ t('volumeV2.prepare') }}</button>
-          <button class="k-btn primary" type="button" :disabled="busy || !draftActive" @click="onApply">
+          <button class="k-btn primary" type="button" :disabled="busy" @click="onApply">
             {{ t('volumeV2.apply') }}
           </button>
           <button class="k-btn ghost" type="button" :disabled="busy || !draftActive" @click="onDrop">

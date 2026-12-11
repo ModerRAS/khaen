@@ -106,6 +106,7 @@ const messages = {
       dbLabel: 'Target volume (dB, ≤ 0 dB)',
       dbHint: '0 dB = linear 1.0; values at or below {min} dB are quantized to silence.',
       prepare: 'Prepare draft (prepare)',
+    apply: 'Apply (write to device)',
       preview: 'Local preview: {channels} → {db} dB (the server receipt is authoritative after commit)',
       locked: 'Device is not writable ({reason}): prepare is disabled and no request is sent.',
       currentReadback: 'Device readback now: {channels} = {value}',

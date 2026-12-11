@@ -30,7 +30,9 @@ const messages = {
     handle: 'Drag the slider to set the level',
     prepareDone: 'Draft prepared',
     applyDone: 'Applied to the system',
-    dropDone: 'Draft discarded'
+    dropDone: 'Draft discarded',
+    commitMissing: 'commit failed: the daemon returned no commit receipt.',
+    applyFailed: 'apply failed: {reason}',
   }
 }
 

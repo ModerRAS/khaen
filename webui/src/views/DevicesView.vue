@@ -11,6 +11,7 @@
  * - 字段缺失一律「未上报/未知」，不补 0、不猜。
  */
 import { computed, ref, watch } from 'vue'
+import { ApiError } from '@/api/client'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import RefreshButton from '@/components/RefreshButton.vue'
@@ -283,8 +284,11 @@ async function applyPreset(): Promise<boolean> {
     ElMessage.success(t('devicesPage.v2.preset.applied', { count: presetChanges.value }))
     discardPreset()
     return true
-  } catch {
-    ElMessage.error(t('devicesPage.v2.preset.applyFailed'))
+  } catch (cause) {
+    const reason = cause instanceof ApiError
+      ? cause.code + (cause.message ? ' · ' + cause.message : '')
+      : cause instanceof Error ? cause.message : String(cause)
+    ElMessage.error(t('devicesPage.v2.preset.applyFailedDetail', { reason }))
     return false
   } finally {
     applying.value = false
