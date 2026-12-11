@@ -90,3 +90,37 @@ fn map_length_mismatch_is_not_swallowed() {
         "既有错误必须保留数字: {error}"
     );
 }
+/// 验收对：`[0,1]` + `[2,3]` 相邻但不重叠 → 通过。
+#[test]
+fn adjacent_but_disjoint_slots_pass() {
+    let text = settings(concat!(
+        r#"{"group":"239.69.16.150","port":5004,"payload_type":96,"channels":2,"map":[0,1]}"#,
+        ",",
+        r#"{"group":"239.69.16.151","port":5004,"payload_type":96,"channels":2,"map":[2,3]}"#
+    ));
+    build(&text).expect("相邻但不重叠必须通过");
+}
+
+/// 验收对：`[0,1]` + `[1,2]` 只重叠槽位 1 → 拒绝，且点名两条流与槽位。
+#[test]
+fn one_shared_slot_is_enough_to_reject() {
+    let text = settings(concat!(
+        r#"{"group":"239.69.16.150","port":5004,"payload_type":96,"channels":2,"map":[0,1],"name":"A"}"#,
+        ",",
+        r#"{"group":"239.69.16.151","port":5004,"payload_type":96,"channels":2,"map":[1,2],"name":"B"}"#
+    ));
+    let error = build(&text).expect_err("槽位 1 重叠必须拒绝");
+    assert!(
+        error.contains("streams[1]") && error.contains("streams[0]"),
+        "必须点名两条流: {error}"
+    );
+    assert!(error.contains("slot 1"), "必须点名槽位: {error}");
+    assert!(
+        error.contains("A") && error.contains("B"),
+        "必须带流名: {error}"
+    );
+    assert!(
+        error.contains("slots must not be shared"),
+        "必须说明规则: {error}"
+    );
+}
