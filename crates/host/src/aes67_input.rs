@@ -100,11 +100,14 @@ use std::sync::Arc;
 pub use khaen_asrc::Interpolation;
 use khaen_asrc::{Asrc, AsrcConfig, AsrcError, AsrcStatus};
 
-use crate::input_latency::AdaptiveLatency;
-use crate::input_probe::{
-    InputProbeRing, InputProbeSnapshot, LatencyProbe, ProbeEvent, ProbeWindow, ReanchorTrigger,
+use crate::input_latency::{
+    AdaptiveCause, AdaptiveConfig, AdaptiveDecision, AdaptiveLatency, AdaptiveStatus,
 };
-use khaen_aoip_aes67::latency::{ControllerConfig, Reason};
+use crate::input_probe::{
+    ArrivalGapHistogram, ArrivalGapSnapshot, InputProbeRing, InputProbeSnapshot, LatencyProbe,
+    ProbeEvent, ProbeWindow, ReanchorTrigger,
+};
+use khaen_aoip_aes67::latency::Reason;
 
 use crate::engine::MAX_BLOCK_FRAMES;
 
@@ -138,6 +141,18 @@ const LATE_REANCHOR_STREAK: u32 = 4;
 /// 重启进程才恢复）。实时接收端不该等：抖动只有毫秒级，超出环窗口就是时间轴错了，
 /// 直接跟到最新时间（丢旧数据、不猜）才是正确行为。
 const FUTURE_REANCHOR_STREAK: u32 = 2;
+
+/// 空洞收尾时判定「同一批到达」的窗口（ns）：相邻到达间隔不超过它就属于同一次补齐突发。
+///
+/// 现场证据（N150 2026-12-12）：一次空洞结束后 4 个包在同一个墙钟毫秒里到达；1 ms 窗口把
+/// 「空洞造成的连锁」（一批包同时涌入、前面的被判 late）与「稳态逐包到达」分开计。
+const GAP_BURST_NS: u64 = 1_000_000;
+/// 重锚后的「稳定窗」（ns）：这段内到达的包若序号后退，计入「重锚后」而非「稳态」。
+///
+/// 为什么需要分开：重锚会把 `last_seq` 重新锚到触发包的序号，紧随其后的旧包（在途/延迟）
+/// 会得到一个等于**重锚位移**的后退深度；把它与链路真实后退混在一个 sticky max 里，
+/// 外部无法判断 42-44 ms 是链路现象还是我们自己的游标位移。
+const REANCHOR_SETTLE_NS: u64 = 100_000_000;
 /// ASRC 开关环境变量：`off`（默认）|`poly`|`sinc`，大小写不敏感。
 pub const ASRC_ENV: &str = "KHAEN_ASRC";
 /// feed/fill 诊断开关环境变量：`1` 打开。**构造期读一次**存 bool，RT 路径不再查 env。
@@ -595,8 +610,16 @@ pub struct AdjustmentRecord {
     pub before_frames: u64,
     /// 调整后的目标延迟（帧）。
     pub after_frames: u64,
-    /// 为什么调整（[Reason]：Startup / Raise / Lower）。
+    /// 三分类原因（[Reason]：Startup / Raise / Lower；rt-host 状态契约用它）。
     pub reason: Reason,
+    /// 四分类原因（[AdaptiveCause]：underrun_raise / deficit_raise / drain_after_stable /
+    /// floor_guard）；回答「为什么是这个目标值」。floor_guard 只出现在 last_decision
+    /// （被拒绝的下调不是一次调整），其余三种都可能出现在记录里。
+    pub cause: AdaptiveCause,
+    /// 本次决策依据的缺口估计（帧）：抬升 = 迟到峰值推出的 needed；下调 = 最近窗口的 needed。
+    pub deficit_frames: u64,
+    /// 本次决策时的失败记忆（帧；0 = 还没有欠载证据）。
+    pub floor_frames: u64,
     /// 决策发生的时刻（ns；与收包到达时刻同一个单调钟）。
     pub at_ns: u64,
 }
@@ -606,6 +629,9 @@ const EMPTY_ADJUSTMENT: AdjustmentRecord = AdjustmentRecord {
     before_frames: 0,
     after_frames: 0,
     reason: Reason::Startup,
+    cause: AdaptiveCause::from_code(0),
+    deficit_frames: 0,
+    floor_frames: 0,
     at_ns: 0,
 };
 
@@ -677,6 +703,20 @@ pub struct AdaptiveSnapshot {
     /// 计数 +1。它不是"下调导致的欠载"的因果证明（本环里 setpoint 经 ASRC 比率环平滑，
     /// 不会直接丢块），只是"下调之后确实欠载了"这一可观测事实。
     pub underruns_after_decrease: u64,
+    /// 失败记忆（帧）：允许下调的安全线下限 = 最近一次欠载证据时的目标 + 一块余量；
+    /// 0 = 还没有欠载证据（下调只受"目标明显高于最近需求"约束）。
+    pub floor_frames: u64,
+    /// 最近一次欠载证据的时刻（ns；0 = 没有欠载，或调用方不给时钟）。
+    pub last_underrun_at_ns: u64,
+    /// 最近一次**决策**的原因（含被拒绝/被截住的；见 [AdaptiveDecision]）：
+    /// "underrun_raise" / "deficit_raise" / "drain_after_stable" / "floor_guard" /
+    /// "dwell_hold" / "stable_hold" / "needed_met" / "no_window" / "warming_up" /
+    /// "capped_at_max" / "none"。回答「为什么现在是这个目标」。
+    pub last_decision: &'static str,
+    /// 缺口是否曾超过上限（停在上限，不静默）。
+    pub capped: bool,
+    /// 生效上限（帧）；fixed 模式为 0（无控制器）。
+    pub max_frames: u64,
     /// 输入事件探针快照（T319）：关闭时 enabled == false 且 events 为空（不占体积）。
     pub input_probe: InputProbeSnapshot,
 }
@@ -689,6 +729,12 @@ struct AdjustmentSlot {
     after_frames: AtomicU64,
     at_ns: AtomicU64,
     reason: AtomicU8,
+    /// 四分类原因（[AdaptiveCause] 的 code）。
+    cause: AtomicU8,
+    /// 决策依据的缺口估计（帧）。
+    deficit_frames: AtomicU64,
+    /// 决策时的失败记忆（帧）。
+    floor_frames: AtomicU64,
 }
 
 impl AdjustmentSlot {
@@ -699,6 +745,9 @@ impl AdjustmentSlot {
             after_frames: AtomicU64::new(0),
             at_ns: AtomicU64::new(0),
             reason: AtomicU8::new(0),
+            cause: AtomicU8::new(0),
+            deficit_frames: AtomicU64::new(0),
+            floor_frames: AtomicU64::new(0),
         }
     }
 }
@@ -731,6 +780,11 @@ impl AdjustmentRing {
         slot.at_ns.store(record.at_ns, Ordering::Relaxed);
         slot.reason
             .store(reason_code(record.reason), Ordering::Relaxed);
+        slot.cause.store(record.cause.code(), Ordering::Relaxed);
+        slot.deficit_frames
+            .store(record.deficit_frames, Ordering::Relaxed);
+        slot.floor_frames
+            .store(record.floor_frames, Ordering::Relaxed);
         slot.seq.store(seq, Ordering::Release);
     }
 
@@ -754,6 +808,9 @@ impl AdjustmentRing {
                 before_frames: slot.before_frames.load(Ordering::Relaxed),
                 after_frames: slot.after_frames.load(Ordering::Relaxed),
                 reason: reason_from_code(slot.reason.load(Ordering::Relaxed)),
+                cause: AdaptiveCause::from_code(slot.cause.load(Ordering::Relaxed)),
+                deficit_frames: slot.deficit_frames.load(Ordering::Relaxed),
+                floor_frames: slot.floor_frames.load(Ordering::Relaxed),
                 at_ns: slot.at_ns.load(Ordering::Relaxed),
             };
             if slot.seq.load(Ordering::Acquire) != seq {
@@ -807,6 +864,16 @@ pub struct AdaptiveSnapshotCell {
     adjustments: AdjustmentRing,
     underruns_after_decrease: AtomicU64,
     decrease_pending: AtomicBool,
+    /// 失败记忆（帧；0 = 没有欠载证据）。
+    floor_frames: AtomicU64,
+    /// 最近一次欠载证据时刻（ns）。
+    last_underrun_at_ns: AtomicU64,
+    /// 最近一次决策（[AdaptiveDecision] 的单字节编码）。
+    last_decision: AtomicU8,
+    /// 缺口是否曾超过上限。
+    capped: AtomicBool,
+    /// 生效上限（帧；构造期写入，fixed 模式为 0）。
+    max_frames: AtomicU64,
     /// 输入事件探针环（T319；`KHAEN_INPUT_PROBE=1` 才有，关闭时 None = 零分配）。
     ///
     /// 为什么放在这个单元里而不是 `Aes67Input` 里：状态文件由独立写盘线程渲染，拿不到
@@ -849,6 +916,11 @@ impl AdaptiveSnapshotCell {
             adjustments: AdjustmentRing::new(),
             underruns_after_decrease: AtomicU64::new(0),
             decrease_pending: AtomicBool::new(false),
+            floor_frames: AtomicU64::new(0),
+            last_underrun_at_ns: AtomicU64::new(0),
+            last_decision: AtomicU8::new(AdaptiveDecision::None.code()),
+            capped: AtomicBool::new(false),
+            max_frames: AtomicU64::new(0),
             probe: probe.then(|| Box::new(InputProbeRing::new())),
             probe_asrc_at_ns: AtomicU64::new(0),
         }
@@ -871,10 +943,26 @@ impl AdaptiveSnapshotCell {
         self.probe_samples.store(0, ordering);
     }
 
-    /// 发布控制器的当前目标与预热状态（每次自适应轮询后调用；2 次原子写）。
-    pub(crate) fn publish_target(&self, target_frames: u64, starting: bool) {
-        self.target_frames.store(target_frames, Ordering::Relaxed);
-        self.starting.store(starting, Ordering::Relaxed);
+    /// 发布控制器的完整状态（每次自适应轮询后调用；7 次 relaxed 原子写，无锁无分配）。
+    ///
+    /// 为什么每次轮询都发：状态文件是 10 Hz 独立线程写的，它只读原子量；发布晚一拍就会
+    /// 让人看到「目标已变、floor/原因还是旧的」的自相矛盾组合。
+    pub(crate) fn publish_status(&self, status: &AdaptiveStatus) {
+        let ordering = Ordering::Relaxed;
+        self.target_frames.store(status.target_frames, ordering);
+        self.starting.store(status.starting, ordering);
+        self.floor_frames.store(status.floor_frames, ordering);
+        self.last_underrun_at_ns
+            .store(status.last_underrun_at_ns, ordering);
+        self.last_decision
+            .store(status.last_decision.code(), ordering);
+        self.capped.store(status.capped, ordering);
+        self.max_frames.store(status.max_frames, ordering);
+    }
+
+    /// 构造期写入生效上限（fixed 模式 0 = 无控制器）。
+    pub(crate) fn set_max_frames(&self, max_frames: u64) {
+        self.max_frames.store(max_frames, Ordering::Relaxed);
     }
 
     /// RT：记一次真正生效的调整（seqlock 写一条；同时维护"下调之后欠载"归因标记）。
@@ -906,6 +994,12 @@ impl AdaptiveSnapshotCell {
             probe: self.peek_probe(),
             recent_adjustments: self.adjustments.snapshot(total),
             underruns_after_decrease: self.underruns_after_decrease.load(Ordering::Relaxed),
+            floor_frames: self.floor_frames.load(Ordering::Relaxed),
+            last_underrun_at_ns: self.last_underrun_at_ns.load(Ordering::Relaxed),
+            last_decision: AdaptiveDecision::from_code(self.last_decision.load(Ordering::Relaxed))
+                .as_str(),
+            capped: self.capped.load(Ordering::Relaxed),
+            max_frames: self.max_frames.load(Ordering::Relaxed),
             input_probe: self.probe_snapshot(),
         }
     }
@@ -923,6 +1017,23 @@ impl AdaptiveSnapshotCell {
             max_ms: max_ns as f64 / 1_000_000.0,
             samples,
         })
+    }
+
+    /// 任意线程：自上次时间线重建以来的**累计最大迟到**（ns；None = 还没有样本）。
+    ///
+    /// 控制器抬升用它兜住「偶尔出现一次、单轮询窗口里只出现一瞬」的迟到尖峰：
+    /// 设备实测最大迟到 7.374 ms 约 8 分钟一次，而块级轮询窗口只覆盖几毫秒。
+    /// 它只读探针的累计 max（时间线重建时由 clear_probe 清零），不改控制器任何状态。
+    pub fn probe_peak_ns(&self) -> Option<i64> {
+        if self.probe_samples.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let peak = self.probe_max_ns.load(Ordering::Relaxed);
+        if peak == i64::MIN {
+            None
+        } else {
+            Some(peak)
+        }
     }
 
     /// 任意线程：已经生效的调整次数。
@@ -1119,6 +1230,61 @@ impl Aes67InputStats {
     }
 }
 
+/// 到达形态 / 环低水位 / 星期 的可观测快照（T341；Copy，不分配）。
+///
+/// **为什么单独一个类型而不是往 [Aes67InputStats] 里加字段**：`Aes67InputStats` 被
+/// `tests/aes67_input_arrival_probe.rs` 用作「带/不带到达时刻逐位一致」的判据（整结构比较），
+/// 而这套指标按定义只在**给了到达时刻**的路径上有值；把它塞进同一个结构会让那条
+/// 「不改行为」的守卫测试失去意义。状态出口（rt-host）单独取本快照即可。
+///
+/// 口径全部是**累计事实**：没有样本就是 0（`arrival_gap_samples == 0` 时不要读百分位），
+/// 不知道墙钟就是 0（不编造时刻）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RxGapStats {
+    /// 到达间隔 p50 的保守上界（毫秒；见 [ArrivalGapSnapshot]）。
+    pub arrival_gap_p50_ms: u64,
+    /// 到达间隔 p95 的保守上界（毫秒）。
+    pub arrival_gap_p95_ms: u64,
+    /// 到达间隔 p99 的保守上界（毫秒）——判定「到达空洞是否远大于环容量」用它。
+    pub arrival_gap_p99_ms: u64,
+    /// 到达间隔的精确最大值（毫秒，向上取整）。
+    pub arrival_gap_max_ms: u64,
+    /// 到达间隔样本数（0 = 还没有样本）。
+    pub arrival_gap_samples: u64,
+    /// 抖动环占用的低水位（帧）：每次 fill_block 入口取 `written_upto - read_frame` 的最小值。
+    ///
+    /// 0 = 某次取块时环是空的；初值 = 环容量（还没有任何采样，不是「一直满」）。
+    pub ring_low_water_frames: u64,
+    /// 星星期数：一次星期 = 环空（`written_upto == read_frame`）→ 下一个包被接受。
+    pub starvation_windows: u64,
+    /// 单次星期最长时长（毫秒）。
+    pub starvation_max_ms: u64,
+    /// 累计星期时长（毫秒）。
+    pub starvation_total_ms: u64,
+    /// 最近一次（已结束的）星期时长（毫秒）。
+    pub starvation_last_ms: u64,
+    /// 最近一次星期的起点（Unix 毫秒墙钟；0 = 探针/诊断关闭时没取时钟，未知）。
+    pub gap_last_started_unix_ms: u64,
+    /// 最近一次星期收尾突发里的包数（空洞结束后连续到达的包数，1 ms 窗口）。
+    pub packets_after_gap: u32,
+    /// 观测到的最大收尾突发包数。
+    pub packets_after_gap_max: u32,
+    /// 星期打开期间（含收尾突发）被判 late 的包数：一次空洞造成的连锁规模。
+    pub late_drops_in_gap: u64,
+    /// 每次 fill_block 让读游标前进的最大帧数（ASRC = `input_frames_next()`，原路径 = 块长）。
+    pub read_advance_max_frames: u64,
+    /// 最近一次读游标前进的帧数。
+    pub read_advance_last_frames: u64,
+    /// 稳态（非重锚稳定窗内）观测到的最大序号后退深度（包数）= 真链路后退口径。
+    pub reorder_depth_max_steady_pkts: u64,
+    /// 重锚稳定窗（[REANCHOR_SETTLE_NS]）内观测到的最大序号后退深度（包数）。
+    pub reorder_depth_max_after_reanchor_pkts: u64,
+    /// 最近一次重锚把媒体时间轴挪动的帧数（绝对值；换流式重锚为 0）。
+    pub reanchor_shift_last_frames: u64,
+    /// 观测到的最大重锚位移（帧）。与 `reorder_depth_max_ms` 对照即可判定后者是不是伪影。
+    pub reanchor_shift_max_frames: u64,
+}
+
 /// host 侧 ASRC 运行状态（构造期固定配置，运行期只更新内部状态）。
 #[derive(Debug)]
 struct AsrcState {
@@ -1128,6 +1294,121 @@ struct AsrcState {
     target_fill_frames: usize,
 }
 
+/// 星期（一次空洞 = 环空 → 下一个包到达）的累计观测（T341）。
+///
+/// 为什么要单独记账而不只靠事件环：事件环只有 32 条出口（且被每秒一条的 asrc_state 占掉），
+/// 现场一次空洞会连带 underrun/block_stall/late_drop 若干条，几秒就把历史冲掉；这里是
+/// **累计计数器**，不会因为事件环覆盖而丢失。所有字段都是纯数字，RT 侧只做加法。
+#[derive(Clone, Copy, Debug, Default)]
+struct StarvationTracker {
+    /// 环空观测次数（= 星期数）。
+    windows: u64,
+    /// 当前是否有未结束的星期。
+    open: bool,
+    /// 当前星期打开的单调时刻（ns）。
+    open_ns: u64,
+    /// 当前星期打开时的墙钟毫秒（0 = 探针/诊断关闭时没取时钟，未知）。
+    open_unix_ms: u64,
+    /// 累计 / 最大 / 最近一次星期时长（ns）。
+    total_ns: u64,
+    max_ns: u64,
+    last_ns: u64,
+    /// 最近一次星期的起点墙钟毫秒（0 = 未知）。
+    last_started_unix_ms: u64,
+    /// 收尾突发记账：是否在记 / 已记包数 / 上一包到达时刻。
+    burst_active: bool,
+    burst_packets: u32,
+    burst_last_ns: u64,
+    /// 上一次收尾突发的包数 / 观测到的最大突发包数。
+    last_burst_packets: u32,
+    burst_max_packets: u32,
+    /// 星期打开期间（含收尾突发）被判 late 的包数。
+    late_in_gap: u64,
+}
+
+impl StarvationTracker {
+    const fn new() -> Self {
+        Self {
+            windows: 0,
+            open: false,
+            open_ns: 0,
+            open_unix_ms: 0,
+            total_ns: 0,
+            max_ns: 0,
+            last_ns: 0,
+            last_started_unix_ms: 0,
+            burst_active: false,
+            burst_packets: 0,
+            burst_last_ns: 0,
+            last_burst_packets: 0,
+            burst_max_packets: 0,
+            late_in_gap: 0,
+        }
+    }
+
+    /// 环空：打开一个（已在计时就不重复开）。
+    fn open_at(&mut self, now_ns: u64, open_unix_ms: u64) {
+        self.finish_burst();
+        if self.open {
+            return;
+        }
+        self.open = true;
+        self.open_ns = now_ns;
+        self.open_unix_ms = open_unix_ms;
+        self.windows = self.windows.saturating_add(1);
+    }
+
+    /// 空洞收尾：第一个被接受的包到达。开始记收尾突发的第 1 个包。
+    fn close_at(&mut self, now_ns: u64) {
+        if !self.open {
+            return;
+        }
+        let elapsed = now_ns.saturating_sub(self.open_ns);
+        self.open = false;
+        self.last_ns = elapsed;
+        self.last_started_unix_ms = self.open_unix_ms;
+        self.total_ns = self.total_ns.saturating_add(elapsed);
+        if elapsed > self.max_ns {
+            self.max_ns = elapsed;
+        }
+        self.burst_active = true;
+        self.burst_packets = 1;
+        self.burst_last_ns = now_ns;
+    }
+
+    /// 收尾突发里的后续包：与上一包间隔 <= [GAP_BURST_NS] 才算同一批。
+    fn note_burst_packet(&mut self, now_ns: u64) {
+        if !self.burst_active {
+            return;
+        }
+        if now_ns.saturating_sub(self.burst_last_ns) <= GAP_BURST_NS {
+            self.burst_packets = self.burst_packets.saturating_add(1);
+            self.burst_last_ns = now_ns;
+        } else {
+            self.finish_burst();
+        }
+    }
+
+    /// 结束当前收尾突发并更新最大值。
+    fn finish_burst(&mut self) {
+        if !self.burst_active {
+            return;
+        }
+        self.burst_active = false;
+        self.last_burst_packets = self.burst_packets;
+        if self.burst_packets > self.burst_max_packets {
+            self.burst_max_packets = self.burst_packets;
+        }
+        self.burst_packets = 0;
+    }
+
+    /// 星期内/收尾突发内被判 late 的包数（一次空洞造成的连锁规模）。
+    fn note_late(&mut self) {
+        if self.open || self.burst_active {
+            self.late_in_gap = self.late_in_gap.saturating_add(1);
+        }
+    }
+}
 /// AES67 定长块输入：RTP/L24 → 抖动环 → 按声道映射输出帧交错 f32 块。
 ///
 /// 构造期一次性分配全部缓冲；运行期（[feed_packet](Self::feed_packet) /
@@ -1201,6 +1482,23 @@ pub struct Aes67Input {
     input_probe: bool,
     /// 探针开启时的“连续无数据块数”（只用于 `BlockStall` 事件；关闭时不更新）。
     probe_stall_blocks: u32,
+    /// 到达间隔直方图（RT 只写原子；时间线重建时清空）。
+    arrival_gaps: ArrivalGapHistogram,
+    /// 星期（环空 → 下一个包被接受）的累计观测与收尾突发记账。
+    starvation: StarvationTracker,
+    /// 抖动环占用低水位（帧）：每次 fill_block 入口取 min（初值 = 环容量）。
+    ring_low_water_frames: u64,
+    /// 最近一次 fill 让读游标前进的帧数 / 观测到的最大值。
+    read_advance_last_frames: u64,
+    read_advance_max_frames: u64,
+    /// 最近一次时间线重建的单调时刻（ns；0 = 还没有重建过）。
+    last_restart_ns: u64,
+    /// 稳态 / 重锚稳定窗内的最大序号后退深度（包数）。
+    reorder_depth_steady_pkts: u64,
+    reorder_depth_after_reanchor_pkts: u64,
+    /// 最近/最大重锚位移（帧，绝对值）。
+    reanchor_shift_last_frames: u64,
+    reanchor_shift_max_frames: u64,
     /// 测试用：下一次 fill_block 强制 ASRC 失败（验证自动 bypass 路径）。
     #[cfg(test)]
     asrc_fail_next: bool,
@@ -1275,25 +1573,17 @@ impl Aes67Input {
         let samples = vec![0.0f32; capacity * channels];
         let valid = vec![0u64; capacity / 64];
         // 自适应控制器在 `config` 被移进结构体之前构造好（否则借用已移走的值）。
-        let adaptive_ctl = if config.adaptive {
-            let block = config.block_frames as u64;
-            let ring = capacity as u64;
-            // 上限同时受环容量与「留 4 块余量」约束；下限就是一块。
-            let max_frames = ring.saturating_sub(4 * block).min(ring * 3 / 4).max(block);
-            AdaptiveLatency::enabled(
-                ControllerConfig {
-                    enabled: true,
-                    startup_ns: 3_000_000_000,
-                    min_frames: block,
-                    max_frames,
-                    deadband_frames: block,
-                    calm_windows: 8,
-                    cooldown_ns: 1_000_000_000,
-                },
-                config.jitter_target_frames as u64,
-            )
-        } else {
-            AdaptiveLatency::disabled()
+        //
+        // T340：驻留/300 s 下调/缺口一次到位/floor 记忆的判据全在
+        // `crate::input_latency`（写范围是 host；aoip crate 的控制器不再参与生产环）。
+        let adaptive_config = config
+            .adaptive
+            .then(|| AdaptiveConfig::for_ring(config.block_frames as u64, capacity as u64));
+        let adaptive_ctl = match adaptive_config {
+            Some(adaptive_config) => {
+                AdaptiveLatency::enabled(adaptive_config, config.jitter_target_frames as u64)
+            }
+            None => AdaptiveLatency::disabled(),
         };
         // 快照单元在配置被移进结构体之前构造：状态出口（rt-host）拿到的 mode/target 初值
         // 就与 stats() 完全一致。
@@ -1305,6 +1595,8 @@ impl Aes67Input {
             adaptive_status.starting,
             probe,
         ));
+        // 生效上限（fixed 模式 0 = 无控制器）：状态出口要能解释「为什么停在 512 而不是 1536」。
+        snapshot.set_max_frames(adaptive_config.map_or(0, |config| config.max_frames));
         Ok(Self {
             config,
             capacity,
@@ -1339,6 +1631,16 @@ impl Aes67Input {
                 .unwrap_or(false),
             input_probe: probe,
             probe_stall_blocks: 0,
+            arrival_gaps: ArrivalGapHistogram::new(),
+            starvation: StarvationTracker::new(),
+            ring_low_water_frames: capacity as u64,
+            read_advance_last_frames: 0,
+            read_advance_max_frames: 0,
+            last_restart_ns: 0,
+            reorder_depth_steady_pkts: 0,
+            reorder_depth_after_reanchor_pkts: 0,
+            reanchor_shift_last_frames: 0,
+            reanchor_shift_max_frames: 0,
             #[cfg(test)]
             asrc_fail_next: false,
         })
@@ -1451,24 +1753,30 @@ impl Aes67Input {
         }
         // 走 take_probe_window 以继承「跨重启窗口作废」的保护。
         let window = self.take_probe_window();
-        let before = self.adaptive.target_frames().unwrap_or(0);
+        // 累计最大迟到（自上次时间线重建；时间线重建会 clear_probe）：抬升用它兜住
+        // "单轮询窗口里只出现一瞬"的迟到尖峰。
+        let cumulative_peak_ns = self.snapshot.probe_peak_ns();
         match self
             .adaptive
-            .poll_limited(window, now_ns, block_frames, block_ns)
+            .poll(window, cumulative_peak_ns, now_ns, block_frames, block_ns)
         {
             Some(decision) => {
                 self.set_target_fill_frames(decision.target_frames as usize);
                 self.snapshot.record_adjustment(AdjustmentRecord {
-                    before_frames: before,
+                    before_frames: decision.before_frames,
                     after_frames: decision.target_frames,
                     reason: decision.reason,
+                    cause: decision.cause,
+                    deficit_frames: decision.deficit_frames,
+                    floor_frames: decision.floor_frames,
                     at_ns: decision.at_ns,
                 });
                 self.publish_adaptive_state();
                 true
             }
             None => {
-                // 预热结束但目标没变时控制器也会切到 Steady：状态出口必须如实反映。
+                // 预热结束/被拒绝的下调/被上限截住也要发布：状态出口必须如实反映
+                // target/floor/last_decision，而不是只发布"目标变过"的那一拍。
                 self.publish_adaptive_state();
                 false
             }
@@ -1477,12 +1785,10 @@ impl Aes67Input {
 
     /// 把控制器的当前目标/预热状态发布到快照单元（fixed 模式下恒为构造期值）。
     fn publish_adaptive_state(&self) {
-        let target = self
+        let status = self
             .adaptive
-            .target_frames()
-            .unwrap_or(self.config.jitter_target_frames as u64);
-        self.snapshot
-            .publish_target(target, self.adaptive.is_starting());
+            .status(self.config.jitter_target_frames as u64);
+        self.snapshot.publish_status(&status);
     }
 
     /// 取走本窗口的到达偏差统计（**非 RT 线程**调用；热路径只写）。
@@ -1544,6 +1850,36 @@ impl Aes67Input {
             adjustments: self.snapshot.adjustments(),
         };
         stats
+    }
+
+    /// 到达形态 / 环低水位 / 星期的累计快照（T341；`&self`，不分配、不加锁）。
+    ///
+    /// 与 [Self::stats] 分开的原因见 [RxGapStats]：这套指标只在给了到达时刻的路径上有值，
+    /// 不能混进「带/不带到达时刻逐位一致」的那组统计里。
+    pub fn rx_gap_stats(&self) -> RxGapStats {
+        let gaps = self.arrival_gaps.snapshot();
+        RxGapStats {
+            arrival_gap_p50_ms: ArrivalGapSnapshot::us_to_ms_ceil(gaps.p50_us),
+            arrival_gap_p95_ms: ArrivalGapSnapshot::us_to_ms_ceil(gaps.p95_us),
+            arrival_gap_p99_ms: ArrivalGapSnapshot::us_to_ms_ceil(gaps.p99_us),
+            arrival_gap_max_ms: ArrivalGapSnapshot::us_to_ms_ceil(gaps.max_us),
+            arrival_gap_samples: gaps.samples,
+            ring_low_water_frames: self.ring_low_water_frames.min(self.capacity as u64),
+            starvation_windows: self.starvation.windows,
+            starvation_max_ms: ns_to_ms_ceil(self.starvation.max_ns),
+            starvation_total_ms: ns_to_ms_ceil(self.starvation.total_ns),
+            starvation_last_ms: ns_to_ms_ceil(self.starvation.last_ns),
+            gap_last_started_unix_ms: self.starvation.last_started_unix_ms,
+            packets_after_gap: self.starvation.last_burst_packets,
+            packets_after_gap_max: self.starvation.burst_max_packets,
+            late_drops_in_gap: self.starvation.late_in_gap,
+            read_advance_max_frames: self.read_advance_max_frames,
+            read_advance_last_frames: self.read_advance_last_frames,
+            reorder_depth_max_steady_pkts: self.reorder_depth_steady_pkts,
+            reorder_depth_max_after_reanchor_pkts: self.reorder_depth_after_reanchor_pkts,
+            reanchor_shift_last_frames: self.reanchor_shift_last_frames,
+            reanchor_shift_max_frames: self.reanchor_shift_max_frames,
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1643,6 +1979,9 @@ impl Aes67Input {
                 let deviation = arrival_ns - ideal_ns;
                 let deviation = deviation.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
                 self.probe.record(deviation);
+                // T341：同一份到达时刻再落一次到达间隔直方图（每包一次原子自增）。
+                self.arrival_gaps
+                    .record_gap_ns(now_ns.saturating_sub(last_now));
                 // 同一份样本再镜像到无锁快照单元：状态出口（rt-host）只能读它，
                 // 读它不会消费控制器的窗口。
                 self.snapshot.record_arrival(deviation);
@@ -1661,7 +2000,7 @@ impl Aes67Input {
             if current_ssrc != header.ssrc {
                 self.stats.ssrc_changes = self.stats.ssrc_changes.saturating_add(1);
                 self.trace_reanchor("ssrc_change", &header, None, prev_seq, prev_ts);
-                self.restart_stream(header.ssrc, header.timestamp);
+                self.restart_stream(header.ssrc, header.timestamp, now_ns);
                 restart = Some(RestartKind::Ssrc);
             } else if let Some(last_ts) = self.last_ts {
                 let step = Self::timestamp_step(last_ts, header.timestamp);
@@ -1669,12 +2008,12 @@ impl Aes67Input {
                 if step.abs() > threshold {
                     self.stats.timestamp_jumps = self.stats.timestamp_jumps.saturating_add(1);
                     self.trace_reanchor("timestamp_jump", &header, None, prev_seq, prev_ts);
-                    self.restart_stream(header.ssrc, header.timestamp);
+                    self.restart_stream(header.ssrc, header.timestamp, now_ns);
                     restart = Some(RestartKind::Timestamp);
                 }
             }
         } else {
-            self.restart_stream(header.ssrc, header.timestamp);
+            self.restart_stream(header.ssrc, header.timestamp, now_ns);
         }
 
         // 重复序号先于连续 late 判定处理：重复旧包不能触发时间线重锚。
@@ -1699,6 +2038,10 @@ impl Aes67Input {
             self.late_streak = self.late_streak.saturating_add(1);
             if self.late_streak >= LATE_REANCHOR_STREAK {
                 self.trace_reanchor("late", &header, Some(offset_before), prev_seq, prev_ts);
+                // 位移 = 播放游标跑在包前面多远（正 = 游标领先媒体时间轴）。
+                self.note_reanchor_shift(
+                    i64::try_from(self.read_frame).unwrap_or(i64::MAX) - offset_before,
+                );
                 if self.input_probe {
                     // 记录“为什么重锚”：游标超出了这个包多远、当时环里还有多少数据。
                     self.probe_event(ProbeEvent::Reanchor {
@@ -1714,7 +2057,7 @@ impl Aes67Input {
                     });
                 }
                 self.stats.reanchors = self.stats.reanchors.saturating_add(1);
-                self.restart_stream(header.ssrc, header.timestamp);
+                self.restart_stream(header.ssrc, header.timestamp, now_ns);
                 restart = Some(RestartKind::Late);
             }
         }
@@ -1744,6 +2087,15 @@ impl Aes67Input {
                     self.reorder_depth_max_frames = self
                         .reorder_depth_max_frames
                         .max(depth.saturating_mul(frames_u64));
+                    // T341：把「链路真实后退」与「重锚把 last_seq 重新锚定后被放大的后退」分开。
+                    // 重锚后的跟随旧包，深度可以等于重锚位移（42-44 ms 的伪影来源）；
+                    // 稳态深度才是抗乱序能力的口径。
+                    if self.inside_reanchor_settle(now_ns) {
+                        self.reorder_depth_after_reanchor_pkts =
+                            self.reorder_depth_after_reanchor_pkts.max(depth);
+                    } else {
+                        self.reorder_depth_steady_pkts = self.reorder_depth_steady_pkts.max(depth);
+                    }
                     let found = self.missing[..self.missing_len]
                         .iter()
                         .position(|&sequence| sequence == header.sequence);
@@ -1760,6 +2112,7 @@ impl Aes67Input {
         let offset = i64::from(header.timestamp.wrapping_sub(self.ts0) as i32);
         if offset < 0 {
             self.stats.late = self.stats.late.saturating_add(1);
+            self.note_late_drop();
             if self.input_probe {
                 self.probe_event(ProbeEvent::LateDrop {
                     at_ns: now_ns,
@@ -1780,6 +2133,7 @@ impl Aes67Input {
             // 但要把滑环/窗口判定改成按尾巴计算，风险大于收益（1 包 = 48 帧 ≈ 1 ms）。
             // 本任务接受的写回只有一种：整包都落在 [read_frame, read_frame+capacity)。
             self.stats.late = self.stats.late.saturating_add(1);
+            self.note_late_drop();
             if self.input_probe {
                 self.probe_event(ProbeEvent::LateDrop {
                     at_ns: now_ns,
@@ -1877,6 +2231,11 @@ impl Aes67Input {
                     prev_seq,
                     prev_ts,
                 );
+                // 位移 = 生产者时间轴跑到连续写游标前面多远。
+                self.note_reanchor_shift(
+                    i64::try_from(frame_start).unwrap_or(i64::MAX)
+                        - i64::try_from(self.written_upto).unwrap_or(i64::MAX),
+                );
                 if self.input_probe {
                     self.probe_event(ProbeEvent::Reanchor {
                         at_ns: now_ns,
@@ -1892,7 +2251,7 @@ impl Aes67Input {
                 }
                 self.stats.future_reanchors = self.stats.future_reanchors.saturating_add(1);
                 self.stats.reanchors = self.stats.reanchors.saturating_add(1);
-                self.restart_stream(header.ssrc, header.timestamp);
+                self.restart_stream(header.ssrc, header.timestamp, now_ns);
                 restart = Some(RestartKind::Future);
                 frame_start = 0;
             } else {
@@ -1940,6 +2299,9 @@ impl Aes67Input {
         self.late_streak = 0;
         self.future_streak = 0;
         self.advance_watermark();
+
+        // T341：包真的进了环（写样本 + 推水位之后）——结束星期 / 推进收尾突发。
+        self.note_packet_accepted(now_ns);
 
         Ok(match restart {
             Some(RestartKind::Ssrc) => FeedOutcome::Restarted { frames },
@@ -1996,6 +2358,8 @@ impl Aes67Input {
         }
         let block = self.config.block_frames as u64;
         let available = self.written_upto.saturating_sub(self.read_frame);
+        // T341：环占用低水位 + 环空判据（与现场 underrun read==written 同口径）。
+        self.note_ring_occupancy(available, now_ns);
         // ASRC 启用时预填到它自己的目标水位（控制器目标），否则沿用原 jitter_target 语义。
         let gate = match &self.asrc {
             Some(state) => state.target_fill_frames as u64,
@@ -2060,7 +2424,7 @@ impl Aes67Input {
             }
             self.asrc = Some(state);
         }
-        let outcome = self.fill_block_legacy(out);
+        let outcome = self.fill_block_legacy(out, now_ns);
         if self.input_probe {
             self.probe_fill_outcome(now_ns, stream, outcome.status);
         }
@@ -2126,6 +2490,8 @@ impl Aes67Input {
             // 欠载：out 已预先清零，整块静音（不输出半块）。
             self.stats.underruns = self.stats.underruns.saturating_add(1);
             self.snapshot.note_underrun();
+            // 自适应控制器的失败记忆/欠载抬升证据（关闭时零成本）。
+            self.adaptive.note_underrun(now_ns);
             return Ok(BlockOutcome {
                 status: BlockStatus::Underrun,
                 frames: 0,
@@ -2152,13 +2518,15 @@ impl Aes67Input {
     }
 
     /// 原路径（无 ASRC / ASRC 失败回退）：每块硬消费 block_frames 帧。
-    fn fill_block_legacy(&mut self, out: &mut [f32]) -> BlockOutcome {
+    fn fill_block_legacy(&mut self, out: &mut [f32], now_ns: u64) -> BlockOutcome {
         let block = self.config.block_frames as u64;
         let available = self.written_upto.saturating_sub(self.read_frame);
         if available < block {
             // 欠载：整块静音 + 播放游标前进；缺口内的已到帧丢弃（与 aoip 语义一致）。
             self.stats.underruns = self.stats.underruns.saturating_add(1);
             self.snapshot.note_underrun();
+            // 自适应控制器的失败记忆/欠载抬升证据（关闭时零成本）。
+            self.adaptive.note_underrun(now_ns);
             self.advance_read(block);
             return BlockOutcome {
                 status: BlockStatus::Underrun,
@@ -2246,12 +2614,74 @@ impl Aes67Input {
     fn asrc_injected_failure(&mut self) -> bool {
         false
     }
+    // -----------------------------------------------------------------------
+    // T341：到达间隔 / 环低水位 / 星期 的 RT 记账（全部纯数字，不分配、不锁、不打日志）
+    // -----------------------------------------------------------------------
+
+    /// 每次 fill_block 入口：记环占用低水位；环空且已过预填就打开一个星期。
+    ///
+    /// 判据用 `written_upto == read_frame`（环里一帧可播放的都没有），与现场探针里
+    /// `underrun read==written` 同一口径；预填阶段环本来就是空的，不算星期。
+    #[inline]
+    fn note_ring_occupancy(&mut self, available: u64, now_ns: u64) {
+        let frames = available.min(self.capacity as u64);
+        if frames < self.ring_low_water_frames {
+            self.ring_low_water_frames = frames;
+        }
+        if frames == 0 && self.prefill_done {
+            // 墙钟只在诊断路径上取一次（探针/feed trace 开启时）：RT 每块一次 clock_gettime
+            // 也不做，0 = 未知比编造好。
+            let wall_ms = if self.input_probe || self.trace {
+                crate::input_probe::unix_ms_now()
+            } else {
+                0
+            };
+            self.starvation.open_at(now_ns, wall_ms);
+        }
+    }
+
+    /// 一个包被接受进环：结束当前星期（若有），否则推进收尾突发计数。
+    #[inline]
+    fn note_packet_accepted(&mut self, now_ns: u64) {
+        if self.starvation.open {
+            self.starvation.close_at(now_ns);
+        } else {
+            self.starvation.note_burst_packet(now_ns);
+        }
+    }
+
+    /// 一个包被判 late：星期内/收尾突发内才计进连锁规模（稳态 late 不算）。
+    #[inline]
+    fn note_late_drop(&mut self) {
+        self.starvation.note_late();
+    }
+
+    /// 记一次重锚把时间轴挪动的帧数（绝对值）。
+    ///
+    /// 与 `reorder_depth_max_frames` 对照：若后者约等于这个数，那 42-44 ms 的深度是**重锚
+    /// 位移**而不是链路后退（重锚把 `last_seq` 重新锚到触发包，紧随的旧包深度 = 位移）。
+    fn note_reanchor_shift(&mut self, shift_frames: i64) {
+        let magnitude = shift_frames.unsigned_abs();
+        self.reanchor_shift_last_frames = magnitude;
+        if magnitude > self.reanchor_shift_max_frames {
+            self.reanchor_shift_max_frames = magnitude;
+        }
+    }
+
+    /// 本包是否落在重锚后的稳定窗内（窗内的序号后退归因于重锚重新锚定）。
+    fn inside_reanchor_settle(&self, now_ns: u64) -> bool {
+        self.last_restart_ns != 0
+            && now_ns.saturating_sub(self.last_restart_ns) <= REANCHOR_SETTLE_NS
+    }
     /// 重置为新流：清空抖动环与锚点，统计计数保持累计（调用方自行计 ssrc_changes）。
     ///
     /// **会话边界**：首包锚定算会话 0，之后每次重建（换 SSRC / 时间戳跳变 / 重锚）都是新会话
     /// （session_index +1、session_started_unix_ms 刷新）。累计计数不在这里归零——归零会毁掉
     /// reanchor/收敛的历史归因（现场证据与既有测试都依赖累计值）；消费方按会话号切分。
-    fn restart_stream(&mut self, ssrc: u32, timestamp: u32) {
+    fn restart_stream(&mut self, ssrc: u32, timestamp: u32, now_ns: u64) {
+        // 时间线重建：到达间隔跨重建不可比（从此重新计），重锚后稳定窗从现在开始。
+        self.arrival_gaps.clear();
+        self.last_restart_ns = now_ns.max(1);
         if self.session_anchored {
             self.stats.session_index = self.stats.session_index.saturating_add(1);
         }
@@ -2333,6 +2763,12 @@ impl Aes67Input {
         self.read_frame = end;
         if self.written_upto < end {
             self.written_upto = end;
+        }
+        // T341：一次 fill 让读游标前进多少帧 = 欠载时永久烧掉多少媒体（ASRC 的 need 尖峰
+        // 会把环一次抽干，单看 underruns 看不出来）。
+        self.read_advance_last_frames = frames;
+        if frames > self.read_advance_max_frames {
+            self.read_advance_max_frames = frames;
         }
     }
 
@@ -2538,6 +2974,11 @@ fn decode_l24_sample(payload: &[u8], offset: usize) -> f32 {
 /// 解析 `KHAEN_ASRC` 取值（`off`|`poly`|`sinc`，大小写不敏感/允许首尾空白）。
 ///
 /// None（未设置）与 off 都返回 None；其它值返回 BadConfig（不静默回退）。
+/// 纳秒 → 毫秒（向上取整：0.3 ms 不能被报成 0 ms）。
+fn ns_to_ms_ceil(ns: u64) -> u64 {
+    ns.saturating_add(999_999) / 1_000_000
+}
+
 fn parse_asrc_interp(value: Option<&str>) -> Result<Option<Interpolation>, InputError> {
     match value {
         None => Ok(None),

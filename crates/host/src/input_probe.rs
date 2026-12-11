@@ -100,6 +100,148 @@ impl LatencyProbe {
 // T319：输入事件探针（启动期开关；关闭时零分配、零原子、零格式化）
 // ==============================================================================================================
 
+// ---------------------------------------------------------------------------
+// 到达间隔直方图（T341）：每包一次 relaxed 自增，非 RT 线程读快照
+// ---------------------------------------------------------------------------
+
+/// 到达间隔直方图的分桶上界（微秒；严格递增）。
+///
+/// 为什么用桶：p50/p95/p99 要回答的是「到达空洞是不是远大于缓冲容量」，微秒级误差在
+/// 2 ms ptime 上没有意义；固定桶表 = 零分配、无锁、每包只多一次原子自增（与既有
+/// [LatencyProbe] 的 3 次原子操作同量级）。读侧给的百分位是**保守上界**：
+/// 「至少 p% 的间隔不超过该值」，不会小于真实值。
+const ARRIVAL_GAP_EDGES_US: [u64; 27] = [
+    250, 500, 750, 1_000, 1_500, 2_000, 2_500, 3_000, 3_500, 4_000, 4_500, 5_000, 6_000, 7_000,
+    8_000, 10_000, 12_500, 15_000, 20_000, 30_000, 50_000, 75_000, 100_000, 250_000, 500_000,
+    1_000_000, 2_000_000,
+];
+
+/// 桶数 = 上界个数 + 1（最后一桶 = 超过最大上界；真实值仍由精确 max 给出）。
+const ARRIVAL_GAP_BUCKETS: usize = ARRIVAL_GAP_EDGES_US.len() + 1;
+
+/// 到达间隔累计快照（Copy；不分配）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArrivalGapSnapshot {
+    /// 样本数（相邻两包到达时刻之差的个数）。
+    pub samples: u64,
+    /// p50 的保守上界（微秒）：至少 50% 的间隔不超过它。
+    pub p50_us: u64,
+    /// p95 的保守上界（微秒）。
+    pub p95_us: u64,
+    /// p99 的保守上界（微秒）。
+    pub p99_us: u64,
+    /// 精确最大间隔（微秒；0 = 还没有样本）。
+    pub max_us: u64,
+}
+
+impl ArrivalGapSnapshot {
+    /// 微秒换算成毫秒（向上取整：0.3 ms 不能被报成 0 ms）。
+    pub const fn us_to_ms_ceil(us: u64) -> u64 {
+        us.div_ceil(1_000)
+    }
+}
+
+/// 到达间隔直方图（RT 侧只写原子；任意线程读快照）。
+///
+/// 写法：桶 fetch_add + 精确最大值 fetch_max + 样本数 fetch_add，全 relaxed、无 CAS、
+/// 无分配。时间线重建时由 [ArrivalGapHistogram::clear] 清零（跨重建的间隔不可比）。
+#[derive(Debug)]
+pub struct ArrivalGapHistogram {
+    buckets: [AtomicU64; ARRIVAL_GAP_BUCKETS],
+    max_us: AtomicU64,
+    samples: AtomicU64,
+}
+
+impl Default for ArrivalGapHistogram {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ArrivalGapHistogram {
+    /// 构造空直方图（构造期一次；热路径不调用）。
+    pub fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            max_us: AtomicU64::new(0),
+            samples: AtomicU64::new(0),
+        }
+    }
+
+    /// RT 热路径：记一个到达间隔（ns）。
+    ///
+    /// 间隔向上取整到微秒再落桶：宁可把 2.9996 ms 记成 3 ms，也不把它记到 3 ms 以下
+    /// （偏小会低估空洞）；最大值单独存精确值。
+    #[inline]
+    pub fn record_gap_ns(&self, gap_ns: u64) {
+        use Ordering::Relaxed;
+        let us = gap_ns.div_ceil(1_000);
+        self.buckets[Self::bucket_for(us)].fetch_add(1, Relaxed);
+        self.max_us.fetch_max(us, Relaxed);
+        self.samples.fetch_add(1, Relaxed);
+    }
+
+    /// 间隔（微秒）到桶下标：第一个满足 us <= 上界 的桶；超过全部上界落最后一桶。
+    fn bucket_for(us: u64) -> usize {
+        for (index, &edge) in ARRIVAL_GAP_EDGES_US.iter().enumerate() {
+            if us <= edge {
+                return index;
+            }
+        }
+        ARRIVAL_GAP_BUCKETS - 1
+    }
+
+    /// 任意线程：读累计快照（不清零）。
+    ///
+    /// 百分位口径 = 保守上界：返回最小的上界 E，使累计样本数 >= 向上取整(p% * 样本数)；
+    /// 因此 p99_us 只会 >= 真实 p99，不会小于它。
+    pub fn snapshot(&self) -> ArrivalGapSnapshot {
+        use Ordering::Relaxed;
+        let samples = self.samples.load(Relaxed);
+        let thresholds = [
+            quantile_samples(samples, 50),
+            quantile_samples(samples, 95),
+            quantile_samples(samples, 99),
+        ];
+        let mut marks = [0u64; 3];
+        let mut cumulative = 0u64;
+        for (index, bucket) in self.buckets.iter().enumerate() {
+            cumulative = cumulative.saturating_add(bucket.load(Relaxed));
+            let edge = ARRIVAL_GAP_EDGES_US.get(index).copied().unwrap_or(u64::MAX);
+            for (slot, &threshold) in thresholds.iter().enumerate() {
+                if marks[slot] == 0 && cumulative >= threshold {
+                    marks[slot] = edge;
+                }
+            }
+        }
+        ArrivalGapSnapshot {
+            samples,
+            p50_us: marks[0],
+            p95_us: marks[1],
+            p99_us: marks[2],
+            max_us: self.max_us.load(Relaxed),
+        }
+    }
+
+    /// 任意线程：清空（时间线重建后调用：跨重建的到达间隔没有可比性）。
+    pub fn clear(&self) {
+        use Ordering::Relaxed;
+        for bucket in &self.buckets {
+            bucket.store(0, Relaxed);
+        }
+        self.max_us.store(0, Relaxed);
+        self.samples.store(0, Relaxed);
+    }
+}
+
+/// 百分位对应的累计样本数阈值（向上取整；样本数 0 时返回 0）。
+const fn quantile_samples(samples: u64, percent: u64) -> u64 {
+    if samples == 0 {
+        return 0;
+    }
+    samples.saturating_mul(percent).saturating_add(99) / 100
+}
+
 /// 输入事件探针开关环境变量：1/true/on/yes 打开；未设置/0/false/off/no 关闭。
 ///
 /// **构造期读一次**存 bool：热路径不查 env（std::env::var 会分配 String）。

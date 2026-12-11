@@ -2578,6 +2578,20 @@ impl<P: PcmOutput> Runtime<P> {
         self.input.stats()
     }
 
+    /// 每路输入的到达形态 / 环低水位 / 星期快照（T341；控制面用，会分配一个 Vec）。
+    ///
+    /// 顺序与 [Self::input_bus_stats] 的 `streams` 一致（0 = 主流）；没开到达时刻的路全 0。
+    pub fn rx_gap_stats(&self) -> Vec<crate::aes67_input::RxGapStats> {
+        (0..self.input.stream_count())
+            .map(|index| {
+                self.input
+                    .stream_input(index)
+                    .map(Aes67Input::rx_gap_stats)
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
     /// 输入路（0 = 主流，1.. = additional_inputs）的自适应非 RT 快照。
     ///
     /// **不分配、不加锁、不阻塞块线程**；越界返回 `None`。状态出口/rt-host 用这个
