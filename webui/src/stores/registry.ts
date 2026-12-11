@@ -34,3 +34,22 @@ export const useSessionStore = defineStore('session', () => ({ ...session }))
 export const useStatusStore = defineStore('status', () => ({ ...status }))
 export const useSystemStore = defineStore('system', () => ({ ...system }))
 export const useVersionStore = defineStore('version', () => ({ ...version }))
+
+/** 启动时实例化全部 store（devtools 里能直接看到 15 个容器；不改变任何模块行为）。 */
+export function installStoreRegistry(): void {
+  useAudioProfileStore()
+  useCalibrationStore()
+  useChannelsStore()
+  useControlStore()
+  useLimitsStore()
+  useLiveStore()
+  useMetaStore()
+  useMicStore()
+  useMotuStore()
+  usePendingStore()
+  useRoutingStore()
+  useSessionStore()
+  useStatusStore()
+  useSystemStore()
+  useVersionStore()
+}
