@@ -18,6 +18,7 @@
 | 一页纸（2026-12-05） | `modal/SUMMARY-2026-12-05.md` | 已定稿（含三条关键方法与次声注意事项） |
 | 一页纸结论 | `modal/SUMMARY-2026-12-04.md` | 已定稿 |
 | 集成规格（给引擎/UI 线） | `modal/HANDOFF-INTEGRATION.md` | 已定稿 |
+| **低频支援衰减（一只发声、其余四只抵消，2026-12-11）** | `mimo/SUPPORT-DECAY-2026-12-11.md` | **真机通过（单点 / 5 只 / 4.1.2）**：EDT 0.178 → **0.020 s**、EDC50 −14.21 → **−25.07 dB**、起伏 13.86 → **1.75 dB**（前视 100 ms）；前视拐点 **40 ms**，**<20 ms 为负收益**（1 ms 时 EDV50 −7.26，比基线还差 10 dB）。**结构性发现**：逐列独立设计在五路同播时每只喇叭需 +39 dB 抬升、数字峰值需 +27 dBFS（不可实现）；已由 `crates/mimo-joint` 联合求解解决。判定实验：**EDT 只吃前视，不吃预算也不吃 tail** |
 | MIMO 低频控制（含填谷） | `modal/CUT-EQ-2026-12-04.md` §25–§27 | 单点已覆盖；逐通道 ZF 与"抵消振铃"**已证伪** |
 | **实测证据摘要 + 复核脚本** | `modal/reference/MIMO-SINGLEPOINT-2026-12-05-*.csv`、`modal/reference/verify_evidence.py` | **可复核**：14 配置重算全一致，5 项断言 PASS（改善 8.16 dB） |
 | **衰减专项（2026-12-06）** | `modal/MIMO-SINGLEPOINT-2026-12-05.md` §4duodecies–§4septdecies | **已收敛：不可改**。前馈（电平配对 +0.2/−0.5 dB）、Karjalainen 加窗（≈0 dB）、理论上限（+2.5 dB@200 ms）、闭环反馈仿真（实用控制器越加增益越慢，oracle 上限 1.5 dB@400 ms） |
