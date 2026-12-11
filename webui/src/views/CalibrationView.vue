@@ -9,6 +9,11 @@
  * - job kind 只有 single_point_offline / single_point_rt_host 两种，所以「复测 retest」「emperor 多阶段」禁用并写明原因；
  * - rt-host job 是**一次单点测量**，没有「逐点添加/重测/删除」的 API，第 4 步如实标注，不画假点位；
  * - 预计时长 daemon 不上报 → 显示「未上报」。
+ *
+ * D-05（真实测量永远起不来）：daemon 建 rt-host 测量 job 前要求**已保存** MicProfile
+ * （409 mic_profile_missing），所以第 3 步必须接 PUT /api/calibration/mic（device +
+ * orientation + 校准文件 sha256）；只有它保存成功后「开始」才放行，失败显示 daemon 原始
+ * code+message。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -41,6 +46,8 @@ import {
   type CalibrationJobSummary
 } from '@/api/calibration'
 import { statusState, refreshStatus } from '@/stores/status'
+import { loadMicProfile, loadMicStatus, micState, saveMicProfile } from '@/stores/mic'
+import { buildMicProfileUpdate, micProfileReady } from '@/components/calibration/micProfileForm'
 import { shortenId } from '@/utils/format'
 
 const { t } = useI18n({ useScope: 'global' })
@@ -69,6 +76,71 @@ const targetMode = ref<'flat' | 'tilt10'>('flat')
 const centersText = ref('63,125,250,500,1000,2000,4000,8000')
 const toleranceText = ref('3')
 const minBandsText = ref('5')
+
+/* ------------------------------------------------------- 麦克风 profile（D-05） */
+/** 麦克风 ALSA 设备：默认取 rt-host cal_status 上报的 umik.device，可手改。 */
+const micDevice = ref('')
+const micSaving = ref(false)
+/** 已保存的 MicProfile 是否满足真实测量前置。 */
+const micProfileSaved = computed(() => micProfileReady(micState.profile))
+/** rt-host 上报的 UMIK 设备（null = 未上报，不编造）。 */
+const micDeclaredDevice = computed(() => micState.status?.rt_host.device ?? null)
+/**
+ * MicProfile 用的校准文件 sha：**优先向导 config**（刚上传的校准文件就写在这里），
+ * 其次已保存 profile。反过来会让「上传了新校准文件却仍用旧 sha 保存」变成静默错误。
+ */
+const micCalSha = computed<string | null>(() => config.value?.mic_cal_sha256 ?? micState.profile?.cal_sha256 ?? null)
+
+/** daemon 原始 code（+ message）——不把失败改写成「未知错误」。 */
+function errorReason(info: { code: string; detail?: string | null } | null | undefined): string {
+  if (info === null || info === undefined) {
+    return t('calibV2.unknown')
+  }
+  const detail = info.detail ?? ''
+  return detail.length === 0 ? info.code : info.code + ' · ' + detail
+}
+
+/** 设备名预填：已保存 profile > rt-host 上报值（用户已经手填过就不覆盖）。 */
+watch(
+  [micDeclaredDevice, () => micState.profile?.device ?? null],
+  ([declared, saved]) => {
+    if (micDevice.value.trim().length > 0) return
+    const next = saved ?? declared
+    if (next !== null) micDevice.value = next
+  },
+  { immediate: true }
+)
+
+/**
+ * 保存 MicProfile —— 真实测量的硬前置。
+ * 校验（缺设备/缺校准 sha）走 micProfileForm 的纯函数；失败时把 daemon 原始 code+message 显示出来。
+ */
+async function saveMicProfileNow(): Promise<boolean> {
+  if (micSaving.value) return false
+  const plan = buildMicProfileUpdate({
+    device: micDevice.value,
+    orientation: orientation.value,
+    calSha256: micCalSha.value
+  })
+  if (!plan.ok) {
+    ElMessage.error(t(plan.reasonKey))
+    return false
+  }
+  micSaving.value = true
+  try {
+    const result = await saveMicProfile(plan.update)
+    if (!result.ok) {
+      ElMessage.error(t('calibV2.micProfileFailed', { reason: errorReason(result.error) }))
+      return false
+    }
+    micDevice.value = result.value.device
+    ElMessage.success(t('calibV2.micProfileSavedToast', { sha: result.value.cal_sha256.slice(0, 12) }))
+    await loadMicStatus()
+    return true
+  } finally {
+    micSaving.value = false
+  }
+}
 
 function syncSettingsFromDaemon(): void {
   const value = config.value
@@ -152,6 +224,13 @@ async function onMicCalFile(event: Event): Promise<void> {
     ElMessage.success(t('calibV2.micOk', { sha: result.value.sha256.slice(0, 12) }))
     await loadCalibrationWizard()
     syncSettingsFromDaemon()
+    // D-05：只把 sha 写进 wizard config 不足以起真实测量——daemon 建 job 前要求**已保存**的
+    // MicProfile（409 mic_profile_missing）。这里立刻把设备/朝向/校准 sha 提交成 MicProfile。
+    if (micDevice.value.trim().length === 0) {
+      ElMessage.warning(t('calibV2.micProfileUploadedNoSave'))
+    } else {
+      await saveMicProfileNow()
+    }
   } finally {
     micBusy.value = false
   }
@@ -196,6 +275,12 @@ async function start(): Promise<void> {
   if (starting.value) return
   if (!audible.value) {
     ElMessage.warning(t('calibV2.needAudible'))
+    return
+  }
+  // D-05：MicProfile 未保存时 daemon 必回 409 mic_profile_missing —— 先拦住并说明原因。
+  if (micState.phase === 'ready' && !micProfileSaved.value) {
+    ElMessage.error(t('calibV2.micProfileRequired'))
+    go(3)
     return
   }
   const channels = channelsText.value
@@ -346,6 +431,9 @@ onMounted(() => {
   void loadCalibrationWizardState()
   void loadCalibrationWizard()
   void refreshStatus()
+  // D-05：MicProfile 是真实测量的前置，进页面就回读（未保存时 daemon 给 reasons）。
+  void loadMicProfile()
+  void loadMicStatus()
 })
 
 watch(config, () => syncSettingsFromDaemon(), { immediate: true })
@@ -516,6 +604,43 @@ function stepNames(): readonly string[] {
         </div>
       </details>
 
+      <div class="mic-profile">
+        <div class="k-between">
+          <strong>{{ t('calibV2.micProfileTitle') }}</strong>
+          <span class="k-small k-dim">
+            {{ micProfileSaved ? t('calibV2.micProfileStateSaved') : t('calibV2.micProfileStateMissing') }}
+          </span>
+        </div>
+        <p class="k-small k-dim">{{ t('calibV2.micProfileHint') }}</p>
+        <p v-if="micState.profile" class="k-small k-mono mic-profile__saved">
+          {{ t('calibV2.micProfileSavedLine', {
+            device: micState.profile.device,
+            serial: micState.profile.serial,
+            orientation: micState.profile.orientation,
+            sha: micState.profile.cal_sha256.slice(0, 12)
+          }) }}
+        </p>
+        <p v-else-if="micState.reasons.length > 0" class="k-small warn">
+          {{ t('calibV2.micProfileReasons', { reasons: micState.reasons.join('; ') }) }}
+        </p>
+        <p v-else-if="micState.phase === 'error'" class="k-small warn">
+          {{ t('calibV2.micProfileLoadFailed', { reason: errorReason(micState.error) }) }}
+        </p>
+        <p class="k-small k-dim">
+          {{ micDeclaredDevice === null ? t('calibV2.micDeviceUndeclared') : t('calibV2.micDeviceDeclared', { device: micDeclaredDevice }) }}
+        </p>
+        <div class="k-row inputs">
+          <label class="field wide">
+            <span>{{ t('calibV2.micDevice') }}</span>
+            <input v-model="micDevice" type="text" :placeholder="micDeclaredDevice ?? 'hw:CARD=…'" />
+          </label>
+          <span class="k-spacer" />
+          <button class="k-btn ghost" type="button" :disabled="micSaving" @click="saveMicProfileNow()">
+            {{ micSaving ? t('calibV2.micSaving') : t('calibV2.micSave') }}
+          </button>
+        </div>
+      </div>
+
       <details class="settings offline">
         <summary>{{ t('calibV2.s3.offlineTitle') }}</summary>
         <p class="k-small k-dim">{{ t('calibV2.s3.offlineHint') }}</p>
@@ -552,10 +677,19 @@ function stepNames(): readonly string[] {
       <div class="k-row actions">
         <button class="k-btn ghost" type="button" @click="go(2)">{{ t('calibV2.back') }}</button>
         <span class="k-spacer" />
-        <button class="k-btn primary" type="button" :disabled="starting" @click="start">
+        <button
+          class="k-btn primary"
+          type="button"
+          :disabled="starting || (micState.phase === 'ready' && !micProfileSaved)"
+          :title="micState.phase === 'ready' && !micProfileSaved ? t('calibV2.micProfileRequired') : undefined"
+          @click="start"
+        >
           {{ starting ? t('calibV2.starting') : t('calibV2.s3.start') }}
         </button>
       </div>
+      <p v-if="micState.phase === 'ready' && !micProfileSaved" class="k-small warn mic-profile__required">
+        {{ t('calibV2.micProfileRequired') }}
+      </p>
     </section>
 
     <!-- 第 4 步 -->
@@ -628,6 +762,18 @@ function stepNames(): readonly string[] {
 </template>
 
 <style scoped>
+.mic-profile {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--khaen-border);
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mic-profile__saved { overflow-wrap: anywhere; }
+.mic-profile__required { margin-top: 6px; }
+
 .hidden-file { display: none; }
 .field.wide input { width: 460px; max-width: 100%; }
 

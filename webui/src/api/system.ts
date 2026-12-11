@@ -5,7 +5,9 @@
  * - GET  /api/system/info      版本/构建、主机、服务（active/enabled/pid）、设备、控制通道、重启能力
  * - GET  /api/system/logs      ?unit=daemon|rt-host&lines=N（N ∈ [1,500]）journalctl 最近 N 行
  * - GET  /api/system/diagnostics 合并 status+info+设备+日志摘要的 JSON 下载（响应头带文件名）
- * - POST /api/system/password  {old,new}（登录 + CSRF；成功后会话失效，前端重新登录）
+ * - POST /api/system/password  {old,new}（登录 + CSRF）→ 200 {csrf, expires_in} + 新 Set-Cookie，
+ *   并把**旧会话全部作废**：调用方必须把响应里的新 csrf 立刻写回会话 store（D-02：丢掉响应体
+ *   → 之后所有写请求带旧 csrf → 403 forbidden，而且不是 401 所以不会跳登录）。
  * - POST /api/system/restart   {target:"rt-host"}（仅当 info.restart.allowed=true 时可用；二次确认在前端）
  * - GET  /healthz              匿名健康检查；version = **release 版本**（缺失时如实回退 crate 版本）
  *
@@ -594,6 +596,72 @@ export function validatePasswordChange(
   return { ok: true }
 }
 
+
+/* ------------------------------------------------- 改密后的会话令牌（D-02） */
+
+/**
+ * POST /api/system/password 的响应体（daemon auth::session_response）：
+ * `{csrf, expires_in}` + 新的 khaen_session Set-Cookie，同时把旧会话全部作废。
+ * csrf 缺失（旧 daemon / 契约漂移）时返回 null，调用方必须退回 ensureSession({force:true})。
+ */
+export interface SystemSessionToken {
+  csrf: string | null
+  expires_in: number | null
+}
+
+/** 解析改密响应；缺失字段如实 null，不编造 token。 */
+export function parsePasswordChangeResponse(body: unknown): SystemSessionToken {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    return { csrf: null, expires_in: null }
+  }
+  const record = body as Record<string, unknown>
+  const csrf = typeof record.csrf === 'string' && record.csrf.length > 0 ? record.csrf : null
+  const expiresIn =
+    typeof record.expires_in === 'number' && Number.isFinite(record.expires_in) && record.expires_in > 0
+      ? record.expires_in
+      : null
+  return { csrf, expires_in: expiresIn }
+}
+
+/** 写会话探针结果：ok=false 时 code/message 是 daemon 的原始错误码/信息。 */
+export interface WriteSessionProbe {
+  ok: boolean
+  status: number
+  code: string | null
+  message: string | null
+}
+
+/**
+ * 用一次**无副作用**的写请求确认当前会话的 CSRF 仍然有效（D-02 的验收动作）。
+ *
+ * 选 POST /api/commit + 空 body：daemon 的 CSRF 校验在路由/参数校验之前执行
+ * （auth::guard 中间件包住整棵 router），所以
+ * - CSRF 有效 → 请求进入 handler → 400 invalid_request（engine_token 必须是字符串），无任何副作用；
+ * - CSRF 失效 → 403 forbidden（handler 根本没跑，因此也不会真的提交任何草稿）。
+ *
+ * 判定：403 forbidden / 401 都算失败（会话不可用）；其余状态说明写请求已经过了 CSRF 门。
+ */
+export async function probeWriteSession(client: Pick<ApiClient, 'post'>): Promise<WriteSessionProbe> {
+  try {
+    await client.post<unknown>('/api/commit', {})
+    // 200 = 引擎真的接受了（不该发生，但没有副作用可归零）：仍视为写通路可用。
+    return { ok: true, status: 200, code: null, message: null }
+  } catch (error) {
+    if (error instanceof ApiError) {
+      if (error.status === 403) {
+        return { ok: false, status: error.status, code: error.code, message: error.message }
+      }
+      if (error.status === 401) {
+        return { ok: false, status: error.status, code: error.code, message: error.message }
+      }
+      // 400/409/422/5xx：CSRF 已通过（请求进了 handler），写通路可用。
+      return { ok: true, status: error.status, code: error.code, message: error.message }
+    }
+    const message = error instanceof Error ? error.message : String(error)
+    return { ok: false, status: 0, code: 'unknown_error', message }
+  }
+}
+
 /* ------------------------------------------------------------------ 错误归类 */
 
 export type SystemErrorCategory =
@@ -732,8 +800,12 @@ export interface SystemApi {
   fetchDiagnostics(): Promise<SystemDiagnosticsDownload>
   /** GET /healthz（匿名；release 版本来源）。 */
   fetchHealthz(): Promise<HealthzInfo>
-  /** POST /api/system/password（登录 + CSRF；成功后旧会话失效）。 */
-  changePassword(oldPassword: string, newPassword: string): Promise<void>
+  /**
+   * POST /api/system/password（登录 + CSRF）。
+   * 返回响应体里的 {csrf, expires_in}（daemon auth::session_response）——**必须**用它刷新会话，
+   * 否则下一次写请求带旧 csrf 会被 403 forbidden 拒绝。
+   */
+  changePassword(oldPassword: string, newPassword: string): Promise<SystemSessionToken>
   /** POST /api/system/restart {target:"rt-host"}。 */
   restartRtHost(): Promise<SystemRestartResult>
 }
@@ -787,11 +859,12 @@ export function createSystemApi(client: ApiClient): SystemApi {
 
     async changePassword(oldPassword: string, newPassword: string) {
       // 401 可能是「旧密码错误」而不是会话失效：probe 模式交给调用方按上下文映射，不全局跳登录。
-      await client.post<unknown>(
+      const body = await client.post<unknown>(
         '/api/system/password',
         { old: oldPassword, new: newPassword },
         { auth: 'probe' }
       )
+      return parsePasswordChangeResponse(body)
     },
 
     async restartRtHost() {

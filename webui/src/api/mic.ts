@@ -59,6 +59,12 @@ export interface MicCalUploadResponse {
 export interface MicRtHostStatus {
   available: boolean
   reason: string | null
+  /**
+   * rt-host 在 cal_status 里声明的 UMIK ALSA 设备（如 hw:CARD=…）。
+   * 它是 PUT /api/calibration/mic 的 device 字段的权威来源（rt-host 用它打开麦克风）；
+   * 未上报（不可用分支没有该字段）时为 null —— 不编造。
+   */
+  device: string | null
 }
 
 /** GET /api/calibration/mic/status（恒 200，只读）。 */
@@ -246,7 +252,10 @@ export function parseMicStatusResponse(value: unknown, path = 'mic_status'): Mic
   if (!available && reason === null) {
     throw invalid(path + '.rt_host.reason', 'an unavailable rt-host must come with a reason')
   }
-  return { ...base, rt_host: { available, reason } }
+  // device 只在可用分支出现；缺失/显式 null 一律 null（不可用分支没有该字段，不补默认值）。
+  const rawDevice = rtHost.device
+  const device = rawDevice === null || rawDevice === undefined ? null : readString(rawDevice, path + '.rt_host.device')
+  return { ...base, rt_host: { available, reason, device } }
 }
 
 function bytesOf(body: string | ArrayBuffer | Uint8Array): string | ArrayBuffer {

@@ -5,6 +5,10 @@
  * 端点：POST /api/system/password {old,new}（登录 + CSRF，复用 auth password 语义）。
  * 错误：401 在改密语境下是「当前密码错误」，用 classifyAuthError(context='changePassword') 映射，
  * 不触发全局 401 跳转（端点用 auth:'probe'）。
+ *
+ * D-02（改完密码后所有写操作 403）：daemon 在响应体里回 {csrf, expires_in} 并把旧会话全部作废。
+ * 卡片必须立刻把新 csrf 写回会话 store，然后用一次**无副作用**的写请求自检（POST /api/commit {},
+ * daemon 的 CSRF 门在 handler 之前），确认后续写操作不再 403；失败时把 daemon 原始 code+message 显示出来。
  */
 import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -12,8 +16,9 @@ import { ElMessage } from 'element-plus'
 import PanelCard from '@/components/PanelCard.vue'
 import { MIN_PASSWORD_LENGTH } from '@/config'
 import { classifyAuthError } from '@/api/errors'
-import { validatePasswordChange } from '@/api/system'
+import { probeWriteSession, validatePasswordChange, type WriteSessionProbe } from '@/api/system'
 import { systemApi } from '@/stores/system'
+import { apiClient, applySessionToken, ensureSession } from '@/stores/session'
 
 const emit = defineEmits<{ changed: [] }>()
 
@@ -25,6 +30,14 @@ const confirm = ref('')
 const busy = ref(false)
 const errorKey = ref<string | null>(null)
 const errorDetail = ref('')
+/** 改密后写通路自检通过（用户能看到「现在写操作可用」，不是只弹一句成功）。 */
+const writeCheckOk = ref(false)
+
+/** daemon 原始 code · message（自检失败时展示，不改写成「未知错误」）。 */
+function describeProbe(probe: WriteSessionProbe): string {
+  const code = probe.code ?? 'unknown'
+  return probe.message === null ? code : code + ' · ' + probe.message
+}
 
 function reset(): void {
   oldPassword.value = ''
@@ -40,6 +53,7 @@ async function submit(): Promise<void> {
   }
   errorKey.value = null
   errorDetail.value = ''
+  writeCheckOk.value = false
   const validation = validatePasswordChange(
     oldPassword.value,
     newPassword.value,
@@ -52,8 +66,24 @@ async function submit(): Promise<void> {
   }
   busy.value = true
   try {
-    await systemApi.changePassword(oldPassword.value, newPassword.value)
+    const token = await systemApi.changePassword(oldPassword.value, newPassword.value)
+    // daemon 已作废旧会话：立刻把响应里的新 csrf 写回会话（缺失则强制重取一次）。
+    if (token.csrf !== null) {
+      applySessionToken(token)
+    } else {
+      await ensureSession({ force: true })
+    }
+    // 自检：一次无副作用的写请求，确认当前 csrf 不再是旧的（否则 403 forbidden）。
+    const probe = await probeWriteSession(apiClient)
     reset()
+    if (!probe.ok) {
+      errorKey.value = 'system.password.writeCheckFailed'
+      errorDetail.value = describeProbe(probe)
+      ElMessage.error(t('system.password.writeCheckFailed', { reason: describeProbe(probe) }))
+      emit('changed')
+      return
+    }
+    writeCheckOk.value = true
     ElMessage.success(t('system.password.success'))
     emit('changed')
   } catch (error) {
@@ -104,6 +134,9 @@ async function submit(): Promise<void> {
           {{ t(errorKey, { min: MIN_PASSWORD_LENGTH }) }}
         </p>
         <p v-if="errorDetail" class="aux-text password-card__detail">{{ errorDetail }}</p>
+        <p v-if="writeCheckOk" class="password-card__ok" role="status" aria-live="polite">
+          {{ t('system.password.writeCheckOk') }}
+        </p>
         <div class="password-card__actions">
           <el-button
             type="primary"
@@ -141,6 +174,13 @@ async function submit(): Promise<void> {
 
 .password-card__detail {
   margin-top: var(--khaen-space-1);
+  overflow-wrap: anywhere;
+}
+
+.password-card__ok {
+  margin-top: var(--khaen-space-1);
+  color: var(--khaen-success);
+  font-size: var(--khaen-font-aux);
   overflow-wrap: anywhere;
 }
 

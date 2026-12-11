@@ -30,7 +30,7 @@ function profileResponse(profile: MicProfile | null, reasons: string[] = []): Mi
 
 const STATUS: MicStatusResponse = {
   ...profileResponse(PROFILE),
-  rt_host: { available: false, reason: 'rt-host calibration bridge is not wired yet (C2)' }
+  rt_host: { available: false, reason: 'rt-host calibration bridge is not wired yet (C2)', device: null }
 }
 
 const UPLOAD: MicCalUploadResponse = {

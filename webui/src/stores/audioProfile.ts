@@ -5,8 +5,11 @@
  * - 只读快照（GET /api/audio-profile + GET /api/device/inputs）：失败保留上一次成功快照并标注；
  *   后端未接线时 profile=null + reasons，页面如实显示「未接线」，不编数据；
  * - 两步保存：PUT prepare（草稿 + validation/diff/token）→ commit/abort；
- * - 应用链路（用户确认后）：POST /api/audio-profile/plan → /api/plan/inspect → /api/prepare → /api/commit；
- *   任一步失败立即停止并记录步骤，不自动回退、不伪造回执；
+ * - 应用链路（用户确认后）：PUT profile(stage=prepare) → PUT profile(stage=commit) →
+ *   POST /api/audio-profile/plan → /api/plan/inspect → /api/prepare → /api/commit；
+ *   任一步失败立即停止并记录步骤（含 daemon 原始 code+message），不自动回退、不伪造回执；
+ *   **profile 必须先 commit**：daemon 生成方案只读已提交的 profile（D-01）；
+ * - 旧的 apply()（只有 plan→commit）保留给「profile 已提交、只想重放方案」的调用方；
  * - 测试音：POST /api/speaker-test（须 audible+confirm）→ 本地倒计时（用 startedAt + ms 计算）
  *   → POST /api/speaker-test/stop（幂等）；
  * - 所有写操作串行（busy 互斥）；401 交给会话 store；错误归类为稳定类别 + i18n 键。
@@ -72,6 +75,50 @@ export interface ApplyOutcome {
   error: AudioProfileErrorInfo | null
 }
 
+/** 设备与映射页「应用」链路的步骤名（D-01：profile 先落盘，再生成并提交方案）。 */
+export type ProfileChainStepName =
+  | 'prepare_profile'
+  | 'commit_profile'
+  | 'plan'
+  | 'inspect'
+  | 'prepare_plan'
+  | 'commit_plan'
+
+/** 链路中的一个步骤：失败时保留 daemon 原始 code+message（不改写成「未知错误」）。 */
+export interface ProfileChainStep {
+  step: ProfileChainStepName
+  ok: boolean
+  /** daemon 稳定错误码（成功为 null）。 */
+  code: string | null
+  /** daemon message（成功为 null）。 */
+  message: string | null
+  at: number
+}
+
+/** 完整链路结果：失败即停，failedStep 说明停在哪一步。 */
+export interface ProfileChainOutcome {
+  ok: boolean
+  steps: ProfileChainStep[]
+  failedStep: ProfileChainStep | null
+  plan: GeneratedPlan | null
+  error: AudioProfileErrorInfo | null
+}
+
+/** 链路失败：页面用它把「哪一步 + daemon code+message」原样显示出来。 */
+export class ProfileApplyChainError extends Error {
+  readonly step: ProfileChainStepName
+  readonly code: string
+  readonly detail: string | null
+
+  constructor(step: ProfileChainStepName, code: string, detail: string | null) {
+    super(detail === null || detail.length === 0 ? code : code + ' · ' + detail)
+    this.name = 'ProfileApplyChainError'
+    this.step = step
+    this.code = code
+    this.detail = detail
+  }
+}
+
 /** 测试音运行态（remainingMs 由页面按 now-startedAt 计算，store 不持有定时器）。 */
 export interface SpeakerTestState {
   active: boolean
@@ -105,6 +152,8 @@ export interface AudioProfileState {
   lastCommitAt: number | null
   /** 应用链路最近一次结果（步骤逐条如实记录）。 */
   apply: ApplyOutcome | null
+  /** 设备与映射页完整链路（prepare→commit→plan→inspect→prepare→commit）的结果。 */
+  chain: ProfileChainOutcome | null
   /** 测试音运行态。 */
   test: SpeakerTestState | null
   lastTest: SpeakerTestAck | null
@@ -128,6 +177,7 @@ export function createInitialAudioProfileState(): AudioProfileState {
     lastCommit: null,
     lastCommitAt: null,
     apply: null,
+    chain: null,
     test: null,
     lastTest: null,
     busy: null,
@@ -180,6 +230,8 @@ export interface AudioProfileController {
   commit(): Promise<AudioProfileCommitAck | null>
   abort(): Promise<boolean>
   apply(): Promise<ApplyOutcome>
+  /** 完整链路：profile prepare→commit，然后 plan→inspect→prepare→commit（D-01）。 */
+  applyChain(profile: AudioProfile): Promise<ProfileChainOutcome>
   abortApply(): Promise<boolean>
   startTest(request: SpeakerTestRequest): Promise<SpeakerTestAck | null>
   stopTest(): Promise<boolean>
@@ -424,6 +476,132 @@ export function createAudioProfileController(state: AudioProfileState, deps: Aud
     }
   }
 
+  /**
+   * 设备与映射页「应用」的完整链路（D-01）。
+   *
+   * 顺序（每一步成功才走下一步，失败立刻停并保留 daemon 原始 code+message）：
+   * 1. PUT /api/audio-profile {stage:prepare} —— 服务端只存草稿；
+   * 2. PUT /api/audio-profile {stage:commit}  —— **必须**落盘：daemon 生成方案只读已提交 profile；
+   * 3. POST /api/audio-profile/plan、4. POST /api/plan/inspect、5. POST /api/prepare、6. POST /api/commit。
+   *
+   * 失败时 best-effort abort 掉还活着的服务端草稿（不覆盖主错误）：token 有一次性语义，
+   * 放任不管会让下一次 prepare 拿到过期的旧草稿状态。
+   */
+  async function applyChain(profile: AudioProfile): Promise<ProfileChainOutcome> {
+    const steps: ProfileChainStep[] = []
+    const outcome: ProfileChainOutcome = {
+      ok: false,
+      steps,
+      failedStep: null,
+      plan: null,
+      error: null
+    }
+    state.chain = outcome
+    if (!begin('apply')) {
+      outcome.error = state.error
+      return outcome
+    }
+    let draftToken: string | null = null
+    let planToken: string | null = null
+    const recordOk = (step: ProfileChainStepName): void => {
+      steps.push({ step, ok: true, code: null, message: null, at: now() })
+    }
+    const recordFail = (step: ProfileChainStepName, error: unknown): ProfileChainOutcome => {
+      const info = fail(error)
+      const entry: ProfileChainStep = {
+        step,
+        ok: false,
+        code: info.code,
+        message: info.detail === null || info.detail.length === 0 ? null : info.detail,
+        at: now()
+      }
+      steps.push(entry)
+      outcome.failedStep = entry
+      outcome.error = info
+      return outcome
+    }
+    try {
+      // 1) profile 草稿
+      try {
+        const draft = await deps.api.prepareProfile(profile)
+        state.draft = draft
+        draftToken = draft.token
+        recordOk('prepare_profile')
+      } catch (error) {
+        return recordFail('prepare_profile', error)
+      }
+      // 2) profile 落盘（D-01 的根因就缺这一步）
+      try {
+        const ack = await deps.api.commitProfile(draftToken)
+        state.draft = null
+        draftToken = null
+        state.lastCommit = ack
+        state.lastCommitAt = now()
+        if (ack.profile !== null) {
+          state.snapshot = state.snapshot === null ? null : { ...state.snapshot, profile: ack.profile }
+        }
+        recordOk('commit_profile')
+      } catch (error) {
+        return recordFail('commit_profile', error)
+      }
+      // 3) 生成方案（读的是刚提交的 profile）
+      let plan: GeneratedPlan
+      try {
+        plan = await deps.api.generatePlan()
+        outcome.plan = plan
+        recordOk('plan')
+      } catch (error) {
+        return recordFail('plan', error)
+      }
+      // 4) inspect 只读预览
+      try {
+        await deps.api.inspectPlan(plan.plan_path, plan.sha256)
+        recordOk('inspect')
+      } catch (error) {
+        return recordFail('inspect', error)
+      }
+      // 5) 方案草稿
+      try {
+        const draft = await deps.api.preparePlan(plan.plan_path, plan.sha256)
+        planToken = draft.engine_token
+        recordOk('prepare_plan')
+      } catch (error) {
+        return recordFail('prepare_plan', error)
+      }
+      // 6) 方案生效
+      try {
+        await deps.api.commitPlan(planToken)
+        planToken = null
+        recordOk('commit_plan')
+      } catch (error) {
+        return recordFail('commit_plan', error)
+      }
+      outcome.ok = true
+      // 生效后的强制回读由调用方做（设备页的 useResource.read 会 loadProfile(true)）：
+      // 这里 busy 互斥还握着（mutex 仍是 'apply'），此时再发读取只会被 begin() 直接拒掉。
+      return outcome
+    } finally {
+      if (!outcome.ok) {
+        if (draftToken !== null) {
+          try {
+            await deps.api.abortProfile(draftToken)
+          } catch {
+            // best-effort：token 可能已被消费，abort 失败不覆盖主错误。
+          }
+        }
+        if (planToken !== null) {
+          try {
+            await deps.api.abortPlan(planToken)
+          } catch {
+            // 同上。
+          }
+        }
+        state.draft = null
+      }
+      end()
+    }
+  }
+
   async function abortApply(): Promise<boolean> {
     const draft = state.apply?.planDraft ?? null
     if (draft === null) {
@@ -503,6 +681,7 @@ export function createAudioProfileController(state: AudioProfileState, deps: Aud
     commit,
     abort,
     apply,
+    applyChain,
     abortApply,
     startTest,
     stopTest,
@@ -547,6 +726,11 @@ export function abortAudioProfile(): Promise<boolean> {
 
 export function applyAudioProfile(): Promise<ApplyOutcome> {
   return controller.apply()
+}
+
+/** 完整应用链路（D-01）：profile prepare→commit，再 plan→inspect→prepare→commit。 */
+export function applyAudioProfileChain(profile: AudioProfile): Promise<ProfileChainOutcome> {
+  return controller.applyChain(profile)
 }
 
 export function abortAudioProfileApply(): Promise<boolean> {

@@ -25,6 +25,7 @@ import { ElMessage } from 'element-plus'
 import { Download, RefreshLeft, Upload } from '@element-plus/icons-vue'
 import TruthTag from '@/components/TruthTag.vue'
 import { jobResultTruth, type CalibrationJob } from '@/api/calibration'
+import { applyGate, PLAN_ARTIFACT_NAME } from '@/components/calibration/applyGate'
 import { formatTimestamp, shortenId } from '@/utils/format'
 import {
   abortCalibrationApply,
@@ -64,13 +65,23 @@ const truth = computed(() => jobResultTruth(props.job?.engine ?? null))
 const applyStateKey = computed(() =>
   props.job?.apply_state ? 'calibration.applyState.' + props.job.apply_state : null
 )
-const canApply = computed(
-  () =>
-    props.job !== null &&
-    props.job.status === 'succeeded' &&
-    afterPlan.value !== null &&
-    props.job.apply_state !== 'applied'
+/**
+ * 门禁：plan 工件存在（artifacts 里的 plan.bin）+ apply_state !== 'applied'。
+ * rt-host job 的 result 按契约恒 null，所以**不能**再用 result.plan 判断（D-06）。
+ */
+const gate = computed(() => applyGate(props.job))
+const canApply = computed(() => gate.value.canApply)
+/** 禁用原因（按钮旁必须显示，不是灰着不说）。 */
+const applyBlockReason = computed(() =>
+  gate.value.reasonKey === null
+    ? null
+    : t(gate.value.reasonKey, {
+        status: props.job?.status ?? t('common.unknown'),
+        artifact: PLAN_ARTIFACT_NAME
+      })
 )
+/** 「应用后」方案的 sha256：result.plan 缺失时用 plan.bin 工件的 sha（rt-host job 的真实凭据）。 */
+const afterPlanSha256 = computed(() => afterPlan.value?.sha256 ?? gate.value.planSha256)
 const canRollback = computed(() => props.job !== null && props.job.apply_state === 'applied')
 const busy = computed(() => calibrationState.busy.apply || calibrationState.busy.rollback)
 
@@ -273,7 +284,7 @@ function exportConfig(): void {
           </div>
           <div class="apply-panel__kv-row">
             <dt>{{ t('calibration.review.sha256') }}</dt>
-            <dd class="mono" :title="afterPlan?.sha256 ?? undefined">{{ shaText(afterPlan?.sha256 ?? null) }}</dd>
+            <dd class="mono" :title="afterPlanSha256 ?? undefined">{{ shaText(afterPlanSha256) }}</dd>
           </div>
         </dl>
         <p v-if="props.job === null" class="aux-text">{{ t('calibration.review.noJob') }}</p>
@@ -300,6 +311,9 @@ function exportConfig(): void {
         <span>{{ t('calibration.review.exportConfig') }}</span>
       </el-button>
     </div>
+    <p v-if="applyBlockReason !== null" class="apply-panel__blocked" role="status">
+      {{ applyBlockReason }}
+    </p>
 
     <section v-if="pendingApply || pendingRollback" class="apply-panel__receipt apply-panel__receipt--draft" role="status">
       <h3 class="apply-panel__side-title">{{ t('calibrationEdit.staged.pendingTitle') }}</h3>
@@ -642,6 +656,13 @@ function exportConfig(): void {
   overflow-wrap: anywhere;
   font-size: 11px;
   color: var(--khaen-text-muted);
+}
+
+/* 按钮被禁用时必须在旁边说清原因（灰着不说 = 用户没法自救）。 */
+.apply-panel__blocked {
+  color: var(--khaen-warning);
+  font-size: var(--khaen-font-aux);
+  overflow-wrap: anywhere;
 }
 
 .apply-panel__dialog-message {

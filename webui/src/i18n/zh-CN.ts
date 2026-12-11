@@ -564,7 +564,13 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
         ok: '确认回滚'
       },
       appliedToast: '已应用校准方案',
-      rolledBackToast: '已回滚到应用前版本'
+      rolledBackToast: '已回滚到应用前版本',
+      blocked: {
+        noJob: '没有可应用的 job：先在向导里跑完一次校准，第 5 步需要 job 详情才能判断方案工件。',
+        notSucceeded: 'job 还没成功（当前 {status}）：只有 succeeded 的 job 才有可应用的方案。',
+        noPlan: 'job 里没有 {artifact} 工件：compile 阶段没有产出可验证的方案，重新跑一次 job 再应用。',
+        alreadyApplied: '该方案已经应用过（apply_state=applied）：需要换版本请先用「回滚」，不要重复应用。'
+      }
     },
     wizard: {
       pageTitle: '校准向导',
@@ -1103,7 +1109,9 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
       },
       submit: '修改密码',
       busy: '正在修改…',
-      success: '密码已修改：所有会话已失效，请用新密码重新登录。',
+      success: '密码已修改：会话令牌已更新，用新密码重新登录不会丢改动。',
+      writeCheckOk: '已确认改密后写操作可用（新 CSRF 已生效，daemon 正常拒绝了这个空校验请求）。',
+      writeCheckFailed: '密码已改，但写操作自检仍然失败：{reason}。请刷新页面用新密码重新登录后再试。',
       validation: {
         required: '请输入当前密码',
         tooShort: '新密码至少 {min} 个字符',
@@ -1765,6 +1773,26 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
         applyFailedDetail: '应用失败：{reason}',
         readbackMissing: '回读失败：daemon 没有返回可用的 audio profile。',
         readbackFields: '回读与预期不一致：{fields}',
+        busy: '另一个写操作正在进行（store 互斥），本次应用没有发出去。',
+      },
+      chain: {
+        step: {
+          prepare_profile: '① profile prepare',
+          commit_profile: '② profile commit（落盘）',
+          plan: '③ 生成方案',
+          inspect: '④ inspect 方案',
+          prepare_plan: '⑤ prepare 方案',
+          commit_plan: '⑥ commit 方案（生效）'
+        }
+      },
+      reconcile: {
+        title: '回读对账（GET /api/audio-profile + GET /api/routing）',
+        modelDrift: 'daemon 提示：已存 profile 与通道模型（model.json）分叉 —— {reason}',
+        routingDacsDiffer: '路由表与 profile 启用的 DAC 不一致（profile：{profile} / 路由表已连接：{routing}；profile 有、路由表没有：{missing}；路由表有、profile 没启用：{extra}）。profile 应用不改写 model.json，需要让路由表跟上请去「路由矩阵」应用。',
+        routingEmpty: '路由表为空（daemon 说空表是合法空态）：无法据此核对 DAC 覆盖，不代表写失败。',
+        routingUnavailable: 'GET /api/routing 没有给出可核对的数据：本次只核对了 profile 回读。',
+        graphIdUnknown: 'plan.graph_id 有一侧未上报（daemon 没有生效方案或不上报 graph_id）：无法核对两侧是否同一个图。',
+        profileUnavailable: 'GET /api/audio-profile 没有返回 profile：无法核对本次写入。'
       }
     },
     subtitle: '只回答「有哪些设备、各几路」',

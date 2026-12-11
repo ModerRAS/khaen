@@ -6,6 +6,8 @@
  * - ensureSession()：初始化时 GET /api/auth/status；若 status.authenticated 再 GET /api/auth/session
  *   拿 csrf / expires_at（并发调用去重、结果缓存，force=true 强制重查）；
  * - login/setup：成功后保存 csrf 与过期时间，写操作由 ApiClient 自动带 X-KHAEN-CSRF；
+ * - applySessionToken：改密码会**重新签发** csrf（旧会话同时作废），
+ *   调用方必须把响应里的 {csrf, expires_in} 写回这里，否则之后所有写请求带旧 csrf → 403 forbidden（D-02）；
  * - logout：POST /api/auth/logout（失败也清本地态，避免"假在线"），检查标记复位以便下次重新探测；
  * - handleUnauthorized：任意受保护 API 的 401 -> 清态 + 通过 onUnauthorized 回调跳登录（只通知一次）。
  *
@@ -73,8 +75,16 @@ export interface SessionDeps {
   now?: () => number
 }
 
+/** 服务端重新签发的会话令牌（POST /api/system/password 的响应体）。 */
+export interface IssuedSessionToken {
+  csrf: string | null
+  expires_in: number | null
+}
+
 export interface SessionController {
   ensureSession(options?: { force?: boolean }): Promise<SessionStatus>
+  /** 写入服务端刚签发的 csrf/过期时间（csrf 为 null 时不动状态，由调用方退回 ensureSession({force:true})）。 */
+  applySessionToken(token: IssuedSessionToken): void
   login(password: string): Promise<AuthActionResult>
   setup(password: string, confirm: string): Promise<AuthActionResult>
   logout(): Promise<void>
@@ -126,6 +136,18 @@ export function createSessionController(state: SessionState, deps: SessionDeps):
       return false
     }
     return timestamp <= now()
+  }
+
+  /**
+   * 改密后（daemon auth::session_response）把新 csrf 写回会话：
+   * 只接受非空 csrf；过期时间按 expires_in 秒换算（缺失时保持 expiresAt=null，不编造）。
+   */
+  function applySessionToken(token: IssuedSessionToken): void {
+    if (typeof token.csrf !== 'string' || token.csrf.length === 0) {
+      return
+    }
+    setAuthenticated(token.csrf, expiresAtFrom(token.expires_in ?? 0))
+    state.checked = true
   }
 
   async function probe(): Promise<SessionStatus> {
@@ -260,6 +282,7 @@ export function createSessionController(state: SessionState, deps: SessionDeps):
 
   return {
     ensureSession,
+    applySessionToken,
     login: (password: string) => runAuth(() => deps.auth.login(password), 'login', true),
     setup: (password: string, confirm: string) => runAuth(() => deps.auth.setup(password, confirm), 'setup', true),
     logout,
@@ -285,6 +308,12 @@ const apiClient = new ApiClient({
   onUnauthorized: () => {
     controller.handleUnauthorized()
   },
+  // D-02：任何写请求被 403 forbidden（daemon 的 CSRF 校验失败）时，先强制重取一次会话令牌
+  // 再自动重试一次。daemon 的 auth::guard 在 handler 之前执行，403 说明请求根本没被执行，
+  // 因此这次重试不会把写操作做两遍；仍失败则由 ApiClient 抛出原始错误给页面提示。
+  onForbidden: async () => {
+    await controller.ensureSession({ force: true })
+  },
   onVersionMismatch: (serverVersion: string) => {
     console.warn('[api] daemon API version mismatch: expected ' + DEFAULT_API_VERSION + ', got ' + serverVersion)
   }
@@ -304,6 +333,14 @@ export { apiClient }
 
 export function ensureSession(options?: { force?: boolean }): Promise<SessionStatus> {
   return controller.ensureSession(options)
+}
+
+/**
+ * 写入服务端刚签发的会话令牌（改密码后的 {csrf, expires_in}）。
+ * csrf 为 null（旧 daemon/契约漂移）时不做任何事：调用方必须退回 ensureSession({force:true})。
+ */
+export function applySessionToken(token: IssuedSessionToken): void {
+  controller.applySessionToken(token)
 }
 
 export function login(password: string): Promise<AuthActionResult> {

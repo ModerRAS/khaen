@@ -42,7 +42,7 @@ function profileBody(profile: unknown = clone(PROFILE)): Record<string, unknown>
 }
 
 function statusBody(profile: unknown = clone(PROFILE)): Record<string, unknown> {
-  return { ...profileBody(profile), rt_host: { available: false, reason: 'rt-host calibration bridge is not wired yet' } }
+  return { ...profileBody(profile), rt_host: { available: false, reason: 'rt-host calibration bridge is not wired yet', code: 'host_link_unavailable' } }
 }
 
 test('parseMicProfileResponse keeps the saved profile fields', () => {

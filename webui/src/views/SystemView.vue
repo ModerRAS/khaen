@@ -16,7 +16,7 @@ import PasswordChangeCard from '@/components/system/PasswordChangeCard.vue'
 import { systemInfoState, refreshSystemInfo } from '@/stores/system'
 import { statusState, refreshStatus } from '@/stores/status'
 import { ApiError } from '@/api/client'
-import { apiClient } from '@/stores/session'
+import { apiClient, ensureSession } from '@/stores/session'
 import { setLastApplyNotice } from '@/stores/pending'
 import { controlEngine, createSystemApi, fetchCoeffJson, formatVersionLabel, versionConsistency } from '@/api/system'
 import { abortControlDraft, commitControlDraft, controlState, prepareMode } from '@/stores/control'
@@ -90,6 +90,17 @@ function deviceChannels(device: { channels: number | null; rates: number[] | nul
 
 async function reload(): Promise<void> {
   await Promise.all([refreshSystemInfo(), refreshStatus()])
+}
+
+/**
+ * 改密成功后（PasswordChangeCard 的 changed 事件）：
+ * daemon 会作废旧会话并签发新 csrf —— 卡片已经把它写回 session store，
+ * 这里再强制重取一次会话（以 /api/auth/session 为唯一真相）并刷新系统信息，
+ * 保证页面后续的写按钮用的是新令牌（D-02：改完密码一切写操作 403）。
+ */
+async function onPasswordChanged(): Promise<void> {
+  await ensureSession({ force: true })
+  await reload()
 }
 
 /** 切模式：prepare 签草稿 → commit 生效 → 回读 status/info（界面必须能看见变化）。 */
@@ -345,7 +356,7 @@ onMounted(() => {
     <section class="k-card advanced">
       <details>
         <summary>{{ t('sysV2.advanced') }}</summary>
-        <PasswordChangeCard />
+        <PasswordChangeCard @changed="onPasswordChanged" />
       </details>
     </section>
   </div>

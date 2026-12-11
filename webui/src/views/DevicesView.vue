@@ -11,7 +11,7 @@
  * - 字段缺失一律「未上报/未知」，不补 0、不猜。
  */
 import { computed, ref, watch } from 'vue'
-import { useResource, type FieldDiff } from '@/composables/useResource'
+import { cloneValue, useResource } from '@/composables/useResource'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import RefreshButton from '@/components/RefreshButton.vue'
@@ -28,13 +28,22 @@ import {
   type SpeakerRole
 } from '@/api/audioProfile'
 import {
-  applyAudioProfile,
+  applyAudioProfileChain,
   audioProfileState,
   editingProfile,
-  loadAudioProfile,
-  prepareAudioProfile
+  loadAudioProfile
 } from '@/stores/audioProfile'
 import { loadRouting, routingState } from '@/stores/routing'
+import { apiClient } from '@/stores/session'
+import { fetchRoutingReadback, type RoutingReadback } from '@/api/routingReadback'
+import {
+  describeReconcileDiffs,
+  mergeReconcileDiffs,
+  reconcileProfileApply,
+  type ReconcileDiff,
+  type ReconcileNote,
+  type ReconcileResult
+} from '@/api/profileReconcile'
 import { formatInteger } from '@/utils/format'
 import { useDraftInspectorStore } from '@/stores/drafts'
 
@@ -72,6 +81,16 @@ const presetProfile = ref<AudioProfile | null>(null)
 
 /** 服务端真值 vs 本地草稿：dirty 是字段级列表，提交后强制回读比对。 */
 const draftInspector = useDraftInspectorStore()
+/** 回读时记下的 daemon 真值（对账用；不走 useResource 的内部副本）。 */
+let lastReadback: AudioProfile | null = null
+
+/**
+ * 应用链路（D-01）：prepare → commit(profile) → plan → inspect → prepare(plan) → commit(plan)。
+ *
+ * 旧实现只 prepare 就生成方案，而 daemon 生成方案只读**已提交**的 profile，
+ * 于是方案永远是旧角色、回读永远 mismatch，按钮永远不成功。这里把 commit 补进链路，
+ * 任一步失败都抛出 ProfileApplyChainError（携带失败步骤 + daemon 原始 code/message）。
+ */
 const profileResource = useResource<AudioProfile>({
   read: async () => {
     await loadAudioProfile(true)
@@ -79,26 +98,76 @@ const profileResource = useResource<AudioProfile>({
     if (fresh === null) {
       throw new Error(t('devicesPage.v2.preset.readbackMissing'))
     }
+    lastReadback = fresh
     return fresh
   },
   write: async (profile) => {
-    const prepared = await prepareAudioProfile(profile)
-    if (prepared === null) {
-      throw new Error(t('devicesPage.v2.preset.prepareFailed'))
+    const outcome = await applyAudioProfileChain(profile)
+    if (outcome.ok) {
+      return
     }
-    const outcome = await applyAudioProfile()
-    if (outcome === null) {
-      throw new Error(t('devicesPage.v2.preset.applyFailed'))
+    const failed = outcome.failedStep
+    if (failed === null) {
+      // 没走到 daemon（另有写操作在途）：如实说明，不冒充某个步骤失败。
+      throw { code: 'busy', message: t('devicesPage.v2.preset.busy') }
     }
+    throw { code: failed.code ?? 'unknown_error', message: failed.message ?? '', step: failed.step }
   },
   data: baseProfile,
   draft: presetProfile,
   report: (dirty) => draftInspector.report('devices.profile', dirty)
 })
 
-function formatDiffs(list: readonly FieldDiff[]): string {
-  return list.slice(0, 6).map((item) => item.path + ': ' + String(item.from) + ' → ' + String(item.to)).join('; ')
+/** daemon 原始 code · message（不改写成「未知错误」）。 */
+function formatCodeMessage(error: { code: string | null; message: string | null }): string {
+  if (error.code === null || error.code.length === 0) {
+    return error.message === null || error.message.length === 0 ? t('common.unknown') : error.message
+  }
+  return error.message === null || error.message.length === 0
+    ? error.code
+    : error.code + ' · ' + error.message
 }
+
+/** 失败步骤的界面名（链路步骤 id → 界面文案；两种语言都有）。 */
+function stepLabel(step: string): string {
+  return t('devicesPage.v2.chain.step.' + step)
+}
+
+/**
+ * 强制回读 GET /api/routing 并与 profile 回读逐字段对账（D-01 的验收动作）。
+ * routing 读失败不判 apply 失败（profile 已落盘）：作为「无法核对」的软提示。
+ */
+async function reconcileAfterApply(expected: AudioProfile): Promise<ReconcileResult> {
+  let routing: RoutingReadback | null = null
+  try {
+    routing = await fetchRoutingReadback(apiClient)
+  } catch {
+    routing = null
+  }
+  const snapshot = audioProfileState.snapshot
+  return reconcileProfileApply({
+    expected,
+    readback: lastReadback,
+    profilePlanGraphId: snapshot?.plan.graph_id ?? null,
+    routing,
+    profileReasons: snapshot?.reasons ?? {}
+  })
+}
+
+/** 已显示过的对账提示（页面里常驻，不只是 3 秒 toast）。 */
+const reconcileNotes = ref<ReconcileNote[]>([])
+
+function noteText(note: ReconcileNote): string {
+  return t('devicesPage.v2.reconcile.' + note.kind, note.params ?? {})
+}
+
+function showReconcileNotes(notes: readonly ReconcileNote[]): void {
+  reconcileNotes.value = notes.map((note) => ({ ...note }))
+  for (const note of notes) {
+    ElMessage.warning(noteText(note))
+  }
+}
+
 const presetId = ref<string | null>('5.1.4')
 const presetSeeded = ref(false)
 /** 用户是否真的动过草稿：只有动过才进「未应用的改动」（默认预设只是预计算，不算改动）。 */
@@ -290,20 +359,37 @@ async function applyPreset(): Promise<boolean> {
   const draft = presetProfile.value
   if (draft === null || applying.value) return true
   applying.value = true
+  lastReadback = null
+  reconcileNotes.value = []
+  const expected = cloneValue(draft)
   try {
     const result = await profileResource.commit()
     if (result.error !== null) {
-      const reason = result.error.code === null
-        ? result.error.message
-        : result.error.code + ' · ' + result.error.message
-      ElMessage.error(t('devicesPage.v2.preset.applyFailedDetail', { reason }))
+      // 逐步骤报告：哪一步失败 + daemon 原始 code/message（从 store 的链路结果取步骤名）。
+      const failed = audioProfileState.chain?.failedStep ?? null
+      const detail = failed === null
+        ? formatCodeMessage(result.error)
+        : stepLabel(failed.step) + ' · ' + formatCodeMessage({ code: failed.code, message: failed.message })
+      ElMessage.error(t('devicesPage.v2.preset.applyFailedDetail', { reason: detail }))
       return false
     }
-    if (!result.ok) {
-      ElMessage.error(t('devicesPage.v2.preset.readbackFields', { fields: formatDiffs(result.mismatch) }))
+    // 强制回读 profile（read 里已 force）+ routing，逐字段对账；不符就报具体字段。
+    // useResource 的整对象差异也并进来：那是 role/enabled 之外的字段（downmix/fanout/inputs…）。
+    const resourceDiffs: ReconcileDiff[] = result.mismatch.map((item) => ({
+      path: item.path,
+      expected: item.from,
+      actual: item.to
+    }))
+    const reconcile = await reconcileAfterApply(expected)
+    const diffs = mergeReconcileDiffs(resourceDiffs, reconcile.diffs)
+    if (diffs.length > 0) {
+      ElMessage.error(t('devicesPage.v2.preset.readbackFields', { fields: describeReconcileDiffs(diffs) }))
+      showReconcileNotes(reconcile.notes)
       return false
     }
-    ElMessage.success(t('devicesPage.v2.preset.applied', { count: presetChanges.value }))
+    const count = presetChanges.value
+    showReconcileNotes(reconcile.notes)
+    ElMessage.success(t('devicesPage.v2.preset.applied', { count }))
     discardPreset()
     return true
   } finally {
@@ -446,6 +532,15 @@ function onRefresh(): void {
 
       <ChangeList :items="changeItems" :open="changeItems.length > 0" />
 
+      <div v-if="reconcileNotes.length > 0" class="reconcile-notes" role="status" aria-live="polite">
+        <div class="reconcile-notes__title">{{ t('devicesPage.v2.reconcile.title') }}</div>
+        <ul>
+          <li v-for="(note, index) in reconcileNotes" :key="index" class="k-small">
+            {{ noteText(note) }}
+          </li>
+        </ul>
+      </div>
+
       <div v-if="presetChanges > 0" class="k-between summary">
         <span class="k-small">{{ t('devicesPage.v2.preset.changes', { count: presetChanges }) }}</span>
         <div class="k-row">
@@ -508,5 +603,29 @@ function onRefresh(): void {
   margin-top: 14px;
   padding-top: 12px;
   border-top: 1px solid var(--khaen-border);
+}
+
+/* 对账提示常驻在页面上（不是只弹一次 toast）：用户要能复查「回读到底哪里不一样」。 */
+.reconcile-notes {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--khaen-warning);
+  border-radius: 10px;
+  background: var(--khaen-panel);
+}
+
+.reconcile-notes__title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--khaen-warning);
+  margin-bottom: 4px;
+}
+
+.reconcile-notes ul {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 </style>

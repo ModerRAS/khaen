@@ -27,6 +27,15 @@ export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
 
 const WRITE_METHODS: ReadonlySet<HttpMethod> = new Set<HttpMethod>(['POST', 'PUT', 'PATCH', 'DELETE'])
 
+/** daemon CSRF 失败时的稳定错误码（auth.rs code::FORBIDDEN，HTTP 403）。 */
+export const FORBIDDEN_CODE = 'forbidden'
+
+/**
+ * 视为「会话令牌过期」的错误码：真实 daemon 用 forbidden（auth.rs），契约 mock 用 csrf_invalid。
+ * 两者都说明请求在 handler 之前被拒，刷新会话后重试一次是安全的。
+ */
+const FORBIDDEN_CODES: ReadonlySet<string> = new Set([FORBIDDEN_CODE, 'csrf_invalid'])
+
 /** 查询参数值（null/undefined 会被跳过）。 */
 export type QueryValue = string | number | boolean | null | undefined
 
@@ -102,6 +111,15 @@ export interface ApiClientOptions {
   csrfToken?: () => string | null
   /** 非探测类请求收到 401 时回调（会话 store 用它清态 + 跳登录）。 */
   onUnauthorized?: (error: ApiError) => void
+  /**
+   * 写请求收到 403 forbidden（daemon 的 CSRF 校验失败）时回调，然后**自动重试一次**。
+   *
+   * 为什么安全：daemon 的 auth::guard 中间件包住整棵 router，早在 handler 之前就返回 403，
+   * 所以第一次请求从未执行，重试不会把写操作做两遍。回调里应当强制刷新会话令牌
+   * （session store 的 ensureSession({force:true})），重试时 ApiClient 会取到新 csrf。
+   * 仍是 403 时不再重试，原样抛出给调用方提示。
+   */
+  onForbidden?: () => Promise<void> | void
   /** API 版本头与期望不一致时回调（只回调一次）。 */
   onVersionMismatch?: (serverVersion: string) => void
   /** 单请求默认超时（毫秒，0 = 不超时）。 */
@@ -154,6 +172,7 @@ export class ApiClient {
   private readonly fetchImpl: ApiFetch
   private readonly csrfToken: (() => string | null) | null
   private readonly onUnauthorized: ((error: ApiError) => void) | null
+  private readonly onForbidden: (() => Promise<void> | void) | null
   private readonly onVersionMismatch: ((serverVersion: string) => void) | null
   private readonly timeoutMs: number
   private readonly expectedApiVersion: string
@@ -175,6 +194,7 @@ export class ApiClient {
     this.fetchImpl = fetchImpl
     this.csrfToken = options.csrfToken ?? null
     this.onUnauthorized = options.onUnauthorized ?? null
+    this.onForbidden = options.onForbidden ?? null
     this.onVersionMismatch = options.onVersionMismatch ?? null
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
     this.expectedApiVersion = options.expectedApiVersion ?? DEFAULT_API_VERSION
@@ -221,8 +241,17 @@ export class ApiClient {
     return { status: response.status, headers: response.headers, bytes }
   }
 
-  /** 构造并发送一次请求：认证头、超时、401 回调、API 版本校验、错误体解析都在这里。 */
-  private async send(method: HttpMethod, path: string, options: RequestOptions): Promise<Response> {
+  /**
+   * 构造并发送一次请求：认证头、超时、401 回调、403 CSRF 刷新重试、API 版本校验、错误体解析都在这里。
+   *
+   * `csrfRetried` 只用于 403 forbidden 的「刷新会话后重试一次」；重试请求走同一条路径（含 401 处理）。
+   */
+  private async send(
+    method: HttpMethod,
+    path: string,
+    options: RequestOptions,
+    csrfRetried = false
+  ): Promise<Response> {
     const upper = method.toUpperCase() as HttpMethod
     const url = this.buildUrl(path, options.query)
     const headers: Record<string, string> = { Accept: 'application/json' }
@@ -268,6 +297,23 @@ export class ApiClient {
 
     if (!response.ok) {
       const apiError = await this.toApiError(response)
+      // 403 forbidden = daemon 的 CSRF 校验失败（handler 未执行）：刷新会话后重试一次。
+      // 只对写方法、只对 code=forbidden 生效；其它 403（出声窗口关闭 / 策略未开）不重试。
+      if (
+        !csrfRetried &&
+        apiError.status === 403 &&
+        FORBIDDEN_CODES.has(apiError.code) &&
+        WRITE_METHODS.has(upper) &&
+        this.onForbidden !== null
+      ) {
+        try {
+          await this.onForbidden()
+        } catch {
+          // 刷新失败就照原样把 403 抛给调用方（错误信息以第一次响应的 code/message 为准）。
+          throw apiError
+        }
+        return await this.send(method, path, options, true)
+      }
       if (apiError.status === 401 && options.auth !== 'probe' && this.onUnauthorized !== null) {
         this.onUnauthorized(apiError)
       }

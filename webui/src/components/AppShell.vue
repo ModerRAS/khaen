@@ -35,10 +35,12 @@ import {
 } from '@element-plus/icons-vue'
 import { navItems, type NavItem } from '@/router'
 import { ensureMeta } from '@/stores/meta'
-import { useTheme, type ThemeMode } from '@/composables/useTheme'
+import { useTheme } from '@/composables/useTheme'
 import { useViewport } from '@/composables/useViewport'
 import { setLocale } from '@/i18n'
 import { logout } from '@/stores/session'
+import { resetPendingLayers } from '@/stores/pending'
+import { dispatchMenuCommand } from '@/components/shell/menuCommands'
 import { refreshStatus, statusState } from '@/stores/status'
 import { isStatusStale } from '@/api/status'
 import { loadReleaseVersion, releaseVersionState } from '@/stores/version'
@@ -137,7 +139,11 @@ function navigate(item: NavItem): void {
   void router.push(item.path)
 }
 
-/** 登出：调 POST /api/auth/logout（store 负责清态），随后回登录页。 */
+/**
+ * 登出：调 POST /api/auth/logout（session store 负责清 csrf/已登录态），
+ * 清掉跨页草稿层（下一个人登录看到上一手未应用的改动 = 假状态），随后回登录页。
+ * finally 里做清理与跳转：登出请求失败也必须离开（宁可多登录一次，不显示「假在线」）。
+ */
 async function signOut(): Promise<void> {
   if (signingOut.value) {
     return
@@ -146,36 +152,32 @@ async function signOut(): Promise<void> {
   try {
     await logout()
   } finally {
+    resetPendingLayers()
     signingOut.value = false
     drawerOpen.value = false
     await router.replace({ name: 'login' })
   }
 }
 
+/** 打开系统页的「修改密码」卡片（用户菜单里的 system:password 命令）。 */
+function gotoPassword(): void {
+  drawerOpen.value = false
+  void router.push({ name: 'system', hash: '#system-password' })
+}
+
+/**
+ * 用户菜单命令分发：真实逻辑在 components/shell/menuCommands.ts（可单测）。
+ * 这里只组装依赖，不在这里再写一遍命令名——D-03 的根因就是两处命令名不一致。
+ */
 function onMenuCommand(command: unknown): void {
-  if (typeof command !== 'string') {
-    return
-  }
-  if (command === 'auth:logout') {
-    void signOut()
-    return
-  }
-  if (command === 'theme:system' || command === 'theme:dark' || command === 'theme:light') {
-    const next: ThemeMode = command === 'theme:system' ? 'system' : command === 'theme:dark' ? 'dark' : 'light'
-    setThemeMode(next)
-    return
-  }
-  if (command === 'locale:zh-CN') {
-    setLocale('zh-CN')
-    return
-  }
-  if (command === 'locale:en-US') {
-    setLocale('en-US')
-  }
-  if (command === 'system:password') {
-    drawerOpen.value = false
-    void router.push({ name: 'system', hash: '#system-password' })
-  }
+  dispatchMenuCommand(command, {
+    signOut: () => {
+      void signOut()
+    },
+    setThemeMode,
+    setLocale,
+    gotoPassword
+  })
 }
 
 function onKeydown(event: KeyboardEvent): void {
@@ -385,7 +387,7 @@ async function discardAll(): Promise<void> {
                   <span>{{ t('theme.light') }}</span>
                 </span>
               </el-dropdown-item>
-              <el-dropdown-item command="logout" divided>{{ t('topbar.logout') }}</el-dropdown-item>
+              <el-dropdown-item command="auth:logout" divided>{{ t('topbar.logout') }}</el-dropdown-item>
             </el-dropdown-menu>
           </template>
         </el-dropdown>

@@ -565,7 +565,13 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
         ok: 'Roll back'
       },
       appliedToast: 'Calibration plan applied',
-      rolledBackToast: 'Rolled back to the pre-apply version'
+      rolledBackToast: 'Rolled back to the pre-apply version',
+      blocked: {
+        noJob: 'No job to apply: run a calibration in the wizard first — step 5 needs the job detail to know whether a plan artifact exists.',
+        notSucceeded: 'The job has not succeeded (current status {status}): only a succeeded job has an applicable plan.',
+        noPlan: 'The job has no {artifact} artifact: the compile stage produced no verifiable plan, so re-run the job and apply again.',
+        alreadyApplied: 'This plan is already applied (apply_state=applied): use "Roll back" to switch versions instead of applying twice.'
+      }
     },
     wizard: {
       pageTitle: 'Calibration wizard',
@@ -1104,7 +1110,9 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
       },
       submit: 'Change password',
       busy: 'Changing…',
-      success: 'Password changed: every session has been invalidated; sign in with the new password.',
+      success: 'Password changed: the session token has been refreshed, so writes keep working.',
+      writeCheckOk: 'Write access confirmed after the change (the new CSRF is in effect; the daemon rejected the empty probe request as expected).',
+      writeCheckFailed: 'The password changed, but the write self-check still fails: {reason}. Refresh the page and sign in with the new password before retrying.',
       validation: {
         required: 'Enter the current password',
         tooShort: 'The new password must be at least {min} characters',
@@ -1769,6 +1777,26 @@ label: 'layout preset',
         applyFailedDetail: 'apply failed: {reason}',
         readbackMissing: 'readback failed: the daemon returned no usable audio profile.',
         readbackFields: 'readback differs from expectation: {fields}',
+        busy: 'Another write is in flight (store mutex); this apply was not sent.',
+      },
+      chain: {
+        step: {
+          prepare_profile: '(1) profile prepare',
+          commit_profile: '(2) profile commit (persist)',
+          plan: '(3) generate plan',
+          inspect: '(4) inspect plan',
+          prepare_plan: '(5) prepare plan',
+          commit_plan: '(6) commit plan (take effect)'
+        }
+      },
+      reconcile: {
+        title: 'Readback reconciliation (GET /api/audio-profile + GET /api/routing)',
+        modelDrift: 'The daemon reports that the saved profile and the channel model (model.json) diverge — {reason}',
+        routingDacsDiffer: 'The routing table disagrees with the DACs enabled in the profile (profile: {profile} / connected in routing: {routing}; in profile but not routed: {missing}; routed but not enabled: {extra}). Applying a profile does not rewrite model.json; use the routing matrix to bring the table up to date.',
+        routingEmpty: 'The routing table is empty (the daemon documents an empty table as a valid state): DAC coverage cannot be checked, which does not mean the write failed.',
+        routingUnavailable: 'GET /api/routing returned no comparable data: only the profile readback was checked.',
+        graphIdUnknown: 'plan.graph_id is unreported on one side (no applied plan, or the daemon does not report graph_id): cannot check that both sides describe the same graph.',
+        profileUnavailable: 'GET /api/audio-profile returned no profile: the write could not be verified.'
       }
     },
     subtitle: 'Answers only «which devices exist and how many lanes each has»',
