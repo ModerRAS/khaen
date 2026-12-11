@@ -559,6 +559,7 @@ mod tests {
             connected: true,
             last_connected_gain_db: Some(-6.0),
             connected_at_version: Some(0),
+            filter: None,
         }];
         model
     }

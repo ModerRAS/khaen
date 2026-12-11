@@ -268,3 +268,100 @@ async fn fresh_state_dir_can_route_a_runtime_content_channel() {
     assert_eq!(stored["cells"].as_array().map(Vec::len), Some(1));
     assert_eq!(stored["cells"][0]["in_channel"], json!("c0"));
 }
+// ---------------------------------------------------------------------------
+// ⑥ 交点滤波（T308）：PUT 原样落盘、GET 原样回显；非法值 400（真实 HTTP）
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn cell_filter_round_trips_through_the_routing_api_and_rejects_invalid_values() {
+    let fake = FakeTransport::with_rt_status_and_channels(
+        rt_status("graph-filter"),
+        channels_status(2, 2),
+    );
+    let link = support::injected_link(Arc::clone(&fake));
+    let server = support::spawn_with_link(link, None).await;
+
+    let filter = json!({
+        "kind": "low_cut",
+        "hz": 63.5,
+        "filter_type": "LR4",
+        "mode": "iir",
+        "taps": null
+    });
+    let response = support::request_json(
+        &server,
+        "PUT",
+        "/api/routing",
+        &json!({
+            "cells": [{
+                "in_channel": "c0",
+                "out_channel": "motu:0",
+                "gain_db": -6.0,
+                "connected": true,
+                "filter": filter
+            }]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json();
+    assert_eq!(body["cells"][0]["filter"], filter, "{body}");
+
+    // GET 原样回显（hz 不取整，taps 形状一致）。
+    let response = support::request(&server, "GET", "/api/routing").await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json();
+    assert_eq!(body["cells"][0]["filter"], filter, "{body}");
+
+    // filter:null = 明确无滤波（与缺字段等价）。
+    let response = support::request_json(
+        &server,
+        "PUT",
+        "/api/routing",
+        &json!({
+            "cells": [{
+                "in_channel": "c0",
+                "out_channel": "motu:0",
+                "gain_db": -6.0,
+                "connected": true,
+                "filter": null
+            }]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    assert_eq!(response.json()["cells"][0]["filter"], Value::Null);
+
+    // 非法滤波 -> 400 + 明确原因（不是 200，也不是静默清掉）。
+    for bad in [
+        json!({ "kind": "low_cut", "hz": 30000.0, "filter_type": "LR4", "mode": "iir" }),
+        json!({ "kind": "bandpass", "hz": 60.0, "filter_type": "LR4", "mode": "iir" }),
+    ] {
+        let response = support::request_json(
+            &server,
+            "PUT",
+            "/api/routing",
+            &json!({
+                "cells": [{
+                    "in_channel": "c0",
+                    "out_channel": "motu:0",
+                    "gain_db": -6.0,
+                    "filter": bad
+                }]
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(response.status, 400, "{}", response.body_text());
+        let error = response.json();
+        assert_eq!(error["error"]["code"], "bad_request", "{error}");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty()),
+            "{error}"
+        );
+    }
+}

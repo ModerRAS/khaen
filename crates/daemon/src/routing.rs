@@ -37,8 +37,14 @@
 //! 模型的 `content` / `channels` / `cells` 经 `model::routing_view` 合并进同一个响应：
 //! `graph_id`、`version`（= `config_version`）、`inputs[]`（内容声道对象
 //! `{id, source, label}`，source 形如 `motu:0` 的流内通道）、`outputs[]`（`motu:N`
-//! 字符串）、`cells[{in_channel, out_channel, gain_db, connected}]`、`pending_draft: null`、
-//! `latency{...}`。
+//! 字符串）、`cells[{in_channel, out_channel, gain_db, connected, filter}]`、
+//! `pending_draft: null`、`latency{...}`。
+//!
+//! - `cells[].filter` 是交点滤波（T308）：`null` / 缺键 = 无滤波；对象 =
+//!   `{kind: low_cut|high_cut, hz, filter_type, mode: iir|fir, taps}`，是**设计参数**，
+//!   只存在 model.json，编译时才由 daemon 设计成方案里的系数。PUT 只接受契约值
+//!   （`hz` 满足 `0 < hz < 采样率/2`，kind/mode/filter_type 是枚举），否则
+//!   **400 `bad_request`** + 字段路径与原因；GET 与 PUT 回执**原样回显**（`hz` 不取整）。
 //!
 //! - **默认空路由表不是错误**：model.json 不存在 / 没有格子时 `cells: []` + HTTP 200 +
 //!   `reasons.routing = "尚未配置任何路由"`，绝不 404/500/null。
@@ -71,7 +77,7 @@ use crate::audio_profile::model::{AudioProfile, SourceKind, SpeakerRole};
 use crate::audio_profile::store::CurrentProfile;
 use crate::host_link::{LinkSnapshot, WireReply};
 use crate::model::ApiError as ModelError;
-use crate::model::{self, routing_view};
+use crate::model::{self, routing_view, CellFilter, CellFilterKind, CrossoverMode, FilterType};
 use crate::DaemonState;
 
 /// `/api/routing` 响应的 schema。
@@ -643,6 +649,7 @@ fn add_cell(
         connected: true,
         last_connected_gain_db: Some(gain_db),
         connected_at_version: Some(version),
+        filter: None,
     });
     true
 }
@@ -699,9 +706,19 @@ fn put_routing_sync(state: &DaemonState, payload: Value) -> Result<Value, ModelE
         )
         .with_field("cells")
     })?;
+    // 滤波频率的 Nyquist 上限要用**真实**采样率（不假定 48 kHz）：只有请求里真的带 filter
+    // 时才探一次运行期格式（与 apply_model 的探测同源：process 用引擎配置、rt-host 用
+    // channels_status）。拿不到采样率时只校验 hz > 0，Nyquist 由编译期（同一份运行期格式）兜底。
+    let sample_rate = if contains_cell_filter(cells_value) {
+        crate::model::probe_runtime(state)
+            .0
+            .map(|runtime| runtime.sample_rate)
+    } else {
+        None
+    };
     let mut base = snapshot.model.clone();
     crate::model::ensure_structure(state, &mut base);
-    let cells = parse_cells(cells_value, &base)?;
+    let cells = parse_cells(cells_value, &base, sample_rate)?;
     let changed = count_changed_cells(&snapshot.model.cells, &cells);
     let mut candidate = base;
     candidate.cells = cells;
@@ -740,10 +757,168 @@ fn optional_request_id(object: &Map<String, Value>) -> Result<Option<String>, Mo
     }
 }
 
-/// 解析并校验 cells（整表）。任何一条不合法都 422，且不做部分写入。
+/// 请求的 cells 里是否真的有滤波（`filter` 键存在且不是 null）。
+///
+/// 没有滤波就不为 Nyquist 校验额外探测一次运行期格式（普通 PUT 的控制往返数不变）。
+fn contains_cell_filter(value: &Value) -> bool {
+    value.as_array().is_some_and(|cells| {
+        cells
+            .iter()
+            .any(|cell| cell.get("filter").is_some_and(|filter| !filter.is_null()))
+    })
+}
+
+/// 滤波字段的错误（契约 2026-12-11：越界 / 未知枚举一律 **400 + 明确原因**）。
+///
+/// 注意与 cells 其它字段（增益越界 -> 422 invalid_range）的差别：滤波是本轮新契约，
+/// 前端按 400 处理；错误里 `field` 精确到 `cells[i].filter.<键>`，`message` 写清合法值/上限。
+fn invalid_cell_filter(field: String, message: impl Into<String>) -> ModelError {
+    ModelError::new(StatusCode::BAD_REQUEST, "bad_request", message).with_field(field)
+}
+
+/// 解析一条格子滤波：`filter` 缺失或 null = 无滤波（两者等价）。
+///
+/// 校验（全部 400，不静默回退成“无滤波”）：
+/// - 键只能是 kind/hz/filter_type/mode/taps（拼错 `freq` 之类的键不会变成无滤波）；
+/// - `kind ∈ {low_cut, high_cut}`、`mode ∈ {iir, fir}`、`filter_type ∈ /api/limits 的
+///   crossover_types`；
+/// - `hz > 0` 且（已知采样率时）`hz < 采样率/2`；
+/// - `taps` 缺省/null 或正整数。
+///
+/// 类型/模式组合（例如 iir + LR8）不在 API 层判：那是“能编译吗”的问题，由编译期用
+/// designer 的域给出 422，两条入口（PUT / 启动下发）同一判据。
+fn parse_cell_filter(
+    value: Option<&Value>,
+    cell_field: &str,
+    sample_rate: Option<u32>,
+) -> Result<Option<CellFilter>, ModelError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let field = format!("{cell_field}.filter");
+    let object = value.as_object().ok_or_else(|| {
+        invalid_cell_filter(
+            field.clone(),
+            "filter must be an object {kind, hz, filter_type, mode, taps} or null (null = no filter)",
+        )
+    })?;
+    const ALLOWED: [&str; 5] = ["kind", "hz", "filter_type", "mode", "taps"];
+    for key in object.keys() {
+        if !ALLOWED.contains(&key.as_str()) {
+            return Err(invalid_cell_filter(
+                format!("{field}.{key}"),
+                format!("unknown filter field {key:?}; allowed: {ALLOWED:?}"),
+            ));
+        }
+    }
+    let kind_field = format!("{field}.kind");
+    let kind_text = object.get("kind").and_then(Value::as_str).ok_or_else(|| {
+        invalid_cell_filter(
+            kind_field.clone(),
+            "filter.kind must be a string: low_cut (high-pass) or high_cut (low-pass)",
+        )
+    })?;
+    let kinds = CellFilterKind::ALL.map(CellFilterKind::as_str);
+    let kind = CellFilterKind::parse(kind_text).ok_or_else(|| {
+        invalid_cell_filter(
+            kind_field,
+            format!("filter.kind {kind_text:?} is not one of {kinds:?}"),
+        )
+    })?;
+    let hz_field = format!("{field}.hz");
+    let hz = object
+        .get("hz")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| invalid_cell_filter(hz_field.clone(), "filter.hz must be a number in Hz"))?;
+    if !hz.is_finite() || hz <= 0.0 {
+        return Err(invalid_cell_filter(
+            hz_field.clone(),
+            format!("filter.hz {hz} must be greater than 0"),
+        ));
+    }
+    if let Some(rate) = sample_rate {
+        let nyquist = f64::from(rate) / 2.0;
+        if hz >= nyquist {
+            return Err(invalid_cell_filter(
+                hz_field,
+                format!(
+                    "filter.hz {hz} must be below the Nyquist frequency {nyquist} Hz (the live sample rate is {rate} Hz)"
+                ),
+            ));
+        }
+    }
+    let type_field = format!("{field}.filter_type");
+    let type_text = object
+        .get("filter_type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            invalid_cell_filter(
+                type_field.clone(),
+                "filter.filter_type must be a string (LR2/LR4/LR6/LR8/BW1..BW8)",
+            )
+        })?;
+    let filter_type = FilterType::parse(type_text).ok_or_else(|| {
+        let types = FilterType::ALL.map(FilterType::as_str);
+        invalid_cell_filter(
+            type_field,
+            format!("filter.filter_type {type_text:?} is not one of {types:?}"),
+        )
+    })?;
+    let mode_field = format!("{field}.mode");
+    let mode_text = object.get("mode").and_then(Value::as_str).ok_or_else(|| {
+        invalid_cell_filter(
+            mode_field.clone(),
+            "filter.mode must be a string: iir or fir",
+        )
+    })?;
+    let modes = CrossoverMode::ALL.map(CrossoverMode::as_str);
+    let mode = CrossoverMode::parse(mode_text).ok_or_else(|| {
+        invalid_cell_filter(
+            mode_field,
+            format!("filter.mode {mode_text:?} is not one of {modes:?}"),
+        )
+    })?;
+    let taps_field = format!("{field}.taps");
+    let taps = match object.get("taps") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let taps = value.as_u64().ok_or_else(|| {
+                invalid_cell_filter(
+                    taps_field.clone(),
+                    "filter.taps must be a positive integer when present (null or absent means the compile default for mode=fir; IIR ignores it)",
+                )
+            })?;
+            let taps = u32::try_from(taps).map_err(|_| {
+                invalid_cell_filter(taps_field.clone(), "filter.taps does not fit in u32")
+            })?;
+            if taps == 0 {
+                return Err(invalid_cell_filter(
+                    taps_field,
+                    "filter.taps must be greater than 0",
+                ));
+            }
+            Some(taps)
+        }
+    };
+    Ok(Some(CellFilter {
+        kind,
+        hz,
+        filter_type,
+        mode,
+        taps,
+    }))
+}
+
+/// 解析并校验 cells（整表）。任何一条不合法都 422（滤波字段 400），且不做部分写入。
+///
+/// `sample_rate` 是运行期真实采样率（拿不到传 None）：只用于校验滤波频率的 Nyquist 上限。
 fn parse_cells(
     value: &Value,
     model: &crate::model::Model,
+    sample_rate: Option<u32>,
 ) -> Result<Vec<crate::model::Cell>, ModelError> {
     use crate::model::{Cell, MAX_CELL_GAIN_DB, MIN_CELL_GAIN_DB};
     let array = value.as_array().ok_or_else(|| {
@@ -828,6 +1003,8 @@ fn parse_cells(
                     "connected must be a boolean (disconnecting is connected:false, not gain -inf)",
                 )),
             };
+        // 滤波：缺键 / null = 无滤波；对象 = 设计参数（校验见 parse_cell_filter）。
+        let filter = parse_cell_filter(object.get("filter"), &field, sample_rate)?;
         let previous = model
             .cells
             .iter()
@@ -850,6 +1027,7 @@ fn parse_cells(
             } else {
                 previous.and_then(|cell| cell.connected_at_version)
             },
+            filter,
         });
     }
     Ok(cells)
@@ -863,9 +1041,11 @@ fn count_changed_cells(previous: &[crate::model::Cell], next: &[crate::model::Ce
             .iter()
             .find(|old| old.in_channel == cell.in_channel && old.out_channel == cell.out_channel)
         {
+            // 只改滤波（增益/连接不变）也算一次改动：filter 必须参与比较。
             Some(old)
-                if old.connected == cell.connected && (old.gain_db - cell.gain_db).abs() < 1e-9 => {
-            }
+                if old.connected == cell.connected
+                    && (old.gain_db - cell.gain_db).abs() < 1e-9
+                    && old.filter == cell.filter => {}
             _ => changed += 1,
         }
     }
@@ -1159,6 +1339,7 @@ mod tests {
                 connected: true,
                 last_connected_gain_db: Some(-6.0),
                 connected_at_version: Some(1),
+                filter: None,
             },
             Cell {
                 in_channel: "c0".to_string(),
@@ -1167,6 +1348,7 @@ mod tests {
                 connected: false,
                 last_connected_gain_db: Some(-3.0),
                 connected_at_version: Some(1),
+                filter: None,
             },
         ];
         model
@@ -1634,5 +1816,219 @@ mod tests {
         );
         // 失败的写不做任何落盘。
         assert!(!state.model().path().exists());
+    }
+
+    // -----------------------------------------------------------------------
+    // 路由格子滤波（T308）：API 契约
+    // -----------------------------------------------------------------------
+
+    /// ③ `filter: null` 与缺字段等价：两次 PUT 的回执/GET 回显相同，模型里都是 None；
+    /// 老 model.json（cells 里没有 filter 键）也读成 None（老文件不受影响）。
+    #[test]
+    fn filter_null_and_missing_field_are_equivalent() {
+        let (_dir, state) = state_with_shape("put-filter-none", 2, 2);
+        let without = put_routing_sync(
+            &state,
+            json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true }] }),
+        )
+        .expect("a cell without a filter field");
+        let with_null = put_routing_sync(
+            &state,
+            json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true, "filter": null }] }),
+        )
+        .expect("a cell with filter:null");
+        // 回执与 GET 都是同一种形状：filter:null，且两种写法落出的 cells 完全一样。
+        assert_eq!(without["cells"], with_null["cells"]);
+        assert_eq!(with_null["cells"][0]["filter"], Value::Null);
+        let get = compose(&state);
+        assert_eq!(get["cells"][0]["filter"], Value::Null);
+        assert!(state.model().snapshot().model.cells[0].filter.is_none());
+        // model.json 里是 filter:null（被 serde 明确写出的 None）。
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(state.model().path()).expect("model.json"))
+                .expect("model json");
+        assert_eq!(stored["cells"][0]["filter"], Value::Null);
+        // 老模型（没有 filter 键）照常加载：缺字段 = None，不是反序列化错误。
+        let mut legacy = stored.clone();
+        legacy["cells"][0]
+            .as_object_mut()
+            .expect("cell object")
+            .remove("filter");
+        let parsed: crate::model::Model =
+            serde_json::from_value(legacy).expect("a legacy model.json without filter still loads");
+        assert!(parsed.cells[0].filter.is_none());
+    }
+
+    /// ①（API）PUT 的 filter 原样进模型并在回执/GET 里回显（hz 不取整），
+    /// “只改滤波”也算一次 changed；FIR 的 taps 同样保存并回显。
+    #[test]
+    fn put_filter_is_echoed_verbatim_and_persisted() {
+        let (_dir, state) = state_with_shape("put-filter-echo", 2, 2);
+        let filter = json!({
+            "kind": "low_cut",
+            "hz": 63.5,
+            "filter_type": "LR4",
+            "mode": "iir",
+            "taps": null
+        });
+        let body = put_routing_sync(
+            &state,
+            json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": -6.0, "filter": filter }] }),
+        )
+        .expect("a filtered cell");
+        assert_eq!(body["changed"], json!(1));
+        assert_eq!(body["cells"][0]["filter"], filter);
+        // 设计参数（不是系数）落进 model.json；GET 回显同一个对象。
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(state.model().path()).expect("model.json"))
+                .expect("model json");
+        assert_eq!(stored["cells"][0]["filter"], filter);
+        assert_eq!(compose(&state)["cells"][0]["filter"], filter);
+        // 只把频率从 63.5 改成 80：changed 也必须记 1（滤波参与变更计数）。
+        let retuned = json!({
+            "kind": "low_cut",
+            "hz": 80.0,
+            "filter_type": "LR4",
+            "mode": "iir",
+            "taps": null
+        });
+        let body = put_routing_sync(
+            &state,
+            json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": -6.0, "filter": retuned }] }),
+        )
+        .expect("retuning the filter");
+        assert_eq!(body["changed"], json!(1));
+        assert_eq!(body["cells"][0]["filter"], retuned);
+        // FIR：taps 保存并回显（本层不设计系数，设计发生在编译期）。
+        let fir = json!({
+            "kind": "high_cut",
+            "hz": 100.0,
+            "filter_type": "LR4",
+            "mode": "fir",
+            "taps": 2048
+        });
+        let body = put_routing_sync(
+            &state,
+            json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": -6.0, "filter": fir }] }),
+        )
+        .expect("an FIR filter");
+        assert_eq!(body["cells"][0]["filter"], fir);
+    }
+
+    /// ④ 非法滤波一律 **400 + 明确原因**（越界/未知枚举/未知键），且不写任何状态。
+    #[test]
+    fn put_rejects_invalid_cell_filters_with_400() {
+        let (_dir, state) = state_with_shape("put-filter-invalid", 2, 2);
+        let base = |filter: Value| json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true, "filter": filter }] });
+        let cases: Vec<(&str, Value)> = vec![
+            (
+                "hz at zero",
+                json!({ "kind": "low_cut", "hz": 0.0, "filter_type": "LR4", "mode": "iir" }),
+            ),
+            (
+                "negative hz",
+                json!({ "kind": "low_cut", "hz": -5.0, "filter_type": "LR4", "mode": "iir" }),
+            ),
+            (
+                "hz at Nyquist (48 kHz / 2)",
+                json!({ "kind": "low_cut", "hz": 24000.0, "filter_type": "LR4", "mode": "iir" }),
+            ),
+            (
+                "hz above Nyquist",
+                json!({ "kind": "low_cut", "hz": 30000.0, "filter_type": "LR4", "mode": "iir" }),
+            ),
+            (
+                "unknown kind",
+                json!({ "kind": "bandpass", "hz": 60.0, "filter_type": "LR4", "mode": "iir" }),
+            ),
+            (
+                "unknown mode",
+                json!({ "kind": "low_cut", "hz": 60.0, "filter_type": "LR4", "mode": "linear" }),
+            ),
+            (
+                "unknown filter_type",
+                json!({ "kind": "low_cut", "hz": 60.0, "filter_type": "LR9", "mode": "iir" }),
+            ),
+            (
+                "unknown filter key",
+                json!({ "kind": "low_cut", "hz": 60.0, "filter_type": "LR4", "mode": "iir", "freq": 60.0 }),
+            ),
+            (
+                "hz is not a number",
+                json!({ "kind": "low_cut", "hz": "60", "filter_type": "LR4", "mode": "iir" }),
+            ),
+        ];
+        for (label, filter) in cases {
+            let error = put_routing_sync(&state, base(filter))
+                .err()
+                .unwrap_or_else(|| panic!("{label}: must be rejected"));
+            assert_eq!(
+                error.status(),
+                StatusCode::BAD_REQUEST,
+                "{label}: {error:?}"
+            );
+            assert_eq!(error.code(), "bad_request", "{label}");
+            assert!(
+                error
+                    .field()
+                    .is_some_and(|field| field.starts_with("cells[0].filter")),
+                "{label}: the error must point at cells[0].filter, got {:?}",
+                error.field()
+            );
+            assert!(!error.message().is_empty(), "{label}: a reason is required");
+            // 失败的写不做任何状态改变（不编造“已清掉滤波”的模型）。
+            assert_eq!(state.model().version(), 0, "{label}");
+            assert!(!state.model().snapshot().exists, "{label}");
+        }
+        // 明确原因（不是只有状态码）：越界提到 Nyquist，未知枚举列出合法值。
+        let nyquist = put_routing_sync(
+            &state,
+            base(json!({ "kind": "low_cut", "hz": 30000.0, "filter_type": "LR4", "mode": "iir" })),
+        )
+        .expect_err("above Nyquist");
+        assert!(
+            nyquist.message().contains("Nyquist"),
+            "{}",
+            nyquist.message()
+        );
+        let kind = put_routing_sync(
+            &state,
+            base(json!({ "kind": "bandpass", "hz": 60.0, "filter_type": "LR4", "mode": "iir" })),
+        )
+        .expect_err("unknown kind");
+        assert!(kind.message().contains("low_cut"), "{}", kind.message());
+    }
+
+    /// ⑤ 绕过 API 直接写模型也一样：带越界频率的滤波在**编译期**报错（启动下发走同一条
+    /// 链），不会静默退化成无滤波；apply 失败时模型不被改动。
+    #[test]
+    fn invalid_filter_in_a_saved_model_fails_compilation() {
+        let (_dir, state) = state_with_shape("put-filter-compile", 2, 2);
+        put_routing_sync(
+            &state,
+            json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": -6.0 }] }),
+        )
+        .expect("baseline cell");
+        let mut model = state.model().snapshot().model;
+        model.cells[0].filter = Some(CellFilter {
+            kind: CellFilterKind::LowCut,
+            hz: 30_000.0,
+            filter_type: FilterType::Lr4,
+            mode: CrossoverMode::Iir,
+            taps: None,
+        });
+        let error = crate::model::apply_model(&state, model)
+            .expect_err("an out-of-range filter must fail compilation, not be dropped silently");
+        assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            error
+                .field()
+                .is_some_and(|field| field.starts_with("cells(c0 -> motu:0).filter")),
+            "the compile error must name the cell: field {:?}, message {:?}",
+            error.field(),
+            error.message()
+        );
+        // 失败不留半截：模型还是上一条没有滤波的格子。
+        assert!(state.model().snapshot().model.cells[0].filter.is_none());
     }
 }

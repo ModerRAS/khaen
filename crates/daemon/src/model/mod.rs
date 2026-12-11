@@ -264,6 +264,18 @@ impl FilterType {
     pub fn as_str(self) -> &'static str {
         self.designer().as_str()
     }
+
+    /// 写进 plan `FoldFilter.label` 的数值（只用于显示/审计，不参与计算）。
+    ///
+    /// 顺序就是 [`FilterType::ALL`]（与 designer 的 ALL 一致）：
+    /// LR2=0、LR4=1、LR6=2、LR8=3、BW1=4 … BW8=11。`filter_type_labels_are_stable`
+    /// 锁定这张表，改顺序会立刻红。
+    pub fn label_u8(self) -> u8 {
+        Self::ALL
+            .iter()
+            .position(|kind| *kind == self)
+            .expect("FilterType::ALL lists every variant") as u8
+    }
 }
 
 /// 分频实现模式（§v8：IIR 默认，FIR 可选）。
@@ -295,6 +307,14 @@ impl CrossoverMode {
             Self::Iir => "iir",
             Self::Fir => "fir",
         }
+    }
+
+    /// 解析模式字符串（大小写不敏感、去空白）；未知返回 None（调用方报 400）。
+    pub fn parse(text: &str) -> Option<Self> {
+        let normalized = text.trim().to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.as_str() == normalized)
     }
 }
 
@@ -475,6 +495,77 @@ pub struct StreamInfo {
     pub map: Vec<u16>,
 }
 
+/// 路由格子滤波的种类（前端契约：`low_cut` = 低切/高通，`high_cut` = 高切/低通）。
+///
+/// 与 [`CellFilter::filter_type`]/[`CellFilter::mode`] 一起构成 `cells[].filter` 的全部
+/// 设计参数；编译时设计成系数（`khaen_core::plan::FoldFilter`），**方案里只存系数**。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CellFilterKind {
+    /// 低切：切掉低频（高通）。
+    LowCut,
+    /// 高切：切掉高频（低通）。
+    HighCut,
+}
+
+impl CellFilterKind {
+    /// 全部合法种类（顺序固定）。
+    pub const ALL: [Self; 2] = [Self::LowCut, Self::HighCut];
+
+    /// 稳定字符串（API / model.json 的 `kind`）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LowCut => "low_cut",
+            Self::HighCut => "high_cut",
+        }
+    }
+
+    /// 是否高通（低切 = 保留高频，编译时 highpass = true）。
+    pub fn is_highpass(self) -> bool {
+        matches!(self, Self::LowCut)
+    }
+
+    /// 从字符串解析（只接受契约里的两个值，大小写不敏感、去空白）；未知返回 None。
+    pub fn parse(text: &str) -> Option<Self> {
+        let normalized = text.trim().to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.as_str() == normalized)
+    }
+}
+
+/// 一条路由格子上的可选滤波器（设计参数，存 model.json；编译时才设计成系数）。
+///
+/// 契约（2026-12-11）：`filter: null` 或字段缺失 = 无滤波；`taps` 只对 `mode = fir`
+/// 有意义（IIR 忽略）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CellFilter {
+    /// 低切 / 高切。
+    pub kind: CellFilterKind,
+    /// 设计截止频率（Hz；必须 > 0 且 < 采样率/2）。
+    pub hz: f64,
+    /// 滤波器族/阶（IIR 只允许 LR2/LR4/BW2/BW4；FIR 是幅频原型标签）。
+    pub filter_type: FilterType,
+    /// IIR（biquad 级联）或 FIR（抽头）。
+    pub mode: CrossoverMode,
+    /// FIR 抽头数（None = 编译默认 1024；IIR 忽略）。
+    #[serde(default)]
+    pub taps: Option<u32>,
+}
+
+impl CellFilter {
+    /// JSON 形状（GET/PUT 回执里的 `cells[].filter`；无滤波由调用方给 `null`）。
+    pub fn to_json(&self) -> Value {
+        json!({
+            "kind": self.kind.as_str(),
+            "hz": self.hz,
+            "filter_type": self.filter_type.as_str(),
+            "mode": self.mode.as_str(),
+            "taps": self.taps,
+        })
+    }
+}
+
 /// 一条路由格子（内容声道 -> 输出通道）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Cell {
@@ -493,6 +584,9 @@ pub struct Cell {
     /// 连接建立时的配置版本。
     #[serde(default)]
     pub connected_at_version: Option<u64>,
+    /// 该格子的可选滤波器（None = 无滤波；老 model.json 缺字段读成 None）。
+    #[serde(default)]
+    pub filter: Option<CellFilter>,
 }
 
 impl Cell {
@@ -1894,6 +1988,13 @@ pub fn cells_json(model: &Model) -> Value {
                     // 断开时返回最后一次连接值（不是 null，也不是 -60 假值）。
                     "gain_db": compile::round1(cell.display_gain_db()),
                     "connected": cell.connected,
+                    // filter: null = 明确无滤波（与缺键等价）；有滤波时原样回显设计参数
+                    // （hz 不取整：前端读回要比对用户输入的原值）。
+                    "filter": cell
+                        .filter
+                        .as_ref()
+                        .map(CellFilter::to_json)
+                        .unwrap_or(Value::Null),
                 })
             })
             .collect(),
@@ -2135,4 +2236,80 @@ pub fn limits_json(runtime: Option<&Runtime>) -> Value {
         "cell_gain_db_min": MIN_CELL_GAIN_DB,
         "cell_gain_db_max": MAX_CELL_GAIN_DB,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `cells[].filter` 的 JSON 形状是前端契约（kind/hz/filter_type/mode/taps）；
+    /// `filter` 缺字段或 null 都读成 None（老 model.json 不受影响）。
+    #[test]
+    fn cell_filter_serde_matches_the_frontend_contract() {
+        let cell: Cell = serde_json::from_value(serde_json::json!({
+            "in_channel": "c0",
+            "out_channel": "motu:0",
+            "gain_db": -6.0,
+            "filter": { "kind": "low_cut", "hz": 63.5, "filter_type": "LR4", "mode": "iir" }
+        }))
+        .expect("a filtered cell");
+        let filter = cell.filter.as_ref().expect("filter");
+        assert_eq!(filter.kind, CellFilterKind::LowCut);
+        assert_eq!(filter.hz, 63.5);
+        assert_eq!(filter.filter_type, FilterType::Lr4);
+        assert_eq!(filter.mode, CrossoverMode::Iir);
+        assert_eq!(filter.taps, None);
+        assert_eq!(
+            filter.to_json(),
+            serde_json::json!({
+                "kind": "low_cut",
+                "hz": 63.5,
+                "filter_type": "LR4",
+                "mode": "iir",
+                "taps": null
+            })
+        );
+        // 反向取值：high_cut + fir + taps。
+        let cell: Cell = serde_json::from_value(serde_json::json!({
+            "in_channel": "c0",
+            "out_channel": "motu:0",
+            "gain_db": 0.0,
+            "filter": { "kind": "high_cut", "hz": 100.0, "filter_type": "BW4", "mode": "fir", "taps": 2048 }
+        }))
+        .expect("an FIR cell");
+        let filter = cell.filter.as_ref().expect("filter");
+        assert_eq!(filter.kind, CellFilterKind::HighCut);
+        assert_eq!(filter.filter_type, FilterType::Bw4);
+        assert_eq!(filter.mode, CrossoverMode::Fir);
+        assert_eq!(filter.taps, Some(2048));
+        // 缺字段与 null 等价。
+        for cell_json in [
+            serde_json::json!({ "in_channel": "c0", "out_channel": "motu:0", "gain_db": 0.0 }),
+            serde_json::json!({ "in_channel": "c0", "out_channel": "motu:0", "gain_db": 0.0, "filter": null }),
+        ] {
+            let cell: Cell = serde_json::from_value(cell_json).expect("an unfiltered cell");
+            assert!(cell.filter.is_none());
+        }
+    }
+
+    /// `FoldFilter.label` 的数值表（只用于显示/审计）：改动 FilterType 顺序会立刻红。
+    #[test]
+    fn filter_type_labels_are_stable() {
+        let labels: Vec<u8> = FilterType::ALL.iter().map(|kind| kind.label_u8()).collect();
+        assert_eq!(labels, vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(FilterType::Lr2.label_u8(), 0);
+        assert_eq!(FilterType::Lr4.label_u8(), 1);
+        assert_eq!(FilterType::Bw8.label_u8(), 11);
+        // as_str / parse 往返（API 与 model.json 用同一套字符串）。
+        for kind in FilterType::ALL {
+            assert_eq!(FilterType::parse(kind.as_str()), Some(kind));
+        }
+        assert_eq!(
+            CellFilterKind::parse(" low_cut "),
+            Some(CellFilterKind::LowCut)
+        );
+        assert_eq!(CellFilterKind::parse("BANDPASS"), None);
+        assert_eq!(CrossoverMode::parse("FIR"), Some(CrossoverMode::Fir));
+        assert_eq!(CrossoverMode::parse("hybrid"), None);
+    }
 }

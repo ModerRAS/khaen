@@ -4,7 +4,7 @@
 //!
 //! WebUI 的契约（HANDOFF/20261201-khaen-webui-redesign/API-SPEC.md §2/§3）用
 //! “内容声道 -> 输出通道”的路由格子（cells）表达混音，而 ABI v3 只存：
-//! content 折叠表（src/dst/线性增益）、crossover 系数、matrix 系数、protection
+//! content 折叠表（src/dst/线性增益 + 可选交点滤波器系数）、crossover 系数、matrix 系数、protection
 //! （delay 样本 / polarity ±1 / gain_db / PEQ）、routing（lane -> DAC）。
 //! 设计参数（hpf_hz / hpf_type / lpf_hz / lpf_type / 用户 delay_ms）不进方案文件，
 //! 只存在 daemon 的 model.json（§3.14）；因此“模型是唯一真相，plan 是它的编译产物”。
@@ -15,6 +15,9 @@
 //!   与 protection 的 lanes 都是 DAC 数。这样 folds 能表达“任意输入 -> 任意输出”。
 //! - folds 的增益是线性倍数：10^(gain_db/20)；src < content.in_channels；
 //!   connected=false 的格子不产生 fold（该 lane 少一路输入；全空则静音）。
+//! - 交点上可选的滤波器（`cell.filter`）在编译期设计成系数：低切 -> 高通、高切 -> 低通；
+//!   IIR 写 biquad 级联（LR2/LR4/BW2/BW4），FIR 写抽头（filter_type 只作标签）；设计失败
+//!   （频率越界 / 不支持的族阶 / 抽头越界 / 系数不稳定）直接编译报错，绝不静默直通。
 //! - folds 的 src 是输入总线槽位，由 content 通道的 stream_id + channel_in_stream
 //!   按当前 AES67 流顺序折算：优先用流自带的 map[RTP 声道]（RTP 声道 -> 总线槽位，
 //!   见 khaen_host::aes67_settings），没有就退回“前面各流 channels 之和 + channel_in_stream”。
@@ -38,16 +41,18 @@
 use std::collections::BTreeMap;
 
 use khaen_core::plan::{
-    ContentSection, CrossoverFilter, CrossoverSection, Fold, MatrixSection, PeqSection, Plan,
-    ProtectionEntry, ProtectionSection, RoutingSection,
+    ContentSection, CrossoverFilter, CrossoverSection, Fold, FoldFilter, FoldFilterKind,
+    FoldFilterMode, MatrixSection, PeqSection, Plan, ProtectionEntry, ProtectionSection,
+    RoutingSection,
 };
 use khaen_host::admission::AdmissionLimits;
 use khaen_host::sha256_hex;
 
 use super::calibration::CalibrationEq;
 use super::{
-    Channel, ContentChannel, CrossoverMode, Design, FilterType, Model, StreamInfo,
-    MAX_DAC_CHANNELS, MAX_INPUT_CHANNELS, MAX_LANES, MAX_OUTPUT_CHANNELS, MAX_PLAN_BYTES,
+    CellFilter, CellFilterKind, Channel, ContentChannel, CrossoverMode, Design, FilterType, Model,
+    StreamInfo, MAX_DAC_CHANNELS, MAX_INPUT_CHANNELS, MAX_LANES, MAX_OUTPUT_CHANNELS,
+    MAX_PLAN_BYTES,
 };
 
 /// crossover taps 的工程默认值（48 kHz 下 10.6 ms 群延迟）。
@@ -558,11 +563,21 @@ fn compile_content(
                 ),
             ));
         }
+        // 格子滤波：设计参数 -> 系数（失败即编译报错，绝不静默退化成无滤波）。
+        let field = format!("cells({} -> {})", cell.in_channel, cell.out_channel);
+        let filter = match &cell.filter {
+            Some(spec) => Some(compile_cell_filter(
+                spec,
+                config.sample_rate,
+                &format!("{field}.filter"),
+            )?),
+            None => None,
+        };
         folds.push(Fold {
             src,
             dst: channel.index,
             gain: db_to_linear(cell.gain_db),
-            filter: None,
+            filter,
         });
     }
     let count = folds.len();
@@ -574,6 +589,95 @@ fn compile_content(
         },
         count,
     ))
+}
+
+/// 一条格子滤波：模型里的设计参数 -> ABI v3 [`FoldFilter`] 系数。
+///
+/// **存系数，不存设计参数**（见 `khaen_core::plan::FoldFilter` 的说明）：daemon 是唯一
+/// 设计方，引擎只按系数跑。设计失败（频率越界、IIR 不支持的族/阶、抽头越界、系数
+/// 不稳定）一律**编译报错**，绝不退化成“无滤波”——界面设了低切但引擎悄悄直通是
+/// 最难查的那类问题。
+fn compile_cell_filter(
+    spec: &CellFilter,
+    sample_rate: u32,
+    field: &str,
+) -> Result<FoldFilter, CompileError> {
+    let fs = f64::from(sample_rate);
+    let hz = spec.hz;
+    if !hz.is_finite() || !(hz > 0.0 && hz < fs / 2.0) {
+        return Err(CompileError::range(
+            format!("{field}.hz"),
+            format!(
+                "filter frequency {hz} Hz must be inside 0..{} Hz (Nyquist at {sample_rate} Hz)",
+                fs / 2.0
+            ),
+        ));
+    }
+    let highpass = spec.kind.is_highpass();
+    let label = spec.filter_type.label_u8();
+    let (mode, sections, taps) = match spec.mode {
+        CrossoverMode::Iir => {
+            let stages = iir_stages(spec.filter_type).ok_or_else(|| {
+                CompileError::range(
+                    format!("{field}.filter_type"),
+                    iir_type_message(spec.filter_type),
+                )
+            })?;
+            let mut sections = Vec::with_capacity(stages.len());
+            for stage in stages {
+                let section = stage
+                    .build(hz, fs, highpass)
+                    .map_err(|message| CompileError::crossover(format!("{field}.hz"), message))?;
+                check_fold_filter_stable(&section, field)?;
+                sections.push(section);
+            }
+            (FoldFilterMode::Iir, sections, Vec::new())
+        }
+        CrossoverMode::Fir => {
+            let taps = spec.taps.unwrap_or(DEFAULT_CROSSOVER_TAPS);
+            if !(MIN_CROSSOVER_TAPS..=MAX_CROSSOVER_TAPS).contains(&taps) {
+                return Err(CompileError::range(
+                    format!("{field}.taps"),
+                    format!(
+                        "taps {taps} is outside {MIN_CROSSOVER_TAPS}..={MAX_CROSSOVER_TAPS} (the runtime convolution-kernel limit)"
+                    ),
+                ));
+            }
+            let taps = taps as usize;
+            let coeffs = if highpass {
+                fir_highpass(taps, hz, fs)?
+            } else {
+                fir_lowpass(taps, hz, fs)?
+            };
+            (FoldFilterMode::Fir, Vec::new(), coeffs)
+        }
+    };
+    Ok(FoldFilter {
+        kind: match spec.kind {
+            CellFilterKind::LowCut => FoldFilterKind::LowCut,
+            CellFilterKind::HighCut => FoldFilterKind::HighCut,
+        },
+        mode,
+        label,
+        hz: hz as f32,
+        sections,
+        taps,
+    })
+}
+
+/// 格子滤波 biquad 的稳定性自检（判据与 [`check_stable`] 相同，字段路径是格子）。
+fn check_fold_filter_stable(section: &PeqSection, field: &str) -> Result<(), CompileError> {
+    let a1 = f64::from(section.a1.abs());
+    let a2 = f64::from(section.a2.abs());
+    if !(a2 < 1.0 && a1 < 1.0 + a2) {
+        return Err(CompileError::range(
+            format!("{field}.hz"),
+            format!(
+                "generated biquad is unstable (|a1| = {a1}, |a2| = {a2}); refusing to send a self-oscillating filter"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// 内容声道 -> 输入总线槽位（先按流表 map，再按流顺序折算）。
@@ -1467,7 +1571,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::model::{CrossoverMode, Design, FilterType, Model, Source};
+    use crate::model::{
+        CellFilter, CellFilterKind, CrossoverMode, Design, FilterType, Model, Source,
+    };
 
     fn design(mode: CrossoverMode, hpf: FilterType, lpf: FilterType) -> Design {
         Design {
@@ -1724,6 +1830,7 @@ mod tests {
             connected: true,
             last_connected_gain_db: Some(0.0),
             connected_at_version: Some(1),
+            filter: None,
         }];
         let config = CompileConfig {
             block_frames: 128,
@@ -1793,5 +1900,251 @@ mod tests {
         let (_, plans) =
             compile_lanes(&model, &config, 2, Some(&stable_lanes)).expect("stable band is fine");
         assert_eq!(plans[0].peq.len(), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // 路由格子滤波（T308）：设计参数 -> FoldFilter 系数
+    // -----------------------------------------------------------------------
+
+    /// 一条格子（c0 -> motu:1，-6 dB）的模型 + 编译配置；`filter` 就是被测对象。
+    fn model_with_cell_filter(filter: Option<CellFilter>) -> (Model, CompileConfig) {
+        let mut model = Model::empty(2);
+        model.content = vec![ContentChannel {
+            id: "c0".to_string(),
+            label: "L".to_string(),
+            stream_id: "aes67-1".to_string(),
+            channel_in_stream: 0,
+        }];
+        model.cells = vec![crate::model::Cell {
+            in_channel: "c0".to_string(),
+            out_channel: "motu:1".to_string(),
+            gain_db: -6.0,
+            connected: true,
+            last_connected_gain_db: Some(-6.0),
+            connected_at_version: Some(1),
+            filter,
+        }];
+        let config = CompileConfig {
+            block_frames: 128,
+            sample_rate: 48_000,
+            input_channels: 2,
+            dac_channels: 2,
+            streams: vec![StreamInfo {
+                id: "aes67-1".to_string(),
+                group: "239.69.1.1".to_string(),
+                port: 5_004,
+                payload_type: 98,
+                channels: 2,
+                map: vec![0, 1],
+            }],
+            calibration: None,
+        };
+        (model, config)
+    }
+
+    /// 级联 biquad 在某个频率的幅度响应（dB）。
+    fn cascade_db(sections: &[PeqSection], hz: f64, fs: f64) -> f64 {
+        sections
+            .iter()
+            .map(|section| biquad_db(section, hz, fs))
+            .sum()
+    }
+
+    /// 从 ABI v3 字节里取出 content 区段（kind 1）的 payload（用于逐字节锁线格式）。
+    fn content_section_payload(bytes: &[u8]) -> &[u8] {
+        let table_offset =
+            u64::from_le_bytes(bytes[20..28].try_into().expect("table offset")) as usize;
+        let count = usize::from(u16::from_le_bytes(
+            bytes[table_offset..table_offset + 2]
+                .try_into()
+                .expect("section count"),
+        ));
+        for index in 0..count {
+            let base = table_offset + 2 + index * 22;
+            let kind = u16::from_le_bytes(bytes[base..base + 2].try_into().expect("kind"));
+            if kind != 1 {
+                continue;
+            }
+            let offset =
+                u64::from_le_bytes(bytes[base + 2..base + 10].try_into().expect("offset")) as usize;
+            let length = u64::from_le_bytes(bytes[base + 10..base + 18].try_into().expect("length"))
+                as usize;
+            return &bytes[offset..offset + length];
+        }
+        panic!("the compiled plan has no content section");
+    }
+
+    /// ① 带滤波的格子：`Fold.filter = Some`，IIR 填 biquad 段、taps 空。
+    ///
+    /// 低切 = 高通：80 Hz 处约 -3 dB（LR4 的每一支），20 Hz 处被压下、1 kHz 直通。
+    #[test]
+    fn iir_cell_filter_is_designed_into_the_fold() {
+        let (model, config) = model_with_cell_filter(Some(CellFilter {
+            kind: CellFilterKind::LowCut,
+            hz: 80.0,
+            filter_type: FilterType::Lr4,
+            mode: CrossoverMode::Iir,
+            taps: None,
+        }));
+        let compiled = compile(&model, &config).expect("a filtered cell must compile");
+        let fold = &compiled.plan.content.as_ref().expect("content").folds[0];
+        assert_eq!((fold.src, fold.dst), (0, 1));
+        let filter = fold
+            .filter
+            .as_ref()
+            .expect("the cell filter must reach the fold");
+        assert_eq!(filter.kind, FoldFilterKind::LowCut);
+        assert_eq!(filter.mode, FoldFilterMode::Iir);
+        assert_eq!(filter.hz, 80.0);
+        assert_eq!(filter.label, FilterType::Lr4.label_u8());
+        assert_eq!(filter.sections.len(), 2, "LR4 = two biquads");
+        assert!(filter.taps.is_empty(), "IIR folds carry no FIR taps");
+        let at_fc = cascade_db(&filter.sections, 80.0, 48_000.0);
+        assert!(
+            (at_fc + 6.02).abs() < 0.2,
+            "an LR4 high-pass is -6 dB at fc (two -3 dB biquads), got {at_fc} dB"
+        );
+        let low = cascade_db(&filter.sections, 20.0, 48_000.0);
+        assert!(
+            low < -5.0,
+            "20 Hz must be cut by the low-cut filter, got {low} dB"
+        );
+        let high = cascade_db(&filter.sections, 1_000.0, 48_000.0);
+        assert!(high.abs() < 0.1, "1 kHz must pass, got {high} dB");
+    }
+
+    /// ① FIR：`mode = fir` 填抽头、sections 空；高切 = 低通，直流增益约 1。
+    #[test]
+    fn fir_cell_filter_is_designed_into_the_fold() {
+        let (model, config) = model_with_cell_filter(Some(CellFilter {
+            kind: CellFilterKind::HighCut,
+            hz: 100.0,
+            filter_type: FilterType::Lr4,
+            mode: CrossoverMode::Fir,
+            taps: Some(256),
+        }));
+        let compiled = compile(&model, &config).expect("a filtered cell must compile");
+        let fold = &compiled.plan.content.as_ref().expect("content").folds[0];
+        let filter = fold.filter.as_ref().expect("fold filter");
+        assert_eq!(filter.kind, FoldFilterKind::HighCut);
+        assert_eq!(filter.mode, FoldFilterMode::Fir);
+        assert!(filter.sections.is_empty(), "FIR folds carry no biquads");
+        assert_eq!(filter.taps.len(), 256);
+        let dc: f64 = filter.taps.iter().map(|tap| f64::from(*tap)).sum();
+        assert!(
+            (dc - 1.0).abs() < 0.01,
+            "a low-pass FIR must keep DC, got {dc}"
+        );
+    }
+
+    /// ② 无滤波的格子：`Fold.filter = None`，content 区段仍是 v3 的 6 + 8n 字节
+    /// （fold = src u16 + dst u16 + gain f32 —— 与加 filter 字段前**逐字节一致**）。
+    #[test]
+    fn unfiltered_cell_stays_byte_identical_to_the_v3_wire_format() {
+        let (model, config) = model_with_cell_filter(None);
+        let compiled = compile(&model, &config).expect("compile without filter");
+        let fold = &compiled.plan.content.as_ref().expect("content").folds[0];
+        assert_eq!(fold.filter, None);
+        let payload = content_section_payload(&compiled.bytes);
+        assert_eq!(
+            payload.len(),
+            6 + 8,
+            "content section = 6-byte header + 8 bytes per fold"
+        );
+        assert_eq!(u16::from_le_bytes([payload[0], payload[1]]), 2);
+        assert_eq!(u16::from_le_bytes([payload[2], payload[3]]), 2);
+        assert_eq!(u16::from_le_bytes([payload[4], payload[5]]), 1);
+        assert_eq!(u16::from_le_bytes([payload[6], payload[7]]), 0);
+        assert_eq!(u16::from_le_bytes([payload[8], payload[9]]), 1);
+        let gain = f32::from_le_bytes([payload[10], payload[11], payload[12], payload[13]]);
+        assert_eq!(gain, db_to_linear(-6.0));
+        // 规范编码幂等：decode(encode(model)) 再 encode 仍是同一串字节。
+        let decoded = Plan::decode(&compiled.bytes).expect("decode");
+        assert_eq!(
+            decoded.content.as_ref().expect("content").folds[0].filter,
+            None
+        );
+        assert_eq!(decoded.encode_checked().expect("encode"), compiled.bytes);
+    }
+
+    /// ⑤ 设计失败必须编译报错，不许把带滤波的格子静默编成“无滤波直通”。
+    #[test]
+    fn cell_filter_design_failure_is_a_compile_error() {
+        let cases = [
+            (
+                "hz at zero",
+                CellFilter {
+                    kind: CellFilterKind::LowCut,
+                    hz: 0.0,
+                    filter_type: FilterType::Lr4,
+                    mode: CrossoverMode::Iir,
+                    taps: None,
+                },
+            ),
+            (
+                "hz at Nyquist",
+                CellFilter {
+                    kind: CellFilterKind::HighCut,
+                    hz: 24_000.0,
+                    filter_type: FilterType::Bw4,
+                    mode: CrossoverMode::Iir,
+                    taps: None,
+                },
+            ),
+            (
+                "IIR cannot express LR8",
+                CellFilter {
+                    kind: CellFilterKind::LowCut,
+                    hz: 100.0,
+                    filter_type: FilterType::Lr8,
+                    mode: CrossoverMode::Iir,
+                    taps: None,
+                },
+            ),
+            (
+                "FIR taps below the minimum",
+                CellFilter {
+                    kind: CellFilterKind::LowCut,
+                    hz: 100.0,
+                    filter_type: FilterType::Lr4,
+                    mode: CrossoverMode::Fir,
+                    taps: Some(2),
+                },
+            ),
+        ];
+        for (label, filter) in cases {
+            let (model, config) = model_with_cell_filter(Some(filter));
+            let error = compile(&model, &config)
+                .err()
+                .unwrap_or_else(|| panic!("{label}: the design failure must be a compile error"));
+            let field = error.field.as_deref().unwrap_or_default();
+            assert!(
+                field.starts_with("cells(c0 -> motu:1).filter"),
+                "{label}: unexpected error field {field:?} ({error:?})"
+            );
+        }
+    }
+
+    /// IIR 模式下 BW2 正常可编（一个 biquad），证明“拒绝 LR8”不是把所有类型都拒了。
+    #[test]
+    fn iir_cell_filter_accepts_butterworth_families() {
+        let (model, config) = model_with_cell_filter(Some(CellFilter {
+            kind: CellFilterKind::HighCut,
+            hz: 1_000.0,
+            filter_type: FilterType::Bw2,
+            mode: CrossoverMode::Iir,
+            taps: None,
+        }));
+        let compiled = compile(&model, &config).expect("BW2 IIR must compile");
+        let filter = compiled.plan.content.as_ref().expect("content").folds[0]
+            .filter
+            .as_ref()
+            .expect("fold filter");
+        assert_eq!(filter.sections.len(), 1);
+        let at_fc = cascade_db(&filter.sections, 1_000.0, 48_000.0);
+        assert!(
+            (at_fc + 3.01).abs() < 0.05,
+            "BW2 low-pass is -3 dB at fc, got {at_fc} dB"
+        );
     }
 }
