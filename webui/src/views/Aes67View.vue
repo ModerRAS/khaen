@@ -115,41 +115,87 @@ function mapText(stream: Aes67StreamSettings): string {
   return stream.map.join(',')
 }
 
-function setMap(stream: Aes67StreamSettings, text: string): void {
-  const parts = text
-    .split(',')
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0)
+/** 输入总线宽度（槽位上限 = 宽度-1）；/api/status 没上报就是未知，不补 22。 */
+const busWidth = computed<number | null>(() => {
+  const channels = statusState.data?.format.channels
+  return typeof channels === 'number' && channels > 0 ? channels : null
+})
+
+const slotRangeHint = computed<string>(() => {
+  const width = busWidth.value
+  return width === null
+    ? t('aes67Page.slotRangeUnknown')
+    : t('aes67Page.slotRangeHint', { max: width - 1, bus: width })
+})
+
+/** 通道映射输入框的原始文本（允许中间态非法，不静默吞掉）。 */
+const mapDraftText = ref('')
+const mapInputError = ref<string | null>(null)
+
+/** 新增流时找第一段连续空闲槽位（不拿自己的 map 推起点——修「槽位一路漂移」）。 */
+function findFreeStart(channels: number, except: Aes67StreamSettings | null = null): number {
+  const width = busWidth.value
+  const used = new Set<number>()
+  for (const stream of draft.streams) {
+    if (stream === except) continue
+    for (const slot of stream.map) used.add(slot)
+  }
+  const limit = width === null ? 128 : Math.max(0, width - channels)
+  for (let start = 0; start <= limit; start += 1) {
+    let free = true
+    for (let offset = 0; offset < channels; offset += 1) {
+      if (used.has(start + offset)) {
+        free = false
+        break
+      }
+    }
+    if (free) return start
+  }
+  let max = 0
+  for (const slot of used) if (slot >= max) max = slot + 1
+  return max
+}
+
+function setMap(stream: Aes67StreamSettings, slots: number[]): void {
+  stream.map = slots
+  mapDraftText.value = slots.join(',')
+  mapInputError.value = null
+}
+
+/** 改声道数：保留这条流自己的首槽位，只延长/截断，绝不重新找起点。 */
+function onChannelsChange(stream: Aes67StreamSettings, value: number | undefined): void {
+  const channels = typeof value === 'number' && Number.isFinite(value) ? Math.max(1, Math.trunc(value)) : 1
+  stream.channels = channels
+  mapInputError.value = null
+  if (stream.map.length === channels) {
+    mapDraftText.value = mapText(stream)
+    return
+  }
+  const start = stream.map.length > 0 ? stream.map[0] : findFreeStart(channels, stream)
+  setMap(stream, Array.from({ length: channels }, (_, index) => start + index))
+}
+
+/** 输入框里的文本：非法字符立刻高亮（不静默丢弃），合法才写回草稿。 */
+function onMapTextChange(text: string): void {
+  const stream = selectedStream.value
+  mapDraftText.value = text
+  if (stream === null) return
+  if (!/^[0-9,\s]*$/.test(text)) {
+    mapInputError.value = t('aes67Page.mapSyntaxError')
+    return
+  }
+  const parts = text.split(',').map((part) => part.trim()).filter((part) => part.length > 0)
   const slots: number[] = []
   for (const part of parts) {
     const slot = Number(part)
     if (!Number.isInteger(slot) || slot < 0) {
+      mapInputError.value = t('aes67Page.mapSyntaxError')
       return
     }
     slots.push(slot)
   }
+  mapInputError.value = null
   stream.map = slots
-}
-
-function onChannelsChange(stream: Aes67StreamSettings, value: number | undefined): void {
-  const channels = typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : 1
-  stream.channels = channels
-  if (stream.map.length !== channels) {
-    const start = nextSlot()
-    stream.map = Array.from({ length: channels }, (_, index) => start + index)
-  }
-}
-
-function nextSlot(): number {
-  let slot = 0
-  for (const stream of draft.streams) {
-    for (const value of stream.map) {
-      if (Number.isInteger(value) && value >= slot) {
-        slot = value + 1
-      }
-    }
-  }
-  return slot
 }
 
 /** 当前选中的流（原型是「点表格行 → 下方参数跟着变」）。 */
@@ -166,6 +212,17 @@ watch(
       selectedIndex.value = length === 0 ? 0 : length - 1
     }
   }
+)
+
+/** 切换流/映射被程序改写时同步输入框；用户正在输入的非法文本不受影响。 */
+watch(
+  [selectedIndex, () => draft.streams.map((stream) => stream.map.join(',')).join('|')],
+  () => {
+    const stream = selectedStream.value
+    mapDraftText.value = stream === null ? '' : mapText(stream)
+    mapInputError.value = null
+  },
+  { immediate: true }
 )
 
 /**
@@ -292,6 +349,36 @@ const sapCounters = computed<string>(() => {
   })
 })
 
+/**
+ * 单条流的本地校验：长度、重复、越界（对照 /api/status 的输入总线宽度）。
+ * 用内联红字显示，并在应用前挡住，不等 daemon 返回 400。
+ */
+function streamProblem(stream: Aes67StreamSettings): string | null {
+  if (stream.map.length !== stream.channels) {
+    return t('aes67Page.mapLengthMismatch', { count: stream.map.length, channels: stream.channels })
+  }
+  const seen = new Set<number>()
+  for (const slot of stream.map) {
+    if (!Number.isInteger(slot) || slot < 0) {
+      return t('aes67Page.mapSyntaxError')
+    }
+    if (seen.has(slot)) {
+      return t('aes67Page.mapDupSlot', { slot })
+    }
+    seen.add(slot)
+    const width = busWidth.value
+    if (width !== null && slot >= width) {
+      return t('aes67Page.slotOutOfRange', { slot, max: width - 1, bus: width })
+    }
+  }
+  return null
+}
+
+const selectedStreamProblem = computed<string | null>(() => {
+  const stream = selectedStream.value
+  return stream === null ? null : streamProblem(stream)
+})
+
 const validationErrors = computed(() => localErrors())
 
 const draftChanged = computed(() => {
@@ -308,7 +395,7 @@ function addStream(): void {
     port: 5004,
     payload_type: 96,
     channels: 2,
-    map: [nextSlot(), nextSlot() + 1],
+    map: [findFreeStart(2), findFreeStart(2) + 1],
     jitter_frames: null,
     name: null
   })
@@ -328,7 +415,7 @@ function addFromSap(session: Aes67SapSession): void {
   const port = typeof profile?.port === 'number' ? profile.port : 5004
   const payloadType = typeof profile?.payload_type === 'number' ? profile.payload_type : 96
   const channels = typeof profile?.channels === 'number' ? profile.channels : 2
-  const start = nextSlot()
+  const start = findFreeStart(channels)
   draft.streams.push({
     group: destination ?? '239.69.0.1',
     port,
@@ -355,7 +442,14 @@ function issueText(issue: Aes67Issue): string {
 }
 
 function localErrors(): string[] {
-  return validateSettings(draft).map(issueText)
+  const errors = validateSettings(draft).map(issueText)
+  draft.streams.forEach((stream, index) => {
+    const problem = streamProblem(stream)
+    if (problem !== null) {
+      errors.push(t('aes67Page.streamPrefix', { index: index + 1 }) + problem)
+    }
+  })
+  return errors
 }
 
 async function save(apply: boolean): Promise<void> {
@@ -399,6 +493,11 @@ async function save(apply: boolean): Promise<void> {
 }
 
 const applyAllowed = computed(() => snapshot.value?.apply.allowed === true)
+
+/** 本地校验不通过就禁用「保存并应用」，不把越界映射发给 daemon。 */
+const applyBlocked = computed(
+  () => saving.value || !applyAllowed.value || validationErrors.value.length > 0
+)
 
 </script>
 
@@ -508,18 +607,21 @@ const applyAllowed = computed(() => snapshot.value?.apply.allowed === true)
                 @update:model-value="(value: number | undefined) => onChannelsChange(selectedStream as Aes67StreamSettings, value)"
               />
             </label>
-            <label>
+            <label class="map-field" :class="{ 'has-error': mapInputError !== null || selectedStreamProblem !== null }">
               <span>{{ t('aes67Page.map') }}</span>
               <el-input
-                :model-value="mapText(selectedStream)"
+                v-model="mapDraftText"
                 placeholder="0,1,2,3"
-                @update:model-value="(value: string) => setMap(selectedStream as Aes67StreamSettings, value)"
+                @update:model-value="onMapTextChange"
               />
+              <p v-if="mapInputError !== null" class="field-error" role="alert">{{ mapInputError }}</p>
+              <p v-else-if="selectedStreamProblem !== null" class="field-error" role="alert">{{ selectedStreamProblem }}</p>
+              <p v-else class="k-small k-dim field-hint">{{ slotRangeHint }}</p>
             </label>
           </div>
 
           <div class="k-row actions">
-            <button class="k-btn primary" type="button" :disabled="saving || !applyAllowed" @click="save(true)">
+            <button class="k-btn primary" type="button" :disabled="applyBlocked" @click="save(true)">
               {{ saving ? t('common.loading') : t('aes67Page.applyHot') }}
             </button>
             <button class="k-btn ghost" type="button" :disabled="draft.streams.length <= 1" @click="removeSelected">
@@ -594,6 +696,18 @@ const applyAllowed = computed(() => snapshot.value?.apply.allowed === true)
 </template>
 
 <style scoped>
+.field-error {
+  margin: 4px 0 0;
+  color: var(--khaen-danger);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.field-hint {
+  margin: 4px 0 0;
+}
+.map-field.has-error :deep(.el-input__wrapper) {
+  box-shadow: 0 0 0 1px var(--khaen-danger) inset;
+}
 .aes67-page {
   display: flex;
   flex-direction: column;

@@ -87,6 +87,13 @@ export default {
       mapLength: '第 {index} 路：映射表长度必须等于声道数',
       mapEntries: '第 {index} 路：映射目标必须是非负整数',
       duplicateEndpoint: '第 {index} 路：与前面某一路重复使用了 {endpoint}'
-    }
+    },
+    slotRangeHint: '合法槽位 0–{max}（输入总线 {bus} 声道）',
+    slotRangeUnknown: '输入总线宽度未知（/api/status 未上报），暂只校验数字格式',
+    slotOutOfRange: '槽位 {slot} 越界：合法范围 0–{max}（输入总线 {bus} 声道）',
+    mapLengthMismatch: '映射填了 {count} 个槽位，但声道数是 {channels}（必须一致）',
+    mapDupSlot: '槽位 {slot} 重复',
+    mapSyntaxError: '通道映射只能填非负整数，用逗号分隔（例：0,1,2,3）',
+    streamPrefix: '第 {index} 路：'
   }
 }

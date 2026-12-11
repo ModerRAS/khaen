@@ -474,6 +474,33 @@ const server = createServer(async (request, response) => {
     })
     return
   }
+  if (url.pathname === '/api/aes67/input' && request.method === 'PUT') {
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    let body = {}
+    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { body = {} }
+    const apply = body?.apply === true
+    const config = body?.config ?? { schema: 'khaen-aes67-input/v1', streams: [] }
+    const fixture = API['/api/aes67/input']
+    fixture.config = config
+    fixture.validation = { ok: true, errors: [] }
+    fixture.sha256 = 'mock-' + String(config.streams?.length ?? 0)
+    json(response, {
+      ok: true,
+      schema: 'khaen-aes67-input/v1',
+      saved: true,
+      changed: true,
+      requested_apply: apply,
+      applied: false,
+      path: fixture.path,
+      sha256: fixture.sha256,
+      config,
+      validation: { ok: true, errors: [] },
+      restart: null,
+      reason: apply ? 'preview: hot reload simulated, rt-host not restarted' : null
+    })
+    return
+  }
   if (url.pathname === '/api/system/engine' && request.method === 'POST') {
     // POST /api/system/engine {action:'start'|'stop'} —— daemon f27703e 契约；403 表示策略未开
     const chunks = []

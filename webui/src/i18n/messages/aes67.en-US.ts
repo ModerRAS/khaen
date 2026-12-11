@@ -87,6 +87,13 @@ export default {
       mapLength: 'stream {index}: map length must equal channels',
       mapEntries: 'stream {index}: map entries must be non-negative integers',
       duplicateEndpoint: 'stream {index}: reuses the endpoint {endpoint}'
-    }
+    },
+    slotRangeHint: 'valid slots 0–{max} (input bus is {bus} channels)',
+    slotRangeUnknown: 'input bus width unknown (/api/status has not reported it); only digit format is checked for now',
+    slotOutOfRange: 'slot {slot} is out of range: valid 0–{max} (input bus is {bus} channels)',
+    mapLengthMismatch: 'map has {count} slots but channels is {channels} (they must match)',
+    mapDupSlot: 'slot {slot} appears more than once',
+    mapSyntaxError: 'channel map accepts non-negative integers separated by commas (e.g. 0,1,2,3)',
+    streamPrefix: 'stream {index}: '
   }
 }
