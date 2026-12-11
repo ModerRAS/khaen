@@ -147,6 +147,10 @@ fn main() {
         run_banddecay(&args);
         return;
     }
+    if args.len() > 1 && args[1] == "spec" {
+        run_spec(&args);
+        return;
+    }
     if args.len() > 1 && args[1] == "irenv" {
         run_irenv(&args);
         return;
@@ -913,6 +917,45 @@ fn run_banddecay(args: &[String]) {
     }
 }
 
+// ===== 打印 IR 在指定频率区间的幅度谱（找凹陷）=====
+fn run_spec(args: &[String]) {
+    // 末尾两个参数是频率范围，其余是文件
+    if args.len() < 5 {
+        println!("用法: core.exe spec <a.f64> [b.f64 ...] <f1> <f2>");
+        return;
+    }
+    let f1: f64 = args[args.len() - 2].parse().unwrap_or(100.0);
+    let f2: f64 = args[args.len() - 1].parse().unwrap_or(200.0);
+    let files = &args[2..args.len() - 2];
+    let nfft = 1usize << 16;
+    let f = Fft::new(nfft);
+    let names: Vec<String> = files.iter()
+        .map(|p| std::path::Path::new(p).file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string())
+        .collect();
+    let specs: Vec<Vec<f64>> = files.iter().map(|p| {
+        let x = read_f64(p);
+        let mut buf = vec![0.0f64; nfft];
+        let n = x.len().min(nfft);
+        buf[..n].copy_from_slice(&x[..n]);
+        // 加汉宁窗减少泄漏
+        for i in 0..n {
+            let w = 0.5 - 0.5 * (2.0 * PI * i as f64 / (n - 1) as f64).cos();
+            buf[i] *= w;
+        }
+        let sp = f.forward_real(&buf);
+        (0..nfft / 2 + 1).map(|k| 10.0 * ((sp[k].0 * sp[k].0 + sp[k].1 * sp[k].1) + 1e-300).log10()).collect()
+    }).collect();
+    println!();
+    println!("{:<8} {}", "Hz", names.iter().map(|n| format!("{:>12}", n)).collect::<Vec<_>>().join(""));
+    let mut fq = f1;
+    while fq <= f2 {
+        let bin = (fq * nfft as f64 / FS).round() as usize;
+        let row: Vec<String> = specs.iter().map(|s| format!("{:>12.1}", s[bin])).collect();
+        println!("{:<8.1} {}", fq, row.join(""));
+        fq += 2.0;
+    }
+}
+
 // ===== 两条冲激响应的能量包络对比 =====
 fn run_irenv(args: &[String]) {
     let a = read_f64(&args[2]);
@@ -950,13 +993,13 @@ fn run_waterfall(args: &[String]) {
     let outdir = format!("{}/out", ROOT);
     let sweep = read_npy_f64(&format!("{}/sweep_dec2.npy", ROOT));
     let w_len = 2880usize; // 60 ms 汉宁窗
-    let nfft = 8192usize;
+    let nfft = 32768usize; // df≈1.46 Hz，便于做 1/3 倍频程能量平均
     let hop = 960usize; // 20 ms（REW 习惯：时间窗 300 ms）
     let nsl = 16usize; // 0..300 ms
     let nf_bins = 64usize;
     let f = Fft::new(nfft);
     let freqs: Vec<f64> = (0..nf_bins)
-        .map(|k| 40.0 + k as f64 * (250.0 - 40.0) / (nf_bins - 1) as f64)
+        .map(|k| 40.0 + k as f64 * (210.0 - 40.0) / (nf_bins - 1) as f64)
         .collect();
     let sw = bandpass(&sweep, 40.0, 240.0, 8193, FS);
     let rms_sw = rms(&sw);
@@ -1020,17 +1063,30 @@ fn run_waterfall(args: &[String]) {
                 }
             }
             let sp = f.forward_real(&buf);
+            // 1/3 倍频程能量平均：单根 bin 的窗谱有干涉零点，会在图上挖出假洞
             for (k, fq) in freqs.iter().enumerate() {
-                let bin = (fq * nfft as f64 / FS).round() as usize;
-                let m2 = sp[bin].0 * sp[bin].0 + sp[bin].1 * sp[bin].1;
-                sl[k] = 10.0 * (m2 + 1e-300).log10();
+                let lo = fq / 2f64.powf(1.0 / 6.0);
+                let hi = fq * 2f64.powf(1.0 / 6.0);
+                let b0 = (lo * nfft as f64 / FS).ceil() as usize;
+                let b1 = ((hi * nfft as f64 / FS).floor() as usize).min(nfft / 2);
+                let mut acc = 0.0;
+                let mut cnt = 0usize;
+                for b in b0..=b1 {
+                    acc += sp[b].0 * sp[b].0 + sp[b].1 * sp[b].1;
+                    cnt += 1;
+                }
+                sl[k] = 10.0 * (acc / cnt.max(1) as f64 + 1e-300).log10();
             }
             let _ = sum2;
         }
         mats.push(m);
     }
     for (mi, m) in mats.iter().enumerate() {
-        let name = if mi == 0 { "base" } else { "mimo" };
+        let name = std::path::Path::new(&args[2 + mi])
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("x")
+            .replace("_umik", "");
         // 每条矩阵的相对峰值 → 锚点
         let mut mx = f64::NEG_INFINITY;
         for sl in m {
@@ -1249,6 +1305,8 @@ fn run_mkseq(args: &[String]) {
     let total = (SEQ_OFFS[4] * FS) as usize + sweep.len();
     let mut chans = vec![vec![0.0f64; total]; 22];
     println!("lane 起始时刻 {:?} s；总长 {:.2} s", SEQ_OFFS, total as f64 / FS);
+    // 先把 5 路信号都算出来
+    let mut sigs: Vec<Vec<f64>> = Vec::new();
     for i in 0..5 {
         let sig: Vec<f64> = if use_filt {
             let g = read_f64(&format!("{}/g5_{}.f64", outdir, i));
@@ -1257,14 +1315,32 @@ fn run_mkseq(args: &[String]) {
         } else {
             sweep.clone()
         };
+        sigs.push(sig);
+    }
+    // 电平基准：基线第 i 路放大 s_b·10^(calib_i/20)；滤波版全体乘同一个 s_b·10^(master/20)。
+    // 不能用峰值归一——扫频波峰因数 3 dB，滤波后 11–17 dB，按峰值定会错位 10 dB 以上。
+    let pk_sweep = sweep.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    let s_b = 10f64.powf((lvl - 14.0) / 20.0) / pk_sweep;
+    let mut c_common = s_b * 10f64.powf(gains.get(0).cloned().unwrap_or(0.0) / 20.0);
+    // 峰值保护：全体等比降，绝不逐路
+    let pk_after = sigs.iter().flat_map(|s| s.iter()).fold(0.0f64, |a, v| a.max(v.abs())) * c_common;
+    let limit = 10f64.powf(-6.0 / 20.0);
+    let mut clamped = false;
+    if pk_after > limit {
+        c_common *= limit / pk_after;
+        clamped = true;
+    }
+    println!("滤波版统一缩放 {:.1} dBFS（峰值保护{}）", 20.0 * c_common.log10(),
+             if clamped { "：已回退" } else { "：未触发" });
+    for i in 0..5 {
+        let sig = sigs[i].clone();
         let pk = sig.iter().fold(0.0f64, |a, v| a.max(v.abs()));
-        // 声卡输出增益从 −14 dB 放到 0 dB，这里统一再减 14 dB，声学输出不变
-        let lv_i = if use_filt {
-            lvl + gains.get(i).cloned().unwrap_or(0.0) - 14.0
+        let g0 = if use_filt {
+            c_common
         } else {
-            lvl + calib.get(i).cloned().unwrap_or(0.0) - 14.0
+            10f64.powf((lvl + calib.get(i).cloned().unwrap_or(0.0) - 14.0) / 20.0) / pk
         };
-        let g0 = 10f64.powf(lv_i / 20.0) / pk;
+        let lv_i = 20.0 * (g0 * pk).log10();
         let off = (SEQ_OFFS[i] * FS) as usize;
         for (j, v) in sig.iter().enumerate() {
             if off + j < total {
@@ -1349,6 +1425,8 @@ fn run_mimo5(args: &[String]) {
     let f_lo: f64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0);
     let f_hi: f64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0.0);
     let g_db: f64 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    // mode: 0=脉冲目标（修频响+修混响），1=只修频响（目标相位=房间自身相位）
+    let magonly: bool = args.get(6).map(|s| s == "1").unwrap_or(false);
     let tgt = |fq: f64| -> f64 {
         if g_db == 0.0 || f_hi <= f_lo {
             return 1.0;
@@ -1419,8 +1497,22 @@ fn run_mimo5(args: &[String]) {
             let ang = -2.0 * PI * (k as f64) * (delay as f64) / (nf as f64);
             let (c, s) = (ang.cos(), ang.sin());
             let tf = tgt(k as f64 * df);
-            let (gr, gi) = (hr / d * tf, -hi / d * tf);
-            let v = (gr * c - gi * s, gr * s + gi * c);
+            let (gr0, gi0) = (hr / d, -hi / d);
+            let v = if magonly {
+                // T = e^{j(θ−ωd0)}，θ = ΣH 的相位：幅度修平、相位保持房间自身的
+                let mut sr = 0.0;
+                let mut si = 0.0;
+                for h in &hh {
+                    sr += h[k].0;
+                    si += h[k].1;
+                }
+                let th = si.atan2(sr);
+                let (tc, ts) = ((th * 0.0 + th * 0.0).cos() * 0.0 + (th).cos() * tf, (th).sin() * tf);
+                let (ac, as_) = (tc * c - ts * s, tc * s + ts * c);
+                (gr0 * ac - gi0 * as_, gr0 * as_ + gi0 * ac)
+            } else {
+                (gr0 * tf * c - gi0 * tf * s, gr0 * tf * s + gi0 * tf * c)
+            };
             g[k] = v;
             if k > 0 && k < nf / 2 {
                 g[nf - k] = (v.0, -v.1);
@@ -1494,28 +1586,17 @@ fn run_mimo5(args: &[String]) {
     let sweep = read_npy_f64(&format!("{}/sweep_dec2.npy", ROOT));
     let sweep = bandpass(&sweep, 40.0, 240.0, 8193, FS);
     let fcs = Fft::new(next_pow2(sweep.len() + len + SEG));
-    let mut gains = vec![0.0f64; nl];
+    // 【关键】各路必须用同一个缩放，否则 ΣG_iH_i 的设计关系被打散。
+    // 逐路配比会让求和失真：实测起伏从预测 5.8 dB 劣化到 16.6 dB。
+    // 主增益 = 让「预测的修正求和」与「基线求和」在 50–200 Hz 带内等能量。
+    let sbp = rms(&bandpass(&base, BAND.0, BAND.1, 8193, FS));
+    let scp = rms(&bandpass(&corr, BAND.0, BAND.1, 8193, FS));
+    let master = if scp > 0.0 { 20.0 * (sbp / scp).log10() } else { 0.0 };
     for i in 0..nl {
-        let yb = fcs.convolve(&sweep, &hs[i], sweep.len() + SEG - 1);
-        let yc = fcs.convolve(&sweep, &gs[i], sweep.len() + len - 1);
-        let yc = fcs.convolve(&yc, &hs[i], yc.len() + SEG - 1);
-        let bb = bandpass(&yb, BAND.0, BAND.1, 8193, FS);
-        let cb = bandpass(&yc, BAND.0, BAND.1, 8193, FS);
-        let rb = rms(&bb);
-        let ry = rms(&cb);
-        // 播放文件按峰值归一，所以要补上「滤波后波形峰值 / 基线峰值」
-        let pk_base = sweep.iter().fold(0.0f64, |a, v| a.max(v.abs()));
-        let sc = fcs.convolve(&sweep, &gs[i], sweep.len() + len - 1);
-        let pk_corr = sc.iter().fold(0.0f64, |a, v| a.max(v.abs()));
-        let calib = read_f64(&format!("{}/calib.f64", outdir));
-        let c_i = calib.get(i).cloned().unwrap_or(0.0);
-        gains[i] = if ry > 0.0 {
-            c_i + 20.0 * (rb / ry).log10() + 20.0 * (pk_corr / pk_base).log10()
-        } else {
-            c_i
-        };
         write_f64(&format!("{}/g5_{}.f64", outdir, i), &gs[i]);
     }
+    let gains = vec![master; nl];
+    let _ = &fcs;
     write_f64(&format!("{}/gain5.f64", outdir), &gains);
     println!("每路贡献电平配比（滤波−基线，dB）：{:?}",
              gains.iter().map(|g| (g * 10.0).round() / 10.0).collect::<Vec<f64>>());
