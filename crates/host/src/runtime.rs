@@ -933,6 +933,14 @@ mod batch_ffi {
 
     /// 与 Linux 64 位 `struct mmsghdr` 对应（msghdr + u32 msg_len + 尾部对齐）。
     #[repr(C)]
+    // SAFETY（T334）：三个 C 布局结构里的裸指针只指向 RecvBatch 自己持有的堆缓冲
+    // （slab / control / iovecs），不指向线程栈、不跨线程共享；接收线程创建、使用、释放
+    // 全在同一个线程里，跨线程移动 RecvBatch 时堆地址不变，因此实现 Send 是安全的。
+    // 不加这段，Linux 上 UdpPacketSource 无法 move 进接收线程（CI clippy 报 E0277）。
+    unsafe impl Send for Iovec {}
+    unsafe impl Send for Msghdr {}
+    unsafe impl Send for Mmsghdr {}
+
     #[derive(Debug)]
     struct Mmsghdr {
         msg_hdr: Msghdr,
@@ -981,6 +989,23 @@ mod batch_ffi {
         last_drops: Option<u32>,
         /// 本地按相邻 cmsg 增量累加的 socket 层丢包数（应与 last_drops 相等）。
         lost_socket: u64,
+    }
+
+    // SAFETY（T334）：同 Iovec/Msghdr/Mmsghdr——指针全部指向自己的堆缓冲，接收线程独占，
+    // 跨线程移动不改变堆地址。手动实现 Debug（而不是 derive）：Vec<Iovec> 里的裸指针
+    // 打出来没有诊断价值，只看件数与游标就够。
+    unsafe impl Send for RecvBatch {}
+
+    impl core::fmt::Debug for RecvBatch {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("RecvBatch")
+                .field("slot_bytes", &self.slot_bytes)
+                .field("count", &self.count)
+                .field("head", &self.head)
+                .field("last_drops", &self.last_drops)
+                .field("lost_socket", &self.lost_socket)
+                .finish_non_exhaustive()
+        }
     }
 
     impl RecvBatch {
