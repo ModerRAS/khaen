@@ -338,3 +338,60 @@ fn dual_tone_sinad_full_rate() {
         "双音 SINAD 实测 {sinad:.1} dB（越大越好，目标 > 100 dB）"
     );
 }
+/// 单点 SINAD（dB，越大越好）。
+fn sinad_at(decimation: u8, frequency: f64) -> f64 {
+    let latency = {
+        let graph =
+            PlanGraph::compile(&plan(decimation, 0), &config(), &AdmissionLimits::default())
+                .expect("compile probe");
+        graph.estimated_latency_samples() as u32
+    };
+    let mut graph = PlanGraph::compile(
+        &plan(decimation, latency),
+        &config(),
+        &AdmissionLimits::default(),
+    )
+    .expect("compile chain");
+    let mut input = vec![0.0f32; FRAMES * LANES];
+    for frame in 0..FRAMES {
+        let value = (2.0 * PI * frequency * frame as f64 / FS).sin() as f32 * AMPLITUDE as f32;
+        input[frame * LANES] = value;
+        input[frame * LANES + 1] = value;
+    }
+    let mut output = vec![0.0f32; FRAMES * LANES];
+    graph.process(&input, &mut output);
+    let start = latency as usize + 4096;
+    let end = FRAMES - 4096;
+    let block: Vec<f32> = (start..end)
+        .map(|frame| output[frame * LANES] + output[frame * LANES + 1])
+        .collect();
+    let (amplitude, _, residual) = fit(&block, frequency, start);
+    10.0 * ((amplitude * amplitude / 2.0) / (residual * residual)).log10()
+}
+
+/// 步进扫频（stepped-sine sweep）：逐频点测 SINAD，报最差。
+///
+/// 这是音频行业的标准扫频口径（每一次仍是纯正弦，可以精确扣除基波），
+/// 比单次对数扫频更适合做「链路自身失真」的定量验收——后者要做时频分离，
+/// 方法本底会把 −100 dB 的读数盖掉（见 `chain_design_thdn` 的镜像口径说明）。
+#[test]
+fn stepped_sine_sweep_floor_full_rate() {
+    let mut worst = f64::INFINITY;
+    let mut worst_hz = 0.0f64;
+    println!("\n全速率步进扫频 SINAD");
+    for step in 0..20 {
+        // 20 Hz → 1 kHz，对数等间隔。
+        let frequency = 20.0 * (1000.0f64 / 20.0).powf(step as f64 / 19.0);
+        let sinad = sinad_at(1, frequency);
+        println!("{:>8.1} Hz | SINAD {:>8.1} dB", frequency, sinad);
+        if sinad < worst {
+            worst = sinad;
+            worst_hz = frequency;
+        }
+    }
+    println!("最差 {worst:.1} dB @ {worst_hz:.1} Hz");
+    assert!(
+        worst > 100.0,
+        "步进扫频 SINAD 最差实测 {worst:.1} dB @ {worst_hz:.1} Hz（目标 > 100 dB）"
+    );
+}
