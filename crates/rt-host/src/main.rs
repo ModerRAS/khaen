@@ -1454,6 +1454,21 @@ mod app {
                         "late": stream.late,
                         "reanchors": stream.reanchors,
                         "future_reanchors": stream.future_reanchors,
+                        // T322：接收侧重排的可观测面（口径与发送端对齐）。
+                        // - write_behind_accepted / reorder_absorbed_ms：实际吸收了多少（帧→ms）；
+                        // - reorder_depth_max_pkts / _ms：观测到的最深重排（包数 + 媒体时间，跨 ptime 可比）；
+                        // - write_behind_window_ms / read_cursor_lag_ms：上限与已付成本；
+                        // - ring_mode / ring_capacity_factor_percent：环有没有被放大（本版本恒 normal/100）；
+                        // - lost_sequence：序号层丢弃（socket 层在 receiver.lost_socket）。
+                        "write_behind_accepted": stream.write_behind_accepted,
+                        "reorder_absorbed_ms": stream.reorder_absorbed_ms,
+                        "reorder_depth_max_pkts": stream.reorder_depth_max_pkts,
+                        "reorder_depth_max_ms": stream.reorder_depth_max_ms,
+                        "write_behind_window_ms": stream.write_behind_window_ms,
+                        "read_cursor_lag_ms": stream.read_cursor_lag_ms,
+                        "ring_mode": stream.ring_mode.name(),
+                        "ring_capacity_factor_percent": stream.ring_capacity_factor_percent,
+                        "lost_sequence": stream.lost_sequence,
                         "malformed": stream.malformed,
                         "foreign_payloads": stream.foreign_payloads,
                         "foreign_ssrc": stream.foreign_ssrc,
@@ -1479,6 +1494,59 @@ mod app {
         let input_buffers_doc =
             render_input_buffers(&status.input_streams, input_buffers, status.plan_rate);
         let input_buffers_json = input_buffers_doc.to_string();
+        // T322：收包 socket 的缓冲与内核丢弃——**读不到就给 null + 原因码**，不填 0：
+        // - rcvbuf_requested_bytes：我们请求的 SO_RCVBUF（配置/环境变量解析结果）；
+        // - socket_rcvbuf_bytes：getsockopt 回读的**实际**值（内核会翻倍并按 rmem_max 截断）；
+        // - socket_drops：/proc/net/snmp 的 Udp RcvbufErrors（命名空间级累计值）；
+        // - socket_drops_reason：null 时的稳定原因码（非 Linux / /proc 读不到 / 缺列）；
+        // - lost_socket / socket_rxq_ovfl：SO_RXQ_OVFL 的两份口径（本地累加 vs 内核累计，
+        //   未回绕时必须相等；不等说明本地算错一层）；
+        // - lost_socket_reason：两者为 null 时的原因码。
+        let receiver_json = {
+            let stats = &status.receiver;
+            let reason = match stats.socket_drops_reason {
+                Some(code) => json_string(code),
+                None => "null".to_string(),
+            };
+            let requested = match stats.rcvbuf_requested_bytes {
+                Some(bytes) => bytes.to_string(),
+                None => "null".to_string(),
+            };
+            let actual = match stats.socket_rcvbuf_bytes {
+                Some(bytes) => bytes.to_string(),
+                None => "null".to_string(),
+            };
+            let drops = match stats.socket_drops {
+                Some(count) => count.to_string(),
+                None => "null".to_string(),
+            };
+            let lost_socket = match stats.lost_socket {
+                Some(count) => count.to_string(),
+                None => "null".to_string(),
+            };
+            let socket_rxq_ovfl = match stats.socket_rxq_ovfl {
+                Some(count) => count.to_string(),
+                None => "null".to_string(),
+            };
+            let lost_socket_reason = match stats.lost_socket_reason {
+                Some(code) => json_string(code),
+                None => "null".to_string(),
+            };
+            format!(
+                "{{\"packets_received\":{},\"queue_full_drops\":{},\"recv_errors\":{},\"rcvbuf_applied\":{},\"rcvbuf_requested_bytes\":{},\"socket_rcvbuf_bytes\":{},\"socket_drops\":{},\"socket_drops_reason\":{},\"lost_socket\":{},\"socket_rxq_ovfl\":{},\"lost_socket_reason\":{}}}",
+                stats.packets_received,
+                stats.queue_full_drops,
+                stats.recv_errors,
+                stats.rcvbuf_applied,
+                requested,
+                actual,
+                drops,
+                reason,
+                lost_socket,
+                socket_rxq_ovfl,
+                lost_socket_reason
+            )
+        };
         // 通道识别测试音（加法字段；没有控制通道时为 null，读方按不可用处理）。
         let test_tone_json = match test_tone {
             Some(slot) => slot.status_json().to_string(),
@@ -1528,7 +1596,7 @@ mod app {
                 "\"plan_rate\":{},\"device_rate\":{},\"rate_asserted\":{},",
                 "\"input\":{{\"packets\":{},\"underruns\":{},\"jitter_fill\":{},\"reanchors\":{},\"ssrc\":{},\"asrc\":{}}},",
                 "\"output\":{{\"xruns\":{},\"blocks_written\":{},\"bytes_written\":{}}},",
-                "\"receiver\":{{\"packets_received\":{},\"queue_full_drops\":{},\"recv_errors\":{}}},",
+                "\"receiver\":{},",
                 "\"graph_id\":{},\"last_error\":{},",
                 "\"device_state\":\"{}\",\"absent_since\":{},\"reopen_attempts\":{},\"last_device_error\":{},",
                 "\"format\":{},\"reconfigure\":{},\"input_streams\":{},\"input_buffers\":{},\"input_mode\":\"{}\",\"capture\":{},\"speaker_test\":{}}}\n"
@@ -1554,9 +1622,7 @@ mod app {
             status.output.xruns,
             status.output.blocks_written,
             status.output.bytes_written,
-            status.receiver.packets_received,
-            status.receiver.queue_full_drops,
-            status.receiver.recv_errors,
+            receiver_json,
             graph_id,
             last_error,
             device_state,
@@ -1586,8 +1652,17 @@ mod app {
     ) -> serde_json::Value {
         match probe {
             Some(snapshot) if snapshot.enabled => {
-                let events: Vec<serde_json::Value> =
-                    snapshot.events.iter().map(probe_event_json).collect();
+                // 事件与墙钟同序（wall_ms 与 events 一一对应）：外部用 at_unix_ms 把
+                // reanchor 对到发送端 pacer 的秒级时间轴（例如 pace 的 wake_late_max_us 突发）。
+                let wall = snapshot.events.wall_ms();
+                let events: Vec<serde_json::Value> = snapshot
+                    .events
+                    .iter()
+                    .enumerate()
+                    .map(|(index, event)| {
+                        probe_event_json(event, wall.get(index).copied().unwrap_or(0))
+                    })
+                    .collect();
                 serde_json::json!({
                     "enabled": true,
                     "dropped": snapshot.dropped,
@@ -1605,9 +1680,10 @@ mod app {
     /// 一条探针记录 → JSON（字段名与 host 的 `ProbeEvent` 变体一一对应；`at_ns == 0` = 无时钟）。
     pub(crate) fn probe_event_json(
         event: &khaen_host::input_probe::ProbeEvent,
+        at_unix_ms: u64,
     ) -> serde_json::Value {
         use khaen_host::input_probe::ProbeEvent;
-        match *event {
+        let mut value = match *event {
             ProbeEvent::Reanchor {
                 at_ns,
                 trigger,
@@ -1615,7 +1691,7 @@ mod app {
                 frame_start,
                 read,
                 written,
-                gap,
+                distance_to_write_cursor,
                 capacity,
             } => serde_json::json!({
                 "kind": "reanchor",
@@ -1625,7 +1701,8 @@ mod app {
                 "frame_start": frame_start,
                 "read": read,
                 "written": written,
-                "gap": gap,
+                // 帧，带符号：本包起点 − 写入水位（负 = 包在写游标之前）。
+                "distance_to_write_cursor": distance_to_write_cursor,
                 "capacity": capacity,
             }),
             ProbeEvent::Overrun {
@@ -1634,7 +1711,7 @@ mod app {
                 frame_start,
                 read,
                 written,
-                gap,
+                distance_to_write_cursor,
                 capacity,
             } => serde_json::json!({
                 "kind": "overrun",
@@ -1643,7 +1720,7 @@ mod app {
                 "frame_start": frame_start,
                 "read": read,
                 "written": written,
-                "gap": gap,
+                "distance_to_write_cursor": distance_to_write_cursor,
                 "capacity": capacity,
             }),
             ProbeEvent::LateDrop { at_ns, seq, frames } => serde_json::json!({
@@ -1691,7 +1768,13 @@ mod app {
                 "stream": stream,
                 "blocks": blocks,
             }),
+        };
+        // 墙钟毫秒：把事件对到发送端/其它主机的秒级时间轴（`at_ns` 只有进程内单调基准，
+        // 跨主机不可比）。0 = 未知（手工构造的日志/系统时间早于 epoch）。
+        if let Some(object) = value.as_object_mut() {
+            object.insert(String::from("at_unix_ms"), serde_json::json!(at_unix_ms));
         }
+        value
     }
 
     /// 把文本编码成 JSON 字符串字面量（含两侧引号）；引号/反斜杠/控制字符都转义。
@@ -2447,7 +2530,7 @@ mod tests {
                 frame_start: 1_200,
                 read: 0,
                 written: 48,
-                gap: 1_152,
+                distance_to_write_cursor: 1_152,
                 capacity: 1_152,
             },
             ProbeEvent::Reanchor {
@@ -2457,7 +2540,7 @@ mod tests {
                 frame_start: -256,
                 read: 4_096,
                 written: 4_200,
-                gap: 4_352,
+                distance_to_write_cursor: 4_352,
                 capacity: 1_152,
             },
             ProbeEvent::Overrun {
@@ -2466,7 +2549,7 @@ mod tests {
                 frame_start: 5_200,
                 read: 4_096,
                 written: 5_100,
-                gap: 64,
+                distance_to_write_cursor: 64,
                 capacity: 1_152,
             },
             ProbeEvent::LateDrop {
@@ -2524,13 +2607,21 @@ mod tests {
                 "block_stall",
             ]
         );
+        // 每条事件都必须带墙钟毫秒（外部用它把 reanchor 对到发送端时间轴）；
+        // 手工构造的快照没有墙钟 → 0（未知），绝不编造。
+        for event in list {
+            assert_eq!(event["at_unix_ms"], serde_json::json!(0));
+        }
         // reanchor：两个方向各一份，字段与 host 结构一一对应。
         assert_eq!(list[1]["trigger"], serde_json::json!("future"));
         assert_eq!(list[1]["seq"], serde_json::json!(16_419));
         assert_eq!(list[1]["frame_start"], serde_json::json!(1_200));
         assert_eq!(list[1]["read"], serde_json::json!(0));
         assert_eq!(list[1]["written"], serde_json::json!(48));
-        assert_eq!(list[1]["gap"], serde_json::json!(1_152));
+        assert_eq!(
+            list[1]["distance_to_write_cursor"],
+            serde_json::json!(1_152)
+        );
         assert_eq!(list[1]["capacity"], serde_json::json!(1_152));
         assert_eq!(list[2]["trigger"], serde_json::json!("late"));
         assert!(
@@ -2539,8 +2630,27 @@ mod tests {
         );
         // 其它事件的载荷字段。
         assert_eq!(list[0]["fill_frames"], serde_json::json!(192));
-        assert_eq!(list[3]["gap"], serde_json::json!(64));
+        assert_eq!(list[3]["distance_to_write_cursor"], serde_json::json!(64));
         assert_eq!(list[4]["frames"], serde_json::json!(128));
+        // T322：重排/写回/丢弃的可观测面必须出现在流级状态里（字段名固定，口径与发送端对齐）。
+        let mut streams = doc["input_streams"].as_array().expect("streams").iter();
+        let stream = streams.next().expect("stream 0");
+        for key in [
+            "write_behind_accepted",
+            "reorder_absorbed_ms",
+            "reorder_depth_max_pkts",
+            "reorder_depth_max_ms",
+            "write_behind_window_ms",
+            "read_cursor_lag_ms",
+            "ring_capacity_factor_percent",
+            "lost_sequence",
+        ] {
+            assert!(
+                stream.get(key).is_some_and(serde_json::Value::is_number),
+                "流级状态缺少数值字段 {key}: {stream}"
+            );
+        }
+        assert_eq!(stream["ring_mode"], serde_json::json!("normal"));
         assert_eq!(list[5]["ratio_ppm"], serde_json::json!(-120));
         assert_eq!(list[5]["ppm_estimate"], serde_json::json!(-35));
         assert_eq!(list[5]["fill_frames"], serde_json::json!(384));

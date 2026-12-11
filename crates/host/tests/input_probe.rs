@@ -187,12 +187,43 @@ fn probe_on_reports_enabled_and_keeps_events_ordered() {
     }
 }
 
+/// 墙钟：每条记录带 Unix 毫秒（把事件对到发送端/其它主机的秒级时间轴）。
+///
+/// `at_ns` 只有进程内单调基准、跨主机不可比；墙钟只在**探针开启**的记录写入路径上取一次，
+/// 每包热路径不取（所以这里同时断言关闭探针时连一条记录都没有）。
+#[test]
+fn probe_events_carry_wall_clock_ms() {
+    let mut input = input(true);
+    let mut out = vec![0.0f32; input.samples_per_block()];
+    input
+        .feed_packet_at(&silent_packet(0, 0), 1_000)
+        .expect("feed");
+    input.fill_block_at(&mut out, 2_000, 0);
+    let snapshot = input.adaptive_snapshot();
+    let wall = snapshot.input_probe.events.wall_ms();
+    assert_eq!(
+        wall.len(),
+        snapshot.input_probe.events.len(),
+        "墙钟数组必须与事件一一对应"
+    );
+    assert!(!wall.is_empty(), "开了探针就必须有记录");
+    for value in wall {
+        // 2020-09-13 之后、2100 之前：证明是真实 Unix 毫秒，不是 0/单调 ns 混进来。
+        assert!(*value >= 1_600_000_000_000, "墙钟毫秒不合法：{value}");
+        assert!(*value <= 4_102_444_800_000, "墙钟毫秒超出 2100 年：{value}");
+    }
+    assert!(
+        wall.windows(2).all(|pair| pair[0] <= pair[1]),
+        "同一进程内多次取 SystemTime 必须单调不减"
+    );
+}
+
 // ---- 七类事件 ----
 
 /// Late 自愈重锚：游标越过阈值后连续 4 个旧时间戳包，第 4 个重锚；
-/// 事件必须说清“谁、差多远、当时游标/水位/容量”。
+/// 事件必须说清“谁、差多远（相对写游标）、当时游标/水位/容量”。
 #[test]
-fn probe_records_late_reanchor_with_trigger_and_gap() {
+fn probe_records_late_reanchor_with_trigger_and_distance() {
     let mut input = input(true);
     let mut out = vec![0.0f32; input.samples_per_block()];
     // 预填：4 包 × 128 帧 = 512 帧（容量 512）。
@@ -250,7 +281,7 @@ fn probe_records_late_reanchor_with_trigger_and_gap() {
             frame_start,
             read,
             written,
-            gap,
+            distance_to_write_cursor,
             capacity,
         } => {
             assert_eq!(at_ns, 10_000);
@@ -259,7 +290,12 @@ fn probe_records_late_reanchor_with_trigger_and_gap() {
             assert_eq!(frame_start, 0);
             assert_eq!(read, read_before, "记录的是重锚那一刻的播放游标");
             assert_eq!(written, written_before, "记录的是那一刻的写入水位");
-            assert_eq!(gap, read_before, "gap = 游标超出该包的距离");
+            // distance_to_write_cursor = 包起点(0) − 写入水位：负 = 包落在写游标之前。
+            assert_eq!(
+                distance_to_write_cursor,
+                -(written_before as i64),
+                "包起点 0 − 写入水位 {written_before}"
+            );
             assert_eq!(capacity, 512);
         }
         other => panic!("expected reanchor, got {other:?}"),
@@ -300,7 +336,7 @@ fn probe_records_overrun_then_future_reanchor() {
             frame_start,
             read,
             written,
-            gap,
+            distance_to_write_cursor,
             capacity,
         } => {
             assert_eq!(at_ns, 2_000);
@@ -308,7 +344,10 @@ fn probe_records_overrun_then_future_reanchor() {
             assert_eq!(frame_start, 2_000);
             assert_eq!(read, 0);
             assert_eq!(written, 128);
-            assert_eq!(gap, 1_872, "空洞 = 包位置 − 已写入水位");
+            assert_eq!(
+                distance_to_write_cursor, 1_872,
+                "空洞 = 包位置 − 已写入水位"
+            );
             assert_eq!(capacity, 512);
         }
         other => panic!("expected overrun, got {other:?}"),
@@ -318,14 +357,14 @@ fn probe_records_overrun_then_future_reanchor() {
             trigger,
             seq,
             frame_start,
-            gap,
+            distance_to_write_cursor,
             at_ns,
             ..
         } => {
             assert_eq!(trigger, ReanchorTrigger::Future);
             assert_eq!(seq, 2);
             assert_eq!(frame_start, 2_128);
-            assert_eq!(gap, 2_000);
+            assert_eq!(distance_to_write_cursor, 2_000);
             assert_eq!(at_ns, 3_000);
         }
         other => panic!("expected reanchor, got {other:?}"),
@@ -381,7 +420,10 @@ fn probe_records_underrun_and_block_stall_growth() {
     );
 }
 
-/// 环满滑动：包位置在窗口内但尾部放不下 → 丢最旧帧让位（overrun 事件带丢帧数）。
+/// 环满滑动：包位置在窗口内但尾部放不下 → 丢最旧帧让位。
+///
+/// 探针字段统一成 distance_to_write_cursor（本包起点 − 写入水位），滑动丢掉的帧数
+/// 只在 KHAEN_FEED_TRACE 的 khaen-overrun 行里；这里断言的是相对写游标的位置。
 #[test]
 fn probe_records_overrun_when_the_ring_slides() {
     let mut input = input(true);
@@ -415,14 +457,15 @@ fn probe_records_overrun_when_the_ring_slides() {
             at_ns,
             seq,
             frame_start,
-            gap,
+            distance_to_write_cursor,
             capacity,
             ..
         } => {
             assert_eq!(at_ns, 2_000);
             assert_eq!(seq, 9);
             assert_eq!(frame_start, 448);
-            assert_eq!(gap, 64, "滑动丢 64 帧");
+            // 起点 448 − 写入水位 512 = −64（负 = 在写游标之前）；滑动正是丢了这 64 帧。
+            assert_eq!(distance_to_write_cursor, -64);
             assert_eq!(capacity, 512);
         }
         other => panic!("expected overrun, got {other:?}"),

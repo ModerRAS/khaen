@@ -25,6 +25,15 @@
 //! | 块线程（RT） | Runtime::run_block | 从 SPSC 取包（含到达时刻）→ Aes67Input::feed_packet_at / fill_block → SlotEngine::run_block → 写后端 |
 //! | 控制线程 | Runtime::poll_device / Runtime::status / Runtime::prepare_plan / Runtime::commit_plan | 设备生命周期、状态快照、方案解码/准入/编译（允许 IO 与堆分配） |
 //!
+//! # 收包排空与两层丢弃（T322）
+//!
+//! 收包线程一次 `recv` 成功后继续取，直到 socket 空（内层 burst 上限 [RECV_DRAIN_BURST]）；
+//! 块线程每个块把 SPSC 抽干（`while let Some(..)`）。两层都不"每块只取一个包"——
+//! 否则一次调度延迟就会把内核缓冲填满（N150 实测 UdpRcvbufErrors = 48536 是 `lost`
+//! 的主要来源）。内核层缓冲用 SO_RCVBUFFORCE/SO_RCVBUF 放大（请求值可配、状态回显
+//! 回读值），内核层丢弃读 /proc/net/snmp 回显，应用侧 SPSC 满单独计 `queue_full_drops`：
+//! **两层丢弃要分开看，不能相加成一个数**。
+//!
 //! # 为什么 SPSC 里搬的是原始 RTP 包，而不是解码后的块
 //!
 //! Aes67Input 是单所有者对象（feed_packet(&mut self) / fill_block(&mut self)），
@@ -69,9 +78,16 @@
 //! # 未实现 / 边界（如实声明）
 //!
 //! - PTP / 媒体时钟：Aes67Input 的边界就是不碰 PTP；本模块同样不做首块延迟与时钟锚定。
-//! - SO_RCVBUF：std::net::UdpSocket 没有 setsockopt。Linux 上用平台 FFI 做 best-effort
-//!   设置（ReceiverStats::rcvbuf_applied 如实上报是否成功），其它平台恒为 false；
-//!   不为此引入新依赖。
+//! - SO_RCVBUF：std::net::UdpSocket 没有 setsockopt。Linux 上用平台 FFI 设置（先
+//!   `SO_RCVBUFFORCE`，没有 CAP_NET_ADMIN 时回落 `SO_RCVBUF`，后者会被
+//!   `net.core.rmem_max` 截断），其它平台不设置；不为此引入新依赖。请求值优先级：
+//!   配置显式值 > `KHAEN_RCVBUF_BYTES` > [DEFAULT_RCVBUF_BYTES]（8 MiB）；**实际生效值**
+//!   用 `getsockopt(SO_RCVBUF)` 回读，经 `ReceiverStats::socket_rcvbuf_bytes` 如实回显
+//!   （内核会把 SO_RCVBUF 请求翻倍并可能按 rmem_max 截断，只有回读值是真的）。
+//! - 内核 socket 层丢包：`ReceiverStats::socket_drops` 读 Linux `/proc/net/snmp` 的
+//!   Udp `RcvbufErrors`（**命名空间级累计值**，不是本 socket 专属；同进程只有一路收包
+//!   socket 时近似等于它，多 socket/多进程时只能当上界）。读不到给 null + 稳定原因码，
+//!   绝不编 0。
 //! - 设备监督器的流控制：生产装配里 DeviceSupervisor 的 StreamControl 是 NullStream
 //!   （只验证状态机与速率，不真正开关音频流）；ALSA PCM 由 Runtime::new 在构造期打开，
 //!   设备缺失/掉线场景用 Runtime::new_deferred + Runtime::open_device 由宿主重试
@@ -299,17 +315,38 @@ pub struct ReceiverConfig {
     /// 组播 join 的接口地址；None = INADDR_ANY（由系统选默认接口）。
     pub interface: Option<Ipv4Addr>,
     /// 请求的 SO_RCVBUF 字节数（best-effort：Linux 平台 FFI 设置，其它平台不生效）。
+    ///
+    /// `None` = 没有显式指定：按环境变量 `KHAEN_RCVBUF_BYTES` 解析，仍未给出时用
+    /// [DEFAULT_RCVBUF_BYTES]。想「完全不设置、用内核默认」请给 `KHAEN_RCVBUF_BYTES=0`
+    /// （`0`/`off`/`none` 都表示不设置）；`Some(n)` 是显式值，优先于环境变量。
     pub rcvbuf_bytes: Option<usize>,
 }
 
-/// 默认请求的 socket 收包缓冲（4 MiB）。
+/// 设置 SO_RCVBUF 请求值的环境变量名（字节；`0`/`off`/`none` = 不设置）。
+pub const RCVBUF_ENV: &str = "KHAEN_RCVBUF_BYTES";
+
+/// 默认请求的 socket 收包缓冲（8 MiB，请求值；不是回读的实际值）。
 ///
-/// 为什么不再用系统默认（约 208 KiB）：AES67 是 1000 pps 的突发流，收包线程一旦被调度延迟
+/// 为什么不用系统默认（约 208 KiB）：AES67 是 1000 pps 的突发流，收包线程一旦被调度延迟
 /// 几十毫秒，默认缓冲就会溢出；而内核丢弃发生在 socket 层，应用只能通过 Udp 的
 /// RcvbufErrors 间接看到，很容易被误判成网络丢包（2026-12-01 实测：同一窗口普通 socket
 /// 收满 10,223 包、rt-host 只计到 9,182，而 rcvbuf_bytes 默认是 None，SO_RCVBUF 根本
-/// 没设上）。4 MiB 约等于 1000 pps × 300 B 下 3.6 s 的余量。
-pub const DEFAULT_RCVBUF_BYTES: usize = 4 << 20;
+/// 没设上）。
+///
+/// 8 MiB 的量化依据（1000 pps 是最坏包率、按包长算最容易看懂的换算）：
+/// - 典型 AES67 包：8ch × 48 帧 × 3 B（L24）+ 12 B RTP = 1164 B，加 UDP/IP 头 1192 B；
+/// - 以太网 MTU 内最大 UDP 载荷 1472 B 是上界：1000 pps × 1472 B = 1.472 MB/s；
+/// - 请求 8 MiB ≈ **5.7 s** 的字节余量；内核把 SO_RCVBUF 请求翻倍记账（sk_rcvbuf =
+///   2 × 请求），成功时实际约 16 MiB ≈ **11 s**；
+/// - 若被 `net.core.rmem_max`（默认 208 KiB）截断，实际只剩 2 × 208 KiB = 425,984 B
+///   ≈ **0.29 s**（≈ 145 个 1472 B 包）——所以要么用 SO_RCVBUFFORCE（需要 CAP_NET_ADMIN），
+///   要么把设备上的 rmem_max 调大；状态里回显的是**回读值**，两种情况能直接区分。
+/// - 更细的记账：内核按 skb truesize（约 1.5–2.5 KB/包）占用 sk_rcvbuf，因此 16 MiB
+///   实际约能存 6.7k–11k 个包（6.7–11 s @1000 pps），量级与上面的字节换算一致。
+pub const DEFAULT_RCVBUF_BYTES: usize = 8 << 20;
+
+/// SO_RCVBUF 请求值上限（256 MiB）：配置写错时不至于把内存吃光（内核仍会按 rmem_max 截断）。
+pub const MAX_RCVBUF_BYTES: usize = 256 << 20;
 
 impl Default for ReceiverConfig {
     fn default() -> Self {
@@ -318,7 +355,8 @@ impl Default for ReceiverConfig {
             packet_bytes: DEFAULT_PACKET_BYTES,
             recv_timeout_ms: DEFAULT_RECV_TIMEOUT_MS,
             interface: None,
-            rcvbuf_bytes: Some(DEFAULT_RCVBUF_BYTES),
+            // None = 未显式指定：绑定 socket 时按 KHAEN_RCVBUF_BYTES 解析，再退默认值。
+            rcvbuf_bytes: None,
         }
     }
 }
@@ -337,6 +375,71 @@ impl ReceiverConfig {
         }
         Ok(())
     }
+
+    /// 实际要请求的 SO_RCVBUF 字节数（`None` = 不设置，用内核默认）。
+    ///
+    /// 优先级：显式 `rcvbuf_bytes` > `KHAEN_RCVBUF_BYTES` > [DEFAULT_RCVBUF_BYTES]。
+    /// 读环境变量会分配 `String`，因此只允许在**构造/绑定 socket** 时调用（不是 RT 路径；
+    /// 绑定发生在启动或热重配，哪一次读 env 就按哪一次生效）。
+    pub fn effective_rcvbuf_bytes(&self) -> Option<usize> {
+        self.rcvbuf_bytes.or_else(rcvbuf_bytes_from_env)
+    }
+}
+
+/// 解析 `KHAEN_RCVBUF_BYTES`：未设置 → [DEFAULT_RCVBUF_BYTES]；非法值 → 默认值 + 一条警告。
+///
+/// 为什么非法值不报错退出：收包能力比不上线更重要——配置写错不该让 daemon 起不来，
+/// 但必须留痕（stderr 一行），且状态里回显的是**回读的实际值**，读的人不需要信任配置。
+pub fn rcvbuf_bytes_from_env() -> Option<usize> {
+    match std::env::var(RCVBUF_ENV) {
+        Ok(raw) => match parse_rcvbuf_env_value(&raw) {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                eprintln!(
+                    "khaen-recv: {RCVBUF_ENV}={raw:?} {reason}; falling back to {DEFAULT_RCVBUF_BYTES} bytes"
+                );
+                Some(DEFAULT_RCVBUF_BYTES)
+            }
+        },
+        // 变量不存在（或不是 UTF-8）：按默认值处理。
+        Err(_) => Some(DEFAULT_RCVBUF_BYTES),
+    }
+}
+
+/// `KHAEN_RCVBUF_BYTES` 的纯解析（不读环境变量，便于离线测试）。
+///
+/// 返回 `Ok(None)` = 显式要求不设置（`0`/`off`/`none`/`false`/`no`，大小写不敏感）；
+/// `Ok(Some(n))` = 请求 n 字节（≤ [MAX_RCVBUF_BYTES]）；`Err(reason)` = 非法值。
+/// 允许下划线与前后空白（`8_388_608`、`" 1048576 "`），方便写在部署脚本里。
+pub fn parse_rcvbuf_env_value(raw: &str) -> Result<Option<usize>, &'static str> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err("is empty");
+    }
+    let lowered = text.to_ascii_lowercase();
+    if matches!(lowered.as_str(), "0" | "off" | "none" | "false" | "no") {
+        return Ok(None);
+    }
+    let digits: String = text.chars().filter(|ch| *ch != '_').collect();
+    match digits.parse::<usize>() {
+        Ok(0) => Ok(None),
+        Ok(bytes) if bytes <= MAX_RCVBUF_BYTES => Ok(Some(bytes)),
+        Ok(_) => Err("exceeds the 256 MiB limit"),
+        Err(_) => Err("is not a byte count"),
+    }
+}
+
+/// socket 层丢弃的两份口径（都来自 Linux `SO_RXQ_OVFL` cmsg）。
+///
+/// 为什么给两份：`lost_socket` 是我们**本地按增量累加**出来的（每个报文都带"此刻本 socket
+/// 累计丢弃"，相邻两个的差就是这期间丢的个数），`socket_rxq_ovfl` 是**内核亲口说的累计值**。
+/// 两者在 u32 未回绕时必须相等——不等说明本地累加/读取漏了一拍，这是唯一能自证的口径。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SocketDropCounters {
+    /// 本地累加：lost 里属于 socket 层的那部分。
+    pub lost_socket: u64,
+    /// 内核累计（cmsg 原始值，u32 会回绕）。
+    pub socket_rxq_ovfl: u64,
 }
 
 /// 一个可注入的 UDP 包源。
@@ -359,6 +462,22 @@ pub trait PacketSource: Send {
     fn rcvbuf_applied(&self) -> bool {
         false
     }
+
+    /// **实际生效**的 SO_RCVBUF 字节数（`getsockopt` 回读；None = 未设置/平台不支持/读不到）。
+    ///
+    /// 为什么不是请求值：内核会把 SO_RCVBUF 请求翻倍，并按 `net.core.rmem_max` 截断
+    /// （`SO_RCVBUFFORCE` 才绕过它），所以只有回读值能回答"到底缓冲了多少"。
+    fn rcvbuf_bytes(&self) -> Option<usize> {
+        None
+    }
+
+    /// socket 层丢弃（Linux `SO_RXQ_OVFL`）。
+    ///
+    /// `Err(reason)` = 本平台/本 socket 拿不到（状态里给 null + 稳定原因码，不编 0）。
+    /// 这是 cmsg 的缓存值，读它零系统调用，因此收包线程每轮排空后读一次。
+    fn socket_drops(&self) -> Result<SocketDropCounters, &'static str> {
+        Err(socket_drop_codes::RXQ_OVFL_UNSUPPORTED)
+    }
 }
 
 /// 采集模式下替代 UDP 的惰性包源：不占端口，按固定节拍返回 WouldBlock。
@@ -375,11 +494,24 @@ impl PacketSource for IdlePacketSource {
     }
 }
 
-/// 真实 UDP 收包源：绑定组播端口 → join 组播组 → 设置读超时 →（可选）SO_RCVBUF。
+/// 真实 UDP 收包源：绑定端口 → join 组播组 → 设置读超时 →（可选）SO_RCVBUF → 批量收包。
+///
+/// 组播路径（Linux）：**绑组地址** + SO_REUSEADDR + `IP_MULTICAST_ALL=0`，且 `SO_RCVBUF`
+/// 在 bind 之前设置（见 [bind_multicast_socket]）。收包用 `recvmmsg` 一次搬一批
+/// （见 [batch_ffi]），并读 `SO_RXQ_OVFL` 把 socket 层丢弃单独计出来。
 #[derive(Debug)]
 pub struct UdpPacketSource {
     socket: UdpSocket,
     rcvbuf_applied: bool,
+    /// 请求的 SO_RCVBUF 字节数（None = 不设置）。
+    rcvbuf_requested: Option<usize>,
+    /// 回读的实际 SO_RCVBUF 字节数（None = 未设置/平台不支持/读不到）。
+    rcvbuf_bytes: Option<usize>,
+    /// 批量收包暂存（仅 64 位 Linux；None = 回落单包 `recv`）。
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    batch: Option<batch_ffi::RecvBatch>,
+    /// `SO_RXQ_OVFL` 不可用的原因（None = 已启用）。
+    rxq_overflow_reason: Option<&'static str>,
 }
 
 impl UdpPacketSource {
@@ -391,25 +523,35 @@ impl UdpPacketSource {
         input: &Aes67InputConfig,
         receiver: &ReceiverConfig,
     ) -> Result<Self, ReceiverError> {
-        // IO I2b：组播 → bind 任意地址再 join 组；单播 → 直接 bind 本端目的地址，
-        // 不 join（单播 SDP 的 c= 就是接收端本机地址）。两条路径都设置读超时/rcvbuf。
+        // **立即 bind，绝不按需**：发送端是常驻发流（静音也发 RTP），一旦延后 bind，
+        // 我们就会落在一条已经跑了几十万包的流中间——第一个序号跳变其实来自"没监听的
+        // 窗口"，会把 lost 归因污染成网络丢包。bind 生命周期 = 进程/流配置生命周期。
+        //
+        // 组播 → 绑组地址（不是 INADDR_ANY）+ join 组；单播 → bind 本端目的地址，不 join。
         let multicast = input.multicast_addr.is_multicast();
-        let local = if multicast {
-            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, input.port)
-        } else {
-            SocketAddrV4::new(input.multicast_addr, input.port)
-        };
+        let local = SocketAddrV4::new(input.multicast_addr, input.port);
+        let rcvbuf_requested = receiver.effective_rcvbuf_bytes();
+        let mut rcvbuf_applied = false;
+        let mut rcvbuf_bytes = None;
         let socket = if multicast {
             #[cfg(target_os = "linux")]
             {
-                bind_reusable_multicast_socket(local)?
+                let (socket, applied, actual) =
+                    bind_multicast_socket(input.multicast_addr, input.port, rcvbuf_requested)?;
+                rcvbuf_applied = applied;
+                rcvbuf_bytes = actual;
+                socket
             }
             #[cfg(not(target_os = "linux"))]
             {
-                UdpSocket::bind(local).map_err(|err| {
+                // 非 Linux：保持 INADDR_ANY + 端口（Windows 的地址冲突语义与 Linux 不同，
+                // 且没有 IP_MULTICAST_ALL；组过滤靠 join + 内核默认行为）。
+                // 该平台的 SO_RCVBUF 函数是 no-op，下面会如实上报 false/None。
+                let any = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, input.port);
+                UdpSocket::bind(any).map_err(|err| {
                     ReceiverError::new(
                         codes::RECEIVER_BIND,
-                        format!("bind udp {local} failed: {err}"),
+                        format!("bind udp {any} failed: {err}"),
                     )
                 })?
             }
@@ -442,12 +584,41 @@ impl UdpPacketSource {
                     )
                 })?;
         }
-        let rcvbuf_applied = receiver
-            .rcvbuf_bytes
-            .is_some_and(|bytes| apply_rcvbuf(&socket, bytes));
+        // SO_RCVBUF：组播路径已在 bind 之前设置（见 bind_multicast_socket）；其它路径在这里
+        // best-effort 补一次（单播/非 Linux）。最后**不管成功与否都回读实际值**——状态出口只信
+        // 回读值，不信请求值。
+        if rcvbuf_requested.is_some_and(|bytes| !rcvbuf_applied && apply_rcvbuf(&socket, bytes)) {
+            rcvbuf_applied = true;
+        }
+        if rcvbuf_applied {
+            rcvbuf_bytes = read_rcvbuf(&socket);
+        }
+        // 批量收包（recvmmsg）与 SO_RXQ_OVFL：仅 64 位 Linux；其它平台回落单包 recv。
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        let (batch, rxq_overflow_reason) = {
+            use std::os::fd::AsRawFd;
+            let enabled = batch_ffi::enable_rxq_overflow(socket.as_raw_fd());
+            let batch = batch_ffi::RecvBatch::new(receiver.packet_bytes.min(MAX_PACKET_BYTES));
+            (
+                Some(batch),
+                if enabled {
+                    None
+                } else {
+                    Some(socket_drop_codes::RXQ_OVFL_NOT_ENABLED)
+                },
+            )
+        };
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        let rxq_overflow_reason: Option<&'static str> =
+            Some(socket_drop_codes::RXQ_OVFL_UNSUPPORTED);
         Ok(Self {
             socket,
             rcvbuf_applied,
+            rcvbuf_requested,
+            rcvbuf_bytes,
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            batch,
+            rxq_overflow_reason,
         })
     }
 
@@ -455,10 +626,54 @@ impl UdpPacketSource {
     pub fn socket_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
+
+    /// 请求的 SO_RCVBUF 字节数（None = 不设置）。
+    ///
+    /// 与 [Self::rcvbuf_bytes] 配对：请求值与回读值的差说明内核做了什么
+    /// （SO_RCVBUF 翻倍记账、被 `net.core.rmem_max` 截断）。
+    pub fn rcvbuf_requested_bytes(&self) -> Option<usize> {
+        self.rcvbuf_requested
+    }
+
+    /// **实际生效**的 SO_RCVBUF 字节数（`getsockopt` 回读；非 Linux 恒 None）。
+    pub fn rcvbuf_bytes(&self) -> Option<usize> {
+        self.rcvbuf_bytes
+    }
 }
 
 impl PacketSource for UdpPacketSource {
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // 批量路径：先从 recvmmsg 的批里搬；批空了再收一批。
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        if self.batch.is_some() {
+            if let Some(len) = self.batch.as_mut().and_then(|batch| batch.next_packet(buf)) {
+                return Ok(len);
+            }
+            let refill = {
+                use std::os::fd::AsRawFd;
+                let fd = self.socket.as_raw_fd();
+                self.batch.as_mut().expect("batch checked above").refill(fd)
+            };
+            match refill {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                Ok(_) => {
+                    return self
+                        .batch
+                        .as_mut()
+                        .and_then(|batch| batch.next_packet(buf))
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock));
+                }
+                Err(err) => {
+                    if batch_ffi::is_unsupported(&err) {
+                        // 老内核没有 recvmmsg：永久回落单包 recv，并如实记原因。
+                        self.batch = None;
+                        self.rxq_overflow_reason = Some(socket_drop_codes::RXQ_OVFL_UNSUPPORTED);
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+        }
         self.socket.recv(buf)
     }
 
@@ -469,82 +684,502 @@ impl PacketSource for UdpPacketSource {
     fn rcvbuf_applied(&self) -> bool {
         self.rcvbuf_applied
     }
+
+    fn rcvbuf_bytes(&self) -> Option<usize> {
+        self.rcvbuf_bytes
+    }
+
+    fn socket_drops(&self) -> Result<SocketDropCounters, &'static str> {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        if let Some(batch) = self.batch.as_ref() {
+            if let Some(kernel) = batch.last_drops() {
+                return Ok(SocketDropCounters {
+                    lost_socket: batch.lost_socket(),
+                    socket_rxq_ovfl: u64::from(kernel),
+                });
+            }
+        }
+        match self.rxq_overflow_reason {
+            Some(reason) => Err(reason),
+            None => Err(socket_drop_codes::RXQ_OVFL_NO_SAMPLE),
+        }
+    }
 }
 
-/// Linux 组播收包 socket：允许同一 UDP 端口上多个组播组（NSP 16.150/16.151:5004）。
+/// Linux 组播收包 socket：绑**组地址** + SO_REUSEADDR + `IP_MULTICAST_ALL=0`。
 ///
-/// 默认 std UdpSocket::bind 不允许两个 socket bind 同一端口；NSP 两路流用同一端口，
-/// 必须 SO_REUSEADDR。又因为 Linux 的 IP_MULTICAST_ALL 默认会把本机加入的所有组播组
-/// 都投递给每个同端口 socket，这里显式置 0，保证流 0 只收 16.150、流 1 只收 16.151。
+/// 三件事都必须做，缺一件就会收到不属于本流的包（这就是 foreign_payloads 约占 50% 的原因）：
+///
+/// 1. `SO_REUSEADDR`：NSP 两路流用同一端口（16.150/16.151:5004），没有它第二个 socket
+///    bind 直接失败；
+/// 2. **bind 组地址**（不是 `INADDR_ANY`）：内核据此只把该组（+ 该端口的单播）投给本 socket。
+///    绑不上（容器/内核限制）时回落 `INADDR_ANY` 并打一行 stderr——回落时只能靠第 3 条过滤；
+/// 3. `IP_MULTICAST_ALL=0`：Linux 默认会把**本机加入的所有组**在该端口上的流量投给每个
+///    同端口 socket（同端口单播也算），不置 0 就必然收到别的流的包。
+///
+/// 另外 `SO_RCVBUF/SO_RCVBUFFORCE` 必须在 **bind 之前**设置：bind 之后到 join 之间的窗口里
+/// 内核已经可能把包排进这个 socket，缓冲那时还是系统默认（约 208 KiB）。
 /// 只影响组播路径；单播/非 Linux 仍走 std bind。
 #[cfg(target_os = "linux")]
-fn bind_reusable_multicast_socket(local: SocketAddrV4) -> Result<UdpSocket, ReceiverError> {
+fn bind_multicast_socket(
+    group: Ipv4Addr,
+    port: u16,
+    rcvbuf_request: Option<usize>,
+) -> Result<(UdpSocket, bool, Option<usize>), ReceiverError> {
     use socket2::{Domain, Protocol, Socket, Type};
+    use std::os::fd::AsRawFd;
 
+    let group_addr = SocketAddrV4::new(group, port);
+    let any_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|err| {
         ReceiverError::new(
             codes::RECEIVER_BIND,
-            format!("create udp socket for {local} failed: {err}"),
+            format!("create udp socket for {group_addr} failed: {err}"),
         )
     })?;
     socket.set_reuse_address(true).map_err(|err| {
         ReceiverError::new(
             codes::RECEIVER_SOCKET,
-            format!("set SO_REUSEADDR for {local} failed: {err}"),
+            format!("set SO_REUSEADDR for {group_addr} failed: {err}"),
         )
     })?;
-    let address: SocketAddr = local.into();
-    socket.bind(&address.into()).map_err(|err| {
-        ReceiverError::new(
-            codes::RECEIVER_BIND,
-            format!("bind udp {local} failed: {err}"),
-        )
-    })?;
+    // bind 之前放大接收缓冲：bind 之后的窗口里内核就可能开始排包。
+    let rcvbuf_applied =
+        rcvbuf_request.is_some_and(|bytes| apply_rcvbuf_fd(socket.as_raw_fd(), bytes));
+    let rcvbuf_bytes = if rcvbuf_applied {
+        read_rcvbuf_fd(socket.as_raw_fd())
+    } else {
+        None
+    };
+    // 先绑组地址；失败再退回 INADDR_ANY（+ 依赖 IP_MULTICAST_ALL=0 过滤）。
+    let group_target: SocketAddr = group_addr.into();
+    if let Err(group_error) = socket.bind(&group_target.into()) {
+        eprintln!(
+            "khaen-aes67-rx: bind {group_addr} failed ({group_error}); falling back to {any_addr} with IP_MULTICAST_ALL=0"
+        );
+        let any_target: SocketAddr = any_addr.into();
+        socket.bind(&any_target.into()).map_err(|err| {
+            ReceiverError::new(
+                codes::RECEIVER_BIND,
+                format!("bind udp {any_addr} failed: {err} (group bind {group_addr} also failed: {group_error})"),
+            )
+        })?;
+    }
     // 每个流的 socket 只接受自己显式 join 的组；否则同端口两个 socket 会互相收到对方组。
     socket.set_multicast_all_v4(false).map_err(|err| {
         ReceiverError::new(
             codes::RECEIVER_SOCKET,
-            format!("set IP_MULTICAST_ALL=0 for {local} failed: {err}"),
+            format!("set IP_MULTICAST_ALL=0 for {group_addr} failed: {err}"),
         )
     })?;
-    Ok(socket.into())
+    Ok((socket.into(), rcvbuf_applied, rcvbuf_bytes))
 }
 
-/// best-effort 设置 SO_RCVBUF：Linux 用平台 FFI（std 没有 setsockopt），其它平台不生效。
+/// Linux `<sys/socket.h>` 里的常量（std 不导出；只在本文件的 FFI 里使用）。
 #[cfg(target_os = "linux")]
-fn apply_rcvbuf(socket: &UdpSocket, bytes: usize) -> bool {
-    use std::os::fd::AsRawFd;
+mod sockopt {
+    /// `SOL_SOCKET`（asm-generic/socket.h）。
+    pub(super) const SOL_SOCKET: i32 = 1;
+    /// `SO_RCVBUF`：受 `net.core.rmem_max` 截断，内核把请求值翻倍记账。
+    pub(super) const SO_RCVBUF: i32 = 8;
+    /// `SO_RCVBUFFORCE`：绕过 `net.core.rmem_max`，需要 CAP_NET_ADMIN。
+    pub(super) const SO_RCVBUFFORCE: i32 = 33;
+    /// `SO_RXQ_OVFL`：启用后每个 `recvmsg` 带一条 cmsg，给出**本 socket** 累计丢弃数。
+    pub(super) const SO_RXQ_OVFL: i32 = 40;
 
-    // Linux <sys/socket.h> 的常量；只编译在 Linux 目标上（其它平台走下面的 no-op）。
-    const SOL_SOCKET: i32 = 1;
-    const SO_RCVBUF: i32 = 8;
     extern "C" {
-        fn setsockopt(
+        pub(super) fn setsockopt(
             socket: i32,
             level: i32,
             option_name: i32,
             option_value: *const std::ffi::c_void,
             option_len: u32,
         ) -> i32;
+        pub(super) fn getsockopt(
+            socket: i32,
+            level: i32,
+            option_name: i32,
+            option_value: *mut std::ffi::c_void,
+            option_len: *mut u32,
+        ) -> i32;
     }
+}
 
+/// best-effort 设置 SO_RCVBUF：先 `SO_RCVBUFFORCE`，失败回落 `SO_RCVBUF`；其它平台不生效。
+///
+/// 为什么优先 FORCE：普通 `SO_RCVBUF` 被 `net.core.rmem_max`（常见默认 208 KiB）截断，
+/// 8 MiB 的请求在那里只剩 2 × 208 KiB ≈ 0.29 s 的余量（1000 pps × 1472 B），等于没设；
+/// FORCE 需要 CAP_NET_ADMIN，因此**必须**保留回落路径（普通用户跑 daemon 时照样能用）。
+/// 返回是否至少有一个 setsockopt 成功；实际生效值另由 [read_rcvbuf_fd] 回读。
+///
+/// 接受裸 fd（不只是 `&UdpSocket`）：组播路径要在 socket2 里**bind 之前**设置。
+#[cfg(target_os = "linux")]
+fn apply_rcvbuf_fd(fd: std::os::fd::RawFd, bytes: usize) -> bool {
     let value = i32::try_from(bytes).unwrap_or(i32::MAX);
-    // SAFETY: fd 来自仍然存活的 UdpSocket；option_value 指向一个存活的 i32，
-    // option_len 是 Linux socklen_t（u32）下的 sizeof(i32)，与 setsockopt 的 C 约定一致。
-    unsafe {
-        setsockopt(
-            socket.as_raw_fd(),
-            SOL_SOCKET,
-            SO_RCVBUF,
-            (&value as *const i32).cast(),
-            core::mem::size_of::<i32>() as u32,
-        ) == 0
-    }
+    let apply = |option_name: i32| {
+        // SAFETY: fd 由调用方保证存活；option_value 指向一个存活的 i32，
+        // option_len 是 Linux socklen_t（u32）下的 sizeof(i32)，与 setsockopt 的 C 约定一致。
+        unsafe {
+            sockopt::setsockopt(
+                fd,
+                sockopt::SOL_SOCKET,
+                option_name,
+                (&value as *const i32).cast(),
+                core::mem::size_of::<i32>() as u32,
+            ) == 0
+        }
+    };
+    apply(sockopt::SO_RCVBUFFORCE) || apply(sockopt::SO_RCVBUF)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_rcvbuf(socket: &UdpSocket, bytes: usize) -> bool {
+    use std::os::fd::AsRawFd;
+    apply_rcvbuf_fd(socket.as_raw_fd(), bytes)
 }
 
 #[cfg(not(target_os = "linux"))]
 fn apply_rcvbuf(_socket: &UdpSocket, _bytes: usize) -> bool {
     false
+}
+
+/// 回读实际生效的 SO_RCVBUF（Linux `getsockopt`；其它平台恒 None）。
+///
+/// 内核会把 `SO_RCVBUF` 请求翻倍记账，所以回读值通常是请求值的 2 倍；被 rmem_max 截断
+/// 时回读值会明显小于请求值——这正是状态里要能看出来的事实。
+#[cfg(target_os = "linux")]
+fn read_rcvbuf_fd(fd: std::os::fd::RawFd) -> Option<usize> {
+    let mut value: i32 = 0;
+    let mut len = core::mem::size_of::<i32>() as u32;
+    // SAFETY: option_value 指向一个存活的 i32，option_len 指向存活的 u32；
+    // 成功后 getsockopt 只写这两个局部变量（不超过 sizeof(i32) 字节）。
+    let ok = unsafe {
+        sockopt::getsockopt(
+            fd,
+            sockopt::SOL_SOCKET,
+            sockopt::SO_RCVBUF,
+            (&mut value as *mut i32).cast(),
+            &mut len,
+        ) == 0
+    };
+    if ok && value > 0 {
+        usize::try_from(value).ok()
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_rcvbuf(socket: &UdpSocket) -> Option<usize> {
+    use std::os::fd::AsRawFd;
+    read_rcvbuf_fd(socket.as_raw_fd())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_rcvbuf(_socket: &UdpSocket) -> Option<usize> {
+    None
+}
+
+/// `recvmmsg` 批量收包 + `SO_RXQ_OVFL` 丢弃计数（64 位 Linux）。
+///
+/// 为什么要批量：AES67 是 1000 pps 的定速流，一次调度延迟/一次中断合并就会在 socket 里攒下
+/// 几十个包。每个包一次 `recvfrom` 意味着每个包一次系统调用 + 一次调度点；`recvmmsg` 把一批
+/// （这里 32 个）包在一次系统调用里搬进用户态，收包线程只做「搬包 + 塞无锁环」。
+///
+/// 为什么同时读 `SO_RXQ_OVFL`：`/proc/net/snmp` 的 Udp RcvbufErrors 是**命名空间级**累计量，
+/// 多 socket/多进程时无法归因；`SO_RXQ_OVFL` 的 cmsg 给的是**本 socket** 自创建以来的
+/// 累计丢弃数（u32），这才能把 `lost` 拆成 socket 层与序号层两部分。
+///
+/// 只编译在 64 位 Linux 上：`struct msghdr` 在 32 位上布局不同（这里手写 C ABI，必须布局
+/// 精确），32 位/其它平台照旧走单包 `recv`（下面 `UdpPacketSource::recv` 有回落）。
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+mod batch_ffi {
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::fd::RawFd;
+
+    /// 一批最多几个包（选 32：一次延迟攒下的典型突发量，且 32 × 2 KiB = 64 KiB 的暂存可接受）。
+    pub(super) const BATCH: usize = 32;
+    /// 每个报文的辅助数据缓冲（`CMSG_SPACE(4)` 是 24 B，留 64 B 给未来的 cmsg）。
+    const CONTROL_BYTES: usize = 64;
+    /// 控制缓冲用 u64 分配，保证 8 字节对齐（cmsghdr 要求 8 对齐）。
+    const CONTROL_WORDS: usize = CONTROL_BYTES / core::mem::size_of::<u64>();
+    /// `MSG_WAITFORONE`：有 1 个包就返回，不等到凑满 32 个（否则空闲时会白等）。
+    const MSG_WAITFORONE: i32 = 0x1_0000;
+    /// `struct cmsghdr` 的头部长度（64 位：usize + i32 + i32）。
+    const CMSG_HDR_LEN: usize = 16;
+    /// ENOSYS：内核不支持 recvmmsg 时回落单包收（不 panic、不静默停收）。
+    const ENOSYS: i32 = 38;
+
+    #[repr(C)]
+    #[derive(Debug)]
+    struct Iovec {
+        iov_base: *mut c_void,
+        iov_len: usize,
+    }
+
+    /// 与 Linux 64 位 `struct msghdr` 逐字段对应（不可加字段/改顺序）。
+    #[repr(C)]
+    #[derive(Debug)]
+    struct Msghdr {
+        msg_name: *mut c_void,
+        msg_namelen: u32,
+        msg_iov: *mut Iovec,
+        msg_iovlen: usize,
+        msg_control: *mut c_void,
+        msg_controllen: usize,
+        msg_flags: i32,
+    }
+
+    /// 与 Linux 64 位 `struct mmsghdr` 对应（msghdr + u32 msg_len + 尾部对齐）。
+    #[repr(C)]
+    #[derive(Debug)]
+    struct Mmsghdr {
+        msg_hdr: Msghdr,
+        msg_len: u32,
+    }
+
+    #[repr(C)]
+    struct Cmsghdr {
+        cmsg_len: usize,
+        cmsg_level: i32,
+        cmsg_type: i32,
+    }
+
+    extern "C" {
+        fn recvmmsg(
+            fd: i32,
+            msgvec: *mut Mmsghdr,
+            vlen: u32,
+            flags: i32,
+            timeout: *mut c_void,
+        ) -> i32;
+    }
+
+    // 布局是手写的 C ABI：编译期把它钉死（CI 在 Linux 上编译即校验），错一字节就编不过。
+    const _: () = {
+        assert!(core::mem::size_of::<Msghdr>() == 56);
+        assert!(core::mem::align_of::<Msghdr>() == 8);
+        assert!(core::mem::size_of::<Mmsghdr>() == 64);
+        assert!(core::mem::align_of::<Mmsghdr>() == 8);
+        assert!(core::mem::size_of::<Cmsghdr>() == CMSG_HDR_LEN);
+    };
+
+    /// 一批接收的暂存区（构造期一次分配；之后 refill/next 零分配）。
+    pub(super) struct RecvBatch {
+        /// 平铺的包缓冲（BATCH × slot_bytes）。
+        slab: Vec<u8>,
+        /// 每个报文的控制缓冲（u64 数组，保证 8 对齐）。
+        control: Vec<u64>,
+        iovecs: Vec<Iovec>,
+        msgs: Vec<Mmsghdr>,
+        lens: Vec<usize>,
+        slot_bytes: usize,
+        count: usize,
+        head: usize,
+        /// 最近一次 cmsg 里的 SO_RXQ_OVFL（本 socket 累计丢弃，u32 会回绕）。
+        last_drops: Option<u32>,
+        /// 本地按相邻 cmsg 增量累加的 socket 层丢包数（应与 last_drops 相等）。
+        lost_socket: u64,
+    }
+
+    impl RecvBatch {
+        /// 构造：`slot_bytes` 是单包最大字节数（= ReceiverConfig::packet_bytes）。
+        pub(super) fn new(slot_bytes: usize) -> Self {
+            let slot_bytes = slot_bytes.max(1);
+            Self {
+                slab: vec![0u8; slot_bytes * BATCH],
+                control: vec![0u64; CONTROL_WORDS * BATCH],
+                iovecs: (0..BATCH)
+                    .map(|_| Iovec {
+                        iov_base: std::ptr::null_mut(),
+                        iov_len: 0,
+                    })
+                    .collect(),
+                msgs: (0..BATCH)
+                    .map(|_| Mmsghdr {
+                        msg_hdr: Msghdr {
+                            msg_name: std::ptr::null_mut(),
+                            msg_namelen: 0,
+                            msg_iov: std::ptr::null_mut(),
+                            msg_iovlen: 0,
+                            msg_control: std::ptr::null_mut(),
+                            msg_controllen: 0,
+                            msg_flags: 0,
+                        },
+                        msg_len: 0,
+                    })
+                    .collect(),
+                lens: vec![0usize; BATCH],
+                slot_bytes,
+                count: 0,
+                head: 0,
+                last_drops: None,
+                lost_socket: 0,
+            }
+        }
+
+        /// 一次 `recvmmsg`：把当前可用的包（≤ [BATCH]）搬进 slab，返回收到的个数。
+        ///
+        /// `MSG_WAITFORONE` + socket 的 SO_RCVTIMEO：空闲时按读超时返回 EAGAIN
+        /// （与单包 recv 的契约一致，收包线程靠它检查停止标志）；内核不支持时返回 ENOSYS。
+        pub(super) fn refill(&mut self, fd: RawFd) -> io::Result<usize> {
+            self.count = 0;
+            self.head = 0;
+            let slab = self.slab.as_mut_ptr();
+            let control = self.control.as_mut_ptr();
+            for index in 0..BATCH {
+                // SAFETY: index < BATCH，slab 至少 BATCH × slot_bytes，control 至少 BATCH 组。
+                let base = unsafe { slab.add(index * self.slot_bytes) };
+                self.iovecs[index] = Iovec {
+                    iov_base: base.cast(),
+                    iov_len: self.slot_bytes,
+                };
+                // SAFETY: iovecs 长度固定为 BATCH，index < BATCH。
+                let iovec = unsafe { self.iovecs.as_mut_ptr().add(index) };
+                // SAFETY: control 至少 BATCH × CONTROL_WORDS 个 u64。
+                let control =
+                    unsafe { control.add(index * CONTROL_WORDS) }.cast::<std::ffi::c_void>();
+                let header = &mut self.msgs[index].msg_hdr;
+                header.msg_name = std::ptr::null_mut();
+                header.msg_namelen = 0;
+                header.msg_iov = iovec;
+                header.msg_iovlen = 1;
+                header.msg_control = control;
+                header.msg_controllen = CONTROL_BYTES;
+                header.msg_flags = 0;
+                self.msgs[index].msg_len = 0;
+            }
+            // SAFETY: msgs 是 BATCH 个布局精确的 mmsghdr；timeout = NULL 表示用 socket 的
+            // SO_RCVTIMEO；flags 只有 MSG_WAITFORONE。返回值 < 0 时 errno 由 last_os_error 读。
+            let received = unsafe {
+                recvmmsg(
+                    fd,
+                    self.msgs.as_mut_ptr(),
+                    BATCH as u32,
+                    MSG_WAITFORONE,
+                    std::ptr::null_mut(),
+                )
+            };
+            if received < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let received = usize::try_from(received).unwrap_or(0).min(BATCH);
+            for index in 0..received {
+                let len = self.msgs[index].msg_len as usize;
+                self.lens[index] = len.min(self.slot_bytes);
+                // SAFETY: msg_control/msg_controllen 由内核填写，指向上面那块 u64 控制缓冲。
+                if let Some(drops) = unsafe {
+                    read_rxq_overflow(
+                        self.msgs[index]
+                            .msg_hdr
+                            .msg_control
+                            .cast_const()
+                            .cast::<u8>(),
+                        self.msgs[index].msg_hdr.msg_controllen,
+                    )
+                } {
+                    // 本地累加：cmsg 给的是"收到这个包那一刻本 socket 的累计丢弃"，
+                    // 相邻两个报文的差就是这期间丢掉的个数（u32 回绕用 wrapping_sub），
+                    // 第一个样本的绝对值也要算进 lost_socket（从 socket 创建起就丢的）。
+                    self.lost_socket = match self.last_drops {
+                        Some(previous) => self
+                            .lost_socket
+                            .saturating_add(u64::from(drops.wrapping_sub(previous))),
+                        None => u64::from(drops),
+                    };
+                    self.last_drops = Some(drops);
+                }
+            }
+            self.count = received;
+            Ok(received)
+        }
+
+        /// 取下一包到调用方缓冲；批内取空返回 None。
+        pub(super) fn next_packet(&mut self, buf: &mut [u8]) -> Option<usize> {
+            if self.head >= self.count {
+                return None;
+            }
+            let index = self.head;
+            self.head += 1;
+            let len = self.lens[index].min(buf.len());
+            // SAFETY: index < count ≤ BATCH，源区间 [index*slot_bytes, +len) 在 slab 内，
+            // 与 buf（len 字节）不重叠（不同分配）。
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    self.slab.as_ptr().add(index * self.slot_bytes),
+                    buf.as_mut_ptr(),
+                    len,
+                );
+            }
+            Some(len)
+        }
+
+        /// 最近的 SO_RXQ_OVFL 值（本 socket 累计丢弃，内核口径）。
+        pub(super) fn last_drops(&self) -> Option<u32> {
+            self.last_drops
+        }
+
+        /// 本地累加的 socket 层丢包数（应与 [Self::last_drops] 相等）。
+        pub(super) fn lost_socket(&self) -> u64 {
+            self.lost_socket
+        }
+    }
+
+    /// 启用 `SO_RXQ_OVFL`：之后每个报文带一条 cmsg 给出本 socket 累计丢弃。
+    pub(super) fn enable_rxq_overflow(fd: RawFd) -> bool {
+        let enable: i32 = 1;
+        // SAFETY: fd 由调用方保证存活；option_value 指向存活的 i32，长度 4 = sizeof(i32)。
+        unsafe {
+            super::sockopt::setsockopt(
+                fd,
+                super::sockopt::SOL_SOCKET,
+                super::sockopt::SO_RXQ_OVFL,
+                (&enable as *const i32).cast(),
+                core::mem::size_of::<i32>() as u32,
+            ) == 0
+        }
+    }
+
+    /// 从控制缓冲里取 SO_RXQ_OVFL 的 u32（没有这条 cmsg 返回 None）。
+    ///
+    /// cmsg 遍历：`cmsg_len` 含头部，头部 16 B，按 8 字节对齐前进（CMSG_ALIGN）。
+    /// 全部用 `read_unaligned`：控制缓冲虽然是 8 对齐分配的，但内核写的是 C 结构，
+    /// 用 unaligned 读不依赖任何假设。
+    unsafe fn read_rxq_overflow(control: *const u8, controllen: usize) -> Option<u32> {
+        if control.is_null() {
+            return None;
+        }
+        let mut offset = 0usize;
+        while offset + CMSG_HDR_LEN <= controllen {
+            // SAFETY: offset + CMSG_HDR_LEN <= controllen，读的是内核写好的头部。
+            let header =
+                unsafe { core::ptr::read_unaligned(control.add(offset).cast::<Cmsghdr>()) };
+            if header.cmsg_len < CMSG_HDR_LEN || header.cmsg_len > controllen - offset {
+                return None;
+            }
+            if header.cmsg_level == super::sockopt::SOL_SOCKET
+                && header.cmsg_type == super::sockopt::SO_RXQ_OVFL
+                && header.cmsg_len >= CMSG_HDR_LEN + core::mem::size_of::<u32>()
+            {
+                // SAFETY: cmsg_len 至少覆盖头部 + 4 B，offset + 16 在缓冲内。
+                return Some(unsafe {
+                    core::ptr::read_unaligned(control.add(offset + CMSG_HDR_LEN).cast::<u32>())
+                });
+            }
+            let next = (header.cmsg_len + 7) & !7usize;
+            if next < CMSG_HDR_LEN {
+                return None;
+            }
+            offset += next;
+        }
+        None
+    }
+
+    /// 内核不支持 recvmmsg（ENOSYS）：调用方应回落到单包 recv。
+    pub(super) fn is_unsupported(error: &io::Error) -> bool {
+        error.raw_os_error() == Some(ENOSYS)
+    }
 }
 
 // ===========================================================================
@@ -562,10 +1197,90 @@ pub struct ReceiverStats {
     pub queue_full_drops: u64,
     /// recv 的系统错误数（不含正常的 WouldBlock/TimedOut）。
     pub recv_errors: u64,
+    /// SO_RCVBUF 的请求值（配置显式值 > `KHAEN_RCVBUF_BYTES` > 默认 8 MiB；None = 不设置）。
+    pub rcvbuf_requested_bytes: Option<usize>,
     /// SO_RCVBUF 是否设置成功（best-effort；非 Linux 恒为 false）。
     pub rcvbuf_applied: bool,
+    /// **实际生效**的 SO_RCVBUF 字节数（`getsockopt` 回读；None = 未设置/平台不支持/读不到）。
+    ///
+    /// 与 `rcvbuf_requested_bytes` 的差就是内核干的活：SO_RCVBUF 会翻倍记账，并可能被
+    /// `net.core.rmem_max` 截断（这时回读值远小于请求值）。态状读方只看这个值。
+    pub socket_rcvbuf_bytes: Option<usize>,
+    /// 内核 socket 层累计丢弃（Linux `/proc/net/snmp` Udp `RcvbufErrors`，**命名空间级**）。
+    ///
+    /// 只有 [Runtime::status] 采样（读 /proc 是控制路径 IO，不在收包线程/RT 路径做）；
+    /// [Aes67Receiver::stats] 直接读时恒为 None。None 时看 `socket_drops_reason`。
+    pub socket_drops: Option<u64>,
+    /// `socket_drops` 为 None 时的稳定原因码（有真值时恒为 None）。
+    pub socket_drops_reason: Option<&'static str>,
+    /// **本地累加**的 socket 层丢包数（`lost` 里属于 socket 的那部分；来自 SO_RXQ_OVFL 增量）。
+    pub lost_socket: Option<u64>,
+    /// 内核 `SO_RXQ_OVFL` cmsg 给出的**累计**丢弃数（"内核亲口说的"那一份）。
+    ///
+    /// 未回绕时 `lost_socket` 必须等于它；不等说明本地累加或 cmsg 读取漏了一拍。
+    pub socket_rxq_ovfl: Option<u64>,
+    /// `lost_socket` / `socket_rxq_ovfl` 为 None 时的稳定原因码（有真值时恒为 None）。
+    pub lost_socket_reason: Option<&'static str>,
     /// 收包线程是否在跑（stop() 之后为 false）。
     pub running: bool,
+}
+
+/// `socket_drops` 读不到时的稳定原因码（状态里回显这些常量，不编数值）。
+pub mod socket_drop_codes {
+    /// 非 Linux 目标：没有 `/proc/net/snmp`。
+    pub const NOT_LINUX: &str = "ERR_SOCKET_DROPS_LINUX_ONLY";
+    /// Linux 存在但 `/proc/net/snmp` 读失败（受限容器/命名空间）。
+    pub const PROC_UNAVAILABLE: &str = "ERR_SOCKET_DROPS_PROC_UNAVAILABLE";
+    /// 读到了但 Udp 表里没有 `RcvbufErrors` 列（内核版本差异）。
+    pub const FIELD_MISSING: &str = "ERR_SOCKET_DROPS_FIELD_MISSING";
+    /// 本平台/本目标不支持 `SO_RXQ_OVFL`（非 Linux，或 32 位 Linux 的批量路径未编译）。
+    pub const RXQ_OVFL_UNSUPPORTED: &str = "ERR_SOCKET_DROPS_RXQ_OVFL_UNSUPPORTED";
+    /// `setsockopt(SO_RXQ_OVFL)` 失败（权限/内核差异）。
+    pub const RXQ_OVFL_NOT_ENABLED: &str = "ERR_SOCKET_DROPS_RXQ_OVFL_NOT_ENABLED";
+    /// 已启用但还没收到带 cmsg 的包（新 socket，尚无样本）。
+    pub const RXQ_OVFL_NO_SAMPLE: &str = "ERR_SOCKET_DROPS_RXQ_OVFL_NO_SAMPLE";
+}
+
+/// 从 `/proc/net/snmp` 文本里取 Udp 的 `RcvbufErrors`（纯函数，便于离线测试）。
+///
+/// 为什么要**按列名**而不是列序：内核会随版本增删 Udp 列（`MemErrors`、`IgnoredMulti`…），
+/// 按列序读会在别的内核上悄悄读成别的字段（例如 `InErrors`），把"网络错包"当成"缓冲溢出"。
+/// 缺列时返回 None（调用方填原因码），绝不猜 0。
+pub fn parse_udp_rcvbuf_errors(snmp: &str) -> Option<u64> {
+    let mut index: Option<usize> = None;
+    for line in snmp.lines() {
+        let Some(rest) = line.strip_prefix("Udp:") else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        match index {
+            // 第一行 Udp 是列名（后续那一行才是数值）。
+            None => {
+                index = Some(fields.iter().position(|name| *name == "RcvbufErrors")?);
+            }
+            Some(position) => return fields.get(position)?.parse::<u64>().ok(),
+        }
+    }
+    None
+}
+
+/// 读内核 Udp `RcvbufErrors`（socket 层因接收缓冲满而丢弃的 datagram 数）。
+///
+/// 语义边界（如实说明，别当成本 socket 的精确值）：这是**命名空间级累计量**，
+/// 统计该网络命名空间里所有 UDP socket 的 rcvbuf 溢出；本进程通常只有一路 AES67 收包
+/// socket，所以它近似等于本 socket 的丢弃数，多 socket/多进程并存时只能当上界。
+/// 与 `ReceiverStats::queue_full_drops`（应用侧 SPSC 满）是**两层不同的丢包**，不能相加。
+#[cfg(target_os = "linux")]
+pub fn read_udp_rcvbuf_errors() -> Result<u64, &'static str> {
+    let text = std::fs::read_to_string("/proc/net/snmp")
+        .map_err(|_| socket_drop_codes::PROC_UNAVAILABLE)?;
+    parse_udp_rcvbuf_errors(&text).ok_or(socket_drop_codes::FIELD_MISSING)
+}
+
+/// 非 Linux：没有 `/proc/net/snmp`，如实返回原因码（不假装 0 丢包）。
+#[cfg(not(target_os = "linux"))]
+pub fn read_udp_rcvbuf_errors() -> Result<u64, &'static str> {
+    Err(socket_drop_codes::NOT_LINUX)
 }
 
 /// SPSC 槽位：定长字节数组 + 长度 + **到达时刻**。
@@ -635,6 +1350,12 @@ struct ReceiverCounters {
     bytes_received: AtomicU64,
     queue_full_drops: AtomicU64,
     recv_errors: AtomicU64,
+    /// 本地累加的 socket 层丢包（SO_RXQ_OVFL 增量）。
+    lost_socket: AtomicU64,
+    /// 内核累计的 socket 层丢弃（SO_RXQ_OVFL 原始值）。
+    socket_rxq_ovfl: AtomicU64,
+    /// 是否已经拿到过至少一个 SO_RXQ_OVFL 样本。
+    socket_rxq_ovfl_seen: AtomicBool,
 }
 
 /// AES67 UDP 收包线程：socket → SPSC。
@@ -649,6 +1370,12 @@ pub struct Aes67Receiver {
     handle: Option<JoinHandle<()>>,
     local_addr: Option<SocketAddr>,
     rcvbuf_applied: bool,
+    /// SO_RCVBUF 请求值（来自 [ReceiverConfig::effective_rcvbuf_bytes]，状态里回显）。
+    rcvbuf_requested: Option<usize>,
+    /// 回读的实际 SO_RCVBUF（来自 `PacketSource::rcvbuf_bytes`）。
+    rcvbuf_bytes: Option<usize>,
+    /// spawn 时 `socket_drops` 不可用的原因码（None = 可用或只是还没有样本）。
+    socket_drops_spawn_reason: Option<&'static str>,
 }
 
 impl Aes67Receiver {
@@ -676,6 +1403,15 @@ impl Aes67Receiver {
         let (producer, consumer) = ring::channel::<PacketSlot>(config.pending_packets);
         let local_addr = source.local_addr();
         let rcvbuf_applied = source.rcvbuf_applied();
+        let rcvbuf_requested = config.effective_rcvbuf_bytes();
+        let rcvbuf_bytes = source.rcvbuf_bytes();
+        // spawn 时先探一次 socket_drops：拿到就说明这个 socket 能报 socket 层丢包；
+        // NO_SAMPLE 只是"还没有 packet"，不能算不可用。
+        let socket_drops_spawn_reason = match source.socket_drops() {
+            Ok(_) => None,
+            Err(socket_drop_codes::RXQ_OVFL_NO_SAMPLE) => None,
+            Err(reason) => Some(reason),
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(ReceiverCounters::default());
         let thread_stop = Arc::clone(&stop);
@@ -684,11 +1420,15 @@ impl Aes67Receiver {
         let handle = thread::Builder::new()
             .name(String::from("khaen-aes67-rx"))
             .spawn(move || {
-                // 收包线程的 RT 优先级是 opt-in；默认不设置（保持现有测试/平台行为）。
-                match khaen_core::realtime::init_current_thread_from_env("KHAEN_RX_RT_PRIORITY") {
-                    Ok(Some(priority)) => {
-                        eprintln!("khaen-aes67-rx: SCHED_FIFO priority {priority} requested")
-                    }
+                // 收包线程 RT 优先级（opt-in）：显式环境变量优先；否则比块线程（DSP）高一档。
+                match rx_rt_priority().and_then(|priority| match priority {
+                    Some(priority) => khaen_core::realtime::set_current_thread_realtime(priority)
+                        .map(|()| Some(priority)),
+                    None => Ok(None),
+                }) {
+                    Ok(Some(priority)) => eprintln!(
+                        "khaen-aes67-rx: SCHED_FIFO priority {priority} requested (read thread outranks the block thread)"
+                    ),
                     Ok(None) => {}
                     Err(error) => {
                         eprintln!("khaen-aes67-rx: realtime scheduling not applied: {error}")
@@ -716,6 +1456,9 @@ impl Aes67Receiver {
             handle: Some(handle),
             local_addr,
             rcvbuf_applied,
+            rcvbuf_requested,
+            rcvbuf_bytes,
+            socket_drops_spawn_reason,
         })
     }
 
@@ -738,12 +1481,30 @@ impl Aes67Receiver {
 
     /// 统计快照。
     pub fn stats(&self) -> ReceiverStats {
+        // SO_RXQ_OVFL 是否已经拿到过样本（收包线程第一次读到 cmsg 就置位）。
+        let seen = self.counters.socket_rxq_ovfl_seen.load(Ordering::Relaxed);
         ReceiverStats {
             packets_received: self.counters.packets_received.load(Ordering::Relaxed),
             bytes_received: self.counters.bytes_received.load(Ordering::Relaxed),
             queue_full_drops: self.counters.queue_full_drops.load(Ordering::Relaxed),
             recv_errors: self.counters.recv_errors.load(Ordering::Relaxed),
+            rcvbuf_requested_bytes: self.rcvbuf_requested,
             rcvbuf_applied: self.rcvbuf_applied,
+            socket_rcvbuf_bytes: self.rcvbuf_bytes,
+            // 内核丢弃计数是 /proc 级 IO：只有 Runtime::status（控制路径）采样，这里不读。
+            socket_drops: None,
+            socket_drops_reason: None,
+            // socket 层丢弃（SO_RXQ_OVFL）是收包线程缓存的 cmsg 值：这里只是读原子量。
+            lost_socket: seen.then(|| self.counters.lost_socket.load(Ordering::Relaxed)),
+            socket_rxq_ovfl: seen.then(|| self.counters.socket_rxq_ovfl.load(Ordering::Relaxed)),
+            lost_socket_reason: if seen {
+                None
+            } else {
+                Some(
+                    self.socket_drops_spawn_reason
+                        .unwrap_or(socket_drop_codes::RXQ_OVFL_NO_SAMPLE),
+                )
+            },
             running: self.handle.is_some() && !self.stop.load(Ordering::Acquire),
         }
     }
@@ -814,6 +1575,14 @@ impl PacketSource for BoxedSource {
     fn rcvbuf_applied(&self) -> bool {
         self.0.rcvbuf_applied()
     }
+
+    fn rcvbuf_bytes(&self) -> Option<usize> {
+        self.0.rcvbuf_bytes()
+    }
+
+    fn socket_drops(&self) -> Result<SocketDropCounters, &'static str> {
+        self.0.socket_drops()
+    }
 }
 
 /// 启动装配：采集模式用惰性包源占位（不占 UDP 端口），否则按每路 AES67 流绑定 UDP。
@@ -853,10 +1622,44 @@ fn udp_source_factory() -> SourceFactory {
     })
 }
 
-/// 收包线程主循环：读一个 datagram → **打到达时刻** → 拷进 SPSC 槽位 → 满则计数丢弃。
+/// 收包线程的 RT 优先级：显式 `KHAEN_RX_RT_PRIORITY` 优先，否则取块线程优先级 + 1。
+///
+/// 为什么必须是"高于块线程"：收包线程的唯一职责是尽快把 socket 排空进 SPSC；它一旦被块线程
+/// 抢占，包就积在内核缓冲里，而 socket 缓冲再大也只是把丢包推迟（N150 实测 >>>）。
+/// 块线程优先级来自 rt-host 的 `KHAEN_RT_PRIORITY`；读线程没设 `KHAEN_RX_RT_PRIORITY` 时
+/// 自动取 `min(DSP+1, 99)`，避免部署时只设了一个变量就退化成同优先级。
+/// 两个都没设 → 不设置（opt-in 行为不变；测试/Windows 上不碰调度策略）。
+fn rx_rt_priority() -> Result<Option<i32>, String> {
+    if let Ok(raw) = std::env::var("KHAEN_RX_RT_PRIORITY") {
+        return khaen_core::realtime::parse_priority(Some(&raw));
+    }
+    let dsp = std::env::var("KHAEN_RT_PRIORITY").ok();
+    match khaen_core::realtime::parse_priority(dsp.as_deref())? {
+        Some(priority) => Ok(Some(
+            priority
+                .saturating_add(1)
+                .min(khaen_core::realtime::MAX_PRIORITY),
+        )),
+        None => Ok(None),
+    }
+}
+
+/// 收包内层一次排空的 burst 上限（包）。
+///
+/// 为什么需要"排空"：一次调度延迟/中断合并会让 socket 里一次排好几个包，若每轮外层循环
+/// 只 recv 一次，剩下的包要等下一轮，等于给内核缓冲多留一个周期的溢出窗口；正确做法是
+/// 一次 recv 成功就接着取，直到 WouldBlock/TimedOut（socket 空）。上限只为让停止标志与
+/// 错误处理有机会运行：64 = SPSC 默认容量的 2 倍，够吃掉一次几十毫秒停顿的突发。
+const RECV_DRAIN_BURST: usize = 64;
+
+/// 收包线程主循环：**连续排空** socket（每次 recv 成功后再取，直到空）→ 打到达时刻 →
+/// 拷进 SPSC 槽位 → 满则计数丢弃。
 ///
 /// 时刻在这里取（`source.recv` 返回后的第一件事）：这是整条链上"真正收到包"的位置。
 /// 取的是单调钟，不是"当前块序号 × 块时长"——后者会把网络抖动抹平成 0。
+///
+/// 排空语义（T322）：内层循环把**这次已经可用**的包一次吃光（上限 [RECV_DRAIN_BURST]），
+/// 而不是一圈只取一个。外层循环保留停止标志检查与 5 s 诊断输出。
 fn receiver_loop<S: PacketSource>(
     mut source: S,
     producer: Producer<PacketSlot>,
@@ -875,49 +1678,77 @@ fn receiver_loop<S: PacketSource>(
     let mut trace_ok: u64 = 0;
     let mut trace_err: u64 = 0;
     let mut trace_push_fail: u64 = 0;
+    let mut trace_drain_max: usize = 0;
     let mut trace_last = std::time::Instant::now();
     while !stop.load(Ordering::Acquire) {
         trace_loops = trace_loops.saturating_add(1);
-        let mut slot = PacketSlot::new();
-        match source.recv(&mut slot.bytes[..recv_len]) {
-            Ok(len) => {
-                let len = len.min(recv_len);
-                slot.len = len as u16;
-                // 到达时刻：紧贴 recv 返回，早于任何拷贝/RTP 解析/入队。
-                slot.arrival_ns = clock.now_ns();
-                trace_ok = trace_ok.saturating_add(1);
-                if producer.push(slot) {
-                    // 先 push 再计数：块线程/测试看到计数时槽位已经可见。
-                    counters.packets_received.fetch_add(1, Ordering::Relaxed);
-                    counters
-                        .bytes_received
-                        .fetch_add(u64::try_from(len).unwrap_or(0), Ordering::Relaxed);
-                } else {
-                    trace_push_fail = trace_push_fail.saturating_add(1);
-                    counters.queue_full_drops.fetch_add(1, Ordering::Relaxed);
+        // 内层排空：recv 成功就继续取（不管 SPSC 是否推得进去，读出来就要么入队要么计数丢弃，
+        // 不能把包留在内核缓冲里）。任何 WouldBlock/TimedOut/Interrupted 或错误都退出内层。
+        let mut drained: usize = 0;
+        loop {
+            let mut slot = PacketSlot::new();
+            match source.recv(&mut slot.bytes[..recv_len]) {
+                Ok(len) => {
+                    let len = len.min(recv_len);
+                    slot.len = len as u16;
+                    // 到达时刻：紧贴 recv 返回，早于任何拷贝/RTP 解析/入队。
+                    slot.arrival_ns = clock.now_ns();
+                    trace_ok = trace_ok.saturating_add(1);
+                    if producer.push(slot) {
+                        // 先 push 再计数：块线程/测试看到计数时槽位已经可见。
+                        counters.packets_received.fetch_add(1, Ordering::Relaxed);
+                        counters
+                            .bytes_received
+                            .fetch_add(u64::try_from(len).unwrap_or(0), Ordering::Relaxed);
+                    } else {
+                        trace_push_fail = trace_push_fail.saturating_add(1);
+                        counters.queue_full_drops.fetch_add(1, Ordering::Relaxed);
+                    }
+                    drained = drained.saturating_add(1);
+                    if drained >= RECV_DRAIN_BURST || stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    match err.kind() {
+                        io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted => {}
+                        _ => {
+                            trace_err = trace_err.saturating_add(1);
+                            counters.recv_errors.fetch_add(1, Ordering::Relaxed);
+                            // 持续错误（网卡消失等）时不要忙等烧 CPU；停止标志在下一轮检查。
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                    // socket 已空（或出错）：结束本次排空，回到外层检查停止标志/打诊断。
+                    break;
                 }
             }
-            Err(err) => match err.kind() {
-                io::ErrorKind::WouldBlock
-                | io::ErrorKind::TimedOut
-                | io::ErrorKind::Interrupted => {}
-                _ => {
-                    trace_err = trace_err.saturating_add(1);
-                    counters.recv_errors.fetch_add(1, Ordering::Relaxed);
-                    // 持续错误（网卡消失等）时不要忙等烧 CPU；停止标志在下一轮检查。
-                    thread::sleep(Duration::from_millis(1));
-                }
-            },
+        }
+        trace_drain_max = trace_drain_max.max(drained);
+        // socket 层丢弃：每轮排空后读一次（源里缓存的是 cmsg 值，零系统调用）。
+        // 这是 `lost` 里"内核帮我丢掉的那部分"，与序号缺口估算分开上报。
+        if let Ok(drops) = source.socket_drops() {
+            counters
+                .lost_socket
+                .store(drops.lost_socket, Ordering::Relaxed);
+            counters
+                .socket_rxq_ovfl
+                .store(drops.socket_rxq_ovfl, Ordering::Relaxed);
+            counters.socket_rxq_ovfl_seen.store(true, Ordering::Relaxed);
         }
         if trace && trace_last.elapsed() >= std::time::Duration::from_secs(5) {
+            // drain_max = 本窗口内单次排空吃到的最大包数：>1 说明确实按可用包数排空了。
             eprintln!(
-                "khaen-recv-trace: loops={} ok={} err={} push_fail={} recv_len={}",
-                trace_loops, trace_ok, trace_err, trace_push_fail, recv_len
+                "khaen-recv-trace: loops={} ok={} err={} push_fail={} drain_max={} recv_len={}",
+                trace_loops, trace_ok, trace_err, trace_push_fail, trace_drain_max, recv_len
             );
             trace_loops = 0;
             trace_ok = 0;
             trace_err = 0;
             trace_push_fail = 0;
+            trace_drain_max = 0;
             trace_last = std::time::Instant::now();
         }
     }
@@ -2298,6 +3129,25 @@ impl<P: PcmOutput> Runtime<P> {
         self.output_stage.calibration_bypass()
     }
 
+    /// 收包统计快照，并补上内核 socket 层丢弃（控制路径专享）。
+    ///
+    /// 为什么在这里读：`/proc/net/snmp` 是 IO + 分配，既不能放进收包线程（会拖慢排空），
+    /// 也不能放进 RT 块路径。状态快照本来就在控制线程上，是唯一合适的采样点。
+    fn receiver_status(&self) -> ReceiverStats {
+        let mut stats = self.receiver.stats();
+        match read_udp_rcvbuf_errors() {
+            Ok(drops) => {
+                stats.socket_drops = Some(drops);
+                stats.socket_drops_reason = None;
+            }
+            Err(reason) => {
+                stats.socket_drops = None;
+                stats.socket_drops_reason = Some(reason);
+            }
+        }
+        stats
+    }
+
     /// 状态快照（非实时路径；会克隆设备监督器的错误文本）。
     pub fn status(&self) -> RuntimeStatus {
         let device = self.driver.status();
@@ -2324,7 +3174,7 @@ impl<P: PcmOutput> Runtime<P> {
             },
             capture: self.capture.as_ref().map(CaptureInput::stats),
             output: self.backend.stats(),
-            receiver: self.receiver.stats(),
+            receiver: self.receiver_status(),
             device_rate: device.device_rate,
             plan_rate: device.plan_rate,
             rate_asserted: device.rate_asserted,

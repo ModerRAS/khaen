@@ -990,6 +990,30 @@ impl Default for AdaptiveSnapshotCell {
     }
 }
 
+/// 抖动环工作模式（状态出口字段）。
+///
+/// 为什么先立字段：将来若做「检测到深度重排就临时放大环」，延迟会随之变大；外部对时间点
+/// 必须能看出这中间发生过模式切换与放大倍数，否则会把"环变大"误判成"延迟变了"。
+/// 本任务**不实现**放大（不拿延迟换指标），所以恒为 [RingMode::Normal] / 100%。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RingMode {
+    /// 正常：容量 = 配置推导值（倍数 100%）。
+    #[default]
+    Normal,
+    /// 重排放大：容量按倍数放大（**未实现**，仅保留枚举与状态字段）。
+    ReorderBoost,
+}
+
+impl RingMode {
+    /// 稳定名字（JSON/证据用）。
+    pub const fn name(self) -> &'static str {
+        match self {
+            RingMode::Normal => "normal",
+            RingMode::ReorderBoost => "reorder_boost",
+        }
+    }
+}
+
 /// AES67 输入累积统计（Copy 快照；jitter_fill/ssrc/asrc 是快照值，其余为累计值）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Aes67InputStats {
@@ -1007,6 +1031,44 @@ pub struct Aes67InputStats {
     pub reanchors: u64,
     /// 前向时间戳跳变触发的「跟到最新时间」重锚次数（丢弃环内旧数据，不丢后续流）。
     pub future_reanchors: u64,
+    /// 「写游标之前、但仍在环内且未被读消费」的包被接受写入的次数（T322 重排吸收）。
+    ///
+    /// 与 `late` 互斥：这类包的数据还在环里、播放游标也没读过，补写只是填洞，
+    /// 不重建时间线、不增加延迟；真正的 late（已被消费）照旧丢弃并计入 `late`。
+    pub write_behind_accepted: u64,
+    /// 观测到的最大「序号后退深度」（**包数** = 当前最高序号 − 本包序号；0 = 从未后退）。
+    ///
+    /// 只有包数不好跨配置比较（ptime 可能变）；媒体时间口径见 `reorder_depth_max_ms`。
+    /// 这只影响观测，不参与任何判定（判定只看帧区间是否在环内且未被消费）。
+    pub reorder_depth_max_pkts: u64,
+    /// 观测到的最大后退深度的**媒体时间**（毫秒 = 后退帧数 × 1000 / sample_rate）。
+    ///
+    /// 为什么用帧数换算：包数与 ptime 两层都可能变（ptime、声道数），只有帧 → 毫秒
+    /// 是配置无关的。N150 实测一次后退 43 包 × 2 ms = 86 ms。
+    pub reorder_depth_max_ms: u64,
+    /// 「写回吸收窗口」**上限**（毫秒）= min(环剩余容量, 读游标滞后) × 1000 / sample_rate。
+    ///
+    /// 口径（与发送端对齐）：
+    /// - 只有**还没被读游标消费的帧**能写回，上限是读游标滞后 (written_upto − read_frame)；
+    /// - 写回还需要环里有剩余余量 (capacity − 滞后)：满环时窗口为 0。
+    ///
+    /// 这个值是**上限**，只随环容量/播放延迟变化——两者都要用户点头才允许改，本任务不调。
+    pub write_behind_window_ms: u64,
+    /// 当前播放延迟（毫秒）= 读游标滞后 = (written_upto − read_frame) × 1000 / sample_rate。
+    ///
+    /// 这是**已经付掉的延迟成本**；要和 `reorder_absorbed_ms` 一起读才知道"值不值"
+    /// （付 20 ms 吸收 20 ms = 理想，付 20 ms 只吸收 5 ms = 实现只吃到四分之一）。
+    pub read_cursor_lag_ms: u64,
+    /// 累计实际吸收的乱序量（毫秒）：每个被写回接受的重排包按「写游标 − 包起点」帧数累加。
+    pub reorder_absorbed_ms: u64,
+    /// 抖动环工作模式（当前恒 `normal`；`reorder_boost` 为将来的自适应放大预留）。
+    pub ring_mode: RingMode,
+    /// 抖动环容量的放大倍数（百分数；100 = 未放大）——外部对时间点必须能看出"环被放大了"。
+    pub ring_capacity_factor_percent: u32,
+    /// 按序号缺口估算的丢包数（**序号层**口径；与 socket 层的 `lost_socket` 分开）。
+    ///
+    /// 与 `lost` 同值：`lost` 保留是为了不破坏既有读方，新读方用这个显式名字。
+    pub lost_sequence: u64,
     /// 欠载/预热静音块数（每次 fill_block 未填满一块即 +1）。
     pub underruns: u64,
     /// 抖动环窗口溢出丢弃的包数。
@@ -1107,6 +1169,10 @@ pub struct Aes67Input {
     late_streak: u32,
     /// 连续超前到窗口外的包数（前向时间戳跳变自愈用；接受/换流时清零）。
     future_streak: u32,
+    /// 观测到的最大后退深度（**帧**）：`stats` 里换算成毫秒给状态出口。
+    reorder_depth_max_frames: u64,
+    /// 累计写回吸收的媒体量（**帧**）：`stats` 里换算成毫秒给状态出口。
+    reorder_absorbed_frames: u64,
     /// 累积统计（jitter_fill/ssrc/asrc 在快照时填）。
     stats: Aes67InputStats,
     /// 可选 ASRC：None = KHAEN_ASRC=off；Some 时 fill_block 走重采样路径。
@@ -1252,6 +1318,8 @@ impl Aes67Input {
             missing_len: 0,
             late_streak: 0,
             future_streak: 0,
+            reorder_depth_max_frames: 0,
+            reorder_absorbed_frames: 0,
             stats: Aes67InputStats::default(),
             asrc,
             // 诊断开关构造期读一次（RT 路径里不查 env、不分配）。
@@ -1434,6 +1502,20 @@ impl Aes67Input {
         let mut stats = self.stats;
         let fill = self.jitter_fill();
         stats.jitter_fill = fill;
+        // 帧 → 毫秒：只能用帧数与采样率（packet 数 × ptime 是两层近似，ptime/声道数一变就错）。
+        let rate = u64::from(self.config.sample_rate.max(1));
+        stats.reorder_depth_max_ms = self.reorder_depth_max_frames.saturating_mul(1_000) / rate;
+        // 读游标滞后（帧 → ms）= 已付的播放延迟；写回吸收窗口 = min(环剩余容量, 滞后)。
+        let lag_frames = u64::try_from(fill).unwrap_or(0);
+        let free_frames = (self.capacity as u64).saturating_sub(lag_frames);
+        stats.read_cursor_lag_ms = lag_frames.saturating_mul(1_000) / rate;
+        stats.write_behind_window_ms = free_frames.min(lag_frames).saturating_mul(1_000) / rate;
+        stats.reorder_absorbed_ms = self.reorder_absorbed_frames.saturating_mul(1_000) / rate;
+        // 序号层丢弃显式命名（`lost` 保留兼容）。
+        stats.lost_sequence = stats.lost;
+        // 环模式：本版本不做自适应放大（不拿延迟换指标），恒 normal / 100%。
+        stats.ring_mode = RingMode::Normal;
+        stats.ring_capacity_factor_percent = 100;
         stats.ssrc = self.ssrc;
         stats.expected_ssrc = self.config.expected_ssrc;
         stats.asrc = self
@@ -1558,10 +1640,16 @@ impl Aes67Input {
         }
 
         // 流选择：首包锚定；SSRC 变化/时间戳大跳变按新流重置（不把旧流样本混入）。
+        //
+        // prev_seq/prev_ts 是**本包处理前**的序号/时间戳：restart_stream 会把它们清掉，
+        // 而重锚 trace（KHAEN_FEED_TRACE）必须能同时看到"换之前/换之后"两边的值。
+        let prev_seq = self.last_seq;
+        let prev_ts = self.last_ts;
         let mut restart = None;
         if let Some(current_ssrc) = self.ssrc {
             if current_ssrc != header.ssrc {
                 self.stats.ssrc_changes = self.stats.ssrc_changes.saturating_add(1);
+                self.trace_reanchor("ssrc_change", &header, None, prev_seq, prev_ts);
                 self.restart_stream(header.ssrc, header.timestamp);
                 restart = Some(RestartKind::Ssrc);
             } else if let Some(last_ts) = self.last_ts {
@@ -1569,6 +1657,7 @@ impl Aes67Input {
                 let threshold = i64::from(self.config.sample_rate) * i64::from(TS_JUMP_RESET_SEC);
                 if step.abs() > threshold {
                     self.stats.timestamp_jumps = self.stats.timestamp_jumps.saturating_add(1);
+                    self.trace_reanchor("timestamp_jump", &header, None, prev_seq, prev_ts);
                     self.restart_stream(header.ssrc, header.timestamp);
                     restart = Some(RestartKind::Timestamp);
                 }
@@ -1586,12 +1675,19 @@ impl Aes67Input {
         // 连续 late 的自愈：播放游标已经明显跑过 RTP 时间戳时，继续丢包只会永久 late；
         // 连续 4 个这样的包后按本包重建时间线并接受它。小范围乱序（lead 不超过 4 块）
         // 仍按原 late 语义丢弃；单个重复/迟到的旧包不会把时间线拉回去。
+        //
+        // T322（重排吸收）：**写游标之前、但整包仍在环内且未被播放游标消费**的包不算 late，
+        // 它们是"补洞"的包（见 [Self::is_write_behind]）——这类包不参与重锚连击，
+        // 否则一次深度重排就会把还完好、还没被读过的数据连时间线一起扔掉。
         let offset_before = i64::from(header.timestamp.wrapping_sub(self.ts0) as i32);
+        let frames_u64 = frames as u64;
+        let write_behind = self.is_write_behind(offset_before, frames_u64);
         let threshold = self.late_reanchor_threshold();
         let late_lead = i128::from(self.read_frame) - i128::from(offset_before);
-        if self.read_frame > threshold && late_lead > i128::from(threshold) {
+        if !write_behind && self.read_frame > threshold && late_lead > i128::from(threshold) {
             self.late_streak = self.late_streak.saturating_add(1);
             if self.late_streak >= LATE_REANCHOR_STREAK {
+                self.trace_reanchor("late", &header, Some(offset_before), prev_seq, prev_ts);
                 if self.input_probe {
                     // 记录“为什么重锚”：游标超出了这个包多远、当时环里还有多少数据。
                     self.probe_event(ProbeEvent::Reanchor {
@@ -1601,7 +1697,7 @@ impl Aes67Input {
                         frame_start: offset_before,
                         read: self.read_frame,
                         written: self.written_upto,
-                        gap: u64::try_from(late_lead).unwrap_or(0),
+                        distance_to_write_cursor: self.distance_to_write_cursor(offset_before),
                         capacity: self.capacity as u64,
                     });
                 }
@@ -1627,6 +1723,15 @@ impl Aes67Input {
                     self.last_seq = Some(header.sequence);
                 } else {
                     self.stats.out_of_order = self.stats.out_of_order.saturating_add(1);
+                    // 后退深度：包数（当前最高序号 − 本包序号）与本包帧数换算出的媒体时间。
+                    // 两者都记：包数方便和抓包对齐，帧数才能跨 ptime 换算成毫秒
+                    // （N150 实测一次后退 43 包 × 2 ms ptime = 86 ms）。
+                    let depth = u64::from(gap.unsigned_abs());
+                    self.stats.reorder_depth_max_pkts =
+                        self.stats.reorder_depth_max_pkts.max(depth);
+                    self.reorder_depth_max_frames = self
+                        .reorder_depth_max_frames
+                        .max(depth.saturating_mul(frames_u64));
                     let found = self.missing[..self.missing_len]
                         .iter()
                         .position(|&sequence| sequence == header.sequence);
@@ -1653,11 +1758,15 @@ impl Aes67Input {
             return Ok(FeedOutcome::Late { frames });
         }
         let mut frame_start = offset as u64;
-        let frames_u64 = frames as u64;
         let read_frame = self.read_frame;
         let mut window_end = read_frame.saturating_add(self.capacity as u64);
         if frame_start < read_frame {
             // 整包过期：不写半包（避免覆盖已消费帧），与 aoip crate 的 late 语义一致。
+            //
+            // T322 边界（**解释性决定，需 lead 复核**）：跨播放游标的包（前半段已消费、
+            // 后半段还没读）在这里仍按整包 late 丢弃 —— 只写"未消费尾巴"能多收回 1 个包，
+            // 但要把滑环/窗口判定改成按尾巴计算，风险大于收益（1 包 = 48 帧 ≈ 1 ms）。
+            // 本任务接受的写回只有一种：整包都落在 [read_frame, read_frame+capacity)。
             self.stats.late = self.stats.late.saturating_add(1);
             if self.input_probe {
                 self.probe_event(ProbeEvent::LateDrop {
@@ -1680,6 +1789,14 @@ impl Aes67Input {
                 // 滑动本身是数据损失，必须如实计数（overrun = 因环满而丢掉的帧所属的包），
                 // 否则会掩盖漂移问题（对照测试要求：关闭 ASRC 且发送端偏快时必须能观测到损失）。
                 self.stats.overruns = self.stats.overruns.saturating_add(1);
+                if self.trace {
+                    // 探针字段统一成"相对写游标的距离"，滑动丢掉的帧数只在这条 trace 里；
+                    // 现场要算"这次滑了多少"就看这里（KHAEN_FEED_TRACE=1）。
+                    eprintln!(
+                        "khaen-overrun: kind=slide seq={} frame_start={} read={} written={} slide_frames={} capacity={}",
+                        header.sequence, frame_start, read_frame, self.written_upto, need, self.capacity
+                    );
+                }
                 if self.input_probe {
                     self.probe_event(ProbeEvent::Overrun {
                         at_ns: now_ns,
@@ -1687,7 +1804,10 @@ impl Aes67Input {
                         frame_start,
                         read: read_frame,
                         written: self.written_upto,
-                        gap: need,
+                        // 滑动丢掉的帧数 = need，但探针字段统一成"本包相对写游标的位置"
+                        // （见 input_probe::ProbeEvent 的字段定义）；丢帧数由同一记录的
+                        // frame_start/read/capacity 与 KHAEN_FEED_TRACE 的 overrun 行核对。
+                        distance_to_write_cursor: self.distance_to_write_cursor(frame_start as i64),
                         capacity: self.capacity as u64,
                     });
                 }
@@ -1738,12 +1858,13 @@ impl Aes67Input {
                 );
             }
             if self.future_streak >= FUTURE_REANCHOR_STREAK {
-                if self.trace {
-                    eprintln!(
-                        "khaen-reanchor: kind=Future seq={} frame_start={} read={} written={} gap={}",
-                        header.sequence, frame_start, read_frame, self.written_upto, gap
-                    );
-                }
+                self.trace_reanchor(
+                    "future",
+                    &header,
+                    Some(frame_start as i64),
+                    prev_seq,
+                    prev_ts,
+                );
                 if self.input_probe {
                     self.probe_event(ProbeEvent::Reanchor {
                         at_ns: now_ns,
@@ -1752,7 +1873,7 @@ impl Aes67Input {
                         frame_start: frame_start as i64,
                         read: read_frame,
                         written: self.written_upto,
-                        gap,
+                        distance_to_write_cursor: self.distance_to_write_cursor(frame_start as i64),
                         capacity: self.capacity as u64,
                     });
                 }
@@ -1770,7 +1891,7 @@ impl Aes67Input {
                         frame_start,
                         read: read_frame,
                         written: self.written_upto,
-                        gap,
+                        distance_to_write_cursor: self.distance_to_write_cursor(frame_start as i64),
                         capacity: self.capacity as u64,
                     });
                 }
@@ -1778,6 +1899,16 @@ impl Aes67Input {
             }
         }
 
+        // 重排吸收计数（T322）：整包落在未消费区间、但在写游标之前 —— 只补洞，不重建时间线。
+        // 走到这里的包要么 frame_start ≥ read_frame（未消费），要么已按 late 提前返回；
+        // 所以 `frame_start < written_upto` 正好就是"写游标之前但未消费"这一类。
+        if frame_start < self.written_upto {
+            self.stats.write_behind_accepted = self.stats.write_behind_accepted.saturating_add(1);
+            // 吸收量 = 这个包落在写游标之后的深度（媒体帧）：它本来会被当乱序丢掉。
+            self.reorder_absorbed_frames = self
+                .reorder_absorbed_frames
+                .saturating_add(self.written_upto.saturating_sub(frame_start));
+        }
         let payload = &pkt[parsed.payload_offset..parsed.payload_offset + parsed.payload_len];
         let channels = self.config.channels;
         let mask = self.mask;
@@ -2181,6 +2312,82 @@ impl Aes67Input {
         if self.written_upto < end {
             self.written_upto = end;
         }
+    }
+
+    /// 本包能否作为「写游标之前、但仍在环内且未被读消费」的包写回环里（T322 重排吸收）。
+    ///
+    /// 三个条件（全成立才算）：
+    /// 1. 未被读消费：`frame_start >= read_frame`（包起点还在未消费区；跨游标的半包不算）；
+    /// 2. 整包放得下：`frame_start + frames <= read_frame + capacity`（不越窗口 → 不用滑环）；
+    /// 3. 在写游标之前、且槽位没被覆盖：`frame_start < written_upto` 且
+    ///    `written_upto - frame_start <= capacity`（超过一个整环说明那段槽位已被更新的包写过）。
+    ///
+    /// 为什么是"环内 + 未消费"而不是"在写游标之前"：`written_upto` 之前的帧可能**已经播过**
+    /// （那类包必须按 late 丢弃，否则会用旧数据覆盖正在播的区域）；只有还没被读过的那部分
+    /// 是可安全补写的空洞。补写不动播放游标、不动环容量，因此不增加延迟。
+    fn is_write_behind(&self, frame_start: i64, frames: u64) -> bool {
+        let Ok(start) = u64::try_from(frame_start) else {
+            // 负偏移 = 早于当前锚点的旧时间线（换流前/before anchor），按 late 处理。
+            return false;
+        };
+        let capacity = self.capacity as u64;
+        let window_end = self.read_frame.saturating_add(capacity);
+        start >= self.read_frame
+            && start.saturating_add(frames) <= window_end
+            && start < self.written_upto
+            && self.written_upto.saturating_sub(start) <= capacity
+    }
+
+    /// 包的起始帧相对**连续写入水位**的距离（帧，带符号）：负 = 包在写游标之前，正 = 空洞。
+    ///
+    /// 探针事件（Reanchor / Overrun）统一用这一个定义；旧字段 `gap` 同名不同义
+    /// （Reanchor Late 存"游标超出该包的距离"、Future 存"空洞"），读的人没法比较。
+    fn distance_to_write_cursor(&self, frame_start: i64) -> i64 {
+        let written = i64::try_from(self.written_upto).unwrap_or(i64::MAX);
+        frame_start.saturating_sub(written)
+    }
+
+    /// 重锚 trace（只在构造期打开的 `KHAEN_FEED_TRACE=1` 下输出；重锚本身是罕见事件，
+    /// 不在每包热路径上）。现场只能靠这一行判断"是网络重排、还是发送端换了流/时间戳"。
+    ///
+    /// - `trigger`：`late`（连续 late 自愈）/ `future`（前向时间戳跳变）/
+    ///   `ssrc_change` / `timestamp_jump`；
+    /// - `prev_seq`/`prev_ts`：本包处理前的上一包序号/时间戳；`-1` = 之前没有包
+    ///   （首包或刚重启过），不是合法值 0；
+    /// - `seq`/`ts`/`ssrc`：触发重锚的包；
+    /// - `written_upto`/`read_frame`：重锚**前**的连续写入水位 / 播放游标（帧）；
+    /// - `consumable_frames`：重锚前环内**可消费**帧数 = `written_upto − read_frame`
+    ///   （已连续写入、尚未播放）。重锚会清掉 valid 位图，这就是本次重锚牺牲掉的可播数据量；
+    /// - `distance_to_write_cursor`：本包起始帧 − `written_upto`（帧，带符号；负 = 在写游标之前）；
+    /// - `frame_start`：本包在（旧）时间线上的起始帧；SSRC/时间戳跳变时没有可比位置，两个值都记 `-1`；
+    /// - `capacity`：抖动环容量（帧）。
+    fn trace_reanchor(
+        &self,
+        trigger: &str,
+        header: &RtpHeader,
+        frame_start: Option<i64>,
+        prev_seq: Option<u16>,
+        prev_ts: Option<u32>,
+    ) {
+        if !self.trace {
+            return;
+        }
+        let (frame_start, distance) = match frame_start {
+            Some(start) => (start, self.distance_to_write_cursor(start)),
+            None => (-1, -1),
+        };
+        let prev_seq = prev_seq.map_or(-1i64, i64::from);
+        let prev_ts = prev_ts.map_or(-1i64, i64::from);
+        let read = self.read_frame;
+        let written = self.written_upto;
+        eprintln!(
+            "khaen-reanchor: trigger={trigger} prev_seq={prev_seq} prev_ts={prev_ts} seq={} ts={} ssrc={} written_upto={written} read_frame={read} consumable_frames={} distance_to_write_cursor={distance} frame_start={frame_start} capacity={}",
+            header.sequence,
+            header.timestamp,
+            header.ssrc,
+            written.saturating_sub(read),
+            self.capacity,
+        );
     }
 
     /// 连续 late 时触发时间线重锚的阈值（帧）。

@@ -106,6 +106,19 @@ impl LatencyProbe {
 /// 代价：改开关必须重建输入/重启进程——诊断开关本来就该在启动配置期定下来。
 pub const INPUT_PROBE_ENV: &str = "KHAEN_INPUT_PROBE";
 
+/// 墙钟毫秒（Unix epoch），**只在探针记录的写入路径上调用**（探针开启才有这条路径）。
+///
+/// 为什么单独一个函数而不是放进 ProbeEvent：事件是 Copy 的热路径记录，多一个字段就要多一次
+/// 编码写入；墙钟只在"记一条事件"时取一次（事件本来就是慢路径，且关掉探针时一次都不取），
+/// 每包热路径上没有任何一次 `clock_gettime`。
+/// 取不到系统时间（时钟早于 epoch）时给 0 = 未知，绝不编造时刻。
+pub fn unix_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
 /// 环形缓冲容量（条）：开启时构造期一次分配；写满后覆盖最旧，覆盖次数记进 dropped。
 ///
 /// 为什么 256：现场一次重锚周期（5–9 s）× 每周期事件数（个位数）≈ 几十条，
@@ -142,8 +155,10 @@ impl ReanchorTrigger {
 ///   的测试路径会这样；生产的收包路径与块路径都带真实时刻）。
 /// - seq：RTP 序号；frame_start：本包在媒体时间轴上的起始帧（负数 = 早于锚点）。
 /// - read / written：播放游标 / 连续写入水位（帧）。
-/// - gap：触发本事件的距离——Reanchor = 游标超出该包的距离；Overrun = 为腾位置
-///   丢掉的帧数（环滑动）或该包与已写入水位之间的空洞（整包丢弃）。
+/// - distance_to_write_cursor：（帧，**带符号**）本包起始帧 − 连续写入水位（written）：
+///   负 = 包落在写游标**之前**（写回/补洞），正 = 包与写游标之间的空洞（前向越界）。
+///   Reanchor 与 Overrun 共用这一个定义——旧字段 `gap` 同名不同义（Reanchor Late 存的是
+///   "播放游标超出该包的距离"、Future 存的是"空洞"），两个方向的值根本不可比。
 /// - capacity：抖动环容量（帧）。
 /// - stream：流下标（总线里第几路，0 = 主流）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,8 +177,8 @@ pub enum ProbeEvent {
         read: u64,
         /// 记录时刻的连续写入水位（帧）。
         written: u64,
-        /// 触发距离（帧）。
-        gap: u64,
+        /// 本包起始帧相对连续写入水位的距离（帧，带符号；负 = 包在写游标之前）。
+        distance_to_write_cursor: i64,
         /// 抖动环容量（帧）。
         capacity: u64,
     },
@@ -179,8 +194,12 @@ pub enum ProbeEvent {
         read: u64,
         /// 记录时刻的连续写入水位（帧）。
         written: u64,
-        /// 丢掉的帧数（滑动）或空洞大小（整包丢弃）。
-        gap: u64,
+        /// 本包起始帧相对连续写入水位的距离（帧，带符号；正 = 包与写游标之间的空洞）。
+        ///
+        /// 注意：环滑动丢掉的帧数不在这里（旧 `gap` 把两种含义挤在一个 u64 里）。
+        /// 要核对滑动丢了多少帧，用同一记录的 frame_start/read/capacity 与
+        /// `KHAEN_FEED_TRACE=1` 的 overrun 行。
+        distance_to_write_cursor: i64,
         /// 抖动环容量（帧）。
         capacity: u64,
     },
@@ -271,6 +290,8 @@ pub const EMPTY_PROBE_EVENT: ProbeEvent = ProbeEvent::PrefillDone {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProbeLog {
     entries: [ProbeEvent; PROBE_STATUS_EVENTS],
+    /// 每条记录写入时的墙钟毫秒（Unix epoch；0 = 未知/手工构造）。
+    unix_ms: [u64; PROBE_STATUS_EVENTS],
     len: usize,
 }
 
@@ -278,6 +299,7 @@ impl Default for ProbeLog {
     fn default() -> Self {
         Self {
             entries: [EMPTY_PROBE_EVENT; PROBE_STATUS_EVENTS],
+            unix_ms: [0u64; PROBE_STATUS_EVENTS],
             len: 0,
         }
     }
@@ -304,12 +326,21 @@ impl ProbeLog {
         &self.entries[..self.len]
     }
 
+    /// 与 [Self::as_slice] 同序的墙钟毫秒（Unix epoch；0 = 未知/手工构造）。
+    ///
+    /// 为什么与事件分开存：事件是 Copy 热路径记录，墙钟只在"记一条事件"时取一次；
+    /// 这样关闭探针时一次 `clock_gettime` 都不会发生，而开启后每条事件仍能对到秒级墙钟。
+    pub fn wall_ms(&self) -> &[u64] {
+        &self.unix_ms[..self.len]
+    }
+
     /// 构造/测试用：从给定记录造一份快照（超过容量则只保留最新部分）。
     pub fn from_events(events: &[ProbeEvent]) -> Self {
         let start = events.len().saturating_sub(PROBE_STATUS_EVENTS);
         let mut log = Self::default();
         for (index, event) in events[start..].iter().enumerate() {
             log.entries[index] = *event;
+            log.unix_ms[index] = 0;
         }
         log.len = events.len() - start;
         log
@@ -351,7 +382,7 @@ fn encode_event(event: ProbeEvent) -> [u64; PROBE_WORDS] {
             frame_start,
             read,
             written,
-            gap,
+            distance_to_write_cursor,
             capacity,
         } => {
             words[0] = TAG_REANCHOR | ((trigger as u64) << 8);
@@ -360,7 +391,8 @@ fn encode_event(event: ProbeEvent) -> [u64; PROBE_WORDS] {
             words[3] = frame_start as u64;
             words[4] = read;
             words[5] = written;
-            words[6] = gap;
+            // 带符号值按位转 u64 存（解码时 as i64 还原）：两条补码路径都是无歧义的。
+            words[6] = distance_to_write_cursor as u64;
             words[7] = capacity;
         }
         ProbeEvent::Overrun {
@@ -369,7 +401,7 @@ fn encode_event(event: ProbeEvent) -> [u64; PROBE_WORDS] {
             frame_start,
             read,
             written,
-            gap,
+            distance_to_write_cursor,
             capacity,
         } => {
             words[0] = TAG_OVERRUN;
@@ -378,7 +410,7 @@ fn encode_event(event: ProbeEvent) -> [u64; PROBE_WORDS] {
             words[3] = frame_start;
             words[4] = read;
             words[5] = written;
-            words[6] = gap;
+            words[6] = distance_to_write_cursor as u64;
             words[7] = capacity;
         }
         ProbeEvent::LateDrop { at_ns, seq, frames } => {
@@ -445,7 +477,7 @@ fn decode_event(words: [u64; PROBE_WORDS]) -> ProbeEvent {
             frame_start: words[3] as i64,
             read: words[4],
             written: words[5],
-            gap: words[6],
+            distance_to_write_cursor: words[6] as i64,
             capacity: words[7],
         },
         TAG_OVERRUN => ProbeEvent::Overrun {
@@ -454,7 +486,7 @@ fn decode_event(words: [u64; PROBE_WORDS]) -> ProbeEvent {
             frame_start: words[3],
             read: words[4],
             written: words[5],
-            gap: words[6],
+            distance_to_write_cursor: words[6] as i64,
             capacity: words[7],
         },
         TAG_LATE_DROP => ProbeEvent::LateDrop {
@@ -496,6 +528,8 @@ fn decode_event(words: [u64; PROBE_WORDS]) -> ProbeEvent {
 struct ProbeSlot {
     seq: AtomicU64,
     words: [AtomicU64; PROBE_WORDS],
+    /// 写入这条记录时的墙钟毫秒（Unix epoch；0 = 未知）。只在探针开启的慢路径上取。
+    unix_ms: AtomicU64,
 }
 
 impl ProbeSlot {
@@ -503,6 +537,7 @@ impl ProbeSlot {
         Self {
             seq: AtomicU64::new(0),
             words: std::array::from_fn(|_| AtomicU64::new(0)),
+            unix_ms: AtomicU64::new(0),
         }
     }
 }
@@ -548,6 +583,8 @@ impl InputProbeRing {
         let slot = &self.slots[(index % PROBE_RING_CAPACITY as u64) as usize];
         let seq = index.wrapping_add(1).wrapping_mul(2);
         slot.seq.store(seq.wrapping_sub(1), Ordering::Relaxed);
+        // 墙钟：在这条慢路径上取一次（探针关闭时这条路径根本不存在）。
+        slot.unix_ms.store(unix_ms_now(), Ordering::Relaxed);
         for (word, value) in slot.words.iter().zip(encode_event(event)) {
             word.store(value, Ordering::Relaxed);
         }
@@ -561,6 +598,7 @@ impl InputProbeRing {
         let total = self.count.load(Ordering::Relaxed);
         let start = total.saturating_sub(PROBE_STATUS_EVENTS as u64);
         let mut entries = [EMPTY_PROBE_EVENT; PROBE_STATUS_EVENTS];
+        let mut unix_ms = [0u64; PROBE_STATUS_EVENTS];
         let mut len = 0usize;
         for index in start..total {
             let slot = &self.slots[(index % PROBE_RING_CAPACITY as u64) as usize];
@@ -577,9 +615,14 @@ impl InputProbeRing {
                 continue;
             }
             entries[len] = decode_event(words);
+            unix_ms[len] = slot.unix_ms.load(Ordering::Relaxed);
             len += 1;
         }
-        ProbeLog { entries, len }
+        ProbeLog {
+            entries,
+            unix_ms,
+            len,
+        }
     }
 
     /// 累计发布条数（含已被覆盖的）。
@@ -694,7 +737,7 @@ mod tests {
                 frame_start: -1_152,
                 read: 12_345,
                 written: 13_000,
-                gap: 1_200,
+                distance_to_write_cursor: 1_200,
                 capacity: 1_152,
             },
             ProbeEvent::Reanchor {
@@ -704,7 +747,7 @@ mod tests {
                 frame_start: 1200,
                 read: 0,
                 written: 48,
-                gap: 1152,
+                distance_to_write_cursor: 1152,
                 capacity: 1152,
             },
             ProbeEvent::Overrun {
@@ -713,7 +756,7 @@ mod tests {
                 frame_start: 4_000,
                 read: 3_000,
                 written: 3_500,
-                gap: 47,
+                distance_to_write_cursor: 47,
                 capacity: 1_152,
             },
             ProbeEvent::LateDrop {
