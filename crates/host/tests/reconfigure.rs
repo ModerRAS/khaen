@@ -181,6 +181,7 @@ fn base_config(device: &str) -> RuntimeConfig {
             output_channels: 2,
             block_frames: BLOCK_FRAMES,
             jitter_target_frames: 0,
+            adaptive: false,
         },
         engine: EngineConfig {
             block_frames: BLOCK_FRAMES,

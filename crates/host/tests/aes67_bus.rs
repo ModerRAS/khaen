@@ -105,6 +105,7 @@ fn stream(
         output_channels,
         block_frames,
         jitter_target_frames: 0,
+        adaptive: false,
     }
 }
 

@@ -224,6 +224,7 @@ fn runtime_config(output_channels: usize, block_frames: usize) -> RuntimeConfig 
             output_channels,
             block_frames,
             jitter_target_frames: 0,
+            adaptive: false,
         },
         engine: EngineConfig {
             block_frames,
@@ -475,6 +476,7 @@ fn additional_aes67_streams_mix_into_one_input_block() {
         output_channels: 4,
         block_frames: 8,
         jitter_target_frames: 0,
+        adaptive: false,
     }];
     let (source_a, handle_a) = fake_source();
     let (source_b, handle_b) = fake_source();
@@ -1984,5 +1986,6 @@ fn test_multicast_input(group: Ipv4Addr, port: u16) -> Aes67InputConfig {
         output_channels: 8,
         block_frames: 128,
         jitter_target_frames: 192,
+        adaptive: false,
     }
 }
