@@ -1,6 +1,10 @@
 //! khaen-bench 命令行：跑本机性能基线并打印人类可读表或 JSON。
 //!
-//! 用法见 --help。人类可读表与 --json 是同一份数据（schema khaen-bench/v2）。
+//! 用法见 --help。人类可读表与 --json 是同一份数据（schema khaen-bench/v3）。
+//!
+//! T310：`C-matrix3k` / `D-crossover+matrix3k` / `C1-matrix3k-1tap` 的声明形态是低速率非对角
+//! 矩阵，当前不可准入（matrix_low_rate_coupling），数字来自多带等价形态；`C-matrix3k-diagonal`
+//! 是同参数的可准入基线。
 
 use std::process::ExitCode;
 
@@ -73,7 +77,7 @@ fn print_usage() {
 
 用法: khaen-bench [选项]
 
-  --json                  只输出机器可读 JSON（schema khaen-bench/v2）
+  --json                  只输出机器可读 JSON（schema khaen-bench/v3）
   --quick                 快速模式：warmup=10 measure=60 repeats=2
   --lanes N               通道数 = lane 数（默认 22，最大 32）
   --block-frames N        每块帧数（默认 128）
@@ -93,7 +97,11 @@ fn print_usage() {
 入口每块耗时。都不含后端 capture/playout、线程调度与 daemon 开销。
 graph 档位两列 = 同一方案分别用 KernelChoice::Scalar（标量参考内核，bit-exact 口径）与
 KernelChoice::Optimized（core 的 SIMD 派发入口）编译；报告给出加速比、budget 占比与 parity。
-默认跑 A/B0/B/B2/C/D/E/C1/E1 九个档位，见 lib.rs scenarios()。"#
+默认跑 A/B0/B/B2/C/C-diagonal/D/E/C1/E1 十个档位，见 lib.rs scenarios()。
+其中 C-matrix3k / D-crossover+matrix3k / C1-matrix3k-1tap 是低速率非对角矩阵档：声明形态当前
+不可准入（matrix_low_rate_coupling，低速率域 0.45×fs 带限会把混入的高频悄悄削掉），表中数字
+来自多带等价形态（主轴 identity + 一个低速率 band），只用于评估未来多带能力；
+C-matrix3k-diagonal（active_cells=22）是同参数的可准入基线。"#
     );
 }
 

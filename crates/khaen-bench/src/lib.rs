@@ -20,6 +20,22 @@
 //! 报告每次的 mean / p50 / p99 / p999 与跨次中位数。预算 = block_frames / sample_rate。
 //! **不含**后端 capture / playout、线程调度、daemon 与设备开销，因此是链路成本的下界。
 //!
+//! # T310：三个低速率非对角矩阵档的准入边界
+//!
+//! `C-matrix3k` / `D-crossover+matrix3k` / `C1-matrix3k-1tap` 的设计对象是**主轴非对角
+//! 低速率矩阵**（22×22、16×16 子块非恒等、262 个非零格）。host 的 `matrix_low_rate_coupling`
+//! 规则拒绝这种形态（低速率域把每条输出带限到约 0.45×输入速率，跨 lane 混进来的高频会被静默
+//! 删除），而 `PlanGraph::compile` 对未准入方案 fail-closed —— bench **没有**「跳过准入直接
+//! 编译」的入口（host 不在本 crate 的写范围内）。
+//!
+//! 因此这三档保留**声明形态**作为评估对象（构造信息、准入预算、拒绝码如实上报），计时改用
+//! **多带等价形态**：主轴 identity（factor = 1，编译期折叠为直通）+ 一个 factor / taps 相同的
+//! `MatrixSection.bands` 低频带，带内承载同一组 262 格系数。host 的多带路径放行低速率跨 lane
+//! 混音（带 =「这条通路只承载低频」的显式声明），矩阵 FIR 与重采样器的工作量与声明形态相同，
+//! 只多一次直通拷贝与一次逐样本求和。报告里这些数字标注 NOT_ADMISSIBLE_WARNING：只能用于
+//! 评估未来多带能力，**不是**可交付方案的实测。可准入的基线对照是同参数的对角档
+//! `C-matrix3k-diagonal`（active_cells = 22）。
+//!
 //! # 构造
 //!
 //! 全部构造只用 khaen-core 的方案 ABI v3 结构与 khaen-host 的图 API；不引入第三方依赖。
@@ -33,13 +49,13 @@ use std::time::Instant;
 
 use khaen_core::kernels::direct::{DIRECT_MAX_BLOCK, DIRECT_MAX_TAPS};
 use khaen_core::plan::{
-    ContentSection, CrossoverFilter, CrossoverSection, Fold, MatrixSection, Plan, ProtectionEntry,
-    ProtectionSection, RoutingSection,
+    ContentSection, CrossoverFilter, CrossoverSection, Fold, MatrixBand, MatrixSection, Plan,
+    ProtectionEntry, ProtectionSection, RoutingSection,
 };
 use khaen_core::rt::SAMPLE_RATES_HZ;
 use khaen_host::graph::{KernelChoice, KernelDispatch, KernelPath, CROSSOVER_PARTITIONED_MIN_TAPS};
 use khaen_host::{
-    admit, AdmissionLimits, Budget, CompileError, EngineConfig, PlanGraph, Processor,
+    admit, Admission, AdmissionLimits, Budget, CompileError, EngineConfig, PlanGraph, Processor,
     MAX_BLOCK_FRAMES,
 };
 
@@ -51,7 +67,11 @@ pub use kernel_bench::KernelTierReport;
 ///
 /// v2（T56）：graph 档位从单列（当前接的内核）改成 scalar / optimized 双列 + 加速比 +
 /// parity，新增 `graph_kernel` 段与 `B0-crossover96` 档；kernel 档位结构不变。
-pub const SCHEMA: &str = "khaen-bench/v2";
+///
+/// v3（T310）：每个 graph 档位新增 `admission`（声明形态的准入结果：accepted / codes /
+/// summary）与 `measurement`（计时形态：`declared` / `matrix-band-equivalent`）；新增
+/// `C-matrix3k-diagonal` 档（可准入基线）；三个低速率非对角矩阵档的数字改由多带等价形态计得。
+pub const SCHEMA: &str = "khaen-bench/v3";
 
 /// 矩阵抽取 / 插值因子上限，与 host graph::matrix::MAX_MATRIX_RATE_FACTOR 一致；那里是
 /// crate 内部常量，bench 只做入参校验，不复制实现。
@@ -59,6 +79,17 @@ const MAX_MATRIX_FACTOR: u8 = 64;
 
 /// 3 kHz 域的代表因子：48 kHz / 16 = 3 kHz。
 const THREE_KHZ_FACTOR: u8 = 16;
+
+/// 低速率跨 lane 耦合的准入拒绝码（host `admission`；T289 收窄后只约束矩阵主轴）。
+pub const LOW_RATE_COUPLING_CODE: &str = "matrix_low_rate_coupling";
+
+/// 不可准入档位的固定标注（T310）。
+///
+/// 这三个档（`C-matrix3k` / `D-crossover+matrix3k` / `C1-matrix3k-1tap`）的声明形态被
+/// `matrix_low_rate_coupling` 拒绝，表中的数字来自多带等价形态：只能用于评估未来多带能力，
+/// 不是可交付方案的实测。
+pub const NOT_ADMISSIBLE_WARNING: &str =
+    "⚠ 当前不可准入（matrix_low_rate_coupling）；数字仅用于评估未来多带能力";
 
 /// 默认非恒等矩阵子块边长：22 lane 链里取 16×16 子块，其余 lane 走 delta 直通。
 const DEFAULT_ACTIVE_LANES: usize = 16;
@@ -309,15 +340,83 @@ impl Construction {
 // 档位
 // ===========================================================================
 
-/// 一个基准档位：名字、目的、方案、编译配置与构造信息。
+/// 档位的**计时形态**：报告里的数字是跑哪个方案得到的。
+///
+/// 正常情况下就是声明的方案（[`Measurement::Declared`]）。三个低速率非对角矩阵档的声明形态被
+/// host 的 `matrix_low_rate_coupling` 拒绝，而 `PlanGraph::compile` 对未准入方案 fail-closed、
+/// 没有「跳过准入」的入口，因此改用[多带等价形态](BandEquivalent)：主轴 identity + 一个承载
+/// 同一组系数的低速率 band。host 的多带路径是为「低通支路走矩阵」放行的形态，矩阵 FIR 与
+/// 重采样器的工作量相同，只多一次直通拷贝与逐样本求和（见 [`NOT_ADMISSIBLE_WARNING`] 与
+/// crate 文档「T310」一节）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Measurement {
+    /// 声明方案本身通过准入，直接编译它。
+    Declared,
+    /// 声明方案不可准入：计时对象是多带等价形态。
+    MatrixBandEquivalent {
+        /// band 的抽取 / 插值因子。
+        factor: u8,
+        /// band 每格抽头数。
+        taps: u32,
+        /// band 的非零格数（与声明形态的 `matrix_active_cells` 相同）。
+        active_cells: usize,
+    },
+}
+
+impl Measurement {
+    /// 稳定名字（报告 / JSON）。
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Declared => "declared",
+            Self::MatrixBandEquivalent { .. } => "matrix-band-equivalent",
+        }
+    }
+
+    /// 单行人类可读描述。
+    pub fn describe(self) -> String {
+        match self {
+            Self::Declared => "声明方案本身（已通过准入）".to_string(),
+            Self::MatrixBandEquivalent {
+                factor,
+                taps,
+                active_cells,
+            } => format!(
+                "多带等价形态（主轴 identity + band factor={factor} taps={taps} \
+                 active_cells={active_cells}；矩阵 FIR / 重采样器工作量与声明形态相同，\
+                 只多一次直通拷贝与逐样本求和）"
+            ),
+        }
+    }
+}
+
+/// 多带等价形态：声明形态不可准入时真正被计时的方案。
+#[derive(Debug, Clone)]
+pub struct BandEquivalent {
+    /// 可准入、可跑的方案（主轴 identity + 一个低速率 `MatrixSection.bands`）。
+    pub plan: Plan,
+    /// band 的抽取 / 插值因子。
+    pub factor: u8,
+    /// band 每格抽头数。
+    pub taps: u32,
+    /// band 的非零格数（与声明形态的 `matrix_active_cells` 相同）。
+    pub active_cells: usize,
+}
+
+/// 一个基准档位：名字、目的、声明方案、计时形态、编译配置与构造信息。
 #[derive(Debug, Clone)]
 pub struct Scenario {
     /// 稳定名字（报告与 JSON 的主键）。
     pub name: &'static str,
     /// 该档位要验证什么。
     pub purpose: String,
-    /// 方案 ABI v3。
+    /// 声明方案（ABI v3）：报告里的构造 / 准入预算 / 拒绝码都针对它。
     pub plan: Plan,
+    /// 声明形态的准入结果（构造期按 [`AdmissionLimits::default`] 算好，与 `run` 的默认预算一致）。
+    pub admission: Admission,
+    /// 计时形态（报告 / JSON 用）。
+    pub measurement: Measurement,
+    /// 声明形态不可准入时的多带等价形态（计时对象）；否则 `None`（直接跑 `plan`）。
+    pub equivalent: Option<BandEquivalent>,
     /// 图编译配置。
     pub engine_config: EngineConfig,
     /// 构造信息。
@@ -325,34 +424,50 @@ pub struct Scenario {
 }
 
 impl Scenario {
-    /// 编译为可执行图（准入失败 / 超预算在这里 fail-closed；`KernelChoice::Auto`）。
-    pub fn compile(&self, limits: &AdmissionLimits) -> Result<PlanGraph, CompileError> {
-        PlanGraph::compile(&self.plan, &self.engine_config, limits)
+    /// 计时对象：正常就是声明方案，不可准入时是多带等价形态。
+    pub fn measured_plan(&self) -> &Plan {
+        self.equivalent
+            .as_ref()
+            .map_or(&self.plan, |equivalent| &equivalent.plan)
     }
 
-    /// 按显式内核选择编译为可执行图（标量列 / SIMD 列对照用）。
+    /// 编译**计时对象**为可执行图（`KernelChoice::Auto`）。
+    ///
+    /// 未准入的声明形态不会走到 host 的 fail-closed 分支：这里编译的是 [`Self::measured_plan`]
+    /// 给出的、可准入的形态。声明形态的准入结果见 [`Self::admission`]。
+    pub fn compile(&self, limits: &AdmissionLimits) -> Result<PlanGraph, CompileError> {
+        PlanGraph::compile(self.measured_plan(), &self.engine_config, limits)
+    }
+
+    /// 按显式内核选择编译计时对象（标量列 / SIMD 列对照用）。
     pub fn compile_with_kernel(
         &self,
         limits: &AdmissionLimits,
         choice: KernelChoice,
     ) -> Result<PlanGraph, CompileError> {
-        PlanGraph::compile_with_kernel(&self.plan, &self.engine_config, limits, choice)
+        PlanGraph::compile_with_kernel(self.measured_plan(), &self.engine_config, limits, choice)
     }
 }
 
-/// 构造全部基准档位（A / B0 / B / B2 / C / D / E / C1 / E1，见各档 purpose）。
+/// 构造全部基准档位（A / B0 / B / B2 / C / C-diagonal / D / E / C1 / E1，见各档 purpose）。
+///
+/// 三个低速率非对角矩阵档（C / D / C1）保留**声明形态**作为评估对象，并按准入结果决定计时
+/// 形态：声明形态只被 `matrix_low_rate_coupling` 拒绝时，给一个[多带等价形态](BandEquivalent)
+/// 去跑图并在报告里标注 [`NOT_ADMISSIBLE_WARNING`]；其它拒绝码不替换形态（编译期如实报错，
+/// 不把超预算 / 结构不自洽的方案换成另一种形态混过去）。
 pub fn scenarios(config: &BenchConfig) -> Vec<Scenario> {
     let taps = config.matrix_taps;
     let factor = config.matrix_factor;
     let low_rate_hz = config.sample_rate / u32::from(factor.max(1));
     let active = config.matrix_active_lanes.min(config.lanes);
-    let mut list = Vec::with_capacity(9);
+    let mut list = Vec::with_capacity(10);
 
     list.push(make_scenario(
         "A-identity",
         "identity 全链路（content / crossover / matrix / protection / routing 全部折叠为逐样本直通），对照基线"
             .to_string(),
         identity_plan(config),
+        None,
         config,
     ));
     // 阈值（96 taps）上的 direct 直算路径：T56 起接 core 的 SIMD A-FIR（之前是标量 direct）。
@@ -363,6 +478,7 @@ pub fn scenarios(config: &BenchConfig) -> Vec<Scenario> {
              direct 直算路径），matrix identity：T56 的 direct 路径 SIMD 收益档"
         ),
         crossover_plan(config, CROSSOVER_PARTITIONED_MIN_TAPS),
+        None,
         config,
     ));
     list.push(make_scenario(
@@ -372,6 +488,7 @@ pub fn scenarios(config: &BenchConfig) -> Vec<Scenario> {
             config.crossover_taps
         ),
         crossover_plan(config, config.crossover_taps),
+        None,
         config,
     ));
     list.push(make_scenario(
@@ -380,8 +497,10 @@ pub fn scenarios(config: &BenchConfig) -> Vec<Scenario> {
             "每 lane 一条 {DIRECT_MAX_TAPS}-tap crossover FIR（> 阈值：分区 UPOLS 路径，DIRECT_MAX_TAPS 上限），matrix identity"
         ),
         crossover_plan(config, DIRECT_MAX_TAPS),
+        None,
         config,
     ));
+    // C：声明形态是主轴非对角低速率矩阵（当前不可准入）→ 计时用多带等价形态。
     list.push(make_scenario(
         "C-matrix3k",
         format!(
@@ -389,6 +508,24 @@ pub fn scenarios(config: &BenchConfig) -> Vec<Scenario> {
             low_rate_hz, factor, config.lanes, config.lanes, active, active, taps
         ),
         matrix_plan(config, taps, factor),
+        Some(matrix_band_equivalent(config, taps, factor)),
+        config,
+    ));
+    // C 的可准入基线：同参数、只留对角（active_cells = lanes），与 C 的 262 格并列。
+    list.push(make_scenario(
+        "C-matrix3k-diagonal",
+        format!(
+            "C 的可准入基线（同一 {} Hz 低速率域、factor={}、taps={}）：{}×{} 只留对角低通（active_cells={}），其余 lane delta 直通；与 C 的 {} 格并列，量化非对角耦合格子的成本",
+            low_rate_hz,
+            factor,
+            taps,
+            config.lanes,
+            config.lanes,
+            config.lanes,
+            declared_active_cells(config)
+        ),
+        matrix_diagonal_plan(config, taps, factor),
+        None,
         config,
     ));
     list.push(make_scenario(
@@ -398,6 +535,12 @@ pub fn scenarios(config: &BenchConfig) -> Vec<Scenario> {
             config.crossover_taps, low_rate_hz
         ),
         combined_plan(config, config.crossover_taps, taps, factor),
+        Some(combined_band_equivalent(
+            config,
+            config.crossover_taps,
+            taps,
+            factor,
+        )),
         config,
     ));
     list.push(make_scenario(
@@ -407,6 +550,7 @@ pub fn scenarios(config: &BenchConfig) -> Vec<Scenario> {
             taps
         ),
         matrix_plan(config, taps, 1),
+        None,
         config,
     ));
     list.push(make_scenario(
@@ -416,34 +560,84 @@ pub fn scenarios(config: &BenchConfig) -> Vec<Scenario> {
             low_rate_hz, factor
         ),
         matrix_plan(config, 1, factor),
+        Some(matrix_band_equivalent(config, 1, factor)),
         config,
     ));
     list.push(make_scenario(
         "E1-matrix-full-rate-1tap",
         "C1 的全速率对照（taps=1、F=1）：与 C1 成对，量化重采样固定成本".to_string(),
         matrix_plan(config, 1, 1),
+        None,
         config,
     ));
     list
 }
 
+/// 组一个档位：先算声明形态的准入，再决定计时形态（只有「低速率跨 lane 耦合」这一条拒绝码
+/// 才允许换成多带等价形态），最后填构造信息。
 fn make_scenario(
     name: &'static str,
     purpose: String,
     plan: Plan,
+    equivalent: Option<BandEquivalent>,
     config: &BenchConfig,
 ) -> Scenario {
+    let admission = admit(&plan, &AdmissionLimits::default());
+    // Fail-closed：只有「只被低速率跨 lane 耦合拒绝」的方案才允许用多带等价形态计时。
+    // 别的拒绝（超预算 / 结构不自洽）必须如实冒泡，不能被静默换成另一种形态。
+    let equivalent = if admission.accepted || !is_low_rate_coupling_only(&admission) {
+        None
+    } else {
+        equivalent
+    };
+    let measurement = match &equivalent {
+        Some(equivalent) => Measurement::MatrixBandEquivalent {
+            factor: equivalent.factor,
+            taps: equivalent.taps,
+            active_cells: equivalent.active_cells,
+        },
+        None => Measurement::Declared,
+    };
+    let purpose = if equivalent.is_some() {
+        format!("{NOT_ADMISSIBLE_WARNING}。声明形态：{purpose}")
+    } else {
+        purpose
+    };
     Scenario {
         name,
         purpose,
-        construction: construction_of(&plan, config),
+        construction: construction_of(&plan, &admission, config),
+        admission,
+        measurement,
+        equivalent,
         engine_config: config.engine_config(),
         plan,
     }
 }
 
-fn construction_of(plan: &Plan, config: &BenchConfig) -> Construction {
-    let budget = admit(plan, &AdmissionLimits::default()).budget;
+/// 准入是否**只**因低速率跨 lane 耦合被拒。
+///
+/// 多带等价形态只在这个前提下才允许替换计时形态：声明形态的其它问题（超预算、结构不自洽）
+/// 不能靠换形态绕过去。
+fn is_low_rate_coupling_only(admission: &Admission) -> bool {
+    !admission.accepted
+        && !admission.rejections.is_empty()
+        && admission
+            .rejections
+            .iter()
+            .all(|rejection| rejection.code == LOW_RATE_COUPLING_CODE)
+}
+
+/// 声明矩阵档（C / C1）的非零格数：`lanes` 个对角 + `active × (active − 1)` 个非对角。
+///
+/// 与 [`matrix_coefficients`] 的填法同源；`C-matrix3k-diagonal` 的身体是 `lanes`（只有对角）。
+fn declared_active_cells(config: &BenchConfig) -> usize {
+    let active = config.matrix_active_lanes.min(config.lanes);
+    config.lanes + active * active.saturating_sub(1)
+}
+
+fn construction_of(plan: &Plan, admission: &Admission, config: &BenchConfig) -> Construction {
+    let budget = admission.budget.clone();
     let (crossover_lanes, crossover_taps_per_lane, crossover_total_taps) = match &plan.crossover {
         Some(crossover) => (
             crossover.lanes as usize,
@@ -577,18 +771,23 @@ pub fn identity_plan(config: &BenchConfig) -> Plan {
     )
 }
 
-/// 每 lane 一条 taps 抽头全采样率 FIR，matrix identity。
-pub fn crossover_plan(config: &BenchConfig, taps: usize) -> Plan {
-    let coeffs = lowpass_fir(taps, CROSSOVER_CUTOFF);
+/// 每 lane 一条 taps 抽头全采样率 FIR 的 crossover 段。
+fn crossover_section(config: &BenchConfig, taps_per_lane: usize) -> CrossoverSection {
+    let coeffs = lowpass_fir(taps_per_lane, CROSSOVER_CUTOFF);
     let filters = (0..config.lanes)
         .map(|lane| CrossoverFilter::fir(lane as u16, coeffs.clone()))
         .collect();
+    CrossoverSection {
+        lanes: config.lanes as u16,
+        filters,
+    }
+}
+
+/// 每 lane 一条 taps 抽头全采样率 FIR，matrix identity。
+pub fn crossover_plan(config: &BenchConfig, taps: usize) -> Plan {
     base_plan(
         config,
-        CrossoverSection {
-            lanes: config.lanes as u16,
-            filters,
-        },
+        crossover_section(config, taps),
         identity_matrix(config.lanes),
     )
 }
@@ -618,18 +817,11 @@ pub fn combined_plan(
     matrix_taps: u32,
     factor: u8,
 ) -> Plan {
-    let coeffs = lowpass_fir(crossover_taps, CROSSOVER_CUTOFF);
-    let filters = (0..config.lanes)
-        .map(|lane| CrossoverFilter::fir(lane as u16, coeffs.clone()))
-        .collect();
     let active = config.matrix_active_lanes.min(config.lanes);
     let (matrix_coeffs, _) = matrix_coefficients(config.lanes, matrix_taps, active);
     base_plan(
         config,
-        CrossoverSection {
-            lanes: config.lanes as u16,
-            filters,
-        },
+        crossover_section(config, crossover_taps),
         MatrixSection::single_band(
             config.lanes as u16,
             config.lanes as u16,
@@ -639,6 +831,78 @@ pub fn combined_plan(
             matrix_coeffs,
         ),
     )
+}
+
+/// 对角低速率矩阵档（`C-matrix3k-diagonal`，可准入基线）。
+///
+/// 与 [`matrix_plan`] 同 lanes / 同 taps / 同 factor / 同对角系数（低通），但跨 lane 的格子全 0：
+/// `active_cells = lanes`。`matrix_low_rate_coupling` 只拒绝非对角耦合，所以它是可交付的对照，
+/// 与 C 的 262 格并列即可看出「那 240 个非对角格」值多少延迟与算力。
+pub fn matrix_diagonal_plan(config: &BenchConfig, taps: u32, factor: u8) -> Plan {
+    let taps = taps as usize;
+    let lanes = config.lanes;
+    let diagonal = lowpass_fir(taps, MATRIX_CUTOFF);
+    let mut coeffs = vec![0.0f32; lanes * lanes * taps];
+    for lane in 0..lanes {
+        let base = (lane * lanes + lane) * taps;
+        coeffs[base..base + taps].copy_from_slice(&diagonal);
+    }
+    base_plan(
+        config,
+        identity_crossover(lanes),
+        MatrixSection::single_band(
+            lanes as u16,
+            lanes as u16,
+            factor,
+            factor,
+            taps as u32,
+            coeffs,
+        ),
+    )
+}
+
+/// 把声明形态的矩阵系数改写成多带形态：主轴 identity（factor = 1 → 编译期折叠为直通）+
+/// 一个因子 / 抽头数相同的低频带，带内就是原来那组 `lanes × lanes` 系数。
+///
+/// 返回矩阵段与非零格数（与声明形态的 `matrix_active_cells` 相同）。
+fn band_matrix_section(config: &BenchConfig, taps: u32, factor: u8) -> (MatrixSection, usize) {
+    let active = config.matrix_active_lanes.min(config.lanes);
+    let (coeffs, active_cells) = matrix_coefficients(config.lanes, taps, active);
+    let mut matrix = identity_matrix(config.lanes);
+    matrix.bands.push(MatrixBand {
+        decimation: factor,
+        interpolation: factor,
+        taps,
+        coeffs,
+    });
+    (matrix, active_cells)
+}
+
+/// `C-matrix3k` 的多带等价形态（声明形态不可准入时的计时对象）。
+pub fn matrix_band_equivalent(config: &BenchConfig, taps: u32, factor: u8) -> BandEquivalent {
+    let (matrix, active_cells) = band_matrix_section(config, taps, factor);
+    BandEquivalent {
+        plan: base_plan(config, identity_crossover(config.lanes), matrix),
+        factor,
+        taps,
+        active_cells,
+    }
+}
+
+/// `D-crossover+matrix3k` 的多带等价形态：crossover 与声明形态相同，矩阵段换成多带形态。
+pub fn combined_band_equivalent(
+    config: &BenchConfig,
+    crossover_taps: usize,
+    taps: u32,
+    factor: u8,
+) -> BandEquivalent {
+    let (matrix, active_cells) = band_matrix_section(config, taps, factor);
+    BandEquivalent {
+        plan: base_plan(config, crossover_section(config, crossover_taps), matrix),
+        factor,
+        taps,
+        active_cells,
+    }
 }
 
 /// 窗函数法低通 FIR：Hann 窗、DC 归一化为 1。系数只影响信号、不影响计时。
@@ -841,6 +1105,10 @@ pub struct TierReport {
     pub purpose: String,
     /// 构造信息。
     pub construction: Construction,
+    /// **声明形态**的准入结果（accepted = false 时 [`Self::measurement`] 给出实际计时形态）。
+    pub admission: Admission,
+    /// 计时形态：表中的数字是跑声明方案还是多带等价形态得到的。
+    pub measurement: Measurement,
     /// matrix 段估算延迟（全采样率样本；crossover / protection 不在内）。
     pub estimated_latency_samples: u64,
     /// 本机派发后端（真实探测值：scalar / avx2+fma / neon）。
@@ -933,6 +1201,9 @@ impl std::error::Error for BenchError {
 /// graph 档位按 [`KernelMode`] 测一列或两列：两列是同一个 Plan、同一输入，只换编译期的
 /// 内核选择（`KernelChoice::Scalar` / `KernelChoice::Optimized`）。parity 用两列各自的
 /// 同一条输入流（从零 state 起跑）最后一块输出求最大绝对差异，mouth 证明只差浮点舍入。
+///
+/// 三个低速率非对角矩阵档的声明形态不可准入：它们照常出现在报告里（构造 / 准入拒绝码如实
+/// 上报），但计时对象是 [`Scenario::measured_plan`] 给出的多带等价形态（见 [`Measurement`]）。
 pub fn run(config: &BenchConfig) -> Result<BenchReport, BenchError> {
     config.validate().map_err(BenchError::Config)?;
     let limits = AdmissionLimits::default();
@@ -943,7 +1214,7 @@ pub fn run(config: &BenchConfig) -> Result<BenchReport, BenchError> {
     let dispatch = KernelDispatch::detect(KernelChoice::Auto);
     let measure_scalar = matches!(config.kernel_mode, KernelMode::Auto | KernelMode::Scalar);
     let measure_optimized = matches!(config.kernel_mode, KernelMode::Auto | KernelMode::Optimized);
-    let mut tiers = Vec::with_capacity(9);
+    let mut tiers = Vec::with_capacity(10);
     for (index, scenario) in scenarios(config).into_iter().enumerate() {
         // 两列用同一条确定性输入（同一 seed、同一波形），parity 才有意义。
         let seed = 0x9e37_79b9_u32.wrapping_add((index as u32).wrapping_mul(0x85eb_ca6b));
@@ -993,6 +1264,8 @@ pub fn run(config: &BenchConfig) -> Result<BenchReport, BenchError> {
             name: scenario.name.to_string(),
             purpose: scenario.purpose,
             construction: scenario.construction,
+            admission: scenario.admission,
+            measurement: scenario.measurement,
             estimated_latency_samples,
             backend: dispatch.backend_name().to_string(),
             auto_path: dispatch.path_name(),
@@ -1253,8 +1526,8 @@ impl BenchReport {
             .map_or_else(|| "unknown".to_string(), |cores| cores.to_string());
         let _ = writeln!(
             out,
-            "khaen 性能基线 bench（T38 基线 + T39a kernel SIMD + T56 host graph SIMD 派发对照） \
-             — schema {SCHEMA}（--json 输出同一份数据）"
+            "khaen 性能基线 bench（T38 基线 + T39a kernel SIMD + T56 host graph SIMD 派发对照 + \
+             T310 不可准入档位标注）— schema {SCHEMA}（--json 输出同一份数据）"
         );
         let _ = writeln!(
             out,
@@ -1354,6 +1627,32 @@ impl BenchReport {
              （direct 直算 / partitioned 分区卷积）；matrix 低速率域的重采样器与 matrix FIR\
              仍是标量实现（实测拆分见 graph::matrix 模块文档）。"
         );
+        let unadmitted: Vec<&TierReport> = self
+            .tiers
+            .iter()
+            .filter(|tier| !tier.admission.accepted)
+            .collect();
+        if !unadmitted.is_empty() {
+            let _ = writeln!(
+                out,
+                "\n⚠ 以下档位「可测但**不可下发**」：声明形态被 host 准入 fail-closed 拒绝\
+                 （{NOT_ADMISSIBLE_WARNING}）："
+            );
+            for tier in unadmitted {
+                let codes = tier
+                    .admission
+                    .rejections
+                    .iter()
+                    .map(|rejection| rejection.code)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = writeln!(out, "  {}：拒绝码 {codes}", tier.name);
+                for rejection in &tier.admission.rejections {
+                    let _ = writeln!(out, "      {}: {}", rejection.code, rejection.detail);
+                }
+                let _ = writeln!(out, "      计时形态: {}", tier.measurement.describe());
+            }
+        }
         for tier in &self.tiers {
             let repeat_p50 = |column: &Option<GraphColumn>| match column {
                 Some(column) => column
@@ -1383,6 +1682,13 @@ impl BenchReport {
             let _ = writeln!(out, "  {}", tier.name);
             let _ = writeln!(out, "    目的: {}", tier.purpose);
             let _ = writeln!(out, "    构造: {}", tier.construction.describe());
+            let admission = if tier.admission.accepted {
+                "接受（声明形态可直接跑）".to_string()
+            } else {
+                format!("拒绝（{}）", tier.admission.summary())
+            };
+            let _ = writeln!(out, "    准入: {admission}");
+            let _ = writeln!(out, "    计时形态: {}", tier.measurement.describe());
             let _ = writeln!(
                 out,
                 "    matrix 段估算延迟 {} 样本（全采样率）",
@@ -1490,6 +1796,16 @@ impl BenchReport {
                 out,
                 "      \"construction\": {},",
                 construction_json(&tier.construction)
+            );
+            let _ = writeln!(
+                out,
+                "      \"admission\": {},",
+                admission_json(&tier.admission)
+            );
+            let _ = writeln!(
+                out,
+                "      \"measurement\": {},",
+                measurement_json(tier.measurement)
             );
             let _ = writeln!(
                 out,
@@ -1613,6 +1929,39 @@ fn construction_json(construction: &Construction) -> String {
     )
 }
 
+/// 声明形态的准入结果（accepted / codes / summary）。
+fn admission_json(admission: &Admission) -> String {
+    let codes = admission
+        .rejections
+        .iter()
+        .map(|rejection| json_string(rejection.code))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{{\"accepted\": {}, \"codes\": [{}], \"summary\": {}}}",
+        admission.accepted,
+        codes,
+        json_string(&admission.summary())
+    )
+}
+
+/// 计时形态（declared / matrix-band-equivalent + band 形状 + ⚠ 标注）。
+fn measurement_json(measurement: Measurement) -> String {
+    match measurement {
+        Measurement::Declared => "{\"form\": \"declared\"}".to_string(),
+        Measurement::MatrixBandEquivalent {
+            factor,
+            taps,
+            active_cells,
+        } => format!(
+            "{{\"form\": {}, \"band_factor\": {factor}, \"band_taps\": {taps}, \
+             \"band_active_cells\": {active_cells}, \"warning\": {}}}",
+            json_string(measurement.name()),
+            json_string(NOT_ADMISSIBLE_WARNING)
+        ),
+    }
+}
+
 pub(crate) fn json_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -1647,7 +1996,8 @@ mod tests {
             sample_rate: 48_000,
             lanes: 2,
             crossover_taps: 64,
-            matrix_taps: 2,
+            // 3 tap 而不是 2：Hann 窗在 2 tap 时两端权重都是 0，对角低通会退化成全零
+            matrix_taps: 3,
             matrix_factor: 8,
             matrix_active_lanes: 2,
             warmup_blocks: 2,
@@ -1664,14 +2014,42 @@ mod tests {
         let scenarios = scenarios(&config);
         assert_eq!(
             scenarios.len(),
-            9,
-            "档位数固定为 9（含 T56 的 B0-crossover96）"
+            10,
+            "档位数固定为 10（T56 的 B0-crossover96 + T310 的 C-matrix3k-diagonal）"
         );
         let samples = config.samples_per_block();
         for scenario in &scenarios {
-            let mut graph = scenario
-                .compile(&limits)
-                .unwrap_or_else(|error| panic!("档位 {} 编译失败: {error}", scenario.name));
+            // 声明形态要么可准入（直接跑），要么只能被低速率跨 lane 耦合拒绝——此时必须有
+            // 可跑的多带等价形态，否则这个档位就没有可用的计时对象（fail-closed）。
+            if scenario.admission.accepted {
+                assert_eq!(scenario.measurement, Measurement::Declared);
+                assert!(scenario.equivalent.is_none());
+            } else {
+                assert!(
+                    scenario
+                        .admission
+                        .rejections
+                        .iter()
+                        .all(|rejection| rejection.code == LOW_RATE_COUPLING_CODE),
+                    "档位 {} 的拒绝理由超出低速率耦合: {}",
+                    scenario.name,
+                    scenario.admission.summary()
+                );
+                assert!(
+                    scenario.equivalent.is_some(),
+                    "档位 {} 缺多带等价形态",
+                    scenario.name
+                );
+                assert_eq!(scenario.measurement.name(), "matrix-band-equivalent");
+                assert!(
+                    scenario.purpose.contains(NOT_ADMISSIBLE_WARNING),
+                    "不可准入档位 {} 的 purpose 必须带 ⚠ 标注",
+                    scenario.name
+                );
+            }
+            let mut graph = scenario.compile(&limits).unwrap_or_else(|error| {
+                panic!("档位 {} 的计时形态编译失败: {error}", scenario.name)
+            });
             let mut input = vec![0.0f32; samples];
             fill_signal(&mut input, 0x1234_5678);
             let mut output = vec![0.0f32; samples];
@@ -1788,13 +2166,39 @@ mod tests {
     }
 
     #[test]
-    fn default_baseline_scenarios_pass_admission_and_compile() {
+    fn default_baseline_tiers_are_admitted_or_have_runnable_equivalent() {
         let config = BenchConfig::default();
         let limits = AdmissionLimits::default();
-        for scenario in scenarios(&config) {
+        let scenarios = scenarios(&config);
+        let expected_rejected = ["C-matrix3k", "D-crossover+matrix3k", "C1-matrix3k-1tap"];
+        for scenario in &scenarios {
+            let should_reject = expected_rejected.contains(&scenario.name);
+            assert_eq!(
+                !scenario.admission.accepted,
+                should_reject,
+                "档位 {} 的准入结果与预期不符: {}",
+                scenario.name,
+                scenario.admission.summary()
+            );
+            if should_reject {
+                assert!(
+                    scenario
+                        .admission
+                        .rejections
+                        .iter()
+                        .any(|rejection| rejection.code == LOW_RATE_COUPLING_CODE),
+                    "档位 {} 的拒绝码里缺 {LOW_RATE_COUPLING_CODE}",
+                    scenario.name
+                );
+                assert!(
+                    scenario.equivalent.is_some(),
+                    "档位 {} 缺多带等价形态",
+                    scenario.name
+                );
+            }
             let graph = scenario.compile(&limits).unwrap_or_else(|error| {
                 panic!(
-                    "默认基线档位 {} 编译 / 准入失败: {error}；构造: {}",
+                    "默认基线档位 {} 的计时形态编译失败: {error}；构造: {}",
                     scenario.name,
                     scenario.construction.describe()
                 )
@@ -1805,6 +2209,78 @@ mod tests {
                 scenario.name
             );
         }
+        // T310 第 4 档：262 格（不可准入）与 22 格（可准入基线）并列。
+        let c = scenarios
+            .iter()
+            .find(|scenario| scenario.name == "C-matrix3k")
+            .expect("C 档位");
+        let diagonal = scenarios
+            .iter()
+            .find(|scenario| scenario.name == "C-matrix3k-diagonal")
+            .expect("C 对角档位");
+        assert_eq!(
+            c.construction.matrix_active_cells, 262,
+            "C 档的非零矩阵格数"
+        );
+        assert_eq!(
+            diagonal.construction.matrix_active_cells, 22,
+            "对角档的非零矩阵格数"
+        );
+        assert_eq!(diagonal.measurement, Measurement::Declared);
+        assert!(
+            diagonal.admission.accepted,
+            "对角低速率矩阵必须可准入: {}",
+            diagonal.admission.summary()
+        );
+    }
+
+    /// T310：把 `matrix_low_rate_coupling` 这条准入规则钉住——非对角低速率矩阵必须被拒，
+    /// 且拒绝码只能是这一条；全速率非对角矩阵、低速率对角矩阵都必须放行。
+    #[test]
+    fn non_diagonal_low_rate_matrix_is_rejected_by_admission() {
+        let config = BenchConfig::default();
+        let limits = AdmissionLimits::default();
+        let plan = matrix_plan(&config, config.matrix_taps, config.matrix_factor);
+        let admission = admit(&plan, &limits);
+        assert!(!admission.accepted, "非对角低速率矩阵必须被准入拒绝");
+        assert_eq!(
+            admission
+                .rejections
+                .iter()
+                .map(|rejection| rejection.code)
+                .collect::<Vec<_>>(),
+            vec![LOW_RATE_COUPLING_CODE],
+            "拒绝码应只有 {LOW_RATE_COUPLING_CODE}: {}",
+            admission.summary()
+        );
+        // 规则只约束低速率域：同一组非对角系数在全速率（factor = 1）是允许的。
+        assert!(
+            admit(&matrix_plan(&config, config.matrix_taps, 1), &limits).accepted,
+            "全速率非对角矩阵不该被这条规则拒绝"
+        );
+        // lane-diagonal 低速率矩阵必须放行，否则规则就退化成「禁止低速率矩阵」。
+        let diagonal_admission = admit(
+            &matrix_diagonal_plan(&config, config.matrix_taps, config.matrix_factor),
+            &limits,
+        );
+        assert!(
+            diagonal_admission.accepted,
+            "对角低速率矩阵必须可准入: {}",
+            diagonal_admission.summary()
+        );
+        // 声明形态一旦可准入（active_lanes = 1 → 没有跨 lane 耦合），C 档就不再走多带等价形态。
+        let mut config = config;
+        config.matrix_active_lanes = 1;
+        let c = scenarios(&config)
+            .into_iter()
+            .find(|scenario| scenario.name == "C-matrix3k")
+            .expect("C 档位");
+        assert!(
+            c.admission.accepted,
+            "active_lanes = 1 的低速率矩阵应可准入: {}",
+            c.admission.summary()
+        );
+        assert_eq!(c.measurement, Measurement::Declared);
     }
 
     #[test]
@@ -1816,7 +2292,7 @@ mod tests {
             ..tiny_config()
         };
         let report = run(&config).expect("小配置 bench 运行失败");
-        assert_eq!(report.tiers.len(), 9);
+        assert_eq!(report.tiers.len(), 10, "档位数固定为 10");
         assert_eq!(
             report.graph_auto_path,
             KernelChoice::Auto.resolve_path().name(),
@@ -1848,6 +2324,37 @@ mod tests {
                 tier.parity_max_abs
             );
             assert!(!tier.backend.is_empty());
+        }
+        // T310：三个低速率非对角矩阵档的声明形态不可准入，数字来自多带等价形态；其它档可准入。
+        let rejected = ["C-matrix3k", "D-crossover+matrix3k", "C1-matrix3k-1tap"];
+        for tier in &report.tiers {
+            if rejected.contains(&tier.name.as_str()) {
+                assert!(!tier.admission.accepted, "档位 {} 应不可准入", tier.name);
+                assert_eq!(
+                    tier.admission
+                        .rejections
+                        .iter()
+                        .map(|rejection| rejection.code)
+                        .collect::<Vec<_>>(),
+                    vec![LOW_RATE_COUPLING_CODE],
+                    "档位 {} 的拒绝码应只有 {LOW_RATE_COUPLING_CODE}",
+                    tier.name
+                );
+                assert_eq!(tier.measurement.name(), "matrix-band-equivalent");
+                assert!(
+                    tier.purpose.contains(NOT_ADMISSIBLE_WARNING),
+                    "不可准入档位 {} 的 purpose 必须带 ⚠ 标注",
+                    tier.name
+                );
+            } else {
+                assert!(
+                    tier.admission.accepted,
+                    "档位 {} 应可准入: {}",
+                    tier.name,
+                    tier.admission.summary()
+                );
+                assert_eq!(tier.measurement, Measurement::Declared);
+            }
         }
         // identity 档两列走同一套直通/折叠实现：parity 必须逐位为 0。
         let identity = report
@@ -1888,7 +2395,7 @@ mod tests {
         let json = report.to_json();
         assert!(json.starts_with('{'));
         assert!(json.trim_end().ends_with('}'));
-        assert!(json.contains("\"schema\": \"khaen-bench/v2\""));
+        assert!(json.contains("\"schema\": \"khaen-bench/v3\""));
         assert!(json.contains("\"p50_us\""));
         assert!(json.contains("\"aggregate\""));
         assert!(json.contains("\"construction\""));
@@ -1903,7 +2410,19 @@ mod tests {
         assert!(json.contains("\"optimized\": {\"path\": \"optimized\""));
         assert!(json.contains("\"speedup_p50\""));
         assert!(json.contains("\"B0-crossover96\""));
+        // T310：每档的准入结果 + 计时形态 + 可准入基线档（JSON）。
+        assert!(json.contains("\"admission\": {\"accepted\": false"));
+        assert!(json.contains("\"codes\": [\"matrix_low_rate_coupling\"]"));
+        assert!(json.contains("\"form\": \"matrix-band-equivalent\""));
+        assert!(json.contains("\"C-matrix3k-diagonal\""));
+        assert!(json.contains("\"band_active_cells\": "));
+        assert!(json.contains("\"band_factor\": 8"));
         let table = report.human_report();
+        // 人类可读表必须把不可准入与 ⚠ 标注写清楚（不能让人把数字当成可交付实测）。
+        assert!(table.contains(NOT_ADMISSIBLE_WARNING));
+        assert!(table.contains("matrix_low_rate_coupling"));
+        assert!(table.contains("C-matrix3k-diagonal"));
+        assert!(table.contains("多带等价形态"));
         assert!(table.contains("A-identity"));
         assert!(table.contains("sc p50"));
         assert!(table.contains("op p50"));

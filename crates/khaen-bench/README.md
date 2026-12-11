@@ -7,7 +7,7 @@ khaen 实时 DSP 链性能基线、host graph SIMD 派发对照与 kernel 级 SI
 
 ```
 khaen-bench [选项]
-  --json                  只输出机器可读 JSON（schema khaen-bench/v2）
+  --json                  只输出机器可读 JSON（schema khaen-bench/v3）
   --quick                 快速模式：warmup=10 measure=60 repeats=2
   --lanes N               通道数 = lane 数（默认 22，最大 32）
   --block-frames N        每块帧数（默认 128）
@@ -26,8 +26,8 @@ khaen-bench [选项]
 ## 两类档位
 
 1. **graph 档位**（`A-identity` / `B0-crossover96` / `B-crossover2048` / `B2-crossover4096` /
-   `C-matrix3k` / `D-crossover+matrix3k` / `E-matrix-full-rate` / `C1-matrix3k-1tap` /
-   `E1-matrix-full-rate-1tap`）：计时对象是 `PlanGraph::process` 每块耗时（DSP 链本体），
+   `C-matrix3k` / `C-matrix3k-diagonal` / `D-crossover+matrix3k` / `E-matrix-full-rate` /
+   `C1-matrix3k-1tap` / `E1-matrix-full-rate-1tap`）：计时对象是 `PlanGraph::process` 每块耗时（DSP 链本体），
    预算 = 帧数 / 采样率（128 帧 @ 48 kHz = 2.667 ms）。同一方案用
    **`KernelChoice::Scalar`（标量参考内核，bit-exact 口径）与 `KernelChoice::Optimized`（core 的
    SIMD 派发入口）两列**分别编译，报告每列 p50/p99/min、budget 占比、加速比（spd = scalar /
@@ -49,6 +49,29 @@ p50 稳；共享 Windows 桌面上 p50 会被抬升）。T56 只接了 crossover
 的 direct 直算与 > 96 taps 的 partitioned 分区卷积）；matrix 段（含 3 kHz 低速率域的重采样器
 与矩阵 FIR）目前仍是标量实现，`C/E/C1/E1` 与 `D` 的矩阵部分不会因 T56 变快（实测拆分与
 "暂不接线"的依据见 `crates/host/src/graph/matrix.rs` 模块文档）。
+
+## 准入边界（T310）：三个低速率非对角矩阵档「可测但不可下发」
+
+`C-matrix3k` / `D-crossover+matrix3k` / `C1-matrix3k-1tap` 设计的是**主轴非对角低速率矩阵**
+（22×22、16×16 子块非恒等、262 个非零格）。host 的 `matrix_low_rate_coupling` 规则拒绝这种
+形态：低速率域的输出被抽取—插值往返带限到约 0.45×输入速率（F=16 时约 1.35 kHz），矩阵从别的
+lane 混进来的高频**不会被削低，而是被静默抹掉**——电平表看不出来，事后也无法从 plan 上判断是
+哪一步丢的。所以它**当前不可下发**，`PlanGraph::compile` 对未准入方案 fail-closed。
+
+bench 保留这三档作为评估对象（构造信息、准入预算、拒绝码如实上报），但 `PlanGraph::compile`
+没有「跳过准入」的入口，因此计时改用**多带等价形态**：主轴 identity（factor = 1，编译期折叠
+为直通）+ 一个 factor / taps 相同的 `MatrixSection.bands` 低频带，带内承载同一组 262 格系数。
+host 的多带路径正是为准入放行的低速率跨 lane 混音形态（带 =「这条通路只承载低频」的显式
+声明）；矩阵 FIR 与重采样器的工作量与声明形态相同，只多一次直通拷贝与一次逐样本求和。
+
+读报告时注意：
+
+- 这三档的目的行、准入行与表格后的 ⚠ 段都标注 `⚠ 当前不可准入（matrix_low_rate_coupling）；
+  数字仅用于评估未来多带能力`——**不要**把它们的数字当成可下发方案的实测值；
+- `C-matrix3k-diagonal`（同 factor / 同 taps、只留 22 个对角格）是**可准入基线**，与 C 的
+  262 格并列，差值就是那 240 个非对角耦合格子的成本；
+- 将来多带支持正式落地后，这三档应改回按声明形态直接计时，本节与 `Measurement` 的等价形态
+  一并删除。
 
 ## 计时口径
 
