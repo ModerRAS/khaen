@@ -1130,6 +1130,7 @@ impl ControlCore {
                 "packets": status.input.packets,
                 "frames_filled": status.input.frames_filled,
                 "lost": status.input.lost,
+                "lost_sequence": status.input.lost_sequence,
                 "late": status.input.late,
                 "reanchors": status.input.reanchors,
                 "underruns": status.input.underruns,
@@ -1137,6 +1138,15 @@ impl ControlCore {
                 "malformed": status.input.malformed,
                 "jitter_fill": status.input.jitter_fill,
                 "ssrc": status.input.ssrc,
+                // T322：单流聚合视图也给重排/写回口径，和 input_streams[].stats 一致。
+                "write_behind_accepted": status.input.write_behind_accepted,
+                "reorder_depth_max_pkts": status.input.reorder_depth_max_pkts,
+                "reorder_depth_max_ms": status.input.reorder_depth_max_ms,
+                "write_behind_window_ms": status.input.write_behind_window_ms,
+                "read_cursor_lag_ms": status.input.read_cursor_lag_ms,
+                "reorder_absorbed_ms": status.input.reorder_absorbed_ms,
+                "ring_mode": status.input.ring_mode.name(),
+                "session_index": status.input.session_index,
             },
             "output": {
                 "xruns": status.output.xruns,
