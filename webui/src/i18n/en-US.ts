@@ -18,6 +18,7 @@ const messages: Messages = {
     unassigned: 'unassigned',
     busy: 'calibration is running; try again later',
     notWired: 'speaker test is not wired: {reason}',
+    gateDenied: 'audible gate denied: {reason}',
     failed: 'test failed',
     failedReason: 'test failed: {reason}'
   },

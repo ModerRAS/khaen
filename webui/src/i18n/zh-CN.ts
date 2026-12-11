@@ -20,6 +20,7 @@ const messages = {
     unassigned: '未分配',
     busy: '正在校准，稍后再试',
     notWired: '后端未接入喇叭测试：{reason}',
+    gateDenied: '出声门禁拒绝：{reason}',
     failed: '测试失败',
     failedReason: '测试失败：{reason}'
   },

@@ -54,8 +54,12 @@ function errorText(): string {
   const error = audioProfileState.error
   if (error === null) return t('speakerTestUi.failed')
   if (error.status === 409) return t('speakerTestUi.busy')
+  // 出声门禁由 daemon 执行（khaen-sound gate）；403 的 reason 原样显示，不改写
+  if (error.status === 403 || error.code === 'sound_window_closed') {
+    return t('speakerTestUi.gateDenied', { reason: error.reason ?? error.detail ?? error.code })
+  }
   if (error.status === 503 || error.code === 'not_wired') {
-    return t('speakerTestUi.notWired', { reason: error.detail ?? error.reason ?? error.code })
+    return t('speakerTestUi.notWired', { reason: error.reason ?? error.detail ?? error.code })
   }
   return t('speakerTestUi.failedReason', { reason: error.detail ?? error.code })
 }
