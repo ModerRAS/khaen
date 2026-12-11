@@ -250,6 +250,10 @@ const pendingBusy = ref(false)
 const pendingError = ref<string | null>(null)
 const pendingProgress = ref<string | null>(null)
 
+function explainReason(reason: string): string {
+  return /forbidden/i.test(reason) ? t('pending.forbiddenHint') + ' (' + reason + ')' : reason
+}
+
 async function applyAll(): Promise<void> {
   if (pendingBusy.value || pendingCount.value === 0) return
   pendingBusy.value = true
@@ -260,7 +264,7 @@ async function applyAll(): Promise<void> {
       pendingProgress.value = t('pending.progress', { group, index, total })
     })
     if (result.failedGroup !== null) {
-      setLastApplyNotice(t('pending.partial', { applied: result.appliedGroups.length, total: result.appliedGroups.length + 1, group: result.failedGroup, reason: result.reason ?? '' }))
+      setLastApplyNotice(t('pending.partial', { applied: result.appliedGroups.length, total: result.appliedGroups.length + 1, group: result.failedGroup, reason: explainReason(result.reason ?? '') }))
       pendingError.value = t('pending.partial', {
         applied: result.appliedGroups.length,
         total: result.appliedGroups.length + 1,

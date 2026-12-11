@@ -41,6 +41,7 @@ const messages = {
     applyRollbackFailed: '{failure}；且已应用的部分**回滚失败**（{reason}）：请刷新后人工核对脏通道：{dirty}',
         attrsReadbackMismatch: '回读与预期不一致：{dirty}（daemon 接受了写入，但回读不是这个值；草稿保留，可核对后重试）。',
 applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
+    forbiddenHint: '会话令牌失效（CSRF 头缺失）：刷新页面重新登录后再试',
     colDevice: '设备',
     colChannel: '通道',
     colRole: '角色',

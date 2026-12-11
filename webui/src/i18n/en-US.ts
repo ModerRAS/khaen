@@ -39,6 +39,7 @@ const messages: Messages = {
     applyRollbackFailed: '{failure}; rolling back the applied changes **failed** ({reason}): refresh and check these dirty channels by hand: {dirty}',
         attrsReadbackMismatch: 'readback differs from expectation: {dirty} (the daemon accepted the write but reports another value; the draft is kept so you can retry).',
 applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
+    forbiddenHint: 'session token rejected (missing CSRF header): refresh the page and sign in again',
     colDevice: 'device',
     colChannel: 'channel',
     colRole: 'role',

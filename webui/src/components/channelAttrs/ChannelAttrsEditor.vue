@@ -180,7 +180,8 @@ async function applyEdits(): Promise<boolean> {
       progress.value = { done: applied.length, total: list.length }
     } catch (cause) {
       const error = cause as { status?: number; code?: string; detail?: string | null; reason?: string | null }
-      const reasonText = error.detail ?? error.reason ?? error.code ?? String(cause)
+      const rawReason = error.detail ?? error.reason ?? error.code ?? String(cause)
+      const reasonText = /forbidden/i.test(rawReason) ? t('attrsPanel.forbiddenHint') + ' (' + rawReason + ')' : rawReason
       const failureText =
         error.status === 409
           ? t('attrsPanel.applyBusy')

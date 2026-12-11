@@ -12,6 +12,7 @@ const messages = {
     progress: 'applying {group} ({index}/{total})…',
     partial: 'applied {applied}/{total} groups; {group} failed: {reason}',
     done: 'applied {count} group(s)',
+    forbiddenHint: 'session token rejected (missing CSRF header): refresh the page and sign in again',
     locked: 'Applying — hold edits; changing a layer midway desyncs it from the groups already applied.',
       livePaused: 'pending drafts: live numbers are paused so edits are not pushed back',
       liveOffline: 'live data disconnected (numbers stay at the last values; the browser reconnects automatically)',
