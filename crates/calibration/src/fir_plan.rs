@@ -187,10 +187,10 @@ pub fn compile_fir_plan(
                 ));
             }
         }
-        filters.push(CrossoverFilter {
-            lane: fir.lane,
-            coeffs: fir.taps.iter().map(|&tap| tap as f32).collect(),
-        });
+        filters.push(CrossoverFilter::fir(
+            fir.lane,
+            fir.taps.iter().map(|&tap| tap as f32).collect(),
+        ));
     }
     let plan = PlanBuilder::new(PlanConfig::new(
         config.block_size,
