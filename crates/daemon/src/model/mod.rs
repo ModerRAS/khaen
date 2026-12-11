@@ -990,6 +990,32 @@ pub struct Applied {
 ///
 /// 任何一步失败都返回结构化 ApiError，绝不假装成功。
 pub fn apply_model(state: &DaemonState, candidate: Model) -> Result<Applied, ApiError> {
+    apply_model_inner(state, candidate, None)
+}
+
+/// 启动下发专用（T303）：只有 model 的 `config_version` 仍是 `expected_version` 时才落地。
+///
+/// 启动下发在后台线程里跑，可能与用户写请求并发：候选模型是启动瞬间从磁盘读的快照，
+/// 如果用户在这期间提交了新的编辑（版本已经变了），直接落盘就会把用户刚提交的模型盖掉。
+/// 所以编译前先比对版本，不一致直接返回 409 `version_conflict`，由启动路径记进
+/// `/api/status.startup_apply.reason`：不覆盖用户编辑，也不假装成功。
+///
+/// 边界：检查与落盘之间仍有毫秒级窗口（写路径本身也是“读快照 -> 编译 -> 落盘”，
+/// 没有全局事务）；启动下发另有“写事务在途就跳过”的守卫降低命中概率。
+pub fn apply_model_if_version(
+    state: &DaemonState,
+    candidate: Model,
+    expected_version: u64,
+) -> Result<Applied, ApiError> {
+    apply_model_inner(state, candidate, Some(expected_version))
+}
+
+/// [`apply_model`] 的公共实现：`expected_version` 为 `Some` 时做版本 CAS（启动下发）。
+fn apply_model_inner(
+    state: &DaemonState,
+    candidate: Model,
+    expected_version: Option<u64>,
+) -> Result<Applied, ApiError> {
     // 任何一次落盘都会用**当前**系数规则重编整份方案，所以带设计的通道一律升到当前 rev
     // （老 model.json 里缺失的字段按 1 读，第一次写入后变 2）。
     let mut candidate = candidate;
@@ -1009,7 +1035,7 @@ pub fn apply_model(state: &DaemonState, candidate: Model) -> Result<Applied, Api
         runtime.dac_channels,
         Some(runtime.sample_rate),
     ));
-    apply_candidate(state, candidate, &config, None)
+    apply_candidate(state, candidate, &config, None, expected_version)
 }
 
 /// 校准产物原子 apply：延迟写入 + 产物落盘是**一次动作**。
@@ -1076,7 +1102,7 @@ pub fn apply_calibration_artifact(state: &DaemonState, bytes: &[u8]) -> Result<A
             "cannot stage the calibration artifact (nothing was applied): {error}"
         ))
     })?;
-    let applied = apply_candidate(state, candidate, &config, Some(&mut pending))?;
+    let applied = apply_candidate(state, candidate, &config, Some(&mut pending), None)?;
     // 回执：把“这次用了哪次校准/指纹、写了哪些延迟、产物落在哪”一次给出。
     let mut calibration = applied.calibration.clone();
     if let Some(object) = calibration.as_object_mut() {
@@ -1121,7 +1147,17 @@ fn apply_candidate(
     candidate: Model,
     config: &CompileConfig,
     pending: Option<&mut calibration::PendingArtifact>,
+    expected_version: Option<u64>,
 ) -> Result<Applied, ApiError> {
+    // 在途标记：启动下发据此判断“用户编辑正在进行中”（有就跳过，绝不抢跑）。
+    let _write_in_flight = state.model().begin_write();
+    // 启动下发的版本 CAS：候选模型是启动瞬间的快照，用户在这期间提交过编辑就不能落盘。
+    if let Some(expected) = expected_version {
+        let actual = state.model().snapshot().version();
+        if actual != expected {
+            return Err(ApiError::version_conflict(expected, actual));
+        }
+    }
     let compiled = compile(&candidate, config).map_err(compile_error)?;
     let previous = state.model().snapshot().model;
     let now = crate::status::rfc3339_utc(std::time::SystemTime::now());

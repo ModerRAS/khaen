@@ -96,6 +96,8 @@ struct StatusSources<'a> {
     target: Target,
     /// 控制通道快照（socket status / socket 不可用 / process）；每次聚合现取。
     link: &'a LinkSnapshot,
+    /// 启动下发结果（T303，`/api/status.startup_apply`）：`ok:null` = 还没跑出结论。
+    startup_apply: &'a Value,
 }
 
 /// 从 daemon 状态构造 `khaen-status/v1` 聚合对象（`now` 由调用方给出）。
@@ -103,6 +105,8 @@ pub(crate) fn aggregate(state: &DaemonState, now: SystemTime) -> Value {
     let engine = state.engine_config();
     let device = state.device_json();
     let calibration = state.calibration_status();
+    // T303：启动下发结果（daemon 进程内状态，不读环境变量）。
+    let startup_apply = state.startup_apply_status();
     // socket status 往返（含至多一次重试）在这里发生；同步函数，调用方（handler）放到 blocking 线程池。
     let link = state.host_link().status_snapshot();
     aggregate_at(
@@ -115,6 +119,7 @@ pub(crate) fn aggregate(state: &DaemonState, now: SystemTime) -> Value {
             calibration: &calibration,
             target: state.host_link().target(),
             link: &link,
+            startup_apply: &startup_apply,
         },
         now,
     )
@@ -498,6 +503,8 @@ fn aggregate_at(sources: &StatusSources<'_>, now: SystemTime) -> Value {
     // 合同 §3 的顶层 muted/safe 别名（真实值来自 state 块，同源不重造）。
     let state_muted = rt.state_muted.clone();
     let state_safe = rt.state_safe.clone();
+    // 启动下发结果（T303，加法字段）：由 daemon 自己记录，见 crates/daemon/src/startup_apply.rs。
+    let startup_apply = sources.startup_apply.clone();
 
     json!({
         "ok": true,
@@ -507,6 +514,10 @@ fn aggregate_at(sources: &StatusSources<'_>, now: SystemTime) -> Value {
             "uptime_s": sources.uptime_s,
             "bind": sources.bind.to_string(),
         },
+        // 启动下发（T303，加法字段）：ok=true 表示引擎现在跑的就是启动时 model.json 编译出的方案；
+        // ok=false+skipped=true = 按开关/草稿主动跳过；ok=false+skipped=false = 失败（reason 是真实原因，
+        // daemon 继续服务）；ok=null = 还没跑出结论（还在等 host link）。
+        "startup_apply": startup_apply,
         "host_link": {
             "connected": connected,
             "mode": mode,
@@ -786,6 +797,7 @@ pub(crate) fn internal_failure_body(state: &DaemonState, message: &str) -> Value
         socket: state.host_link().config().socket.clone(),
         reason: format!("status aggregation task failed: {message}"),
     };
+    let startup_apply = state.startup_apply_status();
     aggregate_at(
         &StatusSources {
             bind: state.bind(),
@@ -796,6 +808,7 @@ pub(crate) fn internal_failure_body(state: &DaemonState, message: &str) -> Value
             calibration: &calibration,
             target: state.host_link().target(),
             link: &link,
+            startup_apply: &startup_apply,
         },
         SystemTime::now(),
     )
@@ -1803,6 +1816,7 @@ mod tests {
         now: SystemTime,
     ) -> Value {
         let engine = test_engine();
+        let startup_apply = crate::startup_apply::not_run_json();
         aggregate_at(
             &StatusSources {
                 bind: test_bind(),
@@ -1813,6 +1827,7 @@ mod tests {
                 calibration,
                 target,
                 link,
+                startup_apply: &startup_apply,
             },
             now,
         )
@@ -2091,6 +2106,8 @@ mod tests {
             "safe",
             "schema",
             "speaker_test",
+            // T303：启动下发结果（加法字段；ok:null = 还没跑出结论）。
+            "startup_apply",
             "state",
         ]
         .iter()

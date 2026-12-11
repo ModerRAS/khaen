@@ -100,6 +100,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
+    // 启动下发开关（T303）：KHAEN_APPLY_ON_START（默认 1=开启；0=关闭，排障用）。
+    // 非法值启动即失败（与本文件其它配置同样的 fail-closed 策略）；handler 不读环境。
+    let apply_on_start = match khaen_daemon::startup_apply::ApplyOnStartConfig::from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("khaen-daemon: {error}");
+            std::process::exit(2);
+        }
+    };
     // MOTU 控制面（T57）：默认跟随 crate 默认检测（/proc/asound/cards + 169.254.111.126:1280）；
     // KHAEN_MOTU_* 覆盖地址/密码/超时或显式关闭，非法值启动即失败（与 bind 同样的 fail-closed）。
     let motu_config = match MotuConfig::from_env() {
@@ -154,10 +163,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // cells 恒空（= 静音），不补任何连接。rt-host 还没起来时**不阻塞启动**：后台线程只尝试一次，
     // 运行期不可用就延后 —— 第一次写路由时由写路径补齐内容声道，并随那次写的整份模型落盘。
     // 读路径（GET /api/routing）永远不写 model.json，只做只读推导 + reasons.inputs。
+    //
+    // T303：同一个后台线程紧接着做**启动下发**（把当前 model.json 编译并下发给引擎）。
+    // 顺序固定为先种子后下发：新装现场种子先写出 model.json，下发才有一份真实的“当前模型”可编；
+    // 反过来会出现“种子刚写文件、下发已经跳过说没有 model.json”的互文。
+    // 两者都不阻塞 daemon 启动：种子失败/下发失败或等待超时只打一行日志并写进
+    // /api/status.startup_apply，HTTP 服务照常起来（下发失败绝不阻止启动）。
     let seed_state = Arc::clone(&state);
     std::thread::spawn(move || {
         let outcome = khaen_daemon::model::seed_model_at_startup(&seed_state);
         println!("khaen-daemon {}", outcome.line());
+        let applied = khaen_daemon::startup_apply::run(&seed_state, apply_on_start);
+        println!("khaen-daemon {}", applied.line());
     });
 
     // 校准产物（模态 EQ）现状：启动时只读一行——有没有产物、是哪次校准（session/指纹）、

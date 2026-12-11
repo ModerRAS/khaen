@@ -119,6 +119,11 @@ pub mod routing;
 pub mod sinks;
 /// 通道识别测试音代理（T71，docs/API.md §12.2/§12.6）：daemon 侧安全门 + rt-host test_tone 转发。
 pub mod speaker_test;
+/// 启动下发（T303）：daemon 起来、host link 就绪后把当前 model.json 编译并下发给引擎。
+///
+/// 复用写路径的编译 -> prepare -> 落盘 -> commit（不新写一套编译逻辑）；失败/超时只记日志与
+/// `/api/status.startup_apply`，**绝不阻止 daemon 启动**；有未提交草稿时跳过（不覆盖用户编辑）。
+pub mod startup_apply;
 pub mod status;
 /// 系统信息 / 日志 / 诊断 / 改密 / 重启 API（T46，M6 系统页后端提前）。
 pub mod system;
@@ -240,6 +245,8 @@ pub struct DaemonState {
     audio_profile: audio_profile::AudioProfileStore,
     /// 通道模型（model.json）：路由表 / 通道属性 / 低音 / config_version / 24h 幂等表。
     model: model::ModelStore,
+    /// 启动下发结果（T303）：`None` = 还没有结论（还在等 host link / 还没被触发）。
+    startup_apply: Mutex<Option<startup_apply::StartupApplyOutcome>>,
     /// 通道识别测试音（T71）：服务端安全门配置 + 可注入墙钟（生产由 main 从环境变量解析）。
     speaker_test: speaker_test::SpeakerTestRuntime,
 }
@@ -283,6 +290,7 @@ impl DaemonState {
             motu: motu::MotuHub::new(std::sync::Arc::new(motu::NativeMotu::default())),
             audio_profile: audio_profile::AudioProfileStore::new(&state_dir),
             model: model::ModelStore::new(&state_dir),
+            startup_apply: Mutex::new(None),
             speaker_test: speaker_test::SpeakerTestRuntime::new(
                 speaker_test::SpeakerTestConfig::disabled_default(),
             ),
@@ -342,6 +350,27 @@ impl DaemonState {
     /// 通道模型存储（/api/routing、/api/channels、/api/limits、/api/bass 的真相来源）。
     pub fn model(&self) -> &model::ModelStore {
         &self.model
+    }
+
+    /// 记一次启动下发的结果（`/api/status.startup_apply` 的来源；见 [`startup_apply`]）。
+    pub fn record_startup_apply(&self, outcome: &startup_apply::StartupApplyOutcome) {
+        *self
+            .startup_apply
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome.clone());
+    }
+
+    /// `/api/status.startup_apply`：没跑出结论时 `ok:null` + 原因（不编成 false）。
+    pub fn startup_apply_status(&self) -> Value {
+        let recorded = self
+            .startup_apply
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        match recorded {
+            Some(outcome) => outcome.to_json(),
+            None => startup_apply::not_run_json(),
+        }
     }
 
     /// 测试音运行时配置（/api/speaker-test 安全门与 /api/meta 能力条目使用）。

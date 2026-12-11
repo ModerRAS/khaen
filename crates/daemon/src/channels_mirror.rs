@@ -141,6 +141,11 @@ impl ChannelsMirror {
         self.lock().pending = Some(pending);
     }
 
+    /// 是否有未提交/未丢弃的路由草稿（启动下发用它判断“用户编辑正在进行中”）。
+    pub fn has_pending(&self) -> bool {
+        self.lock().pending.is_some()
+    }
+
     /// 按 token 查草稿意图（不消费）。
     pub fn peek_pending(&self, token: &str) -> Option<PendingRouting> {
         self.lock()

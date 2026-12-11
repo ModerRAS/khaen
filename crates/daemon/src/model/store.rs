@@ -127,6 +127,8 @@ struct Inner {
     idempotency: BTreeMap<String, Idempotent>,
     /// `request_id` 到达顺序（FIFO 淘汰）。
     idempotency_order: VecDeque<String>,
+    /// 在途的模型写事务数（编译 -> prepare -> 落盘 -> commit；见 [`ModelStore::begin_write`]）。
+    writes_in_flight: usize,
 }
 
 impl Default for Inner {
@@ -138,6 +140,7 @@ impl Default for Inner {
             error: None,
             idempotency: BTreeMap::new(),
             idempotency_order: VecDeque::new(),
+            writes_in_flight: 0,
         }
     }
 }
@@ -163,6 +166,23 @@ impl ModelStore {
     /// model.json 的完整路径。
     pub fn path(&self) -> PathBuf {
         self.dir.join(MODEL_FILE)
+    }
+
+    /// 标记一次模型写事务开始（编译 -> prepare -> 落盘 -> commit），返回 Drop 自减的守卫。
+    ///
+    /// 启动下发（`crate::startup_apply`）用它判断“用户编辑是否正在进行中”：有写事务在途时
+    /// 启动下发跳过，避免把自己（启动瞬间读到的）候选模型盖到用户刚提交的编辑上。
+    /// 写路径本身的行为不变：计数只观察，不串行化。
+    pub fn begin_write(&self) -> ModelWriteInFlight {
+        self.lock().writes_in_flight += 1;
+        ModelWriteInFlight {
+            store: self.clone(),
+        }
+    }
+
+    /// 当前在途的模型写事务数（启动下发与测试用）。
+    pub fn writes_in_flight(&self) -> usize {
+        self.lock().writes_in_flight
     }
 
     /// 取锁（poison 视为可恢复：存储层没有会 panic 的临界区）。
@@ -302,6 +322,19 @@ impl ModelStore {
         let mut inner = self.lock();
         inner.idempotency.clear();
         inner.idempotency_order.clear();
+    }
+}
+
+/// 一次模型写事务的在途标记（Drop 时自减；panic 展开也会释放，不会永久卡住启动路径）。
+#[derive(Debug)]
+pub struct ModelWriteInFlight {
+    store: ModelStore,
+}
+
+impl Drop for ModelWriteInFlight {
+    fn drop(&mut self) {
+        let mut inner = self.store.lock();
+        inner.writes_in_flight = inner.writes_in_flight.saturating_sub(1);
     }
 }
 
