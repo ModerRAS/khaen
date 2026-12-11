@@ -40,7 +40,7 @@
 //! `pending_draft: null`、`latency{...}`。
 //!
 //! - `inputs[]` 每条是 `{id, source, label, stream_key, channel_in_stream, slot, orphaned}`（T318b）：
-//!   `id` 是**稳定身份** `s:<stream_key>:<channel_in_stream>`（例 `s:239.69.69.1:5004:2`），
+//!   `id` 是**稳定身份** `s:<stream_key>/<channel_in_stream>`（例 `s:239.69.69.1:5004/2`），
 //!   矩阵行列 key 只能用 `id`；`stream_key` 从 `id` 反推（旧 id 为 null），`channel_in_stream`
 //!   是流内通道号；`slot` 是**当前流表**下的输入总线槽位（只用于摆放/展示，**不参与身份**），
 //!   孤儿或拿不到流表时为 null；`orphaned` = 模型标记的孤儿，或“当前没有槽位喂它”。
@@ -976,7 +976,7 @@ fn parse_cells(
             .ok_or_else(|| {
                 ModelError::invalid_range(
                     format!("{field}.in_channel"),
-                    "in_channel must be a content channel id (s:<stream_key>:<ch>, e.g. s:239.69.69.1:5004:2; a legacy c<N> only before the model is migrated)",
+                    "in_channel must be a content channel id (s:<stream_key>/<ch>, e.g. s:239.69.69.1:5004/2; a legacy c<N> only before the model is migrated)",
                 )
             })?;
         if !content_ids.contains(&in_channel.as_str()) {
@@ -1399,7 +1399,7 @@ mod tests {
         // （process 目标 = 22 宽的运行期输入总线），输出通道按运行期 DAC 数建骨架；
         // cells 仍然是空数组（空表 = 静音）。推导结果不落盘，只在 reasons.inputs 里说明。
         assert_eq!(body["inputs"].as_array().map(Vec::len), Some(22));
-        assert_eq!(body["inputs"][0]["id"], json!("s:bus:0"));
+        assert_eq!(body["inputs"][0]["id"], json!("s:bus/0"));
         assert_eq!(body["inputs"][0]["source"], json!("bus:0"));
         assert_eq!(body["reasons"]["inputs"], json!(CONTENT_DERIVED_REASON));
         assert!(
@@ -1428,14 +1428,14 @@ mod tests {
         let (_dir, state) = state("saved");
         state.model().save(saved_model()).expect("save model");
         let body = compose(&state);
-        assert_eq!(body["cells"][0]["in_channel"], json!("s:bus:0"));
+        assert_eq!(body["cells"][0]["in_channel"], json!("s:bus/0"));
         assert_eq!(body["cells"][0]["out_channel"], json!("motu:0"));
         assert_eq!(body["cells"][0]["gain_db"], json!(-6.0));
         assert_eq!(body["cells"][0]["connected"], json!(true));
         // 断开只由 connected:false 表达，gain_db 用 last_connected_gain_db（不是 null）。
         assert_eq!(body["cells"][1]["connected"], json!(false));
         assert_eq!(body["cells"][1]["gain_db"], json!(-3.0));
-        assert_eq!(body["inputs"][0]["id"], json!("s:bus:0"));
+        assert_eq!(body["inputs"][0]["id"], json!("s:bus/0"));
         assert_eq!(body["inputs"][0]["source"], json!("bus:0"));
         assert_eq!(body["outputs"], json!(["motu:0", "motu:1"]));
         assert_eq!(body["reasons"].get("routing"), None);
@@ -1551,7 +1551,7 @@ mod tests {
         assert_eq!(state.model().version(), 0);
         let out_of_range = put_routing_sync(
             &state,
-            json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": 3.0, "connected": true }] }),
+            json!({ "cells": [{ "in_channel": "s:bus/0", "out_channel": "motu:0", "gain_db": 3.0, "connected": true }] }),
         )
         .expect_err("gain above 0");
         assert_eq!(out_of_range.code(), "invalid_range");
@@ -1674,7 +1674,7 @@ mod tests {
             .iter()
             .map(|content| content.id.as_str())
             .collect();
-        assert_eq!(ids, vec!["s:bus:0", "s:bus:1"]);
+        assert_eq!(ids, vec!["s:bus/0", "s:bus/1"]);
         assert_eq!(model.content[0].stream_id, "bus");
         assert_eq!(model.content[0].channel_in_stream, 0);
         assert_eq!(model.content[1].channel_in_stream, 1);
@@ -1706,8 +1706,8 @@ mod tests {
         assert_eq!(raw["dac_channels"], json!(2));
         assert_eq!(raw["channels"][0]["id"], json!("motu:0"));
         assert_eq!(raw["channels"][1]["id"], json!("motu:1"));
-        assert_eq!(raw["content_channels"][0]["id"], json!("s:bus:0"));
-        assert_eq!(raw["content_channels"][1]["id"], json!("s:bus:1"));
+        assert_eq!(raw["content_channels"][0]["id"], json!("s:bus/0"));
+        assert_eq!(raw["content_channels"][1]["id"], json!("s:bus/1"));
         assert_eq!(raw["cells"], json!([]));
         assert_eq!(raw["version"], json!(0));
         assert_eq!(raw["seeded_from"], json!("runtime"));
@@ -1755,13 +1755,13 @@ mod tests {
             .iter()
             .map(|content| content.id.as_str())
             .collect();
-        assert_eq!(ids, vec!["s:bus:0", "s:bus:1"]);
+        assert_eq!(ids, vec!["s:bus/0", "s:bus/1"]);
         assert!(snapshot.model.cells.is_empty());
         // 种子不是一次 commit：版本号不动。
         assert_eq!(snapshot.model.version, 0);
         let after: Value =
             serde_json::from_slice(&std::fs::read(&path).expect("model.json")).expect("json");
-        assert_eq!(after["content_channels"][0]["id"], json!("s:bus:0"));
+        assert_eq!(after["content_channels"][0]["id"], json!("s:bus/0"));
         assert_eq!(after["content_channels"][1]["channel_in_stream"], json!(1));
         assert_eq!(after["cells"], json!([]));
         assert!(after["fingerprint"].is_object());
@@ -1774,12 +1774,12 @@ mod tests {
         assert!(!state.model().snapshot().exists);
         let body = put_routing_sync(
             &state,
-            json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true }] }),
+            json!({ "cells": [{ "in_channel": "s:bus/0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true }] }),
         )
         .expect("c0 must exist once the runtime stream table builds the structure");
         assert_eq!(body["ok"], json!(true));
         assert_eq!(body["cells"].as_array().map(Vec::len), Some(1));
-        assert_eq!(body["cells"][0]["in_channel"], json!("s:bus:0"));
+        assert_eq!(body["cells"][0]["in_channel"], json!("s:bus/0"));
         assert_eq!(body["cells"][0]["out_channel"], json!("motu:0"));
         assert_eq!(body["config_version"], json!(1));
         // 落盘：model.json 里 content_channels 已持久化（不是只在内存里）。
@@ -1792,9 +1792,9 @@ mod tests {
             .iter()
             .map(|content| content["id"].clone())
             .collect();
-        assert_eq!(ids, vec![json!("s:bus:0"), json!("s:bus:1")]);
+        assert_eq!(ids, vec![json!("s:bus/0"), json!("s:bus/1")]);
         assert_eq!(raw["cells"].as_array().map(Vec::len), Some(1));
-        assert_eq!(raw["cells"][0]["in_channel"], json!("s:bus:0"));
+        assert_eq!(raw["cells"][0]["in_channel"], json!("s:bus/0"));
     }
 
     /// GET /api/routing：model.json 没有内容声道时只读推导 inputs，说明“尚未落盘”且不写盘。
@@ -1803,9 +1803,9 @@ mod tests {
         let (_dir, state) = state_with_shape("get-derived", 2, 2);
         let body = compose(&state);
         assert_eq!(body["inputs"].as_array().map(Vec::len), Some(2));
-        assert_eq!(body["inputs"][0]["id"], json!("s:bus:0"));
+        assert_eq!(body["inputs"][0]["id"], json!("s:bus/0"));
         assert_eq!(body["inputs"][0]["source"], json!("bus:0"));
-        assert_eq!(body["inputs"][1]["id"], json!("s:bus:1"));
+        assert_eq!(body["inputs"][1]["id"], json!("s:bus/1"));
         assert_eq!(body["inputs"][1]["source"], json!("bus:1"));
         assert_eq!(body["reasons"]["inputs"], json!(CONTENT_DERIVED_REASON));
         // 空 cells 仍然是静音；GET 绝不写 model.json。
@@ -1847,7 +1847,7 @@ mod tests {
         // P0 的那个 422 仍然如实发生（没有内容声道就没有合法 in_channel）：不靠编造绕过。
         let rejected = put_routing_sync(
             &state,
-            json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": 0.0 }] }),
+            json!({ "cells": [{ "in_channel": "s:bus/0", "out_channel": "motu:0", "gain_db": 0.0 }] }),
         )
         .expect_err("with no runtime there is no content channel");
         assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -1873,12 +1873,12 @@ mod tests {
         let (_dir, state) = state_with_shape("put-filter-none", 2, 2);
         let without = put_routing_sync(
             &state,
-            json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true }] }),
+            json!({ "cells": [{ "in_channel": "s:bus/0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true }] }),
         )
         .expect("a cell without a filter field");
         let with_null = put_routing_sync(
             &state,
-            json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true, "filter": null }] }),
+            json!({ "cells": [{ "in_channel": "s:bus/0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true, "filter": null }] }),
         )
         .expect("a cell with filter:null");
         // 回执与 GET 都是同一种形状：filter:null，且两种写法落出的 cells 完全一样。
@@ -1917,7 +1917,7 @@ mod tests {
         });
         let body = put_routing_sync(
             &state,
-            json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": -6.0, "filter": filter }] }),
+            json!({ "cells": [{ "in_channel": "s:bus/0", "out_channel": "motu:0", "gain_db": -6.0, "filter": filter }] }),
         )
         .expect("a filtered cell");
         assert_eq!(body["changed"], json!(1));
@@ -1938,7 +1938,7 @@ mod tests {
         });
         let body = put_routing_sync(
             &state,
-            json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": -6.0, "filter": retuned }] }),
+            json!({ "cells": [{ "in_channel": "s:bus/0", "out_channel": "motu:0", "gain_db": -6.0, "filter": retuned }] }),
         )
         .expect("retuning the filter");
         assert_eq!(body["changed"], json!(1));
@@ -1953,7 +1953,7 @@ mod tests {
         });
         let body = put_routing_sync(
             &state,
-            json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": -6.0, "filter": fir }] }),
+            json!({ "cells": [{ "in_channel": "s:bus/0", "out_channel": "motu:0", "gain_db": -6.0, "filter": fir }] }),
         )
         .expect("an FIR filter");
         assert_eq!(body["cells"][0]["filter"], fir);
@@ -1963,7 +1963,7 @@ mod tests {
     #[test]
     fn put_rejects_invalid_cell_filters_with_400() {
         let (_dir, state) = state_with_shape("put-filter-invalid", 2, 2);
-        let base = |filter: Value| json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true, "filter": filter }] });
+        let base = |filter: Value| json!({ "cells": [{ "in_channel": "s:bus/0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true, "filter": filter }] });
         let cases: Vec<(&str, Value)> = vec![
             (
                 "hz at zero",
@@ -2050,7 +2050,7 @@ mod tests {
         let (_dir, state) = state_with_shape("put-filter-compile", 2, 2);
         put_routing_sync(
             &state,
-            json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": -6.0 }] }),
+            json!({ "cells": [{ "in_channel": "s:bus/0", "out_channel": "motu:0", "gain_db": -6.0 }] }),
         )
         .expect("baseline cell");
         let mut model = state.model().snapshot().model;
@@ -2067,7 +2067,7 @@ mod tests {
         assert!(
             error
                 .field()
-                .is_some_and(|field| field.starts_with("cells(s:bus:0 -> motu:0).filter")),
+                .is_some_and(|field| field.starts_with("cells(s:bus/0 -> motu:0).filter")),
             "the compile error must name the cell: field {:?}, message {:?}",
             error.field(),
             error.message()
@@ -2088,13 +2088,13 @@ mod tests {
         let body = compose(&state);
         let inputs = body["inputs"].as_array().expect("inputs");
         assert_eq!(inputs.len(), 2, "{body}");
-        assert_eq!(inputs[0]["id"], json!("s:bus:0"));
+        assert_eq!(inputs[0]["id"], json!("s:bus/0"));
         assert_eq!(inputs[0]["stream_key"], json!("bus"));
         assert_eq!(inputs[0]["channel_in_stream"], json!(0));
         assert_eq!(inputs[0]["slot"], json!(0));
         assert_eq!(inputs[0]["orphaned"], json!(false));
         assert_eq!(inputs[0]["label"], json!("input bus 0"));
-        assert_eq!(inputs[1]["id"], json!("s:bus:1"));
+        assert_eq!(inputs[1]["id"], json!("s:bus/1"));
         assert_eq!(inputs[1]["slot"], json!(1));
         // 槽位只是摆放：id 里出现的不是槽位号，也不是数组下标。
         assert!(!inputs[0]["id"]
@@ -2112,7 +2112,7 @@ mod tests {
         let mut model = Model::empty(2);
         model.content = vec![
             ContentChannel {
-                id: "s:bus:0".to_string(),
+                id: "s:bus/0".to_string(),
                 label: "input bus 0".to_string(),
                 stream_id: "bus".to_string(),
                 channel_in_stream: 0,
@@ -2120,7 +2120,7 @@ mod tests {
             },
             // 流 239.69.5.5:5004 已经从 AES67 配置里删掉：身份保留、槽位没有。
             ContentChannel {
-                id: "s:239.69.5.5:5004:3".to_string(),
+                id: "s:239.69.5.5:5004/3".to_string(),
                 label: "239.69.5.5:5004 ch3".to_string(),
                 stream_id: "gone-stream".to_string(),
                 channel_in_stream: 3,
@@ -2128,7 +2128,7 @@ mod tests {
             },
         ];
         model.cells = vec![Cell {
-            in_channel: "s:239.69.5.5:5004:3".to_string(),
+            in_channel: "s:239.69.5.5:5004/3".to_string(),
             out_channel: "motu:1".to_string(),
             gain_db: -6.0,
             connected: true,
@@ -2140,16 +2140,16 @@ mod tests {
         let body = compose(&state);
         let inputs = body["inputs"].as_array().expect("inputs");
         assert_eq!(inputs.len(), 2, "{body}");
-        assert_eq!(inputs[0]["id"], json!("s:bus:0"));
+        assert_eq!(inputs[0]["id"], json!("s:bus/0"));
         assert_eq!(inputs[0]["slot"], json!(0));
         assert_eq!(inputs[0]["orphaned"], json!(false));
-        assert_eq!(inputs[1]["id"], json!("s:239.69.5.5:5004:3"));
+        assert_eq!(inputs[1]["id"], json!("s:239.69.5.5:5004/3"));
         assert_eq!(inputs[1]["stream_key"], json!("239.69.5.5:5004"));
         assert_eq!(inputs[1]["channel_in_stream"], json!(3));
         assert_eq!(inputs[1]["slot"], Value::Null, "{body}");
         assert_eq!(inputs[1]["orphaned"], json!(true), "{body}");
         // 接线原样保留、没有改指。
-        assert_eq!(body["cells"][0]["in_channel"], json!("s:239.69.5.5:5004:3"));
+        assert_eq!(body["cells"][0]["in_channel"], json!("s:239.69.5.5:5004/3"));
         assert_eq!(body["cells"][0]["out_channel"], json!("motu:1"));
     }
 
@@ -2159,7 +2159,7 @@ mod tests {
         let (_dir, state) = state_with_down_runtime("inputs-slot-unknown");
         let mut model = Model::empty(2);
         model.content = vec![ContentChannel {
-            id: "s:bus:0".to_string(),
+            id: "s:bus/0".to_string(),
             label: "input bus 0".to_string(),
             stream_id: "bus".to_string(),
             channel_in_stream: 0,
@@ -2167,7 +2167,7 @@ mod tests {
         }];
         state.model().save(model).expect("save model");
         let body = compose(&state);
-        assert_eq!(body["inputs"][0]["id"], json!("s:bus:0"), "{body}");
+        assert_eq!(body["inputs"][0]["id"], json!("s:bus/0"), "{body}");
         assert_eq!(body["inputs"][0]["slot"], Value::Null);
         // 拿不到流表就不敢说“孤儿”：只如实报模型里的标记。
         assert_eq!(body["inputs"][0]["orphaned"], json!(false));
@@ -2227,10 +2227,10 @@ mod tests {
             "after =\n{}",
             serde_json::to_string_pretty(&stored).expect("json")
         );
-        assert_eq!(stored["content_channels"][0]["id"], json!("s:bus:0"));
-        assert_eq!(stored["content_channels"][1]["id"], json!("s:bus:1"));
+        assert_eq!(stored["content_channels"][0]["id"], json!("s:bus/0"));
+        assert_eq!(stored["content_channels"][1]["id"], json!("s:bus/1"));
         assert_eq!(stored["content_id_scheme"], json!("stable-v2"));
-        assert_eq!(stored["cells"][0]["in_channel"], json!("s:bus:1"));
+        assert_eq!(stored["cells"][0]["in_channel"], json!("s:bus/1"));
         assert_eq!(stored["version"], json!(5));
         // 幂等：stable-v2 直接跳过迁移，什么都不改（也绝不覆盖用户模型）。
         assert_eq!(

@@ -68,11 +68,11 @@ fn two_streams() -> Vec<StreamInfo> {
     ]
 }
 
-/// 稳定 id 是 `s:<group:port>:<流内通道>`：与槽位无关。
-const A0: &str = "s:239.69.67.1:5004:0";
-const A1: &str = "s:239.69.67.1:5004:1";
-const B0: &str = "s:239.69.0.1:5004:0";
-const B2: &str = "s:239.69.0.1:5004:2";
+/// 稳定 id 是 `s:<group:port>/<流内通道>`：与槽位无关。
+const A0: &str = "s:239.69.67.1:5004/0";
+const A1: &str = "s:239.69.67.1:5004/1";
+const B0: &str = "s:239.69.0.1:5004/0";
+const B2: &str = "s:239.69.0.1:5004/2";
 
 #[test]
 fn content_follows_the_current_aes67_configuration() {
@@ -86,13 +86,13 @@ fn content_follows_the_current_aes67_configuration() {
             A0,
             A1,
             B0,
-            "s:239.69.0.1:5004:1",
+            "s:239.69.0.1:5004/1",
             B2,
-            "s:239.69.0.1:5004:3",
-            "s:239.69.0.1:5004:4",
-            "s:239.69.0.1:5004:5",
-            "s:239.69.0.1:5004:6",
-            "s:239.69.0.1:5004:7",
+            "s:239.69.0.1:5004/3",
+            "s:239.69.0.1:5004/4",
+            "s:239.69.0.1:5004/5",
+            "s:239.69.0.1:5004/6",
+            "s:239.69.0.1:5004/7",
         ],
         "id 由 (流, 流内通道) 决定、按槽位升序摆放；槽位 2 的空洞不产生任何 id"
     );
@@ -164,7 +164,7 @@ fn content_from_streams_ids_do_not_depend_on_slots() {
     let content = content_from_streams(&two_streams(), 22);
     let ids: Vec<&str> = content.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(ids.first(), Some(&A0));
-    assert_eq!(ids.last(), Some(&"s:239.69.0.1:5004:7"));
+    assert_eq!(ids.last(), Some(&"s:239.69.0.1:5004/7"));
     assert!(
         !ids.iter().any(|id| id.starts_with("c")),
         "不能再出现槽位 id"
@@ -196,5 +196,113 @@ fn narrow_runtime_width_does_not_drop_stream_channels() {
     assert_eq!(
         wide, 11,
         "建 plan 时输入总线必须扩到 11 格（最大槽位 10 + 1）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ⑦ audio-profile 回读的输入槽位：同一套稳定解析（T318c）
+// ---------------------------------------------------------------------------
+
+/// `GET /api/audio-profile` 的 `inputs.sources[aes67].channels[].channel` 必须报**真实总线槽位**，
+/// 不是 content 列表位置：旧实现只解析 `c<槽位>`，稳定 id 下退化成位置序，
+/// 槽位有空洞时（2ch@0-1 + 8ch@3-10）每条声道的槽位都报偏。
+#[test]
+fn audio_profile_readback_reports_the_real_bus_slots_for_stable_ids() {
+    let streams = two_streams();
+    let input_channels = khaen_daemon::model::input_width_for_streams(&streams, 2);
+    assert_eq!(
+        input_channels, 11,
+        "8ch 流的 map 用到槽位 10 -> 总线要 11 格"
+    );
+    let content = content_from_streams(&streams, input_channels);
+    let model: Model = serde_json::from_value(json!({
+        "schema": "khaen-model/v1",
+        "version": 1,
+        "dac_channels": 2,
+        "content_id_scheme": "stable-v2",
+        "content_channels": serde_json::to_value(&content).expect("content channels"),
+        "channels": [],
+        "cells": [],
+        "fingerprint": {
+            "streams": serde_json::to_value(&streams).expect("fingerprint streams"),
+            "input_channels": input_channels,
+            "block_frames": 128,
+            "sample_rate": 48_000,
+            "digest": "",
+        },
+    }))
+    .expect("model with a recorded stream table");
+
+    let profile =
+        khaen_daemon::audio_profile::model::AudioProfile::from_model_with_reasons(&model).0;
+    assert_eq!(profile.input_channels, 11, "输入宽度取模型指纹");
+    let aes67 = profile
+        .sources
+        .iter()
+        .find(|source| source.kind == khaen_daemon::audio_profile::model::SourceKind::Aes67)
+        .expect("aes67 source");
+    let slots: Vec<u16> = aes67
+        .channels
+        .iter()
+        .map(|channel| channel.channel)
+        .collect();
+    assert_eq!(
+        slots,
+        vec![0, 1, 3, 4, 5, 6, 7, 8, 9, 10],
+        "槽位来自稳定 id + 模型流表（0,1,3..10），不是 content 列表位置序 0..9"
+    );
+    assert_eq!(aes67.channels.len(), 10, "10 条内容声道一条不少");
+    assert!(
+        profile.sources.iter().any(|source| !matches!(
+            source.kind,
+            khaen_daemon::audio_profile::model::SourceKind::Aes67
+        )),
+        "声卡输入那条仍然在（保持默认）"
+    );
+}
+
+/// 稳定 id 但流表里没有它（孤儿）：槽位**未知**，不许拿列表位置冒充。
+#[test]
+fn audio_profile_readback_does_not_guess_slots_for_orphaned_stable_ids() {
+    let streams = two_streams();
+    let content = content_from_streams(&streams, 11);
+    // 指纹里只留第一路流：8ch 那条派生出来的 8 条声道都成了孤儿（槽位未知）。
+    let only_first = vec![streams[0].clone()];
+    let model: Model = serde_json::from_value(json!({
+        "schema": "khaen-model/v1",
+        "version": 1,
+        "dac_channels": 2,
+        "content_id_scheme": "stable-v2",
+        "content_channels": serde_json::to_value(&content).expect("content channels"),
+        "channels": [],
+        "cells": [],
+        "fingerprint": {
+            "streams": serde_json::to_value(&only_first).expect("fingerprint streams"),
+            "input_channels": 11,
+            "block_frames": 128,
+            "sample_rate": 48_000,
+            "digest": "",
+        },
+    }))
+    .expect("model with only the first stream");
+
+    let (profile, reasons) =
+        khaen_daemon::audio_profile::model::AudioProfile::from_model_with_reasons(&model);
+    let aes67 = profile
+        .sources
+        .iter()
+        .find(|source| source.kind == khaen_daemon::audio_profile::model::SourceKind::Aes67)
+        .expect("aes67 source");
+    let slots: Vec<u16> = aes67
+        .channels
+        .iter()
+        .map(|channel| channel.channel)
+        .collect();
+    assert_eq!(slots, vec![0, 1], "只报真实存在的两条（A 的 2ch）");
+    assert!(
+        reasons
+            .keys()
+            .any(|key| key.starts_with("profile.inputs.sources[aes67].channels[")),
+        "解析不出槽位的孤儿必须留原因: {reasons:?}"
     );
 }

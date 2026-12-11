@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 
 use crate::model::ContentChannel as ModelContentChannel;
 use crate::model::Model as ChannelModel;
+use crate::model::{content_slots, legacy_content_slot, parse_content_id, StreamInfo};
 
 /// profile schema（GET 顶层 schema 与 profile.schema 同源）。
 pub const SCHEMA: &str = "khaen-audio-profile/v1";
@@ -449,14 +450,56 @@ impl AudioProfile {
 // 回读：已生效状态 = 通道模型（T314）
 // ---------------------------------------------------------------------------
 
-/// 内容声道在输入总线上的槽位：id 是 c 前缀 + 槽位号（ChannelModel::normalize 写入的规范形态），
-/// 解析不出来时按它在 content 列表里的位置（写入前的模型）。
-fn content_slot(position: usize, content: &ModelContentChannel) -> u16 {
-    content
-        .id
-        .strip_prefix('c')
-        .and_then(|slot| slot.parse::<u16>().ok())
-        .unwrap_or_else(|| u16::try_from(position).unwrap_or(u16::MAX))
+/// 模型指纹里记录的流表（[`content_slots`] 需要的运行期流表形状）。
+///
+/// 模型是**已生效状态**的唯一真相：指纹里没有流表就返回空表，槽位只按旧 id / 列表位置
+/// 解析 —— 绝不从别的运行时来源现编一份流表。
+fn fingerprint_streams(model: &ChannelModel) -> Vec<StreamInfo> {
+    let Some(fingerprint) = model.fingerprint.as_ref() else {
+        return Vec::new();
+    };
+    fingerprint
+        .streams
+        .iter()
+        .map(|stream| StreamInfo {
+            id: stream.id.clone(),
+            group: stream.group.clone(),
+            port: stream.port,
+            payload_type: stream.payload_type,
+            channels: stream.channels,
+            map: stream.map.clone(),
+        })
+        .collect()
+}
+
+/// 内容声道在输入总线上的槽位（`None` = 解析不出来，**不拿列表位置冒充**）。
+///
+/// # 为什么不能只看 `c<槽位>` 前缀（T318c）
+///
+/// T318b 起 id 是**稳定身份** `s:<stream_key>/<ch>`，槽位由当前流表的 `map` 决定、
+/// **与 content 列表位置无关**。旧实现只解析 `c<N>`，稳定 id 下退化成「content 列表位置」，
+/// 槽位有空洞时（2ch@0-1 + 8ch@3-10）每个槽位都报偏（位置序 0..9 冒充了 0,1,3..10）。
+///
+/// 解析顺序：
+/// 1. **稳定 id**：按模型指纹里记录的流表算槽位（[`content_slots`]，与编译/路由矩阵同一规则）；
+/// 2. **旧 id** `c<槽位>`：老 daemon 写进 model 的规范形态，N 就是槽位本身；
+/// 3. 两者都不是（写回前的临时模型、外来 id）：才退回 content 列表位置（T314 行为）；
+/// 4. 稳定形态但流表里解析不出来（流已删/通道已砍 = 孤儿）：槽位**未知**，给 `None`。
+fn content_slot(
+    position: usize,
+    content: &ModelContentChannel,
+    stable_slots: &BTreeMap<String, u16>,
+) -> Option<u16> {
+    if let Some(slot) = stable_slots.get(&content.id) {
+        return Some(*slot);
+    }
+    if let Some(slot) = legacy_content_slot(&content.id) {
+        return Some(slot);
+    }
+    if parse_content_id(&content.id).is_some() {
+        return None;
+    }
+    u16::try_from(position).ok()
 }
 
 impl AudioProfile {
@@ -574,10 +617,22 @@ impl AudioProfile {
                 device_channels
             }
         };
+        // 稳定 id -> 槽位：用模型自己记录的流表（指纹）；宽度不在这里过滤，逐条给出越界原因。
+        let streams = fingerprint_streams(model);
+        let stable_slots = content_slots(&model.content, &streams, u16::MAX);
         let mut aes67_channels: Vec<InputChannel> = Vec::new();
         let mut seen_slots: BTreeSet<u16> = BTreeSet::new();
         for (position, content) in model.content.iter().enumerate() {
-            let slot = content_slot(position, content);
+            let Some(slot) = content_slot(position, content, &stable_slots) else {
+                reasons.insert(
+                    format!("profile.inputs.sources[aes67].channels[{}]", content.id),
+                    format!(
+                        "the channel model lists content channel {:?} but its stream/channel is not in the model's recorded stream table (orphan); its bus slot is unknown, so the readback does not report it instead of guessing a position that may already belong to another signal",
+                        content.id
+                    ),
+                );
+                continue;
+            };
             if slot >= input_channels {
                 reasons.insert(
                     format!("profile.inputs.sources[aes67].channels[{slot}]"),

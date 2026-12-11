@@ -6,7 +6,7 @@
 //! content 段只有 (src, dst, 线性增益)。因此“低切 80 Hz / LR4”这类**设计参数**只能由
 //! daemon 自己保存（API-SPEC §3.14）。本模块持有：
 //!
-//! - 内容声道（content channels，id = s:<stream_key>:<ch>）：来自当前 AES67 流表的流内通道；
+//! - 内容声道（content channels，id = s:<stream_key>/<ch>）：来自当前 AES67 流表的流内通道；
 //! - 输出通道（output channels，id = motu:0..）：每 DAC 一条，含热参数与结构参数；
 //! - 路由格子（cells）：内容声道 -> 输出通道的显式增益表，**没有隐式推导**；
 //! - 低音分配关系与按角色的分频设计；
@@ -97,7 +97,8 @@ pub const IDEMPOTENCY_TTL_SECS: u64 = 24 * 60 * 60;
 ///
 /// 槽位会随前面流的通道数变化而整体平移，所以这种 id 不能作为接线身份。
 pub const CONTENT_ID_SCHEME_LEGACY: &str = "slot-v1";
-/// 内容声道 id 的稳定编码方案：s:<stream_key>:<channel_in_stream>（T318b 起）。
+/// 内容声道 id 的稳定编码方案：s:<stream_key>/<channel_in_stream>（T318b 起；T318c 把分隔符
+/// 从 `:` 收口成 `/`，方案名不变 —— 两者都是稳定身份，没有已发布的旧数据要迁移）。
 pub const CONTENT_ID_SCHEME_STABLE: &str = "stable-v2";
 
 /// 参数来源（契约 §2 的 Source）。
@@ -479,7 +480,7 @@ impl Channel {
 /// 信号上**（界面看着正常、声音接错），这是本模块最贵的一类 bug（T318b）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContentChannel {
-    /// 稳定 id：s:<stream_key>:<channel_in_stream>（例 s:239.69.69.1:5004:2）。
+    /// 稳定 id：s:<stream_key>/<channel_in_stream>（例 s:239.69.69.1:5004/2）。
     ///
     /// - stream_key 是流的稳定标识（group:port；运行期合成输入总线的 id 是 bus），
     ///   **既不用数组下标、也不用槽位**（两者都会随配置漂移）；
@@ -838,7 +839,7 @@ impl Model {
                 1
             };
         }
-        // 内容声道 id 是**稳定身份**（s:<stream_key>:<ch>）：不按位置、不按槽位重排。
+        // 内容声道 id 是**稳定身份**（s:<stream_key>/<ch>）：不按位置、不按槽位重排。
         // 迁移需要当前流表，normalize 不猜：这里只把已经是稳定形态的 id 规范化，旧 id（c<N>）
         // 原样留给 ensure_structure / merge_content_from_runtime 用流表迁移。
         let mut legacy_live = false;
@@ -859,6 +860,15 @@ impl Model {
             }
             if content.label.is_empty() {
                 content.label = format!("{}/{}", content.stream_id, content.channel_in_stream);
+            }
+        }
+        // 格子指向的同样是内容声道 id：id 被规范化（旧冒号形态 -> 斜杠）时格子必须跟着改，
+        // 否则下面「去掉指向不存在内容声道的格子」会把用户的接线当成垃圾丢掉。
+        for cell in &mut self.cells {
+            let canonical =
+                parse_content_id(&cell.in_channel).map(|(key, channel)| content_id(key, channel));
+            if let Some(canonical) = canonical {
+                cell.in_channel = canonical;
             }
         }
         // 方案字段必须如实描述**文件里真正写着的 id**：只要还有“没迁移过的”旧 id 就记回
@@ -1988,17 +1998,36 @@ pub fn stream_key(stream: &StreamInfo) -> String {
     format!("{}:{}", stream.group, stream.port)
 }
 
-/// 内容声道的稳定 id：`s:<stream_key>:<channel_in_stream>`（例 `s:239.69.69.1:5004:2`）。
+/// 内容声道的稳定 id：`s:<stream_key>/<channel_in_stream>`（例 `s:239.69.69.1:5004/2`）。
+///
+/// 分隔符是 `/`：`stream_key` 自身含 `:`（`group:port`），用 `:` 分隔时**无法从右侧确定
+/// 哪一段是端口**（`s:239.69.69.1:5004:2` 的切法只能靠约定，不靠语法）；`/` 从右侧切一次
+/// 即可，没有歧义（T318c 裁决：统一成斜杠形式）。
 pub fn content_id(stream_key: &str, channel_in_stream: u16) -> String {
-    format!("s:{stream_key}:{channel_in_stream}")
+    format!("s:{stream_key}/{channel_in_stream}")
 }
 
-/// 解析稳定 id（`s:<stream_key>:<channel>`）。
+/// 解析稳定 id（规范形式 `s:<stream_key>/<channel>`）。
 ///
-/// `stream_key` 自身含 `:`（`group:port`），所以按**最后一个** `:` 切；不是这个形态
-/// （旧 id `c0`、空串、通道号不是数字）返回 None —— 不猜。
+/// 顺序固定：**先按 `/` 切**（规范形式优先）；切不出来再退回 0.2.3 之前的旧形式
+/// `s:<stream_key>:<channel>`（按**最后一个** `:` 切）—— 旧形式只为兼容保留，绝不反向优先。
+///
+/// # 为什么容错，而不是直接拒绝冒号
+///
+/// 0.2.4 尚未发布，设备上不存在冒号形态的已部署 model，所以**不写迁移**；但真的**读到**旧形态时
+/// 按旧规则解析一次、交给 [`Model::normalize`] 规范成 `/` 就够了：拒绝会让用户的接线变成孤儿。
+/// 解析不了（旧 id `c0`、空串、通道号不是数字）返回 None —— 不猜，调用方保留原 id 并标孤儿，
+/// **不 panic**。
 pub fn parse_content_id(id: &str) -> Option<(&str, u16)> {
     let rest = id.strip_prefix("s:")?;
+    if let Some((key, channel)) = rest.rsplit_once('/') {
+        if !key.is_empty() {
+            if let Ok(channel) = channel.parse::<u16>() {
+                return Some((key, channel));
+            }
+        }
+    }
+    // 旧形式（`:` 分隔）：仅为兼容保留，规范形式始终优先。
     let (key, channel) = rest.rsplit_once(':')?;
     if key.is_empty() {
         return None;
@@ -2071,7 +2100,7 @@ fn resolve_content_source(
     Some((stream_key(stream), stream.id.clone(), channel_in_stream))
 }
 
-/// 按流表把内容声道展开成 `s:<stream_key>:<ch>`（只取落在输入总线宽度内的槽位）。
+/// 按流表把内容声道展开成 `s:<stream_key>/<ch>`（只取落在输入总线宽度内的槽位）。
 ///
 /// **id 只由 (流, 流内通道) 决定，与槽位无关**：槽位是运行期摆放（`map`），会随前面流的通道数
 /// 变化整体平移；用它派生 id 会让后面流的接线静默落到别的信号上（界面正常、声音接错）。
@@ -2241,7 +2270,7 @@ pub struct ContentMigration {
 /// - `content_id_scheme` 已是 [`CONTENT_ID_SCHEME_STABLE`] -> 什么都不做（`skipped`）；
 /// - 否则每条内容声道先按**它自己记录的 (stream_id, channel_in_stream)** 解析身份：这对字段
 ///   就是旧模型对“这条声道属于哪个流的第几路”的记录，比槽位号更接近用户的本意（槽位只是
-///   当时的摆放）。流还在、通道还在 -> 改写成 `s:<stream_key>:<ch>`；
+///   当时的摆放）。流还在、通道还在 -> 改写成 `s:<stream_key>/<ch>`；
 /// - 记录的流/通道已不在当前流表里 -> 退回**当前流表的槽位映射**，把 `c<N>` 的 N 解析成
 ///   (stream, channel)（老 daemon 的槽位语义）；
 /// - 两者都解析不到（槽位已空）-> **保留原 id 并标孤儿**，绝不改指到别的通道；

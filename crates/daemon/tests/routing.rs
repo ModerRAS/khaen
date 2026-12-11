@@ -219,9 +219,9 @@ async fn fresh_state_dir_can_route_a_runtime_content_channel() {
     assert_eq!(response.status, 200, "{}", response.body_text());
     let body = response.json();
     assert_eq!(body["inputs"].as_array().map(Vec::len), Some(2), "{body}");
-    assert_eq!(body["inputs"][0]["id"], json!("s:bus:0"));
+    assert_eq!(body["inputs"][0]["id"], json!("s:bus/0"));
     assert_eq!(body["inputs"][0]["source"], json!("bus:0"));
-    assert_eq!(body["inputs"][1]["id"], json!("s:bus:1"));
+    assert_eq!(body["inputs"][1]["id"], json!("s:bus/1"));
     assert!(
         body["reasons"]["inputs"]
             .as_str()
@@ -244,14 +244,14 @@ async fn fresh_state_dir_can_route_a_runtime_content_channel() {
         &server,
         "PUT",
         "/api/routing",
-        &json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true }] })
+        &json!({ "cells": [{ "in_channel": "s:bus/0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true }] })
             .to_string(),
     )
     .await;
     assert_eq!(response.status, 200, "{}", response.body_text());
     let body = response.json();
     assert_eq!(body["cells"].as_array().map(Vec::len), Some(1), "{body}");
-    assert_eq!(body["cells"][0]["in_channel"], json!("s:bus:0"));
+    assert_eq!(body["cells"][0]["in_channel"], json!("s:bus/0"));
     assert_eq!(body["cells"][0]["out_channel"], json!("motu:0"));
     assert_eq!(body["config_version"], json!(1));
 
@@ -264,9 +264,9 @@ async fn fresh_state_dir_can_route_a_runtime_content_channel() {
         .iter()
         .map(|content| content["id"].clone())
         .collect();
-    assert_eq!(ids, vec![json!("s:bus:0"), json!("s:bus:1")]);
+    assert_eq!(ids, vec![json!("s:bus/0"), json!("s:bus/1")]);
     assert_eq!(stored["cells"].as_array().map(Vec::len), Some(1));
-    assert_eq!(stored["cells"][0]["in_channel"], json!("s:bus:0"));
+    assert_eq!(stored["cells"][0]["in_channel"], json!("s:bus/0"));
 }
 // ---------------------------------------------------------------------------
 // ⑥ 交点滤波（T308）：PUT 原样落盘、GET 原样回显；非法值 400（真实 HTTP）
@@ -294,7 +294,7 @@ async fn cell_filter_round_trips_through_the_routing_api_and_rejects_invalid_val
         "/api/routing",
         &json!({
             "cells": [{
-                "in_channel": "s:bus:0",
+                "in_channel": "s:bus/0",
                 "out_channel": "motu:0",
                 "gain_db": -6.0,
                 "connected": true,
@@ -321,7 +321,7 @@ async fn cell_filter_round_trips_through_the_routing_api_and_rejects_invalid_val
         "/api/routing",
         &json!({
             "cells": [{
-                "in_channel": "s:bus:0",
+                "in_channel": "s:bus/0",
                 "out_channel": "motu:0",
                 "gain_db": -6.0,
                 "connected": true,
@@ -345,7 +345,7 @@ async fn cell_filter_round_trips_through_the_routing_api_and_rejects_invalid_val
             "/api/routing",
             &json!({
                 "cells": [{
-                    "in_channel": "s:bus:0",
+                    "in_channel": "s:bus/0",
                     "out_channel": "motu:0",
                     "gain_db": -6.0,
                     "filter": bad
@@ -364,4 +364,45 @@ async fn cell_filter_round_trips_through_the_routing_api_and_rejects_invalid_val
             "{error}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// ⑦ 非法 in_channel 的错误文案锁定稳定 id 的**斜杠**形态（T318c）
+// ---------------------------------------------------------------------------
+
+/// 0.2.4 之前 daemon 曾把稳定 id 写成 `s:<stream_key>:<ch>`（冒号）；统一成斜杠后，
+/// 用户可见的错误文案必须教用户用斜杠形态，否则刚收口的格式又会被文案传播回去。
+#[tokio::test(flavor = "current_thread")]
+async fn invalid_in_channel_error_names_the_slash_id_shape() {
+    let fake = FakeTransport::with_rt_status_and_channels(
+        rt_status("graph-id-shape"),
+        channels_status(2, 2),
+    );
+    let link = support::injected_link(Arc::clone(&fake));
+    let server = support::spawn_with_link(link, None).await;
+
+    // 缺 in_channel -> 422 invalid_range：message 必须给出 `s:<stream_key>/<ch>` 与斜杠示例。
+    let response = support::request_json(
+        &server,
+        "PUT",
+        "/api/routing",
+        &json!({ "cells": [{ "out_channel": "motu:0", "gain_db": 0.0 }] }).to_string(),
+    )
+    .await;
+    assert_eq!(response.status, 422, "{}", response.body_text());
+    let error = response.json();
+    assert_eq!(error["error"]["code"], "invalid_range", "{error}");
+    let message = error["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("s:<stream_key>/<ch>"),
+        "错误文案必须给出斜杠形态的 id 形状: {error}"
+    );
+    assert!(
+        message.contains("s:239.69.69.1:5004/2"),
+        "示例也必须用斜杠形态（冒号只属于 group:port 内部）: {error}"
+    );
+    assert!(
+        !message.contains("s:<stream_key>:<ch>"),
+        "不能再教用户用冒号分隔: {error}"
+    );
 }

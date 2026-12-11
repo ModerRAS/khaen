@@ -27,6 +27,7 @@ import {
   orphanConnectedCells,
   orphanInputRows,
   parseRouting,
+  parseStableInputId,
   slotOf
 } from '../src/api/routingMatrix.ts'
 import zhAes67 from '../src/i18n/messages/aes67.zh-CN.ts'
@@ -302,4 +303,46 @@ test('默认部署也能落盘：仅保存按钮不受 apply.allowed 限制，�
   }
   assert.ok(zh.get('aes67Page.savedNotApplied')?.includes('尚未应用'))
   assert.ok(en.get('aes67Page.savedNotApplied')?.toLowerCase().includes('not applied'))
+})
+
+/* ------------ 7) 稳定 id 分隔符：斜杠是规范形式，冒号（0.2.3 之前）仅兼容 ------------ */
+
+test('稳定 id 只认斜杠为规范形式；冒号是 0.2.3 之前的旧形式，仅为兼容解析', () => {
+  // 规范形式 `s:<stream_key>/<ch>`：stream_key 自身含冒号也切得开（从右侧切一次）。
+  assert.deepEqual(parseStableInputId('s:' + STREAM_A + '/2'), { streamKey: STREAM_A, channel: 2 })
+  assert.deepEqual(parseStableInputId('s:bus/0'), { streamKey: 'bus', channel: 0 })
+  // 旧形式（0.2.3 之前的冒号分隔）仅为兼容保留：不能把旧 daemon 的接线当成孤儿。
+  assert.deepEqual(parseStableInputId('s:' + STREAM_A + ':2'), { streamKey: STREAM_A, channel: 2 })
+  assert.deepEqual(parseStableInputId('s:bus:0'), { streamKey: 'bus', channel: 0 })
+  // 不是稳定 id / 通道号解析不出来：不猜（调用方退回旧字段）。
+  assert.equal(parseStableInputId('c0'), null)
+  assert.equal(parseStableInputId('bus:0'), null)
+  assert.equal(parseStableInputId('s:'), null)
+  assert.deepEqual(parseStableInputId('s:bus'), { streamKey: 'bus', channel: null })
+  assert.deepEqual(parseStableInputId('s:bus/x'), { streamKey: 'bus', channel: null })
+  assert.deepEqual(parseStableInputId('s:bus:x'), { streamKey: 'bus:x', channel: null })
+})
+
+test('旧 daemon 回显冒号形态时流键/通道号仍可派生（格式退化不失明）', () => {
+  const legacy0 = 's:' + STREAM_A + ':0'
+  const legacy1 = 's:' + STREAM_A + ':1'
+  const matrix = parseRouting({
+    version: 2,
+    inputs: [
+      { id: legacy0, source: STREAM_A + ':0', label: 'A0', stream_key: null, channel_in_stream: null, slot: 0 },
+      { id: legacy1, source: STREAM_A + ':1', label: 'A1', stream_key: null, channel_in_stream: null, slot: 1 }
+    ],
+    outputs: ['motu:0', 'motu:1'],
+    cells: [
+      { in_channel: legacy0, out_channel: 'motu:0', gain_db: 0, connected: true },
+      { in_channel: 's:' + STREAM_A + ':9', out_channel: 'motu:1', gain_db: -3, connected: true }
+    ]
+  })
+  assert.equal(inputStreamKey(matrix.inputs[0]), STREAM_A)
+  assert.equal(inputChannelIndex(matrix.inputs[0]), 0)
+  assert.equal(inputChannelIndex(matrix.inputs[1]), 1)
+  assert.equal(orphanCells(matrix).length, 1, '只有不在 inputs[] 里的那条是孤儿')
+  const rows = orphanInputRows(matrix)
+  assert.equal(rows[0].streamKey, STREAM_A, '孤儿行也按同一规则派生流键')
+  assert.equal(rows[0].channel, 9, '孤儿行也按同一规则派生通道号')
 })

@@ -2,7 +2,8 @@
 //!
 //! 为什么（现场）：用户把前面那条流从 2ch 改成 8ch，后面流的输入总线槽位整体平移。
 //! id 曾经是槽位派生（`c<槽位>`），于是矩阵里后面那几行的接线**静默接到别的信号上**：
-//! 界面看着一切正常，声音接错。id 必须跟着流走（`s:<stream_key>:<ch>`），槽位只负责摆放。
+//! 界面看着一切正常，声音接错。id 必须跟着流走（`s:<stream_key>/<ch>`，T318c 起用斜杠分隔），
+//! 槽位只负责摆放。
 //!
 //! 本文件覆盖：
 //! 1. 流 A 2ch → 8ch：流 B 的 cell 仍指向 B 的同一通道，只有 slot 变；
@@ -102,9 +103,9 @@ fn widening_the_first_stream_keeps_the_second_streams_cells_on_the_same_channel(
     let (streams, before_runtime) = a2_b8();
     let mut model = Model::empty(22);
     merge_content_from_runtime(&mut model, &before_runtime);
-    // B 的第 0 路：身份 s:<B 的 group:port>:0，当前摆在槽位 2。
+    // B 的第 0 路：身份 s:<B 的 group:port>/0，当前摆在槽位 2。
     let b0 = content_id(&b_key(&streams), 0);
-    assert_eq!(b0, "s:239.69.0.1:5004:0");
+    assert_eq!(b0, "s:239.69.0.1:5004/0");
     let before = content_slots(&model.content, &streams, 22);
     assert_eq!(before.get(&b0), Some(&2));
     // 用户在 B ch0 -> motu:3 上接了一条线。
@@ -272,7 +273,7 @@ fn legacy_slot_ids_migrate_once_and_stay_semantically_equivalent() {
     assert_eq!(model.content_id_scheme, CONTENT_ID_SCHEME_STABLE);
     // c5 的语义（B 第 3 路）保住了：cell 跟着内容声道一起改写，不会指到 A 的第 5 路。
     let b3 = content_id(&b_key(&widened), 3);
-    assert_eq!(b3, "s:239.69.0.1:5004:3");
+    assert_eq!(b3, "s:239.69.0.1:5004/3");
     assert_eq!(model.cells[0].in_channel, b3);
     let a5 = content_id(&a_key(&widened), 5);
     assert_ne!(model.cells[0].in_channel, a5, "绝不能串到 A 的第 5 路");
@@ -392,6 +393,10 @@ fn garbage_ids_and_broken_files_never_panic() {
         "s:x",
         "s:x:y",
         "s:x:999999",
+        "s:/0",
+        "s:x/",
+        "s:x/y",
+        "s:x:5004/y",
         "custom",
     ];
     let content: Vec<Value> = weird
@@ -434,20 +439,74 @@ fn garbage_ids_and_broken_files_never_panic() {
 
 #[test]
 fn id_parsing_is_strict_and_never_guesses() {
+    // 规范形式：`s:<stream_key>/<ch>`（斜杠）。stream_key 自己含冒号也切得开。
+    assert_eq!(
+        parse_content_id("s:239.69.69.1:5004/2"),
+        Some(("239.69.69.1:5004", 2))
+    );
+    assert_eq!(parse_content_id("s:bus/0"), Some(("bus", 0)));
+    // 从右侧切一次：斜杠左边的斜杠属于 stream_key，不会被切成两半。
+    assert_eq!(parse_content_id("s:bus/0/1"), Some(("bus/0", 1)));
+    // 旧形式（0.2.3 之前的冒号分隔）**仅为兼容**保留：能解析，但规范形式优先。
     assert_eq!(
         parse_content_id("s:239.69.69.1:5004:2"),
         Some(("239.69.69.1:5004", 2))
     );
     assert_eq!(parse_content_id("s:bus:0"), Some(("bus", 0)));
+    // 解析不了的一律 None（不猜、不 panic）。
     assert_eq!(parse_content_id("c0"), None);
     assert_eq!(parse_content_id("s:"), None);
     assert_eq!(parse_content_id("s:x"), None);
     assert_eq!(parse_content_id("s:x:y"), None);
     assert_eq!(parse_content_id("s:x:999999"), None);
+    assert_eq!(parse_content_id("s:/0"), None);
+    assert_eq!(parse_content_id("s:x/"), None);
+    assert_eq!(parse_content_id("s:x/y"), None);
+    assert_eq!(parse_content_id("s:x:5004/y"), None);
     assert_eq!(legacy_content_slot("c0"), Some(0));
     assert_eq!(legacy_content_slot("c07"), Some(7));
     assert_eq!(legacy_content_slot("c"), None);
     assert_eq!(legacy_content_slot("c-1"), None);
     assert_eq!(legacy_content_slot("custom"), None);
-    assert_eq!(content_id("239.69.69.1:5004", 2), "s:239.69.69.1:5004:2");
+    // 生成永远用斜杠：冒号只出现在 stream_key 内部（group:port）。
+    assert_eq!(content_id("239.69.69.1:5004", 2), "s:239.69.69.1:5004/2");
+    assert_eq!(content_id("bus", 0), "s:bus/0");
+}
+
+// ---------------------------------------------------------------------------
+// ⑥ 旧冒号形态（0.2.4 未发布、设备上没有这种 model；只为容错）
+// ---------------------------------------------------------------------------
+
+/// 0.2.4 尚未发布，所以**不写迁移**；但真的读到 `s:<key>:<ch>`（冒号）时：
+/// 1. 加载必须能解析 -> 不当成「解析不了」的孤儿，也不 panic；
+/// 2. 规范化（落盘前）把它改写成斜杠形态，并**把引用它的格子一起改**——
+///    否则 normalize 末尾「去掉指向不存在内容声道的格子」会把用户的接线当垃圾丢掉。
+#[test]
+fn a_legacy_colon_id_is_tolerated_then_normalized_to_the_slash_form() {
+    let (streams, runtime) = a2_b8();
+    let b3_colon = "s:239.69.0.1:5004:3";
+    let mut model = legacy_model(
+        json!([{ "id": b3_colon, "stream_id": "B", "channel_in_stream": 3 }]),
+        json!([{ "in_channel": b3_colon, "out_channel": "motu:3", "gain_db": 0.0 }]),
+    );
+    // 1) 加载（迁移）阶段：能解析 -> 不孤儿、不按槽位重解、不 panic。
+    let migration = migrate_content_ids(&mut model, &runtime);
+    assert_eq!(migration.renamed, 0, "冒号形态已经是稳定身份，不按槽位重解");
+    assert_eq!(migration.orphaned, 0, "能解析的 id 不能被标孤儿");
+    assert!(!model.content[0].orphaned);
+    assert_eq!(
+        model.content[0].id, b3_colon,
+        "没有已部署的冒号 model，所以迁移不主动改写它"
+    );
+    // 2) 规范化：内容声道 id 与引用它的格子一起变成斜杠形态。
+    model.normalize();
+    let b3 = content_id(&b_key(&streams), 3);
+    assert_eq!(b3, "s:239.69.0.1:5004/3");
+    assert_eq!(model.content[0].id, b3);
+    assert_eq!(model.cells.len(), 1, "接线不能因为 id 规范化被丢掉");
+    assert_eq!(model.cells[0].in_channel, b3);
+    // 3) 幂等：再规范化一次，模型一个字节都不变。
+    let once = serde_json::to_value(&model).expect("json");
+    model.normalize();
+    assert_eq!(serde_json::to_value(&model).expect("json"), once);
 }

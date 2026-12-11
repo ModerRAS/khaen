@@ -234,27 +234,47 @@ export async function fetchRouting(client: ApiClient): Promise<RoutingMatrix> {
 
 /* ------------------------------------------------- 稳定输入 id / 孤儿接线 */
 
-/** 稳定 id 的两种形态：`s:<stream_key>/<ch>`；channel 解析不出时为 null（不猜）。 */
+/** 稳定 id（`s:<stream_key>/<ch>`）：stream_key 与流内通道；channel 解析不出时为 null（不猜）。 */
 export interface StableInputId {
   streamKey: string
   channel: number | null
 }
 
+/** 按分隔符位置切一次：左边是 stream_key、右边是流内通道号（都不是整数就给 channel=null，不猜）。 */
+function splitStableInputId(rest: string, at: number): StableInputId {
+  const streamKey = rest.slice(0, at)
+  const channel = Number(rest.slice(at + 1))
+  if (!Number.isInteger(channel) || channel < 0) return { streamKey, channel: null }
+  return { streamKey, channel }
+}
+
 /**
- * 解析后端稳定 id `s:<stream_key>/<ch>`。
+ * 解析后端稳定 id。
  *
- * 非该形态（旧 daemon 的 `c0` / `bus:0`）返回 null——调用方退回旧字段，
- * 绝不按 `/` 切分猜流名。
+ * **斜杠是规范形式**：`s:<stream_key>/<ch>`（T318c 起 daemon 只产这种）。`stream_key` 自身含
+ * 冒号（`group:port`），所以只能用斜杠从**右侧**切一次——用冒号分隔时无法判断最后一段哪部分是
+ * 端口，切法是约定而不是语法。
+ *
+ * **冒号分隔的 `s:<stream_key>:<ch>` 是 0.2.3 之前的旧形式，仅为兼容保留**（0.2.4 尚未发布，
+ * 设备上不该再有这种 model；但真的读到旧 daemon 回显时不能把它当成孤儿）。顺序固定：先按 `/` 切，
+ * 切不出来才退回最后一个 `:`；两者都切不出通道号时给 `channel: null`。
+ *
+ * 非该形态（旧 daemon 的 `c0` / `bus:0`）返回 null——调用方退回旧字段，绝不再切分猜流名。
  */
 export function parseStableInputId(id: string): StableInputId | null {
   if (!id.startsWith('s:')) return null
   const rest = id.slice(2)
   if (rest.length === 0) return null
+  // 1) 规范形式：`/`（规范形式优先，流键里的冒号不参与切分）。
   const slash = rest.lastIndexOf('/')
-  if (slash <= 0) return { streamKey: rest, channel: null }
-  const channel = Number(rest.slice(slash + 1))
-  if (!Number.isInteger(channel) || channel < 0) return { streamKey: rest.slice(0, slash), channel: null }
-  return { streamKey: rest.slice(0, slash), channel }
+  if (slash > 0) return splitStableInputId(rest, slash)
+  // 2) 旧形式（0.2.3 之前）：最后一个 `:`；仅兼容，切不出通道号就退回「整段都是流键」。
+  const colon = rest.lastIndexOf(':')
+  if (colon > 0) {
+    const legacy = splitStableInputId(rest, colon)
+    if (legacy.channel !== null) return legacy
+  }
+  return { streamKey: rest, channel: null }
 }
 
 /** 行列 key：**只用稳定 id**。显式导出避免以后有人误用下标/槽位当 key。 */
