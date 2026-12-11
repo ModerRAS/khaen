@@ -1462,6 +1462,15 @@ mod app {
                         "late": stream.late,
                         "reanchors": stream.reanchors,
                         "future_reanchors": stream.future_reanchors,
+                        // T343：欠载不再偷媒体后的可观测口径。
+                        // - silence_inserted_frames：所有静音补位（含丢包等长补位）；
+                        // - hole_concealed_frames：其中「丢包空洞等长补位」的部分；
+                        // - hole_skipped_frames：预填期跨洞（正常应 ≈0）；
+                        // - media_credit_frames：输出时间轴 − 媒体时间轴 的净欠账（>0 欠媒体，<0 丢媒体）。
+                        "silence_inserted_frames": stream.silence_inserted_frames,
+                        "hole_concealed_frames": stream.hole_concealed_frames,
+                        "hole_skipped_frames": stream.hole_skipped_frames,
+                        "media_credit_frames": stream.media_credit_frames,
                         // T322：接收侧重排的可观测面（口径与发送端对齐）。
                         // - write_behind_accepted / reorder_absorbed_ms：实际吸收了多少（帧→ms）；
                         // - reorder_depth_max_pkts / _ms：观测到的最深重排（包数 + 媒体时间，跨 ptime 可比）；
