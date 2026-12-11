@@ -16,6 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 
+use crate::model::ContentChannel as ModelContentChannel;
+use crate::model::Model as ChannelModel;
+
 /// profile schema（GET 顶层 schema 与 profile.schema 同源）。
 pub const SCHEMA: &str = "khaen-audio-profile/v1";
 /// 默认/兼容设备通道数（MOTU UltraLite-mk5 的 22 路）。
@@ -439,6 +442,222 @@ impl AudioProfile {
             downmix: Downmix::default(),
             fanout: FanoutMode::Unity,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 回读：已生效状态 = 通道模型（T314）
+// ---------------------------------------------------------------------------
+
+/// 内容声道在输入总线上的槽位：id 是 c 前缀 + 槽位号（ChannelModel::normalize 写入的规范形态），
+/// 解析不出来时按它在 content 列表里的位置（写入前的模型）。
+fn content_slot(position: usize, content: &ModelContentChannel) -> u16 {
+    content
+        .id
+        .strip_prefix('c')
+        .and_then(|slot| slot.parse::<u16>().ok())
+        .unwrap_or_else(|| u16::try_from(position).unwrap_or(u16::MAX))
+}
+
+impl AudioProfile {
+    /// 从通道模型（model.json）派生回读 profile：模型的角色/启用状态就是**已生效状态**。
+    ///
+    /// # 为什么需要
+    ///
+    /// 没有已存 audio-profile.json 时，GET /api/audio-profile 曾经现造一份「首次运行默认 2.0」
+    /// （DAC0=L、DAC1=R，其余禁用）。但真实角色/启用状态由通道模型决定（PUT /api/channels
+    /// 把 channels[].role 写进 model.json）：写入成功、回读却报 2.0，WebUI「以回读为准」的
+    /// 比对必然失败，用户配置不出任何超过 2.0 的布局。
+    ///
+    /// # 映射（能对上的才写；对不上的保持默认并在 reasons 里给原因）
+    ///
+    /// - outputs[dac].role = channels[dac].role（19 个 canonical 角色之一；未知字符串不猜，
+    ///   报 None 并给原因）；enabled = 角色不是 None；
+    /// - outputs[dac].custom_label = channels[dac].name（去空白后为空 -> None）；
+    /// - outputs[dac].gain_db = channels[dac].hot.level_db（模型里真实的该路电平，不编）；
+    /// - device.channels = model.dac_channels（clamp 到 1..=22 并给原因）；
+    /// - inputs.channels = 模型指纹里的输入总线宽度（真实值）；没有就退回设备通道数并给原因；
+    /// - inputs.sources：AES67 一条 —— 通道数量与槽位来自模型的内容声道（真实存在的槽位），
+    ///   角色一律 None（模型不记录输入通道角色，不拿首次运行的 L/R 冒充）；声卡输入一条 ——
+    ///   模型对它没有任何记录，保持默认（禁用、未分配）。
+    ///
+    /// # 模型不记录的字段
+    ///
+    /// 输入通道角色、AES67 预设名、downmix、fanout、来源增益：一律保持文档默认值，并在
+    /// from_model_with_reasons 的第二项里写明「不是已生效值」，绝不用默认值冒充。
+    pub fn from_model(model: &ChannelModel) -> Self {
+        Self::from_model_with_reasons(model).0
+    }
+
+    /// 同 from_model，外加「模型记录不到、只能保持默认值」的字段清单（路径 -> 原因）。
+    ///
+    /// 调用方（GET /api/audio-profile）把它原样并进响应的 reasons，这样回读里每个非模型
+    /// 字段都有出处，不会被误读成已生效值。
+    pub fn from_model_with_reasons(model: &ChannelModel) -> (Self, BTreeMap<String, String>) {
+        let mut reasons: BTreeMap<String, String> = BTreeMap::new();
+        let device_channels = model.dac_channels.clamp(1, MAX_DEVICE_CHANNELS);
+        if device_channels != model.dac_channels {
+            reasons.insert(
+                "profile.device.channels".to_string(),
+                format!(
+                    "the channel model reports {} output channel(s), outside the profile range 1..={MAX_DEVICE_CHANNELS}; the readback covers the first {device_channels}",
+                    model.dac_channels
+                ),
+            );
+        }
+        let mut outputs: Vec<OutputRow> = Vec::with_capacity(usize::from(device_channels));
+        for dac in 0..device_channels {
+            let channel = model.channel_at(dac);
+            let mut custom_label: Option<String> = None;
+            let mut gain_db = 0.0_f32;
+            let role = match channel {
+                Some(channel) => {
+                    gain_db = channel.hot.level_db as f32;
+                    let name = channel.name.trim();
+                    if !name.is_empty() {
+                        custom_label = Some(name.to_string());
+                    }
+                    match channel.role.as_deref().map(str::trim) {
+                        Some(text) if !text.is_empty() => match SpeakerRole::parse(text) {
+                            Some(role) => role,
+                            None => {
+                                reasons.insert(
+                                    format!("profile.outputs[{dac}].role"),
+                                    format!(
+                                        "the channel model records role {text:?} for DAC {dac}, which is not one of the {} canonical audio-profile roles; the readback reports role None (disabled) instead of guessing a mapping",
+                                        SpeakerRole::ALL.len()
+                                    ),
+                                );
+                                SpeakerRole::None
+                            }
+                        },
+                        _ => SpeakerRole::None,
+                    }
+                }
+                None => {
+                    reasons.insert(
+                        format!("profile.outputs[{dac}]"),
+                        format!(
+                            "the channel model has no row for DAC {dac}; the readback reports it disabled with role None and 0 dB (not guessed)"
+                        ),
+                    );
+                    SpeakerRole::None
+                }
+            };
+            if role == SpeakerRole::Custom && custom_label.is_none() {
+                reasons.insert(
+                    format!("profile.outputs[{dac}].custom_label"),
+                    "the channel model records role Custom for this DAC but the channel has no name; custom_label stays null (not invented), so this row needs a label before it can be saved".to_string(),
+                );
+            }
+            outputs.push(OutputRow {
+                dac,
+                enabled: role != SpeakerRole::None,
+                role,
+                gain_db,
+                custom_label,
+            });
+        }
+        let input_channels = match model
+            .fingerprint
+            .as_ref()
+            .map(|fingerprint| fingerprint.input_channels)
+        {
+            Some(channels) if (1..=MAX_INPUT_CHANNEL).contains(&channels) => channels,
+            other => {
+                reasons.insert(
+                    "profile.inputs.channels".to_string(),
+                    format!(
+                        "the channel model does not record a usable input bus width (fingerprint.input_channels = {other:?}, expected 1..={MAX_INPUT_CHANNEL}); inputs.channels falls back to the device channel count {device_channels} (the first-run default rule) and is not applied state"
+                    ),
+                );
+                device_channels
+            }
+        };
+        let mut aes67_channels: Vec<InputChannel> = Vec::new();
+        let mut seen_slots: BTreeSet<u16> = BTreeSet::new();
+        for (position, content) in model.content.iter().enumerate() {
+            let slot = content_slot(position, content);
+            if slot >= input_channels {
+                reasons.insert(
+                    format!("profile.inputs.sources[aes67].channels[{slot}]"),
+                    format!(
+                        "the channel model lists content channel {:?} on bus slot {slot}, outside inputs.channels = {input_channels}; the readback does not widen the input container to fit it",
+                        content.id
+                    ),
+                );
+                continue;
+            }
+            if !seen_slots.insert(slot) {
+                reasons.insert(
+                    format!("profile.inputs.sources[aes67].channels[{slot}]"),
+                    format!(
+                        "the channel model lists more than one content channel on bus slot {slot}; the readback reports that slot once"
+                    ),
+                );
+                continue;
+            }
+            if content.orphaned {
+                reasons.insert(
+                    format!("profile.inputs.sources[aes67].channels[{slot}]"),
+                    "the channel model marks this content channel as orphaned (no AES67 stream slot feeds it any more, while routing cells still reference it); it is reported as an unassigned input channel".to_string(),
+                );
+            }
+            aes67_channels.push(InputChannel {
+                channel: slot,
+                role: SpeakerRole::None,
+            });
+        }
+        aes67_channels.sort_by_key(|channel| channel.channel);
+        if model.content.is_empty() {
+            reasons.insert(
+                "profile.inputs.sources[aes67]".to_string(),
+                "the channel model lists no content channels; the AES67 source is reported disabled with no channels instead of the first-run stereo L/R defaults".to_string(),
+            );
+        } else {
+            reasons.insert(
+                "profile.inputs.sources[aes67].channels[].role".to_string(),
+                "the channel model does not record per-input-channel roles (content channels only carry id/label/stream_id/channel_in_stream/orphaned), so every AES67 input channel is reported as None (unassigned) instead of the first-run stereo L/R labels".to_string(),
+            );
+            reasons.insert(
+                "profile.inputs.sources[aes67].preset".to_string(),
+                "the channel model does not record an AES67 layout preset name; preset stays null"
+                    .to_string(),
+            );
+        }
+        reasons.insert(
+            "profile.inputs.sources[device]".to_string(),
+            "the channel model records nothing about sound-card capture channels; the device source keeps the documented default (disabled, unassigned channel rows), which is not applied state".to_string(),
+        );
+        reasons.insert(
+            "profile.downmix".to_string(),
+            "the channel model has no downmix switches or gains; the documented defaults (auto / -3 dB) are reported and are not applied state".to_string(),
+        );
+        reasons.insert(
+            "profile.fanout".to_string(),
+            "the channel model has no fan-out mode; the documented default (unity) is reported and is not applied state".to_string(),
+        );
+        let sources = vec![
+            InputSource {
+                kind: SourceKind::Aes67,
+                enabled: !aes67_channels.is_empty(),
+                gain_db: 0.0,
+                channels: aes67_channels,
+                preset: None,
+            },
+            default_source(SourceKind::Device, false, input_channels),
+        ];
+        (
+            Self {
+                input_channels,
+                device_channels,
+                outputs,
+                sources,
+                downmix: Downmix::default(),
+                fanout: FanoutMode::Unity,
+            },
+            reasons,
+        )
     }
 }
 

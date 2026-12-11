@@ -1,4 +1,5 @@
-//! audio_profile 单元测试：模型默认值/校验/下混/fanout、存储两阶段、profile -> plan。
+//! audio_profile 单元测试：模型默认值/校验/下混/fanout、存储两阶段、profile -> plan、
+//! 以及「回读 = 已生效状态」（从通道模型 model.json 派生，T314）。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -7,6 +8,9 @@ use std::time::{Duration, Instant};
 use khaen_core::plan::Plan;
 use khaen_host::EngineConfig;
 use serde_json::{json, Value};
+
+use crate::model::Model as ChannelModel;
+use crate::DaemonState;
 
 use super::model::{
     AudioProfile, DownmixMode, FanoutMode, ProfileDiff, SourceKind, SpeakerRole, Validation,
@@ -796,6 +800,394 @@ fn generated_plan_file_is_content_addressed_and_atomic() {
         .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
         .count();
     assert_eq!(leftovers, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 回读 = 已生效状态：从通道模型（model.json）派生（T314）
+// ---------------------------------------------------------------------------
+
+/// 造一份 22 路 DAC 的通道模型（只填 motivate 到的角色；其余通道 role = null）。
+fn model_with_roles(roles: &[(u16, &str)]) -> ChannelModel {
+    let mut channels: Vec<Value> = Vec::new();
+    for index in 0..DEVICE_CHANNELS {
+        let role = roles
+            .iter()
+            .find(|(dac, _)| *dac == index)
+            .map(|(_, role)| Value::String((*role).to_string()))
+            .unwrap_or(Value::Null);
+        channels.push(json!({
+            "id": format!("motu:{index}"),
+            "sink_id": "motu",
+            "index": index,
+            "role": role,
+        }));
+    }
+    channel_model(json!({
+        "schema": "khaen-model/v1",
+        "version": 3,
+        "dac_channels": DEVICE_CHANNELS,
+        "channels": channels,
+    }))
+}
+
+/// 按 model.json 的真实形状（serde）解析模型：测试只写关心到的字段。
+fn channel_model(value: Value) -> ChannelModel {
+    serde_json::from_value(value).expect("channel model json")
+}
+
+/// 用进程内 host link 的状态：GET 的聚合里 rt-host 相关字段只读，不会发真实 socket。
+fn readback_state(tag: &str) -> (DaemonState, TempDir) {
+    let dir = TempDir::new(tag);
+    let state = DaemonState::new_with_auth(
+        EngineConfig {
+            block_frames: 128,
+            sample_rate: 48_000,
+            input_channels: 2,
+            output_channels: 2,
+        },
+        crate::auth::AuthConfig::for_tests(dir.path()),
+    )
+    .expect("daemon state");
+    (
+        state.with_host_link(crate::host_link::HostLink::process()),
+        dir,
+    )
+}
+
+/// GET 快照里的启用行（dac, role）。
+fn enabled_rows(body: &Value) -> Vec<(u64, String)> {
+    body["profile"]["outputs"]
+        .as_array()
+        .expect("profile.outputs")
+        .iter()
+        .filter(|row| row["enabled"] == json!(true))
+        .map(|row| {
+            (
+                row["dac"].as_u64().expect("dac"),
+                row["role"].as_str().expect("role").to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn model_readback_reports_the_seven_roles_the_model_applied() {
+    let model = model_with_roles(&[
+        (0, "L"),
+        (1, "R"),
+        (2, "Ls"),
+        (3, "Rs"),
+        (4, "Tfl"),
+        (5, "Tfr"),
+        (7, "Sub"),
+    ]);
+    let profile = AudioProfile::from_model(&model);
+    assert_eq!(profile.device_channels, DEVICE_CHANNELS);
+    assert_eq!(profile.outputs.len(), usize::from(DEVICE_CHANNELS));
+    let enabled: Vec<(u16, &str)> = profile
+        .outputs
+        .iter()
+        .filter(|row| row.enabled)
+        .map(|row| (row.dac, row.role.as_str()))
+        .collect();
+    assert_eq!(
+        enabled,
+        vec![
+            (0, "L"),
+            (1, "R"),
+            (2, "Ls"),
+            (3, "Rs"),
+            (4, "Tfl"),
+            (5, "Tfr"),
+            (7, "Sub"),
+        ]
+    );
+    // 模型没写的 DAC 一律禁用 + None（不冒充）。
+    for row in profile
+        .outputs
+        .iter()
+        .filter(|row| ![0, 1, 2, 3, 4, 5, 7].contains(&row.dac))
+    {
+        assert!(!row.enabled, "DAC {} 不该被启用", row.dac);
+        assert_eq!(row.role, SpeakerRole::None, "DAC {} 角色不该被编", row.dac);
+    }
+}
+
+#[test]
+fn model_readback_with_only_lr_keeps_the_first_run_output_rows() {
+    let model = model_with_roles(&[(0, "L"), (1, "R")]);
+    let derived = AudioProfile::from_model(&model);
+    let documented = AudioProfile::for_device_channels(DEVICE_CHANNELS);
+    // 防回归：模型只填 L/R 时，输出行必须与旧的首次运行默认逐字段一致。
+    assert_eq!(derived.device_channels, documented.device_channels);
+    assert_eq!(derived.input_channels, documented.input_channels);
+    assert_eq!(derived.outputs, documented.outputs);
+    assert_eq!(derived.downmix, documented.downmix);
+    assert_eq!(derived.fanout, documented.fanout);
+    // 输入角色模型不记录：不拿首次运行的 L/R 冒充（旧默认的 sources 仍是 stereo L/R）。
+    assert!(
+        derived.sources.iter().all(|source| source
+            .channels
+            .iter()
+            .all(|channel| channel.role == SpeakerRole::None)),
+        "输入通道角色不得从模型缺席的数据里编出来"
+    );
+}
+
+#[test]
+fn model_readback_never_enables_a_dac_the_model_leaves_unassigned() {
+    let mut model = channel_model(json!({
+        "schema": "khaen-model/v1",
+        "dac_channels": 8,
+        "channels": [
+            { "id": "motu:0", "sink_id": "motu", "index": 0, "role": "None" },
+            { "id": "motu:1", "sink_id": "motu", "index": 1, "role": null },
+            { "id": "motu:2", "sink_id": "motu", "index": 2, "role": "Ls" },
+        ],
+    }));
+    // 补一行“模型里没有的通道”，验证缺行也不会被猜成启用。
+    model.channels.retain(|channel| channel.index != 1);
+    let profile = AudioProfile::from_model(&model);
+    assert_eq!(profile.outputs[0].role, SpeakerRole::None);
+    assert!(!profile.outputs[0].enabled);
+    assert_eq!(profile.outputs[1].role, SpeakerRole::None);
+    assert!(!profile.outputs[1].enabled);
+    assert_eq!(profile.outputs[2].role, SpeakerRole::Ls);
+    assert!(profile.outputs[2].enabled);
+    for row in profile.outputs.iter().filter(|row| row.dac > 2) {
+        assert_eq!(row.role, SpeakerRole::None);
+        assert!(!row.enabled);
+    }
+}
+
+#[test]
+fn model_readback_keeps_the_models_real_level_and_name() {
+    let model = channel_model(json!({
+        "schema": "khaen-model/v1",
+        "dac_channels": 4,
+        "channels": [
+            { "id": "motu:0", "sink_id": "motu", "index": 0, "role": "L", "name": " 左主箱 ", "hot": { "level_db": -6.5 } },
+            { "id": "motu:1", "sink_id": "motu", "index": 1, "role": "Custom" },
+            { "id": "motu:2", "sink_id": "motu", "index": 2, "role": null },
+            { "id": "motu:3", "sink_id": "motu", "index": 3, "role": "R" },
+        ],
+    }));
+    let (profile, reasons) = AudioProfile::from_model_with_reasons(&model);
+    assert_eq!(profile.outputs[0].gain_db, -6.5, "电平取自模型，不编 0 dB");
+    assert_eq!(profile.outputs[0].custom_label.as_deref(), Some("左主箱"));
+    assert_eq!(profile.outputs[1].role, SpeakerRole::Custom);
+    assert!(profile.outputs[1].enabled);
+    assert_eq!(
+        profile.outputs[1].custom_label, None,
+        "Custom 没有名字时不能编 label"
+    );
+    assert_eq!(profile.outputs[3].gain_db, 0.0, "模型电平是 0 就报 0");
+    let reason = reasons
+        .get("profile.outputs[1].custom_label")
+        .expect("Custom 缺 label 必须留原因");
+    assert!(reason.contains("Custom"), "{reason}");
+}
+
+#[test]
+fn model_readback_reports_unknown_model_roles_as_unassigned_with_a_reason() {
+    let model = model_with_roles(&[(0, "L"), (1, "SW-A")]);
+    let (profile, reasons) = AudioProfile::from_model_with_reasons(&model);
+    assert_eq!(profile.outputs[1].role, SpeakerRole::None);
+    assert!(!profile.outputs[1].enabled);
+    let reason = reasons
+        .get("profile.outputs[1].role")
+        .expect("未知角色必须留原因");
+    assert!(reason.contains("SW-A"), "{reason}");
+}
+
+#[test]
+fn model_readback_takes_the_input_width_and_content_slots_from_the_model() {
+    let model = channel_model(json!({
+        "schema": "khaen-model/v1",
+        "dac_channels": 22,
+        "channels": [
+            { "id": "motu:0", "sink_id": "motu", "index": 0, "role": "L" },
+            { "id": "motu:1", "sink_id": "motu", "index": 1, "role": "R" },
+        ],
+        "content_channels": [
+            { "id": "c0", "stream_id": "aes67-1", "channel_in_stream": 0 },
+            { "id": "c1", "stream_id": "aes67-1", "channel_in_stream": 1 },
+            { "id": "c5", "stream_id": "aes67-1", "channel_in_stream": 5, "orphaned": true },
+        ],
+        "fingerprint": { "input_channels": 6, "block_frames": 128, "sample_rate": 48_000 },
+    }));
+    let (profile, reasons) = AudioProfile::from_model_with_reasons(&model);
+    assert_eq!(profile.input_channels, 6, "输入宽度取模型指纹");
+    let aes67 = profile
+        .sources
+        .iter()
+        .find(|source| source.kind == SourceKind::Aes67)
+        .expect("aes67 source");
+    assert!(aes67.enabled);
+    let slots: Vec<(u16, SpeakerRole)> = aes67
+        .channels
+        .iter()
+        .map(|channel| (channel.channel, channel.role))
+        .collect();
+    assert_eq!(
+        slots,
+        vec![
+            (0, SpeakerRole::None),
+            (1, SpeakerRole::None),
+            (5, SpeakerRole::None),
+        ],
+        "槽位来自模型的内容声道，角色不编"
+    );
+    assert!(
+        reasons.contains_key("profile.inputs.sources[aes67].channels[5]"),
+        "孤儿内容声道要在 reasons 里点名"
+    );
+    assert!(
+        reasons.contains_key("profile.inputs.sources[aes67].channels[].role"),
+        "输入角色缺席要在 reasons 里说明"
+    );
+}
+
+#[test]
+fn model_readback_is_idempotent() {
+    let model = model_with_roles(&[(0, "L"), (1, "R"), (2, "Ls"), (3, "Rs")]);
+    let first = AudioProfile::from_model(&model);
+    let second = AudioProfile::from_model(&model);
+    assert_eq!(first, second);
+    assert_eq!(first.to_json(), second.to_json());
+}
+
+#[test]
+fn get_profile_reads_the_applied_model_when_no_profile_is_saved() {
+    let (state, _dir) = readback_state("readback-model");
+    state
+        .model()
+        .save(model_with_roles(&[
+            (0, "L"),
+            (1, "R"),
+            (2, "Ls"),
+            (3, "Rs"),
+            (4, "Tfl"),
+            (5, "Tfr"),
+            (7, "Sub"),
+        ]))
+        .expect("save model");
+    let body = super::api::compose_profile_snapshot(&state);
+    assert_eq!(body["saved"], json!(false), "还没有已存 profile");
+    assert_eq!(
+        enabled_rows(&body),
+        vec![
+            (0, "L".to_string()),
+            (1, "R".to_string()),
+            (2, "Ls".to_string()),
+            (3, "Rs".to_string()),
+            (4, "Tfl".to_string()),
+            (5, "Tfr".to_string()),
+            (7, "Sub".to_string()),
+        ],
+        "回读必须等于模型里的 7 个角色"
+    );
+    let reason = body["reasons"]["profile"]
+        .as_str()
+        .expect("profile 来源原因");
+    assert!(reason.contains("channel model"), "{reason}");
+    // 连续 GET 两次完全一致（幂等）。
+    assert_eq!(body, super::api::compose_profile_snapshot(&state));
+}
+
+#[test]
+fn get_profile_falls_back_to_the_first_run_default_without_a_model_file() {
+    let (state, _dir) = readback_state("readback-no-model");
+    let body = super::api::compose_profile_snapshot(&state);
+    assert_eq!(body["saved"], json!(false));
+    let rows = body["profile"]["outputs"].as_array().expect("outputs");
+    assert_eq!(rows.len(), usize::from(DEVICE_CHANNELS));
+    assert_eq!(rows[0]["role"], json!("L"));
+    assert_eq!(rows[0]["enabled"], json!(true));
+    assert_eq!(rows[1]["role"], json!("R"));
+    assert_eq!(rows[1]["enabled"], json!(true));
+    assert_eq!(rows[2]["role"], json!("None"));
+    assert_eq!(rows[2]["enabled"], json!(false));
+    let reason = body["reasons"]["profile"].as_str().expect("原因");
+    assert!(reason.contains("first-run 2.0 default"), "{reason}");
+}
+
+#[test]
+fn apply_then_get_returns_the_applied_profile() {
+    let (state, _dir) = readback_state("readback-roundtrip");
+    // 已生效的通道模型仍是 2.0。
+    state
+        .model()
+        .save(model_with_roles(&[(0, "L"), (1, "R")]))
+        .expect("save model");
+    let profile = AudioProfile::parse(&json!({
+        "device": { "channels": DEVICE_CHANNELS },
+        "outputs": [
+            { "dac": 0, "enabled": true, "role": "L" },
+            { "dac": 1, "enabled": true, "role": "R" },
+            { "dac": 2, "enabled": true, "role": "C" },
+            { "dac": 3, "enabled": true, "role": "Ls" },
+            { "dac": 4, "enabled": true, "role": "Rs" },
+            { "dac": 5, "enabled": true, "role": "LFE" },
+        ],
+    }))
+    .expect("parse profile");
+    // apply 的两阶段：prepare 拿 token -> commit 落盘（与 PUT /api/audio-profile 同路径）。
+    let store = state.audio_profile();
+    let draft = store.put_draft(
+        profile.clone(),
+        ProfileDiff::default(),
+        Instant::now(),
+        "2026-12-11T00:00:00Z",
+    );
+    let taken = store
+        .take_draft(&draft.token, Instant::now())
+        .expect("take draft");
+    let saved = store
+        .save(taken.profile, "2026-12-11T00:00:01Z")
+        .expect("commit profile");
+    assert_eq!(saved.revision, 1);
+    let body = super::api::compose_profile_snapshot(&state);
+    assert_eq!(body["saved"], json!(true));
+    assert_eq!(body["revision"], json!(1));
+    assert_eq!(
+        body["profile"],
+        profile.to_json(),
+        "apply 后 GET 必须等于刚 apply 的 profile"
+    );
+    assert_eq!(
+        super::api::compose_profile_snapshot(&state)["profile"],
+        profile.to_json(),
+        "再 GET 一次仍是同一份"
+    );
+}
+
+#[test]
+fn saved_profile_readback_reports_the_model_drift_instead_of_hiding_it() {
+    let (state, _dir) = readback_state("readback-drift");
+    state
+        .audio_profile()
+        .save(
+            AudioProfile::for_device_channels(DEVICE_CHANNELS),
+            "2026-12-11T00:00:00Z",
+        )
+        .expect("save profile");
+    state
+        .model()
+        .save(model_with_roles(&[(0, "L"), (1, "R"), (2, "Ls")]))
+        .expect("save model");
+    let body = super::api::compose_profile_snapshot(&state);
+    // 回读主体仍是已存 profile（apply -> GET 往返不能被模型改写）。
+    assert_eq!(body["saved"], json!(true));
+    assert_eq!(
+        enabled_rows(&body),
+        vec![(0, "L".to_string()), (1, "R".to_string())]
+    );
+    // 模型与已存 profile 分叉：差异要如实写进 reasons，不能静默吞掉。
+    let drift = body["reasons"]["profile.model_drift"]
+        .as_str()
+        .expect("分叉原因");
+    assert!(drift.contains("[2]"), "{drift}");
 }
 
 #[test]

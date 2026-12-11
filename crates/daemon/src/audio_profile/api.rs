@@ -1,6 +1,9 @@
 //! /api/audio-profile 与 /api/device/{inputs,outputs} 的 REST 层（docs/API.md §12.2）。
 //!
-//! - GET /api/audio-profile：read-only 永远 200。已保存 profile（首次运行默认 2.0）+ validation +
+//! - GET /api/audio-profile：read-only 永远 200。回读 = 已生效状态（T314）：没有已存 profile 时
+//!   从通道模型（model.json）派生——角色/启用/电平/device.channels/内容声道槽位都来自模型，模型
+//!   不记录的字段保持文档默认值并在 reasons 里写明「不是已生效值」；模型也没有（首次运行/读坏）
+//!   才退回首次运行默认 2.0。已存 profile 原样返回（并记录与通道模型的差异）+ validation +
 //!   capability（AES67 从 rt-host channels_status 只读推导；声卡输入按现有 MOTU 只读控制面探测）+
 //!   plan 摘要（lanes / enabled_outputs / dac_channels / graph_id）。拿不到的字段 null + reasons。
 //! - PUT /api/audio-profile：两阶段 prepare（校验+diff+一次性 token，不碰引擎）/ commit（原子落盘+
@@ -117,24 +120,27 @@ pub(crate) fn live_output_channels(
 /// 合成 GET 快照（同步；调用方在 blocking 线程池里）。
 pub(crate) fn compose_profile_snapshot(state: &DaemonState) -> Value {
     let mut reasons: BTreeMap<String, String> = BTreeMap::new();
-    let live_channels = live_output_channels(state, &mut reasons);
     let current = state.audio_profile().current();
     if let Some(reason) = current.unreadable_reason() {
         reasons.insert("profile".to_string(), reason.to_string());
     }
     let (profile, saved, revision) = match &current {
         CurrentProfile::Default { revision } => {
-            // 首次运行默认布局仍 2.0，但 device.channels 跟随 rt-host 当前真实输出通道数；
-            // 读不到时退回 MOTU 默认 22，并在 reasons 里说明来源。
+            // 回读 = 已生效状态（T314）：没有已存 profile 时以通道模型（model.json）为准；
+            // 模型也不存在/读不出来才退回旧的首次运行 2.0 默认，并在 reasons 里说明。
             (
-                Some(AudioProfile::for_device_channels(
-                    live_channels.unwrap_or(DEVICE_CHANNELS),
-                )),
+                Some(default_profile_readback(state, &mut reasons)),
                 false,
                 Some(*revision),
             )
         }
-        CurrentProfile::Saved(saved) => (Some(saved.profile.clone()), true, Some(saved.revision)),
+        CurrentProfile::Saved(saved) => {
+            // 已存 profile 是 audio-profile 应用路径生成方案的真实输入，apply 后再 GET 必须
+            // 原样返回它（往返一致）；通道模型可能被 /api/channels 写过而与它分叉，这里只
+            // 把差异写进 reasons，不用模型替换回读值（替换会破坏 apply -> GET 的往返）。
+            note_model_drift(state, &saved.profile, &mut reasons);
+            (Some(saved.profile.clone()), true, Some(saved.revision))
+        }
         CurrentProfile::Unreadable { .. } => (None, false, None),
     };
     let (profile_json, validation_json, plan_json) = match &profile {
@@ -180,6 +186,111 @@ pub(crate) fn compose_profile_snapshot(state: &DaemonState) -> Value {
         "saved": saved,
         "reasons": reasons_json(&reasons),
     })
+}
+
+/// 没有已存 profile 时的回读：以通道模型（model.json）为准，模型也不可用才退回 2.0 默认。
+///
+/// 这是 T314 的核心：daemon 已经把角色写进 model.json（PUT /api/channels），回读必须报同一份
+/// 状态，否则 WebUI「以回读为准」的比对永远失败（用户配不出超过 2.0 的布局）。
+fn default_profile_readback(
+    state: &DaemonState,
+    reasons: &mut BTreeMap<String, String>,
+) -> AudioProfile {
+    if let Some(profile) = model_readback(state, reasons) {
+        return profile;
+    }
+    reasons.insert(
+        "profile".to_string(),
+        "no audio profile has been saved and no usable channel model (model.json) exists yet: the profile is the documented first-run 2.0 default, not applied state".to_string(),
+    );
+    // 首次运行默认布局仍 2.0，但 device.channels 跟随 rt-host 当前真实输出通道数；
+    // 读不到时退回 MOTU 默认 22，并在 reasons 里说明来源。
+    let live_channels = live_output_channels(state, reasons);
+    AudioProfile::for_device_channels(live_channels.unwrap_or(DEVICE_CHANNELS))
+}
+
+/// 从通道模型派生回读 profile；模型缺失/读坏/没有 DAC 行时返回 None（调用方退回默认）。
+fn model_readback(
+    state: &DaemonState,
+    reasons: &mut BTreeMap<String, String>,
+) -> Option<AudioProfile> {
+    let snapshot = state.model().snapshot();
+    if let Some(error) = &snapshot.error {
+        reasons.insert(
+            "profile.model".to_string(),
+            format!(
+                "cannot read the channel model, so the applied roles are unknown and the profile falls back to the first-run 2.0 default: {}",
+                error.message()
+            ),
+        );
+        return None;
+    }
+    if !snapshot.exists || snapshot.model.dac_channels == 0 || snapshot.model.channels.is_empty() {
+        return None;
+    }
+    let (profile, model_reasons) = AudioProfile::from_model_with_reasons(&snapshot.model);
+    reasons.insert(
+        "profile".to_string(),
+        format!(
+            "no audio profile has been saved: this readback is derived from the channel model (model.json version {}, {} DAC row(s)), which is the state the daemon has applied; fields the model does not record keep their documented defaults and are listed in this reasons map",
+            snapshot.model.version,
+            snapshot.model.channels.len()
+        ),
+    );
+    for (path, reason) in model_reasons {
+        reasons.insert(path, reason);
+    }
+    Some(profile)
+}
+
+/// 已存 profile 与通道模型的差异（只写进 reasons，不替换回读值）。
+///
+/// 复核结论（T314）：已存 profile 分支**也会**掩盖模型差异——profile 由 audio-profile 的
+/// prepare/commit 写入，而通道模型由 /api/channels 写入，两条写路径可以各自变化。但回读主体
+/// 必须仍是已存 profile：它是 apply 生成方案的真实输入，apply 后再 GET 必须原样返回它。
+/// 因此这里不替换回读值，只把分叉如实报出来（否则差异被静默吞掉）。
+fn note_model_drift(
+    state: &DaemonState,
+    saved: &AudioProfile,
+    reasons: &mut BTreeMap<String, String>,
+) {
+    let snapshot = state.model().snapshot();
+    if snapshot.error.is_some()
+        || !snapshot.exists
+        || snapshot.model.dac_channels == 0
+        || snapshot.model.channels.is_empty()
+    {
+        return;
+    }
+    let derived = AudioProfile::from_model(&snapshot.model);
+    let mut drifted: Vec<u16> = Vec::new();
+    for row in &saved.outputs {
+        match derived
+            .outputs
+            .iter()
+            .find(|candidate| candidate.dac == row.dac)
+        {
+            Some(candidate) => {
+                if candidate.role != row.role || candidate.enabled != row.enabled {
+                    drifted.push(row.dac);
+                }
+            }
+            // 模型里没有这一路（模型通道数更少）：只有已存 profile 把这一路启用时才算分叉。
+            None if row.enabled => drifted.push(row.dac),
+            None => {}
+        }
+    }
+    if drifted.is_empty() && saved.device_channels == derived.device_channels {
+        return;
+    }
+    reasons.insert(
+        "profile.model_drift".to_string(),
+        format!(
+            "the saved audio profile differs from the channel model on DAC(s) {drifted:?} and/or in the device channel count (saved {}, model {}); this readback reports the saved profile (the audio-profile apply path’s input) while /api/channels reports the model - reconcile the two before trusting either as the applied state",
+            saved.device_channels,
+            derived.device_channels
+        ),
+    );
 }
 
 /// 聚合任务 panic 时的降级快照：全部 null + 原因，仍 200。
