@@ -35,6 +35,29 @@ matrix 段载荷固定为 `rows u16 | cols u16 | decimation u8 | interpolation u
 带没有自己的行列数，**沿用本段的 `rows`/`cols`**；带的结果在执行时**累加**到主轴输出（段内求和）。
 旧解码器读到系数就 `finish()`，多出的尾部字节返回 `BadPayload("trailing bytes")`，即「格式不认识」。
 
+### A.2.3 content 段 fold 记录与可选滤波器
+
+content 段载荷：`in_channels u16 | out_lanes u16 | fold_count u16 | fold_count × 记录`。
+
+每条 fold 记录以 `src u16 | dst u16 | gain f32` 开头（8 字节）。**`dst` 的 bit15 是「本记录后跟滤波器」标记**：
+
+- `bit15 == 0`：记录到此为止，**与引入滤波器之前逐字节一致**；lane 可用范围 0–32767。
+- `bit15 == 1`：紧接一段滤波器记录，`dst` 取低 15 位作为 lane：
+  `kind u8 | mode u8 | label u8 | flags u8 | size u32 | hz f32 | data`（16 字节头 + data）。
+  - `kind`：0 = 低切，1 = 高切；其它值 → `BadPayload("unsupported fold filter kind")`。
+  - `mode`：0 = IIR，1 = FIR；其它值 → `BadPayload("unsupported fold filter mode")`。
+  - `label`：`FilterType` 的数值，**只用于显示与审计，不参与计算**。
+  - `flags`：保留位，必须为 0，否则 `BadPayload("unsupported fold filter flags")`。
+  - `size`：IIR 为 biquad 段数（每段 `b0 b1 b2 a1 a2` 五个 f32），FIR 为抽头数（`size × f32`）。
+  - `hz`：设计频率，**同样只用于显示与审计**；实际响应完全由 `data` 决定。
+
+**为什么存系数而不是设计参数**：主机不做滤波器设计（`khaen-designer` 不在 host 的依赖图里），
+而且同一频率在 daemon 与主机各算一遍必然出现两套实现，会出现「界面写 60 Hz、主机实际 58.3 Hz」
+这种事后无法从 plan 判断的问题。
+
+**运行时约束**：同一 DAC 上多条 fold 带滤波器时，各自的延迟由系数决定，
+形状不同就对不齐；准入会拒绝同一 lane 上延迟不一致的多条滤波 fold。
+
 ### A.2.2 crossover 段的两种记录（FIR / IIR）
 
 crossover 段的每条记录以 `lane u16` 开头。**bit15 是记录类型标记**：
