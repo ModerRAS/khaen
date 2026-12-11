@@ -31,7 +31,7 @@ fn plan(cutoff: f64) -> Plan {
         mode: FoldFilterMode::Iir,
         label: 0,
         hz: cutoff as f32,
-        sections: vec![low_pass(cutoff, 0.7071)],
+        sections: vec![low_pass(cutoff, std::f64::consts::FRAC_1_SQRT_2)],
         taps: Vec::new(),
     };
     let mut fold = Fold::new(0, 0, 1.0);
