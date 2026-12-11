@@ -315,7 +315,10 @@ fn decide_and_apply(
     // 与写路径同一套结构补齐（只补“有哪些输入/输出”，不补任何连接）：新装现场 content 可能还空着；
     // 空 cells 仍然是静音，绝不临时造一条连接。
     model::ensure_structure_with(&mut candidate, runtime.dac_channels);
-    model::fill_content_from_runtime(&mut candidate, &runtime);
+    // 内容声道**每次都与当前 AES67 配置合并**（不是只补空表）：模型里已有旧声道时，新加的流
+    // 必须补进来，否则启动下发把同一份 2 条声道的模型编译下发，矩阵里永远看不到新通道
+    // （0.2.4 现场 2026-12-12）。合并结果随本次 apply 落盘。
+    model::merge_content_from_runtime(&mut candidate, &runtime);
     candidate.normalize();
     match model::apply_model_if_version(state, candidate, expected_version) {
         Ok(applied) => StartupApplyOutcome::Applied {

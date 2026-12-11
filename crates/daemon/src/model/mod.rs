@@ -32,10 +32,17 @@
 //! 选择：控制面能知道的“有哪些输入/输出”全部来自**运行期快照**（rt-host channels_status
 //! 与 AES67 流表），所以
 //!
-//! - [`ensure_structure`]：内存里补 DAC 骨架，并在 `content` 为空时按运行期流表补内容声道；
+//! - [`ensure_structure`]：内存里补 DAC 骨架，并把 `content` 与**当前**运行期流表按稳定 id
+//!   **合并**（[merge_content_from_runtime]）：新增缺失通道、更新元数据、被 cell 引用的孤儿
+//!   保留并标记、没有引用的回收。**不再只在空表时补一次**——0.2.4 现场（2026-12-12）：
+//!   模型里已有 2 条旧声道之后再加 8ch 流，矩阵里永远不出现它的通道，根因就是“只补空表”；
 //! - [`seed_model_at_startup`]：model.json 不存在时用同一份运行期快照生成初始模型并落盘；
 //!   已存在但缺内容声道时补齐后落盘（版本号不动）；
-//! - 读路径（GET）只做**只读推导**，绝不写 model.json。
+//! - 启动下发（`startup_apply`）与校准 apply（[apply_calibration_artifact]）走同一次合并：
+//!   模型 2 条旧声道 + 运行期 2ch/8ch 两路流 = 10 条（旧的 id 与内容原样，新增的用稳定 id）；
+//! - PUT /api/aes67/input 成功后也合并一次并**随整份模型落盘**（[sync_content_from_runtime]）：
+//!   用户改完设置立刻能看到新通道，不用等 rt-host 重启；
+//! - 读路径（GET /api/routing）只在内存里做**同一次**合并/推导，绝不写 model.json。
 //!
 //! 两者都**只补“有哪些输入/输出”，不补任何连接**：`cells` 恒为空 = 全部静音，不存在路由
 //! 兜底/默认连接。运行期拿不到时宁可留空 + reasons，也不编造通道。
@@ -1078,12 +1085,13 @@ pub fn reject_unknown_fields(
 // ---------------------------------------------------------------------------
 
 /// 模型从未配置过输出通道时的**结构**初始化：按运行期 DAC 数建 motu:0..N-1 骨架，
-/// 并在 `content` 为空时按运行期流表补内容声道（`c0..`）。
+/// 并把 `content` 与**当前** AES67 流表对齐（[merge_content_from_runtime]：按稳定 id 合并、
+/// 新增缺失通道、被 cell 引用的孤儿保留）。
 ///
 /// 这不是路由兜底，也不违反“空 cells 就是静音”：cells 仍然为空（静音），只是让通道 id
 /// 与 attr 有地方可写、GET 能列出真实 DAC 数与真实内容声道。已经配过通道
-/// （dac_channels > 0 / channels 非空）的模型**不会被改通道**；内容声道只在空表时补，
-/// 已有内容声道一律不动。
+/// （dac_channels > 0 / channels 非空）的模型**不会被改通道**，但**内容声道每次都与当前
+/// 流表对齐**：加/删 AES67 流之后，写路径一次点击就把矩阵的输入通道补齐/回收。
 ///
 /// 运行期快照拿不到（rt-host 还没起来 / 探测失败）时**什么都不补**：宁可留空 + reasons，
 /// 也不编造通道。本函数只改内存、不落盘（GET 是只读路径）；写路径补完之后随整份模型落盘。
@@ -1106,13 +1114,15 @@ pub fn ensure_structure_with(model: &mut Model, dac_channels: u16) {
     model.ensure_channels();
 }
 
-/// 用运行期快照补内容声道（旧 id 先迁移；只补**空表**；不落盘、不补任何连接）。
+/// 用运行期快照**填**内容声道（只补空表；不落盘、不补任何连接）。
 ///
 /// 返回是否真的补上了。流表为空、或折算不出落在输入总线宽度内的槽位时保持空表：
 /// 调用方据此写 reasons —— 内容声道不是猜出来的，宁可空也不编造。
 ///
-/// 启动下发（`startup_apply`）与校准 apply 只走本函数、不走 [`merge_content_from_runtime`]，
-/// 所以旧模型 id 的一次性迁移（[`migrate_content_ids`]）挂在这里，幂等。
+/// **只在“模型里一条内容声道都没有”时用**（启动种子的填充分支）：模型已经有内容声道时
+/// 必须走 [`merge_content_from_runtime`]（按稳定 id 合并、新增缺失通道、保留被引用的孤儿）。
+/// 启动下发（`startup_apply`）与校准 apply（[apply_calibration_artifact]）都已改走那条路：
+/// 0.2.4 现场「加了 AES67 流之后矩阵里不出现它的通道」就是本函数只补空表造成的。
 pub fn fill_content_from_runtime(model: &mut Model, runtime: &Runtime) -> bool {
     migrate_content_ids(model, runtime);
     if !model.content.is_empty() {
@@ -1234,7 +1244,9 @@ pub fn apply_calibration_artifact(state: &DaemonState, bytes: &[u8]) -> Result<A
     let snapshot = state.model().snapshot();
     let mut candidate = snapshot.model.clone();
     ensure_structure_with(&mut candidate, runtime.dac_channels);
-    fill_content_from_runtime(&mut candidate, &runtime);
+    // 与写路径同一条规则：按稳定 id 合并当前 AES67 流表（新增缺失通道、保留被引用的孤儿）。
+    // 只补空表会让“模型里已有旧声道”的现场永远看不到新流的通道（见 fill_content_from_runtime）。
+    merge_content_from_runtime(&mut candidate, &runtime);
     let delay_plan = calibration::plan_delay_writes(&candidate, &artifact).map_err(|problem| {
         ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -2242,6 +2254,133 @@ pub fn merge_content_from_runtime(model: &mut Model, runtime: &Runtime) -> Conte
         model.content = kept;
     }
     outcome
+}
+
+impl ContentMerge {
+    /// 有没有任何改动（计数全 0 = 已经对齐）。
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// 一次「内容声道按当前 AES67 配置对齐并落盘」的结果（PUT /api/aes67/input 的回执用）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContentSync {
+    /// 是否真的写了 model.json（false = 无需改动或运行期/磁盘不可用，见 `reason`）。
+    pub persisted: bool,
+    /// 落盘后的内容声道总数（没落盘时给当前模型里的条数）。
+    pub content: usize,
+    /// 合并明细（没跑合并时全 0）。
+    pub merge: ContentMerge,
+    /// 落盘后的配置版本（对齐不是一次 commit：版本号不动）。
+    pub version: u64,
+    /// 没落盘时的人读原因。
+    pub reason: Option<String>,
+}
+
+impl ContentSync {
+    /// 什么都没做的结果（带原因：不写盘，也不假装写过）。
+    pub fn skipped(reason: impl Into<String>) -> Self {
+        Self {
+            reason: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
+    /// 回执 JSON（加法字段，绝不删既有字段）。
+    pub fn to_json(&self) -> Value {
+        json!({
+            "persisted": self.persisted,
+            "total": self.content,
+            "added": self.merge.added,
+            "updated": self.merge.updated,
+            "orphaned": self.merge.orphaned,
+            "removed": self.merge.removed,
+            "version": self.version,
+            "reason": self.reason,
+        })
+    }
+}
+
+/// 把模型里的内容声道与**当前** AES67 配置对齐，并随整份模型落盘（写路径；GET 不调用）。
+///
+/// # 为什么需要
+///
+/// PUT /api/aes67/input 只写设置文件（数据面要重启 rt-host 才换流），但**矩阵里的输入通道**
+/// 应当立刻按新配置出现：0.2.4 现场（2026-12-12）保存了 2ch + 8ch 两路流之后 inputs 仍然
+/// 只有 2 条，用户接不上那 8 条。
+///
+/// # 为什么**不**走编译 + prepare/commit
+///
+/// 内容声道只描述“有哪些输入”，改它不改变任何连接（`cells` 一条都不动，空表仍然是静音）：
+/// 套用写路径的“编译 -> 落盘 -> prepare -> commit”会白白换一次图，还会因为运行期格式对不上
+/// 而失败。这里与启动种子/旧 id 迁移同一口径：**只改结构、版本号不动**。
+///
+/// # 边界（fail-closed）
+///
+/// model.json 读不懂、运行期格式/流表拿不到、写盘失败时**不写**并给出原因：宁可让用户
+/// 重启后再对齐，也不编造通道；任何情况下都不静默成功。
+pub fn sync_content_from_runtime(state: &DaemonState) -> ContentSync {
+    let snapshot = state.model().snapshot();
+    if let Some(error) = &snapshot.error {
+        return ContentSync {
+            content: snapshot.model.content.len(),
+            version: snapshot.model.version,
+            ..ContentSync::skipped(format!(
+                "model.json 不可用（{}）：内容声道未对齐、文件也未改动（先修好/删掉它再保存 AES67 设置）",
+                error.message()
+            ))
+        };
+    }
+    let (runtime, reasons) = probe_runtime(state);
+    let Some(runtime) = runtime else {
+        let reason = reasons
+            .get("runtime")
+            .cloned()
+            .unwrap_or_else(|| "the runtime format is unknown".to_string());
+        return ContentSync {
+            content: snapshot.model.content.len(),
+            version: snapshot.model.version,
+            ..ContentSync::skipped(format!(
+                "运行期格式/流表拿不到（{reason}）：内容声道未对齐，也不落盘（不编造通道；运行期恢复后重新保存一次即可）"
+            ))
+        };
+    };
+    // 在途标记：启动下发据此跳过，避免它拿启动瞬间的快照盖掉这次对齐（与写路径同一守卫）。
+    let _write_in_flight = state.model().begin_write();
+    let mut model = snapshot.model.clone();
+    let scheme_before = model.content_id_scheme.clone();
+    let merge = merge_content_from_runtime(&mut model, &runtime);
+    let scheme_changed = model.content_id_scheme != scheme_before;
+    if merge.is_empty() && !scheme_changed {
+        return ContentSync {
+            content: model.content.len(),
+            version: model.version,
+            merge,
+            ..ContentSync::skipped(
+                "内容声道已经与当前 AES67 配置一致（没有新增/更新/孤儿/回收），未写 model.json",
+            )
+        };
+    }
+    let version = model.version;
+    match state.model().save(model) {
+        Ok(saved) => ContentSync {
+            persisted: true,
+            content: saved.content.len(),
+            merge,
+            version: saved.version,
+            reason: None,
+        },
+        Err(error) => ContentSync {
+            content: snapshot.model.content.len(),
+            version,
+            merge,
+            ..ContentSync::skipped(format!(
+                "内容声道合并完成，但写 model.json 失败（未落盘）：{}",
+                error.message()
+            ))
+        },
+    }
 }
 
 /// 内容声道的摆放顺序键（槽位优先；孤儿没有槽位排最后）。

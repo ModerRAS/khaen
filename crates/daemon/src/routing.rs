@@ -64,6 +64,10 @@
 //!   `reasons.inputs` 说明“已推导但尚未写入模型，首次写路由时会落盘”；GET **绝不**写
 //!   model.json。运行期也拿不到时 inputs 保持 `[]` + `reasons.inputs`：不编造通道。
 //!   见 [`crate::model::ensure_structure`] / [`crate::model::seed_model_at_startup`]。
+//! - 磁盘上**已经有**内容声道时也每次与当前 AES67 流表在内存里**合并**一次
+//!   （[`crate::model::merge_content_from_runtime`]：新增缺失通道、更新元数据、被 cell 引用的
+//!   孤儿保留并标记），并写 `reasons.inputs.merge` 说明新增/更新/孤儿/回收各几条、只在内存里。
+//!   没有这一步，加了 AES67 流之后矩阵里永远看不到新通道（现场 2026-12-12，0.2.4）。
 //! - 旧 model.json（内容声道 id 还是 `c<槽位>`）：GET 用当前流表**在内存里**迁移成稳定 id，
 //!   并写 `reasons.content_id_scheme` 说明改了几条、几条解析不到；迁移幂等，第一次写路由时
 //!   随整份模型落盘。
@@ -312,44 +316,18 @@ fn compose(state: &DaemonState) -> Value {
         }
         (None, None) => {}
     }
-    // 内容声道：model.json 里还没有时按运行期流表**只读**推导给前端看（GET 绝不写模型）。
+    // 内容声道：**每次**都按当前运行期流表在内存里对齐一次（GET 绝不写 model.json）。
     // 空 cells 仍然是静音；这里补的只是“有哪些输入”，不补任何连接。
-    if stored_content == 0 {
-        // 磁盘上没有内容声道：要么把运行期的流表只读推导成 inputs（并说明还没落盘），
-        // 要么保持空表 + 原因。两条路都不写 model.json。
-        if !model.content.is_empty() {
-            reasons.insert("inputs".to_string(), CONTENT_DERIVED_REASON.to_string());
-        } else {
-            match &runtime {
-                Some(runtime) => {
-                    if crate::model::fill_content_from_runtime(&mut model, runtime) {
-                        reasons.insert("inputs".to_string(), CONTENT_DERIVED_REASON.to_string());
-                    } else {
-                        reasons.insert(
-                            "inputs".to_string(),
-                            CONTENT_STREAMS_EMPTY_REASON.to_string(),
-                        );
-                    }
-                }
-                None => {
-                    let detail = runtime_reasons.get("runtime").cloned().unwrap_or_else(|| {
-                        "the runtime format (block_frames/sample_rate/channels) is unknown"
-                            .to_string()
-                    });
-                    reasons.insert(
-                        "inputs".to_string(),
-                        format!(
-                            "模型没有内容声道，且运行期流表不可用（{detail}）；不编造通道：等运行期可用后第一次写入路由时会按流表补齐并落盘"
-                        ),
-                    );
-                }
-            }
-        }
-    }
-    // 旧 model.json 的内容声道 id 是槽位派生（c<N>，方案 slot-v1）：用**当前**流表迁移成稳定
-    // 身份。只改内存（GET 绝不写 model.json）；第一次写路由时随整份模型落盘。
+    //
+    // 旧实现只在 content 为空时补一次（fill_content_from_runtime），于是模型里有了 2 条旧声道
+    // 之后就再也不补新的：加了 AES67 流，矩阵里却没有它的通道（现场 2026-12-12，0.2.4）。
+    // 现在与写路径同一条规则（[crate::model::merge_content_from_runtime]）：按稳定 id 合并、
+    // 新增缺失通道、更新元数据、被 cell 引用的孤儿保留并标记、没有引用的回收；
+    // 结果只活在这一次响应里 —— 读取不落盘，下一次写路由/通道时随整份模型落盘。
     let mut slots: Option<BTreeMap<String, u16>> = None;
     if let Some(runtime) = &runtime {
+        // 旧 model.json 的内容声道 id 是槽位派生（c<N>，方案 slot-v1）：用**当前**流表迁移成
+        // 稳定身份。迁移幂等；它改写了多少条单独报（不跟合并的计数混在一起）。
         let migration = crate::model::migrate_content_ids(&mut model, runtime);
         if migration.renamed > 0 || migration.orphaned > 0 {
             reasons.insert(
@@ -360,16 +338,53 @@ fn compose(state: &DaemonState) -> Value {
                 ),
             );
         }
+        let merged = crate::model::merge_content_from_runtime(&mut model, runtime);
+        if stored_content == 0 {
+            // 磁盘上没有内容声道：要么把运行期的流表只读推导成 inputs（并说明还没落盘），
+            // 要么保持空表 + 原因。两条路都不写 model.json。
+            if model.content.is_empty() {
+                reasons.insert(
+                    "inputs".to_string(),
+                    CONTENT_STREAMS_EMPTY_REASON.to_string(),
+                );
+            } else {
+                reasons.insert("inputs".to_string(), CONTENT_DERIVED_REASON.to_string());
+            }
+        } else if !merged.is_empty() {
+            // 磁盘上有内容声道，但已经和当前流表对不上（加/删 AES67 流之后）：这次响应按对齐
+            // 之后的结果给，并**如实说明只在内存里**（GET 不落盘）。
+            reasons.insert(
+                "inputs.merge".to_string(),
+                format!(
+                    "矩阵输入已按当前 AES67 流表在内存里对齐（新增 {} 条、更新 {} 条、孤儿保留 {} 条、回收 {} 条）：GET 不写 model.json，下一次写入路由/通道时随整份模型落盘",
+                    merged.added, merged.updated, merged.orphaned, merged.removed
+                ),
+            );
+        }
         slots = Some(crate::model::content_slots(
             &model.content,
             &runtime.streams,
             runtime.input_channels,
         ));
-    } else if !model.content.is_empty() {
-        reasons.insert(
-            "inputs.slot".to_string(),
-            "运行期流表不可用（rt-host channels_status 拿不到）：inputs[].slot 与“孤儿”判定都依赖当前流表，这里一律 null（不编造槽位）；cell 的接线本身不受影响".to_string(),
-        );
+    } else {
+        if !model.content.is_empty() {
+            reasons.insert(
+                "inputs.slot".to_string(),
+                "运行期流表不可用（rt-host channels_status 拿不到）：inputs[].slot 与“孤儿”判定都依赖当前流表，这里一律 null（不编造槽位）；cell 的接线本身不受影响".to_string(),
+            );
+        }
+        if stored_content == 0 {
+            // 没有内容声道、运行期也不可用：说明为什么 inputs 是空的（不编造通道）。
+            let detail = runtime_reasons.get("runtime").cloned().unwrap_or_else(|| {
+                "the runtime format (block_frames/sample_rate/channels) is unknown".to_string()
+            });
+            reasons.insert(
+                "inputs".to_string(),
+                format!(
+                    "模型没有内容声道，且运行期流表不可用（{detail}）；不编造通道：等运行期可用后第一次写入路由时会按流表补齐并落盘"
+                ),
+            );
+        }
     }
     let model = &model;
     if model.cells.is_empty() {
@@ -2105,7 +2120,8 @@ mod tests {
     }
 
     /// 稳定 id 指向的流已经不在当前流表里：`slot` 为 null、`orphaned` 为 true，
-    /// cell 原样留着（绝不改指到别的通道）。
+    /// cell 原样留着（绝不改指到别的通道）。GET 会先把输入与当前流表在内存里对齐
+    /// （补出运行期总线上缺的那条），再逐条报身份/槽位/孤儿 —— 对齐只改这次响应，不落盘。
     #[test]
     fn an_input_without_a_live_slot_is_reported_as_an_orphan() {
         let (_dir, state) = state_with_shape("inputs-orphan", 2, 2);
@@ -2139,15 +2155,28 @@ mod tests {
         state.model().save(model).expect("save model");
         let body = compose(&state);
         let inputs = body["inputs"].as_array().expect("inputs");
-        assert_eq!(inputs.len(), 2, "{body}");
-        assert_eq!(inputs[0]["id"], json!("s:bus/0"));
-        assert_eq!(inputs[0]["slot"], json!(0));
-        assert_eq!(inputs[0]["orphaned"], json!(false));
-        assert_eq!(inputs[1]["id"], json!("s:239.69.5.5:5004/3"));
-        assert_eq!(inputs[1]["stream_key"], json!("239.69.5.5:5004"));
-        assert_eq!(inputs[1]["channel_in_stream"], json!(3));
-        assert_eq!(inputs[1]["slot"], Value::Null, "{body}");
-        assert_eq!(inputs[1]["orphaned"], json!(true), "{body}");
+        // GET 每次都按当前流表在内存里对齐：运行期合成总线是 2 格，所以补出 s:bus/1；
+        // 被 cell 引用、流已删的那条保留在最后并标孤儿（绝不是“只剩模型里那两条”）。
+        assert_eq!(inputs.len(), 3, "{body}");
+        let find = |id: &str| {
+            inputs
+                .iter()
+                .find(|input| input["id"] == json!(id))
+                .unwrap_or_else(|| panic!("input {id} missing: {body}"))
+        };
+        let live = find("s:bus/0");
+        assert_eq!(live["slot"], json!(0));
+        assert_eq!(live["orphaned"], json!(false));
+        let added = find("s:bus/1");
+        assert_eq!(added["slot"], json!(1));
+        assert_eq!(added["orphaned"], json!(false));
+        let gone = find("s:239.69.5.5:5004/3");
+        assert_eq!(gone["stream_key"], json!("239.69.5.5:5004"));
+        assert_eq!(gone["channel_in_stream"], json!(3));
+        assert_eq!(gone["slot"], Value::Null, "{body}");
+        assert_eq!(gone["orphaned"], json!(true), "{body}");
+        // 对齐只在内存里：磁盘上的模型仍然只有那 2 条（GET 绝不写 model.json）。
+        assert_eq!(state.model().reload().model.content.len(), 2);
         // 接线原样保留、没有改指。
         assert_eq!(body["cells"][0]["in_channel"], json!("s:239.69.5.5:5004/3"));
         assert_eq!(body["cells"][0]["out_channel"], json!("motu:1"));

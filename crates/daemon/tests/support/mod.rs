@@ -335,6 +335,7 @@ pub async fn spawn_with_speaker_test(
     let dir = Arc::new(TempStateDir::new("speaker-test"));
     let mut server = spawn_custom_with_speaker_test(
         dir.path(),
+        EngineConfig::default(),
         AuthConfig::for_tests(dir.path().to_path_buf()),
         None,
         None,
@@ -356,6 +357,7 @@ pub async fn spawn_with_speaker_test_and_calibration(
     let dir = Arc::new(TempStateDir::new("speaker-test-cal"));
     let mut server = spawn_custom_with_speaker_test(
         dir.path(),
+        EngineConfig::default(),
         AuthConfig::for_tests(dir.path().to_path_buf()),
         None,
         Some(service),
@@ -382,6 +384,7 @@ async fn spawn_custom(
 ) -> TestServer {
     spawn_custom_with_speaker_test(
         state_dir,
+        EngineConfig::default(),
         config,
         rt_status_file,
         calibration,
@@ -392,10 +395,43 @@ async fn spawn_custom(
     .await
 }
 
+/// 用临时状态目录 + **指定引擎宽度** + 注入控制通道启动服务（自动 setup/login）。
+///
+/// 默认测试引擎是 2 进 2 出（[`EngineConfig::default`]）；多流 AES67 的写路径按
+/// `EngineConfig.input_channels` 校验输入总线槽位（2ch@0-1 + 8ch@3-10 至少要 11 格），
+/// 所以这类测试必须显式指定真实宽度。
+pub async fn spawn_with_engine_and_link(engine: EngineConfig, link: Arc<HostLink>) -> TestServer {
+    let dir = Arc::new(TempStateDir::new("engine-link"));
+    let mut server = spawn_at_with_engine_and_link(dir.path(), engine, link).await;
+    server.owned_dir = Some(Arc::clone(&dir));
+    server.session = Some(bootstrap_session(&server).await);
+    server
+}
+
+/// 同 [`spawn_with_engine_and_link`]，但不自动登录。
+pub async fn spawn_at_with_engine_and_link(
+    state_dir: &Path,
+    engine: EngineConfig,
+    link: Arc<HostLink>,
+) -> TestServer {
+    spawn_custom_with_speaker_test(
+        state_dir,
+        engine,
+        AuthConfig::for_tests(state_dir.to_path_buf()),
+        None,
+        None,
+        Some(link),
+        None,
+        None,
+    )
+    .await
+}
+
 /// 同 spawn_custom，但可注入测试音运行时（T71：KHAEN_SPEAKER_TEST 配置 + 假墙钟）。
 #[allow(clippy::too_many_arguments)]
 async fn spawn_custom_with_speaker_test(
     state_dir: &Path,
+    engine: EngineConfig,
     config: AuthConfig,
     rt_status_file: Option<PathBuf>,
     calibration: Option<Arc<dyn CalibrationService>>,
@@ -406,7 +442,7 @@ async fn spawn_custom_with_speaker_test(
     // 先绑定端口，再构造 state：daemon.bind 必须是启动时解析的真实监听地址。
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
-    let mut state = DaemonState::new_with_auth(EngineConfig::default(), config)
+    let mut state = DaemonState::new_with_auth(engine, config)
         .expect("daemon state")
         .with_bind(addr);
     if let Some(rt_status_file) = rt_status_file {

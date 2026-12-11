@@ -10,6 +10,11 @@
 //!（输入流拓扑改变需要重启数据面；当前运行期多流热重配未实现）。
 //! 文件已保存但重启失败时返回 ok=false + saved=true，不冒充已生效。
 //!
+//! 保存成功后**同时**把模型里的内容声道按新配置对齐并随整份模型落盘
+//!（[`crate::model::sync_content_from_runtime`]）：数据面要重启才换流，但矩阵里的输入通道
+//! 不该等重启才出现（0.2.4 现场 2026-12-12：保存了 8ch 流，矩阵里仍然只有 2 条输入）。
+//! 回执的 `content_channels` 如实给出 persisted/total/added/... 与没落盘的原因。
+//!
 //! # GET /api/aes67/sap
 //! 懒启动 RFC 2974 SAP 监听（224.2.127.254:9875，可用 KHAEN_SAP_INTERFACE 指定接口），
 //! 返回发现的会话 + 从 SDP 解析出的输入描述符（khaen_aoip_aes67::input_profile）。
@@ -349,6 +354,20 @@ pub(crate) async fn put_input(State(state): State<Arc<DaemonState>>, body: Bytes
         };
         (hub.settings_path().display().to_string(), sha256, changed)
     };
+    // 设置文件已经落盘：控制面的“有哪些输入”立刻按新配置对齐（并随整份模型落盘）。
+    // 数据面要重启 rt-host 才换流，但矩阵里的输入通道不该等重启才出现；运行期格式/流表
+    // 拿不到或模型不可用时只如实说明原因，绝不编造通道（见 ContentSync::skipped 的各条原因）。
+    let sync_state = Arc::clone(&state);
+    let content_sync = match tokio::task::spawn_blocking(move || {
+        crate::model::sync_content_from_runtime(&sync_state)
+    })
+    .await
+    {
+        Ok(sync) => sync,
+        Err(join_error) => crate::model::ContentSync::skipped(format!(
+            "内容声道对齐任务失败（设置文件已保存，模型未改动）：{join_error}"
+        )),
+    };
     let mut body = json!({
         "schema": INPUT_SCHEMA,
         "ok": true,
@@ -361,6 +380,8 @@ pub(crate) async fn put_input(State(state): State<Arc<DaemonState>>, body: Bytes
         "config": serde_json::to_value(&settings).unwrap_or(Value::Null),
         "validation": { "ok": true, "errors": [] },
         "restart": Value::Null,
+        // 加法字段：这次保存让模型的内容声道发生了什么（有没有落盘、新增几条、回收几条）。
+        "content_channels": content_sync.to_json(),
         "reason": if apply { Value::Null } else { json!("apply=false: settings saved; restart rt-host to load them") },
     });
     if apply {
