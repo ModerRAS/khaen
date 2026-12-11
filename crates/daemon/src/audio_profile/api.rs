@@ -6,8 +6,10 @@
 //!   才退回首次运行默认 2.0。已存 profile 原样返回（并记录与通道模型的差异）+ validation +
 //!   capability（AES67 从 rt-host channels_status 只读推导；声卡输入按现有 MOTU 只读控制面探测）+
 //!   plan 摘要（lanes / enabled_outputs / dac_channels / graph_id）。拿不到的字段 null + reasons。
-//! - PUT /api/audio-profile：两阶段 prepare（校验+diff+一次性 token，不碰引擎）/ commit（原子落盘+
-//!   revision）/ abort（丢弃草稿）。结构性错误 400 bad_request（details.validation）。
+//! - PUT /api/audio-profile：两阶段 prepare（校验+diff+一次性 token，不碰引擎）/ commit（先写通道
+//!   模型的角色、再原子落盘 profile + revision；profile 写失败把模型回滚到操作前快照）/ abort（丢弃
+//!   草稿）。结构性错误 400 bad_request（details.validation）。commit 是「profile 与 model 角色
+//!   一致」的唯一入口（T330，实现见 audio_profile::sync）。
 //! - GET /api/device/inputs：声卡采集通道能力。ALSA capture 设备枚举已实现（`alsa_capture`
 //!   加法字段），但 ALSA 不给逐通道 analog/optical 角色，所以 `available:false` + reason，
 //!   不编通道列表；采样率能只读读到就如实给。
@@ -138,6 +140,9 @@ pub(crate) fn compose_profile_snapshot(state: &DaemonState) -> Value {
             // 已存 profile 是 audio-profile 应用路径生成方案的真实输入，apply 后再 GET 必须
             // 原样返回它（往返一致）；通道模型可能被 /api/channels 写过而与它分叉，这里只
             // 把差异写进 reasons，不用模型替换回读值（替换会破坏 apply -> GET 的往返）。
+            //
+            // T330 起两条写路径已经互相同步（commit 写 model 角色、PUT /api/channels/{id} 写回
+            // profile），所以正常流程走完这里不该再有差异；drift 只作兜底告警。
             note_model_drift(state, &saved.profile, &mut reasons);
             (Some(saved.profile.clone()), true, Some(saved.revision))
         }
@@ -249,6 +254,11 @@ fn model_readback(
 /// prepare/commit 写入，而通道模型由 /api/channels 写入，两条写路径可以各自变化。但回读主体
 /// 必须仍是已存 profile：它是 apply 生成方案的真实输入，apply 后再 GET 必须原样返回它。
 /// 因此这里不替换回读值，只把分叉如实报出来（否则差异被静默吞掉）。
+///
+/// T330 起两条写路径互相同步（commit 把 profile 角色写进模型、PUT /api/channels/{id} 把模型角色
+/// 写回 profile），所以正常流程走完后这里**不该再报警**：这条 reason 退化为兜底——只有回滚失败、
+/// 模型写失败、或同步覆盖不到的 DAC（模型比 profile 窄）才会出现。判据见
+/// [`super::sync::drift_dacs`]（与 commit 的同步规则同一套；设备通道数本身不算分叉，原因见那里）。
 fn note_model_drift(
     state: &DaemonState,
     saved: &AudioProfile,
@@ -262,33 +272,14 @@ fn note_model_drift(
     {
         return;
     }
-    let derived = AudioProfile::from_model(&snapshot.model);
-    let mut drifted: Vec<u16> = Vec::new();
-    for row in &saved.outputs {
-        match derived
-            .outputs
-            .iter()
-            .find(|candidate| candidate.dac == row.dac)
-        {
-            Some(candidate) => {
-                if candidate.role != row.role || candidate.enabled != row.enabled {
-                    drifted.push(row.dac);
-                }
-            }
-            // 模型里没有这一路（模型通道数更少）：只有已存 profile 把这一路启用时才算分叉。
-            None if row.enabled => drifted.push(row.dac),
-            None => {}
-        }
-    }
-    if drifted.is_empty() && saved.device_channels == derived.device_channels {
+    let drifted = super::sync::drift_dacs(&snapshot.model, saved);
+    if drifted.is_empty() {
         return;
     }
     reasons.insert(
         "profile.model_drift".to_string(),
         format!(
-            "the saved audio profile differs from the channel model on DAC(s) {drifted:?} and/or in the device channel count (saved {}, model {}); this readback reports the saved profile (the audio-profile apply path’s input) while /api/channels reports the model - reconcile the two before trusting either as the applied state",
-            saved.device_channels,
-            derived.device_channels
+            "the saved audio profile differs from the channel model on DAC(s) {drifted:?}; this readback reports the saved profile (the audio-profile apply path’s input) while /api/channels reports the model - reconcile the two before trusting either as the applied state (a normal commit writes the profile roles into the model and a channel role edit writes them back, so this warning means one of those two syncs did not complete)",
         ),
     );
 }
@@ -644,7 +635,11 @@ async fn prepare_profile(state: Arc<DaemonState>, object: Map<String, Value>) ->
     (StatusCode::OK, Json(body)).into_response()
 }
 
-/// 第二阶段：token 换草稿 -> 原子落盘 + revision+1。
+/// 第二阶段：token 换草稿 -> 同步通道模型角色 -> 原子落盘 profile + revision+1。
+///
+/// 事务与失败语义见 [`super::sync::commit_profile_atomic`]：先写 model 角色、后写 profile；
+/// model 写失败 -> profile 不写；profile 写失败 -> 把 model 回滚到操作前快照。任一步失败都返回
+/// 带 `details.stage` 的错误，绝不「profile 存了但 model 没同步」还报 200。
 async fn commit_profile(state: Arc<DaemonState>, object: Map<String, Value>) -> Response {
     let token = match token_field(&object) {
         Ok(token) => token,
@@ -657,22 +652,15 @@ async fn commit_profile(state: Arc<DaemonState>, object: Map<String, Value>) -> 
             .audio_profile()
             .take_draft(&token, Instant::now())
             .map_err(|error| ApiError::conflict(error.code(), error.message()))?;
-        let validation = draft.profile.validate();
-        if !validation.ok() {
-            return Err(ApiError::bad_request(
-                "the prepared audio profile is structurally invalid: see details.validation",
-            )
-            .with_detail("validation", validation.to_json()));
-        }
-        let saved = worker
-            .audio_profile()
-            .save(draft.profile.clone(), &now_rfc)
-            .map_err(ApiError::internal)?;
-        Ok(saved)
+        // 在途模型写标记：启动下发（startup_apply）据此跳过，不会拿启动瞬间的旧快照把这次
+        // 刚写入的角色盖回去（与 model::apply_candidate 同一套守卫）。
+        let _write_in_flight = worker.model().begin_write();
+        super::sync::commit_profile_atomic(worker.audio_profile(), worker.model(), draft, &now_rfc)
     })
     .await;
     match result {
-        Ok(Ok(saved)) => {
+        Ok(Ok(committed)) => {
+            let saved = committed.saved;
             let body = json!({
                 "ok": true,
                 "applied": true,
@@ -680,6 +668,7 @@ async fn commit_profile(state: Arc<DaemonState>, object: Map<String, Value>) -> 
                 "profile": saved.profile.to_json(),
                 "revision": saved.revision,
                 "saved_at": saved.saved_at,
+                "model_sync": committed.sync.to_json(committed.model_written),
             });
             (StatusCode::OK, Json(body)).into_response()
         }

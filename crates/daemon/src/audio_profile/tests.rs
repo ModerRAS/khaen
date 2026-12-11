@@ -1204,3 +1204,483 @@ fn empty_output_profile_refuses_plan_generation() {
         "{error}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// T330：profile 角色 ⇄ 通道模型同步（commit 事务 / channels 写回 / drift 兜底）
+// ---------------------------------------------------------------------------
+
+use std::sync::Mutex;
+
+use crate::model::store::{Snapshot, StoreError};
+use crate::model::Model as SyncModel;
+use crate::model::ModelStore;
+
+use super::sync::ChannelModelPort;
+use super::sync::{
+    apply_profile_roles, commit_profile_atomic, drift_dacs, reconcile_saved_profile,
+};
+
+/// 可注入失败的模型端口：包一层真实 ModelStore（照样落盘，便于断言磁盘结果），
+/// 按 1-based 序号让第 N 次 save 失败（不碰真实磁盘坏道、不加环境变量开关）。
+struct ScriptedModelPort {
+    store: ModelStore,
+    attempts: Mutex<usize>,
+    fail_on: Vec<usize>,
+    saved: Mutex<Vec<SyncModel>>,
+    profile_path: Option<PathBuf>,
+    profile_existed_at_save: Mutex<Vec<bool>>,
+}
+
+impl ScriptedModelPort {
+    fn new(store: ModelStore) -> Self {
+        Self {
+            store,
+            attempts: Mutex::new(0),
+            fail_on: Vec::new(),
+            saved: Mutex::new(Vec::new()),
+            profile_path: None,
+            profile_existed_at_save: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// 第 N 次 save（1-based）返回失败。
+    fn failing_on(store: ModelStore, indices: &[usize]) -> Self {
+        let mut port = Self::new(store);
+        port.fail_on = indices.to_vec();
+        port
+    }
+
+    /// 记录每次 save 时 profile 文件是否已经存在（验证「先 model、后 profile」的顺序）。
+    fn watch_profile(mut self, path: PathBuf) -> Self {
+        self.profile_path = Some(path);
+        self
+    }
+
+    fn saved_models(&self) -> Vec<SyncModel> {
+        self.saved.lock().expect("port").clone()
+    }
+
+    fn profile_existed_at_save(&self) -> Vec<bool> {
+        self.profile_existed_at_save.lock().expect("port").clone()
+    }
+}
+
+impl ChannelModelPort for ScriptedModelPort {
+    fn snapshot(&self) -> Snapshot {
+        self.store.snapshot()
+    }
+
+    fn save(&self, model: SyncModel) -> Result<SyncModel, StoreError> {
+        let attempt = {
+            let mut attempts = self.attempts.lock().expect("port");
+            *attempts += 1;
+            *attempts
+        };
+        self.saved.lock().expect("port").push(model.clone());
+        if let Some(path) = &self.profile_path {
+            self.profile_existed_at_save
+                .lock()
+                .expect("port")
+                .push(path.exists());
+        }
+        if self.fail_on.contains(&attempt) {
+            return Err(StoreError::Io(format!(
+                "injected model save failure #{attempt}"
+            )));
+        }
+        self.store.save(model)
+    }
+}
+
+/// 拿一份已经 take 出草稿槽的 draft（与 PUT stage=commit 走同一份数据）。
+fn taken_draft(
+    store: &super::store::AudioProfileStore,
+    profile: &AudioProfile,
+) -> super::store::PendingProfileDraft {
+    let draft = store.put_draft(
+        profile.clone(),
+        ProfileDiff::default(),
+        Instant::now(),
+        "2026-12-12T00:00:00Z",
+    );
+    store
+        .take_draft(&draft.token, Instant::now())
+        .expect("take draft")
+}
+
+/// 指定设备宽度 + 启用行（角色）的 profile。
+fn profile_with_roles(device_channels: u16, roles: &[(u16, &str)]) -> AudioProfile {
+    let outputs: Vec<Value> = roles
+        .iter()
+        .map(|(dac, role)| json!({ "dac": dac, "enabled": true, "role": role }))
+        .collect();
+    AudioProfile::parse(&json!({
+        "device": { "channels": device_channels },
+        "outputs": outputs,
+    }))
+    .expect("parse profile")
+}
+
+#[test]
+fn commit_writes_the_profile_roles_into_the_channel_model_before_the_profile_file() {
+    let (state, _dir) = readback_state("sync-commit");
+    state
+        .model()
+        .save(model_with_roles(&[(0, "L"), (1, "R")]))
+        .expect("save model");
+    let profile = profile_with_roles(DEVICE_CHANNELS, &[(0, "L"), (1, "R"), (2, "C"), (3, "Ls")]);
+    let store = state.audio_profile();
+    let port = ScriptedModelPort::new(state.model().clone()).watch_profile(store.file_path());
+    let draft = taken_draft(store, &profile);
+    let committed =
+        commit_profile_atomic(store, &port, draft, "2026-12-12T00:00:01Z").expect("commit");
+
+    assert_eq!(committed.saved.revision, 1);
+    assert!(committed.model_written);
+    assert_eq!(committed.sync.changed_dacs(), vec![2, 3]);
+    // 落盘后的 model.json 角色 == 刚保存的 profile 角色（重启后 startup_apply 按它下发）。
+    state.model().reload();
+    let model = state.model().snapshot().model;
+    assert_eq!(
+        model.channel_at(2).and_then(|c| c.role.clone()),
+        Some("C".to_string())
+    );
+    assert_eq!(
+        model.channel_at(3).and_then(|c| c.role.clone()),
+        Some("Ls".to_string())
+    );
+    assert_eq!(model.channel_at(4).and_then(|c| c.role.clone()), None);
+    // 顺序：写 model 的时候 profile 文件还不存在（先 model、后 profile）。
+    assert_eq!(port.profile_existed_at_save(), vec![false]);
+    // 正常流程走完后 GET 不再报 drift（兜底告警必须为空）。
+    let body = super::api::compose_profile_snapshot(&state);
+    assert!(
+        body["reasons"].get("profile.model_drift").is_none(),
+        "{}",
+        body["reasons"]
+    );
+    assert_eq!(body["saved"], json!(true));
+}
+
+#[test]
+fn commit_does_not_rewrite_the_model_when_the_roles_already_match() {
+    let (state, _dir) = readback_state("sync-noop");
+    state
+        .model()
+        .save(model_with_roles(&[(0, "L"), (1, "R")]))
+        .expect("save model");
+    let store = state.audio_profile();
+    let port = ScriptedModelPort::new(state.model().clone());
+    let draft = taken_draft(store, &default_profile());
+    let committed =
+        commit_profile_atomic(store, &port, draft, "2026-12-12T00:00:01Z").expect("commit");
+    assert!(!committed.model_written);
+    assert!(
+        port.saved_models().is_empty(),
+        "角色没变就不该重写 model.json"
+    );
+    assert_eq!(committed.saved.profile, default_profile());
+}
+
+#[test]
+fn commit_creates_the_model_skeleton_when_no_model_exists() {
+    let (state, _dir) = readback_state("sync-skeleton");
+    assert!(!state.model().snapshot().exists);
+    let profile = profile_with_roles(DEVICE_CHANNELS, &[(0, "L"), (1, "R"), (2, "C")]);
+    let store = state.audio_profile();
+    let port = ScriptedModelPort::new(state.model().clone());
+    let draft = taken_draft(store, &profile);
+    let committed =
+        commit_profile_atomic(store, &port, draft, "2026-12-12T00:00:01Z").expect("commit");
+    assert!(committed.model_written);
+    assert!(committed.sync.created_skeleton);
+    state.model().reload();
+    let model = state.model().snapshot().model;
+    assert_eq!(model.dac_channels, DEVICE_CHANNELS);
+    assert_eq!(model.channels.len(), usize::from(DEVICE_CHANNELS));
+    assert_eq!(
+        model.channel_at(2).and_then(|c| c.role.clone()),
+        Some("C".to_string())
+    );
+}
+
+#[test]
+fn a_model_write_failure_leaves_the_profile_unsaved_and_the_model_untouched() {
+    let (state, _dir) = readback_state("sync-model-fail");
+    state
+        .model()
+        .save(model_with_roles(&[(0, "L"), (1, "R")]))
+        .expect("save model");
+    let profile = profile_with_roles(DEVICE_CHANNELS, &[(0, "L"), (1, "R"), (2, "C")]);
+    let store = state.audio_profile();
+    let port = ScriptedModelPort::failing_on(state.model().clone(), &[1]);
+    let draft = taken_draft(store, &profile);
+    let error = commit_profile_atomic(store, &port, draft, "2026-12-12T00:00:01Z")
+        .expect_err("model 写失败必须报错");
+    assert_eq!(
+        error.status(),
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(error.code(), "internal_error");
+    assert!(
+        !store.file_path().exists(),
+        "profile 不能在 model 失败后落盘"
+    );
+    state.model().reload();
+    let model = state.model().snapshot().model;
+    assert_eq!(model.channel_at(2).and_then(|c| c.role.clone()), None);
+    // 只尝试过一次 model 写（没有 profile 写、没有回滚）。
+    assert_eq!(port.saved_models().len(), 1);
+}
+
+#[test]
+fn a_profile_write_failure_rolls_the_channel_model_back() {
+    let (state, _dir) = readback_state("sync-profile-fail");
+    state
+        .model()
+        .save(model_with_roles(&[(0, "L"), (1, "R")]))
+        .expect("save model");
+    let profile = profile_with_roles(DEVICE_CHANNELS, &[(0, "L"), (1, "R"), (2, "C")]);
+    let store = state.audio_profile();
+    // profile 落盘必失败：把目标路径变成目录（rename 到目录在 Windows/Linux 都失败）。
+    std::fs::create_dir_all(store.file_path()).expect("make profile path unusable");
+    let port = ScriptedModelPort::new(state.model().clone());
+    let draft = taken_draft(store, &profile);
+    let error = commit_profile_atomic(store, &port, draft, "2026-12-12T00:00:01Z")
+        .expect_err("profile 写失败必须报错");
+    assert_eq!(
+        error.status(),
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    // 两次 model 写：先写新角色、再回滚成操作前快照。
+    let saves = port.saved_models();
+    assert_eq!(saves.len(), 2, "先写 model、失败后回滚 model");
+    assert_eq!(
+        saves[0].channel_at(2).and_then(|c| c.role.clone()),
+        Some("C".to_string())
+    );
+    assert_eq!(
+        saves[1].channel_at(2).and_then(|c| c.role.clone()),
+        None,
+        "回滚必须写回操作前的角色"
+    );
+    // 磁盘上的 model.json 已经回到操作前（不是只回滚内存缓存）。
+    state.model().reload();
+    let model = state.model().snapshot().model;
+    assert_eq!(model.channel_at(2).and_then(|c| c.role.clone()), None);
+    assert_eq!(
+        model.channel_at(0).and_then(|c| c.role.clone()),
+        Some("L".to_string())
+    );
+}
+
+#[test]
+fn a_failed_model_rollback_is_reported_as_a_split_state() {
+    let (state, _dir) = readback_state("sync-rollback-fail");
+    state
+        .model()
+        .save(model_with_roles(&[(0, "L"), (1, "R")]))
+        .expect("save model");
+    let profile = profile_with_roles(DEVICE_CHANNELS, &[(0, "L"), (1, "R"), (2, "C")]);
+    let store = state.audio_profile();
+    std::fs::create_dir_all(store.file_path()).expect("make profile path unusable");
+    // 第 1 次（写角色）成功、第 2 次（回滚）失败。
+    let port = ScriptedModelPort::failing_on(state.model().clone(), &[2]);
+    let draft = taken_draft(store, &profile);
+    let error = commit_profile_atomic(store, &port, draft, "2026-12-12T00:00:01Z")
+        .expect_err("回滚失败也必须报错");
+    assert_eq!(
+        error.status(),
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(port.saved_models().len(), 2);
+    // 回滚失败：model.json 留着新角色，profile 没写 —— 分叉由 GET 的 drift 告警兜底。
+    state.model().reload();
+    let model = state.model().snapshot().model;
+    assert_eq!(
+        model.channel_at(2).and_then(|c| c.role.clone()),
+        Some("C".to_string())
+    );
+    let saved = AudioProfile::default();
+    assert_eq!(
+        drift_dacs(&model, &saved),
+        vec![2],
+        "回滚失败后的分叉必须被 drift 判据抓到"
+    );
+}
+
+#[test]
+fn commit_refuses_a_profile_that_needs_dacs_the_model_does_not_have() {
+    let (state, _dir) = readback_state("sync-uncovered");
+    // 模型只有 4 路（运行期设备的真实宽度），profile 声明 8 路并启用 DAC6。
+    let mut model = model_with_roles(&[(0, "L"), (1, "R")]);
+    model.dac_channels = 4;
+    model.ensure_channels();
+    state.model().save(model).expect("save model");
+    let profile = profile_with_roles(8, &[(0, "L"), (1, "R"), (6, "C")]);
+    let store = state.audio_profile();
+    let port = ScriptedModelPort::new(state.model().clone());
+    let draft = taken_draft(store, &profile);
+    let error = commit_profile_atomic(store, &port, draft, "2026-12-12T00:00:01Z")
+        .expect_err("模型写不下的 DAC 必须拒绝，不能假成功");
+    assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
+    assert_eq!(error.code(), "model_structure_mismatch");
+    // 拒绝发生在任何写入之前：model 与 profile 都保持操作前状态。
+    assert!(port.saved_models().is_empty(), "拒绝时不能写 model");
+    assert!(!store.file_path().exists(), "拒绝时不能写 profile");
+}
+
+#[test]
+fn commit_clears_model_roles_outside_the_profiles_device_width() {
+    let (state, _dir) = readback_state("sync-clear");
+    state
+        .model()
+        .save(model_with_roles(&[(0, "L"), (1, "R"), (20, "Ls")]))
+        .expect("save model");
+    // 设备只有 8 路：DAC20 在 profile 的世界里不存在。
+    let profile = profile_with_roles(8, &[(0, "L"), (1, "R")]);
+    let store = state.audio_profile();
+    let port = ScriptedModelPort::new(state.model().clone());
+    let draft = taken_draft(store, &profile);
+    let committed =
+        commit_profile_atomic(store, &port, draft, "2026-12-12T00:00:01Z").expect("commit");
+    assert_eq!(committed.sync.cleared_dacs(), vec![20]);
+    state.model().reload();
+    let model = state.model().snapshot().model;
+    assert_eq!(model.channel_at(20).and_then(|c| c.role.clone()), None);
+    assert!(drift_dacs(&model, &committed.saved.profile).is_empty());
+    let body = super::api::compose_profile_snapshot(&state);
+    assert!(
+        body["reasons"].get("profile.model_drift").is_none(),
+        "{}",
+        body["reasons"]
+    );
+}
+
+#[test]
+fn apply_profile_roles_writes_the_custom_label_into_the_channel_name() {
+    let profile = AudioProfile::parse(&json!({
+        "device": { "channels": 4 },
+        "outputs": [
+            { "dac": 0, "enabled": true, "role": "L",
+              "custom_label": null },
+            { "dac": 1, "enabled": true, "role": "R" },
+            { "dac": 2, "enabled": true, "role": "Custom", "custom_label": "左后补声" },
+        ],
+    }))
+    .expect("parse");
+    let mut model = model_with_roles(&[(0, "L"), (1, "R")]);
+    let sync = apply_profile_roles(&mut model, &profile);
+    assert_eq!(sync.changed_dacs(), vec![2]);
+    let channel = model.channel_at(2).expect("dac 2");
+    assert_eq!(channel.role.as_deref(), Some("Custom"));
+    assert_eq!(channel.name, "左后补声");
+    // 回读：Custom 的 label 来自 name，不写就变成「Custom 没有 label」（非法 profile）。
+    let (derived, reasons) = AudioProfile::from_model_with_reasons(&model);
+    assert_eq!(derived.outputs[2].role, SpeakerRole::Custom);
+    assert_eq!(derived.outputs[2].custom_label.as_deref(), Some("左后补声"));
+    assert!(!reasons.contains_key("profile.outputs[2].custom_label"));
+}
+
+#[test]
+fn reconcile_writes_the_model_roles_back_into_the_saved_profile() {
+    let (state, _dir) = readback_state("sync-reconcile");
+    let store = state.audio_profile();
+    store
+        .save(default_profile(), "2026-12-11T00:00:00Z")
+        .expect("save profile");
+    let model = model_with_roles(&[(0, "L"), (1, "C")]);
+    let outcome = reconcile_saved_profile(store, &model, "2026-12-11T00:00:01Z");
+    assert_eq!(outcome.state, "updated");
+    assert_eq!(outcome.changed_dacs, vec![1]);
+    assert_eq!(outcome.revision, Some(2));
+    assert!(outcome.reasons.is_empty(), "{:?}", outcome.reasons);
+    let saved = store.load().expect("load").expect("saved");
+    assert_eq!(saved.profile.outputs[1].role, SpeakerRole::C);
+    assert!(saved.profile.outputs[1].enabled);
+    assert_eq!(saved.profile.outputs[0].role, SpeakerRole::L);
+    // 写回之后 GET 的回读与模型一致（drift 判据为空）。
+    assert!(drift_dacs(&model, &saved.profile).is_empty());
+}
+
+#[test]
+fn reconcile_is_a_no_op_when_the_saved_profile_already_matches_the_model() {
+    let (state, _dir) = readback_state("sync-reconcile-noop");
+    let store = state.audio_profile();
+    store
+        .save(default_profile(), "2026-12-11T00:00:00Z")
+        .expect("save profile");
+    let before = std::fs::read(store.file_path()).expect("read profile");
+    let outcome = reconcile_saved_profile(
+        store,
+        &model_with_roles(&[(0, "L"), (1, "R")]),
+        "2026-12-11T00:00:01Z",
+    );
+    assert_eq!(outcome.state, "unchanged");
+    assert!(outcome.changed_dacs.is_empty());
+    assert_eq!(outcome.revision, Some(1), "没改动就不该 bump revision");
+    assert_eq!(std::fs::read(store.file_path()).expect("read"), before);
+}
+
+#[test]
+fn reconcile_skips_a_profile_that_would_become_structurally_invalid() {
+    let (state, _dir) = readback_state("sync-reconcile-invalid");
+    let store = state.audio_profile();
+    store
+        .save(default_profile(), "2026-12-11T00:00:00Z")
+        .expect("save profile");
+    // 模型把所有角色清空 -> 写回会让 profile 变成「全部禁用」（结构性错误）。
+    let outcome = reconcile_saved_profile(store, &model_with_roles(&[]), "2026-12-11T00:00:01Z");
+    assert_eq!(outcome.state, "skipped");
+    assert!(outcome.changed_dacs.is_empty());
+    assert!(
+        outcome
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("invalid")),
+        "{:?}",
+        outcome.reasons
+    );
+    let saved = store.load().expect("load").expect("saved");
+    assert_eq!(saved.profile, default_profile(), "profile 文件不能改坏");
+}
+
+#[test]
+fn reconcile_reports_unknown_model_roles_instead_of_guessing() {
+    let (state, _dir) = readback_state("sync-reconcile-unknown");
+    let store = state.audio_profile();
+    store
+        .save(default_profile(), "2026-12-11T00:00:00Z")
+        .expect("save profile");
+    let outcome = reconcile_saved_profile(store, &model_with_roles(&[(0, "L"), (1, "SW-A")]), "t");
+    assert_eq!(outcome.state, "skipped");
+    assert!(
+        outcome.reasons.iter().any(|reason| reason.contains("SW-A")),
+        "{:?}",
+        outcome.reasons
+    );
+    let saved = store.load().expect("load").expect("saved");
+    assert_eq!(saved.profile.outputs[1].role, SpeakerRole::R, "不猜映射");
+}
+
+#[test]
+fn reconcile_reports_no_saved_profile_without_writing_anything() {
+    let (state, _dir) = readback_state("sync-reconcile-none");
+    let store = state.audio_profile();
+    let outcome = reconcile_saved_profile(store, &model_with_roles(&[(0, "L")]), "t");
+    assert_eq!(outcome.state, "no_saved_profile");
+    assert!(!store.file_path().exists());
+}
+
+#[test]
+fn drift_flags_model_roles_assigned_outside_the_profiles_device_width() {
+    let model = model_with_roles(&[(0, "L"), (1, "R"), (20, "Ls")]);
+    let wide = AudioProfile::for_device_channels(DEVICE_CHANNELS);
+    assert_eq!(drift_dacs(&model, &wide), vec![20]);
+    // 设备宽度 8 的 profile：DAC20 在 profile 之外，同样算分叉。
+    let narrow = profile_with_roles(8, &[(0, "L"), (1, "R")]);
+    assert_eq!(drift_dacs(&model, &narrow), vec![20]);
+    // 设备通道数本身（模型 22 vs profile 8）不算分叉。
+    let clean = model_with_roles(&[(0, "L"), (1, "R")]);
+    assert!(drift_dacs(&clean, &narrow).is_empty());
+}

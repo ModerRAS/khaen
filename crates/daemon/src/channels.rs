@@ -110,6 +110,12 @@ pub fn routes() -> Router<Arc<DaemonState>> {
 /// body 字段与 GET 的 attr 同名（前端拿到什么就能改什么）：
 /// $role$/$name$/$polarity$/$delay_ms$/$level_db$/$hpf_hz$/$hpf_type$/$lpf_hz$/$lpf_type$/$taps$/$mode$，
 /// 外加 $request_id$ 与 $expected_version$。缺省的字段保持不变。
+///
+/// T330：写成功后把模型角色写回已保存的 audio-profile（$profile_sync$ 段如实报结果），
+/// 否则下一次 GET /api/audio-profile 会继续报 $reasons.profile_model_drift$（save 路径与
+/// channels 路径各写各的，是用户「保存不了」的另一半）。写回失败不回滚模型：模型已经编译
+/// 下发，回滚会让 model.json 与正在运行的图分叉（正是要消灭的那类 bug）；失败在回执里点名，
+/// drift 告警仍在。
 pub(crate) async fn put_channel(
     State(state): State<Arc<DaemonState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -372,6 +378,13 @@ fn put_channel_sync(
     let _ = Hot::default();
     candidate.normalize();
     let applied = crate::model::apply_model(state, candidate)?;
+    // T330：模型角色写回已保存的 audio-profile（channels -> profile 方向）。失败不回滚模型
+    // （图已经换过，回滚 model.json 会造出「文件与运行图不一致」的另一种分叉），只如实上报。
+    let profile_sync = crate::audio_profile::sync::reconcile_saved_profile(
+        state.audio_profile(),
+        &applied.model,
+        &crate::status::rfc3339_utc(SystemTime::now()),
+    );
     let body = json!({
         "ok": true,
         "schema": SCHEMA,
@@ -386,6 +399,9 @@ fn put_channel_sync(
             .and_then(|channels| channels.iter().find(|channel| channel["id"] == json!(id)).cloned())
             .unwrap_or(Value::Null),
         "latency": applied.latency,
+        // 加法字段：这次角色写入是否已经同步进已保存的 audio-profile（没有已存 profile 时是
+        // no_saved_profile：GET /api/audio-profile 本来就按模型派生，不需要写回）。
+        "profile_sync": profile_sync.to_json(),
     });
     if let Some(value) = request_id {
         state.model().remember(&value, body.clone());

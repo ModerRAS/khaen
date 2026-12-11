@@ -604,3 +604,225 @@ async fn channels_exposes_speaker_and_input_roles_without_breaking_the_shape() {
     assert_eq!(input_roles[0]["channel"], json!(0));
     assert_eq!(input_roles[0]["role"], json!("L"));
 }
+// ---------------------------------------------------------------------------
+// T330：commit 把 profile 角色同步进通道模型（消除「重启后布局退回旧值」）
+// ---------------------------------------------------------------------------
+
+/// 22 路 DAC 的 model.json 形状（每行角色显式给，便于断言）。
+fn model_document(roles: &[(u16, Value)]) -> Value {
+    let channels: Vec<Value> = (0..22)
+        .map(|index| {
+            let role = roles
+                .iter()
+                .find(|(dac, _)| *dac == index)
+                .map(|(_, role)| role.clone())
+                .unwrap_or(Value::Null);
+            json!({
+                "id": format!("motu:{index}"),
+                "sink_id": "motu",
+                "index": index,
+                "role": role,
+            })
+        })
+        .collect();
+    json!({
+        "schema": "khaen-model/v1",
+        "version": 3,
+        "dac_channels": 22,
+        "channels": channels,
+        "content_channels": [],
+        "cells": [],
+        "bass": { "relations": [], "crossovers": [] },
+    })
+}
+
+/// 读状态目录里的 model.json（不受 daemon 进程内缓存影响）。
+fn read_model_file(state_dir: &std::path::Path) -> Value {
+    let text = std::fs::read_to_string(state_dir.join("model.json")).expect("read model.json");
+    serde_json::from_str(&text).expect("parse model.json")
+}
+
+#[tokio::test]
+async fn commit_synchronizes_the_profile_roles_into_the_channel_model() {
+    let server = support::spawn().await;
+    let mut profile = default_profile_json();
+    profile["outputs"][2]["enabled"] = json!(true);
+    profile["outputs"][2]["role"] = json!("C");
+    let prepared = prepare(&server, &profile).await.json();
+    let token = prepared["token"].as_str().expect("token").to_string();
+    let committed = commit(&server, &token).await;
+    assert_eq!(committed.status, 200, "{}", committed.body_text());
+    let body = committed.json();
+    assert_eq!(body["model_sync"]["synced"], json!(true));
+    assert_eq!(body["model_sync"]["model_written"], json!(true));
+    assert_eq!(body["model_sync"]["changed_dacs"], json!([0, 1, 2]));
+    assert_eq!(body["model_sync"]["uncovered_dacs"], json!([]));
+    assert_eq!(body["model_sync"]["reason"], Value::Null);
+
+    // 磁盘上的 model.json 角色 == 刚保存 profile 的角色（重启后 startup_apply 按它下发）。
+    let model = read_model_file(&server.state_dir);
+    assert_eq!(model["channels"][0]["role"], json!("L"));
+    assert_eq!(model["channels"][1]["role"], json!("R"));
+    assert_eq!(model["channels"][2]["role"], json!("C"));
+    assert_eq!(model["channels"][3]["role"], Value::Null);
+
+    // 正常流程走完：GET 的回读里没有 drift 兜底告警。
+    let after = support::request(&server, "GET", PROFILE).await.json();
+    assert_eq!(after["profile"]["outputs"][2]["role"], json!("C"));
+    assert_eq!(after["saved"], json!(true));
+    assert!(
+        after["reasons"].get("profile.model_drift").is_none(),
+        "{}",
+        after["reasons"]
+    );
+    // GET /api/channels 的角色视图仍是同一份（两条读路径不分叉）。
+    let channels = support::request(&server, "GET", "/api/channels")
+        .await
+        .json();
+    assert_eq!(channels["speaker_roles"][2]["role"], json!("C"));
+    // 在途模型写标记必须释放（否则启动下发永远跳过模型）。
+    assert_eq!(server.state.model().writes_in_flight(), 0);
+}
+
+#[tokio::test]
+async fn commit_reports_a_channel_model_failure_and_does_not_save_the_profile() {
+    let server = support::spawn().await;
+    // model.json 路径不可用（目录）：commit 的第 1 步（写通道模型）必失败。
+    std::fs::create_dir(server.state_dir.join("model.json")).expect("make model.json unusable");
+    server.state.model().reload();
+    let prepared = prepare(&server, &default_profile_json()).await.json();
+    let token = prepared["token"].as_str().expect("token").to_string();
+    let response = commit(&server, &token).await;
+    assert_eq!(response.status, 500, "{}", response.body_text());
+    let body = response.json();
+    assert_eq!(body["error"]["code"], json!("internal_error"));
+    assert_eq!(body["error"]["details"]["stage"], json!("model"));
+    assert_eq!(body["error"]["details"]["profile_saved"], json!(false));
+    assert!(
+        !server.state_dir.join("audio-profile.json").exists(),
+        "model 没同步成功时 profile 不能落盘"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_profile_write_rolls_the_channel_model_back() {
+    let server = support::spawn().await;
+    // 操作前的模型：只有 DAC0=L、DAC1=R。
+    let before = model_document(&[(0, json!("L")), (1, json!("R"))]);
+    std::fs::write(
+        server.state_dir.join("model.json"),
+        serde_json::to_vec(&before).expect("encode model"),
+    )
+    .expect("write model.json");
+    server.state.model().reload();
+    // profile 落盘必失败（目标路径是目录）。
+    std::fs::create_dir(server.state_dir.join("audio-profile.json"))
+        .expect("make profile unusable");
+
+    let mut profile = default_profile_json();
+    profile["outputs"][2]["enabled"] = json!(true);
+    profile["outputs"][2]["role"] = json!("C");
+    let prepared = prepare(&server, &profile).await.json();
+    let token = prepared["token"].as_str().expect("token").to_string();
+    let response = commit(&server, &token).await;
+    assert_eq!(response.status, 500, "{}", response.body_text());
+    let body = response.json();
+    assert_eq!(body["error"]["details"]["stage"], json!("profile"));
+    assert_eq!(body["error"]["details"]["model_rolled_back"], json!(true));
+    assert_eq!(body["error"]["details"]["profile_saved"], json!(false));
+
+    // model.json 已经回滚到操作前（角色、版本都不变）。
+    let after = read_model_file(&server.state_dir);
+    assert_eq!(after["channels"][0]["role"], json!("L"));
+    assert_eq!(after["channels"][1]["role"], json!("R"));
+    assert_eq!(after["channels"][2]["role"], Value::Null);
+    assert_eq!(after["version"], json!(3));
+}
+
+#[tokio::test]
+async fn changing_a_channel_role_updates_the_saved_profile_readback() {
+    let server = support::spawn().await;
+    // 先存一份 2.0 的 profile。
+    let prepared = prepare(&server, &default_profile_json()).await.json();
+    let token = prepared["token"].as_str().expect("token").to_string();
+    assert_eq!(commit(&server, &token).await.status, 200);
+
+    // 改 DAC1 的角色 R -> C（走既有模型写入路径，整图重编下发）。
+    let put = support::request_json(
+        &server,
+        "PUT",
+        "/api/channels/motu:1",
+        &json!({ "role": "C" }).to_string(),
+    )
+    .await;
+    assert_eq!(put.status, 200, "{}", put.body_text());
+    let body = put.json();
+    assert_eq!(body["profile_sync"]["state"], json!("updated"));
+    assert_eq!(body["profile_sync"]["changed_dacs"], json!([1]));
+    assert_eq!(body["profile_sync"]["updated"], json!(true));
+
+    // 下一次 GET 的 profile 回读反映模型，drift 兜底告警为空。
+    let after = support::request(&server, "GET", PROFILE).await.json();
+    assert_eq!(after["profile"]["outputs"][1]["role"], json!("C"));
+    assert_eq!(after["profile"]["outputs"][1]["enabled"], json!(true));
+    assert_eq!(after["revision"], json!(2));
+    assert!(
+        after["reasons"].get("profile.model_drift").is_none(),
+        "{}",
+        after["reasons"]
+    );
+}
+
+#[tokio::test]
+async fn commit_refuses_a_profile_that_needs_dacs_the_model_does_not_have() {
+    let server = support::spawn().await;
+    // 运行期设备只有 4 路：model.json 里也只有 4 行。
+    let model = model_document(&[(0, json!("L")), (1, json!("R"))]);
+    let mut model = model;
+    model["dac_channels"] = json!(4);
+    model["channels"] = json!(model["channels"]
+        .as_array()
+        .expect("channels")
+        .iter()
+        .take(4)
+        .cloned()
+        .collect::<Vec<_>>());
+    std::fs::write(
+        server.state_dir.join("model.json"),
+        serde_json::to_vec(&model).expect("encode model"),
+    )
+    .expect("write model.json");
+    server.state.model().reload();
+
+    // profile 声明 8 路并启用 DAC6：模型写不下这一路，commit 必须在写任何东西之前拒绝。
+    let profile = json!({
+        "schema": "khaen-audio-profile/v1",
+        "device": { "channels": 8 },
+        "outputs": [
+            { "dac": 0, "enabled": true, "role": "L" },
+            { "dac": 1, "enabled": true, "role": "R" },
+            { "dac": 6, "enabled": true, "role": "C" },
+        ],
+    });
+    let prepared = prepare(&server, &profile).await;
+    assert_eq!(prepared.status, 200, "{}", prepared.body_text());
+    let token = prepared.json()["token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+    let response = commit(&server, &token).await;
+    assert_eq!(response.status, 409, "{}", response.body_text());
+    let body = response.json();
+    assert_eq!(body["error"]["code"], json!("model_structure_mismatch"));
+    assert_eq!(body["error"]["details"]["stage"], json!("model"));
+    assert_eq!(body["error"]["details"]["uncovered_dacs"], json!([6]));
+    assert_eq!(body["error"]["details"]["profile_saved"], json!(false));
+    assert!(
+        !server.state_dir.join("audio-profile.json").exists(),
+        "拒绝时 profile 不能落盘"
+    );
+    // model.json 也没动（还是 4 行、版本不变）。
+    let after = read_model_file(&server.state_dir);
+    assert_eq!(after["dac_channels"], json!(4));
+    assert_eq!(after["channels"][0]["role"], json!("L"));
+}
