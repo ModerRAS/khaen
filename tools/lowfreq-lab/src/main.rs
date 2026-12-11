@@ -147,6 +147,10 @@ fn main() {
         run_banddecay(&args);
         return;
     }
+    if args.len() > 1 && args[1] == "csdfile" {
+        run_csdfile(&args);
+        return;
+    }
     if args.len() > 1 && args[1] == "seteq" {
         run_seteq(&args);
         return;
@@ -964,6 +968,67 @@ fn run_spec(args: &[String]) {
     }
 }
 
+// ===== 对单个 IR 文件算 CSD 并写 CSV（逐路出图用）=====
+fn run_csdfile(args: &[String]) {
+    let x = read_f64(&args[2]);
+    let outp = &args[3];
+    let w_len: usize = std::env::var("WLEN").ok().and_then(|s| s.parse().ok()).unwrap_or(2880);
+    let nfft = 32768usize;
+    let hop = (w_len / 3).max(960);
+    let nsl = 16usize;
+    let nf_bins = 32usize;
+    let f = Fft::new(nfft);
+    let freqs: Vec<f64> = (0..nf_bins)
+        .map(|k| 40.0 + k as f64 * (210.0 - 40.0) / (nf_bins - 1) as f64)
+        .collect();
+    let mut s = String::new();
+    s.push_str("time_ms,");
+    s.push_str(&freqs.iter().map(|v| format!("{:.1}", v)).collect::<Vec<String>>().join(","));
+    s.push('\n');
+    let mut mx = f64::NEG_INFINITY;
+    let mut rows: Vec<Vec<f64>> = Vec::new();
+    for si in 0..nsl {
+        let t0 = PRE + si * hop;
+        let mut buf = vec![0.0f64; nfft];
+        for i in 0..w_len {
+            let idx = t0 + i;
+            if idx < x.len() {
+                let w = 0.5 - 0.5 * (2.0 * PI * i as f64 / (w_len - 1) as f64).cos();
+                buf[i] = x[idx] * w;
+            }
+        }
+        let sp = f.forward_real(&buf);
+        let mut row = Vec::new();
+        for fq in &freqs {
+            let lo = fq / 2f64.powf(1.0 / 6.0);
+            let hi = fq * 2f64.powf(1.0 / 6.0);
+            let b0 = (lo * nfft as f64 / FS).ceil() as usize;
+            let b1 = ((hi * nfft as f64 / FS).floor() as usize).min(nfft / 2);
+            let mut acc = 0.0;
+            let mut c = 0usize;
+            for b in b0..=b1 {
+                acc += sp[b].0 * sp[b].0 + sp[b].1 * sp[b].1;
+                c += 1;
+            }
+            let v = 10.0 * (acc / c.max(1) as f64 + 1e-300).log10();
+            if v > mx {
+                mx = v;
+            }
+            row.push(v);
+        }
+        rows.push(row);
+    }
+    for (si, r) in rows.iter().enumerate() {
+        s.push_str(&format!("{:.0}", si as f64 * hop as f64 * 1000.0 / FS));
+        for v in r {
+            s.push_str(&format!(",{:.2}", v - mx));
+        }
+        s.push('\n');
+    }
+    std::fs::write(outp, s).ok();
+    println!("{} → {}（窗 {:.0} ms，{} 片）", args[2], outp, w_len as f64 * 1000.0 / FS, nsl);
+}
+
 // ===== 从实测响应设计"只修频响"的最小相位 FIR 均衡器（倒谱法）=====
 // 输入：求和响应的实测冲激响应 f64；输出：均衡 FIR f64
 // 做法：|H(f)| → 平滑 → 目标/实测 = C(f) → 限幅 → 最小相位实现（倒谱折叠）
@@ -1143,10 +1208,10 @@ fn run_irenv(args: &[String]) {
 fn run_waterfall(args: &[String]) {
     let outdir = format!("{}/out", ROOT);
     let sweep = read_npy_f64(&format!("{}/sweep_dec2.npy", ROOT));
-    let w_len = 2880usize; // 60 ms 汉宁窗
+    let w_len: usize = std::env::var("WLEN").ok().and_then(|s| s.parse().ok()).unwrap_or(2880); // 分析窗长（样本），可用 WLEN 覆盖
     let nfft = 32768usize; // df≈1.46 Hz，便于做 1/3 倍频程能量平均
-    let hop = 960usize; // 20 ms（REW 习惯：时间窗 300 ms）
-    let nsl = 16usize; // 0..300 ms
+    let hop = (w_len / 3).max(960); // 时间步 = 窗长/3
+    let nsl = 16usize;
     let nf_bins = 64usize;
     let f = Fft::new(nfft);
     let freqs: Vec<f64> = (0..nf_bins)
@@ -1192,6 +1257,10 @@ fn run_waterfall(args: &[String]) {
         let h = deconvolve(&mic, &sweep, FS, (38.0, 1100.0));
         let hb = bandpass(&h, 35.0, 230.0, 8193, FS); // 宽于分析带，避免截止滚降被当成深谷
         let (segs, _b) = split_seq(&hb);
+        // 逐路单独出 CSD（不求和）
+        for (lane, seg) in segs.iter().enumerate() {
+            write_f64(&format!("{}/lane_{}_{}.f64", outdir, tag, lane), seg);
+        }
         let mut sum = vec![0.0f64; SEG];
         for s in &segs {
             for i in 0..SEG {
@@ -1481,9 +1550,13 @@ fn run_mkseq(args: &[String]) {
     let calib = read_f64(&format!("{}/calib.f64", outdir));
     let gains = read_f64(&format!("{}/gain5.f64", outdir));
     let lift: f64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0.0);
-    let total = (SEQ_OFFS[4] * FS) as usize + sweep.len();
+    // 第 6 参数为 sim：5 只同时放（验证"一起响"的真实合成响应，而非线性叠加）
+    let sim = args.get(5).map(|s| s == "sim").unwrap_or(false);
+    let offs: [f64; 5] = if sim { [0.0; 5] } else { SEQ_OFFS };
+    let total = (offs.iter().cloned().fold(0.0f64, f64::max) * FS) as usize + sweep.len() + 16384;
     let mut chans = vec![vec![0.0f64; total]; 22];
-    println!("lane 起始时刻 {:?} s；总长 {:.2} s", SEQ_OFFS, total as f64 / FS);
+    println!("lane 起始时刻 {:?} s；总长 {:.2} s{}", offs, total as f64 / FS,
+             if sim { "（同时播放）" } else { "" });
     // 先把 5 路信号都算出来
     let mut sigs: Vec<Vec<f64>> = Vec::new();
     for i in 0..5 {
@@ -1539,7 +1612,7 @@ fn run_mkseq(args: &[String]) {
             10f64.powf((lvl + c_i - 14.0) / 20.0) / pk
         };
         let lv_i = 20.0 * (g0 * pk).log10();
-        let off = (SEQ_OFFS[i] * FS) as usize;
+        let off = (offs[i] * FS) as usize;
         for (j, v) in sig.iter().enumerate() {
             if off + j < total {
                 chans[SEQ_CH[i]][off + j] = v * g0;
@@ -1547,7 +1620,8 @@ fn run_mkseq(args: &[String]) {
         }
         println!("  lane{} → ch{}  峰值 {:.1} dBFS（含配平 {:+.1}）  时长 {:.2} s", i, SEQ_CH[i], lv_i, lv_i - lvl, sig.len() as f64 / FS);
     }
-    let p = format!("{}/play_seq_{}.wav", outdir, if use_filt { "filt" } else { "base" });
+    let p = format!("{}/play_seq_{}{}.wav", outdir,
+                    if use_filt { "filt" } else { "base" }, if sim { "_sim" } else { "" });
     write_wav22_multi(&p, &chans, 48000);
     println!("已写 {}", p);
 }
