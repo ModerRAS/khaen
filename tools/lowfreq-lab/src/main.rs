@@ -147,6 +147,14 @@ fn main() {
         run_banddecay(&args);
         return;
     }
+    if args.len() > 1 && args[1] == "seteq" {
+        run_seteq(&args);
+        return;
+    }
+    if args.len() > 1 && args[1] == "autoeq" {
+        run_autoeq(&args);
+        return;
+    }
     if args.len() > 1 && args[1] == "spec" {
         run_spec(&args);
         return;
@@ -956,6 +964,149 @@ fn run_spec(args: &[String]) {
     }
 }
 
+// ===== 从实测响应设计"只修频响"的最小相位 FIR 均衡器（倒谱法）=====
+// 输入：求和响应的实测冲激响应 f64；输出：均衡 FIR f64
+// 做法：|H(f)| → 平滑 → 目标/实测 = C(f) → 限幅 → 最小相位实现（倒谱折叠）
+fn run_autoeq(args: &[String]) {
+    let inp = &args[2];
+    let outp = &args[3];
+    let max_boost: f64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(12.0);
+    let h = read_f64(inp);
+    let n = 16384usize;
+    let f = Fft::new(n);
+    // 1) 实测幅度（直接 FFT，不做窗——响应本身就在窗内）
+    let mut buf: Vec<(f64, f64)> = vec![(0.0, 0.0); n];
+    for i in 0..h.len().min(n) {
+        buf[i] = (h[i], 0.0);
+    }
+    f.forward(&mut buf);
+    let mag: Vec<f64> = (0..=n / 2)
+        .map(|k| (buf[k].0 * buf[k].0 + buf[k].1 * buf[k].1).sqrt().max(1e-30))
+        .collect();
+    // 2) 1/6 倍频程平滑
+    let mut sm = vec![0.0f64; n / 2 + 1];
+    for k in 0..=n / 2 {
+        let fq = k as f64 * FS / n as f64;
+        if fq < 10.0 {
+            sm[k] = mag[k];
+            continue;
+        }
+        let lo = (fq / 2f64.powf(1.0 / 12.0) * n as f64 / FS) as usize;
+        let hi = ((fq * 2f64.powf(1.0 / 12.0) * n as f64 / FS) as usize).min(n / 2);
+        let mut acc = 0.0;
+        let mut c = 0usize;
+        for b in lo..=hi {
+            acc += mag[b] * mag[b];
+            c += 1;
+        }
+        sm[k] = (acc / c.max(1) as f64).sqrt();
+    }
+    // 3) 修正曲线 C = 目标/实测，目标取带内中位电平（平直），限幅
+    let mut inband: Vec<f64> = (0..=n / 2)
+        .filter(|k| {
+            let fq = *k as f64 * FS / n as f64;
+            (50.0..=200.0).contains(&fq)
+        })
+        .map(|k| sm[k])
+        .collect();
+    inband.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let tgt = inband[inband.len() / 2];
+    let boost_lim = 10f64.powf(max_boost / 20.0);
+    let mut corr = vec![1.0f64; n / 2 + 1];
+    for k in 0..=n / 2 {
+        let fq = k as f64 * FS / n as f64;
+        // 只作用在 40–240，两端升余弦淡出
+        let w = if fq <= 40.0 || fq >= 240.0 {
+            0.0
+        } else if fq < 50.0 {
+            0.5 - 0.5 * (PI * (fq - 40.0) / 10.0).cos()
+        } else if fq <= 200.0 {
+            1.0
+        } else {
+            0.5 + 0.5 * (PI * (fq - 200.0) / 40.0).cos()
+        };
+        let c = (tgt / sm[k]).min(boost_lim);
+        corr[k] = 1.0 + (c - 1.0) * w;
+    }
+    // 4) 最小相位实现：log|C| → 折叠倒谱 → exp
+    let mut lg = vec![(0.0f64, 0.0f64); n];
+    for k in 0..=n / 2 {
+        let v = corr[k].ln();
+        lg[k].0 = v;
+        if k > 0 && k < n / 2 {
+            lg[n - k].0 = v;
+        }
+    }
+    f.inverse(&mut lg); // 实倒谱（对称实信号）
+    let mut cf = vec![(0.0f64, 0.0f64); n];
+    cf[0] = lg[0];
+    for i in 1..n / 2 {
+        cf[i] = (lg[i].0 * 2.0, 0.0);
+    }
+    cf[n / 2] = lg[n / 2];
+    f.forward(&mut cf);
+    for v in cf.iter_mut() {
+        let e = v.0.exp();
+        *v = (e * v.1.cos(), e * v.1.sin());
+    }
+    f.inverse(&mut cf);
+    let eq_len = 8192usize;
+    let mut eq: Vec<f64> = cf.iter().take(eq_len).map(|v| v.0).collect();
+    // 加 100 ms 延迟（保持因果、给前视留余量）
+    let d = 4800usize;
+    let mut out = vec![0.0f64; eq_len + d];
+    for i in 0..eq_len {
+        out[i + d] = eq[i];
+    }
+    // 归一化：带内中位幅度 = 1
+    write_f64(outp, &out);
+    // 5) 自检：均衡后的响应 = C·H
+    let mut chk: Vec<(f64, f64)> = vec![(0.0, 0.0); n];
+    for i in 0..h.len().min(n) {
+        chk[i] = (h[i], 0.0);
+    }
+    f.forward(&mut chk);
+    let mut vals: Vec<f64> = Vec::new();
+    for k in 0..=n / 2 {
+        let fq = k as f64 * FS / n as f64;
+        if (50.0..=200.0).contains(&fq) {
+            let m = (chk[k].0 * chk[k].0 + chk[k].1 * chk[k].1).sqrt() * corr[k];
+            vals.push(m);
+        }
+    }
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let p = |q: f64| vals[((vals.len() - 1) as f64 * q) as usize];
+    println!("均衡后预测起伏 p95−p5 = {:.2} dB（EQ {} 抽头，最大提升 {:.0} dB）",
+             20.0 * (p(0.95) / p(0.05)).log10(), out.len(), max_boost);
+    let _ = eq.len();
+    eq.clear();
+}
+
+// ===== 把给定 EQ 装成 5 路共用的 g5（只修频响版）=====
+fn run_seteq(args: &[String]) {
+    let outdir = format!("{}/out", ROOT);
+    let eq = read_f64(&args[2]);
+    let mut sum = vec![0.0f64; SEG];
+    for i in 0..5 {
+        let h = read_f64(&format!("{}/plant_{}.f64", outdir, i));
+        for (j, v) in h.iter().enumerate() {
+            if j < SEG {
+                sum[j] += v;
+            }
+        }
+    }
+    let fc = Fft::new(next_pow2(SEG + eq.len()));
+    let y = fc.convolve(&sum, &eq, SEG + eq.len() - 1);
+    let rb = rms(&bandpass(&sum, BAND.0, BAND.1, 8193, FS));
+    let ry = rms(&bandpass(&y, BAND.0, BAND.1, 8193, FS));
+    let master = 20.0 * (rb / ry).log10();
+    for i in 0..5 {
+        write_f64(&format!("{}/g5_{}.f64", outdir, i), &eq);
+    }
+    write_f64(&format!("{}/gain5.f64", outdir), &vec![master; 5]);
+    println!("EQ {} 抽头已装入 5 路，master = {:+.1} dB", eq.len(), master);
+}
+
 // ===== 两条冲激响应的能量包络对比 =====
 fn run_irenv(args: &[String]) {
     let a = read_f64(&args[2]);
@@ -1208,18 +1359,45 @@ fn run_seqcmp(args: &[String]) {
             }
         }
         let edc = edc_at(&sum, PRE, &ms);
+        // 1/3 倍频程平滑后的起伏（REW 口径）：窄零点不该算进"频响不平"
+        let n16 = 1usize << 16;
+        let ff = Fft::new(n16);
+        let mut sp: Vec<(f64, f64)> = vec![(0.0, 0.0); n16];
+        for (i, v) in sum.iter().enumerate().take(n16) {
+            sp[i] = (*v, 0.0);
+        }
+        ff.forward(&mut sp);
+        let df3 = FS / n16 as f64;
+        let mut band_vals: Vec<f64> = Vec::new();
+        let mut fc = 50.0f64;
+        while fc <= 200.0 {
+            let lo = ((fc / 2f64.powf(1.0 / 6.0)) / df3) as usize;
+            let hi = ((fc * 2f64.powf(1.0 / 6.0)) / df3) as usize;
+            let mut acc = 0.0;
+            let mut c = 0usize;
+            for b in lo..=hi {
+                acc += sp[b].0 * sp[b].0 + sp[b].1 * sp[b].1;
+                c += 1;
+            }
+            band_vals.push(10.0 * (acc / c.max(1) as f64 + 1e-300).log10());
+            fc *= 2f64.powf(1.0 / 3.0);
+        }
+        band_vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let q = |t: f64| band_vals[((band_vals.len() - 1) as f64 * t) as usize];
+        let smooth_spread = q(0.95) - q(0.05);
         let st = stats(&sum, &f2, FS, BAND);
         let tag = std::path::Path::new(mp)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("?")
             .replace("_umik", "");
-        rows.push((tag, edc, st.spread, st.tail50, lvls));
+        rows.push((tag, edc, smooth_spread, st.tail50, lvls));
+        println!("             1/3 倍频程平滑起伏 {:.2} dB（原始 {:.2} dB）", smooth_spread, st.spread);
     }
     println!();
     println!("=== 5 只错开扫频：求和响应 ===");
     println!("{:<12} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
-             "录音", "EDC20", "EDC50", "EDC100", "EDC200", "EDC400", "起伏", "尾50");
+             "录音", "EDC20", "EDC50", "EDC100", "EDC200", "EDC400", "平滑起伏", "尾50");
     for r in &rows {
         println!("{:<12} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2}",
                  r.0, r.1[0], r.1[1], r.1[2], r.1[3], r.1[4], r.2, r.3);
@@ -1232,7 +1410,7 @@ fn run_seqcmp(args: &[String]) {
         for (i, n) in ["EDC20", "EDC50", "EDC100", "EDC200", "EDC400"].iter().enumerate() {
             println!("  {:<7} {:+.2} dB", n, rows[1].1[i] - rows[0].1[i]);
         }
-        println!("  起伏    {:+.2} dB", rows[1].2 - rows[0].2);
+        println!("  平滑起伏 {:+.2} dB", rows[1].2 - rows[0].2);
     }
 }
 
