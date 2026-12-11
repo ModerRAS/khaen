@@ -15,7 +15,11 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import RefreshButton from '@/components/RefreshButton.vue'
 import {
   AES67_INPUT_SCHEMA,
+  busSlotUsage,
+  classifyChannelResize,
   createAes67Api,
+  formatSlotRanges,
+  reportedStreamSlots,
   validateSettings,
   type Aes67Issue,
   type Aes67InputSettings,
@@ -183,26 +187,9 @@ function freeSlotCount(except: Aes67StreamSettings | null = null): number | null
   return free
 }
 
-/** 槽位列表压缩成区间文本：0–1, 3–10。 */
+/** 槽位列表压缩成区间文本（0–1, 3–10）；实现集中在 api/aes67.ts 便于单测。 */
 function rangeText(slots: readonly number[]): string {
-  const sorted = [...new Set(slots)].filter((slot) => Number.isInteger(slot)).sort((a, b) => a - b)
-  if (sorted.length === 0) return ''
-  const parts: string[] = []
-  let start = sorted[0]
-  let prev = sorted[0]
-  for (let index = 1; index <= sorted.length; index += 1) {
-    const slot = sorted[index]
-    if (slot !== undefined && slot === prev + 1) {
-      prev = slot
-      continue
-    }
-    parts.push(start === prev ? String(start) : start + '–' + String(prev))
-    if (slot !== undefined) {
-      start = slot
-      prev = slot
-    }
-  }
-  return parts.join(', ')
+  return formatSlotRanges(slots)
 }
 
 function streamLabel(stream: Aes67StreamSettings, index: number): string {
@@ -235,71 +222,68 @@ const usedSlotList = computed<number[]>(() => {
   return [...used].sort((a, b) => a - b)
 })
 
-const freeSlotList = computed<number[]>(() => {
-  const width = busWidth.value
-  if (width === null) return []
-  const used = new Set(usedSlotList.value)
-  const free: number[] = []
-  for (let slot = 0; slot < width; slot += 1) if (!used.has(slot)) free.push(slot)
-  return free
-})
-
 /** 自动/显式槽位模式：默认自动；后端 slot_source=explicit 或文件里已有 map 时进入显式。 */
 const advancedSlots = ref(false)
 
-/** 后端上报的每条流实际槽位（顺序与配置一致；未上报为 null）。 */
-const backendSlots = computed<(number[] | null)[]>(
-  () => (snapshot.value?.input_streams ?? []).map((item) => item.slots)
-)
+/**
+ * 后端上报的每条流实际槽位（顺序与配置一致）。
+ *
+ * 纪律：只读后端事实。未上报、形状不合法、或长度与声道数不符（草稿改了宽度还没保存）
+ * 一律给 null，由界面显示「未知（后端未上报）」——**绝不按流顺序拼接推算**槽位。
+ */
+const backendSlots = computed<(number[] | null)[]>(() => {
+  const reported = snapshot.value?.input_streams ?? []
+  return draft.streams.map((stream, index) => reportedStreamSlots(reported, index, stream.channels))
+})
 
-/** 自动模式下的确定性拼接：流内从 0 起，按流顺序接总线。只在后端未上报/本地改动后做预览。 */
-function autoConcatSlots(): number[][] {
-  let cursor = 0
-  return draft.streams.map((stream) => {
-    const count = Number.isFinite(stream.channels) && stream.channels > 0 ? Math.trunc(stream.channels) : 1
-    const slots = Array.from({ length: count }, (_, index) => cursor + index)
-    cursor += count
-    return slots
-  })
-}
+/** 自动模式下是否至少有一条流拿到了后端槽位（拿不到就整行隐藏总线总览，不编造）。 */
+const hasReportedSlots = computed(() => backendSlots.value.some((slots) => slots !== null))
 
-function draftDiffersFromSnapshot(): boolean {
+/** 草稿里有没有改过通道数（后端 slots 对应旧宽度，改过就提示"保存后由 daemon 重排"）。 */
+const channelsDirty = computed<boolean>(() => {
   const current = snapshot.value?.config
-  if (current === null || current === undefined) return true
+  if (current === null || current === undefined) return false
   if (current.streams.length !== draft.streams.length) return true
-  return current.streams.some((stream, index) => {
-    const item = draft.streams[index]
-    return stream.channels !== item.channels
-      || (stream.map === undefined) !== (item.map === undefined)
-  })
-}
+  return current.streams.some((stream, index) => stream.channels !== draft.streams[index]?.channels)
+})
 
-/** 某条流当前应显示的槽位：显式模式看草稿 map，自动模式优先用后端 slots，改动未保存时本地预览。 */
+/** 某条流显示的槽位：显式模式看草稿 map；自动模式只看后端 input_streams[].slots。 */
 function slotsFor(index: number): number[] | null {
   const stream = draft.streams[index]
   if (stream === undefined) return null
   if (advancedSlots.value) return stream.map ?? null
-  const backend = backendSlots.value[index]
-  if (backend !== undefined && backend !== null && !draftDiffersFromSnapshot()) {
-    return backend
-  }
-  return autoConcatSlots()[index] ?? null
+  return backendSlots.value[index] ?? null
 }
 
-/** 显示的是不是本地预览（后端未上报，或草稿改了还没保存）。 */
-const slotsArePreview = computed(() => {
-  if (advancedSlots.value) return false
-  return draftDiffersFromSnapshot() || backendSlots.value.every((slots) => slots === null)
-})
+/** 表格/参数区的槽位文本：自动模式带「占」，未上报如实说未知（不编造）。 */
+function slotCellText(index: number): string {
+  const slots = slotsFor(index)
+  if (slots === null) {
+    return advancedSlots.value ? t('common.dash') : t('aes67Page.slotUnknown')
+  }
+  const range = formatSlotRanges(slots)
+  if (range.length === 0) return t('common.dash')
+  return advancedSlots.value ? range : t('aes67Page.slotUsed', { range })
+}
 
-/** 「已用 0–1, 3–10 / 空闲 2, 11–21」；宽度未知时如实说明。 */
-const busUsageText = computed<string>(() => {
-  const width = busWidth.value
-  if (width === null) return t('aes67Page.busUsageUnknown')
+/**
+ * 「已用 0–1, 2–9 / 空闲 10–21」。
+ *
+ * 数据只取 input_streams[].slots（自动模式）或用户显式填的 map（显式模式）；
+ * 都拿不到就给 null，模板整行不渲染——不编造总线占用。
+ */
+const busUsageText = computed<string | null>(() => {
+  if (!advancedSlots.value && !hasReportedSlots.value) return null
+  const usage = busSlotUsage(busWidth.value, usedSlotList.value)
+  if (usage === null) {
+    // 总线宽度未知（/api/status 没上报）：仍能列出已用槽位，但绝不猜空闲区间
+    if (usedSlotList.value.length === 0) return null
+    return t('aes67Page.busUsageUsedOnly', { used: rangeText(usedSlotList.value) })
+  }
   return t('aes67Page.busUsage', {
-    bus: width,
-    used: rangeText(usedSlotList.value) || t('aes67Page.busNone'),
-    free: rangeText(freeSlotList.value) || t('aes67Page.busNone')
+    bus: usage.width,
+    used: rangeText(usage.used) || t('aes67Page.busNone'),
+    free: rangeText(usage.free) || t('aes67Page.busNone')
   })
 })
 
@@ -309,21 +293,50 @@ function setMap(stream: Aes67StreamSettings, slots: number[]): void {
   mapInputError.value = null
 }
 
-/** 改声道数：保留这条流自己的首槽位，只延长/截断，绝不重新找起点。 */
-function onChannelsChange(stream: Aes67StreamSettings, value: number | undefined): void {
-  const channels = typeof value === 'number' && Number.isFinite(value) ? Math.max(1, Math.trunc(value)) : 1
-  stream.channels = channels
+/** 通道数输入框的重挂计数：取消确认后强制重挂，避免 el-input-number 内部留着未提交值。 */
+const channelsFieldKey = ref(0)
+
+/**
+ * 改声道数：**先确认再改**（这是重点，不要静默改宽度）。
+ *
+ * - 变宽：新增 N 个输入，已有接线不变（cell 引用稳定 id，不受槽位移动影响）；
+ * - 变窄：移除 N 个输入，这些输入上的接线会被标记为 ⚠ 孤儿并保留；
+ * - 取消：草稿保持原样（连 map 也不动）。
+ */
+async function onChannelsChange(stream: Aes67StreamSettings, value: number | undefined): Promise<void> {
+  const previous = stream.channels
+  const next = typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(1, Math.min(8, Math.trunc(value)))
+    : previous
+  if (next === previous) return
+  const resize = classifyChannelResize(previous, next)
+  const message = resize.kind === 'widen'
+    ? t('aes67Page.confirmChannelsWiden', { count: resize.added })
+    : t('aes67Page.confirmChannelsNarrow', { count: resize.removed })
+  try {
+    await ElMessageBox.confirm(message, t('aes67Page.confirmChannelsTitle'), {
+      type: 'warning',
+      confirmButtonText: t('common.confirm'),
+      cancelButtonText: t('common.cancel')
+    })
+  } catch {
+    // 取消/关闭：不修改本地草稿，只把输入框重挂回原值
+    channelsFieldKey.value += 1
+    return
+  }
+  stream.channels = next
   mapInputError.value = null
   if (!advancedSlots.value) {
     mapDraftText.value = ''
     return
   }
-  if (stream.map !== undefined && stream.map.length === channels) {
+  // 显式模式：保留这条流自己的首槽位，只延长/截断，绝不重新找起点
+  if (stream.map !== undefined && stream.map.length === next) {
     mapDraftText.value = mapText(stream)
     return
   }
-  const start = stream.map !== undefined && stream.map.length > 0 ? stream.map[0] : (findFreeRun(channels, stream) ?? 0)
-  setMap(stream, Array.from({ length: channels }, (_, index) => start + index))
+  const start = stream.map !== undefined && stream.map.length > 0 ? stream.map[0] : (findFreeRun(next, stream) ?? 0)
+  setMap(stream, Array.from({ length: next }, (_, index) => start + index))
 }
 
 /** 输入框里的文本：非法字符立刻高亮（不静默丢弃），合法才写回草稿。 */
@@ -569,7 +582,10 @@ function relocateSelected(): void {
   ElMessage.success(t('aes67Page.relocated', { range: rangeText(stream.map ?? []) }))
 }
 
-/** 切到显式模式时用后端 slots（没有就本地拼接）初始化每条流的 map；切回自动模式就删掉 map。 */
+/**
+ * 切到显式模式：用后端上报的真实槽位预填每条流的 map；拿不到就留空（由用户填，不编造）。
+ * 切回自动模式：把 map 从草稿里删掉——提交时也省略（不是填空数组）。
+ */
 function onAdvancedToggle(enabled: boolean): void {
   advancedSlots.value = enabled
   mapInputError.value = null
@@ -578,10 +594,11 @@ function onAdvancedToggle(enabled: boolean): void {
     mapDraftText.value = ''
     return
   }
-  const auto = autoConcatSlots()
   draft.streams.forEach((stream, index) => {
-    if (stream.map === undefined) {
-      stream.map = backendSlots.value[index] ?? auto[index]
+    if (stream.map !== undefined) return
+    const reported = backendSlots.value[index]
+    if (reported !== null && reported !== undefined) {
+      stream.map = [...reported]
     }
   })
   const selected = selectedStream.value
@@ -727,14 +744,27 @@ async function save(apply: boolean): Promise<void> {
     const result = await api.putInput({ schema: draft.schema, streams }, apply)
     receipt.value = result
     if (result.saved) {
-      snapshot.value = await api.getInput()
+      // 回读对账：以 daemon 的真实快照为准，sha256 不一致就是没按预期落盘
+      const readback = await api.getInput()
+      snapshot.value = readback
+      if (readback.sha256 !== null && result.sha256.length > 0 && readback.sha256 !== result.sha256) {
+        error.value = t('aes67Page.readbackMismatch', { expected: result.sha256, actual: readback.sha256 })
+        ElMessage.error(error.value)
+        return
+      }
     }
     if (result.applied) {
       ElMessage.success(t('aes67Page.applied'))
     } else if (result.ok) {
       ElMessage.info(t('aes67Page.savedNotApplied'))
     } else {
-      ElMessage.error(result.reason ?? t('aes67Page.applyFailed'))
+      // 后端拒绝（例如总宽超上限）：原样显示 daemon 的 reason / validation errors，
+      // 不吞成「保存失败」。daemon 的 message 里带「已用 N / 上限 M」。
+      const detail = result.reason
+        ?? (result.validation.errors.length > 0 ? result.validation.errors.join('; ') : null)
+        ?? t('aes67Page.applyFailed')
+      error.value = detail
+      ElMessage.error(detail)
     }
   } catch (cause) {
     // daemon 的跨流冲突等错误原样显示（code + message），不吞成通用错误
@@ -749,10 +779,26 @@ async function save(apply: boolean): Promise<void> {
 
 const applyAllowed = computed(() => snapshot.value?.apply.allowed === true)
 
-/** 本地校验不通过就禁用「保存并应用」，不把越界映射发给 daemon。 */
-const applyBlocked = computed(
-  () => saving.value || !applyAllowed.value || validationErrors.value.length > 0
-)
+/** 本地校验不通过就禁用写按钮，不把越界映射发给 daemon。 */
+const formInvalid = computed(() => validationErrors.value.length > 0)
+
+/**
+ * 「仅保存（不重启）」：**永远可用**（除保存中/表单非法），不受 apply.allowed 限制。
+ * 默认部署（没有 KHAEN_ALLOW_RESTART=1）下这是唯一能落盘的入口。
+ */
+const saveOnlyBlocked = computed(() => saving.value || formInvalid.value)
+
+/** 「应用（热重配）」：除了表单合法，还要 daemon 允许自动重启 rt-host。 */
+const applyBlocked = computed(() => saving.value || !applyAllowed.value || formInvalid.value)
+
+/** 应用按钮被后端能力挡住时，按钮旁必须写明 daemon 给的原因（不写"未知"当已知）。 */
+const applyDisabledReason = computed<string | null>(() => {
+  if (applyAllowed.value) return null
+  const reason = snapshot.value?.apply.reason ?? null
+  return t('aes67Page.applyDisabledReason', {
+    reason: reason !== null && reason.length > 0 ? reason : t('aes67Page.applyDisabledReasonUnknown')
+  })
+})
 
 </script>
 
@@ -789,6 +835,7 @@ const applyBlocked = computed(
         </div>
       </div>
 
+      <div class="table-scroll">
       <table class="k-table streams">
         <thead>
           <tr>
@@ -814,7 +861,7 @@ const applyBlocked = computed(
             <td class="k-mono">{{ stream.payload_type }}</td>
             <td class="k-mono">{{ stream.channels }}</td>
             <td class="k-mono" :class="{ 'slot-bad': advancedSlots && streamProblem(stream) !== null }">
-              {{ rangeText(slotsFor(index) ?? []) || t('common.dash') }}
+              {{ slotCellText(index) }}
             </td>
             <td>
               <span class="k-chip" :class="{ on: streamOnline(stream) }">
@@ -827,10 +874,11 @@ const applyBlocked = computed(
           </tr>
         </tbody>
       </table>
+      </div>
 
       <div class="k-between foot k-small">
-        <span class="bus-usage">{{ busUsageText }}</span>
-        <span v-if="slotsArePreview" class="slot-preview">{{ t('aes67Page.slotPreviewHint') }}</span>
+        <span v-if="busUsageText !== null" class="bus-usage">{{ busUsageText }}</span>
+        <span v-if="!advancedSlots && channelsDirty" class="slot-preview">{{ t('aes67Page.slotPreviewHint') }}</span>
         <span v-else-if="selectedConflict !== null" class="conflict-note">{{ t('aes67Page.conflictHint') }}</span>
       </div>
       <div class="k-between foot k-small k-dim">
@@ -868,6 +916,7 @@ const applyBlocked = computed(
             <label>
               <span>{{ t('aes67Page.channels') }}</span>
               <el-input-number
+                :key="'channels-' + selectedIndex + '-' + channelsFieldKey"
                 :model-value="selectedStream.channels"
                 :min="1"
                 :max="8"
@@ -907,11 +956,17 @@ const applyBlocked = computed(
             <button class="k-btn primary" type="button" :disabled="applyBlocked" @click="save(true)">
               {{ saving ? t('common.loading') : t('aes67Page.applyHot') }}
             </button>
+            <button class="k-btn ghost" type="button" :disabled="saveOnlyBlocked" @click="save(false)">
+              {{ saving ? t('common.loading') : t('aes67Page.saveOnly') }}
+            </button>
             <button class="k-btn ghost" type="button" :disabled="draft.streams.length <= 1" @click="removeSelected">
               {{ t('aes67Page.removeThis') }}
             </button>
             <span v-if="draftChanged" class="k-small k-dim">{{ t('aes67Page.unsaved') }}</span>
           </div>
+          <p v-if="applyDisabledReason !== null" class="k-small k-dim apply-reason" role="status">
+            {{ applyDisabledReason }}
+          </p>
         </template>
       </div>
 
@@ -989,6 +1044,14 @@ const applyBlocked = computed(
   margin: 4px 0 0;
 }
 .slot-bad { color: var(--khaen-danger); }
+.table-scroll { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.streams th, .streams td { white-space: nowrap; }
+@media (max-width: 767px) {
+  /* 7 列在 390px 里放不下：表格自己横向滚动，不挤成每格一行一个字 */
+  .streams { min-width: 600px; }
+  .k-card .k-between { flex-wrap: wrap; }
+  .slot-mode { white-space: nowrap; }
+}
 .slot-preview { color: var(--khaen-text-muted); }
 .slot-mode { display: inline-flex; align-items: center; gap: 6px; color: var(--khaen-text-secondary); }
 .slot-readonly { margin: 6px 0 0; font-family: var(--khaen-font-mono); font-size: 15px; }

@@ -81,11 +81,12 @@ const API = {
       schema: 'khaen-aes67-input/v1',
       streams: [
         { name: 'Zidoo', group: '239.69.67.1', port: 5004, payload_type: 97, channels: 2, jitter_frames: 8 },
-        { name: 'NSP 8ch', group: '239.69.99.1', port: 5099, payload_type: 97, channels: 8, jitter_frames: 8 }
+        { name: 'NSP', group: '239.69.99.1', port: 5099, payload_type: 97, channels: 6, jitter_frames: 8 },
+        { name: 'Player', group: '239.69.16.1', port: 5000, payload_type: 97, channels: 2, jitter_frames: 8 }
       ]
     },
     slot_source: 'auto',
-    input_streams: [{ slots: [0, 1] }, { slots: [2, 3, 4, 5, 6, 7, 8, 9] }],
+    input_streams: [{ slots: [0, 1] }, { slots: [2, 3, 4, 5, 6, 7] }, { slots: [8, 9] }],
     validation: { ok: true, errors: [] },
     apply: { allowed: true, reason: null, target: 'rt-host' },
     reason: null

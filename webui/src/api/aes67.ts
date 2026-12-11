@@ -402,6 +402,108 @@ export function defaultMap(channels: number): number[] {
   return Array.from({ length: count }, (_, index) => index)
 }
 
+/* ------------------------------------------------------------------ 槽位显示 */
+
+/**
+ * 槽位列表压缩成区间文本：`0–1, 3–10`。
+ *
+ * 只做格式化：非整数丢弃、重复去重、排序后合并连续段；空列表给空串（调用方决定显示什么，
+ * 这里绝不补 0 或按流顺序"推算"槽位——槽位是后端事实，前端不编造）。
+ */
+export function formatSlotRanges(slots: readonly number[]): string {
+  const sorted = [...new Set(slots)].filter((slot) => Number.isInteger(slot)).sort((a, b) => a - b)
+  if (sorted.length === 0) return ''
+  const parts: string[] = []
+  let start = sorted[0]
+  let prev = sorted[0]
+  for (let index = 1; index <= sorted.length; index += 1) {
+    const slot = sorted[index]
+    if (slot !== undefined && slot === prev + 1) {
+      prev = slot
+      continue
+    }
+    parts.push(start === prev ? String(start) : start + '–' + String(prev))
+    if (slot !== undefined) {
+      start = slot
+      prev = slot
+    }
+  }
+  return parts.join(', ')
+}
+
+/** 总线占用（已用/空闲槽位）。宽度未知时返回 null：不假定 22 声道。 */
+export interface BusSlotUsage {
+  width: number
+  used: number[]
+  free: number[]
+}
+
+/** 由已用槽位算总线占用；宽度未知 → null（调用方隐藏该行，不编造总线宽度）。 */
+export function busSlotUsage(width: number | null, used: readonly number[]): BusSlotUsage | null {
+  if (width === null || !Number.isInteger(width) || width <= 0) return null
+  const set = new Set(used.filter((slot) => Number.isInteger(slot) && slot >= 0 && slot < width))
+  const usedList = [...set].sort((a, b) => a - b)
+  const free: number[] = []
+  for (let slot = 0; slot < width; slot += 1) {
+    if (!set.has(slot)) free.push(slot)
+  }
+  return { width, used: usedList, free }
+}
+
+/**
+ * 后端上报的第 index 条流槽位；未上报 / 形状不合法 / 长度与声道数不符 → null。
+ *
+ * 长度校验很重要：草稿改了通道数但还没保存时，后端 slots 对应的是旧宽度，
+ * 直接拿来显示会"看起来像新宽度"——宁可显示"未知（后端未上报）"。
+ */
+export function reportedStreamSlots(
+  streams: readonly Aes67InputStream[],
+  index: number,
+  channels: number | null = null
+): number[] | null {
+  const item = streams[index]
+  if (item === undefined || item.slots === null) return null
+  if (channels !== null && item.slots.length !== channels) return null
+  return [...item.slots]
+}
+
+/* ------------------------------------------------------------ 通道数变化 */
+
+/** 通道数变化方向：same = 没变；widen = 变宽；narrow = 变窄。 */
+export type ChannelResizeKind = 'same' | 'widen' | 'narrow'
+
+export interface ChannelResize {
+  kind: ChannelResizeKind
+  previous: number
+  next: number
+  /** 变化幅度（绝对值）。 */
+  delta: number
+  /** 变宽时新增的输入数量。 */
+  added: number
+  /** 变窄时移除的输入数量。 */
+  removed: number
+}
+
+/**
+ * 把「旧通道数 → 新通道数」分类成 same / widen / narrow。
+ *
+ * 用途：改通道数前必须让用户确认（变宽：新增 N 个输入、已有接线不变；
+ * 变窄：移除 N 个输入、其上的接线会被标成孤儿并保留），取消则不得修改草稿。
+ * 这里只做纯计算，弹不弹框、取消怎么回滚由视图负责。
+ */
+export function classifyChannelResize(previous: number, next: number): ChannelResize {
+  const before = Number.isFinite(previous) ? Math.max(0, Math.trunc(previous)) : 0
+  const after = Number.isFinite(next) ? Math.max(0, Math.trunc(next)) : 0
+  const delta = Math.abs(after - before)
+  if (after === before) {
+    return { kind: 'same', previous: before, next: after, delta: 0, added: 0, removed: 0 }
+  }
+  if (after > before) {
+    return { kind: 'widen', previous: before, next: after, delta, added: delta, removed: 0 }
+  }
+  return { kind: 'narrow', previous: before, next: after, delta, added: 0, removed: delta }
+}
+
 /** 校验问题码：文案由调用方按 i18n 渲染，这里不产出任何用户可见文字。 */
 export type Aes67IssueCode =
   | 'schema'

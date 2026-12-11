@@ -10,22 +10,44 @@ const roles = [
 const outputs = []
 for (let i = 0; i < 22; i += 1) outputs.push('motu:' + i)
 
-const inputs = [
-  { id: 'c0', label: 'L', source: '239.69.67.1:5004:0' },
-  { id: 'c1', label: 'R', source: '239.69.67.1:5004:1' },
-  { id: 'c2', label: 'ch0', source: '239.69.99.1:5099:0' },
-  { id: 'c3', label: 'ch1', source: '239.69.99.1:5099:1' },
-  { id: 'c4', label: 'ch2', source: '239.69.99.1:5099:2' },
-  { id: 'c5', label: 'ch3', source: '239.69.99.1:5099:3' },
-  { id: 'c6', label: 'ch4', source: '239.69.99.1:5099:4' },
-  { id: 'c7', label: 'ch5', source: '239.69.99.1:5099:5' },
-  { id: 'c8', label: 'ch6', source: '239.69.99.1:5099:6' },
-  { id: 'c9', label: 'ch7', source: '239.69.99.1:5099:7' }
+/**
+ * T318 稳定通道身份：input.id = `s:<stream_key>/<ch>`。
+ * slot 只是运行时摆放位置（可以随后续流变宽/删除而移动），**不参与任何匹配**。
+ */
+const streamDefs = [
+  { key: '239.69.67.1:5004', name: 'Zidoo', channels: 2, base: 0 },
+  { key: '239.69.99.1:5099', name: 'NSP', channels: 6, base: 2 },
+  { key: '239.69.16.1:5000', name: 'Player', channels: 2, base: 8 }
 ]
 
+const idOf = (key, channel) => 's:' + key + '/' + String(channel)
+
+const inputs = streamDefs.flatMap((stream) =>
+  Array.from({ length: stream.channels }, (_, channel) => ({
+    id: idOf(stream.key, channel),
+    label: stream.name + ' ' + String(channel + 1),
+    source: stream.key + ':' + String(channel),
+    stream_key: stream.key,
+    channel_in_stream: channel,
+    slot: stream.base + channel
+  }))
+)
+
+/**
+ * 预览孤儿场景：NSP 从 8ch 变窄到 6ch 后，ch7（流内通道 6）上的接线被保留。
+ * 它原来的 slot 8 现在被 Player 1 占用 —— 页面必须按 id 认人，不能按 slot 重接。
+ */
+const ORPHAN_ID = idOf('239.69.99.1:5099', 6)
+
 const connected = [
-  ['c0', 'motu:0'], ['c1', 'motu:1'], ['c2', 'motu:2'], ['c3', 'motu:3'],
-  ['c4', 'motu:4'], ['c5', 'motu:5'], ['c0', 'motu:20'], ['c1', 'motu:21']
+  [idOf('239.69.67.1:5004', 0), 'motu:0'],
+  [idOf('239.69.67.1:5004', 1), 'motu:1'],
+  [idOf('239.69.99.1:5099', 0), 'motu:2'],
+  [idOf('239.69.99.1:5099', 1), 'motu:3'],
+  [idOf('239.69.99.1:5099', 2), 'motu:4'],
+  [idOf('239.69.99.1:5099', 3), 'motu:5'],
+  [idOf('239.69.67.1:5004', 0), 'motu:20'],
+  [idOf('239.69.16.1:5000', 0), 'motu:21']
 ]
 
 const cells = connected.map(([inChannel, outChannel], index) => ({
@@ -34,6 +56,16 @@ const cells = connected.map(([inChannel, outChannel], index) => ({
   gain_db: index === 2 ? -3 : 0,
   connected: true
 }))
+
+// 孤儿接线：输入已不存在，但接线保留（后端 T318 标 orphaned:true + slot:null）
+cells.push({
+  in_channel: ORPHAN_ID,
+  out_channel: 'motu:21',
+  gain_db: -6,
+  connected: true,
+  orphaned: true,
+  slot: null
+})
 
 export const routing = {
   ok: true,

@@ -51,7 +51,16 @@ test('真实响应：connected:false 保留最后一次增益（−3.0，不是 
 
 test('真实响应：inputs.source 与 label 都可用，cells 非空', () => {
   const parsed = parseRouting(REAL)
-  assert.deepEqual(parsed.inputs, [{ id: 'c0', source: 'aes67-1:0', label: 'L' }])
+  // 老 daemon 没有 T318 的稳定身份字段：保留 null/false（不编造 slot/stream_key）
+  assert.deepEqual(parsed.inputs, [{
+    id: 'c0',
+    source: 'aes67-1:0',
+    label: 'L',
+    stream_key: null,
+    channel_in_stream: null,
+    slot: null,
+    orphaned: false
+  }])
   assert.equal(parsed.empty, false)
   assert.deepEqual(parsed.outputs, ['motu:0', 'motu:1'])
 })

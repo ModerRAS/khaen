@@ -14,9 +14,19 @@ export const ROUTING_PATH = '/api/routing'
 export const ROUTING_PRESET_PATH = '/api/routing:preset'
 
 export interface RoutingInput {
+  /** 稳定 id（T318：`s:<stream_key>/<ch>`）；矩阵行列 key 只用它，不用下标或槽位。 */
   id: string
+  /** 祖先兼容字段：`<stream_id>:<channel>`（旧 daemon）或总线名；可能为空串。 */
   source: string
   label: string
+  /** T318 稳定流键（`stream_key`）；后端未提供为 null（此时从 id/source 派生只读展示值）。 */
+  stream_key: string | null
+  /** T318 流内通道号（`channel_in_stream`）；未提供为 null。 */
+  channel_in_stream: number | null
+  /** T318 运行时总线槽位（`slot`）；孤儿/未上报为 null。**只用于显示，不参与任何判断**。 */
+  slot: number | null
+  /** T318 后端标记的孤儿输入；字段缺失按 false（孤儿主要由"cell 引用了不存在的 id"判定）。 */
+  orphaned: boolean
 }
 
 /** 交点滤波（daemon 契约 2026-12-11）：无 filter 字段 = 无滤波；filter:null 与缺省等价。 */
@@ -35,6 +45,10 @@ export interface RoutingCell {
   connected: boolean
   /** 只有 daemon 真的下发/回显 filter 时才带这个键（缺键 = 老方案无滤波）。 */
   filter?: RoutingFilter | null
+  /** T318：通道已从配置中消失但接线仍被保留（孤儿）；缺键 = 老 daemon 没这个字段。 */
+  orphaned?: boolean
+  /** T318：该接线当时占用的槽位；孤儿为 null。**只用于显示，不参与任何判断**。 */
+  slot?: number | null
 }
 
 /** 解析 daemon 的 filter 字段；形状不合法返回 null（不猜、不补默认）。 */
@@ -111,9 +125,21 @@ function parseInputs(raw: unknown): RoutingInput[] {
   return raw.flatMap((item) => {
     if (!isRecord(item)) return []
     const id = str(item.id)
-    const source = str(item.source)
-    if (id === null || source === null) return []
-    return [{ id, source, label: str(item.label) ?? id }]
+    if (id === null) return []
+    // source 是旧字段：新 daemon 可能不再给，缺失时保留空串（id 才是稳定身份）
+    const source = str(item.source) ?? ''
+    const streamKey = str(item.stream_key)
+    const slot = num(item.slot)
+    const channel = num(item.channel_in_stream)
+    return [{
+      id,
+      source,
+      label: str(item.label) ?? id,
+      stream_key: streamKey,
+      channel_in_stream: channel !== null && Number.isInteger(channel) && channel >= 0 ? channel : null,
+      slot: slot !== null && Number.isInteger(slot) && slot >= 0 ? slot : null,
+      orphaned: item.orphaned === true
+    }]
   })
 }
 
@@ -126,6 +152,8 @@ function parseCells(raw: unknown): RoutingCell[] {
     if (inCh === null || outCh === null) return []
     const gain = num(item.gain_db)
     const hasFilter = Object.prototype.hasOwnProperty.call(item, 'filter')
+    const hasOrphaned = Object.prototype.hasOwnProperty.call(item, 'orphaned')
+    const slot = num(item.slot)
     return [{
       in_channel: inCh,
       out_channel: outCh,
@@ -133,7 +161,12 @@ function parseCells(raw: unknown): RoutingCell[] {
       gain_db: gain ?? 0,
       connected: item.connected === true,
       // 保留键的存在性：回读比对要靠它判断「daemon 是否回显了 filter」
-      ...(hasFilter ? { filter: parseRoutingFilter(item.filter) } : {})
+      ...(hasFilter ? { filter: parseRoutingFilter(item.filter) } : {}),
+      // T318 加法字段：缺键 = 后端还没上线，不补 false 冒充
+      ...(hasOrphaned ? { orphaned: item.orphaned === true } : {}),
+      ...(Object.prototype.hasOwnProperty.call(item, 'slot')
+        ? { slot: slot !== null && Number.isInteger(slot) && slot >= 0 ? slot : null }
+        : {})
     }]
   })
 }
@@ -197,6 +230,117 @@ export function parseRouting(raw: unknown): RoutingMatrix {
 export async function fetchRouting(client: ApiClient): Promise<RoutingMatrix> {
   const raw = await client.request<unknown>('GET', ROUTING_PATH, { timeoutMs: 10000 })
   return parseRouting(raw)
+}
+
+/* ------------------------------------------------- 稳定输入 id / 孤儿接线 */
+
+/** 稳定 id 的两种形态：`s:<stream_key>/<ch>`；channel 解析不出时为 null（不猜）。 */
+export interface StableInputId {
+  streamKey: string
+  channel: number | null
+}
+
+/**
+ * 解析后端稳定 id `s:<stream_key>/<ch>`。
+ *
+ * 非该形态（旧 daemon 的 `c0` / `bus:0`）返回 null——调用方退回旧字段，
+ * 绝不按 `/` 切分猜流名。
+ */
+export function parseStableInputId(id: string): StableInputId | null {
+  if (!id.startsWith('s:')) return null
+  const rest = id.slice(2)
+  if (rest.length === 0) return null
+  const slash = rest.lastIndexOf('/')
+  if (slash <= 0) return { streamKey: rest, channel: null }
+  const channel = Number(rest.slice(slash + 1))
+  if (!Number.isInteger(channel) || channel < 0) return { streamKey: rest.slice(0, slash), channel: null }
+  return { streamKey: rest.slice(0, slash), channel }
+}
+
+/** 行列 key：**只用稳定 id**。显式导出避免以后有人误用下标/槽位当 key。 */
+export function inputKey(input: RoutingInput): string {
+  return input.id
+}
+
+/** 输入所属流键：`stream_key` 优先；否则从稳定 id 派生；再否则退回 source 前缀（旧 daemon）。 */
+export function inputStreamKey(input: RoutingInput): string | null {
+  if (input.stream_key !== null && input.stream_key.length > 0) return input.stream_key
+  const parsed = parseStableInputId(input.id)
+  if (parsed !== null) return parsed.streamKey
+  if (input.source.length === 0) return null
+  const colon = input.source.lastIndexOf(':')
+  if (colon > 0) return input.source.slice(0, colon)
+  return input.source
+}
+
+/** 流内通道号：`channel_in_stream` 优先；否则从稳定 id 派生；旧 daemon 给 null（不猜下标）。 */
+export function inputChannelIndex(input: RoutingInput): number | null {
+  if (input.channel_in_stream !== null) return input.channel_in_stream
+  const parsed = parseStableInputId(input.id)
+  return parsed === null ? null : parsed.channel
+}
+
+/**
+ * 一条孤儿接线（cell 指向的输入已不在 `inputs[]` 里，或被后端标了 orphaned）。
+ *
+ * 判定**只按 id 精确匹配**：同槽位的其它输入不会被当成它，孤儿 cell 也不会被自动重接。
+ */
+export interface OrphanInputRow {
+  /** 稳定 id（来自 cell.in_channel）。行列 key 仍用它。 */
+  id: string
+  /** 从 id 派生的流键；派生不出为 null。 */
+  streamKey: string | null
+  /** 从 id 派生的流内通道号；派生不出为 null。 */
+  channel: number | null
+  /** 后端仍在 inputs[] 里但标了 orphaned 时的标签；否则 null。 */
+  label: string | null
+  /** 仍指向这个输入的接线（全部，含已断开的——断开的不算「接线」，但要看得到）。 */
+  cells: RoutingCell[]
+}
+
+/** 哪些 cell 是孤儿：in_channel 不在 inputs[]，或后端显式标了 orphaned:true。 */
+export function orphanCells(matrix: RoutingMatrix): RoutingCell[] {
+  const byId = new Map(matrix.inputs.map((input) => [input.id, input]))
+  return matrix.cells.filter((cell) => {
+    const known = byId.get(cell.in_channel)
+    if (cell.orphaned === true) return true
+    return known === undefined || known.orphaned
+  })
+}
+
+/** 孤儿接线按输入 id 归组（保持后端顺序；不按槽位重排）。 */
+export function orphanInputRows(matrix: RoutingMatrix): OrphanInputRow[] {
+  const byId = new Map(matrix.inputs.map((input) => [input.id, input]))
+  const rows = new Map<string, OrphanInputRow>()
+  for (const cell of orphanCells(matrix)) {
+    const parsed = parseStableInputId(cell.in_channel)
+    const existing = rows.get(cell.in_channel)
+    if (existing !== undefined) {
+      existing.cells.push(cell)
+      continue
+    }
+    const known = byId.get(cell.in_channel)
+    rows.set(cell.in_channel, {
+      id: cell.in_channel,
+      streamKey: parsed === null ? (known === undefined ? null : inputStreamKey(known)) : parsed.streamKey,
+      channel: parsed === null ? (known === undefined ? null : inputChannelIndex(known)) : parsed.channel,
+      label: known === undefined ? null : known.label,
+      cells: [cell]
+    })
+  }
+  return [...rows.values()]
+}
+
+/** 孤儿接线里仍处于「已连接」的条数（顶部汇总用；断开的不算接线）。 */
+export function orphanConnectedCells(matrix: RoutingMatrix): RoutingCell[] {
+  return orphanCells(matrix).filter((cell) => cell.connected)
+}
+
+/** 显示的占用槽位：input.slot / cell.slot 原样给出；null = 未上报（不推算）。 */
+export function slotOf(value: { slot?: number | null } | RoutingInput | null | undefined): number | null {
+  if (value === null || value === undefined) return null
+  const slot = (value as { slot?: number | null }).slot
+  return typeof slot === 'number' && Number.isInteger(slot) && slot >= 0 ? slot : null
 }
 
 /** 预设名（API-SPEC v29 §3.3.1）。 */

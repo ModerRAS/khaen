@@ -230,14 +230,17 @@ function toggleOrphanOnly(): void {
   orphanOnly.value = !orphanOnly.value
 }
 
-/** 孤儿行标签：有 label 用 label，否则用稳定 id（不编造「通道 N」）。 */
+/** 孤儿行标签：有 label 用 label，否则能派生通道号就显示 chN（原始稳定 id 放 title 里可追溯）。 */
 function orphanLabel(row: OrphanInputRow): string {
-  return row.label ?? row.id
+  if (row.label !== null) return row.label
+  if (row.channel !== null) return 'ch' + String(row.channel)
+  return row.id
 }
 
-/** 孤儿行的通道辅助信息（从稳定 id 派生）；派生不出就不写。 */
+/** 孤儿行的通道辅助信息（从稳定 id 派生）；标签已经是 chN 时不重复。 */
 function orphanChannelMeta(row: OrphanInputRow): string {
-  return row.channel === null ? '' : t('routingV2.channelIndex', { index: row.channel })
+  if (row.channel === null || row.label === null) return ''
+  return t('routingV2.channelIndex', { index: row.channel })
 }
 
 /** 单条孤儿接线：只写入本地草稿（断开），点「应用」才提交；不接到任何其它输入。 */
@@ -1156,7 +1159,7 @@ onBeforeUnmount(() => {
               </tr>
               <tr v-for="row in group.rows" :key="row.id" class="child orphan">
                 <td class="rh">
-                  <b>⚠ {{ orphanLabel(row) }}</b>
+                  <b :title="row.id">⚠ {{ orphanLabel(row) }}</b>
                   <span v-if="orphanChannelMeta(row) !== ''" class="ci">{{ orphanChannelMeta(row) }}</span>
                   <span class="ci orphan-reason">{{ t('routingV2.orphanRowReason') }}</span>
                 </td>
@@ -1371,6 +1374,7 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .orphan-banner:focus-visible { outline: 2px solid var(--khaen-accent); outline-offset: 2px; }
+.k-mx td.rh b, .k-mx td.rh .ci { white-space: nowrap; }
 .orphan-warn { font-weight: 700; }
 .orphan-summary { font-weight: 600; }
 .orphan-switch { text-decoration: underline; text-underline-offset: 2px; }
@@ -1557,7 +1561,13 @@ tr.child.orphan td.rh { color: var(--khaen-warn-text); }
   }
 
   .k-mx td.rh {
-    min-width: 120px;
+    min-width: 150px;
+    max-width: 180px;
+  }
+
+  .k-mx tr.child.orphan td.rh {
+    min-width: 170px;
+    max-width: 200px;
   }
 }
 .sheet-field {
