@@ -86,6 +86,7 @@ fn config(channels: usize, output_channels: usize, block_frames: usize) -> Aes67
         output_channels,
         block_frames,
         jitter_target_frames: 0,
+        adaptive: false,
     }
 }
 

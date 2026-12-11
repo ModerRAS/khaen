@@ -44,6 +44,7 @@ fn stream(port: u16, pt: u8, map: &[u16]) -> Aes67InputConfig {
         block_frames: BLOCK_FRAMES,
         // 实时自测留 ~85 ms 抖动余量，避免调度抖动导致突发溢出（真实接线按网络预算设置）。
         jitter_target_frames: 4096,
+        adaptive: false,
     }
 }
 

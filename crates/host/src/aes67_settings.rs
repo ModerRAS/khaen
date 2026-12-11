@@ -72,7 +72,9 @@ impl fmt::Display for SettingsError {
 impl std::error::Error for SettingsError {}
 
 /// 设置文件里的一路流。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `f64` 的 `latency_ms` 让本类型不能再 `Eq`：只能 `PartialEq`。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StreamEntry {
     /// 组播组或单播本端地址（IPv4 字符串）。
@@ -88,13 +90,21 @@ pub struct StreamEntry {
     /// 抖动环预填帧数；缺省 = rt-host 的 KHAEN_JITTER_FRAMES。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jitter_frames: Option<usize>,
+    /// 缓冲模式：`fixed`（默认，每路自锚）或 `adaptive`（控制器按漂移调整）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// 手调目标缓冲延迟（毫秒，1.0–50.0）；缺省 = `jitter_frames` 或 KHAEN_JITTER_FRAMES。
+    ///
+    /// 与 `jitter_frames` 同时给时以本字段为准（毫秒更接近界面语义）；越界**拒绝**，不静默 clamp。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<f64>,
     /// UI/诊断标签（可选；不参与音频路径）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }
 
 /// 完整设置文件。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputSettings {
     /// 固定 schema。
@@ -214,6 +224,29 @@ impl InputSettings {
                     "streams[{index}].group must be an IPv4 address string"
                 ))
             })?;
+            let mode = stream.mode.as_deref().unwrap_or("fixed");
+            let adaptive = match mode {
+                "fixed" => false,
+                "adaptive" => true,
+                other => {
+                    return Err(SettingsError::new(format!(
+                        "streams[{index}].mode must be \"fixed\" or \"adaptive\", got {other}"
+                    )))
+                }
+            };
+            // 越界必须拒绝，不静默 clamp：界面上的数字必须和实际一致。
+            if let Some(ms) = stream.latency_ms {
+                if !(1.0..=50.0).contains(&ms) {
+                    return Err(SettingsError::new(format!(
+                        "streams[{index}].latency_ms must be within 1..=50 ms, got {ms}"
+                    )));
+                }
+            }
+            // 毫秒优先（界面语义），否则退回既有帧数配置。
+            let target_frames = match stream.latency_ms {
+                Some(ms) => (ms * f64::from(sample_rate) / 1000.0).round() as usize,
+                None => stream.jitter_frames.unwrap_or(default_jitter_frames),
+            };
             let config = Aes67InputConfig {
                 multicast_addr: group,
                 port: stream.port,
@@ -223,7 +256,8 @@ impl InputSettings {
                 channels_map: stream.map.clone(),
                 output_channels,
                 block_frames,
-                jitter_target_frames: stream.jitter_frames.unwrap_or(default_jitter_frames),
+                adaptive,
+                jitter_target_frames: target_frames,
             };
             config.validate().map_err(|error| {
                 SettingsError::new(format!("streams[{index}] is invalid: {error}"))
@@ -322,6 +356,8 @@ mod tests {
                     channels: 8,
                     map: (0..8).collect(),
                     jitter_frames: None,
+                    latency_ms: None,
+                    mode: None,
                     name: Some("NSP main".into()),
                 },
                 StreamEntry {
@@ -331,6 +367,8 @@ mod tests {
                     channels: 8,
                     map: (8..16).collect(),
                     jitter_frames: Some(192),
+                    latency_ms: None,
+                    mode: None,
                     name: Some("NSP height".into()),
                 },
             ],

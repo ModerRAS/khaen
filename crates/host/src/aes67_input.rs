@@ -85,6 +85,7 @@ use khaen_asrc::{Asrc, AsrcConfig, AsrcError, AsrcStatus};
 
 use crate::input_latency::AdaptiveLatency;
 use crate::input_probe::{LatencyProbe, ProbeWindow};
+use khaen_aoip_aes67::latency::ControllerConfig;
 
 use crate::engine::MAX_BLOCK_FRAMES;
 
@@ -152,6 +153,11 @@ pub struct Aes67InputConfig {
     pub output_channels: usize,
     /// 定长块帧数（与 EngineConfig::block_frames / DeviceConfig::block_frames 一致）。
     pub block_frames: usize,
+    /// 该流是否启用自适应缓冲（`mode: adaptive`）。
+    ///
+    /// 默认 `false`：固定水位、每路自锚，**逐样本与不引入该字段之前一致**。
+    /// 为 `true` 时控制器才被构造，`poll_adaptive` 才会真正做决策。
+    pub adaptive: bool,
     /// 目标抖动深度（媒体帧 = 每声道样本数）：首块输出前预填到该水位，0 = 不预填。
     ///
     /// 例：4 ms @48k = 192 帧。该值只决定"首块预填水位"与抖动环容量，不引入额外时钟延迟；
@@ -170,6 +176,7 @@ impl Default for Aes67InputConfig {
             channels_map: vec![0, 1],
             output_channels: 2,
             block_frames: crate::engine::DEFAULT_BLOCK_FRAMES,
+            adaptive: false,
             jitter_target_frames: 0,
         }
     }
@@ -434,6 +441,33 @@ impl From<AsrcStatus> for AsrcInputStats {
     }
 }
 
+/// 自适应缓冲状态快照（进 status JSON 的 `input_buffers`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdaptiveInputStats {
+    /// `fixed` | `adaptive`
+    pub mode: &'static str,
+    /// `default` | `config`
+    pub mode_source: &'static str,
+    /// 当前目标延迟（帧）；fixed 时即构造期固定值。
+    pub target_frames: u64,
+    /// 是否仍在启动预热。
+    pub starting: bool,
+    /// 实际生效过的调整次数。
+    pub adjustments: u64,
+}
+
+impl Default for AdaptiveInputStats {
+    fn default() -> Self {
+        Self {
+            mode: "fixed",
+            mode_source: "default",
+            target_frames: 0,
+            starting: false,
+            adjustments: 0,
+        }
+    }
+}
+
 /// AES67 输入累积统计（Copy 快照；jitter_fill/ssrc/asrc 是快照值，其余为累计值）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Aes67InputStats {
@@ -475,6 +509,8 @@ pub struct Aes67InputStats {
     pub asrc: Option<AsrcInputStats>,
     /// ASRC 因失败自动 bypass 的次数（每次失败当块回退到原输入路径；fail-closed）。
     pub asrc_bypasses: u64,
+    /// 快照：自适应缓冲状态（fixed 模式下 mode="fixed"）。
+    pub adaptive: AdaptiveInputStats,
 }
 
 /// host 侧 ASRC 运行状态（构造期固定配置，运行期只更新内部状态）。
@@ -520,6 +556,8 @@ pub struct Aes67Input {
     adaptive: AdaptiveLatency,
     /// 自适应控制器的累计时间（ns）。块路径没有时钟，所以按块时长自己累计。
     adaptive_elapsed_ns: u64,
+    /// 自适应控制器实际生效过的调整次数（状态出口用）。
+    adaptive_adjustments: u64,
     /// 本窗口内发生过流重启（reanchor）：跨重启的窗口必须作废，否则会造出假的巨大偏差。
     probe_restarted: bool,
     /// 最近接收序号（单调，用于丢包估算）。
@@ -590,6 +628,27 @@ impl Aes67Input {
         let channels = config.channels;
         let samples = vec![0.0f32; capacity * channels];
         let valid = vec![0u64; capacity / 64];
+        // 自适应控制器在 `config` 被移进结构体之前构造好（否则借用已移走的值）。
+        let adaptive_ctl = if config.adaptive {
+            let block = config.block_frames as u64;
+            let ring = capacity as u64;
+            // 上限同时受环容量与「留 4 块余量」约束；下限就是一块。
+            let max_frames = ring.saturating_sub(4 * block).min(ring * 3 / 4).max(block);
+            AdaptiveLatency::enabled(
+                ControllerConfig {
+                    enabled: true,
+                    startup_ns: 3_000_000_000,
+                    min_frames: block,
+                    max_frames,
+                    deadband_frames: block,
+                    calm_windows: 8,
+                    cooldown_ns: 1_000_000_000,
+                },
+                config.jitter_target_frames as u64,
+            )
+        } else {
+            AdaptiveLatency::disabled()
+        };
         Ok(Self {
             config,
             capacity,
@@ -604,8 +663,9 @@ impl Aes67Input {
             last_ts: None,
             probe: LatencyProbe::new(),
             probe_last: None,
-            adaptive: AdaptiveLatency::disabled(),
+            adaptive: adaptive_ctl,
             adaptive_elapsed_ns: 0,
+            adaptive_adjustments: 0,
             probe_restarted: false,
             last_seq: None,
             missing: [0u16; MISSING_TRACK_PACKETS],
@@ -705,6 +765,7 @@ impl Aes67Input {
         {
             Some(decision) => {
                 self.set_target_fill_frames(decision.target_frames as usize);
+                self.adaptive_adjustments = self.adaptive_adjustments.saturating_add(1);
                 true
             }
             None => false,
@@ -744,6 +805,16 @@ impl Aes67Input {
             .asrc
             .as_ref()
             .map(|state| AsrcInputStats::from(state.asrc.status(fill)));
+        let adaptive = self
+            .adaptive
+            .status(self.config.jitter_target_frames as u64);
+        stats.adaptive = AdaptiveInputStats {
+            mode: adaptive.mode,
+            mode_source: adaptive.mode_source,
+            target_frames: adaptive.target_frames,
+            starting: adaptive.starting,
+            adjustments: self.adaptive_adjustments,
+        };
         stats
     }
 
@@ -1474,6 +1545,7 @@ mod asrc_unit_tests {
             output_channels: 2,
             block_frames: crate::engine::DEFAULT_BLOCK_FRAMES,
             jitter_target_frames: 0,
+            adaptive: false,
         }
     }
 
