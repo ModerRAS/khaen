@@ -144,6 +144,15 @@ crossover 段的每条记录以 `lane u16` 开头。**bit15 是记录类型标�
   engine.input_channels`，以及 `device.output_channels == engine.output_channels`。
 - plan-builder 的 `PlanConfig` 对应拆成 `input_channels` / `output_channels`
   （`PlanConfig::new` 保持等宽旧行为，`new_split` 构造不等宽配置）。
+- **同组同端口多流（兼容手段，非推荐）**：一个组播组+端口承载多路流是**兼容手段**，
+  标准做法仍是一流一个组播地址——第三方接收端（MOTU 等）普遍按“一个组播组 = 一路流”配置，
+  同组同端口会给它们造成同样的混乱。启用时**共享该 group+port 的每条流都必须在配置里显式给
+  `ssrc`**（`streams[].ssrc`），缺一条即拒绝（`streams[0] and streams[1] share G:P; sharing one
+  multicast group+port needs an explicit ssrc on every stream that shares it`），不猜、不 last-wins。
+  运行期按 RTP SSRC 过滤：SSRC 不符的包计 `foreign_payloads`（并单独计 `foreign_ssrc`）后丢弃，
+  **不触发重锚**——重锚语义是“同一发送端换了流”，不是“别人发来的包”。每路流的丢包/迟到/欠载
+  统计因此仍按流归因，不合并。状态里 `input_streams[].ssrc_source` 报 `config`（配置钉住）或
+  `learned`（首包学来），`expected_ssrc` 回显配置值。未配置 `ssrc` 时行为与之前逐字节一致。
 - **多路 AES67（host 运行时）**：`RuntimeConfig.additional_inputs` 是加法字段（空 = 单流旧行为）；每路独立抖动环，按各自 `channels_map` 稀疏混入同一条输入总线（f64 求和、断流贡献 0、不 gate）。所有流必须同 `output_channels`/`block_frames`/`sample_rate`，总线宽度 = `engine.input_channels`。**Linux 支持多个组播组共用同一个 UDP 端口**（例如 NSP 2×8ch 都是 `:5004`）：每个流 socket 在 bind 前设 `SO_REUSEADDR`、bind 后设 `IP_MULTICAST_ALL=0` 再 join 自己的组，保证只收到本组包；非 Linux 平台仍按普通 bind，不承诺同端口多组。**多流运行时的热重配尚未实现**：`Runtime::reconfigure` 遇 `additional_inputs` 非空会 fail-closed（返回多流未支持），不静默丢流；多流需要在启动时配置。rt-host/daemon 的配置面（env/API/UI）尚未暴露该字段。
 - **ALSA 采集输入（IO I4b）**：`RuntimeConfig.capture` 是加法字段（None = AES67 收包旧行为；Some = 本机 PCM capture 替代收包，与 `additional_inputs` 互斥）。采集格式 S24_3LE，`input_channels`/`block_frames`/`sample_rate` 必须等于 engine 的三项；`channels_map` 是设备通道 → 输入 slot 的稀疏映射（slot 互不重复且 < input_channels）。`PcmCapture` 是平台无关采集接口，Linux `AlsaCapture` 是真实实现，Windows/测试用注入假源；采集线程与块线程通过两个 SPSC 队列搬运预分配块（总块数守恒，RT 侧不分配）。块线程无块时整块静音计 underrun，积压时只交付最新块、旧块计跳过。**采集输入热重配尚未实现**：`Runtime::reconfigure` 遇 capture 非空 fail-closed；改采集配置需重启。
 - **热重配**：`channels_prepare` 的 `content_channels` 显式改输入宽度，`channels` 只改输出宽度；

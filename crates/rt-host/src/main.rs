@@ -394,6 +394,7 @@ mod app {
                 output_channels,
                 block_frames,
                 jitter_target_frames: jitter_frames,
+                expected_ssrc: None,
                 adaptive: false,
             };
             config.validate().map_err(|error| {
@@ -889,6 +890,7 @@ mod app {
             output_channels: input_channels,
             block_frames,
             jitter_target_frames: jitter_frames,
+            expected_ssrc: None,
             adaptive: false,
         };
         // 多路 AES67（IO I3c）：额外的流从 JSON 文件读入；宽度/块长/速率继承主流。
@@ -1443,7 +1445,11 @@ mod app {
                         "future_reanchors": stream.future_reanchors,
                         "malformed": stream.malformed,
                         "foreign_payloads": stream.foreign_payloads,
+                        "foreign_ssrc": stream.foreign_ssrc,
                         "ssrc": stream.ssrc,
+                        // 同组同端口多流：ssrc 是配置钉住的（config）还是首包学来的（learned）。
+                        "ssrc_source": stream.ssrc_source(),
+                        "expected_ssrc": stream.expected_ssrc,
                         "jitter_fill": stream.jitter_fill,
                         "asrc_bypasses": stream.asrc_bypasses,
                     })
@@ -1953,6 +1959,7 @@ mod tests {
             output_channels: 16,
             block_frames: 128,
             jitter_target_frames: 192,
+            expected_ssrc: None,
             adaptive: false,
         };
         assert_eq!(primary, expected, "缺省配置必须与旧行为逐字段一致");

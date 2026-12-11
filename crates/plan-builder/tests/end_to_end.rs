@@ -163,6 +163,7 @@ fn runtime_config() -> RuntimeConfig {
             output_channels: CHANNELS,
             block_frames: BLOCK_FRAMES,
             jitter_target_frames: 0,
+            expected_ssrc: None,
             adaptive: false,
         },
         engine: EngineConfig {

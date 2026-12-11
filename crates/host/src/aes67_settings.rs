@@ -98,6 +98,12 @@ pub struct StreamEntry {
     /// 与 `jitter_frames` 同时给时以本字段为准（毫秒更接近界面语义）；越界**拒绝**，不静默 clamp。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<f64>,
+    /// 期望的 RTP SSRC（可选）。
+    ///
+    /// 只在**同一组播组+端口承载多路流**时才必须给：一个组播组+端口在内核层无法区分两台
+    /// 发送端，只能按 RTP SSRC 分流。不填 = 不校验 SSRC（单流/独立组播组的常规情况）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssrc: Option<u32>,
     /// UI/诊断标签（可选；不参与音频路径）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -168,7 +174,8 @@ impl InputSettings {
                 self.streams.len()
             )));
         }
-        let mut endpoints: Vec<(Ipv4Addr, u16)> = Vec::with_capacity(self.streams.len());
+        let mut endpoints: std::collections::BTreeMap<(Ipv4Addr, u16), usize> =
+            std::collections::BTreeMap::new();
         for (index, stream) in self.streams.iter().enumerate() {
             let group: Ipv4Addr = stream.group.parse().map_err(|_| {
                 SettingsError::new(format!(
@@ -205,13 +212,18 @@ impl InputSettings {
             if let Some(name) = &stream.name {
                 validate_name(index, name)?;
             }
-            if endpoints.contains(&(group, stream.port)) {
-                return Err(SettingsError::new(format!(
-                    "streams[{index}] duplicates another stream's group/port ({}:{})",
-                    stream.group, stream.port
-                )));
+            // 同一组播组+端口承载多路流：内核无法区分两台发送端，只能按 RTP SSRC 分流。
+            // 因此**共享一个 group+port 的每条流都必须显式给 ssrc**，否则拒绝（不猜、不 last-wins）。
+            if let Some(first) = endpoints.get(&(group, stream.port)) {
+                if stream.ssrc.is_none() || self.streams[*first].ssrc.is_none() {
+                    return Err(SettingsError::new(format!(
+                        "streams[{first}] and streams[{index}] share {}:{}; sharing one multicast group+port needs an explicit ssrc on every stream that shares it",
+                        stream.group, stream.port
+                    )));
+                }
+            } else {
+                endpoints.insert((group, stream.port), index);
             }
-            endpoints.push((group, stream.port));
         }
         Ok(())
     }
@@ -268,6 +280,7 @@ impl InputSettings {
                 channels_map: stream.map.clone(),
                 output_channels,
                 block_frames,
+                expected_ssrc: stream.ssrc,
                 adaptive,
                 jitter_target_frames: target_frames,
             };
@@ -383,6 +396,7 @@ mod tests {
                     jitter_frames: None,
                     latency_ms: None,
                     mode: None,
+                    ssrc: None,
                     name: Some("NSP main".into()),
                 },
                 StreamEntry {
@@ -394,6 +408,7 @@ mod tests {
                     jitter_frames: Some(192),
                     latency_ms: None,
                     mode: None,
+                    ssrc: None,
                     name: Some("NSP height".into()),
                 },
             ],
@@ -443,7 +458,13 @@ mod tests {
     fn duplicate_endpoint_map_length_and_slot_range_fail() {
         let mut duplicate = two_streams();
         duplicate.streams[1].group = "239.69.16.150".into();
-        assert!(duplicate.validate_structure().is_err());
+        let error = duplicate.validate_structure().expect_err("shared endpoint");
+        assert!(
+            error
+                .message()
+                .contains("sharing one multicast group+port needs an explicit ssrc"),
+            "{error}"
+        );
 
         let mut bad_map = two_streams();
         bad_map.streams[0].map.pop();
@@ -455,6 +476,32 @@ mod tests {
             .build_runtime(48_000, 128, 22, 192)
             .expect_err("slot out of range");
         assert!(error.message().contains("channels_map"), "{error}");
+    }
+
+    /// 同一组播组+端口承载多路流：只有**每条流都给了 ssrc** 才允许（内核无法按组区分发送端）。
+    #[test]
+    fn shared_group_port_requires_ssrc_on_every_stream() {
+        let mut shared = two_streams();
+        shared.streams[1].group = "239.69.16.150".into();
+
+        // 一条缺 ssrc → 拒绝。
+        shared.streams[0].ssrc = Some(0x0BAD_F00D);
+        let error = shared
+            .validate_structure()
+            .expect_err("one stream without ssrc");
+        assert!(
+            error.message().contains("streams[0] and streams[1] share"),
+            "{error}"
+        );
+        assert!(error.message().contains("explicit ssrc"), "{error}");
+
+        // 两条都给 ssrc → 允许，且两路各自可构建。
+        shared.streams[1].ssrc = Some(0x0BAD_BEEF);
+        shared.validate_structure().expect("both ssrc present");
+        let runtime = shared.build_runtime(48_000, 128, 22, 192).expect("valid");
+        assert_eq!(runtime.additional.len(), 1);
+        assert_eq!(runtime.primary.expected_ssrc, Some(0x0BAD_F00D));
+        assert_eq!(runtime.additional[0].expected_ssrc, Some(0x0BAD_BEEF));
     }
 
     #[test]

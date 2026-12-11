@@ -172,6 +172,12 @@ pub struct Aes67InputConfig {
     pub output_channels: usize,
     /// 定长块帧数（与 EngineConfig::block_frames / DeviceConfig::block_frames 一致）。
     pub block_frames: usize,
+    /// 期望的 RTP SSRC（`None` = 不校验，沿用换流即重锚的现有行为）。
+    ///
+    /// 只在**同一组播组+端口承载多路流**时必须给：内核按组投递，无法区分发送端，
+    /// 只能按 SSRC 在用户态分流。SSRC 不符的包计 `foreign_payloads`（+ `foreign_ssrc`）并丢弃，
+    /// 绝不重锚——重锚是「同一个发送端换了流」，不是「别人发来的包」。
+    pub expected_ssrc: Option<u32>,
     /// 该流是否启用自适应缓冲（`mode: adaptive`）。
     ///
     /// 默认 `false`：固定水位、每路自锚，**逐样本与不引入该字段之前一致**。
@@ -193,6 +199,7 @@ impl Default for Aes67InputConfig {
             sample_rate: 48_000,
             channels: 2,
             channels_map: vec![0, 1],
+            expected_ssrc: None,
             output_channels: 2,
             block_frames: crate::engine::DEFAULT_BLOCK_FRAMES,
             adaptive: false,
@@ -412,6 +419,9 @@ pub enum FeedOutcome {
     },
     /// payload type 不是本流（其他流/杂包），忽略。
     ForeignPayload,
+    /// payload type 相符但 SSRC 不是本流期望值：属于**别的发送端**（同组同端口多流场景），
+    /// 计为 foreign 并丢弃；不重锚、不进抖动环。
+    ForeignSsrc,
 }
 
 impl FeedOutcome {
@@ -426,6 +436,7 @@ impl FeedOutcome {
             FeedOutcome::Late { .. } => "late",
             FeedOutcome::Overflow { .. } => "overflow",
             FeedOutcome::ForeignPayload => "foreign_payload",
+            FeedOutcome::ForeignSsrc => "foreign_ssrc",
         }
     }
 }
@@ -899,8 +910,12 @@ pub struct Aes67InputStats {
     pub out_of_order: u64,
     /// 畸形包数（RTP 解析失败或 payload 非整帧）。
     pub malformed: u64,
-    /// payload type 不匹配而忽略的包数。
+    /// payload type 不匹配而忽略的包数（含 SSRC 不符，见 `foreign_ssrc`）。
     pub foreign_payloads: u64,
+    /// 其中 SSRC 不符（同组同端口上别的发送端）的包数。
+    pub foreign_ssrc: u64,
+    /// 快照：配置里期望的 SSRC（`None` = 不校验，`ssrc` 由首包学得）。
+    pub expected_ssrc: Option<u32>,
     /// 时间戳大跳变触发的流重置次数。
     pub timestamp_jumps: u64,
     /// SSRC 变化触发的流重置次数。
@@ -915,6 +930,16 @@ pub struct Aes67InputStats {
     pub asrc_bypasses: u64,
     /// 快照：自适应缓冲状态（fixed 模式下 mode="fixed"）。
     pub adaptive: AdaptiveInputStats,
+}
+
+impl Aes67InputStats {
+    /// SSRC 来源：配置钉住 `config`，否则是首包学来的 `learned`（未锚定时也是 learned）。
+    pub const fn ssrc_source(&self) -> &'static str {
+        match self.expected_ssrc {
+            Some(_) => "config",
+            None => "learned",
+        }
+    }
 }
 
 /// host 侧 ASRC 运行状态（构造期固定配置，运行期只更新内部状态）。
@@ -1268,6 +1293,7 @@ impl Aes67Input {
         let fill = self.jitter_fill();
         stats.jitter_fill = fill;
         stats.ssrc = self.ssrc;
+        stats.expected_ssrc = self.config.expected_ssrc;
         stats.asrc = self
             .asrc
             .as_ref()
@@ -1355,6 +1381,14 @@ impl Aes67Input {
         if header.payload_type != self.config.payload_type {
             self.stats.foreign_payloads = self.stats.foreign_payloads.saturating_add(1);
             return Ok(FeedOutcome::ForeignPayload);
+        }
+        // 同组同端口多流：按 SSRC 分流。未知 SSRC 的包是别人的，不能触发重锚。
+        if let Some(expected) = self.config.expected_ssrc {
+            if header.ssrc != expected {
+                self.stats.foreign_payloads = self.stats.foreign_payloads.saturating_add(1);
+                self.stats.foreign_ssrc = self.stats.foreign_ssrc.saturating_add(1);
+                return Ok(FeedOutcome::ForeignSsrc);
+            }
         }
         let frames = match frames_in_payload(parsed.payload_len, self.config.channels) {
             Ok(frames) => frames,
@@ -2049,6 +2083,7 @@ mod asrc_unit_tests {
             sample_rate: 48_000,
             channels: 2,
             channels_map: vec![0, 1],
+            expected_ssrc: None,
             output_channels: 2,
             block_frames: crate::engine::DEFAULT_BLOCK_FRAMES,
             jitter_target_frames: 0,

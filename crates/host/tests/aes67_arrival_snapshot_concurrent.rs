@@ -68,6 +68,7 @@ fn config() -> Aes67InputConfig {
         sample_rate: 48_000,
         payload_type: PT,
         jitter_target_frames: 192,
+        expected_ssrc: None,
         adaptive: true,
         ..Aes67InputConfig::default()
     }

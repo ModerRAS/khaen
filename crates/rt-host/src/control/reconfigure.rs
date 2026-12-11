@@ -900,7 +900,10 @@ impl ChannelsState {
                     "reanchors": stats.reanchors,
                     "malformed": stats.malformed,
                     "foreign_payloads": stats.foreign_payloads,
+                    "foreign_ssrc": stats.foreign_ssrc,
                     "ssrc": stats.ssrc,
+                    "ssrc_source": stats.ssrc_source(),
+                    "expected_ssrc": stats.expected_ssrc,
                     "jitter_fill": stats.jitter_fill,
                     "asrc": stats.asrc.map(|asrc| json!({
                         "enabled": asrc.enabled,
@@ -938,6 +941,7 @@ impl ChannelsState {
             output_channels: self.current.content_channels,
             block_frames: self.current.block_frames,
             jitter_target_frames: self.current.jitter_frames,
+            expected_ssrc: self.base_config.input.expected_ssrc,
             // 主流是否自适应来自启动配置：热重配不改变缓冲模式（to_config 沿用 base）。
             adaptive: self.base_config.input.adaptive,
         };
