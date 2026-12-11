@@ -19,11 +19,36 @@ export interface RoutingInput {
   label: string
 }
 
+/** 交点滤波（daemon 契约 2026-12-11）：无 filter 字段 = 无滤波；filter:null 与缺省等价。 */
+export interface RoutingFilter {
+  kind: 'low_cut' | 'high_cut'
+  hz: number
+  filter_type: string
+  mode: 'iir' | 'fir'
+  taps: number | null
+}
+
 export interface RoutingCell {
   in_channel: string
   out_channel: string
   gain_db: number
   connected: boolean
+  /** 只有 daemon 真的下发/回显 filter 时才带这个键（缺键 = 老方案无滤波）。 */
+  filter?: RoutingFilter | null
+}
+
+/** 解析 daemon 的 filter 字段；形状不合法返回 null（不猜、不补默认）。 */
+export function parseRoutingFilter(raw: unknown): RoutingFilter | null {
+  if (!isRecord(raw)) return null
+  const kind = raw.kind
+  const hz = num(raw.hz)
+  const type = str(raw.filter_type)
+  if (kind !== 'low_cut' && kind !== 'high_cut') return null
+  if (hz === null || hz <= 0) return null
+  if (type === null) return null
+  const mode = raw.mode === 'fir' ? 'fir' : 'iir'
+  const taps = num(raw.taps)
+  return { kind, hz, filter_type: type, mode, taps }
 }
 
 export type GraphIdStatus = 'active' | 'stale' | 'unknown'
@@ -100,12 +125,15 @@ function parseCells(raw: unknown): RoutingCell[] {
     const outCh = str(item.out_channel)
     if (inCh === null || outCh === null) return []
     const gain = num(item.gain_db)
+    const hasFilter = Object.prototype.hasOwnProperty.call(item, 'filter')
     return [{
       in_channel: inCh,
       out_channel: outCh,
       // 断开时后端给的是最后连接值；缺失才回落 0，且不改 connected 语义
       gain_db: gain ?? 0,
-      connected: item.connected === true
+      connected: item.connected === true,
+      // 保留键的存在性：回读比对要靠它判断「daemon 是否回显了 filter」
+      ...(hasFilter ? { filter: parseRoutingFilter(item.filter) } : {})
     }]
   })
 }

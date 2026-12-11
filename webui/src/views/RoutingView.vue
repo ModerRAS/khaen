@@ -20,8 +20,10 @@ import { refreshStatus, statusState } from '@/stores/status'
 import {
   applyRoutingPreset,
   fetchRouting,
+  parseRoutingFilter,
   writeCellsRebase,
   type RoutingCell,
+  type RoutingFilter,
   type RoutingMatrix,
   type RoutingPresetName
 } from '@/api/routingMatrix'
@@ -43,14 +45,7 @@ const error = ref<string | null>(null)
 const applying = ref(false)
 const openStreams = ref(new Set<string>())
 
-/** 交点滤波（daemon 契约更正版）：kind、hz、filter_type 与现有 hpf_type 同域、mode=iir|fir、taps 仅 FIR。 */
-interface CellFilter {
-  kind: 'low_cut' | 'high_cut'
-  hz: number
-  filter_type: string
-  mode: 'iir' | 'fir'
-  taps?: number | null
-}
+type CellFilter = RoutingFilter
 
 interface PendingCell {
   in_channel: string
@@ -69,21 +64,18 @@ const FILTER_CACHE_KEY = ['khaen', 'filters', 'v2', 'routing'].join('.')
 const appliedFilters = ref(new Map<string, CellFilter>())
 
 function readFilter(value: unknown): CellFilter | null {
-  if (typeof value !== 'object' || value === null) return null
-  const record = value as Record<string, unknown>
-  if (record.kind !== 'low_cut' && record.kind !== 'high_cut') return null
-  if (typeof record.hz !== 'number' || !Number.isFinite(record.hz)) return null
-  if (typeof record.filter_type !== 'string' || record.filter_type.length === 0) return null
-  const mode = record.mode === 'fir' ? 'fir' : 'iir'
-  const taps = typeof record.taps === 'number' && Number.isFinite(record.taps) ? record.taps : null
-  return { kind: record.kind, hz: record.hz, filter_type: record.filter_type, mode, taps }
+  return parseRoutingFilter(value)
 }
 
+function matrixCell(input: string, output: string): RoutingCell | undefined {
+  return matrix.value?.cells.find((cell) => cell.in_channel === input && cell.out_channel === output)
+}
+
+/** daemon 真的回显了 filter 键才当作服务端事实；缺键 = 还没上线该字段。 */
 function serverFilter(input: string, output: string): CellFilter | null {
-  const hit = matrix.value?.cells.find((cell) => cell.in_channel === input && cell.out_channel === output) as
-    | Record<string, unknown>
-    | undefined
-  return readFilter(hit?.filter)
+  const cell = matrixCell(input, output)
+  if (cell === undefined || !Object.prototype.hasOwnProperty.call(cell, 'filter')) return null
+  return cell.filter ?? null
 }
 
 /** 交点当前滤波：草稿优先（null=已清除），其次本地已应用记录，最后服务端回显。 */
@@ -91,7 +83,9 @@ function cellFilter(input: string, output: string): CellFilter | null {
   const key = cellKey(input, output)
   const draft = pending.value.get(key)
   if (draft !== undefined && draft.filter !== undefined) return draft.filter
-  return appliedFilters.value.get(key) ?? serverFilter(input, output)
+  const cell = matrixCell(input, output)
+  if (cell !== undefined && Object.prototype.hasOwnProperty.call(cell, 'filter')) return cell.filter ?? null
+  return appliedFilters.value.get(key) ?? null
 }
 
 function filterMark(input: string, output: string): string {
@@ -679,10 +673,26 @@ async function apply(): Promise<boolean> {
       ElMessage.error(lastApplyError.value)
       return false
     }
+    // 滤波回读：只有 daemon 真回显了 filter 键才比对；未上线时保持本地记录（不制造假失败）
+    const filterMismatched = drafts.filter((draft) => {
+      if (draft.filter === undefined) return false
+      const cell = live.get(draft.in_channel + ':' + draft.out_channel)
+      if (cell === undefined) return true
+      if (!Object.prototype.hasOwnProperty.call(cell, 'filter')) return false
+      return JSON.stringify(cell.filter ?? null) !== JSON.stringify(draft.filter)
+    })
+    if (filterMismatched.length > 0) {
+      lastApplyError.value = t('routingV2.filterReadbackMismatch', { count: filterMismatched.length })
+      ElMessage.error(lastApplyError.value)
+      return false
+    }
     for (const draft of drafts) {
       if (draft.filter === undefined) continue
       const key = cellKey(draft.in_channel, draft.out_channel)
-      if (draft.filter === null) appliedFilters.value.delete(key)
+      const cell = live.get(draft.in_channel + ':' + draft.out_channel)
+      const echoed = cell !== undefined && Object.prototype.hasOwnProperty.call(cell, 'filter')
+      if (echoed) appliedFilters.value.delete(key)
+      else if (draft.filter === null) appliedFilters.value.delete(key)
       else appliedFilters.value.set(key, draft.filter)
     }
     persistAppliedFilters()
