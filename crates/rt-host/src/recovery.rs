@@ -36,8 +36,9 @@ use khaen_host::backend::BackendError;
 use khaen_host::runtime::{Runtime, RuntimeError, RuntimeStatus};
 
 use crate::app::{
-    check_device_rate, device_pcm_index, input_stream_ids, print_status, read_cards_text,
-    read_hw_rate, resolve_card_index, write_status_file_ext,
+    adaptive_snapshot_cells, check_device_rate, device_pcm_index, input_buffer_views,
+    input_stream_ids, print_status, read_cards_text, read_hw_rate, resolve_card_index,
+    write_status_file_ext, InputBuffersStatus,
 };
 
 /// 第一次重开前的退避（毫秒）。
@@ -288,8 +289,16 @@ fn persist_status<P: PcmOutput>(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     let test_tone = bridge.test_tone().map(|slot| slot.as_ref());
-    // T311：input_buffers 的 stream_id 来自当前生效的输入表（与 input_streams 同序）。
+    // T311/T311b：input_buffers 的标识来自当前生效的输入表（与 input_streams 同序）；
+    // 数值来自块线程发布的无锁快照单元。**每次取当前单元**：热重配会重建输入总线
+    // （Runtime::reconfigure → Aes67InputBus::new），缓存启动时的 Arc 会把状态冻结在重配前。
     let input_ids = input_stream_ids(runtime.config());
+    let cells = adaptive_snapshot_cells(runtime);
+    let views = input_buffer_views(&cells);
+    let input_buffers = InputBuffersStatus {
+        ids: &input_ids,
+        views: &views,
+    };
     if let Err(error) = write_status_file_ext(
         path,
         &status,
@@ -297,7 +306,7 @@ fn persist_status<P: PcmOutput>(
         Some(&runtime.config().engine),
         Some(&tracker),
         test_tone,
-        Some(&input_ids),
+        Some(&input_buffers),
     ) {
         eprintln!(
             "khaen-rt-host: cannot write status file {}: {error}",
@@ -350,9 +359,16 @@ fn enqueue_status<P: PcmOutput>(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     let tone = bridge.test_tone().cloned();
-    // T311：输入标识在块线程侧取快照（非 RT 的少量分配），随作业 move 到写盘线程。
+    // T311/T311b：块线程只做 '取标识 + Arc clone 快照单元'（无锁、不读快照值）；
+    // 快照读取与视图分配都在写盘线程完成，块线程不额外做工作。
     let input_ids = input_stream_ids(runtime.config());
+    let cells = adaptive_snapshot_cells(runtime);
     let job: StatusJob = Box::new(move || {
+        let views = input_buffer_views(&cells);
+        let input_buffers = InputBuffersStatus {
+            ids: &input_ids,
+            views: &views,
+        };
         if let Err(error) = write_status_file_ext(
             &path,
             &status,
@@ -360,7 +376,7 @@ fn enqueue_status<P: PcmOutput>(
             Some(&engine),
             Some(&tracker),
             tone.as_deref(),
-            Some(&input_ids),
+            Some(&input_buffers),
         ) {
             eprintln!(
                 "khaen-rt-host: cannot write status file {}: {error}",

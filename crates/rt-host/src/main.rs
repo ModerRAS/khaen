@@ -1084,37 +1084,136 @@ mod app {
         ids
     }
 
-    // ==== input_buffers 里「没有数据源」的字段：null + 具体原因（不编数值）====
+    // ==== input_buffers：能拿到的一律给真值；拿不到的 null + 具体原因（不编数值）====
     //
-    // 纪律：能给出真实值的字段一律给真实值；没有数据来源的一律 null，并写明为什么。
-    // 下面这几条原因就是答案的一部分——host 侧接线完成后（公开 API 另派任务），
-    // 这里只把 null 换成真值、不改字段名/形状。
+    // 纪律：有数据来源的字段一律给真值；没有数据来源的一律 null，并写明为什么。
+    // T311b：host 交出了到达时刻与无锁快照（`AdaptiveSnapshot`），于是 probe / 最近调整 /
+    // underruns_after_decrease 都变成真值；仍然 null 的只剩「这条链上根本不存在的数据」
+    // （alignment / not_due / skips），它们的 reason 常量就是答案的一部分。
 
-    /// `probe` 为 null 的原因。
-    pub(crate) const INPUT_PROBE_REASON: &str =
-        "host does not export arrival timestamps or a non-RT probe snapshot for this ring (adaptive mode consumes the window on the RT block path; fixed mode keeps it inside the ring); min/max/samples are therefore unknown, not zero";
+    /// `probe` 为 null 的原因（快照在，但还没有任何到达样本）。
+    pub(crate) const INPUT_PROBE_ABSENT_REASON: &str =
+        "no probe window yet: the arrival-deviation probe has no samples since the last timeline rebuild (no packets arrived yet on this stream), so min/max/samples are unknown, not zero";
     /// `alignment` 为 null 的原因。
     pub(crate) const INPUT_ALIGNMENT_REASON: &str =
         "cross-stream alignment needs per-stream SDP ts-refclk/mediaclk plus a locked PTP clock; the runtime input table carries neither (PTP is NOT_WIRED in this build), so no group is invented";
-    /// `adjustments` 为 null（计数 > 0）的原因。
+    /// `adjustments` 为 null（计数 > 0，但快照里没有逐条记录）的原因。
     pub(crate) const INPUT_ADJUSTMENTS_REASON: &str =
-        "host exports only the adjustment count (adjustments_count); the per-decision target/time/reason list is not retained, so the array is null instead of being synthesized";
-    /// `counters.not_due`/`skips`/`underruns_after_decrease` 为 null 的原因。
-    pub(crate) const INPUT_COUNTERS_REASON: &str =
-        "the production ring reports Filled/Warmup/Underrun only: there are no not_due/skips counters and no post-decrease attribution, so those three counters are null (underruns itself is real)";
+        "the snapshot keeps the most recent <=16 adjustment records and can drop one while it is being overwritten; with adjustments_count > 0 and no records in this snapshot the list cannot be reconstructed, so it is null instead of being synthesized";
+    /// 整个自适应快照缺失（只有测试/旧入口不传快照）时逐字段的原因。
+    pub(crate) const INPUT_SNAPSHOT_ABSENT_REASON: &str =
+        "the status file was written without the runtime's adaptive snapshot (test/legacy entry), so this value is unknown rather than zero";
     /// `stream_id` 为 null 的原因（只有测试入口会缺启动输入表）。
     pub(crate) const INPUT_STREAM_ID_REASON: &str =
         "the status file was written without the startup input table, so this stream cannot be identified";
 
-    /// 构建 `input_buffers`（每路一项；字段名/类型是契约，host 侧接入后只填值）。
+    /// 到达偏差探针的只读视图（毫秒；负 = 早到）。
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) struct ProbePeekView {
+        /// 自上次时间线重建以来的最小偏差（ms）。
+        pub min_ms: f64,
+        /// 自上次时间线重建以来的最大偏差（ms）。
+        pub max_ms: f64,
+        /// 样本数（包数）。
+        pub samples: u64,
+    }
+
+    /// 一次自适应调整的只读视图（host `AdjustmentRecord` 在状态侧的投影）。
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct AdjustmentView {
+        /// 调整前目标（帧）。
+        pub before_frames: u64,
+        /// 调整后目标（帧）。
+        pub after_frames: u64,
+        /// 原因（`startup` | `raise` | `lower`）。
+        pub reason: &'static str,
+        /// 决策时刻（ns；与收包到达时刻同一个单调钟）。
+        pub at_ns: u64,
+    }
+
+    /// 一路输入的缓冲快照视图（host `AdaptiveSnapshot` 在渲染侧的所有权副本）。
     ///
-    /// 真实值来源：`AdaptiveInputStats`（mode/mode_source/target_frames/starting/adjustments
-    /// 计数）与 `Aes67InputStats`（underruns）——都是 host 已导出的快照，这里只整形不改数。
-    /// `adjustments` 的语义：计数为 0 时给 `[]`（事实：一次调整都没有），计数 > 0 时
-    /// 没有逐次事件来源 ⇒ null + `adjustments_reason`。
+    /// 为什么转成 rt-host 自己的类型：状态线程要能按值持有（host 的
+    /// `AdjustmentLogSnapshot` 只能由 host 构造），测试也要能**不碰 RT 路径**构造一份，
+    /// 用真实形状断言 JSON。
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub(crate) struct InputBufferView {
+        /// `fixed` | `adaptive`。
+        pub mode: &'static str,
+        /// `default` | `config`。
+        pub mode_source: &'static str,
+        /// 当前目标延迟（帧）。
+        pub target_frames: u64,
+        /// 是否仍在启动预热（adaptive 开但还没开始动）。
+        pub starting: bool,
+        /// 已经生效的调整次数。
+        pub adjustments_count: u64,
+        /// 到达偏差探针快照（None = 还没有样本）。
+        pub probe: Option<ProbePeekView>,
+        /// 最近 ≤16 次调整（旧 → 新）。
+        pub recent_adjustments: Vec<AdjustmentView>,
+        /// "最近一次下调"期间发生的欠载块数（fixed 恒 0）。
+        pub underruns_after_decrease: u64,
+    }
+
+    /// 调整原因 → 稳定字符串（与 `input_buffers[].adjustments[].reason` 契约一致）。
+    pub(crate) fn adjustment_reason_name(
+        reason: khaen_aoip_aes67::latency::Reason,
+    ) -> &'static str {
+        use khaen_aoip_aes67::latency::Reason;
+        match reason {
+            Reason::Startup => "startup",
+            Reason::Raise => "raise",
+            Reason::Lower => "lower",
+        }
+    }
+
+    /// host 自适应快照 → 渲染视图（纯读；除 ≤16 条记录的小 Vec 外不分配）。
+    pub(crate) fn input_buffer_view(
+        snapshot: &khaen_host::aes67_input::AdaptiveSnapshot,
+    ) -> InputBufferView {
+        InputBufferView {
+            mode: snapshot.mode,
+            mode_source: snapshot.mode_source,
+            target_frames: snapshot.target_frames,
+            starting: snapshot.starting,
+            adjustments_count: snapshot.adjustments,
+            probe: snapshot.probe.map(|peek| ProbePeekView {
+                min_ms: peek.min_ms,
+                max_ms: peek.max_ms,
+                samples: peek.samples,
+            }),
+            recent_adjustments: snapshot
+                .recent_adjustments
+                .iter()
+                .map(|record| AdjustmentView {
+                    before_frames: record.before_frames,
+                    after_frames: record.after_frames,
+                    reason: adjustment_reason_name(record.reason),
+                    at_ns: record.at_ns,
+                })
+                .collect(),
+            underruns_after_decrease: snapshot.underruns_after_decrease,
+        }
+    }
+
+    /// 逐路输入缓冲的渲染输入（ids 与 views 同序；`None` = 测试/旧入口没给快照）。
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct InputBuffersStatus<'a> {
+        /// 每路输入的稳定标识（与 `status.input_streams` 同序）。
+        pub ids: &'a [InputStreamId],
+        /// 每路输入的自适应快照视图（与 `status.input_streams` 同序）。
+        pub views: &'a [InputBufferView],
+    }
+
+    /// 构建 `input_buffers`（每路一项；字段名/类型是契约，只换值不改形状）。
+    ///
+    /// 真实值来源：host 的 `AdaptiveSnapshot`（`InputBufferView`：mode/mode_source/target/
+    /// starting/调整次数/探针/最近调整/下调后欠载）与 `Aes67InputStats`（underruns）。
+    /// 没有快照（测试/旧入口）时退回 host 的 `AdaptiveInputStats`，其余字段 null + 原因。
     pub(crate) fn render_input_buffers(
         streams: &[khaen_host::aes67_input::Aes67InputStats],
-        ids: Option<&[InputStreamId]>,
+        input_buffers: Option<&InputBuffersStatus<'_>>,
         plan_rate: u32,
     ) -> serde_json::Value {
         // 速率未知（方案未加载）时按 1 处理只为避免除零；此时 target_ms 由调用方
@@ -1125,58 +1224,149 @@ mod app {
                 .iter()
                 .enumerate()
                 .map(|(index, stream)| {
-                    let adaptive = stream.adaptive;
-                    let frames = adaptive.target_frames;
-                    let target_ms = frames as f64 * 1000.0 / rate;
-                    let stream_id = ids.and_then(|ids| ids.get(index));
-                    let adjustments = if adaptive.adjustments == 0 {
-                        serde_json::json!([])
+                    let stats = stream.adaptive;
+                    let view = input_buffers.and_then(|buffers| buffers.views.get(index));
+                    let id = input_buffers.and_then(|buffers| buffers.ids.get(index));
+                    // 有快照以快照为准（比 stats 多探测与逐次调整）；没有则退回 stats。
+                    let (mode, mode_source, target_frames, starting, adjustments_count) = match view
+                    {
+                        Some(view) => (
+                            view.mode,
+                            view.mode_source,
+                            view.target_frames,
+                            view.starting,
+                            view.adjustments_count,
+                        ),
+                        None => (
+                            stats.mode,
+                            stats.mode_source,
+                            stats.target_frames,
+                            stats.starting,
+                            stats.adjustments,
+                        ),
+                    };
+                    let target_ms = target_frames as f64 * 1000.0 / rate;
+                    let (probe, probe_reason) = match (view, view.and_then(|view| view.probe)) {
+                        (Some(_), Some(peek)) => (
+                            serde_json::json!({
+                                "min_ms": peek.min_ms,
+                                "max_ms": peek.max_ms,
+                                "samples": peek.samples,
+                            }),
+                            serde_json::Value::Null,
+                        ),
+                        (Some(_), None) => (
+                            serde_json::Value::Null,
+                            serde_json::json!(INPUT_PROBE_ABSENT_REASON),
+                        ),
+                        (None, _) => (
+                            serde_json::Value::Null,
+                            serde_json::json!(INPUT_SNAPSHOT_ABSENT_REASON),
+                        ),
+                    };
+                    let (adjustments, adjustments_reason) = if adjustments_count == 0 {
+                        // 事实：一次调整都没有 ⇒ 空列表（可与「未知」区分）。
+                        (serde_json::json!([]), serde_json::Value::Null)
+                    } else if let Some(view) =
+                        view.filter(|view| !view.recent_adjustments.is_empty())
+                    {
+                        let entries: Vec<serde_json::Value> = view
+                            .recent_adjustments
+                            .iter()
+                            .map(|record| {
+                                serde_json::json!({
+                                    "before_frames": record.before_frames,
+                                    "after_frames": record.after_frames,
+                                    "reason": record.reason,
+                                    "at_ns": record.at_ns,
+                                })
+                            })
+                            .collect();
+                        (serde_json::Value::Array(entries), serde_json::Value::Null)
                     } else {
-                        serde_json::Value::Null
+                        (
+                            serde_json::Value::Null,
+                            match view {
+                                Some(_) => serde_json::json!(INPUT_ADJUSTMENTS_REASON),
+                                None => serde_json::json!(INPUT_SNAPSHOT_ABSENT_REASON),
+                            },
+                        )
+                    };
+                    let (underruns_after_decrease, underruns_after_decrease_reason) = match view {
+                        Some(view) => (
+                            serde_json::json!(view.underruns_after_decrease),
+                            serde_json::Value::Null,
+                        ),
+                        None => (
+                            serde_json::Value::Null,
+                            serde_json::json!(INPUT_SNAPSHOT_ABSENT_REASON),
+                        ),
                     };
                     serde_json::json!({
-                        "stream_id": match stream_id {
+                        "stream_id": match id {
                             Some(id) => serde_json::json!(id.stream_id),
                             None => serde_json::Value::Null,
                         },
-                        "stream_id_reason": match stream_id {
+                        "stream_id_reason": match id {
                             Some(_) => serde_json::Value::Null,
                             None => serde_json::json!(INPUT_STREAM_ID_REASON),
                         },
-                        "mode": adaptive.mode,
-                        "mode_source": adaptive.mode_source,
+                        "mode": mode,
+                        "mode_source": mode_source,
                         "target_ms": target_ms,
-                        "latency_frames": frames,
-                        "starting": adaptive.starting,
-                        "probe": serde_json::Value::Null,
-                        "probe_reason": INPUT_PROBE_REASON,
+                        "latency_frames": target_frames,
+                        "starting": starting,
+                        "probe": probe,
+                        "probe_reason": probe_reason,
                         "alignment": serde_json::Value::Null,
                         "alignment_reason": INPUT_ALIGNMENT_REASON,
                         "adjustments": adjustments,
-                        "adjustments_count": adaptive.adjustments,
-                        "adjustments_reason": if adaptive.adjustments == 0 {
-                            serde_json::Value::Null
-                        } else {
-                            serde_json::json!(INPUT_ADJUSTMENTS_REASON)
-                        },
+                        "adjustments_count": adjustments_count,
+                        "adjustments_reason": adjustments_reason,
                         "counters": {
                             "not_due": serde_json::Value::Null,
+                            "not_due_reason": khaen_host::aes67_input::NOT_DUE_ABSENT_REASON,
                             "skips": serde_json::Value::Null,
+                            "skips_reason": khaen_host::aes67_input::SKIPS_ABSENT_REASON,
                             "underruns": stream.underruns,
-                            "underruns_after_decrease": serde_json::Value::Null,
+                            "underruns_after_decrease": underruns_after_decrease,
+                            "underruns_after_decrease_reason": underruns_after_decrease_reason,
                         },
-                        "counters_reason": INPUT_COUNTERS_REASON,
                     })
                 })
                 .collect(),
         )
     }
 
+    /// 取当前生效的逐路自适应快照单元（可 clone 给状态线程）。
+    ///
+    /// 为什么每次落盘都从 runtime 取、而不是启动时缓存一份：**热重配会重建输入总线**
+    /// （`Runtime::reconfigure` → `Aes67InputBus::new`），缓存的 `Arc` 会一直指着旧环，
+    /// 状态就冻结在重配前。这里只是 `&Runtime` 只读 + `Arc::clone`，无锁、不阻塞块线程。
+    pub(crate) fn adaptive_snapshot_cells<P: PcmOutput>(
+        runtime: &Runtime<P>,
+    ) -> Vec<Arc<khaen_host::aes67_input::AdaptiveSnapshotCell>> {
+        let streams = runtime.input_bus().stream_count();
+        (0..streams)
+            .filter_map(|index| runtime.input_adaptive_snapshot_cell(index))
+            .collect()
+    }
+
+    /// 快照单元 → 渲染视图（在状态写盘线程里做：只读原子量，不与块线程争锁）。
+    pub(crate) fn input_buffer_views(
+        cells: &[Arc<khaen_host::aes67_input::AdaptiveSnapshotCell>],
+    ) -> Vec<InputBufferView> {
+        cells
+            .iter()
+            .map(|cell| input_buffer_view(&cell.snapshot()))
+            .collect()
+    }
+
     /// 增量版状态文件写入：`format`（数据面块长/速率/通道）与 `reconfigure`（M3b 热重配
     /// generation/last_gap_ms/last_result/在飞）是向后兼容的纯增量字段。
     ///
-    /// `input_ids`（T311）是启动输入表逐流展开的标识：与 `status.input_streams` 同序；
-    /// 只有测试入口会传 None（此时 `input_buffers[].stream_id` 为 null + 原因）。
+    /// `input_buffers`（T311/T311b）是逐流输入缓冲的标识 + 自适应快照视图：与
+    /// `status.input_streams` 同序；只有测试入口会传 None（此时相关字段为 null + 原因）。
     #[allow(clippy::too_many_arguments)]
     pub fn write_status_file_ext(
         path: &Path,
@@ -1185,7 +1375,7 @@ mod app {
         format: Option<&EngineConfig>,
         reconfigure: Option<&crate::control::ReconfigureTracker>,
         test_tone: Option<&crate::control::test_tone::TestToneSlot>,
-        input_ids: Option<&[InputStreamId]>,
+        input_buffers: Option<&InputBuffersStatus<'_>>,
     ) -> std::io::Result<()> {
         let graph_id = match status.graph.graph_id.as_deref() {
             Some(id) => json_string(id),
@@ -1261,10 +1451,10 @@ mod app {
                 .collect(),
         );
         let input_streams_json = input_streams_json.to_string();
-        // T311：每路接收缓冲的可观测视图（形状一次定死；host 侧接入前没有数据源的字段
+        // T311/T311b：每路接收缓冲的可观测视图（形状一次定死；没有数据来源的字段
         // 一律 null + 具体原因，不填 0、不造假样本——见 render_input_buffers 的常量）。
         let input_buffers_doc =
-            render_input_buffers(&status.input_streams, input_ids, status.plan_rate);
+            render_input_buffers(&status.input_streams, input_buffers, status.plan_rate);
         let input_buffers_json = input_buffers_doc.to_string();
         // 通道识别测试音（加法字段；没有控制通道时为 null，读方按不可用处理）。
         let test_tone_json = match test_tone {
@@ -1807,7 +1997,7 @@ mod tests {
         }
     }
 
-    // ==== T311：input_buffers（形状一次定死；无源字段 null + 具体原因）====
+    // ==== T311/T311b：input_buffers（形状一次定死；有快照给真值，没有则 null + 具体原因）====
 
     fn fixed_stats(underruns: u64, target_frames: u64) -> Aes67InputStats {
         Aes67InputStats {
@@ -1836,13 +2026,97 @@ mod tests {
         }
     }
 
-    /// 默认（fixed、无调整）每流一项：真实值照给，没有数据源的字段 null + 原因（不填 0）。
+    /// 固定模式的输入缓冲视图（生产由 [app::input_buffer_view] 从 host 快照转出来；
+    /// 测试直接构造同一类型，用真实形状断言 JSON，不依赖 RT 路径）。
+    fn fixed_view(target_frames: u64) -> app::InputBufferView {
+        app::InputBufferView {
+            mode: "fixed",
+            mode_source: "default",
+            target_frames,
+            starting: false,
+            adjustments_count: 0,
+            probe: None,
+            recent_adjustments: Vec::new(),
+            underruns_after_decrease: 0,
+        }
+    }
+
+    /// 自适应模式的输入缓冲视图（adjustments_count 由记录条数给出）。
+    fn adaptive_view(
+        target_frames: u64,
+        starting: bool,
+        probe: Option<app::ProbePeekView>,
+        recent: Vec<app::AdjustmentView>,
+    ) -> app::InputBufferView {
+        app::InputBufferView {
+            mode: "adaptive",
+            mode_source: "config",
+            target_frames,
+            starting,
+            adjustments_count: recent.len() as u64,
+            probe,
+            recent_adjustments: recent,
+            underruns_after_decrease: 0,
+        }
+    }
+
+    fn buffers<'a>(
+        ids: &'a [app::InputStreamId],
+        views: &'a [app::InputBufferView],
+    ) -> app::InputBuffersStatus<'a> {
+        app::InputBuffersStatus { ids, views }
+    }
+
+    /// 没有快照（测试/旧入口）：能拿到的照给，拿不到的 null + 原因，绝不许填 0。
     #[test]
-    fn input_buffers_default_fixed_streams_have_no_fabricated_numbers() {
+    fn input_buffers_without_snapshot_stays_null_with_reasons() {
+        let doc = app::render_input_buffers(&[adaptive_stats(384, true, 3)], None, 48_000);
+        let entry = &doc[0];
+        assert!(entry["stream_id"].is_null());
+        assert!(entry["stream_id_reason"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()));
+        assert_eq!(entry["mode"], serde_json::json!("adaptive"));
+        assert_eq!(entry["target_ms"], serde_json::json!(8.0));
+        assert_eq!(entry["starting"], serde_json::json!(true));
+        // 没有快照：probe / 调整记录 / 下调后欠载都只能是 null + 原因。
+        assert!(entry["probe"].is_null());
+        assert!(entry["probe_reason"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()));
+        assert!(entry["adjustments"].is_null());
+        assert_eq!(entry["adjustments_count"], serde_json::json!(3));
+        assert!(entry["adjustments_reason"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()));
+        assert!(entry["counters"]["underruns_after_decrease"].is_null());
+        assert!(entry["counters"]["underruns_after_decrease_reason"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()));
+        // not_due / skips 这条链上根本不存在：null + host 的稳定原因。
+        for (counter, reason) in [
+            ("not_due", khaen_host::aes67_input::NOT_DUE_ABSENT_REASON),
+            ("skips", khaen_host::aes67_input::SKIPS_ABSENT_REASON),
+        ] {
+            assert!(entry["counters"][counter].is_null(), "{counter}");
+            assert_eq!(
+                entry["counters"][format!("{counter}_reason")],
+                serde_json::json!(reason),
+                "{counter} 的 null 必须带 host 的稳定原因"
+            );
+        }
+    }
+
+    /// fixed 模式（有快照）：真实值照给——probe 没样本时 null + 原因，
+    /// underruns_after_decrease 是真实的 0，调整列表为空。
+    #[test]
+    fn input_buffers_fixed_stream_from_snapshot_fills_real_values() {
         let ids = vec![app::InputStreamId {
             stream_id: "239.69.16.150:5004".to_string(),
         }];
-        let doc = app::render_input_buffers(&[fixed_stats(5, 192)], Some(&ids), 48_000);
+        let views = vec![fixed_view(192)];
+        let doc =
+            app::render_input_buffers(&[fixed_stats(5, 192)], Some(&buffers(&ids, &views)), 48_000);
         let entry = &doc[0];
         assert_eq!(entry["stream_id"], serde_json::json!("239.69.16.150:5004"));
         assert!(entry["stream_id_reason"].is_null());
@@ -1851,59 +2125,126 @@ mod tests {
         assert_eq!(entry["latency_frames"], serde_json::json!(192), "默认 4 ms");
         assert_eq!(entry["target_ms"], serde_json::json!(4.0));
         assert_eq!(entry["starting"], serde_json::json!(false));
-        // 没有数据源：null + 非空原因，绝不许填 0。
-        for (field, reason) in [("probe", "probe_reason"), ("alignment", "alignment_reason")] {
-            assert!(entry[field].is_null(), "{field} must be null");
-            assert!(
-                entry[reason].as_str().is_some_and(|text| !text.is_empty()),
-                "{reason} must explain the null"
-            );
-        }
-        for counter in ["not_due", "skips", "underruns_after_decrease"] {
-            assert!(
-                entry["counters"][counter].is_null(),
-                "counters.{counter} must be null, not 0"
-            );
-        }
+        // 快照在、但还没有到达样本：null + 原因（不是 0）。
+        assert!(entry["probe"].is_null());
+        assert_eq!(
+            entry["probe_reason"],
+            serde_json::json!(app::INPUT_PROBE_ABSENT_REASON)
+        );
+        // fixed 恒 0 是真值，不是未知。
+        assert_eq!(
+            entry["counters"]["underruns_after_decrease"],
+            serde_json::json!(0)
+        );
+        assert!(entry["counters"]["underruns_after_decrease_reason"].is_null());
         assert_eq!(
             entry["counters"]["underruns"],
             serde_json::json!(5),
             "underruns 是真实值"
         );
-        assert!(
-            entry["counters_reason"]
-                .as_str()
-                .is_some_and(|text| !text.is_empty()),
-            "缺三个计数器时必须给原因"
-        );
-        // 0 次调整 = 事实上的空列表（可与「未知」区分）；计数恒为真实值。
+        // 0 次调整 = 事实上的空列表（可与「未知」区分）。
         assert_eq!(entry["adjustments"], serde_json::json!([]));
         assert_eq!(entry["adjustments_count"], serde_json::json!(0));
         assert!(entry["adjustments_reason"].is_null());
+        assert!(entry["alignment"].is_null());
+        assert_eq!(
+            entry["alignment_reason"],
+            serde_json::json!(app::INPUT_ALIGNMENT_REASON)
+        );
     }
 
-    /// adaptive 有调整次数但 host 不导出逐次事件 ⇒ null + 原因，不编事件。
+    /// adaptive 开、有 1 次调整、probe 有样本：三个"以前拿不到"的字段全变真值。
+    ///
+    /// 这段 JSON 就是给前端看的样例（真实字段名/类型）。
     #[test]
-    fn input_buffers_adaptive_stream_reports_count_but_no_invented_events() {
-        let doc = app::render_input_buffers(&[adaptive_stats(384, true, 3)], None, 48_000);
+    fn input_buffers_adaptive_stream_reports_probe_and_adjustments() {
+        let ids = vec![app::InputStreamId {
+            stream_id: "239.69.16.151:5004".to_string(),
+        }];
+        let views = vec![{
+            let mut view = adaptive_view(
+                288,
+                false,
+                Some(app::ProbePeekView {
+                    min_ms: -0.5,
+                    max_ms: 1.25,
+                    samples: 42,
+                }),
+                vec![app::AdjustmentView {
+                    before_frames: 192,
+                    after_frames: 288,
+                    reason: "raise",
+                    at_ns: 3_000_000_000,
+                }],
+            );
+            view.underruns_after_decrease = 2;
+            view
+        }];
+        let doc = app::render_input_buffers(
+            &[adaptive_stats(288, false, 1)],
+            Some(&buffers(&ids, &views)),
+            48_000,
+        );
         let entry = &doc[0];
-        // 没有启动输入表 ⇒ stream_id null + 原因（测试入口才会缺）。
-        assert!(entry["stream_id"].is_null());
-        assert!(entry["stream_id_reason"]
-            .as_str()
-            .is_some_and(|text| !text.is_empty()));
+        assert_eq!(entry["stream_id"], serde_json::json!("239.69.16.151:5004"));
         assert_eq!(entry["mode"], serde_json::json!("adaptive"));
         assert_eq!(entry["mode_source"], serde_json::json!("config"));
-        assert_eq!(entry["target_ms"], serde_json::json!(8.0));
-        assert_eq!(entry["starting"], serde_json::json!(true));
-        assert_eq!(entry["adjustments_count"], serde_json::json!(3));
-        assert!(
-            entry["adjustments"].is_null(),
-            "没有逐次事件来源时必须是 null，不许编"
+        assert_eq!(entry["starting"], serde_json::json!(false));
+        assert_eq!(entry["latency_frames"], serde_json::json!(288));
+        assert_eq!(
+            entry["target_ms"],
+            serde_json::json!(6.0),
+            "288 帧 @48k = 6 ms"
         );
-        assert!(entry["adjustments_reason"]
-            .as_str()
-            .is_some_and(|text| !text.is_empty()));
+        // probe：真值 + 原因为 null。
+        assert_eq!(entry["probe"]["min_ms"], serde_json::json!(-0.5));
+        assert_eq!(entry["probe"]["max_ms"], serde_json::json!(1.25));
+        assert_eq!(entry["probe"]["samples"], serde_json::json!(42));
+        assert!(entry["probe_reason"].is_null());
+        // 最近调整：逐条真值（before/after/reason/at_ns），不是计数。
+        assert_eq!(entry["adjustments_count"], serde_json::json!(1));
+        assert!(entry["adjustments_reason"].is_null());
+        let record = &entry["adjustments"][0];
+        assert_eq!(record["before_frames"], serde_json::json!(192));
+        assert_eq!(record["after_frames"], serde_json::json!(288));
+        assert_eq!(record["reason"], serde_json::json!("raise"));
+        assert_eq!(record["at_ns"], serde_json::json!(3_000_000_000u64));
+        // 下调后欠载：真值。
+        assert_eq!(
+            entry["counters"]["underruns_after_decrease"],
+            serde_json::json!(2)
+        );
+        assert!(entry["counters"]["underruns_after_decrease_reason"].is_null());
+        // 给前端的样例（--nocapture 可见；字段名/类型即契约）。
+        println!(
+            "input_buffers sample: {}",
+            serde_json::to_string_pretty(entry).expect("json")
+        );
+    }
+
+    /// 调整原因的稳定字符串（与 aoip 控制器枚举一一对应）。
+    #[test]
+    fn adjustment_reason_names_are_stable() {
+        use khaen_aoip_aes67::latency::Reason;
+        assert_eq!(app::adjustment_reason_name(Reason::Startup), "startup");
+        assert_eq!(app::adjustment_reason_name(Reason::Raise), "raise");
+        assert_eq!(app::adjustment_reason_name(Reason::Lower), "lower");
+    }
+
+    /// host 快照 → 视图的映射（用真实的 `AdaptiveSnapshotCell` 快照，不手搓数据）。
+    #[test]
+    fn input_buffer_view_maps_a_real_host_snapshot() {
+        let cell =
+            khaen_host::aes67_input::AdaptiveSnapshotCell::new("adaptive", "config", 384, true);
+        let view = app::input_buffer_view(&cell.snapshot());
+        assert_eq!(view.mode, "adaptive");
+        assert_eq!(view.mode_source, "config");
+        assert_eq!(view.target_frames, 384);
+        assert!(view.starting, "预热中必须如实映射");
+        assert_eq!(view.adjustments_count, 0);
+        assert!(view.probe.is_none(), "没有样本时是 None，不是 0 样本");
+        assert!(view.recent_adjustments.is_empty());
+        assert_eq!(view.underruns_after_decrease, 0);
     }
 
     /// 状态文件：每流一项、与 input_streams 同序、单行 JSON。
@@ -1925,6 +2266,19 @@ mod tests {
                 stream_id: "239.69.16.151:5004".to_string(),
             },
         ];
+        let views = vec![
+            fixed_view(192),
+            adaptive_view(
+                288,
+                true,
+                Some(app::ProbePeekView {
+                    min_ms: -0.25,
+                    max_ms: 0.75,
+                    samples: 7,
+                }),
+                Vec::new(),
+            ),
+        ];
         app::write_status_file_ext(
             &path,
             &runtime,
@@ -1932,7 +2286,7 @@ mod tests {
             None,
             None,
             None,
-            Some(&ids),
+            Some(&buffers(&ids, &views)),
         )
         .expect("write status file");
         let text = std::fs::read_to_string(&path).expect("read status file");
@@ -1955,7 +2309,30 @@ mod tests {
         );
         assert_eq!(buffers[1]["mode"], serde_json::json!("adaptive"));
         assert_eq!(buffers[1]["target_ms"], serde_json::json!(6.0));
-        assert!(buffers[1]["probe"].is_null());
+        // T311b：probe / starting / 下调后欠载都是快照真值。
+        assert_eq!(
+            buffers[1]["starting"],
+            serde_json::json!(true),
+            "预热如实上报"
+        );
+        assert_eq!(buffers[1]["probe"]["samples"], serde_json::json!(7));
+        assert_eq!(buffers[1]["probe"]["min_ms"], serde_json::json!(-0.25));
+        assert_eq!(buffers[1]["probe"]["max_ms"], serde_json::json!(0.75));
+        assert!(buffers[1]["probe_reason"].is_null());
+        assert_eq!(
+            buffers[1]["counters"]["underruns_after_decrease"],
+            serde_json::json!(0)
+        );
+        // fixed 流还没有到达样本：null + 原因（不填 0），下调后欠载是真 0。
+        assert!(buffers[0]["probe"].is_null());
+        assert_eq!(
+            buffers[0]["probe_reason"],
+            serde_json::json!(app::INPUT_PROBE_ABSENT_REASON)
+        );
+        assert_eq!(
+            buffers[0]["counters"]["underruns_after_decrease"],
+            serde_json::json!(0)
+        );
     }
 
     #[test]
