@@ -20,6 +20,7 @@
 | `not_found` | 404 | 资源/端点不存在 |
 | `engine_token_invalid` / `no_base_plan` / `no_history` / `busy` | 409 | 两阶段/历史/并发冲突 |
 | `admission_rejected` | 409 | 方案准入拒绝 |
+| `model_structure_mismatch` | 409 | 请求的方案需要通道模型里不存在的 DAC 行（audio-profile commit 拒绝，且**不写任何东西**） |
 | `unsupported` | 501 | op 存在但未实现（不假成功） |
 | `not_wired` | 503 | 后端能力未接线（不假成功） |
 | `host_link_unavailable` | 503 | daemon→rt-host 控制通道不可用 |
@@ -101,7 +102,7 @@
 |---|---|---|---|
 | GET | `/api/channels` | — | 恒 200 只读快照（字段见下） |
 | PUT | `/api/channels` | `{stage:"prepare"|"commit"|"abort", ...}`（见下） | 两阶段回执（见下） |
-| PUT | `/api/channels/{id}` | 单通道 `{...}`：改 `polarity`(±1) / `level_db` / `delay_ms` / 分频设计(`hpf_hz`,`hpf_type`,`lpf_hz`,`lpf_type`,`taps`,`mode`) / `name`,`role`,`label`，整图重编下发 | `{ok, channel:{...}, version, config_version, apply_at, graph_id}`；未知通道 404、校验失败 422、`expected_version` 不符 409 |
+| PUT | `/api/channels/{id}` | 单通道 `{...}`：改 `polarity`(±1) / `level_db` / `delay_ms` / 分频设计(`hpf_hz`,`hpf_type`,`lpf_hz`,`lpf_type`,`taps`,`mode`) / `name`,`role`,`label`，整图重编下发 | `{ok, channel:{...}, version, config_version, apply_at, graph_id, profile_sync:{state:"updated"|"unchanged"|"no_saved_profile"|"unreadable"|"skipped"|"failed", updated, revision, changed_dacs[], reasons[]}}`；未知通道 404、校验失败 422、`expected_version` 不符 409 |
 
 - GET `/api/channels`：恒 200；`{ok, schema:"khaen-channels/v1", target, runtime_mode, current:{channels,content_channels,sample_rate,block_frames,aes67_group,aes67_port,aes67_payload_type,aes67_channels,aes67_map,jitter_frames,device}, device:{name,probe,state}, format:{...}, generation, busy, pending, last_gap_ms, last_result, applied:{...}, input:{channels,map,source,sdp_sha256,streams}, output:{channels,dac_map,channels_source}, mapping, plan:{graph_id,...}, hot_reconfigure:{wired,reason}, not_wired, reasons}`（`target`/`runtime_mode` 是 v0.1.11 真 daemon 实际字段：控制目标与 process/rt-host 运行时模式）。
 - PUT `/api/channels` 请求 `{stage:"prepare"|"commit"|"abort", ...}`：
@@ -288,7 +289,7 @@
 | 方法 | 路径 | 请求 | 成功响应 |
 |---|---|---|---|
 | GET | `/api/audio-profile` | — | `{ok, schema, profile, validation:{ok, errors[], warnings[]}, capability:{aes67:{channels, map, channel_order?, channel_order_source:"sdp"|"manual"|"none"}, device_inputs:{available, optical_mode:"spdif"|"adat"|null, sample_rate, channels:[{index, label?}], reason?}}, plan:{lanes, enabled_outputs, dac_channels, graph_id?}, revision, saved, reasons}`；read-only 永远 200，不可用字段 null + reasons |
-| PUT | `/api/audio-profile` | `{stage:"prepare", profile}` → `{ok, stage:"prepare", profile, validation, diff:{outputs_changed, inputs_changed, downmix_changed, fanout_changed}, token, expires_in_s}`（不碰引擎）；`{stage:"commit", token}` → `{ok, applied:true, saved:true, profile, revision}`；`{stage:"abort", token}` → `{ok, aborted:true}` |
+| PUT | `/api/audio-profile` | `{stage:"prepare", profile}` → `{ok, stage:"prepare", profile, validation, diff:{outputs_changed, inputs_changed, downmix_changed, fanout_changed}, token, expires_in_s}`（不碰引擎）；`{stage:"commit", token}` → `{ok, applied:true, saved:true, profile, revision, model_sync:{synced, model_written, roles_written, changed_dacs[], cleared_dacs[], uncovered_dacs[], created_skeleton, reason?}}`；`{stage:"abort", token}` → `{ok, aborted:true}` |
 | POST | `/api/audio-profile/plan` | `{}` | `{ok, plan_path, sha256, lane_count, inspect, folds_preview:[{source, channel, role, lane}], downmix_applied:[{kind:"center"|"lfe", gain_db, lanes:[...]}]}`；之后走现有 `/api/prepare` + `/api/commit`（不自动提交） |
 | GET | `/api/device/inputs` | — | `{ok, available, optical_mode, sample_rate, channels:[{index,label?,kind:"analog"|"optical"}], source:"motu-alsa", alsa_capture:[{name,description,card,device,channels_min,channels_max,rate_min,rate_max,open_error}], reason?}`（模拟 + 光口全部算声卡输入通道）；**`alsa_capture` 为【加法】字段**：真实枚举到的 ALSA capture PCM（设备名/通道数范围/打开错误），Linux 上由 alsa crate 只读探测，非 Linux 为 `null`；ALSA 不暴露逐通道 analog/optical 角色，所以 `channels` 在拿到设备级元数据源前保持 `null` + reason，不编数值 |
 | GET | `/api/channels` | — | 加法字段 `speaker_roles:[{dac, role, enabled}]`、`input_roles:[{source, channel, role}]` |
@@ -298,6 +299,11 @@
 | GET | `/api/status` | — | 加法字段 `speaker_test:{active, dac, remaining_ms, kind}` |
 
 - 错误语义：`bad_request` 400（结构错误/参数越界/未带 `audible`+`confirm`）、`busy` 409（校准或热重配中）、`sound_window_closed` 403（配置了 `KHAEN_SOUND_WINDOW` 且在窗口外）、`not_wired` 503（后端/rt-host 未接线）。
+
+- **profile ↔ 通道模型的单一真相（T330）**：`stage:"commit"` 不再只写 `audio-profile.json`——它**先把 profile 的角色写进 `model.json`，再落 profile**；profile 写失败会把 model 回滚到操作前，回滚也失败时用 `details.stage:"rollback"` + `model_rolled_back:false` 明说「model 持新角色、profile 是旧内容」。因此 `startup_apply` 下次启动按最后一次 commit 的角色下发，不会出现「保存成功但重启后布局退回」。
+- 失败回执 `details` 新增：`stage(model|validation|profile|rollback)`、`step(model_read|model_write|model_roles|profile_write|model_rollback)`、`model_written`、`profile_saved`、`model_rolled_back`、`model_code`、`model_sync`。
+- `reasons.profile_model_drift` 语义收窄为**兜底告警**：正常流程后应为空；判据不再比较设备通道数（模型宽度跟随运行期设备，profile 宽度是方案声明）。
+- 反方向：`PUT /api/channels/{id}` 改角色成功后会**写回已存 profile**（只改 `outputs[].role/enabled/custom_label`，不动输入角色/下混/fan-out/方案宽度），回执给 `profile_sync`；写回失败**不回滚**已下发的模型（回滚只会造新分叉），靠 `profile_sync.state:"failed"` + 下次 GET 的 drift 告警暴露。
 
 ### 12.3 方案生成语义（profile → plan）
 1. 启用输出按 canonical 角色顺序排序为 lane 0..N-1（同角色内按 DAC 升序）；`content.in_channels=inputs.channels`、`out_lanes=N`、`crossover/matrix/protection.lanes=N`、`routing.dac_channels=device.channels`，routes 为 N 条启用行；未启用 DAC **不进路由、不写 CueMix、不做特殊静音**（输出缓冲自然为零）。
