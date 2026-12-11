@@ -75,6 +75,10 @@ const messages = {
     filterInvalid: 'HPF must be lower than LPF when both are set.',
     filterInvalidNumber: 'Filter frequency must be a non-negative number; leave empty to disable.',
     filterMismatch: 'readback differs from expectation: {count} column(s) did not take effect as written (the draft is kept so you can retry).',
+    filterHpf: 'HPF',
+    filterLpf: 'LPF',
+    filterApply: 'Save filters',
+    filterClear: 'Clear filters',
     roleUnassigned: 'unassigned',
     readbackMismatch: 'readback differs from expectation: {count} cell(s) did not take effect as written (the daemon accepted it but the readback matrix shows another value; the draft is kept so you can retry).'
   },

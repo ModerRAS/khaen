@@ -75,6 +75,10 @@ const messages = {
     filterInvalid: '低切必须小于低通（两个都填时）。',
     filterInvalidNumber: '滤波频率必须是非负数，留空表示不启用。',
     filterMismatch: '回读与预期不一致：{count} 个列的滤波未按写入生效（草稿已保留，可核对后重试）。',
+    filterHpf: '低切',
+    filterLpf: '低通',
+    filterApply: '保存滤波',
+    filterClear: '清除滤波',
     roleUnassigned: '未分配',
     readbackMismatch: '回读与预期不一致：{count} 格未按写入生效（daemon 收下了，但回读矩阵不是这个值；草稿已保留，可核对后重试）。'
   },

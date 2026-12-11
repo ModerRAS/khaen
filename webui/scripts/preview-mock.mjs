@@ -401,7 +401,17 @@ const server = createServer(async (request, response) => {
     for await (const chunk of request) chunks.push(chunk)
     let body = {}
     try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { body = {} }
-    json(response, { ok: true, version: 8, changed: (body.cells ?? []).length, cells: body.cells ?? [] })
+    // 真写进 fixture：回读矩阵必须看到刚写的增益/滤波（含契约未定的交点滤波字段，预览先当透传）
+    const fixture = API['/api/routing']
+    if (fixture && Array.isArray(body.cells)) {
+      for (const cell of body.cells) {
+        const hit = fixture.cells.find((row) => row.in_channel === cell.in_channel && row.out_channel === cell.out_channel)
+        if (hit) Object.assign(hit, cell)
+        else fixture.cells.push(cell)
+      }
+      fixture.version = (fixture.version ?? 0) + 1
+    }
+    json(response, { ok: true, version: fixture?.version ?? 8, changed: (body.cells ?? []).length, cells: body.cells ?? [] })
     return
   }
   if (url.pathname === '/api/bass' && request.method === 'PUT') {
