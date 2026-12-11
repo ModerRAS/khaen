@@ -1039,7 +1039,7 @@ fn run_waterfall(args: &[String]) {
         anchors.push(anchor);
         // 2) 反卷积 → 5 路求和
         let h = deconvolve(&mic, &sweep, FS, (38.0, 1100.0));
-        let hb = bandpass(&h, BAND.0, BAND.1, 8193, FS);
+        let hb = bandpass(&h, 35.0, 230.0, 8193, FS); // 宽于分析带，避免截止滚降被当成深谷
         let (segs, _b) = split_seq(&hb);
         let mut sum = vec![0.0f64; SEG];
         for s in &segs {
@@ -1124,7 +1124,7 @@ fn run_lanecheck(args: &[String]) {
     let sweep = read_npy_f64(&format!("{}/sweep_dec2.npy", ROOT));
     let mic = read_umik_mono(&args[2]);
     let h = deconvolve(&mic, &sweep, FS, (38.0, 1100.0));
-    let hb = bandpass(&h, BAND.0, BAND.1, 8193, FS);
+    let hb = bandpass(&h, 35.0, 230.0, 8193, FS); // 宽于分析带，避免截止滚降被当成深谷
     let (segs, _base) = split_seq(&hb);
     println!();
     println!("=== 5 段是否来自不同音箱 ===");
@@ -1193,7 +1193,7 @@ fn run_seqcmp(args: &[String]) {
     for mp in &args[2..] {
         let mic = read_umik_mono(mp);
         let h = deconvolve(&mic, &sweep, FS, (38.0, 1100.0));
-        let hb = bandpass(&h, BAND.0, BAND.1, 8193, FS);
+        let hb = bandpass(&h, 35.0, 230.0, 8193, FS); // 宽于分析带，避免截止滚降被当成深谷
         let (segs, _base) = split_seq(&hb);
         let mut sum = vec![0.0f64; SEG];
         let mut lvls = Vec::new();
@@ -1302,6 +1302,7 @@ fn run_mkseq(args: &[String]) {
     let sweep = bandpass(&sweep, 40.0, 240.0, 8193, FS);
     let calib = read_f64(&format!("{}/calib.f64", outdir));
     let gains = read_f64(&format!("{}/gain5.f64", outdir));
+    let lift: f64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0.0);
     let total = (SEQ_OFFS[4] * FS) as usize + sweep.len();
     let mut chans = vec![vec![0.0f64; total]; 22];
     println!("lane 起始时刻 {:?} s；总长 {:.2} s", SEQ_OFFS, total as f64 / FS);
@@ -1321,24 +1322,43 @@ fn run_mkseq(args: &[String]) {
     // 不能用峰值归一——扫频波峰因数 3 dB，滤波后 11–17 dB，按峰值定会错位 10 dB 以上。
     let pk_sweep = sweep.iter().fold(0.0f64, |a, v| a.max(v.abs()));
     let s_b = 10f64.powf((lvl - 14.0) / 20.0) / pk_sweep;
-    let mut c_common = s_b * 10f64.powf(gains.get(0).cloned().unwrap_or(0.0) / 20.0);
-    // 峰值保护：全体等比降，绝不逐路
-    let pk_after = sigs.iter().flat_map(|s| s.iter()).fold(0.0f64, |a, v| a.max(v.abs())) * c_common;
-    let limit = 10f64.powf(-6.0 / 20.0);
+    // plant 是从"逐路配平播放"的录音里提取的，隐含每路 calib；
+    // 滤波版必须用同一组 calib 作相对权重，再乘公共 master，设计关系才成立。
+    let _ = s_b;
+    // 公共 master：让预测送达电平与基线一致；再做一次全体峰值保护
+    let pk_sweep2 = sweep.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    let mut c_master = 10f64.powf((lvl - 14.0 + gains.get(0).cloned().unwrap_or(0.0)) / 20.0) / pk_sweep2;
+    let mut pk_after = 0.0f64;
+    for i in 0..5 {
+        let pk = sigs[i].iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        let v = c_master * 10f64.powf(calib.get(i).cloned().unwrap_or(0.0) / 20.0) * pk;
+        if v > pk_after { pk_after = v; }
+    }
+    c_master *= 10f64.powf(lift / 20.0);
+    let mut pk_after2 = 0.0f64;
+    for i in 0..5 {
+        let pk = sigs[i].iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        let v = c_master * 10f64.powf(calib.get(i).cloned().unwrap_or(0.0) / 20.0) * pk;
+        if v > pk_after2 { pk_after2 = v; }
+    }
+    pk_after = pk_after2;
+    let limit = 10f64.powf(-3.0 / 20.0);
     let mut clamped = false;
     if pk_after > limit {
-        c_common *= limit / pk_after;
+        c_master *= limit / pk_after;
         clamped = true;
     }
-    println!("滤波版统一缩放 {:.1} dBFS（峰值保护{}）", 20.0 * c_common.log10(),
-             if clamped { "：已回退" } else { "：未触发" });
+    println!("滤波版公共 master 使全路峰值 {:.1} dBFS（峰值保护{}）",
+             20.0 * pk_after.log10(), if clamped { "：已回退" } else { "：未触发" });
     for i in 0..5 {
         let sig = sigs[i].clone();
         let pk = sig.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        let c_i = calib.get(i).cloned().unwrap_or(0.0);
         let g0 = if use_filt {
-            c_common
+            // 绝对缩放：全路同一个 c_master，只保留 calib 作相对权重，绝不再除以各自峰值
+            c_master * 10f64.powf(c_i / 20.0)
         } else {
-            10f64.powf((lvl + calib.get(i).cloned().unwrap_or(0.0) - 14.0) / 20.0) / pk
+            10f64.powf((lvl + c_i - 14.0) / 20.0) / pk
         };
         let lv_i = 20.0 * (g0 * pk).log10();
         let off = (SEQ_OFFS[i] * FS) as usize;
@@ -1361,7 +1381,7 @@ fn run_plants_seq(args: &[String]) {
     let sweep = read_npy_f64(&format!("{}/sweep_dec2.npy", ROOT));
     let mic = read_umik_mono(mp);
     let h = deconvolve(&mic, &sweep, FS, (38.0, 1100.0));
-    let hb = bandpass(&h, BAND.0, BAND.1, 8193, FS);
+    let hb = bandpass(&h, 35.0, 230.0, 8193, FS); // 宽于分析带，避免截止滚降被当成深谷
     // 用 lane0 自己的窗口定基准（它的扫频最先放，不会被别的 lane 干扰）
     let w0 = (SEQ_OFFS[0] * FS) as usize;
     let w1 = (w0 + (3.0 * FS) as usize).min(hb.len());
@@ -1419,6 +1439,16 @@ fn run_refch(args: &[String]) {
 }
 
 // ===== 5 路 MIMO：G_i = conj(H_i)/(Σ|H_j|²+λ²)·e^{-j2πf·d0/fs}，单点合成复脉冲 =====
+/// 取已设计好的时域滤波器在频点 k 的复幅度
+fn f2g(g: &[f64], fft: &Fft, nf: usize, k: usize) -> (f64, f64) {
+    let mut buf = vec![(0.0f64, 0.0f64); nf];
+    for (i, v) in g.iter().enumerate().take(nf) {
+        buf[i] = (*v, 0.0);
+    }
+    fft.forward(&mut buf);
+    buf[k]
+}
+
 fn run_mimo5(args: &[String]) {
     let cap: f64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(6.0);
     // 分频段能量预算：f<=f_lo 处目标压低 g_db，f>=f_hi 处为 1，之间升余弦
@@ -1447,7 +1477,8 @@ fn run_mimo5(args: &[String]) {
         .collect();
     let d0 = 4800usize; // 100 ms 前视
     let delay = PRE + d0;
-    let len = 2 * delay + 4096;
+    let extra: usize = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(4096);
+    let len = 2 * delay + extra;
     let nf = next_pow2(SEG + len);
     let f = Fft::new(nf);
     let df = FS / nf as f64;
@@ -1468,7 +1499,8 @@ fn run_mimo5(args: &[String]) {
             rmax = rr[k];
         }
     }
-    let lam2 = 1e-4 * rmax;
+    let rel: f64 = args.get(8).and_then(|s| s.parse().ok()).unwrap_or(1e-4);
+    let lam2 = rel * rmax;
 
     let win = |fq: f64| -> f64 {
         if fq <= 45.0 || fq >= 230.0 {
@@ -1483,6 +1515,7 @@ fn run_mimo5(args: &[String]) {
     };
 
     let mut gs: Vec<Vec<f64>> = Vec::new();
+    let mut acc = vec![(0.0f64, 0.0f64); nf / 2 + 1];
     println!();
     println!("=== MIMO（{} 路，单点，{:.0} Hz 域前端，前视 {:.0} ms，增益上限 {:.0} dB）===",
              nl, FS, d0 as f64 / FS * 1000.0, cap);
@@ -1514,6 +1547,7 @@ fn run_mimo5(args: &[String]) {
                 (gr0 * tf * c - gi0 * tf * s, gr0 * tf * s + gi0 * tf * c)
             };
             g[k] = v;
+            acc[k] = (acc[k].0 + v.0 * hr - v.1 * hi, acc[k].1 + v.0 * hi + v.1 * hr);
             if k > 0 && k < nf / 2 {
                 g[nf - k] = (v.0, -v.1);
             }
@@ -1545,6 +1579,66 @@ fn run_mimo5(args: &[String]) {
         gt.truncate(len);
         println!("{:<8} {:>10.2} {:>10.2}", i, 20.0 * med.log10(), 20.0 * mx.log10());
         gs.push(gt);
+    }
+
+    // 诊断A：设计频域本身（未经 IFFT/截断）的 ΣGH
+    {
+        let mut v: Vec<f64> = Vec::new();
+        for k in 1..nf / 2 {
+            let fq = k as f64 * df;
+            if (50.0..=200.0).contains(&fq) {
+                v.push((acc[k].0 * acc[k].0 + acc[k].1 * acc[k].1).sqrt());
+            }
+        }
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p = |q: f64| v[((v.len() - 1) as f64 * q) as usize];
+        println!("【设计频域】ΣGH 起伏 p95−p5 = {:.2} dB", 20.0 * (p(0.95) / p(0.05)).log10());
+        let mut lo = (0usize, f64::INFINITY);
+        let mut hi = (0usize, 0.0f64);
+        for k in 1..nf / 2 {
+            let fq = k as f64 * df;
+            if !(50.0..=200.0).contains(&fq) { continue; }
+            let m = (acc[k].0 * acc[k].0 + acc[k].1 * acc[k].1).sqrt();
+            if m < lo.1 { lo = (k, m); }
+            if m > hi.1 { hi = (k, m); }
+        }
+        println!("    最小 {:.1} Hz ({:.1} dB)  最大 {:.1} Hz ({:.1} dB)",
+                 lo.0 as f64 * df, 20.0 * lo.1.log10(), hi.0 as f64 * df, 20.0 * hi.1.log10());
+        for fq in [50.0, 60.0, 80.0, 100.0, 120.0, 150.0, 180.0, 200.0] {
+            let kk = (fq / df).round() as usize;
+            eprintln!("    [debug] {:>6.0} Hz  R={:.3e}  R/rmax={:.1} dB  rmax={:.3e}  lam2={:.3e}",
+                      fq, rr[kk], 10.0 * (rr[kk] / rmax).log10(), rmax, lam2);
+        }
+        for fq in [50.0, 60.0, 80.0, 100.0, 120.0, 150.0, 180.0, 200.0] {
+            let k = (fq / df).round() as usize;
+            let m = (acc[k].0 * acc[k].0 + acc[k].1 * acc[k].1).sqrt();
+            println!("    {:>6.0} Hz  R/D = {:>6.1} dB   (λ²/rmax = {:.1e})",
+                     fq, 20.0 * (m + 1e-300).log10(), lam2 / rmax);
+        }
+    }
+
+    // 诊断：在频域直接求 Σ G_i(f)H_i(f)，看设计本身是否等于 T（剥离时域截断影响）
+    {
+        let mut mags: Vec<f64> = Vec::new();
+        for k in 1..nf / 2 {
+            let fq = k as f64 * df;
+            if !(50.0..=200.0).contains(&fq) {
+                continue;
+            }
+            let mut sr = 0.0;
+            let mut si = 0.0;
+            for i in 0..nl {
+                let gk = f2g(&gs[i], &f, nf, k);
+                let (hr, hi) = hh[i][k];
+                sr += gk.0 * hr - gk.1 * hi;
+                si += gk.0 * hi + gk.1 * hr;
+            }
+            mags.push((sr * sr + si * si).sqrt());
+        }
+        mags.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p = |q: f64| mags[((mags.len() - 1) as f64 * q) as usize];
+        println!("频域 ΣGH 起伏 p95−p5 = {:.2} dB（50–200 Hz，设计本身的平坦度）",
+                 20.0 * (p(0.95) / p(0.05)).log10());
     }
 
     // 预测：基线 = Σh_i；修正 = Σ g_i ⊛ h_i
@@ -1613,7 +1707,7 @@ fn run_plants(args: &[String]) {
     for (i, mp) in args[2..].iter().enumerate() {
         let mic = read_umik_mono(mp);
         let h = deconvolve(&mic, &sweep, FS, (38.0, 1100.0));
-        let hb = bandpass(&h, BAND.0, BAND.1, 8193, FS);
+        let hb = bandpass(&h, 35.0, 230.0, 8193, FS); // 宽于分析带，避免截止滚降被当成深谷
         let t0 = onset(&hb);
         let pk = peak_after(&hb, t0, 9600);
         let mb = bandpass(&mic, BAND.0, BAND.1, 8193, FS);
@@ -1988,7 +2082,7 @@ fn run_abtest(args: &[String]) {
         let nfft = next_pow2(rec.len().max(2)).max(1 << 19);
         let h = deconvolve(&rec, &sweep, FS, (38.0, 1100.0));
         let _ = nfft;
-        let hb = bandpass(&h, BAND.0, BAND.1, 8193, FS);
+        let hb = bandpass(&h, 35.0, 230.0, 8193, FS); // 宽于分析带，避免截止滚降被当成深谷
         let (seg, _pk) = segment_around_peak(&hb, SEG, PRE);
         let st = stats(&seg, &f, FS, (20.0, 200.0));
         let tag = std::path::Path::new(path)
@@ -2027,7 +2121,7 @@ fn run_ab2(args: &[String]) {
     for mp in &args[2..] {
         let mic = read_umik_mono(mp);
         let h = deconvolve(&mic, &sweep, FS, (38.0, 1100.0));
-        let hb = bandpass(&h, BAND.0, BAND.1, 8193, FS);
+        let hb = bandpass(&h, 35.0, 230.0, 8193, FS); // 宽于分析带，避免截止滚降被当成深谷
         let t0 = onset(&hb);
         let pk = peak_after(&hb, t0, 9600);
         // 扫频段（从直达声起点起）带内稳态电平
