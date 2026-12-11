@@ -91,40 +91,53 @@ impl Default for CaptureConfig {
 
 impl CaptureConfig {
     /// 校验配置；非法返回点名原因，不静默截断/回退。
+    ///
+    /// 文案**必须带具体数字**（槽位值、实际长度、合法区间）：这条消息在界面/日志里
+    /// 原样显示，用户要能自己看出「我填了什么、错在哪、合法范围是多少」。
+    /// 措辞与 AES67 侧的 `InputError` 保持一致，同一类错误两处读起来是一样的。
     pub fn validate(&self) -> Result<(), CaptureError> {
         if self.device.is_empty() {
-            return Err(CaptureError::BadConfig("device must not be empty"));
+            return Err(CaptureError::config("device must not be empty"));
         }
         if self.device.bytes().any(|unit| unit == 0) {
-            return Err(CaptureError::BadConfig("device must not contain NUL"));
+            return Err(CaptureError::config("device must not contain NUL"));
         }
         if self.channels == 0 || self.channels > MAX_CAPTURE_CHANNELS {
-            return Err(CaptureError::BadConfig(
-                "channels must be in 1..=MAX_CAPTURE_CHANNELS",
-            ));
+            return Err(CaptureError::config(format!(
+                "channels {channels} must be in 1..={MAX_CAPTURE_CHANNELS}",
+                channels = self.channels
+            )));
         }
         if self.input_channels == 0 || self.input_channels > MAX_INPUT_CHANNELS {
-            return Err(CaptureError::BadConfig(
-                "input_channels must be in 1..=MAX_INPUT_CHANNELS",
-            ));
+            return Err(CaptureError::config(format!(
+                "input_channels {input_channels} must be in 1..={MAX_INPUT_CHANNELS}",
+                input_channels = self.input_channels
+            )));
         }
         if self.channels_map.len() != self.channels {
-            return Err(CaptureError::BadConfig(
-                "channels_map length must equal channels",
-            ));
+            return Err(CaptureError::config(format!(
+                "channels_map has {slots} slots but channels is {channels} (one slot per capture channel is required)",
+                slots = self.channels_map.len(),
+                channels = self.channels
+            )));
         }
+        // 槽位越界必须点名「越界值 + 总线宽度 + 合法区间」，否则用户只知道越界、不知道能填到几。
+        let input_channels = self.input_channels;
         let mut used = 0u64;
-        for &slot in &self.channels_map {
-            let slot = usize::from(slot);
-            if slot >= self.input_channels {
-                return Err(CaptureError::BadConfig(
-                    "channels_map slot must be < input_channels",
-                ));
+        for &raw_slot in &self.channels_map {
+            let slot = usize::from(raw_slot);
+            if slot >= input_channels {
+                return Err(CaptureError::config(format!(
+                    "channels_map slot {raw_slot} must be < input_channels {input_channels} (the capture input bus is {input_channels} channels wide; valid slots are 0..={})",
+                    input_channels.saturating_sub(1)
+                )));
             }
             if slot < 64 {
                 let bit = 1u64 << slot;
                 if used & bit != 0 {
-                    return Err(CaptureError::BadConfig("channels_map must be injective"));
+                    return Err(CaptureError::config(format!(
+                        "channels_map uses slot {raw_slot} more than once (each input slot may carry at most one capture channel)"
+                    )));
                 }
                 used |= bit;
             } else if self
@@ -134,21 +147,25 @@ impl CaptureConfig {
                 .count()
                 > 1
             {
-                return Err(CaptureError::BadConfig("channels_map must be injective"));
+                return Err(CaptureError::config(format!(
+                    "channels_map uses slot {raw_slot} more than once (each input slot may carry at most one capture channel)"
+                )));
             }
         }
         if self.sample_rate == 0 {
-            return Err(CaptureError::BadConfig("sample_rate must be positive"));
+            return Err(CaptureError::config("sample_rate must be positive"));
         }
         if self.block_frames == 0 || self.block_frames > MAX_BLOCK_FRAMES {
-            return Err(CaptureError::BadConfig(
-                "block_frames must be in 1..=MAX_BLOCK_FRAMES",
-            ));
+            return Err(CaptureError::config(format!(
+                "block_frames {block_frames} must be in 1..={MAX_BLOCK_FRAMES}",
+                block_frames = self.block_frames
+            )));
         }
         if self.pending_blocks < MIN_PENDING_BLOCKS || self.pending_blocks > MAX_PENDING_BLOCKS {
-            return Err(CaptureError::BadConfig(
-                "pending_blocks must be in MIN_PENDING_BLOCKS..=MAX_PENDING_BLOCKS",
-            ));
+            return Err(CaptureError::config(format!(
+                "pending_blocks {pending_blocks} must be in {MIN_PENDING_BLOCKS}..={MAX_PENDING_BLOCKS}",
+                pending_blocks = self.pending_blocks
+            )));
         }
         self.samples_per_block()?;
         self.capacity_blocks()?;
@@ -160,16 +177,17 @@ impl CaptureConfig {
     pub fn samples_per_block(&self) -> Result<usize, CaptureError> {
         self.block_frames
             .checked_mul(self.input_channels)
-            .ok_or(CaptureError::BadConfig("block samples overflow"))
+            .ok_or(CaptureError::config("block samples overflow"))
     }
 
     /// 队列实际容量（向上取到 2 的幂）；块总数 = 该值。
     pub fn capacity_blocks(&self) -> Result<usize, CaptureError> {
         let rounded = self.pending_blocks.max(1).next_power_of_two();
         if rounded > MAX_PENDING_BLOCKS {
-            return Err(CaptureError::BadConfig(
-                "pending_blocks rounds above MAX_PENDING_BLOCKS",
-            ));
+            return Err(CaptureError::config(format!(
+                "pending_blocks {pending_blocks} rounds above {MAX_PENDING_BLOCKS}",
+                pending_blocks = self.pending_blocks
+            )));
         }
         Ok(rounded)
     }
@@ -178,7 +196,7 @@ impl CaptureConfig {
     pub fn device_samples_per_block(&self) -> Result<usize, CaptureError> {
         self.block_frames
             .checked_mul(self.channels)
-            .ok_or(CaptureError::BadConfig("device block samples overflow"))
+            .ok_or(CaptureError::config("device block samples overflow"))
     }
 }
 
@@ -186,7 +204,10 @@ impl CaptureConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureError {
     /// 配置非法（见 `CaptureConfig::validate`）。
-    BadConfig(&'static str),
+    ///
+    /// 用 `String` 而不是 `&'static str`：槽位/宽度/合法区间这类原因必须能带**具体数字**，
+    /// 静态文案给不出来，界面上就只剩一句 "channels_map must be injective"，用户无法定位。
+    BadConfig(String),
     /// 打开 ALSA 设备失败（上下文 + ALSA 描述；非实时路径允许分配）。
     Open(String),
     /// 采集线程创建失败/线程 panic。
@@ -196,6 +217,11 @@ pub enum CaptureError {
 }
 
 impl CaptureError {
+    /// 配置错误（构造期；允许 `format!` 带上具体数字）。
+    fn config(reason: impl Into<String>) -> Self {
+        CaptureError::BadConfig(reason.into())
+    }
+
     /// 稳定错误名（证据/JSON/日志用）。
     pub const fn name(&self) -> &'static str {
         match self {
@@ -402,7 +428,7 @@ impl CaptureInput {
         let (free_tx, free_rx) = ring::channel::<CaptureBlock>(capacity);
         for _ in 0..capacity {
             if !free_tx.push(CaptureBlock::new(samples_per_block)) {
-                return Err(CaptureError::BadConfig("capture block pool overflow"));
+                return Err(CaptureError::config("capture block pool overflow"));
             }
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -678,12 +704,12 @@ mod linux {
         pub fn open(config: &CaptureConfig) -> Result<Self, CaptureError> {
             config.validate()?;
             let channels = u32::try_from(config.channels)
-                .map_err(|_| CaptureError::BadConfig("channels does not fit in u32"))?;
+                .map_err(|_| CaptureError::config("channels does not fit in u32"))?;
             let period = Frames::try_from(config.block_frames)
-                .map_err(|_| CaptureError::BadConfig("block_frames does not fit in i64"))?;
+                .map_err(|_| CaptureError::config("block_frames does not fit in i64"))?;
             let buffer = period
                 .checked_mul(BUFFER_PERIODS as Frames)
-                .ok_or(CaptureError::BadConfig("buffer frame count overflow"))?;
+                .ok_or(CaptureError::config("buffer frame count overflow"))?;
             let pcm = PCM::new(config.device.as_str(), Direction::Capture, false)
                 .map_err(|err| open_fault("open capture pcm", err))?;
             {
@@ -751,7 +777,7 @@ mod linux {
                     .block_frames
                     .checked_mul(config.channels)
                     .and_then(|samples| samples.checked_mul(BYTES_PER_SAMPLE))
-                    .ok_or(CaptureError::BadConfig("capture byte buffer overflow"))?
+                    .ok_or(CaptureError::config("capture byte buffer overflow"))?
             ];
             Ok(Self {
                 pcm: Some(pcm),

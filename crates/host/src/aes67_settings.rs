@@ -181,13 +181,13 @@ impl InputSettings {
         }
         // 混用自动/显式槽位是歧义配置：显式流排开的槽位可能正好压在自动流要拼的位置上，
         // 谁优先都说不清。fail-closed，不猜。
-        let explicit = self.streams.iter().filter(|s| s.map.is_some()).count();
-        if explicit != 0 && explicit != self.streams.len() {
-            return Err(SettingsError::new(
-                "either every stream sets map or none does; mixing auto and explicit slot assignment is ambiguous",
-            ));
-        }
+        self.check_map_assignment_uniform()?;
         let mut endpoints: std::collections::BTreeMap<(Ipv4Addr, u16), usize> =
+            std::collections::BTreeMap::new();
+        // 同组同端口上「两个流声明了同一个 SSRC」：分流实现按 SSRC 匹配，两条流都会收下
+        // 同一台发送端的包（重复一路音频），而另一路永远收不到东西。用户看不出少了哪路，
+        // 所以这里和「缺 ssrc」一样 fail-closed。
+        let mut ssrc_owners: std::collections::BTreeMap<(Ipv4Addr, u16, u32), usize> =
             std::collections::BTreeMap::new();
         for (index, stream) in self.streams.iter().enumerate() {
             let group: Ipv4Addr = stream.group.parse().map_err(|_| {
@@ -239,8 +239,46 @@ impl InputSettings {
             } else {
                 endpoints.insert((group, stream.port), index);
             }
+            // 两条流在同一 group+port 上声明**同一个** SSRC：分流按 SSRC 匹配，两条流都会收下
+            // 同一台发送端的包（同一路音频出现两次），而另一台发送端永远进不来。和「缺 ssrc」
+            // 一样是数据结构上就分不开的配置，fail-closed。
+            if let Some(ssrc) = stream.ssrc {
+                if let Some(previous) = ssrc_owners.insert((group, stream.port, ssrc), index) {
+                    return Err(SettingsError::new(format!(
+                        "streams[{previous}] and streams[{index}] share {}:{} and both declare ssrc {ssrc} (0x{ssrc:08X}); streams that share one multicast group+port need distinct ssrc values",
+                        stream.group, stream.port
+                    )));
+                }
+            }
         }
         Ok(())
+    }
+
+    /// 自动/显式槽位**必须整体一致**：混用是歧义配置（显式流排开的槽位可能正好压在
+    /// 自动流要拼的位置上，谁优先都说不清）。fail-closed，不猜。
+    ///
+    /// 文案带数字：写出「几条流写了 map / 一共几条 / 是哪几条」，用户才知道该改哪一条。
+    fn check_map_assignment_uniform(&self) -> Result<(), SettingsError> {
+        let explicit: Vec<usize> = self
+            .streams
+            .iter()
+            .enumerate()
+            .filter(|(_, stream)| stream.map.is_some())
+            .map(|(index, _)| index)
+            .collect();
+        let total = self.streams.len();
+        if explicit.is_empty() || explicit.len() == total {
+            return Ok(());
+        }
+        let listed = explicit
+            .iter()
+            .map(|index| format!("streams[{index}]"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(SettingsError::new(format!(
+            "only {} of {total} streams set map ({listed}); either every stream sets map or none does; mixing auto and explicit slot assignment is ambiguous",
+            explicit.len()
+        )))
     }
 
     /// 解析每路流的全局槽位表（自动/显式两种语义）。
@@ -251,12 +289,8 @@ impl InputSettings {
     ///
     /// 自动模式超出输入总线宽度时**拒绝并给出明细**，不静默截断。
     pub fn resolve_maps(&self, input_width: usize) -> Result<Vec<Vec<u16>>, SettingsError> {
+        self.check_map_assignment_uniform()?;
         let explicit = self.streams.iter().filter(|s| s.map.is_some()).count();
-        if explicit != 0 && explicit != self.streams.len() {
-            return Err(SettingsError::new(
-                "either every stream sets map or none does; mixing auto and explicit slot assignment is ambiguous",
-            ));
-        }
         if explicit == self.streams.len() {
             return Ok(self
                 .streams
