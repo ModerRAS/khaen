@@ -1114,6 +1114,36 @@ mod app {
                 .collect(),
         );
         let input_streams_json = input_streams_json.to_string();
+        // T294：自适应缓冲的可观测视图（界面唯一能看到「它现在在干什么」的地方）。
+        // probe / alignment 目前不在快照里，按仓库规则给 null + 原因，不编数。
+        let input_buffers_json: serde_json::Value = serde_json::Value::Array(
+            status
+                .input_streams
+                .iter()
+                .map(|stream| {
+                    let frames = stream.adaptive.target_frames;
+                    let rate = f64::from(status.plan_rate.max(1));
+                    serde_json::json!({
+                        "mode": stream.adaptive.mode,
+                        "mode_source": stream.adaptive.mode_source,
+                        "target_ms": frames as f64 * 1000.0 / rate,
+                        "latency_frames": frames,
+                        "starting": stream.adaptive.starting,
+                        "adjustments": stream.adaptive.adjustments,
+                        "probe": serde_json::Value::Null,
+                        "alignment": serde_json::Value::Null,
+                        "probe_reason": "the probe window is consumed by the adaptive controller every block and is not retained for status",
+                        "counters": {
+                            "underruns": stream.underruns,
+                            "late": stream.late,
+                            "overruns": stream.overruns,
+                            "reanchors": stream.reanchors,
+                        },
+                    })
+                })
+                .collect(),
+        );
+        let input_buffers_json = input_buffers_json.to_string();
         // 通道识别测试音（加法字段；没有控制通道时为 null，读方按不可用处理）。
         let test_tone_json = match test_tone {
             Some(slot) => slot.status_json().to_string(),
@@ -1166,7 +1196,7 @@ mod app {
                 "\"receiver\":{{\"packets_received\":{},\"queue_full_drops\":{},\"recv_errors\":{}}},",
                 "\"graph_id\":{},\"last_error\":{},",
                 "\"device_state\":\"{}\",\"absent_since\":{},\"reopen_attempts\":{},\"last_device_error\":{},",
-                "\"format\":{},\"reconfigure\":{},\"input_streams\":{},\"input_mode\":\"{}\",\"capture\":{},\"speaker_test\":{}}}\n"
+                "\"format\":{},\"reconfigure\":{},\"input_streams\":{},\"input_buffers\":{},\"input_mode\":\"{}\",\"capture\":{},\"speaker_test\":{}}}\n"
             ),
             status.blocks,
             status.state.as_str(),
@@ -1201,6 +1231,7 @@ mod app {
             format_json,
             reconfigure_json,
             input_streams_json,
+            input_buffers_json,
             status.input_mode,
             capture_json,
             test_tone_json
