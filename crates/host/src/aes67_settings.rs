@@ -122,6 +122,14 @@ pub struct RuntimeInputs {
     pub additional: Vec<Aes67InputConfig>,
 }
 
+/// 报错时用来点名一条流：有 `name` 用它，否则用 `group:port`（都能让用户对上是谁）。
+fn stream_tag(stream: &StreamEntry) -> String {
+    match stream.name.as_deref() {
+        Some(name) => format!("{name} {}:{}", stream.group, stream.port),
+        None => format!("{}:{}", stream.group, stream.port),
+    }
+}
+
 impl InputSettings {
     /// 解析并做结构校验（schema/字段/数量；不做运行时宽度校验，后者需要启动参数）。
     pub fn from_json(text: &str) -> Result<Self, SettingsError> {
@@ -217,6 +225,10 @@ impl InputSettings {
         default_jitter_frames: usize,
     ) -> Result<RuntimeInputs, SettingsError> {
         self.validate_structure()?;
+        // 槽位**独占**：两条流写同一个输入总线槽位等于互相覆盖（last-wins），
+        // 而用户看不出少了一路。这里 fail-closed，不静默。
+        let mut slot_owner: std::collections::BTreeMap<u16, (usize, u16)> =
+            std::collections::BTreeMap::new();
         let mut configs = Vec::with_capacity(self.streams.len());
         for (index, stream) in self.streams.iter().enumerate() {
             let group: Ipv4Addr = stream.group.parse().map_err(|_| {
@@ -262,6 +274,19 @@ impl InputSettings {
             config.validate().map_err(|error| {
                 SettingsError::new(format!("streams[{index}] is invalid: {error}"))
             })?;
+            for (channel, &slot) in config.channels_map.iter().enumerate() {
+                if let Some(&(owner_index, owner_channel)) = slot_owner.get(&slot) {
+                    let owner = &self.streams[owner_index];
+                    return Err(SettingsError::new(format!(
+                        "streams[{index}] ({}) channel {channel} maps to input slot {slot}, which streams[{owner_index}] ({}) channel {owner_channel} already uses; slots must not be shared between streams",
+                        stream_tag(stream),
+                        stream_tag(owner),
+                    )));
+                }
+            }
+            for (channel, &slot) in config.channels_map.iter().enumerate() {
+                slot_owner.insert(slot, (index, channel as u16));
+            }
             configs.push(config);
         }
         let primary = configs.remove(0);
