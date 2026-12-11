@@ -377,13 +377,19 @@ pub enum ProbeEvent {
         /// 抖动环 fill（帧）。
         fill_frames: u64,
     },
-    /// 一次欠载块（整块静音、播放游标照常前进）。
+    /// 一次欠载块（T343：块内先放实际可用媒体、其余静音补齐；媒体游标只前进实际可用帧，
+    /// 不再把还没到达的媒体烧掉）。
+    ///
+    /// 块内的媒体/静音拆分在 [crate::aes67_input::BlockOutcome] 里
+    /// （`frames`/`silence_frames`/`concealed_frames`），累计口径在
+    /// [crate::aes67_input::Aes67InputStats] 里；事件本身只保留既有字段（改字段会破坏 rt-host 的
+    /// 显式解构，留给持有该 crate 的任务统一升级）。
     Underrun {
         /// 单调时刻（ns）。
         at_ns: u64,
         /// 流下标。
         stream: u16,
-        /// 检测后的播放游标（帧）。
+        /// 检测后的媒体游标（帧；只前进实际可用媒体）。
         read: u64,
         /// 检测后的连续写入水位（帧）。
         written: u64,

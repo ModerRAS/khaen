@@ -550,15 +550,19 @@ fn additional_inputs_must_match_primary_width_block_and_rate() {
     );
 }
 
+/// T343：欠载只输出静音补齐，**不消费还没到达的媒体**。
+///
+/// 旧语义（欠载时把播放游标推前一整块）在这里表现为：紧随其后的正常包（媒体帧 4..8，正好
+/// 接在已到位媒体的后面）被判 late。T343 之后游标停在 4，这个包必须被接受并原样播出。
 #[test]
-fn underrun_outputs_silence_and_advances_play_cursor() {
+fn underrun_outputs_silence_without_consuming_unarrived_media() {
     let (mut runtime, handle) = runtime_for(1, 4);
     handle.send(packet(0, 0, &[1000, 2000, 3000, 4000]));
     wait_for_packets(&runtime, 1);
     let first = runtime.run_block().expect("first block").to_vec();
     assert_bits(&first, &decoded_all(&[1000, 2000, 3000, 4000]));
 
-    // 数据耗尽：整块静音，underuruns +1，播放游标前进。
+    // 数据耗尽：整块静音，underruns +1；媒体游标**不**越过还没到达的媒体。
     let underrun = runtime.run_block().expect("underrun block").to_vec();
     assert!(
         underrun.iter().all(|sample| sample.to_bits() == 0),
@@ -567,23 +571,24 @@ fn underrun_outputs_silence_and_advances_play_cursor() {
     let status = runtime.status();
     assert_eq!(status.blocks, 2);
     assert_eq!(status.input.underruns, 1);
+    assert_eq!(status.input.late, 0);
     assert_eq!(status.state, RuntimeState::Running);
 
-    // 游标前进的证据：再灌一个"本应已播过"的时间戳（媒体帧 4..8）的包，必须按 late 丢弃。
-    // 若游标没前进（仍停在 4），这个包会被接受而不是 late。
+    // 游标没有前进的证据：媒体帧 4..8 的包（正好接在已到位媒体之后）必须被接受并播出。
+    // 若游标被推前（旧语义 = 8），同一个包会被判 late。
     handle.send(packet(1, 4, &[5000, 6000, 7000, 8000]));
     wait_for_packets(&runtime, 2);
-    let silent = runtime
+    let resumed = runtime
         .run_block()
-        .expect("block after late packet")
+        .expect("block after resumed packet")
         .to_vec();
-    assert!(silent.iter().all(|sample| sample.to_bits() == 0));
+    assert_bits(&resumed, &decoded_all(&[5000, 6000, 7000, 8000]));
     let status = runtime.status();
     assert_eq!(
-        status.input.late, 1,
-        "late packet proves the cursor advanced"
+        status.input.late, 0,
+        "T343：欠载不再把媒体时间轴推前，后续正常包不许被判 late"
     );
-    assert_eq!(status.input.underruns, 2);
+    assert_eq!(status.input.underruns, 1);
     assert_eq!(status.blocks, 3);
 }
 

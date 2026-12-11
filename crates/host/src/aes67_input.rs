@@ -27,8 +27,31 @@
 //! RTP 时间戳以会话内第一包锚定为媒体帧 0（RTP 时间戳单位 = 每声道样本数；AES67 媒体面
 //! 为 48 kHz）。后续包按 timestamp - ts0 的绝对帧号写入环形缓冲，因此乱序包按时间戳
 //! 就位、不按到达顺序播放。fill_block 是拉取式接口：块节奏由调用方的音频时钟决定；
-//! 首块输出前按 jitter_target_frames 水位预填（0 = 不预填，凑够一块就出）；欠载输出
-//! 整块静音并推进播放游标（与 khaen-aoip-aes67::jitter 的欠载语义一致），不输出半块。
+//! 首块输出前按 jitter_target_frames 水位预填（0 = 不预填，凑够一块就出）。
+//!
+//! # 欠载：媒体时间轴与输出时间轴解耦（T343）
+//!
+//! fill_block **永远输出 block_frames 帧**（输出时间轴 = 调用方音频时钟，不会半块、不会少块），
+//! 但**媒体游标只前进"真的到了的帧"**：
+//!
+//! - 环里连续可用帧 `available < block_frames` 时，只把 `available` 帧媒体写进块首，其余样本
+//!   保持 0（静音补齐，计入 [Aes67InputStats::silence_inserted_frames]）；
+//! - `read_frame` 只前进 `available`，**绝不**因为"块必须满"而跨过还没到达的媒体，也**不**
+//!   把 `written_upto` 拖到读游标。旧实现（`advance_read(block)`）每次欠载都永久烧掉最多
+//!   一块媒体、并把媒体时间轴推前 `block − available` 帧：随后正常到达的包全部落在新游标
+//!   之前被判 `late`，连续 4 个 late 触发一次重锚清环 → 环水位又变低 → 更多欠载（现场
+//!   12 late/min、约 1 次重锚/2 s 的自持回路正是它）；
+//! - 媒体**确实丢失**时（空洞之后已经又到了一整块媒体：`written_max − read_frame ≥
+//!   block_frames`），按**等长静音**补位（丢多少补多少，计入
+//!   [Aes67InputStats::hole_concealed_frames]）：媒体时间轴跟着输出时钟一起走过这段，
+//!   缓冲水位与延迟都不变。既不能"跳过洞口"（白送延迟，丢包一多缓冲就被抽干：5 分钟现场
+//!   形态仿真里正是这条把 underruns 从 0 推到 ~100/min），也不能不处理（连续水位会永久
+//!   冻结 → 2026-12-01 的"边界包 → 水位冻结 → 连锁溢出 → 重锚清环"链）；
+//! - 欠载块仍然计入 [Aes67InputStats::underruns]（**按块**计数，语义不变），
+//!   [Aes67InputStats::media_credit_frames] 给出"输出时间轴领先媒体时间轴"的净帧数。
+//!
+//! ASRC 路径不变：它按 `input_frames_next()` 固定输入块喂重采样器、由 fill 控制器吸收
+//! 漂移（见下文 ASRC 一节），本任务的解耦只作用于原路径（`KHAEN_ASRC=off`，现场 fixed 模式）。
 //!
 //! # 与引擎的接线
 //!
@@ -502,7 +525,11 @@ pub enum BlockStatus {
     Filled,
     /// 尚未锚定/未达到预填水位：整块静音，播放游标不前进。
     Warmup,
-    /// 已开始播放但数据不足：整块静音，播放游标前进（这些帧视为丢失）。
+    /// 已开始播放但数据不足：块内**实际可用媒体 + 静音补齐**，媒体游标只前进实际可用帧。
+    ///
+    /// 输出时间轴照常前进一块（调用方按声卡时钟取块），缺失部分为静音；媒体时间轴不会被
+    /// 推前（旧语义是「整块静音 + 游标前进一整块」，会把还没到达的媒体永久烧掉）。见模块
+    /// 文档「欠载：媒体时间轴与输出时间轴解耦」。
     Underrun,
     /// 输出缓冲长度不是 block_frames × output_channels：写入整块静音，不 panic。
     WrongOutputLength {
@@ -530,8 +557,21 @@ impl BlockStatus {
 pub struct BlockOutcome {
     /// 本块状态。
     pub status: BlockStatus,
-    /// 本块写出的有效媒体帧数（Filled = block_frames，其余 = 0；静音块整块为 0）。
+    /// 本块写出的**媒体**帧数（Filled = block_frames；Warmup = 0；Underrun = 实际可用帧，
+    /// 其余被静音补齐）。
+    ///
+    /// 口径：`frames + silence_frames = block_frames`（Warmup 除外，它整块静音且不算欠载）。
     pub frames: usize,
+    /// 本块用静音输出的帧数（Warmup = block_frames；Filled/Underrun = block_frames − 媒体帧）。
+    ///
+    /// 其中一部分是「已确认丢失空洞的等长补位」（见 `concealed_frames`），其余是欠载补齐。
+    pub silence_frames: usize,
+    /// 本块静音里属于**已确认丢失空洞**的帧数（0 = 没有丢包空洞经过本块）。
+    ///
+    /// 口径：`concealed_frames <= silence_frames`。丢多少补多少 ⇒ 时间轴对齐、缓冲水位不变；
+    /// 累计值见 [Aes67InputStats::hole_concealed_frames]，不改变
+    /// [Aes67InputStats::media_credit_frames]。
+    pub concealed_frames: usize,
     /// 累积统计快照（含 jitter_fill 当前水位；Copy，不分配）。
     pub stats: Aes67InputStats,
 }
@@ -1132,7 +1172,9 @@ pub struct Aes67InputStats {
     pub packets: u64,
     /// 写入抖动环的媒体帧数。
     pub frames_received: u64,
-    /// 通过 fill_block 输出的有效媒体帧数（不含静音块）。
+    /// 通过 fill_block 输出的**媒体**帧数（不含静音补位；欠载块里实际输出的那部分也计入）。
+    ///
+    /// 帧守恒：`frames_filled + jitter_fill == frames_received`（没有 late/overflow 丢帧时）。
     pub frames_filled: u64,
     /// 按序号缺口估算的丢包数（乱序补齐时回退；超过跟踪窗口的缺口只增不减）。
     pub lost: u64,
@@ -1188,8 +1230,40 @@ pub struct Aes67InputStats {
     pub session_index: u32,
     /// 本会话起点（Unix 毫秒墙钟；0 = 还没有首包/未知）。与事件里的 `at_unix_ms` 同基准。
     pub session_started_unix_ms: u64,
-    /// 欠载/预热静音块数（每次 fill_block 未填满一块即 +1）。
+    /// 欠载块数（每次 fill_block 环内连续可用帧不足一块即 +1；**按块**计数，语义不变）。
+    ///
+    /// T343 之后欠载块不再整块静音：块内先放实际可用媒体、其余静音补齐。
     pub underruns: u64,
+    /// 输出里用静音补上的帧数（累计；预填暖机块不计）：欠载补齐 + 丢包空洞的等长补位。
+    ///
+    /// 口径：`silence_inserted_frames = Σ(block_frames − 本块媒体帧)`。它与
+    /// [Aes67InputStats::hole_concealed_frames] 的差 = **真的没到**（欠载）造成的静音；
+    /// 现场两者一起读就能分开「网络丢包（该补）」与「缓冲不够（该加延迟）」。
+    pub silence_inserted_frames: u64,
+    /// 已确认丢失空洞的**等长静音补位**帧数（累计；属于 `silence_inserted_frames` 的一部分）。
+    ///
+    /// 判定：空洞之后已写入的媒体 ≥ 一块（`written_max − read_frame >= block_frames`），才认为
+    /// 卡住的不是「还在路上」而是「真的丢了」；洞长由「下一个有效帧 − 游标」精确给出。
+    /// 丢多少补多少 ⇒ 媒体时间轴与输出时间轴一起走过这段，缓冲水位/延迟不变、也不产生 late。
+    pub hole_concealed_frames: u64,
+    /// 预填阶段跨过的已确认丢失空洞帧数（累计；此时还没有输出，所以不产生静音）。
+    ///
+    /// 只在**开始出声之前**发生：不跨过的话连续水位会冻结在空洞处，预填门永远等不到干净的
+    /// 一块媒体（启动即哑）。出声之后一律改用等长静音补位，不再跳过。
+    pub hole_skipped_frames: u64,
+    /// 媒体时间轴欠账（帧，**带符号快照**）：本会话内「输出时间轴已输出、媒体游标还没走到」
+    /// 的净帧数。
+    ///
+    /// 口径：`media_credit_frames = Σ欠载补齐静音 − Σ环满滑动丢掉的帧`（本会话）。
+    /// 等长补位（[Aes67InputStats::hole_concealed_frames]）**不**计入：补位让两条时间轴一起走，
+    /// 相对位置不变。
+    /// - `> 0` = 输出时间轴领先媒体时间轴（缺的媒体后来到了，环里多攒了同样多 = 多出的延迟）；
+    /// - `= 0` = 两条时间轴对齐；
+    /// - `< 0` = 媒体游标反而领先（丢了还没播的媒体，例如环满滑动）。
+    ///
+    /// 时间线重建（换流/重锚）会归零：`silence_inserted_frames`/`hole_*` 是累计事实
+    /// （跨会话保留），本字段是**本会话净欠账**。
+    pub media_credit_frames: i64,
     /// 抖动环窗口溢出丢弃的包数。
     pub overruns: u64,
     /// 重复序号包数。
@@ -1251,11 +1325,15 @@ pub struct RxGapStats {
     pub arrival_gap_max_ms: u64,
     /// 到达间隔样本数（0 = 还没有样本）。
     pub arrival_gap_samples: u64,
-    /// 抖动环占用的低水位（帧）：每次 fill_block 入口取 `written_upto - read_frame` 的最小值。
+    /// 抖动环占用的低水位（帧）：每次 fill_block 入口取**时间轴剩余帧**
+    /// （`written_max - read_frame`，含已确认丢失、将由等长静音补上的空洞）的最小值。
     ///
-    /// 0 = 某次取块时环是空的；初值 = 环容量（还没有任何采样，不是「一直满」）。
+    /// T343 起不再用「连续可用帧」：丢包留下的洞会被等长静音补上，不影响还能连续产出多少块；
+    /// 只有 `written_max == read_frame`（时间轴上什么都没有）才是真的断粮。
+    /// 0 = 某次取块时环里一帧都没有；初值 = 环容量（还没有任何采样，不是「一直满」）。
     pub ring_low_water_frames: u64,
-    /// 星星期数：一次星期 = 环空（`written_upto == read_frame`）→ 下一个包被接受。
+    /// 星星期数：一次星期 = 环里**时间轴上没有任何帧**（`written_max == read_frame`）→
+    /// 下一个包被接受。丢包留下的空洞不算星期（它会被等长静音补上）。
     pub starvation_windows: u64,
     /// 单次星期最长时长（毫秒）。
     pub starvation_max_ms: u64,
@@ -1271,7 +1349,8 @@ pub struct RxGapStats {
     pub packets_after_gap_max: u32,
     /// 星期打开期间（含收尾突发）被判 late 的包数：一次空洞造成的连锁规模。
     pub late_drops_in_gap: u64,
-    /// 每次 fill_block 让读游标前进的最大帧数（ASRC = `input_frames_next()`，原路径 = 块长）。
+    /// 一次游标前进的最大帧数（ASRC = `input_frames_next()`；原路径 = 块长或
+    /// 「本块媒体 + 跨过的丢包空洞」；环满滑动只记滑动量）。
     pub read_advance_max_frames: u64,
     /// 最近一次读游标前进的帧数。
     pub read_advance_last_frames: u64,
@@ -1294,7 +1373,10 @@ struct AsrcState {
     target_fill_frames: usize,
 }
 
-/// 星期（一次空洞 = 环空 → 下一个包到达）的累计观测（T341）。
+/// 星期（一次空洞 = 环里时间轴上一帧都没有 → 下一个包到达）的累计观测（T341）。
+///
+/// T343 起判据用 `written_max == read_frame`（见 [Aes67Input::note_ring_occupancy]）：
+/// 一次丢包留下的空洞会被等长静音补上，不是饥饿。
 ///
 /// 为什么要单独记账而不只靠事件环：事件环只有 32 条出口（且被每秒一条的 asrc_state 占掉），
 /// 现场一次空洞会连带 underrun/block_stall/late_drop 若干条，几秒就把历史冲掉；这里是
@@ -1488,9 +1570,16 @@ pub struct Aes67Input {
     starvation: StarvationTracker,
     /// 抖动环占用低水位（帧）：每次 fill_block 入口取 min（初值 = 环容量）。
     ring_low_water_frames: u64,
-    /// 最近一次 fill 让读游标前进的帧数 / 观测到的最大值。
+    /// 最近一次 fill 让读游标前进的帧数 / 观测到的最大值（含跨过的丢包空洞帧数）。
     read_advance_last_frames: u64,
     read_advance_max_frames: u64,
+    /// 已写入的最高绝对媒体帧号（末帧 + 1；0 = 还没写过）。
+    ///
+    /// 为什么需要它：`written_upto` 是**连续**水位，遇到空洞就冻结；判断「卡住的是还没到
+    /// 的包还是真丢了的洞」需要知道空洞之后有没有东西到过，所以单独记最高写入位置。
+    written_max: u64,
+    /// 本会话净媒体欠账（帧，带符号；见 [Aes67InputStats::media_credit_frames]）。
+    media_credit_frames: i64,
     /// 最近一次时间线重建的单调时刻（ns；0 = 还没有重建过）。
     last_restart_ns: u64,
     /// 稳态 / 重锚稳定窗内的最大序号后退深度（包数）。
@@ -1636,6 +1725,8 @@ impl Aes67Input {
             ring_low_water_frames: capacity as u64,
             read_advance_last_frames: 0,
             read_advance_max_frames: 0,
+            written_max: 0,
+            media_credit_frames: 0,
             last_restart_ns: 0,
             reorder_depth_steady_pkts: 0,
             reorder_depth_after_reanchor_pkts: 0,
@@ -1807,6 +1898,18 @@ impl Aes67Input {
         self.probe.take_window()
     }
 
+    /// 时间轴上还剩多少帧（含已确认丢失、将由等长静音补上的空洞）= `written_max − read_frame`。
+    ///
+    /// 与 [Self::jitter_fill] 的区别：`jitter_fill` 是**连续可用媒体**（ASRC 控制器与状态出口
+    /// 用它），本函数回答的是「还能按声卡时钟连续产出多少块」——丢包留下的洞不会让它变小，
+    /// 因为洞会被等长静音补上。**现场判断「缓冲还剩多少」应该看这个数**（T343 起
+    /// `ring_low_water_frames` 也用它）。
+    pub fn timeline_fill(&self) -> u64 {
+        self.written_max
+            .saturating_sub(self.read_frame)
+            .min(self.capacity as u64)
+    }
+
     /// 当前抖动环内连续可播放帧数（水位 − 播放游标）。
     pub fn jitter_fill(&self) -> usize {
         self.written_upto
@@ -1830,6 +1933,9 @@ impl Aes67Input {
         stats.reorder_absorbed_ms = self.reorder_absorbed_frames.saturating_mul(1_000) / rate;
         // 序号层丢弃显式命名（`lost` 保留兼容）。
         stats.lost_sequence = stats.lost;
+        // T343：媒体/输出两条时间轴的解耦状态（累计量在 stats 里已经随 fill 累加，这里只需
+        // 把本会话净欠账填进快照）。
+        stats.media_credit_frames = self.media_credit_frames;
         // 环模式：本版本不做自适应放大（不拿延迟换指标），恒 normal / 100%。
         stats.ring_mode = RingMode::Normal;
         stats.ring_capacity_factor_percent = 100;
@@ -2152,6 +2258,11 @@ impl Aes67Input {
                 .saturating_sub(window_end);
             if need <= frames_u64 && frame_start >= read_frame.saturating_add(need) {
                 self.advance_read(need);
+                self.note_read_advance(need);
+                // 滑动丢掉的是「还没播的媒体」：媒体游标前进、输出没有前进 → 净欠账减少。
+                self.media_credit_frames = self
+                    .media_credit_frames
+                    .saturating_sub(i64::try_from(need).unwrap_or(i64::MAX));
                 // 滑动本身是数据损失，必须如实计数（overrun = 因环满而丢掉的帧所属的包），
                 // 否则会掩盖漂移问题（对照测试要求：关闭 ASRC 且发送端偏快时必须能观测到损失）。
                 self.stats.overruns = self.stats.overruns.saturating_add(1);
@@ -2296,6 +2407,11 @@ impl Aes67Input {
             self.set_valid(absolute);
         }
         self.stats.frames_received = self.stats.frames_received.saturating_add(frames_u64);
+        // 最高写入位置（与连续水位不同：空洞之后的包也会推它）。
+        let written_end = frame_start.saturating_add(frames_u64);
+        if written_end > self.written_max {
+            self.written_max = written_end;
+        }
         self.late_streak = 0;
         self.future_streak = 0;
         self.advance_watermark();
@@ -2313,8 +2429,9 @@ impl Aes67Input {
 
     /// 输出一块帧交错 f32（长度 = block_frames × output_channels）。
     ///
-    /// 按 channels_map 把 RTP 声道放到输出位置，未映射位置写 0。数据不足（预热/欠载）
-    /// 时整块写静音并递增 underruns，不 panic；欠载时播放游标照常前进（媒体时间不倒退）。
+    /// 按 channels_map 把 RTP 声道放到输出位置，未映射位置写 0。**输出恒为 block_frames 帧**：
+    /// 欠载时先用实际可用媒体、其余静音补齐（T343：媒体游标只前进实际可用帧，不再因为
+    /// 「块必须满」烧掉还没到达的媒体，见模块文档「欠载：媒体时间轴与输出时间轴解耦」）。
     ///
     /// 启用 ASRC 时走重采样路径（固定输出 block_frames 帧、输入帧数随比率变化）；
     /// ASRC 处理失败时本块自动回退原路径并累计 asrc_bypasses（fail-closed 语义不变）。
@@ -2340,6 +2457,8 @@ impl Aes67Input {
                     actual: out.len(),
                 },
                 frames: 0,
+                silence_frames: 0,
+                concealed_frames: 0,
                 stats: self.stats(),
             };
         }
@@ -2347,19 +2466,33 @@ impl Aes67Input {
         if self.ssrc.is_none() {
             // 还没有收到任何 RTP 包（ssrc 未知）= 暖机，不是欠载：不计 underrun。
             // 2026-12-01 N150 实测：每次启动这段会记 ~500 次假欠载，和预填阶段一起把判据淹没。
-            if self.input_probe {
-                self.probe_fill_outcome(now_ns, stream, BlockStatus::Warmup);
-            }
-            return BlockOutcome {
+            let outcome = BlockOutcome {
                 status: BlockStatus::Warmup,
                 frames: 0,
+                silence_frames: self.config.block_frames,
+                concealed_frames: 0,
                 stats: self.stats(),
             };
+            if self.input_probe {
+                self.probe_fill_outcome(now_ns, stream, &outcome);
+            }
+            return outcome;
         }
         let block = self.config.block_frames as u64;
+        // T343：预填阶段如果游标卡在**已确认丢失**的空洞上，先跨过去（丢包不是要等的东西）；
+        // 没有这一步，一次启动期的丢包就会让连续水位冻结、预填门永远等不到干净的一块媒体。
+        // 预填完成后不再「跨过」：空洞按**等长静音**补上，媒体时间轴跟着输出一起走
+        // （见 fill_block_legacy），这样缓冲水位/延迟都不会被丢包偷走。
+        if !self.prefill_done {
+            self.skip_hole_during_prefill();
+        }
         let available = self.written_upto.saturating_sub(self.read_frame);
-        // T341：环占用低水位 + 环空判据（与现场 underrun read==written 同口径）。
-        self.note_ring_occupancy(available, now_ns);
+        // T341：环占用低水位 + 环空判据。
+        //
+        // 口径（T343 更新）：环占用 = **时间轴上还剩多少帧** = written_max − read_frame
+        // （含已确认丢失、将由等长静音补上的空洞）。只算连续可用帧会把「一次丢包留下的洞」
+        // 报成「环空」，而它根本不影响还能连续产出多少块。
+        self.note_ring_occupancy(self.timeline_fill(), now_ns);
         // ASRC 启用时预填到它自己的目标水位（控制器目标），否则沿用原 jitter_target 语义。
         let gate = match &self.asrc {
             Some(state) => state.target_fill_frames as u64,
@@ -2379,14 +2512,17 @@ impl Aes67Input {
                 // 预填暖机阶段（环里还没攒够 gate 帧）**不计 underrun**：这是设计行为，
                 // 不是故障。2026-12-01 N150 实测：每次启动都会因此记 ~775 次假 underrun，
                 // 把「underrun ≈ 0」的判据完全淹没（真欠载发生在 prefill_done 之后）。
-                if self.input_probe {
-                    self.probe_fill_outcome(now_ns, stream, BlockStatus::Warmup);
-                }
-                return BlockOutcome {
+                let outcome = BlockOutcome {
                     status: BlockStatus::Warmup,
                     frames: 0,
+                    silence_frames: self.config.block_frames,
+                    concealed_frames: 0,
                     stats: self.stats(),
                 };
+                if self.input_probe {
+                    self.probe_fill_outcome(now_ns, stream, &outcome);
+                }
+                return outcome;
             }
             self.prefill_done = true;
             if self.input_probe {
@@ -2411,7 +2547,7 @@ impl Aes67Input {
                             // fill_block_asrc 期间 asrc 被 take 出 self，这里补上含 asrc 的快照。
                             outcome.stats = self.stats();
                             if self.input_probe {
-                                self.probe_fill_outcome(now_ns, stream, outcome.status);
+                                self.probe_fill_outcome(now_ns, stream, &outcome);
                             }
                             return outcome;
                         }
@@ -2426,7 +2562,7 @@ impl Aes67Input {
         }
         let outcome = self.fill_block_legacy(out, now_ns);
         if self.input_probe {
-            self.probe_fill_outcome(now_ns, stream, outcome.status);
+            self.probe_fill_outcome(now_ns, stream, &outcome);
         }
         outcome
     }
@@ -2470,7 +2606,13 @@ impl Aes67Input {
             return Err(AsrcError::Process("resampler output size mismatch"));
         }
         // 媒体时间前进 need 帧（缺帧按静音补；游标照常前进，不倒退）。
+        //
+        // T343 边界（**解释性决定**）：ASRC 路径保持原语义不动 —— 重采样器每块按
+        // `input_frames_next()` 消费固定输入块、由 fill 控制器吸收漂移（feed 水位高就加速
+        // 抽干）；把游标收窄到「真的到的那部分」会与重采样器的输入相位脱节，属于 ASRC 的
+        // 设计而不是欠载语义，本任务不碰（现场是 KHAEN_ASRC=off 的原路径）。
         self.advance_read(need as u64);
+        self.note_read_advance(need as u64);
         let fill = self
             .written_upto
             .saturating_sub(self.read_frame)
@@ -2495,6 +2637,10 @@ impl Aes67Input {
             return Ok(BlockOutcome {
                 status: BlockStatus::Underrun,
                 frames: 0,
+                // ASRC 欠载：整块静音（重采样器输出被丢弃）——沿用旧语义，不计原路径口径的
+                // silence_inserted_frames（见字段文档）。
+                silence_frames: self.config.block_frames,
+                concealed_frames: 0,
                 stats: self.stats(),
             });
         }
@@ -2513,49 +2659,187 @@ impl Aes67Input {
         Ok(BlockOutcome {
             status: BlockStatus::Filled,
             frames: self.config.block_frames,
+            silence_frames: 0,
+            concealed_frames: 0,
             stats: self.stats(),
         })
     }
 
-    /// 原路径（无 ASRC / ASRC 失败回退）：每块硬消费 block_frames 帧。
+    /// 原路径（无 ASRC / ASRC 失败回退）：一块 = 实际可用媒体 + 等长静音补位。
+    ///
+    /// 语义见模块文档「欠载：媒体时间轴与输出时间轴解耦」：
+    ///
+    /// - 连续可用帧够一块：正常输出一块媒体，媒体游标前进一块；
+    /// - 游标卡在**已确认丢失**的空洞上（[Self::hole_len_at_cursor] 给出精确长度）：按**等长
+    ///   静音**补位并推进游标。丢多少补多少 ⇒ 媒体时间轴跟着输出时钟走，缓冲水位/延迟不变
+    ///   （跳过洞口会白送 2 ms 延迟，丢包一多缓冲就被抽干 —— 5 分钟现场形态仿真验证）；
+    /// - 媒体**真的还没到**（环里没有可播的时间轴内容）：只输出实际可用媒体，其余静音补齐，
+    ///   媒体游标只前进实际可用帧 —— 不为「块必须满」跨过还没到达的媒体；
+    /// - 输出帧数恒为 `block_frames`：`frames + silence_frames = block`。
     fn fill_block_legacy(&mut self, out: &mut [f32], now_ns: u64) -> BlockOutcome {
         let block = self.config.block_frames as u64;
-        let available = self.written_upto.saturating_sub(self.read_frame);
-        if available < block {
-            // 欠载：整块静音 + 播放游标前进；缺口内的已到帧丢弃（与 aoip 语义一致）。
-            self.stats.underruns = self.stats.underruns.saturating_add(1);
-            self.snapshot.note_underrun();
-            // 自适应控制器的失败记忆/欠载抬升证据（关闭时零成本）。
-            self.adaptive.note_underrun(now_ns);
-            self.advance_read(block);
+        let read_before = self.read_frame;
+        // filled = 本块已占用的输出帧位置（媒体 + 等长静音补位）；media = 其中真实媒体帧数。
+        let mut filled = 0u64;
+        let mut media = 0u64;
+        let mut concealed = 0u64;
+        loop {
+            let available = self.written_upto.saturating_sub(self.read_frame);
+            let take = available.min(block - filled);
+            if take > 0 {
+                // 按当前输出位置写（块内可能先有等长补位静音，媒体不一定从 0 帧开始）。
+                self.copy_frames(out, filled, take);
+                self.advance_read(take);
+                filled += take;
+                media += take;
+            }
+            if filled == block {
+                break;
+            }
+            // 连续可用帧用完了：先看是不是「已确认丢失的空洞」（丢多少补多少静音，时间轴
+            // 照常走），不是就说明媒体真的还没到（欠载，静音补齐、游标不动）。
+            // 先刷新一次连续水位：任何 advance_read 之后水位都可能是旧值（只差一次扫描）。
+            self.advance_watermark();
+            let Some(hole) = self.hole_len_at_cursor() else {
+                break;
+            };
+            let patch = hole.min(block - filled);
+            // out 已预先清零：这段位置本来就是静音（等长补位），只需推进时间轴。
+            self.advance_read(patch);
+            filled += patch;
+            concealed = concealed.saturating_add(patch);
+            self.note_hole_concealed(patch);
+            // 补完洞之后立刻让连续水位重新接上：洞后面那一帧是有效的，水位必须跟上，
+            // 否则下一块会看到「游标处有效但水位==游标」，既不算缺口也不能出数据（假欠载）。
+            self.advance_watermark();
+            if filled == block {
+                break;
+            }
+        }
+        self.note_read_advance(self.read_frame.saturating_sub(read_before));
+        let silence = block - media;
+        self.stats.frames_filled = self.stats.frames_filled.saturating_add(media);
+        if filled == block {
+            // 整块都填满了（媒体 + 等长补位静音）：不是欠载，丢包丢多少补多少。
             return BlockOutcome {
-                status: BlockStatus::Underrun,
-                frames: 0,
+                status: BlockStatus::Filled,
+                frames: usize::try_from(media).unwrap_or(usize::MAX),
+                silence_frames: usize::try_from(silence).unwrap_or(usize::MAX),
+                concealed_frames: usize::try_from(concealed).unwrap_or(usize::MAX),
                 stats: self.stats(),
             };
         }
+        // ---- 欠载：真的没到（不是丢包）。静音补齐，媒体游标不动 ----
+        self.stats.underruns = self.stats.underruns.saturating_add(1);
+        self.snapshot.note_underrun();
+        // 自适应控制器的失败记忆/欠载抬升证据（关闭时零成本）。
+        self.adaptive.note_underrun(now_ns);
+        // 只有「真的没到」这部分算净欠账：等长补位（concealed）已经在 note_hole_concealed
+        // 里记过静音，而且不改变两条时间轴的相对位置。
+        let starved = silence.saturating_sub(concealed);
+        self.stats.silence_inserted_frames =
+            self.stats.silence_inserted_frames.saturating_add(starved);
+        self.media_credit_frames = self
+            .media_credit_frames
+            .saturating_add(i64::try_from(starved).unwrap_or(i64::MAX));
+        BlockOutcome {
+            status: BlockStatus::Underrun,
+            frames: usize::try_from(media).unwrap_or(usize::MAX),
+            silence_frames: usize::try_from(silence).unwrap_or(usize::MAX),
+            concealed_frames: usize::try_from(concealed).unwrap_or(usize::MAX),
+            stats: self.stats(),
+        }
+    }
 
+    /// 把环里自 `read_frame` 起的 `frames` 帧（调用方保证已连续有效）按 `channels_map`
+    /// 拷到 `out` 的第 `out_frame` 帧起（帧交错）。**不**推进游标（由调用方 advance_read）。
+    fn copy_frames(&self, out: &mut [f32], out_frame: u64, frames: u64) {
+        if frames == 0 {
+            return;
+        }
         let channels = self.config.channels;
         let out_channels = self.config.output_channels;
         let mask = self.mask;
         let read_frame = self.read_frame;
-        for frame in 0..self.config.block_frames {
-            let position = ((read_frame + frame as u64) & mask as u64) as usize;
+        for frame in 0..frames {
+            let position = ((read_frame + frame) & mask as u64) as usize;
             let source = position * channels;
-            let destination = frame * out_channels;
+            let destination = ((out_frame + frame) as usize) * out_channels;
             for (rtp_channel, &slot) in self.config.channels_map.iter().enumerate() {
                 out[destination + usize::from(slot)] = self.samples[source + rtp_channel];
             }
         }
-        self.stats.frames_filled = self
-            .stats
-            .frames_filled
-            .saturating_add(self.config.block_frames as u64);
-        self.advance_read(block);
-        BlockOutcome {
-            status: BlockStatus::Filled,
-            frames: self.config.block_frames,
-            stats: self.stats(),
+    }
+
+    /// 游标正卡在一个**已确认丢失**的空洞上时，返回这段空洞的帧数（[None] = 不是空洞）。
+    ///
+    /// 判据：
+    /// 1. 洞之后已经写过 ≥ 一块媒体（`written_max − read_frame >= block_frames`）：连一整块
+    ///    都到了，说明卡住的是**确实丢了**的帧，而不是还在路上的包（晚到/重排）；
+    /// 2. 从 `read_frame` 起找下一个有效帧：找到 ⇒ 空洞长度就是这段无效帧数（**精确值，不猜**）。
+    ///
+    /// 为什么需要它：`written_upto` 是**连续**水位，一次真丢包就会让它在空洞处永久冻结。
+    /// 丢了 96 帧就补 96 帧静音（时间轴照常走），否则要么水位冻结退化成永久静音，要么
+    /// 跳过这 96 帧（= 把延迟白送 2 ms，缓冲会被一点点抽干）。2026-12-01 现场链
+    /// （边界包 → 水位冻结 → 连锁溢出 → 重锚清环）与本次 5 分钟仿真都指向这一条。
+    fn hole_len_at_cursor(&self) -> Option<u64> {
+        let block = self.config.block_frames as u64;
+        let beyond = self.written_max.saturating_sub(self.read_frame);
+        if beyond < block {
+            return None;
+        }
+        // 只在环窗口内找（跨过一个整环的空洞没有可比长度：那说明时间轴本身错了，交给重锚路径）。
+        let limit = beyond.min(self.capacity as u64);
+        let mut hole = 0u64;
+        while hole < limit && !self.valid_bit(self.read_frame + hole) {
+            hole += 1;
+        }
+        if hole == 0 || hole >= limit {
+            return None;
+        }
+        Some(hole)
+    }
+
+    /// 预填阶段：游标卡在**已确认丢失**的空洞上时就跨过去（返回跨过的帧数；0 = 没有洞）。
+    ///
+    /// 为什么只在预填阶段用「跨过」而不是「静音补齐」：预填阶段还没有开始输出，没有帧可以
+    /// 用来补静音；不跨过的话连续水位冻结，预填门永远等不到一块干净的媒体（启动即哑）。
+    /// 跨过的帧记 [Aes67InputStats::hole_skipped_frames]，**不动**净欠账（还没有输出时间轴）。
+    fn skip_hole_during_prefill(&mut self) -> u64 {
+        let Some(hole) = self.hole_len_at_cursor() else {
+            return 0;
+        };
+        let read_before = self.read_frame;
+        self.advance_read(hole);
+        self.advance_watermark();
+        self.stats.hole_skipped_frames = self.stats.hole_skipped_frames.saturating_add(hole);
+        self.note_read_advance(self.read_frame.saturating_sub(read_before));
+        if self.trace {
+            eprintln!(
+                "khaen-hole-skip(prefill): read={} skipped={} written_upto={} written_max={} capacity={}",
+                read_before, hole, self.written_upto, self.written_max, self.capacity
+            );
+        }
+        hole
+    }
+
+    /// 一次「已确认丢失空洞的静音补位」记账（不推进游标：调用方按补位帧数 advance_read）。
+    ///
+    /// 口径：这些帧属于 [Aes67InputStats::silence_inserted_frames]（输出里确实是静音），
+    /// 但**不**改变 [Aes67InputStats::media_credit_frames]：媒体时间轴跟着输出一起过了这段
+    /// 洞（补了等长静音），两条时间轴仍然对齐、缓冲水位不变。
+    fn note_hole_concealed(&mut self, frames: u64) {
+        if frames == 0 {
+            return;
+        }
+        self.stats.hole_concealed_frames = self.stats.hole_concealed_frames.saturating_add(frames);
+        self.stats.silence_inserted_frames =
+            self.stats.silence_inserted_frames.saturating_add(frames);
+        if self.trace {
+            eprintln!(
+                "khaen-hole-conceal: read={} frames={} written_upto={} written_max={} capacity={}",
+                self.read_frame, frames, self.written_upto, self.written_max, self.capacity
+            );
         }
     }
 
@@ -2571,8 +2855,11 @@ impl Aes67Input {
     ///
     /// `BlockStall` 按 2 的幂记：既看得到“还在卡、卡了多久”，写入量又有界
     /// （1 小时断流也只有约 30 条事件，不会淹掉环形缓冲）。
-    fn probe_fill_outcome(&mut self, at_ns: u64, stream: u16, status: BlockStatus) {
-        match status {
+    ///
+    /// 欠载事件带上本块的媒体/静音/等长补位拆分：现场判断「这次欠载是真饿死了还是只缺几帧」
+    /// 靠这三个数，不是靠猜。
+    fn probe_fill_outcome(&mut self, at_ns: u64, stream: u16, outcome: &BlockOutcome) {
+        match outcome.status {
             BlockStatus::Filled => self.probe_stall_blocks = 0,
             BlockStatus::Underrun => {
                 let (read, written) = (self.read_frame, self.written_upto);
@@ -2618,10 +2905,12 @@ impl Aes67Input {
     // T341：到达间隔 / 环低水位 / 星期 的 RT 记账（全部纯数字，不分配、不锁、不打日志）
     // -----------------------------------------------------------------------
 
-    /// 每次 fill_block 入口：记环占用低水位；环空且已过预填就打开一个星期。
+    /// 每次 fill_block 入口：记环占用低水位；环里**时间轴上没有任何帧**且已过预填就打开一个星期。
     ///
-    /// 判据用 `written_upto == read_frame`（环里一帧可播放的都没有），与现场探针里
-    /// `underrun read==written` 同一口径；预填阶段环本来就是空的，不算星期。
+    /// 判据（T343 更新）：占用 = `written_max − read_frame`（见 [Self::timeline_fill]），不是
+    /// 连续可用帧。一次丢包会在连续水位上留一个洞，但洞会被等长静音补上、媒体时间轴照样
+    /// 按声卡时钟走完，所以它不是「饥饿」；只有时间轴上**一帧都没有**（包真的没到）才是。
+    /// 预填阶段环本来就是空的，不算星期。
     #[inline]
     fn note_ring_occupancy(&mut self, available: u64, now_ns: u64) {
         let frames = available.min(self.capacity as u64);
@@ -2699,6 +2988,9 @@ impl Aes67Input {
         self.missing_len = 0;
         self.read_frame = 0;
         self.written_upto = 0;
+        self.written_max = 0;
+        // 新时间线 = 新的欠账口径（累计的 silence/hole_skipped 不归零，它们是历史事实）。
+        self.media_credit_frames = 0;
         self.prefill_done = false;
         self.late_streak = 0;
         self.future_streak = 0;
@@ -2754,9 +3046,11 @@ impl Aes67Input {
         }
     }
 
-    /// 播放游标前进 frames 帧：清有效位、推进游标；水位至少跟上游标。
+    /// 播放游标前进 frames 帧：清有效位、推进游标；连续水位不低于游标（不变量）。
     ///
-    /// 欠载时水位跟上游标，保证后续迟到的旧包按 late 丢弃，不会把过期数据当新数据播放。
+    /// T343 之后本函数**不再**承担「欠载把水位拖到游标」的职责：正常消费与欠载只消费
+    /// 已经连续写入的帧，水位不动；只有「声明这段帧永久不再等」时水位才跟上游标：
+    /// 预填阶段跨过的丢包空洞、环满滑动、ASRC 固定输入块。
     fn advance_read(&mut self, frames: u64) {
         let end = self.read_frame.saturating_add(frames);
         self.clear_valid(self.read_frame, frames);
@@ -2764,8 +3058,13 @@ impl Aes67Input {
         if self.written_upto < end {
             self.written_upto = end;
         }
-        // T341：一次 fill 让读游标前进多少帧 = 欠载时永久烧掉多少媒体（ASRC 的 need 尖峰
-        // 会把环一次抽干，单看 underruns 看不出来）。
+    }
+
+    /// 记录一次游标前进量（T341 诊断：一次 fill 让读游标前进多少帧）。
+    ///
+    /// 与 [Self::advance_read] 分开：一次 fill 里游标可能分几段前进（媒体 + 等长静音补位），
+    /// 诊断要的是**一次 fill 的总量**，不是最后一段。
+    fn note_read_advance(&mut self, frames: u64) {
         self.read_advance_last_frames = frames;
         if frames > self.read_advance_max_frames {
             self.read_advance_max_frames = frames;

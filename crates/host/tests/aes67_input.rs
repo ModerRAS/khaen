@@ -610,32 +610,34 @@ fn late_duplicate_and_overflow_are_counted_not_fatal() {
     assert_eq!(stats.packets, 4);
 }
 
+/// 播放游标跑过 RTP 时间轴 → 连续 late → 自愈重锚。
+///
+/// T343 之后「游标跑过时间轴」不能再用欠载制造（欠载不再推游标），这里用**真的播完**两轮
+/// 媒体把游标推到重锚阈值（4 块 = 16 帧）之外。
 #[test]
 fn late_playhead_far_ahead_reanchors_and_accepts_packet() {
     let mut input = Aes67Input::new(config(1, 1, 4)).expect("input");
-    assert_eq!(
-        input
-            .feed_packet(&packet(0, 0, &samples(&[0.5; 4])))
-            .expect("feed"),
-        FeedOutcome::Accepted { frames: 4 }
-    );
-    assert_eq!(fill_ok(&mut input), vec![0.5; 4]);
-    // 欠载 6 块：播放游标从 4 前进到 28，RTP 时间戳仍停在 0。
-    for _ in 0..6 {
-        let (status, out) = fill(&mut input);
-        assert_eq!(status, BlockStatus::Underrun);
-        assert!(out.iter().all(|&value| value == 0.0));
+    // 8 包 × 4 帧，边喂边取块：媒体真的播完，游标 = 32（> 阈值 16）。
+    for seq in 0..8u16 {
+        assert_eq!(
+            input
+                .feed_packet(&packet(seq, u32::from(seq) * 4, &samples(&[0.5; 4])))
+                .expect("feed"),
+            FeedOutcome::Accepted { frames: 4 }
+        );
+        assert_eq!(fill_ok(&mut input), vec![0.5; 4]);
     }
+    assert_eq!(input.cursor_state().0, 32, "游标 = 真的播过的媒体帧数");
     assert_eq!(input.stats().late, 0);
-    // 单个重复旧包不能触发重锚。
+    // 单个重复旧包不能触发重锚（同一序号 = duplicate，不是 late）。
     assert_eq!(
         input
-            .feed_packet(&packet(0, 0, &samples(&[0.25; 4])))
+            .feed_packet(&packet(7, 28, &samples(&[0.25; 4])))
             .expect("duplicate"),
         FeedOutcome::Duplicate
     );
     assert_eq!(input.stats().reanchors, 0);
-    // 继续丢这些包只会永久 late；连续 4 个 lead=28 > 4×4 块的包后必须重锚并接受。
+    // 时间戳退回 0（差 32 帧 = 8 块 > 4 块阈值）：前 3 个 late，第 4 个重锚并接受。
     for seq in 10..13 {
         assert_eq!(
             input
@@ -647,7 +649,7 @@ fn late_playhead_far_ahead_reanchors_and_accepts_packet() {
     assert_eq!(input.stats().reanchors, 0);
     let resumed = packet(13, 0, &samples(&[0.25; 4]));
     assert_eq!(
-        input.feed_packet(&resumed).expect("feed after underrun"),
+        input.feed_packet(&resumed).expect("feed after late streak"),
         FeedOutcome::Reanchored { frames: 4 }
     );
     let stats = input.stats();

@@ -236,12 +236,28 @@ fn probe_records_late_reanchor_with_trigger_and_distance() {
         input.fill_block_at(&mut out, 2_000, 0).status,
         BlockStatus::Filled
     );
-    // 不再喂包：先把环里剩余数据放完，再连续欠载，让游标越过重锚阈值（512 帧）。
-    let mut steps = 0u64;
-    while input.cursor_state().0 <= 512 {
-        let _ = input.fill_block_at(&mut out, 3_000 + steps, 0);
-        steps += 1;
-        assert!(steps < 20, "预填后 20 块内游标必须越过阈值");
+    // 把环里剩余的 3 块真的播完（预填 4 块 = 512 帧，上面已播 1 块 → 游标 512，环空）。
+    for _ in 0..3 {
+        assert_eq!(
+            input.fill_block_at(&mut out, 3_000, 0).status,
+            BlockStatus::Filled
+        );
+    }
+    // T343：欠载不再推进游标，所以「游标跑过时间轴」要用**真的播过的媒体**造：
+    // 再喂 4 包（媒体帧 512..1024，正好接在已播的 256..512 之后）并播完。
+    for index in 4..8u16 {
+        assert_eq!(
+            input
+                .feed_packet_at(&silent_packet(index, u32::from(index) * 128), 4_000)
+                .expect("second round feed"),
+            FeedOutcome::Accepted { frames: 128 }
+        );
+    }
+    for _ in 0..4 {
+        assert_eq!(
+            input.fill_block_at(&mut out, 5_000, 0).status,
+            BlockStatus::Filled
+        );
     }
     let (read_before, written_before, _) = input.cursor_state();
     assert!(
@@ -249,15 +265,15 @@ fn probe_records_late_reanchor_with_trigger_and_distance() {
         "游标必须越过重锚阈值，read={read_before}"
     );
 
-    // 4 个旧时间戳包：前 3 个按 late 丢弃，第 4 个触发重锚。
-    for sequence in 4..7u16 {
+    // 时间戳退回 0（游标 1024 > 4 块阈值）：前 3 个按 late 丢弃，第 4 个触发重锚。
+    for sequence in 8..11u16 {
         let outcome = input
             .feed_packet_at(&silent_packet(sequence, 0), 10_000)
             .expect("late feed");
         assert!(matches!(outcome, FeedOutcome::Late { .. }), "{outcome:?}");
     }
     let outcome = input
-        .feed_packet_at(&silent_packet(7, 0), 10_000)
+        .feed_packet_at(&silent_packet(11, 0), 10_000)
         .expect("reanchor feed");
     assert!(
         matches!(outcome, FeedOutcome::Reanchored { .. }),
@@ -287,9 +303,9 @@ fn probe_records_late_reanchor_with_trigger_and_distance() {
         } => {
             assert_eq!(at_ns, 10_000);
             assert_eq!(trigger, ReanchorTrigger::Late);
-            assert_eq!(seq, 7);
+            assert_eq!(seq, 11);
             // 现场三分靠它：seq 与 prev_seq 差多少（这里差 1 = 紧跟上一个包）。
-            assert_eq!(prev_seq, Some(6));
+            assert_eq!(prev_seq, Some(10));
             assert_eq!(frame_start, 0);
             assert_eq!(read, read_before, "记录的是重锚那一刻的播放游标");
             assert_eq!(written, written_before, "记录的是那一刻的写入水位");

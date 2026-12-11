@@ -149,7 +149,9 @@ fn ring_low_water_and_starvation_window_are_measured() {
         "探针/诊断关闭时不取墙钟，给 0 不编造"
     );
     // 星期内被判 late 的包（帧号落后读游标）：连锁规模要计进来。
-    let late = feed_at(&mut input, 20, 800, now + 1_000_000);
+    //
+    // T343：游标停在 768（欠载不再推游标），所以这里必须用**真的过期**的时间戳（帧 0）。
+    let late = feed_at(&mut input, 20, 0, now + 1_000_000);
     assert_eq!(
         late,
         FeedOutcome::Late {
