@@ -1345,6 +1345,23 @@ fn run_refch(args: &[String]) {
 // ===== 5 路 MIMO：G_i = conj(H_i)/(Σ|H_j|²+λ²)·e^{-j2πf·d0/fs}，单点合成复脉冲 =====
 fn run_mimo5(args: &[String]) {
     let cap: f64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(6.0);
+    // 分频段能量预算：f<=f_lo 处目标压低 g_db，f>=f_hi 处为 1，之间升余弦
+    let f_lo: f64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    let f_hi: f64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    let g_db: f64 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    let tgt = |fq: f64| -> f64 {
+        if g_db == 0.0 || f_hi <= f_lo {
+            return 1.0;
+        }
+        let att = if fq <= f_lo {
+            g_db
+        } else if fq >= f_hi {
+            0.0
+        } else {
+            g_db * (0.5 + 0.5 * (PI * (fq - f_lo) / (f_hi - f_lo)).cos())
+        };
+        10.0f64.powf(-att / 20.0)
+    };
     let nl = 5usize;
     let outdir = format!("{}/out", ROOT);
     let hs: Vec<Vec<f64>> = (0..nl)
@@ -1401,7 +1418,8 @@ fn run_mimo5(args: &[String]) {
             let d = rr[k] + lam2;
             let ang = -2.0 * PI * (k as f64) * (delay as f64) / (nf as f64);
             let (c, s) = (ang.cos(), ang.sin());
-            let (gr, gi) = (hr / d, -hi / d);
+            let tf = tgt(k as f64 * df);
+            let (gr, gi) = (hr / d * tf, -hi / d * tf);
             let v = (gr * c - gi * s, gr * s + gi * c);
             g[k] = v;
             if k > 0 && k < nf / 2 {
@@ -1452,6 +1470,16 @@ fn run_mimo5(args: &[String]) {
             corr[j] += y[j];
         }
     }
+    let mut shifted = vec![0.0f64; SEG];
+    for i in 0..SEG {
+        let j = i + (delay - PRE);
+        if j < corr.len() {
+            shifted[i] = corr[j];
+        }
+    }
+    write_f64(&format!("{}/pred_c{}_lo{}_hi{}_g{}.f64", outdir,
+        cap as i32, f_lo as i32, f_hi as i32, g_db as i32), &shifted);
+    write_f64(&format!("{}/pred_base.f64", outdir), &base);
     let ms = [20.0, 50.0, 100.0, 200.0, 400.0];
     let eb = edc_at(&base, PRE, &ms);
     let ec = edc_at(&corr, delay, &ms);
