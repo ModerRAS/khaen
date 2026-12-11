@@ -2452,6 +2452,69 @@ mod mechanism_tests {
         println!();
     }
 
+    /// 直通放在哪？全速率解里行和滤波器是 `δ@0 + 校正项`，而校正项把目标做到了 d0。
+    /// 部署要拆成「主矩阵直通 + 低频带校正」，必须决定直通给 index 0 还是 index d0。
+    /// 三种构造都算一遍实际响应，用数据决定。
+    #[test]
+    #[ignore = "慢（一次求解），诊断用"]
+    fn direct_path_placement() {
+        let dir = std::path::PathBuf::from(DEFAULT_PLANTS_DIR);
+        if !dir.join("plant_0.f64").exists() {
+            eprintln!("跳过：没有 plant 数据 {}", dir.display());
+            return;
+        }
+        let p = LabParams::default();
+        let design_fft = Fft::new(p.nf);
+        let plants = load_plants(&design_fft, &dir, LANE_PHYS.len()).expect("读 plant");
+        let plant_time = plants.time;
+        // 用可部署形态的前视（85 ms）：主矩阵每格上限 4096 决定 d0 ≤ 4095
+        let cfg = make_cfg(&p, 85.0, 38.0);
+        let alloc = Allocation {
+            weighting: Weighting::PerLane,
+            support: 1.0,
+            ..Allocation::default()
+        };
+        let sol = solve_joint_with(&plant_time, &cfg, &alloc).expect("求解");
+        let flen = sol.filters[0][0].len();
+        let rows: Vec<Vec<f64>> = (0..LANE_PHYS.len())
+            .map(|j| row_of(&sol.filters, j, flen))
+            .collect();
+        let d0 = cfg.lookahead;
+        let delta = 10f64.powf(sol.level_db / 20.0);
+
+        let variants: [(&str, Vec<Vec<f64>>); 3] = [
+            ("A 直通@0（解出来的原样）", rows.clone()),
+            ("B 直通@d0（延迟直通）", {
+                let mut v = rows.clone();
+                for r in v.iter_mut() {
+                    r[0] -= delta;
+                    r[d0] += delta;
+                }
+                v
+            }),
+            ("C 无直通（只剩校正）", {
+                let mut v = rows.clone();
+                for r in v.iter_mut() {
+                    r[0] -= delta;
+                }
+                v
+            }),
+        ];
+        println!();
+        println!("  直通位置对实际响应的影响（d0 = {d0} 样本）");
+        println!("  {:>24} {:>10} {:>12}", "构造", "EDC50", "相对 A");
+        let mut base = f64::NAN;
+        for (name, v) in variants {
+            let y = total_response(&plant_time, &v, p.seg).expect("响应");
+            let e = measure(&y, &p).0.edc[1];
+            if base.is_nan() {
+                base = e;
+            }
+            println!("  {name:>24} {e:>10.2} {:>12.2}", e - base);
+        }
+        println!();
+    }
+
     /// 准入上限倒逼的设计取舍：主矩阵每格 ≤4096 tap（`admission`），
     /// 而 100 ms 前视是 4800 样本 —— 想用「主矩阵直通 + 低频带」部署，前视就得压到 4095 以内。
     /// 这里量化压下去要付多少 EDC。

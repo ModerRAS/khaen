@@ -21,8 +21,8 @@ use khaen_sound_lab::io;
 fn joint_cfg() -> JointConfig {
     JointConfig {
         fs: 48_000.0,
-        filter_len: 25_280,
-        lookahead: 4_800,
+        filter_len: 24_560,
+        lookahead: 4_080,
         band_lo: 45.0,
         band_hi: 230.0,
         ramp_lo: 5.0,
@@ -102,16 +102,20 @@ fn main() -> Result<()> {
         }),
     };
 
-    // ---- 2) 低频带：主矩阵只放直通，校正项 16 倍抽取进 band
+    // ---- 2) 可部署形态：主矩阵延迟直通 + 低频带放抽取后的校正项
+    // 依据（REPORT §45）：直通放在 d0 只比放在 0 差 0.14 dB，因为原始房间响应比校正目标低 ~28 dB。
     const DEC: u8 = 16;
+    let d0 = cfg.lookahead;
     let n3 = flen.div_ceil(DEC as usize);
     let delta = 10f64.powf(sol.level_db / 20.0);
-    let mut passthru = Vec::with_capacity(n_out * n_in);
+    // 主矩阵：taps = d0+1，对角线上 δ 放在 d0（延迟直通，taps 必须 ≤ admission 的 4096）
+    let main_taps = d0 + 1;
+    let mut passthru = vec![0.0f32; n_out * n_in * main_taps];
     for j in 0..n_out {
-        for i in 0..n_in {
-            passthru.push(if i == j { 1.0f32 } else { 0.0 });
-        }
+        let idx = (j * n_in + j) * main_taps + d0;
+        passthru[idx] = delta as f32;
     }
+    // 低频带：校正项 = 行和 − δ@0，按 16 倍抽取
     let mut band = Vec::with_capacity(n_out * n_in * n3);
     for j in 0..n_out {
         for i in 0..n_in {
@@ -122,15 +126,6 @@ fn main() -> Result<()> {
                     v -= delta;
                 }
                 band.push(v as f32);
-            }
-        }
-    }
-    // 直通已经在主矩阵里，band 只补校正项；主矩阵对角线上的 1.0 与 delta 不同——
-    // 这里把目标改为「直通 = delta」（增益按 level 定标），与求解器的行和一致。
-    for j in 0..n_out {
-        for i in 0..n_in {
-            if i == j {
-                passthru[j * n_in + i] = delta as f32;
             }
         }
     }
@@ -156,7 +151,7 @@ fn main() -> Result<()> {
             }],
             decimation: 1,
             interpolation: 1,
-            taps: 1,
+            taps: main_taps as u32,
             coeffs: passthru,
         }),
         protection: None,
