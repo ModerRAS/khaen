@@ -181,6 +181,11 @@ pub enum ProbeEvent {
         distance_to_write_cursor: i64,
         /// 抖动环容量（帧）。
         capacity: u64,
+        /// 重锚前的上一包序号（None = 之前没有包：首包/刚重启）。
+        ///
+        /// 和 `seq` 一起读就能三分现场事故：差 1~2 = 跟随发送端突发（接收侧游标问题）、
+        /// 差很多 = 换流/时间轴跳变、配合 `at_unix_ms` 还能对到 `lost_socket` 或网络事件。
+        prev_seq: Option<u16>,
     },
     /// 环满：为跟最新时间丢掉最旧帧（滑动）或整包丢弃（溢出）。
     Overrun {
@@ -368,8 +373,11 @@ const TAG_ASRC_STATE: u64 = 5;
 const TAG_UNDERRUN: u64 = 6;
 const TAG_BLOCK_STALL: u64 = 7;
 
-/// 槽位字数量：[0] = 标记（低 8 位种类，高 8 位方向），[1] = at_ns，[2..8] = 载荷。
-const PROBE_WORDS: usize = 8;
+/// 槽位字数量：[0] = 标记（低 8 位种类，高 8 位方向），[1] = at_ns，[2..9] = 载荷。
+///
+/// 第 9 个字（index 8）留给 `prev_seq`：现场要靠「seq / prev_seq 差多少」把 reanchor
+/// 分成「接收侧游标问题」与「发送端换流/网络事件」。
+const PROBE_WORDS: usize = 9;
 
 /// 一条记录 → 定长字数组（纯整数搬运，无分配）。
 fn encode_event(event: ProbeEvent) -> [u64; PROBE_WORDS] {
@@ -384,6 +392,7 @@ fn encode_event(event: ProbeEvent) -> [u64; PROBE_WORDS] {
             written,
             distance_to_write_cursor,
             capacity,
+            prev_seq,
         } => {
             words[0] = TAG_REANCHOR | ((trigger as u64) << 8);
             words[1] = at_ns;
@@ -394,6 +403,8 @@ fn encode_event(event: ProbeEvent) -> [u64; PROBE_WORDS] {
             // 带符号值按位转 u64 存（解码时 as i64 还原）：两条补码路径都是无歧义的。
             words[6] = distance_to_write_cursor as u64;
             words[7] = capacity;
+            // 0 = 没有上一包（u16 全值域合法，所以整体 +1 存）。
+            words[8] = u64::from(prev_seq.map_or(0, |value| value.saturating_add(1)));
         }
         ProbeEvent::Overrun {
             at_ns,
@@ -479,6 +490,10 @@ fn decode_event(words: [u64; PROBE_WORDS]) -> ProbeEvent {
             written: words[5],
             distance_to_write_cursor: words[6] as i64,
             capacity: words[7],
+            prev_seq: match words[8] {
+                0 => None,
+                encoded => u16::try_from(encoded - 1).ok(),
+            },
         },
         TAG_OVERRUN => ProbeEvent::Overrun {
             at_ns,
@@ -739,6 +754,7 @@ mod tests {
                 written: 13_000,
                 distance_to_write_cursor: 1_200,
                 capacity: 1_152,
+                prev_seq: Some(65_534),
             },
             ProbeEvent::Reanchor {
                 at_ns: 42,
@@ -749,6 +765,7 @@ mod tests {
                 written: 48,
                 distance_to_write_cursor: 1152,
                 capacity: 1152,
+                prev_seq: None,
             },
             ProbeEvent::Overrun {
                 at_ns: 7,

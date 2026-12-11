@@ -283,10 +283,13 @@ fn probe_records_late_reanchor_with_trigger_and_distance() {
             written,
             distance_to_write_cursor,
             capacity,
+            prev_seq,
         } => {
             assert_eq!(at_ns, 10_000);
             assert_eq!(trigger, ReanchorTrigger::Late);
             assert_eq!(seq, 7);
+            // 现场三分靠它：seq 与 prev_seq 差多少（这里差 1 = 紧跟上一个包）。
+            assert_eq!(prev_seq, Some(6));
             assert_eq!(frame_start, 0);
             assert_eq!(read, read_before, "记录的是重锚那一刻的播放游标");
             assert_eq!(written, written_before, "记录的是那一刻的写入水位");

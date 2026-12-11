@@ -1069,6 +1069,14 @@ pub struct Aes67InputStats {
     ///
     /// 与 `lost` 同值：`lost` 保留是为了不破坏既有读方，新读方用这个显式名字。
     pub lost_sequence: u64,
+    /// 会话序号：每次**时间线重建**（换 SSRC / 时间戳跳变 / 重锚）+1，首包锚定为 0。
+    ///
+    /// 为什么要它：累计计数（packets/lost/reanchors…）跨会话不可当连续值读——上游发送端
+    /// 的 packets/bursts 在会话重建时归零，我们这边同理。消费方按 `session_index` 切分窗口，
+    /// 或在 `session_started_unix_ms` 变化时丢弃跨会话增量。
+    pub session_index: u32,
+    /// 本会话起点（Unix 毫秒墙钟；0 = 还没有首包/未知）。与事件里的 `at_unix_ms` 同基准。
+    pub session_started_unix_ms: u64,
     /// 欠载/预热静音块数（每次 fill_block 未填满一块即 +1）。
     pub underruns: u64,
     /// 抖动环窗口溢出丢弃的包数。
@@ -1173,6 +1181,8 @@ pub struct Aes67Input {
     reorder_depth_max_frames: u64,
     /// 累计写回吸收的媒体量（**帧**）：`stats` 里换算成毫秒给状态出口。
     reorder_absorbed_frames: u64,
+    /// 是否已经锚定过首包（区分"首包锚定"与"会话重建"，决定 session_index 是否 +1）。
+    session_anchored: bool,
     /// 累积统计（jitter_fill/ssrc/asrc 在快照时填）。
     stats: Aes67InputStats,
     /// 可选 ASRC：None = KHAEN_ASRC=off；Some 时 fill_block 走重采样路径。
@@ -1320,6 +1330,7 @@ impl Aes67Input {
             future_streak: 0,
             reorder_depth_max_frames: 0,
             reorder_absorbed_frames: 0,
+            session_anchored: false,
             stats: Aes67InputStats::default(),
             asrc,
             // 诊断开关构造期读一次（RT 路径里不查 env、不分配）。
@@ -1699,6 +1710,7 @@ impl Aes67Input {
                         written: self.written_upto,
                         distance_to_write_cursor: self.distance_to_write_cursor(offset_before),
                         capacity: self.capacity as u64,
+                        prev_seq,
                     });
                 }
                 self.stats.reanchors = self.stats.reanchors.saturating_add(1);
@@ -1875,6 +1887,7 @@ impl Aes67Input {
                         written: self.written_upto,
                         distance_to_write_cursor: self.distance_to_write_cursor(frame_start as i64),
                         capacity: self.capacity as u64,
+                        prev_seq,
                     });
                 }
                 self.stats.future_reanchors = self.stats.future_reanchors.saturating_add(1);
@@ -2234,7 +2247,16 @@ impl Aes67Input {
         false
     }
     /// 重置为新流：清空抖动环与锚点，统计计数保持累计（调用方自行计 ssrc_changes）。
+    ///
+    /// **会话边界**：首包锚定算会话 0，之后每次重建（换 SSRC / 时间戳跳变 / 重锚）都是新会话
+    /// （session_index +1、session_started_unix_ms 刷新）。累计计数不在这里归零——归零会毁掉
+    /// reanchor/收敛的历史归因（现场证据与既有测试都依赖累计值）；消费方按会话号切分。
     fn restart_stream(&mut self, ssrc: u32, timestamp: u32) {
+        if self.session_anchored {
+            self.stats.session_index = self.stats.session_index.saturating_add(1);
+        }
+        self.session_anchored = true;
+        self.stats.session_started_unix_ms = crate::input_probe::unix_ms_now();
         self.ssrc = Some(ssrc);
         self.ts0 = timestamp;
         self.last_ts = None;

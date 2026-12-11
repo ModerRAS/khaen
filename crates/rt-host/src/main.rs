@@ -1467,6 +1467,9 @@ mod app {
                         "write_behind_window_ms": stream.write_behind_window_ms,
                         "read_cursor_lag_ms": stream.read_cursor_lag_ms,
                         "ring_mode": stream.ring_mode.name(),
+                        // 会话边界：累计计数跨会话不可当连续值读（上游计数器也按会话归零）。
+                        "session_index": stream.session_index,
+                        "session_started_unix_ms": stream.session_started_unix_ms,
                         "ring_capacity_factor_percent": stream.ring_capacity_factor_percent,
                         "lost_sequence": stream.lost_sequence,
                         "malformed": stream.malformed,
@@ -1693,6 +1696,7 @@ mod app {
                 written,
                 distance_to_write_cursor,
                 capacity,
+                prev_seq,
             } => serde_json::json!({
                 "kind": "reanchor",
                 "trigger": trigger.name(),
@@ -1704,6 +1708,9 @@ mod app {
                 // 帧，带符号：本包起点 − 写入水位（负 = 包在写游标之前）。
                 "distance_to_write_cursor": distance_to_write_cursor,
                 "capacity": capacity,
+                // 上一包序号（null = 之前没有包）：与 seq 一起把重锚三分
+                //（跟随突发 / 换流时间轴 / 网络与 socket 问题）。
+                "prev_seq": prev_seq,
             }),
             ProbeEvent::Overrun {
                 at_ns,
@@ -2532,6 +2539,7 @@ mod tests {
                 written: 48,
                 distance_to_write_cursor: 1_152,
                 capacity: 1_152,
+                prev_seq: Some(16_418),
             },
             ProbeEvent::Reanchor {
                 at_ns: 3_000,
@@ -2542,6 +2550,7 @@ mod tests {
                 written: 4_200,
                 distance_to_write_cursor: 4_352,
                 capacity: 1_152,
+                prev_seq: None,
             },
             ProbeEvent::Overrun {
                 at_ns: 4_000,
@@ -2617,6 +2626,8 @@ mod tests {
         assert_eq!(list[1]["seq"], serde_json::json!(16_419));
         assert_eq!(list[1]["frame_start"], serde_json::json!(1_200));
         assert_eq!(list[1]["read"], serde_json::json!(0));
+        assert_eq!(list[1]["prev_seq"], serde_json::json!(16_418));
+        assert_eq!(list[2]["prev_seq"], serde_json::Value::Null);
         assert_eq!(list[1]["written"], serde_json::json!(48));
         assert_eq!(
             list[1]["distance_to_write_cursor"],

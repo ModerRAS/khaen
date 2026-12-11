@@ -214,7 +214,16 @@ fn reorder_beyond_the_window_is_dropped_and_reanchors_honestly() {
             frames: PTIME_FRAMES
         }
     );
-    assert_eq!(input.stats().reanchors, 1);
+    let after = input.stats();
+    assert_eq!(after.reanchors, 1);
+    // 会话边界：重锚 = 新会话（session_index +1、起点墙钟刷新），累计计数不归零。
+    assert_eq!(after.session_index, 1, "重锚必须换会话号");
+    assert!(
+        after.session_started_unix_ms >= 1_600_000_000_000,
+        "会话起点必须是真实 Unix 毫秒：{}",
+        after.session_started_unix_ms
+    );
+    assert_eq!(after.late, 3, "累计计数跨会话保留（归因需要）");
 }
 
 /// 真机情形之一：43 包重排（= 86 ms ≫ 21.3 ms 环）——**如实上报深度**，不静默截断。
