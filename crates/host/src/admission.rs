@@ -209,7 +209,35 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
         if content.in_channels == 0 {
             rejections.push(Rejection::new("content", "in_channels = 0"));
         }
+        // 同一 lane 上多条带滤波的 fold 会求和；滤波器延差不一致就会破坏互补性
+        // （典型场景：低切与高切指向同一个 DAC 做双线分音）。这里按 lane 收集延迟。
+        let mut fold_delays: std::collections::BTreeMap<u16, u64> =
+            std::collections::BTreeMap::new();
         for fold in &content.folds {
+            if let Some(filter) = &fold.filter {
+                // IIR 是递归结构，没有线性相位群延迟；FIR 按对称抽头估 (taps-1)/2。
+                let delay = match filter.mode {
+                    khaen_core::plan::FoldFilterMode::Iir => 0,
+                    khaen_core::plan::FoldFilterMode::Fir => {
+                        (filter.taps.len().saturating_sub(1) / 2) as u64
+                    }
+                };
+                match fold_delays.get(&fold.dst) {
+                    None => {
+                        fold_delays.insert(fold.dst, delay);
+                    }
+                    Some(&first) if first != delay => {
+                        rejections.push(Rejection::new(
+                            "content_fold_filter_delay",
+                            format!(
+                                "lane {} has filtered folds with different delays ({first} vs {delay}); they are summed, so the shapes would not line up",
+                                fold.dst
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
             if fold.src >= content.in_channels || fold.dst >= content.out_lanes {
                 rejections.push(Rejection::new(
                     "content_fold_range",
