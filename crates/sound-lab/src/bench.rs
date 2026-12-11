@@ -1845,3 +1845,77 @@ mod compare_tests {
         );
     }
 }
+/// 机制诊断：support<1 时「理想混合目标」自己有多快衰减。
+/// 用途：判断 joint-pl-partial 的预测（强支援 vs 弱支援衰减几乎相同）是
+/// 「物理上就该如此」还是「两者都被同一个误差地板压住了」。
+#[cfg(test)]
+mod mechanism_tests {
+    use super::*;
+
+    /// 构造理想目标 y = (1-a)*sum_j H_j + a*n*delta(d0)，分别评价。
+    /// 打印而不是断言：这是给人看的诊断，不是回归门槛。
+    #[test]
+    fn partial_support_ideal_target_decay() {
+        let dir = std::path::PathBuf::from(DEFAULT_PLANTS_DIR);
+        if !dir.join("plant_0.f64").exists() {
+            eprintln!("跳过：没有 plant 数据 {}", dir.display());
+            return;
+        }
+        let p = LabParams::default();
+        p.validate().expect("默认参数应合法");
+        let design_fft = Fft::new(p.nf);
+        let plants = load_plants(&design_fft, &dir, LANE_PHYS.len()).expect("读 plant");
+        let plant_time = plants.time;
+        let d0 = (0.100 * p.fs).round() as usize;
+        let n_src = plant_time.len() as f64;
+
+        println!();
+        println!("  理想混合目标 y = (1-a)*sum_j H_j + a*n*delta(d0)");
+        println!(
+            "  {:>6} {:>10} {:>9} {:>9} {:>9} {:>9} {:>7}",
+            "a", "残余能量%", "EDC20", "EDC50", "EDC100", "EDC200", "EDTms"
+        );
+        for a in [1.0f64, 0.6, 0.0] {
+            let mut y = vec![0.0f64; p.seg];
+            for pj in plant_time.iter() {
+                for (t, v) in pj.iter().enumerate().take(p.seg) {
+                    y[t] += (1.0 - a) * v;
+                }
+            }
+            if d0 < p.seg {
+                y[d0] += a * n_src;
+            }
+            let e_res: f64 = plant_time
+                .iter()
+                .flat_map(|pj| pj.iter())
+                .map(|v| v * v)
+                .sum::<f64>()
+                * (1.0 - a).powi(2);
+            let e_imp = (a * n_src).powi(2);
+            let share = 100.0 * e_res / (e_res + e_imp).max(1e-300);
+            let (resp, edt, _lvl) = measure(&y, &p);
+            if a > 0.1 && a < 0.9 {
+                // 弱支援的理想目标衰减远好于求解器能达到的地板（实测约 -27.6 dB）。
+                // 这条断言守住结论：bench 里 joint-pl-100 与 joint-pl-partial 的 EDC 相同，
+                // 不是因为残余模态「被目标压住了」，而是因为两者都撞在同一个可实现地板。
+                assert!(
+                    resp.edc[1] < -40.0,
+                    "a={} 的理想目标 EDC50 只有 {:.2} dB，说明目标本身已是衰减瓶颈，与地板假设矛盾",
+                    a,
+                    resp.edc[1]
+                );
+            }
+            println!(
+                "  {:>6.2} {:>9.2}% {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>7.2}",
+                a,
+                share,
+                resp.edc[0],
+                resp.edc[1],
+                resp.edc[2],
+                resp.edc[3],
+                edt * 1e3
+            );
+        }
+        println!();
+    }
+}
