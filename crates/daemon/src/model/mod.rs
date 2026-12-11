@@ -6,7 +6,7 @@
 //! content 段只有 (src, dst, 线性增益)。因此“低切 80 Hz / LR4”这类**设计参数**只能由
 //! daemon 自己保存（API-SPEC §3.14）。本模块持有：
 //!
-//! - 内容声道（content channels，id = c0..）：来自当前 AES67 流表的流内通道；
+//! - 内容声道（content channels，id = s:<stream_key>:<ch>）：来自当前 AES67 流表的流内通道；
 //! - 输出通道（output channels，id = motu:0..）：每 DAC 一条，含热参数与结构参数；
 //! - 路由格子（cells）：内容声道 -> 输出通道的显式增益表，**没有隐式推导**；
 //! - 低音分配关系与按角色的分频设计；
@@ -93,6 +93,12 @@ pub const MAIN_HPF_MAX_HZ: f64 = 200.0;
 pub const SUB_LPF_MAX_HZ: f64 = 300.0;
 /// 幂等键存活时间（24h，契约 §3.3）。
 pub const IDEMPOTENCY_TTL_SECS: u64 = 24 * 60 * 60;
+/// 内容声道 id 的旧编码方案：c<槽位>（槽位派生；T318b 之前写出的 model.json）。
+///
+/// 槽位会随前面流的通道数变化而整体平移，所以这种 id 不能作为接线身份。
+pub const CONTENT_ID_SCHEME_LEGACY: &str = "slot-v1";
+/// 内容声道 id 的稳定编码方案：s:<stream_key>:<channel_in_stream>（T318b 起）。
+pub const CONTENT_ID_SCHEME_STABLE: &str = "stable-v2";
 
 /// 参数来源（契约 §2 的 Source）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -465,14 +471,25 @@ impl Channel {
 }
 
 /// 一个内容声道（输入侧）。
+///
+/// # 身份 = (stream_key, channel_in_stream)，不是槽位
+///
+/// 槽位只是**运行期摆放**（由当前流表的 map 决定；某条流变宽/变窄/被删，后面的槽位会整体
+/// 平移）。身份必须跟着流走，否则用户改了前面流的通道数之后，后面流的接线会**静默落到别的
+/// 信号上**（界面看着正常、声音接错），这是本模块最贵的一类 bug（T318b）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContentChannel {
-    /// id（c0..）。
+    /// 稳定 id：s:<stream_key>:<channel_in_stream>（例 s:239.69.69.1:5004:2）。
+    ///
+    /// - stream_key 是流的稳定标识（group:port；运行期合成输入总线的 id 是 bus），
+    ///   **既不用数组下标、也不用槽位**（两者都会随配置漂移）；
+    /// - 旧模型里的 c<槽位> 由 [`migrate_content_ids`] 一次性迁移；解析不到（槽位已空）的
+    ///   保留原 id 并标 orphaned，绝不改指到别的通道。
     pub id: String,
-    /// 显示名。
+    /// 显示名（可读标签，不参与身份）。
     #[serde(default)]
     pub label: String,
-    /// 所属 AES67 流 id（流表里的稳定标识）。
+    /// 所属 AES67 流 id（流表里的稳定标识；编译/指纹用）。
     pub stream_id: String,
     /// 流内通道下标（RTP 声道号）。
     pub channel_in_stream: u16,
@@ -705,6 +722,12 @@ pub struct Model {
     /// 内容声道。
     #[serde(default, rename = "content_channels")]
     pub content: Vec<ContentChannel>,
+    /// 内容声道 id 的编码方案（CONTENT_ID_SCHEME_LEGACY / CONTENT_ID_SCHEME_STABLE）。
+    ///
+    /// 字段缺失按旧方案 slot-v1 读：加载时由 [`migrate_content_ids`] 按当前流表把 c<槽位>
+    /// 一次性迁移成稳定 id（幂等；已写 stable-v2 的模型直接跳过）。
+    #[serde(default = "default_content_id_scheme")]
+    pub content_id_scheme: String,
     /// 输出通道。
     #[serde(default)]
     pub channels: Vec<Channel>,
@@ -732,6 +755,11 @@ fn default_schema() -> String {
     MODEL_SCHEMA.to_string()
 }
 
+/// 缺 content_id_scheme 的老 model.json 一律按旧方案读（= 需要迁移）。
+fn default_content_id_scheme() -> String {
+    CONTENT_ID_SCHEME_LEGACY.to_string()
+}
+
 impl Default for Model {
     fn default() -> Self {
         Self::empty(0)
@@ -746,6 +774,8 @@ impl Model {
             version: 0,
             dac_channels,
             content: Vec::new(),
+            // 新建的模型一开始就是稳定方案：派生出来的 id 天生是 s:...。
+            content_id_scheme: CONTENT_ID_SCHEME_STABLE.to_string(),
             channels: Vec::new(),
             cells: Vec::new(),
             bass: Bass::default(),
@@ -796,7 +826,7 @@ impl Model {
             .collect()
     }
 
-    /// 写入前把模型整理成规范形态（通道补齐、极性编码、内容声道 id 重排）。
+    /// 写入前把模型整理成规范形态（通道补齐、极性编码、内容声道 id 规范化）。
     pub fn normalize(&mut self) {
         self.ensure_channels();
         // 极性统一 ±1（旧文件里的 0 表示正相，这里升级；越界值一律按正相）。
@@ -808,13 +838,36 @@ impl Model {
                 1
             };
         }
-        // 内容声道 id 必须是 c0..cN-1 且按输入总线槽位顺序（只重排 id，不改流内下标）。
-        for (position, content) in self.content.iter_mut().enumerate() {
-            content.id = format!("c{position}");
+        // 内容声道 id 是**稳定身份**（s:<stream_key>:<ch>）：不按位置、不按槽位重排。
+        // 迁移需要当前流表，normalize 不猜：这里只把已经是稳定形态的 id 规范化，旧 id（c<N>）
+        // 原样留给 ensure_structure / merge_content_from_runtime 用流表迁移。
+        let mut legacy_live = false;
+        for content in &mut self.content {
+            let parsed =
+                parse_content_id(&content.id).map(|(key, channel)| (key.to_string(), channel));
+            match parsed {
+                Some((key, channel_in_stream)) => {
+                    content.id = content_id(&key, channel_in_stream);
+                    // id 是身份：流内通道号与 id 不一致时以 id 为准（旧数据/手改数据的规范化）。
+                    content.channel_in_stream = channel_in_stream;
+                }
+                None => {
+                    // 旧 id：**孤儿**的那些是迁移已经放弃的（保留原 id = 保留用户接线），
+                    // 不再反复重试（重试会偷偷改指通道）；没标孤儿的说明迁移还没跑过。
+                    legacy_live |= !content.orphaned;
+                }
+            }
             if content.label.is_empty() {
                 content.label = format!("{}/{}", content.stream_id, content.channel_in_stream);
             }
         }
+        // 方案字段必须如实描述**文件里真正写着的 id**：只要还有“没迁移过的”旧 id 就记回
+        // slot-v1（下次加载再迁一次，迁移本身幂等），绝不把旧 id 冒充成已迁移。
+        self.content_id_scheme = if legacy_live {
+            CONTENT_ID_SCHEME_LEGACY.to_string()
+        } else {
+            CONTENT_ID_SCHEME_STABLE.to_string()
+        };
         // 去掉指向不存在通道/内容声道的格子（防御；正常不会产生）。
         let content_ids: Vec<String> = self
             .content
@@ -1027,7 +1080,7 @@ pub fn reject_unknown_fields(
 pub fn ensure_structure(state: &DaemonState, model: &mut Model) {
     // 内容声道**每次都跟当前 AES67 配置对齐**，不再只在空表时补一次：
     // 以前加流之后矩阵里不会出现新通道，用户没法接（现场 2026-12-11）。
-    // 合并规则见 [`merge_content_from_runtime`]：按槽位合并，被引用的孤儿保留不删。
+    // 合并规则见 [`merge_content_from_runtime`]：按稳定 id 合并，被引用的孤儿保留不删。
     let (runtime, _) = probe_runtime(state);
     let Some(runtime) = runtime else { return };
     ensure_structure_with(model, runtime.dac_channels);
@@ -1043,11 +1096,15 @@ pub fn ensure_structure_with(model: &mut Model, dac_channels: u16) {
     model.ensure_channels();
 }
 
-/// 用运行期快照补内容声道（只补**空表**；不落盘、不补任何连接）。
+/// 用运行期快照补内容声道（旧 id 先迁移；只补**空表**；不落盘、不补任何连接）。
 ///
 /// 返回是否真的补上了。流表为空、或折算不出落在输入总线宽度内的槽位时保持空表：
 /// 调用方据此写 reasons —— 内容声道不是猜出来的，宁可空也不编造。
+///
+/// 启动下发（`startup_apply`）与校准 apply 只走本函数、不走 [`merge_content_from_runtime`]，
+/// 所以旧模型 id 的一次性迁移（[`migrate_content_ids`]）挂在这里，幂等。
 pub fn fill_content_from_runtime(model: &mut Model, runtime: &Runtime) -> bool {
+    migrate_content_ids(model, runtime);
     if !model.content.is_empty() {
         return false;
     }
@@ -1737,6 +1794,18 @@ pub enum SeedOutcome {
         /// 输出通道数（没动）。
         channels: usize,
     },
+    /// model.json 已存在、内容声道齐备，但 id 还是旧方案（`c<槽位>`）：按当前流表迁移成稳定
+    /// id 并落盘一次（cells 跟着改写、版本号不动）。
+    Migrated {
+        /// 迁移后的内容声道数。
+        content: usize,
+        /// 输出通道数（没动）。
+        channels: usize,
+        /// 改写成稳定 id 的声道数。
+        renamed: usize,
+        /// 解析不到槽位、保留原 id 并标孤儿的声道数。
+        orphaned: usize,
+    },
     /// model.json 不存在：按运行期生成初始模型并落盘（骨架 + 内容声道 + 指纹，cells 恒空）。
     Seeded {
         /// 内容声道数。
@@ -1766,6 +1835,14 @@ impl SeedOutcome {
             Self::Filled { content, channels } => format!(
                 "model seed filled content channels from the live runtime: content={content} channels={channels} (cells and config_version unchanged)"
             ),
+            Self::Migrated {
+                content,
+                channels,
+                renamed,
+                orphaned,
+            } => format!(
+                "model content ids migrated to stable identities: renamed={renamed} orphaned={orphaned} content={content} channels={channels} (cells remapped, config_version unchanged)"
+            ),
             Self::Seeded { content, channels } => format!(
                 "model seeded from the live runtime: content={content} channels={channels} cells=0 (an empty table means silence; no connection is added)"
             ),
@@ -1785,7 +1862,9 @@ impl SeedOutcome {
 ///    （没有 commit 过），`cells` 为空；
 /// 2. 有 model.json 但 `content` 为空（新装现场）：按运行期流表补齐后落盘，
 ///    channels / cells / 版本号一行都不动；
-/// 3. 有 model.json 且内容齐备：什么都不做（绝不覆盖用户模型）。
+/// 3. 有 model.json、内容齐备但 id 还是旧方案（`c<槽位>`）：按当前流表迁移成稳定 id 并落盘
+///    一次（cells 的 `in_channel` 跟着改写，版本号不动）；
+/// 4. 有 model.json 且内容齐备、id 已是稳定方案：什么都不做（绝不覆盖用户模型）。
 ///
 /// 运行期拿不到 -> [`SeedOutcome::Deferred`]：不落盘、不阻塞启动。稍后第一次写路由
 /// （PUT /api/routing、通道、低音等写路径）时的 [`ensure_structure`] 会补上内容声道，
@@ -1805,10 +1884,32 @@ pub fn seed_model_at_startup(state: &DaemonState) -> SeedOutcome {
             };
         }
         if !snapshot.model.content.is_empty() {
-            return SeedOutcome::Kept {
-                content: snapshot.model.content.len(),
-                channels: snapshot.model.channels.len(),
-            };
+            let content = snapshot.model.content.len();
+            let channels = snapshot.model.channels.len();
+            // 老 model.json（内容声道 id 还是 `c<槽位>`）：**加载时**按当前流表迁移一次并落盘。
+            // 这是唯一会改写 id 的地方；迁移后 content_id_scheme 记成 stable-v2，后续加载直接跳过。
+            if snapshot.model.content_id_scheme == CONTENT_ID_SCHEME_LEGACY {
+                let Ok(runtime) = seed_runtime(state) else {
+                    // 运行期拿不到：不猜槽位（只读路径仍会在内存里迁移给前端看）。
+                    return SeedOutcome::Kept { content, channels };
+                };
+                let mut model = snapshot.model.clone();
+                let migration = migrate_content_ids(&mut model, &runtime);
+                if migration.renamed > 0 || migration.orphaned > 0 {
+                    return match state.model().save(model) {
+                        Ok(saved) => SeedOutcome::Migrated {
+                            content: saved.content.len(),
+                            channels: saved.channels.len(),
+                            renamed: migration.renamed,
+                            orphaned: migration.orphaned,
+                        },
+                        Err(error) => SeedOutcome::Failed {
+                            reason: error.message(),
+                        },
+                    };
+                }
+            }
+            return SeedOutcome::Kept { content, channels };
         }
         let runtime = match seed_runtime(state) {
             Ok(runtime) => runtime,
@@ -1875,10 +1976,105 @@ fn seed_runtime(state: &DaemonState) -> Result<Runtime, SeedOutcome> {
     }
 }
 
-/// 按流表把内容声道展开成 `c<槽位>`（只取落在输入总线宽度内的槽位）。
+/// 流在内容声道 id 里的稳定键（**不用数组下标、也不用槽位**）。
 ///
-/// **id 取自 map 的槽位值，不是顺序号**：重排 map 时已有 cell 的 `in_channel` 仍然指向
-/// 同一个物理槽位，不会因为「流内顺序变了」而集体错位。
+/// - 首选 `group:port`：AES67 设置文件保证 `group:port` 端点唯一（多路流可以写同一组槽位，
+///   但端点不重复），所以它是流的真实身份；用户改流名（只是 UI 标签）不会动摇接线；
+/// - 运行期合成输入总线（AES67 设置不可读时的回退流）用 `bus`。
+pub fn stream_key(stream: &StreamInfo) -> String {
+    if stream.group == "runtime-input-bus" || stream.id == "bus" {
+        return "bus".to_string();
+    }
+    format!("{}:{}", stream.group, stream.port)
+}
+
+/// 内容声道的稳定 id：`s:<stream_key>:<channel_in_stream>`（例 `s:239.69.69.1:5004:2`）。
+pub fn content_id(stream_key: &str, channel_in_stream: u16) -> String {
+    format!("s:{stream_key}:{channel_in_stream}")
+}
+
+/// 解析稳定 id（`s:<stream_key>:<channel>`）。
+///
+/// `stream_key` 自身含 `:`（`group:port`），所以按**最后一个** `:` 切；不是这个形态
+/// （旧 id `c0`、空串、通道号不是数字）返回 None —— 不猜。
+pub fn parse_content_id(id: &str) -> Option<(&str, u16)> {
+    let rest = id.strip_prefix("s:")?;
+    let (key, channel) = rest.rsplit_once(':')?;
+    if key.is_empty() {
+        return None;
+    }
+    let channel = channel.parse::<u16>().ok()?;
+    Some((key, channel))
+}
+
+/// 旧 id（`c<槽位>`）里的槽位号；不是这个形态返回 None（不猜）。
+pub fn legacy_content_slot(id: &str) -> Option<u16> {
+    id.strip_prefix('c')
+        .and_then(|digits| digits.parse::<u16>().ok())
+}
+
+/// 当前流表下每个内容声道的总线槽位（id -> 槽位）。
+///
+/// 槽位**只用于运行期摆放与展示**（矩阵行顺序、`inputs[].slot`），**不参与 id**：某条流变宽/
+/// 变窄/被删，后面的槽位会整体平移，接线仍然指向原来那条流的同一路（T318b）。
+/// 解析不出槽位（流已删、通道已砍、旧 id）的声道不在表里 = `slot: null`。
+pub fn content_slots(
+    content: &[ContentChannel],
+    streams: &[StreamInfo],
+    input_channels: u16,
+) -> BTreeMap<String, u16> {
+    let mut slots = BTreeMap::new();
+    for channel in content {
+        if let Ok(slot) = compile::content_slot(channel, streams, input_channels) {
+            slots.insert(channel.id.clone(), slot);
+        }
+    }
+    slots
+}
+
+/// 槽位 -> (stream_key, 流 id, 流内通道)：老 daemon 的槽位语义（迁移兜底用）。
+fn slot_sources(
+    streams: &[StreamInfo],
+    input_channels: u16,
+) -> BTreeMap<u16, (String, String, u16)> {
+    let width = input_width_for_streams(streams, input_channels);
+    let mut by_slot: BTreeMap<u16, (String, String, u16)> = BTreeMap::new();
+    for stream in streams {
+        let key = stream_key(stream);
+        for channel in 0..stream.channels {
+            let slot = stream
+                .map
+                .get(usize::from(channel))
+                .copied()
+                .unwrap_or(channel);
+            if slot >= width {
+                continue;
+            }
+            by_slot
+                .entry(slot)
+                .or_insert_with(|| (key.clone(), stream.id.clone(), channel));
+        }
+    }
+    by_slot
+}
+
+/// 内容声道记录的 (流 id, 流内通道) 是否还在当前流表里；在就给 (stream_key, 流 id, 通道)。
+fn resolve_content_source(
+    streams: &[StreamInfo],
+    stream_id: &str,
+    channel_in_stream: u16,
+) -> Option<(String, String, u16)> {
+    let stream = streams.iter().find(|stream| stream.id == stream_id)?;
+    if channel_in_stream >= stream.channels {
+        return None;
+    }
+    Some((stream_key(stream), stream.id.clone(), channel_in_stream))
+}
+
+/// 按流表把内容声道展开成 `s:<stream_key>:<ch>`（只取落在输入总线宽度内的槽位）。
+///
+/// **id 只由 (流, 流内通道) 决定，与槽位无关**：槽位是运行期摆放（`map`），会随前面流的通道数
+/// 变化整体平移；用它派生 id 会让后面流的接线静默落到别的信号上（界面正常、声音接错）。
 /// 承载这些流所需的输入总线宽度：至少 `input_channels`，且不小于「用到过的最大槽位 + 1」。
 ///
 /// 派生与建 plan 都用它，避免「配置里合法的槽位被静默丢弃」这类现场问题。
@@ -1894,14 +2090,14 @@ pub fn input_width_for_streams(streams: &[StreamInfo], input_channels: u16) -> u
 }
 
 pub fn content_from_streams(streams: &[StreamInfo], input_channels: u16) -> Vec<ContentChannel> {
-    let mut by_slot: std::collections::BTreeMap<u16, ContentChannel> =
-        std::collections::BTreeMap::new();
+    let mut by_slot: BTreeMap<u16, ContentChannel> = BTreeMap::new();
     // 宽度只作参考，**不当过滤器**：现场（2026-12-11）输入总线只有 2 格宽，而 8ch 流的
-    // map 用到槽位 3..10；若按 `slot >= input_channels` 静默丢弃，矩阵里就只剩 c0/c1，
+    // map 用到槽位 3..10；若按 `slot >= input_channels` 静默丢弃，矩阵里就只剩 2 条，
     // 用户根本没有格子可接。这里按**实际用到的最大槽位**派生，超宽事实由调用方决定
     // 是否扩宽输入总线（[`input_width_for_streams`]），不在此处无声吞掉。
     let width = input_width_for_streams(streams, input_channels);
     for stream in streams {
+        let key = stream_key(stream);
         for channel in 0..stream.channels {
             let slot = stream
                 .map
@@ -1911,17 +2107,18 @@ pub fn content_from_streams(streams: &[StreamInfo], input_channels: u16) -> Vec<
             if slot >= width {
                 continue;
             }
+            // 标签只给人看：有名字用名字，没名字用 group:port（同组多端口也分得清）。
             let label = if stream.group == "runtime-input-bus" {
                 format!("input bus {slot}")
             } else if stream.id.starts_with("aes67-") {
-                format!("{} ch{}", stream.group, channel)
+                format!("{}:{} ch{}", stream.group, stream.port, channel)
             } else {
                 format!("{} ch{}", stream.id, channel)
             };
             by_slot.insert(
                 slot,
                 ContentChannel {
-                    id: format!("c{slot}"),
+                    id: content_id(&key, channel),
                     label,
                     stream_id: stream.id.clone(),
                     channel_in_stream: channel,
@@ -1948,11 +2145,15 @@ pub struct ContentMerge {
 
 /// 把模型里的内容声道与**当前** AES67 配置对齐（单一来源：运行期流表）。
 ///
-/// 与 [`content_from_streams`] 的区别：这里按 id（= 槽位）**合并**，不是重建。
-/// - 仍在用的槽位：更新 label / stream_id / channel_in_stream，清掉 orphaned；
-/// - 配置里已没有、但被 cell 引用的：保留并标 `orphaned`；
+/// 与 [`content_from_streams`] 的区别：这里按**稳定 id** 合并，不是重建。
+/// - 仍在用的 (流, 通道)：更新 label / stream_id / channel_in_stream / 清掉 orphaned；
+/// - 配置里已没有、但被 cell 引用的：保留原 id 并标 `orphaned`（**绝不改指到别的通道**）；
 /// - 配置里已没有、也没人引用的：回收。
+///
+/// 迁移（[`migrate_content_ids`]）先跑：老模型的 `c<槽位>` 先换成稳定 id，再按 id 对齐，
+/// 否则「按 id 合并」会把旧槽位 id 当成一条新声道，用户的接线就断在半路。
 pub fn merge_content_from_runtime(model: &mut Model, runtime: &Runtime) -> ContentMerge {
+    migrate_content_ids(model, runtime);
     let desired = content_from_streams(&runtime.streams, runtime.input_channels);
     let mut referenced: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for cell in &model.cells {
@@ -2005,18 +2206,100 @@ pub fn merge_content_from_runtime(model: &mut Model, runtime: &Runtime) -> Conte
             outcome.removed += 1;
         }
     }
-    kept.sort_by_key(|channel| slot_of(&channel.id));
+    // 摆放顺序：先按当前槽位（孤儿没有槽位，排最后），再按稳定 id/流内通道 —— 确定性、可复现。
+    let slots = content_slots(&kept, &runtime.streams, runtime.input_channels);
+    kept.sort_by_key(|channel| sort_key(channel, &slots));
     if kept != model.content {
         model.content = kept;
     }
     outcome
 }
 
-/// `c<槽位>` → 槽位号（解析不出来排到最后，不当成 0）。
-fn slot_of(id: &str) -> u32 {
-    id.strip_prefix('c')
-        .and_then(|digits| digits.parse::<u32>().ok())
-        .unwrap_or(u32::MAX)
+/// 内容声道的摆放顺序键（槽位优先；孤儿没有槽位排最后）。
+fn sort_key(content: &ContentChannel, slots: &BTreeMap<String, u16>) -> (u16, String, u16) {
+    (
+        slots.get(&content.id).copied().unwrap_or(u16::MAX),
+        content.id.clone(),
+        content.channel_in_stream,
+    )
+}
+
+/// 一次内容声道 id 迁移的结果（给日志/状态/reasons 用）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContentMigration {
+    /// 改写成稳定 id 的声道数。
+    pub renamed: usize,
+    /// 解析不到（槽位已空/流已删）而保留原 id 并标成孤儿的声道数。
+    pub orphaned: usize,
+    /// 是否根本没跑（模型已经是 stable-v2，幂等）。
+    pub skipped: bool,
+}
+
+/// 把旧模型里的 `c<槽位>` id 一次性迁移成稳定 id（T318b；加载/对齐时跑，幂等）。
+///
+/// 规则：
+/// - `content_id_scheme` 已是 [`CONTENT_ID_SCHEME_STABLE`] -> 什么都不做（`skipped`）；
+/// - 否则每条内容声道先按**它自己记录的 (stream_id, channel_in_stream)** 解析身份：这对字段
+///   就是旧模型对“这条声道属于哪个流的第几路”的记录，比槽位号更接近用户的本意（槽位只是
+///   当时的摆放）。流还在、通道还在 -> 改写成 `s:<stream_key>:<ch>`；
+/// - 记录的流/通道已不在当前流表里 -> 退回**当前流表的槽位映射**，把 `c<N>` 的 N 解析成
+///   (stream, channel)（老 daemon 的槽位语义）；
+/// - 两者都解析不到（槽位已空）-> **保留原 id 并标孤儿**，绝不改指到别的通道；
+/// - `cells[].in_channel` 按「旧 id -> 新 id」的表原地重写：cell 与内容声道的对应关系不变，
+///   所以即使某条流变宽导致槽位平移，接线也不会串到别的信号上；
+/// - 跑过就记成 `stable-v2`（**只做一次**）：解析不到的旧 id 会带着孤儿标记留在模型里，
+///   等用户清掉引用后由 [`merge_content_from_runtime`] 回收，而不是每次加载都重新猜一遍
+///   （重猜会偷偷改指通道）。
+pub fn migrate_content_ids(model: &mut Model, runtime: &Runtime) -> ContentMigration {
+    let mut outcome = ContentMigration::default();
+    if model.content_id_scheme == CONTENT_ID_SCHEME_STABLE {
+        outcome.skipped = true;
+        return outcome;
+    }
+    let streams = &runtime.streams;
+    let by_slot = slot_sources(streams, runtime.input_channels);
+    let mut remap: BTreeMap<String, String> = BTreeMap::new();
+    for content in &mut model.content {
+        if parse_content_id(&content.id).is_some() {
+            // 已经是稳定 id（混合数据：只处理旧的那部分）。
+            continue;
+        }
+        let resolved =
+            resolve_content_source(streams, &content.stream_id, content.channel_in_stream).or_else(
+                || legacy_content_slot(&content.id).and_then(|slot| by_slot.get(&slot).cloned()),
+            );
+        match resolved {
+            Some((key, stream_id, channel_in_stream)) => {
+                let new_id = content_id(&key, channel_in_stream);
+                if new_id != content.id {
+                    remap.insert(content.id.clone(), new_id.clone());
+                    outcome.renamed += 1;
+                }
+                content.id = new_id;
+                content.stream_id = stream_id;
+                content.channel_in_stream = channel_in_stream;
+                content.orphaned = false;
+            }
+            None => {
+                // 槽位已空 / 流已删：id 原样保留（带稳定键的孤儿 id 还能反推出流与通道）。
+                content.orphaned = true;
+                outcome.orphaned += 1;
+            }
+        }
+    }
+    for cell in &mut model.cells {
+        if let Some(new_id) = remap.get(&cell.in_channel) {
+            cell.in_channel = new_id.clone();
+        }
+    }
+    // 坏数据可能让两条旧声道迁移到同一个稳定 id（同一个流的同一路）：保留第一条即可，
+    // id 相同 = 身份相同，指向它的 cell 仍然落在同一条声道上，不会丢接线。
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    model
+        .content
+        .retain(|content| seen.insert(content.id.clone()));
+    model.content_id_scheme = CONTENT_ID_SCHEME_STABLE.to_string();
+    outcome
 }
 
 // ---------------------------------------------------------------------------
@@ -2171,15 +2454,36 @@ pub fn channels_array(
 }
 
 /// GET /api/routing 的契约字段（latency 由调用方算好传入）。
-pub fn routing_view(model: &Model, graph_id: Option<&str>, latency: Option<Value>) -> Value {
+///
+/// `slots` = 当前流表下的 content id -> 总线槽位（[`content_slots`]）；调用方拿不到运行期流表
+/// 时给 `None`：此时 `inputs[].slot` 一律 null（不编造槽位），孤儿判定退回模型里的标记。
+pub fn routing_view(
+    model: &Model,
+    graph_id: Option<&str>,
+    latency: Option<Value>,
+    slots: Option<&BTreeMap<String, u16>>,
+) -> Value {
     let inputs: Vec<Value> = model
         .content
         .iter()
         .map(|content| {
+            // 身份从 id 反推（旧 id 反推不出来 = null，不猜）；槽位只用于摆放/展示。
+            let stream_key = parse_content_id(&content.id).map(|(key, _)| key.to_string());
+            let slot = slots.and_then(|slots| slots.get(&content.id).copied());
+            // 有流表时可以判定“这条声道当前没有槽位喂它”（= 孤儿）；没有流表时不猜。
+            let orphaned = match slots {
+                Some(_) => content.orphaned || slot.is_none(),
+                None => content.orphaned,
+            };
             json!({
                 "id": content.id,
+                // 旧字段（加法保留）：`<流 id>:<流内通道>`，老前端/老测试仍在读。
                 "source": format!("{}:{}", content.stream_id, content.channel_in_stream),
                 "label": content.label,
+                "stream_key": stream_key,
+                "channel_in_stream": content.channel_in_stream,
+                "slot": slot,
+                "orphaned": orphaned,
             })
         })
         .collect();

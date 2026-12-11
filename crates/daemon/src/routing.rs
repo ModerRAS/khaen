@@ -35,10 +35,16 @@
 //! # 新契约字段（API-SPEC v9/v10，做加法，旧字段一个不删）
 //!
 //! 模型的 `content` / `channels` / `cells` 经 `model::routing_view` 合并进同一个响应：
-//! `graph_id`、`version`（= `config_version`）、`inputs[]`（内容声道对象
-//! `{id, source, label}`，source 形如 `motu:0` 的流内通道）、`outputs[]`（`motu:N`
+//! `graph_id`、`version`（= `config_version`）、`inputs[]`、`outputs[]`（`motu:N`
 //! 字符串）、`cells[{in_channel, out_channel, gain_db, connected, filter}]`、
 //! `pending_draft: null`、`latency{...}`。
+//!
+//! - `inputs[]` 每条是 `{id, source, label, stream_key, channel_in_stream, slot, orphaned}`（T318b）：
+//!   `id` 是**稳定身份** `s:<stream_key>:<channel_in_stream>`（例 `s:239.69.69.1:5004:2`），
+//!   矩阵行列 key 只能用 `id`；`stream_key` 从 `id` 反推（旧 id 为 null），`channel_in_stream`
+//!   是流内通道号；`slot` 是**当前流表**下的输入总线槽位（只用于摆放/展示，**不参与身份**），
+//!   孤儿或拿不到流表时为 null；`orphaned` = 模型标记的孤儿，或“当前没有槽位喂它”。
+//!   `source` 是旧字段（`<流 id>:<流内通道>`），加法保留、不删。
 //!
 //! - `cells[].filter` 是交点滤波（T308）：`null` / 缺键 = 无滤波；对象 =
 //!   `{kind: low_cut|high_cut, hz, filter_type, mode: iir|fir, taps}`，是**设计参数**，
@@ -58,6 +64,9 @@
 //!   `reasons.inputs` 说明“已推导但尚未写入模型，首次写路由时会落盘”；GET **绝不**写
 //!   model.json。运行期也拿不到时 inputs 保持 `[]` + `reasons.inputs`：不编造通道。
 //!   见 [`crate::model::ensure_structure`] / [`crate::model::seed_model_at_startup`]。
+//! - 旧 model.json（内容声道 id 还是 `c<槽位>`）：GET 用当前流表**在内存里**迁移成稳定 id，
+//!   并写 `reasons.content_id_scheme` 说明改了几条、几条解析不到；迁移幂等，第一次写路由时
+//!   随整份模型落盘。
 //!
 //! 认证：路由在 `lib.rs::router` 里注册，挂在全局 `auth::guard` 中间件之下，与其它 /api
 //! 端点同一守卫（未登录 401；GET 不需要 CSRF 头）；本模块不重复实现认证。
@@ -286,16 +295,13 @@ fn compose(state: &DaemonState) -> Value {
     let mut model = model_snapshot.model.clone();
     // 磁盘上的模型有没有内容声道（decision 在下面：GET 只推导、不写盘）。
     let stored_content = model.content.len();
-    // 一次运行期探测同时服务两件事：DAC 骨架（columns 没报时）与内容声道只读推导。
-    // columns 已经报了 DAC 数、且模型已有内容声道时不探测（正常情况下零额外开销）。
-    let (runtime, runtime_reasons) = if columns.is_none() || model.content.is_empty() {
-        match &probe.document {
-            // 复用刚取到的 channels_status 文档：一次 GET 只发一次控制请求（不新增 op）。
-            Some(document) => crate::model::runtime_from_channels_status(state, document),
-            None => crate::model::probe_runtime(state),
-        }
-    } else {
-        (None, BTreeMap::new())
+    // 一次运行期探测同时服务三件事：DAC 骨架（columns 没报时）、内容声道只读推导、以及
+    // 稳定 id 迁移之后的**槽位摆放**（inputs[].slot）。channels_status 文档是复用的（不新增
+    // 控制请求），额外开销只有本地读一份 AES67 设置文件 —— 换来的是“槽位不编造”。
+    let (runtime, runtime_reasons) = match &probe.document {
+        // 复用刚取到的 channels_status 文档：一次 GET 只发一次控制请求（不新增 op）。
+        Some(document) => crate::model::runtime_from_channels_status(state, document),
+        None => crate::model::probe_runtime(state),
     };
     // columns 就是运行期 DAC 数：有它就别再发第二次 channels_status；没有（process 目标或
     // 旧 rt-host）才用上面那次探测的运行期格式。
@@ -340,6 +346,31 @@ fn compose(state: &DaemonState) -> Value {
             }
         }
     }
+    // 旧 model.json 的内容声道 id 是槽位派生（c<N>，方案 slot-v1）：用**当前**流表迁移成稳定
+    // 身份。只改内存（GET 绝不写 model.json）；第一次写路由时随整份模型落盘。
+    let mut slots: Option<BTreeMap<String, u16>> = None;
+    if let Some(runtime) = &runtime {
+        let migration = crate::model::migrate_content_ids(&mut model, runtime);
+        if migration.renamed > 0 || migration.orphaned > 0 {
+            reasons.insert(
+                "content_id_scheme".to_string(),
+                format!(
+                    "model.json 里的内容声道 id 还是按输入总线槽位写的（c<N>，旧方案 slot-v1）：本次已按当前 AES67 流表迁移成稳定 id（改写 {} 条，解析不到 {} 条并按孤儿保留），接线仍指向原来那条流的同一路；迁移只在内存里，第一次写入路由时落盘",
+                    migration.renamed, migration.orphaned
+                ),
+            );
+        }
+        slots = Some(crate::model::content_slots(
+            &model.content,
+            &runtime.streams,
+            runtime.input_channels,
+        ));
+    } else if !model.content.is_empty() {
+        reasons.insert(
+            "inputs.slot".to_string(),
+            "运行期流表不可用（rt-host channels_status 拿不到）：inputs[].slot 与“孤儿”判定都依赖当前流表，这里一律 null（不编造槽位）；cell 的接线本身不受影响".to_string(),
+        );
+    }
     let model = &model;
     if model.cells.is_empty() {
         reasons.insert("routing".to_string(), NO_ROUTING_CONFIGURED.to_string());
@@ -372,7 +403,7 @@ fn compose(state: &DaemonState) -> Value {
         (None, Some(_)) => (None, "pending"),
         (None, None) => (None, "unknown"),
     };
-    let view = routing_view(model, reported_graph_id.as_deref(), latency);
+    let view = routing_view(model, reported_graph_id.as_deref(), latency, slots.as_ref());
 
     let mut body = json!({
         "ok": true,
@@ -945,7 +976,7 @@ fn parse_cells(
             .ok_or_else(|| {
                 ModelError::invalid_range(
                     format!("{field}.in_channel"),
-                    "in_channel must be a content channel id (c0..)",
+                    "in_channel must be a content channel id (s:<stream_key>:<ch>, e.g. s:239.69.69.1:5004:2; a legacy c<N> only before the model is migrated)",
                 )
             })?;
         if !content_ids.contains(&in_channel.as_str()) {
@@ -1368,7 +1399,7 @@ mod tests {
         // （process 目标 = 22 宽的运行期输入总线），输出通道按运行期 DAC 数建骨架；
         // cells 仍然是空数组（空表 = 静音）。推导结果不落盘，只在 reasons.inputs 里说明。
         assert_eq!(body["inputs"].as_array().map(Vec::len), Some(22));
-        assert_eq!(body["inputs"][0]["id"], json!("c0"));
+        assert_eq!(body["inputs"][0]["id"], json!("s:bus:0"));
         assert_eq!(body["inputs"][0]["source"], json!("bus:0"));
         assert_eq!(body["reasons"]["inputs"], json!(CONTENT_DERIVED_REASON));
         assert!(
@@ -1397,19 +1428,31 @@ mod tests {
         let (_dir, state) = state("saved");
         state.model().save(saved_model()).expect("save model");
         let body = compose(&state);
-        assert_eq!(body["cells"][0]["in_channel"], json!("c0"));
+        assert_eq!(body["cells"][0]["in_channel"], json!("s:bus:0"));
         assert_eq!(body["cells"][0]["out_channel"], json!("motu:0"));
         assert_eq!(body["cells"][0]["gain_db"], json!(-6.0));
         assert_eq!(body["cells"][0]["connected"], json!(true));
         // 断开只由 connected:false 表达，gain_db 用 last_connected_gain_db（不是 null）。
         assert_eq!(body["cells"][1]["connected"], json!(false));
         assert_eq!(body["cells"][1]["gain_db"], json!(-3.0));
-        assert_eq!(body["inputs"][0]["id"], json!("c0"));
-        assert_eq!(body["inputs"][0]["source"], json!("aes67-1:0"));
+        assert_eq!(body["inputs"][0]["id"], json!("s:bus:0"));
+        assert_eq!(body["inputs"][0]["source"], json!("bus:0"));
         assert_eq!(body["outputs"], json!(["motu:0", "motu:1"]));
         assert_eq!(body["reasons"].get("routing"), None);
         // 磁盘上的模型已经有内容声道：不需要只读推导，也没有“尚未写入模型”的说明。
         assert_eq!(body["reasons"].get("inputs"), None);
+        // 这份 model.json 里的 id 还是旧的槽位派生（c0）：GET 用当前流表在内存里迁移成稳定 id，
+        // 并如实说明改了几条；磁盘上的文件一个字节都没动（GET 绝不写模型）。
+        let migration = body["reasons"]["content_id_scheme"]
+            .as_str()
+            .expect("a legacy model.json must explain the id migration");
+        assert!(migration.contains("改写 1 条"), "{migration}");
+        // GET 不落盘：磁盘上仍是旧 id，迁移只在内存里（第一次写路由时才随整份模型落盘）。
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(state.model().path()).expect("model.json"))
+                .expect("model json");
+        assert_eq!(stored["content_channels"][0]["id"], json!("c0"));
+        assert_eq!(stored["content_id_scheme"], json!("slot-v1"));
     }
 
     /// 预设与 PUT 同一条防线：未知顶层字段 422，field 指向该 key。
@@ -1508,7 +1551,7 @@ mod tests {
         assert_eq!(state.model().version(), 0);
         let out_of_range = put_routing_sync(
             &state,
-            json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": 3.0, "connected": true }] }),
+            json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": 3.0, "connected": true }] }),
         )
         .expect_err("gain above 0");
         assert_eq!(out_of_range.code(), "invalid_range");
@@ -1631,7 +1674,7 @@ mod tests {
             .iter()
             .map(|content| content.id.as_str())
             .collect();
-        assert_eq!(ids, vec!["c0", "c1"]);
+        assert_eq!(ids, vec!["s:bus:0", "s:bus:1"]);
         assert_eq!(model.content[0].stream_id, "bus");
         assert_eq!(model.content[0].channel_in_stream, 0);
         assert_eq!(model.content[1].channel_in_stream, 1);
@@ -1663,8 +1706,8 @@ mod tests {
         assert_eq!(raw["dac_channels"], json!(2));
         assert_eq!(raw["channels"][0]["id"], json!("motu:0"));
         assert_eq!(raw["channels"][1]["id"], json!("motu:1"));
-        assert_eq!(raw["content_channels"][0]["id"], json!("c0"));
-        assert_eq!(raw["content_channels"][1]["id"], json!("c1"));
+        assert_eq!(raw["content_channels"][0]["id"], json!("s:bus:0"));
+        assert_eq!(raw["content_channels"][1]["id"], json!("s:bus:1"));
         assert_eq!(raw["cells"], json!([]));
         assert_eq!(raw["version"], json!(0));
         assert_eq!(raw["seeded_from"], json!("runtime"));
@@ -1712,13 +1755,13 @@ mod tests {
             .iter()
             .map(|content| content.id.as_str())
             .collect();
-        assert_eq!(ids, vec!["c0", "c1"]);
+        assert_eq!(ids, vec!["s:bus:0", "s:bus:1"]);
         assert!(snapshot.model.cells.is_empty());
         // 种子不是一次 commit：版本号不动。
         assert_eq!(snapshot.model.version, 0);
         let after: Value =
             serde_json::from_slice(&std::fs::read(&path).expect("model.json")).expect("json");
-        assert_eq!(after["content_channels"][0]["id"], json!("c0"));
+        assert_eq!(after["content_channels"][0]["id"], json!("s:bus:0"));
         assert_eq!(after["content_channels"][1]["channel_in_stream"], json!(1));
         assert_eq!(after["cells"], json!([]));
         assert!(after["fingerprint"].is_object());
@@ -1731,12 +1774,12 @@ mod tests {
         assert!(!state.model().snapshot().exists);
         let body = put_routing_sync(
             &state,
-            json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true }] }),
+            json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true }] }),
         )
         .expect("c0 must exist once the runtime stream table builds the structure");
         assert_eq!(body["ok"], json!(true));
         assert_eq!(body["cells"].as_array().map(Vec::len), Some(1));
-        assert_eq!(body["cells"][0]["in_channel"], json!("c0"));
+        assert_eq!(body["cells"][0]["in_channel"], json!("s:bus:0"));
         assert_eq!(body["cells"][0]["out_channel"], json!("motu:0"));
         assert_eq!(body["config_version"], json!(1));
         // 落盘：model.json 里 content_channels 已持久化（不是只在内存里）。
@@ -1749,9 +1792,9 @@ mod tests {
             .iter()
             .map(|content| content["id"].clone())
             .collect();
-        assert_eq!(ids, vec![json!("c0"), json!("c1")]);
+        assert_eq!(ids, vec![json!("s:bus:0"), json!("s:bus:1")]);
         assert_eq!(raw["cells"].as_array().map(Vec::len), Some(1));
-        assert_eq!(raw["cells"][0]["in_channel"], json!("c0"));
+        assert_eq!(raw["cells"][0]["in_channel"], json!("s:bus:0"));
     }
 
     /// GET /api/routing：model.json 没有内容声道时只读推导 inputs，说明“尚未落盘”且不写盘。
@@ -1760,9 +1803,9 @@ mod tests {
         let (_dir, state) = state_with_shape("get-derived", 2, 2);
         let body = compose(&state);
         assert_eq!(body["inputs"].as_array().map(Vec::len), Some(2));
-        assert_eq!(body["inputs"][0]["id"], json!("c0"));
+        assert_eq!(body["inputs"][0]["id"], json!("s:bus:0"));
         assert_eq!(body["inputs"][0]["source"], json!("bus:0"));
-        assert_eq!(body["inputs"][1]["id"], json!("c1"));
+        assert_eq!(body["inputs"][1]["id"], json!("s:bus:1"));
         assert_eq!(body["inputs"][1]["source"], json!("bus:1"));
         assert_eq!(body["reasons"]["inputs"], json!(CONTENT_DERIVED_REASON));
         // 空 cells 仍然是静音；GET 绝不写 model.json。
@@ -1804,7 +1847,7 @@ mod tests {
         // P0 的那个 422 仍然如实发生（没有内容声道就没有合法 in_channel）：不靠编造绕过。
         let rejected = put_routing_sync(
             &state,
-            json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": 0.0 }] }),
+            json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": 0.0 }] }),
         )
         .expect_err("with no runtime there is no content channel");
         assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -1830,12 +1873,12 @@ mod tests {
         let (_dir, state) = state_with_shape("put-filter-none", 2, 2);
         let without = put_routing_sync(
             &state,
-            json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true }] }),
+            json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true }] }),
         )
         .expect("a cell without a filter field");
         let with_null = put_routing_sync(
             &state,
-            json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true, "filter": null }] }),
+            json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true, "filter": null }] }),
         )
         .expect("a cell with filter:null");
         // 回执与 GET 都是同一种形状：filter:null，且两种写法落出的 cells 完全一样。
@@ -1874,7 +1917,7 @@ mod tests {
         });
         let body = put_routing_sync(
             &state,
-            json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": -6.0, "filter": filter }] }),
+            json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": -6.0, "filter": filter }] }),
         )
         .expect("a filtered cell");
         assert_eq!(body["changed"], json!(1));
@@ -1895,7 +1938,7 @@ mod tests {
         });
         let body = put_routing_sync(
             &state,
-            json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": -6.0, "filter": retuned }] }),
+            json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": -6.0, "filter": retuned }] }),
         )
         .expect("retuning the filter");
         assert_eq!(body["changed"], json!(1));
@@ -1910,7 +1953,7 @@ mod tests {
         });
         let body = put_routing_sync(
             &state,
-            json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": -6.0, "filter": fir }] }),
+            json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": -6.0, "filter": fir }] }),
         )
         .expect("an FIR filter");
         assert_eq!(body["cells"][0]["filter"], fir);
@@ -1920,7 +1963,7 @@ mod tests {
     #[test]
     fn put_rejects_invalid_cell_filters_with_400() {
         let (_dir, state) = state_with_shape("put-filter-invalid", 2, 2);
-        let base = |filter: Value| json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true, "filter": filter }] });
+        let base = |filter: Value| json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true, "filter": filter }] });
         let cases: Vec<(&str, Value)> = vec![
             (
                 "hz at zero",
@@ -2007,7 +2050,7 @@ mod tests {
         let (_dir, state) = state_with_shape("put-filter-compile", 2, 2);
         put_routing_sync(
             &state,
-            json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": -6.0 }] }),
+            json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": -6.0 }] }),
         )
         .expect("baseline cell");
         let mut model = state.model().snapshot().model;
@@ -2024,12 +2067,182 @@ mod tests {
         assert!(
             error
                 .field()
-                .is_some_and(|field| field.starts_with("cells(c0 -> motu:0).filter")),
+                .is_some_and(|field| field.starts_with("cells(s:bus:0 -> motu:0).filter")),
             "the compile error must name the cell: field {:?}, message {:?}",
             error.field(),
             error.message()
         );
         // 失败不留半截：模型还是上一条没有滤波的格子。
         assert!(state.model().snapshot().model.cells[0].filter.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // T318b：inputs[] 的稳定身份 + 槽位 / 孤儿（API 契约）
+    // -----------------------------------------------------------------------
+
+    /// 每条 inputs 都带 {id, label, stream_key, channel_in_stream, slot, orphaned}：
+    /// `id` 是稳定身份，`slot` 只是当前流表下的摆放（这里 process 目标 = 运行期输入总线）。
+    #[test]
+    fn inputs_expose_the_stable_identity_and_the_runtime_slot() {
+        let (_dir, state) = state_with_shape("inputs-identity", 2, 2);
+        let body = compose(&state);
+        let inputs = body["inputs"].as_array().expect("inputs");
+        assert_eq!(inputs.len(), 2, "{body}");
+        assert_eq!(inputs[0]["id"], json!("s:bus:0"));
+        assert_eq!(inputs[0]["stream_key"], json!("bus"));
+        assert_eq!(inputs[0]["channel_in_stream"], json!(0));
+        assert_eq!(inputs[0]["slot"], json!(0));
+        assert_eq!(inputs[0]["orphaned"], json!(false));
+        assert_eq!(inputs[0]["label"], json!("input bus 0"));
+        assert_eq!(inputs[1]["id"], json!("s:bus:1"));
+        assert_eq!(inputs[1]["slot"], json!(1));
+        // 槽位只是摆放：id 里出现的不是槽位号，也不是数组下标。
+        assert!(!inputs[0]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("c"));
+        assert_eq!(body["reasons"].get("inputs.slot"), None, "{body}");
+    }
+
+    /// 稳定 id 指向的流已经不在当前流表里：`slot` 为 null、`orphaned` 为 true，
+    /// cell 原样留着（绝不改指到别的通道）。
+    #[test]
+    fn an_input_without_a_live_slot_is_reported_as_an_orphan() {
+        let (_dir, state) = state_with_shape("inputs-orphan", 2, 2);
+        let mut model = Model::empty(2);
+        model.content = vec![
+            ContentChannel {
+                id: "s:bus:0".to_string(),
+                label: "input bus 0".to_string(),
+                stream_id: "bus".to_string(),
+                channel_in_stream: 0,
+                orphaned: false,
+            },
+            // 流 239.69.5.5:5004 已经从 AES67 配置里删掉：身份保留、槽位没有。
+            ContentChannel {
+                id: "s:239.69.5.5:5004:3".to_string(),
+                label: "239.69.5.5:5004 ch3".to_string(),
+                stream_id: "gone-stream".to_string(),
+                channel_in_stream: 3,
+                orphaned: false,
+            },
+        ];
+        model.cells = vec![Cell {
+            in_channel: "s:239.69.5.5:5004:3".to_string(),
+            out_channel: "motu:1".to_string(),
+            gain_db: -6.0,
+            connected: true,
+            last_connected_gain_db: Some(-6.0),
+            connected_at_version: Some(0),
+            filter: None,
+        }];
+        state.model().save(model).expect("save model");
+        let body = compose(&state);
+        let inputs = body["inputs"].as_array().expect("inputs");
+        assert_eq!(inputs.len(), 2, "{body}");
+        assert_eq!(inputs[0]["id"], json!("s:bus:0"));
+        assert_eq!(inputs[0]["slot"], json!(0));
+        assert_eq!(inputs[0]["orphaned"], json!(false));
+        assert_eq!(inputs[1]["id"], json!("s:239.69.5.5:5004:3"));
+        assert_eq!(inputs[1]["stream_key"], json!("239.69.5.5:5004"));
+        assert_eq!(inputs[1]["channel_in_stream"], json!(3));
+        assert_eq!(inputs[1]["slot"], Value::Null, "{body}");
+        assert_eq!(inputs[1]["orphaned"], json!(true), "{body}");
+        // 接线原样保留、没有改指。
+        assert_eq!(body["cells"][0]["in_channel"], json!("s:239.69.5.5:5004:3"));
+        assert_eq!(body["cells"][0]["out_channel"], json!("motu:1"));
+    }
+
+    /// 运行期流表拿不到：`slot` 一律 null + 原因（不编造槽位），接线本身不受影响。
+    #[test]
+    fn slot_is_null_and_explained_when_the_runtime_stream_table_is_unavailable() {
+        let (_dir, state) = state_with_down_runtime("inputs-slot-unknown");
+        let mut model = Model::empty(2);
+        model.content = vec![ContentChannel {
+            id: "s:bus:0".to_string(),
+            label: "input bus 0".to_string(),
+            stream_id: "bus".to_string(),
+            channel_in_stream: 0,
+            orphaned: false,
+        }];
+        state.model().save(model).expect("save model");
+        let body = compose(&state);
+        assert_eq!(body["inputs"][0]["id"], json!("s:bus:0"), "{body}");
+        assert_eq!(body["inputs"][0]["slot"], Value::Null);
+        // 拿不到流表就不敢说“孤儿”：只如实报模型里的标记。
+        assert_eq!(body["inputs"][0]["orphaned"], json!(false));
+        let reason = body["reasons"]["inputs.slot"]
+            .as_str()
+            .expect("reasons.inputs.slot must explain the null slot");
+        assert!(reason.contains("不编造槽位"), "{reason}");
+    }
+
+    // -----------------------------------------------------------------------
+    // T318b：老 model.json 在启动加载时迁移一次（落盘），之后幂等
+    // -----------------------------------------------------------------------
+
+    /// 旧 daemon 写的 model.json（内容声道 id = 槽位 `c<N>`）在启动加载时迁移成稳定 id 并
+    /// **落盘一次**：cells 的 `in_channel` 跟着改写、版号不动；再跑一次什么都不改。
+    #[test]
+    fn startup_seed_migrates_legacy_content_ids_once() {
+        let (_dir, state) = state_with_shape("seed-migrate", 2, 2);
+        std::fs::create_dir_all(state.state_dir()).expect("state dir");
+        // 旧 daemon 写的模型：id c0/c1（记录着运行期合成总线的第 0/1 路），接线接在 c1 上。
+        let legacy: Model = serde_json::from_value(json!({
+            "schema": "khaen-model/v1",
+            "version": 5,
+            "dac_channels": 2,
+            "content_channels": [
+                { "id": "c0", "label": "input bus 0", "stream_id": "bus", "channel_in_stream": 0 },
+                { "id": "c1", "label": "input bus 1", "stream_id": "bus", "channel_in_stream": 1 }
+            ],
+            "channels": [],
+            "cells": [{ "in_channel": "c1", "out_channel": "motu:1", "gain_db": -6.0, "connected": true }]
+        }))
+        .expect("legacy model");
+        std::fs::write(
+            state.model().path(),
+            serde_json::to_vec_pretty(&legacy).expect("encode"),
+        )
+        .expect("write model.json");
+        println!(
+            "before =\n{}",
+            serde_json::to_string_pretty(&legacy).expect("json")
+        );
+        let outcome = crate::model::seed_model_at_startup(&state);
+        assert_eq!(
+            outcome,
+            crate::model::SeedOutcome::Migrated {
+                content: 2,
+                channels: 2,
+                renamed: 2,
+                orphaned: 0,
+            }
+        );
+        // 落盘：内容 id 与 cell 都成了稳定身份，版本号仍是 5（迁移不是一次 commit）。
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(state.model().path()).expect("model.json"))
+                .expect("json");
+        println!(
+            "after =\n{}",
+            serde_json::to_string_pretty(&stored).expect("json")
+        );
+        assert_eq!(stored["content_channels"][0]["id"], json!("s:bus:0"));
+        assert_eq!(stored["content_channels"][1]["id"], json!("s:bus:1"));
+        assert_eq!(stored["content_id_scheme"], json!("stable-v2"));
+        assert_eq!(stored["cells"][0]["in_channel"], json!("s:bus:1"));
+        assert_eq!(stored["version"], json!(5));
+        // 幂等：stable-v2 直接跳过迁移，什么都不改（也绝不覆盖用户模型）。
+        assert_eq!(
+            crate::model::seed_model_at_startup(&state),
+            crate::model::SeedOutcome::Kept {
+                content: 2,
+                channels: 2,
+            }
+        );
+        let again: Value =
+            serde_json::from_slice(&std::fs::read(state.model().path()).expect("model.json"))
+                .expect("json");
+        assert_eq!(again, stored);
     }
 }

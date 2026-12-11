@@ -1,12 +1,17 @@
-//! T313：内容声道必须由当前 AES67 配置派生（槽位为 id、合并而非重建）。
+//! T313 + T318b：内容声道由当前 AES67 配置派生，**身份是 (流, 流内通道) 而不是槽位**。
 //!
-//! 现场：两条流都保存成功，但路由矩阵里只有 2 个输入——新流的 8 个通道根本不存在，
+//! 现场 1（T313）：两条流都保存成功，但路由矩阵里只有 2 个输入——新流的 8 个通道根本不存在，
 //! 用户没法把它们接进矩阵。根因是 content 只在空表时补一次。
+//! 现场 2（T318b）：id 曾经是槽位派生（`c<槽位>`）。用户把前面那条流从 2ch 改成 8ch，后面流的
+//! 槽位整体平移，于是接线**静默接到别的信号上**（界面正常、声音接错）。
+//!
+//! 本文件的判据：id 只由 (流稳定键, 流内通道) 决定；槽位只影响顺序与 `inputs[].slot`。
 
 use serde_json::json;
 
 use khaen_daemon::model::{
-    content_from_streams, merge_content_from_runtime, Cell, Model, Runtime, StreamInfo,
+    content_from_streams, content_slots, merge_content_from_runtime, Cell, Model, Runtime,
+    StreamInfo,
 };
 
 fn stream(id: &str, group: &str, channels: u16, map: Vec<u16>) -> StreamInfo {
@@ -55,12 +60,19 @@ fn cell(in_channel: &str, out_channel: &str) -> Cell {
     .expect("Cell")
 }
 
+/// 两路流：A（有名）2ch → 槽位 0,1；B（有名）8ch → 槽位 3..10（故意留一个槽位 2 的空洞）。
 fn two_streams() -> Vec<StreamInfo> {
     vec![
         stream("Zidoo bridge 2ch", "239.69.67.1", 2, vec![0, 1]),
         stream("192.168.63.63:252d", "239.69.0.1", 8, (3..=10).collect()),
     ]
 }
+
+/// 稳定 id 是 `s:<group:port>:<流内通道>`：与槽位无关。
+const A0: &str = "s:239.69.67.1:5004:0";
+const A1: &str = "s:239.69.67.1:5004:1";
+const B0: &str = "s:239.69.0.1:5004:0";
+const B2: &str = "s:239.69.0.1:5004:2";
 
 #[test]
 fn content_follows_the_current_aes67_configuration() {
@@ -70,84 +82,116 @@ fn content_follows_the_current_aes67_configuration() {
     let ids: Vec<&str> = model.content.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(
         ids,
-        vec!["c0", "c1", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"],
-        "id 取自槽位，且按槽位升序；不连续处不产生空洞 id"
+        vec![
+            A0,
+            A1,
+            B0,
+            "s:239.69.0.1:5004:1",
+            B2,
+            "s:239.69.0.1:5004:3",
+            "s:239.69.0.1:5004:4",
+            "s:239.69.0.1:5004:5",
+            "s:239.69.0.1:5004:6",
+            "s:239.69.0.1:5004:7",
+        ],
+        "id 由 (流, 流内通道) 决定、按槽位升序摆放；槽位 2 的空洞不产生任何 id"
     );
     assert!(model.content.iter().all(|c| !c.orphaned));
     // 标签来自流名 + 流内序号（不是槽位号）。
     assert_eq!(model.content[0].label, "Zidoo bridge 2ch ch0");
     assert_eq!(model.content[2].label, "192.168.63.63:252d ch0");
     assert_eq!(model.content[2].channel_in_stream, 0);
+    // 槽位只用于摆放：B 的第一路现在落在槽位 3。
+    let slots = content_slots(&model.content, &two_streams(), 22);
+    assert_eq!(slots.get(B0), Some(&3));
+    assert_eq!(slots.get(B2), Some(&5));
 }
 
 #[test]
 fn reordering_the_map_keeps_existing_cells_valid() {
-    let mut model = model_with(vec![cell("c5", "motu:3")]);
+    let mut model = model_with(vec![cell(B2, "motu:3")]);
     merge_content_from_runtime(&mut model, &runtime(two_streams(), 22));
-    // 第二路 map 反序：槽位集合不变，id 就不变。
+    // 第二路 map 反序：槽位集合不变，但每路流的“第几路”落在哪个槽位变了。
     let reversed: Vec<u16> = (3..=10).rev().collect();
     let reordered = vec![
         stream("Zidoo bridge 2ch", "239.69.67.1", 2, vec![0, 1]),
         stream("192.168.63.63:252d", "239.69.0.1", 8, reversed),
     ];
-    let outcome = merge_content_from_runtime(&mut model, &runtime(reordered, 22));
+    let outcome = merge_content_from_runtime(&mut model, &runtime(reordered.clone(), 22));
     assert_eq!(outcome.added, 0, "重排不应新增声道");
     assert_eq!(outcome.orphaned, 0);
-    let c5 = model
+    let b2 = model
         .content
         .iter()
-        .find(|c| c.id == "c5")
-        .expect("c5 仍在");
-    assert_eq!(c5.channel_in_stream, 5, "c5 现在对应流内第 5 个通道");
-    assert!(model.cells.iter().any(|cell| cell.in_channel == "c5"));
+        .find(|c| c.id == B2)
+        .expect("B 的第 2 路仍在");
+    assert_eq!(b2.channel_in_stream, 2, "身份是流内第 2 路，不随槽位变");
+    assert_eq!(b2.stream_id, "192.168.63.63:252d");
+    assert!(model.cells.iter().any(|cell| cell.in_channel == B2));
+    // 槽位跟着 map 走：反序后流内第 2 路落在槽位 8（map[2] = 8）。
+    let slots = content_slots(&model.content, &reordered, 22);
+    assert_eq!(slots.get(B2), Some(&8));
 }
 
 #[test]
 fn removing_a_stream_keeps_referenced_channels_as_orphans() {
-    let mut model = model_with(vec![cell("c5", "motu:3")]);
+    let mut model = model_with(vec![cell(B2, "motu:3")]);
     merge_content_from_runtime(&mut model, &runtime(two_streams(), 22));
     // 只留第一路。
     let only_first = vec![stream("Zidoo bridge 2ch", "239.69.67.1", 2, vec![0, 1])];
-    let outcome = merge_content_from_runtime(&mut model, &runtime(only_first, 22));
-    assert_eq!(outcome.orphaned, 1, "c5 被 cell 引用，必须保留并标记");
-    assert!(outcome.removed >= 7, "其余没人引用的槽位应回收");
-    let c5 = model
+    let outcome = merge_content_from_runtime(&mut model, &runtime(only_first.clone(), 22));
+    assert_eq!(
+        outcome.orphaned, 1,
+        "B 的第 2 路被 cell 引用，必须保留并标记"
+    );
+    assert!(outcome.removed >= 7, "其余没人引用的通道应回收");
+    let b2 = model
         .content
         .iter()
-        .find(|c| c.id == "c5")
-        .expect("c5 保留");
-    assert!(c5.orphaned, "必须标 orphaned，不能静默删");
+        .find(|c| c.id == B2)
+        .expect("孤儿保留原 id");
+    assert!(b2.orphaned, "必须标 orphaned，不能静默删");
+    assert_eq!(b2.stream_id, "192.168.63.63:252d");
+    assert_eq!(b2.channel_in_stream, 2);
+    // 孤儿没有槽位（= inputs[].slot 为 null）。
+    assert_eq!(content_slots(&model.content, &only_first, 22).get(B2), None);
     let ids: Vec<&str> = model.content.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(ids, vec!["c0", "c1", "c5"]);
+    assert_eq!(ids, vec![A0, A1, B2]);
 }
 
 #[test]
-fn content_from_streams_uses_slots_not_sequence() {
+fn content_from_streams_ids_do_not_depend_on_slots() {
     let content = content_from_streams(&two_streams(), 22);
     let ids: Vec<&str> = content.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(ids.first(), Some(&"c0"));
-    assert_eq!(ids.last(), Some(&"c10"));
-    assert!(!ids.contains(&"c2"), "槽位 2 没被用，不产生空洞 id");
+    assert_eq!(ids.first(), Some(&A0));
+    assert_eq!(ids.last(), Some(&"s:239.69.0.1:5004:7"));
+    assert!(
+        !ids.iter().any(|id| id.starts_with("c")),
+        "不能再出现槽位 id"
+    );
+    // 同一份流表换个 map（槽位整体后移 1）：id 一个都不变，只有槽位变。
+    let shifted = vec![
+        stream("Zidoo bridge 2ch", "239.69.67.1", 2, vec![0, 1]),
+        stream("192.168.63.63:252d", "239.69.0.1", 8, (4..=11).collect()),
+    ];
+    let moved = content_from_streams(&shifted, 22);
+    let moved_ids: Vec<&str> = moved.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, moved_ids, "槽位平移不改身份");
+    let slots = content_slots(&moved, &shifted, 22);
+    assert_eq!(slots.get(B0), Some(&4));
 }
 
 /// 现场回归（2026-12-11，0.2.3 设备）：运行期 content_channels 只有 **2**，
 /// 而 8ch 流的 map 用到槽位 3..10。旧实现按 slot >= input_channels 静默丢弃，
-/// 于是矩阵里只剩 c0/c1，用户根本没有格子可接。
+/// 于是矩阵里只剩 2 条，用户根本没有格子可接。
 ///
 /// 派生必须按**实际用到的最大槽位**给出 10 条；宽度事实交给建 plan 时扩宽。
 #[test]
 fn narrow_runtime_width_does_not_drop_stream_channels() {
     let mut model = model_with(Vec::new());
     let outcome = merge_content_from_runtime(&mut model, &runtime(two_streams(), 2));
-    assert_eq!(
-        outcome.added, 10,
-        "宽度 2 时仍应派生 10 条（c0,c1,c3..c10）"
-    );
-    let ids: Vec<&str> = model.content.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(
-        ids,
-        vec!["c0", "c1", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"]
-    );
+    assert_eq!(outcome.added, 10, "宽度 2 时仍应派生 10 条");
+    assert_eq!(model.content.len(), 10);
     let wide = khaen_daemon::model::input_width_for_streams(&two_streams(), 2);
     assert_eq!(
         wide, 11,

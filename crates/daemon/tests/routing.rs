@@ -219,9 +219,9 @@ async fn fresh_state_dir_can_route_a_runtime_content_channel() {
     assert_eq!(response.status, 200, "{}", response.body_text());
     let body = response.json();
     assert_eq!(body["inputs"].as_array().map(Vec::len), Some(2), "{body}");
-    assert_eq!(body["inputs"][0]["id"], json!("c0"));
+    assert_eq!(body["inputs"][0]["id"], json!("s:bus:0"));
     assert_eq!(body["inputs"][0]["source"], json!("bus:0"));
-    assert_eq!(body["inputs"][1]["id"], json!("c1"));
+    assert_eq!(body["inputs"][1]["id"], json!("s:bus:1"));
     assert!(
         body["reasons"]["inputs"]
             .as_str()
@@ -244,14 +244,14 @@ async fn fresh_state_dir_can_route_a_runtime_content_channel() {
         &server,
         "PUT",
         "/api/routing",
-        &json!({ "cells": [{ "in_channel": "c0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true }] })
+        &json!({ "cells": [{ "in_channel": "s:bus:0", "out_channel": "motu:0", "gain_db": -6.0, "connected": true }] })
             .to_string(),
     )
     .await;
     assert_eq!(response.status, 200, "{}", response.body_text());
     let body = response.json();
     assert_eq!(body["cells"].as_array().map(Vec::len), Some(1), "{body}");
-    assert_eq!(body["cells"][0]["in_channel"], json!("c0"));
+    assert_eq!(body["cells"][0]["in_channel"], json!("s:bus:0"));
     assert_eq!(body["cells"][0]["out_channel"], json!("motu:0"));
     assert_eq!(body["config_version"], json!(1));
 
@@ -264,9 +264,9 @@ async fn fresh_state_dir_can_route_a_runtime_content_channel() {
         .iter()
         .map(|content| content["id"].clone())
         .collect();
-    assert_eq!(ids, vec![json!("c0"), json!("c1")]);
+    assert_eq!(ids, vec![json!("s:bus:0"), json!("s:bus:1")]);
     assert_eq!(stored["cells"].as_array().map(Vec::len), Some(1));
-    assert_eq!(stored["cells"][0]["in_channel"], json!("c0"));
+    assert_eq!(stored["cells"][0]["in_channel"], json!("s:bus:0"));
 }
 // ---------------------------------------------------------------------------
 // ⑥ 交点滤波（T308）：PUT 原样落盘、GET 原样回显；非法值 400（真实 HTTP）
@@ -294,7 +294,7 @@ async fn cell_filter_round_trips_through_the_routing_api_and_rejects_invalid_val
         "/api/routing",
         &json!({
             "cells": [{
-                "in_channel": "c0",
+                "in_channel": "s:bus:0",
                 "out_channel": "motu:0",
                 "gain_db": -6.0,
                 "connected": true,
@@ -321,7 +321,7 @@ async fn cell_filter_round_trips_through_the_routing_api_and_rejects_invalid_val
         "/api/routing",
         &json!({
             "cells": [{
-                "in_channel": "c0",
+                "in_channel": "s:bus:0",
                 "out_channel": "motu:0",
                 "gain_db": -6.0,
                 "connected": true,
@@ -345,7 +345,7 @@ async fn cell_filter_round_trips_through_the_routing_api_and_rejects_invalid_val
             "/api/routing",
             &json!({
                 "cells": [{
-                    "in_channel": "c0",
+                    "in_channel": "s:bus:0",
                     "out_channel": "motu:0",
                     "gain_db": -6.0,
                     "filter": bad
