@@ -226,3 +226,115 @@ fn full_rate_reaches_minus_100_db() {
         "全速率支路 SINAD 最差实测 {worst:.1} dB，目标 -100 dB"
     );
 }
+/// 多音**联合**最小二乘：同时拟合所有基波的 cos/sin 分量。
+///
+/// 逐个拟合再相减是错的——两个频率在有限窗内通常不正交，先拟合的会把后一个的一部分当成自己的，
+/// 残差就停在 −30 dB 量级（实测），看起来像链在互调，其实是估计器的问题。
+fn fit_multitone(block: &[f64], tones: &[f64], offset: usize) -> Vec<(f64, f64)> {
+    let n = tones.len() * 2;
+    let mut gram = vec![0.0f64; n * n];
+    let mut rhs = vec![0.0f64; n];
+    let basis = |tone: f64, index: usize| {
+        let p = 2.0 * PI * tone * (offset + index) as f64 / FS;
+        (p.cos(), p.sin())
+    };
+    for (index, value) in block.iter().enumerate() {
+        let mut v = vec![0.0f64; n];
+        for (slot, tone) in tones.iter().enumerate() {
+            let (c, s) = basis(*tone, index);
+            v[slot * 2] = c;
+            v[slot * 2 + 1] = s;
+        }
+        for row in 0..n {
+            rhs[row] += value * v[row];
+            for col in 0..n {
+                gram[row * n + col] += v[row] * v[col];
+            }
+        }
+    }
+    // 高斯消元（带部分选主元）。
+    for col in 0..n {
+        let mut pivot = col;
+        for row in col + 1..n {
+            if gram[row * n + col].abs() > gram[pivot * n + col].abs() {
+                pivot = row;
+            }
+        }
+        if pivot != col {
+            for k in 0..n {
+                gram.swap(col * n + k, pivot * n + k);
+            }
+            rhs.swap(col, pivot);
+        }
+        let diag = gram[col * n + col];
+        for k in col..n {
+            gram[col * n + k] /= diag;
+        }
+        rhs[col] /= diag;
+        for row in 0..n {
+            if row == col {
+                continue;
+            }
+            let factor = gram[row * n + col];
+            if factor == 0.0 {
+                continue;
+            }
+            for k in col..n {
+                gram[row * n + k] -= factor * gram[col * n + k];
+            }
+            rhs[row] -= factor * rhs[col];
+        }
+    }
+    (0..tones.len())
+        .map(|slot| (rhs[slot * 2], rhs[slot * 2 + 1]))
+        .collect()
+}
+
+/// 双音 SINAD：所有基波一起从残差里扣除。
+#[test]
+fn dual_tone_sinad_full_rate() {
+    let tones = [100.0f64, 150.0];
+    let latency = {
+        let graph = PlanGraph::compile(&plan(1, 0), &config(), &AdmissionLimits::default())
+            .expect("compile probe");
+        graph.estimated_latency_samples() as u32
+    };
+    let mut graph = PlanGraph::compile(&plan(1, latency), &config(), &AdmissionLimits::default())
+        .expect("compile chain");
+    let mut input = vec![0.0f32; FRAMES * LANES];
+    for frame in 0..FRAMES {
+        let mut value = 0.0f64;
+        for tone in tones {
+            value += (2.0 * PI * tone * frame as f64 / FS).sin() * 0.25;
+        }
+        input[frame * LANES] = value as f32;
+        input[frame * LANES + 1] = value as f32;
+    }
+    let mut output = vec![0.0f32; FRAMES * LANES];
+    graph.process(&input, &mut output);
+    let start = latency as usize + 4096;
+    let end = FRAMES - 4096;
+    let mut summed: Vec<f64> = (start..end)
+        .map(|frame| f64::from(output[frame * LANES]) + f64::from(output[frame * LANES + 1]))
+        .collect();
+    let coefficients = fit_multitone(&summed, &tones, start);
+    let mut signal_power = 0.0f64;
+    for (a, b) in &coefficients {
+        signal_power += (a * a + b * b) / 2.0;
+    }
+    for (index, sample) in summed.iter_mut().enumerate() {
+        let mut model = 0.0f64;
+        for (slot, tone) in tones.iter().enumerate() {
+            let p = 2.0 * PI * tone * (start + index) as f64 / FS;
+            model += coefficients[slot].0 * p.cos() + coefficients[slot].1 * p.sin();
+        }
+        *sample -= model;
+    }
+    let residual_power: f64 = summed.iter().map(|v| v * v).sum::<f64>() / summed.len() as f64;
+    let sinad = 10.0 * (signal_power / residual_power).log10();
+    println!("双音 100+150 Hz 全速率 SINAD = {sinad:.1} dB");
+    assert!(
+        sinad > 100.0,
+        "双音 SINAD 实测 {sinad:.1} dB（越大越好，目标 > 100 dB）"
+    );
+}
