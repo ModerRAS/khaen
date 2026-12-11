@@ -2247,6 +2247,86 @@ mod mechanism_tests {
         println!();
     }
 
+    /// 天花板差距归因：距带限理想值 −28.35 dB 还差 0.77 dB，是结构性还是可调回来的？
+    /// 逐个旋钮单独变：正则、迭代轮数、滤波器尾巴长度。
+    #[test]
+    #[ignore = "慢（多次求解），诊断用"]
+    fn ceiling_gap_attribution() {
+        let dir = std::path::PathBuf::from(DEFAULT_PLANTS_DIR);
+        if !dir.join("plant_0.f64").exists() {
+            eprintln!("跳过：没有 plant 数据 {}", dir.display());
+            return;
+        }
+        let base = LabParams::default();
+        let design_fft = Fft::new(base.nf);
+        let plants = load_plants(&design_fft, &dir, LANE_PHYS.len()).expect("读 plant");
+        let plant_time = plants.time;
+
+        // 同带宽的理想天花板
+        let d0 = base.lookahead_samples();
+        let mut yhat = vec![Cx::new(0.0, 0.0); base.nf];
+        for k in 0..base.nf {
+            let kk = if k <= base.nf / 2 { k } else { base.nf - k };
+            let f = kk as f64 * base.fs / base.nf as f64;
+            let w =
+                crate::dsp::band_window(f, base.band_lo, base.band_hi, base.ramp_lo, base.ramp_hi);
+            if w == 0.0 {
+                continue;
+            }
+            let ph = -(2.0 * std::f64::consts::PI * (k as f64) * (d0 as f64) / base.nf as f64);
+            yhat[k] = Cx::new(ph.cos(), ph.sin()) * (w * LANE_PHYS.len() as f64);
+        }
+        Fft::new(base.nf).inverse(&mut yhat);
+        let ybl: Vec<f64> = yhat.iter().take(base.seg).map(|c| c.re).collect();
+        let ceil = measure(&ybl, &base).0.edc[1];
+        println!();
+        println!("  天花板（同带宽带限理想）= {ceil:.2} dB");
+        println!(
+            "  {:>22} {:>10} {:>10} {:>10}",
+            "变体", "EDC50", "距天花板", "电平dB"
+        );
+
+        let variants: [(&str, f64, usize, usize); 6] = [
+            ("基线 reg1e-3/24轮/tail20480", 1e-3, 24, 20480),
+            ("长尾 tail40960", 1e-3, 24, 40960),
+            ("长尾+60轮", 1e-3, 60, 40960),
+            ("小正则 reg1e-6", 1e-6, 24, 20480),
+            ("大正则 reg1e-2", 1e-2, 24, 20480),
+            ("短尾 tail10240", 1e-3, 24, 10240),
+        ];
+        for (name, reg, iters, tail) in variants {
+            let mut p = base.clone();
+            p.tail = tail;
+            let mut cfg = make_cfg(&p, 100.0, 38.0);
+            cfg.iterations = iters;
+            cfg.reg = reg;
+            let alloc = Allocation {
+                weighting: Weighting::PerLane,
+                support: 1.0,
+                ..Allocation::default()
+            };
+            let sol = match solve_joint_with(&plant_time, &cfg, &alloc) {
+                Ok(v) => v,
+                Err(e) => {
+                    println!("  {name:>22}   求解失败: {e}");
+                    continue;
+                }
+            };
+            let flen = sol.filters[0][0].len();
+            let rows: Vec<Vec<f64>> = (0..sol.filters.len())
+                .map(|j| row_of(&sol.filters, j, flen))
+                .collect();
+            let y = total_response(&plant_time, &rows, p.seg).expect("预测响应");
+            let e50 = measure(&y, &p).0.edc[1];
+            println!(
+                "  {name:>22} {e50:>10.2} {:>10.2} {:>10.2}",
+                e50 - ceil,
+                sol.level_db
+            );
+        }
+        println!();
+    }
+
     /// 真实内容形态下到底要多少峰值余量？
     /// 上界是 Σ|h|（5-9 dB），下界是 max|H(f)|（0 dB）；真实音乐落在两者之间，
     /// 这里用四类合成信号把区间收窄：稳态正弦、多正弦、滤波噪声、衰减脉冲。
