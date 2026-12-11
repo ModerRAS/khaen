@@ -85,6 +85,12 @@ const messages = {
     setLowCut: 'Set low cut',
     setHighCut: 'Set high cut',
     filterTwinHint: 'Use the same type and order on the counterpart cell (LR4 with LR4 is flat; LR4 with BW4 dips at the crossover). This is only a hint; the other cell is never changed for you.',
+    setFilter: 'Set filter',
+    filterKind: 'Kind',
+    filterAlgo: 'Algorithm',
+    filterTaps: 'Taps',
+    filterSave: 'Save',
+    filterBack: 'Back',
     roleUnassigned: 'unassigned',
     readbackMismatch: 'readback differs from expectation: {count} cell(s) did not take effect as written (the daemon accepted it but the readback matrix shows another value; the draft is kept so you can retry).'
   },

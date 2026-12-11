@@ -42,11 +42,13 @@ const error = ref<string | null>(null)
 const applying = ref(false)
 const openStreams = ref(new Set<string>())
 
-/** 交点滤波（daemon 契约 2026-12-11）：kind=low_cut|high_cut，hz，filter_type 与现有 hpf_type 同域。 */
+/** 交点滤波（daemon 契约更正版）：kind、hz、filter_type 与现有 hpf_type 同域、mode=iir|fir、taps 仅 FIR。 */
 interface CellFilter {
   kind: 'low_cut' | 'high_cut'
   hz: number
   filter_type: string
+  mode: 'iir' | 'fir'
+  taps?: number | null
 }
 
 interface PendingCell {
@@ -58,7 +60,10 @@ interface PendingCell {
   filter?: CellFilter | null
 }
 
-const FILTER_KINDS = ['LR2', 'LR4', 'LR8', 'BW1', 'BW2', 'BW4', 'BUT6', 'BUT8'] as const
+/** 算法下拉：IIR 家族 + FIR（FIR 用 LR4 的幅度目标，mode=fir + taps）。 */
+const FILTER_ALGOS = ['LR2', 'LR4', 'BW2', 'BW4', 'FIR'] as const
+const FIR_TYPE = 'LR4'
+const DEFAULT_TAPS = 1024
 const FILTER_CACHE_KEY = ['khaen', 'filters', 'v2', 'routing'].join('.')
 const appliedFilters = ref(new Map<string, CellFilter>())
 
@@ -68,7 +73,9 @@ function readFilter(value: unknown): CellFilter | null {
   if (record.kind !== 'low_cut' && record.kind !== 'high_cut') return null
   if (typeof record.hz !== 'number' || !Number.isFinite(record.hz)) return null
   if (typeof record.filter_type !== 'string' || record.filter_type.length === 0) return null
-  return { kind: record.kind, hz: record.hz, filter_type: record.filter_type }
+  const mode = record.mode === 'fir' ? 'fir' : 'iir'
+  const taps = typeof record.taps === 'number' && Number.isFinite(record.taps) ? record.taps : null
+  return { kind: record.kind, hz: record.hz, filter_type: record.filter_type, mode, taps }
 }
 
 function serverFilter(input: string, output: string): CellFilter | null {
@@ -89,13 +96,14 @@ function cellFilter(input: string, output: string): CellFilter | null {
 function filterMark(input: string, output: string): string {
   const filter = cellFilter(input, output)
   if (filter === null) return ''
-  return (filter.kind === 'low_cut' ? '↓' : '↑') + String(Math.round(filter.hz))
+  return (filter.kind === 'low_cut' ? '↓' : '↑') + String(Math.round(filter.hz)) + (filter.mode === 'fir' ? '·F' : '')
 }
 
 function filterTitle(input: string, output: string): string {
   const filter = cellFilter(input, output)
   if (filter === null) return ''
-  return t(filter.kind === 'low_cut' ? 'routingV2.lowCut' : 'routingV2.highCut') + ' ' + String(filter.hz) + ' Hz · ' + filter.filter_type
+  const algo = filter.mode === 'fir' ? 'FIR · ' + filter.filter_type + (filter.taps === null || filter.taps === undefined ? '' : ' · ' + String(filter.taps) + ' taps') : filter.filter_type
+  return t(filter.kind === 'low_cut' ? 'routingV2.lowCut' : 'routingV2.highCut') + ' ' + String(filter.hz) + ' Hz · ' + algo
 }
 
 function persistAppliedFilters(): void {
@@ -367,10 +375,11 @@ const changeItems = computed(() => {
     })
     if (cell.filter !== undefined) {
       const before = serverFilter(cell.in_channel, cell.out_channel)
-      const describe = (value: CellFilter | null): string =>
-        value === null
-          ? t('common.dash')
-          : (value.kind === 'low_cut' ? t('routingV2.lowCut') : t('routingV2.highCut')) + ' ' + String(value.hz) + ' Hz · ' + value.filter_type
+      const describe = (value: CellFilter | null): string => {
+        if (value === null) return t('common.dash')
+        const algo = value.mode === 'fir' ? 'FIR · ' + value.filter_type + (value.taps === null || value.taps === undefined ? '' : ' · ' + String(value.taps) + ' taps') : value.filter_type
+        return (value.kind === 'low_cut' ? t('routingV2.lowCut') : t('routingV2.highCut')) + ' ' + String(value.hz) + ' Hz · ' + algo
+      }
       const same = JSON.stringify(before) === JSON.stringify(cell.filter)
       if (!same) {
         items.push({ key: key + '.filter', label: outLabel, from: describe(before), to: describe(cell.filter) })
@@ -532,23 +541,39 @@ function menuSetGain(gain: number): void {
   markDraft({ in_channel: target.input, out_channel: target.output, gain_db: gain, connected: true })
 }
 
+const menuStage = ref<'menu' | 'editor'>('menu')
+const menuKind = ref<'low_cut' | 'high_cut'>('low_cut')
 const menuHz = ref<string>('')
-const menuType = ref<string>('LR4')
+const menuAlgo = ref<string>('LR4')
+const menuTaps = ref<string>(String(DEFAULT_TAPS))
 
 function openMenuFilterState(): void {
   const target = menu.value
+  menuStage.value = 'menu'
   if (target === null) return
   const filter = cellFilter(target.input, target.output)
+  menuKind.value = filter?.kind ?? 'low_cut'
   menuHz.value = filter === null ? '' : String(filter.hz)
-  menuType.value = filter === null ? 'LR4' : filter.filter_type
+  menuAlgo.value = filter === null ? 'LR4' : filter.mode === 'fir' ? 'FIR' : filter.filter_type
+  menuTaps.value = String(filter?.taps ?? DEFAULT_TAPS)
 }
 
-/** 右键菜单「设置低切 / 设置高切」：只提示类型要配对，不自动改别的格子。 */
-function menuApplyFilter(kind: 'low_cut' | 'high_cut'): void {
+function menuOpenFilterEditor(): void {
+  menuStage.value = 'editor'
+}
+
+/** 编辑器保存：类型/频率/算法三样分开选；FIR 才带 taps；只提示配对，不自动改别的格子。 */
+function menuSaveFilter(): void {
   const target = menu.value
   if (target === null) return
   const hz = Number(menuHz.value)
   if (!Number.isFinite(hz) || hz <= 0) {
+    ElMessage.error(t('routingV2.filterInvalidNumber'))
+    return
+  }
+  const isFir = menuAlgo.value === 'FIR'
+  const taps = isFir ? Number(menuTaps.value) : null
+  if (isFir && (!Number.isFinite(taps) || taps === null || taps <= 0)) {
     ElMessage.error(t('routingV2.filterInvalidNumber'))
     return
   }
@@ -558,12 +583,17 @@ function menuApplyFilter(kind: 'low_cut' | 'high_cut'): void {
     out_channel: target.output,
     gain_db: current.gain ?? 0,
     connected: current.connected,
-    filter: { kind, hz, filter_type: menuType.value }
+    filter: {
+      kind: menuKind.value,
+      hz,
+      filter_type: isFir ? FIR_TYPE : menuAlgo.value,
+      mode: isFir ? 'fir' : 'iir',
+      taps: isFir ? taps : null
+    }
   })
   menu.value = null
   ElMessage.info(t('routingV2.filterTwinHint'))
 }
-
 function menuClearFilter(): void {
   const target = menu.value
   if (target === null) return
@@ -831,17 +861,38 @@ onBeforeUnmount(() => {
       @click.stop
     >
       <div class="ctxfilter">
-        <div class="row">
-          <span>{{ t('routingV2.freqHz') }}</span>
-          <input v-model="menuHz" type="number" min="0" step="1" placeholder="Hz" />
-          <select v-model="menuType"><option v-for="kind in FILTER_KINDS" :key="kind" :value="kind">{{ kind }}</option></select>
-        </div>
-        <div class="row actions">
-          <button type="button" @click="menuApplyFilter('low_cut')">{{ t('routingV2.setLowCut') }}</button>
-          <button type="button" @click="menuApplyFilter('high_cut')">{{ t('routingV2.setHighCut') }}</button>
+        <template v-if="menuStage === 'menu'">
+          <button type="button" class="primary" @click="menuOpenFilterEditor">{{ t('routingV2.setFilter') }}…</button>
           <button type="button" @click="menuClearFilter">{{ t('routingV2.filterClear') }}</button>
-        </div>
-        <p class="hint">{{ t('routingV2.filterTwinHint') }}</p>
+        </template>
+        <template v-else>
+          <div class="row">
+            <span>{{ t('routingV2.filterKind') }}</span>
+            <select v-model="menuKind">
+              <option value="low_cut">{{ t('routingV2.lowCut') }}</option>
+              <option value="high_cut">{{ t('routingV2.highCut') }}</option>
+            </select>
+          </div>
+          <div class="row">
+            <span>{{ t('routingV2.freqHz') }}</span>
+            <input v-model="menuHz" type="number" min="0" step="1" placeholder="Hz" />
+          </div>
+          <div class="row">
+            <span>{{ t('routingV2.filterAlgo') }}</span>
+            <select v-model="menuAlgo">
+              <option v-for="algo in FILTER_ALGOS" :key="algo" :value="algo">{{ algo }}</option>
+            </select>
+          </div>
+          <div v-if="menuAlgo === 'FIR'" class="row">
+            <span>{{ t('routingV2.filterTaps') }}</span>
+            <input v-model="menuTaps" type="number" min="1" step="1" />
+          </div>
+          <p class="hint">{{ t('routingV2.filterTwinHint') }}</p>
+          <div class="row actions">
+            <button type="button" class="primary" @click="menuSaveFilter">{{ t('routingV2.filterSave') }}</button>
+            <button type="button" @click="menuStage = 'menu'">{{ t('routingV2.filterBack') }}</button>
+          </div>
+        </template>
       </div>
       <button type="button" @click="menuDisconnect">{{ t('routingV2.menuDisconnect') }}</button>
       <button type="button" @click="menuSetGain(0)">{{ t('routingV2.menuZero') }}</button>
