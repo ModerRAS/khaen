@@ -1608,37 +1608,70 @@ pub fn analyze_recording(
 /// 只认 .wav 会让窗口里的对比指令直接读不到文件。
 fn find_recording(dir: &Path, scheme: &str) -> Option<PathBuf> {
     const EXTS: [&str; 3] = ["wav", "raw", "f64"];
-    // 1) 精确 <scheme>.<ext>
-    for ext in EXTS {
-        let p = dir.join(format!("{scheme}.{ext}"));
-        if p.exists() {
-            return Some(p);
+    // 优先级：(名字匹配度, 扩展名偏好)，越小越优先。
+    // 名字匹配度：0=文件名正好是方案名；1=含 umik（measure 的麦克风产物）；2=含方案名。
+    // 必须排除 _motu：measure 会同时写 <tag>_motu.raw（22 声道输出），
+    // 当录音读进来会得到完全错误的结果，而 'm' < 'u' 的字典序会让它排在前面——
+    // 这是会静默出错的一类 bug，宁可不给也不能给错。
+    let mut cands: Vec<(u8, u8, PathBuf)> = Vec::new();
+    for e in std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()) {
+        let p = e.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("motu") {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let Some(ext_rank) = EXTS.iter().position(|x| *x == ext) else {
+            continue;
+        };
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        // 注意：umik 也必须同时包含方案名，否则一个方案的录音会被所有方案共用。
+        let rank = if stem.eq_ignore_ascii_case(scheme) {
+            0u8
+        } else if lower.contains("umik") && lower.contains(scheme) {
+            1
+        } else if lower.contains(scheme) {
+            2
+        } else {
+            continue;
+        };
+        cands.push((rank, ext_rank as u8, p));
+    }
+    cands.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| a.2.cmp(&b.2)));
+    cands.into_iter().next().map(|t| t.2)
+}
+
+/// 某个方案是否只找到了 MOTU 输出（22 声道）而没有麦克风录音。
+/// 用于给出准确原因，而不是笼统地说「缺录音」。
+fn only_motu_files(dir: &Path, scheme: &str) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut has_motu = false;
+    let mut has_mic = false;
+    for e in rd.filter_map(|e| e.ok()) {
+        let p = e.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.contains(scheme) {
+            continue;
+        }
+        if lower.contains("motu") {
+            has_motu = true;
+        } else if lower.contains("umik") || lower.ends_with(".wav") || lower.ends_with(".f64") {
+            has_mic = true;
         }
     }
-    // 2) 退一步：文件名里**包含** scheme 的音频文件（例如 tool 自己导出的
-    //    joint-pl-100_umik.raw / 20261214_joint-pl-100.wav）。
-    //    操作员不必手工改名，减少窗口里错一次的机会。
-    let mut hits: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            let ext = p
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            EXTS.contains(&ext.as_str())
-        })
-        .filter(|p| {
-            p.file_name()
-                .and_then(|s| s.to_str())
-                .map(|nm| nm.contains(scheme))
-                .unwrap_or(false)
-        })
-        .collect();
-    hits.sort();
-    hits.into_iter().next()
+    has_motu && !has_mic
 }
 
 fn compare_usage() -> String {
@@ -1650,6 +1683,7 @@ fn compare_usage() -> String {
         "",
         "  录音必须与 bench 的扫频一致：一整段 25 s 对数扫频，五路同播。",
         "  支持 <scheme>.wav / .raw（UMIK S24_3LE）/ .f64，按这个顺序找。",
+        "  measure 的 <tag>_motu.raw 是 22 声道输出，会被排除：拿它当录音得到的是错数。",
         "",
         "  录音太短（扣掉扫频后不足一个评价窗）会**拒绝出数**并标 REJECTED：",
         "  补零会让尾部看起来消失，EDC 假性偏好，宁可拒绝也不给错数。",
@@ -1716,11 +1750,16 @@ pub fn compare(data_dir: &Path, rest: &[String]) -> Result<i32> {
             .map(|v| format!("{v:.3}"))
             .unwrap_or_else(|| "-".into());
         if !wav.exists() {
+            let reason = if only_motu_files(&rec_dir, scheme) {
+                "只有 MOTU 输出（22 声道），没有麦克风录音"
+            } else {
+                "缺录音"
+            };
             println!(
-                "{scheme:<22} {p50s:>10} {:>10} {:>8} {pedts:>9} {:>9} {:>8}  NOT_RUN",
+                "{scheme:<22} {p50s:>10} {:>10} {:>8} {pedts:>9} {:>9} {:>8}  NOT_RUN：{reason}",
                 "-", "-", "-", "-"
             );
-            rows.push(json!({"scheme": scheme, "status": "NOT_RUN", "reason": "缺录音"}));
+            rows.push(json!({"scheme": scheme, "status": "NOT_RUN", "reason": reason}));
             continue;
         }
         let mic = io::read_audio(&wav).with_context(|| format!("读录音 {}", wav.display()))?;
@@ -1885,6 +1924,41 @@ mod compare_tests {
             d
         );
     }
+    /// 录音查找：必须选麦克风文件，绝不能把 measure 的 MOTU 输出当录音。
+    /// 字典序 `_motu` < `_umik`，所以「直接取第一个」这种实现会静默读错文件。
+    #[test]
+    fn find_recording_prefers_mic_and_skips_motu() {
+        let dir = std::env::temp_dir().join("khaen_find_rec_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建目录");
+        std::fs::write(dir.join("joint-pl-100_motu.raw"), b"x").expect("写 motu");
+        std::fs::write(dir.join("joint-pl-100_umik.raw"), b"y").expect("写 umik");
+        // 别的方案的录音不能被当成这个方案的（否则 7 行会读到同一个文件）
+        std::fs::write(dir.join("joint-pl-200_umik.raw"), b"z").expect("写别的方案");
+        let got = find_recording(&dir, "joint-pl-100").expect("应找到麦克风录音");
+        let nm = got.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        assert!(nm.contains("umik"), "必须选麦克风文件，实际选了 {nm}");
+        assert!(
+            nm.contains("joint-pl-100"),
+            "不能选到别的方案的文件，实际选了 {nm}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir2 = std::env::temp_dir().join("khaen_find_rec_motu");
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).expect("建目录");
+        std::fs::write(dir2.join("joint-pl-100_motu.raw"), b"x").expect("写 motu");
+        assert!(
+            find_recording(&dir2, "joint-pl-100").is_none(),
+            "只有 MOTU 输出时必须找不到，不能拿它当录音"
+        );
+        assert!(
+            only_motu_files(&dir2, "joint-pl-100"),
+            "应能识别出只有 MOTU"
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
     /// 录音太短必须拒绝，不能补零后给出好看的数字（宁可拒绝，不许静默降级）。
     #[test]
     fn short_recording_is_rejected() {
