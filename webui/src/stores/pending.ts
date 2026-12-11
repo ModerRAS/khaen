@@ -78,12 +78,26 @@ function orderIndex(key: string): number {
 
 /** 最近一次应用结果（半成功要留痕，不能只靠 toast；关掉弹窗后仍可在顶栏看到）。 */
 const LAST_RESULT_KEY = 'khaen.lastResult.v1'
-export const lastApplyNotice = ref<string | null>(window.localStorage.getItem(LAST_RESULT_KEY))
+function readLastResult(): string | null {
+  if (typeof window === 'undefined') return null
+  try {
+    return window.localStorage.getItem(LAST_RESULT_KEY)
+  } catch {
+    return null
+  }
+}
+
+export const lastApplyNotice = ref<string | null>(readLastResult())
 
 export function setLastApplyNotice(text: string | null): void {
   lastApplyNotice.value = text
-  if (text === null) window.localStorage.removeItem(LAST_RESULT_KEY)
-  else window.localStorage.setItem(LAST_RESULT_KEY, text)
+  if (typeof window === 'undefined') return
+  try {
+    if (text === null) window.localStorage.removeItem(LAST_RESULT_KEY)
+    else window.localStorage.setItem(LAST_RESULT_KEY, text)
+  } catch {
+    // localStorage 不可用（隐私模式）时只保留内存态
+  }
 }
 
 /** 应用进行中：页面据此锁住编辑（禁止改一个正在应用的层）。 */

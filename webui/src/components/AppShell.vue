@@ -44,6 +44,7 @@ import { isStatusStale } from '@/api/status'
 import { loadReleaseVersion, releaseVersionState } from '@/stores/version'
 
 import { applyAllPending, discardAllPending, lastApplyNotice, pendingApplying, pendingCount, pendingGroups, setLastApplyNotice } from '@/stores/pending'
+import { liveLabel, startLiveStream } from '@/stores/live'
 const { t } = useI18n({ useScope: 'global' })
 const route = useRoute()
 const router = useRouter()
@@ -216,12 +217,17 @@ function reloadPage(): void {
   window.location.reload()
 }
 
+let disposeLive: (() => void) | null = null
+
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   // 顶栏/侧栏版本号 = release 版本（来自匿名 /healthz；失败保持「—」，绝不拿 webui 版本冒充）。
   void loadReleaseVersion()
   // 能力快照预热（GET /api/meta）：页面首屏即可按真实能力渲染入口；失败保持 unknown 由页面标注。
   void ensureMeta()
+
+  // 实时数字（SSE /api/events）：只补充会变的计数；断线由浏览器重连，UI 只提示。
+  disposeLive = startLiveStream()
 
   lastSeenVersion = releaseVersionState.version
   pollTimer = window.setInterval(() => {
@@ -230,6 +236,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  disposeLive?.()
+  disposeLive = null
   if (pollTimer !== null) {
     window.clearInterval(pollTimer)
     pollTimer = null
@@ -434,6 +442,8 @@ async function discardAll(): Promise<void> {
       </div>
       <div class="app-content">
         <!-- 页面状态跨页保留：草稿要能在「未应用的改动」里累积（同页回来不丢输入） -->
+        <p v-if="liveLabel === 'offline'" class="live-note" role="status">{{ t('pending.liveOffline') }}</p>
+        <p v-else-if="liveLabel === 'paused'" class="live-note paused" role="status">{{ t('pending.livePaused') }}</p>
         <p v-if="lastApplyNotice" class="apply-notice" role="status">
           {{ lastApplyNotice }}
           <button type="button" class="notice-close" @click="setLastApplyNotice(null)">×</button>
@@ -452,6 +462,8 @@ async function discardAll(): Promise<void> {
 </template>
 
 <style scoped>
+.live-note { margin: 0 0 8px; padding: 6px 10px; border-radius: 8px; border: 1px solid rgba(248,113,113,.35); background: rgba(248,113,113,.12); color: #f87171; font-size: 12px; }
+.live-note.paused { border-color: rgba(251,191,36,.35); background: rgba(251,191,36,.12); color: #fbbf24; }
 .apply-notice { margin: 0 0 10px; padding: 8px 12px; border-radius: 8px; border: 1px solid rgba(251,191,36,.35); background: rgba(251,191,36,.12); color: #fbbf24; font-size: 12px; display: flex; gap: 8px; align-items: center; }
 .notice-close { margin-left: auto; background: none; border: 0; color: inherit; cursor: pointer; font-size: 14px; line-height: 1; }
 .page-lock.locked :deep(*) { pointer-events: none; }

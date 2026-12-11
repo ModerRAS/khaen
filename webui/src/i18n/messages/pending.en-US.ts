@@ -13,6 +13,8 @@ const messages = {
     partial: 'applied {applied}/{total} groups; {group} failed: {reason}',
     done: 'applied {count} group(s)',
     locked: 'Applying — hold edits; changing a layer midway desyncs it from the groups already applied.',
+      livePaused: 'pending drafts: live numbers are paused so edits are not pushed back',
+      liveOffline: 'live data disconnected (numbers stay at the last values; the browser reconnects automatically)',
     discarded: 'discarded all changes'
   }
 }

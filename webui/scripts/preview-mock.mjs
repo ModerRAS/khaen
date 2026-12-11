@@ -285,6 +285,34 @@ const server = createServer(async (request, response) => {
     json(response, API[url.pathname])
     return
   }
+  // GET /api/events（SSE，daemon 0.1.97）：每秒一帧 event: status，data = /api/status 同构 JSON
+  if (url.pathname === '/api/events' && request.method === 'GET') {
+    response.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive'
+    })
+    response.write(': connected\n\n')
+    let tick = 0
+    const frameTimer = setInterval(() => {
+      tick += 1
+      const base = API['/api/status']
+      const frame = JSON.parse(JSON.stringify(base))
+      // 让「会变的数字」确实在跳：blocks 递增、偶发 underrun/xrun 计数增加
+      if (frame.output && typeof frame.output.blocks === 'number') frame.output.blocks += tick
+      if (frame.input && typeof frame.input.blocks === 'number') frame.input.blocks += tick
+      if (tick % 7 === 0 && frame.output && typeof frame.output.xruns === 'number') frame.output.xruns += 1
+      response.write('event: status\ndata: ' + JSON.stringify(frame) + '\n\n')
+    }, 1000)
+    const heartbeat = setInterval(() => response.write(': ping\n\n'), 15000)
+    const stop = () => {
+      clearInterval(frameTimer)
+      clearInterval(heartbeat)
+    }
+    request.on('close', stop)
+    response.on('close', stop)
+    return
+  }
   // GET /api/plan/{sha256}（T284）：只认 64 位小写十六进制，字节原样返回
   const planMatch = /^\/api\/plan\/([0-9a-f]{64})$/.exec(url.pathname)
   if (planMatch && request.method === 'GET') {

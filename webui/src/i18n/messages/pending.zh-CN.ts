@@ -13,6 +13,8 @@ const messages = {
     partial: '已应用 {applied}/{total} 组，{group} 失败：{reason}',
     done: '已应用 {count} 组改动',
     locked: '正在应用，先别改；改到一半会和已应用的组对不上。',
+      livePaused: '有未应用草稿：实时数字暂停推送，避免把你正在改的字段推回去',
+      liveOffline: '实时数据已断开（数字停在最后一次；浏览器会自动重连）',
     discarded: '已放弃全部改动'
   }
 }
