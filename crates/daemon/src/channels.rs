@@ -1204,7 +1204,36 @@ fn profile_role_fields(
 ) -> (Value, Value) {
     let current = state.audio_profile().current();
     let profile = match current {
-        CurrentProfile::Default { .. } => AudioProfile::default(),
+        // 没存过 profile 时**按当前通道模型派生**，不再吐 2.0 默认。
+        // 同 T314 的 `/api/audio-profile`：模型里明明是 Ls/Rs/Tfl/Tfr/Sub，
+        // 回读却给 L/R，用户会以为角色丢了。派生不出来的字段由 from_model_with_reasons
+        // 逐项给出原因（进 reasons），不静默。
+        CurrentProfile::Default { .. } => {
+            let snapshot = state.model().snapshot();
+            if let Some(error) = snapshot.error {
+                reasons.insert(
+                    "speaker_roles".to_string(),
+                    format!(
+                        "the channel model could not be read ({error}); falling back to the 2.0 default (L/R), which is not a readback of applied roles"
+                    ),
+                );
+                AudioProfile::default()
+            } else if !snapshot.exists || snapshot.model.channels.is_empty() {
+                reasons.insert(
+                    "speaker_roles".to_string(),
+                    "no channel model has been written yet, so the profile falls back to the 2.0 default (L/R); this is not a readback of applied roles"
+                        .to_string(),
+                );
+                AudioProfile::default()
+            } else {
+                let (derived, model_reasons) =
+                    AudioProfile::from_model_with_reasons(&snapshot.model);
+                for (field, reason) in model_reasons {
+                    reasons.insert(format!("speaker_roles.{field}"), reason);
+                }
+                derived
+            }
+        }
         CurrentProfile::Saved(saved) => saved.profile,
         CurrentProfile::Unreadable { reason } => {
             reasons.insert("speaker_roles".to_string(), reason.clone());
