@@ -4,7 +4,7 @@
 > 零外部依赖（纯 `std`），只服务离线确定性仿真夹具：加载/校验、跨语言重渲染对拍、频带指标。
 > 它不读音频设备、不参与实时路径；其产物一律标注 `SIMULATED`，不得当作实测。
 
-权威参考：`C:/WorkSpace/CSharp/RoomForge/src/AudioOptimizer.Simulation/{RoomModel,ImageSourceMethod,ShoeboxRir,VirtualRoom}.cs`
+权威参考：内部 C# 实现 `RoomForge`（不在本仓库）的 `RoomModel` / `ImageSourceMethod` / `ShoeboxRir` / `VirtualRoom`
 与 `AudioOptimizer.Optimization/SpatialMetrics.cs`。本 crate 与 C# 实现同序同式（坐标/墙命中/反射系数幂次/
 1r 标定/线性插值放置），差异仅限文档化的「固定长度渲染」与「f32 WAV 量化」。
 

@@ -60,7 +60,7 @@
 
 | 项 | 实测值 |
 | --- | --- |
-| 主机 | AoipDSP / 192.168.63.222 / Linux 6.12.117+deb13-rt-amd64 |
+| 主机 | AoipDSP / 192.0.2.222 / Linux 6.12.117+deb13-rt-amd64 |
 | 声卡 | card0 `UltraLitemk5`（MOTU UltraLite-mk5，USB 高速）；card1 `U18dB`（miniDSP Umik-1，测量麦）；card2 `HID`；card3 `PCH`；card4 `RAVENNA`（Merging） |
 | MOTU PCM | `hw:CARD=UltraLitemk5,DEV=0`，S24_3LE / 22 声道 / 48000 Hz / period 6000 / buffer 24000；采样时刻 **RUNNING** |
 | 当前占用 | v1 `prod_bridge.py`（PID 932650）+ `aplay -D motulow16 -f S24_3LE -c 16 -r 48000`（PID 932654）+ `arecord -D plughw:RAVENNA`（PID 932657）；已连续运行约 7.5 小时 |

@@ -284,8 +284,9 @@ mod tests {
     fn bandpass_long_signal_peak_stays_near_start() {
         // Python：filt_ir.npy 带限后峰在 1004（原峰 1000，偏移 4 点）。
         // 长信号走 FFT 卷积分支，这条测试钉住它和直接卷积给出同一结果。
-        let path = r"C:/WorkSpace/Audio/tmp/_lead/decay/filt_ir.npy";
-        let Ok(raw) = std::fs::read(path) else {
+        let path = std::env::var("KHAEN_PARITY_IR")
+            .unwrap_or_else(|_| "lab-data/decay/filt_ir.npy".to_string());
+        let Ok(raw) = std::fs::read(&path) else {
             eprintln!("跳过：{path} 不存在");
             return;
         };

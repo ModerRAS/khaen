@@ -22,7 +22,7 @@
 //!   需要出声的动作一律由 khaen-sound 的 gate 逻辑决定（见 crates/sound-tool/src/gate.rs）。
 //!   lab 子命令的职责边界就是：算系数、造 WAV、解析已有录音、出报告。
 //!
-//! 数值口径以 lowlab（C:\WorkSpace\Audio\tmp\_lead\lowlab）为准，验收基线见 cli::SELFCHECK。
+//! 数值口径以 lowlab（本地实验区，不入库）为准，验收基线见 cli::SELFCHECK。
 
 pub mod cfg;
 pub mod cli;

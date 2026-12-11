@@ -123,7 +123,7 @@ test('createAes67Api GET parses SAP sessions and keeps profile_error', async () 
       reason: null,
       sessions: [
         {
-          key: '192.168.63.63:1a2b',
+          key: '192.0.2.63:1a2b',
           name: 'NSP 8ch',
           sdp_sha256: 'b'.repeat(64),
           received_ms: 12,

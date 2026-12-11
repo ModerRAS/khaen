@@ -63,7 +63,7 @@ fn main() {
     let ir_path = args
         .get(2)
         .cloned()
-        .unwrap_or_else(|| r"C:/WorkSpace/Audio/tmp/_lead/decay/filt_ir.npy".to_string());
+        .unwrap_or_else(|| "lab-data/decay/filt_ir.npy".to_string());
     let root = load(&ref_path).expect("load reference");
     let hc = load_npy_f64(&ir_path).expect("load IR");
     let mut report = Report::new();

@@ -1,7 +1,7 @@
 //! Read-only JSON snapshot of the datastore mirror.
 //!
 //! Shape matches the device-side reference client's --save output so snapshots
-//! are directly comparable with C:\\WorkSpace\\Audio\\tmp\\cuemix-baseline.json:
+//! are directly comparable with a `--save` snapshot taken from the device:
 //!   {"meta": {...}, "values": {"kName": [values...]}}
 
 use std::collections::BTreeMap;

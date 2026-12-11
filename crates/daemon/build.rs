@@ -1,7 +1,7 @@
 //! 构建脚本：把仓库根 `webui/dist`（Vue 控制台构建产物）编成 daemon 的内嵌静态资源表。
 //!
 //! - dist 位置相对 `CARGO_MANIFEST_DIR`（`crates/daemon`）：`../../webui/dist`，即仓库根
-//!   `webui/dist`（Windows 上为 `C:\WorkSpace\Audio\khaen\webui\dist`）。
+//!   `webui/dist`。
 //! - `webui/dist` **不再入库**（2026-12-10 起，见仓库根 `.gitignore`）：它由
 //!   `cargo xtask ui` 或 CI 在编译前生成，本脚本只读、不生成。
 //! - 生成 `$OUT_DIR/webui_assets_table.rs`：`(url_path, content_type, bytes)` 表，bytes 用

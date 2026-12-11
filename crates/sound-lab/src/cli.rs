@@ -2353,7 +2353,7 @@ mod tests {
                 return Some(p);
             }
         }
-        let d = std::path::PathBuf::from(r"C:\WorkSpace\Audio\tmp\_lead\out");
+        let d = std::path::PathBuf::from("lab-data/out");
         if d.join("plant_0.f64").exists() {
             return Some(d);
         }

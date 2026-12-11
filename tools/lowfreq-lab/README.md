@@ -7,6 +7,8 @@
 
 ## 输入（不放仓库，需自行准备）
 
+数据目录默认 `./lab-data/`（`src/main.rs` 顶部 `ROOT` / `DATA`），也可直接改成自己的路径。
+
 - `sweep_dec2.npy`：48 kHz 扫频（npy float64 一维）
 - `data/ch7.f64`：低音炮通道实测冲激响应（或任意单通道 plant）
 - 录音：`khaen-sound measure` 写出的 S24_3LE 裸文件

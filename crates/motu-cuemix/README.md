@@ -32,7 +32,7 @@
 
 ## 主输出音量键与静音键：证据与结论
 
-基线快照 `C:\WorkSpace\Audio\tmp\cuemix-baseline.json`（2498 值，`authenticated=true`，model `UL5L`）与 2026-11-26 的两次对照快照：
+基线快照（本地采集、不入库；`cuemix-baseline.json`，2498 值，`authenticated=true`，model `UL5L`）与 2026-11-26 的两次对照快照：
 
 | 键（datastore） | id | 类型 | 基线值 | 语义结论 |
 | --- | --- | --- | --- | --- |
@@ -110,7 +110,7 @@ volume: target -6.00 dB (0.501187 (-6.02 dB))
 
 ## 参考实现说明（只读参考，未修改）
 
-- 属性表与协议来自设备上 `/usr/local/lib/tspi/cuemix_client.py`（scp 到 `C:\WorkSpace\Audio\tmp\cuemix_client.py` 阅读）。
+- 属性表与协议来自设备上 `/usr/local/lib/tspi/cuemix_client.py`（scp 到本地临时目录阅读）。
 - NOTE(legacy-defect)：参考脚本 `parse_rsa_public_key_pem` 解包 DER 时把 `_der_tlv` 的返回顺序弄反（`spki, _, _ = _der_tlv(...)` 拿到的是 tag 而不是内容），该认证路径实际不可用；这也解释了它从未在设备上被验证。本库按标准 SPKI 解析（同时兼容 PKCS#1 `BEGIN RSA PUBLIC KEY`）。
 - 设备是否真的启用控制网密码、公钥具体编码（SPKI/PKCS#1）属于 NOT_RUN，需要 lead 在 N150 上用 `KHAEN_CUEMIX_PASSWORD=... khaen-motu info` 验证。
 

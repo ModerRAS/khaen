@@ -8,9 +8,9 @@
 //!
 //! # 数据来源
 //!
-//! - `C:/WorkSpace/Audio/tmp/_lead/mimo/H_sim.npz`：9 点 x 6 喇叭 x 983 bin，
+//! - `mimo/H_sim.npz`（本地实验区，不入库）：9 点 x 6 喇叭 x 983 bin，
 //!   df = 0.183105 Hz（fs=48 kHz 时 nfft = 2^18）。当天多个脚本共用的仿真 plant。
-//! - `C:/WorkSpace/Audio/tmp/_lead/decay/filt_ir.npy`：真实测量的滤波 IR（432000 点 @48 kHz）。
+//! - `decay/filt_ir.npy`（本地实验区，不入库）：真实测量的滤波 IR（432000 点 @48 kHz）。
 //!
 //! 输入 `python_dump.json` 由 `parity/py_dump.py` 生成。
 //!

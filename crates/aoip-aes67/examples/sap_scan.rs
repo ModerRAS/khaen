@@ -3,7 +3,7 @@
 //! 用法：
 //!
 //! ```text
-//! cargo run -p khaen-aoip-aes67 --example sap_scan -- --interface 192.168.63.94 --seconds 40
+//! cargo run -p khaen-aoip-aes67 --example sap_scan -- --interface <本机网卡地址> --seconds 40
 //! ```
 
 use std::env;

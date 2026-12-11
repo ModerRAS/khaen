@@ -18,8 +18,8 @@ const PRE: usize = 960; // 20 ms：窗起点在直达声之前
 const NF: usize = 1 << 19;
 
 const FADE_END: f64 = 400.0;   // 淡出终点：越宽时域越平、但校正越少
-const ROOT: &str = "C:/WorkSpace/Audio/tmp/_lead";
-const DATA: &str = "C:/WorkSpace/Audio/tmp/_lead/lookahead_core/data";
+const ROOT: &str = "lab-data";
+const DATA: &str = "lab-data/lookahead_core/data";
 
 fn prep() {
     let sweep = read_npy_f64(&format!("{}/sweep_dec2.npy", ROOT));

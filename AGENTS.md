@@ -1,11 +1,11 @@
 # AGENTS.md —— khaen 仓库内的工作协议
 
 > 本文件是**任何 agent 在本仓库动手前必读**的统一规则。lead 派活时只需要给「任务 + 写范围 + 验收判据」，
-> 通用纪律不再逐条复述。与上级目录 `C:\WorkSpace\Audio\AGENTS.md` 冲突时，以本文件为准（更具体）。
+> 通用纪律不再逐条复述。与上一级目录的 `AGENTS.md` 冲突时，以本文件为准（更具体）。
 
 ## 1. 仓库与分支
 
-- 仓库：`C:\WorkSpace\Audio\khaen`，远端 `https://github.com/ModerRAS/khaen`，工作分支 **main**。
+- 仓库：本目录（`khaen`），远端 `https://github.com/ModerRAS/khaen`，工作分支 **main**。
 - **只有一个工作树**：禁止 `git worktree`、禁止克隆第二份、禁止复制仓库到 tmp 里改。
 - **禁止 push**。push 只由 lead 执行，且需用户明确许可。
 - 旧实现只读：`git show legacy/pre-rewrite:<path>` 读文件；**绝不 checkout 该分支**、不切换到别的工作树。
@@ -58,7 +58,7 @@ cargo test -p <你的 crate> --offline
 
 ## 6. 设备与环境操作
 
-本仓库只约束**代码与提交**。设备（N150 / MOTU / Zidoo / 泰山派）与环境操作规范属于**工作区级规则**，写在仓库外的 `C:\WorkSpace\Audio\AGENTS.md`，不随本仓库发布；在那里动手前先读它。
+本仓库只约束**代码与提交**。设备（N150 / MOTU / Zidoo / 泰山派）与环境操作规范属于**工作区级规则**，写在仓库外的工作区级 `AGENTS.md`，不随本仓库发布；在那里动手前先读它。
 
 ## 7. 交接
 

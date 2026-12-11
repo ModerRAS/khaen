@@ -207,7 +207,7 @@ mod tests {
 
     /// 实测 parity 数据目录（环境变量优先；默认是 2026-12-10 那次生成的位置）。
     const PARITY_DIR_ENV: &str = "KHAEN_SPREAD_PARITY_DIR";
-    const PARITY_DIR_DEFAULT: &str = r"C:\WorkSpace\Audio\tmp\spread-parity";
+    const PARITY_DIR_DEFAULT: &str = "lab-data/spread-parity";
     const PARITY_META_FILE: &str = "spread_parity.json";
 
     /// v1 `eq_inv.json` 里记的历史值（硬标准：必须逐位复现，容差 1e-9）。

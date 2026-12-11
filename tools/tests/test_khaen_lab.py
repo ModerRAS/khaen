@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 from khaen_lab import dsp, io, metrics, qc  # noqa: E402
 
-DATA = os.environ.get("KHAEN_DATA", r"C:/WorkSpace/Audio/tmp/_lead")
+DATA = os.environ.get("KHAEN_DATA", "lab-data")
 
 # (采集文件, 时长类型, 期望B, 期望晚到能量%)
 # 注意：B 和晚到能量来自**不同的采集**（B 用 8-9 秒短采集，晚到能量用 17 秒长尾采集），

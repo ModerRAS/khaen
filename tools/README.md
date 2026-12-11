@@ -116,7 +116,7 @@ python tools/tests/test_khaen_lab.py
 
 原始采集不在仓库里（WAV/RAW 是大文件，`.gitignore` 挡住了）：
 
-- 本地：`C:\WorkSpace\Audio\tmp\_lead\` 下各 `*_out/` 目录
+- 本地：`$KHAEN_DATA`（默认 `lab-data/`）下各 `*_out/` 目录
 - 设备：N150 `/var/tmp/ver/out/`
 
 分析结论写在 `docs/algorithms/modal/`，交接写在 `HANDOFF/`。
