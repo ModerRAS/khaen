@@ -130,8 +130,9 @@ export function startLiveStream(): () => void {
 }
 
 export const liveLabel = computed<'live' | 'offline' | 'paused' | 'unsupported'>(() => {
+  // 断线优先：即使有草稿，也要先告诉用户「数字已经不动了」
+  if (liveState.connected === false) return 'offline'
   if (liveState.paused) return 'paused'
   if (liveState.connected === true) return 'live'
-  if (liveState.connected === false) return 'offline'
   return 'unsupported'
 })
