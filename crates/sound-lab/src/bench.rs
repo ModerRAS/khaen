@@ -1851,6 +1851,7 @@ mod compare_tests {
 #[cfg(test)]
 mod mechanism_tests {
     use super::*;
+    use crate::dsp::Cx;
 
     /// 构造理想目标 y = (1-a)*sum_j H_j + a*n*delta(d0)，分别评价。
     /// 打印而不是断言：这是给人看的诊断，不是回归门槛。
@@ -1914,6 +1915,43 @@ mod mechanism_tests {
                 resp.edc[2],
                 resp.edc[3],
                 edt * 1e3
+            );
+        }
+        println!();
+
+        // 同一批理想目标，但**先过设计带限**（45-230 Hz 窗）再看衰减。
+        // 全带冲激是物理上不可实现的，拿它当「理想值」会把差距放大约 30 dB；
+        // 带限后的才是这套带宽真正能给出的地板。
+        println!("  带限后的理想目标（同样 45-230 Hz 窗）：");
+        println!(
+            "  {:>6} {:>10} {:>10} {:>10} {:>10}",
+            "a", "EDC20", "EDC50", "EDC100", "EDC200"
+        );
+        let nf = p.nf;
+        let nfft2 = Fft::new(nf);
+        for a in [1.0f64, 0.6, 0.0] {
+            let mut yhat = vec![Cx::new(0.0, 0.0); nf];
+            for k in 0..nf {
+                let kk = if k <= nf / 2 { k } else { nf - k };
+                let f = kk as f64 * p.fs / nf as f64;
+                let w = crate::dsp::band_window(f, p.band_lo, p.band_hi, p.ramp_lo, p.ramp_hi);
+                if w == 0.0 {
+                    continue;
+                }
+                let mut acc = Cx::new(0.0, 0.0);
+                for spec in plants.spec.iter() {
+                    acc += spec[k];
+                }
+                let ph = -(2.0 * std::f64::consts::PI * (k as f64) * (d0 as f64) / nf as f64);
+                let delta = Cx::new(ph.cos(), ph.sin());
+                yhat[k] = (acc * (1.0 - a) + delta * (a * n_src)) * w;
+            }
+            nfft2.inverse(&mut yhat);
+            let ybl: Vec<f64> = yhat.iter().take(p.seg).map(|c| c.re).collect();
+            let (resp, _edt, _lvl) = measure(&ybl, &p);
+            println!(
+                "  {:>6.2} {:>10.2} {:>10.2} {:>10.2} {:>10.2}",
+                a, resp.edc[0], resp.edc[1], resp.edc[2], resp.edc[3]
             );
         }
         println!();
