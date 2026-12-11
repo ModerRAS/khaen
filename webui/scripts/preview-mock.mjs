@@ -80,10 +80,12 @@ const API = {
     config: {
       schema: 'khaen-aes67-input/v1',
       streams: [
-        { name: 'Zidoo', group: '239.69.67.1', port: 5004, payload_type: 97, channels: 2, map: [0, 1], jitter_frames: 8 },
-        { name: 'NSP 8ch', group: '239.69.99.1', port: 5099, payload_type: 97, channels: 8, map: [2, 3, 4, 5, 6, 7, 8, 9], jitter_frames: 8 }
+        { name: 'Zidoo', group: '239.69.67.1', port: 5004, payload_type: 97, channels: 2, jitter_frames: 8 },
+        { name: 'NSP 8ch', group: '239.69.99.1', port: 5099, payload_type: 97, channels: 8, jitter_frames: 8 }
       ]
     },
+    slot_source: 'auto',
+    input_streams: [{ slots: [0, 1] }, { slots: [2, 3, 4, 5, 6, 7, 8, 9] }],
     validation: { ok: true, errors: [] },
     apply: { allowed: true, reason: null, target: 'rt-host' },
     reason: null
@@ -485,8 +487,26 @@ const server = createServer(async (request, response) => {
     }
     const apply = body?.apply === true
     const config = body?.config ?? { schema: 'khaen-aes67-input/v1', streams: [] }
+    const explicitCount = (config.streams ?? []).filter((stream) => Array.isArray(stream.map)).length
+    if (explicitCount > 0 && explicitCount < (config.streams ?? []).length) {
+      json(response, { ok: false, error: { code: 'bad_request', message: 'map must be provided for all streams or omitted for all (auto mode)', details: { field: 'config' } } }, 400)
+      return
+    }
+    const slotSource = explicitCount > 0 ? 'explicit' : 'auto'
+    let cursor = 0
+    const inputStreams = (config.streams ?? []).map((stream) => {
+      const channels = Number.isInteger(stream.channels) ? stream.channels : 1
+      if (Array.isArray(stream.map)) {
+        return { slots: stream.map.slice() }
+      }
+      const slots = Array.from({ length: channels }, (_, index) => cursor + index)
+      cursor += channels
+      return { slots }
+    })
     const fixture = API['/api/aes67/input']
     fixture.config = config
+    fixture.slot_source = slotSource
+    fixture.input_streams = inputStreams
     fixture.validation = { ok: true, errors: [] }
     fixture.sha256 = 'mock-' + String(config.streams?.length ?? 0)
     json(response, {
@@ -499,6 +519,8 @@ const server = createServer(async (request, response) => {
       path: fixture.path,
       sha256: fixture.sha256,
       config,
+      slot_source: slotSource,
+      input_streams: inputStreams,
       validation: { ok: true, errors: [] },
       restart: null,
       reason: apply ? 'preview: hot reload simulated, rt-host not restarted' : null

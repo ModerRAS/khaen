@@ -49,7 +49,7 @@ function cloneStream(stream: Aes67StreamSettings): Aes67StreamSettings {
     port: stream.port,
     payload_type: stream.payload_type,
     channels: stream.channels,
-    map: [...stream.map],
+    ...(stream.map === undefined ? {} : { map: [...stream.map] }),
     jitter_frames: stream.jitter_frames ?? null,
     name: stream.name ?? null
   }
@@ -61,7 +61,6 @@ function fallbackStream(): Aes67StreamSettings {
     port: 5004,
     payload_type: 96,
     channels: 2,
-    map: [0, 1],
     jitter_frames: null,
     name: t('aes67Page.defaultStreamName')
   }
@@ -81,6 +80,12 @@ async function loadInput(): Promise<void> {
     const next = await api.getInput()
     snapshot.value = next
     replaceDraft(next.config)
+    // 后端 slot_source 优先；旧 daemon 没有该字段时按文件里有没有 map 判模式。
+    advancedSlots.value = next.slot_source === 'explicit'
+      || (next.slot_source === null && (next.config?.streams.some((stream) => stream.map !== undefined) ?? false))
+    if (!advancedSlots.value) {
+      for (const stream of draft.streams) delete stream.map
+    }
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
@@ -113,7 +118,7 @@ onMounted(() => {
 })
 
 function mapText(stream: Aes67StreamSettings): string {
-  return stream.map.join(',')
+  return (stream.map ?? []).join(',')
 }
 
 /** 输入总线宽度（槽位上限 = 宽度-1）；/api/status 没上报就是未知，不补 22。 */
@@ -138,7 +143,7 @@ function usedSlots(except: Aes67StreamSettings | null): Set<number> {
   const used = new Set<number>()
   for (const stream of draft.streams) {
     if (stream === except) continue
-    for (const slot of stream.map) used.add(slot)
+    for (const slot of stream.map ?? []) used.add(slot)
   }
   return used
 }
@@ -213,7 +218,7 @@ function conflictAt(stream: Aes67StreamSettings, slot: number): { other: Aes67St
   for (let index = 0; index < draft.streams.length; index += 1) {
     if (index === self) continue
     const other = draft.streams[index]
-    if (other.map.includes(slot)) {
+    if ((other.map ?? []).includes(slot)) {
       return { other, index }
     }
   }
@@ -222,9 +227,11 @@ function conflictAt(stream: Aes67StreamSettings, slot: number): { other: Aes67St
 
 const usedSlotList = computed<number[]>(() => {
   const used = new Set<number>()
-  for (const stream of draft.streams) {
-    for (const slot of stream.map) if (Number.isInteger(slot) && slot >= 0) used.add(slot)
-  }
+  draft.streams.forEach((_stream, index) => {
+    for (const slot of slotsFor(index) ?? []) {
+      if (Number.isInteger(slot) && slot >= 0) used.add(slot)
+    }
+  })
   return [...used].sort((a, b) => a - b)
 })
 
@@ -235,6 +242,54 @@ const freeSlotList = computed<number[]>(() => {
   const free: number[] = []
   for (let slot = 0; slot < width; slot += 1) if (!used.has(slot)) free.push(slot)
   return free
+})
+
+/** 自动/显式槽位模式：默认自动；后端 slot_source=explicit 或文件里已有 map 时进入显式。 */
+const advancedSlots = ref(false)
+
+/** 后端上报的每条流实际槽位（顺序与配置一致；未上报为 null）。 */
+const backendSlots = computed<(number[] | null)[]>(
+  () => (snapshot.value?.input_streams ?? []).map((item) => item.slots)
+)
+
+/** 自动模式下的确定性拼接：流内从 0 起，按流顺序接总线。只在后端未上报/本地改动后做预览。 */
+function autoConcatSlots(): number[][] {
+  let cursor = 0
+  return draft.streams.map((stream) => {
+    const count = Number.isFinite(stream.channels) && stream.channels > 0 ? Math.trunc(stream.channels) : 1
+    const slots = Array.from({ length: count }, (_, index) => cursor + index)
+    cursor += count
+    return slots
+  })
+}
+
+function draftDiffersFromSnapshot(): boolean {
+  const current = snapshot.value?.config
+  if (current === null || current === undefined) return true
+  if (current.streams.length !== draft.streams.length) return true
+  return current.streams.some((stream, index) => {
+    const item = draft.streams[index]
+    return stream.channels !== item.channels
+      || (stream.map === undefined) !== (item.map === undefined)
+  })
+}
+
+/** 某条流当前应显示的槽位：显式模式看草稿 map，自动模式优先用后端 slots，改动未保存时本地预览。 */
+function slotsFor(index: number): number[] | null {
+  const stream = draft.streams[index]
+  if (stream === undefined) return null
+  if (advancedSlots.value) return stream.map ?? null
+  const backend = backendSlots.value[index]
+  if (backend !== undefined && backend !== null && !draftDiffersFromSnapshot()) {
+    return backend
+  }
+  return autoConcatSlots()[index] ?? null
+}
+
+/** 显示的是不是本地预览（后端未上报，或草稿改了还没保存）。 */
+const slotsArePreview = computed(() => {
+  if (advancedSlots.value) return false
+  return draftDiffersFromSnapshot() || backendSlots.value.every((slots) => slots === null)
 })
 
 /** 「已用 0–1, 3–10 / 空闲 2, 11–21」；宽度未知时如实说明。 */
@@ -259,11 +314,15 @@ function onChannelsChange(stream: Aes67StreamSettings, value: number | undefined
   const channels = typeof value === 'number' && Number.isFinite(value) ? Math.max(1, Math.trunc(value)) : 1
   stream.channels = channels
   mapInputError.value = null
-  if (stream.map.length === channels) {
+  if (!advancedSlots.value) {
+    mapDraftText.value = ''
+    return
+  }
+  if (stream.map !== undefined && stream.map.length === channels) {
     mapDraftText.value = mapText(stream)
     return
   }
-  const start = stream.map.length > 0 ? stream.map[0] : (findFreeRun(channels, stream) ?? 0)
+  const start = stream.map !== undefined && stream.map.length > 0 ? stream.map[0] : (findFreeRun(channels, stream) ?? 0)
   setMap(stream, Array.from({ length: channels }, (_, index) => start + index))
 }
 
@@ -308,7 +367,7 @@ watch(
 
 /** 切换流/映射被程序改写时同步输入框；用户正在输入的非法文本不受影响。 */
 watch(
-  [selectedIndex, () => draft.streams.map((stream) => stream.map.join(',')).join('|')],
+  [selectedIndex, () => draft.streams.map((stream) => (stream.map ?? []).join(',')).join('|')],
   () => {
     const stream = selectedStream.value
     mapDraftText.value = stream === null ? '' : mapText(stream)
@@ -446,6 +505,9 @@ const sapCounters = computed<string>(() => {
  * 用内联红字显示，并在应用前挡住，不等 daemon 返回 400。
  */
 function streamProblem(stream: Aes67StreamSettings): string | null {
+  // 自动模式：槽位由 daemon 按流顺序拼接，前端不再校验/提示冲突。
+  if (!advancedSlots.value) return null
+  if (stream.map === undefined) return t('aes67Page.mapMissingInExplicit')
   if (stream.map.length !== stream.channels) {
     return t('aes67Page.mapLengthMismatch', { count: stream.map.length, channels: stream.channels })
   }
@@ -467,7 +529,7 @@ function streamProblem(stream: Aes67StreamSettings): string | null {
       return t('aes67Page.conflictWith', {
         name: streamLabel(conflict.other, conflict.index),
         slot,
-        range: rangeText(conflict.other.map) || t('common.dash')
+        range: rangeText(conflict.other.map ?? []) || t('common.dash')
       })
     }
   }
@@ -481,9 +543,10 @@ const selectedStreamProblem = computed<string | null>(() => {
 
 /** 当前流的第一个跨流冲突（用于显示「自动顺延」按钮）。 */
 const selectedConflict = computed<{ slot: number; other: Aes67StreamSettings; index: number } | null>(() => {
+  if (!advancedSlots.value) return null
   const stream = selectedStream.value
   if (stream === null) return null
-  for (const slot of stream.map) {
+  for (const slot of stream.map ?? []) {
     const hit = conflictAt(stream, slot)
     if (hit !== null) return { slot, ...hit }
   }
@@ -503,7 +566,26 @@ function relocateSelected(): void {
     return
   }
   setMap(stream, Array.from({ length: channels }, (_, index) => start + index))
-  ElMessage.success(t('aes67Page.relocated', { range: rangeText(stream.map) }))
+  ElMessage.success(t('aes67Page.relocated', { range: rangeText(stream.map ?? []) }))
+}
+
+/** 切到显式模式时用后端 slots（没有就本地拼接）初始化每条流的 map；切回自动模式就删掉 map。 */
+function onAdvancedToggle(enabled: boolean): void {
+  advancedSlots.value = enabled
+  mapInputError.value = null
+  if (!enabled) {
+    for (const stream of draft.streams) delete stream.map
+    mapDraftText.value = ''
+    return
+  }
+  const auto = autoConcatSlots()
+  draft.streams.forEach((stream, index) => {
+    if (stream.map === undefined) {
+      stream.map = backendSlots.value[index] ?? auto[index]
+    }
+  })
+  const selected = selectedStream.value
+  mapDraftText.value = selected?.map === undefined ? '' : mapText(selected)
 }
 
 const validationErrors = computed(() => localErrors())
@@ -518,6 +600,18 @@ const draftChanged = computed(() => {
 
 function addStream(): void {
   const channels = 2
+  if (!advancedSlots.value) {
+    draft.streams.push({
+      group: '239.69.0.1',
+      port: 5004,
+      payload_type: 96,
+      channels,
+      jitter_frames: null,
+      name: null
+    })
+    selectedIndex.value = draft.streams.length - 1
+    return
+  }
   const start = findFreeRun(channels)
   if (start === null) {
     const free = freeSlotCount()
@@ -550,6 +644,18 @@ function addFromSap(session: Aes67SapSession): void {
   const port = typeof profile?.port === 'number' ? profile.port : 5004
   const payloadType = typeof profile?.payload_type === 'number' ? profile.payload_type : 96
   const channels = typeof profile?.channels === 'number' ? profile.channels : 2
+  if (!advancedSlots.value) {
+    draft.streams.push({
+      group: destination ?? '239.69.0.1',
+      port,
+      payload_type: payloadType,
+      channels,
+      jitter_frames: null,
+      name: session.name
+    })
+    selectedIndex.value = draft.streams.length - 1
+    return
+  }
   const start = findFreeRun(channels)
   if (start === null) {
     const free = freeSlotCount()
@@ -613,7 +719,12 @@ async function save(apply: boolean): Promise<void> {
   saving.value = true
   error.value = null
   try {
-    const result = await api.putInput({ schema: draft.schema, streams: draft.streams.map(cloneStream) }, apply)
+    const streams = draft.streams.map((stream) => {
+      const copy = cloneStream(stream)
+      if (!advancedSlots.value) delete copy.map
+      return copy
+    })
+    const result = await api.putInput({ schema: draft.schema, streams }, apply)
     receipt.value = result
     if (result.saved) {
       snapshot.value = await api.getInput()
@@ -667,6 +778,10 @@ const applyBlocked = computed(
           <span class="k-small k-dim count">{{ t('aes67Page.streamCount', { count: draft.streams.length }) }}</span>
         </h3>
         <div class="k-row tools">
+          <label class="slot-mode k-small">
+            <span>{{ t('aes67Page.slotAdvanced') }}</span>
+            <el-switch :model-value="advancedSlots" @change="(value) => onAdvancedToggle(value === true)" />
+          </label>
           <button class="k-btn k-btn--sm" type="button" @click="addStream">+ {{ t('aes67Page.addStream') }}</button>
           <button class="k-btn k-btn--sm" type="button" :disabled="sapLoading" @click="loadSap">
             {{ t('aes67Page.scanSap') }}
@@ -698,8 +813,8 @@ const applyBlocked = computed(
             <td class="k-mono">{{ stream.port }}</td>
             <td class="k-mono">{{ stream.payload_type }}</td>
             <td class="k-mono">{{ stream.channels }}</td>
-            <td class="k-mono" :class="{ 'slot-bad': streamProblem(stream) !== null }">
-              {{ rangeText(stream.map) || t('common.dash') }}
+            <td class="k-mono" :class="{ 'slot-bad': advancedSlots && streamProblem(stream) !== null }">
+              {{ rangeText(slotsFor(index) ?? []) || t('common.dash') }}
             </td>
             <td>
               <span class="k-chip" :class="{ on: streamOnline(stream) }">
@@ -715,7 +830,8 @@ const applyBlocked = computed(
 
       <div class="k-between foot k-small">
         <span class="bus-usage">{{ busUsageText }}</span>
-        <span v-if="selectedConflict !== null" class="conflict-note">{{ t('aes67Page.conflictHint') }}</span>
+        <span v-if="slotsArePreview" class="slot-preview">{{ t('aes67Page.slotPreviewHint') }}</span>
+        <span v-else-if="selectedConflict !== null" class="conflict-note">{{ t('aes67Page.conflictHint') }}</span>
       </div>
       <div class="k-between foot k-small k-dim">
         <span class="k-mono">{{ snapshot?.path ?? t('aes67Page.unknown') }}</span>
@@ -759,7 +875,7 @@ const applyBlocked = computed(
                 @update:model-value="(value: number | undefined) => onChannelsChange(selectedStream as Aes67StreamSettings, value)"
               />
             </label>
-            <label class="map-field" :class="{ 'has-error': mapInputError !== null || selectedStreamProblem !== null }">
+            <div v-if="advancedSlots" class="map-field map-field--explicit" :class="{ 'has-error': mapInputError !== null || selectedStreamProblem !== null }">
               <span>{{ t('aes67Page.map') }}</span>
               <el-input
                 v-model="mapDraftText"
@@ -777,7 +893,14 @@ const applyBlocked = computed(
               >
                 {{ t('aes67Page.relocate') }}
               </button>
-            </label>
+            </div>
+            <div v-else class="map-field map-field--auto">
+              <span>{{ t('aes67Page.map') }}</span>
+              <p class="slot-readonly">
+                {{ t('aes67Page.slotReadonly', { range: rangeText(slotsFor(selectedIndex) ?? []) || t('aes67Page.slotUnknown') }) }}
+              </p>
+              <p class="k-small k-dim field-hint">{{ t('aes67Page.slotAutoHint') }}</p>
+            </div>
           </div>
 
           <div class="k-row actions">
@@ -866,6 +989,10 @@ const applyBlocked = computed(
   margin: 4px 0 0;
 }
 .slot-bad { color: var(--khaen-danger); }
+.slot-preview { color: var(--khaen-text-muted); }
+.slot-mode { display: inline-flex; align-items: center; gap: 6px; color: var(--khaen-text-secondary); }
+.slot-readonly { margin: 6px 0 0; font-family: var(--khaen-font-mono); font-size: 15px; }
+.map-field { display: flex; flex-direction: column; gap: 4px; }
 .bus-usage { color: var(--khaen-text-secondary); }
 .conflict-note { color: var(--khaen-danger); }
 .relocate { margin-top: 6px; }

@@ -341,7 +341,7 @@ onMounted(() => {
             <td class="k-mono">{{ stream.port }}</td>
             <td class="k-mono">{{ stream.payload_type }}</td>
             <td class="k-mono">{{ stream.channels }}</td>
-            <td class="k-mono">{{ stream.map.length === 0 ? t('planV2.unknown') : stream.map[0] }}</td>
+            <td class="k-mono">{{ stream.map === undefined || stream.map.length === 0 ? t('planV2.unknown') : stream.map[0] }}</td>
             <td>{{ stream.name ?? t('planV2.unknown') }}</td>
           </tr>
         </tbody>

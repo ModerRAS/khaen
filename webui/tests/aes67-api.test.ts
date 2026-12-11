@@ -25,6 +25,17 @@ test('validateSettings accepts two same-port streams and their maps', () => {
   assert.deepEqual(validateSettings(settings()), [])
 })
 
+test('validateSettings: map is optional (auto mode); mixing map and no-map is rejected', () => {
+  const auto = settings()
+  delete auto.streams[0].map
+  delete auto.streams[1].map
+  assert.deepEqual(validateSettings(auto), [])
+
+  const mixed = settings()
+  delete mixed.streams[1].map
+  assert.ok(validateSettings(mixed).some((issue) => issue.code === 'mapMixed'))
+})
+
 test('validateSettings rejects duplicate endpoints and map/channel mismatch', () => {
   const duplicate = settings()
   duplicate.streams[1].group = duplicate.streams[0].group
@@ -69,6 +80,34 @@ test('defaultMap and SAP profile text never invent a stream map', () => {
     '239.69.16.150 / 5004 / 8ch / L24 / 48000Hz / 1000us'
   )
   assert.equal(sapProfileText(null), '')
+})
+
+test('createAes67Api GET parses slot_source and backend input_streams slots (map optional)', async () => {
+  const fake = {
+    get: async () => ({
+      schema: AES67_INPUT_SCHEMA,
+      available: true,
+      path: '/var/lib/khaen/aes67-input.json',
+      exists: true,
+      config: {
+        schema: AES67_INPUT_SCHEMA,
+        streams: [
+          { group: '239.69.16.150', port: 5004, payload_type: 96, channels: 2 },
+          { group: '239.69.16.151', port: 5004, payload_type: 96, channels: 8 }
+        ]
+      },
+      sha256: 'a'.repeat(64),
+      validation: { ok: true, errors: [] },
+      apply: { allowed: true, reason: null, target: 'khaen-rt-host' },
+      reason: null,
+      slot_source: 'auto',
+      input_streams: [{ slots: [0, 1] }, { slots: [2, 3, 4, 5, 6, 7, 8, 9] }]
+    })
+  } as unknown as ApiClient
+  const snapshot = await createAes67Api(fake).getInput()
+  assert.equal(snapshot.slot_source, 'auto')
+  assert.deepEqual(snapshot.input_streams[1].slots, [2, 3, 4, 5, 6, 7, 8, 9])
+  assert.equal(snapshot.config?.streams[0].map, undefined)
 })
 
 test('createAes67Api PUT sends config + apply and parses the receipt', async () => {

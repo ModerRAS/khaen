@@ -24,15 +24,23 @@ export const AES67_PATHS = {
   sap: '/api/aes67/sap'
 } as const
 
-/** 设置文件里的一路流。 */
+/** 槽位来源：auto = 流内从 0 起、总线按流顺序拼接；explicit = 所有流都给出 map。 */
+export type Aes67SlotSource = 'auto' | 'explicit'
+
+/** 设置文件里的一路流。map 可选：缺省 = 自动分配（不能和显式 map 混用）。 */
 export interface Aes67StreamSettings {
   group: string
   port: number
   payload_type: number
   channels: number
-  map: number[]
+  map?: number[]
   jitter_frames?: number | null
   name?: string | null
+}
+
+/** 后端为每条流解析出的实际总线槽位（slot_source=auto 时也会给）。 */
+export interface Aes67InputStream {
+  slots: number[] | null
 }
 
 /** 完整设置文件。 */
@@ -65,6 +73,10 @@ export interface Aes67InputSnapshot {
   validation: Aes67Validation
   apply: Aes67ApplyPolicy
   reason: string | null
+  /** 后端上报的槽位来源；未上报为 null。 */
+  slot_source: Aes67SlotSource | null
+  /** 后端按流解析出的实际槽位；顺序与 config.streams 一致，未上报为 null。 */
+  input_streams: Aes67InputStream[]
 }
 
 /** 重启回执。 */
@@ -89,6 +101,8 @@ export interface Aes67PutReceipt {
   validation: Aes67Validation
   restart: Aes67RestartReceipt | null
   reason: string | null
+  slot_source: Aes67SlotSource | null
+  input_streams: Aes67InputStream[]
 }
 
 /** SAP 发现的单个会话（profile 来自 khaen_aoip_aes67::input_profile 的 to_json）。 */
@@ -149,8 +163,12 @@ function parseStream(value: unknown, index: number): Aes67StreamSettings {
   if (group === null || port === null || payloadType === null || channels === null) {
     throw new Error('aes67 settings streams[' + index + '] is missing group/port/payload_type/channels')
   }
-  if (!Array.isArray(value.map) || value.map.some((item) => typeof item !== 'number')) {
-    throw new Error('aes67 settings streams[' + index + '].map must be a number array')
+  let map: number[] | undefined
+  if (value.map !== undefined && value.map !== null) {
+    if (!Array.isArray(value.map) || value.map.some((item) => typeof item !== 'number')) {
+      throw new Error('aes67 settings streams[' + index + '].map must be a number array when present')
+    }
+    map = value.map.slice() as number[]
   }
   const jitter = asNumber(value.jitter_frames)
   const name = asString(value.name)
@@ -159,7 +177,7 @@ function parseStream(value: unknown, index: number): Aes67StreamSettings {
     port,
     payload_type: payloadType,
     channels,
-    map: value.map.slice() as number[],
+    ...(map === undefined ? {} : { map }),
     jitter_frames: jitter === null ? null : jitter,
     name
   }
@@ -204,6 +222,27 @@ function parseApplyPolicy(value: unknown): Aes67ApplyPolicy {
   }
 }
 
+function parseSlotSource(value: unknown): Aes67SlotSource | null {
+  return value === 'auto' || value === 'explicit' ? value : null
+}
+
+/** input_streams[].slots 或旧形态 .map；缺失给 null（不猜）。 */
+function parseInputStreams(value: unknown): Aes67InputStream[] {
+  if (!Array.isArray(value)) {
+    return []
+  }
+  return value.map((item: unknown): Aes67InputStream => {
+    if (!isRecord(item)) {
+      return { slots: null }
+    }
+    const raw = Array.isArray(item.slots) ? item.slots : Array.isArray(item.map) ? item.map : null
+    if (raw === null || raw.some((slot) => typeof slot !== 'number')) {
+      return { slots: null }
+    }
+    return { slots: raw.slice() as number[] }
+  })
+}
+
 function parseInputSnapshot(value: unknown): Aes67InputSnapshot {
   if (!isRecord(value)) {
     throw new Error('aes67 input response is not an object')
@@ -223,7 +262,9 @@ function parseInputSnapshot(value: unknown): Aes67InputSnapshot {
     sha256: asString(value.sha256),
     validation: parseValidation(value.validation),
     apply: parseApplyPolicy(value.apply),
-    reason: asString(value.reason)
+    reason: asString(value.reason),
+    slot_source: parseSlotSource(value.slot_source),
+    input_streams: parseInputStreams(value.input_streams)
   }
 }
 
@@ -259,7 +300,9 @@ function parsePutReceipt(value: unknown): Aes67PutReceipt {
     config: parseSettings(value.config),
     validation: parseValidation(value.validation),
     restart: parseRestartReceipt(value.restart),
-    reason: asString(value.reason)
+    reason: asString(value.reason),
+    slot_source: parseSlotSource(value.slot_source),
+    input_streams: parseInputStreams(value.input_streams)
   }
 }
 
@@ -369,6 +412,7 @@ export type Aes67IssueCode =
   | 'channels'
   | 'mapLength'
   | 'mapEntries'
+  | 'mapMixed'
   | 'duplicateEndpoint'
 
 export interface Aes67Issue {
@@ -390,6 +434,9 @@ export function validateSettings(settings: Aes67InputSettings): Aes67Issue[] {
   if (settings.streams.length === 0) {
     issues.push({ code: 'noStreams' })
   }
+  // map 语义：全部缺省 = 自动分配；全部给出 = 显式；混用直接拒绝（daemon 同样会拒）。
+  const explicitCount = settings.streams.filter((stream) => stream.map !== undefined).length
+  const mixed = explicitCount > 0 && explicitCount < settings.streams.length
   const endpoints = new Set<string>()
   settings.streams.forEach((stream, index) => {
     const octets = stream.group.split('.')
@@ -405,11 +452,16 @@ export function validateSettings(settings: Aes67InputSettings): Aes67Issue[] {
     if (!Number.isInteger(stream.channels) || stream.channels < 1 || stream.channels > 8) {
       issues.push({ code: 'channels', index })
     }
-    if (stream.map.length !== stream.channels) {
-      issues.push({ code: 'mapLength', index })
+    if (mixed) {
+      issues.push({ code: 'mapMixed', index })
     }
-    if (stream.map.some((slot) => !Number.isInteger(slot) || slot < 0)) {
-      issues.push({ code: 'mapEntries', index })
+    if (stream.map !== undefined) {
+      if (stream.map.length !== stream.channels) {
+        issues.push({ code: 'mapLength', index })
+      }
+      if (stream.map.some((slot) => !Number.isInteger(slot) || slot < 0)) {
+        issues.push({ code: 'mapEntries', index })
+      }
     }
     const endpoint = stream.group + ':' + String(stream.port)
     if (endpoints.has(endpoint)) {
