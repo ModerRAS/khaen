@@ -56,6 +56,7 @@ const messages = {
     orphanGroupMeta: '{count} inputs that no longer exist',
     orphanGroupHint: 'connections kept · never auto-reattached',
     orphanRowReason: 'this input was removed from the configuration; connections are kept as orphans',
+    orphanOffGridReason: 'its output no longer exists either: {output}; the wiring is kept as an orphan',
     orphanUnknownStream: 'inputs that no longer exist',
     orphanStreamName: '{stream} (no longer exists)',
     draft: 'Draft: {count} change(s)',

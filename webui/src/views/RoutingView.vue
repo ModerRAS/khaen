@@ -22,6 +22,7 @@ import {
   fetchRouting,
   inputChannelIndex,
   inputStreamKey,
+  orphanCells,
   orphanInputRows,
   parseRoutingFilter,
   slotOf,
@@ -188,6 +189,12 @@ function hasDraft(): boolean {
  * 孤儿 cell 也**绝不**自动接到同 slot 的别人身上。
  */
 const orphans = computed<OrphanInputRow[]>(() => (matrix.value === null ? [] : orphanInputRows(matrix.value)))
+
+/** 输出也不在 outputs[] 里的孤儿接线：列不存在，单独列出（仍可清除，绝不重接）。 */
+const orphanOffGrid = computed<RoutingCell[]>(() => {
+  if (matrix.value === null) return []
+  return orphanCells(matrix.value).filter((cell) => !matrix.value!.outputs.includes(cell.out_channel))
+})
 
 /** 顶部汇总只看仍连着的接线；已断开的孤儿 cell 仍可见，但不再算「接线」。 */
 const orphanConnectedCount = computed<number>(() =>
@@ -1061,7 +1068,6 @@ onBeforeUnmount(() => {
         @keydown.enter.prevent="toggleOrphanOnly"
         @keydown.space.prevent="toggleOrphanOnly"
       >
-        <span class="orphan-warn">⚠</span>
         <span class="orphan-summary">{{ t('routingV2.orphanSummary', { count: orphanConnectedCount }) }}</span>
         <span class="orphan-switch">{{ orphanOnly ? t('routingV2.orphanFilterOff') : t('routingV2.orphanFilter') }}</span>
         <span class="k-spacer" />
@@ -1182,6 +1188,34 @@ onBeforeUnmount(() => {
                 </td>
               </tr>
             </template>
+
+            <!-- 输出也已不存在的孤儿接线：列不在矩阵里，单独列出并允许清除 -->
+            <tr
+              v-for="cell in orphanOffGrid"
+              :key="'offgrid-' + cell.in_channel + '|' + cell.out_channel"
+              class="child orphan"
+            >
+              <td class="rh">
+                <b>⚠ {{ cell.in_channel }}</b>
+                <span class="ci orphan-reason">{{ t('routingV2.orphanOffGridReason', { output: cell.out_channel }) }}</span>
+              </td>
+              <td :colspan="orderedColumns.length" class="c orphan-cell">
+                <b v-if="shown(cell.in_channel, cell.out_channel).connected" class="n">
+                  {{ gainText(shown(cell.in_channel, cell.out_channel).gain, shown(cell.in_channel, cell.out_channel).connected) }}
+                </b>
+                <span v-else class="e">·</span>
+                <button
+                  v-if="shown(cell.in_channel, cell.out_channel).connected"
+                  class="orphan-clear"
+                  type="button"
+                  :title="t('routingV2.orphanClearCell')"
+                  :aria-label="t('routingV2.orphanClearCell')"
+                  @click.stop="clearOrphanCell(cell.in_channel, cell.out_channel)"
+                >
+                  ✕
+                </button>
+              </td>
+            </tr>
           </tbody>
         </table>
       </div>

@@ -56,6 +56,7 @@ const messages = {
     orphanGroupMeta: '{count} 个已不存在的输入',
     orphanGroupHint: '接线保留 · 不会自动重接',
     orphanRowReason: '这条输入已从配置中移除；接线保留为孤儿',
+    orphanOffGridReason: '该输出也已不存在：{output}；接线保留为孤儿',
     orphanUnknownStream: '已不存在的输入',
     orphanStreamName: '{stream}（已不存在）',
     draft: '草稿：{count} 项改动',
