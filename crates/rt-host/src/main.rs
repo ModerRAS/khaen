@@ -1114,6 +1114,12 @@ mod app {
     /// `input_streams[].probe.enabled` 为 null 的原因（只有测试/旧入口不带输入快照）。
     pub(crate) const INPUT_EVENT_PROBE_ABSENT_REASON: &str =
         "the status file was written without the runtime's input snapshot (test/legacy entry), so the input event probe state is unknown rather than off";
+    /// `input_streams[].gap` 无法取到的原因（只有测试/旧入口不带到达形态快照）。
+    ///
+    /// 为什么不填 0：这几个字段的 0 有语义（`ring_low_water_frames == 0` = 环真的被读空过、
+    /// `starvation_windows == 0` = 从未饿死），填 0 会被读成"健康"。
+    pub(crate) const RX_GAP_SNAPSHOT_ABSENT_REASON: &str =
+        "the status file was written without the runtime's receive-gap snapshot (test/legacy entry), so the arrival shape is unknown rather than zero";
 
     /// 到达偏差探针的只读视图（毫秒；负 = 早到）。
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1215,6 +1221,8 @@ mod app {
         pub ids: &'a [InputStreamId],
         /// 每路输入的自适应快照视图（与 `status.input_streams` 同序）。
         pub views: &'a [InputBufferView],
+        /// 每路输入的到达形态 / 环低水位 / 星期快照（T342；与 `status.input_streams` 同序）。
+        pub gaps: &'a [khaen_host::aes67_input::RxGapStats],
     }
 
     /// 构建 `input_buffers`（每路一项；字段名/类型是契约，只换值不改形状）。
@@ -1487,6 +1495,10 @@ mod app {
                                 .and_then(|buffers| buffers.views.get(index))
                                 .map(|view| &view.input_probe),
                         ),
+                        // T342：到达形态 / 环低水位 / 星期（加法字段；取不到给 reason，不填 0）。
+                        "gap": render_rx_gap(
+                            input_buffers.and_then(|buffers| buffers.gaps.get(index)),
+                        ),
                     })
                 })
                 .collect(),
@@ -1643,6 +1655,48 @@ mod app {
         let temporary = path.with_extension("tmp");
         std::fs::write(&temporary, json.as_bytes())?;
         std::fs::rename(&temporary, path)
+    }
+
+    /// 每路输入的到达形态快照 → JSON（T342）。
+    ///
+    /// 字段全部是 host `RxGapStats` 的累计事实，与 `input_streams` 同序逐路给；
+    /// 取不到快照时给 `{"reason": ...}`（不填 0：0 在这些字段上是"健康"的含义）。
+    pub(crate) fn render_rx_gap(
+        gap: Option<&khaen_host::aes67_input::RxGapStats>,
+    ) -> serde_json::Value {
+        match gap {
+            Some(gap) => serde_json::json!({
+                // 到达间隔：p50/p95/p99 是保守上界（>=p% 的间隔不超过它），max 是精确值。
+                "arrival_gap_p50_ms": gap.arrival_gap_p50_ms,
+                "arrival_gap_p95_ms": gap.arrival_gap_p95_ms,
+                "arrival_gap_p99_ms": gap.arrival_gap_p99_ms,
+                "arrival_gap_max_ms": gap.arrival_gap_max_ms,
+                "arrival_gap_samples": gap.arrival_gap_samples,
+                // 环占用低水位（帧）：0 = 某次取块时环是空的。
+                "ring_low_water_frames": gap.ring_low_water_frames,
+                // 星期（环空 -> 下一个包到达）：次数 / 最长 / 累计 / 最近一次。
+                "starvation_windows": gap.starvation_windows,
+                "starvation_max_ms": gap.starvation_max_ms,
+                "starvation_total_ms": gap.starvation_total_ms,
+                "starvation_last_ms": gap.starvation_last_ms,
+                "gap_last_started_unix_ms": gap.gap_last_started_unix_ms,
+                // 空洞收尾突发：>1 说明补齐是成批到的（"空洞结束后一次性涌入"的直接证据）。
+                "packets_after_gap": gap.packets_after_gap,
+                "packets_after_gap_max": gap.packets_after_gap_max,
+                "late_drops_in_gap": gap.late_drops_in_gap,
+                // 读游标一次前进多少帧（ASRC 的 need 尖峰 = 一次把环抽干）。
+                "read_advance_max_frames": gap.read_advance_max_frames,
+                "read_advance_last_frames": gap.read_advance_last_frames,
+                // 重锚位移 vs 真实链路后退（分开计，不混）。
+                "reorder_depth_max_steady_pkts": gap.reorder_depth_max_steady_pkts,
+                "reorder_depth_max_after_reanchor_pkts": gap.reorder_depth_max_after_reanchor_pkts,
+                "reanchor_shift_last_frames": gap.reanchor_shift_last_frames,
+                "reanchor_shift_max_frames": gap.reanchor_shift_max_frames,
+            }),
+            None => serde_json::json!({
+                "reason": RX_GAP_SNAPSHOT_ABSENT_REASON,
+            }),
+        }
     }
 
     /// 输入事件探针 → JSON（T319）：**关闭时只有一个键** `{"enabled": false}`，不占体积。
@@ -2344,7 +2398,112 @@ mod tests {
         ids: &'a [app::InputStreamId],
         views: &'a [app::InputBufferView],
     ) -> app::InputBuffersStatus<'a> {
-        app::InputBuffersStatus { ids, views }
+        app::InputBuffersStatus {
+            ids,
+            views,
+            // T342：这个 helper 不造到达形态快照（另一条测试专门覆盖 gap）。
+            gaps: &[],
+        }
+    }
+
+    /// T342：每路 `gap` 是**加法字段** —— 有快照给真值（数值），没有给 reason（不填 0）。
+    #[test]
+    fn status_file_reports_rx_gap_per_stream() {
+        let gap = khaen_host::aes67_input::RxGapStats {
+            arrival_gap_p50_ms: 2,
+            arrival_gap_p95_ms: 7,
+            arrival_gap_p99_ms: 7,
+            arrival_gap_max_ms: 7,
+            arrival_gap_samples: 5,
+            ring_low_water_frames: 0,
+            starvation_windows: 2,
+            starvation_last_ms: 48,
+            gap_last_started_unix_ms: 1_797_021_936_015,
+            packets_after_gap: 3,
+            packets_after_gap_max: 3,
+            late_drops_in_gap: 1,
+            read_advance_max_frames: 128,
+            reorder_depth_max_steady_pkts: 2,
+            reorder_depth_max_after_reanchor_pkts: 3,
+            reanchor_shift_max_frames: 1_128,
+            ..Default::default()
+        };
+        let gaps = [gap];
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "khaen-rt-host-status-gap-{}.json",
+            std::process::id()
+        ));
+        let mut runtime = status();
+        runtime.input_streams = vec![fixed_stats(0, 192)];
+        let ids = [app::InputStreamId {
+            stream_id: String::from("239.69.67.1:5004"),
+        }];
+        let views = [fixed_view(192)];
+        let buffers = app::InputBuffersStatus {
+            ids: &ids,
+            views: &views,
+            gaps: &gaps,
+        };
+        app::write_status_file_ext(
+            &path,
+            &runtime,
+            &DeviceLifecycle::new(),
+            None,
+            None,
+            None,
+            Some(&buffers),
+        )
+        .expect("write status file");
+        let text = std::fs::read_to_string(&path).expect("read status file");
+        let _ = std::fs::remove_file(&path);
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let stream = &doc["input_streams"][0];
+        // 形状是契约：字段名与分析脚本一一对应。
+        for key in [
+            "arrival_gap_p50_ms",
+            "arrival_gap_p95_ms",
+            "arrival_gap_p99_ms",
+            "arrival_gap_max_ms",
+            "arrival_gap_samples",
+            "ring_low_water_frames",
+            "starvation_windows",
+            "starvation_max_ms",
+            "starvation_total_ms",
+            "starvation_last_ms",
+            "gap_last_started_unix_ms",
+            "packets_after_gap",
+            "packets_after_gap_max",
+            "late_drops_in_gap",
+            "read_advance_max_frames",
+            "read_advance_last_frames",
+            "reorder_depth_max_steady_pkts",
+            "reorder_depth_max_after_reanchor_pkts",
+            "reanchor_shift_last_frames",
+            "reanchor_shift_max_frames",
+        ] {
+            assert!(
+                stream["gap"]
+                    .get(key)
+                    .is_some_and(serde_json::Value::is_number),
+                "input_streams[0].gap 缺少数值字段 {key}: {}",
+                stream["gap"]
+            );
+        }
+        assert_eq!(stream["gap"]["arrival_gap_p99_ms"], serde_json::json!(7));
+        assert_eq!(stream["gap"]["starvation_windows"], serde_json::json!(2));
+        assert_eq!(
+            stream["gap"]["reanchor_shift_max_frames"],
+            serde_json::json!(1_128)
+        );
+        assert_eq!(stream["gap"]["ring_low_water_frames"], serde_json::json!(0));
+        // 取不到快照：reason 说明为什么未知，而不是给一串 0。
+        let absent = app::render_rx_gap(None);
+        assert_eq!(
+            absent["reason"],
+            serde_json::json!(app::RX_GAP_SNAPSHOT_ABSENT_REASON)
+        );
+        assert!(absent.get("starvation_windows").is_none());
     }
 
     /// 没有快照（测试/旧入口）：能拿到的照给，拿不到的 null + 原因，绝不许填 0。

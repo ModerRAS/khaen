@@ -295,9 +295,12 @@ fn persist_status<P: PcmOutput>(
     let input_ids = input_stream_ids(runtime.config());
     let cells = adaptive_snapshot_cells(runtime);
     let views = input_buffer_views(&cells);
+    // T342：到达形态快照（只读累计值；与 input_streams 同序）。
+    let gaps = runtime.rx_gap_stats();
     let input_buffers = InputBuffersStatus {
         ids: &input_ids,
         views: &views,
+        gaps: &gaps,
     };
     if let Err(error) = write_status_file_ext(
         path,
@@ -363,11 +366,14 @@ fn enqueue_status<P: PcmOutput>(
     // 快照读取与视图分配都在写盘线程完成，块线程不额外做工作。
     let input_ids = input_stream_ids(runtime.config());
     let cells = adaptive_snapshot_cells(runtime);
+    // T342：到达形态是纯累计值，块线程只做一次拷贝（与 views 同样在写盘线程里渲染）。
+    let gaps = runtime.rx_gap_stats();
     let job: StatusJob = Box::new(move || {
         let views = input_buffer_views(&cells);
         let input_buffers = InputBuffersStatus {
             ids: &input_ids,
             views: &views,
+            gaps: &gaps,
         };
         if let Err(error) = write_status_file_ext(
             &path,
