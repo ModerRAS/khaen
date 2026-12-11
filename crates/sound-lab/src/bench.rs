@@ -1956,4 +1956,90 @@ mod mechanism_tests {
         }
         println!();
     }
+
+    /// 带宽取舍：把 band_hi 放宽，衰减上限提高多少、电平掉多少。
+    /// 这是 §29.5 提出的问题：EDC 已贴到 45-230 Hz 的天花板，要不要付电平换带宽。
+    ///
+    /// 结论（2026-12-12 实测 plant）：**不要放宽**。230 -> 300 Hz 掉 18.3 dB 电平只换 1.34 dB EDC，
+    /// 230 -> 400 Hz 掉 24.5 dB 换 2.64 dB。峰值需求随带宽爆炸，产品上无法接受。
+    ///
+    /// 一次跑约 170 s（5 次求解），默认不跑：`cargo test -p khaen-sound-lab -- --ignored --nocapture`
+    #[test]
+    #[ignore = "慢（约 170 s），诊断用"]
+    fn band_width_tradeoff() {
+        let dir = std::path::PathBuf::from(DEFAULT_PLANTS_DIR);
+        if !dir.join("plant_0.f64").exists() {
+            eprintln!("跳过：没有 plant 数据 {}", dir.display());
+            return;
+        }
+        let base = LabParams::default();
+        let design_fft = Fft::new(base.nf);
+        let plants = load_plants(&design_fft, &dir, LANE_PHYS.len()).expect("读 plant");
+        let plant_time = plants.time;
+        let d0 = base.lookahead_samples();
+        let n_src = plant_time.len() as f64;
+
+        println!();
+        println!("  带宽取舍（per-lane, 38 dB 预算, 内容 -38 dBFS）");
+        println!(
+            "  {:>7} {:>10} {:>10} {:>10} {:>10} {:>10}",
+            "band_hi", "可达电平", "EDC50(50-200)", "EDC50(全带)", "天花板(50-200)", "距天花板"
+        );
+        for hi in [230.0f64, 300.0, 400.0, 600.0, 900.0] {
+            let mut p = base.clone();
+            p.band_hi = hi;
+            if p.validate().is_err() {
+                continue;
+            }
+            let cfg = make_cfg(&p, 100.0, 38.0);
+            let alloc = Allocation {
+                weighting: Weighting::PerLane,
+                support: 1.0,
+                ..Allocation::default()
+            };
+            let sol = match solve_joint_with(&plant_time, &cfg, &alloc) {
+                Ok(v) => v,
+                Err(e) => {
+                    println!("  {:>7.0}   求解失败: {}", hi, e);
+                    continue;
+                }
+            };
+            let flen = sol.filters[0][0].len();
+            let rows: Vec<Vec<f64>> = (0..sol.filters.len())
+                .map(|j| row_of(&sol.filters, j, flen))
+                .collect();
+            let y = total_response(&plant_time, &rows, p.seg).expect("预测响应");
+            let idx = argmax_abs(&y);
+            let seg_fft = Fft::new(p.seg);
+            let narrow = evaluate(&y, idx, &seg_fft, p.fs, (base.eval_lo, base.eval_hi));
+            let wide = evaluate(&y, idx, &seg_fft, p.fs, (base.eval_lo, hi.min(0.45 * p.fs)));
+
+            // 同带宽的理想天花板
+            let mut yhat = vec![Cx::new(0.0, 0.0); p.nf];
+            for k in 0..p.nf {
+                let kk = if k <= p.nf / 2 { k } else { p.nf - k };
+                let f = kk as f64 * p.fs / p.nf as f64;
+                let w = crate::dsp::band_window(f, p.band_lo, p.band_hi, p.ramp_lo, p.ramp_hi);
+                if w == 0.0 {
+                    continue;
+                }
+                let ph = -(2.0 * std::f64::consts::PI * (k as f64) * (d0 as f64) / p.nf as f64);
+                yhat[k] = Cx::new(ph.cos(), ph.sin()) * (w * n_src);
+            }
+            Fft::new(p.nf).inverse(&mut yhat);
+            let ybl: Vec<f64> = yhat.iter().take(p.seg).map(|c| c.re).collect();
+            let bidx = argmax_abs(&ybl);
+            let ceil = evaluate(&ybl, bidx, &seg_fft, p.fs, (base.eval_lo, base.eval_hi));
+            println!(
+                "  {:>7.0} {:>10.2} {:>10.2} {:>10.2} {:>10.2} {:>10.2}",
+                hi,
+                sol.level_db,
+                narrow.edc[1],
+                wide.edc[1],
+                ceil.edc[1],
+                narrow.edc[1] - ceil.edc[1]
+            );
+        }
+        println!();
+    }
 }
