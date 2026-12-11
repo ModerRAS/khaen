@@ -1346,8 +1346,8 @@ async fn aes67_input_settings_save_and_read_back() {
         "config": {
             "schema": "khaen-aes67-input/v1",
             "streams": [
-                {"group":"239.69.16.150","port":5004,"payload_type":96,"channels":2,"map":[0,1]},
-                {"group":"239.69.16.151","port":5004,"payload_type":96,"channels":2,"map":[1,0]}
+                {"group":"239.69.16.150","port":5004,"payload_type":96,"channels":1,"map":[0]},
+                {"group":"239.69.16.151","port":5004,"payload_type":96,"channels":1,"map":[1]}
             ]
         },
         "apply": false
