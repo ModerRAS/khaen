@@ -93,6 +93,11 @@ const messages = {
     filterTaps: '抽头数',
     filterSave: '保存',
     filterBack: '返回',
+    sheetGainNumber: '数值（dB）',
+    sheetFilter: '滤波器',
+    sheetRestore: '恢复连接',
+    sheetApply: '应用本格',
+    sheetApplyHint: '应用会立即生效（和其它改动一起走统一应用）；失败会原样显示原因。',
     roleUnassigned: '未分配',
     readbackMismatch: '回读与预期不一致：{count} 格未按写入生效（daemon 收下了，但回读矩阵不是这个值；草稿已保留，可核对后重试）。'
   },

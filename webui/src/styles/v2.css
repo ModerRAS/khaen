@@ -759,7 +759,10 @@ html[data-theme] .el-button.is-text {
   border-radius: 16px 16px 0 0;
   padding: 16px 18px 22px;
   display: flex; flex-direction: column; gap: 10px;
-  max-height: 70vh; overflow-y: auto;
+  max-height: min(85dvh, 85vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-bottom: calc(22px + env(safe-area-inset-bottom));
 }
 .k-sheet__head {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;

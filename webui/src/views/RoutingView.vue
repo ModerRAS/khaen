@@ -44,6 +44,14 @@ const loading = ref(false)
 const error = ref<string | null>(null)
 const applying = ref(false)
 const openStreams = ref(new Set<string>())
+const matrixWrap = ref<HTMLElement | null>(null)
+
+/** 手机横向滚动：把左侧输出名列钉住（sticky 在本表格失效，用 translateX 实现）。 */
+function onMatrixScroll(): void {
+  const element = matrixWrap.value
+  if (element === null) return
+  element.style.setProperty('--pin', element.scrollLeft + 'px')
+}
 
 type CellFilter = RoutingFilter
 
@@ -462,6 +470,10 @@ function onWheel(event: WheelEvent, input: string, output: string): void {
 
 function onAltClick(event: MouseEvent, input: string, output: string): void {
   if (isMobile.value) {
+    if (longPressFired.value) {
+      longPressFired.value = false
+      return
+    }
     openSheet(input, output)
     return
   }
@@ -478,33 +490,95 @@ function onAltClick(event: MouseEvent, input: string, output: string): void {
 
 const menu = ref<{ x: number; y: number; input: string; output: string } | null>(null)
 
-/** 手机端：点格子弹出面板（代替滚轮调增益 / Alt 断开 / 右键菜单）。 */
-const sheet = ref<{ input: string; output: string; gain: number } | null>(null)
+/** 手机端：点格子从底部弹出该交点的完整设置（增益/滤波/断开），改完一次应用。 */
+interface SheetState {
+  input: string
+  output: string
+  gain: number
+  connected: boolean
+  kind: 'low_cut' | 'high_cut'
+  /** type=number 的 v-model 会给出 number；统一按 string|number 处理。 */
+  hz: string | number
+  algo: string
+  taps: string | number
+}
+
+const sheet = ref<SheetState | null>(null)
 
 function openSheet(input: string, output: string): void {
   const current = shown(input, output)
-  sheet.value = { input, output, gain: current.connected ? current.gain ?? 0 : 0 }
+  const filter = cellFilter(input, output)
+  sheet.value = {
+    input,
+    output,
+    gain: current.connected ? current.gain ?? 0 : 0,
+    connected: current.connected,
+    kind: filter?.kind ?? 'low_cut',
+    hz: filter === null ? '' : String(filter.hz),
+    algo: filter === null ? 'LR4' : filter.mode === 'fir' ? 'FIR' : filter.filter_type,
+    taps: String(filter?.taps ?? DEFAULT_TAPS)
+  }
+}
+
+/** 采样率上限校验（菜单与抽屉共用）。 */
+function hzValidationError(hz: number): string | null {
+  if (!Number.isFinite(hz) || hz <= 0) return t('routingV2.filterInvalidNumber')
+  const rate = statusState.data?.format.plan_rate ?? null
+  const limit = rate === null ? null : rate / 2
+  if (limit !== null && hz >= limit) return t('routingV2.filterHzTooHigh', { limit: String(limit) })
+  return null
 }
 
 function closeSheet(): void {
   sheet.value = null
 }
 
-function sheetConnect(): void {
+function sheetTitle(): string {
   const target = sheet.value
-  if (target === null) return
-  markDraft({ in_channel: target.input, out_channel: target.output, gain_db: clamp(target.gain), connected: true })
-  sheet.value = null
+  if (target === null) return ''
+  const inputLabel = matrix.value?.inputs.find((item) => item.id === target.input)?.label ?? target.input
+  const column = orderedColumns.value.find((item) => item.id === target.output)
+  return inputLabel + ' → ' + (column === undefined ? target.output : column.index + ' ' + column.label)
 }
 
-function sheetDisconnect(): void {
+function sheetToggleConnect(): void {
   const target = sheet.value
   if (target === null) return
-  const current = shown(target.input, target.output)
-  if (current.connected) {
-    markDraft({ in_channel: target.input, out_channel: target.output, gain_db: current.gain ?? 0, connected: false })
+  sheet.value = { ...target, connected: !target.connected }
+}
+
+/** 抽屉里的「应用」：先把本格草稿写入 pending，再走统一应用；成功后关抽屉。 */
+function sheetApply(): void {
+  const target = sheet.value
+  if (target === null) return
+  const hzText = String(target.hz).trim()
+  let filter: CellFilter | null = null
+  if (hzText !== '') {
+    const hz = Number(hzText)
+    const problem = hzValidationError(hz)
+    if (problem !== null) {
+      ElMessage.error(problem)
+      return
+    }
+    const isFir = target.algo === 'FIR'
+    filter = {
+      kind: target.kind,
+      hz,
+      filter_type: isFir ? FIR_TYPE : target.algo,
+      mode: isFir ? 'fir' : 'iir',
+      taps: isFir ? Number(target.taps) || DEFAULT_TAPS : null
+    }
   }
-  sheet.value = null
+  markDraft({
+    in_channel: target.input,
+    out_channel: target.output,
+    gain_db: clamp(target.gain),
+    connected: target.connected,
+    filter
+  })
+  void apply().then((ok) => {
+    if (ok) sheet.value = null
+  })
 }
 
 function clamp(value: number): number {
@@ -515,6 +589,29 @@ function onContextMenu(event: MouseEvent, input: string, output: string): void {
   event.preventDefault()
   menu.value = { x: event.clientX, y: event.clientY, input, output }
   openMenuFilterState()
+}
+
+/** 长按 = 右键的等价物（手机快捷方式，不是唯一入口；单击仍开抽屉）。 */
+const longPressFired = ref(false)
+let pressTimer: number | null = null
+
+function onCellPointerDown(event: PointerEvent, input: string, output: string): void {
+  if (!isMobile.value) return
+  longPressFired.value = false
+  cancelLongPress()
+  pressTimer = window.setTimeout(() => {
+    pressTimer = null
+    longPressFired.value = true
+    menu.value = { x: event.clientX, y: event.clientY, input, output }
+    openMenuFilterState()
+  }, 500)
+}
+
+function cancelLongPress(): void {
+  if (pressTimer !== null) {
+    window.clearTimeout(pressTimer)
+    pressTimer = null
+  }
 }
 
 function closeMenu(): void {
@@ -800,7 +897,7 @@ onBeforeUnmount(() => {
         <div class="h">{{ t('routingV2.emptyHint') }}</div>
       </div>
 
-      <div v-else class="k-mx-wrap">
+      <div v-else ref="matrixWrap" class="k-mx-wrap" @scroll.passive="onMatrixScroll">
         <table class="k-mx">
           <thead>
             <tr>
@@ -835,6 +932,10 @@ onBeforeUnmount(() => {
                     class="c"
                     :class="{ sel: pending.has(cellKey(input.id, column.id)) }"
                     @click="onAltClick($event, input.id, column.id)"
+                    @pointerdown="onCellPointerDown($event, input.id, column.id)"
+                    @pointerup="cancelLongPress"
+                    @pointercancel="cancelLongPress"
+                    @pointerleave="cancelLongPress"
                     @wheel="onWheel($event, input.id, column.id)"
                     @contextmenu="onContextMenu($event, input.id, column.id)"
                   >
@@ -863,17 +964,63 @@ onBeforeUnmount(() => {
 
     <Sheet
       v-if="sheet !== null"
-      :title="`${sheet.input} → ${sheet.output}`"
+      :title="sheetTitle()"
       :close-label="t('routingV2.sheetClose')"
       @close="closeSheet"
     >
       <label class="sheet-field">
         <span>{{ t('routingV2.sheetGain') }}</span>
+        <b class="k-mono">{{ sheet.gain.toFixed(1) }} dB</b>
+      </label>
+      <input
+        v-model.number="sheet.gain"
+        class="sheet-slider"
+        type="range"
+        min="-60"
+        max="0"
+        step="0.5"
+        :aria-label="t('routingV2.sheetGain')"
+      />
+      <label class="sheet-field">
+        <span>{{ t('routingV2.sheetGainNumber') }}</span>
         <input v-model.number="sheet.gain" type="number" min="-60" max="0" step="0.5" inputmode="decimal" />
       </label>
+
+      <div class="sheet-divider">{{ t('routingV2.sheetFilter') }}</div>
+      <div class="sheet-grid">
+        <label class="sheet-field">
+          <span>{{ t('routingV2.filterKind') }}</span>
+          <select v-model="sheet.kind">
+            <option value="low_cut">{{ t('routingV2.lowCut') }}</option>
+            <option value="high_cut">{{ t('routingV2.highCut') }}</option>
+          </select>
+        </label>
+        <label class="sheet-field">
+          <span>{{ t('routingV2.freqHz') }}</span>
+          <input v-model="sheet.hz" type="number" min="0" step="any" inputmode="decimal" placeholder="Hz" />
+        </label>
+        <label class="sheet-field">
+          <span>{{ t('routingV2.filterAlgo') }}</span>
+          <select v-model="sheet.algo">
+            <option v-for="algo in FILTER_ALGOS" :key="algo" :value="algo">{{ algo }}</option>
+          </select>
+        </label>
+        <label v-if="sheet.algo === 'FIR'" class="sheet-field">
+          <span>{{ t('routingV2.filterTaps') }}</span>
+          <input v-model="sheet.taps" type="number" min="1" step="1" />
+        </label>
+      </div>
+      <p class="k-small k-dim">{{ t('routingV2.filterTwinHint') }}</p>
+      <p class="k-small k-dim">{{ t('routingV2.sheetApplyHint') }}</p>
+
       <template #actions>
-        <button type="button" class="k-btn primary" @click="sheetConnect">{{ t('routingV2.sheetConnect') }}</button>
-        <button type="button" class="k-btn danger" @click="sheetDisconnect">{{ t('routingV2.sheetDisconnect') }}</button>
+        <button type="button" class="k-btn ghost" @click="sheetToggleConnect">
+          {{ sheet.connected ? t('routingV2.sheetDisconnect') : t('routingV2.sheetRestore') }}
+        </button>
+        <button type="button" class="k-btn primary" :disabled="applying" @click="sheetApply">
+          {{ t('routingV2.sheetApply') }}
+        </button>
+        <button type="button" class="k-btn ghost" @click="closeSheet">{{ t('routingV2.sheetClose') }}</button>
       </template>
     </Sheet>
 
@@ -1036,7 +1183,30 @@ onBeforeUnmount(() => {
   /* 矩阵自身横向滚动，页面不整体溢出 */
   .k-mx-wrap {
     max-width: 100%;
-    max-height: 60vh;
+    max-height: 62vh;
+    overflow: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* 横向滚动时固定左侧输出名：td 的 position:sticky 在本页表格里不生效，
+     改用 scroll 事件写 --pin 做 translateX 固定（实测 left 保持 44px）。 */
+  .k-mx th.corner,
+  .k-mx td.rh {
+    transform: translateX(var(--pin, 0px));
+    z-index: 3;
+    background: var(--khaen-panel);
+  }
+
+  .k-mx tr.child td.c {
+    min-width: 44px;
+    min-height: 44px;
+    touch-action: manipulation;
+  }
+
+  .fmark {
+    font-size: 10px;
+    top: 1px;
+    right: 2px;
   }
 
   .k-mx tr.child td.c {
@@ -1058,6 +1228,31 @@ onBeforeUnmount(() => {
   color: var(--khaen-text-secondary);
 }
 
+.sheet-slider {
+  width: 100%;
+  height: 44px;
+  accent-color: var(--khaen-accent);
+}
+.sheet-divider {
+  margin-top: 4px;
+  font-size: var(--khaen-font-small);
+  color: var(--khaen-text-secondary);
+  border-top: 1px solid var(--khaen-border);
+  padding-top: 8px;
+}
+.sheet-grid {
+  display: grid;
+  gap: 8px;
+}
+.sheet-field select {
+  width: 140px;
+  height: 44px;
+  padding: 0 10px;
+  border-radius: 12px;
+  border: 1px solid var(--khaen-border-strong);
+  background: var(--khaen-bg);
+  color: var(--khaen-text);
+}
 .sheet-field input {
   width: 120px;
   height: 44px;

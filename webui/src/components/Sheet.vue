@@ -18,12 +18,19 @@ withDefaults(
 )
 
 const emit = defineEmits<{ (event: 'close'): void }>()
+
+/** 软键盘弹出时把获得焦点的输入滚进可视区（iOS/Android 都需要）。 */
+function onFocusIn(event: FocusEvent): void {
+  const target = event.target
+  if (!(target instanceof HTMLElement)) return
+  window.setTimeout(() => target.scrollIntoView({ block: 'center', behavior: 'smooth' }), 250)
+}
 </script>
 
 <template>
   <Teleport to="body">
     <div class="k-sheet-mask" @click.self="emit('close')">
-    <div class="k-sheet" role="dialog" aria-modal="true" @click.stop>
+    <div class="k-sheet" role="dialog" aria-modal="true" @click.stop @focusin="onFocusIn">
       <div class="k-sheet__head">
         <h3 class="k-sheet__title">{{ title }}</h3>
         <button type="button" class="k-sheet__close" :aria-label="closeLabel" @click="emit('close')">×</button>

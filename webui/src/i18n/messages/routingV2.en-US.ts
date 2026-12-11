@@ -93,6 +93,11 @@ const messages = {
     filterTaps: 'Taps',
     filterSave: 'Save',
     filterBack: 'Back',
+    sheetGainNumber: 'Value (dB)',
+    sheetFilter: 'Filter',
+    sheetRestore: 'Reconnect',
+    sheetApply: 'Apply cell',
+    sheetApplyHint: 'Apply takes effect immediately (through the shared apply queue); failures show the daemon reason verbatim.',
     roleUnassigned: 'unassigned',
     readbackMismatch: 'readback differs from expectation: {count} cell(s) did not take effect as written (the daemon accepted it but the readback matrix shows another value; the draft is kept so you can retry).'
   },
