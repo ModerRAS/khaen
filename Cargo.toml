@@ -26,6 +26,7 @@ members = [
   "crates/admm-design",
   "crates/budget",
   "crates/mimo-controller",
+  "crates/mimo-joint",
   "crates/measure-tool",
   "xtask",
 ]

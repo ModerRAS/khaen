@@ -1,0 +1,9 @@
+[package]
+name = "khaen-mimo-joint"
+description = "联合求解 + 每路预算约束的低频支援设计器（5 源 × 5 喇叭滤波器矩阵）。纯计算库，无 IO、无设备依赖，供测量工具与运行时共用。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+realfft = "3"

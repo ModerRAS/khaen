@@ -538,6 +538,13 @@ name = "khaen-mimo-design"
 version = "0.1.99"
 
 [[package]]
+name = "khaen-mimo-joint"
+version = "0.1.99"
+dependencies = [
+ "realfft",
+]
+
+[[package]]
 name = "khaen-modal-design"
 version = "0.1.99"
 dependencies = [
@@ -596,6 +603,7 @@ name = "khaen-sound-lab"
 version = "0.1.99"
 dependencies = [
  "anyhow",
+ "khaen-mimo-joint",
  "num-complex",
  "rustfft",
  "serde",

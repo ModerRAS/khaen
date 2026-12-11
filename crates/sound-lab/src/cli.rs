@@ -19,9 +19,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
+use khaen_mimo_joint::{Budget, JointConfig};
+
 use crate::cfg::{default_data_dir, Algo, LabParams, Target, LANE_PHYS, N_CHANNELS};
 use crate::design::{design_column, load_plants, predict};
-use crate::dsp::{bandpass, deconvolve, next_pow2, Fft};
+use crate::dsp::{bandpass, deconvolve, next_pow2, Cx, Fft};
 use crate::io;
 use crate::metrics::evaluate;
 use crate::report;
@@ -113,7 +115,9 @@ pub fn usage() -> String {
         "  khaen-sound lab design --version <id> --algo <linear|magonly|minphase|cancelonly>",
         "                        [--lookahead-ms 100] [--tail 20480] [--plants <DIR>]",
         "                        [--status candidate|adopted|rejected] [--reject-reason <s>] [--note <s>]",
-        "  khaen-sound lab stim --version <id> [--level -24.5] [--sweep-s 6]",
+        "  khaen-sound lab stim --mode seq --version <id> [--level -24.5] [--sweep-s 6]",
+        "  khaen-sound lab stim --mode allsum --support <on|off> --version <id>",
+        "                        （五路同播：峰值需求/撞顶/预算余量，详见 lab stim --help）",
         "  khaen-sound lab plant --wav <path> --tag <t> [--sweep <path>] [--offsets 0,6.5,13,19.5,26]",
         "  khaen-sound lab verify --version <id> --wav <path> [--tol 3.0]",
         "  khaen-sound lab compare <verA> <verB>",
@@ -217,6 +221,289 @@ fn find_plants(vdir: &Path, data_dir: &Path, explicit: Option<&str>) -> Result<P
     )
 }
 
+/// EDT（T10）：从 idx 起反向能量衰减 10 dB 所需时间（ms）。
+fn edt_ms(seg: &[f64], idx: usize, fs: f64) -> f64 {
+    let n = seg.len();
+    let mut back = vec![0.0f64; n + 1];
+    for i in (0..n).rev() {
+        back[i] = back[i + 1] + seg[i] * seg[i];
+    }
+    let i0 = idx.min(n);
+    let e0 = back[i0].max(1e-300);
+    let target = e0 * 0.1; // -10 dB 能量
+    for i in i0..n {
+        if back[i] <= target {
+            return (i - i0) as f64 * 1e3 / fs;
+        }
+    }
+    (n - i0) as f64 * 1e3 / fs
+}
+
+/// 联合求解设计（v3-joint-budget）：调用 khaen-mimo-joint，输出 5×5 矩阵与报告。
+///
+/// 与逐列设计的区别：对角线不再是隐含的单位脉冲，而是「直通 + 修正」的 FIR；
+/// 预算按「五路同播时每只喇叭的复合峰值」判定，而不是逐列各自归一。
+#[allow(clippy::too_many_lines)]
+fn cmd_design_joint(
+    data_dir: &Path,
+    rest: &[String],
+    p: &LabParams,
+    id: &str,
+    status: &str,
+    reject_reason: Option<String>,
+    note: &str,
+) -> Result<i32> {
+    let budget_db = opt_f64(rest, "--budget-dbfs", -14.0);
+    let content_db = opt_f64(rest, "--content-dbfs", -14.0);
+    let compare_budget: Option<f64> = match opt(rest, "--compare-budget-dbfs") {
+        Some("none") | Some("off") => None,
+        Some(v) => v.parse().ok(),
+        None => Some(-6.0),
+    };
+    let iters = opt_usize(rest, "--joint-iters", 24);
+    let step = opt_f64(rest, "--joint-step", 0.7);
+    let reg = opt_f64(rest, "--joint-reg", 1e-3);
+    let vdir = report::version_dir(data_dir, id);
+    io::ensure_dir(&vdir)?;
+    let plants_src = find_plants(&vdir, data_dir, opt(rest, "--plants"))?;
+    let plants_dir = vdir.join("plants");
+    copy_plants(&plants_src, &plants_dir)?;
+
+    let design_fft = Fft::new(p.nf);
+    let seg_fft = Fft::new(p.seg);
+    let conv_n = next_pow2(p.nf + p.filter_len());
+    let conv_fft = Fft::new(conv_n);
+    let plants = load_plants(&design_fft, &plants_dir, LANE_PHYS.len())?;
+    let pre = p.pre();
+    let d0 = p.lookahead_samples();
+    let band = p.eval_band();
+    let n_lane = LANE_PHYS.len();
+
+    let make_cfg = |budget: f64| JointConfig {
+        fs: p.fs,
+        n_fft: p.nf,
+        filter_len: p.filter_len(),
+        lookahead: d0,
+        band_lo: p.band_lo,
+        band_hi: p.band_hi,
+        ramp_lo: p.ramp_lo,
+        ramp_hi: p.ramp_hi,
+        eval_lo: p.eval_lo,
+        eval_hi: p.eval_hi,
+        budget: Budget {
+            max_peak_dbfs: budget,
+            content_peak_dbfs: content_db,
+            per_lane_dbfs: None,
+        },
+        level_db: None,
+        iterations: iters,
+        step,
+        reg,
+    };
+
+    println!(
+        "lab design 版本 {}（算法 joint_budget：联合求解 + 每路预算）",
+        id
+    );
+    println!(
+        "  预算 数字峰值 ≤ {:.1} dBFS，内容 {:.1} dBFS → 允许复合增益 {:+.1} dB（0 dB = 不允许任何提升）",
+        budget_db,
+        content_db,
+        budget_db - content_db
+    );
+    println!(
+        "  前视 {:.1} ms（{} 采样），tail {}，滤波长度 {}，nf {}，seg {}，联合迭代 {} 轮",
+        p.lookahead_ms,
+        d0,
+        p.tail,
+        p.filter_len(),
+        p.nf,
+        p.seg,
+        iters
+    );
+    println!("  plant 来源 {}（已登记指纹）", plants_src.display());
+
+    let sol = khaen_mimo_joint::solve_joint(&plants.time, &make_cfg(budget_db))
+        .map_err(|e| anyhow::anyhow!("联合求解失败: {e}"))?;
+    let sens = match compare_budget {
+        Some(b) if (b - budget_db).abs() > 1e-9 => {
+            Some((b, khaen_mimo_joint::solve_joint(&plants.time, &make_cfg(b))))
+        }
+        _ => None,
+    };
+
+    // ---- 产物：25 条系数 + 5 条预测 ----
+    io::ensure_dir(vdir.join("coeff"))?;
+    io::ensure_dir(vdir.join("pred"))?;
+    let mut coeff_refs: Vec<Value> = Vec::new();
+    for i in 0..n_lane {
+        for j in 0..n_lane {
+            let name = format!("coeff/c_{}_{}.f64", i, j);
+            let path = vdir.join(&name);
+            io::write_f64(&path, &sol.filters[j][i])?;
+            coeff_refs.push(report::file_ref(&path, &name));
+        }
+    }
+
+    let mut lanes: Vec<Value> = Vec::new();
+    let mut ripple_bad = false;
+    let mut edc_bad = false;
+    let mut edt_worst = 0.0f64;
+    let mut rows: Vec<(usize, f64, f64, f64, f64, f64)> = Vec::new(); // (src, spread, edc50, edc100, edt, peak)
+    for i in 0..n_lane {
+        let mut pred = vec![0.0f64; p.seg];
+        for j in 0..n_lane {
+            let y = conv_fft.convolve(&sol.filters[j][i], &plants.time[j], p.seg);
+            for (t, v) in y.iter().enumerate().take(p.seg) {
+                pred[t] += *v;
+            }
+        }
+        io::write_f64(vdir.join(format!("pred/pred_{}.f64", i)), &pred)?;
+        let before = evaluate(&plants.time[i], pre, &seg_fft, p.fs, band);
+        let after = evaluate(&pred, pre + d0, &seg_fft, p.fs, band);
+        let edt = edt_ms(&pred, pre + d0, p.fs);
+        let peak = pred.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        ripple_bad |= after.spread > 3.0;
+        edc_bad |= after.edc[1] > -25.0;
+        edt_worst = edt_worst.max(edt);
+        rows.push((i, after.spread, after.edc[1], after.edc[2], edt, peak));
+        lanes.push(json!({
+            "lane": i,
+            "phys": LANE_PHYS[i],
+            "before": before.to_json(),
+            "after": after.to_json(),
+            "edt_ms": edt,
+            "peak_response": peak,
+            "peak_gain_db": sol.lane_gain_db[i],
+            "peak_dbfs": sol.lane_peak_dbfs[i],
+            "margin_db": sol.lane_margin_db[i],
+        }));
+    }
+    let budget_ok = sol.feasible && sol.lane_margin_db.iter().all(|m| *m >= -0.05);
+    let acceptance_ok = budget_ok && !ripple_bad && !edc_bad;
+
+    println!();
+    println!(
+        "  可达目标电平 {:.2} dB（原始单路带内中位 {:.2} dB → {:+.2} dB）",
+        sol.level_db, sol.raw_level_db, sol.level_vs_raw_db
+    );
+    println!("  每只喇叭（五路内容同播时）的复合峰值：");
+    println!(
+        "  {:<4} {:>4} {:>12} {:>12} {:>10}",
+        "喇叭", "ch", "峰值增益dB", "需求dBFS", "余量dB"
+    );
+    for j in 0..n_lane {
+        println!(
+            "  {:<4} {:>4} {:>12.2} {:>12.2} {:>10.2}",
+            j, LANE_PHYS[j], sol.lane_gain_db[j], sol.lane_peak_dbfs[j], sol.lane_margin_db[j]
+        );
+    }
+    println!();
+    println!(
+        "  {:<4} {:>10} {:>10} {:>10} {:>9} {:>12}",
+        "源", "起伏dB", "EDC50", "EDC100", "EDTms", "响应峰值"
+    );
+    for (i, sp, e50, e100, edt, peak) in &rows {
+        println!(
+            "  {:<4} {:>10.2} {:>10.2} {:>10.2} {:>9.1} {:>12.2e}",
+            i, sp, e50, e100, edt, peak
+        );
+    }
+    println!();
+    println!(
+        "  验收：预算 {}（每路余量 ≥ 0），起伏 ≤ 3 dB {}，EDC50 ≤ -25 dB {}，EDT 最差 {:.1} ms",
+        if budget_ok { "PASS" } else { "FAIL" },
+        if ripple_bad { "FAIL" } else { "PASS" },
+        if edc_bad { "FAIL" } else { "PASS" },
+        edt_worst
+    );
+    if let Some((b, s)) = &sens {
+        match s {
+            Ok(s) => println!(
+                "  放宽预算到 {:.1} dBFS（允许 {:+.1} dB）：可达电平 {:+.2} dB（比 -14 预算高 {:+.2} dB），响应形状不变",
+                b,
+                b - content_db,
+                s.level_db,
+                s.level_db - sol.level_db
+            ),
+            Err(e) => println!("  放宽预算到 {:.1} dBFS：求解失败（{e}）", b),
+        }
+    }
+
+    let sensitivity = match &sens {
+        Some((b, Ok(s))) => json!([{
+            "budget_dbfs": b,
+            "content_dbfs": content_db,
+            "allowed_gain_db": b - content_db,
+            "level_db": s.level_db,
+            "level_gain_vs_main_db": s.level_db - sol.level_db,
+        }]),
+        _ => json!([]),
+    };
+    let joint_json = json!({
+        "budget_dbfs": budget_db,
+        "content_dbfs": content_db,
+        "allowed_gain_db": budget_db - content_db,
+        "feasible": sol.feasible,
+        "level_db": sol.level_db,
+        "max_level_db": sol.max_level_db,
+        "level_vs_raw_db": sol.level_vs_raw_db,
+        "raw_level_db": sol.raw_level_db,
+        "iterations": sol.iterations,
+        "lane_gain_db": sol.lane_gain_db,
+        "lane_peak_dbfs": sol.lane_peak_dbfs,
+        "lane_margin_db": sol.lane_margin_db,
+        "response_dev_db": sol.response_dev_db,
+        "response_dev_rms_db": sol.response_dev_rms_db,
+        "sensitivity": sensitivity,
+        "acceptance": {
+            "budget_ok": budget_ok,
+            "ripple_ok": !ripple_bad,
+            "edc50_ok": !edc_bad,
+            "edt_worst_ms": edt_worst,
+            "ok": acceptance_ok,
+        },
+    });
+
+    let mut plant_refs = Vec::new();
+    for i in 0..n_lane {
+        let name = format!("plants/plant_{}.f64", i);
+        plant_refs.push(report::file_ref(&vdir.join(&name), &name));
+    }
+    let mut cmdline = String::from("khaen-sound lab design");
+    for a in rest {
+        cmdline.push(' ');
+        cmdline.push_str(a);
+    }
+    let v = json!({
+        "schema": report::SCHEMA,
+        "id": id,
+        "algo": p.algo.as_str(),
+        "status": status,
+        "reject_reason": reject_reason,
+        "note": note,
+        "created": report::now_string(),
+        "host": report::hostname(),
+        "cmdline": cmdline,
+        "params": p.to_json(),
+        "plants": plant_refs,
+        "coeffs": coeff_refs,
+        "metrics": { "lanes": lanes, "selfcheck": Value::Null, "joint": joint_json },
+        "verify": Value::Null,
+    });
+    report::write_metrics_json(&vdir, &v)?;
+    report::write_version_json(&vdir, &v)?;
+    io::write_text(vdir.join("report.md"), &report::report_md(&v))?;
+    println!();
+    println!("产物目录 {}", vdir.display());
+    println!(
+        "  version.json / metrics.json / report.md / coeff/（{} 条 5×5）/ pred/（{} 条）/ plants/",
+        n_lane * n_lane,
+        n_lane
+    );
+    Ok(if acceptance_ok { 0 } else { 4 })
+}
+
 #[allow(clippy::too_many_lines)]
 fn cmd_design(data_dir: &Path, rest: &[String]) -> Result<i32> {
     let id = require_version(rest)?;
@@ -256,6 +543,18 @@ fn cmd_design(data_dir: &Path, rest: &[String]) -> Result<i32> {
     }
     let note = opt_str(rest, "--note", "");
 
+    if p.algo == Algo::Joint {
+        return cmd_design_joint(
+            data_dir,
+            rest,
+            &p,
+            &id,
+            &status,
+            reject_reason.clone(),
+            &note,
+        );
+    }
+
     let vdir = report::version_dir(data_dir, &id);
     io::ensure_dir(&vdir)?;
     let plants_src = find_plants(&vdir, data_dir, opt(rest, "--plants"))?;
@@ -291,6 +590,13 @@ fn cmd_design(data_dir: &Path, rest: &[String]) -> Result<i32> {
     io::ensure_dir(vdir.join("coeff"))?;
     io::ensure_dir(vdir.join("pred"))?;
 
+    // 行和（五路内容同播时的复合）峰值增益：S_j(f) = 1 + Σ_{k≠j} C_kj(f)。
+    // 这是「今天真机撞顶」的那个数——每次设计都报，不再事后才发现。
+    let budget_db = opt_f64(rest, "--budget-dbfs", -14.0);
+    let content_db = opt_f64(rest, "--content-dbfs", -14.0);
+    let nbin = nf / 2 + 1;
+    let mut row_spec: Vec<Vec<Cx>> = vec![vec![Cx::new(1.0, 0.0); nbin]; LANE_PHYS.len()];
+
     let mut lanes: Vec<Value> = Vec::new();
     let mut coeff_refs: Vec<Value> = Vec::new();
     for k in 0..LANE_PHYS.len() {
@@ -302,6 +608,14 @@ fn cmd_design(data_dir: &Path, rest: &[String]) -> Result<i32> {
                 let path = vdir.join(&name);
                 io::write_f64(&path, c)?;
                 coeff_refs.push(report::file_ref(&path, &name));
+                let mut spec = vec![Cx::new(0.0, 0.0); nf];
+                for (t, v) in c.iter().enumerate() {
+                    spec[t].re = *v;
+                }
+                design_fft.forward(&mut spec);
+                for b in 0..nbin {
+                    row_spec[j][b] += spec[b];
+                }
             }
         }
         let pred = predict(&conv_fft, &plants, k, &col, p.seg);
@@ -326,6 +640,56 @@ fn cmd_design(data_dir: &Path, rest: &[String]) -> Result<i32> {
             "before": before.to_json(),
             "after": after.to_json(),
         }));
+    }
+
+    // ---- 增益需求（一等公民）----
+    let mut gain_lanes: Vec<Value> = Vec::new();
+    let mut worst_gain = 0.0f64;
+    let mut worst_demand = f64::NEG_INFINITY;
+    let mut worst_margin = f64::INFINITY;
+    println!();
+    println!(
+        "增益需求（五路同播、内容 {:.1} dBFS 时，每只喇叭的复合峰值）：",
+        content_db
+    );
+    println!(
+        "  {:<4} {:>4} {:>12} {:>12} {:>10}",
+        "喇叭", "ch", "峰值增益dB", "需求dBFS", "余量dB"
+    );
+    for (j, row) in row_spec.iter().enumerate() {
+        let g = row.iter().fold(0.0f64, |m, v| m.max(v.norm()));
+        let gain_db = 20.0 * g.max(1e-300).log10();
+        let demand_db = content_db + gain_db;
+        let margin_db = budget_db - demand_db;
+        worst_gain = worst_gain.max(gain_db);
+        worst_demand = worst_demand.max(demand_db);
+        worst_margin = worst_margin.min(margin_db);
+        println!(
+            "  {:<4} {:>4} {:>12.2} {:>12.2} {:>10.2}",
+            j, LANE_PHYS[j], gain_db, demand_db, margin_db
+        );
+        gain_lanes.push(json!({
+            "lane": j, "phys": LANE_PHYS[j],
+            "peak_gain_db": gain_db, "demand_dbfs": demand_db, "margin_db": margin_db,
+        }));
+    }
+    let gain_budget = json!({
+        "budget_dbfs": budget_db,
+        "content_dbfs": content_db,
+        "allowed_gain_db": budget_db - content_db,
+        "lanes": gain_lanes,
+        "worst_gain_db": worst_gain,
+        "worst_demand_dbfs": worst_demand,
+        "worst_margin_db": worst_margin,
+        "within_budget": worst_margin >= -0.05,
+    });
+    if worst_margin < -0.05 {
+        println!(
+            "  ⚠ 超预算：最差需求 {:.2} dBFS 比预算 {:.1} dBFS 高 {:.2} dB（五路同播会削顶）",
+            worst_demand, budget_db, -worst_margin
+        );
+    } else {
+        println!("  预算内：最差余量 {:+.2} dB", worst_margin);
     }
 
     // ---- 自检（只在完全命中验收基线参数时做）----
@@ -402,7 +766,7 @@ fn cmd_design(data_dir: &Path, rest: &[String]) -> Result<i32> {
         "params": p.to_json(),
         "plants": plant_refs,
         "coeffs": coeff_refs,
-        "metrics": { "lanes": lanes, "selfcheck": selfcheck },
+        "metrics": { "lanes": lanes, "selfcheck": selfcheck, "gain_budget": gain_budget },
         "verify": Value::Null,
     });
     report::write_metrics_json(&vdir, &v)?;
@@ -488,6 +852,20 @@ fn scale_channels(chans: &mut [Vec<f64>], target_dbfs: f64) {
 // ---------------------------------------------------------------- stim
 
 fn cmd_stim(data_dir: &Path, rest: &[String]) -> Result<i32> {
+    if rest.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{}", stim_usage());
+        return Ok(0);
+    }
+    let mode = opt_str(rest, "--mode", "seq");
+    match mode.as_str() {
+        "seq" => cmd_stim_seq(data_dir, rest),
+        "allsum" => cmd_stim_allsum(data_dir, rest),
+        other => bail!("未知 --mode {:?}；可选: seq | allsum", other),
+    }
+}
+
+/// seq 模式：5 段分列测试（每段一只发声 + 其余四只抵消），产物是 5 个 22 声道 WAV。
+fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
     let id = require_version(rest)?;
     let vdir = report::version_dir(data_dir, &id);
     let v = report::read_version_json(&vdir)?;
@@ -503,11 +881,14 @@ fn cmd_stim(data_dir: &Path, rest: &[String]) -> Result<i32> {
     // 也放一份到 data_dir 根，方便 plant 在没有 --sweep 时找到
     let _ = io::write_f64(data_dir.join("sweep.f64"), &sweep);
 
+    // 联合解（v3-joint-budget）的对角线也是 FIR（直通 + 修正），必须一起读；
+    // 逐列解的对角线是隐含的单位脉冲（播放原扫频）。
+    let joint = v.get("metrics").and_then(|m| m.get("joint")).is_some();
     let mut coeffs: Vec<Vec<Option<(Vec<f64>, String)>>> = Vec::with_capacity(nseg);
     for k in 0..nseg {
         let mut row = Vec::with_capacity(nseg);
         for j in 0..nseg {
-            if j == k {
+            if j == k && !joint {
                 row.push(None);
                 continue;
             }
@@ -575,6 +956,8 @@ fn cmd_stim(data_dir: &Path, rest: &[String]) -> Result<i32> {
             "len": io::file_ref(&stim_dir.join(format!("lane{}.wav", k))).0,
         })).collect::<Vec<_>>(),
         "sweep_sha256": io::file_ref(&stim_dir.join("sweep.f64")).1,
+        "mode": if joint { "joint_matrix_5x5" } else { "per_column" },
+        "coeff_per_lane": if joint { nseg } else { nseg - 1 },
     });
     io::write_text(
         stim_dir.join("stim.json"),
@@ -614,6 +997,664 @@ fn cmd_stim(data_dir: &Path, rest: &[String]) -> Result<i32> {
         "播放用：khaen-sound play <上面的 WAV>（会先过 gate：时段 / 连续时长 / 日配额 / 审计）"
     );
     Ok(0)
+}
+
+// ---------------------------------------------------------------- stim: allsum 模式
+//
+// 五路同播总响应测试（2026-12-11 真机发现的"结构性不可实现"就出在这里）：
+//   五只喇叭同时播放同一段 40–240 Hz 带通扫频，
+//   支援开时第 j 只放 δ + Σ_{i≠j} c_{i→j}（同时替另外四路抵消），支援关时五只都放原始扫频。
+// 逐列独立设计的 c_{i→j} 是"第 i 列单独发声、其余四只抵消"时解出来的；
+// 五路同播时每只喇叭要同时承担四列抵消量，于是**每只的峰值需求**可能超过 0 dBFS，
+// 也就是数字域根本放不下——文件只能压低出声级，A/B 两边压的量还不一样。
+// 所以这里把"峰值需求 / 是否撞顶 / 被压低多少 dB"作为**主产物**打印并写进 version.json，
+// 而不是默默生成一个不能用的 WAV。
+
+/// 唤醒前导时长（秒）：0–6 s。
+pub const ALLSUM_LEAD_S: f64 = 6.0;
+/// 测量段前的静音（秒）：6–9 s。
+pub const ALLSUM_GAP_S: f64 = 3.0;
+/// 测量段起点（秒）。
+pub const ALLSUM_START_S: f64 = ALLSUM_LEAD_S + ALLSUM_GAP_S;
+/// allsum 的扫频时长（秒）：留出滤波器尾巴后总长仍压在 15 s 内。
+pub const ALLSUM_SWEEP_S: f64 = 5.0;
+/// 播放带（Hz）：40–240 带通（与参考实现 run_mkallsum 同口径）。
+pub const ALLSUM_BAND: (f64, f64) = (40.0, 240.0);
+/// 播放带的 FIR 长度（与参考实现同口径）。
+pub const ALLSUM_FIR_TAPS: usize = 8193;
+/// 预测麦克风峰值对齐目标（dBFS）：两版必须用同一判据。
+pub const ALLSUM_TARGET_PRED_DBFS: f64 = -28.0;
+/// 声卡输出的固定增益（dB）：数字 -14 dBFS 就等于输出满刻度 0 dBFS。
+pub const ALLSUM_OUTPUT_GAIN_DB: f64 = 14.0;
+/// 数字峰值上限（dBFS）：声卡输出有 +14 dB 增益，超过就是削顶。
+pub const ALLSUM_DIGITAL_LIMIT_DBFS: f64 = -14.0;
+/// 唤醒前导电平：相对测量段峰值 -30 dB。
+pub const ALLSUM_LEAD_LEVEL_DB: f64 = -30.0;
+/// 文件总时长上限（秒）。
+pub const ALLSUM_MAX_TOTAL_S: f64 = 15.0;
+/// 单次连续发身上限（秒）：与 gate::MAX_CONTINUOUS_S 同值，这里只做生成期自检。
+pub const ALLSUM_MAX_CONTINUOUS_S: f64 = 10.0;
+/// khaen-sound play 自身的电平上限（gate 里编译死的 MAX_PEAK_DBFS）。生成期只做提示，不代替判定。
+pub const PLAY_PEAK_CAP_DBFS: f64 = -24.0;
+
+/// allsum 的生成参数。
+#[derive(Clone, Debug)]
+pub struct AllSumParams {
+    pub fs: f64,
+    pub support: bool,
+    pub target_pred_dbfs: f64,
+    pub digital_limit_dbfs: f64,
+    pub lead_s: f64,
+    pub gap_s: f64,
+    pub lead_level_db: f64,
+    pub lead_f0: f64,
+    pub lead_f1: f64,
+    /// 每只播放通道的固定增益（dB），对应测量时的刻度差；缺省全 0。
+    pub calib_db: Vec<f64>,
+}
+
+impl Default for AllSumParams {
+    fn default() -> Self {
+        AllSumParams {
+            fs: 48000.0,
+            support: true,
+            target_pred_dbfs: ALLSUM_TARGET_PRED_DBFS,
+            digital_limit_dbfs: ALLSUM_DIGITAL_LIMIT_DBFS,
+            lead_s: ALLSUM_LEAD_S,
+            gap_s: ALLSUM_GAP_S,
+            lead_level_db: ALLSUM_LEAD_LEVEL_DB,
+            lead_f0: 50.0,
+            lead_f1: 100.0,
+            calib_db: vec![0.0; LANE_PHYS.len()],
+        }
+    }
+}
+
+/// allsum 的生成报告（峰值需求 / 撞顶 / 声级与时间预算）。
+#[derive(Clone, Debug)]
+pub struct AllSumReport {
+    pub support: bool,
+    /// 每只喇叭信号自身峰值（dB，未含对齐增益）
+    pub lane_signal_peak_db: Vec<f64>,
+    /// 每只喇叭的峰值需求（数字 dBFS）：对齐到目标预测声级时该通道必须达到的数字峰值
+    pub lane_peak_demand_db: Vec<f64>,
+    /// 每只喇叭的峰值需求（声卡输出口径 dBFS = 数字 + 14 dB）：> 0 就是物理上放不下
+    pub lane_peak_demand_out_db: Vec<f64>,
+    pub max_peak_demand_db: f64,
+    pub max_peak_demand_out_db: f64,
+    /// 是否撞顶（最大峰值需求超过数字上限）
+    pub clipped: bool,
+    /// 为防削顶整体压低了多少 dB（= 声级被压低的量）
+    pub clamp_reduction_db: f64,
+    pub target_pred_mic_db: f64,
+    pub achieved_pred_mic_db: f64,
+    pub digital_peak_dbfs: f64,
+    pub digital_limit_dbfs: f64,
+    pub segment_s: f64,
+    pub total_s: f64,
+    pub continuous_s: f64,
+    pub start_s: f64,
+    pub lane_order: Vec<usize>,
+    /// 与「支援关」同判据相比多要的峰值（dB，输出口径）——多路同播的结构成本。
+    pub support_peak_cost_db: Option<f64>,
+}
+
+impl AllSumReport {
+    /// 与声级预算的余量：达标时为正，撞顶压低时为负。
+    pub fn level_margin_db(&self) -> f64 {
+        self.achieved_pred_mic_db - self.target_pred_mic_db
+    }
+    /// 时间预算余量（总长 / 单次连续）。
+    pub fn total_margin_s(&self) -> f64 {
+        ALLSUM_MAX_TOTAL_S - self.total_s
+    }
+    pub fn continuous_margin_s(&self) -> f64 {
+        ALLSUM_MAX_CONTINUOUS_S - self.continuous_s
+    }
+    fn lane_user(&self, j: usize) -> usize {
+        self.lane_order.get(j).copied().unwrap_or(j)
+    }
+    pub fn to_json(&self) -> Value {
+        json!({
+            "support": if self.support { "on" } else { "off" },
+            "align_criterion": "predicted_mic_peak",
+            "target_pred_mic_db": self.target_pred_mic_db,
+            "achieved_pred_mic_db": self.achieved_pred_mic_db,
+            "lane_signal_peak_db": self.lane_signal_peak_db,
+            "lane_peak_demand_db": self.lane_peak_demand_db,
+            "lane_peak_demand_out_db": self.lane_peak_demand_out_db,
+            "output_gain_db": ALLSUM_OUTPUT_GAIN_DB,
+            "lane_phys": LANE_PHYS,
+            "max_peak_demand_db": self.max_peak_demand_db,
+            "max_peak_demand_out_db": self.max_peak_demand_out_db,
+            "any_lane_over_0dbfs_out": self
+                .lane_peak_demand_out_db
+                .iter()
+                .any(|d| *d > 0.0),
+            "clipped": self.clipped,
+            "clamp_reduction_db": self.clamp_reduction_db,
+            "digital_peak_dbfs": self.digital_peak_dbfs,
+            "digital_limit_dbfs": self.digital_limit_dbfs,
+            // 物理上放不下的判据：声卡输出口径的峰值需求 > 0 dBFS
+            "unrealizable": self.max_peak_demand_out_db > 0.0,
+            "layout": {
+                "lead_s": ALLSUM_LEAD_S,
+                "gap_s": ALLSUM_GAP_S,
+                "start_s": self.start_s,
+                "segment_s": self.segment_s,
+                "total_s": self.total_s,
+                "continuous_s": self.continuous_s,
+            },
+            "support_peak_cost_db": self.support_peak_cost_db,
+            "budget": {
+                "level": {
+                    "target_pred_mic_db": self.target_pred_mic_db,
+                    "achieved_pred_mic_db": self.achieved_pred_mic_db,
+                    "margin_db": self.level_margin_db(),
+                },
+                "time": {
+                    "total_s": self.total_s,
+                    "total_limit_s": ALLSUM_MAX_TOTAL_S,
+                    "total_margin_s": self.total_margin_s(),
+                    "continuous_s": self.continuous_s,
+                    "continuous_limit_s": ALLSUM_MAX_CONTINUOUS_S,
+                    "continuous_margin_s": self.continuous_margin_s(),
+                },
+            },
+        })
+    }
+}
+
+fn dbfs(x: f64) -> f64 {
+    20.0 * x.max(1e-300).log10()
+}
+
+/// 唤醒前导：50–100 Hz 对数扫频，淡入 2 s / 淡出 0.5 s，峰值归一到 1。
+fn lead_sweep(fs: f64, dur_s: f64, f0: f64, f1: f64, fade_in_s: f64, fade_out_s: f64) -> Vec<f64> {
+    let n = ((dur_s * fs).round() as usize).max(2);
+    let kk = (f1 / f0).ln() / dur_s;
+    let mut x: Vec<f64> = (0..n)
+        .map(|i| {
+            let t = i as f64 / fs;
+            (2.0 * PI * f0 * ((kk * t).exp() - 1.0) / kk).sin()
+        })
+        .collect();
+    let nfi = ((fade_in_s * fs).round() as usize).min(n / 2);
+    let nfo = ((fade_out_s * fs).round() as usize).min(n / 2);
+    for i in 0..nfi {
+        x[i] *= 0.5 - 0.5 * (PI * i as f64 / nfi as f64).cos();
+    }
+    for i in 0..nfo {
+        let idx = n - 1 - i;
+        x[idx] *= 0.5 - 0.5 * (PI * i as f64 / nfo as f64).cos();
+    }
+    let pk = x.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    if pk > 0.0 {
+        for v in x.iter_mut() {
+            *v /= pk;
+        }
+    }
+    x
+}
+
+/// 从每只喇叭的信号（不含 plant）生成 22 声道 allsum 激励，并给出峰值需求报告。
+///
+/// sigs[j] = 第 j 只（= LANE_PHYS[j] 通道）要播的信号，单位驱动；
+/// plants[j] = 该通道到麦克风的 plant；
+/// 电平判据：预测麦克风峰值对齐到 target_pred_dbfs（两版同一判据）；
+/// 若任一路的峰值需求超过 digital_limit_dbfs，整体压低并把压低量写进报告。
+pub fn plan_allsum(
+    sigs: &[Vec<f64>],
+    plants: &[Vec<f64>],
+    p: &AllSumParams,
+) -> Result<(Vec<Vec<f64>>, AllSumReport)> {
+    let n = LANE_PHYS.len();
+    if sigs.len() != n || plants.len() != n {
+        bail!(
+            "allsum 需要 {} 路信号与 plant（收到 {} / {}）",
+            n,
+            sigs.len(),
+            plants.len()
+        );
+    }
+    let gain = |j: usize| 10f64.powf(p.calib_db.get(j).copied().unwrap_or(0.0) / 20.0);
+    let segmax = sigs.iter().map(|s| s.len()).max().unwrap_or(0);
+    if segmax == 0 {
+        bail!("信号为空，无法生成 allsum 激励");
+    }
+
+    // 1) 预测麦克风：每路信号与对应 plant 卷积后求和，取最大
+    let plen = plants.iter().map(|h| h.len()).max().unwrap_or(0);
+    let mut acc = vec![0.0f64; segmax + plen];
+    for (j, sig) in sigs.iter().enumerate() {
+        let s: Vec<f64> = sig.iter().map(|v| v * gain(j)).collect();
+        let nfft = next_pow2(s.len() + plants[j].len());
+        let y = Fft::new(nfft).convolve(&s, &plants[j], s.len() + plants[j].len() - 1);
+        for (t, v) in y.iter().enumerate() {
+            if t < acc.len() {
+                acc[t] += v;
+            }
+        }
+    }
+    let pred = acc.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    if pred <= 0.0 {
+        bail!("预测麦克风信号全零：plant 或系数为空");
+    }
+
+    // 2) 对齐到目标的公共增益（两版同一判据）
+    let k_align = 10f64.powf(p.target_pred_dbfs / 20.0) / pred;
+
+    // 3) 每只喇叭的峰值需求
+    let mut lane_sig_peak_db = Vec::with_capacity(n);
+    let mut lane_peak_demand_db = Vec::with_capacity(n);
+    for (j, sig) in sigs.iter().enumerate() {
+        let pk = sig.iter().fold(0.0f64, |a, v| a.max(v.abs())) * gain(j);
+        lane_sig_peak_db.push(dbfs(pk));
+        lane_peak_demand_db.push(dbfs(pk * k_align));
+    }
+    let max_peak_demand_db = lane_peak_demand_db
+        .iter()
+        .cloned()
+        .fold(f64::NEG_INFINITY, f64::max);
+    // 声卡输出有 +14 dB 固定增益：数字 -14 dBFS 已经是输出满刻度
+    let lane_peak_demand_out_db: Vec<f64> = lane_peak_demand_db
+        .iter()
+        .map(|d| d + ALLSUM_OUTPUT_GAIN_DB)
+        .collect();
+    let max_peak_demand_out_db = max_peak_demand_db + ALLSUM_OUTPUT_GAIN_DB;
+
+    // 4) 撞顶判定：超过数字上限就整体压低（公共增益不破坏设计关系，但降声级）
+    let over = (max_peak_demand_db - p.digital_limit_dbfs).max(0.0);
+    let clipped = over > 1e-9;
+    let k = k_align * 10f64.powf(-over / 20.0);
+    let achieved_pred_mic_db = p.target_pred_dbfs - over;
+
+    // 5) 拼 22 声道：唤醒前导 -> 静音 -> 测量段
+    let lead_n = (p.lead_s * p.fs).round() as usize;
+    let gap_n = (p.gap_s * p.fs).round() as usize;
+    let start = lead_n + gap_n;
+    let total = start + segmax;
+    let mut chans = vec![vec![0.0f64; total]; N_CHANNELS];
+
+    let mut meas_peak = 0.0f64;
+    for (j, sig) in sigs.iter().enumerate() {
+        let g = gain(j) * k;
+        for v in sig.iter() {
+            if (v * g).abs() > meas_peak {
+                meas_peak = (v * g).abs();
+            }
+        }
+    }
+    let lead_amp = meas_peak * 10f64.powf(p.lead_level_db / 20.0);
+    let max_gain = (0..n).map(gain).fold(0.0f64, f64::max).max(1e-300);
+    let pre = lead_sweep(p.fs, p.lead_s, p.lead_f0, p.lead_f1, 2.0, 0.5);
+    for j in 0..n {
+        let ch = LANE_PHYS[j];
+        let g_lead = lead_amp * gain(j) / max_gain;
+        for (t, v) in pre.iter().enumerate() {
+            if t < total {
+                chans[ch][t] += v * g_lead;
+            }
+        }
+        let g_sig = gain(j) * k;
+        for (t, v) in sigs[j].iter().enumerate() {
+            if start + t < total {
+                chans[ch][start + t] += v * g_sig;
+            }
+        }
+    }
+
+    let digital_peak = chans
+        .iter()
+        .flat_map(|c| c.iter())
+        .fold(0.0f64, |a, v| a.max(v.abs()));
+
+    let rep = AllSumReport {
+        support: p.support,
+        lane_signal_peak_db: lane_sig_peak_db,
+        lane_peak_demand_db,
+        lane_peak_demand_out_db,
+        max_peak_demand_db,
+        max_peak_demand_out_db,
+        clipped,
+        clamp_reduction_db: over,
+        target_pred_mic_db: p.target_pred_dbfs,
+        achieved_pred_mic_db,
+        digital_peak_dbfs: dbfs(digital_peak),
+        digital_limit_dbfs: p.digital_limit_dbfs,
+        segment_s: segmax as f64 / p.fs,
+        total_s: total as f64 / p.fs,
+        continuous_s: (lead_n.max(segmax)) as f64 / p.fs,
+        start_s: start as f64 / p.fs,
+        lane_order: LANE_PHYS.to_vec(),
+        support_peak_cost_db: None,
+    };
+    Ok((chans, rep))
+}
+
+fn print_allsum_report(rep: &AllSumReport) {
+    println!();
+    println!(
+        "{:<5} {:>4} {:>14} {:>16} {:>18}",
+        "路", "ch", "信号峰值dB", "峰值需求dBFS", "等效输出dBFS"
+    );
+    for (j, (sp, dm)) in rep
+        .lane_signal_peak_db
+        .iter()
+        .zip(rep.lane_peak_demand_db.iter())
+        .enumerate()
+    {
+        println!(
+            "{:<5} {:>4} {:>14.1} {:>16.1} {:>18.1}",
+            j,
+            rep.lane_user(j),
+            sp,
+            dm,
+            rep.lane_peak_demand_out_db[j]
+        );
+    }
+    println!(
+        "      （峰值需求dBFS = 数字域峰值；等效输出dBFS = 数字 + {:.0} dB 声卡增益，> 0 就是物理上放不下）",
+        ALLSUM_OUTPUT_GAIN_DB
+    );
+    println!();
+    println!(
+        "预测麦克风峰值：目标 {:.1} dBFS（判据：各路信号与 plant 卷积后求和取最大）",
+        rep.target_pred_mic_db
+    );
+    println!(
+        "数字峰值上限 {:.1} dBFS（声卡输出 +14 dB 增益，超过就会削顶）",
+        rep.digital_limit_dbfs
+    );
+    if rep.clipped {
+        println!(
+            "⚠ 撞顶：最大峰值需求 {:+.1} dBFS 超过上限 {:+.1} dBFS → 整体压低 {:.1} dB",
+            rep.max_peak_demand_db, rep.digital_limit_dbfs, rep.clamp_reduction_db
+        );
+        println!(
+            "   实得预测麦克风峰值 {:.1} dBFS（比目标低 {:.1} dB，声级被压低的就是这个数）",
+            rep.achieved_pred_mic_db, rep.clamp_reduction_db
+        );
+        if rep.max_peak_demand_out_db > 0.0 {
+            println!(
+                "   绝对声级不可达：峰值需求 {:+.1} dBFS（输出口径）> 0 dBFS，即每只喇叭都要超过满刻度 {:+.1} dB",
+                rep.max_peak_demand_out_db, rep.max_peak_demand_out_db
+            );
+        }
+        if let Some(cost) = rep.support_peak_cost_db {
+            if cost > 0.0 {
+                println!(
+                    "   结构性问题：多路同播比「支援关」多要 {:.1} dB 峰值——逐列独立设计（每列只按自己那一路解）\n   在五路同播时不可实现；这不是文件大小问题，是设计方法本身不成立",
+                    cost
+                );
+            }
+        }
+    } else {
+        println!(
+            "未撞顶：最大峰值需求 {:+.1} dBFS，数字峰值 {:.1} dBFS",
+            rep.max_peak_demand_db, rep.digital_peak_dbfs
+        );
+    }
+    println!(
+        "预算余量：声级 {:+.1} dB（负=被压低）；总长 {:.2}/{:.0} s（余 {:.2} s）；单次连续 {:.2}/{:.0} s（余 {:.2} s）",
+        rep.level_margin_db(),
+        rep.total_s,
+        ALLSUM_MAX_TOTAL_S,
+        rep.total_margin_s(),
+        rep.continuous_s,
+        ALLSUM_MAX_CONTINUOUS_S,
+        rep.continuous_margin_s()
+    );
+}
+
+fn stim_usage() -> String {
+    [
+        "khaen-sound lab stim —— 生成激励 WAV（只写文件，绝不出声）",
+        "",
+        "用法:",
+        "  khaen-sound lab stim --mode seq --version <id>",
+        "      5 段分列测试：每段一只发声 + 其余四只抵消，输出 stim/lane0..4.wav（22ch/24bit/48k）",
+        "      可选: --level <dBFS> 渲染峰值（默认 -24.5）  --sweep-s <秒>（默认 6）",
+        "",
+        "  khaen-sound lab stim --mode allsum --support <on|off> --version <id>",
+        "      五路同播总响应测试：五只同时播同一段 40–240 Hz 带通扫频",
+        "        --support on  : 第 j 只 = 扫频 + Σ_{i≠j} c_{i→j} ⊛ 扫频（同时替另外四路抵消）",
+        "        --support off : 五只都播原始扫频",
+        "      结构：0–6 s 唤醒前导（50–100 Hz，测量段 -30 dB）→ 6–9 s 静音 → 9 s 起播放",
+        "      可选: --sweep-s <秒>（默认 5.0，保证总长 ≤15 s）",
+        "            --target-pred-dbfs <dB>（预测麦克风峰值对齐目标，默认 -28）",
+        "            --digital-limit-dbfs <dB>（数字峰值上限，默认 -14，对应声卡 +14 dB 增益）",
+        "            --calib <文件>（5 个 f64 = 每路固定增益 dB，缺省全 0）",
+        "            --data-dir <DIR>",
+        "",
+        "产物: <data-dir>/<id>/stim/（WAV + stim.json + allsum*.json）",
+        "      allsum 的峰值需求 / 撞顶 / 压低量 / 预算余量同时写进 version.json 的 allsum 段",
+        "",
+        "边界: lab 不出声；要出声必须走 khaen-sound play 的 gate（时段/连续时长/日配额/审计）。",
+    ]
+    .join("\n")
+}
+
+fn load_allsum_plants(vdir: &Path) -> Result<Vec<Vec<f64>>> {
+    let mut plants = Vec::with_capacity(LANE_PHYS.len());
+    for j in 0..LANE_PHYS.len() {
+        let p = vdir.join(format!("plants/plant_{}.f64", j));
+        plants.push(io::read_f64(&p).with_context(|| {
+            format!(
+                "读不到 {}（先跑 lab design，它会把 plant 复制进版本目录）",
+                p.display()
+            )
+        })?);
+    }
+    Ok(plants)
+}
+
+/// 支援开时第 j 只的等效滤波：δ + Σ_{i≠j} c_{i→j}（c 取自逐列独立设计）。
+fn support_filter(coeffs: &[Vec<Option<Vec<f64>>>], j: usize) -> Result<Vec<f64>> {
+    let mut len = 1usize;
+    for (i, row) in coeffs.iter().enumerate() {
+        if i == j {
+            continue;
+        }
+        if let Some(c) = &row[j] {
+            len = len.max(c.len());
+        }
+    }
+    let mut acc = vec![0.0f64; len];
+    acc[0] = 1.0;
+    for (i, row) in coeffs.iter().enumerate() {
+        if i == j {
+            continue;
+        }
+        let Some(c) = &row[j] else {
+            bail!("缺系数 c_{}_{}（支援开需要全部 20 条）", i, j);
+        };
+        for (t, v) in c.iter().enumerate() {
+            acc[t] += *v;
+        }
+    }
+    Ok(acc)
+}
+
+fn cmd_stim_allsum(data_dir: &Path, rest: &[String]) -> Result<i32> {
+    let id = require_version(rest)?;
+    let support = match opt_str(rest, "--support", "on").as_str() {
+        "on" | "1" | "true" | "yes" => true,
+        "off" | "0" | "false" | "no" => false,
+        other => bail!("--support 只能是 on | off（收到 {:?}）", other),
+    };
+    let vdir = report::version_dir(data_dir, &id);
+    let mut v = report::read_version_json(&vdir)?;
+    let p = params_from_json(&v)?;
+    let sweep_s = opt_f64(rest, "--sweep-s", ALLSUM_SWEEP_S);
+    let mut ap = AllSumParams {
+        fs: p.fs,
+        support,
+        target_pred_dbfs: opt_f64(rest, "--target-pred-dbfs", ALLSUM_TARGET_PRED_DBFS),
+        digital_limit_dbfs: opt_f64(rest, "--digital-limit-dbfs", ALLSUM_DIGITAL_LIMIT_DBFS),
+        ..Default::default()
+    };
+    let mut calib_ref = Value::Null;
+    if let Some(cpath) = opt(rest, "--calib") {
+        let cp = io::resolve(cpath);
+        let c = io::read_f64(&cp).with_context(|| format!("读不到 calib {}", cp.display()))?;
+        if c.len() < LANE_PHYS.len() {
+            bail!(
+                "calib 需要 {} 个值，{} 只有 {}",
+                LANE_PHYS.len(),
+                cp.display(),
+                c.len()
+            );
+        }
+        ap.calib_db = c[..LANE_PHYS.len()].to_vec();
+        calib_ref = json!({
+            "path": cp.display().to_string(),
+            "sha256": io::file_ref(&cp).1,
+            "db": ap.calib_db,
+        });
+    }
+
+    // 播放扫频：40–1100 对数扫频 -> 40–240 带通（与参考实现 run_mkallsum 同口径）
+    let raw = make_sweep(p.fs, SWEEP_BAND.0, SWEEP_BAND.1, sweep_s, 10.0);
+    let sweep = bandpass(&raw, ALLSUM_BAND.0, ALLSUM_BAND.1, ALLSUM_FIR_TAPS, p.fs);
+
+    // 逐列独立设计的 20 条系数
+    let nseg = LANE_PHYS.len();
+    let mut coeffs: Vec<Vec<Option<Vec<f64>>>> = Vec::with_capacity(nseg);
+    for i in 0..nseg {
+        let mut row = Vec::with_capacity(nseg);
+        for j in 0..nseg {
+            if i == j {
+                row.push(None);
+                continue;
+            }
+            let path = vdir.join(format!("coeff/c_{}_{}.f64", i, j));
+            row.push(Some(io::read_f64(&path).with_context(|| {
+                format!("读不到系数 {}（先跑 lab design）", path.display())
+            })?));
+        }
+        coeffs.push(row);
+    }
+
+    // 每只的播放信号
+    let mut sigs: Vec<Vec<f64>> = Vec::with_capacity(nseg);
+    for j in 0..nseg {
+        if !support {
+            sigs.push(sweep.clone());
+            continue;
+        }
+        let acc = support_filter(&coeffs, j)?;
+        let nfft = next_pow2(sweep.len() + acc.len());
+        sigs.push(Fft::new(nfft).convolve(&sweep, &acc, sweep.len() + acc.len() - 1));
+    }
+
+    let plants = load_allsum_plants(&vdir)?;
+    let (chans, mut rep) = plan_allsum(&sigs, &plants, &ap)?;
+
+    // 支援开时顺带算一遍「支援关」的同判据基线，量化多路同播的结构成本
+    if support {
+        let sigs_off: Vec<Vec<f64>> = (0..nseg).map(|_| sweep.clone()).collect();
+        let mut ap_off = ap.clone();
+        ap_off.support = false;
+        if let Ok((_, rep_off)) = plan_allsum(&sigs_off, &plants, &ap_off) {
+            rep.support_peak_cost_db =
+                Some(rep.max_peak_demand_out_db - rep_off.max_peak_demand_out_db);
+        }
+    }
+
+    if rep.total_s > ALLSUM_MAX_TOTAL_S + 1e-9 {
+        bail!(
+            "总时长 {:.2} s 超过 {:.0} s 上限，请减小 --sweep-s",
+            rep.total_s,
+            ALLSUM_MAX_TOTAL_S
+        );
+    }
+    if rep.continuous_s > ALLSUM_MAX_CONTINUOUS_S + 1e-9 {
+        bail!(
+            "单次连续发声 {:.2} s 超过 {:.0} s 上限",
+            rep.continuous_s,
+            ALLSUM_MAX_CONTINUOUS_S
+        );
+    }
+
+    let stim_dir = vdir.join("stim");
+    io::ensure_dir(&stim_dir)?;
+    io::write_f64(stim_dir.join("sweep_allsum.f64"), &sweep)?;
+    let name = format!("allsum_support_{}.wav", if support { "on" } else { "off" });
+    let wav_path = stim_dir.join(&name);
+    io::write_wav24_multi(&wav_path, &chans, p.fs as u32)?;
+
+    println!(
+        "lab stim --mode allsum 版本 {}（support={}）",
+        id,
+        if support { "on" } else { "off" }
+    );
+    println!(
+        "  扫频 {:.0}–{:.0} Hz 带通（FIR {}），{:.2} s；五只同播同一段扫频",
+        ALLSUM_BAND.0, ALLSUM_BAND.1, ALLSUM_FIR_TAPS, sweep_s
+    );
+    println!(
+        "  结构：0–{:.0} s 唤醒前导（{:.0}–{:.0} Hz，测量段 {:.0} dB）→ {:.0}–{:.0} s 静音 → {:.0} s 起播放测量段",
+        ALLSUM_LEAD_S,
+        ap.lead_f0,
+        ap.lead_f1,
+        ap.lead_level_db,
+        ALLSUM_LEAD_S,
+        ALLSUM_START_S,
+        ALLSUM_START_S
+    );
+    print_allsum_report(&rep);
+    println!();
+    println!(
+        "  已写 {}（{:.2} s，{} 声道 / 24 bit / {:.0} Hz）",
+        wav_path.display(),
+        rep.total_s,
+        N_CHANNELS,
+        p.fs
+    );
+    println!(
+        "  播放前记得过 gate：khaen-sound play {}",
+        wav_path.display()
+    );
+    if rep.digital_peak_dbfs > PLAY_PEAK_CAP_DBFS {
+        println!(
+            "  ⚠ 注意：本文件数字峰值 {:.1} dBFS 高于 khaen-sound play 的 {:.0} dBFS 电平上限，\n    play 会直接拒绝（gate 里的 MAX_PEAK_DBFS）。要能播就得用 --digital-limit-dbfs {:.0} 重新生成，\n    或由 lead 决定这条上限是否适用于 allsum 测试。",
+            rep.digital_peak_dbfs, PLAY_PEAK_CAP_DBFS, PLAY_PEAK_CAP_DBFS
+        );
+    }
+
+    // ---- 写进 version.json ----
+    let entry = {
+        let mut e = rep.to_json();
+        e["wav"] = json!({
+            "name": format!("stim/{}", name),
+            "len": io::file_ref(&wav_path).0,
+            "sha256": io::file_ref(&wav_path).1,
+        });
+        e["sweep"] = json!({
+            "name": "stim/sweep_allsum.f64",
+            "band_hz": [ALLSUM_BAND.0, ALLSUM_BAND.1],
+            "fir_taps": ALLSUM_FIR_TAPS,
+            "sweep_s": sweep_s,
+            "sha256": io::file_ref(&stim_dir.join("sweep_allsum.f64")).1,
+        });
+        e["calib"] = calib_ref;
+        e["created"] = json!(report::now_string());
+        e
+    };
+    let key = if support { "on" } else { "off" };
+    if !v.get("allsum").map(|x| x.is_object()).unwrap_or(false) {
+        v["allsum"] = json!({});
+    }
+    v["allsum"][key] = entry.clone();
+    let _ = io::write_text(
+        stim_dir.join(format!("allsum_{}.json", key)),
+        &serde_json::to_string_pretty(&entry)?,
+    );
+    report::write_version_json(&vdir, &v)?;
+    io::write_text(vdir.join("report.md"), &report::report_md(&v))?;
+    println!("  已记入 {}", vdir.join("version.json").display());
+    Ok(if rep.clipped { 5 } else { 0 })
 }
 
 // ---------------------------------------------------------------- plant
@@ -1067,6 +2108,273 @@ mod tests {
         for c in ["list", "design", "stim", "plant", "verify", "compare"] {
             assert!(u.contains(c), "用法里缺 {}", c);
         }
+    }
+
+    // ------------------------------------------------------------ allsum（五路同播）
+
+    /// 合成 plant：各 lane 延迟不同、幅度与实测同量级（~1e-4）。
+    fn synth_plants(nf: usize, amp: f64) -> Vec<Vec<f64>> {
+        (0..LANE_PHYS.len())
+            .map(|j| {
+                let mut h = vec![0.0f64; nf / 2];
+                let delay = 200 + 37 * j;
+                for i in 0..4096.min(h.len().saturating_sub(delay)) {
+                    let t = i as f64 / 48000.0;
+                    h[delay + i] = amp
+                        * (-t / 0.12).exp()
+                        * (2.0 * PI * 55.0 * t).sin()
+                        * (1.0 + 0.3 * j as f64);
+                }
+                h
+            })
+            .collect()
+    }
+
+    fn plants_struct(plants: Vec<Vec<f64>>, nf: usize) -> crate::design::Plants {
+        let fft = Fft::new(nf);
+        let mut spec = Vec::with_capacity(plants.len());
+        for h in &plants {
+            let mut buf = vec![crate::dsp::Cx::new(0.0, 0.0); nf];
+            for (i, v) in h.iter().enumerate().take(nf) {
+                buf[i].re = *v;
+            }
+            fft.forward(&mut buf);
+            spec.push(buf);
+        }
+        crate::design::Plants { time: plants, spec }
+    }
+
+    /// 逐列独立设计：coeffs[i][j] = 第 i 列发声时给第 j 只的校正 FIR。
+    fn design_coeffs(
+        ps: &crate::design::Plants,
+        nf: usize,
+        p: &LabParams,
+    ) -> Vec<Vec<Option<Vec<f64>>>> {
+        let fft = Fft::new(nf);
+        (0..LANE_PHYS.len())
+            .map(|i| design_column(&fft, ps, i, p).expect("逐列设计失败").filters)
+            .collect()
+    }
+
+    /// 按 allsum 的语义拼每只喇叭的信号。
+    fn allsum_sigs(
+        sweep: &[f64],
+        coeffs: &[Vec<Option<Vec<f64>>>],
+        support: bool,
+    ) -> Vec<Vec<f64>> {
+        (0..LANE_PHYS.len())
+            .map(|j| {
+                if !support {
+                    return sweep.to_vec();
+                }
+                let acc = support_filter(coeffs, j).expect("支援滤波失败");
+                let nfft = next_pow2(sweep.len() + acc.len());
+                Fft::new(nfft).convolve(sweep, &acc, sweep.len() + acc.len() - 1)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn allsum_support_costs_peak_and_flags_clipping() {
+        let fs = 48000.0;
+        let nf = 1 << 14;
+        let plants_time = synth_plants(nf, 1e-4);
+        let ps = plants_struct(plants_time.clone(), nf);
+        let lp = LabParams {
+            nf,
+            seg: 1 << 12,
+            fs,
+            lookahead_ms: 20.0,
+            tail: 1024,
+            ..Default::default()
+        };
+        let coeffs = design_coeffs(&ps, nf, &lp);
+        let sweep = make_sweep(fs, SWEEP_BAND.0, SWEEP_BAND.1, 1.0, 5.0);
+
+        let on = AllSumParams {
+            support: true,
+            fs,
+            ..Default::default()
+        };
+        let off = AllSumParams {
+            support: false,
+            fs,
+            ..Default::default()
+        };
+        let (_, rep_on) = plan_allsum(&allsum_sigs(&sweep, &coeffs, true), &plants_time, &on)
+            .expect("支援开生成失败");
+        let (_, rep_off) = plan_allsum(&allsum_sigs(&sweep, &coeffs, false), &plants_time, &off)
+            .expect("支援关生成失败");
+
+        // 支援路必须更费峰值：每只都在替另外四路抵消
+        for j in 0..LANE_PHYS.len() {
+            assert!(
+                rep_on.lane_signal_peak_db[j] > rep_off.lane_signal_peak_db[j] + 6.0,
+                "lane {} 支援信号峰值没有显著变大：{:.1} vs {:.1}",
+                j,
+                rep_on.lane_signal_peak_db[j],
+                rep_off.lane_signal_peak_db[j]
+            );
+        }
+        // 结构性现象：plant 只有 1e-4 量级，对齐到 -28 dBFS 预测声级时数字域装不下
+        assert!(
+            rep_on.max_peak_demand_db > 0.0,
+            "峰值需求应超过 0 dBFS，实测 {:.1}",
+            rep_on.max_peak_demand_db
+        );
+        assert!(rep_on.clipped, "超过数字上限必须报撞顶");
+        // 撞顶报告必须自洽：压低量 = 需求 - 上限；实得声级 = 目标 - 压低量
+        let expect_reduction = rep_on.max_peak_demand_db - ALLSUM_DIGITAL_LIMIT_DBFS;
+        assert!(
+            (rep_on.clamp_reduction_db - expect_reduction).abs() < 1e-9,
+            "压低量 {:.2} 应为 {:.2}",
+            rep_on.clamp_reduction_db,
+            expect_reduction
+        );
+        assert!(
+            (rep_on.achieved_pred_mic_db - (ALLSUM_TARGET_PRED_DBFS - rep_on.clamp_reduction_db))
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            rep_on.digital_peak_dbfs <= ALLSUM_DIGITAL_LIMIT_DBFS + 0.2,
+            "压低后数字峰值 {:.2} 仍高于上限",
+            rep_on.digital_peak_dbfs
+        );
+        // 每只喇叭都背着四列抵消量
+        for d in &rep_on.lane_peak_demand_db {
+            assert!(d.is_finite());
+        }
+    }
+
+    #[test]
+    fn allsum_layout_fits_budgets_and_lead_is_30db_down() {
+        let fs = 48000.0;
+        let sweep = make_sweep(fs, SWEEP_BAND.0, SWEEP_BAND.1, ALLSUM_SWEEP_S, 10.0);
+        let plants = synth_plants(4096, 1e-4);
+        let sigs = vec![sweep; LANE_PHYS.len()];
+        let ap = AllSumParams::default();
+        let (chans, rep) = plan_allsum(&sigs, &plants, &ap).expect("生成失败");
+
+        // 结构：0–6 s 前导、6–9 s 静音、9 s 起测量段
+        assert!((rep.start_s - ALLSUM_START_S).abs() < 1e-9);
+        assert!(
+            rep.total_s <= ALLSUM_MAX_TOTAL_S,
+            "总长 {:.2} s 超 15 s",
+            rep.total_s
+        );
+        assert!(rep.total_margin_s() >= 0.0);
+        assert!(
+            rep.continuous_s < ALLSUM_MAX_CONTINUOUS_S,
+            "单次连续 {:.2} s 超 10 s",
+            rep.continuous_s
+        );
+        assert!(rep.continuous_margin_s() > 0.0);
+
+        // 6–9 s 必须真的是静音
+        let g0 = (ALLSUM_LEAD_S * fs) as usize;
+        let g1 = (ALLSUM_START_S * fs) as usize;
+        for c in &chans {
+            for v in &c[g0..g1] {
+                assert_eq!(*v, 0.0, "静音段不静音");
+            }
+        }
+        // 前导电平应比测量段低 30 dB（容差 1 dB）
+        let pk = |a: usize, b: usize| -> f64 {
+            let mut m = 0.0f64;
+            for c in &chans {
+                for v in &c[a..b] {
+                    if v.abs() > m {
+                        m = v.abs();
+                    }
+                }
+            }
+            20.0 * m.max(1e-300).log10()
+        };
+        let lead_db = pk(0, g0);
+        let meas_db = pk(g1, chans[0].len());
+        assert!(
+            (lead_db - meas_db - ALLSUM_LEAD_LEVEL_DB).abs() < 1.0,
+            "前导 {:.1} dB vs 测量段 {:.1} dB，差 {:.1} dB（应 -30）",
+            lead_db,
+            meas_db,
+            lead_db - meas_db
+        );
+    }
+
+    /// 真实 plant 的可选目录：环境变量优先，否则用本机约定路径。
+    fn real_plant_dir() -> Option<std::path::PathBuf> {
+        if let Ok(p) = std::env::var("KHAEN_LAB_PLANTS") {
+            let p = std::path::PathBuf::from(p);
+            if p.join("plant_0.f64").exists() {
+                return Some(p);
+            }
+        }
+        let d = std::path::PathBuf::from(r"C:\WorkSpace\Audio\tmp\_lead\out");
+        if d.join("plant_0.f64").exists() {
+            return Some(d);
+        }
+        None
+    }
+
+    /// 回归测试：今天真机上失败的那个现象必须能被测出来——
+    /// 用 out/ 的真实 plant + 逐列独立设计生成 allsum 激励，断言每只喇叭的峰值需求 > 0 dBFS。
+    #[test]
+    fn allsum_real_plants_demand_over_0dbfs() {
+        let Some(dir) = real_plant_dir() else {
+            eprintln!("跳过：没有真实 plant（设 KHAEN_LAB_PLANTS 指向含 plant_0..4.f64 的目录）");
+            return;
+        };
+        let p = LabParams::default();
+        let fft = Fft::new(p.nf);
+        let plants = load_plants(&fft, &dir, LANE_PHYS.len()).expect("读 plant 失败");
+        let coeffs = design_coeffs(&plants, p.nf, &p);
+        let raw = make_sweep(p.fs, SWEEP_BAND.0, SWEEP_BAND.1, ALLSUM_SWEEP_S, 10.0);
+        let sweep = bandpass(&raw, ALLSUM_BAND.0, ALLSUM_BAND.1, ALLSUM_FIR_TAPS, p.fs);
+        let sigs = allsum_sigs(&sweep, &coeffs, true);
+        let ap = AllSumParams::default();
+        let (_, rep) = plan_allsum(&sigs, &plants.time, &ap).expect("生成失败");
+
+        eprintln!(
+            "真实 plant allsum：峰值需求 {:?}，最大 {:.1} dBFS，压低 {:.1} dB，实得 {:.1} dBFS",
+            rep.lane_peak_demand_db,
+            rep.max_peak_demand_db,
+            rep.clamp_reduction_db,
+            rep.achieved_pred_mic_db
+        );
+        // 核心断言（今天真机失败的那个现象）：五只同时播时，每只喇叭的峰值需求都超过
+        // 输出满刻度 0 dBFS —— 即 +14 dB 声卡增益下数字 -14 dBFS 都装不下。
+        for (j, d) in rep.lane_peak_demand_out_db.iter().enumerate() {
+            assert!(
+                *d > 0.0,
+                "lane {} 的峰值需求（输出口径）应 > 0 dBFS，实测 {:.1}",
+                j,
+                d
+            );
+        }
+        assert!(
+            rep.max_peak_demand_out_db > 0.0,
+            "逐列独立设计 + 真实 plant：峰值需求（输出口径）应 > 0 dBFS（实测 {:.1}）",
+            rep.max_peak_demand_out_db
+        );
+        assert!(
+            rep.max_peak_demand_db > ALLSUM_DIGITAL_LIMIT_DBFS,
+            "数字峰值需求 {:.1} 应超过 -14 dBFS 上限",
+            rep.max_peak_demand_db
+        );
+        assert!(rep.clipped, "必须报撞顶");
+        assert!(rep.clamp_reduction_db > 0.0, "必须给出压低量");
+        // 结论必须落进 JSON（version.json 的 allsum 段就是这个结构）
+        let j = rep.to_json();
+        assert_eq!(j["clipped"], serde_json::json!(true));
+        assert!(
+            j["max_peak_demand_db"].as_f64().unwrap() > ALLSUM_DIGITAL_LIMIT_DBFS,
+            "数字峰值需求必须超过 -14 dBFS 上限"
+        );
+        assert_eq!(j["any_lane_over_0dbfs_out"], serde_json::json!(true));
+        assert!(j["max_peak_demand_out_db"].as_f64().unwrap() > 0.0);
+        assert!(j["budget"]["level"]["margin_db"].as_f64().unwrap() < 0.0);
+        assert!(j["layout"]["total_s"].as_f64().unwrap() <= ALLSUM_MAX_TOTAL_S);
     }
 
     #[test]

@@ -68,6 +68,7 @@ fn run(args: &[String]) -> i32 {
         "log" => cmd_log(&args[1..]),
         "play" => cmd_play(&args[1..]),
         "measure" => cmd_measure(&args[1..]),
+        "lab" => khaen_sound_lab::run(&args[1..]),
         "-h" | "--help" | "help" => {
             usage();
             0

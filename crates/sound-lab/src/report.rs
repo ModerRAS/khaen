@@ -173,10 +173,18 @@ fn status_zh(s: &str) -> &'static str {
 pub fn version_table(vs: &[Value]) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "{:<22} {:<14} {:>7} {:>8} {:>10}  {:>20}  {:>22}  {}\n",
-        "版本", "算法", "前视ms", "tail", "滤波长度", "起伏 dB(前->后)", "EDC50 dB(前->后)", "状态"
+        "{:<22} {:<14} {:>7} {:>8} {:>10}  {:>20}  {:>22}  {:<10} {:>9}\n",
+        "版本",
+        "算法",
+        "前视ms",
+        "tail",
+        "滤波长度",
+        "起伏 dB(前->后)",
+        "EDC50 dB(前->后)",
+        "状态",
+        "峰值/余量dB"
     ));
-    out.push_str(&"-".repeat(140));
+    out.push_str(&"-".repeat(160));
     out.push('\n');
     for v in vs {
         let id = s_of(v, &["id"]);
@@ -196,8 +204,26 @@ pub fn version_table(vs: &[Value]) -> String {
         let (eb, ea) = row_edc50(v, 4);
         let status = s_of(v, &["status"]);
         let note = s_of(v, &["reject_reason"]);
+        // 增益需求：联合解看 metrics.joint，逐列解看 metrics.gain_budget。
+        let joint = v.get("metrics").and_then(|m| m.get("joint"));
+        let gain = match (joint, v.get("metrics").and_then(|m| m.get("gain_budget"))) {
+            (Some(j), _) => j
+                .get("lane_margin_db")
+                .and_then(|a| a.as_array())
+                .and_then(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_f64())
+                        .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |y| y.min(x))))
+                })
+                .map(|m| format!("{m:+.2}")),
+            (None, Some(gb)) => gb
+                .get("worst_margin_db")
+                .and_then(|x| x.as_f64())
+                .map(|m| format!("{m:+.2}")),
+            _ => None,
+        };
         out.push_str(&format!(
-            "{:<22} {:<14} {:>7.0} {:>8} {:>10}  {:>9} -> {:>8}  {:>9} -> {:>10}  {}{}\n",
+            "{:<22} {:<14} {:>7.0} {:>8} {:>10}  {:>9} -> {:>8}  {:>9} -> {:>10}  {:<10} {:>9}{}\n",
             id,
             algo,
             look,
@@ -208,6 +234,7 @@ pub fn version_table(vs: &[Value]) -> String {
             fmt_opt(eb, 9, 2),
             fmt_opt(ea, 10, 2),
             status_zh(&status),
+            gain.unwrap_or_else(|| "-".to_string()),
             if note == "-" || note.is_empty() {
                 String::new()
             } else {
@@ -253,6 +280,7 @@ fn algo_desc(a: &str) -> &'static str {
         "magonly" => "只修幅度（保留原相位，只拉平频响）",
         "cancel_only" => "只抵消尾巴（目标=早期窗口内的主响应）",
         "minphase" => "最小相位目标（零前视、保持音色）",
+        "joint_budget" | "joint" => "联合求解 + 每路峰值预算（5×5 矩阵，五路同播不超数字头寸）",
         _ => "-",
     }
 }
@@ -311,6 +339,150 @@ pub fn report_md(v: &Value) -> String {
     s.push_str(&lane_table(v));
     s.push_str(FENCE);
     s.push_str("\n\n验收看 lane 4（物理 ch7 低音炮）。\n");
+
+    if let Some(gb) = v.get("metrics").and_then(|m| m.get("gain_budget")) {
+        s.push_str("\n## 增益需求（每只喇叭，五路内容同播）\n\n");
+        s.push_str(&format!(
+            "- 预算：数字峰值 ≤ {} dBFS（内容 {} dBFS，允许复合增益 {} dB）\n",
+            s_of(gb, &["budget_dbfs"]),
+            s_of(gb, &["content_dbfs"]),
+            s_of(gb, &["allowed_gain_db"])
+        ));
+        s.push_str(&format!(
+            "- 最差：峰值增益 {} dB，需求 {} dBFS，余量 {} dB，{}预算\n\n",
+            s_of(gb, &["worst_gain_db"]),
+            s_of(gb, &["worst_demand_dbfs"]),
+            s_of(gb, &["worst_margin_db"]),
+            if gb
+                .get("within_budget")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false)
+            {
+                "在"
+            } else {
+                "超出"
+            }
+        ));
+        s.push_str(FENCE);
+        s.push('\n');
+        s.push_str("喇叭 ch  峰值增益dB  需求dBFS  余量dB\n");
+        if let Some(arr) = gb.get("lanes").and_then(|x| x.as_array()) {
+            for l in arr {
+                s.push_str(&format!(
+                    "{:<4} {:<3} {:>10} {:>10} {:>8}\n",
+                    s_of(l, &["lane"]),
+                    s_of(l, &["phys"]),
+                    s_of(l, &["peak_gain_db"]),
+                    s_of(l, &["demand_dbfs"]),
+                    s_of(l, &["margin_db"]),
+                ));
+            }
+        }
+        s.push_str(FENCE);
+        s.push('\n');
+    }
+
+    if let Some(j) = v.get("metrics").and_then(|m| m.get("joint")) {
+        s.push_str("\n## 联合求解（每路预算约束）\n\n");
+        s.push_str(&format!(
+            "- 预算：数字峰值 ≤ {} dBFS（内容 {} dBFS → 允许复合增益 {} dB）\n",
+            s_of(j, &["budget_dbfs"]),
+            s_of(j, &["content_dbfs"]),
+            s_of(j, &["allowed_gain_db"])
+        ));
+        s.push_str(&format!(
+            "- 可达目标电平：{} dB（预算上限 {} dB；原始单路中位 {} dB → 相对原始 {} dB）\n",
+            s_of(j, &["level_db"]),
+            s_of(j, &["max_level_db"]),
+            s_of(j, &["raw_level_db"]),
+            s_of(j, &["level_vs_raw_db"])
+        ));
+        s.push_str(&format!(
+            "- feasible：{}\n",
+            if j.get("feasible").and_then(|x| x.as_bool()).unwrap_or(false) {
+                "是"
+            } else {
+                "否"
+            }
+        ));
+        s.push_str("\n每只喇叭（五路同播）的复合峰值：\n\n");
+        s.push_str(FENCE);
+        s.push('\n');
+        s.push_str("喇叭 ch  峰值增益dB  需求dBFS  余量dB\n");
+        let g = |k: &str| {
+            j.get(k)
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default()
+        };
+        let (gains, peaks, margins) = (g("lane_gain_db"), g("lane_peak_dbfs"), g("lane_margin_db"));
+        for idx in 0..gains.len() {
+            s.push_str(&format!(
+                "{:<4} {:<3} {:>10.2} {:>10.2} {:>8.2}\n",
+                idx,
+                LANE_PHYS.get(idx).copied().unwrap_or(0),
+                gains[idx].as_f64().unwrap_or(f64::NAN),
+                peaks.get(idx).and_then(|x| x.as_f64()).unwrap_or(f64::NAN),
+                margins
+                    .get(idx)
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(f64::NAN),
+            ));
+        }
+        s.push_str(FENCE);
+        s.push('\n');
+        if let Some(acc) = j.get("acceptance") {
+            s.push_str(&format!(
+                "\n- 验收：预算 {}，起伏 ≤3 dB {}，EDC50 ≤-25 dB {}，EDT 最差 {} ms → {}\n",
+                if acc
+                    .get("budget_ok")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false)
+                {
+                    "PASS"
+                } else {
+                    "FAIL"
+                },
+                if acc
+                    .get("ripple_ok")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false)
+                {
+                    "PASS"
+                } else {
+                    "FAIL"
+                },
+                if acc
+                    .get("edc50_ok")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false)
+                {
+                    "PASS"
+                } else {
+                    "FAIL"
+                },
+                s_of(acc, &["edt_worst_ms"]),
+                if acc.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    "PASS"
+                } else {
+                    "FAIL"
+                },
+            ));
+        }
+        if let Some(sens) = j.get("sensitivity").and_then(|x| x.as_array()) {
+            for one in sens {
+                s.push_str(&format!(
+                    "- 放宽预算：{} dBFS（允许 {} dB）→ 可达电平 {} dB（比主预算高 {} dB），响应形状不变\n",
+                    s_of(one, &["budget_dbfs"]),
+                    s_of(one, &["allowed_gain_db"]),
+                    s_of(one, &["level_db"]),
+                    s_of(one, &["level_gain_vs_main_db"]),
+                ));
+            }
+        }
+        s.push_str("- 口径：每路峰值 = 五路内容相同（最坏相干叠加）时该喇叭复合滤波器的最大频响；需求 = 内容峰值 + 该增益。\n");
+        s.push_str("- 缩放不改变起伏/EDC/EDT（尺度无关），只改变绝对电平；因此「预算不够」表现为电平损失，不表现为指标变差。\n");
+    }
 
     if let Some(sc) = v.get("metrics").and_then(|m| m.get("selfcheck")) {
         s.push_str("\n## 自检\n\n");

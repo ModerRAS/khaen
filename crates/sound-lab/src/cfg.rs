@@ -19,7 +19,7 @@ pub const DEFAULT_DATA_DIR: &str = "/var/lib/khaen-sound/lab";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Algo {
-    /// 延迟脉冲目标的全带复逆滤波
+    /// 延迟脉冲目标的全带复逆滤波（逐列独立）
     Linear,
     /// 只修幅度（保留原相位）
     MagOnly,
@@ -27,6 +27,8 @@ pub enum Algo {
     CancelOnly,
     /// 最小相位目标（零前视、保持音色）
     MinPhase,
+    /// 联合求解 + 每路峰值预算（5 源 × 5 喇叭矩阵，五路同播不超数字头寸）
+    Joint,
 }
 
 impl Algo {
@@ -36,8 +38,9 @@ impl Algo {
             "magonly" | "mag_only" => Ok(Algo::MagOnly),
             "cancelonly" | "cancel_only" => Ok(Algo::CancelOnly),
             "minphase" | "min_phase" => Ok(Algo::MinPhase),
+            "joint" | "joint_budget" | "jointbudget" => Ok(Algo::Joint),
             other => bail!(
-                "未知算法 \"{}\"；可选: linear | magonly | minphase | cancelonly",
+                "未知算法 \"{}\"；可选: linear | magonly | minphase | cancelonly | joint",
                 other
             ),
         }
@@ -49,6 +52,7 @@ impl Algo {
             Algo::MagOnly => "magonly",
             Algo::CancelOnly => "cancel_only",
             Algo::MinPhase => "minphase",
+            Algo::Joint => "joint_budget",
         }
     }
     /// 版本 id 里用的短名。
@@ -58,6 +62,7 @@ impl Algo {
             Algo::MagOnly => "mag",
             Algo::CancelOnly => "cancel",
             Algo::MinPhase => "minphase",
+            Algo::Joint => "joint",
         }
     }
     pub fn describe(&self) -> &'static str {
@@ -66,6 +71,7 @@ impl Algo {
             Algo::MagOnly => "只修幅度（保留原相位，只拉平频响）",
             Algo::CancelOnly => "只抵消尾巴（目标=早期窗口内的主响应）",
             Algo::MinPhase => "最小相位目标（零前视、保持音色）",
+            Algo::Joint => "联合求解 + 每路峰值预算（5×5 矩阵，五路同播不超数字头寸）",
         }
     }
 }

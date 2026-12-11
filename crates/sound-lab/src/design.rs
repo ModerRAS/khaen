@@ -143,6 +143,9 @@ pub fn build_target(fft: &Fft, plants: &Plants, k: usize, p: &LabParams) -> Vec<
             t
         }
 
+        // 联合求解（v3-joint-budget）由 crates/mimo-joint 负责，不走逐列这条路径。
+        Algo::Joint => vec![Cx::new(0.0, 0.0); nf],
+
         Algo::MinPhase => {
             let sm = smooth_mag_third_octave(&mag_of(&hk[..nbin]), df);
             let mp = minphase_from_mag(fft, &sm);

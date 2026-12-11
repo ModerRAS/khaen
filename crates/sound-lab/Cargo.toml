@@ -12,6 +12,8 @@ path = "src/lib.rs"
 # 依赖只用纯 Rust crate，保证 x86_64-unknown-linux-musl 静态可编（无 C 库）。
 [dependencies]
 anyhow = "1"
+# 联合求解 + 每路预算约束的求解器（独立库 crate，运行时也直接复用）。
+khaen-mimo-joint = { path = "../mimo-joint" }
 num-complex = "0.4"
 rustfft = "6.4"
 serde = { version = "1", features = ["derive"] }

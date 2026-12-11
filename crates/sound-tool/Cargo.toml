@@ -9,5 +9,7 @@ license.workspace = true
 name = "khaen-sound"
 path = "src/main.rs"
 
-# 零依赖：交叉编译到 x86_64-unknown-linux-musl 只需要 rust-lld，不引入任何 C 库。
+# 零 C 依赖：交叉编译到 x86_64-unknown-linux-musl 只需要 rust-lld，不引入任何 C 库。
+# khaen-sound-lab 也是纯 Rust（rustfft / serde / anyhow），只服务 lab 子命令，不进出声路径。
 [dependencies]
+khaen-sound-lab = { path = "../sound-lab" }
