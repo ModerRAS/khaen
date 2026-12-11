@@ -1582,10 +1582,33 @@ fn streams_for(state: &DaemonState, width: u16) -> (Vec<StreamInfo>, Option<Stri
     let path = state.aes67().settings_path();
     match khaen_host::aes67_settings::InputSettings::from_file(path) {
         Ok(settings) => {
+            // 槽位可能是自动分配（map 缺失）：派生/显示都必须用**分配后的全局槽位**，
+            // 否则 content channel 会对不上总线。宽度校验归 rt-host，这里不设上限。
+            let Ok(maps) = settings.resolve_maps(usize::MAX) else {
+                return {
+                    let width = width.max(1);
+                    let streams = vec![StreamInfo {
+                        id: "bus".to_string(),
+                        group: "runtime-input-bus".to_string(),
+                        port: 0,
+                        payload_type: 0,
+                        channels: width,
+                        map: (0..width).collect(),
+                    }];
+                    (
+                        streams,
+                        Some(format!(
+                            "the AES67 input settings file {} has an ambiguous slot assignment (mixing auto and explicit map); content channels fall back to the runtime input bus slots",
+                            path.display()
+                        )),
+                    )
+                };
+            };
             let streams = settings
                 .streams
                 .iter()
-                .map(|stream| StreamInfo {
+                .zip(maps)
+                .map(|(stream, slots)| StreamInfo {
                     id: stream
                         .name
                         .clone()
@@ -1595,7 +1618,7 @@ fn streams_for(state: &DaemonState, width: u16) -> (Vec<StreamInfo>, Option<Stri
                     port: stream.port,
                     payload_type: stream.payload_type,
                     channels: stream.channels as u16,
-                    map: stream.map.clone(),
+                    map: slots,
                 })
                 .collect();
             (streams, None)

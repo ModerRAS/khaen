@@ -86,7 +86,12 @@ pub struct StreamEntry {
     /// RTP 声道数（AES67 每流 1..=8）。
     pub channels: usize,
     /// RTP 声道 i -> 输入总线槽位（长度必须等于 channels）。
-    pub map: Vec<u16>,
+    ///
+    /// `None` = **自动**：每条流从全局槽位 0 开始按流顺序拼接（流[0] 2ch → 0,1；
+    /// 流[1] 8ch → 2..9）。`Some` = 显式全局槽位（独占校验、冲突报错）。
+    /// **要么全部写、要么全部不写**，混用拒绝（详见 `InputSettings::resolve_maps`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map: Option<Vec<u16>>,
     /// 抖动环预填帧数；缺省 = rt-host 的 KHAEN_JITTER_FRAMES。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jitter_frames: Option<usize>,
@@ -174,6 +179,14 @@ impl InputSettings {
                 self.streams.len()
             )));
         }
+        // 混用自动/显式槽位是歧义配置：显式流排开的槽位可能正好压在自动流要拼的位置上，
+        // 谁优先都说不清。fail-closed，不猜。
+        let explicit = self.streams.iter().filter(|s| s.map.is_some()).count();
+        if explicit != 0 && explicit != self.streams.len() {
+            return Err(SettingsError::new(
+                "either every stream sets map or none does; mixing auto and explicit slot assignment is ambiguous",
+            ));
+        }
         let mut endpoints: std::collections::BTreeMap<(Ipv4Addr, u16), usize> =
             std::collections::BTreeMap::new();
         for (index, stream) in self.streams.iter().enumerate() {
@@ -202,12 +215,14 @@ impl InputSettings {
                     "streams[{index}].channels must be a positive integer"
                 )));
             }
-            if stream.map.len() != stream.channels {
-                return Err(SettingsError::new(format!(
-                    "streams[{index}].map has {} entries but channels is {}",
-                    stream.map.len(),
-                    stream.channels
-                )));
+            if let Some(map) = &stream.map {
+                if map.len() != stream.channels {
+                    return Err(SettingsError::new(format!(
+                        "streams[{index}].map has {} entries but channels is {}",
+                        map.len(),
+                        stream.channels
+                    )));
+                }
             }
             if let Some(name) = &stream.name {
                 validate_name(index, name)?;
@@ -228,6 +243,49 @@ impl InputSettings {
         Ok(())
     }
 
+    /// 解析每路流的全局槽位表（自动/显式两种语义）。
+    ///
+    /// - 全部不写 `map` → 自动：从 0 起按流顺序拼接，不可能撞车；
+    /// - 全部写 `map` → 显式：原样返回，独占校验由调用方做；
+    /// - 混用 → 拒绝（歧义）。
+    ///
+    /// 自动模式超出输入总线宽度时**拒绝并给出明细**，不静默截断。
+    pub fn resolve_maps(&self, input_width: usize) -> Result<Vec<Vec<u16>>, SettingsError> {
+        let explicit = self.streams.iter().filter(|s| s.map.is_some()).count();
+        if explicit != 0 && explicit != self.streams.len() {
+            return Err(SettingsError::new(
+                "either every stream sets map or none does; mixing auto and explicit slot assignment is ambiguous",
+            ));
+        }
+        if explicit == self.streams.len() {
+            return Ok(self
+                .streams
+                .iter()
+                .map(|stream| stream.map.clone().unwrap_or_default())
+                .collect());
+        }
+        let mut next: usize = 0;
+        let mut maps = Vec::with_capacity(self.streams.len());
+        for stream in &self.streams {
+            let start = next;
+            next += stream.channels;
+            maps.push((start..next).map(|slot| slot as u16).collect::<Vec<u16>>());
+        }
+        if next > input_width {
+            let breakdown = self
+                .streams
+                .iter()
+                .enumerate()
+                .map(|(index, stream)| format!("streams[{index}]={}ch", stream.channels))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            return Err(SettingsError::new(format!(
+                "auto slot assignment needs {next} input bus slots ({breakdown}) but the input bus is only {input_width} wide; widen KHAEN_INPUT_CHANNELS or set map explicitly"
+            )));
+        }
+        Ok(maps)
+    }
+
     /// 按 rt-host 启动参数展开成运行时配置；每个流跑 Aes67InputConfig::validate。
     pub fn build_runtime(
         &self,
@@ -237,6 +295,7 @@ impl InputSettings {
         default_jitter_frames: usize,
     ) -> Result<RuntimeInputs, SettingsError> {
         self.validate_structure()?;
+        let resolved = self.resolve_maps(output_channels)?;
         // 槽位**独占**：两条流写同一个输入总线槽位等于互相覆盖（last-wins），
         // 而用户看不出少了一路。这里 fail-closed，不静默。
         let mut slot_owner: std::collections::BTreeMap<u16, (usize, u16)> =
@@ -277,7 +336,7 @@ impl InputSettings {
                 payload_type: stream.payload_type,
                 sample_rate,
                 channels: stream.channels,
-                channels_map: stream.map.clone(),
+                channels_map: resolved[index].clone(),
                 output_channels,
                 block_frames,
                 expected_ssrc: stream.ssrc,
@@ -392,7 +451,7 @@ mod tests {
                     port: 5004,
                     payload_type: 96,
                     channels: 8,
-                    map: (0..8).collect(),
+                    map: Some((0..8).collect()),
                     jitter_frames: None,
                     latency_ms: None,
                     mode: None,
@@ -404,7 +463,7 @@ mod tests {
                     port: 5004,
                     payload_type: 96,
                     channels: 8,
-                    map: (8..16).collect(),
+                    map: Some((8..16).collect()),
                     jitter_frames: Some(192),
                     latency_ms: None,
                     mode: None,
@@ -467,11 +526,11 @@ mod tests {
         );
 
         let mut bad_map = two_streams();
-        bad_map.streams[0].map.pop();
+        bad_map.streams[0].map.as_mut().expect("explicit map").pop();
         assert!(bad_map.validate_structure().is_err());
 
         let mut bad_slot = two_streams();
-        bad_slot.streams[0].map[0] = 64;
+        bad_slot.streams[0].map.as_mut().expect("explicit map")[0] = 64;
         let error = bad_slot
             .build_runtime(48_000, 128, 22, 192)
             .expect_err("slot out of range");
@@ -502,6 +561,65 @@ mod tests {
         assert_eq!(runtime.additional.len(), 1);
         assert_eq!(runtime.primary.expected_ssrc, Some(0x0BAD_F00D));
         assert_eq!(runtime.additional[0].expected_ssrc, Some(0x0BAD_BEEF));
+    }
+
+    /// 自动模式：每条流按流内编号从 0 开始，总线按流顺序拼接（用户不用管槽位号）。
+    #[test]
+    fn auto_slots_concatenate_streams_in_order() {
+        let mut settings = two_streams();
+        settings.streams[0].map = None;
+        settings.streams[1].map = None;
+        let maps = settings.resolve_maps(22).expect("auto");
+        assert_eq!(maps[0], (0..8).collect::<Vec<u16>>());
+        assert_eq!(maps[1], (8..16).collect::<Vec<u16>>());
+        let runtime = settings.build_runtime(48_000, 128, 22, 192).expect("valid");
+        assert_eq!(runtime.primary.channels_map, (0..8).collect::<Vec<u16>>());
+        assert_eq!(
+            runtime.additional[0].channels_map,
+            (8..16).collect::<Vec<u16>>()
+        );
+    }
+
+    /// 单流自动模式等价于显式 [0..n-1]。
+    #[test]
+    fn single_stream_auto_equals_explicit_prefix() {
+        let mut settings = two_streams();
+        settings.streams.truncate(1);
+        settings.streams[0].map = None;
+        assert_eq!(
+            settings.resolve_maps(22).expect("auto")[0],
+            (0..8).collect::<Vec<u16>>()
+        );
+    }
+
+    /// 混用自动/显式 → 拒绝（歧义），错误文案固定。
+    #[test]
+    fn mixing_auto_and_explicit_slots_is_rejected() {
+        let mut settings = two_streams();
+        settings.streams[1].map = None;
+        let error = settings
+            .build_runtime(48_000, 128, 22, 192)
+            .expect_err("mixed");
+        assert!(
+            error
+                .message()
+                .contains("either every stream sets map or none does"),
+            "{error}"
+        );
+    }
+
+    /// 自动模式总宽超上限 → 拒绝，且给出已用/上限明细（不静默截断）。
+    #[test]
+    fn auto_slots_over_width_is_rejected_with_breakdown() {
+        let mut settings = two_streams();
+        settings.streams[0].map = None;
+        settings.streams[1].map = None;
+        let error = settings
+            .build_runtime(48_000, 128, 10, 192)
+            .expect_err("too wide");
+        let text = error.message();
+        assert!(text.contains("needs 16 input bus slots"), "{text}");
+        assert!(text.contains("only 10 wide"), "{text}");
     }
 
     #[test]
