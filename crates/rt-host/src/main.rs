@@ -74,7 +74,7 @@
 //! | `KHAEN_AES67_SDP` | 未设置 | 单流参数改从 SDP 文件读取（与标量 AES67 env 冲突 fail-closed） |
 //! | `KHAEN_AES67_ADDITIONAL_STREAMS` | 未设置 | 额外 AES67 流的 JSON 数组（旧多流配置；与 `KHAEN_AES67_INPUT_FILE` 互斥） |
 //! | `KHAEN_AES67_INPUT_FILE` | 未设置 | 完整多流设置文件（`khaen-aes67-input/v1`；daemon 的「AES67 输入」页写入，优先级最高） |
-//! | `KHAEN_JITTER_FRAMES` | `192` | 首块预填抖动水位（媒体帧；0 = 不预填） |
+//! | `KHAEN_JITTER_FRAMES` | `384` | 首块预填抖动水位（媒体帧；384 = 8 ms @48k；0 = 不预填） |
 //! | `KHAEN_PLAN` | 未设置 | 方案文件路径（ABI v3）；未设置时按 `KHAEN_UNLOADED` 策略运行 |
 //! | `KHAEN_UNLOADED` | `silence` | 未加载方案时的策略：`silence`（fail-closed）或 `passthrough` |
 //! | `KHAEN_START_MUTED` | `1` | 启动后立即请求用户软件静音（1/true/on）；`0` 才允许启动即输出 |
@@ -731,7 +731,10 @@ mod app {
         block_frames: usize,
         input_channels: usize,
     ) -> Result<(Aes67InputConfig, Vec<Aes67InputConfig>, Aes67InputSource), ConfigError> {
-        let jitter_frames: usize = env_parse("KHAEN_JITTER_FRAMES", 192)?;
+        // 默认 8 ms（384 帧 @48k）：实测最坏迟到 2.918 ms，4 ms 目标只剩 ~1 ms 余量，
+        // 任何抖动都直接欠载；8 ms 给到 4 倍余量，且 8 ms 对监听无感（不是录音返送）。
+        // 用户可经 KHAEN_JITTER_FRAMES 或每流 latency_ms/jitter_frames 覆盖（1–50 ms）。
+        let jitter_frames: usize = env_parse("KHAEN_JITTER_FRAMES", 384)?;
         if let Some(path) = env_optional(khaen_host::AES67_INPUT_FILE_ENV) {
             if env_optional("KHAEN_AES67_SDP").is_some() {
                 return Err(ConfigError::new(
