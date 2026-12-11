@@ -35,7 +35,6 @@ test('views and components never construct their own ApiClient', () => {
     'src/views/DevicesView.vue',
     'src/views/PlanView.vue',
     'src/views/SystemView.vue',
-    'src/views/BassView.vue',
     'src/components/channelAttrs/ChannelAttrsEditor.vue',
     'src/components/channelAttrs/SpeakerTestCard.vue'
   ]

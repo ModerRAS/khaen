@@ -21,7 +21,6 @@ import OverviewView from '@/views/OverviewView.vue'
 import PlanView from '@/views/PlanView.vue'
 import DevicesView from '@/views/DevicesView.vue'
 import ChannelAttrsView from '@/views/ChannelAttrsView.vue'
-import BassView from '@/views/BassView.vue'
 import VolumeView from '@/views/VolumeView.vue'
 import FormatView from '@/views/FormatView.vue'
 import Aes67View from '@/views/Aes67View.vue'
@@ -64,7 +63,6 @@ export const navItems: NavItem[] = [
   { name: 'aes67', path: '/aes67', titleKey: 'nav.aes67', icon: 'Share', group: 'main' },
   { name: 'devices', path: '/devices', titleKey: 'nav.devices', icon: 'Connection', group: 'main' },
   { name: 'routing', path: '/routing', titleKey: 'nav.routing', icon: 'Grid', group: 'main' },
-  { name: 'bass', path: '/bass', titleKey: 'nav.bass', icon: 'DataLine', group: 'main' },
   { name: 'attrs', path: '/attrs', titleKey: 'nav.attrs', icon: 'SwitchButton', group: 'main' },
   { name: 'format', path: '/format', titleKey: 'nav.format', icon: 'SetUp', group: 'main' },
   { name: 'calibration', path: '/calibration', titleKey: 'nav.calibration', icon: 'Timer', group: 'main' },
@@ -113,12 +111,8 @@ const routes: RouteRecordRaw[] = [
         component: DevicesView,
         meta: { requiresAuth: true, titleKey: 'nav.devices' }
       },
-      {
-        path: 'bass',
-        name: 'bass',
-        component: BassView,
-        meta: { requiresAuth: true, titleKey: 'nav.bass' }
-      },
+      // 低音分配并入路由矩阵（用户裁定：分频是路由属性）；旧链接重定向，不留第二入口
+      { path: 'bass', redirect: '/routing' },
       // 通道属性页：正文是共享的 ChannelAttrsEditor（与方案页 tab③ 同一组件）
       {
         path: 'attrs',

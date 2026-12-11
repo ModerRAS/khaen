@@ -9,7 +9,7 @@ import enUS from '../src/i18n/en-US.ts'
 /**
  * 导航/路由注册契约（task-62 前端地区）：
  * - 侧栏每一项都必须有对应 route record（防"菜单加了但路由没注册"）；
- * - 12 页信息架构（含 plan/devices/bass/attrs）与校准/系统页全部注册；
+ * - 11 页信息架构（低音分配已并入路由矩阵，/bass 重定向）；
  * - 每个 nav.* title key 在 zh-CN / en-US 都存在（i18n-check 之外的二道防线，明确 fail-fast）；
  * - 路由守卫仍是 requiresAuth（除 /login 公开）。
  *
@@ -79,7 +79,6 @@ test('the twelve redesign pages are all registered', () => {
     'aes67',
     'devices',
     'routing',
-    'bass',
     'attrs',
     'format',
     'calibration',

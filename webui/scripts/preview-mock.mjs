@@ -306,6 +306,15 @@ const server = createServer(async (request, response) => {
     })
     response.write(': connected\n\n')
     let tick = 0
+    const safeWrite = (chunk) => {
+      if (response.writableEnded || response.destroyed) return false
+      try {
+        response.write(chunk)
+        return true
+      } catch {
+        return false
+      }
+    }
     const frameTimer = setInterval(() => {
       tick += 1
       const base = API['/api/status']
@@ -314,15 +323,18 @@ const server = createServer(async (request, response) => {
       if (frame.output && typeof frame.output.blocks === 'number') frame.output.blocks += tick
       if (frame.input && typeof frame.input.blocks === 'number') frame.input.blocks += tick
       if (tick % 7 === 0 && frame.output && typeof frame.output.xruns === 'number') frame.output.xruns += 1
-      response.write('event: status\ndata: ' + JSON.stringify(frame) + '\n\n')
+      if (!safeWrite('event: status\ndata: ' + JSON.stringify(frame) + '\n\n')) stop()
     }, 1000)
-    const heartbeat = setInterval(() => response.write(': ping\n\n'), 15000)
+    const heartbeat = setInterval(() => {
+      if (!safeWrite(': ping\n\n')) stop()
+    }, 15000)
     const stop = () => {
       clearInterval(frameTimer)
       clearInterval(heartbeat)
     }
     request.on('close', stop)
     response.on('close', stop)
+    response.on('error', stop)
     return
   }
   // GET /api/plan/{sha256}（T284）：只认 64 位小写十六进制，字节原样返回
@@ -345,8 +357,6 @@ const server = createServer(async (request, response) => {
       response.end(JSON.stringify({ ok: false, error: { code: 'invalid_range', message: 'delay_ms out of range (preview failure hook)' } }))
       return
     }
-    json(response, {
-      ok: true,
     // 与 daemon 一致：写入要真的落进 fixture，否则回读比对会（正确地）报不一致
     const fixture = API['/api/channels']
     const target = Array.isArray(fixture?.channels) ? fixture.channels.find((row) => row.id === id) : undefined
@@ -354,6 +364,8 @@ const server = createServer(async (request, response) => {
       const allow = ['delay_ms', 'level_db', 'hpf_hz', 'hpf_type', 'lpf_hz', 'lpf_type', 'mode', 'taps', 'polarity', 'role', 'name']
       for (const key of allow) if (Object.prototype.hasOwnProperty.call(patch, key)) target.attr[key] = patch[key]
     }
+    json(response, {
+      ok: true,
       channel: { id },
       version: 8,
       config_version: 8,
@@ -400,7 +412,9 @@ const server = createServer(async (request, response) => {
     const fixture = API['/api/bass']
     if (fixture && typeof fixture === 'object') {
       if (Array.isArray(body.relations)) fixture.relations = body.relations
-      if (Array.isArray(body.roleCrossovers)) fixture.roleCrossovers = body.roleCrossovers
+      // 真实契约用 snake_case：role_crossovers（payload 形态），fixture 也按契约存
+      if (Array.isArray(body.role_crossovers)) fixture.role_crossovers = body.role_crossovers
+      if (Array.isArray(body.roleCrossovers)) fixture.role_crossovers = body.roleCrossovers
       fixture.version = (fixture.version ?? 0) + 1
     }
     json(response, { ok: true, version: fixture?.version ?? 9 })

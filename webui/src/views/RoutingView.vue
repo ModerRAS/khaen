@@ -25,6 +25,7 @@ import {
   type RoutingPresetName
 } from '@/api/routingMatrix'
 import { fetchChannelAttrs } from '@/api/channelAttrs'
+import { fetchBass, writeBassRebase, type BassRoleCrossover } from '@/api/bass'
 import Sheet from '@/components/Sheet.vue'
 import ChangeList from '@/components/ChangeList.vue'
 import { setPendingLayer, clearPendingLayer } from '@/stores/pending'
@@ -51,6 +52,64 @@ interface PendingCell {
 
 const pending = ref(new Map<string, PendingCell>())
 
+/** 列滤波（并入自「低音分配」页）：角色级低切/低通，写仍走 PUT /api/bass。 */
+interface FilterDraft {
+  role: string
+  hpf_hz: number | null
+  hpf_type: string | null
+  lpf_hz: number | null
+  lpf_type: string | null
+}
+const bassRoles = ref<BassRoleCrossover[]>([])
+const filters = ref(new Map<string, FilterDraft>())
+
+const FILTER_TYPES = ['LR2', 'LR4', 'LR8', 'BW1', 'BW2', 'BW4', 'BUT6', 'BUT8'] as const
+
+function serverFilter(role: string): FilterDraft {
+  const hit = bassRoles.value.find((item) => item.role === role)
+  return {
+    role,
+    hpf_hz: hit?.hpf_hz ?? null,
+    hpf_type: hit?.hpf_type ?? null,
+    lpf_hz: hit?.lpf_hz ?? null,
+    lpf_type: hit?.lpf_type ?? null
+  }
+}
+
+function shownFilter(role: string): FilterDraft {
+  return filters.value.get(role) ?? serverFilter(role)
+}
+
+function onFilterHz(role: string, field: 'hpf_hz' | 'lpf_hz', raw: string): void {
+  const text = raw.trim()
+  if (text === '') {
+    setFilter(role, { [field]: null } as Partial<FilterDraft>)
+    return
+  }
+  const value = Number(text)
+  if (!Number.isFinite(value) || value < 0) {
+    ElMessage.error(t('routingV2.filterInvalidNumber'))
+    return
+  }
+  setFilter(role, { [field]: value } as Partial<FilterDraft>)
+}
+
+function onFilterType(role: string, field: 'hpf_type' | 'lpf_type', raw: string): void {
+  setFilter(role, { [field]: raw === '' ? null : raw } as Partial<FilterDraft>)
+}
+
+/** 低切必须小于低通：两个都填了且不满足就拒绝落草稿。 */
+function setFilter(role: string, patch: Partial<FilterDraft>): void {
+  const next: FilterDraft = { ...shownFilter(role), ...patch }
+  if (next.hpf_hz !== null && next.lpf_hz !== null && next.hpf_hz > 0 && next.lpf_hz > 0 && next.hpf_hz >= next.lpf_hz) {
+    ElMessage.error(t('routingV2.filterInvalid'))
+    return
+  }
+  const copy = new Map(filters.value)
+  copy.set(role, next)
+  filters.value = copy
+}
+
 /** 预设按钮顺序与 API 的 preset 名一一对应（不另起名字，避免"按钮名 ≠ 实际写入"）。 */
 /** 预设按钮与 API preset 名一一对应（按钮名 = 实际写入的预设，不另起名字）。 */
 const PRESETS: Array<{ name: RoutingPresetName; key: string; hint: string }> = [
@@ -76,7 +135,7 @@ function shown(input: string, output: string): { gain: number | null; connected:
 }
 
 function hasDraft(): boolean {
-  return pending.value.size > 0
+  return pending.value.size > 0 || filters.value.size > 0
 }
 
 const DRAFT_KEY = ['khaen', 'draft', 'v1', 'routing'].join('.')
@@ -119,6 +178,7 @@ function markDraft(next: PendingCell): void {
 }
 
 function clearDraft(): void {
+  filters.value = new Map()
   pending.value = new Map()
   persistDraft()
 }
@@ -266,6 +326,10 @@ interface ColumnBand {
 
 const orderedColumns = computed<Column[]>(() => bands.value.flatMap((band) => band.columns))
 
+function formatHz(value: number | null): string {
+  return value === null || value <= 0 ? t('common.dash') : String(value) + ' Hz'
+}
+
 /** 页内变更清单：旧值一律取 daemon 回读（serverCell），新值取本地草稿。 */
 const changeItems = computed(() => {
   const items: { key: string; label: string; from: string; to: string }[] = []
@@ -280,6 +344,29 @@ const changeItems = computed(() => {
       from: before.connected ? `${(before.gain ?? 0).toFixed(1)} dB` : t('routingV2.unconnected'),
       to: cell.connected ? `${cell.gain_db.toFixed(1)} dB` : t('routingV2.unconnected')
     })
+  }
+  for (const [role, draft] of filters.value) {
+    const before = serverFilter(role)
+    const fields: Array<[keyof FilterDraft, string]> = [
+      ['hpf_hz', t('routingV2.colHpf')],
+      ['lpf_hz', t('routingV2.colLpf')]
+    ]
+    for (const [field, label] of fields) {
+      if ((before[field] ?? null) !== (draft[field] ?? null)) {
+        items.push({
+          key: 'filter.' + role + '.' + field,
+          label: role + ' · ' + label,
+          from: formatHz(before[field] as number | null),
+          to: formatHz(draft[field] as number | null)
+        })
+      }
+    }
+    if ((before.hpf_type ?? null) !== (draft.hpf_type ?? null)) {
+      items.push({ key: 'filter.' + role + '.hpf_type', label: role + ' · ' + t('routingV2.colHpfType'), from: before.hpf_type ?? t('common.dash'), to: draft.hpf_type ?? t('common.dash') })
+    }
+    if ((before.lpf_type ?? null) !== (draft.lpf_type ?? null)) {
+      items.push({ key: 'filter.' + role + '.lpf_type', label: role + ' · ' + t('routingV2.colLpfType'), from: before.lpf_type ?? t('common.dash'), to: draft.lpf_type ?? t('common.dash') })
+    }
   }
   return items
 })
@@ -441,7 +528,7 @@ async function load(): Promise<void> {
   loading.value = true
   error.value = null
   try {
-    const [routing, channels] = await Promise.all([fetchRouting(client), fetchChannelAttrs(client)])
+    const [routing, channels, bass] = await Promise.all([fetchRouting(client), fetchChannelAttrs(client), fetchBass(client)])
     matrix.value = routing
     const map = new Map<string, string>()
     for (const row of channels.rows) {
@@ -450,6 +537,7 @@ async function load(): Promise<void> {
       }
     }
     roles.value = map
+    bassRoles.value = bass.roleCrossovers
     openStreams.value = new Set(routing.inputs.length > 0 ? [streams.value[0]?.id ?? ''] : [])
     clearDraft()
   } catch (cause) {
@@ -469,21 +557,27 @@ const lastApplyError = ref<string | null>(null)
 
 async function apply(): Promise<boolean> {
   const drafts = [...pending.value.values()]
-  if (drafts.length === 0) {
+  if (drafts.length === 0 && filters.value.size === 0) {
     return true
   }
+  // load() 会清空本地草稿，所以先把要写的滤波与旧值快照留下（只比对用户真正改过的字段）
+  const filterTargets = new Map(filters.value)
+  const filterBaseline = new Map<string, FilterDraft>()
+  for (const role of filters.value.keys()) filterBaseline.set(role, serverFilter(role))
   lastApplyError.value = null
   applying.value = true
   try {
-    const delta: RoutingCell[] = drafts.map((cell) => ({
-      in_channel: cell.in_channel,
-      out_channel: cell.out_channel,
-      gain_db: cell.gain_db,
-      connected: cell.connected
-    }))
-    await writeCellsRebase(client, delta, {
-      requestId: (attempt) => requestId('apply-a' + attempt)
-    })
+    if (drafts.length > 0) {
+      const delta: RoutingCell[] = drafts.map((cell) => ({
+        in_channel: cell.in_channel,
+        out_channel: cell.out_channel,
+        gain_db: cell.gain_db,
+        connected: cell.connected
+      }))
+      await writeCellsRebase(client, delta, {
+        requestId: (attempt) => requestId('apply-a' + attempt)
+      })
+    }
     await load()
     // 回读为准：按 daemon 回读的矩阵逐格比对，不一致就报错并保留草稿（可重试）
     const live = new Map((matrix.value?.cells ?? []).map((cell) => [cell.in_channel + ':' + cell.out_channel, cell]))
@@ -496,8 +590,56 @@ async function apply(): Promise<boolean> {
       ElMessage.error(lastApplyError.value)
       return false
     }
+    if (filterTargets.size > 0) {
+      const fresh = await fetchBass(client)
+      const next: BassRoleCrossover[] = fresh.roleCrossovers.map((item) => ({ ...item }))
+      for (const draft of filterTargets.values()) {
+        const index = next.findIndex((item) => item.role === draft.role)
+        const patch = { hpf_hz: draft.hpf_hz, hpf_type: draft.hpf_type, lpf_hz: draft.lpf_hz, lpf_type: draft.lpf_type }
+        if (index >= 0) {
+          next[index] = { ...next[index], ...patch }
+        } else {
+          next.push({
+            role: draft.role,
+            channel_id: null,
+            mode: null,
+            taps: null,
+            hpf_hz: draft.hpf_hz,
+            hpf_type: draft.hpf_type,
+            lpf_hz: draft.lpf_hz,
+            lpf_type: draft.lpf_type,
+            dc_blocker_hz: null,
+            latency_ms: null,
+            auto_invert: null,
+            source: 'manual'
+          })
+        }
+      }
+      await writeBassRebase(client, { roleCrossovers: next }, { requestId: (attempt) => requestId('filter-a' + attempt) })
+      const after = await fetchBass(client)
+      const bad = [...filterTargets.values()].filter((draft) => {
+        const got = after.roleCrossovers.find((item) => item.role === draft.role)
+        if (got === undefined) return true
+        const before = filterBaseline.get(draft.role)
+        const fields: Array<keyof FilterDraft> = ['hpf_hz', 'hpf_type', 'lpf_hz', 'lpf_type']
+        return fields.some((field) => {
+          const wanted = draft[field]
+          const previous = before?.[field] ?? null
+          const isHz = field === 'hpf_hz' || field === 'lpf_hz'
+          // daemon 用 0 表示「不启用」，界面用空；两者等价，不做假不一致
+          const same = (a: unknown, b: unknown): boolean => (isHz ? (a ?? 0) === (b ?? 0) : (a ?? null) === (b ?? null))
+          return !same(previous, wanted) && !same(got[field], wanted)
+        })
+      })
+      if (bad.length > 0) {
+        lastApplyError.value = t('routingV2.filterMismatch', { count: bad.length })
+        ElMessage.error(lastApplyError.value)
+        return false
+      }
+      bassRoles.value = after.roleCrossovers
+    }
     clearDraft()
-    ElMessage.success(t('routingV2.toastApply', { count: drafts.length }))
+    ElMessage.success(t('routingV2.toastApply', { count: drafts.length + filterTargets.size }))
     return true
   } catch (cause) {
     if (cause instanceof ApiError && cause.status === 409) {
@@ -589,7 +731,48 @@ onBeforeUnmount(() => {
     <p v-if="loading && matrix === null" class="k-small k-dim">{{ t('routingV2.loading') }}</p>
     <p v-else-if="error !== null" class="error">{{ t('routingV2.failed', { reason: error }) }}</p>
 
-    <div v-else-if="matrix !== null" class="k-card">
+    <div v-if="matrix !== null" class="k-card filters">
+      <div class="k-between">
+        <h3>{{ t('routingV2.filtersTitle') }}</h3>
+        <span class="k-small k-dim">{{ t('routingV2.filtersHint') }}</span>
+      </div>
+      <table class="k-table">
+        <thead>
+          <tr>
+            <th>{{ t('routingV2.filtersColumn') }}</th>
+            <th>{{ t('routingV2.colHpf') }}</th>
+            <th>{{ t('routingV2.colHpfType') }}</th>
+            <th>{{ t('routingV2.colLpf') }}</th>
+            <th>{{ t('routingV2.colLpfType') }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="column in orderedColumns.filter((item) => item.role !== null)" :key="column.id">
+            <td>{{ column.index }} · {{ roleText(column) }}</td>
+            <td>
+              <input class="fh" type="number" min="0" step="1" :value="shownFilter(column.role as string).hpf_hz ?? ''" :disabled="readonly" @change="onFilterHz(column.role as string, 'hpf_hz', ($event.target as HTMLInputElement).value)" />
+            </td>
+            <td>
+              <select :value="shownFilter(column.role as string).hpf_type ?? ''" :disabled="readonly" @change="onFilterType(column.role as string, 'hpf_type', ($event.target as HTMLSelectElement).value)">
+                <option value="">—</option>
+                <option v-for="kind in FILTER_TYPES" :key="kind" :value="kind">{{ kind }}</option>
+              </select>
+            </td>
+            <td>
+              <input class="fh" type="number" min="0" step="1" :value="shownFilter(column.role as string).lpf_hz ?? ''" :disabled="readonly" @change="onFilterHz(column.role as string, 'lpf_hz', ($event.target as HTMLInputElement).value)" />
+            </td>
+            <td>
+              <select :value="shownFilter(column.role as string).lpf_type ?? ''" :disabled="readonly" @change="onFilterType(column.role as string, 'lpf_type', ($event.target as HTMLSelectElement).value)">
+                <option value="">—</option>
+                <option v-for="kind in FILTER_TYPES" :key="kind" :value="kind">{{ kind }}</option>
+              </select>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div v-if="matrix !== null" class="k-card">
       <div v-if="matrix.inputs.length === 0" class="k-empty">
         <div class="t">{{ t('routingV2.emptyTitle') }}</div>
         <div class="h">{{ t('routingV2.emptyHint') }}</div>
@@ -686,6 +869,19 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.filters input.fh,
+.filters select {
+  background: var(--khaen-chip);
+  color: var(--khaen-text);
+  border: 1px solid var(--khaen-line);
+  border-radius: 6px;
+  padding: 4px 6px;
+  font-size: 12px;
+  width: 110px;
+}
+.filters input.fh:focus,
+.filters select:focus { outline: 1px solid var(--khaen-accent); }
+.filters td { vertical-align: middle; }
 .routing-v2 {
   display: flex;
   flex-direction: column;
