@@ -249,6 +249,8 @@ pub struct DaemonState {
     startup_apply: Mutex<Option<startup_apply::StartupApplyOutcome>>,
     /// 通道识别测试音（T71）：服务端安全门配置 + 可注入墙钟（生产由 main 从环境变量解析）。
     speaker_test: speaker_test::SpeakerTestRuntime,
+    /// 出声门禁（生产 = 调 khaen-sound gate；测试可注入允许版）。
+    sound_gate: Arc<dyn speaker_test::SoundGate>,
 }
 
 impl DaemonState {
@@ -291,6 +293,7 @@ impl DaemonState {
             audio_profile: audio_profile::AudioProfileStore::new(&state_dir),
             model: model::ModelStore::new(&state_dir),
             startup_apply: Mutex::new(None),
+            sound_gate: Arc::new(speaker_test::CliSoundGate),
             speaker_test: speaker_test::SpeakerTestRuntime::new(
                 speaker_test::SpeakerTestConfig::disabled_default(),
             ),
@@ -374,6 +377,17 @@ impl DaemonState {
     }
 
     /// 测试音运行时配置（/api/speaker-test 安全门与 /api/meta 能力条目使用）。
+    /// 出声门禁（/api/speaker-test 在下发 test_tone 前必须过它）。
+    pub fn sound_gate(&self) -> &Arc<dyn speaker_test::SoundGate> {
+        &self.sound_gate
+    }
+
+    /// 注入出声门禁（测试用；生产不要改）。
+    pub fn with_sound_gate(mut self, gate: Arc<dyn speaker_test::SoundGate>) -> Self {
+        self.sound_gate = gate;
+        self
+    }
+
     pub fn speaker_test(&self) -> &speaker_test::SpeakerTestRuntime {
         &self.speaker_test
     }

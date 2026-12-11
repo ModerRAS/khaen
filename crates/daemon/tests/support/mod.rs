@@ -241,7 +241,9 @@ pub async fn spawn_at_with_system(
     .with_motu(default_test_motu())
     .with_system_probe(probe)
     .with_build_info(build)
-    .with_restart_policy(restart);
+    .with_restart_policy(restart)
+    // 出声门禁在测试里注入「永远允许」：真实门禁按墙钟判时段，CI 里会随机红。
+    .with_sound_gate(Arc::new(khaen_daemon::speaker_test::AlwaysAllowGate));
     let state = Arc::new(state);
     let app = router(Arc::clone(&state)).into_make_service_with_connect_info::<SocketAddr>();
     let handle = tokio::spawn(async move {
@@ -418,6 +420,8 @@ async fn spawn_custom_with_speaker_test(
     if let Some(runtime) = speaker_test {
         state = state.with_speaker_test_runtime(runtime);
     }
+    // 出声门禁一律注入「永远允许」：真实门禁按墙钟判时段，测试会随机红。
+    state = state.with_sound_gate(Arc::new(khaen_daemon::speaker_test::AlwaysAllowGate));
     let state = Arc::new(state);
     let app = router(Arc::clone(&state)).into_make_service_with_connect_info::<SocketAddr>();
     let handle = tokio::spawn(async move {

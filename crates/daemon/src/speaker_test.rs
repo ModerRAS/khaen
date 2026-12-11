@@ -768,32 +768,54 @@ pub fn routes() -> Router<Arc<DaemonState>> {
         .route("/api/speaker-test/stop", post(speaker_test_stop))
 }
 
+/// 出声工具的发布路径（与 daemon/rt-host 同目录；systemd 不读 profile.d，所以用绝对路径）。
+const SOUND_TOOL_PATH: &str = "/opt/khaen/current/bin/khaen-sound";
+
 /// 设备上唯一的出声通道是 `khaen-sound`（工作区 AGENTS.md 2026-12-11 定）。
 ///
 /// daemon 在真正下发 `test_tone` 之前必须过它一次：
 /// - 退出码 0 → 允许；
 /// - 退出码 3 → 策略拒绝（时间窗外/日配额用完），把它的原因原样带回去；
 /// - 其它（含命令不存在、崩溃）→ **fail-closed 拒绝**：查不到就不许出声。
-async fn sound_gate_check() -> Result<(), String> {
-    let outcome = tokio::task::spawn_blocking(|| {
-        std::process::Command::new("khaen-sound")
+pub trait SoundGate: Send + Sync + std::fmt::Debug {
+    /// 允许返回 `Ok(())`；拒绝返回原因。**任何不确定都必须返回 Err**（fail-closed）。
+    fn check_blocking(&self) -> Result<(), String>;
+}
+
+/// 生产实现：调用设备上的 `khaen-sound gate`。
+#[derive(Debug)]
+pub struct CliSoundGate;
+
+impl SoundGate for CliSoundGate {
+    fn check_blocking(&self) -> Result<(), String> {
+        // 绝对路径优先：systemd 不读 /etc/profile.d，PATH 里不一定有它。
+        // 找不到绝对路径再退回 PATH（开发机 / 手动运行时）。
+        let tool = if std::path::Path::new(SOUND_TOOL_PATH).is_file() {
+            SOUND_TOOL_PATH
+        } else {
+            "khaen-sound"
+        };
+        let output = std::process::Command::new(tool)
             .arg("gate")
             .output()
-    })
-    .await;
-    let output = match outcome {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => {
-            return Err(format!(
-                "出声门禁不可用（khaen-sound 无法执行：{error}）；出于安全默认拒绝出声"
-            ))
-        }
-        Err(join_error) => {
-            return Err(format!(
-                "出声门禁执行失败（{join_error}）；出于安全默认拒绝出声"
-            ))
-        }
-    };
+            .map_err(|error| {
+                format!("出声门禁不可用（khaen-sound 无法执行：{error}）；出于安全默认拒绝出声")
+            })?;
+        finish_gate(output)
+    }
+}
+
+/// 测试实现：永远允许（**只给测试用**；生产路径必须走 [`CliSoundGate`]）。
+#[derive(Debug)]
+pub struct AlwaysAllowGate;
+
+impl SoundGate for AlwaysAllowGate {
+    fn check_blocking(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn finish_gate(output: std::process::Output) -> Result<(), String> {
     if output.status.success() {
         return Ok(());
     }
@@ -829,7 +851,16 @@ pub(crate) async fn speaker_test(State(state): State<Arc<DaemonState>>, body: Bo
     }
     // 出声门禁（工作区规则）：设备上唯一允许的出声通道是 khaen-sound。
     // fail-closed：查不到就拒绝，不许"因为查不到所以放行"。
-    if let Err(reason) = sound_gate_check().await {
+    let gate = Arc::clone(state.sound_gate());
+    let verdict = tokio::task::spawn_blocking(move || gate.check_blocking()).await;
+    let denial = match verdict {
+        Ok(Ok(())) => None,
+        Ok(Err(reason)) => Some(reason),
+        Err(join_error) => Some(format!(
+            "出声门禁执行失败（{join_error}）；出于安全默认拒绝出声"
+        )),
+    };
+    if let Some(reason) = denial {
         return ApiError::forbidden("sound_window_closed", reason.clone())
             .with_detail("reason", json!(reason))
             .into_response();
