@@ -100,6 +100,67 @@ impl Budget {
     }
 }
 
+/// 第 j 只喇叭在频率 f 处允许的复合增益（线性）：预算上限与逐频段上限取更紧者。
+fn eff_lane_limit_lin(cfg: &JointConfig, alloc: &Allocation, j: usize, f: f64) -> f64 {
+    let mut lim = cfg.budget.lane_gain_limit(j);
+    for (lo, hi, cap_db) in &alloc.band_caps {
+        if f >= *lo && f <= *hi {
+            let c = 10f64.powf(cap_db / 20.0);
+            if c < lim {
+                lim = c;
+            }
+        }
+    }
+    lim
+}
+
+/// 预算分配方式。
+///
+/// * `Global`：解完后用**一个全局系数**缩放到预算（历史行为，最差的那只决定全体）；
+/// * `PerLane`：求解过程中按每只喇叭的**拉格朗日权重**做 IRLS，把负载从快到顶的
+///   喇叭转移到还有余量的喇叭上，最终让每只同时顶到自己的上限。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Weighting {
+    Global,
+    PerLane,
+}
+
+/// 预算分配与支援强度的参数（与 `JointConfig` 分开，避免破坏既有结构体字面量）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Allocation {
+    /// 分配方式。默认 `PerLane`（预算内最大化电平）。
+    pub weighting: Weighting,
+    /// 支援强度 0..=1：目标在「完全不支援（保持 H_i）」与「完全抵消成延迟脉冲 T」之间插值。
+    /// 1.0 = 全支援；0.5 = 一半。降强度可大幅省电平。
+    pub support: f64,
+    /// 完全不参与支援的喇叭下标（硬失效）：这些只做直通，不承担任何抵消。
+    pub disabled: Vec<usize>,
+    /// IRLS 的权重更新指数（默认 0.5，越大收敛越快但可能振荡）。
+    pub weight_gain: f64,
+    /// 前多少轮不更新权重（默认 4，先把形状解出来再谈分配）。
+    pub warmup: usize,
+    /// **逐频段增益上限**（对所有喇叭生效）：`(f_lo, f_hi, max_gain_db)`。
+    /// 用于低频保护——例如 20–45 Hz 只允许 +X dB，而 50–200 Hz 允许更多。
+    /// 语义是「相对内容电平的复合增益上限」，与 `Budget::per_lane_dbfs` 取更紧的那个。
+    pub band_caps: Vec<(f64, f64, f64)>,
+    /// 分配后若比「分配前快照」更差就退回（默认 true）。关掉它可以把「分配」与「保险」分开看。
+    pub revert_if_worse: bool,
+}
+
+impl Default for Allocation {
+    fn default() -> Self {
+        Self {
+            weighting: Weighting::PerLane,
+            support: 1.0,
+            disabled: Vec::new(),
+            weight_gain: 0.5,
+            warmup: 4,
+            band_caps: Vec::new(),
+            revert_if_worse: true,
+        }
+    }
+}
+
 /// 设计参数。默认值就是 khaen 的 v3-joint-budget 口径（48 kHz / 65536 / 100 ms 前视 / 20480 尾）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct JointConfig {
@@ -198,6 +259,10 @@ pub struct JointSolution {
     pub max_level_db: f64,
     /// 用户显式要求的电平（若给了）。
     pub requested_level_db: Option<f64>,
+    /// IRLS 预算分配实际用掉的轮数（0 = 未启用分配）。
+    pub weight_iterations: usize,
+    /// 分配是否收敛：所有喇叭满足各自上限 **且** 相邻两轮最大权重变化 < 1%。
+    pub weight_converged: bool,
     /// 为了满足预算做的整体回退（dB，<= 0）。
     pub level_backoff_db: f64,
     /// 被测对象带内中位电平（dB）——作为「原始单路电平」参照。
@@ -368,7 +433,59 @@ fn validate(plants: &[Vec<f64>], cfg: &JointConfig) -> Result<usize, JointError>
 /// 见 `JointError`；用户要求的电平高于可达电平时不报错，而是 `feasible=false`
 /// 并把 `level_db` 设为可达电平（这样调用方能看到「最接近可行」是多少）。
 pub fn solve_joint(plants: &[Vec<f64>], cfg: &JointConfig) -> Result<JointSolution, JointError> {
+    solve_joint_with(plants, cfg, &Allocation::default())
+}
+
+/// 带预算分配参数的求解入口。`Allocation::default()` 等价于历史行为之上的
+/// 「逐路分配」策略；要复现旧的全局缩放，传 `Weighting::Global`。
+///
+/// **保证**：`Weighting::PerLane` 的返回解，其可达电平**永不低于同参数的 `Weighting::Global`**。
+/// 做法是把全局解也算一遍再取好的那个——代价是约 2 倍计算，换来的是判据可证而不是碰运气。
+pub fn solve_joint_with(
+    plants: &[Vec<f64>],
+    cfg: &JointConfig,
+    alloc: &Allocation,
+) -> Result<JointSolution, JointError> {
+    if alloc.weighting == Weighting::Global {
+        return solve_joint_inner(plants, cfg, alloc);
+    }
+    let mut g_alloc = alloc.clone();
+    g_alloc.weighting = Weighting::Global;
+    let global = solve_joint_inner(plants, cfg, &g_alloc)?;
+    let lane = solve_joint_inner(plants, cfg, alloc)?;
+    Ok(if lane.level_db >= global.level_db {
+        lane
+    } else {
+        global
+    })
+}
+
+fn solve_joint_inner(
+    plants: &[Vec<f64>],
+    cfg: &JointConfig,
+    alloc: &Allocation,
+) -> Result<JointSolution, JointError> {
     let n_spk = validate(plants, cfg)?;
+    // 配置不得「静默失效」：下面几项过去会被悄悄忽略或悄悄钳位，用户以为设了、实际没生效。
+    // 一律改成显式报错（宁可拒绝，也不许静默降级）。
+    if !alloc.support.is_finite() || !(0.0..=1.0).contains(&alloc.support) {
+        return Err(JointError::BadConfig(format!(
+            "support 必须落在 0..=1（收到 {}），不做静默钳位",
+            alloc.support
+        )));
+    }
+    if !alloc.weight_gain.is_finite() || alloc.weight_gain < 0.0 {
+        return Err(JointError::BadConfig(format!(
+            "weight_gain 必须是有限非负数（收到 {}）",
+            alloc.weight_gain
+        )));
+    }
+    if alloc.weighting == Weighting::PerLane && cfg.iterations <= alloc.warmup {
+        return Err(JointError::BadConfig(format!(
+            "iterations({}) 必须大于 warmup({})，否则逐路分配会被静默跳过",
+            cfg.iterations, alloc.warmup
+        )));
+    }
     let n_src = n_spk; // 源 ↔ 喇叭一一对应
     let n = cfg.n_fft;
     let bins = n / 2 + 1;
@@ -446,11 +563,48 @@ pub fn solve_joint(plants: &[Vec<f64>], cfg: &JointConfig) -> Result<JointSoluti
     let mut resp = vec![vec![Cx::new(0.0, 0.0); bins]; n_src];
     let mut time = vec![0.0f64; n];
     let mut buf = vec![Cx::new(0.0, 0.0); bins];
-    for _ in 0..cfg.iterations {
+    // 每源的目标：在「完全不支援（保持 H_i）」与「完全抵消成延迟脉冲 T」之间
+    // 按 support 插值。support=1 是历史行为；降低它可大幅省下电平预算。
+    let alpha = alloc.support.clamp(0.0, 1.0);
+    let mut tgs: Vec<Vec<Cx>> = Vec::with_capacity(n_src);
+    for hi in h.iter().take(n_src) {
+        let mut v = Vec::with_capacity(bins);
+        for b in 0..bins {
+            v.push(Cx::new(
+                (1.0 - alpha) * hi[b].re + alpha * tgt[b].re,
+                (1.0 - alpha) * hi[b].im + alpha * tgt[b].im,
+            ));
+        }
+        tgs.push(v);
+    }
+
+    // 硬失效的喇叭：只做直通，不承担任何抵消（对某模态无效的喇叭从逆问题里剔除，
+    // 通常能改善条件数，所以「少一只」未必更差）。
+    let mut disabled = vec![false; n_spk];
+    for &j in &alloc.disabled {
+        if j < n_spk {
+            disabled[j] = true;
+        }
+    }
+    let per_lane = alloc.weighting == Weighting::PerLane;
+    // 每只喇叭的拉格朗日权重：>1 表示「让步」（少承担），归一化后最小值恒为 1。
+    let mut lam = vec![1.0f64; n_spk];
+    // IRLS 是启发式：先存一份「还没开始分配」的解，最后若分配没变好就退回去。
+    let mut snap: Option<Vec<Vec<Vec<Cx>>>> = None;
+    let mut weight_iters = 0usize;
+    let mut weight_converged = false;
+
+    for it in 0..cfg.iterations {
+        if per_lane && it == alloc.warmup {
+            snap = Some(c.clone());
+        }
         for ri in resp.iter_mut() {
             ri.fill(Cx::new(0.0, 0.0));
         }
         for (j, hj) in h.iter().enumerate() {
+            if disabled[j] {
+                continue;
+            }
             for (b, hv) in hj.iter().enumerate() {
                 for (i, ri) in resp.iter_mut().enumerate() {
                     let f = if i == j {
@@ -463,13 +617,17 @@ pub fn solve_joint(plants: &[Vec<f64>], cfg: &JointConfig) -> Result<JointSoluti
             }
         }
         for j in 0..n_spk {
+            if disabled[j] {
+                continue;
+            }
+            let inv_lam = 1.0 / lam[j];
             for i in 0..n_src {
                 for b in 0..bins {
                     if w[b] == 0.0 {
                         continue;
                     }
-                    let e = tgt[b] - resp[i][b];
-                    let gain = cfg.step * w[b] / (s2[b] + eps).max(1e-300);
+                    let e = tgs[i][b] - resp[i][b];
+                    let gain = cfg.step * w[b] * inv_lam / (s2[b] + eps).max(1e-300);
                     let hv = h[j][b];
                     let prod = Cx::new(hv.re * e.re + hv.im * e.im, hv.re * e.im - hv.im * e.re);
                     c[j][i][b] += prod * gain;
@@ -478,11 +636,134 @@ pub fn solve_joint(plants: &[Vec<f64>], cfg: &JointConfig) -> Result<JointSoluti
         }
         // 因果截断：每条 FIR 逆变换到 time，只保留前 filter_len 点，再正变换回频域。
         for j in 0..n_spk {
+            if disabled[j] {
+                continue;
+            }
             for i in 0..n_src {
                 plans.inverse(&c[j][i], &mut time)?;
                 time.iter_mut().skip(cfg.filter_len).for_each(|v| *v = 0.0);
                 plans.forward(&time[..cfg.filter_len], &mut buf)?;
                 c[j][i].clone_from(&buf);
+            }
+        }
+        // IRLS：按每路「行和峰值 / 自己的上限」与平均值的比调整权重。
+        // 比例高于平均 => 这只快撞顶 => 权重变大、让步更多；负载自然转到余量大的喇叭。
+        if per_lane && it >= alloc.warmup && cfg.iterations > alloc.warmup {
+            let old_lam = lam.clone();
+            let mut ln_sum = 0.0f64;
+            let mut cnt = 0usize;
+            let mut ratio = vec![1.0f64; n_spk];
+            for j in 0..n_spk {
+                if disabled[j] {
+                    continue;
+                }
+                // 逐频段上限：每只的「最超限比例」按频点取，而不是只看全局预算。
+                let mut worst = 0.0f64;
+                for b in 0..bins {
+                    if w[b] == 0.0 {
+                        continue;
+                    }
+                    let mut r = Cx::new(1.0, 0.0);
+                    for i in 0..n_src {
+                        if i != j {
+                            r += c[j][i][b];
+                        }
+                    }
+                    let lim = eff_lane_limit_lin(cfg, alloc, j, b as f64 * df).max(1e-300);
+                    let rt_b = r.norm() / lim;
+                    if rt_b > worst {
+                        worst = rt_b;
+                    }
+                }
+                ratio[j] = worst.max(1e-300);
+                ln_sum += ratio[j].ln();
+                cnt += 1;
+            }
+            if cnt > 1 {
+                let gm = (ln_sum / cnt as f64).exp();
+                for j in 0..n_spk {
+                    if disabled[j] {
+                        continue;
+                    }
+                    let upd = (ratio[j] / gm).powf(alloc.weight_gain);
+                    lam[j] = (lam[j] * upd).clamp(1.0, 1e6);
+                }
+                // 归一化到最小值 1：只惩罚快撞顶的喇叭，不给任何喇叭放大步长（防止发散）。
+                let mut mn = f64::INFINITY;
+                for (j, v) in lam.iter().enumerate() {
+                    if !disabled[j] && *v < mn {
+                        mn = *v;
+                    }
+                }
+                if mn.is_finite() && mn > 0.0 {
+                    for (j, v) in lam.iter_mut().enumerate() {
+                        if !disabled[j] {
+                            *v = (*v / mn).clamp(1.0, 1e6);
+                        }
+                    }
+                }
+                // 收敛判据（写进报告）：所有喇叭都在各自上限内 **且** 相邻两轮最大权重变化 < 1%。
+                // 不用「跑满 N 次就停」——那样收敛不可解释。
+                weight_iters += 1;
+                let mut chg = 0.0f64;
+                for j in 0..n_spk {
+                    if disabled[j] {
+                        continue;
+                    }
+                    let d = (lam[j] - old_lam[j]).abs() / old_lam[j].max(1e-12);
+                    if d > chg {
+                        chg = d;
+                    }
+                }
+                let within = (0..n_spk).all(|j| disabled[j] || ratio[j] <= 1.0);
+                // 收敛判据：**只看「都没有超自己的上限」**。
+                //
+                // 曾经加过一条「各路使用率拉平（最大/最小差 < 2 dB）」，实测证明**方向是错的**：
+                // 把使用率拉平会让「最大归一化需求」反而升高，可达电平从 −4.94 掉到 −5.47 dB。
+                // 目标是**最小化最大的那个需求**，不是把余量抹平——后者会把所有喇叭一起推高。
+                weight_converged = within && chg < 0.01;
+                if weight_converged {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 4b) IRLS 是启发式：若分配后的最紧那只不比「未分配」更好，退回未分配的解。
+    //     这样最坏情况等于不做分配，不会因为启发式而变差。
+    if per_lane && alloc.revert_if_worse {
+        if let Some(s0) = snap {
+            let worst_level = |cc: &Vec<Vec<Vec<Cx>>>| -> f64 {
+                let mut worst = f64::INFINITY;
+                for j in 0..n_spk {
+                    if disabled[j] {
+                        continue;
+                    }
+                    for b in 0..bins {
+                        if w[b] == 0.0 {
+                            continue;
+                        }
+                        let mut r = Cx::new(1.0, 0.0);
+                        for i in 0..n_src {
+                            if i != j {
+                                r += cc[j][i][b];
+                            }
+                        }
+                        let lim = eff_lane_limit_lin(cfg, alloc, j, b as f64 * df).max(1e-300);
+                        let v = lim / r.norm().max(1e-300);
+                        if v < worst {
+                            worst = v;
+                        }
+                    }
+                }
+                if worst.is_finite() {
+                    worst
+                } else {
+                    0.0
+                }
+            };
+            if worst_level(&s0) > worst_level(&c) * (1.0 + 1e-12) {
+                c = s0;
             }
         }
     }
@@ -510,8 +791,45 @@ pub fn solve_joint(plants: &[Vec<f64>], cfg: &JointConfig) -> Result<JointSoluti
     if !(g_unit > 0.0 && g_unit.is_finite()) {
         return Err(JointError::Fft("复合增益异常（非有限或 0）".into()));
     }
-    let limit = cfg.budget.gain_limit();
-    let level_lin = limit / g_unit;
+    // 逐路配对：每只喇叭各自的「上限 / 单位需求」取最小。
+    // 旧写法是 min(上限) / max(需求)，比逐路配对更保守——即使每只都没超自己的
+    // 预算，它也会把全体一起压下来，白白浪费余量。
+    let mut level_lin = f64::INFINITY;
+    for j in 0..n_spk {
+        let gj = lane_gain_unit[j].max(1e-300);
+        let v = cfg.budget.lane_gain_limit(j).max(1e-300) / gj;
+        if v < level_lin {
+            level_lin = v;
+        }
+    }
+    // 逐频段上限：缩放是全局的，所以任一频点超限都会把整体电平压下来（保护语义，取最紧）。
+    if !alloc.band_caps.is_empty() {
+        for j in 0..n_spk {
+            for b in 0..bins {
+                if w[b] == 0.0 {
+                    continue;
+                }
+                let cap = eff_lane_limit_lin(cfg, alloc, j, b as f64 * df);
+                if cap >= cfg.budget.lane_gain_limit(j) {
+                    continue; // 该频点没有更紧的频段上限
+                }
+                let mut r = Cx::new(1.0, 0.0);
+                for i in 0..n_src {
+                    if i != j {
+                        r += c[j][i][b];
+                    }
+                }
+                let v = cap / r.norm().max(1e-300);
+                if v < level_lin {
+                    level_lin = v;
+                }
+            }
+        }
+    }
+    if !level_lin.is_finite() {
+        level_lin = 0.0;
+    }
+    let _ = g_unit;
     let max_level_db = 20.0 * level_lin.max(1e-300).log10();
     let mut level_db = match cfg.level_db {
         Some(l) if l.is_finite() => l.min(max_level_db),
@@ -609,7 +927,9 @@ pub fn solve_joint(plants: &[Vec<f64>], cfg: &JointConfig) -> Result<JointSoluti
         level_db,
         max_level_db,
         requested_level_db: cfg.level_db,
-        level_backoff_db: level_db,
+        weight_iterations: weight_iters,
+        weight_converged,
+        level_backoff_db: level_db - max_level_db,
         raw_level_db,
         level_vs_raw_db: level_db - raw_level_db,
         response_dev_db,

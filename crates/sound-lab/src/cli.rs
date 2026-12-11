@@ -121,6 +121,9 @@ pub fn usage() -> String {
         "  khaen-sound lab plant --wav <path> --tag <t> [--sweep <path>] [--offsets 0,6.5,13,19.5,26]",
         "  khaen-sound lab verify --version <id> --wav <path> [--tol 3.0]",
         "  khaen-sound lab compare <verA> <verB>",
+        "  khaen-sound lab bench-compare [--runsheet <json>] [--dir <录音目录>]",
+        "        （读 runsheet.json + 同名录音，出 预测/实测/差 表；缺录音标 NOT_RUN）",
+        "  khaen-sound lab bench [--plants <DIR>] [--out <DIR>] [--only <id>] [--render]",
         "",
         "共同参数: --data-dir <DIR>（默认 /var/lib/khaen-sound/lab，或环境变量 KHAEN_SOUND_LAB）",
         "",
@@ -147,6 +150,8 @@ pub fn run(args: &[String]) -> i32 {
         Some("plant") => cmd_plant(&data_dir, &rest[1..]),
         Some("verify") => cmd_verify(&data_dir, &rest[1..]),
         Some("compare") => cmd_compare(&data_dir, &rest[1..]),
+        Some("bench") => crate::bench::run(&data_dir, &rest[1..]),
+        Some("bench-compare") => crate::bench::compare(&data_dir, &rest[1..]),
         Some(other) => {
             eprintln!("未知 lab 子命令: {other}");
             eprintln!("{}", usage());

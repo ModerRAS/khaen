@@ -24,6 +24,7 @@
 //!
 //! 数值口径以 lowlab（本地实验区，不入库）为准，验收基线见 cli::SELFCHECK。
 
+pub mod bench;
 pub mod cfg;
 pub mod cli;
 pub mod design;

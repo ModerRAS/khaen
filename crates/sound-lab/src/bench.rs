@@ -1,0 +1,1847 @@
+//! bench.rs —— 六个支援方案 + 一条基线的一次性对比（`khaen-sound lab bench`）。
+//!
+//! 为什么要有这个文件（2026-12）：mimo-joint 现在能按「预算分配方式 / 支援强度 /
+//! 硬失效喇叭 / 前视」四个旋钮组合出很多解法，但每次想知道「哪个组合更划算」
+//! 都要手工跑一遍 design + 自己卷积，口径还容易不一致。这里把 6 个组合固定成
+//! 一张 const 表，一条命令跑完，并且用**同一个口径**评价：
+//!
+//!   * 响应只看「五路同播同一内容」的预测总响应：
+//!     `row_j[t] = Σ_i filters[j][i][t]`（第 j 只喇叭的行和滤波器），
+//!     `y[t]     = Σ_j conv(plant_j, row_j)[t]`；
+//!   * 指标交给 `crate::metrics::evaluate`（EDC / 起伏），评价带 50–200 Hz，
+//!     评价段长度 = `cfg::LabParams::seg`，`idx` 取 y 的峰值位置；EDT（T10）
+//!     在这里就地算，公式与 `cli::edt_ms` 逐行一致（那边是私有的）。
+//!
+//! **全部是离线预测（predict），不是实测（measure）**：没有打开任何设备、
+//! 没有播放、没有录音。真机数字必须重新测（出声时段由 khaen-sound 的 gate 决定）。
+//!
+//! 边界（硬约束）：本模块**只落盘，不触发播放**。`--render` 写出来的 WAV 是给人
+//! 手动过 gate 的；将来若要在这里播放，必须先过 `khaen-sound` 的 gate（exit 0 才允许）。
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+
+use khaen_mimo_joint::{solve_joint_with, Allocation, Budget, JointConfig, Weighting};
+
+use crate::cfg::{LabParams, LANE_PHYS, N_CHANNELS};
+use crate::cli::{make_sweep, DEFAULT_LEVEL_DBFS, SWEEP_BAND};
+use crate::design::load_plants;
+use crate::dsp::{argmax_abs, next_pow2, Fft};
+use crate::io;
+use crate::metrics::{evaluate, Resp};
+use crate::report;
+
+// ---------------------------------------------------------------- 固定参数
+
+/// 默认 plant 目录：plant_0.f64 … plant_4.f64（裸 little-endian f64，无头）。
+pub const DEFAULT_PLANTS_DIR: &str = "C:/WorkSpace/Audio/tmp/_lead/out";
+
+/// 基线 id（不支援：五只喇叭只播内容本身，没有任何修正与提升）。
+pub const BASELINE_ID: &str = "baseline-nosupport";
+
+/// 基线用的参考预算（基线本身不用预算，只是让「余量」一列有可比的刻度）。
+pub const BASELINE_BUDGET_DB: f64 = 38.0;
+
+/// 渲染电平（dBFS 峰值）：与 `lab stim` 同一口径（`play` 的上限是 -24 dBFS，留 0.5 dB 余量）。
+pub const RENDER_LEVEL_DBFS: f64 = DEFAULT_LEVEL_DBFS;
+
+/// 24 bit WAV 的顶端余量：峰值超过它就整体回退，永不削顶。
+pub const RENDER_PEAK_CAP: f64 = 0.999;
+
+/// 渲染扫频时长（秒）：**一整段**连续对数扫频，五路同播、一次录音即可，不切段。
+/// 25 s 远小于「单次连续出声 ≤ 10 分钟（600 s）」的上限（工作区 AGENTS.md §5.1）。
+pub const RENDER_SWEEP_S: f64 = 25.0;
+
+/// 联合求解的迭代参数：与 `lab design` 的默认值一致，这里不调参。
+pub const JOINT_ITERATIONS: usize = 24;
+pub const JOINT_STEP: f64 = 0.7;
+pub const JOINT_REG: f64 = 1e-3;
+
+/// 固定方案表的一行。
+#[derive(Clone, Copy)]
+pub struct BenchPlan {
+    pub id: &'static str,
+    pub lookahead_ms: f64,
+    pub weighting: Weighting,
+    pub support: f64,
+    pub disabled: &'static [usize],
+    pub budget_db: f64,
+}
+
+/// 六个方案（固定表，改这里就能改口径）。预算都是一样的 38 dB。
+pub const BENCH_PLANS: [BenchPlan; 6] = [
+    BenchPlan {
+        id: "joint-global-100",
+        lookahead_ms: 100.0,
+        weighting: Weighting::Global,
+        support: 1.0,
+        disabled: &[],
+        budget_db: 38.0,
+    },
+    BenchPlan {
+        id: "joint-pl-100",
+        lookahead_ms: 100.0,
+        weighting: Weighting::PerLane,
+        support: 1.0,
+        disabled: &[],
+        budget_db: 38.0,
+    },
+    BenchPlan {
+        id: "joint-pl-200",
+        lookahead_ms: 200.0,
+        weighting: Weighting::PerLane,
+        support: 1.0,
+        disabled: &[],
+        budget_db: 38.0,
+    },
+    BenchPlan {
+        id: "joint-pl-partial",
+        lookahead_ms: 100.0,
+        weighting: Weighting::PerLane,
+        support: 0.6,
+        disabled: &[],
+        budget_db: 38.0,
+    },
+    BenchPlan {
+        id: "joint-pl-4lane",
+        lookahead_ms: 100.0,
+        weighting: Weighting::PerLane,
+        support: 1.0,
+        disabled: &[4],
+        budget_db: 38.0,
+    },
+    BenchPlan {
+        id: "joint-pl-64",
+        lookahead_ms: 64.0,
+        weighting: Weighting::PerLane,
+        support: 1.0,
+        disabled: &[],
+        budget_db: 38.0,
+    },
+];
+
+// ---------------------------------------------------------------- 数据
+
+/// 渲染上下文（`--render` 时才有）。
+struct RenderCtx {
+    out_dir: PathBuf,
+    sweep: Vec<f64>,
+}
+
+/// 一个方案（或基线）跑完之后的全部结果：控制台 / bench.md / bench.json 都从这里出。
+struct BenchRow {
+    id: String,
+    baseline: bool,
+    lookahead_ms: f64,
+    filter_len: usize,
+    weighting: &'static str,
+    support: f64,
+    disabled: Vec<usize>,
+    budget_db: f64,
+    /// 求解器达到的目标电平（dB re 单位延迟脉冲）；基线为 None（不适用）。
+    level_db: Option<f64>,
+    max_level_db: Option<f64>,
+    raw_level_db: Option<f64>,
+    level_vs_raw_db: Option<f64>,
+    feasible: Option<bool>,
+    iterations: Option<usize>,
+    weight_iterations: Option<usize>,
+    weight_converged: Option<bool>,
+    lane_gain_db: Vec<f64>,
+    lane_peak_dbfs: Vec<f64>,
+    lane_margin_db: Vec<f64>,
+    response_dev_db: Vec<f64>,
+    /// 预测总响应的带内中位电平（dB re 单位延迟脉冲）：与 level_db 同一参考，可交叉验算。
+    pred_level_db: f64,
+    resp: Resp,
+    edt_s: f64,
+    /// 峰值保护：是否触发 + 回退量（dB）。
+    guard_triggered: bool,
+    guard_backoff_db: f64,
+    guard_source: &'static str,
+    render: Option<Value>,
+}
+
+// ---------------------------------------------------------------- 入口
+
+/// `khaen-sound lab bench [--plants <DIR>] [--out <DIR>] [--only <id>] [--render]`
+pub fn run(data_dir: &Path, rest: &[String]) -> Result<i32> {
+    if rest.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{}", usage());
+        return Ok(0);
+    }
+    let plants_dir = io::resolve(&opt_str(rest, "--plants", DEFAULT_PLANTS_DIR));
+    let out_dir = match opt(rest, "--out") {
+        Some(v) if !v.is_empty() => io::resolve(v),
+        _ => data_dir.join("bench"),
+    };
+    let render = rest.iter().any(|a| a == "--render");
+    // --plan 只是给「这一次要跑哪套方案」一个显式名字，防止以后加第二套时混淆。
+    if let Some(v) = opt(rest, "--plan") {
+        if v.trim() != PLAN_ID {
+            bail!("未知 --plan {:?}；本工具目前只有 {:?}", v, PLAN_ID);
+        }
+    }
+    let only = opt(rest, "--only").map(|s| s.trim().to_ascii_lowercase());
+    if let Some(id) = &only {
+        if !BENCH_PLANS.iter().any(|p| p.id == id.as_str()) && id != BASELINE_ID {
+            bail!(
+                "未知方案 {:?}；可选: {} | {}",
+                id,
+                BENCH_PLANS
+                    .iter()
+                    .map(|p| p.id)
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+                BASELINE_ID
+            );
+        }
+    }
+
+    let p = LabParams::default();
+    p.validate()?;
+    let design_fft = Fft::new(p.nf);
+    let plants = load_plants(&design_fft, &plants_dir, LANE_PHYS.len())?;
+    let plant_time = plants.time;
+    io::ensure_dir(&out_dir)?;
+
+    let render_ctx = if render {
+        Some(RenderCtx {
+            out_dir: out_dir.clone(),
+            sweep: make_sweep(p.fs, SWEEP_BAND.0, SWEEP_BAND.1, RENDER_SWEEP_S, 10.0),
+        })
+    } else {
+        None
+    };
+
+    let mut rows: Vec<BenchRow> = Vec::new();
+    for plan in BENCH_PLANS.iter() {
+        if !want(only.as_deref(), plan.id) {
+            continue;
+        }
+        println!("  求解 {} …", plan.id);
+        rows.push(run_plan(&p, &plant_time, plan, render_ctx.as_ref())?);
+    }
+    // 基线总是算（和 --only 无关）：差值列要用它当参照。
+    println!("  算基线 {} …", BASELINE_ID);
+    rows.push(baseline_row(&p, &plant_time, render_ctx.as_ref())?);
+
+    print_report(&p, &plants_dir, &plant_time, &rows, render);
+    let (md_path, json_path) =
+        write_outputs(&p, &plants_dir, &out_dir, &plant_time, &rows, render)?;
+    println!();
+    println!("  已写 {}", md_path.display());
+    println!("  已写 {}", json_path.display());
+    let (rs_md, rs_json) = write_runsheet(&out_dir, &rows, render)?;
+    println!("  已写 {}", rs_md.display());
+    println!("  已写 {}", rs_json.display());
+    println!("  本命令只落盘，没有触发任何播放；要出声请自己过 khaen-sound 的 gate。");
+
+    // 预算没守住（余量 < 0 或求解器自己说不可行）时给非零退出码，方便脚本判定。
+    let budget_bad = rows.iter().any(budget_failed);
+    Ok(if budget_bad { 5 } else { 0 })
+}
+
+/// 这套 6+1 方案的固定名字（`--plan` 用它校验）。
+pub const PLAN_ID: &str = "mimo5-budget";
+
+/// 只有 --only 命中（或没给 --only）时才跑。
+fn want(only: Option<&str>, id: &str) -> bool {
+    match only {
+        None => true,
+        Some(o) => o == id,
+    }
+}
+
+/// 预算是否没守住：求解器说不可行，或任何一路余量为负。
+fn budget_failed(r: &BenchRow) -> bool {
+    r.feasible == Some(false) || r.lane_margin_db.iter().any(|m| *m < -0.05)
+}
+
+// ---------------------------------------------------------------- 单个方案
+
+/// 联合求解一个方案 → 行和滤波器 → 预测总响应 → 指标。
+fn run_plan(
+    p: &LabParams,
+    plant_time: &[Vec<f64>],
+    plan: &BenchPlan,
+    render_ctx: Option<&RenderCtx>,
+) -> Result<BenchRow> {
+    let cfg = make_cfg(p, plan.lookahead_ms, plan.budget_db);
+    let alloc = Allocation {
+        weighting: plan.weighting,
+        support: plan.support,
+        disabled: plan.disabled.to_vec(),
+        ..Allocation::default()
+    };
+    let sol = solve_joint_with(plant_time, &cfg, &alloc)
+        .map_err(|e| anyhow::anyhow!("方案 {} 求解失败: {e}", plan.id))?;
+
+    let n_lane = LANE_PHYS.len();
+    let rows: Vec<Vec<f64>> = (0..n_lane)
+        .map(|j| row_of(&sol.filters, j, cfg.filter_len))
+        .collect();
+    let y = total_response(plant_time, &rows, p.seg)
+        .with_context(|| format!("方案 {} 的预测总响应", plan.id))?;
+    let (resp, edt_s, pred_level_db) = measure(&y, p);
+
+    let (guard_triggered, guard_backoff_db, guard_source, render) = match render_ctx {
+        Some(rc) => {
+            let v = write_render(rc, plan.id, p, &rows)?;
+            let backoff = v.get("backoff_db").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            (backoff > 1e-9, backoff, "render", Some(v))
+        }
+        None => {
+            // 没有渲染时，用「每路预测峰值需求是否超过 0 dBFS 数字顶」当峰值保护判据。
+            let worst = sol
+                .lane_peak_dbfs
+                .iter()
+                .cloned()
+                .fold(f64::NEG_INFINITY, f64::max);
+            (worst > 1e-9, worst.max(0.0), "digital_headroom", None)
+        }
+    };
+
+    Ok(BenchRow {
+        id: plan.id.to_string(),
+        baseline: false,
+        lookahead_ms: plan.lookahead_ms,
+        filter_len: cfg.filter_len,
+        weighting: weighting_name(plan.weighting),
+        support: plan.support,
+        disabled: plan.disabled.to_vec(),
+        budget_db: plan.budget_db,
+        level_db: Some(sol.level_db),
+        max_level_db: Some(sol.max_level_db),
+        raw_level_db: Some(sol.raw_level_db),
+        level_vs_raw_db: Some(sol.level_vs_raw_db),
+        feasible: Some(sol.feasible),
+        iterations: Some(sol.iterations),
+        weight_iterations: Some(sol.weight_iterations),
+        weight_converged: Some(sol.weight_converged),
+        lane_gain_db: sol.lane_gain_db,
+        lane_peak_dbfs: sol.lane_peak_dbfs,
+        lane_margin_db: sol.lane_margin_db,
+        response_dev_db: sol.response_dev_db,
+        pred_level_db,
+        resp,
+        edt_s,
+        guard_triggered,
+        guard_backoff_db,
+        guard_source,
+        render,
+    })
+}
+
+/// 基线：不支援。y 就是 Σ_j plant_j 本身（单位增益，没有修正、没有提升）。
+fn baseline_row(
+    p: &LabParams,
+    plant_time: &[Vec<f64>],
+    render_ctx: Option<&RenderCtx>,
+) -> Result<BenchRow> {
+    let n_lane = LANE_PHYS.len();
+    let mut y = vec![0.0f64; p.seg];
+    for pj in plant_time.iter() {
+        for (t, v) in pj.iter().enumerate().take(p.seg) {
+            y[t] += *v;
+        }
+    }
+    if !y.iter().any(|v| v.abs() > 0.0) {
+        bail!("基线总响应全零：plant 读错了？");
+    }
+    let (resp, edt_s, pred_level_db) = measure(&y, p);
+    // 不支援 = 每只喇叭只有单位直通（δ），所以渲染时 row_j = δ。
+    let rows: Vec<Vec<f64>> = (0..n_lane).map(|_| vec![1.0f64]).collect();
+    let (guard_triggered, guard_backoff_db, guard_source, render) = match render_ctx {
+        Some(rc) => {
+            let v = write_render(rc, BASELINE_ID, p, &rows)?;
+            let backoff = v.get("backoff_db").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            (backoff > 1e-9, backoff, "render", Some(v))
+        }
+        // 基线没有提升：每路峰值需求就是内容本身（-38 dBFS），永远碰不到数字顶。
+        None => (false, 0.0, "digital_headroom", None),
+    };
+    Ok(BenchRow {
+        id: BASELINE_ID.to_string(),
+        baseline: true,
+        lookahead_ms: 0.0,
+        filter_len: 1,
+        weighting: "none",
+        support: 0.0,
+        disabled: Vec::new(),
+        budget_db: BASELINE_BUDGET_DB,
+        level_db: None,
+        max_level_db: None,
+        raw_level_db: None,
+        level_vs_raw_db: None,
+        feasible: None,
+        iterations: None,
+        weight_iterations: None,
+        weight_converged: None,
+        // 不支援：每路只有直通（0 dB 增益），峰值需求就是内容本身，38 dB 预算一分没用。
+        lane_gain_db: vec![0.0f64; n_lane],
+        lane_peak_dbfs: vec![-BASELINE_BUDGET_DB; n_lane],
+        lane_margin_db: vec![BASELINE_BUDGET_DB; n_lane],
+        response_dev_db: Vec::new(),
+        pred_level_db,
+        resp,
+        edt_s,
+        guard_triggered,
+        guard_backoff_db,
+        guard_source,
+        render,
+    })
+}
+
+/// 设计参数：与 `lab design` 同一口径，只有前视与预算按方案变。
+fn make_cfg(p: &LabParams, lookahead_ms: f64, budget_db: f64) -> JointConfig {
+    let d0 = (lookahead_ms * 1e-3 * p.fs).round() as usize;
+    JointConfig {
+        fs: p.fs,
+        n_fft: p.nf,
+        filter_len: d0 + p.tail,
+        lookahead: d0,
+        band_lo: p.band_lo,
+        band_hi: p.band_hi,
+        ramp_lo: p.ramp_lo,
+        ramp_hi: p.ramp_hi,
+        eval_lo: p.eval_lo,
+        eval_hi: p.eval_hi,
+        budget: Budget {
+            max_peak_dbfs: 0.0,
+            content_peak_dbfs: -budget_db,
+            per_lane_dbfs: None,
+        },
+        level_db: None,
+        iterations: JOINT_ITERATIONS,
+        step: JOINT_STEP,
+        reg: JOINT_REG,
+    }
+}
+
+fn weighting_name(w: Weighting) -> &'static str {
+    match w {
+        Weighting::Global => "global",
+        Weighting::PerLane => "per_lane",
+    }
+}
+
+/// 第 j 只喇叭的行和滤波器：row[t] = Σ_i filters[j][i][t]（已含对角直通）。
+fn row_of(filters: &[Vec<Vec<f64>>], lane: usize, len: usize) -> Vec<f64> {
+    let mut row = vec![0.0f64; len];
+    if let Some(cols) = filters.get(lane) {
+        for f in cols {
+            for (t, v) in f.iter().enumerate().take(len) {
+                row[t] += *v;
+            }
+        }
+    }
+    row
+}
+
+/// 预测总响应：y[t] = Σ_j conv(plant_j, row_j)[t]，只取前 seg 点。
+fn total_response(plants: &[Vec<f64>], rows: &[Vec<f64>], seg: usize) -> Result<Vec<f64>> {
+    if plants.len() != rows.len() {
+        bail!(
+            "plant 与滤波器的路数不一致：{} vs {}",
+            plants.len(),
+            rows.len()
+        );
+    }
+    let max_plant = plants.iter().map(|p| p.len()).max().unwrap_or(0);
+    let max_row = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    if max_plant == 0 || max_row == 0 {
+        bail!("plant 或行和滤波器为空，无法预测总响应");
+    }
+    let fft = Fft::new(next_pow2(max_plant + max_row - 1));
+    let mut y = vec![0.0f64; seg];
+    for (pj, row) in plants.iter().zip(rows.iter()) {
+        let c = fft.convolve(pj, row, seg);
+        for (t, v) in c.iter().enumerate() {
+            y[t] += *v;
+        }
+    }
+    Ok(y)
+}
+
+/// 一条预测响应 → (指标, EDT 秒, 带内中位电平 dB)。
+fn measure(y: &[f64], p: &LabParams) -> (Resp, f64, f64) {
+    let seg_fft = Fft::new(p.seg);
+    let idx = argmax_abs(y);
+    let resp = evaluate(y, idx, &seg_fft, p.fs, p.eval_band());
+    let edt_s = edt_ms(y, idx, p.fs) / 1e3;
+    let level_db = in_band_level_db(y, &seg_fft, p.fs, p.eval_band());
+    (resp, edt_s, level_db)
+}
+
+/// EDT（T10）：从 idx 起反向能量衰减 10 dB 所需时间（ms）。
+/// 与 `cli::edt_ms` 逐行一致（那边是私有的，这里只留一份同口径实现）。
+fn edt_ms(seg: &[f64], idx: usize, fs: f64) -> f64 {
+    let n = seg.len();
+    let mut back = vec![0.0f64; n + 1];
+    for i in (0..n).rev() {
+        back[i] = back[i + 1] + seg[i] * seg[i];
+    }
+    let i0 = idx.min(n);
+    let e0 = back[i0].max(1e-300);
+    let target = e0 * 0.1; // -10 dB 能量
+    for i in i0..n {
+        if back[i] <= target {
+            return (i - i0) as f64 * 1e3 / fs;
+        }
+    }
+    (n - i0) as f64 * 1e3 / fs
+}
+
+/// 带内中位幅度（dB re 单位延迟脉冲）：与 mimo-joint 的 `raw_level_db` 同一口径，
+/// 因此可以和 `JointSolution::level_db` 交叉验算。
+fn in_band_level_db(y: &[f64], fft: &Fft, fs: f64, band: (f64, f64)) -> f64 {
+    let mag = fft.magnitude(y);
+    let df = fs / fft.n as f64;
+    let mut v: Vec<f64> = Vec::new();
+    for (k, m) in mag.iter().enumerate().skip(1) {
+        let f = k as f64 * df;
+        if f >= band.0 && f <= band.1 {
+            v.push(*m);
+        }
+    }
+    if v.is_empty() {
+        return f64::NEG_INFINITY;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    20.0 * v[v.len() / 2].max(1e-300).log10()
+}
+// ---------------------------------------------------------------- 渲染
+
+/// 写 22 声道 24 bit WAV：第 j 只喇叭放 conv(sweep, row_j)，其余 17 路静音。
+///
+/// 扫频是**一整段**连续对数扫频（`RENDER_SWEEP_S` 秒，峰值归一），五路同播、一次录完，
+/// 不切段：25 s ≪ 「单次连续出声 ≤ 10 分钟」的上限（工作区 AGENTS.md §5.1）。
+///
+/// 峰值保护：先按 `RENDER_LEVEL_DBFS` 定标；若目标电平高于 `RENDER_PEAK_CAP`，
+/// 或浮点误差把峰值顶上去，就**整体**回退并如实报告实际峰值——绝不削顶（不夹波）。
+fn write_render(rc: &RenderCtx, id: &str, p: &LabParams, rows: &[Vec<f64>]) -> Result<Value> {
+    let n_lane = LANE_PHYS.len();
+    if rows.len() != n_lane {
+        bail!("渲染需要 {} 条行和滤波器（收到 {}）", n_lane, rows.len());
+    }
+    let max_row = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    if max_row == 0 || rc.sweep.is_empty() {
+        bail!("扫频或行和滤波器为空，无法渲染");
+    }
+    let total = rc.sweep.len() + max_row - 1;
+    // 一个 FFT 复用（每路都要卷积，建 5 次 plan 太浪费）。
+    let fft = Fft::new(next_pow2(total));
+
+    let mut chans = vec![vec![0.0f64; total]; N_CHANNELS];
+    let mut lane_peak = vec![0.0f64; n_lane];
+    for (j, row) in rows.iter().enumerate() {
+        let full = rc.sweep.len() + row.len() - 1;
+        let sig = fft.convolve(&rc.sweep, row, full);
+        let ch = LANE_PHYS[j];
+        for (t, v) in sig.iter().enumerate() {
+            chans[ch][t] += *v;
+            if v.abs() > lane_peak[j] {
+                lane_peak[j] = v.abs();
+            }
+        }
+    }
+    let mut peak = 0.0f64;
+    for c in chans.iter() {
+        for v in c.iter() {
+            if v.abs() > peak {
+                peak = v.abs();
+            }
+        }
+    }
+    if peak <= 0.0 || !peak.is_finite() {
+        bail!("渲染信号全零（sweep 或滤波器为空）");
+    }
+
+    let cap_dbfs = 20.0 * RENDER_PEAK_CAP.log10();
+    let mut backoff_db = 0.0f64;
+    let mut level_dbfs = RENDER_LEVEL_DBFS;
+    if level_dbfs > cap_dbfs {
+        backoff_db = level_dbfs - cap_dbfs;
+        level_dbfs = cap_dbfs;
+    }
+    let mut g = 10f64.powf(level_dbfs / 20.0) / peak;
+    // 复核：定标后若还超过顶端余量（浮点误差 / 目标电平本身太靠顶），再整体回退一次。
+    let planned_peak = peak * g;
+    if planned_peak > RENDER_PEAK_CAP {
+        backoff_db += 20.0 * (planned_peak / RENDER_PEAK_CAP).log10();
+        g *= RENDER_PEAK_CAP / planned_peak;
+    }
+    for c in chans.iter_mut() {
+        for v in c.iter_mut() {
+            *v *= g;
+        }
+    }
+    let actual_dbfs = 20.0 * (peak * g).max(1e-300).log10();
+    let lane_peak_dbfs: Vec<f64> = lane_peak
+        .iter()
+        .map(|v| 20.0 * (*v * g).max(1e-300).log10())
+        .collect();
+
+    let name = format!("play_{}.wav", id);
+    let path = rc.out_dir.join(&name);
+    io::write_wav24_multi(&path, &chans, p.fs as u32)?;
+    let (len, sha) = io::file_ref(&path);
+    println!(
+        "  已渲染 {}（{} 声道 / 24 bit / {:.0} Hz / {:.2} s 整段扫频；预测峰值 {:.2} dBFS{}）",
+        path.display(),
+        N_CHANNELS,
+        p.fs,
+        total as f64 / p.fs,
+        actual_dbfs,
+        if backoff_db > 0.0 {
+            format!("，为不削顶整体回退 {:.2} dB", backoff_db)
+        } else {
+            String::new()
+        }
+    );
+    Ok(json!({
+        "name": name,
+        "path": path.display().to_string(),
+        "channels": N_CHANNELS,
+        "bits": 24,
+        "fs": p.fs,
+        "samples": total,
+        "seconds": total as f64 / p.fs,
+        "lane_channels": LANE_PHYS,
+        "sweep": {
+            "generator": "cli::make_sweep（对数扫频，峰值归一到 1）",
+            "band_hz": [SWEEP_BAND.0, SWEEP_BAND.1],
+            "fade_ms": 10.0,
+            "sweep_s": RENDER_SWEEP_S,
+            "segmented": false,
+            "continuous_limit_s": 600.0,
+        },
+        "lane_peak_dbfs": lane_peak_dbfs,
+        "level_requested_dbfs": RENDER_LEVEL_DBFS,
+        "level_actual_dbfs": actual_dbfs,
+        "peak_cap": RENDER_PEAK_CAP,
+        "backoff_db": backoff_db,
+        "clipped": false,
+        "bytes": len,
+        "sha256": sha,
+    }))
+}
+
+// ---------------------------------------------------------------- 输出
+
+#[allow(clippy::too_many_lines)]
+fn print_report(
+    p: &LabParams,
+    plants_dir: &Path,
+    plant_time: &[Vec<f64>],
+    rows: &[BenchRow],
+    render: bool,
+) {
+    println!();
+    println!("lab bench —— 六个支援方案 + 一条基线（**预测**：离线仿真，不出声）");
+    println!("  plant 目录 {}", plants_dir.display());
+    let lens: Vec<String> = plant_time.iter().map(|h| h.len().to_string()).collect();
+    println!("  plant 长度（采样）{}", lens.join(" / "));
+    println!(
+        "  设计 fs {:.0} / nf {} / seg {} / tail {} / 设计带 {:.0}-{:.0} Hz / 评价带 {:.0}-{:.0} Hz",
+        p.fs, p.nf, p.seg, p.tail, p.band_lo, p.band_hi, p.eval_lo, p.eval_hi
+    );
+    println!(
+        "  预算 数字顶 0 dBFS、内容 -{:.0} dBFS（允许复合增益 +{:.0} dB），cfg.level_db = None；联合迭代 {} 轮",
+        BENCH_PLANS[0].budget_db, BENCH_PLANS[0].budget_db, JOINT_ITERATIONS
+    );
+    println!(
+        "  响应口径：五路同播同一内容 → y = Σ_j conv(plant_j, row_j)，row_j = Σ_i filters[j][i]"
+    );
+    println!("  idx = y 的峰值位置；指标 = metrics::evaluate（EDC / 起伏）+ 就地 EDT(T10)");
+    println!("  注意：pred电平 是五路同播总响应的带内中位电平，五路同相叠加 → 比单源「可达电平」高约 20log10(5)=14 dB，属正常");
+    if render {
+        println!(
+            "  --render：每方案另写一个 22 声道 24 bit WAV（一整段 {:.0} s 连续扫频、五路同播；只落盘）",
+            RENDER_SWEEP_S
+        );
+    }
+    println!();
+    for line in main_table(rows).lines() {
+        println!("  {}", line);
+    }
+    println!();
+    println!("  与基线的差值（Δ = 本方案 − 基线；EDC/EDT/起伏 都是越小越好，所以负值 = 更好）：");
+    for line in delta_table(rows).lines() {
+        println!("  {}", line);
+    }
+    println!();
+    println!("  方案参数、收敛与解：");
+    for line in param_table(rows).lines() {
+        println!("  {}", line);
+    }
+    println!();
+    println!("  每只喇叭（五路同播时的复合峰值；「已关」= 只做直通、不参与支援）：");
+    for line in lane_table(rows).lines() {
+        println!("  {}", line);
+    }
+    let ns = notes(rows, render);
+    if !ns.is_empty() {
+        println!();
+        for n in ns {
+            println!("  {}", n);
+        }
+    }
+}
+
+/// 主表：方案 / 可达电平 / EDC ×5 / EDT / 起伏 / 每路峰值 / 每路余量 / 峰值保护 / 预算。
+fn main_table(rows: &[BenchRow]) -> Table {
+    let mut t = Table::new(
+        &[
+            "方案",
+            "可达电平dB",
+            "EDC20",
+            "EDC50",
+            "EDC100",
+            "EDC200",
+            "EDC400",
+            "EDT秒",
+            "起伏dB",
+            "每路峰值dBFS(0-4)",
+            "每路余量dB(0-4)",
+            "峰值保护(回退dB)",
+            "预算",
+        ],
+        &[
+            false, true, true, true, true, true, true, true, true, false, false, false, false,
+        ],
+    );
+    for r in rows {
+        t.push(vec![
+            r.id.clone(),
+            match r.level_db {
+                Some(v) => format!("{:+.2}", v),
+                None => "—".to_string(),
+            },
+            format!("{:.2}", r.resp.edc[0]),
+            format!("{:.2}", r.resp.edc[1]),
+            format!("{:.2}", r.resp.edc[2]),
+            format!("{:.2}", r.resp.edc[3]),
+            format!("{:.2}", r.resp.edc[4]),
+            format!("{:.3}", r.edt_s),
+            format!("{:.2}", r.resp.spread),
+            lane_peaks_cell(r),
+            lane_margins_cell(r),
+            if r.guard_triggered {
+                format!("是({:.2})", r.guard_backoff_db)
+            } else {
+                "否(0.00)".to_string()
+            },
+            if budget_failed(r) { "FAIL" } else { "OK" }.to_string(),
+        ]);
+    }
+    t
+}
+
+/// 与基线的差值（dB / 秒）：负值 = 比基线好（衰减更快 / 起伏更小 / EDT 更短）。
+fn delta_table(rows: &[BenchRow]) -> Table {
+    let mut t = Table::new(
+        &[
+            "方案",
+            "ΔEDC20",
+            "ΔEDC50",
+            "ΔEDC100",
+            "ΔEDC200",
+            "ΔEDC400",
+            "ΔEDT秒",
+            "Δ起伏dB",
+        ],
+        &[false, true, true, true, true, true, true, true],
+    );
+    let base = rows.iter().find(|r| r.baseline);
+    for r in rows {
+        let Some(b) = base else {
+            t.push(vec![
+                r.id.clone(),
+                "—".into(),
+                "—".into(),
+                "—".into(),
+                "—".into(),
+                "—".into(),
+                "—".into(),
+                "—".into(),
+            ]);
+            continue;
+        };
+        let mut cells = vec![r.id.clone()];
+        for i in 0..5 {
+            cells.push(format!("{:+.2}", r.resp.edc[i] - b.resp.edc[i]));
+        }
+        cells.push(format!("{:+.3}", r.edt_s - b.edt_s));
+        cells.push(format!("{:+.2}", r.resp.spread - b.resp.spread));
+        t.push(cells);
+    }
+    t
+}
+
+/// 参数、收敛与解。
+fn param_table(rows: &[BenchRow]) -> Table {
+    let mut t = Table::new(
+        &[
+            "方案",
+            "前视ms",
+            "抽头",
+            "权重",
+            "support",
+            "关掉",
+            "预算dB",
+            "迭代",
+            "分配轮",
+            "分配收敛",
+            "上限电平dB",
+            "原始单路dB",
+            "相对原始dB",
+            "响应偏差dB",
+            "pred电平dB",
+            "feasible",
+        ],
+        &[
+            false, true, true, false, true, false, true, true, true, false, true, true, true, true,
+            true, false,
+        ],
+    );
+    for r in rows {
+        t.push(vec![
+            r.id.clone(),
+            if r.baseline {
+                "—".to_string()
+            } else {
+                format!("{:.0}", r.lookahead_ms)
+            },
+            r.filter_len.to_string(),
+            r.weighting.to_string(),
+            format!("{:.2}", r.support),
+            if r.disabled.is_empty() {
+                "—".to_string()
+            } else {
+                r.disabled
+                    .iter()
+                    .map(|j| j.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            },
+            format!("{:.0}", r.budget_db),
+            match r.iterations {
+                Some(v) => v.to_string(),
+                None => "—".to_string(),
+            },
+            match r.weight_iterations {
+                Some(v) => v.to_string(),
+                None => "—".to_string(),
+            },
+            match r.weight_converged {
+                Some(true) => "是",
+                Some(false) => "否",
+                None => "—",
+            }
+            .to_string(),
+            opt_db(r.max_level_db),
+            opt_db(r.raw_level_db),
+            opt_db(r.level_vs_raw_db),
+            if r.response_dev_db.is_empty() {
+                "—".to_string()
+            } else {
+                let m = r.response_dev_db.iter().cloned().fold(0.0f64, f64::max);
+                format!("{:.2}", m)
+            },
+            format!("{:+.2}", r.pred_level_db),
+            match r.feasible {
+                Some(true) => "yes",
+                Some(false) => "NO",
+                None => "—",
+            }
+            .to_string(),
+        ]);
+    }
+    t
+}
+
+/// 每只喇叭的 gain / peak / margin（+ 被关掉的路标出来）。
+fn lane_table(rows: &[BenchRow]) -> Table {
+    let mut t = Table::new(
+        &[
+            "方案",
+            "喇叭",
+            "ch",
+            "峰值增益dB",
+            "需求dBFS",
+            "余量dB",
+            "状态",
+        ],
+        &[false, true, true, true, true, true, false],
+    );
+    for r in rows {
+        for (j, ch) in LANE_PHYS.iter().enumerate() {
+            let off = r.disabled.contains(&j);
+            t.push(vec![
+                r.id.clone(),
+                j.to_string(),
+                ch.to_string(),
+                format!("{:+.2}", r.lane_gain_db.get(j).copied().unwrap_or(0.0)),
+                format!("{:+.2}", r.lane_peak_dbfs.get(j).copied().unwrap_or(0.0)),
+                format!("{:+.2}", r.lane_margin_db.get(j).copied().unwrap_or(0.0)),
+                if off {
+                    "已关（仅直通）"
+                } else if r.baseline {
+                    "直通"
+                } else {
+                    "支援"
+                }
+                .to_string(),
+            ]);
+        }
+    }
+    t
+}
+
+/// 五只喇叭的峰值电平（dBFS）；被关掉的路写「关」。
+fn lane_peaks_cell(r: &BenchRow) -> String {
+    r.lane_peak_dbfs
+        .iter()
+        .enumerate()
+        .map(|(j, v)| {
+            if r.disabled.contains(&j) {
+                "关".to_string()
+            } else {
+                format!("{:.1}", v)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// 五只喇叭的余量（dB）；被关掉的路写「x」。
+fn lane_margins_cell(r: &BenchRow) -> String {
+    r.lane_margin_db
+        .iter()
+        .enumerate()
+        .map(|(j, v)| {
+            if r.disabled.contains(&j) {
+                "x".to_string()
+            } else {
+                format!("{:+.1}", v)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn opt_db(v: Option<f64>) -> String {
+    match v {
+        Some(x) => format!("{:+.2}", x),
+        None => "—".to_string(),
+    }
+}
+
+/// 自动生成几句话（全部从表里推，不含手写判断）。
+fn notes(rows: &[BenchRow], render: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let base = rows.iter().find(|r| r.baseline);
+    let plans: Vec<&BenchRow> = rows.iter().filter(|r| !r.baseline).collect();
+    out.push(format!(
+        "迭代与收敛：每个方案都跑 {} 轮联合迭代（IRLS 分配从第 {} 轮起生效）；分配轮/收敛见上表。",
+        JOINT_ITERATIONS,
+        Allocation::default().warmup
+    ));
+    if let Some(b) = base {
+        out.push(format!(
+            "基线（不支援）预测：EDC50 {:.2} dB、EDT {:.3} s、起伏 {:.2} dB —— 这是对照，不是方案。",
+            b.resp.edc[1], b.edt_s, b.resp.spread
+        ));
+        if !plans.is_empty() {
+            let best50 = plans.iter().cloned().fold(plans[0], |a, r| {
+                if r.resp.edc[1] < a.resp.edc[1] {
+                    r
+                } else {
+                    a
+                }
+            });
+            let best_sp = plans.iter().cloned().fold(plans[0], |a, r| {
+                if r.resp.spread < a.resp.spread {
+                    r
+                } else {
+                    a
+                }
+            });
+            out.push(format!(
+                "相对基线：EDC50 最好 {}（{:+.2} dB，基线 {:+.2}）；起伏最好 {}（{:.2} dB，基线 {:.2}）。",
+                best50.id, best50.resp.edc[1], b.resp.edc[1], best_sp.id, best_sp.resp.spread,
+                b.resp.spread
+            ));
+        }
+    }
+    if !plans.is_empty() {
+        let best_edt = plans
+            .iter()
+            .cloned()
+            .fold(plans[0], |a, r| if r.edt_s < a.edt_s { r } else { a });
+        out.push(format!(
+            "EDT(T10) 最短：{}（{:.3} s）。",
+            best_edt.id, best_edt.edt_s
+        ));
+        let mut ranked: Vec<&BenchRow> = plans
+            .iter()
+            .cloned()
+            .filter(|r| r.level_db.is_some())
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.level_db
+                .unwrap_or(0.0)
+                .partial_cmp(&a.level_db.unwrap_or(0.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        if let Some(l) = ranked.first() {
+            out.push(format!(
+                "可达电平最高：{}（{:+.2} dB re 单位延迟脉冲）。",
+                l.id,
+                l.level_db.unwrap_or(0.0)
+            ));
+        }
+        let bad: Vec<String> = plans
+            .iter()
+            .filter(|r| budget_failed(r))
+            .map(|r| {
+                let worst = r
+                    .lane_margin_db
+                    .iter()
+                    .cloned()
+                    .fold(f64::INFINITY, f64::min);
+                format!("{}（最差余量 {:+.2} dB）", r.id, worst)
+            })
+            .collect();
+        if bad.is_empty() {
+            out.push(
+                "【预算】六个方案都守住：每路余量 ≥ 0、求解器 feasible，没有超数字顶。".to_string(),
+            );
+        } else {
+            out.push(format!(
+                "【预算 FAIL】以下方案超预算，不许静默通过：{}",
+                bad.join(" / ")
+            ));
+        }
+        let guarded: Vec<&str> = plans
+            .iter()
+            .filter(|r| r.guard_triggered)
+            .map(|r| r.id.as_str())
+            .collect();
+        if guarded.is_empty() {
+            out.push(format!(
+                "【峰值保护】都没触发（判据 {}：{}）。",
+                if render {
+                    "渲染 WAV 的整体回退量"
+                } else {
+                    "每路预测峰值需求是否超 0 dBFS"
+                },
+                if render {
+                    "请求 -24.5 dBFS，未超过顶端余量"
+                } else {
+                    "求解器预算约束保证 ≤ 0 dBFS"
+                }
+            ));
+        } else {
+            out.push(format!("【峰值保护】触发：{}。", guarded.join(" / ")));
+        }
+    }
+    out.push(
+        "以上全部是**预测**（滤波器 × plant 的离线卷积仿真），不是实测；真机是否成立必须重测。"
+            .to_string(),
+    );
+    out
+}
+
+fn write_outputs(
+    p: &LabParams,
+    plants_dir: &Path,
+    out_dir: &Path,
+    plant_time: &[Vec<f64>],
+    rows: &[BenchRow],
+    render: bool,
+) -> Result<(PathBuf, PathBuf)> {
+    let created = report::now_string();
+    let plants_json: Vec<Value> = (0..plant_time.len())
+        .map(|i| {
+            let name = format!("plant_{}.f64", i);
+            let (bytes, sha) = io::file_ref(plants_dir.join(&name));
+            json!({
+                "lane": i,
+                "phys": LANE_PHYS.get(i).copied().unwrap_or(0),
+                "file": name,
+                "samples": bytes / 8,
+                "bytes": bytes,
+                "sha256": sha,
+            })
+        })
+        .collect();
+
+    let md = report_md(p, plants_dir, out_dir, plant_time, rows, &created, render);
+    let md_path = out_dir.join("bench.md");
+    io::write_text(&md_path, &md)?;
+
+    let doc = json!({
+        "schema": "khaen-sound-lab/bench/v1",
+        "kind": "predicted",
+        "note": "离线预测（滤波器 × plant 的卷积仿真），不是实测；真机数字必须重新测量",
+        "created": created,
+        "out_dir": out_dir.display().to_string(),
+        "plants_dir": plants_dir.display().to_string(),
+        "plants": plants_json,
+        "params": {
+            "fs": p.fs,
+            "nf": p.nf,
+            "seg": p.seg,
+            "pre_ms": p.pre_ms,
+            "tail": p.tail,
+            "band_lo": p.band_lo,
+            "band_hi": p.band_hi,
+            "ramp_lo": p.ramp_lo,
+            "ramp_hi": p.ramp_hi,
+            "eval_lo": p.eval_lo,
+            "eval_hi": p.eval_hi,
+            "budget": { "max_peak_dbfs": 0.0, "content_peak_dbfs": -BENCH_PLANS[0].budget_db, "per_lane_dbfs": null },
+            "level_db": null,
+            "iterations": JOINT_ITERATIONS,
+            "step": JOINT_STEP,
+            "reg": JOINT_REG,
+            "response": "five-lane same-content sum: y = sum_j conv(plant_j, row_j), row_j = sum_i filters[j][i]",
+            "metric_idx": "argmax|y|",
+            "lanes": LANE_PHYS,
+        },
+        "plans": rows.iter().filter(|r| !r.baseline).map(|r| row_json(r, p)).collect::<Vec<_>>(),
+        "baseline": rows.iter().find(|r| r.baseline).map(|r| row_json(r, p)),
+        "render": render,
+        "notes": notes(rows, render),
+        "exit_code_hint": { "0": "预算全守住", "5": "有方案余量 < 0 或 feasible=false" },
+    });
+    let json_path = out_dir.join("bench.json");
+    io::write_text(&json_path, &serde_json::to_string_pretty(&doc)?)?;
+    Ok((md_path, json_path))
+}
+
+fn row_json(r: &BenchRow, p: &LabParams) -> Value {
+    let lanes: Vec<Value> = (0..r.lane_gain_db.len())
+        .map(|j| {
+            json!({
+                "lane": j,
+                "phys": LANE_PHYS.get(j).copied().unwrap_or(0),
+                "gain_db": r.lane_gain_db[j],
+                "peak_dbfs": r.lane_peak_dbfs.get(j).copied().unwrap_or(0.0),
+                "margin_db": r.lane_margin_db.get(j).copied().unwrap_or(0.0),
+                "disabled": r.disabled.contains(&j),
+            })
+        })
+        .collect();
+    json!({
+        "id": r.id,
+        "baseline": r.baseline,
+        "params": {
+            "lookahead_ms": r.lookahead_ms,
+            "lookahead_samples": (r.lookahead_ms * 1e-3 * p.fs).round() as usize,
+            "filter_len": r.filter_len,
+            "weighting": r.weighting,
+            "support": r.support,
+            "disabled": r.disabled,
+            "budget_db": r.budget_db,
+            "level_db": null,
+        },
+        "solution": {
+            "level_db": r.level_db,
+            "max_level_db": r.max_level_db,
+            "raw_level_db": r.raw_level_db,
+            "level_vs_raw_db": r.level_vs_raw_db,
+            "feasible": r.feasible,
+            "iterations": r.iterations,
+            "weight_iterations": r.weight_iterations,
+            "weight_converged": r.weight_converged,
+            "response_dev_db": r.response_dev_db,
+        },
+        "response": r.resp.to_json(),
+        "edt_s": r.edt_s,
+        "pred_level_db": r.pred_level_db,
+        "peak_guard": {
+            "triggered": r.guard_triggered,
+            "backoff_db": r.guard_backoff_db,
+            "source": r.guard_source,
+        },
+        "budget_ok": !budget_failed(r),
+        "lanes": lanes,
+        "render": r.render,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn report_md(
+    p: &LabParams,
+    plants_dir: &Path,
+    out_dir: &Path,
+    plant_time: &[Vec<f64>],
+    rows: &[BenchRow],
+    created: &str,
+    render: bool,
+) -> String {
+    let mut s = String::new();
+    s.push_str("# lab bench —— 六个支援方案 + 一条基线\n\n");
+    s.push_str("> **口径：预测（predict），不是实测。**\n");
+    s.push_str("> 离线仿真：plant 离线读入，响应由「滤波器 × plant」卷积预测；\n");
+    s.push_str("> 本次没有打开任何设备、没有播放、没有录音（本命令只落盘）。\n");
+    s.push_str("> 真机结论必须重新测（出声时段由 `khaen-sound` 的 gate 决定）。\n\n");
+    s.push_str(&format!("生成时间：{created}\n\n"));
+    s.push_str("## 输入\n\n");
+    s.push_str(&format!("- plant 目录：`{}`\n", plants_dir.display()));
+    s.push_str(&format!("- 输出目录：`{}`\n", out_dir.display()));
+    for (i, h) in plant_time.iter().enumerate() {
+        let name = format!("plant_{}.f64", i);
+        let (_bytes, sha) = io::file_ref(plants_dir.join(&name));
+        s.push_str(&format!(
+            "- lane {i}（ch{}）：`{name}`，{} 采样，sha256 `{sha}`\n",
+            LANE_PHYS.get(i).copied().unwrap_or(0),
+            h.len()
+        ));
+    }
+    s.push_str("\n## 固定参数\n\n");
+    s.push_str("| 项 | 值 |\n|---|---|\n");
+    s.push_str(&format!("| fs | {:.0} Hz |\n", p.fs));
+    s.push_str(&format!("| nf（设计 FFT） | {} |\n", p.nf));
+    s.push_str(&format!(
+        "| seg（评价段） | {} 采样（{:.3} s） |\n",
+        p.seg,
+        p.seg as f64 / p.fs
+    ));
+    s.push_str(&format!("| tail | {} 采样 |\n", p.tail));
+    s.push_str(&format!(
+        "| 设计带 | {:.0}–{:.0} Hz（过渡 {:.0}/{:.0} Hz） |\n",
+        p.band_lo, p.band_hi, p.ramp_lo, p.ramp_hi
+    ));
+    s.push_str(&format!(
+        "| 评价带 | {:.0}–{:.0} Hz |\n",
+        p.eval_lo, p.eval_hi
+    ));
+    s.push_str(&format!(
+        "| 预算 | 数字顶 0 dBFS、内容 -{:.0} dBFS（允许复合增益 +{:.0} dB），`cfg.level_db = None` |\n",
+        BENCH_PLANS[0].budget_db, BENCH_PLANS[0].budget_db
+    ));
+    s.push_str(&format!(
+        "| 迭代 | {} 轮联合迭代，step {}，reg {} |\n",
+        JOINT_ITERATIONS, JOINT_STEP, JOINT_REG
+    ));
+    if render {
+        s.push_str(&format!(
+            "| 渲染扫频 | 一整段 {:.0} s 连续对数扫频（五路同播、一次录完），不切段；{:.0} s ≤ 单次连续出声上限 600 s |\n",
+            RENDER_SWEEP_S, RENDER_SWEEP_S
+        ));
+    }
+    s.push_str("\n响应口径：五路同播同一内容 → `y[t] = Σ_j conv(plant_j, row_j)[t]`，其中 `row_j[t] = Σ_i filters[j][i][t]`（已含对角直通）；`idx` = y 的峰值位置；指标来自 `metrics::evaluate`（EDC / 起伏）+ 就地 EDT(T10)。\n");
+
+    s.push_str("\n## 方案对比（预测）\n\n");
+    for line in main_table(rows).md() {
+        s.push_str(&line);
+        s.push('\n');
+    }
+    s.push_str("\n与基线的差值（Δ = 本方案 − 基线；EDC/EDT/起伏 越小越好，负值 = 更好）：\n\n");
+    for line in delta_table(rows).md() {
+        s.push_str(&line);
+        s.push('\n');
+    }
+    s.push_str("\n参数、收敛与解：\n\n");
+    for line in param_table(rows).md() {
+        s.push_str(&line);
+        s.push('\n');
+    }
+    s.push_str("\n每只喇叭（五路同播时的复合峰值）：\n\n");
+    for line in lane_table(rows).md() {
+        s.push_str(&line);
+        s.push('\n');
+    }
+
+    if render {
+        s.push_str("\n## 渲染文件（`--render`）\n\n");
+        s.push_str("| 方案 | 文件 | 采样 | 秒 | 每路峰值dBFS | 总峰值dBFS | 回退dB | 削顶 |\n");
+        s.push_str("|---|---|---|---|---|---|---|---|\n");
+        for r in rows {
+            if let Some(v) = &r.render {
+                let lane_pk: Vec<String> = v
+                    .get("lane_peak_dbfs")
+                    .and_then(|x| x.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .map(|y| format!("{:.1}", y.as_f64().unwrap_or(0.0)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                s.push_str(&format!(
+                    "| {} | `{}` | {} | {:.2} | {} | {:.2} | {:.2} | {} |\n",
+                    r.id,
+                    v.get("name").and_then(|x| x.as_str()).unwrap_or(""),
+                    v.get("samples").and_then(|x| x.as_u64()).unwrap_or(0),
+                    v.get("seconds").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    lane_pk.join(" / "),
+                    v.get("level_actual_dbfs")
+                        .and_then(|x| x.as_f64())
+                        .unwrap_or(0.0),
+                    v.get("backoff_db").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    if v.get("clipped").and_then(|x| x.as_bool()).unwrap_or(false) {
+                        "是"
+                    } else {
+                        "否"
+                    }
+                ));
+            }
+        }
+        s.push_str(&format!(
+            "\n五只喇叭分别放在 ch0 / ch1 / ch2 / ch3 / ch7，其余 17 路静音；48 kHz / 24 bit / 22 声道。\n扫频是一整段连续的，没有切段：单次连续 {:.0} s 远小于「单次连续出声 ≤ 10 分钟」上限。\n只是落盘，不会出声；要播放请自己过 `khaen-sound` 的 gate。\n",
+            RENDER_SWEEP_S
+        ));
+    }
+
+    s.push_str("\n## 结论（自动从表里推，全部是预测）\n\n");
+    for n in notes(rows, render) {
+        s.push_str(&format!("- {n}\n"));
+    }
+
+    s.push_str("\n## 说明\n\n");
+    s.push_str("- **可达电平 dB**：求解器达到的目标电平（dB re 单位延迟脉冲）。基线不支援、无增益，不适用，记 `—`。\n");
+    s.push_str("- **每路峰值 dBFS**：该路五路同播时的预测数字峰值需求；`关` = 该路被硬关掉（只做直通）。\n");
+    s.push_str("- **每路余量 dB**：`预算顶 0 dBFS − 该路预测峰值需求`，≥ 0 表示没超预算；`x` = 该路被关掉。\n");
+    s.push_str("- **峰值保护(回退dB)**：是否触发峰值保护 + 回退量。没给 `--render` 时按「每路峰值需求是否超 0 dBFS」判；给了 `--render` 时按渲染 WAV 的整体回退量判（请求 -24.5 dBFS，超过顶端余量才回退）。\n");
+    s.push_str("- **EDC20…400**：相对段能量的反向能量累积（dB，越负 = 衰减越快）。**EDT 秒**：T10，从峰值起反向能量掉 10 dB 的时间。**起伏 dB**：评价带内 |X| 的 p95 − p5（中位数归一后）。\n");
+    s.push_str("- **pred电平dB**：五路同播**总响应**的带内中位电平（与可达电平同一参考）。五路放的是同一内容、同相叠加，所以它 ≈ 可达电平 + 20·log10(5) ≈ +14 dB；两者相差约 14 dB 是正常的，不是算错。\n");
+    s.push_str("- **基线**：`y = Σ_j plant_j` 本身（单位增益、无修正），是最朴素的「五路一起推同一内容」。\n");
+    s.push_str(
+        "- 本文件里所有数字都是仿真值；机器可读版见同目录 `bench.json`（`kind: predicted`）。\n",
+    );
+    s
+}
+
+pub fn usage() -> String {
+    [
+        "khaen-sound lab bench —— 六个支援方案 + 一条基线的一次性对比（离线预测，不出声）",
+        "",
+        "用法:",
+        "  khaen-sound lab bench [--plants <DIR>] [--out <DIR>] [--only <id>] [--render]",
+        "",
+        "  --plants <DIR>  plant_0.f64 … plant_4.f64 所在目录（裸 little-endian f64，无头）",
+        "                  默认 C:/WorkSpace/Audio/tmp/_lead/out",
+        "  --out <DIR>     输出目录（bench.md / bench.json / 渲染 WAV），默认 <data-dir>/bench",
+        "  --only <id>     只跑一个方案（调试用；也可以写 baseline-nosupport）。",
+        "                  基线不受 --only 影响，总是算（差值列要用它当参照）",
+        "  --render        额外写出 22 声道 24 bit 48 kHz WAV 播放文件",
+        "                  （一整段 25 s 连续扫频、五路同播；只落盘，不会出声）",
+        "",
+        "方案表（固定）：",
+        "  joint-global-100   前视 100 ms  Global   support 1.0  预算 38 dB",
+        "  joint-pl-100       前视 100 ms  PerLane  support 1.0  预算 38 dB",
+        "  joint-pl-200       前视 200 ms  PerLane  support 1.0  预算 38 dB",
+        "  joint-pl-partial   前视 100 ms  PerLane  support 0.6  预算 38 dB",
+        "  joint-pl-4lane     前视 100 ms  PerLane  support 1.0  lane 4 关掉",
+        "  joint-pl-64        前视  64 ms  PerLane  support 1.0  预算 38 dB",
+        "  baseline-nosupport 不支援（Allocation.support = 0），y = Σ_j plant_j",
+        "",
+        "输出：<out>/bench.md（同一张表的 Markdown）+ <out>/bench.json（机器可读）。",
+        "退出码：0 = 预算全守住；5 = 有方案余量 < 0 或 feasible=false。",
+        "",
+        "所有数字都是**预测**（离屏仿真），不是实测；本命令不会触发任何播放。",
+    ]
+    .join("\n")
+}
+
+// ---------------------------------------------------------------- 参数小工具
+
+fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+}
+
+fn opt_str(args: &[String], name: &str, def: &str) -> String {
+    opt(args, name).unwrap_or(def).to_string()
+}
+
+// ---------------------------------------------------------------- 表格
+
+/// 极简表格：控制台按显示宽度对齐（CJK 算 2 列），Markdown 直接出竖线表。
+struct Table {
+    head: Vec<String>,
+    rows: Vec<Vec<String>>,
+    right: Vec<bool>,
+}
+
+impl Table {
+    fn new(head: &[&str], right: &[bool]) -> Table {
+        Table {
+            head: head.iter().map(|s| (*s).to_string()).collect(),
+            rows: Vec::new(),
+            right: right.to_vec(),
+        }
+    }
+
+    fn push(&mut self, row: Vec<String>) {
+        self.rows.push(row);
+    }
+
+    fn widths(&self) -> Vec<usize> {
+        let mut w: Vec<usize> = self.head.iter().map(|h| disp_width(h)).collect();
+        for row in &self.rows {
+            for (i, c) in row.iter().enumerate() {
+                if i < w.len() {
+                    w[i] = w[i].max(disp_width(c));
+                }
+            }
+        }
+        w
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let w = self.widths();
+        let mut out = Vec::with_capacity(self.rows.len() + 1);
+        out.push(self.cells_line(&self.head, &w));
+        for r in &self.rows {
+            out.push(self.cells_line(r, &w));
+        }
+        out
+    }
+
+    fn cells_line(&self, cells: &[String], w: &[usize]) -> String {
+        let mut s = String::new();
+        for (i, c) in cells.iter().enumerate() {
+            if i > 0 {
+                s.push_str("  ");
+            }
+            let width = w.get(i).copied().unwrap_or(0);
+            if self.right.get(i).copied().unwrap_or(false) {
+                s.push_str(&rjust(c, width));
+            } else {
+                s.push_str(&ljust(c, width));
+            }
+        }
+        s
+    }
+
+    fn md(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.rows.len() + 2);
+        out.push(format!("| {} |", self.head.join(" | ")));
+        out.push(format!("|{}|", vec!["---"; self.head.len()].join("|")));
+        for r in &self.rows {
+            out.push(format!("| {} |", r.join(" | ")));
+        }
+        out
+    }
+}
+
+/// 显示宽度：CJK（>= U+2E80）按 2 列算，否则 1。
+fn disp_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| if (c as u32) >= 0x2E80 { 2 } else { 1 })
+        .sum()
+}
+
+fn ljust(s: &str, w: usize) -> String {
+    format!("{}{}", s, " ".repeat(w.saturating_sub(disp_width(s))))
+}
+
+fn rjust(s: &str, w: usize) -> String {
+    format!("{}{}", " ".repeat(w.saturating_sub(disp_width(s))), s)
+}
+
+// ---------------------------------------------------------------- 运行清单
+
+/// 写出窗口运行清单：**只描述步骤，不触发任何播放**。
+///
+/// 目的是让「到窗口时怎么跑」不用再临时想：按顺序执行、每步之后恢复静音、
+/// 每一步要记什么指标，都写死在这里。
+fn write_runsheet(
+    out_dir: &Path,
+    rows: &[BenchRow],
+    render: bool,
+) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let sweep_s = RENDER_SWEEP_S;
+    let per_take_s = sweep_s + 10.0; // 唤醒前导 + 录音尾巴的余量（估）
+    let total_s = per_take_s * rows.len() as f64;
+
+    let mut md = String::new();
+    md.push_str("# 出声窗口运行清单（lab bench 自动生成）\n\n");
+    md.push_str("> 本文件只是**步骤描述**；lab 不会自己播放。\n");
+    md.push_str("> 出声前必须过 `khaen-sound` 的 gate（退出码 0 才允许）。\n\n");
+    md.push_str("## 前置\n\n");
+    md.push_str("1. 确认是**工作日 09:00–11:00 / 15:00–17:00**，且用户已给当轮许可；\n");
+    md.push_str("2. `khaen-sound gate` 退出码必须为 0；\n");
+    md.push_str("3. 测完立刻恢复静音，不要无人值守常播放。\n\n");
+    md.push_str(&format!(
+        "## 顺序（{} 组，预计 {:.0} 秒 ≈ {:.1} 分钟）\n\n",
+        rows.len(),
+        total_s,
+        total_s / 60.0
+    ));
+    md.push_str(&format!(
+        "单次连续发声约 **{:.0} s**，远低于当前上限 10 分钟。\n\n",
+        sweep_s
+    ));
+    md.push_str("| 步 | 方案 | 播放文件 | 预期时长 | 要记的指标 |\n|---|---|---|---|---|\n");
+    for (i, r) in rows.iter().enumerate() {
+        let wav_name = if render {
+            format!("`play_{}.wav`", r.id)
+        } else {
+            "（未生成）".to_string()
+        };
+        md.push_str(&format!(
+            "| {} | `{}` | {} | {:.0} s | EDC20/50/100/200/400、EDT、起伏、峰值、是否削顶 |\n",
+            i + 1,
+            r.id,
+            wav_name,
+            sweep_s
+        ));
+    }
+    md.push_str("\n## 录音命名（bench-compare 靠它匹配）\n\n");
+    md.push_str("把每步的录音放进**同一个单独目录**，文件名里包含方案 id 即可：\n\n");
+    md.push_str("`<scheme>.raw`（推荐，设备原生）或 `<scheme>.wav` / `<scheme>.f64`；\n");
+    md.push_str("也可以带前缀后缀，例如 `20261214_joint-pl-100_umik.raw`。\n\n");
+    md.push_str("然后：`khaen-sound lab bench-compare --runsheet <本目录>/runsheet.json --dir <录音目录>`\n");
+    md.push_str("\n## 完成后\n\n");
+    md.push_str(
+        "把每组的录音按方案 id 回传，再用同一套指标重算，与 `bench.md` 的**预测**逐列对比。\n",
+    );
+    md.push_str("对比时必须三级标注：实测 / 预测 / NOT_RUN。\n");
+    if !render {
+        md.push_str("\n> ⚠️ 本次没有加 `--render`，**没有生成播放 WAV**；窗口前要先跑一次带 `--render` 的 bench。\n");
+    }
+
+    let md_path = out_dir.join("runsheet.md");
+    std::fs::write(&md_path, md.as_bytes())?;
+
+    let steps: Vec<serde_json::Value> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            serde_json::json!({
+                "order": i + 1,
+                "scheme": r.id,
+                "sweep_s": sweep_s,
+                "action": "play_then_measure",
+                "wav": if render {
+                    serde_json::Value::String(
+                        out_dir.join(format!("play_{}.wav", r.id)).to_string_lossy().to_string(),
+                    )
+                } else {
+                    serde_json::Value::Null
+                },
+                "metrics": ["edc20","edc50","edc100","edc200","edc400","edt","spread","peak","clipped"],
+                // 把该方案的**预测值**直接写进清单，窗口里测完只需填实测列，不用回头翻 bench.md。
+                "predicted": r.resp.to_json(),
+                "predicted_edt_s": r.edt_s,
+                "predicted_level_db": r.level_db,
+            })
+        })
+        .collect();
+    let json = serde_json::json!({
+        "kind": "runsheet",
+        "plan": PLAN_ID,
+        "note": "只描述步骤，不触发播放；出声必须先过 khaen-sound gate",
+        "gate_required": true,
+        "restore_silence_after_each": true,
+        "total_steps": rows.len(),
+        "estimated_seconds": total_s,
+        "labs": ["实测", "预测", "NOT_RUN"],
+        "steps": steps,
+    });
+    let json_path = out_dir.join("runsheet.json");
+    std::fs::write(&json_path, serde_json::to_string_pretty(&json)?.as_bytes())?;
+
+    Ok((md_path, json_path))
+}
+
+// ---------------------------------------------------------------- 实测对比
+
+/// 从一段麦克风录音算指标：反卷积 -> 按参考峰位对齐 -> 与 bench 同一口径评价。
+///
+/// peak_ref：bench 预测里的 peak_idx（例如 4800）。必须对齐到它，
+/// 否则 EDC 的分母起点（段首）与预测不一致，会差 3 dB 量级。
+pub fn analyze_recording(
+    mic: &[f64],
+    sweep: &[f64],
+    p: &LabParams,
+    peak_ref: usize,
+) -> (Resp, f64, f64) {
+    let h = crate::dsp::deconvolve(mic, sweep, p.fs, SWEEP_BAND);
+    let pk = argmax_abs(&h) as i64;
+    let mut seg = vec![0.0f64; p.seg];
+    let start = pk - peak_ref as i64;
+    for (i, v) in seg.iter_mut().enumerate() {
+        let src = start + i as i64;
+        if src >= 0 && (src as usize) < h.len() {
+            *v = h[src as usize];
+        }
+    }
+    let idx = peak_ref.min(p.seg.saturating_sub(1));
+    let seg_fft = Fft::new(p.seg);
+    let resp = evaluate(&seg, idx, &seg_fft, p.fs, p.eval_band());
+    let edt_s = edt_ms(&seg, idx, p.fs) / 1e3;
+    let mic_peak = mic.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    (resp, edt_s, 20.0 * mic_peak.max(1e-300).log10())
+}
+
+/// 在目录里找某方案的录音：按 .wav / .raw / .f64 顺序找第一个存在的。
+///
+/// 设备侧 `khaen-sound measure` 产出的是 `.raw`（UMIK S24_3LE），不是 .wav；
+/// 只认 .wav 会让窗口里的对比指令直接读不到文件。
+fn find_recording(dir: &Path, scheme: &str) -> Option<PathBuf> {
+    const EXTS: [&str; 3] = ["wav", "raw", "f64"];
+    // 1) 精确 <scheme>.<ext>
+    for ext in EXTS {
+        let p = dir.join(format!("{scheme}.{ext}"));
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    // 2) 退一步：文件名里**包含** scheme 的音频文件（例如 tool 自己导出的
+    //    joint-pl-100_umik.raw / 20261214_joint-pl-100.wav）。
+    //    操作员不必手工改名，减少窗口里错一次的机会。
+    let mut hits: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            EXTS.contains(&ext.as_str())
+        })
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .map(|nm| nm.contains(scheme))
+                .unwrap_or(false)
+        })
+        .collect();
+    hits.sort();
+    hits.into_iter().next()
+}
+
+fn compare_usage() -> String {
+    [
+        "khaen-sound lab bench-compare [--runsheet <json>] [--dir <录音目录>]",
+        "",
+        "  读 lab bench 产出的 runsheet.json，逐方案读同名录音 <scheme>.wav，",
+        "  给出 预测 / 实测 / 差 三列；缺录音的步骤标 NOT_RUN。",
+        "",
+        "  录音必须与 bench 的扫频一致：一整段 25 s 对数扫频，五路同播。",
+        "  支持 <scheme>.wav / .raw（UMIK S24_3LE）/ .f64，按这个顺序找。",
+    ]
+    .join("\n")
+}
+
+/// khaen-sound lab bench-compare [--runsheet <json>] [--dir <录音目录>]
+pub fn compare(data_dir: &Path, rest: &[String]) -> Result<i32> {
+    if rest.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{}", compare_usage());
+        return Ok(0);
+    }
+    let runsheet_path = match opt(rest, "--runsheet") {
+        Some(v) if !v.is_empty() => io::resolve(v),
+        _ => data_dir.join("bench").join("runsheet.json"),
+    };
+    let rec_dir = match opt(rest, "--dir") {
+        Some(v) if !v.is_empty() => io::resolve(v),
+        _ => runsheet_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| data_dir.to_path_buf()),
+    };
+    let sheet: Value = serde_json::from_str(
+        &std::fs::read_to_string(&runsheet_path)
+            .with_context(|| format!("读 runsheet {}", runsheet_path.display()))?,
+    )
+    .with_context(|| format!("解析 {}", runsheet_path.display()))?;
+    let p = LabParams::default();
+    p.validate()?;
+    let sweep = make_sweep(p.fs, SWEEP_BAND.0, SWEEP_BAND.1, RENDER_SWEEP_S, 10.0);
+    println!("实测对比：runsheet = {}", runsheet_path.display());
+    println!("录音目录 = {}", rec_dir.display());
+    println!();
+    println!(
+        "{:<22} {:>10} {:>10} {:>8} {:>9} {:>9} {:>8}  状态",
+        "方案", "预测EDC50", "实测EDC50", "差dB", "预测EDT", "实测EDT", "差ms"
+    );
+    let mut rows: Vec<Value> = Vec::new();
+    let mut measured = 0usize;
+    let steps = sheet
+        .get("steps")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for st in &steps {
+        let scheme = st.get("scheme").and_then(Value::as_str).unwrap_or("?");
+        let pred = st.get("predicted").cloned().unwrap_or(Value::Null);
+        let p50 = pred
+            .get("edc_db")
+            .and_then(|e| e.get("50"))
+            .and_then(Value::as_f64);
+        let p_edt = st.get("predicted_edt_s").and_then(Value::as_f64);
+        let peak_ref = pred.get("peak_idx").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let wav = match find_recording(&rec_dir, scheme) {
+            Some(v) => v,
+            None => rec_dir.join(format!("{scheme}.wav")),
+        };
+        let p50s = p50.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into());
+        let pedts = p_edt
+            .map(|v| format!("{v:.3}"))
+            .unwrap_or_else(|| "-".into());
+        if !wav.exists() {
+            println!(
+                "{scheme:<22} {p50s:>10} {:>10} {:>8} {pedts:>9} {:>9} {:>8}  NOT_RUN",
+                "-", "-", "-", "-"
+            );
+            rows.push(json!({"scheme": scheme, "status": "NOT_RUN", "reason": "缺录音"}));
+            continue;
+        }
+        let mic = io::read_audio(&wav).with_context(|| format!("读录音 {}", wav.display()))?;
+        let (resp, edt_s, mic_peak_db) = analyze_recording(&mic, &sweep, &p, peak_ref);
+        let m50 = resp.edc[1];
+        let d50 = p50.map(|v| m50 - v);
+        let d_edt_ms = p_edt.map(|v| (edt_s - v) * 1e3);
+        let d50s = d50
+            .map(|v| format!("{v:+.2}"))
+            .unwrap_or_else(|| "-".into());
+        let dedts = d_edt_ms
+            .map(|v| format!("{v:+.0}"))
+            .unwrap_or_else(|| "-".into());
+        println!(
+            "{scheme:<22} {p50s:>10} {:>10.2} {d50s:>8} {pedts:>9} {:>9.3} {dedts:>8}  OK（麦克风峰值 {:.1} dBFS）",
+            m50, edt_s, mic_peak_db
+        );
+        measured += 1;
+        rows.push(json!({
+            "scheme": scheme, "status": "OK",
+            "predicted_edc50": p50, "measured_edc50": m50, "delta_edc50_db": d50,
+            "predicted_edt_s": p_edt, "measured_edt_s": edt_s, "delta_edt_ms": d_edt_ms,
+            "mic_peak_dbfs": mic_peak_db, "measured": resp.to_json(),
+        }));
+    }
+    let out = rec_dir.join("compare.json");
+    std::fs::write(
+        &out,
+        serde_json::to_string_pretty(&json!({
+            "kind": "measured_vs_predicted",
+            "runsheet": runsheet_path.to_string_lossy(),
+            "recordings": rec_dir.to_string_lossy(),
+            "steps_total": steps.len(),
+            "steps_measured": measured,
+            "rows": rows,
+        }))?,
+    )?;
+    println!();
+    println!(
+        "  实测 {measured}/{} 步；已写 {}",
+        steps.len(),
+        out.display()
+    );
+    println!("  评价口径与 bench 相同（metrics::evaluate，EDC 分母=段首，按 peak_idx 对齐）。");
+    Ok(if measured == 0 { 6 } else { 0 })
+}
+
+#[cfg(test)]
+mod compare_tests {
+    use super::*;
+
+    /// 往返：已知冲激响应 -> 与扫频卷积成"录音" -> 反卷积回来 -> 指标应基本一致。
+    /// 这条测试守的是 analyze_recording 的对齐与口径，不是真机声学。
+    #[test]
+    fn recording_roundtrip_matches_prediction() {
+        let p = LabParams::default();
+        let sweep = make_sweep(p.fs, SWEEP_BAND.0, SWEEP_BAND.1, 2.0, 10.0);
+        let peak_ref = 4800usize;
+        // 已知响应：峰在 peak_ref，之后按 0.2 s 衰减的两个模态。
+        let mut y = vec![0.0f64; p.seg];
+        for i in peak_ref..p.seg {
+            let t = (i - peak_ref) as f64 / p.fs;
+            y[i] = (-t / 0.2).exp() * (2.0 * std::f64::consts::PI * 62.0 * t).sin();
+        }
+        // 录音 = y 与扫频卷积
+        let nfft = next_pow2(y.len() + sweep.len());
+        let fft = Fft::new(nfft);
+        let mut rec = fft.convolve(&y, &sweep, y.len() + sweep.len() - 1);
+        rec.truncate(y.len() + sweep.len() - 1);
+        let (resp, _edt, _pk) = analyze_recording(&rec, &sweep, &p, peak_ref);
+        // 直接对 y 评价作为参照
+        let seg_fft = Fft::new(p.seg);
+        let want = evaluate(&y, peak_ref, &seg_fft, p.fs, p.eval_band());
+        let d50 = (resp.edc[1] - want.edc[1]).abs();
+        assert!(
+            d50 < 1.0,
+            "往返后 EDC50 应接近：反卷积 {:.2} vs 直接 {:.2}（差 {:.2} dB）",
+            resp.edc[1],
+            want.edc[1],
+            d50
+        );
+    }
+
+    /// 真实 plant 上的完整往返：求解 -> 预测响应 -> 合成录音 -> 反卷积 -> 指标。
+    /// 这是窗口前最接近真机的一次演练：如果对齐或口径错了，这里就会露出来。
+    /// 没有 plant 数据时跳过（返回），不报失败。
+    #[test]
+    fn real_plants_roundtrip_matches_prediction() {
+        let dir = std::path::PathBuf::from(DEFAULT_PLANTS_DIR);
+        if !dir.join("plant_0.f64").exists() {
+            eprintln!("跳过：没有 plant 数据 {}", dir.display());
+            return;
+        }
+        let p = LabParams::default();
+        p.validate().expect("默认参数应合法");
+        let design_fft = Fft::new(p.nf);
+        let plants = load_plants(&design_fft, &dir, LANE_PHYS.len()).expect("读 plant");
+        let plant_time = plants.time;
+
+        let cfg = JointConfig {
+            budget: Budget {
+                max_peak_dbfs: 0.0,
+                content_peak_dbfs: -38.0,
+                per_lane_dbfs: None,
+            },
+            level_db: None,
+            lookahead: (0.100 * p.fs) as usize,
+            iterations: JOINT_ITERATIONS,
+            step: JOINT_STEP,
+            reg: JOINT_REG,
+            ..JointConfig::default()
+        };
+        let alloc = Allocation {
+            weighting: Weighting::PerLane,
+            support: 1.0,
+            ..Allocation::default()
+        };
+        let sol = solve_joint_with(&plant_time, &cfg, &alloc).expect("求解");
+        let flen = sol.filters[0][0].len();
+        let rows: Vec<Vec<f64>> = (0..sol.filters.len())
+            .map(|j| row_of(&sol.filters, j, flen))
+            .collect();
+        let y = total_response(&plant_time, &rows, p.seg).expect("预测响应");
+        let idx = argmax_abs(&y);
+        let seg_fft = Fft::new(p.seg);
+        let want = evaluate(&y, idx, &seg_fft, p.fs, p.eval_band());
+
+        // 合成「录音」：y 与扫频卷积
+        let sweep = make_sweep(p.fs, SWEEP_BAND.0, SWEEP_BAND.1, 3.0, 10.0);
+        let nfft = next_pow2(y.len() + sweep.len());
+        let fft = Fft::new(nfft);
+        let mut rec = fft.convolve(&y, &sweep, y.len() + sweep.len() - 1);
+        rec.truncate(y.len() + sweep.len() - 1);
+
+        let (got, _edt, _pk) = analyze_recording(&rec, &sweep, &p, idx);
+        let d = (got.edc[1] - want.edc[1]).abs();
+        assert!(
+            d < 1.0,
+            "真实 plant 往返 EDC50 应接近：反卷积 {:.2} vs 直接 {:.2}（差 {:.2} dB）",
+            got.edc[1],
+            want.edc[1],
+            d
+        );
+    }
+}
