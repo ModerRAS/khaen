@@ -455,11 +455,20 @@ fn wrong_output_length_is_reported_without_panic() {
 
 #[test]
 fn config_validation_works_fail_closed() {
+    // T308 把"配置错误"从一个 `BadConfig(&str)` 细分成 4 个带数字的变体
+    // （槽位越界/长度不符/重复槽位/其它），本测试断言的是"非法配置被拒绝（fail-closed）"，
+    // 因此接受任意一个输入配置错误变体；具体数字口径由 T308 自己的测试覆盖。
     fn assert_invalid(mutate: impl FnOnce(&mut Aes67InputConfig)) {
         let mut input_config = config(2, 2, 128);
         mutate(&mut input_config);
         assert!(
-            matches!(input_config.validate(), Err(InputError::BadConfig(_))),
+            matches!(
+                input_config.validate(),
+                Err(InputError::BadConfig(_)
+                    | InputError::ChannelsMapSlotOutOfRange { .. }
+                    | InputError::ChannelsMapLengthMismatch { .. }
+                    | InputError::ChannelsMapDuplicateSlot { .. })
+            ),
             "配置应被拒绝: {input_config:?}"
         );
         assert!(Aes67Input::new(input_config).is_err());
