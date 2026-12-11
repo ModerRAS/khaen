@@ -520,10 +520,7 @@ fn identity_crossover(lanes: usize) -> CrossoverSection {
     CrossoverSection {
         lanes: lanes as u16,
         filters: (0..lanes)
-            .map(|lane| CrossoverFilter {
-                lane: lane as u16,
-                coeffs: vec![1.0],
-            })
+            .map(|lane| CrossoverFilter::fir(lane as u16, vec![1.0]))
             .collect(),
     }
 }
@@ -533,14 +530,7 @@ fn identity_matrix(lanes: usize) -> MatrixSection {
     for lane in 0..lanes {
         coeffs[lane * lanes + lane] = 1.0;
     }
-    MatrixSection {
-        rows: lanes as u16,
-        cols: lanes as u16,
-        decimation: 1,
-        interpolation: 1,
-        taps: 1,
-        coeffs,
-    }
+    MatrixSection::single_band(lanes as u16, lanes as u16, 1, 1, 1, coeffs)
 }
 
 fn identity_protection(lanes: usize) -> ProtectionSection {
@@ -590,10 +580,7 @@ pub fn identity_plan(config: &BenchConfig) -> Plan {
 pub fn crossover_plan(config: &BenchConfig, taps: usize) -> Plan {
     let coeffs = lowpass_fir(taps, CROSSOVER_CUTOFF);
     let filters = (0..config.lanes)
-        .map(|lane| CrossoverFilter {
-            lane: lane as u16,
-            coeffs: coeffs.clone(),
-        })
+        .map(|lane| CrossoverFilter::fir(lane as u16, coeffs.clone()))
         .collect();
     base_plan(
         config,
@@ -612,14 +599,14 @@ pub fn matrix_plan(config: &BenchConfig, taps: u32, factor: u8) -> Plan {
     base_plan(
         config,
         identity_crossover(config.lanes),
-        MatrixSection {
-            rows: config.lanes as u16,
-            cols: config.lanes as u16,
-            decimation: factor,
-            interpolation: factor,
+        MatrixSection::single_band(
+            config.lanes as u16,
+            config.lanes as u16,
+            factor,
+            factor,
             taps,
             coeffs,
-        },
+        ),
     )
 }
 
@@ -632,10 +619,7 @@ pub fn combined_plan(
 ) -> Plan {
     let coeffs = lowpass_fir(crossover_taps, CROSSOVER_CUTOFF);
     let filters = (0..config.lanes)
-        .map(|lane| CrossoverFilter {
-            lane: lane as u16,
-            coeffs: coeffs.clone(),
-        })
+        .map(|lane| CrossoverFilter::fir(lane as u16, coeffs.clone()))
         .collect();
     let active = config.matrix_active_lanes.min(config.lanes);
     let (matrix_coeffs, _) = matrix_coefficients(config.lanes, matrix_taps, active);
@@ -645,14 +629,14 @@ pub fn combined_plan(
             lanes: config.lanes as u16,
             filters,
         },
-        MatrixSection {
-            rows: config.lanes as u16,
-            cols: config.lanes as u16,
-            decimation: factor,
-            interpolation: factor,
-            taps: matrix_taps,
-            coeffs: matrix_coeffs,
-        },
+        MatrixSection::single_band(
+            config.lanes as u16,
+            config.lanes as u16,
+            factor,
+            factor,
+            matrix_taps,
+            matrix_coeffs,
+        ),
     )
 }
 
