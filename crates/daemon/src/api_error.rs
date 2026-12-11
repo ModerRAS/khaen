@@ -50,6 +50,11 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, code, message)
     }
 
+    /// 403 被策略拒绝（例如出声门禁关闭了时间窗；不是"服务不可用"，而是"不允许"）。
+    pub fn forbidden(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, code, message)
+    }
+
     /// 503 未接线（后端/rt-host 没有这条能力；不假成功）。
     pub fn not_wired(code: &'static str, message: impl Into<String>) -> Self {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, code, message)

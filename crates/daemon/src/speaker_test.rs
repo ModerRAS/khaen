@@ -768,6 +768,52 @@ pub fn routes() -> Router<Arc<DaemonState>> {
         .route("/api/speaker-test/stop", post(speaker_test_stop))
 }
 
+/// 设备上唯一的出声通道是 `khaen-sound`（工作区 AGENTS.md 2026-12-11 定）。
+///
+/// daemon 在真正下发 `test_tone` 之前必须过它一次：
+/// - 退出码 0 → 允许；
+/// - 退出码 3 → 策略拒绝（时间窗外/日配额用完），把它的原因原样带回去；
+/// - 其它（含命令不存在、崩溃）→ **fail-closed 拒绝**：查不到就不许出声。
+async fn sound_gate_check() -> Result<(), String> {
+    let outcome = tokio::task::spawn_blocking(|| {
+        std::process::Command::new("khaen-sound")
+            .arg("gate")
+            .output()
+    })
+    .await;
+    let output = match outcome {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            return Err(format!(
+                "出声门禁不可用（khaen-sound 无法执行：{error}）；出于安全默认拒绝出声"
+            ))
+        }
+        Err(join_error) => {
+            return Err(format!(
+                "出声门禁执行失败（{join_error}）；出于安全默认拒绝出声"
+            ))
+        }
+    };
+    if output.status.success() {
+        return Ok(());
+    }
+    let mut text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !stderr.is_empty() {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(&stderr);
+    }
+    if text.is_empty() {
+        text = format!(
+            "khaen-sound gate 拒绝出声（退出码 {:?}）",
+            output.status.code()
+        );
+    }
+    Err(text)
+}
+
 /// POST /api/speaker-test：校验 + 门禁 + 转发 rt-host test_tone。
 pub(crate) async fn speaker_test(State(state): State<Arc<DaemonState>>, body: Body) -> Response {
     let object = match read_json_body(body).await {
@@ -780,6 +826,13 @@ pub(crate) async fn speaker_test(State(state): State<Arc<DaemonState>>, body: Bo
     };
     if let Some(error) = gate_error(state.speaker_test().gate_now()) {
         return error.into_response();
+    }
+    // 出声门禁（工作区规则）：设备上唯一允许的出声通道是 khaen-sound。
+    // fail-closed：查不到就拒绝，不许"因为查不到所以放行"。
+    if let Err(reason) = sound_gate_check().await {
+        return ApiError::forbidden("sound_window_closed", reason.clone())
+            .with_detail("reason", json!(reason))
+            .into_response();
     }
     // daemon 侧忙：校准 job 在跑时不出声（rt-host 自己也会拒绝 busy/cal_busy）。
     let calibration = state.calibration_status();
