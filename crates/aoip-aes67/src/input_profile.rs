@@ -344,7 +344,8 @@ fn map_sdp_error(error: SdpError) -> InputProfileError {
 enum SymbolSpec {
     /// 表 1 命名分组：组内规范通道名。
     Named(&'static [&'static str]),
-    /// `U01`..`U64` 未定义通道：单通道，编号取自符号。
+    /// `U01`..`U64` 未定义通道：**数字是通道个数**（ST 2110-30 / NSP 发送端约定），
+    /// 不是通道编号。`U02` = 2 个没有标准名字的通道。
     Undefined(u8),
     /// 标准没有逐通道名字的分组（`222`/`SGRP`/数字扩展）：只知道数量，不猜名字。
     Unnamed(u16),
@@ -354,7 +355,7 @@ impl SymbolSpec {
     fn channels(&self) -> u16 {
         match self {
             SymbolSpec::Named(names) => names.len() as u16,
-            SymbolSpec::Undefined(_) => 1,
+            SymbolSpec::Undefined(count) => u16::from(*count),
             SymbolSpec::Unnamed(channels) => *channels,
         }
     }
@@ -362,7 +363,8 @@ impl SymbolSpec {
     fn names(&self) -> Vec<String> {
         match self {
             SymbolSpec::Named(names) => names.iter().map(|name| (*name).to_string()).collect(),
-            SymbolSpec::Undefined(number) => vec![format!("U{number:02}")],
+            // 这 n 个通道**没有标准名字**：不造 `U02` 这种假名字，交给位置命名。
+            SymbolSpec::Undefined(_) => Vec::new(),
             SymbolSpec::Unnamed(_) => Vec::new(),
         }
     }
@@ -498,7 +500,7 @@ impl ChannelOrder {
 /// 规范通道位置（供上层映射到内部 lane）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChannelPosition {
-    /// ST 2110-30 表 1 的规范通道名（`L`/`R`/`C`/`LFE`/…、`U01`..`U64`）。
+    /// ST 2110-30 表 1 的规范通道名（`L`/`R`/`C`/`LFE`/…）。
     Named(String),
     /// 标准没有逐通道名字的分组（`222`/`SGRP`/数字扩展）：按流内出现顺序编号，
     /// 标签 `CH01`..（从 1 起，全局不重复）。不猜 FL/FR。
@@ -523,7 +525,6 @@ pub fn canonical_positions(
     order: &ChannelOrder,
 ) -> Result<Vec<ChannelPosition>, InputProfileError> {
     let mut positions = Vec::new();
-    let mut numbered: u16 = 0;
     for group in &order.groups {
         let spec = channel_symbol_spec(&group.symbol).ok_or_else(|| {
             InputProfileError::UnknownChannelSymbol {
@@ -547,13 +548,12 @@ pub fn canonical_positions(
                     .iter()
                     .map(|name| ChannelPosition::Named((*name).to_string())),
             ),
-            SymbolSpec::Undefined(number) => {
-                positions.push(ChannelPosition::Named(format!("U{number:02}")));
-            }
-            SymbolSpec::Unnamed(_) => {
+            // `U##` 与「无逐通道名字」的分组走同一条路：按**流内位置**编号（CH07/CH08…），
+            // 既不造 `U02` 这种假名字，也不猜它是哪只喇叭（映射由用户配置决定）。
+            SymbolSpec::Undefined(_) | SymbolSpec::Unnamed(_) => {
                 for _ in 0..spec_channels {
-                    numbered = numbered.saturating_add(1);
-                    positions.push(ChannelPosition::Numbered(numbered));
+                    let number = positions.len() as u16 + 1;
+                    positions.push(ChannelPosition::Numbered(number));
                 }
             }
         }
@@ -1803,7 +1803,8 @@ a=ts-refclk:ptp=IEEE1588-2008:0\r\n";
             &["L", "R", "C", "LFE", "Lss", "Rss", "Lrs", "Rrs"],
         );
         assert_order_labels("SMPTE2110.(M,DM,LtRt)", &["M1", "M1", "M2", "Lt", "Rt"]);
-        assert_order_labels("SMPTE2110.(U05)", &["U05"]);
+        // `U05` = 5 个没有标准名字的通道（数字是**个数**），按流内位置命名。
+        assert_order_labels("SMPTE2110.(U05)", &["CH01", "CH02", "CH03", "CH04", "CH05"]);
         assert_order_labels("SMPTE2110.(SGRP)", &["CH01", "CH02", "CH03", "CH04"]);
         assert_order_labels(
             "SMPTE2110.(41,2)",
@@ -2282,5 +2283,69 @@ a=ts-refclk:ptp=IEEE1588-2008:0\r\n";
             sha256::hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    /// `U##` 里的数字是**通道个数**，不是通道编号。
+    ///
+    /// 现场反例：NSP 发送端对 8 通道 5.1.2 发出 `SMPTE2110.(51,U02)`，
+    /// 旧实现把 `U02` 当成 1 个通道（6+1=7）→ 与 SDP 的 8 不一致 → 误报 BAD_CHANNEL_ORDER。
+    #[test]
+    fn undefined_group_counts_channels_not_its_index() {
+        let sdp = "v=0\r\n\
+c=IN IP4 239.69.1.1/32\r\n\
+m=audio 5004 RTP/AVP 96\r\n\
+a=rtpmap:96 L24/48000/8\r\n\
+a=ptime:1\r\n\
+a=ts-refclk:ptp=IEEE1588-2008:0\r\n\
+a=fmtp:96 channel-order=SMPTE2110.(51,U02)\r\n";
+        let profile = InputProfile::from_sdp_text(sdp).expect("8 ch (51,U02) must parse");
+        assert_eq!(profile.channels, 8);
+        let order = profile.channel_order.as_ref().expect("channel-order");
+        let labels: Vec<String> = canonical_positions(order)
+            .expect("positions")
+            .iter()
+            .map(|position| position.label())
+            .collect();
+        assert_eq!(
+            &labels[..6],
+            &["L", "R", "C", "LFE", "Ls", "Rs"],
+            "前 6 个必须是 5.1 规范名"
+        );
+        assert_eq!(labels[6], "CH07", "未定义通道按流内位置命名，不造 U02");
+        assert_eq!(labels[7], "CH08");
+    }
+
+    /// 数量对不上仍然 fail-closed：`U03` + 8 通道 = 9 ≠ 8。
+    #[test]
+    fn undefined_group_mismatch_is_still_rejected() {
+        let sdp = "v=0\r\n\
+c=IN IP4 239.69.1.1/32\r\n\
+m=audio 5004 RTP/AVP 96\r\n\
+a=rtpmap:96 L24/48000/8\r\n\
+a=ptime:1\r\n\
+a=ts-refclk:ptp=IEEE1588-2008:0\r\n\
+a=fmtp:96 channel-order=SMPTE2110.(51,U03)\r\n";
+        let error = InputProfile::from_sdp_text(sdp).expect_err("9 != 8 must be rejected");
+        assert_eq!(error.name(), "E_INPUT_PROFILE_BAD_CHANNEL_ORDER");
+    }
+
+    /// 小流同理：`(ST,U02)` + 4 通道 = 2 + 2。
+    #[test]
+    fn undefined_group_works_for_small_flows() {
+        let sdp = "v=0\r\n\
+c=IN IP4 239.69.1.1/32\r\n\
+m=audio 5004 RTP/AVP 96\r\n\
+a=rtpmap:96 L24/48000/4\r\n\
+a=ptime:1\r\n\
+a=ts-refclk:ptp=IEEE1588-2008:0\r\n\
+a=fmtp:96 channel-order=SMPTE2110.(ST,U02)\r\n";
+        let profile = InputProfile::from_sdp_text(sdp).expect("4 ch (ST,U02) must parse");
+        let order = profile.channel_order.as_ref().expect("channel-order");
+        let labels: Vec<String> = canonical_positions(order)
+            .expect("positions")
+            .iter()
+            .map(|position| position.label())
+            .collect();
+        assert_eq!(labels, vec!["L", "R", "CH03", "CH04"]);
     }
 }
