@@ -94,6 +94,16 @@ export default {
     mapLengthMismatch: '映射填了 {count} 个槽位，但声道数是 {channels}（必须一致）',
     mapDupSlot: '槽位 {slot} 重复',
     mapSyntaxError: '通道映射只能填非负整数，用逗号分隔（例：0,1,2,3）',
-    streamPrefix: '第 {index} 路：'
+    streamPrefix: '第 {index} 路：',
+    slotInterval: '槽位区间',
+    busUsage: '输入总线 {bus} 声道 · 已用 {used} / 空闲 {free}',
+    busUsageUnknown: '输入总线宽度未知（/api/status 未上报）：只能做数字格式校验，无法判断空闲区间',
+    busNone: '无',
+    streamIndex: '第 {index} 路',
+    conflictWith: '与「{name}」的槽位 {slot} 冲突（它占 {range}）',
+    conflictHint: '跨流不允许共用槽位：请改区间或点「自动顺延」',
+    relocate: '自动顺延到空闲区间',
+    relocated: '已顺延到 {range}',
+    noFreeSpace: '剩余槽位不足：需要 {need} 个，空闲只有 {free} 个'
   }
 }

@@ -94,6 +94,16 @@ export default {
     mapLengthMismatch: 'map has {count} slots but channels is {channels} (they must match)',
     mapDupSlot: 'slot {slot} appears more than once',
     mapSyntaxError: 'channel map accepts non-negative integers separated by commas (e.g. 0,1,2,3)',
-    streamPrefix: 'stream {index}: '
+    streamPrefix: 'stream {index}: ',
+    slotInterval: 'slot range',
+    busUsage: 'input bus {bus} channels · used {used} / free {free}',
+    busUsageUnknown: 'input bus width unknown (/api/status has not reported it): only digit format is checked, free ranges cannot be computed',
+    busNone: 'none',
+    streamIndex: 'stream {index}',
+    conflictWith: 'slot {slot} conflicts with “{name}” (it uses {range})',
+    conflictHint: 'streams must not share slots: change the range or click Move to free range',
+    relocate: 'Move to first free range',
+    relocated: 'moved to {range}',
+    noFreeSpace: 'not enough free slots: need {need}, only {free} free'
   }
 }

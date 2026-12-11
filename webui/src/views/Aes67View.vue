@@ -25,6 +25,7 @@ import {
   type Aes67SapSnapshot,
   type Aes67StreamSettings
 } from '@/api/aes67.ts'
+import { ApiError } from '@/api/client'
 import { apiClient } from '@/stores/session.ts'
 import { refreshStatus, statusState } from '@/stores/status'
 
@@ -132,15 +133,26 @@ const slotRangeHint = computed<string>(() => {
 const mapDraftText = ref('')
 const mapInputError = ref<string | null>(null)
 
-/** 新增流时找第一段连续空闲槽位（不拿自己的 map 推起点——修「槽位一路漂移」）。 */
-function findFreeStart(channels: number, except: Aes67StreamSettings | null = null): number {
-  const width = busWidth.value
+/** 某条流之外的已占用槽位。 */
+function usedSlots(except: Aes67StreamSettings | null): Set<number> {
   const used = new Set<number>()
   for (const stream of draft.streams) {
     if (stream === except) continue
     for (const slot of stream.map) used.add(slot)
   }
-  const limit = width === null ? 128 : Math.max(0, width - channels)
+  return used
+}
+
+/** 在总线内找第一段能放下 channels 个连续槽位的空闲区间；null = 放不下。 */
+function findFreeRun(channels: number, except: Aes67StreamSettings | null = null): number | null {
+  const width = busWidth.value
+  const used = usedSlots(except)
+  if (width === null) {
+    let max = 0
+    for (const slot of used) if (slot >= max) max = slot + 1
+    return max
+  }
+  const limit = width - channels
   for (let start = 0; start <= limit; start += 1) {
     let free = true
     for (let offset = 0; offset < channels; offset += 1) {
@@ -151,10 +163,90 @@ function findFreeStart(channels: number, except: Aes67StreamSettings | null = nu
     }
     if (free) return start
   }
-  let max = 0
-  for (const slot of used) if (slot >= max) max = slot + 1
-  return max
+  return null
 }
+
+/** 总线内还剩多少个空槽位（排除 except 自己）；宽度未知时返回 null。 */
+function freeSlotCount(except: Aes67StreamSettings | null = null): number | null {
+  const width = busWidth.value
+  if (width === null) return null
+  const used = usedSlots(except)
+  let free = 0
+  for (let slot = 0; slot < width; slot += 1) {
+    if (!used.has(slot)) free += 1
+  }
+  return free
+}
+
+/** 槽位列表压缩成区间文本：0–1, 3–10。 */
+function rangeText(slots: readonly number[]): string {
+  const sorted = [...new Set(slots)].filter((slot) => Number.isInteger(slot)).sort((a, b) => a - b)
+  if (sorted.length === 0) return ''
+  const parts: string[] = []
+  let start = sorted[0]
+  let prev = sorted[0]
+  for (let index = 1; index <= sorted.length; index += 1) {
+    const slot = sorted[index]
+    if (slot !== undefined && slot === prev + 1) {
+      prev = slot
+      continue
+    }
+    parts.push(start === prev ? String(start) : start + '–' + String(prev))
+    if (slot !== undefined) {
+      start = slot
+      prev = slot
+    }
+  }
+  return parts.join(', ')
+}
+
+function streamLabel(stream: Aes67StreamSettings, index: number): string {
+  const name = stream.name === null || stream.name === undefined || stream.name.trim().length === 0
+    ? t('aes67Page.unnamed')
+    : stream.name
+  return name + ' · ' + t('aes67Page.streamIndex', { index: index + 1 })
+}
+
+/** 跨流冲突：这个槽位已经被哪条（别的）流占用。 */
+function conflictAt(stream: Aes67StreamSettings, slot: number): { other: Aes67StreamSettings; index: number } | null {
+  const self = draft.streams.indexOf(stream)
+  for (let index = 0; index < draft.streams.length; index += 1) {
+    if (index === self) continue
+    const other = draft.streams[index]
+    if (other.map.includes(slot)) {
+      return { other, index }
+    }
+  }
+  return null
+}
+
+const usedSlotList = computed<number[]>(() => {
+  const used = new Set<number>()
+  for (const stream of draft.streams) {
+    for (const slot of stream.map) if (Number.isInteger(slot) && slot >= 0) used.add(slot)
+  }
+  return [...used].sort((a, b) => a - b)
+})
+
+const freeSlotList = computed<number[]>(() => {
+  const width = busWidth.value
+  if (width === null) return []
+  const used = new Set(usedSlotList.value)
+  const free: number[] = []
+  for (let slot = 0; slot < width; slot += 1) if (!used.has(slot)) free.push(slot)
+  return free
+})
+
+/** 「已用 0–1, 3–10 / 空闲 2, 11–21」；宽度未知时如实说明。 */
+const busUsageText = computed<string>(() => {
+  const width = busWidth.value
+  if (width === null) return t('aes67Page.busUsageUnknown')
+  return t('aes67Page.busUsage', {
+    bus: width,
+    used: rangeText(usedSlotList.value) || t('aes67Page.busNone'),
+    free: rangeText(freeSlotList.value) || t('aes67Page.busNone')
+  })
+})
 
 function setMap(stream: Aes67StreamSettings, slots: number[]): void {
   stream.map = slots
@@ -171,7 +263,7 @@ function onChannelsChange(stream: Aes67StreamSettings, value: number | undefined
     mapDraftText.value = mapText(stream)
     return
   }
-  const start = stream.map.length > 0 ? stream.map[0] : findFreeStart(channels, stream)
+  const start = stream.map.length > 0 ? stream.map[0] : (findFreeRun(channels, stream) ?? 0)
   setMap(stream, Array.from({ length: channels }, (_, index) => start + index))
 }
 
@@ -370,6 +462,14 @@ function streamProblem(stream: Aes67StreamSettings): string | null {
     if (width !== null && slot >= width) {
       return t('aes67Page.slotOutOfRange', { slot, max: width - 1, bus: width })
     }
+    const conflict = conflictAt(stream, slot)
+    if (conflict !== null) {
+      return t('aes67Page.conflictWith', {
+        name: streamLabel(conflict.other, conflict.index),
+        slot,
+        range: rangeText(conflict.other.map) || t('common.dash')
+      })
+    }
   }
   return null
 }
@@ -378,6 +478,33 @@ const selectedStreamProblem = computed<string | null>(() => {
   const stream = selectedStream.value
   return stream === null ? null : streamProblem(stream)
 })
+
+/** 当前流的第一个跨流冲突（用于显示「自动顺延」按钮）。 */
+const selectedConflict = computed<{ slot: number; other: Aes67StreamSettings; index: number } | null>(() => {
+  const stream = selectedStream.value
+  if (stream === null) return null
+  for (const slot of stream.map) {
+    const hit = conflictAt(stream, slot)
+    if (hit !== null) return { slot, ...hit }
+  }
+  return null
+})
+
+/** 一键顺延：找第一段放得下的空闲区间；放不下就如实说差多少。 */
+function relocateSelected(): void {
+  const stream = selectedStream.value
+  if (stream === null) return
+  const channels = Math.max(1, stream.channels)
+  const start = findFreeRun(channels, stream)
+  if (start === null) {
+    const free = freeSlotCount(stream)
+    mapInputError.value = t('aes67Page.noFreeSpace', { need: channels, free: free === null ? t('aes67Page.unknown') : free })
+    ElMessage.error(mapInputError.value)
+    return
+  }
+  setMap(stream, Array.from({ length: channels }, (_, index) => start + index))
+  ElMessage.success(t('aes67Page.relocated', { range: rangeText(stream.map) }))
+}
 
 const validationErrors = computed(() => localErrors())
 
@@ -390,15 +517,23 @@ const draftChanged = computed(() => {
 })
 
 function addStream(): void {
+  const channels = 2
+  const start = findFreeRun(channels)
+  if (start === null) {
+    const free = freeSlotCount()
+    ElMessage.error(t('aes67Page.noFreeSpace', { need: channels, free: free === null ? t('aes67Page.unknown') : free }))
+    return
+  }
   draft.streams.push({
     group: '239.69.0.1',
     port: 5004,
     payload_type: 96,
-    channels: 2,
-    map: [findFreeStart(2), findFreeStart(2) + 1],
+    channels,
+    map: Array.from({ length: channels }, (_, index) => start + index),
     jitter_frames: null,
     name: null
   })
+  selectedIndex.value = draft.streams.length - 1
 }
 
 function removeStream(index: number): void {
@@ -415,7 +550,12 @@ function addFromSap(session: Aes67SapSession): void {
   const port = typeof profile?.port === 'number' ? profile.port : 5004
   const payloadType = typeof profile?.payload_type === 'number' ? profile.payload_type : 96
   const channels = typeof profile?.channels === 'number' ? profile.channels : 2
-  const start = findFreeStart(channels)
+  const start = findFreeRun(channels)
+  if (start === null) {
+    const free = freeSlotCount()
+    ElMessage.error(t('aes67Page.noFreeSpace', { need: channels, free: free === null ? t('aes67Page.unknown') : free }))
+    return
+  }
   draft.streams.push({
     group: destination ?? '239.69.0.1',
     port,
@@ -425,6 +565,7 @@ function addFromSap(session: Aes67SapSession): void {
     jitter_frames: null,
     name: session.name
   })
+  selectedIndex.value = draft.streams.length - 1
 }
 
 function issueText(issue: Aes67Issue): string {
@@ -485,7 +626,10 @@ async function save(apply: boolean): Promise<void> {
       ElMessage.error(result.reason ?? t('aes67Page.applyFailed'))
     }
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : String(cause)
+    // daemon 的跨流冲突等错误原样显示（code + message），不吞成通用错误
+    error.value = cause instanceof ApiError
+      ? (cause.message ? cause.code + ' · ' + cause.message : cause.code)
+      : cause instanceof Error ? cause.message : String(cause)
     ElMessage.error(error.value)
   } finally {
     saving.value = false
@@ -538,6 +682,7 @@ const applyBlocked = computed(
             <th>{{ t('aes67Page.port') }}</th>
             <th>{{ t('aes67Page.payloadType') }}</th>
             <th>{{ t('aes67Page.channels') }}</th>
+            <th>{{ t('aes67Page.slotInterval') }}</th>
             <th>{{ t('aes67Page.status') }}</th>
           </tr>
         </thead>
@@ -553,6 +698,9 @@ const applyBlocked = computed(
             <td class="k-mono">{{ stream.port }}</td>
             <td class="k-mono">{{ stream.payload_type }}</td>
             <td class="k-mono">{{ stream.channels }}</td>
+            <td class="k-mono" :class="{ 'slot-bad': streamProblem(stream) !== null }">
+              {{ rangeText(stream.map) || t('common.dash') }}
+            </td>
             <td>
               <span class="k-chip" :class="{ on: streamOnline(stream) }">
                 {{ streamOnline(stream) ? t('aes67Page.statusOnline') : t('aes67Page.statusWaiting') }}
@@ -560,11 +708,15 @@ const applyBlocked = computed(
             </td>
           </tr>
           <tr v-if="draft.streams.length === 0">
-            <td colspan="6" class="k-dim">{{ t('aes67Page.streamEmpty') }}</td>
+            <td colspan="7" class="k-dim">{{ t('aes67Page.streamEmpty') }}</td>
           </tr>
         </tbody>
       </table>
 
+      <div class="k-between foot k-small">
+        <span class="bus-usage">{{ busUsageText }}</span>
+        <span v-if="selectedConflict !== null" class="conflict-note">{{ t('aes67Page.conflictHint') }}</span>
+      </div>
       <div class="k-between foot k-small k-dim">
         <span class="k-mono">{{ snapshot?.path ?? t('aes67Page.unknown') }}</span>
         <span>{{ snapshot === null || !snapshot.exists ? t('aes67Page.fileMissing') : t('aes67Page.fileExists') }}</span>
@@ -617,6 +769,14 @@ const applyBlocked = computed(
               <p v-if="mapInputError !== null" class="field-error" role="alert">{{ mapInputError }}</p>
               <p v-else-if="selectedStreamProblem !== null" class="field-error" role="alert">{{ selectedStreamProblem }}</p>
               <p v-else class="k-small k-dim field-hint">{{ slotRangeHint }}</p>
+              <button
+                v-if="selectedStreamProblem !== null"
+                class="k-btn k-btn--sm relocate"
+                type="button"
+                @click="relocateSelected"
+              >
+                {{ t('aes67Page.relocate') }}
+              </button>
             </label>
           </div>
 
@@ -705,6 +865,10 @@ const applyBlocked = computed(
 .field-hint {
   margin: 4px 0 0;
 }
+.slot-bad { color: var(--khaen-danger); }
+.bus-usage { color: var(--khaen-text-secondary); }
+.conflict-note { color: var(--khaen-danger); }
+.relocate { margin-top: 6px; }
 .map-field.has-error :deep(.el-input__wrapper) {
   box-shadow: 0 0 0 1px var(--khaen-danger) inset;
 }

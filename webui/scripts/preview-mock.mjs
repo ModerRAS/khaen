@@ -479,6 +479,10 @@ const server = createServer(async (request, response) => {
     for await (const chunk of request) chunks.push(chunk)
     let body = {}
     try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { body = {} }
+    if (process.env.MOCK_AES67_CONFLICT === '1') {
+      json(response, { ok: false, error: { code: 'bad_request', message: 'streams[1] (239.69.99.1:5099) channel 0 maps to input slot 10, which streams[0] (239.69.67.1:5004) channel 0 already uses; slots must not be shared between streams', details: { field: 'config' } } }, 400)
+      return
+    }
     const apply = body?.apply === true
     const config = body?.config ?? { schema: 'khaen-aes67-input/v1', streams: [] }
     const fixture = API['/api/aes67/input']
