@@ -48,14 +48,14 @@ pub fn identity_plan() -> Plan {
                 .map(|lane| CrossoverFilter::fir(lane, vec![1.0]))
                 .collect(),
         }),
-        matrix: Some(MatrixSection {
-            rows: lanes,
-            cols: lanes,
-            decimation: 1,
-            interpolation: 1,
-            taps: 1,
-            coeffs: matrix_coeffs,
-        }),
+        matrix: Some(MatrixSection::single_band(
+            lanes,
+            lanes,
+            1,
+            1,
+            1,
+            matrix_coeffs,
+        )),
         protection: Some(ProtectionSection {
             lanes,
             entries: (0..lanes)

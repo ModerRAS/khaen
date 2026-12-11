@@ -677,14 +677,14 @@ mod tests {
                     .collect(),
             }),
             crossover: None,
-            matrix: Some(MatrixSection {
-                rows: lanes,
-                cols: lanes,
-                decimation: 1,
-                interpolation: 1,
-                taps: 1,
-                coeffs: vec![1.0, 0.0, 0.0, 1.0],
-            }),
+            matrix: Some(MatrixSection::single_band(
+                lanes,
+                lanes,
+                1,
+                1,
+                1,
+                vec![1.0, 0.0, 0.0, 1.0],
+            )),
             protection: Some(ProtectionSection {
                 lanes,
                 entries: (0..lanes)

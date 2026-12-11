@@ -22,7 +22,9 @@ khaen-plan-builder = { path = "../plan-builder" }
 # 唯一真相：/api/limits 的 crossover_types 与 IIR 分频的段数/极性都从这里读，不在 daemon 里另抄一张表。
 khaen-designer = { path = "../designer" }
 axum = "0.8"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "time"] }
+# SSE 流（/api/events）：axum 的 Sse 需要一个 Stream 实现；futures-util 已随 axum 传递依赖存在于缓存。
+futures-util = "0.3"
 serde_json = "1"
 # 密码哈希：argon2id PHC（PLAN §4.2）。只开 password-hash/std，随机源走 getrandom（不拉 rand 全家桶）。
 argon2 = { version = "0.5", default-features = false, features = ["std"] }

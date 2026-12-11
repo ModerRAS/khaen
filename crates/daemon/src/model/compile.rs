@@ -1303,14 +1303,7 @@ fn identity_matrix(lanes: u16) -> MatrixSection {
     for lane in 0..count {
         coeffs[lane * count + lane] = 1.0;
     }
-    MatrixSection {
-        rows: lanes,
-        cols: lanes,
-        decimation: 1,
-        interpolation: 1,
-        taps: 1,
-        coeffs,
-    }
+    MatrixSection::single_band(lanes, lanes, 1, 1, 1, coeffs)
 }
 
 /// 延迟派生对象（§3.15：物理延迟与 admission 口径两个总量）。

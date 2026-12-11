@@ -96,6 +96,7 @@ pub mod channels;
 /// /api/channels 的 daemon 本地镜像（T61）：草稿路由意图 + 最近一次成功 commit + 方案路由失效标记。
 pub mod channels_mirror;
 pub mod device;
+mod events;
 /// daemon → rt-host 控制通道代理（T70f-b）：契约 B 行 JSON 客户端 + 诚实降级。
 pub mod host_link;
 /// GET /api/limits（新契约 §3.16）：范围与预算的唯一事实源（admission / designer / 运行期格式）。
@@ -548,6 +549,7 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route("/api/auth/password", post(auth::password))
         .route("/api/meta", get(meta::api_meta))
         .route("/api/status", get(status))
+        .route("/api/events", get(events::events))
         .route("/api/mute", post(mute))
         .route("/api/prepare", post(prepare))
         .route("/api/commit", post(commit))
