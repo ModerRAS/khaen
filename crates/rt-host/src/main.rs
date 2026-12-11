@@ -394,6 +394,7 @@ mod app {
                 output_channels,
                 block_frames,
                 jitter_target_frames: jitter_frames,
+                adaptive: false,
             };
             config.validate().map_err(|error| {
                 ConfigError::new(format!(
@@ -861,6 +862,7 @@ mod app {
             output_channels: input_channels,
             block_frames,
             jitter_target_frames: jitter_frames,
+            adaptive: false,
         };
         // 多路 AES67（IO I3c）：额外的流从 JSON 文件读入；宽度/块长/速率继承主流。
         let additional_inputs = match env_optional("KHAEN_AES67_ADDITIONAL_STREAMS") {

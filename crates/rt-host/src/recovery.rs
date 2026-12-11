@@ -848,6 +848,7 @@ mod tests {
                 output_channels: 1,
                 block_frames: BLOCK_FRAMES,
                 jitter_target_frames: 0,
+                adaptive: false,
             },
             engine: EngineConfig {
                 block_frames: BLOCK_FRAMES,

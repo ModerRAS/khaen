@@ -941,6 +941,7 @@ pub(crate) fn fake_runtime() -> Runtime<FakePcm> {
             output_channels: CHANNELS,
             block_frames: BLOCK_FRAMES,
             jitter_target_frames: 0,
+            adaptive: false,
         },
         engine: test_config(),
         device: DeviceConfig {
@@ -1052,6 +1053,7 @@ pub(crate) fn fake_runtime_config() -> RuntimeConfig {
             output_channels: CHANNELS,
             block_frames: BLOCK_FRAMES,
             jitter_target_frames: 0,
+            adaptive: false,
         },
         engine: test_config(),
         device: DeviceConfig {

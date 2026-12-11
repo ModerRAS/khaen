@@ -934,6 +934,7 @@ impl ChannelsState {
             output_channels: self.current.content_channels,
             block_frames: self.current.block_frames,
             jitter_target_frames: self.current.jitter_frames,
+            adaptive: false,
         };
         let mut streams = Vec::with_capacity(1 + self.base_config.additional_inputs.len());
         streams.push(stream(&primary_config, true, stats.and_then(|s| s.first())));
