@@ -603,6 +603,7 @@ name = "khaen-sound-lab"
 version = "0.2.6"
 dependencies = [
  "anyhow",
+ "khaen-core",
  "khaen-mimo-joint",
  "num-complex",
  "rustfft",

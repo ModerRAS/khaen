@@ -14,6 +14,8 @@ path = "src/lib.rs"
 anyhow = "1"
 # 联合求解 + 每路预算约束的求解器（独立库 crate，运行时也直接复用）。
 khaen-mimo-joint = { path = "../mimo-joint" }
+# 方案文件（ABI v3）的类型与编解码：用于把设计真正落成 .plan。
+khaen-core = { path = "../core" }
 num-complex = "0.4"
 rustfft = "6.4"
 serde = { version = "1", features = ["derive"] }
