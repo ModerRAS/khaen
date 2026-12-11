@@ -2452,6 +2452,98 @@ mod mechanism_tests {
         println!();
     }
 
+    /// 降采样低频带等价性：把 48 kHz 的行和滤波器按 16 倍抽取再理想插值回来，
+    /// 看还原误差与 EDC 是否变化。若等价，部署可以用 1/16 的系数（契约的 MatrixBand）。
+    #[test]
+    #[ignore = "慢（一次求解 + 多次 FFT），诊断用"]
+    fn decimated_band_equivalence() {
+        let dir = std::path::PathBuf::from(DEFAULT_PLANTS_DIR);
+        if !dir.join("plant_0.f64").exists() {
+            eprintln!("跳过：没有 plant 数据 {}", dir.display());
+            return;
+        }
+        let p = LabParams::default();
+        let design_fft = Fft::new(p.nf);
+        let plants = load_plants(&design_fft, &dir, LANE_PHYS.len()).expect("读 plant");
+        let plant_time = plants.time;
+        let plan = BENCH_PLANS
+            .iter()
+            .find(|x| x.id == "joint-pl-100")
+            .expect("方案表里应有 joint-pl-100");
+        let cfg = make_cfg(&p, plan.lookahead_ms, plan.budget_db);
+        let alloc = Allocation {
+            weighting: plan.weighting,
+            support: plan.support,
+            disabled: plan.disabled.to_vec(),
+            ..Allocation::default()
+        };
+        let sol = solve_joint_with(&plant_time, &cfg, &alloc).expect("求解");
+        let flen = sol.filters[0][0].len();
+        let rows: Vec<Vec<f64>> = (0..LANE_PHYS.len())
+            .map(|j| row_of(&sol.filters, j, flen))
+            .collect();
+
+        const DEC: usize = 16;
+        // 行和滤波器 = 直通冲激（全速率、宽带）+ 校正项（带限 45-230 Hz）。
+        // 契约的写法：主矩阵走直通，MatrixBand 只放校正项并降采样。
+        // 所以只对**校正项**抽取，直通项原样保留。
+        let delta = 10f64.powf(sol.level_db / 20.0);
+        let n3 = flen.div_ceil(DEC);
+        let fft3 = Fft::new(next_pow2(n3 * 2));
+        let mut up_rows: Vec<Vec<f64>> = Vec::with_capacity(rows.len());
+        println!();
+        println!("  只对校正项做 16 倍抽取（{flen} tap -> {n3} tap @3 kHz），直通项保留");
+        println!(
+            "  {:>4} {:>16} {:>16}",
+            "lane", "校正项还原误差dB", "能量比"
+        );
+        for (j, r) in rows.iter().enumerate() {
+            let mut corr = r.clone();
+            corr[0] -= delta;
+            let h3: Vec<f64> = (0..n3)
+                .map(|k| corr.get(k * DEC).copied().unwrap_or(0.0))
+                .collect();
+            let spec = fft3.forward_real(&h3);
+            let big = fft3.n * DEC;
+            let mut full = vec![Cx::new(0.0, 0.0); big];
+            let half = fft3.n / 2;
+            // 正确的频域插值：低频谱留在基带，负频放在末尾（不是按 DEC 间隔复制——
+            // 那种写法做的是时间拉伸，不是插值）。
+            for k in 0..=half {
+                full[k] = spec[k];
+            }
+            for k in 1..half {
+                full[big - k] = Cx::new(spec[k].re, -spec[k].im);
+            }
+            Fft::new(big).inverse(&mut full);
+            let mut up: Vec<f64> = (0..flen).map(|t| full[t].re * DEC as f64).collect();
+            let e_corr: f64 = corr.iter().map(|v| v * v).sum();
+            let err: f64 = corr
+                .iter()
+                .zip(up.iter())
+                .map(|(a, b)| (a - b).powi(2))
+                .sum();
+            println!(
+                "  {j:>4} {:>16.1} {:>16.3}",
+                10.0 * (err.max(1e-300) / e_corr.max(1e-300)).log10(),
+                (up.iter().map(|v| v * v).sum::<f64>() / e_corr.max(1e-300)).sqrt()
+            );
+            up[0] += delta;
+            up_rows.push(up);
+        }
+
+        let y0 = total_response(&plant_time, &rows, p.seg).expect("原响应");
+        let y1 = total_response(&plant_time, &up_rows, p.seg).expect("还原响应");
+        let e0 = measure(&y0, &p).0.edc[1];
+        let e1 = measure(&y1, &p).0.edc[1];
+        println!();
+        println!(
+            "  EDC50 原 {e0:.2} dB / 还原 {e1:.2} dB（差 {:.2} dB）",
+            e1 - e0
+        );
+        println!();
+    }
+
     /// 真实内容形态下到底要多少峰值余量？
     /// 上界是 Σ|h|（5-9 dB），下界是 max|H(f)|（0 dB）；真实音乐落在两者之间，
     /// 这里用四类合成信号把区间收窄：稳态正弦、多正弦、滤波噪声、衰减脉冲。
