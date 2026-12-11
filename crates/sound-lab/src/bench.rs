@@ -152,6 +152,9 @@ struct BenchRow {
     lane_gain_db: Vec<f64>,
     lane_peak_dbfs: Vec<f64>,
     lane_margin_db: Vec<f64>,
+    /// 严格峰值上界：任意 |x|<=1 的内容，输出峰值 <= Σ|h|（L1）。单位 dBFS。
+    /// `lane_peak_dbfs` 用的是 max|H(f)|（正弦稳态），比这个乐观 5-9 dB。
+    lane_l1_peak_dbfs: Vec<f64>,
     response_dev_db: Vec<f64>,
     /// 预测总响应的带内中位电平（dB re 单位延迟脉冲）：与 level_db 同一参考，可交叉验算。
     pred_level_db: f64,
@@ -285,6 +288,16 @@ fn run_plan(
         .collect();
     let y = total_response(plant_time, &rows, p.seg)
         .with_context(|| format!("方案 {} 的预测总响应", plan.id))?;
+    // 严格上界：任意 |x|<=1 的内容，输出峰值 <= Σ|h|（L1）。
+    // 求解器的峰值模型是 max|H(f)|（正弦稳态），两者差多少决定了「不挤爆预算」的适用范围。
+    let lane_l1_peak_dbfs: Vec<f64> = rows
+        .iter()
+        .map(|r| {
+            let l1: f64 = r.iter().map(|v| v.abs()).sum();
+            -plan.budget_db + 20.0 * l1.max(1e-300).log10()
+        })
+        .collect();
+
     let (resp, edt_s, pred_level_db) = measure(&y, p);
 
     let (guard_triggered, guard_backoff_db, guard_source, render) = match render_ctx {
@@ -324,6 +337,7 @@ fn run_plan(
         lane_gain_db: sol.lane_gain_db,
         lane_peak_dbfs: sol.lane_peak_dbfs,
         lane_margin_db: sol.lane_margin_db,
+        lane_l1_peak_dbfs,
         response_dev_db: sol.response_dev_db,
         pred_level_db,
         resp,
@@ -384,6 +398,7 @@ fn baseline_row(
         lane_gain_db: vec![0.0f64; n_lane],
         lane_peak_dbfs: vec![-BASELINE_BUDGET_DB; n_lane],
         lane_margin_db: vec![BASELINE_BUDGET_DB; n_lane],
+        lane_l1_peak_dbfs: vec![-BASELINE_BUDGET_DB; n_lane],
         response_dev_db: Vec::new(),
         pred_level_db,
         resp,
@@ -951,6 +966,24 @@ fn notes(rows: &[BenchRow], render: bool) -> Vec<String> {
         JOINT_ITERATIONS,
         Allocation::default().warmup
     ));
+    // 峰值口径：求解器按 max|H(f)|（正弦稳态）算预算，严格上界是 Σ|h|。
+    // 两者差 5-9 dB，必须说清楚「不挤爆预算」这句话的适用范围。
+    let worst_l1 = plans
+        .iter()
+        .flat_map(|r| r.lane_l1_peak_dbfs.iter())
+        .cloned()
+        .fold(f64::NEG_INFINITY, f64::max);
+    if worst_l1.is_finite() && worst_l1 > 0.0 {
+        out.push("峰值口径警告：表里的每路峰值/余量按 max|H(f)|（正弦稳态最坏）计算；".to_string());
+        out.push(format!(
+            "换成严格上界 Σ|h|（对任意 |x|<=1 的内容都成立）时，最差一路要 {:.2} dBFS，超 0 dBFS {:.2} dB。",
+            worst_l1, worst_l1
+        ));
+        out.push(
+            "⇒ 「不挤爆预算」只对稳态/窄带内容成立，密集或瞬态内容可能削顶（REPORT §35）。"
+                .to_string(),
+        );
+    }
     if let Some(b) = base {
         out.push(format!(
             "基线（不支援）预测：EDC50 {:.2} dB、EDT {:.3} s、起伏 {:.2} dB —— 这是对照，不是方案。",
@@ -1161,6 +1194,9 @@ fn row_json(r: &BenchRow, p: &LabParams) -> Value {
             "weight_iterations": r.weight_iterations,
             "weight_converged": r.weight_converged,
             "response_dev_db": r.response_dev_db,
+            "lane_peak_model": "max|H(f)|（正弦稳态最坏）",
+            "lane_l1_peak_dbfs": r.lane_l1_peak_dbfs,
+            "lane_l1_model": "Σ|h|（任意 |x|<=1 内容的硬上界）",
         },
         "response": r.resp.to_json(),
         "edt_s": r.edt_s,
@@ -2203,6 +2239,62 @@ mod mechanism_tests {
             println!(
                 "  {:>6.2} {:>10.2} {:>10.2} {:>10.2} {:>10.2}",
                 a, resp.edc[0], resp.edc[1], resp.edc[2], resp.edc[3]
+            );
+        }
+        println!();
+    }
+
+    /// 预算口径检查：求解器用 max|H(f)| 当峰值需求（正弦稳态最坏情况），
+    /// 而任意内容 |x|<=1 的**严格**上界是 Σ|h|（L1）。两者差多少？
+    /// 差得大说明「38 dB 预算不削顶」这个说法只对稳态/窄带内容成立。
+    #[test]
+    fn lane_peak_model_l1_vs_inf() {
+        let dir = std::path::PathBuf::from(DEFAULT_PLANTS_DIR);
+        if !dir.join("plant_0.f64").exists() {
+            eprintln!("跳过：没有 plant 数据 {}", dir.display());
+            return;
+        }
+        let p = LabParams::default();
+        let design_fft = Fft::new(p.nf);
+        let plants = load_plants(&design_fft, &dir, LANE_PHYS.len()).expect("读 plant");
+        let plant_time = plants.time;
+        let plan = BENCH_PLANS
+            .iter()
+            .find(|x| x.id == "joint-pl-100")
+            .expect("方案表里应有 joint-pl-100");
+        let cfg = make_cfg(&p, plan.lookahead_ms, plan.budget_db);
+        let alloc = Allocation {
+            weighting: plan.weighting,
+            support: plan.support,
+            disabled: plan.disabled.to_vec(),
+            ..Allocation::default()
+        };
+        let sol = solve_joint_with(&plant_time, &cfg, &alloc).expect("求解");
+        let flen = sol.filters[0][0].len();
+        println!();
+        println!("  峰值模型对比（joint-pl-100，内容峰值 -38 dBFS）");
+        println!(
+            "  {:>4} {:>12} {:>12} {:>10} {:>12} {:>10}",
+            "lane", "max|H| dB", "L1=Σ|h| dB", "差 dB", "L1 峰值dBFS", "L1 余量dB"
+        );
+        for j in 0..sol.filters.len() {
+            let row = row_of(&sol.filters, j, flen);
+            let l1: f64 = row.iter().map(|v| v.abs()).sum();
+            let g_inf = 10f64.powf(sol.lane_gain_db[j] / 20.0);
+            let g_l1 = l1;
+            let peak_l1 = -38.0 + 20.0 * g_l1.max(1e-300).log10();
+            println!(
+                "  {:>4} {:>12.2} {:>12.2} {:>10.2} {:>12.2} {:>10.2}",
+                j,
+                20.0 * g_inf.max(1e-300).log10(),
+                20.0 * g_l1.max(1e-300).log10(),
+                20.0 * (g_l1 / g_inf).log10(),
+                peak_l1,
+                -peak_l1
+            );
+            assert!(
+                g_l1 >= g_inf - 1e-9,
+                "L1 必须不小于 max|H|（lane {j}：{g_l1} vs {g_inf}）"
             );
         }
         println!();
