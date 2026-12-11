@@ -37,6 +37,7 @@ const messages = {
     apply: '应用',
     applying: '应用中 {done}/{total}',
     applyBusy: '引擎正忙（409）：稍后再点应用，已应用的通道不会回滚',
+    applyBusyCode: '{busy}；daemon 原文：{reason}',
     applyRolledBack: '{failure}；已按相反顺序回滚前 {rolled} 项，未生效。',
     applyRollbackFailed: '{failure}；且已应用的部分**回滚失败**（{reason}）：请刷新后人工核对脏通道：{dirty}',
         attrsReadbackMismatch: '回读与预期不一致：{dirty}（daemon 接受了写入，但回读不是这个值；草稿保留，可核对后重试）。',
@@ -1774,6 +1775,14 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
         readbackMissing: '回读失败：daemon 没有返回可用的 audio profile。',
         readbackFields: '回读与预期不一致：{fields}',
         busy: '另一个写操作正在进行（store 互斥），本次应用没有发出去。',
+      },
+      readback: {
+        title: '回读来源',
+        fromSaved: '当前回读来自已保存的 audio profile（daemon 已存；apply → GET 往返一致）。',
+        fromDerived: '当前回读来自模型派生 / 首次运行默认值：这是 daemon 的兜底回读，不是「设备已应用状态」。',
+        fromUnknown: 'daemon 没有说明回读来源（未上报 saved，也没有 reasons.profile）。',
+        reasonCount: '{count} 条 reasons',
+        reasonsEmpty: 'daemon 没有给 reasons。'
       },
       chain: {
         step: {

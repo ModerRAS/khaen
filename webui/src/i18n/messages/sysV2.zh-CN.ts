@@ -54,7 +54,13 @@ const messages = {
     coeffFailed: '导出失败：{reason}',
     diagnostics: '下载诊断包',
     diagFailed: '下载失败：{reason}',
-    advanced: '高级：修改口令'
+    advanced: '高级：修改口令',
+    limitsTitle: '能力上限',
+    limitsFromServer: '服务端上报',
+    limitsFromDefault: '内置默认值（读取失败）',
+    limitsSource: '来源：{source}（GET /api/limits）',
+    limitsFallback: '上限来自默认值，读取失败：{reason}',
+    limitsHint: '上限只用于范围校验；内置默认值不代表这台设备的能力。'
   }
 }
 

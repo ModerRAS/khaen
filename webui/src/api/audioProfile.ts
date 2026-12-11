@@ -216,6 +216,12 @@ export interface PlanSummary {
 /** GET /api/audio-profile 归一化快照。 */
 export interface AudioProfileSnapshot {
   schema: string | null
+  /**
+   * daemon 是否已有**已提交**的 profile（GET 回执的 saved 字段）。
+   * false = 回读是兜底值：模型派生（model.json）或首次运行 2.0 默认，reasons.profile 会说明原因；
+   * null = 老 daemon 没上报该字段（页面按未知处理，不能假设已存）。
+   */
+  saved: boolean | null
   /** null = profile 不可读/未保存（read-only 200 + reasons）。 */
   profile: AudioProfile | null
   validation: ProfileValidation
@@ -223,6 +229,43 @@ export interface AudioProfileSnapshot {
   plan: PlanSummary
   /** 字段路径 -> 缺失原因（后端 reasons/reason 归一化）。 */
   reasons: Record<string, string>
+}
+
+/* ------------------------------------------------- 回读来源（D-13） */
+
+/** 回读来源：已存 profile / 模型派生（兜底）/ 未知。 */
+export type ProfileReadbackSource = 'saved' | 'derived' | 'unknown'
+
+export interface ProfileReadbackInfo {
+  source: ProfileReadbackSource
+  /** daemon 的 reasons 原样展开（页面折叠区显示；不改写、不翻译）。 */
+  reasons: Array<{ key: string; text: string }>
+}
+
+/**
+ * D-13：GET /api/audio-profile 没有已存 profile 时，daemon 用**模型派生**（model.json，T314）
+ * 或**首次运行 2.0 默认**兜底，并写进 reasons.profile。前端过去完全不渲染 reasons，
+ * 于是「从未保存过 profile 的机器」上的一套 2.0 布局被当成「设备已应用状态」。
+ *
+ * 判定（以 daemon 的 saved 为准，缺失时才退回 reasons.profile）：
+ * - saved === true  → 'saved'（已存 profile 的回读，apply → GET 往返一致）
+ * - saved === false  → 'derived'（兜底回读：模型派生或默认值，不是已应用状态）
+ * - saved 缺失但有 reasons.profile → 'derived'（老 daemon 用 reasons 表达同一件事）
+ * - 其余 → 'unknown'（daemon 什么都没说，页面不许假设已存）
+ */
+export function describeProfileReadback(snapshot: AudioProfileSnapshot | null): ProfileReadbackInfo {
+  const reasons =
+    snapshot === null ? [] : Object.entries(snapshot.reasons).map(([key, text]) => ({ key, text }))
+  if (snapshot === null) {
+    return { source: 'unknown', reasons }
+  }
+  if (snapshot.saved === true) {
+    return { source: 'saved', reasons }
+  }
+  if (snapshot.saved === false || snapshot.reasons.profile !== undefined) {
+    return { source: 'derived', reasons }
+  }
+  return { source: 'unknown', reasons }
 }
 
 /* ------------------------------------------------------------------ 默认 profile / 预设 */
@@ -895,6 +938,7 @@ export function parseAudioProfileSnapshot(body: unknown): AudioProfileSnapshot {
   }
   return {
     schema: readString(record, 'schema', 'body'),
+    saved: readBoolean(record, 'saved', 'body'),
     profile: record.profile === null || record.profile === undefined ? null : parseAudioProfile(record.profile),
     validation: parseValidation(record.validation),
     capability: {

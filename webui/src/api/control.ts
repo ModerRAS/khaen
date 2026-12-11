@@ -786,3 +786,53 @@ export function classifyControlError(error: unknown): ControlErrorInfo {
     retryable: category !== 'unauthorized' && category !== 'invalid_response'
   }
 }
+
+/**
+ * 控制面失败的一行文案：daemon 原始 `code · message`（message 缺失时只给 code）。
+ *
+ * 为什么需要它：控制面 store 的写操作**不抛异常**（prepare/commit/mute 失败返回 null，
+ * 原因留在 state.error）—— 页面若只写 `if (ack === null) 未知错误`，daemon 的 code/message
+ * 就整条丢了（D-11 的现场）。null 表示「没有错误对象」（例如被 busy 互斥挡下），
+ * 调用方必须给具体原因（正忙），不许改写成「未知错误」。
+ */
+export function controlErrorMessage(info: ControlErrorInfo | null): string | null {
+  if (info === null) return null
+  const detail = info.detail ?? ''
+  return detail.length === 0 ? info.code : info.code + ' · ' + detail
+}
+
+/** 逐 lane 增益「应用」按钮门禁的三种拦下原因（busy 由调用方自己处理，仍列出来便于统一文案）。 */
+export type VolumeApplyBlock = 'busy' | 'no_changes' | 'lanes_unknown' | null
+
+export interface VolumeApplyGate {
+  /** 草稿是否与已知值不同（没有回读源时以 0 dB 为起点比较，见 VolumeView 注释）。 */
+  dirty: boolean
+  /** 是否允许点「应用」：不忙、有改动、且 lane 数已知（否则拼不出逐 lane 增益）。 */
+  canApply: boolean
+  /** 被拦下的原因；null = 可以应用。 */
+  block: VolumeApplyBlock
+}
+
+/**
+ * 音量页「应用」门禁（D-07）。
+ *
+ * 现场：滑块没动就点「应用」→ publishPending() 清掉 layer → applyPendingLayer 找不到层
+ * 静默 return false → 页面没有任何反馈。这里把判断收成纯函数：
+ * - 无改动 → block='no_changes'（按钮禁用，点了也明确提示「没有需要应用的改动」）；
+ * - lane 数未知 → block='lanes_unknown'（拼不出逐 lane 增益，不能假装成功）；
+ * - 进行中 → block='busy'。
+ */
+export function volumeApplyGate(input: {
+  draftDb: number
+  appliedDb: number | null
+  laneCount: number | null
+  busy: boolean
+}): VolumeApplyGate {
+  // 没有逐 lane 回读（appliedDb=null）时以 0 dB 为起点：否则用户拖了滑块也永远不算改动。
+  const dirty = input.draftDb !== (input.appliedDb ?? 0)
+  let block: VolumeApplyBlock = null
+  if (input.busy) block = 'busy'
+  else if (!dirty) block = 'no_changes'
+  else if (input.laneCount === null) block = 'lanes_unknown'
+  return { dirty, canApply: block === null, block }
+}

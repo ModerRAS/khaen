@@ -1699,6 +1699,25 @@ export function isRtHostJobKind(kind: string | null | undefined): boolean {
   return kind === JOB_KIND_SINGLE_POINT_RT_HOST
 }
 
+/**
+ * D-14：第 4 步「取消」到底取消哪个 job —— 详情优先，其次列表摘要。
+ *
+ * 现场：取消按钮只在详情（state.job）载入后才 enabled，而列表里明明有 running 的 job 摘要；
+ * 详情未载入时用户被卡住（既不能取消也没有返回）。规则：
+ * - 详情处于活跃态 → 用详情的 id（用户看到的就是它）；
+ * - 否则列表摘要里的活跃 job（activeJob）→ 用它的 id（没有详情也能取消）；
+ * - 两者都没有 → null（页面上取消按钮禁用，并给出具体原因文案，不是静默消失）。
+ */
+export function pickCancelTargetId(
+  detail: { id: string; status: CalibrationJobStatus | null | undefined } | null,
+  activeSummary: { id: string } | null
+): string | null {
+  if (detail !== null && isJobActive(detail.status)) {
+    return detail.id
+  }
+  return activeSummary === null ? null : activeSummary.id
+}
+
 /** job 是否已到终态（轮询停止条件）。 */
 export function isJobTerminal(status: CalibrationJobStatus | null | undefined): boolean {
   return status === 'succeeded' || status === 'failed' || status === 'cancelled'

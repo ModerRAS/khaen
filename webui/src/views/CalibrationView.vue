@@ -42,6 +42,7 @@ import {
   type CalibrationUploadResult,
   engineTruth as engineTruthOf,
   isJobActive,
+  pickCancelTargetId,
   type CalibrationJob,
   type CalibrationJobSummary
 } from '@/api/calibration'
@@ -243,7 +244,18 @@ const lastJob = computed<CalibrationJobSummary | null>(() => list.value.find((jo
 const job = computed<CalibrationJob | null>(() => state.job)
 /** 列表里最新的那条（可能只有摘要），用于「有没有任务在跑」的判断。 */
 const latest = computed<CalibrationJobSummary | null>(() => activeJob.value ?? lastJob.value)
+/** 详情视角的 job 是否仍在跑（详情里的 steps 才有意义）。 */
 const running = computed(() => job.value !== null && isJobActive(job.value.status))
+/** 页头状态：只要列表里有活跃 job 也算「运行中」（详情没载入时页面不能显示「空闲」）。 */
+const anyRunning = computed(() => running.value || activeJob.value !== null)
+/**
+ * D-14：可取消的 job id —— 详情优先，其次**列表摘要**里的活跃 job。
+ *
+ * 现场：第 4 步只有一行「正在载入详情」，取消按钮 :disabled="!running"，而 running 依赖详情；
+ * 列表里有 running job、详情又没载入时，用户被卡住（无法取消、也没有返回）。
+ */
+const cancelTargetId = computed<string | null>(() => pickCancelTargetId(job.value, activeJob.value))
+const cancelling = ref(false)
 const engineTruth = computed(() => (job.value === null ? null : engineTruthOf(job.value.engine)))
 /** 软件静音状态：可闻授权这一步必须让用户看到「现在会不会出声」。 */
 const muted = computed(() => statusState.data?.state?.muted ?? null)
@@ -317,14 +329,28 @@ async function start(): Promise<void> {
   }
 }
 
+/**
+ * 取消进行中的任务（D-14）：用 cancelTargetId（详情 → 列表摘要），详情未载入也能取消；
+ * 失败时显示 daemon 原始 code + message。
+ */
 async function cancel(): Promise<void> {
-  if (job.value === null) return
-  const result = await cancelCalibrationJob(job.value.id)
-  if (result.ok) {
+  const id = cancelTargetId.value
+  if (id === null || cancelling.value) return
+  cancelling.value = true
+  try {
+    const result = await cancelCalibrationJob(id)
+    if (!result.ok) {
+      ElMessage.error(t('calibV2.cancelFailed', { reason: errorReason(result.error) }))
+      return
+    }
     ElMessage.success(t('calibV2.cancelled'))
     await loadCalibrationJobs()
-  } else {
-    ElMessage.error(t('calibV2.cancelFailed', { reason: result.error.detail ?? result.error.code }))
+    // 详情已载入就回读同一 job，避免「已取消」但时间线还停在运行中。
+    if (job.value !== null && job.value.id === id) {
+      await loadCalibrationJob(id)
+    }
+  } finally {
+    cancelling.value = false
   }
 }
 
@@ -460,8 +486,8 @@ function stepNames(): readonly string[] {
       <h1>{{ t('calibV2.title') }}</h1>
       <div class="sub">{{ t('calibV2.sub') }}</div>
       <span class="k-spacer" />
-      <span class="k-own" :class="{ 'k-own--readonly': !running }">
-        {{ running ? t('calibV2.running') : t('calibV2.idle') }}
+      <span class="k-own" :class="{ 'k-own--readonly': !anyRunning }">
+        {{ anyRunning ? t('calibV2.running') : t('calibV2.idle') }}
       </span>
       <RefreshButton :busy="state.jobsPhase === 'loading'" @click="loadCalibrationJobs()" />
     </header>
@@ -704,12 +730,30 @@ function stepNames(): readonly string[] {
       <template v-else>
         <JobTimeline :steps="job.steps" :truth="engineTruth ?? 'unreported'" />
         <p class="k-small k-dim">{{ t('calibV2.s4.singlePoint') }}</p>
-        <div class="k-row actions">
-          <button class="k-btn danger" type="button" :disabled="!running" @click="cancel">{{ t('calibV2.cancel') }}</button>
-          <span class="k-spacer" />
-          <button class="k-btn primary" type="button" :disabled="running" @click="go(5)">{{ t('calibV2.s4.toResult') }}</button>
-        </div>
       </template>
+
+      <!-- D-14：取消/返回不依赖详情是否载入（取消用 cancelTargetId：详情 → 列表摘要）。 -->
+      <div class="k-row actions">
+        <button class="k-btn ghost" type="button" @click="go(3)">{{ t('calibV2.back') }}</button>
+        <span class="k-spacer" />
+        <button
+          class="k-btn danger"
+          type="button"
+          :disabled="cancelTargetId === null || cancelling"
+          :title="cancelTargetId === null ? t('calibV2.s4.nothingRunning') : undefined"
+          @click="cancel"
+        >
+          {{ cancelling ? t('common.loading') : t('calibV2.cancel') }}
+        </button>
+        <button
+          class="k-btn primary"
+          type="button"
+          :disabled="job === null || running"
+          @click="go(5)"
+        >
+          {{ t('calibV2.s4.toResult') }}
+        </button>
+      </div>
     </section>
 
     <!-- 第 5 步 -->

@@ -15,6 +15,7 @@ import RestartCard from '@/components/system/RestartCard.vue'
 import PasswordChangeCard from '@/components/system/PasswordChangeCard.vue'
 import { systemInfoState, refreshSystemInfo } from '@/stores/system'
 import { statusState, refreshStatus } from '@/stores/status'
+import { ensureLimits, limitsState } from '@/stores/limits'
 import { ApiError } from '@/api/client'
 import { apiClient, ensureSession } from '@/stores/session'
 import { setLastApplyNotice } from '@/stores/pending'
@@ -88,8 +89,20 @@ function deviceChannels(device: { channels: number | null; rates: number[] | nul
   return rate === null ? String(device.channels) : `${device.channels} · ${rate.toLocaleString('en-US')} Hz`
 }
 
+/*
+ * 能力上限（D-12）：/api/limits 读失败时，页面必须显示「上限来自默认值，读取失败：…」，
+ * 不能把内置默认值当成设备能力。limitsState 由 stores/limits 维护（失败保留 error + reason）。
+ */
+const limitsSource = computed<string>(() => {
+  if (limitsState.phase !== 'ready') return t('sysV2.unknown')
+  return limitsState.source === 'server' ? t('sysV2.limitsFromServer') : t('sysV2.limitsFromDefault')
+})
+const limitsReason = computed<string | null>(() =>
+  limitsState.source === 'default' ? limitsState.reason ?? t('sysV2.unknown') : null
+)
+
 async function reload(): Promise<void> {
-  await Promise.all([refreshSystemInfo(), refreshStatus()])
+  await Promise.all([refreshSystemInfo(), refreshStatus(), ensureLimits(true)])
 }
 
 /**
@@ -238,6 +251,20 @@ onMounted(() => {
     </section>
 
     <p v-if="errorText !== null" class="k-small warn">{{ t('sysV2.loadFailed', { reason: errorText }) }}</p>
+
+    <section class="k-card">
+      <div class="k-between">
+        <h3>{{ t('sysV2.limitsTitle') }}</h3>
+        <span class="k-small k-dim">/api/limits</span>
+      </div>
+      <p class="k-small" :class="{ warn: limitsReason !== null }">
+        {{ t('sysV2.limitsSource', { source: limitsSource }) }}
+      </p>
+      <p v-if="limitsReason !== null" class="k-small warn" role="alert">
+        {{ t('sysV2.limitsFallback', { reason: limitsReason }) }}
+      </p>
+      <p class="k-small k-dim">{{ t('sysV2.limitsHint') }}</p>
+    </section>
 
     <section class="k-card">
       <div class="k-between">

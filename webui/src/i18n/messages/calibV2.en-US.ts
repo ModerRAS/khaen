@@ -109,7 +109,8 @@ const messages = {
       hint: 'steps map the daemon stages honestly; no skipping straight to success',
       noJob: 'no job yet: start from step 3',
       singlePoint: 'the daemon rt-host job is a single-point measurement: there is no API to add / re-measure / delete points, so no fake point list here.',
-      toResult: 'Done, see result'
+      toResult: 'Done, see result',
+      nothingRunning: 'no job is running (cancel works even before the detail loads: it is enabled whenever the list shows an active job).'
     },
     s5: {
       title: 'Step 5 · Result',

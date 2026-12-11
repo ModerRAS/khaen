@@ -109,7 +109,8 @@ const messages = {
       hint: '步骤如实映射 daemon 的阶段，不允许跳过步骤直接成功',
       noJob: '还没有任务：回到第 3 步开始',
       singlePoint: 'daemon 的 rt-host job 是一次单点测量：没有逐点添加 / 重测 / 删除的 API，所以这里不画点位。',
-      toResult: '完成，查看结果'
+      toResult: '完成，查看结果',
+      nothingRunning: '当前没有进行中的任务（详情未载入也能取消：列表里有活跃任务时取消按钮可用）。'
     },
     s5: {
       title: '第 5 步 · 结果',

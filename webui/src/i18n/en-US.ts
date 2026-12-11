@@ -35,6 +35,7 @@ const messages: Messages = {
     apply: 'Apply',
     applying: 'applying {done}/{total}',
     applyBusy: 'engine busy (409): retry later; applied channels are not rolled back',
+    applyBusyCode: '{busy}; the daemon said: {reason}',
     applyRolledBack: '{failure}; rolled back the previous {rolled} change(s) in reverse order, nothing took effect.',
     applyRollbackFailed: '{failure}; rolling back the applied changes **failed** ({reason}): refresh and check these dirty channels by hand: {dirty}',
         attrsReadbackMismatch: 'readback differs from expectation: {dirty} (the daemon accepted the write but reports another value; the draft is kept so you can retry).',
@@ -1778,6 +1779,14 @@ label: 'layout preset',
         readbackMissing: 'readback failed: the daemon returned no usable audio profile.',
         readbackFields: 'readback differs from expectation: {fields}',
         busy: 'Another write is in flight (store mutex); this apply was not sent.',
+      },
+      readback: {
+        title: 'Readback source',
+        fromSaved: 'The readback comes from a saved audio profile (the daemon has one; apply → GET round-trips).',
+        fromDerived: 'The readback is derived from the channel model / first-run default: it is the daemon fallback, not «applied device state».',
+        fromUnknown: 'The daemon did not say where the readback comes from (no saved flag, no reasons.profile).',
+        reasonCount: '{count} reasons',
+        reasonsEmpty: 'the daemon gave no reasons.'
       },
       chain: {
         step: {

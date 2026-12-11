@@ -19,6 +19,7 @@ import {
   type ChannelAttrPatch
 } from '@/api/channelAttrs'
 import { ApiError } from '@/api/client'
+import { formatDaemonError } from '@/api/daemonError'
 import SpeakerTestCard from '@/components/channelAttrs/SpeakerTestCard.vue'
 import Sheet from '@/components/Sheet.vue'
 import ChangeList from '@/components/ChangeList.vue'
@@ -179,12 +180,17 @@ async function applyEdits(): Promise<boolean> {
       applied.push({ id: change.id, label: change.label, patch: change.patch, old })
       progress.value = { done: applied.length, total: list.length }
     } catch (cause) {
-      const error = cause as { status?: number; code?: string; detail?: string | null; reason?: string | null }
-      const rawReason = error.detail ?? error.reason ?? error.code ?? String(cause)
-      const reasonText = /forbidden/i.test(rawReason) ? t('attrsPanel.forbiddenHint') + ' (' + rawReason + ')' : rawReason
+      // D-10：ApiError 的字段是 {status, code, message, details}。旧代码按
+      // `error.detail ?? error.reason ?? error.code` 取，前两个在 ApiError 上永远是 undefined，
+      // 界面上就只剩裸 code（例如 channel_busy）。统一走 daemon 原文（code · message · details）。
+      const status = cause instanceof ApiError ? cause.status : 0
+      const daemonText = formatDaemonError(cause)
+      const reasonText = /forbidden/i.test(daemonText)
+        ? t('attrsPanel.forbiddenHint') + ' (' + daemonText + ')'
+        : daemonText
       const failureText =
-        error.status === 409
-          ? t('attrsPanel.applyBusy')
+        status === 409
+          ? t('attrsPanel.applyBusyCode', { busy: t('attrsPanel.applyBusy'), reason: reasonText })
           : t('attrsPanel.applyFailedAt', {
               done: applied.length,
               total: list.length,
@@ -209,8 +215,7 @@ async function applyEdits(): Promise<boolean> {
         try {
           await putChannelAttrs(step.id, restore, apiClient)
         } catch (rollbackCause) {
-          const rollbackError = rollbackCause as { detail?: string | null; code?: string; reason?: string | null }
-          rollbackReason = rollbackError.detail ?? rollbackError.reason ?? rollbackError.code ?? String(rollbackCause)
+          rollbackReason = formatDaemonError(rollbackCause)
           dirty.push(step.label)
         }
       }

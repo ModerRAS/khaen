@@ -15,6 +15,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ApiError } from '@/api/client'
+import { formatDaemonError } from '@/api/daemonError'
 import { apiClient } from '@/stores/session'
 import { refreshStatus, statusState } from '@/stores/status'
 import {
@@ -178,6 +179,31 @@ function shown(input: string, output: string): { gain: number | null; connected:
 
 function hasDraft(): boolean {
   return pending.value.size > 0
+}
+
+/**
+ * D-09：会丢草稿的动作（应用遇到 409 后重读、点下混预设）必须先确认。
+ *
+ * 确认框把条数写清楚（「将丢弃 N 项未保存改动」），用户取消就返回 false，
+ * 调用方必须**保留草稿**（不重读、不套预设）——不许先清空再问。
+ */
+async function confirmDiscardDrafts(): Promise<boolean> {
+  const count = pending.value.size
+  if (count === 0) return true
+  try {
+    await ElMessageBox.confirm(
+      t('routingV2.discardDraftsConfirm', { count }),
+      t('routingV2.discardDraftsConfirmTitle', { count }),
+      {
+        type: 'warning',
+        confirmButtonText: t('routingV2.discardDraftsConfirmOk'),
+        cancelButtonText: t('common.cancel')
+      }
+    )
+    return true
+  } catch {
+    return false
+  }
 }
 
 /* --------------------------------------------------------- 孤儿输入 */
@@ -969,8 +995,17 @@ async function apply(): Promise<boolean> {
     return true
   } catch (cause) {
     if (cause instanceof ApiError && cause.status === 409) {
-      ElMessage.error(t('routingV2.toastConflict'))
+      // D-09：load() 末尾会 clearDraft() —— 冲突后重读等于丢掉用户全部改动，
+      // 必须先确认（确认框写明条数）；用户取消就保留草稿、不重读。
+      const count = drafts.length
+      if (!(await confirmDiscardDrafts())) {
+        lastApplyError.value = t('routingV2.discardDraftsKept', { count })
+        ElMessage.warning(lastApplyError.value)
+        return false
+      }
       await load()
+      lastApplyError.value = t('routingV2.toastConflict', { reason: formatDaemonError(cause) })
+      ElMessage.error(lastApplyError.value)
     } else {
       // 4xx 一律显示 daemon message（400/422 都可能在用，不硬编码状态码或 code）
       lastApplyError.value = cause instanceof ApiError ? cause.message : String(cause)
@@ -985,6 +1020,12 @@ async function apply(): Promise<boolean> {
 async function applyPreset(name: RoutingPresetName): Promise<void> {
   const current = matrix.value
   if (current === null || current.version === null) return
+  // D-09：预设成功后 clearDraft() 会清掉全部草稿 —— 有未保存改动先确认，取消就不发请求。
+  const draftCount = pending.value.size
+  if (!(await confirmDiscardDrafts())) {
+    ElMessage.warning(t('routingV2.discardDraftsKept', { count: draftCount }))
+    return
+  }
   try {
     const result = await applyRoutingPreset(client, {
       name,

@@ -8,7 +8,9 @@
  * 纪律：
  * - 静音走 /api/mute，立即生效，回读来自 /api/status.state.muted，不做本地猜测；
  * - 电平两阶段：准备只生成草稿，应用才在块边界生效，放弃丢弃；
- * - 拿不到当前值就显示「未知」，不补 0。
+ * - 拿不到当前值就写明「不可读（daemon 未提供逐 lane 回读）」，绝不显示 0.0 dB 冒充（D-08）；
+ * - 无改动时「应用」按钮禁用并说明「没有需要应用的改动」，点了也给提示，不许静默 return（D-07）；
+ * - 失败提示一律带 daemon 原始 code + message（控制面 store 不抛异常，原因在 controlState.error）。
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -20,7 +22,8 @@ import {
   prepareVolume,
   setControlMute
 } from '@/stores/control'
-import { ApiError } from '@/api/client'
+import { controlErrorMessage, volumeApplyGate } from '@/api/control'
+import { formatDaemonError } from '@/api/daemonError'
 import { refreshStatus, statusState } from '@/stores/status'
 import { controlState } from '@/stores/control'
 import DraftReview from '@/components/control/DraftReview.vue'
@@ -34,6 +37,10 @@ import { applyPendingLayer, clearPendingLayer, setPendingLayer, type PendingEntr
 const { t } = useI18n({ useScope: 'global' })
 
 const draftDb = ref(0)
+/**
+ * 已知的「已应用」值：daemon **没有逐 lane 增益回读**（docs/API.md 的 G3），所以进页面时是 null。
+ * 只有本会话成功应用一次后，才知道控制面收下的目标值（也仅是本会话的记录，不是设备回读）。
+ */
 const appliedDb = ref<number | null>(null)
 const busy = ref(false)
 
@@ -58,11 +65,26 @@ const data = computed(() => statusState.data)
 const muted = computed<boolean | null>(() => data.value?.state.muted ?? null)
 const laneCount = computed(() => data.value?.format.channels ?? null)
 /**
- * 有草稿 = 目标值不等于已应用值。已应用值未知（appliedDb=null，daemon 没有逐 lane 回读）时，
- * 以全 0 dB 为起点比较：否则用户拖了滑块也永远不算草稿，页面「应用」会变成空操作。
+ * 「应用」门禁（D-07）：无改动 / lane 数未知 / 进行中 三态都收在纯函数里（api/control.ts 的
+ * volumeApplyGate），按钮据此禁用，点击也给出具体原因——不再静默 return。
+ * 有草稿的判定沿用「appliedDb=null 时以 0 dB 为起点」：否则用户拖了滑块也永远不算改动。
  */
-const draftActive = computed(() => draftDb.value !== (appliedDb.value ?? 0))
-const shownDb = computed(() => draftDb.value)
+const gate = computed(() =>
+  volumeApplyGate({
+    draftDb: draftDb.value,
+    appliedDb: appliedDb.value,
+    laneCount: laneCount.value,
+    busy: busy.value
+  })
+)
+const draftActive = computed(() => gate.value.dirty)
+/** 按钮被禁用时的 title：说清到底缺什么（不是「未知错误」）。 */
+const applyHint = computed<string | null>(() => {
+  if (gate.value.block === 'busy') return t('volumeV2.controlBusy')
+  if (gate.value.block === 'no_changes') return t('volumeV2.noChanges')
+  if (gate.value.block === 'lanes_unknown') return t('volumeV2.lanesUnknown')
+  return null
+})
 
 function fmt(db: number): string {
   return (db === 0 ? '0.0' : db.toFixed(1).replace('-', '−')) + ' dB'
@@ -89,28 +111,32 @@ function buildGains(): GainEntry[] {
  * （内部 prepare→commit），成功后该层立刻变成「已生效记录」，角标清零。
  */
 async function onApply(): Promise<void> {
-  if (busy.value) return
+  // D-07：三种拦下原因各有明确文案，绝不静默 return。
+  const state = gate.value
+  if (state.block === 'busy') return
+  if (state.block === 'no_changes') {
+    ElMessage.info(t('volumeV2.noChanges'))
+    return
+  }
+  if (state.block === 'lanes_unknown') {
+    ElMessage.error(t('volumeV2.lanesUnknown'))
+    return
+  }
   busy.value = true
   try {
     publishPending()
     const applied = await applyPendingLayer('volume')
     if (!applied) {
+      // 登记层被并发清掉（例如另一处「放弃」）时也要说明，不做无声空操作。
+      ElMessage.info(t('volumeV2.noChanges'))
       return
     }
     ElMessage.success(t('volumeV2.applyDone'))
   } catch (cause) {
-    ElMessage.error(t('volumeV2.applyFailed', { reason: describeError(cause) }))
+    ElMessage.error(t('volumeV2.applyFailed', { reason: formatDaemonError(cause) }))
   } finally {
     busy.value = false
   }
-}
-
-/** daemon 的 code + message 原样显示，不吞成「未知错误」。 */
-function describeError(cause: unknown): string {
-  if (cause instanceof ApiError) {
-    return cause.code + (cause.message ? ' · ' + cause.message : '')
-  }
-  return cause instanceof Error ? cause.message : String(cause)
 }
 
 async function onDrop(): Promise<void> {
@@ -121,7 +147,7 @@ async function onDrop(): Promise<void> {
     appliedDb.value = null
     ElMessage.success(t('volumeV2.dropDone'))
   } catch (cause) {
-    ElMessage.error(t('volumeV2.applyFailed', { reason: describeError(cause) }))
+    ElMessage.error(t('volumeV2.applyFailed', { reason: formatDaemonError(cause) }))
   } finally {
     busy.value = false
   }
@@ -131,10 +157,16 @@ async function onToggleMute(): Promise<void> {
   if (busy.value || muted.value === null) return
   busy.value = true
   try {
-    await setControlMute(!muted.value)
+    // D-11：控制面 store 的写操作**不抛异常**，失败返回 null 并把原因留在 controlState.error
+    // （code + 后端 message）。这里必须把它显示出来，不能只弹「未知错误」。
+    const ack = await setControlMute(!muted.value)
+    if (ack === null) {
+      ElMessage.error(t('volumeV2.muteFailed', { reason: controlErrorMessage(controlState.error) ?? t('volumeV2.controlBusy') }))
+      return
+    }
     await refreshStatus()
-  } catch {
-    ElMessage.error(t('volumeV2.unknown'))
+  } catch (cause) {
+    ElMessage.error(t('volumeV2.muteFailed', { reason: formatDaemonError(cause) }))
   } finally {
     busy.value = false
   }
@@ -157,10 +189,15 @@ function publishPending(): void {
     group: t('nav.volume'),
     entries: [entry],
     apply: async (): Promise<void> => {
-      await prepareVolume(buildGains())
+      // prepare/commit 失败都不抛异常（store 记 state.error 并返回 null）：这里把 daemon 的
+      // code · message 原样抛给「未应用的改动」面板，别让用户只看到「未知错误」。
+      const draft = await prepareVolume(buildGains())
+      if (draft === null) {
+        throw new Error(controlErrorMessage(controlState.error) ?? t('volumeV2.controlBusy'))
+      }
       const ack = await commitControlDraft()
       if (ack === null) {
-        throw new Error(t('volumeV2.unknown'))
+        throw new Error(controlErrorMessage(controlState.error) ?? t('volumeV2.controlBusy'))
       }
       appliedDb.value = draftDb.value
       await refreshStatus()
@@ -196,8 +233,13 @@ onMounted(() => {
         <h3>{{ t('volumeV2.levelTitle') }}</h3>
         <div class="src">{{ t('volumeV2.levelSrc') }}</div>
 
-        <div class="level-value">{{ fmt(shownDb) }}</div>
-        <div class="k-small k-dim">{{ fullScaleText }}</div>
+        <!-- D-08：当前值没有回读来源 → 明说「不可读」，绝不把草稿的 0.0 dB 冒充成当前值。 -->
+        <div class="level-value" :class="{ 'is-unknown': appliedDb === null }">
+          {{ appliedDb === null ? t('volumeV2.noReadback') : fmt(appliedDb) }}
+        </div>
+        <div class="k-small k-dim">
+          {{ appliedDb === null ? t('volumeV2.noReadbackHint') : t('volumeV2.controlAckHint') }}
+        </div>
 
         <input
           v-model.number="draftDb"
@@ -209,8 +251,17 @@ onMounted(() => {
           :aria-label="t('volumeV2.handle')"
         />
 
+        <p class="k-small k-dim draft-target">{{ t('volumeV2.draftTarget', { db: fmt(draftDb) }) }}</p>
+        <p class="k-small k-dim">{{ fullScaleText }}</p>
+
         <div class="k-row actions">
-          <button class="k-btn primary" type="button" :disabled="busy" @click="onApply">
+          <button
+            class="k-btn primary"
+            type="button"
+            :disabled="busy || !gate.canApply"
+            :title="applyHint ?? undefined"
+            @click="onApply"
+          >
             {{ t('volumeV2.apply') }}
           </button>
           <button class="k-btn ghost" type="button" :disabled="busy || !draftActive" @click="onDrop">
@@ -298,6 +349,18 @@ onMounted(() => {
   font-weight: 700;
   color: var(--khaen-text);
   font-variant-numeric: tabular-nums;
+}
+
+/* 没有回读源时大号字显示的是说明句，按正文尺寸排，别用 44px 摆一句「不可读」。 */
+.level-value.is-unknown {
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--khaen-text-secondary);
+}
+
+.draft-target {
+  margin-top: 8px;
 }
 
 .level-slider {

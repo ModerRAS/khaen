@@ -22,6 +22,7 @@ import { useMotuPolling } from '@/components/motu/useMotuPolling'
 import {
   LAYOUT_PRESETS,
   SPEAKER_ROLES,
+  describeProfileReadback,
   isSpeakerRole,
   applyLayoutPreset,
   type AudioProfile,
@@ -173,6 +174,23 @@ const presetSeeded = ref(false)
 /** 用户是否真的动过草稿：只有动过才进「未应用的改动」（默认预设只是预计算，不算改动）。 */
 const presetTouched = ref(false)
 const applying = ref(false)
+
+/**
+ * D-13：回读来源 + daemon 的 reasons。
+ *
+ * daemon 在没有已存 profile 时用模型派生（model.json）或首次运行 2.0 默认兜底，并把原因写进
+ * reasons.profile；页面必须把这件事显示出来，不能把兜底回读当成「设备已应用状态」。
+ */
+const readbackInfo = computed(() => describeProfileReadback(audioProfileState.snapshot))
+const readbackSource = computed(() => readbackInfo.value.source)
+const readbackReasons = computed(() => readbackInfo.value.reasons)
+/** 快照还没回来时不下结论（否则首屏会闪一句「daemon 没有说明回读来源」）。 */
+const readbackKnown = computed(() => audioProfileState.snapshot !== null)
+const readbackSourceText = computed<string>(() => {
+  if (readbackSource.value === 'saved') return t('devicesPage.v2.readback.fromSaved')
+  if (readbackSource.value === 'derived') return t('devicesPage.v2.readback.fromDerived')
+  return t('devicesPage.v2.readback.fromUnknown')
+})
 
 const profileRows = computed(() => {
   const profile = presetProfile.value ?? baseProfile.value
@@ -477,6 +495,26 @@ function onRefresh(): void {
       </div>
       <div class="src">{{ t('devicesPage.v2.mapping.desc') }}</div>
 
+      <!-- D-13：回读来源（已存 profile / 模型派生 / 未知）+ daemon reasons，折叠区可展开。 -->
+      <template v-if="readbackKnown">
+        <p v-if="readbackSource !== 'saved'" class="k-small warn readback-warn" role="status">
+          {{ readbackSourceText }}
+        </p>
+        <details class="readback-details">
+          <summary>
+            {{ t('devicesPage.v2.readback.title') }} · {{ readbackSourceText }}
+            <span class="k-dim">({{ t('devicesPage.v2.readback.reasonCount', { count: readbackReasons.length }) }})</span>
+          </summary>
+          <ul v-if="readbackReasons.length > 0" class="readback-reasons">
+            <li v-for="reason in readbackReasons" :key="reason.key" class="k-small">
+              <span class="k-mono">{{ reason.key }}</span>
+              <span class="k-dim"> · {{ reason.text }}</span>
+            </li>
+          </ul>
+          <p v-else class="k-small k-dim">{{ t('devicesPage.v2.readback.reasonsEmpty') }}</p>
+        </details>
+      </template>
+
       <div class="k-row preset">
         <span class="k-small k-dim">{{ t('devicesPage.v2.preset.label') }}</span>
         <div class="k-chips">
@@ -603,6 +641,30 @@ function onRefresh(): void {
   margin-top: 14px;
   padding-top: 12px;
   border-top: 1px solid var(--khaen-border);
+}
+
+.readback-warn {
+  margin: 10px 0 0;
+}
+
+.readback-details {
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--khaen-text-secondary);
+}
+
+.readback-details summary {
+  cursor: pointer;
+}
+
+.readback-reasons {
+  margin: 8px 0 0;
+  padding-left: 18px;
+}
+
+.readback-reasons li {
+  margin-top: 4px;
+  overflow-wrap: anywhere;
 }
 
 /* 对账提示常驻在页面上（不是只弹一次 toast）：用户要能复查「回读到底哪里不一样」。 */

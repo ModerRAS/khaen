@@ -87,7 +87,16 @@ export interface LimitsResult {
   limits: DaemonLimits
   /** server = 后端上报；default = 后端未接入，用的内置值。 */
   source: 'server' | 'default'
+  /**
+   * 失败原因（`code · message`，daemon 原始文本）。source='default' 时页面必须显示
+   * 「上限来自默认值，读取失败：…」，不把内置值当成设备能力（D-12）。
+   */
   reason: string | null
+  /**
+   * 失败对象（ApiError，保留 code / status / details）——**调用方要能拿到错误本身**，
+   * 不是只有一行字符串：401 跳登录、403 刷新会话、超时重试都由上层决定。成功时为 null。
+   */
+  error: ApiError | null
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -222,13 +231,24 @@ export function crossoverLatencyMs(limits: DaemonLimits, taps: number): number |
   return typeof hit === 'number' && Number.isFinite(hit) ? hit : null
 }
 
-/** 拉取上限；404/网络错误返回 default 来源 + 原因，不抛出（页面降级显示）。 */
+/**
+ * 拉取上限；404/503/网络错误返回 default 来源 + **原因 + 错误对象**，不抛出（页面降级显示）。
+ *
+ * D-12：失败绝不能伪装成「内置默认上限就是设备能力」。reason 带 daemon 原始 code + message，
+ * error 原样带回（401/403/超时由上层决定怎么处理）；页面必须显示「上限来自默认值，读取失败：…」。
+ * 注意默认 client 没有会话/CSRF，调用方应传共享 client（stores/limits.ts 已传 apiClient）。
+ */
 export async function fetchLimits(client: ApiClient = new ApiClient()): Promise<LimitsResult> {
   try {
     const raw = await client.request<unknown>('GET', LIMITS_PATH, { timeoutMs: 8000 })
-    return { limits: parseLimits(raw), source: 'server', reason: null }
+    return { limits: parseLimits(raw), source: 'server', reason: null, error: null }
   } catch (error) {
-    const reason = error instanceof ApiError ? error.message : 'failed to read /api/limits'
-    return { limits: { ...DEFAULT_LIMITS }, source: 'default', reason }
+    if (error instanceof ApiError) {
+      const code = error.code.length > 0 ? error.code : 'http_' + String(error.status)
+      const reason = error.message.length > 0 ? code + ' · ' + error.message : code
+      return { limits: { ...DEFAULT_LIMITS }, source: 'default', reason, error }
+    }
+    const message = error instanceof Error && error.message.length > 0 ? error.message : 'failed to read /api/limits'
+    return { limits: { ...DEFAULT_LIMITS }, source: 'default', reason: message, error: null }
   }
 }

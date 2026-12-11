@@ -54,7 +54,13 @@ const messages = {
     coeffFailed: 'export failed: {reason}',
     diagnostics: 'Download diagnostics',
     diagFailed: 'download failed: {reason}',
-    advanced: 'Advanced: change password'
+    advanced: 'Advanced: change password',
+    limitsTitle: 'Capability limits',
+    limitsFromServer: 'reported by the daemon',
+    limitsFromDefault: 'built-in defaults (read failed)',
+    limitsSource: 'Source: {source} (GET /api/limits)',
+    limitsFallback: 'limits come from built-in defaults; reading /api/limits failed: {reason}',
+    limitsHint: 'Limits only drive range validation; the built-in defaults are not this device\'s capabilities.'
   }
 }
 
