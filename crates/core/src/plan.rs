@@ -810,11 +810,142 @@ fn encode_content(section: &ContentSection) -> Result<Vec<u8>, PlanError> {
     put_u16(&mut out, section.out_lanes);
     put_u16(&mut out, fold_count);
     for fold in &section.folds {
+        if fold.dst & FOLD_FILTER_FLAG != 0 {
+            return Err(PlanError::BadPayload("fold destination lane exceeds 32767"));
+        }
         put_u16(&mut out, fold.src);
-        put_u16(&mut out, fold.dst);
+        // bit15 = 本记录后面跟一段滤波器；无滤波器时该位为 0，记录仍是 8 字节。
+        let dst = match fold.filter {
+            Some(_) => fold.dst | FOLD_FILTER_FLAG,
+            None => fold.dst,
+        };
+        put_u16(&mut out, dst);
         put_f32(&mut out, fold.gain);
+        if let Some(filter) = &fold.filter {
+            encode_fold_filter(&mut out, filter)?;
+        }
     }
     Ok(out)
+}
+
+/// content 段里「这条 fold 带滤波器」的标记位（`dst` 的 bit15）。
+const FOLD_FILTER_FLAG: u16 = 0x8000;
+
+/// 单条 fold 滤波器记录的段数 / 抽头上限（防御性；远高于任何实际用途）。
+const MAX_FOLD_FILTER_SIZE: u32 = 1 << 16;
+
+/// 编码一段 fold 滤波器：`kind u8 | mode u8 | label u8 | flags u8 | size u32 | hz f32 | data`。
+///
+/// IIR 的 data 是 `size × (b0 b1 b2 a1 a2)`，FIR 的 data 是 `size × f32`。
+fn encode_fold_filter(out: &mut Vec<u8>, filter: &FoldFilter) -> Result<(), PlanError> {
+    let kind = match filter.kind {
+        FoldFilterKind::LowCut => 0u8,
+        FoldFilterKind::HighCut => 1u8,
+    };
+    let (mode, size) = match filter.mode {
+        FoldFilterMode::Iir => {
+            if filter.sections.is_empty() {
+                return Err(PlanError::BadPayload("fold filter has no iir sections"));
+            }
+            if !filter.taps.is_empty() {
+                return Err(PlanError::BadPayload(
+                    "fold filter iir record must not carry fir taps",
+                ));
+            }
+            (0u8, filter.sections.len())
+        }
+        FoldFilterMode::Fir => {
+            if filter.taps.is_empty() {
+                return Err(PlanError::BadPayload("fold filter has no fir taps"));
+            }
+            if !filter.sections.is_empty() {
+                return Err(PlanError::BadPayload(
+                    "fold filter fir record must not carry iir sections",
+                ));
+            }
+            (1u8, filter.taps.len())
+        }
+    };
+    let size = u32::try_from(size).map_err(|_| PlanError::BadPayload("fold filter too large"))?;
+    if size > MAX_FOLD_FILTER_SIZE {
+        return Err(PlanError::BadPayload("fold filter too large"));
+    }
+    out.push(kind);
+    out.push(mode);
+    out.push(filter.label);
+    out.push(0); // flags：保留位，必须为 0
+    put_u32(out, size);
+    put_f32(out, filter.hz);
+    for section in &filter.sections {
+        put_f32(out, section.b0);
+        put_f32(out, section.b1);
+        put_f32(out, section.b2);
+        put_f32(out, section.a1);
+        put_f32(out, section.a2);
+    }
+    for tap in &filter.taps {
+        put_f32(out, *tap);
+    }
+    Ok(())
+}
+
+/// 解码一段 fold 滤波器（与 [`encode_fold_filter`] 对称）；未知 kind/mode 明确拒绝。
+fn decode_fold_filter(reader: &mut Reader<'_>) -> Result<FoldFilter, PlanError> {
+    let kind = match reader.u8()? {
+        0 => FoldFilterKind::LowCut,
+        1 => FoldFilterKind::HighCut,
+        _ => return Err(PlanError::BadPayload("unsupported fold filter kind")),
+    };
+    let mode = match reader.u8()? {
+        0 => FoldFilterMode::Iir,
+        1 => FoldFilterMode::Fir,
+        _ => return Err(PlanError::BadPayload("unsupported fold filter mode")),
+    };
+    let label = reader.u8()?;
+    if reader.u8()? != 0 {
+        return Err(PlanError::BadPayload("unsupported fold filter flags"));
+    }
+    let size = reader.u32()?;
+    if size > MAX_FOLD_FILTER_SIZE {
+        return Err(PlanError::BadPayload("fold filter too large"));
+    }
+    let hz = reader.f32()?;
+    let mut sections = Vec::new();
+    let mut taps = Vec::new();
+    match mode {
+        FoldFilterMode::Iir => {
+            if size == 0 {
+                return Err(PlanError::BadPayload("fold filter has no iir sections"));
+            }
+            sections.reserve(size as usize);
+            for _ in 0..size {
+                sections.push(PeqSection {
+                    b0: reader.f32()?,
+                    b1: reader.f32()?,
+                    b2: reader.f32()?,
+                    a1: reader.f32()?,
+                    a2: reader.f32()?,
+                });
+            }
+        }
+        FoldFilterMode::Fir => {
+            if size == 0 {
+                return Err(PlanError::BadPayload("fold filter has no fir taps"));
+            }
+            taps.reserve(size as usize);
+            for _ in 0..size {
+                taps.push(reader.f32()?);
+            }
+        }
+    }
+    Ok(FoldFilter {
+        kind,
+        mode,
+        label,
+        hz,
+        sections,
+        taps,
+    })
 }
 
 fn decode_content(data: &[u8]) -> Result<ContentSection, PlanError> {
@@ -824,11 +955,21 @@ fn decode_content(data: &[u8]) -> Result<ContentSection, PlanError> {
     let count = reader.u16()? as usize;
     let mut folds = Vec::with_capacity(count);
     for _ in 0..count {
+        let src = reader.u16()?;
+        let dst_raw = reader.u16()?;
+        let gain = reader.f32()?;
+        let has_filter = dst_raw & FOLD_FILTER_FLAG != 0;
+        let dst = dst_raw & !FOLD_FILTER_FLAG;
+        let filter = if has_filter {
+            Some(decode_fold_filter(&mut reader)?)
+        } else {
+            None
+        };
         folds.push(Fold {
-            src: reader.u16()?,
-            dst: reader.u16()?,
-            gain: reader.f32()?,
-            filter: None,
+            src,
+            dst,
+            gain,
+            filter,
         });
     }
     reader.finish()?;
@@ -837,6 +978,18 @@ fn decode_content(data: &[u8]) -> Result<ContentSection, PlanError> {
         out_lanes,
         folds,
     })
+}
+
+/// 仅供测试：把 content 段单独编码成载荷字节（用于逐字节锁定线格式）。
+#[doc(hidden)]
+pub fn encode_content_for_test(section: &ContentSection) -> Result<Vec<u8>, PlanError> {
+    encode_content(section)
+}
+
+/// 仅供测试：把 content 段载荷单独解码（用于验证拒绝路径的文本）。
+#[doc(hidden)]
+pub fn decode_content_for_test(data: &[u8]) -> Result<ContentSection, PlanError> {
+    decode_content(data)
 }
 
 /// 仅供测试：把 crossover 段单独编码成载荷字节（用于逐字节锁定线格式）。
