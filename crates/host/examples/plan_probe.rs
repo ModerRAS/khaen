@@ -17,17 +17,49 @@ use khaen_host::graph::PlanGraph;
 const BLOCK: usize = 256;
 const NBLK: usize = 400; // 400 * 256 = 102400 采样，够覆盖 4081 + 1535*16
 
+fn build_minimal() -> Plan {
+    use khaen_core::plan::{ContentSection, Fold, MatrixSection, RoutingSection};
+    let dacs = [0u16, 1, 2, 3, 7];
+    let mut coeffs = vec![0.0f32; 25];
+    for j in 0..5 {
+        coeffs[j * 5 + j] = 1.0;
+    }
+    Plan {
+        block_size: 256,
+        sample_rate: 48_000,
+        content: Some(ContentSection {
+            in_channels: 5,
+            out_lanes: 5,
+            folds: (0..5u16).map(|i| Fold::new(i, i, 1.0)).collect(),
+        }),
+        crossover: None,
+        matrix: Some(MatrixSection::single_band(5, 5, 1, 1, 1, coeffs)),
+        protection: None,
+        routing: Some(RoutingSection {
+            dac_channels: 22,
+            routes: (0..5u16).map(|j| (j, dacs[j as usize])).collect(),
+        }),
+    }
+}
+
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!("用法: plan_probe <a.plan>");
         return std::process::ExitCode::from(2);
     }
-    let bytes = match std::fs::read(Path::new(&args[0])) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("读不到 {}: {e}", args[0]);
-            return std::process::ExitCode::from(2);
+    // `--minimal`：不读文件，就地构造一个 5×5 单位矩阵方案（1 tap、无 band），
+    // 用来隔离「路由/管线」与「多 tap/延迟/band 构造」两类问题。
+    let minimal = args[0] == "--minimal";
+    let bytes = if minimal {
+        build_minimal().encode_checked().expect("编最小方案")
+    } else {
+        match std::fs::read(Path::new(&args[0])) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("读不到 {}: {e}", args[0]);
+                return std::process::ExitCode::from(2);
+            }
         }
     };
     let plan = match Plan::decode(&bytes) {
@@ -103,7 +135,8 @@ fn main() -> std::process::ExitCode {
         for blk in 0..NBLK {
             let mut input = vec![0.0f32; in_per_block];
             if blk == 0 {
-                input[lane_in * BLOCK] = 1.0;
+                // 引擎接口是帧交错：input[frame * in_ch + ch]
+                input[lane_in] = 1.0;
             }
             let out = match engine.run_block(&input) {
                 Ok(o) => o,
@@ -112,8 +145,10 @@ fn main() -> std::process::ExitCode {
                     return std::process::ExitCode::from(1);
                 }
             };
-            for (c, slot) in outs.iter_mut().enumerate() {
-                slot.extend_from_slice(&out[c * BLOCK..(c + 1) * BLOCK]);
+            for frame in 0..BLOCK {
+                for (c, slot) in outs.iter_mut().enumerate() {
+                    slot.push(out[frame * n_out + c]);
+                }
             }
         }
         print!("  输入 lane {lane_in} ->");
