@@ -551,6 +551,7 @@ mod tests {
             label: "L".to_string(),
             stream_id: "bus".to_string(),
             channel_in_stream: 0,
+            orphaned: false,
         }];
         model.cells = vec![Cell {
             in_channel: "c0".to_string(),

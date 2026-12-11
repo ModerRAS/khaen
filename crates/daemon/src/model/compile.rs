@@ -1822,6 +1822,7 @@ mod tests {
             label: "L".to_string(),
             stream_id: "aes67-1".to_string(),
             channel_in_stream: 0,
+            orphaned: false,
         }];
         model.cells = vec![crate::model::Cell {
             in_channel: "c0".to_string(),
@@ -1914,6 +1915,7 @@ mod tests {
             label: "L".to_string(),
             stream_id: "aes67-1".to_string(),
             channel_in_stream: 0,
+            orphaned: false,
         }];
         model.cells = vec![crate::model::Cell {
             in_channel: "c0".to_string(),

@@ -476,6 +476,12 @@ pub struct ContentChannel {
     pub stream_id: String,
     /// 流内通道下标（RTP 声道号）。
     pub channel_in_stream: u16,
+    /// 是否已成为「孤儿」：当前 AES67 配置里已没有这个槽位，但仍有矩阵 cell 在引用它。
+    ///
+    /// 不静默删除被引用的声道：删了等于偷偷改用户的矩阵语义。
+    /// 用户把引用它的 cell 全部清掉后，下一次派生才会回收。
+    #[serde(default)]
+    pub orphaned: bool,
 }
 
 /// AES67 流（运行期真实流表的投影；fingerprint 用）。
@@ -1019,14 +1025,13 @@ pub fn reject_unknown_fields(
 /// 运行期快照拿不到（rt-host 还没起来 / 探测失败）时**什么都不补**：宁可留空 + reasons，
 /// 也不编造通道。本函数只改内存、不落盘（GET 是只读路径）；写路径补完之后随整份模型落盘。
 pub fn ensure_structure(state: &DaemonState, model: &mut Model) {
-    let needs_channels = model.channels.is_empty() && model.dac_channels == 0;
-    if !needs_channels && !model.content.is_empty() {
-        return;
-    }
+    // 内容声道**每次都跟当前 AES67 配置对齐**，不再只在空表时补一次：
+    // 以前加流之后矩阵里不会出现新通道，用户没法接（现场 2026-12-11）。
+    // 合并规则见 [`merge_content_from_runtime`]：按槽位合并，被引用的孤儿保留不删。
     let (runtime, _) = probe_runtime(state);
     let Some(runtime) = runtime else { return };
     ensure_structure_with(model, runtime.dac_channels);
-    fill_content_from_runtime(model, &runtime);
+    merge_content_from_runtime(model, &runtime);
 }
 
 /// 同上，但 DAC 数由调用方给（已经取过一次运行期快照的路径用它，避免重复探测）。
@@ -1847,9 +1852,13 @@ fn seed_runtime(state: &DaemonState) -> Result<Runtime, SeedOutcome> {
     }
 }
 
-/// 按流表把内容声道展开成 c0..（只取落在输入总线宽度内的槽位）。
+/// 按流表把内容声道展开成 `c<槽位>`（只取落在输入总线宽度内的槽位）。
+///
+/// **id 取自 map 的槽位值，不是顺序号**：重排 map 时已有 cell 的 `in_channel` 仍然指向
+/// 同一个物理槽位，不会因为「流内顺序变了」而集体错位。
 pub fn content_from_streams(streams: &[StreamInfo], input_channels: u16) -> Vec<ContentChannel> {
-    let mut content = Vec::new();
+    let mut by_slot: std::collections::BTreeMap<u16, ContentChannel> =
+        std::collections::BTreeMap::new();
     for stream in streams {
         for channel in 0..stream.channels {
             let slot = stream
@@ -1860,7 +1869,6 @@ pub fn content_from_streams(streams: &[StreamInfo], input_channels: u16) -> Vec<
             if slot >= input_channels {
                 continue;
             }
-            let id = format!("c{}", content.len());
             let label = if stream.group == "runtime-input-bus" {
                 format!("input bus {slot}")
             } else if stream.id.starts_with("aes67-") {
@@ -1868,15 +1876,105 @@ pub fn content_from_streams(streams: &[StreamInfo], input_channels: u16) -> Vec<
             } else {
                 format!("{} ch{}", stream.id, channel)
             };
-            content.push(ContentChannel {
-                id,
-                label,
-                stream_id: stream.id.clone(),
-                channel_in_stream: channel,
-            });
+            by_slot.insert(
+                slot,
+                ContentChannel {
+                    id: format!("c{slot}"),
+                    label,
+                    stream_id: stream.id.clone(),
+                    channel_in_stream: channel,
+                    orphaned: false,
+                },
+            );
         }
     }
-    content
+    by_slot.into_values().collect()
+}
+
+/// 一次派生的结果（给日志/状态/reasons 用）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContentMerge {
+    /// 新增的声道数。
+    pub added: usize,
+    /// 元数据被更新的声道数。
+    pub updated: usize,
+    /// 被标成孤儿（仍被 cell 引用，保留）的声道数。
+    pub orphaned: usize,
+    /// 回收（无引用、配置里也没有）的声道数。
+    pub removed: usize,
+}
+
+/// 把模型里的内容声道与**当前** AES67 配置对齐（单一来源：运行期流表）。
+///
+/// 与 [`content_from_streams`] 的区别：这里按 id（= 槽位）**合并**，不是重建。
+/// - 仍在用的槽位：更新 label / stream_id / channel_in_stream，清掉 orphaned；
+/// - 配置里已没有、但被 cell 引用的：保留并标 `orphaned`；
+/// - 配置里已没有、也没人引用的：回收。
+pub fn merge_content_from_runtime(model: &mut Model, runtime: &Runtime) -> ContentMerge {
+    let desired = content_from_streams(&runtime.streams, runtime.input_channels);
+    let mut referenced: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for cell in &model.cells {
+        referenced.insert(cell.in_channel.as_str());
+    }
+    let mut outcome = ContentMerge::default();
+    let mut kept: Vec<ContentChannel> = Vec::with_capacity(desired.len().max(model.content.len()));
+    let mut present: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for wanted in &desired {
+        present.insert(wanted.id.clone());
+        match model
+            .content
+            .iter()
+            .find(|existing| existing.id == wanted.id)
+        {
+            Some(existing) => {
+                let mut updated = existing.clone();
+                if updated.label != wanted.label
+                    || updated.stream_id != wanted.stream_id
+                    || updated.channel_in_stream != wanted.channel_in_stream
+                    || updated.orphaned
+                {
+                    outcome.updated += 1;
+                }
+                updated.label = wanted.label.clone();
+                updated.stream_id = wanted.stream_id.clone();
+                updated.channel_in_stream = wanted.channel_in_stream;
+                updated.orphaned = false;
+                kept.push(updated);
+            }
+            None => {
+                outcome.added += 1;
+                kept.push(wanted.clone());
+            }
+        }
+    }
+    for existing in &model.content {
+        if present.contains(&existing.id) {
+            continue;
+        }
+        if referenced.contains(existing.id.as_str()) {
+            // 有人还在用它：保留 + 标记，不静默改用户的矩阵语义。
+            let mut orphan = existing.clone();
+            if !orphan.orphaned {
+                outcome.orphaned += 1;
+            }
+            orphan.orphaned = true;
+            kept.push(orphan);
+        } else {
+            outcome.removed += 1;
+        }
+    }
+    kept.sort_by_key(|channel| slot_of(&channel.id));
+    if kept != model.content {
+        model.content = kept;
+    }
+    outcome
+}
+
+/// `c<槽位>` → 槽位号（解析不出来排到最后，不当成 0）。
+fn slot_of(id: &str) -> u32 {
+    id.strip_prefix('c')
+        .and_then(|digits| digits.parse::<u32>().ok())
+        .unwrap_or(u32::MAX)
 }
 
 // ---------------------------------------------------------------------------
