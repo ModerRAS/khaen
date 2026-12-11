@@ -1379,3 +1379,54 @@ async fn aes67_input_settings_save_and_read_back() {
         Value::String("bad_request".to_string())
     );
 }
+
+/// T294：`mode` / `latency_ms` 走同一份 host 校验——写进能被回读，越界与非法值必须 400。
+#[tokio::test]
+async fn aes67_input_settings_accept_mode_and_latency_ms() {
+    let (server, _state) = spawn().await;
+    let url = format!("{}/api/aes67/input", server.base);
+
+    let body = r#"{
+        "config": {
+            "schema": "khaen-aes67-input/v1",
+            "streams": [
+                {"group":"239.69.16.150","port":5004,"payload_type":96,"channels":2,"map":[0,1],"mode":"adaptive","latency_ms":8.0}
+            ]
+        },
+        "apply": false
+    }"#;
+    let (status, json) = request("PUT", &url, Some(body)).await;
+    assert_eq!(status, 200, "合法 mode/latency_ms 必须能写: {json}");
+    assert_eq!(json["ok"], Value::Bool(true));
+
+    let (status, snapshot) = request("GET", &url, None).await;
+    assert_eq!(status, 200, "GET must answer: {snapshot}");
+    assert_eq!(
+        snapshot["config"]["streams"][0]["mode"],
+        Value::String("adaptive".to_string()),
+        "回读必须如实返回 mode"
+    );
+    assert_eq!(
+        snapshot["config"]["streams"][0]["latency_ms"],
+        serde_json::json!(8.0),
+        "回读必须如实返回 latency_ms"
+    );
+
+    let too_large = r#"{"config":{"schema":"khaen-aes67-input/v1","streams":[{"group":"239.69.16.150","port":5004,"payload_type":96,"channels":2,"map":[0,1],"latency_ms":60.0}]}}"#;
+    let (status, error) = request("PUT", &url, Some(too_large)).await;
+    assert_eq!(status, 400, "latency_ms 越界必须 400: {error}");
+    let text = error.to_string();
+    assert!(
+        text.contains("latency_ms") && text.contains("50"),
+        "错误必须点名字段与范围，实际: {text}"
+    );
+
+    let bad_mode = r#"{"config":{"schema":"khaen-aes67-input/v1","streams":[{"group":"239.69.16.150","port":5004,"payload_type":96,"channels":2,"map":[0,1],"mode":"bogus"}]}}"#;
+    let (status, error) = request("PUT", &url, Some(bad_mode)).await;
+    assert_eq!(status, 400, "未知 mode 必须 400: {error}");
+    assert!(
+        error.to_string().contains("mode"),
+        "错误必须点名 mode，实际: {}",
+        error
+    );
+}
