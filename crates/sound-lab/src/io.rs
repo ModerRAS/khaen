@@ -264,10 +264,47 @@ pub fn read_audio(path: impl AsRef<Path>) -> Result<Vec<f64>> {
     }
 }
 
+/// 读回本模块写的 24 bit PCM 多声道 WAV（严格：canonical 44 字节头、fmt=1、bits=24）。
+/// 用途：验证渲染链路——通道映射、定标、24 bit 量化是否和预测一致。
+pub fn read_wav24_multi(path: impl AsRef<Path>) -> Result<Vec<Vec<f64>>> {
+    let p = path.as_ref();
+    let b = fs::read(p).with_context(|| format!("读不到 {}", p.display()))?;
+    if b.len() < 44 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
+        bail!("{} 不是 RIFF/WAVE", p.display());
+    }
+    let fmt = rd_u16(&b, 20);
+    let nch = rd_u16(&b, 22) as usize;
+    let bits = rd_u16(&b, 34);
+    if fmt != 1 {
+        bail!("{} 的 fmt={}，只支持 PCM(1)", p.display(), fmt);
+    }
+    if bits != 24 {
+        bail!("{} 是 {} bit，只支持 24 bit", p.display(), bits);
+    }
+    if nch == 0 {
+        bail!("{} 声道数为 0", p.display());
+    }
+    let frame = nch * 3;
+    let n = (b.len() - 44) / frame;
+    let mut out = vec![vec![0.0f64; n]; nch];
+    for i in 0..n {
+        for c in 0..nch {
+            let o = 44 + (i * nch + c) * 3;
+            let u = (b[o] as u32) | ((b[o + 1] as u32) << 8) | ((b[o + 2] as u32) << 16);
+            let s = if u & 0x0080_0000 != 0 {
+                (u | 0xFF00_0000) as i32
+            } else {
+                u as i32
+            };
+            out[c][i] = f64::from(s) / 8_388_607.0;
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn f64_roundtrip() {
         let dir = std::env::temp_dir().join("khaen-sound-lab-io-test");
@@ -282,7 +319,6 @@ mod tests {
         }
         let _ = fs::remove_file(&p);
     }
-
     #[test]
     fn wav24_roundtrip_two_channels() {
         let dir = std::env::temp_dir().join("khaen-sound-lab-io-test");
@@ -302,7 +338,6 @@ mod tests {
         }
         let _ = fs::remove_file(&p);
     }
-
     #[test]
     fn sha256_matches_known_vector() {
         assert_eq!(
@@ -310,7 +345,6 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
-
     #[test]
     fn file_ref_reports_len_and_hash() {
         let dir = std::env::temp_dir().join("khaen-sound-lab-io-test");

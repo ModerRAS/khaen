@@ -1844,7 +1844,92 @@ mod compare_tests {
             d
         );
     }
+    /// 端到端演练：**渲染出的 WAV** 经 plant 声学 -> 模拟录音 -> 反卷积 -> 指标，
+    /// 必须和 bench 直接由滤波器算出的预测一致。
+    /// 这条守的是渲染链路：通道映射（LANE_PHYS）、整体定标、24 bit 量化。
+    /// 之前的两个往返测试都从预测响应 y 出发，绕过了这一层。
+    #[test]
+    fn rendered_wav_reproduces_prediction() {
+        let dir = std::path::PathBuf::from(DEFAULT_PLANTS_DIR);
+        if !dir.join("plant_0.f64").exists() {
+            eprintln!("跳过：没有 plant 数据 {}", dir.display());
+            return;
+        }
+        let p = LabParams::default();
+        p.validate().expect("默认参数应合法");
+        let design_fft = Fft::new(p.nf);
+        let plants = load_plants(&design_fft, &dir, LANE_PHYS.len()).expect("读 plant");
+        let plant_time = plants.time;
+        let plan = BENCH_PLANS
+            .iter()
+            .find(|x| x.id == "joint-pl-100")
+            .expect("方案表里应有 joint-pl-100");
+
+        let cfg = make_cfg(&p, plan.lookahead_ms, plan.budget_db);
+        let alloc = Allocation {
+            weighting: plan.weighting,
+            support: plan.support,
+            disabled: plan.disabled.to_vec(),
+            ..Allocation::default()
+        };
+        let sol = solve_joint_with(&plant_time, &cfg, &alloc).expect("求解");
+        let rows: Vec<Vec<f64>> = (0..LANE_PHYS.len())
+            .map(|j| row_of(&sol.filters, j, cfg.filter_len))
+            .collect();
+        let y = total_response(&plant_time, &rows, p.seg).expect("预测响应");
+        let (pred, _e, _l) = measure(&y, &p);
+
+        // 用 3 s 扫频渲染（真窗口是 25 s；这里只验证链路，短的对量化误差更苛刻）
+        let sweep = make_sweep(p.fs, SWEEP_BAND.0, SWEEP_BAND.1, 3.0, 10.0);
+        let out = std::env::temp_dir().join("khaen_bench_render_test");
+        io::ensure_dir(&out).expect("建临时目录");
+        let rc = RenderCtx {
+            out_dir: out.clone(),
+            sweep: sweep.clone(),
+        };
+        write_render(&rc, plan.id, &p, &rows).expect("渲染");
+        let path = out.join(format!("play_{}.wav", plan.id));
+        let chans = io::read_wav24_multi(&path).expect("读回 WAV");
+
+        assert_eq!(chans.len(), N_CHANNELS, "声道数应为 {}", N_CHANNELS);
+        for c in 0..N_CHANNELS {
+            let e: f64 = chans[c].iter().map(|v| v * v).sum();
+            if LANE_PHYS.contains(&c) {
+                assert!(e > 0.0, "声道 {} 应有信号", c);
+            } else {
+                assert!(e == 0.0, "声道 {} 不该有信号（能量 {:.3e}）", c, e);
+            }
+        }
+
+        // 模拟麦克风录音：rec = Σ_j conv(WAV[LANE_PHYS[j]], plant_j)
+        let clen = chans[0].len();
+        let total = clen + plant_time[0].len() - 1;
+        let fft = Fft::new(next_pow2(total));
+        let mut rec = vec![0.0f64; total];
+        for (j, pj) in plant_time.iter().enumerate() {
+            let c = fft.convolve(&chans[LANE_PHYS[j]], pj, total);
+            for (t, v) in c.iter().enumerate() {
+                rec[t] += v;
+            }
+        }
+
+        let (got, _edt, _pk) = analyze_recording(&rec, &sweep, &p, cfg.lookahead);
+        let d = (got.edc[1] - pred.edc[1]).abs();
+        println!(
+            "  渲染往返：EDC50 录音 {:.2} vs 预测 {:.2}（差 {:.2} dB）",
+            got.edc[1], pred.edc[1], d
+        );
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            d < 1.0,
+            "渲染 WAV 往返 EDC50 应与预测一致：录音 {:.2} vs 预测 {:.2}（差 {:.2} dB）",
+            got.edc[1],
+            pred.edc[1],
+            d
+        );
+    }
 }
+
 /// 机制诊断：support<1 时「理想混合目标」自己有多快衰减。
 /// 用途：判断 joint-pl-partial 的预测（强支援 vs 弱支援衰减几乎相同）是
 /// 「物理上就该如此」还是「两者都被同一个误差地板压住了」。
