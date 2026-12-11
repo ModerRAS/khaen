@@ -8,6 +8,7 @@
  * 4) 安装 i18n 后再装 router（router.afterEach 用 i18n.global.t 写 document.title）。
  */
 import { createApp } from 'vue'
+import { createPinia } from 'pinia'
 import ElementPlus from 'element-plus'
 import 'element-plus/dist/index.css'
 import 'element-plus/theme-chalk/dark/css-vars.css'
@@ -24,6 +25,7 @@ initTheme()
 initLocale()
 
 const app = createApp(App)
+app.use(createPinia())
 app.use(ElementPlus)
 app.use(i18n)
 app.use(router)
