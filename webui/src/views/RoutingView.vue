@@ -37,6 +37,10 @@ import { useViewport } from '@/composables/useViewport'
 const { t, te } = useI18n({ useScope: 'global' })
 const client = apiClient
 const { isMobile } = useViewport()
+/** 触屏（含横屏/平板）：没有右键，点格子必须能开抽屉。 */
+const isTouch = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+  ? window.matchMedia('(pointer: coarse)').matches
+  : false
 
 const matrix = ref<RoutingMatrix | null>(null)
 const roles = ref(new Map<string, string>())
@@ -460,8 +464,8 @@ function onCellClick(input: string, output: string): void {
 }
 
 function onWheel(event: WheelEvent, input: string, output: string): void {
-  // 触屏没有滚轮语义：手机上靠点开面板输入，避免误触改增益。
-  if (isMobile.value) {
+  // 触屏没有滚轮语义：靠点开面板输入，避免误触改增益。
+  if (isMobile.value || isTouch) {
     return
   }
   event.preventDefault()
@@ -469,7 +473,7 @@ function onWheel(event: WheelEvent, input: string, output: string): void {
 }
 
 function onAltClick(event: MouseEvent, input: string, output: string): void {
-  if (isMobile.value) {
+  if (isMobile.value || isTouch) {
     if (longPressFired.value) {
       longPressFired.value = false
       return
@@ -504,8 +508,11 @@ interface SheetState {
 }
 
 const sheet = ref<SheetState | null>(null)
+/** 抽屉里的频率校验：输入时不打扰，失焦/回车（change）才校验。 */
+const sheetHzError = ref<string | null>(null)
 
 function openSheet(input: string, output: string): void {
+  sheetHzError.value = null
   const current = shown(input, output)
   const filter = cellFilter(input, output)
   sheet.value = {
@@ -521,6 +528,13 @@ function openSheet(input: string, output: string): void {
 }
 
 /** 采样率上限校验（菜单与抽屉共用）。 */
+function onSheetHzChange(): void {
+  const target = sheet.value
+  if (target === null) return
+  const text = String(target.hz).trim()
+  sheetHzError.value = text === '' ? null : hzValidationError(Number(text))
+}
+
 function hzValidationError(hz: number): string | null {
   if (!Number.isFinite(hz) || hz <= 0) return t('routingV2.filterInvalidNumber')
   const rate = statusState.data?.format.plan_rate ?? null
@@ -557,6 +571,7 @@ function sheetApply(): void {
     const hz = Number(hzText)
     const problem = hzValidationError(hz)
     if (problem !== null) {
+      sheetHzError.value = problem
       ElMessage.error(problem)
       return
     }
@@ -596,7 +611,7 @@ const longPressFired = ref(false)
 let pressTimer: number | null = null
 
 function onCellPointerDown(event: PointerEvent, input: string, output: string): void {
-  if (!isMobile.value) return
+  if (!isMobile.value && !isTouch) return
   longPressFired.value = false
   cancelLongPress()
   pressTimer = window.setTimeout(() => {
@@ -997,8 +1012,19 @@ onBeforeUnmount(() => {
         </label>
         <label class="sheet-field">
           <span>{{ t('routingV2.freqHz') }}</span>
-          <input v-model="sheet.hz" type="number" min="0" step="any" inputmode="decimal" placeholder="Hz" />
+          <input
+            v-model="sheet.hz"
+            type="number"
+            min="0"
+            step="any"
+            inputmode="decimal"
+            placeholder="Hz"
+            @focus="sheetHzError = null"
+            @change="onSheetHzChange"
+            @blur="onSheetHzChange"
+          />
         </label>
+        <p v-if="sheetHzError !== null" class="field-error" role="alert">{{ sheetHzError }}</p>
         <label class="sheet-field">
           <span>{{ t('routingV2.filterAlgo') }}</span>
           <select v-model="sheet.algo">
@@ -1159,6 +1185,24 @@ onBeforeUnmount(() => {
 }
 
 
+@media (pointer: coarse) {
+  .k-mx-wrap {
+    overflow: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .k-mx th.corner,
+  .k-mx td.rh {
+    transform: translateX(var(--pin, 0px));
+    z-index: 3;
+    background: var(--khaen-panel);
+  }
+  .k-mx tr.child td.c {
+    min-width: 44px;
+    min-height: 44px;
+    touch-action: manipulation;
+  }
+}
+
 @media (max-width: 767px) {
   .routing-v2 {
     padding: 0;
@@ -1228,6 +1272,11 @@ onBeforeUnmount(() => {
   color: var(--khaen-text-secondary);
 }
 
+.field-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--khaen-danger, #f87171);
+}
 .sheet-slider {
   width: 100%;
   height: 44px;

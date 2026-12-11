@@ -292,6 +292,20 @@ const server = createServer(async (request, response) => {
       return
     }
   }
+  // 慢网联调开关（只用于预览）：MOCK_ROUTING_DELAY_MS=1500 让矩阵接口晚回，便于看加载态
+  if (url.pathname === '/api/routing' && request.method === 'GET' && process.env.MOCK_ROUTING_DELAY_MS) {
+    await new Promise((resolve) => setTimeout(resolve, Number(process.env.MOCK_ROUTING_DELAY_MS)))
+  }
+  // 错误态联调开关（只用于预览）：MOCK_ROUTING_500=1 时矩阵接口回 500
+  if (url.pathname === '/api/routing' && request.method === 'GET' && process.env.MOCK_ROUTING_500 === '1') {
+    json(response, { ok: false, error: { code: 'internal_error', message: 'preview: routing fixture unavailable' } }, 500)
+    return
+  }
+  // 空态联调开关（只用于预览）：MOCK_ROUTING_EMPTY=1 时矩阵返回空 inputs/cells
+  if (url.pathname === '/api/routing' && request.method === 'GET' && process.env.MOCK_ROUTING_EMPTY === '1') {
+    json(response, { ...API['/api/routing'], inputs: [], cells: [], version: 1 })
+    return
+  }
   // 只读端点固定返回 fixture；写方法必须落到下面的处理器（否则 POST 会被 GET 睁眼说 200）。
   if ((request.method === 'GET' || request.method === 'HEAD') && url.pathname in API) {
     json(response, API[url.pathname])
