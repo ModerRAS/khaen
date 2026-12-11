@@ -114,7 +114,10 @@ fn snapshot_is_lock_free_and_allocation_free_while_the_block_thread_writes() {
         let mut index = 0u64;
         while !writer_stop.load(Ordering::Relaxed) {
             write_timing(&mut packet, index);
-            let arrival_ns = 1_000_000 + index.wrapping_mul(BLOCK_NS);
+            // 每 16 包一次 4 ms 迟到尖峰（T340）：探针必须有缺口证据，控制器才会真的产生
+            // 调整；否则这个并发测试里的写侧是空转（snapshot.adjustments 恒 0）。
+            let spike_ns = if index % 16 == 8 { 4_000_000 } else { 0 };
+            let arrival_ns = 1_000_000 + index.wrapping_mul(BLOCK_NS) + spike_ns;
             let _ = input.feed_packet_at(&packet, arrival_ns);
             let _ = input.fill_block(&mut block);
             // 每 16 包轮询一次：now_ns 用与到达时刻同一个单调钟的模拟值。

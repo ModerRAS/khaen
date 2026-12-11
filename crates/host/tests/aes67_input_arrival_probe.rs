@@ -1,16 +1,18 @@
-//! 收包到达时刻 → 探针 → 自适应控制的接线测试（T312）。
+//! 收包到达时刻 -> 探针 -> 自适应控制的接线测试（T312，T340 改收敛判据）。
 //!
 //! 覆盖：
-//! - `feed_packet_at` 带到达时刻时探针真的采样，`peek_probe_window` 不消费窗口；
-//! - 控制器从预热（Starting）进入 Running（Steady），产出 Startup/Raise 调整记录；
-//! - 抖动方向：迟到 → 上调（一次到位）；连续平静窗口 + 冷却过后 → 下调一块；
+//! - feed_packet_at 带到达时刻时探针真的采样，peek_probe_window 不消费窗口；
+//! - 预热（Starting）结束后按实测迟到峰值一步抬到缺口（deficit_raise），不再发无意义的
+//!   startup 抬价；抬升后 30 s 驻留内不许再调（dwell_hold），驻留期满才允许第二次抬升；
+//! - 平静窗口 + 300 s 无欠载后才允许下调一块（drain_after_stable），且只降一块；
 //! - fixed 模式：带时刻与不带时刻的块输出逐位相同，且永不产生调整；
-//! - 快照里的 before/after/reason/at_ns 与 stats().adaptive.adjustments 一致。
+//! - 快照里的 before/after/reason/cause/deficit/floor/at_ns 与 stats().adaptive.adjustments 一致。
 //!
 //! 全部合成数据，Windows 本机可跑，不碰真实 socket/组播。
 
 use khaen_aoip_aes67::latency::Reason;
 use khaen_host::aes67_input::{Aes67Input, Aes67InputConfig, BlockStatus, FeedOutcome};
+use khaen_host::input_latency::AdaptiveCause;
 
 const PT: u8 = 98;
 const SSRC: u32 = 0x0bad_cafe;
@@ -22,6 +24,10 @@ const BLOCK_NS: u64 = 2_666_666;
 const ARRIVAL_BASE_NS: u64 = 1_000_000;
 
 /// 自适应配置：2 声道、128 帧块、4 ms 目标（192 帧）、控制器开关打开。
+///
+/// 抖动环容量 = max(4 x 128, 192 + 4 x 128, 512) = 704 -> 1024；控制器上限（环余量约束）
+/// = min(1024 - 4 x 128, 1024 x 3/4, 1536) = **512 帧 = 10.67 ms**。这也是「一步到缺口」
+/// 在生产配置下能到的最大目标（再多要用户点头放大环）。
 fn config(adaptive: bool) -> Aes67InputConfig {
     Aes67InputConfig {
         channels: 2,
@@ -59,7 +65,7 @@ fn timestamp(index: u32) -> u32 {
     1000u32.wrapping_add(index.wrapping_mul(BLOCK as u32))
 }
 
-/// 交错的到达抖动（ns）：正 = 迟到、负 = 早到。周期 6，峰值 ±800 µs。
+/// 交错的到达抖动（ns）：正 = 迟到、负 = 早到。周期 6，峰值 +-800 us。
 fn jitter(index: u32) -> i64 {
     match index % 6 {
         0 => 0,
@@ -95,7 +101,7 @@ fn feed_range(input: &mut Aes67Input, from: u32, count: u32, arrival: impl Fn(u3
 }
 
 #[test]
-fn arrival_timestamps_drive_probe_and_startup_raise() {
+fn arrival_timestamps_drive_probe_and_deficit_raise() {
     let mut input = Aes67Input::new_with_asrc(config(true), None).expect("input");
     // 预热 20 包（第一包触发换流重置：probe_restarted 会把第一个窗口作废）。
     feed_range(&mut input, 0, 20, |index| {
@@ -126,15 +132,20 @@ fn arrival_timestamps_drive_probe_and_startup_raise() {
     let again = input.peek_probe_window().expect("peek 不消费");
     assert_eq!(peek, again);
 
-    // 预热结束（now >= 3 s）后第一个有效窗口：迟到 0.8 ms ⇒ 上调 2 块 = 256 帧。
+    // 预热结束（now >= 3 s）后第一个有效窗口：迟到峰值 0.8 ms =>
+    // ceil(0.8 / 2.667) = 1 块 + 1 块余量 = 2 块 = 256 帧 > 192：一步到 256（deficit_raise）。
     assert!(
         input.poll_adaptive_at(BLOCK as u64, BLOCK_NS, 4_000_000_000),
-        "有效窗口 + 预热结束后必须产出一次调整"
+        "有效窗口 + 预热结束后必须按缺口抬升"
     );
     let snapshot = input.adaptive_snapshot();
-    assert!(!snapshot.starting, "产出调整后控制器已进入 Running");
+    assert!(!snapshot.starting, "决策后控制器已进入稳态");
     assert_eq!(snapshot.adjustments, 1);
     assert_eq!(snapshot.target_frames, 256);
+    assert_eq!(snapshot.floor_frames, 0, "没有欠载证据时 floor 必须是 0");
+    assert!(!snapshot.capped);
+    assert_eq!(snapshot.max_frames, 512, "生产环上限 = 环余量允许的 512 帧");
+    assert_eq!(snapshot.last_decision, "deficit_raise");
     assert_eq!(input.stats().adaptive.adjustments, 1);
     assert_eq!(input.stats().adaptive.target_frames, 256);
     let recent = input.recent_adjustments();
@@ -144,36 +155,53 @@ fn arrival_timestamps_drive_probe_and_startup_raise() {
     assert_eq!(record.after_frames, 256);
     assert_eq!(
         record.reason,
-        Reason::Startup,
-        "预热结束后的第一次决策是 Startup（按观测定初值）"
+        Reason::Raise,
+        "三分类里抬升都是 Raise（startup 不再作为一次事件存在）"
     );
+    assert_eq!(record.cause, AdaptiveCause::DeficitRaise);
+    assert_eq!(record.deficit_frames, 256, "缺口估计 = 2 块");
+    assert_eq!(record.floor_frames, 0);
     assert_eq!(record.at_ns, 4_000_000_000);
     assert_eq!(input.underruns_after_decrease(), 0, "上调不进入下调归因");
 
-    // 进入稳态后再遇到一次 3.5 ms 的**单包**迟到尖峰（T320a 起口径是 p2p）：
-    // 逐包偏差里这次尖峰表现为「本包 +3.000 ms、下一包 −2.667 ms」——下一包的到达时刻
-    // 早于尖峰包，host 的逐包探针用 saturating_sub 把负间隔截成 0，于是偏差 = −1 块，
-    // 所以窗口（20 个样本）p2p = 3.000 − (−2.667) = 5.667 ms
-    // ⇒ ceil(5.667 / 2.6667) = 3 块 + 1 块死区 = 4 块 = **512 帧**（256 → 512，一次到位）。
-    // 旧口径「只用窗口 max」只看到 3.000 ms ⇒ 2 块 + 1 = 3 块 = 384 帧；T320a 换成
-    // p2p（对首包锚点平移不变、把「先早后晚」的摆动也算进抖动跨度）后一致地偏保守一块。
+    // 抬升后 1.1 s 又来一个 3.5 ms 单包尖峰（p2p 会把它放大成 5.667 ms，旧实现会再抬）：
+    // 新实现仍在 30 s 驻留期内，只记 dwell_hold，目标不动 —— 这就是「不许秒级震荡」。
     feed_range(&mut input, 40, 20, |index| {
         let spike = if index == 45 { 3_500_000u64 } else { 0 };
         nominal_arrival(index)
             .saturating_add_signed(jitter(index))
             .saturating_add(spike)
     });
-    assert!(input.poll_adaptive_at(BLOCK as u64, BLOCK_NS, 5_100_000_000));
+    assert!(!input.poll_adaptive_at(BLOCK as u64, BLOCK_NS, 5_100_000_000));
+    let dwell = input.adaptive_snapshot();
+    assert_eq!(dwell.adjustments, 1, "驻留期内不许第二次调整");
+    assert_eq!(dwell.target_frames, 256);
+    assert_eq!(dwell.last_decision, "dwell_hold");
+
+    // 驻留期满（30 s）后遇到 7.4 ms 尖峰（现场 8 分钟一次的那个量级）：
+    // ceil(7.9 / 2.667) = 3 块 + 1 块余量 = 4 块 = 512 帧，一步到缺口。
+    feed_range(&mut input, 60, 20, |index| {
+        let spike = if index == 65 { 7_400_000u64 } else { 0 };
+        nominal_arrival(index)
+            .saturating_add_signed(jitter(index))
+            .saturating_add(spike)
+    });
+    assert!(input.poll_adaptive_at(BLOCK as u64, BLOCK_NS, 34_100_000_000));
     let snapshot = input.adaptive_snapshot();
     assert_eq!(snapshot.adjustments, 2);
     assert_eq!(snapshot.target_frames, 512);
+    assert_eq!(snapshot.last_decision, "deficit_raise");
     let recent = input.recent_adjustments();
-    assert_eq!(recent.len(), 2);
     let raise = recent.as_slice()[1];
     assert_eq!(raise.before_frames, 256);
     assert_eq!(raise.after_frames, 512);
     assert_eq!(raise.reason, Reason::Raise);
-    assert_eq!(raise.at_ns, 5_100_000_000);
+    assert_eq!(raise.cause, AdaptiveCause::DeficitRaise);
+    assert_eq!(raise.at_ns, 34_100_000_000);
+    assert!(
+        raise.at_ns - record.at_ns >= 30_000_000_000,
+        "两次调整之间必须 >= 30 s 驻留"
+    );
 }
 
 #[test]
@@ -182,23 +210,43 @@ fn calm_windows_with_cooldown_lower_one_block() {
     feed_range(&mut input, 0, 20, nominal_arrival);
     assert!(!input.poll_adaptive_at(BLOCK as u64, BLOCK_NS, 1_000_000_000));
     feed_range(&mut input, 20, 20, nominal_arrival);
-    // 预热结束：needed = 死区 1 块 = 128 < 192 ⇒ 目标不变（没有事件），但状态切到 Steady。
+    // 预热结束：needed = 一块余量 = 128 < 192，目标不变（没有事件），但状态切到稳态。
     assert!(!input.poll_adaptive_at(BLOCK as u64, BLOCK_NS, 3_100_000_000));
     let snapshot = input.adaptive_snapshot();
-    assert!(!snapshot.starting, "Startup 之后控制器已在 Running");
+    assert!(!snapshot.starting, "预热结束后控制器已在稳态");
     assert_eq!(snapshot.adjustments, 0, "目标没变就不是一次调整");
     assert_eq!(snapshot.target_frames, 192);
+    assert_eq!(snapshot.last_decision, "stable_hold");
     assert_eq!(input.underruns_after_decrease(), 0);
 
-    // 连续 8 个平静窗口 + 冷却（Startup 在 3.1 s 结束，冷却到 4.1 s）后下调一块。
-    for step in 0..8u32 {
-        feed_range(&mut input, 40 + step * 10, 10, nominal_arrival);
-        let now_ns = 4_200_000_000 + u64::from(step) * 100_000_000;
-        let adjusted = input.poll_adaptive_at(BLOCK as u64, BLOCK_NS, now_ns);
-        if step < 7 {
-            assert!(!adjusted, "平静窗口不足 calm_windows=8 时不允许下调");
+    // 每 100 ms 一拍、每拍喂 1 包（到达时刻按名义值，偏差恒 0）：
+    // 300 s 干净窗口之前一次都不许降；到点后只降一块（192 -> 128）。
+    let mut index = 40u32;
+    let mut step = 0u64;
+    let mut adjustments = Vec::new();
+    loop {
+        let now_ns = 4_200_000_000u64.saturating_add(step.saturating_mul(100_000_000));
+        feed_range(&mut input, index, 1, nominal_arrival);
+        index += 1;
+        if input.poll_adaptive_at(BLOCK as u64, BLOCK_NS, now_ns) {
+            assert_eq!(
+                input.adaptive_snapshot().last_decision,
+                "drain_after_stable",
+                "300 s 干净窗口后的这一次调整只能是证据化下调"
+            );
+            adjustments.push(now_ns);
+        }
+        step += 1;
+        if now_ns > 302_000_000_000 {
+            break;
         }
     }
+    assert_eq!(adjustments.len(), 1, "300 s 干净窗口内只允许降一次");
+    assert!(
+        adjustments[0] >= 301_000_000_000,
+        "干净窗口从启动（1 s）起算 300 s，实际下调时刻 {}",
+        adjustments[0]
+    );
     let snapshot = input.adaptive_snapshot();
     assert_eq!(snapshot.adjustments, 1);
     assert_eq!(snapshot.target_frames, 128, "下调一次只降一块");
@@ -208,7 +256,8 @@ fn calm_windows_with_cooldown_lower_one_block() {
     assert_eq!(record.before_frames, 192);
     assert_eq!(record.after_frames, 128);
     assert_eq!(record.reason, Reason::Lower);
-    assert_eq!(record.at_ns, 4_900_000_000);
+    assert_eq!(record.cause, AdaptiveCause::DrainAfterStable);
+    assert_eq!(record.floor_frames, 0, "没有欠载证据，floor 仍是 0");
 
     // 下调之后的欠载块必须可归因（本环真实数据来源：BlockStatus::Underrun）。
     let mut block = vec![0.0f32; BLOCK * 2];
@@ -261,6 +310,8 @@ fn fixed_mode_is_bit_identical_with_and_without_arrival_timestamps() {
     assert!(!snapshot.starting);
     assert_eq!(snapshot.adjustments, 0);
     assert!(snapshot.recent_adjustments.is_empty());
+    assert_eq!(snapshot.floor_frames, 0);
+    assert_eq!(snapshot.last_decision, "none");
     assert_eq!(without.stats(), with.stats(), "累计统计也必须一致");
 }
 
@@ -280,9 +331,11 @@ fn peek_does_not_consume_the_controller_window() {
     assert_eq!(first.samples, 28);
     // 若 peek 消费了窗口，这次 poll 就拿不到样本、不会产出调整。
     assert!(input.poll_adaptive_at(BLOCK as u64, BLOCK_NS, 4_000_000_000));
-    assert_eq!(input.adaptive_snapshot().adjustments, 1);
+    let snapshot = input.adaptive_snapshot();
+    assert_eq!(snapshot.adjustments, 1);
+    assert_eq!(snapshot.target_frames, 256);
     assert_eq!(
-        input.recent_adjustments().as_slice()[0].reason,
-        Reason::Startup
+        snapshot.recent_adjustments.as_slice()[0].cause,
+        AdaptiveCause::DeficitRaise
     );
 }
