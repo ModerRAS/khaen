@@ -406,7 +406,11 @@ const server = createServer(async (request, response) => {
     if (fixture && Array.isArray(body.cells)) {
       for (const cell of body.cells) {
         const hit = fixture.cells.find((row) => row.in_channel === cell.in_channel && row.out_channel === cell.out_channel)
-        if (hit) Object.assign(hit, cell)
+        if (hit) {
+          Object.assign(hit, cell)
+          if (cell.filter === null) delete hit.filter
+          else if (cell.filter !== undefined) hit.filter = cell.filter
+        }
         else fixture.cells.push(cell)
       }
       fixture.version = (fixture.version ?? 0) + 1

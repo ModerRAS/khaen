@@ -79,6 +79,12 @@ const messages = {
     filterLpf: '低通',
     filterApply: '保存滤波',
     filterClear: '清除滤波',
+    lowCut: '低切',
+    highCut: '高切',
+    freqHz: '频率',
+    setLowCut: '设置低切',
+    setHighCut: '设置高切',
+    filterTwinHint: '对应格子建议用同类型同阶（LR4 配 LR4 才平坦；配 BW4 会在分频点凹）。只提示，不自动改别的格子。',
     roleUnassigned: '未分配',
     readbackMismatch: '回读与预期不一致：{count} 格未按写入生效（daemon 收下了，但回读矩阵不是这个值；草稿已保留，可核对后重试）。'
   },

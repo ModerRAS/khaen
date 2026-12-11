@@ -42,49 +42,65 @@ const error = ref<string | null>(null)
 const applying = ref(false)
 const openStreams = ref(new Set<string>())
 
+/** 交点滤波（daemon 契约 2026-12-11）：kind=low_cut|high_cut，hz，filter_type 与现有 hpf_type 同域。 */
+interface CellFilter {
+  kind: 'low_cut' | 'high_cut'
+  hz: number
+  filter_type: string
+}
+
 interface PendingCell {
   in_channel: string
   out_channel: string
   gain_db: number
   connected: boolean
-  /** 交点滤波（契约待 daemon 定；字段名与类型先按 HPF/LPF 通用名，集中在本文件，契约到手只改这里） */
-  hpf_hz?: number | null
-  hpf_type?: string | null
-  lpf_hz?: number | null
-  lpf_type?: string | null
+  /** undefined = 未动；null = 清除；对象 = 设置 */
+  filter?: CellFilter | null
 }
 
 const FILTER_KINDS = ['LR2', 'LR4', 'LR8', 'BW1', 'BW2', 'BW4', 'BUT6', 'BUT8'] as const
+const FILTER_CACHE_KEY = ['khaen', 'filters', 'v2', 'routing'].join('.')
+const appliedFilters = ref(new Map<string, CellFilter>())
 
-function defaultFilters(): { hpf_hz: number | null; hpf_type: string | null; lpf_hz: number | null; lpf_type: string | null } {
-  return { hpf_hz: null, hpf_type: null, lpf_hz: null, lpf_type: null }
+function readFilter(value: unknown): CellFilter | null {
+  if (typeof value !== 'object' || value === null) return null
+  const record = value as Record<string, unknown>
+  if (record.kind !== 'low_cut' && record.kind !== 'high_cut') return null
+  if (typeof record.hz !== 'number' || !Number.isFinite(record.hz)) return null
+  if (typeof record.filter_type !== 'string' || record.filter_type.length === 0) return null
+  return { kind: record.kind, hz: record.hz, filter_type: record.filter_type }
 }
 
-/** 服务端回显的交点滤波（契约未定期间 daemon 可能没有这些字段，缺省即 null）。 */
-function serverCellFilters(input: string, output: string): { hpf_hz: number | null; hpf_type: string | null; lpf_hz: number | null; lpf_type: string | null } {
+function serverFilter(input: string, output: string): CellFilter | null {
   const hit = matrix.value?.cells.find((cell) => cell.in_channel === input && cell.out_channel === output) as
-    | (Record<string, unknown> & { in_channel?: string; out_channel?: string })
+    | Record<string, unknown>
     | undefined
-  const num = (value: unknown): number | null => (typeof value === 'number' && Number.isFinite(value) ? value : null)
-  const str = (value: unknown): string | null => (typeof value === 'string' && value.length > 0 ? value : null)
-  return {
-    hpf_hz: num(hit?.hpf_hz),
-    hpf_type: str(hit?.hpf_type),
-    lpf_hz: num(hit?.lpf_hz),
-    lpf_type: str(hit?.lpf_type)
-  }
+  return readFilter(hit?.filter)
 }
 
-/**
- * 已应用滤波的本地记录：daemon 尚未给交点滤波契约（字段名待定），
- * 解析层会丢掉未知字段，所以标记暂时靠这份记录；契约到手后改读服务端回显并删掉这段。
- */
-const FILTER_CACHE_KEY = ['khaen', 'filters', 'v1', 'routing'].join('.')
-const appliedFilters = ref(new Map<string, { hpf_hz: number | null; hpf_type: string | null; lpf_hz: number | null; lpf_type: string | null }>())
+/** 交点当前滤波：草稿优先（null=已清除），其次本地已应用记录，最后服务端回显。 */
+function cellFilter(input: string, output: string): CellFilter | null {
+  const key = cellKey(input, output)
+  const draft = pending.value.get(key)
+  if (draft !== undefined && draft.filter !== undefined) return draft.filter
+  return appliedFilters.value.get(key) ?? serverFilter(input, output)
+}
+
+function filterMark(input: string, output: string): string {
+  const filter = cellFilter(input, output)
+  if (filter === null) return ''
+  return (filter.kind === 'low_cut' ? '↓' : '↑') + String(Math.round(filter.hz))
+}
+
+function filterTitle(input: string, output: string): string {
+  const filter = cellFilter(input, output)
+  if (filter === null) return ''
+  return t(filter.kind === 'low_cut' ? 'routingV2.lowCut' : 'routingV2.highCut') + ' ' + String(filter.hz) + ' Hz · ' + filter.filter_type
+}
 
 function persistAppliedFilters(): void {
   try {
-    const rows = [...appliedFilters.value.entries()].map(([key, value]) => [key, value] as const)
+    const rows = [...appliedFilters.value.entries()]
     if (rows.length === 0) window.localStorage.removeItem(FILTER_CACHE_KEY)
     else window.localStorage.setItem(FILTER_CACHE_KEY, JSON.stringify(rows))
   } catch {
@@ -98,42 +114,16 @@ function restoreAppliedFilters(): void {
     if (raw === null) return
     const parsed: unknown = JSON.parse(raw)
     if (!Array.isArray(parsed)) return
-    const next = new Map<string, { hpf_hz: number | null; hpf_type: string | null; lpf_hz: number | null; lpf_type: string | null }>()
+    const next = new Map<string, CellFilter>()
     for (const row of parsed) {
       if (!Array.isArray(row) || typeof row[0] !== 'string') continue
-      const value = row[1] as Record<string, unknown>
-      next.set(row[0], {
-        hpf_hz: typeof value?.hpf_hz === 'number' ? value.hpf_hz : null,
-        hpf_type: typeof value?.hpf_type === 'string' ? value.hpf_type : null,
-        lpf_hz: typeof value?.lpf_hz === 'number' ? value.lpf_hz : null,
-        lpf_type: typeof value?.lpf_type === 'string' ? value.lpf_type : null
-      })
+      const filter = readFilter(row[1])
+      if (filter !== null) next.set(row[0], filter)
     }
     if (next.size > 0) appliedFilters.value = next
   } catch {
     // 坏记录忽略
   }
-}
-
-/** 交点的滤波 = 草稿优先，其次本地已应用记录，最后服务端回显（契约后有值就用它）。 */
-function cellFilters(input: string, output: string): { hpf_hz: number | null; hpf_type: string | null; lpf_hz: number | null; lpf_type: string | null } {
-  const key = cellKey(input, output)
-  const draft = pending.value.get(key)
-  const applied = appliedFilters.value.get(key)
-  const server = serverCellFilters(input, output)
-  return {
-    hpf_hz: draft !== undefined ? draft.hpf_hz ?? null : applied?.hpf_hz ?? server.hpf_hz,
-    hpf_type: draft !== undefined ? draft.hpf_type ?? null : applied?.hpf_type ?? server.hpf_type,
-    lpf_hz: draft !== undefined ? draft.lpf_hz ?? null : applied?.lpf_hz ?? server.lpf_hz,
-    lpf_type: draft !== undefined ? draft.lpf_type ?? null : applied?.lpf_type ?? server.lpf_type
-  }
-}
-
-function filterMark(input: string, output: string): string {
-  const filters = cellFilters(input, output)
-  const hasH = filters.hpf_hz !== null && filters.hpf_hz > 0
-  const hasL = filters.lpf_hz !== null && filters.lpf_hz > 0
-  return hasH && hasL ? 'HP+LP' : hasH ? 'HP' : hasL ? 'LP' : ''
 }
 
 const pending = ref(new Map<string, PendingCell>())
@@ -171,7 +161,7 @@ const DRAFT_KEY = ['khaen', 'draft', 'v1', 'routing'].join('.')
 /** 草稿落 localStorage（仅本地草稿，不代表设备已写）。 */
 function persistDraft(): void {
   try {
-    const cells = [...pending.value.values()].map((cell) => ({ i: cell.in_channel, o: cell.out_channel, g: cell.gain_db, c: cell.connected, h: cell.hpf_hz ?? null, ht: cell.hpf_type ?? null, l: cell.lpf_hz ?? null, lt: cell.lpf_type ?? null }))
+    const cells = [...pending.value.values()].map((cell) => ({ i: cell.in_channel, o: cell.out_channel, g: cell.gain_db, c: cell.connected, f: cell.filter === undefined ? 'keep' : cell.filter }))
     if (cells.length === 0) window.localStorage.removeItem(DRAFT_KEY)
     else window.localStorage.setItem(DRAFT_KEY, JSON.stringify(cells))
   } catch {
@@ -188,9 +178,9 @@ function restoreDraft(): void {
     const next = new Map<string, PendingCell>()
     for (const item of parsed) {
       if (item === null || typeof item !== 'object') continue
-      const c = item as { i?: unknown; o?: unknown; g?: unknown; c?: unknown; h?: unknown; ht?: unknown; l?: unknown; lt?: unknown }
+      const c = item as { i?: unknown; o?: unknown; g?: unknown; c?: unknown; f?: unknown }
       if (typeof c.i !== 'string' || typeof c.o !== 'string' || typeof c.g !== 'number' || typeof c.c !== 'boolean') continue
-      next.set(cellKey(c.i, c.o), { in_channel: c.i, out_channel: c.o, gain_db: c.g, connected: c.c, hpf_hz: typeof c.h === 'number' ? c.h : null, hpf_type: typeof c.ht === 'string' ? c.ht : null, lpf_hz: typeof c.l === 'number' ? c.l : null, lpf_type: typeof c.lt === 'string' ? c.lt : null })
+      next.set(cellKey(c.i, c.o), { in_channel: c.i, out_channel: c.o, gain_db: c.g, connected: c.c, filter: c.f === 'keep' ? undefined : readFilter(c.f) })
     }
     if (next.size > 0) pending.value = next
   } catch {
@@ -203,13 +193,11 @@ function markDraft(next: PendingCell): void {
   const key = cellKey(next.in_channel, next.out_channel)
   const previous = copy.get(key)
   copy.set(key, {
-    ...defaultFilters(),
-    ...(previous ?? {}),
-    ...next,
     in_channel: next.in_channel,
     out_channel: next.out_channel,
     gain_db: next.gain_db,
-    connected: next.connected
+    connected: next.connected,
+    filter: next.filter !== undefined ? next.filter : previous?.filter
   })
   pending.value = copy
   persistDraft()
@@ -377,13 +365,16 @@ const changeItems = computed(() => {
       from: before.connected ? `${(before.gain ?? 0).toFixed(1)} dB` : t('routingV2.unconnected'),
       to: cell.connected ? `${cell.gain_db.toFixed(1)} dB` : t('routingV2.unconnected')
     })
-    const where = outLabel
-    const hz = (value: number | null | undefined): string => (value === null || value === undefined || value <= 0 ? t('common.dash') : String(value) + ' Hz')
-    if ((cell.hpf_hz ?? null) !== null) {
-      items.push({ key: key + '.hpf', label: where + ' · ' + t('routingV2.filterHpf'), from: t('common.dash'), to: hz(cell.hpf_hz) + (cell.hpf_type === null || cell.hpf_type === undefined ? '' : ' · ' + cell.hpf_type) })
-    }
-    if ((cell.lpf_hz ?? null) !== null) {
-      items.push({ key: key + '.lpf', label: where + ' · ' + t('routingV2.filterLpf'), from: t('common.dash'), to: hz(cell.lpf_hz) + (cell.lpf_type === null || cell.lpf_type === undefined ? '' : ' · ' + cell.lpf_type) })
+    if (cell.filter !== undefined) {
+      const before = serverFilter(cell.in_channel, cell.out_channel)
+      const describe = (value: CellFilter | null): string =>
+        value === null
+          ? t('common.dash')
+          : (value.kind === 'low_cut' ? t('routingV2.lowCut') : t('routingV2.highCut')) + ' ' + String(value.hz) + ' Hz · ' + value.filter_type
+      const same = JSON.stringify(before) === JSON.stringify(cell.filter)
+      if (!same) {
+        items.push({ key: key + '.filter', label: outLabel, from: describe(before), to: describe(cell.filter) })
+      }
     }
   }
   return items
@@ -515,69 +506,10 @@ function clamp(value: number): number {
   return Math.min(0, Math.max(-60, Math.round(value * 10) / 10))
 }
 
-const menuHpf = ref('')
-const menuHpfType = ref('')
-const menuLpf = ref('')
-const menuLpfType = ref('')
-
 function onContextMenu(event: MouseEvent, input: string, output: string): void {
   event.preventDefault()
   menu.value = { x: event.clientX, y: event.clientY, input, output }
-  const filters = cellFilters(input, output)
-  menuHpf.value = filters.hpf_hz === null ? '' : String(filters.hpf_hz)
-  menuHpfType.value = filters.hpf_type ?? ''
-  menuLpf.value = filters.lpf_hz === null ? '' : String(filters.lpf_hz)
-  menuLpfType.value = filters.lpf_type ?? ''
-}
-
-/** 右键菜单里保存交点滤波：低切必须小于低通；空=不启用。 */
-function menuSaveFilters(): void {
-  const target = menu.value
-  if (target === null) return
-  const read = (raw: string | number): number | null => {
-    const text = typeof raw === 'number' ? String(raw) : raw.trim()
-    if (text === '') return null
-    const value = Number(text)
-    return Number.isFinite(value) && value >= 0 ? value : Number.NaN
-  }
-  const hpf = read(menuHpf.value)
-  const lpf = read(menuLpf.value)
-  if (Number.isNaN(hpf) || Number.isNaN(lpf)) {
-    ElMessage.error(t('routingV2.filterInvalidNumber'))
-    return
-  }
-  if (hpf !== null && lpf !== null && hpf > 0 && lpf > 0 && hpf >= lpf) {
-    ElMessage.error(t('routingV2.filterInvalid'))
-    return
-  }
-  const current = shown(target.input, target.output)
-  const existing = pending.value.get(cellKey(target.input, target.output))
-  markDraft({
-    in_channel: target.input,
-    out_channel: target.output,
-    gain_db: current.gain ?? 0,
-    connected: current.connected,
-    hpf_hz: hpf,
-    hpf_type: menuHpfType.value === '' ? null : menuHpfType.value,
-    lpf_hz: lpf,
-    lpf_type: menuLpfType.value === '' ? null : menuLpfType.value,
-    ...(existing === undefined ? {} : {})
-  })
-  menu.value = null
-}
-
-function menuClearFilters(): void {
-  const target = menu.value
-  if (target === null) return
-  const current = shown(target.input, target.output)
-  markDraft({
-    in_channel: target.input,
-    out_channel: target.output,
-    gain_db: current.gain ?? 0,
-    connected: current.connected,
-    ...defaultFilters()
-  })
-  menu.value = null
+  openMenuFilterState()
 }
 
 function closeMenu(): void {
@@ -598,6 +530,52 @@ function menuSetGain(gain: number): void {
   menu.value = null
   if (target === null) return
   markDraft({ in_channel: target.input, out_channel: target.output, gain_db: gain, connected: true })
+}
+
+const menuHz = ref<string>('')
+const menuType = ref<string>('LR4')
+
+function openMenuFilterState(): void {
+  const target = menu.value
+  if (target === null) return
+  const filter = cellFilter(target.input, target.output)
+  menuHz.value = filter === null ? '' : String(filter.hz)
+  menuType.value = filter === null ? 'LR4' : filter.filter_type
+}
+
+/** 右键菜单「设置低切 / 设置高切」：只提示类型要配对，不自动改别的格子。 */
+function menuApplyFilter(kind: 'low_cut' | 'high_cut'): void {
+  const target = menu.value
+  if (target === null) return
+  const hz = Number(menuHz.value)
+  if (!Number.isFinite(hz) || hz <= 0) {
+    ElMessage.error(t('routingV2.filterInvalidNumber'))
+    return
+  }
+  const current = shown(target.input, target.output)
+  markDraft({
+    in_channel: target.input,
+    out_channel: target.output,
+    gain_db: current.gain ?? 0,
+    connected: current.connected,
+    filter: { kind, hz, filter_type: menuType.value }
+  })
+  menu.value = null
+  ElMessage.info(t('routingV2.filterTwinHint'))
+}
+
+function menuClearFilter(): void {
+  const target = menu.value
+  if (target === null) return
+  const current = shown(target.input, target.output)
+  markDraft({
+    in_channel: target.input,
+    out_channel: target.output,
+    gain_db: current.gain ?? 0,
+    connected: current.connected,
+    filter: null
+  })
+  menu.value = null
 }
 
 /* ------------------------------------------------------------- 数据 */
@@ -640,15 +618,12 @@ async function apply(): Promise<boolean> {
   lastApplyError.value = null
   applying.value = true
   try {
-    const delta: Array<RoutingCell & { hpf_hz?: number | null; hpf_type?: string | null; lpf_hz?: number | null; lpf_type?: string | null }> = drafts.map((cell) => ({
+    const delta: Array<RoutingCell & { filter?: CellFilter | null }> = drafts.map((cell) => ({
       in_channel: cell.in_channel,
       out_channel: cell.out_channel,
       gain_db: cell.gain_db,
       connected: cell.connected,
-      hpf_hz: cell.hpf_hz ?? null,
-      hpf_type: cell.hpf_type ?? null,
-      lpf_hz: cell.lpf_hz ?? null,
-      lpf_type: cell.lpf_type ?? null
+      ...(cell.filter === undefined ? {} : { filter: cell.filter })
     }))
     await writeCellsRebase(client, delta, {
       requestId: (attempt) => requestId('apply-a' + attempt)
@@ -666,13 +641,10 @@ async function apply(): Promise<boolean> {
       return false
     }
     for (const draft of drafts) {
+      if (draft.filter === undefined) continue
       const key = cellKey(draft.in_channel, draft.out_channel)
-      appliedFilters.value.set(key, {
-        hpf_hz: draft.hpf_hz ?? null,
-        hpf_type: draft.hpf_type ?? null,
-        lpf_hz: draft.lpf_hz ?? null,
-        lpf_type: draft.lpf_type ?? null
-      })
+      if (draft.filter === null) appliedFilters.value.delete(key)
+      else appliedFilters.value.set(key, draft.filter)
     }
     persistAppliedFilters()
     clearDraft()
@@ -813,7 +785,7 @@ onBeforeUnmount(() => {
                     @wheel="onWheel($event, input.id, column.id)"
                     @contextmenu="onContextMenu($event, input.id, column.id)"
                   >
-                    <span v-if="filterMark(input.id, column.id) !== ''" class="fmark" :title="filterMark(input.id, column.id)">{{ filterMark(input.id, column.id) }}</span>
+                    <span v-if="filterMark(input.id, column.id) !== ''" class="fmark" :title="filterTitle(input.id, column.id)">{{ filterMark(input.id, column.id) }}</span>
                     <b v-if="shown(input.id, column.id).connected" :class="{ n: (shown(input.id, column.id).gain ?? 0) <= -60 }">
                       {{ gainText(shown(input.id, column.id).gain, shown(input.id, column.id).connected) }}
                     </b>
@@ -859,16 +831,17 @@ onBeforeUnmount(() => {
       @click.stop
     >
       <div class="ctxfilter">
-        <div class="row"><span>{{ t('routingV2.filterHpf') }}</span>
-          <input v-model="menuHpf" type="number" min="0" step="1" placeholder="Hz" />
-          <select v-model="menuHpfType"><option value="">—</option><option v-for="kind in FILTER_KINDS" :key="kind" :value="kind">{{ kind }}</option></select>
+        <div class="row">
+          <span>{{ t('routingV2.freqHz') }}</span>
+          <input v-model="menuHz" type="number" min="0" step="1" placeholder="Hz" />
+          <select v-model="menuType"><option v-for="kind in FILTER_KINDS" :key="kind" :value="kind">{{ kind }}</option></select>
         </div>
-        <div class="row"><span>{{ t('routingV2.filterLpf') }}</span>
-          <input v-model="menuLpf" type="number" min="0" step="1" placeholder="Hz" />
-          <select v-model="menuLpfType"><option value="">—</option><option v-for="kind in FILTER_KINDS" :key="kind" :value="kind">{{ kind }}</option></select>
+        <div class="row actions">
+          <button type="button" @click="menuApplyFilter('low_cut')">{{ t('routingV2.setLowCut') }}</button>
+          <button type="button" @click="menuApplyFilter('high_cut')">{{ t('routingV2.setHighCut') }}</button>
+          <button type="button" @click="menuClearFilter">{{ t('routingV2.filterClear') }}</button>
         </div>
-        <button type="button" class="primary" @click="menuSaveFilters">{{ t('routingV2.filterApply') }}</button>
-        <button type="button" @click="menuClearFilters">{{ t('routingV2.filterClear') }}</button>
+        <p class="hint">{{ t('routingV2.filterTwinHint') }}</p>
       </div>
       <button type="button" @click="menuDisconnect">{{ t('routingV2.menuDisconnect') }}</button>
       <button type="button" @click="menuSetGain(0)">{{ t('routingV2.menuZero') }}</button>
@@ -881,10 +854,13 @@ onBeforeUnmount(() => {
 <style scoped>
 .fmark { position: absolute; top: 2px; right: 3px; font-size: 9px; line-height: 1; padding: 1px 3px; border-radius: 4px; background: var(--khaen-chip); color: var(--khaen-accent); }
 .c { position: relative; }
-.ctxfilter { border-top: 1px solid var(--khaen-line); margin-top: 4px; padding-top: 4px; display: grid; gap: 4px; }
+.ctxfilter { border-top: 1px solid var(--khaen-line); margin-top: 4px; padding-top: 4px; display: grid; gap: 4px; max-width: 260px; }
 .ctxfilter .row { display: flex; align-items: center; gap: 4px; }
-.ctxfilter .row span { min-width: 48px; font-size: 11px; color: var(--khaen-muted); }
-.ctxfilter input, .ctxfilter select { width: 64px; background: var(--khaen-chip); color: var(--khaen-text); border: 1px solid var(--khaen-line); border-radius: 4px; font-size: 11px; padding: 2px 4px; }
+.ctxfilter .row span { min-width: 40px; font-size: 11px; color: var(--khaen-muted); }
+.ctxfilter input, .ctxfilter select { width: 70px; background: var(--khaen-chip); color: var(--khaen-text); border: 1px solid var(--khaen-line); border-radius: 4px; font-size: 11px; padding: 2px 4px; }
+.ctxfilter .actions { flex-wrap: wrap; }
+.ctxfilter .actions button { background: var(--khaen-chip); color: var(--khaen-text); border: 1px solid var(--khaen-line); border-radius: 4px; font-size: 11px; padding: 2px 6px; cursor: pointer; }
+.ctxfilter .hint { margin: 0; font-size: 10px; color: var(--khaen-muted); line-height: 1.3; }
 .routing-v2 {
   display: flex;
   flex-direction: column;
