@@ -92,6 +92,8 @@ fn run(args: &[String]) -> i32 {
         "music" => cmd_music(&args[1..]),
         "decay" => cmd_decay(&args[1..]),
         "banddecay" => cmd_banddecay(&args[1..]),
+        "abkick" => cmd_abkick(&args[1..]),
+        "modelerr" => cmd_modelerr(&args[1..]),
         "music-ab" => cmd_music_ab(&args[1..]),
         "lab" => khaen_sound_lab::run(&args[1..]),
         "-h" | "--help" | "help" => {
@@ -727,6 +729,130 @@ fn cmd_music_ab(args: &[String]) -> i32 {
     } else {
         2
     }
+}
+
+/// 模型误差：实测录音 vs 按 plant 预测的麦克风信号，逐带给增益/相位/相干（只读文件）。
+fn cmd_modelerr(args: &[String]) -> i32 {
+    let (Some(wav), Some(rec), Some(plants)) = (
+        opt(args, "--wav"),
+        opt(args, "--rec"),
+        opt(args, "--plants"),
+    ) else {
+        eprintln!("用法: khaen-sound modelerr --wav <22ch播放文件> --rec <umik.raw> --plants <DIR> [--rec-skip 1.0]");
+        return 2;
+    };
+    let skip = opt_f64(args, "--rec-skip", 1.0);
+    let chs = match khaen_sound_lab::io::read_wav24_multi(std::path::Path::new(wav)) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("读不了 {wav}: {e}");
+            return 2;
+        }
+    };
+    let lanes = [0usize, 1, 2, 3, 7];
+    let drives: Vec<Vec<f64>> = lanes.iter().filter_map(|c| chs.get(*c).cloned()).collect();
+    if drives.len() != 5 {
+        eprintln!("播放文件缺 lane 通道（需要 ch0/1/2/3/7）");
+        return 2;
+    }
+    let mut ps = Vec::new();
+    for j in 0..5 {
+        let cand = [
+            format!("{plants}/plants/plant_{j}.f64"),
+            format!("{plants}/plant_{j}.f64"),
+        ];
+        let p = cand
+            .iter()
+            .map(std::path::PathBuf::from)
+            .find(|p| p.exists());
+        match p.and_then(|p| khaen_sound_lab::io::read_f64(&p).ok()) {
+            Some(v) => ps.push(v),
+            None => {
+                eprintln!("读不到 plant_{j}");
+                return 2;
+            }
+        }
+    }
+    let mut r = match raw_mono(std::path::Path::new(rec)) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("读不了 {rec}: {e}");
+            return 2;
+        }
+    };
+    let sk = ((skip * 48_000.0) as usize).min(r.len());
+    r = r[sk..].to_vec();
+    let rows = khaen_sound_lab::bands::model_error(&drives, &ps, &r, 48_000.0);
+    println!(
+        "{:>7} {:>12} {:>12} {:>10}",
+        "带Hz", "增益误差dB", "相位误差°", "相干"
+    );
+    for x in rows {
+        println!(
+            "{:>7.0} {:>12.1} {:>12.1} {:>10.2}",
+            x.center_hz, x.gain_err_db, x.phase_err_deg, x.coherence
+        );
+    }
+    println!("增益误差>0 = 实测比预测响；相位误差大 = 抵消会变成反相加能量；相干低 = 模型结构不对");
+    0
+}
+
+/// 源文件触发的 A/B 拖尾对比：同一批 kick 在 OFF/ON 两版录音里的衰减（只读文件）。
+fn cmd_abkick(args: &[String]) -> i32 {
+    let (Some(src), Some(off), Some(on)) =
+        (opt(args, "--src"), opt(args, "--off"), opt(args, "--on"))
+    else {
+        eprintln!("用法: khaen-sound abkick --src <源WAV> --off <off录音.raw> --on <on录音.raw> [--drop 20]");
+        return 2;
+    };
+    let drop = opt_f64(args, "--drop", 20.0);
+    let mk_src = |p: &str| -> Result<Vec<f64>, String> {
+        let chs = khaen_sound_lab::io::read_wav24_multi(std::path::Path::new(p))
+            .map_err(|e| e.to_string())?;
+        let n = chs.first().map(|c| c.len()).unwrap_or(0);
+        Ok((0..n)
+            .map(|i| chs.iter().map(|c| c[i]).sum::<f64>() / chs.len().max(1) as f64)
+            .collect())
+    };
+    let s = match mk_src(src) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("读不了 {src}: {e}");
+            return 2;
+        }
+    };
+    let (a, b) = match (
+        raw_mono(std::path::Path::new(off)),
+        raw_mono(std::path::Path::new(on)),
+    ) {
+        (Ok(a), Ok(b)) => (a, b),
+        _ => {
+            eprintln!("读不了录音");
+            return 2;
+        }
+    };
+    let rows = khaen_sound_lab::bands::triggered(&s, &a, &b, 48_000.0, drop);
+    println!(
+        "{:>6} {:>6} {:>9} {:>9} {:>9} {:>11} {:>11} {:>9}",
+        "带Hz", "kick", "源t20", "OFF t20", "ON t20", "OFFΔ(配对)", "ONΔ(配对)", "ON优势"
+    );
+    for r in rows {
+        println!(
+            "{:>6.0} {:>6} {:>6.0}ms {:>6.0}ms {:>6.0}ms {:>8.0}ms {:>8.0}ms {:>6.0}ms",
+            r.center_hz,
+            r.events,
+            r.src_ms,
+            r.off_ms,
+            r.on_ms,
+            r.d_off_ms,
+            r.d_on_ms,
+            r.d_off_ms - r.d_on_ms
+        );
+    }
+    println!(
+        "Δ(配对) = 同一次 kick 的「录音 t20 − 源 t20」中位数；ON优势 >0 表示支援后房间少拖了这么多"
+    );
+    0
 }
 
 /// 逐频带、逐次 kick 的衰减时间：支援开没开，鼓点尾巴差多少（只读文件，不出声）。

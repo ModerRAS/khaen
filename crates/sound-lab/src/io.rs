@@ -299,7 +299,11 @@ pub fn read_wav24_multi(path: impl AsRef<Path>) -> Result<Vec<Vec<f64>>> {
         pos = body + sz + (sz & 1);
     }
     if fmt_tag != 1 {
-        bail!("{} 的 fmt={}，只支持 PCM(1)/EXTENSIBLE-PCM", p.display(), fmt_tag);
+        bail!(
+            "{} 的 fmt={}，只支持 PCM(1)/EXTENSIBLE-PCM",
+            p.display(),
+            fmt_tag
+        );
     }
     if bits != 24 {
         bail!("{} 是 {} bit，只支持 24 bit", p.display(), bits);

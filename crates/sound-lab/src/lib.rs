@@ -24,15 +24,15 @@
 //!
 //! 数值口径以 lowlab（本地实验区，不入库）为准，验收基线见 cli::SELFCHECK。
 
+pub mod bands;
 pub mod bench;
 pub mod cfg;
 pub mod cli;
+pub mod decay;
 pub mod design;
 pub mod dsp;
 pub mod io;
 pub mod metrics;
-pub mod bands;
-pub mod decay;
 pub mod music;
 pub mod report;
 
