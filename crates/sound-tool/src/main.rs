@@ -43,7 +43,10 @@ fn usage() {
   khaen-sound status                           看今日已用配额
   khaen-sound play <WAV> [--device DEV] [--dry-run]
   khaen-sound measure --wav <WAV> --out <DIR> --tag <NAME>
-                      [--lead 2.5] [--tail 3.5] [--dry-run]
+                      [--lead 2.5] [--tail 3.5] [--gain-db 0] [--dry-run]
+  khaen-sound campaign [--wav-dir DIR] [--out DIR] [--schemes a,b,c]
+                       [--gain-db 0] [--pause 3] [--runsheet JSON]
+                       （一次跑完整套方案：逐条 measure + 末尾自动 bench-compare）
   khaen-sound log [--since YYYY-MM-DD] [--last N]
 
 规则（编译进二进制，无法用环境变量放宽）:
@@ -68,6 +71,7 @@ fn run(args: &[String]) -> i32 {
         "log" => cmd_log(&args[1..]),
         "play" => cmd_play(&args[1..]),
         "measure" => cmd_measure(&args[1..]),
+        "campaign" => cmd_campaign(&args[1..]),
         "lab" => khaen_sound_lab::run(&args[1..]),
         "-h" | "--help" | "help" => {
             usage();
@@ -369,6 +373,9 @@ fn cmd_measure(args: &[String]) -> i32 {
     let dry = flag(args, "--dry-run");
     let out_dev = opt(args, "--device").unwrap_or(DEFAULT_OUT_DEV);
     let mic_dev = opt(args, "--mic").unwrap_or(DEFAULT_MIC_DEV);
+    // 播放增益：负值衰减。放在这里而不是让调用方另外生成文件——
+    // 2026-12-12 那次用 Python 改文件，既算错过也进不了审计。
+    let gain_db = opt_f64(args, "--gain-db", 0.0);
 
     let w = match wav::read(std::path::Path::new(wavp)) {
         Ok(w) => w,
@@ -406,6 +413,17 @@ fn cmd_measure(args: &[String]) -> i32 {
         return deny(wavp, &d);
     }
     let _ = std::fs::create_dir_all(outdir);
+    let tmp_play = std::path::Path::new(outdir).join(format!(".gain_{tag}.wav"));
+    let play_path: String = if gain_db.abs() > 1e-9 {
+        if let Err(e) = w.write_with_gain(&tmp_play, gain_db) {
+            eprintln!("写不了带增益的播放文件: {e}");
+            return 2;
+        }
+        tmp_play.display().to_string()
+    } else {
+        wavp.to_string()
+    };
+    println!("  播放增益 {gain_db:+.2} dB");
     let mic_path = std::path::Path::new(outdir).join(format!("{tag}_umik.raw"));
     let out_path = std::path::Path::new(outdir).join(format!("{tag}_motu.raw"));
 
@@ -447,7 +465,15 @@ fn cmd_measure(args: &[String]) -> i32 {
     std::thread::sleep(std::time::Duration::from_secs_f64(lead));
     let play = Command::new("aplay")
         .args([
-            "-D", out_dev, "-f", "S24_3LE", "-c", "22", "-r", "48000", wavp,
+            "-D",
+            out_dev,
+            "-f",
+            "S24_3LE",
+            "-c",
+            "22",
+            "-r",
+            "48000",
+            play_path.as_str(),
         ])
         .status();
     let mut ok = matches!(&play, Ok(s) if s.success());
@@ -472,8 +498,21 @@ fn cmd_measure(args: &[String]) -> i32 {
             Err(e) => println!("  \"{name}\": {{\"error\": \"{e}\"}},"),
         }
     }
+    println!("  \"gain_db\": {gain_db},");
+    if let Ok((peak, _clip, noise)) = raw_stats(&mic_path, lead) {
+        let pk = norm_to_dbfs(peak);
+        println!("  \"mic_peak_dbfs\": {pk:.2},");
+        println!("  \"mic_peak_spl\": {:.1},", dbfs_to_spl(pk));
+        println!(
+            "  \"mic_noise_spl\": {:.1},",
+            dbfs_to_spl(norm_to_dbfs(noise))
+        );
+    }
     println!("  \"planned_s\": {run_s:.3}");
     println!("}}");
+    if gain_db.abs() > 1e-9 {
+        let _ = std::fs::remove_file(&tmp_play);
+    }
     let _ = audit.append(
         "measure",
         tag,
@@ -484,6 +523,148 @@ fn cmd_measure(args: &[String]) -> i32 {
     } else {
         2
     }
+}
+
+/// 一次跑完整套方案：逐条 measure，末尾自动 bench-compare。
+///
+/// 存在理由（2026-12-12）：窗口里靠 Bash 循环调 measure，变量名写错（`$s_q27`）
+/// 就连错 7 次、一条录音都没落地；而脚本失败时看起来像"跑过了"。
+/// 整条测量链放进二进制：方案列表、增益、间隔、汇总和对比表都由 Rust 负责。
+fn cmd_campaign(args: &[String]) -> i32 {
+    let wav_dir = opt(args, "--wav-dir").unwrap_or("/var/lib/khaen/lab");
+    let out = opt(args, "--out").unwrap_or("/var/lib/khaen/lab/rec");
+    let gain_db = opt_f64(args, "--gain-db", 0.0);
+    let pause = opt_f64(args, "--pause", 3.0);
+    let default_order =
+        "baseline-nosupport,joint-pl-100,joint-global-100,joint-pl-200,joint-pl-partial,joint-pl-4lane,joint-pl-64";
+    let schemes: Vec<String> = opt(args, "--schemes")
+        .unwrap_or(default_order)
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let runsheet = opt(args, "--runsheet")
+        .map(String::from)
+        .unwrap_or_else(|| format!("{wav_dir}/runsheet.json"));
+
+    println!(
+        "campaign: {} 个方案，增益 {gain_db:+.2} dB，录音 → {out}",
+        schemes.len()
+    );
+    let mut rows: Vec<(String, f64, f64, f64)> = Vec::new();
+    let mut failed = 0;
+    for (i, s) in schemes.iter().enumerate() {
+        let wav = format!("{wav_dir}/play_{s}.wav");
+        if !std::path::Path::new(&wav).exists() {
+            eprintln!("  [{}/{}] {s}: 缺文件 {wav}", i + 1, schemes.len());
+            failed += 1;
+            continue;
+        }
+        println!("  [{}/{}] {s}", i + 1, schemes.len());
+        let sub: Vec<String> = vec![
+            "--wav".into(),
+            wav,
+            "--out".into(),
+            out.to_string(),
+            "--tag".into(),
+            s.clone(),
+            "--gain-db".into(),
+            format!("{gain_db}"),
+        ];
+        if cmd_measure(&sub) != 0 {
+            failed += 1;
+            continue;
+        }
+        let mic = std::path::Path::new(out).join(format!("{s}_umik.raw"));
+        if let Ok((peak, _c, noise)) = raw_stats(&mic, 2.4) {
+            rows.push((
+                s.clone(),
+                norm_to_dbfs(peak),
+                norm_to_dbfs(noise),
+                peak as f64,
+            ));
+        }
+        if (i + 1) < schemes.len() && pause > 0.0 {
+            std::thread::sleep(std::time::Duration::from_secs_f64(pause));
+        }
+    }
+    println!("\n方案                       麦克风峰值     峰值 SPL    底噪 SPL");
+    for (s, pk, ns, _) in &rows {
+        println!(
+            "{s:26} {pk:9.1} dBFS {:.1} dB {:.1} dB",
+            dbfs_to_spl(*pk),
+            dbfs_to_spl(*ns)
+        );
+    }
+    // 末尾给对比表：缺录音的步骤会标 NOT_RUN，不猜不插值。
+    let cmp_args: Vec<String> = vec![
+        "bench-compare".into(),
+        "--runsheet".into(),
+        runsheet,
+        "--dir".into(),
+        out.to_string(),
+    ];
+    let rc = khaen_sound_lab::run(&cmp_args);
+    if failed > 0 {
+        eprintln!("{failed} 个方案没跑成");
+        return 2;
+    }
+    rc
+}
+
+/// 声压级口径：SPL = dBFS + 112.2 + SensFactor（同 khaen-calibration::measure，
+/// 本机 UMIK SensFactor = −0.011；两处常数改动必须同步）。
+const SPL_OFFSET_DB: f64 = 112.2;
+const UMIK_SENS_FACTOR_DB: f64 = -0.011;
+
+fn dbfs_to_spl(dbfs: f64) -> f64 {
+    dbfs + SPL_OFFSET_DB + UMIK_SENS_FACTOR_DB
+}
+
+fn norm_to_dbfs(v: f32) -> f64 {
+    20.0 * (v.max(1e-20) as f64).log10()
+}
+
+/// 裸 24bit 小端（2 声道）的峰值、是否削顶、以及前导静音段的 RMS。
+///
+/// 底噪是判断"这个电平下 EDC 还能不能测"的唯一依据：
+/// 2026-12-12 用 Python 算过一次，用户要求这类统计也留在 Rust 里。
+fn raw_stats(path: &std::path::Path, lead_s: f64) -> Result<(f32, bool, f32), String> {
+    let b = std::fs::read(path).map_err(|e| e.to_string())?;
+    let n = b.len() / 3 * 3;
+    let lead_bytes = ((lead_s * 48_000.0) as usize * 2 * 3).min(n);
+    let mut peak: i32 = 0;
+    let mut clip = 0usize;
+    let mut acc = 0f64;
+    let mut cnt = 0usize;
+    let mut i = 0;
+    while i < n {
+        let raw = (b[i] as i32) | ((b[i + 1] as i32) << 8) | ((b[i + 2] as i32) << 16);
+        let v = if raw & 0x80_0000 != 0 {
+            raw - (1 << 24)
+        } else {
+            raw
+        };
+        let a = v.abs();
+        if a > peak {
+            peak = a;
+        }
+        if a >= 8_380_000 {
+            clip += 1;
+        }
+        if i < lead_bytes {
+            let x = v as f64 / 8_388_608.0;
+            acc += x * x;
+            cnt += 1;
+        }
+        i += 3;
+    }
+    let rms = if cnt > 0 {
+        (acc / cnt as f64).sqrt()
+    } else {
+        0.0
+    };
+    Ok((peak as f32 / 8_388_608.0, clip > 0, rms as f32))
 }
 
 /// 裸 24bit 小端的峰值与是否削顶（只用于 measure 的快速自检）。

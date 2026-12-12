@@ -161,6 +161,53 @@ pub fn read(path: &std::path::Path) -> Result<WavInfo, String> {
     })
 }
 
+impl WavInfo {
+    /// 按增益改写成新的 WAV 文件（只缩放 data 块里的样本，头部原样保留）。
+    ///
+    /// 为什么在这里：2026-12-12 我在测量窗口里用 Python 脚本给渲染文件做衰减，
+    /// 用户明确要求整条工具链不许再有脚本（"用 Rust 既不会有 Bash 的问题，也不会有 PY 的问题"）。
+    /// 衰减是测量链的一环——算错一档就是 5 dB 的声压级误差，必须由 Rust 一次算准、可复核。
+    pub fn write_with_gain(&self, out: &std::path::Path, gain_db: f64) -> std::io::Result<()> {
+        let nbytes = (self.bits as usize) / 8;
+        if nbytes != 2 && nbytes != 3 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("只支持 16/24 bit 整数 PCM，实际 {} bit", self.bits),
+            ));
+        }
+        let g = 10f64.powf(gain_db / 20.0);
+        let full: f64 = if nbytes == 3 { 8_388_608.0 } else { 32_768.0 };
+        let hi = full - 1.0;
+        let mut bytes = self.bytes.clone();
+        let mut i = self.data_offset;
+        while i + nbytes <= bytes.len() {
+            let v: i64 = if nbytes == 3 {
+                let raw = (bytes[i] as i64)
+                    | ((bytes[i + 1] as i64) << 8)
+                    | ((bytes[i + 2] as i64) << 16);
+                if raw & 0x80_0000 != 0 {
+                    raw - (1 << 24)
+                } else {
+                    raw
+                }
+            } else {
+                i16::from_le_bytes([bytes[i], bytes[i + 1]]) as i64
+            };
+            let s = ((v as f64) * g).round().clamp(-full, hi) as i64;
+            if nbytes == 3 {
+                let u = (s & 0xFF_FFFF) as u32;
+                bytes[i] = (u & 0xFF) as u8;
+                bytes[i + 1] = ((u >> 8) & 0xFF) as u8;
+                bytes[i + 2] = ((u >> 16) & 0xFF) as u8;
+            } else {
+                bytes[i..i + 2].copy_from_slice(&(s as i16).to_le_bytes());
+            }
+            i += nbytes;
+        }
+        std::fs::write(out, &bytes)
+    }
+} // impl WavInfo
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,6 +285,26 @@ mod tests {
         let run = w.longest_run_s(0.02, 0.01);
         assert!((run - 5.0).abs() < 0.05, "应为 5 s，实际 {run}");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn gain_scaling_is_exact() {
+        let rate = 48_000u32;
+        let s = vec![8_000_000i32; 480];
+        let p = std::env::temp_dir().join("khaen_sound_gain_in.wav");
+        std::fs::write(&p, make_wav(&s, 1, rate)).unwrap();
+        let w = read(&p).unwrap();
+        let q = std::env::temp_dir().join("khaen_sound_gain_out.wav");
+        w.write_with_gain(&q, -20.0).unwrap();
+        let back = read(&q).unwrap();
+        let d = 20.0 * ((back.peak_abs() / w.peak_abs()) as f64).log10();
+        assert!((d + 20.0).abs() < 0.01, "应衰减 20 dB，实际 {d:.3}");
+        // +20 dB 会撞顶：必须夹住，不能回绕成负峰
+        w.write_with_gain(&q, 20.0).unwrap();
+        let back = read(&q).unwrap();
+        assert!(back.peak_abs() <= 1.0 && back.peak_abs() > 0.9);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&q);
     }
 
     #[test]
