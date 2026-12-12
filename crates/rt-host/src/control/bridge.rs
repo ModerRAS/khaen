@@ -16,6 +16,7 @@ use crate::recovery::DeviceLifecycle;
 
 use super::command::{execute_command, CommandContext, ControlCommand, ControlTarget};
 use super::reconfigure::{shared_tracker, SharedReconfigure};
+use super::rt_purity::RtPurityState;
 use super::snapshot::{publish_period_ms, RuntimeSnapshot, SharedSnapshot};
 
 /// 控制通道在块线程侧的桥。
@@ -34,6 +35,8 @@ pub struct ControlBridge {
     reconfigure: SharedReconfigure,
     /// 测试音会话槽（状态文件 speaker_test 增量字段读；与会话核心同一份）。
     test_tone: Option<Arc<crate::control::test_tone::TestToneSlot>>,
+    /// RT 纯度自检槽（块线程写、控制线程读；None = 没接通，块循环不记录）。
+    rt_purity: Option<Arc<RtPurityState>>,
 }
 
 impl ControlBridge {
@@ -47,6 +50,7 @@ impl ControlBridge {
             publish_period_ms: None,
             reconfigure: shared_tracker(),
             test_tone: None,
+            rt_purity: None,
         }
     }
 
@@ -64,10 +68,11 @@ impl ControlBridge {
             publish_period_ms: None,
             reconfigure: shared_tracker(),
             test_tone: None,
+            rt_purity: None,
         }
     }
 
-    /// 用共享的测试音会话槽（与 ControlCore/状态文件同一份；main 装配用）。
+    /// 用共享的 RT 纯度自检槽（与控制核心同一份；main 装配用）。（与 ControlCore/状态文件同一份；main 装配用）。
     pub fn with_test_tone(
         mut self,
         test_tone: Arc<crate::control::test_tone::TestToneSlot>,
@@ -90,6 +95,29 @@ impl ControlBridge {
     /// 追踪器句柄（测试/诊断用）。
     pub fn reconfigure(&self) -> SharedReconfigure {
         Arc::clone(&self.reconfigure)
+    }
+
+    /// 接上 RT 纯度自检槽（与控制核心同一份；main 装配用）。
+    pub fn with_rt_purity(mut self, rt_purity: Arc<RtPurityState>) -> Self {
+        self.rt_purity = Some(rt_purity);
+        self
+    }
+
+    /// RT 纯度自检槽句柄（块循环启动时登记音频线程事实、每块记录耗时）。
+    pub fn rt_purity(&self) -> Option<&Arc<RtPurityState>> {
+        self.rt_purity.as_ref()
+    }
+
+    /// 块线程每块一次：记录块时长与块边界时长（没接通时是空操作）。
+    pub fn record_block(
+        &self,
+        now_ms: u64,
+        block: std::time::Duration,
+        boundary: std::time::Duration,
+    ) {
+        if let Some(purity) = self.rt_purity.as_ref() {
+            purity.record_block(now_ms, block, boundary);
+        }
     }
 
     /// 是否接上了控制通道（测试用）。

@@ -50,6 +50,8 @@ pub mod cal;
 pub mod command;
 pub mod core;
 pub mod reconfigure;
+/// RT 纯度自检（T21 / D-037）：控制面 op rt_purity 的实测来源。
+pub mod rt_purity;
 pub mod snapshot;
 pub mod test_tone;
 pub mod transport;

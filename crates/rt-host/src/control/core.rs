@@ -43,6 +43,7 @@ use super::reconfigure::{
     shared_tracker, ChannelsCommitEffect, ChannelsConfig, ChannelsState, ReconfigGate,
     SharedReconfigure, CHANNELS_OPS,
 };
+use super::rt_purity::{RtPurityState, RT_PURITY_OPS};
 use super::snapshot::{fault_json, SharedSnapshot};
 use super::test_tone::{self, TestToneRequest, TestToneSlot};
 
@@ -79,6 +80,8 @@ pub struct ControlCoreConfig {
     pub channels: Option<ChannelsConfig>,
     /// 热重配追踪器（与块线程桥、状态文件共享同一份；None 时新建一份私有追踪器）。
     pub reconfigure: Option<SharedReconfigure>,
+    /// RT 纯度自检槽（与块线程桥共享同一份；None = rt_purity 报 unsupported + 原因）。
+    pub rt_purity: Option<Arc<RtPurityState>>,
 }
 
 /// prepare 产出的方案草稿：token、编译好的图、方案对象（生效后成为基线/历史）。
@@ -156,6 +159,8 @@ pub struct ControlCore {
     reconfigure: SharedReconfigure,
     /// 通道识别测试音会话（SPEAKER-MAPPING P3.5）：块线程只拥有 playback；这里只做会话/状态。
     test_tone: Arc<TestToneSlot>,
+    /// RT 纯度自检槽（块线程写、这里读；None = 本进程没接通）。
+    rt_purity: Option<Arc<RtPurityState>>,
 }
 
 impl std::fmt::Debug for ControlCore {
@@ -274,6 +279,7 @@ impl ControlCore {
             cal_restore_mute: None,
             reconfigure,
             test_tone: TestToneSlot::shared(),
+            rt_purity: config.rt_purity,
         }
     }
 
@@ -438,6 +444,8 @@ impl ControlCore {
             "channels_prepare" => self.channels_prepare(object),
             "channels_commit" => self.channels_commit_json(object),
             "channels_abort" => self.channels_abort_json(object),
+            // RT 纯度自检（T21 / D-037）：调度策略/优先级、mlockall、线程栈、最近一分钟最长阻塞、xrun。
+            "rt_purity" => self.rt_purity_json().ok_or_else(Self::rt_purity_not_wired),
             // 通道识别测试音（SPEAKER-MAPPING P3.5 / API v1.2 §12.2）：复用校准播放 seam。
             "test_tone" => self.test_tone_start(object),
             "test_tone_stop" => self.test_tone_stop(),
@@ -937,6 +945,9 @@ impl ControlCore {
             wired.extend_from_slice(CHANNELS_OPS);
         }
         wired.extend_from_slice(test_tone::TEST_TONE_OPS);
+        if self.rt_purity.is_some() {
+            wired.extend_from_slice(RT_PURITY_OPS);
+        }
         wired
     }
 
@@ -962,6 +973,14 @@ impl ControlCore {
                 }));
             }
         }
+        if self.rt_purity.is_none() {
+            for op in RT_PURITY_OPS {
+                entries.push(json!({
+                    "op": op,
+                    "reason": "the RT purity self-check is not wired in this process: the control channel does not own the block-loop probe (rt_purity stays unavailable and no timing numbers are fabricated)",
+                }));
+            }
+        }
         Value::Array(entries)
     }
 
@@ -981,6 +1000,31 @@ impl ControlCore {
                 },
             }),
         }
+    }
+
+    /// rt_purity 是否接通（None = 本进程没有块线程探针槽，如实 unsupported 而不是编数）。
+    fn rt_purity_not_wired() -> ControlError {
+        ControlError::new(
+            error::UNSUPPORTED,
+            "rt_purity is not wired in this process: the control channel has no block-loop probe slot; the op is unavailable and no timing numbers are fabricated",
+        )
+    }
+
+    /// rt_purity：音频线程自检（调度策略/优先级、mlockall、线程栈、最近一分钟最长阻塞、xrun）。
+    ///
+    /// 数值来源全部是实测：调度/内存锁在 Linux 读 /proc（其它平台返回 supported=false + 原因），
+    /// 块时长由块线程每块写原子量，xrun 来自块线程发布的运行时快照；没有数据就是 null + reasons。
+    fn rt_purity_json(&self) -> Option<Value> {
+        let purity = self.rt_purity.as_ref()?;
+        let xruns = match self.snapshot() {
+            Some(snapshot) => super::rt_purity::XrunCounts {
+                output: Some(snapshot.status.output.xruns),
+                input_underruns: Some(snapshot.status.input.underruns),
+                output_errors: Some(snapshot.status.output_errors),
+            },
+            None => super::rt_purity::XrunCounts::default(),
+        };
+        Some(purity.report(xruns))
     }
 
     /// status.reconfigure：热重配追踪器（generation/last_gap_ms/last_result/在飞）。

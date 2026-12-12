@@ -1095,6 +1095,7 @@ fn command_without_block_loop_returns_not_applied() {
         calibration: None,
         channels: None,
         reconfigure: None,
+        rt_purity: None,
     });
     let started = Instant::now();
     let response: Value =
@@ -1121,6 +1122,7 @@ fn command_without_block_loop_returns_not_applied() {
         calibration: None,
         channels: None,
         reconfigure: None,
+        rt_purity: None,
     });
     let response: Value =
         serde_json::from_str(&core.handle_line(r#"{"op":"mute","mute":true}"#)).expect("json");
@@ -1530,5 +1532,142 @@ fn control_config_parses_env_values() {
     assert_eq!(
         custom.socket_path,
         std::path::PathBuf::from("/tmp/khaen-test.sock")
+    );
+}
+
+/// T21 / D-037：rt_purity 报的是块线程登记的实测值（这里是夹具登记的值）；
+/// 平台相关的调度/内存锁读数在非 Linux 上必须 supported=false + 原因，不许编数。
+#[test]
+fn rt_purity_reports_audio_thread_facts_and_block_window() {
+    use crate::control::rt_purity::{AudioThreadFacts, MlockOutcome, RtPurityState, SchedOutcome};
+
+    let purity = std::sync::Arc::new(RtPurityState::new());
+    purity.install_audio_thread(AudioThreadFacts {
+        tid: None,
+        stack_bytes: Some(2 * 1024 * 1024),
+        requested_priority: Some(80),
+        sched: SchedOutcome::Applied,
+        mlock: MlockOutcome::Applied,
+        nominal_block_us: 2_667,
+    });
+    purity.record_block(
+        1_000,
+        Duration::from_micros(3_100),
+        Duration::from_micros(80),
+    );
+    let (command_tx, _command_rx) = std::sync::mpsc::channel();
+    let snapshot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let mut core = ControlCore::new(ControlCoreConfig {
+        data_plane_format: test_config(),
+        limits: khaen_host::AdmissionLimits::default(),
+        commands: command_tx,
+        snapshot,
+        mode: RuntimeMode::Aes67,
+        initial_plan: None,
+        initial_version: 0,
+        command_timeout: Duration::from_millis(100),
+        calibration: None,
+        channels: None,
+        reconfigure: None,
+        rt_purity: Some(std::sync::Arc::clone(&purity)),
+    });
+    let status: Value =
+        serde_json::from_str(&core.handle_line(r#"{"op":"status"}"#)).expect("json");
+    let wired = status["wired"].as_array().expect("wired array");
+    assert!(
+        wired.iter().any(|op| op.as_str() == Some("rt_purity")),
+        "rt_purity 接通时必须出现在 wired 里: {status}"
+    );
+
+    let report: Value =
+        serde_json::from_str(&core.handle_line(r#"{"op":"rt_purity"}"#)).expect("json");
+    assert_ok(&report);
+    assert_eq!(report["op"], json!("rt_purity"));
+    assert_eq!(report["platform"], json!(std::env::consts::OS));
+    assert_eq!(report["audio_thread"]["supported"], json!(true));
+    assert_eq!(
+        report["audio_thread"]["stack"]["bytes"],
+        json!(2 * 1024 * 1024)
+    );
+    assert_eq!(report["blocking"]["nominal_block_ms"], json!(2.667));
+    assert_eq!(report["blocking"]["max_block_ms"], json!(3.1));
+    assert_eq!(report["blocking"]["covered_ms"], json!(1_000));
+    assert_eq!(report["blocking"]["blocks_over_budget"], json!(1));
+    // 没有块线程发布快照：xrun 必须是 null + 原因，而不是 0。
+    assert_eq!(report["xruns"]["output"], Value::Null);
+    assert!(report["reasons"]["xruns"].as_str().is_some());
+    assert!(report["audio_thread"]["scheduling"]["requested_priority"]
+        .as_i64()
+        .is_some());
+    #[cfg(not(target_os = "linux"))]
+    {
+        // 非 Linux：/proc 不存在 -> supported=false + 原因，数值字段一律 null。
+        assert_eq!(
+            report["audio_thread"]["scheduling"]["supported"],
+            json!(false)
+        );
+        assert_eq!(
+            report["audio_thread"]["scheduling"]["priority"],
+            Value::Null
+        );
+        assert!(report["audio_thread"]["scheduling"]["reason"]
+            .as_str()
+            .is_some());
+        assert_eq!(
+            report["audio_thread"]["memory_lock"]["supported"],
+            json!(false)
+        );
+        assert_eq!(
+            report["audio_thread"]["memory_lock"]["vmlck_kb"],
+            Value::Null
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // 没有真实 tid：调度读数 Unavailable + 原因（不编优先级）；VmLck 是真实读数。
+        assert_eq!(
+            report["audio_thread"]["scheduling"]["supported"],
+            json!(false)
+        );
+        assert!(report["audio_thread"]["scheduling"]["reason"]
+            .as_str()
+            .is_some());
+        assert_eq!(
+            report["audio_thread"]["memory_lock"]["supported"],
+            json!(true)
+        );
+    }
+}
+
+/// 没有接通块线程探针槽：rt_purity 必须 unsupported + 原因，不能假报能力。
+#[test]
+fn rt_purity_without_probe_slot_is_unsupported() {
+    let (command_tx, _command_rx) = std::sync::mpsc::channel();
+    let snapshot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let mut core = ControlCore::new(ControlCoreConfig {
+        data_plane_format: test_config(),
+        limits: khaen_host::AdmissionLimits::default(),
+        commands: command_tx,
+        snapshot,
+        mode: RuntimeMode::Aes67,
+        initial_plan: None,
+        initial_version: 0,
+        command_timeout: Duration::from_millis(100),
+        calibration: None,
+        channels: None,
+        reconfigure: None,
+        rt_purity: None,
+    });
+    let report: Value =
+        serde_json::from_str(&core.handle_line(r#"{"op":"rt_purity"}"#)).expect("json");
+    assert_error(&report, error::UNSUPPORTED);
+    let status: Value =
+        serde_json::from_str(&core.handle_line(r#"{"op":"status"}"#)).expect("json");
+    let not_wired = status["not_wired"].as_array().expect("not_wired array");
+    assert!(
+        not_wired
+            .iter()
+            .any(|entry| entry["op"].as_str() == Some("rt_purity")),
+        "未接通时 rt_purity 必须进 not_wired: {status}"
     );
 }

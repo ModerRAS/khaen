@@ -697,6 +697,7 @@ mod tests {
             calibration: None,
             channels: None,
             reconfigure: None,
+            rt_purity: None,
         })
     }
 

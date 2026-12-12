@@ -913,6 +913,7 @@ fn channels_commit_ack_lost_stays_busy_then_reconciles_instead_of_reapplying() {
             input_mode_sources: None,
         }),
         reconfigure: Some(Arc::clone(&tracker)),
+        rt_purity: None,
     });
     let prepared = call_core(
         &mut core,

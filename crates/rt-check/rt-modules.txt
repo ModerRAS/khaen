@@ -5,6 +5,10 @@
 #   [scan]    RT 规则扫描对象：在音频线程/块线程执行，或定义 RT 可见契约
 #   [exclude] 显式排除：纯控制面 / 设置 / 测试 / 入口；每行必须写 `# 理由`，否则 FAIL
 #
+# 依赖方向门禁（T21，`rt-check coverage` 与 `rt-check deps` 都跑）：[scan] 的 RT 模块不得引用
+# [exclude] 的控制面模块（扫 use 路径）。已评审的既有耦合写在 [allow-dep]（RT 文件 -> 控制面文件，
+# 每行必须写理由）；引用消失的豁免 FAIL（防腐烂），`rt-check deps --strict` 忽略基线看全部耦合。
+#
 # 清单里列出但文件已删除的条目同样 FAIL（防清单腐烂）；路径相对 crates/（即 --root crates），
 # 一律用 /。新增 RT 模块：先写 RT-MODULE 头标记（见 crates/core/src/kernels/mod.rs），再加到 [scan]。
 
@@ -29,6 +33,7 @@ host/src/runtime.rs
 host/src/safety.rs
 rt-host/src/control/bridge.rs
 rt-host/src/control/command.rs
+rt-host/src/control/rt_purity.rs
 rt-host/src/control/snapshot.rs
 rt-host/src/recovery.rs
 
@@ -55,3 +60,18 @@ rt-host/src/control/transport.rs  # 行协议传输，控制面
 rt-host/src/control/unix.rs  # cfg(unix) socket 传输，控制面
 rt-host/src/main.rs  # 进程入口：读配置/建 Runtime/调 drive_loop，无 RT 代码
 rt-host/src/sdp_config.rs  # 启动期 SDP 解析（离线、无设备）
+
+[allow-dep]
+# 已评审的「RT 模块 -> 控制面模块」耦合基线（T21，2026-12-13 实测 10 对）。
+# 这些是 host/rt-host 里「混合模块」的既有耦合（同一个 .rs 既含 RT 代码又含控制面代码），
+# 不是免检区：**新增**耦合没有豁免就 FAIL。逐条收口需要拆分这些文件，属独立任务（见 T21 报告）。
+host/src/backend.rs -> host/src/owner.rs  # DeviceConfig.device 只用 DeviceId 数据类型（设备标识），不触碰 owner.rs 的所有权注册表（Mutex/HashSet）；把类型挪走会改 host 公共 API，留给拆分任务
+host/src/graph/mod.rs -> host/src/admission.rs  # PlanGraph::compile 是控制面构造函数（commit 时在控制线程跑），准入 admit 是它的前置校验；RT 只调 process()，但文件是混合模块
+host/src/runtime.rs -> host/src/admission.rs  # Runtime::apply_plan 用准入预算校验方案（控制面路径）；run_block 不调用它，但文件是混合模块
+host/src/runtime.rs -> host/src/supervisor.rs  # 设备生命周期状态机（absent/重开退避）由块循环在设备故障分支轮询，跨线程契约目前住在 supervisor.rs（[exclude]）
+rt-host/src/control/bridge.rs -> rt-host/src/control/reconfigure.rs  # 块线程在块边界执行 channels_commit 时要写热重配追踪器（与 snapshot.rs 同类的跨线程契约）；追踪器类型目前住在 reconfigure.rs
+rt-host/src/control/command.rs -> host/src/control/mod.rs  # 块边界命令回执用契约 B 的稳定错误码（error::NOT_APPLIED），是协议契约常量不是控制面行为
+rt-host/src/control/command.rs -> rt-host/src/control/reconfigure.rs  # 同上：块边界执行热重配需要追踪器/视图类型（AppliedReconfigure/ChannelsView/DeviceProbe）
+rt-host/src/recovery.rs -> host/src/admission.rs  # 仅 #[cfg(test)] 的块循环夹具：构造 Runtime 时用 AdmissionLimits::default()
+rt-host/src/recovery.rs -> host/src/control/mod.rs  # 仅 #[cfg(test)]：夹具用 RuntimeMode 构造 ControlCore
+rt-host/src/recovery.rs -> rt-host/src/control/mod.rs  # 仅 #[cfg(test)]：测试音夹具直接构造 ControlCore/ControlCoreConfig

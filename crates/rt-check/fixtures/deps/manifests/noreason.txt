@@ -1,0 +1,13 @@
+# fixture：基线条目没写理由（deps 必须 FAIL C-NOREASON）
+[scan]
+host/src/rt_bad.rs
+host/src/rt_helper.rs
+host/src/rt_ok.rs
+rt-host/src/control/bridge.rs
+rt-host/src/control/command.rs
+rt-host/src/control/needy.rs
+[exclude]
+host/src/control_thing.rs  # fixture：控制面模块
+rt-host/src/control/mod.rs  # fixture：控制面父模块
+[allow-dep]
+host/src/rt_bad.rs -> host/src/control_thing.rs

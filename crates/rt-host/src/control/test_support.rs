@@ -663,6 +663,7 @@ impl Harness {
             calibration,
             channels: channels_config,
             reconfigure: Some(Arc::clone(&reconfigure)),
+            rt_purity: None,
         });
         Self {
             core: Arc::new(Mutex::new(core)),

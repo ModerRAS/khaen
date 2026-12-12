@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use khaen_rt_check::{abi_layout, coverage, drop_audit, forbid, Report, TOOL_VERSION};
+use khaen_rt_check::{abi_layout, coverage, deps, drop_audit, forbid, Report, TOOL_VERSION};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -37,6 +37,13 @@ fn main() -> ExitCode {
             Ok((root, manifest)) => match coverage::run(&root, &manifest) {
                 Ok(report) => run_coverage(report),
                 Err(err) => fail_io("coverage", err),
+            },
+            Err(code) => code,
+        },
+        Some("deps") => match deps_args(&args[2..]) {
+            Ok((root, manifest, strict)) => match deps::run(&root, &manifest, strict) {
+                Ok(report) => run_deps(report),
+                Err(err) => fail_io("deps", err),
             },
             Err(code) => code,
         },
@@ -119,6 +126,46 @@ fn coverage_args(args: &[String]) -> Result<(PathBuf, PathBuf), ExitCode> {
     ))
 }
 
+/// deps 参数：--root（默认 crates）、--manifest（默认 crate 自带）、--strict（忽略 [allow-dep] 基线）。
+fn deps_args(args: &[String]) -> Result<(PathBuf, PathBuf, bool), ExitCode> {
+    let mut root: Option<PathBuf> = None;
+    let mut manifest: Option<PathBuf> = None;
+    let mut strict = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--root" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("rt-check: --root 需要路径参数");
+                    return Err(ExitCode::from(2));
+                };
+                root = Some(PathBuf::from(value));
+            }
+            "--manifest" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("rt-check: --manifest 需要路径参数");
+                    return Err(ExitCode::from(2));
+                };
+                manifest = Some(PathBuf::from(value));
+            }
+            "--strict" => strict = true,
+            other if other.starts_with("--") => {
+                eprintln!("rt-check: 未知参数: {other}");
+                return Err(ExitCode::from(2));
+            }
+            other => root = Some(PathBuf::from(other)),
+        }
+        index += 1;
+    }
+    Ok((
+        root.unwrap_or_else(|| PathBuf::from("crates")),
+        manifest.unwrap_or_else(coverage::default_manifest),
+        strict,
+    ))
+}
+
 fn run_report(kind: &str, report: Report) -> ExitCode {
     if report.ok() {
         println!("PASS {kind} scanned={}", report.scanned);
@@ -143,8 +190,8 @@ fn run_report(kind: &str, report: Report) -> ExitCode {
 fn run_coverage(report: coverage::CoverageReport) -> ExitCode {
     if report.ok() {
         println!(
-            "PASS coverage scanned={} scan={} exclude={}",
-            report.scanned, report.scan, report.exclude
+            "PASS coverage scanned={} scan={} exclude={} deps_refs={} deps_allow={}",
+            report.scanned, report.scan, report.exclude, report.deps_refs, report.deps_allow
         );
         return ExitCode::SUCCESS;
     }
@@ -152,10 +199,37 @@ fn run_coverage(report: coverage::CoverageReport) -> ExitCode {
         eprintln!("FAIL coverage [{}] {}", violation.rule, violation.detail);
     }
     eprintln!(
-        "FAIL coverage scanned={} scan={} exclude={} violations={}",
+        "FAIL coverage scanned={} scan={} exclude={} deps_refs={} deps_allow={} violations={}",
         report.scanned,
         report.scan,
         report.exclude,
+        report.deps_refs,
+        report.deps_allow,
+        report.report.violations.len()
+    );
+    ExitCode::from(1)
+}
+
+/// deps 的专用输出：每条违规点名「哪个 RT 模块引用了哪个控制面模块」。
+fn run_deps(report: deps::DepReport) -> ExitCode {
+    if report.ok() {
+        println!(
+            "PASS deps scanned={} refs={} allow={}",
+            report.scanned, report.refs, report.allowed
+        );
+        return ExitCode::SUCCESS;
+    }
+    for violation in &report.report.violations {
+        eprintln!(
+            "FAIL {}:{} [{}] {}",
+            violation.file, violation.line, violation.rule, violation.detail
+        );
+    }
+    eprintln!(
+        "FAIL deps scanned={} refs={} allow={} violations={}",
+        report.scanned,
+        report.refs,
+        report.allowed,
         report.report.violations.len()
     );
     ExitCode::from(1)
@@ -182,6 +256,11 @@ fn print_help() {
     println!("  rt-check drop-audit [--root PATH]    # §13 无 RT 析构类型清单 + RT 模块扫描（默认 crates）");
     println!("  rt-check coverage [--root PATH] [--manifest PATH]");
     println!("                                       # host/rt-host 下每个 .rs 必须在 rt-modules.txt 里归类");
+    println!(
+        "                                       # 并跑依赖方向门禁（RT 模块不得引用控制面模块）"
+    );
+    println!("  rt-check deps [--root PATH] [--manifest PATH] [--strict]");
+    println!("                                       # 依赖方向门禁单独入口；--strict 忽略 [allow-dep] 基线");
     println!("  rt-check plan-hash                   # NOT_IMPLEMENTED（owner T12/T13）");
     println!("  rt-check state-machine               # NOT_IMPLEMENTED（owner T21/T26）");
     println!("退出码: 0=PASS 1=检查失败 2=用法/IO 3=尚未实现");

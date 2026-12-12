@@ -2131,6 +2131,8 @@ mod app {
         if settings.control.enabled {
             let (command_tx, command_rx) = mpsc::channel();
             let snapshot: SharedSnapshot = Arc::new(Mutex::new(None));
+            // RT 纯度自检槽（T21）：块线程写（调度/mlockall/栈/块时长），控制线程读（rt_purity op）。
+            let rt_purity = Arc::new(crate::control::rt_purity::RtPurityState::new());
             // 进程内校准（T70f-c）：配置非法只让 cal_* 保持 not_wired，数据面照常跑。
             // 命令通道是块线程的唯一入口：真机校准播放也要经它（不新开 socket/不换设备 owner）。
             let calibration = match crate::control::CalibrationConfig::from_env() {
@@ -2181,6 +2183,7 @@ mod app {
                 calibration,
                 channels: Some(channels),
                 reconfigure: Some(std::sync::Arc::clone(&reconfigure)),
+                rt_purity: Some(std::sync::Arc::clone(&rt_purity)),
             });
             // 测试音会话槽：状态文件/桥读同一份（只有控制通道起来后才有）。
             let test_tone_shared: std::sync::Arc<crate::control::test_tone::TestToneSlot> =
@@ -2199,7 +2202,8 @@ mod app {
                     control_server = Some(server);
                     bridge = ControlBridge::new(command_rx, snapshot, settings.stats_every)
                         .with_reconfigure(std::sync::Arc::clone(&reconfigure))
-                        .with_test_tone(std::sync::Arc::clone(&test_tone_shared));
+                        .with_test_tone(std::sync::Arc::clone(&test_tone_shared))
+                        .with_rt_purity(rt_purity);
                 }
                 Err(err) => {
                     eprintln!(

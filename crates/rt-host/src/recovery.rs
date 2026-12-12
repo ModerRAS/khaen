@@ -40,6 +40,7 @@ use crate::app::{
     input_stream_ids, print_status, read_cards_text, read_hw_rate, resolve_card_index,
     write_status_file_ext, InputBuffersStatus,
 };
+use crate::control::rt_purity::{AudioThreadFacts, MlockOutcome, SchedOutcome};
 
 /// 第一次重开前的退避（毫秒）。
 pub const REOPEN_BASE_DELAY_MS: u64 = 2_000;
@@ -438,17 +439,47 @@ pub fn drive_loop_with_control<P: PcmOutput + 'static, C: LoopPacer>(
     bridge: &mut crate::control::ControlBridge,
 ) -> (ExitCode, DeviceLifecycle) {
     // RT 调度/内存锁是 opt-in：未设置 env 时行为与之前一致。失败只记录，不阻断数据面。
-    match khaen_core::realtime::init_current_thread_from_env("KHAEN_RT_PRIORITY") {
-        Ok(Some(priority)) => {
-            eprintln!("khaen-rt-host: block thread SCHED_FIFO priority {priority} requested")
+    // 结果同时登记进 rt_purity 自检槽（真实读数来自这里的返回值 + Linux /proc），不编数。
+    let requested_priority =
+        khaen_core::realtime::parse_priority(std::env::var("KHAEN_RT_PRIORITY").ok().as_deref())
+            .ok()
+            .flatten();
+    let sched_outcome =
+        match khaen_core::realtime::init_current_thread_from_env("KHAEN_RT_PRIORITY") {
+            Ok(Some(priority)) => {
+                eprintln!("khaen-rt-host: block thread SCHED_FIFO priority {priority} requested");
+                SchedOutcome::Applied
+            }
+            Ok(None) => SchedOutcome::NotRequested,
+            Err(error) => {
+                eprintln!("khaen-rt-host: realtime scheduling not applied: {error}");
+                SchedOutcome::Denied
+            }
+        };
+    let mlock_outcome = match khaen_core::realtime::init_memory_lock_from_env("KHAEN_MLOCK") {
+        Ok(true) => {
+            eprintln!("khaen-rt-host: mlockall applied");
+            MlockOutcome::Applied
         }
-        Ok(None) => {}
-        Err(error) => eprintln!("khaen-rt-host: realtime scheduling not applied: {error}"),
-    }
-    match khaen_core::realtime::init_memory_lock_from_env("KHAEN_MLOCK") {
-        Ok(true) => eprintln!("khaen-rt-host: mlockall applied"),
-        Ok(false) => {}
-        Err(error) => eprintln!("khaen-rt-host: mlockall not applied: {error}"),
+        Ok(false) => MlockOutcome::NotRequested,
+        Err(error) => {
+            eprintln!("khaen-rt-host: mlockall not applied: {error}");
+            MlockOutcome::Failed
+        }
+    };
+    // 音频线程事实只登记一次（Linux 上这里会 readlink + 读一次 /proc/self/maps 量栈大小）。
+    if let Some(purity) = bridge.rt_purity() {
+        let engine = &runtime.config().engine;
+        let nominal_block_us = (engine.block_frames as u64).saturating_mul(1_000_000)
+            / u64::from(engine.sample_rate.max(1));
+        purity.install_audio_thread(AudioThreadFacts {
+            tid: None,
+            stack_bytes: None,
+            requested_priority,
+            sched: sched_outcome,
+            mlock: mlock_outcome,
+            nominal_block_us,
+        });
     }
 
     let (plan_rate, block_frames, sample_rate) = {
@@ -488,8 +519,10 @@ pub fn drive_loop_with_control<P: PcmOutput + 'static, C: LoopPacer>(
     loop {
         // 段计时（KHAEN_BLOCK_RATE_TRACE=1 才打印）：区分「块内」与块外开销。
         let iter_start = std::time::Instant::now();
+        // 每轮只读一次节拍器（块边界动作与 rt_purity 窗口共用，不重复读时钟）。
+        let now_ms = pacer.now_ms();
         // 块边界：先执行控制线程排队的命令（mute / 换图 / 热重配），再用 ack 唤醒等待中的控制线程。
-        bridge.poll_commands(runtime, &mut lifecycle, pacer.now_ms());
+        bridge.poll_commands(runtime, &mut lifecycle, now_ms);
         if target_blocks != 0 && blocks >= target_blocks {
             break;
         }
@@ -504,12 +537,15 @@ pub fn drive_loop_with_control<P: PcmOutput + 'static, C: LoopPacer>(
             } else {
                 runtime.run_block().map(|_| ())
             };
+            // RT 纯度自检：每块把块时长与块边界时长写进无锁原子窗口（没接通时是空操作）。
+            let took = block_started.elapsed();
+            let boundary = Duration::from_nanos(u64::try_from(pre_ns).unwrap_or(u64::MAX));
+            bridge.record_block(now_ms, took, boundary);
             match result {
                 Ok(()) => {
                     blocks = blocks.saturating_add(1);
                     // 诊断：KHAEN_BLOCK_TRACE=1 时只在「慢块」上打印（每块耗时 ≥8 ms），
                     // 用来抓 RT 线程被周期性阻塞的那一块（正常块 ≈2.7 ms @128/48k）。
-                    let took = block_started.elapsed();
                     if took >= std::time::Duration::from_millis(8)
                         && std::env::var("KHAEN_BLOCK_TRACE")
                             .map(|v| v == "1")
@@ -1103,6 +1139,56 @@ mod tests {
         );
     }
 
+    /// T21 / D-037：块循环真的把块时长写进 rt_purity 的自检窗口（不是只报告装配好的字段）。
+    #[test]
+    fn drive_loop_records_rt_purity_block_window() {
+        let device = format!("rt-host-test-purity-{}", std::process::id());
+        let state = ScriptState::default();
+        register_scripted_pcm(&device, &state);
+        let (source, handle) = test_source();
+        for index in 0..64u16 {
+            handle.send(packet(index, u32::from(index) * BLOCK_FRAMES as u32));
+        }
+        let mut runtime =
+            Runtime::<ScriptedPcm>::with_source_deferred(runtime_config(&device), source)
+                .expect("deferred runtime");
+        let purity = std::sync::Arc::new(crate::control::rt_purity::RtPurityState::new());
+        let (_command_tx, command_rx) = std::sync::mpsc::channel();
+        let snapshot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut bridge = crate::control::ControlBridge::new(command_rx, snapshot, 0)
+            .with_rt_purity(std::sync::Arc::clone(&purity));
+        let options = LoopOptions {
+            alsa_device: "hw:99".to_string(),
+            proc_asound: std::env::temp_dir().join("khaen-rt-host-tests-no-asound"),
+            status_file: None,
+            run_seconds: 1,
+            stats_every: 0,
+            input_mode_sources: Vec::new(),
+        };
+        let mut pacer = TestPacer::default();
+        let (exit, _lifecycle) =
+            drive_loop_with_control(&mut runtime, &options, &mut pacer, &mut bridge);
+        assert_eq!(exit, ExitCode::SUCCESS);
+        let report = purity.report(crate::control::rt_purity::XrunCounts::default());
+        assert_eq!(report["audio_thread"]["supported"], serde_json::json!(true));
+        assert!(
+            report["blocking"]["blocks"].as_u64().unwrap_or(0) > 0,
+            "block loop must record blocks: {report}"
+        );
+        assert!(
+            report["blocking"]["max_block_ms"].as_f64().unwrap_or(0.0) > 0.0,
+            "block durations must be measured, not zero: {report}"
+        );
+        assert!(
+            report["blocking"]["nominal_block_ms"]
+                .as_f64()
+                .unwrap_or(0.0)
+                > 0.0,
+            "nominal block period must come from the engine config: {report}"
+        );
+        assert!(!report["blocking"]["covered_ms"].is_null());
+    }
+
     /// T70f-a：控制通道与 T42o 恢复循环共存——设备 absent 期间命令照常受理，
     /// 图/静音在恢复出块后的第一个块边界生效；status 快照照常发布（设备字段如实 absent）。
     #[test]
@@ -1313,6 +1399,7 @@ mod tests {
             calibration: None,
             channels: None,
             reconfigure: None,
+            rt_purity: None,
         });
         let mut options = LoopOptions {
             alsa_device: "hw:99".to_string(),

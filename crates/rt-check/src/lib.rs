@@ -9,7 +9,9 @@
 //! - abi-layout：§11 结构 size/align/offset + §3 时限/容量向量（T06 已实现）
 //! - forbid：扫描 RT-MODULE 文件的 F-01..F-44 禁止符号（T06 入口 + 正/负 fixture）
 //! - drop-audit：§13 无 RT 析构类型清单 + RT 模块 Drop/owned 类型扫描（T06 入口 + fixture）
-//! - coverage：RT 模块清单覆盖——host/rt-host 下每个 .rs 必须显式归类（T321，防新模块默认免检）
+//! - coverage：RT 模块清单覆盖——host/rt-host 下每个 .rs 必须显式归类（T321，防新模块默认免检）；
+//!   同时跑 [`deps`] 依赖方向门禁（[scan] 的 RT 模块不得引用 [exclude] 的控制面模块，T21）
+//! - deps：依赖方向门禁单独入口（默认按 [allow-dep] 基线放行已评审耦合，--strict 收紧）
 //! - plan-hash：NOT_IMPLEMENTED（v2 方案文件 ABI v3 的 plan 打包/graph_id 属于 core T10）
 //! - state-machine：NOT_IMPLEMENTED（T21/T26 实现状态机模型测试）
 //!
@@ -31,6 +33,8 @@ pub mod abi_layout;
 /// v1.1.2 ABI/RT 契约镜像（TODO(core)：core 提供 ABI/RT 类型后删除）。
 pub mod contract;
 pub mod coverage;
+/// 依赖方向门禁：[scan] 的 RT 模块不得引用 [exclude] 的控制面模块（T21 / D-037）。
+pub mod deps;
 pub mod drop_audit;
 pub mod forbid;
 

@@ -1,0 +1,11 @@
+# fixture：基线右端不是 [exclude]（deps 必须 FAIL C-DEP-SCOPE）
+[scan]
+host/src/rt_helper.rs
+host/src/rt_ok.rs
+rt-host/src/control/bridge.rs
+rt-host/src/control/command.rs
+[exclude]
+host/src/control_thing.rs  # fixture：控制面模块
+rt-host/src/control/mod.rs  # fixture：控制面父模块
+[allow-dep]
+host/src/rt_ok.rs -> host/src/rt_helper.rs  # fixture：右端是 RT 模块，分类不对

@@ -1,0 +1,14 @@
+# fixture：fail.txt + 两条已评审基线（deps PASS，--strict 仍 FAIL）
+[scan]
+host/src/rt_bad.rs
+host/src/rt_helper.rs
+host/src/rt_ok.rs
+rt-host/src/control/bridge.rs
+rt-host/src/control/command.rs
+rt-host/src/control/needy.rs
+[exclude]
+host/src/control_thing.rs  # fixture：控制面模块
+rt-host/src/control/mod.rs  # fixture：控制面父模块
+[allow-dep]
+host/src/rt_bad.rs -> host/src/control_thing.rs  # fixture：数据类型耦合（示例理由）
+rt-host/src/control/needy.rs -> rt-host/src/control/mod.rs  # fixture：父模块 re-export（示例理由）

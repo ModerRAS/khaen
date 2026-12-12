@@ -7,6 +7,11 @@
 //! （排除必须写理由），不在清单里 = FAIL；清单里指向已删文件的条目同样 FAIL（防清单腐烂）。
 //!
 //! 规则 ID：C-UNLISTED / C-MISSING / C-NOREASON / C-DUPLICATE / C-OUTOFSCOPE / C-SYNTAX / C-ROOT。
+//!
+//! 同一份清单还驱动 [crate::deps] 的依赖方向门禁（T21）：[scan] 的 RT 模块不得引用
+//! [exclude] 的控制面模块；已评审的既有耦合写在 `[allow-dep]` 段（每行必须写理由，
+//! 失效的豁免 FAIL）。coverage 子命令把两类检查一起跑，所以 CI 现有的 coverage 步骤
+//! 同时覆盖依赖方向，不需要改工作流。
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -34,6 +39,19 @@ pub struct ManifestEntry {
     pub reason: Option<String>,
 }
 
+/// 一条 `[allow-dep]` 基线（RT 模块 -> 它引用的控制面模块；带理由）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepAllowance {
+    /// 清单文件中的 1-based 行号。
+    pub line: usize,
+    /// 引用方 RT 模块（必须在 [scan] 里）。
+    pub rt: String,
+    /// 被引用的控制面模块（必须在 [exclude] 里）。
+    pub control: String,
+    /// 行尾 # 后的理由（必填）。
+    pub reason: Option<String>,
+}
+
 /// 解析后的清单。
 #[derive(Debug, Default, Clone)]
 pub struct Manifest {
@@ -41,6 +59,8 @@ pub struct Manifest {
     pub scan: Vec<ManifestEntry>,
     /// [exclude]：显式排除（带理由）。
     pub exclude: Vec<ManifestEntry>,
+    /// [allow-dep]：已评审的 RT -> 控制面耦合基线（带理由）。
+    pub allow: Vec<DepAllowance>,
 }
 
 /// 覆盖检查结果。
@@ -52,6 +72,10 @@ pub struct CoverageReport {
     pub scan: usize,
     /// [exclude] 条目数。
     pub exclude: usize,
+    /// 依赖方向：RT -> 控制面引用条数（含基线豁免的）。
+    pub deps_refs: usize,
+    /// 依赖方向：被 [allow-dep] 基线覆盖的条数。
+    pub deps_allow: usize,
     /// 违规（空 = PASS）。
     pub report: Report,
 }
@@ -82,6 +106,10 @@ pub fn parse_manifest(text: &str) -> (Manifest, Report) {
             section = Some(Section::Exclude);
             continue;
         }
+        if line.eq_ignore_ascii_case("[allow-dep]") {
+            section = Some(Section::Allow);
+            continue;
+        }
         if line.starts_with('[') {
             report.push(
                 "rt-modules.txt",
@@ -104,6 +132,29 @@ pub fn parse_manifest(text: &str) -> (Manifest, Report) {
             Some((path, reason)) => (path.trim(), Some(reason.trim())),
             None => (line, None),
         };
+        if matches!(current, Section::Allow) {
+            let reason = reason_part.filter(|reason| !reason.is_empty());
+            match parse_allowance(path_part) {
+                Ok((rt, control)) => {
+                    if reason.is_none() {
+                        report.push(
+                            "rt-modules.txt",
+                            line_no,
+                            "C-NOREASON",
+                            format!("[allow-dep] 缺理由: {rt} -> {control} —— 请在行尾写 # 为什么允许这条依赖"),
+                        );
+                    }
+                    manifest.allow.push(DepAllowance {
+                        line: line_no,
+                        rt,
+                        control,
+                        reason: reason.map(str::to_string),
+                    });
+                }
+                Err(detail) => report.push("rt-modules.txt", line_no, "C-SYNTAX", detail),
+            }
+            continue;
+        }
         let Some(path) = normalize_entry(path_part) else {
             report.push(
                 "rt-modules.txt",
@@ -132,6 +183,8 @@ pub fn parse_manifest(text: &str) -> (Manifest, Report) {
                 }
                 manifest.exclude.push(entry);
             }
+            // [allow-dep] 条目在上面的分支里已解析并 continue，不会走到这里。
+            Section::Allow => {}
         }
     }
     if section.is_none() {
@@ -211,6 +264,8 @@ fn check_parsed(manifest: &Manifest, mut report: Report, files: &[String]) -> Co
         scanned: on_disk.len(),
         scan: manifest.scan.len(),
         exclude: manifest.exclude.len(),
+        deps_refs: 0,
+        deps_allow: 0,
         report,
     }
 }
@@ -248,11 +303,19 @@ pub fn run(root: &Path, manifest_path: &Path) -> io::Result<CoverageReport> {
             scanned: files.len(),
             scan: manifest.scan.len(),
             exclude: manifest.exclude.len(),
+            deps_refs: 0,
+            deps_allow: 0,
             report,
         });
     }
     let (manifest, report) = parse_manifest(&text);
-    Ok(check_parsed(&manifest, report, &files))
+    let mut coverage = check_parsed(&manifest, report, &files);
+    // 依赖方向门禁与覆盖检查共用同一份清单：CI 的 coverage 步骤同时覆盖两者。
+    let deps = crate::deps::check(&manifest, root, false)?;
+    coverage.deps_refs = deps.refs;
+    coverage.deps_allow = deps.allowed;
+    coverage.report.violations.extend(deps.report.violations);
+    Ok(coverage)
 }
 
 /// 解析阶段用的段标记。
@@ -260,6 +323,22 @@ pub fn run(root: &Path, manifest_path: &Path) -> io::Result<CoverageReport> {
 enum Section {
     Scan,
     Exclude,
+    Allow,
+}
+
+/// 解析一条 [allow-dep] 条目（"a -> b"）；两端都必须是规范化相对路径。
+fn parse_allowance(raw: &str) -> Result<(String, String), String> {
+    let Some((left, right)) = raw.split_once("->") else {
+        return Err(format!(
+            "[allow-dep] 条目必须写成 \"RT 模块 -> 控制面模块 # 理由\": {raw}"
+        ));
+    };
+    let rt = normalize_entry(left)
+        .ok_or_else(|| format!("[allow-dep] 左端必须是 crates 下的相对路径（RT 模块）: {raw}"))?;
+    let control = normalize_entry(right).ok_or_else(|| {
+        format!("[allow-dep] 右端必须是 crates 下的相对路径（控制面模块）: {raw}")
+    })?;
+    Ok((rt, control))
 }
 
 /// 归一化一个清单条目；不是合法相对路径时返回 None。
