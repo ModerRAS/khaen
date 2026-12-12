@@ -278,6 +278,10 @@ impl RtPurityState {
 
     /// 块线程启动时调一次：登记 tid / 栈大小 / 调度与内存锁结果 / 名义块周期。
     ///
+    /// **调用点必须在块（音频）线程上**：`facts.tid` / `facts.stack_bytes` 为 None 时这里会
+    /// 登记**调用线程自身**的 tid 与栈（Linux 读 /proc/thread-self 与 /proc/self/maps）。
+    /// 若从控制线程调用，报告会把控制线程的调度策略当成音频线程的——那就是假能力上报。
+    ///
     /// 在块循环开始之前调用（不是 RT 路径）；Linux 上这里会 readlink + 读一次 /proc/self/maps，
     /// 因此不在每块路径上重复。
     pub fn install_audio_thread(&self, mut facts: AudioThreadFacts) {
@@ -893,6 +897,11 @@ mod tests {
             .as_str()
             .map(|reason| !reason.is_empty())
             .unwrap_or(false));
+        // stack 由 install_audio_thread 在调用线程上取（Linux 读 /proc/self/maps），
+        // 与 scheduling/mlock 是否 Unsupported 无关：Linux 上永远是 supported=true。
+        #[cfg(target_os = "linux")]
+        assert_eq!(report["audio_thread"]["stack"]["supported"], json!(true));
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(report["audio_thread"]["stack"]["supported"], json!(false));
     }
 

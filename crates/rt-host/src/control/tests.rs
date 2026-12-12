@@ -1624,13 +1624,15 @@ fn rt_purity_reports_audio_thread_facts_and_block_window() {
     }
     #[cfg(target_os = "linux")]
     {
-        // 没有真实 tid：调度读数 Unavailable + 原因（不编优先级）；VmLck 是真实读数。
+        // 注意：install_audio_thread 在 tid 为 None 时会登记**调用线程**的 tid
+        // （真实调用点是块线程自己，见 recovery.rs）。所以 Linux 上这里读得到真实
+        // /proc 数据：supported=true、priority 有值、VmLck 有值——不是"没有 tid"。
         assert_eq!(
             report["audio_thread"]["scheduling"]["supported"],
-            json!(false)
+            json!(true)
         );
-        assert!(report["audio_thread"]["scheduling"]["reason"]
-            .as_str()
+        assert!(report["audio_thread"]["scheduling"]["priority"]
+            .as_i64()
             .is_some());
         assert_eq!(
             report["audio_thread"]["memory_lock"]["supported"],
