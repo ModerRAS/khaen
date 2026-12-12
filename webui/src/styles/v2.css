@@ -447,6 +447,16 @@ html[data-theme='light'] .k-btn.primary { color: var(--khaen-ok-text); }
 .k-mx thead th.oh .dn { display: block; color: var(--khaen-text-muted); }
 .k-mx thead th.oh .lb { display: block; color: var(--khaen-text); font-size: var(--khaen-font-micro); }
 
+/* 行标题列 / 左上角：真 sticky（钉在滚动区左缘），必须实心底色，否则格子会从字缝里透出来。
+ * 不能用 transform: translateX(scrollLeft) 顶——那是把标题推到格子上（2026-12-12 真机缺陷）。
+ * 层级：角格 4 > 表头 3 > 行标题 2 > 普通格子 0。 */
+.k-mx th.corner {
+  position: sticky;
+  left: 0;
+  z-index: 4;
+  background: var(--khaen-tile);
+}
+
 .k-mx td.rh {
   position: sticky;
   left: 0;
@@ -454,6 +464,23 @@ html[data-theme='light'] .k-btn.primary { color: var(--khaen-ok-text); }
   min-width: 150px;
   background: var(--khaen-tile);
   text-align: left;
+}
+
+/* 钉住列与滚动区的分界线：实心背景 + 一条不透明分隔线，滚动时能看出「这列是固定的」。 */
+.k-mx th.corner,
+.k-mx td.rh {
+  box-shadow: 1px 0 0 var(--khaen-border-strong);
+}
+
+/* 分组行横跨整表，td 比滚动区还宽，所以 td 自己 sticky 不住（浏览器不允许比滚动区宽的
+ * 粘性盒继续右移）。真正要钉的是**内容**：.gpin 只有内容那么宽，可以钉在滚动区左缘。
+ * 分组行没有别的格子，钉住内容不会盖住任何数据格。 */
+.k-mx tr.grow .gpin {
+  position: sticky;
+  left: 0;
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
 }
 
 .k-mx tr.grow td.gname {
@@ -522,6 +549,48 @@ html[data-theme='light'] .k-btn.primary { color: var(--khaen-ok-text); }
   flex-direction: column;
   height: 100vh;
   overflow-y: auto;
+  /* 侧栏是栅格轨道里的固定宽盒子：不给 min-width:0/上限，折叠时会撑破 64px 轨道并盖住主内容
+   * （E2E 实测 5 视口 × 11 页 = 55 组合全中，主内容被盖 168px 宽）。T323。 */
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
+}
+
+/* 折叠态 = 64px 图标栏：宽度必须跟着轨道收窄，放不下的东西（品牌名/底部按钮行）改列排布。
+ * 代价：折叠态看不到品牌名；底部按钮竖排后更高，矮视口由侧栏自身 overflow-y:auto 滚动。 */
+.app-shell--collapsed .app-sidebar {
+  width: var(--khaen-sidebar-w-collapsed);
+  flex: 0 0 var(--khaen-sidebar-w-collapsed);
+}
+
+.app-shell--collapsed .brand {
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 0 10px;
+}
+
+.app-shell--collapsed .brand__name {
+  display: none;
+}
+
+.app-shell--collapsed .brand__collapse {
+  margin-left: 0;
+}
+
+.app-shell--collapsed .nav-item {
+  justify-content: center;
+  padding: 10px 0;
+}
+
+.app-shell--collapsed .sidebar-footer {
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.app-shell--collapsed .sidebar-footer .k-spacer {
+  display: none;
 }
 
 .brand {

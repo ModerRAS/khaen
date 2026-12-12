@@ -426,7 +426,12 @@ onMounted(async () => {
     <p v-else-if="notWired" class="k-small k-dim">{{ t('attrsPanel.notWired') }}</p>
     <p v-else-if="isEmpty" class="k-small k-dim">{{ t('attrsPanel.empty') }}</p>
 
-    <table v-else class="k-table attrs">
+    <!--
+      * 9 列的属性表在手机上一定比屏幕宽：放进 .k-scroll-x，让表格自己横向滚动，
+      * 而不是把卡片和整页顶宽（T323 真机溢出）。
+    -->
+    <div v-else class="k-scroll-x">
+      <table class="k-table attrs">
       <thead>
         <tr>
           <th>{{ t('attrsPanel.colDevice') }}</th>
@@ -494,7 +499,8 @@ onMounted(async () => {
           <td class="k-dim">{{ row.attr?.source ?? t('attrsPanel.unknown') }}</td>
         </tr>
       </tbody>
-    </table>
+      </table>
+    </div>
 
     <Sheet v-if="sheet !== null" :title="sheet.title" :close-label="t('common.close')" @close="sheet = null">
       <p v-for="(line, index) in sheet.lines" :key="index" class="sheet-line">{{ line }}</p>

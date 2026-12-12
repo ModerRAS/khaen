@@ -172,7 +172,9 @@ export default {
     bufferDirty: '有未保存的缓冲改动',
     bufferLatency: '目标延迟（ms）',
     bufferLatencyPlaceholder: '留空 = 默认',
-    bufferLatencyHint: '1–50 ms；留空 = 由 jitter_frames / rt-host 默认（4 ms = 192 帧 @48k）决定',
+    // NOTE(T323): 裸 `@` 在 vue-i18n 消息语法里是「链接消息」前缀，会在运行时抛 SyntaxError: 10，
+    // 整页 console 报错（真机 Playwright 跑出来的既有缺陷）。用 {'@'} 转义成文本。
+    bufferLatencyHint: '1–50 ms；留空 = 由 jitter_frames / rt-host 默认（4 ms = 192 帧 {\'@\'}48k）决定',
     bufferLatencyRange: '目标延迟必须在 {min}–{max} ms 之间',
     bufferNoSettings: '设置文件不可用，无法修改缓冲设置',
     bufferSaveFailed: '保存失败：{message}',

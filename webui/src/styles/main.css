@@ -650,3 +650,77 @@ a:hover {
     animation-duration: 0.01ms !important;
   }
 }
+
+/* ------------------------------------------------- 小屏横向溢出防御（T323）
+ *
+ * 背景：2026-12-12 用户在 412×915 真机（DPR 3.5）上看到校准页的逗号列表输入框撑到屏幕外、
+ *      卡片/按钮行被裁切；桌面视口看不出来。
+ * 根因三条：① 控件按内容宽/写死 px 宽，外层没有宽度上限；② flex/grid 子项 min-width:auto
+ *      不肯收缩（flex 溢出最常见原因）；③ 按钮行不换行、长不可断字符串不换行。
+ *
+ * 做法：把这三条收敛成一组全局规则。全部用 :where()（权重 0），所以**页面里显式写的尺寸
+ *      仍然优先**；只有没人写宽度的控件才吃这条 100%。
+ *
+ * 代价：没写死宽度的控件宽度=容器宽；需要固定宽的控件必须在页面里显式写 width（现有页面
+ *      都已这么写）。表格类宽内容由 .k-scroll-x 在卡片内横向滚动承载，不把页面顶宽。
+ *
+ * 违背信号：新页面给控件写死 px 宽又不给外层上限；按钮行不加 .actions/.k-row；宽表不套
+ *      .k-scroll-x；为了“看不见溢出”去加 overflow:hidden。
+ */
+
+/* ① 表单控件：border-box + 不超过容器 + 可以收缩（排除勾选框/文件/滑块这类非文本控件）。 */
+:where(
+  input:not([type='checkbox']):not([type='radio']):not([type='file']):not([type='range']):not([type='color']):not([type='button']):not([type='submit']):not([type='reset']),
+  select,
+  textarea
+) {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+:where(textarea) {
+  resize: vertical;
+}
+
+/* ② flex/grid 容器的直接子项一律允许收缩（min-width:auto 是横向溢出的头号原因）。 */
+:where(.k-row, .k-between, .k-chips, .k-kbar, .k-grid, .card-grid, .grid-12, .k-pagehead, .k-steps, .k-tabs, .k-page, .status-band, .toolbar, .actions, .inputs, .facts, .detected__row) > * {
+  min-width: 0;
+}
+
+/* ③ 卡片/分区/页面宽度不超过父级；宽内容交给 ④ 的滚动容器。 */
+:where(.k-card, section, .app-content, .app-main, .k-mx-wrap) {
+  max-width: 100%;
+}
+
+/* ④ 宽表在窄屏里自己横向滚动，而不是把卡片和页面顶宽。 */
+.k-scroll-x {
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* ⑤ 长不可断字符串（sha256、文件名、IP、SDP 行）必须能断行。
+ *    只给「纯文本展示」用 overflow-wrap:anywhere —— 它参与最小内容宽计算，会让表格列被压成
+ *    一字一行；表格单元格改用 break-word（真放不下才断，不压缩列宽）。 */
+:where(.k-mono, .mono, .kv-list__value, .k-details .body, .hint) {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+:where(.k-table td) {
+  overflow-wrap: break-word;
+}
+
+/* 需要「任意位置可断」的文本可以显式加这个类（文件名/逗号列表/哈希）。 */
+.k-break {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* ⑥ 按钮行/工具行在窄屏换行，而不是被裁切。 */
+:where(.actions, .k-row, .k-between, .k-kbar, .k-chips, .toolbar, .k-pagehead, .status-band) {
+  flex-wrap: wrap;
+}
+

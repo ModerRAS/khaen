@@ -31,9 +31,15 @@ import {
 import {
   applyAudioProfileChain,
   audioProfileState,
-  editingProfile,
   loadAudioProfile
 } from '@/stores/audioProfile'
+import {
+  daemonProfile,
+  emptyDraftState,
+  profileRowsOf,
+  restoreStoredDraft,
+  roleChanges
+} from '@/components/devices/profileInitial'
 import { loadRouting, routingState } from '@/stores/routing'
 import { apiClient } from '@/stores/session'
 import { fetchRoutingReadback, type RoutingReadback } from '@/api/routingReadback'
@@ -77,8 +83,14 @@ const rateText = computed<string>(() => {
 })
 
 /* ---------------------------------------------------------------- 角色与预设 */
-const baseProfile = computed<AudioProfile | null>(() => editingProfile(audioProfileState.snapshot))
-const presetProfile = ref<AudioProfile | null>(null)
+/**
+ * daemon 真值（GET /api/audio-profile 的 profile：已存或模型派生）。
+ * null = daemon 没有上报 profile —— 页面显示「未知」，**不**用前端 createDefaultProfile() 填。
+ */
+const baseProfile = computed<AudioProfile | null>(() => daemonProfile(audioProfileState.snapshot))
+/** 初始草稿为空：用户没点预设/没改角色之前，表格显示的就是 daemon 真值。 */
+const initialDraft = emptyDraftState()
+const presetProfile = ref<AudioProfile | null>(initialDraft.draft)
 
 /** 服务端真值 vs 本地草稿：dirty 是字段级列表，提交后强制回读比对。 */
 const draftInspector = useDraftInspectorStore()
@@ -95,7 +107,8 @@ let lastReadback: AudioProfile | null = null
 const profileResource = useResource<AudioProfile>({
   read: async () => {
     await loadAudioProfile(true)
-    const fresh = editingProfile(audioProfileState.snapshot)
+    // 回读只认 daemon 真值：没有 profile 就是「回读缺失」，不拿前端默认布局兜底。
+    const fresh = daemonProfile(audioProfileState.snapshot)
     if (fresh === null) {
       throw new Error(t('devicesPage.v2.preset.readbackMissing'))
     }
@@ -169,10 +182,11 @@ function showReconcileNotes(notes: readonly ReconcileNote[]): void {
   }
 }
 
-const presetId = ref<string | null>('5.1.4')
+/** 选中的预设：null = 没选（默认不预选任何预设，否则下拉框会显示用户没点过的布局）。 */
+const presetId = ref<string | null>(initialDraft.presetId)
 const presetSeeded = ref(false)
 /** 用户是否真的动过草稿：只有动过才进「未应用的改动」（默认预设只是预计算，不算改动）。 */
-const presetTouched = ref(false)
+const presetTouched = ref(initialDraft.touched)
 const applying = ref(false)
 
 /**
@@ -192,19 +206,13 @@ const readbackSourceText = computed<string>(() => {
   return t('devicesPage.v2.readback.fromUnknown')
 })
 
-const profileRows = computed(() => {
-  const profile = presetProfile.value ?? baseProfile.value
-  if (profile === null) return []
-  return [...profile.outputs]
-    .sort((left, right) => left.dac - right.dac)
-    .map((output) => ({
-      dac: output.dac,
-      channel: String(output.dac + 1),
-      enabled: output.enabled,
-      role: output.role as SpeakerRole,
-      roleText: output.role === 'None' ? null : roleLabel(output.role as SpeakerRole)
-    }))
-})
+/** 表格行：用户草稿优先，否则 daemon 真值；两者都没有 = 空表（不拿前端默认布局填）。 */
+const profileRows = computed(() =>
+  profileRowsOf(presetProfile.value, baseProfile.value).map((row) => ({
+    ...row,
+    roleText: row.role === 'None' ? null : roleLabel(row.role)
+  }))
+)
 
 function roleLabel(role: SpeakerRole): string {
   if (!SPEAKER_ROLES.includes(role)) return role
@@ -227,22 +235,13 @@ const presetChanges = computed<number>(() => {
 
 /** 页内变更清单：角色变更（旧值取 daemon 回读 profile）。 */
 const changeItems = computed(() => {
-  const base = baseProfile.value
-  const draft = presetProfile.value
-  if (base === null || draft === null || !presetTouched.value) return []
-  const items: { key: string; label: string; from: string; to: string }[] = []
-  for (const output of draft.outputs) {
-    const before = base.outputs.find((item) => item.dac === output.dac)
-    if (before === undefined) continue
-    if (before.role === output.role && before.enabled === output.enabled) continue
-    items.push({
-      key: String(output.dac),
-      label: t('devicesPage.v2.mapping.changeLabel', { dac: output.dac }),
-      from: before.role === 'None' ? t('devicesPage.v2.mapping.unassigned') : roleLabel(before.role as SpeakerRole),
-      to: output.role === 'None' ? t('devicesPage.v2.mapping.unassigned') : roleLabel(output.role as SpeakerRole)
-    })
-  }
-  return items
+  if (!presetTouched.value) return []
+  return roleChanges(baseProfile.value, presetProfile.value).map((change) => ({
+    key: change.key,
+    label: t('devicesPage.v2.mapping.changeLabel', { dac: change.dac }),
+    from: change.from === 'None' ? t('devicesPage.v2.mapping.unassigned') : roleLabel(change.from),
+    to: change.to === 'None' ? t('devicesPage.v2.mapping.unassigned') : roleLabel(change.to)
+  }))
 })
 
 // 跨页清单：角色/预设草稿登记给「未应用的改动」。
@@ -265,11 +264,13 @@ watch(changeItems, (items) => {
 
 const usedCount = computed(() => profileRows.value.filter((row) => row.enabled).length)
 
-/** 首次拿到 profile 时按原型默认选中 5.1.4 并预计算草稿（不自动写设备）。 */
+/**
+ * 首次拿到 daemon 真值：只恢复用户自己存过的草稿。
+ * **不**预计算任何布局预设 —— 用户没点预设时表格必须原样显示 daemon 的角色（T323）。
+ */
 watch(baseProfile, (profile) => {
   if (profile === null || presetSeeded.value) return
   presetSeeded.value = true
-  presetProfile.value = applyLayoutPreset(profile, '5.1.4')
   restoreDraft(profile)
 }, { immediate: true })
 
@@ -294,25 +295,11 @@ function restoreDraft(base: AudioProfile): void {
   try {
     const raw = window.localStorage.getItem(DRAFT_KEY)
     if (raw === null) return
-    const parsed: unknown = JSON.parse(raw)
-    if (!Array.isArray(parsed) || parsed.length === 0) return
-    const next = { ...base, outputs: base.outputs.map((output) => ({ ...output })) }
-    let touched = false
-    for (const item of parsed) {
-      if (!Array.isArray(item) || item.length < 2) continue
-      const [dac, role, enabled] = item as [unknown, unknown, unknown]
-      if (typeof dac !== 'number' || typeof role !== 'string') continue
-      const target = next.outputs.find((output) => output.dac === dac)
-      if (target === undefined) continue
-      target.role = role as SpeakerRole
-      target.enabled = enabled === true
-      touched = true
-    }
-    if (touched) {
-      presetProfile.value = next
-      presetTouched.value = true
-      presetId.value = null
-    }
+    const restored = restoreStoredDraft(base, JSON.parse(raw) as unknown)
+    if (restored === null) return
+    presetProfile.value = restored.draft
+    presetTouched.value = restored.touched
+    presetId.value = restored.presetId
   } catch {
     // 坏草稿忽略
   }
@@ -536,37 +523,41 @@ function onRefresh(): void {
         </button>
       </div>
 
-      <table class="k-table pool">
-        <thead>
-          <tr>
-            <th>{{ t('devicesPage.v2.mapping.colPool') }}</th>
-            <th>{{ t('devicesPage.v2.mapping.colChannel') }}</th>
-            <th>{{ t('devicesPage.v2.mapping.colRole') }}</th>
-            <th>{{ t('devicesPage.v2.mapping.colName') }}</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="row in profileRows" :key="row.dac">
-            <td>{{ deviceName ?? t('devicesPage.v2.output.unknown') }}</td>
-            <td class="k-mono">{{ row.dac }}</td>
-            <td class="role-cell">
-              <select
-                class="role-select"
-                :value="row.role"
-                :aria-label="t('devicesPage.v2.mapping.roleAria', { dac: row.dac })"
-                :disabled="baseProfile === null || applying"
-                @change="setRole(row.dac, ($event.target as HTMLSelectElement).value)"
-              >
-                <option v-for="role in SPEAKER_ROLES" :key="role" :value="role">
-                  {{ role === 'None' ? t('devicesPage.v2.mapping.unassigned') : roleLabel(role) }}
-                </option>
-              </select>
-              <div class="k-small k-dim readback">{{ t('devicesPage.v2.mapping.readback', { role: readbackRole(row.dac) === null ? t('common.dash') : readbackRole(row.dac) === 'None' ? t('devicesPage.v2.mapping.unassigned') : roleLabel(readbackRole(row.dac) as SpeakerRole) }) }}</div>
-            </td>
-            <td class="k-dim">{{ t('devicesPage.v2.mapping.nameHint') }}</td>
-          </tr>
-        </tbody>
-      </table>
+      <!-- daemon 没上报 profile 时如实显示「未知」，不拿前端默认布局填（T323）。 -->
+      <p v-if="profileRows.length === 0" class="k-empty">{{ t('devicesPage.v2.mapping.noProfile') }}</p>
+      <div v-else class="k-scroll-x">
+        <table class="k-table pool">
+          <thead>
+            <tr>
+              <th>{{ t('devicesPage.v2.mapping.colPool') }}</th>
+              <th>{{ t('devicesPage.v2.mapping.colChannel') }}</th>
+              <th>{{ t('devicesPage.v2.mapping.colRole') }}</th>
+              <th>{{ t('devicesPage.v2.mapping.colName') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in profileRows" :key="row.dac">
+              <td>{{ deviceName ?? t('devicesPage.v2.output.unknown') }}</td>
+              <td class="k-mono">{{ row.dac }}</td>
+              <td class="role-cell">
+                <select
+                  class="role-select"
+                  :value="row.role"
+                  :aria-label="t('devicesPage.v2.mapping.roleAria', { dac: row.dac })"
+                  :disabled="baseProfile === null || applying"
+                  @change="setRole(row.dac, ($event.target as HTMLSelectElement).value)"
+                >
+                  <option v-for="role in SPEAKER_ROLES" :key="role" :value="role">
+                    {{ role === 'None' ? t('devicesPage.v2.mapping.unassigned') : roleLabel(role) }}
+                  </option>
+                </select>
+                <div class="k-small k-dim readback">{{ t('devicesPage.v2.mapping.readback', { role: readbackRole(row.dac) === null ? t('common.dash') : readbackRole(row.dac) === 'None' ? t('devicesPage.v2.mapping.unassigned') : roleLabel(readbackRole(row.dac) as SpeakerRole) }) }}</div>
+              </td>
+              <td class="k-dim">{{ t('devicesPage.v2.mapping.nameHint') }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
 
       <ChangeList :items="changeItems" :open="changeItems.length > 0" />
 

@@ -605,9 +605,20 @@ function stepNames(): readonly string[] {
           </div>
         </div>
         <div class="k-row inputs">
+          <!--
+            * 中心频率是一长串逗号数字（默认 30 个）：单行 input 会按内容撑宽并溢出卡片，
+            * 所以用 2 行 textarea（可换行、可纵向拉高），并且始终不超过容器宽。
+          -->
           <label class="field wide">
             <span>{{ t('calibV2.s3.centers') }}</span>
-            <input v-model="centersText" type="text" inputmode="numeric" />
+            <textarea
+              v-model="centersText"
+              class="centers"
+              rows="2"
+              inputmode="numeric"
+              spellcheck="false"
+              autocomplete="off"
+            />
           </label>
           <label class="field narrow">
             <span>{{ t('calibV2.s3.tolerance') }}</span>
@@ -819,7 +830,33 @@ function stepNames(): readonly string[] {
 .mic-profile__required { margin-top: 6px; }
 
 .hidden-file { display: none; }
-.field.wide input { width: 460px; max-width: 100%; }
+
+/* 文本字段一律不超过容器：窄屏下由全局 :where(input/textarea) 规则兜底，
+ * 这里把「内容宽」改成「容器宽」，长逗号列表才不会把卡片顶开。 */
+.field input,
+.field textarea {
+  max-width: 100%;
+  min-width: 0;
+}
+.field.wide {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.field.wide input,
+.field.wide textarea {
+  width: 100%;
+}
+.field textarea {
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--khaen-border);
+  background: var(--khaen-bg);
+  color: var(--khaen-text);
+  font-family: var(--khaen-font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  resize: vertical;
+}
 
 .calib-v2 { display: flex; flex-direction: column; gap: 14px; }
 .k-steps { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }

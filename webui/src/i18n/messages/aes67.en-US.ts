@@ -172,7 +172,9 @@ export default {
     bufferDirty: 'unsaved buffer changes',
     bufferLatency: 'Target latency (ms)',
     bufferLatencyPlaceholder: 'empty = default',
-    bufferLatencyHint: '1-50 ms; empty = decided by jitter_frames / the rt-host default (4 ms = 192 frames @48k)',
+    // NOTE(T323): a bare `@` is vue-i18n's linked-message prefix and throws SyntaxError: 10 at runtime
+    // (pre-existing defect found by the real-browser run). Escape it as {'@'} so it renders as text.
+    bufferLatencyHint: '1-50 ms; empty = decided by jitter_frames / the rt-host default (4 ms = 192 frames {\'@\'}48k)',
     bufferLatencyRange: 'target latency must be within {min}-{max} ms',
     bufferNoSettings: 'the settings file is unavailable, so buffer settings cannot be changed',
     bufferSaveFailed: 'save failed: {message}',

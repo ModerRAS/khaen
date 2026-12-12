@@ -57,14 +57,10 @@ const loading = ref(false)
 const error = ref<string | null>(null)
 const applying = ref(false)
 const openStreams = ref(new Set<string>())
-const matrixWrap = ref<HTMLElement | null>(null)
 
-/** 手机横向滚动：把左侧输出名列钉住（sticky 在本表格失效，用 translateX 实现）。 */
-function onMatrixScroll(): void {
-  const element = matrixWrap.value
-  if (element === null) return
-  element.style.setProperty('--pin', element.scrollLeft + 'px')
-}
+/* NOTE(T323): 曾经把行标题用「滚动监听 + 位移变量」顶到左边，实际效果是往右滑时标题被
+ * 推到格子上、盖住内容（2026-12-12 真机）。现在改成真 sticky
+ * （styles/v2.css: .k-mx th.corner / .k-mx td.rh），这里不再需要滚动监听。 */
 
 type CellFilter = RoutingFilter
 
@@ -1130,7 +1126,7 @@ onBeforeUnmount(() => {
         <div class="h">{{ t('routingV2.emptyHint') }}</div>
       </div>
 
-      <div v-else ref="matrixWrap" class="k-mx-wrap" @scroll.passive="onMatrixScroll">
+      <div v-else class="k-mx-wrap">
         <table class="k-mx">
           <thead>
             <tr>
@@ -1151,10 +1147,13 @@ onBeforeUnmount(() => {
             <template v-if="!orphanOnly">
               <template v-for="group in streams" :key="group.id">
                 <tr class="grow" :class="{ open: openStreams.has(group.id) }" @click="toggleStream(group.id)">
+                  <!-- 分组行横跨整表：格子本身粘不住（比滚动区还宽），所以把内容包一层 .gpin 让它钉在左缘。 -->
                   <td class="rh gname" :colspan="orderedColumns.length + 1">
-                    <span class="car">▸</span><b>{{ streamTitle(group) }}</b>
-                    <span class="meta">{{ streamMetaText(group) }}</span>
-                    <span class="sum">{{ t('routingV2.streamSum', { count: streamConnected(group) }) }}</span>
+                    <div class="gpin">
+                      <span class="car">▸</span><b>{{ streamTitle(group) }}</b>
+                      <span class="meta">{{ streamMetaText(group) }}</span>
+                      <span class="sum">{{ t('routingV2.streamSum', { count: streamConnected(group) }) }}</span>
+                    </div>
                   </td>
                 </tr>
                 <template v-if="openStreams.has(group.id)">
@@ -1193,9 +1192,11 @@ onBeforeUnmount(() => {
             <template v-for="group in orphanGroups" :key="'orphan-' + group.id">
               <tr class="grow orphan">
                 <td class="rh gname" :colspan="orderedColumns.length + 1">
-                  <span class="car">▸</span><b>⚠ {{ group.label }}</b>
-                  <span class="meta">{{ t('routingV2.orphanGroupMeta', { count: group.rows.length }) }}</span>
-                  <span class="sum">{{ t('routingV2.orphanGroupHint') }}</span>
+                  <div class="gpin">
+                    <span class="car">▸</span><b>⚠ {{ group.label }}</b>
+                    <span class="meta">{{ t('routingV2.orphanGroupMeta', { count: group.rows.length }) }}</span>
+                    <span class="sum">{{ t('routingV2.orphanGroupHint') }}</span>
+                  </div>
                 </td>
               </tr>
               <tr v-for="row in group.rows" :key="row.id" class="child orphan">
@@ -1533,12 +1534,6 @@ tr.child.orphan td.rh { color: var(--khaen-warn-text); }
     overflow: auto;
     -webkit-overflow-scrolling: touch;
   }
-  .k-mx th.corner,
-  .k-mx td.rh {
-    transform: translateX(var(--pin, 0px));
-    z-index: 3;
-    background: var(--khaen-panel);
-  }
   .k-mx tr.child td.c {
     min-width: 44px;
     min-height: 44px;
@@ -1575,14 +1570,7 @@ tr.child.orphan td.rh { color: var(--khaen-warn-text); }
     -webkit-overflow-scrolling: touch;
   }
 
-  /* pin the first column on horizontal scroll (sticky td does not work in this table; --pin + translateX does) */
-  .k-mx th.corner,
-  .k-mx td.rh {
-    transform: translateX(var(--pin, 0px));
-    z-index: 3;
-    background: var(--khaen-panel);
-  }
-
+  /* 行标题列钉住由 styles/v2.css 的 sticky 规则负责（这里只调窄屏尺寸）。 */
   .k-mx tr.child td.c {
     min-width: 44px;
     min-height: 44px;
