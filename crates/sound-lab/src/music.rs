@@ -17,6 +17,7 @@ use khaen_mimo_joint::{solve_joint_with, Allocation};
 use std::path::Path;
 
 pub struct MusicReport {
+    pub pred_band_rms_dbfs: f64,
     pub out: String,
     pub seconds: f64,
     pub peak_dbfs: f64,
@@ -47,6 +48,7 @@ pub fn render(
     dur_s: f64,
     peak_dbfs: f64,
     lookahead_ms: f64,
+    band_rms_target: Option<f64>,
     out_path: &Path,
 ) -> Result<MusicReport> {
     let p = LabParams::default();
@@ -104,6 +106,38 @@ pub fn render(
         }
     }
 
+    // 响度对齐（用户 2026-12-12 要求：处理完音量不能明显变大变小）：
+    // 用 plant 预测麦克风信号，把 50–200 Hz 带内 RMS 拉到给定目标；
+    // 只调公共增益，不改变设计关系。
+    let mic_pred: Vec<f64> = {
+        let total = drives.iter().map(|d| d.len()).max().unwrap_or(0);
+        let fft = Fft::new(next_pow2(total + plants.iter().map(|p| p.len()).max().unwrap_or(0)));
+        let mut acc = vec![0.0f64; total];
+        for (j, d) in drives.iter().enumerate() {
+            let y = fft.convolve(d, &plants[j], d.len() + plants[j].len() - 1);
+            for (t, v) in y.iter().enumerate() {
+                if t < acc.len() {
+                    acc[t] += *v;
+                }
+            }
+        }
+        acc
+    };
+    let band_pred = crate::decay::band_limit_pub(&mic_pred, fs, (50.0, 200.0));
+    let band_rms = (band_pred.iter().map(|v| v * v).sum::<f64>() / band_pred.len().max(1) as f64).sqrt();
+    let mut band_rms_db = 20.0 * band_rms.max(1e-300).log10();
+    let mut drives = drives;
+    if let Some(target) = band_rms_target {
+        let adj = target - band_rms_db;
+        let g2 = 10f64.powf(adj / 20.0);
+        for d in drives.iter_mut() {
+            for v in d.iter_mut() {
+                *v *= g2;
+            }
+        }
+        band_rms_db += adj;
+    }
+
     let total = drives.iter().map(|d| d.len()).max().unwrap_or(0);
     let peak = drives
         .iter()
@@ -137,6 +171,7 @@ pub fn render(
     }
     io::write_wav24_multi(out_path, &out, fs as u32)?;
     Ok(MusicReport {
+        pred_band_rms_dbfs: band_rms_db,
         out: out_path.display().to_string(),
         seconds: total as f64 / fs,
         peak_dbfs,

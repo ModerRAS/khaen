@@ -89,6 +89,10 @@ fn run(args: &[String]) -> i32 {
     }
 }
 
+fn opt_f64_opt(args: &[String], name: &str) -> Option<f64> {
+    opt(args, name).and_then(|v| v.parse::<f64>().ok())
+}
+
 fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter()
         .position(|a| a == name)
@@ -555,9 +559,12 @@ fn cmd_music_ab(args: &[String]) -> i32 {
     let _ = std::fs::create_dir_all(std::path::Path::new(&out).join("rec"));
 
     let mut files = Vec::new();
+    let mut ref_band: Option<f64> = None;
     for support in [false, true] {
         let tag = if support { "on" } else { "off" };
         let wav = format!("{out}/music_{tag}.wav");
+        // 支援版对齐到不支援版的**预测带内电平**：处理完音量不能明显变大变小。
+        let target = if support { ref_band } else { None };
         match khaen_sound_lab::music::render(
             std::path::Path::new(inp),
             std::path::Path::new(&plants),
@@ -566,12 +573,18 @@ fn cmd_music_ab(args: &[String]) -> i32 {
             dur_s,
             peak_dbfs,
             100.0,
+            target,
             std::path::Path::new(&wav),
         ) {
-            Ok(r) => println!(
-                "渲染 {}: {:.1} s，峰值 {:.1} dBFS",
-                tag, r.seconds, r.peak_dbfs
-            ),
+            Ok(r) => {
+                println!(
+                    "渲染 {}: {:.1} s，峰值 {:.1} dBFS，预测带内电平 {:.1} dBFS",
+                    tag, r.seconds, r.peak_dbfs, r.pred_band_rms_dbfs
+                );
+                if !support {
+                    ref_band = Some(r.pred_band_rms_dbfs);
+                }
+            }
             Err(e) => {
                 eprintln!("渲染 {tag} 失败: {e}");
                 return 1;
@@ -651,6 +664,33 @@ fn cmd_music_ab(args: &[String]) -> i32 {
             "
 差为负 = 支援开后尾巴更短（鼓点更干净）"
         );
+        // 按原音频校正：源文件自己在这个带里衰减本来就要多久，多出来的才是房间拖的。
+        if let Ok(chs) = khaen_sound_lab::io::read_wav24_multi(std::path::Path::new(inp)) {
+            let n = chs.first().map(|c| c.len()).unwrap_or(0);
+            let skip = ((start_s * 48_000.0) as usize).min(n);
+            let want = ((dur_s * 48_000.0) as usize).min(n.saturating_sub(skip));
+            let mix: Vec<f64> = (skip..skip + want)
+                .map(|i| chs.iter().map(|c| c[i]).sum::<f64>() / chs.len().max(1) as f64)
+                .collect();
+            let rr = khaen_sound_lab::bands::analyse(&mix, 48_000.0, drop_db);
+            println!(
+                "
+带Hz    源文件t20   OFF房间拖尾   ON房间拖尾"
+            );
+            for ((a, b), s) in per[0].1.iter().zip(per[1].1.iter()).zip(rr.iter()) {
+                println!(
+                    "{:>6.0}  {:>8.0} ms {:>9.0} ms {:>10.0} ms",
+                    s.center_hz,
+                    s.t20_ms,
+                    a.t20_ms - s.t20_ms,
+                    b.t20_ms - s.t20_ms
+                );
+            }
+            println!(
+                "
+拖尾 = 录音 t20 − 源文件 t20；越接近 0 越好"
+            );
+        }
     }
     if ok {
         0
@@ -674,15 +714,48 @@ fn cmd_banddecay(args: &[String]) -> i32 {
         }
     };
     let rows = khaen_sound_lab::bands::analyse(&x, 48_000.0, drop);
-    println!(
-        "{:>7} {:>6} {:>12} {:>12} {:>12}",
-        "带Hz", "事件数", "峰值dB SPL", "中位电平", "掉20dB用时"
-    );
-    for r in rows {
-        println!(
-            "{:>7.0} {:>6} {:>12.1} {:>12.1} {:>10.0} ms",
-            r.center_hz, r.events, r.peak_spl, r.level_spl, r.t20_ms
-        );
+    // --ref 原音频：同一个 kick 在源文件里本来就衰减了多久，
+    // 录音里多出来的那部分才是房间拖的尾巴（用户 2026-12-12 的口径）。
+    let ref_rows = opt(args, "--ref").and_then(|p| {
+        khaen_sound_lab::io::read_wav24_multi(std::path::Path::new(p))
+            .ok()
+            .map(|chs| {
+                let n = chs.first().map(|c| c.len()).unwrap_or(0);
+                let skip = ((opt_f64(args, "--ref-start", 0.0) * 48_000.0) as usize).min(n);
+                let mix: Vec<f64> = (skip..n)
+                    .map(|i| chs.iter().map(|c| c[i]).sum::<f64>() / chs.len().max(1) as f64)
+                    .collect();
+                khaen_sound_lab::bands::analyse(&mix, 48_000.0, drop)
+            })
+    });
+    match &ref_rows {
+        None => {
+            println!(
+                "{:>7} {:>6} {:>12} {:>12} {:>14}",
+                "带Hz", "事件数", "峰值dB SPL", "中位电平", "掉20dB用时"
+            );
+            for r in rows {
+                println!(
+                    "{:>7.0} {:>6} {:>12.1} {:>12.1} {:>11.0} ms",
+                    r.center_hz, r.events, r.peak_spl, r.level_spl, r.t20_ms
+                );
+            }
+        }
+        Some(rr) => {
+            println!(
+                "{:>7} {:>12} {:>12} {:>13}",
+                "带Hz", "录音t20", "源文件t20", "房间拖尾"
+            );
+            for (a, b) in rows.iter().zip(rr.iter()) {
+                println!(
+                    "{:>7.0} {:>9.0} ms {:>9.0} ms {:>10.0} ms",
+                    a.center_hz,
+                    a.t20_ms,
+                    b.t20_ms,
+                    a.t20_ms - b.t20_ms
+                );
+            }
+        }
     }
     0
 }
@@ -783,6 +856,7 @@ fn cmd_music(args: &[String]) -> i32 {
         dur_s,
         peak_dbfs,
         lookahead,
+        opt_f64_opt(args, "--match-band-rms"),
         std::path::Path::new(&out),
     ) {
         Ok(r) => {
