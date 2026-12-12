@@ -513,7 +513,13 @@ export async function collectSeams(page: Page, selector: string, maxParents = 40
         })
         for (const kid of kids) {
           const r = box(kid)
-          if (r.height === 0 && (kid.textContent ?? '').trim().length > 0) zeroHeight.push({ selector: describe(kid), rect: r })
+          // 只统计「有布局盒子但被压扁」的元素。
+          // rect 宽高全为 0 的元素根本没有被渲染（v-if 关掉的区块、display:none 的段），
+          // 把它算成"被压成 0 高"是度量错误，不是缺陷。
+          const rendered = r.width > 0 && kid.getClientRects().length > 0
+          if (rendered && r.height === 0 && (kid.textContent ?? '').trim().length > 0) {
+            zeroHeight.push({ selector: describe(kid), rect: r })
+          }
         }
         for (let i = 0; i + 1 < kids.length; i += 1) {
           const a = box(kids[i])

@@ -9,6 +9,7 @@
 #   PHASE=1 bash scripts/e2e.sh         # Phase 1: chromium 13 视口 × 11 页面
 #   PHASE=2 bash scripts/e2e.sh         # Phase 2: webkit + firefox 代表性视口
 #   PHASE=3 bash scripts/e2e.sh         # Phase 3: 路由矩阵横向滚动专项
+#   PHASE=4 bash scripts/e2e.sh         # 写路径（真实 client + 真实 CSRF）与 CSRF 负向用例
 #   PHASE=dpr bash scripts/e2e.sh       # 高分屏 DPR 扫描
 #   PHASE=bugs bash scripts/e2e.sh      # 四个已知 bug 定点取证
 #   SKIP_PHASE2=1 ...                   # CI 只装了 chromium 时用
@@ -28,6 +29,7 @@ case "$PHASE" in
   dpr) npx playwright test --project=chromium tests/dpr.spec.ts ;;
   bugs) npx playwright test --project=chromium tests/known-bugs.spec.ts ;;
   selfcheck) npx playwright test --project=chromium tests/criteria-selfcheck.spec.ts ;;
+  4) npx playwright test --project=chromium tests/write-path.spec.ts ;;
   all)
     rc=0
     # 逐段跑：某段失败也继续跑完，最后统一返回非零（一次只看第一段失败太费时间）
@@ -35,6 +37,8 @@ case "$PHASE" in
     npx playwright test --project=chromium tests/routing-pin.spec.ts || rc=1
     npx playwright test --project=chromium tests/dpr.spec.ts       || rc=1
     npx playwright test --project=chromium tests/known-bugs.spec.ts || rc=1
+    # Phase 4：写路径（真实 client + 真实 CSRF）。0.2.13 的 403 就是只读 E2E 漏掉的。
+    npx playwright test --project=chromium tests/write-path.spec.ts || rc=1
     # 判据自检放最后：它证明遮挡检测本身还活着（防"为了跑绿放宽判据"）
     npx playwright test --project=chromium tests/criteria-selfcheck.spec.ts || rc=1
     if [ "${SKIP_PHASE2:-0}" != "1" ]; then

@@ -124,7 +124,9 @@ for (const vp of VIEWPORTS) {
       // 这一条**不判 FAIL**：用户的意思是"记录实际 DOM 文本作为待改清单"，
       // 是否是缺陷由 lead/用户裁决（去掉总音量的说法可能是产品决策）。
       writeResult(shotName, { viewport: vp, data, screenshot: shotName + '.png' })
-      expect(data.pageTitle, '音量页标题').toBe('音量与静音')
+      // 标题文案取当前 shipped i18n（volumeV2.title）。它改过（"音量与静音" → "音量"），
+      // 这里断言精确值：用户可见标题被改应当是一次有意识的行为，不该静默漂移。
+      expect(data.pageTitle, '音量页标题').toBe('音量')
       expect(consoleCollector.pageErrors, 'pageerror').toEqual([])
     } finally {
       await context.close()

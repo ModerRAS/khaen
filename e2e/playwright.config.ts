@@ -26,11 +26,13 @@ export default defineConfig({
   reporter: [
     ['list'],
     ['json', { outputFile: path.join(HERE, '.tmp', 'playwright-report.json') }],
-    ['html', { outputFolder: path.join(HERE, '.tmp', 'playwright-report'), open: 'never' }]
+    // 报告/失败产物放 e2e 根下：CI 的 upload-artifact 就抓这两个目录（.github/workflows/ci.yml），
+    // 放到 .tmp 里会让 CI 上传到空目录。
+    ['html', { outputFolder: path.join(HERE, 'playwright-report'), open: 'never' }]
   ],
   globalSetup: path.join(HERE, 'global-setup.ts'),
   globalTeardown: path.join(HERE, 'global-teardown.ts'),
-  outputDir: path.join(HERE, '.tmp', 'test-results'),
+  outputDir: path.join(HERE, 'test-results'),
   use: {
     baseURL: 'http://127.0.0.1:' + PORT,
     // 登录态：globalSetup 写的 storageState（本地临时栈的会话 Cookie）。
