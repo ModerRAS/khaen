@@ -10,13 +10,19 @@ import {
   CALIB_V3_GROUPS_SCHEMA,
   CALIB_V3_CURVES_SCHEMA,
   CALIB_V3_CURVE_SCHEMA,
+  CALIB_V3_SOLVE_JOB_KIND,
+  CALIB_V3_SOLUTION_SCHEMA,
+  E_SOLVE_PLAN_MISMATCH,
   E_TARGET_CURVE_INVALID,
   curveRejection,
+  daemonErrorFrom,
   findReportArtifact,
   parseCurvesResponse,
   parseCurveDetail,
   parseGroupsResponse,
   parseMeasureReport,
+  parseSolution,
+  parseSolveExtras,
   createCalibV3Api,
   type CalibV3CurveWriteRequest
 } from '../src/api/calibV3.ts'
@@ -277,3 +283,287 @@ test('createCalibV3Api uses documented query/verbs for groups and curves', async
   assert.ok(seen[3].url.endsWith('/api/calibration/target-curves/' + 'a'.repeat(64)))
   assert.equal(seen[4].method, 'DELETE')
 })
+
+/* ------------------------------------------------------------ 求解 job（T39） */
+
+const PLAN_SHA = '1'.repeat(64)
+const SOLUTION_SHA = '2'.repeat(64)
+const MANIFEST_SHA = '3'.repeat(64)
+const GRAPH_ID = '0123456789abcdef'
+const CURVE_SHA = 'a'.repeat(64)
+
+/** 求解成功的 GET /jobs/{id} 响应（daemon §7.3 实际形状）。 */
+function solveDetailBody(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    ok: true,
+    schema: 'khaen-calibration-job/v1',
+    job: {
+      id: 'job-solve-1',
+      kind: CALIB_V3_SOLVE_JOB_KIND,
+      status: 'succeeded',
+      verdict: null,
+      step: null,
+      created_at: '2026-12-13T01:00:00.000Z',
+      started_at: '2026-12-13T01:00:01.000Z',
+      finished_at: '2026-12-13T01:00:02.000Z',
+      progress: 1,
+      steps: [
+        { name: 'validate', status: 'succeeded', started_at: null, finished_at: null, sha256: null, detail: null },
+        { name: 'solve_g', status: 'succeeded', started_at: null, finished_at: null, sha256: null, detail: null },
+        { name: 'bundle', status: 'succeeded', started_at: null, finished_at: null, sha256: null, detail: null }
+      ],
+      artifacts: [
+        { name: 'solution.json', sha256: SOLUTION_SHA, bytes: 4096, content_type: 'application/json', downloadable: true },
+        { name: 'plan.bin', sha256: PLAN_SHA, bytes: 2048, content_type: 'application/octet-stream', downloadable: true },
+        { name: 'report.json', sha256: '4'.repeat(64), bytes: 1024, content_type: 'application/json', downloadable: true }
+      ],
+      apply_state: 'not_applied',
+      applied_version: null,
+      applied: false,
+      apply: { state: 'not_applied', applied_version: null, previous_version: null, applied_at: null, plan_sha256: null, error: null },
+      inputs: null,
+      result: null,
+      error: null
+    },
+    inputs_solve: {
+      project: 'default',
+      group_curves: { front: CURVE_SHA },
+      stimulus: null,
+      block_size: null,
+      channels: null
+    },
+    solve: {
+      project: 'default',
+      solution: { name: 'solution.json', artifact: 'projects/<project>/solution/solution.json', sha256: SOLUTION_SHA },
+      plan: {
+        name: 'plan.bin',
+        artifact: 'projects/<project>/plan/plan.bin',
+        sha256: PLAN_SHA,
+        graph_id: GRAPH_ID
+      },
+      manifest_sha256: MANIFEST_SHA,
+      channels: [0, 1, 2],
+      admission_accepted: true,
+      verdict: 'PREDICTED_ONLY',
+      fit_warnings: 2,
+      applied: false,
+      note: 'PREDICTED_ONLY is not a measured PASS'
+    },
+    reasons: {},
+    ...overrides
+  }
+}
+
+/** 工程目录 solution.json 的实际形状（T28 写盘、T38 只读视图下载）。 */
+function solutionBody(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    schema: CALIB_V3_SOLUTION_SCHEMA,
+    kind: CALIB_V3_SOLVE_JOB_KIND,
+    project: 'default',
+    verdict: { status: 'PREDICTED_ONLY', applied: false, measured_pass: false, reason: 'predicted only' },
+    not_applied: true,
+    plan: {
+      path: 'plan/plan.bin',
+      sha256: PLAN_SHA,
+      bytes: 2048,
+      graph_id: GRAPH_ID,
+      schema: 'khaen-plan/v3',
+      sample_rate_hz: 48000,
+      block_size: 128,
+      channels: 2,
+      lanes: 2
+    },
+    channels: [
+      {
+        dac: 0,
+        name: 'CH0',
+        group: 'front',
+        curve: CURVE_SHA,
+        peq: {
+          band_count: 6,
+          bands: [{ type: 'peq', freq_hz: 1000, q: 1.4, gain_db: -2.5, b: [1, 0, 0], a: [1, 0, 0] }]
+        },
+        fit: {
+          band_count: 6,
+          headroom_db: 3.5,
+          headroom_pass: true,
+          modal_residual_after_p: { rms_after_db: 0.8, max_after_db: 1.9 }
+        }
+      },
+      {
+        dac: 1,
+        name: 'CH1',
+        group: 'front',
+        curve: CURVE_SHA,
+        peq: { band_count: 4, bands: [] },
+        fit: null
+      }
+    ],
+    admission: { accepted: true, rejections: [], budget: { plan_bytes: 2048 } },
+    fit: { peq_fit: 'khaen-peq-fit/v1', target_source: 'user_curve', require_design_quality: false, warnings: ['boost limit near 150 Hz', 'wide band residual 1.9 dB'] },
+    ...overrides
+  }
+}
+
+test('parseSolveExtras reads inputs_solve and the solve summary without inventing values', () => {
+  const extras = parseSolveExtras(solveDetailBody())
+  assert.equal(extras.inputs_solve?.project, 'default')
+  assert.deepEqual(extras.inputs_solve?.group_curves, { front: CURVE_SHA })
+  assert.equal(extras.inputs_solve?.stimulus, null)
+  assert.equal(extras.inputs_solve?.block_size, null)
+  assert.equal(extras.solve?.project, 'default')
+  assert.equal(extras.solve?.plan.sha256, PLAN_SHA)
+  assert.equal(extras.solve?.plan.graph_id, GRAPH_ID)
+  assert.deepEqual(extras.solve?.channels, [0, 1, 2])
+  assert.equal(extras.solve?.admission_accepted, true)
+  assert.equal(extras.solve?.verdict, 'PREDICTED_ONLY')
+  assert.equal(extras.solve?.fit_warnings, 2)
+  assert.equal(extras.solve?.applied, false)
+  assert.equal(extras.apply_error, null)
+})
+
+test('parseSolveExtras keeps a running job null (no solve summary yet) and reads job.apply.error', () => {
+  const running = solveDetailBody()
+  running.solve = null
+  running.inputs_solve = null
+  ;(running.job as Record<string, unknown>).status = 'running'
+  ;(running.job as Record<string, unknown>).progress = 0.4
+  const extras = parseSolveExtras(running)
+  assert.equal(extras.solve, null)
+  assert.equal(extras.inputs_solve, null)
+
+  const failedApply = solveDetailBody()
+  ;(failedApply.job as Record<string, unknown>).apply = {
+    state: 'not_applied',
+    applied_version: null,
+    previous_version: null,
+    applied_at: null,
+    plan_sha256: null,
+    error: { code: E_SOLVE_PLAN_MISMATCH, message: 'expected 1 actual 2' }
+  }
+  const failed = parseSolveExtras(failedApply)
+  assert.equal(failed.apply_error?.code, E_SOLVE_PLAN_MISMATCH)
+  assert.match(failed.apply_error?.message ?? '', /expected 1 actual 2/)
+})
+
+test('parseSolveExtras rejects type drift instead of coercing it', () => {
+  const drift = solveDetailBody()
+  ;(drift.solve as Record<string, unknown>).admission_accepted = 'yes'
+  assert.throws(
+    () => parseSolveExtras(drift),
+    (error: unknown) => error instanceof ApiError && error.code === 'invalid_response'
+  )
+  const missing = solveDetailBody()
+  delete (missing.solve as Record<string, unknown>).plan
+  assert.throws(
+    () => parseSolveExtras(missing),
+    (error: unknown) => error instanceof ApiError && error.code === 'invalid_response'
+  )
+})
+
+test('parseSolution reads plan identity, per-channel fit and fit warnings verbatim', () => {
+  const solution = parseSolution(solutionBody())
+  assert.equal(solution.schema, CALIB_V3_SOLUTION_SCHEMA)
+  assert.equal(solution.project, 'default')
+  assert.equal(solution.verdict_status, 'PREDICTED_ONLY')
+  assert.equal(solution.not_applied, true)
+  assert.equal(solution.plan.sha256, PLAN_SHA)
+  assert.equal(solution.plan.bytes, 2048)
+  assert.equal(solution.plan.graph_id, GRAPH_ID)
+  assert.equal(solution.plan.lanes, 2)
+  assert.equal(solution.channels.length, 2)
+  assert.equal(solution.channels[0].dac, 0)
+  assert.equal(solution.channels[0].band_count, 6)
+  assert.equal(solution.channels[0].modal_rms_db, 0.8)
+  assert.equal(solution.channels[0].headroom_pass, true)
+  assert.equal(solution.channels[1].band_count, 4)
+  assert.equal(solution.channels[1].headroom_db, null)
+  assert.equal(solution.admission.accepted, true)
+  assert.deepEqual(solution.fit_warnings, ['boost limit near 150 Hz', 'wide band residual 1.9 dB'])
+})
+
+test('parseSolution rejects an unknown schema and malformed admission', () => {
+  assert.throws(
+    () => parseSolution(solutionBody({ schema: 'khaen-plan/v3' })),
+    (error: unknown) => error instanceof ApiError && error.code === 'invalid_response'
+  )
+  const drift = solutionBody()
+  ;(drift.admission as Record<string, unknown>).accepted = 'true'
+  assert.throws(
+    () => parseSolution(drift),
+    (error: unknown) => error instanceof ApiError && error.code === 'invalid_response'
+  )
+})
+
+test('daemonErrorFrom keeps code/message/details verbatim and ignores non-API errors', () => {
+  const error = new ApiError({
+    status: 409,
+    code: E_SOLVE_PLAN_MISMATCH,
+    message: 'plan sha256 mismatch: expected ' + PLAN_SHA + ', actual ' + '9'.repeat(64),
+    details: { step: 'plan_sha256', expected_sha256: PLAN_SHA, actual_sha256: '9'.repeat(64), expected_bytes: 2048, actual_bytes: 2048 }
+  })
+  const daemon = daemonErrorFrom(error)
+  assert.equal(daemon?.status, 409)
+  assert.equal(daemon?.code, E_SOLVE_PLAN_MISMATCH)
+  assert.equal(daemon?.details?.step, 'plan_sha256')
+  assert.equal(daemon?.details?.expected_sha256, PLAN_SHA)
+  assert.equal(daemon?.details?.actual_sha256, '9'.repeat(64))
+  assert.equal(daemonErrorFrom(new Error('boom')), null)
+})
+
+test('createCalibV3Api sends the exact solve job body (kind + group_curves) and CSRF header', async () => {
+  const { fetch, calls } = createRecordingFetch((call) => {
+    if (call.url.endsWith('/api/calibration/jobs')) {
+      return jsonResponse(202, { ok: true, job_id: 'job-solve-9', state: 'queued', location: '/api/calibration/jobs/job-solve-9' })
+    }
+    return jsonResponse(404, { error: { code: 'not_found', message: 'no route' } })
+  })
+  const client = new ApiClient({ baseUrl: 'http://127.0.0.1:8799', fetchImpl: fetch, csrfToken: () => 'csrf-token' })
+  const api = createCalibV3Api(client)
+  const created = await api.createSolveJob({
+    kind: CALIB_V3_SOLVE_JOB_KIND,
+    inputs: { project: 'default', group_curves: { front: CURVE_SHA } }
+  })
+  assert.equal(created.job_id, 'job-solve-9')
+  assert.equal(calls[0].method, 'POST')
+  assert.equal(calls[0].headers['X-KHAEN-CSRF'], 'csrf-token')
+  assert.deepEqual(JSON.parse(String(calls[0].body)), {
+    kind: 'calibration_solve',
+    inputs: { project: 'default', group_curves: { front: CURVE_SHA } }
+  })
+})
+
+test('createCalibV3Api getSolveJob returns the job plus solve extras from one GET; applyJob POSTs {}', async () => {
+  const seen: Array<{ method: string; url: string; body: string | undefined }> = []
+  const { fetch } = createRecordingFetch((call) => {
+    seen.push({ method: call.method, url: call.url, body: typeof call.body === 'string' ? call.body : undefined })
+    if (call.method === 'GET') return jsonResponse(200, solveDetailBody())
+    return jsonResponse(200, {
+      applied: true,
+      job_id: 'job-solve-1',
+      applied_version: 2,
+      graph_id: GRAPH_ID,
+      sha256: PLAN_SHA,
+      snapshot: { version: null, graph_id: null, sha256: null },
+      ack: { synthetic: false, actual: true },
+      readback: { version: 2 },
+      applied_at: '2026-12-13T01:02:03Z',
+      reasons: {}
+    })
+  })
+  const client = new ApiClient({ baseUrl: 'http://127.0.0.1:8799', fetchImpl: fetch, csrfToken: () => 'csrf-token' })
+  const api = createCalibV3Api(client)
+  const detail = await api.getSolveJob('job-solve-1')
+  assert.equal(detail.response.job.id, 'job-solve-1')
+  assert.equal(detail.response.job.apply_state, 'not_applied')
+  assert.equal(detail.extras.solve?.plan.graph_id, GRAPH_ID)
+  assert.equal(seen[0].method, 'GET')
+  assert.ok(seen[0].url.endsWith('/api/calibration/jobs/job-solve-1'))
+
+  const outcome = await api.applyJob('job-solve-1')
+  assert.equal(outcome.kind, 'applied')
+  assert.equal(seen[1].method, 'POST')
+  assert.ok(seen[1].url.endsWith('/api/calibration/jobs/job-solve-1/apply'))
+  assert.deepEqual(JSON.parse(seen[1].body ?? '{}'), {})
+})
+

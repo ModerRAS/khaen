@@ -20,7 +20,7 @@
  *   - 控件找不到 → **FAIL**（说明接线断了）。
  */
 import { expect, test } from '@playwright/test'
-import { gotoPage, newContext, shot, writeResult } from '../lib/run'
+import { collectConsole, gotoPage, newContext, shot, writeResult } from '../lib/run'
 
 const BASE_URL = process.env.KHAEN_E2E_BASE_URL ?? 'http://127.0.0.1:' + (process.env.KHAEN_E2E_PORT ?? 8799)
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
@@ -303,6 +303,44 @@ const CASES: CaseSpec[] = [
     },
     // 写后真实回读：job 列表 total 必须 >= 1（创建回执被 daemon 接受并落盘）。
     readback: { path: '/api/calibration/jobs', expected: [{ key: 'total', value: 1 }] }
+  },
+  {
+    id: 'calibration-solve',
+    page: '/calibration',
+    control: '第 3 步求解（POST /api/calibration/jobs {kind:calibration_solve, inputs.group_curves}）',
+    required: true,
+    run: async (page) => {
+      // 先读真实曲线列表（读接口；写请求仍由页面自己的 client 发出）。
+      const response = await page.request.get(BASE_URL + '/api/calibration/target-curves')
+      if (!response.ok()) throw new Error('CONTROL_DISABLED: GET /api/calibration/target-curves HTTP ' + response.status())
+      const body = (await response.json()) as { curves?: Array<{ id: string; group: string; superseded_by: string | null }> }
+      const current = (body.curves ?? []).filter((curve) => curve.superseded_by === null)
+      if (current.length === 0) {
+        throw new Error('CONTROL_DISABLED: 还没有目标曲线（第 2 步目标曲线写路径用例必须先保存一条）')
+      }
+      const target = current[0] as { id: string; group: string; superseded_by: string | null }
+      const step3 = page.locator('.c3-step[data-step="3"]')
+      if ((await step3.count()) === 0) throw new Error('CONTROL_DISABLED: 新校准页没有步骤 3 按钮')
+      await step3.click({ timeout: 5000 })
+      await page.locator('[data-testid="solve-panel"]').waitFor({ state: 'visible', timeout: 8000 })
+      const groupSelect = page.locator('.c3-solve-group')
+      const groupIds = await groupSelect
+        .locator('option')
+        .evaluateAll((nodes) => nodes.map((node) => (node as HTMLOptionElement).value))
+      if (groupIds.includes(target.group)) await groupSelect.selectOption(target.group)
+      await page.locator('.c3-solve-curve').selectOption(target.id)
+      const solveButton = page.locator('.c3-solve')
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        if (!(await solveButton.isDisabled())) break
+        await page.waitForTimeout(250)
+      }
+      if (await solveButton.isDisabled()) {
+        throw new Error('CONTROL_DISABLED: 选好组/曲线后求解按钮仍被禁用')
+      }
+      await solveButton.click({ timeout: 5000 })
+      // 真后端：必须出现 job 或 daemon 原文（求解失败也要原样显示，不许静默）。
+      await page.locator('.c3-solve-job, .c3-solve-error').first().waitFor({ state: 'visible', timeout: 20000 })
+    }
   }
 ]
 
@@ -454,6 +492,450 @@ test('[write-path] 负向：不带 CSRF 的写请求必须被 daemon 403 拒绝'
     expect(outcome.status, '不带 CSRF 的写请求必须被拒绝（否则鉴权被放松了）：' + outcome.body.slice(0, 200)).toBe(403)
     const parsed = parseDaemonError(outcome.body)
     expect(parsed.code, '403 的稳定错误码应为 forbidden').toBe('forbidden')
+  } finally {
+    await context.close()
+  }
+})
+/* ===========================================================================
+ * 校准第 3/4 步（求解 / 应用）：假后端确定性路径
+ *
+ * 为什么用假后端：本地 E2E 栈没有任何测量工程（projects/<id>/measurement/ 不存在），
+ * 真实 calibration_solve 一定在 validate 阶段失败 —— 那能覆盖"失败如实显示"，但覆盖不到
+ * "求解成功 -> 摘要 -> 应用成功 -> applied 变真" 这条真功能路径。这里用 page.route 做
+ * **只读+写回执**的确定性假后端，断言页面真的发出带 CSRF 的写请求、真的按回执更新 UI；
+ * 真实 daemon 的失败原文另由 CASES 里的 calibration-solve 用例覆盖。
+ * =========================================================================== */
+
+const SOLVE_CURVE_ID = 'a'.repeat(64)
+const SOLVE_PLAN_SHA = '1'.repeat(64)
+const SOLVE_PLAN_GRAPH_ID = '0123456789abcdef'
+const SOLVE_SOLUTION_SHA = '2'.repeat(64)
+const SOLVE_MANIFEST_SHA = '3'.repeat(64)
+const SOLVE_TAMPERED_PLAN_SHA = '9'.repeat(64)
+const SOLVE_APPLIED_AT = '2026-12-13T01:02:03Z'
+
+interface SolveMutation {
+  method: string
+  path: string
+  bodyText: string
+  csrf: string | null
+}
+
+interface FakeSolveBackend {
+  mutations: SolveMutation[]
+}
+
+function fakeGroupsBody(): Record<string, unknown> {
+  return {
+    ok: true,
+    schema: 'khaen-calibration-groups/v1',
+    layout: '2.0',
+    source: 'audio_profile',
+    groups: [{ id: 'all', roles: ['L', 'R'], channels: [0, 1], inherits: null }],
+    reasons: {}
+  }
+}
+
+function fakeCurveSummary(): Record<string, unknown> {
+  return {
+    id: SOLVE_CURVE_ID,
+    sha256: SOLVE_CURVE_ID,
+    created_at: '2026-12-13T01:00:00.000Z',
+    updated_at: '2026-12-13T01:00:00.000Z',
+    superseded_by: null,
+    layout: '2.0',
+    group: 'all',
+    name: 'flat',
+    note: null,
+    point_count: 17,
+    interpolation: 'log_frequency_linear',
+    edge_policy: 'hold',
+    normalization: 'ref_1k',
+    max_boost_db: 6,
+    curtains: null,
+    coverage: { min_hz: 20, max_hz: 20000, covers_20_20k: true, at_20hz: 0, at_20khz: 0 },
+    boost: { computed_db: 0, warning: false },
+    points_sha256: 'b'.repeat(64),
+    family: 'magnitude_only',
+    source: 'user',
+    base_id: null
+  }
+}
+
+function fakeSolveSolutionBody(): Record<string, unknown> {
+  return {
+    schema: 'khaen-calibration-solution/v1',
+    kind: 'calibration_solve',
+    project: 'default',
+    verdict: { status: 'PREDICTED_ONLY', applied: false, measured_pass: false, reason: 'predicted only' },
+    not_applied: true,
+    plan: {
+      path: 'plan/plan.bin',
+      sha256: SOLVE_PLAN_SHA,
+      bytes: 4096,
+      graph_id: SOLVE_PLAN_GRAPH_ID,
+      sample_rate_hz: 48000,
+      block_size: 128,
+      channels: 2,
+      lanes: 2
+    },
+    channels: [
+      {
+        dac: 0,
+        name: 'CH0',
+        group: 'all',
+        curve: SOLVE_CURVE_ID,
+        peq: { band_count: 6, bands: [] },
+        fit: { band_count: 6, headroom_db: 3.5, headroom_pass: true, modal_residual_after_p: { rms_after_db: 0.8, max_after_db: 1.9 } }
+      },
+      {
+        dac: 1,
+        name: 'CH1',
+        group: 'all',
+        curve: SOLVE_CURVE_ID,
+        peq: { band_count: 4, bands: [] },
+        fit: { band_count: 4, headroom_db: 4.5, headroom_pass: true, modal_residual_after_p: { rms_after_db: 0.6, max_after_db: 1.4 } }
+      }
+    ],
+    admission: { accepted: true, rejections: [] },
+    fit: { peq_fit: 'khaen-peq-fit/v1', target_source: 'user_curve', warnings: ['boost limit near 150 Hz'] }
+  }
+}
+
+function fakeSolveJobDetail(running: boolean, applied: boolean): Record<string, unknown> {
+  const job: Record<string, unknown> = {
+    id: 'job-solve-1',
+    kind: 'calibration_solve',
+    status: running ? 'running' : 'succeeded',
+    verdict: null,
+    step: running ? 'solve_g' : null,
+    created_at: '2026-12-13T01:00:00.000Z',
+    started_at: '2026-12-13T01:00:01.000Z',
+    finished_at: running ? null : '2026-12-13T01:00:02.000Z',
+    progress: running ? 0.4 : 1,
+    steps: [
+      { name: 'validate', status: 'succeeded', started_at: null, finished_at: null, sha256: null, detail: null },
+      {
+        name: 'solve_g',
+        status: running ? 'running' : 'succeeded',
+        started_at: null,
+        finished_at: null,
+        sha256: running ? null : SOLVE_SOLUTION_SHA,
+        detail: null
+      },
+      { name: 'bundle', status: running ? 'pending' : 'succeeded', started_at: null, finished_at: null, sha256: null, detail: null }
+    ],
+    artifacts: running
+      ? []
+      : [
+          { name: 'solution.json', sha256: SOLVE_SOLUTION_SHA, bytes: 4096, content_type: 'application/json', downloadable: true },
+          { name: 'plan.bin', sha256: SOLVE_PLAN_SHA, bytes: 4096, content_type: 'application/octet-stream', downloadable: true },
+          { name: 'report.json', sha256: '4'.repeat(64), bytes: 1024, content_type: 'application/json', downloadable: true }
+        ],
+    apply_state: applied ? 'applied' : 'not_applied',
+    applied_version: applied ? 2 : null,
+    applied,
+    apply: applied
+      ? {
+          state: 'applied',
+          applied_version: 2,
+          previous_version: 1,
+          applied_at: SOLVE_APPLIED_AT,
+          plan_sha256: SOLVE_PLAN_SHA,
+          error: null
+        }
+      : { state: 'not_applied', applied_version: null, previous_version: null, applied_at: null, plan_sha256: null, error: null },
+    inputs: null,
+    result: null,
+    error: null
+  }
+  return {
+    ok: true,
+    schema: 'khaen-calibration-job/v1',
+    job,
+    inputs_solve: { project: 'default', group_curves: { all: SOLVE_CURVE_ID }, stimulus: null, block_size: null, channels: null },
+    solve: running
+      ? null
+      : {
+          project: 'default',
+          solution: { name: 'solution.json', artifact: 'projects/<project>/solution/solution.json', sha256: SOLVE_SOLUTION_SHA },
+          plan: {
+            name: 'plan.bin',
+            artifact: 'projects/<project>/plan/plan.bin',
+            sha256: SOLVE_PLAN_SHA,
+            graph_id: SOLVE_PLAN_GRAPH_ID
+          },
+          manifest_sha256: SOLVE_MANIFEST_SHA,
+          channels: [0, 1],
+          admission_accepted: true,
+          verdict: 'PREDICTED_ONLY',
+          fit_warnings: 1,
+          applied,
+          note: 'PREDICTED_ONLY is not a measured PASS'
+        },
+    reasons: {}
+  }
+}
+
+/**
+ * 确定性假后端：组/曲线列表、求解 job 轮询、solution.json 下载、apply 回执。
+ * 写请求仍然由页面自己的 ApiClient 发出（CSRF 头由被测代码添加），这里只替换网络回执。
+ */
+async function mockSolveBackend(
+  page: import('@playwright/test').Page,
+  mode: 'success' | 'mismatch'
+): Promise<FakeSolveBackend> {
+  const backend: FakeSolveBackend = { mutations: [] }
+  let polls = 0
+  let applied = false
+
+  await page.route('**/api/calibration/groups**', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(fakeGroupsBody()) })
+  })
+  await page.route('**/api/calibration/target-curves**', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ok: true,
+        schema: 'khaen-calibration-target-curves/v1',
+        project: 'default',
+        total: 1,
+        limit: 20,
+        offset: 0,
+        curves: [fakeCurveSummary()],
+        reasons: {}
+      })
+    })
+  })
+  await page.route('**/api/calibration/jobs**', async (route) => {
+    const request = route.request()
+    const pathname = new URL(request.url()).pathname
+    const method = request.method()
+    if (method === 'POST' && pathname === '/api/calibration/jobs') {
+      backend.mutations.push({ method, path: pathname, bodyText: request.postData() ?? '', csrf: request.headers()['x-khaen-csrf'] ?? null })
+      await route.fulfill({
+        status: 202,
+        contentType: 'application/json',
+        body: JSON.stringify({ ok: true, job_id: 'job-solve-1', state: 'queued', location: '/api/calibration/jobs/job-solve-1' })
+      })
+      return
+    }
+    if (method === 'GET' && pathname === '/api/calibration/jobs/job-solve-1') {
+      polls += 1
+      // 第一次轮询报 running（覆盖真实进度/阶段展示），之后报 succeeded。
+      const running = polls <= 1 && !applied
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(fakeSolveJobDetail(running, applied)) })
+      return
+    }
+    if (method === 'GET' && pathname.endsWith('/artifacts/solution.json')) {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(fakeSolveSolutionBody()) })
+      return
+    }
+    if (method === 'POST' && pathname === '/api/calibration/jobs/job-solve-1/apply') {
+      backend.mutations.push({ method, path: pathname, bodyText: request.postData() ?? '', csrf: request.headers()['x-khaen-csrf'] ?? null })
+      if (mode === 'mismatch') {
+        await route.fulfill({
+          status: 409,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: false,
+            error: {
+              code: 'E_SOLVE_PLAN_MISMATCH',
+              message:
+                'the plan on disk does not reconcile with solution.json (job job-solve-1): expected sha256 ' +
+                SOLVE_PLAN_SHA +
+                ', actual ' +
+                SOLVE_TAMPERED_PLAN_SHA,
+              details: {
+                job_id: 'job-solve-1',
+                step: 'plan_sha256',
+                expected_sha256: SOLVE_PLAN_SHA,
+                actual_sha256: SOLVE_TAMPERED_PLAN_SHA,
+                expected_bytes: 4096,
+                actual_bytes: 4096,
+                expected_source: 'solution.json plan.sha256',
+                actual_source: 'plan/plan.bin bytes'
+              }
+            }
+          })
+        })
+        return
+      }
+      applied = true
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ok: true,
+          applied: true,
+          job_id: 'job-solve-1',
+          applied_version: 2,
+          applied_block: 128,
+          graph_id: SOLVE_PLAN_GRAPH_ID,
+          sha256: SOLVE_PLAN_SHA,
+          snapshot: { version: 1, graph_id: 'fedcba9876543210', sha256: null },
+          ack: { synthetic: false, actual: true },
+          readback: { version: 2, graph_id: SOLVE_PLAN_GRAPH_ID },
+          applied_at: SOLVE_APPLIED_AT,
+          reasons: {}
+        })
+      })
+      return
+    }
+    await route.continue()
+  })
+  return backend
+}
+
+/** 第 3 步：选曲线 -> 求解 -> 等摘要；返回是否有摘要。 */
+async function solveToSummary(
+  page: import('@playwright/test').Page,
+  failures: string[]
+): Promise<boolean> {
+  await page.locator('.c3-step[data-step="3"]').click()
+  try {
+    await page.locator('[data-testid="solve-panel"]').waitFor({ state: 'visible', timeout: 8000 })
+    await page.locator('.c3-solve-curve').selectOption(SOLVE_CURVE_ID, { timeout: 5000 })
+  } catch (error) {
+    failures.push('[solve] 第 3 步控件不可用：' + String(error).slice(0, 160))
+    return false
+  }
+  const solveButton = page.locator('.c3-solve')
+  if (await solveButton.isDisabled()) {
+    failures.push('[solve] 选好组/曲线后求解按钮仍被禁用')
+    return false
+  }
+  await solveButton.click()
+  try {
+    await page.locator('.c3-solve-summary').waitFor({ state: 'visible', timeout: 25000 })
+  } catch {
+    failures.push('[solve] 25s 内没有出现求解摘要（假后端已经返回 succeeded）')
+    return false
+  }
+  const summaryText = await page.locator('.c3-solve-summary').innerText()
+  for (const expected of [SOLVE_PLAN_SHA, SOLVE_PLAN_GRAPH_ID, 'PREDICTED_ONLY']) {
+    if (!summaryText.includes(expected)) failures.push('[solve] 摘要缺少 ' + expected)
+  }
+  if (!/4 ?096|4096/.test(summaryText)) failures.push('[solve] 摘要没有显示 plan 字节数 4096')
+  const channelRows = await page.locator('.c3-solve-channels tbody tr').count()
+  if (channelRows !== 2) failures.push('[solve] 每通道表 ' + channelRows + ' 行（solution.json 有 2 个通道）')
+  return true
+}
+
+test('[write-path] 校准求解/应用（假后端：真按钮 + 摘要 + 应用回执 + CSRF）', async ({ browser }, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium', '写路径 E2E 只在 chromium 跑（CI 同一套流程）')
+  const context = await newContext(browser, 1440, 960, 1)
+  const page = await context.newPage()
+  const consoleCollector = collectConsole(page)
+  const failures: string[] = []
+  const rows: Array<Record<string, unknown>> = []
+  try {
+    const backend = await mockSolveBackend(page, 'success')
+    await gotoPage(page, BASE_URL, '/calibration')
+    const solved = await solveToSummary(page, failures)
+    if (solved) {
+      await shot(page, 'writepath-calibration-solve-summary')
+      await page.locator('.c3-step[data-step="4"]').click()
+      await page.locator('[data-testid="apply-panel"]').waitFor({ state: 'visible', timeout: 8000 })
+      const planText = (await page.locator('.c3-apply-plan').innerText()).trim()
+      if (!planText.includes(SOLVE_PLAN_SHA)) failures.push('[apply] 「将应用的方案」没有 plan sha256')
+      if (!planText.includes(SOLVE_PLAN_GRAPH_ID)) failures.push('[apply] 「将应用的方案」没有 graph_id')
+      const applyButton = page.locator('.c3-apply')
+      if ((await applyButton.count()) === 0) failures.push('[apply] 没有应用按钮')
+      else if (await applyButton.isDisabled()) failures.push('[apply] 有方案时应用按钮仍被禁用')
+      else await applyButton.click()
+      await page.locator('.c3-apply-receipt, .c3-apply-error').first().waitFor({ state: 'visible', timeout: 20000 })
+      const receipt = page.locator('.c3-apply-receipt')
+      if ((await receipt.count()) === 0) {
+        failures.push('[apply] 成功回执没有显示：' + (await page.locator('.c3-apply-error').innerText()).slice(0, 200))
+      } else {
+        const receiptText = (await receipt.innerText()).trim()
+        if (!receiptText.includes(SOLVE_APPLIED_AT)) failures.push('[apply] 回执没有应用时刻')
+        if (!receiptText.includes('2')) failures.push('[apply] 回执没有应用版本')
+        if (!(await page.locator('.c3-apply').isDisabled())) failures.push('[apply] 应用成功后按钮未禁用')
+        const appliedText = (await page.locator('.c3-apply').innerText()).trim()
+        if (!appliedText.includes('已应用')) failures.push('[apply] 应用成功后按钮文案不是「已应用」：' + appliedText)
+      }
+      rows.push({
+        solve: { status: 'succeeded', summaryVisited: true },
+        apply: { applied: (await page.locator('.c3-apply-receipt').count()) > 0, disabled: await page.locator('.c3-apply').isDisabled() },
+        mutations: backend.mutations
+      })
+      await shot(page, 'writepath-calibration-apply-receipt')
+    }
+
+    // 写请求必须带 CSRF（缺 CSRF 就是 403 —— 0.2.13 的漏测点）。
+    const solvePost = backend.mutations.find((entry) => entry.method === 'POST' && entry.path === '/api/calibration/jobs')
+    if (solvePost === undefined) {
+      failures.push('[solve] 页面上没有发出 POST /api/calibration/jobs（写路径没接线）')
+    } else {
+      if (solvePost.csrf === null || solvePost.csrf.length === 0) failures.push('[solve] 求解 POST 没有带 X-KHAEN-CSRF')
+      const body = JSON.parse(solvePost.bodyText || '{}') as {
+        kind?: string
+        inputs?: { project?: string; group_curves?: Record<string, string> }
+      }
+      if (body.kind !== 'calibration_solve') failures.push('[solve] 请求 kind 不是 calibration_solve：' + body.kind)
+      if (body.inputs?.project !== 'default') failures.push('[solve] 请求没有带 project=default：' + JSON.stringify(body.inputs))
+      if (body.inputs?.group_curves?.all !== SOLVE_CURVE_ID) {
+        failures.push('[solve] 请求 group_curves 不对：' + JSON.stringify(body.inputs?.group_curves))
+      }
+    }
+    const applyPost = backend.mutations.find((entry) => entry.method === 'POST' && entry.path.endsWith('/apply'))
+    if (applyPost === undefined) {
+      failures.push('[apply] 页面上没有发出 POST /api/calibration/jobs/{id}/apply')
+    } else {
+      if (applyPost.csrf === null || applyPost.csrf.length === 0) failures.push('[apply] 应用 POST 没有带 X-KHAEN-CSRF')
+      if ((applyPost.bodyText || '{}').trim() !== '{}') failures.push('[apply] 应用请求体应为 {}（旧单发）：' + applyPost.bodyText)
+    }
+
+    if (consoleCollector.consoleErrors.length > 0) {
+      failures.push('[console] ' + consoleCollector.consoleErrors.slice(0, 3).join(' | ').slice(0, 400))
+    }
+    if (consoleCollector.pageErrors.length > 0) {
+      failures.push('[pageerror] ' + consoleCollector.pageErrors.slice(0, 2).join(' | ').slice(0, 400))
+    }
+
+    writeResult('write-path-calibration-solve', { failures, rows, mutations: backend.mutations })
+    expect(failures, failures.join('\n')).toEqual([])
+  } finally {
+    await context.close()
+  }
+})
+
+test('[write-path] 校准应用失败：E_SOLVE_PLAN_MISMATCH 的 code/期望/实际 sha256 原样显示', async ({ browser }, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium', '写路径 E2E 只在 chromium 跑（CI 同一套流程）')
+  const context = await newContext(browser, 1440, 960, 1)
+  const page = await context.newPage()
+  const failures: string[] = []
+  try {
+    const backend = await mockSolveBackend(page, 'mismatch')
+    await gotoPage(page, BASE_URL, '/calibration')
+    const solved = await solveToSummary(page, failures)
+    if (solved) {
+      await page.locator('.c3-step[data-step="4"]').click()
+      await page.locator('[data-testid="apply-panel"]').waitFor({ state: 'visible', timeout: 8000 })
+      const applyButton = page.locator('.c3-apply')
+      await applyButton.click({ timeout: 5000 })
+      const error = page.locator('.c3-apply-error')
+      await error.waitFor({ state: 'visible', timeout: 20000 })
+      const text = await error.innerText()
+      for (const expected of ['E_SOLVE_PLAN_MISMATCH', 'plan_sha256', SOLVE_PLAN_SHA, SOLVE_TAMPERED_PLAN_SHA]) {
+        if (!text.includes(expected)) failures.push('[apply-error] daemon 原文缺少 ' + expected)
+      }
+      if (!text.includes('expected_sha256') || !text.includes('actual_sha256')) {
+        failures.push('[apply-error] details 没有原样展示 expected_sha256/actual_sha256')
+      }
+      if ((await page.locator('.c3-apply-receipt').count()) > 0) failures.push('[apply] 对账失败却显示了回执（假成功）')
+      if (await applyButton.isDisabled()) failures.push('[apply] 对账失败后应用按钮被禁用（无法重试）')
+      const appliedLabel = (await applyButton.innerText()).trim()
+      if (appliedLabel.includes('已应用')) failures.push('[apply] 对账失败却显示「已应用」')
+      await shot(page, 'writepath-calibration-apply-mismatch')
+    }
+    const applyPost = backend.mutations.find((entry) => entry.method === 'POST' && entry.path.endsWith('/apply'))
+    if (applyPost === undefined) failures.push('[apply] 没有发出 apply 写请求')
+    writeResult('write-path-calibration-apply-mismatch', { failures, mutations: backend.mutations })
+    expect(failures, failures.join('\n')).toEqual([])
   } finally {
     await context.close()
   }

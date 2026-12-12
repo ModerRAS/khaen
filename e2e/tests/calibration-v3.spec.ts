@@ -5,7 +5,8 @@
  *   1) 第 1 步关键控件可见（安全提示 / 工程 / 通道 / 出声授权 / 开始按钮），
  *      开始按钮在未授权前是禁用的（不发出任何测量请求）；
  *   2) 第 2 步：组来自后端（select 有 option）、画板圆点可见且键盘可改增益、保存按钮可见；
- *   3) 第 3/4 步：占位可见、写清缺什么、**没有任何假按钮**；
+ *   3) 第 3/4 步：真按钮（求解/应用）存在且可点；点求解必须出现后端 job 或 daemon 原文，
+ *      不许"点完没反应"、不许假成功；没有可应用方案时第 4 步给出原因 + 可点的「去第 3 步」；
  *   4) 全程 elementFromPoint 遮挡判定 + 区域不重叠（步骤条 vs 面板、画板 vs 侧栏）+ 零 console error。
  *
  * 判据全部用 e2e/lib/checks.ts（auditPage / auditRegions / summarizeAudit），不新造判据。
@@ -41,6 +42,20 @@ const STEP2_ELEMENTS: KeyElementSpec[] = [
   { name: '画板圆点', selector: '.c3-board__handle', max: 3, required: true },
   { name: '保存按钮', selector: '.c3-save', required: true },
   { name: '已保存曲线区', selector: '.c3-curves', required: true }
+]
+
+const STEP3_ELEMENTS: KeyElementSpec[] = [
+  ...PAGE_BASE,
+  { name: '求解面板', selector: '[data-testid="solve-panel"]', required: true },
+  { name: '求解组下拉', selector: '.c3-solve-group', required: true },
+  { name: '求解曲线下拉', selector: '.c3-solve-curve', required: true },
+  { name: '求解按钮', selector: '.c3-solve', required: true }
+]
+
+const STEP4_ELEMENTS: KeyElementSpec[] = [
+  ...PAGE_BASE,
+  { name: '应用面板', selector: '[data-testid="apply-panel"]', required: true },
+  { name: '可应用方案或空态说明', selector: '.c3-apply-plan, .c3-apply-empty', required: true }
 ]
 
 for (const viewportId of VIEWPORT_IDS) {
@@ -122,26 +137,84 @@ for (const viewportId of VIEWPORT_IDS) {
 
       await shot(page, 'calib-v3-' + engine + '-' + viewportId + '-step2')
 
-      // ---- 第 3 / 4 步占位 ----
-      for (const step of [3, 4] as const) {
-        await page.locator('.c3-step[data-step="' + step + '"]').click()
-        const placeholder = page.locator('[data-testid="placeholder-' + (step === 3 ? 'solve' : 'compare') + '"]')
-        await placeholder.waitFor({ state: 'visible', timeout: 5000 })
-        const placeholderAudit = await auditPage(
-          page,
-          [
-            ...PAGE_BASE,
-            { name: '占位卡片', selector: '[data-testid^="placeholder-"]', required: true },
-            { name: '能力缺口说明', selector: '.c3-warn', required: true }
-          ],
-          '/calibration#' + step
-        )
-        audits['step' + step] = placeholderAudit
-        failures.push(...placeholderAudit.failures.map((item) => '[step' + step + ':' + item.kind + '] ' + item.detail))
-        const fakeButtons = await placeholder.locator('button').count()
-        if (fakeButtons > 0) failures.push('[step' + step + '] 占位卡片里有 ' + fakeButtons + ' 个按钮（不许放假按钮）')
-        const noteText = (await placeholder.locator('[data-testid$="-note"]').innerText()).trim()
-        if (noteText.length === 0) failures.push('[step' + step + '] 缺少「缺什么」说明')
+      // ---- 第 3 步：真求解按钮（不再是占位卡）----
+      await page.locator('.c3-step[data-step="3"]').click()
+      await page.locator('[data-testid="solve-panel"]').waitFor({ state: 'visible', timeout: 8000 })
+      const step3Audit = await auditPage(page, STEP3_ELEMENTS, '/calibration#3')
+      audits.step3 = step3Audit
+      failures.push(...step3Audit.failures.map((item) => '[step3:' + item.kind + '] ' + item.detail))
+
+      // 选一条曲线（第 2 步刚保存过；并行跑时可能有多条，显式选第一条而不是指望自动选中）。
+      const curveSelect = page.locator('.c3-solve-curve')
+      const curveOptionCount = await curveSelect.locator('option').count()
+      if (curveOptionCount <= 1) {
+        failures.push('[step3] 曲线下拉没有可选曲线（第 2 步刚保存过一条，说明列表没刷新）')
+      } else {
+        await curveSelect.selectOption({ index: 1 })
+      }
+      const solveButton = page.locator('.c3-solve')
+      if ((await solveButton.count()) === 0) {
+        failures.push('[step3] 没有求解按钮（真按钮缺失）')
+      } else if (await solveButton.isDisabled()) {
+        failures.push('[step3] 选好组/曲线后求解按钮仍被禁用')
+      } else {
+        await solveButton.click()
+      }
+      // 真实写路径：必须出现后端 job 或 daemon 原文，绝不允许"点完没反应"。
+      await page.locator('.c3-solve-job, .c3-solve-error').first().waitFor({ state: 'visible', timeout: 20000 })
+      await page
+        .locator('.c3-solve-summary, .c3-solve-error, .c3-solve-job .c3-stage')
+        .first()
+        .waitFor({ state: 'visible', timeout: 25000 })
+      const solvePanelText = await page.locator('[data-testid="solve-panel"]').innerText()
+      const solveJobVisible = (await page.locator('.c3-solve-job').count()) > 0
+      const solveSummaryVisible = (await page.locator('.c3-solve-summary').count()) > 0
+      const solveErrorVisible = (await page.locator('.c3-solve-error').count()) > 0
+      if (!solveJobVisible && !solveErrorVisible) {
+        failures.push('[step3] 点了求解既没有 job 也没有 daemon 错误')
+      }
+      if (solveErrorVisible && !/E_SOLVE_[A-Z_]+|switch_busy|not_wired|E_CAL_/.test(solvePanelText)) {
+        failures.push('[step3] 失败时没有原样显示 daemon 稳定码')
+      }
+      if (solveSummaryVisible && !/PREDICTED_ONLY/.test(solvePanelText)) {
+        failures.push('[step3] 求解摘要没有显示 PREDICTED_ONLY')
+      }
+      if (solveSummaryVisible && !/[0-9a-f]{64}/.test(solvePanelText)) {
+        failures.push('[step3] 求解摘要没有显示 plan sha256')
+      }
+      await shot(page, 'calib-v3-' + engine + '-' + viewportId + '-step3')
+
+      // ---- 第 4 步：真应用按钮（有方案）或空态 + 可点「去第 3 步」----
+      await page.locator('.c3-step[data-step="4"]').click()
+      await page.locator('[data-testid="apply-panel"]').waitFor({ state: 'visible', timeout: 8000 })
+      const step4Audit = await auditPage(page, STEP4_ELEMENTS, '/calibration#4')
+      audits.step4 = step4Audit
+      failures.push(...step4Audit.failures.map((item) => '[step4:' + item.kind + '] ' + item.detail))
+
+      const applyButton = page.locator('.c3-apply')
+      const applyEmpty = page.locator('.c3-apply-empty')
+      if ((await applyButton.count()) > 0) {
+        // 有可应用方案：按钮可点；已应用时必须禁用且给出回执，不许禁用得没理由。
+        if (await applyButton.isDisabled()) {
+          const appliedFacts = await page.locator('.c3-apply-applied-facts').count()
+          if (appliedFacts === 0) failures.push('[step4] 应用按钮被禁用但没有已应用回执/原因')
+        } else {
+          await applyButton.click()
+          await page.locator('.c3-apply-receipt, .c3-apply-error').first().waitFor({ state: 'visible', timeout: 20000 })
+        }
+      } else if ((await applyEmpty.count()) > 0) {
+        // 真实栈里求解会失败（没有测量工程）：空态必须给原因，并提供一个可点的真按钮。
+        const emptyText = (await applyEmpty.innerText()).trim()
+        if (emptyText.length === 0) failures.push('[step4] 空态没有说明为什么不能应用')
+        const gotoStep3 = page.locator('.c3-goto-step3')
+        if ((await gotoStep3.count()) === 0) {
+          failures.push('[step4] 空态没有「去第 3 步」真按钮')
+        } else {
+          await gotoStep3.click()
+          await page.locator('[data-testid="solve-panel"]').waitFor({ state: 'visible', timeout: 8000 })
+        }
+      } else {
+        failures.push('[step4] 既没有应用按钮也没有空态（面板坏了）')
       }
 
       await shot(page, 'calib-v3-' + engine + '-' + viewportId + '-step4')

@@ -13,20 +13,31 @@ import { reactive } from 'vue'
 import { apiClient } from './session.ts'
 import { classifyCalibrationError, type CalibrationErrorInfo } from '../api/calibration.ts'
 import {
+  CALIB_V3_SOLVE_JOB_KIND,
+  CALIB_V3_SOLVE_SOLUTION_ARTIFACT,
   createCalibV3Api,
   curveRejection,
+  daemonErrorFrom,
   findReportArtifact,
   parseMeasureReport,
+  parseSolution,
   type CalibV3Api,
   type CalibV3CurveDetail,
   type CalibV3CurvePoint,
   type CalibV3CurveRejection,
+  type CalibV3CurveSummary,
   type CalibV3CurvesResponse,
   type CalibV3GroupsResponse,
   type CalibV3MeasureJobRequest,
-  type CalibV3MeasureReport
+  type CalibV3MeasureReport,
+  type CalibV3Solution,
+  type CalibV3SolveApplyError,
+  type CalibV3SolveInputsEcho,
+  type CalibV3SolveJobDetail,
+  type CalibV3SolveJobRequest,
+  type CalibV3SolveSummary
 } from '../api/calibV3.ts'
-import type { CalibrationJob } from '../api/calibration.ts'
+import type { CalibrationApplyOutcome, CalibrationJob } from '../api/calibration.ts'
 import {
   CURVE_GRID_HZ,
   DEFAULT_MAX_BOOST_DB,
@@ -73,6 +84,67 @@ export interface CalibV3MeasureState {
   cancelling: boolean
 }
 
+export type CalibV3SolvePhase = 'idle' | 'creating' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+
+/** apply 成功回执（只用 daemon 回执里的字段；缺失为 null，不补值）。 */
+export interface CalibV3ApplyReceipt {
+  /** single = 旧单发（prepare+commit 一次完成）；commit = 两阶段 commit。 */
+  stage: 'single' | 'commit'
+  applied_version: number | null
+  previous_version: number | null
+  graph_id: string | null
+  sha256: string | null
+  applied_at: string | null
+  /** 控制面回读里的版本（回执没带就是 null）。 */
+  readback_version: number | null
+}
+
+/**
+ * apply 失败原文：daemon 的 code/message/details 原样保留（尤其 E_SOLVE_PLAN_MISMATCH 的
+ * 期望/实际 sha256）；非结构化失败（网络/超时）用 status=0 + 本地归类码。
+ */
+export interface CalibV3ApplyFailure {
+  status: number
+  code: string
+  message: string
+  details: Record<string, unknown> | null
+}
+
+/** 第 3 步求解 + 第 4 步应用的状态（全部字段来自 daemon；缺失为 null，不造假）。 */
+export interface CalibV3SolveState {
+  /** 当前选择的组（来自后端派生组）。 */
+  group: string
+  /** 当前选择的目标曲线 id（必须是该组的当前版本）。 */
+  curveId: string
+  phase: CalibV3SolvePhase
+  job: CalibrationJob | null
+  /** 创建/轮询/刷新失败（HTTP 层）；job 内失败看 job.error。 */
+  jobError: CalibrationErrorInfo | null
+  /** inputs_solve 回显（原始请求形状；daemon 未上报为 null）。 */
+  inputs: CalibV3SolveInputsEcho | null
+  /** solve 摘要（求解完成后才有；缺失为 null）。 */
+  summary: CalibV3SolveSummary | null
+  /** 下载并解析后的 solution.json（工程目录唯一产物；缺失为 null）。 */
+  solution: CalibV3Solution | null
+  /** 'missing' = 产物列表里没有 solution.json；'failed' = 下载/解析失败。 */
+  solutionNote: 'missing' | 'failed' | null
+  solutionError: CalibrationErrorInfo | null
+  polling: boolean
+  starting: boolean
+  cancelling: boolean
+  applying: boolean
+  /** 本次 apply 的成功回执。 */
+  applyReceipt: CalibV3ApplyReceipt | null
+  /** 最近一次 apply 的失败原文（本次会话）。 */
+  applyFailure: CalibV3ApplyFailure | null
+  /** job 详情里记录的 apply.error（daemon 侧留痕；只有 code/message）。 */
+  applyErrorPersisted: CalibV3SolveApplyError | null
+  /** 方案是否已应用（daemon 事实）。 */
+  applied: boolean
+  /** 应用时刻（daemon 回执或 job.apply.applied_at）。 */
+  appliedAt: string | null
+}
+
 export interface CalibV3State {
   step: CalibV3Step
   project: string
@@ -89,6 +161,7 @@ export interface CalibV3State {
   curvesError: CalibrationErrorInfo | null
   curve: CalibV3CurveDraftState
   measure: CalibV3MeasureState
+  solve: CalibV3SolveState
 }
 
 export function createInitialCalibV3State(): CalibV3State {
@@ -128,7 +201,33 @@ export function createInitialCalibV3State(): CalibV3State {
       polling: false,
       starting: false,
       cancelling: false
-    }
+    },
+    solve: createInitialSolveState()
+  }
+}
+
+/** 求解/应用段的初始状态（选择为空：由 syncSolveSelection 用后端组/曲线补默认值）。 */
+export function createInitialSolveState(): CalibV3SolveState {
+  return {
+    group: '',
+    curveId: '',
+    phase: 'idle',
+    job: null,
+    jobError: null,
+    inputs: null,
+    summary: null,
+    solution: null,
+    solutionNote: null,
+    solutionError: null,
+    polling: false,
+    starting: false,
+    cancelling: false,
+    applying: false,
+    applyReceipt: null,
+    applyFailure: null,
+    applyErrorPersisted: null,
+    applied: false,
+    appliedAt: null
   }
 }
 
@@ -184,6 +283,67 @@ export function pointsFromDetail(detail: CalibV3CurveDetail): CalibV3CurvePoint[
     .map((point) => ({ hz: point.hz, db: point.db }))
     .sort((left, right) => left.hz - right.hz)
 }
+/* ------------------------------------------------------------ 第 3/4 步纯逻辑 */
+
+/** 某组当前版本的目标曲线（被取代的旧版本不参与求解；空列表 = 该组还没有曲线）。 */
+export function solveCurvesForGroup(
+  curves: readonly CalibV3CurveSummary[],
+  group: string
+): CalibV3CurveSummary[] {
+  if (group.length === 0) return []
+  return curves.filter((curve) => curve.group === group && curve.superseded_by === null)
+}
+
+/**
+ * 求解默认组：优先沿用当前选择（仍存在时），其次第 2 步的组，再次 all，最后第一个派生组。
+ * 组只能来自后端派生结果（不硬编码组 id 的含义）。
+ */
+export function defaultSolveGroup(groups: CalibV3GroupsResponse | null, preferred: string): string {
+  const ids = groups?.groups.map((group) => group.id) ?? []
+  if (preferred.length > 0 && ids.includes(preferred)) return preferred
+  if (ids.includes('all')) return 'all'
+  return ids[0] ?? ''
+}
+
+export type SolveInputCheck =
+  | { ok: true; request: CalibV3SolveJobRequest }
+  | { ok: false; reasonKey: string }
+
+/**
+ * 校验并构造求解请求（daemon §7.3：group_curves 必填至少一条，曲线 id 是内容 sha256）。
+ * 本地校验失败也走 i18n 键，页面显示原因而不是发一个注定 400 的请求。
+ */
+export function buildSolveRequest(input: {
+  group: string
+  curveId: string
+  project: string
+}): SolveInputCheck {
+  const project = normalizeProject(input.project)
+  if (input.project.trim().length > 0 && project === null) {
+    return { ok: false, reasonKey: 'calibV3.step1.projectInvalid' }
+  }
+  if (input.group.length === 0) return { ok: false, reasonKey: 'calibV3.step3.groupRequired' }
+  if (input.curveId.length === 0) return { ok: false, reasonKey: 'calibV3.step3.curveRequired' }
+  if (!/^[0-9a-f]{64}$/.test(input.curveId)) {
+    return { ok: false, reasonKey: 'calibV3.step3.curveIdInvalid' }
+  }
+  const inputs: CalibV3SolveJobRequest['inputs'] = { group_curves: { [input.group]: input.curveId } }
+  if (project !== null) inputs.project = project
+  return { ok: true, request: { kind: CALIB_V3_SOLVE_JOB_KIND, inputs } }
+}
+
+/** 方案是否已应用：只认 daemon 事实（apply 回执 / job.apply_state / solve.applied），不乐观推断。 */
+export function solveIsApplied(solve: CalibV3SolveState): boolean {
+  if (solve.applied) return true
+  if (solve.summary !== null && solve.summary.applied) return true
+  return solve.job !== null && solve.job.apply_state === 'applied'
+}
+
+/** 第 4 步是否有可应用的方案（求解成功且 daemon 给了 plan 摘要）。 */
+export function solveHasApplicablePlan(solve: CalibV3SolveState): boolean {
+  return solve.phase === 'succeeded' && solve.summary !== null && solve.summary.plan.sha256.length > 0
+}
+
 export type TimerHandle = unknown
 
 export interface CalibV3ControllerDeps {
@@ -207,6 +367,16 @@ export interface CalibV3Controller {
   pollOnce(jobId: string): Promise<void>
   stopPolling(): void
   clearMeasurement(): void
+  setSolveGroup(groupId: string): void
+  setSolveCurve(curveId: string): void
+  syncSolveSelection(): void
+  startSolve(): Promise<CalibV3Result<{ job_id: string }>>
+  cancelSolve(): Promise<CalibV3Result<null>>
+  pollSolveOnce(jobId: string): Promise<void>
+  refreshSolveJob(): Promise<CalibV3Result<null>>
+  stopSolvePolling(): void
+  clearSolve(): void
+  applySolve(): Promise<CalibV3Result<CalibV3ApplyReceipt>>
   setStep(step: CalibV3Step): void
 }
 
@@ -216,6 +386,8 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   const intervalMs = deps.intervalMs ?? 1000
   let timer: TimerHandle | null = null
   let pollingJobId: string | null = null
+  let solveTimer: TimerHandle | null = null
+  let solvePollingJobId: string | null = null
 
   function clearTimer(): void {
     if (timer !== null) {
@@ -239,6 +411,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
       state.groups = response
       state.curve.group = chooseGroup(response)
       state.groupsPhase = response.source === 'unavailable' || response.groups.length === 0 ? 'unavailable' : 'ready'
+      syncSolveSelection()
       return { ok: true, value: response }
     } catch (error) {
       state.groupsPhase = 'error'
@@ -255,6 +428,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
       const response = await deps.api.listCurves(project === null ? {} : { project })
       state.curves = response
       state.curvesPhase = 'ready'
+      syncSolveSelection()
       return { ok: true, value: response }
     } catch (error) {
       state.curvesPhase = 'error'
@@ -494,7 +668,287 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     }
   }
 
+
+  /* -------------------------------------------------------- 第 3/4 步求解/应用 */
+
+  /** 用后端组/曲线同步求解选择（组必须存在；曲线必须属于该组且是当前版本）。 */
+  function syncSolveSelection(): void {
+    const preferred = state.solve.group.length > 0 ? state.solve.group : state.curve.group
+    state.solve.group = defaultSolveGroup(state.groups, preferred)
+    const options = solveCurvesForGroup(state.curves?.curves ?? [], state.solve.group)
+    if (state.solve.curveId.length > 0 && !options.some((curve) => curve.id === state.solve.curveId)) {
+      state.solve.curveId = ''
+    }
+    // 只有一条曲线时直接选中（多条时让用户自己选，不替他猜）。
+    if (state.solve.curveId.length === 0 && options.length === 1 && options[0] !== undefined) {
+      state.solve.curveId = options[0].id
+    }
+  }
+
+  function setSolveGroup(groupId: string): void {
+    state.solve.group = groupId
+    state.solve.curveId = ''
+    syncSolveSelection()
+  }
+
+  function setSolveCurve(curveId: string): void {
+    state.solve.curveId = curveId
+  }
+
+  function readbackVersion(readback: Record<string, unknown> | null): number | null {
+    if (readback === null) return null
+    const value = readback['version']
+    return typeof value === 'number' && Number.isFinite(value) ? value : null
+  }
+
+  function receiptFromOutcome(outcome: CalibrationApplyOutcome): CalibV3ApplyReceipt {
+    if (outcome.kind !== 'applied') {
+      // prepare/abort 只是草稿/丢弃，**没有生效**：调用方必须按未应用处理。
+      throw new Error('apply outcome is not a commit receipt (stage=' + outcome.kind + ')')
+    }
+    return {
+      stage: outcome.stage,
+      applied_version: outcome.applied_version,
+      previous_version: outcome.previous_version,
+      graph_id: outcome.graph_id,
+      sha256: outcome.sha256,
+      applied_at: outcome.applied_at,
+      readback_version: readbackVersion(outcome.readback)
+    }
+  }
+
+  /** 把 detail 的 daemon 事实写进 state（job / 输入回显 / solve 摘要 / apply 段）。 */
+  function applySolveDetail(detail: CalibV3SolveJobDetail): void {
+    const job = detail.response.job
+    state.solve.job = job
+    state.solve.inputs = detail.extras.inputs_solve
+    state.solve.summary = detail.extras.solve
+    state.solve.applyErrorPersisted = detail.extras.apply_error
+    state.solve.applied = solveIsApplied(state.solve)
+    const appliedAt = job.apply?.applied_at ?? null
+    if (appliedAt !== null) state.solve.appliedAt = appliedAt
+  }
+
+  function stopSolvePolling(): void {
+    if (solveTimer !== null) {
+      cancelTimer(solveTimer)
+      solveTimer = null
+    }
+    solvePollingJobId = null
+    state.solve.polling = false
+  }
+
+  function scheduleSolveNext(jobId: string): void {
+    if (solveTimer !== null) {
+      cancelTimer(solveTimer)
+      solveTimer = null
+    }
+    if (solvePollingJobId !== jobId) return
+    solveTimer = schedule(() => {
+      solveTimer = null
+      void pollSolveOnce(jobId)
+    }, intervalMs)
+  }
+
+  async function loadSolution(jobId: string): Promise<void> {
+    state.solve.solution = null
+    state.solve.solutionError = null
+    state.solve.solutionNote = null
+    const job = state.solve.job
+    const artifact = job?.artifacts.find((item) => item.name === CALIB_V3_SOLVE_SOLUTION_ARTIFACT) ?? null
+    if (artifact === null) {
+      state.solve.solutionNote = 'missing'
+      return
+    }
+    try {
+      const download = await deps.api.downloadArtifact(jobId, artifact.name)
+      const parsed: unknown = JSON.parse(download.text)
+      state.solve.solution = parseSolution(parsed)
+    } catch (error) {
+      state.solve.solutionError = classifyCalibrationError(error)
+      state.solve.solutionNote = 'failed'
+    }
+  }
+
+  async function pollSolveOnce(jobId: string): Promise<void> {
+    try {
+      const detail = await deps.api.getSolveJob(jobId)
+      applySolveDetail(detail)
+      const status = detail.response.job.status
+      if (status === 'queued' || status === 'running') {
+        state.solve.phase = 'running'
+        scheduleSolveNext(jobId)
+        return
+      }
+      stopSolvePolling()
+      if (status === 'succeeded') {
+        state.solve.phase = 'succeeded'
+        await loadSolution(jobId)
+        return
+      }
+      state.solve.phase = status === 'cancelled' ? 'cancelled' : 'failed'
+      // 终态但不是 succeeded：没有 solution 产物（如实标 missing，不保留旧结果冒充）。
+      state.solve.solution = null
+      state.solve.solutionError = null
+      state.solve.solutionNote = 'missing'
+    } catch (error) {
+      state.solve.jobError = classifyCalibrationError(error)
+      state.solve.phase = 'failed'
+      stopSolvePolling()
+    }
+  }
+
+  function startSolvePolling(jobId: string): void {
+    stopSolvePolling()
+    solvePollingJobId = jobId
+    state.solve.polling = true
+    scheduleSolveNext(jobId)
+  }
+
+  function clearSolveResult(): void {
+    state.solve.job = null
+    state.solve.jobError = null
+    state.solve.inputs = null
+    state.solve.summary = null
+    state.solve.solution = null
+    state.solve.solutionNote = null
+    state.solve.solutionError = null
+    state.solve.applyReceipt = null
+    state.solve.applyFailure = null
+    state.solve.applyErrorPersisted = null
+    state.solve.applied = false
+    state.solve.appliedAt = null
+  }
+
+  function solveIsActive(): boolean {
+    const status = state.solve.job?.status
+    return state.solve.polling || state.solve.starting || status === 'queued' || status === 'running'
+  }
+
+  async function startSolve(): Promise<CalibV3Result<{ job_id: string }>> {
+    if (state.solve.starting) {
+      return { ok: false, error: localError('solve_start_in_progress', 'a solve job is already starting') }
+    }
+    if (solveIsActive()) {
+      return { ok: false, error: localError('solve_job_active', 'a solve job is already running; wait for it or cancel it') }
+    }
+    const check = buildSolveRequest({
+      group: state.solve.group,
+      curveId: state.solve.curveId,
+      project: state.project
+    })
+    if (!check.ok) {
+      return { ok: false, error: localError('invalid_solve_inputs', check.reasonKey) }
+    }
+    state.solve.starting = true
+    state.solve.phase = 'creating'
+    stopSolvePolling()
+    clearSolveResult()
+    try {
+      const created = await deps.api.createSolveJob(check.request)
+      state.solve.phase = 'running'
+      startSolvePolling(created.job_id)
+      return { ok: true, value: { job_id: created.job_id } }
+    } catch (error) {
+      state.solve.phase = 'failed'
+      state.solve.jobError = classifyCalibrationError(error)
+      return failure(error)
+    } finally {
+      state.solve.starting = false
+    }
+  }
+
+  async function cancelSolve(): Promise<CalibV3Result<null>> {
+    const jobId = solvePollingJobId ?? state.solve.job?.id ?? null
+    if (jobId === null || state.solve.cancelling) {
+      return { ok: false, error: localError('no_active_solve_job', 'there is no active solve job to cancel') }
+    }
+    state.solve.cancelling = true
+    try {
+      await deps.api.cancelJob(jobId)
+      await pollSolveOnce(jobId)
+      return { ok: true, value: null }
+    } catch (error) {
+      state.solve.jobError = classifyCalibrationError(error)
+      return failure(error)
+    } finally {
+      state.solve.cancelling = false
+    }
+  }
+
+  async function refreshSolveJob(): Promise<CalibV3Result<null>> {
+    const jobId = state.solve.job?.id ?? solvePollingJobId
+    if (jobId === null) {
+      return { ok: false, error: localError('no_solve_job', 'there is no solve job to refresh') }
+    }
+    try {
+      const detail = await deps.api.getSolveJob(jobId)
+      applySolveDetail(detail)
+      return { ok: true, value: null }
+    } catch (error) {
+      state.solve.jobError = classifyCalibrationError(error)
+      return failure(error)
+    }
+  }
+
+  function clearSolve(): void {
+    stopSolvePolling()
+    state.solve.phase = 'idle'
+    state.solve.starting = false
+    state.solve.cancelling = false
+    state.solve.applying = false
+    clearSolveResult()
+  }
+
+  /**
+   * 应用方案：POST /jobs/{id}/apply 旧单发（{}）——prepare+commit 一次完成，只有 applied:true 才算成功。
+   * 失败时把 daemon 的 code/message/details **原样**留在 applyFailure 里（不改写、不降级成"未知错误"），
+   * 并回读一次 job（daemon 会把对账失败写进 job.apply.error）。
+   */
+  async function applySolve(): Promise<CalibV3Result<CalibV3ApplyReceipt>> {
+    if (state.solve.applying) {
+      return { ok: false, error: localError('solve_apply_in_progress', 'apply is already running') }
+    }
+    const job = state.solve.job
+    if (job === null || job.status !== 'succeeded') {
+      return { ok: false, error: localError('solve_not_applicable', 'there is no succeeded solve job to apply') }
+    }
+    if (state.solve.summary === null) {
+      return { ok: false, error: localError('solve_plan_unknown', 'the daemon has not reported a solve summary, so the plan is unknown') }
+    }
+    if (solveIsApplied(state.solve)) {
+      return { ok: false, error: localError('solve_already_applied', 'this solve job is already applied') }
+    }
+    state.solve.applying = true
+    state.solve.applyFailure = null
+    try {
+      const outcome = await deps.api.applyJob(job.id)
+      const receipt = receiptFromOutcome(outcome)
+      state.solve.applyReceipt = receipt
+      state.solve.applied = true
+      state.solve.appliedAt = receipt.applied_at
+      await refreshSolveJob()
+      return { ok: true, value: receipt }
+    } catch (error) {
+      const daemon = daemonErrorFrom(error)
+      state.solve.applyFailure =
+        daemon ??
+        {
+          status: 0,
+          code: 'unknown_error',
+          message: error instanceof Error ? error.message : String(error),
+          details: null
+        }
+      state.solve.applied = false
+      await refreshSolveJob()
+      return failure(error)
+    } finally {
+      state.solve.applying = false
+    }
+  }
+
   function setStep(step: CalibV3Step): void {
+    if (step === 3 || step === 4) syncSolveSelection()
     state.step = step
   }
 
@@ -512,6 +966,16 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     pollOnce,
     stopPolling,
     clearMeasurement,
+    setSolveGroup,
+    setSolveCurve,
+    syncSolveSelection,
+    startSolve,
+    cancelSolve,
+    pollSolveOnce,
+    refreshSolveJob,
+    stopSolvePolling,
+    clearSolve,
+    applySolve,
     setStep
   }
 }
@@ -534,7 +998,8 @@ export async function loadCalibV3Page(): Promise<void> {
   await Promise.all([calibV3Controller.loadGroups(), calibV3Controller.loadCurves()])
 }
 
-/** 页面卸载/切步时停轮询（测量 job 仍由 daemon 继续跑，只是不再轮询）。 */
+/** 页面卸载/切步时停轮询（测量/求解 job 仍由 daemon 继续跑，只是不再轮询）。 */
 export function stopCalibV3Polling(): void {
   calibV3Controller.stopPolling()
+  calibV3Controller.stopSolvePolling()
 }

@@ -4,18 +4,25 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { ApiError } from '../src/api/client.ts'
-import type { CalibrationArtifactDownload, CalibrationJob } from '../src/api/calibration.ts'
+import type { CalibrationApplyOutcome, CalibrationArtifactDownload, CalibrationJob } from '../src/api/calibration.ts'
 import type {
   CalibV3Api,
   CalibV3CurveDetail,
+  CalibV3CurveSummary,
   CalibV3CurvesResponse,
   CalibV3GroupsResponse,
-  CalibV3MeasureReport
+  CalibV3MeasureReport,
+  CalibV3SolveJobDetail,
+  CalibV3SolveSummary
 } from '../src/api/calibV3.ts'
 import {
   buildMeasureRequest,
+  buildSolveRequest,
   createCalibV3Controller,
   createInitialCalibV3State,
+  solveCurvesForGroup,
+  solveHasApplicablePlan,
+  solveIsApplied,
   type CalibV3State
 } from '../src/stores/calibV3.ts'
 import { DEFAULT_MAX_BOOST_DB } from '../src/components/calibration/calibV3Curve.ts'
@@ -96,6 +103,9 @@ function fakeApi(overrides: Partial<CalibV3Api> = {}): CalibV3Api {
     createMeasureJob: notImplemented,
     getJob: notImplemented,
     getMeasureJob: notImplemented,
+    createSolveJob: notImplemented,
+    getSolveJob: notImplemented,
+    applyJob: notImplemented,
     cancelJob: notImplemented,
     downloadArtifact: notImplemented,
     ...overrides
@@ -383,3 +393,357 @@ test('measurement failure keeps daemon code/message and create not_wired is surf
   assert.equal(blocked.measure.jobError?.code, 'not_wired')
   assert.match(blocked.measure.jobError?.detail ?? '', /not wired/)
 })
+
+/* ------------------------------------------------------ 第 3/4 步求解/应用 */
+
+const CURVE_ID = 'a'.repeat(64)
+const PLAN_SHA = '1'.repeat(64)
+const GRAPH_ID = '0123456789abcdef'
+
+function curveSummary(overrides: Partial<CalibV3CurveSummary> = {}): CalibV3CurveSummary {
+  return { ...(detail() as CalibV3CurveSummary), ...overrides }
+}
+
+function solveJob(overrides: Record<string, unknown> = {}): CalibrationJob {
+  return job({
+    id: 'job-solve-1',
+    kind: 'calibration_solve',
+    status: 'running',
+    step: 'solve_g',
+    progress: 0.4,
+    steps: [
+      { name: 'validate', status: 'succeeded', started_at: null, finished_at: null, sha256: null, detail: null },
+      { name: 'solve_g', status: 'running', started_at: null, finished_at: null, sha256: null, detail: null },
+      { name: 'bundle', status: 'pending', started_at: null, finished_at: null, sha256: null, detail: null }
+    ],
+    artifacts: [
+      { name: 'solution.json', sha256: '2'.repeat(64), bytes: 4096, content_type: 'application/json', downloadable: true },
+      { name: 'report.json', sha256: '4'.repeat(64), bytes: 1024, content_type: 'application/json', downloadable: true }
+    ],
+    ...overrides
+  })
+}
+
+function solveSummary(overrides: Partial<CalibV3SolveSummary> = {}): CalibV3SolveSummary {
+  return {
+    project: 'default',
+    solution: { name: 'solution.json', artifact: 'projects/<project>/solution/solution.json', sha256: '2'.repeat(64) },
+    plan: { name: 'plan.bin', artifact: 'projects/<project>/plan/plan.bin', sha256: PLAN_SHA, graph_id: GRAPH_ID },
+    manifest_sha256: '3'.repeat(64),
+    channels: [0, 1],
+    admission_accepted: true,
+    verdict: 'PREDICTED_ONLY',
+    fit_warnings: 1,
+    applied: false,
+    note: 'predicted only',
+    ...overrides
+  }
+}
+
+/** solution.json 的**文件形状**（解析后的类型是 CalibV3Solution；这里直接给字节视图）。 */
+function solutionFile(): Record<string, unknown> {
+  return {
+    schema: 'khaen-calibration-solution/v1',
+    kind: 'calibration_solve',
+    project: 'default',
+    verdict: { status: 'PREDICTED_ONLY', applied: false, measured_pass: false, reason: 'predicted only' },
+    not_applied: true,
+    plan: {
+      path: 'plan/plan.bin',
+      sha256: PLAN_SHA,
+      bytes: 2048,
+      graph_id: GRAPH_ID,
+      sample_rate_hz: 48000,
+      block_size: 128,
+      channels: 2,
+      lanes: 2
+    },
+    channels: [
+      {
+        dac: 0,
+        name: 'CH0',
+        group: 'front',
+        curve: CURVE_ID,
+        peq: { band_count: 6, bands: [] },
+        fit: { band_count: 6, headroom_db: 3.5, headroom_pass: true, modal_residual_after_p: { rms_after_db: 0.8, max_after_db: 1.9 } }
+      }
+    ],
+    admission: { accepted: true, rejections: [] },
+    fit: { peq_fit: 'khaen-peq-fit/v1', target_source: 'user_curve', warnings: ['boost limit near 150 Hz'] }
+  }
+}
+
+function solveDetail(
+  solveJobValue: CalibrationJob,
+  extras: Partial<CalibV3SolveJobDetail['extras']> = {}
+): CalibV3SolveJobDetail {
+  return {
+    response: { schema: 'khaen-calibration-job/v1', job: solveJobValue, reasons: {} },
+    extras: {
+      inputs_solve: {
+        project: 'default',
+        group_curves: { front: CURVE_ID },
+        stimulus: null,
+        block_size: null,
+        channels: null
+      },
+      solve: null,
+      apply_error: null,
+      ...extras
+    }
+  }
+}
+
+function selectSolve(state: CalibV3State): void {
+  state.solve.group = 'front'
+  state.solve.curveId = CURVE_ID
+  state.project = 'default'
+}
+
+test('buildSolveRequest validates group/curve/project locally (no doomed requests)', () => {
+  assert.deepEqual(buildSolveRequest({ group: '', curveId: '', project: '' }), {
+    ok: false,
+    reasonKey: 'calibV3.step3.groupRequired'
+  })
+  assert.deepEqual(buildSolveRequest({ group: 'front', curveId: '', project: '' }), {
+    ok: false,
+    reasonKey: 'calibV3.step3.curveRequired'
+  })
+  assert.deepEqual(buildSolveRequest({ group: 'front', curveId: 'not-a-sha', project: '' }), {
+    ok: false,
+    reasonKey: 'calibV3.step3.curveIdInvalid'
+  })
+  assert.deepEqual(buildSolveRequest({ group: 'front', curveId: CURVE_ID, project: 'bad/project' }), {
+    ok: false,
+    reasonKey: 'calibV3.step1.projectInvalid'
+  })
+  assert.deepEqual(buildSolveRequest({ group: 'front', curveId: CURVE_ID, project: '' }), {
+    ok: true,
+    request: { kind: 'calibration_solve', inputs: { group_curves: { front: CURVE_ID } } }
+  })
+  assert.deepEqual(buildSolveRequest({ group: 'front', curveId: CURVE_ID, project: ' living-room ' }), {
+    ok: true,
+    request: { kind: 'calibration_solve', inputs: { project: 'living-room', group_curves: { front: CURVE_ID } } }
+  })
+})
+
+test('solveCurvesForGroup keeps only the current version of that group', () => {
+  const curves = [
+    curveSummary({ id: 'b'.repeat(64), group: 'front', superseded_by: null }),
+    curveSummary({ id: 'c'.repeat(64), group: 'front', superseded_by: 'd'.repeat(64) }),
+    curveSummary({ id: 'e'.repeat(64), group: 'sub', superseded_by: null })
+  ]
+  assert.deepEqual(solveCurvesForGroup(curves, 'front').map((curve) => curve.id), ['b'.repeat(64)])
+  assert.deepEqual(solveCurvesForGroup(curves, 'sub').map((curve) => curve.id), ['e'.repeat(64)])
+  assert.deepEqual(solveCurvesForGroup(curves, ''), [])
+})
+
+test('startSolve polls the real job and loads solution.json on success', async () => {
+  const state = createInitialCalibV3State()
+  selectSolve(state)
+  const downloaded: string[] = []
+  let status: 'running' | 'succeeded' = 'running'
+  const { controller, scheduler } = makeController(state, {
+    createSolveJob: async () => ({ job_id: 'job-solve-1', location: null, status: 'queued' }),
+    getSolveJob: async () => {
+      if (status === 'running') return solveDetail(solveJob())
+      return solveDetail(
+        solveJob({ status: 'succeeded', step: null, progress: 1, steps: [], artifacts: [
+          { name: 'solution.json', sha256: '2'.repeat(64), bytes: 4096, content_type: 'application/json', downloadable: true }
+        ] }),
+        { solve: solveSummary() }
+      )
+    },
+    downloadArtifact: async (_jobId, name) => {
+      downloaded.push(name)
+      return artifact(JSON.stringify(solutionFile()))
+    }
+  })
+
+  const started = await controller.startSolve()
+  assert.ok(started.ok)
+  assert.equal(state.solve.polling, true)
+  assert.equal(state.solve.inputs, null)
+  assert.equal(scheduler.pending(), 1)
+
+  await controller.pollSolveOnce('job-solve-1')
+  assert.equal(state.solve.phase, 'running')
+  assert.equal(state.solve.job?.status, 'running')
+  assert.equal(state.solve.summary, null)
+  assert.equal(scheduler.pending(), 1)
+
+  status = 'succeeded'
+  await controller.pollSolveOnce('job-solve-1')
+  assert.equal(state.solve.phase, 'succeeded')
+  assert.equal(state.solve.polling, false)
+  assert.equal(state.solve.summary?.plan.graph_id, GRAPH_ID)
+  assert.equal(state.solve.summary?.admission_accepted, true)
+  assert.deepEqual(downloaded, ['solution.json'])
+  assert.equal(state.solve.solution?.channels.length, 1)
+  assert.deepEqual(state.solve.solution?.fit_warnings, ['boost limit near 150 Hz'])
+  assert.equal(state.solve.solutionNote, null)
+  assert.equal(solveIsApplied(state.solve), false)
+  assert.equal(solveHasApplicablePlan(state.solve), true)
+})
+
+test('a failed solve keeps the daemon code/message and reports the missing plan honestly', async () => {
+  const state = createInitialCalibV3State()
+  selectSolve(state)
+  const { controller } = makeController(state, {
+    createSolveJob: async () => ({ job_id: 'job-solve-2', location: null, status: 'queued' }),
+    getSolveJob: async () =>
+      solveDetail(
+        solveJob({
+          status: 'failed',
+          progress: 1,
+          step: null,
+          artifacts: [],
+          error: { code: 'E_SOLVE_MEASUREMENT', message: 'the project has no measurement index at projects/default/measurement/measurement.json' }
+        })
+      )
+  })
+  await controller.startSolve()
+  await controller.pollSolveOnce('job-solve-2')
+  assert.equal(state.solve.phase, 'failed')
+  assert.equal(state.solve.job?.error?.code, 'E_SOLVE_MEASUREMENT')
+  assert.match(state.solve.job?.error?.message ?? '', /measurement index/)
+  assert.equal(state.solve.summary, null)
+  assert.equal(state.solve.solution, null)
+  assert.equal(state.solve.solutionNote, 'missing')
+  assert.equal(solveIsApplied(state.solve), false)
+  assert.equal(solveHasApplicablePlan(state.solve), false)
+})
+
+test('applySolve sends the daemon apply and marks applied from the readback', async () => {
+  const state = createInitialCalibV3State()
+  selectSolve(state)
+  state.solve.phase = 'succeeded'
+  state.solve.job = solveJob({ status: 'succeeded', step: null, progress: 1 })
+  state.solve.summary = solveSummary()
+  const appliedJob = solveJob({
+    status: 'succeeded',
+    step: null,
+    progress: 1,
+    apply_state: 'applied',
+    applied_version: 2,
+    apply: {
+      state: 'applied',
+      applied_version: 2,
+      previous_version: 1,
+      applied_at: '2026-12-13T01:02:03Z',
+      plan_sha256: PLAN_SHA,
+      error: null
+    }
+  })
+  const applyCalls: string[] = []
+  const { controller } = makeController(state, {
+    applyJob: async (jobId) => {
+      applyCalls.push(jobId)
+      const outcome: CalibrationApplyOutcome = {
+        kind: 'applied',
+        stage: 'single',
+        applied: true,
+        job_id: jobId,
+        applied_version: 2,
+        previous_version: 1,
+        graph_id: GRAPH_ID,
+        sha256: PLAN_SHA,
+        snapshot: { version: 1, graph_id: GRAPH_ID, sha256: null },
+        ack: { synthetic: false, actual: true },
+        readback: { version: 2 },
+        applied_at: '2026-12-13T01:02:03Z',
+        job: null,
+        reasons: {}
+      }
+      return outcome
+    },
+    getSolveJob: async () => solveDetail(appliedJob, { solve: solveSummary({ applied: true }) })
+  })
+  const result = await controller.applySolve()
+  assert.ok(result.ok)
+  assert.deepEqual(applyCalls, ['job-solve-1'])
+  assert.equal(state.solve.applyReceipt?.stage, 'single')
+  assert.equal(state.solve.applyReceipt?.applied_version, 2)
+  assert.equal(state.solve.applyReceipt?.readback_version, 2)
+  assert.equal(state.solve.appliedAt, '2026-12-13T01:02:03Z')
+  assert.equal(state.solve.applyFailure, null)
+  assert.equal(solveIsApplied(state.solve), true)
+  assert.equal(state.solve.job?.apply_state, 'applied')
+})
+
+test('apply failure keeps E_SOLVE_PLAN_MISMATCH code/message/details verbatim', async () => {
+  const state = createInitialCalibV3State()
+  selectSolve(state)
+  state.solve.phase = 'succeeded'
+  state.solve.job = solveJob({ status: 'succeeded', step: null, progress: 1 })
+  state.solve.summary = solveSummary()
+  const actual = '9'.repeat(64)
+  const error = new ApiError({
+    status: 409,
+    code: 'E_SOLVE_PLAN_MISMATCH',
+    message: 'plan sha256 mismatch: expected ' + PLAN_SHA + ', actual ' + actual,
+    details: { step: 'plan_sha256', expected_sha256: PLAN_SHA, actual_sha256: actual, expected_bytes: 2048, actual_bytes: 2048 }
+  })
+  const { controller } = makeController(state, {
+    applyJob: async () => {
+      throw error
+    },
+    getSolveJob: async () =>
+      solveDetail(
+        solveJob({
+          status: 'succeeded',
+          step: null,
+          progress: 1,
+          apply: {
+            state: 'not_applied',
+            applied_version: null,
+            previous_version: null,
+            applied_at: null,
+            plan_sha256: null,
+            error: { code: 'E_SOLVE_PLAN_MISMATCH', message: error.message }
+          }
+        }),
+        { solve: solveSummary(), apply_error: { code: 'E_SOLVE_PLAN_MISMATCH', message: error.message } }
+      )
+  })
+  const result = await controller.applySolve()
+  assert.equal(result.ok, false)
+  assert.equal(state.solve.applyFailure?.code, 'E_SOLVE_PLAN_MISMATCH')
+  assert.equal(state.solve.applyFailure?.status, 409)
+  assert.match(state.solve.applyFailure?.message ?? '', /expected .* actual/)
+  assert.equal(state.solve.applyFailure?.details?.step, 'plan_sha256')
+  assert.equal(state.solve.applyFailure?.details?.actual_sha256, actual)
+  assert.equal(state.solve.applyReceipt, null)
+  assert.equal(solveIsApplied(state.solve), false)
+  assert.equal(state.solve.applyErrorPersisted?.code, 'E_SOLVE_PLAN_MISMATCH')
+})
+
+test('a prepare receipt is never treated as an applied plan', async () => {
+  const state = createInitialCalibV3State()
+  selectSolve(state)
+  state.solve.phase = 'succeeded'
+  state.solve.job = solveJob({ status: 'succeeded', step: null, progress: 1 })
+  state.solve.summary = solveSummary()
+  const { controller } = makeController(state, {
+    applyJob: async () => ({
+      kind: 'prepare',
+      stage: 'prepare',
+      job_id: 'job-solve-1',
+      engine_token: 'token',
+      plan_sha256: PLAN_SHA,
+      previous_version: null,
+      target_version: null,
+      job: null,
+      reasons: {},
+      raw: {}
+    }),
+    getSolveJob: async () => solveDetail(solveJob({ status: 'succeeded', step: null, progress: 1 }), { solve: solveSummary() })
+  })
+  const result = await controller.applySolve()
+  assert.equal(result.ok, false)
+  assert.equal(state.solve.applyReceipt, null)
+  assert.equal(state.solve.applied, false)
+  assert.equal(solveIsApplied(state.solve), false)
+  assert.match(state.solve.applyFailure?.message ?? '', /not a commit receipt/)
+})
+

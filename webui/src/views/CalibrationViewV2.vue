@@ -1,18 +1,19 @@
 <script setup lang="ts">
 /**
- * 校准页四步重写（D-034）第 1 期：
+ * 校准页四步重写（D-034，T39 起四步全部接真后端）：
  *   第 1 步 测量（只录，single_point_measure job，真实后端状态 + report.json 产物摘要）
  *   第 2 步 按组目标曲线（组来自 GET /groups，画板可拖动 + 键盘，保存/读取/新版本走 target-curves CRUD）
- *   第 3/4 步 占位（写清缺什么，不放任何假按钮）
+ *   第 3 步 求解（calibration_solve job：选组 + 该组当前目标曲线 -> 轮询真实 job -> solution 摘要/每通道）
+ *   第 4 步 应用（POST /jobs/{id}/apply 旧单发：展示将应用的 plan sha256/graph_id -> 回执或 daemon 原文）
  *
  * 旧页 CalibrationView.vue 按 D-029 保留，路由见 router/index.ts（/calibration/legacy）。
  *
  * 数据纪律（D-008 / D-031 / D-034）：
- * - 测量进度/阶段/产物摘要全部来自后端 job 与 report.json；progress=null 时写「未上报」，不画假进度；
- * - 组不硬编码，直接渲染 /groups 的 groups/reasons；
- * - 曲线保存后以服务端回执回填（id/sha/boost/coverage），并把 E_TARGET_CURVE_INVALID 的
- *   details.reason/field/detail 原样展开展示；
- * - 第 3/4 步没有端点就只写缺什么，不放保存/应用按钮。
+ * - 测量/求解的进度/阶段/产物摘要全部来自后端 job（report.json / solution.json）；null 写「后端未上报」，
+ *   不画假进度、不补默认值、不把 apply 草稿当生效；
+ * - 组不硬编码，直接渲染 /groups 的 groups/reasons；曲线列表只取该组当前版本；
+ * - 曲线保存后以服务端回执回填，并把 E_TARGET_CURVE_INVALID 的 details.reason/field/detail 原样展示；
+ * - apply 失败原样展示 daemon 的 code/message/details（E_SOLVE_PLAN_MISMATCH 的期望/实际 sha256 在内）。
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -21,14 +22,18 @@ import PageHeader from '@/components/PageHeader.vue'
 import RefreshButton from '@/components/RefreshButton.vue'
 import CalibV3CurveBoard from '@/components/calibration/CalibV3CurveBoard.vue'
 import type { CalibrationErrorInfo, CalibrationJob } from '@/api/calibration'
-import type { CalibV3CurvePoint } from '@/api/calibV3'
+import { APPLY_ALREADY_APPLIED, E_SOLVE_PLAN_MISMATCH, type CalibV3CurvePoint } from '@/api/calibV3'
 import {
   CALIB_V3_STEPS,
   buildMeasureRequest,
+  buildSolveRequest,
   calibV3Controller,
   calibV3State,
   draftIsVersionOfCurrent,
   loadCalibV3Page,
+  solveCurvesForGroup,
+  solveHasApplicablePlan,
+  solveIsApplied,
   stopCalibV3Polling,
   type CalibV3Step
 } from '@/stores/calibV3'
@@ -213,6 +218,182 @@ function newCurve(): void {
 
 function resetFlat(): void {
   calibV3Controller.resetToFlat()
+}
+
+/* ------------------------------------------------------- 第 3 步求解 */
+
+/** 本地输入校验错误（没有发出请求，所以没有后端 code）。 */
+const solveLocalError = ref<string | null>(null)
+
+const solveCheck = computed(() =>
+  buildSolveRequest({ group: state.solve.group, curveId: state.solve.curveId, project: state.project })
+)
+const solveGroupOptions = computed(() => groups.value)
+const solveCurveOptions = computed(() => solveCurvesForGroup(state.curves?.curves ?? [], state.solve.group))
+const solveSummary = computed(() => state.solve.summary)
+const solveSolution = computed(() => state.solve.solution)
+const solvePlanBytes = computed<number | null>(() => state.solve.solution?.plan.bytes ?? null)
+const solveApplied = computed(() => solveIsApplied(state.solve))
+const solveActive = computed(() => {
+  const status = state.solve.job?.status
+  return state.solve.polling || state.solve.starting || status === 'queued' || status === 'running'
+})
+/** 取消按钮只在"真的有一个可取消的 job"时出现（creating 阶段还没有 id）。 */
+const solveCancellable = computed(() => {
+  const status = state.solve.job?.status
+  return state.solve.polling || status === 'queued' || status === 'running'
+})
+const canSolve = computed(
+  () =>
+    groupsAvailable.value &&
+    solveCurveOptions.value.length > 0 &&
+    solveCheck.value.ok &&
+    !solveActive.value &&
+    !state.solve.cancelling
+)
+
+const solveStatusLabel = computed(() => {
+  const status = state.solve.job?.status ?? null
+  if (status === null) return state.solve.polling ? t('calibV3.jobStatus.queued') : t('calibV3.notReported')
+  return t('calibV3.jobStatus.' + status)
+})
+
+const solveProgressPercent = computed<number | null>(() => {
+  const progress = state.solve.job?.progress ?? null
+  if (progress === null || !Number.isFinite(progress)) return null
+  return Math.round(Math.min(Math.max(progress, 0), 1) * 100)
+})
+
+const solveSteps = computed(() => state.solve.job?.steps ?? [])
+const solveSolutionErrorLine = computed(() => errorLine(state.solve.solutionError))
+
+function solveGroupLabel(group: { id: string; roles: string[]; channels: number[] }): string {
+  return groupOptionLabel(group)
+}
+
+function solveCurveLabel(curve: { id: string; name: string | null; point_count: number; updated_at: string }): string {
+  const name = curve.name === null || curve.name.length === 0 ? shortId(curve.id) : curve.name
+  return t('calibV3.step3.curveOption', { name, points: curve.point_count, updated: dateText(curve.updated_at) })
+}
+
+function onSolveGroupChange(event: Event): void {
+  calibV3Controller.setSolveGroup((event.target as HTMLSelectElement).value)
+}
+
+function onSolveCurveChange(event: Event): void {
+  calibV3Controller.setSolveCurve((event.target as HTMLSelectElement).value)
+}
+
+function admissionText(accepted: boolean | null): string {
+  if (accepted === null) return t('calibV3.notReported')
+  return accepted ? t('calibV3.step3.admissionAccepted') : t('calibV3.step3.admissionRejected')
+}
+
+function channelsText(channels: readonly number[] | null): string {
+  if (channels === null || channels.length === 0) return t('calibV3.notReported')
+  return channels.join(',')
+}
+
+function fitWarningsText(): string {
+  const summary = solveSummary.value
+  if (summary === null) return t('calibV3.notReported')
+  return String(summary.fit_warnings)
+}
+
+async function startSolve(): Promise<void> {
+  solveLocalError.value = null
+  const check = solveCheck.value
+  if (!check.ok) {
+    solveLocalError.value = t(check.reasonKey)
+    return
+  }
+  const result = await calibV3Controller.startSolve()
+  if (result.ok) {
+    ElMessage.success(t('calibV3.jobCard.job') + ' ' + result.value.job_id)
+    return
+  }
+  const detail = result.error.detail ?? ''
+  solveLocalError.value = detail.startsWith('calibV3.') ? t(detail) : errorLine(result.error)
+}
+
+async function cancelSolve(): Promise<void> {
+  const result = await calibV3Controller.cancelSolve()
+  if (!result.ok) solveLocalError.value = errorLine(result.error)
+}
+
+function clearSolve(): void {
+  solveLocalError.value = null
+  calibV3Controller.clearSolve()
+}
+
+/* ------------------------------------------------------- 第 4 步应用 */
+
+const applyReceipt = computed(() => state.solve.applyReceipt)
+const applyFailure = computed(() => state.solve.applyFailure)
+const applyErrorPersisted = computed(() => state.solve.applyErrorPersisted)
+const hasApplicablePlan = computed(() => solveHasApplicablePlan(state.solve))
+const canApply = computed(
+  () => hasApplicablePlan.value && !solveApplied.value && !state.solve.applying && solveSummary.value !== null
+)
+
+const solveJobFailureLine = computed(() => {
+  if (state.solve.phase === 'running') return ''
+  return jobErrorLine(state.solve.job)
+})
+
+/** apply 失败 details 的键值对（原样，不翻译、不挑字段：期望/实际 sha256 也在里面）。 */
+const applyFailureDetails = computed<Array<[string, string]>>(() => {
+  const details = applyFailure.value?.details ?? null
+  if (details === null) return []
+  return Object.entries(details).map(([key, value]) => [key, detailValueText(value)])
+})
+
+function detailValueText(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value === null) return 'null'
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return String(value)
+  }
+}
+
+const applyMismatch = computed(() => applyFailure.value?.code === E_SOLVE_PLAN_MISMATCH)
+const applyAlreadyApplied = computed(() => applyFailure.value?.code === APPLY_ALREADY_APPLIED)
+const applyErrorPersistedMismatch = computed(
+  () => applyErrorPersisted.value?.code === E_SOLVE_PLAN_MISMATCH
+)
+
+const appliedAtText = computed(() => {
+  const fromReceipt = applyReceipt.value?.applied_at ?? null
+  const fromState = state.solve.appliedAt
+  return fromReceipt ?? fromState ?? t('calibV3.notReported')
+})
+
+const appliedVersionText = computed(() => {
+  const value = applyReceipt.value?.applied_version ?? state.solve.job?.apply?.applied_version ?? state.solve.job?.applied_version ?? null
+  return value === null ? t('calibV3.notReported') : String(value)
+})
+
+const receiptStageText = computed(() => {
+  const stage = applyReceipt.value?.stage ?? null
+  if (stage === null) return t('calibV3.notReported')
+  return stage === 'commit' ? t('calibV3.step4.receiptStageCommit') : t('calibV3.step4.receiptStageSingle')
+})
+
+async function applySolve(): Promise<void> {
+  const result = await calibV3Controller.applySolve()
+  if (result.ok) {
+    ElMessage.success(t('calibV3.step4.applied'))
+    return
+  }
+  if (applyFailure.value === null) ElMessage.error(errorLine(result.error))
+}
+
+async function refreshSolve(): Promise<void> {
+  const result = await calibV3Controller.refreshSolveJob()
+  if (!result.ok) ElMessage.error(errorLine(result.error))
 }
 
 /* -------------------------------------------------------------- 生命周期 */
@@ -615,34 +796,384 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
       </template>
     </section>
 
-    <!-- 第 3 步：求解（占位，写清缺什么） -->
-    <section v-else-if="state.step === 3" class="k-card c3-panel c3-placeholder" data-testid="placeholder-solve">
+    <!-- 第 3 步：求解（calibration_solve job，真实后端） -->
+    <section v-else-if="state.step === 3" class="k-card c3-panel" data-testid="solve-panel">
       <h3>{{ t('calibV3.step3.title') }}</h3>
       <p class="k-small k-dim">{{ t('calibV3.step3.hint') }}</p>
-      <div class="c3-warn" role="alert">
-        <strong>{{ t('calibV3.step3.missingTitle') }}</strong>
-        <ul>
-          <li>{{ t('calibV3.step3.missing1') }}</li>
-          <li>{{ t('calibV3.step3.missing2') }}</li>
-          <li>{{ t('calibV3.step3.missing3') }}</li>
+
+      <div v-if="!groupsAvailable" class="c3-warn c3-solve-groups" role="alert">
+        <strong>{{ t('calibV3.step3.groupsUnavailable') }}</strong>
+        <ul v-if="groupReasons.length > 0" class="c3-reason-list">
+          <li v-for="entry in groupReasons" :key="entry[0]" class="k-mono">{{ entry[0] }}: {{ entry[1] }}</li>
         </ul>
+        <p v-if="state.groupsError !== null" class="c3-error k-mono">{{ errorLine(state.groupsError) }}</p>
       </div>
-      <p class="k-small k-dim c3-nobutton-note" data-testid="placeholder-solve-note">{{ t('calibV3.step3.noButtons') }}</p>
+
+      <template v-else>
+        <div class="c3-facts">
+          <div>
+            <div class="c3-facts__t">{{ t('calibV3.step3.group') }}</div>
+            <div class="c3-facts__v">
+              <select class="c3-solve-group" :value="state.solve.group" @change="onSolveGroupChange">
+                <option v-for="group in solveGroupOptions" :key="group.id" :value="group.id">{{ solveGroupLabel(group) }}</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <div class="c3-facts__t">{{ t('calibV3.step3.curve') }}</div>
+            <div class="c3-facts__v">
+              <select
+                class="c3-solve-curve"
+                :value="state.solve.curveId"
+                :disabled="solveCurveOptions.length === 0"
+                @change="onSolveCurveChange"
+              >
+                <option value="">{{ t('calibV3.step3.curveRequired') }}</option>
+                <option v-for="curve in solveCurveOptions" :key="curve.id" :value="curve.id">{{ solveCurveLabel(curve) }}</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <div class="c3-facts__t">{{ t('calibV3.step3.project') }}</div>
+            <div class="c3-facts__v k-mono">{{ state.project.trim().length === 0 ? t('calibV3.unknown') : state.project }}</div>
+          </div>
+        </div>
+        <p class="k-small k-dim">{{ t('calibV3.step3.curveHint') }}</p>
+        <p class="k-small k-dim">{{ t('calibV3.step3.projectHint') }}</p>
+
+        <div v-if="solveCurveOptions.length === 0" class="c3-warn c3-solve-empty" role="alert">
+          <strong>{{ t('calibV3.step3.curveEmptyTitle') }}</strong>
+          <p>{{ t('calibV3.step3.curveEmpty') }}</p>
+          <div class="k-row actions">
+            <button class="k-btn ghost c3-goto-step2" type="button" @click="go(2)">{{ t('calibV3.step3.goStep2') }}</button>
+          </div>
+        </div>
+
+        <div class="k-row actions">
+          <button class="k-btn primary c3-solve" type="button" :disabled="!canSolve" @click="startSolve">
+            {{ state.solve.starting ? t('calibV3.step3.solving') : t('calibV3.step3.solve') }}
+          </button>
+          <button
+            v-if="solveCancellable"
+            class="k-btn danger c3-solve-cancel"
+            type="button"
+            :disabled="state.solve.cancelling"
+            @click="cancelSolve"
+          >
+            {{ state.solve.cancelling ? t('calibV3.step3.cancelling') : t('calibV3.step3.cancel') }}
+          </button>
+          <span class="k-spacer" />
+          <button v-if="state.solve.phase !== 'idle'" class="k-btn ghost c3-solve-clear" type="button" @click="clearSolve">
+            {{ t('calibV3.step3.clear') }}
+          </button>
+        </div>
+        <p v-if="solveCancellable" class="k-small k-dim">{{ t('calibV3.step3.jobActive') }}</p>
+        <p v-if="solveLocalError" class="c3-error" role="alert">{{ solveLocalError }}</p>
+        <p v-if="!canSolve && !solveActive && !solveCheck.ok && solveCurveOptions.length > 0" class="k-small warn">
+          {{ t(solveCheck.reasonKey) }}
+        </p>
+
+        <div v-if="state.solve.jobError" class="c3-error c3-solve-error" role="alert">
+          <span class="k-mono">{{ errorLine(state.solve.jobError) }}</span>
+          <p v-if="state.solve.jobError.code === 'not_wired'" class="k-small">{{ t('calibV3.step3.notWiredHint') }}</p>
+        </div>
+
+        <div v-if="state.solve.job" class="c3-progress c3-solve-job">
+          <div class="c3-facts">
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.jobCard.job') }}</div>
+              <div class="c3-facts__v k-mono">{{ state.solve.job.id }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.jobCard.status') }}</div>
+              <div class="c3-facts__v">{{ solveStatusLabel }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.jobCard.stage') }}</div>
+              <div class="c3-facts__v k-mono">{{ state.solve.job.step ?? t('calibV3.notReported') }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.jobCard.progress') }}</div>
+              <div class="c3-facts__v">
+                <template v-if="solveProgressPercent !== null">
+                  <span class="k-mono">{{ t('calibV3.jobCard.progressValue', { percent: solveProgressPercent }) }}</span>
+                  <div class="c3-bar" role="progressbar" :aria-valuemin="0" :aria-valuemax="100" :aria-valuenow="solveProgressPercent">
+                    <span class="c3-bar__fill" :style="{ width: solveProgressPercent + '%' }" />
+                  </div>
+                </template>
+                <span v-else class="k-small k-dim">{{ t('calibV3.jobCard.progressUnknown') }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="c3-stages">
+            <div class="c3-facts__t">{{ t('calibV3.jobCard.steps') }}</div>
+            <ul v-if="solveSteps.length > 0" class="c3-stage-list">
+              <li v-for="stage in solveSteps" :key="stage.name" class="c3-stage" :class="'c3-stage--' + stage.status">
+                <span class="k-mono">{{ stage.name }}</span>
+                <span class="c3-stage__status">{{ t('calibV3.stepStatus.' + stage.status) }}</span>
+                <span v-if="stage.detail" class="k-small k-dim c3-stage__detail">{{ stage.detail }}</span>
+              </li>
+            </ul>
+            <p v-else class="k-small k-dim">{{ t('calibV3.jobCard.stepsNone') }}</p>
+          </div>
+
+          <p v-if="jobErrorLine(state.solve.job) !== ''" class="c3-error c3-solve-error" role="alert">
+            <span class="k-mono">{{ jobErrorLine(state.solve.job) }}</span>
+          </p>
+          <p v-if="state.solve.phase === 'failed'" class="k-small k-dim">{{ t('calibV3.step3.jobFailedHint') }}</p>
+
+          <div v-if="solveSummary !== null || state.solve.phase === 'succeeded'" class="c3-summary c3-solve-summary">
+            <div class="k-between">
+              <strong>{{ t('calibV3.step3.summaryTitle') }}</strong>
+              <span class="k-small k-dim">{{ t('calibV3.step3.summaryHint') }}</span>
+            </div>
+            <p v-if="solveSummary === null" class="k-small warn">{{ t('calibV3.step3.summaryMissing') }}</p>
+            <template v-else>
+              <div class="c3-facts">
+                <div>
+                  <div class="c3-facts__t">{{ t('calibV3.step3.solutionSha') }}</div>
+                  <div class="c3-facts__v k-mono">{{ solveSummary.solution.sha256 }}</div>
+                </div>
+                <div>
+                  <div class="c3-facts__t">{{ t('calibV3.step3.planSha') }}</div>
+                  <div class="c3-facts__v k-mono">{{ solveSummary.plan.sha256 }}</div>
+                </div>
+                <div>
+                  <div class="c3-facts__t">{{ t('calibV3.step3.planGraphId') }}</div>
+                  <div class="c3-facts__v k-mono">{{ solveSummary.plan.graph_id }}</div>
+                </div>
+                <div>
+                  <div class="c3-facts__t">{{ t('calibV3.step3.planBytes') }}</div>
+                  <div class="c3-facts__v k-mono">
+                    {{ solvePlanBytes === null ? t('calibV3.notReported') : solvePlanBytes }}
+                  </div>
+                </div>
+                <div>
+                  <div class="c3-facts__t">{{ t('calibV3.step3.manifestSha') }}</div>
+                  <div class="c3-facts__v k-mono">{{ solveSummary.manifest_sha256 }}</div>
+                </div>
+                <div>
+                  <div class="c3-facts__t">{{ t('calibV3.step3.channels') }}</div>
+                  <div class="c3-facts__v k-mono">{{ channelsText(solveSummary.channels) }}</div>
+                </div>
+                <div>
+                  <div class="c3-facts__t">{{ t('calibV3.step3.admission') }}</div>
+                  <div class="c3-facts__v">{{ admissionText(solveSummary.admission_accepted) }}</div>
+                </div>
+                <div>
+                  <div class="c3-facts__t">{{ t('calibV3.step3.verdict') }}</div>
+                  <div class="c3-facts__v k-mono">{{ solveSummary.verdict }}</div>
+                </div>
+              </div>
+              <p class="k-small k-dim">{{ t('calibV3.step3.verdictNote') }}</p>
+
+              <div>
+                <div class="c3-facts__t">{{ t('calibV3.step3.fitWarnings') }}</div>
+                <template v-if="solveSolution !== null">
+                  <p v-if="solveSolution.fit_warnings.length === 0" class="k-small k-dim">{{ t('calibV3.step3.fitWarningsNone') }}</p>
+                  <ul v-else class="c3-reason-list c3-fit-warnings">
+                    <li v-for="(warning, index) in solveSolution.fit_warnings" :key="index" class="k-mono">{{ warning }}</li>
+                  </ul>
+                </template>
+                <span v-else class="k-small warn">
+                  {{ t('calibV3.step3.fitWarningsUnavailable', { count: fitWarningsText() }) }}
+                </span>
+              </div>
+            </template>
+
+            <p v-if="state.solve.solutionNote === 'missing'" class="k-small warn">{{ t('calibV3.step3.solutionMissingArtifact') }}</p>
+            <p v-else-if="state.solve.solutionNote === 'failed'" class="c3-error" role="alert">
+              {{ t('calibV3.step3.solutionFailed', { reason: solveSolutionErrorLine }) }}
+            </p>
+            <template v-if="solveSolution !== null">
+              <div class="c3-facts__t">{{ t('calibV3.step3.channelsTitle') }}</div>
+              <p v-if="solveSolution.channels.length === 0" class="k-small k-dim">{{ t('calibV3.step3.channelNone') }}</p>
+              <div v-else class="k-scroll-x">
+                <table class="k-table c3-solve-channels">
+                  <thead>
+                    <tr>
+                      <th>{{ t('calibV3.step3.colDac') }}</th>
+                      <th>{{ t('calibV3.step3.colGroup') }}</th>
+                      <th>{{ t('calibV3.step3.colCurve') }}</th>
+                      <th>{{ t('calibV3.step3.colBands') }}</th>
+                      <th>{{ t('calibV3.step3.colResidual') }}</th>
+                      <th>{{ t('calibV3.step3.colHeadroom') }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="channel in solveSolution.channels" :key="channel.dac">
+                      <td class="k-mono">{{ channel.dac }}</td>
+                      <td class="k-mono">{{ channel.group ?? t('calibV3.notReported') }}</td>
+                      <td class="k-mono">{{ channel.curve === null ? t('calibV3.notReported') : shortId(channel.curve) }}</td>
+                      <td class="k-mono">{{ channel.band_count === null ? t('calibV3.notReported') : channel.band_count }}</td>
+                      <td class="k-mono">
+                        {{ channel.modal_rms_db === null || channel.modal_max_db === null
+                          ? t('calibV3.notReported')
+                          : channel.modal_rms_db.toFixed(2) + ' / ' + channel.modal_max_db.toFixed(2) + ' dB' }}
+                      </td>
+                      <td class="k-mono">
+                        {{ channel.headroom_db === null
+                          ? t('calibV3.notReported')
+                          : channel.headroom_db.toFixed(2) + ' dB · ' + (channel.headroom_pass === true
+                            ? t('calibV3.step2.yes')
+                            : channel.headroom_pass === false ? t('calibV3.step2.no') : t('calibV3.notReported')) }}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </template>
+          </div>
+        </div>
+      </template>
     </section>
 
-    <!-- 第 4 步：对比/应用（占位，写清缺什么） -->
-    <section v-else class="k-card c3-panel c3-placeholder" data-testid="placeholder-compare">
+    <!-- 第 4 步：对比/应用（真实两阶段控制面，旧单发 apply） -->
+    <section v-else class="k-card c3-panel" data-testid="apply-panel">
       <h3>{{ t('calibV3.step4.title') }}</h3>
       <p class="k-small k-dim">{{ t('calibV3.step4.hint') }}</p>
-      <div class="c3-warn" role="alert">
-        <strong>{{ t('calibV3.step4.missingTitle') }}</strong>
-        <ul>
-          <li>{{ t('calibV3.step4.missing1') }}</li>
-          <li>{{ t('calibV3.step4.missing2') }}</li>
-          <li>{{ t('calibV3.step4.missing3') }}</li>
-        </ul>
+
+      <div v-if="!hasApplicablePlan" class="c3-warn c3-apply-empty" role="alert">
+        <strong>{{ t('calibV3.step4.noPlanTitle') }}</strong>
+        <p>{{ t('calibV3.step4.noPlan') }}</p>
+        <p v-if="solveJobFailureLine !== ''" class="c3-error k-mono">{{ solveJobFailureLine }}</p>
+        <p v-if="state.solve.jobError !== null" class="c3-error k-mono">{{ errorLine(state.solve.jobError) }}</p>
+        <div class="k-row actions">
+          <button class="k-btn ghost c3-goto-step3" type="button" @click="go(3)">{{ t('calibV3.step4.goStep3') }}</button>
+        </div>
       </div>
-      <p class="k-small k-dim c3-nobutton-note" data-testid="placeholder-compare-note">{{ t('calibV3.step4.noButtons') }}</p>
+
+      <template v-else>
+        <div class="c3-summary c3-apply-plan">
+          <strong>{{ t('calibV3.step4.planTitle') }}</strong>
+          <div class="c3-facts">
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.planSha') }}</div>
+              <div class="c3-facts__v k-mono">{{ solveSummary?.plan.sha256 }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.planGraphId') }}</div>
+              <div class="c3-facts__v k-mono">{{ solveSummary?.plan.graph_id }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.planBytes') }}</div>
+              <div class="c3-facts__v k-mono">{{ solvePlanBytes === null ? t('calibV3.notReported') : solvePlanBytes }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.planChannels') }}</div>
+              <div class="c3-facts__v k-mono">{{ solveSolution?.plan.channels ?? t('calibV3.notReported') }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.channels') }}</div>
+              <div class="c3-facts__v k-mono">{{ channelsText(solveSummary?.channels ?? null) }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.admission') }}</div>
+              <div class="c3-facts__v">
+                {{ solveSummary === null
+                  ? t('calibV3.notReported')
+                  : solveSummary.admission_accepted ? t('calibV3.step4.admissionAccepted') : t('calibV3.step4.admissionRejected') }}
+              </div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.verdict') }}</div>
+              <div class="c3-facts__v k-mono">{{ solveSummary?.verdict ?? t('calibV3.notReported') }}</div>
+            </div>
+          </div>
+          <p class="k-small k-dim">{{ t('calibV3.step4.verdictNote') }}</p>
+        </div>
+
+        <p v-if="solveApplied" class="k-small warn c3-apply-applied">{{ t('calibV3.step4.appliedHint') }}</p>
+        <div v-if="solveApplied" class="c3-facts c3-apply-applied-facts">
+          <div>
+            <div class="c3-facts__t">{{ t('calibV3.step4.appliedAt') }}</div>
+            <div class="c3-facts__v k-mono">{{ appliedAtText }}</div>
+          </div>
+          <div>
+            <div class="c3-facts__t">{{ t('calibV3.step4.appliedVersion') }}</div>
+            <div class="c3-facts__v k-mono">{{ appliedVersionText }}</div>
+          </div>
+        </div>
+
+        <div class="k-row actions">
+          <button class="k-btn primary c3-apply" type="button" :disabled="!canApply" @click="applySolve">
+            {{ state.solve.applying ? t('calibV3.step4.applying') : solveApplied ? t('calibV3.step4.applied') : t('calibV3.step4.apply') }}
+          </button>
+          <button class="k-btn ghost c3-apply-refresh" type="button" :disabled="state.solve.applying" @click="refreshSolve">
+            {{ t('calibV3.step4.refresh') }}
+          </button>
+        </div>
+
+        <div v-if="applyFailure !== null" class="c3-reject c3-apply-error" role="alert">
+          <strong>{{ t('calibV3.step4.errorTitle') }}</strong>
+          <p class="k-small k-dim">{{ t('calibV3.step4.errorHint') }}</p>
+          <dl class="c3-reject__list">
+            <dt>{{ t('calibV3.step4.errorCode') }}</dt>
+            <dd class="k-mono">{{ applyFailure.code }}</dd>
+            <dt>{{ t('calibV3.step4.errorMessage') }}</dt>
+            <dd class="k-mono">{{ applyFailure.message }}</dd>
+            <template v-for="entry in applyFailureDetails" :key="entry[0]">
+              <dt class="k-mono">{{ t('calibV3.step4.errorDetails') }}.{{ entry[0] }}</dt>
+              <dd class="k-mono">{{ entry[1] }}</dd>
+            </template>
+          </dl>
+          <p v-if="applyFailureDetails.length === 0" class="k-small k-dim">{{ t('calibV3.step4.errorDetailsEmpty') }}</p>
+          <p v-if="applyMismatch" class="k-small">{{ t('calibV3.step4.mismatchHint') }}</p>
+          <p v-if="applyAlreadyApplied" class="k-small">{{ t('calibV3.step4.alreadyAppliedHint') }}</p>
+        </div>
+        <div v-else-if="applyErrorPersisted !== null" class="c3-reject c3-apply-error" role="alert">
+          <strong>{{ t('calibV3.step4.errorTitle') }}</strong>
+          <p class="k-small k-dim">{{ t('calibV3.step4.errorPersistedHint') }}</p>
+          <dl class="c3-reject__list">
+            <dt>{{ t('calibV3.step4.errorCode') }}</dt>
+            <dd class="k-mono">{{ applyErrorPersisted.code }}</dd>
+            <dt>{{ t('calibV3.step4.errorMessage') }}</dt>
+            <dd class="k-mono">{{ applyErrorPersisted.message }}</dd>
+          </dl>
+          <p v-if="applyErrorPersistedMismatch" class="k-small">{{ t('calibV3.step4.mismatchHint') }}</p>
+        </div>
+
+        <div v-if="applyReceipt !== null" class="c3-summary c3-apply-receipt">
+          <strong>{{ t('calibV3.step4.receiptTitle') }}</strong>
+          <div class="c3-facts">
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.receiptStage') }}</div>
+              <div class="c3-facts__v">{{ receiptStageText }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.appliedAt') }}</div>
+              <div class="c3-facts__v k-mono">{{ applyReceipt.applied_at ?? t('calibV3.notReported') }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.appliedVersion') }}</div>
+              <div class="c3-facts__v k-mono">
+                {{ applyReceipt.applied_version === null ? t('calibV3.notReported') : applyReceipt.applied_version }}
+              </div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.receiptGraphId') }}</div>
+              <div class="c3-facts__v k-mono">{{ applyReceipt.graph_id ?? t('calibV3.notReported') }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.receiptSha') }}</div>
+              <div class="c3-facts__v k-mono">{{ applyReceipt.sha256 ?? t('calibV3.notReported') }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.receiptPreviousVersion') }}</div>
+              <div class="c3-facts__v k-mono">
+                {{ applyReceipt.previous_version === null ? t('calibV3.notReported') : applyReceipt.previous_version }}
+              </div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.receiptReadbackVersion') }}</div>
+              <div class="c3-facts__v k-mono">
+                {{ applyReceipt.readback_version === null ? t('calibV3.notReported') : applyReceipt.readback_version }}
+              </div>
+            </div>
+          </div>
+        </div>
+      </template>
     </section>
   </div>
 </template>
@@ -953,17 +1484,6 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
   font-size: 12px;
   line-height: 1.5;
   overflow-wrap: anywhere;
-}
-
-.c3-placeholder {
-  gap: 12px;
-}
-
-.c3-nobutton-note {
-  margin: 0;
-  padding: 8px 10px;
-  border: 1px dashed var(--khaen-border-strong);
-  border-radius: 8px;
 }
 
 @media (max-width: 900px) {

@@ -23,6 +23,7 @@ import {
   createCalibrationApi,
   parseCreateJobResponse,
   parseJobResponse,
+  type CalibrationApplyOutcome,
   type CalibrationArtifactDownload,
   type CalibrationCreateJobResult,
   type CalibrationJob,
@@ -216,6 +217,160 @@ export interface CalibV3MeasureReport {
   applied: boolean
 }
 
+/* --------------------------------------------------------------- 求解 job */
+
+/**
+ * 求解 job（docs/API.md §7.3）：只吃工程目录里已落盘的测量/分析产物 + 按组目标曲线，
+ * 不测量、不开设备、不出声；产物是 projects/<id>/solution/solution.json 与 plan/plan.bin，
+ * 判定恒 PREDICTED_ONLY（不是实测 PASS）。
+ */
+export const CALIB_V3_SOLVE_JOB_KIND = 'calibration_solve'
+/** solution.json 的 schema。 */
+export const CALIB_V3_SOLUTION_SCHEMA = 'khaen-calibration-solution/v1'
+/** 方案对账失败的稳定码（apply 前四方对账；details 带期望/实际 sha256）。 */
+export const E_SOLVE_PLAN_MISMATCH = 'E_SOLVE_PLAN_MISMATCH'
+/** 同一 job 已应用过再 apply 的稳定码（details.receipt 给既有回执）。 */
+export const APPLY_ALREADY_APPLIED = 'apply_already_applied'
+/** 求解 job 的 solution 产物名（工程目录文件的只读视图；下载后逐字节重算 sha）。 */
+export const CALIB_V3_SOLVE_SOLUTION_ARTIFACT = 'solution.json'
+
+/** POST /jobs 的求解输入（只写有值的可选字段；group_curves 至少一条）。 */
+export interface CalibV3SolveInputs {
+  /** 1..=64 位 ASCII 字母/数字/-/_；缺省 = daemon 的默认工程。 */
+  project?: string
+  /** {组 id: 曲线 id}；曲线 id 是 target-curves 的内容 sha256。 */
+  group_curves: Record<string, string>
+  /** 扫频声明（本页不提供，保留形状供以后扩展；缺省 = 分析默认）。 */
+  stimulus?: Record<string, unknown>
+  /** 方案块长（缺省 = ABI 默认块长）。 */
+  block_size?: number
+  /** 方案 DAC 宽度（缺省 = 最大被处理通道 + 1）。 */
+  channels?: number
+}
+
+export interface CalibV3SolveJobRequest {
+  kind: typeof CALIB_V3_SOLVE_JOB_KIND
+  inputs: CalibV3SolveInputs
+}
+
+/** GET /jobs/{id} 的 inputs_solve 回显（原始请求形状，daemon 不补默认值）。 */
+export interface CalibV3SolveInputsEcho {
+  project: string | null
+  group_curves: Record<string, string>
+  stimulus: Record<string, unknown> | null
+  block_size: number | null
+  channels: number | null
+}
+
+/** solve 摘要里的 solution 身份（工程目录文件）。 */
+export interface CalibV3SolveSolutionRef {
+  name: string
+  artifact: string
+  sha256: string
+}
+
+/** solve 摘要里的 plan 身份（ABI v3 方案字节）。 */
+export interface CalibV3SolvePlanRef {
+  name: string
+  artifact: string
+  sha256: string
+  graph_id: string
+}
+
+/**
+ * GET /jobs/{id} 的 solve 摘要（求解完成后才有；缺失 = null，不补值）。
+ * admission_accepted 不通过时求解不会落产物；fit_warnings 是求解器 warnings 的**条数**。
+ */
+export interface CalibV3SolveSummary {
+  project: string
+  solution: CalibV3SolveSolutionRef
+  plan: CalibV3SolvePlanRef
+  manifest_sha256: string
+  channels: number[]
+  admission_accepted: boolean
+  /** 求解判定（恒 PREDICTED_ONLY；不是实测 PASS）。 */
+  verdict: string
+  /** warnings 条数（具体文本在 solution.json 的 fit.warnings 里）。 */
+  fit_warnings: number
+  /** apply 段是否已生效（daemon 事实，T38 起如实）。 */
+  applied: boolean
+  note: string
+}
+
+/** job.apply.error（daemon 记录的上一次 apply 对账失败；成功 apply 后为 null）。 */
+export interface CalibV3SolveApplyError {
+  code: string
+  message: string
+}
+
+/** 求解 job 详情里的【加法】字段（顶层 inputs_solve / solve + job.apply.error）。 */
+export interface CalibV3SolveExtras {
+  inputs_solve: CalibV3SolveInputsEcho | null
+  solve: CalibV3SolveSummary | null
+  apply_error: CalibV3SolveApplyError | null
+}
+
+/** solution.json 里的方案身份与几何（daemon 编译并复核过的 ABI v3 方案）。 */
+export interface CalibV3SolutionPlan {
+  path: string | null
+  sha256: string
+  bytes: number
+  graph_id: string
+  sample_rate_hz: number | null
+  block_size: number | null
+  channels: number | null
+  lanes: number | null
+}
+
+/** solution.json 的每通道拟合摘要（字段只搬运 daemon 已写出的值，缺失为 null）。 */
+export interface CalibV3SolutionChannel {
+  dac: number
+  name: string | null
+  group: string | null
+  curve: string | null
+  /** PEQ 频带数（peq.band_count）。 */
+  band_count: number | null
+  /** 拟合后 modal 残差 rms / max（dB）。 */
+  modal_rms_db: number | null
+  modal_max_db: number | null
+  headroom_db: number | null
+  headroom_pass: boolean | null
+}
+
+export interface CalibV3SolutionAdmission {
+  accepted: boolean
+  rejections: Array<{ code: string; detail: string }>
+}
+
+/** 下载并解析后的 solution.json（schema khaen-calibration-solution/v1）。 */
+export interface CalibV3Solution {
+  schema: string
+  project: string
+  /** verdict.status（恒 PREDICTED_ONLY）。 */
+  verdict_status: string | null
+  /** daemon 是否声明本步未应用（恒 true；缺失为 null）。 */
+  not_applied: boolean | null
+  plan: CalibV3SolutionPlan
+  channels: CalibV3SolutionChannel[]
+  admission: CalibV3SolutionAdmission
+  /** 求解器 warnings 原文（空数组 = 没有 warning）。 */
+  fit_warnings: string[]
+}
+
+/** 求解 job 详情（job 本体 + 求解加法字段）。 */
+export interface CalibV3SolveJobDetail {
+  response: CalibrationJobResponse
+  extras: CalibV3SolveExtras
+}
+
+/** 后端错误体原样字段（apply 失败时展示 code/message/details，不改写）。 */
+export interface CalibV3DaemonError {
+  status: number
+  code: string
+  message: string
+  details: Record<string, unknown> | null
+}
+
 /* --------------------------------------------------------------- 解析辅助 */
 
 function invalid(endpoint: string, detail: string): ApiError {
@@ -259,6 +414,12 @@ function readBoolean(record: Record<string, unknown>, field: string, endpoint: s
   const value = record[field]
   if (value === null || value === undefined) return null
   if (typeof value !== 'boolean') throw invalid(endpoint, path + '.' + field + ' must be a boolean or null')
+  return value
+}
+
+function requireBoolean(record: Record<string, unknown>, field: string, endpoint: string, path: string): boolean {
+  const value = readBoolean(record, field, endpoint, path)
+  if (value === null) throw invalid(endpoint, path + '.' + field + ' must be a boolean')
   return value
 }
 
@@ -457,6 +618,200 @@ export function parseMeasureReport(body: unknown): CalibV3MeasureReport {
   }
 }
 
+/* ------------------------------------------------------------ 求解解析辅助 */
+
+function optionalObject(value: unknown, endpoint: string, path: string): Record<string, unknown> | null {
+  if (value === null || value === undefined) return null
+  return asRecord(value, endpoint, path)
+}
+
+function parseGroupCurves(value: unknown, endpoint: string, path: string): Record<string, string> {
+  const groupCurves: Record<string, string> = {}
+  if (value === null || value === undefined) return groupCurves
+  const record = asRecord(value, endpoint, path)
+  for (const [group, curve] of Object.entries(record)) {
+    if (typeof curve !== 'string' || curve.length === 0) {
+      throw invalid(endpoint, path + '.' + group + ' must be a non-empty string')
+    }
+    groupCurves[group] = curve
+  }
+  return groupCurves
+}
+
+function parseSolveInputsEcho(value: unknown): CalibV3SolveInputsEcho | null {
+  const endpoint = '/api/calibration/jobs/{id}'
+  const record = optionalObject(value, endpoint, 'inputs_solve')
+  if (record === null) return null
+  return {
+    project: readString(record, 'project', endpoint, 'inputs_solve'),
+    group_curves: parseGroupCurves(record.group_curves, endpoint, 'inputs_solve.group_curves'),
+    stimulus: optionalObject(record.stimulus, endpoint, 'inputs_solve.stimulus'),
+    block_size: readNumber(record, 'block_size', endpoint, 'inputs_solve'),
+    channels: readNumber(record, 'channels', endpoint, 'inputs_solve')
+  }
+}
+
+function parseSolveSolutionRef(value: unknown, endpoint: string, path: string): CalibV3SolveSolutionRef {
+  const record = asRecord(value, endpoint, path)
+  return {
+    name: requireString(record, 'name', endpoint, path),
+    artifact: requireString(record, 'artifact', endpoint, path),
+    sha256: requireString(record, 'sha256', endpoint, path)
+  }
+}
+
+function parseSolvePlanRef(value: unknown, endpoint: string, path: string): CalibV3SolvePlanRef {
+  const record = asRecord(value, endpoint, path)
+  return {
+    name: requireString(record, 'name', endpoint, path),
+    artifact: requireString(record, 'artifact', endpoint, path),
+    sha256: requireString(record, 'sha256', endpoint, path),
+    graph_id: requireString(record, 'graph_id', endpoint, path)
+  }
+}
+
+/** 解析 GET /jobs/{id} 的 solve 摘要（缺失 = null；类型漂移按 invalid_response 拒绝）。 */
+export function parseSolveSummary(value: unknown): CalibV3SolveSummary | null {
+  const endpoint = '/api/calibration/jobs/{id}'
+  const record = optionalObject(value, endpoint, 'solve')
+  if (record === null) return null
+  return {
+    project: requireString(record, 'project', endpoint, 'solve'),
+    solution: parseSolveSolutionRef(record.solution, endpoint, 'solve.solution'),
+    plan: parseSolvePlanRef(record.plan, endpoint, 'solve.plan'),
+    manifest_sha256: requireString(record, 'manifest_sha256', endpoint, 'solve'),
+    channels: readNumberArray(record, 'channels', endpoint, 'solve'),
+    admission_accepted: requireBoolean(record, 'admission_accepted', endpoint, 'solve'),
+    verdict: requireString(record, 'verdict', endpoint, 'solve'),
+    fit_warnings: requireNumber(record, 'fit_warnings', endpoint, 'solve'),
+    applied: requireBoolean(record, 'applied', endpoint, 'solve'),
+    note: readString(record, 'note', endpoint, 'solve') ?? ''
+  }
+}
+
+function parseApplyError(value: unknown): CalibV3SolveApplyError | null {
+  const endpoint = '/api/calibration/jobs/{id}'
+  const record = optionalObject(value, endpoint, 'job.apply.error')
+  if (record === null) return null
+  return {
+    code: requireString(record, 'code', endpoint, 'job.apply.error'),
+    message: readString(record, 'message', endpoint, 'job.apply.error') ?? ''
+  }
+}
+
+/**
+ * 解析求解 job 详情的【加法】字段：顶层 inputs_solve / solve 与 job.apply.error。
+ * 它们缺失是正常的（job 还没跑完/不是求解 job），缺失一律 null，不补默认值。
+ */
+export function parseSolveExtras(body: unknown): CalibV3SolveExtras {
+  const endpoint = '/api/calibration/jobs/{id}'
+  const root = asRecord(body, endpoint, 'body')
+  const jobRecord = optionalObject(root.job, endpoint, 'job')
+  const applyRecord = jobRecord === null ? null : optionalObject(jobRecord.apply, endpoint, 'job.apply')
+  return {
+    inputs_solve: parseSolveInputsEcho(root.inputs_solve),
+    solve: parseSolveSummary(root.solve),
+    apply_error: applyRecord === null ? null : parseApplyError(applyRecord.error)
+  }
+}
+
+function parseSolutionChannel(value: unknown, index: number): CalibV3SolutionChannel {
+  const endpoint = CALIB_V3_SOLVE_SOLUTION_ARTIFACT
+  const path = 'channels[' + index + ']'
+  const record = asRecord(value, endpoint, path)
+  const peq = optionalObject(record.peq, endpoint, path + '.peq')
+  const fit = optionalObject(record.fit, endpoint, path + '.fit')
+  const modal = fit === null ? null : optionalObject(fit.modal_residual_after_p, endpoint, path + '.fit.modal_residual_after_p')
+  return {
+    dac: requireNumber(record, 'dac', endpoint, path),
+    name: readString(record, 'name', endpoint, path),
+    group: readString(record, 'group', endpoint, path),
+    curve: readString(record, 'curve', endpoint, path),
+    band_count: peq === null ? null : readNumber(peq, 'band_count', endpoint, path + '.peq'),
+    modal_rms_db: modal === null ? null : readNumber(modal, 'rms_after_db', endpoint, path + '.fit.modal_residual_after_p'),
+    modal_max_db: modal === null ? null : readNumber(modal, 'max_after_db', endpoint, path + '.fit.modal_residual_after_p'),
+    headroom_db: fit === null ? null : readNumber(fit, 'headroom_db', endpoint, path + '.fit'),
+    headroom_pass: fit === null ? null : readBoolean(fit, 'headroom_pass', endpoint, path + '.fit')
+  }
+}
+
+function parseSolutionPlan(value: unknown): CalibV3SolutionPlan {
+  const endpoint = CALIB_V3_SOLVE_SOLUTION_ARTIFACT
+  const record = asRecord(value, endpoint, 'plan')
+  return {
+    path: readString(record, 'path', endpoint, 'plan'),
+    sha256: requireString(record, 'sha256', endpoint, 'plan'),
+    bytes: requireNumber(record, 'bytes', endpoint, 'plan'),
+    graph_id: requireString(record, 'graph_id', endpoint, 'plan'),
+    sample_rate_hz: readNumber(record, 'sample_rate_hz', endpoint, 'plan'),
+    block_size: readNumber(record, 'block_size', endpoint, 'plan'),
+    channels: readNumber(record, 'channels', endpoint, 'plan'),
+    lanes: readNumber(record, 'lanes', endpoint, 'plan')
+  }
+}
+
+function parseSolutionAdmission(value: unknown): CalibV3SolutionAdmission {
+  const endpoint = CALIB_V3_SOLVE_SOLUTION_ARTIFACT
+  const record = asRecord(value, endpoint, 'admission')
+  const rejectionsRaw = record.rejections
+  if (rejectionsRaw !== null && rejectionsRaw !== undefined && !Array.isArray(rejectionsRaw)) {
+    throw invalid(endpoint, 'admission.rejections must be an array or null')
+  }
+  return {
+    accepted: requireBoolean(record, 'accepted', endpoint, 'admission'),
+    rejections: Array.isArray(rejectionsRaw)
+      ? rejectionsRaw.map((item, index) => {
+          const path = 'admission.rejections[' + index + ']'
+          const rejection = asRecord(item, endpoint, path)
+          return {
+            code: requireString(rejection, 'code', endpoint, path),
+            detail: readString(rejection, 'detail', endpoint, path) ?? ''
+          }
+        })
+      : []
+  }
+}
+
+/**
+ * 解析 solution.json（工程目录里的唯一求解产物；下载视图与磁盘逐字节相同）。
+ * 只搬运 daemon 写出的字段：schema/plan/channels/admission/fit.warnings/verdict。
+ */
+export function parseSolution(body: unknown): CalibV3Solution {
+  const endpoint = CALIB_V3_SOLVE_SOLUTION_ARTIFACT
+  const root = asRecord(body, endpoint, 'body')
+  const schema = requireString(root, 'schema', endpoint, 'body')
+  if (schema !== CALIB_V3_SOLUTION_SCHEMA) {
+    throw invalid(endpoint, 'schema must be "' + CALIB_V3_SOLUTION_SCHEMA + '"')
+  }
+  const channelsRaw = root.channels
+  if (!Array.isArray(channelsRaw)) throw invalid(endpoint, 'channels must be an array')
+  const verdict = optionalObject(root.verdict, endpoint, 'verdict')
+  const fit = optionalObject(root.fit, endpoint, 'fit')
+  return {
+    schema,
+    project: requireString(root, 'project', endpoint, 'body'),
+    verdict_status: verdict === null ? null : readString(verdict, 'status', endpoint, 'verdict'),
+    not_applied: readBoolean(root, 'not_applied', endpoint, 'body'),
+    plan: parseSolutionPlan(root.plan),
+    channels: channelsRaw.map((item, index) => parseSolutionChannel(item, index)),
+    admission: parseSolutionAdmission(root.admission),
+    fit_warnings: fit === null ? [] : readStringArray(fit, 'warnings', endpoint, 'fit')
+  }
+}
+
+/**
+ * 取后端的结构化错误（code/message/details 原样）；非 ApiError（网络/超时/解析异常）返回 null。
+ * 页面用它展示 apply 失败原文，尤其 E_SOLVE_PLAN_MISMATCH 的期望/实际 sha256。
+ */
+export function daemonErrorFrom(error: unknown): CalibV3DaemonError | null {
+  if (!(error instanceof ApiError)) return null
+  const details =
+    typeof error.details === 'object' && error.details !== null && !Array.isArray(error.details)
+      ? (error.details as Record<string, unknown>)
+      : null
+  return { status: error.status, code: error.code, message: error.message, details }
+}
+
 /* --------------------------------------------------------------- 错误字段 */
 
 function detailString(details: Record<string, unknown>, key: string): string | null {
@@ -508,6 +863,11 @@ export interface CalibV3Api {
   createMeasureJob(request: CalibV3MeasureJobRequest, options?: CalibV3RequestOptions): Promise<CalibrationCreateJobResult>
   getJob(jobId: string, options?: CalibV3RequestOptions): Promise<CalibrationJobResponse>
   getMeasureJob(jobId: string, options?: CalibV3RequestOptions): Promise<CalibrationJob>
+  createSolveJob(request: CalibV3SolveJobRequest, options?: CalibV3RequestOptions): Promise<CalibrationCreateJobResult>
+  /** 求解 job 详情：job 本体 + 【加法】字段（inputs_solve / solve / job.apply.error）。 */
+  getSolveJob(jobId: string, options?: CalibV3RequestOptions): Promise<CalibV3SolveJobDetail>
+  /** POST /jobs/{id}/apply 旧单发（body {}）：prepare+commit 一次完成，成功才回 applied:true。 */
+  applyJob(jobId: string, options?: CalibV3RequestOptions): Promise<CalibrationApplyOutcome>
   cancelJob(jobId: string, options?: CalibV3RequestOptions): Promise<{ job_id: string | null; status: CalibrationJobStatus | null }>
   downloadArtifact(jobId: string, name: string, options?: CalibV3RequestOptions): Promise<CalibrationArtifactDownload>
 }
@@ -596,6 +956,28 @@ export function createCalibV3Api(client: ApiClient): CalibV3Api {
     async getMeasureJob(jobId, options = {}) {
       const response = await this.getJob(jobId, options)
       return response.job
+    },
+
+    async createSolveJob(request, options = {}) {
+      const body = await client.post<unknown>('/api/calibration/jobs', request, {
+        timeoutMs: CALIB_V3_TIMEOUT_MS,
+        ...(options.signal ? { signal: options.signal } : {})
+      })
+      return parseCreateJobResponse(body)
+    },
+
+    async getSolveJob(jobId, options = {}) {
+      // 求解 job 的加法字段在详情响应**顶层**（inputs_solve / solve），job.apply.error 在 job 内；
+      // 一次 GET 同时喂给既有 job 解析器与求解解析器，避免两套 job 解析漂移。
+      const body = await client.get<unknown>('/api/calibration/jobs/' + encodeURIComponent(jobId), {
+        timeoutMs: CALIB_V3_TIMEOUT_MS,
+        ...(options.signal ? { signal: options.signal } : {})
+      })
+      return { response: parseJobResponse(body), extras: parseSolveExtras(body) }
+    },
+
+    async applyJob(jobId, options = {}) {
+      return await jobs.applyJob(jobId, null, options)
     },
 
     async cancelJob(jobId, options = {}) {
