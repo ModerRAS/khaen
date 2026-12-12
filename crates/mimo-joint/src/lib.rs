@@ -53,6 +53,12 @@
 //! * **可行但电平低**不是错误：`solve_joint` 总会返回一个满足预算的解，
 //!   `feasible=false` 只在用户显式要求了做不到的电平（`level_db` 高于可达电平）时出现。
 
+mod matrix;
+
+pub use matrix::{
+    matrix_targets, solve_matrix, LaneRole, MatrixProblem, MatrixSolution, MatrixTargets,
+};
+
 use realfft::num_complex::Complex;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 
