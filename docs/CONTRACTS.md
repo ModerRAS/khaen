@@ -169,6 +169,7 @@ crossover 段的每条记录以 `lane u16` 开头。**bit15 是记录类型标�
 | --- | --- | --- |
 | status | — | 快照：runtime_state、graph_id、epoch、blocks、xruns、underruns、faults、silent、mute、safe_mode、actual_version、mode、readback{}、format{}、surfaces{}、surface_reasons{}、wired[]、not_wired[] |
 | mute | mute(bool) | 回执：applied_block、mute（生效后 actual）、idempotent |
+| master_volume | db(f32，范围 **[-60, 0]**，上限恒为 0) | 回执：previous_db、db、applied_block、idempotent；越界返回 400 并点名 `db` 与范围。**软件总音量**（D-030）：输出链路上一级标量增益，位于保护之后、静音之前；不改 graph/config_version、不触发换图；0 dB 时逐样本 bit-exact；−60 dB 视作静音；与 `surface=volume` 的**逐 lane** 保护增益相乘、互不替代 |
 | prepare | plan_path、plan_sha256 | 准入结果：engine_token、planned_version、admission{} |
 | commit | engine_token | 块边界生效：applied_block、version、all_ack |
 | abort | engine_token | 丢弃草稿，无副作用 |
