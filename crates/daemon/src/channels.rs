@@ -2463,6 +2463,11 @@ mod tests {
     // ---- 新契约加法字段（attr / config_version / calibrated_at）的端到端形状 ----
 
     /// 测试用临时目录（Drop 时递归删除）。
+    ///
+    /// 名字里带 pid + 纳秒时间戳 + 进程内计数器：Windows 会复用 PID，只靠 pid+计数器
+    /// 会撞上上一次运行留下的同名目录（T41：channels 测试读到上一轮的 model.json，
+    /// `config_version` 已经是 2 → 偶发红）。所以这里**绝不能** `std::mem::forget`
+    /// 或其它方式跳过 Drop：泄漏的目录迟早会在 PID 复用时被下一次运行读到。
     struct ContractTempDir(std::path::PathBuf);
 
     impl ContractTempDir {
@@ -2470,10 +2475,18 @@ mod tests {
             use std::sync::atomic::{AtomicU32, Ordering};
             static COUNTER: AtomicU32 = AtomicU32::new(0);
             let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "khaen-daemon-channels-{}-{tag}-{unique}",
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0);
+            Self::at(std::env::temp_dir().join(format!(
+                "khaen-daemon-channels-{}-{tag}-{nanos}-{unique}",
                 std::process::id()
-            ));
+            )))
+        }
+
+        /// 接管一个路径（回归测试用它伪造“上一次运行的残留”）。
+        fn at(path: std::path::PathBuf) -> Self {
             std::fs::create_dir_all(&path).expect("create temp dir");
             Self(path)
         }
@@ -2483,6 +2496,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// 断言目录真的被 Drop 删掉了（不靠“记得手动删”）。
+    /// Windows 上杀软/索引可能让删除晚一拍，最多等 200 ms；不自己补删，
+    /// 否则重新挂上 `mem::forget` 也会被这个断言放过。
+    fn assert_temp_dir_gone(path: &std::path::Path) {
+        for _ in 0..10 {
+            if !path.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("temp dir leaked: {}", path.display());
     }
 
     /// 假 rt-host：只答 status / channels_status。
@@ -2509,7 +2535,9 @@ mod tests {
         }
     }
 
-    fn contract_state(tag: &str) -> DaemonState {
+    /// 临时目录跟着 state 一起返回：调用方先 drop state 再 drop dir，
+    /// 目录活到 state 用完为止（不再靠 `mem::forget` 续命，见 ContractTempDir 注释）。
+    fn contract_state(tag: &str) -> (ContractTempDir, DaemonState) {
         let dir = ContractTempDir::new(tag);
         let state = DaemonState::new_with_auth(
             khaen_host::EngineConfig {
@@ -2521,8 +2549,7 @@ mod tests {
             crate::auth::AuthConfig::for_tests(&dir.0),
         )
         .expect("daemon state");
-        // 目录随 TempDir 一起删；DaemonState 只在测试期间用它。
-        std::mem::forget(dir);
+        // 目录不提前删、也不 forget：随 state 一起返回给调用方，Drop 时递归删除。
         let link = crate::host_link::HostLink::with_transport(
             crate::host_link::HostLinkConfig::rt_host("/nonexistent/test.sock"),
             std::sync::Arc::new(ContractRtHost {
@@ -2541,7 +2568,7 @@ mod tests {
                 }),
             }),
         );
-        state.with_host_link(link)
+        (dir, state.with_host_link(link))
     }
 
     /// SPEC：attr.iir_coeffs_rev —— 老 model.json（没有该字段）读出来是 1，写入后是 2。
@@ -2550,7 +2577,8 @@ mod tests {
         use crate::model::{Design, FilterType};
 
         // PUT 走真实的进程内两阶段（prepare/commit），所以这里用 process 目标。
-        let state = contract_state("iir-rev").with_host_link(crate::host_link::HostLink::process());
+        let (_dir, state) = contract_state("iir-rev");
+        let state = state.with_host_link(crate::host_link::HostLink::process());
         let design = Design {
             hpf_hz: 80.0,
             hpf_type: FilterType::Lr4,
@@ -2633,7 +2661,8 @@ mod tests {
             crate::auth::AuthConfig::for_tests(&dir.0),
         )
         .expect("daemon state");
-        std::mem::forget(dir);
+        // T41：这里曾经 `std::mem::forget(dir)`，目录永久留在 %TEMP%，PID 复用时
+        // 下一次运行读到上一轮的 model.json（config_version 已是 2）。
         let state = state.with_host_link(crate::host_link::HostLink::process());
 
         let body = put_channel_sync(
@@ -2668,6 +2697,60 @@ mod tests {
             .expect_err("taps on iir");
         assert_eq!(bad_taps.code(), "invalid_range");
         assert_eq!(state.model().version(), 1);
+
+        // T41：目录随 Drop 递归删除，不再留在 %TEMP% 等下一次 PID 复用。
+        let temp = dir.0.clone();
+        drop(state);
+        drop(dir);
+        assert_temp_dir_gone(&temp);
+    }
+
+    /// 回归（T41）：上一次运行留在 %TEMP% 的目录不能让下一次运行读到它的数据。
+    ///
+    /// 旧实现用 `pid + 计数器` 命名、且测试结束 `mem::forget` 不删目录：Windows 复用 PID
+    /// 后新进程开到同一路径，读到上一轮的 model.json（config_version 已是 2），
+    /// `assert_eq!(body["config_version"], json!(1))` 就会偶发红。这里伪造一份“上一轮残留”，
+    /// 断言新状态仍从 0 开始；同一个 tag 连开两份也互不可见（重复跑结果一致）。
+    #[test]
+    fn leftover_temp_dir_from_a_previous_run_never_leaks_into_a_new_state() {
+        use crate::model::Model;
+
+        // 伪造“上一次运行的残留”：旧命名规则（pid + 计数器）+ 已经升到 2 的 model.json。
+        let stale = ContractTempDir::at(std::env::temp_dir().join(format!(
+            "khaen-daemon-channels-{}-put-channel-0",
+            std::process::id()
+        )));
+        let mut stale_model = serde_json::to_value(Model::empty(2)).expect("model json");
+        stale_model["version"] = json!(2);
+        std::fs::write(
+            stale.0.join("model.json"),
+            serde_json::to_vec(&stale_model).expect("encode"),
+        )
+        .expect("write stale model.json");
+
+        // 新状态用新目录：不继承残留里的 config_version。
+        let (dir, state) = contract_state("put-channel");
+        let state = state.with_host_link(crate::host_link::HostLink::process());
+        assert_ne!(dir.0, stale.0, "must not reuse a previous run directory");
+        assert_eq!(state.model().version(), 0, "stale model.json was read");
+        let body = put_channel_sync(&state, "motu:0", json!({ "level_db": -3.0 })).expect("PUT");
+        assert_eq!(body["config_version"], json!(1));
+
+        // 同一个 tag 再来一份：两份状态彼此独立，跑第二遍仍是 1（不是 2/3）。
+        let (dir2, state2) = contract_state("put-channel");
+        let state2 = state2.with_host_link(crate::host_link::HostLink::process());
+        assert_ne!(dir2.0, dir.0);
+        assert_eq!(state2.model().version(), 0);
+        let body2 =
+            put_channel_sync(&state2, "motu:0", json!({ "level_db": -3.0 })).expect("PUT 2");
+        assert_eq!(body2["config_version"], json!(1));
+
+        // 三个目录都随 Drop 递归删除。
+        let temps = [stale.0.clone(), dir.0.clone(), dir2.0.clone()];
+        drop((state, dir, state2, dir2, stale));
+        for temp in temps {
+            assert_temp_dir_gone(&temp);
+        }
     }
 
     #[test]
@@ -2676,7 +2759,7 @@ mod tests {
             Channel as ModelChannel, CrossoverMode, Design, FilterType, Model, Source,
         };
 
-        let state = contract_state("attr");
+        let (_dir, state) = contract_state("attr");
         let mut model = Model::empty(3);
         let fir = Design {
             hpf_hz: 80.0,
