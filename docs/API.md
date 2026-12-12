@@ -252,6 +252,12 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
 | GET | `/api/calibration/mic` | — | 200 `{ok, schema:"khaen-mic-profile/v1", profile\|null, reasons:[string]}`（无 profile 时 200 + null + reasons；详见 §7.1） |
 | PUT | `/api/calibration/mic` | `{device?, serial?, orientation?, cal_sha256?}`（部分更新；未知字段 400） | 同 GET（保存后的 profile；详见 §7.1） |
 | GET | `/api/calibration/mic/status` | — | 恒 200 `{ok, schema, profile\|null, reasons, rt_host}`；`rt_host` 为 rt-host `cal_status` 的实时 UMIK 状态，未接线/不可用时 `available:false` + 稳定 code/reason（不造假；详见 §7.1） |
+| GET | `/api/calibration/groups` | `?layout=`（可选，仅核对；与派生布局不一致 400） | 200 `{ok, schema:"khaen-calibration-groups/v1", layout, source:"audio_profile"\|"unavailable", groups:[{id, roles, channels, inherits}], reasons}`（组由布局派生、不落盘；派生不出来 -> `unavailable` + 空 groups + reasons，不硬猜） |
+| POST | `/api/calibration/target-curves` | `{project?, layout?, group, points:[{hz,db}], interpolation?, edge_policy?, normalization?, reference_gain_db?, curtains?, max_boost_db?, name?, note?, base_id?}` | 201 `{ok, schema:"khaen-calibration-target-curve/v1", project, id, sha256, group, points, point_count, interpolation, edge_policy, normalization, coverage, boost, max_boost_db, curtains, points_sha256, family, source, base_id, superseded_by, created_at, updated_at, layout_current, layout_matches_current, group_channels}`；同内容幂等 200；语义非法 400 `E_TARGET_CURVE_INVALID`（details.reason 给 `E_TGT_*`/coverage/curtains_*/group_*/layout_unavailable 子码，不静默修正）；形状错误 400 `invalid_request` |
+| GET | `/api/calibration/target-curves` | `?project=&layout=&group=&include_superseded=&limit=&offset=` | 200 `{ok, schema:"khaen-calibration-target-curves/v1", project, total, limit, offset, curves:[...摘要...], reasons}` |
+| GET | `/api/calibration/target-curves/{id}` | `?project=` | 200 单条曲线（含 `layout_current`/`layout_matches_current`/`group_channels`）；不存在 404 `E_TARGET_CURVE_NOT_FOUND`；文件与 id 不符 500 `E_TARGET_CURVE_STORE` |
+| PUT | `/api/calibration/target-curves/{id}` | body 同 POST | 200 新版本（新 id + `superseded_from`）；旧条目写 `superseded_by`；已 superseded 再 PUT 409 `E_TARGET_CURVE_IN_USE` |
+| DELETE | `/api/calibration/target-curves/{id}` | `?project=` | 204；被别的曲线引用 409 `E_TARGET_CURVE_IN_USE`（details.referenced_by） |
 
 - **wizard/state 第 2 步（`layout_channels`）**：`/api/channels` 已实现，daemon 不再固定返回 `not_available`/`task=M4`。daemon 按 `/api/status` 的 `format.channels` 判定：可读（非 null、>0）→ `passed`（只读步骤；reason 说明实时映射看 `/api/channels`、编辑用「方案与声道」页）；不可读 → `blocked` + 真实 reason（fail-closed）。
 

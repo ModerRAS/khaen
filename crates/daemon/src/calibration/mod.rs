@@ -45,6 +45,7 @@ pub mod not_wired;
 pub mod rt_host_backend;
 pub mod service;
 pub mod store;
+pub mod targets;
 pub mod wizard;
 
 use std::collections::BTreeMap;

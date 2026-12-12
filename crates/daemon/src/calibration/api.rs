@@ -19,6 +19,9 @@
 //! | GET | /api/calibration/mic | 200 | 当前 MicProfile（无 → profile:null + reasons） |
 //! | PUT | /api/calibration/mic | 200 | 部分更新 device/serial/orientation/cal_sha256 |
 //! | GET | /api/calibration/mic/status | 200 | profile + rt_host 实时 UMIK 状态（C3a：经 host link 的 cal_status；失败如实降级） |
+//! | GET | /api/calibration/groups | 200 | 第 2 步：按当前布局派生组（T19；组定义不落盘，见 calib/targets.rs） |
+//! | POST/GET | /api/calibration/target-curves | 201/200 | 第 2 步：按组目标曲线（内容寻址落 projects/<id>/targets/，T19） |
+//! | GET/PUT/DELETE | /api/calibration/target-curves/{id} | 200/204 | 第 2 步：详情 / 新版本（旧条目 superseded_by）/ 删除（T19） |
 //!
 //! 所有 /api 路径都过现有 auth 中间件（登录会话；写方法额外 CSRF），错误体固定
 //! `{"error":{"code","message","details"}}`（PLAN §4.1）。缺失字段一律 null + `reasons`，
@@ -95,6 +98,19 @@ pub fn routes() -> Router<std::sync::Arc<DaemonState>> {
             post(upload_mic_calibration),
         )
         .route("/api/calibration/mic/status", get(get_mic_status))
+        // T19 / D-034 第 2 步：按组目标曲线（组由布局派生、曲线独立于 job 落工程目录）。
+        // 纯加法：不动既有路由/handler；实现在 calib/targets.rs（校验 + 落盘 + 回读核对）。
+        .route("/api/calibration/groups", get(super::targets::get_groups))
+        .route(
+            "/api/calibration/target-curves",
+            get(super::targets::list_target_curves).post(super::targets::create_target_curve),
+        )
+        .route(
+            "/api/calibration/target-curves/{curve_id}",
+            get(super::targets::get_target_curve)
+                .put(super::targets::update_target_curve)
+                .delete(super::targets::delete_target_curve),
+        )
 }
 
 // ---------------------------------------------------------------------------
