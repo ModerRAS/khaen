@@ -346,6 +346,15 @@ pub const JOB_KIND_SINGLE_POINT_RT_HOST: &str = "single_point_rt_host";
 /// validate -> sweep_capture -> bundle，只做索引与校验，**不求解、不编译、不产 plan/design**。
 pub const JOB_KIND_SINGLE_POINT_MEASURE: &str = "single_point_measure";
 
+/// **求解** job 种类（T28：四步链的第 3 步，D-037/D-038）。
+///
+/// 吃工程目录里已落盘的测量 + 分析产物与按组目标曲线，产出求解结果
+/// （`projects/<id>/solution/solution.json`）与编译好的方案（`projects/<id>/plan/plan.bin`）。
+/// 计划只有 validate -> solve_g -> bundle：**不测量、不开设备、不出声**（测量/分析是前两步
+/// 的工作），质量门/PEQ 拟合/plan 编译/准入都在 solve_g 里按求解器自己的细粒度步骤跑。
+/// 它不报 PASS（判定恒 PREDICTED_ONLY）、不 apply。
+pub const JOB_KIND_CALIBRATION_SOLVE: &str = "calibration_solve";
+
 /// 离线单点 job 的步骤顺序（如实映射 khaen_calibration::job::SINGLE_POINT_OFFLINE_PLAN：
 /// validate → compile → levels → closed_loop → bundle；不允许跳过步骤直接成功）。
 pub const OFFLINE_JOB_STEPS: [&str; 5] = ["validate", "compile", "levels", "closed_loop", "bundle"];
@@ -370,12 +379,20 @@ pub const RT_HOST_JOB_STEPS: [&str; 6] = [
 /// 交接设备（D-038：测量工具自己独占设备）。
 pub const MEASURE_JOB_STEPS: [&str; 3] = ["validate", "measure", "bundle"];
 
+/// 求解 job 的步骤顺序（T28，如实映射 khaen_calibration::job::CALIBRATION_SOLVE_PLAN：
+/// validate -> solve_g -> bundle）。没有 sweep_capture/measure：这个 job **不测量**，它读的是
+/// 工程目录里已经落盘的测量/分析产物；也没有独立的 compile stage——plan 编译与准入属于
+/// solve_g 这次确定性通过的一部分（求解器自己的细粒度步骤名与稳定码进 job error message）。
+pub const SOLVE_JOB_STEPS: [&str; 3] = ["validate", "solve_g", "bundle"];
+
 /// 按 job 种类取步骤名（REST 步骤/索引重建共用；未知 kind 按离线步骤，调用方各自校验 kind）。
 pub fn job_step_names(kind: &str) -> &'static [&'static str] {
     if kind == JOB_KIND_SINGLE_POINT_RT_HOST {
         &RT_HOST_JOB_STEPS
     } else if kind == JOB_KIND_SINGLE_POINT_MEASURE {
         &MEASURE_JOB_STEPS
+    } else if kind == JOB_KIND_CALIBRATION_SOLVE {
+        &SOLVE_JOB_STEPS
     } else {
         &OFFLINE_JOB_STEPS
     }
@@ -528,6 +545,30 @@ pub const RT_HOST_MIN_LEVEL_DBFS: f64 = -60.0;
 pub const RT_HOST_MAX_LEVEL_DBFS: f64 = -1.0;
 /// rt-host 会话最多允许的测量通道数（rt-host 运行时最多 22 个输出通道）。
 pub const RT_HOST_MAX_CHANNELS: usize = 22;
+
+/// 求解 job 的结果摘要（REST 详情用；字段全部来自 job 目录的 report.json 与磁盘产物，
+/// 不编值：缺失即 None）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SolveJobSummary {
+    /// 工程 id。
+    pub project: String,
+    /// 工程目录内 `solution/solution.json` 的 sha256。
+    pub solution_sha256: String,
+    /// 工程目录内 `plan/plan.bin` 的 sha256。
+    pub plan_sha256: String,
+    /// 方案的 graph_id（ABI v3 契约值）。
+    pub plan_graph_id: String,
+    /// 工程根 `manifest.sha256` 的 sha256。
+    pub manifest_sha256: String,
+    /// 被处理的 DAC 通道（升序）。
+    pub channels: Vec<u16>,
+    /// 准入预算是否通过（不通过时求解不会落产物）。
+    pub admission_accepted: bool,
+    /// 求解判定（恒 PREDICTED_ONLY；**不是**测量 PASS）。
+    pub verdict: String,
+    /// 求解器 warnings 的条数（不丢原因，按条计数）。
+    pub fit_warnings: u64,
+}
 
 /// REST 层解析后的上传引用（上传存在校验通过后才会传给服务）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -987,6 +1028,39 @@ pub trait CalibrationService: Send + Sync {
         ))
     }
 
+    /// 创建 **求解** job（T28，202）。
+    ///
+    /// 与 measure-only job 的差别：这里**不打开设备、不出声**，输入是工程目录里已落盘的测量 /
+    /// 分析产物 + 按组目标曲线；计划只有 validate -> solve_g -> bundle，产物是
+    /// `projects/<id>/solution/solution.json` + `projects/<id>/plan/plan.bin`（并由工程根
+    /// `manifest.sha256` 封存），**不 apply**、不报 PASS（判定恒 PREDICTED_ONLY）。
+    /// 默认实现如实返回 503 not_wired：没接工程目录/曲线存储的 backend 不得排队一个永远不会
+    /// 真跑的求解 job（不假成功）。
+    fn start_solve_job(
+        &self,
+        _inputs: &crate::calibration::solve_job::SolveJobInputs,
+    ) -> Result<JobRecord, CalibrationError> {
+        Err(CalibrationError::not_wired(
+            "this calibration backend cannot run solve jobs (kind calibration_solve); it is not wired to a project directory and the per-group target curves",
+        ))
+    }
+
+    /// 求解 job 的输入回显（其他 kind/未知 job 返回 None）。
+    ///
+    /// 与 rt-host/measure 的 inputs 分开：求解 job 不读上传录音、不碰 rt-host 会话，也不测量；
+    /// 它回显 project / group_curves / stimulus / block_size / channels（原始请求形状，不补默认值）。
+    fn solve_inputs(&self, _job_id: &str) -> Option<crate::calibration::solve_job::SolveJobInputs> {
+        None
+    }
+
+    /// 求解 job 的结果摘要（其他 kind/未知 job 返回 None）。
+    ///
+    /// 只回显 job 报告里真实存在的身份（solution/plan/manifest 的 sha256、graph_id、通道、
+    /// 准入与判定）；求解判定恒 PREDICTED_ONLY，不是一个 PASS。
+    fn solve_summary(&self, _job_id: &str) -> Option<SolveJobSummary> {
+        None
+    }
+
     /// measure-only job 的输入回显（其他 kind/未知 job 返回 None）。
     ///
     /// 与 rt-host job 的 inputs_rt_host 分开：measure-only job 不读上传录音、也不碰 rt-host
@@ -1125,6 +1199,15 @@ mod tests {
             assert!(
                 !matches!(*step, "quality_check" | "solve_g" | "compile"),
                 "measure-only steps must not contain {step}"
+            );
+        }
+        // T28：求解 job 只有三步，且**不测量**（没有 sweep_capture/measure）。
+        assert_eq!(SOLVE_JOB_STEPS, ["validate", "solve_g", "bundle"]);
+        assert_eq!(job_step_names(JOB_KIND_CALIBRATION_SOLVE), SOLVE_JOB_STEPS);
+        for step in job_step_names(JOB_KIND_CALIBRATION_SOLVE) {
+            assert!(
+                !matches!(*step, "sweep_capture" | "measure"),
+                "the solve job must not measure: {step}"
             );
         }
         // 旧 kind 的步骤名一字不改（只增不改）。

@@ -403,11 +403,34 @@ pub fn derive_groups(rows: &[SpeakerRow]) -> GroupsDerivation {
 /// 区别只是这里要的是"布局"而不是回显字段。二者共建的公共 helper 属 channels.rs 的私有实现，
 /// 本任务的写范围不含 channels.rs，故此处保留同形逻辑（不改判定）。
 pub fn groups_from_state(state: &DaemonState) -> GroupsDerivation {
+    derive_groups_from_sources(state.audio_profile().current(), || state.model().snapshot())
+}
+
+/// 从**状态目录**派生组（T28：给只拿到 state_dir 的 job backend 用）。
+///
+/// 判据与 [`groups_from_state`] 完全同一份实现（[`derive_groups_from_sources`]），只有
+/// "store 从哪里来"不同：这里现造 `AudioProfileStore` / `ModelStore` 读同一批文件
+/// （`audio-profile.json` / `model.json`）。为什么不让 backend 直接拿 `&DaemonState`：
+/// 生产 wiring 是 `main` 用状态目录构造校准 backend（不持有 DaemonState），改那条构造链
+/// 属于别的任务；而两条路径必须给出同一个布局，否则"界面能建曲线、求解说布局不可派生"
+/// 就是两个真相（D-027 的教训）。
+pub fn groups_from_state_dir(state_dir: &Path) -> GroupsDerivation {
+    derive_groups_from_sources(
+        crate::audio_profile::AudioProfileStore::new(state_dir).current(),
+        || crate::model::ModelStore::new(state_dir).snapshot(),
+    )
+}
+
+/// 组派生的单一实现：已保存 profile 优先；没有保存过时退回通道模型（惰性读，避免无谓 IO）。
+fn derive_groups_from_sources(
+    current: CurrentProfile,
+    model_snapshot: impl FnOnce() -> crate::model::store::Snapshot,
+) -> GroupsDerivation {
     let mut reasons = BTreeMap::new();
-    let profile = match state.audio_profile().current() {
+    let profile = match current {
         CurrentProfile::Saved(saved) => Some(saved.profile),
         CurrentProfile::Default { .. } => {
-            let snapshot = state.model().snapshot();
+            let snapshot = model_snapshot();
             if let Some(error) = snapshot.error {
                 reasons.insert(
                     "groups".to_string(),

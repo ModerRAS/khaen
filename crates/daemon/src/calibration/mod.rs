@@ -18,8 +18,10 @@
 //! - [`solve_job`]：D-037/D-038 的第 3 步（求解）——读工程测量 + 按组目标曲线，调 PEQ fit
 //!   （target_source = UserCurve）出每通道系数，过 plan 编译与准入预算，落
 //!   `projects/<id>/solution/solution.json` + `projects/<id>/plan/plan.bin`（并追加
-//!   `manifest.sha256`）；**不 apply、不碰设备**。job 状态机接线需先在 khaen-calibration 的
-//!   JobKind 加变体（见模块文档的"未接线"）；
+//!   `manifest.sha256`）；**不 apply、不碰设备**；
+//! - [`solve_backend`]：T28 把上面的流水线接进 JobManager——`JobKind::CalibrationSolve` 的
+//!   stage backend（计划 validate -> solve_g -> bundle，**不测量**）；job 侧证据是
+//!   `report.json`，`solution.json`/`plan.bin` 仍只有工程目录那一份（下载是只读视图）；
 //! - [`not_wired`]：未接线/初始化失败时的诚实降级（503 `not_wired` / 空列表 + reason）；
 //! - [`store`]：上传文件存储（内容寻址 + 原子写 + 0600）、产物白名单与 Content-Type；
 //! - [`mic`]：麦克风 profile（真实校准桥接 C1）：UMIK txt 校验 + 内容寻址存储 +
@@ -54,6 +56,7 @@ pub mod mic;
 pub mod not_wired;
 pub mod rt_host_backend;
 pub mod service;
+pub mod solve_backend;
 pub mod solve_job;
 pub mod store;
 pub mod targets;

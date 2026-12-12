@@ -232,7 +232,7 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
 | POST | `/api/plan/upload` | 二进制 plan 与 sha 校验头（见 daemon 实现） | 201 首次、200 已存在（dedup）、400 sha 不符；响应 `{ok, stored_path, sha256, dedup}` |
 
 ## 7. 校准（calibration）——实际形状（backend 已实现并被测试锁定，本表即 canonical）
-现状：uploads/wizard/jobs/artifacts 已可用；生产后端为 JobManager + OfflineJobBackend（`KHAEN_CAL_BACKEND=off` 可关；初始化失败 → not_wired + 真实 reason）。C3b1 起同一 JobManager 也能驱动 **rt-host 真实测量 job**（kind `single_point_rt_host`，见 §7.2）；C3b2a 起测量成功后会调用 rt-host `cal_solve` 产出 predicted-only 的 `design.json`；C3b2b 起 job 还会执行 `compile`：把 rt-host 写出的 plan 字节**读回来自己校验**（sha256/KHAENPLN/ABI v3/graph_id）并落 `plan/plan.bin` + `compile/compile-report.json`。plan 的**应用**仍由用户显式两阶段控制面操作（prepare → commit）完成，job 不自动 apply。**下表是前端必须适配的实际形状**；标【加法】的字段是已落地的增量。
+现状：uploads/wizard/jobs/artifacts 已可用；生产后端为 JobManager + OfflineJobBackend（`KHAEN_CAL_BACKEND=off` 可关；初始化失败 → not_wired + 真实 reason）。C3b1 起同一 JobManager 也能驱动 **rt-host 真实测量 job**（kind `single_point_rt_host`，见 §7.2）；C3b2a 起测量成功后会调用 rt-host `cal_solve` 产出 predicted-only 的 `design.json`；C3b2b 起 job 还会执行 `compile`：把 rt-host 写出的 plan 字节**读回来自己校验**（sha256/KHAENPLN/ABI v3/graph_id）并落 `plan/plan.bin` + `compile/compile-report.json`。plan 的**应用**仍由用户显式两阶段控制面操作（prepare → commit）完成，job 不自动 apply。T28 起同一 JobManager 还能跑**求解 job**（kind `calibration_solve`，见 §7.3）：**不测量、不开设备**，吃工程目录里已落盘的测量/分析产物 + 按组目标曲线，产出 `projects/<id>/solution/solution.json` + `projects/<id>/plan/plan.bin`（判定恒 `PREDICTED_ONLY`）。**下表是前端必须适配的实际形状**；标【加法】的字段是已落地的增量。
 
 **字段命名（2026-11-26 裁决 H）**：job 对象用 `id`/`status`（crates/daemon tests 已锁定）；只有创建响应与 cancel 回执用 `job_id`，cancel 同时回 `status` 和 `state` 两字段（同源别名）。前端解析可对 job_id|id、state|status 双接受做防御，但契约测试必须断言本表的实际 canonical 形状。
 
@@ -240,7 +240,7 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
 |---|---|---|---|
 | POST | `/api/calibration/uploads` | 原始字节 body（不是 multipart；Content-Type 只接受 `application/octet-stream` / `audio/wav`；≤64 MiB）。**上传不解析内容**：plan 字节与 WAV 都走这里，内容格式在使用它的 job 阶段校验 | `{upload_id, sha256, bytes, created}`（201 首次 / 200 已存在去重；`upload_id` = 内容 sha256；**无 schema 字段**）；不支持的 Content-Type 400 M1 |
 | GET | `/api/calibration/jobs` | `?limit=&offset=`（1..=200） | `{ok, schema, available, reason?, engine?, active_job_id?, total, limit, offset, jobs:[{id, kind, status, verdict?, created_at, created_unix, started_at?, finished_at?, updated_unix, progress, duration_ms?, error?:{code,message}, reason?}], reasons}` |
-| POST | `/api/calibration/jobs` | `{kind:"single_point_offline", inputs:{plan_sha, baseline_upload_id, applied_upload_id, centers_hz:[...], tolerance_db, min_bands}}`（同刻只允许一个 active job，冲突 409 `switch_busy`；`plan_sha` = plan 字节上传到 `/api/calibration/uploads` 得到的 upload_id，不是文件路径） | 202 `{ok, job_id, state, location}` |
+| POST | `/api/calibration/jobs` | `{kind:"single_point_offline", inputs:{plan_sha, baseline_upload_id, applied_upload_id, centers_hz:[...], tolerance_db, min_bands}}`（同刻只允许一个 active job，冲突 409 `switch_busy`；`plan_sha` = plan 字节上传到 `/api/calibration/uploads` 得到的 upload_id，不是文件路径）。同一路由也接受 `kind:"single_point_rt_host"`（§7.2）、`kind:"single_point_measure"`（只录测量，不求解）与 `kind:"calibration_solve"`（§7.3 求解） | 202 `{ok, job_id, state, location}` |
 | GET | `/api/calibration/jobs/{id}` | — | `{ok, schema, job:{id, kind, status, step?, verdict?, created_at, created_unix, started_at?, finished_at?, updated_unix, progress, duration_ms?, engine?, steps:[{name,status,started_at?,finished_at?,sha256?,detail?}], artifacts:[{name,sha256,bytes,content_type,downloadable}], inputs?, result?, error?:{code,message}, reason?, apply_state, applied_version?, apply}, result, artifacts, error, reasons}`（顶层 result/artifacts/error 与 job 内同源【加法】） |
 | POST | `/api/calibration/jobs/{id}/cancel` | — | `{ok, job_id, status, state}`（状态字符串 `cancelled`；status/state 同源别名） |
 | POST | `/api/calibration/jobs/{id}/apply` | 旧单发 `{}` / 两阶段 `{stage:"prepare"}`、`{stage:"commit" 或 "abort", engine_token}`（stage 缺省 = 旧单发；未知字段 400；token 只能消费一次） | prepare 200 = 控制面 prepare 体 + 【加法】`{stage:"prepare", job_id, plan_sha256, previous_version, engine_token}`；commit 200 = `{stage:"commit", applied:true, job_id, applied_version, applied_block, graph_id, sha256, previous_version, readback, job, reasons}`；abort 200 = `{stage:"abort", aborted:true, job_id, plan_sha256, control}`；未知/已消费 token 409 `engine_token_invalid` |
@@ -318,6 +318,33 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
 - **apply（C3b2b，仍是用户显式两阶段操作）**：job succeeded 且 compile 通过后，`POST /api/calibration/jobs/{id}/apply` 走**现有两阶段控制面**：`{stage:"prepare"}` → 控制面草稿 + 一次性 `engine_token`（回执带 `job_id/plan_sha256/previous_version`；plan 路径是 job 目录内的 `plan/plan.bin`，sha 由 daemon 重算并与 compile-report 比对）；`{stage:"commit", engine_token}` → 块边界生效并回写 job `apply_state=applied`/`applied_version`/`applied_block`；`{stage:"abort", engine_token}` 丢弃草稿。按 `host_link.target` 路由（rt-host = 控制通道，process = 进程内）。**job 永不自动 apply**（rt-host job 计划里没有 apply stage），`PREDICTED_ONLY` 不是 PASS，apply 成功也不代表实测通过；rollback 仍只对 Full job 生效。旧单发 `{}` 语义保留。
 - **daemon 重启**：rt-host 测量会话状态在 rt-host 内存里，不可跨进程 resume；重启时尽力 `cal_leave` 后把 pending job **abandon 成 failed** 并带真实原因（不假装还在跑）。
 - **设备/出声**：只有目标=rt-host、设备存在且未安全故障才会进入校准模式；可闻授权由请求显式给出。rt-host `cal_enter` 会在块线程原子地记录原 user mute → **暂停 AES67 输入**（停收包线程并清抖动缓冲，不依赖外部发送端停止）→ 打开校准旁路 → 软件静音；`cal_leave` 关闭旁路、恢复输入、并把原 user mute 原样恢复（不强制静音）。静音状态下也可以进入和测量（扫频经旁路可闻），状态字段 `input_paused`/`calibration_bypass`/`program_mute` 如实上报。daemon 侧全链路（测量→solve→compile→两阶段 apply）用脚本化 rt-host 回执 + 真实 ABI v3 plan 临时文件测过；**真机 UMIK/MOTU 窗口实测是 NOT_RUN**（需出声窗口与用户授权），真机 plan 回读与真机两阶段 apply 同样是 NOT_RUN（不得当成已实测）。
+
+### 7.3 求解 job（`calibration_solve`，T28：工程测量 + 按组曲线 -> 求解结果 + 编译好的方案）
+
+四步链的第 3 步（D-037/D-038）。它**不测量、不开设备、不出声、不 apply**：吃工程目录里前两步已经落盘的测量（`projects/<id>/measurement/`）与分析产物，按"当前布局派生出的组 -> 用户目标曲线"做 PEQ 拟合，把结果编译成 ABI v3 方案字节并过 host 准入预算。判定恒 **`PREDICTED_ONLY`**（拟合残差 + 准入），没有 remeasure/holdout，**不是测量 PASS**。
+
+| 方法 | 路径 | 请求 | 成功响应 |
+|---|---|---|---|
+| POST | `/api/calibration/jobs` | `{kind:"calibration_solve", inputs:{project?, group_curves:{<组 id>:<曲线 id>}, stimulus?, block_size?, channels?}}`（与离线/rt-host/measure 同一路由、同一 202 形状；同刻只允许一个 active job，冲突 409 `switch_busy`） | 202 `{ok, job_id, state, location}` |
+
+- **inputs 形状**：
+  - `project`（可选字符串）：工程 id，1..=64 个 ASCII 字母/数字/`-`/`_`；缺省取 `KHAEN_CAL_MEASURE_PROJECT`，再缺省 `default`（与 measure-only job 同一解析）。
+  - `group_curves`（**必填对象**）：至少一条 `{组 id: 曲线 id}`。组 id ∈ `all|front|surround|height|sub|custom`（必须是当前布局**真的派生出来**的组）；曲线 id 是 `projects/<id>/targets/<id>.json` 的内容 sha256（`POST /api/calibration/target-curves` 返回的 `id`）。
+  - `stimulus`（可选对象）：本次测量的扫频声明，字段 `sample_rate_hz/start_hz/end_hz/seconds/level_dbfs/fade_ms/repeats/repeat_gap_seconds/pre_seconds/post_seconds/tail_s` 全部可选；缺省取分析默认（48 kHz 口径）。测量索引目前不记录扫频形状，所以**必须由调用方声明**（不反推）。
+  - `block_size`（可选整数）：方案块长，必须是 ABI 支持的块长（缺省 `khaen_core::rt::DEFAULT_BLOCK_SIZE`）。
+  - `channels`（可选整数）：方案 DAC 宽度 1..=64（缺省 = 最大被处理通道号 + 1）；比被处理通道窄 400/稳定码拒收（不静默截断）。
+  - 未知字段一律 400（不静默忽略）。
+- **创建期校验（400 `invalid_request`，`details.field` 指向字段）**：空 `group_curves` -> `inputs.group_curves`；坏组 id / 坏曲线 id（不是 64 位小写 hex）-> `inputs.group_curves.<组>`；坏块长 -> `inputs.block_size`；`channels` 越界 -> `inputs.channels`；`stimulus.sample_rate_hz` 不在 `[44100,48000,88200,96000]` -> `inputs.stimulus.sample_rate_hz`；未知字段 -> `inputs.<字段>`。输入非法不排队假 job。
+- **job steps（3 步，顺序固定）**：`validate` → `solve_g` → `bundle`。没有 `sweep_capture`/`measure`/`quality_check`/`compile` 独立步骤：
+  - `validate`：输入形状/工程 id/块长/通道 + 工程目录与 `measurement/measurement.json` 存在性 + 声明组在当前布局里可派生。失败码：`E_SOLVE_INPUT` / `E_SOLVE_PROJECT` / `E_SOLVE_MEASUREMENT` / `E_SOLVE_GROUP_UNKNOWN`。
+  - `solve_g`：一次确定性的求解通过——重跑质量门（与第 2 步同一分析函数）-> 按组回读并核对曲线（内容 sha256/组归属）-> PEQ 拟合（`target_source=user_curve`）-> plan 编译 -> 准入预算。失败时把**求解器自己的细粒度步骤与稳定码**原样写进 `error.code`/`error.message`（message 形如 `calibration_solve step quality_check: ...`），不改码、不降级。
+  - `bundle`：**只从磁盘复核**（solution/plan 的 sha256 与工程根 `manifest.sha256` 逐行相符；plan 重新解码为 ABI v3 且 graph_id/采样率/块长/通道数与 solution 记录一致），然后写 job 目录里的 `report.json`。
+- **产物（工程目录是唯一真相，job 目录只有报告）**：`projects/<id>/solution/solution.json`（schema `khaen-calibration-solution/v1`：每通道 PEQ 系数/拟合统计/输入 sha256/方案身份/准入预算/判定，**无墙钟时间戳**所以同输入可逐字节复现）、`projects/<id>/plan/plan.bin`（ABI v3 方案字节）、工程根 `manifest.sha256`（sha256sum 格式：测量行由 measure job 写，solution/plan 行由本步追加/刷新并复核其余行）。**job 目录不复制 plan/solution**（避免"两份同名字节、哪份是真的"）；REST 下载 `solution.json`/`plan.bin` 是**只读视图**，daemon 每次请求都从工程目录读字节并重算 sha256。
+- **artifacts（可下载）**：`solution.json`、`plan.bin`（工程目录文件的只读视图；`sha256` 与 `report.json`/`solution.json`/`manifest.sha256` 对账，字节被改过 -> 409 `artifact_sha_mismatch`）、`report.json`（job 目录；schema `khaen-calibration-solve-report/v1`，含 solution/plan/manifest 的真实 sha256、graph_id、样本率/块长/通道、targets、admission、fit warnings、verdict）、`artifacts.manifest.json`（JobManager 终态写）。列表 `downloadable=true` 的四个名字都可下载。
+- **失败语义**：`error.code` 是稳定码，M1 错误体只用于创建期 4xx；job 失败时 `error.code`/`error.message` 直接取自求解器：`E_SOLVE_INPUT`（输入形状/块长/通道）、`E_SOLVE_PROJECT`（工程目录不存在/工程 id 与测量记录不一致）、`E_SOLVE_MEASUREMENT`（测量索引/IR 缺失或 sha256 不符/格式不对）、`E_SOLVE_QUALITY`（质量门不过，不硬算）、`E_SOLVE_GROUP_UNKNOWN`（组不在布局里/布局不可派生）、`E_SOLVE_CURVE_MISSING`（曲线文件不存在）、`E_SOLVE_CURVE_STORE`（曲线文件不可信）、`E_SOLVE_CURVE_GROUP_MISMATCH`（曲线属于别的组）、`E_SOLVE_NO_CHANNELS`、`E_SOLVE_FIT`、`E_TARGET_CURVE_INVALID`（求解器对用户曲线的门，**原样透传**）、`E_SOLVE_PLAN`（plan 编译/复核失败）、`E_SOLVE_ADMISSION`（准入预算不过）、`E_SOLVE_MANIFEST`（工程清单不符）、`E_SOLVE_IO`（产物写盘/读回失败）。失败不落 solution/plan（绝不写"看起来像"的产物）。
+- **详情加法字段**：`inputs_solve:{project, group_curves, stimulus, block_size, channels}`（原始请求形状，不补默认值）与 `solve:{project, solution:{name, artifact, sha256}, plan:{name, artifact, sha256, graph_id}, manifest_sha256, channels, admission_accepted, verdict, fit_warnings, applied:false, note}`（求解完成后才有；`verdict` 恒 `PREDICTED_ONLY`）。顶层 `verdict`/`result` 为 `null` + `reasons` 说明"没有实测 PASS"。
+- **apply**：本 kind 的 `POST /api/calibration/jobs/{id}/apply` **尚未接线**，如实返回 409 `plan_unavailable` + 真实原因（plan 是工程目录产物 `projects/<id>/plan/plan.bin`，请下载 `plan.bin` 走显式控制面 prepare/commit）；不假装应用成功。
+- **取消/重启**：取消在 stage 边界生效（`solve_g` 是一次不可中断的离线数学通过，不出声、不碰设备）；daemon 重启时 pending 的求解 job 被 **abandon 成 failed** 并带真实原因（同一条请求重提即可，不自动 resume）。
 
 ## 8. 系统
 | 方法 | 路径 | 请求 | 响应 |

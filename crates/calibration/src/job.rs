@@ -114,6 +114,13 @@ impl fmt::Display for JobId {
 ///   cal_solve、不编译、不产 plan/design/quality 产物、不 apply**；后续的求解 job 直接读
 ///   本 job 目录里的 IR 与索引，"测完再决定"因此有真实数据可用。旧 kind 的计划与行为不变
 ///   （只增不改）。
+/// - `CalibrationSolve`（T28：四步链的第 3 步求解，D-037/D-038）：吃"工程目录里已有的测量 +
+///   分析产物 + 按组目标曲线"，产出"求解结果 + 编译好的方案"。步骤
+///   `validate -> solve_g -> bundle`：**不测量、不开设备、不出声**（测量/分析产物由 measure
+///   job 与第 2 步写进工程目录），质量门、PEQ 拟合、plan 编译与准入预算都在 `solve_g` 内按
+///   求解器自己的细粒度步骤跑（失败时把求解器自己的稳定码与细粒度步骤名原样带出，不吞、
+///   不改码），`bundle` 从磁盘复核产物并写 job 侧报告。它不产闭环 result/verdict（求解判定
+///   恒 PREDICTED_ONLY，不是测量 PASS），也不 apply（应用仍是用户显式两阶段控制面操作）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobKind {
     Full,
@@ -121,6 +128,7 @@ pub enum JobKind {
     SinglePointOffline,
     SinglePointRtHost,
     SinglePointMeasure,
+    CalibrationSolve,
 }
 
 /// Full 的 stage 顺序（DEC §2.6 冻结）。
@@ -184,6 +192,23 @@ pub const SINGLE_POINT_RT_HOST_PLAN: [JobStage; 6] = [
 pub const SINGLE_POINT_MEASURE_PLAN: [JobStage; 3] =
     [JobStage::Validate, JobStage::Measure, JobStage::Bundle];
 
+/// CalibrationSolve 的 stage 顺序（T28：validate -> solve -> bundle，**不测量**）。
+///
+/// - `validate`：输入形状/工程 id/块长/通道校验 + 工程目录与测量索引存在性 + 声明组在当前布局
+///   里可派生（稳定码 E_SOLVE_*，不静默忽略用户写的组）；
+/// - `solve_g`：一次确定性的求解通过——读工程测量 -> 重跑质量门（不过就结构化失败，
+///   不拿坏数据硬算）-> 按组取用户曲线 -> PEQ 拟合（target_source = UserCurve）-> plan 编译
+///   -> 准入预算；产物落**工程目录** `solution/solution.json` + `plan/plan.bin` 并由
+///   工程根 `manifest.sha256` 封存。求解器细粒度步骤（quality_check/solve_g/compile）的
+///   失败码与步骤名原样进入 job error（不改成笼统码）；
+/// - `bundle`：只从磁盘复核（solution/plan 的 sha256 与工程 manifest 逐行相符、plan 可解码
+///   为 ABI v3）并写 job 目录里的报告；不 apply、不动数据面。
+///
+/// 这个计划不含任何 `needs_calibration_device` 的 stage，也不含测量 stage：`solve_g` 用
+/// 的是已落盘的测量/分析产物。旧 kind 的计划一字不改（只增不改，D-029）。
+pub const CALIBRATION_SOLVE_PLAN: [JobStage; 3] =
+    [JobStage::Validate, JobStage::SolveG, JobStage::Bundle];
+
 impl JobKind {
     /// 机器名（REST 字段值）。
     pub const fn as_str(self) -> &'static str {
@@ -193,6 +218,7 @@ impl JobKind {
             JobKind::SinglePointOffline => "single_point_offline",
             JobKind::SinglePointRtHost => "single_point_rt_host",
             JobKind::SinglePointMeasure => "single_point_measure",
+            JobKind::CalibrationSolve => "calibration_solve",
         }
     }
 
@@ -204,6 +230,7 @@ impl JobKind {
             "single_point_offline" => Some(JobKind::SinglePointOffline),
             "single_point_rt_host" => Some(JobKind::SinglePointRtHost),
             "single_point_measure" => Some(JobKind::SinglePointMeasure),
+            "calibration_solve" => Some(JobKind::CalibrationSolve),
             _ => None,
         }
     }
@@ -216,6 +243,7 @@ impl JobKind {
             JobKind::SinglePointOffline => &SINGLE_POINT_OFFLINE_PLAN,
             JobKind::SinglePointRtHost => &SINGLE_POINT_RT_HOST_PLAN,
             JobKind::SinglePointMeasure => &SINGLE_POINT_MEASURE_PLAN,
+            JobKind::CalibrationSolve => &CALIBRATION_SOLVE_PLAN,
         }
     }
 }
@@ -673,9 +701,14 @@ impl JobRequest {
         if !self.drive_level_dbfs.is_finite() || !(-60.0..=0.0).contains(&self.drive_level_dbfs) {
             return Err("drive_level_dbfs must be finite and in -60..=0".to_string());
         }
-        // 离线证据 job（SinglePointOffline）不打开设备、不播放扫频，P08 的可闻授权不适用；
-        // 任何会采音/出声的 kind 仍必须显式授权（fail-closed）。
-        if !self.audible_sweep_authorized && self.kind != JobKind::SinglePointOffline {
+        // 离线证据 job（SinglePointOffline）与求解 job（CalibrationSolve）都不打开设备、
+        // 不播放扫频，P08 的可闻授权不适用；任何会采音/出声的 kind 仍必须显式授权（fail-closed）。
+        if !self.audible_sweep_authorized
+            && !matches!(
+                self.kind,
+                JobKind::SinglePointOffline | JobKind::CalibrationSolve
+            )
+        {
             return Err(
                 "audible_sweep_authorized must be true for jobs that capture audio (P08)"
                     .to_string(),
@@ -685,7 +718,8 @@ impl JobRequest {
             JobKind::Full
             | JobKind::SinglePointOffline
             | JobKind::SinglePointRtHost
-            | JobKind::SinglePointMeasure => {
+            | JobKind::SinglePointMeasure
+            | JobKind::CalibrationSolve => {
                 if self.expected_applied_version.is_some() {
                     return Err("expected_applied_version is only valid for retest".to_string());
                 }
@@ -4272,6 +4306,69 @@ mod tests {
         let mut retest_field = request.clone();
         retest_field.expected_applied_version = Some("v1".to_string());
         assert!(retest_field.validate().is_err());
+    }
+
+    #[test]
+    fn calibration_solve_kind_is_additive_and_never_measures() {
+        // T28：四步链的第 3 步（求解）。机器名/计划必须稳定，且**不含**任何测量 stage：
+        // 它只吃工程目录里已落盘的测量/分析产物，不打开设备、不出声。
+        assert_eq!(JobKind::CalibrationSolve.as_str(), "calibration_solve");
+        assert_eq!(
+            JobKind::parse("calibration_solve"),
+            Some(JobKind::CalibrationSolve)
+        );
+        assert_eq!(JobKind::CalibrationSolve.plan(), &CALIBRATION_SOLVE_PLAN);
+        let names: Vec<&str> = JobKind::CalibrationSolve
+            .plan()
+            .iter()
+            .map(|stage| stage.as_str())
+            .collect();
+        assert_eq!(names, ["validate", "solve_g", "bundle"]);
+        // 不测量：计划里没有采集阶段（也不需要 JobManager 交接设备）。
+        for stage in JobKind::CalibrationSolve.plan() {
+            assert!(
+                !matches!(stage, JobStage::SweepCapture | JobStage::Measure),
+                "the calibration_solve plan must not measure: {stage:?}"
+            );
+            assert!(
+                !stage.needs_calibration_device(),
+                "the calibration_solve plan must not take the audio device: {stage:?}"
+            );
+        }
+        // 求解不播扫频：可闻授权不适用（false 才是诚实标注），采音类 kind 仍然必须授权。
+        let mut request = full_request(false);
+        request.kind = JobKind::CalibrationSolve;
+        request.audible_sweep_authorized = false;
+        request.layout = "2.0".to_string();
+        request
+            .validate()
+            .expect("the solve job plays nothing, so no audible authorization is needed");
+        // expected_applied_version 仍然只属于 retest。
+        let mut retest_field = request.clone();
+        retest_field.expected_applied_version = Some("v1".to_string());
+        assert!(retest_field.validate().is_err());
+        // 旧 kind 的计划一字不改（只增不改，D-029）。
+        assert_eq!(
+            JobKind::SinglePointOffline
+                .plan()
+                .iter()
+                .map(|stage| stage.as_str())
+                .collect::<Vec<_>>(),
+            ["validate", "compile", "levels", "closed_loop", "bundle"]
+        );
+        assert_eq!(
+            JobKind::SinglePointMeasure
+                .plan()
+                .iter()
+                .map(|stage| stage.as_str())
+                .collect::<Vec<_>>(),
+            ["validate", "measure", "bundle"]
+        );
+        assert_eq!(
+            JobKind::Full.plan().len(),
+            10,
+            "the frozen Full plan must stay ten stages"
+        );
     }
 
     fn wait_state(

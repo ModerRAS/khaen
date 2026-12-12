@@ -65,11 +65,17 @@ use super::service::{
     job_step_names, AppliedVersion, ApplyPlan, ApplyState, ArtifactInfo, BandResult,
     CalibrationError, CalibrationService, CalibrationStatus, JobApply, JobError, JobInputs,
     JobMeasured, JobPage, JobQuery, JobRecord, JobResult, JobSimulated, JobSink, JobState, JobStep,
-    JobSummary, NewJob, PlanResult, RollbackTarget, RtHostJobInputs, StepState,
-    JOB_KIND_SINGLE_POINT_MEASURE, JOB_KIND_SINGLE_POINT_RT_HOST, OFFLINE_JOB_STEPS,
-    RT_HOST_MAX_CHANNELS, RT_HOST_MAX_LEVEL_DBFS, RT_HOST_MIN_LEVEL_DBFS,
+    JobSummary, NewJob, PlanResult, RollbackTarget, RtHostJobInputs, SolveJobSummary, StepState,
+    JOB_KIND_CALIBRATION_SOLVE, JOB_KIND_SINGLE_POINT_MEASURE, JOB_KIND_SINGLE_POINT_RT_HOST,
+    OFFLINE_JOB_STEPS, RT_HOST_MAX_CHANNELS, RT_HOST_MAX_LEVEL_DBFS, RT_HOST_MIN_LEVEL_DBFS,
 };
+use super::solve_backend::{
+    SolveJobBackend, SolveJobConfig, SOLVE_PLAN_ARTIFACT_NAME, SOLVE_PLAN_RELATIVE,
+    SOLVE_REPORT_ARTIFACT, SOLVE_SOLUTION_ARTIFACT_NAME, SOLVE_SOLUTION_RELATIVE,
+};
+use super::solve_job::{resolve_solve_request, SolveJobInputs, SolveRequest};
 use super::store::{self, UploadStore};
+use super::targets::{groups_from_state_dir, GroupsDerivation};
 
 use crate::host_link::{HostLink, HostLinkConfig, Target};
 
@@ -136,12 +142,21 @@ const EXPOSED_ARTIFACTS_MEASURE: [(&str, &str); 2] = [
     ("report.json", REPORT_ARTIFACT),
 ];
 
+/// 白名单产物：REST 名字 -> solve job 相对路径（T28）。
+///
+/// 只有 job 目录里的 `report.json`：solution/plan 的**唯一副本在工程目录**（solve_job 的
+/// "一个 plan 一条路径"契约），下载由 backend 以只读视图直接读工程目录文件并重算 sha256，
+/// 不复制第二份进 job 目录；见 `JobManagerCalibration::read_solve_artifact`。
+const EXPOSED_ARTIFACTS_SOLVE: [(&str, &str); 1] = [(SOLVE_REPORT_ARTIFACT, SOLVE_REPORT_ARTIFACT)];
+
 /// 按 job 种类取可下载产物映射（未知 kind 按离线，契约由创建路径保证）。
 fn exposed_artifacts(kind: &str) -> &'static [(&'static str, &'static str)] {
     if kind == JOB_KIND_SINGLE_POINT_RT_HOST {
         &EXPOSED_ARTIFACTS_RT_HOST
     } else if kind == JOB_KIND_SINGLE_POINT_MEASURE {
         &EXPOSED_ARTIFACTS_MEASURE
+    } else if kind == JOB_KIND_CALIBRATION_SOLVE {
+        &EXPOSED_ARTIFACTS_SOLVE
     } else {
         &EXPOSED_ARTIFACTS_OFFLINE
     }
@@ -194,6 +209,9 @@ struct PersistedJob {
     /// measure-only job（T97/D-038）的工程与工具摘要；其他 kind 为 None。
     #[serde(default)]
     measure: Option<PersistedMeasure>,
+    /// solve job（T28）的工程、产物身份与判定摘要；其他 kind 为 None。
+    #[serde(default)]
+    solve: Option<PersistedSolve>,
 }
 
 /// measure-only job 的持久化元数据（只存真实产物里的字段，缺失即 None）。
@@ -211,6 +229,32 @@ struct PersistedMeasure {
     sample_rate_hz: Option<u64>,
     /// 总帧数（点位数）。
     frames: Option<u64>,
+}
+
+/// solve job（T28）的持久化元数据：工程、产物身份与判定摘要（缺失即 None，不补值）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedSolve {
+    /// 工程 id（创建时解析；从 checkpoint 重建时可能丢失）。
+    project: Option<String>,
+    /// 创建时的输入（REST inputs_solve 回显用；原始请求形状，不补默认值）。
+    inputs: Option<SolveJobInputs>,
+    /// 工程目录内 `solution/solution.json` 的 sha256。
+    solution_sha256: Option<String>,
+    /// 工程目录内 `plan/plan.bin` 的 sha256。
+    plan_sha256: Option<String>,
+    /// 方案的 graph_id（ABI v3 契约值）。
+    plan_graph_id: Option<String>,
+    /// 工程根 `manifest.sha256` 的 sha256。
+    manifest_sha256: Option<String>,
+    /// 被处理的 DAC 通道（升序）。
+    #[serde(default)]
+    channels: Vec<u16>,
+    /// 准入预算是否通过。
+    admission_accepted: Option<bool>,
+    /// 求解判定（恒 PREDICTED_ONLY；不是测量 PASS）。
+    verdict: Option<String>,
+    /// 求解器 warnings 条数。
+    warnings: Option<u64>,
 }
 
 /// rt-host 真实测量 job 的持久化元数据（只存真实回执字段，缺失即 None）。
@@ -237,7 +281,9 @@ struct PersistedRtHost {
 struct PersistedArtifact {
     /// REST 白名单名字（bare filename）。
     name: String,
-    /// job artifacts 目录内的相对路径。
+    /// 产物相对路径。默认是 **job artifacts 目录内**的相对路径；solve job 的
+    /// `solution.json`/`plan.bin` 例外，它是**工程目录内**的相对路径（唯一副本在
+    /// `projects/<id>/` 下，下载走 `read_solve_artifact` 的只读视图，不复制）。
     relative_path: String,
     sha256: String,
     bytes: u64,
@@ -268,6 +314,7 @@ impl PersistedJob {
             apply: JobApply::default(),
             rt_host: None,
             measure: None,
+            solve: None,
         }
     }
 
@@ -304,6 +351,7 @@ impl PersistedJob {
                 inputs: Some(inputs),
                 ..PersistedMeasure::default()
             }),
+            solve: None,
         }
     }
 
@@ -334,6 +382,44 @@ impl PersistedJob {
                 ..PersistedRtHost::default()
             }),
             measure: None,
+            solve: None,
+        }
+    }
+
+    /// 新求解 job（T28，queued；不测量：只吃工程目录里已落盘的测量/分析产物）。
+    fn solve_queued(
+        job_id: String,
+        project: String,
+        inputs: SolveJobInputs,
+        created_unix: u64,
+    ) -> Self {
+        Self {
+            job_id,
+            kind: JOB_KIND_CALIBRATION_SOLVE.to_string(),
+            state: JobState::Queued.as_str().to_string(),
+            active_step: None,
+            verdict: None,
+            created_unix,
+            updated_unix: created_unix,
+            started_unix: None,
+            finished_unix: None,
+            stage_index: 0,
+            stage_count: job_step_names(JOB_KIND_CALIBRATION_SOLVE).len() as u32,
+            progress: 0.0,
+            inputs: None,
+            artifacts: Vec::new(),
+            error: None,
+            failure_stage_index: None,
+            plan: None,
+            result: None,
+            apply: JobApply::default(),
+            rt_host: None,
+            measure: None,
+            solve: Some(PersistedSolve {
+                project: Some(project),
+                inputs: Some(inputs),
+                ..PersistedSolve::default()
+            }),
         }
     }
 
@@ -369,6 +455,11 @@ impl PersistedJob {
             },
             measure: if snapshot.request.kind == CalJobKind::SinglePointMeasure {
                 Some(PersistedMeasure::default())
+            } else {
+                None
+            },
+            solve: if snapshot.request.kind == CalJobKind::CalibrationSolve {
+                Some(PersistedSolve::default())
             } else {
                 None
             },
@@ -538,6 +629,9 @@ pub struct JobManagerCalibration {
     uploads: UploadStore,
     artifacts_root: PathBuf,
     index_path: PathBuf,
+    /// daemon 状态目录（solve job 的组派生要读 audio-profile.json / model.json；backend 不持有
+    /// `DaemonState`，判据与 REST 共用 `targets::groups_from_state_dir`）。
+    state_dir: PathBuf,
     jobs: Mutex<BTreeMap<u64, PersistedJob>>,
     sink: Mutex<Option<Arc<dyn JobSink>>>,
     /// 后端执行模式（offline / rt-host）。
@@ -677,6 +771,7 @@ impl JobManagerCalibration {
             uploads: UploadStore::new(state_dir),
             artifacts_root,
             index_path,
+            state_dir: state_dir.to_path_buf(),
             jobs: Mutex::new(jobs),
             sink: Mutex::new(None),
             mode,
@@ -743,7 +838,12 @@ impl JobManagerCalibration {
                 .entry(id)
                 .or_insert_with(|| PersistedJob::from_snapshot(&snapshot));
             let old_state = entry.state.clone();
-            let changed = apply_snapshot(&self.artifacts_root, entry, &snapshot);
+            let changed = apply_snapshot(
+                &self.artifacts_root,
+                &self.measure.projects_root,
+                entry,
+                &snapshot,
+            );
             let transition = if entry.state != old_state {
                 JobState::parse(&entry.state)
             } else {
@@ -809,6 +909,9 @@ impl JobManagerCalibration {
         }
         if pending.request.kind == CalJobKind::SinglePointMeasure {
             return self.abandon_measure_pending(&pending);
+        }
+        if pending.request.kind == CalJobKind::CalibrationSolve {
+            return self.abandon_solve_pending(&pending);
         }
         let id = pending.job_id.0;
         let inputs = self.lock().get(&id).and_then(|job| job.inputs.clone());
@@ -931,6 +1034,33 @@ impl JobManagerCalibration {
             }
             Err(error) => Err(format!(
                 "calibration job {} is stuck in a pending measure-only checkpoint (abandon failed: {error})",
+                pending.job_id
+            )),
+        }
+    }
+
+    /// 重启时 solve job 的处置：**不恢复**（它的输入是工程目录里的测量/分析与曲线，
+    /// 同一条请求重提即可；daemon 不为一个只读工程目录的确定性通过保留半程状态）。
+    ///
+    /// 诚实性：abandon 带真实原因（不是"已完成"），job 终态是 failed，错误码
+    /// `DAEMON_RESTART` 由 JobManager 的 abandon 写入，不伪造求解结果。
+    fn abandon_solve_pending(&self, pending: &JobSnapshot) -> Result<(), String> {
+        let reason = format!(
+            "daemon restarted while solve job {} was running: the solve job is a deterministic pass over the project measurement/analysis files and the group target curves, so it is not resumed automatically (re-submit the same request; nothing was applied and no plan was written unless bundle had already completed)",
+            pending.job_id
+        );
+        match self.manager.abandon(&reason) {
+            Ok(snapshot) => {
+                self.sync();
+                let _ = self.persist();
+                eprintln!(
+                    "khaen-daemon: calibration job {} abandoned after restart (solve job): {reason}",
+                    snapshot.job_id
+                );
+                Ok(())
+            }
+            Err(error) => Err(format!(
+                "calibration job {} is stuck in a pending solve checkpoint (abandon failed: {error})",
                 pending.job_id
             )),
         }
@@ -1100,6 +1230,43 @@ impl JobManagerCalibration {
                     ),
                 );
             }
+        } else if job.kind == JOB_KIND_CALIBRATION_SOLVE {
+            reasons.insert(
+                "inputs".to_string(),
+                "solve jobs take no uploaded recordings and no rt-host session inputs: project/group_curves/stimulus/block_size/channels are echoed as inputs_solve".to_string(),
+            );
+            reasons.insert(
+                "result".to_string(),
+                format!(
+                    "job is {}: a solve job has no closed-loop comparison result. It solves a PEQ design from the project measurement + the per-group target curves and compiles it into projects/<project>/plan/plan.bin, recording projects/<project>/solution/solution.json; the job's own evidence is report.json. The verdict is PREDICTED_ONLY (fit residual + admission budget), not a measured PASS",
+                    state.as_str()
+                ),
+            );
+            reasons.insert(
+                "plan".to_string(),
+                match job.solve.as_ref() {
+                    Some(meta)
+                        if meta.plan_sha256.is_some() && meta.plan_graph_id.is_some() =>
+                    {
+                        format!(
+                            "the project plan is projects/{}/plan/plan.bin (sha256 {}, graph_id {}): it was compiled by the solve step and re-decoded as plan ABI v3 by the bundle stage. The job never applies it; POST /api/calibration/jobs/{{id}}/apply is not wired for kind {JOB_KIND_CALIBRATION_SOLVE} yet (download plan.bin and apply it through the explicit control-plane prepare/commit path)",
+                            meta.project.as_deref().unwrap_or("?"),
+                            meta.plan_sha256.as_deref().unwrap_or("?"),
+                            meta.plan_graph_id.as_deref().unwrap_or("?")
+                        )
+                    }
+                    _ => "the job has no bundled solution/plan record yet (solve_g/bundle have not completed); apply is unavailable for this job".to_string(),
+                },
+            );
+            if job.verdict.is_none() {
+                reasons.insert(
+                    "verdict".to_string(),
+                    format!(
+                        "job is {}: a solve job never reports a measured PASS: the design verdict is PREDICTED_ONLY (fit residual + admission budget) and no remeasure/holdout verification exists in this chain",
+                        state.as_str()
+                    ),
+                );
+            }
         } else if job.result.is_some() {
             reasons.insert(
                 "result.design".to_string(),
@@ -1109,6 +1276,7 @@ impl JobManagerCalibration {
         if job.inputs.is_none()
             && job.kind != JOB_KIND_SINGLE_POINT_RT_HOST
             && job.kind != JOB_KIND_SINGLE_POINT_MEASURE
+            && job.kind != JOB_KIND_CALIBRATION_SOLVE
         {
             reasons.insert(
                 "inputs".to_string(),
@@ -1190,6 +1358,56 @@ impl JobManagerCalibration {
                 "reason",
                 serde_json::json!(format!(
                     "artifact file {} is unreadable: {error}",
+                    path.display()
+                )),
+            )
+        })?;
+        let actual = sha256_hex(&bytes);
+        if !actual.eq_ignore_ascii_case(artifact.sha256.trim()) {
+            return Err(CalibrationError::artifact_sha_mismatch(
+                &job.job_id,
+                name,
+                artifact.sha256.trim(),
+                &actual,
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// 求解 job 的产物下载（T28）：`solution.json`/`plan.bin` 的**唯一副本在工程目录**，
+    /// 这里做只读视图——按登记 sha256 重算校验后返回，不复制、不在 job 目录里留第二份。
+    ///
+    /// 失败语义与其它 kind 一致：没有登记 -> 404 `artifact_not_found`；文件不见了 -> 404 +
+    /// 真实原因；字节变了 -> 409 `artifact_sha_mismatch`（绝不把改过的字节当产物发出去）。
+    fn read_solve_artifact(
+        &self,
+        job: &PersistedJob,
+        name: &str,
+    ) -> Result<Vec<u8>, CalibrationError> {
+        let artifact = job
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.name == name)
+            .ok_or_else(|| CalibrationError::artifact_not_found(&job.job_id, name))?;
+        let Some(project) = job.solve.as_ref().and_then(|meta| meta.project.clone()) else {
+            return Err(CalibrationError::artifact_not_found(&job.job_id, name).with_detail(
+                "reason",
+                serde_json::json!(
+                    "the job index has no solve project id for this job (recovered from a checkpoint or a corrupt index), so the project artifact cannot be located"
+                ),
+            ));
+        };
+        let relative = match name {
+            SOLVE_SOLUTION_ARTIFACT_NAME => SOLVE_SOLUTION_RELATIVE,
+            SOLVE_PLAN_ARTIFACT_NAME => SOLVE_PLAN_RELATIVE,
+            other => return Err(CalibrationError::artifact_not_found(&job.job_id, other)),
+        };
+        let path = self.measure.projects_root.join(&project).join(relative);
+        let bytes = fs::read(&path).map_err(|error| {
+            CalibrationError::artifact_not_found(&job.job_id, name).with_detail(
+                "reason",
+                serde_json::json!(format!(
+                    "the project artifact {} cannot be read: {error}",
                     path.display()
                 )),
             )
@@ -1359,6 +1577,89 @@ impl CalibrationService for JobManagerCalibration {
         Ok(self.record(&record))
     }
 
+    fn start_solve_job(&self, inputs: &SolveJobInputs) -> Result<JobRecord, CalibrationError> {
+        // 1) 输入形状 + 工程 id（API 层已校验；服务层不信任调用方）。默认工程与测量 job 同一条配置。
+        let request =
+            resolve_solve_request(inputs, &self.measure.default_project).map_err(|error| {
+                CalibrationError::invalid_request("inputs", error.message().to_string())
+            })?;
+        // 2) 单 job 互斥与 pending checkpoint（与离线/rt-host/measure 同一规则）。
+        self.sync();
+        if let Some(pending) = self.manager.pending_resume() {
+            return Err(CalibrationError::internal(format!(
+                "a calibration job checkpoint is pending recovery ({}); restart the daemon to resume it before starting a new job",
+                pending.job_id
+            )));
+        }
+        if let Some(snapshot) = self.manager.snapshot() {
+            if !snapshot.state.is_terminal() {
+                return Err(CalibrationError::switch_busy(&snapshot.job_id.to_string()));
+            }
+        }
+        // 3) 布局 -> 组只用于 job label/layout 与审计输入 hash；逐组校验在 validate stage 里
+        //    以 E_SOLVE_GROUP_UNKNOWN 结构化失败（创建期不替用户猜，也不假装能算）。
+        let derivation = groups_from_state_dir(&self.state_dir);
+        let job_request = build_solve_request(&request, &derivation)?;
+        let config = SolveJobConfig {
+            projects_root: self.measure.projects_root.clone(),
+            default_project: self.measure.default_project.clone(),
+            state_dir: self.state_dir.clone(),
+        };
+        let backend = SolveJobBackend::new(config, inputs.clone());
+        let job_id = self
+            .manager
+            .start(job_request, Box::new(backend))
+            .map_err(start_error)?;
+        let created_unix = now_unix();
+        {
+            let mut jobs = self.lock();
+            jobs.insert(
+                job_id.0,
+                PersistedJob::solve_queued(
+                    job_id.to_string(),
+                    request.project.clone(),
+                    inputs.clone(),
+                    created_unix,
+                ),
+            );
+        }
+        if let Err(error) = self.persist() {
+            eprintln!("khaen-daemon: calibration job index: {error}");
+        }
+        self.sync();
+        self.emit(&job_id.to_string(), JobState::Queued, None);
+        let record = self.require_job(&job_id.to_string())?;
+        Ok(self.record(&record))
+    }
+
+    fn solve_inputs(&self, job_id: &str) -> Option<SolveJobInputs> {
+        let id = Self::parse_job_id(job_id).ok()?;
+        self.sync();
+        let jobs = self.lock();
+        jobs.get(&id)
+            .and_then(|job| job.solve.as_ref())
+            .and_then(|meta| meta.inputs.clone())
+    }
+
+    fn solve_summary(&self, job_id: &str) -> Option<SolveJobSummary> {
+        let id = Self::parse_job_id(job_id).ok()?;
+        self.sync();
+        let jobs = self.lock();
+        let job = jobs.get(&id)?;
+        let solve = job.solve.as_ref()?;
+        Some(SolveJobSummary {
+            project: solve.project.clone()?,
+            solution_sha256: solve.solution_sha256.clone()?,
+            plan_sha256: solve.plan_sha256.clone()?,
+            plan_graph_id: solve.plan_graph_id.clone()?,
+            manifest_sha256: solve.manifest_sha256.clone()?,
+            channels: solve.channels.clone(),
+            admission_accepted: solve.admission_accepted?,
+            verdict: solve.verdict.clone()?,
+            fit_warnings: solve.warnings?,
+        })
+    }
+
     fn measure_inputs(&self, job_id: &str) -> Option<MeasureJobInputs> {
         let id = Self::parse_job_id(job_id).ok()?;
         self.sync();
@@ -1493,6 +1794,14 @@ impl CalibrationService for JobManagerCalibration {
     fn read_artifact(&self, job_id: &str, name: &str) -> Result<Vec<u8>, CalibrationError> {
         self.sync();
         let job = self.require_job(job_id)?;
+        if job.kind == JOB_KIND_CALIBRATION_SOLVE
+            && matches!(
+                name,
+                SOLVE_SOLUTION_ARTIFACT_NAME | SOLVE_PLAN_ARTIFACT_NAME
+            )
+        {
+            return self.read_solve_artifact(&job, name);
+        }
         self.read_exposed_artifact(&job, name)
     }
 
@@ -1508,6 +1817,20 @@ impl CalibrationService for JobManagerCalibration {
         let state = JobState::parse(&job.state).unwrap_or(JobState::Failed);
         if state != JobState::Succeeded {
             return Err(CalibrationError::job_not_succeeded(job_id, state.as_str()));
+        }
+        if job.kind == JOB_KIND_CALIBRATION_SOLVE {
+            // 求解 job 的 plan 是**工程目录**产物（新链路 apply 侧读 projects/<id>/plan/plan.bin），
+            // 本 kind 的 job apply 端点尚未接线：如实报告，而不是去 job 目录找一个不存在的文件。
+            return Err(CalibrationError::plan_unavailable(
+                job_id,
+                format!(
+                    "the solve job's plan is a project artifact (projects/{}/plan/plan.bin), and POST /api/calibration/jobs/{{id}}/apply is not wired for kind {JOB_KIND_CALIBRATION_SOLVE} yet: download plan.bin (its sha256 is in the job artifacts) and apply it through the explicit control-plane prepare/commit path",
+                    job.solve
+                        .as_ref()
+                        .and_then(|meta| meta.project.clone())
+                        .unwrap_or_else(|| "<project>".to_string())
+                ),
+            ));
         }
         let plan = job.plan.as_ref().ok_or_else(|| {
             CalibrationError::plan_unavailable(
@@ -1732,7 +2055,12 @@ fn map_state(state: CalJobState) -> JobState {
 }
 
 /// 把 JobManager 快照刷新进索引；返回是否有字段变化。
-fn apply_snapshot(artifacts_root: &Path, job: &mut PersistedJob, snapshot: &JobSnapshot) -> bool {
+fn apply_snapshot(
+    artifacts_root: &Path,
+    projects_root: &Path,
+    job: &mut PersistedJob,
+    snapshot: &JobSnapshot,
+) -> bool {
     let mut changed = false;
     let state = map_state(snapshot.state).as_str().to_string();
     if job.state != state {
@@ -1817,6 +2145,10 @@ fn apply_snapshot(artifacts_root: &Path, job: &mut PersistedJob, snapshot: &JobS
             }
         } else if job.kind == JOB_KIND_SINGLE_POINT_MEASURE {
             if collect_measure_completion(artifacts_root, job, snapshot) {
+                changed = true;
+            }
+        } else if job.kind == JOB_KIND_CALIBRATION_SOLVE {
+            if collect_solve_completion(artifacts_root, projects_root, job, snapshot) {
                 changed = true;
             }
         } else if job.result.is_none() {
@@ -2054,6 +2386,153 @@ fn collect_measure_completion(
     changed
 }
 
+/// solve job 成功终态时读 job 目录里的 report.json，填充产物身份摘要，并把**工程目录**里的
+/// solution.json / plan.bin 登记成可下载产物（不复制文件：下载是工程文件的只读视图）。
+///
+/// 诚实性：只搬 report.json 里实际存在且类型正确的字段；登记的 sha256 **必须**同时等于
+/// report 记录值与磁盘当前字节的 sha256，否则不登记（少一个可下载产物，而不是发出一个对不上账的
+/// 文件）。返回是否有变化。
+fn collect_solve_completion(
+    artifacts_root: &Path,
+    projects_root: &Path,
+    job: &mut PersistedJob,
+    snapshot: &JobSnapshot,
+) -> bool {
+    let dir = job_dir(artifacts_root, snapshot.job_id.0);
+    let mut changed = false;
+    if job.solve.is_none() {
+        job.solve = Some(PersistedSolve::default());
+        changed = true;
+    }
+    let Some(report) = read_json(&dir.join(SOLVE_REPORT_ARTIFACT)) else {
+        return changed;
+    };
+    let project = report
+        .get("project")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let solution_sha256 = report
+        .pointer("/solution/sha256")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let solution_bytes = report.pointer("/solution/bytes").and_then(Value::as_u64);
+    let plan_sha256 = report
+        .pointer("/plan/sha256")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let plan_bytes = report.pointer("/plan/bytes").and_then(Value::as_u64);
+    let plan_graph_id = report
+        .pointer("/plan/graph_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let manifest_sha256 = report
+        .pointer("/manifest/sha256")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let channels: Vec<u16> = report
+        .get("channels")
+        .and_then(Value::as_array)
+        .map(|channels| {
+            channels
+                .iter()
+                .filter_map(Value::as_u64)
+                .filter_map(|channel| u16::try_from(channel).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let admission_accepted = report
+        .pointer("/admission/accepted")
+        .and_then(Value::as_bool);
+    let verdict = report
+        .pointer("/verdict/status")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let warnings = report
+        .pointer("/fit/warnings")
+        .and_then(Value::as_array)
+        .map(|warnings| warnings.len() as u64);
+    let meta = job.solve.as_mut().expect("solve initialized above");
+    if project.is_some() && meta.project != project {
+        meta.project = project.clone();
+        changed = true;
+    }
+    for (slot, value) in [
+        (&mut meta.solution_sha256, solution_sha256.clone()),
+        (&mut meta.plan_sha256, plan_sha256.clone()),
+        (&mut meta.plan_graph_id, plan_graph_id.clone()),
+        (&mut meta.manifest_sha256, manifest_sha256.clone()),
+        (&mut meta.verdict, verdict.clone()),
+    ] {
+        if value.is_some() && *slot != value {
+            *slot = value;
+            changed = true;
+        }
+    }
+    if !channels.is_empty() && meta.channels != channels {
+        meta.channels = channels;
+        changed = true;
+    }
+    if admission_accepted.is_some() && meta.admission_accepted != admission_accepted {
+        meta.admission_accepted = admission_accepted;
+        changed = true;
+    }
+    if warnings.is_some() && meta.warnings != warnings {
+        meta.warnings = warnings;
+        changed = true;
+    }
+    // 登记工程目录里的两份产物（名字 -> 工程相对路径）；磁盘 sha256 必须与 report 一致。
+    if let Some(project) = project {
+        for (name, relative, recorded, bytes) in [
+            (
+                SOLVE_SOLUTION_ARTIFACT_NAME,
+                SOLVE_SOLUTION_RELATIVE,
+                solution_sha256,
+                solution_bytes,
+            ),
+            (
+                SOLVE_PLAN_ARTIFACT_NAME,
+                SOLVE_PLAN_RELATIVE,
+                plan_sha256,
+                plan_bytes,
+            ),
+        ] {
+            if job.artifacts.iter().any(|artifact| artifact.name == name) {
+                continue;
+            }
+            let Some(recorded) = recorded else { continue };
+            let path = projects_root.join(&project).join(relative);
+            let Ok(bytes_on_disk) = fs::read(&path) else {
+                eprintln!(
+                    "khaen-daemon: calibration job {}: solve artifact {} is gone ({}): it is not registered for download",
+                    snapshot.job_id,
+                    name,
+                    path.display()
+                );
+                continue;
+            };
+            let actual = sha256_hex(&bytes_on_disk);
+            if !actual.eq_ignore_ascii_case(recorded.trim()) {
+                eprintln!(
+                    "khaen-daemon: calibration job {}: solve artifact {} hashes to {} but the job report records {}: it is not registered for download",
+                    snapshot.job_id,
+                    name,
+                    actual,
+                    recorded.trim()
+                );
+                continue;
+            }
+            job.artifacts.push(PersistedArtifact {
+                name: name.to_string(),
+                relative_path: relative.to_string(),
+                sha256: actual,
+                bytes: bytes.unwrap_or(bytes_on_disk.len() as u64),
+            });
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// 闭环报告 JSON -> daemon JobResult（bands 来自 report.points[0].bands）。
 fn build_result(
     report: &Value,
@@ -2180,6 +2659,14 @@ fn stage_sha(job: &PersistedJob, step: &str) -> Option<String> {
         match step {
             "measure" => CAPTURE_INDEX_ARTIFACT_NAME,
             "bundle" => REPORT_ARTIFACT,
+            _ => return None,
+        }
+    } else if job.kind == JOB_KIND_CALIBRATION_SOLVE {
+        // solve：solve_g 产出工程目录里的 solution.json（plan.bin 与它同源、同一次通过），
+        // bundle 产出 job 目录里的汇总报告。validate 只读，没有产物。
+        match step {
+            "solve_g" => SOLVE_SOLUTION_ARTIFACT_NAME,
+            "bundle" => SOLVE_REPORT_ARTIFACT,
             _ => return None,
         }
     } else {
@@ -2310,6 +2797,64 @@ fn build_measure_request(
         .validate()
         .map_err(|message| CalibrationError::invalid_request("job", message))?;
     Ok(request)
+}
+
+/// 构造 solve job 的 JobRequest（T28：**不测量、不出声**）。
+///
+/// `audible_sweep_authorized=false` 是诚实标注（这个 job 不播扫频）；`drive_level_dbfs` 取最保守的
+/// -60 dBFS——求解不需要电平，JobRequest 的这个字段只是审计占位，绝不编一个"测量电平"。
+/// 绑定的 input hash 是**该组曲线 id**（曲线 id 就是内容 sha256），所以 stale 判定有真实依据。
+fn build_solve_request(
+    request: &SolveRequest,
+    derivation: &GroupsDerivation,
+) -> Result<JobRequest, CalibrationError> {
+    if !matches!(
+        request.stimulus.sample_rate_hz,
+        44_100 | 48_000 | 88_200 | 96_000
+    ) {
+        return Err(CalibrationError::invalid_request(
+            "inputs.stimulus.sample_rate_hz",
+            format!(
+                "inputs.stimulus.sample_rate_hz must be one of [44100, 48000, 88200, 96000] Hz (the job state machine's supported rates), got {}",
+                request.stimulus.sample_rate_hz
+            ),
+        ));
+    }
+    let layout = derivation
+        .layout
+        .clone()
+        .unwrap_or_else(|| "unavailable".to_string());
+    let mut inputs: Vec<InputHash> = request
+        .group_curves
+        .iter()
+        .map(|(group, curve)| InputHash {
+            name: format!("curve-{group}"),
+            sha256: curve.clone(),
+        })
+        .collect();
+    inputs.sort_by(|left, right| left.name.cmp(&right.name));
+    let job_request = JobRequest {
+        kind: CalJobKind::CalibrationSolve,
+        label: format!(
+            "solve job for project {} ({} group curve(s))",
+            request.project,
+            request.group_curves.len()
+        ),
+        layout,
+        sample_rate: request.stimulus.sample_rate_hz,
+        design_points: 1,
+        holdout_points: 1,
+        repeats: 1,
+        drive_level_dbfs: -60.0,
+        audible_sweep_authorized: false,
+        auto_apply: false,
+        expected_applied_version: None,
+        inputs,
+    };
+    job_request
+        .validate()
+        .map_err(|message| CalibrationError::invalid_request("job", message))?;
+    Ok(job_request)
 }
 
 fn load_index(path: &Path) -> Result<BTreeMap<u64, PersistedJob>, String> {

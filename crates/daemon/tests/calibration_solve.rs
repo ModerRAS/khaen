@@ -42,7 +42,10 @@ use khaen_daemon::calibration::targets::{
 };
 use khaen_host::sha256_hex;
 
+mod support;
+
 const RATE: u32 = 48_000;
+const JOBS: &str = "/api/calibration/jobs";
 
 // ---------------------------------------------------------------------------
 // 合成测量（离线，不碰设备）
@@ -839,4 +842,574 @@ fn solve_job_steps_are_the_documented_pipeline() {
     // 拟合失败也用稳定码（不与目标曲线非法混淆）。
     assert_ne!(E_SOLVE_FIT, "E_TARGET_CURVE_INVALID");
     assert_eq!(flat_points().hz, 20.0);
+}
+
+// ===========================================================================
+// T28：求解 job 接线（kind calibration_solve）——REST 创建 -> 轮询 -> 下载产物
+//
+// 这一段的 fixture 就是上面第 1 部分用的那套：合成采集 WAV（离线，不碰设备）+ 按组目标曲线；
+// 差别只是把求解从"直接调 solve_project"换成"经 POST /api/calibration/jobs 排队给 JobManager"，
+// 并额外写一份保存的 audio-profile.json（组由当前布局派生：daemon 与 REST 用同一判据）。
+// ===========================================================================
+
+use std::sync::Arc;
+
+use khaen_daemon::calibration::backend::JobManagerCalibration;
+
+/// 保存一份两前置通道（L/R）的 audio profile：布局派生 "2.0"，组 all + front。
+fn write_front_audio_profile(state_dir: &Path) {
+    let profile = json!({
+        "schema": "khaen-audio-profile/v1",
+        "device": { "channels": 2 },
+        "outputs": [
+            { "dac": 0, "enabled": true, "role": "L" },
+            { "dac": 1, "enabled": true, "role": "R" },
+        ],
+    });
+    let bytes = serde_json::to_vec_pretty(&profile).expect("profile json");
+    fs::write(state_dir.join("audio-profile.json"), bytes).expect("write audio profile");
+}
+
+/// 在 daemon 状态目录里造一个可求解的工程：两通道合成测量 + front 曲线 + 保存的 2.0 布局。
+///
+/// 返回 (layout, curve id)。
+fn prepare_solve_project(state_dir: &Path, project: &str) -> (String, String) {
+    let project_dir = state_dir.join("projects").join(project);
+    fs::create_dir_all(&project_dir).expect("project dir");
+    write_two_channel_measurement(&project_dir);
+    write_front_audio_profile(state_dir);
+    let layout = derivation().layout.expect("2.0 layout");
+    let curve = default_curve_group(&project_dir, "front", &layout);
+    (layout, curve)
+}
+
+/// 每通道采集整体放大 60 倍：峰值接近满刻度（headroom 检查不过），但不削波。
+fn prepare_quality_failing_project(state_dir: &Path, project: &str) -> String {
+    let project_dir = state_dir.join("projects").join(project);
+    fs::create_dir_all(&project_dir).expect("project dir");
+    let stimulus = stimulus();
+    let scaled: Vec<f64> = synthetic_capture(&stimulus, &delta_ir(512, 240, 0.5))
+        .into_iter()
+        .map(|value| value * 60.0)
+        .collect();
+    let captures = vec![write_capture(&project_dir, 0, &scaled)];
+    write_measurement_index(&project_dir, captures);
+    seal_measurement_manifest(&project_dir);
+    write_front_audio_profile(state_dir);
+    let layout = derivation().layout.expect("2.0 layout");
+    default_curve_group(&project_dir, "all", &layout)
+}
+
+/// 求解 job 的 inputs：与直接调 solve_project 时同一份扫频声明（测量索引不记录扫频形状）。
+fn solve_stimulus_json() -> Value {
+    let spec = stimulus();
+    json!({
+        "sample_rate_hz": spec.sample_rate_hz,
+        "start_hz": spec.start_hz,
+        "end_hz": spec.end_hz,
+        "seconds": spec.seconds,
+        "level_dbfs": spec.level_dbfs,
+        "fade_ms": spec.fade_ms,
+        "repeats": spec.repeats,
+        "repeat_gap_seconds": spec.repeat_gap_seconds,
+        "pre_seconds": spec.pre_seconds,
+        "post_seconds": spec.post_seconds,
+        "tail_s": spec.tail_s,
+    })
+}
+
+fn solve_body(project: &str, group: &str, curve: &str) -> Value {
+    json!({
+        "kind": "calibration_solve",
+        "inputs": {
+            "project": project,
+            "group_curves": { group: curve },
+            "stimulus": solve_stimulus_json(),
+        },
+    })
+}
+
+/// 起一个注入生产校准 backend 的 daemon（状态目录由测试持有；服务与 REST 同一个实例）。
+async fn spawn_solve_daemon(state: &support::TempStateDir) -> support::TestServer {
+    let backend = JobManagerCalibration::new(state.path()).expect("offline calibration backend");
+    let mut server = support::spawn_at_with_service(state.path(), Arc::new(backend)).await;
+    server.sign_in().await;
+    server
+}
+
+async fn create_solve_job(server: &support::TestServer, body: &Value) -> support::HttpResponse {
+    support::request_json(server, "POST", JOBS, &body.to_string()).await
+}
+
+async fn get_job(server: &support::TestServer, job_id: &str) -> Value {
+    let response = support::request(server, "GET", &format!("{JOBS}/{job_id}")).await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    response.json()
+}
+
+/// 轮询到终态（求解 job 是离线数学通过，几秒内就该结束）。
+async fn wait_solve_terminal(server: &support::TestServer, job_id: &str) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let body = get_job(server, job_id).await;
+        let state = body["job"]["status"].as_str().unwrap_or("");
+        if matches!(state, "succeeded" | "failed" | "cancelled") {
+            return body;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "solve job {job_id} did not reach a terminal state: {body}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+async fn download(server: &support::TestServer, job_id: &str, name: &str) -> support::HttpResponse {
+    support::request(server, "GET", &format!("{JOBS}/{job_id}/artifacts/{name}")).await
+}
+
+fn artifact_names(body: &Value) -> Vec<String> {
+    body["job"]["artifacts"]
+        .as_array()
+        .expect("artifacts array")
+        .iter()
+        .map(|artifact| {
+            artifact["name"]
+                .as_str()
+                .expect("artifact name")
+                .to_string()
+        })
+        .collect()
+}
+
+fn artifact_sha(body: &Value, name: &str) -> Option<String> {
+    body["job"]["artifacts"]
+        .as_array()?
+        .iter()
+        .find(|artifact| artifact["name"] == json!(name))
+        .and_then(|artifact| artifact["sha256"].as_str())
+        .map(str::to_string)
+}
+
+fn step_names(body: &Value) -> Vec<String> {
+    body["job"]["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .map(|step| step["name"].as_str().expect("step name").to_string())
+        .collect()
+}
+
+fn step_status(body: &Value, name: &str) -> Option<String> {
+    body["job"]["steps"]
+        .as_array()?
+        .iter()
+        .find(|step| step["name"] == json!(name))
+        .and_then(|step| step["status"].as_str())
+        .map(str::to_string)
+}
+
+// ---------------------------------------------------------------------------
+// 1) 正常路径：validate -> solve_g -> bundle，solution/plan 可下载且 sha 对账
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn solve_job_runs_the_pipeline_and_exposes_solution_and_plan() {
+    let state = support::TempStateDir::new("solve-job-happy");
+    let (layout, curve) = prepare_solve_project(state.path(), "demo");
+    assert_eq!(layout, "2.0");
+    let server = spawn_solve_daemon(&state).await;
+
+    let created = create_solve_job(&server, &solve_body("demo", "front", &curve)).await;
+    assert_eq!(created.status, 202, "{}", created.body_text());
+    let job_id = created.json()["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_string();
+
+    let body = wait_solve_terminal(&server, &job_id).await;
+    let job = &body["job"];
+    assert_eq!(job["status"], json!("succeeded"), "{body}");
+    assert_eq!(job["kind"], json!("calibration_solve"));
+    // 求解不报 PASS、不 apply、没有闭环 result。
+    assert_eq!(job["verdict"], Value::Null, "{body}");
+    assert_eq!(job["error"], Value::Null, "{body}");
+    assert_eq!(job["result"], Value::Null, "{body}");
+    assert_eq!(job["apply_state"], json!("not_applied"));
+    // 步骤 = validate -> solve_g -> bundle，全部成功；不测量。
+    assert_eq!(step_names(&body), ["validate", "solve_g", "bundle"]);
+    for name in ["validate", "solve_g", "bundle"] {
+        assert_eq!(
+            step_status(&body, name).as_deref(),
+            Some("succeeded"),
+            "{body}"
+        );
+    }
+    // solve_g 的产物 sha 是 solution.json 的（bundle 的是报告）。
+    assert_eq!(
+        job["steps"][1]["sha256"],
+        json!(artifact_sha(&body, "solution.json").expect("solution artifact"))
+    );
+
+    // ---- 工程目录：solution + plan（唯一副本）----
+    let project_dir = state.path().join("projects").join("demo");
+    let solution_bytes = fs::read(project_dir.join("solution/solution.json")).expect("solution");
+    let plan_bytes = fs::read(project_dir.join("plan/plan.bin")).expect("plan");
+    let solution: Value = serde_json::from_slice(&solution_bytes).expect("solution json");
+    assert_eq!(solution["schema"], json!("khaen-calibration-solution/v1"));
+    assert_eq!(solution["project"], json!("demo"));
+    assert_eq!(solution["verdict"]["status"], json!("PREDICTED_ONLY"));
+    assert_eq!(solution["verdict"]["applied"], json!(false));
+    assert_eq!(solution["not_applied"], json!(true));
+    assert_eq!(solution["plan"]["sha256"], json!(sha256_hex(&plan_bytes)));
+    assert_eq!(solution["plan"]["path"], json!("plan/plan.bin"));
+    assert_eq!(solution["plan"]["bytes"], json!(plan_bytes.len()));
+    assert_eq!(solution["admission"]["accepted"], json!(true));
+    assert_eq!(solution["targets"][0]["group"], json!("front"));
+    assert_eq!(solution["targets"][0]["curve"], json!(curve));
+    let plan = Plan::decode(&plan_bytes).expect("ABI v3 decode");
+    assert_eq!(solution["plan"]["graph_id"], json!(plan.graph_id_hex()));
+
+    // ---- 工程 manifest：solution/plan 行与磁盘逐字节相符 ----
+    let manifest = fs::read_to_string(project_dir.join("manifest.sha256")).expect("manifest");
+    let entries = verify_manifest(&project_dir);
+    assert!(manifest.contains("plan/plan.bin"), "{manifest}");
+    let find = |relative: &str| {
+        entries
+            .iter()
+            .find(|(_, path)| path == relative)
+            .map(|(sha256, _)| sha256.clone())
+    };
+    assert_eq!(find("plan/plan.bin"), Some(sha256_hex(&plan_bytes)));
+    assert_eq!(
+        find("solution/solution.json"),
+        Some(sha256_hex(&solution_bytes))
+    );
+    assert!(
+        find("measurement/measurement.json").is_some(),
+        "{entries:?}"
+    );
+
+    // ---- job 目录：有 report.json，**没有**第二份 plan/solution ----
+    let job_dir = state.path().join("calibration").join("jobs").join(&job_id);
+    assert!(job_dir.join("report.json").is_file(), "job report");
+    assert!(!job_dir.join("plan/plan.bin").exists(), "no plan copy");
+    assert!(!job_dir.join("solution.json").exists(), "no solution copy");
+    let job_manifest = read_json(&job_dir.join("artifacts.manifest.json"));
+    assert_eq!(
+        job_manifest["schema"],
+        json!("khaen-calibration-artifacts/v1")
+    );
+    assert_eq!(job_manifest["kind"], json!("calibration_solve"));
+
+    // ---- artifacts 列表：solution.json / plan.bin / report.json / manifest 都可下载 ----
+    let names = artifact_names(&body);
+    for expected in [
+        "solution.json",
+        "plan.bin",
+        "report.json",
+        "artifacts.manifest.json",
+    ] {
+        assert!(
+            names.contains(&expected.to_string()),
+            "missing {expected}: {names:?}"
+        );
+    }
+    let solution_entry = body["job"]["artifacts"]
+        .as_array()
+        .expect("artifacts")
+        .iter()
+        .find(|artifact| artifact["name"] == json!("solution.json"))
+        .cloned()
+        .expect("solution artifact");
+    assert_eq!(
+        solution_entry["sha256"],
+        json!(sha256_hex(&solution_bytes)),
+        "{solution_entry}"
+    );
+    assert_eq!(solution_entry["bytes"], json!(solution_bytes.len()));
+    assert_eq!(solution_entry["downloadable"], json!(true));
+
+    // ---- REST 下载：字节就是工程目录那一份，header sha == 列表 sha == 工程 manifest 行 ----
+    let response = download(&server, &job_id, "solution.json").await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    assert_eq!(
+        response.header("x-khaen-artifact-sha256"),
+        Some(sha256_hex(&solution_bytes).as_str())
+    );
+    assert_eq!(response.body, solution_bytes);
+    let response = download(&server, &job_id, "plan.bin").await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    assert_eq!(
+        response.header("x-khaen-artifact-sha256"),
+        Some(sha256_hex(&plan_bytes).as_str())
+    );
+    assert_eq!(response.body, plan_bytes);
+
+    // ---- report.json：job 侧证据，sha 与 solution/manifest 对账 ----
+    let response = download(&server, &job_id, "report.json").await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let report = response.json();
+    assert_eq!(report["schema"], json!("khaen-calibration-solve-report/v1"));
+    assert_eq!(report["job_id"], json!(job_id));
+    assert_eq!(report["kind"], json!("calibration_solve"));
+    assert_eq!(report["project"], json!("demo"));
+    assert_eq!(
+        report["solution"]["sha256"],
+        json!(sha256_hex(&solution_bytes))
+    );
+    assert_eq!(report["plan"]["sha256"], json!(sha256_hex(&plan_bytes)));
+    assert_eq!(report["plan"]["graph_id"], json!(plan.graph_id_hex()));
+    assert_eq!(report["plan"]["channels"], json!(2));
+    assert_eq!(
+        report["manifest"]["sha256"],
+        json!(sha256_hex(manifest.as_bytes()))
+    );
+    assert_eq!(report["channels"], json!([0, 1]));
+    assert_eq!(report["admission"]["accepted"], json!(true));
+    assert_eq!(report["verdict"]["status"], json!("PREDICTED_ONLY"));
+    assert_eq!(report["applied"], json!(false));
+
+    // ---- REST 详情：inputs_solve + solve 摘要 + reasons 明说不报 PASS、plan 在哪 ----
+    assert_eq!(body["inputs_solve"]["project"], json!("demo"));
+    assert_eq!(body["inputs_solve"]["group_curves"]["front"], json!(curve));
+    assert_eq!(body["solve"]["project"], json!("demo"));
+    assert_eq!(
+        body["solve"]["plan"]["sha256"],
+        json!(sha256_hex(&plan_bytes))
+    );
+    assert_eq!(body["solve"]["verdict"], json!("PREDICTED_ONLY"));
+    assert_eq!(body["solve"]["applied"], json!(false));
+    assert!(
+        body["reasons"]["verdict"]
+            .as_str()
+            .unwrap_or("")
+            .contains("PREDICTED_ONLY"),
+        "{body}"
+    );
+    assert!(
+        body["reasons"]["plan"]
+            .as_str()
+            .unwrap_or("")
+            .contains("plan/plan.bin"),
+        "{body}"
+    );
+    // 求解 job 的 apply 端点如实拒绝（plan 在工程目录，本 kind 尚未接线），而不是假装成功。
+    let response =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/apply"), "{}").await;
+    assert_eq!(response.status, 409, "{}", response.body_text());
+    assert_eq!(response.json()["error"]["code"], json!("plan_unavailable"));
+}
+
+// ---------------------------------------------------------------------------
+// 2) 缺曲线：求解器的稳定码透传（E_SOLVE_CURVE_MISSING）
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn solve_job_passes_a_missing_curve_code_through() {
+    let state = support::TempStateDir::new("solve-job-curve");
+    prepare_solve_project(state.path(), "demo");
+    let server = spawn_solve_daemon(&state).await;
+    let absent = "a".repeat(64);
+    let created = create_solve_job(&server, &solve_body("demo", "front", &absent)).await;
+    assert_eq!(created.status, 202, "{}", created.body_text());
+    let job_id = created.json()["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_string();
+
+    let body = wait_solve_terminal(&server, &job_id).await;
+    let job = &body["job"];
+    assert_eq!(job["status"], json!("failed"), "{body}");
+    assert_eq!(job["error"]["code"], json!("E_SOLVE_CURVE_MISSING"));
+    let message = job["error"]["message"].as_str().unwrap_or("");
+    assert!(message.contains(&absent), "{message}");
+    // 失败步骤如实标在 solve_g 上；bundle 没有跑。
+    assert_eq!(step_status(&body, "validate").as_deref(), Some("succeeded"));
+    assert_eq!(step_status(&body, "solve_g").as_deref(), Some("failed"));
+    assert_eq!(step_status(&body, "bundle").as_deref(), Some("pending"));
+    // 没有伪造产物（不落 solution/plan，也没有可下载的 solution.json）。
+    let project_dir = state.path().join("projects").join("demo");
+    assert!(!project_dir.join("plan/plan.bin").exists());
+    assert!(!project_dir.join("solution/solution.json").exists());
+    assert!(!artifact_names(&body).contains(&"solution.json".to_string()));
+}
+
+// ---------------------------------------------------------------------------
+// 3) 组不存在：稳定码 E_SOLVE_GROUP_UNKNOWN（validate 就失败，不做无谓拟合）
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn solve_job_rejects_a_group_the_layout_does_not_derive() {
+    let state = support::TempStateDir::new("solve-job-group");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let server = spawn_solve_daemon(&state).await;
+    // 曲线本身合法（写在 front 上），但布局里没有 surround 组。
+    let created = create_solve_job(&server, &solve_body("demo", "surround", &curve)).await;
+    assert_eq!(created.status, 202, "{}", created.body_text());
+    let job_id = created.json()["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_string();
+
+    let body = wait_solve_terminal(&server, &job_id).await;
+    assert_eq!(body["job"]["status"], json!("failed"), "{body}");
+    assert_eq!(body["job"]["error"]["code"], json!("E_SOLVE_GROUP_UNKNOWN"));
+    let message = body["job"]["error"]["message"].as_str().unwrap_or("");
+    assert!(message.contains("surround"), "{message}");
+    assert_eq!(step_status(&body, "validate").as_deref(), Some("failed"));
+    assert_eq!(step_status(&body, "solve_g").as_deref(), Some("pending"));
+}
+
+// ---------------------------------------------------------------------------
+// 4) 质量门不过：稳定码 E_SOLVE_QUALITY（不拿坏数据硬算）
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn solve_job_passes_a_failing_quality_gate_through() {
+    let state = support::TempStateDir::new("solve-job-quality");
+    let curve = prepare_quality_failing_project(state.path(), "demo");
+    let server = spawn_solve_daemon(&state).await;
+    let created = create_solve_job(&server, &solve_body("demo", "all", &curve)).await;
+    assert_eq!(created.status, 202, "{}", created.body_text());
+    let job_id = created.json()["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_string();
+
+    let body = wait_solve_terminal(&server, &job_id).await;
+    assert_eq!(body["job"]["status"], json!("failed"), "{body}");
+    assert_eq!(body["job"]["error"]["code"], json!("E_SOLVE_QUALITY"));
+    let message = body["job"]["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("quality_check") || message.contains("headroom"),
+        "{message}"
+    );
+    assert_eq!(step_status(&body, "solve_g").as_deref(), Some("failed"));
+    let project_dir = state.path().join("projects").join("demo");
+    assert!(!project_dir.join("plan/plan.bin").exists());
+    assert!(!project_dir.join("solution/solution.json").exists());
+}
+
+// ---------------------------------------------------------------------------
+// 5) 准入不过：稳定码 E_SOLVE_ADMISSION（方案宽 33 lane > 默认上限 32）
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn solve_job_passes_an_admission_rejection_through() {
+    let state = support::TempStateDir::new("solve-job-admission");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let server = spawn_solve_daemon(&state).await;
+    let mut body_value = solve_body("demo", "front", &curve);
+    // 33 条 lane 超过 host 准入默认的 max_lanes（32）：方案结构合法但预算不过。
+    body_value["inputs"]["channels"] = json!(33);
+    let created = create_solve_job(&server, &body_value).await;
+    assert_eq!(created.status, 202, "{}", created.body_text());
+    let job_id = created.json()["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_string();
+
+    let body = wait_solve_terminal(&server, &job_id).await;
+    assert_eq!(body["job"]["status"], json!("failed"), "{body}");
+    assert_eq!(body["job"]["error"]["code"], json!("E_SOLVE_ADMISSION"));
+    let message = body["job"]["error"]["message"].as_str().unwrap_or("");
+    assert!(message.contains("lanes"), "{message}");
+    let project_dir = state.path().join("projects").join("demo");
+    assert!(!project_dir.join("plan/plan.bin").exists());
+    assert!(!project_dir.join("solution/solution.json").exists());
+}
+
+// ---------------------------------------------------------------------------
+// 6) 创建期形状校验：400 + 具体字段，且不排队假 job
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn solve_job_creation_validates_inputs_without_queueing() {
+    let state = support::TempStateDir::new("solve-job-shape");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let server = spawn_solve_daemon(&state).await;
+
+    // 缺 group_curves：求解没有目标，必须拒收（字段指向 inputs.group_curves）。
+    let response = create_solve_job(
+        &server,
+        &json!({ "kind": "calibration_solve", "inputs": { "project": "demo" } }),
+    )
+    .await;
+    assert_eq!(response.status, 400, "{}", response.body_text());
+    assert_eq!(
+        response.json()["error"]["details"]["field"],
+        json!("inputs.group_curves")
+    );
+    // 坏曲线 id。
+    let response = create_solve_job(&server, &solve_body("demo", "front", "not-a-curve-id")).await;
+    assert_eq!(response.status, 400, "{}", response.body_text());
+    assert_eq!(
+        response.json()["error"]["details"]["field"],
+        json!("inputs.group_curves.front")
+    );
+    // 未知 inputs 字段：400（不静默忽略）。
+    let mut unknown = solve_body("demo", "front", &curve);
+    unknown["inputs"]["target"] = json!("flat");
+    let response = create_solve_job(&server, &unknown).await;
+    assert_eq!(response.status, 400, "{}", response.body_text());
+    assert_eq!(
+        response.json()["error"]["details"]["field"],
+        json!("inputs.target")
+    );
+    // 坏块长（不是 ABI 支持的块长）。
+    let mut bad_block = solve_body("demo", "front", &curve);
+    bad_block["inputs"]["block_size"] = json!(100);
+    let response = create_solve_job(&server, &bad_block).await;
+    assert_eq!(response.status, 400, "{}", response.body_text());
+    assert_eq!(
+        response.json()["error"]["details"]["field"],
+        json!("inputs.block_size")
+    );
+    // 四次失败都没有排队 job。
+    let response = support::request(&server, "GET", JOBS).await;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.json()["jobs"].as_array().map(Vec::len), Some(0));
+}
+
+// ---------------------------------------------------------------------------
+// 7) 幂等：同输入两遍，工程里的 solution/plan 逐字节相同（sha 也对得上）
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn solve_job_is_idempotent_for_the_same_inputs() {
+    let state = support::TempStateDir::new("solve-job-idempotent");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let server = spawn_solve_daemon(&state).await;
+    let project_dir = state.path().join("projects").join("demo");
+
+    let mut shas = Vec::new();
+    for _ in 0..2 {
+        let created = create_solve_job(&server, &solve_body("demo", "front", &curve)).await;
+        assert_eq!(created.status, 202, "{}", created.body_text());
+        let job_id = created.json()["job_id"]
+            .as_str()
+            .expect("job_id")
+            .to_string();
+        let body = wait_solve_terminal(&server, &job_id).await;
+        assert_eq!(body["job"]["status"], json!("succeeded"), "{body}");
+        let solution_bytes =
+            fs::read(project_dir.join("solution/solution.json")).expect("solution");
+        let plan_bytes = fs::read(project_dir.join("plan/plan.bin")).expect("plan");
+        shas.push((sha256_hex(&solution_bytes), sha256_hex(&plan_bytes)));
+        // 每个 job 自己登记的产物 sha 必须与磁盘一致（两个 job 因此登记同一对 sha）。
+        assert_eq!(
+            artifact_sha(&body, "solution.json"),
+            Some(shas.last().expect("sha").0.clone())
+        );
+        assert_eq!(
+            artifact_sha(&body, "plan.bin"),
+            Some(shas.last().expect("sha").1.clone())
+        );
+        // 下载到的字节也逐字节一致（不是"重新生成一份看起来一样的东西"）。
+        let response = download(&server, &job_id, "plan.bin").await;
+        assert_eq!(response.status, 200, "{}", response.body_text());
+        assert_eq!(response.body, plan_bytes);
+    }
+    assert_eq!(shas[0], shas[1], "same inputs must solve byte-identically");
 }

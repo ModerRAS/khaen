@@ -46,10 +46,11 @@ use crate::calibration::measure_job::MeasureJobInputs;
 use crate::calibration::mic;
 use crate::calibration::service::{
     AppliedVersion, CalibrationError, JobApply, JobInputs, JobQuery, JobRecord, JobResult,
-    JobState, JobStep, NewJob, RtHostJobInputs, JOB_KIND_SINGLE_POINT_MEASURE,
-    JOB_KIND_SINGLE_POINT_OFFLINE, JOB_KIND_SINGLE_POINT_RT_HOST, RT_HOST_MAX_CHANNELS,
-    RT_HOST_MAX_LEVEL_DBFS, RT_HOST_MIN_LEVEL_DBFS,
+    JobState, JobStep, NewJob, RtHostJobInputs, JOB_KIND_CALIBRATION_SOLVE,
+    JOB_KIND_SINGLE_POINT_MEASURE, JOB_KIND_SINGLE_POINT_OFFLINE, JOB_KIND_SINGLE_POINT_RT_HOST,
+    RT_HOST_MAX_CHANNELS, RT_HOST_MAX_LEVEL_DBFS, RT_HOST_MIN_LEVEL_DBFS,
 };
+use crate::calibration::solve_job::{validate_solve_inputs, SolveJobInputs};
 use crate::calibration::store::{self, MAX_UPLOAD_BYTES};
 use crate::calibration::wizard::{self, MeasurementDraft, WizardStateInputs, WIZARD_SCHEMA};
 use crate::calibration::CalibrationHub;
@@ -600,14 +601,56 @@ pub(crate) async fn create_job(
                 Err(error) => error.into_response(),
             }
         }
+        // T28：求解 job（四步链的第 3 步）。**不测量、不开设备、不出声**：读工程目录里已落盘的
+        // 测量/分析产物 + 按组目标曲线，产出 solution/solution.json + plan/plan.bin。
+        // 这里只做 REST 形状校验（未知字段 400、字段类型/范围 400），语义与产物由服务/求解器负责。
+        JOB_KIND_CALIBRATION_SOLVE => {
+            let inputs_object = match required_object(&object, "inputs") {
+                Ok(inputs) => inputs,
+                Err(error) => return error.into_response(),
+            };
+            if let Err(error) = reject_unknown_fields(
+                inputs_object,
+                &["project", "group_curves", "stimulus", "block_size", "channels"],
+                "inputs",
+            ) {
+                return error.into_response();
+            }
+            let inputs = match parse_solve_inputs(inputs_object) {
+                Ok(inputs) => inputs,
+                Err(error) => return error.into_response(),
+            };
+            match state.calibration().service().start_solve_job(&inputs) {
+                Ok(record) => accepted_job_response(record),
+                Err(error) => error.into_response(),
+            }
+        }
         other => CalibrationError::invalid_request(
             "kind",
             format!(
-                "unsupported job kind {other:?}: defined kinds are {JOB_KIND_SINGLE_POINT_OFFLINE:?} (offline closed-loop evidence), {JOB_KIND_SINGLE_POINT_RT_HOST:?} (legacy rt-host measurement chain) and {JOB_KIND_SINGLE_POINT_MEASURE:?} (measure-only: capture WAV into a project directory)"
+                "unsupported job kind {other:?}: defined kinds are {JOB_KIND_SINGLE_POINT_OFFLINE:?} (offline closed-loop evidence), {JOB_KIND_SINGLE_POINT_RT_HOST:?} (legacy rt-host measurement chain), {JOB_KIND_SINGLE_POINT_MEASURE:?} (measure-only: capture WAV into a project directory) and {JOB_KIND_CALIBRATION_SOLVE:?} (solve: project measurement + per-group target curves -> solution + plan, no measurement)"
             ),
         )
         .into_response(),
     }
+}
+
+/// 解析求解 job 的 inputs（T28；形状校验后交给服务层/求解器再校验一次，不信任调用方）。
+///
+/// 复用 `SolveJobInputs` 的 serde 定义（`deny_unknown_fields`）：嵌套对象（stimulus/group_curves）
+/// 的字段类型也在这里被拒收；顶层未知字段已由调用方的 `reject_unknown_fields` 给出字段级错误。
+fn parse_solve_inputs(object: &Map<String, Value>) -> Result<SolveJobInputs, CalibrationError> {
+    let inputs: SolveJobInputs =
+        serde_json::from_value(Value::Object(object.clone())).map_err(|error| {
+            CalibrationError::invalid_request(
+                "inputs",
+                format!("inputs is not a valid calibration_solve inputs object: {error}"),
+            )
+        })?;
+    // 语义校验（组 id/曲线 id/块长/通道范围）统一走求解器自己的判据，错误带字段路径。
+    validate_solve_inputs(&inputs)
+        .map_err(|(field, reason)| CalibrationError::invalid_request(&field, reason))?;
+    Ok(inputs)
 }
 
 /// 202 创建回执（离线/rt-host job 共用同一形状）。
@@ -1027,6 +1070,35 @@ pub(crate) async fn job_detail(
                     });
                 }
             }
+            // T28 加法：求解 job 的输入与结果摘要（不测量、不 apply；判定恒 PREDICTED_ONLY）。
+            if record.kind == JOB_KIND_CALIBRATION_SOLVE {
+                if let Some(inputs) = hub.service().solve_inputs(&record.job_id) {
+                    body["inputs_solve"] = solve_inputs_json(&inputs);
+                }
+                if let Some(summary) = hub.service().solve_summary(&record.job_id) {
+                    body["solve"] = json!({
+                        "project": summary.project,
+                        "solution": {
+                            "name": "solution.json",
+                            "artifact": "projects/<project>/solution/solution.json",
+                            "sha256": summary.solution_sha256,
+                        },
+                        "plan": {
+                            "name": "plan.bin",
+                            "artifact": "projects/<project>/plan/plan.bin",
+                            "sha256": summary.plan_sha256,
+                            "graph_id": summary.plan_graph_id,
+                        },
+                        "manifest_sha256": summary.manifest_sha256,
+                        "channels": summary.channels,
+                        "admission_accepted": summary.admission_accepted,
+                        "verdict": summary.verdict,
+                        "fit_warnings": summary.fit_warnings,
+                        "applied": false,
+                        "note": "the verdict is PREDICTED_ONLY (fit residual + admission budget): no remeasure/holdout was run, so this is not a measured PASS; the job never applies the plan",
+                    });
+                }
+            }
             // T97/D-038 加法：measure-only job 的工程与会话输入（不读上传、不碰 rt-host）。
             if record.kind == JOB_KIND_SINGLE_POINT_MEASURE {
                 if let Some(inputs) = hub.service().measure_inputs(&record.job_id) {
@@ -1142,6 +1214,22 @@ fn step_json(step: &JobStep) -> Value {
     })
 }
 
+/// 求解 job 的 inputs 回显（T28；原始请求形状：project/group_curves/stimulus/block_size/channels，
+/// 不补默认值——缺省由求解器按 StimulusSpec::default / DEFAULT_BLOCK_SIZE 解释）。
+fn solve_inputs_json(inputs: &SolveJobInputs) -> Value {
+    json!({
+        "project": inputs.project,
+        "group_curves": inputs.group_curves,
+        "stimulus": inputs
+            .stimulus
+            .as_ref()
+            .map(|stimulus| serde_json::to_value(stimulus).unwrap_or(Value::Null))
+            .unwrap_or(Value::Null),
+        "block_size": inputs.block_size,
+        "channels": inputs.channels,
+    })
+}
+
 fn inputs_json(inputs: &JobInputs) -> Value {
     json!({
         "plan_sha": inputs.plan_sha,
@@ -1217,6 +1305,7 @@ fn job_reasons(record: &JobRecord) -> Map<String, Value> {
     let state = record.state.as_str();
     let rt_host = record.kind == crate::calibration::service::JOB_KIND_SINGLE_POINT_RT_HOST;
     let measure = record.kind == crate::calibration::service::JOB_KIND_SINGLE_POINT_MEASURE;
+    let solve = record.kind == JOB_KIND_CALIBRATION_SOLVE;
     insert_reason_if_null(
         &mut reasons,
         "verdict",
@@ -1224,6 +1313,10 @@ fn job_reasons(record: &JobRecord) -> Map<String, Value> {
         if measure {
             format!(
                 "job is {state}: a measure-only job records captured WAV bytes + sha256 into the project directory and never reports a PASS (no closed-loop quality gate, no design, no plan)"
+            )
+        } else if solve {
+            format!(
+                "job is {state}: a solve job never reports a measured PASS (the design verdict is PREDICTED_ONLY, from fit residual + admission budget; no remeasure/holdout exists in this chain)"
             )
         } else if rt_host {
             format!(
@@ -1269,7 +1362,9 @@ fn job_reasons(record: &JobRecord) -> Map<String, Value> {
         &mut reasons,
         "engine",
         record.engine.is_none(),
-        if measure {
+        if solve {
+            "a solve job runs inside this daemon process (offline PEQ fit + plan compile): it opens no audio engine, so there is no engine name to report"
+        } else if measure {
             "the measurement tool name is copied from the tool receipt/index once the measurement completes; the daemon does not invent an engine"
         } else if rt_host {
             "the rt-host engine name is copied from the cal_status reply once the measurement completes; the daemon does not invent an engine"
@@ -1281,7 +1376,9 @@ fn job_reasons(record: &JobRecord) -> Map<String, Value> {
         &mut reasons,
         "inputs",
         record.inputs.is_none(),
-        if measure {
+        if solve {
+            "solve jobs take no uploaded recordings and no rt-host session inputs: project/group_curves/stimulus/block_size/channels are echoed as inputs_solve"
+        } else if measure {
             "measure-only jobs take no uploaded recordings and no rt-host session inputs: project/channels/level_dbfs/sample_rate_hz are echoed as inputs_measure"
         } else if rt_host {
             "rt-host measurement jobs take no uploaded recordings: session inputs (audible/channels/level_dbfs) are echoed as inputs_rt_host"
@@ -1293,7 +1390,11 @@ fn job_reasons(record: &JobRecord) -> Map<String, Value> {
         &mut reasons,
         "result",
         record.result.is_none(),
-        if measure {
+        if solve {
+            format!(
+                "job is {state}: a solve job has no closed-loop comparison result; it writes projects/<project>/solution/solution.json + projects/<project>/plan/plan.bin (sealed by projects/<project>/manifest.sha256) and the job's own evidence is report.json; the design verdict is PREDICTED_ONLY, not a measured PASS"
+            )
+        } else if measure {
             format!(
                 "job is {state}: measure-only jobs have no closed-loop comparison result; the captured WAV files live in projects/<id>/measurement/capture/ and are sealed by projects/<id>/manifest.sha256, and the job's evidence is capture-index.json + report.json"
             )
