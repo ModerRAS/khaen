@@ -436,3 +436,18 @@ CueMix/控制面写入只允许 4 类用途：①切采样率；②切光口模�
 | 保存方式 | 两步：保存草稿 + 手动“应用”才重建方案 | 前端可记住上次选择，不默认自动应用 |
 | 测试音 | 带限粉噪（500 Hz–4 kHz）1 s、-30 dBFS、20 ms 淡入淡出 | 时长 0.5–3 s（硬上限 10 s）、电平 -40/-30/-20（硬上限 -12）、噪声/正弦 |
 | 测试音授权 | `KHAEN_SPEAKER_TEST=on` 才启用；窗口外 403 | 出声窗口配置 `KHAEN_SOUND_WINDOW` |
+## plan_watch（0.2.12 起 `/api/status` 的加法字段）
+
+daemon 的**方案看门狗**：每 `KHAEN_PLAN_WATCH_MS`（默认 1000 ms）用既有控制通道 `status` op 读引擎自报的 `graph_id`，与「本进程最后一次成功下发的 graph_id」比较；**只在不一致时**把已编译的同一份方案再 prepare+commit 一次（不重编译、不写 `model.json`、**不动 `config_version`**——引擎重启不是配置变更）。存在的理由：rt-host 启动时按 `KHAEN_PLAN`（本机为 `plans/identity22.bin`）载入静态直通方案，daemon 原先只在自身启动时下发，于是 `systemctl restart khaen-rt-host` 之后路由/下混/滤波**静默失效**而界面仍显示有路由（2026-12-12 真机复现：graph 从 `640bfeaf…` 掉成 `a0aaf336…`，重启 daemon 后恢复）。
+
+`plan_watch` 字段（**加法**，旧 rt-host 或看门狗关闭时为 `null` + `reasons.plan_watch`）：
+
+- `phase`：`not_started` / `waiting` / `in_sync` / `pushed` / `deferred` / `offline` / `stale_plan` / `failed`；
+- `in_sync`：引擎当前 graph 是否等于期望 graph；
+- `engine_online`：控制 socket 是否可用；
+- `desired_graph_id` / `engine_graph_id`：期望与实测的 graph id（十六进制）；
+- `pushes` / `failures`：本进程成功重下发次数 / 连续失败次数；
+- `last_push_at` / `next_attempt_in_ms`：上次成功时刻、退避剩余时间；
+- `last_error` / `detail`：失败原因与人类可读说明。
+
+行为边界：用户 prepare/commit 事务在途、channels 热重配在飞、校准测量或测试音播放中一律**让位**；失败指数退避 1→2→4…上限 30 s 且每轮打日志；引擎离线退避 1→…→15 s 且不下发不编译；成功后 5 s 冷却（rt-host 状态按块发布，防连推两次）；旧运行期格式（采样率/块长变了）的方案报 `stale_plan` 不推。开关：`KHAEN_PLAN_WATCH=0` 关闭，`KHAEN_PLAN_WATCH_MS=<ms>` 调周期，**非法值启动即失败（退出码 2）**。
