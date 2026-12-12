@@ -31,6 +31,20 @@ const ENV_THRESHOLD_REL_DB: f64 = -40.0;
 /// 所以把上限做进闸门，超过就拒绝，不依赖每次记得。
 const MAX_PEAK_DBFS: f64 = -24.0;
 
+/// 声压级校准：数字峰值 dBFS + 本常数 = 麦克风峰值 dB SPL。
+///
+/// 标定（2026-12-12，N150 + MOTU + Umik-1，五路 [0,1,2,3,7]，同一天三次一致）：
+///   −52.0 dBFS → 79.7 dB SPL；−56.5 dBFS → 75.5 dB SPL ⇒ 131.7 / 132.0
+/// 取 131.9。**不确定度 ±5 dB**：同一天 09:04 与 09:11 之间同一条基线差过 5.5 dB
+/// （模拟侧状态变化），所以这个数只用于"播放前预警"，不参与闸门判定。
+/// 校准变了就重测这两个点再改这个数，别拍脑袋。
+const CHAIN_GAIN_DB: f64 = 131.9;
+
+/// 文件数字峰值（dBFS）→ 预测麦克风峰值（dB SPL）。
+fn predict_spl(peak_dbfs: f64) -> f64 {
+    peak_dbfs + CHAIN_GAIN_DB
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     std::process::exit(run(&args));
@@ -177,6 +191,12 @@ fn cmd_inspect(args: &[String]) -> i32 {
         w.channels, w.bits, w.sample_rate
     );
     println!("文件时长    {:.2} s", w.duration_s());
+    println!(
+        "预测声压    峰值 {:.1} dB SPL   （数字峰值 {:.1} dBFS + 链路 {:.1} dB；±5 dB）",
+        predict_spl(20.0 * (w.peak_abs() as f64).max(1e-12).log10()),
+        20.0 * (w.peak_abs() as f64).max(1e-12).log10(),
+        CHAIN_GAIN_DB
+    );
     println!(
         "最长连续    {:.2} s   （{:.0} ms RMS 包络 / 门限 峰值{:.0} dB / 上限 {:.0} s）",
         run_s,
@@ -434,7 +454,14 @@ fn cmd_measure(args: &[String]) -> i32 {
     } else {
         wavp.to_string()
     };
+    let eff_peak_dbfs = 20.0 * (w.peak_abs() as f64).max(1e-12).log10() + gain_db;
     println!("  播放增益 {gain_db:+.2} dB");
+    println!(
+        "  预测声压 峰值 {:.1} dB SPL（数字 {:.1} dBFS + 链路 {:.1} dB；±5 dB）",
+        predict_spl(eff_peak_dbfs),
+        eff_peak_dbfs,
+        CHAIN_GAIN_DB
+    );
     let mic_path = std::path::Path::new(outdir).join(format!("{tag}_umik.raw"));
     let out_path = std::path::Path::new(outdir).join(format!("{tag}_motu.raw"));
 
