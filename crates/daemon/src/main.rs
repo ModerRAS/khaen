@@ -109,6 +109,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
+    // 引擎方案看门狗（T318x）：KHAEN_PLAN_WATCH（默认开）/ KHAEN_PLAN_WATCH_MS（默认 1000）；
+    // 非法值启动即失败（与本文件其它配置同样的 fail-closed 策略）；线程不读环境变量。
+    let plan_watch = match khaen_daemon::plan_watch::PlanWatchConfig::from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("khaen-daemon: {error}");
+            std::process::exit(2);
+        }
+    };
     // MOTU 控制面（T57）：默认跟随 crate 默认检测（/proc/asound/cards + 169.254.111.126:1280）；
     // KHAEN_MOTU_* 覆盖地址/密码/超时或显式关闭，非法值启动即失败（与 bind 同样的 fail-closed）。
     let motu_config = match MotuConfig::from_env() {
@@ -176,6 +185,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let applied = khaen_daemon::startup_apply::run(&seed_state, apply_on_start);
         println!("khaen-daemon {}", applied.line());
     });
+
+    // 引擎方案看门狗（T318x）：rt-host 重启后按自己的 KHAEN_PLAN 载入静态方案，与 model.json 分叉
+    // （现场 P1：路由/下混/滤波静默失效，WebUI 还显示有路由）。看门狗每秒比较一次引擎自报的
+    // graph_id 与“最后一次成功下发的 graph_id”，不一致就把同一份方案再 prepare + commit 一次；
+    // 一致时只花一次 status 往返。独立线程 + 退避 + 如实写 /api/status.plan_watch，失败不影响服务。
+    let watch_state = Arc::clone(&state);
+    std::thread::spawn(move || khaen_daemon::plan_watch::run(watch_state, plan_watch));
 
     // 校准产物（模态 EQ）现状：启动时只读一行——有没有产物、是哪次校准（session/指纹）、
     // 与当前 model.json 的配置指纹对不对得上。编译时还会再读一次（那是唯一的真相时刻）。

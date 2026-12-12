@@ -279,37 +279,61 @@ pub fn run_with(
     outcome
 }
 
-/// 决策 + 下发（不写状态；[`run_with`] 负责记录）。
-fn decide_and_apply(
-    state: &DaemonState,
-    config: ApplyOnStartConfig,
-    options: StartupApplyOptions,
-) -> StartupApplyOutcome {
-    if !config.is_enabled() {
-        return StartupApplyOutcome::Disabled;
+/// 一次“把当前 model.json 编译并下发”的失败分类（启动下发与看门狗共同使用）。
+///
+/// `skipped` 与 `Failed`/`Skipped` 两个结局一一对应：主动跳过 = 本来就不该下发（没有 model.json /
+/// 用户编辑在途），不是失败；看门狗也不会因为“跳过”去接管。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ApplyFailure {
+    /// true = 主动跳过；false = 真的失败（原因会进 `/api/status.startup_apply.reason`）。
+    pub skipped: bool,
+    /// 人读原因（含稳定错误码或真实原因）。
+    pub reason: String,
+}
+
+impl ApplyFailure {
+    /// 主动跳过（不是失败）。
+    fn skipped(reason: impl Into<String>) -> Self {
+        Self {
+            skipped: true,
+            reason: reason.into(),
+        }
     }
+
+    /// 真的失败。
+    fn failed(reason: impl Into<String>) -> Self {
+        Self {
+            skipped: false,
+            reason: reason.into(),
+        }
+    }
+}
+
+/// 把**当前** model.json 编译并下发（启动下发与看门狗的唯一一条编译下发链）。
+///
+/// 顺序与语义见模块文档：任意一步失败都不留半截状态，原因原样带回给调用方。
+/// 失败不写任何状态（调用方决定怎么上报）。
+pub(crate) fn apply_current_model(
+    state: &DaemonState,
+    options: StartupApplyOptions,
+) -> Result<model::Applied, ApplyFailure> {
     let snapshot = state.model().snapshot();
     if let Some(error) = &snapshot.error {
         // fail-closed：读不懂的 model.json 绝不覆盖，也不拿它编方案（与写路径同一条防线）。
-        return StartupApplyOutcome::Failed {
-            reason: format!(
-                "model.json cannot be used ({}); nothing was pushed and the file was left untouched",
-                error.message()
-            ),
-        };
+        return Err(ApplyFailure::failed(format!(
+            "model.json cannot be used ({}); nothing was pushed and the file was left untouched",
+            error.message()
+        )));
     }
     if !snapshot.exists {
-        return StartupApplyOutcome::Skipped {
-            reason: "there is no model.json yet: a fresh install has no configured plan to compile (the startup seed creates the structure first); the engine keeps whatever plan it already runs".to_string(),
-        };
+        return Err(ApplyFailure::skipped(
+            "there is no model.json yet: a fresh install has no configured plan to compile (the startup seed creates the structure first); the engine keeps whatever plan it already runs",
+        ));
     }
-    if let Some(reason) = pending_edit(state) {
-        return StartupApplyOutcome::Skipped { reason };
+    if let Some(pending) = pending_edit(state) {
+        return Err(ApplyFailure::skipped(pending.startup_reason()));
     }
-    let runtime = match wait_for_runtime(state, options) {
-        Ok(runtime) => runtime,
-        Err(reason) => return StartupApplyOutcome::Failed { reason },
-    };
+    let runtime = wait_for_runtime(state, options).map_err(ApplyFailure::failed)?;
     let expected_version = snapshot.model.version;
     let mut candidate = snapshot.model.clone();
     // 与写路径同一套结构补齐（只补“有哪些输入/输出”，不补任何连接）：新装现场 content 可能还空着；
@@ -320,33 +344,89 @@ fn decide_and_apply(
     // （0.2.4 现场 2026-12-12）。合并结果随本次 apply 落盘。
     model::merge_content_from_runtime(&mut candidate, &runtime);
     candidate.normalize();
-    match model::apply_model_if_version(state, candidate, expected_version) {
+    model::apply_model_if_version(state, candidate, expected_version)
+        .map_err(|error| ApplyFailure::failed(format!("{}: {}", error.code(), error.message())))
+}
+
+/// 决策 + 下发（不写状态；[`run_with`] 负责记录）。
+fn decide_and_apply(
+    state: &DaemonState,
+    config: ApplyOnStartConfig,
+    options: StartupApplyOptions,
+) -> StartupApplyOutcome {
+    if !config.is_enabled() {
+        return StartupApplyOutcome::Disabled;
+    }
+    match apply_current_model(state, options) {
         Ok(applied) => StartupApplyOutcome::Applied {
             version: applied.model.version,
             graph_id: applied.graph_id,
         },
-        Err(error) => StartupApplyOutcome::Failed {
-            reason: format!("{}: {}", error.code(), error.message()),
-        },
+        Err(ApplyFailure {
+            skipped: true,
+            reason,
+        }) => StartupApplyOutcome::Skipped { reason },
+        Err(ApplyFailure {
+            skipped: false,
+            reason,
+        }) => StartupApplyOutcome::Failed { reason },
     }
 }
 
-/// 启动瞬间是否已有“用户正在编辑”的草稿/写事务（有就跳过，绝不覆盖）。
+/// “用户正在编辑”的两类信号（daemon 能看见的全部来源）。
+///
+/// 启动下发与看门狗（`crate::plan_watch`）共用这一份判断，只是各自的措辞不同：一条实现，
+/// 免得两条路径对“什么算正在编辑”给出不同答案。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingEdit {
+    /// 模型写事务在途（数量）。
+    ModelWrite {
+        /// 在途的 apply 事务数。
+        in_flight: usize,
+    },
+    /// channels 热重配草稿未提交。
+    ChannelsDraft,
+}
+
+impl PendingEdit {
+    /// 启动下发的措辞（原样进 `/api/status.startup_apply.reason`）。
+    pub(crate) fn startup_reason(self) -> String {
+        match self {
+            Self::ModelWrite { in_flight } => format!(
+                "a model write is already in flight in this daemon ({in_flight} apply transaction(s) started): the startup apply was skipped so it cannot overwrite the user's edit; that write pushes the whole model on its own"
+            ),
+            Self::ChannelsDraft => {
+                "a channels hot-reconfiguration draft is pending (PUT /api/channels prepare has not been committed or aborted yet): the startup apply was skipped so it cannot race the user's edit; commit or abort that draft, then push the model again"
+                    .to_string()
+            }
+        }
+    }
+
+    /// 看门狗的措辞（同一份判断；这一轮只是让位，下一轮再看）。
+    pub(crate) fn watch_reason(self) -> String {
+        match self {
+            Self::ModelWrite { in_flight } => format!(
+                "a model write is in flight in this daemon ({in_flight} apply transaction(s) started): the watchdog waits instead of overwriting the user's edit (that write pushes the whole model on its own)"
+            ),
+            Self::ChannelsDraft => {
+                "a channels hot-reconfiguration draft is pending (PUT /api/channels prepare has not been committed or aborted yet): the watchdog waits instead of racing the user's edit"
+                    .to_string()
+            }
+        }
+    }
+}
+
+/// 看门狗/启动下发共用的“用户正在编辑”判断。
 ///
 /// 只看 daemon 能看见的两个来源；rt-host 侧的 prepare 草稿不在契约 B 的查询范围里，
 /// 见模块文档的“边界”。
-fn pending_edit(state: &DaemonState) -> Option<String> {
+pub(crate) fn pending_edit(state: &DaemonState) -> Option<PendingEdit> {
     let in_flight = state.model().writes_in_flight();
     if in_flight > 0 {
-        return Some(format!(
-            "a model write is already in flight in this daemon ({in_flight} apply transaction(s) started): the startup apply was skipped so it cannot overwrite the user's edit; that write pushes the whole model on its own"
-        ));
+        return Some(PendingEdit::ModelWrite { in_flight });
     }
     if state.channels_mirror().has_pending() {
-        return Some(
-            "a channels hot-reconfiguration draft is pending (PUT /api/channels prepare has not been committed or aborted yet): the startup apply was skipped so it cannot race the user's edit; commit or abort that draft, then push the model again"
-                .to_string(),
-        );
+        return Some(PendingEdit::ChannelsDraft);
     }
     None
 }

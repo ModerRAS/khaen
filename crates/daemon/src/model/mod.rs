@@ -1385,6 +1385,15 @@ fn apply_candidate(
         }
     }
 
+    // 记下“最后一次成功下发的方案”：引擎重启后看门狗（`crate::plan_watch`）据此把同一份方案推回去。
+    // 优先用 commit 回执里的 graph_id（引擎确认生效的那份）；回执没带时用方案自身的 graph_id。
+    // 放在最后一行：任何一步失败（含校准产物安装失败的回滚）都不会记下一个引擎其实没跑的方案。
+    let confirmed = receipt
+        .get("graph_id")
+        .and_then(Value::as_str)
+        .unwrap_or(record.graph_id.as_str());
+    state.record_applied_plan(confirmed);
+
     let apply_at = receipt
         .get("applied_block")
         .or_else(|| receipt.get("block"))
@@ -1485,6 +1494,62 @@ fn commit_plan(state: &DaemonState, token: &str) -> Result<Value, ApiError> {
             ))),
         },
     }
+}
+
+/// 一次“重下发”的结果（看门狗用）。
+#[derive(Debug, Clone)]
+pub struct Repushed {
+    /// 引擎回执确认的 graph_id（回执没带时用方案自身的 graph_id）。
+    pub graph_id: String,
+    /// commit 回执原文（调用方据此记方案历史与 channels 镜像）。
+    pub receipt: Value,
+}
+
+/// 看门狗的“重下发”（T318x）：把**已经编译好**的方案再 prepare + commit 一次。
+///
+/// 与写路径的区别：不重编译、不写 model.json、不动 `config_version` —— 引擎重启不是配置变更，
+/// 配置版本不该因此跳号。方案字节与 sha256 用方案库记录里那一份（内容寻址），引擎得到的是同一个
+/// graph_id，所以看门狗下一轮比较立刻收敛，不会互相打架。
+///
+/// 失败如实返回结构化 ApiError（调用方按退避重试并在 `/api/status.plan_watch` 上报），不假装成功。
+///
+/// 边界：方案文件必须还在（prepare 是让引擎自己按路径读文件）；状态目录被清过时返回 409
+/// `plan_unavailable`，调用方退回“编译当前 model 下发”。
+pub fn repush_plan(
+    state: &DaemonState,
+    record: &crate::plan_store::PlanRecord,
+) -> Result<Repushed, ApiError> {
+    let Some(path) = record.path.clone() else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "plan_unavailable",
+            format!(
+                "the daemon has no local plan file for graph_id {}: prepare needs a file the control plane can read",
+                record.graph_id
+            ),
+        ));
+    };
+    if !path.is_file() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "plan_unavailable",
+            format!(
+                "the plan file {} for graph_id {} no longer exists (state dir cleaned?): nothing was pushed",
+                path.display(),
+                record.graph_id
+            ),
+        ));
+    }
+    let token = prepare_plan(state, &path, &record.sha256)?;
+    let receipt = commit_plan(state, &token)?;
+    let graph_id = receipt
+        .get("graph_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| record.graph_id.clone());
+    // 与 apply_candidate 一致：commit 成功才更新“引擎应该跑的方案”这个基准。
+    state.record_applied_plan(&graph_id);
+    Ok(Repushed { graph_id, receipt })
 }
 
 fn token_of(body: &Value) -> Option<String> {

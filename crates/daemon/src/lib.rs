@@ -112,6 +112,11 @@ pub mod motu;
 pub mod plan_api;
 /// 方案库（T55）：上传内容寻址存储 + 已 prepare/commit 方案元数据与生效历史。
 pub mod plan_store;
+/// 引擎方案看门狗（T318x）：引擎重启后把 daemon 最后一次成功下发的方案推回去。
+///
+/// 只在不一致时下发（每秒一次 status 比较）；重下发用同一份已编译方案字节，不重编译、不写
+/// model.json；失败/离线按退避重试并如实写 `/api/status.plan_watch`。
+pub mod plan_watch;
 /// GET /api/routing（T92）：只读路由矩阵（行=内容声道、列=DAC 输出）；数据只取自
 /// rt-host channels status 与方案库解码结构，缺什么就给空数组 + reasons，绝不编交点值。
 pub mod routing;
@@ -247,6 +252,8 @@ pub struct DaemonState {
     model: model::ModelStore,
     /// 启动下发结果（T303）：`None` = 还没有结论（还在等 host link / 还没被触发）。
     startup_apply: Mutex<Option<startup_apply::StartupApplyOutcome>>,
+    /// 引擎方案看门狗（T318x）：最后一次成功下发的 graph_id（比较基准）+ 监控状态。
+    plan_watch: Mutex<plan_watch::WatchStatus>,
     /// 通道识别测试音（T71）：服务端安全门配置 + 可注入墙钟（生产由 main 从环境变量解析）。
     speaker_test: speaker_test::SpeakerTestRuntime,
     /// 出声门禁（生产 = 调 khaen-sound gate；测试可注入允许版）。
@@ -293,6 +300,7 @@ impl DaemonState {
             audio_profile: audio_profile::AudioProfileStore::new(&state_dir),
             model: model::ModelStore::new(&state_dir),
             startup_apply: Mutex::new(None),
+            plan_watch: Mutex::new(plan_watch::WatchStatus::not_started()),
             sound_gate: Arc::new(speaker_test::CliSoundGate),
             speaker_test: speaker_test::SpeakerTestRuntime::new(
                 speaker_test::SpeakerTestConfig::disabled_default(),
@@ -363,17 +371,58 @@ impl DaemonState {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome.clone());
     }
 
-    /// `/api/status.startup_apply`：没跑出结论时 `ok:null` + 原因（不编成 false）。
-    pub fn startup_apply_status(&self) -> Value {
-        let recorded = self
-            .startup_apply
+    /// 启动下发的结论（`None` = 还没跑出结论）；看门狗据此判断“启动下发失败过、可以接管重试”。
+    pub fn startup_apply_outcome(&self) -> Option<startup_apply::StartupApplyOutcome> {
+        self.startup_apply
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        match recorded {
+            .clone()
+    }
+
+    /// `/api/status.startup_apply`：没跑出结论时 `ok:null` + 原因（不编成 false）。
+    pub fn startup_apply_status(&self) -> Value {
+        match self.startup_apply_outcome() {
             Some(outcome) => outcome.to_json(),
             None => startup_apply::not_run_json(),
         }
+    }
+
+    /// 记一次**成功下发**的方案 graph_id（看门狗的期望值；只在 commit 成功之后调用）。
+    ///
+    /// 调用方是两条下发路径：写路径/校准 apply（`model::apply_candidate`）与看门狗自己的重下发
+    /// （`model::repush_plan`）。没有成功下发过时为 `None`（看门狗不猜、不推）。
+    pub fn record_applied_plan(&self, graph_id: &str) {
+        self.plan_watch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .note_applied(graph_id);
+    }
+
+    /// 引擎应该跑的那份方案 graph_id（最后一次成功下发的；`None` = 本进程还没成功下发过）。
+    pub fn applied_plan_graph_id(&self) -> Option<String> {
+        self.plan_watch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .desired()
+            .map(str::to_string)
+    }
+
+    /// 记一轮看门狗状态（`/api/status.plan_watch` 的来源；见 `crate::plan_watch`）。
+    ///
+    /// 保留已记下的 graph_id 基准：那个字段只由 [Self::record_applied_plan] 写。
+    pub fn record_plan_watch(&self, status: &plan_watch::WatchStatus) {
+        self.plan_watch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .absorb(status);
+    }
+
+    /// `/api/status.plan_watch`：引擎此刻跑的是不是 daemon 最后下发的那份方案。
+    pub fn plan_watch_status(&self) -> Value {
+        self.plan_watch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .to_json()
     }
 
     /// 测试音运行时配置（/api/speaker-test 安全门与 /api/meta 能力条目使用）。

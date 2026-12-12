@@ -98,6 +98,8 @@ struct StatusSources<'a> {
     link: &'a LinkSnapshot,
     /// 启动下发结果（T303，`/api/status.startup_apply`）：`ok:null` = 还没跑出结论。
     startup_apply: &'a Value,
+    /// 引擎方案看门狗状态（T318x，`/api/status.plan_watch`）：引擎跑的是不是 model 的方案。
+    plan_watch: &'a Value,
 }
 
 /// 从 daemon 状态构造 `khaen-status/v1` 聚合对象（`now` 由调用方给出）。
@@ -107,6 +109,8 @@ pub(crate) fn aggregate(state: &DaemonState, now: SystemTime) -> Value {
     let calibration = state.calibration_status();
     // T303：启动下发结果（daemon 进程内状态，不读环境变量）。
     let startup_apply = state.startup_apply_status();
+    // T318x：看门狗对“引擎跑的是不是 model 的方案”的最近一轮结论（同样是进程内状态）。
+    let plan_watch = state.plan_watch_status();
     // socket status 往返（含至多一次重试）在这里发生；同步函数，调用方（handler）放到 blocking 线程池。
     let link = state.host_link().status_snapshot();
     aggregate_at(
@@ -120,6 +124,7 @@ pub(crate) fn aggregate(state: &DaemonState, now: SystemTime) -> Value {
             target: state.host_link().target(),
             link: &link,
             startup_apply: &startup_apply,
+            plan_watch: &plan_watch,
         },
         now,
     )
@@ -505,6 +510,8 @@ fn aggregate_at(sources: &StatusSources<'_>, now: SystemTime) -> Value {
     let state_safe = rt.state_safe.clone();
     // 启动下发结果（T303，加法字段）：由 daemon 自己记录，见 crates/daemon/src/startup_apply.rs。
     let startup_apply = sources.startup_apply.clone();
+    // 引擎方案看门狗（T318x，加法字段）：本进程最近一轮检查的结论，见 crates/daemon/src/plan_watch.rs。
+    let plan_watch = sources.plan_watch.clone();
 
     json!({
         "ok": true,
@@ -518,6 +525,9 @@ fn aggregate_at(sources: &StatusSources<'_>, now: SystemTime) -> Value {
         // ok=false+skipped=true = 按开关/草稿主动跳过；ok=false+skipped=false = 失败（reason 是真实原因，
         // daemon 继续服务）；ok=null = 还没跑出结论（还在等 host link）。
         "startup_apply": startup_apply,
+        // 引擎方案看门狗（T318x，加法字段）：in_sync=true 表示引擎此刻跑的正是 daemon 最后一次
+        // 成功下发的方案；phase=offline/deferred/failed 时 detail 里有真实原因（不编状态）。
+        "plan_watch": plan_watch,
         "host_link": {
             "connected": connected,
             "mode": mode,
@@ -798,6 +808,7 @@ pub(crate) fn internal_failure_body(state: &DaemonState, message: &str) -> Value
         reason: format!("status aggregation task failed: {message}"),
     };
     let startup_apply = state.startup_apply_status();
+    let plan_watch = state.plan_watch_status();
     aggregate_at(
         &StatusSources {
             bind: state.bind(),
@@ -809,6 +820,7 @@ pub(crate) fn internal_failure_body(state: &DaemonState, message: &str) -> Value
             target: state.host_link().target(),
             link: &link,
             startup_apply: &startup_apply,
+            plan_watch: &plan_watch,
         },
         SystemTime::now(),
     )
@@ -1831,6 +1843,7 @@ mod tests {
     ) -> Value {
         let engine = test_engine();
         let startup_apply = crate::startup_apply::not_run_json();
+        let plan_watch = crate::plan_watch::WatchStatus::not_started().to_json();
         aggregate_at(
             &StatusSources {
                 bind: test_bind(),
@@ -1842,6 +1855,7 @@ mod tests {
                 target,
                 link,
                 startup_apply: &startup_apply,
+                plan_watch: &plan_watch,
             },
             now,
         )
@@ -2113,6 +2127,8 @@ mod tests {
             "ok",
             "output",
             "plan",
+            // T318x：引擎方案看门狗（加法字段；phase/in_sync 说明引擎跑的是不是 model 的方案）。
+            "plan_watch",
             "ptp",
             "readback",
             "reasons",
