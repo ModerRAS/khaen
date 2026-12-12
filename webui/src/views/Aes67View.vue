@@ -1305,10 +1305,18 @@ const applyDisabledReason = computed<string | null>(() => {
                   <span class="k-mono"> {{ cellLabel(item.delta) }}</span>
                   <span class="k-dim">
                     · {{ t('aes67Page.bufferCause') }}: {{ cellLabel(item.cause) }}
+                    · {{ t('aes67Page.bufferDeficit') }}: {{ cellLabel(item.deficit) }}
+                    · {{ t('aes67Page.bufferFloor') }}: {{ cellLabel(item.floor) }}
                     · {{ cellLabel(item.at) }}
                   </span>
                   <div v-if="item.cause.kind === 'missing' && item.cause.reason !== null" class="k-small k-dim cell-reason">
                     {{ item.cause.reason }}
+                  </div>
+                  <div v-if="item.deficit.kind === 'missing' && item.deficit.reason !== null" class="k-small k-dim cell-reason">
+                    {{ item.deficit.reason }}
+                  </div>
+                  <div v-if="item.floor.kind === 'missing' && item.floor.reason !== null" class="k-small k-dim cell-reason">
+                    {{ item.floor.reason }}
                   </div>
                 </div>
                 <div v-if="row.adjustments.length > visibleAdjustments(row)" class="k-small k-dim">

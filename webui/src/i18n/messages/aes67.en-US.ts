@@ -157,6 +157,8 @@ export default {
     bufferCauseDeficitRaise: 'late deficit -> raise buffer',
     bufferCauseDrainAfterStable: 'drain after a stable window',
     bufferCauseFloorGuard: 'floor guard (no decrease)',
+    bufferDeficit: 'Decision deficit',
+    bufferFloor: 'Failure-memory floor',
     bufferUnderruns: 'Underruns',
     bufferUnderrunsAfterDecrease: 'Underruns after decrease',
     bufferAlignment: 'Cross-stream alignment',

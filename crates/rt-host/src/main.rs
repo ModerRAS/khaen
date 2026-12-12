@@ -1095,6 +1095,8 @@ mod app {
     // T311b：host 交出了到达时刻与无锁快照（`AdaptiveSnapshot`），于是 probe / 最近调整 /
     // underruns_after_decrease 都变成真值；仍然 null 的只剩「这条链上根本不存在的数据」
     // （alignment / not_due / skips），它们的 reason 常量就是答案的一部分。
+    // T311d：调整记录补上 host `AdjustmentRecord` 本来就有的 cause / deficit_frames /
+    // floor_frames（三列「为什么调」）；快照在的时候它们恒有真值，所以这里不需要原因字段。
 
     /// `probe` 为 null 的原因（快照在，但还没有任何到达样本）。
     pub(crate) const INPUT_PROBE_ABSENT_REASON: &str =
@@ -1141,6 +1143,13 @@ mod app {
         pub after_frames: u64,
         /// 原因（`startup` | `raise` | `lower`）。
         pub reason: &'static str,
+        /// 控制器原因（`underrun_raise` | `deficit_raise` | `drain_after_stable` |
+        /// `floor_guard`）：回答「为什么是这个目标值」，与 `reason`（方向）语义不同。
+        pub cause: &'static str,
+        /// 本次决策依据的缺口估计（帧；抬升 = 迟到峰值推出的 needed，下调 = 最近窗口的 needed）。
+        pub deficit_frames: u64,
+        /// 本次决策时的失败记忆下限（帧；0 = 还没有欠载证据）。
+        pub floor_frames: u64,
         /// 决策时刻（ns；与收包到达时刻同一个单调钟）。
         pub at_ns: u64,
     }
@@ -1184,6 +1193,17 @@ mod app {
         }
     }
 
+    /// 控制器原因 → 稳定字符串（与 `input_buffers[].adjustments[].cause` 契约一致）。
+    ///
+    /// 直接转发 host 的 [khaen_host::input_latency::AdaptiveCause::as_str]：状态文件里的
+    /// `cause` 与 `AdaptiveSnapshot::last_decision` 必须是同一套稳定名字，否则同一件事
+    /// 在两处会各说一套；这里不再手写一份映射表（那正是会漂的地方）。
+    pub(crate) fn adaptive_cause_name(
+        cause: khaen_host::input_latency::AdaptiveCause,
+    ) -> &'static str {
+        cause.as_str()
+    }
+
     /// host 自适应快照 → 渲染视图（纯读；除 ≤16 条记录的小 Vec 外不分配）。
     pub(crate) fn input_buffer_view(
         snapshot: &khaen_host::aes67_input::AdaptiveSnapshot,
@@ -1206,6 +1226,9 @@ mod app {
                     before_frames: record.before_frames,
                     after_frames: record.after_frames,
                     reason: adjustment_reason_name(record.reason),
+                    cause: adaptive_cause_name(record.cause),
+                    deficit_frames: record.deficit_frames,
+                    floor_frames: record.floor_frames,
                     at_ns: record.at_ns,
                 })
                 .collect(),
@@ -1297,6 +1320,11 @@ mod app {
                                     "before_frames": record.before_frames,
                                     "after_frames": record.after_frames,
                                     "reason": record.reason,
+                                    // 控制器原因 + 决策依据（T311d）：逐条真值，不让读方从
+                                    // reason 反推（reason 是方向，cause 是证据）。
+                                    "cause": record.cause,
+                                    "deficit_frames": record.deficit_frames,
+                                    "floor_frames": record.floor_frames,
                                     "at_ns": record.at_ns,
                                 })
                             })
@@ -2601,9 +2629,11 @@ mod tests {
         );
     }
 
-    /// adaptive 开、有 1 次调整、probe 有样本：三个"以前拿不到"的字段全变真值。
+    /// adaptive 开、有 2 次调整（欠载抬升 + 迟到缺口抬升）、probe 有样本：
+    /// T311b/T311d 里"以前拿不到"的六个字段全变真值。
     ///
-    /// 这段 JSON 就是给前端看的样例（真实字段名/类型）。
+    /// 这段 JSON 就是给前端看的样例（真实字段名/类型；数值取自 128 帧块、margin 2 块的
+    /// 控制器实际路径：欠载证据把 floor 抬到 448，随后迟到峰值把目标抬到缺口 512）。
     #[test]
     fn input_buffers_adaptive_stream_reports_probe_and_adjustments() {
         let ids = vec![app::InputStreamId {
@@ -2611,25 +2641,39 @@ mod tests {
         }];
         let views = vec![{
             let mut view = adaptive_view(
-                288,
+                512,
                 false,
                 Some(app::ProbePeekView {
                     min_ms: -0.5,
                     max_ms: 1.25,
                     samples: 42,
                 }),
-                vec![app::AdjustmentView {
-                    before_frames: 192,
-                    after_frames: 288,
-                    reason: "raise",
-                    at_ns: 3_000_000_000,
-                }],
+                vec![
+                    app::AdjustmentView {
+                        before_frames: 192,
+                        after_frames: 448,
+                        reason: "raise",
+                        cause: "underrun_raise",
+                        deficit_frames: 384,
+                        floor_frames: 448,
+                        at_ns: 3_000_000_000,
+                    },
+                    app::AdjustmentView {
+                        before_frames: 448,
+                        after_frames: 512,
+                        reason: "raise",
+                        cause: "deficit_raise",
+                        deficit_frames: 512,
+                        floor_frames: 448,
+                        at_ns: 9_000_000_000,
+                    },
+                ],
             );
             view.underruns_after_decrease = 2;
             view
         }];
         let doc = app::render_input_buffers(
-            &[adaptive_stats(288, false, 1)],
+            &[adaptive_stats(512, false, 2)],
             Some(&buffers(&ids, &views)),
             48_000,
         );
@@ -2638,25 +2682,38 @@ mod tests {
         assert_eq!(entry["mode"], serde_json::json!("adaptive"));
         assert_eq!(entry["mode_source"], serde_json::json!("config"));
         assert_eq!(entry["starting"], serde_json::json!(false));
-        assert_eq!(entry["latency_frames"], serde_json::json!(288));
-        assert_eq!(
-            entry["target_ms"],
-            serde_json::json!(6.0),
-            "288 帧 @48k = 6 ms"
+        assert_eq!(entry["latency_frames"], serde_json::json!(512));
+        // 512 帧 @48k = 10.666… ms：与 rt-host 自己算的公式对得上，不硬编码小数位。
+        let expected_ms = 512.0_f64 * 1000.0 / 48_000.0;
+        assert!(
+            (entry["target_ms"].as_f64().expect("number") - expected_ms).abs() < 1e-9,
+            "target_ms 必须是 latency_frames * 1000 / plan_rate"
         );
         // probe：真值 + 原因为 null。
         assert_eq!(entry["probe"]["min_ms"], serde_json::json!(-0.5));
         assert_eq!(entry["probe"]["max_ms"], serde_json::json!(1.25));
         assert_eq!(entry["probe"]["samples"], serde_json::json!(42));
         assert!(entry["probe_reason"].is_null());
-        // 最近调整：逐条真值（before/after/reason/at_ns），不是计数。
-        assert_eq!(entry["adjustments_count"], serde_json::json!(1));
+        // 最近调整：逐条真值（before/after/reason/cause/deficit/floor/at_ns），不是计数。
+        assert_eq!(entry["adjustments_count"], serde_json::json!(2));
         assert!(entry["adjustments_reason"].is_null());
-        let record = &entry["adjustments"][0];
-        assert_eq!(record["before_frames"], serde_json::json!(192));
-        assert_eq!(record["after_frames"], serde_json::json!(288));
-        assert_eq!(record["reason"], serde_json::json!("raise"));
-        assert_eq!(record["at_ns"], serde_json::json!(3_000_000_000u64));
+        let first = &entry["adjustments"][0];
+        assert_eq!(first["before_frames"], serde_json::json!(192));
+        assert_eq!(first["after_frames"], serde_json::json!(448));
+        assert_eq!(first["reason"], serde_json::json!("raise"));
+        // T311d：控制器原因 + 决策依据（host AdjustmentRecord 的真值，不靠 reason 反推）。
+        assert_eq!(first["cause"], serde_json::json!("underrun_raise"));
+        assert_eq!(first["deficit_frames"], serde_json::json!(384));
+        assert_eq!(first["floor_frames"], serde_json::json!(448));
+        assert_eq!(first["at_ns"], serde_json::json!(3_000_000_000u64));
+        let second = &entry["adjustments"][1];
+        assert_eq!(second["before_frames"], serde_json::json!(448));
+        assert_eq!(second["after_frames"], serde_json::json!(512));
+        assert_eq!(second["reason"], serde_json::json!("raise"));
+        assert_eq!(second["cause"], serde_json::json!("deficit_raise"));
+        assert_eq!(second["deficit_frames"], serde_json::json!(512));
+        assert_eq!(second["floor_frames"], serde_json::json!(448));
+        assert_eq!(second["at_ns"], serde_json::json!(9_000_000_000u64));
         // 下调后欠载：真值。
         assert_eq!(
             entry["counters"]["underruns_after_decrease"],
@@ -2877,6 +2934,31 @@ mod tests {
         assert_eq!(app::adjustment_reason_name(Reason::Startup), "startup");
         assert_eq!(app::adjustment_reason_name(Reason::Raise), "raise");
         assert_eq!(app::adjustment_reason_name(Reason::Lower), "lower");
+    }
+
+    /// 控制器原因（T311d）的稳定字符串（与 host `AdaptiveCause::as_str` 一一对应）。
+    ///
+    /// 这四句就是前端 "控制器原因" 那列的机读契约：改名字等于改接口，必须同时改 host
+    /// 的 `AdaptiveCause::as_str`（本函数只转发，不维护第二份映射表）。
+    #[test]
+    fn adaptive_cause_names_are_stable() {
+        use khaen_host::input_latency::AdaptiveCause;
+        assert_eq!(
+            app::adaptive_cause_name(AdaptiveCause::UnderrunRaise),
+            "underrun_raise"
+        );
+        assert_eq!(
+            app::adaptive_cause_name(AdaptiveCause::DeficitRaise),
+            "deficit_raise"
+        );
+        assert_eq!(
+            app::adaptive_cause_name(AdaptiveCause::DrainAfterStable),
+            "drain_after_stable"
+        );
+        assert_eq!(
+            app::adaptive_cause_name(AdaptiveCause::FloorGuard),
+            "floor_guard"
+        );
     }
 
     /// host 快照 → 视图的映射（用真实的 `AdaptiveSnapshotCell` 快照，不手搓数据）。

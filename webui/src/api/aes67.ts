@@ -607,8 +607,10 @@ export interface Aes67BufferProbe {
 /**
  * 一次自适应调整。
  *
- * cause / deficit_frames / floor_frames 目前恒为 null：rt-host 状态文件只落
- * before/after/reason/at_ns，它们的 *_reason 写明为什么没有（不许从 reason 反推 cause）。
+ * before/after/reason 是方向；cause（控制器原因）、deficit_frames（决策依据的缺口）、
+ * floor_frames（失败记忆下限）是 rt-host 状态文件里的真值（T311d 起落盘）。只有旧
+ * rt-host（升级前写入的状态文件）没落那三列时才是 null，并配 *_reason 说明为什么没有
+ * （不许从 reason 反推 cause）。
  * at_ns 是**单调钟**时刻，不是墙钟：只能用来算两条记录之间的先后/间隔。
  */
 export interface Aes67BufferAdjustment {

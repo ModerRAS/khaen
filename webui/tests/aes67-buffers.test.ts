@@ -179,7 +179,7 @@ test('a configured stream without live data still renders rows (settings-only) a
 
 /* --------------------------------------------------------------- 调整记录 */
 
-test('adjustment rows carry reason, before/after frames + ms, cause and monotonic time', () => {
+test('adjustment rows carry reason, before/after frames + ms, cause, deficit/floor and monotonic time', () => {
   const stream = liveStream({
     adjustments_count: 3,
     adjustments: [
@@ -188,12 +188,13 @@ test('adjustment rows carry reason, before/after frames + ms, cause and monotoni
         after_frames: 288,
         reason: 'raise',
         at_ns: 3_000_000_000,
+        // 旧 rt-host（T311d 之前）没落这三列：null + 后端原因原文，UI 原样显示。
         cause: null,
-        cause_reason: 'the rt-host status file does not persist cause',
+        cause_reason: 'the running rt-host predates the T311d adjustment-record fields',
         deficit_frames: null,
-        deficit_frames_reason: 'not persisted',
+        deficit_frames_reason: 'the running rt-host predates the T311d adjustment-record fields',
         floor_frames: null,
-        floor_frames_reason: 'not persisted'
+        floor_frames_reason: 'the running rt-host predates the T311d adjustment-record fields'
       },
       {
         before_frames: 288,
@@ -240,9 +241,9 @@ test('adjustment rows carry reason, before/after frames + ms, cause and monotoni
   assert.deepEqual(first.delta, { kind: 'value', text: '192 -> 288 frames (4.00 -> 6.00 ms)' })
   assert.equal(first.beforeMs, 4)
   assert.equal(first.afterMs, 6)
-  // cause 在上游没有落盘：显示"无数据"+ 后端原因（不从 reason 反推）
+  // 旧 rt-host 没落 cause：显示"无数据"+ 后端原因（不从 reason 反推）
   assert.equal(first.cause.kind, 'missing')
-  assert.match(String(first.cause.kind === 'missing' ? first.cause.reason : ''), /does not persist cause/)
+  assert.match(String(first.cause.kind === 'missing' ? first.cause.reason : ''), /predates the T311d/)
   // 单调钟只能给相对间隔：-7.50 s = 距最新一条
   assert.deepEqual(first.at, { kind: 'value', text: '-7.50 s' })
 
@@ -251,6 +252,102 @@ test('adjustment rows carry reason, before/after frames + ms, cause and monotoni
     kind: 'key',
     key: 'aes67Page.' + 'bufferCauseUnderrunRaise'
   })
+
+  // T311d：deficit/floor 是后端真值 -> 帧 + 毫秒（采样率由这一路 192 帧 / 4 ms 反解）。
+  assert.deepEqual(row.adjustments[1].deficit, { kind: 'value', text: '384 frames (8.00 ms)' })
+  assert.deepEqual(row.adjustments[1].floor, { kind: 'value', text: '320 frames (6.67 ms)' })
+  // 上游没有这两列：missing + 后端原因（绝不填 0）。
+  assert.equal(row.adjustments[0].deficit.kind, 'missing')
+  assert.match(
+    String(row.adjustments[0].deficit.kind === 'missing' ? row.adjustments[0].deficit.reason : ''),
+    /predates the T311d/
+  )
+  assert.equal(row.adjustments[0].floor.kind, 'missing')
+  assert.match(
+    String(row.adjustments[0].floor.kind === 'missing' ? row.adjustments[0].floor.reason : ''),
+    /predates the T311d/
+  )
+  // 没有原因的 null 就是 missing + reason=null（UI 显示「无数据」，不编原因）。
+  assert.deepEqual(row.adjustments[2].deficit, { kind: 'missing', reason: null })
+  assert.deepEqual(row.adjustments[2].floor, { kind: 'missing', reason: null })
+})
+
+test('deficit/floor keep the real zero and never guess a sample rate', () => {
+  const zerosAndMissing = liveStream({
+    adjustments_count: 2,
+    adjustments: [
+      {
+        before_frames: 192,
+        after_frames: 448,
+        reason: 'raise',
+        at_ns: 3_000_000_000,
+        cause: 'underrun_raise',
+        cause_reason: null,
+        deficit_frames: 384,
+        deficit_frames_reason: null,
+        // floor=0 是「还没有欠载证据」这个事实，不是缺失。
+        floor_frames: 0,
+        floor_frames_reason: null
+      },
+      {
+        before_frames: 448,
+        after_frames: 512,
+        reason: 'raise',
+        at_ns: 9_000_000_000,
+        cause: 'deficit_raise',
+        cause_reason: null,
+        deficit_frames: null,
+        deficit_frames_reason: 'the running rt-host predates the T311d adjustment-record fields',
+        floor_frames: null,
+        floor_frames_reason: 'the running rt-host predates the T311d adjustment-record fields'
+      }
+    ]
+  })
+  const row = bufferRow(zerosAndMissing, streamSettings('adaptive'), {
+    index: 0,
+    settingsIndex: 0,
+    liveIndex: 0
+  })
+  assert.deepEqual(row.adjustments[0].deficit, { kind: 'value', text: '384 frames (8.00 ms)' })
+  assert.deepEqual(row.adjustments[0].floor, { kind: 'value', text: '0 frames (0.00 ms)' })
+  assert.equal(row.adjustments[1].deficit.kind, 'missing')
+  assert.match(
+    String(row.adjustments[1].deficit.kind === 'missing' ? row.adjustments[1].deficit.reason : ''),
+    /predates the T311d/
+  )
+  assert.equal(row.adjustments[1].floor.kind, 'missing')
+
+  // 采样率未知（latency_frames / target_ms 都拿不到）：只显示帧，不假定 48 kHz。
+  const noRate = liveStream({
+    latency_frames: null,
+    latency_frames_reason: 'input_buffers[0].latency_frames is missing',
+    target_ms: null,
+    target_ms_reason: 'input_buffers[0].target_ms is missing',
+    adjustments_count: 1,
+    adjustments: [
+      {
+        before_frames: 192,
+        after_frames: 448,
+        reason: 'raise',
+        at_ns: 3_000_000_000,
+        cause: 'underrun_raise',
+        cause_reason: null,
+        deficit_frames: 384,
+        deficit_frames_reason: null,
+        floor_frames: 448,
+        floor_frames_reason: null
+      }
+    ]
+  })
+  assert.equal(streamSampleRate(noRate), null)
+  const noRateRow = bufferRow(noRate, streamSettings('adaptive'), {
+    index: 0,
+    settingsIndex: 0,
+    liveIndex: 0
+  })
+  assert.deepEqual(noRateRow.adjustments[0].deficit, { kind: 'value', text: '384 frames' })
+  assert.deepEqual(noRateRow.adjustments[0].floor, { kind: 'value', text: '448 frames' })
+  assert.deepEqual(noRateRow.adjustments[0].delta, { kind: 'value', text: '192 -> 448 frames' })
 })
 
 /* ------------------------------------------------------------ mode 切换 */

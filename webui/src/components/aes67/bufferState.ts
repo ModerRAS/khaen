@@ -36,7 +36,11 @@ const ADJUST_REASON_KEYS: Record<string, string> = {
   lower: 'aes67Page.bufferAdjustReasonLower'
 }
 
-/** 已知的控制器 cause（host AdaptiveCause；rt-host 状态文件暂时不落这个字段）。 */
+/**
+ * 已知的控制器 cause（host `AdaptiveCause`；T311d 起 rt-host 状态文件会落这个字段）。
+ *
+ * 未知 cause（上游加了新枚举）原样显示机读字符串，不猜文案、不吞掉。
+ */
 const ADJUST_CAUSE_KEYS: Record<string, string> = {
   underrun_raise: 'aes67Page.bufferCauseUnderrunRaise',
   deficit_raise: 'aes67Page.bufferCauseDeficitRaise',
@@ -75,6 +79,24 @@ export function framesToMs(frames: number | null, sampleRateHz: number | null): 
 }
 
 /**
+ * 帧数单元格：帧 + 毫秒（帧是后端真值，毫秒由这一路自己的采样率换算）。
+ *
+ * 采样率未知时只显示帧——不假定 48 kHz，也不把 null 变成 0；
+ * null 一律 missing + 后端原因（deficit/floor 缺失时正是这样）。
+ */
+export function framesWithMsCell(
+  frames: number | null,
+  sampleRateHz: number | null,
+  reason: string | null
+): BufferCell {
+  if (frames === null) return missingCell(reason)
+  const ms = framesToMs(frames, sampleRateHz)
+  return valueCell(
+    ms === null ? String(frames) + ' frames' : String(frames) + ' frames (' + ms.toFixed(2) + ' ms)'
+  )
+}
+
+/**
  * 从这一路自己的 target_ms / latency_frames 反解采样率。
  *
  * rt-host 的 target_ms 就是 latency_frames * 1000 / plan_rate 算出来的，所以两个真值同时存在
@@ -110,6 +132,10 @@ export interface BufferAdjustmentRow {
   delta: BufferCell
   /** 控制器 cause：已知 cause 走 key、未知非空串原样显示、null 显示原因。 */
   cause: BufferCell
+  /** 本次决策依据的缺口（帧 + 毫秒；null 显示后端原因，不填 0）。 */
+  deficit: BufferCell
+  /** 失败记忆下限（帧 + 毫秒；0 是「还没有欠载证据」这个事实，不是缺失）。 */
+  floor: BufferCell
   /** 时刻：相对最新一条的间隔（单调钟）；最新一条显示「最新」；拿不到显示原因。 */
   at: BufferCell
 }
@@ -252,6 +278,8 @@ export function bufferRow(
         afterMs: framesToMs(item.after_frames, sampleRate),
         delta: deltaCell(item.before_frames, item.after_frames, sampleRate),
         cause: causeCell(item),
+        deficit: framesWithMsCell(item.deficit_frames, sampleRate, item.deficit_frames_reason),
+        floor: framesWithMsCell(item.floor_frames, sampleRate, item.floor_frames_reason),
         at: atCell(item, newestNs, fieldReason(live, 'adjustments[' + String(index) + '].at_ns'))
       })
     })

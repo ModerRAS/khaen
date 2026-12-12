@@ -25,7 +25,9 @@ const STATUS_FILE: &str = r#"{
             "alignment": null,
             "alignment_reason": "PTP is NOT_WIRED in this build",
             "adjustments": [
-                {"before_frames": 192, "after_frames": 256, "reason": "raise", "at_ns": 1000}
+                {"before_frames": 192, "after_frames": 448, "reason": "raise",
+                 "cause": "underrun_raise", "deficit_frames": 384, "floor_frames": 448,
+                 "at_ns": 1000}
             ],
             "adjustments_count": 1,
             "adjustments_reason": null,
@@ -90,11 +92,16 @@ async fn input_buffers_endpoint_reports_per_stream_live_state() {
     assert_eq!(streams[0]["probe"]["samples"], json!(120));
     assert_eq!(streams[0]["adjustments_count"], json!(1));
     assert_eq!(streams[0]["adjustments"][0]["reason"], json!("raise"));
-    // cause 在 rt-host 状态文件里没有落盘：null + 原因（不从 reason 反推）。
-    assert_eq!(streams[0]["adjustments"][0]["cause"], Value::Null);
-    assert!(streams[0]["adjustments"][0]["cause_reason"]
-        .as_str()
-        .is_some_and(|reason| reason.contains("cause")));
+    // T311d：三列「为什么调」由 rt-host 落盘，daemon 原样透传（不从 reason 反推）。
+    assert_eq!(
+        streams[0]["adjustments"][0]["cause"],
+        json!("underrun_raise")
+    );
+    assert!(streams[0]["adjustments"][0]["cause_reason"].is_null());
+    assert_eq!(streams[0]["adjustments"][0]["deficit_frames"], json!(384));
+    assert!(streams[0]["adjustments"][0]["deficit_frames_reason"].is_null());
+    assert_eq!(streams[0]["adjustments"][0]["floor_frames"], json!(448));
+    assert!(streams[0]["adjustments"][0]["floor_frames_reason"].is_null());
     assert_eq!(streams[0]["counters"]["underruns"], json!(1));
     assert_eq!(streams[1]["mode"], json!("fixed"));
     assert_eq!(streams[1]["adjustments"], json!([]));

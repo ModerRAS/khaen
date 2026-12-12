@@ -157,6 +157,8 @@ export default {
     bufferCauseDeficitRaise: '迟到缺口 → 增大缓冲',
     bufferCauseDrainAfterStable: '稳定后回收缓冲',
     bufferCauseFloorGuard: '下限保护（不下降）',
+    bufferDeficit: '决策缺口',
+    bufferFloor: '失败记忆下限',
     bufferUnderruns: '欠载',
     bufferUnderrunsAfterDecrease: '下调后欠载',
     bufferAlignment: '跨流对齐',

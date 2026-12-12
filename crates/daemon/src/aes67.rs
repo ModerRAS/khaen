@@ -80,12 +80,15 @@ const INPUT_BUFFERS_EMPTY_REASON: &str = "the rt-host status file (khaen-rt-stat
 const INPUT_MODE_ABSENT_REASON: &str = "the rt-host status file (khaen-rt-status/v1) does not report input_mode (older rt-host?): whether this data plane receives AES67 or ALSA capture is unknown";
 /// `alignment` 在整条链上都没有数据来源时的兜底原因（正常由 rt-host 的 `alignment_reason` 覆盖）。
 const INPUT_ALIGNMENT_ABSENT_REASON: &str = "cross-stream alignment needs per-stream SDP ts-refclk/mediaclk plus a locked PTP clock; this build reports neither, so no alignment group is invented";
-/// `adjustments[].cause` 恒 null 的原因（`write_status_file` 不落这个字段）。
-pub const INPUT_ADJUSTMENT_CAUSE_REASON: &str = "the rt-host status file (khaen-rt-status/v1) renders input_buffers[].adjustments[] with before_frames/after_frames/reason/at_ns only: the controller's cause (underrun_raise|deficit_raise|drain_after_stable|floor_guard) lives in the host AdjustmentRecord but write_status_file does not persist it, so cause is null instead of being inferred from reason";
-/// `adjustments[].deficit_frames` 恒 null 的原因。
-pub const INPUT_ADJUSTMENT_DEFICIT_REASON: &str = "the rt-host status file (khaen-rt-status/v1) does not persist the adjustment record's deficit_frames (the controller's late-evidence bound); deficit_frames is null instead of being derived";
-/// `adjustments[].floor_frames` 恒 null 的原因。
-pub const INPUT_ADJUSTMENT_FLOOR_REASON: &str = "the rt-host status file (khaen-rt-status/v1) does not persist the adaptation floor (floor_frames = target + margin remembered from the last underrun evidence); floor_frames is null instead of being guessed";
+/// `adjustments[].cause` 为 null 的原因（旧 rt-host / 部分记录没落这个字段）。
+///
+/// T311d 之后 rt-host 会写 `cause`；这句话只描述「字段不在」的诚实情况（升级前写入的
+/// 状态文件、或一条被截断的记录），不是当前数据面的常态。
+pub const INPUT_ADJUSTMENT_CAUSE_REASON: &str = "the rt-host status file (khaen-rt-status/v1) does not report this adjustment record's cause (underrun_raise|deficit_raise|drain_after_stable|floor_guard): the running rt-host predates the T311d adjustment-record fields (or wrote a partial record), so cause is null instead of being inferred from reason";
+/// `adjustments[].deficit_frames` 为 null 的原因（同上：字段缺失，不是当前常态）。
+pub const INPUT_ADJUSTMENT_DEFICIT_REASON: &str = "the rt-host status file (khaen-rt-status/v1) does not report this adjustment record's deficit_frames (the controller's late-evidence bound): the running rt-host predates the T311d adjustment-record fields (or wrote a partial record), so deficit_frames is null instead of being derived";
+/// `adjustments[].floor_frames` 为 null 的原因（同上：字段缺失，不是当前常态）。
+pub const INPUT_ADJUSTMENT_FLOOR_REASON: &str = "the rt-host status file (khaen-rt-status/v1) does not report this adjustment record's floor_frames (failure memory = the target at the last underrun evidence plus margin): the running rt-host predates the T311d adjustment-record fields (or wrote a partial record), so floor_frames is null instead of being guessed";
 /// 数据面为什么必须重启才认缓冲设置（PUT 回执与 docs/API.md §5.6 共用同一段说明）。
 pub const INPUT_BUFFER_RESTART_REASON: &str = "the buffer mode (fixed|adaptive) and latency_ms are read when rt-host builds its AES67 input bus at startup: saving the settings file does not change the running data plane, and multi-stream input hot reconfigure is not implemented (docs/API.md §5.6)";
 
@@ -662,10 +665,93 @@ fn join_reasons(reasons: &Map<String, Value>) -> String {
     parts.join("; ")
 }
 
+/// 调整记录的某个「为什么调」字段为 null 的原因。
+///
+/// 字段本身缺失（旧 rt-host 没落这个字段）用稳定原因 `absent`；字段在但值不可用
+/// （空串 / 类型不符）用 `take_*` 已经记下的那句具体原因，并把同一句话写回 reasons
+/// 映射——这样 `streams[].reasons` 与 `adjustments[].*_reason` 说的是同一件事。
+fn adjustment_null_reason(
+    object: &Map<String, Value>,
+    key: &str,
+    reasons: &mut Map<String, Value>,
+    absent: &str,
+) -> String {
+    let text = match object.get(key) {
+        None | Some(Value::Null) => absent.to_string(),
+        Some(_) => reasons
+            .get(key)
+            .and_then(Value::as_str)
+            .map_or_else(|| absent.to_string(), str::to_string),
+    };
+    record_reason(reasons, key, text.clone());
+    text
+}
+
+/// 调整记录的控制器原因：只认非空字符串。
+///
+/// 不校验四种枚举值（`underrun_raise`/`deficit_raise`/`drain_after_stable`/
+/// `floor_guard`）：枚举契约属于 rt-host 的 `AdaptiveCause::as_str`，这里只做类型判断；
+/// 未知字符串原样透传，读方（webui）对未知 cause 会原样显示而不是猜。
+fn take_adjustment_cause(
+    object: &Map<String, Value>,
+    path: &str,
+    reasons: &mut Map<String, Value>,
+) -> (Value, Value) {
+    let cause = take_string(object, "cause", path, reasons);
+    let cause = match cause.as_str() {
+        Some("") => {
+            record_reason(
+                reasons,
+                "cause",
+                format!(
+                    "{path} is an empty string in the rt-host status file, expected underrun_raise|deficit_raise|drain_after_stable|floor_guard, so cause is null instead of being guessed"
+                ),
+            );
+            Value::Null
+        }
+        _ => cause,
+    };
+    let reason = if cause.is_null() {
+        json!(prefer_upstream_reason(
+            object,
+            "cause_reason",
+            adjustment_null_reason(object, "cause", reasons, INPUT_ADJUSTMENT_CAUSE_REASON),
+        ))
+    } else {
+        Value::Null
+    };
+    (cause, reason)
+}
+
+/// 调整记录的帧数字段（deficit_frames / floor_frames）：只认非负整数
+/// （负数 / 小数 / 字符串都算类型不符，不截断、不取整）。
+///
+/// 返回 (值, `*_reason`)；原因规则同 [take_adjustment_cause]。
+fn take_adjustment_frames(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+    absent: &str,
+    reasons: &mut Map<String, Value>,
+) -> (Value, Value) {
+    let value = take_u64(object, key, path, reasons);
+    let reason = if value.is_null() {
+        json!(prefer_upstream_reason(
+            object,
+            &format!("{key}_reason"),
+            adjustment_null_reason(object, key, reasons, absent),
+        ))
+    } else {
+        Value::Null
+    };
+    (value, reason)
+}
+
 /// 一次自适应调整 -> JSON。
 ///
-/// cause/deficit_frames/floor_frames 在 rt-host 的 write_status_file 里没有落盘：这里给
-/// null + 固定原因（上游补齐字段后自然变成真值，读方不必改）。
+/// cause / deficit_frames / floor_frames 由 rt-host 的 write_status_file 落盘（T311d）：
+/// 有真值原样透传；旧 rt-host（或部分记录）没有这三项时仍给 null + 具体原因，
+/// **不从 reason 反推 cause、不把缺口/下限算出来**。
 fn adjustment_json(
     record: &Value,
     stream_index: usize,
@@ -707,42 +793,33 @@ fn adjustment_json(
     );
     let reason = take_string(object, "reason", &format!("{root}.reason"), reasons);
     let at_ns = take_u64(object, "at_ns", &format!("{root}.at_ns"), reasons);
-    // 下面三项上游现在不写；将来写就原样透传（不校验枚举，契约由上游负责）。
-    let cause = match object.get("cause") {
-        Some(Value::String(cause)) if !cause.is_empty() => json!(cause),
-        _ => Value::Null,
-    };
-    let deficit_frames = match object.get("deficit_frames") {
-        Some(Value::Number(number)) => number.as_u64().map_or(Value::Null, |value| json!(value)),
-        _ => Value::Null,
-    };
-    let floor_frames = match object.get("floor_frames") {
-        Some(Value::Number(number)) => number.as_u64().map_or(Value::Null, |value| json!(value)),
-        _ => Value::Null,
-    };
+    // 「为什么调」三列（T311d）：rt-host 现在会落盘，读到真值就原样透传。
+    let (cause, cause_reason) = take_adjustment_cause(object, &format!("{root}.cause"), reasons);
+    let (deficit_frames, deficit_frames_reason) = take_adjustment_frames(
+        object,
+        "deficit_frames",
+        &format!("{root}.deficit_frames"),
+        INPUT_ADJUSTMENT_DEFICIT_REASON,
+        reasons,
+    );
+    let (floor_frames, floor_frames_reason) = take_adjustment_frames(
+        object,
+        "floor_frames",
+        &format!("{root}.floor_frames"),
+        INPUT_ADJUSTMENT_FLOOR_REASON,
+        reasons,
+    );
     json!({
         "before_frames": before_frames,
         "after_frames": after_frames,
         "reason": reason,
         "at_ns": at_ns,
         "cause": cause,
-        "cause_reason": if cause.is_null() {
-            json!(INPUT_ADJUSTMENT_CAUSE_REASON)
-        } else {
-            Value::Null
-        },
+        "cause_reason": cause_reason,
         "deficit_frames": deficit_frames,
-        "deficit_frames_reason": if deficit_frames.is_null() {
-            json!(INPUT_ADJUSTMENT_DEFICIT_REASON)
-        } else {
-            Value::Null
-        },
+        "deficit_frames_reason": deficit_frames_reason,
         "floor_frames": floor_frames,
-        "floor_frames_reason": if floor_frames.is_null() {
-            json!(INPUT_ADJUSTMENT_FLOOR_REASON)
-        } else {
-            Value::Null
-        },
+        "floor_frames_reason": floor_frames_reason,
     })
 }
 
@@ -1410,8 +1487,12 @@ mod tests {
                 "alignment": null,
                 "alignment_reason": "PTP is NOT_WIRED in this build",
                 "adjustments": [
-                    {"before_frames": 192, "after_frames": 288, "reason": "raise", "at_ns": 3000000000},
-                    {"before_frames": 288, "after_frames": 320, "reason": "lower", "at_ns": 9000000000}
+                    {"before_frames": 192, "after_frames": 448, "reason": "raise",
+                     "cause": "underrun_raise", "deficit_frames": 384, "floor_frames": 448,
+                     "at_ns": 3000000000},
+                    {"before_frames": 448, "after_frames": 512, "reason": "raise",
+                     "cause": "deficit_raise", "deficit_frames": 512, "floor_frames": 448,
+                     "at_ns": 9000000000}
                 ],
                 "adjustments_count": 2,
                 "adjustments_reason": null,
@@ -1492,26 +1573,31 @@ mod tests {
         assert_eq!(adaptive["probe"]["max_ms"], json!(1.25));
         assert_eq!(adaptive["probe"]["samples"], json!(42));
         assert!(adaptive["probe_reason"].is_null());
-        // 调整记录：before/after/reason/at_ns 真值；cause/deficit/floor 无数据源 -> null + 原因
+        // 调整记录：before/after/reason/cause/deficit/floor/at_ns 全是真值（T311d 起
+        // rt-host 落盘这三列），有值的地方 *_reason 必须是 null（有值就没有「为什么没有值」）。
         assert_eq!(adaptive["adjustments_count"], json!(2));
         assert!(adaptive["adjustments_reason"].is_null());
         let first = &adaptive["adjustments"][0];
         assert_eq!(first["before_frames"], json!(192));
-        assert_eq!(first["after_frames"], json!(288));
+        assert_eq!(first["after_frames"], json!(448));
         assert_eq!(first["reason"], json!("raise"));
         assert_eq!(first["at_ns"], json!(3_000_000_000u64));
-        assert_eq!(first["cause"], Value::Null);
-        assert_eq!(first["cause_reason"], json!(INPUT_ADJUSTMENT_CAUSE_REASON));
-        assert_eq!(first["deficit_frames"], Value::Null);
-        assert_eq!(
-            first["deficit_frames_reason"],
-            json!(INPUT_ADJUSTMENT_DEFICIT_REASON)
-        );
-        assert_eq!(first["floor_frames"], Value::Null);
-        assert_eq!(
-            first["floor_frames_reason"],
-            json!(INPUT_ADJUSTMENT_FLOOR_REASON)
-        );
+        assert_eq!(first["cause"], json!("underrun_raise"));
+        assert!(first["cause_reason"].is_null());
+        assert_eq!(first["deficit_frames"], json!(384));
+        assert!(first["deficit_frames_reason"].is_null());
+        assert_eq!(first["floor_frames"], json!(448));
+        assert!(first["floor_frames_reason"].is_null());
+        // 第二条记录带着自己的 cause（不是复制第一条的）。
+        let second = &adaptive["adjustments"][1];
+        assert_eq!(second["before_frames"], json!(448));
+        assert_eq!(second["after_frames"], json!(512));
+        assert_eq!(second["cause"], json!("deficit_raise"));
+        assert_eq!(second["deficit_frames"], json!(512));
+        assert_eq!(second["floor_frames"], json!(448));
+        assert!(second["cause_reason"].is_null());
+        // 有真值的字段不进 reasons 映射（reasons 只回答「哪些字段为什么是 null」）。
+        assert!(adaptive["reasons"].get("cause").is_none());
         // counters：underruns 真值；not_due/skips 透传上游原因，不填 0
         assert_eq!(adaptive["counters"]["underruns"], json!(3));
         assert_eq!(adaptive["counters"]["underruns_after_decrease"], json!(2));
@@ -1539,6 +1625,87 @@ mod tests {
         assert!(fixed["adjustments_reason"].is_null());
         // 缺字段（这里没给 mode_reason 之类）不会让整条流消失，缺的字段单独给原因。
         assert!(fixed["reasons"].is_object());
+    }
+
+    /// 旧 rt-host（T311d 之前）只落 before/after/reason/at_ns：三列必须是 null + 稳定原因，
+    /// 不许从 reason 反推 cause，也不许把 deficit/floor 算成 0。
+    #[test]
+    fn adjustments_without_cause_fields_are_null_with_reason() {
+        let dir = buffer_temp_dir("old-rt-host");
+        let mut old: Value = serde_json::from_str(STATUS_WITH_BUFFERS).expect("status fixture");
+        for record in old["input_buffers"][0]["adjustments"]
+            .as_array_mut()
+            .expect("adjustments array")
+        {
+            let object = record.as_object_mut().expect("record object");
+            object.remove("cause");
+            object.remove("deficit_frames");
+            object.remove("floor_frames");
+        }
+        let path = write_status(&dir, &serde_json::to_string(&old).expect("json"));
+        let body = compose_input_buffers(&path, std::time::SystemTime::now());
+
+        let first = &body["streams"][0]["adjustments"][0];
+        assert_eq!(first["cause"], Value::Null);
+        assert_eq!(first["cause_reason"], json!(INPUT_ADJUSTMENT_CAUSE_REASON));
+        assert_eq!(first["deficit_frames"], Value::Null);
+        assert_eq!(
+            first["deficit_frames_reason"],
+            json!(INPUT_ADJUSTMENT_DEFICIT_REASON)
+        );
+        assert_eq!(first["floor_frames"], Value::Null);
+        assert_eq!(
+            first["floor_frames_reason"],
+            json!(INPUT_ADJUSTMENT_FLOOR_REASON)
+        );
+        // 字段缺失只影响它自己：有真值的字段照给。
+        assert_eq!(first["before_frames"], json!(192));
+        assert_eq!(first["reason"], json!("raise"));
+        // 原因同时进 reasons 映射（键是字段名），读方一次能看全。
+        assert!(body["streams"][0]["reasons"]["cause"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("predates")));
+    }
+
+    /// 字段在但值不可用（类型不符 / 空串）：null + 具体原因，且不能冒充成「旧 rt-host」。
+    #[test]
+    fn adjustments_with_unusable_cause_fields_are_null_with_type_reason() {
+        let dir = buffer_temp_dir("bad-adjustment-fields");
+        let mut broken: Value = serde_json::from_str(STATUS_WITH_BUFFERS).expect("status fixture");
+        let records = broken["input_buffers"][0]["adjustments"]
+            .as_array_mut()
+            .expect("adjustments array");
+        records[0]["cause"] = json!(42);
+        records[0]["deficit_frames"] = json!(-1);
+        records[0]["floor_frames"] = json!(3.5);
+        records[1]["cause"] = json!("");
+        let path = write_status(&dir, &serde_json::to_string(&broken).expect("json"));
+        let body = compose_input_buffers(&path, std::time::SystemTime::now());
+
+        let first = &body["streams"][0]["adjustments"][0];
+        assert_eq!(first["cause"], Value::Null);
+        let cause_reason = first["cause_reason"].as_str().expect("cause reason");
+        assert!(cause_reason.contains("expected a string"), "{cause_reason}");
+        assert!(
+            !cause_reason.contains("predates"),
+            "类型不符不能说成旧 rt-host: {cause_reason}"
+        );
+        for field in ["deficit_frames", "floor_frames"] {
+            assert_eq!(first[field], Value::Null, "{field}");
+            let key = format!("{field}_reason");
+            let reason = first[key.as_str()].as_str().expect("frame reason");
+            assert!(
+                reason.contains("non-negative integer"),
+                "{field} 的原因必须点明类型要求: {reason}"
+            );
+        }
+
+        // 空串不是「没落盘」：借旧 rt-host 的文案就是编原因。
+        let second = &body["streams"][0]["adjustments"][1];
+        assert_eq!(second["cause"], Value::Null);
+        let empty_reason = second["cause_reason"].as_str().expect("cause reason");
+        assert!(empty_reason.contains("empty string"), "{empty_reason}");
+        assert!(!empty_reason.contains("predates"), "{empty_reason}");
     }
 
     #[test]
