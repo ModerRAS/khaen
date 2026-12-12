@@ -37,10 +37,150 @@ use khaen_host::supervisor::{
 use khaen_host::EngineConfig;
 use tokio::net::TcpListener;
 
+/// 命令行参数（T34）：只认 `--version` / `-V` / `--help` / `-h`。
+///
+/// 为什么必须有、而且必须在服务初始化之前：2026-12-13 实测——`khaen-daemon --version` 不被识别，
+/// 于是继续走完启动流程（tokio 运行时、监听 socket、后台线程），进程**挂在监听端口上不退出**；
+/// 设备上因此留下一个 19 小时前的残留探测进程，部署门禁扫进程时把它当成"正在提供服务的 daemon"，
+/// 判出「跑的是旧版本」「启动早于安装」两项红（真身 systemd MainPID 其实是健康的）。
+///
+/// 现在：`--version` / `--help` 打印后 **exit 0**，不绑定端口、不起线程；不认识的参数一律 exit 2
+/// （fail-closed：宁可不启动，也不静默启动一个"多打了一个字符"的服务）。
+mod cli {
+    /// `--help` 的输出。systemd 用无参数方式启动（deploy/khaen-daemon.service）。
+    pub const USAGE: &str = "\
+khaen-daemon —— khaen 控制面（REST/UI over the host control plane）
+
+用法：
+  khaen-daemon                 启动服务（systemd 就是这样拉起；配置全走环境变量 KHAEN_*）
+  khaen-daemon --version, -V   打印版本后退出 0（不启动服务）
+  khaen-daemon --help, -h      打印本说明后退出 0（不启动服务）
+
+配置示例见 deploy/daemon.env.example（设备上 /etc/khaen/daemon.env）；
+默认监听 127.0.0.1:8730，生产用 KHAEN_BIND=0.0.0.0:80。
+";
+
+    /// 参数分类（纯函数：给定 argv，分类结果唯一，便于单测）。
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Action {
+        /// 无参数：正常启动服务。
+        Serve,
+        /// 打印版本后退出 0。
+        Version,
+        /// 打印用法后退出 0。
+        Help,
+        /// 不认识的参数：打印错误后退出 2（不启动服务）。
+        Unknown(String),
+    }
+
+    pub fn classify(args: &[String]) -> Action {
+        match args.first().map(String::as_str) {
+            None => Action::Serve,
+            Some("--version") | Some("-V") => Action::Version,
+            Some("--help") | Some("-h") => Action::Help,
+            Some(other) => Action::Unknown(other.to_string()),
+        }
+    }
+
+    /// 版本行：与 `/healthz` 的 `version` **同一事实源**（release 版本优先，缺失时如实回退 crate
+    /// 版本并说明未注入 —— 不冒充发布版本）。
+    pub fn version_line() -> String {
+        let info = khaen_daemon::system::BuildInfo::from_build();
+        let crate_version = info.crate_version.as_str();
+        let commit: Option<String> = info
+            .commit
+            .as_deref()
+            .map(|text| text.chars().take(12).collect());
+        match (info.release_version.as_deref(), commit.as_deref()) {
+            (Some(release), Some(commit)) => {
+                format!("khaen-daemon {release}（crate {crate_version}，commit {commit}）")
+            }
+            (Some(release), None) => format!("khaen-daemon {release}（crate {crate_version}）"),
+            (None, _) => {
+                format!("khaen-daemon {crate_version}（本机构建：未注入 KHAEN_BUILD_VERSION）")
+            }
+        }
+    }
+
+    /// 早退判定：`Some(退出码)` 表示**不要启动服务**；`None` 表示按无参数正常启动。
+    pub fn early_exit(args: &[String]) -> Option<i32> {
+        match classify(args) {
+            Action::Serve => None,
+            Action::Version => {
+                println!("{}", version_line());
+                Some(0)
+            }
+            Action::Help => {
+                print!("{USAGE}");
+                Some(0)
+            }
+            Action::Unknown(arg) => {
+                eprintln!("khaen-daemon: 不认识的参数：{arg}");
+                eprintln!(
+                    "（--help 看用法；不认识的参数不会被忽略，避免静默启动一个打错字的服务）"
+                );
+                Some(2)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{classify, version_line, Action};
+
+        fn args(items: &[&str]) -> Vec<String> {
+            items.iter().map(|item| (*item).to_string()).collect()
+        }
+
+        #[test]
+        fn no_arguments_means_start_the_service() {
+            assert_eq!(classify(&args(&[])), Action::Serve);
+        }
+
+        #[test]
+        fn version_flags_are_recognised() {
+            assert_eq!(classify(&args(&["--version"])), Action::Version);
+            assert_eq!(classify(&args(&["-V"])), Action::Version);
+        }
+
+        #[test]
+        fn help_flags_are_recognised() {
+            assert_eq!(classify(&args(&["--help"])), Action::Help);
+            assert_eq!(classify(&args(&["-h"])), Action::Help);
+        }
+
+        #[test]
+        fn unknown_argument_is_rejected_instead_of_ignored() {
+            assert_eq!(
+                classify(&args(&["--config", "/etc/khaen.env"])),
+                Action::Unknown("--config".to_string())
+            );
+        }
+
+        #[test]
+        fn version_line_names_the_binary_and_the_crate_version() {
+            let line = version_line();
+            assert!(line.starts_with("khaen-daemon "), "unexpected line: {line}");
+            assert!(
+                line.contains(env!("CARGO_PKG_VERSION")),
+                "version line must carry the crate version: {line}"
+            );
+        }
+    }
+}
+
 const DEFAULT_POLL_MS: u64 = 500;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 参数先于一切服务初始化：--version/--help 打印后 exit 0，**不启动服务**（不 bind、不起线程）。
+    let argv: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    if let Some(code) = cli::early_exit(&argv) {
+        std::process::exit(code);
+    }
     // 先解析监听地址：配置非法时立刻退出（稳定错误 + 退出码 2），不做任何设备/线程初始化。
     let bind = match khaen_daemon::bind::from_env() {
         Ok(bind) => bind,

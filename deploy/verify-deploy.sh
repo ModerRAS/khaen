@@ -33,11 +33,12 @@
 #   --timeout <s>           curl/ssh 单次超时，默认 10。
 #   --strict-skips          SKIP 也算红（正式发布前的门禁建议打开；默认 SKIP 只记录不判红）。
 #   --self-test             不连设备，只验证本脚本的解析逻辑（JSON 标量提取 / /proc starttime /
-#                           版本归一 / 数值归一 / JSON 转义）。可进 CI：脚本改坏了就红。
+#                           版本归一 / 数值归一 / JSON 转义 / 多行 manifest 的 files[] 条目解析 /
+#                           游离进程过滤 / ssh 重试计划）。可进 CI：脚本改坏了就红。
 #   --help
 #
 # 退出码（语义固定；脚本被 || true 吞掉就等于没有门禁）：
-#   0 = 无 FAIL（可能有 SKIP，SKIP 必须逐条写进交接报告）
+#   0 = 无 FAIL（可能有 SKIP/WARN，SKIP/WARN 必须逐条写进交接报告）
 #   1 = 至少一项 FAIL（明细逐条打印，含实测值）
 #   2 = 参数/依赖/前置问题（不是设备问题：用法错、缺 curl/ssh、发布件读不出来）
 #
@@ -45,8 +46,16 @@
 #   唯一的设备侧写操作是 /api/volume 的一次非默认值写入 + 还原（D-030：只改数字域增益，不碰声卡/功放）；
 #   原值读不出来（available=false）就不写（写路径判 SKIP 并说明），绝不猜一个「原值」去还原。
 #
-# 依赖：bash + ssh + curl + sha256sum + tar + grep/sed。**不使用 Python**（D-032：项目内不新增 Python；
-#   这里只取少数标量 JSON 字段，用 sed/grep 精确提取，不引解析器）。
+# 依赖：bash + ssh + curl + sha256sum + tar + grep/sed（可选 base64）。
+#   **脚本本体不用 Python**（D-032：项目内不新增 Python；这里只取少数标量 JSON 字段，用 sed/grep
+#   精确提取，不引解析器）。唯一例外是**设备侧**读控制 socket 的最后回退：设备没有 socat、nc 又是
+#   netcat-traditional（不支持 -U）时，用设备自带的 python3 连一次 unix socket（2026-12-13 实测）。
+#   这是"设备上本来就有的工具"，与"项目内新增 Python 依赖"无关：脚本本身仍是纯 bash。
+#
+# ssh 抗抖动（2026-12-13 实测）：设备 sshd 在短时间内多次连接后会偶发一次
+#   `Connection closed by 192.168.63.222 port 22`，等几十秒即恢复。把它当成"不可达"会让 7 项检查
+#   全红（假红）。所以：本机 ssh 支持时用 ControlMaster 复用连接，且每条 ssh 命令在**连接类失败**
+#   （退出码 255）上重试 3 次、间隔 2/5/10 秒；重试逐次打印，最后仍失败才判红。
 set -uo pipefail
 
 SSH_TARGET=""
@@ -90,12 +99,16 @@ BASE_URL="${BASE_URL%/}"
 PASS_COUNT=0
 SKIP_COUNT=0
 FAIL_COUNT=0
+WARN_COUNT=0
 FAILS=()
 SKIPS=()
+WARNINGS=()
 
 ok()   { PASS_COUNT=$((PASS_COUNT + 1)); printf '[PASS] %s\n' "$*"; }
 bad()  { FAIL_COUNT=$((FAIL_COUNT + 1)); FAILS+=("$*"); printf '[FAIL] %s\n' "$*"; }
 skip() { SKIP_COUNT=$((SKIP_COUNT + 1)); SKIPS+=("$*"); printf '[SKIP] %s\n' "$*"; }
+# WARN：值得提醒但**不判红**（例如 systemd 主进程之外的游离同名进程）。不改退出码，汇总里逐条列出。
+warn() { WARN_COUNT=$((WARN_COUNT + 1)); WARNINGS+=("$*"); printf '[WARN] %s\n' "$*"; }
 note() { printf '       %s\n' "$*"; }
 section() { printf '\n==> %s\n' "$*"; }
 
@@ -113,9 +126,24 @@ if [[ "${SELF_TEST}" -eq 0 ]]; then
 fi
 
 TMP_DIR=""
-cleanup() { if [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]]; then rm -rf "${TMP_DIR}"; fi; }
+SSH_ERR=""
+# ssh 连接复用参数（非空表示本机 ssh 支持 ControlMaster）；由 probe_ssh_mux 填充。
+SSH_MUX_OPTS=()
+SSH_MUX_LABEL="逐次新建连接"
+
+# 收尾时关闭 ControlMaster（路径在调用时才求值：定义这一刻 TMP_DIR 还是空的）。
+ssh_mux_close() {
+  [[ -n "${TMP_DIR}" ]] || return 0
+  ssh -n -o BatchMode=yes -o ConnectTimeout=2 -o LogLevel=ERROR \
+    -o "ControlPath=${TMP_DIR}/ssh-mux-%C" -O exit "${SSH_TARGET:-}" >/dev/null 2>&1 || true
+}
+cleanup() {
+  ssh_mux_close
+  if [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]]; then rm -rf "${TMP_DIR}"; fi
+}
 trap cleanup EXIT
 TMP_DIR="$(mktemp -d)" || die "mktemp failed"
+SSH_ERR="${TMP_DIR}/ssh.err"
 JAR="${TMP_DIR}/cookies.jar"
 BODY_FILE="${TMP_DIR}/body.json"
 
@@ -134,9 +162,83 @@ json_null() { printf '%s' "$1" | tr -d '\n\r' | grep -q '"'"$2"'"[[:space:]]*:[[
 # JSON 字符串转义（密码里可能有引号/反斜杠；只处理这两个，不过度设计）。
 json_escape() { local s="$1"; s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; printf '%s' "${s}"; }
 
-remote() {
-  ssh -n -o BatchMode=yes -o ConnectTimeout="${SSH_TIMEOUT}" -o LogLevel=ERROR "${SSH_TARGET}" "$1"
+# ---------------- ssh：重试 + 连接复用 ----------------
+# 见文件头：设备 sshd 在短时间内多次连接后会偶发一次 `Connection closed`，等几十秒即恢复。
+# 只重试、不吞错误：3 次都失败仍把 255 交给调用方判红。
+SSH_ATTEMPTS=3
+SSH_RETRY_DELAYS=(2 5 10)
+# 重试事件落**文件**而不是变量：`out="$(remote ...)"` 会开子 shell，函数里的计数/数组出了子 shell
+# 就丢了（本脚本文件头第 141 行同一条纪律）。调用方常把 stderr 重定向到 /dev/null，所以即时打印
+# 只是"顺带看到"，**汇总里必定重印一遍**，保证"重试了几次"永远能在输出里查到。
+SSH_RETRY_LOG="${TMP_DIR}/ssh-retries.log"
+: > "${SSH_RETRY_LOG}" 2>/dev/null || true
+
+ssh_retry_count() { wc -l < "${SSH_RETRY_LOG}" 2>/dev/null | tr -d ' ' || printf '0'; }
+
+# 一次连接类失败（退出码 255）后的等待。把 ssh 自己的 stderr 最后一行打出来（能看出是
+# "Connection closed" 还是认证/超时），并把"第几次失败"写进输出——门禁输出要能自证重试过。
+ssh_retry_wait() {
+  local attempt="$1" delay reason note
+  delay="${SSH_RETRY_DELAYS[$((attempt - 1))]:-10}"
+  reason="$(tr -d '\r' < "${SSH_ERR}" 2>/dev/null | sed '/^[[:space:]]*$/d' | tail -n 1)"
+  note="ssh 连接失败（第 ${attempt}/${SSH_ATTEMPTS} 次）：${reason:-<无 stderr>}；${delay}s 后重试"
+  printf '%s\n' "${note}" >> "${SSH_RETRY_LOG}" 2>/dev/null || true
+  printf '       %s\n' "${note}" >&2
+  sleep "${delay}"
 }
+
+# 在设备上跑一条命令（-n：不读 stdin）。**只在 rc==255（ssh 自身的连接/认证错误）上重试**；
+# 远端命令自己的非 0 退出码（`test -d` 不成立、`readlink` 失败等）立即返回，不白等 17 秒。
+remote() {
+  local cmd="$1" attempt=1 rc=0 out=""
+  while (( attempt <= SSH_ATTEMPTS )); do
+    out="$(ssh -n -o BatchMode=yes -o ConnectTimeout="${SSH_TIMEOUT}" -o LogLevel=ERROR \
+      ${SSH_MUX_OPTS[@]+"${SSH_MUX_OPTS[@]}"} "${SSH_TARGET}" "${cmd}" 2>"${SSH_ERR}")"
+    rc=$?
+    if (( rc != 255 )); then printf '%s' "${out}"; return "${rc}"; fi
+    if (( attempt < SSH_ATTEMPTS )); then ssh_retry_wait "${attempt}"; fi
+    attempt=$((attempt + 1))
+  done
+  return "${rc}"
+}
+
+# 在设备上跑一段**多行只读**脚本（stdin 传脚本，远端 `bash -s -- <args...>`）。
+# 为什么需要它：/proc 扫描、socat/nc/python3 回退这类逻辑塞进一条带多层引号的 ssh 命令会失控。
+# 注意：这里**不能**加 -n——加了 stdin 会接到 /dev/null，远端 bash 立刻 EOF，什么都不跑。
+remote_script() {
+  local script="$1"; shift
+  local attempt=1 rc=0 out=""
+  while (( attempt <= SSH_ATTEMPTS )); do
+    out="$(printf '%s' "${script}" | ssh -o BatchMode=yes -o ConnectTimeout="${SSH_TIMEOUT}" \
+      -o LogLevel=ERROR ${SSH_MUX_OPTS[@]+"${SSH_MUX_OPTS[@]}"} "${SSH_TARGET}" "bash -s -- $*" 2>"${SSH_ERR}")"
+    rc=$?
+    if (( rc != 255 )); then printf '%s' "${out}"; return "${rc}"; fi
+    if (( attempt < SSH_ATTEMPTS )); then ssh_retry_wait "${attempt}"; fi
+    attempt=$((attempt + 1))
+  done
+  return "${rc}"
+}
+
+# 探测本机 ssh 能不能用 ControlMaster：复用一条连接能显著减少新建连接数，从而降低触发设备
+# sshd 短时断连的概率（只是降低概率，不能替代上面的重试）。为什么要探测而不是无脑加参数：
+# Windows/Git Bash 的 ssh 会因为 ControlPath 过长**静默**退化成逐次连接，且每条命令打一行警告；
+# 所以确认 session 复用 socket 真的建出来了，没建就整场关掉。
+probe_ssh_mux() {
+  local path="${TMP_DIR}/ssh-mux-%C"
+  if ! ssh -n -o BatchMode=yes -o ConnectTimeout="${SSH_TIMEOUT}" -o LogLevel=ERROR \
+      -o ControlMaster=auto -o "ControlPath=${path}" -o ControlPersist=60 \
+      "${SSH_TARGET}" true >/dev/null 2>&1; then
+    SSH_MUX_LABEL="逐次新建连接（ControlMaster 探测失败；重试仍然生效）"
+    return 0
+  fi
+  if compgen -G "${TMP_DIR}/ssh-mux-*" >/dev/null 2>&1; then
+    SSH_MUX_OPTS=(-o ControlMaster=auto -o "ControlPath=${path}" -o ControlPersist=60)
+    SSH_MUX_LABEL="ControlMaster 复用（ControlPath ${path}）"
+  else
+    SSH_MUX_LABEL="逐次新建连接（本机 ssh 的 ControlMaster 不可用：session 复用 socket 未建立）"
+  fi
+}
+if [[ -n "${SSH_TARGET}" ]]; then probe_ssh_mux; fi
 
 # 三个 http 函数把结果写进**全局** HTTP_CODE / LAST_BODY，自己返回 0。
 #
@@ -183,6 +285,66 @@ is_2xx() { [[ "$1" =~ ^2[0-9][0-9]$ ]]; }
 # 两位小数归一（回读比较用；-12 与 -12.0 不该判成不一致）。
 num2() { printf '%s' "$1" | awk '{printf "%.2f", $1}'; }
 
+# ---------------- 发布件 manifest（files[] 数组） ----------------
+# manifest 是 `khaen-release/v1`：{"schema","version","commit","target","files":[{"path","bytes","sha256"}]}。
+# 关键：CI（.github/workflows/release.yml）用 `json.dumps(indent=2, sort_keys=True)` 写它，
+# 所以**同一个条目的 path 与 sha256 不在同一行**。2026-12-13 实测：旧实现先按行 grep 再在同一行找
+# sha256，多行 JSON 下恒取空 → 三项 bin/ 检查全部假红（发布件其实是完整的）。
+# 现在先把每个 files[] 条目压成一行（条目的边界是 "},{"），再在**同一行**里取 path ↔ sha256。
+# 去掉换行后，files[] 条目的边界是 "}," + 缩进空白 + "{"（indent=2 的 manifest 里条目前面有空格），
+# 所以必须用 [[:space:]]* 吃掉缩进；只匹配 ",}" 会漏（2026-12-13 自检抓到）。
+manifest_compact() { printf '%s' "$1" | tr -d '\n\r' | sed -E 's/\},[[:space:]]*\{/}\n{/g'; }
+
+# manifest_sha <manifest 文本> <条目 path>：取该条目的 sha256；空串 = manifest 里没有这个条目。
+manifest_sha() {
+  manifest_compact "$1" \
+    | grep -E "\"path\"[[:space:]]*:[[:space:]]*\"$(printf '%s' "$2" | sed 's/[.]/\\./g')\"" \
+    | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' | head -n 1
+}
+
+# manifest 里登记的所有 path（判 FAIL 时打印"实际有哪些条目"，不能只说一句"没有"）。
+manifest_paths() {
+  manifest_compact "$1" | sed -n 's/.*"path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+}
+
+# ---------------- 设备侧进程采集（只读） ----------------
+# 输出每行 "pid|启动epoch|exe|args"。为什么按 /proc/<pid>/exe 匹配而不是 ps 的 argv：
+# `khaen-daemon --version` 这种"挂着不退出"的探测进程 argv 里同样有名字；只有 exe 能说明它跑的
+# 是哪个 release 目录里的二进制（2026-12-13 实测：门禁把一个这样的残留进程当成主进程，于是判出
+# 「跑的是 0.2.12」「启动早于安装」两项假红，而 systemd 的 MainPID 其实是健康的 0.2.15）。
+PROC_SCAN_SCRIPT=$(cat <<'PROC_SCAN'
+set -u
+name="$1"
+btime=$(awk '/^btime/{print $2; exit}' /proc/stat 2>/dev/null)
+hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+case "$hz" in ''|*[!0-9]*|0) hz=100 ;; esac
+case "$btime" in ''|*[!0-9]*) btime=0 ;; esac
+for p in /proc/[0-9]*; do
+  pid=${p#/proc/}
+  exe=$(readlink "$p/exe" 2>/dev/null) || continue
+  case "$exe" in
+    */"$name"|*/"$name (deleted)") ;;
+    *) continue ;;
+  esac
+  ticks=$(sed 's/^.*) //' "$p/stat" 2>/dev/null | awk '{print $20}')
+  case "$ticks" in ''|*[!0-9]*) ticks=0 ;; esac
+  printf '%s|%s|%s|%s\n' "$pid" "$(( btime + ticks / hz ))" "$exe" "$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)"
+done
+PROC_SCAN
+)
+
+proc_scan() { remote_script "${PROC_SCAN_SCRIPT}" "$1"; }
+
+# 纯函数：从扫描结果里挑出**不是**主进程（MainPID）的同名进程（游离进程，只判 WARN）。
+strays_from_scan() {
+  local scan="$1" main_pid="${2:-}" pid rest
+  while IFS='|' read -r pid rest; do
+    [[ -z "${pid}" ]] && continue
+    [[ -n "${main_pid}" && "${pid}" == "${main_pid}" ]] && continue
+    printf '%s|%s\n' "${pid}" "${rest}"
+  done <<< "${scan}"
+}
+
 # ---------------- 自检（--self-test：不连设备） ----------------
 # 为什么要有：本脚本的判据全靠下面这些解析函数，它们平时只在真机上跑到；没有自检的话
 # 「解析错了」和「设备坏了」分不开，而且没人能在 CI 里验证门禁脚本本身。
@@ -228,6 +390,60 @@ self_test() {
   eq 'num2 -12'             "$(num2 '-12')"              '-12.00'
   eq 'num2 -12.0'           "$(num2 '-12.0')"            '-12.00'
   eq 'json_escape'          "$(json_escape 'a"b\c')"      'a\"b\\c'
+
+  # --- A 回归样本：发布件 manifest 是**多行** JSON（release.yml 用 json.dumps(indent=2, sort_keys=True)
+  # 写出），同一个条目的 path 与 sha256 不在同一行。旧实现按行 grep 再找 sha256，多行 JSON 下恒取空
+  # → 三项 bin/ 检查全部假红（2026-12-13 实测）。样本字段与真实 0.2.15 发布件同形。
+  local manifest='{
+  "commit": "4972cc12db1c4231d69ffc23798c75e14865da17",
+  "files": [
+    {
+      "bytes": 298,
+      "path": "BUILD",
+      "sha256": "2ff7d44bb147f21b6ebc5f95f4fe8c3484df480d46a3b2b89f424606c85847bf"
+    },
+    {
+      "bytes": 856856,
+      "path": "bin/khaen",
+      "sha256": "5e60b02caebcfb957ce6982c2da74b1370d8d80adb89705a69df10e63a2d9fc4"
+    },
+    {
+      "bytes": 11308816,
+      "path": "bin/khaen-daemon",
+      "sha256": "daf88a5bf835aed60117a7b8998e8eefeb23c20e32917c52b312f0342e0aa762"
+    }
+  ],
+  "schema": "khaen-release/v1",
+  "target": "x86_64-unknown-linux-gnu",
+  "version": "0.2.15"
+}'
+  eq 'manifest bin/khaen sha256' \
+    "$(manifest_sha "${manifest}" 'bin/khaen')" \
+    '5e60b02caebcfb957ce6982c2da74b1370d8d80adb89705a69df10e63a2d9fc4'
+  eq 'manifest bin/khaen-daemon 不与 bin/khaen 串' \
+    "$(manifest_sha "${manifest}" 'bin/khaen-daemon')" \
+    'daf88a5bf835aed60117a7b8998e8eefeb23c20e32917c52b312f0342e0aa762'
+  eq 'manifest 缺条目 -> 空串' "$(manifest_sha "${manifest}" 'bin/khaen-rt-host')" ''
+  eq 'manifest 条目列表' \
+    "$(manifest_paths "${manifest}" | tr '\n' ' ' | sed 's/ *$//')" \
+    'BUILD bin/khaen bin/khaen-daemon'
+
+  # --- B 回归样本：systemd MainPID 之外的同类进程（例如 `--version` 残留进程）只能算 WARN，
+  # 不能顶替主进程参与"跑的是哪版""启动早于安装"的判断。
+  local scan='1696835|1797109816|/opt/khaen/releases/0.2.15/bin/khaen-daemon|/opt/khaen/current/bin/khaen-daemon
+1614591|1796000000|/opt/khaen/releases/0.2.12/bin/khaen-daemon|/opt/khaen/current/bin/khaen-daemon --version'
+  eq 'strays 排除 MainPID' \
+    "$(strays_from_scan "${scan}" '1696835' | cut -d'|' -f1 | tr '\n' ' ' | sed 's/ *$//')" \
+    '1614591'
+  eq 'strays 没有 MainPID 时全列出' \
+    "$(strays_from_scan "${scan}" '' | cut -d'|' -f1 | tr '\n' ' ' | sed 's/ *$//')" \
+    '1696835 1614591'
+  eq 'strays 全是主进程 -> 空串' \
+    "$(strays_from_scan '1696835|1797109816|/opt/khaen/releases/0.2.15/bin/khaen-daemon|/opt/khaen/current/bin/khaen-daemon' '1696835')" ''
+
+  # --- D：ssh 重试计划（3 次尝试、间隔 2/5/10 秒）。设备实测的一次 Connection closed 靠这个恢复。
+  eq 'ssh 总尝试次数'        "${SSH_ATTEMPTS}" '3'
+  eq 'ssh 重试间隔'          "${SSH_RETRY_DELAYS[*]}" '2 5 10'
 
   printf '\n自检: %d 项失败\n' "$fails"
   if [[ "$fails" -gt 0 ]]; then exit 1; fi
@@ -282,6 +498,8 @@ fi
 printf 'khaen 部署门禁 · 设备侧（D-042 第 2 段）\n'
 printf '  工作站:   %s\n' "$(uname -srm 2>/dev/null || echo unknown)"
 printf '  设备 ssh: %s\n' "${SSH_TARGET}"
+printf '  ssh 传输: %s\n' "${SSH_MUX_LABEL}"
+printf '  ssh 重试: 每条命令最多 %s 次尝试，间隔 %ss\n' "${SSH_ATTEMPTS}" "${SSH_RETRY_DELAYS[*]}"
 printf '  daemon:   %s\n' "${BASE_URL}"
 printf '  期望版本: %s（目录 %s）\n' "${EXPECT_VERSION}" "${EXPECTED_DIR}"
 printf '  发布件:   %s\n' "${RELEASE_ROOT:-(未提供，跳过 manifest sha256)}"
@@ -294,9 +512,9 @@ section '1/7 版本目录：readlink -f /opt/khaen/current'
 SSH_OK=0
 if remote "true" >/dev/null 2>&1; then
   SSH_OK=1
-  ok "ssh 可达：${SSH_TARGET}（BatchMode：不接受交互式密码/主机密钥确认）"
+  ok "ssh 可达：${SSH_TARGET}（BatchMode：不接受交互式密码/主机密钥确认；本次已重试 $(ssh_retry_count) 次）"
 else
-  bad "ssh 不可达：${SSH_TARGET}（BatchMode=yes；连通性/密钥/known_hosts 任一不满足都会这样）——以下设备侧检查因此全红"
+  bad "ssh 不可达：${SSH_TARGET}（BatchMode=yes，已重试 $((SSH_ATTEMPTS - 1)) 次仍失败；连通性/密钥/known_hosts 任一不满足都会这样）——以下设备侧检查因此全红"
 fi
 
 CURRENT_EXISTS="$(remote "test -d ${DEVICE_ROOT}/current && echo yes || echo no" 2>/dev/null)"
@@ -315,7 +533,7 @@ fi
 # 安装时刻 = current 符号链接自身的 mtime（install.sh 用 mv -Tf 换链，时刻即装机时刻）。
 INSTALL_EPOCH=""
 if INSTALL_EPOCH="$(remote "stat -c %Y ${DEVICE_ROOT}/current" 2>/dev/null)" && [[ -n "${INSTALL_EPOCH}" ]]; then
-  install_txt="$(remote "date -d ${INSTALL_EPOCH} '+%F %T %Z'" 2>/dev/null || echo "epoch ${INSTALL_EPOCH}")"
+  install_txt="$(remote "date -d @${INSTALL_EPOCH} '+%F %T %Z'" 2>/dev/null || echo "epoch ${INSTALL_EPOCH}")"
   note "安装时刻: ${install_txt}（epoch ${INSTALL_EPOCH}）"
 else
   INSTALL_EPOCH=""
@@ -337,14 +555,19 @@ fi
 # ============================================================
 section '2/7 落地文件：已安装二进制 sha256 == 发布件 manifest'
 # ============================================================
+# 判据：manifest.files[] 里 path == "bin/<可执行>" 的 sha256 == 设备 current/bin/<可执行> 的 sha256。
+# manifest 是多行 JSON（CI 用 json.dumps(indent=2, sort_keys=True) 写），path 与 sha256 不同行，
+# 所以按**条目**聚合后再取（manifest_sha）。旧实现按行 grep，多行 JSON 下 sha256 恒为空，三项全假红。
 if [[ -z "${MANIFEST}" ]]; then
   skip "未提供 --release，无法比对已安装二进制的 sha256（正式门禁必须补上这一段）"
 else
   MANIFEST_JSON="$(cat "${MANIFEST}")"
+  MANIFEST_BINS="$(manifest_paths "${MANIFEST_JSON}" | grep '^bin/' | tr '\n' ' ' | sed 's/ *$//')"
+  note "manifest 登记的 bin 条目: ${MANIFEST_BINS:-<无>}"
   for bin in khaen khaen-daemon khaen-rt-host; do
-    want="$(printf '%s' "${MANIFEST_JSON}" | tr '}' '\n' | grep -F "\"bin/${bin}\"" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' | head -n 1)"
+    want="$(manifest_sha "${MANIFEST_JSON}" "bin/${bin}")"
     if [[ -z "${want}" ]]; then
-      bad "发布件 manifest 里没有 bin/${bin} 的 sha256（发布件不完整）"
+      bad "发布件 manifest 里没有 bin/${bin} 的 sha256（发布件不完整；manifest 实际 bin 条目：${MANIFEST_BINS:-<无>}）"
       continue
     fi
     got="$(remote "sha256sum ${DEVICE_ROOT}/current/bin/${bin} 2>/dev/null | cut -d' ' -f1" 2>/dev/null)"
@@ -359,32 +582,70 @@ else
 fi
 
 # ============================================================
-section '3/7 运行中进程：exe 指向该版本 + 启动晚于安装（只查文件不算通过）'
+section '3/7 运行中进程：systemd MainPID 的 exe + 启动晚于安装（只查文件不算通过）'
 # ============================================================
+# 判据来源固定为 systemd 的 MainPID（2026-12-13 实测教训）：旧实现直接 pgrep -x，命中的是一个
+# 手工探测留下的 `khaen-daemon --version` 残留进程，于是把健康的状态判成「跑的是 0.2.12」
+# 「启动早于安装」两项红。谁在提供服务只有 systemd 说了算；额外扫到的同名进程降级 WARN 并打印
+# （这类"游离进程"值得提醒：`--version` 不退出本身就是产品缺陷，也会占端口/设备）。
+# 只有在 unit 不存在（非 systemd 部署 / LoadState 读不到）时才回退到扫 /proc，并如实说明可信度更低。
+BTIME="$(remote "awk '/^btime/{print \$2; exit}' /proc/stat" 2>/dev/null)"
+HZ="$(remote "getconf CLK_TCK" 2>/dev/null)"
+if [[ ! "${HZ}" =~ ^[1-9][0-9]*$ ]]; then
+  note "读不到 CLK_TCK（HZ=${HZ:-空}），按 100 换算进程启动时刻"
+  HZ=100
+fi
+
+# 单个进程的启动时刻 = btime + starttime/CLK_TCK（/proc/<pid>/stat 第 22 字段）。
+proc_start_epoch() {
+  local pid="$1" proc_stat starttime
+  proc_stat="$(remote "cat /proc/${pid}/stat 2>/dev/null" 2>/dev/null)"
+  [[ -n "${proc_stat}" ]] || return 1
+  starttime="$(printf '%s' "${proc_stat#*) }" | awk '{print $20}')"
+  [[ "${starttime}" =~ ^[0-9]+$ ]] || return 1
+  # shellcheck disable=SC2004  # BTIME/HZ 是全局量，这里就是纯整数运算
+  printf '%s' "$(( BTIME + starttime / HZ ))"
+}
+
 for name in khaen-daemon khaen-rt-host; do
-  pid="$(remote "pgrep -x ${name} | head -n 1" 2>/dev/null)"
-  if [[ -z "${pid}" ]]; then
-    bad "${name}: 没有运行中的进程（装了不等于在跑）"
-    continue
-  fi
-  exe="$(remote "readlink /proc/${pid}/exe" 2>/dev/null)"
-  exe="${exe% (deleted)}"
-  if [[ "${exe}" == "${EXPECTED_DIR}/bin/${name}" ]]; then
-    ok "${name} pid=${pid} exe=${exe}"
+  unit="${name}.service"
+  scan="$(proc_scan "${name}" 2>/dev/null || true)"
+  load_state="$(remote "systemctl show -p LoadState --value ${unit} 2>/dev/null" 2>/dev/null | tr -d '[:space:]')"
+  pid=""
+  via=""
+  if [[ "${load_state}" == "loaded" ]]; then
+    main_pid="$(remote "systemctl show -p MainPID --value ${unit} 2>/dev/null" 2>/dev/null | tr -d '[:space:]')"
+    via="systemd ${unit} MainPID"
+    if [[ "${main_pid}" =~ ^[1-9][0-9]*$ ]]; then
+      pid="${main_pid}"
+    else
+      bad "${name}: ${unit} 已加载但 MainPID=${main_pid:-空}（服务没在跑；装了不等于在跑，看 systemctl status ${unit}）"
+    fi
   else
-    bad "${name} pid=${pid} exe=${exe}（期望 ${EXPECTED_DIR}/bin/${name}）—— 跑的不是这个版本"
+    note "${name}: 没有可用的 systemd unit（LoadState=${load_state:-读不到}），回退到扫 /proc"
+    via="扫描 /proc（回退：无 systemd unit，可信度低于 MainPID）"
+    pid="$(printf '%s\n' "${scan}" | awk -F'|' -v want="${EXPECTED_DIR}/bin/${name}" '$3 == want {print $1; exit}')"
+    if [[ -z "${pid}" ]]; then
+      pid="$(printf '%s\n' "${scan}" | awk -F'|' '$1 != "" {print $1; exit}')"
+    fi
+    if [[ -z "${pid}" ]]; then
+      bad "${name}: 没有运行中的进程（装了不等于在跑）"
+    fi
   fi
 
-  # 进程启动时刻 = btime + starttime/CLK_TCK（/proc/<pid>/stat 第 22 字段）。
-  proc_stat="$(remote "cat /proc/${pid}/stat" 2>/dev/null)"
-  btime="$(remote "awk '/^btime/{print \$2; exit}' /proc/stat" 2>/dev/null)"
-  hz="$(remote "getconf CLK_TCK" 2>/dev/null)"
-  if [[ -n "${proc_stat}" && -n "${btime}" && -n "${hz}" && "${hz}" -gt 0 ]] 2>/dev/null; then
-    rest="${proc_stat#*) }"
-    starttime="$(printf '%s' "${rest}" | awk '{print $20}')"
-    if [[ -n "${starttime}" ]]; then
-      start_epoch=$(( btime + starttime / hz ))
-      start_txt="$(remote "date -d ${start_epoch} '+%F %T %Z'" 2>/dev/null || echo "epoch ${start_epoch}")"
+  if [[ -n "${pid}" ]]; then
+    exe="$(remote "readlink /proc/${pid}/exe 2>/dev/null" 2>/dev/null)"
+    exe="${exe% (deleted)}"
+    if [[ "${exe}" == "${EXPECTED_DIR}/bin/${name}" ]]; then
+      ok "${name} pid=${pid} exe=${exe}（${via}）"
+    else
+      bad "${name} pid=${pid} exe=${exe}（期望 ${EXPECTED_DIR}/bin/${name}）—— 跑的不是这个版本（${via}）"
+    fi
+
+    if [[ ! "${BTIME}" =~ ^[0-9]+$ ]]; then
+      bad "${name}: 读不到 /proc/stat 的 btime，无法换算启动时刻"
+    elif start_epoch="$(proc_start_epoch "${pid}")"; then
+      start_txt="$(remote "date -d @${start_epoch} '+%F %T %Z'" 2>/dev/null || echo "epoch ${start_epoch}")"
       note "${name} 启动时刻 ${start_txt}（epoch ${start_epoch}）"
       if [[ -z "${INSTALL_EPOCH}" ]]; then
         bad "${name}: 安装时刻未知，无法证明「启动晚于安装」（2026-11-26 踩过的坑）"
@@ -396,9 +657,18 @@ for name in khaen-daemon khaen-rt-host; do
     else
       bad "${name}: /proc/${pid}/stat 解析失败（拿不到 starttime）"
     fi
-  else
-    bad "${name}: 读不到 /proc 启动时刻（proc_stat/btime/CLK_TCK 缺失）"
   fi
+
+  # 游离进程：exe 指向同名二进制、但不是 systemd 的 MainPID。降级 WARN（不判红），逐条打印。
+  stray_list="$(strays_from_scan "${scan}" "${pid}")"
+  while IFS='|' read -r s_pid s_epoch s_exe s_args; do
+    [[ -z "${s_pid}" ]] && continue
+    s_txt="${s_epoch}"
+    if [[ "${s_epoch}" =~ ^[0-9]+$ && "${s_epoch}" -gt 0 ]]; then
+      s_txt="$(remote "date -d @${s_epoch} '+%F %T %Z'" 2>/dev/null || echo "epoch ${s_epoch}")"
+    fi
+    warn "${name}: 游离进程 pid=${s_pid} exe=${s_exe} 起始=${s_txt} args=${s_args:-<空>}（不是 systemd 主进程，别让它被当成服务；确认后清理）"
+  done <<< "${stray_list}"
 done
 
 # ============================================================
@@ -467,21 +737,73 @@ fi
 # ============================================================
 section '6/7 控制面：socket status 的 runtime_state / mute / master_volume_db'
 # ============================================================
+# 读法回退顺序：socat → nc -U → python3（2026-12-13 实测设备上没有 socat，nc 是 netcat-traditional
+# 不支持 -U，旧实现于是直接 SKIP；设备其实有 python3，一次 unix socket 连接就能读回 status）。
+# 三种都不可用才 SKIP（并说清楚设备上有什么）；有工具却读不到 = 控制面真的没响应，判 FAIL。
+CONTROL_READ_SCRIPT=$(cat <<'CONTROL_READ'
+set -u
+sock="$1"
+py_b64="$2"
+if command -v socat >/dev/null 2>&1; then
+  out=$(printf '{"op":"status"}\n' | socat -t 2 - UNIX-CONNECT:"$sock" 2>/dev/null)
+  case "$out" in *'"ok"'*) printf 'tool=socat\n%s\n' "$out"; exit 0 ;; esac
+fi
+if command -v nc >/dev/null 2>&1; then
+  out=$(printf '{"op":"status"}\n' | nc -U -w 2 "$sock" 2>/dev/null)
+  case "$out" in *'"ok"'*) printf 'tool=nc\n%s\n' "$out"; exit 0 ;; esac
+fi
+if command -v python3 >/dev/null 2>&1 && command -v base64 >/dev/null 2>&1; then
+  out=$(printf '%s' "$py_b64" | base64 -d | python3 - "$sock" 2>/dev/null)
+  case "$out" in *'"ok"'*) printf 'tool=python3\n%s\n' "$out"; exit 0 ;; esac
+fi
+have=""
+for t in socat nc python3 base64; do
+  command -v "$t" >/dev/null 2>&1 && have="$have $t"
+done
+if [ -z "$have" ]; then
+  printf 'tool=none\nreason=no-tool\n'
+else
+  printf 'tool=none\nreason=read-failed\ntools=%s\n' "$have"
+fi
+CONTROL_READ
+)
+
+# 设备侧 python3 回退程序：用 base64 传过去。原因是多行 python 源码塞进一行 argv 里引号层数会
+# 失控；base64 字符集只有 [A-Za-z0-9+/=]，放进单引号里绝对安全。只读：发一次 {"op":"status"}.
+CONTROL_READ_PY=$(cat <<'CONTROL_READ_PY'
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(3)
+s.connect(sys.argv[1])
+s.sendall(b'{"op":"status"}\n')
+buf = b''
+while b'\n' not in buf:
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    buf += chunk
+sys.stdout.write(buf.decode("utf-8", "replace").strip())
+CONTROL_READ_PY
+)
+CONTROL_READ_PY_B64="$(printf '%s' "${CONTROL_READ_PY}" | base64 | tr -d '\n')"
+
 SOCK_EXISTS="$(remote "test -S ${CONTROL_SOCKET} && echo yes || echo no" 2>/dev/null)"
 if [[ "${SOCK_EXISTS}" != "yes" ]]; then
   bad "控制 socket 不存在：${CONTROL_SOCKET}（rt-host 未起，或 KHAEN_CONTROL=off）"
 else
-  STATUS_JSON=""
-  if remote "command -v socat >/dev/null 2>&1" >/dev/null 2>&1; then
-    STATUS_JSON="$(remote "printf '{\"op\":\"status\"}\n' | socat -t 2 - UNIX-CONNECT:${CONTROL_SOCKET}" 2>/dev/null)"
-  fi
-  if [[ -z "${STATUS_JSON}" ]] && remote "command -v nc >/dev/null 2>&1" >/dev/null 2>&1; then
-    STATUS_JSON="$(remote "printf '{\"op\":\"status\"}\n' | nc -U -w 2 ${CONTROL_SOCKET}" 2>/dev/null)"
-  fi
-  STATUS_JSON="$(printf '%s\n' "${STATUS_JSON}" | sed '/^[[:space:]]*$/d' | tail -n 1)"
+  STATUS_RAW="$(remote_script "${CONTROL_READ_SCRIPT}" "${CONTROL_SOCKET}" "${CONTROL_READ_PY_B64}" 2>/dev/null)"
+  read_tool="$(printf '%s\n' "${STATUS_RAW}" | sed -n 's/^tool=//p' | head -n 1)"
+  read_reason="$(printf '%s\n' "${STATUS_RAW}" | sed -n 's/^reason=//p' | head -n 1)"
+  read_tools="$(printf '%s\n' "${STATUS_RAW}" | sed -n 's/^tools=//p' | head -n 1)"
+  STATUS_JSON="$(printf '%s\n' "${STATUS_RAW}" | sed '/^tool=/d;/^reason=/d;/^tools=/d' | sed '/^[[:space:]]*$/d' | tail -n 1)"
   if [[ -z "${STATUS_JSON}" ]]; then
-    skip "socket 在，但设备上没有 socat/nc 或 status 读回为空 —— 控制面字段未核对（设备上装 socat 后重跑）"
+    if [[ "${read_reason}" == "no-tool" ]]; then
+      skip "socket 在，但设备上没有 socat/nc -U/python3 任何一种能读 unix socket —— 控制面字段未核对（装 socat 后重跑）"
+    else
+      bad "控制 socket 在，但三种读法都读不到 status（设备有：${read_tools:-未知}）—— 控制面没响应（看 journalctl -u khaen-rt-host）"
+    fi
   else
+    note "status 读法: ${read_tool}"
     runtime_state="$(json_str "${STATUS_JSON}" runtime_state)"
     mute="$(json_bool "${STATUS_JSON}" mute)"
     master_db="$(json_num "${STATUS_JSON}" master_volume_db)"
@@ -611,10 +933,20 @@ fi
 # ============================================================
 section '汇总'
 # ============================================================
-printf 'PASS %d / FAIL %d / SKIP %d\n' "${PASS_COUNT}" "${FAIL_COUNT}" "${SKIP_COUNT}"
+printf 'PASS %d / FAIL %d / SKIP %d / WARN %d\n' \
+  "${PASS_COUNT}" "${FAIL_COUNT}" "${SKIP_COUNT}" "${WARN_COUNT}"
+printf 'ssh 重试累计 %d 次；ssh 传输 %s\n' "$(ssh_retry_count)" "${SSH_MUX_LABEL}"
+if [[ "$(ssh_retry_count)" -gt 0 ]]; then
+  printf '\nssh 重试明细（瞬时断连不判红，但必须留痕）：\n'
+  sed 's/^/  - /' "${SSH_RETRY_LOG}"
+fi
 if [[ ${#SKIPS[@]} -gt 0 ]]; then
   printf '\nSKIP（不是通过；必须逐条写进交接报告说明原因）：\n'
   for item in "${SKIPS[@]}"; do printf '  - %s\n' "${item}"; done
+fi
+if [[ ${#WARNINGS[@]} -gt 0 ]]; then
+  printf '\nWARN 明细（降级提醒：不判红，但每条都要确认并写进交接报告）：\n'
+  for item in "${WARNINGS[@]}"; do printf '  - %s\n' "${item}"; done
 fi
 if [[ ${#FAILS[@]} -gt 0 ]]; then
   printf '\nFAIL 明细（任一条红 = 不部署）：\n'
@@ -629,8 +961,9 @@ if [[ "${STRICT_SKIPS}" -eq 1 && ${#SKIPS[@]} -gt 0 ]]; then
   printf '\nDEPLOY GATE: RED（--strict-skips：%d 项 SKIP 视为不通过）\n' "${#SKIPS[@]}"
   exit 1
 fi
-if [[ ${#SKIPS[@]} -gt 0 ]]; then
-  printf '\nDEPLOY GATE: PASS（但有 %d 项 SKIP，未覆盖的检查不得当作已通过）\n' "${#SKIPS[@]}"
+if [[ ${#SKIPS[@]} -gt 0 || ${#WARNINGS[@]} -gt 0 ]]; then
+  printf '\nDEPLOY GATE: PASS（但有 %d 项 SKIP / %d 项 WARN，未覆盖的检查不得当作已通过）\n' \
+    "${#SKIPS[@]}" "${#WARNINGS[@]}"
 else
   printf '\nDEPLOY GATE: PASS（全部检查通过）\n'
 fi

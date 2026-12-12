@@ -81,11 +81,11 @@ BASE_URL=http://192.168.63.222 KHAEN_DEPLOY_PASSWORD='<设备管理员密码>' n
 | # | 检查 | 判据 | 为什么在这一段 |
 | --- | --- | --- | --- |
 | 1 | 版本目录 | `readlink -f /opt/khaen/current` == `/opt/khaen/releases/<期望版本>`；`current/bin` 恰好是 `khaen / khaen-daemon / khaen-rt-host` | 切换没生效 / 发布件混进研发期工具 |
-| 2 | 落地文件 | 设备上 `sha256sum current/bin/<每个可执行>` == 发布件 `manifest.json` 里登记的 sha256 | 装了旧包、或半新半旧 |
-| 3 | **运行中进程** | `readlink /proc/<pid>/exe` == `<该版本目录>/bin/<名字>`，且 `/proc/<pid>/stat` 推出的启动时刻 **≥ 安装时刻**（安装时刻 = `current` 符号链接自身 mtime，可用 `--start-tolerance` 吸收秒级取整） | **只查文件不算通过**（2026-11-26 踩过） |
+| 2 | 落地文件 | 设备上 `sha256sum current/bin/<每个可执行>` == 发布件 `manifest.json` 的 `files[]` 里 `path == "bin/<可执行>"` 条目的 sha256（manifest 是多行 JSON，必须按**条目**取，不能按行 grep） | 装了旧包、或半新半旧 |
+| 3 | **运行中进程** | 取 `systemctl show -p MainPID --value <unit>` 的**主进程**：`readlink /proc/<pid>/exe` == `<该版本目录>/bin/<名字>`，且 `/proc/<pid>/stat` 推出的启动时刻 **≥ 安装时刻**（安装时刻 = `current` 符号链接自身 mtime，可用 `--start-tolerance` 吸收秒级取整）；unit 不存在才回退到扫 `/proc`，并打印可信度更低。额外扫到的同名进程（例如手工起的 `--version` 探测进程）**降级 WARN**，不判红 | **只查文件不算通过**（2026-11-26 踩过）；**按 `pgrep` 抓进程会把残留进程当成主进程**（2026-12-13 踩过，见 §8） |
 | 4 | `/healthz` | 2xx 且 `version` == 期望版本（`v` 前缀归一） | 二进制里打进的是别的版本 |
 | 5 | 服务端 index asset | `/` 返回的 `/assets/index-<hash>.js` 文件名与内容 sha256 == 参考 `webui/dist/assets/index-*.js` | 旧 bundle 被打进二进制（发布件本身不含 dist，daemon 编译期内嵌） |
-| 6 | 控制面 | 对 `/run/khaen/rt-host.sock` 发 `{"op":"status"}`，要求 `runtime_state` == running、`mute` 存在、`master_volume_db` **存在且不为 null**；三者**打印实测值**，不猜 | 数据面没接线 / 编数值 |
+| 6 | 控制面 | 对 `/run/khaen/rt-host.sock` 发 `{"op":"status"}`，要求 `runtime_state` == running、`mute` 存在、`master_volume_db` **存在且不为 null**；三者**打印实测值**，不猜。读法回退 **socat → nc -U → python3**（设备自带），三种都不可用才 SKIP 并列出设备上有什么；有工具却读不到 = 控制面没响应，判 FAIL | 数据面没接线 / 编数值；**设备没有 socat、nc 是 netcat-traditional（不支持 `-U`）时不许直接 SKIP**（2026-12-13 踩过） |
 | 7 | 写路径 | 登录拿会话 → 取 CSRF → `PUT /api/volume {db: 非默认值}` → **任何 403 立即 FAIL** → `GET` 回读一致 → 还原原值并回读确认 | D-033：用户一点就 403 正是这条漏的 |
 
 补充纪律：
@@ -93,8 +93,16 @@ BASE_URL=http://192.168.63.222 KHAEN_DEPLOY_PASSWORD='<设备管理员密码>' n
 - **不猜原值**：第 7 项若 `GET /api/volume` 回 `available=false`（拿不到真实原值），**不写**，判 SKIP 并说明
   ——宁可少测一项，也不许编一个「原值」去还原（D-008）。
 - **不碰出声**：唯一的设备侧写操作是 `/api/volume` 的数字域增益（D-030），不碰声卡/功放、不解除静音。
-- **不用 Python**（D-032）：JSON 只取少数标量字段，用 `sed`/`grep` 精确提取；脚本自带 `--self-test`
-  用真实响应形状的样本自检这些解析函数（可在 CI 跑，不连设备）。
+- **脚本本体不用 Python**（D-032）：JSON 只取少数标量字段，用 `sed`/`grep` 精确提取；脚本自带
+  `--self-test` 用真实响应形状的样本自检这些解析函数（可在 CI 跑，不连设备）。
+  唯一例外是**设备侧**读控制 socket 的最后回退：设备上 `socat` 缺失、`nc` 是 netcat-traditional
+  （不支持 `-U`）时，用设备自带的 `python3` 连一次 unix socket 读一行 JSON（程序用 base64 传输，
+  避免引号层数失控）。这不是"项目内新增 Python 依赖"：脚本仍是纯 bash，python3 只是设备上已有的读法。
+- **ssh 抗抖动**（2026-12-13 实测）：设备 sshd 在短时间内多次连接后会偶发一次
+  `Connection closed by 192.168.63.222 port 22`，等几十秒即恢复。门禁因此：① 本机 ssh 支持时用
+  `ControlMaster` 复用连接（探测失败/不可用则如实降级为逐次连接）；② 每条 ssh 命令在**连接类失败**
+  （退出码 255）上重试 3 次、间隔 2/5/10 秒，重试逐次打印，3 次都失败才判红。远端命令自身的非 0
+  退出码**不**重试（否则每条检查白等 17 秒）。
 
 ### 4.2 退出码（语义固定）
 
@@ -153,16 +161,18 @@ BASE_URL=http://192.168.63.222 KHAEN_DEPLOY_PASSWORD='<设备管理员密码>' n
 | 项 | 状态 |
 | --- | --- |
 | `deploy/verify-deploy.sh` 语法（`bash -n`） | **实测** 通过 |
-| `verify-deploy.sh --self-test`（JSON 标量提取 / `/proc/<pid>/stat` starttime / 版本归一 / 数值归一 / JSON 转义，共 22 条断言） | **实测** 通过 |
+| `verify-deploy.sh --self-test`（JSON 标量提取 / `/proc/<pid>/stat` starttime / 版本归一 / 数值归一 / JSON 转义 / **多行 manifest 的 `files[]` 条目解析** / **游离进程过滤（MainPID 除外）** / ssh 重试计划，共 31 条断言） | **实测** 通过 |
 | `verify-deploy.sh` 参数与退出码 0/2（`--help`、缺 `--ssh`、缺 `--expect`、未知参数） | **实测** 通过 |
 | `verify-deploy.sh` 退出码 1（FAIL 路径，含 ssh 不可达 / HTTP 不可达 / 控制 socket 不存在） | **实测** 通过（本机 127.0.0.1 不可达场景） |
 | 第 4 项 `/healthz`、第 5 项 index asset 文件名+sha256、第 7 项登录 + CSRF 获取 | **实测** 通过（对**本机临时 daemon**，非设备） |
-| 第 1/2/3/6 项（版本目录、manifest sha256、运行中进程、控制面 socket） | **NOT_RUN**：需要真机；本地无法伪造 `/proc`/`/opt/khaen`/rt-host socket |
+| 第 1/2/3/6 项（版本目录、manifest sha256、运行中进程、控制面 socket） | **实测** 通过：见下方 2026-12-13 真机一轮（此前是 NOT_RUN；本地无法伪造 `/proc`/`/opt/khaen`/rt-host socket） |
 | 第 7 项的「真写 + 回读 + 还原」 | **NOT_RUN**：本机临时 daemon 上 `/api/volume` 是 `available=false`（无 rt-host 控制通道），脚本按设计判 SKIP 而不是编一个值去写 |
 | `device-smoke` 用例 1/4/5（路由解析、折叠侧栏、矩阵三处滚动） | **实测** 通过（对本机临时 daemon + 设备夹具） |
 | `device-smoke` 用例 2 的 11 个路由 | 10/11 **实测** 通过；`/system/logs` 在 Windows 本机栈返回 503（无 journald）而红——**真机上应为 200**，属 NOT_RUN |
 | `device-smoke` 用例 3（写路径） | **NOT_RUN**：本机栈 `available=false`，用例按设计判红 |
-| 对 N150（192.168.63.222）的任何实际执行 | **NOT_RUN**：本轮任务明确禁止连设备、禁止装机、禁止出声 |
+| 对 N150（192.168.63.222）的实际执行（2026-12-13，只读；`--release` 用设备上 0.2.15 发布件的 manifest 副本，无 `KHAEN_DEPLOY_PASSWORD`） | **实测**：脚本修 A/B/C/D 之后 **PASS 16 / FAIL 0 / SKIP 1 / WARN 0**，`DEPLOY GATE: PASS`；唯一 SKIP 是第 7 项写路径（没给管理员密码） |
+| 设备侧「瞬时断连 → 重试后恢复」真实一轮 | **NOT_RUN**（不可按需复现，且不许扰动设备）：重试用 `PATH` 注入的假 ssh 验证（前两次返回 255「Connection closed」，第三次转到真 ssh → 门禁照常全绿） |
+| 游离进程 WARN 的真实样本 | **NOT_RUN**：设备当前没有游离进程（重启后已消失），造一个就等于写设备状态；该过滤逻辑由 `--self-test` 的回归样本覆盖 |
 
 ## 9. 关联
 

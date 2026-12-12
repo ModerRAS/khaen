@@ -97,6 +97,9 @@
 //! 0 = 正常跑完（`KHAEN_RUN_SECONDS` 到点）；1 = 运行期不可恢复错误（带稳定错误码）；
 //! 2 = 配置/环境错误（含方案文件读取/ABI 错误）。**设备缺失/掉线永不退出**。
 //!
+//! `--version` / `-V` 与 `--help` / `-h`：打印后退出 **0**，不启动数据面（不打开 ALSA、不起线程）；
+//! 不认识的参数退出 **2**（T34：二进制必须能"问一句就走"，绝不能一边挂着启动一边当版本探测）。
+//!
 //! # 实时约束说明（重要）
 //!
 //! `Runtime::run_block` 本身是零分配/无锁/无 IO 的；但本验证工具的**主循环**等于块线程：
@@ -113,18 +116,156 @@
 //! 就能检查这些逻辑的**类型正确性**；Unix socket 传输是 `cfg(unix)` 的（Windows 无传输实现，
 //! 控制核心与内存双工/回环夹具仍参与测试）。运行期仍需要 Linux + ALSA 才能出声；
 //! Windows 只打一条说明并退出 2。
-#[cfg(target_os = "linux")]
+/// 进程入口：**先看参数**，再决定是否真的启动数据面。
+///
+/// 为什么参数必须排在最前面（T34，2026-12-13 实测）：`khaen-daemon --version` 曾经不被识别，
+/// 于是继续走启动流程、挂在监听端口上永不退出；设备上留下一个残留进程，部署门禁扫进程时把它
+/// 当成"正在提供服务的进程"而假红。本进程同样处理：`--version` / `--help` 打印后 **exit 0**，
+/// 不打开 ALSA、不起收包线程、不建控制 socket；不认识的参数 exit 2（宁可不启动）。
 fn main() -> std::process::ExitCode {
+    let argv: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    if let Some(code) = cli::early_exit(&argv) {
+        return std::process::ExitCode::from(u8::try_from(code).unwrap_or(2));
+    }
+    platform_main()
+}
+
+#[cfg(target_os = "linux")]
+fn platform_main() -> std::process::ExitCode {
     app::run::<khaen_host::alsa_backend::AlsaPcm>()
 }
 
 #[cfg(not(target_os = "linux"))]
-fn main() -> std::process::ExitCode {
+fn platform_main() -> std::process::ExitCode {
     eprintln!(
         "khaen-rt-host requires Linux ALSA; this build is a compile-only stub. \
          Use the Linux release artifact on the target machine."
     );
     std::process::ExitCode::from(2)
+}
+
+/// 命令行参数（T34）：只认 `--version` / `-V` / `--help` / `-h`。
+///
+/// 与 `khaen-daemon` 同一套语义（两个二进制都得能"问一句就走"）：打印后 exit 0、不启动服务；
+/// 不认识的参数 exit 2。版本来源是 `KHAEN_BUILD_VERSION`（build-release.sh 注入，与 daemon 的
+/// `/healthz` 同一事实源）；本机开发构建没有它，就如实说明"未注入"，不冒充发布版本。
+mod cli {
+    /// `--help` 的输出。systemd 用无参数方式启动（deploy/khaen-rt-host.service）。
+    pub const USAGE: &str = "\
+khaen-rt-host —— khaen 实时主机进程（AES67 RTP 输入 → 方案图 → ALSA 播放）
+
+用法：
+  khaen-rt-host                 启动数据面（systemd 就这样拉起；配置全走环境变量 KHAEN_*）
+  khaen-rt-host --version, -V   打印版本后退出 0（不启动数据面）
+  khaen-rt-host --help, -h      打印本说明后退出 0（不启动数据面）
+
+需要 Linux + ALSA；配置示例见 deploy/rt-host.env.example（设备上 /etc/khaen/rt-host.env）。
+";
+
+    /// 参数分类（纯函数：给定 argv，分类结果唯一，便于单测）。
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Action {
+        /// 无参数：正常启动数据面。
+        Serve,
+        /// 打印版本后退出 0。
+        Version,
+        /// 打印用法后退出 0。
+        Help,
+        /// 不认识的参数：打印错误后退出 2（不启动数据面）。
+        Unknown(String),
+    }
+
+    pub fn classify(args: &[String]) -> Action {
+        match args.first().map(String::as_str) {
+            None => Action::Serve,
+            Some("--version") | Some("-V") => Action::Version,
+            Some("--help") | Some("-h") => Action::Help,
+            Some(other) => Action::Unknown(other.to_string()),
+        }
+    }
+
+    /// 版本行：发布版本（构建期注入）优先，缺失时如实回退 crate 版本并说明未注入。
+    pub fn version_line() -> String {
+        let crate_version = env!("CARGO_PKG_VERSION");
+        match option_env!("KHAEN_BUILD_VERSION") {
+            Some(release) => format!("khaen-rt-host {release}（crate {crate_version}）"),
+            None => {
+                format!("khaen-rt-host {crate_version}（本机构建：未注入 KHAEN_BUILD_VERSION）")
+            }
+        }
+    }
+
+    /// 早退判定：`Some(退出码)` 表示**不要启动数据面**；`None` 表示按无参数正常启动。
+    pub fn early_exit(args: &[String]) -> Option<i32> {
+        match classify(args) {
+            Action::Serve => None,
+            Action::Version => {
+                println!("{}", version_line());
+                Some(0)
+            }
+            Action::Help => {
+                print!("{USAGE}");
+                Some(0)
+            }
+            Action::Unknown(arg) => {
+                eprintln!("khaen-rt-host: 不认识的参数：{arg}");
+                eprintln!(
+                    "（--help 看用法；不认识的参数不会被忽略，避免静默启动一个打错字的数据面）"
+                );
+                Some(2)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{classify, version_line, Action};
+
+        fn args(items: &[&str]) -> Vec<String> {
+            items.iter().map(|item| (*item).to_string()).collect()
+        }
+
+        #[test]
+        fn no_arguments_means_start_the_data_plane() {
+            assert_eq!(classify(&args(&[])), Action::Serve);
+        }
+
+        #[test]
+        fn version_flags_are_recognised() {
+            assert_eq!(classify(&args(&["--version"])), Action::Version);
+            assert_eq!(classify(&args(&["-V"])), Action::Version);
+        }
+
+        #[test]
+        fn help_flags_are_recognised() {
+            assert_eq!(classify(&args(&["--help"])), Action::Help);
+            assert_eq!(classify(&args(&["-h"])), Action::Help);
+        }
+
+        #[test]
+        fn unknown_argument_is_rejected_instead_of_ignored() {
+            assert_eq!(
+                classify(&args(&["--plan", "/tmp/x.plan"])),
+                Action::Unknown("--plan".to_string())
+            );
+        }
+
+        #[test]
+        fn version_line_names_the_binary_and_the_crate_version() {
+            let line = version_line();
+            assert!(
+                line.starts_with("khaen-rt-host "),
+                "unexpected line: {line}"
+            );
+            assert!(
+                line.contains(env!("CARGO_PKG_VERSION")),
+                "version line must carry the crate version: {line}"
+            );
+        }
+    }
 }
 
 // 设备缺失/重开监督循环（T42o）：平台无关（时钟/设备都可注入），Windows 上同样参与
