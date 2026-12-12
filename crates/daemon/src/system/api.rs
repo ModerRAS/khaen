@@ -26,8 +26,8 @@ use crate::host_link::LinkSnapshot;
 use crate::system::error_code as code;
 use crate::system::probe::{DAEMON_UNIT, RT_HOST_UNIT};
 use crate::system::{
-    log_unit_name, BuildInfo, RestartPolicy, DEFAULT_LOG_LINES, DIAGNOSTICS_SCHEMA, INFO_SCHEMA,
-    LOGS_SCHEMA, MAX_LOG_LINES, RESTART_TARGET,
+    engine_policy_source, log_unit_name, BuildInfo, RestartPolicy, DEFAULT_LOG_LINES,
+    DIAGNOSTICS_SCHEMA, INFO_SCHEMA, LOGS_SCHEMA, MAX_LOG_LINES, RESTART_TARGET,
 };
 use crate::DaemonState;
 
@@ -176,6 +176,16 @@ pub fn compose_info(state: &DaemonState, now: SystemTime) -> Value {
         "last_restarted_at": last_restarted_at,
     });
 
+    // 引擎启停能力（加法字段）：读的正是 POST /api/system/engine 的守卫所用的同一份策略，
+    // 前端据此在点击前决定按钮能不能点，而不是"点一次被 403 学到"。
+    let engine_policy = state.engine_policy();
+    if !engine_policy.allowed() {
+        if let Some(reason) = engine_policy.reason() {
+            reasons.insert("engine".to_string(), reason.to_string());
+        }
+    }
+    let engine = engine_capability(engine_policy);
+
     let option_field = |value: &Option<String>| match value {
         Some(value) => Value::String(value.clone()),
         None => Value::Null,
@@ -207,7 +217,21 @@ pub fn compose_info(state: &DaemonState, now: SystemTime) -> Value {
         "devices": devices,
         "host_link": host_link,
         "restart": restart,
+        "engine": engine,
         "reasons": reasons_json(&reasons),
+    })
+}
+
+/// /api/system/info 的 `engine` 能力块（加法字段）。
+///
+/// 入参就是 `DaemonState::engine_policy()`——与 `POST /api/system/engine` 的守卫同一份策略，
+/// 因此 info 报的 allowed 与端点行为不可能不一致（不复制判断、不读第二处 env）。
+/// `source` 只说明门禁值来自哪个环境变量，供 UI 显示"要去哪里打开"。
+fn engine_capability(policy: &RestartPolicy) -> Value {
+    json!({
+        "allowed": policy.allowed(),
+        "reason": policy.reason(),
+        "source": engine_policy_source(),
     })
 }
 
@@ -426,6 +450,8 @@ fn fallback_info_body(state: &DaemonState, message: &str) -> Value {
         "devices": [],
         "host_link": { "connected": false, "since": Value::Null, "socket": Value::Null, "status_age_ms": Value::Null },
         "restart": { "allowed": state.restart_policy().allowed(), "reason": state.restart_policy().reason(), "target": RESTART_TARGET, "last_restarted_at": Value::Null },
+        // 门禁值与采集无关（启动时已解析），降级时仍如实给出。
+        "engine": engine_capability(state.engine_policy()),
         "reasons": { "info": format!("system info collection failed: {message}") },
     })
 }
@@ -900,6 +926,29 @@ mod tests {
         assert_eq!(name, "khaen-diagnostics-v0.1.2-20261126T073523Z.json");
         let fallback = diagnostics_filename(&build_info(None), now);
         assert_eq!(fallback, "khaen-diagnostics-v0.1.0-20261126T073523Z.json");
+    }
+
+    #[test]
+    fn engine_capability_mirrors_the_same_gate_as_the_endpoint() {
+        // env 开（engine_policy_from_value 是 engine_policy_from_env 的纯解析核心）：
+        // allowed=true 且没有原因，source 指向唯一的开关。
+        let enabled = engine_capability(&crate::system::engine_policy_from_value(Some("1")));
+        assert_eq!(enabled["allowed"], Value::Bool(true));
+        assert!(enabled["reason"].is_null());
+        assert_eq!(
+            enabled["source"],
+            Value::String("env:KHAEN_ALLOW_ENGINE_CONTROL".to_string())
+        );
+
+        // env 未设置：allowed=false，reason 非空且含 env 名（人能照着改）。
+        let disabled = engine_capability(&crate::system::engine_policy_from_value(None));
+        assert_eq!(disabled["allowed"], Value::Bool(false));
+        let reason = disabled["reason"].as_str().expect("关闭时必须有原因");
+        assert!(reason.contains("KHAEN_ALLOW_ENGINE_CONTROL"), "{reason}");
+        assert_eq!(
+            disabled["source"],
+            Value::String("env:KHAEN_ALLOW_ENGINE_CONTROL".to_string())
+        );
     }
 
     #[test]

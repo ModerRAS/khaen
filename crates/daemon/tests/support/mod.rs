@@ -209,13 +209,29 @@ pub async fn spawn_with_link(link: Arc<HostLink>, rt_status_file: Option<PathBuf
 }
 
 /// 用临时状态目录 + 注入系统采集/构建信息/重启能力启动服务（T46 系统页测试；自动 setup/login）。
+///
+/// 引擎启停能力（T26）沿用 DaemonState 的默认取值：与生产一致，由 `engine_policy_from_env()`
+/// 解析 `KHAEN_ALLOW_ENGINE_CONTROL`。需要钉住某一侧的场景用 [`spawn_with_system_and_engine`]。
 pub async fn spawn_with_system(
     probe: Arc<dyn SystemProbe>,
     build: BuildInfo,
     restart: RestartPolicy,
 ) -> TestServer {
-    let dir = Arc::new(TempStateDir::new("system"));
-    let mut server = spawn_at_with_system(dir.path(), probe, build, restart).await;
+    let engine = khaen_daemon::system::engine_policy_from_env();
+    spawn_with_system_and_engine(probe, build, restart, engine).await
+}
+
+/// 同 [`spawn_with_system`]，但显式注入引擎启停能力（T26：info.engine 与 /api/system/engine
+/// 是同一份策略，测试要分别覆盖“开”和“关”两侧，不能靠进程环境——并行测试会互相干扰）。
+pub async fn spawn_with_system_and_engine(
+    probe: Arc<dyn SystemProbe>,
+    build: BuildInfo,
+    restart: RestartPolicy,
+    engine: RestartPolicy,
+) -> TestServer {
+    let dir = Arc::new(TempStateDir::new("system-engine"));
+    let mut server =
+        spawn_at_with_system_and_engine(dir.path(), probe, build, restart, engine).await;
     server.owned_dir = Some(Arc::clone(&dir));
     server.session = Some(bootstrap_session(&server).await);
     server
@@ -227,6 +243,18 @@ pub async fn spawn_at_with_system(
     probe: Arc<dyn SystemProbe>,
     build: BuildInfo,
     restart: RestartPolicy,
+) -> TestServer {
+    let engine = khaen_daemon::system::engine_policy_from_env();
+    spawn_at_with_system_and_engine(state_dir, probe, build, restart, engine).await
+}
+
+/// 同 [`spawn_at_with_system`]，但显式注入引擎启停能力（T26）。
+pub async fn spawn_at_with_system_and_engine(
+    state_dir: &Path,
+    probe: Arc<dyn SystemProbe>,
+    build: BuildInfo,
+    restart: RestartPolicy,
+    engine: RestartPolicy,
 ) -> TestServer {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
@@ -242,6 +270,7 @@ pub async fn spawn_at_with_system(
     .with_system_probe(probe)
     .with_build_info(build)
     .with_restart_policy(restart)
+    .with_engine_policy(engine)
     // 出声门禁在测试里注入「永远允许」：真实门禁按墙钟判时段，CI 里会随机红。
     .with_sound_gate(Arc::new(khaen_daemon::speaker_test::AlwaysAllowGate));
     let state = Arc::new(state);

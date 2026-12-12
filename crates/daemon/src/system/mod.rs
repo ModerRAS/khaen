@@ -158,8 +158,16 @@ impl Default for RestartPolicy {
 /// 复用 RestartPolicy 的形状（allowed + reason），只是文案与开关不同：
 /// 默认允许 daemon 随意起停声卡是危险的，必须显式打开。
 pub fn engine_policy_from_env() -> RestartPolicy {
-    let raw = std::env::var(ENGINE_ENV).ok();
-    match raw.as_deref().map(str::trim) {
+    engine_policy_from_value(std::env::var(ENGINE_ENV).ok().as_deref())
+}
+
+/// 纯解析引擎启停开关（测试不读进程环境）：只有 "1" 启用，其余值一律不启用并带原因。
+///
+/// **单一真源**：daemon 启动时用它得到 `DaemonState::engine_policy`；`POST /api/system/engine`
+/// 的守卫与 `GET /api/system/info` 的 `engine` 能力块读的是同一份策略，不各抄一份判断，
+/// 所以 info 说"不能点"时端点必然 403，反之亦然。
+pub fn engine_policy_from_value(raw: Option<&str>) -> RestartPolicy {
+    match raw.map(str::trim) {
         Some("1") => RestartPolicy::enabled(),
         Some("0") => RestartPolicy::disabled(format!(
             "{ENGINE_ENV}=0: starting/stopping the engine is explicitly disabled"
@@ -173,6 +181,13 @@ pub fn engine_policy_from_env() -> RestartPolicy {
     }
 }
 
+/// `/api/system/info` 的 `engine.source`：门禁值只来自 `ENGINE_ENV`（加法字段的来源标签）。
+///
+/// 与环境变量名同一处定义，避免 info 里另写一份 `"env:KHAEN_ALLOW_ENGINE_CONTROL"` 字面量。
+pub fn engine_policy_source() -> String {
+    format!("env:{ENGINE_ENV}")
+}
+
 /// 组装 /api/system/* 路由（挂到全局 auth 中间件之下；/healthz 由 lib::router 直接注册）。
 pub fn routes() -> Router<Arc<DaemonState>> {
     Router::new()
@@ -182,4 +197,29 @@ pub fn routes() -> Router<Arc<DaemonState>> {
         .route("/api/system/password", post(api::password))
         .route("/api/system/restart", post(api::restart))
         .route("/api/system/engine", post(api::engine))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_policy_from_value_is_fail_closed() {
+        // 只有明确 "1"（允许两侧空白）才开启；其余一律关，并给能照着改的原因。
+        assert!(engine_policy_from_value(Some("1")).allowed());
+        assert!(engine_policy_from_value(Some(" 1 ")).allowed());
+        for raw in [None, Some(""), Some("0"), Some("yes"), Some("true")] {
+            let policy = engine_policy_from_value(raw);
+            assert!(!policy.allowed(), "{raw:?} 不能启用引擎控制");
+            let reason = policy.reason().expect("关闭时必须带原因");
+            assert!(reason.contains(ENGINE_ENV), "{raw:?}: {reason}");
+        }
+    }
+
+    #[test]
+    fn engine_policy_source_names_the_env_switch() {
+        // info.engine.source 的唯一来源：与 ENGINE_ENV 常量同处定义。
+        assert_eq!(engine_policy_source(), format!("env:{ENGINE_ENV}"));
+        assert_eq!(engine_policy_source(), "env:KHAEN_ALLOW_ENGINE_CONTROL");
+    }
 }

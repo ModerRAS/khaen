@@ -15,10 +15,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use khaen_daemon::auth::SESSION_COOKIE;
-use khaen_daemon::system::{BuildInfo, DeviceInfo, RestartPolicy, ServiceSnapshot, SystemProbe};
+use khaen_daemon::system::{
+    engine_policy_from_value, BuildInfo, DeviceInfo, RestartPolicy, ServiceSnapshot, SystemProbe,
+};
 use serde_json::Value;
 
-use support::{spawn_at_with_system, spawn_with_system, TestServer, TEST_PASSWORD};
+use support::{
+    spawn_at_with_system, spawn_with_system, spawn_with_system_and_engine, TestServer,
+    TEST_PASSWORD,
+};
 
 /// 假系统采集：所有字段可注入，记录重启调用。
 #[derive(Debug)]
@@ -555,6 +560,120 @@ async fn engine_control_is_disabled_by_default_and_rejects_unknown_actions() {
         response.json()["error"]["details"]["field"],
         Value::String("action".into())
     );
+}
+
+// ---------------------------------------------------------------------------
+// /api/system/info 的 engine 能力块（T26：点了之前就知道能不能点）
+// ---------------------------------------------------------------------------
+
+/// "env 开"的引擎门禁：用 `engine_policy_from_value(Some("1"))` 注入——它正是
+/// `engine_policy_from_env()` 的纯解析核心，语义等同于进程里 KHAEN_ALLOW_ENGINE_CONTROL=1；
+/// 测试不 set_var 进程环境（并行测试会互相干扰，且 info 与端点读的是同一份注入策略）。
+fn engine_enabled() -> RestartPolicy {
+    engine_policy_from_value(Some("1"))
+}
+
+/// "env 关"的引擎门禁（None = 未设置，与默认部署一致）。
+fn engine_disabled() -> RestartPolicy {
+    engine_policy_from_value(None)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn info_engine_capability_is_allowed_when_the_switch_is_on() {
+    let server = spawn_with_system_and_engine(
+        Arc::new(FakeProbe::healthy()),
+        build_info(Some("v0.1.2")),
+        RestartPolicy::disabled("test"),
+        engine_enabled(),
+    )
+    .await;
+    let response = support::request(&server, "GET", "/api/system/info").await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json();
+    assert_eq!(body["engine"]["allowed"], Value::Bool(true));
+    assert!(body["engine"]["reason"].is_null());
+    assert_eq!(
+        body["engine"]["source"],
+        Value::String("env:KHAEN_ALLOW_ENGINE_CONTROL".into())
+    );
+    // 开着时 info 不再进 reasons（与 restart 同口径：只记关闭原因）。
+    assert!(body["reasons"].get("engine").is_none() || body["reasons"]["engine"].is_null());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn info_engine_capability_is_denied_with_a_reason_when_the_switch_is_off() {
+    let server = spawn_with_system_and_engine(
+        Arc::new(FakeProbe::healthy()),
+        build_info(Some("v0.1.2")),
+        RestartPolicy::disabled("test"),
+        engine_disabled(),
+    )
+    .await;
+    let body = support::request(&server, "GET", "/api/system/info")
+        .await
+        .json();
+    assert_eq!(body["engine"]["allowed"], Value::Bool(false));
+    let reason = body["engine"]["reason"].as_str().expect("关闭时必须给原因");
+    assert!(
+        reason.contains("KHAEN_ALLOW_ENGINE_CONTROL"),
+        "原因必须点出要设置哪个 env: {reason}"
+    );
+    assert_eq!(
+        body["engine"]["source"],
+        Value::String("env:KHAEN_ALLOW_ENGINE_CONTROL".into())
+    );
+    // 缺字段原因口径与 restart 一致：同一句也进 reasons.engine。
+    assert_eq!(body["reasons"]["engine"].as_str(), Some(reason));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn engine_endpoint_403_agrees_with_the_info_capability() {
+    // 关着的一侧：同一个服务上先问 info（说不能点），再真打端点（必须 403 unsupported），
+    // 两者 reason 逐字相同——证明 info 与端点是同一份门禁，不是两份判断。
+    let server = spawn_with_system_and_engine(
+        Arc::new(FakeProbe::healthy()),
+        build_info(Some("v0.1.2")),
+        RestartPolicy::disabled("test"),
+        engine_disabled(),
+    )
+    .await;
+    let info = support::request(&server, "GET", "/api/system/info")
+        .await
+        .json();
+    assert_eq!(info["engine"]["allowed"], Value::Bool(false));
+    let response = support::request_json(
+        &server,
+        "POST",
+        "/api/system/engine",
+        &serde_json::json!({"action": "start"}).to_string(),
+    )
+    .await;
+    assert_eq!(response.status, 403, "{}", response.body_text());
+    let body = response.json();
+    assert_eq!(body["error"]["code"], Value::String("unsupported".into()));
+    assert_eq!(info["engine"]["reason"], body["error"]["details"]["reason"]);
+
+    // 开着的一侧：info 说能点，端点就真的执行（systemctl 由假 probe 承接，不碰真设备）。
+    let server = spawn_with_system_and_engine(
+        Arc::new(FakeProbe::healthy()),
+        build_info(Some("v0.1.2")),
+        RestartPolicy::disabled("test"),
+        engine_enabled(),
+    )
+    .await;
+    let info = support::request(&server, "GET", "/api/system/info")
+        .await
+        .json();
+    assert_eq!(info["engine"]["allowed"], Value::Bool(true));
+    let response = support::request_json(
+        &server,
+        "POST",
+        "/api/system/engine",
+        &serde_json::json!({"action": "stop"}).to_string(),
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    assert_eq!(response.json()["changed"], Value::Bool(true));
 }
 
 // ---------------------------------------------------------------------------
