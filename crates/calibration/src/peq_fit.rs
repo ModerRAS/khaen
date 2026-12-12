@@ -6,7 +6,9 @@
 //! - 输出目标 FIR（线性相位，D 上报，按 4096 常规预算；**唯一延迟定义**：固有群延迟
 //!   GD=(taps-1)/2 只由系数承载，下游 T66 plan role.delay_samples 不得再叠加，见
 //!   `design_target_fir` 与 compile_apply::linear_phase_group_delay_samples）；
-//! - 目标只接受内置 flat/tilt10（用户裁决 F-15：自定义 sha256 一律 E_FIT_TARGET）；
+//! - 目标来源二分（D-034 对用户裁决 F-15 的收窄）：内置仍只认 flat/tilt10（自定义 sha256
+//!   一律 E_FIT_TARGET，语义与数值一字不改）；用户手画、经 daemon 校验并落盘的曲线走
+//!   `TargetSource::UserCurve`，内容非法返回 E_TARGET_CURVE_INVALID，不静默降级；
 //! - 每通道 trim 与 D7 削波/headroom 报告（预测峰值 <= -6 dBFS、headroom >= 6 dB）；
 //! - 发布 khaen-modal-peq/v1 系数、目标 FIR 系数与 khaen-peq-fit/v1 报告；
 //! - 模态残差（PEQ 后 / P 后）与给 T50/G 的残余曲线同在报告里，G 不得重复切同一 tone。
@@ -15,7 +17,8 @@
 //! （flat/tilt10/target 读取）、T63 positions（多点 plan 与质量门）、T49 timebase（phase basis）、
 //! T60 job（StageCtx artifact 发布）。
 //!
-//! 写域：本文件 + crates/calibration/tests/T64/ + rt-stack/evidence/T64/。未改公共 lib.rs/mod.rs/CLI。
+//! 写域：本文件 + crates/calibration/tests/T64/ + crates/calibration/tests/t99_user_target.rs
+//! + rt-stack/evidence/T64/。未改公共 lib.rs/mod.rs/CLI。
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -178,6 +181,8 @@ pub const E_FIT_QUALITY_STALE: &str = "E_FIT_QUALITY_STALE";
 pub const E_FIT_DESIGN: &str = "E_FIT_DESIGN";
 pub const E_FIT_NUMERIC: &str = "E_FIT_NUMERIC";
 pub const E_FIT_HEADROOM: &str = "E_FIT_HEADROOM";
+/// 用户目标曲线（`TargetSource::UserCurve`）内容非法（D-034 对 F-15 的收窄）。
+pub const E_TARGET_CURVE_INVALID: &str = "E_TARGET_CURVE_INVALID";
 
 // ---------------------------------------------------------------------------
 // 错误类型
@@ -492,6 +497,9 @@ impl PeqFitOptions {
 pub struct PeqFitRequest<'a> {
     pub plan: &'a MultipointPlan,
     pub target: &'a TargetCurve,
+    /// 目标来源（D-034 对 F-15 的收窄）：默认 [`TargetSource::Builtin`]（老门）。
+    /// 用户手画曲线必须用 [`PeqFitRequest::with_target_source`] 显式声明，不会静默降级。
+    pub target_source: TargetSource,
     pub curves: &'a [PositionCurve],
     pub channel_bands: &'a [ChannelBand],
     pub design_quality: Option<&'a PositionQualityReport>,
@@ -508,6 +516,7 @@ impl<'a> PeqFitRequest<'a> {
         Self {
             plan,
             target,
+            target_source: TargetSource::Builtin,
             curves,
             channel_bands: &[],
             design_quality: None,
@@ -533,6 +542,13 @@ impl<'a> PeqFitRequest<'a> {
 
     pub fn with_created_unix(mut self, created_unix: u64) -> Self {
         self.created_unix = created_unix;
+        self
+    }
+
+    /// 声明目标来源（D-034 对 F-15 的收窄）：daemon 校验并落盘的用户手画曲线用
+    /// [`TargetSource::UserCurve`]；未声明的调用方保持 `Builtin` 老门（行为不变）。
+    pub fn with_target_source(mut self, target_source: TargetSource) -> Self {
+        self.target_source = target_source;
         self
     }
 }
@@ -774,6 +790,119 @@ impl TargetShape {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 目标来源（D-034：对用户裁决 F-15 的收窄）—— 内置 vs 用户手画曲线
+// ---------------------------------------------------------------------------
+
+/// 目标来源：内置（F-15 老门）或用户手画曲线（D-034 收窄后的新门）。
+///
+/// - [`TargetSource::Builtin`]：sha256 必须反查到内置 flat/tilt10，否则 [`E_FIT_TARGET`]；
+///   错误码、消息与判定顺序与 F-15 原文**一字不改**（T64 冻结用例走这条）。
+/// - [`TargetSource::UserCurve`]：接受 daemon 校验并落盘的曲线，内容校验见
+///   [`validate_user_target_curve_points`]；非法返回 [`E_TARGET_CURVE_INVALID`]。
+///   该来源**不**降级成 `custom`，也**不**跳过校验。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetSource {
+    /// 内置 flat/tilt10（F-15 原文口径）。
+    Builtin,
+    /// 用户手画、daemon 校验并落盘的曲线（D-034 收窄口径）。
+    UserCurve,
+}
+
+/// 用户曲线在报告/产物里的 id（`TargetShape::id` → report.target.id / design curve_id）。
+pub const USER_CURVE_TARGET_ID: &str = "user_curve";
+/// 用户曲线最少点数（20 Hz–20 kHz 按 1/48 oct 约 480 点；8 点是最低可比口径）。
+pub const USER_CURVE_MIN_POINTS: usize = 8;
+/// 用户曲线必须覆盖的频率下界（Hz；与 CONTRACT/spec 5.2 目标频带一致）。
+pub const USER_CURVE_COVER_LO_HZ: f64 = 20.0;
+/// 用户曲线必须覆盖的频率上界（Hz）。
+pub const USER_CURVE_COVER_HI_HZ: f64 = 20_000.0;
+/// 用户曲线相对 1 kHz 允许的最大正 boost（dB）。
+///
+/// **单一真源**：直接取 producer 的 D7 硬帽 [`MAX_BOOST_CAP_DB`]（+3 dB），不另写数字。
+///
+/// 为什么用户曲线不能超过 producer 硬帽：[`PeqFitOptions::effective_boost_cap_db`]
+/// 会把调用方的 cap `clamp` 到 [`MAX_BOOST_CAP_DB`]，而"按 +3 dB 执行"只有一条
+/// 报告字符串，用户看不到。若校验门放行 +5 dB 而 producer 只执行 +3 dB，用户画好的曲线
+/// 就被**静默按 +3 dB 执行**——这正是 F-15/D7 明令禁止的静默修正。因此校验上限必须与
+/// 硬帽同值；将来改硬帽而忘改门，T99 的防漂移断言会立刻红。
+pub const USER_CURVE_MAX_BOOST_DB: f64 = MAX_BOOST_CAP_DB;
+
+fn user_curve_err(message: impl Into<String>) -> PeqFitError {
+    PeqFitError::new(E_TARGET_CURVE_INVALID, message)
+}
+
+/// 用户目标曲线内容校验（D-034 / F-15 收窄）：点数 / 有限性 / 严格升序（单调频率网格）
+/// / 覆盖 20 Hz–20 kHz / 相对 1 kHz 的 boost 上限；非法返回 [`E_TARGET_CURVE_INVALID`]。
+///
+/// 公开给 daemon 落盘前预校验，也供测试直接构造非法点列（[`TargetCurve`] 本身只能由
+/// 校验过的导入路径产生，NaN/乱序在导入期就被拒，故这一层用点列直接覆盖）。
+pub fn validate_user_target_curve_points(points: &[CurvePoint]) -> Result<(), PeqFitError> {
+    if points.len() < USER_CURVE_MIN_POINTS {
+        return Err(user_curve_err(format!(
+            "用户目标曲线点数 {} < {USER_CURVE_MIN_POINTS}",
+            points.len()
+        )));
+    }
+    let mut previous = f64::NEG_INFINITY;
+    for (index, point) in points.iter().enumerate() {
+        if !point.freq_hz.is_finite() || !point.mag_db.is_finite() {
+            return Err(user_curve_err(format!(
+                "用户目标曲线第 {index} 点非有限（freq_hz={}, mag_db={}）",
+                point.freq_hz, point.mag_db
+            )));
+        }
+        if point.freq_hz <= 0.0 {
+            return Err(user_curve_err(format!(
+                "用户目标曲线第 {index} 点 freq_hz={} 非正",
+                point.freq_hz
+            )));
+        }
+        if !(point.freq_hz > previous) {
+            return Err(user_curve_err(format!(
+                "用户目标曲线第 {index} 点 freq_hz={} 未严格升序（频率网格必须单调）",
+                point.freq_hz
+            )));
+        }
+        previous = point.freq_hz;
+    }
+    let lo_hz = points[0].freq_hz;
+    let hi_hz = points[points.len() - 1].freq_hz;
+    if lo_hz > USER_CURVE_COVER_LO_HZ + 1e-9 || hi_hz < USER_CURVE_COVER_HI_HZ - 1e-9 {
+        return Err(user_curve_err(format!(
+            "用户目标曲线覆盖 [{lo_hz}, {hi_hz}] Hz，未覆盖 {USER_CURVE_COVER_LO_HZ}–{USER_CURVE_COVER_HI_HZ} Hz"
+        )));
+    }
+    let anchor_db = interpolate_curve_db(points, REFERENCE_FREQ_HZ)
+        .map_err(|error| user_curve_err(format!("用户目标曲线 1 kHz 参考值插值失败：{error}")))?;
+    let max_boost_db = points
+        .iter()
+        .map(|point| point.mag_db - anchor_db)
+        .fold(f64::NEG_INFINITY, f64::max);
+    if !max_boost_db.is_finite() {
+        return Err(user_curve_err("用户目标曲线 boost 非有限"));
+    }
+    if max_boost_db > USER_CURVE_MAX_BOOST_DB + 1e-9 {
+        return Err(user_curve_err(format!(
+            "用户目标曲线相对 1 kHz 最大 boost {max_boost_db:.3} dB 超过上限 +{USER_CURVE_MAX_BOOST_DB} dB\
+             （= producer D7 硬帽 MAX_BOOST_CAP_DB；不允许校验通过后按 cap 静默执行）"
+        )));
+    }
+    Ok(())
+}
+
+/// 对一份已导入的 [`TargetCurve`] 跑用户曲线内容校验（最终幅度口径：归一化 + reference gain，
+/// 与 [`prepare_target`] 采样后减 anchor 得到的形状一致）。
+fn validate_user_target_curve(target: &TargetCurve) -> Result<(), PeqFitError> {
+    let points: Vec<CurvePoint> = target
+        .raw_points()
+        .iter()
+        .zip(target.final_mag_db().iter())
+        .map(|(point, mag_db)| CurvePoint::new(point.freq_hz, *mag_db))
+        .collect();
+    validate_user_target_curve_points(&points)
+}
+
 /// 目标识别：按 canonical sha256 反查内置 flat/tilt10；对不上返回 None。
 ///
 /// F-15（用户裁决）：现行目标**只有** flat 与 tilt10。对不上两者 sha256 的曲线不再降级为
@@ -792,10 +921,30 @@ fn identify_builtin_target(target: &TargetCurve, fs: f64) -> Option<&'static str
     None
 }
 
-fn prepare_target(
+/// 内置老门入口（F-15 原文口径）：等价于 [`prepare_target_for_source`] + [`TargetSource::Builtin`]。
+///
+/// 签名与语义冻结（T64 冻结用例直接调用它）；分流见 [`prepare_target_for_source`]。
+pub fn prepare_target(
     target: &TargetCurve,
     fs: u32,
     reference_freq_hz: f64,
+) -> Result<TargetShape, PeqFitError> {
+    prepare_target_for_source(target, fs, reference_freq_hz, TargetSource::Builtin)
+}
+
+/// 目标准备（**分流点**，D-034 / F-15 收窄）：把目标曲线采样成 [`TargetShape`]。
+///
+/// 结构检查（runtime_rate / phase）两条来源共用、错误码不变；随后按 `source` 分流：
+/// - [`TargetSource::Builtin`]：采样后按 sha256 反查内置 flat/tilt10，对不上返回
+///   [`E_FIT_TARGET`]（与 F-15 原文完全一致）；
+/// - [`TargetSource::UserCurve`]：采样前先跑 [`validate_user_target_curve_points`]，
+///   非法返回 [`E_TARGET_CURVE_INVALID`]；`id` 记 [`USER_CURVE_TARGET_ID`]，sha256 仍取
+///   曲线自身（不改 staleness 链）。
+pub fn prepare_target_for_source(
+    target: &TargetCurve,
+    fs: u32,
+    reference_freq_hz: f64,
+    source: TargetSource,
 ) -> Result<TargetShape, PeqFitError> {
     let fs_f = fs as f64;
     if !target.meta().runtime_rate.is_finite() || (target.meta().runtime_rate - fs_f).abs() > 1e-6 {
@@ -813,6 +962,10 @@ fn prepare_target(
             "PEQ fit 只消费幅度目标；带 phase 的目标请走 T40/T65 相位设计",
         );
     }
+    // 分流：用户曲线先做内容校验（非法 E_TARGET_CURVE_INVALID）；内置仍只走末尾 sha256 反查。
+    if source == TargetSource::UserCurve {
+        validate_user_target_curve(target)?;
+    }
     let anchor_db = target.mag_db_at(reference_freq_hz).map_err(target_error)?;
     if !anchor_db.is_finite() {
         return fit_err(E_FIT_TARGET, "target 在参考频率处非有限");
@@ -827,22 +980,28 @@ fn prepare_target(
         }
         values_db.push(value);
     }
-    // F-15：只允许内置 flat/tilt10；custom/其它 sha256 一律稳定拒收 E_FIT_TARGET。
-    let id = identify_builtin_target(target, fs_f).ok_or_else(|| {
-        PeqFitError::new(
-            E_FIT_TARGET,
-            format!(
-                "target sha256={} 不是内置 flat/tilt10（用户裁决只允许 flat/tilt10；\
-                 自定义目标需先走 T11 目标导入裁决）",
-                target.target_sha256()
-            ),
-        )
-    })?;
+    let id = match source {
+        // F-15：只允许内置 flat/tilt10；custom/其它 sha256 一律稳定拒收 E_FIT_TARGET。
+        TargetSource::Builtin => identify_builtin_target(target, fs_f)
+            .ok_or_else(|| {
+                PeqFitError::new(
+                    E_FIT_TARGET,
+                    format!(
+                        "target sha256={} 不是内置 flat/tilt10（用户裁决只允许 flat/tilt10；\
+                         自定义目标需先走 T11 目标导入裁决）",
+                        target.target_sha256()
+                    ),
+                )
+            })?
+            .to_string(),
+        // D-034 收窄：用户曲线来源合法（内容已在入口校验），id 固定标记来源。
+        TargetSource::UserCurve => USER_CURVE_TARGET_ID.to_string(),
+    };
     Ok(TargetShape {
         grid,
         values_db,
         anchor_db,
-        id: id.to_string(),
+        id,
         sha256: target.target_sha256().to_string(),
         normalization: target.report().normalization.as_str().to_string(),
         reference_gain_db: target.meta().reference_gain_db,
@@ -1811,7 +1970,12 @@ fn prepare_context(request: &PeqFitRequest<'_>) -> Result<FitContext, PeqFitErro
     validate_sample_rate(fs).map_err(|error| PeqFitError::new(E_FIT_FS, error.to_string()))?;
     let fs_f = fs as f64;
     let upper_hz = freq_upper_hz(fs_f);
-    let target = prepare_target(request.target, fs, request.options.reference_freq_hz)?;
+    let target = prepare_target_for_source(
+        request.target,
+        fs,
+        request.options.reference_freq_hz,
+        request.target_source,
+    )?;
 
     // 质量门：T63 明确不允许在缺 SNR/clock/phase 时继续。
     if let Some(report) = request.design_quality {
