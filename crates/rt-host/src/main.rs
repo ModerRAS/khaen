@@ -2483,6 +2483,29 @@ mod tests {
         // ② 真实 host 输入对象：控制器在构造期建好并发布快照（不跑块循环）。
         let input = khaen_host::aes67_input::Aes67Input::new(settings.config.input.clone())
             .unwrap_or_else(|error| panic!("Aes67Input::new: {}", error.name()));
+        // 引擎侧边界确认（host AdaptiveConfig::for_ring，本次不改）：下限 = 一块，
+        // 上限由抖动环余量给出；初始 192 帧必须落在界内，且下限不低于一块。
+        let snapshot = input.adaptive_snapshot_cell().snapshot();
+        assert_eq!(snapshot.mode, "adaptive");
+        assert_eq!(snapshot.target_frames, 192, "引擎收到的初始目标就是 4 ms");
+        let block = settings.config.engine.block_frames as u64;
+        let bounds = khaen_host::input_latency::AdaptiveConfig::for_ring(
+            block,
+            input.capacity_frames() as u64,
+        )
+        .bounds();
+        assert_eq!(bounds.0, block, "下限就是一块（不低于一块）");
+        assert_eq!(
+            bounds.1, snapshot.max_frames,
+            "引擎快照里的上限与 for_ring 同源（128 帧块 + 1024 帧环 ⇒ 512 帧 = 10.67 ms）"
+        );
+        assert!(
+            (bounds.0..=bounds.1).contains(&snapshot.target_frames),
+            "初始目标 {target} 必须在 [{low}, {high}] 内",
+            target = snapshot.target_frames,
+            low = bounds.0,
+            high = bounds.1
+        );
         let cell = input.adaptive_snapshot_cell().clone();
         let views = app::input_buffer_views(&[cell], &settings.input_mode_sources);
 
