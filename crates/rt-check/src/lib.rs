@@ -1,24 +1,15 @@
-//! ⚠️ **OBSOLETE — 不要在这里继续开发**（since 0.2.12）
-//!
-//! 现状：离线契约检查 CLI（ABI 布局 / forbid / drop-audit）**从未接线**——CI 只跑
-//! fmt / clippy / test，`rt-check forbid|drop-audit` 从来不在门禁里，所以 RT 路径的
-//! F-/D- 规则实际上没有任何自动检查在跑；本 crate 的测试只跑自带 fixture，不扫真实代码。
-//! 证据：grep `rt-check|rt_check` → `.github/` 0 命中；`.github/workflows/ci.yml:56-61` 只有
-//! Format/Clippy/Test 三步；`tests/cli_smoke.rs:7` 声称「门禁对全仓的扫描由 CI 以
-//! `rt-check forbid --root crates` 单独执行」——**该步骤在 ci.yml 里不存在**（陈旧声明）。
-//! 处置：保留代码（crate 级 `#![deprecated]`）；删除条件：要么把它真正接进 CI 并维护规则
-//! （此时先去废弃标记），要么确认 RT 静态规则不再需要（改由 clippy/lint 覆盖）后整 crate 删除。
-//!
-//! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
-//!
-//! ---
-//!
 //! KHAEN 离线契约检查工具（crate khaen-rt-check；bin rt-check）——WBS T06。
+//!
+//! **状态：已接 CI**（2026-12-12，T321）。`.github/workflows/ci.yml` 的 "RT contract checks"
+//! 步骤会跑 abi-layout / forbid / drop-audit / coverage 四类检查；RT 模块清单见
+//! `crates/rt-check/rt-modules.txt`，历史与边界见 `docs/OBSOLETE.md`。
+//! 在这里加一条规则 = 直接进 CI 门禁（不需要再改工作流）。
 //!
 //! 子命令（core-v1 §12.2）：
 //! - abi-layout：§11 结构 size/align/offset + §3 时限/容量向量（T06 已实现）
 //! - forbid：扫描 RT-MODULE 文件的 F-01..F-44 禁止符号（T06 入口 + 正/负 fixture）
 //! - drop-audit：§13 无 RT 析构类型清单 + RT 模块 Drop/owned 类型扫描（T06 入口 + fixture）
+//! - coverage：RT 模块清单覆盖——host/rt-host 下每个 .rs 必须显式归类（T321，防新模块默认免检）
 //! - plan-hash：NOT_IMPLEMENTED（v2 方案文件 ABI v3 的 plan 打包/graph_id 属于 core T10）
 //! - state-machine：NOT_IMPLEMENTED（T21/T26 实现状态机模型测试）
 //!
@@ -32,17 +23,14 @@
 //!
 //! 工具只在控制区/离线运行，允许分配；不参与 RT 路径。
 
-// crate 级废弃标记（since 0.2.12，总表见 `docs/OBSOLETE.md`）：整个 crate 未接线。任何外部使用者
-// （含本 crate 的 bin 与 tests）都会收到 deprecation warning；bin/tests 里显式 `#![allow(deprecated)]`，
-// 因为那两处就是这套检查工具自己的入口与 fixture 回归，不是新路径。
-#![deprecated(
-    since = "0.2.12",
-    note = "rt-check 从未接进 CI/门禁（见 docs/OBSOLETE.md）；保留代码作参考，不要在此继续开发"
-)]
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 
 pub mod abi_layout;
 /// v1.1.2 ABI/RT 契约镜像（TODO(core)：core 提供 ABI/RT 类型后删除）。
 pub mod contract;
+pub mod coverage;
 pub mod drop_audit;
 pub mod forbid;
 
@@ -88,8 +76,28 @@ pub struct Violation {
     pub file: String,
     /// 1-based 行号（类型审计为 0）。
     pub line: usize,
-    /// 规则 ID（F-xx / D-xx / B-02 等）。
+    /// 规则 ID（F-xx / D-xx / C-xx / B-02 等）。
     pub rule: &'static str,
     /// 命中的符号/原因。
     pub detail: String,
+}
+
+/// 递归收集 .rs 文件（path 可以是目录或单个文件；调用方自行排序）。
+pub(crate) fn collect_rs_files(path: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    if path.is_file() {
+        if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            out.push(path.to_path_buf());
+        }
+        return Ok(());
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let child = entry.path();
+        if child.is_dir() {
+            collect_rs_files(&child, out)?;
+        } else if child.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            out.push(child);
+        }
+    }
+    Ok(())
 }

@@ -59,6 +59,20 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      # RT 路径静态契约门禁（2026-12-12 T321 接进 CI）：ABI 布局、F-/D- 规则扫描、RT 模块清单覆盖。
+      # root 必须限定：扫整棵 crates 会命中 crates/rt-check/fixtures/**/negative/（故意反例，12 条）。
+      # coverage 读 crates/rt-check/rt-modules.txt：host/rt-host 下一个 .rs 未归类（或清单失效）即失败。
+      - name: RT contract checks
+        run: |
+          set -euo pipefail
+          cargo run -q -p khaen-rt-check -- abi-layout
+          cargo run -q -p khaen-rt-check -- forbid --root crates/host
+          cargo run -q -p khaen-rt-check -- forbid --root crates/rt-host
+          cargo run -q -p khaen-rt-check -- forbid --root crates/core
+          cargo run -q -p khaen-rt-check -- drop-audit --root crates/host
+          cargo run -q -p khaen-rt-check -- drop-audit --root crates/rt-host
+          cargo run -q -p khaen-rt-check -- drop-audit --root crates/core
+          cargo run -q -p khaen-rt-check -- coverage
       - name: Build daemon for deploy smoke test
         run: cargo build -p khaen-daemon
       # 发布包里的 deploy/smoke-test.sh 是部署验收的第一步；用真实 daemon 的

@@ -1,0 +1,4 @@
+[scan]
+host/src/rt_a.rs
+
+[exclude]

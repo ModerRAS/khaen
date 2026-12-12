@@ -1,0 +1,5 @@
+[scan]
+host/src/rt_a.rs
+
+[exclude]
+rt-host/src/rt_b.rs  # fixture：纯数据搬运，不需要 RT 规则

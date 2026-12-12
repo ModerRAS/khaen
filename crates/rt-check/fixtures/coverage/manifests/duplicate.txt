@@ -1,0 +1,6 @@
+[scan]
+host/src/rt_a.rs
+host/src/rt_a.rs
+
+[exclude]
+rt-host/src/rt_b.rs  # fixture

@@ -1,0 +1,57 @@
+# RT 模块清单 —— rt-check coverage 的唯一输入（T321，2026-12-12 接进 CI）。
+#
+# 规则：crates/host/src/**/*.rs 与 crates/rt-host/src/**/*.rs 的每个文件必须出现在下面两段之一，
+# 否则 `rt-check coverage` FAIL —— 新模块不能默认免检。
+#   [scan]    RT 规则扫描对象：在音频线程/块线程执行，或定义 RT 可见契约
+#   [exclude] 显式排除：纯控制面 / 设置 / 测试 / 入口；每行必须写 `# 理由`，否则 FAIL
+#
+# 清单里列出但文件已删除的条目同样 FAIL（防清单腐烂）；路径相对 crates/（即 --root crates），
+# 一律用 /。新增 RT 模块：先写 RT-MODULE 头标记（见 crates/core/src/kernels/mod.rs），再加到 [scan]。
+
+[scan]
+host/src/aes67_bus.rs
+host/src/aes67_input.rs
+host/src/alsa_backend.rs
+host/src/backend.rs
+host/src/capture.rs
+host/src/engine.rs
+host/src/graph/content.rs
+host/src/graph/crossover.rs
+host/src/graph/matrix.rs
+host/src/graph/mod.rs
+host/src/graph/protection.rs
+host/src/graph/routing.rs
+host/src/input_latency.rs
+host/src/input_probe.rs
+host/src/output_stage.rs
+host/src/ring.rs
+host/src/runtime.rs
+host/src/safety.rs
+rt-host/src/control/bridge.rs
+rt-host/src/control/command.rs
+rt-host/src/control/snapshot.rs
+rt-host/src/recovery.rs
+
+[exclude]
+host/src/admission.rs  # 准入预算：图编译前的控制面校验，不在音频线程
+host/src/aes67_settings.rs  # AES67 设置 JSON 读写，启动期控制面
+host/src/control/mod.rs  # 主机控制协议（契约 B），控制面
+host/src/control/serve.rs  # 行协议循环，控制面
+host/src/lib.rs  # crate 根：只有 mod/重导出，无执行代码
+host/src/owner.rs  # 设备所有权注册表，文档明确只在打开/关闭时触碰（非实时）
+host/src/supervisor.rs  # 设备生命周期状态机，控制面
+rt-host/src/control/cal/engine.rs  # 校准引擎 seam：离线/真机测量编排，控制面
+rt-host/src/control/cal/mod.rs  # 校准模式 op 状态机，控制面
+rt-host/src/control/cal/solve.rs  # 校准求解（FIR 设计），控制面
+rt-host/src/control/cal/tests.rs  # 测试模块（cfg(test)）
+rt-host/src/control/core.rs  # 控制协议核心（契约 B 状态机），控制面
+rt-host/src/control/mod.rs  # 契约 B 服务端装配，控制面
+rt-host/src/control/reconfigure.rs  # 热重配协议：只发块边界命令，无逐样本代码
+rt-host/src/control/reconfigure_tests.rs  # 测试模块（cfg(test)）
+rt-host/src/control/test_support.rs  # 测试夹具（cfg(test)）
+rt-host/src/control/test_tone.rs  # 通道识别测试音：控制线程预渲染后交给块线程播放
+rt-host/src/control/tests.rs  # 测试模块（cfg(test)）
+rt-host/src/control/transport.rs  # 行协议传输，控制面
+rt-host/src/control/unix.rs  # cfg(unix) socket 传输，控制面
+rt-host/src/main.rs  # 进程入口：读配置/建 Runtime/调 drive_loop，无 RT 代码
+rt-host/src/sdp_config.rs  # 启动期 SDP 解析（离线、无设备）

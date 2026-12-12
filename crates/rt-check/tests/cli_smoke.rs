@@ -4,10 +4,9 @@
 //! - fixture 随 crate 内置（`crates/rt-check/fixtures/`），不再读 legacy `rt-stack/ci/fixtures/`；
 //! - 扫描根改为本 crate 的 `src/`：原实现扫 legacy workspace 全部 crates 作为门禁自证，
 //!   但 v2 workspace 由多 agent 并行开发，跨 crate 扫描会把别人的在途状态耦合成本 crate 的
-//!   测试失败；门禁对全仓的扫描由 CI 以 `rt-check forbid --root crates` 单独执行，不放在单元测试里。
-
-// 本测试回归的是 0.2.12 起标废弃的 khaen-rt-check（整个 crate 未接线）；冻结回归，不是新路径。
-#![allow(deprecated)]
+//!   测试失败；真实代码的门禁扫描由 CI 的 "RT contract checks" 步骤执行（2026-12-12 T321 接线，
+//!   root 限定 `crates/host` / `crates/rt-host` / `crates/core`，避开本 crate fixtures 里的
+//!   故意反例），不放在单元测试里。
 
 use std::path::PathBuf;
 use std::process::Command;

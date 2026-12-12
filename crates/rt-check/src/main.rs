@@ -2,14 +2,14 @@
 //!
 //! 退出码：0 = PASS；1 = 检查失败；2 = 用法/未知命令；3 = 子命令尚未实现（有明确 owner）。
 //! 工具离线运行、无外部依赖、不参与 RT 路径。
-
-// 本 bin 是 0.2.12 起标废弃的 khaen-rt-check 的入口（整个 crate 未接线）；保留作参考，不是新路径。
-#![allow(deprecated)]
+//!
+//! 已接 CI（2026-12-12，T321）：`.github/workflows/ci.yml` 的 "RT contract checks" 步骤执行
+//! abi-layout / forbid / drop-audit / coverage；RT 模块清单见 `crates/rt-check/rt-modules.txt`。
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use khaen_rt_check::{abi_layout, drop_audit, forbid, Report, TOOL_VERSION};
+use khaen_rt_check::{abi_layout, coverage, drop_audit, forbid, Report, TOOL_VERSION};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -33,6 +33,13 @@ fn main() -> ExitCode {
             }
             run_report("drop-audit", report)
         }
+        Some("coverage") => match coverage_args(&args[2..]) {
+            Ok((root, manifest)) => match coverage::run(&root, &manifest) {
+                Ok(report) => run_coverage(report),
+                Err(err) => fail_io("coverage", err),
+            },
+            Err(code) => code,
+        },
         Some("plan-hash") => not_implemented("plan-hash", "T12/T13（plan 打包与 graph_id 规范化）"),
         Some("state-machine") => not_implemented("state-machine", "T21/T26（状态机模型测试）"),
         Some("-h") | Some("--help") => {
@@ -75,6 +82,43 @@ fn root_arg(args: &[String]) -> Result<PathBuf, ExitCode> {
     Ok(root.unwrap_or_else(|| PathBuf::from("crates")))
 }
 
+/// coverage 参数：--root（默认 crates）、--manifest（默认 crate 自带 rt-modules.txt）。
+fn coverage_args(args: &[String]) -> Result<(PathBuf, PathBuf), ExitCode> {
+    let mut root: Option<PathBuf> = None;
+    let mut manifest: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--root" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("rt-check: --root 需要路径参数");
+                    return Err(ExitCode::from(2));
+                };
+                root = Some(PathBuf::from(value));
+            }
+            "--manifest" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("rt-check: --manifest 需要路径参数");
+                    return Err(ExitCode::from(2));
+                };
+                manifest = Some(PathBuf::from(value));
+            }
+            other if other.starts_with("--") => {
+                eprintln!("rt-check: 未知参数: {other}");
+                return Err(ExitCode::from(2));
+            }
+            other => root = Some(PathBuf::from(other)),
+        }
+        index += 1;
+    }
+    Ok((
+        root.unwrap_or_else(|| PathBuf::from("crates")),
+        manifest.unwrap_or_else(coverage::default_manifest),
+    ))
+}
+
 fn run_report(kind: &str, report: Report) -> ExitCode {
     if report.ok() {
         println!("PASS {kind} scanned={}", report.scanned);
@@ -93,6 +137,28 @@ fn run_report(kind: &str, report: Report) -> ExitCode {
         );
         ExitCode::from(1)
     }
+}
+
+/// coverage 的专用输出：违规行就是给作者的修法提示。
+fn run_coverage(report: coverage::CoverageReport) -> ExitCode {
+    if report.ok() {
+        println!(
+            "PASS coverage scanned={} scan={} exclude={}",
+            report.scanned, report.scan, report.exclude
+        );
+        return ExitCode::SUCCESS;
+    }
+    for violation in &report.report.violations {
+        eprintln!("FAIL coverage [{}] {}", violation.rule, violation.detail);
+    }
+    eprintln!(
+        "FAIL coverage scanned={} scan={} exclude={} violations={}",
+        report.scanned,
+        report.scan,
+        report.exclude,
+        report.report.violations.len()
+    );
+    ExitCode::from(1)
 }
 
 fn fail_io(kind: &str, err: std::io::Error) -> ExitCode {
@@ -114,6 +180,8 @@ fn print_help() {
     println!("  rt-check abi-layout                  # core-v1 §11 ABI 布局 + §3 时限/容量向量");
     println!("  rt-check forbid [--root PATH]        # RT-MODULE 文件 F-01..F-44 子集扫描（默认 crates）");
     println!("  rt-check drop-audit [--root PATH]    # §13 无 RT 析构类型清单 + RT 模块扫描（默认 crates）");
+    println!("  rt-check coverage [--root PATH] [--manifest PATH]");
+    println!("                                       # host/rt-host 下每个 .rs 必须在 rt-modules.txt 里归类");
     println!("  rt-check plan-hash                   # NOT_IMPLEMENTED（owner T12/T13）");
     println!("  rt-check state-machine               # NOT_IMPLEMENTED（owner T21/T26）");
     println!("退出码: 0=PASS 1=检查失败 2=用法/IO 3=尚未实现");

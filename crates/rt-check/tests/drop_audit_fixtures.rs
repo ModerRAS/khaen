@@ -3,9 +3,6 @@
 //! v2 迁移说明：fixture 从 legacy `rt-stack/ci/fixtures/` 迁入本 crate（`crates/rt-check/fixtures/`），
 //! 测试只读 crate 内路径，不再依赖仓库外目录。
 
-// 本测试回归的是 0.2.12 起标废弃的 khaen-rt-check（整个 crate 未接线）；冻结回归，不是新路径。
-#![allow(deprecated)]
-
 use std::path::PathBuf;
 
 use khaen_rt_check::drop_audit;

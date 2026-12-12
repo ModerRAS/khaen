@@ -9,7 +9,7 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::{Report, Violation};
 
@@ -81,7 +81,7 @@ pub fn audit_types() -> Report {
 /// 扫描目录/文件中 RT-MODULE 的 .rs 文件（析构/owned 类型规则）。
 pub fn scan_path(root: &Path) -> io::Result<Report> {
     let mut files = Vec::new();
-    collect_rs_files(root, &mut files)?;
+    crate::collect_rs_files(root, &mut files)?;
     let mut report = Report::default();
     for file in files {
         let text = fs::read_to_string(&file)?;
@@ -138,23 +138,4 @@ fn strip_comment(line: &str) -> &str {
         Some(pos) => &line[..pos],
         None => line,
     }
-}
-
-fn collect_rs_files(path: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
-    if path.is_file() {
-        if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
-            out.push(path.to_path_buf());
-        }
-        return Ok(());
-    }
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let child = entry.path();
-        if child.is_dir() {
-            collect_rs_files(&child, out)?;
-        } else if child.extension().and_then(|ext| ext.to_str()) == Some("rs") {
-            out.push(child);
-        }
-    }
-    Ok(())
 }

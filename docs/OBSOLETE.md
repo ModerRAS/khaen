@@ -12,8 +12,9 @@
 2. **Rust 属性**：
    - `khaen-aoip-aes67`、`khaen-designer`：在 `src/lib.rs` 的 `pub mod <name>;` 上加
      `#[deprecated(since = "0.2.12", note = "…")]`；`deprecated` 会向下覆盖该模块内所有公共项。
-   - `khaen-rt-check`：整个 crate 未接线，用 **crate 级** `#![deprecated(…)]`（一次覆盖全部公共项，
-     等价于逐项标注，且不会随新加项漏标）。
+   - ~~`khaen-rt-check`：整个 crate 未接线，用 **crate 级** `#![deprecated(…)]`~~ ——
+     **2026-12-12（T321）已接入 CI，crate 级废弃标记已删除**；现状见 §4，规则见
+     `crates/rt-check/rt-modules.txt`。
 3. **crate 级静默**：`khaen-aoip-aes67` / `khaen-designer` 的 `lib.rs` 顶部有 `#![allow(deprecated)]`。
    原因：本 crate 内部仍有交叉引用（见 §3），不加会让门禁 `-D warnings` 直接红。
    **外部消费者不会被静默**——0.2.12 实测（拿 clippy 产出的 rlib 直接编译探针）：
@@ -21,11 +22,10 @@
    ```text
    warning: use of deprecated constant `khaen_aoip_aes67::rtp::RTP_VERSION`: 旧 RTP/L24 解析…
    warning: use of deprecated constant `khaen_designer::linear::MAGNITUDE_FLOOR`: 设计期工具…
-   warning: use of deprecated constant `khaen_rt_check::TOOL_VERSION`: rt-check 从未接进 CI/门禁…
    ```
 
-   `khaen-designer` 的 integration test `tests/public_registration.rs` 与 `khaen-rt-check` 的
-   bin/tests 也各加了 `#![allow(deprecated)]`（它们就是这些冻结回归自己的入口，不是新路径）。
+   `khaen-designer` 的 integration test `tests/public_registration.rs` 也加了
+   `#![allow(deprecated)]`（它就是这些冻结回归自己的入口，不是新路径）。
 
 ## 1. 总表
 
@@ -44,7 +44,9 @@
 | `crates/designer/src/nos.rs` | 1572 | 设计期工具，零生产调用方 | 同上 | 同上 | 2026-12-12 |
 | `crates/designer/src/report.rs` | 4573 | T55 家族独立报告器（数值 oracle），零生产调用方 | 报告产物已不被 calibration/daemon 消费；只有 T55 自注册测试 | 确认设计器家族不再需要独立 oracle（数值对照） | 2026-12-12 |
 | `crates/designer/src/corrected.rs` | 3087 | 设计期工具：corrected/lowdelay 显式幅相族，零生产调用方 | 外部唯一提及是 `crates/host/tests/mixed_phase_fir.rs:183` 的一行注释（`#[ignore]` 测试内说明文字，未编译引用） | 确认 host 混合相位 FIR 不需要「显式复数目标」参考实现 | 2026-12-12 |
-| `crates/rt-check/`（整个 crate：src 1713 + tests 230 + fixtures 109） | 2052 | 离线契约检查 CLI **从未接线**：CI 不跑 `rt-check forbid/drop-audit` | **没有替代者**：F-/D- 规则目前没有任何自动门禁在跑（见 §4） | 要么真正接进 CI（届时先去废弃标记），要么确认 RT 静态规则由 clippy/lint 覆盖后整 crate 删除 | 2026-12-12 |
+
+> `crates/rt-check/` **不在上表**：2026-12-12（T321）已接入 CI，废弃解除；
+> 现状、边界与清单规则见 §4 与 §7。
 
 ## 2. 复验命令（怀疑某条已过期就跑这三条）
 
@@ -55,8 +57,8 @@ grep -rn "khaen_aoip_aes67::\(rtp\|jitter\|receiver\|sender\|clock\)" crates/
 # B 批：8 个 designer 模块在 crate 外应 0 命中（期望：只有 designer 自己的 tests/T10 与一条 host 注释）
 grep -rn "khaen_designer::\(linear\|min_fast\|min_slow\|apodizing\|brickwall\|nos\|report\|corrected\)" crates/
 
-# C 批：CI 里应 0 命中
-grep -rn "rt-check\|rt_check" .github/
+# C 批：rt-check 必须在 CI 里（T321 起这是「已接线」的证据）
+grep -n "rt-check" .github/workflows/ci.yml
 ```
 
 ## 3. 已知的 crate 内部残留依赖（**删之前必须先解耦**）
@@ -70,12 +72,23 @@ grep -rn "rt-check\|rt_check" .github/
 
 这些是 crate 内部依赖，不影响「外部 0 给用」的结论；crate 级 `#![allow(deprecated)]` 正是为它们加的。
 
-## 4. 当前后果（诚实记录，不是待办清单的许愿）
+## 4. rt-check 的现状（2026-12-12 T321 起：已接 CI）
 
-`rt-check` 的 forbid / drop-audit 从未进 CI：RT 路径的「禁止符号扫描」「无 RT 析构类型审计」
-**现在没有任何自动检查在跑**。`crates/rt-check/tests/cli_smoke.rs:7` 声称「门禁对全仓的扫描由 CI
-以 `rt-check forbid --root crates` 单独执行」——**该步骤在 `.github/workflows/ci.yml` 里不存在**，
-属于 0.2.12 之前的陈旧声明，保留原文以便追溯，不要当成事实。
+`crates/rt-check` 已从废弃表移除：`.github/workflows/ci.yml` 的 `RT contract checks` 步骤现在跑
+`abi-layout` / `forbid`（host、rt-host、core）/ `drop-audit`（host、rt-host、core）/ `coverage`，
+F-/D- 规则因此重新有了自动门禁。旧文本「forbid/drop-audit 从未进 CI、没有任何自动检查在跑」是
+**历史事实，不再是现状**。
+
+边界（2026-12-12 本机实测，别把 PASS 读成「这条路径已被逐行检查」）：
+
+- `forbid` / `drop-audit` 只检查**文件头写了 `RT-MODULE` 标记**的 `.rs`：`crates/core/src/kernels/`
+  的 5 个模块会被真正逐行扫描；`crates/host` 与 `crates/rt-host` 目前**没有任何文件带该标记**，
+  所以这两条命令对它们只计数、不判违规（PASS = 没有命中规则，不等于 RT 路径被检查过）。
+- 为此 T321 增加 `rt-check coverage` + `crates/rt-check/rt-modules.txt`：host/rt-host 下每个 `.rs`
+  必须显式归入 `[scan]`（RT 规则对象）或 `[exclude]`（带理由）；新增文件不归类、清单条目失效、
+  排除不写理由、条目重复/越界都会 FAIL。它挡的是「新模块默认免检」，**不**替代给 RT 模块写标记。
+- root 必须限定（`crates/host` / `crates/rt-host` / `crates/core`）：`forbid --root crates` 会命中
+  `crates/rt-check/fixtures/**/negative/` 的 12 条故意反例——那是 fixture，不是违规。
 
 ## 5. 未标废弃的模块（防误伤）
 
@@ -90,3 +103,25 @@ grep -rn "rt-check\|rt_check" .github/
 - 门禁（0.2.12 本机 Windows）：`cargo fmt` / `cargo clippy --all-targets -D warnings` /
   `cargo test` / `cargo check --workspace` 全绿。
 - Linux 专有行为（SCHED_FIFO、`/dev/ptp0` PHC）与真机链路仍是 NOT_RUN，与本次标注无关。
+
+## 7. 2026-12-12 T321：rt-check 接进 CI（解除废弃）
+
+用户批准后做的三件事（本机实测全绿）：
+
+1. `.github/workflows/ci.yml` 新增 `RT contract checks` 步骤（在 Format/Clippy/Test 之后）：
+   `abi-layout`、`forbid --root crates/{host,rt-host,core}`、`drop-audit --root crates/{host,rt-host,core}`、
+   `coverage`；root 必须限定，避开 `crates/rt-check/fixtures/**/negative/`。
+2. 新增「RT 模块清单覆盖」规则：`crates/rt-check/rt-modules.txt`（`[scan]` 22 项 / `[exclude]` 22 项，
+   覆盖 host/src 25 + rt-host/src 19 = 44 个 `.rs`）+ `rt-check coverage` 子命令。**反例实测**：
+   在 `crates/host/src/` 放一个未归类文件 → `FAIL coverage [C-UNLISTED] 未归类: host/src/…
+   —— 请决定加入扫描清单或排除清单（排除必须写理由）`，退出码 1。
+3. 删除 `crates/rt-check` 的 crate 级 `#![deprecated]` 与 bin/tests 的 `#![allow(deprecated)]`，
+   本表移除该行；`crates/aoip-aes67` 与 `crates/designer` 的废弃标注**未动**。
+
+复验（仓库根）：
+
+```bash
+cargo run -q -p khaen-rt-check -- coverage                    # PASS coverage scanned=44 scan=22 exclude=22
+cargo run -q -p khaen-rt-check -- forbid --root crates/core   # PASS forbid scanned=22
+cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-audit scanned=44
+```
