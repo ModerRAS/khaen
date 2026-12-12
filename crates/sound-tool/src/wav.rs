@@ -79,6 +79,18 @@ impl WavInfo {
     ///
     /// `window_s` 取 20 ms（50 Hz 正好一个周期，包络平稳）；
     /// `threshold_rms` 是相对满量程正弦 RMS 的门限，0.01 约等于 -37 dBFS。
+    /// 相对本文件峰值的连续发声时长（判定用这个）。
+    ///
+    /// 为什么要有它（2026-12-12）：`--gain-db` 把文件压到 −52 dBFS 之后，
+    /// 绝对门限 0.01（约 −37 dBFS）会把整段判成静音，run_s = 0，
+    /// 于是「连续 ≤600 s」与日配额双双失效——**安静的长文件能整段绕过去**。
+    /// 判据必须相对内容本身：比本文件峰值低不到 40 dB 就算有声。
+    pub fn longest_run_s_rel(&self, window_s: f64, rel_db: f64) -> f64 {
+        let peak = self.peak_abs() as f64;
+        let thr = (peak * 10f64.powf(rel_db / 20.0)) as f32;
+        self.longest_run_s(window_s, thr.max(1e-9))
+    }
+
     pub fn longest_run_s(&self, window_s: f64, threshold_rms: f32) -> f64 {
         if self.frames == 0 || self.sample_rate == 0 {
             return 0.0;
@@ -284,6 +296,27 @@ mod tests {
         let w = read(&p).unwrap();
         let run = w.longest_run_s(0.02, 0.01);
         assert!((run - 5.0).abs() < 0.05, "应为 5 s，实际 {run}");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn quiet_file_still_counts_as_audible() {
+        // −52 dBFS 正弦：绝对门限（0.01 ≈ −37 dBFS）会判成静音——这正是 2026-12-12
+        // 发现的绕过口子（加衰减后的文件 run_s = 0，连续时长与配额一起失效）。
+        // 相对门限必须照样量出全长。
+        let rate = 48_000u32;
+        let amp = 8_388_607.0 * 10f64.powf(-52.0 / 20.0);
+        let s: Vec<i32> = (0..rate * 3)
+            .map(|i| {
+                (amp * (2.0 * std::f64::consts::PI * 50.0 * i as f64 / rate as f64).sin()) as i32
+            })
+            .collect();
+        let p = std::env::temp_dir().join("khaen_sound_quiet.wav");
+        std::fs::write(&p, make_wav(&s, 1, rate)).unwrap();
+        let w = read(&p).unwrap();
+        assert_eq!(w.longest_run_s(0.02, 0.01), 0.0, "绝对门限本应判成静音");
+        let rel = w.longest_run_s_rel(0.02, -40.0);
+        assert!((rel - 3.0).abs() < 0.05, "相对门限必须量出 3 s，实际 {rel}");
         let _ = std::fs::remove_file(&p);
     }
 

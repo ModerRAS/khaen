@@ -111,7 +111,9 @@ pub fn render(
     // 只调公共增益，不改变设计关系。
     let mic_pred: Vec<f64> = {
         let total = drives.iter().map(|d| d.len()).max().unwrap_or(0);
-        let fft = Fft::new(next_pow2(total + plants.iter().map(|p| p.len()).max().unwrap_or(0)));
+        let fft = Fft::new(next_pow2(
+            total + plants.iter().map(|p| p.len()).max().unwrap_or(0),
+        ));
         let mut acc = vec![0.0f64; total];
         for (j, d) in drives.iter().enumerate() {
             let y = fft.convolve(d, &plants[j], d.len() + plants[j].len() - 1);
@@ -124,9 +126,9 @@ pub fn render(
         acc
     };
     let band_pred = crate::decay::band_limit_pub(&mic_pred, fs, (50.0, 200.0));
-    let band_rms = (band_pred.iter().map(|v| v * v).sum::<f64>() / band_pred.len().max(1) as f64).sqrt();
+    let band_rms =
+        (band_pred.iter().map(|v| v * v).sum::<f64>() / band_pred.len().max(1) as f64).sqrt();
     let mut band_rms_db = 20.0 * band_rms.max(1e-300).log10();
-    let mut drives = drives;
     if let Some(target) = band_rms_target {
         let adj = target - band_rms_db;
         let g2 = 10f64.powf(adj / 20.0);
@@ -152,7 +154,10 @@ pub fn render(
     for (j, d) in drives.iter().enumerate() {
         let ch = LANE_PHYS[j];
         out[ch] = d.iter().map(|v| v * g).collect();
-        lane_peak[j] = 20.0 * (d.iter().fold(0.0f64, |a, v| a.max(v.abs())) * g).max(1e-300).log10();
+        lane_peak[j] = 20.0
+            * (d.iter().fold(0.0f64, |a, v| a.max(v.abs())) * g)
+                .max(1e-300)
+                .log10();
     }
     for c in out.iter_mut() {
         if c.is_empty() {

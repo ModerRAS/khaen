@@ -17,9 +17,12 @@ const DEFAULT_OUT_DEV: &str = "hw:CARD=UltraLitemk5";
 const DEFAULT_MIC_DEV: &str = "hw:CARD=U18dB";
 /// 包络窗口：20 ms（50 Hz 正好一个周期，RMS 平稳）。
 const ENV_WINDOW_S: f64 = 0.02;
-/// 包络门限：相对满量程正弦 RMS 的 0.01，约 -37 dBFS。低于它算静音。
-/// 用来把"文件多长"和"连续响多久"分开。
-const ENV_THRESHOLD_RMS: f32 = 0.01;
+/// 包络门限：**相对本文件峰值** −40 dB。低于它算静音。
+///
+/// 2026-12-12 修正：原来是相对满量程的 0.01（−37 dBFS），
+/// 于是被 `--gain-db` 压到 −52 dBFS 的文件整段被判成静音，run_s = 0，
+/// 连续时长与日配额一起失效。判据必须相对内容，不能相对满量程。
+const ENV_THRESHOLD_REL_DB: f64 = -40.0;
 /// 渲染电平上限（dBFS）。
 ///
 /// 2026-12-09 教训：那天我把播放文件归一化到峰值 0.90（-0.9 dBFS），
@@ -167,7 +170,7 @@ fn cmd_inspect(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let run_s = w.longest_run_s(ENV_WINDOW_S, ENV_THRESHOLD_RMS);
+    let run_s = w.longest_run_s_rel(ENV_WINDOW_S, ENV_THRESHOLD_REL_DB);
     println!("文件        {path}");
     println!(
         "格式        {} 声道 / {} bit / {} Hz",
@@ -175,10 +178,10 @@ fn cmd_inspect(args: &[String]) -> i32 {
     );
     println!("文件时长    {:.2} s", w.duration_s());
     println!(
-        "最长连续    {:.2} s   （{:.0} ms RMS 包络 / 门限 {:.0} dBFS / 上限 {:.0} s）",
+        "最长连续    {:.2} s   （{:.0} ms RMS 包络 / 门限 峰值{:.0} dB / 上限 {:.0} s）",
         run_s,
         ENV_WINDOW_S * 1000.0,
-        20.0 * ENV_THRESHOLD_RMS.log10(),
+        ENV_THRESHOLD_REL_DB,
         gate::MAX_CONTINUOUS_S
     );
     if run_s > gate::MAX_CONTINUOUS_S {
@@ -276,7 +279,7 @@ fn cmd_play(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let run_s = w.longest_run_s(ENV_WINDOW_S, ENV_THRESHOLD_RMS);
+    let run_s = w.longest_run_s_rel(ENV_WINDOW_S, ENV_THRESHOLD_REL_DB);
     let peak_db = 20.0 * (w.peak_abs() as f64).log10();
     let now = gate::now_epoch();
     let audit = Audit::from_env();
@@ -392,7 +395,7 @@ fn cmd_measure(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let run_s = w.longest_run_s(ENV_WINDOW_S, ENV_THRESHOLD_RMS);
+    let run_s = w.longest_run_s_rel(ENV_WINDOW_S, ENV_THRESHOLD_REL_DB);
     let now = gate::now_epoch();
     let audit = Audit::from_env();
     let used = audit.used_today_s();
