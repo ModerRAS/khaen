@@ -98,6 +98,11 @@ async fn input_buffers_endpoint_reports_per_stream_live_state() {
     assert_eq!(streams[0]["counters"]["underruns"], json!(1));
     assert_eq!(streams[1]["mode"], json!("fixed"));
     assert_eq!(streams[1]["adjustments"], json!([]));
+    // 交接用样例：真实响应逐字段打印（cargo test -- --nocapture 可见，字段名/类型即契约）。
+    println!(
+        "input-buffers sample: {}",
+        serde_json::to_string_pretty(&streams[0]).expect("json")
+    );
 }
 
 #[tokio::test]
@@ -181,6 +186,11 @@ async fn put_input_reports_buffer_mode_and_restart_requirement() {
     assert_eq!(
         again_body["buffers"]["streams"][0]["changed"]["latency_ms"],
         json!(false)
+    );
+    // 交接用样例：PUT 回执的 buffers 加法块（真实响应；cargo test -- --nocapture 可见）。
+    println!(
+        "put buffers sample: {}",
+        serde_json::to_string_pretty(&body["buffers"]).expect("json")
     );
 }
 
