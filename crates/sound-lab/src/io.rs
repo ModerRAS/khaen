@@ -272,24 +272,47 @@ pub fn read_wav24_multi(path: impl AsRef<Path>) -> Result<Vec<Vec<f64>>> {
     if b.len() < 44 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
         bail!("{} 不是 RIFF/WAVE", p.display());
     }
-    let fmt = rd_u16(&b, 20);
-    let nch = rd_u16(&b, 22) as usize;
-    let bits = rd_u16(&b, 34);
-    if fmt != 1 {
-        bail!("{} 的 fmt={}，只支持 PCM(1)", p.display(), fmt);
+    // 按块遍历：ffmpeg 写 24 bit 时会用 WAVE_FORMAT_EXTENSIBLE（65534），
+    // 那时 fmt 块 40 字节、data 也不在第 44 字节。硬编码偏移一读就错，所以真解析。
+    let mut pos = 12usize;
+    let mut fmt_tag = 0u16;
+    let mut nch = 0usize;
+    let mut bits = 0u16;
+    let mut data_at = 0usize;
+    let mut data_len = 0usize;
+    while pos + 8 <= b.len() {
+        let id = &b[pos..pos + 4];
+        let sz = u32::from_le_bytes([b[pos + 4], b[pos + 5], b[pos + 6], b[pos + 7]]) as usize;
+        let body = pos + 8;
+        if id == b"fmt " {
+            fmt_tag = rd_u16(&b, body);
+            nch = rd_u16(&b, body + 2) as usize;
+            bits = rd_u16(&b, body + 14);
+            // 65534 = EXTENSIBLE：真正的格式在 SubFormat GUID 的头 2 字节
+            if fmt_tag == 65534 && sz >= 40 {
+                fmt_tag = rd_u16(&b, body + 24);
+            }
+        } else if id == b"data" {
+            data_at = body;
+            data_len = sz.min(b.len().saturating_sub(body));
+        }
+        pos = body + sz + (sz & 1);
+    }
+    if fmt_tag != 1 {
+        bail!("{} 的 fmt={}，只支持 PCM(1)/EXTENSIBLE-PCM", p.display(), fmt_tag);
     }
     if bits != 24 {
         bail!("{} 是 {} bit，只支持 24 bit", p.display(), bits);
     }
-    if nch == 0 {
-        bail!("{} 声道数为 0", p.display());
+    if nch == 0 || data_at == 0 {
+        bail!("{} 缺 fmt/data 块", p.display());
     }
     let frame = nch * 3;
-    let n = (b.len() - 44) / frame;
+    let n = data_len / frame;
     let mut out = vec![vec![0.0f64; n]; nch];
     for i in 0..n {
         for c in 0..nch {
-            let o = 44 + (i * nch + c) * 3;
+            let o = data_at + (i * nch + c) * 3;
             let u = (b[o] as u32) | ((b[o + 1] as u32) << 8) | ((b[o + 2] as u32) << 16);
             let s = if u & 0x0080_0000 != 0 {
                 (u | 0xFF00_0000) as i32

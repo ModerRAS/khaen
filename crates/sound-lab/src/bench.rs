@@ -411,7 +411,7 @@ fn baseline_row(
 }
 
 /// 设计参数：与 `lab design` 同一口径，只有前视与预算按方案变。
-fn make_cfg(p: &LabParams, lookahead_ms: f64, budget_db: f64) -> JointConfig {
+pub(crate) fn make_cfg(p: &LabParams, lookahead_ms: f64, budget_db: f64) -> JointConfig {
     let d0 = (lookahead_ms * 1e-3 * p.fs).round() as usize;
     JointConfig {
         fs: p.fs,

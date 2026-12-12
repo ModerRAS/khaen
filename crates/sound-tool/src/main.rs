@@ -72,6 +72,7 @@ fn run(args: &[String]) -> i32 {
         "play" => cmd_play(&args[1..]),
         "measure" => cmd_measure(&args[1..]),
         "campaign" => cmd_campaign(&args[1..]),
+        "music" => cmd_music(&args[1..]),
         "lab" => khaen_sound_lab::run(&args[1..]),
         "-h" | "--help" | "help" => {
             usage();
@@ -522,6 +523,53 @@ fn cmd_measure(args: &[String]) -> i32 {
         0
     } else {
         2
+    }
+}
+
+/// 立体声音乐 → MIMO 五路 → 22 声道播放文件（只写文件，不出声）。
+fn cmd_music(args: &[String]) -> i32 {
+    let Some(inp) = opt(args, "--in") else {
+        eprintln!(
+            "用法: khaen-sound music --in <立体声WAV> [--plants DIR] [--support on|off]
+       [--start 0] [--dur 60] [--peak-dbfs -52] [--lookahead 100] [--out <WAV>]"
+        );
+        return 2;
+    };
+    let plants = opt(args, "--plants")
+        .unwrap_or("/var/lib/khaen-sound/lab/v1-linear-look100/plants")
+        .to_string();
+    let support = !matches!(opt(args, "--support"), Some(v) if v.trim().eq_ignore_ascii_case("off"));
+    let start_s = opt_f64(args, "--start", 0.0);
+    let dur_s = opt_f64(args, "--dur", 60.0);
+    let peak_dbfs = opt_f64(args, "--peak-dbfs", -52.0);
+    let lookahead = opt_f64(args, "--lookahead", 100.0);
+    let tag = if support { "support-on" } else { "support-off" };
+    let out = opt(args, "--out")
+        .map(String::from)
+        .unwrap_or_else(|| format!("music_{tag}.wav"));
+    match khaen_sound_lab::music::render(
+        std::path::Path::new(inp),
+        std::path::Path::new(&plants),
+        support,
+        start_s,
+        dur_s,
+        peak_dbfs,
+        lookahead,
+        std::path::Path::new(&out),
+    ) {
+        Ok(r) => {
+            println!("music: {} 秒，峰值 {:.1} dBFS（目标 {:.1}），support={}", r.seconds, r.peak_dbfs, peak_dbfs, tag);
+            println!("  滤波器长度 {} 抽头 / 前视 {} ms", r.filter_len, r.lookahead_ms);
+            for (j, pk) in r.lane_peak_dbfs.iter().enumerate() {
+                println!("  路 {j}: 峰值 {pk:.1} dBFS");
+            }
+            println!("  写出 {}", r.out);
+            0
+        }
+        Err(e) => {
+            eprintln!("music 失败: {e}");
+            1
+        }
     }
 }
 

@@ -31,6 +31,7 @@ pub mod design;
 pub mod dsp;
 pub mod io;
 pub mod metrics;
+pub mod music;
 pub mod report;
 
 pub use cli::run;

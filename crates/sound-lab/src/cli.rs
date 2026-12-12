@@ -1483,10 +1483,15 @@ fn stim_usage() -> String {
     .join("\n")
 }
 
-fn load_allsum_plants(vdir: &Path) -> Result<Vec<Vec<f64>>> {
+pub(crate) fn load_allsum_plants(vdir: &Path) -> Result<Vec<Vec<f64>>> {
     let mut plants = Vec::with_capacity(LANE_PHYS.len());
     for j in 0..LANE_PHYS.len() {
-        let p = vdir.join(format!("plants/plant_{}.f64", j));
+        // 两种目录布局都认：<dir>/plants/plant_j.f64（版本目录）与 <dir>/plant_j.f64（裸 plant 目录）。
+        let p = if vdir.join(format!("plants/plant_{}.f64", j)).exists() {
+            vdir.join(format!("plants/plant_{}.f64", j))
+        } else {
+            vdir.join(format!("plant_{}.f64", j))
+        };
         plants.push(io::read_f64(&p).with_context(|| {
             format!(
                 "读不到 {}（先跑 lab design，它会把 plant 复制进版本目录）",
