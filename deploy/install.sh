@@ -58,6 +58,27 @@ for entry in manifest["files"]:
 print("manifest ok: version=%s commit=%s files=%d" % (manifest["version"], manifest["commit"][:12], len(manifest["files"])))
 PY
 
+echo "==> verify release ships exactly three executables (khaen / khaen-daemon / khaen-rt-host)"
+python3 - "${STAGE}" <<'PY'
+import pathlib, sys
+stage = pathlib.Path(sys.argv[1])
+bindir = stage / "bin"
+allowed = {"khaen", "khaen-daemon", "khaen-rt-host"}
+if not bindir.is_dir():
+    sys.exit("release has no bin/ directory: %s" % bindir)
+names = {entry.name for entry in bindir.iterdir() if entry.is_file()}
+missing = sorted(allowed - names)
+extra = sorted(names - allowed)
+if missing:
+    sys.exit("release is missing executables: %s" % ", ".join(missing))
+if extra:
+    sys.exit(
+        "release contains non-product executables: %s（发布件只允许 %s；研发期工具走 khaen dev，不分发）"
+        % (", ".join(extra), ", ".join(sorted(allowed)))
+    )
+print("release executables ok: %s" % ", ".join(sorted(names)))
+PY
+
 echo "==> verify version consistency (package dir / manifest / BUILD)"
 python3 - "${STAGE}" <<'PY'
 import json, pathlib, re, sys

@@ -91,9 +91,47 @@ echo "==> build ${TARGET} on ${HOST} with RUSTFLAGS='${CPU_FLAGS}'"
 export RUSTFLAGS="${CPU_FLAGS}${RUSTFLAGS:+ ${RUSTFLAGS}}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
 
+# 发布件只允许三个可执行文件（用户 2026-12-13 裁决，T98-01）：
+#   khaen          统一入口（产品命令 + dev 命名空间）
+#   khaen-daemon   控制面
+#   khaen-rt-host  数据面
+# 研发期工具（khaen-sound / khaen-analyze / khaen-cal-tools / khaen-sweep / khaen-render …）
+# 仍可在工作区 `cargo build`，但**不随发布件分发**：要出声/测量走 `khaen dev sound`。
+RELEASE_BINS=(khaen khaen-daemon khaen-rt-host)
+
 cargo build --release --locked \
   --target "${TARGET}" \
-  -p khaen-daemon -p khaen-rt-host -p khaen-cal-tools -p khaen-calibration -p khaen-analyze \
-  -p khaen-sound
+  -p khaen-cli -p khaen-daemon -p khaen-rt-host
 
-echo "==> built: ${CARGO_TARGET_DIR}/${TARGET}/release"
+BIN_DIR="${CARGO_TARGET_DIR}/${TARGET}/release"
+
+# 断言 1：三个可执行都在（少一个就是构建配方坏了，不许打出残缺发布件）。
+missing=()
+for binary in "${RELEASE_BINS[@]}"; do
+  [[ -f "${BIN_DIR}/${binary}" && -x "${BIN_DIR}/${binary}" ]] || missing+=("${binary}")
+done
+if (( ${#missing[@]} )); then
+  echo "missing release executables in ${BIN_DIR}: ${missing[*]}" >&2
+  exit 1
+fi
+
+# 断言 2：release 目录里没有混进别的可执行（防止以后有人往 -p 列表里加研发工具）。
+strays=()
+shopt -s nullglob
+for candidate in "${BIN_DIR}"/khaen* "${BIN_DIR}"/rt-check "${BIN_DIR}"/khaen-lab*; do
+  [[ -f "${candidate}" && -x "${candidate}" ]] || continue
+  name="${candidate##*/}"
+  allowed=0
+  for binary in "${RELEASE_BINS[@]}"; do
+    [[ "${name}" == "${binary}" ]] && allowed=1
+  done
+  (( allowed )) || strays+=("${name}")
+done
+shopt -u nullglob
+if (( ${#strays[@]} )); then
+  echo "release build produced non-product executables in ${BIN_DIR}: ${strays[*]}" >&2
+  echo "发布件只允许 ${RELEASE_BINS[*]}；研发期工具不进发布件（T98-01）" >&2
+  exit 1
+fi
+
+echo "==> built: ${BIN_DIR}（只含 ${RELEASE_BINS[*]}）"

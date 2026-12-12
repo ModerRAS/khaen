@@ -13,6 +13,8 @@ members = [
   "crates/daemon",
   "crates/plan-builder",
   "crates/rt-host",
+  # T98-01：统一入口（二进制 khaen）。发布件里只有 khaen / khaen-daemon / khaen-rt-host。
+  "crates/cli",
   "crates/cal-tools",
   "crates/khaen-bench",
   "crates/motu-cuemix",

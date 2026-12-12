@@ -109,15 +109,21 @@ jobs:
             mkdir -p "dist/${stage}/bin" "dist/${stage}/deploy" "dist/${stage}/docs"
             # 逐个复制可执行文件（不用 find -exec ... +：CI 的 bash 环境曾报
             # “missing argument to -exec”，逐文件循环语义等价且无解析歧义）。
-            for binary in "${bin_dir}"/khaen-*; do
-              if [[ -f "${binary}" && -x "${binary}" ]]; then
-                cp "${binary}" "dist/${stage}/bin/"
+            # 发布件只允许三个可执行文件（T98-01）：khaen / khaen-daemon / khaen-rt-host。
+            # 逐个人点名复制，不用 `khaen-*` 通配：通配既漏掉 `khaen`（没有连字符），
+            # 也会把将来误加进构建配方的研发期工具一起打进发布件。
+            for binary in khaen khaen-daemon khaen-rt-host; do
+              if [[ ! -f "${bin_dir}/${binary}" || ! -x "${bin_dir}/${binary}" ]]; then
+                echo "::error::missing release executable: ${bin_dir}/${binary}" >&2
+                exit 1
               fi
+              cp "${bin_dir}/${binary}" "dist/${stage}/bin/"
             done
-            cp deploy/install.sh deploy/rollback.sh deploy/closed-loop-verdict.sh deploy/smoke-test.sh deploy/build-release.sh deploy/khaen-daemon.service deploy/khaen-rt-host.service deploy/daemon.env.example deploy/rt-host.env.example deploy/khaen-ptp-slave@.service "dist/${stage}/deploy/"
+            # 只装产品需要的部署件：closed-loop-verdict.sh 依赖已不再随包发布的
+            # khaen-closed-loop-run（T98-02 收口，D-040），装进去就是一条必然失败的命令。
+            cp deploy/install.sh deploy/rollback.sh deploy/smoke-test.sh deploy/build-release.sh deploy/khaen-daemon.service deploy/khaen-rt-host.service deploy/daemon.env.example deploy/rt-host.env.example deploy/khaen-ptp-slave@.service "dist/${stage}/deploy/"
             cp -r deploy/linuxptp "dist/${stage}/deploy/"
-            cp docs/CLOSED-LOOP.md docs/PTP.md "dist/${stage}/docs/"
-            cp crates/cal-tools/README.md "dist/${stage}/docs/calibration-cli.md"
+            cp docs/CLOSED-LOOP.md docs/PTP.md docs/CLI.md "dist/${stage}/docs/"
             cat > "dist/${stage}/BUILD" <<EOF
           schema: khaen-build/v1
           version: ${VERSION}

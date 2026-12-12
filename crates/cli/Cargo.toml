@@ -1,0 +1,19 @@
+[package]
+name = "khaen-cli"
+description = "khaen 统一入口（薄客户端 + 运维入口）：产品命令 status/doctor/volume + dev 命名空间（开发期工具）。发布件里只有它、khaen-daemon、khaen-rt-host 三个可执行。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# 二进制名必须是 khaen：发布件里用户/运维只认这一个入口。
+[[bin]]
+name = "khaen"
+path = "src/main.rs"
+
+[dependencies]
+# 控制面/状态都是 JSON（rt-host 行协议、daemon /healthz）；版本与 daemon/host/rt-host 同一份缓存。
+serde_json = "1"
+
+# `khaen dev sound` 的兜底实现复用 khaen-sound 的**库目标**（gate 闸门 + wav 包络），
+# 不复制判定逻辑。sound-tool 的 bin 仍是研发工具，不进发布件。
+khaen-sound = { path = "../sound-tool" }

@@ -33,6 +33,33 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 JAR="$(mktemp)"
 trap 'rm -f "${JAR}"' EXIT
 
+# 发布件布局断言（T98-01）：/opt/khaen/current/bin 只允许 khaen / khaen-daemon / khaen-rt-host。
+# 目录不存在 = 不是从设备安装目录跑的：默认 SKIP（KHAEN_REQUIRE_RELEASE=1 时算失败）。
+BIN_DIR="${KHAEN_BIN_DIR:-/opt/khaen/current/bin}"
+echo "==> release layout: ${BIN_DIR} 只允许三个可执行"
+if [[ -d "${BIN_DIR}" ]]; then
+  # 名字集合必须恰好是三个（用 -f 而不是 -x：-x 在不同文件系统/挂载选项下不可靠，
+  # 权限另做提示，不把“权限不对”误报成“文件不对”）。
+  FOUND=()
+  for path in "${BIN_DIR}"/*; do
+    [[ -f "${path}" ]] || continue
+    FOUND+=("${path##*/}")
+  done
+  ACTUAL="$(printf '%s\n' "${FOUND[@]}" | sort)"
+  EXPECTED="$(printf '%s\n' khaen khaen-daemon khaen-rt-host | sort)"
+  if [[ "${ACTUAL}" != "${EXPECTED}" ]]; then
+    fail "发布件可执行不是三个（只允许 khaen / khaen-daemon / khaen-rt-host），实测：$(printf '%s ' "${FOUND[@]}")"
+  fi
+  for binary in khaen khaen-daemon khaen-rt-host; do
+    [[ -x "${BIN_DIR}/${binary}" ]] || echo "WARN: ${BIN_DIR}/${binary} 没有可执行权限（期望 755）"
+  done
+  echo "release: $(printf '%s ' "${FOUND[@]}")（三个可执行，符合 T98-01）"
+elif [[ "${KHAEN_REQUIRE_RELEASE:-0}" == "1" ]]; then
+  fail "发布件目录不存在：${BIN_DIR}（KHAEN_REQUIRE_RELEASE=1 要求必须在安装目录里跑）"
+else
+  echo "SKIP: ${BIN_DIR} 不存在（不是设备安装目录；用 KHAEN_BIN_DIR 指定，或 KHAEN_REQUIRE_RELEASE=1 变成失败）"
+fi
+
 # auth_headers: 无凭据时为空；有 token 时输出 X-KHAEN-Token 头。
 auth_headers() { if [[ -n "${TOKEN}" ]]; then printf 'X-KHAEN-Token: %s' "${TOKEN}"; fi; }
 get_json() {

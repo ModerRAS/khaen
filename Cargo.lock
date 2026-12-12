@@ -465,6 +465,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "khaen-cli"
+version = "0.2.14"
+dependencies = [
+ "khaen-sound",
+ "serde_json",
+]
+
+[[package]]
 name = "khaen-core"
 version = "0.2.14"
 dependencies = [
