@@ -606,3 +606,320 @@ async fn write_endpoints_require_a_session_and_csrf() {
     assert_eq!(forbidden.status, 403, "{}", forbidden.body_text());
     assert_eq!(forbidden.json()["error"]["code"], json!("forbidden"));
 }
+
+// ---------------------------------------------------------------------------
+// T27 / serde_json float_roundtrip：曲线点用**算出来的浮点**时必须逐位回读
+// ---------------------------------------------------------------------------
+//
+// 背景：曲线的 id = content 规范序列化后的 sha256，read_curve_file() 每次读回都重算一遍
+// 并核对 id/sha256。所以"读回来少 1 ulp"就等于"保存成功但读不回来"（E_TARGET_CURVE_STORE）。
+//
+// serde_json 不带 float_roundtrip 时走 de.rs 的快速解析：
+//     f = significand as f64;  f /= POW10[|exponent|]
+// 这是两次舍入（17 位有效数字的尾数先舍入成 f64，再除以 10^k），某些十进制表示会差 1 ulp；
+// float_roundtrip 换成正确定舍入的 lexical 解析后不再有这个问题（crates/daemon/Cargo.toml）。
+// 上面所有用例都只用 0.0/8.0 这类短字面量，解析永远精确，所以把这条坑完全掩盖了。
+
+/// 两个同号的有限 f64 之间差多少个 ulp。
+fn ulp_distance(left: f64, right: f64) -> u64 {
+    assert!(left.is_finite() && right.is_finite(), "{left} / {right}");
+    assert_eq!(
+        left.is_sign_negative(),
+        right.is_sign_negative(),
+        "ulp distance is only meaningful within one sign"
+    );
+    left.to_bits().abs_diff(right.to_bits())
+}
+
+/// 按 serde_json de.rs::parse_decimal 的规则把规范 JSON 数字字面量拆成
+/// (符号, significand, exponent)（本测试的值都很小，不需要处理溢出与指数记号）。
+fn split_decimal_literal(literal: &str) -> (bool, u64, i32) {
+    let (negative, digits) = match literal.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, literal),
+    };
+    assert!(
+        !digits.contains('e') && !digits.contains('E'),
+        "this helper only covers plain decimal literals, got {literal}"
+    );
+    let mut significand: u64 = 0;
+    let mut exponent: i32 = 0;
+    let mut after_point = false;
+    for byte in digits.bytes() {
+        match byte {
+            b'.' => {
+                assert!(!after_point, "two decimal points in {literal}");
+                after_point = true;
+            }
+            b'0'..=b'9' => {
+                significand = significand
+                    .checked_mul(10)
+                    .and_then(|value| value.checked_add(u64::from(byte - b'0')))
+                    .expect("the literal must fit in u64 like serde_json fast path");
+                if after_point {
+                    exponent -= 1;
+                }
+            }
+            other => panic!("unexpected byte {other:?} in {literal}"),
+        }
+    }
+    (negative, significand, exponent)
+}
+
+/// **没有** float_roundtrip 的 serde_json 会这样把字面量变成 f64（de.rs::f64_from_parts）：
+/// f = significand as f64; f /= POW10[|exponent|]。10^k 在 k <= 22 时可精确表示，
+/// 所以累乘得到的就是 POW10 表里那个常量；用它复述旧语义，不必改 Cargo 特性造红。
+fn legacy_parse_float(literal: &str) -> f64 {
+    let (negative, significand, exponent) = split_decimal_literal(literal);
+    assert!(
+        (-22..=0).contains(&exponent),
+        "this helper only covers the fraction range this test uses, got exponent {exponent}"
+    );
+    let mut pow = 1.0_f64;
+    for _ in 0..(-exponent) {
+        pow *= 10.0;
+    }
+    let value = significand as f64 / pow;
+    if negative {
+        -value
+    } else {
+        value
+    }
+}
+
+/// 一条"点值全是算出来的浮点"的前置组曲线（回归测试与反证共用同一份夹具）。
+struct ComputedCurve {
+    /// POST /target-curves 的请求体。
+    body: Value,
+    /// 20 Hz 处的增益：-((12 * 0.1) + 0.2) = -1.4000000000000001。
+    db_20: f64,
+    /// 第二个频点：100.0 * 1.1 = 110.00000000000001。
+    hz_110: f64,
+    /// 20 kHz 处的增益：-((91 * 0.1) + 0.2) = -9.299999999999999。
+    db_20k: f64,
+}
+
+/// 三个值都是 IEEE-754 运算算出来的、最短十进制表示有 17 位有效数字的 f64：
+/// 这正好是"不带 float_roundtrip 的解析会差 1 ulp"的那一类（见 legacy_parse_float 的断言）。
+fn computed_curve() -> ComputedCurve {
+    let hz_110 = 100.0_f64 * 1.1;
+    let db_20 = -((12.0_f64 * 0.1) + 0.2);
+    let db_20k = -((91.0_f64 * 0.1) + 0.2);
+    let body = json!({
+        "project": PROJECT,
+        "group": "front",
+        "points": [
+            {"hz": 20.0, "db": db_20},
+            {"hz": hz_110, "db": 0.0},
+            {"hz": 1000.0, "db": 0.0},
+            {"hz": 10000.0, "db": 0.0},
+            {"hz": 20000.0, "db": db_20k},
+        ],
+        "name": "计算值-夜间",
+        "note": "点值是算出来的浮点，不是短字面量",
+        "curtains": {"lo_hz": 20.0, "hi_hz": 20000.0},
+    });
+    ComputedCurve {
+        body,
+        db_20,
+        hz_110,
+        db_20k,
+    }
+}
+
+/// 回归：曲线点用**算出来的浮点**时，落盘 -> 真实读回 -> 重算内容 sha256 必须与写入时逐位一致。
+///
+/// 这条测试是 T27 的验收点：只要解析比写入少 1 ulp，content_sha256 就会变成另一个 sha，
+/// read_curve_file() 判 id 不符 -> GET 500 E_TARGET_CURVE_STORE（"保存成功但读不回来"）。
+/// 它同时覆盖回执点、文件内点、以及 designer 报告值（覆盖端点）这三处参与 sha 的 f64。
+#[tokio::test(flavor = "current_thread")]
+async fn computed_float_points_survive_the_store_sha256_round_trip() {
+    let (server, dir) = spawn_with_layout(&[(0, "L"), (1, "R")]).await;
+    let curve = computed_curve();
+    for (value, literal) in [
+        (curve.hz_110, "110.00000000000001"),
+        (curve.db_20, "-1.4000000000000001"),
+        (curve.db_20k, "-9.299999999999999"),
+    ] {
+        assert_eq!(
+            serde_json::to_string(&value).expect("float repr"),
+            literal,
+            "the fixture must keep computing 17 significant digits"
+        );
+    }
+
+    let created = create(&server, &curve.body).await;
+    assert_eq!(created.status, 201, "{}", created.body_text());
+    let echo = created.json();
+    let id = echo["id"].as_str().expect("id").to_string();
+    assert_eq!(echo["sha256"], json!(id));
+
+    // 回执里的点必须逐位精确（响应体本身也要经过一次 JSON 浮点解析）。
+    let echoed = echo["points"].as_array().expect("points array");
+    let expected_points = [
+        (20.0_f64, curve.db_20),
+        (curve.hz_110, 0.0),
+        (1000.0, 0.0),
+        (10000.0, 0.0),
+        (20000.0, curve.db_20k),
+    ];
+    assert_eq!(echoed.len(), expected_points.len());
+    for (index, (hz, db)) in expected_points.into_iter().enumerate() {
+        assert_eq!(
+            echoed[index]["hz"].as_f64().expect("hz").to_bits(),
+            hz.to_bits(),
+            "echo points[{index}].hz must round-trip bit for bit"
+        );
+        assert_eq!(
+            echoed[index]["db"].as_f64().expect("db").to_bits(),
+            db.to_bits(),
+            "echo points[{index}].db must round-trip bit for bit"
+        );
+    }
+
+    // 落盘：文件里存的就是那三个 17 位字面量。
+    let path = targets_dir(dir.path()).join(format!("{id}.json"));
+    let text = fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!("read {}: {error}", path.display());
+    });
+    for literal in [
+        "110.00000000000001",
+        "-1.4000000000000001",
+        "-9.299999999999999",
+    ] {
+        assert!(text.contains(literal), "the file must store {literal}");
+    }
+    assert_eq!(curve_files(dir.path()), vec![format!("{id}.json")]);
+
+    // 真实读回路径：daemon 的 read_curve_file 重算内容 sha256 并核对 id/sha256。
+    let file = khaen_daemon::calibration::targets::read_curve_file(&path)
+        .unwrap_or_else(|error| panic!("read_curve_file({}): {error:?}", path.display()));
+    assert_eq!(file.id, id);
+    assert_eq!(file.sha256, id);
+    assert_eq!(
+        TargetCurveFile::content_sha256(&file.content).expect("content sha"),
+        id,
+        "the sha256 recomputed from the stored content must equal the id it was stored under"
+    );
+
+    // 逐位一致：点、以及 designer 报告里跟着参与 sha 的覆盖端点。
+    assert_eq!(file.content.points[0].db.to_bits(), curve.db_20.to_bits());
+    assert_eq!(file.content.points[1].hz.to_bits(), curve.hz_110.to_bits());
+    assert_eq!(file.content.points[4].db.to_bits(), curve.db_20k.to_bits());
+    assert_eq!(
+        file.content.coverage.at_20hz.expect("at_20hz").to_bits(),
+        curve.db_20.to_bits()
+    );
+    assert_eq!(
+        file.content.coverage.at_20khz.expect("at_20khz").to_bits(),
+        curve.db_20k.to_bits()
+    );
+    let reparsed_points: Vec<TargetPoint> = file
+        .content
+        .points
+        .iter()
+        .map(|point| TargetPoint::new(point.hz, point.db))
+        .collect();
+    assert_eq!(
+        file.content.points_sha256,
+        canonical_points_sha256(&reparsed_points).expect("canonical points sha"),
+        "designer canonical points sha256 must survive the round trip too"
+    );
+
+    // GET 详情：正常读出来，且与创建回执一致。
+    let detail =
+        support::request(&server, "GET", &format!("{CURVES}/{id}?project={PROJECT}")).await;
+    assert_eq!(detail.status, 200, "{}", detail.body_text());
+    let detail_body = detail.json();
+    assert_eq!(detail_body["id"], json!(id));
+    assert_eq!(detail_body["sha256"], json!(id));
+    assert_eq!(detail_body["points"], curve.body["points"]);
+    assert_eq!(
+        detail_body["coverage"]["at_20hz"]
+            .as_f64()
+            .expect("at_20hz")
+            .to_bits(),
+        curve.db_20.to_bits()
+    );
+    assert_eq!(
+        detail_body["coverage"]["at_20khz"]
+            .as_f64()
+            .expect("at_20khz")
+            .to_bits(),
+        curve.db_20k.to_bits()
+    );
+
+    let listed = list(&server, &format!("project={PROJECT}")).await;
+    assert_eq!(listed.status, 200, "{}", listed.body_text());
+    let listed_body = listed.json();
+    assert_eq!(listed_body["total"], json!(1));
+    assert_eq!(listed_body["curves"][0]["id"], json!(id));
+}
+
+/// 反证：**不带** float_roundtrip 的解析会把同一条曲线读成差 1 ulp 的值，
+/// 而 1 ulp 就足以让内容 sha256 变掉 -> 真实读回路径判不可信（E_TARGET_CURVE_STORE）。
+///
+/// 不改 Cargo 特性造红（那要动构建配置、且会让整条链一起变），而是：
+/// 1. 用 de.rs 里"没有 float_roundtrip"的那条算法（legacy_parse_float）重解析文件里的字面量，
+///    断言它确实落在相邻的另一个 f64 上（差 1 ulp，不是"另一种写法"）；
+/// 2. 把这份"旧解析器的读数"写回真实曲线文件、id/sha256 原样保留，
+///    断言 daemon 的真实读回路径拒收、API 报 500 E_TARGET_CURVE_STORE。
+#[tokio::test(flavor = "current_thread")]
+async fn the_pre_fix_float_parser_would_have_rejected_the_same_curve() {
+    let (server, dir) = spawn_with_layout(&[(0, "L"), (1, "R")]).await;
+    let curve = computed_curve();
+    let created = create(&server, &curve.body).await;
+    assert_eq!(created.status, 201, "{}", created.body_text());
+    let id = created.json()["id"].as_str().expect("id").to_string();
+    let path = targets_dir(dir.path()).join(format!("{id}.json"));
+
+    // 1) 旧解析器读同一个字面量，得到的是相邻的另一个 f64（差 1 ulp）。
+    let stored_literal = serde_json::to_string(&curve.db_20).expect("float repr");
+    assert_eq!(stored_literal, "-1.4000000000000001");
+    assert!(fs::read_to_string(&path)
+        .expect("curve text")
+        .contains(&stored_literal));
+    let legacy = legacy_parse_float(&stored_literal);
+    assert_ne!(
+        legacy.to_bits(),
+        curve.db_20.to_bits(),
+        "the pre-fix parser must land on a different double"
+    );
+    assert_eq!(ulp_distance(legacy, curve.db_20), 1);
+    assert_eq!(serde_json::to_string(&legacy).expect("float repr"), "-1.4");
+
+    // 2) 1 ulp 的偏差就足以让内容 sha256 变掉。
+    let mut file: TargetCurveFile =
+        serde_json::from_slice(&fs::read(&path).expect("read curve file"))
+            .expect("parse curve file");
+    assert_eq!(file.content.points[0].db.to_bits(), curve.db_20.to_bits());
+    let exact_sha = TargetCurveFile::content_sha256(&file.content).expect("content sha");
+    assert_eq!(
+        exact_sha, id,
+        "sanity: the untouched content still hashes to its id"
+    );
+    file.content.points[0].db = legacy;
+    let legacy_sha = TargetCurveFile::content_sha256(&file.content).expect("content sha");
+    assert_ne!(
+        legacy_sha, exact_sha,
+        "a 1 ulp difference is enough to change the content sha256"
+    );
+    fs::write(&path, serde_json::to_vec_pretty(&file).expect("bytes"))
+        .expect("write the pre-fix reading back into the curve file");
+
+    match khaen_daemon::calibration::targets::read_curve_file(&path) {
+        Err(khaen_daemon::calibration::targets::CurveReadError::Corrupt(reason)) => {
+            assert!(
+                reason.contains("content hashes to"),
+                "unexpected reason: {reason}"
+            );
+            assert!(reason.contains(&id), "unexpected reason: {reason}");
+        }
+        other => panic!("a 1 ulp drift must be reported as untrustworthy, got {other:?}"),
+    }
+
+    // 3) 现场就是"保存成功但读不回来"：GET 500 E_TARGET_CURVE_STORE。
+    let detail =
+        support::request(&server, "GET", &format!("{CURVES}/{id}?project={PROJECT}")).await;
+    assert_error(&detail, 500, "E_TARGET_CURVE_STORE");
+}
