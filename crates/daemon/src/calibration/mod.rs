@@ -15,6 +15,11 @@
 //!   measurement.json，反卷积出每通道 IR（`projects/<id>/analysis/ir/ch<N>.f32`）并给质量门
 //!   报告（SNR / 削波 / 直达声位置与延迟 / 有效覆盖频段 / 是否达标）；坏数据结构化失败、
 //!   不静默修正；
+//! - [`solve_job`]：D-037/D-038 的第 3 步（求解）——读工程测量 + 按组目标曲线，调 PEQ fit
+//!   （target_source = UserCurve）出每通道系数，过 plan 编译与准入预算，落
+//!   `projects/<id>/solution/solution.json` + `projects/<id>/plan/plan.bin`（并追加
+//!   `manifest.sha256`）；**不 apply、不碰设备**。job 状态机接线需先在 khaen-calibration 的
+//!   JobKind 加变体（见模块文档的"未接线"）；
 //! - [`not_wired`]：未接线/初始化失败时的诚实降级（503 `not_wired` / 空列表 + reason）；
 //! - [`store`]：上传文件存储（内容寻址 + 原子写 + 0600）、产物白名单与 Content-Type；
 //! - [`mic`]：麦克风 profile（真实校准桥接 C1）：UMIK txt 校验 + 内容寻址存储 +
@@ -49,6 +54,7 @@ pub mod mic;
 pub mod not_wired;
 pub mod rt_host_backend;
 pub mod service;
+pub mod solve_job;
 pub mod store;
 pub mod targets;
 pub mod wizard;

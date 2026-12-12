@@ -1,0 +1,842 @@
+//! T24b：求解 job（第 3 步）端到端测试——**假测量 + 合成 WAV，不连设备、不出声**。
+//!
+//! 覆盖：
+//! - 正常路径：合成采集 WAV + 按组目标曲线 -> solution/solution.json + plan/plan.bin，
+//!   manifest 逐行复算通过；plan 字节可用 khaen_core 解码，solution 里记录的 sha256 与磁盘
+//!   一致；
+//! - 幂等：同输入重复求解得到逐字节相同的 plan.bin / solution.json；
+//! - 质量门不过 -> E_SOLVE_QUALITY（不硬算）；
+//! - 目标曲线非法（相对 1 kHz 的 boost 超 +3 dB）-> E_TARGET_CURVE_INVALID（求解器的码原样透传）；
+//! - 缺曲线 -> E_SOLVE_CURVE_MISSING；组不存在 -> E_SOLVE_GROUP_UNKNOWN；
+//!   曲线绑定到别的组 -> E_SOLVE_CURVE_GROUP_MISMATCH；
+//! - 准入不过（方案宽 64 > max_lanes）-> E_SOLVE_ADMISSION；
+//! - 输入非法（空 group_curves/坏曲线 id/坏块长/未知字段/channels=0）-> E_SOLVE_INPUT；
+//! - 没有测量 -> E_SOLVE_MEASUREMENT。
+//!
+//! 合成采集的方式与 crate::calibration::analysis 的单元测试同一口径：用声明的扫频渲染参考
+//! 信号，与已知 IR 卷积得到"采集"，再写成 24-bit PCM WAV（逐字节可由 anal分析反解）。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use serde_json::{json, Value};
+
+use khaen_calibration::microfft::{irfft, next_pow2_at_least, rfft, C64};
+use khaen_core::plan::Plan;
+use khaen_daemon::audio_profile::model::SpeakerRole;
+use khaen_daemon::calibration::analysis::{render_reference, StimulusSpec};
+use khaen_daemon::calibration::measure_job::{
+    CAPTURE_INDEX_SCHEMA, PROJECT_MEASUREMENT_DIR, PROJECT_MEASUREMENT_INDEX,
+};
+use khaen_daemon::calibration::solve_job::{
+    resolve_solve_request, solve_project, SolveError, SolveJobInputs, SolveRequest,
+    E_SOLVE_ADMISSION, E_SOLVE_CURVE_GROUP_MISMATCH, E_SOLVE_CURVE_MISSING, E_SOLVE_FIT,
+    E_SOLVE_GROUP_UNKNOWN, E_SOLVE_INPUT, E_SOLVE_MEASUREMENT, E_SOLVE_QUALITY, PLAN_FILE,
+    SOLUTION_FILE, STAGE_BUNDLE, STAGE_COMPILE, STAGE_QUALITY_CHECK, STAGE_SOLVE_G, STAGE_VALIDATE,
+};
+use khaen_daemon::calibration::targets::{
+    derive_groups, BoostBlock, CoverageBlock, CurveContent, CurvePoint, GroupsDerivation,
+    SpeakerRow, TargetCurveFile, CURVE_SCHEMA, FAMILY_MAGNITUDE_ONLY, SOURCE_USER, TARGETS_DIR,
+};
+use khaen_host::sha256_hex;
+
+const RATE: u32 = 48_000;
+
+// ---------------------------------------------------------------------------
+// 合成测量（离线，不碰设备）
+// ---------------------------------------------------------------------------
+
+/// 测试用扫频声明：pre 0.5 s（高于 noise_est 的瞬态保护窗）、单遍 0.2 s、尾部 0.3 s。
+fn stimulus() -> StimulusSpec {
+    StimulusSpec {
+        seconds: 0.2,
+        repeats: 1,
+        pre_seconds: 0.5,
+        post_seconds: 0.2,
+        tail_s: 0.3,
+        ..StimulusSpec::default()
+    }
+}
+
+fn convolve(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let nfft = next_pow2_at_least(a.len() + b.len());
+    let fa = rfft(a, nfft);
+    let fb = rfft(b, nfft);
+    let product: Vec<C64> = fa
+        .iter()
+        .zip(fb.iter())
+        .map(|(x, y)| C64::new(x.re * y.re - x.im * y.im, x.re * y.im + x.im * y.re))
+        .collect();
+    irfft(&product, nfft)
+}
+
+fn delta_ir(frames: usize, delay: usize, gain: f64) -> Vec<f64> {
+    let mut ir = vec![0.0f64; frames];
+    ir[delay] = gain;
+    ir
+}
+
+/// 用声明扫频与给定 IR 合成一次采集（离线）。
+fn synthetic_capture(stimulus: &StimulusSpec, ir: &[f64]) -> Vec<f64> {
+    let frames = stimulus.validate().expect("declared frames");
+    let window = frames.window_frames();
+    let reference = render_reference(stimulus, &frames, window).expect("reference");
+    let mut capture = convolve(&reference, ir);
+    capture.truncate(window + ir.len() - 1);
+    if capture.len() < window {
+        capture.resize(window, 0.0);
+    }
+    capture
+}
+
+/// 24-bit PCM WAV（不做峰值归一化：电平与削波都要如实表达）。
+fn wav_pcm24(samples: &[f64], sample_rate_hz: u32) -> Vec<u8> {
+    let channels_usize = 1usize;
+    let mut data = Vec::with_capacity(samples.len() * 3);
+    for sample in samples {
+        let mut int = (sample.clamp(-1.0, 1.0) * 8_388_608.0).round() as i64;
+        int = int.clamp(-8_388_608, 8_388_607);
+        for _ in 0..channels_usize {
+            data.push((int & 0xff) as u8);
+            data.push(((int >> 8) & 0xff) as u8);
+            data.push(((int >> 16) & 0xff) as u8);
+        }
+    }
+    let block_align = (channels_usize * 3) as u32;
+    let mut out = Vec::with_capacity(44 + data.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((36 + data.len()) as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate_hz.to_le_bytes());
+    out.extend_from_slice(&(sample_rate_hz * block_align).to_le_bytes());
+    out.extend_from_slice(&(block_align as u16).to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&data);
+    out
+}
+
+/// 临时工程目录（Drop 时删除）。
+struct TempProject(PathBuf);
+
+impl TempProject {
+    fn new(tag: &str) -> Self {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut path = std::env::temp_dir();
+        path.push(format!("khaen-solve-{}-{tag}-{unique}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("temp project dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempProject {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 写一份采集 WAV，返回测量索引里该通道的 capture 条目（逐字段与字节一致）。
+fn write_capture(project: &Path, channel: u32, samples: &[f64]) -> Value {
+    let dir = project.join(PROJECT_MEASUREMENT_DIR);
+    fs::create_dir_all(dir.join("capture")).expect("capture dir");
+    let bytes = wav_pcm24(samples, RATE);
+    let artifact = format!("capture/ch{channel}.wav");
+    fs::write(dir.join(&artifact), &bytes).expect("write capture wav");
+    json!({
+        "channel": channel,
+        "artifact": artifact,
+        "bytes": bytes.len(),
+        "sha256": sha256_hex(&bytes),
+        "sample_rate_hz": RATE,
+        "channels": 1,
+        "frames": samples.len(),
+        "recorded_unix": 1,
+    })
+}
+
+fn write_measurement_index(project: &Path, captures: Vec<Value>) {
+    let dir = project.join(PROJECT_MEASUREMENT_DIR);
+    fs::create_dir_all(&dir).expect("measurement dir");
+    let index = json!({
+        "schema": CAPTURE_INDEX_SCHEMA,
+        "job_id": "job-0001",
+        "kind": "single_point_measure",
+        "project": "demo",
+        "tool": "fake-measure",
+        "tool_version": "test",
+        "recorded_unix": 1,
+        "imported_unix": 2,
+        "points": captures.len(),
+        "captures": captures,
+    });
+    let bytes = serde_json::to_vec_pretty(&index).expect("index json");
+    fs::write(dir.join(PROJECT_MEASUREMENT_INDEX), bytes).expect("write index");
+}
+
+/// 递归收集相对路径（'/' 分隔），用于模拟测量 job 的 manifest。
+fn collect_relative(dir: &Path, prefix: &Path, out: &mut Vec<String>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let relative = prefix.join(entry.file_name());
+        if path.is_dir() {
+            collect_relative(&path, &relative, out);
+        } else {
+            out.push(relative.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+/// 模拟测量 job 的封存：工程根 manifest.sha256 覆盖 measurement/ 下全部文件。
+///
+/// 求解 job 必须**保留并复核**这些行，只追加 solution/ 与 plan/；这份 fixture 让"追加"
+/// 和"复核已有行"两条路径都被测到。
+fn seal_measurement_manifest(project: &Path) {
+    let measurement = project.join(PROJECT_MEASUREMENT_DIR);
+    let mut files = Vec::new();
+    collect_relative(&measurement, Path::new(PROJECT_MEASUREMENT_DIR), &mut files);
+    files.sort();
+    let mut text = String::new();
+    for relative in files {
+        let bytes = fs::read(project.join(&relative)).expect("manifest file");
+        text.push_str(&format!("{}  {}\n", sha256_hex(&bytes), relative));
+    }
+    fs::write(project.join("manifest.sha256"), text).expect("write manifest");
+}
+
+/// 一份"两个前置通道"的合成测量（ch0/ch1 各一份 WAV + 索引 + 测量 job 的 manifest）。
+fn write_two_channel_measurement(project: &Path) {
+    let stimulus = stimulus();
+    let mut captures = Vec::new();
+    for channel in [0u32, 1] {
+        let samples = synthetic_capture(&stimulus, &delta_ir(512, 240, 0.5));
+        captures.push(write_capture(project, channel, &samples));
+    }
+    write_measurement_index(project, captures);
+    seal_measurement_manifest(project);
+}
+
+// ---------------------------------------------------------------------------
+// 目标曲线（直接写工程 targets/ 下的落盘形状，等价于 POST /api/calibration/target-curves）
+// ---------------------------------------------------------------------------
+
+/// 整数频点网格（20 Hz .. 20 kHz，约 1/6 oct）：**整数 f64 在 JSON 里精确往返**。
+///
+/// 为什么不用 log 网格的计算值：crates/daemon 的曲线落盘-回读会用
+/// TargetCurveFile::content_sha256 重算内容 sha256，而 serde_json 未启用 float_roundtrip
+/// 特性时"打印 -> 解析"可能差 1 ulp；整数点的最短十进制表示就是整数字面量，解析精确，
+/// 所以测试用的曲线不会因为浮点抖动被 read_curve_file 判成 E_TARGET_CURVE_STORE。
+/// （生产曲线的同一风险见本测试模块的 NOT_RUN 说明与交接报告。）
+fn curve_hz_grid() -> Vec<f64> {
+    let mut grid = Vec::new();
+    let mut freq = 20.0f64;
+    while freq < 20_000.0 {
+        grid.push(freq.round());
+        freq *= 2f64.powf(1.0 / 6.0);
+    }
+    grid.push(20_000.0);
+    grid
+}
+
+/// 造一条合法用户曲线：gains(f) 给相对 1 kHz 的**整数**增益（dB）。
+fn curve_content(group: &str, layout: &str, gains: impl Fn(f64) -> f64) -> CurveContent {
+    let points: Vec<CurvePoint> = curve_hz_grid()
+        .into_iter()
+        .map(|hz| CurvePoint { hz, db: gains(hz) })
+        .collect();
+    let point_count = points.len();
+    let min_hz = points.first().expect("points").hz;
+    let max_hz = points.last().expect("points").hz;
+    let at_1k = interpolate(&points, 1_000.0);
+    let max_boost = points
+        .iter()
+        .map(|point| point.db - at_1k)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let points_bytes = serde_json::to_vec(&points).expect("points json");
+    CurveContent {
+        layout: layout.to_string(),
+        group: group.to_string(),
+        name: None,
+        note: None,
+        points,
+        point_count,
+        interpolation: "log_frequency_linear".to_string(),
+        edge_policy: "hold".to_string(),
+        normalization: "none".to_string(),
+        normalization_offset_db: 0.0,
+        reference_gain_db: 0.0,
+        applied_offset_db: 0.0,
+        coverage: CoverageBlock {
+            min_hz,
+            max_hz,
+            covers_20_20k: true,
+            at_20hz: Some(0.0),
+            at_20khz: Some(0.0),
+        },
+        boost: BoostBlock {
+            computed_db: max_boost,
+            warning: false,
+        },
+        max_boost_db: 6.0,
+        curtains: None,
+        points_sha256: sha256_hex(&points_bytes),
+        family: FAMILY_MAGNITUDE_ONLY.to_string(),
+        source: SOURCE_USER.to_string(),
+        base_id: None,
+    }
+}
+
+/// 在点表上做 log 频率线性插值（与 designer 的 log_frequency_linear 同口径）。
+fn interpolate(points: &[CurvePoint], freq_hz: f64) -> f64 {
+    if freq_hz <= points[0].hz {
+        return points[0].db;
+    }
+    let last = points.len() - 1;
+    if freq_hz >= points[last].hz {
+        return points[last].db;
+    }
+    let mut low = 0usize;
+    let mut high = last;
+    while high - low > 1 {
+        let middle = (low + high) / 2;
+        if points[middle].hz <= freq_hz {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    let ratio = (freq_hz / points[low].hz).ln() / (points[high].hz / points[low].hz).ln();
+    points[low].db + ratio.clamp(0.0, 1.0) * (points[high].db - points[low].db)
+}
+
+/// 写入 targets/<id>.json（id/sha256 = 内容规范序列化 sha256），返回曲线 id。
+fn write_curve(project: &Path, content: CurveContent) -> String {
+    let id = TargetCurveFile::content_sha256(&content).expect("content sha256");
+    let file = TargetCurveFile {
+        schema: CURVE_SCHEMA.to_string(),
+        id: id.clone(),
+        sha256: id.clone(),
+        created_at: "2026-12-13T00:00:00Z".to_string(),
+        updated_at: "2026-12-13T00:00:00Z".to_string(),
+        superseded_by: None,
+        content,
+    };
+    let dir = project.join(TARGETS_DIR);
+    fs::create_dir_all(&dir).expect("targets dir");
+    let bytes = serde_json::to_vec_pretty(&file).expect("curve json");
+    fs::write(dir.join(format!("{id}.json")), bytes).expect("write curve file");
+    id
+}
+
+/// 默认目标：100 Hz 处一个 -3 dB 的谷（相对 1 kHz 无正 boost，合法用户曲线）。
+fn default_curve_group(project: &Path, group: &str, layout: &str) -> String {
+    write_curve(
+        project,
+        curve_content(group, layout, |hz| {
+            if (80.0..=125.0).contains(&hz) {
+                -3.0
+            } else {
+                0.0
+            }
+        }),
+    )
+}
+
+fn flat_points() -> CurvePoint {
+    CurvePoint { hz: 20.0, db: 0.0 }
+}
+
+// ---------------------------------------------------------------------------
+// 组派生 / 请求
+// ---------------------------------------------------------------------------
+
+/// 两个前置通道（L/R）的布局：派生 all + front（channels = [0, 1]）。
+fn derivation() -> GroupsDerivation {
+    derive_groups(&[
+        SpeakerRow {
+            channel: 0,
+            role: SpeakerRole::L,
+        },
+        SpeakerRow {
+            channel: 1,
+            role: SpeakerRole::R,
+        },
+    ])
+}
+
+fn request(project: &str, group_curves: BTreeMap<String, String>) -> SolveRequest {
+    SolveRequest {
+        project: project.to_string(),
+        group_curves,
+        stimulus: stimulus(),
+        block_size: u32::from(khaen_core::rt::DEFAULT_BLOCK_SIZE),
+        channels: None,
+    }
+}
+
+fn curves(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(group, curve)| ((*group).to_string(), (*curve).to_string()))
+        .collect()
+}
+
+fn expect_code(error: &SolveError, code: &str, stage: &str) {
+    assert_eq!(error.code(), code, "{}", error);
+    assert_eq!(error.stage(), stage, "{}", error);
+}
+
+fn read_json(path: &Path) -> Value {
+    let bytes = fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    serde_json::from_slice(&bytes)
+        .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
+}
+
+/// manifest 逐行复算；返回 (sha256, 相对路径) 列表。
+fn verify_manifest(project: &Path) -> Vec<(String, String)> {
+    let manifest_path = project.join("manifest.sha256");
+    let text = fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", manifest_path.display()));
+    let mut entries = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let (sha256, relative) = line
+            .split_once("  ")
+            .unwrap_or_else(|| panic!("manifest line is not <sha256>  <path>: {line:?}"));
+        let bytes = fs::read(project.join(relative))
+            .unwrap_or_else(|error| panic!("manifest file {relative}: {error}"));
+        assert_eq!(sha256_hex(&bytes), sha256, "manifest sha256 for {relative}");
+        entries.push((sha256.to_string(), relative.to_string()));
+    }
+    entries
+}
+
+// ---------------------------------------------------------------------------
+// 1) 正常路径
+// ---------------------------------------------------------------------------
+
+#[test]
+fn solve_writes_a_plan_and_a_solution_that_agree_with_the_manifest() {
+    let project = TempProject::new("happy");
+    write_two_channel_measurement(project.path());
+    let group = derivation();
+    let layout = group.layout.clone().expect("derived layout");
+    let curve = default_curve_group(project.path(), "front", &layout);
+    let request = request("demo", curves(&[("front", &curve)]));
+
+    // 求解：产物落工程目录，不动 job artifacts 目录（新链路只有工程目录这一份）。
+    let solution = solve_project(project.path(), &request, &group).expect("solve");
+
+    // 工程目录：solution/solution.json + plan/plan.bin 都在。
+    assert_eq!(solution.project, "demo");
+    assert!(
+        solution.plan_path.ends_with(Path::new(PLAN_FILE)),
+        "{:?}",
+        solution.plan_path
+    );
+    assert!(solution.solution_path.ends_with(Path::new(SOLUTION_FILE)));
+    assert_eq!(
+        fs::read(&solution.plan_path).expect("plan bytes"),
+        solution.plan_bytes
+    );
+    assert_eq!(solution.plan_sha256, sha256_hex(&solution.plan_bytes));
+    assert_eq!(solution.channels, vec![0, 1]);
+    assert!(solution.plan_bytes.len() > 64);
+
+    // plan 字节是合法的 ABI v3 方案，且每个被处理 lane 有 PEQ 段。
+    let plan = Plan::decode(&solution.plan_bytes).expect("ABI v3 decode");
+    assert_eq!(plan.sample_rate, RATE);
+    assert_eq!(plan.block_size, 128);
+    let peq_sections: usize = plan
+        .protection
+        .as_ref()
+        .map(|section| section.entries.iter().map(|entry| entry.peq.len()).sum())
+        .unwrap_or(0);
+    assert!(
+        peq_sections > 0,
+        "the solved design must carry at least one PEQ section"
+    );
+    assert_eq!(solution.plan_graph_id, plan.graph_id_hex());
+
+    // solution.json 落盘的字段与本次求解一致（数值逐项比对；serde_json 的 f64 解析会有
+    // 1 ulp 级的打印-解析抖动，所以不做整棵 Value 的相等断言）。
+    let on_disk = read_json(&solution.solution_path);
+    assert_eq!(
+        on_disk["plan"]["sha256"],
+        solution.solution["plan"]["sha256"]
+    );
+    assert_eq!(on_disk["channels"].as_array().map(Vec::len), Some(2));
+    assert_eq!(on_disk["schema"], json!("khaen-calibration-solution/v1"));
+    assert_eq!(on_disk["project"], json!("demo"));
+    assert_eq!(on_disk["verdict"]["status"], json!("PREDICTED_ONLY"));
+    assert_eq!(on_disk["verdict"]["applied"], json!(false));
+    assert_eq!(on_disk["not_applied"], json!(true));
+    assert_eq!(on_disk["plan"]["sha256"], json!(solution.plan_sha256));
+    assert_eq!(on_disk["plan"]["path"], json!("plan/plan.bin"));
+    assert_eq!(on_disk["plan"]["bytes"], json!(solution.plan_bytes.len()));
+    assert_eq!(on_disk["plan"]["sample_rate_hz"], json!(RATE));
+    assert_eq!(on_disk["admission"]["accepted"], json!(true));
+    assert_eq!(on_disk["analysis"]["pass"], json!(true));
+    assert_eq!(on_disk["targets"][0]["group"], json!("front"));
+    assert_eq!(on_disk["targets"][0]["curve"], json!(curve));
+    assert_eq!(on_disk["channels"].as_array().expect("channels").len(), 2);
+    // 每个被处理通道都记录了组、曲线与系数。
+    for channel in on_disk["channels"].as_array().expect("channels") {
+        assert_eq!(channel["group"], json!("front"));
+        assert_eq!(channel["curve"], json!(curve));
+        assert!(
+            channel["peq"]["band_count"].as_u64().unwrap_or(0) > 0,
+            "{channel}"
+        );
+        let bands = channel["peq"]["bands"].as_array().expect("bands");
+        for band in bands {
+            assert_eq!(band["a"][0], json!(1.0), "{band}");
+        }
+    }
+    // solution 里没有任何墙钟时间戳（幂等的前提）。
+    let text = fs::read_to_string(&solution.solution_path).expect("solution text");
+    for forbidden in [
+        "generated_unix",
+        "created_unix",
+        "created_at",
+        "generated_at",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "solution.json must stay time-free: {forbidden}"
+        );
+    }
+
+    // manifest：measurement/ 的行核对通过，solution/ 与 plan/ 的行由本步追加。
+    let entries = verify_manifest(project.path());
+    let paths: Vec<&str> = entries.iter().map(|(_, path)| path.as_str()).collect();
+    assert!(paths.contains(&"measurement/measurement.json"), "{paths:?}");
+    assert!(paths.contains(&"plan/plan.bin"), "{paths:?}");
+    assert!(paths.contains(&"solution/solution.json"), "{paths:?}");
+    let plan_entry = entries
+        .iter()
+        .find(|(_, path)| path == "plan/plan.bin")
+        .expect("plan manifest line");
+    assert_eq!(plan_entry.0, solution.plan_sha256);
+    let solution_entry = entries
+        .iter()
+        .find(|(_, path)| path == "solution/solution.json")
+        .expect("solution manifest line");
+    assert_eq!(solution_entry.0, solution.solution_sha256);
+    let manifest_bytes = fs::read(&solution.manifest_path).expect("manifest bytes");
+    assert_eq!(solution.manifest_sha256, sha256_hex(&manifest_bytes));
+    // plan.bin 不在 job artifacts 目录（新链路只有工程目录这一份）。
+    assert!(!project.path().join("calibration").exists());
+}
+
+// ---------------------------------------------------------------------------
+// 2) 幂等
+// ---------------------------------------------------------------------------
+
+#[test]
+fn solving_twice_with_the_same_inputs_is_byte_identical() {
+    let project = TempProject::new("idempotent");
+    write_two_channel_measurement(project.path());
+    let group = derivation();
+    let layout = group.layout.clone().expect("derived layout");
+    let curve = default_curve_group(project.path(), "front", &layout);
+    let request = request("demo", curves(&[("front", &curve)]));
+
+    let seal_before = verify_manifest(project.path()).len();
+    let first = solve_project(project.path(), &request, &group).expect("first solve");
+    let first_plan = fs::read(&first.plan_path).expect("plan bytes");
+    let first_solution = fs::read(&first.solution_path).expect("solution bytes");
+    let first_manifest = fs::read(&first.manifest_path).expect("manifest bytes");
+
+    let second = solve_project(project.path(), &request, &group).expect("second solve");
+    assert_eq!(first.plan_sha256, second.plan_sha256);
+    assert_eq!(first.solution_sha256, second.solution_sha256);
+    assert_eq!(fs::read(&second.plan_path).expect("plan bytes"), first_plan);
+    assert_eq!(
+        fs::read(&second.solution_path).expect("solution bytes"),
+        first_solution
+    );
+    assert_eq!(
+        fs::read(&second.manifest_path).expect("manifest bytes"),
+        first_manifest
+    );
+    // 重复求解不会把 manifest 写重复行：本工程没有测量 job 封的 measurement/ 行，
+    // 所以 manifest 只由本步的两行（solution/ + plan/）组成。
+    let entries = verify_manifest(project.path());
+    assert_eq!(entries.len(), seal_before + 2, "{entries:?}");
+    let paths: Vec<&str> = entries.iter().map(|(_, path)| path.as_str()).collect();
+    assert!(paths.contains(&"plan/plan.bin"), "{paths:?}");
+    assert!(paths.contains(&"solution/solution.json"), "{paths:?}");
+}
+
+// ---------------------------------------------------------------------------
+// 3) 质量门不过
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_failing_quality_gate_is_a_structured_failure_and_writes_no_plan() {
+    let project = TempProject::new("quality");
+    // 采集整体放大 60 倍：峰值接近满刻度（headroom 检查不过），但不削波。
+    let stimulus = stimulus();
+    let scaled: Vec<f64> = synthetic_capture(&stimulus, &delta_ir(512, 240, 0.5))
+        .into_iter()
+        .map(|value| value * 60.0)
+        .collect();
+    let captures = vec![write_capture(project.path(), 0, &scaled)];
+    write_measurement_index(project.path(), captures);
+    let group = derivation();
+    let layout = group.layout.clone().expect("derived layout");
+    let curve = default_curve_group(project.path(), "all", &layout);
+    let request = request("demo", curves(&[("all", &curve)]));
+
+    let error = solve_project(project.path(), &request, &group).expect_err("quality gate");
+    expect_code(&error, E_SOLVE_QUALITY, STAGE_QUALITY_CHECK);
+    assert!(
+        error.message().contains("headroom") || error.message().contains("check"),
+        "{}",
+        error
+    );
+    assert!(!project.path().join("plan").join("plan.bin").exists());
+    assert!(!project
+        .path()
+        .join("solution")
+        .join("solution.json")
+        .exists());
+}
+
+// ---------------------------------------------------------------------------
+// 4) 缺曲线
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_declared_curve_that_does_not_exist_is_a_stable_missing_code() {
+    let project = TempProject::new("missing-curve");
+    write_two_channel_measurement(project.path());
+    let group = derivation();
+    let absent = "a".repeat(64);
+    let request = request("demo", curves(&[("front", &absent)]));
+
+    let error = solve_project(project.path(), &request, &group).expect_err("missing curve");
+    expect_code(&error, E_SOLVE_CURVE_MISSING, STAGE_SOLVE_G);
+    assert!(error.message().contains(&absent), "{}", error);
+    assert!(!project.path().join("plan").join("plan.bin").exists());
+}
+
+// ---------------------------------------------------------------------------
+// 5) 组不存在
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_group_that_the_layout_does_not_derive_is_rejected_before_any_solve() {
+    let project = TempProject::new("unknown-group");
+    write_two_channel_measurement(project.path());
+    let group = derivation();
+    let layout = group.layout.clone().expect("derived layout");
+    // 曲线本身是合法的（写在 front 组上），但声明的组是 layout 里没有的 surround。
+    let curve = default_curve_group(project.path(), "front", &layout);
+    let request = request("demo", curves(&[("surround", &curve)]));
+
+    let error = solve_project(project.path(), &request, &group).expect_err("unknown group");
+    expect_code(&error, E_SOLVE_GROUP_UNKNOWN, STAGE_VALIDATE);
+    assert!(error.message().contains("surround"), "{}", error);
+}
+
+// ---------------------------------------------------------------------------
+// 6) 曲线绑定到别的组
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_curve_bound_to_another_group_is_a_stable_mismatch_code() {
+    let project = TempProject::new("group-mismatch");
+    write_two_channel_measurement(project.path());
+    let group = derivation();
+    let layout = group.layout.clone().expect("derived layout");
+    let curve = default_curve_group(project.path(), "front", &layout);
+    // 把 front 的曲线声明成 all。
+    let request = request("demo", curves(&[("all", &curve)]));
+
+    let error = solve_project(project.path(), &request, &group).expect_err("group mismatch");
+    expect_code(&error, E_SOLVE_CURVE_GROUP_MISMATCH, STAGE_SOLVE_G);
+    assert!(error.message().contains("front"), "{}", error);
+}
+
+// ---------------------------------------------------------------------------
+// 7) 目标曲线非法（用户曲线门的 +3 dB 上限）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_invalid_user_curve_passes_through_the_solver_error_code() {
+    let project = TempProject::new("invalid-curve");
+    write_two_channel_measurement(project.path());
+    let group = derivation();
+    let layout = group.layout.clone().expect("derived layout");
+    // +6 dB 的钟形 boost：designer 的导入门（+18 dB 硬上限）放行，但求解器的用户曲线门
+    // （相对 1 kHz 不得超过 +3 dB）必须拒收。
+    let curve = write_curve(
+        project.path(),
+        curve_content("front", &layout, |hz| {
+            if (80.0..=125.0).contains(&hz) {
+                6.0
+            } else {
+                0.0
+            }
+        }),
+    );
+    let request = request("demo", curves(&[("front", &curve)]));
+
+    let error = solve_project(project.path(), &request, &group).expect_err("invalid user curve");
+    expect_code(&error, "E_TARGET_CURVE_INVALID", STAGE_SOLVE_G);
+    assert!(error.message().contains("boost"), "{}", error);
+    assert!(!project.path().join("plan").join("plan.bin").exists());
+}
+
+// ---------------------------------------------------------------------------
+// 8) 准入不过
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_plan_over_the_admission_budget_is_rejected_with_a_stable_code() {
+    let project = TempProject::new("admission");
+    write_two_channel_measurement(project.path());
+    let group = derivation();
+    let layout = group.layout.clone().expect("derived layout");
+    let curve = default_curve_group(project.path(), "front", &layout);
+    let mut request = request("demo", curves(&[("front", &curve)]));
+    // 64 条 lane 超过 host 准入默认的 max_lanes（32）：方案结构合法但预算不过。
+    request.channels = Some(64);
+
+    let error = solve_project(project.path(), &request, &group).expect_err("admission");
+    expect_code(&error, E_SOLVE_ADMISSION, STAGE_COMPILE);
+    assert!(error.message().contains("lanes"), "{}", error);
+    assert!(!project.path().join("plan").join("plan.bin").exists());
+    assert!(!project
+        .path()
+        .join("solution")
+        .join("solution.json")
+        .exists());
+}
+
+// ---------------------------------------------------------------------------
+// 9) 输入校验
+// ---------------------------------------------------------------------------
+
+#[test]
+fn solve_inputs_are_validated_with_stable_field_reasons() {
+    // REST 形状：直接反序列化文档里的 JSON。
+    let inputs: SolveJobInputs = serde_json::from_value(json!({
+        "project": "demo",
+        "group_curves": { "front": "b".repeat(64) },
+        "stimulus": { "sample_rate_hz": 48000, "seconds": 0.2, "repeats": 1 },
+        "block_size": 128,
+        "channels": 2,
+    }))
+    .expect("documented inputs shape");
+    let resolved = resolve_solve_request(&inputs, "default").expect("resolved");
+    assert_eq!(resolved.project, "demo");
+    assert_eq!(resolved.stimulus.sample_rate_hz, 48_000);
+    assert_eq!(resolved.stimulus.seconds, 0.2);
+    assert_eq!(resolved.block_size, 128);
+    assert_eq!(resolved.channels, Some(2));
+
+    // 空 group_curves：求解没有目标，必须拒收。
+    let error = resolve_solve_request(&SolveJobInputs::default(), "default")
+        .expect_err("empty group_curves");
+    expect_code(&error, E_SOLVE_INPUT, STAGE_VALIDATE);
+    assert!(error.message().contains("group_curves"), "{}", error);
+
+    // 坏曲线 id。
+    let inputs = SolveJobInputs {
+        project: None,
+        group_curves: curves(&[("front", "not-a-curve-id")]),
+        stimulus: None,
+        block_size: None,
+        channels: None,
+    };
+    let error = resolve_solve_request(&inputs, "default").expect_err("bad curve id");
+    assert_eq!(error.code(), E_SOLVE_INPUT);
+    assert!(error.message().contains("curve id"), "{}", error);
+
+    // 坏块长（不是 ABI 支持的块长）。
+    let inputs = SolveJobInputs {
+        project: None,
+        group_curves: curves(&[("front", &"c".repeat(64))]),
+        stimulus: None,
+        block_size: Some(100),
+        channels: None,
+    };
+    let error = resolve_solve_request(&inputs, "default").expect_err("bad block size");
+    assert_eq!(error.code(), E_SOLVE_INPUT);
+    assert!(error.message().contains("block_size"), "{}", error);
+
+    // channels = 0。
+    let inputs = SolveJobInputs {
+        project: None,
+        group_curves: curves(&[("front", &"d".repeat(64))]),
+        stimulus: None,
+        block_size: None,
+        channels: Some(0),
+    };
+    let error = resolve_solve_request(&inputs, "default").expect_err("zero channels");
+    assert_eq!(error.code(), E_SOLVE_INPUT);
+    assert!(error.message().contains("channels"), "{}", error);
+
+    // 未知字段：形状错误直接拒收（不静默忽略）。
+    let unknown = serde_json::from_value::<SolveJobInputs>(json!({
+        "group_curves": { "front": "e".repeat(64) },
+        "target": "flat",
+    }));
+    assert!(unknown.is_err(), "unknown fields must be rejected");
+}
+
+// ---------------------------------------------------------------------------
+// 10) 没有测量
+// ---------------------------------------------------------------------------
+
+#[test]
+fn solving_without_a_measurement_is_rejected_and_touches_nothing() {
+    let project = TempProject::new("no-measurement");
+    let group = derivation();
+    let layout = group.layout.clone().expect("derived layout");
+    let curve = default_curve_group(project.path(), "front", &layout);
+    let request = request("demo", curves(&[("front", &curve)]));
+
+    let error = solve_project(project.path(), &request, &group).expect_err("no measurement");
+    expect_code(&error, E_SOLVE_MEASUREMENT, STAGE_VALIDATE);
+    assert!(error.message().contains("measure"), "{}", error);
+    assert!(!project.path().join("analysis").exists());
+    assert!(!project.path().join("plan").exists());
+    assert!(!project.path().join("solution").exists());
+}
+
+#[test]
+fn solve_job_steps_are_the_documented_pipeline() {
+    use khaen_daemon::calibration::solve_job::SOLVE_JOB_STEPS;
+    assert_eq!(
+        SOLVE_JOB_STEPS,
+        [
+            STAGE_VALIDATE,
+            STAGE_QUALITY_CHECK,
+            STAGE_SOLVE_G,
+            STAGE_COMPILE,
+            STAGE_BUNDLE
+        ]
+    );
+    // 拟合失败也用稳定码（不与目标曲线非法混淆）。
+    assert_ne!(E_SOLVE_FIT, "E_TARGET_CURVE_INVALID");
+    assert_eq!(flat_points().hz, 20.0);
+}

@@ -1061,6 +1061,41 @@ fn import_with_designer(request: &CurveRequest) -> Result<TargetCurve, Calibrati
     import_json_bytes(&bytes, &options).map_err(target_error_to_calibration)
 }
 
+/// 用 designer 的导入器把**已落盘**的曲线内容在指定采样率下重新导入（校准第 3 步求解用）。
+///
+/// 为什么需要重导入：曲线文件的 points 与采样率无关，但 designer 的 TargetCurve 携带
+/// runtime_rate（落盘时固定 DEFAULT_RUNTIME_RATE_HZ）；求解必须拿到 runtime_rate == 求解
+/// 采样率的 TargetCurve，否则 PEQ fit 会以 E_FIT_TARGET 拒绝。重导入走**同一条** designer
+/// 校验门（点数/顺序/覆盖 20 Hz-20 kHz/boost 硬上限），不另写第二份校验；失败返回人读原因
+/// （求解 job 把它翻成稳定码 `E_TARGET_CURVE_INVALID`）。
+pub fn import_curve_at_rate(
+    content: &CurveContent,
+    sample_rate_hz: u32,
+) -> Result<TargetCurve, String> {
+    let points: Vec<Value> = content
+        .points
+        .iter()
+        .map(|point| json!({"freq_hz": point.hz, "mag_db": point.db}))
+        .collect();
+    let document = json!({
+        "schema": khaen_designer::targets::TARGET_SCHEMA,
+        "frequency_unit": "Hz",
+        "magnitude_unit": "dB",
+        "runtime_rate": f64::from(sample_rate_hz),
+        "normalization": &content.normalization,
+        "reference_gain_db": content.reference_gain_db,
+        "interpolation": &content.interpolation,
+        "edge_policy": &content.edge_policy,
+        "points": points,
+    });
+    let bytes = serde_json::to_vec(&document)
+        .map_err(|error| format!("cannot serialize the curve for import: {error}"))?;
+    let options = ImportOptions::new(f64::from(sample_rate_hz))
+        .with_allow_boost(true)
+        .with_require_20_20k_coverage(true);
+    import_json_bytes(&bytes, &options).map_err(|error| format!("{error}"))
+}
+
 /// 有限性检查（JSON 数字本身有限，但这里是 daemon 侧的独立防线，不依赖解析器行为）。
 fn validate_finite_points(request: &CurveRequest) -> Result<(), CalibrationError> {
     for (index, point) in request.points.iter().enumerate() {
