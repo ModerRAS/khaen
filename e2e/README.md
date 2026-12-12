@@ -90,6 +90,19 @@ SKIP_PHASE2=1 bash scripts/e2e.sh   # CI（只装了 chromium）
 8. **固定底栏覆盖**：页面最后一段内容与 `position: fixed` 底栏相交即 FAIL；
 9. **行内叠字**：表格同一行内两个文字元素的 rect 在两轴上相交 > 2px 即 FAIL。
 
+### 3.0 遮挡判据的两个「可数跳过」（重要，别误解成放宽）
+
+遮挡判定会**跳过**两类元素，但跳过一律记账（`skippedSelfScroll` / `skippedClipped`，
+页面级计数写进 `summary`，如 `PASS (skipped self-scroll=1 clipped=1)`）：
+
+- `self-scroll`：审计为了看见该元素而**横向滚动**了容器。横向滚动会把内容推进
+  `position: sticky` 的冻结列下方，此时"被挡住"是冻结列的正常行为（路由矩阵的行标题列就是这样）。
+- `clipped`：元素被滚动/裁剪祖先裁掉（可见区域 < 2×2），或命中结果落在**祖先**上。
+  祖先在 CSS 绘制顺序里永远在自己后代之下，不可能盖住后代 —— 命中祖先说明该点没绘制该元素。
+
+判据本身有没有被改松，由 `tests/criteria-selfcheck.spec.ts` 反向证明：
+注入全屏浮层后 `occluded` **必须被抓到**；正常元素**不许**误报。
+
 每个组合都留一张截图 `<engine>-<viewport>-<page>.png` + 一份结果 JSON。
 
 ### 3.1 视口矩阵（用户 2026-12-12 定的比例表）

@@ -61,6 +61,17 @@ export interface ElementAudit {
   zeroHeight: boolean
   /** 计算样式 pointer-events: none（装饰元素，跳过遮挡判定但记录）。 */
   pointerEventsNone: boolean
+  /**
+   * true = 这个元素的遮挡判定被**跳过**了（不是通过，也不是失败）。
+   *
+   * 为什么会有跳过：审计为了把元素滚进视口，可能需要横向滚动它所在的容器；
+   * 一旦横向滚动了（例如路由矩阵），内容就会滑进 position: sticky 的冻结列下面，
+   * 此时 elementFromPoint 命中的是冻结列——那是**冻结列的正常行为**，不是缺陷。
+   * 跳过必须可数，所以这里显式记录，并在页面级 `skippedSelfScrollCount` 里汇总。
+   */
+  skippedSelfScroll: boolean
+  /** 跳过的原因（人可读）。 */
+  skipReason: string | null
 }
 
 export interface Failure {
@@ -90,6 +101,10 @@ export interface PageAudit {
   failures: Failure[]
   /** 固定底栏/浮层信息（用于底栏遮挡判定）。 */
   fixedBars: Array<{ selector: string; rect: Box }>
+  /** 因「审计自身横向滚动了容器」而跳过遮挡判定的元素数（必须可数，不许静默丢）。 */
+  skippedSelfScrollCount: number
+  /** 因「元素被滚动/裁剪祖先裁掉、可见区域为 0、或命中落在祖先上」而跳过遮挡判定的元素数。 */
+  skippedClippedCount: number
 }
 
 /** 页面里要检查的关键元素（按页面）。 */
@@ -151,8 +166,66 @@ export async function auditPage(page: Page, keyElements: KeyElementSpec[], path:
 
       const intersects = (a: Box, b: Box): boolean => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 
+      // --- 滚动容器的快照 / 还原 ---
+      // 纪律：审计**不许**改变被检查页面的滚动状态。否则一个元素为了可见而滚动容器，
+      // 会把后面元素的几何全部带偏（路由矩阵就是这样：横向滚了之后格子滑到 sticky 冻结列下面）。
+      const scrollingElement = document.scrollingElement ?? document.documentElement
+      const scrollContainers: Element[] = [scrollingElement]
+      for (const candidate of Array.from(document.querySelectorAll('*'))) {
+        if (candidate === scrollingElement) continue
+        if (candidate.scrollWidth > candidate.clientWidth + 1 || candidate.scrollHeight > candidate.clientHeight + 1) {
+          scrollContainers.push(candidate)
+        }
+      }
+      const snapshotScroll = (): Array<{ el: Element; left: number; top: number }> =>
+        scrollContainers.map((el) => ({ el, left: el.scrollLeft, top: el.scrollTop }))
+      const restoreScroll = (snapshot: Array<{ el: Element; left: number; top: number }>): void => {
+        for (const entry of snapshot) {
+          if (entry.el.scrollLeft !== entry.left) entry.el.scrollLeft = entry.left
+          if (entry.el.scrollTop !== entry.top) entry.el.scrollTop = entry.top
+        }
+      }
+
       const failures: Failure[] = []
       const elements: ElementAudit[] = []
+      let skippedSelfScrollCount = 0
+      let skippedClippedCount = 0
+
+      /**
+       * 元素**实际被绘制的可见区域**：自身 rect 与所有会裁剪的祖先（overflow != visible）以及视口求交。
+       *
+       * 为什么必须算这个：表格/滚动容器里的元素，其 getBoundingClientRect() 会包含已被容器裁掉的部分。
+       * 直接取 rect 中心做 elementFromPoint，那个点可能根本没画这个元素——命中的是背景卡片，
+       * 于是被误判成"被遮挡"。判据必须只对"真的被画出来的那片区域"生效。
+       */
+      const visibleClipRect = (node: Element) => {
+        const own = node.getBoundingClientRect()
+        let left = own.left
+        let top = own.top
+        let right = own.right
+        let bottom = own.bottom
+        let ancestor = node.parentElement
+        while (ancestor) {
+          const style = window.getComputedStyle(ancestor)
+          if (style.overflowX !== 'visible' || style.overflowY !== 'visible') {
+            const box2 = ancestor.getBoundingClientRect()
+            if (style.overflowX !== 'visible') {
+              left = Math.max(left, box2.left)
+              right = Math.min(right, box2.right)
+            }
+            if (style.overflowY !== 'visible') {
+              top = Math.max(top, box2.top)
+              bottom = Math.min(bottom, box2.bottom)
+            }
+          }
+          ancestor = ancestor.parentElement
+        }
+        left = Math.max(left, 0)
+        top = Math.max(top, 0)
+        right = Math.min(right, vw)
+        bottom = Math.min(bottom, vh)
+        return { left, top, right, bottom, width: Math.max(0, right - left), height: Math.max(0, bottom - top) }
+      }
 
       // 1) 主容器 / 白屏判定
       const shell = document.querySelector('.app-shell')
@@ -216,7 +289,9 @@ export async function auditPage(page: Page, keyElements: KeyElementSpec[], path:
             truncatedX: false,
             truncatedY: false,
             zeroHeight: false,
-            pointerEventsNone: false
+            pointerEventsNone: false,
+            skippedSelfScroll: false,
+            skipReason: null
           })
           // 可选控件缺失不算失败（页面本来就没有这个控件），只有 required 才 FAIL。
           if (spec.required) {
@@ -228,11 +303,28 @@ export async function auditPage(page: Page, keyElements: KeyElementSpec[], path:
         picked.forEach((node, index) => {
           const label = picked.length > 1 ? spec.name + '[' + index + ']' : spec.name
 
-          // 滚到可见位置再量：既检查"能不能看到"，也避免把"滚出视口"误判成"被挡住"。
-          try {
-            node.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-          } catch {
-            // 某些元素不可滚动，忽略
+          // 每个元素测之前先快照所有滚动容器；测完立刻还原，保证不影响下一个元素。
+          const scrollSnapshot = snapshotScroll()
+          const beforeBox = box(node)
+          const fullyVisibleBefore =
+            beforeBox.left >= -0.5 && beforeBox.top >= -0.5 && beforeBox.right <= vw + 0.5 && beforeBox.bottom <= vh + 0.5
+
+          // 只有在确实看不到时才滚动（sticky 冻结列的遮挡判定依赖这一点）。
+          let selfScrolledHorizontally = false
+          if (!fullyVisibleBefore) {
+            try {
+              node.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+            } catch {
+              // 某些元素不可滚动，忽略
+            }
+            // 判定：这次 scrollIntoView 有没有横向滚动某个容器？
+            // 有 → 内容被推进 sticky 冻结列下方，此时的 elementFromPoint 结果不成立。
+            for (const entry of scrollSnapshot) {
+              if (entry.el.scrollLeft !== entry.left) {
+                selfScrolledHorizontally = true
+                break
+              }
+            }
           }
           const r = box(node)
           const style = window.getComputedStyle(node)
@@ -253,23 +345,50 @@ export async function auditPage(page: Page, keyElements: KeyElementSpec[], path:
           const hasContent = (node.textContent ?? '').trim().length > 0 || style.borderTopWidth !== '0px'
           const zeroHeight = hasContent && r.height === 0
 
-          // 遮挡：取中心点，命中必须是自己或后代
+          // 遮挡：取中心点，命中必须是自己或后代。
+          //
+          // 例外（必须显式记账，不许静默放过）：如果为了看见这个元素，审计自己横向滚动了容器，
+          // 那么它此刻"被挡住"是因为内容滑到了 position: sticky 冻结列下面——冻结列本来就该盖住
+          // 从它下方滚过去的内容，这是正确行为，不是缺陷。这种元素记为 skippedSelfScroll。
           let occludedBy: Occluder | null = null
-          if (visible && fullyInViewport && r.width > 0 && r.height > 0 && !pointerEventsNone) {
-            const cx = Math.min(Math.max(r.left + r.width / 2, 0), vw - 1)
-            const cy = Math.min(Math.max(r.top + r.height / 2, 0), vh - 1)
-            const hit = document.elementFromPoint(cx, cy)
-            const ok = hit !== null && (hit === node || node.contains(hit))
-            if (!ok) {
-              const hitBox = hit ? box(hit) : ({ x: 0, y: 0, width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 } as Box)
-              occludedBy = { selector: describe(hit), rect: hitBox, text: textOf(hit) }
-              failures.push({
-                kind: 'occluded',
-                detail: label + ' 中心点 (' + Math.round(cx) + ',' + Math.round(cy) + ') 被 ' + describe(hit) + ' 挡住',
-                selector: spec.selector,
-                rect: r,
-                other: occludedBy
-              })
+          let skipReason: string | null = null
+          if (selfScrolledHorizontally) {
+            skipReason =
+              '审计为让该元素进入视口而横向滚动了容器；横向滚动会把内容推进 sticky 冻结列下方，' +
+              '此时的"被遮挡"是冻结列的正常行为，不能判为缺陷'
+            skippedSelfScrollCount += 1
+          } else if (visible && r.width > 0 && r.height > 0 && !pointerEventsNone) {
+            // 只在「真的被画出来的那片区域」上做命中测试，并且必须已经在视口内。
+            const clip = visibleClipRect(node)
+            const cx = Math.min(Math.max((clip.left + clip.right) / 2, 0), vw - 1)
+            const cy = Math.min(Math.max((clip.top + clip.bottom) / 2, 0), vh - 1)
+            if (clip.width < 2 || clip.height < 2 || !fullyInViewport) {
+              skipReason =
+                '元素被滚动/裁剪祖先裁掉（可见区域 ' + Math.round(clip.width) + 'x' + Math.round(clip.height) +
+                '，视口内完全可见=' + fullyInViewport + '），没有可判定的绘制点'
+              skippedClippedCount += 1
+            } else {
+              const hit = document.elementFromPoint(cx, cy)
+              const hitIsSelfOrDescendant = hit !== null && (hit === node || node.contains(hit))
+              const hitIsAncestor = hit !== null && !hitIsSelfOrDescendant && hit.contains(node)
+              if (hitIsSelfOrDescendant) {
+                // 正常：命中的是它自己或后代。
+              } else if (hitIsAncestor) {
+                // 命中的是**祖先**：CSS 绘制顺序里祖先永远在自己的后代之下，
+                // 祖先不可能盖住后代 ⇒ 这个点其实没画该元素（裁剪/合成伪影），不算遮挡。
+                skipReason = '命中落在祖先 ' + describe(hit) + ' 上：祖先不可能覆盖后代，说明该点未绘制该元素（裁剪伪影）'
+                skippedClippedCount += 1
+              } else {
+                const hitBox = hit ? box(hit) : ({ x: 0, y: 0, width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 } as Box)
+                occludedBy = { selector: describe(hit), rect: hitBox, text: textOf(hit) }
+                failures.push({
+                  kind: 'occluded',
+                  detail: label + ' 绘制点 (' + Math.round(cx) + ',' + Math.round(cy) + ') 被 ' + describe(hit) + ' 挡住',
+                  selector: spec.selector,
+                  rect: r,
+                  other: occludedBy
+                })
+              }
             }
           }
 
@@ -307,8 +426,13 @@ export async function auditPage(page: Page, keyElements: KeyElementSpec[], path:
             truncatedX,
             truncatedY,
             zeroHeight,
-            pointerEventsNone
+            pointerEventsNone,
+            skippedSelfScroll: skipReason !== null,
+            skipReason
           })
+
+          // 还原滚动状态：下一个元素必须从同一个"干净"状态开始测量。
+          restoreScroll(scrollSnapshot)
         })
       }
 
@@ -353,7 +477,9 @@ export async function auditPage(page: Page, keyElements: KeyElementSpec[], path:
         pageTitle: textOf(document.querySelector('.k-pagehead h1')),
         elements,
         failures,
-        fixedBars
+        fixedBars,
+        skippedSelfScrollCount,
+        skippedClippedCount
       } satisfies PageAudit
     },
     { keyElements }
@@ -497,8 +623,13 @@ export async function auditRegions(page: Page, regions: RegionSpec[]): Promise<A
 
 /** 把 audit 结果压成一行摘要（报告/日志用）。 */
 export function summarizeAudit(audit: PageAudit): string {
-  if (audit.failures.length === 0) return 'PASS'
+  // 跳过数必须出现在摘要里：一个页面不允许"看着 PASS 但其实少查了几项"。
+  const skipParts: string[] = []
+  if (audit.skippedSelfScrollCount > 0) skipParts.push('self-scroll=' + audit.skippedSelfScrollCount)
+  if (audit.skippedClippedCount > 0) skipParts.push('clipped=' + audit.skippedClippedCount)
+  const skipped = skipParts.length > 0 ? ' (skipped ' + skipParts.join(' ') + ')' : ''
+  if (audit.failures.length === 0) return 'PASS' + skipped
   const kinds = new Map<string, number>()
   for (const failure of audit.failures) kinds.set(failure.kind, (kinds.get(failure.kind) ?? 0) + 1)
-  return 'FAIL ' + Array.from(kinds.entries()).map(([k, n]) => k + 'x' + n).join(' ')
+  return 'FAIL ' + Array.from(kinds.entries()).map(([k, n]) => k + 'x' + n).join(' ') + skipped
 }

@@ -27,6 +27,7 @@ case "$PHASE" in
   3)   npx playwright test --project=chromium tests/routing-pin.spec.ts ;;
   dpr) npx playwright test --project=chromium tests/dpr.spec.ts ;;
   bugs) npx playwright test --project=chromium tests/known-bugs.spec.ts ;;
+  selfcheck) npx playwright test --project=chromium tests/criteria-selfcheck.spec.ts ;;
   all)
     rc=0
     # 逐段跑：某段失败也继续跑完，最后统一返回非零（一次只看第一段失败太费时间）
@@ -34,6 +35,8 @@ case "$PHASE" in
     npx playwright test --project=chromium tests/routing-pin.spec.ts || rc=1
     npx playwright test --project=chromium tests/dpr.spec.ts       || rc=1
     npx playwright test --project=chromium tests/known-bugs.spec.ts || rc=1
+    # 判据自检放最后：它证明遮挡检测本身还活着（防"为了跑绿放宽判据"）
+    npx playwright test --project=chromium tests/criteria-selfcheck.spec.ts || rc=1
     if [ "${SKIP_PHASE2:-0}" != "1" ]; then
       npx playwright test --project=webkit --project=firefox tests/matrix.spec.ts || rc=1
     fi

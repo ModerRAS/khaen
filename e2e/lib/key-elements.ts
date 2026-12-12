@@ -38,8 +38,12 @@ export const PAGE_KEY_ELEMENTS: Record<string, KeyElementSpec[]> = {
   ],
   routing: [
     { name: '矩阵容器', selector: '.k-mx-wrap' },
-    { name: '矩阵表头', selector: '.k-mx-head, .k-mx th', max: 4 },
-    { name: '矩阵格子', selector: '.k-mx-cell, .k-mx td', max: 6 }
+    // 正向断言 1：sticky 冻结列（行标题列）自己必须能被中心点命中——它盖住别人是对的，
+    // 但它自己不能被别人盖住。这条以前是绿的，收紧判据后不能改坏。
+    { name: '冻结行标题列', selector: '.k-mx td.rh', max: 2 },
+    // 正向断言 2：真正用来点选的格子（td.c）在不被冻结列覆盖时，中心必须命中自己。
+    { name: '矩阵格子', selector: '.k-mx td.c', max: 4 },
+    { name: '矩阵表头', selector: '.k-mx-head, .k-mx th', max: 4 }
   ],
   attrs: [{ name: '通道属性行', selector: '.k-table tbody tr', max: 5 }],
   format: [{ name: '格式控件', selector: '.app-content select, .app-content input', max: 6 }],
