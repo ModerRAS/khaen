@@ -54,6 +54,7 @@ cargo test -p <你的 crate> --offline
 - 实时路径（`BlockEngine::run_block`、`Processor::process`、`AudioBackend::capture/playout`、任何标了 RT 的函数）：
   **零分配、零锁、无 IO、不 panic、无日志**；所有缓冲在构造期分配；错误通过返回值/状态上报。
 - 能力上报必须真实：没实现的 op 返回 `unsupported` 并进 `not_wired`，**不许假成功、不许编数值**；没有数据来源的字段给 `null` + 原因。
+- **平台分支的枚举变体要按平台抑制 dead_code**：只在 `#[cfg(windows)]`（或只在 Linux）构造的变体，在另一平台会被 `-D dead-code` 判红——本机 Windows clippy 绿、CI Linux 红（2026-12-13 实例：`rt_purity` 的 `SchedRead/MlockRead::Unsupported`）。写法：`#[cfg_attr(target_os = "linux", allow(dead_code))]` + 注释说明为什么该平台不会构造。跨平台 crate 不要靠“本机绿”交付。
 - 迁移代码不改 v1 的数值行为；发现的旧缺陷写 `// NOTE(legacy-defect): ...` 并报告，不擅自"修"。
 
 ## 6. 设备与环境操作

@@ -506,6 +506,10 @@ enum SchedRead {
         nice: i32,
     },
     /// 本平台没有这个数据来源。
+    ///
+    /// Windows 走这里；Linux 上 /proc 总是可读，所以本变体在 Linux 永远不会被构造——
+    /// 只在 Linux 抑制 dead_code：否则 -D warnings 在 CI（Linux）红、而 Windows 本机绿。
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     Unsupported { reason: String },
     /// 有数据来源但这次读失败（如 tid 未知）。
     Unavailable { reason: String },
@@ -517,6 +521,9 @@ enum MlockRead {
     /// 真实读数（被锁内存 KB）。
     Measured { vmlck_kb: u64 },
     /// 本平台没有这个数据来源。
+    ///
+    /// 同 SchedRead::Unsupported：Linux 上不会构造，只在 Linux 抑制 dead_code。
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     Unsupported { reason: String },
     /// 有数据来源但这次读失败。
     Unavailable { reason: String },
