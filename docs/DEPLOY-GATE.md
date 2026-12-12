@@ -1,0 +1,175 @@
+# 部署门禁（D-042）：三段，红则不部署
+
+> 依据：决策 **D-042「部署门禁：把"低级错误"变成机器检查，红则不许部署」**
+> （HANDOFF/20261127-khaen-requirements-alignment/DECISIONS.md）。
+> 本文件说明**每一条低级错误由哪一条机器检查兜住**、怎么跑、退出码什么意思、以及哪些还没在真机上跑过。
+
+## 1. 一句话规则
+
+**三段门禁，缺一段或任一段红 → 不部署。**
+不许「先部署再补测」，不许把门禁脚本用 `|| true` 吞掉，不许为了让某次发布过而放宽判据
+（放宽判据本身就是 D-042 列出的违背信号）。
+
+| 段 | 什么时候跑 | 跑在哪 | 入口 |
+| --- | --- | --- | --- |
+| 第 1 段 · 装机前 | 发版/装机**之前** | CI + 本地工作站 | `check` / `webui` / `WebUI 浏览器 E2E` 三个 CI job + `deploy/build-release.sh` + `deploy/smoke-test.sh` |
+| 第 2 段 · 装机后 · 设备侧 | 装机**之后**、宣布可用之前 | **工作站**，通过 ssh + curl 打设备 | `deploy/verify-deploy.sh` |
+| 第 3 段 · 装机后 · 浏览器侧 | 同上，跑在设备上 | 工作站上的真实浏览器（Playwright），`BASE_URL` 指向设备 | `e2e/tests/device-smoke.spec.ts`（`npm run test:device`） |
+
+三段是**互补**的，不是备选：第 1 段证明「放进去的东西对」，第 2 段证明「设备上跑的是这个东西」，
+第 3 段证明「用户真的能看见、点得动」。
+
+## 2. 历史 5 个低级错误 → 对应哪条检查
+
+这 5 条全部是**实测**发生过的、进过用户眼睛的问题（D-042 背景），每一条都必须有一个机器判据兜住：
+
+| # | 曾经的低级错误（实测） | 当时为什么全绿 | 现在的机器检查 | 在哪一段 |
+| --- | --- | --- | --- | --- |
+| 1 | `/aes67` **整页白屏**（vue-i18n 裸 `@` → 运行期 SyntaxError），13 个视口全白，从 0.2.11 起就存在 | 类型检查管不到运行期；只读 E2E 不查「正文是否为空」 | `device-smoke` 用例 2：**每个路由**都要求 `document.body` 文本非空、`main.app-main` 宽高 > 0、console error = 0、pageerror = 0、资源 404 = 0 | 3 |
+| 2 | `/volume` **写请求 403**（写接口默认 `new ApiClient()` 没带 CSRF），用户一点就失败 | 单测注入假 client；E2E 只读不写 | `device-smoke` 用例 3：真的用鼠标点一次滑杆 → 断言**没有任何 403/401**、PUT 2xx、回读一致、还原；`verify-deploy.sh` 第 7 项：登录 + CSRF + `PUT /api/volume` + 回读 + 还原，**403 直接 FAIL** | 2 + 3 |
+| 3 | 侧栏折叠**压住内容**（硬编码 `width:232px`，重叠 129,024 px²） | 元素存在就算过，没量几何 | `device-smoke` 用例 4：折叠后 `aside.app-sidebar` 与 `main.app-main` 的矩形**相交面积 ≤ 1 px²**，且侧栏宽度必须真的变小（防止「点了没反应」的假绿） | 3 |
+| 4 | 路由矩阵**表头错位**（`translateX` 与 `scrollLeft` 叠加，列头压到格子上） | 同上，只查「存在/不溢出」 | `device-smoke` 用例 5：`.k-mx-wrap` 横向滚动 **0 / 中 / 最大** 三处，逐对检查 `thead th` 与 `tbody td.c` 的矩形不相交 | 3 |
+| 5 | 设备页**自动选了 5.1.4 预设**（前端自造默认值覆盖 daemon 真相） | 单测测的是「拿到数据怎么渲染」 | 第 1 段 `webui` / `E2E` job（前端单测 + 矩阵 E2E）拦根因；第 2 段 `master_volume_db` 必须为真值（null 直接红）、第 3 段用例 2 的 console/pageerror 兜住「显示出编造数值」的后果 | 1（+ 2/3 兜底） |
+| 附加 | **装了新版、跑的还是旧版**（2026-11-26 踩过） | 只查文件存在，没查进程 | `verify-deploy.sh` 第 3 项：`readlink /proc/<pid>/exe` 必须是该版本目录下的二进制，且 `/proc/<pid>/stat` 的启动时刻**晚于安装时刻**；**只查文件不算通过** | 2 |
+
+> 第 5 条要如实说明：它是**数据口径**问题，最合适的落点是第 1 段的前端单测与矩阵 E2E。
+> 第 2/3 段只能兜住它「看得见的后果」，**不声称**在那里能精确复现根因——把检查说大等于下一次漏。
+
+## 3. 三段怎么跑
+
+### 3.1 第 1 段 · 装机前（CI + 本地）
+
+```bash
+# CI：check / webui / WebUI 浏览器 E2E 三个 job 全绿（.github/workflows/ci.yml）
+# 本地等价：仓库根
+cargo test --workspace --offline
+cargo clippy --workspace --all-targets --offline -- -D warnings
+cargo fmt --all --check
+cd webui && pnpm install --frozen-lockfile && pnpm run build && pnpm run test && pnpm run i18n:check && cd ..
+bash deploy/build-release.sh                     # 内部断言：发布件只含三个可执行
+bash deploy/smoke-test.sh http://127.0.0.1:8730   # 对**真 daemon** 过一遍控制面契约
+```
+
+### 3.2 第 2 段 · 装机后 · 设备侧（工作站执行）
+
+```bash
+# 凭据**只**从环境变量读：不进脚本、不落盘、不进 shell 历史
+export KHAEN_DEPLOY_PASSWORD='<设备管理员密码>'
+bash deploy/verify-deploy.sh \
+  --ssh root@192.168.63.222 \
+  --base-url http://192.168.63.222 \
+  --release ./dist/khaen-0.2.14-linux-x86_64.tar.gz \
+  --strict-skips
+```
+
+手边没有发布件时至少给 `--expect 0.2.14`（依赖发布件的两项会 SKIP，且 `--strict-skips` 会把它判红）。
+
+### 3.3 第 3 段 · 装机后 · 浏览器侧（工作站执行，目标=设备）
+
+```bash
+cd e2e
+BASE_URL=http://192.168.63.222 KHAEN_DEPLOY_PASSWORD='<设备管理员密码>' npm run test:device
+```
+
+这一层**没有 globalSetup**（不会起本地临时栈），`testMatch` 只收 `device-smoke.spec.ts`，单 worker 串行。
+没有设备凭据时 5 条用例全部 **skip**——那不是通过，是「没验收」。
+
+## 4. `deploy/verify-deploy.sh` 的检查项与退出码
+
+### 4.1 七组检查（每项都打印 PASS/FAIL/SKIP + 实测值）
+
+| # | 检查 | 判据 | 为什么在这一段 |
+| --- | --- | --- | --- |
+| 1 | 版本目录 | `readlink -f /opt/khaen/current` == `/opt/khaen/releases/<期望版本>`；`current/bin` 恰好是 `khaen / khaen-daemon / khaen-rt-host` | 切换没生效 / 发布件混进研发期工具 |
+| 2 | 落地文件 | 设备上 `sha256sum current/bin/<每个可执行>` == 发布件 `manifest.json` 里登记的 sha256 | 装了旧包、或半新半旧 |
+| 3 | **运行中进程** | `readlink /proc/<pid>/exe` == `<该版本目录>/bin/<名字>`，且 `/proc/<pid>/stat` 推出的启动时刻 **≥ 安装时刻**（安装时刻 = `current` 符号链接自身 mtime，可用 `--start-tolerance` 吸收秒级取整） | **只查文件不算通过**（2026-11-26 踩过） |
+| 4 | `/healthz` | 2xx 且 `version` == 期望版本（`v` 前缀归一） | 二进制里打进的是别的版本 |
+| 5 | 服务端 index asset | `/` 返回的 `/assets/index-<hash>.js` 文件名与内容 sha256 == 参考 `webui/dist/assets/index-*.js` | 旧 bundle 被打进二进制（发布件本身不含 dist，daemon 编译期内嵌） |
+| 6 | 控制面 | 对 `/run/khaen/rt-host.sock` 发 `{"op":"status"}`，要求 `runtime_state` == running、`mute` 存在、`master_volume_db` **存在且不为 null**；三者**打印实测值**，不猜 | 数据面没接线 / 编数值 |
+| 7 | 写路径 | 登录拿会话 → 取 CSRF → `PUT /api/volume {db: 非默认值}` → **任何 403 立即 FAIL** → `GET` 回读一致 → 还原原值并回读确认 | D-033：用户一点就 403 正是这条漏的 |
+
+补充纪律：
+
+- **不猜原值**：第 7 项若 `GET /api/volume` 回 `available=false`（拿不到真实原值），**不写**，判 SKIP 并说明
+  ——宁可少测一项，也不许编一个「原值」去还原（D-008）。
+- **不碰出声**：唯一的设备侧写操作是 `/api/volume` 的数字域增益（D-030），不碰声卡/功放、不解除静音。
+- **不用 Python**（D-032）：JSON 只取少数标量字段，用 `sed`/`grep` 精确提取；脚本自带 `--self-test`
+  用真实响应形状的样本自检这些解析函数（可在 CI 跑，不连设备）。
+
+### 4.2 退出码（语义固定）
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 没有 FAIL。可能有 SKIP——**SKIP 不是通过**，必须逐条写进交接报告 |
+| `1` | 至少一项 FAIL（明细逐条打印，含实测值）→ **不部署** |
+| `2` | 参数/依赖/前置问题（不是设备问题）：用法错、缺 `curl`/`ssh`、发布件读不出来、缺 `--expect`/`--release` |
+
+- 默认 SKIP 不判红，但正式发布建议加 `--strict-skips`（SKIP 也算红）。
+- 脚本被 `|| true`、被判据放宽 = 门禁失效（D-042 违背信号）。
+
+## 5. `e2e/tests/device-smoke.spec.ts` 的 5 条用例
+
+| # | 用例 | 判据 |
+| --- | --- | --- |
+| 1 | 路由表取自源码 | 从 `webui/src/router/index.ts` 的 `routes` 解析页面路由（跳过 redirect/参数/`/login`），解析出 ≥ 10 条且不重复——解析器坏掉必须红，不许「零路由、零失败」的假绿 |
+| 2 | 每个路由 | 逐路由：`document.body` 文本非空、`main.app-main` 宽高 > 0、console error = 0、pageerror = 0、资源 404 = 0、没有被踢回 `/login` |
+| 3 | 写路径 `/volume` | 真的用鼠标点滑杆（页面自己的 client 发请求）→ 写请求里 **0 个 403/401** → PUT 2xx → 回读与写入一致 → 还原原值并回读确认。`available=false` 或控件被禁用 = 红，不 skip |
+| 4 | 折叠侧栏 | 点 `.brand__collapse` 后侧栏宽度必须变小（防假绿），且与 `main.app-main` 相交面积 ≤ 1 px² |
+| 5 | 路由矩阵 | `.k-mx-wrap` 横向滚动 0 / 中 / 最大三处，`thead th` 与 `tbody td.c` 逐对不相交；矩阵没有表头/数据格 = 红（没测到东西不算通过） |
+
+纪律：
+
+- **不点静音开关**：设备上解除静音是「出声前置动作」（工作区 AGENTS.md §5.1），门禁不许顺手把设备解除静音。
+  软件总音量（`/api/volume`）是数字域增益（D-030），改它不出声，所以第 3 条用它做写路径判据。
+- 失败截图/结果 JSON 落在 `KHAEN_E2E_EVIDENCE`（默认 `HANDOFF/20261212-khae-webui-e2e/evidence`）。
+- 设备凭据从 `KHAEN_DEPLOY_PASSWORD`（可用 `KHAEN_DEVICE_PASSWORD_ENV` 改名字）读，不落盘。
+
+## 6. 「发布件只有三个可执行」落在哪（与 CLI 收口一致）
+
+「发布件只允许 `khaen` / `khaen-daemon` / `khaen-rt-host`」由**三处**断言，缺一不可：
+
+| 位置 | 断言 |
+| --- | --- |
+| `deploy/build-release.sh` | `RELEASE_BINS=(khaen khaen-daemon khaen-rt-host)`；少一个 → 退出 1；`target/.../release` 里混进研发期工具 → 退出 1 |
+| `deploy/install.sh` | 解包后检查 `bin/` 恰好是这三个（多一个也拒绝），否则切换 `current` 之前就中止 |
+| `deploy/smoke-test.sh` | 对 `/opt/khaen/current/bin` 做集合比对（`KHAEN_REQUIRE_RELEASE=1` 时目录不存在也算失败） |
+| `deploy/verify-deploy.sh` | 第 1 项顺带断言设备上 `current/bin` 的集合 |
+
+> 依赖说明：这三处断言由 **T98-01（D-040，入口统一）**落地，已在 HEAD。
+> 本文档只登记「谁在哪断言」，不重复实现；改发布件配方时四处一起看。
+
+## 7. 判据纪律（违反即视为门禁失效）
+
+1. 不许 `|| true`、不许把失败改成警告、不许「先部署再补测」；
+2. 不许只为让某次发布过而放宽阈值（相交面积、404 计数、403 判定、sha256 比对都是硬判据）；
+3. **SKIP ≠ 通过**：SKIP 必须在交接报告里逐条说明原因，正式发布用 `--strict-skips`；
+4. 实测 / 预测 / NOT_RUN 必须分清（本文件第 8 节即为此）；
+5. 门禁脚本自身要有自检（`verify-deploy.sh --self-test`）——否则「解析错了」和「设备坏了」分不开。
+
+## 8. 现状：哪些跑过、哪些只能等真机（NOT_RUN）
+
+截至 2026-12-13（本文件与两个门禁脚本落地时）：
+
+| 项 | 状态 |
+| --- | --- |
+| `deploy/verify-deploy.sh` 语法（`bash -n`） | **实测** 通过 |
+| `verify-deploy.sh --self-test`（JSON 标量提取 / `/proc/<pid>/stat` starttime / 版本归一 / 数值归一 / JSON 转义，共 22 条断言） | **实测** 通过 |
+| `verify-deploy.sh` 参数与退出码 0/2（`--help`、缺 `--ssh`、缺 `--expect`、未知参数） | **实测** 通过 |
+| `verify-deploy.sh` 退出码 1（FAIL 路径，含 ssh 不可达 / HTTP 不可达 / 控制 socket 不存在） | **实测** 通过（本机 127.0.0.1 不可达场景） |
+| 第 4 项 `/healthz`、第 5 项 index asset 文件名+sha256、第 7 项登录 + CSRF 获取 | **实测** 通过（对**本机临时 daemon**，非设备） |
+| 第 1/2/3/6 项（版本目录、manifest sha256、运行中进程、控制面 socket） | **NOT_RUN**：需要真机；本地无法伪造 `/proc`/`/opt/khaen`/rt-host socket |
+| 第 7 项的「真写 + 回读 + 还原」 | **NOT_RUN**：本机临时 daemon 上 `/api/volume` 是 `available=false`（无 rt-host 控制通道），脚本按设计判 SKIP 而不是编一个值去写 |
+| `device-smoke` 用例 1/4/5（路由解析、折叠侧栏、矩阵三处滚动） | **实测** 通过（对本机临时 daemon + 设备夹具） |
+| `device-smoke` 用例 2 的 11 个路由 | 10/11 **实测** 通过；`/system/logs` 在 Windows 本机栈返回 503（无 journald）而红——**真机上应为 200**，属 NOT_RUN |
+| `device-smoke` 用例 3（写路径） | **NOT_RUN**：本机栈 `available=false`，用例按设计判红 |
+| 对 N150（192.168.63.222）的任何实际执行 | **NOT_RUN**：本轮任务明确禁止连设备、禁止装机、禁止出声 |
+
+## 9. 关联
+
+- 决策：D-042（本门禁）、D-031（UI 几何判据）、D-033（写路径发版证据）、D-040（三二进制）、
+  D-008（不编数值）、D-030（软件总音量）、D-032（不新增 Python）
+- 脚本：`deploy/verify-deploy.sh`、`deploy/smoke-test.sh`、`deploy/install.sh`、`deploy/build-release.sh`、`deploy/rollback.sh`
+- 浏览器：`e2e/tests/device-smoke.spec.ts`、`e2e/playwright.device.config.ts`、`e2e/README.md`
+- 部署说明：`docs/DEPLOY.md`；CLI 口径：`docs/CLI.md`
+
+

@@ -9,6 +9,7 @@
     "test:chromium": "playwright test --project=chromium",
     "test:webkit": "playwright test --project=webkit",
     "test:firefox": "playwright test --project=firefox",
+    "test:device": "playwright test --config=playwright.device.config.ts",
     "install:browsers": "playwright install chromium webkit firefox"
   },
   "devDependencies": {

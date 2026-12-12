@@ -3,4 +3,6 @@ node_modules/
 .tmp/
 playwright-report/
 test-results/
+test-results-device/
+playwright-report-device/
 *.log

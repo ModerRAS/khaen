@@ -156,3 +156,27 @@ e2e/
 ├── fixtures/                   真机状态只读快照（model / aes67-input / 派生 routing）
 └── scripts/e2e.sh              CI/本地入口
 ```
+
+---
+
+## 6. 部署门禁 · 第三段：对**设备**跑（D-042）
+
+本工程默认跑的是**本地临时栈**（globalSetup 起）。部署门禁要求的第 3 段是**对设备**跑，
+用**另一份配置**（没有 globalSetup，不会拿本地栈顶替设备）：
+
+```bash
+cd e2e
+BASE_URL=http://192.168.63.222 \
+KHAEN_DEPLOY_PASSWORD='<设备管理员密码>' \
+  npm run test:device            # = playwright test --config=playwright.device.config.ts
+```
+
+- 只跑 `tests/device-smoke.spec.ts`（5 条用例），单 worker 串行；
+- 凭据只从环境变量读（`KHAEN_DEPLOY_PASSWORD`，可用 `KHAEN_DEVICE_PASSWORD_ENV` 改名字），不落盘；
+- **没凭据时 5 条用例全部 skip**——那不是通过，是「没验收」；
+- 判据与「哪条历史低级错误由谁兜住」见 `docs/DEPLOY-GATE.md`。
+
+判据摘要：每个路由都渲染出主内容 + console/pageerror/404 为 0；`/volume` 真的点一次滑杆 →
+无 403 + 回读一致 + 还原；折叠侧栏后与主内容不相交；路由矩阵横向 0/中/最大三处表头不压格子。
+**不点静音开关**（解除静音是出声前置动作，门禁不许顺手把设备解除静音）。
+
