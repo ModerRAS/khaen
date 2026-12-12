@@ -381,15 +381,21 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Linux（交付平台 / CI）参考值，采集自 GitHub Actions。
+/// Linux（交付平台 / CI）参考值，采集自 GitHub Actions（ubuntu-latest，x86_64）。
 ///
-/// T95（2026-12-03）修复 fir.rs 的 undelay/rot 成对符号后，所有 B2/B3 的 FIR 设计
-/// 都改变，这三项摘要随之失效；本机无 Linux 环境（未安装 WSL），无法在本地重采。
-/// 这组值仍是 T95 之前的，CI 首次跑 T95 后请用失败信息里的实测 digest/len 更新（NOT_RUN）。
+/// 取值日期 2026-12-12，来源是 ci run 48989113281 的 `check` job 日志里本测试打印的
+/// 实测 digest/len（证据与完整推理见 HANDOFF/20261212-ci-mimo-design-digest/REPORT.md）。
+///
+/// 为什么这次是有意更新、而不是「改常数迁就 CI」：
+/// 上一版 Linux 值（4def352 采，2026-11-25）是 T95 之前的。T95（a1e7db3，2026-12-04）
+/// 修 fir.rs 的 undelay/rot 成对符号（T94-S1），所有 B2/B3 的 FIR 设计**有意**整体改变，
+/// 三项摘要全部失效；当次任务只在本机重采了 Windows 表，Linux 表按 NOT_RUN 留了注：
+/// 「CI 首次跑 T95 后请用失败信息里的实测 digest/len 更新」。本次即补上那次采集。
+/// 交付平台是 Linux（CI 与设备），故 Linux 表以 CI 实测为准；Windows 表是开发机自测用。
 const LINUX_REFERENCE: [(u64, usize); 3] = [
-    (995094248796349378, 63825),
-    (7011038975251436606, 63013),
-    (436522828036799515, 57671),
+    (11282581608646316221, 63804),
+    (10507614491244670590, 63011),
+    (6823241535898873419, 57716),
 ];
 
 /// Windows（开发机）参考值（T95 修复 T94-S1 后重采，2026-12-03）。
@@ -405,8 +411,10 @@ const WINDOWS_REFERENCE: [(u64, usize); 3] = [
 /// 第 7~10 位有效数字上可能不同（实测 JSON 规范化到 10 位后仍差 13 字节），
 /// 所以摘要**按平台**冻结：交付平台是 Linux（CI 与设备），Windows 只是开发机。
 ///
-/// T95（2026-12-03）：fir.rs undelay/rot 成对修正后 Windows 参考值已重采；
-/// Linux 参考值无法在本机重采（见 LINUX_REFERENCE 的说明）。
+/// 更新纪律：本表只允许**有意**更新——算法/契约有意改变后，两平台各自重采；
+/// 禁止为了让某次 CI 变绿而改常数（那等于删掉这个回归闸门）。
+/// T95（2026-12-04，a1e7db3）修正 fir.rs 成对符号后，Windows 表当次重采；
+/// Linux 表 2026-12-12 由 CI 实测补采（见 LINUX_REFERENCE 的说明）。
 #[test]
 fn existing_v2_objectives_report_digests_frozen() {
     let mut input = make_input(); // 3 design + 2 holdout，不是单点
