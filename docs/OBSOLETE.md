@@ -125,3 +125,27 @@ cargo run -q -p khaen-rt-check -- coverage                    # PASS coverage sc
 cargo run -q -p khaen-rt-check -- forbid --root crates/core   # PASS forbid scanned=22
 cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-audit scanned=44
 ```
+
+## 6. 校准旧链路（2026-12-13 起被四步重写替换；D-034/D-035/D-038）
+
+> 触发：用户裁决"校准页整体重写"。下表**一行都不删**，只是把"别在这条路上继续写"标清楚。
+> 新链路：`khaen measure-worker` 独占声卡只录 → daemon 离线分析（IR+质量门）→ 按组目标曲线 → 求解 job → apply。
+> 判断"旧链路是否真的死了"的标准：新四步在 CI + 设备验收连续两版通过，且旧端点日志里连续两版 0 调用。
+
+| 路径 | 行数 | 为什么废弃 | 谁取代了它 | 删除条件 | 标注日期 |
+| --- | ---: | --- | --- | --- | --- |
+| `webui/src/views/CalibrationView.vue` | 834 | 五步向导把"测量"和"求解"绑在一个 job 里，用户画的目标曲线进不了求解器（写死 `target:"flat"`）；第 5 步只能显示表格 | 新的四步页面（测量只录 / 按组画曲线 / 求解 / 对比应用） | 新页面 E2E 全绿且连续两版无回退 | 2026-12-13 |
+| `webui/src/stores/calibration.ts` | 822 | 同上；状态机与旧 job kind 强耦合 | 新四步 store | 同上 | 2026-12-13 |
+| `webui/src/api/calibration.ts` | 1801 | 旧端点封装（含已废弃的 wizard/rt-host job 形状） | 新 API 封装（measure job / groups / target-curves / solve / apply） | 同上 | 2026-12-13 |
+| `crates/daemon/src/calibration/rt_host_backend.rs` | 2051 | 在 rt-host 内部做测量+求解+编译一条龙；IR 字节从未离开 rt-host，导致"测完不能决定" | `measure_job.rs` + `measure_tool.rs` + `analysis.rs` + 求解 job（daemon 离线） | 新链路跑通且旧 job kind 标记 deprecated 一版 | 2026-12-13 |
+| `crates/daemon/src/calibration/wizard.rs` | 1725 | 八步向导状态机只为旧页面服务 | 四步页面的状态由 job 状态 + 目标曲线 CRUD 直接派生 | 新页面不再调用 wizard 端点一版 | 2026-12-13 |
+| `crates/rt-host/src/control/cal/solve.rs` | 226 | 求解放在实时进程里（非 RT 数学），违背 D-037 | daemon 侧求解 job（`crates/calibration` 的 fit 入口） | rt-host 的 `cal_solve` op 从控制面契约移除 | 2026-12-13 |
+| `crates/rt-host/src/control/cal/mod.rs`（求解/质量门部分） | 2863 | 同上：测量编排与质量门应在离线侧；rt-host 只该"播预生成信号 + 交回 WAV" | `khaen measure-worker` + daemon `analysis.rs` | 同上 | 2026-12-13 |
+| `crates/rt-host/src/control/cal/engine.rs`（求解 seam） | 620 | 校准引擎 seam 指向旧链路 | measure-worker 适配器（`MeasureTool`） | 同上 | 2026-12-13 |
+
+补充两条不删但改定位的：
+
+| 路径 | 行数 | 新定位 | 说明 | 日期 |
+| --- | ---: | --- | --- | --- |
+| `crates/sound-tool`（bin `khaen-sound`） | 见 crate | **开发期工具**，发布件不再包含；入口改为 `khaen dev sound`（子命令与参数逐字一致） | 时间窗/配额是 agent 测试纪律，不是产品功能（D-039） | 2026-12-13 |
+| `deploy/closed-loop-verdict.sh` | 见文件 | 不再进发布件（依赖已不发布的 `khaen-closed-loop-run`），仓库内保留 | 打包清单已移除（T98-01） | 2026-12-13 |
