@@ -32,7 +32,7 @@ pub const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 /// 上传接受的 Content-Type（去掉参数后的小写 essence）。
 pub const UPLOAD_CONTENT_TYPES: [&str; 2] = ["application/octet-stream", "audio/wav"];
 /// 产物白名单：REST 只暴露这些名字（其余 404）。
-pub const ARTIFACT_WHITELIST: [&str; 10] = [
+pub const ARTIFACT_WHITELIST: [&str; 11] = [
     "report.json",
     "artifacts.manifest.json",
     "plan.bin",
@@ -47,6 +47,9 @@ pub const ARTIFACT_WHITELIST: [&str; 10] = [
     // C3b2b：rt-host 真实测量 job 的 compile 产物（plan 字节由 daemon 校验后复制进 job 目录；
     // 编译报告记录它的 sha256/graph_id/verdict=PREDICTED_ONLY）。
     "compile-report.json",
+    // T97/D-038：measure-only job 的采集索引（采集 WAV 本身在工程目录，由工程根
+    // manifest.sha256 封存；这里只暴露 job 目录里的索引拷贝）。
+    "capture-index.json",
 ];
 
 /// 上传 id / 内容 sha256 是否是合法的 64 位小写十六进制。
@@ -336,6 +339,12 @@ mod tests {
         assert!(is_whitelisted_artifact("compile-report.json"));
         assert_eq!(
             artifact_content_type("compile-report.json"),
+            "application/json"
+        );
+        // T97/D-038：measure-only job 的采集索引可下载（采集 WAV 在工程目录，不在 REST 白名单）。
+        assert!(is_whitelisted_artifact("capture-index.json"));
+        assert_eq!(
+            artifact_content_type("capture-index.json"),
             "application/json"
         );
         assert_eq!(artifact_content_type("report.json"), "application/json");

@@ -7,8 +7,10 @@
 //! - [`service`]：服务抽象（`CalibrationService` + `JobSink`）与稳定错误；
 //! - [`backend`]：生产实现（khaen-calibration JobManager + 离线 OfflineJobBackend +
 //!   daemon 侧 job 审计索引；main 注入）；
-//! - [`rt_host_backend`]：真实测量 job backend（C3b1：daemon 经 host link 驱动 rt-host 的
-//!   `cal_enter/cal_measure/cal_status/cal_leave`，只落真实测量证据，不伪造 PASS）；
+//! - [`rt_host_backend`]：旧全链真实测量 job backend（C3b1/C3b2；D-029 保留，行为不变）；
+//! - [`measure_tool`]/[`measure_job`]：D-038 的 measure-only job——测量由专用工具独占设备
+//!   把 WAV 写进工程目录（`projects/<id>/measurement/`），daemon 只做索引与 sha256 校验，
+//!   不求解/不编译/不产 plan；
 //! - [`not_wired`]：未接线/初始化失败时的诚实降级（503 `not_wired` / 空列表 + reason）；
 //! - [`store`]：上传文件存储（内容寻址 + 原子写 + 0600）、产物白名单与 Content-Type；
 //! - [`mic`]：麦克风 profile（真实校准桥接 C1）：UMIK txt 校验 + 内容寻址存储 +
@@ -36,6 +38,8 @@
 
 pub mod api;
 pub mod backend;
+pub mod measure_job;
+pub mod measure_tool;
 pub mod mic;
 pub mod not_wired;
 pub mod rt_host_backend;

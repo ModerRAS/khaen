@@ -50,6 +50,11 @@ use khaen_calibration::offline_job::{
 };
 use khaen_core::plan::Plan;
 
+use super::measure_job::{
+    resolve_project_id, validate_measure_inputs, MeasureJobBackend, MeasureJobConfig,
+    MeasureJobInputs, CAPTURE_INDEX_ARTIFACT, CAPTURE_INDEX_ARTIFACT_NAME, PROJECTS_DIR,
+};
+use super::measure_tool::{tool_from_env, MeasureTool};
 use super::mic::{MicProfile, MicProfileStore};
 use super::rt_host_backend::{
     RtHostJobBackend, RtHostJobConfig, COMPILE_REPORT_ARTIFACT, COMPILE_REPORT_ARTIFACT_NAME,
@@ -61,8 +66,8 @@ use super::service::{
     CalibrationError, CalibrationService, CalibrationStatus, JobApply, JobError, JobInputs,
     JobMeasured, JobPage, JobQuery, JobRecord, JobResult, JobSimulated, JobSink, JobState, JobStep,
     JobSummary, NewJob, PlanResult, RollbackTarget, RtHostJobInputs, StepState,
-    JOB_KIND_SINGLE_POINT_RT_HOST, OFFLINE_JOB_STEPS, RT_HOST_MAX_CHANNELS, RT_HOST_MAX_LEVEL_DBFS,
-    RT_HOST_MIN_LEVEL_DBFS,
+    JOB_KIND_SINGLE_POINT_MEASURE, JOB_KIND_SINGLE_POINT_RT_HOST, OFFLINE_JOB_STEPS,
+    RT_HOST_MAX_CHANNELS, RT_HOST_MAX_LEVEL_DBFS, RT_HOST_MIN_LEVEL_DBFS,
 };
 use super::store::{self, UploadStore};
 
@@ -122,10 +127,21 @@ const EXPOSED_ARTIFACTS_RT_HOST: [(&str, &str); 6] = [
     ("report.json", REPORT_ARTIFACT),
 ];
 
+/// 白名单产物：REST 名字 -> measure-only job 相对路径（T97/D-038）。
+///
+/// 只有索引与报告：采集 WAV 本身在工程目录（`projects/<id>/measurement/`）里，由工程根
+/// `manifest.sha256` 封存（sha256sum 格式），不是 job 目录产物。
+const EXPOSED_ARTIFACTS_MEASURE: [(&str, &str); 2] = [
+    (CAPTURE_INDEX_ARTIFACT_NAME, CAPTURE_INDEX_ARTIFACT),
+    ("report.json", REPORT_ARTIFACT),
+];
+
 /// 按 job 种类取可下载产物映射（未知 kind 按离线，契约由创建路径保证）。
 fn exposed_artifacts(kind: &str) -> &'static [(&'static str, &'static str)] {
     if kind == JOB_KIND_SINGLE_POINT_RT_HOST {
         &EXPOSED_ARTIFACTS_RT_HOST
+    } else if kind == JOB_KIND_SINGLE_POINT_MEASURE {
+        &EXPOSED_ARTIFACTS_MEASURE
     } else {
         &EXPOSED_ARTIFACTS_OFFLINE
     }
@@ -175,6 +191,26 @@ struct PersistedJob {
     /// rt-host 真实测量 job 的会话输入与真实回执摘要（C3b1；离线 job 为 None）。
     #[serde(default)]
     rt_host: Option<PersistedRtHost>,
+    /// measure-only job（T97/D-038）的工程与工具摘要；其他 kind 为 None。
+    #[serde(default)]
+    measure: Option<PersistedMeasure>,
+}
+
+/// measure-only job 的持久化元数据（只存真实产物里的字段，缺失即 None）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedMeasure {
+    /// 工程 id（创建时解析；从 checkpoint 重建时可能丢失）。
+    project: Option<String>,
+    /// 创建时的会话输入（REST inputs_measure 回显用）。
+    inputs: Option<MeasureJobInputs>,
+    /// 测量工具名（来自 job 目录里的采集索引）。
+    tool: Option<String>,
+    /// 采集 WAV 份数（= 测量通道数）。
+    captures: Option<u64>,
+    /// 采样率（Hz；采集索引里的第一项）。
+    sample_rate_hz: Option<u64>,
+    /// 总帧数（点位数）。
+    frames: Option<u64>,
 }
 
 /// rt-host 真实测量 job 的持久化元数据（只存真实回执字段，缺失即 None）。
@@ -231,6 +267,43 @@ impl PersistedJob {
             result: None,
             apply: JobApply::default(),
             rt_host: None,
+            measure: None,
+        }
+    }
+
+    /// 新 measure-only job（queued；D-038：测量由工具写工程目录，job 只索引与校验）。
+    fn measure_queued(
+        job_id: String,
+        project: String,
+        inputs: MeasureJobInputs,
+        created_unix: u64,
+    ) -> Self {
+        Self {
+            job_id,
+            kind: JOB_KIND_SINGLE_POINT_MEASURE.to_string(),
+            state: JobState::Queued.as_str().to_string(),
+            active_step: None,
+            verdict: None,
+            created_unix,
+            updated_unix: created_unix,
+            started_unix: None,
+            finished_unix: None,
+            stage_index: 0,
+            stage_count: job_step_names(JOB_KIND_SINGLE_POINT_MEASURE).len() as u32,
+            progress: 0.0,
+            inputs: None,
+            artifacts: Vec::new(),
+            error: None,
+            failure_stage_index: None,
+            plan: None,
+            result: None,
+            apply: JobApply::default(),
+            rt_host: None,
+            measure: Some(PersistedMeasure {
+                project: Some(project),
+                inputs: Some(inputs),
+                ..PersistedMeasure::default()
+            }),
         }
     }
 
@@ -260,6 +333,7 @@ impl PersistedJob {
                 inputs: Some(inputs),
                 ..PersistedRtHost::default()
             }),
+            measure: None,
         }
     }
 
@@ -290,6 +364,11 @@ impl PersistedJob {
             apply: JobApply::default(),
             rt_host: if snapshot.request.kind == CalJobKind::SinglePointRtHost {
                 Some(PersistedRtHost::default())
+            } else {
+                None
+            },
+            measure: if snapshot.request.kind == CalJobKind::SinglePointMeasure {
+                Some(PersistedMeasure::default())
             } else {
                 None
             },
@@ -393,6 +472,66 @@ fn probe_rt_host(link: &Arc<HostLink>) -> Result<(), String> {
     }
 }
 
+/// measure-only job 的运行配置（D-038：工程根 + 测量工具；选择失败时带稳定原因）。
+struct MeasureSetup {
+    /// 工程根（`<state>/projects`）。
+    projects_root: PathBuf,
+    /// 默认工程 id（`KHAEN_CAL_MEASURE_PROJECT`）。
+    default_project: String,
+    /// 测量工具适配器（`KHAEN_CAL_MEASURE_TOOL` 选择；None = 不可用）。
+    tool: Option<Arc<dyn MeasureTool>>,
+    /// 不可用原因（None = 可用）。
+    unavailable: Option<String>,
+}
+
+impl MeasureSetup {
+    /// 从环境变量构造（工具选择非法时只标记不可用，不让整个后端起不来）。
+    fn from_env(projects_root: PathBuf) -> Self {
+        let default_project = super::measure_job::default_project_from_env();
+        match tool_from_env() {
+            Ok(tool) => Self {
+                projects_root,
+                default_project,
+                tool: Some(tool),
+                unavailable: None,
+            },
+            Err(reason) => Self {
+                projects_root,
+                default_project,
+                tool: None,
+                unavailable: Some(format!(
+                    "the measurement tool for single_point_measure jobs is not usable: {reason}"
+                )),
+            },
+        }
+    }
+
+    /// 注入测试工具（不读环境）。
+    fn with_tool(projects_root: PathBuf, tool: Arc<dyn MeasureTool>) -> Self {
+        Self {
+            projects_root,
+            default_project: super::measure_job::default_project_from_env(),
+            tool: Some(tool),
+            unavailable: None,
+        }
+    }
+
+    /// 可用于创建 measure job 的配置；不可用时给稳定原因。
+    fn config(&self) -> Result<MeasureJobConfig, String> {
+        if let Some(reason) = &self.unavailable {
+            return Err(reason.clone());
+        }
+        let tool = self.tool.clone().ok_or_else(|| {
+            "single_point_measure jobs are not wired to a measurement tool in this daemon configuration".to_string()
+        })?;
+        Ok(MeasureJobConfig {
+            projects_root: self.projects_root.clone(),
+            default_project: self.default_project.clone(),
+            tool,
+        })
+    }
+}
+
 /// 生产校准服务：JobManager + 离线/rt-host backend + daemon 审计索引。
 pub struct JobManagerCalibration {
     manager: JobManager,
@@ -405,6 +544,8 @@ pub struct JobManagerCalibration {
     mode: BackendMode,
     /// MicProfile 存储（真实测量创建期与 stage 内读取；与 REST 层同一个状态目录）。
     mic: MicProfileStore,
+    /// measure-only job 的工程根与测量工具（D-038）。
+    measure: MeasureSetup,
 }
 
 impl std::fmt::Debug for JobManagerCalibration {
@@ -424,6 +565,15 @@ impl std::fmt::Debug for JobManagerCalibration {
             .field("index_path", &self.index_path)
             .field("jobs", &jobs.len())
             .field("mode", &mode)
+            .field(
+                "measure_tool",
+                &self
+                    .measure
+                    .tool
+                    .as_ref()
+                    .map(|tool| tool.name().to_string())
+                    .unwrap_or_else(|| format!("unavailable: {:?}", self.measure.unavailable)),
+            )
             .finish()
     }
 }
@@ -441,24 +591,36 @@ impl JobManagerCalibration {
     /// 失败（目录不可写/索引损坏/环境值非法）由调用方如实降级为 not_wired + 真实原因。
     pub fn new(state_dir: &Path) -> Result<Self, String> {
         let mode_value = std::env::var(BACKEND_ENV).ok();
-        Self::new_with_mode(state_dir, mode_value.as_deref(), None)
+        Self::new_with_mode(state_dir, mode_value.as_deref(), None, None)
     }
 
     /// 测试/嵌入用：显式注入 rt-host 控制通道（不读环境、不做 auto 探测）。
     ///
     /// 注入的 link 目标不是 rt-host 时仍会构造成功，但 single_point_rt_host 创建如实 503。
+    /// 测量工具仍按环境选择（生产口径），测试要固定工具请用 [`Self::new_with_measure_tool`]。
     pub fn new_with_rt_host(
         state_dir: &Path,
         link: Arc<HostLink>,
         config: RtHostJobConfig,
     ) -> Result<Self, String> {
-        Self::new_with_mode(state_dir, Some("rt-host"), Some((link, config)))
+        Self::new_with_mode(state_dir, Some("rt-host"), Some((link, config)), None)
+    }
+
+    /// 测试/嵌入用：注入 measure-only job 的测量工具（不读 `KHAEN_CAL_MEASURE_TOOL`）。
+    ///
+    /// 后端模式保持 offline（测量不再经过 rt-host，与 KHAEN_CAL_BACKEND 无关）。
+    pub fn new_with_measure_tool(
+        state_dir: &Path,
+        tool: Arc<dyn MeasureTool>,
+    ) -> Result<Self, String> {
+        Self::new_with_mode(state_dir, Some("offline"), None, Some(tool))
     }
 
     fn new_with_mode(
         state_dir: &Path,
         mode_value: Option<&str>,
         injected: Option<(Arc<HostLink>, RtHostJobConfig)>,
+        injected_measure_tool: Option<Arc<dyn MeasureTool>>,
     ) -> Result<Self, String> {
         let requested = parse_backend_mode(mode_value)?;
         let mode = match requested {
@@ -505,6 +667,11 @@ impl JobManagerCalibration {
         let manager = JobManager::new(config, safety)
             .map_err(|error| format!("create calibration job manager: {error}"))?;
         let jobs = load_index(&index_path)?;
+        let projects_root = state_dir.join(PROJECTS_DIR);
+        let measure = match injected_measure_tool {
+            Some(tool) => MeasureSetup::with_tool(projects_root, tool),
+            None => MeasureSetup::from_env(projects_root),
+        };
         let service = Self {
             manager,
             uploads: UploadStore::new(state_dir),
@@ -514,6 +681,7 @@ impl JobManagerCalibration {
             sink: Mutex::new(None),
             mode,
             mic: MicProfileStore::new(state_dir),
+            measure,
         };
         service.recover_pending()?;
         Ok(service)
@@ -639,6 +807,9 @@ impl JobManagerCalibration {
         if pending.request.kind == CalJobKind::SinglePointRtHost {
             return self.abandon_rt_host_pending(&pending);
         }
+        if pending.request.kind == CalJobKind::SinglePointMeasure {
+            return self.abandon_measure_pending(&pending);
+        }
         let id = pending.job_id.0;
         let inputs = self.lock().get(&id).and_then(|job| job.inputs.clone());
         let resume = match inputs {
@@ -735,6 +906,31 @@ impl JobManagerCalibration {
             }
             Err(error) => Err(format!(
                 "calibration job {} is stuck in a pending rt-host checkpoint (abandon failed: {error})",
+                pending.job_id
+            )),
+        }
+    }
+
+    /// 重启时 measure-only job 的处置：**不恢复**（测量工具在 daemon 进程外独占设备，
+    /// 它的输出没有 checkpoint；重跑会在未知设备状态下再播扫频），安全优先地 abandon 并
+    /// 如实带原因。这里不发任何 rt-host 控制 op（D-038：rt-host 不知道校准存在）。
+    fn abandon_measure_pending(&self, pending: &JobSnapshot) -> Result<(), String> {
+        let reason = format!(
+            "daemon restarted while measure-only job {} was running: the measurement tool owns the audio device outside this process and its output is not checkpointed, so the job is abandoned without reporting a measurement (re-run it; check that rt-host was started again)",
+            pending.job_id
+        );
+        match self.manager.abandon(&reason) {
+            Ok(snapshot) => {
+                self.sync();
+                let _ = self.persist();
+                eprintln!(
+                    "khaen-daemon: calibration job {} abandoned after restart (measure-only job): {reason}",
+                    snapshot.job_id
+                );
+                Ok(())
+            }
+            Err(error) => Err(format!(
+                "calibration job {} is stuck in a pending measure-only checkpoint (abandon failed: {error})",
                 pending.job_id
             )),
         }
@@ -882,13 +1078,38 @@ impl JobManagerCalibration {
                     "the rt-host cal_status reply carried no quality/verdict object, so no PASS is reported (quality.json records available:false with the reason); the design verdict PREDICTED_ONLY is not a PASS and no remeasure/holdout verification was run".to_string(),
                 );
             }
+        } else if job.kind == JOB_KIND_SINGLE_POINT_MEASURE {
+            reasons.insert(
+                "inputs".to_string(),
+                "measure-only jobs take no uploaded recordings and no rt-host session inputs: their project/channels/level_dbfs/sample_rate_hz are echoed as inputs_measure".to_string(),
+            );
+            reasons.insert(
+                "result".to_string(),
+                "a measure-only job has no closed-loop comparison result: it records captured WAV bytes + sha256 into the project directory (projects/<id>/measurement/) and only indexes/verifies them; the job's evidence is capture-index.json + report.json".to_string(),
+            );
+            reasons.insert(
+                "plan".to_string(),
+                "the measure-only job never solves or compiles: no plan.bin/compile-report.json/design.json exists for it; targets/solution/plan are later project stages".to_string(),
+            );
+            if job.verdict.is_none() {
+                reasons.insert(
+                    "verdict".to_string(),
+                    format!(
+                        "job is {}: a measure-only job never reports a PASS (no closed-loop quality gate, no design); the captured WAV files are sealed by the project manifest.sha256",
+                        state.as_str()
+                    ),
+                );
+            }
         } else if job.result.is_some() {
             reasons.insert(
                 "result.design".to_string(),
                 "offline single-point jobs do not run host admission in the job backend: the plan is decoded/re-encoded and compared with the measured recordings, so design.residual/admission are null instead of invented".to_string(),
             );
         }
-        if job.inputs.is_none() && job.kind != JOB_KIND_SINGLE_POINT_RT_HOST {
+        if job.inputs.is_none()
+            && job.kind != JOB_KIND_SINGLE_POINT_RT_HOST
+            && job.kind != JOB_KIND_SINGLE_POINT_MEASURE
+        {
             reasons.insert(
                 "inputs".to_string(),
                 "the daemon job index did not have the inputs for this job (recovered from a JobManager checkpoint or a corrupt index); replay the job request to recover them".to_string(),
@@ -907,7 +1128,9 @@ impl JobManagerCalibration {
             updated_unix: Some(job.updated_unix),
             duration_ms: duration_ms(job.started_unix, job.finished_unix),
             progress: Some(job.progress),
-            engine: rt_host.and_then(|meta| meta.engine.clone()),
+            engine: rt_host
+                .and_then(|meta| meta.engine.clone())
+                .or_else(|| job.measure.as_ref().and_then(|meta| meta.tool.clone())),
             steps: derive_steps(job),
             artifacts: job
                 .artifacts
@@ -1082,6 +1305,67 @@ impl CalibrationService for JobManagerCalibration {
         self.emit(&job_id.to_string(), JobState::Queued, None);
         let record = self.require_job(&job_id.to_string())?;
         Ok(self.record(&record))
+    }
+
+    fn start_measure_job(&self, inputs: &MeasureJobInputs) -> Result<JobRecord, CalibrationError> {
+        // 1) 测量工具必须可用（选择失败/没接线都给 503 not_wired + 真实原因，不排队假 job）。
+        let config = self
+            .measure
+            .config()
+            .map_err(|reason| CalibrationError::not_wired(&reason))?;
+        // 2) 输入校验（API 层已校验；服务层不信任调用方）。
+        validate_measure_inputs(inputs)
+            .map_err(|(field, reason)| CalibrationError::invalid_request(&field, reason))?;
+        let project = resolve_project_id(inputs, &config.default_project)
+            .map_err(|(field, reason)| CalibrationError::invalid_request(&field, reason))?;
+        // 3) 单 job 互斥与 pending checkpoint（与离线/rt-host 路径同一规则）。
+        self.sync();
+        if let Some(pending) = self.manager.pending_resume() {
+            return Err(CalibrationError::internal(format!(
+                "a calibration job checkpoint is pending recovery ({}); restart the daemon to resume it before starting a new job",
+                pending.job_id
+            )));
+        }
+        if let Some(snapshot) = self.manager.snapshot() {
+            if !snapshot.state.is_terminal() {
+                return Err(CalibrationError::switch_busy(&snapshot.job_id.to_string()));
+            }
+        }
+        let job_request = build_measure_request(inputs, &project)?;
+        let backend = MeasureJobBackend::new(config, inputs.clone());
+        let job_id = self
+            .manager
+            .start(job_request, Box::new(backend))
+            .map_err(start_error)?;
+        let created_unix = now_unix();
+        {
+            let mut jobs = self.lock();
+            jobs.insert(
+                job_id.0,
+                PersistedJob::measure_queued(
+                    job_id.to_string(),
+                    project,
+                    inputs.clone(),
+                    created_unix,
+                ),
+            );
+        }
+        if let Err(error) = self.persist() {
+            eprintln!("khaen-daemon: calibration job index: {error}");
+        }
+        self.sync();
+        self.emit(&job_id.to_string(), JobState::Queued, None);
+        let record = self.require_job(&job_id.to_string())?;
+        Ok(self.record(&record))
+    }
+
+    fn measure_inputs(&self, job_id: &str) -> Option<MeasureJobInputs> {
+        let id = Self::parse_job_id(job_id).ok()?;
+        self.sync();
+        let jobs = self.lock();
+        jobs.get(&id)
+            .and_then(|job| job.measure.as_ref())
+            .and_then(|meta| meta.inputs.clone())
     }
 
     fn rt_host_inputs(&self, job_id: &str) -> Option<RtHostJobInputs> {
@@ -1531,6 +1815,10 @@ fn apply_snapshot(artifacts_root: &Path, job: &mut PersistedJob, snapshot: &JobS
             if collect_rt_host_completion(artifacts_root, job, snapshot) {
                 changed = true;
             }
+        } else if job.kind == JOB_KIND_SINGLE_POINT_MEASURE {
+            if collect_measure_completion(artifacts_root, job, snapshot) {
+                changed = true;
+            }
         } else if job.result.is_none() {
             collect_completion(artifacts_root, job, snapshot);
             changed = true;
@@ -1707,6 +1995,65 @@ fn collect_rt_host_completion(
     changed
 }
 
+/// measure-only job 成功终态时读 job 目录里的采集索引，填充工程/工具摘要。
+///
+/// 只搬索引里实际存在且类型正确的字段（project/tool/captures/sample_rate_hz/frames）；
+/// 不产生 verdict（measure-only job 没有闭环质量门，绝不填 PASS）。返回是否有变化。
+fn collect_measure_completion(
+    artifacts_root: &Path,
+    job: &mut PersistedJob,
+    snapshot: &JobSnapshot,
+) -> bool {
+    let dir = job_dir(artifacts_root, snapshot.job_id.0);
+    let mut changed = false;
+    if job.measure.is_none() {
+        job.measure = Some(PersistedMeasure::default());
+        changed = true;
+    }
+    if let Some(index) = read_json(&dir.join(CAPTURE_INDEX_ARTIFACT)) {
+        let project = index
+            .get("project")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let tool = index
+            .get("tool")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let captures = index
+            .get("captures")
+            .and_then(Value::as_array)
+            .map(|captures| captures.len() as u64);
+        let sample_rate_hz = index
+            .get("sample_rates_hz")
+            .and_then(Value::as_array)
+            .and_then(|rates| rates.first())
+            .and_then(Value::as_u64);
+        let frames = index.get("frames").and_then(Value::as_u64);
+        let meta = job.measure.as_mut().expect("measure initialized above");
+        if project.is_some() && meta.project != project {
+            meta.project = project;
+            changed = true;
+        }
+        if meta.tool != tool {
+            meta.tool = tool;
+            changed = true;
+        }
+        if meta.captures != captures {
+            meta.captures = captures;
+            changed = true;
+        }
+        if meta.sample_rate_hz != sample_rate_hz {
+            meta.sample_rate_hz = sample_rate_hz;
+            changed = true;
+        }
+        if meta.frames != frames {
+            meta.frames = frames;
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// 闭环报告 JSON -> daemon JobResult（bands 来自 report.points[0].bands）。
 fn build_result(
     report: &Value,
@@ -1828,6 +2175,13 @@ fn stage_sha(job: &PersistedJob, step: &str) -> Option<String> {
             "bundle" => REPORT_ARTIFACT,
             _ => return None,
         }
+    } else if job.kind == JOB_KIND_SINGLE_POINT_MEASURE {
+        // measure-only：measure 产出采集索引，bundle 产出汇总报告（没有 plan/design）。
+        match step {
+            "measure" => CAPTURE_INDEX_ARTIFACT_NAME,
+            "bundle" => REPORT_ARTIFACT,
+            _ => return None,
+        }
     } else {
         // 离线 job 的 REST 产物名是 bare filename（文件在 artifacts 目录的嵌套子目录里，
         // 映射见 EXPOSED_ARTIFACTS_OFFLINE）；这里按 REST 名字查登记表。
@@ -1922,6 +2276,35 @@ fn build_rt_host_request(
             name: "mic_cal".to_string(),
             sha256: profile.cal_sha256.clone(),
         }],
+    };
+    request
+        .validate()
+        .map_err(|message| CalibrationError::invalid_request("job", message))?;
+    Ok(request)
+}
+
+/// 构造 measure-only job 的 JobRequest（D-038）。
+///
+/// 真实测量会出声/采音，所以 audible_sweep_authorized 恒 true（调用方已经在服务层要求
+/// 用户显式发起；JobRequest::validate 是最后一道 fail-closed）。sample_rate/drive_level
+/// 只是 job 状态机与审计快照的字段，真实测量参数由测量工具/输入决定。
+fn build_measure_request(
+    inputs: &MeasureJobInputs,
+    project: &str,
+) -> Result<JobRequest, CalibrationError> {
+    let request = JobRequest {
+        kind: CalJobKind::SinglePointMeasure,
+        label: format!("measure-only job for project {project}"),
+        layout: "single_point".to_string(),
+        sample_rate: inputs.sample_rate_hz.unwrap_or(48_000),
+        design_points: 1,
+        holdout_points: 1,
+        repeats: 1,
+        drive_level_dbfs: inputs.level_dbfs.unwrap_or(-12.0) as f32,
+        audible_sweep_authorized: true,
+        auto_apply: false,
+        expected_applied_version: None,
+        inputs: Vec::new(),
     };
     request
         .validate()
@@ -2413,7 +2796,7 @@ mod tests {
 
         // offline 模式：rt-host 创建如实 503 not_wired，不排队假 job。
         let offline =
-            JobManagerCalibration::new_with_mode(&dir, None, None).expect("offline backend");
+            JobManagerCalibration::new_with_mode(&dir, None, None, None).expect("offline backend");
         let rejected = offline
             .start_rt_host_job(&rt_host_inputs())
             .expect_err("offline mode must not queue a real measurement job");
@@ -2437,6 +2820,7 @@ mod tests {
             &dir,
             Some("rt-host"),
             Some((HostLink::process(), RtHostJobConfig::default())),
+            None,
         )
         .expect("rt-host backend with process target");
         let status = process_backend.status().expect("status");
@@ -2464,6 +2848,7 @@ mod tests {
             &dir,
             Some("auto"),
             Some((down, RtHostJobConfig::default())),
+            None,
         )
         .expect("auto backend");
         let status = auto.status().expect("status");

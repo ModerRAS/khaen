@@ -28,7 +28,8 @@ use serde_json::{json, Map, Value};
 use super::mic::MicProfileStore;
 use super::rt_host_backend::{COMPILE_REPORT_ARTIFACT_NAME, DESIGN_ARTIFACT, PLAN_ARTIFACT_NAME};
 use super::service::{
-    CalibrationError, CalibrationStatus, JobRecord, JobState, JOB_KIND_SINGLE_POINT_RT_HOST,
+    CalibrationError, CalibrationStatus, JobRecord, JobState, JOB_KIND_SINGLE_POINT_MEASURE,
+    JOB_KIND_SINGLE_POINT_RT_HOST,
 };
 use super::store::{is_safe_artifact_name, is_sha256_hex, write_atomic, UploadStore};
 
@@ -1019,7 +1020,13 @@ pub(crate) fn derive_state(inputs: WizardStateInputs<'_>) -> Value {
     } else {
         let last = inputs.last_job;
         steps.push(measurement_step(last, inputs.measurement));
-        if last.is_some_and(|job| job.kind == JOB_KIND_SINGLE_POINT_RT_HOST) {
+        if last.is_some_and(|job| job.kind == JOB_KIND_SINGLE_POINT_MEASURE) {
+            // T97/D-038：measure-only job 只录测量（WAV + sha256 落工程目录），不求解、不编译、
+            // 不产 plan/design；第 6-8 步如实 not_available（不阻塞向导，也不假装有分析/方案）。
+            steps.push(measure_only_step(6, "analysis", last));
+            steps.push(measure_only_step(7, "design", last));
+            steps.push(measure_only_step(8, "review_apply", last));
+        } else if last.is_some_and(|job| job.kind == JOB_KIND_SINGLE_POINT_RT_HOST) {
             // C3b2a：solve_g 落 design.json（predicted-only，不是 PASS）；C3b2b：compile 把
             // rt-host cal_solve 写出的 plan 字节读回校验（sha256/KHAENPLN/ABI v3）并落
             // plan.bin + compile-report.json。第 7 步看 compile 产物，第 8 步看 apply_state：
@@ -1078,6 +1085,44 @@ fn step(number: usize, key: &str, status: &str, reason: Value, task: Value) -> V
 fn measurement_step(last_job: Option<&JobRecord>, measurement: &MeasurementDraft) -> Value {
     // C3b1：真实测量 job 的 gate 与离线 WAV 不同——它不需要两段上传，只看真实 job 是否完成。
     // 还没有 job 时 blocked（用户仍可在第 5 步点击开始测量），完成后 passed。
+    if last_job.is_some_and(|job| job.kind == JOB_KIND_SINGLE_POINT_MEASURE) {
+        let job = last_job.expect("checked above");
+        let artifacts = format!("/api/calibration/jobs/{}", job.job_id);
+        return match job.state {
+            JobState::Succeeded => step(
+                5,
+                "measurement",
+                "passed",
+                json!(format!(
+                    "measure-only job {} finished; captured WAV files + sha256 are in the project directory (projects/<id>/measurement/, sealed by manifest.sha256) and the job artifacts (capture-index.json/report.json) are available from GET {artifacts}",
+                    job.job_id
+                )),
+                Value::Null,
+            ),
+            JobState::Failed | JobState::Cancelled => step(
+                5,
+                "measurement",
+                "blocked",
+                json!(format!(
+                    "measure-only job {} ended as {}: inspect job.error and re-run the measurement (no measurement was recorded)",
+                    job.job_id,
+                    job.state.as_str()
+                )),
+                Value::Null,
+            ),
+            _ => step(
+                5,
+                "measurement",
+                "blocked",
+                json!(format!(
+                    "measure-only job {} is {}: wait for it to finish (poll GET {artifacts})",
+                    job.job_id,
+                    job.state.as_str()
+                )),
+                Value::Null,
+            ),
+        };
+    }
     if last_job.is_some_and(|job| job.kind == JOB_KIND_SINGLE_POINT_RT_HOST) {
         let job = last_job.expect("checked above");
         return match job.state {
@@ -1160,6 +1205,27 @@ fn measurement_step(last_job: Option<&JobRecord>, measurement: &MeasurementDraft
             Value::Null,
         ),
     }
+}
+
+/// measure-only job 的第 6-8 步：只录测量的 job 不产分析/设计/方案，如实 not_available。
+///
+/// 不阻塞向导（not_available 不是 blocked）：用户可以在工程里继续后续阶段；但本仓库目前
+/// 只有"录测量"这一段，IR 提取/质量门/求解/编译是后续工作线（D-038），所以这里不假装有
+/// 分析结果或 plan。
+fn measure_only_step(step_number: usize, key: &'static str, job: Option<&JobRecord>) -> Value {
+    let note = match job {
+        Some(job) => format!("job {} is a measure-only job", job.job_id),
+        None => "no calibration job yet".to_string(),
+    };
+    step(
+        step_number,
+        key,
+        "not_available",
+        json!(format!(
+            "{note}: it records captured WAV + sha256 into the project directory only. IR extraction / quality gates / solve / plan compile are daemon-offline stages that do not exist yet (D-038), so this step stays unavailable instead of claiming a result"
+        )),
+        Value::Null,
+    )
 }
 
 /// rt-host 真实测量 job 的第 6 步（analysis）。

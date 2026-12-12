@@ -39,12 +39,13 @@ use serde_json::{json, Map, Value};
 use khaen_core::sha256::sha256_hex;
 
 use super::{StagedControlKind, StagedControlOp};
+use crate::calibration::measure_job::MeasureJobInputs;
 use crate::calibration::mic;
 use crate::calibration::service::{
     AppliedVersion, CalibrationError, JobApply, JobInputs, JobQuery, JobRecord, JobResult,
-    JobState, JobStep, NewJob, RtHostJobInputs, JOB_KIND_SINGLE_POINT_OFFLINE,
-    JOB_KIND_SINGLE_POINT_RT_HOST, RT_HOST_MAX_CHANNELS, RT_HOST_MAX_LEVEL_DBFS,
-    RT_HOST_MIN_LEVEL_DBFS,
+    JobState, JobStep, NewJob, RtHostJobInputs, JOB_KIND_SINGLE_POINT_MEASURE,
+    JOB_KIND_SINGLE_POINT_OFFLINE, JOB_KIND_SINGLE_POINT_RT_HOST, RT_HOST_MAX_CHANNELS,
+    RT_HOST_MAX_LEVEL_DBFS, RT_HOST_MIN_LEVEL_DBFS,
 };
 use crate::calibration::store::{self, MAX_UPLOAD_BYTES};
 use crate::calibration::wizard::{self, MeasurementDraft, WizardStateInputs, WIZARD_SCHEMA};
@@ -560,10 +561,33 @@ pub(crate) async fn create_job(
                 Err(error) => error.into_response(),
             }
         }
+        // T97/D-038：只录测量 job。测量不经过 rt-host：服务层通过测量工具适配器让专用工具
+        // 独占设备、把 WAV 写进工程目录；这里只校验 REST 输入形状（P08 可闻授权必须显式 true）。
+        JOB_KIND_SINGLE_POINT_MEASURE => {
+            let inputs_object = match required_object(&object, "inputs") {
+                Ok(inputs) => inputs,
+                Err(error) => return error.into_response(),
+            };
+            if let Err(error) = reject_unknown_fields(
+                inputs_object,
+                &["audible", "project", "channels", "level_dbfs", "sample_rate_hz"],
+                "inputs",
+            ) {
+                return error.into_response();
+            }
+            let inputs = match parse_measure_inputs(inputs_object) {
+                Ok(inputs) => inputs,
+                Err(error) => return error.into_response(),
+            };
+            match state.calibration().service().start_measure_job(&inputs) {
+                Ok(record) => accepted_job_response(record),
+                Err(error) => error.into_response(),
+            }
+        }
         other => CalibrationError::invalid_request(
             "kind",
             format!(
-                "unsupported job kind {other:?}: defined kinds are {JOB_KIND_SINGLE_POINT_OFFLINE:?} (offline closed-loop evidence) and {JOB_KIND_SINGLE_POINT_RT_HOST:?} (real rt-host measurement)"
+                "unsupported job kind {other:?}: defined kinds are {JOB_KIND_SINGLE_POINT_OFFLINE:?} (offline closed-loop evidence), {JOB_KIND_SINGLE_POINT_RT_HOST:?} (legacy rt-host measurement chain) and {JOB_KIND_SINGLE_POINT_MEASURE:?} (measure-only: capture WAV into a project directory)"
             ),
         )
         .into_response(),
@@ -689,6 +713,112 @@ fn parse_rt_host_inputs(object: &Map<String, Value>) -> Result<RtHostJobInputs, 
         audible,
         channels,
         level_dbfs,
+    })
+}
+
+/// 解析 measure-only job 的 inputs（{audible:true, project?, channels?, level_dbfs?,
+/// sample_rate_hz?}）。这里只做 REST 形状/类型校验；工程 id/通道/电平/采样率的语义校验
+/// 由服务层统一做（同一个函数 backend 也会再兜底一次，不信任调用方）。
+fn parse_measure_inputs(object: &Map<String, Value>) -> Result<MeasureJobInputs, CalibrationError> {
+    let audible = match object.get("audible") {
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(CalibrationError::invalid_request(
+                "inputs.audible",
+                "inputs.audible must be a boolean",
+            ))
+        }
+        None => {
+            return Err(CalibrationError::invalid_request(
+                "inputs.audible",
+                "missing required field \"audible\": a real measurement plays an audible sweep, so the request must explicitly authorize it (audible:true)",
+            ))
+        }
+    };
+    if !audible {
+        return Err(CalibrationError::invalid_request(
+            "inputs.audible",
+            "inputs.audible must be true: the measurement plays an audible sweep; the daemon never starts a silent measurement",
+        ));
+    }
+    let project = match object.get("project") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => {
+            return Err(CalibrationError::invalid_request(
+                "inputs.project",
+                "inputs.project must be a string",
+            ))
+        }
+    };
+    let channels = match object.get("channels") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(values)) => {
+            let mut channels = Vec::with_capacity(values.len());
+            for value in values {
+                let number = value.as_u64().ok_or_else(|| {
+                    CalibrationError::invalid_request(
+                        "inputs.channels",
+                        "inputs.channels entries must be non-negative integers",
+                    )
+                })?;
+                channels.push(u32::try_from(number).map_err(|_| {
+                    CalibrationError::invalid_request(
+                        "inputs.channels",
+                        format!("inputs.channels entry {number} does not fit in u32"),
+                    )
+                })?);
+            }
+            Some(channels)
+        }
+        Some(_) => {
+            return Err(CalibrationError::invalid_request(
+                "inputs.channels",
+                "inputs.channels must be an array of non-negative integers",
+            ))
+        }
+    };
+    let level_dbfs = match object.get("level_dbfs") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(_)) => object.get("level_dbfs").and_then(Value::as_f64),
+        Some(_) => {
+            return Err(CalibrationError::invalid_request(
+                "inputs.level_dbfs",
+                "inputs.level_dbfs must be a number",
+            ))
+        }
+    };
+    let sample_rate_hz = match object.get("sample_rate_hz") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(_)) => {
+            let rate = object
+                .get("sample_rate_hz")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    CalibrationError::invalid_request(
+                        "inputs.sample_rate_hz",
+                        "inputs.sample_rate_hz must be a non-negative integer",
+                    )
+                })?;
+            Some(u32::try_from(rate).map_err(|_| {
+                CalibrationError::invalid_request(
+                    "inputs.sample_rate_hz",
+                    format!("inputs.sample_rate_hz {rate} does not fit in u32"),
+                )
+            })?)
+        }
+        Some(_) => {
+            return Err(CalibrationError::invalid_request(
+                "inputs.sample_rate_hz",
+                "inputs.sample_rate_hz must be an integer",
+            ))
+        }
+    };
+    Ok(MeasureJobInputs {
+        project,
+        channels,
+        level_dbfs,
+        sample_rate_hz,
     })
 }
 
@@ -881,6 +1011,17 @@ pub(crate) async fn job_detail(
                     });
                 }
             }
+            // T97/D-038 加法：measure-only job 的工程与会话输入（不读上传、不碰 rt-host）。
+            if record.kind == JOB_KIND_SINGLE_POINT_MEASURE {
+                if let Some(inputs) = hub.service().measure_inputs(&record.job_id) {
+                    body["inputs_measure"] = json!({
+                        "project": inputs.project,
+                        "channels": inputs.channels,
+                        "level_dbfs": inputs.level_dbfs,
+                        "sample_rate_hz": inputs.sample_rate_hz,
+                    });
+                }
+            }
             ok_json(body)
         }
         Err(error) => error.into_response(),
@@ -1059,11 +1200,16 @@ fn job_reasons(record: &JobRecord) -> Map<String, Value> {
     let mut reasons: BTreeMap<String, String> = record.reasons.clone();
     let state = record.state.as_str();
     let rt_host = record.kind == crate::calibration::service::JOB_KIND_SINGLE_POINT_RT_HOST;
+    let measure = record.kind == crate::calibration::service::JOB_KIND_SINGLE_POINT_MEASURE;
     insert_reason_if_null(
         &mut reasons,
         "verdict",
         record.verdict.is_none(),
-        if rt_host {
+        if measure {
+            format!(
+                "job is {state}: a measure-only job records captured WAV bytes + sha256 into the project directory and never reports a PASS (no closed-loop quality gate, no design, no plan)"
+            )
+        } else if rt_host {
             format!(
                 "job is {state}: a real measurement job reports no PASS (a closed-loop quality verdict is not wired yet; quality.json records available:false with the reason); design.json is a predicted-only design, never a measured PASS"
             )
@@ -1107,7 +1253,9 @@ fn job_reasons(record: &JobRecord) -> Map<String, Value> {
         &mut reasons,
         "engine",
         record.engine.is_none(),
-        if rt_host {
+        if measure {
+            "the measurement tool name is copied from the tool receipt/index once the measurement completes; the daemon does not invent an engine"
+        } else if rt_host {
             "the rt-host engine name is copied from the cal_status reply once the measurement completes; the daemon does not invent an engine"
         } else {
             "offline single-point jobs do not open an audio engine in the daemon process; engine is reported by the job backend when it has one"
@@ -1117,7 +1265,9 @@ fn job_reasons(record: &JobRecord) -> Map<String, Value> {
         &mut reasons,
         "inputs",
         record.inputs.is_none(),
-        if rt_host {
+        if measure {
+            "measure-only jobs take no uploaded recordings and no rt-host session inputs: project/channels/level_dbfs/sample_rate_hz are echoed as inputs_measure"
+        } else if rt_host {
             "rt-host measurement jobs take no uploaded recordings: session inputs (audible/channels/level_dbfs) are echoed as inputs_rt_host"
         } else {
             "the calibration backend did not persist the job inputs; the daemon only echoes what the backend reports"
@@ -1127,7 +1277,11 @@ fn job_reasons(record: &JobRecord) -> Map<String, Value> {
         &mut reasons,
         "result",
         record.result.is_none(),
-        if rt_host {
+        if measure {
+            format!(
+                "job is {state}: measure-only jobs have no closed-loop comparison result; the captured WAV files live in projects/<id>/measurement/capture/ and are sealed by projects/<id>/manifest.sha256, and the job's evidence is capture-index.json + report.json"
+            )
+        } else if rt_host {
             format!(
                 "job is {state}: rt-host measurement jobs have no closed-loop comparison result (a predicted-only solve design is in design.json, a verified but unapplied plan is in plan.bin/compile-report.json; applying is a separate explicit two-phase operation); measurement evidence is in measurement.json/quality.json/design.json/report.json"
             )

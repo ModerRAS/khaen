@@ -339,6 +339,13 @@ pub const JOB_KIND_SINGLE_POINT_OFFLINE: &str = "single_point_offline";
 /// rt-host 真实单点测量 job 种类（C3b1：daemon 驱动 rt-host 的 cal_* op）。
 pub const JOB_KIND_SINGLE_POINT_RT_HOST: &str = "single_point_rt_host";
 
+/// **只录测量** job 种类（T97/D-038：把测量阶段从全链 job 里单独拆出）。
+///
+/// 测量不经过 rt-host：job 通过测量工具适配器让专用工具独占设备，把采集 WAV + 元数据 +
+/// sha256 写进工程目录（`projects/<id>/measurement/`）；计划只有
+/// validate -> sweep_capture -> bundle，只做索引与校验，**不求解、不编译、不产 plan/design**。
+pub const JOB_KIND_SINGLE_POINT_MEASURE: &str = "single_point_measure";
+
 /// 离线单点 job 的步骤顺序（如实映射 khaen_calibration::job::SINGLE_POINT_OFFLINE_PLAN：
 /// validate → compile → levels → closed_loop → bundle；不允许跳过步骤直接成功）。
 pub const OFFLINE_JOB_STEPS: [&str; 5] = ["validate", "compile", "levels", "closed_loop", "bundle"];
@@ -356,10 +363,19 @@ pub const RT_HOST_JOB_STEPS: [&str; 6] = [
     "bundle",
 ];
 
+/// 只录测量 job 的步骤顺序（如实映射 khaen_calibration::job::SINGLE_POINT_MEASURE_PLAN：
+/// validate -> measure -> bundle）。没有 quality_check/solve_g/compile：这个 job 在
+/// measure 里调测量工具把采集 WAV 写进工程目录并做 sha256 校验，bundle 复核工程
+/// manifest + 汇总报告（不求解、不产 plan）。measure 是独立 stage：不需要 JobManager
+/// 交接设备（D-038：测量工具自己独占设备）。
+pub const MEASURE_JOB_STEPS: [&str; 3] = ["validate", "measure", "bundle"];
+
 /// 按 job 种类取步骤名（REST 步骤/索引重建共用；未知 kind 按离线步骤，调用方各自校验 kind）。
 pub fn job_step_names(kind: &str) -> &'static [&'static str] {
     if kind == JOB_KIND_SINGLE_POINT_RT_HOST {
         &RT_HOST_JOB_STEPS
+    } else if kind == JOB_KIND_SINGLE_POINT_MEASURE {
+        &MEASURE_JOB_STEPS
     } else {
         &OFFLINE_JOB_STEPS
     }
@@ -955,6 +971,33 @@ pub trait CalibrationService: Send + Sync {
         ))
     }
 
+    /// 创建 **只录测量** job（T97/D-038，202）。
+    ///
+    /// 与 start_rt_host_job 的差别：测量不再经过 rt-host，由测量工具适配器独占设备把 WAV
+    /// 写进工程目录（`projects/<id>/measurement/`），job 只跑 validate -> sweep_capture ->
+    /// bundle，只做索引与 sha256 校验，**不求解、不编译、不产 plan/design/quality**。
+    /// 默认实现如实返回 503 not_wired：没接测量工具的 backend 不得排队一个永远不会真跑的
+    /// 测量 job（不假成功）。
+    fn start_measure_job(
+        &self,
+        _inputs: &crate::calibration::measure_job::MeasureJobInputs,
+    ) -> Result<JobRecord, CalibrationError> {
+        Err(CalibrationError::not_wired(
+            "this calibration backend cannot run measure-only jobs (kind single_point_measure); it is not wired to a measurement tool",
+        ))
+    }
+
+    /// measure-only job 的输入回显（其他 kind/未知 job 返回 None）。
+    ///
+    /// 与 rt-host job 的 inputs_rt_host 分开：measure-only job 不读上传录音、也不碰 rt-host
+    /// 会话，只回显工程 id / channels / level_dbfs / sample_rate_hz（不编造值）。
+    fn measure_inputs(
+        &self,
+        _job_id: &str,
+    ) -> Option<crate::calibration::measure_job::MeasureJobInputs> {
+        None
+    }
+
     /// rt-host job 的会话输入回显（离线 job/未知 job 返回 None）。
     ///
     /// 存在的意义：JobInputs（离线字段）不适用于真实测量，detail 用这个字段如实回显
@@ -1071,6 +1114,30 @@ mod tests {
         assert_eq!(
             job_step_names(JOB_KIND_SINGLE_POINT_OFFLINE),
             OFFLINE_JOB_STEPS
+        );
+        // T97：只录测量的 kind 只有 3 步，且不含任何求解/编译步骤（不产 plan）。
+        assert_eq!(MEASURE_JOB_STEPS, ["validate", "measure", "bundle"]);
+        assert_eq!(
+            job_step_names(JOB_KIND_SINGLE_POINT_MEASURE),
+            MEASURE_JOB_STEPS
+        );
+        for step in job_step_names(JOB_KIND_SINGLE_POINT_MEASURE) {
+            assert!(
+                !matches!(*step, "quality_check" | "solve_g" | "compile"),
+                "measure-only steps must not contain {step}"
+            );
+        }
+        // 旧 kind 的步骤名一字不改（只增不改）。
+        assert_eq!(
+            job_step_names(JOB_KIND_SINGLE_POINT_RT_HOST),
+            [
+                "validate",
+                "sweep_capture",
+                "quality_check",
+                "solve_g",
+                "compile",
+                "bundle"
+            ]
         );
     }
 

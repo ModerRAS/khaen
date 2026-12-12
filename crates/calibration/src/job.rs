@@ -107,12 +107,20 @@ impl fmt::Display for JobId {
 ///   产出真实单点设计（design.json，verdict 恒 PREDICTED_ONLY），compile 把 rt-host cal_solve
 ///   写出的 plan 字节读回来做 sha256/ABI 校验并落成 `plan/plan.bin` + `compile/compile-report.json`。
 ///   job 自身**不 apply**（应用仍是用户显式两阶段控制面操作），也不报 PASS。
+/// - `SinglePointMeasure`（T97：只录测量数据）：真实测量 job 的**测量阶段单独拆出**的 kind。
+///   步骤 `validate -> sweep_capture -> bundle`：测量成功后把 rt-host 会话目录里的原始
+///   IR 字节（f32 小端）+ 元数据（采样率/点位数/时间戳/sha256）复制进**本 job 目录**的
+///   `ir/`（附 `ir/ir-index.json` 索引），bundle 只交还设备并汇总报告。它**不调
+///   cal_solve、不编译、不产 plan/design/quality 产物、不 apply**；后续的求解 job 直接读
+///   本 job 目录里的 IR 与索引，"测完再决定"因此有真实数据可用。旧 kind 的计划与行为不变
+///   （只增不改）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobKind {
     Full,
     Retest,
     SinglePointOffline,
     SinglePointRtHost,
+    SinglePointMeasure,
 }
 
 /// Full 的 stage 顺序（DEC §2.6 冻结）。
@@ -165,6 +173,17 @@ pub const SINGLE_POINT_RT_HOST_PLAN: [JobStage; 6] = [
     JobStage::Bundle,
 ];
 
+/// SinglePointMeasure 的 stage 顺序（T97/D-038：只录测量数据，不求解/不编译/不产 plan）。
+///
+/// `validate`（P08 显式可闻授权 + 工程 id/通道/电平/采样率校验）-> `measure`（调用外部
+/// 测量工具；工具自己独占设备、把采集 WAV + 元数据 + sha256 写进
+/// `projects/<id>/measurement/`，daemon 只做索引与校验，**不交接设备**：D-038 的测量不经过
+/// rt-host，也不经过 JobManager 的 SafeOutputController）-> `bundle`（复核工程根
+/// `manifest.sha256` + 写 report.json）。没有 quality_check/solve_g/compile：本 kind 不产
+/// design/plan/quality，也不 apply；旧 kind（SinglePointRtHost）的计划一字不改。
+pub const SINGLE_POINT_MEASURE_PLAN: [JobStage; 3] =
+    [JobStage::Validate, JobStage::Measure, JobStage::Bundle];
+
 impl JobKind {
     /// 机器名（REST 字段值）。
     pub const fn as_str(self) -> &'static str {
@@ -173,6 +192,7 @@ impl JobKind {
             JobKind::Retest => "retest",
             JobKind::SinglePointOffline => "single_point_offline",
             JobKind::SinglePointRtHost => "single_point_rt_host",
+            JobKind::SinglePointMeasure => "single_point_measure",
         }
     }
 
@@ -183,6 +203,7 @@ impl JobKind {
             "retest" => Some(JobKind::Retest),
             "single_point_offline" => Some(JobKind::SinglePointOffline),
             "single_point_rt_host" => Some(JobKind::SinglePointRtHost),
+            "single_point_measure" => Some(JobKind::SinglePointMeasure),
             _ => None,
         }
     }
@@ -194,6 +215,7 @@ impl JobKind {
             JobKind::Retest => &RETEST_PLAN,
             JobKind::SinglePointOffline => &SINGLE_POINT_OFFLINE_PLAN,
             JobKind::SinglePointRtHost => &SINGLE_POINT_RT_HOST_PLAN,
+            JobKind::SinglePointMeasure => &SINGLE_POINT_MEASURE_PLAN,
         }
     }
 }
@@ -213,6 +235,9 @@ pub enum JobStage {
     IndependentHoldout,
     /// 离线闭环 job：校验输入（方案/WAV/参数）。
     Validate,
+    /// measure-only job：调用外部测量工具录采集 WAV（工具自己独占设备；本 stage 不经过
+    /// JobManager 的设备交接，也不读 rt-host 内存里的测量结果）。
+    Measure,
     /// 离线闭环 job：电平→闭环判定之后无；本 stage 不用于 FULL/RETEST。
     Levels,
     /// 离线闭环 job：预测 vs 实测三态判定。
@@ -239,6 +264,7 @@ impl JobStage {
             JobStage::Remeasure => "remeasure",
             JobStage::IndependentHoldout => "independent_holdout",
             JobStage::Validate => "validate",
+            JobStage::Measure => "measure",
             JobStage::Levels => "levels",
             JobStage::ClosedLoop => "closed_loop",
             JobStage::Bundle => "bundle",
@@ -260,7 +286,11 @@ impl JobStage {
             JobStage::IndependentHoldout => 9,
             // 以下四个 stage 只属于 SinglePointOffline 计划，不在 FULL_PLAN 内；
             // 调度用 plan 位置（stage_pos），本函数仅 Full/Retest 的 DEC 语义，故给 0。
-            JobStage::Validate | JobStage::Levels | JobStage::ClosedLoop | JobStage::Bundle => 0,
+            JobStage::Validate
+            | JobStage::Measure
+            | JobStage::Levels
+            | JobStage::ClosedLoop
+            | JobStage::Bundle => 0,
         }
     }
 
@@ -271,6 +301,7 @@ impl JobStage {
         }
         match value {
             "validate" => Some(JobStage::Validate),
+            "measure" => Some(JobStage::Measure),
             "levels" => Some(JobStage::Levels),
             "closed_loop" => Some(JobStage::ClosedLoop),
             "bundle" => Some(JobStage::Bundle),
@@ -651,7 +682,10 @@ impl JobRequest {
             );
         }
         match self.kind {
-            JobKind::Full | JobKind::SinglePointOffline | JobKind::SinglePointRtHost => {
+            JobKind::Full
+            | JobKind::SinglePointOffline
+            | JobKind::SinglePointRtHost
+            | JobKind::SinglePointMeasure => {
                 if self.expected_applied_version.is_some() {
                     return Err("expected_applied_version is only valid for retest".to_string());
                 }
@@ -4174,6 +4208,70 @@ mod tests {
         // compile 只读 rt-host 写出的文件 + 写 job 产物，不交接设备。
         assert!(!JobStage::Compile.needs_calibration_device());
         assert!(!JobStage::Bundle.needs_calibration_device());
+    }
+
+    #[test]
+    fn single_point_measure_kind_is_additive_and_never_solves() {
+        // T97：测量阶段单独拆出的 kind。机器名/计划必须稳定，且**不含**任何求解/编译 stage：
+        // "测完再决定" 要求这个 job 只录数据（原始 IR + 元数据），不产 design/plan/quality。
+        assert_eq!(JobKind::SinglePointMeasure.as_str(), "single_point_measure");
+        assert_eq!(
+            JobKind::parse("single_point_measure"),
+            Some(JobKind::SinglePointMeasure)
+        );
+        assert_eq!(
+            JobKind::SinglePointMeasure.plan(),
+            &SINGLE_POINT_MEASURE_PLAN
+        );
+        let names: Vec<&str> = JobKind::SinglePointMeasure
+            .plan()
+            .iter()
+            .map(|stage| stage.as_str())
+            .collect();
+        assert_eq!(names, ["validate", "measure", "bundle"]);
+        // measure 是新增的独立 stage：不需要 JobManager 交接设备（D-038：工具自己独占设备）。
+        assert!(!JobStage::Measure.needs_calibration_device());
+        for stage in JobKind::SinglePointMeasure.plan() {
+            assert!(
+                !matches!(
+                    stage,
+                    JobStage::SolveG | JobStage::Compile | JobStage::QualityCheck
+                ),
+                "measure-only plan must not contain {stage:?}"
+            );
+        }
+        // 旧 kind 的计划一字不改（只增不改）。
+        assert_eq!(
+            JobKind::SinglePointRtHost
+                .plan()
+                .iter()
+                .map(|stage| stage.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "validate",
+                "sweep_capture",
+                "quality_check",
+                "solve_g",
+                "compile",
+                "bundle"
+            ]
+        );
+        // 真实测量会出声/采音：P08 显式授权仍然必须（不能靠更小的 plan 绕过）。
+        let mut request = rt_host_request(true);
+        request.kind = JobKind::SinglePointMeasure;
+        request
+            .validate()
+            .expect("measure-only job with explicit audible authorization is valid");
+        let mut unauthorized = request.clone();
+        unauthorized.audible_sweep_authorized = false;
+        let error = unauthorized
+            .validate()
+            .expect_err("measure-only job without audible authorization must be rejected");
+        assert!(error.contains("audible_sweep_authorized"), "{error}");
+        // expected_applied_version 仍然只属于 retest。
+        let mut retest_field = request.clone();
+        retest_field.expected_applied_version = Some("v1".to_string());
+        assert!(retest_field.validate().is_err());
     }
 
     fn wait_state(
