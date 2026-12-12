@@ -127,9 +127,17 @@ jobs:
           current="$(readlink -f /opt/khaen/current)"
           echo "current: ${current}"
           test -n "${current}"
+          sudo test -x "${current}/bin/khaen"
           sudo test -x "${current}/bin/khaen-daemon"
-          sudo test -x "${current}/bin/khaen-analyze"
-          # 发布包 12 个 bin 必须全部可执行；权限回归（tar/cp 丢 mode）会在这里暴露。
+          sudo test -x "${current}/bin/khaen-rt-host"
+          # 发布件只允许三个可执行（D-040）：多一个就是研发期工具混进了发布件。
+          bin_count="$(sudo find "${current}/bin" -maxdepth 1 -type f | wc -l)"
+          if [ "${bin_count}" != "3" ]; then
+            echo "release ships ${bin_count} executables, expected exactly 3:" >&2
+            sudo ls -l "${current}/bin" >&2
+            exit 1
+          fi
+          # 三个 bin 必须全部可执行；权限回归（tar/cp 丢 mode）会在这里暴露。
           for bin in "${current}"/bin/*; do
             if ! sudo test -x "${bin}"; then
               echo "package binary is not executable: ${bin}" >&2
