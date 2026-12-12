@@ -870,7 +870,21 @@ impl RtFile {
 }
 
 /// 读并校验 rt-host 状态文件；任何异常都只降级，不向调用方报错（handler 绝不 500）。
+///
+/// 新鲜度窗口固定为 [`FRESH_MS`]（2 s）。只有"这路数据源实时吗"本身就是结论的调用方
+/// （例如 `/api/status` 的 host_link.connected）该用它；状态文件是按
+/// `KHAEN_STATS_EVERY_BLOCKS`（默认 4000 块 ≈ 10.7 s @48k/128）周期落盘的，写盘周期比 2 s 长的
+/// 消费方必须改用 [`read_rt_status_with_window`] 并在调用点说明自己的窗口，否则正常文件会被
+/// 一直判成过期（AES67 输入缓冲快照就是这种情况，见 `crate::aes67`）。
 pub(crate) fn read_rt_status(path: &Path, now: SystemTime) -> RtFile {
+    read_rt_status_with_window(path, now, FRESH_MS)
+}
+
+/// 同 [`read_rt_status`]，但用调用方给的新鲜度窗口（毫秒）判定过期。
+///
+/// 为什么窗口是参数：它取决于数据源的写盘周期，是业务判断而不是文件格式的一部分；
+/// 该判断必须在调用点写明理由，所以这里不提供"0 = 用默认"这类暗默认。
+pub(crate) fn read_rt_status_with_window(path: &Path, now: SystemTime, fresh_ms: u64) -> RtFile {
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) => {
@@ -894,12 +908,12 @@ pub(crate) fn read_rt_status(path: &Path, now: SystemTime) -> RtFile {
         }
     };
     let age_ms = age_ms(mtime, now);
-    if age_ms > FRESH_MS {
+    if age_ms > fresh_ms {
         return RtFile::Invalid {
             mtime,
             age_ms,
             reason: format!(
-                "rt-host status file {} is stale: status_age_ms={age_ms} > {FRESH_MS}",
+                "rt-host status file {} is stale: status_age_ms={age_ms} > {fresh_ms}",
                 path.display()
             ),
         };

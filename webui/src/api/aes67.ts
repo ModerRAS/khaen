@@ -18,14 +18,20 @@ import type { ApiClient } from './client.ts'
 export const AES67_INPUT_SCHEMA = 'khaen-aes67-input/v1'
 /** SAP 发现响应 schema。 */
 export const AES67_SAP_SCHEMA = 'khaen-aes67-sap/v1'
+/** 输入缓冲（自适应抖动的实时状态）响应 schema。 */
+export const AES67_INPUT_BUFFERS_SCHEMA = 'khaen-aes67-input-buffers/v1'
 /** 路径。 */
 export const AES67_PATHS = {
   input: '/api/aes67/input',
+  inputBuffers: '/api/aes67/input-buffers',
   sap: '/api/aes67/sap'
 } as const
 
 /** 槽位来源：auto = 流内从 0 起、总线按流顺序拼接；explicit = 所有流都给出 map。 */
 export type Aes67SlotSource = 'auto' | 'explicit'
+
+/** 缓冲模式：fixed（每路自锚）或 adaptive（控制器按到达偏差调整目标）。 */
+export type Aes67BufferMode = 'fixed' | 'adaptive'
 
 /** 设置文件里的一路流。map 可选：缺省 = 自动分配（不能和显式 map 混用）。 */
 export interface Aes67StreamSettings {
@@ -35,6 +41,10 @@ export interface Aes67StreamSettings {
   channels: number
   map?: number[]
   jitter_frames?: number | null
+  /** 缓冲模式；缺省由后端当 fixed。 */
+  mode?: Aes67BufferMode | null
+  /** 目标缓冲延迟（毫秒，1.0–50.0）；缺省 = jitter_frames 或 rt-host 默认。 */
+  latency_ms?: number | null
   name?: string | null
 }
 
@@ -103,6 +113,8 @@ export interface Aes67PutReceipt {
   reason: string | null
   slot_source: Aes67SlotSource | null
   input_streams: Aes67InputStream[]
+  /** 加法块：每路缓冲设置写成了什么、数据面何时才认；旧 daemon 没有这块时为 null。 */
+  buffers: Aes67BufferSettingsReceipt | null
 }
 
 /** SAP 发现的单个会话（profile 来自 khaen_aoip_aes67::input_profile 的 to_json）。 */
@@ -179,8 +191,16 @@ function parseStream(value: unknown, index: number): Aes67StreamSettings {
     channels,
     ...(map === undefined ? {} : { map }),
     jitter_frames: jitter === null ? null : jitter,
+    // mode 只认 fixed/adaptive：后端保证取值合法，出现别的串按"未知"处理（不猜 fixed）。
+    mode: parseBufferMode(value.mode),
+    latency_ms: asNumber(value.latency_ms),
     name
   }
+}
+
+/** 后端上报的缓冲模式；缺省/未知一律 null（不把没报当成 fixed）。 */
+export function parseBufferMode(value: unknown): Aes67BufferMode | null {
+  return value === 'fixed' || value === 'adaptive' ? value : null
 }
 
 function parseSettings(value: unknown): Aes67InputSettings {
@@ -302,7 +322,8 @@ function parsePutReceipt(value: unknown): Aes67PutReceipt {
     restart: parseRestartReceipt(value.restart),
     reason: asString(value.reason),
     slot_source: parseSlotSource(value.slot_source),
-    input_streams: parseInputStreams(value.input_streams)
+    input_streams: parseInputStreams(value.input_streams),
+    buffers: parseBufferSettingsReceipt(value.buffers)
   }
 }
 
@@ -574,11 +595,272 @@ export function validateSettings(settings: Aes67InputSettings): Aes67Issue[] {
   return issues
 }
 
+/* ------------------------------------------------------- 输入缓冲 / 自适应 */
+
+/** 到达偏差探针（毫秒；负 = 早到）。 */
+export interface Aes67BufferProbe {
+  min_ms: number
+  max_ms: number
+  samples: number
+}
+
+/**
+ * 一次自适应调整。
+ *
+ * cause / deficit_frames / floor_frames 目前恒为 null：rt-host 状态文件只落
+ * before/after/reason/at_ns，它们的 *_reason 写明为什么没有（不许从 reason 反推 cause）。
+ * at_ns 是**单调钟**时刻，不是墙钟：只能用来算两条记录之间的先后/间隔。
+ */
+export interface Aes67BufferAdjustment {
+  before_frames: number | null
+  after_frames: number | null
+  reason: string | null
+  at_ns: number | null
+  cause: string | null
+  cause_reason: string | null
+  deficit_frames: number | null
+  deficit_frames_reason: string | null
+  floor_frames: number | null
+  floor_frames_reason: string | null
+}
+
+/** 每路缓冲的计数器（拿不到的为 null + *_reason）。 */
+export interface Aes67BufferCounters {
+  underruns: number | null
+  underruns_reason: string | null
+  underruns_after_decrease: number | null
+  underruns_after_decrease_reason: string | null
+  not_due: number | null
+  not_due_reason: string | null
+  skips: number | null
+  skips_reason: string | null
+}
+
+/** 一路输入缓冲的实时状态。 */
+export interface Aes67InputBuffer {
+  stream_id: string | null
+  stream_id_reason: string | null
+  mode: Aes67BufferMode | null
+  mode_reason: string | null
+  mode_source: 'default' | 'config' | null
+  mode_source_reason: string | null
+  target_ms: number | null
+  target_ms_reason: string | null
+  latency_frames: number | null
+  latency_frames_reason: string | null
+  starting: boolean | null
+  starting_reason: string | null
+  probe: Aes67BufferProbe | null
+  probe_reason: string | null
+  alignment: Record<string, unknown> | null
+  alignment_reason: string | null
+  adjustments: Aes67BufferAdjustment[] | null
+  adjustments_reason: string | null
+  adjustments_count: number | null
+  adjustments_count_reason: string | null
+  counters: Aes67BufferCounters
+  counters_reason: string | null
+  /** 逐字段缺失原因（路径 -> 原因），正常情况为空。 */
+  reasons: Record<string, string>
+}
+
+/** GET /api/aes67/input-buffers（恒 200；拿不到就 available=false + reason）。 */
+export interface Aes67InputBuffersSnapshot {
+  schema: string
+  available: boolean
+  source: string | null
+  path: string
+  status_at: string | null
+  status_age_ms: number | null
+  stale_after_ms: number | null
+  input_mode: string | null
+  reason: string | null
+  streams_reason: string | null
+  streams: Aes67InputBuffer[]
+  reasons: Record<string, string>
+}
+
+/** PUT 回执里每路缓冲设置的回显（配置推导值，不是运行态）。 */
+export interface Aes67BufferSettingStream {
+  index: number
+  group: string
+  port: number
+  name: string | null
+  mode: Aes67BufferMode | null
+  mode_source: 'default' | 'config' | null
+  latency_ms: number | null
+  jitter_frames: number | null
+  changed: { mode: boolean | null; latency_ms: boolean | null }
+}
+
+/** PUT 回执的 buffers 加法块：写成了什么 + 数据面何时才认。 */
+export interface Aes67BufferSettingsReceipt {
+  schema: string
+  applies_at: string
+  restart_required: boolean
+  reason: string | null
+  streams: Aes67BufferSettingStream[]
+}
+
+function asStringRecord(value: unknown): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!isRecord(value)) return out
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === 'string') out[key] = item
+  }
+  return out
+}
+
+function parseProbe(value: unknown): Aes67BufferProbe | null {
+  if (!isRecord(value)) return null
+  const min = asNumber(value.min_ms)
+  const max = asNumber(value.max_ms)
+  const samples = asNumber(value.samples)
+  if (min === null || max === null || samples === null) return null
+  return { min_ms: min, max_ms: max, samples }
+}
+
+function parseAdjustment(value: unknown): Aes67BufferAdjustment {
+  if (!isRecord(value)) {
+    return {
+      before_frames: null,
+      after_frames: null,
+      reason: null,
+      at_ns: null,
+      cause: null,
+      cause_reason: null,
+      deficit_frames: null,
+      deficit_frames_reason: null,
+      floor_frames: null,
+      floor_frames_reason: null
+    }
+  }
+  return {
+    before_frames: asNumber(value.before_frames),
+    after_frames: asNumber(value.after_frames),
+    reason: asString(value.reason),
+    at_ns: asNumber(value.at_ns),
+    cause: asString(value.cause),
+    cause_reason: asString(value.cause_reason),
+    deficit_frames: asNumber(value.deficit_frames),
+    deficit_frames_reason: asString(value.deficit_frames_reason),
+    floor_frames: asNumber(value.floor_frames),
+    floor_frames_reason: asString(value.floor_frames_reason)
+  }
+}
+
+function parseBufferCounters(value: unknown): Aes67BufferCounters {
+  const counters = isRecord(value) ? value : {}
+  return {
+    underruns: asNumber(counters.underruns),
+    underruns_reason: asString(counters.underruns_reason),
+    underruns_after_decrease: asNumber(counters.underruns_after_decrease),
+    underruns_after_decrease_reason: asString(counters.underruns_after_decrease_reason),
+    not_due: asNumber(counters.not_due),
+    not_due_reason: asString(counters.not_due_reason),
+    skips: asNumber(counters.skips),
+    skips_reason: asString(counters.skips_reason)
+  }
+}
+
+function parseInputBuffer(value: unknown, index: number): Aes67InputBuffer {
+  if (!isRecord(value)) {
+    throw new Error('aes67 input-buffers streams[' + index + '] is not an object')
+  }
+  const rawModeSource = asString(value.mode_source)
+  return {
+    stream_id: asString(value.stream_id),
+    stream_id_reason: asString(value.stream_id_reason),
+    mode: parseBufferMode(value.mode),
+    mode_reason: asString(value.mode_reason),
+    mode_source: rawModeSource === 'default' || rawModeSource === 'config' ? rawModeSource : null,
+    mode_source_reason: asString(value.mode_source_reason),
+    target_ms: asNumber(value.target_ms),
+    target_ms_reason: asString(value.target_ms_reason),
+    latency_frames: asNumber(value.latency_frames),
+    latency_frames_reason: asString(value.latency_frames_reason),
+    starting: asBoolean(value.starting),
+    starting_reason: asString(value.starting_reason),
+    probe: parseProbe(value.probe),
+    probe_reason: asString(value.probe_reason),
+    alignment: isRecord(value.alignment) ? value.alignment : null,
+    alignment_reason: asString(value.alignment_reason),
+    adjustments: Array.isArray(value.adjustments)
+      ? value.adjustments.map(parseAdjustment)
+      : null,
+    adjustments_reason: asString(value.adjustments_reason),
+    adjustments_count: asNumber(value.adjustments_count),
+    adjustments_count_reason: asString(value.adjustments_count_reason),
+    counters: parseBufferCounters(value.counters),
+    counters_reason: asString(value.counters_reason),
+    reasons: asStringRecord(value.reasons)
+  }
+}
+
+function parseInputBuffersSnapshot(value: unknown): Aes67InputBuffersSnapshot {
+  if (!isRecord(value)) {
+    throw new Error('aes67 input-buffers response is not an object')
+  }
+  const schema = asString(value.schema)
+  if (schema !== AES67_INPUT_BUFFERS_SCHEMA) {
+    throw new Error('unexpected aes67 input-buffers schema: ' + String(value.schema))
+  }
+  return {
+    schema,
+    available: asBoolean(value.available) === true,
+    source: asString(value.source),
+    path: asString(value.path) ?? '',
+    status_at: asString(value.status_at),
+    status_age_ms: asNumber(value.status_age_ms),
+    stale_after_ms: asNumber(value.stale_after_ms),
+    input_mode: asString(value.input_mode),
+    reason: asString(value.reason),
+    streams_reason: asString(value.streams_reason),
+    streams: Array.isArray(value.streams)
+      ? value.streams.map(parseInputBuffer)
+      : [],
+    reasons: asStringRecord(value.reasons)
+  }
+}
+
+function parseBufferSettingStream(value: unknown, index: number): Aes67BufferSettingStream {
+  if (!isRecord(value)) {
+    throw new Error('aes67 PUT buffers.streams[' + index + '] is not an object')
+  }
+  const rawSource = asString(value.mode_source)
+  const changed = isRecord(value.changed) ? value.changed : {}
+  return {
+    index: asNumber(value.index) ?? index,
+    group: asString(value.group) ?? '',
+    port: asNumber(value.port) ?? 0,
+    name: asString(value.name),
+    mode: parseBufferMode(value.mode),
+    mode_source: rawSource === 'default' || rawSource === 'config' ? rawSource : null,
+    latency_ms: asNumber(value.latency_ms),
+    jitter_frames: asNumber(value.jitter_frames),
+    changed: { mode: asBoolean(changed.mode), latency_ms: asBoolean(changed.latency_ms) }
+  }
+}
+
+function parseBufferSettingsReceipt(value: unknown): Aes67BufferSettingsReceipt | null {
+  if (!isRecord(value)) return null
+  return {
+    schema: asString(value.schema) ?? '',
+    applies_at: asString(value.applies_at) ?? '',
+    restart_required: asBoolean(value.restart_required) === true,
+    reason: asString(value.reason),
+    streams: Array.isArray(value.streams)
+      ? value.streams.map(parseBufferSettingStream)
+      : []
+  }
+}
+
 /** API 工厂（单测注入假 client）。 */
 export interface Aes67Api {
   getInput(): Promise<Aes67InputSnapshot>
   putInput(settings: Aes67InputSettings, apply: boolean): Promise<Aes67PutReceipt>
   getSap(): Promise<Aes67SapSnapshot>
+  getInputBuffers(): Promise<Aes67InputBuffersSnapshot>
 }
 
 /** 用共享 ApiClient 构造。 */
@@ -595,6 +877,10 @@ export function createAes67Api(client: ApiClient): Aes67Api {
     async getSap(): Promise<Aes67SapSnapshot> {
       const body = await client.get<unknown>(AES67_PATHS.sap)
       return parseSapSnapshot(body)
+    },
+    async getInputBuffers(): Promise<Aes67InputBuffersSnapshot> {
+      const body = await client.get<unknown>(AES67_PATHS.inputBuffers)
+      return parseInputBuffersSnapshot(body)
     }
   }
 }

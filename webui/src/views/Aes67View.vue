@@ -21,6 +21,8 @@ import {
   formatSlotRanges,
   reportedStreamSlots,
   validateSettings,
+  type Aes67BufferMode,
+  type Aes67InputBuffersSnapshot,
   type Aes67Issue,
   type Aes67InputSettings,
   type Aes67InputSnapshot,
@@ -29,6 +31,18 @@ import {
   type Aes67SapSnapshot,
   type Aes67StreamSettings
 } from '@/api/aes67.ts'
+import {
+  BUFFER_LATENCY_MAX_MS,
+  BUFFER_LATENCY_MIN_MS,
+  applyBufferEdit,
+  bufferRows,
+  bufferSectionState,
+  changedEdit,
+  editDirty,
+  latencyValid,
+  saveErrorInfo,
+  type BufferCell
+} from '@/components/aes67/bufferState.ts'
 import { ApiError } from '@/api/client'
 import { apiClient } from '@/stores/session.ts'
 import { refreshStatus, statusState } from '@/stores/status'
@@ -43,6 +57,16 @@ const loading = ref(false)
 const saving = ref(false)
 const sapLoading = ref(false)
 const error = ref<string | null>(null)
+
+// 输入缓冲（自适应抖动）：实时状态来自 GET /api/aes67/input-buffers，编辑草稿是设置文件字段。
+const buffers = ref<Aes67InputBuffersSnapshot | null>(null)
+const buffersLoading = ref(false)
+const bufferSaving = ref(false)
+const bufferSaveError = ref<string | null>(null)
+/** 最近一次保存的结果（"已保存，重启后生效"这类如实说明）。 */
+const bufferResult = ref<string | null>(null)
+/** 每路（按设置文件顺序）待保存的 mode/latency_ms。 */
+const bufferDrafts = ref<Array<{ mode: Aes67BufferMode; latencyMs: number | null }>>([])
 
 /** 编辑中的设置（深拷贝；不直接改 snapshot）。 */
 const draft = reactive<Aes67InputSettings>({ schema: AES67_INPUT_SCHEMA, streams: [] })
@@ -90,6 +114,7 @@ async function loadInput(): Promise<void> {
     if (!advancedSlots.value) {
       for (const stream of draft.streams) delete stream.map
     }
+    resetBufferDrafts()
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
@@ -114,11 +139,198 @@ async function loadSap(): Promise<void> {
   }
 }
 
+/* ------------------------------------------------- 输入缓冲 / 自适应（T311） */
+
+/** 实时缓冲快照：拿不到时后端给 available=false + 原因，界面照原因显示，不补 0。 */
+async function loadBuffers(): Promise<void> {
+  buffersLoading.value = true
+  try {
+    buffers.value = await api.getInputBuffers()
+  } catch (cause) {
+    // 端点本身恒 200；只有网络/会话问题会走到这里——同样必须显示原因，不静默。
+    const info = saveErrorInfo(cause)
+    buffers.value = {
+      schema: 'khaen-aes67-input-buffers/v1',
+      available: false,
+      source: null,
+      path: '',
+      status_at: null,
+      status_age_ms: null,
+      stale_after_ms: null,
+      input_mode: null,
+      reason: info.code !== null ? info.code + ' · ' + info.message : info.message,
+      streams_reason: null,
+      streams: [],
+      reasons: {}
+    }
+  } finally {
+    buffersLoading.value = false
+  }
+}
+
+/** 草稿 = 设置文件里的 mode/latency_ms（保存后可回读成新值）。 */
+function resetBufferDrafts(): void {
+  const streams = snapshot.value?.config?.streams ?? []
+  bufferDrafts.value = streams.map((stream) => ({
+    mode: stream.mode === 'adaptive' ? 'adaptive' : 'fixed',
+    latencyMs: stream.latency_ms ?? null
+  }))
+}
+
+/** 某一路的草稿是否与设置文件不同。 */
+function bufferDirty(settingsIndex: number | null): boolean {
+  if (settingsIndex === null) return false
+  const draft = bufferDrafts.value[settingsIndex]
+  if (draft === undefined) return false
+  return editDirty(snapshot.value?.config ?? null, settingsIndex, {
+    mode: draft.mode,
+    latencyMs: draft.latencyMs
+  })
+}
+
+const bufferAnyDirty = computed(() => bufferDrafts.value.some((_, index) => bufferDirty(index)))
+
+/** 草稿里的模式（没有草稿时按设置文件的缺省 fixed 显示）。 */
+function draftMode(settingsIndex: number | null): Aes67BufferMode {
+  if (settingsIndex === null) return 'fixed'
+  return bufferDrafts.value[settingsIndex]?.mode ?? 'fixed'
+}
+
+/** 草稿里的目标延迟（null = 不显式指定）。 */
+function draftLatency(settingsIndex: number | null): number | null {
+  if (settingsIndex === null) return null
+  return bufferDrafts.value[settingsIndex]?.latencyMs ?? null
+}
+
+function onBufferMode(settingsIndex: number | null, value: string | number | boolean | undefined): void {
+  if (settingsIndex === null) return
+  const draft = bufferDrafts.value[settingsIndex]
+  if (draft === undefined) return
+  draft.mode = value === 'adaptive' ? 'adaptive' : 'fixed'
+}
+
+function onBufferLatency(settingsIndex: number | null, value: number | null | undefined): void {
+  if (settingsIndex === null) return
+  const draft = bufferDrafts.value[settingsIndex]
+  if (draft === undefined) return
+  draft.latencyMs = value === undefined || value === null ? null : value
+}
+
+/** 保存缓冲设置：走既有 PUT /api/aes67/input（整份 config），apply=true 才会重启 rt-host。 */
+async function saveBuffers(apply: boolean): Promise<void> {
+  const current = snapshot.value
+  if (current === null || current.config === null) {
+    bufferSaveError.value = t('aes67Page.bufferNoSettings')
+    return
+  }
+  for (const draft of bufferDrafts.value) {
+    if (!latencyValid(draft.latencyMs)) {
+      bufferSaveError.value = t('aes67Page.bufferLatencyRange', {
+        min: BUFFER_LATENCY_MIN_MS,
+        max: BUFFER_LATENCY_MAX_MS
+      })
+      return
+    }
+  }
+  if (apply) {
+    try {
+      await ElMessageBox.confirm(
+        t('aes67Page.confirmRestart'),
+        t('aes67Page.confirmRestartTitle'),
+        { type: 'warning', confirmButtonText: t('aes67Page.confirm'), cancelButtonText: t('common.cancel') }
+      )
+    } catch {
+      return
+    }
+  }
+  let next = current.config
+  bufferDrafts.value.forEach((draft, settingsIndex) => {
+    // 只发真正改过的字段：未动的流不能被写成显式 mode:"fixed"（那会把 default 变成 config）。
+    const edit = changedEdit(current.config, settingsIndex, draft)
+    if (edit !== null) next = applyBufferEdit(next, settingsIndex, edit)
+  })
+  bufferSaving.value = true
+  bufferSaveError.value = null
+  bufferResult.value = null
+  try {
+    const result = await api.putInput(next, apply)
+    receipt.value = result
+    if (result.applied) {
+      bufferResult.value = t('aes67Page.applied')
+    } else if (result.saved && result.buffers?.restart_required !== false) {
+      bufferResult.value = t('aes67Page.bufferSaved')
+    }
+    if (result.saved) {
+      const readback = await api.getInput()
+      snapshot.value = readback
+      resetBufferDrafts()
+      void loadBuffers()
+    }
+    if (result.applied) {
+      ElMessage.success(t('aes67Page.applied'))
+    } else if (result.buffers?.restart_required === true) {
+      // 文件已写但数据面没重启：如实说"重启后生效"，不说"已生效"。
+      ElMessage.info(t('aes67Page.bufferSaved'))
+    } else if (result.ok) {
+      ElMessage.info(t('aes67Page.savedNotApplied'))
+    } else {
+      const detail = result.reason ?? t('aes67Page.applyFailed')
+      bufferSaveError.value = detail
+      ElMessage.error(detail)
+    }
+  } catch (cause) {
+    const info = saveErrorInfo(cause)
+    const text = info.code !== null ? info.code + ' · ' + info.message : info.message
+    bufferSaveError.value = text
+    ElMessage.error(t('aes67Page.bufferSaveFailed', { message: text }))
+  } finally {
+    bufferSaving.value = false
+  }
+}
+
+/** 单元格文案：value 直接显示、key 走 i18n、missing 显示"无数据"（原因放 title/旁边）。 */
+function cellLabel(cell: BufferCell): string {
+  if (cell.kind === 'value') return cell.text
+  if (cell.kind === 'key') return t(cell.key)
+  return t('aes67Page.bufferNotReported')
+}
+
+/** 缺失单元格的原因（有就显示，没有就 null；绝不用别的字段补）。 */
+function cellReason(cell: BufferCell): string | null {
+  return cell.kind === 'missing' ? cell.reason : null
+}
+
+/** 逐行：设置文件的流 +（按 stream_id 对齐的）实时状态；实时独有的流追加在后面。 */
+const bufferRowList = computed(() => bufferRows(buffers.value, snapshot.value?.config ?? null))
+
+/** 整块状态：不可用 / 空 / 有数据（不可用和"没有流"是两件事）。 */
+const bufferSection = computed(() => bufferSectionState(buffers.value))
+
+/** 整块不可用/为空的原因（有就显示，精确到后端原文）。 */
+const bufferSectionReason = computed<string | null>(() => {
+  const state = bufferSection.value
+  return state.kind === 'ok' ? null : state.reason
+})
+
+/** 保存按钮的禁用条件：保存中、没有设置文件、草稿里的延迟越界。 */
+const bufferSaveBlocked = computed(
+  () =>
+    bufferSaving.value ||
+    snapshot.value?.config == null ||
+    bufferDrafts.value.some((draft) => !latencyValid(draft.latencyMs))
+)
+
+/** 最近调整最多显示几条（rt-host 最多留 16 条，全铺开会把页面撑爆）。 */
+function visibleAdjustments(row: { adjustments: unknown[] }): number {
+  return Math.min(row.adjustments.length, 5)
+}
+
 onMounted(() => {
   // 采样率来自 /api/status：SDP 需要它，所以进页面就拉一次（不靠别的页面预热）
   void refreshStatus()
   void loadInput()
   void loadSap()
+  void loadBuffers()
 })
 
 function mapText(stream: Aes67StreamSettings): string {
@@ -985,6 +1197,195 @@ const applyDisabledReason = computed<string | null>(() => {
         <p v-if="sampleRate === null" class="k-small k-dim derive">{{ t('aes67Page.sdpNoRate') }}</p>
         <pre class="sdp k-mono">{{ sdpText === '' ? t('aes67Page.selectStream') : sdpText }}</pre>
       </div>
+    </section>
+
+    <section class="k-card buffer-card">
+      <div class="k-between">
+        <h3>
+          {{ t('aes67Page.bufferTitle') }}
+          <span v-if="buffers !== null && buffers.available" class="k-small k-dim count">
+            {{ t('aes67Page.streamCount', { count: buffers.streams.length }) }}
+          </span>
+        </h3>
+        <div class="k-row tools">
+          <RefreshButton :busy="buffersLoading" :label="t('aes67Page.bufferReload')" @click="loadBuffers" />
+        </div>
+      </div>
+      <p class="k-small k-dim">{{ t('aes67Page.bufferSubtitle') }}</p>
+      <p class="k-small k-dim">{{ t('aes67Page.bufferNote') }}</p>
+
+      <div class="k-between foot k-small k-dim">
+        <span class="k-mono">
+          {{ t('aes67Page.bufferSource') }}: {{ buffers === null || buffers.path.length === 0 ? t('aes67Page.unknown') : buffers.path }}
+        </span>
+        <span v-if="buffers !== null && buffers.status_age_ms !== null">
+          {{ t('aes67Page.bufferAge', { age: buffers.status_age_ms }) }}
+          <template v-if="buffers.stale_after_ms !== null">
+            · {{ t('aes67Page.bufferStaleHint', { ms: buffers.stale_after_ms }) }}
+          </template>
+        </span>
+        <span v-else>{{ t('aes67Page.bufferAgeUnknown') }}</span>
+      </div>
+
+      <p v-if="bufferSection.kind === 'unavailable'" class="banner banner--warn" role="status">
+        {{ t('aes67Page.bufferUnavailable') }}<template v-if="bufferSectionReason !== null">: {{ bufferSectionReason }}</template>
+        <template v-if="bufferRowList.length > 0"> · {{ t('aes67Page.bufferSettingsOnly') }}</template>
+      </p>
+      <p v-else-if="bufferSection.kind === 'empty'" class="banner banner--info" role="status">
+        {{ t('aes67Page.bufferEmpty') }}<template v-if="bufferSectionReason !== null">: {{ bufferSectionReason }}</template>
+      </p>
+      <el-alert v-if="bufferSaveError !== null" :title="bufferSaveError" type="error" show-icon :closable="false" />
+
+      <div class="table-scroll">
+        <table class="k-table buffers">
+          <thead>
+            <tr>
+              <th>{{ t('aes67Page.stream') }}</th>
+              <th>{{ t('aes67Page.bufferMode') }}</th>
+              <th>{{ t('aes67Page.bufferTarget') }}</th>
+              <th>{{ t('aes67Page.bufferFrames') }}</th>
+              <th>{{ t('aes67Page.bufferProbe') }}</th>
+              <th>{{ t('aes67Page.bufferAdjustmentsCount') }}</th>
+              <th>{{ t('aes67Page.bufferAdjustments') }}</th>
+              <th>{{ t('aes67Page.bufferUnderruns') }}</th>
+              <th>{{ t('aes67Page.bufferUnderrunsAfterDecrease') }}</th>
+              <th>{{ t('aes67Page.bufferAlignment') }}</th>
+              <th>{{ t('aes67Page.bufferConfigured') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in bufferRowList" :key="row.index" :class="{ 'buffer-pending': row.pendingRestart }">
+              <td>
+                <div>{{ row.label }}</div>
+                <div class="k-mono k-small" :class="{ 'k-dim': row.streamId === null }">
+                  {{ row.streamId ?? t('aes67Page.bufferNotReported') }}
+                </div>
+                <div v-if="row.live !== null && row.live.stream_id === null" class="k-small k-dim cell-reason">
+                  {{ row.live.stream_id_reason ?? t('aes67Page.bufferWhyUnknown') }}
+                </div>
+              </td>
+              <td>
+                <div :class="{ 'cell-missing': cellReason(row.modeCell) !== null }">{{ cellLabel(row.modeCell) }}</div>
+                <div class="k-small k-dim cell-reason">{{ cellReason(row.modeCell) ?? '' }}</div>
+                <div v-if="row.live !== null && row.live.mode_source !== null" class="k-small k-dim">
+                  {{ t('aes67Page.bufferModeSourceLabel') }}:
+                  {{ row.live.mode_source === 'config' ? t('aes67Page.bufferModeSourceConfig') : t('aes67Page.bufferModeSourceDefault') }}
+                </div>
+                <div v-if="row.pendingRestart" class="k-small pending-note">{{ t('aes67Page.bufferPendingRestart') }}</div>
+              </td>
+              <td>
+                <div :class="{ 'cell-missing': cellReason(row.targetCell) !== null }">{{ cellLabel(row.targetCell) }}</div>
+                <div v-if="cellReason(row.targetCell) !== null" class="k-small k-dim cell-reason">{{ cellReason(row.targetCell) }}</div>
+              </td>
+              <td>
+                <div :class="{ 'cell-missing': cellReason(row.framesCell) !== null }">{{ cellLabel(row.framesCell) }}</div>
+                <div v-if="cellReason(row.framesCell) !== null" class="k-small k-dim cell-reason">{{ cellReason(row.framesCell) }}</div>
+              </td>
+              <td>
+                <div :class="{ 'cell-missing': cellReason(row.probeCell) !== null }">{{ cellLabel(row.probeCell) }}</div>
+                <div v-if="cellReason(row.probeCell) !== null" class="k-small k-dim cell-reason">{{ cellReason(row.probeCell) }}</div>
+              </td>
+              <td>
+                <div :class="{ 'cell-missing': cellReason(row.adjustmentsCountCell) !== null }">{{ cellLabel(row.adjustmentsCountCell) }}</div>
+                <div v-if="row.startingCell.kind === 'key'" class="k-small k-dim">{{ t(row.startingCell.key) }}</div>
+                <div v-if="cellReason(row.adjustmentsCountCell) !== null" class="k-small k-dim cell-reason">{{ cellReason(row.adjustmentsCountCell) }}</div>
+              </td>
+              <td class="adjustments-cell">
+                <div v-if="row.adjustments.length === 0" class="k-small k-dim">
+                  {{ row.adjustmentsReason !== null ? t('aes67Page.bufferHistoryUnknown') : t('aes67Page.bufferHistoryEmpty') }}
+                </div>
+                <div
+                  v-for="item in row.adjustments.slice(0, visibleAdjustments(row))"
+                  :key="item.index"
+                  class="adj-line"
+                >
+                  <span class="adj-reason">
+                    {{ item.reasonRaw !== null && item.reasonKey === 'aes67Page.bufferAdjustReasonUnknown' ? item.reasonRaw : t(item.reasonKey) }}
+                  </span>
+                  <span class="k-mono"> {{ cellLabel(item.delta) }}</span>
+                  <span class="k-dim">
+                    · {{ t('aes67Page.bufferCause') }}: {{ cellLabel(item.cause) }}
+                    · {{ cellLabel(item.at) }}
+                  </span>
+                  <div v-if="item.cause.kind === 'missing' && item.cause.reason !== null" class="k-small k-dim cell-reason">
+                    {{ item.cause.reason }}
+                  </div>
+                </div>
+                <div v-if="row.adjustments.length > visibleAdjustments(row)" class="k-small k-dim">
+                  +{{ row.adjustments.length - visibleAdjustments(row) }}
+                </div>
+                <div v-if="row.adjustmentsReason !== null" class="k-small k-dim cell-reason">{{ row.adjustmentsReason }}</div>
+              </td>
+              <td>
+                <div :class="{ 'cell-missing': cellReason(row.underrunsCell) !== null }">{{ cellLabel(row.underrunsCell) }}</div>
+                <div v-if="cellReason(row.underrunsCell) !== null" class="k-small k-dim cell-reason">{{ cellReason(row.underrunsCell) }}</div>
+              </td>
+              <td>
+                <div :class="{ 'cell-missing': cellReason(row.underrunsAfterDecreaseCell) !== null }">{{ cellLabel(row.underrunsAfterDecreaseCell) }}</div>
+                <div v-if="cellReason(row.underrunsAfterDecreaseCell) !== null" class="k-small k-dim cell-reason">{{ cellReason(row.underrunsAfterDecreaseCell) }}</div>
+              </td>
+              <td>
+                <div :class="{ 'cell-missing': cellReason(row.alignmentCell) !== null }">{{ cellLabel(row.alignmentCell) }}</div>
+                <div v-if="cellReason(row.alignmentCell) !== null" class="k-small k-dim cell-reason">{{ cellReason(row.alignmentCell) }}</div>
+              </td>
+              <td class="buffer-edit">
+                <template v-if="row.settingsIndex !== null">
+                  <el-radio-group
+                    size="small"
+                    :model-value="draftMode(row.settingsIndex)"
+                    @update:model-value="(value: string | number | boolean | undefined) => onBufferMode(row.settingsIndex, value)"
+                  >
+                    <el-radio-button value="fixed">{{ t('aes67Page.bufferModeFixed') }}</el-radio-button>
+                    <el-radio-button value="adaptive">{{ t('aes67Page.bufferModeAdaptive') }}</el-radio-button>
+                  </el-radio-group>
+                  <el-input-number
+                    size="small"
+                    :min="BUFFER_LATENCY_MIN_MS"
+                    :max="BUFFER_LATENCY_MAX_MS"
+                    :step="0.5"
+                    :value="draftLatency(row.settingsIndex)"
+                    :placeholder="t('aes67Page.bufferLatencyPlaceholder')"
+                    controls-position="right"
+                    @update:model-value="(value: number | null | undefined) => onBufferLatency(row.settingsIndex, value)"
+                  />
+                  <div class="k-small k-dim">{{ t('aes67Page.bufferLatencyHint') }}</div>
+                  <div v-if="bufferDirty(row.settingsIndex)" class="k-small dirty-note">{{ t('aes67Page.bufferDirty') }}</div>
+                </template>
+                <span v-else class="k-small k-dim">{{ t('aes67Page.bufferLiveOnly') }}</span>
+              </td>
+            </tr>
+            <tr v-if="bufferRowList.length === 0">
+              <td colspan="11" class="k-dim">{{ t('aes67Page.bufferNoRows') }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div v-if="bufferRowList.some((row) => row.missingReasons.length > 0)" class="k-small k-dim missing-note">
+        {{ t('aes67Page.bufferMissingFields', { count: bufferRowList.reduce((sum, row) => sum + row.missingReasons.length, 0) }) }}
+      </div>
+      <div v-for="row in bufferRowList" :key="'missing-' + row.index">
+        <div v-for="item in row.missingReasons" :key="row.index + '-' + item.field" class="k-small k-dim missing-field">
+          <span class="k-mono">{{ item.field }}</span>: {{ item.reason }}
+        </div>
+      </div>
+
+      <div class="k-row actions buffer-actions">
+        <button class="k-btn primary" type="button" :disabled="bufferSaveBlocked" @click="saveBuffers(false)">
+          {{ bufferSaving ? t('aes67Page.bufferSaving') : t('aes67Page.bufferSave') }}
+        </button>
+        <button
+          class="k-btn ghost"
+          type="button"
+          :disabled="bufferSaveBlocked || !applyAllowed"
+          @click="saveBuffers(true)"
+        >
+          {{ t('aes67Page.saveAndRestart') }}
+        </button>
+        <span v-if="bufferAnyDirty" class="k-small k-dim">{{ t('aes67Page.bufferDirty') }}</span>
+        <span v-if="bufferResult !== null" class="k-small pending-note">{{ bufferResult }}</span>
+      </div>
+      <p class="k-small k-dim">{{ t('aes67Page.bufferRestartNote') }}</p>
     </section>
 
     <section class="k-card">
