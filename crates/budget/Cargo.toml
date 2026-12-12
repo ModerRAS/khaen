@@ -11,3 +11,9 @@ realfft = "3"
 
 [dev-dependencies]
 serde_json = "1"
+
+[[example]]
+# 同名 example（parity）在四个 crate 里会撞 target/debug/examples/parity，
+# 并行构建直接 LNK1104；显式给唯一产物名，文件路径保持不变。
+name = "budget-parity"
+path = "examples/parity.rs"
