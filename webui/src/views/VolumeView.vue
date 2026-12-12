@@ -21,6 +21,7 @@ import PageHeader from '@/components/PageHeader.vue'
 import PanelCard from '@/components/PanelCard.vue'
 import RefreshButton from '@/components/RefreshButton.vue'
 import { formatDaemonError } from '@/api/daemonError'
+import { apiClient } from '@/stores/session'
 import {
   VOLUME_DB_MAX,
   VOLUME_DB_MIN,
@@ -77,7 +78,7 @@ async function load(): Promise<void> {
   loading.value = true
   errorText.value = null
   try {
-    applySnapshot(await fetchVolume())
+    applySnapshot(await fetchVolume(apiClient))
   } catch (cause) {
     errorText.value = formatDaemonError(cause)
   } finally {
@@ -95,7 +96,7 @@ async function commitDb(): Promise<void> {
   busy.value = true
   errorText.value = null
   try {
-    const result = await putVolumeDb(target)
+    const result = await putVolumeDb(target, apiClient)
     applySnapshot(result)
     if (result.persisted === false && result.persistReason !== null) {
       errorText.value = result.persistReason
@@ -115,7 +116,7 @@ async function toggleMute(): Promise<void> {
   busy.value = true
   errorText.value = null
   try {
-    const result = await putVolumeMuted(!muted.value)
+    const result = await putVolumeMuted(!muted.value, apiClient)
     applySnapshot(result)
     ElMessage.success(t('volumeV2.muteApplied'))
   } catch (cause) {

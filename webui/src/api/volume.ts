@@ -123,7 +123,7 @@ export async function fetchVolume(client: ApiClient = new ApiClient()): Promise<
 /** 设置软件总音量（dB；daemon 会拒绝 [−60, 0] 之外的值）。 */
 export async function putVolumeDb(
   db: number,
-  client: ApiClient = new ApiClient()
+  client: ApiClient
 ): Promise<VolumeWriteResult> {
   const raw = await client.request<unknown>('PUT', VOLUME_PATH, { body: { db }, timeoutMs: 10000 })
   return parseWriteResult(raw)
@@ -132,7 +132,7 @@ export async function putVolumeDb(
 /** 设置静音开关（= 既有 program_mute，不另造状态）。 */
 export async function putVolumeMuted(
   muted: boolean,
-  client: ApiClient = new ApiClient()
+  client: ApiClient
 ): Promise<VolumeWriteResult> {
   const raw = await client.request<unknown>('PUT', VOLUME_PATH, { body: { muted }, timeoutMs: 10000 })
   return parseWriteResult(raw)

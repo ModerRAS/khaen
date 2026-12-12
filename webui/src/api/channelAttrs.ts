@@ -210,7 +210,7 @@ export interface ChannelAttrPatch {
 export async function putChannelAttrs(
   id: string,
   patch: ChannelAttrPatch,
-  client: ApiClient = new ApiClient()
+  client: ApiClient
 ): Promise<void> {
   await client.request<unknown>('PUT', CHANNELS_PATH + '/' + encodeURIComponent(id), {
     body: patch,
