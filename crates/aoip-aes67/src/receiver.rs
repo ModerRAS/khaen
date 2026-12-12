@@ -1,3 +1,14 @@
+//! ⚠️ **OBSOLETE — 不要在这里继续开发**（since 0.2.12）
+//!
+//! 现状：旧 AES67 UDP 接收端整条数据面（socket + IO 线程 + 抖动缓冲）；实际收包已由
+//! `crates/host/src/aes67_input.rs` 接管（RT、零分配）。
+//! 证据：grep `khaen_aoip_aes67::receiver` → 在 `crates/aoip-aes67/` 之外 0 命中（host/rt-host/daemon 都不用）。
+//! crate 内仍有非数据面类型引用：`src/http_sdp.rs:33`、`src/rtsp.rs:44` 用
+//! `receiver::{ReceiverConfig, ReceiverError}`（控制面模块，本次不动）。
+//! 处置：保留作参考实现，删除条件：先把这两个配置/错误类型从本模块解耦（抽到独立模块或改用 host 侧
+//! 配置），再与 jitter/sender 一并退役。
+//!
+//! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
 //! AES67 UDP 接收端（[IO]）：组播/单播 socket + 收包线程 + 抖动缓冲。
 //!
 //! 线程模型（1 IO 线程 + 1 consumer 线程，无锁 SPSC）：

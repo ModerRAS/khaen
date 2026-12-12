@@ -7,6 +7,9 @@
 //!
 //! 运行：\`cargo test -p khaen-aoip-aes67 --test zero_alloc -- --test-threads=1\`
 
+// 本测试回归的是 0.2.12 起标废弃的旧数据面（clock/jitter/rtp）：这是有意保留的冻结回归，不是新路径。
+#![allow(deprecated)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 

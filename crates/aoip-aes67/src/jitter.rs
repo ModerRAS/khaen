@@ -1,3 +1,13 @@
+//! ⚠️ **OBSOLETE — 不要在这里继续开发**（since 0.2.12）
+//!
+//! 现状：旧接收链路的预分配环形抖动缓冲（原子游标 SPSC）；host 侧抖动/环形逻辑已由
+//! `crates/host/src/aes67_input.rs` 接管（RT、零分配）。
+//! 证据：`crates/host/src/aes67_input.rs:120` 只在注释里写「参考 khaen-aoip-aes67::jitter 的原子游标 +
+//! 有效位图」；grep `khaen_aoip_aes67::jitter` → 在 `crates/aoip-aes67/` 之外 0 命中。
+//! 处置：保留作参考实现，删除条件：crate 内 capture/receiver/sender/latency 不再引用本模块的类型与
+//! 探针（见各文件 `#![allow(deprecated)]` 的理由），且 host 侧不再需要数值对照。
+//!
+//! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
 //! 抖动缓冲（**RT 核心**）：预分配固定帧环 + 绝对媒体帧号 + 原子游标 SPSC。
 //!
 //! 数据流：IO 线程（writer）把 RTP 序号/时间戳/L24 解码后写入环形样本区；RT/capture

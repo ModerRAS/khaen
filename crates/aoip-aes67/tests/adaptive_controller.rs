@@ -32,6 +32,9 @@
 //! 2. 死区只算一次 ⇒ 稳态落点从 2×死区（5.33 ms）回到 1×死区（2.67 ms），
 //!    上调门槛从「迟到 > 目标」（欠载之后）提前到「迟到 > 目标 − 死区」。
 
+// 本测试回归的是 0.2.12 起标废弃的旧数据面（clock/jitter/rtp）：冻结回归，不是新路径。
+#![allow(deprecated)]
+
 use khaen_aoip_aes67::clock::frames_to_ns;
 use khaen_aoip_aes67::group::{same_group, stream_group, StreamClock, UngroupedReason};
 use khaen_aoip_aes67::jitter::{self, BlockStatus, JitterConfig, JitterReader, JitterWriter};

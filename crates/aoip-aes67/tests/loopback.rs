@@ -9,6 +9,9 @@
 //!
 //! 全部离线：不打开声卡、不连板端、不启动 daemon；UDP 只走本机回环。
 
+// 本测试回归的是 0.2.12 起标废弃的旧接收链路（clock/jitter/receiver/rtp/sender）：冻结回归，不是新路径。
+#![allow(deprecated)]
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 

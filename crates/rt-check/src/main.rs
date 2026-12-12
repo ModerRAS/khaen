@@ -3,6 +3,9 @@
 //! 退出码：0 = PASS；1 = 检查失败；2 = 用法/未知命令；3 = 子命令尚未实现（有明确 owner）。
 //! 工具离线运行、无外部依赖、不参与 RT 路径。
 
+// 本 bin 是 0.2.12 起标废弃的 khaen-rt-check 的入口（整个 crate 未接线）；保留作参考，不是新路径。
+#![allow(deprecated)]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 

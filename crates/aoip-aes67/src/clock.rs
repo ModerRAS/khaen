@@ -1,3 +1,13 @@
+//! ⚠️ **OBSOLETE — 不要在这里继续开发**（since 0.2.12）
+//!
+//! 现状：媒体时钟抽象（`MediaClock`/`UsrvClock`/`MockClock`，`PtpPhcClock` 一直 NOT_WIRED）；
+//! RT/capture 路径已不再从本模块取时钟。
+//! 证据：grep `khaen_aoip_aes67::clock` → 在 `crates/aoip-aes67/` 之外 0 命中；host/rt-host/daemon 只用
+//! `latency`/`sdp`/`input_profile`/`sap`。
+//! 处置：保留作参考实现，删除条件：jitter/receiver/capture 退役；板端 PTP 时钟接线走 host 侧实现，
+//! 不要再往本模块加实现。
+//!
+//! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
 //! 媒体时钟接口（[NONRT] 接口 + RT 安全的读数实现）。
 //!
 //! AES67 媒体面时间基准 = PTP（IEEE 1588-2008），SDP `a=ts-refclk` 声明。

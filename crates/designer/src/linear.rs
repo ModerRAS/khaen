@@ -1,3 +1,13 @@
+//! ⚠️ **OBSOLETE — 不要在这里继续开发**（since 0.2.12）
+//!
+//! 现状：linear 家族设计 + 响应测量工具；家族本身已无任何生产调用方。
+//! 证据：`khaen_designer::linear` 在 crate 外 0 命中（src/tests 全仓 grep），唯一外部引用是本 crate 的冻结
+//! 数值测试 `tests/T10/*`（由 `tests/public_registration.rs` 注册）；crate 内 `src/crossover.rs:93` 仍引用
+//! `{group_delay_at, response_at, FreqResponse, WindowKind, MAGNITUDE_FLOOR}` 这 5 个测量项（非家族设计）。
+//! 处置：保留作参考实现，删除条件：先把这 5 个测量项抽到独立（非废弃）模块，再让 linear 家族与
+//! tests/T10 一起退役。**不要**在解耦前删除本模块（crossover 会编译失败）。
+//!
+//! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
 //! [NONRT] linear 相位 FIR 设计（WBS T10）—— T10 写域。
 //!
 //! 本模块**只**实现 linear 家族（常数群延迟 D=(L−1)/2 的有限窗设计），不把七家族藏进一个包：

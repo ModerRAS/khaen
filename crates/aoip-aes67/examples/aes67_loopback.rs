@@ -5,6 +5,9 @@
 // 输出一行 JSON：块数/帧数/通道/逐通道 RMS/主频（Goertzel）/抖动缓冲计数/接收端报告。
 // 生产发送端/CLI 不在本 crate 内；本示例只为 receiver 验收。
 
+// 本示例演示的是 0.2.12 起标废弃的旧接收链路：保留作参考，不是新路径。
+#![allow(deprecated)]
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 

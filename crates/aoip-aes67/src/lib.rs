@@ -37,23 +37,48 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_debug_implementations)]
+// 废弃标注（since 0.2.12，总表见 `docs/OBSOLETE.md`）：下面 5 个数据面模块（clock/jitter/receiver/rtp/sender）
+// 的收包、抖动缓冲与媒体时钟已被 `crates/host/src/aes67_input.rs` 接管（RT、零分配）。
+// 本 crate 内部仍有交叉引用（jitter↔clock↔rtp、capture/receiver/sender/latency，以及 http_sdp/rtsp 用的
+// ReceiverConfig/ReceiverError），所以在 crate 级静默；**外部消费者仍会收到 deprecation warning**——这正是要的信号。
+#![allow(deprecated)]
 
 pub mod capture;
+#[deprecated(
+    since = "0.2.12",
+    note = "旧数据面媒体时钟：收包/抖动已由 crates/host/src/aes67_input.rs 接管；仅作参考实现，见 docs/OBSOLETE.md"
+)]
 pub mod clock;
 pub mod group;
 pub mod http_sdp;
 pub mod iface;
 pub mod input_profile;
+#[deprecated(
+    since = "0.2.12",
+    note = "旧抖动缓冲：host 侧已有零分配环形实现，本模块仅作参考实现，见 docs/OBSOLETE.md"
+)]
 pub mod jitter;
 pub mod latency;
 pub mod listen;
 pub mod mdns;
+#[deprecated(
+    since = "0.2.12",
+    note = "旧 AES67 接收端：数据面已由 crates/host/src/aes67_input.rs 接管，见 docs/OBSOLETE.md"
+)]
 pub mod receiver;
+#[deprecated(
+    since = "0.2.12",
+    note = "旧 RTP/L24 解析：host 的 aes67_input 已自带等价实现，仅作参考实现，见 docs/OBSOLETE.md"
+)]
 pub mod rtp;
 pub mod rtsp;
 pub mod sap;
 pub mod sdp;
 pub mod sdp_write;
+#[deprecated(
+    since = "0.2.12",
+    note = "旧 loopback 发送端：只服务旧接收链路测试，见 docs/OBSOLETE.md"
+)]
 pub mod sender;
 
 mod sockopt;

@@ -1,3 +1,11 @@
+//! ⚠️ **OBSOLETE — 不要在这里继续开发**（since 0.2.12）
+//!
+//! 现状：apodizing 家族设计器，无任何生产调用方；只有本文件尾 `#[cfg(test)] include!` 的自注册测试。
+//! 证据：`khaen_designer::apodizing` 在 crate 外 0 命中；src 内 0 处 `crate::apodizing` 引用。
+//! 处置：保留作参考实现，删除条件：确认设计器家族不再需要 apodizing 参考实现；
+//! 运行期 host/calibration/daemon 从未使用本模块，删除不影响任何链路。
+//!
+//! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
 //! [NONRT] apodizing 低前振铃族 FIR 设计（WBS T35）—— T35 写域。
 //!
 //! 本模块**只**实现 apodizing 家族：可算目标（raised-cosine 幅度目标）+ 可算窗（Kaiser/Hann²）

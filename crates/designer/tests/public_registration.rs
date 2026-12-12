@@ -13,6 +13,9 @@
 // 属风格/数值改写建议（部分会改变 NaN/边界语义）；迁移期统一在 crate 级允许，避免为过 lint
 // 改动算术路径——行为回归由 tests/ 的冻结数值测试保护。理由与 mimo-design 迁移先例一致。
 #![allow(clippy::manual_range_contains, clippy::bool_assert_comparison)]
+// 本文件注册的 tests/T10/* 调用 khaen_designer::linear（0.2.12 起标废弃，属于参考实现的冻结数值回归）。
+// 这里显式静默是**有意**的：不是新路径，不要再往 T10 里加用例。总表见 docs/OBSOLETE.md。
+#![allow(deprecated)]
 #[path = "T10/linear_contract.rs"]
 mod t10_linear_contract;
 #[path = "T10/linear_dod.rs"]

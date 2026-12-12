@@ -1,0 +1,92 @@
+# 废弃实现总表（OBSOLETE）
+
+> 建立：2026-12-12（任务 **T320**）。**这些代码不删，只标注**——用户 2026-12-12 的决定：
+> 让后来的人一眼看出「这是旧路径，别再往里写」，同时保留作参考实现。
+> 本文是唯一入口：动任何一行之前先看该行「删除条件」。行数 = 文件行数（LF 计数，含注释与空行，
+> 取 0.2.12 标注前）。
+
+## 0. 标注方式（三处，缺一不可）
+
+1. **模块文档头**：每个被标文件第一行起就是
+   `⚠️ **OBSOLETE — 不要在这里继续开发**（since 0.2.12）` + 「现状 / 证据 / 处置（删除条件）」三段。
+2. **Rust 属性**：
+   - `khaen-aoip-aes67`、`khaen-designer`：在 `src/lib.rs` 的 `pub mod <name>;` 上加
+     `#[deprecated(since = "0.2.12", note = "…")]`；`deprecated` 会向下覆盖该模块内所有公共项。
+   - `khaen-rt-check`：整个 crate 未接线，用 **crate 级** `#![deprecated(…)]`（一次覆盖全部公共项，
+     等价于逐项标注，且不会随新加项漏标）。
+3. **crate 级静默**：`khaen-aoip-aes67` / `khaen-designer` 的 `lib.rs` 顶部有 `#![allow(deprecated)]`。
+   原因：本 crate 内部仍有交叉引用（见 §3），不加会让门禁 `-D warnings` 直接红。
+   **外部消费者不会被静默**——0.2.12 实测（拿 clippy 产出的 rlib 直接编译探针）：
+
+   ```text
+   warning: use of deprecated constant `khaen_aoip_aes67::rtp::RTP_VERSION`: 旧 RTP/L24 解析…
+   warning: use of deprecated constant `khaen_designer::linear::MAGNITUDE_FLOOR`: 设计期工具…
+   warning: use of deprecated constant `khaen_rt_check::TOOL_VERSION`: rt-check 从未接进 CI/门禁…
+   ```
+
+   `khaen-designer` 的 integration test `tests/public_registration.rs` 与 `khaen-rt-check` 的
+   bin/tests 也各加了 `#![allow(deprecated)]`（它们就是这些冻结回归自己的入口，不是新路径）。
+
+## 1. 总表
+
+| 路径 | 行数 | 为什么废弃 | 谁取代了它 / 为什么没人用 | 删除条件 | 标注日期 |
+| --- | ---: | --- | --- | --- | --- |
+| `crates/aoip-aes67/src/rtp.rs` | 379 | 数据面旧实现：RTP 头解析 + L24 打包/解包 | `crates/host/src/aes67_input.rs` 已自带等价解析（RT、零分配）；全仓 `khaen_aoip_aes67::rtp` 外部 0 命中 | host 不再需要逐行对照（或对照写进 host 测试），且本 crate 的 loopback / zero_alloc / adaptive_controller 测试不再回归 | 2026-12-12 |
+| `crates/aoip-aes67/src/jitter.rs` | 1741 | 数据面旧实现：预分配环形抖动缓冲 + 原子游标 SPSC | host 侧抖动/环形逻辑已在 `aes67_input.rs` 内实现（RT、零分配）；外部 0 命中 | crate 内 capture / receiver / sender / latency 不再引用其类型与探针，且 host 不再拿它做数值对照 | 2026-12-12 |
+| `crates/aoip-aes67/src/receiver.rs` | 1209 | 数据面旧实现：UDP socket + IO 线程 + 抖动缓冲整条接收链路 | `crates/host/src/aes67_input.rs`（RT、零分配）；外部 0 命中（host/rt-host/daemon 都不用） | 先把 `ReceiverConfig` / `ReceiverError` 从本模块解耦（`http_sdp.rs:33`、`rtsp.rs:44` 仍在用），再与 jitter/sender 一并退役 | 2026-12-12 |
+| `crates/aoip-aes67/src/sender.rs` | 351 | 只服务旧接收链路 loopback 测试的发送端（模块自述「生产发送端/CLI 不在本 crate 内」） | 生产发送端从来不在本 crate；外部 0 命中，仅 tests/loopback、examples/aes67_loopback、receiver 单测使用 | receiver 与 loopback 测试退役，且不再需要本机 loopback 载荷源 | 2026-12-12 |
+| `crates/aoip-aes67/src/clock.rs` | 270 | 媒体时钟旧抽象（`MediaClock`/`UsrvClock`/`MockClock`；`PtpPhcClock` 一直 NOT_WIRED） | RT/capture 路径已不再从这里取时钟；外部 0 命中 | jitter / receiver / capture 退役；板端 PTP 接线走 host 侧，不再回填本模块 | 2026-12-12 |
+| `crates/designer/src/linear.rs` | 1779 | 设计期工具：linear 家族设计，家族本身零生产调用方 | 家族设计无调用方；crate 外唯一引用是本 crate 冻结数值测试 `tests/T10/*`（经 `tests/public_registration.rs` 注册） | 先把 crossover 仍在用的 5 个测量项（见 §3）抽成独立模块，再让 linear 家族与 tests/T10 一起退役 | 2026-12-12 |
+| `crates/designer/src/min_fast.rs` | 1917 | 设计期工具，零生产调用方 | 无替代者，也从未接入运行期；只有本文件尾 `#[cfg(test)] include!` 的自注册测试 | 确认设计器家族不再需要 min_fast 参考实现（host/calibration/daemon 从未使用） | 2026-12-12 |
+| `crates/designer/src/min_slow.rs` | 2059 | 设计期工具，零生产调用方 | 同上 | 同上 | 2026-12-12 |
+| `crates/designer/src/apodizing.rs` | 2088 | 设计期工具，零生产调用方 | 同上 | 同上 | 2026-12-12 |
+| `crates/designer/src/brickwall.rs` | 1733 | 设计期工具，零生产调用方 | 同上 | 同上 | 2026-12-12 |
+| `crates/designer/src/nos.rs` | 1572 | 设计期工具，零生产调用方 | 同上 | 同上 | 2026-12-12 |
+| `crates/designer/src/report.rs` | 4573 | T55 家族独立报告器（数值 oracle），零生产调用方 | 报告产物已不被 calibration/daemon 消费；只有 T55 自注册测试 | 确认设计器家族不再需要独立 oracle（数值对照） | 2026-12-12 |
+| `crates/designer/src/corrected.rs` | 3087 | 设计期工具：corrected/lowdelay 显式幅相族，零生产调用方 | 外部唯一提及是 `crates/host/tests/mixed_phase_fir.rs:183` 的一行注释（`#[ignore]` 测试内说明文字，未编译引用） | 确认 host 混合相位 FIR 不需要「显式复数目标」参考实现 | 2026-12-12 |
+| `crates/rt-check/`（整个 crate：src 1713 + tests 230 + fixtures 109） | 2052 | 离线契约检查 CLI **从未接线**：CI 不跑 `rt-check forbid/drop-audit` | **没有替代者**：F-/D- 规则目前没有任何自动门禁在跑（见 §4） | 要么真正接进 CI（届时先去废弃标记），要么确认 RT 静态规则由 clippy/lint 覆盖后整 crate 删除 | 2026-12-12 |
+
+## 2. 复验命令（怀疑某条已过期就跑这三条）
+
+```bash
+# A 批：5 个数据面模块在 crate 外应 0 命中（期望：只有 crates/aoip-aes67/ 自己的 tests/examples）
+grep -rn "khaen_aoip_aes67::\(rtp\|jitter\|receiver\|sender\|clock\)" crates/
+
+# B 批：8 个 designer 模块在 crate 外应 0 命中（期望：只有 designer 自己的 tests/T10 与一条 host 注释）
+grep -rn "khaen_designer::\(linear\|min_fast\|min_slow\|apodizing\|brickwall\|nos\|report\|corrected\)" crates/
+
+# C 批：CI 里应 0 命中
+grep -rn "rt-check\|rt_check" .github/
+```
+
+## 3. 已知的 crate 内部残留依赖（**删之前必须先解耦**）
+
+| 残留引用 | 说明 |
+| --- | --- |
+| `crates/aoip-aes67/src/http_sdp.rs:33`、`src/rtsp.rs:44` | 控制面模块用 `receiver::{ReceiverConfig, ReceiverError}`。控制面本次不动，所以 receiver 不能直接删 |
+| `crates/aoip-aes67/src/capture.rs:12-13,172-174` | `CaptureBlockSource` 建立在 `clock` + `jitter` 之上（参考实现，本 crate 内部用） |
+| `crates/aoip-aes67/src/latency.rs:65,764` | latency 用 `jitter::ProbeWindow` 等（latency 本身**不**废弃，host 在用） |
+| `crates/designer/src/crossover.rs:93` | 在用的 crossover 引用 `linear::{group_delay_at, response_at, FreqResponse, WindowKind, MAGNITUDE_FLOOR}`——**这就是 linear 不能直接删的原因** |
+
+这些是 crate 内部依赖，不影响「外部 0 给用」的结论；crate 级 `#![allow(deprecated)]` 正是为它们加的。
+
+## 4. 当前后果（诚实记录，不是待办清单的许愿）
+
+`rt-check` 的 forbid / drop-audit 从未进 CI：RT 路径的「禁止符号扫描」「无 RT 析构类型审计」
+**现在没有任何自动检查在跑**。`crates/rt-check/tests/cli_smoke.rs:7` 声称「门禁对全仓的扫描由 CI
+以 `rt-check forbid --root crates` 单独执行」——**该步骤在 `.github/workflows/ci.yml` 里不存在**，
+属于 0.2.12 之前的陈旧声明，保留原文以便追溯，不要当成事实。
+
+## 5. 未标废弃的模块（防误伤）
+
+- `crates/aoip-aes67`：`capture` / `group` / `http_sdp` / `iface` / `input_profile` / `latency` /
+  `listen` / `mdns` / `rtsp` / `sap` / `sdp` / `sdp_write`（控制面与 host 在用的数据面配置）。
+- `crates/designer`：`crossover` / `modal_peq` / `targets` / `phase`——**这四个绝对不要标废弃**，
+  calibration / cal-tools / daemon / modal-design 都在用。
+
+## 6. 边界
+
+- 本次改动只有注释与属性：`git diff --numstat` 合计 **234 insertions(+), 0 deletions(-)**，26 个文件。
+- 门禁（0.2.12 本机 Windows）：`cargo fmt` / `cargo clippy --all-targets -D warnings` /
+  `cargo test` / `cargo check --workspace` 全绿。
+- Linux 专有行为（SCHED_FIFO、`/dev/ptp0` PHC）与真机链路仍是 NOT_RUN，与本次标注无关。

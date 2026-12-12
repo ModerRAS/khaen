@@ -1,3 +1,13 @@
+//! ⚠️ **OBSOLETE — 不要在这里继续开发**（since 0.2.12）
+//!
+//! 现状：RTP 头解析 + L24 解包的旧数据面实现；实际收包已由 `crates/host/src/aes67_input.rs`
+//! 接管（RT、零分配），host 侧自带等价解析，不再经本模块。
+//! 证据：`crates/host/src/aes67_input.rs:3298` 注释「与 khaen-aoip-aes67::rtp::Header::parse 行为一致」；
+//! grep `khaen_aoip_aes67::rtp` → 在 `crates/aoip-aes67/` 之外 0 命中。
+//! 处置：保留作参考实现，删除条件：host 侧不再需要「与本模块逐行对照」（或该对照写进 host 测试），
+//! 且本 crate 的 tests/{loopback,zero_alloc,adaptive_controller}.rs 不再回归本模块。
+//!
+//! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
 //! RTP（RFC 3550）头解析 + L24/24bit 线性解包/打包（**热路径零分配**）。
 //!
 //! AES67 媒体面：L24 = 24-bit linear packed，网络字节序（big-endian），通道交错。

@@ -1,3 +1,14 @@
+//! ⚠️ **OBSOLETE — 不要在这里继续开发**（since 0.2.12）
+//!
+//! 现状：corrected/lowdelay 显式幅相族设计器，无任何生产调用方；只有本文件尾 `#[cfg(test)] include!` 的
+//! `tests/T37` 自注册测试。
+//! 证据：`khaen_designer::corrected` 在 crate 外 0 命中；唯一提及是 `crates/host/tests/mixed_phase_fir.rs:183`
+//! 的一行注释（`#[ignore]` 测试内的说明文字，未编译引用，且 host 不依赖 khaen-designer）；
+//! src 内 0 处 `crate::corrected` 引用。
+//! 处置：保留作参考实现，删除条件：确认 host 混合相位 FIR 不需要「显式复数目标」参考实现，
+//! 且设计器家族不再需要 corrected。
+//!
+//! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
 //! [NONRT] corrected / lowdelay 显式幅相族 FIR 设计（WBS T37）—— T37 写域。
 //!
 //! 本模块只实现 corrected/lowdelay 家族（spec fir-toolbox v1.2-draft §3.6）：目标来自 T11

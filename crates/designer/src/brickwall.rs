@@ -1,3 +1,11 @@
+//! ⚠️ **OBSOLETE — 不要在这里继续开发**（since 0.2.12）
+//!
+//! 现状：brickwall 家族设计器，无任何生产调用方；只有本文件尾 `#[cfg(test)] include!` 的自注册测试。
+//! 证据：`khaen_designer::brickwall` 在 crate 外 0 命中；src 内 0 处 `crate::brickwall` 引用。
+//! 处置：保留作参考实现，删除条件：确认设计器家族不再需要 brickwall 参考实现；
+//! 运行期 host/calibration/daemon 从未使用本模块，删除不影响任何链路。
+//!
+//! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
 //! [NONRT] 有限 brickwall 近似族 FIR 设计（WBS T36）—— T36 写域。
 //!
 //! 本模块只实现 brickwall 家族（Kaiser 窗 sinc 有限近似 + 独立响应验证 + 预算拒绝），

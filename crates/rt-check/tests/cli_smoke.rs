@@ -6,6 +6,9 @@
 //!   但 v2 workspace 由多 agent 并行开发，跨 crate 扫描会把别人的在途状态耦合成本 crate 的
 //!   测试失败；门禁对全仓的扫描由 CI 以 `rt-check forbid --root crates` 单独执行，不放在单元测试里。
 
+// 本测试回归的是 0.2.12 起标废弃的 khaen-rt-check（整个 crate 未接线）；冻结回归，不是新路径。
+#![allow(deprecated)]
+
 use std::path::PathBuf;
 use std::process::Command;
 

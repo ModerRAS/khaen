@@ -1,3 +1,11 @@
+//! ⚠️ **OBSOLETE — 不要在这里继续开发**（since 0.2.12）
+//!
+//! 现状：仅供旧接收链路 loopback 测试用的发送端（本模块自述「生产发送端/CLI 不在本 crate 内」）。
+//! 证据：grep `khaen_aoip_aes67::sender` → 在 `crates/aoip-aes67/` 之外 0 命中；仅
+//! `tests/loopback.rs`、`examples/aes67_loopback.rs` 与本 crate `receiver.rs` 单测使用。
+//! 处置：保留作参考实现，删除条件：receiver 与 loopback 测试退役、且不再需要本机 loopback 载荷源。
+//!
+//! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
 //! 最小 Rust AES67 RTP/L24 **发送端**（离线 loopback 测试 + 手工 demo）。
 //!
 //! 只实现测试所需子集：单流、L24/48k、组播或单播、正弦/静音/任意交错样本、可变 ptime

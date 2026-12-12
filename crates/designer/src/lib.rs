@@ -31,16 +31,53 @@
     clippy::useless_format,
     clippy::vec_init_then_push
 )]
+// 废弃标注（since 0.2.12，总表见 `docs/OBSOLETE.md`）：8 个模块（7 个家族设计器 + 报告器）已无任何生产调用方，
+// 标 #[deprecated]；本 crate 内仍有交叉引用（crossover 用 linear 的测量工具、各模块尾 include! 的自注册测试），
+// 所以在 crate 级静默；**外部消费者仍会收到 deprecation warning**——这正是要的信号。
+// 在用的 crossover / modal_peq / targets / phase **不标废弃**。
+#![allow(deprecated)]
 
+#[deprecated(
+    since = "0.2.12",
+    note = "设计期工具，零生产调用方（0.2.12 前已无引用）；仅作参考实现，见 docs/OBSOLETE.md"
+)]
 pub mod apodizing;
+#[deprecated(
+    since = "0.2.12",
+    note = "设计期工具，零生产调用方（0.2.12 前已无引用）；仅作参考实现，见 docs/OBSOLETE.md"
+)]
 pub mod brickwall;
+#[deprecated(
+    since = "0.2.12",
+    note = "设计期工具，零生产调用方（0.2.12 前已无引用）；仅作参考实现，见 docs/OBSOLETE.md"
+)]
 pub mod corrected;
 pub mod crossover;
+#[deprecated(
+    since = "0.2.12",
+    note = "设计期工具：家族设计零调用方；crossover 仍用其 5 个测量项，见 docs/OBSOLETE.md"
+)]
 pub mod linear;
+#[deprecated(
+    since = "0.2.12",
+    note = "设计期工具，零生产调用方（0.2.12 前已无引用）；仅作参考实现，见 docs/OBSOLETE.md"
+)]
 pub mod min_fast;
+#[deprecated(
+    since = "0.2.12",
+    note = "设计期工具，零生产调用方（0.2.12 前已无引用）；仅作参考实现，见 docs/OBSOLETE.md"
+)]
 pub mod min_slow;
 pub mod modal_peq;
+#[deprecated(
+    since = "0.2.12",
+    note = "设计期工具，零生产调用方（0.2.12 前已无引用）；仅作参考实现，见 docs/OBSOLETE.md"
+)]
 pub mod nos;
 pub mod phase;
+#[deprecated(
+    since = "0.2.12",
+    note = "独立 oracle 报告器，零生产调用方；仅作数值对照参考，见 docs/OBSOLETE.md"
+)]
 pub mod report;
 pub mod targets;

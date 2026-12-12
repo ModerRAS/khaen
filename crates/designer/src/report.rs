@@ -1,3 +1,12 @@
+//! ⚠️ **OBSOLETE — 不要在这里继续开发**（since 0.2.12）
+//!
+//! 现状：七类家族的独立报告器（oracle），无任何生产调用方；只有本文件尾 `#[cfg(test)] include!` 的
+//! `tests/T55` 自注册测试，以及 crate 内与本文件互为对照的 `corrected`。
+//! 证据：`khaen_designer::report` 在 crate 外 0 命中；src 内 0 处 `crate::report` 引用。
+//! 处置：保留作参考实现，删除条件：确认设计器家族不再需要独立 oracle（数值对照）；
+//! 报告产物（T55）已不再被 calibration/daemon 消费。
+//!
+//! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
 //! T55 家族独立报告器：七类 FIR 预设家族 + nos 的独立 oracle、幅相/群延迟/前后振铃/支撑/预算报告。
 //!
 //! 归属：WBS T55 / task-96，owner rt-fir-reporter2；写域仅本文件 + crates/designer/tests/T55 +

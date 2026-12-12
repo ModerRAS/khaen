@@ -10,6 +10,9 @@
 //!
 //! 真机的 p2p / p95 采样与子窗口切分在 jitter 侧（第 2 步），本文件只喂统计值。
 
+// 用到 0.2.12 起标废弃的 jitter::ProbeWindow（旧数据面探针）；本测试是 latency 契约验收，不是新路径。
+#![allow(deprecated)]
+
 use khaen_aoip_aes67::jitter::ProbeWindow;
 use khaen_aoip_aes67::latency::{
     self, Controller, ControllerConfig, DrainDecision, DrainEvidence, Estimator, Reason,

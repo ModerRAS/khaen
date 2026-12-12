@@ -1,3 +1,18 @@
+//! ⚠️ **OBSOLETE — 不要在这里继续开发**（since 0.2.12）
+//!
+//! 现状：离线契约检查 CLI（ABI 布局 / forbid / drop-audit）**从未接线**——CI 只跑
+//! fmt / clippy / test，`rt-check forbid|drop-audit` 从来不在门禁里，所以 RT 路径的
+//! F-/D- 规则实际上没有任何自动检查在跑；本 crate 的测试只跑自带 fixture，不扫真实代码。
+//! 证据：grep `rt-check|rt_check` → `.github/` 0 命中；`.github/workflows/ci.yml:56-61` 只有
+//! Format/Clippy/Test 三步；`tests/cli_smoke.rs:7` 声称「门禁对全仓的扫描由 CI 以
+//! `rt-check forbid --root crates` 单独执行」——**该步骤在 ci.yml 里不存在**（陈旧声明）。
+//! 处置：保留代码（crate 级 `#![deprecated]`）；删除条件：要么把它真正接进 CI 并维护规则
+//! （此时先去废弃标记），要么确认 RT 静态规则不再需要（改由 clippy/lint 覆盖）后整 crate 删除。
+//!
+//! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
+//!
+//! ---
+//!
 //! KHAEN 离线契约检查工具（crate khaen-rt-check；bin rt-check）——WBS T06。
 //!
 //! 子命令（core-v1 §12.2）：
@@ -16,6 +31,14 @@
 //!   khaen-file-runner，该 crate 不在 v2 workspace 内，故本 crate 不迁入该子命令。
 //!
 //! 工具只在控制区/离线运行，允许分配；不参与 RT 路径。
+
+// crate 级废弃标记（since 0.2.12，总表见 `docs/OBSOLETE.md`）：整个 crate 未接线。任何外部使用者
+// （含本 crate 的 bin 与 tests）都会收到 deprecation warning；bin/tests 里显式 `#![allow(deprecated)]`，
+// 因为那两处就是这套检查工具自己的入口与 fixture 回归，不是新路径。
+#![deprecated(
+    since = "0.2.12",
+    note = "rt-check 从未接进 CI/门禁（见 docs/OBSOLETE.md）；保留代码作参考，不要在此继续开发"
+)]
 
 pub mod abi_layout;
 /// v1.1.2 ABI/RT 契约镜像（TODO(core)：core 提供 ABI/RT 类型后删除）。
