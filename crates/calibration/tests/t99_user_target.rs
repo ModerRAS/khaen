@@ -365,13 +365,16 @@ fn t99_builtin_flat_tilt10_sha256_lookup_unchanged() {
     let tilt10 = tilt10_builtin();
 
     // sha256 冻结：内置目标的 canonical points 哈希不得漂移（反查表就是它）。
+    // 2026-12-13 重新冻结一次：builtin_grid/tilt10 的 powf/log10 在 MSVC 与 glibc 上末位差 1 ulp，
+    // 导致同一内置目标在 Windows 与 Linux 上哈希不同（CI check 红）。修法是把生成值量化
+    // （频率 1e-6 Hz、幅度 1e-9 dB），哈希因此改变一次，但从此跨平台一致。
     assert_eq!(
         flat.target_sha256(),
-        "d11516f2e5cdd0c8803aa7cb139760ecbb9fc51cba995941e53dde14ecfe90c5"
+        "4fc4e47fdf5fa8bf12ff158c5f46dcb81cd4c1af12daaafbc89beb6092ed5637"
     );
     assert_eq!(
         tilt10.target_sha256(),
-        "1148dfe7c9c865cb98a77eb3604df21277868b6c156863dcc24be461a2cefade"
+        "5a3f94b9af1159ac8b31b82409877f7f7c54744baf621664048731005485c0ac"
     );
 
     let shape = prepare_target(&flat, FS, REFERENCE_FREQ_HZ).expect("flat target");

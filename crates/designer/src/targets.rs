@@ -3317,11 +3317,26 @@ pub fn builtin_grid() -> Vec<f64> {
     let step = 3.0 / (count as f64 - 1.0); // log10(20000/20)=3
     let mut grid = Vec::with_capacity(count);
     for index in 0..count {
-        grid.push(10f64.powf(20f64.log10() + step * index as f64));
+        // powf/log10 由各平台 libm 提供，末位可能差 1 ulp（MSVC vs glibc 实测就不同）；
+        // 内置目标要用 canonical sha256 反查，哈希必须跨平台一致，所以把网格量化到 1e-6 Hz。
+        // 1 ulp 在 20 kHz 处约 3.6e-12 Hz，量化后完全吸收；量化本身只做乘/除/round（IEEE 确定）。
+        grid.push(quantize_freq(
+            10f64.powf(20f64.log10() + step * index as f64),
+        ));
     }
     grid[0] = TILT10_LO_HZ;
     grid[count - 1] = TILT10_HI_HZ;
     grid
+}
+
+/// 频率量化到 1e-6 Hz：让内置目标的 canonical 哈希跨平台一致（见 [`builtin_grid`]）。
+fn quantize_freq(hz: f64) -> f64 {
+    (hz * 1e6).round() / 1e6
+}
+
+/// 幅度量化到 1e-9 dB：同上，吸收 log10 的跨平台末位差（1 ulp 在 1e-16 量级）。
+fn quantize_db(db: f64) -> f64 {
+    (db * 1e9).round() / 1e9
 }
 
 /// tilt10 幅度（§6.8：mag_db(f) = −(10/3)·log10(f/20)，20–20 kHz）。
@@ -3334,7 +3349,7 @@ pub fn tilt10_mag_db(freq_hz: f64) -> f64 {
     if freq_hz == TILT10_HI_HZ {
         return -10.0;
     }
-    -TILT10_DB_PER_DECADE * (freq_hz / TILT10_LO_HZ).log10()
+    quantize_db(-TILT10_DB_PER_DECADE * (freq_hz / TILT10_LO_HZ).log10())
 }
 
 /// 构造内置目标（flat = 默认；tilt10 = 用户口径）。
