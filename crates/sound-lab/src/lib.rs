@@ -31,6 +31,8 @@ pub mod design;
 pub mod dsp;
 pub mod io;
 pub mod metrics;
+pub mod bands;
+pub mod decay;
 pub mod music;
 pub mod report;
 

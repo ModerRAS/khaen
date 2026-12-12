@@ -73,6 +73,9 @@ fn run(args: &[String]) -> i32 {
         "measure" => cmd_measure(&args[1..]),
         "campaign" => cmd_campaign(&args[1..]),
         "music" => cmd_music(&args[1..]),
+        "decay" => cmd_decay(&args[1..]),
+        "banddecay" => cmd_banddecay(&args[1..]),
+        "music-ab" => cmd_music_ab(&args[1..]),
         "lab" => khaen_sound_lab::run(&args[1..]),
         "-h" | "--help" | "help" => {
             usage();
@@ -526,6 +529,230 @@ fn cmd_measure(args: &[String]) -> i32 {
     }
 }
 
+/// 用户要的那个实验，一条命令跑完：立体声渲染两版 → 放 + 录 → 逐带逐 kick 对比。
+///
+/// 为什么要合成一条（2026-12-12）：上午用 Bash 循环 + Python 做同样的事，
+/// 变量名写错连错 7 次、衰减算错一档。整条流程必须在二进制里，失败要明确报错。
+fn cmd_music_ab(args: &[String]) -> i32 {
+    let Some(inp) = opt(args, "--in") else {
+        eprintln!(
+            "用法: khaen-sound music-ab --in <立体声WAV> [--plants DIR] [--out DIR]
+       [--start 60] [--dur 60] [--peak-dbfs -52] [--drop 20] [--free-device]"
+        );
+        return 2;
+    };
+    let plants = opt(args, "--plants")
+        .unwrap_or("/var/lib/khaen-sound/lab/v1-linear-look100/plants")
+        .to_string();
+    let out = opt(args, "--out")
+        .unwrap_or("/tmp/khaen-music-ab")
+        .to_string();
+    let start_s = opt_f64(args, "--start", 60.0);
+    let dur_s = opt_f64(args, "--dur", 60.0);
+    let peak_dbfs = opt_f64(args, "--peak-dbfs", -52.0);
+    let drop_db = opt_f64(args, "--drop", 20.0);
+    let free_device = flag(args, "--free-device");
+    let _ = std::fs::create_dir_all(std::path::Path::new(&out).join("rec"));
+
+    let mut files = Vec::new();
+    for support in [false, true] {
+        let tag = if support { "on" } else { "off" };
+        let wav = format!("{out}/music_{tag}.wav");
+        match khaen_sound_lab::music::render(
+            std::path::Path::new(inp),
+            std::path::Path::new(&plants),
+            support,
+            start_s,
+            dur_s,
+            peak_dbfs,
+            100.0,
+            std::path::Path::new(&wav),
+        ) {
+            Ok(r) => println!(
+                "渲染 {}: {:.1} s，峰值 {:.1} dBFS",
+                tag, r.seconds, r.peak_dbfs
+            ),
+            Err(e) => {
+                eprintln!("渲染 {tag} 失败: {e}");
+                return 1;
+            }
+        }
+        files.push((tag.to_string(), wav));
+    }
+
+    if free_device {
+        println!("停 khaen-daemon / khaen-rt-host 让出 MOTU");
+        let _ = Command::new("systemctl")
+            .args(["stop", "khaen-daemon", "khaen-rt-host"])
+            .status();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+
+    let mut ok = true;
+    for (tag, wav) in &files {
+        println!("播放+录音 {tag}");
+        let sub: Vec<String> = vec![
+            "--wav".into(),
+            wav.clone(),
+            "--out".into(),
+            format!("{out}/rec"),
+            "--tag".into(),
+            format!("music-{tag}"),
+            "--lead".into(),
+            "1.0".into(),
+            "--tail".into(),
+            "4.0".into(),
+        ];
+        if cmd_measure(&sub) != 0 {
+            ok = false;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+
+    if free_device {
+        let _ = Command::new("systemctl")
+            .args(["start", "khaen-rt-host", "khaen-daemon"])
+            .status();
+    }
+
+    // 逐带对比：同一个 kick 在 OFF/ON 下的尾巴
+    let mut per: Vec<(String, Vec<khaen_sound_lab::bands::BandRow>)> = Vec::new();
+    for (tag, _) in &files {
+        let raw = format!("{out}/rec/music-{tag}_umik.raw");
+        match raw_mono(std::path::Path::new(&raw)) {
+            Ok(x) => per.push((
+                tag.clone(),
+                khaen_sound_lab::bands::analyse(&x, 48_000.0, drop_db),
+            )),
+            Err(e) => {
+                eprintln!("读不了 {raw}: {e}");
+                ok = false;
+            }
+        }
+    }
+    if per.len() == 2 {
+        println!(
+            "
+带Hz    OFF掉{:.0}dB   ON掉{:.0}dB    差(ms)   OFF事件/ON事件",
+            drop_db, drop_db
+        );
+        for (a, b) in per[0].1.iter().zip(per[1].1.iter()) {
+            println!(
+                "{:>6.0}  {:>10.0}  {:>9.0}  {:>8.0}   {}/{}",
+                a.center_hz,
+                a.t20_ms,
+                b.t20_ms,
+                a.t20_ms - b.t20_ms,
+                a.events,
+                b.events
+            );
+        }
+        println!(
+            "
+差为负 = 支援开后尾巴更短（鼓点更干净）"
+        );
+    }
+    if ok {
+        0
+    } else {
+        2
+    }
+}
+
+/// 逐频带、逐次 kick 的衰减时间：支援开没开，鼓点尾巴差多少（只读文件，不出声）。
+fn cmd_banddecay(args: &[String]) -> i32 {
+    let Some(raw) = opt(args, "--raw") else {
+        eprintln!("用法: khaen-sound banddecay --raw <录音.raw> [--drop 20]");
+        return 2;
+    };
+    let drop = opt_f64(args, "--drop", 20.0);
+    let x = match raw_mono(std::path::Path::new(raw)) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("读不了 {raw}: {e}");
+            return 2;
+        }
+    };
+    let rows = khaen_sound_lab::bands::analyse(&x, 48_000.0, drop);
+    println!(
+        "{:>7} {:>6} {:>12} {:>12} {:>12}",
+        "带Hz", "事件数", "峰值dB SPL", "中位电平", "掉20dB用时"
+    );
+    for r in rows {
+        println!(
+            "{:>7.0} {:>6} {:>12.1} {:>12.1} {:>10.0} ms",
+            r.center_hz, r.events, r.peak_spl, r.level_spl, r.t20_ms
+        );
+    }
+    0
+}
+
+/// 录音的带内余振衰减：停止发声后房间到底被按住了多少（只读文件，不出声）。
+fn cmd_decay(args: &[String]) -> i32 {
+    let Some(raw) = opt(args, "--raw") else {
+        eprintln!(
+            "用法: khaen-sound decay --raw <录音.raw> [--at <秒>] [--band 50 200] [--target-db 30]"
+        );
+        return 2;
+    };
+    let at = opt_f64(args, "--at", 0.0);
+    let band = (opt_f64(args, "--lo", 50.0), opt_f64(args, "--hi", 200.0));
+    let target = opt_f64(args, "--target-db", 30.0);
+    let x = match raw_mono(std::path::Path::new(raw)) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("读不了 {raw}: {e}");
+            return 2;
+        }
+    };
+    let x: Vec<f64> = if at > 0.0 {
+        let i0 = ((at * 48_000.0) as usize).min(x.len().saturating_sub(1));
+        x[i0..].to_vec()
+    } else {
+        x
+    };
+    if flag(args, "--profile") {
+        // 每 50 ms 一个窗，打印带内 RMS（dB SPL），用来看"声音到底在哪一刻停的、余振多长"。
+        let win = (0.05 * 48_000.0) as usize;
+        let bl = khaen_sound_lab::decay::band_limit_pub(&x, 48_000.0, band);
+        let mut i = 0;
+        while i + win <= bl.len() {
+            let rms = (bl[i..i + win].iter().map(|v| v * v).sum::<f64>() / win as f64).sqrt();
+            println!(
+                "{:7.2} s  {:7.1} dB SPL",
+                i as f64 / 48_000.0,
+                20.0 * rms.max(1e-300).log10() + 112.2 - 0.011
+            );
+            i += win;
+        }
+        return 0;
+    }
+    let r = khaen_sound_lab::decay::analyse(&x, 48_000.0, 0.0, band, target);
+    println!(
+        "带内 {:.0}–{:.0} Hz：EDC50 {:+.2} dB，EDT {:.1} ms，掉 {} dB 用时 {:.3} s，带内电平 {:.1} dB SPL",
+        r.band.0, r.band.1, r.edc50_db, r.edt_s * 1e3, target, r.t_30db_s, r.band_spl_db
+    );
+    0
+}
+
+/// 24 bit 小端裸录音 → 第 0 声道（单声道）。
+fn raw_mono(path: &std::path::Path) -> Result<Vec<f64>, String> {
+    let b = std::fs::read(path).map_err(|e| e.to_string())?;
+    let n = b.len() / 6;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let o = i * 6;
+        let u = (b[o] as u32) | ((b[o + 1] as u32) << 8) | ((b[o + 2] as u32) << 16);
+        let s = if u & 0x0080_0000 != 0 {
+            (u | 0xFF00_0000) as i32
+        } else {
+            u as i32
+        };
+        out.push(f64::from(s) / 8_388_608.0);
+    }
+    Ok(out)
+}
+
 /// 立体声音乐 → MIMO 五路 → 22 声道播放文件（只写文件，不出声）。
 fn cmd_music(args: &[String]) -> i32 {
     let Some(inp) = opt(args, "--in") else {
@@ -538,7 +765,8 @@ fn cmd_music(args: &[String]) -> i32 {
     let plants = opt(args, "--plants")
         .unwrap_or("/var/lib/khaen-sound/lab/v1-linear-look100/plants")
         .to_string();
-    let support = !matches!(opt(args, "--support"), Some(v) if v.trim().eq_ignore_ascii_case("off"));
+    let support =
+        !matches!(opt(args, "--support"), Some(v) if v.trim().eq_ignore_ascii_case("off"));
     let start_s = opt_f64(args, "--start", 0.0);
     let dur_s = opt_f64(args, "--dur", 60.0);
     let peak_dbfs = opt_f64(args, "--peak-dbfs", -52.0);
@@ -558,8 +786,14 @@ fn cmd_music(args: &[String]) -> i32 {
         std::path::Path::new(&out),
     ) {
         Ok(r) => {
-            println!("music: {} 秒，峰值 {:.1} dBFS（目标 {:.1}），support={}", r.seconds, r.peak_dbfs, peak_dbfs, tag);
-            println!("  滤波器长度 {} 抽头 / 前视 {} ms", r.filter_len, r.lookahead_ms);
+            println!(
+                "music: {} 秒，峰值 {:.1} dBFS（目标 {:.1}），support={}",
+                r.seconds, r.peak_dbfs, peak_dbfs, tag
+            );
+            println!(
+                "  滤波器长度 {} 抽头 / 前视 {} ms",
+                r.filter_len, r.lookahead_ms
+            );
             for (j, pk) in r.lane_peak_dbfs.iter().enumerate() {
                 println!("  路 {j}: 峰值 {pk:.1} dBFS");
             }
