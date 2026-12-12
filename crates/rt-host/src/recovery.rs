@@ -217,6 +217,12 @@ pub struct LoopOptions {
     pub run_seconds: u64,
     /// 每 N 块打印统计并落状态文件（0 = 不打印）。
     pub stats_every: u64,
+    /// 每路输入 mode 的来源（`default` = 设置文件没写 mode、按缺省 adaptive 跑；
+    /// `config` = 显式写了）。与输入表同序；旧测试入口不给（空）= 保留引擎快照原值。
+    ///
+    /// 为什么状态落盘需要它：引擎快照只说 mode=fixed/adaptive，说不出"这是缺省还是用户
+    /// 配的"；而 `input_buffers[].mode_source` 的契约就是回答后者。
+    pub input_mode_sources: Vec<&'static str>,
 }
 
 /// 块路径错误分类：true = 输出设备不可用（可恢复：关设备、进入 absent、退避重开）。
@@ -294,7 +300,7 @@ fn persist_status<P: PcmOutput>(
     // （Runtime::reconfigure → Aes67InputBus::new），缓存启动时的 Arc 会把状态冻结在重配前。
     let input_ids = input_stream_ids(runtime.config());
     let cells = adaptive_snapshot_cells(runtime);
-    let views = input_buffer_views(&cells);
+    let views = input_buffer_views(&cells, &options.input_mode_sources);
     // T342：到达形态快照（只读累计值；与 input_streams 同序）。
     let gaps = runtime.rx_gap_stats();
     let input_buffers = InputBuffersStatus {
@@ -368,8 +374,9 @@ fn enqueue_status<P: PcmOutput>(
     let cells = adaptive_snapshot_cells(runtime);
     // T342：到达形态是纯累计值，块线程只做一次拷贝（与 views 同样在写盘线程里渲染）。
     let gaps = runtime.rx_gap_stats();
+    let mode_sources = options.input_mode_sources.clone();
     let job: StatusJob = Box::new(move || {
-        let views = input_buffer_views(&cells);
+        let views = input_buffer_views(&cells, &mode_sources);
         let input_buffers = InputBuffersStatus {
             ids: &input_ids,
             views: &views,
@@ -1050,6 +1057,7 @@ mod tests {
             status_file: None,
             run_seconds: 1,
             stats_every: 0,
+            input_mode_sources: Vec::new(),
         };
         let mut pacer = TestPacer::default();
         let (exit, lifecycle) = drive_loop(&mut runtime, &options, &mut pacer);
@@ -1123,6 +1131,7 @@ mod tests {
             status_file: None,
             run_seconds: 1,
             stats_every: 0,
+            input_mode_sources: Vec::new(),
         };
         let mut pacer = TestPacer::default();
 
@@ -1201,6 +1210,7 @@ mod tests {
             status_file: None,
             run_seconds: 1,
             stats_every: 0,
+            input_mode_sources: Vec::new(),
         };
         let mut pacer = TestPacer::default();
 
@@ -1310,6 +1320,7 @@ mod tests {
             status_file: None,
             run_seconds: 1,
             stats_every: 0,
+            input_mode_sources: Vec::new(),
         };
         // 这段测试音要真实经过时间（看门狗按墙钟 5 ms 轮询 progress）：用真实节拍器跑 1 s，
         // 逻辑节拍器会让 375 块在几毫秒内跑完，看门狗来不及在块循环停止前收尾。

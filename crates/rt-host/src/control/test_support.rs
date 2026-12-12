@@ -549,6 +549,8 @@ impl Harness {
             config,
             probe: Arc::new(FakeProbe::new(probe)),
             input_source: None,
+            // 兼容路径（旧口径）：不给来源，channels_status 退回由 config.adaptive 推导。
+            input_mode_sources: None,
         });
         let loop_target = Arc::clone(&target);
         let loop_snapshot = Arc::clone(&snapshot);

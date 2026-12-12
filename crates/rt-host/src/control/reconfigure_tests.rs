@@ -211,33 +211,43 @@ fn channels_status_reports_startup_input_streams() {
     );
 }
 
-/// T311：channels_status 的每流条带出缓冲模式（fixed 缺省 / adaptive 显式），
-/// 与状态文件 input_buffers[].mode 同口径；模式来自配置，不是猜的。
+/// T311/T311e：channels_status 的每流条带出缓冲模式与**来源**。
+///
+/// T311e 起缺省模式是 adaptive，所以 `mode_source` 不能再由 `config.adaptive` 推导：
+/// 缺省开的 adaptive 必须说成 default，只有设置文件显式写了才是 config。
 #[test]
-fn channels_status_reports_buffer_mode_from_config() {
-    let single = ChannelsState::new(
-        fake_runtime_config(),
-        None,
-        Arc::new(FakeProbe::new(FakeProbeState::default())),
-        shared_tracker(),
-        AdmissionLimits::default(),
-    );
-    let status = single.status_json(None);
-    assert_eq!(status["input_streams"][0]["mode"], json!("fixed"));
-    assert_eq!(status["input_streams"][0]["mode_source"], json!("default"));
+fn channels_status_reports_buffer_mode_and_source_from_startup_config() {
+    fn status_with(adaptive: bool, sources: Vec<&'static str>) -> serde_json::Value {
+        let mut config = fake_runtime_config();
+        config.input.adaptive = adaptive;
+        ChannelsState::new(
+            config,
+            None,
+            Arc::new(FakeProbe::new(FakeProbeState::default())),
+            shared_tracker(),
+            AdmissionLimits::default(),
+        )
+        .with_input_mode_sources(sources)
+        .status_json(None)
+    }
 
-    let mut config = fake_runtime_config();
-    config.input.adaptive = true;
-    let adaptive = ChannelsState::new(
-        config,
-        None,
-        Arc::new(FakeProbe::new(FakeProbeState::default())),
-        shared_tracker(),
-        AdmissionLimits::default(),
+    // 设置文件没写 mode：跑缺省 adaptive，来源如实标 default（不是"你配的"）。
+    let defaulted = status_with(true, vec!["default"]);
+    assert_eq!(defaulted["input_streams"][0]["mode"], json!("adaptive"));
+    assert_eq!(
+        defaulted["input_streams"][0]["mode_source"],
+        json!("default")
     );
-    let status = adaptive.status_json(None);
-    assert_eq!(status["input_streams"][0]["mode"], json!("adaptive"));
-    assert_eq!(status["input_streams"][0]["mode_source"], json!("config"));
+
+    // 设置文件显式写 mode:"adaptive"：同样是 adaptive，但来源是 config。
+    let explicit = status_with(true, vec!["config"]);
+    assert_eq!(explicit["input_streams"][0]["mode"], json!("adaptive"));
+    assert_eq!(explicit["input_streams"][0]["mode_source"], json!("config"));
+
+    // 用户显式写 mode:"fixed"（回退路径必须保留）：fixed + config。
+    let fixed = status_with(false, vec!["config"]);
+    assert_eq!(fixed["input_streams"][0]["mode"], json!("fixed"));
+    assert_eq!(fixed["input_streams"][0]["mode_source"], json!("config"));
 }
 
 #[test]
@@ -900,6 +910,7 @@ fn channels_commit_ack_lost_stays_busy_then_reconciles_instead_of_reapplying() {
             config: fake_runtime_config(),
             probe: Arc::new(FakeProbe::new(FakeProbeState::default())),
             input_source: None,
+            input_mode_sources: None,
         }),
         reconfigure: Some(Arc::clone(&tracker)),
     });

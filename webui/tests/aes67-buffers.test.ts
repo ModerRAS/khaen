@@ -171,10 +171,35 @@ test('a configured stream without live data still renders rows (settings-only) a
   assert.equal(rows[0].live, null)
   assert.equal(rows[0].settingsIndex, 0)
   assert.equal(rows[1].configuredMode, 'adaptive')
+  assert.equal(rows[1].modeExplicit, true, '设置文件写了 mode ⇒ 不是缺省值')
   for (const row of rows) {
     assert.equal(cellKind(row.probeCell), 'missing')
     assert.equal(row.pendingRestart, false)
   }
+})
+
+test('a stream without an explicit mode is adaptive by default (and says so)', () => {
+  // 设置文件里没写 mode：生效模式是缺省 adaptive，且必须标"非显式"（界面要说明默认值）。
+  const settings = settingsOf([undefined])
+  const rows = bufferRows(
+    snapshotOf([liveStream({ mode: 'adaptive', mode_source: 'default' })]),
+    settings
+  )
+  assert.equal(rows[0].configuredMode, 'adaptive', '缺省模式是 adaptive，不是 fixed')
+  assert.equal(rows[0].modeExplicit, false, '没写 mode ⇒ 界面必须说明这是默认值')
+  // 实时快照的 mode_source=default 含义与上面一致（跑的是缺省值）。
+  assert.equal(rows[0].live?.mode_source, 'default')
+  assert.equal(rows[0].pendingRestart, false)
+
+  // 实时还是 fixed、保存的是缺省 adaptive：说明 rt-host 没重读设置文件 → 等重启。
+  const stale = bufferRows(snapshotOf([liveStream({ mode: 'fixed', mode_source: 'config' })]), settings)
+  assert.equal(stale[0].pendingRestart, true)
+
+  // 切换控件保持可用：改 fixed 是真改动（会写出显式 mode），改回 adaptive 则不是。
+  assert.deepEqual(changedEdit(settings, 0, { mode: 'fixed', latencyMs: null }), { mode: 'fixed' })
+  assert.equal(editDirty(settings, 0, { mode: 'fixed' }), true)
+  assert.equal(editDirty(settings, 0, { mode: 'adaptive' }), false)
+  assert.equal(changedEdit(settings, 0, { mode: 'adaptive', latencyMs: null }), null)
 })
 
 /* --------------------------------------------------------------- 调整记录 */
@@ -365,6 +390,12 @@ test('applyBufferEdit only touches the edited stream and keeps the rest byte-ide
   assert.equal(editDirty(settings, 0, { mode: 'fixed' }), false)
   assert.equal(editDirty(settings, 1, { latencyMs: 8 }), true)
 
+  // 缺省（没写 mode）的流：生效模式就是 adaptive，所以"草稿 adaptive"不是改动；
+  // 只有真的切到 fixed 才算（T311e：缺省从 fixed 改成 adaptive）。
+  const defaulted = settingsOf([undefined])
+  assert.equal(editDirty(defaulted, 0, { mode: 'adaptive' }), false)
+  assert.equal(editDirty(defaulted, 0, { mode: 'fixed' }), true)
+
   // 清空 latency_ms = 交回 jitter_frames/默认
   const cleared = applyBufferEdit(next, 0, { latencyMs: null })
   assert.equal(cleared.streams[0].latency_ms, null)
@@ -373,9 +404,12 @@ test('applyBufferEdit only touches the edited stream and keeps the rest byte-ide
 
 test('changedEdit sends only the fields the user actually changed', () => {
   const settings = settingsOf(['fixed', undefined])
-  // 没动过的流：不产生编辑（否则会把 default 写成显式 fixed）
+  // 显式 fixed 的流没动：不产生编辑。
   assert.equal(changedEdit(settings, 0, { mode: 'fixed', latencyMs: null }), null)
-  assert.equal(changedEdit(settings, 1, { mode: 'fixed', latencyMs: null }), null)
+  // 没写 mode 的流生效模式是缺省 adaptive：草稿 adaptive 不产生编辑（否则会把
+  // default 悄悄写成显式 adaptive，让 mode_source 变成 config）；切到 fixed 才是改动。
+  assert.equal(changedEdit(settings, 1, { mode: 'adaptive', latencyMs: null }), null)
+  assert.deepEqual(changedEdit(settings, 1, { mode: 'fixed', latencyMs: null }), { mode: 'fixed' })
   // 只改模式：不再捎带 latency_ms
   assert.deepEqual(changedEdit(settings, 0, { mode: 'adaptive', latencyMs: null }), { mode: 'adaptive' })
   // 只改延迟：不再捎带 mode
@@ -466,6 +500,53 @@ test('the mode toggle puts the whole config with mode + latency_ms into PUT /api
   assert.equal(receipt.buffers?.restart_required, true)
   assert.equal(receipt.buffers?.applies_at, 'rt-host restart')
   assert.match(String(receipt.buffers?.reason), /startup/)
+})
+
+test('toggling a stream that runs on the default mode writes an explicit mode into PUT', async () => {
+  const calls: Array<{ path: string; body: unknown }> = []
+  const client = {
+    get: async () => {
+      throw new Error('not used')
+    },
+    put: async (path: string, body: unknown) => {
+      calls.push({ path, body })
+      return {
+        schema: AES67_INPUT_SCHEMA,
+        ok: true,
+        saved: true,
+        changed: true,
+        requested_apply: false,
+        applied: false,
+        path: '/var/lib/khaen/aes67-input.json',
+        sha256: 'b'.repeat(64),
+        config: { schema: AES67_INPUT_SCHEMA, streams: [] },
+        validation: { ok: true, errors: [] },
+        restart: null,
+        reason: 'apply=false: settings saved; restart rt-host to load them',
+        slot_source: null,
+        input_streams: [],
+        buffers: null
+      }
+    }
+  } as unknown as ApiClient
+
+  // 两路都**没写 mode**（跑缺省 adaptive）：只把第一路切成显式 fixed。
+  const settings = settingsOf([undefined, undefined])
+  const edit = changedEdit(settings, 0, { mode: 'fixed', latencyMs: null })
+  assert.deepEqual(edit, { mode: 'fixed' })
+  const api = createAes67Api(client)
+  const patched = applyBufferEdit(settings, 0, edit as { mode: 'fixed' })
+  await api.putInput(patched, false)
+
+  assert.equal(calls.length, 1)
+  const body = calls[0].body as { config: Aes67InputSettings; apply: boolean }
+  assert.equal(body.apply, false, '缓冲设置保存不重启数据面')
+  assert.equal(body.config.streams[0].mode, 'fixed', '显式写下的回退必须真的进设置')
+  assert.equal(
+    body.config.streams[1].mode,
+    null,
+    '没动的流保持不写 mode（缺省 adaptive 不会被写成显式值）'
+  )
 })
 
 /* ----------------------------------------------------------------- 错误态 */

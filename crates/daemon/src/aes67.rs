@@ -62,6 +62,12 @@ const RT_HOST_UNIT: &str = "khaen-rt-host";
 pub const INPUT_BUFFERS_SCHEMA: &str = "khaen-aes67-input-buffers/v1";
 /// PUT 回执里缓冲设置那一块的 schema。
 pub const INPUT_BUFFER_SETTINGS_SCHEMA: &str = "khaen-aes67-input-buffer-settings/v1";
+
+/// 设置文件没写 `mode` 时 rt-host 采用的**缺省**缓冲模式（T311e：默认开自适应）。
+///
+/// 单一事实来源是 rt-host 的 `app::DEFAULT_BUFFER_MODE`（crates/rt-host/src/main.rs）；
+/// daemon 与它不在同一 crate，只能按同一契约各留一份常量，两边都有测试锁住。
+pub const INPUT_BUFFER_DEFAULT_MODE: &str = "adaptive";
 /// 状态文件对"输入缓冲快照"的可用窗口（毫秒）。
 ///
 /// 为什么不是 status 模块的 [`crate::status::FRESH_MS`]（2 s）：rt-host 每
@@ -1254,17 +1260,20 @@ fn buffer_settings_receipt(
         .enumerate()
         .map(|(index, stream)| {
             let old = previous.and_then(|old| old.streams.get(index));
-            // 缺省 mode 的语义由 host 定：没写 mode 就是 fixed（build_runtime 的缺省值）。
-            let mode = stream.mode.as_deref().unwrap_or("fixed");
+            // 缺省 mode 的语义由 rt-host 的设置映射定：没写 mode ⇒ adaptive（T311e）。
+            // 回执必须与 rt-host 同口径，否则"保存成了什么"会骗人（旧口径 fixed 已作废）。
+            let mode = stream.mode.as_deref().unwrap_or(INPUT_BUFFER_DEFAULT_MODE);
             let mode_source = if stream.mode.is_some() {
                 "config"
             } else {
                 "default"
             };
             // changed 只能是「相对上一份设置文件」的结论；上一份拿不到时如实 null（不猜）。
+            // 两边都按**生效值**比较：上一份没写 mode（缺省 adaptive）与这一份显式写
+            // "adaptive" 是同一个模式，不能报成"改了"。
             let (mode_changed, latency_changed) = match old {
                 Some(old) => (
-                    Value::Bool(old.mode.as_deref().unwrap_or("fixed") != mode),
+                    Value::Bool(old.mode.as_deref().unwrap_or(INPUT_BUFFER_DEFAULT_MODE) != mode),
                     Value::Bool(old.latency_ms != stream.latency_ms),
                 ),
                 None => (Value::Null, Value::Null),
@@ -1792,9 +1801,12 @@ mod tests {
 
     #[test]
     fn buffer_settings_receipt_reports_mode_and_restart_requirement() {
+        // 上一份：用户显式关过自适应（mode:"fixed"），这一份改回 adaptive —— 才知道
+        // changed.mode 能真的报 true（若上一份没写 mode，缺省本身就是 adaptive，改动就
+        // 只剩 latency_ms）。
         let previous = khaen_host::InputSettings::from_json(
             r#"{"schema":"khaen-aes67-input/v1","streams":[
-                {"group":"239.69.16.150","port":5004,"payload_type":96,"channels":2,"map":[0,1]}
+                {"group":"239.69.16.150","port":5004,"payload_type":96,"channels":2,"map":[0,1],"mode":"fixed"}
             ]}"#,
         )
         .expect("previous settings");
@@ -1827,6 +1839,62 @@ mod tests {
         // 上一份设置拿不到时 changed 只能是 null（不猜）。
         let unknown = buffer_settings_receipt(&next, None);
         assert_eq!(unknown["streams"][0]["changed"]["mode"], Value::Null);
+    }
+
+    /// T311e：没写 mode 的流，回执必须说 adaptive + default（旧的"缺省 fixed"作废）；
+    /// 同时显式 `mode:"fixed"` 仍然能回退，回执如实说 fixed + config。
+    #[test]
+    fn buffer_settings_receipt_defaults_to_adaptive_and_still_allows_explicit_fixed() {
+        let defaulted = khaen_host::InputSettings::from_json(
+            r#"{"schema":"khaen-aes67-input/v1","streams":[
+                {"group":"239.69.16.150","port":5004,"payload_type":96,"channels":2,"map":[0,1]}
+            ]}"#,
+        )
+        .expect("default settings");
+        let receipt = buffer_settings_receipt(&defaulted, None);
+        let stream = &receipt["streams"][0];
+        assert_eq!(stream["mode"], json!("adaptive"), "没写 mode ⇒ 缺省自适应");
+        assert_eq!(
+            stream["mode_source"],
+            json!("default"),
+            "缺省来源必须如实标 default（不是 config）"
+        );
+        assert_eq!(stream["latency_ms"], Value::Null);
+        assert_eq!(stream["jitter_frames"], Value::Null);
+
+        // 显式 fixed：PUT 必须能回退（用户设置优先于缺省），回执如实说 fixed + config。
+        let fixed = khaen_host::InputSettings::from_json(
+            r#"{"schema":"khaen-aes67-input/v1","streams":[
+                {"group":"239.69.16.150","port":5004,"payload_type":96,"channels":2,"map":[0,1],"mode":"fixed"}
+            ]}"#,
+        )
+        .expect("fixed settings");
+        let receipt = buffer_settings_receipt(&fixed, Some(&defaulted));
+        let stream = &receipt["streams"][0];
+        assert_eq!(stream["mode"], json!("fixed"));
+        assert_eq!(stream["mode_source"], json!("config"));
+        assert_eq!(
+            stream["changed"]["mode"],
+            json!(true),
+            "缺省 adaptive -> 显式 fixed 是真改动"
+        );
+
+        // 缺省 -> 显式 adaptive：**生效模式没变**，不能报成"改了模式"。
+        let explicit_adaptive = khaen_host::InputSettings::from_json(
+            r#"{"schema":"khaen-aes67-input/v1","streams":[
+                {"group":"239.69.16.150","port":5004,"payload_type":96,"channels":2,"map":[0,1],"mode":"adaptive"}
+            ]}"#,
+        )
+        .expect("explicit adaptive settings");
+        let receipt = buffer_settings_receipt(&explicit_adaptive, Some(&defaulted));
+        let stream = &receipt["streams"][0];
+        assert_eq!(stream["mode"], json!("adaptive"));
+        assert_eq!(stream["mode_source"], json!("config"));
+        assert_eq!(
+            stream["changed"]["mode"],
+            json!(false),
+            "生效模式没变（缺省 = adaptive）⇒ changed.mode=false"
+        );
     }
 }
 

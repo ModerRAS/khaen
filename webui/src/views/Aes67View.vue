@@ -34,6 +34,7 @@ import {
 import {
   BUFFER_LATENCY_MAX_MS,
   BUFFER_LATENCY_MIN_MS,
+  DEFAULT_BUFFER_MODE,
   applyBufferEdit,
   bufferRows,
   bufferSectionState,
@@ -79,6 +80,10 @@ function cloneStream(stream: Aes67StreamSettings): Aes67StreamSettings {
     channels: stream.channels,
     ...(stream.map === undefined ? {} : { map: [...stream.map] }),
     jitter_frames: stream.jitter_frames ?? null,
+    // 缓冲设置（mode/latency_ms）也是设置文件字段：编辑流表时原样带走，
+    // 否则"保存流表"会把用户显式写的 fixed 悄悄改回缺省（T311e 缺省是 adaptive）。
+    mode: stream.mode ?? null,
+    latency_ms: stream.latency_ms ?? null,
     name: stream.name ?? null
   }
 }
@@ -172,7 +177,8 @@ async function loadBuffers(): Promise<void> {
 function resetBufferDrafts(): void {
   const streams = snapshot.value?.config?.streams ?? []
   bufferDrafts.value = streams.map((stream) => ({
-    mode: stream.mode === 'adaptive' ? 'adaptive' : 'fixed',
+    // 没写 mode 的流生效模式是缺省 adaptive（与 rt-host 同口径），草稿必须显示生效值。
+    mode: stream.mode === 'fixed' ? 'fixed' : DEFAULT_BUFFER_MODE,
     latencyMs: stream.latency_ms ?? null
   }))
 }
@@ -190,10 +196,10 @@ function bufferDirty(settingsIndex: number | null): boolean {
 
 const bufferAnyDirty = computed(() => bufferDrafts.value.some((_, index) => bufferDirty(index)))
 
-/** 草稿里的模式（没有草稿时按设置文件的缺省 fixed 显示）。 */
+/** 草稿里的模式（没有草稿时按设置文件的缺省 adaptive 显示）。 */
 function draftMode(settingsIndex: number | null): Aes67BufferMode {
-  if (settingsIndex === null) return 'fixed'
-  return bufferDrafts.value[settingsIndex]?.mode ?? 'fixed'
+  if (settingsIndex === null) return DEFAULT_BUFFER_MODE
+  return bufferDrafts.value[settingsIndex]?.mode ?? DEFAULT_BUFFER_MODE
 }
 
 /** 草稿里的目标延迟（null = 不显式指定）。 */
@@ -206,7 +212,8 @@ function onBufferMode(settingsIndex: number | null, value: string | number | boo
   if (settingsIndex === null) return
   const draft = bufferDrafts.value[settingsIndex]
   if (draft === undefined) return
-  draft.mode = value === 'adaptive' ? 'adaptive' : 'fixed'
+  // 切换控件保持可用：两个方向都写进草稿（保存时由 changedEdit 判断是否真改了）。
+  draft.mode = value === 'fixed' ? 'fixed' : 'adaptive'
 }
 
 function onBufferLatency(settingsIndex: number | null, value: number | null | undefined): void {
@@ -1346,6 +1353,8 @@ const applyDisabledReason = computed<string | null>(() => {
                     <el-radio-button value="fixed">{{ t('aes67Page.bufferModeFixed') }}</el-radio-button>
                     <el-radio-button value="adaptive">{{ t('aes67Page.bufferModeAdaptive') }}</el-radio-button>
                   </el-radio-group>
+                  <!-- 没写 mode = 跑缺省值：必须说明"这是默认值"，不能让用户以为自适应是自己配的。 -->
+                  <div v-if="!row.modeExplicit" class="k-small k-dim">{{ t('aes67Page.bufferModeDefaultHint') }}</div>
                   <el-input-number
                     size="small"
                     :min="BUFFER_LATENCY_MIN_MS"

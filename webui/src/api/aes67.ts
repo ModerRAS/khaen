@@ -41,7 +41,11 @@ export interface Aes67StreamSettings {
   channels: number
   map?: number[]
   jitter_frames?: number | null
-  /** 缓冲模式；缺省由后端当 fixed。 */
+  /**
+   * 缓冲模式；缺省（不写 / null）= 后端缺省 **adaptive**（T311e：默认开自适应）。
+   *
+   * 单个流字段：`mode_source` 的 `default` 就是这个含义（跑缺省值，不是用户配的）。
+   */
   mode?: Aes67BufferMode | null
   /** 目标缓冲延迟（毫秒，1.0–50.0）；缺省 = jitter_frames 或 rt-host 默认。 */
   latency_ms?: number | null

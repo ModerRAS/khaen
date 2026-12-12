@@ -395,7 +395,9 @@ mod app {
                 block_frames,
                 jitter_target_frames: jitter_frames,
                 expected_ssrc: None,
-                adaptive: false,
+                // T311e：与其余路径同一条缺省——额外流也默认开自适应；这个文件格式没有
+                // "每流 mode"字段（加字段属于契约变更），所以来源恒为 default。
+                adaptive: true,
             };
             config.validate().map_err(|error| {
                 ConfigError::new(format!(
@@ -453,6 +455,12 @@ mod app {
         pub control: ControlConfig,
         /// AES67 输入配置来源（SDP 文件或手工 env；channels_status 如实上报）。
         pub input_source: Aes67InputSource,
+        /// 每路 mode 的来源（`default` = 没写 mode，按缺省 adaptive 跑；`config` = 显式写了）。
+        ///
+        /// 与输入表同序（主流在前，其余按设置文件顺序）。状态文件的
+        /// `input_buffers[].mode_source` 与控制通道的 `channels_status.input_streams[].mode_source`
+        /// 都从这里来——引擎快照只知道"开没开"，不知道"是不是缺省给的"。
+        pub input_mode_sources: Vec<&'static str>,
         /// 启动后是否立即请求应用软件静音（KHAEN_START_MUTED，默认 true）。
         pub start_muted: bool,
     }
@@ -703,26 +711,78 @@ mod app {
         Ok((settings, text, sha256))
     }
 
-    /// 设置文件（已解析）→ 运行时输入表（主流 + 额外流）。
+    /// 设置文件里没写 `mode` 时的缺省缓冲模式（T311e：用户要求默认开自适应）。
+    ///
+    /// 这是**部署策略**而不是引擎开关：host 的 `build_runtime` 保持"没写 mode 就 fixed"的
+    /// 引擎语义不变（引擎侧 adaptive 上下界/开关一律不动），由 rt-host 在设置映射这一层把缺省
+    /// 补成显式值再交给引擎。代价：任何别处直接读设置文件的工具看到的仍是 host 的缺省；
+    /// 本仓库里设置文件只有 rt-host 一个消费方（daemon 只做校验），所以这条边界是可控的。
+    pub(crate) const DEFAULT_BUFFER_MODE: &str = "adaptive";
+
+    /// 设置文件 → 运行时输入表的结果（含每路 mode 的来源）。
+    ///
+    /// `mode_sources` 与 `primary` + `additional` 同序（主流在前，其余按设置文件顺序），
+    /// 逐项是 `default`（设置文件没写 mode，按 [DEFAULT_BUFFER_MODE] 跑）或 `config`
+    /// （设置文件显式写了 fixed/adaptive）。状态文件与控制通道的 `mode_source` 都读它，
+    /// 这样界面上的"模式来源"不会把默认值说成用户配置。
+    #[derive(Debug)]
+    pub(crate) struct SettingsInputs {
+        pub primary: Aes67InputConfig,
+        pub additional: Vec<Aes67InputConfig>,
+        pub mode_sources: Vec<&'static str>,
+    }
+
+    /// 设置文件（已解析）→ 运行时输入表（主流 + 额外流 + 每路 mode 来源）。
     ///
     /// 这是 rt-host settings 路径的**唯一实现**；抽成纯函数是为了能在测试里锁住
-    /// `latency_ms`/`mode` 在 rt-host 侧的落点（T311 验收：默认等价 + 毫秒/模式真的进 config）。
+    /// `latency_ms`/`mode` 在 rt-host 侧的落点（T311 验收：毫秒/模式真的进 config；
+    /// T311e：缺省 mode = adaptive 且来源如实标 default）。
     /// 逐流校验（1–50 ms、未知 mode 拒绝、map 长度等）全部由 host 的 build_runtime 做，
     /// 这里不重复、也不 clamp（界面上写的数字必须和实际一致）。
+    ///
+    /// 为什么把缺省补成**显式** mode 再交给 build_runtime：`mode_source` 必须如实回答
+    /// "这个 adaptive 是你配的还是缺省给的"。补之前先记来源，补之后引擎只看到合法枚举值。
     pub(crate) fn runtime_inputs_from_settings(
         settings: &khaen_host::InputSettings,
         sample_rate: u32,
         block_frames: usize,
         input_channels: usize,
         default_jitter_frames: usize,
-    ) -> Result<(Aes67InputConfig, Vec<Aes67InputConfig>), khaen_host::SettingsError> {
-        let runtime = settings.build_runtime(
+    ) -> Result<SettingsInputs, khaen_host::SettingsError> {
+        let mut resolved = settings.clone();
+        let mut mode_sources = Vec::with_capacity(resolved.streams.len());
+        for stream in &mut resolved.streams {
+            match stream.mode.as_deref() {
+                None => {
+                    stream.mode = Some(DEFAULT_BUFFER_MODE.to_string());
+                    mode_sources.push("default");
+                }
+                Some(_) => mode_sources.push("config"),
+            }
+        }
+        let runtime = resolved.build_runtime(
             sample_rate,
             block_frames,
             input_channels,
             default_jitter_frames,
         )?;
-        Ok((runtime.primary, runtime.additional))
+        Ok(SettingsInputs {
+            primary: runtime.primary,
+            additional: runtime.additional,
+            mode_sources,
+        })
+    }
+
+    /// 启动期解析出来的输入表（连每路 mode 的来源）。
+    ///
+    /// `mode_sources` 与输入表同序（主流在前，其余按配置顺序）；没有设置文件的路径
+    /// （手工 env / SDP / KHAEN_AES67_ADDITIONAL_STREAMS）没有任何"每流 mode"旋钮，
+    /// 所以那里恒为 `default`（跑的是缺省模式 adaptive）。
+    pub(crate) struct ResolvedInputs {
+        pub primary: Aes67InputConfig,
+        pub additional: Vec<Aes67InputConfig>,
+        pub source: Aes67InputSource,
+        pub mode_sources: Vec<&'static str>,
     }
 
     /// 解析 AES67 输入：优先设置文件（KHAEN_AES67_INPUT_FILE），否则 SDP/env。
@@ -730,10 +790,12 @@ mod app {
         sample_rate: u32,
         block_frames: usize,
         input_channels: usize,
-    ) -> Result<(Aes67InputConfig, Vec<Aes67InputConfig>, Aes67InputSource), ConfigError> {
+    ) -> Result<ResolvedInputs, ConfigError> {
         // 只是**起点**，不是最终水位：自适应控制器会自己探测并收敛到「峰峰值 + 1 块」。
         // 用户否决了拍一个更大的魔法默认值（要 BBR 式自动探测），所以这里保持 192（4 ms）；
         // 用户仍可经 KHAEN_JITTER_FRAMES 或每流 latency_ms/jitter_frames 覆盖（1–50 ms）。
+        // T311e：缺省也从这里起步——没写 mode 的流跑 adaptive，初始目标就是这 192 帧
+        // （48 kHz 下 4 ms，正好一块 128 帧 + 半块余量），控制器再按实测到达偏差收敛。
         let jitter_frames: usize = env_parse("KHAEN_JITTER_FRAMES", 192)?;
         if let Some(path) = env_optional(khaen_host::AES67_INPUT_FILE_ENV) {
             if env_optional("KHAEN_AES67_SDP").is_some() {
@@ -760,7 +822,7 @@ mod app {
                 }
             }
             let (settings, _text, sha256) = read_input_settings_file(&path)?;
-            let (primary, additional) = runtime_inputs_from_settings(
+            let resolved = runtime_inputs_from_settings(
                 &settings,
                 sample_rate,
                 block_frames,
@@ -773,8 +835,12 @@ mod app {
                     error.message()
                 ))
             })?;
-            let input_source = Aes67InputSource::Settings { path, sha256 };
-            return Ok((primary, additional, input_source));
+            return Ok(ResolvedInputs {
+                primary: resolved.primary,
+                additional: resolved.additional,
+                source: Aes67InputSource::Settings { path, sha256 },
+                mode_sources: resolved.mode_sources,
+            });
         }
 
         // IO I2a：可选 SDP 文件作为 AES67 单流参数来源。显式 env 与 SDP 冲突时
@@ -894,7 +960,9 @@ mod app {
             block_frames,
             jitter_target_frames: jitter_frames,
             expected_ssrc: None,
-            adaptive: false,
+            // T311e：缺省开自适应（与设置文件路径的缺省一致）。这条链上没有"每流 mode"旋钮，
+            // 所以来源如实标 default（见 ResolvedInputs::mode_sources）。
+            adaptive: true,
         };
         // 多路 AES67（IO I3c）：额外的流从 JSON 文件读入；宽度/块长/速率继承主流。
         let additional_inputs = match env_optional("KHAEN_AES67_ADDITIONAL_STREAMS") {
@@ -919,7 +987,15 @@ mod app {
             }
             None => Vec::new(),
         };
-        Ok((input, additional_inputs, input_source))
+        // 没有设置文件：这条链上没有任何"每流 mode"旋钮，每一路跑的都是缺省模式
+        // （[DEFAULT_BUFFER_MODE] = adaptive），来源如实标 default。
+        let mode_sources: Vec<&'static str> = vec!["default"; 1 + additional_inputs.len()];
+        Ok(ResolvedInputs {
+            primary: input,
+            additional: additional_inputs,
+            source: input_source,
+            mode_sources,
+        })
     }
 
     pub fn build_settings() -> Result<Settings, ConfigError> {
@@ -930,8 +1006,9 @@ mod app {
         // IO I1：输入/输出宽度可分开启动；KHAEN_CHANNELS 仍同时设置两者（向后兼容）。
         let input_channels: usize = env_parse("KHAEN_INPUT_CHANNELS", channels)?;
         let output_channels: usize = env_parse("KHAEN_OUTPUT_CHANNELS", channels)?;
+        let inputs = build_aes67_inputs(sample_rate, block_frames, input_channels)?;
         let (input, additional_inputs, input_source) =
-            build_aes67_inputs(sample_rate, block_frames, input_channels)?;
+            (inputs.primary, inputs.additional, inputs.source);
         let run_seconds: u64 = env_parse("KHAEN_RUN_SECONDS", 0)?;
         let stats_every: u64 = env_parse("KHAEN_STATS_EVERY_BLOCKS", 4000)?;
         let status_file = env_optional("KHAEN_STATUS_FILE").map(PathBuf::from);
@@ -1040,6 +1117,7 @@ mod app {
             stats_every,
             control,
             input_source,
+            input_mode_sources: inputs.mode_sources,
             start_muted,
         })
     }
@@ -1400,12 +1478,24 @@ mod app {
     }
 
     /// 快照单元 → 渲染视图（在状态写盘线程里做：只读原子量，不与块线程争锁）。
+    ///
+    /// `mode_sources` 与 cells 同序（来自启动配置的 [Settings::input_mode_sources]）：
+    /// 引擎快照只知道"adaptive 开没开"，回答不了"这是缺省还是用户配的"，所以 `mode_source`
+    /// 在这里按启动配置覆盖。越界（理论上不会：热重配不改变流表）时保留快照原值，不猜。
     pub(crate) fn input_buffer_views(
         cells: &[Arc<khaen_host::aes67_input::AdaptiveSnapshotCell>],
+        mode_sources: &[&'static str],
     ) -> Vec<InputBufferView> {
         cells
             .iter()
-            .map(|cell| input_buffer_view(&cell.snapshot()))
+            .enumerate()
+            .map(|(index, cell)| {
+                let mut view = input_buffer_view(&cell.snapshot());
+                if let Some(source) = mode_sources.get(index) {
+                    view.mode_source = source;
+                }
+                view
+            })
             .collect()
     }
 
@@ -2077,6 +2167,7 @@ mod app {
                     Path::new("/proc/asound").to_path_buf(),
                 )),
                 input_source: Some(settings.input_source.clone()),
+                input_mode_sources: Some(settings.input_mode_sources.clone()),
             };
             let core = ControlCore::new(ControlCoreConfig {
                 data_plane_format: runtime.config().engine.clone(),
@@ -2126,6 +2217,9 @@ mod app {
             status_file: settings.status_file,
             run_seconds: settings.run_seconds,
             stats_every: settings.stats_every,
+            // 每路 mode 来源跟着启动配置走：状态文件的 input_buffers[].mode_source 要如实
+            // 回答"adaptive 是缺省还是用户配的"。
+            input_mode_sources: settings.input_mode_sources.clone(),
         };
         let mut pacer = crate::recovery::RealPacer::new();
         // control_server 必须活到块循环结束（Drop 时停止 accept 并移除 socket）。
@@ -2184,6 +2278,11 @@ mod tests {
             "default jitter inherited"
         );
         assert_eq!(streams[1].output_channels, 4);
+        // T311e：额外流也默认开自适应（这个文件格式没有每流 mode 字段）。
+        assert!(
+            streams.iter().all(|stream| stream.adaptive),
+            "KHAEN_AES67_ADDITIONAL_STREAMS 的每一路都跑缺省 adaptive"
+        );
 
         for bad in [
             r#"[{"group":"239.69.1.2","port":5006,"payload_type":97,"channels":2,"map":[2,3],"extra":1}]"#,
@@ -2245,10 +2344,20 @@ mod tests {
         }
     }
 
-    // ==== T311：设置文件 → 运行时输入表（latency_ms / mode 的 rt-host 侧落点）====
+    // ==== T311/T311e：设置文件 → 运行时输入表（latency_ms / mode 的 rt-host 侧落点）====
+
+    /// 环境变量是**进程级全局状态**：几条测试靠 set_var/remove_var 构造输入，并行跑会互相踩。
+    /// 用一把锁把它们串行（中毒不影响：里面只有临时 env 状态）。
+    static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+        ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     /// 设置文件文本 → 运行时输入表（与 `build_aes67_inputs` 的 settings 分支同一实现）。
-    fn runtime_inputs(text: &str) -> Result<(Aes67InputConfig, Vec<Aes67InputConfig>), String> {
+    fn runtime_inputs(text: &str) -> Result<app::SettingsInputs, String> {
         let settings =
             khaen_host::InputSettings::from_json(text).map_err(|error| error.to_string())?;
         app::runtime_inputs_from_settings(&settings, 48_000, 128, 16, 192)
@@ -2261,10 +2370,14 @@ mod tests {
         )
     }
 
-    /// 默认等价：不配 latency_ms/mode ⇒ 与引入该字段之前逐字段一致（固定 192 帧、adaptive=false）。
+    /// T311e 的新契约：不配 latency_ms/mode ⇒ **缺省开自适应**，初始目标仍是 192 帧
+    /// （48 kHz 下 4 ms，与 host 既有默认同值），来源如实标 `default`。
+    ///
+    /// 旧的 "缺省等价于 fixed" 断言按用户要求作废（T311e：默认就开自适应），
+    /// 不是为了过测试保留旧默认——显式 fixed 的回退另有一条测试。
     #[test]
-    fn settings_default_matches_the_previous_fixed_input_config() {
-        let (primary, additional) = runtime_inputs(&two_streams("", "")).expect("default settings");
+    fn settings_default_is_adaptive_at_four_ms_with_default_source() {
+        let inputs = runtime_inputs(&two_streams("", "")).expect("default settings");
         let expected = Aes67InputConfig {
             multicast_addr: std::net::Ipv4Addr::new(239, 69, 16, 150),
             port: 5004,
@@ -2276,32 +2389,138 @@ mod tests {
             block_frames: 128,
             jitter_target_frames: 192,
             expected_ssrc: None,
-            adaptive: false,
+            adaptive: true,
         };
-        assert_eq!(primary, expected, "缺省配置必须与旧行为逐字段一致");
-        assert_eq!(additional.len(), 1);
-        assert!(!additional[0].adaptive, "缺省每路自锚（fixed）");
+        assert_eq!(inputs.primary, expected, "缺省 = adaptive + 192 帧（4 ms）");
+        assert_eq!(inputs.additional.len(), 1);
+        assert!(inputs.additional[0].adaptive, "缺省每路都开自适应");
         assert_eq!(
-            additional[0].jitter_target_frames, 192,
+            inputs.additional[0].jitter_target_frames, 192,
             "缺省仍是 4 ms = 192 帧"
+        );
+        assert_eq!(
+            inputs.mode_sources,
+            vec!["default", "default"],
+            "没写 mode ⇒ 来源必须如实标 default（不是 config）"
         );
     }
 
-    /// latency_ms 按毫秒换算成帧（不 clamp、不取整成错值）；mode=adaptive 只影响写了它那一路。
+    /// latency_ms 按毫秒换算成帧（不 clamp、不取整成错值）；显式 mode 才算 config，
+    /// 显式 `mode:"fixed"` 必须能回退（用户设置优先于缺省）。
     #[test]
-    fn settings_latency_and_mode_reach_the_runtime_config() {
-        let (primary, additional) = runtime_inputs(&two_streams(
+    fn settings_latency_and_explicit_mode_reach_the_runtime_config() {
+        let inputs = runtime_inputs(&two_streams(
             r#","latency_ms":8.0,"mode":"adaptive""#,
-            r#","latency_ms":2.5"#,
+            r#","latency_ms":2.5,"mode":"fixed""#,
         ))
         .expect("explicit settings");
-        assert!(primary.adaptive, "mode=adaptive 必须进 config");
-        assert_eq!(primary.jitter_target_frames, 384, "8 ms @48k = 384 帧");
-        assert!(!additional[0].adaptive, "第二路没写 mode ⇒ fixed");
+        assert!(inputs.primary.adaptive, "mode=adaptive 必须进 config");
         assert_eq!(
-            additional[0].jitter_target_frames, 120,
+            inputs.primary.jitter_target_frames, 384,
+            "8 ms @48k = 384 帧"
+        );
+        assert!(
+            !inputs.additional[0].adaptive,
+            "显式 mode=fixed 必须回退到每路自锚"
+        );
+        assert_eq!(
+            inputs.additional[0].jitter_target_frames, 120,
             "2.5 ms @48k = 120 帧"
         );
+        assert_eq!(
+            inputs.mode_sources,
+            vec!["config", "config"],
+            "显式写了 mode ⇒ 来源是 config"
+        );
+    }
+
+    /// 只写 latency_ms、不写 mode：模式仍走缺省 adaptive（来源 default），毫秒照样进 config。
+    #[test]
+    fn settings_latency_without_mode_keeps_the_default_mode() {
+        let inputs =
+            runtime_inputs(&two_streams(r#","latency_ms":6.0"#, "")).expect("latency only");
+        assert!(inputs.primary.adaptive, "没写 mode ⇒ 缺省 adaptive");
+        assert_eq!(
+            inputs.primary.jitter_target_frames, 288,
+            "6 ms @48k = 288 帧"
+        );
+        assert_eq!(inputs.mode_sources, vec!["default", "default"]);
+    }
+
+    /// T311e 验收证据：**没有任何配置文件**时，一条流最终是什么。
+    ///
+    /// 这不是拼出来的期望值：走真实启动路径（`app::build_settings` 就是 `run()` 用的那一份），
+    /// 清掉设置文件相关环境变量让它落到手工 env 分支；再把这份 config 交给**真实的 host 输入
+    /// 对象**（`Aes67Input::new` 构造期建控制器并发布快照，只分配抖动环、不碰 socket/ALSA），
+    /// 最后经过状态文件同一套渲染（`input_buffer_views` + `render_input_buffers`）。
+    ///
+    /// 期望：`mode=adaptive`、`latency_frames=192`（48 kHz 下 4 ms）、`mode_source=default`。
+    /// 实测依据就是这个断言本身（cargo test 会打印下面的真实取值顺序）。
+    #[test]
+    fn no_config_file_stream_ends_up_adaptive_at_192_frames_from_default() {
+        let _guard = lock_env();
+        for name in [
+            khaen_host::AES67_INPUT_FILE_ENV,
+            "KHAEN_AES67_SDP",
+            "KHAEN_AES67_ADDITIONAL_STREAMS",
+            "KHAEN_JITTER_FRAMES",
+        ] {
+            std::env::remove_var(name);
+        }
+        let settings = app::build_settings().unwrap_or_else(|error| panic!("{}", error.message()));
+
+        // ① 启动配置本身：缺省 adaptive + 192 帧（4 ms @48k）+ 来源 default。
+        assert!(
+            settings.config.input.adaptive,
+            "没有配置文件 ⇒ 缺省开自适应"
+        );
+        assert_eq!(
+            settings.config.input.jitter_target_frames, 192,
+            "48 kHz 下 192 帧 = 4 ms"
+        );
+        assert_eq!(settings.input_mode_sources, vec!["default"]);
+
+        // ② 真实 host 输入对象：控制器在构造期建好并发布快照（不跑块循环）。
+        let input = khaen_host::aes67_input::Aes67Input::new(settings.config.input.clone())
+            .unwrap_or_else(|error| panic!("Aes67Input::new: {}", error.name()));
+        let cell = input.adaptive_snapshot_cell().clone();
+        let views = app::input_buffer_views(&[cell], &settings.input_mode_sources);
+
+        // ③ 状态文件同一条渲染路径：input_buffers[] 的最终取值。
+        let ids = app::input_stream_ids(&settings.config);
+        let buffers = app::InputBuffersStatus {
+            ids: &ids,
+            views: &views,
+            gaps: &[],
+        };
+        let stats = [input.stats()];
+        let doc =
+            app::render_input_buffers(&stats, Some(&buffers), settings.config.engine.sample_rate);
+        let entry = &doc[0];
+        assert_eq!(
+            entry["stream_id"],
+            serde_json::json!("239.69.0.1:5004"),
+            "手工 env 的缺省端点"
+        );
+        assert_eq!(entry["mode"], serde_json::json!("adaptive"), "最终 mode");
+        assert_eq!(
+            entry["mode_source"],
+            serde_json::json!("default"),
+            "最终 mode_source：缺省给的，不是用户配的"
+        );
+        assert_eq!(
+            entry["latency_frames"],
+            serde_json::json!(192),
+            "最终目标帧数（= 4 ms @ 48 kHz）"
+        );
+        assert_eq!(entry["target_ms"], serde_json::json!(4.0));
+        assert_eq!(
+            entry["starting"],
+            serde_json::json!(true),
+            "自适应刚构造：仍在启动预热"
+        );
+        // 交接用样例：真实渲染结果逐字段打印（cargo test -- --nocapture 可见）。
+        println!("no-config-file input_buffers[0] = {entry}");
     }
 
     /// 越界/未知 mode 必须报错（点名字段与范围），不静默 clamp、不静默 fixed。
@@ -3538,6 +3757,7 @@ mod tests {
 
     #[test]
     fn capture_env_builds_capture_config() {
+        let _guard = lock_env();
         std::env::set_var("KHAEN_ALSA_CAPTURE", "hw:CARD=FAKE,DEV=0");
         std::env::set_var("KHAEN_ALSA_CAPTURE_CHANNELS", "2");
         std::env::set_var("KHAEN_ALSA_CAPTURE_MAP", "0,1");
@@ -3560,6 +3780,7 @@ mod tests {
 
     #[test]
     fn start_muted_defaults_true_and_parses_explicit_values() {
+        let _guard = lock_env();
         std::env::remove_var("KHAEN_START_MUTED");
         let settings = app::build_settings().unwrap_or_else(|err| panic!("{}", err.message()));
         assert!(settings.start_muted, "safe default must be muted");
@@ -3580,6 +3801,7 @@ mod tests {
 
     #[test]
     fn invalid_unloaded_value_is_rejected() {
+        let _guard = lock_env();
         std::env::set_var("KHAEN_UNLOADED", "loud");
         let err = app::build_settings().expect_err("loud must be rejected");
         assert!(

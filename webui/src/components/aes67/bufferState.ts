@@ -155,8 +155,14 @@ export interface BufferRow {
   streamId: string | null
   /** 实时模式（live）；未知为 null。 */
   mode: Aes67BufferMode | null
-  /** 设置文件里的模式（缺省 fixed，与 host 的缺省语义一致）。 */
+  /**
+   * 设置文件里的**生效**模式（没写 mode ⇒ 缺省 adaptive，与 rt-host 的缺省语义一致）。
+   *
+   * 与 `mode`（实时快照里的值）不同：这一列是"重启后会跑的模式"。
+   */
   configuredMode: Aes67BufferMode
+  /** 模式是不是设置文件显式写的；false = 跑的是缺省值（界面要说明"默认值"）。 */
+  modeExplicit: boolean
   configuredLatencyMs: number | null
   /** 已保存的设置与正在运行的模式不一致（需要重启 rt-host 才生效）。 */
   pendingRestart: boolean
@@ -175,8 +181,28 @@ export interface BufferRow {
   missingReasons: Array<{ field: string; reason: string }>
 }
 
-function modeOf(settings: Aes67StreamSettings | null): Aes67BufferMode {
-  return settings?.mode === 'adaptive' ? 'adaptive' : 'fixed'
+/**
+ * 设置文件没写 `mode` 时 rt-host 采用的缺省缓冲模式（T311e：默认开自适应，初始目标 4 ms）。
+ *
+ * 单一事实来源是 rt-host 的 `app::DEFAULT_BUFFER_MODE`（crates/rt-host/src/main.rs）；
+ * 前端与它不同 crate，只能按同一契约各留一份常量，两边都有测试锁住。
+ */
+export const DEFAULT_BUFFER_MODE: Aes67BufferMode = 'adaptive'
+
+/** 一路流**生效的**配置模式：设置文件写了就用它，没写就是缺省 adaptive。 */
+export function configuredModeOf(settings: Aes67StreamSettings | null): Aes67BufferMode {
+  return settings?.mode === 'fixed' || settings?.mode === 'adaptive'
+    ? settings.mode
+    : DEFAULT_BUFFER_MODE
+}
+
+/**
+ * 模式是不是设置文件**显式**写的。
+ *
+ * false = 这一路跑的是缺省值：界面必须说明"这是默认值"，否则用户会以为自适应是自己配的。
+ */
+export function configuredModeExplicit(settings: Aes67StreamSettings | null): boolean {
+  return settings?.mode === 'fixed' || settings?.mode === 'adaptive'
 }
 
 /**
@@ -246,7 +272,8 @@ export function bufferRow(
   indices: { index: number; settingsIndex: number | null; liveIndex: number | null }
 ): BufferRow {
   const sampleRate = streamSampleRate(live)
-  const configuredMode = modeOf(settings)
+  const configuredMode = configuredModeOf(settings)
+  const modeExplicit = configuredModeExplicit(settings)
   const configuredLatencyMs = settings?.latency_ms ?? null
   const streamId = live?.stream_id ?? null
   const name = settings?.name ?? null
@@ -374,6 +401,7 @@ export function bufferRow(
     streamId,
     mode: live?.mode ?? null,
     configuredMode,
+    modeExplicit,
     configuredLatencyMs,
     pendingRestart: pendingRestart(live, configuredMode, configuredLatencyMs),
     modeCell,
@@ -516,7 +544,9 @@ export function changedEdit(
   const stream = settings?.streams[index]
   if (settings === null || stream === undefined) return null
   const edit: BufferEdit = {}
-  if (draft.mode !== (stream.mode ?? 'fixed')) edit.mode = draft.mode
+  // 与**生效**模式比较：没写 mode 的流缺省就是 adaptive，把它当"已保存 adaptive"，
+  // 才不会在用户只改 latency_ms 时顺手写进一个显式 mode（那会把 default 变成 config）。
+  if (draft.mode !== configuredModeOf(stream)) edit.mode = draft.mode
   if (draft.latencyMs !== (stream.latency_ms ?? null)) edit.latencyMs = draft.latencyMs
   return edit.mode === undefined && edit.latencyMs === undefined ? null : edit
 }
@@ -529,7 +559,7 @@ export function editDirty(
 ): boolean {
   const stream = settings?.streams[index]
   if (settings === null || stream === undefined) return false
-  if (edit.mode !== undefined && edit.mode !== (stream.mode ?? 'fixed')) return true
+  if (edit.mode !== undefined && edit.mode !== configuredModeOf(stream)) return true
   if (edit.latencyMs !== undefined && edit.latencyMs !== (stream.latency_ms ?? null)) return true
   return false
 }

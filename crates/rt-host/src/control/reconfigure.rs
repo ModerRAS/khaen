@@ -682,6 +682,11 @@ pub struct ChannelsConfig {
     pub probe: Arc<dyn DeviceProbe>,
     /// 启动时 AES67 输入配置的来源（SDP/手工）；旧调用方可给 None（channels_status 不编）。
     pub input_source: Option<Aes67InputSource>,
+    /// 每路 mode 的来源（`default` = 设置文件没写 mode、按缺省 adaptive 跑；`config` = 显式写了）。
+    ///
+    /// 与输入表同序；旧调用方/测试给 None 时退回"由 `config.adaptive` 推导"的老口径
+    /// （adaptive 一律算 config）——那只是兼容路径，真实启动一定给。
+    pub input_mode_sources: Option<Vec<&'static str>>,
 }
 
 impl std::fmt::Debug for ChannelsConfig {
@@ -812,6 +817,8 @@ pub struct ChannelsState {
     base_config: RuntimeConfig,
     current: ChannelsView,
     input_source: Option<Aes67InputSource>,
+    /// 每路 mode 的来源（与输入表同序；空 = 兼容路径，按 config.adaptive 推导）。
+    input_mode_sources: Vec<&'static str>,
     probe: Arc<dyn DeviceProbe>,
     tracker: SharedReconfigure,
     limits: AdmissionLimits,
@@ -848,6 +855,7 @@ impl ChannelsState {
             current: ChannelsView::from_config(&config),
             base_config: config,
             input_source,
+            input_mode_sources: Vec::new(),
             probe,
             tracker,
             limits,
@@ -855,6 +863,21 @@ impl ChannelsState {
             commit_in_flight: None,
             last_committed: None,
         }
+    }
+
+    /// 带上每路 mode 的来源（启动配置说了算；channels_status 的 mode_source 用它）。
+    pub fn with_input_mode_sources(mut self, sources: Vec<&'static str>) -> Self {
+        self.input_mode_sources = sources;
+        self
+    }
+
+    /// 某一路 mode 的来源：启动配置给了就如实回答；没给（兼容路径）才退回由
+    /// `config.adaptive` 推导——那种推导说不清"缺省还是显式"，只在旧调用方出现。
+    fn mode_source_for(&self, index: usize, adaptive: bool) -> &'static str {
+        self.input_mode_sources
+            .get(index)
+            .copied()
+            .unwrap_or(if adaptive { "config" } else { "default" })
     }
 
     /// 当前代际（追踪器唯一来源）。
@@ -887,6 +910,7 @@ impl ChannelsState {
             config: &Aes67InputConfig,
             primary: bool,
             stats: Option<&Aes67InputStats>,
+            mode_source: &'static str,
         ) -> Value {
             let stats_json = match stats {
                 Some(stats) => json!({
@@ -941,10 +965,12 @@ impl ChannelsState {
                 "map": config.channels_map,
                 "output_channels": config.output_channels,
                 "jitter_frames": config.jitter_target_frames,
-                // T311：缓冲模式来自配置（fixed 缺省 / adaptive 显式开启），不是猜的。
-                // 与状态文件 input_buffers[].mode/mode_source 同口径（host AdaptiveStatus）。
+                // T311：缓冲模式来自配置，不是猜的。
+                // T311e：缺省模式改成 adaptive，所以 mode_source 不能再由 `config.adaptive`
+                // 推导（那样缺省开的 adaptive 会被说成"用户配的"）；来源由启动配置给出，
+                // 与状态文件 input_buffers[].mode/mode_source 同口径。
                 "mode": if config.adaptive { "adaptive" } else { "fixed" },
-                "mode_source": if config.adaptive { "config" } else { "default" },
+                "mode_source": mode_source,
                 "stats": stats_json,
             })
         }
@@ -963,9 +989,19 @@ impl ChannelsState {
             adaptive: self.base_config.input.adaptive,
         };
         let mut streams = Vec::with_capacity(1 + self.base_config.additional_inputs.len());
-        streams.push(stream(&primary_config, true, stats.and_then(|s| s.first())));
+        streams.push(stream(
+            &primary_config,
+            true,
+            stats.and_then(|s| s.first()),
+            self.mode_source_for(0, primary_config.adaptive),
+        ));
         for (index, input) in self.base_config.additional_inputs.iter().enumerate() {
-            streams.push(stream(input, false, stats.and_then(|s| s.get(index + 1))));
+            streams.push(stream(
+                input,
+                false,
+                stats.and_then(|s| s.get(index + 1)),
+                self.mode_source_for(index + 1, input.adaptive),
+            ));
         }
         Value::Array(streams)
     }

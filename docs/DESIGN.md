@@ -225,3 +225,79 @@ AES67/采集输入 -> 输入总线 -> DSP 图（content/crossover/matrix/protect
 ### MOTU/CueMix 边界
 
 MOTU/CueMix 是同一项目内的**独立可选控制模块**，不是输出链路的一部分：OutputStage/校准/输入暂停路径没有任何 MOTU 调用；`/api/mute` 也不写 CueMix。MOTU 页面只通过 `/api/motu*` 的显式设备操作驱动，遵守既有单通道/单飞/回读约束。两者只共享物理设备的使用时间，不共享软件状态。
+
+## 输入缓冲缺省：自适应默认开启（T311e，2026-12-12）
+
+### 为什么改
+
+自适应抖动控制器（`crates/host/src/input_latency.rs`，T340/T311 起）已经接到 Daemon API + WebUI
+（T311c），每次调整的控制器原因也能落盘（T311d）。但它的开关默认关闭：不写 `mode` 的流跑
+**fixed**（每路自锚、目标恒定）。用户 2026-12-12 明确要求「默认就开自适应」——现场只有自适应
+能在实测到达偏差变化时把目标调到「刚好够」，固定值等于把抖动裕量押在一个拍脑袋的数上。
+
+### 缺省是什么（本次改动的契约）
+
+| 项 | 缺省 | 说明 |
+| --- | --- | --- |
+| 每流 `mode` | `adaptive` | 设置文件没写 `mode` ⇒ adaptive；只有显式 `"fixed"` 才回退到每路自锚 |
+| 初始目标延迟 | 显式 `latency_ms` 优先；否则 `jitter_frames` / `KHAEN_JITTER_FRAMES`；再没有 = **192 帧 = 4 ms @48 kHz** | 4 ms 沿用引入自适应之前的 192 帧默认（128 帧块 + 半块余量），不是新拍的数 |
+| `mode_source` | `default` | 该流跑的是缺省值（谁也没配）；`config` = 设置文件显式写了 |
+| 引擎侧边界 | **不变** | `AdaptiveConfig::for_ring`：min = 1 块（128）、max = ring−4 块且 ≤ 3/4 ring（4 ms 目标 → ring 1024 → max 512 = 10.67 ms）；初始 192 落在 [128, 512] 内 |
+
+### 备选方案与被否掉的理由
+
+- **A. 改 host 的 `InputSettings::build_runtime` 缺省**（单一事实来源）：最干净，但改的是引擎
+  crate 的配置契约；本次写范围与「引擎侧 adaptive 开关与边界不变」的约束都排除 host。
+  缺省属于**部署策略**，放在 rt-host 的设置映射里更贴切。
+- **B. 只在 daemon 保存设置文件时补写 `mode:"adaptive"`**：文件一落盘就是「显式配置」，
+  `mode_source` 会变成 `config` —— 界面会把默认值说成用户配的。否掉。
+- **C. 缺省仍是 fixed，只在 UI 上显示 adaptive**：界面与数据面不一致，等于骗人。否掉。
+- **D（采用）rt-host 在设置映射里把缺省补成显式值，并记下来源**：见下。
+
+### 选择与理由
+
+- `crates/rt-host/src/main.rs::runtime_inputs_from_settings` 先按 `DEFAULT_BUFFER_MODE` 补齐
+  `mode`，再交给 host 的 `build_runtime`（host 行为零改动）；同时产出逐流
+  `mode_sources`（`default` / `config`）。
+- 没有设置文件的路径（`KHAEN_AES67_GROUP` / SDP / `KHAEN_AES67_ADDITIONAL_STREAMS`）同样缺省
+  adaptive，来源恒 `default`（这些路径根本没有「每流 mode」旋钮）。
+- `mode_sources` 带到两处出口：状态文件 `input_buffers[].mode_source`（写盘线程按启动配置覆盖
+  引擎快照——引擎快照只知道「开没开」）与控制通道
+  `channels_status.input_streams[].mode_source`（`ChannelsConfig.input_mode_sources`）。
+- daemon 的 PUT 回执按同一契约渲染：没写 mode ⇒ `adaptive` + `default`；`changed.mode` 比的是
+  **生效模式**（缺省 adaptive 与显式 adaptive 不是改动）。
+- WebUI：没写 mode 的流按生效模式显示 adaptive，编辑区标注「这是默认值」，切换控件保持可用；
+  `changedEdit` 只发真正变化的字段，不会把默认值顺手写成显式值。
+
+### 代价 / 边界
+
+- 缺省偏向自适应：fixed 只在显式写 `"fixed"` 时出现，**「每路自锚的恒定目标」不再是默认行为**；
+  要回到旧行为必须显式配置（有回归测试）。
+- 引擎快照自身的 `mode_source` 仍是 `config`（host 侧构造期定死）；rt-host 在渲染边界按启动
+  配置覆盖。直读 host 快照的内部调用方看到的仍是 `config`，这条链的出口只有状态文件与控制
+  通道，一致性由这两处的测试锁住。
+- 4 ms 是**起点**不是结论：预热（3 s）后控制器按实测到达偏差抬/降（抬升要有证据、下降要求
+  300 s 无欠载且不破 floor），最终目标可能高于 4 ms；上限由抖动环余量给出（生产 10.67 ms）。
+- `latency_ms` 低于一块（如 1 ms = 48 帧）时初始目标被引擎夹到 min_frames = 1 块（128 帧）：
+  这是引擎边界（下限不低于一个块），不是静默改配置值。
+
+### 违背信号
+
+- 设置文件没写 `mode`，状态文件却报 `mode_source=config`（来源被推导而不是记下来的）；
+- 缺省流跑成 fixed，或界面把缺省显示成「用户指定」；
+- 显式 `"fixed"` 无法回退（PUT 之后仍是 adaptive）；
+- 初始目标漂到 8 ms 以上却没有任何 `adjustments[]` 证据（说明缺省被改成了「更大的魔法数」）。
+
+### 证据（实测 / NOT_RUN）
+
+- **实测**（Windows 本机 `cargo test -p khaen-rt-host`）：
+  `tests::no_config_file_stream_ends_up_adaptive_at_192_frames_from_default` —— 走
+  `build_settings()`（没有设置文件）+ 真 `Aes67Input::new()` + 状态文件同一渲染路径，断言
+  `mode=adaptive`、`latency_frames=192`、`target_ms=4.0`、`mode_source=default`。
+- **实测**：`settings_default_is_adaptive_at_four_ms_with_default_source`、
+  `settings_latency_and_explicit_mode_reach_the_runtime_config`（显式 fixed 回退）、daemon
+  `buffer_settings_receipt_defaults_to_adaptive_and_still_allows_explicit_fixed`、webui
+  `aes67-buffers` 的 default / PUT 用例。
+- **NOT_RUN**：真机（N150 + MOTU）上的到达偏差收敛行为本次未重测；Linux ALSA 路径未在 Windows
+  上运行（由 CI 覆盖）。
+

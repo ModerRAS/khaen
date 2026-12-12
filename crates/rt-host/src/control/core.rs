@@ -232,6 +232,9 @@ impl ControlCore {
         });
         // 热重配状态机（M3b）：初始配置来自启动时的运行时配置。
         let channels = config.channels.map(|channels| {
+            // 每路 mode 的来源跟着启动配置进状态机：channels_status 的 mode_source 要能
+            // 说出"adaptive 是缺省给的还是用户配的"（T311e）。
+            let mode_sources = channels.input_mode_sources.unwrap_or_default();
             ChannelsState::new(
                 channels.config,
                 channels.input_source,
@@ -239,6 +242,7 @@ impl ControlCore {
                 Arc::clone(&reconfigure),
                 config.limits.clone(),
             )
+            .with_input_mode_sources(mode_sources)
         });
         let history = initial_plan
             .as_ref()

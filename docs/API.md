@@ -123,14 +123,14 @@
 | GET | `/api/aes67/input-buffers` | — | 恒 200：{schema:"khaen-aes67-input-buffers/v1", available, source, path, status_at, status_age_ms, stale_after_ms, input_mode, reason, streams_reason, streams:[...], reasons} |
 | GET | `/api/aes67/sap` | — | 恒 200：{schema:"khaen-aes67-sap/v1", available, reason, sessions:[{key,name,sdp_sha256,received_ms,announce_period_ms,profile,profile_error?}], counters} |
 
-- 设置文件：默认 KHAEN_STATE_DIR/aes67-input.json（可用 KHAEN_AES67_INPUT_FILE 覆盖），rt-host 启动时读取同一路径；streams[0] 是主流，其余是额外流；每项 {group,port,payload_type,channels,map,jitter_frames?,name?}，map 是 RTP 声道 -> 输入总线槽位，必须与 channels 等长且槽位 < rt-host 输入宽度。文件不合法时 daemon 的 validation.ok=false 并给逐条原因。
+- 设置文件：默认 KHAEN_STATE_DIR/aes67-input.json（可用 KHAEN_AES67_INPUT_FILE 覆盖），rt-host 启动时读取同一路径；streams[0] 是主流，其余是额外流；每项 {group,port,payload_type,channels,map,jitter_frames?,mode?,latency_ms?,name?}，map 是 RTP 声道 -> 输入总线槽位，必须与 channels 等长且槽位 < rt-host 输入宽度。**缺省缓冲模式是 adaptive**（不写 mode 或写 `null` 都是 adaptive；写 `"fixed"` 才回退），初始目标 4 ms（192 帧 @48 kHz，见 5.6.2）。文件不合法时 daemon 的 validation.ok=false 并给逐条原因。
 - PUT 的 apply=false（缺省）只原子落盘；apply=true 只有 daemon 的 KHAEN_ALLOW_RESTART=1 才允许，并调用 systemctl restart khaen-rt-host（当前运行期多流热重配未实现，流表变化必须重启数据面）。保存成功但重启失败时 ok=false, saved=true, applied=false，响应带稳定原因。
 - SAP：daemon 懒启动 RFC 2974 监听（224.2.127.254:9875，KHAEN_SAP_INTERFACE 可指定接口），只做发现，不自动改配置；profile 是 khaen_aoip_aes67::input_profile 的确定性 JSON（destination/port/payload_type/channels/channel_order/...），无法解析时 profile=null + profile_error 稳定码。
 - 兼容：旧的 KHAEN_AES67_GROUP/KHAEN_AES67_ADDITIONAL_STREAMS 启动配置仍可用；rt-host 检测到 KHAEN_AES67_INPUT_FILE 时以设置文件为准（与 KHAEN_AES67_SDP/KHAEN_AES67_ADDITIONAL_STREAMS 同时给出会 fail-closed，标量 KHAEN_AES67_GROUP 等被忽略并打印警告）。
 
 ### 5.6.1 输入缓冲 / 自适应抖动（T311/T311b 的状态出口，T311c 接进 WebUI）
 
-**数据来源只有一处**：rt-host 状态文件（默认 `/var/lib/khaen/rt-host-status.json`，`KHAEN_RT_STATUS_FILE` 可改）的 `input_buffers[]`。rt-host 控制通道的 `channels_status.input_streams[].mode/mode_source` 是**启动配置推导值**（由 `config.adaptive` 算出），不是运行中的实时状态，daemon 不拿它填本端点的 mode/target。
+**数据来源只有一处**：rt-host 状态文件（默认 `/var/lib/khaen/rt-host-status.json`，`KHAEN_RT_STATUS_FILE` 可改）的 `input_buffers[]`。rt-host 控制通道的 `channels_status.input_streams[].mode/mode_source` 是**启动配置推导值**（mode 由 `config.adaptive` 算出，mode_source 由启动时的每流 mode 来源给出），不是运行中的实时状态，daemon 不拿它填本端点的 mode/target。
 
 `GET /api/aes67/input-buffers`（恒 200）顶层字段：
 
@@ -154,8 +154,8 @@
 | 字段 | 语义 / null 原因 |
 |---|---|
 | `stream_id` | 稳定流标识 `group:port`（与设置文件同格式）；`stream_id_reason` 说明为 null 的原因 |
-| `mode` | `fixed` / `adaptive`（实时值）；**不从配置推导**。非法字符串 → `null` + `mode_reason`（不猜 fixed） |
-| `mode_source` | `default`（启动配置未指定 = fixed）/ `config`（启动配置显式指定）；`mode_source_reason` 同上 |
+| `mode` | `fixed` / `adaptive`（实时值）；**不从配置推导**。缺省流的实时值是 `adaptive`（T311e 起缺省即自适应）。非法字符串 → `null` + `mode_reason`（不猜 fixed） |
+| `mode_source` | `default`（设置文件**没写**该流 mode = 跑缺省值，现在等于 adaptive）/ `config`（设置文件显式写了 fixed 或 adaptive）；`mode_source_reason` 同上。**它回答的是「这个 mode 是配的还是缺省给的」，不是「mode 是什么」** |
 | `target_ms` | 当前目标缓冲延迟（毫秒；rt-host 用 `latency_frames * 1000 / plan_rate` 算出）；`target_ms_reason` |
 | `latency_frames` | 当前目标延迟（帧）；`latency_frames_reason` |
 | `starting` | 自适应控制器是否仍在启动预热窗口；`starting_reason` |
@@ -166,11 +166,15 @@
 | `counters` | 见下 |
 | `reasons` | 该流逐字段缺失原因（路径 → 原因）；正常为空对象 |
 
-`adjustments[]` 每项：`before_frames`/`after_frames`（调整前后目标帧数）、`reason`（`startup`/`raise`/`lower`）、`at_ns`（决策时刻，**单调钟 ns，不是墙钟**；只能用于记录之间的先后/间隔），以及三个当前**没有数据来源**的字段：
+`adjustments[]` 每项（T311d 起 rt-host 落盘全部字段）：
 
-- `cause` / `cause_reason`：控制器原因（`underrun_raise`/`deficit_raise`/`drain_after_stable`/`floor_guard`）。host 的 `AdjustmentRecord` 有这个字段，但 rt-host 的 `write_status_file` **没有落盘**，因此当前恒为 `null` + 稳定原因；**不从 `reason` 反推 cause**（语义不同：reason 是方向，cause 是证据）。
-- `deficit_frames` / `deficit_frames_reason`：抬升时的迟到证据（帧），同上未落盘 → `null` + 原因。
-- `floor_frames` / `floor_frames_reason`：失败记忆下限（最近一次欠载证据的目标 + margin），同上未落盘 → `null` + 原因。
+- `before_frames` / `after_frames`：调整前后的目标帧数。
+- `reason`：方向（`startup` / `raise` / `lower`）。
+- `cause`：控制器原因，机读四选一——`underrun_raise`（真欠载证据触发的抬升）、`deficit_raise`（只有迟到峰值证据的抬升）、`drain_after_stable`（300 s 无欠载后的缓慢下调）、`floor_guard`（下调被失败记忆挡住，目标不变；**它不是一次调整，正常不会出现在 `adjustments[]` 里**）。与 `reason` 语义不同：`reason` 是方向，`cause` 是证据来源；**不从 `reason` 反推 cause**。
+- `deficit_frames`：本次决策依据的缺口估计（帧）。抬升 = 迟到峰值推出的 needed；下调 = 最近窗口的 needed。
+- `floor_frames`：本次决策时的失败记忆下限（帧；0 = 还没有欠载证据）。= 最近一次欠载证据时的目标 + margin。
+- `at_ns`：决策时刻（**单调钟 ns，不是墙钟**；只能用于记录之间的先后/间隔）。
+- `cause_reason` / `deficit_frames_reason` / `floor_frames_reason`：只有对应值为 `null` 时才给稳定原因。当前 rt-host 会落这三列，**正常是「有值 + reason 为 null」**；`null` 只可能来自旧 rt-host（T311d 之前写入的状态文件）或一条被截断的记录——这时 daemon 既不会从 `reason` 反推 cause，也不会把缺口/下限算出来，并在 `streams[].reasons` 里同时给出逐字段原因（键 `cause` / `deficit_frames` / `floor_frames`）。
 
 `counters`：`underruns`（累计欠载，真值）、`underruns_after_decrease`（最近一次下调后的欠载块数；没有自适应快照时 `null` + 原因）、`not_due`/`skips`（这条链上**不存在**的计数：host 生产环没有 NotDue/Skips 状态）→ `null` + 各自 `*_reason`，**不填 0**（0 在这些字段上等于「健康」，会被误读）。
 
@@ -199,12 +203,28 @@
 }
 ```
 
-- 每路 `mode`/`latency_ms` 是**保存后的配置值**（`mode_source=default` 表示设置文件没写 mode、按 host 缺省 fixed 生效），不是运行状态；运行状态看 `GET /api/aes67/input-buffers`。
+- 每路 `mode`/`latency_ms` 是**保存后的生效配置值**（`mode_source=default` 表示设置文件没写 mode、按缺省 **adaptive** 生效），不是运行状态；运行状态看 `GET /api/aes67/input-buffers`。
+- `changed.mode` 比较的是**生效模式**：上一份没写 mode（缺省 adaptive）与这一份显式写 `"adaptive"` 之间路由相同，不算改动（否则会把保存记成"改了模式"）。
 - `changed.{mode,latency_ms}` 是「相对上一份设置文件」的结论；上一份文件读不到时为 `null`（不猜）。
 - `restart_required`：这次保存**改了设置文件**且数据面没有重启成功 → `true` + `reason`（缓冲模式/目标延迟是 rt-host **启动期**装配输入总线时读的；多流输入热重配未实现）；`changed=false` 或 `apply=true` 且重启成功 → `false` + `reason=null`。
 - 请求体里每路可写 `mode:"fixed"|"adaptive"` 与 `latency_ms`（毫秒，1.0–50.0，越界**拒绝**不 clamp；与 `jitter_frames` 同时给出时以 `latency_ms` 为准）。非法值 → **400** M1 错误体，`error.code="bad_request"`，`error.message` 点名字段与合法范围（例如 `streams[0].mode must be "fixed" or "adaptive", got bogus`、`streams[0].latency_ms must be within 1..=50 ms, got 60`）。保存成功 200；`apply=true` 且重启失败 → 503（既有语义 `ok=false, saved=true, applied=false`，不冒充已生效）。
 
-WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / target_ms / latency_frames / probe min…max / 调整次数 / 最近调整（原因 + 前后帧与 ms + 相对最新一条的间隔）/ underruns，并提供 fixed/adaptive 与 latency_ms 的编辑（保存后显示「等 rt-host 重启后生效」，不显示已生效）。
+WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / target_ms / latency_frames / probe min…max / 调整次数 / 最近调整（原因 + 前后帧与 ms + 相对最新一条的间隔）/ underruns，并提供 fixed/adaptive 与 latency_ms 的编辑（保存后显示「等 rt-host 重启后生效」，不显示已生效）。没写 mode 的流按**生效模式**显示 adaptive，并在编辑区标注「这是默认值」（`mode_source=default`）；切换控件保持可用，只把真正改过的字段写进 PUT。
+
+### 5.6.2 缺省：自适应默认开启 + 初始 4 ms（T311e，2026-12-12）
+
+| 项 | 缺省 | 说明 |
+| --- | --- | --- |
+| 每流 `mode` | `adaptive` | 设置文件没写 `mode`（或写 `null`）⇒ adaptive；显式 `"fixed"` 才回退到每路自锚（PUT 写 fixed 仍然生效） |
+| 初始目标延迟 | **4 ms = 192 帧 @48 kHz** | 显式 `latency_ms` 优先；没有则按 `jitter_frames` / `KHAEN_JITTER_FRAMES`（缺省 192 帧）起步；控制器预热后按实测到达偏差收敛 |
+| `mode_source` | `default` | **含义**：这一路的 mode 来自缺省，用户没有配置它；`config` = 设置文件显式写了。界面不得把 `default` 显示成「用户设置」 |
+| 引擎侧边界 | 不变 | 目标下限 = 1 块（128 帧）；上限 = min(ring−4 块, 3/4 ring)（4 ms 目标 → ring 1024 → 10.67 ms）。初始 192 帧落在 [128, 512] 内 |
+
+为什么是 4 ms 而不是更大的「魔法默认值」：192 帧是引入自适应之前的既有默认（128 帧块 + 半块余量），4 ms 只是**起点**——控制器在 3 s 预热后按实测到达偏差抬/降（抬升要有证据、下降要求 300 s 无欠载且不破失败记忆下限），最终目标由现场抖动决定。设计与被否掉的备选方案见 `docs/DESIGN.md`「输入缓冲缺省：自适应默认开启」。
+
+三条路径的缺省一致：设置文件；以及没有设置文件时的 `KHAEN_AES67_GROUP` / `KHAEN_AES67_SDP` / `KHAEN_AES67_ADDITIONAL_STREAMS`（后两条没有每流 mode 旋钮，`mode_source` 恒 `default`）。
+
+证据：`cargo test -p khaen-rt-host` 的 `no_config_file_stream_ends_up_adaptive_at_192_frames_from_default` —— 没有设置文件时走真实启动路径 + 真 `Aes67Input` + 状态文件同一渲染，得到 `mode=adaptive`、`latency_frames=192`、`target_ms=4.0`、`mode_source=default`。
 
 ## 6. 方案文件上传
 | 方法 | 路径 | 请求 | 成功响应 |
