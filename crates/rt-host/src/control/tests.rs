@@ -161,6 +161,7 @@ fn malformed_requests_get_stable_error_codes() {
 
 fn expected_wired() -> Value {
     let mut wired = WIRED_OPS.to_vec();
+    wired.extend(crate::control::command::MASTER_VOLUME_OPS);
     wired.extend(crate::control::test_tone::TEST_TONE_OPS);
     json!(wired)
 }
@@ -304,6 +305,120 @@ fn mute_takes_effect_at_block_boundary_and_is_idempotent() {
     assert_eq!(unmute["applied_block"], json!(2));
     harness.run_blocks(1);
     let status = harness.call_json(&json!({"op": "status"}));
+    assert_eq!(status["mute"], json!(false));
+}
+
+#[test]
+fn master_volume_takes_effect_at_block_boundary_and_reads_back() {
+    let mut harness = Harness::new();
+    harness.publish();
+
+    // 默认 0 dB（不改变电平）。
+    let status = harness.call_json(&json!({"op": "status"}));
+    assert_eq!(status["master_volume_db"], json!(0.0));
+    assert_eq!(status["master_volume_applied_block"], json!(0));
+    assert_eq!(status["master_volume_gain"], json!(1.0));
+    assert_eq!(status["master_volume_silent"], json!(false));
+
+    let receipt = harness.call_json(&json!({"op": "master_volume", "db": -6.0}));
+    assert_ok(&receipt);
+    assert_eq!(receipt["op"], json!("master_volume"));
+    assert_eq!(receipt["previous_db"], json!(0.0));
+    assert_eq!(receipt["db"], json!(-6.0));
+    assert_eq!(receipt["applied_block"], json!(1));
+    assert_eq!(receipt["idempotent"], json!(false));
+    assert_eq!(receipt["limit_db"], json!(0.0));
+    assert_eq!(receipt["mute_floor_db"], json!(-60.0));
+
+    // 块边界前：状态诚实地还是旧值。
+    let status = harness.call_json(&json!({"op": "status"}));
+    assert_eq!(status["master_volume_db"], json!(0.0));
+    assert_eq!(status["master_volume_requested_db"], json!(-6.0));
+
+    harness.run_blocks(1);
+    let status = harness.call_json(&json!({"op": "status"}));
+    assert_eq!(status["master_volume_db"], json!(-6.0));
+    assert_eq!(status["master_volume_applied_block"], json!(1));
+    let gain = status["master_volume_gain"].as_f64().expect("gain");
+    assert!((gain - 0.501_187_2).abs() < 1e-5, "gain {gain}");
+    assert_eq!(status["blocks"], json!(1));
+
+    // 同值幂等：返回同一生效块号，不排队。
+    let repeat = harness.call_json(&json!({"op": "master_volume", "db": -6.0}));
+    assert_ok(&repeat);
+    assert_eq!(repeat["idempotent"], json!(true));
+    assert_eq!(repeat["applied_block"], json!(1));
+
+    // −60 dB = 静音（0 增益）；0 dB 回来仍是 0 dB。
+    let floor = harness.call_json(&json!({"op": "master_volume", "db": -60.0}));
+    assert_ok(&floor);
+    harness.run_blocks(1);
+    let status = harness.call_json(&json!({"op": "status"}));
+    assert_eq!(status["master_volume_db"], json!(-60.0));
+    assert_eq!(status["master_volume_gain"], json!(0.0));
+    assert_eq!(status["master_volume_silent"], json!(true));
+    let back = harness.call_json(&json!({"op": "master_volume", "db": 0.0}));
+    assert_ok(&back);
+    assert_eq!(back["db"], json!(0.0));
+}
+
+#[test]
+fn master_volume_rejects_values_outside_minus_60_to_0_db() {
+    let mut harness = Harness::new();
+    harness.publish();
+
+    // >0 dB：软件总音量上限恒为 0（D-030），显式拒绝而不是静默钳制。
+    for db in [0.5f64, 1.0, 12.0] {
+        let response = harness.call_json(&json!({"op": "master_volume", "db": db}));
+        assert_error(&response, error::BAD_REQUEST);
+        let message = response["message"].as_str().expect("message");
+        assert!(
+            message.contains("db") && message.contains("[-60, 0]"),
+            "the message must name the field and the range: {message}"
+        );
+    }
+    // <−60 dB：静音下限之外。
+    for db in [-60.5f64, -61.0, -120.0] {
+        let response = harness.call_json(&json!({"op": "master_volume", "db": db}));
+        assert_error(&response, error::BAD_REQUEST);
+    }
+    // 字段缺失 / 类型不对 / null：都是 bad_request。
+    for request in [
+        json!({"op": "master_volume"}),
+        json!({"op": "master_volume", "db": "-6"}),
+        json!({"op": "master_volume", "db": null}),
+        json!({"op": "master_volume", "db": true}),
+    ] {
+        let response = harness.call_json(&request);
+        assert_error(&response, error::BAD_REQUEST);
+    }
+    // 越界请求不得改变当前值（不是“夹一下就算成功”）。
+    let status = harness.call_json(&json!({"op": "status"}));
+    assert_eq!(status["master_volume_db"], json!(0.0));
+    assert_eq!(status["master_volume_requested_db"], json!(0.0));
+}
+
+#[test]
+fn master_volume_and_mute_are_independent() {
+    let mut harness = Harness::new();
+    harness.publish();
+
+    assert_ok(&harness.call_json(&json!({"op": "master_volume", "db": -12.0})));
+    assert_ok(&harness.call_json(&json!({"op": "mute", "mute": true})));
+    harness.run_blocks(1);
+    let status = harness.call_json(&json!({"op": "status"}));
+    assert_eq!(status["mute"], json!(true));
+    assert_eq!(status["master_volume_db"], json!(-12.0));
+    // 解除静音不会改动总音量，反之亦然。
+    assert_ok(&harness.call_json(&json!({"op": "mute", "mute": false})));
+    harness.run_blocks(1);
+    let status = harness.call_json(&json!({"op": "status"}));
+    assert_eq!(status["mute"], json!(false));
+    assert_eq!(status["master_volume_db"], json!(-12.0));
+    assert_ok(&harness.call_json(&json!({"op": "master_volume", "db": 0.0})));
+    harness.run_blocks(1);
+    let status = harness.call_json(&json!({"op": "status"}));
+    assert_eq!(status["master_volume_db"], json!(0.0));
     assert_eq!(status["mute"], json!(false));
 }
 

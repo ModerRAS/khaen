@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { ApiError } from '../src/api/client.ts'
 import { classifyControlError, controlErrorMessage, volumeApplyGate } from '../src/api/control.ts'
 import { formatDaemonError, formatDaemonErrorInfo } from '../src/api/daemonError.ts'
+import { VOLUME_DB_MAX, VOLUME_DB_MIN, formatDb, isSilentDb } from '../src/api/volume.ts'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const VOLUME_SOURCE = readFileSync(join(ROOT, 'src', 'views', 'VolumeView.vue'), 'utf8')
@@ -53,42 +54,99 @@ test('D-08: without a per-lane readback the 0 dB draft still counts as a change'
   assert.equal(moved.dirty, true, 'a moved slider must be a change even without a readback')
 })
 
-test('D-08: the page renders the "unavailable readback" label instead of 0.0 dB', () => {
+test('D-030: the page is one master-volume slider + mute switch (no per-lane draft, no protocol jargon)', () => {
+  // 一个 range 滑块，范围由 api/volume 的常量给出（-60…0，上限恒为 0）。
   assert.ok(
-    VOLUME_SOURCE.includes("t('volumeV2.noReadback')"),
-    'VolumeView must label the missing per-lane readback'
+    VOLUME_SOURCE.includes('type="range"'),
+    'the page must render exactly one master-volume slider'
   )
   assert.ok(
-    !VOLUME_SOURCE.includes('shownDb'),
-    'the old shownDb (draft value shown as the current value) must be gone'
+    VOLUME_SOURCE.includes(':min="sliderMin"') && VOLUME_SOURCE.includes(':max="sliderMax"'),
+    'the slider bounds must come from the shared -60…0 dB constants'
   )
+  // 旧页面形态与协议术语必须消失。
+  for (const gone of [
+    'prepareVolume',
+    'commitControlDraft',
+    'surface',
+    'DraftReview',
+    'volumeV2.noReadback',
+    'volumeV2.draftTarget',
+    'volumeV2.levelDeviation',
+    'volumeV2.lanesUnknown'
+  ]) {
+    assert.ok(!VOLUME_SOURCE.includes(gone), 'the old per-lane draft machinery must be gone: ' + gone)
+  }
+  // 静音是独立开关（复用既有 program_mute），不是音量 0。
   assert.ok(
-    VOLUME_SOURCE.includes("t('volumeV2.draftTarget'"),
-    'the slider value must be labelled as a local draft target'
+    VOLUME_SOURCE.includes("t('volumeV2.muteTitle')") && VOLUME_SOURCE.includes('putVolumeMuted'),
+    'the mute switch must go through the existing mute op'
   )
 })
 
-test('D-07: the apply button is disabled from the gate and the click explains why', () => {
-  assert.ok(
-    /:disabled="busy \|\| !gate\.canApply"/.test(VOLUME_SOURCE),
-    'the apply button must be disabled when the gate blocks'
-  )
-  assert.ok(VOLUME_SOURCE.includes("t('volumeV2.noChanges')"), 'a click without changes must say so')
-  assert.ok(VOLUME_SOURCE.includes("t('volumeV2.lanesUnknown')"), 'unknown lane count must say so')
-  assert.ok(VOLUME_SOURCE.includes('block === \'no_changes\''), 'onApply must branch on the gate block')
+test('D-030: the shared range is exactly -60…0 dB and never above 0 anywhere', () => {
+  // 上限恒为 0（软件内只减不增）；下限 -60（该值及以下 = 静音）。
+  assert.equal(VOLUME_DB_MAX, 0, 'the master volume ceiling is a fixed 0 dB')
+  assert.equal(VOLUME_DB_MIN, -60, 'the master volume floor is -60 dB')
+  assert.ok(VOLUME_DB_MAX <= 0, 'no path may expose a positive dB limit')
+  // 页面导入的就是这两个常量（不在页面里另写一份魔数）。
+  assert.ok(/import \{[^}]*VOLUME_DB_MIN[^}]*\} from '@\/api\/volume'/.test(VOLUME_SOURCE))
 })
 
-test('D-11: mute failures show the daemon code + message, never a bare "unknown"', () => {
+test('D-08: an unreadable readback is labelled, never shown as 0.0 dB', () => {
+  // 大字只有当回读存在时才格式化；不可读时显示明确的“不可读”，不是 0.0 dB。
+  assert.ok(
+    VOLUME_SOURCE.includes("appliedDb === null ? t('volumeV2.unreadable') : formatDb(appliedDb)"),
+    'the big value must branch on the readback, not fall back to 0 dB'
+  )
+  assert.ok(
+    VOLUME_SOURCE.includes("t('volumeV2.unavailableReason'"),
+    'the daemon reason must be shown next to the unreadable value'
+  )
+  // 滑块在没有回读时禁用（不能拿默认值假装是当前值）。
+  assert.ok(
+    /:disabled="!available \|\| busy"/.test(VOLUME_SOURCE),
+    'the slider must be disabled while the current value is unreadable'
+  )
+})
+
+test('dB text is exact: 0 dB, minus sign, and -60 dB silence', () => {
+  assert.equal(formatDb(0), '0.0 dB')
+  assert.equal(formatDb(-6), '\u22126.0 dB', 'the display must use a real minus sign (U+2212)')
+  assert.equal(formatDb(-60), '\u221260.0 dB')
+  assert.equal(formatDb(-60.4), '\u221260.4 dB')
+  assert.equal(formatDb(Number.NaN), '—')
+  assert.equal(isSilentDb(-60), true, '-60 dB and below is silence')
+  assert.equal(isSilentDb(-60.4), true)
+  assert.equal(isSilentDb(-59.9), false)
+  assert.equal(isSilentDb(0), false)
+})
+test('D-07/D-030: the apply button is disabled unless there is a local change', () => {
+  assert.ok(
+    /:disabled="!available \|\| busy \|\| !dirty"/.test(VOLUME_SOURCE),
+    'the apply button must be disabled when there is nothing to apply or the value is unreadable'
+  )
+  assert.ok(
+    VOLUME_SOURCE.includes(':loading="busy"'),
+    'the apply button must show the in-flight state'
+  )
+})
+
+test('D-11: failures show the daemon code + message, never a bare "unknown"', () => {
   const info = classifyControlError(
     new ApiError({ status: 503, code: 'host_link_unavailable', message: 'rt-host link is down' })
   )
   assert.equal(controlErrorMessage(info), 'host_link_unavailable · rt-host link is down')
   // 没有错误对象时给出的必须是具体原因（正忙），不是「未知错误」。
   assert.equal(controlErrorMessage(null), null)
-  assert.ok(VOLUME_SOURCE.includes("t('volumeV2.muteFailed'"), 'mute failures must use the daemon text')
+  // 新页面只用 daemon 原文（formatDaemonError 摊平 code · message），失败提示带 i18n 外壳。
   assert.ok(
-    VOLUME_SOURCE.includes('controlErrorMessage(controlState.error)'),
-    'mute must read controlState.error (the store does not throw)'
+    VOLUME_SOURCE.includes("t('volumeV2.failed'"),
+    'failures must be rendered with the daemon text'
+  )
+  assert.ok(
+    VOLUME_SOURCE.includes('formatDaemonError(cause)'),
+    'the page must keep the daemon code + message text'
   )
   assert.ok(
     !/ElMessage\.error\(t\('volumeV2\.unknown'\)\)/.test(VOLUME_SOURCE),

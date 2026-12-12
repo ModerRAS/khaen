@@ -120,7 +120,7 @@ use crate::engine::{
     EngineConfig, EngineError, GraphInfo, MuteReceipt, Passthrough, Processor, Silent, SlotEngine,
 };
 use crate::graph::{CompileError, PlanGraph};
-use crate::output_stage::{OutputStage, OutputStageStatus};
+use crate::output_stage::{MasterVolumeReceipt, OutputStage, OutputStageStatus};
 use crate::ring::{self, Consumer, Producer};
 use crate::safety::{
     FaultReason, FaultRecord, FaultScope, Recoverability, RecoveryAction, RuntimeState,
@@ -3141,6 +3141,19 @@ impl<P: PcmOutput> Runtime<P> {
         let receipt = self.output_stage.request_program_mute(mute);
         self.safety.set_user_mute(mute);
         receipt
+    }
+
+    /// 软件总音量请求：块边界生效（D-030：范围 −60…0 dB，−60 及以下 = 静音）。
+    ///
+    /// 在输出级里生效：保护/DSP 之后、静音之前，与每通道增益相乘；0 dB 不碰样本（bit-exact）。
+    /// 控制面负责拒绝越界请求；这里再钳一次作为最后防线，任何路径都不会产生 >0 dB 增益。
+    pub fn request_master_volume(&mut self, db: f32) -> MasterVolumeReceipt {
+        self.output_stage.request_master_volume(db)
+    }
+
+    /// 当前已生效的软件总音量（dB）。
+    pub fn master_volume_db(&self) -> f32 {
+        self.output_stage.master_volume_db()
     }
 
     /// 用户静音请求（与安全静音独立的用户意图；热重配前后原样恢复用）。

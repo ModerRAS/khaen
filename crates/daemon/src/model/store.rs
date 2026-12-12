@@ -234,6 +234,29 @@ impl ModelStore {
         self.snapshot()
     }
 
+    /// 已持久化的软件总音量（dB；`None` = 从未设置 → 0 dB）。
+    pub fn master_volume_db(&self) -> Option<f32> {
+        let mut inner = self.lock();
+        self.ensure_loaded(&mut inner);
+        inner.model.master_volume_db
+    }
+
+    /// 持久化软件总音量（D-030）：单次持锁读改写，不会覆盖并发写路径的其它 model 字段。
+    ///
+    /// 不改 `version`（总音量不是方案内容，改它不该触发重编/重下发）；`model.json` 还不存在时
+    /// 返回 `Ok(None)`（**不**为了一个音量值凭空造一份模型文件，种子/写路由路径拥有它）。
+    pub fn set_master_volume_db(&self, db: f32) -> Result<Option<f32>, StoreError> {
+        let mut inner = self.lock();
+        self.ensure_loaded(&mut inner);
+        if !inner.exists {
+            return Ok(None);
+        }
+        let mut model = inner.model.clone();
+        model.master_volume_db = Some(db);
+        let stored = self.write_locked(&mut inner, model)?;
+        Ok(stored.master_volume_db)
+    }
+
     /// 落盘并更新缓存：规范形态 -> 写唯一 tmp -> rename -> 更新内存。
     ///
     /// 调用方负责先完成校验与乐观锁；本方法只做“写下去”这一件事。任何 IO 失败都**不改**

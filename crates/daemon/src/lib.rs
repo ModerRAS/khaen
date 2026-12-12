@@ -132,6 +132,8 @@ pub mod startup_apply;
 pub mod status;
 /// 系统信息 / 日志 / 诊断 / 改密 / 重启 API（T46，M6 系统页后端提前）。
 pub mod system;
+/// D-030 软件总音量：`GET/PUT /api/volume` + model.json 持久化 + 引擎重启后的恢复看门狗。
+pub mod volume;
 mod webui;
 pub mod webui_assets;
 
@@ -676,6 +678,8 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .merge(aes67::routes())
         // T71 通道识别测试音代理（§12.2/§12.6：daemon 安全门 + rt-host test_tone 转发）。
         .merge(speaker_test::routes())
+        // D-030 软件总音量（一个滑块 + 静音开关）：GET/PUT /api/volume。
+        .merge(volume::routes())
         // 非 /api 的 GET/HEAD 走内嵌静态资源 + SPA 回退；未知 /api/* 返回结构化 JSON 404。
         .fallback(webui::fallback)
         // 认证守卫包住全部路由（含 fallback）：只对 /api 生效，并给 /api 响应补版本/缓存头。
@@ -1128,7 +1132,7 @@ fn record_commit(state: &DaemonState, response: &Value) {
 }
 
 /// 控制面错误码 → HTTP 状态码（映射表见模块文档）。
-fn http_status(code: &str) -> StatusCode {
+pub(crate) fn http_status(code: &str) -> StatusCode {
     match code {
         error::BAD_REQUEST => StatusCode::BAD_REQUEST,
         error::UNKNOWN_OP => StatusCode::NOT_FOUND,

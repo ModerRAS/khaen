@@ -19,6 +19,7 @@ use khaen_host::alsa_backend::{PcmError, PcmFault, PcmOutput, BYTES_PER_SAMPLE};
 use khaen_host::backend::DeviceConfig;
 use khaen_host::control::RuntimeMode;
 use khaen_host::engine::{EngineConfig, GraphInfo, MuteReceipt, Passthrough, SlotEngine};
+use khaen_host::output_stage::MasterVolumeReceipt;
 use khaen_host::plan::{
     ContentSection, CrossoverFilter, CrossoverSection, Fold, MatrixSection, Plan, ProtectionEntry,
     ProtectionSection, RoutingSection,
@@ -251,6 +252,12 @@ pub(crate) struct FakeTarget {
     pub(crate) calibration_bypass: bool,
     /// 校准期间输入暂停。
     pub(crate) input_paused: bool,
+    /// 已生效的软件总音量（dB；D-030）。
+    pub(crate) master_volume_db: f32,
+    /// 已请求、下一块生效的总音量（dB）。
+    pub(crate) pending_master_volume: Option<f32>,
+    /// 最近一次总音量生效的块号。
+    pub(crate) master_volume_applied_block: u64,
 }
 
 impl FakeTarget {
@@ -266,6 +273,9 @@ impl FakeTarget {
             blocks_offset: 0,
             calibration_bypass: false,
             input_paused: false,
+            master_volume_db: 0.0,
+            pending_master_volume: None,
+            master_volume_applied_block: 0,
         }
     }
 
@@ -294,10 +304,22 @@ impl FakeTarget {
     }
 
     /// 跑一块指定输入，保存输出供断言。
+    ///
+    /// 块边界语义与真实输出级一致：总音量请求在块入口生效并乘到输出上（D-030）。
     pub(crate) fn run_block_input(&mut self, input: &[f32]) {
         let processed = self.engine.run_block(input).expect("fake engine block");
         self.output.clear();
         self.output.extend_from_slice(processed);
+        if let Some(db) = self.pending_master_volume.take() {
+            self.master_volume_db = db;
+            self.master_volume_applied_block = self.blocks_total();
+            let gain = khaen_host::output_stage::master_gain_from_db(db);
+            if gain != 1.0 {
+                for sample in &mut self.output {
+                    *sample *= gain;
+                }
+            }
+        }
     }
 
     /// 最近一块输出（帧交错）。
@@ -328,6 +350,31 @@ impl ControlTarget for FakeTarget {
     fn request_mute(&mut self, mute: bool) -> MuteReceipt {
         self.user_mute = mute;
         self.engine.request_mute(mute)
+    }
+
+    fn request_master_volume(&mut self, db: f32) -> MasterVolumeReceipt {
+        // 与真实 OutputStage 同一份语义：钳制到 [−60, 0]、下一块生效、同值幂等。
+        let requested = khaen_host::output_stage::clamp_master_db(db);
+        let effective = self.pending_master_volume.unwrap_or(self.master_volume_db);
+        if effective == requested {
+            return MasterVolumeReceipt {
+                previous_db: self.master_volume_db,
+                db: requested,
+                applied_block: if self.pending_master_volume.is_some() {
+                    self.blocks_total().saturating_add(1)
+                } else {
+                    self.master_volume_applied_block
+                },
+                idempotent: true,
+            };
+        }
+        self.pending_master_volume = Some(requested);
+        MasterVolumeReceipt {
+            previous_db: self.master_volume_db,
+            db: requested,
+            applied_block: self.blocks_total().saturating_add(1),
+            idempotent: false,
+        }
     }
 
     fn stage_plan_draft(&mut self, draft: PlanDraft) -> u64 {
@@ -380,6 +427,15 @@ impl ControlTarget for FakeTarget {
                 audible_blocks: 0,
                 fade_frames: 0,
                 gain: 1.0,
+                master_volume_requested_db: self
+                    .pending_master_volume
+                    .unwrap_or(self.master_volume_db),
+                master_volume_db: self.master_volume_db,
+                master_volume_gain: khaen_host::output_stage::master_gain_from_db(
+                    self.master_volume_db,
+                ),
+                master_volume_applied_block: self.master_volume_applied_block,
+                master_silent_blocks: 0,
             },
             input_paused: self.input_paused,
             last_error: None,

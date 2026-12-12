@@ -757,6 +757,12 @@ pub struct Model {
     /// 种子来源（seeded / profile / manual）。
     #[serde(default)]
     pub seeded_from: Option<String>,
+    /// 软件总音量（dB；D-030：范围 −60…0，上限恒为 0，−60 及以下 = 静音）。
+    ///
+    /// 加法字段：老 model.json 没有它 → `None`（= 0 dB，不改电平）。这是**daemon 侧的用户设置**，
+    /// 只在重启/引擎重启后用于把值重新下发给输出级；**不参与方案编译**（不改 graph_id / config_version）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_volume_db: Option<f32>,
 }
 
 fn default_schema() -> String {
@@ -791,6 +797,7 @@ impl Model {
             calibrated_at: None,
             updated_at: None,
             seeded_from: None,
+            master_volume_db: None,
         };
         model.ensure_channels();
         model

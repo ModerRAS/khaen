@@ -39,6 +39,12 @@ pub fn rt_status_document() -> Value {
   "faults": 0,
   "silent": false,
   "mute": false,
+  "program_mute": false,
+  "master_volume_db": 0.0,
+  "master_volume_requested_db": 0.0,
+  "master_volume_gain": 1.0,
+  "master_volume_applied_block": 0,
+  "master_volume_silent": false,
   "safe_mode": false,
   "actual_version": 7,
   "mode": "aes67",
@@ -190,6 +196,12 @@ struct FakeState {
     calls: Vec<Value>,
     status: Option<Value>,
     channels_status: Option<Value>,
+    /// 假 rt-host 的软件总音量（D-030）：`master_volume` op 改它，status 回读它。
+    master_volume_db: Option<f64>,
+    /// 假 rt-host 的用户静音（program_mute）：`mute` op 改它，status 回读它。
+    program_mute: Option<bool>,
+    /// 假 rt-host 的生效块号（`master_volume`/`mute` 每次 +1）。
+    applied_block: u64,
 }
 
 impl FakeTransport {
@@ -281,6 +293,19 @@ impl FakeTransport {
             .push_back(Err(error));
     }
 
+    /// 模拟引擎重启：输出级回到默认值（0 dB / 未静音），持久化设置仍在 daemon 侧。
+    pub fn simulate_engine_restart(&self) {
+        let mut state = self.state.lock().expect("fake transport");
+        state.master_volume_db = Some(0.0);
+        state.program_mute = Some(false);
+        state.applied_block = 0;
+    }
+
+    /// 当前假 rt-host 自报的软件总音量（dB）。
+    pub fn reported_master_volume_db(&self) -> Option<f64> {
+        self.state.lock().expect("fake transport").master_volume_db
+    }
+
     /// 记录到的请求（按调用顺序）。
     pub fn calls(&self) -> Vec<Value> {
         self.state.lock().expect("fake transport").calls.clone()
@@ -300,31 +325,56 @@ impl Transport for FakeTransport {
             return next;
         }
         let op = request.get("op").and_then(Value::as_str).unwrap_or("");
-        Ok(default_reply(op, request, &state))
+        Ok(default_reply(op, request, &mut state))
     }
 }
 
 /// 默认成功响应：每个 op 与 rt-host 的响应形状一致（字段顺序无关），值固定便于断言透传。
-fn default_reply(op: &str, request: &Value, state: &FakeState) -> WireReply {
+///
+/// `master_volume` / `mute` 会改假引擎状态并让后续 `status` 回读新值（D-030 的“回读值随下发变”）。
+fn default_reply(op: &str, request: &Value, state: &mut FakeState) -> WireReply {
     let body = match op {
-        "status" => state.status.clone().unwrap_or_else(|| {
+        "status" => patch_engine_state(
+            state.status.clone().unwrap_or_else(|| {
+                json!({
+                    "ok": true,
+                    "protocol_version": 1,
+                    "runtime_state": "starting",
+                    "age_ms": null,
+                    "format": { "sample_rate": 48_000, "block_size": 128, "channels": 2 },
+                    "reasons": {
+                        "snapshot": "the block loop has not published its first runtime snapshot yet",
+                    },
+                })
+            }),
+            state,
+        ),
+        "master_volume" => {
+            let previous = state.master_volume_db.unwrap_or(0.0);
+            let db = request.get("db").and_then(Value::as_f64).unwrap_or(0.0);
+            state.applied_block = state.applied_block.saturating_add(1);
+            state.master_volume_db = Some(db);
             json!({
                 "ok": true,
-                "protocol_version": 1,
-                "runtime_state": "starting",
-                "age_ms": null,
-                "format": { "sample_rate": 48_000, "block_size": 128, "channels": 2 },
-                "reasons": {
-                    "snapshot": "the block loop has not published its first runtime snapshot yet",
-                },
+                "op": "master_volume",
+                "previous_db": previous,
+                "db": db,
+                "applied_block": state.applied_block,
+                "idempotent": false,
+                "limit_db": 0.0,
+                "mute_floor_db": -60.0,
             })
-        }),
-        "mute" => json!({
-            "ok": true,
-            "mute": request.get("mute").cloned().unwrap_or(json!(false)),
-            "applied_block": 11,
-            "idempotent": false,
-        }),
+        }
+        "mute" => {
+            let mute = request.get("mute").and_then(Value::as_bool).unwrap_or(false);
+            state.program_mute = Some(mute);
+            json!({
+                "ok": true,
+                "mute": mute,
+                "applied_block": 11,
+                "idempotent": false,
+            })
+        }
         "prepare" => json!({
             "ok": true,
             "engine_token": "0123456789abcdef",
@@ -437,6 +487,32 @@ fn default_reply(op: &str, request: &Value, state: &FakeState) -> WireReply {
     WireReply::Success(body)
 }
 
+/// 假 rt-host 的 status 合成：静态 fixture + 本次运行期改过的总音量/静音（回读真实变化）。
+fn patch_engine_state(mut status: Value, state: &FakeState) -> Value {
+    if let Some(object) = status.as_object_mut() {
+        let db = state.master_volume_db.unwrap_or(0.0);
+        object.insert("master_volume_db".to_string(), json!(db));
+        object.insert("master_volume_requested_db".to_string(), json!(db));
+        object.insert(
+            "master_volume_gain".to_string(),
+            json!(if db <= -60.0 {
+                0.0
+            } else {
+                10f64.powf(db / 20.0)
+            }),
+        );
+        object.insert(
+            "master_volume_applied_block".to_string(),
+            json!(state.applied_block),
+        );
+        object.insert("master_volume_silent".to_string(), json!(db <= -60.0));
+        let muted = state.program_mute.unwrap_or(false);
+        object.insert("program_mute".to_string(), json!(muted));
+        object.insert("mute".to_string(), json!(muted));
+        object.insert("silent".to_string(), json!(muted));
+    }
+    status
+}
 /// channels_prepare 的默认成功回执：把请求字段原样当作目标（forwarded 字段可在 calls() 里逐字断言）。
 fn channels_prepare_reply(request: &Value) -> Value {
     let current = channels_status_document()["current"].clone();

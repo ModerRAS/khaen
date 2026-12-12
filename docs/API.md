@@ -436,6 +436,39 @@ CueMix/控制面写入只允许 4 类用途：①切采样率；②切光口模�
 | 保存方式 | 两步：保存草稿 + 手动“应用”才重建方案 | 前端可记住上次选择，不默认自动应用 |
 | 测试音 | 带限粉噪（500 Hz–4 kHz）1 s、-30 dBFS、20 ms 淡入淡出 | 时长 0.5–3 s（硬上限 10 s）、电平 -40/-30/-20（硬上限 -12）、噪声/正弦 |
 | 测试音授权 | `KHAEN_SPEAKER_TEST=on` 才启用；窗口外 403 | 出声窗口配置 `KHAEN_SOUND_WINDOW` |
+## 13. 软件总音量 `/api/volume`（D-030，加法端点）
+
+软件内的**总音量**：与每通道增益相乘（通道增益管校准/平衡，总音量管“现在多大声”），
+与声卡/功放硬件音量无关（MOTU/CueMix 音量仍只由 `/api/motu*` 显式操作）。真值源是 rt-host
+输出级的 `master_gain`（保护/DSP 之后、静音之前），daemon 不自己算电平。
+
+| 方法 | 路径 | 请求 | 成功响应 |
+|---|---|---|---|
+| GET | `/api/volume` | — | **恒 200**：`{ok, db, muted, applied_block, available, reason, source, persisted_db, reasons}` |
+| PUT | `/api/volume` | `{db:number}` **或** `{muted:boolean}`（二选一；两者都给 400） | `{ok, op, receipt:{...}, db, muted, applied_block, idempotent, available, reason, source, persisted, persist_reason, persisted_db}` |
+
+- **范围 −60…0 dB，上限恒为 0**：软件内只减不增，任何路径都不得产生 >0 dB 的总增益；
+  `db > 0` 或 `db < -60` → **400 `bad_request`**，`details.field="db"`、`details.range_db=[-60,0]`、
+  `details.value=<原值>`，message 点名字段与范围（**不静默钳制**）。
+- `db = 0`：不改变电平（输出级 bit-exact 直通）；`db <= -60`：视作静音（线性增益 0）。
+- **静音开关复用既有 `program_mute`**（等价 `POST /api/mute`，不另造状态）：`{muted:true|false}` 走
+  同一 `mute` op（rt-host 侧仍会立即打断测试音）；**静音状态不持久化** —— rt-host 的启动静音策略
+  （`KHAEN_START_MUTED`，默认静音）仍是重启后的唯一静音来源。
+- **持久化**：`db` 下发成功后写进既有设置文件 `model.json` 的加法字段 `master_volume_db`
+  （不新开配置文件、不改 `graph_id`/`config_version`）；daemon 的恢复看门狗（`KHAEN_VOLUME_RESTORE`，
+  默认开，周期 `KHAEN_VOLUME_RESTORE_MS` 默认 2000 ms）在 rt-host 重启后按持久值重新下发（op 幂等），
+  所以“重启 rt-host / daemon 都回到上次的值”。`model.json` 还不存在（新装、种子未写）时值仍会生效，
+  但回执 `persisted:false` + `persist_reason`，**不谎报“已保存”**。
+- **拿不到就 null + 原因（不编数值）**：`db`/`muted`/`applied_block` 是 rt-host 回读；链路不可用、
+  `KHAEN_RT_TARGET=process`（daemon 进程内引擎没有输出级）、或旧 rt-host 不报该字段时给 `null` +
+  非空 `reason` 与 `reasons.*`。`persisted_db` 是 daemon 侧持久设置（显式分开，别和回读混成一个数）。
+- `PUT` 在 `KHAEN_RT_TARGET=process` 下 **503 `host_link_unsupported`** + 具体原因（不假成功）；
+  控制通道不可用 **503 `host_link_unavailable`**；rt-host 业务错误原样转发（稳定码 + message）。
+- `PUT` 成功后返回的 `db`/`muted` 是**真回读**：块边界生效 + 快照按块发布，回读可能滞后几十毫秒，
+  所以 daemon 有界等待（最多约 6 × 25 ms）到回读等于目标值再返回；超时也返回最后一次真回读
+  （`receipt` 里始终有已受理的目标值与 `applied_block`），**不把请求原样回显冒充回读**。
+- `GET/PUT` 的 `source` 为 `rt-host` 或 `daemon-process`（后者恒 `available:false`）。
+- 端点不碰设备、不出声：只改数字域增益。
 ## plan_watch（0.2.12 起 `/api/status` 的加法字段）
 
 daemon 的**方案看门狗**：每 `KHAEN_PLAN_WATCH_MS`（默认 1000 ms）用既有控制通道 `status` op 读引擎自报的 `graph_id`，与「本进程最后一次成功下发的 graph_id」比较；**只在不一致时**把已编译的同一份方案再 prepare+commit 一次（不重编译、不写 `model.json`、**不动 `config_version`**——引擎重启不是配置变更）。存在的理由：rt-host 启动时按 `KHAEN_PLAN`（本机为 `plans/identity22.bin`）载入静态直通方案，daemon 原先只在自身启动时下发，于是 `systemctl restart khaen-rt-host` 之后路由/下混/滤波**静默失效**而界面仍显示有路由（2026-12-12 真机复现：graph 从 `640bfeaf…` 掉成 `a0aaf336…`，重启 daemon 后恢复）。

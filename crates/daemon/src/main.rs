@@ -118,6 +118,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
+    // 软件总音量恢复看门狗（D-030）：KHAEN_VOLUME_RESTORE（默认开）/ KHAEN_VOLUME_RESTORE_MS
+    // （默认 2000）；非法值启动即失败（与其它开关同样的 fail-closed 策略）；线程不读环境变量。
+    let volume_restore = match khaen_daemon::volume::RestoreConfig::from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("khaen-daemon: {error}");
+            std::process::exit(2);
+        }
+    };
     // MOTU 控制面（T57）：默认跟随 crate 默认检测（/proc/asound/cards + 169.254.111.126:1280）；
     // KHAEN_MOTU_* 覆盖地址/密码/超时或显式关闭，非法值启动即失败（与 bind 同样的 fail-closed）。
     let motu_config = match MotuConfig::from_env() {
@@ -192,6 +201,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 一致时只花一次 status 往返。独立线程 + 退避 + 如实写 /api/status.plan_watch，失败不影响服务。
     let watch_state = Arc::clone(&state);
     std::thread::spawn(move || khaen_daemon::plan_watch::run(watch_state, plan_watch));
+
+    // 软件总音量恢复（D-030）：rt-host 重启后输出级回到 0 dB，这里按 model.json 里持久化的
+    // 用户设置重新下发（幂等 op；持久值是 0 dB 时不探测，不给控制通道加无谓负载）。
+    println!("khaen-daemon {}", volume_restore.line());
+    let volume_state = Arc::clone(&state);
+    std::thread::spawn(move || {
+        khaen_daemon::volume::run_restore_watch(volume_state, volume_restore)
+    });
 
     // 校准产物（模态 EQ）现状：启动时只读一行——有没有产物、是哪次校准（session/指纹）、
     // 与当前 model.json 的配置指纹对不对得上。编译时还会再读一次（那是唯一的真相时刻）。

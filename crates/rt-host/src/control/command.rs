@@ -17,6 +17,7 @@ use std::time::Instant;
 use khaen_host::alsa_backend::PcmOutput;
 use khaen_host::control::error;
 use khaen_host::engine::{EngineConfig, MuteReceipt};
+use khaen_host::output_stage::MasterVolumeReceipt;
 use khaen_host::runtime::{
     CalibrationPlayback, PlanDraft, ReconfigureFailure, ReconfigureOutcome, Runtime, RuntimeConfig,
     RuntimeStatus,
@@ -28,12 +29,22 @@ use super::reconfigure::{
 };
 use crate::recovery::DeviceLifecycle;
 
+/// 软件总音量 op 的名字（rt-host 控制协议加法 op；只在 rt-host 里接通）。
+pub const MASTER_VOLUME_OPS: &[&str] = &["master_volume"];
+
 /// 一条需要在块边界执行的命令（控制线程 -> 块线程）。
 pub enum ControlCommand {
     /// 用户静音/解除静音（块边界生效，回执带 applied_block 与 idempotent）。
     Mute {
         /// 目标静音状态。
         mute: bool,
+        /// 一次性回执通道。
+        ack: Sender<CommandReply>,
+    },
+    /// 软件总音量（D-030）：块边界生效，回执带旧值/新值/applied_block（已钳制到 [−60, 0] dB）。
+    MasterVolume {
+        /// 目标总音量（dB；越界/非有限由块线程钳制）。
+        db: f32,
         /// 一次性回执通道。
         ack: Sender<CommandReply>,
     },
@@ -122,6 +133,17 @@ pub struct CommandContext<'a> {
 /// 块线程对命令的回执。
 #[derive(Debug)]
 pub enum CommandReply {
+    /// 软件总音量回执（与 OutputStage::request_master_volume 同一份语义）。
+    MasterVolume {
+        /// 请求前的已生效值（dB）。
+        previous_db: f32,
+        /// 已生效（或即将生效）的值（dB）。
+        db: f32,
+        /// 将生效的块号。
+        applied_block: u64,
+        /// 是否因为状态已相同而没有排队。
+        idempotent: bool,
+    },
     /// 静音命令回执（与 SlotEngine::request_mute 同一份语义）。
     Mute {
         /// 生效后的静音状态。
@@ -192,6 +214,9 @@ pub trait ControlTarget {
     /// 请求静音/解除静音（下一块边界生效）。
     fn request_mute(&mut self, mute: bool) -> MuteReceipt;
 
+    /// 请求软件总音量（dB；下一块边界生效，钳制到 [−60, 0]）。
+    fn request_master_volume(&mut self, db: f32) -> MasterVolumeReceipt;
+
     /// 把草稿排入下一块边界，返回将生效的块号。
     fn stage_plan_draft(&mut self, draft: PlanDraft) -> u64;
 
@@ -242,6 +267,10 @@ impl<P: PcmOutput> ControlTarget for Runtime<P> {
 
     fn request_mute(&mut self, mute: bool) -> MuteReceipt {
         Runtime::<P>::request_mute(self, mute)
+    }
+
+    fn request_master_volume(&mut self, db: f32) -> MasterVolumeReceipt {
+        Runtime::<P>::request_master_volume(self, db)
     }
 
     fn stage_plan_draft(&mut self, draft: PlanDraft) -> u64 {
@@ -345,6 +374,15 @@ pub fn execute_command<T: ControlTarget>(
             let receipt = target.request_mute(mute);
             let _ = ack.send(CommandReply::Mute {
                 mute: receipt.mute,
+                applied_block: receipt.applied_block,
+                idempotent: receipt.idempotent,
+            });
+        }
+        ControlCommand::MasterVolume { db, ack } => {
+            let receipt = target.request_master_volume(db);
+            let _ = ack.send(CommandReply::MasterVolume {
+                previous_db: receipt.previous_db,
+                db: receipt.db,
                 applied_block: receipt.applied_block,
                 idempotent: receipt.idempotent,
             });

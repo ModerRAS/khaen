@@ -32,12 +32,13 @@ use khaen_host::control::{
     NOT_WIRED_SURFACES, PROTOCOL_VERSION, WIRED_OPS, WIRED_SURFACES,
 };
 use khaen_host::engine::EngineConfig;
+use khaen_host::output_stage::{MASTER_VOLUME_MAX_DB, MASTER_VOLUME_MIN_DB};
 use khaen_host::plan::Plan;
 use khaen_host::runtime::{compile_plan_draft, PlanDraft, RuntimeError};
 use serde_json::{json, Map, Value};
 
 use super::cal::{CalMode, CalibrationCore, CalibrationSetup, CAL_OPS};
-use super::command::{CommandReply, ControlCommand};
+use super::command::{CommandReply, ControlCommand, MASTER_VOLUME_OPS};
 use super::reconfigure::{
     shared_tracker, ChannelsCommitEffect, ChannelsConfig, ChannelsState, ReconfigGate,
     SharedReconfigure, CHANNELS_OPS,
@@ -380,6 +381,8 @@ impl ControlCore {
         match op.as_str() {
             "status" => Ok(self.status()),
             "mute" => self.mute(object),
+            // D-030 软件总音量：块边界生效、范围 −60…0 dB（上限恒为 0）。
+            "master_volume" => self.master_volume(object),
             "prepare" => {
                 let plan_path = string_field(object, "plan_path")?;
                 let plan_sha256 = string_field(object, "plan_sha256")?;
@@ -924,6 +927,9 @@ impl ControlCore {
     /// status.wired：本进程实际接通的 op（校准接通时才列 cal_*）。
     fn wired_ops(&self) -> Vec<&'static str> {
         let mut wired: Vec<&'static str> = WIRED_OPS.to_vec();
+        // master_volume 是 rt-host 控制协议的加法 op（host 的进程内 ControlState 没有输出级，
+        // 所以它不放进 khaen_host::control::WIRED_OPS，避免在 process 目标下假报能力）。
+        wired.extend_from_slice(MASTER_VOLUME_OPS);
         if self.calibration.is_some() {
             wired.extend_from_slice(&CAL_OPS);
         }
@@ -1019,6 +1025,8 @@ impl ControlCore {
                 "faults": Value::Null,
                 "silent": Value::Null,
                 "mute": Value::Null,
+                "master_volume_db": Value::Null,
+                "master_volume_applied_block": Value::Null,
                 "safe_mode": Value::Null,
                 "actual_version": Value::Null,
                 "mode": self.mode.as_str(),
@@ -1111,6 +1119,14 @@ impl ControlCore {
             "faults": snapshot.faults,
             "silent": silent,
             "mute": status.muted,
+            // D-030 软件总音量：当前生效值（dB，恒在 [−60, 0]）与生效块号。
+            "master_volume_db": status.output_stage.master_volume_db,
+            "master_volume_requested_db": status.output_stage.master_volume_requested_db,
+            "master_volume_gain": status.output_stage.master_volume_gain,
+            "master_volume_applied_block": status.output_stage.master_volume_applied_block,
+            "master_volume_silent": status.output_stage.master_volume_gain == 0.0,
+            "master_volume_mute_floor_db": MASTER_VOLUME_MIN_DB,
+            "master_volume_limit_db": MASTER_VOLUME_MAX_DB,
             "program_mute": status.output_stage.program_mute_applied,
             "calibration_bypass": status.output_stage.calibration_bypass,
             "input_paused": status.input_paused,
@@ -1292,6 +1308,54 @@ impl ControlCore {
             }
         }
         Ok(response)
+    }
+
+    // ---------------------------------------------------------------
+    // master_volume（D-030 软件总音量）
+    // ---------------------------------------------------------------
+
+    /// 软件总音量（D-030）：控制线程只做范围校验，生效在块线程的输出级（保护之后、静音之前）。
+    ///
+    /// 硬约束：范围 −60…0 dB，**上限恒为 0**（软件内只减不增，任何路径不得产生 >0 dB 总增益）；
+    /// −60 dB 及以下视作静音。越界请求显式拒绝（bad_request，点名 `db` 与范围），不静默钳制——
+    /// 钳制只是输出级里的最后防线。
+    fn master_volume(&mut self, object: &Map<String, Value>) -> Result<Value, ControlError> {
+        let range = "field db must be a number within [-60, 0] dB";
+        let db = match object.get("db") {
+            Some(Value::Number(number)) => number.as_f64().ok_or_else(|| bad_request(range))?,
+            Some(_) => return Err(bad_request(range)),
+            None => return Err(bad_request("missing field: db")),
+        };
+        if !db.is_finite() {
+            return Err(bad_request(
+                "field db must be a finite number within [-60, 0] dB",
+            ));
+        }
+        if db > f64::from(MASTER_VOLUME_MAX_DB) || db < f64::from(MASTER_VOLUME_MIN_DB) {
+            return Err(bad_request(format!(
+                "field db is {db} dB, outside the allowed range [-60, 0] dB: the software master volume never boosts above 0 dB (D-030), and -60 dB is the mute floor"
+            )));
+        }
+        let reply = self.send(|ack| ControlCommand::MasterVolume { db: db as f32, ack })?;
+        match reply {
+            CommandReply::MasterVolume {
+                previous_db,
+                db,
+                applied_block,
+                idempotent,
+            } => Ok(json!({
+                "ok": true,
+                "op": "master_volume",
+                "previous_db": previous_db,
+                "db": db,
+                "applied_block": applied_block,
+                "idempotent": idempotent,
+                "limit_db": MASTER_VOLUME_MAX_DB,
+                "mute_floor_db": MASTER_VOLUME_MIN_DB,
+                "applies_to": "software master volume (output stage: after protection/DSP, before mute); independent of any sound-card/amplifier hardware volume",
+            })),
+            other => Err(unexpected_reply(other)),
+        }
     }
 
     /// 模式界面第一阶段（surface=mode）：校验目标模式 -> 存草稿；commit 才在块边界生效。

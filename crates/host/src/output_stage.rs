@@ -7,9 +7,15 @@
 //!
 //! 设计：
 //! - `program_mute` 是用户意图；请求在块边界生效（与块引擎的 MuteReceipt 语义一致）。
+//! - `master_gain`（软件总音量，D-030）在这条链路上：**保护/DSP 之后、静音之前**，
+//!   与每通道增益相乘；范围恒为 [−60, 0] dB，上限 0 dB（软件内只减不增，任何路径都不得 >0 dB），
+//!   −60 dB 及以下视作静音（0 增益）。内部存 dB，块边界换算一次线性增益。
 //! - `calibration_bypass` 是校准期间的临时放行；只在 program_mute 生效时才有意义。
+//!   它同时放行总音量：扫频/测试音的激励必须满幅，否则测到的 IR 电平会被用户音量缩放，
+//!   求解出的校准增益会整体偏移（D-008：宁可按契约满幅测量，也不拿被缩放的数据编结果）。
 //! - 安全故障/输入欠载的 `hard_mute` 优先级最高，立即清零，不淡出（fail-closed）。
 //! - program mute 立即清零（块边界生效，不淡出）；解除静音时约 5 ms 线性淡入，避免咔哒声。
+//! - 0 dB 总音量 + 无淡入时**不碰样本**（bit-exact 直通）；总音量衰减只是乘一个标量。
 //!
 //! 实时约束：`apply` 只做定长乘加/fill，无分配、无锁、无 IO、无日志、不 panic。
 
@@ -18,8 +24,51 @@ use crate::engine::MuteReceipt;
 /// 默认淡入时长（毫秒）；静音方向立即生效。
 pub const DEFAULT_FADE_MS: u32 = 5;
 
+/// 软件总音量下限（dB）。该值及以下视作静音（线性增益 0，不淡出；D-030）。
+pub const MASTER_VOLUME_MIN_DB: f32 = -60.0;
+
+/// 软件总音量上限（dB）：**恒为 0**，软件内只减不增（D-030）。
+///
+/// 任何路径（控制面/daemon/持久化恢复）都不能产生 >0 dB 的总增益：越界请求由控制面拒绝，
+/// 这里再钳一次作为最后防线。
+pub const MASTER_VOLUME_MAX_DB: f32 = 0.0;
+
+/// 总音量 dB → 线性增益（每块换算一次，不在逐样本路径上做 powf）。
+///
+/// - 非有限值按 0 dB 处理（fail-safe：不改电平）；
+/// - 钳制到 [−60, 0] dB，越界值不会产生 >1.0 的增益；
+/// - −60 dB 及以下 = 静音（返回 0.0，而不是 0.001 的“很轻”）。
+pub fn master_gain_from_db(db: f32) -> f32 {
+    let db = clamp_master_db(db);
+    if db <= MASTER_VOLUME_MIN_DB {
+        return 0.0;
+    }
+    10f32.powf(db / 20.0)
+}
+
+/// 把任意请求值钳制到 [−60, 0] dB；非有限值按 0 dB（不改变电平）处理。
+pub fn clamp_master_db(db: f32) -> f32 {
+    if !db.is_finite() {
+        return MASTER_VOLUME_MAX_DB;
+    }
+    db.clamp(MASTER_VOLUME_MIN_DB, MASTER_VOLUME_MAX_DB)
+}
+
+/// 软件总音量请求回执（块边界语义与静音一致）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MasterVolumeReceipt {
+    /// 请求前的已生效值（dB）。
+    pub previous_db: f32,
+    /// 已生效（或即将在下一块生效）的值（dB）。
+    pub db: f32,
+    /// 生效块号（从 1 开始；未排队时是当前已生效块号）。
+    pub applied_block: u64,
+    /// 是否因为目标值已相同而没有排队。
+    pub idempotent: bool,
+}
+
 /// 输出级状态快照（控制面读取；字段都是块边界后的值）。
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OutputStageStatus {
     /// 用户最近一次请求的静音状态（请求后、块边界前就可能为 true）。
     pub program_mute_requested: bool,
@@ -45,6 +94,40 @@ pub struct OutputStageStatus {
     pub fade_frames: usize,
     /// 上一块结束时的增益（0..=1）。
     pub gain: f32,
+    /// 最近一次请求的软件总音量（dB；请求后、块边界前就可能已变）。
+    pub master_volume_requested_db: f32,
+    /// 已生效的软件总音量（dB；恒在 [−60, 0]）。
+    pub master_volume_db: f32,
+    /// 已生效总音量对应的线性增益（0..=1；−60 dB = 0 = 静音）。
+    pub master_volume_gain: f32,
+    /// 最近一次总音量生效的块号（从 1 开始；未生效过为 0）。
+    pub master_volume_applied_block: u64,
+    /// 因总音量在 −60 dB（静音）而清零的块数。
+    pub master_silent_blocks: u64,
+}
+
+impl Default for OutputStageStatus {
+    fn default() -> Self {
+        Self {
+            program_mute_requested: false,
+            program_mute_applied: false,
+            calibration_bypass: false,
+            muffled: false,
+            hard_muted: false,
+            applied_block: 0,
+            blocks: 0,
+            muted_blocks: 0,
+            hard_muted_blocks: 0,
+            audible_blocks: 0,
+            fade_frames: 0,
+            gain: 0.0,
+            master_volume_requested_db: MASTER_VOLUME_MAX_DB,
+            master_volume_db: MASTER_VOLUME_MAX_DB,
+            master_volume_gain: 1.0,
+            master_volume_applied_block: 0,
+            master_silent_blocks: 0,
+        }
+    }
 }
 
 /// 输出级：软件静音/校准旁路/安全静音的唯一输出真值源。
@@ -57,6 +140,12 @@ pub struct OutputStage {
     calibration_bypass: bool,
     pending_mute: Option<bool>,
     gain: f32,
+    master_volume_requested_db: f32,
+    master_volume_db: f32,
+    master_volume_gain: f32,
+    master_volume_applied_block: u64,
+    pending_master_volume: Option<f32>,
+    master_silent_blocks: u64,
     applied_block: u64,
     blocks: u64,
     muted_blocks: u64,
@@ -81,6 +170,12 @@ impl OutputStage {
             calibration_bypass: false,
             pending_mute: None,
             gain: 1.0,
+            master_volume_requested_db: MASTER_VOLUME_MAX_DB,
+            master_volume_db: MASTER_VOLUME_MAX_DB,
+            master_volume_gain: 1.0,
+            master_volume_applied_block: 0,
+            pending_master_volume: None,
+            master_silent_blocks: 0,
             applied_block: 0,
             blocks: 0,
             muted_blocks: 0,
@@ -111,6 +206,53 @@ impl OutputStage {
             applied_block: self.blocks.saturating_add(1),
             idempotent: false,
         }
+    }
+
+    /// 请求软件总音量（dB）：下一块生效，钳制到 [−60, 0]。
+    ///
+    /// 语义（D-030）：0 dB = 不改变电平（bit-exact）；−60 dB 及以下 = 静音（0 增益）。
+    /// 与静音开关相互独立：静音优先（清零），总音量只负责“现在多大声”。
+    pub fn request_master_volume(&mut self, db: f32) -> MasterVolumeReceipt {
+        let requested = clamp_master_db(db);
+        let effective = self
+            .pending_master_volume
+            .unwrap_or(self.master_volume_db)
+            .max(MASTER_VOLUME_MIN_DB);
+        self.master_volume_requested_db = requested;
+        if effective == requested {
+            return MasterVolumeReceipt {
+                previous_db: self.master_volume_db,
+                db: requested,
+                applied_block: if self.pending_master_volume.is_some() {
+                    self.blocks.saturating_add(1)
+                } else {
+                    self.master_volume_applied_block
+                },
+                idempotent: true,
+            };
+        }
+        self.pending_master_volume = Some(requested);
+        MasterVolumeReceipt {
+            previous_db: self.master_volume_db,
+            db: requested,
+            applied_block: self.blocks.saturating_add(1),
+            idempotent: false,
+        }
+    }
+
+    /// 已生效的软件总音量（dB）。
+    pub fn master_volume_db(&self) -> f32 {
+        self.master_volume_db
+    }
+
+    /// 已生效总音量的线性增益（0..=1）。
+    pub fn master_volume_gain(&self) -> f32 {
+        self.master_volume_gain
+    }
+
+    /// 最近一次总音量生效的块号。
+    pub fn master_volume_applied_block(&self) -> u64 {
+        self.master_volume_applied_block
     }
 
     /// 校准旁路：为 true 时 program mute 不再清零输出（供扫频播放）。
@@ -159,6 +301,12 @@ impl OutputStage {
             self.program_mute_applied = mute;
             self.applied_block = self.blocks;
         }
+        if let Some(db) = self.pending_master_volume.take() {
+            // 总音量也在块边界生效；线性增益每块只换算一次（不逐样本 powf）。
+            self.master_volume_db = db;
+            self.master_volume_gain = master_gain_from_db(db);
+            self.master_volume_applied_block = self.blocks;
+        }
         if let Some(hard) = self.apply_inner(block, hard_mute) {
             self.hard_muted = hard;
         }
@@ -194,7 +342,20 @@ impl OutputStage {
             self.muted_blocks = self.muted_blocks.saturating_add(1);
             return Some(false);
         }
-        if target == 1.0 && self.gain == 1.0 {
+        // 总音量（保护/DSP 之后、静音之前）：−60 dB 及以下 = 静音，直接清零。
+        // 校准旁路期间放行（扫频必须满幅；见模块文档）。
+        let master = if self.calibration_bypass {
+            1.0
+        } else {
+            self.master_volume_gain
+        };
+        if master == 0.0 {
+            block.fill(0.0);
+            self.master_silent_blocks = self.master_silent_blocks.saturating_add(1);
+            return Some(false);
+        }
+        // 0 dB 总音量 + 无淡入 ⇒ 不碰样本（bit-exact 直通）。
+        if self.gain == 1.0 && master == 1.0 {
             self.audible_blocks = self.audible_blocks.saturating_add(1);
             return Some(false);
         }
@@ -210,9 +371,11 @@ impl OutputStage {
             } else if gain > target {
                 gain = (gain - step).max(target);
             }
-            if gain != 1.0 {
+            // 淡入增益与总音量相乘（两者都在线性域，顺序不影响结果）。
+            let factor = gain * master;
+            if factor != 1.0 {
                 for sample in frame {
-                    *sample *= gain;
+                    *sample *= factor;
                 }
             }
         }
@@ -236,6 +399,11 @@ impl OutputStage {
             audible_blocks: self.audible_blocks,
             fade_frames: self.fade_frames,
             gain: self.gain,
+            master_volume_requested_db: self.master_volume_requested_db,
+            master_volume_db: self.master_volume_db,
+            master_volume_gain: self.master_volume_gain,
+            master_volume_applied_block: self.master_volume_applied_block,
+            master_silent_blocks: self.master_silent_blocks,
         }
     }
 }
@@ -309,6 +477,25 @@ mod tests {
     }
 
     #[test]
+    fn calibration_bypass_passes_master_volume() {
+        // 扫频激励必须满幅：用户把总音量拉低不能把校准测量的电平一起拉低。
+        let mut stage = OutputStage::new(48000, 1, 0);
+        stage.request_master_volume(-30.0);
+        let mut block = vec![1.0f32; 4];
+        stage.apply(&mut block, false);
+        assert!(block.iter().all(|s| *s < 0.1));
+        stage.request_program_mute(true);
+        stage.set_calibration_bypass(true);
+        let mut sweep = vec![0.5f32; 4];
+        stage.apply(&mut sweep, false);
+        assert!(
+            sweep.iter().all(|s| *s == 0.5),
+            "calibration bypass must pass the full-scale sweep"
+        );
+        assert_eq!(stage.master_volume_db(), -30.0, "the user value is kept");
+    }
+
+    #[test]
     fn hard_mute_wins_and_preserves_gain() {
         let mut stage = OutputStage::new(48000, 1, 5);
         stage.set_calibration_bypass(true);
@@ -330,6 +517,144 @@ mod tests {
         stage.apply(&mut block, false);
         assert!(block.iter().all(|s| *s == 0.0));
         assert!(stage.status().hard_muted);
+    }
+
+    #[test]
+    fn master_volume_clamps_to_the_zero_db_ceiling() {
+        // D-030：任何路径都不得产生 >0 dB 的总增益，−60 dB 是下限。
+        let mut stage = OutputStage::new(1000, 1, 0);
+        let hot = stage.request_master_volume(12.0);
+        assert_eq!(hot.db, MASTER_VOLUME_MAX_DB);
+        // 钳到 0 dB = 当前值：同值请求幂等，并且完全不排队（不改任何东西）。
+        assert!(hot.idempotent);
+        assert_eq!(hot.applied_block, 0);
+        let mut block = vec![1.0f32; 1];
+        stage.apply(&mut block, false);
+        assert_eq!(block[0], 1.0, "clamped to 0 dB must not boost");
+        assert_eq!(stage.master_volume_gain(), 1.0);
+
+        let quiet = stage.request_master_volume(-61.5);
+        assert_eq!(quiet.db, MASTER_VOLUME_MIN_DB);
+        stage.apply(&mut block, false);
+        assert_eq!(stage.master_volume_gain(), 0.0, "<= -60 dB is silence");
+        assert_eq!(block[0], 0.0);
+    }
+
+    #[test]
+    fn master_volume_gain_math() {
+        assert_eq!(master_gain_from_db(0.0), 1.0);
+        assert_eq!(master_gain_from_db(-60.0), 0.0);
+        assert_eq!(master_gain_from_db(-120.0), 0.0);
+        assert_eq!(
+            master_gain_from_db(6.0),
+            1.0,
+            "positive gain is clamped away"
+        );
+        assert_eq!(
+            master_gain_from_db(f32::NAN),
+            1.0,
+            "non-finite must not change the level"
+        );
+        let half = master_gain_from_db(-6.0);
+        assert!((half - 0.501_187_2).abs() < 1e-5, "-6 dB = {:?}", half);
+        assert!(master_gain_from_db(-59.9) > 0.0);
+        for db in [-60.0f32, -30.0, -6.0, 0.0] {
+            assert!(master_gain_from_db(db) <= 1.0, "{db} dB gained above unity");
+        }
+    }
+
+    #[test]
+    fn master_volume_applies_at_the_next_block_boundary() {
+        let mut stage = OutputStage::new(1000, 1, 0);
+        let mut block = vec![1.0f32; 4];
+        stage.apply(&mut block, false);
+        assert_eq!(block, vec![1.0f32; 4]);
+
+        let receipt = stage.request_master_volume(-6.0);
+        assert!(!receipt.idempotent);
+        assert_eq!(receipt.previous_db, 0.0);
+        assert_eq!(receipt.db, -6.0);
+        assert_eq!(receipt.applied_block, 2);
+        // 块边界前：状态还是旧值（0 dB），样本也还没被改。
+        assert_eq!(stage.status().master_volume_db, 0.0);
+        assert_eq!(
+            stage.status().master_volume_applied_block,
+            0,
+            "the first value is only applied at the next block boundary"
+        );
+        // 下一块入口生效：这一块的输出乘以 -6 dB 的线性增益，并记录生效块号。
+        let mut after = vec![1.0f32; 4];
+        stage.apply(&mut after, false);
+        assert_eq!(stage.status().master_volume_applied_block, 2);
+        assert_eq!(stage.status().master_volume_db, -6.0);
+        assert!((stage.master_volume_gain() - 0.501_187_2).abs() < 1e-5);
+        for sample in &after {
+            assert!(
+                (sample - 0.501_187_2).abs() < 1e-5,
+                "the applied block must be scaled: {sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn master_volume_zero_db_is_bit_exact() {
+        let mut stage = OutputStage::new(48000, 2, 5);
+        let samples: Vec<f32> = (0..64).map(|i| (i as f32) / 64.0 - 0.5).collect();
+        let expected = samples.clone();
+        let mut first = samples.clone();
+        stage.apply(&mut first, false);
+        assert_eq!(first, expected, "default 0 dB must not touch samples");
+        // 衰减后再回到 0 dB：仍是逐位一致（不引入累积误差）。
+        let mut muted = vec![1.0f32; 64];
+        stage.request_master_volume(-20.0);
+        stage.apply(&mut muted, false);
+        assert!(muted.iter().all(|s| *s < 1.0));
+        stage.request_master_volume(0.0);
+        let mut back = samples.clone();
+        stage.apply(&mut back, false);
+        assert_eq!(back, expected, "0 dB after attenuation must be bit-exact");
+        assert_eq!(stage.master_volume_gain(), 1.0);
+    }
+
+    #[test]
+    fn master_volume_and_program_mute_combine() {
+        let mut stage = OutputStage::new(1000, 1, 0);
+        // 静音 + −20 dB：静音优先，清零。
+        stage.request_master_volume(-20.0);
+        stage.request_program_mute(true);
+        let mut block = vec![0.5f32; 4];
+        stage.apply(&mut block, false);
+        assert!(block.iter().all(|s| *s == 0.0));
+        assert!(stage.muffled());
+        // 解除静音（fade 0 立即）后只剩总音量衰减。
+        stage.request_program_mute(false);
+        let mut block = vec![1.0f32; 1];
+        stage.apply(&mut block, false);
+        assert!((block[0] - master_gain_from_db(-20.0)).abs() < 1e-6);
+        // −60 dB 下碰巧解除静音：仍为零（总音量视作静音）。
+        stage.request_master_volume(-60.0);
+        stage.request_program_mute(true);
+        stage.apply(&mut block, false);
+        stage.request_program_mute(false);
+        let mut block = vec![1.0f32; 1];
+        stage.apply(&mut block, false);
+        assert_eq!(block[0], 0.0);
+        assert_eq!(stage.status().master_silent_blocks, 1);
+    }
+
+    #[test]
+    fn master_volume_idempotent_request_reports_current_block() {
+        let mut stage = OutputStage::new(1000, 1, 0);
+        let first = stage.request_master_volume(-3.0);
+        assert!(!first.idempotent);
+        let again = stage.request_master_volume(-3.0);
+        assert!(again.idempotent);
+        assert_eq!(again.applied_block, first.applied_block);
+        let mut block = vec![1.0f32; 1];
+        stage.apply(&mut block, false);
+        let third = stage.request_master_volume(-3.0);
+        assert!(third.idempotent);
+        assert_eq!(third.applied_block, 1);
     }
 
     #[test]

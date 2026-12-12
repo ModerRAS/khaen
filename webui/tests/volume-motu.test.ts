@@ -90,26 +90,37 @@ test('every motu.* key literal in the MOTU sources exists in both shards', () =>
   }
 })
 
-test('VolumeView no longer renders the mode card (ModeView owns it) and wires the MOTU cards', () => {
+test('VolumeView is the D-030 software master volume page: MOTU hardware volume is not mixed in', () => {
   const view = read('src/views/VolumeView.vue')
-  // mode 卡已移除：不再引用 volume.mode.*，也不再准备 mode（不碰共享 control store 行为）。
-  assert.ok(!view.includes('volume.mode.'), 'VolumeView must not reference volume.mode.* anymore')
-  assert.ok(!view.includes('prepareMode'), 'VolumeView must not prepare mode anymore')
-  assert.ok(!view.includes('modeTarget'), 'VolumeView must not keep mode state')
-  // MOTU 设备卡/回读/两阶段控制 + 5s 轮询 + 共享 DraftReview 都在页面上。
-  assert.ok(view.includes('<MotuDeviceCard'), 'missing MOTU device card')
-  assert.ok(view.includes('<MotuVolumeReadback'), 'missing MOTU readback card')
-  assert.ok(view.includes('<MotuVolumeControl'), 'missing MOTU volume control card')
-  assert.ok(view.includes('useMotuPolling'), 'missing MOTU polling composable')
-  assert.ok(view.includes('<DraftReview'), 'per-lane volume draft must use the shared DraftReview')
-  assert.ok(view.includes("motu.gainsSeparation"), 'must separate MOTU device volume from lane protection gain')
-  // 原有能力保留：静音 + 逐 lane 两阶段 + 两阶段回执区。
-  assert.ok(view.includes('setControlMute'), 'mute must stay wired')
-  assert.ok(view.includes('prepareVolume'), 'per-lane two-phase volume must stay wired')
-  assert.ok(view.includes('@refresh="onRefreshMotu"'), 'MOTU refresh must be wired')
-  assert.ok(view.includes('void refreshMotu()'), 'header refresh must refresh MOTU too')
+  // D-030：音量页只回答「软件总音量 + 是否静音」，MOTU 设备音量（硬件 CueMix）与它无关，不挂在这页。
+  assert.ok(!view.includes('<MotuDeviceCard'), 'the volume page must not mount the MOTU device card')
+  assert.ok(!view.includes('<MotuVolumeReadback'), 'the volume page must not mount the MOTU readback card')
+  assert.ok(!view.includes('<MotuVolumeControl'), 'the volume page must not mount the MOTU volume control')
+  assert.ok(!view.includes('useMotuPolling'), 'the volume page must not poll MOTU')
+  assert.ok(!view.includes('motu.gainsSeparation'), 'the old explanatory note must be gone')
+  // 旧的逐 lane 两阶段草稿也不再属于这页。
+  assert.ok(!view.includes('<DraftReview'), 'the per-lane draft review must be gone')
+  assert.ok(!view.includes('prepareVolume'), 'the per-lane two-phase volume must be gone')
+  assert.ok(!view.includes('surface'), 'the page must not talk about the surface protocol')
+  // 软件总音量 + 静音开关走新的 /api/volume。
+  assert.ok(view.includes('fetchVolume'), 'the page must read GET /api/volume')
+  assert.ok(view.includes('putVolumeDb'), 'the page must write the master volume')
+  assert.ok(view.includes('putVolumeMuted'), 'the mute switch must reuse the existing mute op')
+  // 读回后刷新（不是只弹提示条）：成功路径调用 applySnapshot(回执)。
+  assert.ok(/applySnapshot\(result\)/.test(view), 'a successful write must refresh from the readback')
 })
 
+test('MOTU device volume stays implemented in components/api (kept for a future page, D-029 no deletion)', () => {
+  // 组件与 API 保留（D-029：不预判删码）；本测试只锁它们仍然存在且没被改坏。
+  for (const file of [
+    'src/components/motu/MotuDeviceCard.vue',
+    'src/components/motu/MotuVolumeReadback.vue',
+    'src/components/motu/MotuVolumeControl.vue'
+  ]) {
+    assert.ok(read(file).includes('motu.'), 'MOTU component must keep its i18n usage: ' + file)
+  }
+  assert.ok(read('src/api/motu.ts').includes('MOTU_VOLUME_PATH'), 'the MOTU API must stay in the tree')
+})
 test('MOTU volume control only exposes 1/2/both (no >2 channel batch) and uses local cancel + TTL copy', () => {
   const control = read('src/components/motu/MotuVolumeControl.vue')
   assert.ok(control.includes(':value="1"'))
