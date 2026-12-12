@@ -1,0 +1,17 @@
+{
+  "name": "khaen-e2e",
+  "private": true,
+  "version": "0.1.0",
+  "description": "khaen WebUI end-to-end browser tests (Playwright): multi-engine, multi-viewport, multi-DPR",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "test:chromium": "playwright test --project=chromium",
+    "test:webkit": "playwright test --project=webkit",
+    "test:firefox": "playwright test --project=firefox",
+    "install:browsers": "playwright install chromium webkit firefox"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.57.0"
+  }
+}

@@ -1,0 +1,6 @@
+# Playwright 运行期产物（都不入库）
+node_modules/
+.tmp/
+playwright-report/
+test-results/
+*.log

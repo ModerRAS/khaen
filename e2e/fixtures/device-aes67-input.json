@@ -1,0 +1,35 @@
+{
+  "schema": "khaen-aes67-input/v1",
+  "streams": [
+    {
+      "group": "239.69.67.1",
+      "port": 5004,
+      "payload_type": 97,
+      "channels": 2,
+      "map": [
+        0,
+        1
+      ],
+      "name": "Zidoo bridge 2ch",
+      "mode": "fixed",
+      "latency_ms": 10.0
+    },
+    {
+      "group": "239.69.69.1",
+      "port": 5004,
+      "payload_type": 96,
+      "channels": 8,
+      "map": [
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10
+      ],
+      "name": "NSP-FLP01 flow0 (5.1.2)"
+    }
+  ]
+}

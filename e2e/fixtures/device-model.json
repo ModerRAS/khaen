@@ -1,0 +1,521 @@
+{
+  "schema": "khaen-model/v1",
+  "version": 24,
+  "dac_channels": 22,
+  "content_channels": [
+    {
+      "id": "s:239.69.67.1:5004/0",
+      "label": "Zidoo bridge 2ch ch0",
+      "stream_id": "Zidoo bridge 2ch",
+      "channel_in_stream": 0,
+      "orphaned": false
+    },
+    {
+      "id": "s:239.69.67.1:5004/1",
+      "label": "Zidoo bridge 2ch ch1",
+      "stream_id": "Zidoo bridge 2ch",
+      "channel_in_stream": 1,
+      "orphaned": false
+    },
+    {
+      "id": "s:239.69.69.1:5004/0",
+      "label": "NSP-FLP01 flow0 (5.1.2) ch0",
+      "stream_id": "NSP-FLP01 flow0 (5.1.2)",
+      "channel_in_stream": 0,
+      "orphaned": false
+    },
+    {
+      "id": "s:239.69.69.1:5004/1",
+      "label": "NSP-FLP01 flow0 (5.1.2) ch1",
+      "stream_id": "NSP-FLP01 flow0 (5.1.2)",
+      "channel_in_stream": 1,
+      "orphaned": false
+    },
+    {
+      "id": "s:239.69.69.1:5004/2",
+      "label": "NSP-FLP01 flow0 (5.1.2) ch2",
+      "stream_id": "NSP-FLP01 flow0 (5.1.2)",
+      "channel_in_stream": 2,
+      "orphaned": false
+    },
+    {
+      "id": "s:239.69.69.1:5004/3",
+      "label": "NSP-FLP01 flow0 (5.1.2) ch3",
+      "stream_id": "NSP-FLP01 flow0 (5.1.2)",
+      "channel_in_stream": 3,
+      "orphaned": false
+    },
+    {
+      "id": "s:239.69.69.1:5004/4",
+      "label": "NSP-FLP01 flow0 (5.1.2) ch4",
+      "stream_id": "NSP-FLP01 flow0 (5.1.2)",
+      "channel_in_stream": 4,
+      "orphaned": false
+    },
+    {
+      "id": "s:239.69.69.1:5004/5",
+      "label": "NSP-FLP01 flow0 (5.1.2) ch5",
+      "stream_id": "NSP-FLP01 flow0 (5.1.2)",
+      "channel_in_stream": 5,
+      "orphaned": false
+    },
+    {
+      "id": "s:239.69.69.1:5004/6",
+      "label": "NSP-FLP01 flow0 (5.1.2) ch6",
+      "stream_id": "NSP-FLP01 flow0 (5.1.2)",
+      "channel_in_stream": 6,
+      "orphaned": false
+    },
+    {
+      "id": "s:239.69.69.1:5004/7",
+      "label": "NSP-FLP01 flow0 (5.1.2) ch7",
+      "stream_id": "NSP-FLP01 flow0 (5.1.2)",
+      "channel_in_stream": 7,
+      "orphaned": false
+    }
+  ],
+  "content_id_scheme": "stable-v2",
+  "channels": [
+    {
+      "id": "motu:0",
+      "sink_id": "motu",
+      "index": 0,
+      "role": "L",
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": {
+        "hpf_hz": 60.0,
+        "hpf_type": "LR4",
+        "lpf_hz": 0.0,
+        "lpf_type": "LR4",
+        "taps": null,
+        "mode": "iir",
+        "source": "default",
+        "dc_blocker_enabled": true,
+        "dc_blocker_hz": null,
+        "auto_invert_disabled": false,
+        "iir_coeffs_rev": 2
+      }
+    },
+    {
+      "id": "motu:1",
+      "sink_id": "motu",
+      "index": 1,
+      "role": "R",
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": {
+        "hpf_hz": 60.0,
+        "hpf_type": "LR4",
+        "lpf_hz": 0.0,
+        "lpf_type": "LR4",
+        "taps": null,
+        "mode": "iir",
+        "source": "default",
+        "dc_blocker_enabled": true,
+        "dc_blocker_hz": null,
+        "auto_invert_disabled": false,
+        "iir_coeffs_rev": 2
+      }
+    },
+    {
+      "id": "motu:2",
+      "sink_id": "motu",
+      "index": 2,
+      "role": "Ls",
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": null
+    },
+    {
+      "id": "motu:3",
+      "sink_id": "motu",
+      "index": 3,
+      "role": "Rs",
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": null
+    },
+    {
+      "id": "motu:4",
+      "sink_id": "motu",
+      "index": 4,
+      "role": "Tfl",
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": null
+    },
+    {
+      "id": "motu:5",
+      "sink_id": "motu",
+      "index": 5,
+      "role": "Tfr",
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": null
+    },
+    {
+      "id": "motu:6",
+      "sink_id": "motu",
+      "index": 6,
+      "role": null,
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": null
+    },
+    {
+      "id": "motu:7",
+      "sink_id": "motu",
+      "index": 7,
+      "role": "Sub",
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": {
+        "hpf_hz": 0.0,
+        "hpf_type": "LR4",
+        "lpf_hz": 60.0,
+        "lpf_type": "LR4",
+        "taps": null,
+        "mode": "iir",
+        "source": "default",
+        "dc_blocker_enabled": true,
+        "dc_blocker_hz": null,
+        "auto_invert_disabled": false,
+        "iir_coeffs_rev": 2
+      }
+    },
+    {
+      "id": "motu:8",
+      "sink_id": "motu",
+      "index": 8,
+      "role": null,
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": null
+    },
+    {
+      "id": "motu:9",
+      "sink_id": "motu",
+      "index": 9,
+      "role": null,
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": null
+    },
+    {
+      "id": "motu:10",
+      "sink_id": "motu",
+      "index": 10,
+      "role": null,
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": null
+    },
+    {
+      "id": "motu:11",
+      "sink_id": "motu",
+      "index": 11,
+      "role": null,
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": null
+    },
+    {
+      "id": "motu:12",
+      "sink_id": "motu",
+      "index": 12,
+      "role": null,
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": null
+    },
+    {
+      "id": "motu:13",
+      "sink_id": "motu",
+      "index": 13,
+      "role": null,
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": null
+    },
+    {
+      "id": "motu:14",
+      "sink_id": "motu",
+      "index": 14,
+      "role": null,
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": null
+    },
+    {
+      "id": "motu:15",
+      "sink_id": "motu",
+      "index": 15,
+      "role": null,
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": null
+    },
+    {
+      "id": "motu:16",
+      "sink_id": "motu",
+      "index": 16,
+      "role": null,
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": null
+    },
+    {
+      "id": "motu:17",
+      "sink_id": "motu",
+      "index": 17,
+      "role": null,
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": null
+    },
+    {
+      "id": "motu:18",
+      "sink_id": "motu",
+      "index": 18,
+      "role": null,
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": null
+    },
+    {
+      "id": "motu:19",
+      "sink_id": "motu",
+      "index": 19,
+      "role": null,
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": null
+    },
+    {
+      "id": "motu:20",
+      "sink_id": "motu",
+      "index": 20,
+      "role": null,
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": null
+    },
+    {
+      "id": "motu:21",
+      "sink_id": "motu",
+      "index": 21,
+      "role": null,
+      "name": "",
+      "hot": {
+        "polarity": 1,
+        "polarity_crossover": 1,
+        "delay_ms": 0.0,
+        "level_db": 0.0,
+        "source": "default"
+      },
+      "design": null
+    }
+  ],
+  "cells": [
+    {
+      "in_channel": "s:239.69.67.1:5004/0",
+      "out_channel": "motu:0",
+      "gain_db": 0.0,
+      "connected": true,
+      "last_connected_gain_db": 0.0,
+      "connected_at_version": 17,
+      "filter": null
+    },
+    {
+      "in_channel": "s:239.69.67.1:5004/0",
+      "out_channel": "motu:7",
+      "gain_db": -6.0,
+      "connected": true,
+      "last_connected_gain_db": -6.0,
+      "connected_at_version": 17,
+      "filter": null
+    },
+    {
+      "in_channel": "s:239.69.67.1:5004/1",
+      "out_channel": "motu:1",
+      "gain_db": 0.0,
+      "connected": true,
+      "last_connected_gain_db": 0.0,
+      "connected_at_version": 17,
+      "filter": null
+    },
+    {
+      "in_channel": "s:239.69.67.1:5004/1",
+      "out_channel": "motu:7",
+      "gain_db": -6.0,
+      "connected": true,
+      "last_connected_gain_db": -6.0,
+      "connected_at_version": 17,
+      "filter": null
+    }
+  ],
+  "bass": {
+    "relations": [
+      {
+        "from_role": "L",
+        "to_sub": "Sub",
+        "enabled": true
+      },
+      {
+        "from_role": "R",
+        "to_sub": "Sub",
+        "enabled": true
+      }
+    ],
+    "crossovers": []
+  },
+  "fingerprint": {
+    "streams": [
+      {
+        "id": "Zidoo bridge 2ch",
+        "group": "239.69.67.1",
+        "port": 5004,
+        "payload_type": 97,
+        "channels": 2,
+        "map": [
+          0,
+          1
+        ]
+      }
+    ],
+    "input_channels": 22,
+    "block_frames": 128,
+    "sample_rate": 48000,
+    "digest": "7a4380f32bc26a44278b88cb453d420b37b316624d82000fb3b0f87f7d1488bd"
+  },
+  "calibrated_at": null,
+  "updated_at": "2026-12-12T11:13:06Z",
+  "seeded_from": "runtime"
+}

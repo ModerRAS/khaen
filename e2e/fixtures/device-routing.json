@@ -1,0 +1,155 @@
+{
+  "ok": true,
+  "schema": "khaen-routing/v1",
+  "source": "fixture:device-model.json (read-only copy of the N150 /var/lib/khaen/model.json)",
+  "version": 24,
+  "config_version": 24,
+  "inputs": [
+    {
+      "id": "s:239.69.67.1:5004/0",
+      "source": "s:239.69.67.1:5004",
+      "label": "Zidoo bridge 2ch ch0",
+      "stream_key": "Zidoo bridge 2ch",
+      "channel_in_stream": 0,
+      "slot": null,
+      "orphaned": false
+    },
+    {
+      "id": "s:239.69.67.1:5004/1",
+      "source": "s:239.69.67.1:5004",
+      "label": "Zidoo bridge 2ch ch1",
+      "stream_key": "Zidoo bridge 2ch",
+      "channel_in_stream": 1,
+      "slot": null,
+      "orphaned": false
+    },
+    {
+      "id": "s:239.69.69.1:5004/0",
+      "source": "s:239.69.69.1:5004",
+      "label": "NSP-FLP01 flow0 (5.1.2) ch0",
+      "stream_key": "NSP-FLP01 flow0 (5.1.2)",
+      "channel_in_stream": 0,
+      "slot": null,
+      "orphaned": false
+    },
+    {
+      "id": "s:239.69.69.1:5004/1",
+      "source": "s:239.69.69.1:5004",
+      "label": "NSP-FLP01 flow0 (5.1.2) ch1",
+      "stream_key": "NSP-FLP01 flow0 (5.1.2)",
+      "channel_in_stream": 1,
+      "slot": null,
+      "orphaned": false
+    },
+    {
+      "id": "s:239.69.69.1:5004/2",
+      "source": "s:239.69.69.1:5004",
+      "label": "NSP-FLP01 flow0 (5.1.2) ch2",
+      "stream_key": "NSP-FLP01 flow0 (5.1.2)",
+      "channel_in_stream": 2,
+      "slot": null,
+      "orphaned": false
+    },
+    {
+      "id": "s:239.69.69.1:5004/3",
+      "source": "s:239.69.69.1:5004",
+      "label": "NSP-FLP01 flow0 (5.1.2) ch3",
+      "stream_key": "NSP-FLP01 flow0 (5.1.2)",
+      "channel_in_stream": 3,
+      "slot": null,
+      "orphaned": false
+    },
+    {
+      "id": "s:239.69.69.1:5004/4",
+      "source": "s:239.69.69.1:5004",
+      "label": "NSP-FLP01 flow0 (5.1.2) ch4",
+      "stream_key": "NSP-FLP01 flow0 (5.1.2)",
+      "channel_in_stream": 4,
+      "slot": null,
+      "orphaned": false
+    },
+    {
+      "id": "s:239.69.69.1:5004/5",
+      "source": "s:239.69.69.1:5004",
+      "label": "NSP-FLP01 flow0 (5.1.2) ch5",
+      "stream_key": "NSP-FLP01 flow0 (5.1.2)",
+      "channel_in_stream": 5,
+      "slot": null,
+      "orphaned": false
+    },
+    {
+      "id": "s:239.69.69.1:5004/6",
+      "source": "s:239.69.69.1:5004",
+      "label": "NSP-FLP01 flow0 (5.1.2) ch6",
+      "stream_key": "NSP-FLP01 flow0 (5.1.2)",
+      "channel_in_stream": 6,
+      "slot": null,
+      "orphaned": false
+    },
+    {
+      "id": "s:239.69.69.1:5004/7",
+      "source": "s:239.69.69.1:5004",
+      "label": "NSP-FLP01 flow0 (5.1.2) ch7",
+      "stream_key": "NSP-FLP01 flow0 (5.1.2)",
+      "channel_in_stream": 7,
+      "slot": null,
+      "orphaned": false
+    }
+  ],
+  "outputs": [
+    "motu:0",
+    "motu:1",
+    "motu:2",
+    "motu:3",
+    "motu:4",
+    "motu:5",
+    "motu:6",
+    "motu:7",
+    "motu:8",
+    "motu:9",
+    "motu:10",
+    "motu:11",
+    "motu:12",
+    "motu:13",
+    "motu:14",
+    "motu:15",
+    "motu:16",
+    "motu:17",
+    "motu:18",
+    "motu:19",
+    "motu:20",
+    "motu:21"
+  ],
+  "cells": [
+    {
+      "in_channel": "s:239.69.67.1:5004/0",
+      "out_channel": "motu:0",
+      "gain_db": 0,
+      "connected": true,
+      "filter": null
+    },
+    {
+      "in_channel": "s:239.69.67.1:5004/0",
+      "out_channel": "motu:7",
+      "gain_db": -6,
+      "connected": true,
+      "filter": null
+    },
+    {
+      "in_channel": "s:239.69.67.1:5004/1",
+      "out_channel": "motu:1",
+      "gain_db": 0,
+      "connected": true,
+      "filter": null
+    },
+    {
+      "in_channel": "s:239.69.67.1:5004/1",
+      "out_channel": "motu:7",
+      "gain_db": -6,
+      "connected": true,
+      "filter": null
+    }
+  ],
+  "reasons": {},
+  "latency": null
+}

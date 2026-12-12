@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# khaen WebUI E2E 入口（CI 与本地共用）。
+#
+# 前置：khaen-daemon 已构建、webui/dist 已构建（CI 里由前面的 step 负责）。
+# 本脚本只负责：按阶段跑测试（栈的起停由 Playwright globalSetup/globalTeardown 做）。
+#
+# 用法：
+#   bash scripts/e2e.sh                 # 全量（CI 用这个）
+#   PHASE=1 bash scripts/e2e.sh         # Phase 1: chromium 13 视口 × 11 页面
+#   PHASE=2 bash scripts/e2e.sh         # Phase 2: webkit + firefox 代表性视口
+#   PHASE=3 bash scripts/e2e.sh         # Phase 3: 路由矩阵横向滚动专项
+#   PHASE=dpr bash scripts/e2e.sh       # 高分屏 DPR 扫描
+#   PHASE=bugs bash scripts/e2e.sh      # 四个已知 bug 定点取证
+#   SKIP_PHASE2=1 ...                   # CI 只装了 chromium 时用
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+export KHAEN_E2E_PORT="${KHAEN_E2E_PORT:-8799}"
+PHASE="${PHASE:-all}"
+
+echo "[e2e] phase=$PHASE port=$KHAEN_E2E_PORT"
+
+case "$PHASE" in
+  1)   npx playwright test --project=chromium tests/matrix.spec.ts ;;
+  2)   npx playwright test --project=webkit --project=firefox tests/matrix.spec.ts ;;
+  3)   npx playwright test --project=chromium tests/routing-pin.spec.ts ;;
+  dpr) npx playwright test --project=chromium tests/dpr.spec.ts ;;
+  bugs) npx playwright test --project=chromium tests/known-bugs.spec.ts ;;
+  all)
+    rc=0
+    # 逐段跑：某段失败也继续跑完，最后统一返回非零（一次只看第一段失败太费时间）
+    npx playwright test --project=chromium tests/matrix.spec.ts    || rc=1
+    npx playwright test --project=chromium tests/routing-pin.spec.ts || rc=1
+    npx playwright test --project=chromium tests/dpr.spec.ts       || rc=1
+    npx playwright test --project=chromium tests/known-bugs.spec.ts || rc=1
+    if [ "${SKIP_PHASE2:-0}" != "1" ]; then
+      npx playwright test --project=webkit --project=firefox tests/matrix.spec.ts || rc=1
+    fi
+    exit "$rc"
+    ;;
+  *) echo "unknown PHASE: $PHASE" >&2; exit 2 ;;
+esac
