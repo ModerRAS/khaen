@@ -263,7 +263,9 @@ jobs:
   # 为什么单独一个 job：它要装三个浏览器 + 跑 200+ 组合，比 check 慢得多，失败也不该阻塞 Rust 门禁。
   e2e:
     name: WebUI 浏览器 E2E（Playwright）
-    runs-on: ubuntu-latest
+    # 必须钉版本：ubuntu-latest 已切到 26.04，而 Playwright 1.57 只支持到 24.04
+    # （实测报 "Playwright does not support chromium on ubuntu26.04-x64"）。
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
