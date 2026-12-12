@@ -7,11 +7,14 @@
  * - 每行 = 角色名 + DAC 号 + ▶/■；右上「全部依次测」；
  * - 单次 2 s、−30 dBFS、显式 confirm；
  * - 同一时刻只允许一路在响；
- * - 「全部依次测」只能由用户点击触发（不自动播放），且随时可停。
+ * - 「全部依次测」只能由用户点击触发（不自动播放），且随时可停；
+ * - 能力门禁（B3）：先读 /api/meta 的 speaker_test 能力，daemon 明确说「未接线」时**预先禁用**并写出
+ *   daemon 的原因（默认部署 KHAEN_SPEAKER_TEST 未开时点击必 503 not_wired —— 不许「点了才失败」）。
  */
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { audioProfileState, startSpeakerTest, stopSpeakerTest } from '@/stores/audioProfile'
+import { ensureMeta, metaSpeakerTestReason, metaSpeakerTestState } from '@/stores/meta'
 import type { ChannelAttrRow } from '@/api/channelAttrs'
 
 const props = withDefaults(
@@ -26,6 +29,25 @@ const props = withDefaults(
 )
 
 const { t } = useI18n({ useScope: 'global' })
+
+onMounted(() => {
+  // 能力快照通常已由 AppShell 预热；直接深链进入 /attrs 时这里保证也有数据。
+  void ensureMeta()
+})
+
+/**
+ * 测试音能力（B3）：wired 才允许点；not_wired 预先禁用并显示 daemon 原因；
+ * unknown（老 daemon 没上报该字段）= 不禁用但如实标注「未上报」，不冒充可用。
+ */
+const capability = computed(() => metaSpeakerTestState())
+const testBlocked = computed(() => capability.value === 'not_wired')
+const testBlockedHint = computed<string | null>(() =>
+  testBlocked.value
+    ? t('speakerTestUi.notWired', { reason: metaSpeakerTestReason() ?? t('speakerTestUi.noReason') })
+    : capability.value === 'unknown'
+      ? t('speakerTestUi.capabilityUnknown')
+      : null
+)
 
 /** 默认正弦 1 kHz：噪声更容易在低频激出房间共振，默认值选不吓人的那个。 */
 const kind = ref<'sine' | 'noise'>('sine')
@@ -161,12 +183,20 @@ onBeforeUnmount(() => {
           <option value="sine">{{ t('speakerTestUi.kindSine') }}</option>
           <option value="noise">{{ t('speakerTestUi.kindNoise') }}</option>
         </select>
-        <button class="k-btn k-btn--sm" type="button" :disabled="testableRows.length === 0" @click="runAll">
+        <button
+          class="k-btn k-btn--sm"
+          type="button"
+          :disabled="testableRows.length === 0 || (testBlocked && !runningAll)"
+          @click="runAll"
+        >
           {{ runningAll ? t('speakerTestUi.stopAll') : t('speakerTestUi.testAll') }}
         </button>
       </div>
     </div>
     <p class="k-small k-dim">{{ t('speakerTestUi.cardHint') }}</p>
+    <p v-if="testBlockedHint !== null" class="k-small" :class="{ 'inline-msg': testBlocked }" role="status">
+      {{ testBlockedHint }}
+    </p>
     <p v-if="inline !== null" class="k-small inline-msg">{{ inline }}</p>
 
     <ul class="speaker-test__list">
@@ -177,7 +207,7 @@ onBeforeUnmount(() => {
           class="k-btn k-btn--sm"
           :class="{ primary: activeDac === row.dac }"
           type="button"
-          :disabled="busy"
+          :disabled="busy || (testBlocked && activeDac !== row.dac)"
           @click="onRow(row.dac)"
         >
           {{ activeDac === row.dac ? t('speakerTestUi.stop') : t('speakerTestUi.play') }}

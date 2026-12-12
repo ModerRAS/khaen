@@ -13,6 +13,8 @@ import {
   capabilityReason,
   createMetaApi,
   opState,
+  speakerTestReason,
+  speakerTestState,
   surfaceState,
   type CapabilityState,
   type MetaApi,
@@ -131,6 +133,16 @@ export function metaSurfaceState(surface: string): CapabilityState {
 /** host 控制 op 能力三态。 */
 export function metaOpState(op: string): CapabilityState {
   return opState(metaState.data, op)
+}
+
+/** 测试音能力三态（B3：daemon 的 speaker_test.wired 优先，not_wired 兜底）。 */
+export function metaSpeakerTestState(): CapabilityState {
+  return speakerTestState(metaState.data)
+}
+
+/** 测试音不可用原因（daemon 原文；可用/未上报时 null）。 */
+export function metaSpeakerTestReason(): string | null {
+  return speakerTestReason(metaState.data)
 }
 
 /** 未接通原因（surface / op）。 */

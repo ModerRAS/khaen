@@ -3,7 +3,7 @@
  * 通道属性编辑器 —— **唯一实现**：方案与声道 tab③ 与「通道属性」导航页都渲染它（单一编辑者原则）。
  * 数据：GET /api/channels 的 channels[].attr。只回显后端值；缺失 = 未上报 + 原因。
  * 极性显示 effective，tooltip 给出 用户 × 分频 → 生效；latency_ms 是引擎内部延迟，只放 tooltip。
- * 延迟/电平的写入接口 daemon 尚未提供（docs/API.md 无 /api/attrs），所以「应用」如实禁用。
+ * 写入：PUT /api/channels/{id}（docs/API.md §5，逐通道串行 + 部分失败反向回滚），走共享 apiClient。
  */
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -362,10 +362,14 @@ async function load(): Promise<void> {
   loading.value = true
   error.value = null
   try {
-    snapshot.value = await fetchChannelAttrs()
+    // B4：必须传共享 apiClient。fetchChannelAttrs 不传参时用的是默认构造的 client，
+    // 没有 onUnauthorized/onForbidden —— 会话过期时不会跳登录页，页面只剩「加载失败：unauthorized」。
+    snapshot.value = await fetchChannelAttrs(apiClient)
   } catch (cause) {
     snapshot.value = null
-    error.value = cause instanceof ApiError ? cause.code : String(cause)
+    // B5：daemon 的 {code,message,details} 原样展示，不吞成裸 code（同页写路径已如此）。
+    const text = formatDaemonError(cause)
+    error.value = text.length > 0 ? text : String(cause)
   } finally {
     loading.value = false
   }

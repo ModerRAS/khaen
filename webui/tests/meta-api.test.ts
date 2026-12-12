@@ -7,6 +7,8 @@ import {
   createMetaApi,
   opState,
   parseMeta,
+  speakerTestReason,
+  speakerTestState,
   surfaceState
 } from '../src/api/meta.ts'
 import { createRecordingFetch, jsonResponse } from '../scripts/mock-test-support.mjs'
@@ -73,6 +75,58 @@ test('parseMeta rejects type drift instead of treating it as full capability', (
   assert.throws(() => parseMeta({ surfaces: { volume: 'yes' } }), /must be a boolean/)
   assert.throws(() => parseMeta({ not_wired: [{ reason: 'no key' }] }), /must carry op or surface/)
   assert.throws(() => parseMeta({ ops: 'status' }), /ops must be an array/)
+})
+
+test('parseMeta reads the speaker_test capability block and gates the tone buttons (B3)', () => {
+  // 开关打开 + rt-host 广播 test_tone：唯一允许点「测试音」的状态。
+  const wired = parseMeta({
+    ...META,
+    speaker_test: {
+      configured: true,
+      wired: true,
+      code: null,
+      window: { configured: true, spec: '09:00-11:00,15:00-17:00' },
+      reason: null
+    }
+  })
+  assert.equal(wired.speakerTest?.wired, true)
+  assert.equal(wired.speakerTest?.windowSpec, '09:00-11:00,15:00-17:00')
+  assert.equal(speakerTestState(wired), 'wired')
+  assert.equal(speakerTestReason(wired), null)
+
+  // 默认部署（KHAEN_SPEAKER_TEST 未开）：预先禁用并给出 daemon 原文原因。
+  const blocked = parseMeta({
+    ...META,
+    not_wired: [{ op: 'speaker_test', reason: 'KHAEN_SPEAKER_TEST is not enabled' }],
+    speaker_test: {
+      configured: false,
+      wired: false,
+      code: 'not_wired',
+      window: { configured: false, spec: null },
+      reason: 'KHAEN_SPEAKER_TEST is not enabled'
+    }
+  })
+  assert.equal(speakerTestState(blocked), 'not_wired')
+  assert.equal(speakerTestReason(blocked), 'KHAEN_SPEAKER_TEST is not enabled')
+
+  // 老 daemon 没有 speaker_test 块，但 not_wired 里有 op 条目：同样能禁用 + 显示原因。
+  const legacy = parseMeta({ ...META, not_wired: [{ op: 'speaker_test', reason: 'not enabled by configuration' }] })
+  assert.equal(legacy.speakerTest, null)
+  assert.equal(speakerTestState(legacy), 'not_wired')
+  assert.equal(speakerTestReason(legacy), 'not enabled by configuration')
+
+  // 什么都没上报：unknown（不冒充可用，也不倒过来禁用），且没有原因可显示。
+  const silent = parseMeta(META)
+  assert.equal(silent.speakerTest, null)
+  assert.equal(speakerTestState(silent), 'unknown')
+  assert.equal(speakerTestReason(silent), null)
+  assert.equal(speakerTestState(null), 'unknown')
+})
+
+test('parseMeta rejects speaker_test type drift instead of assuming the tone is wired', () => {
+  assert.throws(() => parseMeta({ speaker_test: { wired: 'yes' } }), /wired must be a boolean/)
+  assert.throws(() => parseMeta({ speaker_test: { window: { configured: 1 } } }), /configured must be a boolean/)
+  assert.throws(() => parseMeta({ speaker_test: 'on' }), /speaker_test must be an object or null/)
 })
 
 test('meta API fetches GET /api/meta with credentials and no CSRF', async () => {

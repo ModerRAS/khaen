@@ -82,12 +82,21 @@ const applyBlockReason = computed(() =>
 )
 /** 「应用后」方案的 sha256：result.plan 缺失时用 plan.bin 工件的 sha（rt-host job 的真实凭据）。 */
 const afterPlanSha256 = computed(() => afterPlan.value?.sha256 ?? gate.value.planSha256)
-const canRollback = computed(() => props.job !== null && props.job.apply_state === 'applied')
+/**
+ * 回滚门禁与 apply 同源（都看 daemon 回读的 apply_state，见 applyGate.ts）。
+ * 旧实现直接读 props.job.apply_state，而 apply 之后 job 不会被回读 -> 回滚永远灰（B1）。
+ */
+const canRollback = computed(() => gate.value.canRollback)
+const rollbackBlockReason = computed(() =>
+  gate.value.rollbackReasonKey === null ? null : t(gate.value.rollbackReasonKey)
+)
 const busy = computed(() => calibrationState.busy.apply || calibrationState.busy.rollback)
 
 const applyReceipt = computed(() => calibrationState.lastApply)
 const rollbackReceipt = computed(() => calibrationState.lastRollback)
 const actionError = computed(() => calibrationState.actionError)
+/** apply/rollback 已生效但 job 回读失败（B1）：必须明说状态可能滞后，不能把回滚按钮留在灰态还不解释。 */
+const readbackError = computed(() => calibrationState.controlReadbackError)
 
 /* ------------------------------------------------- 回执按 kind 收窄（不交叉取值） */
 
@@ -314,6 +323,10 @@ function exportConfig(): void {
     <p v-if="applyBlockReason !== null" class="apply-panel__blocked" role="status">
       {{ applyBlockReason }}
     </p>
+    <!-- 回滚灰着时必须说清原因（「未应用所以不能回滚」是正常态，用中性色）；「应用」被禁时上面那条已解释整个状态，不重复刷屏。 -->
+    <p v-else-if="rollbackBlockReason !== null" class="aux-text" role="status">
+      {{ rollbackBlockReason }}
+    </p>
 
     <section v-if="pendingApply || pendingRollback" class="apply-panel__receipt apply-panel__receipt--draft" role="status">
       <h3 class="apply-panel__side-title">{{ t('calibrationEdit.staged.pendingTitle') }}</h3>
@@ -388,6 +401,11 @@ function exportConfig(): void {
 
     <p v-if="actionError" class="banner banner--danger" role="alert">
       {{ t(actionError.i18nKey) }}<span v-if="actionError.detail" class="aux-text"> — {{ actionError.detail }}</span>
+    </p>
+
+    <p v-if="readbackError !== null" class="banner banner--danger" role="alert">
+      {{ t('calibrationEdit.readback.failed', { code: readbackError.code }) }}
+      <span v-if="readbackError.detail" class="aux-text"> — {{ readbackError.detail }}</span>
     </p>
 
     <section v-if="applyApplied" class="apply-panel__receipt">

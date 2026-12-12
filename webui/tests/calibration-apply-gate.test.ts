@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url'
 import { applyGate, PLAN_ARTIFACT_NAME } from '../src/components/calibration/applyGate.ts'
 import zhCN from '../src/i18n/zh-CN.ts'
 import enUS from '../src/i18n/en-US.ts'
+import zhCalibrationEdit from '../src/i18n/messages/calibrationEdit.zh-CN.ts'
+import enCalibrationEdit from '../src/i18n/messages/calibrationEdit.en-US.ts'
 import { parseJobResponse } from '../src/api/calibration.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -168,5 +170,76 @@ test('ApplyPanel gates on the plan artifact instead of result.plan and shows the
   assert.ok(
     PANEL_SOURCE.includes('planSha256') || PANEL_SOURCE.includes('afterPlanSha256'),
     'the after-plan sha must fall back to the plan artifact for rt-host jobs'
+  )
+})
+
+/* ---------------------------------------------------------------------------
+ * B1（2026-12-13 审计）：应用后「回滚」永久禁用、且「应用」还能重复点。
+ *
+ * 责任不只在面板：apply 成功之后 job 已进终态、轮询停了，daemon 的 apply_state 不会自己
+ * 回到 store（stores/calibration.ts 的 applyJob/rollbackJob 现在会回读 job）。
+ * 这里钉住"回读之后"的门禁语义：应用 -> 回滚可点、应用不可点；回滚 -> 反过来。
+ * ------------------------------------------------------------------------- */
+
+test('B1: an applied job enables rollback and disables apply (so it cannot be applied twice)', () => {
+  const gate = applyGate(jobOf({ apply_state: 'applied', applied_version: 7 }))
+  assert.equal(gate.canRollback, true, 'after apply the rollback button must be enabled')
+  assert.equal(gate.rollbackReasonKey, null)
+  assert.equal(gate.canApply, false, 'an applied job must not be applicable again')
+  assert.equal(gate.reasonKey, 'calibration.review.blocked.alreadyApplied')
+})
+
+test('B1: a not-applied job keeps rollback disabled with a concrete reason', () => {
+  const gate = applyGate(jobOf())
+  assert.equal(gate.canRollback, false)
+  assert.equal(gate.rollbackReasonKey, 'calibrationEdit.rollback.blockedNotApplied')
+})
+
+test('B1: after a rollback apply becomes possible again and rollback is disabled', () => {
+  const gate = applyGate(jobOf({ apply_state: 'rolled_back' }))
+  assert.equal(gate.canApply, true)
+  assert.equal(gate.canRollback, false)
+  assert.equal(gate.rollbackReasonKey, 'calibrationEdit.rollback.blockedNotApplied')
+})
+
+test('B1: no job blocks rollback too, with the no-job reason', () => {
+  const gate = applyGate(null)
+  assert.equal(gate.canRollback, false)
+  assert.equal(gate.rollbackReasonKey, 'calibration.review.blocked.noJob')
+})
+
+test('B1: rollback stays possible even if the plan artifact is gone (undo what was applied)', () => {
+  const gate = applyGate(jobOf({ apply_state: 'applied', artifacts: [] }))
+  assert.equal(gate.canRollback, true)
+  assert.equal(gate.canApply, false)
+})
+
+test('B1: the rollback block reason and readback warning have zh-CN and en-US copy', () => {
+  const keys = ['calibrationEdit.rollback.blockedNotApplied', 'calibrationEdit.readback.failed']
+  for (const key of keys) {
+    for (const [locale, messages] of [
+      ['zh-CN', zhCalibrationEdit],
+      ['en-US', enCalibrationEdit]
+    ] as const) {
+      const text = message(messages, key)
+      assert.equal(typeof text, 'string', locale + ' is missing ' + key)
+      assert.ok((text as string).trim().length > 0, locale + ' ' + key + ' is empty')
+    }
+  }
+})
+
+test('B1: ApplyPanel takes canRollback from the tested gate and reports a failed job readback', () => {
+  assert.ok(
+    PANEL_SOURCE.includes('gate.value.canRollback'),
+    'ApplyPanel must read canRollback from applyGate(job) instead of props.job.apply_state (B1)'
+  )
+  assert.equal(
+    /const canRollback = computed\(\(\) => props\.job !== null && props\.job\.apply_state === 'applied'\)/.test(PANEL_SOURCE),
+    false,
+    'the old props.job.apply_state rollback gate must be gone'
+  )
+  assert.ok(
+    PANEL_SOURCE.includes('controlReadbackError'),
+    'a failed job readback after apply/rollback must be surfaced, not silently ignored'
   )
 })

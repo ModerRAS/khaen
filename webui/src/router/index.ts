@@ -4,7 +4,7 @@
  * 已落地：/login（登录/初始化，公开）、/（概览）、/volume（音量与静音 + MOTU）、/mode（工作模式）、
  * /routing（路由矩阵，可编辑两阶段）、/layout（内容布局，可编辑两阶段）、/speakers（音频映射/Speaker Layout）、
  * /format（音频格式）、
- * /channels（方案与声道）、/calibration（校准列表）、
+ * /channels（方案与声道）、/calibration（校准四步，旧页在 /calibration/legacy）、
  * /system（系统信息）、/system/logs（日志）。
  * 菜单里已没有灰显页面；未注册的深链由 catch-all 重定向回 /（后续里程碑接入时再补 route record）。
  *
@@ -26,6 +26,7 @@ import FormatView from '@/views/FormatView.vue'
 import Aes67View from '@/views/Aes67View.vue'
 import RoutingView from '@/views/RoutingView.vue'
 import CalibrationView from '@/views/CalibrationView.vue'
+import CalibrationViewV2 from '@/views/CalibrationViewV2.vue'
 import SystemView from '@/views/SystemView.vue'
 import SystemLogsView from '@/views/SystemLogsView.vue'
 import { ensureSession, setUnauthorizedHandler } from '@/stores/session'
@@ -142,9 +143,16 @@ const routes: RouteRecordRaw[] = [
         component: RoutingView,
         meta: { requiresAuth: true, titleKey: 'nav.routing' }
       },
+      // 校准：四步重写（D-034）为主入口；旧页按 D-029 保留，深链 /calibration/legacy 可达但不进菜单
       {
         path: 'calibration',
         name: 'calibration',
+        component: CalibrationViewV2,
+        meta: { requiresAuth: true, titleKey: 'nav.calibration' }
+      },
+      {
+        path: 'calibration/legacy',
+        name: 'calibration-legacy',
         component: CalibrationView,
         meta: { requiresAuth: true, titleKey: 'nav.calibration' }
       },

@@ -17,10 +17,20 @@ import { systemInfoState, refreshSystemInfo } from '@/stores/system'
 import { statusState, refreshStatus } from '@/stores/status'
 import { ensureLimits, limitsState } from '@/stores/limits'
 import { ApiError } from '@/api/client'
+import { formatDaemonError } from '@/api/daemonError'
 import { apiClient, ensureSession } from '@/stores/session'
 import { setLastApplyNotice } from '@/stores/pending'
-import { controlEngine, createSystemApi, fetchCoeffJson, formatVersionLabel, versionConsistency } from '@/api/system'
+import {
+  controlEngine,
+  createSystemApi,
+  fetchCoeffJson,
+  formatVersionLabel,
+  versionConsistency,
+  type EngineAction
+} from '@/api/system'
 import { abortControlDraft, commitControlDraft, controlState, prepareMode } from '@/stores/control'
+import { daemonReason, engineControlCapability, isEnginePolicyDenial } from '@/components/system/engineGate'
+import { ensureMeta, metaCapabilityReason, metaOpState, metaState, refreshMeta } from '@/stores/meta'
 import type { RunMode } from '@/api/control'
 
 const { t } = useI18n({ useScope: 'global' })
@@ -41,9 +51,48 @@ const engineState = computed(() => status.value?.state?.value ?? null)
 
 const modeTarget = ref<RunMode | null>(null)
 const switching = ref(false)
-/** 两步结果分开记：配置一步、引擎一步，半成功时两行都看得到。 */
+/**
+ * 两步结果分开记：引擎一步、配置一步（顺序见 switchMode），半成功时两行都看得到。
+ * 注意顺序：**引擎先、配置后**（B2）—— 能力未上报的部署被 403 拒绝时，配置一步都还没动。
+ */
 const stepConfig = ref<string | null>(null)
 const stepEngine = ref<string | null>(null)
+
+/** 引擎控制能力在 /api/meta 里的 op 名（daemon 以后登记进 not_wired/ops 即自动生效）。 */
+const ENGINE_CONTROL_OP = 'engine.control'
+
+/**
+ * 本会话从 403 unsupported 学到的拒绝原因（daemon 原文）。
+ * 用途：预禁用按钮 —— 默认部署第一次点击后立刻变灰并写明原因，而不是每次都点。
+ * 手动刷新（RefreshButton）/ 重载页面会清空它（部署可能被改过）。
+ */
+const learnedEngineDenial = ref<string | null>(null)
+
+/**
+ * 引擎启停能力（B2 门禁）：system/info.engine -> 本会话学到的 403 -> meta not_wired。
+ * unknown = daemon 没上报该能力：不禁用（否则会把「开关都开」的部署误伤），但如实标注。
+ */
+const engineCapability = computed(() =>
+  engineControlCapability({
+    info: info.value?.engine ?? null,
+    meta: metaOpState(ENGINE_CONTROL_OP),
+    metaReason: metaCapabilityReason({ op: ENGINE_CONTROL_OP }),
+    learnedDenialReason: learnedEngineDenial.value
+  })
+)
+const engineBlocked = computed(() => engineCapability.value.state === 'not_wired')
+/** 禁用原因（daemon 原文优先；没有原文也要说清楚，不许只说「不可用」）。 */
+const engineBlockedReason = computed<string | null>(() => {
+  if (!engineBlocked.value) return null
+  const reason = engineCapability.value.reason
+  return reason === null ? t('sysV2.engineGateBlockedNoReason') : t('sysV2.engineGateBlocked', { reason })
+})
+/** 能力未上报时的诚实标注（不是错误，也不冒充可用）。 */
+const engineUnknownHint = computed<string | null>(() =>
+  engineCapability.value.state === 'unknown' && metaState.phase !== 'loading'
+    ? t('sysV2.engineCapabilityUnknown')
+    : null
+)
 
 const versionText = computed(() => {
   const value = info.value?.release_version ?? info.value?.crate_version ?? null
@@ -102,7 +151,18 @@ const limitsReason = computed<string | null>(() =>
 )
 
 async function reload(): Promise<void> {
-  await Promise.all([refreshSystemInfo(), refreshStatus(), ensureLimits(true)])
+  // ensureMeta 用缓存（AppShell 预热过）：普通回读不需要再打一次 /api/meta。
+  await Promise.all([refreshSystemInfo(), refreshStatus(), ensureMeta(), ensureLimits(true)])
+}
+
+/**
+ * 手动刷新（顶栏 RefreshButton）：除了重取数据，还**强制重取能力快照并忘掉本会话学到的引擎拒绝**——
+ * 部署的 KHAEN_ALLOW_ENGINE_CONTROL 可能刚被改过，能力不能一直粘在「上次被拒」。
+ */
+async function refreshAll(): Promise<void> {
+  learnedEngineDenial.value = null
+  await refreshMeta()
+  await reload()
 }
 
 /**
@@ -116,55 +176,79 @@ async function onPasswordChanged(): Promise<void> {
   await reload()
 }
 
-/** 切模式：prepare 签草稿 → commit 生效 → 回读 status/info（界面必须能看见变化）。 */
+/**
+ * 切模式：**先引擎启停，后模式配置**（B2 的安全顺序），两步都成功才算成功。
+ *
+ * 为什么不是旧顺序（先 prepare+commit 再动引擎）：默认部署没有 KHAEN_ALLOW_ENGINE_CONTROL=1 时
+ * 引擎那一步必然 403，旧顺序会先把模式配置真的改掉，界面停在「配置已改、引擎没启停」的半成功。
+ * 现在引擎被拒时配置一步都没动（可原样重试），并且 403 unsupported 会被记住 -> 按钮立刻预禁用。
+ */
 async function switchMode(target: RunMode): Promise<void> {
   if (switching.value || target === engineState.value) return
+  // 门禁兜底（按钮已禁用）：任何入口都不允许「先改配置再发现引擎不让动」。
+  if (engineBlocked.value) {
+    stepEngine.value = engineBlockedReason.value ?? t('sysV2.engineGateBlockedNoReason')
+    ElMessage.error(stepEngine.value)
+    return
+  }
   switching.value = true
   modeTarget.value = target
-  const action = target === 'aes67' ? 'start' : 'stop'
+  const action: EngineAction = target === 'aes67' ? 'start' : 'stop'
+  stepConfig.value = null
+  stepEngine.value = null
   try {
-    // 第一步：提交模式配置（两阶段，失败即 abort，不碰引擎）
+    // ① 引擎启停：真正动 khaen-rt-host（独占声卡的进程）；被拒时下面两段都没跑过。
+    const engineAck = await controlEngine(client, action)
+    if (!engineAck.ok) {
+      stepEngine.value = t('sysV2.engineRefusedNoConfig', { reason: engineAck.reason ?? t('sysV2.unknown') })
+      setLastApplyNotice(stepEngine.value)
+      ElMessage.error(stepEngine.value)
+      return
+    }
+    stepEngine.value = t('sysV2.modeStepEngineDone', { action })
+    // ② 模式配置（两阶段：prepare 只签草稿；失败即 abort，绝不把「未生效」显示成已切换）
     const draft = await prepareMode(target)
     if (draft === null) {
-      ElMessage.error(t('sysV2.modeFailed', { reason: controlState.error?.detail ?? controlState.error?.code ?? 'prepare' }))
+      await abortControlDraft()
+      stepConfig.value = t('sysV2.engineDoneConfigFailed', {
+        action,
+        reason: controlState.error?.detail ?? controlState.error?.code ?? 'prepare'
+      })
+      setLastApplyNotice(stepConfig.value)
+      ElMessage.error(stepConfig.value)
       return
     }
     const ack = await commitControlDraft()
     if (ack === null) {
       await abortControlDraft()
-      ElMessage.error(t('sysV2.modeFailed', { reason: controlState.error?.detail ?? controlState.error?.code ?? 'commit' }))
+      stepConfig.value = t('sysV2.engineDoneConfigFailed', {
+        action,
+        reason: controlState.error?.detail ?? controlState.error?.code ?? 'commit'
+      })
+      setLastApplyNotice(stepConfig.value)
+      ElMessage.error(stepConfig.value)
       return
     }
     stepConfig.value = t('sysV2.modeStepConfigDone', { mode: target })
-    // 第二步：真正启停 khaen-rt-host；两段都成功才算成功，403 是半成功
-    const engineAck = await controlEngine(client, action)
-    if (!engineAck.ok) {
-      stepEngine.value = t('sysV2.engineFailed', { reason: engineAck.reason ?? t('sysV2.unknown') })
-      setLastApplyNotice(t('sysV2.engineFailed', { reason: engineAck.reason ?? t('sysV2.unknown') }))
-      ElMessage.error(t('sysV2.engineFailed', { reason: engineAck.reason ?? t('sysV2.unknown') }))
-      return
-    }
-    stepEngine.value = t('sysV2.modeStepEngineDone', { action })
     setLastApplyNotice(null)
     await reload()
     ElMessage.success(t(action === 'start' ? 'sysV2.modeDoneStart' : 'sysV2.modeDoneStop', { mode: target }))
   } catch (cause) {
-    await reload()
-    if (cause instanceof ApiError && cause.status === 403) {
-      const details = typeof cause.details === 'object' && cause.details !== null ? (cause.details as Record<string, unknown>) : {}
-      const reason = typeof details.reason === 'string' ? details.reason : cause.message
-      stepEngine.value = t('sysV2.engineUnsupported', { reason })
-      setLastApplyNotice(t('sysV2.engineUnsupported', { reason }))
-      ElMessage.error(t('sysV2.engineUnsupported', { reason }))
-    } else if (cause instanceof ApiError) {
-      const details = typeof cause.details === 'object' && cause.details !== null ? (cause.details as Record<string, unknown>) : {}
-      const reason = typeof details.reason === 'string' ? details.reason : cause.message
-      stepEngine.value = t('sysV2.modeStepEngineNot', { reason })
-      ElMessage.error(t('sysV2.engineFailed', { reason }))
+    if (cause instanceof ApiError && isEnginePolicyDenial(cause)) {
+      // 部署策略未开：把 daemon 原文记成本会话能力，按钮立刻预禁用（不是「点了才失败」循环）。
+      learnedEngineDenial.value = daemonReason(cause)
+      stepEngine.value = t('sysV2.engineRefusedNoConfig', {
+        reason: learnedEngineDenial.value ?? formatDaemonError(cause)
+      })
+    } else if (cause instanceof ApiError && cause.status === 403) {
+      // S1：403 不都是「引擎控制没开」—— CSRF/会话失效也会 403，指错排查方向最糟。
+      stepEngine.value = t('sysV2.engineForbidden', { code: cause.code, reason: formatDaemonError(cause) })
     } else {
-      stepEngine.value = t('sysV2.modeStepEngineNot', { reason: String(cause) })
-      ElMessage.error(t('sysV2.engineFailed', { reason: String(cause) }))
+      stepEngine.value = t('sysV2.engineCallFailed', { reason: formatDaemonError(cause) })
     }
+    setLastApplyNotice(stepEngine.value)
+    ElMessage.error(stepEngine.value)
+    await reload()
   } finally {
     switching.value = false
     modeTarget.value = null
@@ -216,6 +300,8 @@ async function downloadDiagnostics(): Promise<void> {
 }
 
 onMounted(() => {
+  // 能力快照通常已由 AppShell 预热；直接深链进入 /system 时这里保证也有数据（B2 门禁要用）。
+  void ensureMeta()
   void reload()
 })
 </script>
@@ -227,7 +313,7 @@ onMounted(() => {
       <div class="sub">{{ t('sysV2.sub') }}</div>
       <span class="k-spacer" />
       <span class="k-own">{{ t('sysV2.partialEditable') }}</span>
-      <RefreshButton :busy="loading" @click="reload" />
+      <RefreshButton :busy="loading" @click="refreshAll" />
     </header>
 
     <section class="k-tiles">
@@ -329,7 +415,7 @@ onMounted(() => {
           class="k-chip"
           :class="{ on: engineState === 'aes67' }"
           type="button"
-          :disabled="switching"
+          :disabled="switching || engineBlocked"
           @click="switchMode('aes67')"
         >
           {{ t('sysV2.modeAes67') }}
@@ -338,14 +424,17 @@ onMounted(() => {
           class="k-chip"
           :class="{ on: engineState === 'off' }"
           type="button"
-          :disabled="switching"
+          :disabled="switching || engineBlocked"
           @click="switchMode('off')"
         >
           {{ t('sysV2.modeOff') }}
         </button>
       </div>
-      <p v-if="stepConfig" class="k-small step">{{ stepConfig }}</p>
+      <!-- 门禁：不可点时必须在按钮旁写明 daemon 原文原因（灰着不说 = 用户没法自救）。 -->
+      <p v-if="engineBlockedReason !== null" class="k-small warn" role="status">{{ engineBlockedReason }}</p>
+      <p v-else-if="engineUnknownHint !== null" class="k-small k-dim" role="status">{{ engineUnknownHint }}</p>
       <p v-if="stepEngine" class="k-small step">{{ stepEngine }}</p>
+      <p v-if="stepConfig" class="k-small step">{{ stepConfig }}</p>
       <div class="facts">
         <div>
           <div class="t">{{ t('sysV2.engineProcess') }}</div>

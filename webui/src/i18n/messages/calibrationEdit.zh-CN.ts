@@ -79,6 +79,12 @@ const messages = {
       filenameFallback: '服务端未给 Content-Disposition 文件名，使用产物名：{name}',
       shaHeader: 'daemon 上报的产物 sha256（未在本地重算）'
     },
+    rollback: {
+      blockedNotApplied: '尚未应用：回滚只能撤销已应用的方案（apply_state 必须是 applied；本按钮的含义不是「撤销草稿」）。'
+    },
+    readback: {
+      failed: '回执已生效，但 job 状态回读失败（{code}）：本面板的 apply/回滚状态可能滞后，请刷新页面核对后再操作。'
+    },
     error: {
       noPendingDraft: '本地没有待提交的 prepare 草稿（未发送 commit/abort 请求）。'
     }

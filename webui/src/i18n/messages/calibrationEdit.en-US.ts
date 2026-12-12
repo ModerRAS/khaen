@@ -76,6 +76,12 @@ const messages = {
       filenameFallback: 'Server sent no Content-Disposition filename; using the artifact name: {name}',
       shaHeader: 'artifact sha256 reported by the daemon (not recomputed locally)'
     },
+    rollback: {
+      blockedNotApplied: 'Not applied yet: rolling back can only undo an applied plan (apply_state must be "applied"); this button is not "discard draft".'
+    },
+    readback: {
+      failed: 'The receipt is in effect but re-reading the job failed ({code}): this panel may show a stale apply/rollback state; refresh and verify before acting again.'
+    },
     error: {
       noPendingDraft: 'There is no pending prepare draft locally (no commit/abort request was sent).'
     }

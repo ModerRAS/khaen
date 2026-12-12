@@ -85,6 +85,19 @@ export interface SystemRestartCapability {
   last_restarted_at: string | null
 }
 
+/**
+ * 引擎启停能力（B2 的候选字段，与 restart 块同构）。
+ *
+ * 当前 daemon（v0.1.52 及以前）**不下发**该块（只下发 restart），所以它是可选字段：
+ * 缺失 = null = 「daemon 未上报」，不得当成 allowed=false，也不得当成 allowed=true。
+ * daemon 以后按 restart 的形状加上 `"engine": {allowed, reason, target}` 后，前端门禁自动生效。
+ */
+export interface SystemEngineCapability {
+  allowed: boolean | null
+  reason: string | null
+  target: string | null
+}
+
 /** GET /api/system/info 响应。 */
 export interface SystemInfo {
   schema: string
@@ -109,6 +122,8 @@ export interface SystemInfo {
   devices: SystemDevice[]
   host_link: SystemHostLink
   restart: SystemRestartCapability
+  /** 引擎启停能力（可选；缺失 = null = daemon 未上报，见 SystemEngineCapability）。 */
+  engine: SystemEngineCapability | null
   /** 字段路径 -> 缺失原因。 */
   reasons: Record<string, string>
 }
@@ -335,6 +350,19 @@ function parseRestart(value: unknown): SystemRestartCapability {
   }
 }
 
+/** 引擎能力块：缺失返回 null（老 daemon）；存在时逐字段校验，畸形一律 invalid_response。 */
+function parseEngine(value: unknown): SystemEngineCapability | null {
+  const record = asRecord(value, 'engine')
+  if (record === null) {
+    return null
+  }
+  return {
+    allowed: readBoolean(record, 'allowed', 'engine'),
+    reason: readString(record, 'reason', 'engine'),
+    target: readString(record, 'target', 'engine')
+  }
+}
+
 /** 解析 /api/system/info；结构不合法一律 invalid_response（不把畸形响应当成功）。 */
 export function parseSystemInfo(body: unknown): SystemInfo {
   const record = asRecord(body, 'body')
@@ -361,6 +389,7 @@ export function parseSystemInfo(body: unknown): SystemInfo {
     devices: parseDevices(record.devices),
     host_link: parseHostLink(record.host_link),
     restart: parseRestart(record.restart),
+    engine: parseEngine(record.engine),
     reasons: readReasons(record.reasons)
   }
 }

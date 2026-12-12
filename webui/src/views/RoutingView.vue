@@ -887,7 +887,9 @@ async function load(): Promise<void> {
     clearDraft()
   } catch (cause) {
     matrix.value = null
-    error.value = cause instanceof ApiError ? cause.code : String(cause)
+    // B5：daemon 的 {code,message,details} 原样展示（吞成裸 code 会丢掉「哪个字段/范围多少」）。
+    const text = formatDaemonError(cause)
+    error.value = text.length > 0 ? text : String(cause)
   } finally {
     loading.value = false
   }
@@ -1032,7 +1034,9 @@ async function applyPreset(name: RoutingPresetName): Promise<void> {
     clearDraft()
     ElMessage.success(t('routingV2.toastApply', { count: result.changed ?? result.cells.length }))
   } catch (cause) {
-    ElMessage.error(t('routingV2.failed', { reason: cause instanceof ApiError ? cause.code : String(cause) }))
+    // B5 同类：预设应用失败也只显示裸 code，daemon message 被吞掉。
+    const text = formatDaemonError(cause)
+    ElMessage.error(t('routingV2.failed', { reason: text.length > 0 ? text : String(cause) }))
   }
 }
 

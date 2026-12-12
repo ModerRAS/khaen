@@ -20,6 +20,8 @@ const messages = {
     unassigned: '未分配',
     busy: '正在校准，稍后再试',
     notWired: '后端未接入喇叭测试：{reason}',
+    noReason: 'daemon 未给出原因',
+    capabilityUnknown: '能力快照里没有测试音状态（/api/meta 未上报 speaker_test）：能不能播只能由一次请求确定，失败会显示 daemon 原文。',
     gateDenied: '出声门禁拒绝：{reason}',
     failed: '测试失败',
     failedReason: '测试失败：{reason}'

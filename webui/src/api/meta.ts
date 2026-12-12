@@ -29,6 +29,26 @@ export interface MetaNotWiredEntry {
   reason: string
 }
 
+/**
+ * /api/meta 的 speaker_test 能力块（daemon meta.rs + speaker_test::meta_capability）。
+ *
+ * 缺失（null）= 老 daemon 未上报该字段：不得当成「可用」，也不得当成「不可用」，由调用方按 unknown 处理。
+ */
+export interface MetaSpeakerTestCapability {
+  /** 配置开关（KHAEN_SPEAKER_TEST）是否打开。 */
+  configured: boolean | null
+  /** 真正可以发测试音（配置 + rt-host 广播 test_tone + 控制链路可用）。 */
+  wired: boolean | null
+  /** daemon 稳定码（not_wired / host_link_unavailable …）；可用时 null。 */
+  code: string | null
+  /** 声音窗口是否配置（出声窗口由 daemon 强制，前端不重算）。 */
+  windowConfigured: boolean | null
+  /** 声音窗口表达式（如 08:30-12:00、09:00-11:00,15:00-17:00）；未配置为 null。 */
+  windowSpec: string | null
+  /** 不可用原因（daemon 原文，不改写）。 */
+  reason: string | null
+}
+
 /** 归一化后的能力快照。 */
 export interface MetaCapabilities {
   apiVersion: string | null
@@ -43,6 +63,8 @@ export interface MetaCapabilities {
   calibration: { wired: boolean | null; reason: string | null }
   /** daemon→rt-host 控制通道能力（形状由 daemon 维护，前端只展示）。 */
   hostLink: Record<string, unknown> | null
+  /** 测试音能力块（T71；老 daemon 缺失为 null，不冒充可用）。 */
+  speakerTest: MetaSpeakerTestCapability | null
   /** 未接通能力清单（op/surface 二选一）。 */
   notWired: MetaNotWiredEntry[]
 }
@@ -153,6 +175,32 @@ function readSurfaces(record: Record<string, unknown>): { list: string[]; states
   }
 }
 
+/**
+ * speaker_test 能力块：缺失返回 null（老 daemon）；存在时逐字段校验，畸形一律 invalid_response。
+ *
+ * 形状见 daemon speaker_test::meta_capability：
+ *   {configured, wired, code, window:{configured, spec}, reason}
+ */
+function readSpeakerTest(record: Record<string, unknown>): MetaSpeakerTestCapability | null {
+  const value = record.speaker_test
+  if (value === null || value === undefined) {
+    return null
+  }
+  const object = asRecord(value, 'speaker_test')
+  if (object === null) {
+    return null
+  }
+  const window = asRecord(object.window, 'speaker_test.window')
+  return {
+    configured: readBoolean(object, 'configured'),
+    wired: readBoolean(object, 'wired'),
+    code: readString(object, 'code'),
+    windowConfigured: window === null ? null : readBoolean(window, 'configured'),
+    windowSpec: window === null ? null : readString(window, 'spec'),
+    reason: readString(object, 'reason')
+  }
+}
+
 function readNotWired(record: Record<string, unknown>): MetaNotWiredEntry[] {
   const value = record.not_wired
   if (value === null || value === undefined) {
@@ -198,6 +246,7 @@ export function parseMeta(body: unknown): MetaCapabilities {
     surfaceStates: surfaces.states,
     calibration,
     hostLink: asRecord(record.host_link, 'host_link'),
+    speakerTest: readSpeakerTest(record),
     notWired: readNotWired(record)
   }
 }
@@ -244,6 +293,42 @@ export function capabilityReason(meta: MetaCapabilities | null, key: { op?: stri
     return null
   }
   return entry.reason.length > 0 ? entry.reason : null
+}
+
+/**
+ * 测试音能力三态（B3）。
+ *
+ * 判据优先级：
+ * 1. daemon 明确上报 `speaker_test.wired=true` -> wired（唯一能点按钮的状态）；
+ * 2. `speaker_test.wired=false`（附 code/reason）或 `not_wired` 里有 op=speaker_test -> not_wired；
+ * 3. 字段缺失（老 daemon）且没有 not_wired 条目 -> unknown（不许当成可用，也不许倒过来禁用）。
+ */
+export function speakerTestState(meta: MetaCapabilities | null): CapabilityState {
+  if (meta === null) {
+    return 'unknown'
+  }
+  if (meta.speakerTest !== null && meta.speakerTest.wired === true) {
+    return 'wired'
+  }
+  if (meta.speakerTest !== null && meta.speakerTest.wired === false) {
+    return 'not_wired'
+  }
+  if (meta.notWired.some((entry) => entry.op === 'speaker_test')) {
+    return 'not_wired'
+  }
+  return 'unknown'
+}
+
+/** 测试音不可用原因（daemon 原文优先；可用/未知返回 null）。 */
+export function speakerTestReason(meta: MetaCapabilities | null): string | null {
+  if (meta === null || speakerTestState(meta) !== 'not_wired') {
+    return null
+  }
+  const direct = meta.speakerTest === null ? null : meta.speakerTest.reason
+  if (direct !== null && direct.trim().length > 0) {
+    return direct
+  }
+  return capabilityReason(meta, { op: 'speaker_test' })
 }
 
 export interface MetaApi {

@@ -17,6 +17,7 @@ import { fetchChannelAttrs, type ChannelAttrsSnapshot } from '@/api/channelAttrs
 import { createAes67Api, type Aes67StreamSettings } from '@/api/aes67'
 import ChannelAttrsEditor from '@/components/channelAttrs/ChannelAttrsEditor.vue'
 import { ApiError } from '@/api/client'
+import { formatDaemonError } from '@/api/daemonError'
 import { apiClient } from '@/stores/session'
 import { ElMessage } from 'element-plus'
 import { refreshStatus, statusState } from '@/stores/status'
@@ -100,7 +101,9 @@ async function load(): Promise<void> {
     history.value = result.versions
   } catch (cause) {
     history.value = []
-    error.value = cause instanceof ApiError ? cause.code : String(cause)
+    // B5：daemon 的 {code,message,details} 原样展示，不吞成裸 code。
+    const text = formatDaemonError(cause)
+    error.value = text.length > 0 ? text : String(cause)
   } finally {
     loading.value = false
   }

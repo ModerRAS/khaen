@@ -100,6 +100,11 @@ export interface CalibrationState {
   lastApply: CalibrationWizardApplyOutcome | null
   /** 最近一次 rollback 回执（可能是 prepare 草稿，未生效）。 */
   lastRollback: CalibrationRollbackOutcome | null
+  /**
+   * apply/rollback **成功后回读 job 失败**（B1）：回执是 daemon 已生效的事实，
+   * 但界面拿不到新的 apply_state —— 必须明说「状态可能滞后」，不能默默把回滚按钮留在灰态。
+   */
+  controlReadbackError: CalibrationErrorInfo | null
   /** staged prepare 后待 commit/abort 的草稿；null = 没有待决草稿。 */
   pendingApply: PendingStagedControl | null
   pendingRollback: PendingStagedControl | null
@@ -136,6 +141,7 @@ export function createInitialCalibrationState(): CalibrationState {
     actionError: null,
     lastApply: null,
     lastRollback: null,
+    controlReadbackError: null,
     pendingApply: null,
     pendingRollback: null,
     lastDownload: null
@@ -601,6 +607,28 @@ export function createCalibrationController(state: CalibrationState, deps: Calib
     return pending.engineToken
   }
 
+  /**
+   * apply / rollback 成功后的 job 回读（B1）。
+   *
+   * 为什么必须有：job 一旦进终态，轮询就自动停（pollOnce -> stopJobPolling），
+   * 所以 apply_state 不会自己变。只看回执的话，界面会停在旧状态：
+   * 回滚按钮永久灰（canRollback 要求 apply_state='applied'），「应用」还可以重复点。
+   * 回读与 loadJob 同源（GET /jobs/{id}），保证展示的 apply_state 与 daemon 一致。
+   *
+   * 回读失败不改写回执（回执是真发生了）：只记 controlReadbackError，界面如实提示状态可能滞后。
+   */
+  async function readbackJobAfterControl(jobId: string): Promise<void> {
+    try {
+      const response = await deps.api.getJob(jobId)
+      state.job = response.job
+      state.jobPhase = 'ready'
+      state.jobError = null
+      state.controlReadbackError = null
+    } catch (error) {
+      state.controlReadbackError = classifyCalibrationError(error)
+    }
+  }
+
   async function applyJob(
     jobId: string,
     request: CalibrationStagedRequest | null = null
@@ -610,6 +638,10 @@ export function createCalibrationController(state: CalibrationState, deps: Calib
     try {
       const result = await deps.api.applyJob(jobId, request)
       recordApplyOutcome(jobId, result)
+      // 只有真的生效（applied）才回读：prepare/abort 不改变 apply_state，回读只会多发一次 GET。
+      if (result.kind === 'applied') {
+        await readbackJobAfterControl(jobId)
+      }
       await loadWizardState()
       return { ok: true, value: result }
     } catch (error) {
@@ -684,6 +716,10 @@ export function createCalibrationController(state: CalibrationState, deps: Calib
     try {
       const result = await deps.api.rollbackJob(jobId, request)
       recordRollbackOutcome(jobId, result)
+      // 回滚成功同样回读：apply_state 会变成 rolled_back，「应用」应重新可用。
+      if (result.kind === 'rolled_back') {
+        await readbackJobAfterControl(jobId)
+      }
       await loadWizardState()
       return { ok: true, value: result }
     } catch (error) {

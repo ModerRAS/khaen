@@ -181,6 +181,30 @@ test('parseSystemInfo accepts the rt-host hyphen alias for the service key', () 
   assert.equal(info.services.rt_host.pid, 4247)
 })
 
+test('parseSystemInfo keeps the optional engine capability block (B2 gate input)', () => {
+  // 老 daemon 不下发 engine 块 -> null（"未上报"，不是 allowed=false）。
+  const legacy = parseSystemInfo(buildSystemInfoFixture('consistent'))
+  assert.equal(legacy.engine, null)
+
+  const disabled = buildSystemInfoFixture('consistent')
+  disabled.engine = { allowed: false, reason: 'KHAEN_ALLOW_ENGINE_CONTROL is not set', target: 'khaen-rt-host' }
+  const off = parseSystemInfo(disabled)
+  assert.equal(off.engine?.allowed, false)
+  assert.equal(off.engine?.reason, 'KHAEN_ALLOW_ENGINE_CONTROL is not set')
+  assert.equal(off.engine?.target, 'khaen-rt-host')
+
+  const enabled = buildSystemInfoFixture('consistent')
+  enabled.engine = { allowed: true, reason: null }
+  const on = parseSystemInfo(enabled)
+  assert.equal(on.engine?.allowed, true)
+  assert.equal(on.engine?.target, null)
+
+  // 类型漂移不许被当成"允许"。
+  const drift = buildSystemInfoFixture('consistent')
+  drift.engine = { allowed: 'yes' }
+  assert.throws(() => parseSystemInfo(drift), /allowed must be a boolean/)
+})
+
 test('parseSystemInfo ignores unknown extra fields (forward compatible)', () => {
   const body = buildSystemInfoFixture('consistent')
   body.future_field = { anything: true }

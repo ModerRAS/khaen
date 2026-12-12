@@ -18,6 +18,8 @@ const messages: Messages = {
     unassigned: 'unassigned',
     busy: 'calibration is running; try again later',
     notWired: 'speaker test is not wired: {reason}',
+    noReason: 'the daemon gave no reason',
+    capabilityUnknown: 'the capability snapshot carries no speaker-test state (/api/meta did not report speaker_test): whether a tone can play is only known after one request, and its failure shows the daemon text.',
     gateDenied: 'audible gate denied: {reason}',
     failed: 'test failed',
     failedReason: 'test failed: {reason}'

@@ -266,24 +266,43 @@ const CASES: CaseSpec[] = [
     }
   },
   {
-    id: 'calibration-wizard',
+    id: 'calibration-target-curve',
     page: '/calibration',
-    control: '校准向导「下一步」（PUT /api/calibration/wizard）',
-    required: false,
+    control: '第 2 步目标曲线保存（POST /api/calibration/target-curves）',
+    required: true,
     run: async (page) => {
-      // 先走一步向导（步骤导航本身不发请求），再找真正保存设置的那个按钮。
-      const next = page.locator('.app-content button', { hasText: '下一步' }).first()
-      if ((await next.count()) > 0 && !(await next.isDisabled())) {
-        await next.click({ timeout: 5000 }).catch(() => undefined)
-        await page.waitForTimeout(800)
+      const step2 = page.locator('.c3-step[data-step="2"]')
+      if ((await step2.count()) === 0) throw new Error('CONTROL_DISABLED: 新校准页没有步骤 2 按钮')
+      await step2.click({ timeout: 5000 })
+      const save = page.locator('.c3-save')
+      await save.waitFor({ state: 'visible', timeout: 8000 })
+      // 组来自 GET /groups，异步到达后才能保存；等它可用（不 mock，写请求打到真实 daemon）。
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        if (!(await save.isDisabled())) break
+        await page.waitForTimeout(250)
       }
-      const save = page.locator('.app-content button').filter({ hasText: /保存|应用/ }).first()
-      if ((await save.count()) === 0) {
-        throw new Error('CONTROL_DISABLED: 校准页在当前步骤没有「保存/应用」按钮（只做不出声的参数保存类写）')
-      }
-      if (await save.isDisabled()) throw new Error('CONTROL_DISABLED: 校准页「保存/应用」被禁用')
+      if (await save.isDisabled()) throw new Error('CONTROL_DISABLED: 保存按钮被禁用（组不可用或画板为空）')
       await save.click({ timeout: 5000 })
-    }
+    },
+    // 写后真实回读：曲线列表 total 必须 >= 1（本次 stack 是全新状态目录）。
+    readback: { path: '/api/calibration/target-curves', expected: [{ key: 'total', value: 1 }] }
+  },
+  {
+    id: 'calibration-measure',
+    page: '/calibration',
+    control: '第 1 步开始测量（POST /api/calibration/jobs single_point_measure，audible:true）',
+    required: true,
+    run: async (page) => {
+      const audible = page.locator('.c3-audible')
+      if ((await audible.count()) === 0) throw new Error('CONTROL_DISABLED: 新校准页没有出声授权勾选项')
+      await audible.check({ timeout: 5000 })
+      const start = page.locator('.c3-start')
+      await start.waitFor({ state: 'visible', timeout: 8000 })
+      if (await start.isDisabled()) throw new Error('CONTROL_DISABLED: 开始测量按钮在出声授权后仍被禁用')
+      await start.click({ timeout: 5000 })
+    },
+    // 写后真实回读：job 列表 total 必须 >= 1（创建回执被 daemon 接受并落盘）。
+    readback: { path: '/api/calibration/jobs', expected: [{ key: 'total', value: 1 }] }
   }
 ]
 

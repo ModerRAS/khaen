@@ -1,0 +1,54 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readdirSync, readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dirname, join, relative } from 'node:path'
+
+/**
+ * 守卫：2026-12-13 WebUI 按钮审计里 B4 / B5 的**回归钉**。
+ *
+ * B4（读路径漏传共享 client）：`fetchChannelAttrs()` 的 client 参数默认是 `new ApiClient()`，
+ * 那个实例没有 onUnauthorized/onForbidden —— 会话过期时**不会跳登录页**，页面只显示
+ * 「加载失败：unauthorized」。所以读函数也必须显式传共享 `apiClient`。
+ *
+ * B5（错误提示吞掉 daemon message）：`cause instanceof ApiError ? cause.code : String(cause)`
+ * 会把 daemon 的 `{code,message,details}` 压成裸 code（丢掉「哪个字段、范围多少」）。
+ * 统一走 `formatDaemonError(cause)`（api/daemonError.ts）。
+ *
+ * 静态扫描而不是运行时断言：这两类缺陷都是"某一处漏传/漏写"，没有可注入的运行时切面。
+ */
+const here = dirname(fileURLToPath(import.meta.url))
+const srcDir = join(here, '..', 'src')
+
+function sourceFiles(): string[] {
+  return readdirSync(srcDir, { recursive: true, encoding: 'utf8' })
+    .map((name) => join(srcDir, name))
+    .filter((path) => path.endsWith('.ts') || path.endsWith('.vue'))
+}
+
+function offenders(pattern: RegExp): string[] {
+  const hits: string[] = []
+  for (const path of sourceFiles()) {
+    const lines = readFileSync(path, 'utf8').split('\n')
+    lines.forEach((line, index) => {
+      if (/^\s*(\*|\/\/|\/\*|<!--|-->)/.test(line)) return
+      if (pattern.test(line)) {
+        hits.push(relative(srcDir, path).replace(/\\/g, '/') + ':' + String(index + 1) + ' ' + line.trim())
+      }
+    })
+  }
+  return hits
+}
+
+test('B4: fetchChannelAttrs 调用点必须显式传共享 client（默认 client 不在 401 时跳登录）', () => {
+  // 空参调用 = 落到 new ApiClient()：没有 onUnauthorized，会话过期只会显示「加载失败」。
+  assert.deepEqual(offenders(/fetchChannelAttrs\(\s*\)/), [])
+  // 通道属性页就是审计里唯一漏传的地方：钉住它传的是共享 apiClient。
+  const editor = readFileSync(join(srcDir, 'components', 'channelAttrs', 'ChannelAttrsEditor.vue'), 'utf8')
+  assert.match(editor, /fetchChannelAttrs\(apiClient\)/, 'ChannelAttrsEditor 必须把共享 apiClient 传给 fetchChannelAttrs')
+})
+
+test('B5: 错误提示不得把 daemon 错误压成裸 code（统一 formatDaemonError）', () => {
+  const bareCode = offenders(/instanceof\s+ApiError\s*\?\s*[A-Za-z_$][A-Za-z0-9_$]*\.code\s*:/)
+  assert.deepEqual(bareCode, [], '这些位置只显示裸 code，daemon message/details 被吞掉，应改用 formatDaemonError():\n' + bareCode.join('\n'))
+})

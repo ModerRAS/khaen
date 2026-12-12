@@ -31,6 +31,7 @@ import {
   type CalibrationState
 } from '../src/stores/calibration.ts'
 import { ApiClient } from '../src/api/client.ts'
+import { applyGate } from '../src/components/calibration/applyGate.ts'
 import { createRecordingFetch, jsonResponse } from '../scripts/mock-test-support.mjs'
 
 async function flush(): Promise<void> {
@@ -664,6 +665,91 @@ test('applyJob (single-shot) records the readback and refreshes gates', async ()
   assert.equal(h.state.busy.apply, false)
   assert.equal(h.calls.getWizardState, 1)
   assert.equal(h.state.pendingApply, null)
+})
+
+/* ---------------------------------------- B1：apply/rollback 之后必须回读 job */
+
+/** 带 plan.bin 的 job 详情（applyGate 要求工件存在才能应用）。 */
+function jobDetailWithPlan(status: CalibrationJob['status'], applyState: CalibrationJob['apply_state']): CalibrationJobResponse {
+  const detail = jobDetail(status)
+  detail.job.artifacts = [
+    { name: 'plan.bin', sha256: 'b'.repeat(64), bytes: 128, content_type: 'application/octet-stream', downloadable: true }
+  ]
+  detail.job.apply_state = applyState
+  return detail
+}
+
+test('applyJob re-reads the job so the rollback gate turns on (B1)', async () => {
+  // 真实时序：job 已终态（轮询停了）-> 点应用 -> daemon 回执 applied -> 必须回读才会看到 apply_state。
+  let applied = false
+  const h = createHarness({
+    async getJob() {
+      return applied ? jobDetailWithPlan('succeeded', 'applied') : jobDetailWithPlan('succeeded', 'not_applied')
+    },
+    async applyJob() {
+      applied = true
+      return APPLY_RESULT
+    }
+  })
+  await h.controller.loadJob('job-new')
+  assert.equal(applyGate(h.state.job).canRollback, false)
+  assert.equal(applyGate(h.state.job).canApply, true)
+
+  const result = await h.controller.applyJob('job-new')
+  assert.equal(result.ok, true)
+  // 回读把 daemon 的 apply_state 带进 store：面板据此启用「回滚」并禁用「应用」。
+  assert.equal(h.state.job?.apply_state, 'applied')
+  assert.equal(applyGate(h.state.job).canRollback, true)
+  assert.equal(applyGate(h.state.job).canApply, false)
+  assert.equal(h.state.controlReadbackError, null)
+})
+
+test('rollbackJob re-reads the job so applying is possible again', async () => {
+  let rolledBack = false
+  const h = createHarness({
+    async getJob() {
+      return rolledBack ? jobDetailWithPlan('succeeded', 'rolled_back') : jobDetailWithPlan('succeeded', 'applied')
+    },
+    async rollbackJob() {
+      rolledBack = true
+      return ROLLBACK_RESULT
+    }
+  })
+  await h.controller.loadJob('job-new')
+  assert.equal(applyGate(h.state.job).canRollback, true)
+  const result = await h.controller.rollbackJob('job-new')
+  assert.equal(result.ok, true)
+  assert.equal(h.state.job?.apply_state, 'rolled_back')
+  assert.equal(applyGate(h.state.job).canRollback, false)
+  assert.equal(applyGate(h.state.job).canApply, true)
+})
+
+test('applyJob keeps the receipt when the job readback fails, and records why', async () => {
+  let applied = false
+  const h = createHarness({
+    async getJob() {
+      if (applied) {
+        throw new ApiError({ status: 500, code: 'internal_error', message: 'readback boom' })
+      }
+      return jobDetail('running')
+    },
+    async applyJob() {
+      applied = true
+      return APPLY_RESULT
+    }
+  })
+  const result = await h.controller.applyJob('job-new')
+  // 回执是 daemon 已经生效的事实：回读失败不能把它改成失败。
+  assert.equal(result.ok, true)
+  assert.equal(h.state.lastApply?.kind, 'applied')
+  assert.equal(h.state.controlReadbackError?.code, 'internal_error')
+})
+
+test('prepare does not re-read the job (apply_state cannot change before commit)', async () => {
+  const h = createHarness()
+  await h.controller.applyJob('job-new', { stage: 'prepare' })
+  assert.deepEqual(h.calls.getJob, [])
+  assert.equal(h.state.controlReadbackError, null)
 })
 
 test('staged apply: prepare stores token, commit/abort consume it exactly once', async () => {
