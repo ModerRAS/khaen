@@ -45,8 +45,8 @@ use super::{StagedControlKind, StagedControlOp};
 use crate::calibration::measure_job::MeasureJobInputs;
 use crate::calibration::mic;
 use crate::calibration::service::{
-    AppliedVersion, CalibrationError, JobApply, JobInputs, JobQuery, JobRecord, JobResult,
-    JobState, JobStep, NewJob, RtHostJobInputs, JOB_KIND_CALIBRATION_SOLVE,
+    AppliedVersion, ApplyState, CalibrationError, JobApply, JobInputs, JobQuery, JobRecord,
+    JobResult, JobState, JobStep, NewJob, RtHostJobInputs, JOB_KIND_CALIBRATION_SOLVE,
     JOB_KIND_SINGLE_POINT_MEASURE, JOB_KIND_SINGLE_POINT_OFFLINE, JOB_KIND_SINGLE_POINT_RT_HOST,
     RT_HOST_MAX_CHANNELS, RT_HOST_MAX_LEVEL_DBFS, RT_HOST_MIN_LEVEL_DBFS,
 };
@@ -1070,7 +1070,8 @@ pub(crate) async fn job_detail(
                     });
                 }
             }
-            // T28 加法：求解 job 的输入与结果摘要（不测量、不 apply；判定恒 PREDICTED_ONLY）。
+            // T28 加法：求解 job 的输入与结果摘要（不测量；apply 是 T38 的显式两阶段操作，
+            // 判定恒 PREDICTED_ONLY）。
             if record.kind == JOB_KIND_CALIBRATION_SOLVE {
                 if let Some(inputs) = hub.service().solve_inputs(&record.job_id) {
                     body["inputs_solve"] = solve_inputs_json(&inputs);
@@ -1094,8 +1095,10 @@ pub(crate) async fn job_detail(
                         "admission_accepted": summary.admission_accepted,
                         "verdict": summary.verdict,
                         "fit_warnings": summary.fit_warnings,
-                        "applied": false,
-                        "note": "the verdict is PREDICTED_ONLY (fit residual + admission budget): no remeasure/holdout was run, so this is not a measured PASS; the job never applies the plan",
+                        // T38：这里如实反映 apply 段（此前恒 false）。方案身份来自 job 报告，
+                        // apply 回执来自 job.apply：两者是不同的事实，不互相推断。
+                        "applied": record.apply.state == ApplyState::Applied,
+                        "note": "the verdict is PREDICTED_ONLY (fit residual + admission budget): no remeasure/holdout was run, so this is not a measured PASS; the job itself never applies the plan (applying is a separate explicit two-phase control-plane operation on projects/<project>/plan/plan.bin, with solution.json / manifest.sha256 / job-report reconciliation first)",
                     });
                 }
             }
@@ -1199,6 +1202,8 @@ fn job_json(record: &JobRecord) -> Value {
         "reason": record.reasons.get("state").cloned(),
         "apply_state": record.apply.state.as_str(),
         "applied_version": record.apply.applied_version,
+        // T38【加法】：apply 是否已生效的布尔（apply_state 的机器可读简写；GET 详情直接看这一位）。
+        "applied": record.apply.state == ApplyState::Applied,
         "apply": apply_json(&record.apply),
     })
 }
@@ -1296,6 +1301,11 @@ fn apply_json(apply: &JobApply) -> Value {
         "previous_version": apply.previous_version,
         "applied_at": apply.applied_at,
         "plan_sha256": apply.plan_sha256,
+        // T38【加法】：最近一次 apply 尝试的结构化失败（稳定码 + 人读）；成功 apply 后为 null。
+        "error": apply.error.as_ref().map(|error| json!({
+            "code": error.code,
+            "message": error.message,
+        })),
     })
 }
 

@@ -69,6 +69,7 @@ use super::service::{
     JOB_KIND_CALIBRATION_SOLVE, JOB_KIND_SINGLE_POINT_MEASURE, JOB_KIND_SINGLE_POINT_RT_HOST,
     OFFLINE_JOB_STEPS, RT_HOST_MAX_CHANNELS, RT_HOST_MAX_LEVEL_DBFS, RT_HOST_MIN_LEVEL_DBFS,
 };
+use super::solve_apply::{verify_solve_plan, SolvePlanExpectation};
 use super::solve_backend::{
     SolveJobBackend, SolveJobConfig, SOLVE_PLAN_ARTIFACT_NAME, SOLVE_PLAN_RELATIVE,
     SOLVE_REPORT_ARTIFACT, SOLVE_SOLUTION_ARTIFACT_NAME, SOLVE_SOLUTION_RELATIVE,
@@ -1249,7 +1250,7 @@ impl JobManagerCalibration {
                         if meta.plan_sha256.is_some() && meta.plan_graph_id.is_some() =>
                     {
                         format!(
-                            "the project plan is projects/{}/plan/plan.bin (sha256 {}, graph_id {}): it was compiled by the solve step and re-decoded as plan ABI v3 by the bundle stage. The job never applies it; POST /api/calibration/jobs/{{id}}/apply is not wired for kind {JOB_KIND_CALIBRATION_SOLVE} yet (download plan.bin and apply it through the explicit control-plane prepare/commit path)",
+                            "the project plan is projects/{}/plan/plan.bin (sha256 {}, graph_id {}): it was compiled by the solve step and re-decoded as plan ABI v3 by the bundle stage. The job itself never applies it: applying is a separate explicit two-phase control-plane operation (POST /api/calibration/jobs/{{id}}/apply with stage=prepare then stage=commit), and the daemon re-verifies solution.json / the project manifest.sha256 / the plan bytes against this job's report before it hands the plan to the control plane",
                             meta.project.as_deref().unwrap_or("?"),
                             meta.plan_sha256.as_deref().unwrap_or("?"),
                             meta.plan_graph_id.as_deref().unwrap_or("?")
@@ -1422,6 +1423,115 @@ impl JobManagerCalibration {
             ));
         }
         Ok(bytes)
+    }
+
+    /// 求解 job 的 apply 第一阶段（T38）：把工程目录里的方案接进既有两阶段控制面。
+    ///
+    /// 顺序（前两步是服务侧职责，后两步在 REST 层）：
+    /// 1. job 必须 succeeded（调用方已查）；同一 job 已有应用回执 -> 409 `apply_already_applied`
+    ///    （**不重复下发**，details.receipt 给既有回执）；
+    /// 2. 工程目录的 solution.json / manifest.sha256 / plan.bin 与 job 报告四方对账
+    ///    （[`verify_solve_plan`]）：任一项不符即 409 `E_SOLVE_PLAN_MISMATCH`，并把稳定码写进
+    ///    job 的 `apply.error`（GET /jobs/{id} 可见）；文件缺失仍是既有的 `plan_unavailable`；
+    /// 3. REST 层用返回的 plan 路径 + 已复核 sha256 走既有控制面 prepare -> commit；
+    /// 4. commit 成功后 [`CalibrationService::apply_committed`] 回写回执。
+    ///
+    /// 这里**不调用控制面、不打开设备、不出声**：对账失败时连 prepare 都不会发出去。
+    fn apply_solve(&self, job: &PersistedJob) -> Result<ApplyPlan, CalibrationError> {
+        let job_id = job.job_id.as_str();
+        if job.apply.state == ApplyState::Applied {
+            return Err(CalibrationError::apply_already_applied(job_id, &job.apply));
+        }
+        let Some(meta) = job.solve.as_ref() else {
+            return Err(self.record_apply_failure(
+                job_id,
+                CalibrationError::plan_unavailable(
+                    job_id,
+                    "the daemon job index has no solve record for this job (recovered from a JobManager checkpoint or a corrupt index), so the project plan cannot be located",
+                ),
+            ));
+        };
+        let Some(project) = meta.project.clone() else {
+            return Err(self.record_apply_failure(
+                job_id,
+                CalibrationError::plan_unavailable(
+                    job_id,
+                    "the job index has no solve project id for this job (recovered from a JobManager checkpoint or a corrupt index), so the project plan cannot be located",
+                ),
+            ));
+        };
+        let project_dir = self.measure.projects_root.join(&project);
+        let expected = SolvePlanExpectation {
+            plan_sha256: meta.plan_sha256.clone(),
+            plan_graph_id: meta.plan_graph_id.clone(),
+            solution_sha256: meta.solution_sha256.clone(),
+            manifest_sha256: meta.manifest_sha256.clone(),
+        };
+        let verified = match verify_solve_plan(&project_dir, job_id, &expected) {
+            Ok(verified) => verified,
+            Err(error) => return Err(self.record_apply_failure(job_id, error)),
+        };
+        // 对账通过：清掉上一次失败留痕（下一次 commit 若失败，REST 响应自己带码）。
+        self.clear_apply_failure(job_id);
+        Ok(ApplyPlan {
+            job_id: job_id.to_string(),
+            plan_path: verified.plan_path,
+            plan_sha256: verified.plan_sha256,
+        })
+    }
+
+    /// 把一次 apply 失败写进 job 的 `apply.error`（幂等；索引写失败只打日志，不改变返回值）。
+    ///
+    /// 为什么在服务侧记：失败码要能从 GET /jobs/{id} 看到，而 REST 层拿到的是 `CalibrationError`；
+    /// 在这里记可以保证"检测到失败的地方"与"留下失败码的地方"是同一处，中间不会丢。
+    fn record_apply_failure(&self, job_id: &str, error: CalibrationError) -> CalibrationError {
+        let Ok(id) = Self::parse_job_id(job_id) else {
+            return error;
+        };
+        let failed = JobError {
+            code: error.code().to_string(),
+            message: error.message().to_string(),
+        };
+        let changed = {
+            let mut jobs = self.lock();
+            match jobs.get_mut(&id) {
+                Some(job) if job.apply.error.as_ref() != Some(&failed) => {
+                    job.apply.error = Some(failed);
+                    job.updated_unix = now_unix();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            if let Err(persist_error) = self.persist() {
+                eprintln!("khaen-daemon: calibration job index: {persist_error}");
+            }
+        }
+        error
+    }
+
+    /// 清掉 `apply.error`（对账重新通过；失败留痕只保留最近一次）。
+    fn clear_apply_failure(&self, job_id: &str) {
+        let Ok(id) = Self::parse_job_id(job_id) else {
+            return;
+        };
+        let changed = {
+            let mut jobs = self.lock();
+            match jobs.get_mut(&id) {
+                Some(job) if job.apply.error.is_some() => {
+                    job.apply.error = None;
+                    job.updated_unix = now_unix();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            if let Err(persist_error) = self.persist() {
+                eprintln!("khaen-daemon: calibration job index: {persist_error}");
+            }
+        }
     }
 }
 
@@ -1810,6 +1920,9 @@ impl CalibrationService for JobManagerCalibration {
     /// 只做“job 成功 + compile 报告记录的 plan 存在 + job 目录内 plan 字节重算 sha256 与
     /// 记录一致”三件事；真正的两阶段 prepare/commit 由 REST 层按 host_link.target 路由。
     /// 这里**不做任何 apply 动作**，也不把 PREDICTED_ONLY 设计当成 PASS。
+    ///
+    /// T38：kind `calibration_solve` 的方案不在 job 目录而在工程目录，走 [`Self::apply_solve`]
+    /// （先与 solution.json / 工程 manifest / job 报告四方对账再交出方案路径）。
     fn apply(&self, job_id: &str) -> Result<ApplyPlan, CalibrationError> {
         let id = Self::parse_job_id(job_id)?;
         self.sync();
@@ -1819,18 +1932,10 @@ impl CalibrationService for JobManagerCalibration {
             return Err(CalibrationError::job_not_succeeded(job_id, state.as_str()));
         }
         if job.kind == JOB_KIND_CALIBRATION_SOLVE {
-            // 求解 job 的 plan 是**工程目录**产物（新链路 apply 侧读 projects/<id>/plan/plan.bin），
-            // 本 kind 的 job apply 端点尚未接线：如实报告，而不是去 job 目录找一个不存在的文件。
-            return Err(CalibrationError::plan_unavailable(
-                job_id,
-                format!(
-                    "the solve job's plan is a project artifact (projects/{}/plan/plan.bin), and POST /api/calibration/jobs/{{id}}/apply is not wired for kind {JOB_KIND_CALIBRATION_SOLVE} yet: download plan.bin (its sha256 is in the job artifacts) and apply it through the explicit control-plane prepare/commit path",
-                    job.solve
-                        .as_ref()
-                        .and_then(|meta| meta.project.clone())
-                        .unwrap_or_else(|| "<project>".to_string())
-                ),
-            ));
+            // 求解 job 的 plan 是**工程目录**产物（projects/<id>/plan/plan.bin）：先与 solution.json /
+            // 工程 manifest / job 报告四方对账，通过后把这份方案交给 REST 层的既有两阶段控制面
+            // apply（prepare -> commit，按 host_link.target 路由）——本函数只做对账，不碰设备。
+            return self.apply_solve(&job);
         }
         let plan = job.plan.as_ref().ok_or_else(|| {
             CalibrationError::plan_unavailable(
@@ -1881,11 +1986,20 @@ impl CalibrationService for JobManagerCalibration {
             {
                 return Ok(self.record(job));
             }
+            // 方案身份按 kind 取：离线/rt-host job 的方案在 job 目录（job.plan），求解 job 的
+            // 方案在工程目录（job.solve 的元数据，bundle 已复核过同一份字节）。两条都缺才留 None
+            // （不编一个"看起来对"的 sha）。
+            let applied_plan_sha256 = job
+                .plan
+                .as_ref()
+                .map(|plan| plan.sha256.clone())
+                .or_else(|| job.solve.as_ref().and_then(|meta| meta.plan_sha256.clone()));
             job.apply.state = ApplyState::Applied;
             job.apply.applied_version = Some(applied.version);
             job.apply.previous_version = applied.previous_version.or(job.apply.previous_version);
             job.apply.applied_at = Some(now_rfc3339());
-            job.apply.plan_sha256 = job.plan.as_ref().map(|plan| plan.sha256.clone());
+            job.apply.plan_sha256 = applied_plan_sha256;
+            job.apply.error = None;
             job.updated_unix = now_unix();
         }
         if let Err(error) = self.persist() {

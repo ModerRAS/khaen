@@ -61,6 +61,14 @@ pub mod code {
     pub const JOB_NOT_SUCCEEDED: &str = "job_not_succeeded";
     /// job 没有可应用的方案产物（409）。
     pub const PLAN_UNAVAILABLE: &str = "plan_unavailable";
+    /// 求解方案与工程封存清单 / solution.json 身份 / job 报告对账不符（409）。
+    ///
+    /// 命名沿用求解器的 `E_SOLVE_*` 稳定码族（与 `E_TARGET_CURVE_INVALID` 一样是 REST 层
+    /// 直接回给客户端的码）：这条失败说明"方案字节不可信"，必须让调用方能稳定识别，
+    /// 而不是在几百字的消息里找线索。任何不符都不 apply（绝不"尽力而为"）。
+    pub const SOLVE_PLAN_MISMATCH: &str = "E_SOLVE_PLAN_MISMATCH";
+    /// 同一 job 已有应用回执（409）：不重复下发控制面 prepare/commit。
+    pub const ALREADY_APPLIED: &str = "apply_already_applied";
     /// 产物不存在或不在白名单（404）。
     pub const ARTIFACT_NOT_FOUND: &str = "artifact_not_found";
     /// 产物字节与 manifest 记录的 sha256 不一致（409）。
@@ -246,6 +254,37 @@ impl CalibrationError {
             ),
         )
         .with_detail("job_id", json!(job_id))
+    }
+
+    /// 同一 job 已有应用回执（409）：不重复下发控制面 prepare/commit。
+    ///
+    /// 语义：apply 是"把这个 job 的方案下发一次"的显式操作；重复调用不能让控制面再 prepare 一个
+    /// "看起来一样"的草稿（那会产生第二次下发与第二个版本号）。已有回执就如实返回回执
+    /// （details.receipt），完整状态用 GET /api/calibration/jobs/{id} 看。
+    pub fn apply_already_applied(job_id: &str, apply: &JobApply) -> Self {
+        let version = apply
+            .applied_version
+            .map(|version| version.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let applied_at = apply.applied_at.as_deref().unwrap_or("unknown");
+        Self::new(
+            StatusCode::CONFLICT,
+            code::ALREADY_APPLIED,
+            format!(
+                "calibration job {job_id} was already applied at control-plane version {version} ({applied_at}); its plan is not sent to the control plane again: GET /api/calibration/jobs/{job_id} shows the receipt",
+            ),
+        )
+        .with_detail("job_id", json!(job_id))
+        .with_detail(
+            "receipt",
+            json!({
+                "state": apply.state.as_str(),
+                "applied_version": apply.applied_version,
+                "previous_version": apply.previous_version,
+                "applied_at": apply.applied_at,
+                "plan_sha256": apply.plan_sha256,
+            }),
+        )
     }
 
     /// 向导应用没有可应用的 job（409）。
@@ -741,6 +780,13 @@ pub struct JobApply {
     pub applied_at: Option<String>,
     /// 应用的 plan sha256。
     pub plan_sha256: Option<String>,
+    /// 最近一次 apply 尝试的失败（稳定码 + 人读消息；成功 commit 后清空）。
+    ///
+    /// 为什么不并进 job.error：apply 失败不改 job 执行状态机（job 仍是 succeeded，证据链仍然
+    /// 完整），但"失败可查"与"成功有回执"同等重要——GET /api/calibration/jobs/{id} 的
+    /// `apply.error` 就是它的出口。缺失为 None（没有失败过 / 旧索引没有这个字段）。
+    #[serde(default)]
+    pub error: Option<JobError>,
 }
 
 impl Default for JobApply {
@@ -751,6 +797,7 @@ impl Default for JobApply {
             previous_version: None,
             applied_at: None,
             plan_sha256: None,
+            error: None,
         }
     }
 }
@@ -1370,6 +1417,31 @@ mod tests {
                 CalibrationError::internal("boom"),
                 StatusCode::INTERNAL_SERVER_ERROR,
                 code::INTERNAL_ERROR,
+            ),
+            // T38：求解方案应用前的对账失败与"已有回执"两条稳定码（前端按 code 映射文案）。
+            (
+                CalibrationError::new(
+                    StatusCode::CONFLICT,
+                    code::SOLVE_PLAN_MISMATCH,
+                    "plan tampered",
+                ),
+                StatusCode::CONFLICT,
+                "E_SOLVE_PLAN_MISMATCH",
+            ),
+            (
+                CalibrationError::apply_already_applied(
+                    "job-1",
+                    &JobApply {
+                        state: ApplyState::Applied,
+                        applied_version: Some(3),
+                        previous_version: Some(2),
+                        applied_at: Some("2026-12-13T00:00:00Z".to_string()),
+                        plan_sha256: Some("a".repeat(64)),
+                        error: None,
+                    },
+                ),
+                StatusCode::CONFLICT,
+                code::ALREADY_APPLIED,
             ),
         ];
         for (error, status, expected_code) in cases {

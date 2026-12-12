@@ -22,6 +22,10 @@
 //! - [`solve_backend`]：T28 把上面的流水线接进 JobManager——`JobKind::CalibrationSolve` 的
 //!   stage backend（计划 validate -> solve_g -> bundle，**不测量**）；job 侧证据是
 //!   `report.json`，`solution.json`/`plan.bin` 仍只有工程目录那一份（下载是只读视图）；
+//! - [`solve_apply`]：T38 的第 4 步"应用"——求解 job 的 plan 在工程目录，apply 前先与
+//!   `solution.json` / 工程 `manifest.sha256` / job 报告四方对账（sha256 + 字节数 + graph_id），
+//!   全部一致才复用**既有**两阶段控制面 apply（prepare -> commit）；不符即 409
+//!   `E_SOLVE_PLAN_MISMATCH`，同一 job 重复 apply 返回 409 + 既有回执（不重复下发）；
 //! - [`not_wired`]：未接线/初始化失败时的诚实降级（503 `not_wired` / 空列表 + reason）；
 //! - [`store`]：上传文件存储（内容寻址 + 原子写 + 0600）、产物白名单与 Content-Type；
 //! - [`mic`]：麦克风 profile（真实校准桥接 C1）：UMIK txt 校验 + 内容寻址存储 +
@@ -56,6 +60,7 @@ pub mod mic;
 pub mod not_wired;
 pub mod rt_host_backend;
 pub mod service;
+pub mod solve_apply;
 pub mod solve_backend;
 pub mod solve_job;
 pub mod store;

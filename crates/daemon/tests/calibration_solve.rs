@@ -1194,11 +1194,30 @@ async fn solve_job_runs_the_pipeline_and_exposes_solution_and_plan() {
             .contains("plan/plan.bin"),
         "{body}"
     );
-    // 求解 job 的 apply 端点如实拒绝（plan 在工程目录，本 kind 尚未接线），而不是假装成功。
+    // T38：apply 端点对该 kind 已接线——对账通过后把**工程目录**的方案交给控制面 prepare。
+    // 本用例的 host_link 是 process 目标（daemon 进程内引擎 96 kHz/128/2），而求解产物按测量
+    // 48 kHz 编译，控制面会如实拒绝格式不符（400 bad_request：sample_rate 不一致），
+    // 而不是 daemon 假装成功、也不是过去的"本 kind 未接线"409。
     let response =
         support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/apply"), "{}").await;
-    assert_eq!(response.status, 409, "{}", response.body_text());
-    assert_eq!(response.json()["error"]["code"], json!("plan_unavailable"));
+    assert_eq!(response.status, 400, "{}", response.body_text());
+    let control_error = response.json();
+    assert_eq!(
+        control_error["error"],
+        json!("bad_request"),
+        "{control_error}"
+    );
+    assert!(
+        control_error["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("sample_rate"),
+        "the control plane must reject the 48 kHz plan against the 96 kHz test engine: {control_error}"
+    );
+    // 拒绝发生在控制面 prepare：job 的 apply 段仍是 not_applied（没有假的回执）。
+    let refused = get_job(&server, &job_id).await;
+    assert_eq!(refused["job"]["applied"], json!(false), "{refused}");
+    assert_eq!(refused["job"]["apply_state"], json!("not_applied"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1412,4 +1431,513 @@ async fn solve_job_is_idempotent_for_the_same_inputs() {
         assert_eq!(response.body, plan_bytes);
     }
     assert_eq!(shas[0], shas[1], "same inputs must solve byte-identically");
+}
+
+// ===========================================================================
+// T38：第 4 步"应用"——求解 job 的 apply 走**既有**两阶段控制面（prepare -> commit）
+//
+// 这一段的 fixture 与上面相同（合成测量 + 按组曲线）；差别只是 apply 的 host_link.target
+// 指向**假 rt-host 控制通道**（support::host_link_fake::FakeTransport）：
+// - 不连设备、不出声：prepare/commit 只是内存里的脚本化回执；
+// - 也不碰 daemon 进程内引擎：apply 的 plan 是 48 kHz 求解产物，进程内引擎是 96 kHz，
+//   按目标路由到假控制通道正好避开格式差异，同时验证"按 host_link.target 路由"这条契约。
+//
+// 覆盖：
+// 1. 正常 apply：prepare 下发的是**工程目录**的 plan（sha 与磁盘一致）-> commit 生效 ->
+//    GET 详情 applied:true + 应用时刻/回执；
+// 2. plan 被改一个字节 -> 409 E_SOLVE_PLAN_MISMATCH（details 带期望/实际 sha256 与字节数），
+//    控制面**一次都没收到** prepare，job 的 apply.error 留痕；
+// 3. solution 与工程 manifest 不一致 -> 同一个稳定码；
+// 4. 重复 apply 幂等：第二次 409 apply_already_applied + 既有回执，不再下发控制面；
+// 5. prepare 成功但 commit 失败 -> job 状态如实（仍 not_applied，没有假的 applied_at）；
+// 6. 未求解（失败）的 job apply -> 既有 job_not_succeeded（码不变）；
+// 7. plan 文件不见了 -> 既有 plan_unavailable（"没有方案"与"方案对不上账"不混码）。
+// ===========================================================================
+
+use khaen_daemon::host_link::HostLink;
+
+/// 起一个注入生产校准后端 + 假 rt-host 控制通道的 daemon（apply 按目标转发到假传输）。
+async fn spawn_solve_apply_daemon(
+    state: &support::TempStateDir,
+    transport: std::sync::Arc<support::host_link_fake::FakeTransport>,
+) -> support::TestServer {
+    let backend = JobManagerCalibration::new(state.path()).expect("calibration backend");
+    let link: std::sync::Arc<HostLink> = support::injected_link(transport);
+    let mut server =
+        support::spawn_at_with_service_and_link(state.path(), std::sync::Arc::new(backend), link)
+            .await;
+    server.sign_in().await;
+    server
+}
+
+fn apply_path(job_id: &str) -> String {
+    format!("{JOBS}/{job_id}/apply")
+}
+
+async fn apply_prepare(server: &support::TestServer, job_id: &str) -> support::HttpResponse {
+    support::request_json(
+        server,
+        "POST",
+        &apply_path(job_id),
+        r#"{"stage":"prepare"}"#,
+    )
+    .await
+}
+
+async fn apply_commit(
+    server: &support::TestServer,
+    job_id: &str,
+    engine_token: &str,
+) -> support::HttpResponse {
+    let body = json!({ "stage": "commit", "engine_token": engine_token }).to_string();
+    support::request_json(server, "POST", &apply_path(job_id), &body).await
+}
+
+async fn apply_single_shot(server: &support::TestServer, job_id: &str) -> support::HttpResponse {
+    support::request_json(server, "POST", &apply_path(job_id), "{}").await
+}
+
+/// 跑一个求解 job 到 succeeded，返回 job id。
+async fn run_solve_job(server: &support::TestServer, curve: &str) -> String {
+    let created = create_solve_job(server, &solve_body("demo", "front", curve)).await;
+    assert_eq!(created.status, 202, "{}", created.body_text());
+    let job_id = created.json()["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_string();
+    let body = wait_solve_terminal(server, &job_id).await;
+    assert_eq!(body["job"]["status"], json!("succeeded"), "{body}");
+    job_id
+}
+
+/// 工程目录里 plan/plan.bin 的磁盘 sha256（apply 必须下发的就是这一份字节）。
+fn project_plan_sha(state: &support::TempStateDir, project: &str) -> String {
+    let path = state
+        .path()
+        .join("projects")
+        .join(project)
+        .join("plan/plan.bin");
+    sha256_hex(&fs::read(&path).expect("project plan"))
+}
+
+fn forwarded_ops(transport: &support::host_link_fake::FakeTransport) -> Vec<String> {
+    transport
+        .calls()
+        .iter()
+        .map(|call| call["op"].as_str().unwrap_or("<no op>").to_string())
+        .collect()
+}
+
+fn assert_error_code(body: &Value, expected: &str) {
+    assert_eq!(
+        body["error"]["code"],
+        json!(expected),
+        "unexpected error body: {body}"
+    );
+    assert!(
+        body["error"]["details"].is_object(),
+        "error.details must be an object: {body}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 1) 正常路径：prepare 下发工程方案 -> commit -> GET 详情带 applied/回执
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn solve_apply_prepare_commit_applies_the_project_plan() {
+    let state = support::TempStateDir::new("solve-apply-happy");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let transport = support::host_link_fake::FakeTransport::new();
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+    let plan_sha = project_plan_sha(&state, "demo");
+
+    // ---- prepare：只生成控制面草稿，job 仍未应用 ----
+    let response = apply_prepare(&server, &job_id).await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let prepare = response.json();
+    assert_eq!(prepare["ok"], json!(true), "{prepare}");
+    assert_eq!(prepare["stage"], json!("prepare"));
+    assert_eq!(prepare["job_id"].as_str(), Some(job_id.as_str()));
+    assert_eq!(prepare["plan_sha256"].as_str(), Some(plan_sha.as_str()));
+    assert_eq!(
+        prepare["previous_version"],
+        Value::Null,
+        "假控制通道没有运行版本: {prepare}"
+    );
+    let token = prepare["engine_token"]
+        .as_str()
+        .expect("engine_token")
+        .to_string();
+    let before_commit = get_job(&server, &job_id).await;
+    assert_eq!(before_commit["job"]["apply_state"], json!("not_applied"));
+    assert_eq!(before_commit["job"]["applied"], json!(false));
+
+    // 转发出去的就是工程目录那一份方案（不是 job 目录里的副本，那不存在）。
+    let calls = transport.calls();
+    let plan_call = calls
+        .iter()
+        .find(|call| call["op"] == json!("prepare"))
+        .expect("prepare must be forwarded to the control channel");
+    let forwarded_path = plan_call["plan_path"]
+        .as_str()
+        .expect("plan_path")
+        .replace('\\', "/");
+    assert!(
+        forwarded_path.ends_with("projects/demo/plan/plan.bin"),
+        "prepare must hand over the project plan, got {forwarded_path}"
+    );
+    assert_eq!(plan_call["plan_sha256"].as_str(), Some(plan_sha.as_str()));
+
+    // ---- commit：块边界生效 + 回写 job 回执 ----
+    let response = apply_commit(&server, &job_id, &token).await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let commit = response.json();
+    assert_eq!(commit["stage"], json!("commit"), "{commit}");
+    assert_eq!(commit["applied"], json!(true), "{commit}");
+    assert_eq!(commit["sha256"].as_str(), Some(plan_sha.as_str()));
+    assert_eq!(commit["applied_version"], json!(2));
+    assert_eq!(commit["job"]["apply_state"], json!("applied"), "{commit}");
+    assert_eq!(commit["job"]["applied"], json!(true), "{commit}");
+
+    // ---- GET /jobs/{id}：applied:true + 应用时刻/回执都能看到 ----
+    let detail = get_job(&server, &job_id).await;
+    let job = &detail["job"];
+    assert_eq!(job["applied"], json!(true), "{detail}");
+    assert_eq!(job["apply_state"], json!("applied"));
+    assert_eq!(job["apply"]["state"], json!("applied"));
+    assert_eq!(job["apply"]["applied_version"], json!(2));
+    assert_eq!(
+        job["apply"]["plan_sha256"].as_str(),
+        Some(plan_sha.as_str())
+    );
+    let applied_at = job["apply"]["applied_at"]
+        .as_str()
+        .expect("applied_at must be recorded");
+    assert!(applied_at.ends_with('Z'), "applied_at: {applied_at}");
+    assert_eq!(job["apply"]["error"], Value::Null, "{detail}");
+    // 求解摘要里的 applied 也必须如实（此前恒 false）。
+    assert_eq!(detail["solve"]["applied"], json!(true), "{detail}");
+    // 控制面按目标路由：只出现 prepare/commit。
+    let ops = forwarded_ops(&transport);
+    assert!(ops.contains(&"prepare".to_string()), "{ops:?}");
+    assert!(ops.contains(&"commit".to_string()), "{ops:?}");
+}
+
+// ---------------------------------------------------------------------------
+// 2) plan 被改一个字节：结构化失败，且控制面一次都没收到 prepare
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn solve_apply_rejects_a_plan_tampered_after_the_solve() {
+    let state = support::TempStateDir::new("solve-apply-tampered");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let transport = support::host_link_fake::FakeTransport::new();
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+    let plan_sha = project_plan_sha(&state, "demo");
+
+    // 求解之后改一个字节（不改长度）：只有重算 sha256 才抓得到。
+    let plan_path = state.path().join("projects/demo/plan/plan.bin");
+    let mut bytes = fs::read(&plan_path).expect("plan");
+    let index = bytes.len() / 3;
+    bytes[index] ^= 0x01;
+    fs::write(&plan_path, &bytes).expect("tamper plan");
+    let tampered_sha = sha256_hex(&bytes);
+    assert_ne!(tampered_sha, plan_sha);
+
+    for prepare_only in [true, false] {
+        let response = if prepare_only {
+            apply_prepare(&server, &job_id).await
+        } else {
+            apply_single_shot(&server, &job_id).await
+        };
+        assert_eq!(response.status, 409, "{}", response.body_text());
+        let body = response.json();
+        assert_error_code(&body, "E_SOLVE_PLAN_MISMATCH");
+        assert_eq!(
+            body["error"]["details"]["step"],
+            json!("plan_sha256"),
+            "{body}"
+        );
+        assert_eq!(
+            body["error"]["details"]["expected_sha256"],
+            json!(plan_sha),
+            "{body}"
+        );
+        assert_eq!(
+            body["error"]["details"]["actual_sha256"],
+            json!(tampered_sha),
+            "{body}"
+        );
+        let bytes_recorded = body["error"]["details"]["expected_bytes"].as_u64();
+        assert!(bytes_recorded.is_some(), "{body}");
+        assert_eq!(
+            body["error"]["details"]["actual_bytes"],
+            json!(bytes_recorded),
+            "改一个字节不改长度: {body}"
+        );
+        let message = body["error"]["message"].as_str().expect("message");
+        assert!(message.contains(&plan_sha), "{message}");
+        assert!(message.contains(&tampered_sha), "{message}");
+    }
+    // 控制面一次都没收到 prepare/commit：对账失败连草稿都不发。
+    let ops = forwarded_ops(&transport);
+    assert!(
+        !ops.iter().any(|op| op == "prepare" || op == "commit"),
+        "a mismatched plan must never be handed to the control plane: {ops:?}"
+    );
+    // 失败码可从 GET 详情看到（job 执行状态仍是 succeeded，apply 段如实失败）。
+    let detail = get_job(&server, &job_id).await;
+    let job = &detail["job"];
+    assert_eq!(job["status"], json!("succeeded"));
+    assert_eq!(job["applied"], json!(false));
+    assert_eq!(job["apply_state"], json!("not_applied"));
+    assert_eq!(
+        job["apply"]["error"]["code"],
+        json!("E_SOLVE_PLAN_MISMATCH"),
+        "{detail}"
+    );
+    assert_eq!(job["apply"]["applied_at"], Value::Null);
+}
+
+// ---------------------------------------------------------------------------
+// 3) solution 与工程 manifest 不一致 -> 同一个稳定码
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn solve_apply_rejects_solution_that_disagrees_with_the_manifest() {
+    let state = support::TempStateDir::new("solve-apply-manifest");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let transport = support::host_link_fake::FakeTransport::new();
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+
+    // 只改 solution.json（工程文件），不动 manifest：两边对不上账。
+    let solution_path = state.path().join("projects/demo/solution/solution.json");
+    let mut bytes = fs::read(&solution_path).expect("solution");
+    bytes.push(b'\n');
+    fs::write(&solution_path, &bytes).expect("rewrite solution");
+    let actual_solution_sha = sha256_hex(&bytes);
+
+    let response = apply_prepare(&server, &job_id).await;
+    assert_eq!(response.status, 409, "{}", response.body_text());
+    let body = response.json();
+    assert_error_code(&body, "E_SOLVE_PLAN_MISMATCH");
+    assert_eq!(
+        body["error"]["details"]["step"],
+        json!("manifest"),
+        "{body}"
+    );
+    assert_eq!(
+        body["error"]["details"]["actual_sha256"],
+        json!(actual_solution_sha),
+        "{body}"
+    );
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("manifest")),
+        "{body}"
+    );
+    let ops = forwarded_ops(&transport);
+    assert!(
+        !ops.iter().any(|op| op == "prepare"),
+        "a project that does not reconcile must not reach the control plane: {ops:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4) 重复 apply：幂等（409 + 既有回执，不再下发控制面）
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn solve_apply_is_idempotent_after_the_commit() {
+    let state = support::TempStateDir::new("solve-apply-idempotent");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let transport = support::host_link_fake::FakeTransport::new();
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+    let plan_sha = project_plan_sha(&state, "demo");
+
+    // 旧单发语义先应用一次。
+    let response = apply_single_shot(&server, &job_id).await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let applied = response.json();
+    assert_eq!(applied["applied"], json!(true), "{applied}");
+    assert_eq!(applied["job"]["job"]["apply_state"], json!("applied"));
+    let prepares_after_first = forwarded_ops(&transport)
+        .iter()
+        .filter(|op| *op == "prepare")
+        .count();
+    assert_eq!(prepares_after_first, 1, "首次 apply 只下发一次 prepare");
+
+    // 第二次 apply：不重复下发，返回 409 + 既有回执。
+    let response = apply_single_shot(&server, &job_id).await;
+    assert_eq!(response.status, 409, "{}", response.body_text());
+    let body = response.json();
+    assert_error_code(&body, "apply_already_applied");
+    assert_eq!(
+        body["error"]["details"]["receipt"]["applied_version"],
+        json!(2),
+        "{body}"
+    );
+    assert_eq!(
+        body["error"]["details"]["receipt"]["plan_sha256"].as_str(),
+        Some(plan_sha.as_str()),
+        "{body}"
+    );
+    assert!(
+        body["error"]["details"]["receipt"]["applied_at"]
+            .as_str()
+            .is_some_and(|at| at.ends_with('Z')),
+        "既有回执必须带应用时刻: {body}"
+    );
+    let prepares_after_second = forwarded_ops(&transport)
+        .iter()
+        .filter(|op| *op == "prepare")
+        .count();
+    assert_eq!(
+        prepares_after_second, prepares_after_first,
+        "重复 apply 不得再次下发 prepare"
+    );
+    // 状态仍然是已应用、回执没被覆盖。
+    let detail = get_job(&server, &job_id).await;
+    assert_eq!(detail["job"]["applied"], json!(true));
+    assert_eq!(
+        detail["job"]["apply"]["plan_sha256"].as_str(),
+        Some(plan_sha.as_str())
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5) prepare 成功但 commit 失败：状态如实（仍 not_applied，没有假的 applied_at）
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn solve_apply_commit_failure_leaves_the_job_not_applied() {
+    let state = support::TempStateDir::new("solve-apply-commit-fail");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let transport = support::host_link_fake::FakeTransport::new();
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+
+    // 脚本化：status 正常、prepare 成功、commit 被控制面拒绝。
+    transport.push_reply(json!({ "ok": true, "actual_version": Value::Null }));
+    transport.push_reply(json!({
+        "ok": true,
+        "engine_token": "apply-token-1",
+        "planned_version": 1,
+        "graph_id": "graph-fake",
+    }));
+    transport.push_error_reply("commit_rejected", "the control plane refused the commit");
+
+    let response = apply_prepare(&server, &job_id).await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let token = response.json()["engine_token"]
+        .as_str()
+        .expect("engine_token")
+        .to_string();
+    assert_eq!(token, "apply-token-1");
+
+    let response = apply_commit(&server, &job_id, &token).await;
+    assert_eq!(
+        response.status,
+        500,
+        "the control channel rejection must be forwarded as-is: {}",
+        response.body_text()
+    );
+    assert_eq!(
+        response.json()["error"],
+        json!("commit_rejected"),
+        "{}",
+        response.body_text()
+    );
+
+    // 状态如实：job 执行成功，但 apply 段仍是 not_applied、没有版本/时刻。
+    let detail = get_job(&server, &job_id).await;
+    let job = &detail["job"];
+    assert_eq!(job["status"], json!("succeeded"));
+    assert_eq!(job["applied"], json!(false), "{detail}");
+    assert_eq!(job["apply_state"], json!("not_applied"));
+    assert_eq!(job["applied_version"], Value::Null);
+    assert_eq!(job["apply"]["applied_at"], Value::Null);
+    assert_eq!(job["apply"]["plan_sha256"], Value::Null);
+    // NOTE：控制面拒绝的码在本次 POST 的响应体里（上面的 commit_rejected），不进 job.apply.error
+    // ——那一栏只记 daemon 侧对账失败（稳定码）。这里断言它没被伪造成"已应用"。
+    // 同一个 token 已消费：再 commit 是既有的 409 engine_token_invalid。
+    let response = apply_commit(&server, &job_id, &token).await;
+    assert_eq!(response.status, 409, "{}", response.body_text());
+    assert_error_code(&response.json(), "engine_token_invalid");
+}
+
+// ---------------------------------------------------------------------------
+// 6) 未求解（失败）的 job：apply 仍返回既有 job_not_succeeded（码不变）
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn solve_apply_on_an_unsolved_job_keeps_the_existing_error_code() {
+    let state = support::TempStateDir::new("solve-apply-unsolved");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let transport = support::host_link_fake::FakeTransport::new();
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+
+    // 工程不存在：validate 阶段失败（E_SOLVE_PROJECT），job 是 failed。
+    let created = create_solve_job(&server, &solve_body("missing-project", "front", &curve)).await;
+    assert_eq!(created.status, 202, "{}", created.body_text());
+    let job_id = created.json()["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_string();
+    let body = wait_solve_terminal(&server, &job_id).await;
+    assert_eq!(body["job"]["status"], json!("failed"), "{body}");
+    assert_eq!(
+        body["job"]["error"]["code"],
+        json!("E_SOLVE_PROJECT"),
+        "{body}"
+    );
+
+    let response = apply_prepare(&server, &job_id).await;
+    assert_eq!(response.status, 409, "{}", response.body_text());
+    let error = response.json();
+    assert_error_code(&error, "job_not_succeeded");
+    assert_eq!(
+        error["error"]["details"]["state"],
+        json!("failed"),
+        "{error}"
+    );
+    let ops = forwarded_ops(&transport);
+    assert!(
+        !ops.iter().any(|op| op == "prepare"),
+        "a failed job has no plan to hand over: {ops:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7) plan 文件不见了：既有 plan_unavailable（与"对不上账"不混码）
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn solve_apply_missing_plan_file_keeps_plan_unavailable() {
+    let state = support::TempStateDir::new("solve-apply-no-plan");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let transport = support::host_link_fake::FakeTransport::new();
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+    fs::remove_file(state.path().join("projects/demo/plan/plan.bin")).expect("remove plan");
+
+    let response = apply_prepare(&server, &job_id).await;
+    assert_eq!(response.status, 409, "{}", response.body_text());
+    let body = response.json();
+    assert_error_code(&body, "plan_unavailable");
+    let message = body["error"]["message"].as_str().expect("message");
+    assert!(message.contains("plan.bin"), "{message}");
+    let detail = get_job(&server, &job_id).await;
+    assert_eq!(
+        detail["job"]["apply"]["error"]["code"],
+        json!("plan_unavailable"),
+        "{detail}"
+    );
+    assert_eq!(detail["job"]["applied"], json!(false));
 }

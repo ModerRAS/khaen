@@ -378,6 +378,7 @@ impl CalibrationService for FakeCalibration {
             previous_version: applied.previous_version,
             applied_at: Some(TS.to_string()),
             plan_sha256,
+            error: None,
         };
         let record = job.clone();
         drop(state);

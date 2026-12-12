@@ -1914,6 +1914,7 @@ mod tests {
             previous_version: Some(6),
             applied_at: Some("2026-01-01T00:00:00Z".to_string()),
             plan_sha256: Some("e".repeat(64)),
+            error: None,
         };
         let state = derive(&applied);
         assert_eq!(state["steps"][7]["status"], json!("passed"), "{state}");
