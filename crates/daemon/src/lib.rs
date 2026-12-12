@@ -1119,6 +1119,12 @@ fn record_commit(state: &DaemonState, response: &Value) {
     let now = crate::status::rfc3339_utc(std::time::SystemTime::now());
     state.plans().record_commit(response, "commit", &now);
     state.channels_mirror().note_plan_commit(response);
+    // T318x：任何一次**成功的方案 commit**都是“最后一次成功下发的方案”，不管它是哪条路径来的
+    // （模型写路径走 apply_candidate，原始方案上传走 /api/prepare + /api/commit 这两个转发口）。
+    // 看门狗用它当比较基准：引擎重启后推回这份方案，而不是把用户刚上传的方案改回 model 的旧图。
+    if let Some(graph_id) = response.get("graph_id").and_then(Value::as_str) {
+        state.record_applied_plan(graph_id);
+    }
 }
 
 /// 控制面错误码 → HTTP 状态码（映射表见模块文档）。
