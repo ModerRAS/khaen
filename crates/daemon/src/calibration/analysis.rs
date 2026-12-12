@@ -1,0 +1,2434 @@
+//! daemon 离线分析：测量 WAV -> 每通道 IR + 质量门（D-037 / D-041，T24a）。
+//!
+//! # 为什么在这里
+//!
+//! D-037 把 rt-host 收成纯实时 I/O 盒：IR 提取、质量门、求解、方案编译全部搬到 daemon
+//! 离线侧（rt-host 里 control/cal/{mod,solve}.rs 的对应部分按 D-037 转 OBSOLETE）；
+//! D-041 决定测量由 khaen measure-worker 独占设备完成，daemon 与 worker 只通过
+//! **命令行参数 + 输出文件 + 退出码 + JSON 报告**通信。所以本模块的输入只有工程目录里的
+//! 字节，输出也只有工程目录里的文件。
+//!
+//! # 输入契约
+//!
+//! - `projects/<id>/measurement/measurement.json`（schema
+//!   [`super::measure_job::CAPTURE_INDEX_SCHEMA`]）：每通道的 artifact 相对路径、字节数、
+//!   sha256、采样率、声道数、帧数。daemon 在测量时已逐字节校验过一次；本模块**重算**
+//!   一遍（bytes / sha256 / RIFF 头），任何不符即结构化失败——绝不拿未校验的字节做分析。
+//! - `projects/<id>/measurement/capture/ch<N>.wav`：khaen_calibration::wav::parse_wav
+//!   支持的 PCM 16/24/32 或 IEEE float 32；多声道按该函数的既有口径**算术平均**成单声道
+//!   （报告里如实记录源声道数）。
+//! - **扫频参数是显式声明**（[`StimulusSpec`]），不从采集里猜：测量索引目前不记录扫频
+//!   形状（D-041 的 worker `--config` 知道它，但还没落进 measurement.json）。调用方必须
+//!   把**发给 worker 的同一份**参数递进来；声明与实际不一致会被质量门如实判为不达标
+//!   （direct_sound 检查给出实测峰位与声明起点的差），绝不静默对齐。
+//!
+//! # 输出（落 `projects/<id>/analysis/`）
+//!
+//! - `analysis/ir/ch<N>.f32`：单声道 little-endian f32，采样率 = 采集采样率，**峰值归一化
+//!   到 |1.0|**，第 0 个样本 = 直达声峰前 2 ms（与 ir_extract::IR_PRE_MARGIN_S 同口径），
+//!   长度 = 2 ms + tail_s；峰值下标写在报告里。
+//! - `analysis/report.json`（[`ANALYSIS_REPORT_SCHEMA`]）：输入的 sha256、声明参数、
+//!   阈值、每通道的 SNR / 削波 / 直达声位置与延迟 / 有效覆盖频段 / 逐项检查，以及整个工程
+//!   是否达标。**最后写**：IR 先写、报告后写，中途失败不写报告，所以"有 report.json"就等于
+//!   "全部 IR 都已落盘并与报告里的 sha256 一致"。
+//!
+//! # 复用的既有数学（不重写）
+//!
+//! - 扫频相位：`SweepStimulus::log_sweep_phase`（crates/calibration/src/sweep.rs:322）；
+//! - Farina 频谱除法：`deconvolve::deconvolve_with_nfft`
+//!   （crates/calibration/src/deconvolve.rs:46），正则化系数 / 尾部长度 / 峰值前余量用
+//!   `ir_extract::{DEFAULT_REG, DEFAULT_TAIL_S, IR_PRE_MARGIN_S}`；
+//! - 稳健 SNR 与真实扫频起点：`noise_est::estimate`
+//!   （crates/calibration/src/noise_est.rs:279）；
+//! - 1/3 oct 带功率：`band_levels::band_powers`（crates/calibration/src/band_levels.rs:144）
+//!   + `plan_levels::DEFAULT_CENTERS_HZ`（25 Hz–20 kHz，30 带）；
+//! - WAV 解析 `wav::parse_wav`、sha256 `khaen_host::sha256_hex`、索引常量与工程 id
+//!   校验来自 [`super::measure_job`]。
+//!
+//! 唯一在本模块里写的是 **fade 包络**（`ir_extract::segment_envelope` 是私有的，且上层
+//! `render_sweep` 只接受 SweepTimeline，而时间轴只允许 48k/96k——daemon 的测量采样率
+//! 白名单含 44.1k/88.2k）。包络公式与 crates/calibration/src/ir_extract.rs:122 逐行一致，
+//! 改动必须两边同改。
+//!
+//! # 坏数据 = 结构化失败
+//!
+//! 稳定错误码见 `E_ANALYSIS_*`，每条消息都带**具体数值**（长度 / 采样率 / 声道数 / 削波
+//! 样本数 / 峰位）。绝不重采样、不补零、不静默修正、不猜扫频。质量门不达标**不是错误**：
+//! 那是"分析成功、数据不合格"，写在 report.json 的 verdict 与逐通道 checks 里。
+//!
+//! # RT 边界
+//!
+//! 本模块只在 daemon 的 job 非实时线程里跑（读文件、FFT、写盘）。rt-check 的 RT 模块白
+//! 名单与本模块无关；RT 线程里不许调用这里的任何函数。
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use serde_json::{json, Value};
+
+use khaen_calibration::band_levels::{band_powers, BandLevelsConfig};
+use khaen_calibration::deconvolve::deconvolve_with_nfft;
+use khaen_calibration::ir_extract::{DEFAULT_REG, DEFAULT_TAIL_S, IR_PRE_MARGIN_S};
+use khaen_calibration::microfft::next_pow2_at_least;
+use khaen_calibration::noise_est::{self, OnsetSource, RobustSnrConfig, SILENCE_DBFS};
+use khaen_calibration::plan_levels::DEFAULT_CENTERS_HZ;
+use khaen_calibration::sweep::{
+    SweepStimulus, MAX_DRIVE_LEVEL_DBFS, MAX_REPEATS, MAX_SWEEP_SECONDS,
+    MEASUREMENT_PEAK_CEILING_DBFS, MIN_DRIVE_LEVEL_DBFS, MIN_SWEEP_SECONDS,
+};
+use khaen_calibration::wav::parse_wav;
+use khaen_host::sha256_hex;
+
+use super::measure_job::{
+    is_valid_project_id, ALLOWED_SAMPLE_RATES, CAPTURE_INDEX_SCHEMA, MAX_CAPTURE_WAV_BYTES,
+    PROJECT_MEASUREMENT_DIR, PROJECT_MEASUREMENT_INDEX,
+};
+
+// ===========================================================================
+// 常量 / 错误码
+// ===========================================================================
+
+/// 工程内的分析产物子目录（D-037 §5：measurement / targets / solution / plan 之外的分析
+/// 落点；本模块只写这里）。
+pub const ANALYSIS_DIR: &str = "analysis";
+/// 分析产物里的 IR 子目录。
+pub const ANALYSIS_IR_SUBDIR: &str = "ir";
+/// 分析报告文件名（分析目录内）。
+pub const ANALYSIS_REPORT_FILE: &str = "report.json";
+/// 分析报告 schema。
+pub const ANALYSIS_REPORT_SCHEMA: &str = "khaen-calibration-analysis-report/v1";
+/// IR 产物的二进制格式标签（写进报告，读取方按它解析）。
+pub const IR_ARTIFACT_FORMAT: &str = "f32le-mono";
+/// IR 文件名前缀（后接 DAC 通道号）。
+pub const IR_ARTIFACT_PREFIX: &str = "ch";
+/// IR 文件名后缀。
+pub const IR_ARTIFACT_SUFFIX: &str = ".f32";
+
+/// 稳定错误码：输入（样点/配置）非法，是调用方给错，不是"测量数据坏"。
+pub const E_ANALYSIS_INPUT: &str = "E_ANALYSIS_INPUT";
+/// 稳定错误码：measurement.json 缺失/畸形/与请求不一致。
+pub const E_ANALYSIS_MEASUREMENT: &str = "E_ANALYSIS_MEASUREMENT";
+/// 稳定错误码：采集 WAV 不是可解析的 RIFF/WAVE。
+pub const E_ANALYSIS_WAV: &str = "E_ANALYSIS_WAV";
+/// 稳定错误码：采集字节与测量索引的 sha256/字节数不符（不分析未校验的字节）。
+pub const E_ANALYSIS_SHA256: &str = "E_ANALYSIS_SHA256";
+/// 稳定错误码：采样率不匹配（WAV 头 vs 索引 vs 声明的扫频采样率）。
+pub const E_ANALYSIS_RATE_MISMATCH: &str = "E_ANALYSIS_RATE_MISMATCH";
+/// 稳定错误码：声道数不匹配（WAV 头 vs 索引）。
+pub const E_ANALYSIS_CHANNELS_MISMATCH: &str = "E_ANALYSIS_CHANNELS_MISMATCH";
+/// 稳定错误码：帧数与索引不符（文件被改过或索引陈旧）。
+pub const E_ANALYSIS_FRAMES: &str = "E_ANALYSIS_FRAMES";
+/// 稳定错误码：采集长度不足（装不下 pre + sweep + tail）。
+pub const E_ANALYSIS_TOO_SHORT: &str = "E_ANALYSIS_TOO_SHORT";
+/// 稳定错误码：采集全零/低于静音门（没有扫频可反卷积）。
+pub const E_ANALYSIS_SILENT: &str = "E_ANALYSIS_SILENT";
+/// 稳定错误码：采集硬削波（削波过的扫频不能用来求 IR，必须降电平重测）。
+pub const E_ANALYSIS_CLIP: &str = "E_ANALYSIS_CLIP";
+/// 稳定错误码：能量门检不出扫频起点（拒绝按"期望位置"猜对齐）。
+pub const E_ANALYSIS_ONSET: &str = "E_ANALYSIS_ONSET";
+/// 稳定错误码：反卷积结果退化（全零/非有限/峰位无法定位）。
+pub const E_ANALYSIS_IR: &str = "E_ANALYSIS_IR";
+/// 稳定错误码：扫频声明非法（频率/时长/电平/fade/重复/尾部越界）。
+pub const E_ANALYSIS_STIMULUS: &str = "E_ANALYSIS_STIMULUS";
+/// 稳定错误码：文件读/写失败。
+pub const E_ANALYSIS_IO: &str = "E_ANALYSIS_IO";
+
+/// 硬削波判定门（数字满量程）：24-bit PCM 的最大正样本 = 1 - 1/8388608，负满量程 = -1.0；
+/// IEEE float 采集到 ±1.0 也算。达到门即计入削波样本。
+pub const CLIP_SAMPLE_LEVEL: f64 = 1.0 - 1.0 / 8_388_608.0;
+/// 峰值/归一化的浮点噪声下限（低于它视为零，不做除法）。
+const PEAK_EPSILON: f64 = 1e-12;
+
+/// 分析失败（稳定码 + 人读消息，消息必须带具体数值）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnalysisError {
+    code: &'static str,
+    message: String,
+}
+
+impl AnalysisError {
+    /// 构造。
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// 稳定错误码。
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
+
+    /// 人读消息。
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl std::fmt::Display for AnalysisError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for AnalysisError {}
+
+// ===========================================================================
+// 声明参数
+// ===========================================================================
+
+/// 一次测量用的扫频声明（daemon -> worker 的同一份参数）。
+///
+/// 全部字段是**声明**而不是推断：分析侧不从采集波形反推扫频形状。字段口径与
+/// khaen_calibration::sweep::SweepStimulus / SweepConfig 一致（T61 时间轴）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StimulusSpec {
+    /// 采集采样率（Hz；必须是 [`ALLOWED_SAMPLE_RATES`] 之一）。
+    pub sample_rate_hz: u32,
+    /// 扫频起始频率（Hz）。
+    pub start_hz: f64,
+    /// 扫频终止频率（Hz）。
+    pub end_hz: f64,
+    /// 单遍扫频时长（s）。
+    pub seconds: f64,
+    /// 数字驱动电平（dBFS）。
+    pub level_dbfs: f64,
+    /// 两端 fade（ms）。
+    pub fade_ms: f64,
+    /// 重复遍数（分析只用第一遍；其余遍只影响采集长度）。
+    pub repeats: u32,
+    /// 遍间静音（s）。
+    pub repeat_gap_seconds: f64,
+    /// 首遍扫频之前的静音（s；= 声明的"播放起点"）。
+    pub pre_seconds: f64,
+    /// 末遍扫频之后的静音（s）。
+    pub post_seconds: f64,
+    /// 反卷积尾部（s；= IR 产物长度 - 2 ms 前余量）。
+    pub tail_s: f64,
+}
+
+impl Default for StimulusSpec {
+    /// T61/T62 声学口径（20 Hz–20 kHz / 5 s / -30 dBFS / 10 ms fade / 3 遍 / 0.5 s gap）
+    /// + 旧 rt-host cal_control.rs 的 pre/post 1.5 s 与 0.9 s 尾部。
+    fn default() -> Self {
+        let stimulus = SweepStimulus::acoustic_default();
+        Self {
+            sample_rate_hz: 48_000,
+            start_hz: stimulus.start_hz,
+            end_hz: stimulus.end_hz,
+            seconds: stimulus.seconds,
+            level_dbfs: stimulus.level_dbfs,
+            fade_ms: stimulus.fade_ms,
+            repeats: stimulus.repeats,
+            repeat_gap_seconds: stimulus.repeat_gap_seconds,
+            pre_seconds: 1.5,
+            post_seconds: 1.5,
+            tail_s: DEFAULT_TAIL_S,
+        }
+    }
+}
+
+/// 声明校验通过后的帧数口径（所有长度都以帧算，避免下游各算各的）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StimulusFrames {
+    /// 首遍扫频之前的静音帧数（= 声明的播放起点）。
+    pub pre_frames: usize,
+    /// 单遍扫频帧数。
+    pub sweep_frames: usize,
+    /// 遍间静音帧数。
+    pub gap_frames: usize,
+    /// fade 帧数。
+    pub fade_frames: usize,
+    /// 反卷积尾部帧数。
+    pub tail_frames: usize,
+    /// 峰值前余量帧数（IR 产物从峰前这么多帧开始）。
+    pub pre_margin_frames: usize,
+    /// 后静音帧数。
+    pub post_frames: usize,
+    /// 数字域峰值幅度（= 10^(level/20)）。
+    pub peak_linear: f64,
+    /// 扫频（相位与频率范围用）。
+    pub stimulus: SweepStimulus,
+}
+
+impl StimulusFrames {
+    /// 单遍分析窗帧数：pre + sweep + tail（分析只看第一遍）。
+    pub fn window_frames(&self) -> usize {
+        self.pre_frames + self.sweep_frames + self.tail_frames
+    }
+
+    /// 报告用的帧数 JSON。
+    fn to_json(self) -> Value {
+        json!({
+            "pre_frames": self.pre_frames,
+            "sweep_frames": self.sweep_frames,
+            "gap_frames": self.gap_frames,
+            "fade_frames": self.fade_frames,
+            "tail_frames": self.tail_frames,
+            "pre_margin_frames": self.pre_margin_frames,
+            "post_frames": self.post_frames,
+            "window_frames": self.window_frames(),
+            "peak_linear": self.peak_linear,
+        })
+    }
+}
+
+impl StimulusSpec {
+    /// 严格校验并换算成帧数口径（越界一律拒绝，不静默夹取）。
+    pub fn validate(&self) -> Result<StimulusFrames, AnalysisError> {
+        if !ALLOWED_SAMPLE_RATES.contains(&self.sample_rate_hz) {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_STIMULUS,
+                format!(
+                    "stimulus sample_rate_hz {} is not one of {ALLOWED_SAMPLE_RATES:?}",
+                    self.sample_rate_hz
+                ),
+            ));
+        }
+        let rate = f64::from(self.sample_rate_hz);
+        let nyquist = rate / 2.0;
+        let upper = 20_000.0f64.min(nyquist - 1.0);
+        if !self.start_hz.is_finite() || self.start_hz <= 0.0 {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_STIMULUS,
+                format!(
+                    "stimulus start_hz {} must be a finite value > 0",
+                    self.start_hz
+                ),
+            ));
+        }
+        if !self.end_hz.is_finite() || self.end_hz <= self.start_hz {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_STIMULUS,
+                format!(
+                    "stimulus end_hz {} must be finite and > start_hz {}",
+                    self.end_hz, self.start_hz
+                ),
+            ));
+        }
+        if self.end_hz > upper {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_STIMULUS,
+                format!(
+                    "stimulus end_hz {} is above the usable band top {} Hz (Nyquist {} Hz at {} Hz)",
+                    self.end_hz, upper, nyquist, self.sample_rate_hz
+                ),
+            ));
+        }
+        if !self.seconds.is_finite()
+            || !(MIN_SWEEP_SECONDS..=MAX_SWEEP_SECONDS).contains(&self.seconds)
+        {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_STIMULUS,
+                format!(
+                    "stimulus seconds {} is outside [{}, {}]",
+                    self.seconds, MIN_SWEEP_SECONDS, MAX_SWEEP_SECONDS
+                ),
+            ));
+        }
+        if !self.level_dbfs.is_finite()
+            || !(MIN_DRIVE_LEVEL_DBFS..=MAX_DRIVE_LEVEL_DBFS).contains(&self.level_dbfs)
+        {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_STIMULUS,
+                format!(
+                    "stimulus level_dbfs {} is outside [{}, {}]",
+                    self.level_dbfs, MIN_DRIVE_LEVEL_DBFS, MAX_DRIVE_LEVEL_DBFS
+                ),
+            ));
+        }
+        if !self.fade_ms.is_finite() || !(0.0..=100.0).contains(&self.fade_ms) {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_STIMULUS,
+                format!(
+                    "stimulus fade_ms {} is outside [0, 100] (the T61 default is 10 ms)",
+                    self.fade_ms
+                ),
+            ));
+        }
+        if !(1..=MAX_REPEATS).contains(&self.repeats) {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_STIMULUS,
+                format!(
+                    "stimulus repeats {} is outside [1, {}]",
+                    self.repeats, MAX_REPEATS
+                ),
+            ));
+        }
+        for (name, value) in [
+            ("repeat_gap_seconds", self.repeat_gap_seconds),
+            ("pre_seconds", self.pre_seconds),
+            ("post_seconds", self.post_seconds),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(AnalysisError::new(
+                    E_ANALYSIS_STIMULUS,
+                    format!("stimulus {name} {value} must be finite and >= 0"),
+                ));
+            }
+        }
+        if !self.tail_s.is_finite() || !(0.05..=5.0).contains(&self.tail_s) {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_STIMULUS,
+                format!(
+                    "stimulus tail_s {} is outside [0.05, 5.0] (ir_extract::IrExtractConfig 同一口径)",
+                    self.tail_s
+                ),
+            ));
+        }
+        let frames = StimulusFrames {
+            pre_frames: secs_to_frames(self.pre_seconds, rate),
+            sweep_frames: secs_to_frames(self.seconds, rate),
+            gap_frames: secs_to_frames(self.repeat_gap_seconds, rate),
+            fade_frames: secs_to_frames(self.fade_ms / 1000.0, rate),
+            tail_frames: secs_to_frames(self.tail_s, rate),
+            pre_margin_frames: secs_to_frames(IR_PRE_MARGIN_S, rate),
+            post_frames: secs_to_frames(self.post_seconds, rate),
+            peak_linear: 10.0f64.powf(self.level_dbfs / 20.0),
+            stimulus: SweepStimulus::log_sweep(
+                self.start_hz,
+                self.end_hz,
+                self.seconds,
+                self.level_dbfs,
+                self.fade_ms,
+                self.repeats,
+                self.repeat_gap_seconds,
+            ),
+        };
+        if frames.sweep_frames < 256 {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_STIMULUS,
+                format!(
+                    "stimulus seconds {} at {} Hz is only {} frames (need >= 256 for a deconvolution)",
+                    self.seconds, self.sample_rate_hz, frames.sweep_frames
+                ),
+            ));
+        }
+        if frames.tail_frames < 256 {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_STIMULUS,
+                format!(
+                    "stimulus tail_s {} at {} Hz is only {} frames (need >= 256)",
+                    self.tail_s, self.sample_rate_hz, frames.tail_frames
+                ),
+            ));
+        }
+        Ok(frames)
+    }
+
+    /// 报告用的声明 JSON。
+    fn to_json(self) -> Value {
+        json!({
+            "sample_rate_hz": self.sample_rate_hz,
+            "start_hz": self.start_hz,
+            "end_hz": self.end_hz,
+            "seconds": self.seconds,
+            "level_dbfs": self.level_dbfs,
+            "fade_ms": self.fade_ms,
+            "repeats": self.repeats,
+            "repeat_gap_seconds": self.repeat_gap_seconds,
+            "pre_seconds": self.pre_seconds,
+            "post_seconds": self.post_seconds,
+            "tail_s": self.tail_s,
+        })
+    }
+}
+
+fn secs_to_frames(seconds: f64, rate: f64) -> usize {
+    (seconds * rate).round().max(0.0) as usize
+}
+
+// ===========================================================================
+// 质量门阈值
+// ===========================================================================
+
+/// 质量门阈值（全部显式，报告里原样落盘）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QualityThresholds {
+    /// 最低宽带 SNR（dB）。
+    pub min_snr_db: f64,
+    /// 采集峰值门（dBFS；默认 sweep::MEASUREMENT_PEAK_CEILING_DBFS）。
+    pub peak_ceiling_dbfs: f64,
+    /// 峰值距离峰值门至少留多少 dB（默认与 rt-host CLIP_PEAK_HEADROOM_DB 同值 6 dB）。
+    pub clip_headroom_db: f64,
+    /// 静音门（dBFS）：低于它直接判"没有扫频"。
+    pub silence_floor_dbfs: f64,
+    /// 有效覆盖频段下界要求（Hz）。
+    pub min_coverage_hz: f64,
+    /// 有效覆盖频段上界要求（Hz）。
+    pub max_coverage_hz: f64,
+    /// 覆盖判定相对参考带的最大跌幅（dB）。
+    pub coverage_margin_db: f64,
+    /// 允许的最晚直达声到达（ms，相对声明的播放起点）。
+    pub max_direct_sound_delay_ms: f64,
+    /// 允许直达声早于声明播放起点的容差（ms；只吸收两端取整差）。
+    pub early_tolerance_ms: f64,
+}
+
+impl Default for QualityThresholds {
+    fn default() -> Self {
+        Self {
+            min_snr_db: 10.0,
+            peak_ceiling_dbfs: MEASUREMENT_PEAK_CEILING_DBFS,
+            clip_headroom_db: 6.0,
+            silence_floor_dbfs: -120.0,
+            min_coverage_hz: 50.0,
+            max_coverage_hz: 16_000.0,
+            coverage_margin_db: 30.0,
+            max_direct_sound_delay_ms: 200.0,
+            early_tolerance_ms: 5.0,
+        }
+    }
+}
+
+impl QualityThresholds {
+    /// 严格校验（自造阈值也要能解释清楚）。
+    pub fn validate(&self) -> Result<(), AnalysisError> {
+        for (name, value) in [
+            ("min_snr_db", self.min_snr_db),
+            ("peak_ceiling_dbfs", self.peak_ceiling_dbfs),
+            ("clip_headroom_db", self.clip_headroom_db),
+            ("silence_floor_dbfs", self.silence_floor_dbfs),
+            ("min_coverage_hz", self.min_coverage_hz),
+            ("max_coverage_hz", self.max_coverage_hz),
+            ("coverage_margin_db", self.coverage_margin_db),
+            ("max_direct_sound_delay_ms", self.max_direct_sound_delay_ms),
+            ("early_tolerance_ms", self.early_tolerance_ms),
+        ] {
+            if !value.is_finite() {
+                return Err(AnalysisError::new(
+                    E_ANALYSIS_INPUT,
+                    format!("threshold {name} must be finite, got {value}"),
+                ));
+            }
+        }
+        if self.min_coverage_hz <= 0.0 || self.max_coverage_hz <= self.min_coverage_hz {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_INPUT,
+                format!(
+                    "threshold coverage range {}..{} Hz is not ascending and positive",
+                    self.min_coverage_hz, self.max_coverage_hz
+                ),
+            ));
+        }
+        if self.coverage_margin_db <= 0.0 {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_INPUT,
+                format!(
+                    "threshold coverage_margin_db {} must be > 0",
+                    self.coverage_margin_db
+                ),
+            ));
+        }
+        if self.max_direct_sound_delay_ms <= 0.0 || self.early_tolerance_ms < 0.0 {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_INPUT,
+                format!(
+                    "threshold direct-sound window {}..{} ms is not usable",
+                    -self.early_tolerance_ms, self.max_direct_sound_delay_ms
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 报告用的阈值 JSON。
+    fn to_json(self) -> Value {
+        json!({
+            "min_snr_db": self.min_snr_db,
+            "peak_ceiling_dbfs": self.peak_ceiling_dbfs,
+            "clip_headroom_db": self.clip_headroom_db,
+            "silence_floor_dbfs": self.silence_floor_dbfs,
+            "min_coverage_hz": self.min_coverage_hz,
+            "max_coverage_hz": self.max_coverage_hz,
+            "coverage_margin_db": self.coverage_margin_db,
+            "max_direct_sound_delay_ms": self.max_direct_sound_delay_ms,
+            "early_tolerance_ms": self.early_tolerance_ms,
+        })
+    }
+}
+
+// ===========================================================================
+// 纯计算（只吃样点切片，不碰文件）
+// ===========================================================================
+
+/// 削波证据（全部来自采集样点，不做任何"修正"）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipEvidence {
+    /// 达到数字满量程门（[`CLIP_SAMPLE_LEVEL`]）的样本数。
+    pub clipped_samples: u64,
+    /// 满量程连续样本的最长游程（硬削波通常 >= 2）。
+    pub longest_run: u64,
+    /// 采集峰值（线性）。
+    pub peak_linear: f64,
+    /// 采集峰值（dBFS；全零给 [`SILENCE_DBFS`]）。
+    pub peak_dbfs: f64,
+}
+
+/// 直达声信息（位置 / 延迟 / 幅度，全部实测）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirectSound {
+    /// 直达声峰在**采集**里的样本下标。
+    pub capture_sample: usize,
+    /// 相对声明播放起点的偏移（样本；负 = 早于声明起点）。
+    pub offset_samples: i64,
+    /// 相对声明播放起点的偏移（ms）。
+    pub offset_ms: f64,
+    /// 反卷积 IR 的峰值幅度（归一化前）。
+    pub peak_linear: f64,
+    /// 峰值在 IR 产物（[`ChannelAnalysis::ir`]）里的下标。
+    pub ir_peak_index: usize,
+}
+
+/// 单个 1/3 oct 带的覆盖情况。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BandCoverage {
+    /// 带中心频率（Hz）。
+    pub center_hz: f64,
+    /// 相对参考带的电平（dB；None = 该带没有能量）。
+    pub level_db: Option<f64>,
+    /// 是否在覆盖范围内（level_db >= -margin）。
+    pub covered: bool,
+}
+
+/// 有效覆盖频段（IR 的 1/3 oct 带电平）。
+///
+/// 电平口径：10*log10(band_power / center_hz) —— 除以中心频率近似 PSD，平响应 IR 在各带
+/// 读数持平，不会因为带越宽（高带）功率越高而假装"高频更好"。参考带 = 声明的扫频频段内
+/// 电平最高的带；覆盖 = 相对参考带跌幅不超过 coverage_margin_db 的带。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Coverage {
+    /// 有效下界（最低的已覆盖带中心；None = 一条带都没覆盖）。
+    pub low_hz: Option<f64>,
+    /// 有效上界（最高的已覆盖带中心；None = 一条带都没覆盖）。
+    pub high_hz: Option<f64>,
+    /// 参与判定的带数。
+    pub bands_considered: usize,
+    /// 判定为已覆盖的带数。
+    pub bands_covered: usize,
+    /// 判定用的跌幅门（dB）。
+    pub margin_db: f64,
+    /// 参考带中心（None = 没有任何能量）。
+    pub reference_hz: Option<f64>,
+    /// 逐带结果（升序）。
+    pub bands: Vec<BandCoverage>,
+}
+
+/// 一项质量检查（结果 + 人读依据，数值都在 detail 里）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct GateCheck {
+    /// 检查名（稳定，报告消费方可按名取）。
+    pub name: &'static str,
+    /// 是否通过。
+    pub pass: bool,
+    /// 人读依据（含实测值与阈值）。
+    pub detail: String,
+}
+
+/// 单通道分析结果（IR + 质量指标 + 判定）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelAnalysis {
+    /// DAC 通道。
+    pub channel: u32,
+    /// IR（峰值归一化到 |1.0|；第 0 个样本 = 峰前 pre_margin_frames）。
+    pub ir: Vec<f64>,
+    /// 峰值在 [`ChannelAnalysis::ir`] 里的下标。
+    pub ir_peak_index: usize,
+    /// 宽带 SNR（dB）。
+    pub snr_db: f64,
+    /// 稳健噪声 RMS（dBFS）。
+    pub noise_rms_dbfs: f64,
+    /// 信号窗 RMS（dBFS）。
+    pub signal_rms_dbfs: f64,
+    /// 能量门检出的扫频起点（采集样本下标）。
+    pub onset_sample: usize,
+    /// 削波证据。
+    pub clip: ClipEvidence,
+    /// 直达声信息。
+    pub direct: DirectSound,
+    /// 覆盖频段。
+    pub coverage: Coverage,
+    /// 采集总帧数。
+    pub capture_frames: usize,
+    /// 实际参与反卷积的帧数（= 单遍分析窗）。
+    pub window_frames: usize,
+    /// 逐项检查。
+    pub checks: Vec<GateCheck>,
+    /// 非致命告警（如实记录，不影响 pass）。
+    pub warnings: Vec<String>,
+    /// 是否达标（全部检查通过）。
+    pub pass: bool,
+}
+
+/// 削波证据（纯函数）。
+pub fn clip_evidence(samples: &[f64]) -> ClipEvidence {
+    let mut clipped = 0u64;
+    let mut longest_run = 0u64;
+    let mut run = 0u64;
+    let mut peak = 0.0f64;
+    for sample in samples {
+        let amplitude = sample.abs();
+        if amplitude > peak {
+            peak = amplitude;
+        }
+        if amplitude >= CLIP_SAMPLE_LEVEL {
+            clipped += 1;
+            run += 1;
+            if run > longest_run {
+                longest_run = run;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    ClipEvidence {
+        clipped_samples: clipped,
+        longest_run,
+        peak_linear: peak,
+        peak_dbfs: dbfs(peak),
+    }
+}
+
+/// fade 包络（与 crates/calibration/src/ir_extract.rs:122 的 segment_envelope 同口径）。
+fn sweep_envelope(index: usize, frames: usize, fade: usize) -> f64 {
+    if fade == 0 || frames == 0 {
+        return 1.0;
+    }
+    if index < fade {
+        let denominator = fade as f64 - 1.0;
+        if denominator <= 0.0 {
+            return 1.0;
+        }
+        return 0.5 * (1.0 - (std::f64::consts::PI * index as f64 / denominator).cos());
+    }
+    if index + fade >= frames {
+        let local = index.saturating_sub(frames.saturating_sub(fade));
+        let denominator = fade as f64 - 1.0;
+        if denominator <= 0.0 {
+            return 0.0;
+        }
+        return 0.5 * (1.0 + (std::f64::consts::PI * local as f64 / denominator).cos());
+    }
+    1.0
+}
+
+/// 渲染声明扫频的参考信号（length 帧，扫频从 pre_frames 开始，其余为零）。
+///
+/// 相位复用 SweepStimulus::log_sweep_phase（与 ir_extract::render_sweep 同一公式），
+/// 幅度 = 10^(level/20)，两端 fade 见 [`sweep_envelope`]。
+pub fn render_reference(
+    stimulus: &StimulusSpec,
+    frames: &StimulusFrames,
+    length: usize,
+) -> Result<Vec<f64>, AnalysisError> {
+    let needed = frames.pre_frames + frames.sweep_frames;
+    if length < needed {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_STIMULUS,
+            format!(
+                "reference length {length} frames is shorter than pre + sweep = {needed} frames"
+            ),
+        ));
+    }
+    let duration = frames.sweep_frames as f64 / f64::from(stimulus.sample_rate_hz);
+    let mut reference = vec![0.0f64; length];
+    for (index, slot) in reference
+        .iter_mut()
+        .skip(frames.pre_frames)
+        .take(frames.sweep_frames)
+        .enumerate()
+    {
+        let u = index as f64 / frames.sweep_frames as f64;
+        let phase = frames.stimulus.log_sweep_phase(u, duration);
+        let envelope = sweep_envelope(index, frames.sweep_frames, frames.fade_frames);
+        *slot = frames.peak_linear * envelope * phase.sin();
+    }
+    Ok(reference)
+}
+
+/// 反卷积（纯函数）：返回 recording.len() + tail_frames 个 IR 样本。
+///
+/// 变换长度取 next_pow2(recording + reference)，所以是**线性**卷积（不会循环绕回）；频谱
+/// 除法用 khaen_calibration::deconvolve::deconvolve_with_nfft（Farina 式，正则化相对
+/// max|X|^2）。
+pub fn deconvolve_ir(
+    recording: &[f64],
+    reference: &[f64],
+    tail_frames: usize,
+    reg: f64,
+) -> Result<Vec<f64>, AnalysisError> {
+    if recording.is_empty() || reference.is_empty() {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_INPUT,
+            format!(
+                "deconvolution needs non-empty input (recording {} frames, reference {} frames)",
+                recording.len(),
+                reference.len()
+            ),
+        ));
+    }
+    if tail_frames == 0 {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_INPUT,
+            "deconvolution tail_frames must be > 0".to_string(),
+        ));
+    }
+    if !reg.is_finite() || !(0.0..=1.0).contains(&reg) {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_INPUT,
+            format!("deconvolution reg {reg} is outside [0, 1]"),
+        ));
+    }
+    let nfft = next_pow2_at_least(recording.len() + reference.len());
+    Ok(deconvolve_with_nfft(
+        recording,
+        reference,
+        nfft,
+        tail_frames,
+        reg,
+    ))
+}
+
+/// IR 的 1/3 oct 覆盖频段（纯函数）。
+///
+/// 只用声明扫频频段内的带（带外没有激励，功率是反卷积噪声，不能当"覆盖"）。
+pub fn coverage_of_ir(
+    ir: &[f64],
+    sample_rate_hz: f64,
+    stimulus: &StimulusSpec,
+    margin_db: f64,
+) -> Result<Coverage, AnalysisError> {
+    if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_INPUT,
+            format!("coverage sample rate {sample_rate_hz} must be finite and > 0"),
+        ));
+    }
+    let centers: Vec<f64> = DEFAULT_CENTERS_HZ
+        .iter()
+        .copied()
+        .filter(|center| {
+            *center >= stimulus.start_hz
+                && *center <= stimulus.end_hz
+                && *center < sample_rate_hz / 2.0
+        })
+        .collect();
+    if centers.is_empty() {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_STIMULUS,
+            format!(
+                "no 1/3 oct center in the declared band {}..{} Hz (sample rate {sample_rate_hz} Hz)",
+                stimulus.start_hz, stimulus.end_hz
+            ),
+        ));
+    }
+    // 窗长按 IR 长度取（4096..=16384）：低频 1/3 oct 带比 4096 窗的 bin 间隔还窄，
+    // 用默认 4096 窗会让 40 Hz 这类带落空（band_powers 是既有模块，口径不改）。
+    let config = BandLevelsConfig {
+        window_len: coverage_window_len(ir.len()),
+    };
+    if ir.len() < config.window_len {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_IR,
+            format!(
+                "IR has {} frames, need at least one {}-frame analysis window for band levels",
+                ir.len(),
+                config.window_len
+            ),
+        ));
+    }
+    let powers = band_powers(ir, sample_rate_hz, &centers, &config).map_err(|error| {
+        AnalysisError::new(
+            E_ANALYSIS_IR,
+            format!("band levels failed: {} ({})", error.message(), error.code()),
+        )
+    })?;
+    // 归一化：功率 / 中心频率 ~ PSD，平响应不会因带越宽而读数越高。
+    let normalized: Vec<Option<f64>> = powers
+        .iter()
+        .zip(centers.iter())
+        .map(|(power, center)| {
+            if *power > 0.0 {
+                Some(10.0 * (power / center).log10())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut reference = f64::NEG_INFINITY;
+    let mut reference_index = None;
+    for (index, level) in normalized.iter().enumerate() {
+        if let Some(value) = level {
+            if *value > reference {
+                reference = *value;
+                reference_index = Some(index);
+            }
+        }
+    }
+    let reference_hz = reference_index.map(|index| centers[index]);
+    let mut bands = Vec::with_capacity(centers.len());
+    let mut low_hz: Option<f64> = None;
+    let mut high_hz: Option<f64> = None;
+    let mut covered = 0usize;
+    for (center_hz, level) in centers.iter().zip(normalized.iter()) {
+        let level_db = level.map(|value| value - reference);
+        let is_covered = level_db.is_some_and(|value| value >= -margin_db);
+        if is_covered {
+            covered += 1;
+            if low_hz.is_none() {
+                low_hz = Some(*center_hz);
+            }
+            high_hz = Some(*center_hz);
+        }
+        bands.push(BandCoverage {
+            center_hz: *center_hz,
+            level_db,
+            covered: is_covered,
+        });
+    }
+    Ok(Coverage {
+        low_hz,
+        high_hz,
+        bands_considered: centers.len(),
+        bands_covered: covered,
+        margin_db,
+        reference_hz,
+        bands,
+    })
+}
+
+/// 带域分析窗长：能整段放进 IR 的最大 2 的幂，夹在 [4096, 16384]。
+///
+/// 低频 1/3 oct 带（25/31.5/40 Hz）比 4096 窗在 48 kHz 下的 bin 间隔（11.7 Hz）还窄，
+/// 默认窗长会让整条带落空；放大窗长只为让低频带真的有 bin，不改 band_powers 的口径。
+fn coverage_window_len(frames: usize) -> usize {
+    let mut window = 4_096usize;
+    while window * 2 <= frames && window < 16_384 {
+        window *= 2;
+    }
+    window
+}
+
+fn dbfs(amplitude: f64) -> f64 {
+    if amplitude > 0.0 && amplitude.is_finite() {
+        20.0 * amplitude.log10()
+    } else {
+        SILENCE_DBFS
+    }
+}
+
+fn argmax_abs(values: &[f64]) -> usize {
+    let mut best = 0usize;
+    let mut best_value = f64::NEG_INFINITY;
+    for (index, value) in values.iter().enumerate() {
+        let magnitude = value.abs();
+        if magnitude > best_value {
+            best_value = magnitude;
+            best = index;
+        }
+    }
+    best
+}
+
+// ===========================================================================
+// 单通道分析
+// ===========================================================================
+
+/// 分析一个通道：反卷积出 IR + 质量门（纯函数，不吃文件、不碰设备）。
+///
+/// 顺序（每一步都可能以稳定码失败，绝不在"坏数据"上继续算）：
+/// 1. 声明/阈值校验；样点必须有限；
+/// 2. 长度必须装得下 pre + sweep + tail（[`E_ANALYSIS_TOO_SHORT`]）；
+/// 3. 峰值低于静音门 = 没有扫频（[`E_ANALYSIS_SILENT`]）；
+/// 4. 出现满量程样本 = 削波，削波过的扫频不能反卷积（[`E_ANALYSIS_CLIP`]）；
+/// 5. 能量门检不出扫频起点就拒绝（[`E_ANALYSIS_ONSET`]）——不按声明位置猜对齐；
+/// 6. 反卷积 -> 直达声峰 -> 截取峰值前 2 ms 到尾部 -> 峰值归一化（[`E_ANALYSIS_IR`] 兜底）；
+/// 7. 1/3 oct 覆盖频段；
+/// 8. 4 项质量检查（SNR / 峰值余量 / 直达声位置 / 覆盖频段）合成 pass。
+pub fn analyze_channel(
+    channel: u32,
+    capture: &[f64],
+    stimulus: &StimulusSpec,
+    thresholds: &QualityThresholds,
+) -> Result<ChannelAnalysis, AnalysisError> {
+    let frames = stimulus.validate()?;
+    thresholds.validate()?;
+    if capture.is_empty() {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_TOO_SHORT,
+            format!("channel {channel} capture has 0 frames"),
+        ));
+    }
+    if let Some((index, value)) = capture.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_INPUT,
+            format!("channel {channel} capture sample {index} is not finite ({value})"),
+        ));
+    }
+    let window_frames = frames.window_frames();
+    if capture.len() < window_frames {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_TOO_SHORT,
+            format!(
+                "channel {channel} capture has {} frames, but the declared stimulus needs {window_frames} (pre {} + sweep {} + tail {} at {} Hz)",
+                capture.len(),
+                frames.pre_frames,
+                frames.sweep_frames,
+                frames.tail_frames,
+                stimulus.sample_rate_hz
+            ),
+        ));
+    }
+    let clip = clip_evidence(capture);
+    if clip.peak_linear <= PEAK_EPSILON || clip.peak_dbfs < thresholds.silence_floor_dbfs {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_SILENT,
+            format!(
+                "channel {channel} capture is silent: peak {:+.1} dBFS over {} frames (silence floor {:+.1} dBFS), so there is no sweep to deconvolve",
+                clip.peak_dbfs, capture.len(), thresholds.silence_floor_dbfs
+            ),
+        ));
+    }
+    if clip.clipped_samples > 0 {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_CLIP,
+            format!(
+                "channel {channel} capture is clipped: {} samples at or above {CLIP_SAMPLE_LEVEL:.7} of full scale (longest run {} samples, peak {:+.2} dBFS); a clipped sweep cannot be deconvolved, remeasure at a lower drive level",
+                clip.clipped_samples, clip.longest_run, clip.peak_dbfs
+            ),
+        ));
+    }
+
+    // 稳健 SNR + 真实起点：锚点用声明的播放起点，但只当搜索锚点用。
+    // noise_est::estimate 的入参是 &[f32]（它的既有签名）；这里只做电平估计的输入转换，
+    // 采样值都在 ±1 内，f32 的相对精度 1e-7 对 dBFS 估计没有可见影响；反卷积仍在 f64 上算。
+    let capture_f32: Vec<f32> = capture.iter().map(|value| *value as f32).collect();
+    let snr_config = RobustSnrConfig::default();
+    let expected_onset = frames.pre_frames as f64;
+    let estimate = noise_est::estimate(
+        &capture_f32,
+        stimulus.sample_rate_hz,
+        frames.sweep_frames as u64,
+        Some(expected_onset),
+        &snr_config,
+    )
+    .ok_or_else(|| {
+        AnalysisError::new(
+            E_ANALYSIS_ONSET,
+            format!(
+                "channel {channel}: the robust SNR estimator could not run on {} frames at {} Hz (sweep {} frames); it needs at least {} analysis blocks",
+                capture.len(),
+                stimulus.sample_rate_hz,
+                frames.sweep_frames,
+                snr_config.min_noise_blocks + 1
+            ),
+        )
+    })?;
+    if estimate.onset_source != OnsetSource::Detected {
+        let rate = f64::from(stimulus.sample_rate_hz);
+        return Err(AnalysisError::new(
+            E_ANALYSIS_ONSET,
+            format!(
+                "channel {channel}: no sweep onset detected; searched {:.3}..{:.3} s around the declared playback start {:.3} s (noise {:.1} dBFS, signal {:.1} dBFS). Refusing to align the deconvolution on the declared position alone",
+                (expected_onset - snr_config.search_back_seconds * rate).max(0.0) / rate,
+                (expected_onset + snr_config.search_forward_seconds * rate) / rate,
+                expected_onset / rate,
+                estimate.noise_rms_dbfs,
+                estimate.signal_rms_dbfs
+            ),
+        ));
+    }
+
+    let window = &capture[..window_frames];
+    let reference = render_reference(stimulus, &frames, window_frames)?;
+    let ir_response = deconvolve_ir(window, &reference, frames.tail_frames, DEFAULT_REG)?;
+    // 参考信号里扫频就在 pre_frames 处，所以反卷积出来的就是系统 IR：它的峰位是
+    // "直达声相对扫频起点"的延迟（不是相对采集 0 点）。只在第一遍的范围内找峰
+    // （sweep + gap），多遍的副本在更后面，不会被当直达声。
+    let search_end = (frames.sweep_frames + frames.gap_frames)
+        .min(ir_response.len())
+        .max(1);
+    let peak = argmax_abs(&ir_response[..search_end]);
+    let peak_abs = ir_response[peak].abs();
+    if !peak_abs.is_finite() || peak_abs <= PEAK_EPSILON {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_IR,
+            format!(
+                "channel {channel}: deconvolution produced a degenerate IR (peak magnitude {peak_abs} at sample {peak} of {}, capture peak {:+.2} dBFS)",
+                ir_response.len(),
+                clip.peak_dbfs
+            ),
+        ));
+    }
+    let trim_start = peak.saturating_sub(frames.pre_margin_frames);
+    let trim_end = (peak + frames.tail_frames).min(ir_response.len());
+    if trim_end <= trim_start + 8 {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_IR,
+            format!(
+                "channel {channel}: IR window {trim_start}..{trim_end} is degenerate (peak {peak}, tail {} frames)",
+                frames.tail_frames
+            ),
+        ));
+    }
+    let mut ir: Vec<f64> = ir_response[trim_start..trim_end].to_vec();
+    for value in ir.iter_mut() {
+        *value /= peak_abs;
+    }
+    let ir_peak_index = peak - trim_start;
+
+    let coverage = coverage_of_ir(
+        &ir,
+        f64::from(stimulus.sample_rate_hz),
+        stimulus,
+        thresholds.coverage_margin_db,
+    )?;
+
+    // 峰位相对"扫频起点"= 声明播放起点的偏移；采集里的绝对位置再加 pre_frames。
+    let offset_samples = peak as i64;
+    let offset_ms = offset_samples as f64 / f64::from(stimulus.sample_rate_hz) * 1000.0;
+    let direct = DirectSound {
+        capture_sample: frames.pre_frames + peak,
+        offset_samples,
+        offset_ms,
+        peak_linear: peak_abs,
+        ir_peak_index,
+    };
+
+    let mut warnings = Vec::new();
+    if estimate.transient_rejected {
+        warnings.push(format!(
+            "a transient {:.1} dB above the noise floor was found before the sweep (peaks at {:.3} s, noise {:.1} dBFS); it was excluded from the noise estimate",
+            estimate.pre_onset_max_dbfs - estimate.noise_rms_dbfs,
+            estimate.pre_onset_max_seconds,
+            estimate.noise_rms_dbfs
+        ));
+    }
+
+    let mut checks = Vec::with_capacity(4);
+    checks.push(GateCheck {
+        name: "snr",
+        pass: estimate.snr_db >= thresholds.min_snr_db,
+        detail: format!(
+            "SNR {:.1} dB (signal {:.1} dBFS, noise {:.1} dBFS) vs required >= {:.1} dB",
+            estimate.snr_db,
+            estimate.signal_rms_dbfs,
+            estimate.noise_rms_dbfs,
+            thresholds.min_snr_db
+        ),
+    });
+    let headroom_limit = thresholds.peak_ceiling_dbfs - thresholds.clip_headroom_db;
+    checks.push(GateCheck {
+        name: "headroom",
+        pass: clip.peak_dbfs <= headroom_limit,
+        detail: format!(
+            "capture peak {:+.2} dBFS vs allowed <= {:+.2} dBFS (ceiling {:+.2} dBFS - headroom {:.1} dB)",
+            clip.peak_dbfs, headroom_limit, thresholds.peak_ceiling_dbfs, thresholds.clip_headroom_db
+        ),
+    });
+    let direct_pass = offset_ms >= -thresholds.early_tolerance_ms
+        && offset_ms <= thresholds.max_direct_sound_delay_ms;
+    checks.push(GateCheck {
+        name: "direct_sound",
+        pass: direct_pass,
+        detail: format!(
+            "direct sound at capture sample {} ({:+.2} ms from the declared playback start at sample {}), allowed {:.1}..{:.1} ms",
+            direct.capture_sample,
+            direct.offset_ms,
+            frames.pre_frames,
+            -thresholds.early_tolerance_ms,
+            thresholds.max_direct_sound_delay_ms
+        ),
+    });
+    let coverage_low = coverage.low_hz.unwrap_or(f64::INFINITY);
+    let coverage_high = coverage.high_hz.unwrap_or(f64::NEG_INFINITY);
+    checks.push(GateCheck {
+        name: "coverage",
+        pass: coverage_low <= thresholds.min_coverage_hz
+            && coverage_high >= thresholds.max_coverage_hz,
+        detail: format!(
+            "valid band {coverage_low:.1}..{coverage_high:.1} Hz ({} of {} third-octave bands within {:.1} dB of the {} Hz reference) vs required <= {:.1} Hz .. >= {:.1} Hz",
+            coverage.bands_covered,
+            coverage.bands_considered,
+            coverage.margin_db,
+            coverage
+                .reference_hz
+                .map(|hz| format!("{hz:.1}"))
+                .unwrap_or_else(|| "no".to_string()),
+            thresholds.min_coverage_hz,
+            thresholds.max_coverage_hz
+        ),
+    });
+    let pass = checks.iter().all(|check| check.pass);
+    Ok(ChannelAnalysis {
+        channel,
+        ir,
+        ir_peak_index,
+        snr_db: estimate.snr_db,
+        noise_rms_dbfs: estimate.noise_rms_dbfs,
+        signal_rms_dbfs: estimate.signal_rms_dbfs,
+        onset_sample: estimate.onset_sample.max(0.0) as usize,
+        clip,
+        direct,
+        coverage,
+        capture_frames: capture.len(),
+        window_frames,
+        checks,
+        warnings,
+        pass,
+    })
+}
+
+// ===========================================================================
+// 工程级薄壳（文件 IO）
+// ===========================================================================
+
+/// 一次工程分析的请求。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnalysisRequest {
+    /// 扫频声明（必须与发给测量 worker 的一致）。
+    pub stimulus: StimulusSpec,
+    /// 质量门阈值。
+    pub thresholds: QualityThresholds,
+    /// 只分析这些 DAC 通道（None = 测量索引里的全部通道）。
+    pub channels: Option<Vec<u32>>,
+}
+
+impl AnalysisRequest {
+    /// 报告用的请求 JSON。
+    fn to_json(&self) -> Value {
+        json!({
+            "stimulus": self.stimulus.to_json(),
+            "thresholds": self.thresholds.to_json(),
+            "channels": self.channels,
+        })
+    }
+}
+
+/// 测量索引里的一份采集（daemon 在测量时校验过；这里重新校验以自证）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexedCapture {
+    /// DAC 通道。
+    pub channel: u32,
+    /// 相对测量目录的 artifact 路径。
+    pub artifact: String,
+    /// 测量时记录的 sha256。
+    pub sha256: String,
+    /// 测量时记录的字节数。
+    pub bytes: u64,
+    /// 采集采样率（Hz）。
+    pub sample_rate_hz: u32,
+    /// 采集声道数。
+    pub channels: u16,
+    /// 采集帧数。
+    pub frames: u64,
+}
+
+/// 解析后的测量索引。
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeasurementIndex {
+    /// 工程 id。
+    pub project: String,
+    /// 采集列表（按索引顺序）。
+    pub captures: Vec<IndexedCapture>,
+}
+
+/// 写出来的一份 IR 产物。
+#[derive(Clone, Debug, PartialEq)]
+pub struct IrArtifact {
+    /// DAC 通道。
+    pub channel: u32,
+    /// 绝对路径。
+    pub path: PathBuf,
+    /// 文件 sha256（写进报告，读取方可对账）。
+    pub sha256: String,
+    /// 文件字节数。
+    pub bytes: u64,
+    /// 样本数。
+    pub frames: usize,
+}
+
+/// 工程分析结果。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnalysisOutcome {
+    /// 工程 id（来自测量索引）。
+    pub project: String,
+    /// 达标（全部通道的全部检查通过）。
+    pub pass: bool,
+    /// 写进 analysis/report.json 的完整报告（与磁盘字节一致）。
+    pub report: Value,
+    /// 报告路径。
+    pub report_path: PathBuf,
+    /// IR 产物。
+    pub irs: Vec<IrArtifact>,
+}
+
+/// 解析 measurement.json（纯函数；不读文件，畸形一律带字段名与实值报错）。
+pub fn parse_measurement_index(raw: &Value) -> Result<MeasurementIndex, AnalysisError> {
+    let object = raw.as_object().ok_or_else(|| {
+        AnalysisError::new(
+            E_ANALYSIS_MEASUREMENT,
+            "the measurement index must be a JSON object".to_string(),
+        )
+    })?;
+    let schema = object.get("schema").and_then(Value::as_str).unwrap_or("");
+    if schema != CAPTURE_INDEX_SCHEMA {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_MEASUREMENT,
+            format!("the measurement index schema {schema:?} is not {CAPTURE_INDEX_SCHEMA:?}"),
+        ));
+    }
+    let project = object.get("project").and_then(Value::as_str).unwrap_or("");
+    if !is_valid_project_id(project) {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_MEASUREMENT,
+            format!("the measurement index project {project:?} is not a valid project id"),
+        ));
+    }
+    let captures = object
+        .get("captures")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            AnalysisError::new(
+                E_ANALYSIS_MEASUREMENT,
+                format!("the measurement index for project {project:?} has no captures array"),
+            )
+        })?;
+    if captures.is_empty() {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_MEASUREMENT,
+            format!("the measurement index for project {project:?} lists no captures"),
+        ));
+    }
+    let mut parsed = Vec::with_capacity(captures.len());
+    for (position, capture) in captures.iter().enumerate() {
+        let entry = capture.as_object().ok_or_else(|| {
+            AnalysisError::new(
+                E_ANALYSIS_MEASUREMENT,
+                format!("captures[{position}] is not a JSON object"),
+            )
+        })?;
+        let channel = index_u64(entry, position, "channel")? as u32;
+        let artifact = index_string(entry, position, "artifact")?;
+        let sha256 = index_string(entry, position, "sha256")?;
+        if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_MEASUREMENT,
+                format!("captures[{position}].sha256 {sha256:?} is not 64 hex characters"),
+            ));
+        }
+        let bytes = index_u64(entry, position, "bytes")?;
+        if bytes == 0 || bytes > MAX_CAPTURE_WAV_BYTES {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_MEASUREMENT,
+                format!(
+                    "captures[{position}].bytes {bytes} is outside 1..={MAX_CAPTURE_WAV_BYTES}"
+                ),
+            ));
+        }
+        let sample_rate_hz = index_u64(entry, position, "sample_rate_hz")?;
+        if !ALLOWED_SAMPLE_RATES.contains(&(sample_rate_hz as u32)) {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_MEASUREMENT,
+                format!(
+                    "captures[{position}].sample_rate_hz {sample_rate_hz} is not one of {ALLOWED_SAMPLE_RATES:?}"
+                ),
+            ));
+        }
+        let channels = index_u64(entry, position, "channels")?;
+        if !(1..=8).contains(&channels) {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_MEASUREMENT,
+                format!("captures[{position}].channels {channels} is outside 1..=8"),
+            ));
+        }
+        let frames = index_u64(entry, position, "frames")?;
+        if frames == 0 {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_MEASUREMENT,
+                format!("captures[{position}].frames is 0"),
+            ));
+        }
+        parsed.push(IndexedCapture {
+            channel,
+            artifact: artifact.to_string(),
+            sha256: sha256.to_ascii_lowercase(),
+            bytes,
+            sample_rate_hz: sample_rate_hz as u32,
+            channels: channels as u16,
+            frames,
+        });
+    }
+    let mut seen: Vec<u32> = Vec::with_capacity(parsed.len());
+    for capture in &parsed {
+        if seen.contains(&capture.channel) {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_MEASUREMENT,
+                format!(
+                    "the measurement index lists channel {} twice",
+                    capture.channel
+                ),
+            ));
+        }
+        seen.push(capture.channel);
+    }
+    Ok(MeasurementIndex {
+        project: project.to_string(),
+        captures: parsed,
+    })
+}
+
+fn index_u64(
+    entry: &serde_json::Map<String, Value>,
+    position: usize,
+    field: &str,
+) -> Result<u64, AnalysisError> {
+    let value = entry.get(field).ok_or_else(|| {
+        AnalysisError::new(
+            E_ANALYSIS_MEASUREMENT,
+            format!("captures[{position}] has no {field:?}"),
+        )
+    })?;
+    value.as_u64().ok_or_else(|| {
+        AnalysisError::new(
+            E_ANALYSIS_MEASUREMENT,
+            format!("captures[{position}].{field} is not an unsigned integer ({value})"),
+        )
+    })
+}
+
+fn index_string<'a>(
+    entry: &'a serde_json::Map<String, Value>,
+    position: usize,
+    field: &str,
+) -> Result<&'a str, AnalysisError> {
+    let value = entry.get(field).ok_or_else(|| {
+        AnalysisError::new(
+            E_ANALYSIS_MEASUREMENT,
+            format!("captures[{position}] has no {field:?}"),
+        )
+    })?;
+    let text = value.as_str().ok_or_else(|| {
+        AnalysisError::new(
+            E_ANALYSIS_MEASUREMENT,
+            format!("captures[{position}].{field} is not a string ({value})"),
+        )
+    })?;
+    if text.is_empty() {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_MEASUREMENT,
+            format!("captures[{position}].{field} is empty"),
+        ));
+    }
+    Ok(text)
+}
+
+/// 把 artifact 相对路径安全拼到测量目录上（拒绝绝对路径/.. /盘符）。
+fn safe_measurement_path(measurement_dir: &Path, relative: &str) -> Result<PathBuf, AnalysisError> {
+    let candidate = Path::new(relative);
+    if candidate.is_absolute() {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_MEASUREMENT,
+            format!("capture artifact {relative:?} must be relative to the measurement directory"),
+        ));
+    }
+    let mut joined = measurement_dir.to_path_buf();
+    for component in candidate.components() {
+        match component {
+            Component::Normal(part) => joined.push(part),
+            Component::CurDir => {}
+            _ => {
+                return Err(AnalysisError::new(
+                    E_ANALYSIS_MEASUREMENT,
+                    format!("capture artifact {relative:?} contains a non-normal component"),
+                ))
+            }
+        }
+    }
+    Ok(joined)
+}
+
+/// 分析一个工程：读测量索引与采集 WAV -> 每通道 IR + 质量报告 -> 写 analysis/。
+///
+/// 顺序保证：先把所有通道算完（任何坏数据在这里失败，此时磁盘上没有新产物），再写 IR，
+/// 最后写 report.json。所以"有 report.json" == "全部 IR 已落盘且与报告里的 sha256 一致"。
+pub fn analyze_project(
+    project_dir: &Path,
+    request: &AnalysisRequest,
+) -> Result<AnalysisOutcome, AnalysisError> {
+    let frames = request.stimulus.validate()?;
+    request.thresholds.validate()?;
+    let measurement_dir = project_dir.join(PROJECT_MEASUREMENT_DIR);
+    let index_path = measurement_dir.join(PROJECT_MEASUREMENT_INDEX);
+    let index_bytes = fs::read(&index_path).map_err(|error| {
+        AnalysisError::new(
+            E_ANALYSIS_MEASUREMENT,
+            format!(
+                "cannot read the measurement index {}: {error}; run the measure-only job first",
+                index_path.display()
+            ),
+        )
+    })?;
+    let raw: Value = serde_json::from_slice(&index_bytes).map_err(|error| {
+        AnalysisError::new(
+            E_ANALYSIS_MEASUREMENT,
+            format!(
+                "the measurement index {} is not valid JSON: {error}",
+                index_path.display()
+            ),
+        )
+    })?;
+    let index = parse_measurement_index(&raw)?;
+
+    let selected: Vec<&IndexedCapture> = match &request.channels {
+        None => index.captures.iter().collect(),
+        Some(channels) => {
+            if channels.is_empty() {
+                return Err(AnalysisError::new(
+                    E_ANALYSIS_INPUT,
+                    "request.channels must not be empty when provided".to_string(),
+                ));
+            }
+            let mut chosen = Vec::with_capacity(channels.len());
+            for channel in channels {
+                let capture = index
+                    .captures
+                    .iter()
+                    .find(|capture| capture.channel == *channel)
+                    .ok_or_else(|| {
+                        AnalysisError::new(
+                            E_ANALYSIS_MEASUREMENT,
+                            format!(
+                                "channel {channel} was requested but the measurement index for project {:?} only has channels {:?}",
+                                index.project,
+                                index.captures.iter().map(|c| c.channel).collect::<Vec<_>>()
+                            ),
+                        )
+                    })?;
+                chosen.push(capture);
+            }
+            chosen
+        }
+    };
+
+    let mut analysed: Vec<ChannelAnalysis> = Vec::with_capacity(selected.len());
+    let mut inputs: Vec<Value> = Vec::with_capacity(selected.len());
+    for capture in &selected {
+        let path = safe_measurement_path(&measurement_dir, &capture.artifact)?;
+        let metadata = fs::symlink_metadata(&path).map_err(|error| {
+            AnalysisError::new(
+                E_ANALYSIS_IO,
+                format!("cannot inspect capture {}: {error}", path.display()),
+            )
+        })?;
+        if !metadata.file_type().is_file() {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_IO,
+                format!("capture {} is not a regular file", path.display()),
+            ));
+        }
+        let size = metadata.len();
+        if size != capture.bytes {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_SHA256,
+                format!(
+                    "capture {} is {size} bytes but the measurement index for channel {} records {} bytes: the bytes changed since the measurement, so they are not analysed",
+                    path.display(),
+                    capture.channel,
+                    capture.bytes
+                ),
+            ));
+        }
+        let bytes = fs::read(&path).map_err(|error| {
+            AnalysisError::new(
+                E_ANALYSIS_IO,
+                format!("cannot read capture {}: {error}", path.display()),
+            )
+        })?;
+        if bytes.len() as u64 != size {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_IO,
+                format!(
+                    "capture {} changed while it was read ({} bytes on disk, {} read)",
+                    path.display(),
+                    size,
+                    bytes.len()
+                ),
+            ));
+        }
+        let actual_sha256 = sha256_hex(&bytes);
+        if !actual_sha256.eq_ignore_ascii_case(&capture.sha256) {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_SHA256,
+                format!(
+                    "capture {} hashes to {actual_sha256} but the measurement index for channel {} records {}: refusing to analyse unverified bytes",
+                    path.display(),
+                    capture.channel,
+                    capture.sha256
+                ),
+            ));
+        }
+        let wav = parse_wav(&bytes).map_err(|error| {
+            AnalysisError::new(
+                E_ANALYSIS_WAV,
+                format!(
+                    "capture {} is not a usable WAV: {} ({})",
+                    path.display(),
+                    error.message(),
+                    error.code()
+                ),
+            )
+        })?;
+        let wav_rate = wav.sample_rate_hz.round() as u32;
+        if wav_rate != capture.sample_rate_hz {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_RATE_MISMATCH,
+                format!(
+                    "capture {} header sample rate is {wav_rate} Hz but the measurement index for channel {} records {} Hz",
+                    path.display(),
+                    capture.channel,
+                    capture.sample_rate_hz
+                ),
+            ));
+        }
+        if capture.sample_rate_hz != request.stimulus.sample_rate_hz {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_RATE_MISMATCH,
+                format!(
+                    "the stimulus is declared at {} Hz but the measurement for channel {} was captured at {} Hz; the analysis never resamples",
+                    request.stimulus.sample_rate_hz, capture.channel, capture.sample_rate_hz
+                ),
+            ));
+        }
+        if wav.channels != capture.channels {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_CHANNELS_MISMATCH,
+                format!(
+                    "capture {} header has {} channels but the measurement index for channel {} records {}",
+                    path.display(),
+                    wav.channels,
+                    capture.channel,
+                    capture.channels
+                ),
+            ));
+        }
+        if wav.samples.len() as u64 != capture.frames {
+            return Err(AnalysisError::new(
+                E_ANALYSIS_FRAMES,
+                format!(
+                    "capture {} decodes to {} frames but the measurement index for channel {} records {}",
+                    path.display(),
+                    wav.samples.len(),
+                    capture.channel,
+                    capture.frames
+                ),
+            ));
+        }
+        let analysis = analyze_channel(
+            capture.channel,
+            &wav.samples,
+            &request.stimulus,
+            &request.thresholds,
+        )?;
+        inputs.push(json!({
+            "channel": capture.channel,
+            "artifact": capture.artifact.replace('\\', "/"),
+            "bytes": capture.bytes,
+            "sha256": capture.sha256,
+            "sample_rate_hz": capture.sample_rate_hz,
+            "channels": capture.channels,
+            "frames": capture.frames,
+        }));
+        analysed.push(analysis);
+    }
+
+    // IR 产物：先清掉旧通道文件（重算不重测，但绝不留下与本次报告混在一起的旧 IR）。
+    let analysis_dir = project_dir.join(ANALYSIS_DIR);
+    let ir_dir = analysis_dir.join(ANALYSIS_IR_SUBDIR);
+    if ir_dir.exists() {
+        fs::remove_dir_all(&ir_dir).map_err(|error| {
+            AnalysisError::new(
+                E_ANALYSIS_IO,
+                format!(
+                    "cannot clear the previous IR directory {}: {error}",
+                    ir_dir.display()
+                ),
+            )
+        })?;
+    }
+    fs::create_dir_all(&ir_dir).map_err(|error| {
+        AnalysisError::new(
+            E_ANALYSIS_IO,
+            format!(
+                "cannot create the IR directory {}: {error}",
+                ir_dir.display()
+            ),
+        )
+    })?;
+    let mut irs = Vec::with_capacity(analysed.len());
+    for analysis in &analysed {
+        let file = format!(
+            "{IR_ARTIFACT_PREFIX}{}{IR_ARTIFACT_SUFFIX}",
+            analysis.channel
+        );
+        let path = ir_dir.join(&file);
+        let mut bytes = Vec::with_capacity(analysis.ir.len() * 4);
+        for value in &analysis.ir {
+            bytes.extend_from_slice(&(*value as f32).to_le_bytes());
+        }
+        fs::write(&path, &bytes).map_err(|error| {
+            AnalysisError::new(
+                E_ANALYSIS_IO,
+                format!("cannot write the IR artifact {}: {error}", path.display()),
+            )
+        })?;
+        irs.push(IrArtifact {
+            channel: analysis.channel,
+            path,
+            sha256: sha256_hex(&bytes),
+            bytes: bytes.len() as u64,
+            frames: analysis.ir.len(),
+        });
+    }
+
+    let verdict_pass = analysed.iter().all(|analysis| analysis.pass);
+    let report = report_json(
+        &index,
+        request,
+        &frames,
+        &index_bytes,
+        &inputs,
+        &analysed,
+        &irs,
+        verdict_pass,
+    );
+    let report_bytes = serde_json::to_vec_pretty(&report).map_err(|error| {
+        AnalysisError::new(
+            E_ANALYSIS_IO,
+            format!("cannot serialize the analysis report: {error}"),
+        )
+    })?;
+    let report_path = analysis_dir.join(ANALYSIS_REPORT_FILE);
+    fs::write(&report_path, &report_bytes).map_err(|error| {
+        AnalysisError::new(
+            E_ANALYSIS_IO,
+            format!(
+                "cannot write the analysis report {}: {error}",
+                report_path.display()
+            ),
+        )
+    })?;
+    Ok(AnalysisOutcome {
+        project: index.project.clone(),
+        pass: verdict_pass,
+        report,
+        report_path,
+        irs,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn report_json(
+    index: &MeasurementIndex,
+    request: &AnalysisRequest,
+    frames: &StimulusFrames,
+    index_bytes: &[u8],
+    inputs: &[Value],
+    analysed: &[ChannelAnalysis],
+    irs: &[IrArtifact],
+    verdict_pass: bool,
+) -> Value {
+    let channels: Vec<Value> = analysed
+        .iter()
+        .zip(irs.iter())
+        .map(|(analysis, ir)| {
+            json!({
+                "channel": analysis.channel,
+                "ir": {
+                    "artifact": format!("{ANALYSIS_IR_SUBDIR}/{IR_ARTIFACT_PREFIX}{}{IR_ARTIFACT_SUFFIX}", analysis.channel),
+                    "format": IR_ARTIFACT_FORMAT,
+                    "bytes": ir.bytes,
+                    "frames": ir.frames,
+                    "sha256": ir.sha256,
+                    "sample_rate_hz": request.stimulus.sample_rate_hz,
+                    "peak_index": analysis.ir_peak_index,
+                    "normalisation": "peak |1.0|; sample 0 is 2 ms before the direct-sound peak",
+                },
+                "snr_db": analysis.snr_db,
+                "signal_rms_dbfs": analysis.signal_rms_dbfs,
+                "noise_rms_dbfs": analysis.noise_rms_dbfs,
+                "onset_sample": analysis.onset_sample,
+                "capture": {
+                    "frames": analysis.capture_frames,
+                    "window_frames": analysis.window_frames,
+                    "peak_dbfs": analysis.clip.peak_dbfs,
+                    "clipped_samples": analysis.clip.clipped_samples,
+                    "clip_longest_run": analysis.clip.longest_run,
+                },
+                "direct_sound": {
+                    "capture_sample": analysis.direct.capture_sample,
+                    "offset_samples": analysis.direct.offset_samples,
+                    "offset_ms": analysis.direct.offset_ms,
+                    "ir_peak_index": analysis.direct.ir_peak_index,
+                },
+                "coverage": {
+                    "low_hz": analysis.coverage.low_hz,
+                    "high_hz": analysis.coverage.high_hz,
+                    "bands_considered": analysis.coverage.bands_considered,
+                    "bands_covered": analysis.coverage.bands_covered,
+                    "margin_db": analysis.coverage.margin_db,
+                    "reference_hz": analysis.coverage.reference_hz,
+                    "bands": analysis
+                        .coverage
+                        .bands
+                        .iter()
+                        .map(|band| json!({
+                            "center_hz": band.center_hz,
+                            "level_db": band.level_db,
+                            "covered": band.covered,
+                        }))
+                        .collect::<Vec<Value>>(),
+                },
+                "checks": analysis
+                    .checks
+                    .iter()
+                    .map(|check| json!({
+                        "name": check.name,
+                        "pass": check.pass,
+                        "detail": check.detail,
+                    }))
+                    .collect::<Vec<Value>>(),
+                "warnings": analysis.warnings,
+                "pass": analysis.pass,
+            })
+        })
+        .collect();
+    let failures: Vec<Value> = analysed
+        .iter()
+        .flat_map(|analysis| {
+            analysis
+                .checks
+                .iter()
+                .filter(|check| !check.pass)
+                .map(move |check| {
+                    json!({
+                        "channel": analysis.channel,
+                        "check": check.name,
+                        "detail": check.detail,
+                    })
+                })
+        })
+        .collect();
+    json!({
+        "schema": ANALYSIS_REPORT_SCHEMA,
+        "project": index.project,
+        "request": request.to_json(),
+        "stimulus_frames": frames.to_json(),
+        "measurement": {
+            "index": format!("{PROJECT_MEASUREMENT_DIR}/{PROJECT_MEASUREMENT_INDEX}"),
+            "sha256": sha256_hex(index_bytes),
+            "bytes": index_bytes.len(),
+            "captures": inputs,
+        },
+        "channels": channels,
+        "verdict": {
+            "pass": verdict_pass,
+            "channels_total": analysed.len(),
+            "channels_passed": analysed.iter().filter(|analysis| analysis.pass).count(),
+            "failures": failures,
+        },
+        "notes": [
+            "IR extraction, quality gating and the coverage decision all run in the daemon (D-037); rt-host only plays and captures.",
+            "The sweep parameters are a declaration supplied with the request, not inferred from the capture: the measurement index does not record the stimulus shape yet (D-041 worker config).",
+            "Only the first sweep repeat is analysed; repeats are not averaged here.",
+            "A failing quality gate is not an error: the analysis succeeded and the report says why the data is not good enough.",
+        ],
+    })
+}
+
+// ===========================================================================
+// 测试：合成扫频（不从设备取任何字节）
+// ===========================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use khaen_calibration::microfft::{irfft, rfft, C64};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const RATE: u32 = 48_000;
+
+    /// 测试用扫频声明：pre 0.5 s（高于 noise_est 的 0.35 s 瞬态保护窗，否则起点搜索会被
+    /// 保护窗裁掉），单遍 0.2 s，尾部 0.3 s，单遍（分析只看第一遍）。
+    fn spec() -> StimulusSpec {
+        StimulusSpec {
+            seconds: 0.2,
+            repeats: 1,
+            pre_seconds: 0.5,
+            post_seconds: 0.2,
+            tail_s: 0.3,
+            ..StimulusSpec::default()
+        }
+    }
+
+    fn convolve(a: &[f64], b: &[f64]) -> Vec<f64> {
+        let nfft = next_pow2_at_least(a.len() + b.len());
+        let fa = rfft(a, nfft);
+        let fb = rfft(b, nfft);
+        let product: Vec<C64> = fa
+            .iter()
+            .zip(fb.iter())
+            .map(|(x, y)| C64::new(x.re * y.re - x.im * y.im, x.re * y.im + x.im * y.re))
+            .collect();
+        irfft(&product, nfft)
+    }
+
+    /// 用声明扫频与给定的"房间"IR 合成一次采集（离线，不碰设备）。
+    fn capture_with(stimulus: &StimulusSpec, ir: &[f64]) -> Vec<f64> {
+        let frames = stimulus.validate().expect("declared frames");
+        let window = frames.window_frames();
+        let reference = render_reference(stimulus, &frames, window).expect("reference");
+        let mut capture = convolve(&reference, ir);
+        // irfft 返回的是 nfft 长度的缓冲；截到线性卷积的真实长度（rest 为零）。
+        capture.truncate(window + ir.len() - 1);
+        if capture.len() < window {
+            capture.resize(window, 0.0);
+        }
+        capture
+    }
+
+    fn delta_ir(frames: usize, delay: usize, gain: f64) -> Vec<f64> {
+        let mut ir = vec![0.0f64; frames];
+        ir[delay] = gain;
+        ir
+    }
+
+    /// 低通"房间"IR：Hann 窗 sinc，直流增益约 1；用于验证覆盖频段上界会塌下来。
+    fn lowpass_ir(frames: usize, delay: usize, cutoff_hz: f64) -> Vec<f64> {
+        let radius = 200usize;
+        let alpha = 2.0 * cutoff_hz / f64::from(RATE);
+        let mut ir = vec![0.0f64; frames];
+        for tap in 0..=radius * 2 {
+            let x = alpha * (tap as f64 - radius as f64);
+            let sinc = if x.abs() < 1e-12 {
+                1.0
+            } else {
+                (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
+            };
+            let hann = 0.5 - 0.5 * (std::f64::consts::PI * tap as f64 / (radius * 2) as f64).cos();
+            ir[delay + tap] = alpha * sinc * hann;
+        }
+        ir
+    }
+
+    #[test]
+    fn synthetic_sweep_recovers_the_known_direct_sound_delay() {
+        let stimulus = spec();
+        let frames = stimulus.validate().expect("declared frames");
+        let delay = 240usize; // 5 ms @ 48 kHz
+        let capture = capture_with(&stimulus, &delta_ir(512, delay, 0.5));
+        let analysis = analyze_channel(0, &capture, &stimulus, &QualityThresholds::default())
+            .expect("a synthetic sweep must be analysable");
+        assert_eq!(analysis.direct.capture_sample, frames.pre_frames + delay);
+        assert_eq!(analysis.direct.offset_samples, delay as i64);
+        assert!(
+            (analysis.direct.offset_ms - 5.0).abs() < 0.01,
+            "offset {} ms",
+            analysis.direct.offset_ms
+        );
+        assert_eq!(analysis.ir_peak_index, frames.pre_margin_frames);
+        assert_eq!(analysis.ir[analysis.ir_peak_index], 1.0);
+        assert_eq!(analysis.clip.clipped_samples, 0);
+        assert!(analysis.snr_db > 10.0, "snr {} dB", analysis.snr_db);
+        let low = analysis.coverage.low_hz.expect("low coverage edge");
+        let high = analysis.coverage.high_hz.expect("high coverage edge");
+        assert!(low <= 50.0, "low {low} Hz");
+        assert!(high >= 16_000.0, "high {high} Hz");
+        assert!(analysis.pass, "checks: {:?}", analysis.checks);
+    }
+
+    #[test]
+    fn short_capture_fails_with_a_structured_too_short_code() {
+        let stimulus = spec();
+        let frames = stimulus.validate().expect("declared frames");
+        let window = frames.window_frames();
+        let capture = capture_with(&stimulus, &delta_ir(512, 240, 0.5));
+        let error = analyze_channel(
+            0,
+            &capture[..window - 1],
+            &stimulus,
+            &QualityThresholds::default(),
+        )
+        .expect_err("one frame short must fail");
+        assert_eq!(error.code(), E_ANALYSIS_TOO_SHORT);
+        assert!(
+            error.message().contains(&format!("{} frames", window - 1)),
+            "{}",
+            error.message()
+        );
+        assert!(
+            error.message().contains(&format!("needs {window}")),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn all_zero_capture_fails_with_a_structured_silent_code() {
+        let stimulus = spec();
+        let frames = stimulus.validate().expect("declared frames");
+        let capture = vec![0.0f64; frames.window_frames()];
+        let error = analyze_channel(0, &capture, &stimulus, &QualityThresholds::default())
+            .expect_err("silence must fail");
+        assert_eq!(error.code(), E_ANALYSIS_SILENT);
+        assert!(error.message().contains("-200.0"), "{}", error.message());
+    }
+
+    #[test]
+    fn clipped_capture_fails_with_a_structured_clip_code_and_numbers() {
+        let stimulus = spec();
+        let frames = stimulus.validate().expect("declared frames");
+        let mut capture = capture_with(&stimulus, &delta_ir(512, 240, 0.5));
+        let start = frames.pre_frames + 1_000;
+        for slot in &mut capture[start..start + 16] {
+            *slot = 1.0;
+        }
+        let error = analyze_channel(0, &capture, &stimulus, &QualityThresholds::default())
+            .expect_err("a clipped capture must fail");
+        assert_eq!(error.code(), E_ANALYSIS_CLIP);
+        assert!(
+            error.message().contains("16 samples"),
+            "{}",
+            error.message()
+        );
+        assert!(
+            error.message().contains("longest run 16"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn band_limited_ir_fails_the_coverage_check_with_numbers() {
+        let stimulus = spec();
+        let capture = capture_with(&stimulus, &lowpass_ir(1_024, 240, 100.0));
+        let analysis = analyze_channel(0, &capture, &stimulus, &QualityThresholds::default())
+            .expect("a low-passed IR is still analysable");
+        let high = analysis.coverage.high_hz.expect("some coverage");
+        assert!(
+            high < 2_000.0,
+            "valid band top {high} Hz for a 100 Hz low-pass IR: {:?}",
+            analysis.coverage
+        );
+        let coverage = analysis
+            .checks
+            .iter()
+            .find(|check| check.name == "coverage")
+            .expect("coverage check");
+        assert!(!coverage.pass, "{}", coverage.detail);
+        assert!(
+            coverage.detail.contains("valid band"),
+            "{}",
+            coverage.detail
+        );
+        assert!(!analysis.pass);
+    }
+
+    #[test]
+    fn low_snr_capture_fails_the_snr_check_with_numbers() {
+        let stimulus = spec();
+        let mut capture = capture_with(&stimulus, &delta_ir(512, 240, 0.5));
+        // 确定性伪随机噪声（-60 dBFS RMS）：确定性让断言稳定，不引入外部依赖。
+        let noise = 10.0f64.powf(-60.0 / 20.0);
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        for slot in capture.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let uniform = ((state >> 11) as f64) / ((1u64 << 53) as f64);
+            *slot += (uniform * 2.0 - 1.0) * noise * 3.0f64.sqrt();
+        }
+        let thresholds = QualityThresholds {
+            min_snr_db: 40.0,
+            ..QualityThresholds::default()
+        };
+        let analysis = analyze_channel(0, &capture, &stimulus, &thresholds).expect("analysis");
+        let snr = analysis
+            .checks
+            .iter()
+            .find(|check| check.name == "snr")
+            .expect("snr check");
+        assert!(!snr.pass, "{}", snr.detail);
+        assert!(snr.detail.contains("SNR"), "{}", snr.detail);
+        assert!(!analysis.pass);
+    }
+
+    #[test]
+    fn stimulus_validation_rejects_every_inconsistent_field() {
+        let cases: [(&str, StimulusSpec); 8] = [
+            (
+                "sample_rate_hz",
+                StimulusSpec {
+                    sample_rate_hz: 22_050,
+                    ..spec()
+                },
+            ),
+            (
+                "start_hz",
+                StimulusSpec {
+                    start_hz: 0.0,
+                    ..spec()
+                },
+            ),
+            (
+                "end_hz",
+                StimulusSpec {
+                    end_hz: 10.0,
+                    ..spec()
+                },
+            ),
+            (
+                "seconds",
+                StimulusSpec {
+                    seconds: 0.001,
+                    ..spec()
+                },
+            ),
+            (
+                "level_dbfs",
+                StimulusSpec {
+                    level_dbfs: 6.0,
+                    ..spec()
+                },
+            ),
+            (
+                "fade_ms",
+                StimulusSpec {
+                    fade_ms: -1.0,
+                    ..spec()
+                },
+            ),
+            (
+                "repeats",
+                StimulusSpec {
+                    repeats: 0,
+                    ..spec()
+                },
+            ),
+            (
+                "tail_s",
+                StimulusSpec {
+                    tail_s: 0.001,
+                    ..spec()
+                },
+            ),
+        ];
+        for (field, stimulus) in cases {
+            let error = stimulus.validate().expect_err(field);
+            assert_eq!(error.code(), E_ANALYSIS_STIMULUS, "{field}");
+            assert!(error.message().contains(field), "{field}: {error}");
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // 工程级薄壳：临时工程目录 + 真实 WAV 字节
+    // -----------------------------------------------------------------
+
+    struct TempProject(PathBuf);
+
+    impl TempProject {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU32 = AtomicU32::new(0);
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let mut path = std::env::temp_dir();
+            path.push(format!(
+                "khaen-analysis-{}-{tag}-{unique}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("temp project dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempProject {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 24-bit PCM WAV（**不做峰值归一化**：电平与削波都要能如实表达）。
+    fn wav_pcm24(samples: &[f64], channels: u16, sample_rate_hz: u32) -> Vec<u8> {
+        let channels_usize = channels as usize;
+        let mut data = Vec::with_capacity(samples.len() * channels_usize * 3);
+        for sample in samples {
+            let mut int = (sample.clamp(-1.0, 1.0) * 8_388_608.0).round() as i64;
+            int = int.clamp(-8_388_608, 8_388_607);
+            for _ in 0..channels_usize {
+                data.push((int & 0xff) as u8);
+                data.push(((int >> 8) & 0xff) as u8);
+                data.push(((int >> 16) & 0xff) as u8);
+            }
+        }
+        let block_align = (channels_usize * 3) as u32;
+        let mut out = Vec::with_capacity(44 + data.len());
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((36 + data.len()) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate_hz.to_le_bytes());
+        out.extend_from_slice(&(sample_rate_hz * block_align).to_le_bytes());
+        out.extend_from_slice(&(block_align as u16).to_le_bytes());
+        out.extend_from_slice(&24u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&data);
+        out
+    }
+
+    fn write_measurement_index(project: &Path, project_id: &str, captures: Vec<Value>) {
+        let dir = project.join(PROJECT_MEASUREMENT_DIR);
+        fs::create_dir_all(dir.join("capture")).expect("measurement dir");
+        let index = json!({
+            "schema": CAPTURE_INDEX_SCHEMA,
+            "job_id": "job-0001",
+            "kind": "single_point_measure",
+            "project": project_id,
+            "tool": "fake-measure",
+            "tool_version": "test",
+            "recorded_unix": 1,
+            "imported_unix": 2,
+            "points": captures.len(),
+            "captures": captures,
+        });
+        let bytes = serde_json::to_vec_pretty(&index).expect("index json");
+        fs::write(dir.join(PROJECT_MEASUREMENT_INDEX), bytes).expect("write index");
+    }
+
+    /// 写一份采集 WAV，返回测量索引里该通道的 capture 条目（逐字段与字节一致）。
+    fn write_capture(
+        project: &Path,
+        channel: u32,
+        samples: &[f64],
+        channels: u16,
+        sample_rate_hz: u32,
+    ) -> Value {
+        let dir = project.join(PROJECT_MEASUREMENT_DIR);
+        fs::create_dir_all(dir.join("capture")).expect("capture dir");
+        let bytes = wav_pcm24(samples, channels, sample_rate_hz);
+        let artifact = format!("capture/ch{channel}.wav");
+        fs::write(dir.join(&artifact), &bytes).expect("write capture wav");
+        json!({
+            "channel": channel,
+            "artifact": artifact,
+            "bytes": bytes.len(),
+            "sha256": sha256_hex(&bytes),
+            "sample_rate_hz": sample_rate_hz,
+            "channels": channels,
+            "frames": samples.len(),
+            "recorded_unix": 1,
+        })
+    }
+
+    #[test]
+    fn project_analysis_writes_the_ir_and_a_report_that_matches_the_disk() {
+        let project = TempProject::new("happy");
+        let stimulus = spec();
+        let capture = capture_with(&stimulus, &delta_ir(512, 240, 0.5));
+        let entry = write_capture(project.path(), 0, &capture, 1, RATE);
+        write_measurement_index(project.path(), "demo", vec![entry]);
+        let request = AnalysisRequest {
+            stimulus,
+            ..AnalysisRequest::default()
+        };
+        let outcome = analyze_project(project.path(), &request).expect("project analysis");
+        assert_eq!(outcome.project, "demo");
+        assert!(outcome.pass, "report: {}", outcome.report);
+        assert_eq!(outcome.irs.len(), 1);
+        assert_eq!(outcome.irs[0].channel, 0);
+        assert_eq!(
+            outcome.irs[0].path,
+            project
+                .path()
+                .join(ANALYSIS_DIR)
+                .join(ANALYSIS_IR_SUBDIR)
+                .join("ch0.f32")
+        );
+        let ir_bytes = fs::read(&outcome.irs[0].path).expect("read the IR artifact");
+        assert_eq!(sha256_hex(&ir_bytes), outcome.irs[0].sha256);
+        assert_eq!(ir_bytes.len() as u64, outcome.irs[0].bytes);
+        let values: Vec<f32> = ir_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(values.len(), outcome.irs[0].frames);
+        let peak = values
+            .iter()
+            .fold(0.0f32, |best, value| best.max(value.abs()));
+        assert!(
+            (peak - 1.0).abs() < 1e-6,
+            "IR peak {peak} is not normalised"
+        );
+        // 磁盘上的报告必须与返回的报告逐字节一致（serde_json 的 f64 解析不保证逐位往返，
+        // 所以这里比文本而不是比 parsed Value）。
+        let on_disk = fs::read_to_string(&outcome.report_path).expect("read the analysis report");
+        assert_eq!(
+            on_disk,
+            serde_json::to_string_pretty(&outcome.report).expect("re-serialize the report")
+        );
+        let parsed: Value = serde_json::from_str(&on_disk).expect("parse the analysis report");
+        assert_eq!(parsed["schema"], json!(ANALYSIS_REPORT_SCHEMA));
+        assert_eq!(outcome.report["verdict"]["pass"], json!(true));
+        assert_eq!(
+            outcome.report["channels"][0]["ir"]["sha256"],
+            json!(outcome.irs[0].sha256)
+        );
+        assert_eq!(
+            outcome.report["channels"][0]["checks"]
+                .as_array()
+                .expect("checks array")
+                .len(),
+            4
+        );
+        let index_bytes = fs::read(
+            project
+                .path()
+                .join(PROJECT_MEASUREMENT_DIR)
+                .join(PROJECT_MEASUREMENT_INDEX),
+        )
+        .expect("read the measurement index");
+        assert_eq!(
+            outcome.report["measurement"]["sha256"],
+            json!(sha256_hex(&index_bytes))
+        );
+    }
+
+    #[test]
+    fn a_sample_rate_mismatch_is_structured_and_leaves_no_artefacts() {
+        let project = TempProject::new("rate");
+        let stimulus = spec();
+        let capture = capture_with(&stimulus, &delta_ir(512, 240, 0.5));
+        let mut entry = write_capture(project.path(), 0, &capture, 1, RATE);
+        entry["sample_rate_hz"] = json!(44_100);
+        write_measurement_index(project.path(), "demo", vec![entry]);
+        let request = AnalysisRequest {
+            stimulus,
+            ..AnalysisRequest::default()
+        };
+        let error = analyze_project(project.path(), &request).expect_err("rate mismatch");
+        assert_eq!(error.code(), E_ANALYSIS_RATE_MISMATCH);
+        assert!(error.message().contains("48000"), "{}", error.message());
+        assert!(error.message().contains("44100"), "{}", error.message());
+        assert!(
+            !project.path().join(ANALYSIS_DIR).exists(),
+            "a failed analysis must not leave artefacts"
+        );
+    }
+
+    #[test]
+    fn a_channel_count_mismatch_is_a_structured_failure() {
+        let project = TempProject::new("channels");
+        let stimulus = spec();
+        let capture = capture_with(&stimulus, &delta_ir(512, 240, 0.5));
+        // 真实采集是双声道，索引却写 1 声道。
+        let mut entry = write_capture(project.path(), 0, &capture, 2, RATE);
+        entry["channels"] = json!(1);
+        write_measurement_index(project.path(), "demo", vec![entry]);
+        let request = AnalysisRequest {
+            stimulus,
+            ..AnalysisRequest::default()
+        };
+        let error = analyze_project(project.path(), &request).expect_err("channel mismatch");
+        assert_eq!(error.code(), E_ANALYSIS_CHANNELS_MISMATCH);
+        assert!(
+            error.message().contains("header has 2 channels"),
+            "{}",
+            error.message()
+        );
+        assert!(error.message().contains("records 1"), "{}", error.message());
+    }
+
+    #[test]
+    fn unverified_capture_bytes_are_refused_with_a_structured_failure() {
+        let project = TempProject::new("sha256");
+        let stimulus = spec();
+        let capture = capture_with(&stimulus, &delta_ir(512, 240, 0.5));
+        let mut entry = write_capture(project.path(), 0, &capture, 1, RATE);
+        entry["sha256"] = json!("0".repeat(64));
+        write_measurement_index(project.path(), "demo", vec![entry]);
+        let request = AnalysisRequest {
+            stimulus,
+            ..AnalysisRequest::default()
+        };
+        let error = analyze_project(project.path(), &request).expect_err("sha256 mismatch");
+        assert_eq!(error.code(), E_ANALYSIS_SHA256);
+        assert!(
+            error
+                .message()
+                .contains("refusing to analyse unverified bytes"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn a_missing_or_foreign_measurement_index_is_a_structured_failure() {
+        let project = TempProject::new("index");
+        let request = AnalysisRequest {
+            stimulus: spec(),
+            ..AnalysisRequest::default()
+        };
+        let error = analyze_project(project.path(), &request).expect_err("no measurement index");
+        assert_eq!(error.code(), E_ANALYSIS_MEASUREMENT);
+        assert!(
+            error.message().contains("measurement.json"),
+            "{}",
+            error.message()
+        );
+        let dir = project.path().join(PROJECT_MEASUREMENT_DIR);
+        fs::create_dir_all(&dir).expect("measurement dir");
+        fs::write(
+            dir.join(PROJECT_MEASUREMENT_INDEX),
+            br#"{"schema":"something-else/v9","project":"demo","captures":[]}"#,
+        )
+        .expect("write a foreign index");
+        let error = analyze_project(project.path(), &request).expect_err("foreign schema");
+        assert_eq!(error.code(), E_ANALYSIS_MEASUREMENT);
+        assert!(
+            error.message().contains("something-else/v9"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn requesting_a_channel_that_was_not_measured_is_a_structured_failure() {
+        let project = TempProject::new("missing-channel");
+        let stimulus = spec();
+        let capture = capture_with(&stimulus, &delta_ir(512, 240, 0.5));
+        let entry = write_capture(project.path(), 0, &capture, 1, RATE);
+        write_measurement_index(project.path(), "demo", vec![entry]);
+        let request = AnalysisRequest {
+            stimulus,
+            channels: Some(vec![3]),
+            ..AnalysisRequest::default()
+        };
+        let error = analyze_project(project.path(), &request).expect_err("channel 3 is absent");
+        assert_eq!(error.code(), E_ANALYSIS_MEASUREMENT);
+        assert!(
+            error.message().contains("only has channels"),
+            "{}",
+            error.message()
+        );
+    }
+}

@@ -11,6 +11,10 @@
 //! - [`measure_tool`]/[`measure_job`]：D-038 的 measure-only job——测量由专用工具独占设备
 //!   把 WAV 写进工程目录（`projects/<id>/measurement/`），daemon 只做索引与 sha256 校验，
 //!   不求解/不编译/不产 plan；
+//! - [`analysis`]：D-037 的 daemon 离线分析——读 `projects/<id>/measurement/` 的采集 WAV +
+//!   measurement.json，反卷积出每通道 IR（`projects/<id>/analysis/ir/ch<N>.f32`）并给质量门
+//!   报告（SNR / 削波 / 直达声位置与延迟 / 有效覆盖频段 / 是否达标）；坏数据结构化失败、
+//!   不静默修正；
 //! - [`not_wired`]：未接线/初始化失败时的诚实降级（503 `not_wired` / 空列表 + reason）；
 //! - [`store`]：上传文件存储（内容寻址 + 原子写 + 0600）、产物白名单与 Content-Type；
 //! - [`mic`]：麦克风 profile（真实校准桥接 C1）：UMIK txt 校验 + 内容寻址存储 +
@@ -36,6 +40,7 @@
 //!
 //! [`DaemonState`]: crate::DaemonState
 
+pub mod analysis;
 pub mod api;
 pub mod backend;
 pub mod measure_job;
