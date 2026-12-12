@@ -108,10 +108,32 @@ pub fn fmt_local(epoch_s: i64) -> String {
     )
 }
 
-/// 只判时间窗（不含时长与配额）。
+/// 周末覆盖开关的环境变量名。
+///
+/// 默认**不设**：周末全禁照旧。只有用户明确指令时才在单次运行里设成 `1`，
+/// 且仍受 09:00-11:00 / 15:00-17:00 时段与配额约束（只是把「周末」这一条摘掉）。
+pub const ALLOW_WEEKEND_ENV: &str = "KHAEN_SOUND_ALLOW_WEEKEND";
+
+/// 读环境开关：`1` / `true` / `yes`（大小写不敏感）= 允许周末。
+pub fn weekend_override_enabled() -> bool {
+    match std::env::var(ALLOW_WEEKEND_ENV) {
+        Ok(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            v == "1" || v == "true" || v == "yes"
+        }
+        Err(_) => false,
+    }
+}
+
+/// 只判时间窗（不含时长与配额）。周末按默认规则禁止。
 pub fn check_window(epoch_s: i64) -> Result<(), Deny> {
+    check_window_with(epoch_s, weekend_override_enabled())
+}
+
+/// 时间窗判定，周末是否放行由调用方显式给出（便于测试，不读全局状态）。
+pub fn check_window_with(epoch_s: i64, allow_weekend: bool) -> Result<(), Deny> {
     let (_, _, _, wd, h, mi, _) = local_parts(epoch_s);
-    if wd == 0 || wd == 6 {
+    if (wd == 0 || wd == 6) && !allow_weekend {
         return Err(Deny::Weekend { weekday: wd });
     }
     let cur = h * 60 + mi;
@@ -257,6 +279,20 @@ mod tests {
         let doy = (153 * mp + 2) / 5 + d as i64 - 1;
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
         era * 146_097 + doe - 719_468
+    }
+
+    /// 周末默认拒绝；显式覆盖后只放行时段内，时段外仍拒绝。
+    #[test]
+    fn weekend_override_obeys_windows() {
+        // 2026-12-12 是周六
+        assert!(check_window_with(ep(2026, 12, 12, 10, 0, 0), false).is_err());
+        assert!(check_window_with(ep(2026, 12, 12, 10, 0, 0), true).is_ok());
+        assert!(check_window_with(ep(2026, 12, 12, 8, 30, 0), true).is_err());
+        assert!(check_window_with(ep(2026, 12, 12, 20, 0, 0), true).is_err());
+        // 周日同理
+        assert!(check_window_with(ep(2026, 12, 13, 16, 0, 0), true).is_ok());
+        // 工作日不受影响
+        assert!(check_window_with(ep(2026, 12, 14, 10, 0, 0), false).is_ok());
     }
 
     #[test]
