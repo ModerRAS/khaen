@@ -46,7 +46,7 @@
 //!
 //! | 规则 | 依据 | 失败 sub-code |
 //! |---|---|---|
-//! | 点数 2..=20000 | designer MIN_POINTS/MAX_POINTS | E_TGT_POINTS |
+//! | 点数 2..=20000（designer）**且** >= 8（求解器用户曲线门） | designer MIN_POINTS/MAX_POINTS + 求解器 `USER_CURVE_MIN_POINTS` | E_TGT_POINTS |
 //! | 频率 > 0、有限、<= fs/2 | designer stage 10/12 | E_TGT_FREQ_INVALID / E_TGT_FREQ_RANGE |
 //! | 频率严格递增 | designer stage 11 | E_TGT_FREQ_ORDER |
 //! | 增益有限 | 本模块 + designer stage 13 | E_TGT_NAN |
@@ -54,14 +54,32 @@
 //! | 端点策略 hold/reject | designer EdgePolicy | E_TGT_EDGE |
 //! | 归一化 none/ref_1k/peak | designer Normalization | E_TGT_NORM |
 //! | 覆盖 20 Hz-20 kHz | PLAN §4.4 / designer 常量 | coverage |
-//! | 最大 boost <= cap 且 <= +18 dB | designer BOOST_* + 本端点的 max_boost_db | E_TGT_BOOST |
+//! | 最大 boost <= cap 且 <= +18 dB；相对 1 kHz 的 boost 还不得超求解器硬帽 +3 dB | designer BOOST_* + 本端点的 max_boost_db + 求解器 `USER_CURVE_MAX_BOOST_DB` | E_TGT_BOOST |
 //! | 窗帘落在 20 Hz-20 kHz 且 lo < hi；reject 时还得落在点阵内 | PLAN §4.4 | curtains_* |
 //! | 组必须在该布局里且非空 | 本模块的组派生 | group_not_in_layout / group_has_no_channels |
 //! | 布局不可派生 | 本模块的组派生 | layout_unavailable |
 //!
 //! 语义错误统一返回稳定码 E_TARGET_CURVE_INVALID（400），details.reason 给机器可读的
-//! sub-code、details.field 给字段路径、details.detail 给 designer 的人读细节；
+//! sub-code、details.field 给字段路径、details.detail 给 designer / 求解器的人读细节；
 //! 请求形状错误（未知字段/类型不符/超长名称）沿用全局惯例 invalid_request。
+//!
+//! # 与第 3 步求解器共用同一条用户曲线门（2026-12-13 实测缺陷修复）
+//!
+//! 落盘前调用 `khaen_calibration::peq_fit::validate_user_target_curve_points` ——
+//! **与 `calibration_solve` job 同一个函数**（点数 / 有限性 / 严格升序 / 覆盖 20 Hz-20 kHz /
+//! 相对 1 kHz 的 boost 上限），不给 daemon 另写第二份下限。
+//!
+//! 为什么不能只靠 designer 导入门：它放行的下限更低（点数 >= 2、boost <= 请求的 cap，默认
+//! +6 dB），而求解器要求 >= 8 点、相对 1 kHz 不得超 +3 dB。此前的结果是 6 点曲线在这里
+//! **201 保存成功**、到第 3 步才 `E_TARGET_CURVE_INVALID`（HANDOFF/20261213-khaen-four-step-sim-e2e
+//! 的 job-0013 实测："前面放行、后面打回"，用户会卡在第 3 步）。现在"能存下来的曲线一定能求解"：
+//! 求解器会拒的曲线在保存时就是 400 + 同一个稳定码，不落盘。
+//!
+//! 求解器的 `PeqFitError` 只有 `code + message`（没有 reason 子码），所以 `details.reason`
+//! 由本模块按**求解器导出的常量**翻译成既有码表里的子码（点数 -> `E_TGT_POINTS`、
+//! boost 硬帽 -> `E_TGT_BOOST`；求解器将来新增/收紧判据时兜底 `E_TGT_SOLVER_GATE`）。
+//! 这层翻译只决定 reason 文案，**放行/拒收永远由求解器函数决定**；`details.detail` 原样带
+//! 求解器的人读消息，便于第 2 步现场就看到"第 3 步为什么会拒"。
 //!
 //! # 端点（加法式注册在 api::routes()；不属任何 job）
 //!
@@ -94,7 +112,12 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use khaen_calibration::peq_fit::{
+    validate_user_target_curve_points, USER_CURVE_MAX_BOOST_DB, USER_CURVE_MIN_POINTS,
+};
 use khaen_core::sha256::sha256_hex;
+// 求解器用户曲线门吃的点类型（designer 的 modal_peq::CurvePoint；peq_fit 的公开签名用它）。
+use khaen_designer::modal_peq::CurvePoint as SolverCurvePoint;
 use khaen_designer::targets::{
     import_json_bytes, EdgePolicy, ImportOptions, Interpolation, Normalization, TargetCurve,
     TargetError, BOOST_HARD_LIMIT_DB, BOOST_WARN_DB, COVERAGE_HI_HZ, COVERAGE_LO_HZ,
@@ -179,6 +202,13 @@ pub const E_TARGET_CURVE_NOT_FOUND: &str = "E_TARGET_CURVE_NOT_FOUND";
 pub const E_TARGET_CURVE_IN_USE: &str = "E_TARGET_CURVE_IN_USE";
 /// 稳定错误码：已存盘的曲线不可信（文件损坏/内容与 id 不符，500）。
 pub const E_TARGET_CURVE_STORE: &str = "E_TARGET_CURVE_STORE";
+
+/// 兜底 reason 子码：求解器用户曲线门拒收，但既有 `E_TGT_*` 码表没有对应项。
+///
+/// 正常的两条新判据（点数下限 / 相对 1 kHz 的 +3 dB 硬帽）都有既有子码
+/// （`E_TGT_POINTS` / `E_TGT_BOOST`）；这条只在求解器将来新增/收紧判据而本模块还没跟上时
+/// 出现 —— 语义是"第 3 步的求解器用户曲线门拒收"，绝不放行。
+pub const REASON_SOLVER_GATE: &str = "E_TGT_SOLVER_GATE";
 
 /// 前置组角色（PLAN §3.2①）。
 const FRONT_ROLES: [SpeakerRole; 5] = [
@@ -1203,9 +1233,69 @@ fn validate_curtains(request: &CurveRequest) -> Result<(), CalibrationError> {
     Ok(())
 }
 
-/// 构建曲线内容：组匹配 -> 有限性 -> 窗帘 -> designer 权威校验 -> 覆盖 -> boost 上限。
+/// 求解器用户曲线门的 reason 子码（**只决定 `details.reason` 文案**，不改变放行/拒收）。
 ///
-/// **不静默修正**：超 cap 的 boost、未覆盖 20 Hz-20 kHz、窗帘越界都直接拒收，
+/// 判定永远来自求解器 `validate_user_target_curve_points`（单一真源）；它只给
+/// `code + message`，本函数按**求解器导出的常量**翻译成既有码表：
+/// - 点数不足 -> `E_TGT_POINTS`（阈值取 `USER_CURVE_MIN_POINTS`，不抄数字）；
+/// - 相对 1 kHz 的 boost 超硬帽 -> `E_TGT_BOOST`（阈值取 `USER_CURVE_MAX_BOOST_DB`，
+///   数值用 designer 报告里同一个"相对 1 kHz 的最大 boost" `report.max_boost_db`）；
+/// - 其余（求解器将来新增/收紧的判据）-> [`REASON_SOLVER_GATE`] 兜底。
+///
+/// 最坏情况：求解器改判据而这里没跟上 -> reason 变兜底码；结论（拒收）不变，因为
+/// 门本身就是求解器那个函数。
+fn solver_gate_reason(point_count: usize, boost_db: f64) -> &'static str {
+    if point_count < USER_CURVE_MIN_POINTS {
+        return "E_TGT_POINTS";
+    }
+    if boost_db > USER_CURVE_MAX_BOOST_DB + BOOST_EPS_DB {
+        return "E_TGT_BOOST";
+    }
+    REASON_SOLVER_GATE
+}
+
+/// 落盘前的求解器用户曲线门（**与 `calibration_solve` job 同一个函数**，不复制第二份规则）。
+///
+/// 为什么要有这一层（2026-12-13 四步 E2E 实测，job-0013）：第 2 步（本端点）与第 3 步
+/// （solve job）此前是两套下限 —— 本端点只走 designer 导入门（点数 >= 2、boost <= 请求的 cap，
+/// 默认 +6 dB），求解器另有 `USER_CURVE_MIN_POINTS = 8` 与相对 1 kHz 的 +3 dB 硬帽。于是
+/// 6 点曲线在这里 **201 保存成功**、到第 3 步才 `E_TARGET_CURVE_INVALID`。现在落盘前调用
+/// 求解器自己的 `validate_user_target_curve_points`，让"能存下来的曲线一定能求解"。
+///
+/// 喂给求解器的是**求解器同一份派生点**：`raw_points()` + `final_mag_db()`（归一化 +
+/// reference_gain 之后的最终幅度），与 peq_fit 内部 `validate_user_target_curve` 的构造一致；
+/// 因此两端的点数 / 覆盖 / 单调 / boost 判据对同一份曲线得出同一个结论。
+fn validate_solver_user_curve(curve: &TargetCurve) -> Result<(), CalibrationError> {
+    let points: Vec<SolverCurvePoint> = curve
+        .raw_points()
+        .iter()
+        .zip(curve.final_mag_db())
+        .map(|(point, mag_db)| SolverCurvePoint::new(point.freq_hz, *mag_db))
+        .collect();
+    match validate_user_target_curve_points(&points) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let reason = solver_gate_reason(points.len(), curve.report().max_boost_db);
+            let message = error.message;
+            Err(invalid_curve_field(
+                reason,
+                "points",
+                format!(
+                    "the curve is rejected by the same user-curve gate the calibration_solve job applies \
+                     (khaen_calibration::peq_fit::validate_user_target_curve_points, {}): {message}; \
+                     the curve is NOT stored, so step 2 never accepts a curve that step 3 would reject",
+                    error.code
+                ),
+            )
+            .with_detail("detail", json!(message)))
+        }
+    }
+}
+
+/// 构建曲线内容：组匹配 -> 有限性 -> 窗帘 -> designer 权威校验 -> 覆盖 -> boost 上限
+/// -> 求解器用户曲线门（与第 3 步同一个函数）。
+///
+/// **不静默修正**：超 cap 的 boost、未覆盖 20 Hz-20 kHz、窗帘越界、求解器会拒的点列都直接拒收，
 /// 不裁剪、不重采样、不填默认点。
 pub fn build_content(
     request: &CurveRequest,
@@ -1306,6 +1396,10 @@ pub fn build_content(
             ),
         ));
     }
+
+    // 第 2 步 / 第 3 步同一条用户曲线门（单一真源）：求解器会拒的曲线在这里就 400，不落盘。
+    // 放在 designer 门之后：designer 能给的更精确 reason 不被更泛的求解器错误覆盖。
+    validate_solver_user_curve(&curve)?;
 
     Ok(CurveContent {
         layout,
@@ -2194,23 +2288,30 @@ mod tests {
         derive_groups(&rows(spec))
     }
 
+    /// 合法全带网格：10 点（>= 求解器用户曲线门的 8 点下限）、20 Hz-20 kHz、全 0 dB。
     fn full_band_points() -> Vec<CurvePoint> {
-        vec![
-            CurvePoint { hz: 20.0, db: 0.0 },
-            CurvePoint { hz: 100.0, db: 0.0 },
-            CurvePoint {
-                hz: 1000.0,
-                db: 0.0,
-            },
-            CurvePoint {
-                hz: 10_000.0,
-                db: 0.0,
-            },
-            CurvePoint {
-                hz: 20_000.0,
-                db: 0.0,
-            },
+        [
+            20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0, 20_000.0,
         ]
+        .into_iter()
+        .map(|hz| CurvePoint { hz, db: 0.0 })
+        .collect()
+    }
+
+    /// 20 Hz-20 kHz 但只有 6 点：designer 放行、求解器用户曲线门拒收（缺陷 1 的现场形状）。
+    fn six_point_curve() -> Vec<CurvePoint> {
+        [20.0, 50.0, 200.0, 1000.0, 5000.0, 20_000.0]
+            .into_iter()
+            .map(|hz| CurvePoint { hz, db: 0.0 })
+            .collect()
+    }
+
+    /// 8 点（= 求解器下限）全带网格。
+    fn eight_point_curve() -> Vec<CurvePoint> {
+        [20.0, 50.0, 100.0, 200.0, 1000.0, 5000.0, 10_000.0, 20_000.0]
+            .into_iter()
+            .map(|hz| CurvePoint { hz, db: 0.0 })
+            .collect()
     }
 
     fn request_for(group: &str) -> CurveRequest {
@@ -2382,11 +2483,26 @@ mod tests {
     fn build_content_fills_the_designer_report_and_normalizes_ref_1k() {
         let derivation = groups_for(&[(0, "L"), (1, "R")]);
         let mut request = request_for(GROUP_FRONT);
+        // 8 点（>= 求解器用户曲线门）：整体 +3 dB 抬升后被 ref_1k 归一化抵掉，相对 boost 仍是 0。
         request.points = vec![
             CurvePoint { hz: 20.0, db: 3.0 },
+            CurvePoint { hz: 50.0, db: 3.0 },
+            CurvePoint { hz: 200.0, db: 3.0 },
             CurvePoint {
                 hz: 1000.0,
                 db: 3.0,
+            },
+            CurvePoint {
+                hz: 2000.0,
+                db: 1.0,
+            },
+            CurvePoint {
+                hz: 5000.0,
+                db: 0.0,
+            },
+            CurvePoint {
+                hz: 10_000.0,
+                db: -1.0,
             },
             CurvePoint {
                 hz: 20_000.0,
@@ -2394,7 +2510,7 @@ mod tests {
             },
         ];
         let content = build_content(&request, &derivation).expect("valid curve");
-        assert_eq!(content.point_count, 3);
+        assert_eq!(content.point_count, 8);
         assert_eq!(content.interpolation, "log_frequency_linear");
         assert_eq!(content.edge_policy, "hold");
         assert_eq!(content.normalization, "ref_1k");
@@ -2497,26 +2613,64 @@ mod tests {
     fn boost_over_the_cap_is_rejected_instead_of_clamped() {
         let derivation = groups_for(&[(0, "L"), (1, "R")]);
         let mut request = request_for(GROUP_FRONT);
-        request.points = vec![
-            CurvePoint { hz: 20.0, db: 8.0 },
-            CurvePoint {
-                hz: 1000.0,
-                db: 0.0,
-            },
-            CurvePoint {
-                hz: 20_000.0,
-                db: 0.0,
-            },
-        ];
+        // 20 Hz 抬 8 dB（相对 1 kHz 的 boost = 8）：即使显式把本端点的 cap 放到 9 dB，
+        // 也过不了求解器的 +3 dB 用户曲线硬帽（第 3 步本来就会拒）。不裁剪、不改点 -> 直接拒。
+        request.points = full_band_points();
+        request.points[0].db = 8.0;
+        request.max_boost_db = 9.0;
         assert_eq!(
-            reason_of(&build_content(&request, &derivation).expect_err("boost")).as_deref(),
+            reason_of(&build_content(&request, &derivation).expect_err("solver boost cap"))
+                .as_deref(),
             Some("E_TGT_BOOST")
         );
-        // 显式放宽 cap 后同一份点通过（不裁剪、不改点）。
-        request.max_boost_db = 9.0;
-        let content = build_content(&request, &derivation).expect("explicit cap");
-        assert!((content.boost.computed_db - 8.0).abs() < 1e-9);
+        // 硬帽以内（3 dB）原样通过：显式 cap 9 dB 只放宽本端点的告警门，不裁剪点。
+        request.points[0].db = 3.0;
+        let content = build_content(&request, &derivation).expect("within the solver cap");
+        assert!((content.boost.computed_db - 3.0).abs() < 1e-9);
         assert!((content.max_boost_db - 9.0).abs() < 1e-9);
+        assert_eq!(
+            content.points[0].db, 3.0,
+            "the requested point is stored verbatim - never clamped"
+        );
+    }
+
+    #[test]
+    fn the_solver_user_curve_gate_rejects_short_curves_with_the_solvers_own_message() {
+        let derivation = groups_for(&[(0, "L"), (1, "R")]);
+        let mut request = request_for(GROUP_FRONT);
+        request.points = six_point_curve();
+        let error = build_content(&request, &derivation).expect_err("6 points");
+        assert_eq!(error.code(), E_TARGET_CURVE_INVALID);
+        assert_eq!(reason_of(&error).as_deref(), Some("E_TGT_POINTS"));
+        assert_eq!(detail_str(&error, "field").as_deref(), Some("points"));
+        // 与第 3 步同一个函数对同一份点给出的人读原因逐字相同。
+        let points: Vec<SolverCurvePoint> = request
+            .points
+            .iter()
+            .map(|point| SolverCurvePoint::new(point.hz, point.db))
+            .collect();
+        let solver = validate_user_target_curve_points(&points).expect_err("solver must reject");
+        assert_eq!(solver.code, E_TARGET_CURVE_INVALID);
+        assert!(
+            solver.message.contains("点数 6 < 8"),
+            "unexpected solver message: {}",
+            solver.message
+        );
+        assert_eq!(
+            detail_str(&error, "detail").as_deref(),
+            Some(solver.message.as_str()),
+            "the REST detail must be the solver's own message"
+        );
+    }
+
+    #[test]
+    fn exactly_the_solver_minimum_points_is_accepted() {
+        let derivation = groups_for(&[(0, "L"), (1, "R")]);
+        let mut request = request_for(GROUP_FRONT);
+        request.points = eight_point_curve();
+        assert_eq!(request.points.len(), USER_CURVE_MIN_POINTS);
+        let content = build_content(&request, &derivation).expect("8 points are accepted");
+        assert_eq!(content.point_count, USER_CURVE_MIN_POINTS);
     }
 
     #[test]

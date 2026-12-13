@@ -11,6 +11,11 @@
 //! - 校验（daemon 侧，不静默修正）：组不在布局/点数/频率顺序/插值/coverage/窗帘/boost 上限
 //!   全部返回 E_TARGET_CURVE_INVALID + details.reason；形状错误仍是 invalid_request；
 //!   任何被拒请求都不落盘。max_boost_db 显式放宽后同一份点原样通过（不裁剪点）。
+//! - **与求解器同一套用户曲线门（2026-12-13 实测缺陷修复）**：落盘前调用
+//!   khaen_calibration::peq_fit::validate_user_target_curve_points（与 calibration_solve
+//!   job 同一个函数）—— 点数 < 8、相对 1 kHz 的 boost > +3 dB 在保存时就 400（reason 仍用既有
+//!   E_TGT_POINTS / E_TGT_BOOST 码表），不再"201 保存成功、第 3 步才失败"；PUT 同判据且
+//!   拒收时旧版本原样保留。
 //! - 版本链：PUT = 新 id + 旧条目 superseded_by；列表默认隐藏旧版本；已 superseded 再 PUT 409。
 //! - 删除：被 base_id 引用的曲线 409 E_TARGET_CURVE_IN_USE，解除后可 204 删除；404/400 语义。
 //! - 回读不可信：改文件内容留 id -> 详情 500 E_TARGET_CURVE_STORE，列表跳过 + reason。
@@ -62,14 +67,18 @@ async fn spawn_with_layout(rows: &[(u16, &str)]) -> (support::TestServer, suppor
     (server, dir)
 }
 
+/// 10 点、20 Hz-20 kHz、全 0 dB 的合法网格（>= 求解器用户曲线门的 8 点下限）。
+fn full_band_points() -> Vec<Value> {
+    [
+        20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0,
+    ]
+    .into_iter()
+    .map(|hz| json!({"hz": hz, "db": 0.0}))
+    .collect()
+}
+
 fn full_band() -> Value {
-    json!([
-        {"hz": 20.0, "db": 0.0},
-        {"hz": 100.0, "db": 0.0},
-        {"hz": 1000.0, "db": 0.0},
-        {"hz": 10000.0, "db": 0.0},
-        {"hz": 20000.0, "db": 0.0}
-    ])
+    Value::Array(full_band_points())
 }
 
 fn curve_body(group: &str) -> Value {
@@ -218,7 +227,7 @@ async fn create_curve_writes_the_project_file_and_reads_back_identically() {
     assert_eq!(body["layout_matches_current"], json!(true));
     assert_eq!(body["group"], json!("front"));
     assert_eq!(body["group_channels"], json!([0, 1]));
-    assert_eq!(body["point_count"], json!(5));
+    assert_eq!(body["point_count"], json!(10));
     assert_eq!(body["interpolation"], json!("log_frequency_linear"));
     assert_eq!(body["edge_policy"], json!("hold"));
     assert_eq!(body["normalization"], json!("ref_1k"));
@@ -350,6 +359,23 @@ async fn invalid_curves_are_rejected_with_the_stable_code_and_not_stored() {
             "E_TGT_BOOST",
         ),
         (
+            "six points (below the solve job's user-curve floor)",
+            json!({"project": PROJECT, "group": "front",
+                   "points": [{"hz": 20.0, "db": 0.0}, {"hz": 50.0, "db": 0.0}, {"hz": 200.0, "db": 0.0},
+                              {"hz": 1000.0, "db": 0.0}, {"hz": 5000.0, "db": 0.0}, {"hz": 20000.0, "db": 0.0}]}),
+            "E_TGT_POINTS",
+        ),
+        (
+            "boost above the solver user-curve cap (the explicit cap cannot lift it)",
+            json!({"project": PROJECT, "group": "front",
+                   "points": [{"hz": 20.0, "db": 4.0}, {"hz": 50.0, "db": 0.0}, {"hz": 100.0, "db": 0.0},
+                              {"hz": 200.0, "db": 0.0}, {"hz": 500.0, "db": 0.0}, {"hz": 1000.0, "db": 0.0},
+                              {"hz": 2000.0, "db": 0.0}, {"hz": 5000.0, "db": 0.0}, {"hz": 10000.0, "db": 0.0},
+                              {"hz": 20000.0, "db": 0.0}],
+                   "max_boost_db": 9.0}),
+            "E_TGT_BOOST",
+        ),
+        (
             "grid does not cover 20 Hz - 20 kHz",
             json!({"project": PROJECT, "group": "front",
                    "points": [{"hz": 100.0, "db": 0.0}, {"hz": 1000.0, "db": 0.0}, {"hz": 10000.0, "db": 0.0}]}),
@@ -408,22 +434,50 @@ async fn invalid_curves_are_rejected_with_the_stable_code_and_not_stored() {
 #[tokio::test(flavor = "current_thread")]
 async fn boost_cap_is_explicit_and_points_are_never_clamped() {
     let (server, _dir) = spawn_with_layout(&[(0, "L"), (1, "R")]).await;
+
+    // 显式把本端点的 max_boost_db 放到 9 dB，20 Hz 抬 3 dB（相对 1 kHz 的 boost = 3 dB）：
+    // 仍在求解器用户曲线门的 +3 dB 硬帽内 -> 原样保存，点一个都不改。
+    let mut points = full_band_points();
+    points[0]["db"] = json!(3.0);
     let body = json!({
         "project": PROJECT,
         "group": "front",
-        "points": [{"hz": 20.0, "db": 8.0}, {"hz": 1000.0, "db": 0.0}, {"hz": 20000.0, "db": 0.0}],
+        "points": points,
         "max_boost_db": 9.0
     });
     let created = create(&server, &body).await;
     assert_eq!(created.status, 201, "{}", created.body_text());
     let echo = created.json();
-    assert_eq!(echo["boost"]["computed_db"], json!(8.0));
-    assert_eq!(echo["boost"]["warning"], json!(true));
+    assert_eq!(echo["boost"]["computed_db"], json!(3.0));
+    assert_eq!(echo["boost"]["warning"], json!(false));
     assert_eq!(echo["max_boost_db"], json!(9.0));
     assert_eq!(
         echo["points"][0]["db"],
-        json!(8.0),
+        json!(3.0),
         "the requested points are stored verbatim - never clamped"
+    );
+
+    // 超过求解器硬帽（4 dB）：显式 cap 9 dB 也拒收 —— 第 3 步本来就会拒，第 2 步必须现在就拒。
+    let mut boosted = full_band_points();
+    boosted[0]["db"] = json!(4.0);
+    let rejected = create(
+        &server,
+        &json!({"project": PROJECT, "group": "front", "points": boosted, "max_boost_db": 9.0}),
+    )
+    .await;
+    assert_error(&rejected, 400, "E_TARGET_CURVE_INVALID");
+    let rejected_body = rejected.json();
+    assert_eq!(
+        rejected_body["error"]["details"]["reason"],
+        json!("E_TGT_BOOST"),
+        "{rejected_body}"
+    );
+    assert!(
+        rejected_body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("user-curve gate"),
+        "the message must say the solver gate rejected it: {rejected_body}"
     );
 }
 
@@ -484,6 +538,54 @@ async fn put_creates_a_new_version_and_keeps_the_chain_linear() {
     .await;
     assert_error(&conflict, 409, "E_TARGET_CURVE_IN_USE");
     assert_eq!(curve_files(dir.path()).len(), 2);
+}
+
+/// 缺陷 1 的 update 侧：PUT 也是"落盘"，必须过同一条求解器用户曲线门；
+/// 拒收时旧版本原样保留（不被 supersede、不写半截）。
+#[tokio::test(flavor = "current_thread")]
+async fn put_also_applies_the_solver_gate_and_keeps_the_old_version() {
+    let (server, dir) = spawn_with_layout(&[(0, "L"), (1, "R")]).await;
+    let created = create(&server, &curve_body("front")).await;
+    assert_eq!(created.status, 201, "{}", created.body_text());
+    let old_id = created.json()["id"].as_str().expect("id").to_string();
+
+    let mut updated = curve_body("front");
+    updated["name"] = json!("前置-六个点");
+    updated["points"] = json!([
+        {"hz": 20.0, "db": 0.0},
+        {"hz": 50.0, "db": 0.0},
+        {"hz": 200.0, "db": 0.0},
+        {"hz": 1000.0, "db": 0.0},
+        {"hz": 5000.0, "db": 0.0},
+        {"hz": 20000.0, "db": 0.0}
+    ]);
+    let rejected = support::request_json(
+        &server,
+        "PUT",
+        &format!("{CURVES}/{old_id}"),
+        &updated.to_string(),
+    )
+    .await;
+    assert_error(&rejected, 400, "E_TARGET_CURVE_INVALID");
+    let rejected_body = rejected.json();
+    assert_eq!(
+        rejected_body["error"]["details"]["reason"],
+        json!("E_TGT_POINTS"),
+        "{rejected_body}"
+    );
+
+    // 旧版本没被改：没有被 supersede，列表仍是 1 条，磁盘上仍只有它。
+    let old = support::request(
+        &server,
+        "GET",
+        &format!("{CURVES}/{old_id}?project={PROJECT}"),
+    )
+    .await;
+    assert_eq!(old.status, 200, "{}", old.body_text());
+    assert_eq!(old.json()["superseded_by"], Value::Null);
+    let listed = list(&server, &format!("project={PROJECT}")).await.json();
+    assert_eq!(listed["total"], json!(1), "{listed}");
+    assert_eq!(curve_files(dir.path()), vec![format!("{old_id}.json")]);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -711,7 +813,11 @@ fn computed_curve() -> ComputedCurve {
         "points": [
             {"hz": 20.0, "db": db_20},
             {"hz": hz_110, "db": 0.0},
+            {"hz": 200.0, "db": 0.0},
+            {"hz": 500.0, "db": 0.0},
             {"hz": 1000.0, "db": 0.0},
+            {"hz": 2000.0, "db": 0.0},
+            {"hz": 5000.0, "db": 0.0},
             {"hz": 10000.0, "db": 0.0},
             {"hz": 20000.0, "db": db_20k},
         ],
@@ -759,7 +865,11 @@ async fn computed_float_points_survive_the_store_sha256_round_trip() {
     let expected_points = [
         (20.0_f64, curve.db_20),
         (curve.hz_110, 0.0),
+        (200.0, 0.0),
+        (500.0, 0.0),
         (1000.0, 0.0),
+        (2000.0, 0.0),
+        (5000.0, 0.0),
         (10000.0, 0.0),
         (20000.0, curve.db_20k),
     ];
@@ -805,7 +915,7 @@ async fn computed_float_points_survive_the_store_sha256_round_trip() {
     // 逐位一致：点、以及 designer 报告里跟着参与 sha 的覆盖端点。
     assert_eq!(file.content.points[0].db.to_bits(), curve.db_20.to_bits());
     assert_eq!(file.content.points[1].hz.to_bits(), curve.hz_110.to_bits());
-    assert_eq!(file.content.points[4].db.to_bits(), curve.db_20k.to_bits());
+    assert_eq!(file.content.points[8].db.to_bits(), curve.db_20k.to_bits());
     assert_eq!(
         file.content.coverage.at_20hz.expect("at_20hz").to_bits(),
         curve.db_20.to_bits()

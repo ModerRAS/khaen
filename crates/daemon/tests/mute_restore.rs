@@ -197,6 +197,149 @@ async fn a_missing_device_blocks_the_unmute_and_records_the_reason() {
     );
 }
 
+/// 缺陷 2（2026-12-13 四步 E2E 实测）：measure job 让 rt-host 重启后，现场是**顶层
+/// `device_state=present` + `output_started=true` + 块照常出**，只有**嵌套** `device.state=absent`
+/// —— 那是未配置（`KHAEN_DEVICE_ID` 未设置）的速率监督器。旧判据把嵌套 absent 当"设备不在"，
+/// 于是每次重启后的自动静音恢复都被误判 blocked（用户："重启后没声音"，只能人工发 mute op）。
+/// 现在硬件存在性只看顶层 device_state：这条路径必须恢复、且真的发出 mute=false。
+#[tokio::test]
+async fn an_unconfigured_rate_supervisor_does_not_block_the_restore() {
+    // 字段形状 = evidence/11（顶层 present / output_started=true；嵌套监督器未配置 -> 恒 absent）。
+    let mut document = rt_status_document();
+    document["device"] = json!({
+        "state": "absent",
+        "plan_rate": 48000,
+        "device_rate": null,
+        "rate_asserted": false,
+        "last_error": null,
+        "attempts": 0,
+        "since_ms": 0
+    });
+    document["device_state"] = json!("present");
+    document["output_started"] = json!(true);
+    let transport = FakeTransport::with_rt_status(document);
+    let server = spawn_with_link(engine_link(&transport), None).await;
+    seed_model(&server);
+    mark_plan_in_sync(&server);
+    // "配置里写着要出声"从持久化路径构造：/api/mute 有设备健康门（rate_asserted=false 会正当拒绝），
+    // 与 tests/mute_restore.rs 的其它"设备坏着"前置条件同一做法。
+    seed_switch(&server, false);
+    transport.simulate_engine_restart_muted();
+    let before = transport.op_count("mute");
+
+    let line = khaen_daemon::mute_restore::restore_once(&server.state)
+        .expect("an unconfigured rate supervisor must not block the unmute");
+    assert!(
+        line.contains("mute=false"),
+        "the restore must send the unmute: {line}"
+    );
+    assert!(line.contains("readback confirmed"), "{line}");
+    assert_eq!(
+        transport.op_count("mute"),
+        before + 1,
+        "exactly one mute op must go out"
+    );
+    assert_eq!(last_mute_call(&transport)["mute"], json!(false));
+
+    let status = restore_status(&server);
+    assert_eq!(status["restore_state"], json!("restored"), "{status}");
+    assert!(status["blocked_reason"].is_null(), "{status}");
+    assert_eq!(status["actual_mute"], json!(false), "{status}");
+}
+
+/// 反方向：**顶层** device_state=absent 才是"设备真的不在"。嵌套 supervisor 报 streaming
+/// 也不能放行 —— fail-closed 语义不变，且 reason 必须点名判据、说明嵌套字段不参与。
+#[tokio::test]
+async fn a_top_level_absent_device_still_blocks_even_when_the_supervisor_reports_present() {
+    let mut document = rt_status_document();
+    document["runtime_state"] = json!("muted");
+    document["device_state"] = json!("absent");
+    document["absent_since"] = json!(1234);
+    document["output_started"] = json!(false);
+    document["device"]["state"] = json!("streaming");
+    let transport = FakeTransport::with_rt_status(document);
+    let server = spawn_with_link(engine_link(&transport), None).await;
+    seed_model(&server);
+    mark_plan_in_sync(&server);
+    seed_switch(&server, false);
+    transport.simulate_engine_restart_muted();
+    let before = transport.op_count("mute");
+
+    assert_eq!(
+        khaen_daemon::mute_restore::restore_once(&server.state),
+        None
+    );
+    assert_eq!(
+        transport.op_count("mute"),
+        before,
+        "a really absent device must keep the engine muted (fail-closed)"
+    );
+    let status = restore_status(&server);
+    assert_eq!(status["restore_state"], json!("blocked"), "{status}");
+    let reason = status["blocked_reason"].as_str().expect("a blocked reason");
+    assert!(
+        reason.contains("top-level device_state=absent"),
+        "the reason must name the top-level criterion: {reason}"
+    );
+    assert!(
+        reason.contains("device.state=\"streaming\""),
+        "the reason must show the supervisor field it ignores: {reason}"
+    );
+    assert!(
+        reason.contains("NOT used as the presence criterion"),
+        "the reason must separate 'hardware absent' from 'supervisor unconfigured': {reason}"
+    );
+}
+
+/// 顶层 present 但 output_started=false（输出后端还没起、没有块在写）：不恢复，记 pending；
+/// 输出起来后的下一轮再恢复（"现在不行、条件会变"用 pending，不是 blocked）。
+#[tokio::test]
+async fn a_present_device_with_a_stopped_output_keeps_pending_until_it_starts() {
+    let mut document = rt_status_document();
+    document["device_state"] = json!("present");
+    document["output_started"] = json!(false);
+    let transport = FakeTransport::with_rt_status(document);
+    let server = spawn_with_link(engine_link(&transport), None).await;
+    seed_model(&server);
+    mark_plan_in_sync(&server);
+    seed_switch(&server, false);
+    transport.simulate_engine_restart_muted();
+    let before = transport.op_count("mute");
+
+    assert_eq!(
+        khaen_daemon::mute_restore::restore_once(&server.state),
+        None
+    );
+    assert_eq!(
+        transport.op_count("mute"),
+        before,
+        "no unmute may go out while the output backend is not writing blocks"
+    );
+    let pending = restore_status(&server);
+    assert_eq!(pending["restore_state"], json!("pending"), "{pending}");
+    let detail = pending["detail"].as_str().expect("a pending detail");
+    assert!(
+        detail.contains("output_started=false"),
+        "the detail must name the real condition: {pending}"
+    );
+
+    // 输出后端起来（下一份 status 报 output_started=true、引擎仍在 fail-closed 静音）：下一轮恢复。
+    let mut started = rt_status_document();
+    started["runtime_state"] = json!("muted");
+    started["device_state"] = json!("present");
+    started["output_started"] = json!(true);
+    started["program_mute"] = json!(true);
+    started["mute"] = json!(true);
+    started["silent"] = json!(true);
+    started["safe_mode"] = json!(true);
+    transport.push_reply(started);
+    let line = khaen_daemon::mute_restore::restore_once(&server.state)
+        .expect("the restore must run once the output has started");
+    assert!(line.contains("mute=false"), "{line}");
+    assert_eq!(transport.op_count("mute"), before + 1);
+    assert_eq!(restore_status(&server)["restore_state"], json!("restored"));
+}
+
 #[tokio::test]
 async fn a_latched_safety_fault_blocks_the_unmute() {
     let mut document = rt_status_document();

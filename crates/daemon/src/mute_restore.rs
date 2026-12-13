@@ -58,7 +58,10 @@
 //! 本功能永远挡死。真正的安全判据逐条取：
 //!
 //! - runtime_state=faulted（安全故障锁存）→ blocked；idle / 没有快照 → pending（还没跑起来）；
-//! - device_state=absent / device.state=absent（设备不存在）→ blocked；
+//! - **顶层** device_state=absent（运行时设备生命周期说输出后端真的没有设备）→ blocked；
+//!   嵌套 device.state 是**可选速率监督器**，不是硬件存在性判据（见下）；
+//! - 顶层 device_state=present 但 output_started=false（输出后端还没起、没有块在写）→ pending，
+//!   等输出真的跑起来再恢复；
 //! - fault 非 null（结构化安全故障）→ blocked；
 //! - silent=true 而 mute=false（静音来自保护/设备缺失，而不是用户开关）→ blocked；
 //! - daemon 自己的设备监督器 requires_mute()（锁存）→ blocked；
@@ -66,6 +69,26 @@
 //! - 方案还没回到 in_sync → pending；看门狗关闭/不支持（无法确认条件）时是 blocked。
 //!
 //! 以上任一条成立都**不发** mute=false。mute=true 方向不受这些限制（静音永远安全）。
+//!
+//! ## 为什么嵌套 /device/state 不算"设备不在"（2026-12-13 四步 E2E 实测缺陷修复）
+//!
+//! rt-host 的控制 status 有两个不同的 device 字段：
+//!
+//! - 顶层 `device_state`（present/absent）= **运行时设备生命周期**（DeviceLifecycle）：
+//!   输出后端真的打不开/掉线时为 absent，块循环 fail-closed 停写 —— 这才是硬件存在性；
+//! - 嵌套 `device.state` = **可选速率监督器**（SupervisorStatus）：只有配了
+//!   `KHAEN_RATE_READ`/`KHAEN_RATE_ASSERT` 才会推进；没配置时 attempts=0、since_ms=0、
+//!   device_rate=null、state **恒为 absent**。
+//!
+//! 现场（HANDOFF/20261213-khaen-four-step-sim-e2e/evidence/11）：measure job 让 rt-host
+//! 重启后，顶层 `device_state=present`、`output_started=true`、块照常出，只有嵌套
+//! `device.state="absent"`（`KHAEN_DEVICE_ID` 未配置，journal: device wired=false）。
+//! 旧判据把嵌套 absent 当"设备不在"，于是 `restore_state` 长期 blocked、自动解除静音失效 ——
+//! 用户听到的就是"重启后没声音"，只能人工发一条 mute op。
+//!
+//! 现在硬件存在性**只看顶层 `device_state`**。监督器要真的参与阻断，只有 daemon 自己
+//! **已接线**的设备监督器锁存（`monitor_requires_mute`；没接线时恒 false）——那是上面
+//! 另一条判据，不在这一条里重复。
 //!
 //! # 状态出口（GET /api/status）
 //!
@@ -899,7 +922,7 @@ enum Gate {
     Blocked(String),
 }
 
-/// 安全门：设备是否存在、是否安全故障、引擎是不是被保护静音、输入/校准是否在途。
+/// 安全门：设备是否存在、输出是否在跑、是否安全故障、引擎是不是被保护静音、输入/校准是否在途。
 ///
 /// 只看**保护/设备**引起的静音；用户自己的 program_mute（mute=true, runtime_state=muted）
 /// 正是本模块要恢复的那一个，所以不拿 safe_mode 单独当判据（它包含 muted，见模块文档）。
@@ -926,11 +949,23 @@ fn safety_gate(status: &Value, monitor_requires_mute: bool) -> Gate {
         }
         _ => {}
     }
-    if status.get("device_state").and_then(Value::as_str) == Some("absent")
-        || status.pointer("/device/state").and_then(Value::as_str) == Some("absent")
-    {
-        return Gate::Blocked(
-            "the output device is absent (device_state=absent, safe_mode=true): the engine is fail-closed and an unmute would only be a lie".to_string(),
+    // 硬件是否存在：**只认顶层 device_state**（rt-host 的设备生命周期：输出后端真的打不开/掉了）。
+    //
+    // 不能拿嵌套 /device/state 当判据（2026-12-13 四步 E2E 实测缺陷）：那是**可选的速率监督器**，
+    // 没配 KHAEN_RATE_READ/KHAEN_RATE_ASSERT 时恒报 absent（attempts=0/since_ms=0/device_rate=null），
+    // 而顶层 present + output_started=true + 块照常出。拿它当"设备不在"会让每次 rt-host 重启后的
+    // 自动恢复永久 blocked（用户听到"重启后没声音"，只能人工发 mute op）。详见模块文档。
+    let device_state = status.get("device_state").and_then(Value::as_str);
+    if device_state == Some("absent") {
+        return Gate::Blocked(device_absent_reason(status));
+    }
+    // 设备在，但输出后端还没起（output_started=false）：此刻没有块被写出去，mute=false 无法被
+    // "出声"验证，也不该把数据面还没确认的恢复记成成功 -> 等它起来（pending）。
+    let output_started = status.get("output_started").and_then(Value::as_bool);
+    if device_state == Some("present") && output_started == Some(false) {
+        return Gate::Pending(
+            "rt-host reports the output device present (device_state=present) but its output backend has not started (output_started=false): no block is being written yet, so unmuting could not be verified; waiting for the output to start"
+                .to_string(),
         );
     }
     if !status.get("fault").unwrap_or(&Value::Null).is_null() {
@@ -956,6 +991,22 @@ fn safety_gate(status: &Value, monitor_requires_mute: bool) -> Gate {
         );
     }
     Gate::Clear
+}
+
+/// 设备真的不在的 blocked 原因（**区分"硬件不在"与"监督器未配置"**）。
+///
+/// 结论来自顶层 `device_state`（运行时设备生命周期）；嵌套 `device.state` 只作为现场线索
+/// 原样带出，并明说它不是判据 —— 这样同一条 blocked 在本模块的文档里能直接对上：
+/// 走到这里的都是"输出后端真的没有设备"，而 supervisor 未配置（嵌套 absent、顶层 present）
+/// 根本不会走到这里，也不会挡恢复。
+fn device_absent_reason(status: &Value) -> String {
+    let supervisor = status
+        .pointer("/device/state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    format!(
+        "the output device is absent (top-level device_state=absent from rt-host's device lifecycle, safe_mode=true):          the engine is fail-closed and an unmute would only be a lie.          This is the real hardware-presence signal of the output backend; the nested device.state={supervisor:?}          is the optional rate supervisor and is NOT used as the presence criterion (an unconfigured supervisor          reports absent while the output runs fine)"
+    )
 }
 
 /// 有界回读：块边界生效 + 快照按块发布，回读可能滞后几十毫秒。
@@ -1037,6 +1088,88 @@ mod tests {
         assert_eq!(status.desired_mute(), None);
         assert!(status.blocked_reason().is_none());
         assert!(status.to_json()["detail"].as_str().is_some());
+    }
+
+    /// 缺陷 2（2026-12-13 四步 E2E 实测）：顶层 present + 嵌套 device.state=absent
+    /// （速率监督器未配置；字段形状见 evidence/11）不能被判成"设备不在"。
+    #[test]
+    fn the_rate_supervisor_is_not_a_device_presence_criterion() {
+        let status = json!({
+            "runtime_state": "running",
+            "device_state": "present",
+            "output_started": true,
+            "device": {
+                "state": "absent",
+                "attempts": 0,
+                "since_ms": 0,
+                "device_rate": null,
+                "rate_asserted": false,
+            },
+            "mute": true,
+            "silent": true,
+            "fault": null,
+        });
+        assert_eq!(
+            safety_gate(&status, false),
+            Gate::Clear,
+            "an unconfigured rate supervisor must not block the unmute"
+        );
+    }
+
+    /// 顶层 absent 才是"设备真的不在"：嵌套 supervisor 报 streaming 也不能放行（fail-closed 不变）。
+    #[test]
+    fn a_top_level_absent_device_still_blocks_with_a_reason_that_names_the_criterion() {
+        let status = json!({
+            "runtime_state": "running",
+            "device_state": "absent",
+            "output_started": false,
+            "device": { "state": "streaming" },
+            "mute": true,
+            "silent": true,
+            "fault": null,
+        });
+        match safety_gate(&status, false) {
+            Gate::Blocked(reason) => {
+                assert!(reason.contains("top-level device_state=absent"), "{reason}");
+                assert!(reason.contains("device.state=\"streaming\""), "{reason}");
+                assert!(
+                    reason.contains("NOT used as the presence criterion"),
+                    "the reason must separate the supervisor field from the criterion: {reason}"
+                );
+            }
+            other => panic!("expected blocked, got {other:?}"),
+        }
+    }
+
+    /// 顶层 present 但输出后端还没起（output_started=false）：pending（等输出真的跑起来），不发请求。
+    #[test]
+    fn a_present_device_without_a_started_output_keeps_pending() {
+        let status = json!({
+            "runtime_state": "running",
+            "device_state": "present",
+            "output_started": false,
+            "device": { "state": "streaming" },
+            "mute": true,
+            "silent": true,
+            "fault": null,
+        });
+        match safety_gate(&status, false) {
+            Gate::Pending(reason) => {
+                assert!(reason.contains("output_started=false"), "{reason}");
+                assert!(
+                    reason.contains("waiting for the output to start"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected pending, got {other:?}"),
+        }
+        // output_started 缺失（老快照）不新增判据：设备在、输出未知 -> 放行（与改动前一致）。
+        let mut without = status.clone();
+        without
+            .as_object_mut()
+            .expect("object")
+            .remove("output_started");
+        assert_eq!(safety_gate(&without, false), Gate::Clear);
     }
 
     #[test]
