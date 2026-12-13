@@ -28,7 +28,8 @@ import {
   type CalibrationCreateJobResult,
   type CalibrationJob,
   type CalibrationJobResponse,
-  type CalibrationJobStatus
+  type CalibrationJobStatus,
+  type CalibrationRollbackOutcome
 } from './calibration.ts'
 
 /** 组派生 schema。 */
@@ -295,6 +296,27 @@ export interface CalibV3SolveSummary {
   /** apply 段是否已生效（daemon 事实，T38 起如实）。 */
   applied: boolean
   note: string
+}
+
+/**
+ * rollback 成功回执（只搬运 daemon 回执里的字段；缺失为 null，不补值）。
+ *
+ * 为什么只有「回滚」而没有「取消应用」：daemon 的语义就是 POST /jobs/{id}/rollback
+ * （api.rs:1632 → prepare/commit，与 apply 同一套两阶段控制面），旧页也有这个入口；
+ * 四步页最初没接它，属于**缺控件**（不是后端没实现）。
+ */
+export interface CalibV3RollbackReceipt {
+  /** single = 旧单发；commit = 两阶段 commit。 */
+  stage: 'single' | 'commit'
+  /** 回滚后控制面的版本（daemon 的 restored_version）。 */
+  restored_version: number | null
+  /** 回滚前生效的版本（daemon 的 applied_version）。 */
+  applied_version: number | null
+  graph_id: string | null
+  sha256: string | null
+  rolled_back_at: string | null
+  /** 控制面回读里的版本（回执没带就是 null）。 */
+  readback_version: number | null
 }
 
 /** job.apply.error（daemon 记录的上一次 apply 对账失败；成功 apply 后为 null）。 */
@@ -868,6 +890,8 @@ export interface CalibV3Api {
   getSolveJob(jobId: string, options?: CalibV3RequestOptions): Promise<CalibV3SolveJobDetail>
   /** POST /jobs/{id}/apply 旧单发（body {}）：prepare+commit 一次完成，成功才回 applied:true。 */
   applyJob(jobId: string, options?: CalibV3RequestOptions): Promise<CalibrationApplyOutcome>
+  /** POST /jobs/{id}/rollback 旧单发（body {}）：回滚到应用前的版本。 */
+  rollbackJob(jobId: string, options?: CalibV3RequestOptions): Promise<CalibrationRollbackOutcome>
   cancelJob(jobId: string, options?: CalibV3RequestOptions): Promise<{ job_id: string | null; status: CalibrationJobStatus | null }>
   downloadArtifact(jobId: string, name: string, options?: CalibV3RequestOptions): Promise<CalibrationArtifactDownload>
 }
@@ -978,6 +1002,12 @@ export function createCalibV3Api(client: ApiClient): CalibV3Api {
 
     async applyJob(jobId, options = {}) {
       return await jobs.applyJob(jobId, null, options)
+    },
+
+    async rollbackJob(jobId, options = {}) {
+      // 与 applyJob 同一条旧单发路径（body {}）；解析器复用旧 API 的 parseRollbackOutcome，
+      // 保证「rolled_back 必须为 true」这条语义只有一份实现。
+      return await jobs.rollbackJob(jobId, null, options)
     },
 
     async cancelJob(jobId, options = {}) {

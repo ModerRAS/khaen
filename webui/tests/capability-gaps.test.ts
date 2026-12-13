@@ -36,10 +36,11 @@ test('every open gap has a task id and is not the already-wired mode or AES67 it
 })
 
 test('annotateGap appends the task once in both locales', () => {
-  assert.equal(annotateGap('no master volume', 'R', 'zh-CN'), 'no master volume （任务 R）')
-  assert.equal(annotateGap('no master volume', 'R', 'en-US'), 'no master volume (task R)')
-  assert.equal(annotateGap(null, 'C', 'zh-CN'), '（任务 C）')
+  // 2026-12-13 验收：内部任务号（R/C/R·IO）不再上屏，改成中性「暂未接入」（用户口径：不要开发话术）。
+  assert.equal(annotateGap('no master volume', 'R', 'zh-CN'), 'no master volume （暂未接入）')
+  assert.equal(annotateGap('no master volume', 'R', 'en-US'), 'no master volume (not wired yet)')
+  assert.equal(annotateGap(null, 'C', 'zh-CN'), '（暂未接入）')
   const once = annotateGapById('mirror', 'routingMirror', 'en-US')
-  assert.equal(once, 'mirror (task R/IO)')
+  assert.equal(once, 'mirror (not wired yet)')
   assert.equal(annotateGap(once, 'R/IO', 'en-US'), once)
 })

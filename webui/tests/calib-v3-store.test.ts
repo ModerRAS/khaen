@@ -106,6 +106,7 @@ function fakeApi(overrides: Partial<CalibV3Api> = {}): CalibV3Api {
     createSolveJob: notImplemented,
     getSolveJob: notImplemented,
     applyJob: notImplemented,
+    rollbackJob: notImplemented,
     cancelJob: notImplemented,
     downloadArtifact: notImplemented,
     ...overrides
@@ -747,3 +748,128 @@ test('a prepare receipt is never treated as an applied plan', async () => {
   assert.match(state.solve.applyFailure?.message ?? '', /not a commit receipt/)
 })
 
+/* ------------------------------------------------------------ 第 4 步回滚 */
+
+/** 已应用状态（apply 之后）：solveIsApplied 为 true。 */
+function appliedState(): CalibV3State {
+  const state = createInitialCalibV3State()
+  selectSolve(state)
+  state.solve.phase = 'succeeded'
+  state.solve.job = solveJob({ status: 'succeeded', step: null, progress: 1, apply_state: 'applied', applied_version: 2 })
+  state.solve.summary = solveSummary({ applied: true })
+  state.solve.applied = true
+  state.solve.appliedAt = '2026-12-13T01:02:03Z'
+  return state
+}
+
+test('rollbackSolve rolls back a committed apply and keeps the daemon receipt', async () => {
+  const state = appliedState()
+  const rollbackCalls: string[] = []
+  const { controller } = makeController(state, {
+    rollbackJob: async (jobId) => {
+      rollbackCalls.push(jobId)
+      return {
+        kind: 'rolled_back',
+        stage: 'commit',
+        rolled_back: true,
+        job_id: jobId,
+        restored_version: 1,
+        applied_version: 2,
+        graph_id: GRAPH_ID,
+        sha256: PLAN_SHA,
+        readback: { version: 1 },
+        rolled_back_at: '2026-12-13T05:06:07Z',
+        job: null,
+        reasons: {}
+      }
+    },
+    getSolveJob: async () =>
+      solveDetail(solveJob({ status: 'succeeded', step: null, progress: 1 }), { solve: solveSummary() })
+  })
+  const result = await controller.rollbackSolve()
+  assert.ok(result.ok)
+  assert.deepEqual(rollbackCalls, ['job-solve-1'])
+  assert.equal(state.solve.rollbackReceipt?.restored_version, 1)
+  assert.equal(state.solve.rollbackReceipt?.applied_version, 2)
+  assert.equal(state.solve.rollbackReceipt?.rolled_back_at, '2026-12-13T05:06:07Z')
+  assert.equal(state.solve.rollbackReceipt?.readback_version, 1)
+  // 回滚后 daemon 事实：不再生效，apply 回执作废。
+  assert.equal(state.solve.applied, false)
+  assert.equal(state.solve.appliedAt, null)
+  assert.equal(state.solve.applyReceipt, null)
+  assert.equal(solveIsApplied(state.solve), false)
+  assert.equal(state.solve.rollbackFailure, null)
+})
+
+test('rollback failure keeps the daemon code/message verbatim and does not pretend it rolled back', async () => {
+  const state = appliedState()
+  const error = new ApiError({
+    status: 409,
+    code: 'rollback_unavailable',
+    message: 'job has no rollback target: it was not applied'
+  })
+  const { controller } = makeController(state, {
+    rollbackJob: async () => {
+      throw error
+    },
+    getSolveJob: async () =>
+      solveDetail(
+        solveJob({ status: 'succeeded', step: null, progress: 1, apply_state: 'applied', applied_version: 2 }),
+        { solve: solveSummary({ applied: true }) }
+      )
+  })
+  const result = await controller.rollbackSolve()
+  assert.equal(result.ok, false)
+  assert.equal(state.solve.rollbackFailure?.code, 'rollback_unavailable')
+  assert.equal(state.solve.rollbackFailure?.status, 409)
+  assert.match(state.solve.rollbackFailure?.message ?? '', /no rollback target/)
+  assert.equal(state.solve.rollbackReceipt, null)
+  // 失败不能把"已应用"改成"已回滚"。
+  assert.equal(solveIsApplied(state.solve), true)
+})
+
+test('rollback is refused before anything is applied (no request sent)', async () => {
+  const state = createInitialCalibV3State()
+  selectSolve(state)
+  state.solve.phase = 'succeeded'
+  state.solve.job = solveJob({ status: 'succeeded', step: null, progress: 1 })
+  state.solve.summary = solveSummary()
+  let called = 0
+  const { controller } = makeController(state, {
+    rollbackJob: async () => {
+      called += 1
+      throw new Error('must not be called')
+    }
+  })
+  const result = await controller.rollbackSolve()
+  assert.equal(result.ok, false)
+  assert.equal((result as { ok: false; error: { code: string } }).error.code, 'solve_not_applied')
+  assert.equal(called, 0)
+})
+
+test('a prepare rollback receipt is never treated as rolled back', async () => {
+  const state = appliedState()
+  const { controller } = makeController(state, {
+    rollbackJob: async () => ({
+      kind: 'prepare',
+      stage: 'prepare',
+      job_id: 'job-solve-1',
+      engine_token: 'token',
+      plan_sha256: PLAN_SHA,
+      previous_version: 2,
+      target_version: 1,
+      job: null,
+      reasons: {},
+      raw: {}
+    }),
+    getSolveJob: async () =>
+      solveDetail(solveJob({ status: 'succeeded', step: null, progress: 1, apply_state: 'applied', applied_version: 2 }), {
+        solve: solveSummary({ applied: true })
+      })
+  })
+  const result = await controller.rollbackSolve()
+  assert.equal(result.ok, false)
+  assert.equal(state.solve.rollbackReceipt, null)
+  assert.equal(solveIsApplied(state.solve), true)
+  assert.match(state.solve.rollbackFailure?.message ?? '', /not a commit receipt/)
+})

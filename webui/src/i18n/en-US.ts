@@ -90,7 +90,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
     no: 'No',
     none: 'None',
     retry: 'Retry',
-    gapTask: '(task {task})'
+    gapTask: '(not wired yet)'
   },
   nav: {
     overview: 'Overview',

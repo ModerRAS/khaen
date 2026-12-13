@@ -83,6 +83,11 @@ watch(label, (value) => {
 const audible = ref(false)
 const channelsText = ref('')
 const levelText = ref('')
+/** 电平保持字符串：type="number" 会让 v-model 变成 number，而下面用 levelText.value.trim() → 崩。 */
+function onLevelInput(event: Event): void {
+  const target = event.target
+  if (target instanceof HTMLInputElement) levelText.value = target.value
+}
 const starting = ref(false)
 const micBusy = ref(false)
 const micInput = ref<HTMLInputElement | null>(null)
@@ -644,7 +649,7 @@ function stepNames(): readonly string[] {
         </label>
         <label class="field">
           <span>{{ t('calibV2.s3.level') }}</span>
-          <input v-model="levelText" type="number" min="-60" max="-1" step="1" :placeholder="t('calibV2.s3.levelAuto')" />
+          <input type="text" inputmode="decimal" :value="levelText" :placeholder="t('calibV2.s3.levelAuto')" @input="onLevelInput" />
         </label>
       </div>
       <details class="settings">

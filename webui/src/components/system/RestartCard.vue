@@ -103,7 +103,7 @@ async function submit(): Promise<void> {
 
       <div class="restart-card__daemon">
         <div class="restart-card__daemon-head">
-          <strong>NOT_AVAILABLE · {{ t('system.restart.daemonTitle') }}</strong>
+          <strong>{{ t('system.restart.daemonTitle') }}</strong>
           <TruthTag kind="notWired" />
         </div>
         <p class="aux-text">{{ annotateGapById(t('system.restart.daemonReason'), 'systemDaemonRestart', gapLocaleOf(locale)) }}</p>

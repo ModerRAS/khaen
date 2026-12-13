@@ -92,7 +92,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
     no: '否',
     none: '无',
     retry: '重试',
-    gapTask: '（任务 {task}）'
+    gapTask: '（暂未接入）'
   },
   nav: {
     overview: '概览',

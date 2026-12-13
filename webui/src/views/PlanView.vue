@@ -358,7 +358,9 @@ onMounted(() => {
       <p v-else-if="streams.length === 0" class="k-empty solo">
         <span class="t">{{ t('planV2.struct.noStreams') }}</span>
       </p>
-      <table v-else class="k-table struct__table">
+      <!-- 7 列宽表：手机（360 屏可用宽约 276px）必须横向滚动，否则每列 ~23px 折成一字一行。 -->
+      <div v-else class="k-scroll-x">
+      <table class="k-table struct__table">
         <thead>
           <tr>
             <th>#</th>
@@ -382,6 +384,7 @@ onMounted(() => {
           </tr>
         </tbody>
       </table>
+      </div>
 
       <p class="k-small k-dim struct__foot">{{ t('planV2.struct.summary', { streams: streams.length, channels: streams.reduce((sum, item) => sum + item.channels, 0) }) }}</p>
       <p class="k-small k-dim">{{ t('planV2.struct.editHint') }}</p>
@@ -482,6 +485,14 @@ onMounted(() => {
 
 .history {
   margin-top: 12px;
+}
+
+/*
+ * 结构表 7 列：给一个最小宽度让列不被压成一字一行（外层 .k-scroll-x 横向滚动）。
+ * 2026-12-13 验收在 360 屏实测到表头折行、每行数据 3–4 行。
+ */
+.struct__table {
+  min-width: 620px;
 }
 
 .empty,

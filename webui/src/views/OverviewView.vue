@@ -109,7 +109,7 @@ onMounted(() => {
       <div class="k-card">
         <div class="k-tile">
           <div class="t">{{ t('overviewV2.tileFault') }}</div>
-          <div class="v big" :class="{ 'tone--bad': hasFault }">{{ faultText }}</div>
+          <div class="v big" :class="{ 'tone--bad': hasFault, 'v--wrap': hasFault }">{{ faultText }}</div>
         </div>
         <div class="src">{{ t('overviewV2.srcFault') }}</div>
       </div>
@@ -118,7 +118,7 @@ onMounted(() => {
     <section class="k-grid c2">
       <div class="k-card">
         <h3>{{ t('overviewV2.inputTitle') }}</h3>
-        <div class="src">status.input.*</div>
+        <div class="src">{{ t('overviewV2.srcInput') }}</div>
         <div class="facts">
           <div class="k-between k-small">
             <span class="k-muted">{{ t('overviewV2.packets') }}</span>
@@ -141,7 +141,7 @@ onMounted(() => {
 
       <div class="k-card">
         <h3>{{ t('overviewV2.outputTitle') }}</h3>
-        <div class="src">status.output.*</div>
+        <div class="src">{{ t('overviewV2.srcOutput') }}</div>
         <div class="facts">
           <div class="k-between k-small">
             <span class="k-muted">{{ t('overviewV2.blocks') }}</span>
@@ -204,6 +204,20 @@ onMounted(() => {
   text-overflow: ellipsis;
 }
 
+/*
+ * 故障原文是**一整句 daemon message**，不能按短数字处理：
+ * 2026-12-13 验收发现它被 nowrap+ellipsis 截成一行省略号，手机上等于看不到失败原因。
+ * 有故障时改成可换行的小字号块（值仍然原样，不截断）。
+ */
+.v--wrap {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  font-size: 14px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
 .tone--ok { color: var(--khaen-success); }
 .tone--warn { color: var(--khaen-warning); }
 .tone--bad { color: var(--khaen-danger); }
@@ -215,6 +229,15 @@ onMounted(() => {
 @media (max-width: 767px) {
   .tiles {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* 「来源：status.state」这类技术来源行在手机上是纯高度浪费（用户口径：移动端要短）。 */
+  .src {
+    display: none;
+  }
+
+  .tiles .k-card {
+    padding: 12px;
   }
 }
 </style>

@@ -21,6 +21,8 @@ import { ElMessage } from 'element-plus'
 import PageHeader from '@/components/PageHeader.vue'
 import RefreshButton from '@/components/RefreshButton.vue'
 import CalibV3CurveBoard from '@/components/calibration/CalibV3CurveBoard.vue'
+import CalibV3ErrorText from '@/components/calibration/CalibV3ErrorText.vue'
+import { calibrationErrorText } from '@/components/calibration/calibV3ErrorText'
 import type { CalibrationErrorInfo, CalibrationJob } from '@/api/calibration'
 import { APPLY_ALREADY_APPLIED, E_SOLVE_PLAN_MISMATCH, type CalibV3CurvePoint } from '@/api/calibV3'
 import {
@@ -127,14 +129,30 @@ function capRate(value: number | null): string {
   return value === null ? t('calibV3.notReported') : String(value) + ' Hz'
 }
 
+/**
+ * 错误行的**中文主句**（2026-12-13 验收修）：
+ * 原来这里返回 `code · detail`，而 detail 对解析失败是前端自己拼的英文，用户读到的是英文内部原因；
+ * `error.calibration.*` 的中文主句早就写好了却一次都没用上。原文（code/message）仍原样保留，
+ * 由 `<CalibV3ErrorText>` 渲染成第二行 mono 小字。
+ */
 function errorLine(error: CalibrationErrorInfo | null): string {
-  if (error === null) return ''
-  return error.detail === undefined || error.detail.length === 0 ? error.code : error.code + ' · ' + error.detail
+  return calibrationErrorText(error, (key: string) => t(key)).main
 }
 
-function jobErrorLine(job: CalibrationJob | null): string {
-  if (job === null || job.error === null) return ''
-  return job.error.code + ' · ' + job.error.message
+/**
+ * 把 job.error（daemon 的 code + message）包成错误对象：
+ * 主句用固定的中文说明，原文（code · message）照旧显示 —— 失败原因不能被翻译掉。
+ */
+function jobErrorInfo(job: CalibrationJob | null): CalibrationErrorInfo | null {
+  if (job === null || job.error === null) return null
+  return {
+    category: 'server',
+    status: 500,
+    code: job.error.code,
+    i18nKey: 'calibV3.jobFailedMain',
+    detail: job.error.message,
+    retryable: false
+  }
 }
 
 async function startMeasure(): Promise<void> {
@@ -161,6 +179,20 @@ async function cancelMeasure(): Promise<void> {
 function clearMeasure(): void {
   localMeasureError.value = null
   calibV3Controller.clearMeasurement()
+}
+
+/**
+ * 电平草稿保持**字符串**：中间态（"-"、""）原样留在输入框，解析交给 buildMeasureRequest。
+ *
+ * 为什么输入框是 type="text" 而不是 type="number"：Vue 3 的 vModelText 对 type=number 会
+ * looseToNumber，模型里变成 number；而 parseLevelText(text: string) 直接 .trim() →
+ * 用户一填电平就抛 "text.trim is not a function"，Vue 渲染函数整棵树报错、页面不再更新
+ * （2026-12-13 验收 E2E 抓到；表现是「点开始测量没反应」）。
+ */
+function onLevelInput(event: Event): void {
+  const target = event.target
+  if (!(target instanceof HTMLInputElement)) return
+  state.levelText = target.value
 }
 
 function onSampleRateChange(event: Event): void {
@@ -403,11 +435,6 @@ const canApply = computed(
   () => hasApplicablePlan.value && !solveApplied.value && !state.solve.applying && solveSummary.value !== null
 )
 
-const solveJobFailureLine = computed(() => {
-  if (state.solve.phase === 'running') return ''
-  return jobErrorLine(state.solve.job)
-})
-
 /** apply 失败 details 的键值对（原样，不翻译、不挑字段：期望/实际 sha256 也在里面）。 */
 const applyFailureDetails = computed<Array<[string, string]>>(() => {
   const details = applyFailure.value?.details ?? null
@@ -431,6 +458,29 @@ const applyAlreadyApplied = computed(() => applyFailure.value?.code === APPLY_AL
 const applyErrorPersistedMismatch = computed(
   () => applyErrorPersisted.value?.code === E_SOLVE_PLAN_MISMATCH
 )
+
+/* ------------------------------------------------ 第 4 步：回滚（应用后退回） */
+
+const rollbackReceipt = computed(() => state.solve.rollbackReceipt)
+const rollbackFailure = computed(() => state.solve.rollbackFailure)
+const canRollback = computed(
+  () => solveApplied.value && !state.solve.rollingBack && !state.solve.applying
+)
+/** rollback 失败 details 的键值对（原样，不挑字段）。 */
+const rollbackFailureDetails = computed<Array<[string, string]>>(() => {
+  const details = rollbackFailure.value?.details ?? null
+  if (details === null) return []
+  return Object.entries(details).map(([key, value]) => [key, detailValueText(value)])
+})
+
+async function rollbackSolve(): Promise<void> {
+  const result = await calibV3Controller.rollbackSolve()
+  if (result.ok) {
+    ElMessage.success(t('calibV3.step4.rollbackDone'))
+    return
+  }
+  if (rollbackFailure.value === null) ElMessage.error(errorLine(result.error))
+}
 
 const appliedAtText = computed(() => {
   const fromReceipt = applyReceipt.value?.applied_at ?? null
@@ -506,7 +556,6 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
     <!-- 第 1 步：测量（只录） -->
     <section v-if="state.step === 1" class="k-card c3-panel">
       <h3>{{ t('calibV3.step1.title') }}</h3>
-      <p class="k-small k-dim">{{ t('calibV3.step1.hint') }}</p>
 
       <div class="c3-warn" role="alert">
         <strong>{{ t('calibV3.step1.safetyTitle') }}</strong>
@@ -536,7 +585,15 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
         </label>
         <label class="c3-field">
           <span>{{ t('calibV3.step1.level') }}</span>
-          <input v-model="state.levelText" class="c3-level" type="number" min="-60" max="-1" step="1" autocomplete="off" />
+          <!-- text + inputmode, NOT type=number: Vue casts the model to number and .trim() throws (see onLevelInput). -->
+          <input
+            class="c3-level"
+            type="text"
+            inputmode="decimal"
+            autocomplete="off"
+            :value="state.levelText"
+            @input="onLevelInput"
+          />
         </label>
         <label class="c3-field">
           <span>{{ t('calibV3.step1.sampleRate') }}</span>
@@ -546,18 +603,13 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
           </select>
         </label>
       </div>
-      <p class="k-small k-dim">{{ t('calibV3.step1.projectHint') }}</p>
       <p v-if="!projectValid" class="c3-error" role="alert">{{ t('calibV3.step1.projectInvalid') }}</p>
-      <p class="k-small k-dim">{{ t('calibV3.step1.channelsHint') }} {{ t('calibV3.step1.levelHint') }}</p>
-      <p class="k-small k-dim">{{ t('calibV3.step1.pointUnavailableWhy') }}</p>
 
-      <label class="c3-check">
-        <input v-model="state.audible" class="c3-audible" type="checkbox" />
-        <span>{{ t('calibV3.step1.audibleLabel') }}</span>
-      </label>
-      <p v-if="!state.audible" class="k-small warn">{{ t('calibV3.step1.audibleRequired') }}</p>
-
-      <div class="k-row actions">
+      <div class="k-row actions c3-measure-actions">
+        <label class="c3-check">
+          <input v-model="state.audible" class="c3-audible" type="checkbox" />
+          <span>{{ t('calibV3.step1.audibleLabel') }}</span>
+        </label>
         <button class="k-btn primary c3-start" type="button" :disabled="!canStartMeasure" @click="startMeasure">
           {{ state.measure.starting ? t('calibV3.step1.starting') : t('calibV3.step1.start') }}
         </button>
@@ -569,9 +621,20 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
           {{ t('calibV3.step1.clear') }}
         </button>
       </div>
+      <p v-if="!state.audible" class="k-small warn">{{ t('calibV3.step1.audibleRequired') }}</p>
+
+      <!-- 说明收进折叠区：手机上「开始测量」必须在首屏内（移动端要短），细节按需展开。 -->
+      <details class="c3-more">
+        <summary>{{ t('calibV3.step1.more') }}</summary>
+        <p class="k-small k-dim">{{ t('calibV3.step1.hint') }}</p>
+        <p class="k-small k-dim">{{ t('calibV3.step1.projectHint') }}</p>
+        <p class="k-small k-dim">{{ t('calibV3.step1.channelsHint') }} {{ t('calibV3.step1.levelHint') }}</p>
+        <p class="k-small k-dim">{{ t('calibV3.step1.pointUnavailableWhy') }}</p>
+      </details>
+
       <p v-if="localMeasureError" class="c3-error" role="alert">{{ localMeasureError }}</p>
       <div v-if="state.measure.jobError" class="c3-error" role="alert">
-        <span class="k-mono">{{ errorLine(state.measure.jobError) }}</span>
+        <CalibV3ErrorText :error="state.measure.jobError" testid="measure-error" />
         <p v-if="state.measure.jobError.code === 'not_wired'" class="k-small">{{ t('calibV3.step1.notWiredHint') }}</p>
       </div>
 
@@ -621,8 +684,8 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
           <p v-else class="k-small k-dim">{{ t('calibV3.step1.stepsNone') }}</p>
         </div>
 
-        <p v-if="jobErrorLine(state.measure.job) !== ''" class="c3-error" role="alert">
-          <span class="k-mono">{{ jobErrorLine(state.measure.job) }}</span>
+        <p v-if="state.measure.job !== null && state.measure.job.error !== null" class="c3-error" role="alert">
+          <CalibV3ErrorText :error="jobErrorInfo(state.measure.job)" testid="measure-job-error" />
         </p>
         <p v-if="state.measure.phase === 'failed'" class="k-small k-dim">{{ t('calibV3.step1.failedHint') }}</p>
 
@@ -696,7 +759,7 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
         <ul v-if="groupReasons.length > 0" class="c3-reason-list">
           <li v-for="entry in groupReasons" :key="entry[0]" class="k-mono">{{ entry[0] }}: {{ entry[1] }}</li>
         </ul>
-        <p v-if="state.groupsError !== null" class="c3-error k-mono">{{ errorLine(state.groupsError) }}</p>
+        <CalibV3ErrorText v-if="state.groupsError !== null" :error="state.groupsError" testid="groups-error" class="c3-error" />
       </div>
 
       <template v-else>
@@ -807,7 +870,7 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
               </dl>
             </div>
             <p v-if="state.curve.error !== null" class="c3-error" role="alert">
-              <span class="k-mono">{{ errorLine(state.curve.error) }}</span>
+              <CalibV3ErrorText :error="state.curve.error" testid="curve-error" />
             </p>
           </div>
         </div>
@@ -837,6 +900,7 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
               <div class="c3-facts__v k-mono">{{ selectedDetail.points_sha256 }}</div>
             </div>
           </div>
+          <p v-if="detailReasons.length > 0" class="k-small k-dim">{{ t('calibV3.step2.reasons') }}:</p>
           <p v-for="entry in detailReasons" :key="entry[0]" class="k-small warn k-mono">
             {{ entry[0] }}: {{ entry[1] }}
           </p>
@@ -882,7 +946,7 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
             <li v-for="entry in curveReasons" :key="entry[0]" class="k-mono">{{ entry[0] }}: {{ entry[1] }}</li>
           </ul>
           <p v-if="state.curvesError !== null" class="c3-error" role="alert">
-            <span class="k-mono">{{ errorLine(state.curvesError) }}</span>
+            <CalibV3ErrorText :error="state.curvesError" testid="curves-error" />
           </p>
         </section>
       </template>
@@ -898,7 +962,7 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
         <ul v-if="groupReasons.length > 0" class="c3-reason-list">
           <li v-for="entry in groupReasons" :key="entry[0]" class="k-mono">{{ entry[0] }}: {{ entry[1] }}</li>
         </ul>
-        <p v-if="state.groupsError !== null" class="c3-error k-mono">{{ errorLine(state.groupsError) }}</p>
+        <CalibV3ErrorText v-if="state.groupsError !== null" :error="state.groupsError" testid="groups-error" class="c3-error" />
       </div>
 
       <template v-else>
@@ -966,7 +1030,7 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
         </p>
 
         <div v-if="state.solve.jobError" class="c3-error c3-solve-error" role="alert">
-          <span class="k-mono">{{ errorLine(state.solve.jobError) }}</span>
+          <CalibV3ErrorText :error="state.solve.jobError" testid="solve-error" />
           <p v-if="state.solve.jobError.code === 'not_wired'" class="k-small">{{ t('calibV3.step3.notWiredHint') }}</p>
         </div>
 
@@ -1010,8 +1074,8 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
             <p v-else class="k-small k-dim">{{ t('calibV3.jobCard.stepsNone') }}</p>
           </div>
 
-          <p v-if="jobErrorLine(state.solve.job) !== ''" class="c3-error c3-solve-error" role="alert">
-            <span class="k-mono">{{ jobErrorLine(state.solve.job) }}</span>
+          <p v-if="state.solve.job !== null && state.solve.job.error !== null" class="c3-error c3-solve-error" role="alert">
+            <CalibV3ErrorText :error="jobErrorInfo(state.solve.job)" testid="solve-job-error" />
           </p>
           <p v-if="state.solve.phase === 'failed'" class="k-small k-dim">{{ t('calibV3.step3.jobFailedHint') }}</p>
 
@@ -1129,8 +1193,8 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
       <div v-if="!hasApplicablePlan" class="c3-warn c3-apply-empty" role="alert">
         <strong>{{ t('calibV3.step4.noPlanTitle') }}</strong>
         <p>{{ t('calibV3.step4.noPlan') }}</p>
-        <p v-if="solveJobFailureLine !== ''" class="c3-error k-mono">{{ solveJobFailureLine }}</p>
-        <p v-if="state.solve.jobError !== null" class="c3-error k-mono">{{ errorLine(state.solve.jobError) }}</p>
+        <CalibV3ErrorText v-if="state.solve.job !== null && state.solve.job.error !== null" :error="jobErrorInfo(state.solve.job)" testid="apply-job-error" class="c3-error" />
+        <CalibV3ErrorText v-if="state.solve.jobError !== null" :error="state.solve.jobError" testid="apply-solve-error" class="c3-error" />
         <div class="k-row actions">
           <button class="k-btn ghost c3-goto-step3" type="button" @click="go(3)">{{ t('calibV3.step4.goStep3') }}</button>
         </div>
@@ -1192,9 +1256,56 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
           <button class="k-btn primary c3-apply" type="button" :disabled="!canApply" @click="applySolve">
             {{ state.solve.applying ? t('calibV3.step4.applying') : solveApplied ? t('calibV3.step4.applied') : t('calibV3.step4.apply') }}
           </button>
-          <button class="k-btn ghost c3-apply-refresh" type="button" :disabled="state.solve.applying" @click="refreshSolve">
+          <button
+            v-if="solveApplied || state.solve.rollingBack"
+            class="k-btn ghost c3-rollback"
+            type="button"
+            :disabled="!canRollback"
+            @click="rollbackSolve"
+          >
+            {{ state.solve.rollingBack ? t('calibV3.step4.rollingBack') : t('calibV3.step4.rollback') }}
+          </button>
+          <button class="k-btn ghost c3-apply-refresh" type="button" :disabled="state.solve.applying || state.solve.rollingBack" @click="refreshSolve">
             {{ t('calibV3.step4.refresh') }}
           </button>
+        </div>
+        <p v-if="solveApplied" class="k-small k-dim">{{ t('calibV3.step4.rollbackHint') }}</p>
+
+        <div v-if="rollbackReceipt !== null" class="c3-summary c3-rollback-receipt">
+          <strong>{{ t('calibV3.step4.rollbackReceiptTitle') }}</strong>
+          <div class="c3-facts">
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.rollbackRestoredVersion') }}</div>
+              <div class="c3-facts__v k-mono">
+                {{ rollbackReceipt.restored_version === null ? t('calibV3.notReported') : rollbackReceipt.restored_version }}
+              </div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.rollbackPreviousVersion') }}</div>
+              <div class="c3-facts__v k-mono">
+                {{ rollbackReceipt.applied_version === null ? t('calibV3.notReported') : rollbackReceipt.applied_version }}
+              </div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.rollbackAt') }}</div>
+              <div class="c3-facts__v k-mono">{{ rollbackReceipt.rolled_back_at ?? t('calibV3.notReported') }}</div>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="rollbackFailure !== null" class="c3-reject c3-rollback-error" role="alert">
+          <strong>{{ t('calibV3.step4.rollbackErrorTitle') }}</strong>
+          <p class="k-small k-dim">{{ t('calibV3.step4.rollbackErrorHint') }}</p>
+          <dl class="c3-reject__list">
+            <dt>{{ t('calibV3.step4.errorCode') }}</dt>
+            <dd class="k-mono">{{ rollbackFailure.code }}</dd>
+            <dt>{{ t('calibV3.step4.errorMessage') }}</dt>
+            <dd class="k-mono">{{ rollbackFailure.message }}</dd>
+            <template v-for="entry in rollbackFailureDetails" :key="'rb-' + entry[0]">
+              <dt class="k-mono">{{ t('calibV3.step4.errorDetails') }}.{{ entry[0] }}</dt>
+              <dd class="k-mono">{{ entry[1] }}</dd>
+            </template>
+          </dl>
         </div>
 
         <div v-if="applyFailure !== null" class="c3-reject c3-apply-error" role="alert">
@@ -1394,6 +1505,27 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
   min-width: 0;
 }
 
+.c3-measure-actions {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.c3-more {
+  font-size: 12px;
+  color: var(--khaen-text-secondary);
+  min-width: 0;
+}
+
+.c3-more summary {
+  cursor: pointer;
+  padding: 4px 0;
+}
+
+.c3-more p {
+  margin: 4px 0 0;
+}
+
 .c3-check {
   display: flex;
   align-items: flex-start;
@@ -1586,6 +1718,22 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
 @media (max-width: 900px) {
   .c3-curve-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 767px) {
+  /* 手机：字段两列排（5 个字段 3 行），面板间距收紧 —— 目标是把「开始测量」留在首屏内。 */
+  .c3-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .c3-panel {
+    gap: 8px;
+  }
+
+  .c3-warn p {
+    font-size: 11px;
   }
 }
 

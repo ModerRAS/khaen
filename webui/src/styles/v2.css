@@ -119,6 +119,18 @@
   white-space: nowrap;
 }
 
+/* 窄屏允许副标题折行：360 屏上 nowrap+ellipsis 会把「四步重写…」截掉 1–2 个字，
+ * 而手机上没有任何办法看到全文（2026-12-13 验收在 calibration@360 实测到截断）。 */
+@media (max-width: 767px) {
+  .k-pagehead .sub {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    flex-basis: 100%;
+    line-height: 1.4;
+  }
+}
+
 .k-spacer {
   flex: 1;
 }

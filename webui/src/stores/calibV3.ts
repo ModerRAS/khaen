@@ -33,11 +33,12 @@ import {
   type CalibV3Solution,
   type CalibV3SolveApplyError,
   type CalibV3SolveInputsEcho,
+  type CalibV3RollbackReceipt,
   type CalibV3SolveJobDetail,
   type CalibV3SolveJobRequest,
   type CalibV3SolveSummary
 } from '../api/calibV3.ts'
-import type { CalibrationApplyOutcome, CalibrationJob } from '../api/calibration.ts'
+import type { CalibrationApplyOutcome, CalibrationJob, CalibrationRollbackOutcome } from '../api/calibration.ts'
 import {
   CURVE_GRID_HZ,
   DEFAULT_MAX_BOOST_DB,
@@ -133,8 +134,14 @@ export interface CalibV3SolveState {
   starting: boolean
   cancelling: boolean
   applying: boolean
+  /** 回滚进行中（POST /jobs/{id}/rollback 未返回）。 */
+  rollingBack: boolean
   /** 本次 apply 的成功回执。 */
   applyReceipt: CalibV3ApplyReceipt | null
+  /** 本次 rollback 的成功回执（daemon 事实：回滚后用它的 restored_version）。 */
+  rollbackReceipt: CalibV3RollbackReceipt | null
+  /** 最近一次 rollback 的失败原文（daemon code/message/details 原样）。 */
+  rollbackFailure: CalibV3ApplyFailure | null
   /** 最近一次 apply 的失败原文（本次会话）。 */
   applyFailure: CalibV3ApplyFailure | null
   /** job 详情里记录的 apply.error（daemon 侧留痕；只有 code/message）。 */
@@ -223,7 +230,10 @@ export function createInitialSolveState(): CalibV3SolveState {
     starting: false,
     cancelling: false,
     applying: false,
+    rollingBack: false,
     applyReceipt: null,
+    rollbackReceipt: null,
+    rollbackFailure: null,
     applyFailure: null,
     applyErrorPersisted: null,
     applied: false,
@@ -377,6 +387,7 @@ export interface CalibV3Controller {
   stopSolvePolling(): void
   clearSolve(): void
   applySolve(): Promise<CalibV3Result<CalibV3ApplyReceipt>>
+  rollbackSolve(): Promise<CalibV3Result<CalibV3RollbackReceipt>>
   setStep(step: CalibV3Step): void
 }
 
@@ -717,6 +728,25 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     }
   }
 
+  /**
+   * rollback 回执映射：只接受 rolled_back === true 的回执（prepare/abort 只是草稿，没生效）。
+   * 语义与 receiptFromOutcome 对称：不把"未生效"当成功。
+   */
+  function rollbackReceiptFromOutcome(outcome: CalibrationRollbackOutcome): CalibV3RollbackReceipt {
+    if (outcome.kind !== 'rolled_back') {
+      throw new Error('rollback outcome is not a commit receipt (stage=' + outcome.kind + ')')
+    }
+    return {
+      stage: outcome.stage,
+      restored_version: outcome.restored_version,
+      applied_version: outcome.applied_version,
+      graph_id: outcome.graph_id,
+      sha256: outcome.sha256,
+      rolled_back_at: outcome.rolled_back_at,
+      readback_version: readbackVersion(outcome.readback)
+    }
+  }
+
   /** 把 detail 的 daemon 事实写进 state（job / 输入回显 / solve 摘要 / apply 段）。 */
   function applySolveDetail(detail: CalibV3SolveJobDetail): void {
     const job = detail.response.job
@@ -816,6 +846,8 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     state.solve.applyReceipt = null
     state.solve.applyFailure = null
     state.solve.applyErrorPersisted = null
+    state.solve.rollbackReceipt = null
+    state.solve.rollbackFailure = null
     state.solve.applied = false
     state.solve.appliedAt = null
   }
@@ -947,6 +979,53 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     }
   }
 
+  /**
+   * 回滚到应用前（POST /jobs/{id}/rollback，旧单发 {}，与 apply 同一条控制面）。
+   *
+   * 为什么四步页需要它：daemon 的 rollback 端点一直在（api.rs:1632），旧页也有入口，
+   * 四步页重写时漏了这个控件 —— 用户应用完发现不对就没有退回的路（验收缺陷）。
+   * 失败时把 daemon 的 code/message/details 原样留在 rollbackFailure，不降级成"未知错误"。
+   */
+  async function rollbackSolve(): Promise<CalibV3Result<CalibV3RollbackReceipt>> {
+    if (state.solve.rollingBack) {
+      return { ok: false, error: localError('solve_rollback_in_progress', 'rollback is already running') }
+    }
+    const job = state.solve.job
+    if (job === null || job.status !== 'succeeded') {
+      return { ok: false, error: localError('solve_not_rollbackable', 'there is no succeeded solve job to roll back') }
+    }
+    if (!solveIsApplied(state.solve)) {
+      return { ok: false, error: localError('solve_not_applied', 'this plan is not applied, so there is nothing to roll back') }
+    }
+    state.solve.rollingBack = true
+    state.solve.rollbackFailure = null
+    try {
+      const outcome = await deps.api.rollbackJob(job.id)
+      const receipt = rollbackReceiptFromOutcome(outcome)
+      state.solve.rollbackReceipt = receipt
+      // 回滚后 daemon 事实：不再生效；apply 回执也失效（版本已经变了）。
+      state.solve.applied = false
+      state.solve.appliedAt = null
+      state.solve.applyReceipt = null
+      await refreshSolveJob()
+      return { ok: true, value: receipt }
+    } catch (error) {
+      const daemon = daemonErrorFrom(error)
+      state.solve.rollbackFailure =
+        daemon ??
+        {
+          status: 0,
+          code: 'unknown_error',
+          message: error instanceof Error ? error.message : String(error),
+          details: null
+        }
+      await refreshSolveJob()
+      return failure(error)
+    } finally {
+      state.solve.rollingBack = false
+    }
+  }
+
   function setStep(step: CalibV3Step): void {
     if (step === 3 || step === 4) syncSolveSelection()
     state.step = step
@@ -976,6 +1055,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     stopSolvePolling,
     clearSolve,
     applySolve,
+    rollbackSolve,
     setStep
   }
 }
