@@ -71,6 +71,34 @@ impl WavInfo {
         m
     }
 
+    /// 时间窗 `[start_s, start_s + dur_s)` 内的绝对峰值（0..1 满量程）。
+    ///
+    /// 为什么需要它（2026-12-13）：[`WavInfo::peak_abs`] 是**全文件**峰值，
+    /// 而激励文件里唤醒前导 / 滤波尾巴都可能比测量段更响。拿全文件峰值算
+    /// "测量段预测声压"，等于把别处的峰值当成测量段的电平——预测会系统性偏高，
+    /// 2026-12-12 那次「预测 69.9 / 实测 49.6 dB SPL」就是这个口径混用的现场。
+    /// 有了它，`measure` 才能按 stim.json 的段偏移（或 `--segment`）单独报一行。
+    pub fn peak_run(&self, start_s: f64, dur_s: f64) -> f32 {
+        if self.frames == 0 || self.sample_rate == 0 || dur_s <= 0.0 || !start_s.is_finite() {
+            return 0.0;
+        }
+        let rate = self.sample_rate as f64;
+        let start = (start_s.max(0.0) * rate).round() as u64;
+        let n = (dur_s * rate).round() as u64;
+        let end = start.saturating_add(n.max(1)).min(self.frames);
+        if start >= end {
+            return 0.0;
+        }
+        let mut m = 0f32;
+        for i in start..end {
+            let p = self.frame_peak(i);
+            if p > m {
+                m = p;
+            }
+        }
+        m
+    }
+
     /// 最长连续发声时长（秒）。
     ///
     /// 必须按**块 RMS 包络**判定，不能按瞬时采样：扫频/正弦每个过零点都会掉到
@@ -338,6 +366,42 @@ mod tests {
         assert!(back.peak_abs() <= 1.0 && back.peak_abs() > 0.9);
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(&q);
+    }
+
+    /// 测量段口径必须只量那一段：前导更响时，全文件峰值不能用来说测量段电平。
+    #[test]
+    fn segment_peak_ignores_a_louder_preamble() {
+        // 1 s 前导 0.5（−6 dBFS）+ 2 s 测量段 0.05（−26 dBFS）：两者差 20 dB。
+        let rate = 48_000u32;
+        let mut s = vec![4_194_304i32; rate as usize]; // 0.5 满量程
+        let seg = 419_430i32; // 0.05 满量程
+        s.extend(std::iter::repeat_n(seg, 2 * rate as usize));
+        let p = std::env::temp_dir().join("khaen_sound_segment.wav");
+        std::fs::write(&p, make_wav(&s, 1, rate)).unwrap();
+        let w = read(&p).unwrap();
+        let full = 20.0 * (w.peak_abs() as f64).log10();
+        let segpk = 20.0 * (w.peak_run(1.0, 2.0) as f64).log10();
+        assert!(
+            (full + 6.02).abs() < 0.05,
+            "全文件峰值应 −6 dBFS，实际 {full:.2}"
+        );
+        assert!(
+            (segpk + 26.02).abs() < 0.05,
+            "测量段峰值应 −26 dBFS，实际 {segpk:.2}"
+        );
+        assert!(
+            (full - segpk - 20.0).abs() < 0.1,
+            "口径差应约 20 dB，实际 {:.2}",
+            full - segpk
+        );
+        // 窗口越界必须夹住，既不能 panic 也不能拿别的段充数。
+        assert_eq!(w.peak_run(10.0, 1.0), 0.0, "窗在文件之外应返回 0");
+        assert_eq!(w.peak_run(0.0, 0.0), 0.0, "零长窗应返回 0");
+        assert!(
+            (w.peak_run(2.0, 5.0) as f64 - 419_430.0 / 8_388_608.0).abs() < 1e-6,
+            "窗尾越界只截到文件末尾"
+        );
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

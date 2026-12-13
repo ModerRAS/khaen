@@ -116,6 +116,178 @@ fn predict_spl(peak_dbfs: f64) -> f64 {
     peak_dbfs + CHAIN_GAIN_DB
 }
 
+/// 测量链的采样率（arecord/aplay 命令行里写死的那个）：48 kHz。
+const MEASURE_RATE_HZ: u32 = 48_000;
+
+/// 录音窗口比「播放 + 尾巴」多留的余量（秒）。
+///
+/// 为什么必须有（2026-12-13）：arecord 在 t=0 起录、-d 到点就退出；aplay 要等
+/// sleep(lead) 之后才启动，还要加设备打开 + 首个缓冲的延迟。旧代码把窗口取成
+/// ceil(lead + 文件 + tail)，等于只给 aplay 留 tail + 取整余量（13.2 s 文件、
+/// lead 1.0、tail 1.5 时只有 1.8 s）。播放慢一点就变成「录音先结束」：先退出的一侧
+/// 会关掉同一张 hw 卡上的 PCM，把还在放的 aplay 打断（rc 非 0 → ok=false，而旧代码
+/// 只给一个 ok=false，看不出是哪条命令、为什么）。2 s 覆盖 22ch/48k 设备打开与调度抖动。
+const REC_MARGIN_S: f64 = 2.0;
+
+/// 判断「录到的字节数够不够」时允许的容差（秒）：arecord 按 period 粒度落盘。
+const CAPTURE_TOL_S: f64 = 0.05;
+
+/// 实测麦克风峰值比测量段预测低多少 dB 就判「没出声」（fail-closed，不许无声成功）。
+///
+/// 标定自身的不确定度是正负 5 dB（见 CHAIN_GAIN_DB 的注释），15 dB 已经远超它：
+/// 2026-12-12 那次实测比预测低 20.3 dB，根源是「文件没放出去 / 只录到底噪」，
+/// 这类结果以前会被当成一次成功的测量写进审计。
+const NO_STIMULUS_DB: f64 = 15.0;
+
+/// 标定隐含的「文件数字峰值 → 麦克风数字峰值」链路增益（dB）。
+///
+/// 由两个常数反推：文件 dBFS + CHAIN_GAIN_DB = 麦克风 dB SPL，而麦克风
+/// dBFS + SPL_OFFSET_DB + SensFactor = dB SPL，所以链路数字增益
+/// = 131.9 - 112.2 + 0.011 = 19.7 dB。2026-12-12 那次「比预测低 20 dB」正是
+/// 这个数没兑现：文件峰值 -62.0 dBFS，麦克风只录到 -62.59 dBFS ⇒ 实测 -0.6 dB。
+/// 两个数分开打印，20 dB 到底差在「文件没放」还是「链路变了」一眼能看见。
+const CALIB_CHAIN_DIGITAL_DB: f64 = CHAIN_GAIN_DB - SPL_OFFSET_DB - UMIK_SENS_FACTOR_DB;
+
+/// 录音窗口（秒）：lead + 播放时长 + tail + margin，再交给 arecord 取整。
+///
+/// 平台无关的纯数学，单测覆盖取整边界（见 record_window_covers_playback 系列）。
+fn record_window_s(lead_s: f64, play_s: f64, tail_s: f64, margin_s: f64) -> f64 {
+    let sum = lead_s.max(0.0) + play_s.max(0.0) + tail_s.max(0.0) + margin_s.max(0.0);
+    if sum.is_finite() {
+        sum
+    } else {
+        0.0
+    }
+}
+
+/// arecord 的 -d 只吃整数秒（45.00 会被拒）：向上取整，且至少 1 秒。
+fn arecord_duration_s(window_s: f64) -> u64 {
+    let s = if window_s.is_finite() { window_s } else { 0.0 };
+    (s.ceil() as u64).max(1)
+}
+
+/// 播放必须被录到的时长（秒）：lead + 播放时长 + tail（不含 REC_MARGIN_S）。
+fn required_capture_s(lead_s: f64, play_s: f64, tail_s: f64) -> f64 {
+    let sum = lead_s.max(0.0) + play_s.max(0.0) + tail_s.max(0.0);
+    if sum.is_finite() {
+        sum
+    } else {
+        0.0
+    }
+}
+
+/// 裸 24 bit 小端交错样本的字节数（-t raw 落盘的大小）。
+fn raw_bytes(samples_s: f64, channels: u32, bits: u32) -> u64 {
+    let bytes_per_sample = u64::from(bits.div_ceil(8));
+    let frames = (samples_s.max(0.0) * f64::from(MEASURE_RATE_HZ)).round() as u64;
+    frames
+        .saturating_mul(u64::from(channels))
+        .saturating_mul(bytes_per_sample)
+}
+
+/// 录到的字节数是否覆盖「必须录到」的时长。
+///
+/// 只允许 period 粒度的尾部差异（CAPTURE_TOL_S）；短了就是短了——旧代码只看
+/// arecord 的退出码，被提前结束（或根本没录到测量段）也可能 rc=0。
+fn capture_covers(bytes: u64, required_s: f64, channels: u32, bits: u32) -> bool {
+    let need_s = (required_s - CAPTURE_TOL_S).max(0.0);
+    bytes >= raw_bytes(need_s, channels, bits)
+}
+
+/// 解析 --segment start:dur（秒）。只写 start 时，时长返回 NaN 由调用方按文件长度补。
+fn parse_segment(spec: &str) -> Result<(f64, f64), String> {
+    let (s0, dur) = match spec.split_once(':') {
+        Some((a, b)) => (a.trim(), Some(b.trim())),
+        None => (spec.trim(), None),
+    };
+    let start: f64 = s0.parse().map_err(|_| format!("{s0} 不是秒数"))?;
+    if !start.is_finite() || start < 0.0 {
+        return Err(format!("起点 {start} 不合法（必须大于等于 0）"));
+    }
+    match dur {
+        None => Ok((start, f64::NAN)),
+        Some(d) => {
+            let dur: f64 = d.parse().map_err(|_| format!("{d} 不是秒数"))?;
+            if !dur.is_finite() || dur <= 0.0 {
+                return Err(format!("时长 {dur} 不合法（必须大于 0）"));
+            }
+            Ok((start, dur))
+        }
+    }
+}
+
+/// 从 JSON 文本里取一个数字字段（只认 "key": 12.5 这种扁平写法）。
+///
+/// 为什么手写而不引 serde：本 crate 只依赖 khaen-sound-lab，为了读三个数字
+/// 引一个 JSON 库不值得；解析失败一律当「没有」，绝不猜。
+fn json_number(text: &str, key: &str) -> Option<f64> {
+    let pat = format!("\"{key}\"");
+    let at = text.find(&pat)?;
+    let rest = text[at + pat.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')))
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+/// 从 stim.json 文本里推测量段窗口（seq 布局：测量段自 0 s 起，长度 = sweep_len / fs）。
+///
+/// 只认 seq 的凭据是 sweep_len；allsum 文件的测量段从 start_s（6+3 s）起，
+/// 这里推不出来也不猜——宁可只报全文件口径，也不给一个错的口径。
+fn stim_segment_from_json(text: &str, file_s: f64) -> Option<(f64, f64, String)> {
+    let fs = json_number(text, "fs").filter(|v| *v > 0.0)?;
+    let sweep_len = json_number(text, "sweep_len").filter(|v| *v > 0.0)?;
+    let dur = sweep_len / fs;
+    if dur <= 0.0 || dur > file_s + 1e-6 {
+        return None;
+    }
+    Some((
+        0.0,
+        dur,
+        format!("stim.json: sweep_len {sweep_len:.0} / fs {fs:.0} Hz（seq 布局，测量段自 0 s 起）"),
+    ))
+}
+
+/// 同目录 stim.json 提供的测量段（只认 lane 开头的 seq 命名）。
+fn stim_segment(wav_path: &str, w: &wav::WavInfo) -> Option<(f64, f64, String)> {
+    let path = std::path::Path::new(wav_path);
+    let name = path.file_name()?.to_str()?;
+    if !name.starts_with("lane") {
+        return None;
+    }
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let text = std::fs::read_to_string(dir.join("stim.json")).ok()?;
+    stim_segment_from_json(&text, w.duration_s())
+}
+
+/// 把子进程 stderr 压成一行摘要（取最后一条非空行）。
+fn summarize(stderr: &str) -> String {
+    let last = stderr
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .unwrap_or("");
+    last.chars().take(240).collect::<String>()
+}
+
+/// JSON 字符串体里的净化：引号/反斜杠换成同形安全字符，花括号换成空格。
+///
+/// 不转义而是替换：一是输出里绝不能出现裸的 { 否则 measure-tool 的
+/// json_tail（从第一个 { 切到结尾）会切错位置；二是摘要仍然人可读。
+fn json_text(s: &str) -> String {
+    s.chars()
+        .take(240)
+        .map(|c| match c {
+            '"' => '\'',
+            '\\' => '/',
+            '{' | '}' => ' ',
+            c if (c as u32) < 0x20 => ' ',
+            c => c,
+        })
+        .collect()
+}
+
 fn usage() {
     eprintln!(
         "khaen-sound —— 设备出声唯一入口（受时间窗、连续时长、日配额三重限制）
@@ -126,7 +298,7 @@ fn usage() {
   khaen-sound status                           看今日已用配额
   khaen-sound play <WAV> [--device DEV] [--dry-run]
   khaen-sound measure --wav <WAV> --out <DIR> --tag <NAME>
-                      [--lead 2.5] [--tail 3.5] [--gain-db 0] [--dry-run]
+                      [--lead 2.5] [--tail 3.5] [--gain-db 0] [--segment A:B] [--dry-run]
   khaen-sound campaign [--wav-dir DIR] [--out DIR] [--schemes a,b,c]
                        [--gain-db 0] [--pause 3] [--runsheet JSON]
                        （一次跑完整套方案：逐条 measure + 末尾自动 bench-compare）
@@ -475,6 +647,17 @@ fn cmd_measure(args: &[String]) -> i32 {
     // 播放增益：负值衰减。放在这里而不是让调用方另外生成文件——
     // 2026-12-12 那次用 Python 改文件，既算错过也进不了审计。
     let gain_db = opt_f64(args, "--gain-db", 0.0);
+    // 测量段（可选）：给了就按它报"测量段预测声压"；没给就从同目录 stim.json 推。
+    let segment_spec = match opt(args, "--segment") {
+        Some(spec) => match parse_segment(spec) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!("--segment {spec:?} 不合法：{e}（格式 start:dur，单位秒）");
+                return 2;
+            }
+        },
+        None => None,
+    };
 
     let w = match wav::read(std::path::Path::new(wavp)) {
         Ok(w) => w,
@@ -488,14 +671,58 @@ fn cmd_measure(args: &[String]) -> i32 {
     let audit = Audit::from_env();
     let used = audit.used_today_s();
     let verdict = gate::check(now, run_s, used);
-    let total = lead + w.duration_s() + tail;
+    let play_s = w.duration_s();
+    let total = required_capture_s(lead, play_s, tail);
+    let window_s = record_window_s(lead, play_s, tail, REC_MARGIN_S);
+    let rec_s = arecord_duration_s(window_s);
     println!(
-        "measure tag={tag} 文件 {:.2} s 最长连续 {:.2} s 总录 {:.2} s",
-        w.duration_s(),
-        run_s,
-        total
+        "measure tag={tag} 文件 {play_s:.2} s 最长连续 {run_s:.2} s 播放窗口 {total:.2} s 录音窗口 {rec_s} s（含 {REC_MARGIN_S:.1} s 余量）"
     );
+    if w.sample_rate != MEASURE_RATE_HZ || w.bits != 24 || w.channels != 22 {
+        eprintln!(
+            "WARN  aplay 命令行写死 22 ch / 24 bit / {MEASURE_RATE_HZ} Hz，文件是 {} ch / {} bit / {} Hz——通道或格式对不上时 aplay 会重排/降级，预测与实测都会失真",
+            w.channels, w.bits, w.sample_rate
+        );
+    }
+    let peak_abs_db = 20.0 * (w.peak_abs() as f64).max(1e-12).log10();
+    let eff_peak_dbfs = peak_abs_db + gain_db;
+    println!("  播放增益 {gain_db:+.2} dB");
+    println!(
+        "  预测声压 全文件峰值 {:.1} dB SPL（口径=全文件峰值 {peak_abs_db:.2} dBFS + 增益 {gain_db:+.2} dB + 链路 {CHAIN_GAIN_DB:.1} dB；正负 5 dB）",
+        predict_spl(eff_peak_dbfs)
+    );
+    // 测量段口径（2026-12-13）：全文件峰值可能落在唤醒前导 / 滤波尾巴上，拿它当测量段
+    // 电平会把预测系统性抬高。能定位测量段就再报一行，并把两个口径的差写出来。
+    let seg = match segment_spec {
+        Some((s0, dur)) => Some((s0, dur, "--segment 显式指定".to_string())),
+        None => stim_segment(wavp, &w),
+    };
+    let mut seg_pred_spl: Option<f64> = None;
+    match &seg {
+        Some((s0, dur, src)) => {
+            let dur = if dur.is_finite() { *dur } else { play_s - s0 };
+            let seg_peak_db = 20.0 * (w.peak_run(*s0, dur) as f64).max(1e-12).log10();
+            let pred = predict_spl(seg_peak_db + gain_db);
+            seg_pred_spl = Some(pred);
+            println!(
+                "  预测声压 测量段 [{s0:.2}-{:.2} s] {pred:.1} dB SPL（口径={src}；数字峰值 {:.2} dBFS，比全文件峰值低 {:.1} dB）",
+                s0 + dur,
+                seg_peak_db + gain_db,
+                peak_abs_db - seg_peak_db
+            );
+            if peak_abs_db - seg_peak_db > 3.0 {
+                eprintln!(
+                    "WARN  全文件峰值比测量段高 {:.1} dB：全文件口径会把预测抬高同样的量，请看「测量段」那行",
+                    peak_abs_db - seg_peak_db
+                );
+            }
+        }
+        None => println!(
+            "  预测声压 测量段 未知（没有 --segment，同目录也没有可用的 stim.json）→ 上面那行就是全文件口径；文件若含比测量段更响的前导/尾巴，预测会偏高"
+        ),
+    }
     if dry {
+        // dry-run 也要把声压口径报全：真实运行前就能核对「增益 / 测量段 / 预测」是否一致。
         let _ = audit.append("measure", tag, &extra("dry_run", "-", 0.0, "dry-run"));
         return match &verdict {
             Ok(()) => {
@@ -522,14 +749,6 @@ fn cmd_measure(args: &[String]) -> i32 {
     } else {
         wavp.to_string()
     };
-    let eff_peak_dbfs = 20.0 * (w.peak_abs() as f64).max(1e-12).log10() + gain_db;
-    println!("  播放增益 {gain_db:+.2} dB");
-    println!(
-        "  预测声压 峰值 {:.1} dB SPL（数字 {:.1} dBFS + 链路 {:.1} dB；±5 dB）",
-        predict_spl(eff_peak_dbfs),
-        eff_peak_dbfs,
-        CHAIN_GAIN_DB
-    );
     let mic_path = std::path::Path::new(outdir).join(format!("{tag}_umik.raw"));
     let out_path = std::path::Path::new(outdir).join(format!("{tag}_motu.raw"));
 
@@ -543,77 +762,214 @@ fn cmd_measure(args: &[String]) -> i32 {
         ),
     );
 
-    // arecord 的 -d 只吃整数秒，传 "45.00" 会被拒；向上取整。
-    let dur = format!("{}", total.ceil() as u64);
-    let mut recs = Vec::new();
+    // 录音窗口从 recorder 启动时刻算起，而 aplay 要等 lead 秒后才启动、还要加设备
+    // 打开延迟 —— 窗口必须覆盖 lead + 播放 + tail + REC_MARGIN_S（见常量注释）。
+    let rec_s_arg = rec_s.to_string();
+    let rate_arg = MEASURE_RATE_HZ.to_string();
+    let mut recs: Vec<(String, std::process::Child, std::path::PathBuf, u32)> = Vec::new();
     for (name, dev, ch, path) in [
-        ("mic", mic_dev, "2", &mic_path),
-        ("out", out_dev, "20", &out_path),
+        ("mic", mic_dev, 2u32, &mic_path),
+        ("out", out_dev, 20u32, &out_path),
     ] {
+        let args = vec![
+            "-D".to_string(),
+            dev.to_string(),
+            "-f".to_string(),
+            "S24_3LE".to_string(),
+            "-c".to_string(),
+            ch.to_string(),
+            "-r".to_string(),
+            rate_arg.clone(),
+            "-t".to_string(),
+            "raw".to_string(),
+            "-d".to_string(),
+            rec_s_arg.clone(),
+            path.display().to_string(),
+        ];
         let r = Command::new("arecord")
-            .args([
-                "-D", dev, "-f", "S24_3LE", "-c", ch, "-r", "48000", "-t", "raw", "-d", &dur,
-            ])
-            .arg(path)
+            .args(&args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .spawn();
         match r {
-            Ok(child) => recs.push((name, child, path.clone())),
+            Ok(child) => recs.push((name.to_string(), child, path.clone(), ch)),
             Err(e) => {
                 eprintln!("起不了 arecord({name}): {e}");
-                for (_, mut c, _) in recs {
+                for (_, mut c, _, _) in recs.drain(..) {
                     let _ = c.kill();
+                    let _ = c.wait();
                 }
                 let _ = audit.append("measure", tag, &extra("failed", "-", 0.0, "arecord"));
                 return 1;
             }
         }
     }
-    std::thread::sleep(std::time::Duration::from_secs_f64(lead));
-    let play = Command::new("aplay")
-        .args([
-            "-D",
-            out_dev,
-            "-f",
-            "S24_3LE",
-            "-c",
-            "22",
-            "-r",
-            "48000",
-            play_path.as_str(),
-        ])
-        .status();
-    let mut ok = matches!(&play, Ok(s) if s.success());
-    let mut files = Vec::new();
-    for (name, mut child, path) in recs {
-        let st = child.wait();
-        if !matches!(&st, Ok(s) if s.success()) {
-            ok = false;
+    // 设备忙 / 参数不被接受时 arecord 会立刻死：先探一次，别让它悄悄退化成「没录到」。
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let mut died: Option<String> = None;
+    for (name, child, _, _) in recs.iter_mut() {
+        if let Ok(Some(status)) = child.try_wait() {
+            let mut detail = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                use std::io::Read as _;
+                let _ = pipe.read_to_string(&mut detail);
+            }
+            died = Some(format!(
+                "arecord({name}) 启动即失败 rc={:?}: {}",
+                status.code(),
+                summarize(&detail)
+            ));
+            break;
         }
-        files.push((name.to_string(), path));
+    }
+    if let Some(msg) = died {
+        for (_, mut c, _, _) in recs.drain(..) {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        eprintln!("FAIL  {msg}");
+        let _ = audit.append("measure", tag, &extra("failed", "-", 0.0, &msg));
+        return 1;
+    }
+    std::thread::sleep(std::time::Duration::from_secs_f64((lead - 0.25).max(0.0)));
+    let play_args = vec![
+        "-D".to_string(),
+        out_dev.to_string(),
+        "-f".to_string(),
+        "S24_3LE".to_string(),
+        "-c".to_string(),
+        "22".to_string(),
+        "-r".to_string(),
+        rate_arg.clone(),
+        play_path.clone(),
+    ];
+    let play = Command::new("aplay").args(&play_args).output();
+    let play_rc = match &play {
+        Ok(o) => o.status.code().unwrap_or(-1),
+        Err(_) => -1,
+    };
+    let play_ok = matches!(&play, Ok(o) if o.status.success());
+    let play_detail = match &play {
+        Ok(o) => summarize(&String::from_utf8_lossy(&o.stderr)),
+        Err(e) => e.to_string(),
+    };
+    // 失败原因逐条列出来：旧代码只 AND 三个退出码，失败时只剩一个 ok=false，
+    // 分不清是「设备忙」「格式被拒」还是「录音窗口没盖住播放」（2026-12-12 的现场）。
+    let mut failures: Vec<String> = Vec::new();
+    if !play_ok {
+        failures.push(if play_rc >= 0 {
+            format!("aplay rc={play_rc}: {play_detail}")
+        } else {
+            format!("起不了 aplay: {play_detail}")
+        });
+    }
+    // (name, path, channels, rc, bytes, stderr 摘要)
+    let mut rec_report: Vec<(String, std::path::PathBuf, u32, i32, u64, String)> = Vec::new();
+    for (name, child, path, ch) in recs {
+        // wait_with_output 会同时排空 stdout/stderr，避免管道写满把 arecord 卡住。
+        let (rc, detail) = match child.wait_with_output() {
+            Ok(o) => (
+                o.status.code().unwrap_or(-1),
+                summarize(&String::from_utf8_lossy(&o.stderr)),
+            ),
+            Err(e) => (-1, e.to_string()),
+        };
+        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if rc != 0 {
+            failures.push(format!("arecord({name}) rc={rc}: {detail}"));
+        }
+        if !capture_covers(bytes, total, ch, 24) {
+            failures.push(format!(
+                "arecord({name}) 只落盘 {bytes} B，覆盖不到 {total:.2} s（需要至少 {} B）",
+                raw_bytes((total - CAPTURE_TOL_S).max(0.0), ch, 24)
+            ));
+        }
+        rec_report.push((name, path, ch, rc, bytes, detail));
+    }
+    println!(
+        "  aplay rc={play_rc}{}",
+        if play_ok {
+            String::new()
+        } else {
+            format!("  stderr: {play_detail}")
+        }
+    );
+    for (name, _, ch, rc, bytes, _) in &rec_report {
+        println!(
+            "  录音 {name} rc={rc} {bytes} B（需至少 {} B / {ch} ch）",
+            raw_bytes((total - CAPTURE_TOL_S).max(0.0), *ch, 24)
+        );
     }
 
+    // 实测 vs 预测：两个口径都写出来，别让「差 20 dB」再变成猜谜。
+    let mic_stats = raw_stats(&mic_path, lead).ok();
+    let mut chain_gain_observed: Option<f64> = None;
+    let predicted_ref = seg_pred_spl.unwrap_or_else(|| predict_spl(eff_peak_dbfs));
+    if let Some((peak, _clip, _noise)) = &mic_stats {
+        let pk = norm_to_dbfs(*peak);
+        let spl = dbfs_to_spl(pk);
+        chain_gain_observed = Some(pk - eff_peak_dbfs);
+        if spl < predicted_ref - NO_STIMULUS_DB {
+            failures.push(format!(
+                "没出声：实测麦克风峰值 {spl:.1} dB SPL 比预测 {predicted_ref:.1} dB SPL 低 {:.1} dB（判据 {NO_STIMULUS_DB:.0} dB）",
+                predicted_ref - spl
+            ));
+        }
+    }
+    let ok = failures.is_empty();
+    for f in &failures {
+        eprintln!("FAIL  {f}");
+    }
     println!("{{");
     println!("  \"tag\": \"{tag}\",");
     println!("  \"ok\": {ok},");
-    for (name, p) in &files {
+    println!(
+        "  \"play\": {{\"rc\": {play_rc}, \"stderr\": \"{}\"}},",
+        json_text(&play_detail)
+    );
+    for (name, p, ch, rc, bytes, detail) in &rec_report {
         match raw_peak(p) {
             Ok((peak, clip)) => println!(
-                "  \"{name}\": {{\"path\": \"{}\", \"peak\": {peak:.5}, \"clipped\": {clip}}},",
-                p.display()
+                "  \"{name}\": {{\"path\": \"{}\", \"peak\": {peak:.5}, \"clipped\": {clip}, \"channels\": {ch}, \"rc\": {rc}, \"bytes\": {bytes}, \"stderr\": \"{}\"}},",
+                p.display(),
+                json_text(detail)
             ),
-            Err(e) => println!("  \"{name}\": {{\"error\": \"{e}\"}},"),
+            Err(e) => println!(
+                "  \"{name}\": {{\"path\": \"{}\", \"error\": \"{}\", \"channels\": {ch}, \"rc\": {rc}, \"bytes\": {bytes}}},",
+                p.display(),
+                json_text(&e)
+            ),
         }
     }
     println!("  \"gain_db\": {gain_db},");
-    if let Ok((peak, _clip, noise)) = raw_stats(&mic_path, lead) {
-        let pk = norm_to_dbfs(peak);
+    println!("  \"record_s\": {rec_s},");
+    println!("  \"need_s\": {total:.3},");
+    println!("  \"pred_spl_file\": {:.1},", predict_spl(eff_peak_dbfs));
+    if let Some(p) = seg_pred_spl {
+        println!("  \"pred_spl_segment\": {p:.1},");
+    }
+    if let Some((peak, _clip, noise)) = &mic_stats {
+        let pk = norm_to_dbfs(*peak);
         println!("  \"mic_peak_dbfs\": {pk:.2},");
         println!("  \"mic_peak_spl\": {:.1},", dbfs_to_spl(pk));
         println!(
             "  \"mic_noise_spl\": {:.1},",
-            dbfs_to_spl(norm_to_dbfs(noise))
+            dbfs_to_spl(norm_to_dbfs(*noise))
+        );
+        if let Some(g) = chain_gain_observed {
+            println!("  \"chain_gain_observed_db\": {g:.2},");
+        }
+        println!("  \"chain_gain_calibrated_db\": {CALIB_CHAIN_DIGITAL_DB:.2},");
+        println!(
+            "  \"mic_minus_pred_db\": {:.1},",
+            dbfs_to_spl(pk) - predicted_ref
         );
     }
+    let failed_json: Vec<String> = failures
+        .iter()
+        .map(|f| format!("\"{}\"", json_text(f)))
+        .collect();
+    println!("  \"failures\": [{}],", failed_json.join(", "));
     println!("  \"planned_s\": {run_s:.3}");
     println!("}}");
     if gain_db.abs() > 1e-9 {
@@ -1332,4 +1688,173 @@ fn raw_peak(path: &std::path::Path) -> Result<(f32, bool), String> {
         i += 3;
     }
     Ok((peak as f32 / 8_388_608.0, clip > 0))
+}
+
+#[cfg(test)]
+mod tests {
+    //! measure 的时长口径、失败可见性、声压口径三条线的纯逻辑单测。
+    //!
+    //! 为什么这些必须是单测（2026-12-12 现场）：ok=false 与「比预测低 20 dB」都出在
+    //! 纯算术上——录音窗口按 ceil(lead+文件+tail) 取整、预测按**全文件**峰值算、
+    //! 三个子进程的退出码被 AND 成一个布尔。这些都不需要设备，边界值必须钉死。
+    use super::*;
+
+    /// 13.2 s 激励文件 + lead 1.0 + tail 1.5：旧口径 16 s，只比播放结束多 1.8 s。
+    #[test]
+    fn record_window_covers_playback_plus_tail_plus_margin() {
+        let (lead, play, tail) = (1.0, 13.2, 1.5);
+        let required = required_capture_s(lead, play, tail);
+        assert!((required - 15.7).abs() < 1e-9, "播放必须被录到 {required}");
+
+        // 旧算法：ceil(15.7) = 16 s。它只在算术上「够」，没给 aplay 启动延迟留余量。
+        let old = (lead + play + tail).ceil() as u64;
+        assert_eq!(old, 16);
+
+        let window = record_window_s(lead, play, tail, REC_MARGIN_S);
+        assert!((window - 17.7).abs() < 1e-9, "窗口应 15.7 + 2.0 = 17.7");
+        let new = arecord_duration_s(window);
+        assert_eq!(new, 18, "向上取整后应录 18 s");
+
+        // 三条必须同时成立，否则就是「录音先于播放结束」那条失败路径回来了。
+        assert!(new as f64 >= required, "录音必须覆盖整段播放");
+        assert!(
+            new as f64 >= required + REC_MARGIN_S - 1e-9,
+            "必须在播放 + tail 之外再多 {REC_MARGIN_S} s"
+        );
+        // 播放真正结束的时刻是 lead + 播放时长；录音到这个时刻之后还剩 tail + margin。
+        let slack = new as f64 - (lead + play);
+        assert!(
+            slack >= tail + REC_MARGIN_S - 1e-9,
+            "录音结束要比播放结束晚至少 tail+margin，实际 {slack}"
+        );
+    }
+
+    #[test]
+    fn arecord_duration_rounds_up_and_is_never_zero() {
+        assert_eq!(arecord_duration_s(0.0), 1, "-d 0 会被 arecord 拒掉");
+        assert_eq!(arecord_duration_s(-3.0), 1);
+        assert_eq!(arecord_duration_s(f64::NAN), 1);
+        assert_eq!(arecord_duration_s(f64::INFINITY), 1);
+        assert_eq!(arecord_duration_s(15.7), 16);
+        assert_eq!(arecord_duration_s(16.000_001), 17);
+        assert_eq!(arecord_duration_s(17.7), 18);
+        assert_eq!(arecord_duration_s(45.0), 45);
+    }
+
+    #[test]
+    fn capture_must_cover_the_required_span() {
+        // 2 ch / 24 bit / 48 kHz：1 s = 288000 B。
+        assert_eq!(raw_bytes(1.0, 2, 24), 288_000);
+        assert_eq!(raw_bytes(1.0, 20, 24), 2_880_000);
+
+        let required = 15.7;
+        let need = raw_bytes(required - CAPTURE_TOL_S, 2, 24);
+        assert!(capture_covers(need, required, 2, 24), "刚好够要判够");
+        assert!(
+            capture_covers(raw_bytes(18.0, 2, 24), required, 2, 24),
+            "录得更长也判够"
+        );
+        assert!(
+            !capture_covers(raw_bytes(12.0, 2, 24), required, 2, 24),
+            "被提前结束的录音必须判不够（旧代码只看 rc，可能 rc=0）"
+        );
+        // 容差只吸收 period 粒度，不吸收整秒。
+        assert!(
+            !capture_covers(raw_bytes(required - 0.2, 2, 24), required, 2, 24),
+            "差 0.2 s 已经超出容差"
+        );
+    }
+
+    #[test]
+    fn segment_spec_parses_and_rejects_garbage() {
+        assert_eq!(parse_segment("9:4.2").ok(), Some((9.0, 4.2)));
+        let (s0, dur) = parse_segment("9").expect("只有起点也要能解析");
+        assert_eq!(s0, 9.0);
+        assert!(dur.is_nan(), "只给起点时时长由文件长度补");
+        assert!(parse_segment("-1:2").is_err(), "负起点必须拒");
+        assert!(parse_segment("9:0").is_err(), "零长测量段必须拒");
+        assert!(parse_segment("9:abc").is_err());
+        assert!(parse_segment("x:1").is_err());
+    }
+
+    #[test]
+    fn stim_json_gives_the_seq_measurement_segment() {
+        // 真实 seq 文件：6 s sweep @ 48 kHz，文件 6.612 s（含滤波尾巴）。
+        let text = r#"{
+  "schema": "khaen-sound-lab/stim/v1",
+  "fs": 48000,
+  "channels": 22,
+  "sweep_s": 6,
+  "sweep_len": 288000,
+  "segment_s": 6.612
+}"#;
+        let (start, dur, src) = stim_segment_from_json(text, 6.612).expect("应推出测量段");
+        assert_eq!(start, 0.0);
+        assert!((dur - 6.0).abs() < 1e-9, "测量段 = 288000 / 48000 = 6 s");
+        assert!(src.contains("stim.json"), "口径来源必须写进输出：{src}");
+
+        let long = r#"{"fs": 48000, "sweep_len": 576000}"#;
+        let (_, dur, _) = stim_segment_from_json(long, 13.2).expect("12 s 扫频");
+        assert!((dur - 12.0).abs() < 1e-9);
+
+        // 推导出的段比文件还长 / 缺字段：一律当「不知道」，绝不猜。
+        assert!(stim_segment_from_json(text, 3.0).is_none());
+        assert!(stim_segment_from_json(r#"{"fs": 48000}"#, 6.6).is_none());
+        assert!(stim_segment_from_json(r#"{"sweep_len": 288000}"#, 6.6).is_none());
+        assert!(stim_segment_from_json("not json", 6.6).is_none());
+    }
+
+    /// 两个打印口径必须是同一个声压刻度。
+    ///
+    /// 2026-12-12 的「比预测低 20 dB」有一半来自这里：预测用 CHAIN_GAIN_DB（文件 dBFS→SPL），
+    /// 实测用 SPL_OFFSET_DB（麦克风 dBFS→SPL），两者差一个 19.7 dB 的链路数字增益。
+    /// 只要这个恒等式成立，两条线就在同一刻度上，差多少就是真差多少。
+    #[test]
+    fn prediction_and_measurement_share_one_spl_scale() {
+        assert!(
+            (CALIB_CHAIN_DIGITAL_DB - 19.711).abs() < 0.01,
+            "链路数字增益应为 19.7 dB，实际 {CALIB_CHAIN_DIGITAL_DB}"
+        );
+        for file_dbfs in [-52.0, -24.5, -62.0] {
+            let mic_dbfs = file_dbfs + CALIB_CHAIN_DIGITAL_DB;
+            assert!(
+                (predict_spl(file_dbfs) - dbfs_to_spl(mic_dbfs)).abs() < 1e-6,
+                "同一电平的两条换算路径必须相等：{file_dbfs} dBFS"
+            );
+        }
+        // 现场数字：文件峰值 -24.5 dBFS、--gain-db -37.5 ⇒ 播放峰值 -62.0 dBFS，
+        // 预测 69.9 dB SPL；麦克风实测 -62.59 dBFS ⇒ 49.6 dB SPL（低 20.3 dB）。
+        // 用链路口径看，实测链路增益只有 -0.59 dB（标定 19.71）——差在链路，不在口径。
+        let played = -24.5 + -37.5;
+        assert!((predict_spl(played) - 69.9).abs() < 0.1);
+        let measured_mic = -62.59;
+        assert!((dbfs_to_spl(measured_mic) - 49.6).abs() < 0.1);
+        let observed_chain = measured_mic - played;
+        assert!(
+            (observed_chain - -0.59).abs() < 0.01,
+            "实测链路增益 {observed_chain} dB 与标定 {CALIB_CHAIN_DIGITAL_DB} dB 差 20 dB"
+        );
+        assert!(CALIB_CHAIN_DIGITAL_DB - observed_chain > NO_STIMULUS_DB);
+    }
+
+    #[test]
+    fn process_stderr_is_summarized_and_json_safe() {
+        assert_eq!(
+            summarize("arecord: main:831: audio open error: Device or resource busy\n"),
+            "arecord: main:831: audio open error: Device or resource busy"
+        );
+        assert_eq!(summarize("\n\n  first  \n\nsecond line  \n"), "second line");
+        assert_eq!(summarize(""), "");
+
+        // 花括号必须被清掉：measure-tool 从第一个 { 切 JSON，摘要里带 { 就会切错。
+        let dirty = concat!("aplay: \"x\" {oops} ", "\\", " done");
+        let clean = json_text(dirty);
+        assert!(!clean.contains('{') && !clean.contains('}'), "{clean}");
+        assert!(!clean.contains('"'), "{clean}");
+        assert!(!clean.contains('\\'), "{clean}");
+        assert!(clean.contains("done"), "{clean}");
+        // 控制字符与超长摘要也要是真 JSON 字符串体。
+        assert_eq!(json_text("a\u{0007}b").len(), 3);
+        assert_eq!(json_text(&"x".repeat(500)).chars().count(), 240);
+    }
 }
