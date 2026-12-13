@@ -487,6 +487,45 @@ pub fn resolve_solve_request(
     })
 }
 
+/// 读 `<state_dir>/model.json` 里的运行期 DAC 通道数（方案宽度）。
+///
+/// 为什么方案宽度必须等于它：编译出来的方案是**给正在跑的这个引擎**加载的，控制面在 prepare
+/// 编译期会校验 `plan.channels == config.channels`，不等就 `{stage} channel mismatch`。只测一组时
+/// 若按「最大被处理通道号 + 1」推导（例如只测 0/1 → 宽度 2），方案永远 apply 不了。
+/// 文件缺失/字段非法 → None（调用方保留旧行为，不在这里猜）。
+pub fn runtime_plan_channels(state_dir: &Path) -> Option<u16> {
+    let bytes = std::fs::read(state_dir.join("model.json")).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let channels = value.get("dac_channels")?.as_u64()?;
+    u16::try_from(channels)
+        .ok()
+        .filter(|channels| *channels > 0)
+}
+
+/// 落定方案宽度：请求没给宽度就用运行期通道数；给了但与运行期不一致则**在求解期**结构化失败。
+///
+/// 不在求解期拦住的话，用户会在第 4 步 apply 看到一句 `plan graph compile failed: content channel
+/// mismatch`——那是编译期错误，说不清「宽度不对」这件事，也没法从工程里核对。
+pub fn settle_plan_channels(
+    mut request: SolveRequest,
+    runtime_channels: Option<u16>,
+) -> Result<SolveRequest, SolveError> {
+    match (request.channels, runtime_channels) {
+        (None, Some(runtime)) => {
+            request.channels = Some(runtime);
+            Ok(request)
+        }
+        (Some(want), Some(runtime)) if want != runtime => Err(SolveError::new(
+            E_SOLVE_INPUT,
+            STAGE_COMPILE,
+            format!(
+                "inputs.channels {want} must equal the running engine channel count {runtime}: the compiled plan is loaded by that engine, so a plan of a different width can never be applied"
+            ),
+        )),
+        _ => Ok(request),
+    }
+}
+
 /// 求解产物（写盘后的真实身份；plan 字节也带回，便于调用方二次校验）。
 #[derive(Clone, Debug)]
 pub struct SolveOutcome {

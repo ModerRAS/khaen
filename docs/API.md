@@ -363,7 +363,7 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
   - `group_curves`（**必填对象**）：至少一条 `{组 id: 曲线 id}`。组 id ∈ `all|front|surround|height|sub|custom`（必须是当前布局**真的派生出来**的组）；曲线 id 是 `projects/<id>/targets/<id>.json` 的内容 sha256（`POST /api/calibration/target-curves` 返回的 `id`）。
   - `stimulus`（可选对象）：本次测量的扫频声明，字段 `sample_rate_hz/start_hz/end_hz/seconds/level_dbfs/fade_ms/repeats/repeat_gap_seconds/pre_seconds/post_seconds/tail_s` 全部可选；缺省取分析默认（48 kHz 口径）。测量索引目前不记录扫频形状，所以**必须由调用方声明**（不反推）。
   - `block_size`（可选整数）：方案块长，必须是 ABI 支持的块长（缺省 `khaen_core::rt::DEFAULT_BLOCK_SIZE`）。
-  - `channels`（可选整数）：方案 DAC 宽度 1..=64（缺省 = 最大被处理通道号 + 1）；比被处理通道窄 400/稳定码拒收（不静默截断）。
+  - `channels`（可选整数）：方案 DAC 宽度 1..=64。**缺省 = 运行期引擎通道数**（读 `<state_dir>/model.json` 的 `dac_channels`；读不到时才退回「最大被处理通道号 + 1」）；给了但与运行期通道数不一致 → 创建期 400 `invalid_request`（`details.field=inputs`，message 同时给出两个宽度）。为什么必须相等：方案是给**正在跑的那个引擎**加载的，控制面在 prepare 编译期校验 `plan.channels == config.channels`，不等就 `{stage} channel mismatch`——只测一组（例如 front 两路）时按「最大被处理通道号 + 1」编译出来的窄方案永远 apply 不了（2026-12-13 真机彩排实测，见 HANDOFF/20261214-khaen-real-measure-window/）。比被处理通道还窄同样拒收（不静默截断）。
   - 未知字段一律 400（不静默忽略）。
 - **创建期校验（400 `invalid_request`，`details.field` 指向字段）**：空 `group_curves` -> `inputs.group_curves`；坏组 id / 坏曲线 id（不是 64 位小写 hex）-> `inputs.group_curves.<组>`；坏块长 -> `inputs.block_size`；`channels` 越界 -> `inputs.channels`；`stimulus.sample_rate_hz` 不在 `[44100,48000,88200,96000]` -> `inputs.stimulus.sample_rate_hz`；未知字段 -> `inputs.<字段>`。输入非法不排队假 job。
 - **job steps（3 步，顺序固定）**：`validate` → `solve_g` → `bundle`。没有 `sweep_capture`/`measure`/`quality_check`/`compile` 独立步骤：

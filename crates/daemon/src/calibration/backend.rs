@@ -74,7 +74,10 @@ use super::solve_backend::{
     SolveJobBackend, SolveJobConfig, SOLVE_PLAN_ARTIFACT_NAME, SOLVE_PLAN_RELATIVE,
     SOLVE_REPORT_ARTIFACT, SOLVE_SOLUTION_ARTIFACT_NAME, SOLVE_SOLUTION_RELATIVE,
 };
-use super::solve_job::{resolve_solve_request, SolveJobInputs, SolveRequest};
+use super::solve_job::{
+    resolve_solve_request, runtime_plan_channels, settle_plan_channels, SolveJobInputs,
+    SolveRequest,
+};
 use super::store::{self, UploadStore};
 use super::targets::{groups_from_state_dir, GroupsDerivation};
 
@@ -1693,6 +1696,12 @@ impl CalibrationService for JobManagerCalibration {
             resolve_solve_request(inputs, &self.measure.default_project).map_err(|error| {
                 CalibrationError::invalid_request("inputs", error.message().to_string())
             })?;
+        // 方案宽度必须等于运行期引擎通道数（否则第 4 步 apply 会在控制面编译期被拒
+        // `{stage} channel mismatch`）：客户端没给宽度时按 model.json 的 dac_channels 落定。
+        let request = settle_plan_channels(request, runtime_plan_channels(&self.state_dir))
+            .map_err(|error| {
+                CalibrationError::invalid_request("inputs", error.message().to_string())
+            })?;
         // 2) 单 job 互斥与 pending checkpoint（与离线/rt-host/measure 同一规则）。
         self.sync();
         if let Some(pending) = self.manager.pending_resume() {
@@ -3075,6 +3084,7 @@ mod tests {
     use super::super::service::{
         AppliedVersion, JobInputs, NewJob, UploadRef, JOB_KIND_SINGLE_POINT_OFFLINE,
     };
+    use super::super::solve_job::E_SOLVE_INPUT;
     use super::*;
     use khaen_calibration::plan_compile::{compile_peq_design, PlanCompileOptions};
     use khaen_designer::modal_peq::{ChannelPeq, DesignMode, PeqDesign};
@@ -3094,6 +3104,76 @@ mod tests {
         ));
         fs::create_dir_all(&path).expect("temp dir");
         path
+    }
+
+    // ---- 方案宽度（T360）：只测一组时方案宽度必须等于运行期通道数，否则第 4 步 apply 必挂 ----
+
+    fn solve_inputs(channels: Option<u16>) -> SolveJobInputs {
+        let curve_id = "a".repeat(64);
+        SolveJobInputs {
+            project: Some("plan-width".to_string()),
+            group_curves: BTreeMap::from([("front".to_string(), curve_id)]),
+            stimulus: None,
+            block_size: None,
+            channels,
+        }
+    }
+
+    #[test]
+    fn runtime_plan_channels_reads_model_json_dac_channels() {
+        let dir = temp_dir("plan-width-model");
+        fs::write(
+            dir.join("model.json"),
+            br#"{"schema":"khaen-model/v1","dac_channels":22}"#,
+        )
+        .expect("write model");
+        assert_eq!(runtime_plan_channels(&dir), Some(22));
+
+        // 字段缺失 / 非 JSON / 0 → None：保留旧行为（不从被处理通道猜宽度），也不编数。
+        fs::write(dir.join("model.json"), br#"{"schema":"khaen-model/v1"}"#).expect("write");
+        assert_eq!(runtime_plan_channels(&dir), None);
+        fs::write(dir.join("model.json"), b"not json").expect("write");
+        assert_eq!(runtime_plan_channels(&dir), None);
+        fs::write(dir.join("model.json"), br#"{"dac_channels":0}"#).expect("write");
+        assert_eq!(runtime_plan_channels(&dir), None);
+        fs::remove_file(dir.join("model.json")).expect("rm");
+        assert_eq!(runtime_plan_channels(&dir), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settle_plan_channels_defaults_to_running_width() {
+        let request = resolve_solve_request(&solve_inputs(None), "default").expect("resolve");
+        assert_eq!(request.channels, None);
+        let settled = settle_plan_channels(request, Some(22)).expect("settle");
+        assert_eq!(settled.channels, Some(22), "没给宽度时必须取运行期通道数");
+    }
+
+    #[test]
+    fn settle_plan_channels_rejects_width_that_can_never_apply() {
+        let request = resolve_solve_request(&solve_inputs(Some(2)), "default").expect("resolve");
+        let error = settle_plan_channels(request, Some(22)).expect_err("必须拒绝");
+        assert_eq!(error.code(), E_SOLVE_INPUT);
+        assert!(
+            error.message().contains("22") && error.message().contains("2"),
+            "错误里要同时给出想要的宽度与运行期宽度：{}",
+            error.message()
+        );
+        // 与运行期一致就放行。
+        let ok = settle_plan_channels(
+            resolve_solve_request(&solve_inputs(Some(22)), "default").expect("resolve"),
+            Some(22),
+        )
+        .expect("相等应放行");
+        assert_eq!(ok.channels, Some(22));
+    }
+
+    #[test]
+    fn settle_plan_channels_keeps_old_behaviour_without_runtime_width() {
+        // model.json 缺失（运行期通道数未知）时不能把请求改掉：沿用「从被处理通道推导」。
+        let request = resolve_solve_request(&solve_inputs(None), "default").expect("resolve");
+        let settled = settle_plan_channels(request, None).expect("settle");
+        assert_eq!(settled.channels, None);
     }
 
     fn wav_bytes(samples: &[f64], sample_rate: u32) -> Vec<u8> {
