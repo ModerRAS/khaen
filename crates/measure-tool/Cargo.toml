@@ -5,6 +5,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+# 库目标：命令行实现住在库里（src/cli.rs），`khaen` 的隐藏子命令 `measure-worker`
+# （crates/cli）链接这份 lib 复用同一套 argv 解析与执行——发布件里不新增可执行（D-040/D-041）。
+[lib]
+name = "khaen_measure"
+path = "src/lib.rs"
+
 [[bin]]
 name = "khaen-measure"
 path = "src/main.rs"

@@ -17,3 +17,8 @@ serde_json = "1"
 # `khaen dev sound` 的兜底实现复用 khaen-sound 的**库目标**（gate 闸门 + wav 包络），
 # 不复制判定逻辑。sound-tool 的 bin 仍是研发工具，不进发布件。
 khaen-sound = { path = "../sound-tool" }
+
+# 隐藏子命令 `khaen measure-worker`（D-041）复用 khaen-measure 的**库目标**：argv 解析与
+# 执行是同一份代码，发布件里不新增第 4 个可执行（D-040），也不能 shell out（发布件没有
+# khaen-measure）。measure-tool 的 bin 仍是研发工具。
+khaen-measure = { path = "../measure-tool" }

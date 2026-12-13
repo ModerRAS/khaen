@@ -96,4 +96,22 @@ mod tests {
         assert!(HELP.contains("退出码") && HELP.contains("未实现"));
         assert!(USAGE_HINT.contains("khaen dev"));
     }
+
+    /// 隐藏子命令（D-041）不许出现在帮助里：它不是给用户看的入口。
+    ///
+    /// 这条断言同时挡住两种回归：① 有人把它写进产品命令表；② 有人把它写进解析失败的
+    /// 一行指路（USAGE_HINT）。两者都会让用户以为要手动跑 worker。
+    #[test]
+    fn hidden_measure_worker_is_not_advertised() {
+        assert!(
+            !HELP.contains("measure-worker"),
+            "measure-worker 是隐藏子命令，不许进 `khaen --help`"
+        );
+        assert!(
+            !USAGE_HINT.contains("measure-worker"),
+            "measure-worker 也不许进解析失败时的一行指路"
+        );
+        // 账号：帮助里也不许把 worker 写成第 4 个可执行。
+        assert!(!HELP.contains("khaen-measure-worker"));
+    }
 }

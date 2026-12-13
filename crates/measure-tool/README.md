@@ -1,6 +1,6 @@
 # khaen-measure —— 测量编排层（Python `run_p5.py` 的 Rust 移植）
 
-> 状态：**已在开发机（Windows）编译、clippy 干净、80 个测试全绿**；**未在真机验证**（见文末 NOT_RUN）。
+> 状态：**已在开发机（Windows）编译、clippy 干净、83 个库测试 + 5 个集成测试全绿**；**未在真机验证**（见文末 NOT_RUN）。
 
 ## 1. 这是什么 / 为什么要有它
 
@@ -86,6 +86,15 @@ khaen-measure run --outdir /var/tmp/synth --dry-run synth --channels 0,2 --sweep
 khaen-measure run --outdir /var/tmp/p5_run --execute
 khaen-measure run --outdir /var/tmp/p5_run --execute --emitter play   # MOTU 大缓冲
 `<`
+
+
+### 库入口：`khaen measure-worker` 与旧 bin 共用同一份实现
+
+命令行实现住在库的 `src/cli.rs`（`khaen_measure::cli::run` / `exit_code`），`src/main.rs` 只是
+薄壳。发布件里的 `khaen`（D-040：只出三个可执行）用**隐藏子命令**
+`khaen measure-worker <参数…>` 调用同一个入口（D-041），因此两条路线的参数、输出与退出码
+不会漂移；本 crate 的 bin 仍然只在工作区构建、不进发布件。改了本文件或 `cli.rs` 的参数口径，
+等于同时改 `khaen measure-worker`——`tests/cli_entry.rs` 盯着薄壳的退出码与用法文本。
 
 常用参数：`--config FILE`（JSON 覆盖 speakers/positions/setups/mics/streams/lis）、
 `--channels 0,1,2`、`--names L,R,SUB`、`--mics UMIK-1`、`--lis 2.5,3.0,1.2`、

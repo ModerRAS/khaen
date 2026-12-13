@@ -4,6 +4,10 @@
 //! 不存在「一个名字既算产品命令又算 dev 命令」的可能——这是 T98-01 的硬要求（发布件只装
 //! 产品入口，开发期工具只能从 `khaen dev …` 进）。
 //!
+//! 唯一的例外是**隐藏子命令** `measure-worker`（D-041）：它是同一个 `khaen` 二进制的第二个
+//! 角色（daemon 的测量 worker），不面向用户，因此不属于产品命令表，也不在 `khaen dev` 下；
+//! 解析时 argv 原样带走（见 [`MEASURE_WORKER_SUBCOMMAND`]）。
+//!
 //! `khaen dev sound` 的子命令名与参数**逐字沿用**现有 `khaen-sound`（用户 2026-12-13 定：
 //! 工作区 AGENTS.md §5.1 的四步协议按这些名字写死，改名即失效）：本模块只认子命令名，
 //! 其余参数原样交给 [`SoundCommand::argv`]，不做重写、不加新参数。
@@ -25,9 +29,21 @@ pub enum Command {
     Volume(VolumeCommand),
     /// 产品命令里尚未实现的部分（占位，退出码 4）。
     NotImplemented { product: ProductCommand },
+    /// `khaen measure-worker …`（**隐藏**子命令，D-041）：daemon 的测量 worker。
+    ///
+    /// 不列进 `khaen --help`；argv 逐字交给 `khaen-measure` 的库入口（同一份实现、同一组
+    /// 退出码），CLI 不重新解析测量参数。
+    MeasureWorker { argv: Vec<String> },
     /// `khaen dev …`（开发期工具，不用于用户环境）。
     Dev(DevCommand),
 }
+
+/// 隐藏子命令名：`khaen measure-worker`（D-041）。
+///
+/// 只由 daemon 的测量 job 调用：不列进 `khaen --help` 的产品命令表，也不在 `khaen dev` 下。
+/// 名字与 daemon 侧 `calibration/measure_tool.rs` 的拼装口径必须一致（daemon 默认程序 =
+/// 同目录 `khaen` + 这个子命令）；改名即让发布件里的测量 job 找不到 worker。
+pub const MEASURE_WORKER_SUBCOMMAND: &str = "measure-worker";
 
 /// 产品命令里还没实现的那几个（T98-01 只做 status / doctor / volume）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +226,14 @@ pub fn parse(argv: &[String]) -> Result<Command, ParseError> {
     }
     if matches!(head, "-V" | "--version" | "version") {
         return Ok(Command::Version);
+    }
+    // 隐藏子命令（D-041）：argv 一律原样带走，**连 `--help` 也不拦截**——那是 khaen-measure
+    // 自己的用法文本（gate/plan/snapshot/run 的参数表）；拦成 `khaen` 的全局帮助会把 worker
+    // 真正接受的参数藏掉。
+    if head == MEASURE_WORKER_SUBCOMMAND {
+        return Ok(Command::MeasureWorker {
+            argv: tail.to_vec(),
+        });
     }
     // `dev` 自己处理命名空间内的 `--help`（要给出 dev 的帮助，不是全局帮助）。
     if head == "dev" {
@@ -588,5 +612,59 @@ mod tests {
         let error =
             parse(&argv(&["dev", "sound", "bogus"])).expect_err("未知 sound 子命令必须失败");
         assert!(error.to_string().contains("dev sound 下没有"), "{error}");
+    }
+
+    /// 隐藏子命令 `measure-worker`（D-041）：argv **逐字**带走，连 `--help` 也不拦。
+    ///
+    /// 为什么必须断言 `--help` 不被吞：worker 的参数表是 khaen-measure 的（plan/gate/
+    /// snapshot/run）。若这里把它拦成 `khaen` 的全局帮助，daemon 之外的排障者会看到一份
+    /// 与 worker 实际接受参数不一致的用法文本。
+    #[test]
+    fn measure_worker_is_hidden_and_passes_argv_verbatim() {
+        assert_eq!(
+            parse(&argv(&[MEASURE_WORKER_SUBCOMMAND])),
+            Ok(Command::MeasureWorker { argv: Vec::new() })
+        );
+        assert_eq!(
+            parse(&argv(&[MEASURE_WORKER_SUBCOMMAND, "--help"])),
+            Ok(Command::MeasureWorker {
+                argv: vec!["--help".to_string()]
+            })
+        );
+        // 参数不改写、不增删、不排序（daemon 拼的是 measure --project … --json）。
+        assert_eq!(
+            parse(&argv(&[
+                MEASURE_WORKER_SUBCOMMAND,
+                "measure",
+                "--project",
+                "p1",
+                "--output-dir",
+                "/var/lib/khaen/projects/p1/measurement",
+                "--audible",
+                "--json",
+            ])),
+            Ok(Command::MeasureWorker {
+                argv: vec![
+                    "measure".to_string(),
+                    "--project".to_string(),
+                    "p1".to_string(),
+                    "--output-dir".to_string(),
+                    "/var/lib/khaen/projects/p1/measurement".to_string(),
+                    "--audible".to_string(),
+                    "--json".to_string(),
+                ]
+            })
+        );
+        // 它不是产品命令、也不是 dev 工具：`measure` 仍是产品占位，`dev measure` 仍是未迁移。
+        assert!(matches!(
+            parse(&argv(&["measure"])),
+            Ok(Command::NotImplemented { .. })
+        ));
+        assert_eq!(
+            parse(&argv(&["dev", "measure"])),
+            Ok(Command::Dev(DevCommand::NotImplemented {
+                tool: "measure".to_string()
+            }))
+        );
     }
 }

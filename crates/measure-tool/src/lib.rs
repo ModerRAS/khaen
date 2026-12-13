@@ -31,6 +31,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cli;
 pub mod device;
 pub mod emit;
 pub mod gates;

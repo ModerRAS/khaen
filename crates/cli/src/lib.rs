@@ -7,6 +7,10 @@
 //!   `khaen-render` / `khaen-measure` / `khaen-closed-loop-run` …）继续可以在工作区构建，
 //!   但**不进发布件**；要用就走 `khaen dev …` 命名空间。
 //!
+//! 测量链路（D-041）：用户/网页入口 `khaen measure`（经 daemon 编排）+ **隐藏子命令**
+//! `khaen measure-worker`（同一二进制，不列进 `--help`，只由 daemon 的测量 job 调用）。
+//! 它不是第 4 个可执行，也不是 `khaen dev` 下的研发工具。
+//!
 //! 两条纪律：
 //! 1. 能直连就直连（rt-host 控制 socket、daemon `/healthz`），不另造状态源；
 //! 2. 做不到就明说「未实现 / 未迁移」并返回非 0，**不打印编造的成功**。
@@ -17,6 +21,7 @@ pub mod dev;
 pub mod doctor;
 pub mod help;
 pub mod http;
+pub mod measure_worker;
 pub mod rt;
 
 /// 成功。
@@ -75,6 +80,9 @@ fn dispatch(command: &args::Command) -> i32 {
         args::Command::Doctor { json } => doctor::run(*json),
         args::Command::Volume(volume) => commands::volume(volume),
         args::Command::NotImplemented { product } => commands::not_implemented(*product),
+        // 隐藏子命令（D-041）：daemon 的测量 worker。参数与退出码都来自 khaen-measure，
+        // CLI 只做转发；它不在产品命令表里，也不打印任何"成功"。
+        args::Command::MeasureWorker { argv } => measure_worker::run(argv),
         args::Command::Dev(dev) => dev::run(dev),
     }
 }

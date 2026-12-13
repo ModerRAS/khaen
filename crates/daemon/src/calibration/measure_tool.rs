@@ -21,12 +21,22 @@
 //! # 两个实现与选择
 //!
 //! - `FakeMeasure`：测试/嵌入用，确定性生成合法 WAV + 回执（不碰设备）；
-//! - `ExternalTool`：真实用，按配置程序（默认 `khaen-measure`，可被环境变量覆盖）执行
-//!   `measure` 子命令；**不经过 khaen-sound、不做时间窗/配额判断**（时间窗只是开发期在
-//!   设备上手动测试的纪律，不是产品功能；生产授权就是"用户在界面上点了开始校准"）。
+//! - `ExternalTool`：真实用，默认调用**发布件里的同一个 `khaen` 二进制**的隐藏子命令
+//!   （`<khaen-bin>/khaen measure-worker measure …`，D-040/D-041：不新增第 4 个可执行，
+//!   也不 shell out 已不再分发的 `khaen-measure`）；**不做时间窗/配额判断**（时间窗只是
+//!   开发期在设备上手动测试的纪律，不是产品功能；生产授权就是"用户在界面上点了开始校准"）。
 //! - 选择：`parse_tool_selection`（`KHAEN_CAL_MEASURE_TOOL=fake|external`，默认
-//!   external；`KHAEN_CAL_MEASURE_PROGRAM` 覆盖程序；`KHAEN_CAL_MEASURE_RT_HOST_UNIT`
-//!   覆盖停/启的 systemd 单元名，`off` 表示不管理 rt-host）。
+//!   external；`KHAEN_CAL_MEASURE_PROGRAM` 覆盖程序——显式覆盖时**不加**隐藏子命令，
+//!   保持老部署/测试里"程序自己吃 `measure` 子命令"的旧用法；
+//!   `KHAEN_CAL_MEASURE_RT_HOST_UNIT` 覆盖停/启的 systemd 单元名，`off` 表示不管理 rt-host）。
+//!
+//! # 尚未落地的一段（如实写在这里，不许在文档里假装能测）
+//!
+//! worker 那一侧目前只有 `khaen-measure` 的既有子命令（`plan`/`gate`/`snapshot`/`run`），
+//! **没有**本模块调用的 `measure --project … --output-dir … --json` 契约，也没有
+//! `tool-receipt.json` 回执；`khaen-measure` 的真测量出口还要 spawn `khaen-sound`（发布件里
+//! 没有）。因此本模块的默认调用目前会拿到 worker 的"未知子命令"失败（退出码 2）——这是
+//! 真实测量实现与 worker 参数契约尚未裁决的缺口，不是配置问题；daemon 不会伪造测量数据。
 //!
 //! # RT 线程边界
 //!
@@ -53,14 +63,24 @@ pub const MEASUREMENT_CAPTURE_DIR: &str = "capture";
 pub const E_MEASURE_TOOL: &str = "E_MEASURE_TOOL";
 /// 环境变量：选择适配器（`fake` | `external`；默认 `external`）。
 pub const TOOL_ENV: &str = "KHAEN_CAL_MEASURE_TOOL";
-/// 环境变量：真实测量工具的路径/程序名（默认 `khaen-measure`）。
+/// 环境变量：覆盖真实测量**程序**。
+///
+/// 显式给出时按旧用法处理：程序自己吃 `measure …`，**不加**隐藏子命令
+/// （兼容老部署、把工具装到别处的设备、以及测试脚本）。
 pub const PROGRAM_ENV: &str = "KHAEN_CAL_MEASURE_PROGRAM";
 /// 环境变量：调用工具前后停/启的 rt-host systemd 单元（`off` = 不管理）。
 pub const RT_HOST_UNIT_ENV: &str = "KHAEN_CAL_MEASURE_RT_HOST_UNIT";
 /// 默认 rt-host systemd 单元名（与 deploy/khaen-rt-host.service 一致）。
 pub const DEFAULT_RT_HOST_UNIT: &str = "khaen-rt-host";
-/// 默认真实测量工具程序名。
-pub const DEFAULT_PROGRAM: &str = "khaen-measure";
+/// 发布件里的默认程序名：与 daemon 同目录的 `khaen`（找不到就退回 PATH 里的 `khaen`）。
+///
+/// D-040/D-041：测量 worker 是同一个 `khaen` 二进制的隐藏子命令，不是第 4 个可执行，
+/// 也不是单独分发的 `khaen-measure`（后者自 D-040 起不再随发布件提供）。
+pub const DEFAULT_PROGRAM: &str = "khaen";
+/// worker 的隐藏子命令名（与 `crates/cli` 的 `MEASURE_WORKER_SUBCOMMAND` 同一口径）。
+///
+/// 改名会让发布件里的测量 job 找不到 worker：两边是同一条约定，必须一起改。
+pub const MEASURE_WORKER_SUBCOMMAND: &str = "measure-worker";
 /// 工具回执文件大小上限（只含元数据；WAV 单独按 byte 校验）。
 pub const MAX_TOOL_RECEIPT_BYTES: u64 = 1024 * 1024;
 /// 默认工具执行超时（扫频 + 录回；真实工具自己有更细的超时）。
@@ -397,24 +417,85 @@ impl MeasureTool for FakeMeasure {
     }
 }
 
-/// 真实测量工具（默认 `khaen-measure`，可配置）：工具运行期间独占设备。
+/// 发布件默认程序：与 daemon 同目录的 `khaen`；找不到就退回 PATH 里的 `khaen`。
 ///
-/// 调用序列：停 rt-host（`RtHostLifecycle::suspend`）-> 执行工具 `measure` 子命令 ->
+/// 为什么先看同目录：发布件 `/opt/khaen/current/bin/` 里 `khaen-daemon` 与 `khaen` 并排，
+/// 而 PATH 可能指向另一份（开发机、旧版本、用户自己装的），同目录是唯一确定的那个。
+pub fn default_program() -> String {
+    program_near_exe(std::env::current_exe().ok().as_deref())
+}
+
+/// 纯函数版：`exe`（daemon 自己的路径）的同级有没有 `khaen`；有就用绝对路径，否则交给 PATH。
+fn program_near_exe(exe: Option<&Path>) -> String {
+    let Some(dir) = exe.and_then(Path::parent) else {
+        return DEFAULT_PROGRAM.to_string();
+    };
+    let candidate = dir.join(format!("{DEFAULT_PROGRAM}{}", std::env::consts::EXE_SUFFIX));
+    if is_executable_file(&candidate) {
+        candidate.display().to_string()
+    } else {
+        DEFAULT_PROGRAM.to_string()
+    }
+}
+
+/// 文件存在且可执行（Windows 上按扩展名判定，见 `file_name` 已带 `EXE_SUFFIX`）。
+///
+/// 与 `crates/cli/src/dev.rs` 找同目录工具的口径一致：发布件的可执行位丢了要能发现。
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// 真实测量 worker（默认 `khaen measure-worker`，可配置）：工具运行期间独占设备。
+///
+/// 调用序列：停 rt-host（`RtHostLifecycle::suspend`）-> 执行 worker 的 `measure` 子命令 ->
 /// 启回 rt-host（`RtHostLifecycle::resume`；工具失败也一定尝试启回，失败如实报）。
-/// 工具负责在 `--output-dir` 下写 WAV 与 `tool-receipt.json`；daemon 只认文件。
+/// worker 负责在 `--output-dir` 下写 WAV 与 `tool-receipt.json`；daemon 只认文件。
+///
+/// 两种调用形状（默认 + 兼容开关）：
+/// - **发布件默认**（`program` = 同目录 `khaen`，`subcommand` = `Some(measure-worker)`）：
+///   `<khaen-bin>/khaen measure-worker measure …`——同一个 `khaen` 二进制的第二个角色；
+/// - **显式覆盖**（`KHAEN_CAL_MEASURE_PROGRAM=…`）：`<程序> measure …`，**不加**子命令，
+///   保持老部署/测试脚本的旧用法。
 pub struct ExternalTool {
     program: String,
+    /// `Some(MEASURE_WORKER_SUBCOMMAND)` = 发布件默认调用；`None` = 显式覆盖（旧契约）。
+    subcommand: Option<&'static str>,
     timeout: Duration,
     rt_host: Arc<dyn RtHostLifecycle>,
 }
 
 impl ExternalTool {
-    /// 默认：systemd 管理 `khaen-rt-host`。
+    /// 显式程序（旧契约：程序直接吃 `measure …`，不加隐藏子命令）。
+    ///
+    /// 给显式配置与测试用；发布件默认走 [`ExternalTool::worker`]。
     pub fn new(program: impl Into<String>) -> Self {
         Self {
             program: program.into(),
+            subcommand: None,
             timeout: DEFAULT_TOOL_TIMEOUT,
             rt_host: Arc::new(SystemdRtHostLifecycle::new(DEFAULT_RT_HOST_UNIT)),
+        }
+    }
+
+    /// 发布件默认：同目录的 `khaen` + 隐藏子命令 `measure-worker`（D-041）。
+    pub fn worker() -> Self {
+        Self {
+            subcommand: Some(MEASURE_WORKER_SUBCOMMAND),
+            ..Self::new(default_program())
         }
     }
 
@@ -431,16 +512,14 @@ impl ExternalTool {
     }
 
     /// 从环境变量构造（`KHAEN_CAL_MEASURE_PROGRAM` / `KHAEN_CAL_MEASURE_RT_HOST_UNIT`）。
+    ///
+    /// `program` 为 `None`/空 = 发布件默认（同目录 `khaen` + `measure-worker`）；
+    /// 显式值 = 覆盖程序且**不加**子命令（旧用法，兼容老部署与测试脚本）。
     pub fn from_env(program: Option<&str>, rt_host_unit: Option<&str>) -> Self {
-        let program = program
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or(DEFAULT_PROGRAM)
-            .to_string();
-        let mut tool = ExternalTool {
-            program,
-            timeout: DEFAULT_TOOL_TIMEOUT,
-            rt_host: Arc::new(NoopRtHostLifecycle),
+        let explicit = program.map(str::trim).filter(|value| !value.is_empty());
+        let mut tool = match explicit {
+            Some(program) => ExternalTool::new(program),
+            None => ExternalTool::worker(),
         };
         match rt_host_unit.map(str::trim) {
             None | Some("") => {
@@ -458,8 +537,29 @@ impl ExternalTool {
         tool
     }
 
+    /// 人读调用标签（错误信息里点名「到底跑了什么」）。
+    fn invocation(&self) -> String {
+        match self.subcommand {
+            Some(subcommand) => format!("{} {subcommand}", self.program),
+            None => self.program.clone(),
+        }
+    }
+
+    /// 启动失败时的固定措辞：点名发布件里的真实形状（`<dir>/khaen measure-worker`），
+    /// 而不是让用户去找已经不再分发的 `khaen-measure`。
+    fn cannot_execute(&self, error: &std::io::Error) -> MeasureError {
+        MeasureError::tool(format!(
+            "measurement worker {:?} cannot be executed: {error}; in a published install the worker is <khaen-bin-dir>/khaen {MEASURE_WORKER_SUBCOMMAND} next to khaen-daemon ({PROGRAM_ENV} overrides the program only, and then no worker subcommand is added)",
+            self.invocation()
+        ))
+    }
+
     fn command(&self, request: &MeasureRequest) -> Command {
         let mut command = Command::new(&self.program);
+        if let Some(subcommand) = self.subcommand {
+            // D-041：发布件里 worker 是 `khaen` 的隐藏子命令，必须拼在最前面。
+            command.arg(subcommand);
+        }
         command.arg("measure");
         command.arg("--project").arg(&request.project);
         command.arg("--output-dir").arg(&request.measurement_dir);
@@ -489,28 +589,26 @@ impl ExternalTool {
     }
 
     fn run_tool(&self, request: &MeasureRequest) -> Result<(), MeasureError> {
-        let mut child = self.command(request).spawn().map_err(|error| {
-            MeasureError::tool(format!(
-                "measurement tool {:?} cannot be executed: {error} (set {PROGRAM_ENV} to the khaen-measure binary)",
-                self.program
-            ))
-        })?;
+        let mut child = self
+            .command(request)
+            .spawn()
+            .map_err(|error| self.cannot_execute(&error))?;
         let deadline = Instant::now() + self.timeout;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     let output = child.wait_with_output().map_err(|error| {
                         MeasureError::tool(format!(
-                            "measurement tool {:?} finished but its output cannot be collected: {error}",
-                            self.program
+                            "measurement worker {:?} finished but its output cannot be collected: {error}",
+                            self.invocation()
                         ))
                     })?;
                     if status.success() {
                         return Ok(());
                     }
                     return Err(MeasureError::tool(format!(
-                        "measurement tool {:?} failed ({}): {}",
-                        self.program,
+                        "measurement worker {:?} failed ({}): {}",
+                        self.invocation(),
                         status,
                         String::from_utf8_lossy(&output.stderr).trim()
                     )));
@@ -520,16 +618,16 @@ impl ExternalTool {
                         let _ = child.kill();
                         let _ = child.wait();
                         return Err(MeasureError::tool(format!(
-                            "measurement tool {:?} did not finish within {:?}; it was killed and no measurement is recorded",
-                            self.program, self.timeout
+                            "measurement worker {:?} did not finish within {:?}; it was killed and no measurement is recorded",
+                            self.invocation(), self.timeout
                         )));
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 Err(error) => {
                     return Err(MeasureError::tool(format!(
-                        "measurement tool {:?} cannot be observed: {error}",
-                        self.program
+                        "measurement worker {:?} cannot be observed: {error}",
+                        self.invocation()
                     )))
                 }
             }
@@ -545,7 +643,7 @@ impl MeasureTool for ExternalTool {
     fn measure(&self, request: &MeasureRequest) -> Result<(), MeasureError> {
         if !request.audible {
             return Err(MeasureError::tool(
-                "measurement tool refuses an unauthorized run: request.audible must be true (P08)",
+                "measurement worker refuses an unauthorized run: request.audible must be true (P08)",
             ));
         }
         self.rt_host.suspend()?;
@@ -571,17 +669,20 @@ impl MeasureTool for ExternalTool {
 pub enum ToolSelection {
     /// 测试用假工具。
     Fake,
-    /// 真实外部工具（程序可配置）。
+    /// 真实外部程序。
     External {
-        /// 程序路径/名（默认 `khaen-measure`）。
-        program: String,
+        /// `KHAEN_CAL_MEASURE_PROGRAM` 的显式程序；`None` = 发布件默认
+        /// （同目录 `khaen` + 隐藏子命令 `measure-worker`）。
+        program: Option<String>,
     },
 }
 
 /// 解析适配器选择（纯函数；测试不读进程环境）。
 ///
-/// - 缺省/空/external：真实工具；
+/// - 缺省/空/external：真实 worker；
 /// - fake：测试用假工具（显式选择才会用；生产配置误写 fake 是显式意图）；
+/// - `program` 为 `None`/空：发布件默认（`<同目录>/khaen measure-worker`）；显式值：覆盖
+///   程序（**不加**子命令，保持旧用法）；
 /// - 其他值：拒绝（fail-closed，不静默降级）。
 pub fn parse_tool_selection(
     tool: Option<&str>,
@@ -590,8 +691,7 @@ pub fn parse_tool_selection(
     let program = program
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .unwrap_or(DEFAULT_PROGRAM)
-        .to_string();
+        .map(str::to_string);
     match tool
         .map(str::trim)
         .map(str::to_ascii_lowercase)
@@ -615,7 +715,7 @@ pub fn tool_from_env() -> Result<Arc<dyn MeasureTool>, String> {
     {
         ToolSelection::Fake => Ok(FakeMeasure::new()),
         ToolSelection::External { program } => Ok(Arc::new(ExternalTool::from_env(
-            Some(&program),
+            program.as_deref(),
             unit.as_deref(),
         ))),
     }
@@ -819,25 +919,39 @@ fn unix_now() -> u64 {
 mod tests {
     use super::*;
 
+    fn request() -> MeasureRequest {
+        MeasureRequest {
+            project: "p1".to_string(),
+            measurement_dir: std::env::temp_dir().join("khaen-measure-worker"),
+            channels: Some(vec![0, 2]),
+            level_dbfs: Some(-30.0),
+            sample_rate_hz: Some(48_000),
+            audible: true,
+        }
+    }
+
+    fn args_of(tool: &ExternalTool) -> Vec<String> {
+        tool.command(&request())
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
     #[test]
-    fn tool_selection_is_strict_and_defaults_to_the_external_tool() {
+    fn tool_selection_is_strict_and_defaults_to_the_external_worker() {
         assert_eq!(
             parse_tool_selection(None, None).expect("default selection"),
-            ToolSelection::External {
-                program: DEFAULT_PROGRAM.to_string()
-            }
+            ToolSelection::External { program: None }
         );
         assert_eq!(
-            parse_tool_selection(Some(""), Some("")).expect("empty defaults"),
-            ToolSelection::External {
-                program: DEFAULT_PROGRAM.to_string()
-            }
+            parse_tool_selection(Some(""), Some("  ")).expect("empty defaults"),
+            ToolSelection::External { program: None }
         );
         assert_eq!(
-            parse_tool_selection(Some("EXTERNAL"), Some("/opt/khaen/bin/khaen-measure"))
+            parse_tool_selection(Some("EXTERNAL"), Some("/opt/khaen/bin/legacy-measure"))
                 .expect("explicit external"),
             ToolSelection::External {
-                program: "/opt/khaen/bin/khaen-measure".to_string()
+                program: Some("/opt/khaen/bin/legacy-measure".to_string())
             }
         );
         assert_eq!(
@@ -848,6 +962,104 @@ mod tests {
         let error = parse_tool_selection(Some("sandbox"), None).expect_err("unknown selection");
         assert_eq!(error.code, E_MEASURE_TOOL);
         assert!(error.message.contains(TOOL_ENV), "{}", error.message);
+    }
+
+    /// 发布件默认调用：`<同目录>/khaen measure-worker measure …`（D-041）。
+    ///
+    /// 断言的是 daemon 真正拼出来的 argv（不是常量）：子命令在最前面、原来的
+    /// `measure --project/--output-dir/… --json` 形状一个都不许动。
+    #[test]
+    fn default_invocation_is_the_hidden_measure_worker_of_khaen() {
+        let tool = ExternalTool::from_env(None, Some("off"));
+        assert_eq!(tool.subcommand, Some(MEASURE_WORKER_SUBCOMMAND));
+        let args = args_of(&tool);
+        assert_eq!(
+            args.first().map(String::as_str),
+            Some(MEASURE_WORKER_SUBCOMMAND)
+        );
+        assert_eq!(args.get(1).map(String::as_str), Some("measure"));
+        assert_eq!(args.get(2).map(String::as_str), Some("--project"));
+        assert_eq!(args.get(3).map(String::as_str), Some("p1"));
+        assert!(args.contains(&"--output-dir".to_string()));
+        assert!(args.contains(&"--audible".to_string()));
+        assert!(args.contains(&"--channels".to_string()));
+        assert!(args.contains(&"--level-dbfs".to_string()));
+        assert!(args.contains(&"--sample-rate-hz".to_string()));
+        assert_eq!(args.last().map(String::as_str), Some("--json"));
+        assert_eq!(
+            tool.invocation(),
+            format!("{} {MEASURE_WORKER_SUBCOMMAND}", tool.program)
+        );
+    }
+
+    /// 默认程序解析：同目录有 `khaen` 就用它的绝对路径，否则退回 PATH 里的 `khaen`。
+    #[test]
+    fn default_program_prefers_the_khaen_binary_next_to_the_daemon() {
+        let dir = std::env::temp_dir().join(format!(
+            "khaen-measure-worker-program-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let daemon = dir.join(format!("khaen-daemon{}", std::env::consts::EXE_SUFFIX));
+        // 同目录没有 khaen -> 退回 PATH 里同名程序（交给 OS 解析）。
+        assert_eq!(program_near_exe(Some(&daemon)), DEFAULT_PROGRAM);
+        assert_eq!(program_near_exe(None), DEFAULT_PROGRAM);
+        // 同目录有 khaen -> 用绝对路径（发布件布局：两个二进制并排）。
+        let khaen = dir.join(format!("khaen{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&khaen, b"stub").expect("write stub khaen");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&khaen, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub khaen");
+        }
+        assert_eq!(program_near_exe(Some(&daemon)), khaen.display().to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 显式 `KHAEN_CAL_MEASURE_PROGRAM`：用给的程序，**不加**隐藏子命令（旧用法兼容）。
+    #[test]
+    fn explicit_program_keeps_the_legacy_invocation() {
+        let tool = ExternalTool::from_env(Some("/opt/khaen/bin/legacy-measure"), Some("off"));
+        assert_eq!(tool.subcommand, None);
+        assert_eq!(tool.program, "/opt/khaen/bin/legacy-measure");
+        let args = args_of(&tool);
+        assert_eq!(args.first().map(String::as_str), Some("measure"));
+        assert!(!args.iter().any(|arg| arg == MEASURE_WORKER_SUBCOMMAND));
+        assert_eq!(tool.invocation(), "/opt/khaen/bin/legacy-measure");
+    }
+
+    /// 程序不存在时的错误要点名发布件的真实形状（`<dir>/khaen measure-worker`），
+    /// 而不是让用户去装已经不再分发的 `khaen-measure`。
+    #[test]
+    fn spawn_failure_names_the_published_worker_path() {
+        let not_found = || std::io::Error::new(std::io::ErrorKind::NotFound, "boom");
+        let tool = ExternalTool::from_env(None, Some("off"));
+        let error = tool.cannot_execute(&not_found());
+        assert_eq!(error.code, E_MEASURE_TOOL);
+        assert!(
+            error
+                .message
+                .contains("<khaen-bin-dir>/khaen measure-worker"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains(PROGRAM_ENV), "{}", error.message);
+        // 显式覆盖时调用标签是覆盖后的程序，但提示里仍然给出发布件形状。
+        let explicit = ExternalTool::from_env(Some("vendor-measure"), Some("off"));
+        let error = explicit.cannot_execute(&not_found());
+        assert!(
+            error.message.contains("\"vendor-measure\""),
+            "{}",
+            error.message
+        );
+        assert!(
+            error
+                .message
+                .contains("<khaen-bin-dir>/khaen measure-worker"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]

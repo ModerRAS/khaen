@@ -468,6 +468,7 @@ dependencies = [
 name = "khaen-cli"
 version = "0.2.20"
 dependencies = [
+ "khaen-measure",
  "khaen-sound",
  "serde_json",
 ]
