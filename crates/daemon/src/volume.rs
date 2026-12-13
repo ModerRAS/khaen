@@ -449,20 +449,20 @@ fn apply_volume(state: &DaemonState, request: VolumeRequest) -> Response {
             (StatusCode::OK, Json(body)).into_response()
         }
         VolumeRequest::SetMuted(muted) => {
-            let reply = link.call(json!({ "op": "mute", "mute": muted }));
-            let receipt = match reply {
-                Ok(WireReply::Success(body)) => body,
-                Ok(WireReply::Failure { code, body, .. }) => {
-                    return (crate::http_status(&code), Json(body)).into_response();
-                }
-                Err(error) => {
-                    return (StatusCode::SERVICE_UNAVAILABLE, Json(error.to_json()))
-                        .into_response();
-                }
+            // T47：与 POST /api/mute 走**同一条**处理（设备健康门 + 陈旧锁存清理 + 审计 + 落盘），
+            // 只是 source 用本端点的真实入口。解除静音而设备不健康时返回
+            // 409 E_MUTE_BLOCKED_BY_DEVICE 且**不发任何 mute 请求**。
+            let outcome = match crate::send_user_mute(state, muted, "user:/api/volume") {
+                Ok(outcome) => outcome,
+                Err(response) => return response.into_response(),
             };
-            // T42：静音开关的**用户意图**持久化（rt-host 重启后由 crate::mute_restore 恢复；
-            // rt-host 自己的 KHAEN_START_MUTED 启动静音仍是 fail-closed 基线，不受影响）。
-            let (persisted, persist_reason) = crate::persist_desired_mute(state, muted);
+            let crate::UserMuteOutcome {
+                receipt,
+                persisted,
+                persist_reason,
+                latch_note,
+                ..
+            } = outcome;
             let readback = read_volume_confirming(state, None, Some(muted));
             let body = json!({
                 "ok": true,
@@ -478,6 +478,8 @@ fn apply_volume(state: &DaemonState, request: VolumeRequest) -> Response {
                 "persisted": persisted,
                 "persist_reason": persist_reason,
                 "persisted_db": readback["persisted_db"],
+                // T47（加法字段）：解除静音顺带清掉的陈旧安全锁存（null = 没清）。
+                "latch_cleared": latch_note,
                 "reasons": readback["reasons"].clone(),
             });
             (StatusCode::OK, Json(body)).into_response()

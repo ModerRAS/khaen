@@ -25,6 +25,7 @@ use khaen_daemon::auth::{AuthConfig, SESSION_COOKIE};
 use khaen_daemon::calibration::service::CalibrationService;
 use khaen_daemon::host_link::{HostLink, HostLinkConfig, Transport};
 use khaen_daemon::motu::MotuControl;
+use khaen_daemon::mute_audit::MuteAudit;
 use khaen_daemon::speaker_test::SpeakerTestRuntime;
 use khaen_daemon::system::{BuildInfo, RestartPolicy, SystemProbe};
 use khaen_daemon::{router, DaemonState};
@@ -204,6 +205,48 @@ pub async fn spawn_with_link(link: Arc<HostLink>, rt_status_file: Option<PathBuf
     let dir = Arc::new(TempStateDir::new("host-link"));
     let mut server = spawn_at_with_link(dir.path(), link, rt_status_file).await;
     server.owned_dir = Some(Arc::clone(&dir));
+    server.session = Some(bootstrap_session(&server).await);
+    server
+}
+
+/// 临时状态目录 + 注入控制通道 + 注入设备监督器与静音审计（T47；自动登录）。
+///
+/// 为什么单独一个入口：解除静音要先过**设备健康门**（会读设备监督器与 rt-host 自报状态），
+/// 测试必须能塞一份“设备在总线上但锁存已经陈旧”的真实监督器，以及一件可注入的审计 sink。
+pub async fn spawn_with_device(
+    link: Arc<HostLink>,
+    monitor: khaen_daemon::DeviceMonitor,
+    audit: MuteAudit,
+) -> TestServer {
+    let dir = Arc::new(TempStateDir::new("device-mute-audit"));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let state = DaemonState::new_with_auth(
+        EngineConfig::default(),
+        AuthConfig::for_tests(dir.path().to_path_buf()),
+    )
+    .expect("daemon state")
+    .with_bind(addr)
+    .with_rt_status_file(dir.path().join("rt-host-status.json"))
+    .with_host_link(link)
+    .with_device(monitor)
+    .with_mute_audit(audit)
+    .with_motu(default_test_motu())
+    // 出声门禁一律注入「永远允许」：真实门禁按墙钟判时段，测试会随机红。
+    .with_sound_gate(Arc::new(khaen_daemon::speaker_test::AlwaysAllowGate));
+    let state = Arc::new(state);
+    let app = router(Arc::clone(&state)).into_make_service_with_connect_info::<SocketAddr>();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let mut server = TestServer {
+        addr: addr.to_string(),
+        state,
+        state_dir: dir.path().to_path_buf(),
+        session: None,
+        handle,
+        owned_dir: Some(Arc::clone(&dir)),
+    };
     server.session = Some(bootstrap_session(&server).await);
     server
 }
@@ -487,6 +530,57 @@ async fn spawn_custom_with_speaker_test(
     }
     // 出声门禁一律注入「永远允许」：真实门禁按墙钟判时段，测试会随机红。
     state = state.with_sound_gate(Arc::new(khaen_daemon::speaker_test::AlwaysAllowGate));
+    let state = Arc::new(state);
+    let app = router(Arc::clone(&state)).into_make_service_with_connect_info::<SocketAddr>();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    TestServer {
+        addr: addr.to_string(),
+        state,
+        state_dir: state_dir.to_path_buf(),
+        session: None,
+        handle,
+        owned_dir: None,
+    }
+}
+
+/// 一键自动更新（T48）：注入构建版本与已装配好的更新中心（假更新源/假执行器/假磁盘，绝不真装），
+/// 自动 setup/login。
+///
+/// 为什么在这里注入：更新中心与 daemon 状态同生命周期，且 job 线程/启动对账都要它的 Arc；
+/// 测试必须能替换传输/执行器/磁盘探针，才能在不断网、不落设备文件的前提下覆盖全部路径。
+pub async fn spawn_with_update(
+    build: BuildInfo,
+    hub: Arc<khaen_daemon::update::UpdateHub>,
+) -> TestServer {
+    let dir = Arc::new(TempStateDir::new("update"));
+    let mut server = spawn_at_with_update(dir.path(), build, hub).await;
+    server.owned_dir = Some(Arc::clone(&dir));
+    server.session = Some(bootstrap_session(&server).await);
+    server
+}
+
+/// 同 spawn_with_update，但不自动登录。
+pub async fn spawn_at_with_update(
+    state_dir: &Path,
+    build: BuildInfo,
+    hub: Arc<khaen_daemon::update::UpdateHub>,
+) -> TestServer {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let state = DaemonState::new_with_auth(
+        EngineConfig::default(),
+        AuthConfig::for_tests(state_dir.to_path_buf()),
+    )
+    .expect("daemon state")
+    .with_bind(addr)
+    .with_rt_status_file(state_dir.join("rt-host-status.json"))
+    .with_host_link(process_link())
+    .with_motu(default_test_motu())
+    .with_build_info(build)
+    .with_update_hub(hub)
+    .with_sound_gate(Arc::new(khaen_daemon::speaker_test::AlwaysAllowGate));
     let state = Arc::new(state);
     let app = router(Arc::clone(&state)).into_make_service_with_connect_info::<SocketAddr>();
     let handle = tokio::spawn(async move {

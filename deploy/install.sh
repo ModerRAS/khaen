@@ -130,10 +130,15 @@ if [[ -f "${TARGET_DIR}/deploy/${UNIT}" ]]; then
   install -m 0644 "${TARGET_DIR}/deploy/${UNIT}" "/etc/systemd/system/${UNIT}"
   systemctl daemon-reload
 fi
-# 数据面 unit 只安装、不启用、不启动：出声需要窗口与明确许可（部署规则见工作区 AGENTS.md）。
+# 数据面 unit：安装 + **enable（开机自启）**，但**不 start**（出声需要窗口与明确许可）。
+#
+# 为什么必须 enable（T47，2026-12-13 用户实测）：家用产品断电/重启后引擎必须自己起来。
+# 只装不启用时，重启后只有控制面在跑：网页能开、设备在线，但数据面永远不启动——
+# 用户听到的是静音，而且只能靠人工 systemctl start 救回来。
 if [[ -f "${TARGET_DIR}/deploy/${UNIT_RT}" ]]; then
   install -m 0644 "${TARGET_DIR}/deploy/${UNIT_RT}" "/etc/systemd/system/${UNIT_RT}"
   systemctl daemon-reload
+  systemctl enable "${UNIT_RT}"
 fi
 
 echo "==> install env examples (never overwrite existing)"
@@ -155,8 +160,9 @@ if [[ "${RESTART}" -eq 1 ]]; then
 fi
 
 if systemctl cat "${UNIT_RT}" >/dev/null 2>&1; then
-  echo "note: ${UNIT_RT} installed but NOT enabled/started; it takes the ALSA device exclusively."
-  echo "      start it only in an approved sound window: sudo systemctl start ${UNIT_RT}"
+  echo "note: ${UNIT_RT} is enabled (it starts automatically after a machine reboot) but NOT started now;"
+  echo "      it takes the ALSA device exclusively. Start it only in an approved sound window:"
+  echo "      sudo systemctl start ${UNIT_RT}"
 fi
 
 echo "installed ${VERSION} -> ${CURRENT}"

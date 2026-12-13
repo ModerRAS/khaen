@@ -345,6 +345,20 @@ strays_from_scan() {
   done <<< "${scan}"
 }
 
+# systemctl is-enabled 的结论归类（T47）：只有 "enabled" 才真的会开机自启。
+#
+# 为什么要归类而不是字符串比较：is-enabled 的输出去掉换行/空格后还有一堆取值
+# （disabled/enabled-runtime/static/masked/indirect/...），直接 grep "enabled" 会把
+# enabled-runtime（只到本次关机）误判成通过——而真实断电重启后正是它不会启动。
+unit_enable_verdict() {
+  case "$(printf '%s' "${1:-}" | tr -d '[:space:]')" in
+    enabled) printf 'ok' ;;
+    enabled-runtime) printf 'runtime_only' ;;
+    "") printf 'unknown' ;;
+    *) printf 'not_enabled' ;;
+  esac
+}
+
 # ---------------- 自检（--self-test：不连设备） ----------------
 # 为什么要有：本脚本的判据全靠下面这些解析函数，它们平时只在真机上跑到；没有自检的话
 # 「解析错了」和「设备坏了」分不开，而且没人能在 CI 里验证门禁脚本本身。
@@ -440,6 +454,18 @@ self_test() {
     '1696835 1614591'
   eq 'strays 全是主进程 -> 空串' \
     "$(strays_from_scan '1696835|1797109816|/opt/khaen/releases/0.2.15/bin/khaen-daemon|/opt/khaen/current/bin/khaen-daemon' '1696835')" ''
+
+  # --- E（T47 回归样本）：rt-host 必须真的开机自启。is-enabled 的取值要归类，
+  # 不能拿 grep "enabled" 判——enabled-runtime 只到本次关机，真实断电重启后没有引擎。
+  eq 'is-enabled enabled'       "$(unit_enable_verdict 'enabled')"            'ok'
+  eq 'is-enabled 带换行空格'    "$(unit_enable_verdict $' enabled\n')"     'ok'
+  eq 'is-enabled enabled-runtime（只到关机，不算通过）' \
+    "$(unit_enable_verdict 'enabled-runtime')" 'runtime_only'
+  eq 'is-enabled disabled'      "$(unit_enable_verdict 'disabled')"          'not_enabled'
+  eq 'is-enabled static'        "$(unit_enable_verdict 'static')"            'not_enabled'
+  eq 'is-enabled masked'        "$(unit_enable_verdict 'masked')"            'not_enabled'
+  eq 'is-enabled 读不到（空串）' "$(unit_enable_verdict '')"                  'unknown'
+  eq 'is-enabled 未知取值按不通过' "$(unit_enable_verdict 'weird-value')"     'not_enabled'
 
   # --- D：ssh 重试计划（3 次尝试、间隔 2/5/10 秒）。设备实测的一次 Connection closed 靠这个恢复。
   eq 'ssh 总尝试次数'        "${SSH_ATTEMPTS}" '3'
@@ -670,6 +696,33 @@ for name in khaen-daemon khaen-rt-host; do
     warn "${name}: 游离进程 pid=${s_pid} exe=${s_exe} 起始=${s_txt} args=${s_args:-<空>}（不是 systemd 主进程，别让它被当成服务；确认后清理）"
   done <<< "${stray_list}"
 done
+
+# ---------------------------------------------------------------------------
+# rt-host 开机自启（T47）：装了但没 enable 的现场，真实断电/重启后数据面根本不会起来
+# —— 控制面在跑、网页能开、用户听到的却是静音（2026-12-13 用户实测，只能靠 restart 救回来）。
+# 判据：systemctl is-enabled 必须是 enabled（enabled-runtime 只到本次关机，不算）。
+# ---------------------------------------------------------------------------
+section '3b/7 rt-host 开机自启：systemctl is-enabled == enabled'
+rt_load_state="$(remote "systemctl show -p LoadState --value khaen-rt-host.service 2>/dev/null" 2>/dev/null | tr -d '[:space:]')"
+if [[ "${rt_load_state}" != "loaded" ]]; then
+  bad "khaen-rt-host.service 没有加载（LoadState=${rt_load_state:-读不到}）：unit 没装，断电重启后没有引擎、没有声音 —— 先跑 deploy/install.sh"
+else
+  rt_enabled="$(remote "systemctl is-enabled khaen-rt-host.service 2>/dev/null" 2>/dev/null)"
+  case "$(unit_enable_verdict "${rt_enabled}")" in
+    ok)
+      ok "rt-host 开机自启：systemctl is-enabled khaen-rt-host = enabled（断电重启后引擎会自己起来）"
+      ;;
+    runtime_only)
+      bad "rt-host 只 enable 到本次关机（is-enabled=enabled-runtime）：真实断电/重启后数据面不会启动，用户听到的是静音 —— 重跑 deploy/install.sh（它现在会 systemctl enable）"
+      ;;
+    unknown)
+      bad "读不到 rt-host 的 enabled 状态（ssh/systemd 异常）：无法证明重启后引擎会起来"
+      ;;
+    *)
+      bad "rt-host 没有开机自启（is-enabled=${rt_enabled:-空}）：装好但没 enable，真实断电/重启后数据面不会启动、没有声音 —— 重跑 deploy/install.sh（它现在会 systemctl enable）"
+      ;;
+  esac
+fi
 
 # ============================================================
 section '4/7 /healthz：2xx 且 version == 期望版本'

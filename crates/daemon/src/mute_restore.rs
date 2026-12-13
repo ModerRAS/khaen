@@ -5,8 +5,17 @@
 //! rt-host 每次启动都是 **fail-closed 静音**（KHAEN_START_MUTED=1，安全设计，本任务不动）。
 //! 方案看门狗（crate::plan_watch）已经在 1 s 内把方案重推回去，但**没人恢复静音开关**：
 //! 用户装完新版 / systemctl restart khaen-rt-host 之后听到的是静音，得自己去网页点“取消静音”。
-//! 本模块把“用户期望的静音状态”持久化，并在引擎恢复到位之后按它恢复；用户从没表过态时
-//! 保持 fail-closed 静音（不猜、不自动解除）。
+//!
+//! T47（2026-12-13 现场）按用户原话改成**最简单的一层**：
+//!
+//! > 「直接把是否静音写到配置里，到下一次启动的时候直接读」
+//!
+//! 也就是：`model.json` 的 `desired_mute` 就是"静音开关"本身（**只有一个字段**，不再另存一份
+//! “上次观测到的状态”）。用户动作（`POST /api/mute`、`PUT /api/volume {muted}`）写它；
+//! 引擎（重新）起来后过方案门 + 安全门**按配置值恢复**：配置 `true` 保持静音、零请求；
+//! 配置 `false` 发 unmute。**配置缺失**（老版本升级上来从没写过）→ 默认 `false`（有声音），
+//! 状态里标 `restore_basis="default"`，不把默认值写回配置（不伪造用户意图）。
+//! 保护性静音 / 校准静音 / commit_mode 引起的静音**一律不写**这个字段（那是运行态，不是开关）。
 //!
 //! # 备选与被否掉的做法
 //!
@@ -32,11 +41,11 @@
 //!    graph_id 也等于 plan_watch.desired_graph_id（看门狗的结论最多 1 s 旧，rt-host 刚又重启时
 //!    只看它会漏判）；rt-host 重启 -> 看门狗重推（<1 s）-> 下一轮本看门狗两处都对上 ->
 //!    才允许解除静音。
-//! 3. **按用户意图幂等下发**：期望“未静音”就发 mute=false，并核对回执（mute 字段）
+//! 3. **按开关幂等下发**：开关是 `false`（要出声）就发 mute=false，并核对回执（mute 字段）
 //!    与块边界后的回读；失败有限次重试（默认 3 次），仍失败则记 failed + 退避，不静默放弃。
-//!    期望“静音”时**不发任何请求**（fail-closed 启动已经把它压在静音上）；唯一的例外是引擎
-//!    报“未静音”（例如 rt-host 用 KHAEN_START_MUTED=0 启动）：这时补一个 mute=true
-//!    ——安全方向的请求，永远不会制造声音。
+//!    开关是 `true`（要静音）时**不发任何请求**（fail-closed 启动已经把它压在静音上）；
+//!    唯一的例外是引擎报“未静音”（例如 rt-host 用 KHAEN_START_MUTED=0 启动）：这时补一个
+//!    mute=true ——安全方向的请求，永远不会制造声音。
 //! 4. **安全边界压过用户意图**：设备不存在、引擎锁存安全故障、daemon 设备监督器要求静音、
 //!    输入暂停/校准测量中、引擎还没跑起来时，**绝不**解除静音，状态记 blocked + 真实原因
 //!    （可查询），下一轮继续观察。
@@ -64,7 +73,7 @@
 //! mute_restore 对象（含 attempts / last_attempt_at / restored_at / detail /
 //! enabled / interval_ms）。restore_state 取值：
 //!
-//! - restored：没有待恢复的事（引擎已经等于用户意图，或用户从没表过态）；
+//! - restored：没有待恢复的事（引擎已经等于开关值，或开关缺失且已按默认值处理好）；
 //! - pending：等条件（方案重推 / 引擎起来 / 输入恢复 / 校准结束）；
 //! - blocked：安全边界（设备缺失 / 安全故障 / 看门狗关闭 / 进程内引擎目标），**不会**解除静音；
 //! - failed：这一轮真的发过请求但没被回执/回读确认（已退避，下一轮再试）；
@@ -92,6 +101,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{json, Value};
 
 use crate::host_link::{LinkSnapshot, Target, WireReply};
+use crate::mute_audit::MuteAuditEvent;
 use crate::DaemonState;
 
 /// 开关环境变量：1/on/true/yes（默认）= 开启；0/off/false/no = 关闭。
@@ -257,11 +267,33 @@ impl RestoreState {
     }
 }
 
+/// 这一轮恢复的**依据**（T47；让用户一眼看出“为什么现在有声音/没声音”）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreBasis {
+    /// `model.json` 里真的存着开关值（用户写过）。
+    Config,
+    /// `model.json` 里没有开关（老版本升级上来从没写过）：按产品默认“有声音”处理，
+    /// **不**把默认值写回配置（不伪造用户意图）。
+    Default,
+}
+
+impl RestoreBasis {
+    /// 稳定字符串（`/api/status.restore_basis`）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Default => "default",
+        }
+    }
+}
+
 /// 对外状态视图（/api/status.mute_restore 的唯一来源，也存 DaemonState）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreStatus {
     desired_mute: Option<bool>,
     actual_mute: Option<bool>,
+    /// 这一轮的恢复依据（`config`/`default`；还没跑过为 `None`）。
+    basis: Option<RestoreBasis>,
     state: RestoreState,
     blocked_reason: Option<String>,
     attempts: u32,
@@ -278,6 +310,7 @@ impl RestoreStatus {
         Self {
             desired_mute: None,
             actual_mute: None,
+            basis: None,
             state: RestoreState::Pending,
             blocked_reason: None,
             attempts: 0,
@@ -326,6 +359,11 @@ impl RestoreStatus {
         self.actual_mute
     }
 
+    /// 这一轮的恢复依据（`config` = 配置里真的存着开关；`default` = 配置缺失按默认有声音）。
+    pub fn basis(&self) -> Option<RestoreBasis> {
+        self.basis
+    }
+
     /// 阻挡/失败原因（测试断言用；blocked/failed 时必须非空）。
     pub fn blocked_reason(&self) -> Option<&str> {
         self.blocked_reason.as_deref()
@@ -336,6 +374,7 @@ impl RestoreStatus {
         json!({
             "desired_mute": self.desired_mute,
             "actual_mute": self.actual_mute,
+            "restore_basis": self.basis.map(RestoreBasis::as_str),
             "restore_state": self.state.as_str(),
             "blocked_reason": self.blocked_reason,
             "attempts": self.attempts,
@@ -369,6 +408,8 @@ pub struct RestoreLoop {
     /// 最近一次成功恢复的时刻（`restored_at` 的跨轮记忆：恢复后每轮都报同一个时刻，
     /// 不因为下一轮“已一致、无事可做”就变回 null）。
     restored_at: Option<String>,
+    /// 本轮恢复依据（`record` 读它写进 `RestoreStatus`；每轮开头重算）。
+    basis: Option<RestoreBasis>,
 }
 
 impl RestoreLoop {
@@ -380,6 +421,7 @@ impl RestoreLoop {
             cooldown_until: None,
             last_error: None,
             restored_at: None,
+            basis: None,
         }
     }
 
@@ -396,7 +438,8 @@ impl RestoreLoop {
         }
     }
 
-    /// 跑一轮：读持久意图 -> 过方案/安全门 -> 必要时下发 -> 把结论写进 state。
+    /// 跑一轮：读配置里的开关（缺失 -> 默认 `false` = 有声音）-> 过方案/安全门 -> 必要时下发 ->
+    /// 把结论（含 `restore_basis`）写进 state。
     ///
     /// 返回要打的一行日志（没做事 / 状态没变化时 None）。
     pub fn tick(&mut self, state: &DaemonState, now: Instant) -> Option<String> {
@@ -414,42 +457,43 @@ impl RestoreLoop {
             );
             return None;
         }
-        let desired = state.model().desired_mute();
+        // T47：配置里就一个开关（`desired_mute`，只由用户入口写）。缺失 = 老版本升级上来从没写过
+        // → 产品默认“有声音”（basis=default），并且**不**把默认值写回配置（不伪造用户意图）。
+        let config_switch = state.model().desired_mute();
+        let basis = match config_switch {
+            Some(_) => RestoreBasis::Config,
+            None => RestoreBasis::Default,
+        };
+        let desired = config_switch.unwrap_or(false);
+        self.basis = Some(basis);
 
         // 进程内引擎目标：没有独立的 rt-host 重启，也没有可核对的数据面；不碰它（fail-closed）。
         if state.host_link().target() != Target::RtHost {
-            let (restore_state, reason, detail) = match desired {
+            let (restore_state, reason, detail) = match config_switch {
                 None => (
                     RestoreState::Restored,
                     None,
-                    Some("no persisted user mute intent: nothing to restore".to_string()),
+                    Some("no persisted user mute switch (model.json has no desired_mute) and the control target is the daemon in-process engine (KHAEN_RT_TARGET=process): there is no separate process to restart, so nothing is restored and the in-process engine keeps its current mute state".to_string()),
                 ),
                 Some(_) => (
                     RestoreState::Blocked,
                     Some(
-                        "the control target is the daemon in-process engine (KHAEN_RT_TARGET=process): there is no separate rt-host process to restart and no rt-host status to verify against, so the persisted user mute intent is NOT applied automatically (an explicit /api/mute still acts on the in-process engine)".to_string(),
+                        "the control target is the daemon in-process engine (KHAEN_RT_TARGET=process): there is no separate rt-host process to restart and no rt-host status to verify against, so the persisted mute switch is NOT applied automatically (an explicit /api/mute still acts on the in-process engine)".to_string(),
                     ),
                     None,
                 ),
             };
-            self.record(state, desired, None, restore_state, reason, detail, None);
-            return None;
-        }
-
-        // 没有用户意图：什么都不做（不猜“上次是不是没静音”，也不为它打控制通道）。
-        let Some(desired) = desired else {
-            let restored_at = self.restored_at.clone();
             self.record(
                 state,
+                config_switch,
                 None,
+                restore_state,
+                reason,
+                detail,
                 None,
-                RestoreState::Restored,
-                None,
-                Some("no persisted user mute intent (model.json has no desired_mute): the fail-closed startup mute stays as it is, nothing is restored and no request is sent".to_string()),
-                restored_at,
             );
             return None;
-        };
+        }
 
         let snapshot = state.host_link().status_snapshot();
         let status = match &snapshot {
@@ -474,7 +518,7 @@ impl RestoreLoop {
             });
             self.record(
                 state,
-                Some(desired),
+                config_switch,
                 None,
                 RestoreState::Pending,
                 Some(reason.clone()),
@@ -487,7 +531,7 @@ impl RestoreLoop {
             let reason = "the running rt-host does not report the mute field (older build): without a real readback there is nothing to compare against".to_string();
             self.record(
                 state,
-                Some(desired),
+                config_switch,
                 None,
                 RestoreState::Pending,
                 Some(reason.clone()),
@@ -497,21 +541,32 @@ impl RestoreLoop {
             return None;
         };
 
-        // 已经等于用户意图：无事可做（这条也是“重复恢复幂等”的保证）。
+        // 已经等于开关值：无事可做（这条也是“重复恢复幂等”的保证）。
         if actual == desired {
             self.consecutive_failures = 0;
             self.cooldown_until = None;
             self.last_error = None;
+            let basis_note = match basis {
+                RestoreBasis::Config => {
+                    "restore_basis=config (the switch is persisted in model.json)"
+                }
+                RestoreBasis::Default => {
+                    "restore_basis=default (no persisted switch: the product default is unmuted)"
+                }
+            };
             let detail = if desired {
-                "the engine already reports the user mute intent (mute=true): the fail-closed startup mute is kept and no request is sent".to_string()
+                format!(
+                    "the engine already reports the persisted mute switch (mute=true): kept muted and no request is sent; {basis_note}"
+                )
             } else {
-                "the engine already reports the user mute intent (mute=false): nothing to restore"
-                    .to_string()
+                format!(
+                    "the engine already reports the persisted mute switch (mute=false): nothing to restore; {basis_note}"
+                )
             };
             let restored_at = self.restored_at.clone();
             self.record(
                 state,
-                Some(desired),
+                config_switch,
                 Some(actual),
                 RestoreState::Restored,
                 None,
@@ -534,7 +589,7 @@ impl RestoreLoop {
                 );
                 self.record(
                     state,
-                    Some(desired),
+                    config_switch,
                     Some(actual),
                     RestoreState::Failed,
                     Some(reason),
@@ -554,7 +609,7 @@ impl RestoreLoop {
                 Gate::Pending(reason) => {
                     self.record(
                         state,
-                        Some(desired),
+                        config_switch,
                         Some(actual),
                         RestoreState::Pending,
                         None,
@@ -566,7 +621,7 @@ impl RestoreLoop {
                 Gate::Blocked(reason) => {
                     self.record(
                         state,
-                        Some(desired),
+                        config_switch,
                         Some(actual),
                         RestoreState::Blocked,
                         Some(reason.clone()),
@@ -582,7 +637,7 @@ impl RestoreLoop {
                 Gate::Pending(reason) => {
                     self.record(
                         state,
-                        Some(desired),
+                        config_switch,
                         Some(actual),
                         RestoreState::Pending,
                         None,
@@ -594,7 +649,7 @@ impl RestoreLoop {
                 Gate::Blocked(reason) => {
                     self.record(
                         state,
-                        Some(desired),
+                        config_switch,
                         Some(actual),
                         RestoreState::Blocked,
                         Some(reason.clone()),
@@ -615,7 +670,8 @@ impl RestoreLoop {
                 self.restored_at = at.clone();
                 self.record(
                     state,
-                    Some(desired),
+                    // 状态里的 desired_mute 是**配置里的开关**（缺失就是 null），不是这次的目标值。
+                    config_switch,
                     // 回执 + 回读都确认了目标值：恢复后的实际值就是目标值。
                     Some(desired),
                     RestoreState::Restored,
@@ -632,7 +688,7 @@ impl RestoreLoop {
                 let reason = "the persisted user mute intent changed while restoring: the old target is not sent, the next round follows the latest value".to_string();
                 self.record(
                     state,
-                    Some(desired),
+                    config_switch,
                     Some(actual),
                     RestoreState::Pending,
                     None,
@@ -652,7 +708,7 @@ impl RestoreLoop {
                 );
                 self.record(
                     state,
-                    Some(desired),
+                    config_switch,
                     Some(actual),
                     RestoreState::Failed,
                     Some(reason),
@@ -665,12 +721,21 @@ impl RestoreLoop {
     }
 
     /// 下发目标静音值并核对回执 + 回读（最多 MAX_ATTEMPTS 次）。
+    ///
+    /// 每一次真实下发都记一条审计（`source=mute_restore`，含目标值/回读/结论），
+    /// 这样"是看门狗把它改回去的"在 journal 里能直接看到，不用猜。
     fn apply(&mut self, state: &DaemonState, target: bool) -> ApplyOutcome {
         let link = state.host_link();
         let mut last_error = String::from("no attempt was made");
-        for _ in 0..MAX_ATTEMPTS {
-            // 用户中途改主意：绝不用旧目标覆盖新意图。
-            if state.model().desired_mute() != Some(target) {
+        let basis = self.basis.unwrap_or(RestoreBasis::Default);
+        for attempt in 0..MAX_ATTEMPTS {
+            // 用户在恢复中途改了开关：绝不用旧目标覆盖新值。配置缺失（default 依据）时没有
+            // 可比的用户值，只有用户这次真的写了（Some）才谈得上"变了"。
+            if state
+                .model()
+                .desired_mute()
+                .is_some_and(|configured| configured != target)
+            {
                 return ApplyOutcome::IntentChanged;
             }
             match link.call(json!({ "op": "mute", "mute": target })) {
@@ -680,6 +745,17 @@ impl RestoreLoop {
                         .get("idempotent")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    state.mute_audit().record(MuteAuditEvent::new(
+                        "mute_restore",
+                        Some(target),
+                        echoed,
+                        if idempotent { "idempotent" } else { "applied" },
+                        Some(format!(
+                            "restore attempt {} (restore_basis={}, idempotent={idempotent})",
+                            attempt + 1,
+                            basis.as_str()
+                        )),
+                    ));
                     if echoed != Some(target) {
                         last_error = format!(
                             "the mute receipt does not confirm mute={target} (receipt.mute={})",
@@ -690,20 +766,44 @@ impl RestoreLoop {
                         continue;
                     }
                     if readback_confirms(state, target) {
-                        return ApplyOutcome::Restored {
-                            line: format!(
-                                "restored the persisted user mute intent (mute={target}) on an engine that restarted fail-closed muted (receipt confirmed, idempotent={idempotent}, readback confirmed)"
+                        let line = match (target, basis) {
+                            (false, RestoreBasis::Default) => String::from(
+                                "defaulted the engine to unmuted (mute=false) because no user mute switch is persisted in model.json (restore_basis=default; the device is healthy and the plan is in sync, the receipt and the readback both confirmed it)",
+                            ),
+                            (_, basis) => format!(
+                                "restored the persisted mute switch (mute={target}) on an engine that restarted fail-closed muted (restore_basis={}, receipt confirmed, idempotent={idempotent}, readback confirmed)",
+                                basis.as_str()
                             ),
                         };
+                        return ApplyOutcome::Restored { line };
                     }
                     last_error = format!(
                         "the mute receipt confirms mute={target} but the engine still reports the opposite after a bounded readback"
                     );
                 }
                 Ok(WireReply::Failure { code, message, .. }) => {
+                    state.mute_audit().record(MuteAuditEvent::new(
+                        "mute_restore",
+                        Some(target),
+                        None,
+                        "failed",
+                        Some(format!("attempt {}: {code}: {message}", attempt + 1)),
+                    ));
                     last_error = format!("{code}: {message}");
                 }
                 Err(error) => {
+                    state.mute_audit().record(MuteAuditEvent::new(
+                        "mute_restore",
+                        Some(target),
+                        None,
+                        "failed",
+                        Some(format!(
+                            "attempt {}: {} ({})",
+                            attempt + 1,
+                            error.message,
+                            error.code
+                        )),
+                    ));
                     last_error = format!("{} ({})", error.message, error.code);
                 }
             }
@@ -726,6 +826,7 @@ impl RestoreLoop {
         let status = RestoreStatus {
             desired_mute: desired,
             actual_mute: actual,
+            basis: self.basis,
             state: restore_state,
             blocked_reason,
             attempts: if restore_state == RestoreState::Failed {

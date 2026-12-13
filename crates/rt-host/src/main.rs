@@ -147,6 +147,102 @@ fn platform_main() -> std::process::ExitCode {
     std::process::ExitCode::from(2)
 }
 
+// ---------------------------------------------------------------------------
+// 静音/运行态审计（T47）
+// ---------------------------------------------------------------------------
+
+/// 审计出口类型：生产恒为 `None`（只打 stdout，systemd 收进 journal）；测试注入 sink。
+pub(crate) type MuteAuditSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+/// 测试注入审计出口（`--self-test` 之外不真打 stdout 断言）。
+#[cfg(test)]
+pub(crate) fn set_mute_audit_sink(sink: Option<MuteAuditSink>) {
+    *AUDIT_SINK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = sink;
+}
+
+#[cfg(test)]
+static AUDIT_SINK: std::sync::Mutex<Option<MuteAuditSink>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn audit_sink() -> Option<MuteAuditSink> {
+    AUDIT_SINK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+#[cfg(not(test))]
+fn audit_sink() -> Option<MuteAuditSink> {
+    None
+}
+
+/// 打一条静音/安全状态审计行（T47）：**只在状态真的变化时**调用，避免每次轮询刷屏。
+///
+/// 为什么需要（2026-12-13 用户实测）：点网页「保存并重启」后没声音、之后解除静音也像没反应；
+/// 带外只能看到 status 里的值又变回 true，翻 journal 无法确定是谁改的（候选：启动 fail-closed
+/// 静音、daemon 轮询强制静音、某次 commit、校准）。这里给每个真实调用点一个稳定 `source`：
+/// `startup` / `control:mute` / `commit_mode` / `calibration` / `channels_commit` /
+/// `safety:fault` / `safety:recover`。查法：`journalctl -u khaen-rt-host | grep mute-audit`。
+///
+/// 格式固定（机器可判）：`mute-audit source=<s> from=<true|false|unknown> to=<...> reason=<...>`。
+/// `from=unknown` 表示"改之前的值拿不到" —— 不许编。
+pub(crate) fn mute_audit(
+    source: &str,
+    from: Option<bool>,
+    to: Option<bool>,
+    reason: &str,
+    extra: &[(&str, String)],
+) {
+    // 只记真的变化：调用方通常已用回执的 idempotent 判过，这里再兜一道（幂等不记）。
+    if from.is_some() && from == to {
+        return;
+    }
+    fn value(input: Option<bool>) -> &'static str {
+        match input {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        }
+    }
+    let mut line = format!(
+        "mute-audit source={source} from={} to={} reason={reason}",
+        value(from),
+        value(to)
+    );
+    for (key, value) in extra {
+        line.push(' ');
+        line.push_str(key);
+        line.push('=');
+        line.push_str(value);
+    }
+    if let Some(sink) = audit_sink() {
+        sink(&line);
+    }
+    println!("{line}");
+}
+
+/// 启动静音的审计（T47）：**只在真的变化时**记一条 `source=startup`。
+///
+/// 抽成纯函数是为了可测：测试直接构造一份 `MuteReceipt` 调它（不需要真的打开设备），
+/// 与 `app::apply_startup_mute` 调用的是同一个函数，不会出现"测的和跑的不是一份"。
+pub(crate) fn audit_startup_mute(receipt: &khaen_host::engine::MuteReceipt) {
+    if receipt.idempotent {
+        return;
+    }
+    mute_audit(
+        "startup",
+        Some(false),
+        Some(true),
+        "KHAEN_START_MUTED is on (fail-closed startup mute): muted registered before the block loop opens the device",
+        &[
+            ("applied_block", receipt.applied_block.to_string()),
+            ("switch", "KHAEN_START_MUTED".to_string()),
+        ],
+    );
+}
+
 /// 命令行参数（T34）：只认 `--version` / `-V` / `--help` / `-h`。
 ///
 /// 与 `khaen-daemon` 同一套语义（两个二进制都得能"问一句就走"）：打印后 exit 0、不启动服务；
@@ -2166,7 +2262,14 @@ mod app {
         runtime: &mut Runtime<P>,
         start_muted: bool,
     ) -> Option<khaen_host::engine::MuteReceipt> {
-        start_muted.then(|| runtime.request_mute(true))
+        if !start_muted {
+            return None;
+        }
+        let receipt = runtime.request_mute(true);
+        // T47：启动的 fail-closed 静音**必须留痕**（source=startup）——否则"重启后为什么是静音"
+        // 只能靠猜。静音语义一个字没改：仍然只在 KHAEN_START_MUTED 为真时登记。
+        crate::audit_startup_mute(&receipt);
+        Some(receipt)
     }
 
     /// 数据面主循环（平台无关；`P` 为 PCM 设备类型，真机是 AlsaPcm，Windows 不实例化）。
@@ -2404,6 +2507,205 @@ mod tests {
     use khaen_host::runtime::{ReceiverStats, RuntimeStatus};
     use khaen_host::safety::RuntimeState;
     use khaen_host::supervisor::{LifecycleState, SupervisorStatus};
+
+    /// T47：每次**真的**改了静音都要留一条带稳定 source 的审计行（不真打 stdout 断言：
+    /// 用可注入 sink 收行）。锁定两个要求：① 每个真实调用点都有专属 source；
+    /// ② 幂等/没变化**不记**（否则 journal 刷屏，等于没有审计）。
+    ///
+    /// 所有断言都靠唯一的 applied_block 标记过滤，避免与并行测试的审计行互相干扰。
+    #[test]
+    fn every_real_mute_change_logs_one_sourced_audit_line() {
+        let lines: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = std::sync::Arc::clone(&lines);
+        crate::set_mute_audit_sink(Some(std::sync::Arc::new(move |line: &str| {
+            captured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(line.to_string());
+        })));
+        let matching = |marker: &str| -> Vec<String> {
+            lines
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .filter(|line| line.contains(marker))
+                .cloned()
+                .collect()
+        };
+
+        // 1) 启动 fail-closed 静音（source=startup）：真的变化记一条；幂等不记。
+        crate::audit_startup_mute(&khaen_host::engine::MuteReceipt {
+            mute: true,
+            applied_block: 4_241,
+            idempotent: false,
+        });
+        crate::audit_startup_mute(&khaen_host::engine::MuteReceipt {
+            mute: true,
+            applied_block: 4_241,
+            idempotent: true,
+        });
+        let startup = matching("applied_block=4241");
+        assert_eq!(startup.len(), 1, "{startup:?}");
+        assert!(startup[0].contains("source=startup"), "{startup:?}");
+        assert!(
+            startup[0].contains("from=false") && startup[0].contains("to=true"),
+            "the line must carry both values: {startup:?}"
+        );
+
+        // 2) 校准进入/离开（source=calibration）与热重配的临时静音/恢复（source=channels_commit：
+        //    这两处语义不变，但同样只有在真的改静音时才留痕）。
+        crate::control::command::audit_calibration_mute(
+            &khaen_host::engine::MuteReceipt {
+                mute: true,
+                applied_block: 4_243,
+                idempotent: false,
+            },
+            true,
+        );
+        crate::control::command::audit_calibration_mute(
+            &khaen_host::engine::MuteReceipt {
+                mute: false,
+                applied_block: 4_244,
+                idempotent: false,
+            },
+            false,
+        );
+        crate::control::command::audit_channels_commit_mute(
+            &khaen_host::engine::MuteReceipt {
+                mute: true,
+                applied_block: 4_245,
+                idempotent: false,
+            },
+            "temp",
+            None,
+        );
+        crate::control::command::audit_channels_commit_mute(
+            &khaen_host::engine::MuteReceipt {
+                mute: false,
+                applied_block: 4_246,
+                idempotent: false,
+            },
+            "restore",
+            Some(12),
+        );
+        assert_eq!(matching("source=calibration").len(), 2);
+        let staging = matching("applied_block=4246");
+        assert_eq!(staging.len(), 1, "{staging:?}");
+        assert!(
+            staging[0].contains("source=channels_commit") && staging[0].contains("gap_ms=12"),
+            "{staging:?}"
+        );
+        assert_eq!(matching("applied_block=4245").len(), 1);
+
+        // 3) 控制面真实调用点（core.rs）：ControlCore + 只回 Mute 回执的块线程替身。
+        let (mut core, _engine_muted) = core_with_fake_data_plane();
+        let muted: serde_json::Value =
+            serde_json::from_str(&core.handle_line(r#"{"op":"mute","mute":true}"#)).expect("json");
+        assert_eq!(muted["mute"], serde_json::json!(true), "{muted}");
+        assert_eq!(muted["idempotent"], serde_json::json!(false), "{muted}");
+        let first = matching("applied_block=4242");
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0].contains("source=control:mute"), "{first:?}");
+        assert!(
+            first[0].contains("from=false") && first[0].contains("to=true"),
+            "{first:?}"
+        );
+
+        // 幂等重压：引擎没变 -> 不许再记一条（否则 daemon 每秒强制静音会把 journal 刷满）。
+        let repeat: serde_json::Value =
+            serde_json::from_str(&core.handle_line(r#"{"op":"mute","mute":true}"#)).expect("json");
+        assert_eq!(repeat["idempotent"], serde_json::json!(true), "{repeat}");
+        assert_eq!(
+            matching("applied_block=4242").len(),
+            1,
+            "an idempotent mute must not be logged"
+        );
+
+        // 4) 用户解除静音（control:mute，真的变化 -> 一条），随后 surface=mode 的 commit 又把静音
+        //    改回 true：这条既有语义必须留痕（source=commit_mode）——否则"谁把用户刚解除的静音
+        //    改回去了"在 journal 里查不出来（2026-12-13 现场就是查不出来）。
+        let unmuted: serde_json::Value =
+            serde_json::from_str(&core.handle_line(r#"{"op":"mute","mute":false}"#)).expect("json");
+        assert_eq!(unmuted["idempotent"], serde_json::json!(false), "{unmuted}");
+        assert_eq!(matching("applied_block=4242").len(), 2);
+        let prepared: serde_json::Value = serde_json::from_str(
+            &core.handle_line(r#"{"op":"surface","surface":"mode","data":{"mode":"off"}}"#),
+        )
+        .expect("json");
+        let token = prepared["engine_token"]
+            .as_str()
+            .expect("mode prepare token")
+            .to_string();
+        let committed: serde_json::Value = serde_json::from_str(
+            &core.handle_line(&format!(r#"{{"op":"commit","engine_token":"{token}"}}"#)),
+        )
+        .expect("json");
+        assert_eq!(committed["ok"], serde_json::json!(true), "{committed}");
+        let all = matching("applied_block=4242");
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert!(
+            all[2].contains("source=commit_mode"),
+            "a mode commit that changes the mute switch must be audited: {all:?}"
+        );
+        assert!(
+            all.iter().all(|line| line.contains("source=")
+                && line.contains("from=")
+                && line.contains("to=")),
+            "every audit line must carry source/from/to: {all:?}"
+        );
+
+        crate::set_mute_audit_sink(None);
+    }
+
+    /// 一个最小的“块线程替身”：只回 Mute 命令的回执（`idempotent` 由共享标志算出，与真实引擎
+    /// “已相同就不排队”的语义一致）。applied_block 取一个**唯一值**，审计断言用它过滤并行噪声。
+    fn core_with_fake_data_plane() -> (
+        crate::control::ControlCore,
+        std::sync::Arc<std::sync::Mutex<bool>>,
+    ) {
+        use crate::control::command::{CommandReply, ControlCommand};
+        let (commands, command_rx) = std::sync::mpsc::channel();
+        let snapshot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let muted = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let engine_muted = std::sync::Arc::clone(&muted);
+        std::thread::spawn(move || {
+            while let Ok(command) = command_rx.recv() {
+                if let ControlCommand::Mute { mute, ack } = command {
+                    let mut engine = engine_muted
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let idempotent = *engine == mute;
+                    *engine = mute;
+                    let _ = ack.send(CommandReply::Mute {
+                        mute,
+                        applied_block: 4_242,
+                        idempotent,
+                    });
+                }
+            }
+        });
+        let core = crate::control::ControlCore::new(crate::control::ControlCoreConfig {
+            data_plane_format: khaen_host::EngineConfig {
+                block_frames: 128,
+                sample_rate: 48_000,
+                input_channels: 2,
+                output_channels: 2,
+            },
+            limits: khaen_host::AdmissionLimits::default(),
+            commands,
+            snapshot,
+            mode: khaen_host::control::RuntimeMode::Aes67,
+            initial_plan: None,
+            initial_version: 0,
+            command_timeout: std::time::Duration::from_secs(2),
+            calibration: None,
+            channels: None,
+            reconfigure: None,
+            rt_purity: None,
+        });
+        (core, muted)
+    }
 
     #[test]
     fn additional_streams_json_is_strict_and_validated() {

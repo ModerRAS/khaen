@@ -324,7 +324,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ));
         }
     }
+    // 一键自动更新（T48）：KHAEN_UPDATE（默认开；0/false/off 关闭）/ KHAEN_UPDATE_SOURCE（默认
+    // GitHub Releases）/ KHAEN_UPDATE_DIR / KHAEN_UPDATE_DEPLOY_ROOT / KHAEN_UPDATE_INSTALL_TIMEOUT_MS /
+    // KHAEN_UPDATE_AUTO_ROLLBACK / KHAEN_UPDATE_WATCHDOG_MS。非法值按 fail-closed 降级并写进
+    // status.reasons；handler 不读环境。
+    //
+    // 为什么在 Arc::new 之前接线：更新中心要和 daemon 状态同生命周期，且启动对账/看门狗
+    // 需要它的 Arc。expected_target 取构建目标三元组：manifest.target 与它不一致时拒绝安装
+    // （防止把 aarch64 包装到 x86_64 主机上）。
+    let expected_target = state.build_info().target.clone();
+    let update_config = khaen_daemon::update::UpdateConfig::from_env(state.state_dir())
+        .with_expected_target(Some(expected_target));
+    state = state.with_update(update_config);
+    println!(
+        "khaen-daemon update enabled={} source={} deploy_root={} auto_rollback={} install_timeout_ms={}",
+        state.update().config().enabled(),
+        state.update().config().source(),
+        state.update().config().deploy_root().display(),
+        state.update().config().auto_rollback(),
+        state.update().config().install_timeout_ms(),
+    );
     let state = Arc::new(state);
+
+    // T48 启动对账：上一次更新/回滚是否已经把 daemon 换到目标版本（install.sh 会重启 daemon，
+    // 结论只能在下一个进程里收）；版本没变记 failed 并按配置自动回滚（同样脱离生命周期执行）。
+    {
+        let reconcile_state = Arc::clone(&state);
+        let line = tokio::task::spawn_blocking(move || {
+            reconcile_state
+                .update()
+                .reconcile_startup(reconcile_state.build_info())
+        })
+        .await
+        .unwrap_or_else(|error| Some(format!("startup reconcile task failed: {error}")));
+        if let Some(line) = line {
+            println!("khaen-daemon update {line}");
+        }
+    }
+    // T48 看门狗：交棒后安装脚本早退（daemon 没重启）时按 INSTALL_TIMEOUT_MS 收尾并自动回滚。
+    if state.update().config().enabled() {
+        let watchdog_state = Arc::clone(&state);
+        std::thread::spawn(move || khaen_daemon::update::run_watchdog(watchdog_state));
+    }
 
     // 新装种子（model.json 不存在时）：用运行期快照生成初始模型（DAC 骨架 + 内容声道 + 指纹），
     // cells 恒空（= 静音），不补任何连接。rt-host 还没起来时**不阻塞启动**：后台线程只尝试一次，

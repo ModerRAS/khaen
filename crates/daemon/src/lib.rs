@@ -108,6 +108,9 @@ mod meta;
 pub mod model;
 /// MOTU UltraLite-mk5 控制面（独立可选模块）：/api/motu 检测 + 两阶段音量；**不参与输出/mute/校准**。
 pub mod motu;
+/// 静音状态审计（T47）：每次**真的**改了静音都留一条带稳定 `source` 的记录
+/// （stdout/journal 一行 + `/api/status.mute_audit` 最近事件），用来回答“谁把静音改回去了”。
+pub mod mute_audit;
 /// 用户静音意图持久化 + rt-host 重启后的恢复（T42）：`model.json` 的 `desired_mute` 加法字段，
 /// 看门狗在**方案重推完成**（`plan_watch.in_sync`）且安全门放行之后才解除静音，
 /// 设备缺失/安全故障时保持 fail-closed 并如实写 `/api/status.mute_restore`。
@@ -136,6 +139,8 @@ pub mod startup_apply;
 pub mod status;
 /// 系统信息 / 日志 / 诊断 / 改密 / 重启 API（T46，M6 系统页后端提前）。
 pub mod system;
+/// 一键自动更新（T48）：检查 / 下载 / 校验 / 交棒安装 / 重启后对账。
+pub mod update;
 /// D-030 软件总音量：`GET/PUT /api/volume` + model.json 持久化 + 引擎重启后的恢复看门狗。
 pub mod volume;
 mod webui;
@@ -262,10 +267,16 @@ pub struct DaemonState {
     plan_watch: Mutex<plan_watch::WatchStatus>,
     /// 静音恢复看门狗（T42）：用户期望的静音状态恢复到了哪一步（`/api/status.mute_restore`）。
     mute_restore: Mutex<mute_restore::RestoreStatus>,
+    /// 静音状态审计（T47）：每次真的改了静音都留一条带 `source` 的记录。
+    mute_audit: mute_audit::MuteAudit,
+    /// `poll_device` 上一次强制静音的结论分类（防止每 500 ms 轮询刷同一条审计）。
+    poll_mute: Mutex<Option<&'static str>>,
     /// 通道识别测试音（T71）：服务端安全门配置 + 可注入墙钟（生产由 main 从环境变量解析）。
     speaker_test: speaker_test::SpeakerTestRuntime,
     /// 出声门禁（生产 = 调 khaen-sound gate；测试可注入允许版）。
     sound_gate: Arc<dyn speaker_test::SoundGate>,
+    /// 一键自动更新（T48）：更新源 + 落盘状态 + 可注入的传输/执行器/磁盘探针。
+    update: Arc<update::UpdateHub>,
 }
 
 impl DaemonState {
@@ -310,7 +321,13 @@ impl DaemonState {
             startup_apply: Mutex::new(None),
             plan_watch: Mutex::new(plan_watch::WatchStatus::not_started()),
             mute_restore: Mutex::new(mute_restore::RestoreStatus::not_started()),
+            mute_audit: mute_audit::MuteAudit::production(),
+            poll_mute: Mutex::new(None),
             sound_gate: Arc::new(speaker_test::CliSoundGate),
+            // 默认不接线：main 用 KHAEN_UPDATE* 构造 UpdateConfig 注入；测试显式注入假源/假执行器。
+            update: Arc::new(update::UpdateHub::new(update::UpdateConfig::disabled(
+                "the update subsystem is not wired in this process (no UpdateConfig was injected)",
+            ))),
             speaker_test: speaker_test::SpeakerTestRuntime::new(
                 speaker_test::SpeakerTestConfig::disabled_default(),
             ),
@@ -450,10 +467,59 @@ impl DaemonState {
             .to_json()
     }
 
+    /// 静音状态审计（T47；handler/看门狗写，`/api/status.mute_audit` 读）。
+    pub fn mute_audit(&self) -> &mute_audit::MuteAudit {
+        &self.mute_audit
+    }
+
+    /// 注入审计实现（测试注入 sink 收事件，不去断言 stdout）。
+    pub fn with_mute_audit(mut self, audit: mute_audit::MuteAudit) -> Self {
+        self.mute_audit = audit;
+        self
+    }
+
+    /// `poll_device` 的审计去重：只有**真的变化**（`applied`）或结论分类变化才记一条。
+    ///
+    /// 为什么要去重：`poll_device` 每 500 ms 都会重新下发静音（幂等），逐条记会把 journal 刷满，
+    /// 等于没有审计。返回 `true` 表示这一次值得记。
+    fn note_poll_mute(&self, category: Option<&'static str>) -> bool {
+        let mut slot = self
+            .poll_mute
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = *slot;
+        *slot = category;
+        // 只在结论**分类变化**时记一条：
+        // - 一次真实的静音变化必然伴随分类变化（之前是 idempotent/None），所以不会漏；
+        // - 连续同样分类（锁存期间每 500 ms 的幂等重压、持续失败）不刷屏；
+        // - 从失败恢复（failed -> idempotent）也算变化，值得留一条。
+        match category {
+            None => false,
+            Some(category) => previous != Some(category),
+        }
+    }
+
     /// 测试音运行时配置（/api/speaker-test 安全门与 /api/meta 能力条目使用）。
     /// 出声门禁（/api/speaker-test 在下发 test_tone 前必须过它）。
     pub fn sound_gate(&self) -> &Arc<dyn speaker_test::SoundGate> {
         &self.sound_gate
+    }
+
+    /// 注入更新配置（main 从 KHAEN_UPDATE* 解析后注入；测试用 with_update_hub 注入假组件）。
+    pub fn with_update(mut self, config: update::UpdateConfig) -> Self {
+        self.update = Arc::new(update::UpdateHub::new(config));
+        self
+    }
+
+    /// 注入已装配好的更新中心（测试注入假更新源/假执行器/假磁盘；生产用 with_update）。
+    pub fn with_update_hub(mut self, hub: Arc<update::UpdateHub>) -> Self {
+        self.update = hub;
+        self
+    }
+
+    /// 一键自动更新中心（handler 用；Arc 便于把阻塞的下载/校验丢给线程池与 job 线程）。
+    pub fn update(&self) -> &Arc<update::UpdateHub> {
+        &self.update
     }
 
     /// 注入出声门禁（测试用；生产不要改）。
@@ -602,27 +668,98 @@ impl DaemonState {
 
     /// 轮询设备监督器，并在锁存时把引擎静音（fail-closed）。返回最新设备快照。
     ///
-    /// 恢复必须是用户显式 `/api/mute false`，这里绝不自动解除静音。
+    /// 恢复只能是用户显式 `/api/mute false` / `PUT /api/volume {muted:false}`（这里**从不**
+    /// 主动解除静音）。但“用户已经明确要出声、设备此刻健康”时，这里也不许把那次解除压回去
+    /// ——见下面的“用户意图优先”判据（T47，2026-12-13 现场根因）。
     pub fn poll_device(&self) -> Value {
-        let snapshot = self.device().poll();
+        let mut snapshot = self.device().poll();
+        if !self.device().requires_mute() {
+            self.note_poll_mute(None);
+            return snapshot;
+        }
+        // “用户意图优先”判据（T47）：`requires_mute()` 是**锁存**语义——
+        // `SafetySupervisor::clear_fault()` 只从 `Faulted` 成功，而监督器一旦 `latched`
+        // 就停止推进（`DeviceSupervisor::poll` 提前返回），设备早就恢复了锁存也不会自己清。
+        // 这条件锁存若无限期盖住用户明确持久化的 `desired_mute=false`，就会出现实测故障：
+        // 用户在网页解除静音后 1 s 又被压回静音、且再也解除不掉（只能重启 daemon）。
+        //
+        // 判据：设备**此刻**健康（`device_health()` 当场从监督器状态 + rt-host 自报的可自清
+        // 字段判定，不看锁存本身）**且**用户已表达要出声 → 先清锁存，本轮不再强制静音。
+        //
+        // 为什么安全：① 真故障时健康判据不成立，静音照旧压住（fail-closed 不变）；
+        // ② 清完之后下一轮仍从 `requires_mute()` 重新判断，监督器若再次发现故障会立刻
+        // 重新锁存（500 ms 内），不是“放行一次就永久放行”；③ 这里只**不压**静音，
+        // 从不主动发 unmute（解除仍来自用户那一次显式请求）。
+        if self.model().desired_mute() == Some(false) {
+            let health = device_health(self);
+            if health.verdict() == Some(true) {
+                let cleared = self.device().clear_fault();
+                let still = self.device().requires_mute();
+                if cleared && !still {
+                    snapshot = self.device().status();
+                    if self.note_poll_mute(Some("intent_priority")) {
+                        self.mute_audit().record(mute_audit::MuteAuditEvent::new(
+                            "poll_device:intent_priority",
+                            Some(false),
+                            None,
+                            "latch_cleared",
+                            Some(format!(
+                                "the device is healthy ({}) and the user persisted desired_mute=false: the stale safety latch was cleared and is no longer forced back to muted",
+                                health.summary()
+                            )),
+                        ));
+                    }
+                    return snapshot;
+                }
+            }
+        }
         // 锁存期间每次轮询都重新下发静音：请求是块边界幂等的，代价只是一次控制面往返；
-        // 用户若在锁存期间显式解除静音，下一次轮询必须把它重新压回去（fail-closed）。
+        // 用户若在真故障期间显式解除静音，下一次轮询必须把它重新压回去（fail-closed）。
         //
         // 目标为 rt-host 时静音必须发给真正出声的数据面（daemon 进程内引擎不发声）；
         // 链路不可用时只能如实放弃（rt-host 自己的设备监督器在设备缺失时也是 fail-closed），
         // 这里不因为发不出去就假装成功。
-        if self.device().requires_mute() {
-            match self.host_link().target() {
-                Target::Process => {
-                    let _ = self.control().mute_json(true);
-                }
-                Target::RtHost => {
-                    let _ = self.host_link().call(serde_json::json!({
-                        "op": "mute",
-                        "mute": true,
-                    }));
-                }
+        let (category, observed, failure) = match self.host_link().target() {
+            Target::Process => {
+                let body = self.control().mute_json(true);
+                (
+                    mute_outcome_category(&body),
+                    body.get("mute").and_then(Value::as_bool),
+                    None,
+                )
             }
+            Target::RtHost => match self.host_link().call(serde_json::json!({
+                "op": "mute",
+                "mute": true,
+            })) {
+                Ok(WireReply::Success(body)) => (
+                    mute_outcome_category(&body),
+                    body.get("mute").and_then(Value::as_bool),
+                    None,
+                ),
+                Ok(WireReply::Failure { code, message, .. }) => {
+                    ("failed", None, Some(format!("{code}: {message}")))
+                }
+                Err(error) => (
+                    "failed",
+                    None,
+                    Some(format!("{} ({})", error.message, error.code)),
+                ),
+            },
+        };
+        if self.note_poll_mute(Some(category)) {
+            self.mute_audit().record(mute_audit::MuteAuditEvent::new(
+                "poll_device:requires_mute",
+                Some(true),
+                observed,
+                category,
+                failure.or_else(|| {
+                    Some(
+                        "the device supervisor latched a safety fault (requires_mute=true): the fail-closed mute is re-asserted on every poll"
+                            .to_string(),
+                    )
+                }),
+            ));
         }
         snapshot
     }
@@ -703,6 +840,8 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .merge(speaker_test::routes())
         // D-030 软件总音量（一个滑块 + 静音开关）：GET/PUT /api/volume。
         .merge(volume::routes())
+        // T48 一键自动更新：status / check / apply / rollback。
+        .merge(update::routes())
         // 非 /api 的 GET/HEAD 走内嵌静态资源 + SPA 回退；未知 /api/* 返回结构化 JSON 404。
         .fallback(webui::fallback)
         // 认证守卫包住全部路由（含 fallback）：只对 /api 生效，并给 /api 响应补版本/缓存头。
@@ -742,6 +881,356 @@ pub(crate) fn persist_desired_mute(state: &DaemonState, mute: bool) -> (bool, Va
                 "cannot write the mute intent to model.json: {error}"
             )),
         ),
+    }
+}
+
+/// 设备健康结论（T47）：`/api/mute`、`PUT /api/volume {muted:false}`、`poll_device` 共用一份判据。
+///
+/// 两个来源都要看，缺一个就把“健康”说大了：
+/// - **daemon 设备监督器**：只取它此刻的生命周期状态（`absent` = 设备不在总线上）。
+///   刻意**不**把 `requires_mute`/`last_error` 当“此刻坏着”——它们是锁存语义，设备恢复后
+///   不会自己清（见 `crate::device` 模块文档），拿锁存当判据会变成死结（T47 现场根因）。
+/// - **rt-host 自报的 status**（真正打开设备的数据面）：只取**可自清**的字段
+///   （`device_state`/`absent_since`/`fault`/`runtime_state`/`silent`/`rate_asserted`）。
+///
+/// `verdict() == None` 表示“没有任何来源可核对”，调用方不许当成健康。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeviceHealth {
+    healthy: Option<bool>,
+    faults: Vec<String>,
+    monitor: device::MonitorHealth,
+    rt_host: Value,
+}
+
+impl DeviceHealth {
+    /// `Some(true)` = 有来源证明设备此刻在位且无故障；`Some(false)` = 明确不健康；
+    /// `None` = 没有来源可核对（例如 process 目标且没接设备监督器）。
+    pub fn verdict(&self) -> Option<bool> {
+        self.healthy
+    }
+
+    /// 逐条不健康原因（为空 = 没有发现问题）。
+    pub fn faults(&self) -> &[String] {
+        &self.faults
+    }
+
+    /// 一行摘要（审计 `detail` 与错误消息用；不编数值）。
+    pub fn summary(&self) -> String {
+        match self.verdict() {
+            Some(true) => match self.monitor.state() {
+                Some(state) => format!("device supervisor state={state}, no device fault"),
+                None => "rt-host reports the device present with no fault".to_string(),
+            },
+            Some(false) => self.faults.join("; "),
+            None => "no device supervisor and no rt-host status to verify against".to_string(),
+        }
+    }
+
+    /// `details.device`：监督器快照 + rt-host 的相关字段（只给真实值，缺的给 null + available=false）。
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "healthy": self.healthy,
+            "faults": self.faults,
+            "monitor": self.monitor.to_json(),
+            "rt_host": self.rt_host,
+        })
+    }
+}
+
+/// 判定设备此刻是否健康（T47；**唯一**判据，三个调用点共用）。
+///
+/// 阻塞性：rt-host 目标是 socket 往返，调用方必须在 blocking 线程池里调（handler 已如此），
+/// `poll_device`/`mute_restore` 本身就在后台线程里。
+pub(crate) fn device_health(state: &DaemonState) -> DeviceHealth {
+    let monitor = state.device().health();
+    let link = state.host_link().status_snapshot();
+    let rt_status = match &link {
+        host_link::LinkSnapshot::Socket { status, .. } => Some(status.clone()),
+        _ => None,
+    };
+    let mut faults: Vec<String> = Vec::new();
+    if monitor.device_present() == Some(false) {
+        faults.push(format!(
+            "the daemon device supervisor reports the device absent (lifecycle state={:?})",
+            monitor.state()
+        ));
+    }
+    let mut rt_host = serde_json::json!({
+        "available": rt_status.is_some(),
+        "reason": match &link {
+            host_link::LinkSnapshot::Unavailable { reason, .. } => Value::String(reason.clone()),
+            host_link::LinkSnapshot::Process => Value::String(
+                "the control target is the daemon in-process engine (KHAEN_RT_TARGET=process): there is no rt-host status to verify the device against"
+                    .to_string(),
+            ),
+            host_link::LinkSnapshot::Socket { .. } => Value::Null,
+        },
+    });
+    if let Some(status) = &rt_status {
+        // 只放真实存在的字段；缺的给 null（不编）。
+        rt_host = serde_json::json!({
+            "available": true,
+            "runtime_state": status.get("runtime_state").cloned().unwrap_or(Value::Null),
+            "device_state": status.get("device_state").cloned().unwrap_or(Value::Null),
+            "absent_since": status.get("absent_since").cloned().unwrap_or(Value::Null),
+            "silent": status.get("silent").cloned().unwrap_or(Value::Null),
+            "mute": status.get("mute").cloned().unwrap_or(Value::Null),
+            "fault": status.get("fault").cloned().unwrap_or(Value::Null),
+            "device": status.get("device").cloned().unwrap_or(Value::Null),
+        });
+        if status.get("device_state").and_then(Value::as_str) == Some("absent") {
+            faults.push(
+                "rt-host reports device_state=absent: the output device is not on the bus"
+                    .to_string(),
+            );
+        } else if !status.get("absent_since").unwrap_or(&Value::Null).is_null() {
+            faults.push(format!(
+                "rt-host reports absent_since={} (the device disappeared and has not been reopened yet)",
+                status
+                    .get("absent_since")
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            ));
+        }
+        if !status.get("fault").unwrap_or(&Value::Null).is_null() {
+            faults.push(format!(
+                "the engine has a latched safety fault (status.fault={})",
+                status.get("fault").cloned().unwrap_or(Value::Null)
+            ));
+        }
+        if status.get("runtime_state").and_then(Value::as_str) == Some("faulted") {
+            faults.push(
+                "the engine is fail-closed after a fault (runtime_state=faulted)".to_string(),
+            );
+        }
+        if status.get("silent").and_then(Value::as_bool) == Some(true)
+            && status.get("mute").and_then(Value::as_bool) != Some(true)
+        {
+            faults.push(
+                "the output is silent for a protection/device reason while the user mute flag is off (silent=true, mute=false)"
+                    .to_string(),
+            );
+        }
+        let rate_asserted = status
+            .pointer("/device/rate_asserted")
+            .and_then(Value::as_bool)
+            .or_else(|| status.get("rate_asserted").and_then(Value::as_bool));
+        if rate_asserted == Some(false) {
+            faults.push(
+                "rt-host reports rate_asserted=false: the device rate does not match the plan yet"
+                    .to_string(),
+            );
+        }
+    }
+    let healthy = if !faults.is_empty() {
+        Some(false)
+    } else if monitor.device_present() == Some(true) || rt_status.is_some() {
+        Some(true)
+    } else {
+        None
+    };
+    DeviceHealth {
+        healthy,
+        faults,
+        monitor,
+        rt_host,
+    }
+}
+
+/// 回执 → 审计结论码：引擎没变（`idempotent`）与真的变了分开。
+fn mute_outcome_category(body: &Value) -> &'static str {
+    if body
+        .get("idempotent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        "idempotent"
+    } else {
+        "applied"
+    }
+}
+
+/// 一次用户入口的 mute 下发结果（回执 + 落盘 + 解锁说明）。
+pub(crate) struct UserMuteOutcome {
+    /// rt-host 的真实回执（原样，不重造）。
+    pub receipt: Value,
+    /// 用户意图是否写进 `model.json`。
+    pub persisted: bool,
+    /// 没写成时的真实原因（写成时为 null）。
+    pub persist_reason: Value,
+    /// 解除静音前清掉的陈旧锁存说明（没有就是 `None`）。
+    pub latch_note: Option<String>,
+}
+
+/// 用户显式解除静音前的设备健康门 + 陈旧锁存清理（T47；`/api/mute` 与 `PUT /api/volume` 共用）。
+///
+/// - `Ok(Some(line))`：清掉了一个陈旧的安全锁存（设备健康，继续下发 unmute）；
+/// - `Ok(None)`：没有锁存要清；
+/// - `Err(response)`：设备不健康（或无法核对且确实锁着），**一个 mute 请求都不发**，
+///   返回 `409 E_MUTE_BLOCKED_BY_DEVICE` + `details.device`/`details.fault`。
+pub(crate) fn unlock_for_unmute(
+    state: &DaemonState,
+    source: &'static str,
+) -> Result<Option<String>, (StatusCode, Json<Value>)> {
+    let health = device_health(state);
+    let latched = state.device().requires_mute();
+    match health.verdict() {
+        Some(true) => {
+            let cleared = state.device().clear_fault();
+            let still = state.device().requires_mute();
+            if cleared && !still {
+                let line = format!(
+                    "cleared the stale device-supervisor safety latch before unmuting (the device is healthy now: {})",
+                    health.summary()
+                );
+                state.mute_audit().record(mute_audit::MuteAuditEvent::new(
+                    source,
+                    Some(false),
+                    None,
+                    "latch_cleared",
+                    Some(line.clone()),
+                ));
+                Ok(Some(line))
+            } else if still {
+                Err(unmute_blocked(
+                    state,
+                    source,
+                    &health,
+                    "the device supervisor still requires mute after clearing its fault latch: the safety state is not a stale latch, so the unmute is refused",
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+        Some(false) => Err(unmute_blocked(
+            state,
+            source,
+            &health,
+            "the output device is not healthy right now, so unmuting would be a lie (fail-closed)",
+        )),
+        None => {
+            if latched {
+                Err(unmute_blocked(
+                    state,
+                    source,
+                    &health,
+                    "cannot verify the device health (no device supervisor verdict and no rt-host status) while a safety latch is set: refusing to unmute because that latch could not be cleared",
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// 解除静音被设备状态拒绝时的结构化响应（`409 E_MUTE_BLOCKED_BY_DEVICE`）。
+///
+/// 语义：**没有下发任何 mute 请求**，`desired_mute` 也不写（用户意图没有被"记录成已生效"）。
+fn unmute_blocked(
+    state: &DaemonState,
+    source: &'static str,
+    health: &DeviceHealth,
+    reason: &str,
+) -> (StatusCode, Json<Value>) {
+    let summary = health.summary();
+    let message = format!(
+        "{reason}: {summary}. No mute request was sent and the persisted mute intent was not written; retry the unmute after the device recovers"
+    );
+    state.mute_audit().record(mute_audit::MuteAuditEvent::new(
+        source,
+        Some(false),
+        None,
+        "blocked",
+        Some(message.clone()),
+    ));
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "ok": false,
+            "error": {
+                "code": "E_MUTE_BLOCKED_BY_DEVICE",
+                "message": message,
+                "details": {
+                    "device": health.to_json(),
+                    "fault": health.faults(),
+                    "retry": "retry the unmute after the device recovers (GET /api/device for the live device snapshot)",
+                },
+            },
+        })),
+    )
+}
+
+/// 用户入口下发一次 `mute` op（`/api/mute`、`PUT /api/volume {muted}` 共用）。
+///
+/// 顺序固定：解除静音先过设备健康门（T47）→ 下发 → 成功后落盘用户意图 → 记审计（成功/幂等/失败
+/// 都要记，source 是真实调用点）。阻塞：控制通道往返，调用方必须在 blocking 线程池里调。
+pub(crate) fn send_user_mute(
+    state: &DaemonState,
+    mute: bool,
+    source: &'static str,
+) -> Result<UserMuteOutcome, (StatusCode, Json<Value>)> {
+    // 加静音永远安全，不需要健康门；解除静音要先能证明设备健康，并在健康时清掉陈旧锁存。
+    let latch_note = if mute {
+        None
+    } else {
+        unlock_for_unmute(state, source)?
+    };
+    match state
+        .host_link()
+        .call(serde_json::json!({ "op": "mute", "mute": mute }))
+    {
+        Ok(WireReply::Success(body)) => {
+            let observed = body.get("mute").and_then(Value::as_bool);
+            let idempotent = body
+                .get("idempotent")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            // 用户入口成功（含幂等成功）才落盘用户意图：这是"用户要什么"，不是引擎的"结果"。
+            let (persisted, persist_reason) = persist_desired_mute(state, mute);
+            let outcome = mute_outcome_category(&body);
+            state
+                .mute_audit()
+                .record(mute_audit::MuteAuditEvent::new(
+                    source,
+                    Some(mute),
+                    observed,
+                    outcome,
+                    Some(format!(
+                        "user mute op accepted (idempotent={idempotent}, persisted={persisted}, latch_cleared={})",
+                        latch_note.is_some()
+                    )),
+                ));
+            Ok(UserMuteOutcome {
+                receipt: body,
+                persisted,
+                persist_reason,
+                latch_note,
+            })
+        }
+        Ok(WireReply::Failure {
+            code,
+            message,
+            body,
+        }) => {
+            state.mute_audit().record(mute_audit::MuteAuditEvent::new(
+                source,
+                Some(mute),
+                None,
+                "failed",
+                Some(format!("{code}: {message}")),
+            ));
+            Err((http_status(&code), Json(body)))
+        }
+        Err(error) => {
+            state.mute_audit().record(mute_audit::MuteAuditEvent::new(
+                source,
+                Some(mute),
+                None,
+                "failed",
+                Some(format!("{} ({})", error.message, error.code)),
+            ));
+            Err(link_error_response(error))
+        }
     }
 }
 
@@ -915,31 +1404,81 @@ async fn mute(
         (None, None) => return bad_request("missing field: mute"),
     };
     if state.host_link().target() == Target::Process {
+        // T47：解除静音前先过设备健康门（进程内引擎也有设备监督器；不健康就不下发，
+        // 也不写用户意图）。加静音永远安全，不需要这道门。
+        let mut latch_note = Value::Null;
+        if !mute {
+            match unlock_for_unmute(&state, "user:/api/mute") {
+                Ok(note) => latch_note = note.map(Value::String).unwrap_or(Value::Null),
+                Err(response) => return response,
+            }
+        }
         // 输出 mute 只是应用软件静音：不在这里碰 MOTU/CueMix（那是独立控制模块的事）。
         let mut control_body = process_marker(state.control().mute_json(mute));
         // T42：用户入口的成功下发才记“期望静音状态”（设备保护静音不写这里）。
         let (persisted, persist_reason) = persist_desired_mute(&state, mute);
+        // T47：审计（引擎没变也要记：回执里的 idempotent 说明是幂等，不是没执行）。
+        let observed = control_body.get("mute").and_then(Value::as_bool);
+        let outcome = mute_outcome_category(&control_body);
+        state.mute_audit().record(mute_audit::MuteAuditEvent::new(
+            "user:/api/mute",
+            Some(mute),
+            observed,
+            outcome,
+            Some(format!(
+                "in-process engine mute op (persisted={persisted}, latch_cleared={})",
+                !latch_note.is_null()
+            )),
+        ));
         if let Some(object) = control_body.as_object_mut() {
             object.insert("muted".to_string(), Value::Bool(mute));
             object.insert("persisted".to_string(), Value::Bool(persisted));
             object.insert("persist_reason".to_string(), persist_reason);
+            object.insert("latch_cleared".to_string(), latch_note);
         }
         return (StatusCode::OK, Json(control_body));
     }
-    let (status, Json(mut body)) =
-        forward(&state, serde_json::json!({ "op": "mute", "mute": mute })).await;
-    if status.is_success() {
-        // 合同 §4：回执同时回传 mute（真实回读）与 muted 别名。
-        let echo = body["mute"].clone();
-        // T42：用户入口的成功下发才记“期望静音状态”（设备保护静音不写这里）。
-        let (persisted, persist_reason) = persist_desired_mute(&state, mute);
-        if let Some(object) = body.as_object_mut() {
-            object.insert("muted".to_string(), echo);
-            object.insert("persisted".to_string(), Value::Bool(persisted));
-            object.insert("persist_reason".to_string(), persist_reason);
-        }
+    // rt-host 目标的健康判据要读控制 socket（阻塞）：整个“健康门 + 下发 + 落盘”都丢到 blocking 池。
+    let worker = Arc::clone(&state);
+    match tokio::task::spawn_blocking(move || rt_host_mute(&worker, mute)).await {
+        Ok(response) => response,
+        Err(join_error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "internal_error",
+                "message": format!("mute task failed: {join_error}"),
+            })),
+        ),
     }
-    (status, Json(body))
+}
+
+/// rt-host 目标的 `POST /api/mute`（阻塞；只在 blocking 线程池里调）。
+fn rt_host_mute(state: &DaemonState, mute: bool) -> (StatusCode, Json<Value>) {
+    let outcome = match send_user_mute(state, mute, "user:/api/mute") {
+        Ok(outcome) => outcome,
+        Err(response) => return response,
+    };
+    let UserMuteOutcome {
+        mut receipt,
+        persisted,
+        persist_reason,
+        latch_note,
+        ..
+    } = outcome;
+    // 合同 §4：回执同时回传 mute（真实回读）与 muted 别名。
+    let echo = receipt["mute"].clone();
+    if let Some(object) = receipt.as_object_mut() {
+        object.insert("muted".to_string(), echo);
+        object.insert("persisted".to_string(), Value::Bool(persisted));
+        object.insert("persist_reason".to_string(), persist_reason);
+        // T47（加法字段）：这次解除静音顺带清掉的陈旧安全锁存（null = 没清）。
+        object.insert(
+            "latch_cleared".to_string(),
+            latch_note.map(Value::String).unwrap_or(Value::Null),
+        );
+    }
+    (StatusCode::OK, Json(receipt))
 }
 
 async fn prepare(

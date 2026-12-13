@@ -315,14 +315,17 @@ impl<P: PcmOutput> ControlTarget for Runtime<P> {
             )
         })?;
         self.set_calibration_bypass(true);
-        let _ = self.request_mute(true);
+        let receipt = self.request_mute(true);
+        // T47：校准进入会把输出静音（保护性/运行态静音，**不写**用户配置）；留痕 source=calibration。
+        audit_calibration_mute(&receipt, true);
         Ok(prior_mute)
     }
 
     fn calibration_leave(&mut self, restore_mute: bool) -> Result<(), String> {
         // 先关旁路并恢复用户静音（此时若原状态是静音，输出立即静音），最后恢复输入。
         self.set_calibration_bypass(false);
-        let _ = self.request_mute(restore_mute);
+        let receipt = self.request_mute(restore_mute);
+        audit_calibration_mute(&receipt, false);
         self.resume_input().map_err(|err| {
             format!(
                 "resume AES67 input after calibration failed: [{:?}] {err}",
@@ -353,6 +356,56 @@ impl<P: PcmOutput> ControlTarget for Runtime<P> {
         Runtime::<P>::reconfigure(self, config, plan, move || probe.probe())
             .map(|outcome| ReconfigureDone { outcome, target })
     }
+}
+
+/// 校准静音的审计（T47）：进入/离开各一条，`source=calibration`，**只在真的变化时**记。
+///
+/// 抽成纯函数是为了可测：测试直接构造回执调它，不需要真的打开设备。
+pub(crate) fn audit_calibration_mute(receipt: &MuteReceipt, entering: bool) {
+    if receipt.idempotent {
+        return;
+    }
+    let reason = if entering {
+        "calibration entered: the output is muted for the measurement; the user mute state observed before entering is restored on cal_leave"
+    } else {
+        "calibration left: the user mute state observed when entering is restored"
+    };
+    crate::mute_audit(
+        "calibration",
+        Some(!receipt.mute),
+        Some(receipt.mute),
+        reason,
+        &[("applied_block", receipt.applied_block.to_string())],
+    );
+}
+
+/// 热重配（channels_commit）的临时静音/恢复审计（T47）：`source=channels_commit`。
+///
+/// `stage` 取 `"temp"`（块边界临时静音）或其它（恢复用户静音，带实测 gap_ms）。
+pub(crate) fn audit_channels_commit_mute(
+    receipt: &MuteReceipt,
+    stage: &'static str,
+    gap_ms: Option<u64>,
+) {
+    if receipt.idempotent {
+        return;
+    }
+    let reason = if stage == "temp" {
+        "hot reconfigure: the output is muted at the block boundary while the data plane is rebuilt (the user mute state observed before is restored right after)"
+    } else {
+        "hot reconfigure finished: the user mute state observed before the temporary mute is restored"
+    };
+    let mut extra = vec![("applied_block", receipt.applied_block.to_string())];
+    if let Some(gap) = gap_ms {
+        extra.push(("gap_ms", gap.to_string()));
+    }
+    crate::mute_audit(
+        "channels_commit",
+        Some(!receipt.mute),
+        Some(receipt.mute),
+        reason,
+        &extra,
+    );
 }
 
 /// 在块边界执行一条命令（块线程调用；块循环不是 RT 路径，允许少量堆操作）。
@@ -467,14 +520,17 @@ pub fn execute_command<T: ControlTarget>(
             // 块线程在块边界：先安全静音（旧格式也静音），再执行热重配，最后恢复用户静音。
             let was_muted = target.user_mute_requested();
             let started = Instant::now();
-            let _ = target.request_mute(true);
+            let muted_receipt = target.request_mute(true);
+            // T47：热重配的临时静音（安全方向）留痕；用户静音开关本身不改。
+            audit_channels_commit_mute(&muted_receipt, "temp", None);
             let result = target.reconfigure(ReconfigureRequest {
                 config: *config,
                 plan,
                 probe,
             });
-            let _ = target.request_mute(was_muted);
+            let restored_receipt = target.request_mute(was_muted);
             let gap_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            audit_channels_commit_mute(&restored_receipt, "restore", Some(gap_ms));
             let generation = {
                 let tracker = crate::control::reconfigure::lock_tracker(ctx.reconfigure);
                 tracker.generation

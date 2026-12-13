@@ -34,6 +34,11 @@
 //! 对应字段，本模块不为了“用上数据”而加 schema 之外的字段；`output.blocks` 取文件顶层的
 //! `blocks`（rt-host 已处理块数）。
 
+/// AES67 自适应缓冲的调整记录 → journal（T49）：实现在同目录的 `aes67_adapt_log.rs`，
+/// 用 `#[path]` 挂在这里，这样不必改 `lib.rs`（模块注册是共享文件，见 AGENTS.md §2）。
+#[path = "aes67_adapt_log.rs"]
+mod aes67_adapt_log;
+
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -104,10 +109,19 @@ struct StatusSources<'a> {
     desired_mute: Option<bool>,
     /// 静音恢复看门狗状态（T42，`/api/status.mute_restore`）。
     mute_restore: &'a Value,
+    /// 静音状态审计最近事件（T47，`/api/status.mute_audit`）。
+    mute_audit: &'a Value,
 }
 
 /// 从 daemon 状态构造 `khaen-status/v1` 聚合对象（`now` 由调用方给出）。
+///
+/// 副作用（T49）：第一次被调用（`/api/status` 或 SSE）时启动 daemon 侧的 AES67 自适应缓冲调整
+/// 轮询线程（`aes67_adapt_log::ensure_watcher`）。它每 1 s 读一次 rt-host 状态文件，把
+/// `input_buffers[].adjustments[]` 里**新增**的调整逐条 `println!` 进 journal（systemd 收 stdout）。
+/// 线程只起一次，之后与有没有客户端连着无关：没人看页面也照样记日志；线程起不来只是少了这一路
+/// 日志，`/api/status` 照常返回。
 pub(crate) fn aggregate(state: &DaemonState, now: SystemTime) -> Value {
+    aes67_adapt_log::ensure_watcher(state.rt_status_file().to_path_buf());
     let engine = state.engine_config();
     let device = state.device_json();
     let calibration = state.calibration_status();
@@ -118,6 +132,8 @@ pub(crate) fn aggregate(state: &DaemonState, now: SystemTime) -> Value {
     // T42：用户期望的静音状态（持久在 model.json 的加法字段）与恢复看门狗的最近一轮结论。
     let desired_mute = state.model().desired_mute();
     let mute_restore = state.mute_restore_status();
+    // T47：静音状态审计（谁把静音改了）——进程内环形缓冲，不读环境、不碰设备。
+    let mute_audit = state.mute_audit().to_json();
     // socket status 往返（含至多一次重试）在这里发生；同步函数，调用方（handler）放到 blocking 线程池。
     let link = state.host_link().status_snapshot();
     aggregate_at(
@@ -134,6 +150,7 @@ pub(crate) fn aggregate(state: &DaemonState, now: SystemTime) -> Value {
             plan_watch: &plan_watch,
             desired_mute,
             mute_restore: &mute_restore,
+            mute_audit: &mute_audit,
         },
         now,
     )
@@ -534,6 +551,12 @@ fn aggregate_at(sources: &StatusSources<'_>, now: SystemTime) -> Value {
         .get("restore_state")
         .cloned()
         .unwrap_or(Value::Null);
+    // T47：这一轮恢复的依据（config = 配置里真存着开关；default = 配置缺失按默认有声音；
+    // null = 看门狗还没跑出结论）。让用户不用猜“为什么现在有声音/没声音”。
+    let restore_basis = mute_restore
+        .get("restore_basis")
+        .cloned()
+        .unwrap_or(Value::Null);
     let blocked_reason = mute_restore
         .get("blocked_reason")
         .cloned()
@@ -566,8 +589,13 @@ fn aggregate_at(sources: &StatusSources<'_>, now: SystemTime) -> Value {
         "desired_mute": desired_mute,
         "actual_mute": actual_mute,
         "restore_state": restore_state,
+        "restore_basis": restore_basis,
         "blocked_reason": blocked_reason,
         "mute_restore": mute_restore,
+        // 静音状态审计（T47，加法字段）：每次**真的**改了静音都有一条带稳定 source 的记录
+        // （user:/api/mute、user:/api/volume、mute_restore、poll_device:requires_mute、
+        // poll_device:intent_priority）；journal 里同一份数据也逐条打印。
+        "mute_audit": sources.mute_audit.clone(),
         "host_link": {
             "connected": connected,
             "mode": mode,
@@ -851,6 +879,7 @@ pub(crate) fn internal_failure_body(state: &DaemonState, message: &str) -> Value
     let plan_watch = state.plan_watch_status();
     let desired_mute = state.model().desired_mute();
     let mute_restore = state.mute_restore_status();
+    let mute_audit = state.mute_audit().to_json();
     aggregate_at(
         &StatusSources {
             bind: state.bind(),
@@ -865,6 +894,7 @@ pub(crate) fn internal_failure_body(state: &DaemonState, message: &str) -> Value
             plan_watch: &plan_watch,
             desired_mute,
             mute_restore: &mute_restore,
+            mute_audit: &mute_audit,
         },
         SystemTime::now(),
     )
@@ -1902,6 +1932,7 @@ mod tests {
                 plan_watch: &plan_watch,
                 desired_mute: None,
                 mute_restore: &crate::mute_restore::RestoreStatus::not_started().to_json(),
+                mute_audit: &crate::mute_audit::MuteAudit::silent().to_json(),
             },
             now,
         )
@@ -2171,7 +2202,9 @@ mod tests {
             "host_link",
             "input",
             "mode",
-            // T42：用户静音意图与恢复状态（顶层四个字段 + 同一份数据的 mute_restore 对象）。
+            // T47：静音状态审计（谁把静音改了；加法字段）。
+            "mute_audit",
+            // T42：静音开关与恢复状态（顶层四个字段 + 同一份数据的 mute_restore 对象）。
             "mute_restore",
             "muted",
             "not_wired",
@@ -2184,6 +2217,8 @@ mod tests {
             "readback",
             "reasons",
             "reconfigure",
+            // T47：这一轮恢复的依据（config/default；加法字段）。
+            "restore_basis",
             "restore_state",
             "safe",
             "schema",

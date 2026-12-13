@@ -1050,6 +1050,41 @@ impl ControlCore {
         format
     }
 
+    /// 运行态/安全状态的审计（T47）：在自报 status 时按**变化**留痕。
+    ///
+    /// 为什么在这里：`runtime_state` 的迁移发生在 khaen-host 的运行时（不在本次授权改动的文件里），
+    /// rt-host 只能在自报状态时看到它；daemon 每秒轮询几次 status，所以迁移后 1 s 内就会留下一条
+    /// `source=safety:fault` / `source=safety:recover` 的记录。只记**故障类**迁移：用户静音/
+    /// 保护静音的“谁改的”已经在请求点（control:mute / startup / calibration / commit_mode /
+    /// channels_commit）各记了一条，这里重复记只会刷屏。
+    fn audit_runtime_state(runtime_state: &str) {
+        static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.as_deref() == Some(runtime_state) {
+            return;
+        }
+        let previous = last.clone();
+        *last = Some(runtime_state.to_string());
+        drop(last);
+        match (previous.as_deref(), runtime_state) {
+            (Some("faulted"), recovered) if recovered != "faulted" => crate::mute_audit(
+                "safety:recover",
+                None,
+                Some(false),
+                "the latched safety fault was cleared; output audibility now follows the user mute switch again",
+                &[("runtime_state", recovered.to_string())],
+            ),
+            (_, "faulted") => crate::mute_audit(
+                "safety:fault",
+                None,
+                Some(true),
+                "the engine entered fail-closed safe mode (output muted, last-good graph kept) after a fault",
+                &[("runtime_state", "faulted".to_string())],
+            ),
+            _ => {}
+        }
+    }
+
     fn status(&self) -> Value {
         let Some(snapshot) = self.snapshot() else {
             let mut reasons = Map::new();
@@ -1108,6 +1143,7 @@ impl ControlCore {
             });
         };
         let status = &snapshot.status;
+        Self::audit_runtime_state(status.state.as_str());
         let graph = &status.graph;
         let lifecycle = &snapshot.lifecycle;
         let format_mismatch = self.engine_config != self.data_plane_format;
@@ -1323,12 +1359,25 @@ impl ControlCore {
                 mute,
                 applied_block,
                 idempotent,
-            } => json!({
-                "ok": true,
-                "mute": mute,
-                "applied_block": applied_block,
-                "idempotent": idempotent,
-            }),
+            } => {
+                // T47：静音**真的变化**才留痕（source=control:mute）；幂等重压不记。
+                // 这样"谁把静音改回去了"在 journal 里能直接 grep 到调用点。
+                if !idempotent {
+                    crate::mute_audit(
+                        "control:mute",
+                        Some(!mute),
+                        Some(mute),
+                        "control-plane mute op (POST /api/mute -> daemon -> rt-host); takes effect at the next block boundary",
+                        &[("applied_block", applied_block.to_string())],
+                    );
+                }
+                json!({
+                    "ok": true,
+                    "mute": mute,
+                    "applied_block": applied_block,
+                    "idempotent": idempotent,
+                })
+            }
             other => return Err(unexpected_reply(other)),
         };
         // 安全约束（SPEAKER-MAPPING P3.5）：/api/mute 必须能立即打断测试音。测试音走校准
@@ -1477,10 +1526,29 @@ impl ControlCore {
         }
         let mute = draft.target == RuntimeMode::Off;
         let reply = self.send(|ack| ControlCommand::Mute { mute, ack })?;
-        let applied_block = match reply {
-            CommandReply::Mute { applied_block, .. } => applied_block,
+        let (applied_block, idempotent) = match reply {
+            CommandReply::Mute {
+                applied_block,
+                idempotent,
+                ..
+            } => (applied_block, idempotent),
             other => return Err(unexpected_reply(other)),
         };
+        // T47：surface=mode 的 commit **会**改写输出静音开关（target==Off 静音、aes67/on 解除）。
+        // 这是既有语义（本次不改），但必须留痕：source=commit_mode。也就是说，只要有人在
+        // 改模式界面后 commit，刚解除的静音可能被"off -> 静音"这一条改回去——现在查得出来。
+        if !idempotent {
+            crate::mute_audit(
+                "commit_mode",
+                Some(!mute),
+                Some(mute),
+                "surface=mode commit maps the output mute switch onto the target mode (off = muted, aes67/on = unmuted): a mode commit can therefore override the user mute switch",
+                &[
+                    ("applied_block", applied_block.to_string()),
+                    ("mode", draft.target.as_str().to_string()),
+                ],
+            );
+        }
         self.mode = draft.target;
         Ok(json!({
             "ok": true,

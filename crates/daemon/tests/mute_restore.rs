@@ -59,6 +59,23 @@ async fn set_desired(server: &support::TestServer, mute: bool) -> Value {
     value
 }
 
+/// 直接写配置里的开关（等价“用户以前写过这个值”）。
+///
+/// T47 起 `POST /api/mute {mute:false}` 在设备不健康时会**正当拒绝**（409
+/// E_MUTE_BLOCKED_BY_DEVICE，且不发任何请求），所以“设备坏着但配置里写着要出声”这种前置条件
+/// 只能从持久化路径构造。入口拒绝行为由 `tests/mute_recovery.rs` 覆盖。
+fn seed_switch(server: &support::TestServer, mute: bool) {
+    assert_eq!(
+        server
+            .state
+            .model()
+            .set_desired_mute(mute)
+            .expect("seed the persisted mute switch"),
+        Some(mute),
+        "model.json must exist before seeding the switch"
+    );
+}
+
 fn restore_status(server: &support::TestServer) -> Value {
     server.state.mute_restore_status()
 }
@@ -153,7 +170,7 @@ async fn a_missing_device_blocks_the_unmute_and_records_the_reason() {
     seed_model(&server);
     mark_plan_in_sync(&server);
 
-    set_desired(&server, false).await;
+    seed_switch(&server, false);
     transport.simulate_engine_restart_muted();
     let before = transport.op_count("mute");
 
@@ -168,6 +185,11 @@ async fn a_missing_device_blocks_the_unmute_and_records_the_reason() {
     );
     let status = restore_status(&server);
     assert_eq!(status["restore_state"], json!("blocked"), "{status}");
+    assert_eq!(
+        status["restore_basis"],
+        json!("config"),
+        "the switch is persisted: the basis must say so: {status}"
+    );
     let reason = status["blocked_reason"].as_str().expect("a blocked reason");
     assert!(
         reason.contains("absent"),
@@ -191,8 +213,8 @@ async fn a_latched_safety_fault_blocks_the_unmute() {
     seed_model(&server);
     mark_plan_in_sync(&server);
 
-    set_desired(&server, false).await;
-    // 引擎因保护静音（用户开关本身的意图是“出声”）：mute=true 由假引擎回读。
+    seed_switch(&server, false);
+    // 引擎因保护静音（配置里的开关本身是“出声”）：mute=true 由假引擎回读。
     transport.set_program_mute(true);
     let before = transport.op_count("mute");
     assert_eq!(
@@ -394,27 +416,41 @@ async fn a_paused_input_keeps_pending_until_it_resumes() {
 }
 
 #[tokio::test]
-async fn an_engine_restart_alone_never_becomes_user_intent() {
+async fn an_engine_restart_without_a_persisted_switch_defaults_to_audible() {
     let transport = FakeTransport::with_rt_status(rt_status_document());
     let server = spawn_with_link(engine_link(&transport), None).await;
     seed_model(&server);
     mark_plan_in_sync(&server);
 
-    // 用户从没表过态，rt-host 重启后 fail-closed 静音：保持静音、不发请求、不写意图。
+    // T47（用户原话「直接把是否静音写到配置里，到下一次启动的时候直接读」）：
+    // 配置里还没有开关（老版本升级上来从没写过）→ 产品默认“有声音”，过完方案门 + 安全门后
+    // 下发一次 unmute，状态里标 restore_basis=default。
     transport.simulate_engine_restart_muted();
+    let line = khaen_daemon::mute_restore::restore_once(&server.state)
+        .expect("the default basis must restore audible output");
+    assert!(
+        line.contains("restore_basis=default") && line.contains("defaulted"),
+        "the log line must say the restore used the default basis: {line}"
+    );
+    assert_eq!(transport.op_count("mute"), 1);
+    assert_eq!(last_mute_call(&transport)["mute"], json!(false));
+    assert_eq!(
+        server.state.model().desired_mute(),
+        None,
+        "the default must never be written back as a user intent"
+    );
+    let status = restore_status(&server);
+    assert_eq!(status["restore_state"], json!("restored"), "{status}");
+    assert_eq!(status["restore_basis"], json!("default"), "{status}");
+    assert_eq!(status["desired_mute"], Value::Null, "{status}");
+    assert_eq!(status["actual_mute"], json!(false), "{status}");
+
+    // 幂等：下一轮一个请求都不发。
     assert_eq!(
         khaen_daemon::mute_restore::restore_once(&server.state),
         None
     );
-    assert_eq!(transport.op_count("mute"), 0);
-    assert_eq!(
-        server.state.model().desired_mute(),
-        None,
-        "the engine protecting itself must never be recorded as a user intent"
-    );
-    let status = restore_status(&server);
-    assert_eq!(status["restore_state"], json!("restored"), "{status}");
-    assert_eq!(status["desired_mute"], Value::Null, "{status}");
+    assert_eq!(transport.op_count("mute"), 1);
 }
 
 #[tokio::test]

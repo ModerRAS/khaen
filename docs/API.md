@@ -24,6 +24,7 @@
 | `unsupported` | 501 | op 存在但未实现（不假成功） |
 | `not_wired` | 503 | 后端能力未接线（不假成功） |
 | `host_link_unavailable` | 503 | daemon→rt-host 控制通道不可用 |
+| `E_MUTE_BLOCKED_BY_DEVICE` | 409 | 解除静音被设备/安全状态拒绝（**没有下发任何 mute 请求**，用户意图也不写盘；`details.device` / `details.fault` 给实测原因）。见 §4.2 |
 | `reconfigure_failed` / `ERR_RECONFIGURE_*` | 502 | 数据面热重配失败（含 rolled_back 明细） |
 | 其它 | 500 | 内部错误 |
 
@@ -70,7 +71,7 @@
 ## 4. 控制面（两阶段）
 | 方法 | 路径 | 请求 | 说明 |
 |---|---|---|---|
-| POST | `/api/mute` | `{mute:bool}`（旧名 `muted` 作为别名接受） | 静音立即生效，响应带真实回执（mute/muted 均回传）+ `persisted` / `persist_reason`（用户意图是否写进 `model.json`；见 §14） |
+| POST | `/api/mute` | `{mute:bool}`（旧名 `muted` 作为别名接受） | 静音立即生效，响应带真实回执（mute/muted 均回传）+ `persisted` / `persist_reason`（用户意图是否写进 `model.json`；见 §14）+ `latch_cleared`（T47：这次解除静音顺带清掉的陈旧安全锁存说明；null = 没清）。解除静音要先过设备健康门：不健康 → **409 `E_MUTE_BLOCKED_BY_DEVICE`** 且不发请求（§4.2） |
 | POST | `/api/prepare` | `{plan_path, plan_sha256}`（**必填**，缺省视为 400） | 方案草稿 -> `{ok, engine_token, graph_id, action, budget}` |
 | POST | `/api/commit` | `{engine_token}` | 生效 -> `{ok, version, graph_id, applied_block}` |
 | POST | `/api/abort` | `{engine_token}` | 丢弃草稿 -> `{ok, aborted}` |
@@ -96,6 +97,35 @@
 - 该端点只有 prepare/commit 两阶段，**没有 abort**；未提交草稿由后端 TTL 过期（UI 用本地“取消”丢弃即可，不假定服务端草稿已删）。
 - `writes_device` 必须如实：prepare=false、commit 成功=true；失败时不得显示成已写入。
 - **`/api/mute` 是应用输出软件静音，不写 MOTU/CueMix**：成功 200 只返回控制面回执 + `muted` 别名；没有 `motu` 字段，也不因 mute/unmute 改变任何 CueMix 状态。MOTU 控制是同一项目内的独立可选模块，只由 `/api/motu*` 的显式设备操作驱动。
+
+### 4.2 解除静音的设备健康门（T47，2026-12-13 现场修复）
+
+**现场**：用户点网页「保存并重启」后没声音；此后在网页解除静音也像没反应——手动给 rt-host 发
+`{"op":"mute","mute":false}` 返回 `ok:true, mute:false`，但 1 s 后 `status` 又变回 `mute=true`，
+只有 `systemctl restart khaen-rt-host` 之后再解除才恢复。
+
+**根因（两条，都在 daemon 侧）**：
+
+1. `daemon` 设备监督器的 `requires_mute()` 是**锁存**语义（`SafetySupervisor::clear_fault()` 只从
+   `Faulted` 成功，而监督器一旦 `latched` 就停止推进），设备恢复后锁存不会自己清；
+   `poll_device()` 每 `KHAEN_DEVICE_POLL_MS`（默认 500 ms）重新下发 `mute=true`，于是用户的解除静音
+   被永久压回去（`restore_state=blocked` 也是同一条锁存造成的）。
+2. 升级上来的 `model.json` 没有静音开关；旧实现"意图未知就什么都不做"，而 rt-host 启动是
+   fail-closed 静音 → 永远没声音。
+
+**现在的语义（`POST /api/mute {mute:false}` 与 `PUT /api/volume {muted:false}` 同一份实现）**：
+
+| 步骤 | 行为 |
+|---|---|
+| 1 设备健康判据 | `device_health()` 当场判定：daemon 监督器生命周期 `absent` → 不健康；rt-host 自报 `device_state=absent`/`absent_since!=null`/`fault!=null`/`runtime_state=faulted`/`silent=true&&mute=false`/`device.rate_asserted=false` → 不健康。**锁存本身不算"此刻坏着"**（否则判据变成死结） |
+| 2 健康 | 先 `clear_fault()` 清掉陈旧锁存，再下发 `mute=false`；响应带 `latch_cleared`（人读说明），审计里一条 `outcome=latch_cleared` |
+| 3 不健康 | **不发任何 mute 请求**，返回 409 `E_MUTE_BLOCKED_BY_DEVICE`（`details.device` = 监督器 + rt-host 相关字段，`details.fault` = 逐条原因，`details.retry` = 恢复后重试）。`desired_mute` 也不写（不留假成功），消息里说明"设备恢复后再试" |
+| 4 `mute:true` | 与以前一样：加静音永远安全，不过健康门 |
+
+`poll_device()` 的强制静音保留（真故障时必须压住），但**不再压回"用户已表达且设备健康"的解除**：
+`requires_mute()==true` 时若设备此刻健康且 `desired_mute==false`（配置里就是用户要出声）→ 自动
+`clear_fault()` 并跳过本轮强制静音。安全性：真故障时健康判据不成立，静音照旧；清完之后下一轮
+仍从 `requires_mute()` 重新判断，监督器若再次发现故障会在一个轮询周期内重新锁存。
 
 ## 5. /api/channels（数据面热重配，两阶段）
 | 方法 | 路径 | 请求 | 成功响应 |
@@ -493,9 +523,12 @@ CueMix/控制面写入只允许 4 类用途：①切采样率；②切光口模�
 - `db = 0`：不改变电平（输出级 bit-exact 直通）；`db <= -60`：视作静音（线性增益 0）。
 - **静音开关复用既有 `program_mute`**（等价 `POST /api/mute`，不另造状态）：`{muted:true|false}` 走
   同一 `mute` op（rt-host 侧仍会立即打断测试音）。rt-host 的启动静音策略
-  （`KHAEN_START_MUTED`，默认静音）仍是重启后的**唯一 fail-closed 基线**；用户的静音**意图**
-  （T42 起）写进 `model.json` 的 `desired_mute` 加法字段，由 §14 的看门狗在方案重推完成后
-  按它恢复（设备缺失/安全故障时保持静音）。
+  （`KHAEN_START_MUTED`，默认静音）仍是重启后的**唯一 fail-closed 基线**；
+  `mute` **开关本身**（T47 起，配置里只有一个字段）写进 `model.json` 的 `desired_mute`，
+  由 §14 的看门狗在方案重推完成后按它恢复（设备缺失/安全故障时保持静音）。
+- **解除静音的设备健康门（T47）**：`{muted:false}` 与 `POST /api/mute {mute:false}` 是**同一份实现**
+  （`send_user_mute`）：设备不健康 → **409 `E_MUTE_BLOCKED_BY_DEVICE`** 且不发请求；健康 → 先清陈旧
+  锁存再下发，响应多一个 `latch_cleared` 字段。详见 §4.2。
 - **持久化**：`db` 下发成功后写进既有设置文件 `model.json` 的加法字段 `master_volume_db`
   （不新开配置文件、不改 `graph_id`/`config_version`）；daemon 的恢复看门狗（`KHAEN_VOLUME_RESTORE`，
   默认开，周期 `KHAEN_VOLUME_RESTORE_MS` 默认 2000 ms）在 rt-host 重启后按持久值重新下发（op 幂等），
@@ -533,7 +566,23 @@ daemon 的**方案看门狗**：每 `KHAEN_PLAN_WATCH_MS`（默认 1000 ms）用
 方案看门狗（`plan_watch`）1 s 内把方案推回去，但**没人恢复静音开关**——用户装新版 /
 `systemctl restart khaen-rt-host` 之后听到的是静音，要自己去网页点“取消静音”。
 
-**做法**：只持久化**用户意图**，在引擎回到预期方案之后按它恢复；用户从没表过态时保持静音。
+**做法（T47 按用户原话定稿：「直接把是否静音写到配置里，到下一次启动的时候直接读」）**：
+
+- 配置里就**一个**开关：`model.json` 的 `desired_mute`（`true`=静音，`false`=出声，
+  缺省=从没写过）。**没有第二份"上次观测状态"**，也不把运行态（保护静音/校准静音/
+  commit_mode 引起的静音）往配置里写——那些是"结果"，不是用户的开关。
+- **写**：只有用户入口成功后写——`POST /api/mute`、`PUT /api/volume {muted}`。
+- **读**：daemon 启动时读；rt-host（重新）起来后，过**方案门 + 安全门**再按配置值恢复：
+  配置 `true` → 保持静音且**零请求**；配置 `false` → 发 unmute（核对回执 `mute` + 块边界回读，
+  失败 3 次后 `failed` + 指数退避）。
+- **配置缺失**（老版本升级上来从没写过）→ 默认 `false`（**有声音**），状态里标
+  `restore_basis="default"`；默认值**不写回**配置（不伪造用户意图）。写过就标 `"config"`。
+- **安全门不放宽**：`runtime_state=faulted`、`device_state=absent`、`fault` 非 null、
+  `silent=true` 而 `mute=false`、daemon 监督器 `requires_mute()` → `blocked` + 原因；
+  `runtime_state=idle/starting`、`input_paused=true`、校准中、方案未 `in_sync` → `pending`（等条件）。
+  注意 rt-host 的 `safe_mode` 含"用户自己按的静音"，不能单独当安全判据。
+  daemon 设备监督器的 `requires_mute()` 是**锁存**：只有用户显式解除静音且设备此刻健康时才会
+  被清掉（§4.2），看门狗本身绝不代替用户去解除静音。
 
 - **落盘点**：`model.json` 的加法字段 `desired_mute: bool`（`true`=用户要静音，`false`=用户要出声，
   缺省=从没表过态）。只在两个用户入口**成功后**写入：`POST /api/mute`、`PUT /api/volume {muted}`。
@@ -555,15 +604,144 @@ daemon 的**方案看门狗**：每 `KHAEN_PLAN_WATCH_MS`（默认 1000 ms）用
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
-| `desired_mute` | `bool`/`null` | 持久化的用户意图（`null` = 从没表过态，重启后保持静音） |
+| `desired_mute` | `bool`/`null` | 配置里的静音开关（`null` = 从没写过 → 按默认"有声音"处理，**不**等于"重启后保持静音"） |
 | `actual_mute` | `bool`/`null` | rt-host 自报的 `mute`（与顶层 `muted` 同源；拿不到为 null） |
 | `restore_state` | string | `restored`（无待恢复）/ `pending`（等条件）/ `blocked`（安全边界，不会解除静音）/ `failed`（发过但未确认，已退避）/ `disabled`（看门狗关闭） |
+| `restore_basis` | string/`null` | 这一轮恢复的依据（T47）：`config`（配置里真的存着开关）/ `default`（缺失 → 默认有声音）/ `null`（看门狗还没跑出结论） |
 | `blocked_reason` | `string`/`null` | `blocked` / `failed` 的真实原因 |
-| `mute_restore` | object | 同一份数据 + `attempts` / `last_attempt_at` / `restored_at` / `enabled` / `interval_ms` / `detail` |
+| `mute_restore` | object | 同一份数据 + `restore_basis` / `attempts` / `last_attempt_at` / `restored_at` / `enabled` / `interval_ms` / `detail`（`detail` 里写明依据与依据值） |
+| `mute_audit` | object | **静音状态审计**（T47，加法字段）：`{total, limit, events:[{at, source, target, observed, outcome, detail}]}`，最近 `limit` 条。`source` 是稳定机器码：`user:/api/mute` / `user:/api/volume` / `mute_restore` / `poll_device:requires_mute` / `poll_device:intent_priority`；`outcome`：`applied` / `idempotent` / `failed` / `blocked` / `latch_cleared` |
 
 **开关**：`KHAEN_MUTE_RESTORE=0` 关闭（`restore_state=disabled`），`KHAEN_MUTE_RESTORE_MS=<200..60000>`
 调周期；非法值**启动即失败（退出码 2）**。`KHAEN_RT_TARGET=process`（进程内引擎）不参与恢复：
-没有独立的 rt-host 重启可对照，`restore_state=blocked` + 原因（不会自动解除静音）。
+没有独立的 rt-host 重启可对照；配置里有开关时 `restore_state=blocked` + 原因，没有开关时
+`restored` + 说明（进程内引擎保持它当前的静音状态，不自动解除）。
 
-**NOT_RUN**：N150 真机验证（重启 rt-host 后自动回到未静音且无声音泄漏）需在真机上做；
-本轮只有假 rt-host 传输的自动化测试。
+**静音审计（T47）**：daemon 侧每次真的改了静音都记一条——stdout 一行
+`khaen-daemon mute-audit at=... source=... target=... observed=... outcome=...`
+（`journalctl -u khaen-daemon | grep mute-audit` 直接定案），同一份数据也在
+`/api/status.mute_audit`。rt-host 侧对应 `journalctl -u khaen-rt-host | grep mute-audit`，`source` ∈
+`startup` / `control:mute` / `commit_mode` / `calibration` / `channels_commit` / `safety:fault` / `safety:recover`。
+**只在状态真的变化时记**（回执幂等/同值重压不记），避免刷屏。
+
+**plan prepare/commit 不动静音**（T47 取证）：`prepare_json`/`store_plan_draft`/`commit_json`
+（`crates/rt-host/src/control/core.rs`）里没有 `ControlCommand::Mute`、没有 `request_mute`、也不写
+`status.muted`。**会**改静音的是：`commit_mode`（surface=mode，`target==Off` → 静音、`aes67/on` →
+解除；既有语义，现留痕 `source=commit_mode`）、校准 enter/leave、`channels_commit` 的临时静音。
+
+**NOT_RUN**：N150 真机验证（重启 rt-host 后自动回到配置里的状态且无声音泄漏、journal 里的
+`mute-audit` 行与页面/接口一致）需在真机上做；本轮只有假 rt-host 传输的自动化测试。
+
+## 15. 一键自动更新 /api/update/*（T48）
+
+**背景**：用户要求「在后台点一下按钮，能够全都自动更新」。设备上装一个版本要：拉 tar.gz → 校验
+sha256 → 解包 → 逐文件校验 manifest → 安装到 /opt/khaen/releases/<ver> → 原子切 current → 重启
+daemon。这套流程现在由 daemon 自己驱动（不再要求人 ssh 上去跑 install.sh），前端只点一个按钮。
+
+**为什么是 202 + job（而不是同步请求）**：下载/校验/装包几十秒到几分钟，并且安装脚本最后会重启
+daemon 自己；同步 HTTP 请求必然超时，也看不到真实步骤。所以 `POST /api/update/apply` 只做同步
+可校验的部分（开关/忙碌/目标版本/降级/磁盘/执行器能力），把 job 落盘后立刻回 202；真实步骤与
+进度由前端轮询 `GET /api/update/status` 读取（**进度只来自后端真实事件，前端不自己造**）。
+
+**为什么安装要脱离 daemon 生命周期**：`deploy/install.sh` 最后执行 `systemctl restart khaen-daemon`。
+daemon 的直接子进程与 daemon 在同一个 systemd cgroup 里，restart 会把它一起 SIGTERM；`setsid`/
+`nohup` 只脱离进程组、不脱离 cgroup，属于假隔离。因此 daemon 用 `systemd-run --unit=khaen-update-<id>`
+`--collect` 起瞬态 unit 跑安装脚本；**这一步要求 daemon 以 root 运行且宿主有 systemd-run**，
+否则 `apply`/`rollback` 直接 503 `E_UPDATE_UNSUPPORTED`（不假装能更新）。
+
+| 方法 | 路径 | 请求 | 响应 |
+|---|---|---|---|
+| GET | `/api/update/status` | 无 | 200（**永远 200**）：`{ok,schema:"khaen-update/v1",enabled,disabled_reason,current:{version,commit,crate_version,release_version},latest:{version,notes,published_at,size,sha256,asset_name,asset_url,sha256_url,source,fetched_at}\|null,update_available,checked_at,job:{id,kind,step,step_label,progress,started_at,ended_at,from_version,target_version,error:{code,message}\|null,rollback:{target_version,script,started_at,ended_at,ok,error}\|null,handoff_at,log_path,archive_path}\|null,rollback:{available,version,path,script,reason},capability:{available,reason},source,deploy_root,updates_dir,auto_rollback,install_timeout_ms,reasons}`；状态文件损坏只写 `reasons.state_file`，不 500 |
+| POST | `/api/update/check` | `{}`（空体等价） | 200：同 status 形状（`latest` 已刷新、`checked_at` 已写）。只读：不动 job。失败码：503 `E_UPDATE_SOURCE`（本地源不存在/scheme 不支持）、502 `E_UPDATE_NETWORK`（连不上/HTTP 非 200/curl 失败）、502 `E_UPDATE_PARSE`（不是发布文档/没有可用的 tar.gz/没有 sha256 资产且没有 digest）、403 `E_UPDATE_DISABLED`。message 带真实原因 |
+| POST | `/api/update/apply` | `{version?:string,allow_downgrade?:boolean}`（空体 = 更新到 latest） | **202**：同 status 形状（`job.step=downloading` 起）。同步拒绝：409 `E_UPDATE_BUSY`（已有 job 在跑，details.job_id/step）、409 `E_UPDATE_SAME_VERSION`（目标 == 当前）、409 `E_UPDATE_DOWNGRADE`（目标 < 当前且没给 allow_downgrade=true，details.current/target）、409 `E_UPDATE_NO_TARGET`（还没 check 过，或请求的版本不是源里公布的版本）、507 `E_UPDATE_DISK`（可用空间 < 包大小 x 2，details.required_bytes/available_bytes）、502 `E_UPDATE_PARSE`（源没公布 sha256/字节数）、503 `E_UPDATE_UNSUPPORTED`（宿主不能脱离生命周期执行）、403 `E_UPDATE_DISABLED`、400 `bad_request`（字段类型错） |
+| POST | `/api/update/rollback` | `{}`（空体） | **202**：同 status 形状（`job.kind=rollback`，`job.step=rolling_back`）。409 `E_UPDATE_NO_ROLLBACK`（deploy_root 下没有别的 release / 没有 rollback.sh）、409 `E_UPDATE_BUSY`、503 `E_UPDATE_UNSUPPORTED`、403 `E_UPDATE_DISABLED` |
+
+**job 状态机（步骤全部真实）**：
+
+| step | 含义 | progress 上界 |
+|---|---|---|
+| `downloading` | 正在下载 `latest.asset_url` 到 `<updates_dir>/<asset>` | 0.05 → 0.40（按 transport 实测字节线性推进；对端不给长度时停在 0.05） |
+| `verifying` | 校验整包 sha256（不符 → `E_UPDATE_SHA_MISMATCH`） | 0.50 |
+| `extracting` | 系统 tar 解包到 `<updates_dir>/stage-<job_id>/` | 0.60 |
+| `verifying_manifest` | 逐条校验 `manifest.json` 的 path/bytes/sha256 与解包内容（不符 → `E_UPDATE_MANIFEST_MISMATCH`，message 带条目名与期望/实际） | 0.65 → 0.80（按已核对文件数） |
+| `installing` | 已交棒 `systemd-run ... <stage>/deploy/install.sh <archive>`；daemon 即将被脚本重启 | 0.90 |
+| `rolling_back` | 安装失败后的自动回滚 / 手动回滚正在执行（同样是脱离生命周期执行） | 0.90 |
+| `succeeded` | 新 daemon 的 `/healthz` 版本 == 目标版本（**重启后对账**写入） | 1.0 |
+| `failed` | 任一步失败（`job.error.code/message` 原样给前端；失败时进度停在失败那一刻，不补到 100%） | 失败时的值 |
+| `rolled_back` | 回滚后 daemon 的版本 == 回滚目标 | 1.0 |
+
+**安装结果如何判定（重启后对账 + 超时）**：交棒前 daemon 先把状态写成 `step=installing` +
+`target_version` + `handoff_at/handoff_unix_ms` 落盘（脚本一运行就可能杀掉本进程，之后再写来不及）。
+新 daemon 启动时读 `<state_dir>/update-state.json` 并调用 `reconcile_startup`：
+
+1. `step=installing` 且运行版本 == 目标 → 记 `succeeded`（版本是唯一可信证据；不轻信脚本退出码）；
+2. `step=installing` 且版本没变 → 记 `failed`（`E_UPDATE_INSTALL_FAILED`），并按 `KHAEN_UPDATE_AUTO_ROLLBACK`
+   （默认开）**自动回滚**到 `from_version`：`systemd-run ... <rollback.sh> <from_version>`，回滚结果写
+   `job.rollback`；下一次重启看到版本 == 回滚目标 → `rolled_back`，否则 `E_UPDATE_ROLLBACK_FAILED`；
+3. 其它非终态（downloading/verifying/extracting/verifying_manifest）→ 记 `failed`（`E_UPDATE_INTERRUPTED`，
+   还没交棒，什么都没装，不需要回滚）；
+4. daemon 没回来（安装把服务搞挂）：下一次启动同样走到 1/2 的判断；daemon 一直活着但脚本早退：
+   看门狗（`KHAEN_UPDATE_WATCHDOG_MS`，默认 5000 ms）在 `handoff_at + KHAEN_UPDATE_INSTALL_TIMEOUT_MS`
+   （默认 180000 ms）之后触发同一套对账 —— 这就是「状态文件超时」的含义。
+
+**状态文件**（`<state_dir>/update-state.json`，schema `khaen-update-state/v1`，原子写：tmp + rename）：
+
+```json
+{
+  "schema": "khaen-update-state/v1",
+  "checked_at": "2026-12-13T10:00:00Z",
+  "latest": { "version": "0.3.0", "notes": "...", "published_at": "...", "size": 12345678,
+              "sha256": "<64 hex>", "asset_name": "khaen-0.3.0-linux-x86_64.tar.gz",
+              "asset_url": "https://.../khaen-0.3.0-linux-x86_64.tar.gz",
+              "sha256_url": "https://.../khaen-0.3.0-linux-x86_64.tar.gz.sha256",
+              "source": "https://api.github.com/repos/ModerRAS/khaen/releases",
+              "fetched_at": "2026-12-13T10:00:00Z" },
+  "job": { "id": "upd-1797130604-0", "kind": "update", "step": "installing",
+           "step_label": "installing 0.3.0: deploy/install.sh is running; khaen-daemon will restart",
+           "progress": 0.9, "started_at": "...", "ended_at": null,
+           "from_version": "0.2.19", "target_version": "0.3.0",
+           "error": null, "rollback": null,
+           "handoff_at": "...", "handoff_unix_ms": 1797130604000,
+           "log_path": "/var/lib/khaen/updates/upd-...install.log",
+           "archive_path": "/var/lib/khaen/updates/khaen-0.3.0-linux-x86_64.tar.gz" }
+}
+```
+
+**更新源**（`KHAEN_UPDATE_SOURCE`，缺省 GitHub Releases API）：
+
+- GitHub 原生形状：`GET https://api.github.com/repos/ModerRAS/khaen/releases`（数组，取第一条非 draft 非
+  prerelease）；从 `assets` 选名字含 `linux-x86_64.tar.gz` 的包（`KHAEN_UPDATE_TARGET` 决定架构标记），
+  同名 `.sha256` 资产会被自动拉取（发布流水线上传的就是 sha256sum 格式）；没有 `.sha256` 时接受 assets
+  的 `digest`（`sha256:...`）。
+- 任意 https/http URL 或 `file:` 路径（离线镜像/测试）：接受本节的归一化文档
+  `{schema:"khaen-update-source/v1",version,notes?,published_at?,asset:{name,url?,size?,sha256?}}`，
+  相对 `url` 按文档所在目录/URL 解析；`file:` 指向目录时自动读 `<dir>/release.json`。
+- **sha256 是硬要求**：源没公布 sha256 时 `apply` 直接 502 `E_UPDATE_PARSE`（绝不装未校验的包）。
+- https 走系统 curl/wget（N150 部署脚本已强制依赖 curl），http 用 std 的最小实现（含 chunked 与重定向），
+  file 直接读；不引入任何新的第三方 crate（仓库离线构建）。
+
+**磁盘/权限**：可用空间必须 ≥ 包大小 x 2（下载 + 解包），用 `df -P -k` 实测；daemon 需要写
+`<state_dir>/updates`（N150 为 `/var/lib/khaen/updates`）、root 权限调用 `systemd-run`；解包/校验
+用系统 `tar` 与 daemon 自带的 sha256（`khaen_core::sha256`）。
+
+**开关与配置**（daemon 启动时解析一次，handler 不读环境）：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `KHAEN_UPDATE` | 开 | `0`/`false`/`off` 关闭（端点 403 `E_UPDATE_DISABLED`）；其它值按 fail-closed 视为关闭并给原因 |
+| `KHAEN_UPDATE_SOURCE` | GitHub Releases API | 任意 https/http URL 或 `file:` 路径 |
+| `KHAEN_UPDATE_DIR` | `<state_dir>/updates` | 下载/解包/日志目录 |
+| `KHAEN_UPDATE_DEPLOY_ROOT` | `/opt/khaen` | releases/current 的根；rollback 从这里的真实文件系统读 |
+| `KHAEN_UPDATE_INSTALL_TIMEOUT_MS` | 180000 | 交棒后等新 daemon 回来的超时（看门狗用） |
+| `KHAEN_UPDATE_AUTO_ROLLBACK` | 1 | 安装失败是否自动回滚 |
+| `KHAEN_UPDATE_WATCHDOG_MS` | 5000 | 看门狗轮询间隔 |
+
+**安全边界**：check 只读；apply 的每次失败都在拉起 install.sh **之前**中止；安装脚本以
+`<stage>/deploy/install.sh <archive>` 调用（不带 `--no-restart`，脚本会自己重启 daemon）；安装脚本与
+rollback.sh 都是**发布包内**的版本（不执行设备上被手改过的脚本）；manifest 的 path 拒绝绝对路径与
+`..` 穿越；包的 sha256 与 manifest 逐文件校验都通过才交棒。
+
+**NOT_RUN**：N150 真机的一键更新（真下载 GitHub 资产 + systemd-run + 重启 + 对账）需要设备窗口，
+本轮只有假更新源/假执行器的自动化测试（`crates/daemon/tests/update.rs`，25 条）；前端 E2E 用假后端
+验证写路径。
+
