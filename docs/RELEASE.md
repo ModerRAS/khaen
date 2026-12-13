@@ -186,6 +186,7 @@ bash deploy/release.sh --version 0.2.27 --notes /tmp/notes-0.2.27.md
 | 第 7 步下载/sha | 删 `dist/release/<tag>` 重下（`--clobber` 会覆盖） | `--version <同一版本>` |
 | 第 8 步设备侧 | 按提示排（`systemctl status khaen-rt-host`、`journalctl -u khaen-rt-host`、核对 `/opt/khaen/current`）；设备已是该版本时第 8 步会跳过安装、只重启并复核 | `--version <同一版本>` |
 | 第 9 步门禁红 | 按门禁的 `[FAIL]` 逐条修；门禁红了＝部署没完成 | `--version <同一版本>` |
+| 第 9 步 5/7「index asset 名/sha 不一致」 | 本地 `webui/dist` 是**旧构建**（门禁拿它当参考件）：`(cd webui && npm run build)` 或 `cargo xtask ui` 重建到与 HEAD 一致，再重跑 | `--version <同一版本>` |
 
 ## 8. 硬保证（都在代码里，不靠自觉）
 
