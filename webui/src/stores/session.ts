@@ -15,7 +15,12 @@
  * 模块底部用 reactive state + 共享 ApiClient 组装单例，供 Vue 组件与路由守卫使用。
  */
 import { reactive } from 'vue'
-import { ApiClient, DEFAULT_API_VERSION, isApiError } from '../api/client.ts'
+import {
+  ApiClient,
+  DEFAULT_API_VERSION,
+  isApiError,
+  setDefaultOnUnauthorized,
+} from '../api/client.ts'
 import { createAuthApi, type AuthApi, type AuthTokenResponse } from '../api/auth.ts'
 import { classifyAuthError, type AuthErrorCode } from '../api/errors.ts'
 import type { SessionStatus } from '../types/auth.ts'
@@ -329,6 +334,12 @@ const controller = createSessionController(sessionState, {
 })
 
 /** 供后续模块（M2 状态页等）复用的同源 REST 客户端。 */
+// F-07：任何 `new ApiClient()` 的读接口也要走「会话失效 → 统一跳登录」，
+// 否则页面只会显示一句 unauthorized（巡检里发现的静默失败）。
+setDefaultOnUnauthorized(() => {
+  controller.handleUnauthorized()
+})
+
 export { apiClient }
 
 export function ensureSession(options?: { force?: boolean }): Promise<SessionStatus> {

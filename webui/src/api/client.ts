@@ -167,6 +167,18 @@ export interface RawBytesResponse {
 }
 
 /** 同源 REST 客户端。 */
+/**
+ * 全局 401 处理器（F-07）：`new ApiClient()` 不带 onUnauthorized 时用它，避免某个读接口自己
+ * new 一个 client 把「会话失效统一跳登录」弄丢（页面只剩一句 unauthorized）。
+ * 由会话 store 在装配共享 client 时注册一次；显式传 onUnauthorized 的实例仍然优先。
+ */
+let defaultOnUnauthorized: ((error: ApiError) => void) | null = null
+
+/** 注册/清除全局 401 处理器（传 null 清除）。 */
+export function setDefaultOnUnauthorized(handler: ((error: ApiError) => void) | null): void {
+  defaultOnUnauthorized = handler
+}
+
 export class ApiClient {
   private readonly baseUrl: string
   private readonly fetchImpl: ApiFetch
@@ -193,7 +205,7 @@ export class ApiClient {
       })
     this.fetchImpl = fetchImpl
     this.csrfToken = options.csrfToken ?? null
-    this.onUnauthorized = options.onUnauthorized ?? null
+    this.onUnauthorized = options.onUnauthorized ?? defaultOnUnauthorized
     this.onForbidden = options.onForbidden ?? null
     this.onVersionMismatch = options.onVersionMismatch ?? null
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
