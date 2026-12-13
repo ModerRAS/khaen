@@ -41,7 +41,22 @@ import RoutingMobileEditor from '@/components/routing/RoutingMobileEditor.vue'
 import ConnectionPickerSheet from '@/components/routing/ConnectionPickerSheet.vue'
 import ConnectionEditSheet from '@/components/routing/ConnectionEditSheet.vue'
 import { formatNumericText } from '@/lib/numericDraft'
-import { readGainDraft, readTapsDraft } from '@/lib/controlDrafts'
+import { readGainDraft } from '@/lib/controlDrafts'
+import {
+  DEFAULT_TAPS,
+  FILTER_ALGOS,
+  buildFilterPayload,
+  filterDraftFrom,
+  filterDraftSnapshot,
+  type FilterDraftError,
+  type FilterDraftSnapshot,
+  type FilterDraftState
+} from '@/components/routing/filterDraft'
+import {
+  initialOpenStreams,
+  reconcileOpenStreams,
+  toggleOpenStream
+} from '@/components/routing/openStreams'
 import {
   buildInputRows,
   buildOutputRows,
@@ -74,7 +89,14 @@ const roles = ref(new Map<string, string>())
 const loading = ref(false)
 const error = ref<string | null>(null)
 const applying = ref(false)
+/**
+ * 展开的流分组。语义见 components/routing/openStreams.ts：
+ * 首次加载全部展开；之后每次 load() 只按「消失的流」收缩、不改用户的折叠选择；
+ * 只有用户的 toggleStream / expandAll / collapseAll 能改变它。
+ */
 const openStreams = ref(new Set<string>())
+/** 已经出现过的流 id（判断「新出现的流」用；只增不减，见 openStreams.ts 文件头注释）。 */
+const knownStreams = ref(new Set<string>())
 
 /* NOTE(T323): 曾经把行标题用「滚动监听 + 位移变量」顶到左边，实际效果是往右滑时标题被
  * 推到格子上、盖住内容（2026-12-12 真机）。现在改成真 sticky
@@ -91,10 +113,7 @@ interface PendingCell {
   filter?: CellFilter | null
 }
 
-/** 算法下拉：IIR 家族 + FIR（FIR 用 LR4 的幅度目标，mode=fir + taps）。 */
-const FILTER_ALGOS = ['LR2', 'LR4', 'BW2', 'BW4', 'FIR'] as const
-const FIR_TYPE = 'LR4'
-const DEFAULT_TAPS = 1024
+/* 算法下拉 / FIR 常量在 components/routing/filterDraft.ts（与「显式启用开关」的纯逻辑放在一起）。 */
 const FILTER_CACHE_KEY = ['khaen', 'filters', 'v2', 'routing'].join('.')
 const appliedFilters = ref(new Map<string, CellFilter>())
 
@@ -471,13 +490,7 @@ function streamConnected(group: StreamGroup): number {
 }
 
 function toggleStream(id: string): void {
-  const next = new Set(openStreams.value)
-  if (next.has(id)) {
-    next.delete(id)
-  } else {
-    next.add(id)
-  }
-  openStreams.value = next
+  openStreams.value = toggleOpenStream(openStreams.value, id)
 }
 
 function expandAll(): void {
@@ -810,6 +823,11 @@ interface SheetState {
    */
   gainText: string
   connected: boolean
+  /**
+   * 显式「启用滤波 / 分频」开关（2026-12-13 用户要求）。
+   * 开关关 = 不启用，写盘 filter:null；**不再用「频率留空」暗示不启用**。
+   */
+  filterEnabled: boolean
   kind: 'low_cut' | 'high_cut'
   /** 频率保持字面文本（\`type=number\` 的 .value 会把 \`-\` 之类中间态净化成空串）。 */
   hz: string
@@ -818,6 +836,12 @@ interface SheetState {
 }
 
 const sheet = ref<SheetState | null>(null)
+/**
+ * 关掉开关时保留的频率/类型/算法/抽头（key = cellKey）。
+ * 用户要求「关掉开关后已填的频率下次打开还在」——草稿只存最终 filter（关 = null），
+ * 所以这里单独留一份最近一次填过的值；只在本地内存，不冒充设备状态。
+ */
+const filterDraftCache = ref(new Map<string, FilterDraftSnapshot>())
 /** 抽屉里的频率校验：输入时不打扰，失焦/回车（change）才校验。 */
 const sheetHzError = ref<string | null>(null)
 /** 抽屉里的抽头数校验（FIR 才用它；旧实现 `Number(taps) || DEFAULT_TAPS` 会把 0 静默换成默认值）。 */
@@ -831,18 +855,20 @@ function openSheet(input: string, output: string): void {
   sheetHzError.value = null
   sheetTapsError.value = null
   const current = shown(input, output)
-  const filter = cellFilter(input, output)
   const gain = current.connected ? current.gain ?? 0 : 0
+  // 已有滤波 → 开关默认开、频率回填；没有 → 开关默认关，并沿用上次填过的值（下次打开还在）。
+  const draft = filterDraftFrom(cellFilter(input, output), filterDraftCache.value.get(cellKey(input, output)) ?? null)
   sheet.value = {
     input,
     output,
     gain,
     gainText: sheetGainText(gain),
     connected: current.connected,
-    kind: filter?.kind ?? 'low_cut',
-    hz: filter === null ? '' : String(filter.hz),
-    algo: filter === null ? 'LR4' : filter.mode === 'fir' ? 'FIR' : filter.filter_type,
-    taps: String(filter?.taps ?? DEFAULT_TAPS)
+    filterEnabled: draft.enabled,
+    kind: draft.kind,
+    hz: draft.hzText,
+    algo: draft.algo,
+    taps: draft.tapsText
   }
 }
 
@@ -887,12 +913,52 @@ function onSheetGainInput(event: Event): void {
   sheet.value = { ...target, gainText: text, gain: nextGain }
 }
 
-/** 采样率上限校验（菜单与抽屉共用）。 */
+/** 采样率上限校验（菜单与抽屉共用）。开关关时不校验；空值在「应用」时按必填报错。 */
 function onSheetHzChange(): void {
   const target = sheet.value
   if (target === null) return
+  if (!target.filterEnabled) {
+    sheetHzError.value = null
+    return
+  }
   const text = String(target.hz).trim()
   sheetHzError.value = text === '' ? null : hzValidationError(Number(text))
+}
+
+/** 纯逻辑错误码 → 用户文案（中英双语在 routingV2 分片里）。 */
+function filterErrorText(error: FilterDraftError): string {
+  if (error === 'hz_required') return t('routingV2.filterHzRequired')
+  if (error === 'taps_invalid') return t('routingV2.draftTapsInvalid')
+  if (error === 'hz_too_high') {
+    const rate = statusState.data?.format.plan_rate ?? null
+    return t('routingV2.filterHzTooHigh', { limit: String(rate === null ? '' : rate / 2) })
+  }
+  return t('routingV2.filterInvalidNumber')
+}
+
+/** 把「当前草稿 + 采样率」变成 payload；不合法时把错误落到对应输入框并返回 null。 */
+function filterPayloadFromDraft(
+  draft: FilterDraftState,
+  hzError: { value: string | null },
+  tapsError: { value: string | null }
+): { filter: CellFilter | null } | null {
+  const result = buildFilterPayload(draft, statusState.data?.format.plan_rate ?? null)
+  if (!result.ok) {
+    const error = result.error ?? 'hz_invalid'
+    const text = filterErrorText(error)
+    if (error === 'taps_invalid') tapsError.value = text
+    else hzError.value = text
+    ElMessage.error(text)
+    return null
+  }
+  return { filter: result.filter }
+}
+
+/** 记住本格填过的频率/类型/算法/抽头（开关关掉后下次打开还在）。 */
+function rememberFilterDraft(draft: FilterDraftState, input: string, output: string): void {
+  const next = new Map(filterDraftCache.value)
+  next.set(cellKey(input, output), filterDraftSnapshot(draft))
+  filterDraftCache.value = next
 }
 
 function hzValidationError(hz: number): string | null {
@@ -905,6 +971,15 @@ function hzValidationError(hz: number): string | null {
 
 function closeSheet(): void {
   sheet.value = null
+}
+
+/** 抽屉里切换「启用滤波」：只清校验提示，已填的频率/算法/抽头一律保留。 */
+function onSheetFilterToggle(): void {
+  const target = sheet.value
+  if (target === null) return
+  sheetHzError.value = null
+  sheetTapsError.value = null
+  if (target.filterEnabled) onSheetHzChange()
 }
 
 function sheetTitle(): string {
@@ -938,42 +1013,23 @@ function sheetApply(): void {
     ElMessage.error(t('routingV2.draftGainInvalid'))
     return
   }
-  const hzText = String(target.hz).trim()
-  let filter: CellFilter | null = null
-  if (hzText !== '') {
-    const hz = Number(hzText)
-    const problem = hzValidationError(hz)
-    if (problem !== null) {
-      sheetHzError.value = problem
-      ElMessage.error(problem)
-      return
-    }
-    const isFir = target.algo === 'FIR'
-    let taps: number | null = null
-    if (isFir) {
-      // 旧实现是 `Number(target.taps) || DEFAULT_TAPS`：输入 0 或清空会被静默换成 512。
-      const tapsDraft = readTapsDraft(String(target.taps))
-      if (tapsDraft.status !== 'ok' || tapsDraft.commit === undefined) {
-        sheetTapsError.value = t('routingV2.draftTapsInvalid')
-        ElMessage.error(t('routingV2.draftTapsInvalid'))
-        return
-      }
-      taps = tapsDraft.commit
-    }
-    filter = {
-      kind: target.kind,
-      hz,
-      filter_type: isFir ? FIR_TYPE : target.algo,
-      mode: isFir ? 'fir' : 'iir',
-      taps
-    }
+  // 显式开关：关 = 不校验频率、写 filter:null；开 = 频率必填（留空不再表示不启用）。
+  const draftState: FilterDraftState = {
+    enabled: target.filterEnabled,
+    kind: target.kind,
+    hzText: target.hz,
+    algo: target.algo,
+    tapsText: target.taps
   }
+  const payload = filterPayloadFromDraft(draftState, sheetHzError, sheetTapsError)
+  if (payload === null) return
+  rememberFilterDraft(draftState, target.input, target.output)
   markDraft({
     in_channel: target.input,
     out_channel: target.output,
     gain_db: clamp(target.gain),
     connected: target.connected,
-    filter
+    filter: payload.filter
   })
   void applyThroughRegistry().then((ok) => {
     if (ok) sheet.value = null
@@ -1034,6 +1090,10 @@ function menuSetGain(gain: number): void {
 }
 
 const menuStage = ref<'menu' | 'editor'>('menu')
+/** 右键菜单的滤波校验错误（与抽屉一样只在应用时拦，不静默改值）。 */
+const menuFilterError = ref<string | null>(null)
+/** 右键菜单里的显式「启用滤波」开关（与抽屉同一语义，见 filterDraft.ts）。 */
+const menuFilterEnabled = ref(false)
 const menuKind = ref<'low_cut' | 'high_cut'>('low_cut')
 const menuHz = ref<string>('')
 const menuAlgo = ref<string>('LR4')
@@ -1042,56 +1102,48 @@ const menuTaps = ref<string>(String(DEFAULT_TAPS))
 function openMenuFilterState(): void {
   const target = menu.value
   menuStage.value = 'menu'
+  menuFilterError.value = null
   if (target === null) return
-  const filter = cellFilter(target.input, target.output)
-  menuKind.value = filter?.kind ?? 'low_cut'
-  menuHz.value = filter === null ? '' : String(filter.hz)
-  menuAlgo.value = filter === null ? 'LR4' : filter.mode === 'fir' ? 'FIR' : filter.filter_type
-  menuTaps.value = String(filter?.taps ?? DEFAULT_TAPS)
+  const draft = filterDraftFrom(cellFilter(target.input, target.output), filterDraftCache.value.get(cellKey(target.input, target.output)) ?? null)
+  menuFilterEnabled.value = draft.enabled
+  menuKind.value = draft.kind
+  menuHz.value = draft.hzText
+  menuAlgo.value = draft.algo
+  menuTaps.value = draft.tapsText
 }
 
 function menuOpenFilterEditor(): void {
   menuStage.value = 'editor'
 }
 
-/** 编辑器保存：类型/频率/算法三样分开选；FIR 才带 taps；只提示配对，不自动改别的格子。 */
+/**
+ * 编辑器保存：与抽屉共用同一套「显式启用」语义。
+ * 开关关 = 写 filter:null（不校验频率）；开关开 = 频率必填 + 采样率上限 + FIR 抽头校验。
+ * 只提示配对，不自动改别的格子。
+ */
 function menuSaveFilter(): void {
   const target = menu.value
   if (target === null) return
-  const hz = Number(menuHz.value)
-  if (!Number.isFinite(hz) || hz <= 0) {
-    ElMessage.error(t('routingV2.filterInvalidNumber'))
-    return
+  const draftState: FilterDraftState = {
+    enabled: menuFilterEnabled.value,
+    kind: menuKind.value,
+    hzText: menuHz.value,
+    algo: menuAlgo.value,
+    tapsText: menuTaps.value
   }
-  // 采样率未知时不做上限判断（不编数值）；已知就必须 < fs/2
-  const rate = statusState.data?.format.plan_rate ?? null
-  const limit = rate === null ? null : rate / 2
-  if (limit !== null && hz >= limit) {
-    ElMessage.error(t('routingV2.filterHzTooHigh', { limit: String(limit) }))
-    return
-  }
-  const isFir = menuAlgo.value === 'FIR'
-  const taps = isFir ? Number(menuTaps.value) : null
-  if (isFir && (!Number.isFinite(taps) || taps === null || taps <= 0)) {
-    ElMessage.error(t('routingV2.filterInvalidNumber'))
-    return
-  }
+  const payload = filterPayloadFromDraft(draftState, menuFilterError, menuFilterError)
+  if (payload === null) return
+  rememberFilterDraft(draftState, target.input, target.output)
   const current = shown(target.input, target.output)
   markDraft({
     in_channel: target.input,
     out_channel: target.output,
     gain_db: current.gain ?? 0,
     connected: current.connected,
-    filter: {
-      kind: menuKind.value,
-      hz,
-      filter_type: isFir ? FIR_TYPE : menuAlgo.value,
-      mode: isFir ? 'fir' : 'iir',
-      taps: isFir ? taps : null
-    }
+    filter: payload.filter
   })
   menu.value = null
-  ElMessage.info(t('routingV2.filterTwinHint'))
+  ElMessage.info(payload.filter === null ? t('routingV2.filterDisabledNote') : t('routingV2.filterTwinHint'))
 }
 function menuClearFilter(): void {
   const target = menu.value
@@ -1123,7 +1175,17 @@ async function load(): Promise<void> {
       }
     }
     roles.value = map
-    openStreams.value = new Set(routing.inputs.length > 0 ? [streams.value[0]?.id ?? ''] : [])
+    // 展开状态语义（2026-12-13 用户缺陷，勿改回「只开第一个流」）：
+    // - 首次加载：全部展开（流少，用户要看每个流的通道）；
+    // - 之后任何 load()（应用成功后刷新 / 409 重读）：保留用户当前的展开状态，
+    //   只把数据里已消失的流从集合里删掉；仍存在的流不新增、不减少。
+    //   旧实现无条件重置成 new Set([第一个流])，用户改一个格子后就被迫折叠。
+    const streamIds = streams.value.map((group) => group.id)
+    const nextOpen = firstLoad
+      ? initialOpenStreams(streamIds)
+      : reconcileOpenStreams(openStreams.value, knownStreams.value, streamIds)
+    openStreams.value = nextOpen.open
+    knownStreams.value = nextOpen.known
     clearDraft()
     if (firstLoad) {
       // 格子必须先可见：首屏把横向滚动位置钉回 0（不依赖浏览器上一帧的残留位置）。
@@ -1392,8 +1454,8 @@ onBeforeUnmount(() => {
         />
       </div>
 
-      <!-- 桌面（>=768px）：矩阵 -->
-      <div v-else class="k-card">
+      <!-- 桌面（>=768px）：矩阵。matrix-card 是「铺满可用宽高」的高度链锚点（styles/v2.css 矩阵段）。 -->
+      <div v-else class="k-card matrix-card">
       <div v-if="matrix.inputs.length === 0 && orphans.length === 0" class="k-empty">
         <div class="t">{{ t('routingV2.emptyTitle') }}</div>
         <div class="h">{{ t('routingV2.emptyHint') }}</div>
@@ -1647,9 +1709,23 @@ onBeforeUnmount(() => {
 
       <div class="sheet-divider">{{ t('routingV2.sheetFilter') }}</div>
       <div class="sheet-grid">
+        <!-- 显式开关：关掉 = 不启用（写 filter:null），不再用「频率留空」暗示；已填字段保留。 -->
+        <label class="sheet-field filter-switch">
+          <span>{{ t('routingV2.filterEnabled') }}</span>
+          <input
+            v-model="sheet.filterEnabled"
+            type="checkbox"
+            role="switch"
+            :aria-checked="sheet.filterEnabled ? 'true' : 'false'"
+            :aria-label="t('routingV2.filterEnabled')"
+            data-testid="sheet-filter-enabled"
+            @change="onSheetFilterToggle"
+          />
+        </label>
+        <p v-if="!sheet.filterEnabled" class="k-small k-dim">{{ t('routingV2.filterDisabledHint') }}</p>
         <label class="sheet-field">
           <span>{{ t('routingV2.filterKind') }}</span>
-          <select v-model="sheet.kind">
+          <select v-model="sheet.kind" :disabled="!sheet.filterEnabled">
             <option value="low_cut">{{ t('routingV2.lowCut') }}</option>
             <option value="high_cut">{{ t('routingV2.highCut') }}</option>
           </select>
@@ -1658,20 +1734,22 @@ onBeforeUnmount(() => {
           <span>{{ t('routingV2.freqHz') }}</span>
           <input
             v-model="sheet.hz"
+            data-testid="sheet-hz"
             type="number"
             min="0"
             step="any"
             inputmode="decimal"
             placeholder="Hz"
+            :disabled="!sheet.filterEnabled"
             @focus="sheetHzError = null"
             @change="onSheetHzChange"
             @blur="onSheetHzChange"
           />
         </label>
-        <p v-if="sheetHzError !== null" class="field-error" role="alert">{{ sheetHzError }}</p>
+        <p v-if="sheetHzError !== null" class="field-error" role="alert" data-testid="sheet-hz-error">{{ sheetHzError }}</p>
         <label class="sheet-field">
           <span>{{ t('routingV2.filterAlgo') }}</span>
-          <select :value="sheet.algo" @change="onSheetAlgoChange">
+          <select :value="sheet.algo" :disabled="!sheet.filterEnabled" @change="onSheetAlgoChange">
             <option v-for="algo in FILTER_ALGOS" :key="algo" :value="algo">{{ algo }}</option>
           </select>
         </label>
@@ -1683,19 +1761,20 @@ onBeforeUnmount(() => {
             inputmode="numeric"
             autocomplete="off"
             data-testid="sheet-taps"
+            :disabled="!sheet.filterEnabled"
             @input="sheet.taps = ($event.target as HTMLInputElement).value"
           />
         </label>
         <p v-if="sheetTapsError !== null" class="field-error" role="alert">{{ sheetTapsError }}</p>
       </div>
-      <p class="k-small k-dim">{{ t('routingV2.filterTwinHint') }}</p>
+      <p v-if="sheet.filterEnabled" class="k-small k-dim">{{ t('routingV2.filterTwinHint') }}</p>
       <p class="k-small k-dim">{{ t('routingV2.sheetApplyHint') }}</p>
 
       <template #actions>
         <button type="button" class="k-btn ghost" @click="sheetToggleConnect">
           {{ sheet.connected ? t('routingV2.sheetDisconnect') : t('routingV2.sheetRestore') }}
         </button>
-        <button type="button" class="k-btn primary" :disabled="applying" @click="sheetApply">
+        <button type="button" class="k-btn primary" :disabled="applying" data-testid="sheet-apply" @click="sheetApply">
           {{ t('routingV2.sheetApply') }}
         </button>
         <button type="button" class="k-btn ghost" @click="closeSheet">{{ t('routingV2.sheetClose') }}</button>
@@ -1714,28 +1793,41 @@ onBeforeUnmount(() => {
           <button type="button" @click="menuClearFilter">{{ t('routingV2.filterClear') }}</button>
         </template>
         <template v-else>
+          <div class="row filter-switch filter-switch--menu">
+            <span>{{ t('routingV2.filterEnabled') }}</span>
+            <input
+              v-model="menuFilterEnabled"
+              type="checkbox"
+              role="switch"
+              :aria-checked="menuFilterEnabled ? 'true' : 'false'"
+              :aria-label="t('routingV2.filterEnabled')"
+              data-testid="menu-filter-enabled"
+            />
+          </div>
+          <p v-if="!menuFilterEnabled" class="hint">{{ t('routingV2.filterDisabledHint') }}</p>
           <div class="row">
             <span>{{ t('routingV2.filterKind') }}</span>
-            <select v-model="menuKind">
+            <select v-model="menuKind" :disabled="!menuFilterEnabled">
               <option value="low_cut">{{ t('routingV2.lowCut') }}</option>
               <option value="high_cut">{{ t('routingV2.highCut') }}</option>
             </select>
           </div>
           <div class="row">
             <span>{{ t('routingV2.freqHz') }}</span>
-            <input v-model="menuHz" type="number" min="0" step="any" placeholder="Hz" inputmode="decimal" />
+            <input v-model="menuHz" type="number" min="0" step="any" placeholder="Hz" inputmode="decimal" :disabled="!menuFilterEnabled" />
           </div>
           <div class="row">
             <span>{{ t('routingV2.filterAlgo') }}</span>
-            <select v-model="menuAlgo">
+            <select v-model="menuAlgo" :disabled="!menuFilterEnabled">
               <option v-for="algo in FILTER_ALGOS" :key="algo" :value="algo">{{ algo }}</option>
             </select>
           </div>
           <div v-if="menuAlgo === 'FIR'" class="row">
             <span>{{ t('routingV2.filterTaps') }}</span>
-            <input v-model="menuTaps" type="number" min="1" step="1" />
+            <input v-model="menuTaps" type="number" min="1" step="1" :disabled="!menuFilterEnabled" />
           </div>
-          <p class="hint">{{ t('routingV2.filterTwinHint') }}</p>
+          <p v-if="menuFilterError !== null" class="hint err" role="alert">{{ menuFilterError }}</p>
+          <p v-if="menuFilterEnabled" class="hint">{{ t('routingV2.filterTwinHint') }}</p>
           <div class="row actions">
             <button type="button" class="primary" @click="menuSaveFilter">{{ t('routingV2.filterSave') }}</button>
             <button type="button" @click="menuStage = 'menu'">{{ t('routingV2.filterBack') }}</button>
@@ -1960,6 +2052,79 @@ tr.child.orphan td.rh { color: var(--khaen-warn-text); }
   gap: 12px;
   font-size: var(--khaen-font-small);
   color: var(--khaen-text-secondary);
+}
+
+/* 显式「启用滤波 / 分频」开关（2026-12-13 用户要求）：触控高度 44px，轨道 48×26。
+ * 关掉只改这个布尔值：频率/类型/算法/抽头全部保留，下次打开还在。 */
+.filter-switch {
+  min-height: 44px;
+}
+
+.filter-switch input[type='checkbox'] {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  width: 48px;
+  height: 26px;
+  margin: 0;
+  border-radius: 999px;
+  border: 1px solid var(--khaen-border-strong);
+  background: var(--khaen-chip);
+  position: relative;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.filter-switch input[type='checkbox']::after {
+  content: '';
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--khaen-text-muted);
+  transition: transform 0.15s, background 0.15s;
+}
+
+.filter-switch input[type='checkbox']:checked {
+  background: var(--khaen-accent);
+  border-color: var(--khaen-accent);
+}
+
+.filter-switch input[type='checkbox']:checked::after {
+  transform: translateX(22px);
+  background: #fff;
+}
+
+.filter-switch input[type='checkbox']:focus-visible {
+  outline: 2px solid var(--khaen-accent);
+  outline-offset: 2px;
+}
+
+.filter-switch input[type='checkbox']:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* 右键菜单较窄：同一开关压到 40×24，仍可点。 */
+.filter-switch--menu input[type='checkbox'] {
+  width: 40px;
+  height: 24px;
+}
+
+.filter-switch--menu input[type='checkbox']::after {
+  width: 16px;
+  height: 16px;
+}
+
+.filter-switch--menu input[type='checkbox']:checked::after {
+  transform: translateX(16px);
+}
+
+/* 菜单里的校验错误用危险色（.hint 本身是中性灰）。 */
+.ctxfilter .hint.err {
+  color: var(--khaen-danger, #f87171);
 }
 
 .field-error {

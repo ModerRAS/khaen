@@ -413,6 +413,7 @@ html[data-theme='light'] .k-btn.primary { color: var(--khaen-ok-text); }
 
 /* ------------------------------------------------- 路由矩阵（v2 table.m 移植） */
 
+/* 兜底高度只给「没有桌面高度链」的场景（手机不渲染矩阵；见下面 @media (min-width:768px)）。 */
 .k-mx-wrap {
   overflow: auto;
   max-height: 470px;
@@ -421,7 +422,11 @@ html[data-theme='light'] .k-btn.primary { color: var(--khaen-ok-text); }
   border-radius: var(--khaen-radius-table);
 }
 
+/* width:100% + 单元格 min-width（不是固定 width）：
+ * - 输出列少时表格铺满容器宽度（不留右边一条空白）；
+ * - 输出列多时按最小列宽撑开，由 .k-mx-wrap 横向滚动（滚动条可见、可操作）。 */
 .k-mx {
+  width: 100%;
   border-collapse: separate;
   border-spacing: 0;
   font-family: var(--khaen-font-mono);
@@ -513,7 +518,8 @@ html[data-theme='light'] .k-btn.primary { color: var(--khaen-ok-text); }
 .k-mx tr.child .ci { font-size: 10px; color: var(--khaen-text-muted); }
 
 .k-mx tr.child td.c {
-  width: 50px;
+  /* min-width 而不是 width：列少时跟着表格铺满拉伸，列多时保底 50px 并触发横向滚动。 */
+  min-width: 50px;
   height: 30px;
   text-align: center;
   font-size: 12px;
@@ -526,6 +532,55 @@ html[data-theme='light'] .k-btn.primary { color: var(--khaen-ok-text); }
 .k-mx .n { color: var(--khaen-warning); }
 .k-mx b { color: var(--khaen-text); }
 .k-mx .e { color: var(--khaen-text-muted); opacity: 0.5; }
+
+/* ------------------------------ 路由矩阵：铺满可用宽高（2026-12-13 真机缺陷）
+ *
+ * 现象：页面很宽很高，矩阵容器却只有写死的 max-height:470px，且表格宽度按内容算——
+ * 结果下面空一大片、右边也没铺到头（用户原话「没有显示到底，只能上边显示几个通道」）。
+ *
+ * 做法（只在桌面 >=768px；手机 <768px 是列表式编辑器，根本不渲染矩阵）：
+ * - 高度链 app-main → app-content → .page-lock → .routing-v2 → .matrix-card → .k-mx-wrap：
+ *   每一级 min-height:0 允许收缩，最后一级 flex:1 吃掉剩余高度，表格在容器里自行纵向滚动；
+ * - .app-content 用确定的 height（不是 min-height）：auto 高度的 flex 容器按内容撑开，
+ *   负剩余空间不会让矩阵收缩，反而把页面顶出纵向滚动条；固定高度后溢出交给矩阵自己滚；
+ * - :has(.routing-v2) 把这条链限定在路由页，别的页面布局一点不变。
+ *
+ * 违背信号：又给 .k-mx-wrap 写回固定 max-height；或把 .app-content 全局改成 height:100%
+ * （会把所有页面的滚动行为改掉）。
+ */
+@media (min-width: 768px) {
+  /* 必须是 height（不是 min-height）：auto 高度的 flex 容器按内容撑开，负剩余空间
+   * 不会让 .k-mx-wrap 收缩，矩阵反而把页面顶出纵向滚动条。固定成 app-main 内容区高度后，
+   * 由矩阵容器自己纵向滚动。 */
+  .app-content:has(.routing-v2) {
+    height: 100%;
+  }
+
+  .app-content:has(.routing-v2) > .page-lock {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .app-content:has(.routing-v2) .routing-v2 {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  .app-content:has(.routing-v2) .routing-v2 > .matrix-card {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .app-content:has(.routing-v2) .matrix-card > .k-mx-wrap {
+    flex: 1 1 auto;
+    min-height: 240px;
+    max-height: none;
+  }
+}
 
 /* ---------------------------------------------------------------- 响应式 */
 
