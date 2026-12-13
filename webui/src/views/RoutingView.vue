@@ -11,6 +11,7 @@
  * - PUT 是**整表替换**：提交时先 GET 全表再合并 delta，带 expected_version；409 自动重读重放；
  * - cells 是唯一事实：没有条目 = 没有路由，空表合法（全静音）。
  */
+import { presetConfirmTexts } from '@/components/routing/presetConfirm'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -1334,10 +1335,22 @@ async function apply(): Promise<boolean> {
 async function applyPreset(name: RoutingPresetName): Promise<void> {
   const current = matrix.value
   if (current === null || current.version === null) return
-  // D-09：预设成功后 clearDraft() 会清掉全部草稿 —— 有未保存改动先确认，取消就不发请求。
+  // T367：预设是立刻写入并生效的动作（不是草稿），所以**总是**先确认：
+  // 有草稿时告诉用户会丢几项，没草稿时告诉用户会立刻写入并生效。取消就一句话都不发。
   const draftCount = pending.value.size
-  if (!(await confirmDiscardDrafts())) {
-    ElMessage.warning(t('routingV2.discardDraftsKept', { count: draftCount }))
+  const texts = presetConfirmTexts(draftCount)
+  try {
+    await ElMessageBox.confirm(
+      t(texts.messageKey, { count: draftCount }),
+      t(texts.titleKey, { count: draftCount }),
+      {
+        type: 'warning',
+        confirmButtonText: t(texts.okKey),
+        cancelButtonText: t('common.cancel')
+      }
+    )
+  } catch {
+    if (draftCount > 0) ElMessage.warning(t('routingV2.discardDraftsKept', { count: draftCount }))
     return
   }
   try {
