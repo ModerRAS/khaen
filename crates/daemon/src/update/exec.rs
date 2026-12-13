@@ -245,8 +245,7 @@ impl DiskSpace for SystemDisk {
             let text = String::from_utf8_lossy(&output.stdout);
             let line = text
                 .lines()
-                .filter(|line| !line.trim().is_empty())
-                .next_back()
+                .rfind(|line| !line.trim().is_empty())
                 .ok_or_else(|| "df printed no output".to_string())?;
             let available_kb = line
                 .split_whitespace()
