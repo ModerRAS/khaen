@@ -11,7 +11,7 @@ const messages = {
   mode: {
     pageTitle: '工作模式',
     subtitle:
-      '输入使能两阶段（off / aes67）：prepare 只生成草稿，commit 才在块边界生效。当前模式来自 GET /api/status 的 mode；为空时显示原因，不用提交回执顶替。',
+      '输入使能分两步：先准备（只生成草稿），再生效（在块边界切换）。当前模式由后台上报；为空时显示原因，不拿上次回执顶替。',
     capability: {
       title: '界面能力',
       desc: '来自元数据接口的 surfaces / not_wired：未接通的能力显示原因，不渲染可点击的假操作。',

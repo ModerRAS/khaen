@@ -11,7 +11,7 @@ const messages = {
   mode: {
     pageTitle: 'Operating mode',
     subtitle:
-      'Two-phase input enable (off / aes67): prepare only stages a draft, commit applies at a block boundary. The current mode comes from GET /api/status mode; when it is empty the page shows the reason and never substitutes the last commit receipt.',
+      'Input enable happens in two steps: prepare stages a draft, then apply switches it at a block boundary. The current mode comes from the background service; when it is empty the page shows the reason instead of the last receipt.',
     capability: {
       title: 'Surface capability',
       desc: 'From the metadata endpoint surfaces / not_wired: not-wired capabilities show the reason and never render clickable fake actions.',

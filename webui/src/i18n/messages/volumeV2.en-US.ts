@@ -26,7 +26,7 @@ const messages = {
     restore: {
       title: 'Mute restore status',
       line: 'Mute restore: {state}',
-      hint: 'After a rt-host or daemon restart the daemon restores the mute switch you last set. Data comes from /api/status; fields the daemon does not report are shown as not reported.',
+      hint: 'After the audio engine or background service restarts, your last mute state comes back; fields that could not be read show as not reported.',
       state: {
         restored: 'Restored',
         pending: 'In progress',
@@ -41,7 +41,7 @@ const messages = {
       restoredAt: 'Last restore: {time}',
       lastAttemptAt: 'Last attempt: {time}',
       nextAttemptAt: 'Next attempt: {time}',
-      disabledHint: 'Automatic restore is disabled (the daemon started with KHAEN_MUTE_RESTORE=0): the mute switch is not restored after a restart and has to be toggled manually.',
+      disabledHint: 'Auto restore is off in this deployment: mute state is not restored after a restart, so toggle it yourself.',
       daemonDetail: 'backend service note: {detail}',
       loadFailed: 'Cannot read the mute restore state: {reason}',
     },

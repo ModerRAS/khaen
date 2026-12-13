@@ -20,8 +20,8 @@ const messages = {
     unassigned: '未分配',
     busy: '正在校准，稍后再试',
     notWired: '后端未接入喇叭测试：{reason}',
-    noReason: 'daemon 未给出原因',
-    capabilityUnknown: '能力快照里没有测试音状态（/api/meta 未上报 speaker_test）：能不能播只能由一次请求确定，失败会显示 daemon 原文。',
+    noReason: '后台没有给出原因',
+    capabilityUnknown: '能力快照里没有测试音状态：能不能播只能发一次请求才知道，失败会显示后台原文。',
     gateDenied: '出声门禁拒绝：{reason}',
     failed: '测试失败',
     failedReason: '测试失败：{reason}'
@@ -30,7 +30,7 @@ const messages = {
     editable: '可编辑',
     bannerTitle: '最近一次校准',
     bannerValue: '{time} · 版本 {version}',
-    bannerUnknown: 'daemon 未上报校准时间',
+    bannerUnknown: '后台未上报校准时间',
     bannerNote: '下列极性/延迟/电平为校准算出的结果；手动改动会标记并作为下次校准的起点。',
     gotoCalibration: '去校准 →',
     showUnassigned: '显示未分配通道',
@@ -39,12 +39,12 @@ const messages = {
     apply: '应用',
     applying: '应用中 {done}/{total}',
     applyBusy: '引擎正忙（409）：稍后再点应用，已应用的通道不会回滚',
-    applyBusyCode: '{busy}；daemon 原文：{reason}',
+    applyBusyCode: '{busy}；后台原文：{reason}',
     applyRolledBack: '{failure}；已按相反顺序回滚前 {rolled} 项，未生效。',
     applyRollbackFailed: '{failure}；且已应用的部分**回滚失败**（{reason}）：请刷新后人工核对脏通道：{dirty}',
-        attrsReadbackMismatch: '回读与预期不一致：{dirty}（daemon 接受了写入，但回读不是这个值；草稿保留，可核对后重试）。',
+        attrsReadbackMismatch: '回读与预期不一致：{dirty}（后台接受了写入，但回读不是这个值；草稿保留，可核对后重试）。',
 applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
-    forbiddenHint: '会话令牌失效（CSRF 头缺失）：刷新页面重新登录后再试',
+    forbiddenHint: '登录状态已失效：刷新页面重新登录后再试',
     colDevice: '设备',
     colChannel: '通道',
     colRole: '角色',
@@ -64,15 +64,15 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
     partial: '部分缺失',
     coeffsStale: '系数待重算',
     coeffsStaleTitle: '该通道用旧版系数（rev {rev}，当前 {current}）',
-    loading: '正在读取 /api/channels…',
+    loading: '正在读取通道信息…',
     failed: '读取通道属性失败：{reason}',
-    notWired: 'daemon 未上报 channels[]，通道属性不可用。',
+    notWired: '后台未上报通道列表，通道属性暂不可用。',
     empty: '当前没有通道。',
     footDelay: '延迟按声速折算：1 ms ≈ 34.3 cm（20 °C 空气中 343 m/s）。',
     footFilters: 'HPF、LPF 由「低音分配」决定，这里只读。',
     draftInvalid: '有 {count} 个输入不是有效数字：先改正再应用（应用按钮已拦住，不会静默跳过这些值）。',
     draftInvalidCell: '不是有效的数字：改正后才能应用；清空输入框 = 撤销该字段的本地改动。',
-    draftClearHint: '清空输入框 = 撤销该字段的本地改动（daemon 没有「清除为未设置」的写接口）。'
+    draftClearHint: '清空输入框 = 撤销这个字段的本地改动（后台没有「清空为未设置」的接口）。'
   },
   app: {
     name: 'khaen',
@@ -132,7 +132,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
       lpf: 'LPF（低通）',
       source: '来源',
       empty: '没有通道数据',
-      emptyHint: '先到「设备与映射」确认输出设备与通道：通道清单由 daemon 探测决定，前端不补。',
+      emptyHint: '先到「设备与映射」确认输出设备与通道：通道清单由后台探测决定，页面不补。',
       polarity: { normal: '正相', inverted: '反相' },
     },
     role: { unassigned: '未分配' },
@@ -182,7 +182,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
     userMenu: '用户菜单',
     themeToggle: '切换深浅色',
     version: '版本',
-    versionHint: 'release 版本（来自 daemon /healthz）；未知时不显示数值'
+    versionHint: '发布版本（来自后台服务）；未知时不显示数值'
   },
   theme: {
     label: '主题',
@@ -212,15 +212,15 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
   },
   fault: {
     title: '运行时故障',
-    desc: '来自 /api/status 顶层 fault（rt-host 结构化安全故障）；null = rt-host 明确上报当前没有锁存故障。',
-    wizardTitle: '运行时故障（/api/status）',
+    desc: '来自后台的运行故障信息；没有锁存故障时会明确说明。',
+    wizardTitle: '运行时故障',
     wizardDesc:
-      '本步测量所处的运行时故障：字段来自 /api/status 顶层 fault（不是本 job 的回执）；「可恢复」只表示恢复类别，不代表已恢复。',
+      '这一步测量所处的运行故障：字段来自后台状态（不是本次任务回执）；「可恢复」只说明恢复方式，不代表已经恢复。',
     jobTitle: '本 job 上报的故障',
-    jobDesc: '来自本 job 详情顶层 fault 字段；后端未上报该字段时改用 /api/status 的运行时故障。',
-    none: '无锁存故障（rt-host 明确上报 fault = null）。',
+    jobDesc: '来自本次任务详情；后台未上报时改用当前运行故障。',
+    none: '没有锁存故障（后台明确上报无故障）。',
     unreportedReason: '故障未上报：{reason}',
-    unreportedNoReason: '故障未上报：后端没有提供结构化 fault（旧 rt-host 或 file 回退）；这不等于「没有故障」。',
+    unreportedNoReason: '故障未上报：后台没有提供故障详情（旧版本或降级读取）；这不等于「没有故障」。',
     malformed: '故障字段结构异常，无法解析（{detail}）；不据此推断是否发生过故障。',
     unknownValueHint: '（后端未定义的取值，原样显示）',
     recoverableNote: '「可恢复」只表示恢复类别，故障此刻尚未清除——不写成「已恢复」。',
@@ -244,13 +244,13 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
     },
     recoverability: {
       automatic: '自动恢复',
-      controlPlane: '需控制面操作',
+      controlPlane: '需手动清除',
       restartRequired: '需重启进程',
       hardwareRequired: '需人工处理硬件'
     },
     recoverabilityHint: {
-      automatic: '数据面条件恢复后自动清除（例如输入重新有流、欠载计数归零）。',
-      controlPlane: '需要控制面显式动作才能清除（例如重试设备或重载方案）。',
+      automatic: '音频恢复后会自己清除（例如输入重新有流、欠载计数归零）。',
+      controlPlane: '要手动操作才能清除（例如重试设备或重新加载方案）。',
       restartRequired: '需要改配置/方案并重启进程。',
       hardwareRequired: '需要硬件/现场人工处理（例如设备不在位）。'
     },
@@ -390,7 +390,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
   overview: {
     title: '概览',
     subtitle:
-      '运行状态、输入/输出统计、当前方案与控制通道。数据来自 daemon 的 /api/status 聚合，5 秒轮询，页面隐藏时暂停。',
+      '运行状态、输入/输出统计、当前方案与连接状态。数据来自后台聚合，5 秒刷新一次，切走后暂停。',
     error: {
       title: '无法获取运行状态'
     },
@@ -410,7 +410,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
     },
     notice: {
       stale: '控制通道状态过期（连接={connected}，新鲜度={age}）；当前显示的是最后一次成功获取的数据。',
-      hostLinkNotWired: '控制通道不可用：host_link 字段全部为 null；变更控制需要 daemon 与 rt-host 的控制通道恢复。',
+      hostLinkNotWired: '连接异常：后台没有上报连接信息；要改设置需要连接恢复。',
       hostLinkNotWiredReason: '控制通道不可用：{reason}',
       refreshFailed: '刷新失败：{message}（最后成功更新 {time}）。仍在显示最后一次成功获取的数据。'
     },
@@ -437,13 +437,13 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
       failed: '复制失败（浏览器未允许访问剪贴板）'
     },
     notWiredList: {
-      title: '未接入项（daemon 上报）',
-      desc: '以下能力由 /api/status 的 not_wired 如实上报为未接入，页面不展示假数据。'
+      title: '未接入项（后台上报）',
+      desc: '以下能力后台如实上报为未接入，页面不展示假数据。'
     },
     card: {
       runtime: {
         title: '运行状态',
-        desc: 'rt-host 块引擎状态与 uptime',
+        desc: '音频引擎状态与运行时长',
         field: {
           state: '状态',
           muted: '静音',
@@ -479,8 +479,8 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
         title: '当前方案',
         desc: '已应用的方案文件与版本',
         field: {
-          graphId: 'graph_id',
-          sha256: 'sha256',
+          graphId: '方案标识',
+          sha256: '校验值',
           version: '版本',
           latencySamples: '延迟（samples）',
           appliedAt: '应用时间',
@@ -509,7 +509,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
         field: {
           group: '组播地址',
           port: '端口',
-          pt: 'payload type',
+          pt: '数据类型（PT）',
           channels: '接收声道',
           map: '通道映射'
         }
@@ -522,18 +522,18 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
           verdict: '结论',
           activeJob: '进行中 job'
         },
-        stub: '本卡只读展示 daemon /api/calibration/jobs 上报的最近一次 job；拿不到数据时显示未接入原因，不展示假数据。'
+        stub: '本卡只读展示后台上报的最近一次校准任务；拿不到时显示原因，不展示假数据。'
       },
       control: {
         title: '控制通道',
-        desc: 'daemon ↔ rt-host 控制链路',
+        desc: '后台与音频引擎的连接',
         field: {
           connected: '已连接',
           statusAgeMs: '状态新鲜度',
           since: '连接起始时间',
-          socket: 'socket 路径'
+          socket: '连接路径'
         },
-        notWiredHint: '控制通道不可用：host_link 字段为 null，变更控制需要控制通道恢复。'
+        notWiredHint: '连接不可用：后台没有上报连接信息；要改设置需要连接恢复。'
       }
     }
   },
@@ -997,12 +997,12 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
     pageTitle: '系统信息',
     logsPageTitle: '日志',
     subtitle:
-      '版本与构建、主机、服务、设备、控制通道、日志、诊断与维护。数据来自 daemon 的 /api/system/*；缺失字段如实显示「未接入」，不展示假数据。',
+      '版本与构建、主机、服务、设备、连接、日志、诊断与维护。数据来自后台；缺失字段如实显示「未接入」，不展示假数据。',
     logsSubtitle:
-      'daemon / rt-host 的 journalctl 最近 N 行（只读）。数据来自 daemon 的 /api/system/logs；journalctl 不可用时如实显示「未接入」。',
+      '后台服务的最近日志（只读）。日志不可用时如实显示「未接入」。',
     actions: {
       refresh: '刷新',
-      downloadDiagnostics: '下载诊断 JSON',
+      downloadDiagnostics: '下载诊断信息',
       downloading: '正在生成诊断包…',
       openLogs: '打开完整日志',
       backToSystem: '返回系统信息',
@@ -1020,7 +1020,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
     },
     version: {
       title: '版本与构建',
-      desc: '区分 crate 版本（编译进二进制）、release 版本（部署发布）与 commit；不一致时页面顶部醒目提示。',
+      desc: '区分程序版本、发布版本与构建号；不一致时页面顶部会醒目提示。',
       consistent: 'crate 与 release 一致',
       unknown: '无法判定版本一致性（crate 或 release 版本缺失）',
       mismatchBadge: '版本不一致',
@@ -1031,7 +1031,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
       field: {
         crateVersion: 'crate 版本',
         releaseVersion: 'release 版本',
-        commit: 'commit',
+        commit: '构建号',
         buildProfile: '构建 profile',
         rustc: 'rustc',
         target: 'target',
@@ -1064,7 +1064,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
       title: '设备',
       desc: '/proc/asound 声卡列表；MOTU 设备单独标出。',
       motu: 'MOTU',
-      empty: 'daemon 未上报任何声卡（/proc/asound 不可读或未接入）。',
+      empty: '后台未上报任何声卡（读取失败或未接入）。',
       field: {
         cardId: 'card id',
         driver: '驱动',
@@ -1076,7 +1076,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
     },
     hostLink: {
       title: '控制通道',
-      desc: 'daemon → rt-host 控制链路（与概览页 host_link 同源）。',
+      desc: '后台与音频引擎的连接（与概览页同源）。',
       field: {
         connected: '已连接',
         statusAgeMs: '状态新鲜度',
@@ -1088,7 +1088,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
       title: '维护：重启音频引擎',
       desc: '仅当后台服务开启了重启开关（KHAEN_ALLOW_RESTART=1）时显示操作；前端负责二次确认（输入确认词）。',
       disabledTitle: '后端未允许重启',
-      disabledReason: 'daemon 未启用重启（需要 KHAEN_ALLOW_RESTART=1）：{reason}',
+      disabledReason: '这个部署没有开启重启（部署配置）：{reason}',
       button: '重启音频引擎',
       running: '正在请求重启…',
       confirmTitle: '重启音频引擎？',
@@ -1115,8 +1115,8 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
       },
       submit: '修改密码',
       busy: '正在修改…',
-      success: '密码已修改：会话令牌已更新，用新密码重新登录不会丢改动。',
-      writeCheckOk: '已确认改密后写操作可用（新 CSRF 已生效，daemon 正常拒绝了这个空校验请求）。',
+      success: '密码已修改：登录状态已更新，用新密码重新登录不会丢改动。',
+      writeCheckOk: '已确认改密后可以正常保存（后台正确拒绝了这个空校验请求）。',
       writeCheckFailed: '密码已改，但写操作自检仍然失败：{reason}。请刷新页面用新密码重新登录后再试。',
       validation: {
         required: '请输入当前密码',
@@ -1134,9 +1134,9 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
       copied: '已复制日志',
       copyFailed: '复制失败（浏览器未允许访问剪贴板）',
       copyEmpty: '没有可复制的日志',
-      empty: '日志为空（daemon 没有返回任何行）。',
+      empty: '日志为空（后台没有返回任何行）。',
       unavailableTitle: '日志不可用',
-      unavailableReason: 'daemon 无法读取日志：{reason}',
+      unavailableReason: '后台无法读取日志：{reason}',
       source: '来源：{source}',
       requested: '请求 {lines} 行',
       truncated: '已截断',
@@ -1152,18 +1152,18 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
   },
   control: {
     error: {
-      title: '控制面操作失败'
+      title: '操作失败'
     },
     actions: {
-      prepare: '准备（prepare）',
-      commit: '提交（commit）',
+      prepare: '准备',
+      commit: '提交生效',
       committing: '正在提交…',
-      abort: '丢弃草稿（abort）',
+      abort: '丢弃草稿',
       aborting: '正在丢弃…',
       retry: '重试'
     },
     toast: {
-      committed: '已提交：控制面已生效（设备回读见 /api/status）',
+      committed: '已提交并生效',
       aborted: '草稿已丢弃'
     },
     surface: {
@@ -1175,7 +1175,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
     },
     receipt: {
       title: '两阶段回执',
-      desc: 'prepare 只准备草稿，commit 才在块边界生效，abort 丢弃。回执来自 daemon 控制面转发的 rt-host 结果，不是页面推断。',
+      desc: '准备只生成草稿，提交才在块边界生效，丢弃则作废。回执来自后台，不是页面推断。',
       draftTitle: '草稿（已准备）',
       empty: '尚未准备任何草稿。',
       commitTitle: '提交回执',
@@ -1184,7 +1184,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
       engineToken: 'engine_token',
       plannedVersion: '计划版本',
       changed: '是否有变化',
-      graphId: 'graph_id',
+      graphId: '方案标识',
       mode: '目标模式',
       format: '目标格式',
       deviceRestart: '需要重启设备',
@@ -1196,15 +1196,15 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
       graphDropped: '旧图已丢弃',
       historyCleared: '历史已清空',
       at: '回执时间',
-      commitHint: '提交会在下一个块边界原子应用；失败时保留草稿，可重试或丢弃（abort）。'
+      commitHint: '提交会在下一个块边界整体生效；失败时保留草稿，可重试或丢弃。'
     },
     format: {
       summary: '{rate} Hz / {block} frames / {channels} ch'
     },
     deviceRestart: {
-      title: '需要重启 rt-host 才能在真实设备生效',
-      desc: '控制面引擎已按新格式重建；真实 ALSA 设备必须重开 PCM 流（重启 rt-host）后 device_rate 才会变化。页面不会把「控制面已切换」当成「设备已生效」。',
-      goto: '去系统页重启 rt-host'
+      title: '要重启音频引擎才能在真实设备生效',
+      desc: '引擎已按新格式重建；真实设备要重开音频流（重启音频引擎）后设备采样率才会变化。页面不会把「引擎已切换」当成「设备已生效」。',
+      goto: '去系统页重启音频引擎'
     },
     history: {
       title: '最近操作',
@@ -1312,7 +1312,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
     pageTitle: '音频格式',
     subtitle: '只回答「采样率和块长对吗」',
     subtitleHint:
-      '当前实际格式来自 /api/status；改格式走 prepare → commit 两阶段。commit 会重建引擎并丢弃正在运行的图，真实设备需重启 rt-host 重开 PCM 后才按新速率运行。',
+      '当前实际格式由后台上报；改格式时先准备草稿，点「应用」才生效。生效会重建引擎并丢弃正在运行的方案，真实设备要重启实时音频引擎重开音频流后才按新速率运行。',
     actions: {
       refresh: '刷新'
     },
@@ -1333,7 +1333,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
       faultedReadOnly: '故障态：格式写入已禁用，请先恢复设备。',
       faultedReadOnlyReason: '故障态：格式写入已禁用，请先恢复设备。原因：{reason}',
       rateNotAsserted: '设备速率尚未确认（rate_asserted=false）：设备可能未按方案速率运行。',
-      rateMismatch: '方案速率与设备回读速率不一致：设备未按方案速率运行（重启 rt-host 后回读）。',
+      rateMismatch: '方案采样率与设备实际采样率不一致：设备没按方案运行（重启音频引擎后再回读）。',
       stale: '控制通道状态过期：当前显示的是最后一次成功获取的数据。',
       refreshFailed: '刷新失败：{message}（最后成功更新 {time}）。仍在显示最后一次成功获取的数据。'
     },
@@ -1341,11 +1341,11 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
       titleV2: '当前实际',
       asserted: '已断言',
       notAsserted: '未断言',
-      title: '当前格式（/api/status）',
-      desc: '方案速率、设备速率回读、块长与声道数来自 /api/status。AES67 组地址、端口、载荷类型和映射来自 /api/channels.current。编码没有数据源。',
-      sourceHint: '速率与块长来自 /api/status；AES67 来自 /api/channels.current（不读 status 里恒为空的 format.aes67）。',
-      aes67Loading: '正在读取 /api/channels，AES67 当前值尚未到达。',
-      encodingReason: 'daemon 未上报编码（预留字段，无数据源，留到读回阶段补源）',
+      title: '当前格式',
+      desc: '方案速率、设备速率、块长与声道数由后台上报。AES67 组地址、端口、数据类型和映射也来自后台。编码没有数据源。',
+      sourceHint: '速率与块长来自后台状态；AES67 来自通道信息（不读状态里恒为空的格式字段）。',
+      aes67Loading: '正在读取通道信息，AES67 当前值还没到。',
+      encodingReason: '后台未上报编码（预留字段，暂时没有数据源）',
       rateNotAsserted: '设备速率尚未确认（rate_asserted=false）',
       retryReadback: '重试回读',
       retryOk: '已请求设备监督器重试并回读',
@@ -1360,39 +1360,39 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
         aes67Channels: 'AES67 接收声道',
         aes67Map: 'AES67 声道映射',
         aes67Group: 'AES67 组播地址',
-        aes67Pt: 'AES67 payload type',
+        aes67Pt: '数据类型（PT）',
         aes67Port: 'AES67 端口'
       }
     },
     apply: {
-      commitFailed: '提交失败：daemon 没有返回提交回执，本页草稿仍保留。',
-      prepareFailed: '准备失败：daemon 没有返回草稿。',
+      commitFailed: '提交失败：后台没有返回提交回执，本页草稿仍保留。',
+      prepareFailed: '准备失败：后台没有返回草稿。',
       applyAction: '应用（立即生效）',
       applied: '已应用（立即生效）',
       applyFailed: '应用失败：{reason}',
-      readbackMismatch: '回读与预期不一致：期望 {rate} Hz / {block} 帧，daemon 回读 {gotRate} Hz / {gotBlock} 帧。',
+      readbackMismatch: '回读与预期不一致：期望 {rate} Hz / {block} 帧，后台回读 {gotRate} Hz / {gotBlock} 帧。',
       titleV2: '应用',
       src: '只支持 48k / 96k 与 64 / 128',
       editable: '可编辑',
       prepareAction: '准备格式',
       revert: '还原实际值',
-      twoPhaseNote: '点「应用」一步生效（内部先 prepare 再 commit）；不再需要手动「准备」。',
+      twoPhaseNote: '点「应用」一步生效（内部先准备再提交），不用再手动点「准备」。',
       title: '应用格式',
-      desc: 'prepare → commit；后端返回 changed / device_restart_required 如实显示。',
+      desc: '准备 → 生效；后台返回的字段原样显示。',
       field: {
         sampleRate: '采样率',
         block: '块长',
-        controlFormat: '控制面回执格式'
+        controlFormat: '回执格式'
       },
       frames: 'frames',
       note: '支持的采样率 48k/96k、块长 64/128（后端能力集合）；设备是否真的支持由后端校验，被拒绝时显示稳定错误码。',
       prepared: '格式草稿已准备',
       selectHint: '请选择采样率或块长（至少一项）',
       lockedHint: '故障/安全态下禁止写入',
-      restartTitle: '需要重启 rt-host 才能在真实设备生效',
+      restartTitle: '要重启实时音频引擎才能在真实设备生效',
       restartDesc:
-        '控制面引擎已按新格式重建，正在跑的图已丢弃；真实 ALSA 设备必须重开 PCM 流（重启 rt-host）后 device_rate 才会变化，重启前页面不把控制面回执当成设备已生效。',
-      noControlReceipt: '尚未提交过格式变更（无控制面回执）'
+        '引擎已按新格式重建，正在运行的方案已丢弃；真实设备要重开音频流（重启实时音频引擎）后设备采样率才会变化，在那之前页面不把回执当成设备已生效。',
+      noControlReceipt: '还没提交过格式变更'
     }
   },
   channels: {
@@ -1739,7 +1739,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
         colChannels: '通道',
         colContent: '内容声道',
         colName: '名称',
-        nameHint: 'daemon 未提供重命名接口',
+        nameHint: '后台没有提供重命名接口',
         aes67: 'AES67 输入流 · {count} 声道',
         deviceUnknown: '设备未识别'
       },
@@ -1749,69 +1749,69 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
         unknown: '未识别设备',
         channelsRate: '· {channels} 通道 · {rate}',
         joined: '已加入',
-        moreNote: '当前 daemon 只管理一台输出设备；添加第二台需要后端先提供设备发现接口。',
+        moreNote: '当前只支持一台输出设备；加第二台需要后台先提供设备发现接口。',
         joinedCount: '已加入 {used} / {total} 通道'
       },
       mapping: {
         title: '已加入的输出汇',
-        desc: '选一个布局预设自动填角色，之后可逐行改；改角色要热重配',
+        desc: '选一个布局预设自动填角色，之后可逐行改；改角色要重新应用',
         colPool: '输出汇',
         colChannel: '通道（DAC）',
         colRole: '角色',
         colName: '名称',
         nameHint: '角色由音频映射决定',
-        noProfile: 'daemon 尚未上报通道布局（GET /api/audio-profile 没有 profile）：这里显示「未知」，不用前端默认布局冒充。',
+        noProfile: '后台还没上报通道布局：这里显示「未知」，不用默认布局冒充。',
       changeLabel: 'DAC {dac} · 角色',
       roleAria: 'DAC {dac} 的角色',
-      readback: 'daemon：{role}',
+      readback: '后台：{role}',
         colTest: '测试',
         unassigned: '未分配'
       },
       preset: {
-      readbackMismatch: '回读与预期不一致：{count} 个输出未按写入生效（daemon 收下了，但回读角色/启用状态不是这个值；草稿已保留，可核对后重试）。',
+      readbackMismatch: '回读与预期不一致：{count} 个输出没按写入生效（后台收下了，但回读不是这个值；草稿已保留，可核对后重试）。',
         label: '布局预设',
         clear: '清空角色',
         changes: '{count} 项改动',
-        apply: '应用并热重配',
+        apply: '应用并重启生效',
         discard: '放弃',
         applied: '已应用（{count} 项改动）',
-        prepareFailed: '准备失败：后端没有给出草稿',
+        prepareFailed: '准备失败：后台没有给出草稿',
         applyFailed: '应用失败：草稿未生效',
         applyFailedDetail: '应用失败：{reason}',
-        readbackMissing: '回读失败：daemon 没有返回可用的 audio profile。',
+        readbackMissing: '回读失败：后台没有返回可用的配置。',
         readbackFields: '回读与预期不一致：{fields}',
         busy: '另一个写操作正在进行（store 互斥），本次应用没有发出去。',
       },
       readback: {
         title: '回读来源',
-        fromSaved: '当前回读来自已保存的 audio profile（daemon 已存；apply → GET 往返一致）。',
-        fromDerived: '当前回读来自模型派生 / 首次运行默认值：这是 daemon 的兜底回读，不是「设备已应用状态」。',
-        fromUnknown: 'daemon 没有说明回读来源（未上报 saved，也没有 reasons.profile）。',
+        fromSaved: '当前回读来自已保存的配置（后台已存，应用后回读一致）。',
+        fromDerived: '当前回读来自模型派生 / 首次运行默认值：这是后台的兜底回读，不是「设备已应用状态」。',
+        fromUnknown: '后台没有说明回读来源。',
         reasonCount: '{count} 条 reasons',
-        reasonsEmpty: 'daemon 没有给 reasons。'
+        reasonsEmpty: '后台没有给原因。'
       },
       chain: {
         step: {
-          prepare_profile: '① profile prepare',
-          commit_profile: '② profile commit（落盘）',
+          prepare_profile: '① 保存配置草稿',
+          commit_profile: '② 配置落盘',
           plan: '③ 生成方案',
           inspect: '④ inspect 方案',
-          prepare_plan: '⑤ prepare 方案',
-          commit_plan: '⑥ commit 方案（生效）'
+          prepare_plan: '⑤ 准备方案',
+          commit_plan: '⑥ 方案生效'
         }
       },
       reconcile: {
-        title: '回读对账（GET /api/audio-profile + GET /api/routing）',
-        modelDrift: 'daemon 提示：已存 profile 与通道模型（model.json）分叉 —— {reason}',
+        title: '回读核对',
+        modelDrift: '后台提示：已保存的配置与通道模型对不上 —— {reason}',
         routingDacsDiffer: '路由表与 profile 启用的 DAC 不一致（profile：{profile} / 路由表已连接：{routing}；profile 有、路由表没有：{missing}；路由表有、profile 没启用：{extra}）。profile 应用不改写 model.json，需要让路由表跟上请去「路由矩阵」应用。',
-        routingEmpty: '路由表为空（daemon 说空表是合法空态）：无法据此核对 DAC 覆盖，不代表写失败。',
-        routingUnavailable: 'GET /api/routing 没有给出可核对的数据：本次只核对了 profile 回读。',
-        graphIdUnknown: 'plan.graph_id 有一侧未上报（daemon 没有生效方案或不上报 graph_id）：无法核对两侧是否同一个图。',
-        profileUnavailable: 'GET /api/audio-profile 没有返回 profile：无法核对本次写入。'
+        routingEmpty: '路由表为空（空表是合法状态）：无法据此核对 DAC 覆盖，不代表写失败。',
+        routingUnavailable: '路由信息没有给出可核对的数据：本次只核对了配置回读。',
+        graphIdUnknown: '方案标识有一侧未上报（没有生效方案或后台不上报）：无法核对两侧是不是同一个方案。',
+        profileUnavailable: '后台没有返回配置：无法核对本次写入。'
       }
     },
     subtitle: '只回答「有哪些设备、各几路」',
-    subtitleHint: '只读：输出汇（MOTU 物理输出）与输入汇（AES67 接收）的通道数、格式与采样率，以及通道 → 角色映射。数据来自 GET /api/motu、GET /api/channels 与 GET /api/status。',
+    subtitleHint: '只读：输出（MOTU 物理输出）与输入（AES67 接收）的通道数、格式与采样率，以及通道到角色的映射。数据来自后台。',
     actions: {
       refresh: '刷新'
     },
@@ -1820,12 +1820,12 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
       never: '尚未刷新'
     },
     notice: {
-      statusUnavailable: '/api/status 不可用：格式、采样率与 AES67 参数无法读取。',
-      motuUnavailable: '/api/motu 不可用：设备识别与物理输出声道数无法读取。',
-      channelsUnavailable: '/api/channels 不可用：输出与输入声道、角色映射无法读取。',
-      statusStale: '/api/status 刷新失败：{message}（显示的是最后一次成功数据）',
-      motuStale: '/api/motu 刷新失败：{message}（显示的是最后一次成功数据）',
-      channelsStale: '/api/channels 刷新失败：{message}（显示的是最后一次成功数据）'
+      statusUnavailable: '读不到运行状态：格式、采样率与 AES67 参数无法显示。',
+      motuUnavailable: '读不到设备信息：设备识别与物理输出声道数无法显示。',
+      channelsUnavailable: '读不到通道信息：输出与输入声道、角色映射无法显示。',
+      statusStale: '运行状态刷新失败：{message}（显示的是最后一次成功的数据）',
+      motuStale: '设备信息刷新失败：{message}（显示的是最后一次成功的数据）',
+      channelsStale: '通道信息刷新失败：{message}（显示的是最后一次成功的数据）'
     },
     reason: {
       notReported: '后端没有上报该字段（reasons 也没有给出原因）',
@@ -1833,16 +1833,16 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
     },
     output: {
       title: '输出汇（MOTU 物理输出）',
-      desc: '设备侧来自 GET /api/motu（识别、物理输出声道数、设备采样率）；数据面侧来自 GET /api/channels（输出声道、DAC 映射）与 GET /api/status.format（编码、块长、采样率）。',
+      desc: '设备侧数据来自后台的设备读数（识别、物理输出声道数、设备采样率）；音频侧来自后台的通道信息（输出声道、DAC 映射）与状态（编码、块长、采样率）。',
       field: {
         detected: '设备识别',
         model: '设备型号',
         controlReachable: '控制通道可达',
         physicalChannels: 'MOTU 物理输出声道数',
-        dataPlaneChannels: '数据面输出声道数',
+        dataPlaneChannels: '音频输出声道数',
         fedDacs: '已喂入 DAC',
         deviceRate: '设备采样率',
-        planRate: '数据面采样率（plan）',
+        planRate: '方案采样率',
         encoding: '编码格式',
         blockFrames: '块长'
       },
@@ -1858,12 +1858,12 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
     },
     input: {
       title: '输入汇（AES67 接收）',
-      desc: '接收声道、通道映射与输入来源来自 GET /api/channels.input；组播组、端口、载荷类型来自 GET /api/status.format.aes67；运行模式来自 /api/status.mode。',
+      desc: '接收声道、通道映射与输入来源来自后台的通道信息；组播组、端口、数据类型来自后台状态；运行模式也来自后台状态。',
       field: {
         source: '输入来源',
         channels: '接收声道数',
         map: '通道映射',
-        sdpSha: 'SDP sha256',
+        sdpSha: '输入描述符校验值',
         group: '组播组',
         port: '端口',
         payloadType: '载荷类型（PT）',
@@ -1878,7 +1878,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
     },
     mapping: {
       title: '通道 → 角色映射（只读）',
-      desc: '来自 /api/channels 的 speaker_roles（dac → canonical 角色）与 output.dac_map（每个 DAC 被哪条 lane 喂入）。角色显示 = canonical 代码 + 本地化名；无 lane 喂入是合法形态，不补 0。',
+      desc: '来自后台的说话人角色（DAC 到角色）与 DAC 映射（每个 DAC 由哪条通道喂入）。角色显示为规范代码加本地化名；没有通道喂入是合法情况，不补 0。',
       count: '{count} 个 DAC',
       openPlan: '去方案页',
       table: {
@@ -1891,11 +1891,11 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
       roleText: '{code} {name}',
       outputValue: '{label} · OUT {channel}',
       unknownOutput: 'OUT {channel}',
-      roleUnreported: '后端未上报角色（/api/channels.speaker_roles 缺失）：映射表不显示角色，不编造。',
+      roleUnreported: '后台未上报角色：映射表不显示角色，也不编造。',
       roleMissing: '该 DAC 没有角色记录（speaker_roles 未包含它）',
       laneNone: '无 lane 喂入',
       laneUnreported: '后端未上报 DAC 映射（dac_map 缺失）',
-      empty: 'daemon 未上报输出声道或角色（/api/channels 未接入或不可用）。'
+      empty: '后台未上报输出声道或角色（通道信息未接入或不可用）。'
     }
   },
   unit: {

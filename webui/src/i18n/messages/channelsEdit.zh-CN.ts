@@ -173,32 +173,32 @@ const messages = {
       }
     },
     error: {
-      network: '无法连接 daemon（后端未启动或网络中断），请检查后重试。',
+      network: '连不上后台服务（服务未启动或网络中断），请检查后重试。',
       timeout: '声道/方案请求超时，请重试。',
       unauthorized: '会话已过期，请重新登录。',
       hostLinkUnavailable:
-        'daemon 与 rt-host 的控制通道不可用（503 host_link_unavailable）：写操作未发送，页面不会显示假成功。',
+        '后台服务和实时音频引擎之间的控制通道没接通：这次没有发出写入，页面不会假装成功。',
       hostLinkUnsupported:
-        'rt-host/daemon 明确不支持该操作（501 host_link_unsupported）：不签发 token、不假成功；process 目标下热重配不可用。',
+        '后台明确不支持这个操作：不会签发凭据，也不假装成功。',
       notWired: '该能力尚未接线（503 not_wired）：页面显示「未接入」，不编造数据。',
       notFound: '目标资源不存在（404）。',
       invalidRequest: '请求参数不合法（400）：请检查表单后重试。',
-      invalidPlan: '方案文件不合法（ABI v3 解码/结构校验失败）：原方案保持不变。',
+      invalidPlan: '方案文件不合法（解码或结构校验失败）：原方案保持不变。',
       uploadTooLarge: '方案文件超过 4 MiB 上传上限。',
-      uploadNotFound: '上传的 plan 不存在（可能已过期或上传失败）：请重新上传。',
-      shaMismatch: '客户端与服务端计算的 sha256 不一致：已拒绝继续（不信任任何一侧）。',
+      uploadNotFound: '上传的方案找不到了（可能已过期或上传失败）：请重新上传。',
+      shaMismatch: '本地与服务端算出的校验值不一致：已拒绝继续（两边都不信任）。',
       admissionRejected: '方案/配置未通过准入（admission_rejected）：原配置保持不变。',
       noHistory: '没有可回滚的历史版本（no_history）。',
       planPathUnavailable:
-        '上传回执没有 plan_path（stored_path）：无法调用 inspect/prepare；页面不猜路径、不伪造草稿。',
-      conflict: '当前状态不允许该操作（409 busy/token/admission 冲突）：草稿可能仍可重试或丢弃，请刷新后重试。',
+        '上传回执里没有文件路径：无法预览或准备，页面不猜路径、不伪造草稿。',
+      conflict: '当前状态不允许这个操作（任务冲突）：刷新后可重试或丢弃草稿。',
       reconfigFailed:
-        '数据面热重配失败（502 reconfig_failed）：rt-host 已按回执回滚，页面原样展示 rolled_back 等明细，不显示假成功。',
+        '实时音频引擎应用失败：已自动回滚，页面原样展示回执明细。',
       commitUnsupported:
-        'commit_supported=false：mapping/dac_map 属方案 routing，本次热重配不应用它；请走方案 prepare+commit。',
+        '这次改动不能直接应用：它属于方案的路由部分，请先在「方案」页准备并生效。',
       abortNotApplied: '服务端没有丢弃草稿（aborted=false）：运行态未改变，请刷新后重试。',
-      server: 'daemon 返回服务器错误，请稍后重试。',
-      invalidResponse: 'daemon 返回的结构不符合 docs/API.md 约定，已拒绝显示（不把畸形响应当成功）。',
+      server: '后台服务出错，请稍后重试。',
+      invalidResponse: '后台返回的数据格式不对，已停止显示（不把异常响应当成功）。',
       unknown: '声道/方案操作失败，请重试。'
     }
   }

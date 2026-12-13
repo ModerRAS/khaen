@@ -3,10 +3,10 @@
 const messages = {
   planV2: {
     writable: '可写：上传与回滚',
-  downloadUnavailable: 'daemon 没有方案下载端点（只有上传/历史/预览）',
+  downloadUnavailable: '当前部署没有提供方案下载',
   uploadTooBig: '文件超过 4 MiB 上限，未上传',
   uploadBadMagic: '不是 khaen 方案文件（缺少 KHAENPLN 头），未上传',
-  uploadOk: '已上传并落盘（sha256 {sha}…），尚未生效',
+  uploadOk: '已上传，尚未生效（校验值 {sha}…）',
   uploadFailed: '上传失败：{reason}',
   rollbackHint: '回滚会创建一个新版本，历史保留',
   rollbackOk: '已回滚：新版本基于 v{version}，历史保留',
@@ -16,12 +16,12 @@ const messages = {
       adm: {
       noActions: '只读：本卡不提供重新编译/重试按钮，动作在别处（上传方案或发版）。',
       title: '方案准入（只读）',
-      hint: '来自 GET /api/channels 的 admission / compile 原文；拒绝原因不翻译。',
+      hint: '后台返回的准入与编译原文；拒绝原因不翻译。',
       accepted: 'admission.accepted',
       compiled: 'compile.compiled',
-      compiledFalse: 'false（编译未完成或失败；daemon 未区分原因时如实显示子字段）',
+      compiledFalse: 'false（编译未完成或失败；后台没给原因时如实显示子字段）',
       rejections: '拒绝原因（原文 code — detail）',
-      none: 'daemon 未上报拒绝项'
+      none: '后台未上报拒绝项'
     },
     struct: '结构',
       attr: '通道属性'
@@ -37,34 +37,34 @@ const messages = {
       map: '映射起点',
       name: '名称',
       summary: '共 {streams} 条流 · {channels} 声道',
-      editHint: '改这些要热重配：请到「AES67 输入」页修改，本页不重复提供编辑入口（单一编辑者）。',
+      editHint: '这些要重新应用才生效：请到「AES67 输入」页修改，本页不提供重复入口。',
       usedHint: '已用 {used} / {total}',
       unassigned: '未分配',
-      outputEditHint: 'DAC 角色在「设备与映射」页分配；改角色同样要热重配。'
+      outputEditHint: 'DAC 角色在「设备与映射」页分配；改角色也要重新应用。'
     },
     attr: {
     sharedHint: '与「通道属性」页共用同一份实现',
       title: '通道属性',
       readonlyHint: '只读：编辑在通道属性页',
-      unavailable: 'daemon 未上报 channels[]，通道属性不可用',
+      unavailable: '后台未上报通道列表，通道属性暂不可用',
       label: '标签',
       polarity: '极性',
       delay: '延迟 ms',
       level: '电平 dB',
       unassigned: '未分配',
-      editHint: '极性与滤波改动在块边界生效、不需要热重配：编辑入口在「通道属性」页。'
+      editHint: '极性与滤波改完就生效，不用重启：编辑入口在「通道属性」页。'
     },
     title: '方案',
     sub: '只回答「用哪一套处理方案」',
     readonly: '只读',
     current: '当前方案',
     sourceTag: '来源 {source}',
-    graphId: 'graph_id',
+    graphId: '方案标识',
     version: '版本',
     latency: '延迟样本',
     segments: '段数',
     noPlan: '还没有已生效方案',
-    download: '下载 plan',
+    download: '下载方案文件',
     upload: '上传方案…',
     openHistory: '在新标签打开历史',
     history: '历史与回滚',
@@ -79,7 +79,7 @@ const messages = {
     unknown: '未知',
     refresh: '刷新',
     empty: '没有历史版本',
-    downloadHint: '下载当前生效方案的原始字节（GET /api/plan/{sha256}）',
+    downloadHint: '下载当前生效方案的原始文件',
     downloadDone: '已下载 {file}',
     downloadFailed: '下载失败：{reason}',
     historyLoadFailed: '读取历史版本失败：{reason}',

@@ -26,7 +26,7 @@ const messages = {
     restore: {
       title: '静音恢复状态',
       line: '静音恢复：{state}',
-      hint: '重启 rt-host 或 daemon 后，daemon 会按你上次的静音开关状态恢复；数据来自 /api/status，拿不到的字段显示「未上报」。',
+      hint: '重启实时音频引擎或后台服务后，会按你上次的静音状态恢复；拿不到的字段显示「未上报」。',
       state: {
         restored: '已恢复',
         pending: '进行中',
@@ -41,7 +41,7 @@ const messages = {
       restoredAt: '上次恢复：{time}',
       lastAttemptAt: '上次尝试：{time}',
       nextAttemptAt: '下次重试：{time}',
-      disabledHint: '自动恢复已关闭（daemon 以 KHAEN_MUTE_RESTORE=0 启动）：重启后不会自动恢复静音开关，需要手动切换。',
+      disabledHint: '自动恢复已关闭（部署配置）：重启后不会自动恢复静音状态，需要手动切换。',
       daemonDetail: '后台服务说明：{detail}',
       loadFailed: '读取静音恢复状态失败：{reason}',
     },

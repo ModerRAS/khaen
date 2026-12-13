@@ -174,33 +174,33 @@ const messages = {
       }
     },
     error: {
-      network: 'Cannot reach the daemon (backend down or network interrupted); check it and retry.',
+      network: 'Cannot reach the background service (not running, or the network dropped). Check and try again.',
       timeout: 'The channel/plan request timed out; retry.',
       unauthorized: 'Session expired; sign in again.',
       hostLinkUnavailable:
-        'The daemon→rt-host control link is unavailable (503 host_link_unavailable): the write was not sent and the page will not show a fake success.',
+        'The control link between the background service and the audio engine is down: nothing was sent and no false success is shown.',
       hostLinkUnsupported:
-        'rt-host/daemon does not support this operation (501 host_link_unsupported): no token is issued and nothing is faked; hot reconfiguration is unavailable for the process target.',
+        'The background service does not support this operation: no token is issued and nothing pretends to succeed.',
       notWired: 'This capability is not wired (503 not_wired): the page shows "not wired" instead of inventing data.',
       notFound: 'Target resource not found (404).',
       invalidRequest: 'Invalid request parameters (400); check the form and retry.',
-      invalidPlan: 'Invalid plan file (ABI v3 decode/structure check failed): the current plan is unchanged.',
+      invalidPlan: 'The plan file is invalid (decoding or structure check failed): the current plan is unchanged.',
       uploadTooLarge: 'The plan file exceeds the 4 MiB upload limit.',
-      uploadNotFound: 'The uploaded plan does not exist (expired or upload failed); upload it again.',
-      shaMismatch: 'The client and server sha256 differ: refusing to continue (neither side is trusted).',
+      uploadNotFound: 'The uploaded plan cannot be found (expired or the upload failed): upload it again.',
+      shaMismatch: 'The checksum computed here and on the server differ, so nothing continues.',
       admissionRejected: 'The plan/configuration was rejected by admission (admission_rejected): the current configuration is unchanged.',
       noHistory: 'No historic version to roll back to (no_history).',
       planPathUnavailable:
-        'The upload receipt has no plan_path (stored_path): inspect/prepare cannot run; the page does not guess a path or fake a draft.',
+        'The upload receipt has no file path, so nothing can be previewed or prepared; no path is guessed.',
       conflict:
-        'The current state does not allow this operation (409 busy/token/admission conflict): the draft may still be retryable or discardable; refresh and retry.',
+        'This is not allowed right now (job conflict): reload, then retry or discard the draft.',
       reconfigFailed:
-        'Data-plane hot reconfiguration failed (502 reconfig_failed): rt-host rolled back as reported; the page shows rolled_back and other details verbatim and never a fake success.',
+        'Applying to the audio engine failed: it rolled back automatically and the raw receipt is shown as-is.',
       commitUnsupported:
-        'commit_supported=false: mapping/dac_map belong to the plan routing section and are not applied by this hot reconfiguration; use plan prepare+commit.',
+        'This change cannot be applied directly: it belongs to the plan routing, so prepare and apply it on the Plan page.',
       abortNotApplied: 'The server did not discard the draft (aborted=false): the running configuration is unchanged; refresh and retry.',
-      server: 'The daemon returned a server error; retry later.',
-      invalidResponse: 'The daemon response does not match docs/API.md; it is rejected instead of being shown (malformed responses are not treated as success).',
+      server: 'The background service hit an error. Try again later.',
+      invalidResponse: 'The response format was invalid, so nothing is shown rather than treating it as success.',
       unknown: 'Channel/plan operation failed; retry.'
     }
   }

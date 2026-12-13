@@ -18,8 +18,8 @@ const messages: Messages = {
     unassigned: 'unassigned',
     busy: 'calibration is running; try again later',
     notWired: 'speaker test is not wired: {reason}',
-    noReason: 'the daemon gave no reason',
-    capabilityUnknown: 'the capability snapshot carries no speaker-test state (/api/meta did not report speaker_test): whether a tone can play is only known after one request, and its failure shows the daemon text.',
+    noReason: 'The background service gave no reason',
+    capabilityUnknown: 'The capability snapshot has no speaker-test state: whether a tone can play is only known after one request, and a failure shows the raw backend message.',
     gateDenied: 'audible gate denied: {reason}',
     failed: 'test failed',
     failedReason: 'test failed: {reason}'
@@ -28,7 +28,7 @@ const messages: Messages = {
     editable: 'editable',
     bannerTitle: 'Latest calibration',
     bannerValue: '{time} · version {version}',
-    bannerUnknown: 'daemon did not report a calibration time',
+    bannerUnknown: 'No calibration time reported',
     bannerNote: 'polarity/delay/level below come from the calibration; manual edits are marked and become the next starting point.',
     gotoCalibration: 'Go to calibration →',
     showUnassigned: 'Show unassigned channels',
@@ -37,12 +37,12 @@ const messages: Messages = {
     apply: 'Apply',
     applying: 'applying {done}/{total}',
     applyBusy: 'engine busy (409): retry later; applied channels are not rolled back',
-    applyBusyCode: '{busy}; the daemon said: {reason}',
+    applyBusyCode: '{busy}; the background service said: {reason}',
     applyRolledBack: '{failure}; rolled back the previous {rolled} change(s) in reverse order, nothing took effect.',
     applyRollbackFailed: '{failure}; rolling back the applied changes **failed** ({reason}): refresh and check these dirty channels by hand: {dirty}',
-        attrsReadbackMismatch: 'readback differs from expectation: {dirty} (the daemon accepted the write but reports another value; the draft is kept so you can retry).',
+        attrsReadbackMismatch: 'Read-back differs: {dirty} (the write was accepted but reads back differently; the draft is kept so you can check and retry).',
 applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
-    forbiddenHint: 'session token rejected (missing CSRF header): refresh the page and sign in again',
+    forbiddenHint: 'Your session has expired: reload the page, sign in and try again',
     colDevice: 'device',
     colChannel: 'channel',
     colRole: 'role',
@@ -62,15 +62,15 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
     partial: 'partial',
     coeffsStale: 'coeffs stale',
     coeffsStaleTitle: 'this channel uses older coefficients (rev {rev}, current {current})',
-    loading: 'reading /api/channels…',
+    loading: 'Reading channel info…',
     failed: 'cannot read channel attributes: {reason}',
-    notWired: 'daemon did not report channels[]; channel attributes unavailable.',
+    notWired: 'No channel list reported, so channel attributes are unavailable.',
     empty: 'no channels yet.',
     footDelay: 'delay follows the speed of sound: 1 ms ≈ 34.3 cm (343 m/s at 20 °C).',
     footFilters: 'HPF/LPF come from the bass allocation; read-only here.',
     draftInvalid: '{count} input(s) are not valid numbers: fix them before applying (the apply button is blocked, these values are not silently skipped).',
     draftInvalidCell: 'not a valid number: fix it before applying; an empty box undoes this field draft.',
-    draftClearHint: 'Emptying a box undoes that field draft (the daemon has no "clear to unset" write endpoint).'
+    draftClearHint: "Emptying a box undoes that field's local change (the background service has no clear-to-unset call)."
   },
   app: {
     name: 'khaen',
@@ -130,7 +130,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
       lpf: 'LPF (low-pass)',
       source: 'Source',
       empty: 'No channel data',
-      emptyHint: 'Confirm output devices under Devices & Mapping first: the channel list comes from the daemon probe; nothing is filled in on the client.',
+      emptyHint: 'Confirm output devices on the Devices page first: the channel list comes from backend detection and nothing is filled in here.',
       polarity: { normal: 'Normal', inverted: 'Inverted' },
     },
     role: { unassigned: 'Unassigned' },
@@ -180,7 +180,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
     userMenu: 'User menu',
     themeToggle: 'Toggle dark / light',
     version: 'Version',
-    versionHint: 'Release version (from daemon /healthz); no value is shown while it is unknown'
+    versionHint: 'Release version (from the background service); no value is shown while it is unknown'
   },
   theme: {
     label: 'Theme',
@@ -210,16 +210,16 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
   },
   fault: {
     title: 'Runtime fault',
-    desc: 'Top-level fault from /api/status (structured rt-host safety fault); null means the rt-host explicitly reports no latched fault.',
-    wizardTitle: 'Runtime fault (/api/status)',
+    desc: 'Runtime fault reported by the background service; it says so explicitly when nothing is latched.',
+    wizardTitle: 'Runtime fault',
     wizardDesc:
-      'The runtime fault this measurement runs under; these fields come from the /api/status top-level fault, not from this job reply. "Recoverable" only names the recovery category, not that it has been recovered.',
+      'The runtime fault this measurement runs under; fields come from the backend status, not from this job. Recoverable only names how it clears, not that it has cleared.',
     jobTitle: 'Fault reported by this job',
-    jobDesc: 'Top-level fault field of this job detail; when the backend does not report it the /api/status runtime fault is shown instead.',
-    none: 'No latched fault (the rt-host explicitly reports fault = null).',
+    jobDesc: "From this job's details; when the backend does not report it, the current runtime fault is shown.",
+    none: 'No latched fault (the background service explicitly reports none).',
     unreportedReason: 'Fault not reported: {reason}',
     unreportedNoReason:
-      'Fault not reported: the backend did not provide a structured fault (older rt-host or file fallback); this is not the same as "no fault".',
+      'Fault not reported: the backend gave no fault details (older version or degraded read); that is not the same as no fault.',
     malformed: 'The fault field is malformed and cannot be parsed ({detail}); no conclusion is drawn about whether a fault occurred.',
     unknownValueHint: ' (value not defined by the backend; shown as-is)',
     recoverableNote: '"Recoverable" only names the recovery category; the fault is still latched - it is not written as "recovered".',
@@ -243,13 +243,13 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
     },
     recoverability: {
       automatic: 'Automatic',
-      controlPlane: 'Control-plane action',
+      controlPlane: 'Needs a manual clear',
       restartRequired: 'Restart required',
       hardwareRequired: 'Hardware required'
     },
     recoverabilityHint: {
-      automatic: 'Clears by itself once the data path recovers (for example input flows again and the underrun counter resets).',
-      controlPlane: 'Needs an explicit control-plane action to clear (for example retrying the device or reloading the plan).',
+      automatic: 'Clears itself once audio recovers (for example input flows again and the underrun counter resets).',
+      controlPlane: 'Needs a manual action to clear (for example retrying the device or reloading the plan).',
       restartRequired: 'Needs a configuration/plan change and a process restart.',
       hardwareRequired: 'Needs hardware or on-site manual handling (for example a missing device).'
     },
@@ -389,7 +389,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
   overview: {
     title: 'Overview',
     subtitle:
-      'Run state, input/output counters, current plan and the control link. Data comes from the daemon /api/status aggregate, polled every 5 seconds and paused while the tab is hidden.',
+      'Run state, input/output counters, current plan and link status. Data comes from the backend aggregate, refreshed every 5 seconds and paused when hidden.',
     error: {
       title: 'Cannot load the run state'
     },
@@ -411,7 +411,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
       stale:
         'The control link is stale (connected={connected}, freshness={age}); the values shown are from the last successful fetch.',
       hostLinkNotWired:
-        'Control link unavailable: every host_link field is null; changing control state requires the daemon ↔ rt-host control link to recover.',
+        'Link unavailable: the backend reported no link info; changing settings needs it back.',
       hostLinkNotWiredReason: 'Control link unavailable: {reason}',
       refreshFailed: 'Refresh failed: {message} (last successful update {time}). The last successful values are still shown.'
     },
@@ -438,13 +438,13 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
       failed: 'Copy failed (the browser denied clipboard access)'
     },
     notWiredList: {
-      title: 'Not wired (reported by the daemon)',
-      desc: 'The capabilities below are reported as not wired by /api/status not_wired; this page never shows fake data for them.'
+      title: 'Not available yet (reported by the backend)',
+      desc: 'The capabilities below are reported as unavailable; this page never shows fake data.'
     },
     card: {
       runtime: {
         title: 'Run state',
-        desc: 'rt-host block engine state and uptime',
+        desc: 'Audio engine state and uptime',
         field: {
           state: 'State',
           muted: 'Muted',
@@ -480,8 +480,8 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
         title: 'Current plan',
         desc: 'Applied plan file and version',
         field: {
-          graphId: 'graph_id',
-          sha256: 'sha256',
+          graphId: 'Plan ID',
+          sha256: 'Checksum',
           version: 'Version',
           latencySamples: 'Latency (samples)',
           appliedAt: 'Applied at',
@@ -523,18 +523,18 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
           verdict: 'Verdict',
           activeJob: 'Active job'
         },
-        stub: 'This card only reads the last calibration job reported by the daemon (/api/calibration/jobs); when it is unavailable the reason is shown instead of fake data.'
+        stub: 'This card only shows the last calibration job the backend reported; when it is unavailable you see the reason, never fake data.'
       },
       control: {
         title: 'Control link',
-        desc: 'daemon ↔ rt-host control path',
+        desc: 'Link between the background service and the audio engine',
         field: {
           connected: 'Connected',
           statusAgeMs: 'Status age',
           since: 'Connected since',
-          socket: 'Socket path'
+          socket: 'Link path'
         },
-        notWiredHint: 'Control link unavailable: host_link is null; changing control state requires the control link to recover.'
+        notWiredHint: 'Link unavailable: the backend reported no link info; changing settings needs it back.'
       }
     }
   },
@@ -998,12 +998,12 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
     pageTitle: 'System',
     logsPageTitle: 'Logs',
     subtitle:
-      'Versions and build, host, services, devices, control link, logs, diagnostics and maintenance. Data comes from the daemon /api/system/* endpoints; missing fields are shown as "not wired", never faked.',
+      'Versions and build, host, services, devices, link, logs, diagnostics and maintenance. Data comes from the backend; missing fields are shown as unavailable, never faked.',
     logsSubtitle:
-      'The last N journalctl lines of daemon / rt-host (read-only). Data comes from the daemon /api/system/logs endpoint; when journalctl is unavailable the page says so instead of faking logs.',
+      'The most recent logs of the background service (read-only). When logs are unavailable the page says so.',
     actions: {
       refresh: 'Refresh',
-      downloadDiagnostics: 'Download diagnostics JSON',
+      downloadDiagnostics: 'Download diagnostics',
       downloading: 'Generating diagnostics…',
       openLogs: 'Open full logs',
       backToSystem: 'Back to system',
@@ -1021,7 +1021,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
     },
     version: {
       title: 'Versions & build',
-      desc: 'Separates the crate version compiled into the binary, the deployed release version and the commit. Any mismatch is flagged prominently at the top of the page.',
+      desc: 'Separates the program version, the deployed release version and the build number; any mismatch is flagged at the top of the page.',
       consistent: 'Crate and release match',
       unknown: 'Version consistency cannot be determined (crate or release version missing)',
       mismatchBadge: 'Version mismatch',
@@ -1032,7 +1032,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
       field: {
         crateVersion: 'Crate version',
         releaseVersion: 'Release version',
-        commit: 'Commit',
+        commit: 'Build',
         buildProfile: 'Build profile',
         rustc: 'rustc',
         target: 'Target',
@@ -1065,7 +1065,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
       title: 'Devices',
       desc: 'Sound cards from /proc/asound; MOTU devices are flagged.',
       motu: 'MOTU',
-      empty: 'The daemon reported no sound cards (/proc/asound unreadable or the collector not wired).',
+      empty: 'The backend reported no sound cards (unreadable or not wired).',
       field: {
         cardId: 'Card id',
         driver: 'Driver',
@@ -1077,7 +1077,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
     },
     hostLink: {
       title: 'Control link',
-      desc: 'daemon → rt-host control channel (same source as the overview host_link).',
+      desc: 'Link between the background service and the audio engine (same source as the overview page).',
       field: {
         connected: 'Connected',
         statusAgeMs: 'Status freshness',
@@ -1089,7 +1089,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
       title: 'Maintenance: restart the audio engine',
       desc: 'Shown only when the backend service enables restarting (KHAEN_ALLOW_RESTART=1); the UI owns the typed second confirmation.',
       disabledTitle: 'Restart not allowed by the backend',
-      disabledReason: 'The daemon has restart disabled (KHAEN_ALLOW_RESTART=1 is required): {reason}',
+      disabledReason: 'Restart is off in this deployment: {reason}',
       button: 'Restart the audio engine',
       running: 'Requesting restart…',
       confirmTitle: 'Restart the audio engine?',
@@ -1116,8 +1116,8 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
       },
       submit: 'Change password',
       busy: 'Changing…',
-      success: 'Password changed: the session token has been refreshed, so writes keep working.',
-      writeCheckOk: 'Write access confirmed after the change (the new CSRF is in effect; the daemon rejected the empty probe request as expected).',
+      success: 'Password changed: your sign-in was refreshed, so signing in again keeps your work.',
+      writeCheckOk: 'Saving works after the change (the backend correctly rejected the empty probe request).',
       writeCheckFailed: 'The password changed, but the write self-check still fails: {reason}. Refresh the page and sign in with the new password before retrying.',
       validation: {
         required: 'Enter the current password',
@@ -1135,9 +1135,9 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
       copied: 'Logs copied',
       copyFailed: 'Copy failed (the browser did not allow clipboard access)',
       copyEmpty: 'There are no log lines to copy',
-      empty: 'The logs are empty (the daemon returned no lines).',
+      empty: 'The logs are empty (the backend returned no lines).',
       unavailableTitle: 'Logs unavailable',
-      unavailableReason: 'The daemon cannot read the logs: {reason}',
+      unavailableReason: 'The background service cannot read the logs: {reason}',
       source: 'Source: {source}',
       requested: 'Requested {lines} lines',
       truncated: 'Truncated',
@@ -1153,18 +1153,18 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
   },
   control: {
     error: {
-      title: 'Control action failed'
+      title: 'Action failed'
     },
     actions: {
       prepare: 'Prepare',
-      commit: 'Commit',
+      commit: 'Submit and apply',
       committing: 'Committing…',
-      abort: 'Discard draft (abort)',
+      abort: 'Discard draft',
       aborting: 'Discarding…',
       retry: 'Retry'
     },
     toast: {
-      committed: 'Committed: applied on the control plane (device readback in /api/status)',
+      committed: 'Submitted and applied',
       aborted: 'Draft discarded'
     },
     surface: {
@@ -1176,7 +1176,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
     },
     receipt: {
       title: 'Two-phase receipt',
-      desc: 'prepare only creates a draft; commit applies it at the block boundary and abort discards it. Receipts come from the daemon control plane (proxying rt-host), not from page-side inference.',
+      desc: 'Preparing only makes a draft, submitting applies it at a block boundary, discarding voids it. Receipts come from the backend, not from the page.',
       draftTitle: 'Draft (prepared)',
       empty: 'No draft has been prepared yet.',
       commitTitle: 'Commit receipt',
@@ -1185,7 +1185,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
       engineToken: 'engine_token',
       plannedVersion: 'Planned version',
       changed: 'Changed',
-      graphId: 'graph_id',
+      graphId: 'Plan ID',
       mode: 'Target mode',
       format: 'Target format',
       deviceRestart: 'Device restart required',
@@ -1197,15 +1197,15 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
       graphDropped: 'Previous graph dropped',
       historyCleared: 'History cleared',
       at: 'Receipt time',
-      commitHint: 'Commit applies atomically at the next block boundary; on failure the draft is kept so you can retry or discard it (abort).'
+      commitHint: 'Submitting applies everything at the next block boundary; on failure the draft is kept so you can retry or discard it.'
     },
     format: {
       summary: '{rate} Hz / {block} frames / {channels} ch'
     },
     deviceRestart: {
-      title: 'Restart rt-host to make this effective on the real device',
-      desc: 'The control-plane engine was rebuilt for the new format; a real ALSA device must reopen its PCM stream (restart rt-host) before device_rate changes. The page never treats "control plane switched" as "device applied".',
-      goto: 'Restart rt-host on the system page'
+      title: 'Restart the audio engine to make this effective on the real device',
+      desc: 'The engine was rebuilt for the new format; a real device only changes its sample rate after its audio stream reopens (restart the audio engine). The page never treats engine switched as device applied.',
+      goto: 'Restart the audio engine on the system page'
     },
     history: {
       title: 'Recent operations',
@@ -1316,7 +1316,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
     pageTitle: 'Audio format',
     subtitle: 'Answers only «are sample rate and block size right»',
     subtitleHint:
-      'The current format comes from /api/status; changing it goes through prepare → commit. Commit rebuilds the engine and drops the running graph; a real device must restart rt-host to reopen PCM before it runs at the new rate.',
+      'The current format is reported by the background service; change it by preparing a draft and hitting Apply. Applying rebuilds the engine and drops the running plan, and a real device only runs at the new rate after the audio engine restarts.',
     actions: {
       refresh: 'Refresh'
     },
@@ -1337,7 +1337,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
       faultedReadOnly: 'Faulted: format writes are disabled; recover the device first.',
       faultedReadOnlyReason: 'Faulted: format writes are disabled; recover the device first. Reason: {reason}',
       rateNotAsserted: 'The device rate is not asserted yet (rate_asserted=false): the device may not run at the plan rate.',
-      rateMismatch: 'The plan rate and the device readback rate differ: the device is not running at the plan rate (readback after restarting rt-host).',
+      rateMismatch: 'The plan rate and the device rate differ: the device is not running at the plan rate (read back after restarting the audio engine).',
       stale: 'The control link status is stale: the page shows the last successful data.',
       refreshFailed: 'Refresh failed: {message} (last successful update {time}). The last successful data is still shown.'
     },
@@ -1345,11 +1345,11 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
       titleV2: 'Current actual',
       asserted: 'asserted',
       notAsserted: 'not asserted',
-      title: 'Current format (/api/status)',
-      desc: 'Plan rate, device rate readback, block length and channel count come from /api/status. The AES67 group, port, payload type and map come from /api/channels current. Encoding has no data source.',
-      sourceHint: 'Rate and block length come from /api/status. AES67 comes from /api/channels current (not the always-empty format.aes67 on status).',
-      aes67Loading: 'Loading /api/channels; the AES67 current value is not here yet.',
-      encodingReason: 'The daemon does not report encoding (reserved field, no data source; the readback phase will add one)',
+      title: 'Current format',
+      desc: 'Plan rate, device rate, block size and channel count are reported by the background service, as are the AES67 group, port, payload type and map. There is no source for the encoding.',
+      sourceHint: 'Rate and block size come from the backend status; AES67 comes from the channel info (not the always-empty format field).',
+      aes67Loading: 'Loading channel info; the AES67 value is not here yet.',
+      encodingReason: 'No encoding reported (reserved field with no data source yet)',
       rateNotAsserted: 'The device rate is not asserted yet (rate_asserted=false)',
       retryReadback: 'Retry readback',
       retryOk: 'Asked the device supervisor to retry and read back',
@@ -1364,39 +1364,39 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
         aes67Channels: 'AES67 input channels',
         aes67Map: 'AES67 channel map',
         aes67Group: 'AES67 multicast group',
-        aes67Pt: 'AES67 payload type',
+        aes67Pt: 'Payload type',
         aes67Port: 'AES67 port'
       }
     },
     apply: {
-      commitFailed: 'commit failed: the daemon returned no commit receipt; the page draft is kept.',
+      commitFailed: 'Submit failed: the background service returned no receipt; the page draft is kept.',
       applyAction: 'Apply (immediate)',
-      prepareFailed: 'prepare failed: the daemon returned no draft.',
+      prepareFailed: 'Prepare failed: the background service returned no draft.',
       applied: 'applied (took effect immediately)',
       applyFailed: 'apply failed: {reason}',
-      readbackMismatch: 'readback differs from expectation: expected {rate} Hz / {block} frames, daemon reports {gotRate} Hz / {gotBlock} frames.',
+      readbackMismatch: 'Read-back differs: expected {rate} Hz / {block} frames, got {gotRate} Hz / {gotBlock} frames.',
       titleV2: 'Apply',
       src: 'only 48k / 96k and 64 / 128',
       editable: 'editable',
       prepareAction: 'Prepare format',
       revert: 'Revert to actual',
-      twoPhaseNote: 'Apply takes effect in one click (prepare then commit internally); the separate prepare step is gone.',
+      twoPhaseNote: 'Apply takes effect in one tap (prepare then submit happen internally), so there is no separate prepare step.',
       title: 'Apply format',
-      desc: 'prepare → commit; the backend changed / device_restart_required fields are shown as-is.',
+      desc: 'Prepare then apply; whatever fields the backend returns are shown as-is.',
       field: {
         sampleRate: 'Sample rate',
         block: 'Block length',
-        controlFormat: 'Control-plane receipt format'
+        controlFormat: 'Receipt format'
       },
       frames: 'frames',
       note: 'Supported sample rates 48k/96k and block lengths 64/128 (backend capability sets); whether the device really supports them is validated by the backend, and a rejection is shown as a stable error code.',
       prepared: 'Format draft prepared',
       selectHint: 'Choose a sample rate or block length (at least one)',
       lockedHint: 'Writes are disabled in safe/faulted states',
-      restartTitle: 'Restart rt-host to make this effective on the real device',
+      restartTitle: 'Restart the audio engine to make this effective on the real device',
       restartDesc:
-        'The control-plane engine was rebuilt for the new format and the running graph was dropped; a real ALSA device must reopen its PCM stream (restart rt-host) before device_rate changes. Until then the page does not treat the control-plane receipt as device-effective.',
-      noControlReceipt: 'No format change committed yet (no control-plane receipt)'
+        'The engine was rebuilt for the new format and the running plan was dropped; a real device only changes its rate after its audio stream reopens (restart the audio engine), and until then the receipt is not treated as device-effective.',
+      noControlReceipt: 'No format change submitted yet'
     }
   },
   channels: {
@@ -1743,7 +1743,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
         colChannels: 'channels',
         colContent: 'content channel',
         colName: 'name',
-        nameHint: 'daemon has no rename endpoint yet',
+        nameHint: 'The background service has no rename call yet',
         aes67: 'AES67 input streams · {count} ch',
         deviceUnknown: 'device not detected'
       },
@@ -1753,69 +1753,69 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
         unknown: 'unknown device',
         channelsRate: '· {channels} ch · {rate}',
         joined: 'joined',
-        moreNote: 'the daemon manages one output device today; adding a second one needs a device-discovery API first.',
+        moreNote: 'Only one output device is supported today; a second one needs device discovery on the backend first.',
         joinedCount: '{used} / {total} channels joined'
       },
       mapping: {
         title: 'Joined output pools',
-        desc: 'pick a layout preset to fill roles, then adjust row by row; changing roles needs a hot reconfig',
+        desc: 'Pick a layout preset to fill roles, then adjust row by row; changing roles needs a new apply',
         colPool: 'output pool',
         colChannel: 'channel (DAC)',
         colRole: 'role',
         colName: 'name',
         nameHint: 'role comes from the audio mapping',
-        noProfile: 'the daemon has not reported a channel layout yet (GET /api/audio-profile returned no profile): shown as unknown instead of a front-end default.',
+        noProfile: 'The backend has not reported a channel layout yet: shown as unknown instead of a front-end default.',
       changeLabel: 'DAC {dac} · role',
       roleAria: 'role of DAC {dac}',
-      readback: 'daemon: {role}',
+      readback: 'Backend: {role}',
         colTest: 'test',
         unassigned: 'unassigned'
       },
       preset: {
-      readbackMismatch: 'readback differs from expectation: {count} output(s) did not take effect as written (the daemon accepted it but the readback role/enabled differs; the draft is kept so you can retry).',
+      readbackMismatch: 'Read-back differs: {count} output(s) did not take effect as written (accepted, but the read-back differs; the draft is kept so you can check and retry).',
 label: 'layout preset',
         clear: 'Clear roles',
         changes: '{count} changes',
-        apply: 'Apply and hot reconfig',
+        apply: 'Apply and restart to take effect',
         discard: 'Discard',
         applied: 'applied ({count} changes)',
-        prepareFailed: 'prepare failed: the daemon returned no draft',
+        prepareFailed: 'Prepare failed: the background service returned no draft',
         applyFailed: 'apply failed: the draft did not take effect',
         applyFailedDetail: 'apply failed: {reason}',
-        readbackMissing: 'readback failed: the daemon returned no usable audio profile.',
+        readbackMissing: 'Read-back failed: the backend returned no usable configuration.',
         readbackFields: 'readback differs from expectation: {fields}',
         busy: 'Another write is in flight (store mutex); this apply was not sent.',
       },
       readback: {
         title: 'Readback source',
-        fromSaved: 'The readback comes from a saved audio profile (the daemon has one; apply → GET round-trips).',
-        fromDerived: 'The readback is derived from the channel model / first-run default: it is the daemon fallback, not «applied device state».',
-        fromUnknown: 'The daemon did not say where the readback comes from (no saved flag, no reasons.profile).',
+        fromSaved: 'The read-back comes from a saved configuration (stored by the backend; apply and read back match).',
+        fromDerived: 'The read-back is derived from the channel model / first-run default: it is the backend fallback, not applied device state.',
+        fromUnknown: 'The backend did not say where the read-back comes from.',
         reasonCount: '{count} reasons',
-        reasonsEmpty: 'the daemon gave no reasons.'
+        reasonsEmpty: 'The background service gave no reasons.'
       },
       chain: {
         step: {
-          prepare_profile: '(1) profile prepare',
-          commit_profile: '(2) profile commit (persist)',
+          prepare_profile: '(1) Save configuration draft',
+          commit_profile: '(2) Write configuration',
           plan: '(3) generate plan',
           inspect: '(4) inspect plan',
-          prepare_plan: '(5) prepare plan',
-          commit_plan: '(6) commit plan (take effect)'
+          prepare_plan: '(5) Prepare plan',
+          commit_plan: '(6) Plan takes effect'
         }
       },
       reconcile: {
-        title: 'Readback reconciliation (GET /api/audio-profile + GET /api/routing)',
-        modelDrift: 'The daemon reports that the saved profile and the channel model (model.json) diverge — {reason}',
+        title: 'Read-back check',
+        modelDrift: 'The backend reports that the saved configuration and the channel model diverge — {reason}',
         routingDacsDiffer: 'The routing table disagrees with the DACs enabled in the profile (profile: {profile} / connected in routing: {routing}; in profile but not routed: {missing}; routed but not enabled: {extra}). Applying a profile does not rewrite model.json; use the routing matrix to bring the table up to date.',
-        routingEmpty: 'The routing table is empty (the daemon documents an empty table as a valid state): DAC coverage cannot be checked, which does not mean the write failed.',
-        routingUnavailable: 'GET /api/routing returned no comparable data: only the profile readback was checked.',
-        graphIdUnknown: 'plan.graph_id is unreported on one side (no applied plan, or the daemon does not report graph_id): cannot check that both sides describe the same graph.',
-        profileUnavailable: 'GET /api/audio-profile returned no profile: the write could not be verified.'
+        routingEmpty: 'The routing table is empty (a valid state), so DAC coverage cannot be checked; that does not mean the write failed.',
+        routingUnavailable: 'The routing info returned nothing comparable: only the configuration read-back was checked.',
+        graphIdUnknown: 'The plan ID is missing on one side (no applied plan, or the backend does not report it): cannot confirm both sides describe the same plan.',
+        profileUnavailable: 'The backend returned no configuration: this write could not be verified.'
       }
     },
     subtitle: 'Answers only «which devices exist and how many lanes each has»',
-    subtitleHint: 'Read-only: channel count, format and sample rate for the output sinks (MOTU physical outputs) and input sinks (AES67 receive), plus the channel → role mapping. Data comes from GET /api/motu, /api/channels and /api/status.',
+    subtitleHint: 'Read-only: channel count, format and sample rate for outputs (MOTU physical outputs) and inputs (AES67 receive), plus the channel-to-role mapping. All data comes from the background service.',
     actions: {
       refresh: 'Refresh'
     },
@@ -1824,12 +1824,12 @@ label: 'layout preset',
       never: 'Not refreshed yet'
     },
     notice: {
-      statusUnavailable: '/api/status is unavailable: format, sample rate and AES67 parameters cannot be read.',
-      motuUnavailable: '/api/motu is unavailable: device detection and physical output channel count cannot be read.',
-      channelsUnavailable: '/api/channels is unavailable: output/input channels and the role mapping cannot be read.',
-      statusStale: '/api/status refresh failed: {message} (showing the last successful snapshot)',
-      motuStale: '/api/motu refresh failed: {message} (showing the last successful snapshot)',
-      channelsStale: '/api/channels refresh failed: {message} (showing the last successful snapshot)'
+      statusUnavailable: 'Run state unreadable: format, sample rate and AES67 parameters cannot be shown.',
+      motuUnavailable: 'Device info unreadable: detection and physical output channel count cannot be shown.',
+      channelsUnavailable: 'Channel info unreadable: output/input channels and the role mapping cannot be shown.',
+      statusStale: 'Refreshing the run state failed: {message} (showing the last successful snapshot)',
+      motuStale: 'Refreshing device info failed: {message} (showing the last successful snapshot)',
+      channelsStale: 'Refreshing channel info failed: {message} (showing the last successful snapshot)'
     },
     reason: {
       notReported: 'The backend did not report this field (reasons gives no reason either)',
@@ -1837,16 +1837,16 @@ label: 'layout preset',
     },
     output: {
       title: 'Output sinks (MOTU physical outputs)',
-      desc: 'Device side comes from GET /api/motu (detection, physical output channels, device sample rate); data-plane side from GET /api/channels (output channels, DAC map) and GET /api/status.format (encoding, block size, sample rate).',
+      desc: 'Device data comes from the backend device reading (detection, physical output channels, device sample rate); audio data comes from the channel info (output channels, DAC map) and status (encoding, block size, sample rate).',
       field: {
         detected: 'Device detection',
         model: 'Device model',
         controlReachable: 'Control link reachable',
         physicalChannels: 'MOTU physical output channels',
-        dataPlaneChannels: 'Data-plane output channels',
+        dataPlaneChannels: 'Audio output channels',
         fedDacs: 'DACs fed',
         deviceRate: 'Device sample rate',
-        planRate: 'Data-plane sample rate (plan)',
+        planRate: 'Plan sample rate',
         encoding: 'Encoding',
         blockFrames: 'Block size'
       },
@@ -1862,12 +1862,12 @@ label: 'layout preset',
     },
     input: {
       title: 'Input sinks (AES67 receive)',
-      desc: 'Receive channels, channel map and input source come from GET /api/channels.input; multicast group, port and payload type from GET /api/status.format.aes67; run mode from /api/status.mode.',
+      desc: 'Receive channels, channel map and input source come from the backend channel info; the multicast group, port and payload type come from the backend status, as does the run mode.',
       field: {
         source: 'Input source',
         channels: 'Receive channels',
         map: 'Channel map',
-        sdpSha: 'SDP sha256',
+        sdpSha: 'Input descriptor checksum',
         group: 'Multicast group',
         port: 'Port',
         payloadType: 'Payload type (PT)',
@@ -1882,7 +1882,7 @@ label: 'layout preset',
     },
     mapping: {
       title: 'Channel → role mapping (read-only)',
-      desc: 'speaker_roles from /api/channels (dac → canonical role) and output.dac_map (which lane feeds each DAC). Roles show the canonical code plus the localized name; a DAC with no feeding lane is a valid state, not lane 0.',
+      desc: 'Speaker roles (DAC to role) and the DAC map (which lane feeds each DAC) come from the background service. Roles show a canonical code plus the localized name; a DAC with no feeding lane is a valid state, not lane 0.',
       count: '{count} DAC(s)',
       openPlan: 'Open plan page',
       table: {
@@ -1895,11 +1895,11 @@ label: 'layout preset',
       roleText: '{code} {name}',
       outputValue: '{label} · OUT {channel}',
       unknownOutput: 'OUT {channel}',
-      roleUnreported: 'The backend did not report roles (/api/channels.speaker_roles is missing): the table shows no role and invents none.',
+      roleUnreported: 'The backend did not report roles: the table shows none and invents none.',
       roleMissing: 'No role record for this DAC (speaker_roles does not include it)',
       laneNone: 'No lane feeding it',
       laneUnreported: 'The backend did not report the DAC map (dac_map is missing)',
-      empty: 'The daemon did not report output channels or roles (/api/channels not wired or unavailable).'
+      empty: 'The background service reported neither output channels nor roles (channel info not wired or unavailable).'
     }
   },
   unit: {

@@ -3,10 +3,10 @@
 const messages = {
   planV2: {
     writable: 'writable: upload and rollback',
-  downloadUnavailable: 'the daemon exposes no plan download endpoint (upload/history/inspect only)',
+  downloadUnavailable: 'This deployment offers no plan download',
   uploadTooBig: 'file exceeds the 4 MiB limit; not uploaded',
   uploadBadMagic: 'not a khaen plan file (missing KHAENPLN header); not uploaded',
-  uploadOk: 'uploaded and stored (sha256 {sha}…), not yet active',
+  uploadOk: 'Uploaded but not applied yet (checksum {sha}…)',
   uploadFailed: 'upload failed: {reason}',
   rollbackHint: 'rollback creates a new version; history is kept',
   rollbackOk: 'rolled back: new version on top of v{version}; history kept',
@@ -16,12 +16,12 @@ const messages = {
       adm: {
       noActions: 'read-only: this card offers no recompile/retry button; actions live elsewhere (plan upload or release).',
       title: 'Admission (read-only)',
-      hint: 'Raw admission / compile from GET /api/channels; rejection codes are shown untranslated.',
+      hint: 'Raw admission and compile output from the background service; rejection reasons are left untranslated.',
       accepted: 'admission.accepted',
       compiled: 'compile.compiled',
-      compiledFalse: 'false (compile did not finish or failed; sub-fields shown as reported)',
+      compiledFalse: 'false (compile incomplete or failed; sub-fields are shown as reported)',
       rejections: 'rejections (raw code — detail)',
-      none: 'the daemon reported no rejections'
+      none: 'No rejections reported'
     },
     struct: 'Structure',
       attr: 'Attributes'
@@ -37,34 +37,34 @@ const messages = {
       map: 'map start',
       name: 'name',
       summary: '{streams} streams · {channels} channels',
-      editHint: 'Changing these needs a hot reconfig: edit on the AES67 input page (single editor).',
+      editHint: 'These need a new apply: edit them on the AES67 page; this page has no duplicate entry point.',
       usedHint: 'used {used} / {total}',
       unassigned: 'unassigned',
-      outputEditHint: 'Assign DAC roles on the Devices & mapping page; changing roles also needs a hot reconfig.'
+      outputEditHint: 'DAC roles are assigned on the Devices page; changing one also needs a new apply.'
     },
     attr: {
     sharedHint: 'same component as the Channel attributes page',
       title: 'Channel attributes',
       readonlyHint: 'read-only: edit on the channel attributes page',
-      unavailable: 'daemon did not report channels[]; attributes unavailable',
+      unavailable: 'No channel list reported, so channel attributes are unavailable',
       label: 'label',
       polarity: 'polarity',
       delay: 'delay ms',
       level: 'level dB',
       unassigned: 'unassigned',
-      editHint: 'Polarity and filters take effect at the block boundary (no hot reconfig): edit on the Channel attributes page.'
+      editHint: 'Polarity and filter changes apply right away without a restart: edit them on the Channel attributes page.'
     },
     title: 'Plan',
     sub: 'Answers only «which processing plan is in use»',
     readonly: 'Read-only',
     current: 'Current plan',
     sourceTag: 'source {source}',
-    graphId: 'graph_id',
+    graphId: 'Plan ID',
     version: 'Version',
     latency: 'Latency samples',
     segments: 'Segments',
     noPlan: 'No plan is applied yet',
-    download: 'Download plan',
+    download: 'Download plan file',
     upload: 'Upload plan…',
     openHistory: 'Open history in a new tab',
     history: 'History & rollback',
@@ -79,7 +79,7 @@ const messages = {
     unknown: 'unknown',
     refresh: 'Refresh',
     empty: 'No history versions',
-    downloadHint: 'download the raw bytes of the active plan (GET /api/plan/{sha256})',
+    downloadHint: 'Download the raw file of the active plan',
     downloadDone: 'downloaded {file}',
     downloadFailed: 'download failed: {reason}',
     historyLoadFailed: 'could not load the history versions: {reason}',

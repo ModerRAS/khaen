@@ -10,7 +10,8 @@
     "typecheck": "vue-tsc --noEmit -p tsconfig.json",
     "preview": "vite preview",
     "i18n:check": "node scripts/i18n-check.mjs",
-    "test": "node --test"
+    "jargon:check": "node scripts/jargon-check.mjs",
+    "test": "node scripts/jargon-check.mjs && node --test"
   },
   "dependencies": {
     "@element-plus/icons-vue": "2.3.2",
