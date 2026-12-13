@@ -33,6 +33,7 @@ const messages = {
     emperorWhy: 'emperor 多阶段 job 尚未在 daemon 落地（没有对应 kind 与阶段表），不假装有',
     label: '标签',
     labelPlaceholder: '例如 客厅-夜间（仅备注，不上传）',
+    labelLocalOnly: '任务名只存在本机浏览器（daemon 的 job 创建接口没有名字字段），不会上传；刷新后仍在。',
     s2: {
       title: '第 2 步 · 可闻扫频授权',
       hint: 'real_audio=true · backend=alsa · 每段 ≤ 10 s，段间静音',

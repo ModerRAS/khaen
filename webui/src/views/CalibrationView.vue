@@ -56,7 +56,30 @@ const state = calibrationState
 
 type Step = 1 | 2 | 3 | 4 | 5
 const step = ref<Step>(1)
-const label = ref('')
+
+/**
+ * 任务名：本机备忘（daemon 没有该字段）。
+ * 2026-12-13：旧实现是纯内存 ref —— 用户输入后切步/刷新即丢失（「值留不住」），
+ * 现在落 localStorage，并明确标注不上传。
+ */
+const LABEL_STORAGE_KEY = 'khaen.calibration.jobLabel'
+function readStoredLabel(): string {
+  try {
+    return window.localStorage.getItem(LABEL_STORAGE_KEY) ?? ''
+  } catch {
+    return ''
+  }
+}
+const label = ref(readStoredLabel())
+
+watch(label, (value) => {
+  try {
+    if (value.length === 0) window.localStorage.removeItem(LABEL_STORAGE_KEY)
+    else window.localStorage.setItem(LABEL_STORAGE_KEY, value)
+  } catch {
+    // 隐私模式/配额：不影响使用，只是不跨会话保留
+  }
+})
 const audible = ref(false)
 const channelsText = ref('')
 const levelText = ref('')
@@ -101,11 +124,23 @@ function errorReason(info: { code: string; detail?: string | null } | null | und
   return detail.length === 0 ? info.code : info.code + ' · ' + detail
 }
 
-/** 设备名预填：已保存 profile > rt-host 上报值（用户已经手填过就不覆盖）。 */
+/**
+ * 设备名预填：已保存 profile > rt-host 上报值。
+ *
+ * 2026-12-13 输入缺陷清扫：旧守卫是「值非空就不覆盖」——用户**主动清空**输入框后，
+ * 下一次回读（micState 变化）又会把设备名填回去（静默重置）。
+ * 现在用「用户是否动过」的标记：动过就永不自动覆盖，清空就是清空。
+ */
+const micDeviceTouched = ref(false)
+
+function onMicDeviceInput(): void {
+  micDeviceTouched.value = true
+}
+
 watch(
   [micDeclaredDevice, () => micState.profile?.device ?? null],
   ([declared, saved]) => {
-    if (micDevice.value.trim().length > 0) return
+    if (micDeviceTouched.value || micDevice.value.trim().length > 0) return
     const next = saved ?? declared
     if (next !== null) micDevice.value = next
   },
@@ -143,14 +178,29 @@ async function saveMicProfileNow(): Promise<boolean> {
   }
 }
 
-function syncSettingsFromDaemon(): void {
+/**
+ * 用户是否改过向导设置但还没保存（2026-12-13 输入类缺陷清扫）。
+ *
+ * 旧实现是「config 一变就把回读值写回输入框」：上传麦克风校准文件也会重新拉一次 wizard，
+ * 于是用户正在编辑的中心频率/容差/最小频段被 daemon 回读值**静默覆盖**（输入框自己变回旧值）。
+ * 现在只有用户没动过、或刚保存成功（force=true）时才用回读值填充。
+ */
+const settingsTouched = ref(false)
+
+function markSettingsTouched(): void {
+  settingsTouched.value = true
+}
+
+function syncSettingsFromDaemon(force = false): void {
   const value = config.value
   if (value === null) return
+  if (!force && settingsTouched.value) return
   if (value.orientation !== null) orientation.value = value.orientation
   if (value.target_mode !== null) targetMode.value = value.target_mode
   if (value.single_point.centers_hz.length > 0) centersText.value = value.single_point.centers_hz.join(',')
   toleranceText.value = String(value.single_point.tolerance_db)
   minBandsText.value = String(value.single_point.min_bands)
+  settingsTouched.value = false
 }
 
 function parseCenters(): number[] | null {
@@ -186,8 +236,9 @@ async function saveSettings(): Promise<void> {
       return
     }
     ElMessage.success(t('calibV2.savedFields', { fields: result.value.set_fields.join(', ') || t('calibV2.unknown') }))
+    // 回读为准：保存成功后用 daemon 回读值覆盖草稿（这是唯一允许覆盖用户输入的时机）。
     await loadCalibrationWizard()
-    syncSettingsFromDaemon()
+    syncSettingsFromDaemon(true)
   } finally {
     saving.value = false
   }
@@ -224,6 +275,7 @@ async function onMicCalFile(event: Event): Promise<void> {
     }
     ElMessage.success(t('calibV2.micOk', { sha: result.value.sha256.slice(0, 12) }))
     await loadCalibrationWizard()
+    // 只上传了校准文件 ≠ 用户要丢弃自己正在改的设置：这里不覆盖未保存的草稿。
     syncSettingsFromDaemon()
     // D-05：只把 sha 写进 wizard config 不足以起真实测量——daemon 建 job 前要求**已保存**的
     // MicProfile（409 mic_profile_missing）。这里立刻把设备/朝向/校准 sha 提交成 MicProfile。
@@ -360,7 +412,7 @@ function restart(): void {
   audible.value = false
   channelsText.value = ''
   levelText.value = ''
-  label.value = ''
+  // 任务名是「本机备忘」，重新开始一个 job 不该把它删掉（用户会以为值又丢了）
   go(1)
 }
 
@@ -508,10 +560,25 @@ function stepNames(): readonly string[] {
         <span class="k-chip off" :title="t('calibV2.retestWhy')">{{ t('calibV2.kindRetest') }}</span>
         <span class="k-chip off" :title="t('calibV2.emperorWhy')">{{ t('calibV2.kindEmperor') }}</span>
       </div>
+      <!--
+        Job name input (2026-12-13 input audit): the daemon's job creation endpoint has no
+        label field, so the old code simply dropped what the user typed (gone after a step
+        change or reload = a value that does not stick). It is now an explicit local memo:
+        stored in localStorage (survives a reload) and never uploaded.
+      -->
       <label class="field">
         <span>{{ t('calibV2.label') }}</span>
-        <input v-model="label" type="text" :placeholder="t('calibV2.labelPlaceholder')" maxlength="60" />
+        <input
+          v-model="label"
+          type="text"
+          :placeholder="t('calibV2.labelPlaceholder')"
+          maxlength="60"
+          :aria-describedby="'calibv2-label-note'"
+        />
       </label>
+      <p id="calibv2-label-note" class="k-small k-dim" data-testid="calibv2-label-note">
+        {{ t('calibV2.labelLocalOnly') }}
+      </p>
       <p class="k-small k-dim">{{ t('calibV2.s1.targetNote') }}</p>
       <div class="k-row actions">
         <span class="k-spacer" />
@@ -591,14 +658,14 @@ function stepNames(): readonly string[] {
           </div>
           <div>
             <div class="t">{{ t('calibV2.s3.orientation') }}</div>
-            <select v-model="orientation" class="small-select">
+            <select v-model="orientation" class="small-select" @change="markSettingsTouched()">
               <option value="0deg">0°</option>
               <option value="90deg">90°</option>
             </select>
           </div>
           <div>
             <div class="t">{{ t('calibV2.s3.targetMode') }}</div>
-            <select v-model="targetMode" class="small-select">
+            <select v-model="targetMode" class="small-select" @change="markSettingsTouched()">
               <option value="flat">{{ t('calibV2.s3.targetFlat') }}</option>
               <option value="tilt10">{{ t('calibV2.s3.targetTilt') }}</option>
             </select>
@@ -618,15 +685,16 @@ function stepNames(): readonly string[] {
               inputmode="numeric"
               spellcheck="false"
               autocomplete="off"
+              @input="markSettingsTouched()"
             />
           </label>
           <label class="field narrow">
             <span>{{ t('calibV2.s3.tolerance') }}</span>
-            <input v-model="toleranceText" type="number" step="0.5" min="0.5" />
+            <input v-model="toleranceText" type="number" step="0.5" min="0.5" @input="markSettingsTouched()" />
           </label>
           <label class="field narrow">
             <span>{{ t('calibV2.s3.minBands') }}</span>
-            <input v-model="minBandsText" type="number" step="1" min="1" />
+            <input v-model="minBandsText" type="number" step="1" min="1" @input="markSettingsTouched()" />
           </label>
         </div>
         <div class="k-row actions">
@@ -669,7 +737,12 @@ function stepNames(): readonly string[] {
         <div class="k-row inputs">
           <label class="field wide">
             <span>{{ t('calibV2.micDevice') }}</span>
-            <input v-model="micDevice" type="text" :placeholder="micDeclaredDevice ?? 'hw:CARD=…'" />
+            <input
+              v-model="micDevice"
+              type="text"
+              :placeholder="micDeclaredDevice ?? 'hw:CARD=…'"
+              @input="onMicDeviceInput()"
+            />
           </label>
           <span class="k-spacer" />
           <button class="k-btn ghost" type="button" :disabled="micSaving" @click="saveMicProfileNow()">

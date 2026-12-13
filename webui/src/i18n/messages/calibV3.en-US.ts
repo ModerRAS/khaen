@@ -117,6 +117,8 @@ export default {
       notePlaceholder: 'optional',
       maxBoost: 'Max allowed boost (dB)',
       maxBoostHint: '0…18; above the cap the daemon rejects the curve instead of silently clamping it.',
+    maxBoostInvalid: 'max boost must be a number between 0 and 18: fix it before saving (it is not silently rewritten to 0 or 18).',
+    maxBoostOutOfRange: 'max boost {raw} dB is outside {min}…{max} dB: enter a value inside the range (it is not silently clamped).',
       save: 'Save',
       saveVersion: 'Save new version',
       saving: 'Saving…',

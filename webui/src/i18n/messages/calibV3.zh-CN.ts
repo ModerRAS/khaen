@@ -119,6 +119,8 @@ export default {
       notePlaceholder: '可选',
       maxBoost: '允许的最大提升（dB）',
       maxBoostHint: '0…18；超过上限时后端拒绝而不是静默裁剪。',
+    maxBoostInvalid: '最大提升必须是 0…18 之间的数字：改正后才能保存（不会静默改成 0 或 18）。',
+    maxBoostOutOfRange: '最大提升 {raw} dB 超出 {min}…{max} dB：请改成范围内的值（不会静默裁剪）。',
       save: '保存',
       saveVersion: '保存新版本',
       saving: '正在保存…',

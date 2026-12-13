@@ -40,6 +40,8 @@ import ChangeList from '@/components/ChangeList.vue'
 import RoutingMobileEditor from '@/components/routing/RoutingMobileEditor.vue'
 import ConnectionPickerSheet from '@/components/routing/ConnectionPickerSheet.vue'
 import ConnectionEditSheet from '@/components/routing/ConnectionEditSheet.vue'
+import { formatNumericText } from '@/lib/numericDraft'
+import { readGainDraft, readTapsDraft } from '@/lib/controlDrafts'
 import {
   buildInputRows,
   buildOutputRows,
@@ -798,33 +800,91 @@ const menu = ref<{ x: number; y: number; input: string; output: string } | null>
 interface SheetState {
   input: string
   output: string
+  /** 数值模型（-60…0，永远是有限数）。 */
   gain: number
+  /**
+   * 数字框里用户键入的原文（2026-12-13 输入缺陷清扫）。
+   * 旧实现是 `v-model.number="sheet.gain"` + 模板里 `sheet.gain.toFixed(1)`：
+   * 清空输入框时 v-model.number 给出空串，`.toFixed` 直接抛 TypeError（面板渲染崩），
+   * 点「应用」又会把空串 clamp 成 0 dB（静默改成最大音量）。
+   */
+  gainText: string
   connected: boolean
   kind: 'low_cut' | 'high_cut'
-  /** type=number 的 v-model 会给出 number；统一按 string|number 处理。 */
-  hz: string | number
+  /** 频率保持字面文本（\`type=number\` 的 .value 会把 \`-\` 之类中间态净化成空串）。 */
+  hz: string
   algo: string
-  taps: string | number
+  taps: string
 }
 
 const sheet = ref<SheetState | null>(null)
 /** 抽屉里的频率校验：输入时不打扰，失焦/回车（change）才校验。 */
 const sheetHzError = ref<string | null>(null)
+/** 抽屉里的抽头数校验（FIR 才用它；旧实现 `Number(taps) || DEFAULT_TAPS` 会把 0 静默换成默认值）。 */
+const sheetTapsError = ref<string | null>(null)
+
+function sheetGainText(value: number): string {
+  return formatNumericText(Math.min(0, Math.max(-60, Math.round(value * 10) / 10)), 1)
+}
 
 function openSheet(input: string, output: string): void {
   sheetHzError.value = null
+  sheetTapsError.value = null
   const current = shown(input, output)
   const filter = cellFilter(input, output)
+  const gain = current.connected ? current.gain ?? 0 : 0
   sheet.value = {
     input,
     output,
-    gain: current.connected ? current.gain ?? 0 : 0,
+    gain,
+    gainText: sheetGainText(gain),
     connected: current.connected,
     kind: filter?.kind ?? 'low_cut',
     hz: filter === null ? '' : String(filter.hz),
     algo: filter === null ? 'LR4' : filter.mode === 'fir' ? 'FIR' : filter.filter_type,
     taps: String(filter?.taps ?? DEFAULT_TAPS)
   }
+}
+
+/** 抽屉标题旁的增益标签：只读数值模型，永不在中间态上调用 `.toFixed`。 */
+function sheetGainLabel(): string {
+  const target = sheet.value
+  return target === null ? '0.0' : sheetGainText(clamp(target.gain))
+}
+
+/** 抽屉增益提示：越界/非数字都要显式说出来（不静默改写）。 */
+function sheetGainNotice(): string | null {
+  const target = sheet.value
+  if (target === null) return null
+  const draft = readGainDraft(target.gainText)
+  if (draft.notice === 'invalid') return t('routingV2.draftGainInvalid')
+  if (draft.notice === 'out_of_range') {
+    return t('routingV2.draftGainClamped', {
+      raw: formatNumericText(draft.raw, 1),
+      clamped: formatNumericText(draft.clamped, 1)
+    })
+  }
+  return null
+}
+
+function onSheetGainSlider(event: Event): void {
+  const target = sheet.value
+  const input = event.target
+  if (target === null || !(input instanceof HTMLInputElement)) return
+  const next = Number(input.value)
+  if (!Number.isFinite(next)) return
+  sheet.value = { ...target, gain: clamp(next), gainText: sheetGainText(clamp(next)) }
+}
+
+/** 增益数字框键入：原文留在框里；能解析才更新数值模型（越界夹取 + 提示；非法文本标红并拦住应用）。 */
+function onSheetGainInput(event: Event): void {
+  const target = sheet.value
+  const input = event.target
+  if (target === null || !(input instanceof HTMLInputElement)) return
+  const text = input.value
+  const draft = readGainDraft(text)
+  const nextGain = draft.commit !== undefined ? clamp(draft.commit) : target.gain
+  sheet.value = { ...target, gainText: text, gain: nextGain }
 }
 
 /** 采样率上限校验（菜单与抽屉共用）。 */
@@ -855,6 +915,14 @@ function sheetTitle(): string {
   return inputLabel + ' → ' + (column === undefined ? target.output : column.index + ' ' + column.label)
 }
 
+function onSheetAlgoChange(event: Event): void {
+  const target = sheet.value
+  const select = event.target
+  if (target === null || !(select instanceof HTMLSelectElement)) return
+  sheetTapsError.value = null
+  sheet.value = { ...target, algo: select.value }
+}
+
 function sheetToggleConnect(): void {
   const target = sheet.value
   if (target === null) return
@@ -865,6 +933,11 @@ function sheetToggleConnect(): void {
 function sheetApply(): void {
   const target = sheet.value
   if (target === null) return
+  // 增益：非数字就拦住（不静默按 0 dB 写入）；越界已夹取，提示在面板里显示。
+  if (readGainDraft(target.gainText).status === 'invalid') {
+    ElMessage.error(t('routingV2.draftGainInvalid'))
+    return
+  }
   const hzText = String(target.hz).trim()
   let filter: CellFilter | null = null
   if (hzText !== '') {
@@ -876,12 +949,23 @@ function sheetApply(): void {
       return
     }
     const isFir = target.algo === 'FIR'
+    let taps: number | null = null
+    if (isFir) {
+      // 旧实现是 `Number(target.taps) || DEFAULT_TAPS`：输入 0 或清空会被静默换成 512。
+      const tapsDraft = readTapsDraft(String(target.taps))
+      if (tapsDraft.status !== 'ok' || tapsDraft.commit === undefined) {
+        sheetTapsError.value = t('routingV2.draftTapsInvalid')
+        ElMessage.error(t('routingV2.draftTapsInvalid'))
+        return
+      }
+      taps = tapsDraft.commit
+    }
     filter = {
       kind: target.kind,
       hz,
       filter_type: isFir ? FIR_TYPE : target.algo,
       mode: isFir ? 'fir' : 'iir',
-      taps: isFir ? Number(target.taps) || DEFAULT_TAPS : null
+      taps
     }
   }
   markDraft({
@@ -1533,21 +1617,33 @@ onBeforeUnmount(() => {
     >
       <label class="sheet-field">
         <span>{{ t('routingV2.sheetGain') }}</span>
-        <b class="k-mono">{{ sheet.gain.toFixed(1) }} dB</b>
+        <b class="k-mono">{{ sheetGainLabel() }} dB</b>
       </label>
       <input
-        v-model.number="sheet.gain"
         class="sheet-slider"
         type="range"
         min="-60"
         max="0"
         step="0.5"
+        :value="clamp(sheet.gain)"
         :aria-label="t('routingV2.sheetGain')"
+        @input="onSheetGainSlider"
       />
       <label class="sheet-field">
         <span>{{ t('routingV2.sheetGainNumber') }}</span>
-        <input v-model.number="sheet.gain" type="number" min="-60" max="0" step="0.5" inputmode="decimal" />
+        <input
+          type="text"
+          inputmode="decimal"
+          autocomplete="off"
+          :value="sheet.gainText"
+          :aria-label="t('routingV2.sheetGainNumber')"
+          data-testid="sheet-gain-number"
+          @input="onSheetGainInput"
+        />
       </label>
+      <p v-if="sheetGainNotice() !== null" class="field-error" role="status" data-testid="sheet-gain-notice">
+        {{ sheetGainNotice() }}
+      </p>
 
       <div class="sheet-divider">{{ t('routingV2.sheetFilter') }}</div>
       <div class="sheet-grid">
@@ -1575,14 +1671,22 @@ onBeforeUnmount(() => {
         <p v-if="sheetHzError !== null" class="field-error" role="alert">{{ sheetHzError }}</p>
         <label class="sheet-field">
           <span>{{ t('routingV2.filterAlgo') }}</span>
-          <select v-model="sheet.algo">
+          <select :value="sheet.algo" @change="onSheetAlgoChange">
             <option v-for="algo in FILTER_ALGOS" :key="algo" :value="algo">{{ algo }}</option>
           </select>
         </label>
         <label v-if="sheet.algo === 'FIR'" class="sheet-field">
           <span>{{ t('routingV2.filterTaps') }}</span>
-          <input v-model="sheet.taps" type="number" min="1" step="1" />
+          <input
+            :value="sheet.taps"
+            type="text"
+            inputmode="numeric"
+            autocomplete="off"
+            data-testid="sheet-taps"
+            @input="sheet.taps = ($event.target as HTMLInputElement).value"
+          />
         </label>
+        <p v-if="sheetTapsError !== null" class="field-error" role="alert">{{ sheetTapsError }}</p>
       </div>
       <p class="k-small k-dim">{{ t('routingV2.filterTwinHint') }}</p>
       <p class="k-small k-dim">{{ t('routingV2.sheetApplyHint') }}</p>

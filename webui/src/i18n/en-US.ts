@@ -67,7 +67,10 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
     notWired: 'daemon did not report channels[]; channel attributes unavailable.',
     empty: 'no channels yet.',
     footDelay: 'delay follows the speed of sound: 1 ms ≈ 34.3 cm (343 m/s at 20 °C).',
-    footFilters: 'HPF/LPF come from the bass allocation; read-only here.'
+    footFilters: 'HPF/LPF come from the bass allocation; read-only here.',
+    draftInvalid: '{count} input(s) are not valid numbers: fix them before applying (the apply button is blocked, these values are not silently skipped).',
+    draftInvalidCell: 'not a valid number: fix it before applying; an empty box undoes this field draft.',
+    draftClearHint: 'Emptying a box undoes that field draft (the daemon has no "clear to unset" write endpoint).'
   },
   app: {
     name: 'khaen',

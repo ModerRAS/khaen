@@ -11,6 +11,8 @@
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Sheet from '@/components/Sheet.vue'
+import { formatNumericText } from '@/lib/numericDraft'
+import { readGainDraft } from '@/lib/controlDrafts'
 import type { PeerPick } from './connectionRows.ts'
 
 const props = defineProps<{
@@ -29,7 +31,15 @@ const { t } = useI18n({ useScope: 'global' })
 
 const stage = ref<'select' | 'gain'>('select')
 const selected = ref<string[]>([])
+/** 数值模型（滑杆 / 确认时用；永远是有限数）。 */
 const gains = ref<Record<string, number>>({})
+/**
+ * 数字框里用户键入的原文（2026-12-13 输入缺陷清扫）。
+ * 旧实现 `:value="gainOf(id)"` + `@input` 回写数值：键入 `-`（负增益第一步）时
+ * Number('-') 不是有限数 → 回退到初始 0 dB → 渲染把 DOM 值改回 0，
+ * 于是「添加连接」里**设不了负增益**。现在原文留在框里，只有能解析才写模型。
+ */
+const gainTexts = ref<Record<string, string>>({})
 
 const gainLabel = computed(() => t('routingV2.mobileGain'))
 
@@ -38,31 +48,77 @@ function labelOf(id: string): string {
   return found === undefined ? id : found.label
 }
 
-function gainOf(id: string): number {
-  const stored = gains.value[id]
-  return typeof stored === 'number' && Number.isFinite(stored) ? stored : props.initialGainDb
-}
-
 function clampGain(value: number): number {
   if (!Number.isFinite(value)) return props.initialGainDb
   return Math.min(0, Math.max(-60, Math.round(value * 10) / 10))
 }
 
+function gainOf(id: string): number {
+  const stored = gains.value[id]
+  return typeof stored === 'number' && Number.isFinite(stored) ? stored : clampGain(props.initialGainDb)
+}
+
+/** 数字框显示值：有原文用原文（中间态留在框里），否则用数值模型。 */
+function gainTextOf(id: string): string {
+  const text = gainTexts.value[id]
+  if (text !== undefined) return text
+  return formatNumericText(gainOf(id), 1)
+}
+
+function gainNoticeOf(id: string): string | null {
+  const text = gainTexts.value[id]
+  if (text === undefined) return null
+  const draft = readGainDraft(text)
+  if (draft.notice === 'invalid') return t('routingV2.draftGainInvalid')
+  if (draft.notice === 'out_of_range') {
+    return t('routingV2.draftGainClamped', {
+      raw: formatNumericText(draft.raw, 1),
+      clamped: formatNumericText(draft.clamped, 1)
+    })
+  }
+  return null
+}
+
+/** 该行数字框是不是「不是数字」的非法文本（越界不算非法：越界会被夹取并提示）。 */
+function gainInvalidOf(id: string): boolean {
+  const text = gainTexts.value[id]
+  return text !== undefined && readGainDraft(text).status === 'invalid'
+}
+
+/** 任一行的数字框处于非法文本状态 → 拦住确认，避免静默按别的值写入。 */
+const hasInvalidGain = computed<boolean>(() => selected.value.some((id) => gainInvalidOf(id)))
+
 function setGain(id: string, event: Event): void {
   const target = event.target
   if (!(target instanceof HTMLInputElement)) return
-  const next = target.value === '' ? props.initialGainDb : Number(target.value)
-  gains.value = { ...gains.value, [id]: clampGain(next) }
+  gains.value = { ...gains.value, [id]: clampGain(Number(target.value)) }
+  gainTexts.value = { ...gainTexts.value, [id]: formatNumericText(gains.value[id] ?? 0, 1) }
+}
+
+/** 数字框键入：原文写进字面草稿；能解析才更新数值模型（越界夹取，提示由 gainNoticeOf 给）。 */
+function onGainText(id: string, event: Event): void {
+  const target = event.target
+  if (!(target instanceof HTMLInputElement)) return
+  const text = target.value
+  gainTexts.value = { ...gainTexts.value, [id]: text }
+  const draft = readGainDraft(text)
+  if (draft.commit !== undefined) gains.value = { ...gains.value, [id]: clampGain(draft.commit) }
 }
 
 function toGainStage(): void {
   const next: Record<string, number> = {}
-  for (const id of selected.value) next[id] = gainOf(id)
+  const texts: Record<string, string> = {}
+  for (const id of selected.value) {
+    next[id] = gainOf(id)
+    texts[id] = formatNumericText(next[id] ?? 0, 1)
+  }
   gains.value = next
+  gainTexts.value = texts
   stage.value = 'gain'
 }
 
 function confirm(): void {
+  if (hasInvalidGain.value) return
   emit(
     'confirm',
     selected.value.map((id) => ({ id, gainDb: clampGain(gainOf(id)) }))
@@ -105,16 +161,19 @@ function confirm(): void {
           />
           <input
             class="gain-number"
-            type="number"
-            min="-60"
-            max="0"
-            step="0.5"
+            :class="{ 'gain-number--bad': gainInvalidOf(id) }"
+            type="text"
             inputmode="decimal"
-            :value="gainOf(id)"
+            autocomplete="off"
+            :value="gainTextOf(id)"
             :aria-label="gainLabel"
+            :aria-invalid="gainNoticeOf(id) !== null ? 'true' : undefined"
             :data-peer="id"
-            @input="setGain(id, $event)"
+            @input="onGainText(id, $event)"
           />
+          <p v-if="gainNoticeOf(id) !== null" class="gain-notice" role="status" :data-peer="id">
+            {{ gainNoticeOf(id) }}
+          </p>
         </div>
       </div>
     </template>
@@ -145,6 +204,7 @@ function confirm(): void {
         class="k-btn primary"
         type="button"
         data-testid="picker-confirm"
+        :disabled="hasInvalidGain"
         @click="confirm"
       >
         {{ t('routingV2.mobilePickerConfirm') }}
@@ -251,6 +311,19 @@ function confirm(): void {
   min-width: 0;
   height: 44px;
   accent-color: var(--khaen-accent);
+}
+
+.gain-number--bad {
+  border-color: var(--khaen-danger);
+  color: var(--khaen-danger);
+}
+
+.gain-notice {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: var(--khaen-font-micro);
+  color: var(--khaen-warning);
+  overflow-wrap: anywhere;
 }
 
 .gain-number {

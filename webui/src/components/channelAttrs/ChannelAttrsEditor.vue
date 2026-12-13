@@ -25,6 +25,7 @@ import Sheet from '@/components/Sheet.vue'
 import ChangeList from '@/components/ChangeList.vue'
 import { setPendingLayer, clearPendingLayer } from '@/stores/pending'
 import { apiClient } from '@/stores/session'
+import { applyNumericInput, draftTextOf, type NumericDraftStatus } from '@/lib/numericDraft'
 
 const { t } = useI18n({ useScope: 'global' })
 const router = useRouter()
@@ -41,23 +42,79 @@ const showUnassigned = ref(true)
  */
 const edits = ref<Record<string, { delay_ms: number | null; level_db: number | null }>>({})
 
-function edited(row: ChannelAttrRow, field: 'delay_ms' | 'level_db'): number | null {
+/**
+ * 输入框里**用户键入的原文**（key = id:field）。
+ *
+ * 2026-12-13 输入类缺陷清扫（HANDOFF/20261213-khaen-webui-input-audit）：
+ * 旧实现是 `:value="edited(...) ?? ''"` + `@input` 回写**数值**——键入 `-` 这种中间态时
+ * Number('-') 不是有限数，函数回退到 daemon 旧值写回草稿，渲染又把 DOM 值改回旧值，
+ * 于是「负数打不进去」（电平 dB 只能填正数、延迟也一样）。
+ * 现在中间态只留在字面草稿里，只有能解析成有限数时才写 edits；
+ * 非法文本（不是数字）标红并**拦住应用**，不静默回退、也不静默跳过。
+ */
+const drafts = ref<Record<string, string>>({})
+const draftStatus = ref<Record<string, NumericDraftStatus>>({})
+
+type AttrField = 'delay_ms' | 'level_db'
+
+function fieldKey(row: ChannelAttrRow, field: AttrField): string {
+  return row.id + ':' + field
+}
+
+function edited(row: ChannelAttrRow, field: AttrField): number | null {
   const mine = edits.value[row.id]
   if (mine !== undefined) return mine[field]
   return (row.attr?.[field] ?? null)
 }
 
-function setEdit(row: ChannelAttrRow, field: 'delay_ms' | 'level_db', raw: string): void {
-  const parsed = raw.trim() === '' ? null : Number(raw)
-  const value = parsed === null || Number.isFinite(parsed) ? parsed : (row.attr?.[field] ?? null)
+/** 输入框显示值：有字面草稿用草稿原文（中间态因此不会被清空），否则用回读/草稿数值。 */
+function draftText(row: ChannelAttrRow, field: AttrField): string {
+  return draftTextOf(drafts.value[fieldKey(row, field)], edited(row, field), 3)
+}
+
+function statusOf(row: ChannelAttrRow, field: AttrField): NumericDraftStatus | null {
+  return draftStatus.value[fieldKey(row, field)] ?? null
+}
+
+/** 把一次键入落成状态（中间态只更新文本；合法值才写 edits；非法值只标红）。 */
+function onFieldInput(row: ChannelAttrRow, field: AttrField, event: Event): void {
+  const target = event.target
+  if (!(target instanceof HTMLInputElement)) return
+  const key = fieldKey(row, field)
+  const outcome = applyNumericInput(target.value, {}, false)
+  drafts.value = { ...drafts.value, [key]: outcome.text }
+  draftStatus.value = { ...draftStatus.value, [key]: outcome.status }
+  if (outcome.status === 'empty') {
+    // 清空 = 撤销该字段的本地改动（daemon 没有「清除为未设置」的写接口，见 draftClearHint）
+    const mine = edits.value[row.id]
+    if (mine === undefined) return
+    const next = { ...mine, [field]: null }
+    const keep = { ...edits.value, [row.id]: next }
+    if (next.delay_ms === (row.attr?.delay_ms ?? null) && next.level_db === (row.attr?.level_db ?? null)) {
+      delete keep[row.id]
+    }
+    edits.value = keep
+    persistDraft()
+    publishPending()
+    return
+  }
+  if (outcome.status !== 'ok' || outcome.commit === undefined) {
+    // 中间态/非法文本：不动 edits（否则会用旧值覆盖用户正在输入的内容）
+    return
+  }
   const base = edits.value[row.id] ?? {
     delay_ms: row.attr?.delay_ms ?? null,
     level_db: row.attr?.level_db ?? null
   }
-  edits.value = { ...edits.value, [row.id]: { ...base, [field]: value } }
+  edits.value = { ...edits.value, [row.id]: { ...base, [field]: outcome.commit } }
   persistDraft()
   publishPending()
 }
+
+/** 有非法文本的输入框数量：>0 时拦住「应用」，避免静默跳过用户写下的值。 */
+const invalidInputCount = computed<number>(
+  () => Object.values(draftStatus.value).filter((status) => status === 'invalid').length
+)
 
 interface PendingChange {
   id: string
@@ -414,12 +471,18 @@ onMounted(async () => {
       <button
         class="k-btn primary k-btn--sm"
         type="button"
-        :disabled="changeCount === 0 || applying"
+        :disabled="changeCount === 0 || applying || invalidInputCount > 0"
         @click="applyEdits"
       >
         {{ applying ? t('common.loading') : t('attrsPanel.apply') }}
       </button>
     </div>
+
+    <!-- 非法输入不静默跳过：先拦住应用，并写清楚有几个格子要改。 -->
+    <p v-if="invalidInputCount > 0" class="k-small error" role="alert" data-testid="attrs-draft-invalid">
+      {{ t('attrsPanel.draftInvalid', { count: invalidInputCount }) }}
+    </p>
+    <p class="k-small k-dim">{{ t('attrsPanel.draftClearHint') }}</p>
 
     <ChangeList :items="changeItems" :open="changeItems.length > 0" />
 
@@ -477,25 +540,37 @@ onMounted(async () => {
             {{ row.attr === null || row.attr.polarity_effective === null ? t('attrsPanel.unknown') : row.attr.polarity_effective > 0 ? '+1' : '−1' }}
           </td>
           <td class="k-mono edit-cell">
+            <!--
+              type="text" + inputmode="decimal": a type="number" input sanitises an
+              intermediate "-" to an empty .value, so a negative level cannot be typed
+              (2026-12-13 input audit). Help text stays in the title; clicking the input
+              no longer opens the explainer sheet (that used to interrupt typing).
+            -->
             <input
               class="edit-input"
-              type="number"
-              step="0.01"
-              :value="edited(row, 'delay_ms') ?? ''"
+              :class="{ 'edit-input--bad': statusOf(row, 'delay_ms') === 'invalid' }"
+              type="text"
+              inputmode="decimal"
+              autocomplete="off"
+              :value="draftText(row, 'delay_ms')"
               :placeholder="editPlaceholder(row.attr?.delay_ms ?? null)"
-              :title="delayTooltip(row)"
-              @input="setEdit(row, 'delay_ms', ($event.target as HTMLInputElement).value)"
-              @click="openSheet(t('attrsPanel.colDelay'), delayTooltip(row))"
+              :title="statusOf(row, 'delay_ms') === 'invalid' ? t('attrsPanel.draftInvalidCell') : delayTooltip(row)"
+              :aria-invalid="statusOf(row, 'delay_ms') === 'invalid' ? 'true' : undefined"
+              @input="onFieldInput(row, 'delay_ms', $event)"
             />
           </td>
           <td class="k-mono edit-cell">
             <input
               class="edit-input"
-              type="number"
-              step="0.1"
-              :value="edited(row, 'level_db') ?? ''"
+              :class="{ 'edit-input--bad': statusOf(row, 'level_db') === 'invalid' }"
+              type="text"
+              inputmode="decimal"
+              autocomplete="off"
+              :value="draftText(row, 'level_db')"
               :placeholder="editPlaceholder(row.attr?.level_db ?? null)"
-              @input="setEdit(row, 'level_db', ($event.target as HTMLInputElement).value)"
+              :title="statusOf(row, 'level_db') === 'invalid' ? t('attrsPanel.draftInvalidCell') : undefined"
+              :aria-invalid="statusOf(row, 'level_db') === 'invalid' ? 'true' : undefined"
+              @input="onFieldInput(row, 'level_db', $event)"
             />
           </td>
           <td class="k-mono" :title="filterTitle(row, 'hpf')">{{ filterText(row.attr?.hpf_type ?? null, row.attr?.hpf_hz ?? null) }}</td>
@@ -549,5 +624,6 @@ onMounted(async () => {
   text-align: right;
 }
 .edit-input:focus { outline: 1px solid var(--khaen-border-strong); }
+.edit-input--bad { border-color: var(--khaen-danger); color: var(--khaen-danger); }
 .error { color: var(--khaen-danger); }
 </style>

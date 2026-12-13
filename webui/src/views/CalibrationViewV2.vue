@@ -15,7 +15,7 @@
  * - 曲线保存后以服务端回执回填，并把 E_TARGET_CURVE_INVALID 的 details.reason/field/detail 原样展示；
  * - apply 失败原样展示 daemon 的 code/message/details（E_SOLVE_PLAN_MISMATCH 的期望/实际 sha256 在内）。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import PageHeader from '@/components/PageHeader.vue'
@@ -37,7 +37,9 @@ import {
   stopCalibV3Polling,
   type CalibV3Step
 } from '@/stores/calibV3'
-import { CURVE_GRID_HZ } from '@/components/calibration/calibV3Curve'
+import { CURVE_GRID_HZ, MAX_BOOST_LIMIT_DB, normalizeProject } from '@/components/calibration/calibV3Curve'
+import { formatNumericText, readNumericDraft } from '@/lib/numericDraft'
+import { readMaxBoostDraft } from '@/lib/controlDrafts'
 
 const { t } = useI18n({ useScope: 'global' })
 const state = calibV3State
@@ -64,6 +66,21 @@ function stepKey(step: CalibV3Step): 'measure' | 'curve' | 'solve' | 'compare' {
 
 function go(step: CalibV3Step): void {
   calibV3Controller.setStep(step)
+}
+
+/**
+ * 工程 id 也是第 2/3 步曲线的查询范围（GET /target-curves?project=）。
+ * 旧实现只在挂载时读一次：用户把工程改成 B 之后，列表还是 A 的曲线，而保存会写进 B —— 改了不生效。
+ * 这里在输入框提交（blur/回车）时按新工程重新读一次；工程非法时不动（输入框下方已有校验提示）。
+ */
+let loadedProject: string | null = null
+
+function onProjectChange(): void {
+  const project = normalizeProject(state.project)
+  if (state.project.trim().length > 0 && project === null) return
+  if (project === loadedProject) return
+  loadedProject = project
+  void calibV3Controller.loadCurves()
 }
 
 /* ------------------------------------------------------------ 第 1 步测量 */
@@ -193,7 +210,57 @@ async function loadCurve(id: string): Promise<void> {
   if (result.ok) ElMessage.success(t('calibV3.step2.loaded', { id: shortId(result.value.id) }))
 }
 
+/**
+ * 最大提升（dB）的字面草稿与校验（2026-12-13 输入类缺陷清扫）。
+ *
+ * 旧实现 `v-model.number="state.curve.maxBoostDb"`：清空输入框时模型变成空串，
+ * buildCurveWriteRequest 里的 clamp(roundDb('')) → NaN → 0，于是**静默按 0 dB 保存**；
+ * 超上限（例如 25）也被静默夹成 18。现在中间态只留在文本里，非法/越界都显式报错并拦住保存。
+ */
+const maxBoostText = ref(formatNumericText(state.curve.maxBoostDb, 2))
+/** 页面级错误（本地校验失败，没有 daemon code）。 */
+const curveLocalError = ref<string | null>(null)
+
+const maxBoostProblem = computed<string | null>(() => {
+  const draft = readMaxBoostDraft(maxBoostText.value)
+  if (draft.notice === 'invalid') return t('calibV3.step2.maxBoostInvalid')
+  if (draft.notice === 'out_of_range') {
+    return t('calibV3.step2.maxBoostOutOfRange', {
+      raw: formatNumericText(draft.raw, 2),
+      min: '0',
+      max: String(MAX_BOOST_LIMIT_DB)
+    })
+  }
+  return null
+})
+
+function onMaxBoostInput(event: Event): void {
+  const target = event.target
+  if (!(target instanceof HTMLInputElement)) return
+  const text = target.value
+  maxBoostText.value = text
+  curveLocalError.value = null
+  // 规则见 lib/controlDrafts.ts：越界不夹取、空不猜默认值，只有合法数字才写进曲线草稿。
+  const draft = readMaxBoostDraft(text)
+  if (draft.commit !== undefined) state.curve.maxBoostDb = draft.commit
+}
+
+/** 读回曲线 / 新建曲线会改模型：文本跟着模型走（用户没在打字时才可能发生）。 */
+watch(
+  () => state.curve.maxBoostDb,
+  (value) => {
+    const parsed = readNumericDraft(maxBoostText.value).value
+    if (parsed !== value) maxBoostText.value = formatNumericText(value, 2)
+  }
+)
+
 async function saveCurve(): Promise<void> {
+  curveLocalError.value = null
+  if (maxBoostProblem.value !== null) {
+    curveLocalError.value = maxBoostProblem.value
+    ElMessage.error(maxBoostProblem.value)
+    return
+  }
   const result = await calibV3Controller.saveCurve()
   if (result.ok) {
     ElMessage.success(t('calibV3.step2.saved', { id: shortId(result.value.id), count: result.value.point_count }))
@@ -399,6 +466,7 @@ async function refreshSolve(): Promise<void> {
 /* -------------------------------------------------------------- 生命周期 */
 
 onMounted(() => {
+  loadedProject = normalizeProject(state.project)
   void loadCalibV3Page()
 })
 
@@ -448,7 +516,15 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
       <div class="c3-fields">
         <label class="c3-field">
           <span>{{ t('calibV3.step1.project') }}</span>
-          <input v-model="state.project" class="c3-project" type="text" maxlength="64" autocomplete="off" spellcheck="false" />
+          <input
+            v-model="state.project"
+            class="c3-project"
+            type="text"
+            maxlength="64"
+            autocomplete="off"
+            spellcheck="false"
+            @change="onProjectChange"
+          />
         </label>
         <label class="c3-field">
           <span>{{ t('calibV3.step1.point') }}</span>
@@ -664,9 +740,25 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
             </label>
             <label class="c3-field">
               <span>{{ t('calibV3.step2.maxBoost') }}</span>
-              <input v-model.number="state.curve.maxBoostDb" class="c3-maxboost" type="number" min="0" max="18" step="0.5" />
+              <input
+                class="c3-maxboost"
+                :class="{ 'c3-input--bad': maxBoostProblem !== null }"
+                type="text"
+                inputmode="decimal"
+                autocomplete="off"
+                :value="maxBoostText"
+                :aria-invalid="maxBoostProblem !== null ? 'true' : undefined"
+                data-testid="maxboost-input"
+                @input="onMaxBoostInput"
+              />
             </label>
             <p class="k-small k-dim">{{ t('calibV3.step2.maxBoostHint') }}</p>
+            <p v-if="maxBoostProblem !== null" class="c3-error" role="alert" data-testid="maxboost-invalid">
+              {{ maxBoostProblem }}
+            </p>
+            <p v-if="curveLocalError !== null" class="c3-error" role="alert" data-testid="curve-local-error">
+              {{ curveLocalError }}
+            </p>
 
             <div class="c3-facts">
               <div>
@@ -1333,6 +1425,11 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
   color: var(--khaen-text);
   overflow-wrap: anywhere;
   min-width: 0;
+}
+
+.c3-input--bad {
+  border-color: var(--khaen-bad-line);
+  color: var(--khaen-bad-text);
 }
 
 .c3-error {

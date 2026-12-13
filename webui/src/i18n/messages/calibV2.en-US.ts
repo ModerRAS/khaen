@@ -33,6 +33,7 @@ const messages = {
     emperorWhy: 'emperor multi-stage is not implemented in the daemon (no job kind, no stage table)',
     label: 'Label',
     labelPlaceholder: 'e.g. living room, night (note only, not uploaded)',
+    labelLocalOnly: 'the job name lives in this browser only (the job creation endpoint has no name field); it is never uploaded and survives a refresh.',
     s2: {
       title: 'Step 2 · Authorise audible sweeps',
       hint: 'real_audio=true · backend=alsa · each sweep ≤ 10 s, silence in between',

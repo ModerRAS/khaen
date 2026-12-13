@@ -69,7 +69,10 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
     notWired: 'daemon 未上报 channels[]，通道属性不可用。',
     empty: '当前没有通道。',
     footDelay: '延迟按声速折算：1 ms ≈ 34.3 cm（20 °C 空气中 343 m/s）。',
-    footFilters: 'HPF、LPF 由「低音分配」决定，这里只读。'
+    footFilters: 'HPF、LPF 由「低音分配」决定，这里只读。',
+    draftInvalid: '有 {count} 个输入不是有效数字：先改正再应用（应用按钮已拦住，不会静默跳过这些值）。',
+    draftInvalidCell: '不是有效的数字：改正后才能应用；清空输入框 = 撤销该字段的本地改动。',
+    draftClearHint: '清空输入框 = 撤销该字段的本地改动（daemon 没有「清除为未设置」的写接口）。'
   },
   app: {
     name: 'khaen',
