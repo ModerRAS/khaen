@@ -115,7 +115,7 @@ bash deploy/install-and-verify.sh \
 
 ## 4. `deploy/verify-deploy.sh` 的检查项与退出码
 
-### 4.1 八组检查（每项都打印 PASS/FAIL/SKIP + 实测值）
+### 4.1 九组检查（每项都打印 PASS/FAIL/SKIP/WARN + 实测值）
 
 | # | 检查 | 判据 | 为什么在这一段 |
 | --- | --- | --- | --- |
@@ -123,10 +123,36 @@ bash deploy/install-and-verify.sh \
 | 2 | 落地文件 | 设备上 `sha256sum current/bin/<每个可执行>` == 发布件 `manifest.json` 的 `files[]` 里 `path == "bin/<可执行>"` 条目的 sha256（manifest 是多行 JSON，必须按**条目**取，不能按行 grep） | 装了旧包、或半新半旧 |
 | 3 | **运行中进程** | 取 `systemctl show -p MainPID --value <unit>` 的**主进程**：`readlink /proc/<pid>/exe` == `<该版本目录>/bin/<名字>`，且 `/proc/<pid>/stat` 推出的启动时刻 **≥ 安装时刻**（安装时刻 = `current` 符号链接自身 mtime，可用 `--start-tolerance` 吸收秒级取整）；unit 不存在才回退到扫 `/proc`，并打印可信度更低。额外扫到的同名进程（例如手工起的 `--version` 探测进程）**降级 WARN**，不判红 | **只查文件不算通过**（2026-11-26 踩过）；**按 `pgrep` 抓进程会把残留进程当成主进程**（2026-12-13 踩过，见 §8） |
 | 4 | `/healthz` | 2xx 且 `version` == 期望版本（`v` 前缀归一） | 二进制里打进的是别的版本 |
-| 5 | 服务端 index asset | `/` 返回的 `/assets/index-<hash>.js` 文件名与内容 sha256 == 参考 `webui/dist/assets/index-*.js` | 旧 bundle 被打进二进制（发布件本身不含 dist，daemon 编译期内嵌） |
+| 5 | 服务端 index asset ↔ 参考 `webui/dist` | `/` 返回的 `/assets/index-<hash>.js` 文件名与内容 sha256 == 参考 `webui/dist/assets/index-*.js`。**参考件来源不可信时降级 WARN（不判红）**：来源 = `clean`（工作树对 `webui/src` / `webui/package.json` / `webui/vite.config.*` 干净，且 `git rev-parse HEAD` == 发布件 `manifest.json` 的 `commit`）或 `explicit`（用户 `--dist` 显式指定）→ 不一致判 FAIL；`dirty` / `commit_mismatch` / `no_git` → 打印原因与两条生效办法（提交前端改动后重跑，或 `--dist <发布件对应目录>`）后降级 WARN | 旧 bundle 被打进二进制（发布件本身不含 dist，daemon 编译期内嵌）；**但工作树有未提交前端改动时 dist 会被重建成新哈希，本机参考件根本不属于这个发布件 → 判红就是假红**（2026-12-13 实测两次）。所以这一项只作参考，硬判据在 5b |
+| 5b | **二进制内嵌 asset ↔ 服务端 asset**（2026-12-13 新增） | 走 ssh 在**设备侧**跑 `strings <exe>`（设备没有 `strings` 时回退 `grep -a -o -E`）取二进制里内嵌的 `index-<hash>.js` 名，要求服务端 `/` 引用的那个 asset 名在其中。检查对象优先取**运行中 khaen-daemon 的 `/proc/<pid>/exe`**（第 3 项已证明它是本版本目录里的二进制、且启动晚于安装）；拿不到 exe 才退回 `current/bin/khaen-daemon` 并打印「弱一档」。不依赖本机 dist | 「旧 bundle 被打进二进制」的**硬判据**：daemon 的 `build.rs` 把 `webui/dist` 每个文件 `include_bytes!` 进二进制、URL 就是二进制里的字符串常量，所以这条链（进程 → exe → 内嵌表 → 服务端 asset）自证，且不受工作树状态影响 |
 | 6 | 控制面 | 对 `/run/khaen/rt-host.sock` 发 `{"op":"status"}`，要求 `runtime_state` == running、`mute` 存在、`master_volume_db` **存在且不为 null**；三者**打印实测值**，不猜。读法回退 **socat → nc -U → python3**（设备自带），三种都不可用才 SKIP 并列出设备上有什么；有工具却读不到 = 控制面没响应，判 FAIL | 数据面没接线 / 编数值；**设备没有 socat、nc 是 netcat-traditional（不支持 `-U`）时不许直接 SKIP**（2026-12-13 踩过） |
 | 7 | 写路径 | 登录拿会话 → 取 CSRF → `PUT /api/volume {db: 非默认值}` → **任何 403 立即 FAIL** → `GET` 回读一致 → 还原原值并回读确认 | D-033：用户一点就 403 正是这条漏的 |
 | 8 | **rt-host 开机自启**（T47） | `systemctl show -p LoadState khaen-rt-host` == `loaded`，且 `systemctl is-enabled khaen-rt-host` == **`enabled`**（`enabled-runtime` 只到本次关机 → FAIL；空/读不到 → FAIL）。判据归类由 `unit_enable_verdict` 做，取值表由 `--self-test` 8 条样本覆盖 | 装了不 enable 的现场：真实断电/重启后**数据面根本不会启动**——控制面在跑、网页能开、用户听到的是静音（2026-12-13 用户实测，只能人工 `systemctl start` 救回来）。`deploy/install.sh` 现在会 `systemctl enable`（仍**不** start：出声要窗口与许可） |
+
+#### 4.1.1 第 5 项为什么降级、5b 为什么是硬判据（2026-12-13 决策）
+
+- **背景/前因**：第 5 项原来拿**本机** `webui/dist` 与服务端 index 的 asset 比文件名 + sha256。工作树里
+  有未提交的前端改动时 `webui/dist` 会被重建成**新哈希**，于是「服务端 index-AAAA / 本机 index-BBBB」
+  必然不一致——2026-12-13 两天内实测两次假红，而设备上的二进制其实是对的（`strings` 能证明它内嵌并
+  对外提供的就是发布件那份 asset）。D-042 那条判据的本意是「旧 bundle 没被打进二进制」，不是
+  「本机构建产物与发布件逐字节相同」。
+- **被否掉的备选**：
+  1. **直接删掉第 5 项**：丢掉「asset 内容 sha256 与参考件一致」这条信息；干净工作树下它是最便宜的
+     一致性证据。
+  2. **永久降级为 WARN**：等于把「旧 bundle 被打进二进制」从门禁里删掉，违反 D-042（不许把 FAIL 改成
+     WARN 来让某次发布过关）。
+  3. **要求用户先提交 / `git stash` 再跑**：脚本不许替用户动工作树（多 agent 共享工作区，`stash` 会毁
+     别人在途改动，见仓库 AGENTS.md §3）。
+- **选择**：按**参考件来源**决定这一项的强度（`clean` / `explicit` → FAIL；`dirty` / `commit_mismatch` /
+  `no_git` → WARN），同时把「旧 bundle」的硬判据搬到**设备侧**第 5b 项（二进制内嵌 asset 名 == 服务端
+  asset 名）。5b 不依赖工作树，所以降级不会让真缺陷漏过去；工作树干净且 HEAD == 发布件 commit 时，
+  第 5 项行为与改前完全一致。
+- **代价/边界**：多一条 ssh 检查（`test -f` + 一段远端脚本，≤ 4 次连接）；设备上 `strings` 与
+  `grep -a` 都不可用时 5b 判 **SKIP** 并在报告里点名（不是通过）。参考件来源为 `explicit`（`--dist`）
+  时第 5 项仍判 FAIL —— 那是用户明示「这份 dist 是发布件的」，脚本不替用户改判。
+- **违背信号**（出现即说明偏离本决策）：把 5b 也改成「读不到就当通过」；为了某次发布把 `clean` 之外的
+  来源一律判 FAIL 或一律判 WARN；删掉 `--dist` 的权威语义；或者让 5b 去读本机 dist 来「比对」
+  （那等于把假红源头搬回来）。
 
 补充纪律：
 
@@ -143,6 +169,13 @@ bash deploy/install-and-verify.sh \
   `ControlMaster` 复用连接（探测失败/不可用则如实降级为逐次连接）；② 每条 ssh 命令在**连接类失败**
   （退出码 255）上重试 3 次、间隔 2/5/10 秒，重试逐次打印，3 次都失败才判红。远端命令自身的非 0
   退出码**不**重试（否则每条检查白等 17 秒）。
+- **第 5 项的参考件来源判定**（2026-12-13 起）：`git status --porcelain -- webui/src webui/package.json
+  webui/vite.config.*` 为空 **且** `git rev-parse HEAD` == 发布件 `manifest.json` 的 `commit` → 参考件可信
+  （不一致判 FAIL）；`dirty` / `commit_mismatch` / `no_git` → 降级 WARN，并同时打印原因与两条办法
+  （提交前端改动后重跑，或 `--dist <发布件对应目录>`）。`--dist` 显式指定 = 用户声明「这份 dist 就是
+  发布件的」，仍判 FAIL。真正的旧 bundle 判据在 5b，不依赖本机任何文件。
+- **WARN 不是「通过」**：第 5 项降级产生的 WARN 逐条进汇总与交接报告；`--strict-skips` 只把 SKIP 判红，
+  WARN 仍需人确认——这也是降级文本必须写出「怎么得到干净比对」的原因。
 
 ### 4.2 退出码（语义固定）
 
@@ -204,7 +237,9 @@ bash deploy/install-and-verify.sh \
 | `verify-deploy.sh --self-test` 的 T47 新增 8 条（`systemctl is-enabled` 归类：enabled / 带换行空格 / enabled-runtime / disabled / static / masked / 空串 / 未知取值） | **实测** 通过（`自检: 0 项失败`，本机 Git Bash） |
 | 第 8 项「rt-host 开机自启」对真机 N150 的判定 | **NOT_RUN**：本机没有 systemd/设备；归属逻辑由 `--self-test` 覆盖，真实取值等下一次部署门禁跑 |
 | `deploy/install.sh` 在设备上真的 `systemctl enable khaen-rt-host`、断电重启后引擎自起 | **NOT_RUN**：需要用户在部署窗口执行（本任务不连设备、不动设备状态） |
-| `verify-deploy.sh --self-test`（JSON 标量提取 / `/proc/<pid>/stat` starttime / 版本归一 / 数值归一 / JSON 转义 / **多行 manifest 的 `files[]` 条目解析** / **游离进程过滤（MainPID 除外）** / ssh 重试计划，共 31 条断言） | **实测** 通过 |
+| `verify-deploy.sh --self-test`（JSON 标量提取 / `/proc/<pid>/stat` starttime / 版本归一 / 数值归一 / JSON 转义 / **多行 manifest 的 `files[]` 条目解析** / **游离进程过滤（MainPID 除外）** / ssh 重试计划 / **参考件来源归类（clean / explicit / no_git / dirty / commit_mismatch 与优先级）** / **二进制内嵌 asset 名解析与比对（match / missing / empty / no_served）**，共 **63** 条断言） | **实测** 通过（`自检: 0 项失败`，本机 Git Bash；改前 46 条 → 新增 17 条） |
+| 第 5 项的**来源降级**与第 5b 项的**真实执行路径**（假设备：`PATH` 注入 fake `ssh` + node 只读 HTTP 充当 daemon + 假 `current/bin` 树；四个场景） | **实测** 通过：① clean 来源 + 文件名不一致 → FAIL；② dirty 来源 + 不一致 → 3 条 WARN、FAIL 总数 9→7（降级不判红）；③ `--dist` 显式 + 不一致 → 仍 FAIL；④ 二进制内嵌旧 `index-*.js` → 5b FAIL；内嵌与干净 dist 一致时 5b PASS（读法 `strings`）。**不是真机**：验的是判定与编排，不验设备行为 |
+| 第 5b 项对**真机 N150** 的 `strings <exe>` 判定（真实 daemon 二进制 + 真实 80 端口 index） | **NOT_RUN**：本任务不连设备（部署窗口由 lead 执行）；判定逻辑与两种结论由上一行的假设备烟测覆盖 |
 | `verify-deploy.sh` 参数与退出码 0/2（`--help`、缺 `--ssh`、缺 `--expect`、未知参数） | **实测** 通过 |
 | `verify-deploy.sh` 退出码 1（FAIL 路径，含 ssh 不可达 / HTTP 不可达 / 控制 socket 不存在） | **实测** 通过（本机 127.0.0.1 不可达场景） |
 | 第 4 项 `/healthz`、第 5 项 index asset 文件名+sha256、第 7 项登录 + CSRF 获取 | **实测** 通过（对**本机临时 daemon**，非设备） |

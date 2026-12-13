@@ -17,6 +17,12 @@ const PORT = Number(process.env.KHAEN_E2E_PORT ?? 8799)
 
 export default defineConfig({
   testDir: path.join(HERE, 'tests'),
+  /**
+   * 契约-mock 专用的 spec 不在这份配置里跑：它们用 page.route 精确替换后端响应
+   * （compare-step.spec.ts 要造「三曲线齐全 / 只有 measured / 400 / 500」四种状态），
+   * 跑在本配置的真 daemon 栈上只会得到假红。对应配置：playwright.compare.config.ts。
+   */
+  testIgnore: ['**/compare-step.spec.ts'],
   timeout: 90_000,
   expect: { timeout: 10_000 },
   fullyParallel: true,

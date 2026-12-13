@@ -7,7 +7,12 @@
 # 为什么必须有这一段（全部是实测踩过的坑，见 docs/DEPLOY-GATE.md）：
 #   - 历史上出现过「装了新版、跑的还是旧版」：只查文件不算，必须查**运行中进程**的
 #     readlink /proc/<pid>/exe 与启动时刻（2026-11-26 踩过）；
-#   - 出现过「服务端 index 指的 asset 与发布件不是同一份」（旧 bundle 被打进二进制）；
+#   - 出现过「服务端 index 指的 asset 与发布件不是同一份」（旧 bundle 被打进二进制）。
+#     这条现象有**两个**来源，2026-12-13 实测踩到过后者两次（误报）：① 二进制里真打进了旧 bundle；
+#     ② 本机 webui/dist 本来就不属于这个发布件（工作树有未提交的前端改动时 dist 被重建成新哈希）。
+#     所以拆成两条互补判据：第 5 项比对**本机参考件**（来源可疑时降级 WARN，不判红）；
+#     第 5b 项在**设备上**直接看运行中二进制内嵌的 asset 名是否就是服务端提供的那个（不依赖本机
+#     dist，是"旧 bundle"这个缺陷的硬判据）。
 #   - 出现过「用户一点就 403」（写请求漏带 CSRF）——所以写路径必须真的带会话 + CSRF 写一次再回读。
 #   - 发布件只装三个可执行（D-040）：除了查 bin/ 恰好三个，还要查**这唯一的 khaen 是否真的带齐
 #     dev 入口**（第 1b 项）——旧工具不再分发，入口少一个就等于那个工具在设备上不存在。
@@ -28,6 +33,9 @@
 #   --release <path>        发布件：tar.gz 或已解包目录（含 manifest.json）。给了就校验已安装二进制的 sha256。
 #   --dist <dir>            参考 webui/dist（含 assets/index-*.js）。发布件本身不含 dist（daemon 编译期内嵌），
 #                           默认取本脚本上一级仓库的 webui/dist；都没有则该项 SKIP。
+#                           显式给出 = 你声明"这份 dist 就是这个发布件的"，第 5 项因此**不**因工作树
+#                           不干净而降级（仍判 FAIL）；不给时只有「工作树干净且 HEAD == 发布件 commit」
+#                           才允许判红（否则降级 WARN，见第 5 项说明）。
 #   --password-env <VAR>    存管理员密码的环境变量名，默认 KHAEN_DEPLOY_PASSWORD。
 #   --device-root <dir>     设备安装根，默认 /opt/khaen。
 #   --socket <path>         控制 socket，默认 /run/khaen/rt-host.sock。
@@ -36,7 +44,8 @@
 #   --strict-skips          SKIP 也算红（正式发布前的门禁建议打开；默认 SKIP 只记录不判红）。
 #   --self-test             不连设备，只验证本脚本的解析逻辑（JSON 标量提取 / /proc starttime /
 #                           版本归一 / 数值归一 / JSON 转义 / 多行 manifest 的 files[] 条目解析 /
-#                           游离进程过滤 / ssh 重试计划）。可进 CI：脚本改坏了就红。
+#                           游离进程过滤 / ssh 重试计划 / 参考件来源归类（干净/脏/commit 不符/无 git/
+#                           --dist 显式）/ 二进制内嵌 asset 名解析与比对）。可进 CI：脚本改坏了就红。
 #   --help
 #
 # 退出码（语义固定；脚本被 || true 吞掉就等于没有门禁）：
@@ -65,6 +74,8 @@ BASE_URL="http://192.168.63.222"
 EXPECT_VERSION_RAW=""
 RELEASE_PATH=""
 DIST_DIR=""
+# 1 = 用户用 --dist 显式给了参考件（= 声明“这份 dist 就是发布件的”，第 5 项不再因工作树不干净降级）。
+DIST_EXPLICIT=0
 PASSWORD_VAR="KHAEN_DEPLOY_PASSWORD"
 DEVICE_ROOT="/opt/khaen"
 CONTROL_SOCKET="/run/khaen/rt-host.sock"
@@ -82,7 +93,7 @@ while [[ $# -gt 0 ]]; do
     --base-url) BASE_URL="${2:-}"; shift 2 ;;
     --expect) EXPECT_VERSION_RAW="${2:-}"; shift 2 ;;
     --release) RELEASE_PATH="${2:-}"; shift 2 ;;
-    --dist) DIST_DIR="${2:-}"; shift 2 ;;
+    --dist) DIST_DIR="${2:-}"; DIST_EXPLICIT=1; shift 2 ;;
     --password-env) PASSWORD_VAR="${2:-}"; shift 2 ;;
     --device-root) DEVICE_ROOT="${2:-}"; shift 2 ;;
     --socket) CONTROL_SOCKET="${2:-}"; shift 2 ;;
@@ -96,6 +107,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 BASE_URL="${BASE_URL%/}"
+
+# 仓库根（本脚本的上一级）。第 5 项要用它判断参考 webui/dist 的来源（工作树是否干净、HEAD 是否
+# 就是发布件的 commit）。脚本可能被拷到别处运行（例如工作站没有 .git），所以只求值、不假设是工作树。
+REPO_ROOT="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)"
 
 # ---------------- 结果记账（任何一项都不许静默跳过） ----------------
 PASS_COUNT=0
@@ -307,6 +322,71 @@ manifest_sha() {
 # manifest 里登记的所有 path（判 FAIL 时打印"实际有哪些条目"，不能只说一句"没有"）。
 manifest_paths() {
   manifest_compact "$1" | sed -n 's/.*"path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+}
+
+# ---------------- 参考件来源：本机 webui/dist 能不能代表这个发布件 ----------------
+# 为什么需要这一层（2026-12-13 实测两次误报）：第 5 项拿【本机 webui/dist】与服务端 index 的 asset
+# 比文件名 + sha256。工作树里有未提交的前端改动时，dist 会被重建成【新哈希】，于是"服务端是
+# index-AAAA / 本机是 index-BBBB"必然不一致——可设备上的二进制其实是对的。反过来，"旧 bundle 被
+# 打进二进制"这个真缺陷必须仍然抓得住，所以不是把判据删掉，而是：
+#   - 参考件来源可信（干净 + 就是发布件那个 commit）→ 不一致仍判 FAIL（原语义不变）；
+#   - 来源不可信（脏工作树 / HEAD != 发布件 commit / 没有 git）→ 降到 WARN 并给出生效办法；
+#   - 用户用 --dist 显式指定 = 声明"这份 dist 是发布件的"，仍判 FAIL（不猜用户意图）；
+#   - 真正的硬判据搬到设备侧第 5b 项（二进制内嵌 asset 名 == 服务端 asset 名，不依赖本机 dist）。
+# 纯函数（不读环境），便于 --self-test 覆盖归类。
+# dist_provenance <git_ok 0|1> <porcelain 文本> <HEAD commit> <发布件 commit> <--dist 显式 0|1>
+# 输出：explicit | no_git | dirty | commit_mismatch | clean
+dist_provenance() {
+  local git_ok="${1:-0}" porcelain="${2:-}" head_commit="${3:-}" release_commit="${4:-}" explicit="${5:-0}"
+  if [[ "${explicit}" == "1" ]]; then printf 'explicit'; return 0; fi
+  if [[ "${git_ok}" != "1" ]]; then printf 'no_git'; return 0; fi
+  # porcelain 的状态行以空格开头（" M path"），所以先去掉所有空白再判空。
+  if [[ -n "$(printf '%s' "${porcelain}" | tr -d '[:space:]')" ]]; then printf 'dirty'; return 0; fi
+  if [[ -n "${head_commit}" && -n "${release_commit}" && "${head_commit}" != "${release_commit}" ]]; then
+    printf 'commit_mismatch'
+    return 0
+  fi
+  printf 'clean'
+}
+# 归类的【人读理由】（打印到 note 行；也用于 WARN 文本：必须说清"为什么不可信"）。
+dist_provenance_reason() {
+  local verdict="${1:-}" head_commit="${2:-}" release_commit="${3:-}"
+  case "${verdict}" in
+    explicit) printf '用户用 --dist 显式指定了权威参考件（视为发布件对应的 dist）' ;;
+    no_git) printf '本机没有可用的 git 元数据（脚本不在仓库工作树里），无法证明参考件来自当前提交' ;;
+    dirty) printf '工作树里有未提交的前端改动（git status --porcelain -- webui/src webui/package.json webui/vite.config.*），参考件可能已被重建成新哈希' ;;
+    commit_mismatch) printf '本机 HEAD（%s）不是发布件的 commit（%s），参考件不代表这个发布件' "${head_commit:-?}" "${release_commit:-?}" ;;
+    clean) printf '工作树干净且 HEAD 就是发布件 commit（参考件来自当前提交）' ;;
+    *) printf '未知来源（%s）' "${verdict:-空}" ;;
+  esac
+}
+
+# 第 5 项的比较结论怎么记账：来源可信 → FAIL（原语义）；来源不可信 → WARN（不判红，但必须留痕）。
+asset_cmp_outcome() {
+  local verdict="${1:-}" message="${2:-}"
+  case "${verdict}" in
+    clean|explicit) bad "${message}" ;;
+    *) warn "${message}（参考件来源不可信 → 降级 WARN，不判红；见本节「参考件来源」一行）" ;;
+  esac
+}
+
+# ---------------- 第 5b 项：二进制内嵌 asset 名 ↔ 服务端 asset 名 ----------------
+# daemon 用 build.rs 把 webui/dist 的每个文件 include_bytes! 进二进制，URL 路径是二进制里的字符串
+# 常量（crates/daemon/src/webui_assets.rs 的 WEBUI_DIST_FILES 表），所以 strings <exe> 里一定有
+# "/assets/index-<hash>.js"。这条判据【不依赖本机 dist】，是"旧 bundle 被打进二进制"的硬判据。
+# 从设备回传文本里取内嵌 asset 名（去重排序；tool= 行与其它字符串自然被过滤掉）。
+embedded_asset_names() {
+  printf '%s\n' "${1:-}" | sed -n 's/.*\(index-[A-Za-z0-9_-]*\.js\).*/\1/p' | sort -u
+}
+
+# asset_embed_verdict <服务端 asset（/assets/index-x.js 或 index-x.js）> <内嵌名换行列表>
+# 输出：match（内嵌列表里有同名 asset）/ missing（列表非空但不含它）/ empty（列表为空）/ no_served
+asset_embed_verdict() {
+  local served="${1:-}" names="${2:-}" wanted
+  if [[ -z "${served}" ]]; then printf 'no_served'; return 0; fi
+  wanted="${served##*/}"
+  if [[ -z "$(printf '%s' "${names}" | tr -d '[:space:]')" ]]; then printf 'empty'; return 0; fi
+  if printf '%s\n' "${names}" | grep -Fxq -- "${wanted}"; then printf 'match'; else printf 'missing'; fi
 }
 
 # ---------------- 设备侧进程采集（只读） ----------------
@@ -555,6 +635,61 @@ self_test() {
     'khaen-sound measure --wav <WAV> --out <DIR> --tag <NAME>')"
   eq '转发时 khaen-sound 用法也算齐全' "$(missing_dev_sound_subcommands "${khaen_sound_usage}")" ''
 
+  # --- G（2026-12-13 误报回归样本）：第 5 项比的是「本机 webui/dist」，它只有在**来源可信**时才能
+  # 判红：工作树有未提交的前端改动时 dist 会被重建成新哈希，于是比对必然不一致（实测两次假红，
+  # 而设备上的二进制其实是对的）。来源归类是纯函数，这里把 5 种取值与优先级钉住。
+  eq '来源 clean（干净 + HEAD == 发布件 commit）' \
+    "$(dist_provenance 1 '' 'abc123' 'abc123' 0)" 'clean'
+  eq '来源 explicit（--dist 显式指定 = 权威参考件）' \
+    "$(dist_provenance 0 '' '' '' 1)" 'explicit'
+  eq '来源 no_git（工作站不在仓库工作树里）' \
+    "$(dist_provenance 0 '' '' '' 0)" 'no_git'
+  eq '来源 dirty（webui 有未提交改动）' \
+    "$(dist_provenance 1 ' M webui/src/views/CalibrationViewV2.vue' 'abc123' 'abc123' 0)" 'dirty'
+  eq '来源 dirty（未跟踪的新文件也算脏）' \
+    "$(dist_provenance 1 '?? webui/src/components/calibration/New.vue' 'abc123' 'abc123' 0)" 'dirty'
+  eq '来源 commit_mismatch（HEAD 不是发布件 commit）' \
+    "$(dist_provenance 1 '' 'fff000' 'abc123' 0)" 'commit_mismatch'
+  eq '来源 clean（发布件没登记 commit -> 不因 commit 降级）' \
+    "$(dist_provenance 1 '' 'abc123' '' 0)" 'clean'
+  eq '来源优先级：dirty 压过 commit_mismatch' \
+    "$(dist_provenance 1 ' M webui/src/x.ts' 'fff' 'aaa' 0)" 'dirty'
+  eq '来源优先级：explicit 压过 dirty' \
+    "$(dist_provenance 1 ' M webui/src/x.ts' 'fff' 'aaa' 1)" 'explicit'
+  # 理由文本必须点出「为什么不可信」：用户看到一条 WARN 得知道怎么处理。
+  case "$(dist_provenance_reason dirty 'head' 'rel')" in
+    *未提交*) st_ok 'dirty 的理由文本说明了未提交改动' ;;
+    *) st_bad 'dirty 的理由文本没说清原因' ;;
+  esac
+  case "$(dist_provenance_reason commit_mismatch 'fff000' 'abc123')" in
+    *fff000*abc123*) st_ok 'commit_mismatch 的理由文本带两个 commit' ;;
+    *) st_bad 'commit_mismatch 的理由文本缺 commit' ;;
+  esac
+
+  # --- H（第 5b 项）：二进制内嵌 asset 名 ↔ 服务端提供的 asset 名（不依赖本机 dist 的硬判据）。
+  # 样本是 strings 输出的真实形状：同一个 asset 名会在 URL 字符串与 include 路径里重复出现，
+  # 还混着别的 chunk 名与契约字符串（不能被当成 index-*.js）。
+  local embed_raw embed_names
+  embed_raw="$(printf '%s\n' \
+    'tool=strings' \
+    'index-9f2c1a4b.js' \
+    'index-9f2c1a4b.js' \
+    '/assets/index-9f2c1a4b.js' \
+    'other-chunk-77aa11.js' \
+    'khaen-calibration-compare/v1')"
+  embed_names="$(embedded_asset_names "${embed_raw}")"
+  eq '内嵌 asset 名解析（去重，只认 index-*.js）' \
+    "$(printf '%s' "${embed_names}" | tr '\n' ' ' | sed 's/ *$//')" 'index-9f2c1a4b.js'
+  eq '内嵌 asset 含服务端 asset -> match' \
+    "$(asset_embed_verdict '/assets/index-9f2c1a4b.js' "${embed_names}")" 'match'
+  eq '内嵌 asset 不含服务端 asset -> missing' \
+    "$(asset_embed_verdict '/assets/index-deadbeef.js' "${embed_names}")" 'missing'
+  eq '二进制里读不到 asset 名 -> empty' \
+    "$(asset_embed_verdict '/assets/index-deadbeef.js' '')" 'empty'
+  eq '没有服务端 asset -> no_served' \
+    "$(asset_embed_verdict '' "${embed_names}")" 'no_served'
+  eq 'grep -a 回退（没有 strings）也认' \
+    "$(asset_embed_verdict '/assets/index-1234abcd.js' "$(embedded_asset_names "$(printf '%s\n' 'tool=grep-a' 'index-1234abcd.js')")")" 'match'
   printf '\n自检: %d 项失败\n' "$fails"
   if [[ "$fails" -gt 0 ]]; then exit 1; fi
   printf 'SELF-TEST: PASS（只验解析逻辑；设备侧判据仍需真机跑 deploy/verify-deploy.sh）\n'
@@ -567,6 +702,9 @@ EXPECT_VERSION=""
 RELEASE_ROOT=""
 MANIFEST=""
 MANIFEST_VERSION=""
+# 发布件 manifest 里的 commit（没有该字段/没给 --release 时为空）。第 5 项用它判断本机 HEAD 是否
+# 就是发布件那个 commit —— 不一致时本机 webui/dist 不能代表这个发布件（降级 WARN，见第 5 项）。
+MANIFEST_COMMIT=""
 
 if [[ -n "${RELEASE_PATH}" ]]; then
   if [[ -d "${RELEASE_PATH}" ]]; then
@@ -581,7 +719,9 @@ if [[ -n "${RELEASE_PATH}" ]]; then
   fi
   MANIFEST="${RELEASE_ROOT}/manifest.json"
   [[ -f "${MANIFEST}" ]] || die "发布件缺 manifest.json（不是 khaen-release/v1 发布件？）：${RELEASE_ROOT}"
-  MANIFEST_VERSION="$(json_str "$(cat "${MANIFEST}")" version)"
+  MANIFEST_TEXT="$(cat "${MANIFEST}")"
+  MANIFEST_VERSION="$(json_str "${MANIFEST_TEXT}" version)"
+  MANIFEST_COMMIT="$(json_str "${MANIFEST_TEXT}" commit)"
   [[ -n "${MANIFEST_VERSION}" ]] || die "manifest.json 里读不到 version：${MANIFEST}"
   if [[ -n "${EXPECT_VERSION_RAW}" ]]; then
     if [[ "$(norm_version "${EXPECT_VERSION_RAW}")" != "$(norm_version "${MANIFEST_VERSION}")" ]]; then
@@ -752,6 +892,11 @@ proc_start_epoch() {
   printf '%s' "$(( BTIME + starttime / HZ ))"
 }
 
+# 第 5b 项要用「运行中的 khaen-daemon」这条链（进程 -> exe -> 二进制里内嵌的 asset 表），所以这里
+# 把它的 pid 与 exe 记到全局：5b 不重复读 /proc，也不需要本机 dist 参与。
+DAEMON_PID=""
+DAEMON_EXE=""
+
 for name in khaen-daemon khaen-rt-host; do
   unit="${name}.service"
   scan="$(proc_scan "${name}" 2>/dev/null || true)"
@@ -781,6 +926,10 @@ for name in khaen-daemon khaen-rt-host; do
   if [[ -n "${pid}" ]]; then
     exe="$(remote "readlink /proc/${pid}/exe 2>/dev/null" 2>/dev/null)"
     exe="${exe% (deleted)}"
+    if [[ "${name}" == "khaen-daemon" ]]; then
+      DAEMON_PID="${pid}"
+      DAEMON_EXE="${exe}"
+    fi
     if [[ "${exe}" == "${EXPECTED_DIR}/bin/${name}" ]]; then
       ok "${name} pid=${pid} exe=${exe}（${via}）"
     else
@@ -866,8 +1015,15 @@ else
 fi
 
 # ============================================================
-section '5/7 服务端 index asset：文件名与 sha256 == 发布件 webui/dist'
+section '5/7 服务端 index asset ↔ 参考 webui/dist（参考件来源不可信时降级 WARN）'
 # ============================================================
+# 判据分两半（2026-12-13 实测两次误报后拆开）：
+#   本项：拿**本机参考件**（--dist，或仓库 webui/dist）与服务端 index 引用的 asset 比文件名 + 内容
+#         sha256。它能抓住"二进制里打进的是旧 bundle"，但前提是参考件确实属于这个发布件；工作树
+#         有未提交的前端改动时 dist 会被重建成新哈希 → 本项必然假红（设备上的二进制其实是对的）。
+#   5b 项：在设备上直接看运行中二进制内嵌的 asset 名 == 服务端提供的 asset 名（不依赖本机 dist）。
+# 本项语义：参考件来源可信（干净 + HEAD 就是发布件 commit，或用户 --dist 显式指定）→ 不一致判 FAIL；
+# 来源不可信 → 降级 WARN，并打印怎么得到干净比对。下游判据不会因此变松：5b 才是硬判据。
 http_get /
 INDEX_CODE="${HTTP_CODE}"
 SERVED_ASSET=""
@@ -881,28 +1037,120 @@ else
     bad "/ 2xx 但 HTML 里找不到 /assets/index-*.js 引用（前端没打进二进制？）"
   else
     note "服务端 / 引用的 asset: ${SERVED_ASSET}"
+
+    # ---- 参考件来源：只有「干净且就是发布件 commit」（或用户显式 --dist）才允许判 FAIL ----
+    GIT_OK=0
+    HEAD_COMMIT=""
+    WEBUI_PORCELAIN=""
+    if command -v git >/dev/null 2>&1 &&
+      [[ "$(git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree 2>/dev/null)" == "true" ]]; then
+      GIT_OK=1
+      HEAD_COMMIT="$(git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null)"
+      # 只看会影响 dist 内容的输入；故意不看 webui/dist（它被 .gitignore 忽略，本来就是构建产物）。
+      WEBUI_PORCELAIN="$(git -C "${REPO_ROOT}" status --porcelain -- \
+        webui/src webui/package.json webui/vite.config.ts webui/vite.config.js \
+        webui/vite.config.mts webui/vite.config.mjs 2>/dev/null)"
+    fi
+    DIST_PROVENANCE="$(dist_provenance "${GIT_OK}" "${WEBUI_PORCELAIN}" "${HEAD_COMMIT}" "${MANIFEST_COMMIT}" "${DIST_EXPLICIT}")"
+    note "参考件来源: ${DIST_PROVENANCE} —— $(dist_provenance_reason "${DIST_PROVENANCE}" "${HEAD_COMMIT}" "${MANIFEST_COMMIT}")"
+
     if [[ -z "${DIST_DIR}" || ! -d "${DIST_DIR}/assets" ]]; then
       skip "没有 dist 参考件，无法比对 ${SERVED_ASSET} 的文件名与 sha256（用 --dist 或 --release 指定）"
     else
+      # 只在「真的要拿参考件比对」时才提醒降级（连参考件都没有就只是 SKIP，不必再造一条 WARN）。
+      if [[ "${DIST_PROVENANCE}" != "clean" && "${DIST_PROVENANCE}" != "explicit" ]]; then
+        warn "第 5 项已降级：本机 webui/dist 不能代表这个发布件（$(dist_provenance_reason "${DIST_PROVENANCE}" "${HEAD_COMMIT}" "${MANIFEST_COMMIT}")）。要得到干净的比对：① 把前端改动提交后重跑；② 用 --dist <发布件对应的 dist 目录> 显式指定权威参考件。旧 bundle 的硬判据见第 5b 项（设备侧内嵌 asset 名），本项降级不放宽它。"
+      fi
       local_ref="$(ls -1 "${DIST_DIR}/assets"/index-*.js 2>/dev/null | head -n 1)"
       if [[ -z "${local_ref}" ]]; then
-        bad "dist 参考件里没有 index-*.js：${DIST_DIR}/assets"
+        asset_cmp_outcome "${DIST_PROVENANCE}" "dist 参考件里没有 index-*.js：${DIST_DIR}/assets"
       else
         ref_name="/assets/$(basename "${local_ref}")"
         if [[ "${SERVED_ASSET}" == "${ref_name}" ]]; then
           ok "index asset 文件名一致：${ref_name}"
         else
-          bad "index asset 文件名不一致：服务端 ${SERVED_ASSET} / 发布件 ${ref_name}"
+          asset_cmp_outcome "${DIST_PROVENANCE}" "index asset 文件名不一致：服务端 ${SERVED_ASSET} / 参考件 ${ref_name}"
         fi
         ref_sha="$(sha256sum "${local_ref}" | cut -d' ' -f1)"
         served_sha="$(curl -sS --max-time "${TIMEOUT}" "${BASE_URL}${SERVED_ASSET}" 2>/dev/null | sha256sum | cut -d' ' -f1)"
         if [[ "${served_sha}" == "${ref_sha}" ]]; then
           ok "index asset sha256 一致：${served_sha:0:16}…"
         else
-          bad "index asset sha256 不一致：服务端 ${served_sha} / 发布件 ${ref_sha}"
+          asset_cmp_outcome "${DIST_PROVENANCE}" "index asset sha256 不一致：服务端 ${served_sha} / 参考件 ${ref_sha}"
         fi
       fi
     fi
+  fi
+fi
+
+# ============================================================
+section '5b/7 二进制内嵌 asset ↔ 服务端提供的 asset（设备侧硬判据，不依赖本机 dist）'
+# ============================================================
+# 为什么单独一条：第 5 项比的是**本机参考件**，工作树不干净 / 验的不是这个 commit 时必然误报
+# （2026-12-13 实测两次）。但「旧 bundle 被打进二进制」这个真缺陷必须有一条不依赖工作树的判据：
+# daemon 的 build.rs 把 webui/dist 里每个文件 include_bytes! 进二进制，URL 路径作为字符串常量存在
+# （crates/daemon/src/webui_assets.rs 的 WEBUI_DIST_FILES），所以 strings <exe> 里一定有
+# "/assets/index-<hash>.js"。判据链：运行中进程（第 3 项的 pid/exe）-> exe 里的内嵌表 -> 服务端 asset。
+# 第 3 项已证明「exe 是本版本目录里的二进制 + 启动晚于安装」，两者合起来把「跑的是发布件」钉死。
+ASSET_STRINGS_SCRIPT=$(cat <<'ASSET_STRINGS'
+set -u
+exe="$1"
+if command -v strings >/dev/null 2>&1; then
+  printf 'tool=strings\n'
+  strings "$exe" 2>/dev/null | grep -oE 'index-[A-Za-z0-9_-]+\.js' | sort -u
+elif command -v grep >/dev/null 2>&1; then
+  printf 'tool=grep-a\n'
+  grep -a -o -E 'index-[A-Za-z0-9_-]+\.js' "$exe" 2>/dev/null | sort -u
+else
+  printf 'tool=none\n'
+fi
+ASSET_STRINGS
+)
+
+if [[ -z "${SERVED_ASSET}" ]]; then
+  skip "第 5 项没拿到服务端 index 引用的 asset（/ 不可达，或 HTML 里没有 /assets/index-*.js），无法比对二进制内嵌 asset"
+else
+  EMBED_TARGET=""
+  EMBED_VIA=""
+  if [[ -n "${DAEMON_EXE}" ]]; then
+    EMBED_TARGET="${DAEMON_EXE}"
+    EMBED_VIA="运行中 khaen-daemon（pid ${DAEMON_PID}）的 exe"
+  else
+    EMBED_TARGET="${EXPECTED_DIR}/bin/khaen-daemon"
+    if [[ -n "${DAEMON_PID}" ]]; then
+      EMBED_VIA="已安装二进制（第 3 项拿到了 pid ${DAEMON_PID} 但读不到 exe，弱一档）"
+    else
+      EMBED_VIA="已安装二进制（第 3 项没拿到运行中的 khaen-daemon，不能证明进程正跑它，弱一档）"
+    fi
+  fi
+  note "内嵌 asset 的检查对象: ${EMBED_TARGET}（${EMBED_VIA}）"
+  EMBED_EXISTS="$(remote "test -f ${EMBED_TARGET} && echo yes || echo no" 2>/dev/null)"
+  if [[ "${EMBED_EXISTS}" != "yes" ]]; then
+    bad "找不到要检查的二进制：${EMBED_TARGET}（${EMBED_VIA}）"
+  else
+    EMBED_RAW="$(remote_script "${ASSET_STRINGS_SCRIPT}" "${EMBED_TARGET}" 2>/dev/null)"
+    EMBED_TOOL="$(printf '%s\n' "${EMBED_RAW}" | sed -n 's/^tool=//p' | head -n 1)"
+    EMBED_NAMES="$(embedded_asset_names "${EMBED_RAW}")"
+    EMBED_COUNT="$(printf '%s\n' "${EMBED_NAMES}" | sed '/^$/d' | wc -l | tr -d ' ')"
+    EMBED_LIST="$(printf '%s' "${EMBED_NAMES}" | tr '\n' ' ' | sed 's/ *$//')"
+    case "$(asset_embed_verdict "${SERVED_ASSET}" "${EMBED_NAMES}")" in
+      match)
+        ok "二进制内嵌的 asset 名 == 服务端提供的 asset：$(basename "${SERVED_ASSET}")（读法 ${EMBED_TOOL}，共 ${EMBED_COUNT} 个内嵌 asset 名）"
+        ;;
+      missing)
+        bad "二进制内嵌的 asset 名里没有服务端提供的 $(basename "${SERVED_ASSET}")：内嵌的是 [${EMBED_LIST:-<空>}]（${EMBED_VIA}；读法 ${EMBED_TOOL}）—— 二进制里打进的不是这个 index 引用的 bundle"
+        ;;
+      empty)
+        if [[ "${EMBED_TOOL}" == "none" ]]; then
+          skip "设备上没有 strings/grep，读不出二进制里的 asset 名（${EMBED_TARGET}）：这条硬判据本轮未覆盖（装 binutils 后重跑）"
+        else
+          bad "${EMBED_VIA} 的 exe 里一个 index-*.js 字样都读不到（读法 ${EMBED_TOOL}）：服务端却提供 ${SERVED_ASSET} —— 二进制里没有内嵌前端资源表？"
+        fi
+        ;;
+      *)
+        skip "服务端 asset 名为空，无法比对二进制内嵌 asset（见第 5 项）"
+        ;;
+    esac
   fi
 fi
 
