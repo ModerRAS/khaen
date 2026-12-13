@@ -17,7 +17,7 @@ const { t } = useI18n({ useScope: 'global' })
       <span class="k-spacer" />
       <span class="k-own">{{ t('attrsPanel.editable') }}</span>
     </header>
-    <ChannelAttrsEditor />
+    <ChannelAttrsEditor :collapsible="true" />
   </div>
 </template>
 

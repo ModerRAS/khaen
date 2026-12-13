@@ -23,12 +23,23 @@ import { formatDaemonError } from '@/api/daemonError'
 import SpeakerTestCard from '@/components/channelAttrs/SpeakerTestCard.vue'
 import Sheet from '@/components/Sheet.vue'
 import ChangeList from '@/components/ChangeList.vue'
+import MobileGroup from '@/components/layout/MobileGroup.vue'
+import { useCollapsedGroups } from '@/components/layout/useCollapsedGroups'
+import { useViewport } from '@/composables/useViewport'
 import { setPendingLayer, clearPendingLayer } from '@/stores/pending'
 import { apiClient } from '@/stores/session'
 import { applyNumericInput, draftTextOf, type NumericDraftStatus } from '@/lib/numericDraft'
 
+/**
+ * collapsible：手机端是否把长内容收成可折叠分组（task-30，只有「通道属性」导航页打开）。
+ * 默认 false = 原样渲染 —— 方案页的「通道属性」tab 复用同一个编辑器，那里不改布局，
+ * 也不会因为多了折叠头而多出交互层级（单一实现，两种呈现）。
+ */
+const { collapsible = false } = defineProps<{ collapsible?: boolean }>()
+
 const { t } = useI18n({ useScope: 'global' })
 const router = useRouter()
+const { isMobile } = useViewport()
 
 const snapshot = ref<ChannelAttrsSnapshot | null>(null)
 const loading = ref(false)
@@ -356,6 +367,38 @@ const visibleRows = computed<ChannelAttrRow[]>(() =>
 )
 const isEmpty = computed(() => snapshot.value !== null && !snapshot.value.channelsMissing && rows.value.length === 0)
 const notWired = computed(() => snapshot.value?.channelsMissing === true)
+
+/* ------------------------------------------------ 手机端分组折叠（<768px，task-30）
+ * 改前实测（e2e/tests/mobile-page-height.spec.ts 基线）：412 宽下本页 4462px，
+ * 其中属性表 2456px（22 行 × 108px）、逐喇叭测试卡 1379px。
+ * 做法：<768px 把这两块 + 底部说明收成「折叠头（标题 + 摘要）」。**默认全部收起**
+ * （不是「只展开第一组」：第一组就是 2456px 的属性表，展开它省不下 50%——见 HANDOFF 报告里的两档实测）。
+ * 工具条（应用/撤销/显示未分配）留在折叠区外，默认视图就能操作。
+ */
+const ATTRS_GROUPS = ['table', 'speaker', 'notes'] as const
+const groups = useCollapsedGroups('attrs', ATTRS_GROUPS, false)
+
+/** 已分配角色（role !== null）的通道数：折叠头摘要里给这个数，不展开也能判断要不要点开。 */
+const assignedCount = computed<number>(() => rows.value.filter((row) => row.role !== null).length)
+/** 可测通道数（daemon 给了通道号的才有可播的喇叭）。 */
+const testableCount = computed<number>(() => rows.value.filter((row) => row.index !== null).length)
+const tableGroupSummary = computed<string>(() =>
+  t('uiLayout.attrs.tableSummary', { channels: rows.value.length, assigned: assignedCount.value })
+)
+const speakerGroupSummary = computed<string>(() =>
+  t('uiLayout.attrs.speakerSummary', { count: testableCount.value })
+)
+
+/**
+ * 手机端（且本页启用了折叠时）的三处收尾，目标是「360×740 也一屏放得下」：
+ * - 变更清单为空时不占一行（工具条已经写了「0 项改动」）；
+ * - 「清空输入框 = 撤销」这条使用说明挪进底部「说明」组（它本来就是说明，不是当页操作）；
+ * - 校准横幅里那句「下列极性/延迟/电平为校准结果」也属于说明，一起挪进去。
+ * 桌面完全不生效（collapsible 只有「通道属性」导航页打开，且这里还要求 <768px）。
+ */
+const mobileTidy = computed<boolean>(() => collapsible && isMobile.value)
+const hideEmptyChangeList = computed<boolean>(() => mobileTidy.value && changeItems.value.length === 0)
+const draftClearHintText = computed<string>(() => t('attrsPanel.draftClearHint'))
 const calibratedAt = computed<string | null>(() => snapshot.value?.calibratedAt ?? null)
 
 function deviceOf(row: ChannelAttrRow): string {
@@ -451,7 +494,7 @@ onMounted(async () => {
           }}
         </span>
       </div>
-      <p class="k-small k-dim calib-banner__note">{{ t('attrsPanel.bannerNote') }}</p>
+      <p v-if="!mobileTidy" class="k-small k-dim calib-banner__note">{{ t('attrsPanel.bannerNote') }}</p>
       <button class="k-btn k-btn--sm" type="button" @click="goCalibration">{{ t('attrsPanel.gotoCalibration') }}</button>
     </div>
 
@@ -482,9 +525,9 @@ onMounted(async () => {
     <p v-if="invalidInputCount > 0" class="k-small error" role="alert" data-testid="attrs-draft-invalid">
       {{ t('attrsPanel.draftInvalid', { count: invalidInputCount }) }}
     </p>
-    <p class="k-small k-dim">{{ t('attrsPanel.draftClearHint') }}</p>
+    <p v-if="!mobileTidy" class="k-small k-dim">{{ draftClearHintText }}</p>
 
-    <ChangeList :items="changeItems" :open="changeItems.length > 0" />
+    <ChangeList v-if="!hideEmptyChangeList" :items="changeItems" :open="changeItems.length > 0" />
 
     <p v-if="applyError !== null" class="k-small error" role="alert">{{ applyError }}</p>
 
@@ -497,7 +540,16 @@ onMounted(async () => {
       * 9 列的属性表在手机上一定比屏幕宽：放进 .k-scroll-x，让表格自己横向滚动，
       * 而不是把卡片和整页顶宽（T323 真机溢出）。
     -->
-    <div v-else class="k-scroll-x">
+    <MobileGroup
+      v-else
+      :title="t('uiLayout.attrs.tableTitle')"
+      :summary="tableGroupSummary"
+      :enabled="collapsible"
+      :panel="true"
+      :open="groups.isOpen('table')"
+      @toggle="groups.toggle('table')"
+    >
+    <div class="k-scroll-x">
       <table class="k-table attrs">
       <thead>
         <tr>
@@ -580,15 +632,36 @@ onMounted(async () => {
       </tbody>
       </table>
     </div>
+    </MobileGroup>
 
     <Sheet v-if="sheet !== null" :title="sheet.title" :close-label="t('common.close')" @close="sheet = null">
       <p v-for="(line, index) in sheet.lines" :key="index" class="sheet-line">{{ line }}</p>
     </Sheet>
 
-    <SpeakerTestCard :rows="rows" :single-ms="1500" :sweep-ms="1200" />
+    <MobileGroup
+      :title="t('speakerTestUi.cardTitle')"
+      :summary="speakerGroupSummary"
+      :enabled="collapsible"
+      :panel="true"
+      :open="groups.isOpen('speaker')"
+      @toggle="groups.toggle('speaker')"
+    >
+      <SpeakerTestCard :rows="rows" :single-ms="1500" :sweep-ms="1200" />
+    </MobileGroup>
 
-    <p class="k-small k-dim foot">{{ t('attrsPanel.footDelay') }}</p>
-    <p class="k-small k-dim foot">{{ t('attrsPanel.footFilters') }}</p>
+    <MobileGroup
+      :title="t('uiLayout.attrs.notesTitle')"
+      :summary="t('uiLayout.attrs.notesSummary')"
+      :enabled="collapsible"
+      :panel="true"
+      :open="groups.isOpen('notes')"
+      @toggle="groups.toggle('notes')"
+    >
+      <p v-if="mobileTidy" class="k-small k-dim">{{ t('attrsPanel.bannerNote') }}</p>
+      <p v-if="mobileTidy" class="k-small k-dim">{{ draftClearHintText }}</p>
+      <p class="k-small k-dim foot">{{ t('attrsPanel.footDelay') }}</p>
+      <p class="k-small k-dim foot">{{ t('attrsPanel.footFilters') }}</p>
+    </MobileGroup>
   </div>
 </template>
 

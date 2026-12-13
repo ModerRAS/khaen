@@ -16,6 +16,8 @@ import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import RefreshButton from '@/components/RefreshButton.vue'
 import ChangeList from '@/components/ChangeList.vue'
+import MobileGroup from '@/components/layout/MobileGroup.vue'
+import { useCollapsedGroups } from '@/components/layout/useCollapsedGroups'
 import { setPendingLayer, clearPendingLayer } from '@/stores/pending'
 import { useStatusPolling } from '@/composables/useStatusPolling'
 import { useMotuPolling } from '@/components/motu/useMotuPolling'
@@ -264,6 +266,40 @@ watch(changeItems, (items) => {
 
 const usedCount = computed(() => profileRows.value.filter((row) => row.enabled).length)
 
+/* ------------------------------------------------- 手机端分组折叠（<768px，task-30）
+ * 改前实测（e2e/tests/mobile-page-height.spec.ts 基线）：412 宽下本页 3130px，
+ * 其中「声道映射」表格 1976px（22 行 × 86px）、预设 chip 行 144px。
+ * 做法：<768px 三张卡片收成「折叠头（标题 + 摘要）」，**默认全部收起**：
+ * 实测 360×740 全部收起 = 684px（正好一屏），只展开第①组 = 819px（1.2 屏，还要滚 135px），
+ * 既然用户口径是「一眼能看完」，取「全部收起」；每组的摘要已经说明「几路输入/几路输出/几个已映射」。
+ * 折叠状态用 useCollapsedGroups 落 localStorage，刷新后保持用户的选择。
+ * 桌面（≥768px）MobileGroup 只渲染原页头 + 正文，DOM 与改造前完全一致（还是完整表格）。
+ */
+const DEVICES_GROUPS = ['input', 'output', 'mapping'] as const
+const groups = useCollapsedGroups('devices', DEVICES_GROUPS, false)
+
+/** 输入汇摘要：「MOTU 1248 · 12 路输入」（设备/通道都缺失时给「—」，不编数）。 */
+const inputGroupSummary = computed<string>(() =>
+  t('uiLayout.devices.inputSummary', {
+    device: deviceName.value ?? t('devicesPage.v2.input.deviceUnknown'),
+    channels: channels.value?.input.channels ?? t('common.dash')
+  })
+)
+/** 输出汇摘要：「12 路输出 · 48 000 Hz」。 */
+const outputGroupSummary = computed<string>(() =>
+  t('uiLayout.devices.outputSummary', {
+    channels: outputChannels.value ?? t('common.dash'),
+    rate: rateText.value
+  })
+)
+/** 声道映射摘要：「22 个通道 · 7 个已映射」——不展开也能知道有多少要改。 */
+const mappingGroupSummary = computed<string>(() =>
+  t('uiLayout.devices.mappingSummary', {
+    channels: profileRows.value.length,
+    mapped: usedCount.value
+  })
+)
+
 /**
  * 首次拿到 daemon 真值：只恢复用户自己存过的草稿。
  * **不**预计算任何布局预设 —— 用户没点预设时表格必须原样显示 daemon 的角色（T323）。
@@ -421,10 +457,19 @@ function onRefresh(): void {
     </header>
 
     <section class="k-card">
-      <div class="k-between">
-        <h3><span class="step">①</span> {{ t('devicesPage.v2.input.title') }}</h3>
-        <span class="k-small k-dim">{{ t('devicesPage.v2.input.candidates') }}</span>
-      </div>
+      <MobileGroup
+        :title="t('devicesPage.v2.input.title')"
+        :summary="inputGroupSummary"
+        step="①"
+        :open="groups.isOpen('input')"
+        @toggle="groups.toggle('input')"
+      >
+        <template #head>
+          <div class="k-between">
+            <h3><span class="step">①</span> {{ t('devicesPage.v2.input.title') }}</h3>
+            <span class="k-small k-dim">{{ t('devicesPage.v2.input.candidates') }}</span>
+          </div>
+        </template>
       <div class="src">{{ t('devicesPage.v2.input.desc') }}</div>
 
       <div class="k-chips cands">
@@ -453,15 +498,25 @@ function onRefresh(): void {
           </tr>
         </tbody>
       </table>
+      </MobileGroup>
     </section>
 
     <section class="k-card">
-      <div class="k-between">
-        <h3><span class="step">②</span> {{ t('devicesPage.v2.output.title') }}</h3>
-        <span class="k-small k-dim">{{ t('devicesPage.v2.output.source') }}</span>
-      </div>
+      <MobileGroup
+        :title="t('devicesPage.v2.output.title')"
+        :summary="outputGroupSummary"
+        step="②"
+        :open="groups.isOpen('output')"
+        @toggle="groups.toggle('output')"
+      >
+        <template #head>
+          <div class="k-between">
+            <h3><span class="step">②</span> {{ t('devicesPage.v2.output.title') }}</h3>
+            <span class="k-small k-dim">{{ t('devicesPage.v2.output.source') }}</span>
+          </div>
+        </template>
 
-      <div class="detected">
+        <div class="detected">
         <div class="detected__row">
           <div>
             <strong>{{ deviceName ?? t('devicesPage.v2.output.unknown') }}</strong>
@@ -472,14 +527,24 @@ function onRefresh(): void {
           <span class="k-chip on">{{ t('devicesPage.v2.output.joined') }}</span>
         </div>
         <p class="k-small k-dim">{{ t('devicesPage.v2.output.moreNote') }}</p>
-      </div>
+        </div>
+      </MobileGroup>
     </section>
 
     <section class="k-card">
-      <div class="k-between">
-        <h3><span class="step">③</span> {{ t('devicesPage.v2.mapping.title') }}</h3>
-        <span class="k-small k-dim">{{ t('devicesPage.v2.output.joinedCount', { used: usedCount, total: profileRows.length }) }}</span>
-      </div>
+      <MobileGroup
+        :title="t('devicesPage.v2.mapping.title')"
+        :summary="mappingGroupSummary"
+        step="③"
+        :open="groups.isOpen('mapping')"
+        @toggle="groups.toggle('mapping')"
+      >
+        <template #head>
+          <div class="k-between">
+            <h3><span class="step">③</span> {{ t('devicesPage.v2.mapping.title') }}</h3>
+            <span class="k-small k-dim">{{ t('devicesPage.v2.output.joinedCount', { used: usedCount, total: profileRows.length }) }}</span>
+          </div>
+        </template>
       <div class="src">{{ t('devicesPage.v2.mapping.desc') }}</div>
 
       <!-- D-13：回读来源（已存 profile / 模型派生 / 未知）+ daemon reasons，折叠区可展开。 -->
@@ -581,6 +646,7 @@ function onRefresh(): void {
           </button>
         </div>
       </div>
+      </MobileGroup>
     </section>
   </div>
 </template>

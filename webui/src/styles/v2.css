@@ -1093,3 +1093,125 @@ html[data-theme] .el-button.is-text {
     min-width: var(--khaen-touch-min);
   }
 }
+
+/* ==============================================================================
+ * 手机端分组折叠（task-30，2026-12-13；用户口径「移动端每个页面要短、能一眼看完」）
+ *
+ * 背景（改前实测，e2e/tests/mobile-page-height.spec.ts 的基线证据）：
+ *   /devices 412 宽 3130px（声道映射表格 1976px + 预设 chip 行 144px），
+ *   /attrs   412 宽 4462px（属性表 2456px + 逐喇叭测试卡 1379px）——一屏只能看到几行。
+ *
+ * 做法（**只在 <768px 生效**；≥768px 根本不会渲染 .m-group：MobileGroup.vue 在桌面
+ * 只渲染原页头与正文，DOM 与改造前一致）：
+ *   1) 每段长内容 = 「折叠头（标题 + 摘要）」一行 + 可收起正文；默认只展开第一组或全部收起，
+ *      状态存 localStorage（纯函数在 components/layout/collapsedGroups.ts，单测锁住）；
+ *   2) 折叠头是 <button>，宽 100%、min-height 44（触控 ≥44，点整行都能展开）；
+ *   3) 正文用 v-show 收起（display:none），不占高度也不丢 DOM。
+ *
+ * 代价：手机端多一次点击才能看到表格详情（换来首屏可读完的页面 + 每组摘要里的数字）。
+ * 违背信号：为了「不点也能看」把默认改成全部展开；用 max-height 动画撑高度；
+ *          折叠头命中区缩回 32px；把折叠头做成 div 而不是可点按钮。
+ * ========================================================================== */
+@media (max-width: 767px) {
+  .m-group {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 4px;
+    min-width: 0;
+  }
+
+  /* 自带卡片外框：给原本没有卡片包裹的内容（/attrs 的属性表、底部说明）用。 */
+  .m-group--panel {
+    padding: 4px 14px 14px;
+    border: 1px solid var(--khaen-border);
+    border-radius: var(--khaen-radius-panel);
+    background: var(--khaen-panel);
+  }
+
+  .m-group__head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: var(--khaen-touch-min);
+    padding: 8px 2px;
+    border: 0;
+    border-bottom: 1px solid var(--khaen-border);
+    border-radius: 0;
+    background: transparent;
+    color: var(--khaen-text);
+    text-align: left;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .m-group__head:active {
+    background: var(--khaen-panel-hover);
+  }
+
+  .m-group--panel .m-group__head {
+    margin-bottom: 2px;
+  }
+
+  .m-group__step {
+    flex: 0 0 auto;
+    color: var(--khaen-text-muted);
+    font-weight: 600;
+  }
+
+  /* 标题与摘要都强制单行：360 宽下「③ 已加入的输出汇 + 22 个通道 · 7 个已映射」刚好一行，
+   * 万一将来标题更长，先省略标题（数字比标题更不可替代）。 */
+  .m-group__title {
+    flex: 0 1 auto;
+    min-width: 0;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--khaen-text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .m-group__summary {
+    flex: 0 1 auto;
+    min-width: 0;
+    margin-left: auto;
+    font-size: 12px;
+    color: var(--khaen-text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-align: right;
+  }
+
+  .m-group__chev {
+    flex: 0 0 auto;
+    color: var(--khaen-text-dim);
+    font-size: 12px;
+  }
+
+  .m-group__chev--open {
+    transform: rotate(180deg);
+  }
+
+  .m-group__body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  /* 收起时不画分隔线：正文是 display:none，留着线等于画了一个空槽。 */
+  .m-group--closed .m-group__head {
+    border-bottom-color: transparent;
+  }
+
+  /* 折叠正文里自带卡片的（逐喇叭测试卡）：抹平内层卡片外框，避免卡片套卡片。 */
+  .m-group--panel .m-group__body > .k-card {
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+}
