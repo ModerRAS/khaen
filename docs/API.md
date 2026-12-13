@@ -350,6 +350,18 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
 - **daemon 重启**：rt-host 测量会话状态在 rt-host 内存里，不可跨进程 resume；重启时尽力 `cal_leave` 后把 pending job **abandon 成 failed** 并带真实原因（不假装还在跑）。
 - **设备/出声**：只有目标=rt-host、设备存在且未安全故障才会进入校准模式；可闻授权由请求显式给出。rt-host `cal_enter` 会在块线程原子地记录原 user mute → **暂停 AES67 输入**（停收包线程并清抖动缓冲，不依赖外部发送端停止）→ 打开校准旁路 → 软件静音；`cal_leave` 关闭旁路、恢复输入、并把原 user mute 原样恢复（不强制静音）。静音状态下也可以进入和测量（扫频经旁路可闻），状态字段 `input_paused`/`calibration_bypass`/`program_mute` 如实上报。daemon 侧全链路（测量→solve→compile→两阶段 apply）用脚本化 rt-host 回执 + 真实 ABI v3 plan 临时文件测过；**真机 UMIK/MOTU 窗口实测是 NOT_RUN**（需出声窗口与用户授权），真机 plan 回读与真机两阶段 apply 同样是 NOT_RUN（不得当成已实测）。
 
+### 7.2.1 第 1 步「测量只录」（`single_point_measure`，D-038/D-041）
+
+| 方法 | 路径 | 请求 | 成功响应 |
+|---|---|---|---|
+| POST | `/api/calibration/jobs` | `{kind:"single_point_measure", inputs:{audible:true, project?, channels?:[u32], level_dbfs?:f64, sample_rate_hz?}}` | 202 `{ok, job_id, state, location}` |
+
+- **它做什么**：daemon 先停 `khaen-rt-host`（独占声卡），调用隐藏的 `khaen measure-worker measure …` 在 `projects/<id>/measurement/capture/ch<N>.wav` 写扫频回采，再起 rt-host 并重推当前方案。这一步**只录**：不算 IR、不拟合、不出方案（第 3 步才求解）。rt-host 是否真的被停/起由 job steps 如实记录。
+- **产物**：`measurement/capture/ch<N>.wav`、`measurement/measurement.json`（采集索引）、`measurement/tool-receipt.json`（测量工具回执，含 `backend`：真实 ALSA 时不是 `fake`；`fake` 只出现在测试后端，必须如实标注）、工程根 `manifest.sha256`（覆盖 `measurement/` 下全部文件）。
+- **采集索引字段**：`schema/job_id/kind/project/tool/tool_version/recorded_unix/imported_unix/sample_rates_hz/points/frames/total_bytes/captures[{channel,artifact,bytes,sha256,sample_rate_hz,channels,frames,recorded_unix}]/tool_receipt{artifact,sha256,bytes}`。daemon 对每个 WAV 重算 sha256 并核 RIFF/WAVE 头与回执一致后才写索引（不信任回执本身）。
+- **跨批次合并（T365）**：同一工程多次测量时，索引**累加**而不是整份覆盖——本次测到的声道用新捕获替换旧条目，本次没测的声道**保留**旧条目（artifact/sha256/bytes/frames/recorded_unix 原样），`points/frames/total_bytes/sample_rates_hz` 按合并结果重算，`job_id` 为最后写入者。加法字段：`tool_receipts:[{job_id,artifact,sha256,bytes}]`（时间序，≤32，丢最旧）、`merged:bool`、`merged_from_jobs:[...]`（≤32）。
+- **不合并的边界（不猜、不平半份）**：索引不存在/非 JSON/schema 或 `project` 不符/缺 `job_id`/captures 条目畸形时，整份退回「只用本次捕获」，原因原文写进 `merge_skipped_reason`。旧版索引（只有单条 `tool_receipt`）由 `job_id` 推导历史，不算猜。
+- **为什么重要**：0.2.35 之前分批测量会让前一批声道从索引里消失（真机 job-0035/0036 实测：先测 `[0,1]` 再测 `[2,3,4,5,7]`，索引只剩 `[2,3,4,5,7]`，front 组求解直接 `E_SOLVE_NO_CHANNELS`）。T365 之后分批测量才有意义；合并后 `bundle` 仍按磁盘真实字节复算，旧 WAV 被删/改会如实失败（`E_MEASURE_CAPTURE`）。
 ### 7.3 求解 job（`calibration_solve`，T28：工程测量 + 按组曲线 -> 求解结果 + 编译好的方案）
 
 四步链的第 3 步（D-037/D-038）。它**不测量、不开设备、不出声**：吃工程目录里前两步已经落盘的测量（`projects/<id>/measurement/`）与分析产物，按"当前布局派生出的组 -> 用户目标曲线"做 PEQ 拟合，把结果编译成 ABI v3 方案字节并过 host 准入预算。判定恒 **`PREDICTED_ONLY`**（拟合残差 + 准入），没有 remeasure/holdout，**不是测量 PASS**。**job 本身永不 apply**；第 4 步"应用"是用户显式调用的两阶段控制面操作，T38 起对本 kind 生效（plan 在工程目录，apply 前先对账，见本节 apply 条）。
