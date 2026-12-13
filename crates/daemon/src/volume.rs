@@ -26,6 +26,39 @@
 //!   真的”的解释成本；也不新建 plan 字段（音量不是方案内容）。
 //! - **正增益 / 自动归一化**：D-030 明确“不需要正的，最大就是零”，越界一律 400。
 //!
+//! # 回读为什么不能只读 rt-host 的发布快照（2026-12-13 修）
+//!
+//! N150 真机 0.2.20 的部署门禁（deploy/verify-deploy.sh 第 7 项）实测：PUT {db:-12} 回 200，
+//! 紧接着的 GET 回读却是 0.0；再 PUT {db:0} 回读 -12.0 —— **GET 永远慢一拍**（页面刷新后滑块
+//! 弹回旧值，属“点了没反应/改了不生效”那一类用户反馈）。
+//!
+//! 根因不在 daemon：GET 每次都现取控制通道的 status，本进程没有任何状态缓存。慢的是 rt-host 的
+//! status：它读的是**块线程发布的快照**（按 KHAEN_STATS_EVERY_BLOCKS 发布，默认 4000 块
+//! ≈ 10.7 s @128/48k），而控制命令处理完的那次“立即发布”发生在块边界**生效之前**——于是快照
+//! 里的 master_volume_db 还停在上一块，master_volume_requested_db 才是这次 op 已被受理的值
+//! （下一个块就生效）。
+//!
+//! 所以回读看**两个**字段（readback_db）：两个都报且不同 → 快照慢一拍，db 报 rt-host 自己已经
+//! 受理的 master_volume_requested_db 并标 db_source="acknowledged"；相同（或只有快照字段）→ db
+//! 报快照值、标 db_source="snapshot"。snapshot_db 始终原样带出快照值，让“慢一拍”可诊断。
+//! PUT 另用控制通道回执兜底（acknowledged_put_db）：回读还停在旧值时用 receipt.db。
+//!
+//! 备选与被否掉的做法：
+//!
+//! - **daemon 里再存一份“最后写入值”当缓存**：DaemonState 在 lib.rs（共享文件）里没有给音量留槽，
+//!   进程级 static 会跨 daemon 重启、也跨并行测试里的多个服务实例串值；还得自己判断失效
+//!   （引擎重启后块号归零，缓存会撒谎）。rt-host 已经报了受理值，直接用它，不再多一份事实来源。
+//! - **PUT/GET 里多等几秒等到快照发布**：发布周期默认 10 s 级，滑块会卡住；等的却只是
+//!   “快照跟上”，不如直接读已经存在的字段。
+//! - **让 rt-host 在 apply 之后再发布**：rt-host 不在本模块的写范围（另一个进程/crate），而且
+//!   它自己的回执语义已经够用。
+//!
+//! 边界：两个字段都来自 rt-host 的 status（source 仍是 rt-host）；拿不到就 null + 原因，不把
+//! persisted_db（daemon 的持久设置）冒充回读；旧 rt-host 只报 master_volume_db 时退回快照值
+//! （db_source="snapshot"），行为与修复前一致。设备缺失/安全故障时块边界不推进，requested 会
+//! 一直领先 applied：那时输出本来就 fail-closed 静音，db_source="acknowledged" 说明白“这还是
+//! 已受理值、不是发布快照里的生效值”，等设备回来第一个块就生效。
+//!
 //! # 边界
 //!
 //! - `KHAEN_RT_TARGET=process`（daemon 进程内引擎）没有输出级，也没有总音量：GET 给
@@ -181,14 +214,107 @@ impl RestoreConfig {
 }
 
 // -------------------------------------------------------------------
+// 回读收敛（GET 与 PUT 共用）
+// -------------------------------------------------------------------
+
+/// 判定两个 dB 值算不算“同一个值”的容差（rt-host 用 f32 报；远小于 0.5 dB 的滑块步进）。
+const DB_EQUAL_EPSILON: f64 = 0.0005;
+
+/// PUT 等回读追上目标值的容差（dB）：f32 往返 + 输出级最后钳制的余量。
+const READBACK_TOLERANCE_DB: f32 = 0.05;
+
+/// `db` 的来源：rt-host 的发布快照已经带上这个值（快照值就是当前生效值）。
+const DB_SOURCE_SNAPSHOT: &str = "snapshot";
+/// `db` 的来源：rt-host 已受理这次下发（status 的 requested 字段 / 控制 op 回执），但它的发布
+/// 快照还没跟上（快照按块发布，命令后那次立即发布发生在块边界生效之前）。
+const DB_SOURCE_ACKNOWLEDGED: &str = "acknowledged";
+
+/// rt-host status 解出来的软件总音量回读（D-030；[`readback_db`] 的结果）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct VolumeDbReadback {
+    /// 当前生效值（dB；`None` = rt-host 不报，不编）。
+    db: Option<f64>,
+    /// `db` 的来源（[`DB_SOURCE_SNAPSHOT`] / [`DB_SOURCE_ACKNOWLEDGED`]）；`db` 为 `None` 时也 `None`。
+    source: Option<&'static str>,
+    /// 发布快照里的生效值（诊断用：和 `db` 不同就说明快照慢一拍）。
+    snapshot_db: Option<f64>,
+}
+
+/// 从 rt-host status 解出软件总音量回读（D-030）。
+///
+/// 为什么要读两个字段：`master_volume_db` 是发布快照里的生效值（按 `KHAEN_STATS_EVERY_BLOCKS`
+/// 发布，默认 4000 块 ≈ 10.7 s @128/48k），`master_volume_requested_db` 是**最近一次已被受理**
+/// 的值（控制 op 的 ack 之后立刻进状态，块边界生效）。只读快照就会出现“PUT 成功后 GET 回读旧值、
+/// 永远慢一拍”（见模块文档）。两者不同 = 快照慢一拍：报 rt-host 自己受理的值并标
+/// [`DB_SOURCE_ACKNOWLEDGED`]；相同/只有快照字段 → 报快照值。
+///
+/// 没有 `master_volume_db`（旧 rt-host）时 `db` 给 `None`：`requested` 只是“已受理”，不是已生效
+/// 值，不拿它冒充回读（拿不到就 null + 原因，不编数值）。
+fn readback_db(status: &Value) -> VolumeDbReadback {
+    let applied = status.get("master_volume_db").and_then(Value::as_f64);
+    let requested = status
+        .get("master_volume_requested_db")
+        .and_then(Value::as_f64);
+    match (applied, requested) {
+        (Some(applied), Some(requested)) => {
+            let behind = (applied - requested).abs() > DB_EQUAL_EPSILON;
+            VolumeDbReadback {
+                db: Some(if behind { requested } else { applied }),
+                source: Some(if behind {
+                    DB_SOURCE_ACKNOWLEDGED
+                } else {
+                    DB_SOURCE_SNAPSHOT
+                }),
+                snapshot_db: Some(applied),
+            }
+        }
+        (Some(applied), None) => VolumeDbReadback {
+            db: Some(applied),
+            source: Some(DB_SOURCE_SNAPSHOT),
+            snapshot_db: Some(applied),
+        },
+        (None, _) => VolumeDbReadback {
+            db: None,
+            source: None,
+            snapshot_db: None,
+        },
+    }
+}
+
+/// PUT 回执兜底：回读还停在旧值时，用 rt-host 回执里**已被受理**的值当结果。
+///
+/// 为什么要有这层：控制通道已经 ack（值在下一块生效），但 status 读的是发布快照，可能还停在
+/// 上一笔。把旧值当 PUT 结果返回，页面就会把滑块弹回去（用户看到“点了没反应”）。
+///
+/// 只有回读**确实拿到了一个值**却和目标不一致时才兜底；回读是 `null`（链路断了/旧 rt-host）时
+/// 保持 null + 原因——那时“已受理”和“已生效”差得不是一拍，不拿回执冒充回读。
+fn acknowledged_put_db(readback: &Value, receipt: &Value, target: f32) -> (Value, Value) {
+    let readback_db = readback.get("db").and_then(Value::as_f64);
+    let readback_matches_target =
+        readback_db.is_some_and(|value| (value as f32 - target).abs() <= READBACK_TOLERANCE_DB);
+    if readback_matches_target || readback_db.is_none() {
+        return (readback["db"].clone(), readback["db_source"].clone());
+    }
+    match receipt.get("db").and_then(Value::as_f64) {
+        Some(acknowledged) => (json!(acknowledged), json!(DB_SOURCE_ACKNOWLEDGED)),
+        None => (readback["db"].clone(), readback["db_source"].clone()),
+    }
+}
+
+// -------------------------------------------------------------------
 // GET /api/volume
 // -------------------------------------------------------------------
 
 /// GET `/api/volume`（恒 200；拿不到就 null + 具体原因，不编数值）。
 ///
-/// 字段：`{ok, db, muted, applied_block, available, reason, source, persisted_db, reasons}`。
-/// `db`/`muted`/`applied_block` 是 **rt-host 回读**；`persisted_db` 是 daemon 持久化的用户设置
-/// （重启恢复用，显式分开，别把两者混成一个数）。
+/// 字段：`{ok, db, db_source, snapshot_db, muted, applied_block, available, reason, source,
+/// persisted_db, reasons}`。`db`/`muted`/`applied_block` 是 **rt-host 回读**；`persisted_db` 是
+/// daemon 持久化的用户设置（重启恢复用，显式分开，别把两者混成一个数）。
+///
+/// `db` 是**当前生效值**（不一定是发布快照里的值）：rt-host 的发布快照慢一拍时用它的
+/// `master_volume_requested_db`（已被受理、下一块生效），`db_source` 说明这次用的是哪个
+/// （`snapshot` / `acknowledged`），`snapshot_db` 原样带出快照值便于诊断——见模块文档与
+/// [`readback_db`]。
 pub(crate) async fn get_volume(State(state): State<Arc<DaemonState>>) -> Response {
     // 控制通道往返是阻塞 socket IO：丢到 blocking 池，不卡 axum reactor。
     let worker = Arc::clone(&state);
@@ -197,6 +323,8 @@ pub(crate) async fn get_volume(State(state): State<Arc<DaemonState>>) -> Respons
         Err(join_error) => json!({
             "ok": true,
             "db": Value::Null,
+            "db_source": Value::Null,
+            "snapshot_db": Value::Null,
             "muted": Value::Null,
             "applied_block": Value::Null,
             "available": false,
@@ -216,7 +344,9 @@ pub fn read_volume(state: &DaemonState) -> Value {
     let link = state.host_link().status_snapshot();
     match link {
         LinkSnapshot::Socket { status, .. } => {
-            let db = status.get("master_volume_db").and_then(Value::as_f64);
+            // 当前生效值：快照已跟上就用快照，没跟上就用 rt-host 已受理的值（不读旧快照冒充当前值）。
+            let readback = readback_db(&status);
+            let db = readback.db;
             let muted = status.get("program_mute").and_then(Value::as_bool);
             let applied_block = status
                 .get("master_volume_applied_block")
@@ -224,7 +354,7 @@ pub fn read_volume(state: &DaemonState) -> Value {
             if db.is_none() {
                 reasons.insert(
                     "db".to_string(),
-                    json!("the running rt-host does not report master_volume_db (older build): no software master volume readback; the persisted setting is reported separately as persisted_db"),
+                    json!("the running rt-host reports neither master_volume_db nor master_volume_requested_db (older build): no software master volume readback; the persisted setting is reported separately as persisted_db"),
                 );
             }
             if muted.is_none() {
@@ -236,6 +366,8 @@ pub fn read_volume(state: &DaemonState) -> Value {
             json!({
                 "ok": true,
                 "db": db,
+                "db_source": readback.source,
+                "snapshot_db": readback.snapshot_db,
                 "muted": muted,
                 "applied_block": applied_block,
                 "available": db.is_some(),
@@ -248,6 +380,8 @@ pub fn read_volume(state: &DaemonState) -> Value {
         LinkSnapshot::Unavailable { reason, .. } => json!({
             "ok": true,
             "db": Value::Null,
+            "db_source": Value::Null,
+            "snapshot_db": Value::Null,
             "muted": Value::Null,
             "applied_block": Value::Null,
             "available": false,
@@ -259,6 +393,8 @@ pub fn read_volume(state: &DaemonState) -> Value {
         LinkSnapshot::Process => json!({
             "ok": true,
             "db": Value::Null,
+            "db_source": Value::Null,
+            "snapshot_db": Value::Null,
             "muted": Value::Null,
             "applied_block": Value::Null,
             "available": false,
@@ -366,10 +502,13 @@ enum VolumeRequest {
     SetMuted(bool),
 }
 
-/// 回读是否已经跟上目标值（块边界生效 + 快照按块发布，回读可能滞后几十毫秒）。
+/// 回读是否已经跟上目标值。
+///
+/// 块边界生效 + 命令后立即发布：[`read_volume`] 已经用 rt-host 的已受理值收敛过，正常情况第一次
+/// 就匹配；保留有界等待只为兜住“op 的 ack 与命令后那次发布之间”的极短窗口。
 fn readback_matches(body: &Value, expected_db: Option<f32>, expected_muted: Option<bool>) -> bool {
     let db_ok = match (expected_db, body.get("db").and_then(Value::as_f64)) {
-        (Some(want), Some(got)) => (got as f32 - want).abs() <= 0.05,
+        (Some(want), Some(got)) => (got as f32 - want).abs() <= READBACK_TOLERANCE_DB,
         (Some(_), None) => false,
         (None, _) => true,
     };
@@ -382,6 +521,10 @@ fn readback_matches(body: &Value, expected_db: Option<f32>, expected_muted: Opti
 }
 
 /// 有界等待回读跟上（最多约 150 ms），拿到真回读再返回；超时也给最后一次真回读 + receipt。
+///
+/// 注意这里的等待**不是**等 rt-host 的发布快照跟上（那要等到下一个 `KHAEN_STATS_EVERY_BLOCKS`
+/// 周期，默认 10 s 级）：[`read_volume`] 报的是“当前生效值”，快照慢一拍时已经是已受理值——
+/// 见模块“回读为什么不能只读 rt-host 的发布快照”。
 fn read_volume_confirming(
     state: &DaemonState,
     expected_db: Option<f32>,
@@ -428,11 +571,16 @@ fn apply_volume(state: &DaemonState, request: VolumeRequest) -> Response {
                 Err(error) => (false, json!(format!("cannot write the setting to model.json: {error}"))),
             };
             let readback = read_volume_confirming(state, Some(db), None);
+            // 回读收敛：控制通道回执是 rt-host 已经受理的真值，但它的发布快照可能还停在上一笔；
+            // 把旧值当 PUT 结果返回，页面会把滑块弹回去（用户看到“点了没反应”）。
+            let (effective_db, db_source) = acknowledged_put_db(&readback, &receipt, db);
             let mut body = json!({
                 "ok": true,
                 "op": "master_volume",
                 "receipt": receipt,
-                "db": readback["db"],
+                "db": effective_db,
+                "db_source": db_source,
+                "snapshot_db": readback["snapshot_db"],
                 "muted": readback["muted"],
                 "applied_block": receipt["applied_block"],
                 "idempotent": receipt["idempotent"],
@@ -469,6 +617,8 @@ fn apply_volume(state: &DaemonState, request: VolumeRequest) -> Response {
                 "op": "mute",
                 "receipt": receipt,
                 "db": readback["db"],
+                "db_source": readback["db_source"].clone(),
+                "snapshot_db": readback["snapshot_db"].clone(),
                 "muted": readback["muted"],
                 "applied_block": receipt["applied_block"],
                 "idempotent": receipt["idempotent"],
@@ -509,11 +659,13 @@ pub fn restore_once(state: &DaemonState) -> Option<String> {
     let LinkSnapshot::Socket { status, .. } = state.host_link().status_snapshot() else {
         return None;
     };
-    let Some(reported) = status.get("master_volume_db").and_then(Value::as_f64) else {
+    // 比的是**当前生效值**（快照慢一拍时用 rt-host 已受理的值），否则引擎刚重启/刚下发完的那
+    // 一轮会拿旧快照再推一遍（幂等但白刷控制通道与发布）。
+    let Some(reported) = readback_db(&status).db else {
         // 旧 rt-host 不报这个字段：没有回读就没有“恢复”的依据，不猜。
         return None;
     };
-    if (reported as f32 - persisted).abs() <= 0.05 {
+    if (reported as f32 - persisted).abs() <= READBACK_TOLERANCE_DB {
         return None;
     }
     match state
@@ -582,6 +734,83 @@ mod tests {
         // 3) 回读拿不到（旧 rt-host / 链路不可用）：不算跟上，PUT 会等到超时后如实返回 null。
         assert!(!readback_matches(&json!({ "db": null }), Some(-6.0), None));
         assert!(!readback_matches(&json!({}), None, Some(true)));
+    }
+
+    #[test]
+    fn readback_reports_the_acknowledged_value_while_the_published_snapshot_lags() {
+        // 真机上 PUT -12 之后、下一个发布周期之前：快照还是 0 dB，已受理的是 -12 dB。
+        let lagging = json!({
+            "master_volume_db": 0.0,
+            "master_volume_requested_db": -12.0,
+        });
+        assert_eq!(
+            readback_db(&lagging),
+            VolumeDbReadback {
+                db: Some(-12.0),
+                source: Some(DB_SOURCE_ACKNOWLEDGED),
+                snapshot_db: Some(0.0),
+            }
+        );
+        // 快照跟上：回读就是快照值，不再标 acknowledged。
+        let caught_up = json!({ "master_volume_db": -12.0, "master_volume_requested_db": -12.0 });
+        assert_eq!(
+            readback_db(&caught_up),
+            VolumeDbReadback {
+                db: Some(-12.0),
+                source: Some(DB_SOURCE_SNAPSHOT),
+                snapshot_db: Some(-12.0),
+            }
+        );
+        // f32 往返的表示误差不算“慢一拍”。
+        let same = json!({ "master_volume_db": -6.0, "master_volume_requested_db": -6.000_000_2 });
+        assert_eq!(readback_db(&same).source, Some(DB_SOURCE_SNAPSHOT));
+        assert_eq!(readback_db(&same).db, Some(-6.0));
+    }
+
+    #[test]
+    fn readback_never_fabricates_a_value_it_cannot_read() {
+        // 旧 rt-host 只报快照值：用它（行为与修复前一致）。
+        let only_applied = json!({ "master_volume_db": -6.0 });
+        assert_eq!(readback_db(&only_applied).db, Some(-6.0));
+        assert_eq!(readback_db(&only_applied).source, Some(DB_SOURCE_SNAPSHOT));
+        assert_eq!(readback_db(&only_applied).snapshot_db, Some(-6.0));
+        // 没有已生效值：null（requested 只是“已受理”，不拿它冒充当前值）。
+        let only_requested = json!({ "master_volume_requested_db": -6.0 });
+        assert_eq!(readback_db(&only_requested).db, None);
+        assert_eq!(readback_db(&only_requested).source, None);
+        assert_eq!(readback_db(&only_requested).snapshot_db, None);
+        assert_eq!(readback_db(&json!({})).db, None);
+        // 首个快照发布前的显式 null 也是“读不到”，不是 0 dB。
+        let nulls = json!({ "master_volume_db": null, "master_volume_requested_db": null });
+        assert_eq!(readback_db(&nulls).db, None);
+    }
+
+    #[test]
+    fn put_readback_falls_back_to_the_receipt_when_the_snapshot_has_not_caught_up() {
+        // 快照还停在 0 dB，但回执已受理 -12 dB：PUT 结果必须是 -12（来源 acknowledged），不是 0。
+        let lagging = json!({ "db": 0.0, "db_source": DB_SOURCE_SNAPSHOT });
+        let receipt = json!({ "db": -12.0, "applied_block": 4322 });
+        assert_eq!(
+            acknowledged_put_db(&lagging, &receipt, -12.0),
+            (json!(-12.0), json!(DB_SOURCE_ACKNOWLEDGED))
+        );
+        // 回读已跟上目标：用回读值（来源原样带出）。
+        let caught_up = json!({ "db": -12.0, "db_source": DB_SOURCE_SNAPSHOT });
+        assert_eq!(
+            acknowledged_put_db(&caught_up, &receipt, -12.0),
+            (json!(-12.0), json!(DB_SOURCE_SNAPSHOT))
+        );
+        // 回读是 null（链路断了/旧 rt-host）：保持 null，由调用方带原因，不拿回执冒充回读。
+        let unavailable = json!({ "db": null, "db_source": null });
+        assert_eq!(
+            acknowledged_put_db(&unavailable, &receipt, -12.0),
+            (Value::Null, Value::Null)
+        );
+        // 回执形状异常（没有 db）：保持回读值，不猜。
+        assert_eq!(
+            acknowledged_put_db(&lagging, &json!({}), -12.0),
+            (json!(0.0), json!(DB_SOURCE_SNAPSHOT))
+        );
     }
 
     #[test]

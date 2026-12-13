@@ -514,8 +514,8 @@ CueMix/控制面写入只允许 4 类用途：①切采样率；②切光口模�
 
 | 方法 | 路径 | 请求 | 成功响应 |
 |---|---|---|---|
-| GET | `/api/volume` | — | **恒 200**：`{ok, db, muted, applied_block, available, reason, source, persisted_db, reasons}` |
-| PUT | `/api/volume` | `{db:number}` **或** `{muted:boolean}`（二选一；两者都给 400） | `{ok, op, receipt:{...}, db, muted, applied_block, idempotent, available, reason, source, persisted, persist_reason, persisted_db}` |
+| GET | `/api/volume` | — | **恒 200**：`{ok, db, db_source, snapshot_db, muted, applied_block, available, reason, source, persisted_db, reasons}` |
+| PUT | `/api/volume` | `{db:number}` **或** `{muted:boolean}`（二选一；两者都给 400） | `{ok, op, receipt:{...}, db, db_source, snapshot_db, muted, applied_block, idempotent, available, reason, source, persisted, persist_reason, persisted_db}` |
 
 - **范围 −60…0 dB，上限恒为 0**：软件内只减不增，任何路径都不得产生 >0 dB 的总增益；
   `db > 0` 或 `db < -60` → **400 `bad_request`**，`details.field="db"`、`details.range_db=[-60,0]`、
@@ -539,9 +539,14 @@ CueMix/控制面写入只允许 4 类用途：①切采样率；②切光口模�
   非空 `reason` 与 `reasons.*`。`persisted_db` 是 daemon 侧持久设置（显式分开，别和回读混成一个数）。
 - `PUT` 在 `KHAEN_RT_TARGET=process` 下 **503 `host_link_unsupported`** + 具体原因（不假成功）；
   控制通道不可用 **503 `host_link_unavailable`**；rt-host 业务错误原样转发（稳定码 + message）。
-- `PUT` 成功后返回的 `db`/`muted` 是**真回读**：块边界生效 + 快照按块发布，回读可能滞后几十毫秒，
-  所以 daemon 有界等待（最多约 6 × 25 ms）到回读等于目标值再返回；超时也返回最后一次真回读
-  （`receipt` 里始终有已受理的目标值与 `applied_block`），**不把请求原样回显冒充回读**。
+- **`db` 是「当前生效值」，不是「上一块发布的快照值」**（T59）：rt-host 的 `status` 读的是块线程
+  发布的快照，而控制命令的「立即发布」发生在块边界 apply **之前**，所以命令刚受理时快照还停在上一块
+  （`master_volume_db` 旧值、`master_volume_requested_db` 已是本次值）。daemon 回读规则：两字段都报且
+  不同 → 取 `requested` 并标 `db_source="acknowledged"`；相同或只有快照字段 → 取快照并标
+  `db_source="snapshot"`；**只有 requested 没有 snapshot 时给 null**（不拿受理值冒充生效值）。
+  `snapshot_db` 如实给出快照里的值，便于审计两者差异；`db_source`/`snapshot_db` 在拿不到回读时恒 `null`。
+- `PUT` 成功后返回的 `db`/`muted` 是**真回读**（同上规则），`receipt` 里始终有已受理的目标值与
+  `applied_block`；回读仍是旧值时用回执兜底并保持 `db_source` 标注，**不把请求原样回显冒充回读**。
 - `GET/PUT` 的 `source` 为 `rt-host` 或 `daemon-process`（后者恒 `available:false`）。
 - 端点不碰设备、不出声：只改数字域增益。
 ## plan_watch（0.2.12 起 `/api/status` 的加法字段）
