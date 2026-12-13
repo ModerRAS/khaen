@@ -19,8 +19,25 @@
  *   - 控件若被门控禁用，记为 `disabled`（附原因）而不是静默跳过；
  *   - 控件找不到 → **FAIL**（说明接线断了）。
  */
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 import { collectConsole, gotoPage, newContext, shot, writeResult } from '../lib/run'
+
+/**
+ * T367：路由预设现在**总是**先弹确认框（有草稿说会丢几项，没草稿说会立刻写入并生效）。
+ * E2E 要像用户一样把确认框点掉，否则「没发出写请求」会被判成写路径没接线。
+ * 返回是否真的弹出了确认框（没弹 = 契约变了，调用方应当报错）。
+ */
+async function acceptPresetConfirm(page: Page): Promise<boolean> {
+  const confirmButton = page.locator('.el-message-box__btns button.el-button--primary').first()
+  try {
+    await confirmButton.waitFor({ state: 'visible', timeout: 3000 })
+  } catch {
+    return false
+  }
+  await confirmButton.click({ timeout: 3000 })
+  return true
+}
+
 
 const BASE_URL = process.env.KHAEN_E2E_BASE_URL ?? 'http://127.0.0.1:' + (process.env.KHAEN_E2E_PORT ?? 8799)
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
@@ -222,6 +239,9 @@ const CASES: CaseSpec[] = [
     run: async (page) => {
       const button = page.locator('.app-content button', { hasText: '中置并入' }).first()
       await button.click({ timeout: 5000 })
+      // T367：预设总是先确认（这也是判据的一部分：不能一点就改整机路由）
+      const confirmed = await acceptPresetConfirm(page)
+      if (!confirmed) throw new Error('CONTROL_DISABLED: 点预设没有弹出确认框（T367 契约变了）')
     }
   },
   {
@@ -234,6 +254,7 @@ const CASES: CaseSpec[] = [
       const preset = page.locator('.app-content button', { hasText: '中置并入' }).first()
       if ((await preset.count()) > 0) {
         await preset.click({ timeout: 5000 }).catch(() => undefined)
+        await acceptPresetConfirm(page)
         await page.waitForTimeout(600)
       }
       const apply = page.locator('.app-content button', { hasText: '应用' }).last()
