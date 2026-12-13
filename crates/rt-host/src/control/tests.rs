@@ -105,6 +105,75 @@ fn prepare_commit_identity(harness: &mut Harness) -> Value {
     committed
 }
 
+/// 读一次 status（快照取数的默认入口）。
+fn read_status(harness: &mut Harness) -> Value {
+    harness.call_json(&json!({"op": "status"}))
+}
+
+/// 快照写者竞态的有界重试上限：正常一次就收敛（同一条命令块线程只写一份快照）。
+const SNAPSHOT_RETRIES: usize = 8;
+
+/// 反复取值直到满足 `expected`；每轮不满足就重发一份本测试线程的快照。
+///
+/// # 为什么需要它（快照槽有两个写者）
+///
+/// 写者一是本测试线程（`run_blocks` 末尾的 `publish` / 显式 `Harness::publish`），二是夹具里的
+/// 假块线程（每条命令执行后发布一份）。块线程那份是在目标锁内采集的——**命令执行完、块边界
+/// 之前**——却在放锁之后才写进快照槽（见 `test_support.rs` 的假块线程循环：`capture_snapshot`
+/// 在锁内，写槽在锁外）。因此 status 可能读到两个方向上的旧值：
+/// - 命令刚受理时块线程还没发布 → 读到上一条命令之前的快照（`requested_db` 之类还是旧值）；
+/// - 本测试 `publish` 之后块线程那份后落地 → status 被打回命令/块边界之前
+///   （`actual_version=null`、`switch_pending=true`、`mute`/总音量还是旧值）。
+///
+/// CI run 49107290966 的偶发红就是第二种（`left: Null, right: Number(1)`）；块线程自身的换图
+/// 语义没有坏（`crates/host/src/engine.rs` 的 `SlotEngine::run_block`：块边界换图、本块从头用新图）。
+///
+/// # 为什么这样收敛是确定的
+///
+/// `Harness::publish` 按当前目标状态重新采集（块线程唯一的真源），重发一次就能覆盖任何后落地的
+/// 旧快照；而读到旧快照本身说明块线程那次写已经落地（每条命令它只写一次），所以重发之后的下一次
+/// 读一定是最新的。这里没有 sleep，也不是「跑到碰巧对上」：`expected` 不满足只可能来自旧快照，
+/// 或者真的没生效——后者会在重试用尽后带着整份响应报出来，而不是抛一个 left/right 断言。
+fn fetch_until(
+    harness: &mut Harness,
+    mut fetch: impl FnMut(&mut Harness) -> Value,
+    expected: impl Fn(&Value) -> bool,
+) -> Value {
+    let mut value = fetch(harness);
+    for _ in 0..SNAPSHOT_RETRIES {
+        if expected(&value) {
+            return value;
+        }
+        harness.publish();
+        value = fetch(harness);
+    }
+    assert!(
+        expected(&value),
+        "the fixture never published the expected runtime state after {SNAPSHOT_RETRIES} republish(es): {value}"
+    );
+    value
+}
+
+/// 读一个由块线程快照派生的 op（如 `coeff` 的版本字段）直到 `expected` 满足（竞态见 [`fetch_until`]）。
+fn call_until(harness: &mut Harness, request: &Value, expected: impl Fn(&Value) -> bool) -> Value {
+    fetch_until(harness, |harness| harness.call_json(request), expected)
+}
+
+/// 跑一块再读 status（`fetch` 让 Unix socket 这类异步取数也能用同一套收敛）。
+fn run_block_then_status_with(
+    harness: &mut Harness,
+    fetch: impl FnMut(&mut Harness) -> Value,
+    expected: impl Fn(&Value) -> bool,
+) -> Value {
+    harness.run_blocks(1);
+    fetch_until(harness, fetch, expected)
+}
+
+/// 跑一块再读 status：`expected` 用来确认取到的是「块边界之后」发布的快照（通常是块号）。
+fn run_block_then_status(harness: &mut Harness, expected: impl Fn(&Value) -> bool) -> Value {
+    run_block_then_status_with(harness, read_status, expected)
+}
+
 // ===========================================================================
 // 协议层：错误码与能力上报
 // ===========================================================================
@@ -289,8 +358,7 @@ fn mute_takes_effect_at_block_boundary_and_is_idempotent() {
     assert_eq!(status["mute"], json!(false));
     assert_eq!(status["blocks"], json!(0));
 
-    harness.run_blocks(1);
-    let status = harness.call_json(&json!({"op": "status"}));
+    let status = run_block_then_status(&mut harness, |status| status["blocks"] == json!(1));
     assert_eq!(status["mute"], json!(true));
     assert_eq!(status["silent"], json!(true));
     assert_eq!(status["blocks"], json!(1));
@@ -303,8 +371,7 @@ fn mute_takes_effect_at_block_boundary_and_is_idempotent() {
     assert_ok(&unmute);
     assert_eq!(unmute["idempotent"], json!(false));
     assert_eq!(unmute["applied_block"], json!(2));
-    harness.run_blocks(1);
-    let status = harness.call_json(&json!({"op": "status"}));
+    let status = run_block_then_status(&mut harness, |status| status["blocks"] == json!(2));
     assert_eq!(status["mute"], json!(false));
 }
 
@@ -330,13 +397,14 @@ fn master_volume_takes_effect_at_block_boundary_and_reads_back() {
     assert_eq!(receipt["limit_db"], json!(0.0));
     assert_eq!(receipt["mute_floor_db"], json!(-60.0));
 
-    // 块边界前：状态诚实地还是旧值。
-    let status = harness.call_json(&json!({"op": "status"}));
+    // 块边界前：状态诚实地还是旧值（requested 已经受理；这里等块线程把这份状态发布出来）。
+    let status = fetch_until(&mut harness, read_status, |status| {
+        status["master_volume_requested_db"] == json!(-6.0)
+    });
     assert_eq!(status["master_volume_db"], json!(0.0));
     assert_eq!(status["master_volume_requested_db"], json!(-6.0));
 
-    harness.run_blocks(1);
-    let status = harness.call_json(&json!({"op": "status"}));
+    let status = run_block_then_status(&mut harness, |status| status["blocks"] == json!(1));
     assert_eq!(status["master_volume_db"], json!(-6.0));
     assert_eq!(status["master_volume_applied_block"], json!(1));
     let gain = status["master_volume_gain"].as_f64().expect("gain");
@@ -352,8 +420,7 @@ fn master_volume_takes_effect_at_block_boundary_and_reads_back() {
     // −60 dB = 静音（0 增益）；0 dB 回来仍是 0 dB。
     let floor = harness.call_json(&json!({"op": "master_volume", "db": -60.0}));
     assert_ok(&floor);
-    harness.run_blocks(1);
-    let status = harness.call_json(&json!({"op": "status"}));
+    let status = run_block_then_status(&mut harness, |status| status["blocks"] == json!(2));
     assert_eq!(status["master_volume_db"], json!(-60.0));
     assert_eq!(status["master_volume_gain"], json!(0.0));
     assert_eq!(status["master_volume_silent"], json!(true));
@@ -405,19 +472,16 @@ fn master_volume_and_mute_are_independent() {
 
     assert_ok(&harness.call_json(&json!({"op": "master_volume", "db": -12.0})));
     assert_ok(&harness.call_json(&json!({"op": "mute", "mute": true})));
-    harness.run_blocks(1);
-    let status = harness.call_json(&json!({"op": "status"}));
+    let status = run_block_then_status(&mut harness, |status| status["blocks"] == json!(1));
     assert_eq!(status["mute"], json!(true));
     assert_eq!(status["master_volume_db"], json!(-12.0));
     // 解除静音不会改动总音量，反之亦然。
     assert_ok(&harness.call_json(&json!({"op": "mute", "mute": false})));
-    harness.run_blocks(1);
-    let status = harness.call_json(&json!({"op": "status"}));
+    let status = run_block_then_status(&mut harness, |status| status["blocks"] == json!(2));
     assert_eq!(status["mute"], json!(false));
     assert_eq!(status["master_volume_db"], json!(-12.0));
     assert_ok(&harness.call_json(&json!({"op": "master_volume", "db": 0.0})));
-    harness.run_blocks(1);
-    let status = harness.call_json(&json!({"op": "status"}));
+    let status = run_block_then_status(&mut harness, |status| status["blocks"] == json!(3));
     assert_eq!(status["master_volume_db"], json!(0.0));
     assert_eq!(status["mute"], json!(false));
 }
@@ -445,8 +509,7 @@ fn mode_surface_switches_output_enable_at_block_boundary() {
     assert_ok(&committed);
     assert_eq!(committed["changed"], json!(true));
     assert_eq!(committed["applied_block"], json!(1));
-    harness.run_blocks(1);
-    let status = harness.call_json(&json!({"op": "status"}));
+    let status = run_block_then_status(&mut harness, |status| status["blocks"] == json!(1));
     assert_eq!(status["mode"], json!("off"));
     assert_eq!(status["mute"], json!(true));
 
@@ -460,8 +523,7 @@ fn mode_surface_switches_output_enable_at_block_boundary() {
     assert_eq!(prepared["changed"], json!(true));
     let committed = commit_token(&mut harness, &text(&prepared));
     assert_eq!(committed["applied_block"], json!(2));
-    harness.run_blocks(1);
-    let status = harness.call_json(&json!({"op": "status"}));
+    let status = run_block_then_status(&mut harness, |status| status["blocks"] == json!(2));
     assert_eq!(status["mode"], json!("aes67"));
     assert_eq!(status["mute"], json!(false));
 
@@ -521,16 +583,16 @@ fn prepare_then_commit_switches_graph_at_block_boundary() {
     assert_eq!(committed["graph_id"], prepared["graph_id"]);
 
     // 块边界前：图还没生效（status 如实报 null + switch_pending；readback 说明还没有已生效方案）。
-    harness.publish();
-    let status = harness.call_json(&json!({"op": "status"}));
+    let status = fetch_until(&mut harness, read_status, |status| {
+        status["switch_pending"] == json!(true)
+    });
     assert_eq!(status["actual_version"], Value::Null);
     assert_eq!(status["switch_pending"], json!(true));
     assert_eq!(status["readback"]["available"], json!(true));
     assert_eq!(status["readback"]["source"], json!("base_plan"));
 
-    // 跑一块 -> 图在本块入口生效。
-    harness.run_blocks(1);
-    let status = harness.call_json(&json!({"op": "status"}));
+    // 跑一块 -> 图在本块入口生效（status 必须来自块边界之后发布的快照，见 fetch_until）。
+    let status = run_block_then_status(&mut harness, |status| status["blocks"] == json!(1));
     assert_eq!(status["actual_version"], json!(1));
     assert_eq!(status["graph_id"], json!(plan.graph_id_hex()));
     assert_eq!(status["epoch"], json!(1));
@@ -570,14 +632,59 @@ fn prepare_then_commit_switches_graph_at_block_boundary() {
         "readback must not copy FIR coeffs"
     );
 
-    // coeff 报真实版本与可回滚列表。
-    let coeff = harness.call_json(&json!({"op": "coeff"}));
+    // coeff 报真实版本与可回滚列表（版本字段来自块线程快照：同样等它发布出来）。
+    let coeff = call_until(&mut harness, &json!({"op": "coeff"}), |coeff| {
+        coeff["version"] == json!(1)
+    });
     assert_ok(&coeff);
     assert_eq!(coeff["version"], json!(1));
     assert_eq!(coeff["last_good_version"], json!(1));
     assert_eq!(coeff["graph_id"], json!(plan.graph_id_hex()));
     assert_eq!(coeff["applied_block"], json!(1));
     assert_eq!(coeff["available_versions"], json!([1]));
+}
+
+#[test]
+fn block_boundary_status_recovers_from_a_late_stale_snapshot() {
+    // CI run 49107290966 的失败模式：假块线程在 commit 之后写的那份「块边界前」快照后落地，
+    // status 于是回到 actual_version=null / switch_pending=true。这里让第一次取数就返回这样
+    // 一份旧快照，验证 fetch_until 会重发本测试的快照、拿到块边界之后的状态，而不是把这个
+    // 竞态丢给断言（本文件里只要断言的是块线程发布的状态，都走同一套收敛）。
+    let mut harness = Harness::new();
+    let plan = identity_plan();
+    let bytes = encode_plan(&plan);
+    let file = TempPlan::new("late-stale-snapshot", &bytes);
+    harness.publish();
+    let prepared = prepare_plan(&mut harness, file.path(), &file.sha256());
+    assert_ok(&prepared);
+    let committed = commit_token(&mut harness, &text(&prepared));
+    assert_ok(&committed);
+
+    // 块线程那份快照的内容：图只 stage 了、还没到块边界（switch_pending 为真）。
+    let stale = fetch_until(&mut harness, read_status, |status| {
+        status["switch_pending"] == json!(true)
+    });
+    assert_eq!(stale["actual_version"], Value::Null);
+    assert_eq!(stale["switch_pending"], json!(true));
+
+    let mut served = 0;
+    let status = run_block_then_status_with(
+        &mut harness,
+        |harness: &mut Harness| {
+            served += 1;
+            // 第一次取数模拟「块线程那份旧快照后落地」。
+            if served == 1 {
+                stale.clone()
+            } else {
+                read_status(harness)
+            }
+        },
+        |status| status["blocks"] == json!(1),
+    );
+    assert_eq!(status["actual_version"], json!(1));
+    assert_eq!(status["graph_id"], json!(plan.graph_id_hex()));
+    assert_eq!(status["switch_pending"], json!(false));
+    assert_eq!(status["blocks"], json!(1));
 }
 
 #[test]
@@ -812,8 +919,10 @@ fn surface_volume_patch_applies_gain_at_block_boundary() {
         "volume patch must scale lane 0 by 0.5, got {}",
         output[0]
     );
-    harness.publish();
-    let status = harness.call_json(&json!({"op": "status"}));
+    // 两块已由 run_block_input 跑过（块号 3）：等块线程那份快照之后，再读块边界之后的状态。
+    let status = fetch_until(&mut harness, read_status, |status| {
+        status["blocks"] == json!(3)
+    });
     assert_eq!(status["actual_version"], json!(2));
     assert_eq!(status["blocks"], json!(3));
 
@@ -937,8 +1046,7 @@ fn rollback_requires_history_and_rolls_forward_with_a_new_version() {
     let committed = commit_token(&mut harness, &text(&rolled));
     assert_ok(&committed);
     assert_eq!(committed["version"], json!(3));
-    harness.run_blocks(1);
-    let status = harness.call_json(&json!({"op": "status"}));
+    let status = run_block_then_status(&mut harness, |status| status["blocks"] == json!(3));
     assert_eq!(status["actual_version"], json!(3));
     assert_eq!(status["graph_id"], json!(v1_graph));
     let coeff = harness.call_json(&json!({"op": "coeff"}));
@@ -1053,8 +1161,7 @@ fn format_noop_and_control_plane_only_change_are_honest() {
     let prepared = prepare_plan(&mut harness, file.path(), &file.sha256());
     assert_ok(&prepared);
     assert_ok(&commit_token(&mut harness, &text(&prepared)));
-    harness.run_blocks(1);
-    let status = harness.call_json(&json!({"op": "status"}));
+    let status = run_block_then_status(&mut harness, |status| status["blocks"] == json!(1));
     // 版本号单调递增、不复用：两次 format commit 已消耗版本 1/2，这份方案是版本 3。
     assert_eq!(status["actual_version"], json!(3));
 }
@@ -1443,10 +1550,17 @@ fn unix_socket_end_to_end_status_mute_prepare_commit() {
     assert_eq!(committed["version"], json!(1));
 
     // 块线程侧（本测试的假块线程）跑一块，图在块边界生效。
-    harness.run_blocks(1);
-    let status = call(json!({"op": "status"}));
+    // status 必须来自「块边界之后」发布的快照：假块线程命令后那份「块边界前」的快照可能后落地，
+    // 把 status 打回块边界前（见 fetch_until 的竞态说明）——
+    // 所以这里跑到生效可见为止，并断言块号推进与生效版本的关系。
+    let status = run_block_then_status_with(
+        &mut harness,
+        |_: &mut Harness| call(json!({"op": "status"})),
+        |status| status["blocks"] == json!(1),
+    );
     assert_eq!(status["actual_version"], json!(1));
     assert_eq!(status["graph_id"], json!(plan.graph_id_hex()));
+    assert_eq!(status["switch_pending"], json!(false));
     assert_eq!(status["blocks"], json!(1));
     assert_eq!(status["mute"], json!(true));
 
