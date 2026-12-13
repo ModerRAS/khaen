@@ -343,7 +343,9 @@ export async function auditPage(page: Page, keyElements: KeyElementSpec[], path:
           const truncatedX = clipsX && node.scrollWidth > node.clientWidth + 1 && node.clientWidth > 0
           const truncatedY = clipsY && node.scrollHeight > node.clientHeight + 1 && node.clientHeight > 0
           const hasContent = (node.textContent ?? '').trim().length > 0 || style.borderTopWidth !== '0px'
-          const zeroHeight = hasContent && r.height === 0
+          // T49：折叠 <details> 里的内容不参与布局（rect 全 0），那不是"被压成 0 高"。
+          // 判据只对"真的被渲染出来、宽度有占位但高度为 0"的元素生效，否则折叠面板里的表格行会被误报。
+          const zeroHeight = hasContent && r.width > 0 && r.height === 0 && visible
 
           // 遮挡：取中心点，命中必须是自己或后代。
           //
@@ -638,4 +640,187 @@ export function summarizeAudit(audit: PageAudit): string {
   const kinds = new Map<string, number>()
   for (const failure of audit.failures) kinds.set(failure.kind, (kinds.get(failure.kind) ?? 0) + 1)
   return 'FAIL ' + Array.from(kinds.entries()).map(([k, n]) => k + 'x' + n).join(' ') + skipped
+}
+/* ------------------------------------------------------------------ 布局质量门禁 */
+/**
+ * 布局质量的通用判据（T49 用户复盘后固化，所有页面都能用，不只 AES67）。
+ *
+ * 背景：用户手机上看到 AES67 页被压成"一字一行"、一屏只看到半张表，而旧 E2E 判据
+ * （元素存在 / 无 console error / 不横向溢出）**一条都抓不到**——因为旧栈里那页根本没数据，
+ * 长文本从来没被渲染过。所以这里补三条：页面高度（几屏）、一字一行的文本元素、正文长英文段落。
+ *
+ * 纪律：阈值不按页面放宽；要过就改布局，不是改判据。
+ */
+export interface VerticalTextHit {
+  tag: string
+  cls: string
+  width: number
+  height: number
+  lines: number
+  text: string
+}
+
+export interface LayoutQuality {
+  pageHeight: number
+  viewportHeight: number
+  /** 页面高度 / 视口高度（"几屏"）。 */
+  screens: number
+  /** document.scrollWidth - clientWidth（>1 即横向滚动）。 */
+  overflowX: number
+  /**
+   * 「一字一行」候选：有自有文本、可见、宽度 < 60px 且行数 > 3 的元素。
+   * 中文被挤到一列宽时就是这个形态（用户截图里的「调/整/次/数」）。
+   */
+  verticalTextElements: VerticalTextHit[]
+  /**
+   * 正文里的长英文段落：连续 6 个及以上空格分隔的英文单词。
+   * 后端内部原因原文（例如 PTP/alignment 的英文诊断）不许出现在正文，只许进折叠详情。
+   */
+  asciiParagraphs: string[]
+  /** 可见表格单元格的最小文本宽度（px；页面没有表格 = null）。 */
+  minCellTextWidth: number | null
+}
+
+/** 在浏览器里实测布局质量（不修改页面、不滚动页面）。 */
+export async function auditLayoutQuality(page: Page): Promise<LayoutQuality> {
+  return await page.evaluate(() => {
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    const doc = document.documentElement
+    const vertical: VerticalTextHit[] = []
+
+    const isVisible = (node: Element): boolean => {
+      const anyNode = node as Element & {
+        checkVisibility?: (opts?: { checkOpacity?: boolean; checkVisibilityCSS?: boolean }) => boolean
+      }
+      if (typeof anyNode.checkVisibility === 'function') {
+        try {
+          if (!anyNode.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false
+        } catch {
+          // 老引擎：退化为手写判断
+        }
+      }
+      const style = window.getComputedStyle(node)
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false
+      const rect = node.getBoundingClientRect()
+      return rect.width > 0 && rect.height > 0
+    }
+
+    const describe = (node: Element): string =>
+      node.tagName.toLowerCase() +
+      (node.id.length > 0 ? '#' + node.id : '') +
+      (typeof node.className === 'string' && node.className.trim().length > 0 ? '.' + node.className.trim().split(/\s+/).slice(0, 3).join('.') : '')
+
+    // 一字一行：只统计"自己直接持有文本节点"的元素，避免把整个容器算进去。
+    for (const node of Array.from(document.body.querySelectorAll('*'))) {
+      const ownText = Array.from(node.childNodes)
+        .filter((child) => child.nodeType === 3)
+        .map((child) => (child.textContent ?? '').trim())
+        .join('')
+        .trim()
+      if (ownText.length < 4) continue
+      if (!isVisible(node)) continue
+      const rect = node.getBoundingClientRect()
+      const style = window.getComputedStyle(node)
+      const fontSize = Number.parseFloat(style.fontSize) || 14
+      const lineHeight = Number.parseFloat(style.lineHeight) || fontSize * 1.4
+      const lines = lineHeight > 0 ? rect.height / lineHeight : 0
+      if (rect.width < 60 && lines > 3) {
+        vertical.push({
+          tag: node.tagName,
+          cls: describe(node),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+          lines: Math.round(lines * 10) / 10,
+          text: ownText.slice(0, 40)
+        })
+      }
+    }
+
+    // 正文长英文段落：innerText 只包含**可见**文本（折叠的 details 内容不算），
+    // 所以"原文只允许出现在折叠详情里"这条要求正好由这条判据守着。
+    const bodyText = (document.body.innerText ?? '').replace(/\s+/g, ' ')
+    const paragraphs: string[] = []
+    const word = "[A-Za-z][A-Za-z'-]*"
+    const paragraphRe = new RegExp(word + "(?:\\s+" + word + "){5,}", "g")
+    for (const match of bodyText.matchAll(paragraphRe)) {
+      paragraphs.push(match[0].slice(0, 120))
+    }
+
+    // 表格单元格文本最小宽度（本判据只对"单元格里的文本"负责，不是列宽）。
+    let minCellTextWidth: number | null = null
+    for (const cell of Array.from(document.querySelectorAll('.k-table td, .k-table th'))) {
+      if (!isVisible(cell)) continue
+      const rect = cell.getBoundingClientRect()
+      if (rect.width <= 0) continue
+      minCellTextWidth = minCellTextWidth === null ? rect.width : Math.min(minCellTextWidth, rect.width)
+    }
+
+    // 外壳是「固定高 + main.app-main 自己滚」：document.scrollHeight 恒等于视口高度，
+    // 直接量它会得出"所有页面都只有 1 屏"的假绿。内容高度要量真正的滚动容器。
+    const scroller = document.querySelector('main.app-main') as HTMLElement | null
+    const contentHeight = Math.max(doc.scrollHeight, scroller === null ? 0 : scroller.scrollHeight)
+    const contentOverflowX =
+      doc.scrollWidth - doc.clientWidth + (scroller === null ? 0 : Math.max(0, scroller.scrollWidth - scroller.clientWidth))
+
+    return {
+      pageHeight: contentHeight,
+      viewportHeight: vh,
+      screens: Math.round((contentHeight / vh) * 10) / 10,
+      overflowX: contentOverflowX,
+      verticalTextElements: vertical,
+      asciiParagraphs: paragraphs,
+      minCellTextWidth: minCellTextWidth === null ? null : Math.round(minCellTextWidth * 10) / 10
+    } satisfies LayoutQuality
+  })
+}
+
+/** 布局质量判据的阈值（所有页面共用；页面要过就改布局）。 */
+export interface LayoutBudget {
+  /** 允许的最大页面高度（屏数）。 */
+  maxScreens: number
+  /** 允许的一字一行元素数（默认 0）。 */
+  maxVerticalText: number
+  /** 允许的正文长英文段落数（默认 0）。 */
+  maxAsciiParagraphs: number
+  /** 允许的横向溢出（px，默认 0：scrollWidth - clientWidth <= 1）。 */
+  maxOverflowX: number
+  /** 表格单元格文本的最小宽度（px；默认 60 = 用户判据）。 */
+  minCellWidth: number
+}
+
+export const DEFAULT_LAYOUT_BUDGET: LayoutBudget = {
+  maxScreens: 4,
+  maxVerticalText: 0,
+  maxAsciiParagraphs: 0,
+  maxOverflowX: 1,
+  minCellWidth: 60
+}
+
+/** 把实测结果按预算判成失败清单（空 = 通过）。 */
+export function layoutQualityFailures(quality: LayoutQuality, budget: Partial<LayoutBudget> = {}): string[] {
+  const limits = { ...DEFAULT_LAYOUT_BUDGET, ...budget }
+  const failures: string[] = []
+  if (quality.screens > limits.maxScreens) {
+    failures.push('页面高度 ' + quality.pageHeight + 'px = ' + quality.screens + ' 屏 > 上限 ' + limits.maxScreens + ' 屏')
+  }
+  if (quality.overflowX > limits.maxOverflowX) {
+    failures.push('横向滚动 scrollWidth-clientWidth=' + quality.overflowX + 'px > ' + limits.maxOverflowX)
+  }
+  if (quality.verticalTextElements.length > limits.maxVerticalText) {
+    failures.push(
+      '一字一行元素 ' + quality.verticalTextElements.length + ' 个（上限 ' + limits.maxVerticalText + '）：' +
+        quality.verticalTextElements.slice(0, 5).map((hit) => hit.cls + '(' + hit.width + 'x' + hit.height + ', ' + hit.lines + ' 行)').join(' | ')
+    )
+  }
+  if (quality.asciiParagraphs.length > limits.maxAsciiParagraphs) {
+    failures.push(
+      '正文长英文段落 ' + quality.asciiParagraphs.length + ' 段（上限 ' + limits.maxAsciiParagraphs + '）：' +
+        quality.asciiParagraphs.slice(0, 3).join(' || ')
+    )
+  }
+  if (quality.minCellTextWidth !== null && quality.minCellTextWidth < limits.minCellWidth) {
+    failures.push('表格单元格文本最小宽度 ' + quality.minCellTextWidth + 'px < ' + limits.minCellWidth + 'px')
+  }
+  return failures
 }

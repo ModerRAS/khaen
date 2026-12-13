@@ -13,6 +13,7 @@ import { ElMessage } from 'element-plus'
 import RefreshButton from '@/components/RefreshButton.vue'
 import RestartCard from '@/components/system/RestartCard.vue'
 import PasswordChangeCard from '@/components/system/PasswordChangeCard.vue'
+import UpdateCard from '@/components/system/UpdateCard.vue'
 import { systemInfoState, refreshSystemInfo } from '@/stores/system'
 import { statusState, refreshStatus } from '@/stores/status'
 import { ensureLimits, limitsState } from '@/stores/limits'
@@ -456,6 +457,9 @@ onMounted(() => {
       <p class="k-small k-dim">{{ t('sysV2.modeOffNote') }}</p>
       <p class="k-small k-dim">{{ t('sysV2.engineAudibleNote') }}</p>
     </section>
+
+    <!-- T48 一键自动更新：检查 / 一键更新 / 回滚；进度与错误全部来自 daemon。 -->
+    <UpdateCard />
 
     <section class="k-card">
       <div class="k-between">

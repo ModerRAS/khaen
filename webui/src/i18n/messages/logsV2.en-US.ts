@@ -13,7 +13,12 @@ const messages = {
     autoOn: 'auto refreshing (5s)',
     empty: 'no log lines (journalctl may need privileges, or the unit printed nothing)',
     unavailable: 'logs unavailable',
-    count: 'showing {count} / {total} lines'
+    count: 'showing {count} / {total} lines',
+    // T49: the AES67 page links here with ?q=khaen-aes67-adapt; minimal keyword filter.
+    queryLabel: 'Keyword',
+    queryPlaceholder: 'filter by keyword (e.g. khaen-aes67-adapt)',
+    queryClear: 'clear',
+    queryActive: 'filtered by "{q}"'
   }
 }
 

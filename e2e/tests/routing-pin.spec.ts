@@ -62,6 +62,10 @@ for (const viewport of VIEWPORTS) {
   test(`[routing-pin] ${viewport.id} 横向滚动 ${viewport.ratio} ${viewport.orientation}`, async ({ browser }, testInfo) => {
     const engine = testInfo.project.name
     test.skip(PHASE2_ENGINES.includes(engine) && !PHASE2_VIEWPORT_IDS.includes(viewport.id), engine + ' 只跑 Phase 2 代表性视口')
+    // T50：手机（<768px）不再渲染矩阵（改成「按输入/按输出」列表式连接编辑器），横向钉列行为只对
+    // **桌面矩阵**有意义。手机端的等价判据（不横向滚动、至少 8 个输入行、增/改/断全流程）在
+    // routing-mobile-edit.spec.ts；这里跳过是设计变化，不是放宽阈值。
+    test.skip(viewport.width < 768, '手机不渲染矩阵（T50：列表式连接编辑器；判据见 routing-mobile-edit.spec.ts）')
 
     const context = await newContext(browser, viewport.width, viewport.height, viewport.dpr, viewport.touch === true)
     await context.route('**/api/routing', async (route) => {

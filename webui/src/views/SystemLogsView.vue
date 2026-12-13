@@ -6,8 +6,9 @@
  * 过滤：daemon 只接受 unit/lines，输出**不带级别**；所以「warn / error」是按文本关键字过滤，
  *       页面上写明这一点，不让用户误以为是日志级别字段。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useRoute } from 'vue-router'
 import RefreshButton from '@/components/RefreshButton.vue'
 import {
   refreshSystemLogs,
@@ -21,19 +22,53 @@ import {
 import { LOG_LINE_OPTIONS, type LogUnit } from '@/api/system'
 
 const { t } = useI18n({ useScope: 'global' })
+const route = useRoute()
 const state = systemLogsState
 
 type Filter = 'all' | 'warn' | 'error'
 const filter = ref<Filter>('all')
 
+/**
+ * 自由关键字过滤（T49）：AES67 页的「查看日志」带 ?q=khaen-aes67-adapt 进来，
+ * 这里预填过滤框，用户落地就能看到那条 daemon 日志。查询参数只是预填，不锁死。
+ */
+function routeQuery(): string {
+  const value = route.query.q
+  if (typeof value === 'string') return value
+  if (Array.isArray(value) && typeof value[0] === 'string') return value[0]
+  return ''
+}
+
+const query = ref(routeQuery())
+
+watch(
+  () => route.query.q,
+  () => {
+    query.value = routeQuery()
+  }
+)
+
 const rawLines = computed<string[]>(() => state.data?.lines ?? [])
 
 /** 关键字过滤：只认行文本里出现 warn/error（大小写不敏感），不是日志级别。 */
-const lines = computed<string[]>(() => {
+const keyword = computed<string>(() => query.value.trim().toLowerCase())
+
+const levelLines = computed<string[]>(() => {
   if (filter.value === 'all') return rawLines.value
   const needle = filter.value
   return rawLines.value.filter((line) => line.toLowerCase().includes(needle))
 })
+
+/** 自由关键字（?q=）在级别过滤之后再筛一层；空关键字 = 不过滤。 */
+const lines = computed<string[]>(() => {
+  const needle = keyword.value
+  if (needle.length === 0) return levelLines.value
+  return levelLines.value.filter((line) => line.toLowerCase().includes(needle))
+})
+
+function clearQuery(): void {
+  query.value = ''
+}
 
 const unavailable = computed(() => state.phase === 'error' && state.error?.category === 'unavailable')
 const reason = computed(() => state.error?.reason ?? state.error?.detail ?? state.data?.reason ?? null)
@@ -98,6 +133,22 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <div class="k-row query-row" data-testid="log-query">
+        <label class="query-label" for="log-query-input">{{ t('logsV2.queryLabel') }}</label>
+        <input
+          id="log-query-input"
+          v-model="query"
+          class="query-input"
+          type="search"
+          data-testid="log-query-input"
+          :placeholder="t('logsV2.queryPlaceholder')"
+        />
+        <button v-if="keyword.length > 0" class="k-btn k-btn--sm ghost" type="button" data-testid="log-query-clear" @click="clearQuery">
+          {{ t('logsV2.queryClear') }}
+        </button>
+        <span v-if="keyword.length > 0" class="k-small k-dim" data-testid="log-query-active">{{ t('logsV2.queryActive', { q: query.trim() }) }}</span>
+      </div>
+
       <p class="k-small k-dim">{{ t('logsV2.filterNote') }}</p>
 
       <p v-if="unavailable" class="k-small warn">
@@ -140,6 +191,13 @@ h3 { margin: 0; font-size: 15px; }
 .log-line {
   font-family: var(--khaen-font-mono); font-size: 12px; line-height: 1.6;
   color: var(--khaen-text-secondary); white-space: pre-wrap; word-break: break-all;
+}
+.query-row { gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+.query-label { font-size: 12px; color: var(--khaen-text-secondary); }
+.query-input {
+  flex: 1 1 220px; min-width: 160px; max-width: 420px;
+  padding: 6px 10px; border-radius: 8px; border: 1px solid var(--khaen-border);
+  background: var(--khaen-bg); color: var(--khaen-text); font-size: 13px;
 }
 .footer { margin-top: 10px; }
 .warn { color: var(--khaen-warning); }

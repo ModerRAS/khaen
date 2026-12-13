@@ -158,7 +158,26 @@ for (const vp of VIEWPORTS) {
           id: 'no-input-buffers',
           mutate: async () => {
             await page.route('**/api/aes67/input-buffers', async (route) => {
-              await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, available: false, buffers: [] }) })
+              // T49：按 khaen-aes67-input-buffers/v1 的真实退化形状造（页面只显示中文短句，
+              // 后端原文进「诊断」折叠；旧的 {ok,available,buffers} 形状会让解析器报 schema 错误）。
+              await route.fulfill({
+                status: 200,
+                contentType: 'application/json',
+                body: JSON.stringify({
+                  schema: 'khaen-aes67-input-buffers/v1',
+                  available: false,
+                  source: null,
+                  path: '',
+                  status_at: null,
+                  status_age_ms: null,
+                  stale_after_ms: 30000,
+                  input_mode: null,
+                  reason: 'the rt-host status file does not report input_buffers',
+                  streams_reason: null,
+                  streams: [],
+                  reasons: {}
+                })
+              })
             })
           }
         },

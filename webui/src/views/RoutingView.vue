@@ -11,7 +11,7 @@
  * - PUT 是**整表替换**：提交时先 GET 全表再合并 delta，带 expected_version；409 自动重读重放；
  * - cells 是唯一事实：没有条目 = 没有路由，空表合法（全静音）。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ApiError } from '@/api/client'
@@ -21,7 +21,6 @@ import { refreshStatus, statusState } from '@/stores/status'
 import {
   applyRoutingPreset,
   fetchRouting,
-  inputChannelIndex,
   inputStreamKey,
   orphanCells,
   orphanInputRows,
@@ -38,6 +37,23 @@ import {
 import { fetchChannelAttrs } from '@/api/channelAttrs'
 import Sheet from '@/components/Sheet.vue'
 import ChangeList from '@/components/ChangeList.vue'
+import RoutingMobileEditor from '@/components/routing/RoutingMobileEditor.vue'
+import ConnectionPickerSheet from '@/components/routing/ConnectionPickerSheet.vue'
+import ConnectionEditSheet from '@/components/routing/ConnectionEditSheet.vue'
+import {
+  buildInputRows,
+  buildOutputRows,
+  candidateInputs,
+  candidateOutputs,
+  inputShortName,
+  inputSubtitle,
+  inputTitle,
+  outputShortName,
+  outputTitle,
+  type BuildContext,
+  type PeerPick,
+  type RowView
+} from '@/components/routing/connectionRows'
 import { applyPendingLayer, setPendingLayer, clearPendingLayer } from '@/stores/pending'
 import { diffFields } from '@/composables/useResource'
 import { createAes67Api } from '@/api/aes67'
@@ -340,6 +356,7 @@ function markDraft(next: PendingCell): void {
     filter: next.filter !== undefined ? next.filter : previous?.filter
   })
   pending.value = copy
+  applyReceipt.value = null
   persistDraft()
 }
 
@@ -410,12 +427,6 @@ function streamMetaText(group: StreamGroup): string {
     parts.push(`PT ${info.pt}`)
   }
   return parts.join(' · ')
-}
-
-/** 行标签辅助信息：流内通道号（T318 `channel_in_stream`；旧 daemon 退回 id）。 */
-function channelMeta(input: RoutingInput): string {
-  const channel = inputChannelIndex(input)
-  return channel === null ? '' : t('routingV2.channelIndex', { index: channel })
 }
 
 /** 占用位置 slot：**只显示**，不参与任何判断；未上报就不写（不编造）。 */
@@ -575,6 +586,156 @@ const bands = computed<ColumnBand[]>(() => {
     .filter((band) => band.count > 0)
 })
 
+/* ------------------------------------------- 手机（<768px）连接编辑器 */
+
+/** 手机视图：按输入（默认）/ 按输出（镜像核对，方便反过来查）。 */
+const mobileMode = ref<'input' | 'output'>('input')
+
+/** 手机「添加连接」选择器针对的那一行（按输入时是 input.id，按输出时是 output id）。 */
+const picker = ref<{ key: string } | null>(null)
+
+/** 手机「编辑已有连接」面板的目标格。 */
+const linkEditor = ref<{ input: string; output: string } | null>(null)
+
+/** 最近一次提交的结果（「已生效（回读一致）」或 daemon 原始错误）。 */
+const applyReceipt = ref<{ ok: boolean; text: string } | null>(null)
+
+/** 桌面矩阵滚动区：首次加载后把横向滚动位置钉回 0（格子必须默认可见）。 */
+const matrixWrap = ref<HTMLElement | null>(null)
+
+/** 流的显示名（AES67 输入设置里的 name）；拿不到给 null，由调用方退回流键。 */
+function streamDisplayName(streamKey: string | null): string | null {
+  if (streamKey === null) return null
+  return streamInfo.value.get(streamKey)?.name ?? null
+}
+
+/**
+ * 纯数据层的上下文：行/连接的组装、已连接计数、草稿标记都在 connectionRows.ts 里，
+ * 这里只把「当前事实」（matrix / roles / 流名 / 草稿优先读数 / 草稿键）递进去。
+ */
+function mobileContext(): BuildContext | null {
+  const current = matrix.value
+  if (current === null) return null
+  return {
+    matrix: current,
+    roleOf: (outputId) => roles.value.get(outputId) ?? null,
+    streamNameOf: streamDisplayName,
+    shown: (inputId, outputId) => shown(inputId, outputId),
+    drafted: new Set([...pending.value.keys()])
+  }
+}
+
+const mobileRows = computed<RowView[]>(() => {
+  const ctx = mobileContext()
+  if (ctx === null) return []
+  return mobileMode.value === 'input' ? buildInputRows(ctx) : buildOutputRows(ctx)
+})
+
+const pickerCandidates = computed<PeerPick[]>(() => {
+  const target = picker.value
+  const ctx = mobileContext()
+  if (target === null || ctx === null) return []
+  if (mobileMode.value === 'input') {
+    return candidateOutputs(ctx, target.key).map((outputId) => {
+      const column = orderedColumns.value.find((item) => item.id === outputId)
+      const role = column?.role ?? roles.value.get(outputId) ?? null
+      return { id: outputId, label: outputShortName(outputId, role), sub: outputTitle(outputId, role) }
+    })
+  }
+  return candidateInputs(ctx, target.key).map((inputId) => {
+    const input = ctx.matrix.inputs.find((item) => item.id === inputId)
+    if (input === undefined) return { id: inputId, label: inputId, sub: inputId }
+    const subtitle = inputSubtitle(input, streamDisplayName)
+    return { id: inputId, label: inputShortName(input), sub: inputTitle(input, subtitle) }
+  })
+})
+
+const pickerTitle = computed(() =>
+  mobileMode.value === 'input' ? t('routingV2.mobilePickerTitleOutput') : t('routingV2.mobilePickerTitleInput')
+)
+
+function openPicker(rowKey: string): void {
+  if (readonly.value) return
+  picker.value = { key: rowKey }
+}
+
+function closePicker(): void {
+  picker.value = null
+}
+
+/** 选择器确认：每选中的对端都写进本地草稿（还不下发，用户点「提交」才写）。 */
+function confirmPicker(links: Array<{ id: string; gainDb: number }>): void {
+  const target = picker.value
+  if (target === null) return
+  for (const link of links) {
+    const inputId = mobileMode.value === 'input' ? target.key : link.id
+    const outputId = mobileMode.value === 'input' ? link.id : target.key
+    markDraft({ in_channel: inputId, out_channel: outputId, gain_db: clamp(link.gainDb), connected: true })
+  }
+  picker.value = null
+}
+
+const linkEditorTitle = computed(() => {
+  const target = linkEditor.value
+  if (target === null) return ''
+  const input = matrix.value?.inputs.find((item) => item.id === target.input)
+  const column = orderedColumns.value.find((item) => item.id === target.output)
+  const left = input === undefined ? target.input : inputShortName(input)
+  const right = column === undefined ? target.output : outputShortName(column.id, column.role)
+  return t('routingV2.mobileEditTitle') + ' · ' + left + ' → ' + right
+})
+
+/** 面板里的当前显示值（草稿优先；用于初始化滑杆）。 */
+const linkEditorGain = computed(() => {
+  const target = linkEditor.value
+  if (target === null) return 0
+  const current = shown(target.input, target.output)
+  if (current.connected) return current.gain ?? 0
+  return serverCell(target.input, target.output).gain ?? 0
+})
+
+const linkEditorConnected = computed(() => {
+  const target = linkEditor.value
+  if (target === null) return false
+  return shown(target.input, target.output).connected
+})
+
+/** 面板里的「当前值（daemon 回读）」：来自 GET /api/routing，不是草稿。 */
+const linkEditorReadback = computed(() => {
+  const target = linkEditor.value
+  if (target === null) return ''
+  const server = serverCell(target.input, target.output)
+  const column = orderedColumns.value.find((item) => item.id === target.output)
+  const out = column === undefined ? target.output : column.index + ' ' + column.label
+  const value = (server.gain ?? 0).toFixed(1) + ' dB'
+  const text = server.connected
+    ? t('routingV2.mobileReadback', { value })
+    : t('routingV2.mobileReadbackDisconnected', { value })
+  return out + ' · ' + text
+})
+
+function openLinkEditor(payload: { input: string; output: string }): void {
+  if (readonly.value) return
+  linkEditor.value = { input: payload.input, output: payload.output }
+}
+
+function closeLinkEditor(): void {
+  linkEditor.value = null
+}
+
+/** 编辑面板保存：只写本地草稿（进「变更清单」），点「提交」才下发。 */
+function saveLink(payload: { gainDb: number; connected: boolean }): void {
+  const target = linkEditor.value
+  if (target === null) return
+  markDraft({
+    in_channel: target.input,
+    out_channel: target.output,
+    gain_db: clamp(payload.gainDb),
+    connected: payload.connected
+  })
+  linkEditor.value = null
+}
+
 /* ------------------------------------------------------------- 交互 */
 
 /** 列头第二行：角色代号 + 本地化名字（名字缺失就只显示代号，不编）。 */
@@ -601,13 +762,6 @@ function adjust(input: string, output: string, delta: number): void {
   markDraft({ in_channel: input, out_channel: output, gain_db: nextGain, connected: true })
 }
 
-function onCellClick(input: string, output: string): void {
-  const current = shown(input, output)
-  if (!current.connected) {
-    markDraft({ in_channel: input, out_channel: output, gain_db: 0, connected: true })
-  }
-}
-
 function onWheel(event: WheelEvent, input: string, output: string): void {
   // 触屏没有滚轮语义：靠点开面板输入，避免误触改增益。
   if (isMobile.value || isTouch) {
@@ -627,7 +781,8 @@ function onAltClick(event: MouseEvent, input: string, output: string): void {
     return
   }
   if (!event.altKey) {
-    onCellClick(input, output)
+    // 点格子打开设置面板（增益 / 滤波 / 连接与断开）：桌面与触屏同一入口。
+    openSheet(input, output)
     return
   }
   const current = shown(input, output)
@@ -873,6 +1028,7 @@ function menuClearFilter(): void {
 async function load(): Promise<void> {
   loading.value = true
   error.value = null
+  const firstLoad = matrix.value === null
   try {
     const [routing, channels] = await Promise.all([fetchRouting(client), fetchChannelAttrs(client)])
     matrix.value = routing
@@ -885,6 +1041,12 @@ async function load(): Promise<void> {
     roles.value = map
     openStreams.value = new Set(routing.inputs.length > 0 ? [streams.value[0]?.id ?? ''] : [])
     clearDraft()
+    if (firstLoad) {
+      // 格子必须先可见：首屏把横向滚动位置钉回 0（不依赖浏览器上一帧的残留位置）。
+      void nextTick(() => {
+        if (matrixWrap.value !== null) matrixWrap.value.scrollLeft = 0
+      })
+    }
   } catch (cause) {
     matrix.value = null
     // B5：daemon 的 {code,message,details} 原样展示（吞成裸 code 会丢掉「哪个字段/范围多少」）。
@@ -921,6 +1083,7 @@ async function apply(): Promise<boolean> {
     return true
   }
   lastApplyError.value = null
+  applyReceipt.value = null
   applying.value = true
   try {
     // delta 永远带 filter 键：缺键会被 daemon 当成「无滤波」，改增益时会把已设滤波静默清掉
@@ -953,6 +1116,7 @@ async function apply(): Promise<boolean> {
         return diffs.map((diff) => draft.in_channel + '→' + draft.out_channel + '.' + diff.path + ': ' + String(diff.from) + ' → ' + String(diff.to))
       })
       lastApplyError.value = t('routingV2.readbackFields', { fields: fields.slice(0, 6).join('; ') })
+      applyReceipt.value = { ok: false, text: lastApplyError.value }
       ElMessage.error(lastApplyError.value)
       return false
     }
@@ -975,6 +1139,7 @@ async function apply(): Promise<boolean> {
         return diffs.map((diff) => draft.in_channel + '→' + draft.out_channel + '.filter.' + diff.path + ': ' + String(diff.from) + ' → ' + String(diff.to))
       })
       lastApplyError.value = t('routingV2.filterReadbackFields', { fields: fields.slice(0, 6).join('; ') })
+      applyReceipt.value = { ok: false, text: lastApplyError.value }
       ElMessage.error(lastApplyError.value)
       return false
     }
@@ -989,6 +1154,8 @@ async function apply(): Promise<boolean> {
     }
     persistAppliedFilters()
     clearDraft()
+    // 回读已经逐格比对通过：这就是「已生效（回读一致）」，界面上要能看见。
+    applyReceipt.value = { ok: true, text: t('routingV2.mobileSubmitOk', { count: drafts.length }) }
     ElMessage.success(t('routingV2.toastApply', { count: drafts.length }))
     return true
   } catch (cause) {
@@ -998,15 +1165,18 @@ async function apply(): Promise<boolean> {
       const count = drafts.length
       if (!(await confirmDiscardDrafts())) {
         lastApplyError.value = t('routingV2.discardDraftsKept', { count })
+        applyReceipt.value = { ok: false, text: lastApplyError.value }
         ElMessage.warning(lastApplyError.value)
         return false
       }
       await load()
       lastApplyError.value = t('routingV2.toastConflict', { reason: formatDaemonError(cause) })
+      applyReceipt.value = { ok: false, text: lastApplyError.value }
       ElMessage.error(lastApplyError.value)
     } else {
       // 4xx 一律显示 daemon message（400/422 都可能在用，不硬编码状态码或 code）
       lastApplyError.value = cause instanceof ApiError ? cause.message : String(cause)
+      applyReceipt.value = { ok: false, text: lastApplyError.value }
       ElMessage.error(t('routingV2.failed', { reason: lastApplyError.value }))
     }
     return false
@@ -1066,7 +1236,8 @@ onBeforeUnmount(() => {
       </span>
     </header>
 
-    <div class="k-row toolbar">
+    <!-- 桌面工具条：手机不显示（手机的操作入口全在列表 + 底部提交卡里） -->
+    <div v-if="!isMobile" class="k-row toolbar">
       <span class="k-small k-dim">{{ t('routingV2.preset') }}</span>
       <button
         v-for="preset in PRESETS"
@@ -1090,8 +1261,6 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <p v-if="isMobile" class="mobile-hint">{{ t('routingV2.mobileHint') }}</p>
-
     <div v-if="!isMobile" class="k-kbar">
       <span class="k-kb">🖱 <b>{{ t('routingV2.kbarWheel') }}</b>{{ t('routingV2.kbarWheelRest') }}</span>
       <span class="k-kb">⌥ <b>{{ t('routingV2.kbarAlt') }}</b>{{ t('routingV2.kbarAltRest') }}</span>
@@ -1101,8 +1270,9 @@ onBeforeUnmount(() => {
     <p v-if="loading && matrix === null" class="k-small k-dim">{{ t('routingV2.loading') }}</p>
     <p v-else-if="error !== null" class="error">{{ t('routingV2.failed', { reason: error }) }}</p>
 
-    <div v-else-if="matrix !== null" class="k-card">
-      <!-- 顶部汇总：一条「⚠ N 条接线指向已不存在的输入」；点击过滤到孤儿（纯显示，不改数据） -->
+    <template v-else-if="matrix !== null">
+      <!-- 顶部汇总：一条「⚠ N 条接线指向已不存在的输入」；点击过滤到孤儿（纯显示，不改数据）。 -->
+      <!-- 两种布局共用：手机也能看到孤儿并一次清除。 -->
       <div
         v-if="orphans.length > 0"
         class="orphan-banner"
@@ -1125,12 +1295,27 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
+      <!-- 手机（<768px）：列表式连接编辑器（矩阵在 412px 上只露一列输出、行标题吃掉 60% 宽度）。 -->
+      <!-- 那是「没法编辑」，所以手机不用矩阵：按输入/按输出两种列表 + 底部面板增删改。 -->
+      <div v-if="isMobile" class="k-card mobile-card">
+        <RoutingMobileEditor
+          :rows="mobileRows"
+          :mode="mobileMode"
+          :readonly="readonly"
+          @update:mode="mobileMode = $event"
+          @add="openPicker"
+          @edit="openLinkEditor"
+        />
+      </div>
+
+      <!-- 桌面（>=768px）：矩阵 -->
+      <div v-else class="k-card">
       <div v-if="matrix.inputs.length === 0 && orphans.length === 0" class="k-empty">
         <div class="t">{{ t('routingV2.emptyTitle') }}</div>
         <div class="h">{{ t('routingV2.emptyHint') }}</div>
       </div>
 
-      <div v-else class="k-mx-wrap">
+      <div v-else ref="matrixWrap" class="k-mx-wrap">
         <table class="k-mx">
           <thead>
             <tr>
@@ -1164,8 +1349,11 @@ onBeforeUnmount(() => {
                   <!-- 行 key 用稳定 id（input.id）：改流宽/换槽位后不会串格 -->
                   <tr v-for="input in group.inputs" :key="input.id" class="child">
                     <td class="rh">
-                      <b>{{ input.label }}</b>
-                      <span v-if="channelMeta(input) !== ''" class="ci">{{ channelMeta(input) }}</span>
+                      <!-- 短名为主，流名降为次行小字（超长省略号）；完整名称进 title。整列 <= 320px。 -->
+                      <div class="rh-in" :title="inputTitle(input, inputSubtitle(input, streamDisplayName))">
+                        <b class="rh-short">{{ inputShortName(input) }}</b>
+                        <span class="rh-stream">{{ inputSubtitle(input, streamDisplayName) }}</span>
+                      </div>
                       <span v-if="slotMeta(input) !== ''" class="ci slot-tag">{{ slotMeta(input) }}</span>
                     </td>
                     <td
@@ -1185,7 +1373,7 @@ onBeforeUnmount(() => {
                       <b v-if="shown(input.id, column.id).connected" :class="{ n: (shown(input.id, column.id).gain ?? 0) <= -60 }">
                         {{ gainText(shown(input.id, column.id).gain, shown(input.id, column.id).connected) }}
                       </b>
-                      <span v-else class="e">·</span>
+                      <span v-else class="e">—</span>
                     </td>
                   </tr>
                 </template>
@@ -1223,7 +1411,7 @@ onBeforeUnmount(() => {
                   <b v-if="shown(row.id, column.id).connected" :class="{ n: (shown(row.id, column.id).gain ?? 0) <= -60 }">
                     {{ gainText(shown(row.id, column.id).gain, shown(row.id, column.id).connected) }}
                   </b>
-                  <span v-else class="e">·</span>
+                  <span v-else class="e">—</span>
                   <button
                     v-if="shown(row.id, column.id).connected"
                     class="orphan-clear"
@@ -1252,7 +1440,7 @@ onBeforeUnmount(() => {
                 <b v-if="shown(cell.in_channel, cell.out_channel).connected" class="n">
                   {{ gainText(shown(cell.in_channel, cell.out_channel).gain, shown(cell.in_channel, cell.out_channel).connected) }}
                 </b>
-                <span v-else class="e">·</span>
+                <span v-else class="e">—</span>
                 <button
                   v-if="shown(cell.in_channel, cell.out_channel).connected"
                   class="orphan-clear"
@@ -1277,7 +1465,65 @@ onBeforeUnmount(() => {
           {{ t('routingV2.summary', { streams: streams.length, channels: matrix.inputs.length, outputs: matrix.outputs.length }) }}
         </span>
       </div>
-    </div>
+      </div>
+
+      <!-- 手机：变更清单 + 提交。草稿语义与桌面完全一致：点「提交」才下发。 -->
+      <!-- 写请求由共享 ApiClient 发出（会话 Cookie + X-KHAEN-CSRF），提交后逐格回读核对。 -->
+      <div v-if="isMobile" class="k-card commit-card" data-testid="commit-card">
+        <div class="k-row commit-head">
+          <b class="k-small">{{ t('routingV2.draft', { count: pending.size }) }}</b>
+          <span class="k-spacer" />
+          <button
+            class="k-btn ghost"
+            type="button"
+            :disabled="!hasDraft() || applying"
+            @click="clearDraft"
+          >
+            {{ t('routingV2.revert') }}
+          </button>
+          <button
+            class="k-btn primary"
+            type="button"
+            data-testid="commit-apply"
+            :disabled="!hasDraft() || applying || readonly"
+            @click="applyThroughRegistry"
+          >
+            {{ t('routingV2.mobileSubmit') }}
+          </button>
+        </div>
+        <ChangeList :items="changeItems" :open="true" />
+        <p
+          v-if="applyReceipt !== null"
+          class="receipt"
+          :class="{ 'receipt--bad': !applyReceipt.ok }"
+          role="status"
+          data-testid="apply-receipt"
+        >
+          {{ applyReceipt.text }}
+        </p>
+      </div>
+    </template>
+
+    <!-- 手机：添加连接选择器（多选对端 → 逐条设增益） -->
+    <ConnectionPickerSheet
+      v-if="picker !== null"
+      :title="pickerTitle"
+      :candidates="pickerCandidates"
+      :initial-gain-db="0"
+      @close="closePicker"
+      @confirm="confirmPicker"
+    />
+
+    <!-- 手机：编辑已有连接（增益滑杆 + 断开 + 当前值回读） -->
+    <ConnectionEditSheet
+      v-if="linkEditor !== null"
+      :title="linkEditorTitle"
+      :readback-text="linkEditorReadback"
+      :gain-db="linkEditorGain"
+      :connected="linkEditorConnected"
+      @close="closeLinkEditor"
+      @save="saveLink"
+    />
 
     <Sheet
       v-if="sheet !== null"
@@ -1652,5 +1898,78 @@ tr.child.orphan td.rh { color: var(--khaen-warn-text); }
   color: var(--khaen-text);
   font-family: var(--khaen-font-mono);
   text-align: right;
+}
+/* ------------------------------- 手机（<768px）列表式连接编辑器：变更清单 + 提交 */
+.mobile-card {
+  padding: 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.commit-card {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.commit-head {
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.commit-head .k-btn {
+  min-height: 44px;
+}
+
+.receipt {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--khaen-success);
+  overflow-wrap: anywhere;
+}
+
+.receipt--bad {
+  color: var(--khaen-danger, #f87171);
+}
+
+/* --------------------------- 桌面矩阵行标题列：短名 + 次行流名，整列不超过 320px */
+.k-mx td.rh {
+  width: 320px;
+  max-width: 320px;
+}
+
+.rh-in {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  max-width: 286px;
+  min-width: 0;
+}
+
+.rh-short {
+  flex: none;
+  font-family: var(--khaen-font-mono);
+}
+
+.rh-stream {
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--khaen-font-micro-xs);
+  line-height: 1.25;
+  color: var(--khaen-text-muted);
+}
+
+.routing-v2 {
+  min-width: 0;
+  max-width: 100%;
 }
 </style>

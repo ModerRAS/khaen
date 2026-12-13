@@ -8,7 +8,7 @@
  * 这三条不依赖 khaen 的任何业务逻辑，只依赖 checks.ts 本身。
  */
 import { expect, test } from '@playwright/test'
-import { auditPage } from '../lib/checks'
+import { auditLayoutQuality, auditPage, layoutQualityFailures } from '../lib/checks'
 import { gotoPage, newContext } from '../lib/run'
 
 const BASE_URL = process.env.KHAEN_E2E_BASE_URL ?? 'http://127.0.0.1:' + (process.env.KHAEN_E2E_PORT ?? 8799)
@@ -46,6 +46,55 @@ test('[selfcheck] 未被遮挡的元素不许报 occluded（防误报）', async
     expect(title.found, '页面标题应存在').toBe(true)
     expect(title.skippedSelfScroll, '首页标题不该被跳过').toBe(false)
     expect(title.occludedBy, '首页标题不该被判遮挡').toBeNull()
+  } finally {
+    await context.close()
+  }
+})
+
+/**
+ * T49 布局判据自检：如果判据被改松，这两条会变绿——那就是缺陷。
+ * 自检不依赖 khaen 业务数据：人工注入必被判据抓到的元素。
+ */
+test('[selfcheck] 一字一行的单元格必须被抓到（注入 40px 宽的中文长句）', async ({ browser }, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium', '自检只在 chromium 跑')
+  const context = await newContext(browser, 412, 915, 3)
+  const page = await context.newPage()
+  try {
+    await gotoPage(page, BASE_URL, '/')
+    await page.evaluate(() => {
+      const box = document.createElement('div')
+      box.id = 'e2e-vertical-text'
+      box.style.cssText = 'width:40px;font-size:13px;line-height:16px;overflow-wrap:anywhere;background:transparent'
+      box.textContent = '调整次数最近调整到达偏差缓冲帧数欠载次数下调后欠载跨流对齐设置文件'
+      document.body.appendChild(box)
+    })
+    const quality = await auditLayoutQuality(page)
+    const hit = quality.verticalTextElements.find((item) => item.cls.includes('e2e-vertical-text'))
+    expect(hit, '注入的一字一行元素必须被 auditLayoutQuality 抓到：' + JSON.stringify(quality.verticalTextElements)).toBeTruthy()
+    const failures = layoutQualityFailures(quality)
+    expect(failures.join(' | ')).toContain('一字一行')
+  } finally {
+    await context.close()
+  }
+})
+
+test('[selfcheck] 正文里的长英文段落必须被抓到（注入 12 个英文单词）', async ({ browser }, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium', '自检只在 chromium 跑')
+  const context = await newContext(browser, 412, 915, 3)
+  const page = await context.newPage()
+  try {
+    await gotoPage(page, BASE_URL, '/')
+    await page.evaluate(() => {
+      const paragraph = document.createElement('div')
+      paragraph.id = 'e2e-ascii-paragraph'
+      paragraph.textContent =
+        'the runtime input table carries neither so no group is invented here at all'
+      document.body.appendChild(paragraph)
+    })
+    const quality = await auditLayoutQuality(page)
+    expect(quality.asciiParagraphs.length, '注入的英文段落必须被抓到：' + JSON.stringify(quality.asciiParagraphs)).toBeGreaterThan(0)
+    const failures = layoutQualityFailures(quality)
+    expect(failures.join(' | ')).toContain('正文长英文段落')
   } finally {
     await context.close()
   }

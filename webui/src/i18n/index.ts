@@ -59,6 +59,8 @@ import zhChangeList from './messages/changeList.zh-CN'
 import enChangeList from './messages/changeList.en-US'
 import zhPending from './messages/pending.zh-CN'
 import enPending from './messages/pending.en-US'
+import zhUpdate from './messages/update.zh-CN'
+import enUpdate from './messages/update.en-US'
 
 export const LOCALES = ['zh-CN', 'en-US'] as const
 export type Locale = (typeof LOCALES)[number]
@@ -109,8 +111,8 @@ export const i18n = createI18n({
   locale: detectLocale(),
   fallbackLocale: FALLBACK_LOCALE,
   messages: {
-    'zh-CN': { ...zhCN, ...zhDraftReview, ...zhMeta, ...zhMotu, ...zhMode, ...zhLayout, ...zhRoutingEdit, ...zhCalibrationEdit, ...zhChannelsEdit, ...zhAes67, ...zhRoutingMatrix, ...zhAttrsPage, ...zhBassPage, ...zhRoutingV2, ...zhOverviewV2, ...zhVolumeV2, ...zhPlanV2, ...zhCalibV2, ...zhCalibV3, ...zhSysV2, ...zhLogsV2, ...zhChangeList, ...zhPending, ...zhSpeakerRole, ...zhSpeakerLayout, ...zhSpeakerTest },
-    'en-US': { ...enUS, ...enDraftReview, ...enMeta, ...enMotu, ...enMode, ...enLayout, ...enRoutingEdit, ...enCalibrationEdit, ...enChannelsEdit, ...enAes67, ...enRoutingMatrix, ...enAttrsPage, ...enBassPage, ...enRoutingV2, ...enOverviewV2, ...enVolumeV2, ...enPlanV2, ...enCalibV2, ...enCalibV3, ...enSysV2, ...enLogsV2, ...enChangeList, ...enPending, ...enSpeakerRole, ...enSpeakerLayout, ...enSpeakerTest }
+    'zh-CN': { ...zhCN, ...zhDraftReview, ...zhMeta, ...zhMotu, ...zhMode, ...zhLayout, ...zhRoutingEdit, ...zhCalibrationEdit, ...zhChannelsEdit, ...zhAes67, ...zhRoutingMatrix, ...zhAttrsPage, ...zhBassPage, ...zhRoutingV2, ...zhOverviewV2, ...zhVolumeV2, ...zhPlanV2, ...zhCalibV2, ...zhCalibV3, ...zhSysV2, ...zhLogsV2, ...zhChangeList, ...zhPending, ...zhUpdate, ...zhSpeakerRole, ...zhSpeakerLayout, ...zhSpeakerTest },
+    'en-US': { ...enUS, ...enDraftReview, ...enMeta, ...enMotu, ...enMode, ...enLayout, ...enRoutingEdit, ...enCalibrationEdit, ...enChannelsEdit, ...enAes67, ...enRoutingMatrix, ...enAttrsPage, ...enBassPage, ...enRoutingV2, ...enOverviewV2, ...enVolumeV2, ...enPlanV2, ...enCalibV2, ...enCalibV3, ...enSysV2, ...enLogsV2, ...enChangeList, ...enPending, ...enUpdate, ...enSpeakerRole, ...enSpeakerLayout, ...enSpeakerTest }
   },
   missingWarn: true,
   fallbackWarn: true,

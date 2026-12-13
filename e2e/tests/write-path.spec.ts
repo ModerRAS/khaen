@@ -197,7 +197,20 @@ const CASES: CaseSpec[] = [
     control: '「保存缓冲设置」按钮',
     required: true,
     run: async (page) => {
-      const button = page.locator('.app-content button', { hasText: '保存缓冲设置' }).first()
+      // T49：缓冲设置进了折叠面板，且只有改动后才出现「保存缓冲设置」按钮。
+      const fold = page.locator('details[data-testid="buffer-settings"]')
+      if ((await fold.count()) === 0) throw new Error('CONTROL_DISABLED: 页面没有「缓冲设置」折叠面板')
+      await fold.locator('summary').first().click({ timeout: 5000 })
+      const rows = fold.locator('[data-testid="buffer-setting-row"]')
+      const rowCount = await rows.count()
+      if (rowCount === 0) throw new Error('CONTROL_DISABLED: 缓冲设置里没有可编辑的流')
+      // 第一路是 fixed（设置文件里显式写的），第二路没写 mode ⇒ 默认 adaptive；点第二路的「固定」制造草稿。
+      const target = rows.nth(Math.min(1, rowCount - 1))
+      const fixed = target.locator('.el-radio-button', { hasText: '固定' }).first()
+      if ((await fixed.count()) === 0) throw new Error('CONTROL_DISABLED: 缓冲设置里没有模式选择')
+      await fixed.click({ timeout: 5000 })
+      const button = fold.locator('button', { hasText: '保存缓冲设置' }).first()
+      await button.waitFor({ state: 'visible', timeout: 5000 })
       await button.click({ timeout: 5000 })
     }
   },
