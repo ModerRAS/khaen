@@ -51,6 +51,12 @@ jobs:
               exit 1
             fi
           done
+      # install.sh 的幂等契约（T58）：同版本已安装的早退路径也必须把 unit enable 状态收敛。
+      # 真机踩过：重装同版本后 khaen-rt-host 停在 disabled，断电重启数据面不启动。
+      - name: Deploy installer idempotency (no root, fake systemctl)
+        run: |
+          set -euo pipefail
+          bash deploy/tests/install-idempotent.test.sh
       - name: System deps (ALSA dev headers for alsa-sys)
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
       - name: Format
