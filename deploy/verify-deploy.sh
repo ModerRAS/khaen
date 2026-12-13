@@ -9,6 +9,8 @@
 #     readlink /proc/<pid>/exe 与启动时刻（2026-11-26 踩过）；
 #   - 出现过「服务端 index 指的 asset 与发布件不是同一份」（旧 bundle 被打进二进制）；
 #   - 出现过「用户一点就 403」（写请求漏带 CSRF）——所以写路径必须真的带会话 + CSRF 写一次再回读。
+#   - 发布件只装三个可执行（D-040）：除了查 bin/ 恰好三个，还要查**这唯一的 khaen 是否真的带齐
+#     dev 入口**（第 1b 项）——旧工具不再分发，入口少一个就等于那个工具在设备上不存在。
 #
 # 用法（凭据**只**从环境变量读，不进脚本、不落盘、不进 shell 历史）：
 #   KHAEN_DEPLOY_PASSWORD='<管理员密码>' ./deploy/verify-deploy.sh \
@@ -359,6 +361,45 @@ unit_enable_verdict() {
   esac
 }
 
+# ---------------- D-040：发布件的 khaen 必须带全部 dev 工具入口 ----------------
+# 为什么在部署门禁里查，而不只在发版构建时查：发布件只装三个可执行（D-040），设备上**没有别的
+# 办法**拿到被漏掉的 dev 工具——旧 khaen-sound / khaen-analyze / khaen-sweep 等一律不再分发。
+# 入口少一个 = 那个工具在设备上等于不存在，只能重新发版。所以「bin/ 恰好三个」与「这唯一的
+# khaen 真的带齐了 dev 入口」必须成对检查。
+# 判据来自**真实执行** current/bin/khaen 的输出与退出码：帮助文本/二进制字符串都能骗人。
+DEV_TOOLS_EXPECTED="sound analyze cal-tools render measure motu rt-check"
+# `khaen dev list` 的表格行 → 工具名（列首 "khaen dev <name>"；排序去重后输出）。
+dev_tools_from_list() {
+  printf '%s\n' "${1:-}" \
+    | sed -n 's/^[[:space:]]*khaen dev[[:space:]][[:space:]]*\([a-z][a-z-]*\).*$/\1/p' \
+    | sort -u
+}
+# 缺哪些 dev 入口（输入：dev list 输出；输出：按固定顺序的名字，空格分隔；全在则空串）。
+missing_dev_tools() {
+  local present missing="" tool
+  present=" $(dev_tools_from_list "${1:-}" | tr '\n' ' ')"
+  for tool in ${DEV_TOOLS_EXPECTED}; do
+    case "${present} " in
+      *" ${tool} "*) ;;
+      *) missing="${missing}${missing:+ }${tool}" ;;
+    esac
+  done
+  printf '%s' "${missing}"
+}
+# 缺哪些 `dev sound` 子命令（输入：`khaen dev sound -h` 的输出）。
+# 两种形态都算数：兜底实现打印 "khaen dev sound gate …"，转发给旧工具时打印 "khaen-sound gate …"。
+missing_dev_sound_subcommands() {
+  local usage="${1:-}" sub missing=""
+  for sub in gate inspect play measure; do
+    if printf '%s\n' "${usage}" \
+      | grep -Eq "(khaen dev sound|khaen-sound)[[:space:]]+${sub}([[:space:]]|$)"; then
+      continue
+    fi
+    missing="${missing}${missing:+ }${sub}"
+  done
+  printf '%s' "${missing}"
+}
+
 # ---------------- 自检（--self-test：不连设备） ----------------
 # 为什么要有：本脚本的判据全靠下面这些解析函数，它们平时只在真机上跑到；没有自检的话
 # 「解析错了」和「设备坏了」分不开，而且没人能在 CI 里验证门禁脚本本身。
@@ -471,6 +512,49 @@ self_test() {
   eq 'ssh 总尝试次数'        "${SSH_ATTEMPTS}" '3'
   eq 'ssh 重试间隔'          "${SSH_RETRY_DELAYS[*]}" '2 5 10'
 
+  # --- F（D-040 回归样本）：发布件只装三个可执行，dev 工具的唯一入口是 `khaen dev`；
+  # 入口缺一个就必须判红（设备上没有别的办法拿到那个工具）。样本是 `khaen dev list` 的真实
+  # 输出形状（列宽与中文说明同 crates/cli/src/dev.rs 的 list()）。
+  local dev_list
+  dev_list="$(printf '%s\n' \
+    'khaen dev —— 开发期工具（开发期工具，不用于用户环境；不随发布件分发）' \
+    '' \
+    '  khaen dev sound       原工具 khaen-sound          已接入口：子命令/参数与 khaen-sound 逐字一致' \
+    '  khaen dev analyze     原工具 khaen-analyze        未迁移' \
+    '  khaen dev cal-tools   原工具 khaen-cal-tools      未迁移' \
+    '  khaen dev render      原工具 khaen-render         未迁移' \
+    '  khaen dev measure     原工具 khaen-measure        未迁移' \
+    '  khaen dev motu        原工具 khaen-motu           未迁移' \
+    '  khaen dev rt-check    原工具 rt-check             未迁移')"
+  eq 'dev_tools 解析（排序去重）' \
+    "$(dev_tools_from_list "${dev_list}" | tr '\n' ' ' | sed 's/ *$//')" \
+    'analyze cal-tools measure motu render rt-check sound'
+  eq 'dev 入口齐全 -> 无缺失' "$(missing_dev_tools "${dev_list}")" ''
+  eq 'dev 缺 motu -> 只点名 motu' \
+    "$(missing_dev_tools "$(printf '%s\n' "${dev_list}" | grep -v 'khaen dev motu')")" 'motu'
+  eq 'dev 输出为空 -> 全部缺失（按固定顺序）' \
+    "$(missing_dev_tools '')" 'sound analyze cal-tools render measure motu rt-check'
+
+  local sound_usage
+  sound_usage="$(printf '%s\n' \
+    'khaen dev sound —— 出声/测量入口（子命令与参数与 khaen-sound 逐字一致）' \
+    '' \
+    '  khaen dev sound gate                    现在能不能出声（0=允许 / 3=拒绝）' \
+    '  khaen dev sound inspect <WAV>            看文件响多久、最长连续几秒（不播放）' \
+    '  khaen dev sound play <WAV> [--device DEV] [--dry-run]' \
+    '  khaen dev sound measure --wav <WAV> --out <DIR> --tag <NAME> [--lead] [--tail] [--gain-db] [--dry-run]')"
+  eq 'dev sound 子命令齐全' "$(missing_dev_sound_subcommands "${sound_usage}")" ''
+  eq 'dev sound 缺 play -> 只点名 play' \
+    "$(missing_dev_sound_subcommands "$(printf '%s\n' "${sound_usage}" | grep -v 'dev sound play')")" 'play'
+  # 转发路径：同目录/PATH 有 khaen-sound 时打印的是旧工具的用法（khaen-sound <sub>），也必须算齐全。
+  local khaen_sound_usage
+  khaen_sound_usage="$(printf '%s\n' \
+    'khaen-sound gate                             检查现在能不能出声（不出声，退出码 0/3）' \
+    'khaen-sound inspect <WAV>                    看文件响多久、最长连续几秒（不播放）' \
+    'khaen-sound play <WAV> [--device DEV] [--dry-run]' \
+    'khaen-sound measure --wav <WAV> --out <DIR> --tag <NAME>')"
+  eq '转发时 khaen-sound 用法也算齐全' "$(missing_dev_sound_subcommands "${khaen_sound_usage}")" ''
+
   printf '\n自检: %d 项失败\n' "$fails"
   if [[ "$fails" -gt 0 ]]; then exit 1; fi
   printf 'SELF-TEST: PASS（只验解析逻辑；设备侧判据仍需真机跑 deploy/verify-deploy.sh）\n'
@@ -576,6 +660,41 @@ elif [[ "${ACTUAL_BINS}" == "${EXPECT_BINS}" ]]; then
   ok "current/bin = [${ACTUAL_BINS}]（发布件只允许三个可执行）"
 else
   bad "current/bin = [${ACTUAL_BINS}]（期望 [${EXPECT_BINS}]：多出研发期工具或缺少产品可执行）"
+fi
+
+# ============================================================
+section '1b/7 khaen dev 命名空间：发布件的统一入口必须带全部 dev 工具（D-040）'
+# ============================================================
+# 为什么单独一节：发布件只装三个可执行，旧工具一律不再分发，它们的能力只剩 `khaen dev …`
+# 这一个入口（见 docs/CLI.md §3）。入口少一个，那个工具在设备上就等于不存在。
+# 判据是**执行** current/bin/khaen（不是 grep 帮助文本/二进制）。
+if [[ "${SSH_OK}" -ne 1 ]]; then
+  bad "ssh 不可达，无法验证 ${DEVICE_ROOT}/current/bin/khaen 的 dev 入口"
+else
+  DEV_LIST_RC=0
+  DEV_LIST_OUT="$(remote "${DEVICE_ROOT}/current/bin/khaen dev list 2>&1" 2>/dev/null)" || DEV_LIST_RC=$?
+  if [[ "${DEV_LIST_RC}" -ne 0 ]]; then
+    bad "current/bin/khaen dev list 执行失败（rc=${DEV_LIST_RC}）：$(printf '%s' "${DEV_LIST_OUT}" | head -n 3 | tr '\n' ' ')"
+  else
+    MISSING_DEV="$(missing_dev_tools "${DEV_LIST_OUT}")"
+    if [[ -z "${MISSING_DEV}" ]]; then
+      ok "khaen dev list 带全部 dev 入口：$(dev_tools_from_list "${DEV_LIST_OUT}" | tr '\n' ' ' | sed 's/ *$//')"
+    else
+      bad "khaen dev list 缺 dev 入口：${MISSING_DEV}（发布件只装三个可执行，缺的入口没有别的替代；D-040）"
+    fi
+    SOUND_USAGE_RC=0
+    SOUND_USAGE="$(remote "${DEVICE_ROOT}/current/bin/khaen dev sound -h 2>&1" 2>/dev/null)" || SOUND_USAGE_RC=$?
+    if [[ "${SOUND_USAGE_RC}" -ne 0 ]]; then
+      bad "current/bin/khaen dev sound -h 执行失败（rc=${SOUND_USAGE_RC}）"
+    else
+      MISSING_SOUND="$(missing_dev_sound_subcommands "${SOUND_USAGE}")"
+      if [[ -z "${MISSING_SOUND}" ]]; then
+        ok "khaen dev sound 用法里列出了 gate / inspect / play / measure（子命令名没被改名）"
+      else
+        bad "khaen dev sound 缺子命令：${MISSING_SOUND}（AGENTS.md 的出声四步按这些名字写死，改名即失效）"
+      fi
+    fi
+  fi
 fi
 
 # ============================================================

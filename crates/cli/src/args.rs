@@ -163,7 +163,10 @@ pub const DEV_TOOLS: &[DevTool] = &[
     },
     DevTool {
         name: "motu",
-        original: "khaen-motu-cuemix",
+        // 原可执行名是 `khaen-motu`（bin target 名），不是 crate 名 `khaen-motu-cuemix`：
+        // 这个字段会被 `khaen doctor` 的 release-layout 检查拿去做**文件名**比对，
+        // 写 crate 名就永远匹配不上（开发期工具混进发布件也查不出来）。
+        original: "khaen-motu",
         status: "未迁移",
     },
     DevTool {
