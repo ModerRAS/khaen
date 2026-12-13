@@ -360,7 +360,7 @@ function solutionBody(overrides: Record<string, unknown> = {}): Record<string, u
     schema: CALIB_V3_SOLUTION_SCHEMA,
     kind: CALIB_V3_SOLVE_JOB_KIND,
     project: 'default',
-    verdict: { status: 'PREDICTED_ONLY', applied: false, measured_pass: false, reason: 'predicted only' },
+    verdict: { status: 'PREDICTED_ONLY', applied: false, reason: 'predicted only' },
     not_applied: true,
     plan: {
       path: 'plan/plan.bin',

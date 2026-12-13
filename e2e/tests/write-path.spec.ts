@@ -580,7 +580,7 @@ function fakeSolveSolutionBody(): Record<string, unknown> {
     schema: 'khaen-calibration-solution/v1',
     kind: 'calibration_solve',
     project: 'default',
-    verdict: { status: 'PREDICTED_ONLY', applied: false, measured_pass: false, reason: 'predicted only' },
+    verdict: { status: 'PREDICTED_ONLY', applied: false, reason: 'predicted only' },
     not_applied: true,
     plan: {
       path: 'plan/plan.bin',

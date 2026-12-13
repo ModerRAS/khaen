@@ -1606,7 +1606,6 @@ pub fn solve_project(
         "verdict": {
             "status": VERDICT_PREDICTED_ONLY,
             "applied": false,
-            "measured_pass": analysis.pass,
             "reason": "a solved PEQ design compiled into a plan ABI v3 file: the verdict is PREDICTED_ONLY (fit residual + admission budget), not a measured PASS. Nothing is applied by this step: applying the plan is a separate explicit two-phase control-plane operation",
         },
         "inputs": {
