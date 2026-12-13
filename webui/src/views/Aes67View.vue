@@ -40,6 +40,7 @@ import {
   bufferSectionState,
   changedEdit,
   editDirty,
+  latencyInputOutcome,
   latencyValid,
   saveErrorInfo
 } from '@/components/aes67/bufferState.ts'
@@ -79,6 +80,19 @@ const bufferSaveError = ref<string | null>(null)
 const bufferResult = ref<string | null>(null)
 /** 每路（按设置文件顺序）待保存的 mode/latency_ms。 */
 const bufferDrafts = ref<Array<{ mode: Aes67BufferMode; latencyMs: number | null }>>([])
+/**
+ * 每行的输入提示（越界夹取 / 已清除）。只做**展示**，不参与保存：
+ * 越界输入必须让用户看见「被夹到多少」，不许静默改值。
+ */
+const bufferLatencyNotice = ref<Record<number, string>>({})
+/**
+ * 每行最近一次**原始键入**的文本。
+ *
+ * 为什么需要：el-input-number 自己会按 :min/:max 先把值夹好再 emit @change，
+ * 所以 @change 拿到的 999 已经变成 50 —— 只看它就永远发现不了「用户输入越界」，
+ * 会变成静默改值。@input 给的是原始文本，留一份用来判定并给出可见提示。
+ */
+const bufferLatencyRawInput = ref<Record<number, string>>({})
 
 /** 编辑中的设置（深拷贝；不直接改 snapshot）。 */
 const draft = reactive<Aes67InputSettings>({ schema: AES67_INPUT_SCHEMA, streams: [] })
@@ -186,6 +200,9 @@ async function loadBuffers(): Promise<void> {
 
 /** 草稿 = 设置文件里的 mode/latency_ms（保存后可回读成新值）。 */
 function resetBufferDrafts(): void {
+  // 草稿一重置，行内的夹取/清除提示与原始键入记录就过期了（保存成功后回读的是真值，提示必须消失）。
+  bufferLatencyNotice.value = {}
+  bufferLatencyRawInput.value = {}
   const streams = snapshot.value?.config?.streams ?? []
   bufferDrafts.value = streams.map((stream) => ({
     // 没写 mode 的流生效模式是缺省 adaptive（与 rt-host 同口径），草稿必须显示生效值。
@@ -227,11 +244,68 @@ function onBufferMode(settingsIndex: number | null, value: string | number | boo
   draft.mode = value === 'fixed' ? 'fixed' : 'adaptive'
 }
 
+/**
+ * 目标延迟输入（提交时机 = change：失焦 / 回车 / 步进，**不是每次按键**）。
+ *
+ * 旧实现绑 `@update:model-value` 并直接 `draft.latencyMs = value ?? null`：
+ * el-input-number 在输入中间态会 emit null，草稿被清成 null，`:value` 又把输入框清空，
+ * 于是「输完就消失」（用户 2026-12-13 实测报告）。现在：
+ * - 中间态（null/undefined/NaN）→ 保持草稿原值（`latencyInputOutcome` 的 keep 分支）；
+ * - 越界 → 夹到 1–50 ms 并在行内显示可见提示，不静默改；
+ * - 要清掉显式延迟 → 点「用自适应默认」按钮（明确的清除操作，见 clearBufferLatency）。
+ */
 function onBufferLatency(settingsIndex: number | null, value: number | null | undefined): void {
   if (settingsIndex === null) return
   const draft = bufferDrafts.value[settingsIndex]
   if (draft === undefined) return
-  draft.latencyMs = value === undefined || value === null ? null : value
+  const outcome = latencyInputOutcome(value)
+  if (outcome.kind === 'keep') return
+  draft.latencyMs = outcome.value
+  // 原始键入值（@input 记录）才是判断「越界」的依据：el-input-number 在 emit 前已经夹过一次。
+  const typed = Number.parseFloat(bufferLatencyRawInput.value[settingsIndex] ?? '')
+  const typedOutOfRange =
+    Number.isFinite(typed) && (typed < BUFFER_LATENCY_MIN_MS || typed > BUFFER_LATENCY_MAX_MS)
+  if (outcome.clamped || typedOutOfRange) {
+    bufferLatencyNotice.value = {
+      ...bufferLatencyNotice.value,
+      [settingsIndex]: t('aes67Page.bufferLatencyClamped', {
+        raw: String(Number.isFinite(typed) ? typed : value),
+        min: BUFFER_LATENCY_MIN_MS,
+        max: BUFFER_LATENCY_MAX_MS,
+        value: outcome.value
+      })
+    }
+  } else {
+    const next = { ...bufferLatencyNotice.value }
+    delete next[settingsIndex]
+    bufferLatencyNotice.value = next
+  }
+}
+
+/** 记下这一行最近一次原始键入（只用于越界提示，不写草稿）。 */
+function onBufferLatencyTyping(settingsIndex: number | null, value: string | number | null | undefined): void {
+  if (settingsIndex === null) return
+  bufferLatencyRawInput.value = {
+    ...bufferLatencyRawInput.value,
+    [settingsIndex]: value === null || value === undefined ? '' : String(value)
+  }
+}
+
+/**
+ * 显式清掉这一路的目标延迟（回到「不指定」= 由 jitter_frames / 自适应决定）。
+ *
+ * 为什么要单独一个按钮：既然「删空输入框」不再写草稿（那是输入中间态），
+ * 用户就必须有一个**明确**的清除入口，否则会变成「想清掉却清不掉」。
+ */
+function clearBufferLatency(settingsIndex: number | null): void {
+  if (settingsIndex === null) return
+  const draft = bufferDrafts.value[settingsIndex]
+  if (draft === undefined) return
+  draft.latencyMs = null
+  bufferLatencyNotice.value = {
+    ...bufferLatencyNotice.value,
+    [settingsIndex]: t('aes67Page.bufferLatencyCleared')
+  }
 }
 
 /** 保存缓冲设置：走既有 PUT /api/aes67/input（整份 config），apply=true 才会重启 rt-host。 */
@@ -1376,17 +1450,39 @@ const applyDisabledReason = computed<string | null>(() => {
                 <el-radio-button value="fixed">{{ t('aes67Page.bufferModeFixed') }}</el-radio-button>
                 <el-radio-button value="adaptive">{{ t('aes67Page.bufferModeAdaptive') }}</el-radio-button>
               </el-radio-group>
+              <!-- Commit on @change (blur/enter/step), not on every keystroke: an intermediate null
+                   from el-input-number must not clear the draft (see onBufferLatency docstring). -->
               <el-input-number
                 size="small"
+                data-testid="buffer-latency-input"
                 :min="BUFFER_LATENCY_MIN_MS"
                 :max="BUFFER_LATENCY_MAX_MS"
                 :step="0.5"
-                :value="draftLatency(row.settingsIndex)"
+                :model-value="draftLatency(row.settingsIndex)"
                 :placeholder="t('aes67Page.bufferLatencyPlaceholder')"
                 controls-position="right"
-                @update:model-value="(value: number | null | undefined) => onBufferLatency(row.settingsIndex, value)"
+                @input="(value: string | number | null | undefined) => onBufferLatencyTyping(row.settingsIndex, value)"
+                @change="(value: number | null | undefined) => onBufferLatency(row.settingsIndex, value)"
               />
+              <button
+                class="k-btn k-btn--sm ghost"
+                type="button"
+                data-testid="buffer-latency-clear"
+                :disabled="draftLatency(row.settingsIndex) === null"
+                :title="t('aes67Page.bufferLatencyClearHint')"
+                @click="clearBufferLatency(row.settingsIndex)"
+              >
+                {{ t('aes67Page.bufferLatencyClear') }}
+              </button>
               <span class="k-small k-dim">{{ t('aes67Page.bufferCurrent', { value: currentBufferText(row.index) }) }}</span>
+              <span
+                v-if="bufferLatencyNotice[row.settingsIndex] !== undefined"
+                class="k-small buffer-latency-notice"
+                data-testid="buffer-latency-notice"
+                role="status"
+              >
+                {{ bufferLatencyNotice[row.settingsIndex] }}
+              </span>
             </template>
             <span v-else class="k-small k-dim">{{ t('aes67Page.bufferLiveOnly') }}</span>
             <span v-if="bufferDirty(row.settingsIndex)" class="k-small dirty-note">{{ t('aes67Page.bufferDirty') }}</span>
@@ -1395,7 +1491,7 @@ const applyDisabledReason = computed<string | null>(() => {
 
         <p v-if="bufferSaveError !== null" class="k-small field-error" role="alert">{{ bufferSaveError }}</p>
         <div class="k-row actions">
-          <button v-if="bufferAnyDirty" class="k-btn primary" type="button" :disabled="bufferSaveBlocked" @click="saveBuffers(false)">
+          <button v-if="bufferAnyDirty" class="k-btn primary" type="button" data-testid="buffer-save" :disabled="bufferSaveBlocked" @click="saveBuffers(false)">
             {{ bufferSaving ? t('aes67Page.bufferSaving') : t('aes67Page.bufferSave') }}
           </button>
           <button v-if="bufferAnyDirty" class="k-btn ghost" type="button" :disabled="bufferSaveBlocked || !applyAllowed" @click="saveBuffers(true)">
@@ -1665,6 +1761,8 @@ const applyDisabledReason = computed<string | null>(() => {
 .buffer-settings { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
 .buffer-setting { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
 .buffer-setting__name { font-size: 13px; min-width: 140px; max-width: 100%; overflow-wrap: anywhere; }
+/* 行内提示（越界夹取 / 已清除）：必须看得见，不许静默改用户输入。 */
+.buffer-latency-notice { color: var(--khaen-warning, #b8860b); overflow-wrap: anywhere; }
 
 .diag__facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 0; font-size: 12px; }
 .diag__facts dt { color: var(--khaen-text-secondary); }

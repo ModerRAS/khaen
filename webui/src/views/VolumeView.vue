@@ -232,7 +232,13 @@ async function commitDb(): Promise<void> {
   }
 }
 
-/** 静音开关：复用既有 program_mute，成功后同样用回读值刷新。 */
+/**
+ * 静音开关：复用既有 program_mute，成功后同样用回读值刷新。
+ *
+ * 禁用条件只看 `muted` 与 `busy`，不看 `available`：`available` 表示「主音量 dB 可读」，
+ * 与静音状态是两条独立回读字段（`volume.ts` 的 reasons 也逐字段给）。旧写法把两者绑在一起，
+ * 一旦 dB 读不到（例如引擎未起来、只报了 muted）整个静音开关就被禁掉——用户点不动又看不出原因。
+ */
 async function toggleMute(): Promise<void> {
   if (busy.value || muted.value === null) return
   busy.value = true
@@ -323,7 +329,7 @@ onBeforeUnmount(() => {
         <div class="mute">
           <el-switch
             :model-value="muted === true"
-            :disabled="!available || busy || muted === null"
+            :disabled="busy || muted === null"
             :aria-label="t('volumeV2.muteTitle')"
             @change="toggleMute"
           />

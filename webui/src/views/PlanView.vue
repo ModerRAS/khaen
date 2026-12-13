@@ -188,8 +188,41 @@ async function downloadPlan(): Promise<void> {
   }
 }
 
-function openHistoryRaw(): void {
-  window.open('/api/plan/history', '_blank', 'noopener')
+/**
+ * 「在新标签打开历史」：必须走 apiClient（全仓唯一 HTTP 出口），不能 window.open 裸 GET。
+ *
+ * 旧实现是把 '/api/plan/history' 直接交给 window.open（浏览器裸 GET），绕过 api/client.ts：
+ * - 没有 401 → 登录跳转：会话过期时新标签页摊开的是 `{"error":{"code":"unauthorized"...}}` 原始 JSON，
+ *   用户看到的是「点了打不开」；
+ * - 没有错误体解析：502/503 同样摊原始 JSON，不带 code 之外的任何解释。
+ * 现在先用 apiClient.getRaw 取原文（统一带会话/401/错误体/超时处理），成功后写进 blob URL 打开。
+ * 注意：窗口必须**同步预开**——await 之后再 window.open 会被浏览器当弹窗拦掉（返回 null）。
+ */
+async function openHistoryRaw(): Promise<void> {
+  // 注意：**不能**在 features 里写 'noopener' —— Chromium 规范下带 noopener 的 window.open 返回 null
+  // （实测 2026-12-13：withNoopenerIsNull=true），那就拿不到窗口句柄，等于「开了个空白页 + 什么也没做」。
+  // 正确做法：先拿到句柄，再手动把 opener 置空（安全等价），最后把 blob 地址写进去。
+  const win = window.open('', '_blank')
+  if (win === null) {
+    ElMessage.error(t('planV2.openHistoryBlocked'))
+    return
+  }
+  try {
+    win.opener = null
+    const raw = await client.getRaw('/api/plan/history')
+    const blob = new Blob([raw.body], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    win.location.href = url
+    // 新标签页读完即释放；给足 60s 再回收，避免过快 revoke 让标签页空白。
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+  } catch (cause) {
+    try {
+      win.close()
+    } catch {
+      // 用户可能已经手动关掉新标签页；关不掉不影响提示。
+    }
+    ElMessage.error(t('planV2.openHistoryFailed', { reason: formatDaemonError(cause) }))
+  }
 }
 
 onMounted(() => {
@@ -281,7 +314,7 @@ onMounted(() => {
         <span class="k-small k-dim">{{ t('planV2.historyHint') }}</span>
       </div>
 
-      <p v-if="error !== null" class="k-small k-dim error">{{ t('planV2.unknown') }}: {{ error }}</p>
+      <p v-if="error !== null" class="k-small k-dim error">{{ t('planV2.historyLoadFailed', { reason: error }) }}</p>
       <p v-else-if="history.length === 0" class="k-small k-dim empty">{{ t('planV2.empty') }}</p>
 
       <table v-else class="k-table history">
@@ -321,7 +354,7 @@ onMounted(() => {
         <span class="k-small k-dim">{{ t('planV2.struct.readonlyHint') }}</span>
       </div>
 
-      <p v-if="structError !== null" class="k-small k-dim">{{ t('planV2.unknown') }}: {{ structError }}</p>
+      <p v-if="structError !== null" class="k-small k-dim">{{ t('planV2.structLoadFailed', { reason: structError }) }}</p>
       <p v-else-if="streams.length === 0" class="k-empty solo">
         <span class="t">{{ t('planV2.struct.noStreams') }}</span>
       </p>

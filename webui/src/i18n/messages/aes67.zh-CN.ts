@@ -176,6 +176,10 @@ export default {
     // 整页 console 报错（真机 Playwright 跑出来的既有缺陷）。用 {'@'} 转义成文本。
     bufferLatencyHint: '1–50 ms；留空 = 由 jitter_frames / rt-host 默认（4 ms = 192 帧 {\'@\'}48k）决定',
     bufferLatencyRange: '目标延迟必须在 {min}–{max} ms 之间',
+    bufferLatencyClear: '用自适应默认',
+    bufferLatencyClearHint: '清除这一路的显式目标延迟，交给 jitter_frames / 自适应控制器决定',
+    bufferLatencyCleared: '已清除：保存后不再显式指定延迟（交给自适应）',
+    bufferLatencyClamped: '输入 {raw} ms 超出 {min}–{max} ms，已夹到 {value} ms',
     bufferNoSettings: '设置文件不可用，无法修改缓冲设置',
     bufferSaveFailed: '保存失败：{message}',
     bufferRestartNote: '缓冲模式与 latency_ms 是 rt-host 启动时读取的：保存只写设置文件，不会改变正在运行的数据面。',

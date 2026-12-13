@@ -82,6 +82,10 @@ const messages = {
     downloadHint: 'download the raw bytes of the active plan (GET /api/plan/{sha256})',
     downloadDone: 'downloaded {file}',
     downloadFailed: 'download failed: {reason}',
+    historyLoadFailed: 'could not load the history versions: {reason}',
+    structLoadFailed: 'could not load the plan structure: {reason}',
+    openHistoryBlocked: 'the browser blocked the new tab (popup blocker): allow popups for this site and retry',
+    openHistoryFailed: 'could not open the raw history: {reason}',
   }
 }
 

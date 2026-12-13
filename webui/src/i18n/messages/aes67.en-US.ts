@@ -176,6 +176,10 @@ export default {
     // (pre-existing defect found by the real-browser run). Escape it as {'@'} so it renders as text.
     bufferLatencyHint: '1-50 ms; empty = decided by jitter_frames / the rt-host default (4 ms = 192 frames {\'@\'}48k)',
     bufferLatencyRange: 'target latency must be within {min}-{max} ms',
+    bufferLatencyClear: 'Use adaptive default',
+    bufferLatencyClearHint: 'Drop the explicit target latency for this stream and let jitter_frames / the adaptive controller decide',
+    bufferLatencyCleared: 'Cleared: once saved, no explicit latency is sent (adaptive decides)',
+    bufferLatencyClamped: 'Input {raw} ms is outside {min}-{max} ms; clamped to {value} ms',
     bufferNoSettings: 'the settings file is unavailable, so buffer settings cannot be changed',
     bufferSaveFailed: 'save failed: {message}',
     bufferRestartNote: 'The buffer mode and latency_ms are read when rt-host starts: saving only writes the settings file and does not change the running data plane.',

@@ -82,6 +82,10 @@ const messages = {
     downloadHint: '下载当前生效方案的原始字节（GET /api/plan/{sha256}）',
     downloadDone: '已下载 {file}',
     downloadFailed: '下载失败：{reason}',
+    historyLoadFailed: '读取历史版本失败：{reason}',
+    structLoadFailed: '读取方案结构失败：{reason}',
+    openHistoryBlocked: '浏览器拦住了新标签页（弹窗拦截），请允许本站弹窗后重试',
+    openHistoryFailed: '打开历史原文失败：{reason}',
   }
 }
 

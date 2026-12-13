@@ -493,6 +493,34 @@ export function latencyValid(value: number | null): boolean {
   return Number.isFinite(value) && value >= BUFFER_LATENCY_MIN_MS && value <= BUFFER_LATENCY_MAX_MS
 }
 
+/**
+ * 数字输入框的一次输入 → 草稿该写什么（B-fix 2026-12-13「输完就消失」）。
+ *
+ * 用户报的现象：AES67 页 → 折叠「缓冲设置」→ 输入目标延迟，**输完数字自己消失**。
+ * 根因是输入框当时写的是「单向值 + 每次 update:model-value 都回写草稿」：
+ * el-input-number 在输入中间态（清空、只输了小数点、光标过程中）会 emit null/undefined，
+ * 草稿被写成 null，:value 立刻把输入框清空 —— 用户看到的就是「输完就没了」。
+ *
+ * 语义（三种情况必须分开，不能一律赋值）：
+ * - null / undefined / NaN（输入中间态、被清空）→ **keep**：保持草稿原值，不写；
+ *   用户要清掉显式延迟，走「用自适应默认」这个明确操作（clear 路径），而不是靠删空输入框。
+ * - 有限且在 [MIN, MAX] → set，原样写。
+ * - 有限但越界 → set 成夹取后的边界值，并置 clamped=true，调用方**必须**给出可见提示
+ *   （静默改用户输入是最糟的一种「不假成功」）。
+ */
+export type LatencyInputOutcome =
+  | { kind: 'keep'; reason: 'intermediate' }
+  | { kind: 'set'; value: number; clamped: boolean }
+
+export function latencyInputOutcome(raw: number | null | undefined): LatencyInputOutcome {
+  if (raw === null || raw === undefined || typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return { kind: 'keep', reason: 'intermediate' }
+  }
+  if (raw < BUFFER_LATENCY_MIN_MS) return { kind: 'set', value: BUFFER_LATENCY_MIN_MS, clamped: true }
+  if (raw > BUFFER_LATENCY_MAX_MS) return { kind: 'set', value: BUFFER_LATENCY_MAX_MS, clamped: true }
+  return { kind: 'set', value: raw, clamped: false }
+}
+
 /** 深拷贝一路设置（不改动原对象；map 只在存在时复制）。 */
 export function cloneStreamSettings(stream: Aes67StreamSettings): Aes67StreamSettings {
   return {
