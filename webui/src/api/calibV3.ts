@@ -385,6 +385,145 @@ export interface CalibV3SolveJobDetail {
   extras: CalibV3SolveExtras
 }
 
+/* ------------------------------------------------------- 第 4 步对比 */
+
+/** 对比响应 schema（GET /api/calibration/compare）。 */
+export const CALIB_V3_COMPARE_SCHEMA = 'khaen-calibration-compare/v1'
+
+/** 对比请求参数：group 必填（后端按组给出三条曲线）。 */
+export interface CalibV3CompareParams {
+  project?: string
+  group: string
+}
+
+/** IR 产物引用（analysis/report.json 记录的 sha256，端点读 IR 时会复核）。 */
+export interface CalibV3CompareIrRef {
+  artifact: string
+  sha256: string
+  frames: number
+  sample_rate_hz: number
+}
+
+/** measured 的逐通道曲线（dB re 1 kHz，与求解器同一网格）。 */
+export interface CalibV3CompareMeasuredChannel {
+  dac: number
+  point_count: number
+  freq_min_hz: number | null
+  freq_max_hz: number | null
+  sample_rate_hz: number | null
+  response_sha256: string | null
+  ir: CalibV3CompareIrRef | null
+  points: CalibV3CurvePoint[]
+}
+
+/** measured 段：每通道一条曲线（point_count/freq_* 为跨通道聚合）。 */
+export interface CalibV3CompareMeasuredCurve {
+  source: string
+  unit: string | null
+  channel_count: number
+  point_count: number
+  freq_min_hz: number | null
+  freq_max_hz: number | null
+  sample_rate_hz: number | null
+  missing_channels: number[]
+  channels: CalibV3CompareMeasuredChannel[]
+}
+
+/** target 段：该组当前版本的目标曲线（点集逐点原样，不重采样）。 */
+export interface CalibV3CompareTargetCurve {
+  source: string
+  curve_id: string
+  sha256: string
+  points_sha256: string | null
+  created_at: string | null
+  updated_at: string | null
+  superseded_by: string | null
+  layout: string | null
+  group: string
+  name: string | null
+  note: string | null
+  interpolation: string | null
+  edge_policy: string | null
+  normalization: string | null
+  reference_gain_db: number | null
+  curtains: CalibV3Curtains | null
+  point_count: number
+  freq_min_hz: number | null
+  freq_max_hz: number | null
+  family: string | null
+  curve_source: string | null
+  points: CalibV3CurvePoint[]
+}
+
+/** predicted 的逐通道曲线（measured + solution.json 的 PEQ 级联，锚在 1 kHz）。 */
+export interface CalibV3ComparePredictedChannel {
+  dac: number
+  point_count: number
+  freq_min_hz: number | null
+  freq_max_hz: number | null
+  sample_rate_hz: number | null
+  peq_band_count: number
+  fit: Record<string, unknown> | null
+  points: CalibV3CurvePoint[]
+}
+
+/** predicted 段引用的 solution.json 身份（只搬运 daemon 写出的字段）。 */
+export interface CalibV3CompareSolutionRef {
+  path: string | null
+  sha256: string
+  plan_sha256: string | null
+  plan_graph_id: string | null
+  plan_sample_rate_hz: number | null
+  verdict: string | null
+}
+
+/** predicted 段：预测（不是实测），basis 明说算法口径。 */
+export interface CalibV3ComparePredictedCurve {
+  source: string
+  basis: string | null
+  anchor_hz: number | null
+  channel_count: number
+  point_count: number
+  freq_min_hz: number | null
+  freq_max_hz: number | null
+  solution: CalibV3CompareSolutionRef
+  channels: CalibV3ComparePredictedChannel[]
+}
+
+/** 一条曲线的顶层速览（点数 / 频率范围 / 通道数；缺失字段为 null）。 */
+export interface CalibV3CompareCurveSummary {
+  channel_count: number | null
+  point_count: number | null
+  freq_min_hz: number | null
+  freq_max_hz: number | null
+}
+
+/** GET /api/calibration/compare 的响应：三条曲线各自可能为 null（缺失项见 reasons）。 */
+export interface CalibV3CompareResponse {
+  schema: typeof CALIB_V3_COMPARE_SCHEMA
+  project: string
+  group: string
+  layout: string | null
+  channels: number[]
+  available: boolean
+  /** 三条曲线的点数/频率范围速览（与 curves 同源；缺失项为 null）。 */
+  summary: {
+    measured: CalibV3CompareCurveSummary | null
+    target: CalibV3CompareCurveSummary | null
+    predicted: CalibV3CompareCurveSummary | null
+  }
+  curves: {
+    measured: CalibV3CompareMeasuredCurve | null
+    target: CalibV3CompareTargetCurve | null
+    predicted: CalibV3ComparePredictedCurve | null
+  }
+  /** 缺失项的稳定原因码（键 = layout/measured/target/predicted）。 */
+  reasons: Record<string, string>
+  /** 同键的人读细节（daemon 原文，展示时原样保留）。 */
+  reason_details: Record<string, string>
+  notes: string[]
+}
+
 /** 后端错误体原样字段（apply 失败时展示 code/message/details，不改写）。 */
 export interface CalibV3DaemonError {
   status: number
@@ -821,6 +960,189 @@ export function parseSolution(body: unknown): CalibV3Solution {
   }
 }
 
+/* --------------------------------------------------------- 第 4 步对比解析 */
+
+function parseComparePoint(value: unknown, endpoint: string, path: string): CalibV3CurvePoint {
+  const record = asRecord(value, endpoint, path)
+  return { hz: requireNumber(record, 'hz', endpoint, path), db: requireNumber(record, 'db', endpoint, path) }
+}
+
+function parseComparePoints(value: unknown, endpoint: string, path: string): CalibV3CurvePoint[] {
+  if (!Array.isArray(value)) throw invalid(endpoint, path + ' must be an array of {hz,db} points')
+  return value.map((item, index) => parseComparePoint(item, endpoint, path + '[' + index + ']'))
+}
+
+function parseCompareIrRef(value: unknown, endpoint: string): CalibV3CompareIrRef | null {
+  const path = 'curves.measured.channels[].ir'
+  const record = optionalObject(value, endpoint, path)
+  if (record === null) return null
+  return {
+    artifact: requireString(record, 'artifact', endpoint, path),
+    sha256: requireString(record, 'sha256', endpoint, path),
+    frames: requireNumber(record, 'frames', endpoint, path),
+    sample_rate_hz: requireNumber(record, 'sample_rate_hz', endpoint, path)
+  }
+}
+
+function parseCompareMeasuredChannel(value: unknown, index: number, endpoint: string): CalibV3CompareMeasuredChannel {
+  const path = 'curves.measured.channels[' + index + ']'
+  const record = asRecord(value, endpoint, path)
+  return {
+    dac: requireNumber(record, 'dac', endpoint, path),
+    point_count: requireNumber(record, 'point_count', endpoint, path),
+    freq_min_hz: readNumber(record, 'freq_min_hz', endpoint, path),
+    freq_max_hz: readNumber(record, 'freq_max_hz', endpoint, path),
+    sample_rate_hz: readNumber(record, 'sample_rate_hz', endpoint, path),
+    response_sha256: readString(record, 'response_sha256', endpoint, path),
+    ir: parseCompareIrRef(record.ir, endpoint),
+    points: parseComparePoints(record.points, endpoint, path + '.points')
+  }
+}
+
+function parseCompareMeasuredCurve(value: unknown, endpoint: string): CalibV3CompareMeasuredCurve {
+  const path = 'curves.measured'
+  const record = asRecord(value, endpoint, path)
+  const channelsRaw = record.channels
+  if (!Array.isArray(channelsRaw)) throw invalid(endpoint, path + '.channels must be an array')
+  return {
+    source: requireString(record, 'source', endpoint, path),
+    unit: readString(record, 'unit', endpoint, path),
+    channel_count: requireNumber(record, 'channel_count', endpoint, path),
+    point_count: requireNumber(record, 'point_count', endpoint, path),
+    freq_min_hz: readNumber(record, 'freq_min_hz', endpoint, path),
+    freq_max_hz: readNumber(record, 'freq_max_hz', endpoint, path),
+    sample_rate_hz: readNumber(record, 'sample_rate_hz', endpoint, path),
+    missing_channels: readNumberArray(record, 'missing_channels', endpoint, path),
+    channels: channelsRaw.map((item, index) => parseCompareMeasuredChannel(item, index, endpoint))
+  }
+}
+
+function parseCompareTargetCurve(value: unknown, endpoint: string): CalibV3CompareTargetCurve {
+  const path = 'curves.target'
+  const record = asRecord(value, endpoint, path)
+  return {
+    source: requireString(record, 'source', endpoint, path),
+    curve_id: requireString(record, 'curve_id', endpoint, path),
+    sha256: requireString(record, 'sha256', endpoint, path),
+    points_sha256: readString(record, 'points_sha256', endpoint, path),
+    created_at: readString(record, 'created_at', endpoint, path),
+    updated_at: readString(record, 'updated_at', endpoint, path),
+    superseded_by: readString(record, 'superseded_by', endpoint, path),
+    layout: readString(record, 'layout', endpoint, path),
+    group: requireString(record, 'group', endpoint, path),
+    name: readString(record, 'name', endpoint, path),
+    note: readString(record, 'note', endpoint, path),
+    interpolation: readString(record, 'interpolation', endpoint, path),
+    edge_policy: readString(record, 'edge_policy', endpoint, path),
+    normalization: readString(record, 'normalization', endpoint, path),
+    reference_gain_db: readNumber(record, 'reference_gain_db', endpoint, path),
+    curtains: parseCurtains(record.curtains, endpoint, path + '.curtains'),
+    point_count: requireNumber(record, 'point_count', endpoint, path),
+    freq_min_hz: readNumber(record, 'freq_min_hz', endpoint, path),
+    freq_max_hz: readNumber(record, 'freq_max_hz', endpoint, path),
+    family: readString(record, 'family', endpoint, path),
+    curve_source: readString(record, 'curve_source', endpoint, path),
+    points: parseComparePoints(record.points, endpoint, path + '.points')
+  }
+}
+
+function parseComparePredictedChannel(value: unknown, index: number, endpoint: string): CalibV3ComparePredictedChannel {
+  const path = 'curves.predicted.channels[' + index + ']'
+  const record = asRecord(value, endpoint, path)
+  return {
+    dac: requireNumber(record, 'dac', endpoint, path),
+    point_count: requireNumber(record, 'point_count', endpoint, path),
+    freq_min_hz: readNumber(record, 'freq_min_hz', endpoint, path),
+    freq_max_hz: readNumber(record, 'freq_max_hz', endpoint, path),
+    sample_rate_hz: readNumber(record, 'sample_rate_hz', endpoint, path),
+    peq_band_count: requireNumber(record, 'peq_band_count', endpoint, path),
+    fit: optionalObject(record.fit, endpoint, path + '.fit'),
+    points: parseComparePoints(record.points, endpoint, path + '.points')
+  }
+}
+
+function parseCompareSolutionRef(value: unknown, endpoint: string): CalibV3CompareSolutionRef {
+  const path = 'curves.predicted.solution'
+  const record = asRecord(value, endpoint, path)
+  return {
+    path: readString(record, 'path', endpoint, path),
+    sha256: requireString(record, 'sha256', endpoint, path),
+    plan_sha256: readString(record, 'plan_sha256', endpoint, path),
+    plan_graph_id: readString(record, 'plan_graph_id', endpoint, path),
+    plan_sample_rate_hz: readNumber(record, 'plan_sample_rate_hz', endpoint, path),
+    verdict: readString(record, 'verdict', endpoint, path)
+  }
+}
+
+function parseComparePredictedCurve(value: unknown, endpoint: string): CalibV3ComparePredictedCurve {
+  const path = 'curves.predicted'
+  const record = asRecord(value, endpoint, path)
+  const channelsRaw = record.channels
+  if (!Array.isArray(channelsRaw)) throw invalid(endpoint, path + '.channels must be an array')
+  return {
+    source: requireString(record, 'source', endpoint, path),
+    basis: readString(record, 'basis', endpoint, path),
+    anchor_hz: readNumber(record, 'anchor_hz', endpoint, path),
+    channel_count: requireNumber(record, 'channel_count', endpoint, path),
+    point_count: requireNumber(record, 'point_count', endpoint, path),
+    freq_min_hz: readNumber(record, 'freq_min_hz', endpoint, path),
+    freq_max_hz: readNumber(record, 'freq_max_hz', endpoint, path),
+    solution: parseCompareSolutionRef(record.solution, endpoint),
+    channels: channelsRaw.map((item, index) => parseComparePredictedChannel(item, index, endpoint))
+  }
+}
+
+function parseCompareCurveSummary(value: unknown, endpoint: string, path: string): CalibV3CompareCurveSummary | null {
+  const record = optionalObject(value, endpoint, path)
+  if (record === null) return null
+  return {
+    channel_count: readNumber(record, 'channel_count', endpoint, path),
+    point_count: readNumber(record, 'point_count', endpoint, path),
+    freq_min_hz: readNumber(record, 'freq_min_hz', endpoint, path),
+    freq_max_hz: readNumber(record, 'freq_max_hz', endpoint, path)
+  }
+}
+
+/**
+ * 解析 GET /api/calibration/compare 的响应。
+ *
+ * 缺失项（缺数据）是**正常的**：曲线为 null、原因码在 reasons 里；这里只做形状校验，
+ * 不把 null 补成默认曲线、不把缺字段当空数组。
+ */
+export function parseCompareResponse(body: unknown): CalibV3CompareResponse {
+  const endpoint = '/api/calibration/compare'
+  const root = asRecord(body, endpoint, 'body')
+  if (root.schema !== CALIB_V3_COMPARE_SCHEMA) {
+    throw invalid(endpoint, 'schema must be "' + CALIB_V3_COMPARE_SCHEMA + '"')
+  }
+  const curvesRaw = asRecord(root.curves, endpoint, 'body.curves')
+  const summaryRaw = asRecord(root.summary, endpoint, 'body.summary')
+  const measured = curvesRaw.measured
+  const target = curvesRaw.target
+  const predicted = curvesRaw.predicted
+  return {
+    schema: CALIB_V3_COMPARE_SCHEMA,
+    project: requireString(root, 'project', endpoint, 'body'),
+    group: requireString(root, 'group', endpoint, 'body'),
+    layout: readString(root, 'layout', endpoint, 'body'),
+    channels: readNumberArray(root, 'channels', endpoint, 'body'),
+    available: requireBoolean(root, 'available', endpoint, 'body'),
+    summary: {
+      measured: parseCompareCurveSummary(summaryRaw.measured, endpoint, 'body.summary.measured'),
+      target: parseCompareCurveSummary(summaryRaw.target, endpoint, 'body.summary.target'),
+      predicted: parseCompareCurveSummary(summaryRaw.predicted, endpoint, 'body.summary.predicted')
+    },
+    curves: {
+      measured: measured === null || measured === undefined ? null : parseCompareMeasuredCurve(measured, endpoint),
+      target: target === null || target === undefined ? null : parseCompareTargetCurve(target, endpoint),
+      predicted: predicted === null || predicted === undefined ? null : parseComparePredictedCurve(predicted, endpoint)
+    },
+    reasons: parseReasons(root.reasons, endpoint),
+    reason_details: parseReasons(root.reason_details, endpoint),
+    notes: readStringArray(root, 'notes', endpoint, 'body')
+  }
+}
+
 /**
  * 取后端的结构化错误（code/message/details 原样）；非 ApiError（网络/超时/解析异常）返回 null。
  * 页面用它展示 apply 失败原文，尤其 E_SOLVE_PLAN_MISMATCH 的期望/实际 sha256。
@@ -894,6 +1216,8 @@ export interface CalibV3Api {
   rollbackJob(jobId: string, options?: CalibV3RequestOptions): Promise<CalibrationRollbackOutcome>
   cancelJob(jobId: string, options?: CalibV3RequestOptions): Promise<{ job_id: string | null; status: CalibrationJobStatus | null }>
   downloadArtifact(jobId: string, name: string, options?: CalibV3RequestOptions): Promise<CalibrationArtifactDownload>
+  /** 第 4 步对比：三条曲线（measured / target / predicted）+ 每项稳定原因码（只读）。 */
+  getCompare(params: CalibV3CompareParams, options?: CalibV3RequestOptions): Promise<CalibV3CompareResponse>
 }
 
 function curvePath(id: string): string {
@@ -1016,6 +1340,15 @@ export function createCalibV3Api(client: ApiClient): CalibV3Api {
 
     async downloadArtifact(jobId, name, options = {}) {
       return await jobs.downloadArtifact(jobId, name, options)
+    },
+
+    async getCompare(params, options = {}) {
+      const body = await client.get<unknown>('/api/calibration/compare', {
+        timeoutMs: CALIB_V3_TIMEOUT_MS,
+        query: { project: params.project, group: params.group },
+        ...(options.signal ? { signal: options.signal } : {})
+      })
+      return parseCompareResponse(body)
     }
   }
 }

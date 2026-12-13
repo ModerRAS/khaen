@@ -32,6 +32,7 @@ import {
   type CalibV3MeasureReport,
   type CalibV3Solution,
   type CalibV3SolveApplyError,
+  type CalibV3CompareResponse,
   type CalibV3SolveInputsEcho,
   type CalibV3RollbackReceipt,
   type CalibV3SolveJobDetail,
@@ -152,6 +153,21 @@ export interface CalibV3SolveState {
   appliedAt: string | null
 }
 
+export type CalibV3ComparePhase = 'idle' | 'loading' | 'ready' | 'error'
+
+/**
+ * 第 4 步对比状态（GET /api/calibration/compare 的只读视图）。
+ * 缺失项由 daemon 的 reasons 表达（页面显示原因码文案），前端不补曲线。
+ */
+export interface CalibV3CompareState {
+  /** 当前对比的组（来自后端派生组；空 = 还没选，loadCompare 用求解组兜底）。 */
+  group: string
+  phase: CalibV3ComparePhase
+  response: CalibV3CompareResponse | null
+  error: CalibrationErrorInfo | null
+  loading: boolean
+}
+
 export interface CalibV3State {
   step: CalibV3Step
   project: string
@@ -169,6 +185,7 @@ export interface CalibV3State {
   curve: CalibV3CurveDraftState
   measure: CalibV3MeasureState
   solve: CalibV3SolveState
+  compare: CalibV3CompareState
 }
 
 export function createInitialCalibV3State(): CalibV3State {
@@ -209,7 +226,19 @@ export function createInitialCalibV3State(): CalibV3State {
       starting: false,
       cancelling: false
     },
-    solve: createInitialSolveState()
+    solve: createInitialSolveState(),
+    compare: createInitialCompareState()
+  }
+}
+
+/** 第 4 步对比段的初始状态（组为空：loadCompare 用求解组兜底）。 */
+export function createInitialCompareState(): CalibV3CompareState {
+  return {
+    group: '',
+    phase: 'idle',
+    response: null,
+    error: null,
+    loading: false
   }
 }
 
@@ -388,6 +417,10 @@ export interface CalibV3Controller {
   clearSolve(): void
   applySolve(): Promise<CalibV3Result<CalibV3ApplyReceipt>>
   rollbackSolve(): Promise<CalibV3Result<CalibV3RollbackReceipt>>
+  /** 第 4 步：读一次三条曲线对比（只读；缺失项在响应里 null + reasons）。 */
+  loadCompare(): Promise<CalibV3Result<CalibV3CompareResponse>>
+  /** 切换对比的组（清掉旧响应，避免把上一个组的数据当成本组）。 */
+  setCompareGroup(groupId: string): void
   setStep(step: CalibV3Step): void
 }
 
@@ -1026,6 +1059,64 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     }
   }
 
+  /* -------------------------------------------------------- 第 4 步对比 */
+
+  /** 对比用哪个组：显式选择优先，其次第 3 步求解的组，最后第 2 步正在画的组。 */
+  function resolveCompareGroup(): string {
+    if (state.compare.group.length > 0) return state.compare.group
+    if (state.solve.group.length > 0) return state.solve.group
+    return state.curve.group
+  }
+
+  function setCompareGroup(groupId: string): void {
+    state.compare.group = groupId
+    state.compare.response = null
+    state.compare.error = null
+    state.compare.phase = 'idle'
+  }
+
+  /**
+   * 读三条曲线对比（GET /api/calibration/compare，只读）。
+   *
+   * 纪律：响应缺失项由 daemon 的 reasons 表达，本函数**不补曲线**；请求失败时保留 daemon 的
+   * code/message（页面原样展示），响应置 null（不拿上一次的旧数据冒充这一次）。
+   */
+  async function loadCompare(): Promise<CalibV3Result<CalibV3CompareResponse>> {
+    const group = resolveCompareGroup()
+    if (group.length === 0) {
+      const error = localError('no_group', 'no derived group is available, so there is nothing to compare')
+      state.compare.phase = 'error'
+      state.compare.error = error
+      state.compare.response = null
+      return { ok: false, error }
+    }
+    const project = normalizeProject(state.project)
+    if (state.project.trim().length > 0 && project === null) {
+      const error = localError('invalid_project', 'project id is invalid')
+      state.compare.phase = 'error'
+      state.compare.error = error
+      state.compare.response = null
+      return { ok: false, error }
+    }
+    state.compare.group = group
+    state.compare.loading = true
+    state.compare.phase = 'loading'
+    state.compare.error = null
+    try {
+      const response = await deps.api.getCompare(project === null ? { group } : { project, group })
+      state.compare.response = response
+      state.compare.phase = 'ready'
+      return { ok: true, value: response }
+    } catch (error) {
+      state.compare.response = null
+      state.compare.error = classifyCalibrationError(error)
+      state.compare.phase = 'error'
+      return failure(error)
+    } finally {
+      state.compare.loading = false
+    }
+  }
+
   function setStep(step: CalibV3Step): void {
     if (step === 3 || step === 4) syncSolveSelection()
     state.step = step
@@ -1056,6 +1147,8 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     clearSolve,
     applySolve,
     rollbackSolve,
+    loadCompare,
+    setCompareGroup,
     setStep
   }
 }

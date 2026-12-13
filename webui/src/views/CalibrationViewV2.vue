@@ -20,6 +20,7 @@ import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import PageHeader from '@/components/PageHeader.vue'
 import RefreshButton from '@/components/RefreshButton.vue'
+import CalibV3ComparePanel from '@/components/calibration/CalibV3ComparePanel.vue'
 import CalibV3CurveBoard from '@/components/calibration/CalibV3CurveBoard.vue'
 import CalibV3ErrorText from '@/components/calibration/CalibV3ErrorText.vue'
 import { calibrationErrorText } from '@/components/calibration/calibV3ErrorText'
@@ -68,6 +69,8 @@ function stepKey(step: CalibV3Step): 'measure' | 'curve' | 'solve' | 'compare' {
 
 function go(step: CalibV3Step): void {
   calibV3Controller.setStep(step)
+  // 第 4 步一进来就读一次三条曲线（只读 GET；失败原因显示在面板里，不额外弹错误）。
+  if (step === 4) void calibV3Controller.loadCompare()
 }
 
 /**
@@ -83,6 +86,9 @@ function onProjectChange(): void {
   if (project === loadedProject) return
   loadedProject = project
   void calibV3Controller.loadCurves()
+  // 换工程 = 换数据来源：清掉对比响应，避免把上一个工程的三条线当成本工程的。
+  calibV3Controller.setCompareGroup('')
+  if (state.step === 4) void calibV3Controller.loadCompare()
 }
 
 /* ------------------------------------------------------------ 第 1 步测量 */
@@ -511,6 +517,20 @@ async function applySolve(): Promise<void> {
 async function refreshSolve(): Promise<void> {
   const result = await calibV3Controller.refreshSolveJob()
   if (!result.ok) ElMessage.error(errorLine(result.error))
+}
+
+/* ------------------------------------------------ 第 4 步：三曲线对比 */
+
+/** 面板里的「重新读取」：失败时弹出 daemon 原文（面板里同时保留 code/message）。 */
+async function reloadCompare(): Promise<void> {
+  const result = await calibV3Controller.loadCompare()
+  if (!result.ok) ElMessage.error(errorLine(result.error))
+}
+
+/** 切换对比组：先清旧响应再读，绝不把上一个组的曲线留成"当前组"。 */
+function onCompareGroupChange(groupId: string): void {
+  calibV3Controller.setCompareGroup(groupId)
+  void reloadCompare()
 }
 
 /* -------------------------------------------------------------- 生命周期 */
@@ -1189,6 +1209,17 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
     <section v-else class="k-card c3-panel" data-testid="apply-panel">
       <h3>{{ t('calibV3.step4.title') }}</h3>
       <p class="k-small k-dim">{{ t('calibV3.step4.hint') }}</p>
+
+      <!-- 三条曲线（测量 / 目标 / 求解预测）：只读 GET /api/calibration/compare。 -->
+      <CalibV3ComparePanel
+        :compare="state.compare.response"
+        :error="state.compare.error"
+        :group="state.compare.group"
+        :groups="groups"
+        :loading="state.compare.loading"
+        @reload="reloadCompare"
+        @change-group="onCompareGroupChange"
+      />
 
       <div v-if="!hasApplicablePlan" class="c3-warn c3-apply-empty" role="alert">
         <strong>{{ t('calibV3.step4.noPlanTitle') }}</strong>

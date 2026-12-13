@@ -22,6 +22,7 @@
 //! | GET | /api/calibration/groups | 200 | 第 2 步：按当前布局派生组（T19；组定义不落盘，见 calib/targets.rs） |
 //! | POST/GET | /api/calibration/target-curves | 201/200 | 第 2 步：按组目标曲线（内容寻址落 projects/<id>/targets/，T19） |
 //! | GET/PUT/DELETE | /api/calibration/target-curves/{id} | 200/204 | 第 2 步：详情 / 新版本（旧条目 superseded_by）/ 删除（T19） |
+//! | GET | /api/calibration/compare | 200 | 第 4 步：三条曲线对比（measured / target / predicted）+ 每项稳定原因码（只读，不写盘） |
 //!
 //! 所有 /api 路径都过现有 auth 中间件（登录会话；写方法额外 CSRF），错误体固定
 //! `{"error":{"code","message","details"}}`（PLAN §4.1）。缺失字段一律 null + `reasons`，
@@ -112,6 +113,9 @@ pub fn routes() -> Router<std::sync::Arc<DaemonState>> {
                 .put(super::targets::update_target_curve)
                 .delete(super::targets::delete_target_curve),
         )
+        // 第 4 步「对比」：三条曲线（measured / target / predicted）的只读视图。
+        // 纯加法：不写盘、不碰设备；缺项一律 null + 稳定原因码，实现在 calib/compare.rs。
+        .route("/api/calibration/compare", get(super::compare::get_compare))
 }
 
 // ---------------------------------------------------------------------------

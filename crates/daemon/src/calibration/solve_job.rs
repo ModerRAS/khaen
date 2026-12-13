@@ -523,14 +523,17 @@ pub struct SolveOutcome {
 // ---------------------------------------------------------------------------
 
 /// 一条从实测 IR 算出的幅度曲线（相对 1 kHz 的形状）。
+///
+/// pub(crate) 而不是私有：第 4 步「对比」（`calibration::compare`）必须给用户看
+/// **求解器实际吃到的那条实测曲线**，只能走同一份 IR -> dB 口径；另写一份就是两个真相。
 #[derive(Clone, Debug, PartialEq)]
-struct MeasuredCurve {
+pub(crate) struct MeasuredCurve {
     /// 对数频率网格（严格升序；20 Hz .. min(20 kHz, 0.45 fs)）。
-    grid: Vec<f64>,
+    pub(crate) grid: Vec<f64>,
     /// 每个网格点的幅度（dB，已减 1 kHz 处的值）。
-    values_db: Vec<f64>,
+    pub(crate) values_db: Vec<f64>,
     /// 曲线内容 sha256（对网格与数值的规范序列化；写进 solution 供对账）。
-    sha256: String,
+    pub(crate) sha256: String,
 }
 
 /// 对数频率网格：从 lo_hz 起按 octave 步进，最后一个点**正好**是 hi_hz（严格升序）。
@@ -602,7 +605,9 @@ fn curve_digest(grid: &[f64], values_db: &[f64]) -> String {
 ///
 /// 为什么锚在 1 kHz：PEQ fit 的目标形状（prepare_target_for_source）也是"减掉参考频率处的
 /// 值"之后的相对形状，两边同一锚点，残差才可比（与 cal-tools 的 L2 步骤同口径）。
-fn measured_curve(ir: &[f64], sample_rate_hz: u32) -> Result<MeasuredCurve, SolveError> {
+///
+/// pub(crate)：第 4 步对比端点复用同一条口径（见 `calibration::compare`）。
+pub(crate) fn measured_curve(ir: &[f64], sample_rate_hz: u32) -> Result<MeasuredCurve, SolveError> {
     if ir.is_empty() {
         return Err(SolveError::new(
             E_SOLVE_MEASUREMENT,
@@ -653,7 +658,9 @@ fn measured_curve(ir: &[f64], sample_rate_hz: u32) -> Result<MeasuredCurve, Solv
 }
 
 /// 读一份分析的 IR 产物（f32 小端）并复核分析报告记录的 sha256。
-fn read_ir_f32le(path: &Path, recorded_sha256: &str) -> Result<Vec<f64>, SolveError> {
+///
+/// pub(crate)：第 4 步对比端点读同一份 IR 产物（同一份 sha256 复核，不另写一套）。
+pub(crate) fn read_ir_f32le(path: &Path, recorded_sha256: &str) -> Result<Vec<f64>, SolveError> {
     let bytes = fs::read(path).map_err(|error| {
         SolveError::new(
             E_SOLVE_MEASUREMENT,

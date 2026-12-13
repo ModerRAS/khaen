@@ -109,6 +109,7 @@ function fakeApi(overrides: Partial<CalibV3Api> = {}): CalibV3Api {
     rollbackJob: notImplemented,
     cancelJob: notImplemented,
     downloadArtifact: notImplemented,
+    getCompare: notImplemented,
     ...overrides
   }
 }

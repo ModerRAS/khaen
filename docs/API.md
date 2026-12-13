@@ -383,6 +383,61 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
   文件缺失/不可读仍是既有 409 `plan_unavailable`；对账失败时**一次都不发**控制面 `prepare`，失败码写进 job 的 `apply.error`（GET 详情见 `apply.error.code`）。commit 成功后 job `apply_state=applied`、`apply.applied_version/applied_at/plan_sha256` 回写（`apply.plan_sha256` 取工程方案身份），GET 详情 `applied:true`。**幂等**：同一 job 已有回执再 apply → 409 `apply_already_applied`（`details.receipt` 给既有回执），不会第二次下发 prepare/commit。`PREDICTED_ONLY` 不是 PASS，apply 成功也不代表实测通过；job 本身永不自动 apply。
 - **取消/重启**：取消在 stage 边界生效（`solve_g` 是一次不可中断的离线数学通过，不出声、不碰设备）；daemon 重启时 pending 的求解 job 被 **abandon 成 failed** 并带真实原因（同一条请求重提即可，不自动 resume）。
 
+### 7.4 第 4 步「对比」（`GET /api/calibration/compare`，只读加法端点）
+
+四步页第 4 步要看的「测量 / 目标 / 求解预测」三条曲线此前没有后端来源（groups/target-curves 只给曲线，
+solve job 只给摘要）。本端点是**只读视图**：不测量、不求解、不写盘、不碰设备，只把工程目录里
+已经落盘的真实产物拼成同一 dB 基准下的三条曲线。
+
+| 方法 | 路径 | 请求 | 成功响应 |
+|---|---|---|---|
+| GET | `/api/calibration/compare` | `?project=<id>&group=<组 id>`（`project` 可选，缺省取 `KHAEN_CAL_MEASURE_PROJECT`，再缺省 `default`；`group` 必填） | 200 `{ok, schema:"khaen-calibration-compare/v1", project, group, layout, channels, available, summary:{measured, target, predicted}, curves:{measured, target, predicted}, reasons, reason_details, notes}` |
+
+**三条曲线的来源（只读已有产物）**
+
+- `measured`：`projects/<id>/analysis/report.json` 的每通道 IR 引用（`artifact` + `sha256`）→ 读
+  `projects/<id>/analysis/ir/ch<N>.f32` 时按报告记录的 sha256 复核 → 复用**求解器同一条**口径
+  （`solve_job::measured_curve`）得到**相对 1 kHz 的对数网格幅度**。逐通道：
+  `{dac, point_count, freq_min_hz, freq_max_hz, sample_rate_hz, response_sha256, ir:{artifact,sha256,frames,sample_rate_hz}, points:[{hz,db}]}`；
+  `point_count/freq_min_hz/freq_max_hz` 是跨通道聚合（最大点数 / 最小频率 / 最大频率）。
+- 顶层 `summary`：三条曲线各自 `{channel_count, point_count, freq_min_hz, freq_max_hz}`（缺失项为 `null`），
+  供前端先看点数与频率范围再决定画图；`curves` 里是同源明细（更完整的字段在那里）。
+- `target`：`projects/<id>/targets/` 里该组**当前版本**（`superseded_by = null`，多条取 `created_at` 最新）
+  的文件，点集**逐点原样**返回（不重采样、不裁剪、不归一化）：`{curve_id, sha256, points_sha256,
+  created_at, updated_at, layout, group, name, note, interpolation, edge_policy, normalization,
+  reference_gain_db, curtains, point_count, freq_min_hz, freq_max_hz, family, curve_source, points:[{hz,db}]}`。
+- `predicted`：`projects/<id>/solution/solution.json` 里该组每通道的 PEQ `b`/`a` 系数，按
+  `crates/calibration/src/plan_levels.rs` 文档的 biquad 稳态口径算级联幅度，再叠到 measured 上：
+  **`predicted(f) = measured(f) + peq(f) − peq(1 kHz)`**（1 kHz 锚点与 measured/target 同源）。
+  逐通道 `{dac, point_count, freq_min_hz, freq_max_hz, sample_rate_hz, peq_band_count, fit:{modal_residual_after_p,trim_db,headroom_db,headroom_pass}, points:[{hz,db}]}`，
+  顶层另有 `source` / `basis` / `anchor_hz` / `solution:{path,sha256,plan_sha256,plan_graph_id,plan_sample_rate_hz,verdict}`。
+  **predicted 是预测不是实测**：没有 remeasure、没有 holdout，`basis` 与 `notes` 都明说。
+
+**null 语义 + 稳定原因码**（`reasons` 的键是缺失项、值是稳定码；`reason_details` 同键给人读细节）
+
+| 键 | 稳定码 | 含义 |
+|---|---|---|
+| `layout` | `layout_unavailable` | 当前布局不可派生（无 audio profile / 通道模型），组→通道未知 |
+| `measured` | `measurement_missing` / `analysis_missing` / `analysis_unreadable` / `ir_missing` / `ir_untrustworthy` / `measured_unavailable` | 没有测量索引 / 有测量但没有分析 / 分析报告畸形 / IR 文件缺失 / IR 与报告 sha256 不符 / 算不出幅度曲线 |
+| `target` | `target_missing` / `target_unreadable` | 该组没有当前版本曲线 / 有文件但内容与 id 不符 |
+| `predicted` | `solution_missing` / `solution_unreadable` / `solution_group_missing` / `predicted_needs_measured` / `predicted_unavailable` | 没有 solution.json / 畸形或缺 `plan.sample_rate_hz` / solution 里没有该组通道 / 没有实测曲线可叠 / 预测点算不出来 |
+
+- 缺失项一律 `null`（`curves.<项> = null`），**不补点、不插值、不拿默认曲线顶上**；`available` 只在三条
+  曲线都存在时为 `true`。
+- 布局不可派生时 `layout:null`、`channels:[]`，三条都给 `null` + `layout_unavailable`（不按 2.0 硬猜）。
+
+**状态码**
+
+| 情况 | HTTP / code | 说明 |
+|---|---|---|
+| 成功 | 200 | 三条齐全或部分缺失（缺失走 `available:false` + `reasons`，**不是** 409/500） |
+| 未知 query 参数 / 缺 `group` / 空 `group` / 非法 `project` | 400 `invalid_request` | `details.field` 指向字段（全局 M1 错误体，见 §1） |
+| 工程目录不存在 | 404 `E_COMPARE_PROJECT_NOT_FOUND` | 先跑第 1 步测量 |
+| 布局可派生但没有这个组 | 404 `E_COMPARE_GROUP_NOT_FOUND` | `details.groups` 给当前可派生的组 |
+| 目标曲线 / solution 文件损坏 | 200（`target_unreadable` / `solution_unreadable`） | 只读视图不修复、不 500；磁盘原文件不动 |
+
+- 只读纪律：端点不写任何文件（集成测试断言调用前后工程目录逐字节不变），也不读设备状态。
+
 ## 8. 系统
 | 方法 | 路径 | 请求 | 响应 |
 |---|---|---|---|

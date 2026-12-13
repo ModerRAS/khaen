@@ -26,6 +26,10 @@
 //!   `solution.json` / 工程 `manifest.sha256` / job 报告四方对账（sha256 + 字节数 + graph_id），
 //!   全部一致才复用**既有**两阶段控制面 apply（prepare -> commit）；不符即 409
 //!   `E_SOLVE_PLAN_MISMATCH`，同一 job 重复 apply 返回 409 + 既有回执（不重复下发）；
+//! - [`compare`]：第 4 步「对比」的只读端点（GET /api/calibration/compare）——把工程里已有的
+//!   真实产物拼成三条曲线（measured = analysis/ir 的实测幅度、target = targets/ 的当前目标曲线、
+//!   predicted = measured + solution.json 的 PEQ 级联），缺项一律 null + 稳定原因码，
+//!   不重测、不重算求解、不写盘；
 //! - [`not_wired`]：未接线/初始化失败时的诚实降级（503 `not_wired` / 空列表 + reason）；
 //! - [`store`]：上传文件存储（内容寻址 + 原子写 + 0600）、产物白名单与 Content-Type；
 //! - [`mic`]：麦克风 profile（真实校准桥接 C1）：UMIK txt 校验 + 内容寻址存储 +
@@ -54,6 +58,7 @@
 pub mod analysis;
 pub mod api;
 pub mod backend;
+pub mod compare;
 pub mod measure_job;
 pub mod measure_tool;
 pub mod mic;

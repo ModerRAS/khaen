@@ -1,0 +1,1406 @@
+//! 第 4 步「对比」的只读 REST 端点（GET /api/calibration/compare）。
+//!
+//! # 为什么现在加
+//!
+//! 四步页的第 4 步（webui CalibrationViewV2.vue 的 compare/apply）此前只有 apply 相关控件：
+//! 用户看不到「测量 / 目标 / 求解预测」三条曲线，也就没法判断方案值不值得应用。daemon 侧
+//! 没有任何端点同时给出这三条曲线（groups/target-curves 只给曲线，solve job 只给摘要），
+//! 于是前端只能空着 —— 本模块补上这个契约缺口。
+//!
+//! # 三条曲线各自从哪来（只读工程里已有的真实产物，不重测、不重算求解）
+//!
+//! - measured：projects/<id>/analysis/report.json 里每通道 IR 的 artifact + sha256
+//!   -> 读 projects/<id>/analysis/ir/ch<N>.f32（读的时候按报告记录的 sha256 复核）
+//!   -> 调 solve_job::measured_curve（**与求解器同一口径**：相对 1 kHz 的对数网格幅度）。
+//!   为什么必须复用求解器的函数：第 4 步要看的就是「求解器当时吃到的实测曲线」，另写一份
+//!   FFT/归一化就是两个真相（D-027 的教训）。
+//! - target：projects/<id>/targets/<内容 id>.json 里该组**当前版本**（superseded_by = null）
+//!   的点集，逐点原样返回（不重采样、不裁剪、不归一化）。
+//! - predicted：projects/<id>/solution/solution.json 里该组每通道的 PEQ b/a 系数，按
+//!   crates/calibration/src/plan_levels.rs 文档里的 biquad 口径算级联幅度（dB），再叠到 measured 上：
+//!   predicted(f) = measured(f) + peq(f) - peq(1 kHz)。1 kHz 锚点与 measured/target 同源，
+//!   三条曲线才在同一 dB 基准上可比。
+//!
+//! # 为什么 predicted 要叠 measured（备选方案与否决理由）
+//!
+//! 备选 A（否）：predicted 只给 PEQ 级联幅度（0 dB = 不滤波）。它是**修正量**不是**房间响应**，
+//!   和目标曲线不是同一物理量，画在一起会误导（用户会以为房间在 1 kHz 处 0 dB）。
+//! 备选 B（否）：predicted 完全不从 solution 推，直接给 null + reason，等将来 solution.json
+//!   里存了响应曲线再说。这样第 4 步永远只有两条线，等于没补缺口。
+//! 选择：由 solution.json 里**求解器自己写出的**系数做确定性推演，并显式标注 basis/source；
+//!   系数是真实求解产物，推演不引入任何编造的点（网格与 measured 逐点相同）。
+//! 代价/边界：predicted 依赖 measured（没有实测就没有预测），且只覆盖 PEQ 段（方案里的
+//!   整体增益/延迟不改变相对形状，故不影响本口径；矩阵/路由不参与，因为按 DAC 逐通道比较）。
+//! 违背信号：如果哪天把 predicted 存成文件、或在这里另写一份曲线拟合，就说明偏离了本意。
+//!
+//! # 诚实边界
+//!
+//! - predicted 是**预测**，不是实测：响应里 basis/source 明说，页面文案也必须标注。
+//! - 缺任何一个产物都给 null + 稳定 reason 码（reasons）+ 人读细节（reason_details），
+//!   **绝不补点、不插值造曲线、不拿默认曲线顶上**。
+//! - 损坏的目标曲线/solution 不静默修复，也不 500：只读视图里给 null + target_unreadable /
+//!   solution_unreadable，并保留磁盘上的原文件不动。
+//!
+//! # 端点语义
+//!
+//! | 情况 | HTTP | 说明 |
+//! |---|---|---|
+//! | 参数非法（未知参数/缺 group/工程 id 非法） | 400 | invalid_request（沿用全局错误体） |
+//! | 工程目录不存在 | 404 | E_COMPARE_PROJECT_NOT_FOUND |
+//! | 布局可派生但组不在其中 | 404 | E_COMPARE_GROUP_NOT_FOUND |
+//! | 布局不可派生 | 200 | available=false，reasons.layout=layout_unavailable |
+//! | 产物缺失/损坏 | 200 | 对应曲线 null + reason 码；available 只在三条都在时为 true |
+//!
+//! GET /api/calibration/compare?project=<id>&group=<group-id>（两者都只读；不写盘、不碰设备）
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::{json, Value};
+
+use khaen_calibration::job::sha256_hex;
+
+use crate::calibration::analysis::{
+    ANALYSIS_DIR, ANALYSIS_IR_SUBDIR, ANALYSIS_REPORT_FILE, ANALYSIS_REPORT_SCHEMA,
+};
+use crate::calibration::measure_job::{
+    default_project_from_env, resolve_project_id, MeasureJobInputs, PROJECT_MEASUREMENT_DIR,
+    PROJECT_MEASUREMENT_INDEX,
+};
+use crate::calibration::service::CalibrationError;
+use crate::calibration::solve_job::{
+    measured_curve, read_ir_f32le, MeasuredCurve, SOLUTION_DIR, SOLUTION_FILE, SOLUTION_SCHEMA,
+};
+use crate::calibration::targets::{
+    groups_from_state, read_curve_file, CurveReadError, GroupsDerivation, TargetCurveFile,
+    TARGETS_DIR,
+};
+use crate::DaemonState;
+
+// ---------------------------------------------------------------------------
+// schema / 稳定码
+// ---------------------------------------------------------------------------
+
+/// 对比响应 schema。
+pub const COMPARE_SCHEMA: &str = "khaen-calibration-compare/v1";
+/// 工程目录不存在（404）。
+pub const E_COMPARE_PROJECT_NOT_FOUND: &str = "E_COMPARE_PROJECT_NOT_FOUND";
+/// 布局里没有这个组（404）。
+pub const E_COMPARE_GROUP_NOT_FOUND: &str = "E_COMPARE_GROUP_NOT_FOUND";
+
+/// 原因码：当前布局不可派生（不知道组 -> 通道，三条都给不出）。
+pub const REASON_LAYOUT_UNAVAILABLE: &str = "layout_unavailable";
+/// 原因码：工程里没有 measurement/measurement.json。
+pub const REASON_MEASUREMENT_MISSING: &str = "measurement_missing";
+/// 原因码：有测量但没有分析产物（analysis/report.json）。
+pub const REASON_ANALYSIS_MISSING: &str = "analysis_missing";
+/// 原因码：analysis/report.json 存在但畸形/不可读。
+pub const REASON_ANALYSIS_UNREADABLE: &str = "analysis_unreadable";
+/// 原因码：分析报告列了该通道但 IR 文件不存在。
+pub const REASON_IR_MISSING: &str = "ir_missing";
+/// 原因码：IR 文件字节与报告记录的 sha256 不符（被换过）。
+pub const REASON_IR_UNTRUSTWORTHY: &str = "ir_untrustworthy";
+/// 原因码：IR 读到了但算不出幅度曲线（空 IR/采样率不可用等）。
+pub const REASON_MEASURED_UNAVAILABLE: &str = "measured_unavailable";
+/// 原因码：该组没有目标曲线。
+pub const REASON_TARGET_MISSING: &str = "target_missing";
+/// 原因码：targets/ 里有该组的文件但都不可信（内容与 id 不符等）。
+pub const REASON_TARGET_UNREADABLE: &str = "target_unreadable";
+/// 原因码：工程里没有 solution/solution.json。
+pub const REASON_SOLUTION_MISSING: &str = "solution_missing";
+/// 原因码：solution.json 畸形/不可读/该组系数不完整。
+pub const REASON_SOLUTION_UNREADABLE: &str = "solution_unreadable";
+/// 原因码：solution.json 里没有属于该组的通道。
+pub const REASON_SOLUTION_GROUP_MISSING: &str = "solution_group_missing";
+/// 原因码：有 solution 也有实测曲线，但预测点算不出来（系数非有限等）。
+pub const REASON_PREDICTED_UNAVAILABLE: &str = "predicted_unavailable";
+/// 原因码：有 solution 但没有实测曲线，预测无从谈起。
+pub const REASON_PREDICTED_NEEDS_MEASURED: &str = "predicted_needs_measured";
+
+/// 预测曲线的锚点频率（与 measured_curve / 目标曲线 ref_1k 同一口径）。
+pub const PREDICTED_ANCHOR_HZ: f64 = 1_000.0;
+
+// ---------------------------------------------------------------------------
+// 路由 handler
+// ---------------------------------------------------------------------------
+
+/// GET /api/calibration/compare：三条曲线 + 每项的稳定原因码（只读）。
+pub(crate) async fn get_compare(
+    State(state): State<Arc<DaemonState>>,
+    query: Result<Query<HashMap<String, String>>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    match build_compare(&state, query) {
+        Ok(body) => ok_json(body),
+        Err(error) => error.into_response(),
+    }
+}
+
+fn ok_json(mut value: Value) -> Response {
+    if let Some(object) = value.as_object_mut() {
+        object.insert("ok".to_string(), Value::Bool(true));
+    }
+    (StatusCode::OK, Json(value)).into_response()
+}
+
+/// 组装响应（纯读；任何缺失都进 reasons，不 500）。
+fn build_compare(
+    state: &DaemonState,
+    query: Result<Query<HashMap<String, String>>, axum::extract::rejection::QueryRejection>,
+) -> Result<Value, CalibrationError> {
+    let params = query_params(query)?;
+    reject_unknown_query(&params, &["project", "group"])?;
+    let group = required_group(&params)?;
+    let project = resolve_project(params.get("project").map(String::as_str))?;
+
+    let project_dir = crate::calibration::targets::project_root(state.state_dir(), &project);
+    if !project_dir.is_dir() {
+        return Err(CalibrationError::new(
+            StatusCode::NOT_FOUND,
+            E_COMPARE_PROJECT_NOT_FOUND,
+            format!(
+                "project {project:?} does not exist: {} is not a directory (measure it first in step 1)",
+                project_dir.display()
+            ),
+        )
+        .with_detail("project", json!(project)));
+    }
+
+    let derivation = groups_from_state(state);
+    let mut reasons: BTreeMap<String, String> = BTreeMap::new();
+    let mut reason_details: BTreeMap<String, String> = BTreeMap::new();
+
+    let (layout, channels): (Option<String>, Vec<u16>) = if derivation.is_available() {
+        let layout = derivation.layout.clone();
+        match derivation.group(&group) {
+            Some(view) => (layout, view.channels.clone()),
+            None => {
+                return Err(group_not_found(&project, &group, &derivation));
+            }
+        }
+    } else {
+        reasons.insert("layout".to_string(), REASON_LAYOUT_UNAVAILABLE.to_string());
+        reason_details.insert(
+            "layout".to_string(),
+            derivation
+                .reasons
+                .get("groups")
+                .cloned()
+                .unwrap_or_else(|| "the current speaker layout could not be derived".to_string()),
+        );
+        (None, Vec::new())
+    };
+
+    // measured / predicted 需要"组 -> DAC 通道"的映射；布局不可派生时两者都明确不可用。
+    let (measured_value, measured_curves) = if layout.is_none() {
+        reasons.insert(
+            "measured".to_string(),
+            REASON_LAYOUT_UNAVAILABLE.to_string(),
+        );
+        (None, BTreeMap::new())
+    } else {
+        measured_block(&project_dir, &channels, &mut reasons, &mut reason_details)
+    };
+
+    let target_value = target_block(
+        &project_dir,
+        &project,
+        &group,
+        &mut reasons,
+        &mut reason_details,
+    );
+
+    let predicted_value = if layout.is_none() {
+        reasons.insert(
+            "predicted".to_string(),
+            REASON_LAYOUT_UNAVAILABLE.to_string(),
+        );
+        None
+    } else {
+        predicted_block(
+            &project_dir,
+            &group,
+            &measured_curves,
+            &mut reasons,
+            &mut reason_details,
+        )
+    };
+
+    let available = measured_value.is_some() && target_value.is_some() && predicted_value.is_some();
+    // 顶层速览：三条曲线各自的点数/频率范围（前端画图与表格先看这一层，不用自己遍历通道）。
+    let summary = json!({
+        "measured": measured_value.as_ref().map(curve_summary).unwrap_or(Value::Null),
+        "target": target_value.as_ref().map(curve_summary).unwrap_or(Value::Null),
+        "predicted": predicted_value.as_ref().map(curve_summary).unwrap_or(Value::Null),
+    });
+    let body = json!({
+        "schema": COMPARE_SCHEMA,
+        "project": project,
+        "group": group,
+        "layout": layout,
+        "channels": channels,
+        "available": available,
+        "summary": summary,
+        "curves": {
+            "measured": measured_value.unwrap_or(Value::Null),
+            "target": target_value.unwrap_or(Value::Null),
+            "predicted": predicted_value.unwrap_or(Value::Null),
+        },
+        "reasons": reasons,
+        "reason_details": reason_details,
+        "notes": [
+            "this endpoint is read-only: it never measures, solves, writes a file or touches a device",
+            "measured and predicted are relative to 1 kHz on the same logarithmic grid the solver fitted against; the target curve is returned exactly as stored (its own points, no resampling)",
+            "predicted is a PREDICTION (measured + solved PEQ cascade re-anchored at 1 kHz), not a measurement: there is no remeasure and no holdout here",
+        ],
+    });
+    Ok(body)
+}
+
+/// 一条曲线的顶层速览（点数 / 频率范围 / 通道数；缺失字段为 null，不补值）。
+fn curve_summary(block: &Value) -> Value {
+    let field = |key: &str| block.get(key).cloned().unwrap_or(Value::Null);
+    json!({
+        "channel_count": field("channel_count"),
+        "point_count": field("point_count"),
+        "freq_min_hz": field("freq_min_hz"),
+        "freq_max_hz": field("freq_max_hz"),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// measured：analysis/report.json + IR -> 幅度曲线（与求解器同一口径）
+// ---------------------------------------------------------------------------
+
+/// 分析报告里一个通道的 IR 引用（对比端点只信报告里记录的 sha256）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IrReference {
+    /// 相对 analysis/ 的 IR 路径（报告里的 ir.artifact）。
+    artifact: String,
+    /// 分析时记录的字节 sha256。
+    sha256: String,
+    /// 样本数（报告里记录的 frames）。
+    frames: u64,
+    /// IR 采样率（Hz）。
+    sample_rate_hz: u32,
+}
+
+/// 读 analysis/report.json 的通道 -> IR 引用表。
+enum AnalysisReadFailure {
+    /// 报告文件不存在。
+    Missing,
+    /// 存在但读不出来/畸形。
+    Unreadable(String),
+}
+
+fn read_analysis_channels(
+    project_dir: &Path,
+) -> Result<BTreeMap<u32, IrReference>, AnalysisReadFailure> {
+    let analysis_dir = project_dir.join(ANALYSIS_DIR);
+    let report_path = analysis_dir.join(ANALYSIS_REPORT_FILE);
+    if !report_path.is_file() {
+        return Err(AnalysisReadFailure::Missing);
+    }
+    let bytes = match fs::read(&report_path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return Err(AnalysisReadFailure::Unreadable(format!(
+                "cannot read {}: {error}",
+                report_path.display()
+            )))
+        }
+    };
+    let report: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        AnalysisReadFailure::Unreadable(format!(
+            "{} is not valid JSON: {error}",
+            report_path.display()
+        ))
+    })?;
+    let object = report.as_object().ok_or_else(|| {
+        AnalysisReadFailure::Unreadable("analysis report is not a JSON object".to_string())
+    })?;
+    let schema = object.get("schema").and_then(Value::as_str).unwrap_or("");
+    if schema != ANALYSIS_REPORT_SCHEMA {
+        return Err(AnalysisReadFailure::Unreadable(format!(
+            "analysis report schema {schema:?} is not {ANALYSIS_REPORT_SCHEMA:?}"
+        )));
+    }
+    let channels = object
+        .get("channels")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            AnalysisReadFailure::Unreadable("analysis report has no channels array".to_string())
+        })?;
+    let mut references = BTreeMap::new();
+    for (index, entry) in channels.iter().enumerate() {
+        let channel = entry
+            .as_object()
+            .and_then(|entry| entry.get("channel"))
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| {
+                AnalysisReadFailure::Unreadable(format!(
+                    "analysis report channels[{index}].channel is not a u32"
+                ))
+            })?;
+        let ir = entry
+            .as_object()
+            .and_then(|entry| entry.get("ir"))
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                AnalysisReadFailure::Unreadable(format!(
+                    "analysis report channels[{index}] has no ir object"
+                ))
+            })?;
+        let artifact = ir
+            .get("artifact")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                AnalysisReadFailure::Unreadable(format!(
+                    "analysis report channels[{index}].ir.artifact is missing"
+                ))
+            })?;
+        let sha256 = ir
+            .get("sha256")
+            .and_then(Value::as_str)
+            .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or_else(|| {
+                AnalysisReadFailure::Unreadable(format!(
+                    "analysis report channels[{index}].ir.sha256 is not 64 hex characters"
+                ))
+            })?;
+        let frames = ir
+            .get("frames")
+            .and_then(Value::as_u64)
+            .filter(|value| *value > 0)
+            .ok_or_else(|| {
+                AnalysisReadFailure::Unreadable(format!(
+                    "analysis report channels[{index}].ir.frames is not a positive integer"
+                ))
+            })?;
+        let sample_rate_hz = ir
+            .get("sample_rate_hz")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .ok_or_else(|| {
+                AnalysisReadFailure::Unreadable(format!(
+                    "analysis report channels[{index}].ir.sample_rate_hz is not a positive integer"
+                ))
+            })?;
+        if references.contains_key(&channel) {
+            return Err(AnalysisReadFailure::Unreadable(format!(
+                "analysis report lists channel {channel} twice"
+            )));
+        }
+        references.insert(
+            channel,
+            IrReference {
+                artifact: artifact.to_string(),
+                sha256: sha256.to_ascii_lowercase(),
+                frames,
+                sample_rate_hz,
+            },
+        );
+    }
+    Ok(references)
+}
+
+/// measured 段：每通道一条曲线 + 元数据；一个都算不出来时整段 null + reason 码。
+fn measured_block(
+    project_dir: &Path,
+    channels: &[u16],
+    reasons: &mut BTreeMap<String, String>,
+    details: &mut BTreeMap<String, String>,
+) -> (Option<Value>, BTreeMap<u32, MeasuredCurve>) {
+    let measurement_index = project_dir
+        .join(PROJECT_MEASUREMENT_DIR)
+        .join(PROJECT_MEASUREMENT_INDEX);
+    let has_measurement = measurement_index.is_file();
+    let references = match read_analysis_channels(project_dir) {
+        Ok(references) => references,
+        Err(AnalysisReadFailure::Missing) => {
+            let (code, detail) = if has_measurement {
+                (
+                    REASON_ANALYSIS_MISSING,
+                    format!(
+                        "the project has a measurement index but no analysis report ({}); the analysis runs inside the solve step (step 3)",
+                        project_dir.join(ANALYSIS_DIR).join(ANALYSIS_REPORT_FILE).display()
+                    ),
+                )
+            } else {
+                (
+                    REASON_MEASUREMENT_MISSING,
+                    format!(
+                        "the project has no measurement index at {}: run the measure-only job (step 1) first",
+                        measurement_index.display()
+                    ),
+                )
+            };
+            reasons.insert("measured".to_string(), code.to_string());
+            details.insert("measured".to_string(), detail);
+            return (None, BTreeMap::new());
+        }
+        Err(AnalysisReadFailure::Unreadable(reason)) => {
+            reasons.insert(
+                "measured".to_string(),
+                REASON_ANALYSIS_UNREADABLE.to_string(),
+            );
+            details.insert("measured".to_string(), reason);
+            return (None, BTreeMap::new());
+        }
+    };
+
+    let analysis_dir = project_dir.join(ANALYSIS_DIR);
+    let mut per_channel: Vec<Value> = Vec::new();
+    let mut raw: BTreeMap<u32, MeasuredCurve> = BTreeMap::new();
+    let mut failures: Vec<(u16, &'static str, String)> = Vec::new();
+    let mut missing_channels: Vec<u16> = Vec::new();
+    for channel in channels {
+        let dac = u32::from(*channel);
+        let Some(reference) = references.get(&dac) else {
+            missing_channels.push(*channel);
+            continue;
+        };
+        let path = match safe_join_inside(&analysis_dir, &reference.artifact) {
+            Ok(path) => path,
+            Err(reason) => {
+                failures.push((*channel, REASON_IR_UNTRUSTWORTHY, reason));
+                continue;
+            }
+        };
+        if !path.is_file() {
+            failures.push((
+                *channel,
+                REASON_IR_MISSING,
+                format!("the analysis IR {} does not exist", path.display()),
+            ));
+            continue;
+        }
+        let samples = match read_ir_f32le(&path, &reference.sha256) {
+            Ok(samples) => samples,
+            Err(error) => {
+                failures.push((
+                    *channel,
+                    REASON_IR_UNTRUSTWORTHY,
+                    format!("{}: {}", path.display(), error.message()),
+                ));
+                continue;
+            }
+        };
+        let curve = match measured_curve(&samples, reference.sample_rate_hz) {
+            Ok(curve) => curve,
+            Err(error) => {
+                failures.push((
+                    *channel,
+                    REASON_MEASURED_UNAVAILABLE,
+                    format!("channel {channel}: {}", error.message()),
+                ));
+                continue;
+            }
+        };
+        let points: Vec<Value> = curve
+            .grid
+            .iter()
+            .zip(curve.values_db.iter())
+            .map(|(hz, db)| json!({ "hz": hz, "db": db }))
+            .collect();
+        per_channel.push(json!({
+            "dac": *channel,
+            "point_count": curve.grid.len(),
+            "freq_min_hz": curve.grid.first().copied(),
+            "freq_max_hz": curve.grid.last().copied(),
+            "sample_rate_hz": reference.sample_rate_hz,
+            "response_sha256": curve.sha256,
+            "ir": {
+                "artifact": relative_artifact(ANALYSIS_DIR, &reference.artifact),
+                "sha256": reference.sha256,
+                "frames": reference.frames,
+                "sample_rate_hz": reference.sample_rate_hz,
+            },
+            "points": points,
+        }));
+        raw.insert(dac, curve);
+    }
+
+    if per_channel.is_empty() {
+        let (code, detail) = dominant_failure(&failures, &missing_channels, channels.len());
+        reasons.insert("measured".to_string(), code.to_string());
+        details.insert("measured".to_string(), detail);
+        return (None, raw);
+    }
+
+    let point_count = per_channel
+        .iter()
+        .filter_map(|value| value.get("point_count").and_then(Value::as_u64))
+        .max()
+        .unwrap_or(0);
+    let freq_min = raw
+        .values()
+        .filter_map(|curve| curve.grid.first().copied())
+        .fold(f64::INFINITY, f64::min);
+    let freq_max = raw
+        .values()
+        .filter_map(|curve| curve.grid.last().copied())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let sample_rate_hz = per_channel
+        .first()
+        .and_then(|value| value.get("sample_rate_hz").and_then(Value::as_u64));
+    let block = json!({
+        "source": "analysis/ir",
+        "unit": "dB re 1 kHz",
+        "channel_count": per_channel.len(),
+        "point_count": point_count,
+        "freq_min_hz": finite_or_null(freq_min),
+        "freq_max_hz": finite_or_null(freq_max),
+        "sample_rate_hz": sample_rate_hz,
+        "missing_channels": missing_channels,
+        "channels": per_channel,
+    });
+    (Some(block), raw)
+}
+
+/// 一个通道都没算出来时，reason 码取"最能解释问题"的那个（顺序固定，便于前端稳定映射）。
+fn dominant_failure(
+    failures: &[(u16, &'static str, String)],
+    missing_channels: &[u16],
+    group_channels: usize,
+) -> (&'static str, String) {
+    for code in [
+        REASON_IR_UNTRUSTWORTHY,
+        REASON_MEASURED_UNAVAILABLE,
+        REASON_IR_MISSING,
+    ] {
+        if let Some((channel, _, detail)) = failures.iter().find(|(_, found, _)| *found == code) {
+            return (code, format!("channel {channel}: {detail}"));
+        }
+    }
+    if !missing_channels.is_empty() {
+        return (
+            REASON_MEASURED_UNAVAILABLE,
+            format!(
+                "none of the group channels {missing_channels:?} appears in the analysis report (the measurement covered other channels); the group has {group_channels} channel(s)"
+            ),
+        );
+    }
+    (
+        REASON_MEASURED_UNAVAILABLE,
+        "the analysis report lists no channel of this group".to_string(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// target：该组当前版本曲线，原样返回点集
+// ---------------------------------------------------------------------------
+
+/// target 段：该组当前版本（superseded_by = null）里 created_at 最新的那条。
+fn target_block(
+    project_dir: &Path,
+    project: &str,
+    group: &str,
+    reasons: &mut BTreeMap<String, String>,
+    details: &mut BTreeMap<String, String>,
+) -> Option<Value> {
+    let dir = project_dir.join(TARGETS_DIR);
+    let (curves, unreadable) = read_target_curves(&dir);
+    let mut candidates: Vec<&TargetCurveFile> = curves
+        .iter()
+        .filter(|curve| curve.content.group == group && curve.superseded_by.is_none())
+        .collect();
+    if candidates.is_empty() {
+        let (code, detail) = if unreadable.is_empty() {
+            (
+                REASON_TARGET_MISSING,
+                format!(
+                    "no current target curve for group {group:?} in project {project:?} ({}); create one in step 2",
+                    dir.display()
+                ),
+            )
+        } else {
+            (
+                REASON_TARGET_UNREADABLE,
+                format!(
+                    "no usable current target curve for group {group:?}: {}",
+                    unreadable.join("; ")
+                ),
+            )
+        };
+        reasons.insert("target".to_string(), code.to_string());
+        details.insert("target".to_string(), detail);
+        return None;
+    }
+    candidates.sort_by(|left, right| {
+        right
+            .created_at
+            .cmp(&left.created_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let file = candidates[0];
+    let content = &file.content;
+    let points: Vec<Value> = content
+        .points
+        .iter()
+        .map(|point| json!({ "hz": point.hz, "db": point.db }))
+        .collect();
+    let freq_min = content.points.first().map(|point| point.hz);
+    let freq_max = content.points.last().map(|point| point.hz);
+    Some(json!({
+        "source": format!("projects/{project}/targets/{}.json", file.id),
+        "curve_id": file.id,
+        "sha256": file.sha256,
+        "points_sha256": content.points_sha256,
+        "created_at": file.created_at,
+        "updated_at": file.updated_at,
+        "superseded_by": file.superseded_by,
+        "layout": content.layout,
+        "group": content.group,
+        "name": content.name,
+        "note": content.note,
+        "interpolation": content.interpolation,
+        "edge_policy": content.edge_policy,
+        "normalization": content.normalization,
+        "reference_gain_db": content.reference_gain_db,
+        "curtains": content.curtains,
+        "point_count": points.len(),
+        "freq_min_hz": freq_min,
+        "freq_max_hz": freq_max,
+        "family": content.family,
+        "curve_source": content.source,
+        "points": points,
+    }))
+}
+
+/// 读 targets/ 下所有曲线文件；不可信文件不参与选择，原因收集起来（不静默修复）。
+fn read_target_curves(dir: &Path) -> (Vec<TargetCurveFile>, Vec<String>) {
+    let mut curves = Vec::new();
+    let mut unreadable = Vec::new();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (curves, unreadable),
+        Err(error) => {
+            unreadable.push(format!("cannot read {}: {error}", dir.display()));
+            return (curves, unreadable);
+        }
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("json"))
+        .collect();
+    paths.sort();
+    for path in paths {
+        match read_curve_file(&path) {
+            Ok(file) => curves.push(file),
+            Err(CurveReadError::NotFound) => {}
+            Err(CurveReadError::Corrupt(reason)) => unreadable.push(reason),
+        }
+    }
+    (curves, unreadable)
+}
+
+// ---------------------------------------------------------------------------
+// predicted：solution.json 的 PEQ 系数 -> 修正曲线 -> 叠到 measured 上
+// ---------------------------------------------------------------------------
+
+/// solution 里一个通道的 PEQ 级联（已解析成 b/a 三元组）。
+struct SolutionChannel {
+    dac: u32,
+    bands: Vec<([f64; 3], [f64; 3])>,
+    fit: Value,
+}
+
+/// 读 solution.json 里属于该组的通道（畸形即 Unreadable，不猜系数）。
+fn read_solution_channels(
+    project_dir: &Path,
+    group: &str,
+) -> Result<(Vec<SolutionChannel>, Value), SolutionFailure> {
+    let path = project_dir.join(SOLUTION_DIR).join(SOLUTION_FILE);
+    if !path.is_file() {
+        return Err(SolutionFailure::Missing);
+    }
+    let bytes = fs::read(&path).map_err(|error| {
+        SolutionFailure::Unreadable(format!("cannot read {}: {error}", path.display()))
+    })?;
+    let solution: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        SolutionFailure::Unreadable(format!("{} is not valid JSON: {error}", path.display()))
+    })?;
+    let object = solution.as_object().ok_or_else(|| {
+        SolutionFailure::Unreadable("solution.json is not a JSON object".to_string())
+    })?;
+    let schema = object.get("schema").and_then(Value::as_str).unwrap_or("");
+    if schema != SOLUTION_SCHEMA {
+        return Err(SolutionFailure::Unreadable(format!(
+            "solution.json schema {schema:?} is not {SOLUTION_SCHEMA:?}"
+        )));
+    }
+    let channels = object
+        .get("channels")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            SolutionFailure::Unreadable("solution.json has no channels array".to_string())
+        })?;
+    let mut parsed = Vec::new();
+    for (index, entry) in channels.iter().enumerate() {
+        let entry = entry.as_object().ok_or_else(|| {
+            SolutionFailure::Unreadable(format!("solution.json channels[{index}] is not an object"))
+        })?;
+        let channel_group = entry.get("group").and_then(Value::as_str).unwrap_or("");
+        if channel_group != group {
+            continue;
+        }
+        let dac = entry
+            .get("dac")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| {
+                SolutionFailure::Unreadable(format!(
+                    "solution.json channels[{index}].dac is not a u32"
+                ))
+            })?;
+        let bands = entry
+            .get("peq")
+            .and_then(Value::as_object)
+            .and_then(|peq| peq.get("bands"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                SolutionFailure::Unreadable(format!(
+                    "solution.json channels[{index}].peq.bands is not an array"
+                ))
+            })?;
+        let mut coefficients = Vec::with_capacity(bands.len());
+        for band in bands {
+            coefficients.push(parse_band_coefficients(band).ok_or_else(|| {
+                SolutionFailure::Unreadable(format!(
+                    "solution.json channels[{index}] has a PEQ band without finite b[3]/a[3] coefficients"
+                ))
+            })?);
+        }
+        let fit = entry.get("fit").cloned().unwrap_or(Value::Null);
+        parsed.push(SolutionChannel {
+            dac,
+            bands: coefficients,
+            fit,
+        });
+    }
+    let solution_meta = json!({
+        "path": format!("{SOLUTION_DIR}/{SOLUTION_FILE}"),
+        "sha256": sha256_hex(&bytes),
+        "plan_sha256": object
+            .get("plan")
+            .and_then(|plan| plan.get("sha256"))
+            .and_then(Value::as_str),
+        "plan_graph_id": object
+            .get("plan")
+            .and_then(|plan| plan.get("graph_id"))
+            .and_then(Value::as_str),
+        "plan_sample_rate_hz": object
+            .get("plan")
+            .and_then(|plan| plan.get("sample_rate_hz"))
+            .and_then(Value::as_u64),
+        "verdict": object
+            .get("verdict")
+            .and_then(|verdict| verdict.get("status"))
+            .and_then(Value::as_str),
+    });
+    Ok((parsed, solution_meta))
+}
+
+enum SolutionFailure {
+    Missing,
+    Unreadable(String),
+}
+
+fn parse_band_coefficients(band: &Value) -> Option<([f64; 3], [f64; 3])> {
+    let object = band.as_object()?;
+    let mut b = [0.0f64; 3];
+    let mut a = [0.0f64; 3];
+    for (index, slot) in b.iter_mut().enumerate() {
+        let value = object.get("b")?.as_array()?.get(index)?.as_f64()?;
+        if !value.is_finite() {
+            return None;
+        }
+        *slot = value;
+    }
+    for (index, slot) in a.iter_mut().enumerate() {
+        let value = object.get("a")?.as_array()?.get(index)?.as_f64()?;
+        if !value.is_finite() {
+            return None;
+        }
+        *slot = value;
+    }
+    if a[0] == 0.0 {
+        return None;
+    }
+    Some((b, a))
+}
+
+/// 单只 biquad 在 freq_hz 处的幅度（dB）。
+///
+/// 差分方程 y[n] = b0*x[n] + b1*x[n-1] + b2*x[n-2] - a1*y[n-1] - a2*y[n-2]（a0 = 1），
+/// 稳态频响 = (b0 + b1*z^-1 + b2*z^-2) / (a0 + a1*z^-1 + a2*z^-2)，z = e^{j*2*pi*f/fs}。
+fn biquad_magnitude_db(
+    b: &[f64; 3],
+    a: &[f64; 3],
+    freq_hz: f64,
+    sample_rate_hz: f64,
+) -> Option<f64> {
+    if !freq_hz.is_finite()
+        || freq_hz <= 0.0
+        || !sample_rate_hz.is_finite()
+        || sample_rate_hz <= 0.0
+    {
+        return None;
+    }
+    let omega = 2.0 * std::f64::consts::PI * freq_hz / sample_rate_hz;
+    let (sin1, cos1) = omega.sin_cos();
+    let (sin2, cos2) = (2.0 * omega).sin_cos();
+    let numerator_re = b[0] + b[1] * cos1 + b[2] * cos2;
+    let numerator_im = -(b[1] * sin1 + b[2] * sin2);
+    let denominator_re = a[0] + a[1] * cos1 + a[2] * cos2;
+    let denominator_im = -(a[1] * sin1 + a[2] * sin2);
+    let numerator = (numerator_re * numerator_re + numerator_im * numerator_im).sqrt();
+    let denominator = (denominator_re * denominator_re + denominator_im * denominator_im).sqrt();
+    if !numerator.is_finite() || !denominator.is_finite() || denominator <= 0.0 {
+        return None;
+    }
+    let magnitude = 20.0 * (numerator / denominator).log10();
+    magnitude.is_finite().then_some(magnitude)
+}
+
+/// 拟合统计摘要（只搬 solution 里已经存在的字段，缺失 null，不重算）。
+fn fit_summary(fit: &Value) -> Value {
+    let field = |key: &str| fit.get(key).cloned().unwrap_or(Value::Null);
+    json!({
+        "modal_residual_after_p": field("modal_residual_after_p"),
+        "trim_db": field("trim_db"),
+        "headroom_db": field("headroom_db"),
+        "headroom_pass": field("headroom_pass"),
+    })
+}
+
+/// 级联幅度：所有 band 的 dB 相加（串联滤波器幅度相乘 = dB 相加）。
+fn cascade_magnitude_db(
+    bands: &[([f64; 3], [f64; 3])],
+    freq_hz: f64,
+    sample_rate_hz: f64,
+) -> Option<f64> {
+    let mut total = 0.0f64;
+    for (b, a) in bands {
+        total += biquad_magnitude_db(b, a, freq_hz, sample_rate_hz)?;
+    }
+    total.is_finite().then_some(total)
+}
+
+/// predicted 段：measured + PEQ 级联（两边都锚在 1 kHz）。
+fn predicted_block(
+    project_dir: &Path,
+    group: &str,
+    measured: &BTreeMap<u32, MeasuredCurve>,
+    reasons: &mut BTreeMap<String, String>,
+    details: &mut BTreeMap<String, String>,
+) -> Option<Value> {
+    let (solution_channels, solution_meta) = match read_solution_channels(project_dir, group) {
+        Ok(parsed) => parsed,
+        Err(SolutionFailure::Missing) => {
+            reasons.insert("predicted".to_string(), REASON_SOLUTION_MISSING.to_string());
+            details.insert(
+                "predicted".to_string(),
+                format!(
+                    "the project has no {SOLUTION_DIR}/{SOLUTION_FILE}: run the solve job (step 3) first"
+                ),
+            );
+            return None;
+        }
+        Err(SolutionFailure::Unreadable(reason)) => {
+            reasons.insert(
+                "predicted".to_string(),
+                REASON_SOLUTION_UNREADABLE.to_string(),
+            );
+            details.insert("predicted".to_string(), reason);
+            return None;
+        }
+    };
+    if solution_channels.is_empty() {
+        reasons.insert(
+            "predicted".to_string(),
+            REASON_SOLUTION_GROUP_MISSING.to_string(),
+        );
+        details.insert(
+            "predicted".to_string(),
+            format!("solution.json has no channel in group {group:?} (the solve job did not process this group)"),
+        );
+        return None;
+    }
+    if measured.is_empty() {
+        reasons.insert(
+            "predicted".to_string(),
+            REASON_PREDICTED_NEEDS_MEASURED.to_string(),
+        );
+        details.insert(
+            "predicted".to_string(),
+            "a prediction is measured response + PEQ cascade, so it needs the measured curve; measure and solve first"
+                .to_string(),
+        );
+        return None;
+    }
+
+    let Some(sample_rate_hz) = solution_meta
+        .get("plan_sample_rate_hz")
+        .and_then(Value::as_u64)
+        .map(|rate| rate as f64)
+    else {
+        reasons.insert(
+            "predicted".to_string(),
+            REASON_SOLUTION_UNREADABLE.to_string(),
+        );
+        details.insert(
+            "predicted".to_string(),
+            "solution.json records no plan.sample_rate_hz, so the PEQ response cannot be evaluated (the coefficient math needs a sample rate)".to_string(),
+        );
+        return None;
+    };
+    let mut per_channel: Vec<Value> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    for channel in &solution_channels {
+        let Some(curve) = measured.get(&channel.dac) else {
+            failures.push(format!(
+                "channel {} has a solved PEQ but no measured curve",
+                channel.dac
+            ));
+            continue;
+        };
+        let Some(anchor) =
+            cascade_magnitude_db(&channel.bands, PREDICTED_ANCHOR_HZ, sample_rate_hz)
+        else {
+            failures.push(format!(
+                "channel {} has a PEQ cascade that is not finite at the anchor frequency",
+                channel.dac
+            ));
+            continue;
+        };
+        let mut points: Vec<Value> = Vec::with_capacity(curve.grid.len());
+        let mut finite = true;
+        for (freq_hz, measured_db) in curve.grid.iter().zip(curve.values_db.iter()) {
+            let Some(filters_db) = cascade_magnitude_db(&channel.bands, *freq_hz, sample_rate_hz)
+            else {
+                finite = false;
+                break;
+            };
+            let predicted_db = measured_db + filters_db - anchor;
+            if !predicted_db.is_finite() {
+                finite = false;
+                break;
+            }
+            points.push(json!({ "hz": freq_hz, "db": predicted_db }));
+        }
+        if !finite {
+            failures.push(format!(
+                "channel {} has a predicted curve that is not finite on the measured grid",
+                channel.dac
+            ));
+            continue;
+        }
+        per_channel.push(json!({
+            "dac": channel.dac,
+            "point_count": points.len(),
+            "freq_min_hz": curve.grid.first().copied(),
+            "freq_max_hz": curve.grid.last().copied(),
+            "sample_rate_hz": sample_rate_hz as u64,
+            "peq_band_count": channel.bands.len(),
+            "fit": fit_summary(&channel.fit),
+            "points": points,
+        }));
+    }
+    if per_channel.is_empty() {
+        reasons.insert(
+            "predicted".to_string(),
+            REASON_PREDICTED_UNAVAILABLE.to_string(),
+        );
+        details.insert(
+            "predicted".to_string(),
+            if failures.is_empty() {
+                "the solved PEQ could not be evaluated into a predicted curve".to_string()
+            } else {
+                failures.join("; ")
+            },
+        );
+        return None;
+    }
+
+    let point_count = per_channel
+        .iter()
+        .filter_map(|value| value.get("point_count").and_then(Value::as_u64))
+        .max()
+        .unwrap_or(0);
+    let freq_min = per_channel
+        .iter()
+        .filter_map(|value| value.get("freq_min_hz").and_then(Value::as_f64))
+        .fold(f64::INFINITY, f64::min);
+    let freq_max = per_channel
+        .iter()
+        .filter_map(|value| value.get("freq_max_hz").and_then(Value::as_f64))
+        .fold(f64::NEG_INFINITY, f64::max);
+    Some(json!({
+        "source": format!("{SOLUTION_DIR}/{SOLUTION_FILE} + {ANALYSIS_DIR}/{ANALYSIS_IR_SUBDIR}"),
+        "basis": "predicted(f) = measured(f) + peq(f) - peq(1 kHz): the measured response plus the solved PEQ cascade, both re-anchored at 1 kHz",
+        "anchor_hz": PREDICTED_ANCHOR_HZ,
+        "group": group,
+        "channel_count": per_channel.len(),
+        "point_count": point_count,
+        "freq_min_hz": finite_or_null(freq_min),
+        "freq_max_hz": finite_or_null(freq_max),
+        "solution": solution_meta,
+        "channels": per_channel,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 请求辅助
+// ---------------------------------------------------------------------------
+
+fn query_params(
+    query: Result<Query<HashMap<String, String>>, axum::extract::rejection::QueryRejection>,
+) -> Result<HashMap<String, String>, CalibrationError> {
+    match query {
+        Ok(Query(params)) => Ok(params),
+        Err(error) => Err(CalibrationError::invalid_request(
+            "<query>",
+            error.body_text(),
+        )),
+    }
+}
+
+fn reject_unknown_query(
+    params: &HashMap<String, String>,
+    allowed: &[&str],
+) -> Result<(), CalibrationError> {
+    for key in params.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(CalibrationError::invalid_request(
+                key,
+                format!(
+                    "unknown query parameter {key:?}: allowed parameters are {}",
+                    allowed.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// group 必填非空；格式不在本端点猜含义（语义检查交给派生布局：不在布局里即 404）。
+fn required_group(params: &HashMap<String, String>) -> Result<String, CalibrationError> {
+    match params.get("group") {
+        None => Err(CalibrationError::invalid_request(
+            "group",
+            "missing required query parameter 'group': the comparison is per group (for example front or all)",
+        )),
+        Some(value) if value.trim().is_empty() => Err(CalibrationError::invalid_request(
+            "group",
+            "query parameter 'group' must not be empty",
+        )),
+        Some(value) => Ok(value.clone()),
+    }
+}
+
+fn resolve_project(value: Option<&str>) -> Result<String, CalibrationError> {
+    let inputs = MeasureJobInputs {
+        project: value.map(str::to_string),
+        channels: None,
+        level_dbfs: None,
+        sample_rate_hz: None,
+    };
+    let default_project = default_project_from_env();
+    resolve_project_id(&inputs, &default_project)
+        .map_err(|(field, reason)| CalibrationError::invalid_request(&field, reason))
+}
+
+fn group_not_found(project: &str, group: &str, derivation: &GroupsDerivation) -> CalibrationError {
+    let derived: Vec<&str> = derivation.groups.iter().map(|view| view.id).collect();
+    CalibrationError::new(
+        StatusCode::NOT_FOUND,
+        E_COMPARE_GROUP_NOT_FOUND,
+        format!(
+            "group {group:?} does not exist in the current speaker layout {:?} of project {project:?}; derived groups are {}",
+            derivation.layout.clone().unwrap_or_default(),
+            derived.join(", ")
+        ),
+    )
+    .with_detail("project", json!(project))
+    .with_detail("group", json!(group))
+    .with_detail("groups", json!(derived))
+}
+
+/// 把报告里的相对路径安全拼到根目录上（拒绝绝对路径/.. 前缀/盘符）。
+fn safe_join_inside(root: &Path, relative: &str) -> Result<PathBuf, String> {
+    let candidate = Path::new(relative);
+    if candidate.is_absolute() {
+        return Err(format!("artifact {relative:?} must be relative"));
+    }
+    let mut joined = root.to_path_buf();
+    for component in candidate.components() {
+        match component {
+            Component::Normal(part) => joined.push(part),
+            Component::CurDir => {}
+            _ => {
+                return Err(format!(
+                    "artifact {relative:?} contains a non-normal component"
+                ))
+            }
+        }
+    }
+    Ok(joined)
+}
+
+/// 报告里相对 analysis/ 的 artifact（ir/ch0.f32）拼成展示用工程相对路径（analysis/ir/ch0.f32）。
+fn relative_artifact(dir: &str, artifact: &str) -> String {
+    format!("{dir}/{artifact}")
+}
+
+fn finite_or_null(value: f64) -> Value {
+    if value.is_finite() {
+        json!(value)
+    } else {
+        Value::Null
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 单元测试（纯函数；REST 端到端在 tests/calibration_compare.rs）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calibration::targets::{BoostBlock, CoverageBlock, CurveContent, CurvePoint};
+
+    #[test]
+    fn biquad_pure_gain_matches_the_arithmetic() {
+        // b = [2, 0, 0], a = [1, 0, 0]：全频带 x2 = +6.0206 dB，与频率无关。
+        let b = [2.0, 0.0, 0.0];
+        let a = [1.0, 0.0, 0.0];
+        for hz in [20.0, 100.0, 1_000.0, 10_000.0] {
+            let db = biquad_magnitude_db(&b, &a, hz, 48_000.0).expect("finite");
+            assert!(
+                (db - 20.0 * 2.0f64.log10()).abs() < 1e-9,
+                "{hz} Hz -> {db} dB"
+            );
+        }
+        let cascade = cascade_magnitude_db(&[(b, a), (b, a)], 1_000.0, 48_000.0).expect("finite");
+        assert!((cascade - 40.0 * 2.0f64.log10()).abs() < 1e-9, "{cascade}");
+    }
+
+    #[test]
+    fn a_peaking_biquad_peaks_at_its_center_and_is_flat_far_away() {
+        // RBJ peaking EQ：G = +6 dB @ 100 Hz, Q = 1, fs = 48 kHz。
+        let gain_db = 6.0f64;
+        let amp = 10f64.powf(gain_db / 40.0);
+        let omega = 2.0 * std::f64::consts::PI * 100.0 / 48_000.0;
+        let alpha = omega.sin() / (2.0 * 1.0);
+        let a0 = 1.0 + alpha / amp;
+        let b = [1.0 + alpha * amp, -2.0 * omega.cos(), 1.0 - alpha * amp].map(|value| value / a0);
+        let a = [1.0, (-2.0 * omega.cos()) / a0, (1.0 - alpha / amp) / a0];
+        let at_peak = biquad_magnitude_db(&b, &a, 100.0, 48_000.0).expect("finite");
+        assert!((at_peak - gain_db).abs() < 0.05, "peak {at_peak} dB");
+        let far = biquad_magnitude_db(&b, &a, 10_000.0, 48_000.0).expect("finite");
+        assert!(far.abs() < 0.05, "10 kHz {far} dB");
+    }
+
+    #[test]
+    fn malformed_coefficients_are_rejected_instead_of_guessed() {
+        assert!(parse_band_coefficients(&json!({"b": [1, 0], "a": [1, 0, 0]})).is_none());
+        assert!(parse_band_coefficients(&json!({"b": [1, 0, 0], "a": [0, 0, 0]})).is_none());
+        assert!(parse_band_coefficients(&json!({"b": ["1", 0, 0], "a": [1, 0, 0]})).is_none());
+        assert!(parse_band_coefficients(&json!("nope")).is_none());
+        assert!(
+            parse_band_coefficients(&json!({"b": [1.0, 0.0, 0.0], "a": [1.0, 0.0, 0.0]})).is_some()
+        );
+    }
+
+    /// 预测口径：measured + peq(f) - peq(1 kHz)。纯增益滤波器的锚点等于同一增益，
+    /// 所以叠加后 predicted 与 measured 逐点相同（锚定不引入假的斜率）。
+    #[test]
+    fn predicted_curve_is_anchored_at_1khz() {
+        let measured = MeasuredCurve {
+            grid: vec![20.0, 100.0, 1_000.0, 10_000.0],
+            values_db: vec![1.0, -2.0, 0.0, 3.0],
+            sha256: "a".repeat(64),
+        };
+        let bands = [([2.0, 0.0, 0.0], [1.0, 0.0, 0.0])];
+        let anchor = cascade_magnitude_db(&bands, PREDICTED_ANCHOR_HZ, 48_000.0).expect("anchor");
+        for (freq_hz, measured_db) in measured.grid.iter().zip(measured.values_db.iter()) {
+            let filters = cascade_magnitude_db(&bands, *freq_hz, 48_000.0).expect("finite");
+            let predicted = measured_db + filters - anchor;
+            assert!(
+                (predicted - measured_db).abs() < 1e-9,
+                "{freq_hz} Hz: predicted {predicted} vs measured {measured_db}"
+            );
+        }
+    }
+
+    fn curve_content(group: &str, created: &str) -> CurveContent {
+        let points = vec![
+            CurvePoint { hz: 20.0, db: 0.0 },
+            CurvePoint {
+                hz: 1_000.0,
+                db: 0.0,
+            },
+            CurvePoint {
+                hz: 20_000.0,
+                db: 0.0,
+            },
+        ];
+        CurveContent {
+            layout: "2.0".to_string(),
+            group: group.to_string(),
+            name: Some(created.to_string()),
+            note: None,
+            point_count: points.len(),
+            points,
+            interpolation: "log_frequency_linear".to_string(),
+            edge_policy: "hold".to_string(),
+            normalization: "ref_1k".to_string(),
+            normalization_offset_db: 0.0,
+            reference_gain_db: 0.0,
+            applied_offset_db: 0.0,
+            coverage: CoverageBlock {
+                min_hz: 20.0,
+                max_hz: 20_000.0,
+                covers_20_20k: true,
+                at_20hz: Some(0.0),
+                at_20khz: Some(0.0),
+            },
+            boost: BoostBlock {
+                computed_db: 0.0,
+                warning: false,
+            },
+            max_boost_db: 6.0,
+            curtains: None,
+            points_sha256: "c".repeat(64),
+            family: "magnitude_only".to_string(),
+            source: "user".to_string(),
+            base_id: None,
+        }
+    }
+
+    #[test]
+    fn the_current_curve_for_a_group_is_the_newest_unsuperseded_one() {
+        let older = TargetCurveFile {
+            schema: "khaen-calibration-target-curve/v1".to_string(),
+            id: "1".repeat(64),
+            sha256: "1".repeat(64),
+            created_at: "2026-12-01T00:00:00Z".to_string(),
+            updated_at: "2026-12-01T00:00:00Z".to_string(),
+            superseded_by: None,
+            content: curve_content("front", "older"),
+        };
+        let newest = TargetCurveFile {
+            schema: "khaen-calibration-target-curve/v1".to_string(),
+            id: "2".repeat(64),
+            sha256: "2".repeat(64),
+            created_at: "2026-12-13T00:00:00Z".to_string(),
+            updated_at: "2026-12-13T00:00:00Z".to_string(),
+            superseded_by: None,
+            content: curve_content("front", "newest"),
+        };
+        let replaced = TargetCurveFile {
+            schema: "khaen-calibration-target-curve/v1".to_string(),
+            id: "3".repeat(64),
+            sha256: "3".repeat(64),
+            created_at: "2026-12-20T00:00:00Z".to_string(),
+            updated_at: "2026-12-20T00:00:00Z".to_string(),
+            superseded_by: Some("2".repeat(64)),
+            content: curve_content("front", "replaced"),
+        };
+        let other_group = TargetCurveFile {
+            schema: "khaen-calibration-target-curve/v1".to_string(),
+            id: "4".repeat(64),
+            sha256: "4".repeat(64),
+            created_at: "2026-12-21T00:00:00Z".to_string(),
+            updated_at: "2026-12-21T00:00:00Z".to_string(),
+            superseded_by: None,
+            content: curve_content("sub", "other"),
+        };
+        let mut candidates: Vec<&TargetCurveFile> = [&older, &newest, &replaced, &other_group]
+            .into_iter()
+            .filter(|curve| curve.content.group == "front" && curve.superseded_by.is_none())
+            .collect();
+        candidates.sort_by(|left, right| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].content.name.as_deref(), Some("newest"));
+    }
+
+    #[test]
+    fn query_parameters_are_validated_with_stable_reasons() {
+        let mut params = HashMap::new();
+        assert_eq!(
+            required_group(&params).expect_err("missing group").code(),
+            crate::calibration::service::code::INVALID_REQUEST
+        );
+        params.insert("group".to_string(), "  ".to_string());
+        assert_eq!(
+            required_group(&params).expect_err("blank group").code(),
+            crate::calibration::service::code::INVALID_REQUEST
+        );
+        params.insert("group".to_string(), "front".to_string());
+        assert_eq!(required_group(&params).expect("group"), "front");
+        assert!(reject_unknown_query(&params, &["project", "group"]).is_ok());
+        params.insert("layout".to_string(), "2.0".to_string());
+        let error = reject_unknown_query(&params, &["project", "group"]).expect_err("unknown");
+        assert_eq!(
+            error.details().get("field").and_then(Value::as_str),
+            Some("layout")
+        );
+    }
+
+    #[test]
+    fn reason_and_error_codes_are_stable_and_distinct() {
+        let reasons = [
+            REASON_LAYOUT_UNAVAILABLE,
+            REASON_MEASUREMENT_MISSING,
+            REASON_ANALYSIS_MISSING,
+            REASON_ANALYSIS_UNREADABLE,
+            REASON_IR_MISSING,
+            REASON_IR_UNTRUSTWORTHY,
+            REASON_MEASURED_UNAVAILABLE,
+            REASON_TARGET_MISSING,
+            REASON_TARGET_UNREADABLE,
+            REASON_SOLUTION_MISSING,
+            REASON_SOLUTION_UNREADABLE,
+            REASON_SOLUTION_GROUP_MISSING,
+            REASON_PREDICTED_UNAVAILABLE,
+            REASON_PREDICTED_NEEDS_MEASURED,
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for code in reasons {
+            assert!(!code.is_empty());
+            assert!(seen.insert(code), "duplicate reason code {code}");
+        }
+        assert_eq!(COMPARE_SCHEMA, "khaen-calibration-compare/v1");
+        assert_ne!(E_COMPARE_PROJECT_NOT_FOUND, E_COMPARE_GROUP_NOT_FOUND);
+        assert_eq!(PREDICTED_ANCHOR_HZ, 1_000.0);
+    }
+
+    #[test]
+    fn artifact_paths_cannot_escape_the_analysis_directory() {
+        let root = Path::new("root");
+        assert!(safe_join_inside(root, "ir/ch0.f32").is_ok());
+        assert!(safe_join_inside(root, "../escape").is_err());
+        assert!(safe_join_inside(root, "/abs").is_err());
+        assert_eq!(
+            relative_artifact(ANALYSIS_DIR, "ir/ch0.f32"),
+            "analysis/ir/ch0.f32"
+        );
+    }
+}
