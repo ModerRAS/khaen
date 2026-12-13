@@ -53,9 +53,11 @@ for (const vp of VIEWPORTS) {
         }
       })
 
-      // daemon 回读里的角色中文名（"daemon：左环绕" → "左环绕"）
+      // 回读里的角色中文名（"后台：左环绕" → "左环绕"）。
+      // 2026-12-13 T357 把界面文案里的 daemon 换成了「后台服务/后台」，前缀不再是固定词，
+      // 所以这里剥掉「任意短前缀 + 冒号」，不再写死 daemon：否则文案一改测试就假红。
       const mismatches = data.rows.filter((row) => {
-        const readback = row.readbackText.replace(/^daemon[:：]\s*/, '').trim()
+        const readback = row.readbackText.replace(/^[^:：]{1,12}[:：]\s*/, '').trim()
         if (readback.length === 0 || row.selectLabel === null) return false
         return readback !== row.selectLabel
       })
