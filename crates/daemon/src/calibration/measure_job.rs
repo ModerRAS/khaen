@@ -69,6 +69,8 @@ use khaen_calibration::job::{
 use super::measure_tool::{
     read_tool_receipt, MeasureRequest, MeasureTool, MeasuredCapture, TOOL_RECEIPT_FILE,
 };
+// T366：采集设备以已保存的 MicProfile 为准（与 REST 层同一个状态目录下的 mic.json）。
+use super::mic::{MicProfileLoad, MicProfileStore};
 use super::service::{RT_HOST_MAX_CHANNELS, RT_HOST_MAX_LEVEL_DBFS, RT_HOST_MIN_LEVEL_DBFS};
 
 /// 工程目录名（daemon 状态目录下）。
@@ -105,6 +107,12 @@ pub const MAX_PROJECT_ID_CHARS: usize = 64;
 pub const DEFAULT_PROJECT: &str = "default";
 /// 环境变量：默认工程 id。
 pub const PROJECT_ENV: &str = "KHAEN_CAL_MEASURE_PROJECT";
+/// 环境变量：daemon 自己的播放设备（T366：编排测量时**显式**传给 worker）。
+///
+/// 未设置/空 = 不传 `--playback-device`（保留 worker 自己的缺省 `default`）。生产上与 rt-host 的
+/// `KHAEN_ALSA_DEVICE` 同名同值，但必须写进 daemon 自己的 `/etc/khaen/daemon.env`——**不靠**
+/// daemon 环境里恰好有 worker 需要的那两个变量（`KHAEN_UMIK_DEVICE` 只写在 rt-host 的 env 里）。
+pub const PLAYBACK_DEVICE_ENV: &str = "KHAEN_ALSA_DEVICE";
 /// 单次测量最多允许的通道数（与 rt-host 运行时上限同源）。
 pub const MAX_MEASURE_CHANNELS: usize = RT_HOST_MAX_CHANNELS;
 /// 测量采样率白名单（与 JobRequest 的部署口径一致）。
@@ -151,6 +159,49 @@ impl MeasureJobConfig {
             tool,
         }
     }
+
+    /// daemon 状态目录：`projects_root` 在生产后端里就是 `<state_dir>/projects`
+    /// （`JobManagerCalibration` 用 `state_dir.join(PROJECTS_DIR)` 构造，见 `backend.rs`），
+    /// 所以父目录就是状态目录；MicProfile 落在与 REST 层同一个 `<state>/calibration/mic.json`。
+    ///
+    /// 用布局推导而不是给配置加字段：`MeasureJobConfig` 的构造点在生产后端里，本任务只改测量
+    /// 链路；`projects_root` 的构造口径是同一处写死的常量，单元测试按同样的布局放 profile。
+    fn state_dir(&self) -> Option<&Path> {
+        let parent = self.projects_root.parent()?;
+        if parent.as_os_str().is_empty() {
+            None
+        } else {
+            Some(parent)
+        }
+    }
+
+    /// 本 job 显式传给 worker 的采集设备（T366）：**以已保存的 MicProfile.device 为准**。
+    ///
+    /// 读不到（还没有 profile / 文件损坏 / 判断不出状态目录）时给 None 并打一条诊断：不猜设备，
+    /// worker 退回自己的缺省 `hw:0,0`——新装机器上那通常是 MOTU 自己的输入，采回来近似静音、
+    /// 质量门必然失败（2026-12-14 真机排查），这条日志就是排查入口。
+    fn capture_device(&self) -> Option<String> {
+        let Some(state_dir) = self.state_dir() else {
+            eprintln!(
+                "khaen-daemon: calibration measure job: the daemon state directory cannot be derived from projects root {}; no microphone profile is read and the measurement worker falls back to its own --capture-device default",
+                self.projects_root.display()
+            );
+            return None;
+        };
+        let load = MicProfileStore::new(state_dir).load();
+        let device = capture_device_from_profile(&load);
+        if device.is_none() {
+            let reason = if load.reasons.is_empty() {
+                "the saved microphone profile has no usable device".to_string()
+            } else {
+                load.reasons.join("; ")
+            };
+            eprintln!(
+                "khaen-daemon: calibration measure job: {reason}; no --capture-device is passed and the measurement worker falls back to its own default (hw:0,0), which is usually not the UMIK"
+            );
+        }
+        device
+    }
 }
 
 /// 默认工程 id（`KHAEN_CAL_MEASURE_PROJECT`；空值/缺省回落 `DEFAULT_PROJECT`）。
@@ -160,6 +211,31 @@ pub fn default_project_from_env() -> String {
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_PROJECT.to_string())
+}
+
+/// 规范化 ALSA 设备名：trim；空/缺失 = None（**不编**默认值，让 worker 用它自己的缺省）。
+fn normalize_device_name(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// daemon 编排测量时显式传给 worker 的播放设备（T366）：只读 daemon 自己的
+/// `KHAEN_ALSA_DEVICE`（未设置/空 = None = 不传，保留 worker 缺省）。
+///
+/// 不去猜 MOTU 的名字：设备名按机器而变（N150 上是 `hw:CARD=UltraLitemk5,DEV=0`），猜错比
+/// 不传更糟——worker 会拿一个打不开的设备名失败，而不是退回它自己的缺省。
+fn playback_device_from_env() -> Option<String> {
+    let raw = std::env::var(PLAYBACK_DEVICE_ENV).ok();
+    normalize_device_name(raw.as_deref())
+}
+
+/// 采集设备（T366）：已保存 `MicProfile.device`（如 `hw:CARD=U18dB,DEV=0`）；读不到 profile 就是
+/// None（不编设备名，worker 退回自己的缺省 `hw:0,0`）。
+fn capture_device_from_profile(load: &MicProfileLoad) -> Option<String> {
+    load.profile
+        .as_ref()
+        .and_then(|profile| normalize_device_name(Some(profile.device.as_str())))
 }
 
 /// 工程 id 是否合法：ASCII 字母数字 + `-`/`_`，1..=64 字符，不含路径分隔符与 `..`。
@@ -316,6 +392,23 @@ impl MeasureJobBackend {
     // measure：调用测量工具 -> 校验 WAV -> 写工程索引 + manifest
     // -----------------------------------------------------------------
 
+    /// 本 job 要发给测量 worker 的请求（T366：设备在这里**显式**填好，不靠环境里恰好有）。
+    ///
+    /// - `capture_device`：已保存 MicProfile 的 `device`（读不到 = None，worker 用自己的缺省）；
+    /// - `playback_device`：daemon 自己的 `KHAEN_ALSA_DEVICE`（未设置 = None）。
+    fn measure_request(&self, project: &str, measurement_dir: &Path) -> MeasureRequest {
+        MeasureRequest {
+            project: project.to_string(),
+            measurement_dir: measurement_dir.to_path_buf(),
+            channels: self.inputs.channels.clone(),
+            level_dbfs: self.inputs.level_dbfs,
+            sample_rate_hz: self.inputs.sample_rate_hz,
+            audible: true,
+            playback_device: playback_device_from_env(),
+            capture_device: self.config.capture_device(),
+        }
+    }
+
     fn run_measurement(&mut self, ctx: &mut StageCtx<'_>) -> Result<(), StageFailure> {
         ctx.cancel_token().check()?;
         let project = self.project()?;
@@ -330,14 +423,9 @@ impl MeasureJobBackend {
                 ),
             )
         })?;
-        let request = MeasureRequest {
-            project: project.clone(),
-            measurement_dir: measurement_dir.clone(),
-            channels: self.inputs.channels.clone(),
-            level_dbfs: self.inputs.level_dbfs,
-            sample_rate_hz: self.inputs.sample_rate_hz,
-            audible: true,
-        };
+        // T366：设备显式传给 worker（采集以 MicProfile 为准、播放取 daemon 自己的
+        // KHAEN_ALSA_DEVICE），不依赖 daemon 环境里恰好有 worker 需要的那两个缺省变量。
+        let request = self.measure_request(&project, &measurement_dir);
         ctx.report_progress(0.1);
         // 工具执行在非实时线程（本 stage）；任何失败都如实进 job error（不伪造测量数据）。
         self.config.tool.measure(&request).map_err(|error| {
@@ -1607,6 +1695,112 @@ mod tests {
             let (field, _) = validate_measure_inputs(&inputs).expect_err(name);
             assert!(field.starts_with("inputs."), "{name}: {field}");
         }
+    }
+
+    /// 写一份已保存的 MicProfile（T366 采集设备的来源；与 REST 层同一个 `<state>/calibration`）。
+    fn save_profile(state_dir: &Path, device: &str) {
+        use crate::calibration::mic::{MicParsed, MicProfile};
+        let store = MicProfileStore::new(state_dir);
+        let cal_sha256 = "a".repeat(64);
+        let profile = MicProfile {
+            device: device.to_string(),
+            serial: "7187696".to_string(),
+            orientation: "0deg".to_string(),
+            cal_sha256: cal_sha256.clone(),
+            cal_filename: "umik1_90deg.txt".to_string(),
+            cal_path: store
+                .calibration_path(&cal_sha256)
+                .expect("content-addressed calibration path")
+                .display()
+                .to_string(),
+            parsed: MicParsed {
+                serno: "7187696".to_string(),
+                sens_factor_db: None,
+                points: 2,
+            },
+            updated_at: "2026-12-14T00:00:00Z".to_string(),
+        };
+        store.save(profile).expect("save microphone profile");
+    }
+
+    fn measure_inputs() -> MeasureJobInputs {
+        MeasureJobInputs {
+            project: Some("demo".to_string()),
+            channels: Some(vec![0]),
+            level_dbfs: None,
+            sample_rate_hz: None,
+        }
+    }
+
+    /// T366：发给 worker 的请求里带着已保存 MicProfile 的采集设备（不是 worker 的 hw:0,0 缺省），
+    /// 播放设备只来自 daemon 自己的 `KHAEN_ALSA_DEVICE`。
+    #[test]
+    fn measure_request_carries_the_saved_capture_device() {
+        let root = temp_project("request-device");
+        save_profile(&root, "hw:CARD=U18dB,DEV=0");
+        let backend = MeasureJobBackend::new(config(root.clone()), measure_inputs());
+        let measurement_dir = root
+            .join(PROJECTS_DIR)
+            .join("demo")
+            .join(PROJECT_MEASUREMENT_DIR);
+        let request = backend.measure_request("demo", &measurement_dir);
+        assert_eq!(
+            request.capture_device.as_deref(),
+            Some("hw:CARD=U18dB,DEV=0"),
+            "{request:?}"
+        );
+        let expected_playback = std::env::var(PLAYBACK_DEVICE_ENV)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        assert_eq!(request.playback_device, expected_playback, "{request:?}");
+        assert!(request.audible, "{request:?}");
+        assert_eq!(request.channels, Some(vec![0]), "{request:?}");
+        assert_eq!(request.measurement_dir, measurement_dir, "{request:?}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// T366：没有可用 profile 时**不编**采集设备（None = 不传 --capture-device，worker 用缺省）。
+    #[test]
+    fn measure_request_omits_devices_when_no_profile_is_saved() {
+        let root = temp_project("request-no-profile");
+        let backend = MeasureJobBackend::new(config(root.clone()), measure_inputs());
+        let measurement_dir = root
+            .join(PROJECTS_DIR)
+            .join("demo")
+            .join(PROJECT_MEASUREMENT_DIR);
+        let request = backend.measure_request("demo", &measurement_dir);
+        assert_eq!(request.capture_device, None, "{request:?}");
+        // 损坏的 profile 同样不猜设备。
+        let calibration_dir = root.join(crate::calibration::mic::MIC_DIR);
+        fs::create_dir_all(&calibration_dir).expect("calibration dir");
+        fs::write(
+            calibration_dir.join(crate::calibration::mic::MIC_PROFILE_FILE),
+            b"{ not json",
+        )
+        .expect("write corrupt profile");
+        let request = backend.measure_request("demo", &measurement_dir);
+        assert_eq!(request.capture_device, None, "{request:?}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// T366：设备名规范化（trim；空/缺失 = None）与"不猜"的边界。
+    #[test]
+    fn device_names_are_normalized_and_never_invented() {
+        assert_eq!(PLAYBACK_DEVICE_ENV, "KHAEN_ALSA_DEVICE");
+        assert_eq!(normalize_device_name(None), None);
+        assert_eq!(normalize_device_name(Some("")), None);
+        assert_eq!(normalize_device_name(Some("   ")), None);
+        assert_eq!(
+            normalize_device_name(Some(" hw:CARD=UltraLitemk5,DEV=0 ")),
+            Some("hw:CARD=UltraLitemk5,DEV=0".to_string())
+        );
+        let missing = MicProfileLoad {
+            profile: None,
+            reasons: vec!["no microphone profile saved yet".to_string()],
+            corruption: None,
+        };
+        assert_eq!(capture_device_from_profile(&missing), None);
     }
 
     #[test]

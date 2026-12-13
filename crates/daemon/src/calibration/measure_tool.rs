@@ -30,6 +30,16 @@
 //!   保持老部署/测试里"程序自己吃 `measure` 子命令"的旧用法；
 //!   `KHAEN_CAL_MEASURE_RT_HOST_UNIT` 覆盖停/启的 systemd 单元名，`off` 表示不管理 rt-host）。
 //!
+//! # 设备参数（T366）
+//!
+//! worker 自己会从环境变量取设备缺省（`--playback-device` 读 `KHAEN_ALSA_DEVICE` 再缺省
+//! `default`；`--capture-device` 读 `KHAEN_UMIK_DEVICE` 再缺省 **`hw:0,0`**），但那两个变量
+//! 只写在 **rt-host 的** env 里（`deploy/rt-host.env.example`），daemon 的 env 里没有：新装机器上
+//! daemon 编排的测量会去采 `hw:0,0`（MOTU 自己的输入）而不是 UMIK，录回来近似静音、质量门必然失败
+//! （2026-12-14 真机排查）。所以 daemon 必须**显式**传设备：`playback_device` 来自 daemon 自己的
+//! `KHAEN_ALSA_DEVICE`，`capture_device` 来自已保存的 `MicProfile.device`（测量链路以 profile 为准）。
+//! 两者都是 `Option`：None = 不传这个开关，保留 worker 自己的缺省（旧行为不变）。
+//!
 //! # 尚未落地的一段（如实写在这里，不许在文档里假装能测）
 //!
 //! worker 那一侧目前只有 `khaen-measure` 的既有子命令（`plan`/`gate`/`snapshot`/`run`），
@@ -101,6 +111,16 @@ pub struct MeasureRequest {
     pub sample_rate_hz: Option<u32>,
     /// 是否已授权可闻扫频（P08：生产上就是用户在界面点了开始校准）。
     pub audible: bool,
+    /// 播放设备（ALSA 名，如 `hw:CARD=UltraLitemk5,DEV=0`；T366）。
+    ///
+    /// Some = daemon 显式把 `--playback-device <dev>` 传给 worker；None = 不传，
+    /// 保留 worker 自己的缺省（`KHAEN_ALSA_DEVICE`，再缺省 `default`）。
+    pub playback_device: Option<String>,
+    /// 采集设备（ALSA 名，如 `hw:CARD=U18dB,DEV=0`；T366）。
+    ///
+    /// Some = daemon 显式把 `--capture-device <dev>` 传给 worker；None = 不传，
+    /// 保留 worker 自己的缺省（`KHAEN_UMIK_DEVICE`，再缺省 `hw:0,0`——新装机器上通常是错的）。
+    pub capture_device: Option<String>,
 }
 
 /// 工具回执里的一份采集 WAV（工具自报；daemon 逐项校验）。
@@ -566,6 +586,15 @@ impl ExternalTool {
         if request.audible {
             command.arg("--audible");
         }
+        // T366：设备显式传给 worker，紧跟在 --audible 之后、--channels 之前。
+        // worker 的缺省采集设备是 hw:0,0（MOTU 自己的输入），靠 env 缺省只在新装机器上出错；
+        // Some 才传，None 保持旧行为（不传这个开关）。
+        if let Some(device) = &request.playback_device {
+            command.arg("--playback-device").arg(device);
+        }
+        if let Some(device) = &request.capture_device {
+            command.arg("--capture-device").arg(device);
+        }
         if let Some(channels) = &request.channels {
             let list = channels
                 .iter()
@@ -927,14 +956,34 @@ mod tests {
             level_dbfs: Some(-30.0),
             sample_rate_hz: Some(48_000),
             audible: true,
+            // T366：默认请求不传设备（保留 worker 自己的缺省，与旧行为一致）。
+            playback_device: None,
+            capture_device: None,
         }
     }
 
-    fn args_of(tool: &ExternalTool) -> Vec<String> {
-        tool.command(&request())
+    fn args_for(tool: &ExternalTool, request: &MeasureRequest) -> Vec<String> {
+        tool.command(request)
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
+    }
+
+    fn args_of(tool: &ExternalTool) -> Vec<String> {
+        args_for(tool, &request())
+    }
+
+    /// 参数里某个开关的值（开关不存在 -> None；断言时同时证明开关没被拼坏）。
+    fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        let index = args.iter().position(|arg| arg == flag)?;
+        args.get(index + 1).map(String::as_str)
+    }
+
+    /// 开关在 argv 里的位置（不存在 -> panic，附完整 argv 便于定位）。
+    fn flag_index(args: &[String], flag: &str) -> usize {
+        args.iter()
+            .position(|arg| arg == flag)
+            .unwrap_or_else(|| panic!("{flag} missing from {args:?}"))
     }
 
     #[test]
@@ -990,6 +1039,76 @@ mod tests {
             tool.invocation(),
             format!("{} {MEASURE_WORKER_SUBCOMMAND}", tool.program)
         );
+    }
+
+    /// T366：Some/Some -> worker 的 argv 里同时有 `--playback-device` 与 `--capture-device`，
+    /// 且**紧跟在 `--audible` 之后、`--channels` 之前**（与 daemon 的调用约定一致）。
+    #[test]
+    fn request_with_devices_passes_them_to_the_worker() {
+        let tool = ExternalTool::from_env(None, Some("off"));
+        let mut request = request();
+        request.playback_device = Some("hw:CARD=UltraLitemk5,DEV=0".to_string());
+        request.capture_device = Some("hw:CARD=U18dB,DEV=0".to_string());
+        let args = args_for(&tool, &request);
+        assert_eq!(
+            flag_value(&args, "--playback-device"),
+            Some("hw:CARD=UltraLitemk5,DEV=0"),
+            "{args:?}"
+        );
+        assert_eq!(
+            flag_value(&args, "--capture-device"),
+            Some("hw:CARD=U18dB,DEV=0"),
+            "{args:?}"
+        );
+        let audible = flag_index(&args, "--audible");
+        let playback = flag_index(&args, "--playback-device");
+        let capture = flag_index(&args, "--capture-device");
+        let channels = flag_index(&args, "--channels");
+        assert_eq!(playback, audible + 1, "{args:?}");
+        assert_eq!(capture, playback + 2, "{args:?}");
+        assert!(capture < channels, "{args:?}");
+    }
+
+    /// T366：None/None -> 参数里没有这两个开关，worker 的缺省与旧行为不变。
+    #[test]
+    fn request_without_devices_keeps_worker_defaults() {
+        let tool = ExternalTool::from_env(None, Some("off"));
+        let args = args_of(&tool);
+        assert!(
+            !args.iter().any(|arg| arg == "--playback-device"),
+            "{args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--capture-device"),
+            "{args:?}"
+        );
+        // 旧形状一个都不许动：子命令 + measure + --project p1 + … --json。
+        assert_eq!(
+            args.first().map(String::as_str),
+            Some(MEASURE_WORKER_SUBCOMMAND)
+        );
+        assert_eq!(args.get(1).map(String::as_str), Some("measure"));
+        assert_eq!(args.last().map(String::as_str), Some("--json"));
+        assert!(args.contains(&"--audible".to_string()));
+    }
+
+    /// T366：只给采集设备（播放设备未知）-> 只有 `--capture-device`，不编播放设备。
+    #[test]
+    fn request_with_only_a_capture_device_passes_only_that_switch() {
+        let tool = ExternalTool::from_env(None, Some("off"));
+        let mut request = request();
+        request.capture_device = Some("hw:CARD=U18dB,DEV=0".to_string());
+        let args = args_for(&tool, &request);
+        assert_eq!(
+            flag_value(&args, "--capture-device"),
+            Some("hw:CARD=U18dB,DEV=0"),
+            "{args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--playback-device"),
+            "{args:?}"
+        );
+        assert!(flag_index(&args, "--capture-device") < flag_index(&args, "--channels"));
     }
 
     /// 默认程序解析：同目录有 `khaen` 就用它的绝对路径，否则退回 PATH 里的 `khaen`。

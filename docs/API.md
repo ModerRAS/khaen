@@ -357,6 +357,7 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
 | POST | `/api/calibration/jobs` | `{kind:"single_point_measure", inputs:{audible:true, project?, channels?:[u32], level_dbfs?:f64, sample_rate_hz?}}` | 202 `{ok, job_id, state, location}` |
 
 - **它做什么**：daemon 先停 `khaen-rt-host`（独占声卡），调用隐藏的 `khaen measure-worker measure …` 在 `projects/<id>/measurement/capture/ch<N>.wav` 写扫频回采，再起 rt-host 并重推当前方案。这一步**只录**：不算 IR、不拟合、不出方案（第 3 步才求解）。rt-host 是否真的被停/起由 job steps 如实记录。
+- **设备（T366）**：daemon **显式**把播放设备（自己的 `KHAEN_ALSA_DEVICE`）与采集设备（已保存的 `MicProfile.device`）作为 `--playback-device`/`--capture-device` 传给 worker，**不依赖** worker 的 `hw:0,0` 缺省（新装机器上 daemon 的 env 里没有 `KHAEN_UMIK_DEVICE`，那样采到的是 MOTU 自己的输入）；没有可用 profile 时不传采集参数，worker 退回自己的缺省。
 - **产物**：`measurement/capture/ch<N>.wav`、`measurement/measurement.json`（采集索引）、`measurement/tool-receipt.json`（测量工具回执，含 `backend`：真实 ALSA 时不是 `fake`；`fake` 只出现在测试后端，必须如实标注）、工程根 `manifest.sha256`（覆盖 `measurement/` 下全部文件）。
 - **采集索引字段**：`schema/job_id/kind/project/tool/tool_version/recorded_unix/imported_unix/sample_rates_hz/points/frames/total_bytes/captures[{channel,artifact,bytes,sha256,sample_rate_hz,channels,frames,recorded_unix}]/tool_receipt{artifact,sha256,bytes}`。daemon 对每个 WAV 重算 sha256 并核 RIFF/WAVE 头与回执一致后才写索引（不信任回执本身）。
 - **跨批次合并（T365）**：同一工程多次测量时，索引**累加**而不是整份覆盖——本次测到的声道用新捕获替换旧条目，本次没测的声道**保留**旧条目（artifact/sha256/bytes/frames/recorded_unix 原样），`points/frames/total_bytes/sample_rates_hz` 按合并结果重算，`job_id` 为最后写入者。加法字段：`tool_receipts:[{job_id,artifact,sha256,bytes}]`（时间序，≤32，丢最旧）、`merged:bool`、`merged_from_jobs:[...]`（≤32）。
