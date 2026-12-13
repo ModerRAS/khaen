@@ -18,13 +18,36 @@
 //!   本任务不做）；
 //!   - `capture/ch<channel>.wav`：工具写出的采集 WAV（daemon 逐字节重算 sha256）；
 //!   - `tool-receipt.json`：工具回执（路径/sha256/采样率/声道/帧数/时间戳）；
-//!   - `measurement.json`：daemon 的采集索引（schema `CAPTURE_INDEX_SCHEMA`）；
+//!   - `measurement.json`：daemon 的采集索引（schema `CAPTURE_INDEX_SCHEMA`；同一工程分批
+//!     测量时按声道**累加**，见「跨批次合并」一节）；
 //! - `manifest.sha256`：工程根下的 sha256sum 清单（每行 `<sha256>  <相对路径>`），覆盖
 //!   `measurement/` 下全部文件；bundle 会重读清单并逐行复算，任何不符即失败。
 //!
 //! job 目录（`jobs/job-NNNN/`）仍按既有约定持有 `capture/capture-index.json`（工程索引的
 //! 拷贝，登记进 job ledger 与 `artifacts.manifest.json`）和 `report.json`（汇总报告，
 //! 明确写 plan/design/applied = false）。旧 kind 的计划与行为不变（D-029）。
+//!
+//! # 跨批次合并（T365）
+//!
+//! 同一工程可以分批测：先 `channels=[0,1]`、再 `channels=[2,3,4,5,7]`。写 `measurement.json`
+//! 前必须读回**上一份**索引并合并，否则第二份会把第一份整份覆盖——磁盘上的 ch0/ch1.wav 还在，
+//! 索引却不再列它们，后续求解会以为"这些声道没测过"（2026-12-14 N150 真机实测：第二批之后
+//! `front` 组求解直接 `E_SOLVE_NO_CHANNELS`）。
+//!
+//! 合并规则（只有"读得出来、认得 schema、属于同一工程、条目全部成形"才合并）：
+//!
+//! - 本次测到的声道：用本次 job 的 capture 条目**替换**旧条目（同声道以最新一次为准）；
+//! - 本次没测的声道：**原样保留**旧条目（artifact/sha256/bytes/frames/recorded_unix 不变）；
+//! - `points`/`frames`/`total_bytes`/`sample_rates_hz` 按**合并后**的全部捕获重算；
+//! - `job_id` 记最后写入的 job；`tool_receipt` 保持最后一份的形状（兼容旧读端），另加加法字段
+//!   `tool_receipts: [{job_id, artifact, sha256, bytes}, ...]`（按时间序，最多 32 条，超出丢最旧）、
+//!   `merged: true` 与 `merged_from_jobs`（参与合并的 job，最多 32 条）；
+//! - 上一份索引不存在/不是 JSON/schema 不认识/属于别的工程/条目畸形：**整份不合并**（不猜、
+//!   不半份合并），索引退回"只用本次捕获"，原因写进 `merge_skipped_reason`。
+//!
+//! 合并只搬索引条目，**不重读旧 WAV**：旧字节的身份是产生它的 job 校验过的；`bundle` 会按索引
+//! 逐份复算，文件被删/被改会在那里如实失败。manifest 仍由 `write_project_manifest` 按
+//! `measurement/` 下真实文件重算，旧 WAV 天然被覆盖。
 //!
 //! # RT 线程边界
 //!
@@ -86,6 +109,10 @@ pub const PROJECT_ENV: &str = "KHAEN_CAL_MEASURE_PROJECT";
 pub const MAX_MEASURE_CHANNELS: usize = RT_HOST_MAX_CHANNELS;
 /// 测量采样率白名单（与 JobRequest 的部署口径一致）。
 pub const ALLOWED_SAMPLE_RATES: [u32; 4] = [44_100, 48_000, 88_200, 96_000];
+/// 索引里 `tool_receipts` 最多保留的回执条数（跨批次累加，超出丢最旧）。
+pub const MAX_TOOL_RECEIPTS: usize = 32;
+/// 索引里 `merged_from_jobs` 最多列出的 job 数（超出丢最旧）。
+pub const MAX_MERGED_JOBS: usize = 32;
 
 /// measure-only job 的输入（REST：`inputs`；不读任何上传录音、也不碰 rt-host 会话）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -335,14 +362,25 @@ impl MeasureJobBackend {
                 ),
             )
         })?;
-        let index = capture_index_json(ctx, &project, &receipt, &receipt_bytes, &verified);
+        // T365：同一工程分批测量要"累加"——写索引前读回上一份工程索引，把本次没测的声道并进来
+        // （同声道以本次为准）。上一份读不出来就整份不合并（不猜），原因写进索引供排查。
+        let index_path = measurement_dir.join(PROJECT_MEASUREMENT_INDEX);
+        let previous_index = read_previous_index(&index_path, &project);
+        let job_id = ctx.job_id().to_string();
+        let index = capture_index_json(
+            &job_id,
+            &project,
+            &receipt,
+            &receipt_bytes,
+            &verified,
+            previous_index,
+        );
         let index_bytes = serde_json::to_vec_pretty(&index).map_err(|error| {
             StageFailure::failed(
                 E_MEASURE_CAPTURE,
                 format!("cannot serialize the measurement index: {error}"),
             )
         })?;
-        let index_path = measurement_dir.join(PROJECT_MEASUREMENT_INDEX);
         fs::write(&index_path, &index_bytes).map_err(|error| {
             StageFailure::failed(
                 E_MEASURE_PROJECT,
@@ -727,25 +765,11 @@ struct VerifiedCapture {
     recorded_unix: u64,
 }
 
-/// 采集索引 JSON（daemon 侧；逐字段来自对字节的校验，不从回执里照抄未校验值）。
-fn capture_index_json(
-    ctx: &StageCtx<'_>,
-    project: &str,
-    receipt: &super::measure_tool::ToolReceipt,
-    receipt_bytes: &[u8],
-    verified: &[VerifiedCapture],
-) -> Value {
-    let mut sample_rates: Vec<u32> = Vec::new();
-    let mut frames = 0u64;
-    let mut total_bytes = 0u64;
-    let captures = verified
+/// 本次 job 校验过的捕获 -> 索引条目（形状与上一份索引里的 captures 完全一致）。
+fn captured_entries(verified: &[VerifiedCapture]) -> Vec<Value> {
+    verified
         .iter()
         .map(|capture| {
-            if !sample_rates.contains(&capture.sample_rate_hz) {
-                sample_rates.push(capture.sample_rate_hz);
-            }
-            frames = frames.saturating_add(capture.frames);
-            total_bytes = total_bytes.saturating_add(capture.bytes);
             json!({
                 "channel": capture.channel,
                 "artifact": capture.artifact,
@@ -757,29 +781,446 @@ fn capture_index_json(
                 "recorded_unix": capture.recorded_unix,
             })
         })
-        .collect::<Vec<Value>>();
+        .collect()
+}
+
+/// 上一份工程索引的读取结果（T365 跨批次合并的来源）。
+enum PreviousIndex {
+    /// 可合并的旧索引内容。
+    Usable(MergeSource),
+    /// 不合并的原因（人读；原样写进索引的 `merge_skipped_reason`）。
+    Unusable(String),
+}
+
+/// 可合并的上一份索引：旧捕获条目 + 写入历史（都按时间序，供累加）。
+struct MergeSource {
+    /// 规范化后的旧捕获条目（本次没测的声道原样保留）。
+    captures: Vec<Value>,
+    /// 旧索引里参与过合并的 job（`merged_from_jobs` 的前缀）。
+    jobs: Vec<String>,
+    /// 旧索引的回执历史（`tool_receipts` 的前缀）。
+    receipts: Vec<Value>,
+}
+
+/// 合并结果（写索引用）：捕获条目 + 历史 + 是否真的合并 / 不合并的原因。
+struct IndexMerge {
+    captures: Vec<Value>,
+    merged: bool,
+    jobs: Vec<String>,
+    receipts: Vec<Value>,
+    skipped_reason: Option<String>,
+}
+
+/// 读上一份工程索引；文件不存在也是 `Unusable`（第一次测量本来就没有可合并的东西）。
+fn read_previous_index(index_path: &Path, project: &str) -> PreviousIndex {
+    let bytes = match fs::read(index_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return PreviousIndex::Unusable(format!(
+                "no previous measurement index at {}: this job is the first measurement recorded for project {project:?}",
+                index_path.display()
+            ))
+        }
+        Err(error) => {
+            return PreviousIndex::Unusable(format!(
+                "the previous measurement index {} cannot be read: {error}",
+                index_path.display()
+            ))
+        }
+    };
+    let raw: Value = match serde_json::from_slice(&bytes) {
+        Ok(raw) => raw,
+        Err(error) => {
+            return PreviousIndex::Unusable(format!(
+                "the previous measurement index {} is not valid JSON: {error}",
+                index_path.display()
+            ))
+        }
+    };
+    match parse_previous_index(&raw, project) {
+        Ok(source) => PreviousIndex::Usable(source),
+        Err(reason) => PreviousIndex::Unusable(reason),
+    }
+}
+
+/// 纯函数：解析上一份索引（畸形一律 Err 原因；不做任何"尽量用"的猜测）。
+fn parse_previous_index(raw: &Value, project: &str) -> Result<MergeSource, String> {
+    let object = raw
+        .as_object()
+        .ok_or_else(|| "the previous measurement index is not a JSON object".to_string())?;
+    let schema = object.get("schema").and_then(Value::as_str).unwrap_or("");
+    if schema != CAPTURE_INDEX_SCHEMA {
+        return Err(format!(
+            "the previous measurement index schema {schema:?} is not {CAPTURE_INDEX_SCHEMA:?}"
+        ));
+    }
+    let previous_project = object.get("project").and_then(Value::as_str).unwrap_or("");
+    if previous_project != project {
+        return Err(format!(
+            "the previous measurement index belongs to project {previous_project:?}, not {project:?}: refusing to merge captures across projects"
+        ));
+    }
+    let job_id = object
+        .get("job_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|job_id| !job_id.is_empty())
+        .ok_or_else(|| {
+            "the previous measurement index has no non-empty string field job_id".to_string()
+        })?
+        .to_string();
+    let captures = object
+        .get("captures")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "the previous measurement index has no captures array".to_string())?;
+    let mut normalized = Vec::with_capacity(captures.len());
+    let mut seen: Vec<u32> = Vec::with_capacity(captures.len());
+    for (position, capture) in captures.iter().enumerate() {
+        let (channel, entry) = normalize_previous_capture(capture, position)?;
+        if seen.contains(&channel) {
+            return Err(format!(
+                "the previous measurement index lists channel {channel} twice (captures[{position}]): a merged index must keep exactly one capture per channel"
+            ));
+        }
+        seen.push(channel);
+        normalized.push(entry);
+    }
+    let jobs = previous_jobs(object, &job_id)?;
+    let receipts = previous_receipts(object, &job_id)?;
+    Ok(MergeSource {
+        captures: normalized,
+        jobs,
+        receipts,
+    })
+}
+
+/// 规范化一条旧捕获条目（只认本索引自己写的字段；值原样保留，畸形整条拒绝）。
+fn normalize_previous_capture(capture: &Value, position: usize) -> Result<(u32, Value), String> {
+    let context = format!("the previous measurement index captures[{position}]");
+    let object = capture
+        .as_object()
+        .ok_or_else(|| format!("{context} is not a JSON object"))?;
+    let channel = u32::try_from(index_field_u64(object, "channel", &context)?)
+        .map_err(|_| format!("{context} channel does not fit u32"))?;
+    let artifact = index_field_str(object, "artifact", &context)?.to_string();
+    if !is_normal_relative_path(&artifact) {
+        return Err(format!(
+            "{context} artifact {artifact:?} is not a normal relative path: refusing to carry a capture path that can escape the project measurement directory"
+        ));
+    }
+    let sha256 = index_field_sha256(object, &context)?;
+    let bytes = index_field_u64(object, "bytes", &context)?;
+    if bytes == 0 || bytes > MAX_CAPTURE_WAV_BYTES {
+        return Err(format!(
+            "{context} bytes {bytes} is outside 1..={MAX_CAPTURE_WAV_BYTES}"
+        ));
+    }
+    let sample_rate_hz = u32::try_from(index_field_u64(object, "sample_rate_hz", &context)?)
+        .map_err(|_| format!("{context} sample_rate_hz does not fit u32"))?;
+    if sample_rate_hz == 0 {
+        return Err(format!("{context} sample_rate_hz is 0"));
+    }
+    let channels = u16::try_from(index_field_u64(object, "channels", &context)?)
+        .map_err(|_| format!("{context} channels does not fit u16"))?;
+    if !(1..=8).contains(&channels) {
+        return Err(format!("{context} channels {channels} is outside 1..=8"));
+    }
+    let frames = index_field_u64(object, "frames", &context)?;
+    if frames == 0 {
+        return Err(format!("{context} frames is 0"));
+    }
+    let recorded_unix = index_field_u64(object, "recorded_unix", &context)?;
+    Ok((
+        channel,
+        json!({
+            "channel": channel,
+            "artifact": artifact,
+            "bytes": bytes,
+            "sha256": sha256,
+            "sample_rate_hz": sample_rate_hz,
+            "channels": channels,
+            "frames": frames,
+            "recorded_unix": recorded_unix,
+        }),
+    ))
+}
+
+/// 只允许普通相对路径组件（无盘符/绝对路径/`..`），与 `verify_captures` 同一判据。
+fn is_normal_relative_path(relative: &str) -> bool {
+    if relative.is_empty() {
+        return false;
+    }
+    let path = Path::new(relative);
+    !path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
+fn index_field_u64(
+    object: &serde_json::Map<String, Value>,
+    field: &str,
+    context: &str,
+) -> Result<u64, String> {
+    object
+        .get(field)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("{context} has no unsigned integer field {field}"))
+}
+
+fn index_field_str<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    field: &str,
+    context: &str,
+) -> Result<&'a str, String> {
+    object
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{context} has no non-empty string field {field}"))
+}
+
+fn index_field_sha256(
+    object: &serde_json::Map<String, Value>,
+    context: &str,
+) -> Result<String, String> {
+    let sha256 = index_field_str(object, "sha256", context)?;
+    if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!(
+            "{context} sha256 {sha256:?} is not 64 hex characters"
+        ));
+    }
+    Ok(sha256.to_ascii_lowercase())
+}
+
+/// 旧索引里参与过合并的 job（按时间序；没有历史字段时就是它自己的 job_id）。
+fn previous_jobs(
+    object: &serde_json::Map<String, Value>,
+    job_id: &str,
+) -> Result<Vec<String>, String> {
+    let mut jobs: Vec<String> = Vec::new();
+    if let Some(raw) = object.get("merged_from_jobs") {
+        let entries = raw.as_array().ok_or_else(|| {
+            "the previous measurement index field merged_from_jobs is not an array".to_string()
+        })?;
+        for entry in entries {
+            let job = entry
+                .as_str()
+                .map(str::trim)
+                .filter(|job| !job.is_empty())
+                .ok_or_else(|| {
+                    "the previous measurement index merged_from_jobs has a non-string or empty entry"
+                        .to_string()
+                })?;
+            if !jobs.iter().any(|existing| existing == job) {
+                jobs.push(job.to_string());
+            }
+        }
+    }
+    // 旧索引自己的 job_id 一定写过这份索引（历史字段可能被手工删掉/截断）。
+    if !jobs.iter().any(|job| job == job_id) {
+        jobs.push(job_id.to_string());
+    }
+    Ok(jobs)
+}
+
+/// 旧索引的回执历史（按时间序）。
+///
+/// T365 之前的索引只有单条 `tool_receipt`（`{artifact, sha256, bytes}`）：历史由它与旧
+/// `job_id` 合成一条——旧索引本来就是那样写的，不是猜。
+fn previous_receipts(
+    object: &serde_json::Map<String, Value>,
+    job_id: &str,
+) -> Result<Vec<Value>, String> {
+    if let Some(raw) = object.get("tool_receipts") {
+        let entries = raw.as_array().ok_or_else(|| {
+            "the previous measurement index field tool_receipts is not an array".to_string()
+        })?;
+        let mut receipts = Vec::with_capacity(entries.len());
+        for entry in entries {
+            receipts.push(normalize_receipt_entry(entry)?);
+        }
+        return Ok(receipts);
+    }
+    let context = "the previous measurement index tool_receipt";
+    let raw = object.get("tool_receipt").ok_or_else(|| {
+        "the previous measurement index has neither tool_receipts nor tool_receipt: cannot tell which tool receipt it recorded".to_string()
+    })?;
+    let receipt = raw
+        .as_object()
+        .ok_or_else(|| format!("{context} is not a JSON object"))?;
+    let artifact = index_field_str(receipt, "artifact", context)?;
+    let sha256 = index_field_sha256(receipt, context)?;
+    let bytes = index_field_u64(receipt, "bytes", context)?;
+    Ok(vec![receipt_history_entry(
+        job_id, artifact, &sha256, bytes,
+    )])
+}
+
+/// 回执历史里的一条（加法字段 `tool_receipts` 的元素）。
+fn receipt_history_entry(job_id: &str, artifact: &str, sha256: &str, bytes: u64) -> Value {
     json!({
+        "job_id": job_id,
+        "artifact": artifact,
+        "sha256": sha256,
+        "bytes": bytes,
+    })
+}
+
+/// 规范化旧索引 `tool_receipts` 的一条（形状不对就整份不合并）。
+fn normalize_receipt_entry(entry: &Value) -> Result<Value, String> {
+    let context = "the previous measurement index tool_receipts entry";
+    let object = entry
+        .as_object()
+        .ok_or_else(|| format!("{context} is not a JSON object"))?;
+    let job_id = index_field_str(object, "job_id", context)?;
+    let artifact = index_field_str(object, "artifact", context)?;
+    let sha256 = index_field_sha256(object, context)?;
+    let bytes = index_field_u64(object, "bytes", context)?;
+    Ok(receipt_history_entry(job_id, artifact, &sha256, bytes))
+}
+
+/// 合并捕获条目：同声道用本次 job 的条目替换旧条目，本次没测的声道原样保留；按声道升序。
+fn merge_capture_entries(previous: Vec<Value>, current: &[Value]) -> Vec<Value> {
+    let measured: Vec<u32> = current.iter().filter_map(entry_channel).collect();
+    let mut merged: Vec<Value> = previous
+        .into_iter()
+        .filter(|entry| match entry_channel(entry) {
+            Some(channel) => !measured.contains(&channel),
+            None => true,
+        })
+        .collect();
+    merged.extend(current.iter().cloned());
+    merged.sort_by_key(|entry| entry_channel(entry).unwrap_or(u32::MAX));
+    merged
+}
+
+/// 索引条目的声道（`None` = 条目里没有可用的 channel）。
+fn entry_channel(entry: &Value) -> Option<u32> {
+    entry
+        .get("channel")
+        .and_then(Value::as_u64)
+        .and_then(|channel| u32::try_from(channel).ok())
+}
+
+/// 按合并后的**全部**捕获重算汇总（`points` 由 `captures.len()` 给出）。
+fn capture_totals(captures: &[Value]) -> (Vec<u32>, u64, u64) {
+    let mut sample_rates: Vec<u32> = Vec::new();
+    let mut frames = 0u64;
+    let mut total_bytes = 0u64;
+    for capture in captures {
+        if let Some(rate) = capture.get("sample_rate_hz").and_then(Value::as_u64) {
+            let rate = rate as u32;
+            if !sample_rates.contains(&rate) {
+                sample_rates.push(rate);
+            }
+        }
+        frames = frames.saturating_add(capture.get("frames").and_then(Value::as_u64).unwrap_or(0));
+        total_bytes =
+            total_bytes.saturating_add(capture.get("bytes").and_then(Value::as_u64).unwrap_or(0));
+    }
+    (sample_rates, frames, total_bytes)
+}
+
+/// 保留最新的 `limit` 条（超出丢最旧）。
+fn truncate_oldest<T>(entries: &mut Vec<T>, limit: usize) {
+    if entries.len() > limit {
+        let excess = entries.len() - limit;
+        entries.drain(0..excess);
+    }
+}
+
+/// 把上一份索引并进本次捕获（累加而不是覆盖）；上一份不可用时退回"只用本次捕获"。
+fn merge_previous_index(
+    previous: PreviousIndex,
+    current: Vec<Value>,
+    job_id: &str,
+    receipt_bytes: &[u8],
+) -> IndexMerge {
+    let receipt_entry = receipt_history_entry(
+        job_id,
+        TOOL_RECEIPT_FILE,
+        &sha256_hex(receipt_bytes),
+        receipt_bytes.len() as u64,
+    );
+    let (captures, merged, mut jobs, mut receipts, skipped_reason) = match previous {
+        PreviousIndex::Usable(source) => {
+            let mut jobs = source.jobs;
+            jobs.retain(|job| job != job_id);
+            jobs.push(job_id.to_string());
+            let mut receipts = source.receipts;
+            receipts.retain(|entry| entry.get("job_id").and_then(Value::as_str) != Some(job_id));
+            receipts.push(receipt_entry);
+            (
+                merge_capture_entries(source.captures, &current),
+                true,
+                jobs,
+                receipts,
+                None,
+            )
+        }
+        PreviousIndex::Unusable(reason) => (
+            current,
+            false,
+            Vec::new(),
+            vec![receipt_entry],
+            Some(reason),
+        ),
+    };
+    truncate_oldest(&mut jobs, MAX_MERGED_JOBS);
+    truncate_oldest(&mut receipts, MAX_TOOL_RECEIPTS);
+    IndexMerge {
+        captures,
+        merged,
+        jobs,
+        receipts,
+        skipped_reason,
+    }
+}
+
+/// 采集索引 JSON（daemon 侧；逐字段来自对字节的校验，不从回执里照抄未校验值）。
+///
+/// T365：`previous` 可用时把旧索引里本次没测的声道并进来（同一工程分批测量 = 累加）。
+fn capture_index_json(
+    job_id: &str,
+    project: &str,
+    receipt: &super::measure_tool::ToolReceipt,
+    receipt_bytes: &[u8],
+    verified: &[VerifiedCapture],
+    previous: PreviousIndex,
+) -> Value {
+    let merged = merge_previous_index(previous, captured_entries(verified), job_id, receipt_bytes);
+    let (sample_rates_hz, frames, total_bytes) = capture_totals(&merged.captures);
+    let mut index = json!({
         "schema": CAPTURE_INDEX_SCHEMA,
-        "job_id": ctx.job_id().to_string(),
+        "job_id": job_id,
         "kind": "single_point_measure",
         "project": project,
         "tool": receipt.tool,
         "tool_version": receipt.tool_version,
         "recorded_unix": receipt.recorded_unix,
         "imported_unix": unix_now(),
-        "sample_rates_hz": sample_rates,
-        "points": captures.len(),
+        "sample_rates_hz": sample_rates_hz,
+        "points": merged.captures.len(),
         "frames": frames,
         "total_bytes": total_bytes,
-        "captures": captures,
+        "captures": merged.captures,
         "tool_receipt": {
             "artifact": TOOL_RECEIPT_FILE,
             "sha256": sha256_hex(receipt_bytes),
             "bytes": receipt_bytes.len(),
         },
+        "tool_receipts": merged.receipts,
+        "merged": merged.merged,
+        "merged_from_jobs": merged.jobs,
         "source": "captured WAV bytes written by the measurement tool into <project>/measurement/capture/; the daemon recomputed every sha256 and checked every RIFF/WAVE header against the tool receipt before writing this index (the receipt is not trusted on its own)",
         "consumer": "daemon-offline calibration stages (IR extraction / quality gates / FIR solve / plan compile) read these WAV files + this index; no target/solution/plan exists yet",
-    })
+    });
+    if let Some(reason) = merged.skipped_reason {
+        index["merge_skipped_reason"] = Value::String(reason);
+    }
+    index
 }
 
 /// 写工程根 manifest.sha256（覆盖 measurement/ 下全部文件，按路径排序）；返回（文本, sha256）。
@@ -1054,7 +1495,7 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::calibration::measure_tool::FakeMeasure;
+    use crate::calibration::measure_tool::{FakeMeasure, ToolReceipt};
 
     fn temp_project(tag: &str) -> PathBuf {
         static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1196,6 +1637,407 @@ mod tests {
         let root = temp_project("config");
         let config = config(root.clone());
         assert_eq!(config.projects_root, root.join(PROJECTS_DIR));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // -----------------------------------------------------------------
+    // T365：跨批次合并（tmpdir + 直接调用内部函数，不连真 daemon）
+    // -----------------------------------------------------------------
+
+    fn hex(seed: u8) -> String {
+        format!("{seed:02x}").repeat(32)
+    }
+
+    fn receipt_stub() -> ToolReceipt {
+        ToolReceipt {
+            tool: "fake-measure".to_string(),
+            tool_version: Some("test".to_string()),
+            recorded_unix: 1_700_000_500,
+            captures: Vec::new(),
+            raw: json!({}),
+        }
+    }
+
+    fn capture_entry(channel: u32, sha_seed: u8, bytes: u64) -> Value {
+        json!({
+            "channel": channel,
+            "artifact": format!("capture/ch{channel}.wav"),
+            "bytes": bytes,
+            "sha256": hex(sha_seed),
+            "sample_rate_hz": 48_000,
+            "channels": 2,
+            "frames": 4_096,
+            "recorded_unix": 1_700_000_000u64 + u64::from(channel),
+        })
+    }
+
+    fn previous_index_json(job_id: &str, project: &str, captures: Vec<Value>) -> Value {
+        json!({
+            "schema": CAPTURE_INDEX_SCHEMA,
+            "job_id": job_id,
+            "kind": "single_point_measure",
+            "project": project,
+            "tool": "fake-measure",
+            "tool_version": "test",
+            "recorded_unix": 1_700_000_000u64,
+            "imported_unix": 1_700_000_001u64,
+            "sample_rates_hz": [48_000],
+            "points": captures.len(),
+            "frames": 4_096u64 * captures.len() as u64,
+            "total_bytes": 1u64,
+            "captures": captures,
+            "tool_receipt": {
+                "artifact": TOOL_RECEIPT_FILE,
+                "sha256": hex(0x11),
+                "bytes": 10,
+            },
+            "tool_receipts": [{
+                "job_id": job_id,
+                "artifact": TOOL_RECEIPT_FILE,
+                "sha256": hex(0x11),
+                "bytes": 10,
+            }],
+        })
+    }
+
+    fn write_index(measurement_dir: &Path, index: &Value) {
+        fs::create_dir_all(measurement_dir).expect("measurement dir");
+        fs::write(
+            measurement_dir.join(PROJECT_MEASUREMENT_INDEX),
+            serde_json::to_vec_pretty(index).expect("serialize index"),
+        )
+        .expect("write index");
+    }
+
+    fn verified_capture(channel: u32, sha_seed: u8, bytes: u64) -> VerifiedCapture {
+        VerifiedCapture {
+            channel,
+            artifact: format!("capture/ch{channel}.wav"),
+            bytes,
+            sha256: hex(sha_seed),
+            sample_rate_hz: 48_000,
+            channels: 2,
+            frames: 4_096,
+            recorded_unix: 1_700_000_500 + u64::from(channel),
+        }
+    }
+
+    /// 一次分批测量的后半段：读回旧索引，再用本次捕获生成新索引。
+    fn next_batch(
+        measurement_dir: &Path,
+        job_id: &str,
+        receipt_bytes: &[u8],
+        measured: &[VerifiedCapture],
+    ) -> Value {
+        capture_index_json(
+            job_id,
+            "demo",
+            &receipt_stub(),
+            receipt_bytes,
+            measured,
+            read_previous_index(&measurement_dir.join(PROJECT_MEASUREMENT_INDEX), "demo"),
+        )
+    }
+
+    /// T365 验收 1：旧索引有 ch0/ch1、新 job 只测 ch2 -> 合并成 3 条，ch0/ch1 的 sha/bytes 未变。
+    #[test]
+    fn merge_keeps_captures_of_channels_the_new_job_did_not_measure() {
+        let root = temp_project("merge-keep");
+        let measurement_dir = root.join("measurement");
+        write_index(
+            &measurement_dir,
+            &previous_index_json(
+                "job-0035",
+                "demo",
+                vec![capture_entry(0, 0xa0, 1_234), capture_entry(1, 0xb0, 2_345)],
+            ),
+        );
+        let receipt_bytes = b"receipt-0036";
+        let index = next_batch(
+            &measurement_dir,
+            "job-0036",
+            receipt_bytes,
+            &[verified_capture(2, 0xc0, 3_456)],
+        );
+        assert_eq!(index["points"], json!(3), "{index}");
+        assert_eq!(index["merged"], json!(true), "{index}");
+        assert_eq!(
+            index["merged_from_jobs"],
+            json!(["job-0035", "job-0036"]),
+            "{index}"
+        );
+        assert_eq!(index["merge_skipped_reason"], Value::Null, "{index}");
+        let captures = index["captures"].as_array().expect("captures");
+        assert_eq!(captures.len(), 3, "{index}");
+        // 本次没测的声道：artifact/sha256/bytes/frames/recorded_unix 原样保留。
+        assert_eq!(captures[0]["channel"], json!(0));
+        assert_eq!(captures[0]["artifact"], json!("capture/ch0.wav"));
+        assert_eq!(captures[0]["sha256"], json!(hex(0xa0)));
+        assert_eq!(captures[0]["bytes"], json!(1_234));
+        assert_eq!(captures[0]["frames"], json!(4_096));
+        assert_eq!(captures[0]["recorded_unix"], json!(1_700_000_000u64));
+        assert_eq!(captures[1]["channel"], json!(1));
+        assert_eq!(captures[1]["sha256"], json!(hex(0xb0)));
+        assert_eq!(captures[1]["bytes"], json!(2_345));
+        // 本次测的声道：本次 job 的条目。
+        assert_eq!(captures[2]["channel"], json!(2));
+        assert_eq!(captures[2]["sha256"], json!(hex(0xc0)));
+        assert_eq!(captures[2]["bytes"], json!(3_456));
+        // 汇总按合并后的全部捕获重算。
+        assert_eq!(index["frames"], json!(4_096 * 3), "{index}");
+        assert_eq!(
+            index["total_bytes"],
+            json!(1_234 + 2_345 + 3_456),
+            "{index}"
+        );
+        assert_eq!(index["sample_rates_hz"], json!([48_000]), "{index}");
+        // job_id 是最后写入的；tool_receipt 保持单条形状；tool_receipts 按时间序累加。
+        assert_eq!(index["job_id"], json!("job-0036"), "{index}");
+        assert_eq!(
+            index["tool_receipt"]["sha256"],
+            json!(sha256_hex(receipt_bytes)),
+            "{index}"
+        );
+        assert_eq!(
+            index["tool_receipts"],
+            json!([
+                {
+                    "job_id": "job-0035",
+                    "artifact": TOOL_RECEIPT_FILE,
+                    "sha256": hex(0x11),
+                    "bytes": 10,
+                },
+                {
+                    "job_id": "job-0036",
+                    "artifact": TOOL_RECEIPT_FILE,
+                    "sha256": sha256_hex(receipt_bytes),
+                    "bytes": receipt_bytes.len(),
+                },
+            ]),
+            "{index}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// T365 验收 2：旧索引有 ch0/ch1、新 job 也测了 ch1（新 sha）-> ch1 只有一条且是新 sha。
+    #[test]
+    fn merge_replaces_a_remeasured_channel_with_the_newest_capture() {
+        let root = temp_project("merge-replace");
+        let measurement_dir = root.join("measurement");
+        write_index(
+            &measurement_dir,
+            &previous_index_json(
+                "job-0035",
+                "demo",
+                vec![capture_entry(0, 0xa0, 1_234), capture_entry(1, 0xb0, 2_345)],
+            ),
+        );
+        let receipt_bytes = b"receipt-0036";
+        let index = next_batch(
+            &measurement_dir,
+            "job-0036",
+            receipt_bytes,
+            &[verified_capture(1, 0xd0, 9_999)],
+        );
+        assert_eq!(index["points"], json!(2), "{index}");
+        let captures = index["captures"].as_array().expect("captures");
+        assert_eq!(captures.len(), 2, "{index}");
+        assert_eq!(captures[0]["channel"], json!(0));
+        assert_eq!(captures[0]["sha256"], json!(hex(0xa0)), "{index}");
+        let channel_one: Vec<&Value> = captures
+            .iter()
+            .filter(|capture| capture["channel"] == json!(1))
+            .collect();
+        assert_eq!(channel_one.len(), 1, "重测的声道不许出现两条: {index}");
+        assert_eq!(channel_one[0]["sha256"], json!(hex(0xd0)), "{index}");
+        assert_eq!(channel_one[0]["bytes"], json!(9_999), "{index}");
+        // 重测不重复计数：frames/total_bytes 按合并后的两条算。
+        assert_eq!(index["frames"], json!(4_096 * 2), "{index}");
+        assert_eq!(index["total_bytes"], json!(1_234 + 9_999), "{index}");
+        assert_eq!(
+            index["merged_from_jobs"],
+            json!(["job-0035", "job-0036"]),
+            "{index}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// T365 验收 3：旧索引不存在 / JSON 坏掉 -> 与旧行为一致（只有本次捕获），并写
+    /// merge_skipped_reason。
+    #[test]
+    fn merge_skips_when_the_previous_index_is_missing_or_corrupt() {
+        let root = temp_project("merge-skip");
+        let measurement_dir = root.join("measurement");
+        fs::create_dir_all(&measurement_dir).expect("measurement dir");
+        // ① 第一次测量：工程里还没有旧索引。
+        let index = next_batch(
+            &measurement_dir,
+            "job-0035",
+            b"receipt-0035",
+            &[verified_capture(0, 0xa0, 1_234)],
+        );
+        assert_eq!(index["points"], json!(1), "{index}");
+        assert_eq!(index["merged"], json!(false), "{index}");
+        assert_eq!(index["merged_from_jobs"], json!([]), "{index}");
+        assert_eq!(index["captures"][0]["channel"], json!(0), "{index}");
+        let reason = index["merge_skipped_reason"].as_str().unwrap_or("");
+        assert!(reason.contains("no previous measurement index"), "{index}");
+        // 不合并时回执历史从本次起算。
+        assert_eq!(
+            index["tool_receipts"].as_array().map(Vec::len),
+            Some(1),
+            "{index}"
+        );
+        // ② 旧索引存在但不是 JSON：也不猜，只用本次捕获。
+        fs::write(
+            measurement_dir.join(PROJECT_MEASUREMENT_INDEX),
+            b"{not json",
+        )
+        .expect("write broken index");
+        let index = next_batch(
+            &measurement_dir,
+            "job-0036",
+            b"receipt-0036",
+            &[verified_capture(2, 0xc0, 3_456)],
+        );
+        assert_eq!(index["points"], json!(1), "{index}");
+        assert_eq!(index["merged"], json!(false), "{index}");
+        assert_eq!(index["captures"][0]["channel"], json!(2), "{index}");
+        let reason = index["merge_skipped_reason"].as_str().unwrap_or("");
+        assert!(reason.contains("not valid JSON"), "{index}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// T365：旧索引属于别的工程 / 有条目畸形 -> 整份不合并（不跨工程、不半份合并）。
+    #[test]
+    fn merge_skips_when_the_previous_index_is_foreign_or_malformed() {
+        let root = temp_project("merge-foreign");
+        let measurement_dir = root.join("measurement");
+        // ① 属于别的工程：不许把别的工程的捕获搬进来。
+        write_index(
+            &measurement_dir,
+            &previous_index_json("job-0035", "other", vec![capture_entry(0, 0xa0, 1_234)]),
+        );
+        let index = next_batch(
+            &measurement_dir,
+            "job-0036",
+            b"receipt-0036",
+            &[verified_capture(2, 0xc0, 3_456)],
+        );
+        assert_eq!(index["merged"], json!(false), "{index}");
+        assert_eq!(index["points"], json!(1), "{index}");
+        let reason = index["merge_skipped_reason"].as_str().unwrap_or("");
+        assert!(reason.contains("belongs to project"), "{index}");
+        // ② 同工程但有畸形条目（缺 sha256）：整份不合并，不平半份。
+        let mut broken = previous_index_json(
+            "job-0035",
+            "demo",
+            vec![capture_entry(0, 0xa0, 1_234), capture_entry(1, 0xb0, 2_345)],
+        );
+        broken["captures"][1]
+            .as_object_mut()
+            .expect("capture object")
+            .remove("sha256");
+        write_index(&measurement_dir, &broken);
+        let index = next_batch(
+            &measurement_dir,
+            "job-0036",
+            b"receipt-0036",
+            &[verified_capture(2, 0xc0, 3_456)],
+        );
+        assert_eq!(index["merged"], json!(false), "{index}");
+        assert_eq!(index["points"], json!(1), "畸形索引不半份合并: {index}");
+        assert_eq!(index["merged_from_jobs"], json!([]), "{index}");
+        let reason = index["merge_skipped_reason"].as_str().unwrap_or("");
+        assert!(reason.contains("captures[1]"), "{index}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// T365：回执/job 历史按时间序累加、最多 32 条（超出丢最旧）；旧版索引只有单条
+    /// tool_receipt 时用它 + job_id 起一条历史（旧索引本来就那样写，不是猜）。
+    #[test]
+    fn merge_history_is_chronological_and_capped() {
+        let root = temp_project("merge-history");
+        let measurement_dir = root.join("measurement");
+        let jobs: Vec<String> = (0..40u32).map(|index| format!("job-{index:04}")).collect();
+        let receipts: Vec<Value> = jobs
+            .iter()
+            .enumerate()
+            .map(|(index, job)| {
+                json!({
+                    "job_id": job,
+                    "artifact": TOOL_RECEIPT_FILE,
+                    "sha256": hex(index as u8),
+                    "bytes": 10 + index as u64,
+                })
+            })
+            .collect();
+        let mut previous =
+            previous_index_json("job-0039", "demo", vec![capture_entry(0, 0xa0, 1_234)]);
+        previous["merged_from_jobs"] = json!(jobs);
+        previous["tool_receipts"] = json!(receipts);
+        write_index(&measurement_dir, &previous);
+        let receipt_bytes = b"receipt-0040";
+        let index = next_batch(
+            &measurement_dir,
+            "job-0040",
+            receipt_bytes,
+            &[verified_capture(2, 0xc0, 3_456)],
+        );
+        assert_eq!(index["merged"], json!(true), "{index}");
+        let merged_jobs = index["merged_from_jobs"].as_array().expect("merged jobs");
+        assert_eq!(merged_jobs.len(), MAX_MERGED_JOBS, "{index}");
+        assert_eq!(
+            merged_jobs.first().and_then(Value::as_str),
+            Some("job-0009")
+        );
+        assert_eq!(merged_jobs.last().and_then(Value::as_str), Some("job-0040"));
+        let receipts = index["tool_receipts"].as_array().expect("receipts");
+        assert_eq!(receipts.len(), MAX_TOOL_RECEIPTS, "{index}");
+        assert_eq!(
+            receipts.last().and_then(|entry| entry["job_id"].as_str()),
+            Some("job-0040"),
+            "{index}"
+        );
+        assert_eq!(
+            receipts.last().and_then(|entry| entry["sha256"].as_str()),
+            Some(sha256_hex(receipt_bytes).as_str()),
+            "{index}"
+        );
+        // 旧版索引（只有单条 tool_receipt、没有 tool_receipts）也能沿用出历史。
+        let mut legacy =
+            previous_index_json("job-0035", "demo", vec![capture_entry(0, 0xa0, 1_234)]);
+        legacy
+            .as_object_mut()
+            .expect("index object")
+            .remove("tool_receipts");
+        write_index(&measurement_dir, &legacy);
+        let receipt_bytes = b"receipt-0036";
+        let index = next_batch(
+            &measurement_dir,
+            "job-0036",
+            receipt_bytes,
+            &[verified_capture(2, 0xc0, 3_456)],
+        );
+        assert_eq!(index["merged"], json!(true), "{index}");
+        assert_eq!(
+            index["tool_receipts"],
+            json!([
+                {
+                    "job_id": "job-0035",
+                    "artifact": TOOL_RECEIPT_FILE,
+                    "sha256": hex(0x11),
+                    "bytes": 10,
+                },
+                {
+                    "job_id": "job-0036",
+                    "artifact": TOOL_RECEIPT_FILE,
+                    "sha256": sha256_hex(receipt_bytes),
+                    "bytes": receipt_bytes.len(),
+                },
+            ]),
+            "{index}"
+        );
         let _ = fs::remove_dir_all(root);
     }
 }
