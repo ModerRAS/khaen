@@ -11,7 +11,8 @@
 //!                                                      预分配抖动环（绝对帧号索引）
 //!                                                           │
 //! fill_block(out: &mut [f32]) ◄── 按 channels_map 映射 ◄────┘
-//!      （帧交错 f32，长度 = block_frames × output_channels；缺口/欠载填 0）
+//!      （帧交错 f32，长度 = block_frames × output_channels；丢包空洞按 PLC 衰减尾巴
+//!        补位、欠载填 0 —— 见下文「丢包补位：PLC」）
 //! ~~~
 //!
 //! # 实时约束
@@ -42,9 +43,10 @@
 //!   之前被判 `late`，连续 4 个 late 触发一次重锚清环 → 环水位又变低 → 更多欠载（现场
 //!   12 late/min、约 1 次重锚/2 s 的自持回路正是它）；
 //! - 媒体**确实丢失**时（空洞之后已经又到了一整块媒体：`written_max − read_frame ≥
-//!   block_frames`），按**等长静音**补位（丢多少补多少，计入
+//!   block_frames`），按**等长补位**补（丢多少补多少，计入
 //!   [Aes67InputStats::hole_concealed_frames]）：媒体时间轴跟着输出时钟一起走过这段，
-//!   缓冲水位与延迟都不变。既不能"跳过洞口"（白送延迟，丢包一多缓冲就被抽干：5 分钟现场
+//!   缓冲水位与延迟都不变。补位的**内容**不是数字 0 而是 PLC 衰减尾巴（见下文
+//!   「丢包补位：PLC」），否则每个空洞边界都是一次可听阶跃。既不能"跳过洞口"（白送延迟，丢包一多缓冲就被抽干：5 分钟现场
 //!   形态仿真里正是这条把 underruns 从 0 推到 ~100/min），也不能不处理（连续水位会永久
 //!   冻结 → 2026-12-01 的"边界包 → 水位冻结 → 连锁溢出 → 重锚清环"链）；
 //! - 欠载块仍然计入 [Aes67InputStats::underruns]（**按块**计数，语义不变），
@@ -56,6 +58,47 @@
 //! 旧的「缺帧补 0 之后照样 `advance_read(need)`」等于把没到达的媒体一起烧掉：ASRC 打开后
 //! underruns 又回到 ~110 次/分钟（T343 只修了原路径，而生产配置是 `KHAEN_ASRC=poly`）。
 //!
+//! # 丢包补位：PLC（禁止硬跳，2026-12-13）
+//!
+//! 现场听感「正常播放时也经常滋啦滋啦」的根因就是上面这条「等长静音补位」的**内容**：
+//! 补的是数字 0，于是每个空洞的进/出各是一次满幅阶跃（|Δx| ≈ 1，而 1 kHz 满幅正弦在
+//! 48 kHz 的正常最大斜率只有 0.131）。现场 0.55% 丢包 × 500 pps ≈ 2.8 个洞/秒 ⇒
+//! 约 336 次/分钟的可听跳变。离线判据（crates/host/tests/click_plc.rs，0.5% 逐包丢 30 s）
+//! 改前实测 **538 次/分钟**跳变、最大样本差 0.984；改后 **0 次**、最大 0.146（≈ 自然斜率）。
+//!
+//! 现在的补位口径（时间轴完全不变：仍然「丢多少补多少」，hole_concealed_frames 语义不变）：
+//!
+//! - **空洞里写衰减尾巴**：尾巴 = 「进洞前最后一个实际样本 × 半汉宁包络」，长度
+//!   [PLC_FADE_MS]（1 ms = 48 帧 @48k，为什么是这个长度的对照表在常量上）。进洞第一帧
+//!   逐位等于上一帧的样本 ⇒ 没有台阶；包络走到 0 之后剩下的补位帧才是数字 0；
+//! - **出洞交叉淡化**：空洞之后的真实媒体用同一条包络的反向（1 → 0 的互补权）从残留值
+//!   淡入，第一帧逐位等于尾巴的最后一个样本 ⇒ 出洞也没有台阶；
+//! - **重锚/换流也淡入**：新时间线的第一段媒体与旧时间线最后一个样本没有相位关系，
+//!   所以 feed_packet 里发生时间线重建（late 连击 / 前向台阶 / SSRC 变化 / 时间戳大跳变）
+//!   且已经出声时置 fade_pending，恢复的第一段媒体同样做 1 ms 淡入；
+//! - **欠载/暖机不写尾巴**（保持数字 0）：那是 fail-closed 口径，而且 runtime 对非 Filled
+//!   的块整块 hard_mute（crates/host/src/runtime.rs:3060、crates/host/src/output_stage.rs
+//!   的「hard_mute 立即清零、不淡出」），写在里面也只会被丢掉。
+//!
+//! **遗留（本层修不了，报告里点名给 lead）**：欠载/重锚的
+//!   1. **离开边**（最后一块媒体 → 数字 0）：由 aes67_bus::fill_block_at 只混 Filled 流 +
+//!      runtime 的 hard_mute + output_stage「立即清零」决定，不在本模块；
+//!   2. **欠载之后的恢复边**（数字 0 → 媒体）：这一条本来可以在本层做 1 ms 淡入，但
+//!      「恢复块逐位等于媒体」是 runtime/tests 层的契约（crates/host/tests/runtime.rs 的
+//!      `underrun_outputs_silence_without_consuming_unarrived_media` 用 assert_bits 断言），
+//!      在这一层压 1 ms 会直接打掉它，而 runtime/bus 不在本模块写范围 —— 因此**没做**；
+//!      要做的正确路径是 runtime 的 hard_mute/output_stage 那一层加淡出淡入。
+//!
+//! 实现方式：fill 路径（原路径与 ASRC 路径都算）只负责**标出**本块哪些输出帧是真实媒体、
+//! 哪些是已确认丢失的空洞（两块构造期分配的位图），块尾由 finish_block 统一
+//! 按 PlcState 的状态机逐帧改写成连续信号。所有淡化都从「上一帧实际写出的样本」出发，
+//! 因此跨块天然连续，不需要回头改已经交出去的上一块。
+//!
+//! 计数出口（Aes67InputStats，纯加法）：[Aes67InputStats::plc_concealed_frames]（写了尾巴
+//! 的帧数，≤ hole_concealed_frames）、[Aes67InputStats::plc_crossfades]（恢复淡入次数，
+//! 正常播放时 ≈ 丢包次数）。改前这两个字段恒 0 —— 现场看到「丢包在涨、plc_crossfades 不涨」
+//! 就是补位又回到硬切了。
+
 //! # 与引擎的接线
 //!
 //! fill_block 的输出块（帧交错 f32）就是 BlockEngine 输入块的形状：EngineConfig::channels
@@ -79,7 +122,7 @@
 //!   fail-closed 语义不变（失败时游标/计数一帧都不提交，回退拿到的环状态与失败前一致）；
 //!   换流（SSRC/时间戳跳变）会 reset 重采样器与控制环路并重新尝试启用；
 //! - **T347：输入块拼装（不偷媒体 + 等长补位）**。重采样器每块要 `input_frames_next()` 帧
-//!   输入，这一块按「真实可用媒体 → 丢包空洞的等长静音（丢多少补多少）→ 剩余补 0」拼成，
+//!   输入，这一块按「真实可用媒体 → 丢包空洞的等长补位（丢多少补多少）→ 剩余补 0」拼成，
 //!   媒体游标只前进前两者。因此 `silence_inserted_frames` / `hole_concealed_frames` /
 //!   `hole_skipped_frames` / `media_credit_frames` 在 ASRC 开启时同样真实更新（按**喂进
 //!   重采样器的帧**计：输出块恒为 block_frames，输入帧数随比率变化，两者只差 ppm 级）；
@@ -185,6 +228,26 @@ const GAP_BURST_NS: u64 = 1_000_000;
 /// 会得到一个等于**重锚位移**的后退深度；把它与链路真实后退混在一个 sticky max 里，
 /// 外部无法判断 42-44 ms 是链路现象还是我们自己的游标位移。
 const REANCHOR_SETTLE_NS: u64 = 100_000_000;
+
+/// 丢包补位（PLC）交叉淡化 / 衰减尾巴的长度（毫秒）。
+///
+/// 为什么是 1 ms（数字来自 crates/host/tests/click_plc.rs 的离线判据；同一 30 s 场景、
+/// 0.5% 逐包丢、48 kHz / 128 帧块，只改这个长度）：
+///
+/// | 淡化长度 | 可听跳变/30 s | 最大样本差 ch0（正常上限 0.131） |
+/// |----------|---------------|--------------------------------|
+/// | 8 帧（0.17 ms） | 360 | 0.481 |
+/// | 24 帧（0.5 ms） | 141 | 0.152 |
+/// | **48 帧（1 ms）** | **0** | 0.146 |
+/// | 96 帧（2 ms） | 0 | 0.141 |
+///
+/// - **下限**由判据定：0.5 ms 时残余台阶仍然过阈值（141 次/30 s ≈ 282 次/分钟），
+///   听感上就是「砂纸」；再短（0.17 ms）等于没做。
+/// - **上限**由现场 ptime 定：2 ms 空洞（96 帧）是现场丢包的最小单位，淡出 + 淡入各 1 ms
+///   正好把它吃完；2 ms 淡化没有额外收益（跳变同为 0），却把衰减区拉成 4 ms，稳态音上
+///   会听成周期性音量呼吸 —— 现场 0.55% 丢包 ≈ 2.8 次/秒。
+pub const PLC_FADE_MS: u32 = 1;
+
 /// ASRC 开关环境变量：`off`（默认）|`poly`|`sinc`，大小写不敏感。
 pub const ASRC_ENV: &str = "KHAEN_ASRC";
 /// feed/fill 诊断开关环境变量：`1` 打开。**构造期读一次**存 bool，RT 路径不再查 env。
@@ -1248,7 +1311,11 @@ pub struct Aes67InputStats {
     /// T343 之后欠载块不再整块静音：块内先放实际可用媒体、其余静音补齐。ASRC 路径（T347）
     /// 同口径：只有「重采样器要的 `input_frames_next()` 帧里真有没到的帧」才计一次。
     pub underruns: u64,
-    /// 输出里用静音补上的帧数（累计；预填暖机块不计）：欠载补齐 + 丢包空洞的等长补位。
+    /// 输出里**没有真实媒体**的帧数（累计；预填暖机块不计）：欠载补齐 + 丢包空洞的等长补位。
+    ///
+    /// 注意（T-PLC）：丢包空洞那部分现在由 [Aes67InputStats::plc_concealed_frames] 的衰减尾巴
+    /// 填（不是数字 0），但**计数口径一个字没改** —— 它数的始终是「本块没有真实媒体的帧」，
+    /// 所以下面那条差式、以及与 hole_concealed_frames 的减法都照旧。
     ///
     /// 口径：`silence_inserted_frames = Σ(块长 − 本块媒体帧)`。它与
     /// [Aes67InputStats::hole_concealed_frames] 的差 = **真的没到**（欠载）造成的静音；
@@ -1256,17 +1323,31 @@ pub struct Aes67InputStats {
     /// ASRC 路径（T347）按**喂进重采样器的帧**计（块长 = `input_frames_next()`）——输出块恒为
     /// block_frames，两者只差重采样比率的 ppm 级，因此这条差式在两条路径上同一个读法。
     pub silence_inserted_frames: u64,
-    /// 已确认丢失空洞的**等长静音补位**帧数（累计；属于 `silence_inserted_frames` 的一部分）。
+    /// 已确认丢失空洞的**等长补位**帧数（累计；属于 `silence_inserted_frames` 的一部分）。
     ///
     /// 判定：空洞之后已写入的媒体 ≥ 一块（`written_max − read_frame >= block_frames`），才认为
     /// 卡住的不是「还在路上」而是「真的丢了」；洞长由「下一个有效帧 − 游标」精确给出。
     /// 丢多少补多少 ⇒ 媒体时间轴与输出时间轴一起走过这段，缓冲水位/延迟不变、也不产生 late。
+    /// 补位的**内容**自 T-PLC 起不再是数字 0，而是 PLC 衰减尾巴 + 出洞交叉淡化（见模块文档
+    /// 「丢包补位：PLC」）；本字段只数**帧数**，与内容无关。
     pub hole_concealed_frames: u64,
     /// 预填阶段跨过的已确认丢失空洞帧数（累计；此时还没有输出，所以不产生静音）。
     ///
     /// 只在**开始出声之前**发生：不跨过的话连续水位会冻结在空洞处，预填门永远等不到干净的
-    /// 一块媒体（启动即哑）。出声之后一律改用等长静音补位，不再跳过。
+    /// 一块媒体（启动即哑）。出声之后一律改用等长补位（内容 = PLC 衰减尾巴），不再跳过。
     pub hole_skipped_frames: u64,
+    /// PLC 写入的**衰减尾巴**帧数（累计；只发生在已确认丢失的空洞上）。
+    ///
+    /// 与 [Aes67InputStats::hole_concealed_frames] 的关系：后者是「时间轴口径」的补位帧数
+    /// （丢多少补多少），本字段是其中**真的被 PLC 衰减尾巴覆盖**的那部分（每个空洞
+    /// ≤ [PLC_FADE_MS] 毫秒）。尾巴走完之后剩下的补位帧仍是数字 0（长空洞中间就是静音），
+    /// 所以本字段 ≤ [Aes67InputStats::hole_concealed_frames]。
+    pub plc_concealed_frames: u64,
+    /// PLC 恢复淡入次数（累计）：每次从「补位区 / 静音区」回到媒体时 +1（重锚恢复也算一次）。
+    ///
+    /// 现场判据：它 ≈ 「被消掉的可听跳变边界数」。正常播放时应 ≈ 丢包次数（每个洞一次），
+    /// 它不涨而丢包在涨，说明补位仍在硬切（改前就是这个状态：本字段恒 0）。
+    pub plc_crossfades: u64,
     /// 媒体时间轴欠账（帧，**带符号快照**）：本会话内「输出时间轴已输出、媒体游标还没走到」
     /// 的净帧数。
     ///
@@ -1507,6 +1588,186 @@ impl StarvationTracker {
         }
     }
 }
+// ---------------------------------------------------------------------------
+// 丢包补位（PLC）：禁止硬跳
+// ---------------------------------------------------------------------------
+
+/// 一个输出帧的 PLC 处理方式（与声道无关：状态机每帧只推一次，各声道分别套用）。
+#[derive(Clone, Copy, Debug)]
+enum PlcFrame {
+    /// 真实媒体且不在淡化窗内：原样通过。
+    Media,
+    /// 恢复淡入窗内的真实媒体：out = media·(1 − env) + last·env（env 从 1 降到 0）。
+    Resume { env: f32 },
+    /// 丢包空洞的衰减尾巴：out = base·env（env 从 1 降到 0，走完就是数字 0）。
+    Conceal { env: f32 },
+    /// 媒体真的还没到（欠载/暖机）：保持数字 0（fail-closed 口径），只更新连续性基准。
+    Starved,
+}
+
+/// 丢包补位的状态机（构造期分配，运行期零分配）。
+///
+/// 设计取舍（为什么不是「零保持」「补静音」「直接跨过」）：
+/// - **补 0**（改前口径）：空洞进出各一次 |Δx| ≈ 满幅的阶跃。现场 0.55% 丢包 ≈ 2.8 次/秒，
+///   每次两个边界 ⇒ 可听跳变 ≈ 336 次/分钟 —— 正是「正常播放也滋啦滋啦」；
+/// - **跨过洞口**（跳过缺失帧接着播）：等于白送洞长延迟，5 分钟仿真里 0.129% 丢包就把
+///   环抽干（underruns 0 → 478），已否掉（见 T343）；
+/// - **本方案**：空洞里写「空洞起点样本 × 半汉宁衰减」（不是 0，所以进洞没有台阶），
+///   洞尾与恢复的媒体做同长度交叉淡化（出洞也没有台阶）。衰减尾巴长度 = [PLC_FADE_MS]。
+///
+/// 为什么尾巴的幅度基准是**进洞前的最后一个样本**（零阶保持）而不是线性外推/正弦外推：
+/// 外推在 2 ms 洞上要么越界（满幅 1 kHz 的斜率 × 48 帧 ≈ 6 倍满幅，得再夹紧，夹紧本身
+/// 又是新的非线性台阶），要么要估计频率（多一层数值风险与不稳定）；零阶保持 + 1 ms 衰减
+/// 的残余能量落在 1 kHz 以内，判据（crates/host/tests/click_plc.rs）实测跳变 0 次。
+///
+/// 欠载/暖机（媒体真的还没到）**不写尾巴**：那是 fail-closed 口径，且 runtime 对非 Filled
+/// 块整块 hard_mute（crates/host/src/runtime.rs:3060），写在里面也只会被丢掉；这里只维护
+/// 连续性基准，并在**重锚**（[PlcState::fade_pending]）之后给恢复的媒体做淡入。
+struct PlcState {
+    /// 半汉宁包络表：env[k] = 0.5 + 0.5·cos(π·k/fade)，k ∈ [0, fade]（env[0] = 1，env[fade] = 0）。
+    env: Vec<f32>,
+    /// 每声道「最后实际写出的样本」= 下一个补位/恢复帧的连续性基准。
+    last: Vec<f32>,
+    /// 每声道「补位区起点冻结的样本」= 衰减尾巴的幅度基准（进补位区时从 last 冻结）。
+    base: Vec<f32>,
+    /// 是否正在补位区/静音区（下一帧非媒体即延续，媒体即结束）。
+    in_gap: bool,
+    /// 补位区内的帧序号（走到 fade 即停，此后 env = 0）。
+    gap_pos: usize,
+    /// 本次补位区里是否真的写过衰减尾巴（决定出洞是否要淡入）。
+    gap_had_tail: bool,
+    /// 恢复淡入的帧序号（Some = 正在从补位区/重锚淡入媒体）。
+    resume_pos: Option<usize>,
+    /// 恢复淡入的**淡出侧样本**：恢复开始那一刻的 last（冻结整段淡化，不跟着更新）。
+    ///
+    /// 为什么冻结而不是逐帧递归：递归写法 out = media·(1−env) + last·env 的一阶差分是
+    /// (1−env)·(media − last)，在淡化前段（env≈1）反而给出**更大**的台阶；冻结后就是标准
+    /// 交叉淡化，一阶差分 = Δmedia·(1−env) − Δenv·(冻结值 − media)，两项都被 1 ms 包络压住。
+    resume_from: Vec<f32>,
+    /// 重锚/换流之后的第一段媒体无条件淡入（此时中间可能没有任何补位帧）。
+    fade_pending: bool,
+    /// 累计：写入衰减尾巴的帧数（[Aes67InputStats::plc_concealed_frames]）。
+    concealed_frames: u64,
+    /// 累计：恢复淡入次数（[Aes67InputStats::plc_crossfades]）。
+    crossfades: u64,
+}
+
+impl PlcState {
+    /// 构造期一次算好包络表；channels = 每声道状态向量长度（取 RTP/输出声道的较大者）。
+    fn new(sample_rate: u32, channels: usize) -> Self {
+        let fade = fade_frames_for(sample_rate);
+        let mut env = Vec::with_capacity(fade + 1);
+        for index in 0..=fade {
+            let phase = core::f32::consts::PI * (index as f32) / (fade as f32);
+            env.push(0.5 + 0.5 * phase.cos());
+        }
+        Self {
+            env,
+            last: vec![0.0; channels],
+            base: vec![0.0; channels],
+            in_gap: false,
+            gap_pos: 0,
+            gap_had_tail: false,
+            resume_pos: None,
+            resume_from: vec![0.0; channels],
+            fade_pending: false,
+            concealed_frames: 0,
+            crossfades: 0,
+        }
+    }
+
+    /// 淡化长度（帧）= 包络表末项下标。
+    fn fade_len(&self) -> usize {
+        self.env.len().saturating_sub(1)
+    }
+
+    /// 开始一段恢复淡入：冻结淡出侧样本 = 上一帧实际写出的值（保证第一帧连续），计数 +1。
+    fn begin_resume(&mut self) {
+        self.resume_pos = Some(0);
+        self.resume_from.copy_from_slice(&self.last);
+        self.crossfades = self.crossfades.saturating_add(1);
+    }
+
+    /// 状态机推进一步。
+    ///
+    /// is_media = 这一帧是真实媒体（本块位图给出）；is_hole = 这一帧是**已确认丢失**的空洞
+    /// （应当写衰减尾巴；欠载/暖机的静音帧不算）。
+    fn step(&mut self, is_media: bool, is_hole: bool) -> PlcFrame {
+        if is_media {
+            if self.in_gap {
+                self.in_gap = false;
+                // 补位区 → 媒体的两种情况要淡入：
+                //   1. 洞里写过尾巴（丢包空洞：从尾巴残留值淡入）；
+                //   2. 刚刚重锚/换流（时间线断过：从旧时间线最后样本淡入）。
+                // **欠载/暖机之后的恢复不在这层淡入**：恢复块必须逐位等于媒体是 runtime/tests
+                // 层的契约（crates/host/tests/runtime.rs 用 assert_bits 断言逐位直通），在这一层
+                // 压 1 ms 会把那条契约打掉；而 runtime/aes67_bus 不在本模块写范围（见模块文档
+                // 「丢包补位：PLC」末尾的遗留清单）。
+                if self.gap_had_tail || self.fade_pending {
+                    self.begin_resume();
+                }
+            } else if self.fade_pending && self.resume_pos.is_none() {
+                // 重锚之后预填门立刻达标（中间没有补位块）：第一段媒体也要淡入。
+                self.begin_resume();
+            }
+            self.fade_pending = false;
+            if let Some(position) = self.resume_pos {
+                let fade_len = self.fade_len();
+                let env = self.env[position.min(fade_len)];
+                self.resume_pos = if position >= fade_len {
+                    None
+                } else {
+                    Some(position + 1)
+                };
+                return PlcFrame::Resume { env };
+            }
+            return PlcFrame::Media;
+        }
+        // ---- 非媒体帧：进入/延续补位区（或数字静音区）----
+        self.resume_pos = None;
+        if !self.in_gap {
+            self.in_gap = true;
+            self.gap_pos = 0;
+            self.gap_had_tail = false;
+            // 尾巴的幅度基准 = 进洞前最后一个实际样本（零阶保持，见结构体文档）。
+            self.base.copy_from_slice(&self.last);
+        }
+        let fade_len = self.fade_len();
+        let env = self.env[self.gap_pos.min(fade_len)];
+        if self.gap_pos < fade_len {
+            self.gap_pos += 1;
+        }
+        if is_hole {
+            self.gap_had_tail = true;
+            PlcFrame::Conceal { env }
+        } else {
+            PlcFrame::Starved
+        }
+    }
+}
+
+/// PLC 淡化长度（帧）：[PLC_FADE_MS] 毫秒 @ sample_rate（至少 1 帧）。
+fn fade_frames_for(sample_rate: u32) -> usize {
+    let frames = u64::from(sample_rate.max(1)) * u64::from(PLC_FADE_MS) / 1_000;
+    usize::try_from(frames).unwrap_or(usize::MAX).max(1)
+}
+
+/// 把位图 [from, from + count) 置 1（越界按位图长度截断）。
+fn mark_bits(mask: &mut [u64], from: usize, count: usize) {
+    let end = from.saturating_add(count).min(mask.len() * 64);
+    for index in from..end {
+        mask[index >> 6] |= 1u64 << (index & 63);
+    }
+}
+
+/// ASRC 输入帧位置 → 输出帧位置（重采样比率是 ±500 ppm 级，取整误差远小于 1 ms 淡化窗）。
+fn asrc_out_frame(position: usize, need: usize, block: usize) -> usize {
+    if need == 0 {
+        return 0;
+    }
+    position.saturating_mul(block) / need
+}
+
 /// AES67 定长块输入：RTP/L24 → 抖动环 → 按声道映射输出帧交错 f32 块。
 ///
 /// 构造期一次性分配全部缓冲；运行期（[feed_packet](Self::feed_packet) /
@@ -1604,6 +1865,13 @@ pub struct Aes67Input {
     /// 最近/最大重锚位移（帧，绝对值）。
     reanchor_shift_last_frames: u64,
     reanchor_shift_max_frames: u64,
+    /// 丢包补位（PLC）状态机：让「媒体 ⇄ 补位」交界处不产生样本台阶（见模块文档与
+    /// [PlcState]）。构造期分配，运行期只查表、乘加。
+    plc: PlcState,
+    /// 本块「输出帧是真实媒体」位图（PLC 用；长度 = ceil(block_frames / 64)，逐块清零）。
+    plc_media: Vec<u64>,
+    /// 本块「输出帧是已确认丢失空洞」位图（PLC 尾巴只写这些帧）。
+    plc_hole: Vec<u64>,
     /// 测试用：下一次 fill_block 强制 ASRC 失败（验证自动 bypass 路径）。
     #[cfg(test)]
     asrc_fail_next: bool,
@@ -1677,6 +1945,11 @@ impl Aes67Input {
         let channels = config.channels;
         let samples = vec![0.0f32; capacity * channels];
         let valid = vec![0u64; capacity / 64];
+        // PLC：每声道状态向量的长度取「RTP 声道」与「输出声道」的较大者（原路径按输出声道
+        // 索引、ASRC 恢复淡入在校准后的输出帧域，两者共用同一份状态长度）。
+        let plc_channels = channels.max(config.output_channels);
+        let plc = PlcState::new(config.sample_rate, plc_channels);
+        let plc_mask_words = config.block_frames.div_ceil(64).max(1);
         // 自适应控制器在 `config` 被移进结构体之前构造好（否则借用已移走的值）。
         //
         // T340：驻留/300 s 下调/缺口一次到位/floor 记忆的判据全在
@@ -1748,6 +2021,9 @@ impl Aes67Input {
             reorder_depth_after_reanchor_pkts: 0,
             reanchor_shift_last_frames: 0,
             reanchor_shift_max_frames: 0,
+            plc,
+            plc_media: vec![0u64; plc_mask_words],
+            plc_hole: vec![0u64; plc_mask_words],
             #[cfg(test)]
             asrc_fail_next: false,
         })
@@ -1952,6 +2228,9 @@ impl Aes67Input {
         // T343：媒体/输出两条时间轴的解耦状态（累计量在 stats 里已经随 fill 累加，这里只需
         // 把本会话净欠账填进快照）。
         stats.media_credit_frames = self.media_credit_frames;
+        // PLC（丢包补位）：尾巴帧数与恢复淡入次数（累计；改前恒 0 = 补位仍在硬切）。
+        stats.plc_concealed_frames = self.plc.concealed_frames;
+        stats.plc_crossfades = self.plc.crossfades;
         // 环模式：本版本不做自适应放大（不拿延迟换指标），恒 normal / 100%。
         stats.ring_mode = RingMode::Normal;
         stats.ring_capacity_factor_percent = 100;
@@ -2445,6 +2724,9 @@ impl Aes67Input {
 
     /// 输出一块帧交错 f32（长度 = block_frames × output_channels）。
     ///
+    /// PLC：丢包空洞按 1 ms 衰减尾巴补位、出洞/重锚做交叉淡化，因此输出块在补位边界上没有
+    /// 样本台阶（见模块文档「丢包补位：PLC」；计数见 plc_concealed_frames / plc_crossfades）。
+    ///
     /// 按 channels_map 把 RTP 声道放到输出位置，未映射位置写 0。**输出恒为 block_frames 帧**：
     /// 欠载时先用实际可用媒体、其余静音补齐（T343：媒体游标只前进实际可用帧，不再因为
     /// 「块必须满」烧掉还没到达的媒体，见模块文档「欠载：媒体时间轴与输出时间轴解耦」）。
@@ -2480,6 +2762,10 @@ impl Aes67Input {
             };
         }
         out.fill(0.0);
+        // 本块位图清零：下面每条出口都要标注哪些输出帧是真实媒体、哪些是已确认丢失的空洞，
+        // 然后统一经 [Self::finish_block] 做 PLC 收尾（暖机/欠载的早退也不例外——那两类块
+        // 里没有媒体，收尾只维护「上一帧实际样本」这个连续性基准）。
+        self.plc_begin_block();
         if self.ssrc.is_none() {
             // 还没有收到任何 RTP 包（ssrc 未知）= 暖机，不是欠载：不计 underrun。
             // 2026-12-01 N150 实测：每次启动这段会记 ~500 次假欠载，和预填阶段一起把判据淹没。
@@ -2493,7 +2779,7 @@ impl Aes67Input {
             if self.input_probe {
                 self.probe_fill_outcome(now_ns, stream, &outcome);
             }
-            return outcome;
+            return self.finish_block(outcome, out);
         }
         let block = self.config.block_frames as u64;
         // T343：预填阶段如果游标卡在**已确认丢失**的空洞上，先跨过去（丢包不是要等的东西）；
@@ -2539,7 +2825,7 @@ impl Aes67Input {
                 if self.input_probe {
                     self.probe_fill_outcome(now_ns, stream, &outcome);
                 }
-                return outcome;
+                return self.finish_block(outcome, out);
             }
             self.prefill_done = true;
             if self.input_probe {
@@ -2566,7 +2852,7 @@ impl Aes67Input {
                             if self.input_probe {
                                 self.probe_fill_outcome(now_ns, stream, &outcome);
                             }
-                            return outcome;
+                            return self.finish_block(outcome, out);
                         }
                         Err(error) => {
                             self.stats.asrc_bypasses = self.stats.asrc_bypasses.saturating_add(1);
@@ -2581,7 +2867,7 @@ impl Aes67Input {
         if self.input_probe {
             self.probe_fill_outcome(now_ns, stream, &outcome);
         }
-        outcome
+        self.finish_block(outcome, out)
     }
 
     /// ASRC 路径：把 `input_frames_next()` 帧输入**拼**成「真实媒体 + 等长补位 + 补 0」，
@@ -2589,7 +2875,7 @@ impl Aes67Input {
     ///
     /// 拼块顺序就是优先级：
     /// 1. 环里连续可用的媒体（`written_upto − read_frame`）：真的喂给重采样器，游标前进同样的帧数；
-    /// 2. 游标卡在**已确认丢失**的空洞上（[Self::hole_len_at]）：喂等长静音并推进游标，计入
+    /// 2. 游标卡在**已确认丢失**的空洞上（[Self::hole_len_at]）：喂等长补位并推进游标，计入
     ///    [Aes67InputStats::hole_concealed_frames]（丢多少补多少，媒体时间轴跟着输出时钟走，
     ///    与 legacy 完全同一口径）；
     /// 3. 两者都不够 `input_frames_next()`：剩下的帧补 0 但**不推进游标**（媒体还没到，不能偷），
@@ -2620,7 +2906,11 @@ impl Aes67Input {
         }
         let channels = self.config.channels;
         let mask = self.mask;
+        let block_frames = self.config.block_frames;
         let read_before = self.read_frame;
+        // 本块位图清零：ASRC 这一轮标注的是**输出帧域**（按 input_frames_next 缩放），
+        // 与 legacy 的标注口径一致（PLC 收尾只看输出帧域）。
+        self.plc_begin_block();
         // 本地游标（**不改 self**）：ASRC 失败要能整块回退，重采样器没成功就不许消耗媒体。
         let mut cursor = read_before;
         let mut watermark = self.written_upto;
@@ -2642,6 +2932,12 @@ impl Aes67Input {
                                 self.samples[source + channel];
                         }
                     }
+                    // PLC：这一段的输入帧是真实媒体 → 换成输出帧位置标进媒体位图。
+                    let from = asrc_out_frame(position, need, block_frames);
+                    let to = asrc_out_frame(position + take, need, block_frames)
+                        .max(from.saturating_add(1))
+                        .min(block_frames);
+                    self.plc_mark_media(from, to.saturating_sub(from));
                     cursor += take as u64;
                     position += take;
                     media += take;
@@ -2658,6 +2954,12 @@ impl Aes67Input {
                 for channel in 0..channels {
                     input.clear_range(channel, position, position + patch);
                 }
+                // PLC：这一段是已确认丢失的空洞 → 标进空洞位图（输出侧写衰减尾巴）。
+                let from = asrc_out_frame(position, need, block_frames);
+                let to = asrc_out_frame(position + patch, need, block_frames)
+                    .max(from.saturating_add(1))
+                    .min(block_frames);
+                self.plc_mark_hole(from, to.saturating_sub(from));
                 cursor += patch as u64;
                 position += patch;
                 concealed += patch;
@@ -2747,7 +3049,7 @@ impl Aes67Input {
         })
     }
 
-    /// 原路径（无 ASRC / ASRC 失败回退）：一块 = 实际可用媒体 + 等长静音补位。
+    /// 原路径（无 ASRC / ASRC 失败回退）：一块 = 实际可用媒体 + 等长补位（空洞 → PLC 尾巴）。
     ///
     /// 语义见模块文档「欠载：媒体时间轴与输出时间轴解耦」：
     ///
@@ -2761,6 +3063,8 @@ impl Aes67Input {
     fn fill_block_legacy(&mut self, out: &mut [f32], now_ns: u64) -> BlockOutcome {
         let block = self.config.block_frames as u64;
         let read_before = self.read_frame;
+        // 本块位图清零（ASRC 失败回退时，ASRC 那一轮标的位也必须作废）。
+        self.plc_begin_block();
         // filled = 本块已占用的输出帧位置（媒体 + 等长静音补位）；media = 其中真实媒体帧数。
         let mut filled = 0u64;
         let mut media = 0u64;
@@ -2786,7 +3090,12 @@ impl Aes67Input {
                 break;
             };
             let patch = hole.min(block - filled);
-            // out 已预先清零：这段位置本来就是静音（等长补位），只需推进时间轴。
+            // 这段输出位置由 PLC 写「空洞起点样本 × 半汉宁衰减」（不再留硬切 0），
+            // 先按空洞位图标出来；尾巴走完之后剩下的补位帧仍然是数字 0。
+            self.plc_mark_hole(
+                usize::try_from(filled).unwrap_or(usize::MAX),
+                usize::try_from(patch).unwrap_or(usize::MAX),
+            );
             self.advance_read(patch);
             filled += patch;
             concealed = concealed.saturating_add(patch);
@@ -2833,9 +3142,101 @@ impl Aes67Input {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // 丢包补位（PLC）：本块位图 + 收尾（禁止硬跳）
+    // -----------------------------------------------------------------------
+
+    /// 一块开始：清空本块的媒体/空洞位图（暖机/欠载早退也要清，否则残留上一块的位）。
+    #[inline]
+    fn plc_begin_block(&mut self) {
+        self.plc_media.fill(0);
+        self.plc_hole.fill(0);
+    }
+
+    /// 标记 [from, from + count) 输出帧是真实媒体。
+    #[inline]
+    fn plc_mark_media(&mut self, from: usize, count: usize) {
+        mark_bits(&mut self.plc_media, from, count);
+    }
+
+    /// 标记 [from, from + count) 输出帧是**已确认丢失**的空洞（PLC 写衰减尾巴的地方）。
+    #[inline]
+    fn plc_mark_hole(&mut self, from: usize, count: usize) {
+        mark_bits(&mut self.plc_hole, from, count);
+    }
+
+    /// 第 frame 个输出帧是不是真实媒体。
+    #[inline]
+    fn plc_media_at(&self, frame: usize) -> bool {
+        let word = frame >> 6;
+        word < self.plc_media.len() && self.plc_media[word] & (1u64 << (frame & 63)) != 0
+    }
+
+    /// 第 frame 个输出帧是不是已确认丢失的空洞。
+    #[inline]
+    fn plc_hole_at(&self, frame: usize) -> bool {
+        let word = frame >> 6;
+        word < self.plc_hole.len() && self.plc_hole[word] & (1u64 << (frame & 63)) != 0
+    }
+
+    /// 块收尾：按本块位图把输出变成「无台阶」的连续信号，并刷新统计快照。
+    ///
+    /// 逐帧决定（见 [PlcState::step]）：媒体原样通过（恢复窗内做交叉淡化）；已确认丢失的空洞
+    /// 写「空洞起点样本 × 半汉宁衰减」；媒体还没到的帧保持数字 0。**所有淡化都从上一帧实际
+    /// 写出的样本出发**，所以跨块也连续（不需要回头改上一块）。
+    ///
+    /// 实时约束：零分配（包络表/位图/每声道状态都是构造期分配的），无锁、无 IO、不 panic。
+    fn plc_finish(&mut self, out: &mut [f32]) {
+        let out_channels = self.config.output_channels;
+        let block = self.config.block_frames;
+        if out_channels == 0 || block == 0 || out.len() < block * out_channels {
+            return;
+        }
+        for frame in 0..block {
+            let is_media = self.plc_media_at(frame);
+            let is_hole = self.plc_hole_at(frame);
+            let decision = self.plc.step(is_media, is_hole);
+            let start = frame * out_channels;
+            match decision {
+                PlcFrame::Media | PlcFrame::Starved => {
+                    // 原样通过（静音帧本来就是 0）：只把「最后实际写出的样本」记下来。
+                    self.plc.last[..out_channels]
+                        .copy_from_slice(&out[start..start + out_channels]);
+                }
+                PlcFrame::Resume { env } => {
+                    for channel in 0..out_channels {
+                        let previous = self.plc.resume_from[channel];
+                        let value = out[start + channel] * (1.0 - env) + previous * env;
+                        out[start + channel] = value;
+                        self.plc.last[channel] = value;
+                    }
+                }
+                PlcFrame::Conceal { env } => {
+                    for channel in 0..out_channels {
+                        let value = self.plc.base[channel] * env;
+                        out[start + channel] = value;
+                        self.plc.last[channel] = value;
+                    }
+                    // 只统计**真的在衰减**的帧（env > 0）：长空洞尾巴走完之后剩下的补位帧
+                    // 仍是数字 0，不算「被 PLC 尾巴覆盖」。
+                    if env > 0.0 {
+                        self.plc.concealed_frames = self.plc.concealed_frames.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 填充路径的统一出口：先跑 PLC 收尾，再把统计快照换成「含 PLC 计数」的那一份。
+    fn finish_block(&mut self, mut outcome: BlockOutcome, out: &mut [f32]) -> BlockOutcome {
+        self.plc_finish(out);
+        outcome.stats = self.stats();
+        outcome
+    }
+
     /// 把环里自 `read_frame` 起的 `frames` 帧（调用方保证已连续有效）按 `channels_map`
     /// 拷到 `out` 的第 `out_frame` 帧起（帧交错）。**不**推进游标（由调用方 advance_read）。
-    fn copy_frames(&self, out: &mut [f32], out_frame: u64, frames: u64) {
+    fn copy_frames(&mut self, out: &mut [f32], out_frame: u64, frames: u64) {
         if frames == 0 {
             return;
         }
@@ -2843,6 +3244,11 @@ impl Aes67Input {
         let out_channels = self.config.output_channels;
         let mask = self.mask;
         let read_frame = self.read_frame;
+        // PLC：这块媒体在输出块里的位置（媒体位图；补位尾巴只写在空洞位图上）。
+        self.plc_mark_media(
+            usize::try_from(out_frame).unwrap_or(usize::MAX),
+            usize::try_from(frames).unwrap_or(usize::MAX),
+        );
         for frame in 0..frames {
             let position = ((read_frame + frame) & mask as u64) as usize;
             let source = position * channels;
@@ -2931,7 +3337,7 @@ impl Aes67Input {
     ///
     /// 口径：这些帧属于 [Aes67InputStats::silence_inserted_frames]（输出里确实是静音），
     /// 但**不**改变 [Aes67InputStats::media_credit_frames]：媒体时间轴跟着输出一起过了这段
-    /// 洞（补了等长静音），两条时间轴仍然对齐、缓冲水位不变。
+    /// 洞（补了等长补位帧），两条时间轴仍然对齐、缓冲水位不变。
     fn note_hole_concealed(&mut self, frames: u64) {
         if frames == 0 {
             return;
@@ -3072,6 +3478,12 @@ impl Aes67Input {
     /// （session_index +1、session_started_unix_ms 刷新）。累计计数不在这里归零——归零会毁掉
     /// reanchor/收敛的历史归因（现场证据与既有测试都依赖累计值）；消费方按会话号切分。
     fn restart_stream(&mut self, ssrc: u32, timestamp: u32, now_ns: u64) {
+        // 出声之后的时间线重建（重锚/换流）是一次**内容上的硬跳变**：新时间线的第一段媒体
+        // 与旧时间线最后一个样本没有相位关系。这里只置一个标志，让 PLC 在媒体恢复时做
+        // 1 ms 淡入（禁止硬跳）；「离开边」由调用方/runtime 决定（非 Filled 块会被整块静音）。
+        if self.prefill_done {
+            self.plc.fade_pending = true;
+        }
         // 时间线重建：到达间隔跨重建不可比（从此重新计），重锚后稳定窗从现在开始。
         self.arrival_gaps.clear();
         self.last_restart_ns = now_ns.max(1);

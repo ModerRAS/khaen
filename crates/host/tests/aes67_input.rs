@@ -659,7 +659,39 @@ fn late_playhead_far_ahead_reanchors_and_accepts_packet() {
         "前三个包仍按 late 丢弃，第四个触发重锚并接受"
     );
     assert_eq!(stats.jitter_fill, 4);
-    assert_eq!(fill_ok(&mut input), vec![0.25; 4]);
+    // T-PLC（丢包补位/禁止硬跳）：重锚之后新媒体立刻到达，但**时间线断过** —— 旧时间线最后
+    // 一个样本是 0.5，新时间线的媒体是 0.25。改前这里是硬跳（fill_ok == vec![0.25; 4]，满幅
+    // 阶跃 = 咔）；现在第一段媒体做 1 ms（48 帧）交叉淡化：第一帧逐位等于上一块的最后一个
+    // 样本（连续，没有台阶），之后单调淡向新媒体。
+    let first = fill_ok(&mut input);
+    assert!(
+        (first[0] - 0.5).abs() < 1e-6,
+        "重锚恢复的第一帧必须等于上一块最后一个样本（无台阶）：{first:?}"
+    );
+    assert!(
+        first.windows(2).all(|pair| pair[1] <= pair[0]),
+        "恢复段必须单调淡向新媒体：{first:?}"
+    );
+    assert!(
+        first[3] > 0.25 + 1e-6,
+        "4 帧远小于 48 帧淡化长度，第一块不可能已经淡完：{first:?}"
+    );
+    // 淡化走完（48 帧 = 12 块）之后必须逐位等于新媒体。
+    // 时间戳接着重锚包（seq 13 / ts 0，覆盖媒体帧 0..4）往后排：4, 8, ... 48。
+    for seq in 14..26u16 {
+        let timestamp = (u32::from(seq) - 13) * 4;
+        assert_eq!(
+            input
+                .feed_packet(&packet(seq, timestamp, &samples(&[0.25; 4])))
+                .expect("feed"),
+            FeedOutcome::Accepted { frames: 4 }
+        );
+    }
+    let mut block = vec![0.25f32; 4];
+    for _ in 0..12 {
+        block = fill_ok(&mut input);
+    }
+    assert_eq!(block, vec![0.25; 4], "淡化结束后必须逐位等于新媒体");
 }
 
 #[test]

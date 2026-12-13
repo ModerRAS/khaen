@@ -18,7 +18,9 @@
 
 use std::net::Ipv4Addr;
 
-use khaen_host::aes67_input::{Aes67Input, Aes67InputConfig, BlockStatus, FeedOutcome};
+use khaen_host::aes67_input::{
+    Aes67Input, Aes67InputConfig, BlockStatus, FeedOutcome, PLC_FADE_MS,
+};
 
 // 到达形态模型（造流器）在 `tests/support/`：T347 的 ASRC 场景复用**同一份**，保证两条路径
 // 跑的是同一条到达序列（`tests/` 下每个文件是独立测试 crate，不能直接 use 别的文件）。
@@ -35,6 +37,11 @@ const CHANNELS: usize = 2;
 const SAMPLE_RATE: u32 = 48_000;
 /// 满量程 24-bit 比例（与实现/aoip crate 的 L24 归一化一致）。
 const L24_SCALE: f32 = 8_388_608.0;
+/// PLC 衰减尾巴 / 交叉淡化的长度（帧）= PLC_FADE_MS 毫秒 @ 48 kHz = 48 帧。
+///
+/// 补位区**前**这么多帧是「进洞样本 × 半汉宁衰减」的尾巴（不是数字 0），之才是 0；所以
+/// 「非 0 帧 = 媒体帧」这条旧判据在本轮（T-PLC）换成了「媒体帧 + ≤ 一个淡化长度的尾巴」。
+const PLC_FADE_FRAMES: usize = (SAMPLE_RATE as usize * PLC_FADE_MS as usize) / 1000;
 
 fn config(jitter_target_frames: usize) -> Aes67InputConfig {
     Aes67InputConfig {
@@ -318,10 +325,17 @@ fn every_block_is_block_frames_and_the_split_adds_up() {
         let outcome = input.fill_block(&mut out);
         let block = outcome.frames + outcome.silence_frames;
         assert_eq!(block, BLOCK, "{outcome:?}");
-        assert_eq!(
-            media_frames(&out),
-            outcome.frames,
-            "块内实际媒体帧数必须等于 outcome.frames（{outcome:?}）"
+        // T-PLC（2026-12-13）：补位区**不再整段是数字 0** —— 空洞前 1 ms 是「进洞样本 ×
+        // 半汉宁衰减」尾巴（否则每个空洞边界都是一次满幅阶跃 = 咔），尾巴走完才是 0。
+        // 判据：非 0 帧 = 媒体帧 + 被尾巴覆盖的补位帧，后者每个空洞 ≤ 一个淡化长度。
+        let nonzero = media_frames(&out);
+        assert!(
+            nonzero >= outcome.frames,
+            "媒体帧必须非 0（测试信号 ≥ 1 LSB）：{outcome:?}"
+        );
+        assert!(
+            nonzero <= outcome.frames + outcome.concealed_frames.min(PLC_FADE_FRAMES),
+            "补位区多出来的非 0 帧必须 ≤ 一个 PLC 淡化长度（{outcome:?}）"
         );
         assert!(
             outcome.concealed_frames <= outcome.silence_frames,
@@ -375,6 +389,7 @@ fn lost_packet_hole_is_concealed_with_equal_silence() {
     // 继续取块：读到空洞所在位置时按等长静音补位；整段不许出现欠载、late、重锚。
     let mut concealed = 0u64;
     let mut silence = 0u64;
+    let mut plc_concealed = input.stats().plc_concealed_frames;
     // 第一块（上面已取）是 128 帧媒体。
     let mut media = BLOCK as u64;
     let mut saw_conceal = false;
@@ -383,11 +398,26 @@ fn lost_packet_hole_is_concealed_with_equal_silence() {
         let outcome = input.fill_block(&mut out);
         assert_eq!(outcome.status, BlockStatus::Filled, "{outcome:?}");
         assert_eq!(outcome.frames + outcome.silence_frames, BLOCK);
-        assert_eq!(media_frames(&out), outcome.frames);
-        let zero_frames = (0..out.len() / CHANNELS)
-            .filter(|frame| out[frame * CHANNELS].to_bits() == 0)
-            .count();
-        assert_eq!(zero_frames, outcome.silence_frames, "补位帧必须真的是静音");
+        // T-PLC（2026-12-13）：补位帧不再是整段「数字静音」。空洞前 1 ms 是 PLC 衰减尾巴
+        // （进洞样本 × 半汉宁包络 → 0），尾巴之后的补位帧才是 0。判据换成两条：
+        //   1. 本块「非 0 的补位帧数」= 本块新增的 plc_concealed_frames（统计与波形必须一致）；
+        //   2. 它 ≤ 一个淡化长度（长空洞只在前 1 ms 有尾巴）。
+        //
+        // 注意「非 0 帧数」可能比媒体帧数少 1：恢复淡入的第一帧逐位等于上一帧的残留，
+        // 长空洞尾巴走完后残留恰为 0（这是交叉淡化的连续性要求，不是媒体丢了）。
+        let tails = media_frames(&out).saturating_sub(outcome.frames);
+        let plc_before = plc_concealed;
+        plc_concealed = input.stats().plc_concealed_frames;
+        assert_eq!(
+            tails as u64,
+            plc_concealed - plc_before,
+            "PLC 尾巴帧数必须与统计一致（{}）",
+            outcome.silence_frames
+        );
+        assert!(
+            tails <= PLC_FADE_FRAMES,
+            "单个空洞的尾巴不许超过一个淡化长度（实测 {tails} 帧）"
+        );
         assert_eq!(input.stats().underruns, before, "丢包补位不是欠载");
         if outcome.concealed_frames > 0 {
             saw_conceal = true;
