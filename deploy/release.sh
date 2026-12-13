@@ -312,11 +312,20 @@ workspace_version_in() {
 # set_workspace_version_in <file> <x.y.z>：**只**改 [workspace.package] 段里的 version 一行。
 # 为什么不用 sed -i：Windows Git Bash 上 sed -i 的临时文件语义/权限不可控；这里 awk 生成后
 # 用 cat 覆盖（保留原文件 mode/owner），再复核「真的只有那一行变了」。
+#
+# **行尾必须原样保留**（2026-12-13 实跑踩到）：awk 的 print 默认用 ORS="\n"，而本仓 Windows
+# 检出里 Cargo.toml 是 **CRLF**（core.autocrlf=false，CRLF 是提交内容本身）。若不保留，生成的
+# 临时文件整份变成 LF，"真的只有那一行变了" 的复核会把 50 行全判成改动 → 发版第 3 步直接失败。
+# 所以先探测原文件行尾，再让 awk 用同样的行尾输出。
 set_workspace_version_in() {
-  local file="$1" want="$2" tmp changed
+  local file="$1" want="$2" tmp changed crlf=0
   [[ -f "${file}" ]] || return 1
+  # 行尾探测用 tr/wc 而不是 grep：git-bash 的 grep 会把含 CR 的文本当二进制、-q 不保证命中。
+  if [[ -n "$(head -c 65536 "${file}" | tr -cd '\r')" ]]; then crlf=1; fi
   tmp="$(mktemp "${TMPDIR:-/tmp}/khaen-cargo-toml.XXXXXX")" || return 1
-  if ! awk -v want="${want}" '
+  if ! KHAEN_TOML_CRLF="${crlf}" awk -v want="${want}" '
+    BEGIN { if (ENVIRON["KHAEN_TOML_CRLF"] == "1") ORS = "\r\n" }
+    { sub(/\r$/, "") }
     /^\[workspace\.package\][[:space:]]*$/ { in_section = 1; print; next }
     /^\[/ { in_section = 0; print; next }
     in_section && !done && /^version[[:space:]]*=/ {
@@ -1294,6 +1303,27 @@ self_test() {
     eq 'Cargo.toml 只改 version 一行（+/- 2 行）' "${dlines}" '2'
   else
     st_bad 'set_workspace_version_in 失败'
+  fi
+  # CRLF 检出（Windows 且 core.autocrlf=false 时，仓库里的 Cargo.toml 本身就是 CRLF）：
+  # 2026-12-13 实跑踩到——awk 默认把整份写成 LF，「只改一行」的复核于是判成 50 行全变、步骤 3
+  # 直接失败。这里锁住两件事：行尾原样保留、单行替换照样通过。
+  {
+    printf '[workspace]\r\nmembers = []\r\n\r\n'
+    printf '[workspace.package]\r\nversion = "0.2.26"\r\nedition = "2021"\r\n'
+  } > "${tmpdir}/crlf.toml"
+  cp "${tmpdir}/crlf.toml" "${tmpdir}/crlf-orig.toml"
+  if set_workspace_version_in "${tmpdir}/crlf.toml" '0.2.27'; then
+    st_ok 'set_workspace_version_in 对 CRLF 文件成功'
+    eq 'CRLF 改后版本' "$(workspace_version_in "${tmpdir}/crlf.toml")" '0.2.27'
+    dlines="$(diff -U0 "${tmpdir}/crlf-orig.toml" "${tmpdir}/crlf.toml" 2>/dev/null | grep -cE '^[+-][^+-]' || true)"
+    eq 'CRLF 文件也只改 version 一行' "${dlines}" '2'
+    if [[ "$(tr -cd '\r' < "${tmpdir}/crlf.toml" | wc -c | tr -d ' ')" == "$(tr -cd '\r' < "${tmpdir}/crlf-orig.toml" | wc -c | tr -d ' ')" ]]; then
+      st_ok 'CRLF 行尾数量未变（没被整份转成 LF）'
+    else
+      st_bad 'CRLF 行尾被改（整份转 LF）'
+    fi
+  else
+    st_bad 'set_workspace_version_in 对 CRLF 文件失败'
   fi
   printf '[workspace]\nmembers = []\n' > "${tmpdir}/noversion.toml"
   if workspace_version_in "${tmpdir}/noversion.toml" >/dev/null 2>&1; then
