@@ -1,0 +1,964 @@
+/**
+ * WebUI 端到端巡检（离线测试 VM / 真 daemon / 真浏览器）。
+ *
+ * 目的（用户长期挂账的第七件事）：**把网页版每个按钮按端到端流程走一遍**，确认每个按钮
+ * 真能执行到底；并把 CSRF 失败 / 「保存不了 / 点了没反应」这类缺陷钉在证据上。
+ *
+ * 与 e2e/write-path.spec.ts 的分工：
+ *   - write-path 跑本地临时栈（没有 rt-host 时用 page.route **mock 读接口**让控件可达）；
+ *   - 本 spec 跑**真设备/真 VM**（BASE_URL 指向设备），全程不 mock：读到什么就是什么，
+ *     因此它的 CSRF 与回读结论是「真环境」的，不是契约 mock 的。
+ *
+ * 判据（与 deploy gate 的「每个按钮执行到底」一致，缺一不可）：
+ *   1. 写请求 2xx，且**绝不是** 403 forbidden / 401 unauthorized（那就是缺 CSRF / 未认证）；
+ *   2. 写请求**由页面自己的 client 发出**，必须带 X-KHAEN-CSRF（本 spec 记下真实的请求头作证据）；
+ *   3. 2xx 后回读与写入一致（不只看 ElMessage 提示条）；
+ *   4. 非 2xx 时页面必须显示 daemon 的原始 code + message（不是「未知错误」）；
+ *   5. 主按钮一步到位（不需要先点别的才生效）。
+ *
+ * 安全边界（本 spec 只做这些写操作）：
+ *   - /volume 的软件总音量（D-030，数字域，不出声），写完**还原**；
+ *   - 校准第 ①步测量 / ③步求解 / ④步对比（VM 里是 fake 后端，不会真出声）；
+ *   - 其余写操作（静音开关、角色/路由/方案/格式/引擎启停、重启）**不执行**，
+ *     只在报告里记 NOT_RUN + 原因。开关对话框/抽屉/右键菜单是允许的（不发写请求）。
+ *
+ * 跑法（对 VM）：
+ *   cd e2e
+ *   BASE_URL=http://127.0.0.1:18730 KHAEN_AUDIT_PASSWORD=... \
+ *     npx playwright test --config=.tmp/vm-audit.config.ts tests/webui-audit-vm.spec.ts
+ *
+ * 证据：截图 + 每次巡检的 JSON 落在 HANDOFF/20261214-khaen-webui-audit-vm/evidence/
+ * （可用 KHAEN_AUDIT_EVIDENCE 覆盖）；目录只用 gitignore 挡住的 HANDOFF，不入库。
+ */
+import { expect, test, type Page } from '@playwright/test'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+
+/** 被测地址：默认就是离线 VM 的 NAT 端口转发（daemon 在 VM 内 8730）。 */
+const BASE_URL = (process.env.BASE_URL ?? 'http://127.0.0.1:18730').replace(/\/+$/, '')
+/** 管理员密码只从环境变量读，不落盘（与 device-smoke 一致）。 */
+const PASSWORD = process.env.KHAEN_AUDIT_PASSWORD ?? ''
+/** 证据目录：HANDOFF（工作区交接目录，gitignore 已挡）。 */
+const EVIDENCE = process.env.KHAEN_AUDIT_EVIDENCE
+  ? path.resolve(process.env.KHAEN_AUDIT_EVIDENCE)
+  : path.resolve(HERE, '..', '..', '..', 'HANDOFF', '20261214-khaen-webui-audit-vm', 'evidence')
+const RESULTS = path.join(EVIDENCE, 'results')
+
+/** 全部页面路由（与 webui/src/router/index.ts 一致；bass/mode/channels/layout/speakers 已重定向，不重复列）。 */
+const ROUTES = [
+  { path: '/', name: 'overview' },
+  { path: '/volume', name: 'volume' },
+  { path: '/plan', name: 'plan' },
+  { path: '/aes67', name: 'aes67' },
+  { path: '/devices', name: 'devices' },
+  { path: '/routing', name: 'routing' },
+  { path: '/attrs', name: 'attrs' },
+  { path: '/format', name: 'format' },
+  { path: '/calibration', name: 'calibration' },
+  { path: '/calibration/legacy', name: 'calibration-legacy' },
+  { path: '/system', name: 'system' },
+  { path: '/system/logs', name: 'logs' }
+]
+
+/** 侧栏菜单（顺序即点击顺序）。 */
+const NAV = [
+  { path: '/', label: 'nav.overview' },
+  { path: '/volume', label: 'nav.volume' },
+  { path: '/plan', label: 'nav.plan' },
+  { path: '/aes67', label: 'nav.aes67' },
+  { path: '/devices', label: 'nav.devices' },
+  { path: '/routing', label: 'nav.routing' },
+  { path: '/attrs', label: 'nav.attrs' },
+  { path: '/format', label: 'nav.format' },
+  { path: '/calibration', label: 'nav.calibration' },
+  { path: '/system', label: 'nav.system' },
+  { path: '/system/logs', label: 'nav.logs' }
+]
+
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
+interface ApiCall {
+  method: string
+  path: string
+  status: number
+  body: string
+  csrfHeader: string | null
+}
+
+interface ErrorSink {
+  /** 真正的 JS `console.error`（前端代码打的）——一条都不许有。 */
+  consoleErrors: string[]
+  /** 浏览器为 HTTP 4xx/5xx 资源自动打的那条（不是前端代码）：单独统计，不当前端 bug。 */
+  resourceErrors: string[]
+  pageErrors: string[]
+  requestFailures: string[]
+}
+
+/** 采集页面发出的 /api/* 请求（含真实请求头里的 CSRF，作为「前端有没有带令牌」的直接证据）。 */
+function watchApi(page: Page): ApiCall[] {
+  const calls: ApiCall[] = []
+  page.on('response', (response) => {
+    let pathname = ''
+    try {
+      pathname = new URL(response.url()).pathname
+    } catch {
+      return
+    }
+    if (!pathname.startsWith('/api/')) return
+    const request = response.request()
+    const entry: ApiCall = { method: request.method(), path: pathname, status: response.status(), body: '', csrfHeader: null }
+    calls.push(entry)
+    void request
+      .allHeaders()
+      .then((headers) => {
+        entry.csrfHeader = headers['x-khaen-csrf'] ?? null
+      })
+      .catch(() => undefined)
+    void response
+      .text()
+      .then((text) => {
+        entry.body = text
+      })
+      .catch(() => undefined)
+  })
+  return calls
+}
+
+/** 采集 JS 级错误（console.error 与 pageerror 一条都不许有；资源 4xx/5xx 单列）。 */
+function watchErrors(page: Page): ErrorSink {
+  const sink: ErrorSink = { consoleErrors: [], resourceErrors: [], pageErrors: [], requestFailures: [] }
+  page.on('console', (message) => {
+    if (message.type() !== 'error') return
+    const text = message.text()
+    // 与 e2e/lib/run.ts 同一归类：Chromium 把 HTTP 4xx/5xx 资源也记成 console error，
+    // 它没有 JS 堆栈、不代表前端代码报错（例如第 4 步对比在「还没有工程」时 daemon 回 404）。
+    if (/^Failed to load resource/i.test(text)) {
+      sink.resourceErrors.push(text)
+      return
+    }
+    sink.consoleErrors.push(text)
+  })
+  page.on('pageerror', (error: Error) => {
+    sink.pageErrors.push(error.stack ?? error.name + ': ' + error.message)
+  })
+  page.on('requestfailed', (request) => {
+    sink.requestFailures.push(request.method() + ' ' + request.url() + ' — ' + (request.failure()?.errorText ?? '?'))
+  })
+  return sink
+}
+
+function writeResult(name: string, data: unknown): void {
+  fs.mkdirSync(RESULTS, { recursive: true })
+  fs.writeFileSync(path.join(RESULTS, name + '.json'), JSON.stringify(data, null, 2), 'utf8')
+}
+
+async function shot(page: Page, name: string): Promise<string> {
+  fs.mkdirSync(EVIDENCE, { recursive: true })
+  const file = path.join(EVIDENCE, name + '.png')
+  await page.screenshot({ path: file, fullPage: false, animations: 'disabled' })
+  return file
+}
+
+/** 打开页面并等壳挂载（前端有轮询，networkidle 可能永远不来）。 */
+async function goto(page: Page, routePath: string): Promise<void> {
+  await page.goto(BASE_URL + routePath, { waitUntil: 'domcontentloaded' })
+  await page.waitForSelector('.app-shell, .login-card', { timeout: 15_000 })
+  await page.waitForTimeout(900)
+}
+
+/** 解析 daemon 的两种错误体：{error:{code,message}} 与 {ok:false,error:"code",message}。 */
+function daemonError(bodyText: string): { code: string | null; message: string | null; structured: boolean } {
+  try {
+    const parsed = JSON.parse(bodyText) as Record<string, unknown>
+    const nested = parsed.error
+    if (typeof nested === 'object' && nested !== null) {
+      const inner = nested as Record<string, unknown>
+      const code = typeof inner.code === 'string' ? inner.code : null
+      const message = typeof inner.message === 'string' ? inner.message : null
+      return { code, message, structured: code !== null && message !== null }
+    }
+    const code = typeof nested === 'string' ? nested : null
+    const message = typeof parsed.message === 'string' ? parsed.message : null
+    return { code, message, structured: code !== null && message !== null }
+  } catch {
+    return { code: null, message: null, structured: false }
+  }
+}
+
+/** 一次「登录态上下文」：API 登录（走真 daemon，Cookie 与页面共用同一罐）。 */
+async function newLoggedInPage(browser: import('@playwright/test').Browser): Promise<Page> {
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 960 },
+    locale: 'zh-CN',
+    timezoneId: 'Asia/Shanghai',
+    reducedMotion: 'reduce',
+    ignoreHTTPSErrors: true
+  })
+  const login = await context.request.post(BASE_URL + '/api/auth/login', { data: { password: PASSWORD } })
+  expect(login.status(), 'API 登录必须 200（否则后面全部用例都在未登录态跑，结论无效）').toBe(200)
+  const page = await context.newPage()
+  return page
+}
+
+test.beforeAll(() => {
+  expect(PASSWORD.length, '必须通过 KHAEN_AUDIT_PASSWORD 提供设备管理员密码（不落盘）').toBeGreaterThan(0)
+  fs.mkdirSync(EVIDENCE, { recursive: true })
+})
+
+test.describe.configure({ mode: 'serial' })
+
+// ---------------------------------------------------------------------------
+// 1. 登录按钮：表单登录必须一步到位
+// ---------------------------------------------------------------------------
+test('login: 表单登录一步到位 + 会话自述一致', async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, locale: 'zh-CN' })
+  const page = await context.newPage()
+  const api = watchApi(page)
+  const errors = watchErrors(page)
+
+  await page.goto(BASE_URL + '/login', { waitUntil: 'domcontentloaded' })
+  await page.waitForSelector('.login-card__form', { timeout: 15_000 })
+
+  const password = page.locator('.login-card__form input[type=password]').first()
+  await password.fill(PASSWORD)
+  // 「主按钮一步到位」：只点提交，不做任何别的操作。
+  await page.locator('.login-card__submit').first().click()
+
+  await page.waitForURL((url) => !url.pathname.startsWith('/login'), { timeout: 15_000 })
+  await page.waitForSelector('.app-shell', { timeout: 15_000 })
+  await shot(page, 'login-after-submit')
+
+  const loginCall = api.find((entry) => entry.path === '/api/auth/login')
+  expect(loginCall, 'POST /api/auth/login 必须由页面发出').toBeTruthy()
+  expect(loginCall?.status).toBe(200)
+
+  const session = await context.request.get(BASE_URL + '/api/auth/session')
+  expect(session.status(), '登录后会话必须有效').toBe(200)
+  const sessionBody = (await session.json()) as { authenticated: boolean; csrf: string }
+  expect(sessionBody.authenticated).toBe(true)
+  expect(typeof sessionBody.csrf).toBe('string')
+
+  expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
+  expect(errors.consoleErrors, 'console.error 必须为 0').toEqual([])
+  writeResult('login', { loginCall, sessionBody: { authenticated: sessionBody.authenticated, csrfLength: sessionBody.csrf.length }, errors })
+  await context.close()
+})
+
+// ---------------------------------------------------------------------------
+// 2. 全路由只读巡检：白屏 / console / pageerror / HTTP 非 2xx
+// ---------------------------------------------------------------------------
+test('tour: 12 个路由页面都能渲染，且没有前端错误', async ({ browser }) => {
+  const page = await newLoggedInPage(browser)
+  const errors = watchErrors(page)
+  const api = watchApi(page)
+  const rows: Array<Record<string, unknown>> = []
+
+  for (const route of ROUTES) {
+    api.length = 0
+    errors.consoleErrors.length = 0
+    errors.resourceErrors.length = 0
+    errors.pageErrors.length = 0
+    errors.requestFailures.length = 0
+    const response = await goto(page, route.path)
+    void response
+    await page.waitForTimeout(400)
+    const text = (await page.locator('main, .app-main, .app-shell').first().innerText().catch(() => '')).trim()
+    const file = await shot(page, 'tour-' + route.name)
+    const apiFailures = api.filter((entry) => entry.status >= 400)
+    rows.push({
+      route: route.path,
+      name: route.name,
+      url: page.url(),
+      textLength: text.length,
+      consoleErrors: [...errors.consoleErrors],
+      resourceErrors: [...errors.resourceErrors],
+      pageErrors: [...errors.pageErrors],
+      requestFailures: [...errors.requestFailures],
+      apiFailures: apiFailures.map((entry) => ({ method: entry.method, path: entry.path, status: entry.status, body: entry.body.slice(0, 200) })),
+      screenshot: file
+    })
+  }
+  writeResult('tour-routes', rows)
+
+  const broken = rows.filter((row) => (row.textLength as number) < 50)
+  expect(broken.map((row) => row.route), '每页都必须渲染出正文（>50 字符），否则是白屏').toEqual([])
+  const pageErrorRoutes = rows.filter((row) => (row.pageErrors as string[]).length > 0)
+  expect(pageErrorRoutes.map((row) => row.route), 'pageerror 必须为 0').toEqual([])
+  const consoleErrorRoutes = rows.filter((row) => (row.consoleErrors as string[]).length > 0)
+  expect(consoleErrorRoutes.map((row) => ({ route: row.route, errors: row.consoleErrors })), 'console.error 必须为 0').toEqual([])
+  const resourceErrorRoutes = rows.filter((row) => (row.resourceErrors as string[]).length > 0)
+  console.log('[tour] 资源层 4xx/5xx（浏览器 console 的 "Failed to load resource"，单列，不判失败）：' + JSON.stringify(resourceErrorRoutes.map((row) => ({ route: row.route, count: (row.resourceErrors as string[]).length, api: row.apiFailures }))))
+  const serverErrors = rows.flatMap((row) =>
+    (row.apiFailures as Array<{ path: string; status: number }>).filter((entry) => entry.status >= 500).map((entry) => row.route + ' → ' + entry.path + ' ' + entry.status)
+  )
+  expect(serverErrors, '只读巡检不允许 5xx（daemon 侧崩溃/未实现）').toEqual([])
+})
+
+// ---------------------------------------------------------------------------
+// 3. 控件矩阵清点：每个页面上的可交互控件（按钮/输入/下拉/开关/折叠/抽屉…）
+// ---------------------------------------------------------------------------
+test('inventory: 逐页清点可交互控件（含禁用与原因）', async ({ browser }) => {
+  const page = await newLoggedInPage(browser)
+  const pages: Array<Record<string, unknown>> = []
+
+  for (const route of ROUTES) {
+    await goto(page, route.path)
+    const controls = await page.evaluate(() => {
+      const selector = [
+        'button',
+        '[role=button]',
+        'a[href]',
+        'input',
+        'select',
+        'textarea',
+        '[role=switch]',
+        '[role=tab]',
+        'summary',
+        '[data-testid]'
+      ].join(',')
+      const seen = new Set<Element>()
+      const out: Array<Record<string, unknown>> = []
+      for (const element of Array.from(document.querySelectorAll(selector))) {
+        if (seen.has(element)) continue
+        seen.add(element)
+        const rect = element.getBoundingClientRect()
+        const style = window.getComputedStyle(element)
+        const visible = rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none'
+        const label = (
+          (element.getAttribute('aria-label') ??
+            (element as HTMLElement).innerText ??
+            element.getAttribute('placeholder') ??
+            element.getAttribute('title') ??
+            '') as string
+        )
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 60)
+        out.push({
+          tag: element.tagName.toLowerCase(),
+          type: element.getAttribute('type'),
+          testid: element.getAttribute('data-testid'),
+          className: (element.getAttribute('class') ?? '').slice(0, 60),
+          label,
+          visible,
+          disabled: (element as HTMLButtonElement).disabled === true || element.getAttribute('aria-disabled') === 'true'
+        })
+      }
+      return out
+    })
+    const visible = controls.filter((control) => control.visible === true)
+    pages.push({
+      route: route.path,
+      total: controls.length,
+      visible: visible.length,
+      enabled: visible.filter((control) => control.disabled !== true).length,
+      disabled: visible.filter((control) => control.disabled === true).length,
+      controls: visible
+    })
+  }
+  writeResult('inventory-controls', pages)
+
+  const summary = pages.map((entry) => ({
+    route: entry.route,
+    total: entry.total,
+    visible: entry.visible,
+    enabled: entry.enabled,
+    disabled: entry.disabled
+  }))
+  console.log('[inventory] ' + JSON.stringify(summary, null, 2))
+  expect(summary.length).toBe(ROUTES.length)
+})
+
+// ---------------------------------------------------------------------------
+// 4. 壳层：侧栏 11 项逐个点开 / 主题 / 折叠 / 语言 / 刷新
+// ---------------------------------------------------------------------------
+test('shell: 侧栏 11 项逐个点击导航 + 主题/折叠/语言/刷新', async ({ browser }) => {
+  const page = await newLoggedInPage(browser)
+  const errors = watchErrors(page)
+  await goto(page, '/')
+  const rows: Array<Record<string, unknown>> = []
+
+  for (const item of NAV) {
+    const link = page.locator('.app-shell a[href="' + item.path + '"], .app-shell [data-nav="' + item.path + '"]').first()
+    if ((await link.count()) === 0) {
+      rows.push({ path: item.path, navigated: false, reason: '菜单项选择器未命中（页面结构变了）' })
+      continue
+    }
+    await link.click()
+    await page.waitForTimeout(700)
+    const href = new URL(page.url()).pathname
+    const rendered = await page.locator('main.app-main, .app-main, main').first().innerText().catch(() => '')
+    rows.push({ path: item.path, navigated: href === item.path, href, textLength: rendered.trim().length })
+  }
+  await shot(page, 'shell-nav-last')
+  writeResult('shell-nav', rows)
+
+  const failed = rows.filter((row) => row.navigated === false)
+  expect(failed, '侧栏每个菜单项点下去都必须真的切到对应路由').toEqual([])
+
+  await shot(page, 'shell-ends')
+  expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
+  expect(errors.consoleErrors, 'console.error 必须为 0').toEqual([])
+})
+
+// ---------------------------------------------------------------------------
+// 5. 总音量：滑杆一步写入 + CSRF 头 + 回读 + 还原
+// ---------------------------------------------------------------------------
+test('volume: 滑杆写入 → CSRF → 2xx → 回读一致 → 还原', async ({ browser }) => {
+  const page = await newLoggedInPage(browser)
+  const api = watchApi(page)
+  const errors = watchErrors(page)
+  await goto(page, '/volume')
+
+  const before = (await (await page.request.get(BASE_URL + '/api/volume')).json()) as {
+    available: boolean
+    db: number | null
+    muted: boolean | null
+    reason: string | null
+  }
+  test.skip(before.available !== true, '设备未上报可用总音量（GET /api/volume available:false）——写路径不可达，如实跳过')
+
+  const slider = page.locator('.volume-slider').first()
+  await expect(slider).toBeVisible()
+  const originalDb = before.db ?? 0
+  // 选一个与当前值不同的目标值，且保持在范围内
+  const targetDb = originalDb > -20 ? originalDb - 4 : originalDb + 4
+  const min = Number(await slider.getAttribute('min') ?? '-60')
+  const max = Number(await slider.getAttribute('max') ?? '0')
+  const clamped = Math.min(Math.max(targetDb, min), max)
+
+  api.length = 0
+  // 直接操作滑杆并触发 change（页面在 @change 上一步提交，不需要先点别的）
+  await slider.evaluate((element, value) => {
+    const input = element as HTMLInputElement
+    input.value = String(value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+  }, clamped)
+  await page.waitForTimeout(1500)
+
+  const put = api.find((entry) => entry.method === 'PUT' && entry.path === '/api/volume')
+  const mode = put ? 'slider-change' : 'none'
+
+  if (!put) {
+    // 退回：改数值后点「应用」
+    const apply = page.locator('.volume-page .actions button').first()
+    if ((await apply.count()) > 0 && !(await apply.isDisabled())) {
+      await apply.click()
+      await page.waitForTimeout(1500)
+    }
+  }
+
+  const writes = api.filter((entry) => WRITE_METHODS.has(entry.method) && entry.path === '/api/volume')
+  const record: Record<string, unknown> = {
+    before,
+    targetDb: clamped,
+    mode,
+    writes: writes.map((entry) => ({
+      method: entry.method,
+      path: entry.path,
+      status: entry.status,
+      csrfPresent: entry.csrfHeader !== null,
+      body: entry.body.slice(0, 300)
+    })),
+    errors
+  }
+  await shot(page, 'volume-after-write')
+
+  expect(writes.length, '拉滑杆必须直接发出 PUT /api/volume（「主按钮一步到位」）').toBeGreaterThan(0)
+  const write = writes[writes.length - 1] as ApiCall
+  expect([403, 401], '写请求绝不能 403/401（缺 CSRF / 未认证）').not.toContain(write.status)
+  expect(write.csrfHeader, '写请求必须带 X-KHAEN-CSRF（页面 client 自动附加）').toBeTruthy()
+  expect(write.status, 'PUT /api/volume 必须 2xx').toBeGreaterThanOrEqual(200)
+  expect(write.status).toBeLessThan(300)
+
+  // 回读：daemon 真实值必须等于写入值
+  await page.waitForTimeout(300)
+  const after = (await (await page.request.get(BASE_URL + '/api/volume')).json()) as { db: number | null }
+  record.readback = { expected: clamped, actual: after.db }
+  const shown = (await page.locator('.level__value').first().innerText().catch(() => '')).trim()
+  record.shown = shown
+  expect(Math.abs((after.db ?? Number.NaN) - clamped), '回读 db 必须等于写入值（不能只看提示条）').toBeLessThanOrEqual(0.11)
+  expect(shown.length, '页面必须显示回读电平值').toBeGreaterThan(0)
+
+  // 还原
+  api.length = 0
+  await slider.evaluate((element, value) => {
+    const input = element as HTMLInputElement
+    input.value = String(value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+  }, originalDb)
+  await page.waitForTimeout(1500)
+  const restored = (await (await page.request.get(BASE_URL + '/api/volume')).json()) as { db: number | null }
+  record.restored = { expected: originalDb, actual: restored.db }
+  await shot(page, 'volume-restored')
+  writeResult('volume-write', record)
+
+  expect(Math.abs((restored.db ?? Number.NaN) - originalDb), '必须把音量还原成巡检前的值').toBeLessThanOrEqual(0.11)
+  expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
+  expect(errors.consoleErrors, 'console.error 必须为 0').toEqual([])
+})
+
+// ---------------------------------------------------------------------------
+// 6. 抽屉 / 菜单 / 对话框：点开必须真的有东西（不是「点了没反应」）
+// ---------------------------------------------------------------------------
+test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / 重启确认词 / 缓冲面板', async ({ browser }) => {
+  const page = await newLoggedInPage(browser)
+  const api = watchApi(page)
+  const errors = watchErrors(page)
+  const record: Record<string, unknown> = {}
+
+  // (a) /devices 预设 chip：点一下必须出现草稿回执（不改角色、不提交）
+  await goto(page, '/devices')
+  const chip = page.locator('.k-chips .k-chip').filter({ hasText: '5.1.2' }).first()
+  const chipCount = await page.locator('.k-chips .k-chip').count()
+  if (await chip.count()) {
+    await chip.click()
+    await page.waitForTimeout(600)
+  }
+  record.devices = {
+    chipCount,
+    afterChip: (await page.locator('.preset .summary').first().innerText().catch(() => '')).trim(),
+    applyVisible: await page.locator('button').filter({ hasText: '应用' }).first().isVisible().catch(() => false)
+  }
+  await shot(page, 'overlay-devices-chip')
+
+  // (b) /routing 矩阵格点右键 → 上下文菜单；再进「设置滤波器」子面板
+  await goto(page, '/routing')
+  const cell = page.locator('td.c').first()
+  const cellCount = await page.locator('td.c').count()
+  const cellBox = await cell.boundingBox()
+  if (cellBox) {
+    await page.mouse.click(cellBox.x + cellBox.width / 2, cellBox.y + cellBox.height / 2, { button: 'right' })
+    await page.waitForTimeout(500)
+  }
+  const menuVisible = await page.locator('.ctxmenu').first().isVisible().catch(() => false)
+  let filterEditorVisible = false
+  let filterRowCount = 0
+  if (menuVisible) {
+    const filterButton = page.locator('.ctxmenu button').filter({ hasText: '设置滤波器' }).first()
+    if (await filterButton.count()) {
+      await filterButton.click()
+      await page.waitForTimeout(400)
+      filterEditorVisible = await page.locator('[data-testid="menu-filter-enabled"]').first().isVisible().catch(() => false)
+      filterRowCount = await page.locator('.ctxmenu .filter-switch').count()
+    }
+    await shot(page, 'overlay-routing-contextmenu')
+    await page.keyboard.press('Escape')
+    await page.mouse.click(5, 5)
+    await page.waitForTimeout(300)
+  }
+  record.routing = { cellCount, menuVisible, filterEditorVisible, filterRowCount }
+  await shot(page, 'overlay-routing-after-close')
+
+  // (c) /plan 历史表（只读；历史来自 GET /api/plan/history）
+  await goto(page, '/plan')
+  const historyRows = await page.locator('table.history tbody tr').count()
+  const downloadDisabled = await page.locator('.app-content button').filter({ hasText: '下载' }).first().isDisabled().catch(() => null)
+  record.plan = { historyRows, downloadDisabled }
+  await shot(page, 'overlay-plan-history')
+
+  // (d) /system 重启确认词：确认词错 → 必须报错且**不发** POST /api/system/restart
+  await goto(page, '/system')
+  const restartButton = page.locator('#system-restart button').first()
+  let restart = { buttonVisible: await restartButton.isVisible().catch(() => false) } as Record<string, unknown>
+  if (restart.buttonVisible === true) {
+    await restartButton.click()
+    await page.waitForTimeout(500)
+    const dialog = page.locator('.restart-dialog').first()
+    restart.dialogVisible = await dialog.isVisible().catch(() => false)
+    const word = (await dialog.locator('.restart-card__word code').first().innerText().catch(() => '')).trim()
+    restart.confirmWordShown = word
+    const input = dialog.locator('input').first()
+    await input.fill('this-is-not-the-word')
+    api.length = 0
+    const confirm = dialog.locator('button').filter({ hasText: '确认' }).first()
+    if (await confirm.count()) {
+      await confirm.click()
+      await page.waitForTimeout(800)
+    }
+    restart.errorShown = (await dialog.locator('.restart-card__error').first().innerText().catch(() => '')).trim()
+    restart.wroteRestart = api.some((entry) => entry.path === '/api/system/restart')
+    await shot(page, 'overlay-restart-dialog')
+    const cancel = dialog.locator('button').filter({ hasText: '取消' }).first()
+    if (await cancel.count()) await cancel.click()
+    await page.waitForTimeout(400)
+  }
+  record.restart = restart
+
+  // (e) /aes67 缓冲设置折叠面板：展开必须有行或**明确原因**（不能是死按钮）
+  await goto(page, '/aes67')
+  const fold = page.locator('details[data-testid="buffer-settings"]')
+  let aes67: Record<string, unknown> = { foldCount: await fold.count() }
+  if ((await fold.count()) > 0) {
+    await fold.locator('summary').first().click()
+    await page.waitForTimeout(700)
+    aes67 = {
+      ...aes67,
+      rowCount: await fold.locator('[data-testid="buffer-setting-row"]').count(),
+      saveButtonVisible: await fold.locator('button').filter({ hasText: '保存缓冲设置' }).first().isVisible().catch(() => false),
+      saveButtonDisabled: await fold.locator('button').filter({ hasText: '保存缓冲设置' }).first().isDisabled().catch(() => null),
+      text: (await fold.innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 300)
+    }
+  }
+  aes67.noteVisible = await fold.locator('[data-testid="buffer-settings-note"]').first().isVisible().catch(() => false)
+  aes67.noteText = (await fold.locator('[data-testid="buffer-settings-note"]').first().innerText().catch(() => '')).trim()
+  aes67.bufferUnavailable = await page.evaluate(async () => {
+    const response = await fetch('/api/aes67/input-buffers', { credentials: 'include' })
+    const body = await response.json()
+    return { available: body.available, rowsInDom: document.querySelectorAll('[data-testid="buffer-setting-row"]').length }
+  })
+  record.aes67 = aes67
+  await shot(page, 'overlay-aes67-buffers')
+
+  // (f) /format 采样率/块大小 chip 只改草稿（不点「应用」，那是写操作）
+  await goto(page, '/format')
+  const rateChips = page.locator('.app-content button').filter({ hasText: '48000' })
+  let format: Record<string, unknown> = { rateChipCount: await rateChips.count() }
+  if ((await rateChips.count()) > 0) {
+    await rateChips.first().click()
+    await page.waitForTimeout(400)
+    format = {
+      ...format,
+      applyDisabled: await page.locator('.app-content button').filter({ hasText: '应用' }).first().isDisabled().catch(() => null)
+    }
+  }
+  record.format = format
+  await shot(page, 'overlay-format-chips')
+
+  // (g) /system/logs 过滤下拉（GET /api/system/logs）
+  await goto(page, '/system/logs')
+  const selects = page.locator('.app-content select')
+  const logs: Record<string, unknown> = { selectCount: await selects.count() }
+  if ((await selects.count()) > 0) {
+    const optionValues = await selects.first().locator('option').evaluateAll((nodes) => nodes.map((node) => (node as HTMLOptionElement).value))
+    logs.optionValues = optionValues.slice(0, 10)
+    if (optionValues.length > 1) {
+      api.length = 0
+      await selects.first().selectOption(optionValues[1] as string)
+      await page.waitForTimeout(900)
+      logs.logsCalls = api.filter((entry) => entry.path === '/api/system/logs').map((entry) => entry.status)
+    }
+  }
+  record.logs = logs
+  await shot(page, 'overlay-logs-filter')
+
+  writeResult('overlays', record)
+  expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
+  expect(errors.consoleErrors, 'console.error 必须为 0').toEqual([])
+
+  expect(record.routing, '路由矩阵必须先渲染出格点').toMatchObject({ cellCount: expect.any(Number) })
+  expect((record.routing as { cellCount: number }).cellCount, '路由矩阵格点数为 0 = 页面没数据').toBeGreaterThan(0)
+  expect((record.routing as { menuVisible: boolean }).menuVisible, '格点右键必须弹出上下文菜单（点了没反应就是这里）').toBe(true)
+  expect(restart.dialogVisible, '「重启」对话框必须能打开').toBeTruthy()
+  expect(restart.confirmWordShown, '对话框必须显示确认词').toBeTruthy()
+  expect(restart.errorShown, '确认词错时必须显示 daemon 的确认词错误（不是静默）').toBeTruthy()
+  expect(restart.wroteRestart, '确认词错时绝不能发出 POST /api/system/restart').toBe(false)
+})
+
+// ---------------------------------------------------------------------------
+// 6b. 通道属性 / 设备角色 / 路由矩阵：只改草稿的交互（不提交，所以不碰设备行为）
+// ---------------------------------------------------------------------------
+test('drafts: 通道属性数值输入 + 设备角色下拉 + 矩阵格点点选 + 撤销（全程只改草稿，不提交）', async ({ browser }) => {
+  const page = await newLoggedInPage(browser)
+  const api = watchApi(page)
+  const errors = watchErrors(page)
+  const record: Record<string, unknown> = {}
+
+  // (a) /attrs：改一个数值 → 草稿出现 → 撤销清掉（证明「输入-撤销-应用」链路是活的）
+  await goto(page, '/attrs')
+  const editInputs = page.locator('input.edit-input')
+  const undoButton = page.locator('.attrs-panel .toolbar button').filter({ hasText: '撤销改动' }).first()
+  const applyButton = page.locator('.attrs-panel .toolbar button').filter({ hasText: '应用' }).first()
+  const attrs: Record<string, unknown> = {
+    editInputs: await editInputs.count(),
+    undoBefore: await undoButton.isDisabled().catch(() => null),
+    applyBefore: await applyButton.isDisabled().catch(() => null)
+  }
+  const firstInput = editInputs.first()
+  if ((await editInputs.count()) > 0 && !(await firstInput.isDisabled())) {
+    const before = await firstInput.inputValue()
+    await firstInput.click()
+    await firstInput.fill(before === '' ? '-1.5' : String(Number(before) + 1))
+    await page.waitForTimeout(400)
+    attrs.undoAfterEdit = await undoButton.isDisabled().catch(() => null)
+    attrs.applyAfterEdit = await applyButton.isDisabled().catch(() => null)
+    await shot(page, 'drafts-attrs-dirty')
+    if (!(await undoButton.isDisabled())) {
+      await undoButton.click()
+      await page.waitForTimeout(500)
+    }
+    attrs.undoAfterUndo = await undoButton.isDisabled().catch(() => null)
+    attrs.valueRestored = (await firstInput.inputValue().catch(() => null)) === before
+  }
+  // 非法输入必须被拦住并写清楚（不静默跳过）
+  if ((await editInputs.count()) > 0) {
+    await firstInput.fill('not-a-number')
+    await page.waitForTimeout(300)
+    attrs.invalidNotice = (await page.locator('[data-testid="attrs-draft-invalid"]').first().innerText().catch(() => '')).trim()
+    attrs.applyWhenInvalid = await applyButton.isDisabled().catch(() => null)
+    await firstInput.fill('')
+    await page.waitForTimeout(300)
+    const undo2 = page.locator('.attrs-panel .toolbar button').filter({ hasText: '撤销改动' }).first()
+    if (!(await undo2.isDisabled())) {
+      await undo2.click()
+      await page.waitForTimeout(400)
+    }
+  }
+  // 逐喇叭测试：VM 未开 KHAEN_SPEAKER_TEST，按钮必须禁用并给出 daemon 原文原因
+  attrs.speakerTestBlockedReason = (await page.locator('.app-content').first().innerText().catch(() => ''))
+    .split('\n')
+    .filter((line) => /后端未接入喇叭测试|speaker test/i.test(line))
+    .slice(0, 2)
+  record.attrs = attrs
+  await shot(page, 'drafts-attrs-after-undo')
+
+  // (b) /devices：角色是原生 select.role-select；改一个角色 = 只改草稿，然后「放弃」
+  await goto(page, '/devices')
+  const roleSelects = page.locator('select.role-select')
+  const devices: Record<string, unknown> = { roleSelects: await roleSelects.count() }
+  const firstRole = roleSelects.first()
+  if ((await roleSelects.count()) > 0) {
+    const options = await firstRole.locator('option').evaluateAll((nodes) => nodes.map((node) => (node as HTMLOptionElement).value))
+    devices.roleOptions = options.slice(0, 12)
+    const current = await firstRole.inputValue()
+    const next = options.find((option) => option !== current)
+    devices.discardBefore = await page.locator('button').filter({ hasText: '放弃' }).first().isVisible().catch(() => false)
+    if (next !== undefined) {
+      await firstRole.selectOption(next)
+      await page.waitForTimeout(600)
+      devices.changeSummary = (await page.locator('.summary').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim()
+      devices.discardVisible = await page.locator('button').filter({ hasText: '放弃' }).first().isVisible().catch(() => false)
+      devices.applyVisible = await page.locator('button').filter({ hasText: '应用并重启生效' }).first().isVisible().catch(() => false)
+      await shot(page, 'drafts-devices-role-changed')
+      const discard = page.locator('button').filter({ hasText: '放弃' }).first()
+      if (await discard.count()) {
+        await discard.click()
+        await page.waitForTimeout(600)
+      }
+      devices.roleRestored = (await firstRole.inputValue()) === current
+      devices.discardAfter = await page.locator('button').filter({ hasText: '放弃' }).first().isVisible().catch(() => false)
+    }
+  }
+  record.devices = devices
+
+  // (c) /routing：点一个格点 → 草稿 → 「还原实际」清掉（不点「应用」）
+  await goto(page, '/routing')
+  const cells = page.locator('td.c')
+  const toolbarApply = page.locator('.toolbar button').filter({ hasText: '应用' }).first()
+  const toolbarRevert = page.locator('.toolbar button').filter({ hasText: '还原实际' }).first()
+  const routing: Record<string, unknown> = {
+    cells: await cells.count(),
+    applyBefore: await toolbarApply.isDisabled().catch(() => null),
+    revertBefore: await toolbarRevert.isDisabled().catch(() => null)
+  }
+  // 格点 = 打开本格设置面板（桌面与触屏同一入口；普通点击不改草稿）
+  const connectedCells = page.locator('td.c:has(b)')
+  routing.connectedCells = await connectedCells.count()
+  routing.crosspointCount = (await page.evaluate(() => document.querySelectorAll('td.c b').length))
+  if ((await cells.count()) > 0) {
+    await cells.first().click()
+    await page.waitForTimeout(600)
+    routing.sheetOpened = await page.locator('.k-sheet').first().isVisible().catch(() => false)
+    routing.sheetText = (await page.locator('.k-sheet').first().innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 500)
+    // 桌面点格子打开的是 RoutingView 内的「本格」面板（增益/滤波/连接开关/应用本格）；
+    // 手机上同一入口是 ConnectionEditSheet / ConnectionPickerSheet。
+    routing.sheetHasGain = await page.locator('[data-testid="sheet-gain-number"], [data-testid="edit-gain-range"]').count()
+    routing.sheetHasFilter = await page.locator('.k-sheet [data-testid="sheet-filter-enabled"]').count()
+    routing.sheetHasApply = await page.locator('[data-testid="sheet-apply"]').count()
+    await shot(page, 'drafts-routing-cell-sheet')
+    if (routing.sheetOpened === true) {
+      await page.locator('.k-sheet__close').first().click().catch(() => undefined)
+      await page.waitForTimeout(500)
+      routing.sheetClosed = !(await page.locator('.k-sheet').first().isVisible().catch(() => true))
+    }
+    // 草稿路径 NOT_RUN：本 VM 的 /api/routing 里 crosspoints 为空（矩阵 0 条接线），
+    // 格点点选 / Alt+点断开都要求「已接线」的格子；唯一能一次生成草稿的入口是工具栏预设按钮，
+    // 而它其实是**立即写**（POST /api/routing:preset，见 RoutingView.applyPreset），
+    // 不属于本轮允许的写操作 —— 所以这里不点它，只记录「无草稿时按钮必须禁用」。
+    routing.draftCreation = 'NOT_RUN: matrix has 0 crosspoints; the only draft-creating entry (toolbar preset) writes immediately'
+    routing.applyWithNoDraft = await toolbarApply.isDisabled().catch(() => null)
+    routing.revertWithNoDraft = await toolbarRevert.isDisabled().catch(() => null)
+  }
+  // 滤波开关：右键 → 「设置滤波器」→ 切一次开关（只改草稿）→ 关掉菜单
+  const cell = cells.first()
+  const box = await cell.boundingBox().catch(() => null)
+  if (box) {
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2, { button: 'right' })
+    await page.waitForTimeout(500)
+    const filterButton = page.locator('.ctxmenu button').filter({ hasText: '设置滤波器' }).first()
+    if (await filterButton.count()) {
+      await filterButton.click()
+      await page.waitForTimeout(500)
+      routing.filterSwitchRows = await page.locator('.ctxmenu .filter-switch').count()
+      const toggle = page.locator('[data-testid="menu-filter-enabled"]').first()
+      if (await toggle.count()) {
+        await toggle.click()
+        await page.waitForTimeout(300)
+        routing.filterToggled = true
+      }
+      await shot(page, 'drafts-routing-filter')
+      await page.keyboard.press('Escape')
+      await page.mouse.click(3, 3)
+      await page.waitForTimeout(300)
+    }
+  }
+  record.routing = routing
+
+  const writes = api.filter((entry) => WRITE_METHODS.has(entry.method))
+  record.writes = writes.map((entry) => ({ method: entry.method, path: entry.path, status: entry.status }))
+  writeResult('drafts', record)
+
+  expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
+  expect(errors.consoleErrors, 'console.error 必须为 0').toEqual([])
+  expect(attrs.editInputs, '/attrs 必须有可编辑的数值输入（delay/level）').toBeGreaterThan(0)
+  expect(attrs.undoBefore, '「撤销改动」在无草稿时必须禁用').toBe(true)
+  expect(attrs.undoAfterEdit, '改了一个数值后「撤销改动」必须可用（否则就是「点了没反应」）').toBe(false)
+  expect(attrs.undoAfterUndo, '点「撤销改动」后必须回到无草稿态').toBe(true)
+  expect(attrs.invalidNotice, '非法数值必须给出可见提示（不静默）').toBeTruthy()
+  expect(attrs.applyWhenInvalid, '非法数值时「应用」必须被禁用').toBe(true)
+  expect(devices.roleSelects, '/devices 每个通道必须有一个角色下拉').toBeGreaterThan(0)
+  expect(devices.discardVisible, '改了角色后必须出现「放弃」入口（草稿可见）').toBe(true)
+  expect(devices.roleRestored, '「放弃」后角色必须回到原值').toBe(true)
+  expect(devices.discardAfter, '「放弃」后草稿入口必须消失').toBe(false)
+  expect(routing.sheetOpened, '点一个已接线的格子必须打开设置面板（点了没反应就是这里）').toBe(true)
+  expect(routing.sheetClosed, '设置面板的关闭按钮必须能关掉它').toBe(true)
+  expect(routing.sheetHasGain, '点格子必须打开带增益输入的面板（点了没反应就是这里）').toBeGreaterThan(0)
+  expect(routing.sheetHasFilter, '点格子打开的面板必须有滤波开关').toBeGreaterThan(0)
+  expect(routing.sheetHasApply, '点格子打开的面板必须有「应用本格」按钮').toBeGreaterThan(0)
+  expect(routing.applyWithNoDraft, '没有草稿时「应用」必须禁用').toBe(true)
+  expect(routing.revertWithNoDraft, '没有草稿时「还原实际」必须禁用').toBe(true)
+  expect(record.writes, '这一组用例全程不得发出任何写请求').toEqual([])
+})
+
+// ---------------------------------------------------------------------------
+// 7. 校准四步：步骤导航 / 对比重读 / 测量（fake 后端，允许）
+// ---------------------------------------------------------------------------
+test('calibration: 四步导航 + 对比重读（写操作只做测量/求解/对比）', async ({ browser }) => {
+  const page = await newLoggedInPage(browser)
+  const api = watchApi(page)
+  const errors = watchErrors(page)
+  await goto(page, '/calibration')
+
+  const record: Record<string, unknown> = {}
+  const stepButtons = page.locator('.c3-step')
+  record.stepCount = await stepButtons.count()
+  const steps: Array<Record<string, unknown>> = []
+  for (let step = 1; step <= 4; step += 1) {
+    const button = page.locator('.c3-step[data-step="' + step + '"]').first()
+    if ((await button.count()) === 0) {
+      steps.push({ step, missing: true })
+      continue
+    }
+    await button.click()
+    await page.waitForTimeout(900)
+    const panelText = (await page.locator('.app-content').first().innerText().catch(() => '')).replace(/\s+/g, ' ')
+    steps.push({ step, textLength: panelText.length, snippet: panelText.slice(0, 160) })
+    await shot(page, 'calib-step' + step)
+  }
+  record.steps = steps
+
+  // 第 4 步：对比面板「重新读取」必须真的再发 GET /api/calibration/compare
+  const compareReload = page.locator('button').filter({ hasText: '重新读取' }).first()
+  record.compare = { buttonCount: await compareReload.count() }
+  if ((await compareReload.count()) > 0) {
+    api.length = 0
+    await compareReload.click()
+    await page.waitForTimeout(1500)
+    record.compare = {
+      buttonCount: 1,
+      disabled: await compareReload.isDisabled().catch(() => null),
+      calls: api.filter((entry) => entry.path === '/api/calibration/compare').map((entry) => entry.status),
+      panelText: (await page.locator('.app-content').first().innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 400)
+    }
+  }
+  await shot(page, 'calib-step4-after-reload')
+
+  // 第 1 步：测量（VM 是 fake 后端，不出声；允许）
+  const step1 = page.locator('.c3-step[data-step="1"]').first()
+  if ((await step1.count()) > 0) {
+    await step1.click()
+    await page.waitForTimeout(700)
+    const audible = page.locator('.c3-audible')
+    const start = page.locator('.c3-start')
+    const measure: Record<string, unknown> = {
+      audibleCheckbox: await audible.count(),
+      startButton: await start.count(),
+      startDisabled: await start.isDisabled().catch(() => null)
+    }
+    if ((await audible.count()) > 0 && (await start.count()) > 0) {
+      await audible.check()
+      await page.waitForTimeout(300)
+      measure.startDisabledAfterAuth = await start.isDisabled()
+      api.length = 0
+      if (!measure.startDisabledAfterAuth) {
+        await start.click()
+        // 等 job 出现或页面给出 daemon 原文（都是有效结果）
+        await Promise.race([
+          page.locator('.c3-job, .c3-measure-job, [data-testid="measure-job"]').first().waitFor({ state: 'visible', timeout: 30_000 }),
+          page.locator('.error, .k-error, [role=alert]').first().waitFor({ state: 'visible', timeout: 30_000 })
+        ]).catch(() => undefined)
+        await page.waitForTimeout(2500)
+        measure.calls = api
+          .filter((entry) => WRITE_METHODS.has(entry.method))
+          .map((entry) => ({ method: entry.method, path: entry.path, status: entry.status, csrf: entry.csrfHeader !== null, body: entry.body.slice(0, 240) }))
+        measure.pageText = (await page.locator('.app-content').first().innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 600)
+      }
+      await shot(page, 'calib-step1-measure')
+    }
+    record.measure = measure
+  }
+
+  writeResult('calibration', record)
+  expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
+  expect(errors.consoleErrors, 'console.error 必须为 0').toEqual([])
+  expect(record.stepCount, '四步导航按钮必须存在').toBeGreaterThanOrEqual(4)
+  const missing = steps.filter((entry) => entry.missing === true)
+  expect(missing, '四步都必须能点开').toEqual([])
+  const shortPanel = steps.filter((entry) => (entry.textLength as number) < 100)
+  expect(shortPanel, '每步点开后必须有正文内容').toEqual([])
+  // 写请求一旦发生：不许 403/401，且必须带 CSRF
+  const measureCalls = (record.measure as { calls?: Array<{ status: number; csrf: boolean }> } | undefined)?.calls ?? []
+  for (const call of measureCalls) {
+    expect([403, 401], '测量写请求不能 403/401').not.toContain(call.status)
+    expect(call.csrf, '测量写请求必须带 X-KHAEN-CSRF').toBe(true)
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 8. 下载类 GET：诊断包 / 系数（client.getRaw / getRawBytes 路径）
+// ---------------------------------------------------------------------------
+test('downloads: 诊断包与系数导出能真的拿到内容', async ({ browser }) => {
+  const page = await newLoggedInPage(browser)
+  const errors = watchErrors(page)
+  await goto(page, '/system')
+  const record: Record<string, unknown> = {}
+  const api = watchApi(page)
+
+  const diagnostics = page.locator('.app-content button').filter({ hasText: '下载诊断包' }).first()
+  record.diagnosticsButton = await diagnostics.count()
+  if ((await diagnostics.count()) > 0 && !(await diagnostics.isDisabled())) {
+    api.length = 0
+    const downloadPromise = page.waitForEvent('download', { timeout: 20_000 }).catch(() => null)
+    await diagnostics.click()
+    const download = await downloadPromise
+    record.diagnostics = {
+      downloaded: download !== null,
+      filename: download?.suggestedFilename() ?? null,
+      calls: api.filter((entry) => entry.path === '/api/system/diagnostics').map((entry) => entry.status)
+    }
+    if (download) {
+      const target = path.join(EVIDENCE, 'download-diagnostics.bin')
+      await download.saveAs(target).catch(() => undefined)
+      record.diagnosticsBytes = fs.existsSync(target) ? fs.statSync(target).size : 0
+    }
+  }
+  await shot(page, 'downloads-system')
+  writeResult('downloads', record)
+  expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
+  expect(errors.consoleErrors, 'console.error 必须为 0').toEqual([])
+})

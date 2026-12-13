@@ -418,6 +418,24 @@ const bufferSectionNoteKey = computed<string | null>(() => {
   return null
 })
 
+/**
+ * 「缓冲设置」折叠里的空状态说明。
+ *
+ * 为什么需要（2026-12-14 巡检）：AES67 首次运行/设置文件缺失时，`GET /api/aes67/input-buffers`
+ * 回 available:false、设置文件也不存在，于是这一格既没有可编辑的行、也不出现「保存缓冲设置」
+ * 按钮——面板读起来像坏了（用户报的「保存不了/点了没反应」就是这种形态），而页面只在别处
+ * 说「不可用」，没解释为什么这里是空的。这里把已经翻译好的既有文案按三种真实状态显示出来，
+ * 不编造原因、不把缺失折成 0。
+ */
+const bufferSettingsNoteKey = computed<string | null>(() => {
+  if (snapshot.value?.config == null) return 'aes67Page.bufferNoSettings'
+  const state = bufferSection.value
+  if (state.kind === 'unavailable') return 'aes67Page.statusUnavailable'
+  if (state.kind === 'empty') return 'aes67Page.statusEmpty'
+  if (bufferRowList.value.length === 0) return 'aes67Page.bufferNoRows'
+  return null
+})
+
 /** 状态文件年龄（毫秒 -> 一句短句；未知就说未知）。 */
 const diagAgeText = computed<string>(() =>
   diagnostics.value.ageMs === null
@@ -1437,6 +1455,15 @@ const applyDisabledReason = computed<string | null>(() => {
       </summary>
       <div class="fold__body">
         <p class="k-small k-dim">{{ t('aes67Page.bufferNote') }}</p>
+        <!-- 空/不可用时必须说清「为什么这里没有可改的行」，否则看起来像按钮丢了（2026-12-14 巡检）。 -->
+        <p
+          v-if="bufferSettingsNoteKey !== null"
+          class="k-small k-dim"
+          data-testid="buffer-settings-note"
+          role="status"
+        >
+          {{ t(bufferSettingsNoteKey) }}
+        </p>
 
         <ul class="buffer-settings">
           <li v-for="row in bufferRowList" :key="row.index" class="buffer-setting" data-testid="buffer-setting-row">
