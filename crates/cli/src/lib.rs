@@ -31,6 +31,9 @@ pub const EXIT_FAILURE: i32 = 1;
 /// 用法错误：未知子命令、参数不认识、字段越界。
 pub const EXIT_USAGE: i32 = 2;
 /// 出声闸门拒绝（与 `khaen-sound gate` 既有约定一致：0=允许，3=拒绝）。
+///
+/// 2026-12-13 起 `khaen dev sound gate` 走 `khaen_sound::cli` 库、3 由库直接返回，CLI 自己
+/// 不再判定闸门；这个常量保留为**口径说明**（数值必须与库一致，`docs/CLI.md` §5 也按它写）。
 pub const EXIT_DENIED: i32 = 3;
 /// 未实现：产品占位命令、还没迁移的 dev 工具。
 pub const EXIT_NOT_IMPLEMENTED: i32 = 4;

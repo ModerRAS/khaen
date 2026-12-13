@@ -14,8 +14,9 @@ path = "src/main.rs"
 # 控制面/状态都是 JSON（rt-host 行协议、daemon /healthz）；版本与 daemon/host/rt-host 同一份缓存。
 serde_json = "1"
 
-# `khaen dev sound` 的兜底实现复用 khaen-sound 的**库目标**（gate 闸门 + wav 包络），
-# 不复制判定逻辑。sound-tool 的 bin 仍是研发工具，不进发布件。
+# `khaen dev sound` 复用 khaen-sound 的**库目标**（`khaen_sound::cli`：17 个子命令的 argv
+# 解析与执行 + gate 闸门 + wav 包络），在 `khaen` 进程内直接执行，不复制实现、也不 shell out。
+# sound-tool 的 bin（旧 khaen-sound）只是同一份库代码的薄壳，不进发布件（D-040 只装三个可执行）。
 khaen-sound = { path = "../sound-tool" }
 
 # 隐藏子命令 `khaen measure-worker`（D-041）复用 khaen-measure 的**库目标**：argv 解析与

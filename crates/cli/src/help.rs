@@ -28,6 +28,8 @@ dev 命令（开发期工具，不用于用户环境；这些工具不随发布�
       inspect <WAV>                   看文件响多久、最长连续几秒（不播放）
       play <WAV> [--device DEV] [--dry-run]
       measure --wav <WAV> --out <DIR> --tag <NAME> [--lead] [--tail] [--gain-db] [--dry-run]
+      status|log|campaign|music|decay|banddecay|abkick|modelerr|music-ab|lab
+                                      其余子命令（全部在 khaen 进程内执行，`khaen dev sound -h` 看用法）
   khaen dev analyze|cal-tools|render|measure|motu|rt-check
                             未迁移占位：报出原可执行文件名，退出码 4
 

@@ -5,9 +5,10 @@
 > 决策原文在仓库外的 `HANDOFF/20261127-khaen-requirements-alignment/DECISIONS.md`。
 >
 > 本文只写**代码里真实存在**的行为：每条命令都注明「真的做了什么」，以及「拿不到时怎么报」。
-> 本机（Windows 开发机）验过的：参数解析、帮助、`dev list`、`dev sound` 的两条路（转发 / 兜底）、
-> 隐藏子命令 `measure-worker` 的识别与 `measure` 子命令的产物链（fake 后端全链 + 没有 ALSA 时
-> 如实失败的负向用例；**真机出声测量是 NOT_RUN**）。
+> 本机（Windows 开发机）验过的：参数解析、帮助、`dev list`、`dev sound` 的 17 个子命令
+> （库路径进程内执行，含 `gate` / `inspect` / `status` 的输出与退出码；外部 `khaen-sound` 兜底路径
+> 仍有单元测试覆盖）、隐藏子命令 `measure-worker` 的识别与 `measure` 子命令的产物链（fake 后端全链
+> + 没有 ALSA 时如实失败的负向用例；**真机出声测量是 NOT_RUN**）。
 > **设备上（N150）的实测是 NOT_RUN**：本机没有 rt-host 控制 socket，也没有 ALSA。
 > 谁在机器上保证这些规则不被绕过，见 §7。
 
@@ -17,7 +18,7 @@
 
 | 可执行 | 角色 | 只做什么 | 不做什么 |
 | --- | --- | --- | --- |
-| `khaen` | 统一入口（薄客户端 + 运维入口），crate `crates/cli` | 把用户/运维动作翻译成**对 rt-host 控制 socket 的一行 JSON**、对 daemon `/healthz` 的只读探活；用 `dev` 命名空间给开发期工具留一个入口 | **不碰声卡**（crate 没有 ALSA 依赖，也不出声）；不做 DSP / 测量 / 求解，不复制 rt-host 与 daemon 的业务逻辑；不另造状态源——拿不到就报「不可用 + 原因」，**不补 0、不假成功** |
+| `khaen` | 统一入口（薄客户端 + 运维入口），crate `crates/cli` | 把用户/运维动作翻译成**对 rt-host 控制 socket 的一行 JSON**、对 daemon `/healthz` 的只读探活；用 `dev` 命名空间给开发期工具留一个入口 | crate 本身**不碰声卡**（没有 ALSA 依赖）；唯一会间接出声的是 `khaen dev sound`（进程内跑 `khaen_sound` 库，由它先过闸门再 spawn `aplay`/`arecord`，见 §3.2）；不做 DSP / 测量 / 求解，不复制 rt-host 与 daemon 的业务逻辑；不另造状态源——拿不到就报「不可用 + 原因」，**不补 0、不假成功** |
 | `khaen-daemon` | 控制面，crate `crates/daemon` | REST API + 内嵌 WebUI（编译期 `include_bytes!` 打进 `webui/dist`）、校准/求解/应用的 job 编排、状态持久化（`/var/lib/khaen`）、经控制 socket 与 rt-host 通信 | 不跑实时音频线程（`deploy/khaen-daemon.service`：实时侧由 rt-host 负责）；**不为测量独占声卡**——测量由专用工具做（D-038），daemon 只负责停/启 rt-host 并调用工具；ALSA 只用于只读的设备能力枚举（`/api/device/*`） |
 | `khaen-rt-host` | 实时数据面，crate `crates/rt-host` | AES67 RTP 输入 → 方案图 → ALSA `S24_3LE` 播放；**独占** ALSA 设备；控制 socket 一行一个 JSON op（CLI 用到的是 `status` / `master_volume` / `mute`，完整 op 表见 `docs/CONTRACTS.md` 的主机控制协议） | 不跑离线数学（求解 / 质量门 / 测量编排都不在 rt-host 里，D-037；迁移表见 `docs/OBSOLETE.md` §6）；实时路径不做文件 IO、不分配、不加锁（`crates/rt-check` 的 RT 契约检查盯着） |
 
@@ -83,7 +84,7 @@ khaen dev list       # 工具表 + 迁移状态，退出码 0
 ```
 khaen dev —— 开发期工具（开发期工具，不用于用户环境；不随发布件分发）
 
-  khaen dev sound       原工具 khaen-sound          已接入口：子命令/参数与 khaen-sound 逐字一致（逐字转发；没有该二进制时 gate/inspect 走库兜底）
+  khaen dev sound       原工具 khaen-sound          已接入口：17 个子命令在 khaen 进程内走 khaen-sound 库（与旧 bin 逐字一致）；库不认识时才找外部 khaen-sound
   khaen dev analyze     原工具 khaen-analyze        未迁移
   khaen dev cal-tools   原工具 khaen-cal-tools      未迁移
   khaen dev render      原工具 khaen-render         未迁移
@@ -94,39 +95,47 @@ khaen dev —— 开发期工具（开发期工具，不用于用户环境；不
 
 ### 3.2 `khaen dev sound`：子命令与参数与旧 `khaen-sound` **逐字一致**
 
-工作区 `AGENTS.md` 的出声四步按这些名字写死，所以**不许改名、不许加新参数**。实现是两条路，
-对调用方行为一致：
+工作区 `AGENTS.md` 的出声四步按这些名字写死，所以**不许改名、不许加新参数**。
 
-1. **转发**（找得到 `khaen-sound`）：按「同目录 → `PATH`」查找，找到就把 argv **逐字**交给它，
-   stdio 继承、退出码原样返回。因此输出、审计行、电平上限与旧工具完全相同。
-2. **兜底**（发布件里没有 `khaen-sound`）：`gate` / `inspect` 用 `khaen_sound` 库的同一套判定
-   （闸门常量、WAV 包络、审计行照写）；**要开播放设备的子命令一律报「未迁移」并返回 4**，
-   不假装能播。
+**实现（2026-12-13 起）**：命令行实现本体在库 `khaen_sound::cli`（`crates/sound-tool/src/cli.rs`），
+`khaen-sound` 那个 bin 只是它的薄壳（`src/main.rs`）。`khaen dev sound …` 把 argv **逐字**交给这份
+库，在 `khaen` 进程内执行：发布件里没有 `khaen-sound` 二进制，也不需要第 4 个可执行（D-040）。
 
-| 子命令 | 做什么 | 参数（与 `khaen-sound` 逐字一致） | 没有 `khaen-sound` 时 |
+1. **库路径（发布件里的真实路径，优先）**：17 个名字全部在库里实现，进程内执行。参数、输出、
+   退出码、闸门判定与审计行与旧 `khaen-sound` 逐字一致——`cargo test -p khaen-cli` 的
+   `tests/dev_sound.rs` 跑真实 `khaen` 可执行，逐条断言 17 个名字都被识别、`inspect` 输出与旧 bin
+   逐字相同（含 SPL 预测行）、`gate` 的 0/3 与审计行、`status` 的配额输出；`cargo test -p khaen-sound`
+   再对照旧 bin 自身（用法 / 退出码 / 分发）。
+2. **外部路径（只有工作区可能遇到）**：库里没有那个名字（例如旧工具以后加了新子命令、库还没搬）
+   才按「同目录 → `PATH`」找 `khaen-sound` 逐字转发、退出码原样返回；两处都没有就如实报
+   「未迁移」并返回 4，不假装成功。
+
+| 子命令 | 做什么 | 参数（与 `khaen-sound` 逐字一致） | 库路径下（发布件） |
 | --- | --- | --- | --- |
-| `gate` | 问权限：现在能不能出声（不出声） | 无 | 库兜底，0=允许 / 3=拒绝 |
-| `inspect <WAV>` | 看文件响多久、最长连续几秒（不播放、不过闸门） | `<WAV>` | 库兜底（同一套包络；**不打印 SPL 预测**——链路增益常数在旧 bin 里） |
-| `status` | 看今日已用配额与时间窗 | 无 | 4（未迁移） |
-| `log` | 读审计日志 | `[--since YYYY-MM-DD] [--last N]` | 4 |
-| `play <WAV>` | 干跑 / 真出声 | `[--device DEV] [--dry-run]` | 4 |
-| `measure` | 播放 + 录音（测量） | `--wav <WAV> --out <DIR> --tag <NAME> [--lead 2.5] [--tail 3.5] [--gain-db 0] [--dry-run] [--device DEV] [--mic DEV]` | 4 |
-| `campaign` | 一次跑完整套方案：逐条 `measure` + 末尾 bench-compare | `[--wav-dir DIR] [--out DIR] [--schemes a,b,c] [--gain-db 0] [--pause 3] [--runsheet JSON]` | 4 |
-| `music` | 立体声音乐 → MIMO 五路 → 22 声道播放文件（只写文件） | `--in <立体声WAV> [--plants DIR] [--support on/off] [--start 0] [--dur 60] [--peak-dbfs -52] [--lookahead 100] [--out <WAV>] [--match-band-rms <dB>]` | 4 |
-| `decay` | 录音的带内余振衰减（只读文件） | `--raw <录音.raw> [--at <秒>] [--lo 50] [--hi 200] [--target-db 30] [--profile]` | 4 |
-| `banddecay` | 逐频带、逐次 kick 的衰减时间 | `--raw <录音.raw> [--drop 20] [--ref <源WAV>] [--ref-start <秒>]` | 4 |
-| `abkick` | 源文件触发的 A/B 拖尾对比 | `--src <源WAV> --off <off录音.raw> --on <on录音.raw> [--drop 20]` | 4 |
-| `modelerr` | 模型误差：实测 vs 按 plant 预测（增益/相位/相干） | `--wav <22ch播放文件> --rec <umik.raw> --plants <DIR> [--rec-skip 1.0]` | 4 |
-| `music-ab` | 音乐 A/B：渲染两版 → 放 + 录 → 逐带逐 kick 对比 | `--in <立体声WAV> [--plants DIR] [--out DIR] [--start 60] [--dur 60] [--peak-dbfs -52] [--drop 20] [--free-device]` | 4 |
-| `lab` | 低频支援实验链路（设计/激励/被控对象/校验/版本登记，纯计算与落盘，不开音频设备） | 由 `khaen-sound-lab` 定义（CLI 只转发） | 4 |
+| `gate` | 问权限：现在能不能出声（不出声） | 无 | 库实现：0=允许 / 3=拒绝，审计行照写 |
+| `inspect <WAV>` | 看文件响多久、最长连续几秒（不播放、不过闸门） | `<WAV>` | 库实现：同一套包络 + SPL 预测（链路增益 131.9 dB，±5 dB） |
+| `status` | 看今日已用配额与时间窗 | 无 | 库实现：0 |
+| `log` | 读审计日志 | `[--since YYYY-MM-DD] [--last N]` | 库实现：0（还没有审计文件也 0，只说「还没有」） |
+| `play <WAV>` | 干跑 / 真出声 | `[--device DEV] [--dry-run]` | 库实现：`--dry-run` 不出声；真跑必须过闸门（0 播 / 3 拒），`aplay` 起不来或失败 = 1 |
+| `measure` | 播放 + 录音（测量） | `--wav <WAV> --out <DIR> --tag <NAME> [--lead 2.5] [--tail 3.5] [--gain-db 0] [--dry-run] [--device DEV] [--mic DEV]` | 库实现：先过闸门；真跑调 `arecord` + `aplay`（要设备与时段，本机 NOT_RUN） |
+| `campaign` | 一次跑完整套方案：逐条 `measure` + 末尾 bench-compare | `[--wav-dir DIR] [--out DIR] [--schemes a,b,c] [--gain-db 0] [--pause 3] [--runsheet JSON]` | 库实现：缺方案文件逐条报错，有失败 = 2 |
+| `music` | 立体声音乐 → MIMO 五路 → 22 声道播放文件（只写文件） | `--in <立体声WAV> [--plants DIR] [--support on/off] [--start 0] [--dur 60] [--peak-dbfs -52] [--lookahead 100] [--out <WAV>] [--match-band-rms <dB>]` | 库实现：只写文件、不出声 |
+| `decay` | 录音的带内余振衰减（只读文件） | `--raw <录音.raw> [--at <秒>] [--lo 50] [--hi 200] [--target-db 30] [--profile]` | 库实现：只读 |
+| `banddecay` | 逐频带、逐次 kick 的衰减时间 | `--raw <录音.raw> [--drop 20] [--ref <源WAV>] [--ref-start <秒>]` | 库实现：只读 |
+| `abkick` | 源文件触发的 A/B 拖尾对比 | `--src <源WAV> --off <off录音.raw> --on <on录音.raw> [--drop 20]` | 库实现：只读 |
+| `modelerr` | 模型误差：实测 vs 按 plant 预测（增益/相位/相干） | `--wav <22ch播放文件> --rec <umik.raw> --plants <DIR> [--rec-skip 1.0]` | 库实现：只读 |
+| `music-ab` | 音乐 A/B：渲染两版 → 放 + 录 → 逐带逐 kick 对比 | `--in <立体声WAV> [--plants DIR] [--out DIR] [--start 60] [--dur 60] [--peak-dbfs -52] [--drop 20] [--free-device]` | 库实现：渲染只写文件；放 + 录要设备与时段（本机 NOT_RUN） |
+| `lab` | 低频支援实验链路（设计/激励/被控对象/校验/版本登记，纯计算与落盘，不开音频设备） | 由 `khaen-sound-lab` 定义（库实现里转给 `khaen_sound_lab`） | 库实现：纯计算与落盘 |
 | `help` / `-h` / `--help` | 打印 `dev sound` 用法 | 无 | CLI 自己打印，0 |
+| （裸调用） | 打印 `dev sound` 用法 | 无 | CLI 自己打印，2（与旧 bin 裸调用一致） |
 
 > 记一条旧工具的文案缺陷（不改旧行为，写在这里免得踩第二次）：`khaen-sound decay` 的用法行写的是
-> `--band 50 200`，但代码实际解析的是 `--lo` / `--hi`（`crates/sound-tool/src/main.rs`）。
-> `khaen dev sound` 只转发，因此以**代码**为准。
+> `--band 50 200`，但代码实际解析的是 `--lo` / `--hi`（`crates/sound-tool/src/cli.rs`，随搬迁原样保留）。
+> `khaen dev sound` 走同一份库代码，因此以**代码**为准。
 
-退出码与审计：`gate` 0=允许 / 3=拒绝；其余子命令沿用旧工具的退出码（2=用法、3=闸门拒绝、0=成功）。
-所有尝试（允许或拒绝）都写审计日志（`KHAEN_SOUND_AUDIT`，默认 `/var/lib/khaen-sound/audit.jsonl`）。
+退出码与审计：`gate` 0=允许 / 3=拒绝；其余子命令沿用旧工具的退出码（0=成功、1=运行失败如 `aplay`/文件读写失败、2=用法错误、3=闸门拒绝）。
+所有尝试（允许或拒绝）都写审计日志（`KHAEN_SOUND_AUDIT`，默认 `/var/lib/khaen-sound/audit.jsonl`）——库路径照写，
+配额统计与 `khaen dev sound log` / `status` 读的就是这份文件。
 
 ```bash
 khaen dev sound -h
@@ -134,7 +143,7 @@ khaen dev sound gate                                     # 0 才继续；3 = 现
 khaen dev sound inspect /var/lib/khaen/lab/play_x.wav    # 不出声，先看连续时长
 khaen dev sound play /var/lib/khaen/lab/play_x.wav --dry-run
 khaen dev sound measure --wav /var/lib/khaen/lab/play_x.wav --out /var/lib/khaen/lab/rec --tag baseline --dry-run
-khaen dev sound status                                   # 今日配额（需要 khaen-sound 二进制）
+khaen dev sound status                                   # 今日配额与时间窗（库路径，只读）
 ```
 
 出声四步照旧：`gate`（0 才继续）→ `play --dry-run` → 限时真出声（单次连续 ≤ 10 分钟）→
@@ -280,9 +289,10 @@ daemon 的 measure-only report 也仍然是 `verdict: null`（它本来就不判
 | 1 | 运行失败（连不上控制通道、契约不符、自检有失败项） |
 | 2 | 用法错误（未知子命令、参数不认识、`volume set` 越界、`dev sound` 裸调用） |
 | 3 | 出声闸门拒绝（`khaen dev sound gate`，与 `khaen-sound gate` 一致） |
-| 4 | 未实现（产品占位命令、未迁移的 dev 工具、没有 `khaen-sound` 时的 `dev sound` 播放类子命令） |
+| 4 | 未实现（产品占位命令、未迁移的 dev 工具；`dev sound` 只有「库不认识该子命令且找不到外部 `khaen-sound`」才会 4——17 个名字都已在库里实现） |
 
-转发路径下 `dev sound` 的退出码来自旧工具（0/2/3 …），CLI 原样返回，不改写。
+`dev sound` 的退出码来自库实现（与旧 `khaen-sound` 逐字一致：0/1/2/3），CLI 原样返回、不改写；
+只有退回外部二进制那条路（库不认识该子命令）才换成旧工具的退出码。
 
 隐藏子命令 `khaen measure-worker` 同样**不改写**退出码：原样返回 `khaen-measure` 的取值。
 `measure` 子命令用 0 / 2 / 3 / 4（0 成功 / 2 用法或配置错误 / 3 缺少 `--audible` 授权 /
@@ -366,8 +376,9 @@ sudo touch /opt/khaen/current/bin/khaen-sound
 
 ## 9. 还没做的（如实清单）
 
-- `khaen dev` 下除 `sound` 外的 6 个工具仍是占位（4）；`sound` 里的播放/测量类子命令在没有
-  `khaen-sound` 二进制时也是 4（只有 `gate` / `inspect` 有库兜底）。
+- `khaen dev` 下除 `sound` 外的 6 个工具仍是占位（4）。`khaen dev sound` 的 17 个名字已在库实现、
+  发布件里可用（2026-12-13 起）；**真出声类子命令（`play` 真跑 / `measure` / `campaign` / `music-ab`）
+  本机 NOT_RUN**：需要设备与出声时段，且 2026-12-13 是周日（全天禁止出声）。
 - `khaen measure-worker measure` 已实现（`measure` 子命令 + `capture/ch<ch>.wav` +
   `tool-receipt.json`，复用 khaen-calibration 的扫频/采集引擎，见 §4）；但**真机出声测量是
   NOT_RUN**（要授权窗口并先停 rt-host），本机只跑了 fake 后端全链与「没有 ALSA 时如实失败」。

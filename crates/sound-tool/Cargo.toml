@@ -5,6 +5,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+# 库目标：命令行实现住在库里（src/cli.rs）。发布件只装三个可执行（D-040），
+# `khaen dev sound …`（crates/cli）链接这份 lib，在 khaen 进程内复用同一套 argv 解析与执行；
+# 旧的 khaen-sound bin（src/main.rs）只是 lib 的薄壳，两条入口不会漂移。
+[lib]
+name = "khaen_sound"
+path = "src/lib.rs"
+
 [[bin]]
 name = "khaen-sound"
 path = "src/main.rs"

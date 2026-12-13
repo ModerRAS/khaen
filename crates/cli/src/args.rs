@@ -155,7 +155,7 @@ pub const DEV_TOOLS: &[DevTool] = &[
     DevTool {
         name: "sound",
         original: "khaen-sound",
-        status: "已接入口：子命令/参数与 khaen-sound 逐字一致（逐字转发；没有该二进制时 gate/inspect 走库兜底）",
+        status: "已接入口：17 个子命令在 khaen 进程内走 khaen-sound 库（与旧 bin 逐字一致）；库不认识时才找外部 khaen-sound",
     },
     DevTool {
         name: "analyze",

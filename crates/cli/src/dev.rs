@@ -4,7 +4,8 @@
 //! 可执行文件，研发期工具（`khaen-sound`、`khaen-analyze`、`khaen-cal-tools` …）不再分发；
 //! 但它们的能力还在，于是统一挂到 `khaen dev …` 下面：入口唯一，产品面干净。
 //!
-//! 纪律：已迁移的就真能用（复用库逻辑），没迁移的只报「未迁移 + 原可执行文件名」并返回 4。
+//! 纪律：已迁移的就真能用（**进程内**复用库逻辑，见 [`sound`]），没迁移的只报
+//! 「未迁移 + 原可执行文件名」并返回 4。
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -33,7 +34,7 @@ fn list() -> i32 {
     }
     println!();
     println!("  发布件只装 khaen / khaen-daemon / khaen-rt-host 三个可执行文件。");
-    println!("  khaen dev sound 的子命令与参数与 khaen-sound 逐字一致（gate / inspect / play / measure …）。");
+    println!("  khaen dev sound 的子命令与参数与 khaen-sound 逐字一致（17 个名字，全部在 khaen 进程内执行）。");
     EXIT_OK
 }
 
@@ -55,53 +56,77 @@ fn not_migrated(tool: &str) -> i32 {
     EXIT_NOT_IMPLEMENTED
 }
 
-/// `khaen dev sound …`。
+/// `khaen dev sound …`：**库优先**，外部二进制只在库不认识该子命令时才用。
 ///
-/// 转发优先：找得到 `khaen-sound`（同目录 → PATH）就把 argv **逐字**交给它，stdio 继承、
-/// 退出码原样返回。这样 `gate` / `inspect` / `play` / `measure` 的行为、输出与审计记录跟
-/// 旧工具完全一致——AGENTS.md §5.1 的四步协议正是按这些名字与退出码写的，改名即失效。
+/// 为什么优先级是这个顺序（D-040，2026-12-13）：发布件里只有 `khaen` 一个入口，`khaen-sound`
+/// 二进制不再分发。旧的「先找二进制、找不到才 gate/inspect 兜底」在发布件里等于一半子命令
+/// 不可用（退出码 4）。现在命令行实现住在 `khaen_sound::cli` 库里（旧 bin 只是它的薄壳），
+/// `khaen dev sound …` 直接把 argv **逐字**交给它，在 khaen 进程内执行：输出、退出码、闸门
+/// 判定与审计行都与旧 `khaen-sound` 逐字一致，不需要第 4 个可执行。
 ///
-/// 找不到二进制时（发布件不带它）：`gate` / `inspect` 用 `khaen_sound` 库兜底（同一套闸门
-/// 判定与 WAV 包络，不碰 ALSA）；`play` / `measure` 要开播放设备、必须过原工具的闸门与审计，
-/// 因此如实报「未迁移」并返回 4，不假装能播。
+/// 保留外部二进制这条路的唯一理由：工作区里万一有「旧 bin 有、库还没搬」的子命令（例如以后
+/// 旧工具加了新名字而库没跟上），此时按「同目录 → PATH」找 `khaen-sound` 逐字转发；两处都
+/// 没有就如实报未迁移（4），不假装成功。
 pub mod sound {
-    use std::path::Path;
-
     use super::{find_binary, forward};
     use crate::args::SoundCommand;
-    use crate::{EXIT_DENIED, EXIT_NOT_IMPLEMENTED, EXIT_OK, EXIT_USAGE};
-    use khaen_sound::{gate, wav};
+    use crate::{EXIT_NOT_IMPLEMENTED, EXIT_OK, EXIT_USAGE};
 
-    /// 原工具的二进制名（逐字转发时用）。
+    /// 原工具的二进制名（库里没有该子命令时，逐字转发用）。
     pub const BINARY: &str = "khaen-sound";
-    /// RMS 包络窗口（秒）与门限（相对本文件峰值的 dB）：与 `crates/sound-tool/src/main.rs`
-    /// 的 `ENV_WINDOW_S` / `ENV_THRESHOLD_REL_DB` 同一口径（兜底实现必须给出同样的判定）。
-    pub const ENVELOPE_WINDOW_S: f64 = 0.02;
-    /// 包络门限。
-    pub const ENVELOPE_THRESHOLD_REL_DB: f64 = -40.0;
+
+    /// 一条 `khaen dev sound …` 该走的执行路径。
+    ///
+    /// 抽成纯函数是为了可测：**17 个名字必须全部落在 [`Route::Library`]**（发布件里没有
+    /// `khaen-sound`，落进 [`Route::External`] 就等于那个子命令在设备上不存在）。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Route {
+        /// `help` / `-h` / `--help`：打印 `dev sound` 用法（CLI 自己的文本），退出码 0。
+        Help,
+        /// 裸调用（没有任何参数）：与 `khaen-sound` 裸调用同等效果——打印用法，退出码 2。
+        Bare,
+        /// 库实现（**优先**）：`khaen_sound::cli` 在进程内执行，argv 逐字。
+        Library,
+        /// 库不认识这个子命令：退回「找外部 khaen-sound」的旧路径，找不到就是 4。
+        External,
+    }
+
+    /// 判定一条 argv 走哪条路（纯函数，无 IO）。
+    pub fn route(argv: &[String]) -> Route {
+        match argv.first().map(String::as_str) {
+            Some("-h" | "--help" | "help") => Route::Help,
+            None => Route::Bare,
+            Some(sub) if khaen_sound::cli::implements(sub) => Route::Library,
+            Some(_) => Route::External,
+        }
+    }
 
     /// 执行 `khaen dev sound <argv…>`。
     pub fn run(command: &SoundCommand) -> i32 {
         let argv = command.argv.as_slice();
-        match find_binary() {
-            Some(binary) => forward(&binary, argv),
-            None => fallback(argv),
-        }
-    }
-
-    pub(crate) fn fallback(argv: &[String]) -> i32 {
-        match argv.first().map(String::as_str) {
-            Some("gate") => gate_fallback(),
-            Some("inspect") => inspect_fallback(&argv[1..]),
-            Some("-h" | "--help" | "help") => {
+        match route(argv) {
+            Route::Help => {
                 print_usage();
                 EXIT_OK
             }
-            Some(other) => not_migrated(other),
-            None => {
+            Route::Bare => {
                 print_usage();
                 EXIT_USAGE
             }
+            // argv 原样交给库：库自己解析、自己打印、自己给退出码（与旧 bin 逐字一致）。
+            Route::Library => khaen_sound::cli::exit_code(argv.iter().cloned()),
+            Route::External => external(argv),
+        }
+    }
+
+    /// 库不认识的子命令：老路径（同目录 → PATH 找 `khaen-sound` 逐字转发），找不到就报未迁移。
+    fn external(argv: &[String]) -> i32 {
+        let Some(sub) = argv.first().map(String::as_str) else {
+            return EXIT_USAGE;
+        };
+        match find_binary() {
+            Some(binary) => forward(&binary, argv),
+            None => not_migrated(sub),
         }
     }
 
@@ -114,125 +139,34 @@ pub mod sound {
         println!(
             "  khaen dev sound measure --wav <WAV> --out <DIR> --tag <NAME> [--lead] [--tail] [--gain-db] [--dry-run]"
         );
+        println!("  khaen dev sound status                   今日已用配额与时间窗");
+        println!("  khaen dev sound log [--since D] [--last N]   读审计日志");
+        println!(
+            "  khaen dev sound campaign [--wav-dir D] [--out D] [--schemes a,b] [--gain-db 0] [--pause 3]"
+        );
+        println!(
+            "  khaen dev sound music | decay | banddecay | abkick | modelerr | music-ab | lab …"
+        );
         println!();
-        println!("  转发：同目录或 PATH 上有 {BINARY} 时逐字转发（行为/输出/审计与旧工具一致）；");
         println!(
-            "        没有时 gate/inspect 走 khaen_sound 库兜底，其余子命令报未迁移（退出码 4）。"
+            "  实现：全部 17 个名字在 khaen 进程内执行（khaen_sound 库，与旧 {BINARY} 逐字一致）。"
+        );
+        println!(
+            "        库不认识的名字才退回外部 {BINARY}（同目录 → PATH）；两处都没有就是 4（未迁移）。"
         );
     }
 
+    /// 库与外部二进制都没有这个子命令：如实报未迁移（4），不假装成功。
     fn not_migrated(sub: &str) -> i32 {
-        eprintln!("khaen dev sound {sub}: 未迁移（需要 {BINARY} 二进制）");
-        eprintln!("  原工具：{BINARY} {sub} …（只在工作区构建，不进发布件）");
-        eprintln!("  已兜底实现：gate / inspect（走 khaen_sound 库，不碰 ALSA）");
-        eprintln!("  要开播放设备的子命令必须经过原工具的闸门与审计，CLI 还没有等价实现。");
+        eprintln!(
+            "khaen dev sound {sub}: 未迁移（khaen_sound 库里没有这个子命令，也找不到 {BINARY}）"
+        );
+        eprintln!(
+            "  库实现覆盖：{}",
+            khaen_sound::cli::SUBCOMMANDS.join(" / ")
+        );
+        eprintln!("  发布件只装 khaen / khaen-daemon / khaen-rt-host 三个可执行，没有 {BINARY}。");
         EXIT_NOT_IMPLEMENTED
-    }
-
-    /// 兜底 `gate`：与 `khaen-sound gate` 同一套判定，并照写审计行（配额统计不能断）。
-    fn gate_fallback() -> i32 {
-        let now = gate::now_epoch();
-        let audit = gate::Audit::from_env();
-        let used = audit.used_today_s();
-        let head = format!(
-            "现在 {}，今日已用 {:.0}/{:.0} 秒",
-            gate::fmt_local(now),
-            used,
-            gate::DAILY_BUDGET_S
-        );
-        println!("（兜底实现：没有找到 {BINARY}，用 khaen_sound::gate 的同一套判定，审计行照写）");
-        match gate::check_window(now) {
-            Ok(()) => {
-                println!("ALLOW  {head}");
-                let _ = audit.append("gate", "-", &audit_extra("allowed", None));
-                EXIT_OK
-            }
-            Err(deny) => {
-                println!("DENY   {head}");
-                println!("       原因: {deny}");
-                let _ = audit.append("gate", "-", &audit_extra("denied", Some(&deny.to_string())));
-                EXIT_DENIED
-            }
-        }
-    }
-
-    /// 兜底 `inspect`：同一套 WAV 包络；**不**打印 SPL 预测（链路增益常数在旧 bin 里，编不得）。
-    fn inspect_fallback(args: &[String]) -> i32 {
-        let positionals = positionals(args);
-        let Some(path) = positionals.first() else {
-            eprintln!("用法: khaen dev sound inspect <WAV>");
-            return EXIT_USAGE;
-        };
-        let info = match wav::read(Path::new(path)) {
-            Ok(info) => info,
-            Err(reason) => {
-                eprintln!("{reason}");
-                return EXIT_USAGE;
-            }
-        };
-        let run_s = info.longest_run_s_rel(ENVELOPE_WINDOW_S, ENVELOPE_THRESHOLD_REL_DB);
-        println!("（兜底实现：没有找到 {BINARY}；同一套 WAV 包络，未打印 SPL 预测——链路增益在旧 bin 内）");
-        println!("文件        {path}");
-        println!(
-            "格式        {} 声道 / {} bit / {} Hz",
-            info.channels, info.bits, info.sample_rate
-        );
-        println!("文件时长    {:.2} s", info.duration_s());
-        println!(
-            "峰值        {:.1} dBFS",
-            20.0 * (info.peak_abs() as f64).max(1e-12).log10()
-        );
-        println!(
-            "最长连续    {:.2} s   （{:.0} ms RMS 包络 / 门限 峰值{:.0} dB / 上限 {:.0} s）",
-            run_s,
-            ENVELOPE_WINDOW_S * 1000.0,
-            ENVELOPE_THRESHOLD_REL_DB,
-            gate::MAX_CONTINUOUS_S
-        );
-        if run_s > gate::MAX_CONTINUOUS_S {
-            println!("判定        不合规：连续发声太长");
-            EXIT_DENIED
-        } else {
-            println!("判定        时长合规（还要看时间窗与日配额）");
-            EXIT_OK
-        }
-    }
-
-    /// 审计行附加字段：与 `crates/sound-tool/src/main.rs::extra` 同形。
-    ///
-    /// `Audit::used_today_s()` 按 `"day"` / `"status"` / `"planned_s"` 三个键统计，
-    /// 形状一变配额就统计不到——所以这里刻意逐字复刻，迁移完成后应改为库函数。
-    fn audit_extra(status: &str, note: Option<&str>) -> String {
-        let now = gate::now_epoch();
-        let mut extra = format!(
-            ",\"status\":\"{status}\",\"day\":\"{}\",\"planned_s\":0.000",
-            gate::local_day_key(now)
-        );
-        if let Some(note) = note.filter(|note| !note.is_empty()) {
-            extra.push_str(&format!(",\"note\":\"{}\"", escape(note)));
-        }
-        extra
-    }
-
-    fn escape(text: &str) -> String {
-        text.replace('\\', "\\\\").replace('"', "\\\"")
-    }
-
-    /// 位置参数抽取：与 `khaen-sound` 的 `positional()` 同规则（`--dry-run` 是无值开关）。
-    fn positionals(args: &[String]) -> Vec<&str> {
-        let mut out = Vec::new();
-        let mut index = 0;
-        while index < args.len() {
-            let arg = args[index].as_str();
-            if arg.starts_with("--") {
-                let takes_value = !matches!(arg, "--dry-run");
-                index += if takes_value { 2 } else { 1 };
-                continue;
-            }
-            out.push(arg);
-            index += 1;
-        }
-        out
     }
 }
 
@@ -287,11 +221,73 @@ fn forward(binary: &Path, argv: &[String]) -> i32 {
     match status {
         Ok(status) => status.code().unwrap_or(EXIT_FAILURE),
         Err(error) => {
-            eprintln!(
-                "khaen dev sound: 启动 {} 失败：{error}（改用兜底判断）",
-                binary.display()
-            );
-            sound::fallback(argv)
+            eprintln!("khaen dev sound: 启动 {} 失败：{error}", binary.display());
+            EXIT_FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::args::SOUND_SUBCOMMANDS;
+    use crate::EXIT_USAGE;
+    use sound::{route, Route};
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    /// 两条子命令表（CLI 的 `SOUND_SUBCOMMANDS` 与库的 `SUBCOMMANDS`）必须逐字相同：
+    /// 任何一边多一个名字，都会让那个名字要么解析失败、要么落进 External 变成退出码 4。
+    #[test]
+    fn the_dev_sound_table_matches_the_library_table() {
+        let mut cli_table = SOUND_SUBCOMMANDS.to_vec();
+        let mut library_table = khaen_sound::cli::SUBCOMMANDS.to_vec();
+        cli_table.sort_unstable();
+        library_table.sort_unstable();
+        assert_eq!(cli_table, library_table, "CLI 与库的子命令表必须一份");
+        assert_eq!(
+            library_table.len(),
+            17,
+            "17 个名字：14 个子命令 + help/-h/--help"
+        );
+    }
+
+    /// 每个子命令都走库（发布件里没有 `khaen-sound` 二进制，走 External 就等于不可用）。
+    #[test]
+    fn every_subcommand_routes_into_the_library() {
+        for sub in khaen_sound::cli::SUBCOMMANDS {
+            let expected = if matches!(*sub, "-h" | "--help" | "help") {
+                Route::Help
+            } else {
+                Route::Library
+            };
+            assert_eq!(route(&argv(&[sub])), expected, "{sub} 的路由不对");
+        }
+        // 参数原样保留不影响路由：只有第一个词决定走哪条路。
+        assert_eq!(
+            route(&argv(&[
+                "measure", "--wav", "a.wav", "--out", "d", "--tag", "t"
+            ])),
+            Route::Library
+        );
+    }
+
+    /// 裸调用与库里没有的名字：前者打印用法 + 2，后者退回外部二进制（都没有就是 4）。
+    #[test]
+    fn bare_and_unknown_arguments_are_routed_explicitly() {
+        assert_eq!(route(&[]), Route::Bare);
+        assert_eq!(route(&argv(&["bogus"])), Route::External);
+    }
+
+    /// 裸调用与 `-h` 的退出码：与旧 `khaen-sound` 一致（2 / 0）。
+    #[test]
+    fn bare_invocation_is_a_usage_error_and_help_is_zero() {
+        let command = |items: &[&str]| crate::args::SoundCommand { argv: argv(items) };
+        assert_eq!(sound::run(&command(&[])), EXIT_USAGE);
+        assert_eq!(sound::run(&command(&["-h"])), EXIT_OK);
+        assert_eq!(sound::run(&command(&["--help"])), EXIT_OK);
+        assert_eq!(sound::run(&command(&["help"])), EXIT_OK);
     }
 }
