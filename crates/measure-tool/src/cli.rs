@@ -14,6 +14,8 @@
 //!   gate      只做闸门前置检查（不发声），退出码 0 允许 / 3 拒绝
 //!   snapshot  只读设备状态快照（CueMix / ALSA），写成一个文本文件
 //!   run       真正测量。必须显式给 --execute 才会发声；--dry-run synth 用合成数据验证链路
+//!   measure   daemon 的测量 worker（D-038/D-041）：独占 ALSA、逐通道播放扫频并录回，
+//!             写 capture/ch<ch>.wav + tool-receipt.json。见 [crate::measure]。
 //!
 //! 为什么 run 要额外要一个 --execute：默认动作是「打印计划 + 闸门结论」。2026-12-09 的事故是
 //! 「以为不出声其实出了声」，所以任何会发声的路径都必须显式写出来；多打一个参数比误响一次便宜。
@@ -62,6 +64,7 @@ pub const USAGE: &str = "khaen-measure —— 多点多麦测量编排（Python 
   khaen-measure gate     [计划/扫频选项] [--used-s N]        只查闸门（0 允许 / 3 拒绝）
   khaen-measure snapshot --out DIR [--no-cuemix] [--no-amixer]
   khaen-measure run      --outdir DIR (--execute | --dry-run synth) [选项]
+  khaen-measure measure  --project ID --output-dir DIR --audible [选项]   （daemon 的 worker；见 measure --help）
 
 计划/扫频选项:
   --config FILE         JSON 覆盖 speakers/positions/setups/mics/streams/lis
@@ -97,6 +100,9 @@ fn execute(args: &[String]) -> i32 {
         "gate" => cmd_gate(&args[1..]),
         "snapshot" => cmd_snapshot(&args[1..]),
         "run" => cmd_run(&args[1..]),
+        // daemon 的真实测量 worker（D-038/D-041）：实现在 crate::measure（真设备 / fake 后端共用
+        // 同一条「采集字节 -> WAV -> 回执」链路）。
+        "measure" => crate::measure::cmd(&args[1..]),
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             0
@@ -588,7 +594,7 @@ mod tests {
     /// 用法文本要列出全部子命令（搬动代码时最容易丢的那部分）。
     #[test]
     fn usage_lists_every_subcommand() {
-        for subcommand in ["plan", "gate", "snapshot", "run"] {
+        for subcommand in ["plan", "gate", "snapshot", "run", "measure"] {
             assert!(USAGE.contains(subcommand), "用法里缺 {subcommand}");
         }
         assert!(USAGE.contains("退出码"), "用法里要写明退出码");

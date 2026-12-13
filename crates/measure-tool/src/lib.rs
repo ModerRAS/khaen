@@ -37,6 +37,7 @@ pub mod emit;
 pub mod gates;
 pub mod json;
 pub mod log;
+pub mod measure;
 pub mod offsets;
 pub mod plan;
 pub mod preflight;
@@ -49,6 +50,7 @@ pub use emit::{EmitError, EmitOutput, EmitRequest, Emitter};
 pub use gates::{analyze_capture, judge, GateFailure, GroupMetrics};
 pub use json::Json;
 pub use log::Log;
+pub use measure::{CaptureRecord, MeasureBackend, MeasureConfig, MeasureError, MeasureOutcome};
 pub use offsets::{estimate, OffsetEstimate};
 pub use plan::{
     default_mics, default_positions, default_setups, default_speakers, default_streams,

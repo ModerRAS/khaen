@@ -39,3 +39,121 @@ fn no_args_and_unknown_subcommands_are_usage_errors() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("bogus"), "错误里没点名子命令：{stderr}");
 }
+
+// ---------------------------------------------------------------------------
+// 测量 worker（daemon 的 measure 契约；D-038/D-041）
+// ---------------------------------------------------------------------------
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "khaen-measure-cli-{}-{tag}-{unique}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+/// 没有 --audible = 允许出声：退出码 3，stdout 仍然只有一行 JSON，且不写任何产物。
+#[test]
+fn measure_without_audible_is_refused_with_its_own_exit_code() {
+    let dir = temp_dir("unauthorized");
+    let output = dir.display().to_string();
+    let result = run(&[
+        "measure",
+        "--project",
+        "demo",
+        "--output-dir",
+        &output,
+        "--backend",
+        "fake",
+        "--json",
+    ]);
+    assert_eq!(result.status.code(), Some(3));
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert_eq!(
+        stdout.lines().count(),
+        1,
+        "--json 时 stdout 只许一行 JSON：{stdout}"
+    );
+    let json = khaen_measure::Json::parse(stdout.trim()).expect("stdout is JSON");
+    assert_eq!(
+        json.get("ok").and_then(khaen_measure::Json::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        json.get("error").and_then(|error| error.get_str("code")),
+        Some("E_MEASURE_AUTHORIZATION")
+    );
+    assert!(!dir.join("capture").exists(), "拒绝时不许写采集");
+    assert!(!dir.join("tool-receipt.json").exists(), "拒绝时不许写回执");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// fake 后端的一整轮测量：退出 0、stdout 一行 JSON、capture/ch0.wav + 回执按契约落盘。
+#[test]
+fn fake_measure_writes_the_daemon_contract_files_and_one_json_line() {
+    let dir = temp_dir("fake");
+    let output = dir.display().to_string();
+    let result = run(&[
+        "measure",
+        "--project",
+        "demo",
+        "--output-dir",
+        &output,
+        "--audible",
+        "--backend",
+        "fake",
+        "--channels",
+        "0",
+        "--sweep-seconds",
+        "0.1",
+        "--pre-seconds",
+        "0.1",
+        "--post-seconds",
+        "0.1",
+        "--json",
+    ]);
+    assert_eq!(
+        result.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert_eq!(
+        stdout.lines().count(),
+        1,
+        "--json 时 stdout 只许一行：{stdout}"
+    );
+    let json = khaen_measure::Json::parse(stdout.trim()).expect("stdout is JSON");
+    assert_eq!(
+        json.get("ok").and_then(khaen_measure::Json::as_bool),
+        Some(true)
+    );
+    assert_eq!(json.get_str("backend"), Some("fake"));
+    assert_eq!(
+        json.get("simulated").and_then(khaen_measure::Json::as_bool),
+        Some(true)
+    );
+    let capture = dir.join("capture").join("ch0.wav");
+    assert!(capture.is_file(), "capture/ch0.wav 没写出来");
+    let receipt = dir.join("tool-receipt.json");
+    assert!(receipt.is_file(), "tool-receipt.json 没写出来");
+    let receipt_text = std::fs::read_to_string(&receipt).expect("read receipt");
+    let receipt = khaen_measure::Json::parse(&receipt_text).expect("receipt is JSON");
+    assert_eq!(
+        receipt.get_str("schema"),
+        Some("khaen-measure-tool-receipt/v1")
+    );
+    assert!(receipt.get_arr("captures").expect("captures").len() == 1);
+    // 日志走 stderr，不污染 stdout 的那一行 JSON。
+    assert!(
+        !String::from_utf8_lossy(&result.stderr).is_empty(),
+        "日志应当走 stderr"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

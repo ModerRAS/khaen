@@ -6,7 +6,8 @@
 >
 > 本文只写**代码里真实存在**的行为：每条命令都注明「真的做了什么」，以及「拿不到时怎么报」。
 > 本机（Windows 开发机）验过的：参数解析、帮助、`dev list`、`dev sound` 的两条路（转发 / 兜底）、
-> 隐藏子命令 `measure-worker` 的识别与参数逐字透传（不发声、不碰设备）。
+> 隐藏子命令 `measure-worker` 的识别与 `measure` 子命令的产物链（fake 后端全链 + 没有 ALSA 时
+> 如实失败的负向用例；**真机出声测量是 NOT_RUN**）。
 > **设备上（N150）的实测是 NOT_RUN**：本机没有 rt-host 控制 socket，也没有 ALSA。
 > 谁在机器上保证这些规则不被绕过，见 §7。
 
@@ -186,7 +187,7 @@ D-040 的目标是「现有测试/实验工具**全部**收进 `khaen dev <name>
 **核对结论：截至本文，测试工具没有全部收进 `khaen dev`——只有 `sound` 是半可用（§3.2），
 其余 6 个是纯占位（4）。**
 
-## 4. 隐藏子命令（D-041）：`khaen measure-worker` —— 已接好，等真实测量实现
+## 4. 隐藏子命令（D-041）：`khaen measure-worker` —— 已实现真实测量（只录，不判）
 
 D-041 定的是「同一个 `khaen` 二进制，多角色」：
 
@@ -196,38 +197,78 @@ D-041 定的是「同一个 `khaen` 二进制，多角色」：
    `<bin>/khaen measure-worker measure --project <id> --output-dir <dir> --audible … --json` →
    等退出 → 启回 rt-host（`plan_watch` 重推方案）→ 校验产物 sha256 → 写 job 记录；
 3. **worker 是隐藏子命令**：**不出现在 `khaen --help` 的产品命令表里**，也不在 `khaen dev`
-   下（不面向用户手动调用）；它打开 ALSA、播预生成扫频、录回、写 WAV + 元数据 + sha256、
-   按 JSONL 报进度、用退出码表达结果；
+   下（不面向用户手动调用）；它独占 ALSA、播预生成扫频、录回、写逐通道 WAV + 回执（元数据 +
+   sha256）、用退出码表达结果，`--json` 时 stdout 只留一行 JSON 结果；
 4. 两者只通过**命令行参数、输出文件、退出码、JSON 报告**通信，不共享内存、不额外开 socket。
 
-**代码现状（2026-12-13）**：
+**代码现状（2026-12-13，已实现）**：
 
-- `khaen measure-worker <参数…>` **已存在**：`crates/cli/src/args.rs` 把 argv **原样**交给
-  `khaen_measure::cli`（`crates/measure-tool/src/cli.rs`，与旧 `khaen-measure` 可执行同一份
-  实现），因此参数、输出、退出码与 `khaen-measure` **逐字一致**；CLI 不重新解析测量参数，
-  也不复制判定逻辑。`khaen --help` 里不列它（`crates/cli/src/help.rs` 的测试盯着这一点）。
-- daemon 侧（`crates/daemon/src/calibration/measure_tool.rs`）默认程序已改成**同目录的
-  `khaen`**（取不到时退回 PATH 里的 `khaen`）+ 子命令 `measure-worker`；实际拼出来的是
-  `khaen measure-worker measure --project … --output-dir … --audible … --json`。
-  `KHAEN_CAL_MEASURE_PROGRAM` **显式覆盖仍然有效**：此时按旧用法处理，**不加**子命令
-  （兼容老部署、把工具装到别处、以及测试脚本）。程序找不到时的错误信息点名发布件的真实
-  形状 `<bin>/khaen measure-worker`，不再让人去装已经不再分发的 `khaen-measure`。
-  `KHAEN_CAL_MEASURE_TOOL=fake` 仍只给测试用，`KHAEN_CAL_MEASURE_RT_HOST_UNIT` 仍可覆盖
-  停/启的 systemd 单元，调用前后由 daemon 停/启 rt-host。
-- 发布件仍然是**恰好三个可执行**（§1、§7）：worker 是 `khaen` 的第二个角色，不是第 4 个
-  二进制；`khaen-measure` 的 bin 仍只存在于工作区构建里。
+- `measure` 子命令落在 `crates/measure-tool/src/measure.rs`（`khaen_measure::cli` 的第五个
+  子命令，与旧 `khaen-measure` 可执行同一份实现）。`khaen measure-worker <参数…>` 仍把 argv
+  **原样**交给它，所以 `khaen measure-worker measure …` 就是 daemon 真正调到的那条命令；
+  `khaen --help` 里不列 `measure-worker`（`crates/cli/src/help.rs` 的测试盯着这一点）。
+- daemon 侧（`crates/daemon/src/calibration/measure_tool.rs`）默认程序是**同目录的 `khaen`**
+  加子命令 `measure-worker`；`KHAEN_CAL_MEASURE_PROGRAM` 显式覆盖仍按旧用法（**不加**子命令）。
+  `KHAEN_CAL_MEASURE_TOOL=fake` 仍只给 daemon 的测试用，`KHAEN_CAL_MEASURE_RT_HOST_UNIT` 仍可
+  覆盖停/启的 systemd 单元，调用前后由 daemon 停/启 rt-host。
+- 发布件仍然是**恰好三个可执行**（§1、§7）：worker 是 `khaen` 的第二个角色，不是第 4 个二进制。
 
-**还没打通的一段（如实写，不许在文档里假装能测）：** daemon 调的是 `measure` 子命令，并要求
-工具写 `capture/ch<ch>.wav` + `tool-receipt.json` 回执；而 `khaen-measure` 只有 `plan` /
-`gate` / `snapshot` / `run`，没有 `measure` 子命令、也不写回执；它的真测量出口还要 spawn
-`khaen-sound`（也不在发布件里）。所以**发布件设备上「开始校准」目前仍会失败**
-（`E_MEASURE_TOOL`），只是失败位置从「找不到程序」变成「worker 收到未知子命令（退出码 2）」。
-要让设备真的能测，还需要裁决两件事：① worker 的参数契约与产物契约（回执 + 逐通道 WAV；
-D-041 正文写的是 `--config/--out/--points`，与 daemon 现在这套 `--project/--output-dir` 不是
-同一形状）；② 直接 ALSA 的播放 + 采集实现（按 D-039 不得经过 `khaen-sound`）。这不是配置
-问题，也不是接线问题。
+**参数表**（`khaen-measure measure --help` 是权威列表；daemon 只会传前 6 行那几个）：
 
-实现之后要守的约定：不列进 `khaen --help`、只由 daemon 编排调用、独占 ALSA、退出码表达结果。
+| 参数 | 语义 | 缺省 |
+| --- | --- | --- |
+| `--project ID` | 工程 id（写进回执） | **必填** |
+| `--output-dir DIR` | 输出目录；**必须已存在**（daemon 建 `<project>/measurement`），worker 只往里写 | **必填** |
+| `--audible` | 可闻扫频授权（P08） | **必填**；缺了退出码 3，不写任何文件、不出声 |
+| `--channels 0,2` | 要测的播放通道，每通道一次独立会话 | `0` |
+| `--level-dbfs -30` | 驱动电平（dBFS，允许 −60..=−1） | `−30`（声学口径） |
+| `--sample-rate-hz 48000` | 采样率 | `48000`；只支持 48000/96000 |
+| `--sweep-seconds` / `--repeats` / `--pre-seconds` / `--post-seconds` | 扫频时长、遍数、前/后静音 | `5.0` / `3` / `1.5` / `1.5`（rt-host 校准常量） |
+| `--playback-device` / `--capture-device` | ALSA 设备名 | `$KHAEN_ALSA_DEVICE` → `default`；`$KHAEN_UMIK_DEVICE` → `hw:0,0`（与 rt-host 当前用的那对一致） |
+| `--playback-channels` / `--capture-channels` | 播放宽度 / 采集读块通道数 | `$KHAEN_OUTPUT_CHANNELS`/`$KHAEN_CHANNELS` → 2（仍被抬到 ≥ max(channel)+1）；`$KHAEN_CAL_CAPTURE_CHANNELS` → 2 |
+| `--backend alsa\|fake` | `alsa` = 真设备；`fake` = 合成采集（只给单测） | `alsa` |
+| `--json` | stdout 只留一行 JSON（其余日志走 stderr） | 无 |
+
+**产物（daemon 只认文件，逐字节校验）**：
+
+- `capture/ch<ch>.wav`：每通道 24-bit PCM WAV，采样率 = `--sample-rate-hz`，通道数 = 采集设备
+  宽度（daemon 的 RIFF 解析器只接受 1..=8 通道；单文件 ≤64 MiB、总计 ≤256 MiB）；
+- `tool-receipt.json`（schema `khaen-measure-tool-receipt/v1`）：`tool` / `tool_version` /
+  `recorded_unix` / `audible` / `project` / `sample_rate_hz`，以及每份采集的 `channel` /
+  `path`（绝对路径，必须落在 `--output-dir` 内）/ `sha256` / `bytes` / `sample_rate_hz` /
+  `channels` / `frames` / `recorded_unix`。daemon 会重算每份 WAV 的 sha256、解析 RIFF 头，
+  任何不一致都按 `E_MEASURE_CAPTURE` 失败——所以这些字段必须写成 JSON **整数**（写成 `3.0`
+  会被 daemon 的 `as_u64` 读成 null）。
+- 回执里另有 `backend` / `simulated` / `devices` / `sweep` / `quality_gate` / `warnings`
+  （daemon 忽略未知键；这些是给人排障用的）。
+
+**真实路径怎么走（不经过 `khaen-sound`，D-039）**：复用 khaen-calibration 的
+`SweepConfig` / `SweepPlayer` / `TimelinePlaybackSource` 渲染该通道的对数扫频（20 Hz–20 kHz、
+fade、前后静音、峰值门），`ToolsEngine` 用 `arecord` + `aplay` 以 S24_3LE 打开
+`--playback-device` / `--capture-device`（采集先起、settle 1200 ms、逐通道一次会话），采回的
+设备字节原样写成 WAV。独占靠「daemon 先停 rt-host + 直接打开 `hw:` 设备」；设备名配成
+`default` / `plughw:` 这类 plugin 时，回执与 JSON 的 `warnings` 会点出排他性不再由 worker 保证。
+本机（Windows）没有 ALSA：真路径会如实失败（`E_MEASURE_DEVICE`，退出码 4），不会退化成假测量。
+
+**质量门（如实标注：没做就不写做了）**：worker 只录——不做 IR 提取、不做 SNR/削波/onset 门、
+不做白噪声电平校准。回执与 JSON 里是 `"quality_gate": {"performed": false, "reason": …}`；
+daemon 的 measure-only report 也仍然是 `verdict: null`（它本来就不判 PASS）。
+
+**`fake` 后端（只给单测）**：`--backend fake` 走 khaen-calibration 的 `FakeEngine` 合成采集，
+与真路径共用同一条「采集字节 → WAV → 回执」链路；回执与 JSON 标 `"backend": "fake"`、
+`"simulated": true`，不会被当成真设备测量。生产配置里不该出现它。
+
+**退出码与稳定码**（daemon 只看退出码，非 0 时把 stderr 当失败原因）：
+
+- `0` 成功；`2` 用法/配置错误（目录不存在、通道越界、采样率不支持…）；`3` 缺少
+  `--audible` 授权；`4` 设备或运行错误（`1` 不由 `measure` 产生，见 §5）；
+- 稳定码：`E_MEASURE_USAGE` / `E_MEASURE_AUTHORIZATION` / `E_MEASURE_OUTPUT_DIR` /
+  `E_MEASURE_OUTPUT_NOT_WRITABLE` / `E_MEASURE_CHANNEL` / `E_MEASURE_DEVICE` /
+  `E_MEASURE_CAPTURE_INCOMPLETE` / `E_MEASURE_RECEIPT`（stderr 形如
+  `E_MEASURE_DEVICE: …`）。
+
+**NOT_RUN**：真机出声测量（要授权窗口，还要先停 rt-host 让出设备）。本机只验证了 fake 后端的
+整条产物链（WAV + 回执 + daemon 口径的 sha256/RIFF 校验）与「没有 ALSA 时如实失败」的负向用例。
 
 ## 5. 退出码
 
@@ -243,8 +284,9 @@ D-041 正文写的是 `--config/--out/--points`，与 daemon 现在这套 `--pro
 
 转发路径下 `dev sound` 的退出码来自旧工具（0/2/3 …），CLI 原样返回，不改写。
 
-隐藏子命令 `khaen measure-worker` 同样**不改写**退出码：原样返回 `khaen-measure` 的取值
-（0 全部通过 / 1 有失败组 / 2 用法或配置错误 / 3 被闸门拒绝 / 4 运行错误）。daemon 只按
+隐藏子命令 `khaen measure-worker` 同样**不改写**退出码：原样返回 `khaen-measure` 的取值。
+`measure` 子命令用 0 / 2 / 3 / 4（0 成功 / 2 用法或配置错误 / 3 缺少 `--audible` 授权 /
+4 设备或运行错误，见 §4），其余子命令沿用 0 / 1 / 2 / 3 / 4（1 = 有失败组）。daemon 只按
 0 / 非 0 判成败，非 0 时把 worker 的 stderr 作为失败原因写进 job error（不伪造测量数据）。
 
 `rt-check`（工作区工具，不是 `khaen` 的子命令）：0=PASS / 1=检查失败 / 2=用法或 IO 错误 / 3=尚未实现。
@@ -261,6 +303,8 @@ D-041 正文写的是 `--config/--out/--points`，与 daemon 现在这套 `--pro
 | `KHAEN_CAL_MEASURE_PROGRAM` | daemon 的测量**程序**覆盖（§4）；显式设置时**不加** `measure-worker` 子命令（旧用法） | 未设置 = 同目录 `khaen` + 子命令 `measure-worker` |
 | `KHAEN_CAL_MEASURE_TOOL` | daemon 的测量适配器选择（`external` / `fake`） | `external` |
 | `KHAEN_CAL_MEASURE_RT_HOST_UNIT` | 测量前后由 daemon 停/启的 systemd 单元（`off`=不管理） | `khaen-rt-host` |
+| `KHAEN_MEASURE_BACKEND` | `measure` worker 的后端缺省（`alsa` / `fake`；`fake` 只给单测，见 §4） | `alsa` |
+| `KHAEN_ALSA_DEVICE` / `KHAEN_UMIK_DEVICE` / `KHAEN_CAL_CAPTURE_CHANNELS` / `KHAEN_OUTPUT_CHANNELS` | `measure` worker 的设备与通道宽度缺省（与 rt-host 当前用的那对一致，见 §4） | `default` / `hw:0,0` / `2` / `2` |
 
 ## 7. 机器检查（断言）：谁保证 §1 与 §3.2 不靠自觉
 
@@ -324,9 +368,10 @@ sudo touch /opt/khaen/current/bin/khaen-sound
 
 - `khaen dev` 下除 `sound` 外的 6 个工具仍是占位（4）；`sound` 里的播放/测量类子命令在没有
   `khaen-sound` 二进制时也是 4（只有 `gate` / `inspect` 有库兜底）。
-- `khaen measure-worker` 已接好（隐藏子命令，argv 原样交给 `khaen-measure` 的库入口）；但它的
-  **真实测量契约**（`measure` 子命令 + `tool-receipt.json`）与直接 ALSA 的播放/采集实现都还没
-  落地，所以发布件设备上的测量 job 仍会失败（`E_MEASURE_TOOL`，§4）。`khaen measure` 仍是占位。
+- `khaen measure-worker measure` 已实现（`measure` 子命令 + `capture/ch<ch>.wav` +
+  `tool-receipt.json`，复用 khaen-calibration 的扫频/采集引擎，见 §4）；但**真机出声测量是
+  NOT_RUN**（要授权窗口并先停 rt-host），本机只跑了 fake 后端全链与「没有 ALSA 时如实失败」。
+  `khaen measure` 产品命令仍是占位。
 - D-040 正文里点名的 `info` 子命令没有单独实现：同类信息现在由 `khaen status` / `khaen doctor` 提供；
   是否需要 `info` 这个名字另行决定。
 - 产品命令 `project` / `measure` / `solve` / `apply` 仍是占位（4）。
