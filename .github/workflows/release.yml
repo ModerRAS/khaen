@@ -121,7 +121,7 @@ jobs:
             done
             # 只装产品需要的部署件：closed-loop-verdict.sh 依赖已不再随包发布的
             # khaen-closed-loop-run（T98-02 收口，D-040），装进去就是一条必然失败的命令。
-            cp deploy/install.sh deploy/rollback.sh deploy/smoke-test.sh deploy/build-release.sh deploy/verify-deploy.sh deploy/khaen-daemon.service deploy/khaen-rt-host.service deploy/daemon.env.example deploy/rt-host.env.example deploy/khaen-ptp-slave@.service "dist/${stage}/deploy/"
+            cp deploy/install.sh deploy/rollback.sh deploy/smoke-test.sh deploy/build-release.sh deploy/verify-deploy.sh deploy/install-and-verify.sh deploy/khaen-daemon.service deploy/khaen-rt-host.service deploy/daemon.env.example deploy/rt-host.env.example deploy/khaen-ptp-slave@.service "dist/${stage}/deploy/"
             cp -r deploy/linuxptp "dist/${stage}/deploy/"
             cp docs/CLOSED-LOOP.md docs/PTP.md docs/CLI.md docs/DEPLOY-GATE.md "dist/${stage}/docs/"
             cat > "dist/${stage}/BUILD" <<EOF

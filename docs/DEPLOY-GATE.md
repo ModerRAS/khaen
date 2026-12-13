@@ -13,7 +13,7 @@
 | 段 | 什么时候跑 | 跑在哪 | 入口 |
 | --- | --- | --- | --- |
 | 第 1 段 · 装机前 | 发版/装机**之前** | CI + 本地工作站 | `check` / `webui` / `WebUI 浏览器 E2E` 三个 CI job + `deploy/build-release.sh` + `deploy/smoke-test.sh` |
-| 第 2 段 · 装机后 · 设备侧 | 装机**之后**、宣布可用之前 | **工作站**，通过 ssh + curl 打设备 | `deploy/verify-deploy.sh` |
+| 第 2 段 · 装机后 · 设备侧 | 装机**之后**、宣布可用之前 | **工作站**，通过 ssh + curl 打设备 | `deploy/install-and-verify.sh`（装机编排，最后调用 `deploy/verify-deploy.sh`） |
 | 第 3 段 · 装机后 · 浏览器侧 | 同上，跑在设备上 | 工作站上的真实浏览器（Playwright），`BASE_URL` 指向设备 | `e2e/tests/device-smoke.spec.ts`（`npm run test:device`） |
 
 三段是**互补**的，不是备选：第 1 段证明「放进去的东西对」，第 2 段证明「设备上跑的是这个东西」，
@@ -73,6 +73,45 @@ BASE_URL=http://192.168.63.222 KHAEN_DEPLOY_PASSWORD='<设备管理员密码>' n
 
 这一层**没有 globalSetup**（不会起本地临时栈），`testMatch` 只收 `device-smoke.spec.ts`，单 worker 串行。
 没有设备凭据时 5 条用例全部 **skip**——那不是通过，是「没验收」。
+
+### 3.4 一条命令装机 + 第 2 段验收（工作站执行，推荐）
+
+`deploy/install-and-verify.sh` 按固定顺序把「装机」做完：**任一步失败即停**（不放宽、不尽力而为），
+最后一步调用第 2 段门禁 `deploy/verify-deploy.sh` 并**透传它的退出码**。
+
+```bash
+# 可选：给了密码才能读 /api/status 的恢复状态；不给则回退设备侧 python3 读控制 socket
+export KHAEN_DEPLOY_PASSWORD='<设备管理员密码>'
+bash deploy/install-and-verify.sh \
+  --release ./dist/khaen-0.2.19-linux-x86_64.tar.gz \
+  --ssh root@192.168.63.222 \
+  --base-url http://192.168.63.222 \
+  --expect 0.2.19
+```
+
+| 步骤 | 做什么 | 失败即停的理由（全部是实测踩过的坑） |
+| --- | --- | --- |
+| 1 预检 | tar 可读；有 `<tar>.sha256` 先校验；解包到临时目录（幂等：先清旧的同名目录）；读 manifest；断言 `deploy/install.sh` 与三个可执行都在 | 手工装机踩过「没解包就调 install.sh」（路径不存在）和「解包目录与 tar 包路径混用」（2026-12-13） |
+| 2 上传 | 一次 `scp` 把包 + sha 传到设备 `/tmp` | 设备 sshd 短时间多次连接会瞬时断连，远程命令必须合并 |
+| 3 设备校验 | 设备上 `sha256sum -c`，不符即停 | 半传/传错包不许继续 |
+| 4 安装 | `bash <设备解包目录>/deploy/install.sh <设备 /tmp 下的 tar>` | install.sh 自己再校验 manifest/BUILD/三可执行，失败在切换 `current` 前中止 |
+| 5 重启 rt-host | `systemctl restart khaen-rt-host`（除非 `--no-restart-rt-host`） | install.sh 只重启 khaen-daemon，**数据面换版后仍是旧进程**（2026-11-26 踩过；`verify-deploy.sh` 第 3 项就是抓这个） |
+| 6 等就绪 | 轮询 `/healthz` 到 2xx 且 `version` == 期望（超时 60 s） | 「装了新 daemon、HTTP 还是旧版本」不靠猜 |
+| 7 等静音恢复 | 读 `GET /api/status`（要密码）等 `restore_state` 到终态，或设备侧 `python3` 读控制 socket 等 `mute=false`（超时 30 s）；`blocked` 打印 `blocked_reason` 并如实说「引擎是安全的、但没恢复出声」 | rt-host 每次启动都 fail-closed 静音；0.2.18+ 的 T42 看门狗要等方案重推完成才按用户持久意图恢复，**不等就会以为装机坏了**（2026-12-13 手工装机两次） |
+| 8 门禁 | 调同目录 `verify-deploy.sh`，透传退出码 | 装机后验收就是第 2 段门禁，不许跳过 |
+
+纪律与开关：
+
+- **退出码**：`0` 全过（可能有 SKIP）；`1` 有 FAIL；`2` 参数/依赖/前置问题（含 verify-deploy 自己报 2）。
+- `--dry-run`：只做本地预检并打印将要执行的命令，**不连设备**；`--self-test`：不连设备，
+  64 条断言（参数/退出码、JSON 标量提取、静音状态分类、安装脚本生成、`--expect` 不一致、
+  官方 sha 校验、dry-run 零远程调用、假设备端到端编排与门禁退出码透传等），可进 CI。
+- `--no-restart-rt-host`：步骤 5、7 判 **SKIP**（不是通过）——换版后不重启 rt-host，跑的还是旧二进制。
+- **远程连接预算**：scp 1 次 + ssh 至多 2 次（步骤 3-5 合并成 1 次 ssh；无密码时步骤 7 再用 1 次）；
+  `verify-deploy.sh` 自身的连接另计。
+- **安装阶段不自动重试**：中途断连会让「到底装没装」不确定，且 install.sh 对同名 release 目录
+  会拒绝覆盖（设计如此）；失败就如实报错并停，先上设备核对 `/opt/khaen/current`。
+- 同版本重装会被 install.sh 拒绝（设计如此）；要换回去用 `deploy/rollback.sh`。
 
 ## 4. `deploy/verify-deploy.sh` 的检查项与退出码
 
@@ -173,12 +212,17 @@ BASE_URL=http://192.168.63.222 KHAEN_DEPLOY_PASSWORD='<设备管理员密码>' n
 | 对 N150（192.168.63.222）的实际执行（2026-12-13，只读；`--release` 用设备上 0.2.15 发布件的 manifest 副本，无 `KHAEN_DEPLOY_PASSWORD`） | **实测**：脚本修 A/B/C/D 之后 **PASS 16 / FAIL 0 / SKIP 1 / WARN 0**，`DEPLOY GATE: PASS`；唯一 SKIP 是第 7 项写路径（没给管理员密码） |
 | 设备侧「瞬时断连 → 重试后恢复」真实一轮 | **NOT_RUN**（不可按需复现，且不许扰动设备）：重试用 `PATH` 注入的假 ssh 验证（前两次返回 255「Connection closed」，第三次转到真 ssh → 门禁照常全绿） |
 | 游离进程 WARN 的真实样本 | **NOT_RUN**：设备当前没有游离进程（重启后已消失），造一个就等于写设备状态；该过滤逻辑由 `--self-test` 的回归样本覆盖 |
+| `deploy/install-and-verify.sh` 语法（`bash -n`） | **实测** 通过（2026-12-13） |
+| `install-and-verify.sh --self-test`（64 条断言：参数/退出码、JSON 标量提取、静音状态分类、安装脚本生成、官方 sha 校验、dry-run 零远程调用、假设备端到端与门禁退出码透传） | **实测** 通过 |
+| `install-and-verify.sh --dry-run` 对 0.2.19 发布件（预检 version=0.2.19、官方 sha 校验通过；步骤 2-8 只打印命令；退出码 0） | **实测** 通过 |
+| 假设备端到端（PATH 注入假 ssh/scp/curl + 假 verify-deploy）：PASS / blocked / failed / install 失败 / 登录 401 / scp 失败 / `--no-restart-rt-host` | **实测** 通过（不是真机；验证的是步骤编排与判定，不验证设备行为） |
+| `install-and-verify.sh` 对 N150 的真机执行（真装 0.2.19、真重启 rt-host、真等静音恢复） | **NOT_RUN**：本轮只做 dry-run / self-test；真机由 lead 和用户在下一次部署窗口执行 |
 
 ## 9. 关联
 
 - 决策：D-042（本门禁）、D-031（UI 几何判据）、D-033（写路径发版证据）、D-040（三二进制）、
   D-008（不编数值）、D-030（软件总音量）、D-032（不新增 Python）
-- 脚本：`deploy/verify-deploy.sh`、`deploy/smoke-test.sh`、`deploy/install.sh`、`deploy/build-release.sh`、`deploy/rollback.sh`
+- 脚本：`deploy/install-and-verify.sh`（装机编排）、`deploy/verify-deploy.sh`、`deploy/smoke-test.sh`、`deploy/install.sh`、`deploy/build-release.sh`、`deploy/rollback.sh`
 - 浏览器：`e2e/tests/device-smoke.spec.ts`、`e2e/playwright.device.config.ts`、`e2e/README.md`
 - 部署说明：`docs/DEPLOY.md`；CLI 口径：`docs/CLI.md`
 
