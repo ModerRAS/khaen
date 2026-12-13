@@ -312,6 +312,11 @@ jobs:
       - name: Run E2E
         working-directory: e2e
         run: bash scripts/e2e.sh
+      # 四步校准第 4 步「对比」的 mock 用例（自带 mock-auth-server + vite dev，端口 8941/8942），
+      # 不并在 scripts/e2e.sh 的默认栈里（它要真 daemon），单独跑一条。
+      - name: Run E2E (calibration compare step, mock backend)
+        working-directory: e2e
+        run: npx playwright test --config=playwright.compare.config.ts tests/compare-step.spec.ts
       - name: Upload Playwright report on failure
         if: failure()
         uses: actions/upload-artifact@v4

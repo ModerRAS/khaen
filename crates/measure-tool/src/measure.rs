@@ -1330,6 +1330,10 @@ mod tests {
         }
     }
 
+    /// 只在 Windows 的「没有 ALSA 必须如实失败」用例里用；Linux 上那个用例被编译掉，
+    /// 这个 helper 也要一起编译掉，否则 CI 的 `clippy -D warnings` 会报 dead_code
+    /// （2026-12-13 CI 实测：本机 Windows 绿、Linux 红）。
+    #[cfg(target_os = "windows")]
     fn replace_backend(args: &mut [String], backend: &str) {
         let index = args
             .iter()
