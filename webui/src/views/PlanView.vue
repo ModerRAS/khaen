@@ -5,7 +5,7 @@
  * 只回答「用哪一套方案」，不展示声道结构（那是「设备与映射 / 通道属性」的事）。
  * 数据：GET /api/status.plan（当前生效方案）+ GET /api/plan/history（历史版本）。
  * 写入：上传（POST /api/plan/upload）与回滚（POST /api/rollback + POST /api/commit 两阶段）已接入；
- * 下载无 daemon 端点（`grep .route("/api/plan"` 只有 upload/history/inspect）→ 按钮禁用 + tooltip。
+ * 下载走 GET /api/plan/{sha256}（T284：字节原样落盘，不改后缀/mime）；只有拿不到 sha 时按钮才禁用。
  * 每次写完都回读 /api/status.plan 与 /api/plan/history，界面只渲染回读值。
  */
 import { computed, onMounted, ref } from 'vue'
