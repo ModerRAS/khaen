@@ -798,16 +798,25 @@ fn cmd_music_ab(args: &[String]) -> i32 {
 }
 
 /// 模型误差：实测录音 vs 按 plant 预测的麦克风信号，逐带给增益/相位/相干（只读文件）。
+///
+/// 2026-12-13 重做：先用包络互相关自动对齐（写入偏移与置信度）、再拟合全局复数
+/// 增益 g（实测 ≈ g·预测），逐带误差报的是「除掉对齐与 g 之后」的残留；SNR 距本底
+/// 不足 --min-snr 的带标不可用、不进结论，也不参与 g 的拟合。
 fn cmd_modelerr(args: &[String]) -> i32 {
     let (Some(wav), Some(rec), Some(plants)) = (
         opt(args, "--wav"),
         opt(args, "--rec"),
         opt(args, "--plants"),
     ) else {
-        eprintln!("用法: khaen-sound modelerr --wav <22ch播放文件> --rec <umik.raw> --plants <DIR> [--rec-skip 1.0]");
+        eprintln!("用法: khaen-sound modelerr --wav <22ch播放文件> --rec <umik.raw> --plants <DIR> [--rec-skip 1.0] [--max-lag 0.25] [--min-snr 20]");
         return 2;
     };
     let skip = opt_f64(args, "--rec-skip", 1.0);
+    let cfg = khaen_sound_lab::bands::ModelErrConfig {
+        fs: 48_000.0,
+        max_lag_s: opt_f64(args, "--max-lag", 0.25),
+        min_snr_db: opt_f64(args, "--min-snr", 20.0),
+    };
     let chs = match khaen_sound_lab::io::read_wav24_multi(std::path::Path::new(wav)) {
         Ok(v) => v,
         Err(e) => {
@@ -848,18 +857,72 @@ fn cmd_modelerr(args: &[String]) -> i32 {
     };
     let sk = ((skip * 48_000.0) as usize).min(r.len());
     r = r[sk..].to_vec();
-    let rows = khaen_sound_lab::bands::model_error(&drives, &ps, &r, 48_000.0);
+    let rep = khaen_sound_lab::bands::model_error(&drives, &ps, &r, &cfg);
+    if rep.rows.is_empty() {
+        eprintln!(
+            "录音只剩 {} 采样，做不了模型误差（至少需要两倍分析窗 {:.0} ms）",
+            r.len(),
+            khaen_sound_lab::bands::MODEL_WIN_S * 1e3
+        );
+        return 3;
+    }
     println!(
-        "{:>7} {:>12} {:>12} {:>10}",
-        "带Hz", "增益误差dB", "相位误差°", "相干"
+        "对齐: 偏移 {:+.0} 样本 ({:+.2} ms)  粗相关 {:.2}  次峰/主峰 {:.2}",
+        rep.lag_samples, rep.lag_ms, rep.lag_corr, rep.lag_ambiguity
     );
-    for x in rows {
+    if rep.lag_ambiguity > 0.9 {
         println!(
-            "{:>7.0} {:>12.1} {:>12.1} {:>10.2}",
-            x.center_hz, x.gain_err_db, x.phase_err_deg, x.coherence
+            "  注意: 次峰/主峰 {:.2} 接近 1，偏移可能有歧义（周期性内容/录音太短/SNR 不够），先确认对齐再看误差",
+            rep.lag_ambiguity
         );
     }
-    println!("增益误差>0 = 实测比预测响；相位误差大 = 抵消会变成反相加能量；相干低 = 模型结构不对");
+    println!(
+        "全局增益: g = {:+.2} dB（相位 {:+.1}°）—— 已从逐带误差里除掉；g 只由可用带拟合",
+        rep.gain_db, rep.gain_phase_deg
+    );
+    match rep.noise_source {
+        khaen_sound_lab::bands::NoiseFloorSource::PredSilence => println!(
+            "本底: 预测静音段 {} 帧（起播前 lead 与乐句间隙）",
+            rep.noise_frames
+        ),
+        khaen_sound_lab::bands::NoiseFloorSource::QuietDecile => println!(
+            "本底: 预测静音段不足（{} 帧），退化到实测最低十分位——偏保守",
+            rep.noise_frames
+        ),
+    }
+    println!(
+        "{:>7} {:>10} {:>10} {:>8} {:>12} {:>11} {:>7} {:>5}",
+        "带Hz", "实测dB", "本底dB", "SNRdB", "增益误差dB", "相位误差°", "相干", "可用"
+    );
+    for x in &rep.rows {
+        println!(
+            "{:>7.1} {:>10.1} {:>10.1} {:>8.1} {:>12.2} {:>11.1} {:>7.2} {:>5}",
+            x.center_hz,
+            x.level_db,
+            x.noise_db,
+            x.snr_db,
+            x.gain_err_db,
+            x.phase_err_deg,
+            x.coherence,
+            if x.usable { "是" } else { "否" }
+        );
+    }
+    let usable = rep.rows.iter().filter(|x| x.usable).count();
+    let bad: Vec<String> = rep
+        .rows
+        .iter()
+        .filter(|x| !x.usable)
+        .map(|x| format!("{:.0} Hz(SNR {:.1} dB)", x.center_hz, x.snr_db))
+        .collect();
+    println!(
+        "可用 {usable}/{} 带；SNR 门限 {:.0} dB",
+        rep.rows.len(),
+        cfg.min_snr_db
+    );
+    if !bad.is_empty() {
+        println!("不可用: {} —— 本底太近，这些带不参与结论", bad.join(", "));
+    }
+    println!("增益误差>0 = 除掉 g 后实测仍比预测响；相位误差大 = 抵消会变成反相加能量；相干低 = 模型结构不对");
     0
 }
 
