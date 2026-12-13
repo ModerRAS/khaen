@@ -63,9 +63,10 @@ use khaen_core::plan::Plan;
 use super::measure_job::{PROJECT_MEASUREMENT_DIR, PROJECT_MEASUREMENT_INDEX};
 use super::service::JOB_KIND_CALIBRATION_SOLVE;
 use super::solve_job::{
-    resolve_solve_request, solve_project, SolveJobInputs, SolveRequest, E_SOLVE_GROUP_UNKNOWN,
-    E_SOLVE_INPUT, E_SOLVE_IO, E_SOLVE_MANIFEST, E_SOLVE_MEASUREMENT, E_SOLVE_PLAN,
-    E_SOLVE_PROJECT, PLAN_FILE, SOLUTION_FILE, SOLUTION_SCHEMA,
+    resolve_solve_request, runtime_plan_channels, settle_plan_channels, solve_project,
+    SolveJobInputs, SolveRequest, E_SOLVE_GROUP_UNKNOWN, E_SOLVE_INPUT, E_SOLVE_IO,
+    E_SOLVE_MANIFEST, E_SOLVE_MEASUREMENT, E_SOLVE_PLAN, E_SOLVE_PROJECT, PLAN_FILE, SOLUTION_FILE,
+    SOLUTION_SCHEMA,
 };
 use super::targets::{groups_from_state_dir, GroupsDerivation};
 
@@ -112,7 +113,11 @@ impl SolveJobBackend {
 
     /// 解析输入成强类型请求（输入非法给求解器自己的稳定码 E_SOLVE_INPUT）。
     fn request(&self) -> Result<SolveRequest, StageFailure> {
-        resolve_solve_request(&self.inputs, &self.config.default_project)
+        let request = resolve_solve_request(&self.inputs, &self.config.default_project)
+            .map_err(|error| StageFailure::failed(error.code(), error.message().to_string()))?;
+        // 方案宽度必须等于运行期引擎通道数（见 solve_job::settle_plan_channels 的注释）：
+        // job 创建期与执行期各落定一次，执行期这次才是真正写进 plan 的宽度。
+        settle_plan_channels(request, runtime_plan_channels(&self.config.state_dir))
             .map_err(|error| StageFailure::failed(error.code(), error.message().to_string()))
     }
 
