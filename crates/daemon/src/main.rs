@@ -267,6 +267,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
+    // 用户静音意图恢复（T42）：KHAEN_MUTE_RESTORE（默认开）/ KHAEN_MUTE_RESTORE_MS（默认 1000）；
+    // 非法值启动即失败（与其它开关同样的 fail-closed 策略）；线程不读环境变量。
+    let mute_restore = match khaen_daemon::mute_restore::RestoreConfig::from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("khaen-daemon: {error}");
+            std::process::exit(2);
+        }
+    };
     // MOTU 控制面（T57）：默认跟随 crate 默认检测（/proc/asound/cards + 169.254.111.126:1280）；
     // KHAEN_MOTU_* 覆盖地址/密码/超时或显式关闭，非法值启动即失败（与 bind 同样的 fail-closed）。
     let motu_config = match MotuConfig::from_env() {
@@ -349,6 +358,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::thread::spawn(move || {
         khaen_daemon::volume::run_restore_watch(volume_state, volume_restore)
     });
+
+    // 用户静音意图恢复（T42）：rt-host 重启后 fail-closed 静音（KHAEN_START_MUTED），方案看门狗
+    // 先把方案推回去；这里等 plan_watch.in_sync 之后才按 model.json 的 desired_mute 恢复用户意图。
+    // 设备缺失/安全故障/输入未就绪时保持静音（fail-closed）并写 /api/status.mute_restore。
+    println!("khaen-daemon {}", mute_restore.line());
+    let mute_state = Arc::clone(&state);
+    std::thread::spawn(move || khaen_daemon::mute_restore::run(mute_state, mute_restore));
 
     // 校准产物（模态 EQ）现状：启动时只读一行——有没有产物、是哪次校准（session/指纹）、
     // 与当前 model.json 的配置指纹对不对得上。编译时还会再读一次（那是唯一的真相时刻）。

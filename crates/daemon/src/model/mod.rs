@@ -763,6 +763,14 @@ pub struct Model {
     /// 只在重启/引擎重启后用于把值重新下发给输出级；**不参与方案编译**（不改 graph_id / config_version）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_volume_db: Option<f32>,
+    /// 用户期望的静音开关（T42；Some(false) = 用户明确要“不静音”，Some(true) = 要静音，
+    /// None = 用户从没表过态）。
+    ///
+    /// 加法字段：老 model.json 没有它 → None（= 没有用户意图，重启后保持 rt-host 的 fail-closed
+    /// 启动静音，**不**自动解除）。它只记**用户意图**，不记“引擎因保护/设备缺失自动静音”的结果
+    /// ——两者语义不同（见 crate::mute_restore）；不参与方案编译（不改 graph_id / config_version）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_mute: Option<bool>,
 }
 
 fn default_schema() -> String {
@@ -798,6 +806,7 @@ impl Model {
             updated_at: None,
             seeded_from: None,
             master_volume_db: None,
+            desired_mute: None,
         };
         model.ensure_channels();
         model

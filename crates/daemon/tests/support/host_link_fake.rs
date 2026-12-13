@@ -200,6 +200,8 @@ struct FakeState {
     master_volume_db: Option<f64>,
     /// 假 rt-host 的用户静音（program_mute）：`mute` op 改它，status 回读它。
     program_mute: Option<bool>,
+    /// 让后续 `mute` op 一律返回业务错误（T42 恢复失败/有限重试测试用；status 读取不受影响）。
+    mute_failure: Option<(String, String)>,
     /// 假 rt-host 的生效块号（`master_volume`/`mute` 每次 +1）。
     applied_block: u64,
 }
@@ -301,6 +303,39 @@ impl FakeTransport {
         state.applied_block = 0;
     }
 
+    /// 模拟 rt-host 重启后的 fail-closed 静音（`KHAEN_START_MUTED=1`）：用户静音标志回到
+    /// true、生效块号清零；之后 `status` 回读 `mute=true`（T42 恢复路径的起点）。
+    pub fn simulate_engine_restart_muted(&self) {
+        let mut state = self.state.lock().expect("fake transport");
+        state.master_volume_db = Some(0.0);
+        state.program_mute = Some(true);
+        state.applied_block = 0;
+    }
+
+    /// 直接设置假 rt-host 自报的用户静音（不经 op）：模拟“重启后启动静音”或“用户已静音”。
+    pub fn set_program_mute(&self, mute: bool) {
+        self.state.lock().expect("fake transport").program_mute = Some(mute);
+    }
+
+    /// 让后续 `mute` op 一律返回业务错误（T42 恢复失败的有限重试测试用）。
+    pub fn fail_mute_requests(&self, code: &str, message: &str) {
+        self.state.lock().expect("fake transport").mute_failure =
+            Some((code.to_string(), message.to_string()));
+    }
+
+    /// 恢复 `mute` op 的正常回执（失败测试的收尾）。
+    pub fn clear_mute_failure(&self) {
+        self.state.lock().expect("fake transport").mute_failure = None;
+    }
+
+    /// 某个 op 被调用了几次（重试/幂等断言用）。
+    pub fn op_count(&self, op: &str) -> usize {
+        self.calls()
+            .iter()
+            .filter(|call| call.get("op").and_then(Value::as_str) == Some(op))
+            .count()
+    }
+
     /// 当前假 rt-host 自报的软件总音量（dB）。
     pub fn reported_master_volume_db(&self) -> Option<f64> {
         self.state.lock().expect("fake transport").master_volume_db
@@ -366,6 +401,14 @@ fn default_reply(op: &str, request: &Value, state: &mut FakeState) -> WireReply 
             })
         }
         "mute" => {
+            // T42：恢复失败测试注入的业务错误（status 读取走别的分支，不受影响）。
+            if let Some((code, message)) = state.mute_failure.clone() {
+                return WireReply::Failure {
+                    code: code.clone(),
+                    message: message.clone(),
+                    body: json!({ "ok": false, "error": code, "message": message }),
+                };
+            }
             let mute = request.get("mute").and_then(Value::as_bool).unwrap_or(false);
             state.program_mute = Some(mute);
             json!({

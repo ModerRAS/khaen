@@ -70,7 +70,7 @@
 ## 4. 控制面（两阶段）
 | 方法 | 路径 | 请求 | 说明 |
 |---|---|---|---|
-| POST | `/api/mute` | `{mute:bool}`（旧名 `muted` 作为别名接受） | 静音立即生效，响应带真实回执（mute/muted 均回传） |
+| POST | `/api/mute` | `{mute:bool}`（旧名 `muted` 作为别名接受） | 静音立即生效，响应带真实回执（mute/muted 均回传）+ `persisted` / `persist_reason`（用户意图是否写进 `model.json`；见 §14） |
 | POST | `/api/prepare` | `{plan_path, plan_sha256}`（**必填**，缺省视为 400） | 方案草稿 -> `{ok, engine_token, graph_id, action, budget}` |
 | POST | `/api/commit` | `{engine_token}` | 生效 -> `{ok, version, graph_id, applied_block}` |
 | POST | `/api/abort` | `{engine_token}` | 丢弃草稿 -> `{ok, aborted}` |
@@ -492,8 +492,10 @@ CueMix/控制面写入只允许 4 类用途：①切采样率；②切光口模�
   `details.value=<原值>`，message 点名字段与范围（**不静默钳制**）。
 - `db = 0`：不改变电平（输出级 bit-exact 直通）；`db <= -60`：视作静音（线性增益 0）。
 - **静音开关复用既有 `program_mute`**（等价 `POST /api/mute`，不另造状态）：`{muted:true|false}` 走
-  同一 `mute` op（rt-host 侧仍会立即打断测试音）；**静音状态不持久化** —— rt-host 的启动静音策略
-  （`KHAEN_START_MUTED`，默认静音）仍是重启后的唯一静音来源。
+  同一 `mute` op（rt-host 侧仍会立即打断测试音）。rt-host 的启动静音策略
+  （`KHAEN_START_MUTED`，默认静音）仍是重启后的**唯一 fail-closed 基线**；用户的静音**意图**
+  （T42 起）写进 `model.json` 的 `desired_mute` 加法字段，由 §14 的看门狗在方案重推完成后
+  按它恢复（设备缺失/安全故障时保持静音）。
 - **持久化**：`db` 下发成功后写进既有设置文件 `model.json` 的加法字段 `master_volume_db`
   （不新开配置文件、不改 `graph_id`/`config_version`）；daemon 的恢复看门狗（`KHAEN_VOLUME_RESTORE`，
   默认开，周期 `KHAEN_VOLUME_RESTORE_MS` 默认 2000 ms）在 rt-host 重启后按持久值重新下发（op 幂等），
@@ -524,3 +526,44 @@ daemon 的**方案看门狗**：每 `KHAEN_PLAN_WATCH_MS`（默认 1000 ms）用
 - `last_error` / `detail`：失败原因与人类可读说明。
 
 行为边界：用户 prepare/commit 事务在途、channels 热重配在飞、校准测量或测试音播放中一律**让位**；失败指数退避 1→2→4…上限 30 s 且每轮打日志；引擎离线退避 1→…→15 s 且不下发不编译；成功后 5 s 冷却（rt-host 状态按块发布，防连推两次）；旧运行期格式（采样率/块长变了）的方案报 `stale_plan` 不推。开关：`KHAEN_PLAN_WATCH=0` 关闭，`KHAEN_PLAN_WATCH_MS=<ms>` 调周期，**非法值启动即失败（退出码 2）**。
+
+## 14. 用户静音意图恢复（T42，`/api/status` 的加法字段）
+
+**痛点**：rt-host 每次（重新）启动都按 `KHAEN_START_MUTED=1` fail-closed 静音（安全设计，不变）。
+方案看门狗（`plan_watch`）1 s 内把方案推回去，但**没人恢复静音开关**——用户装新版 /
+`systemctl restart khaen-rt-host` 之后听到的是静音，要自己去网页点“取消静音”。
+
+**做法**：只持久化**用户意图**，在引擎回到预期方案之后按它恢复；用户从没表过态时保持静音。
+
+- **落盘点**：`model.json` 的加法字段 `desired_mute: bool`（`true`=用户要静音，`false`=用户要出声，
+  缺省=从没表过态）。只在两个用户入口**成功后**写入：`POST /api/mute`、`PUT /api/volume {muted}`。
+  设备保护静音、校准/测试音的内部静音**不写**这里（那是引擎的“结果”，不是“用户意图”）。
+  不改 `graph_id` / `config_version`。`model.json` 还不存在时接口回 `persisted:false` + `persist_reason`，
+  不谎报已保存。
+- **恢复时序**：`KHAEN_MUTE_RESTORE_MS`（默认 1000 ms）一轮。只有 `plan_watch.in_sync=true`
+  （引擎自报 graph 就是 daemon 最后一次成功下发的方案 = 方案重推完成）且安全门放行时，
+  才按 `desired_mute` 下发 `mute` op；期望“未静音”时核对回执的 `mute` 字段 + 块边界后的回读，
+  失败最多重试 3 次，仍失败记 `failed` 并指数退避（1→2→4…上限 30 s，不静默放弃）。
+  期望“静音”且引擎已静音时**一个请求都不发**；引擎报未静音时只补 `mute=true`（安全方向）。
+- **安全边界（硬规则：绝不强行解除静音）**：`runtime_state=faulted`（安全故障锁存）、
+  `device_state=absent`（设备不存在）、`fault` 非 null、`silent=true` 而 `mute=false`（保护静音）、
+  daemon 设备监督器 `requires_mute()` 时 → `blocked` + 原因；`runtime_state=idle/starting`、
+  `input_paused=true`、校准测量中、方案还没 in_sync → `pending`（等条件）。
+  **注意**：rt-host 的 `safe_mode` 本身包含“用户自己按的静音”（`runtime_state=muted`），
+  所以不能拿它单独当安全判据，必须按上面逐条取。
+- **`GET /api/status` 字段**（顶层，加法）：
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `desired_mute` | `bool`/`null` | 持久化的用户意图（`null` = 从没表过态，重启后保持静音） |
+| `actual_mute` | `bool`/`null` | rt-host 自报的 `mute`（与顶层 `muted` 同源；拿不到为 null） |
+| `restore_state` | string | `restored`（无待恢复）/ `pending`（等条件）/ `blocked`（安全边界，不会解除静音）/ `failed`（发过但未确认，已退避）/ `disabled`（看门狗关闭） |
+| `blocked_reason` | `string`/`null` | `blocked` / `failed` 的真实原因 |
+| `mute_restore` | object | 同一份数据 + `attempts` / `last_attempt_at` / `restored_at` / `enabled` / `interval_ms` / `detail` |
+
+**开关**：`KHAEN_MUTE_RESTORE=0` 关闭（`restore_state=disabled`），`KHAEN_MUTE_RESTORE_MS=<200..60000>`
+调周期；非法值**启动即失败（退出码 2）**。`KHAEN_RT_TARGET=process`（进程内引擎）不参与恢复：
+没有独立的 rt-host 重启可对照，`restore_state=blocked` + 原因（不会自动解除静音）。
+
+**NOT_RUN**：N150 真机验证（重启 rt-host 后自动回到未静音且无声音泄漏）需在真机上做；
+本轮只有假 rt-host 传输的自动化测试。

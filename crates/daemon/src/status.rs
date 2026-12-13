@@ -100,6 +100,10 @@ struct StatusSources<'a> {
     startup_apply: &'a Value,
     /// 引擎方案看门狗状态（T318x，`/api/status.plan_watch`）：引擎跑的是不是 model 的方案。
     plan_watch: &'a Value,
+    /// 用户期望的静音状态（T42，`model.json` 的 `desired_mute`；`None` = 用户从没表过态）。
+    desired_mute: Option<bool>,
+    /// 静音恢复看门狗状态（T42，`/api/status.mute_restore`）。
+    mute_restore: &'a Value,
 }
 
 /// 从 daemon 状态构造 `khaen-status/v1` 聚合对象（`now` 由调用方给出）。
@@ -111,6 +115,9 @@ pub(crate) fn aggregate(state: &DaemonState, now: SystemTime) -> Value {
     let startup_apply = state.startup_apply_status();
     // T318x：看门狗对“引擎跑的是不是 model 的方案”的最近一轮结论（同样是进程内状态）。
     let plan_watch = state.plan_watch_status();
+    // T42：用户期望的静音状态（持久在 model.json 的加法字段）与恢复看门狗的最近一轮结论。
+    let desired_mute = state.model().desired_mute();
+    let mute_restore = state.mute_restore_status();
     // socket status 往返（含至多一次重试）在这里发生；同步函数，调用方（handler）放到 blocking 线程池。
     let link = state.host_link().status_snapshot();
     aggregate_at(
@@ -125,6 +132,8 @@ pub(crate) fn aggregate(state: &DaemonState, now: SystemTime) -> Value {
             link: &link,
             startup_apply: &startup_apply,
             plan_watch: &plan_watch,
+            desired_mute,
+            mute_restore: &mute_restore,
         },
         now,
     )
@@ -512,6 +521,30 @@ fn aggregate_at(sources: &StatusSources<'_>, now: SystemTime) -> Value {
     let startup_apply = sources.startup_apply.clone();
     // 引擎方案看门狗（T318x，加法字段）：本进程最近一轮检查的结论，见 crates/daemon/src/plan_watch.rs。
     let plan_watch = sources.plan_watch.clone();
+    // 用户静音意图（T42，加法字段）：desired_mute 来自 model.json（用户意图），actual_mute 与
+    // 顶层 muted 同源（rt-host 自报的 mute）；恢复状态机由 crate::mute_restore 维护。
+    let desired_mute = json!(sources.desired_mute);
+    let actual_mute = state_muted.clone();
+    let mut mute_restore = sources.mute_restore.clone();
+    if let Some(object) = mute_restore.as_object_mut() {
+        object.insert("desired_mute".to_string(), desired_mute.clone());
+        object.insert("actual_mute".to_string(), actual_mute.clone());
+    }
+    let restore_state = mute_restore
+        .get("restore_state")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let blocked_reason = mute_restore
+        .get("blocked_reason")
+        .cloned()
+        .unwrap_or(Value::Null);
+    if actual_mute.is_null() {
+        insert_reason(
+            &mut reasons,
+            "actual_mute",
+            "the current rt-host status source does not report the mute state (control socket unavailable, a status file without the field, or the in-process target): no value is fabricated",
+        );
+    }
 
     json!({
         "ok": true,
@@ -528,6 +561,13 @@ fn aggregate_at(sources: &StatusSources<'_>, now: SystemTime) -> Value {
         // 引擎方案看门狗（T318x，加法字段）：in_sync=true 表示引擎此刻跑的正是 daemon 最后一次
         // 成功下发的方案；phase=offline/deferred/failed 时 detail 里有真实原因（不编状态）。
         "plan_watch": plan_watch,
+        // 用户静音意图（T42，加法字段）：顶层四个字段是合同/验收直接读的名字；同一份数据也在
+        // mute_restore 对象里（含 attempts/last_attempt_at/restored_at/detail/enabled/interval_ms）。
+        "desired_mute": desired_mute,
+        "actual_mute": actual_mute,
+        "restore_state": restore_state,
+        "blocked_reason": blocked_reason,
+        "mute_restore": mute_restore,
         "host_link": {
             "connected": connected,
             "mode": mode,
@@ -809,6 +849,8 @@ pub(crate) fn internal_failure_body(state: &DaemonState, message: &str) -> Value
     };
     let startup_apply = state.startup_apply_status();
     let plan_watch = state.plan_watch_status();
+    let desired_mute = state.model().desired_mute();
+    let mute_restore = state.mute_restore_status();
     aggregate_at(
         &StatusSources {
             bind: state.bind(),
@@ -821,6 +863,8 @@ pub(crate) fn internal_failure_body(state: &DaemonState, message: &str) -> Value
             link: &link,
             startup_apply: &startup_apply,
             plan_watch: &plan_watch,
+            desired_mute,
+            mute_restore: &mute_restore,
         },
         SystemTime::now(),
     )
@@ -1856,6 +1900,8 @@ mod tests {
                 link,
                 startup_apply: &startup_apply,
                 plan_watch: &plan_watch,
+                desired_mute: None,
+                mute_restore: &crate::mute_restore::RestoreStatus::not_started().to_json(),
             },
             now,
         )
@@ -2114,14 +2160,19 @@ mod tests {
         // 顶层字段集：PLAN §4.4 的 12 个必备字段 + 合同 §3 的加法别名
         // （ok/muted/safe/reconfigure，见 docs/API.md §3 与 v1.1/v1.2 变更记录）。
         let expected: Vec<String> = [
+            "actual_mute",
+            "blocked_reason",
             "calibration",
             "daemon",
+            "desired_mute",
             "device",
             "fault",
             "format",
             "host_link",
             "input",
             "mode",
+            // T42：用户静音意图与恢复状态（顶层四个字段 + 同一份数据的 mute_restore 对象）。
+            "mute_restore",
             "muted",
             "not_wired",
             "ok",
@@ -2133,6 +2184,7 @@ mod tests {
             "readback",
             "reasons",
             "reconfigure",
+            "restore_state",
             "safe",
             "schema",
             "speaker_test",

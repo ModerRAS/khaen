@@ -12,9 +12,11 @@
 //! - 持久化到**既有设置文件 model.json**（`master_volume_db` 加法字段，不新开配置文件）。它只存
 //!   daemon 侧的用户设置，不参与方案编译（不改 graph_id / config_version）；
 //! - 恢复：rt-host 重启后输出级回到 0 dB，daemon 的恢复看门狗按持久值重新下发（op 幂等）；
-//!   daemon 重启后同理，所以“重启 rt-host / daemon 都回到上次的值”。静音开关**不持久化**：
-//!   rt-host 的启动静音策略（`KHAEN_START_MUTED`，默认静音）仍是唯一启动静音来源，
-//!   不能把“上次没静音”当成重启后的安全策略。
+//!   daemon 重启后同理，所以“重启 rt-host / daemon 都回到上次的值”。
+//!   静音开关（`{muted}`）从 T42 起把**用户意图**也写进 `model.json` 的
+//!   `desired_mute` 加法字段，但恢复由 [`crate::mute_restore`] 负责：它要等方案重推完成
+//!   （`plan_watch.in_sync`）并过安全门才解除静音。rt-host 的 `KHAEN_START_MUTED` 启动静音
+//!   仍是 fail-closed 基线——不能把“上次没静音”当成重启后的安全策略。
 //!
 //! # 备选与被否掉的做法
 //!
@@ -458,6 +460,9 @@ fn apply_volume(state: &DaemonState, request: VolumeRequest) -> Response {
                         .into_response();
                 }
             };
+            // T42：静音开关的**用户意图**持久化（rt-host 重启后由 crate::mute_restore 恢复；
+            // rt-host 自己的 KHAEN_START_MUTED 启动静音仍是 fail-closed 基线，不受影响）。
+            let (persisted, persist_reason) = crate::persist_desired_mute(state, muted);
             let readback = read_volume_confirming(state, None, Some(muted));
             let body = json!({
                 "ok": true,
@@ -470,6 +475,8 @@ fn apply_volume(state: &DaemonState, request: VolumeRequest) -> Response {
                 "available": readback["available"],
                 "reason": readback["reason"],
                 "source": "rt-host",
+                "persisted": persisted,
+                "persist_reason": persist_reason,
                 "persisted_db": readback["persisted_db"],
                 "reasons": readback["reasons"].clone(),
             });

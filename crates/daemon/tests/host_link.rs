@@ -63,9 +63,20 @@ async fn forwards_every_control_op_to_rt_host_and_returns_its_response() {
     assert_eq!(response.status, 200);
     assert_api_headers(&response);
     // docs/API.md §4：回执同时回传 mute（真实回读）与 muted 别名；其余字段原样透传。
-    assert_eq!(
-        response.json(),
-        json!({ "ok": true, "mute": true, "muted": true, "applied_block": 11, "idempotent": false })
+    let body = response.json();
+    assert_eq!(body["ok"], json!(true));
+    assert_eq!(body["mute"], json!(true));
+    assert_eq!(body["muted"], json!(true));
+    assert_eq!(body["applied_block"], json!(11));
+    assert_eq!(body["idempotent"], json!(false));
+    // T42：用户静音意图的落盘结果如实回报（这里没有 model.json，所以 persisted=false + 原因），
+    // 不谎报“已保存”。
+    assert_eq!(body["persisted"], json!(false));
+    assert!(
+        body["persist_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("model.json")),
+        "the persist reason must name model.json: {body}"
     );
 
     // 2) prepare

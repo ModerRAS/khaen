@@ -108,6 +108,10 @@ mod meta;
 pub mod model;
 /// MOTU UltraLite-mk5 控制面（独立可选模块）：/api/motu 检测 + 两阶段音量；**不参与输出/mute/校准**。
 pub mod motu;
+/// 用户静音意图持久化 + rt-host 重启后的恢复（T42）：`model.json` 的 `desired_mute` 加法字段，
+/// 看门狗在**方案重推完成**（`plan_watch.in_sync`）且安全门放行之后才解除静音，
+/// 设备缺失/安全故障时保持 fail-closed 并如实写 `/api/status.mute_restore`。
+pub mod mute_restore;
 /// M4 方案 REST（T55）：POST /api/plan/upload、GET /api/plan/history。
 pub mod plan_api;
 /// 方案库（T55）：上传内容寻址存储 + 已 prepare/commit 方案元数据与生效历史。
@@ -256,6 +260,8 @@ pub struct DaemonState {
     startup_apply: Mutex<Option<startup_apply::StartupApplyOutcome>>,
     /// 引擎方案看门狗（T318x）：最后一次成功下发的 graph_id（比较基准）+ 监控状态。
     plan_watch: Mutex<plan_watch::WatchStatus>,
+    /// 静音恢复看门狗（T42）：用户期望的静音状态恢复到了哪一步（`/api/status.mute_restore`）。
+    mute_restore: Mutex<mute_restore::RestoreStatus>,
     /// 通道识别测试音（T71）：服务端安全门配置 + 可注入墙钟（生产由 main 从环境变量解析）。
     speaker_test: speaker_test::SpeakerTestRuntime,
     /// 出声门禁（生产 = 调 khaen-sound gate；测试可注入允许版）。
@@ -303,6 +309,7 @@ impl DaemonState {
             model: model::ModelStore::new(&state_dir),
             startup_apply: Mutex::new(None),
             plan_watch: Mutex::new(plan_watch::WatchStatus::not_started()),
+            mute_restore: Mutex::new(mute_restore::RestoreStatus::not_started()),
             sound_gate: Arc::new(speaker_test::CliSoundGate),
             speaker_test: speaker_test::SpeakerTestRuntime::new(
                 speaker_test::SpeakerTestConfig::disabled_default(),
@@ -422,6 +429,22 @@ impl DaemonState {
     /// `/api/status.plan_watch`：引擎此刻跑的是不是 daemon 最后下发的那份方案。
     pub fn plan_watch_status(&self) -> Value {
         self.plan_watch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .to_json()
+    }
+
+    /// 记一轮静音恢复状态（`/api/status.mute_restore` 的来源；见 `crate::mute_restore`）。
+    pub fn record_mute_restore(&self, status: &mute_restore::RestoreStatus) {
+        *self
+            .mute_restore
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
+    }
+
+    /// `/api/status.mute_restore`：用户静音意图恢复到了哪一步（最近一轮的结论）。
+    pub fn mute_restore_status(&self) -> Value {
+        self.mute_restore
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .to_json()
@@ -701,6 +724,27 @@ pub async fn serve(
     axum::serve(listener, app).await
 }
 
+/// 把用户静音意图写进 `model.json`（T42）：**只**在用户入口（`/api/mute`、
+/// `PUT /api/volume {muted}`）成功后调用。
+///
+/// 设备/保护引起的自动静音（`poll_device`）**不**走这里：那是引擎的“结果”，不是“用户意图”，
+/// 混在一起会让设备恢复后自动解除保护。返回 `(persisted, persist_reason)`，不谎报已保存。
+pub(crate) fn persist_desired_mute(state: &DaemonState, mute: bool) -> (bool, Value) {
+    match state.model().set_desired_mute(mute) {
+        Ok(Some(_)) => (true, Value::Null),
+        Ok(None) => (
+            false,
+            serde_json::json!("model.json does not exist yet (a fresh install: the seed/write path owns it), so the mute intent was applied but not persisted"),
+        ),
+        Err(error) => (
+            false,
+            serde_json::json!(format!(
+                "cannot write the mute intent to model.json: {error}"
+            )),
+        ),
+    }
+}
+
 /// process 目标响应标记：显式声明"作用于 daemon 进程内引擎"，不冒充 rt-host 数据面。
 fn process_marker(mut body: Value) -> Value {
     if let Some(object) = body.as_object_mut() {
@@ -873,8 +917,12 @@ async fn mute(
     if state.host_link().target() == Target::Process {
         // 输出 mute 只是应用软件静音：不在这里碰 MOTU/CueMix（那是独立控制模块的事）。
         let mut control_body = process_marker(state.control().mute_json(mute));
+        // T42：用户入口的成功下发才记“期望静音状态”（设备保护静音不写这里）。
+        let (persisted, persist_reason) = persist_desired_mute(&state, mute);
         if let Some(object) = control_body.as_object_mut() {
             object.insert("muted".to_string(), Value::Bool(mute));
+            object.insert("persisted".to_string(), Value::Bool(persisted));
+            object.insert("persist_reason".to_string(), persist_reason);
         }
         return (StatusCode::OK, Json(control_body));
     }
@@ -883,8 +931,12 @@ async fn mute(
     if status.is_success() {
         // 合同 §4：回执同时回传 mute（真实回读）与 muted 别名。
         let echo = body["mute"].clone();
+        // T42：用户入口的成功下发才记“期望静音状态”（设备保护静音不写这里）。
+        let (persisted, persist_reason) = persist_desired_mute(&state, mute);
         if let Some(object) = body.as_object_mut() {
             object.insert("muted".to_string(), echo);
+            object.insert("persisted".to_string(), Value::Bool(persisted));
+            object.insert("persist_reason".to_string(), persist_reason);
         }
     }
     (status, Json(body))
