@@ -59,6 +59,11 @@ jobs:
           bash deploy/tests/install-idempotent.test.sh
       - name: System deps (ALSA dev headers for alsa-sys)
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      # 发版脚本的编排测试（假 gh/ssh/cargo + 一次性 fixture 仓库，不需要 root/网络）。
+      - name: Release ritual script tests (fake gh/ssh)
+        run: |
+          set -euo pipefail
+          bash deploy/tests/release.test.sh
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy

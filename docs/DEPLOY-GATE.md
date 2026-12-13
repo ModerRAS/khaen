@@ -79,6 +79,9 @@ BASE_URL=http://192.168.63.222 KHAEN_DEPLOY_PASSWORD='<设备管理员密码>' n
 `deploy/install-and-verify.sh` 按固定顺序把「装机」做完：**任一步失败即停**（不放宽、不尽力而为），
 最后一步调用第 2 段门禁 `deploy/verify-deploy.sh` 并**透传它的退出码**。
 
+> 整轮**发版**（bump 版本 → tag → push → **等 CI 两个 run 都绿** → 下载发布件 → 装机 → 门禁）
+> 用 `deploy/release.sh`：用法、十个步骤、失败分支与 NOT_RUN 清单见 [`RELEASE.md`](RELEASE.md)。
+
 ```bash
 # 可选：给了密码才能读 /api/status 的恢复状态；不给则回退设备侧 python3 读控制 socket
 export KHAEN_DEPLOY_PASSWORD='<设备管理员密码>'
@@ -261,7 +264,9 @@ bash deploy/install-and-verify.sh \
 
 - 决策：D-042（本门禁）、D-031（UI 几何判据）、D-033（写路径发版证据）、D-040（三二进制）、
   D-008（不编数值）、D-030（软件总音量）、D-032（不新增 Python）
+- 发版（一条命令，含等 CI）：`deploy/release.sh`；说明：[`RELEASE.md`](RELEASE.md)
 - 脚本：`deploy/install-and-verify.sh`（装机编排）、`deploy/verify-deploy.sh`、`deploy/smoke-test.sh`、`deploy/install.sh`、`deploy/build-release.sh`、`deploy/rollback.sh`
+- 测试：`deploy/tests/install-idempotent.test.sh`、`deploy/tests/release.test.sh`
 - 浏览器：`e2e/tests/device-smoke.spec.ts`、`e2e/playwright.device.config.ts`、`e2e/README.md`
 - 部署说明：`docs/DEPLOY.md`；CLI 口径：`docs/CLI.md`
 
