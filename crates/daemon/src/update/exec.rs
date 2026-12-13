@@ -130,7 +130,9 @@ impl DetachedRunner for SystemRunner {
             args.push("--".to_string());
             args.push(command.program.display().to_string());
             args.extend(command.args.iter().cloned());
-            let output = run_capture(Command::new("systemd-run").args(&args), QUERY_TIMEOUT)?;
+            let mut systemd_run = Command::new("systemd-run");
+            systemd_run.args(&args);
+            let output = run_capture(systemd_run, QUERY_TIMEOUT)?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                 let status = match output.status.code() {
@@ -230,10 +232,9 @@ impl DiskSpace for SystemDisk {
         #[cfg(target_os = "linux")]
         {
             let probe = existing_ancestor(path);
-            let output = run_capture(
-                Command::new("df").arg("-P").arg("-k").arg(&probe),
-                QUERY_TIMEOUT,
-            )?;
+            let mut df = Command::new("df");
+            df.arg("-P").arg("-k").arg(&probe);
+            let output = run_capture(df, QUERY_TIMEOUT)?;
             if !output.status.success() {
                 return Err(format!(
                     "df failed for {}: {}",

@@ -156,7 +156,11 @@ pub mod codes {
     pub const ENGINE: &str = "ERR_RUNTIME_ENGINE";
     /// 输出后端错误。
     pub const BACKEND: &str = "ERR_RUNTIME_BACKEND";
-    /// 输入连续欠载达到安全阈值（输出已安全静音）。
+    /// 输入空洞/连续欠载：本块的输入没填上（输出已按 fail-closed 整块静音）。
+    ///
+    /// 两种强度共用这个码（status 的 `state`/`fault_latched` 区分）：
+    /// - 空洞在容忍时长内：只补静音，`state` 仍是 running/muted，不锁存；
+    /// - 连续无输入超过容忍时长（默认 250 ms）：`note_fault(Underrun)` 锁存进 faulted。
     pub const UNDERRUN: &str = "ERR_RUNTIME_INPUT_UNDERRUN";
     /// 输入连续溢出达到安全阈值。
     pub const OVERRUN: &str = "ERR_RUNTIME_INPUT_OVERRUN";
@@ -2250,6 +2254,12 @@ pub struct Runtime<P: PcmOutput> {
     output_errors: u64,
     consecutive_underruns: u32,
     consecutive_overruns: u32,
+    /// 本次输入会话是否至少填上过一块输入（false = 冷启动/刚 resume/刚重开设备）。
+    ///
+    /// 冷启动时没有可"补静音"的节目、输入链路根本没通，仍按
+    /// `SafetyPolicy::max_consecutive_underruns` 的短阈值快速 fail-closed；
+    /// 已进流之后的短空洞只做逐块补静音（见 `SafetyPolicy::INPUT_HOLE_TOLERANCE_MS`）。
+    input_filled_once: bool,
     /// 待上报给安全监督器的故障（RT 路径只写这个 Copy 记录，不构造 String）。
     pending_fault: Option<PendingFault>,
     /// 最近一次故障原因（留到控制路径清除，供"已恢复的欠载"判定；只写 Copy 枚举）。
@@ -2545,6 +2555,7 @@ impl<P: PcmOutput> Runtime<P> {
             output_errors: 0,
             consecutive_underruns: 0,
             consecutive_overruns: 0,
+            input_filled_once: false,
             pending_fault: None,
             last_fault_reason: None,
             device_fault: false,
@@ -2634,6 +2645,25 @@ impl<P: PcmOutput> Runtime<P> {
         &self.safety
     }
 
+    /// 当前配置下的输入空洞容忍块数（250 ms 折算；status/测试查询用）。
+    pub fn input_hole_tolerance_blocks(&self) -> u32 {
+        SafetyPolicy::input_hole_tolerance_blocks(
+            self.config.engine.sample_rate,
+            self.config.engine.block_frames,
+        )
+    }
+
+    /// 当前配置下已进流后的输入欠载锁存阈值（块）。
+    ///
+    /// 冷启动（`input_filled_once == false`）时块路径仍用
+    /// `config.safety.max_consecutive_underruns`；这里返回的是"进流之后"的阈值。
+    pub fn input_hole_latch_blocks(&self) -> u32 {
+        self.config.safety.input_hole_latch_blocks(
+            self.config.engine.sample_rate,
+            self.config.engine.block_frames,
+        )
+    }
+
     /// 已处理块数。
     pub fn blocks(&self) -> u64 {
         self.blocks
@@ -2718,6 +2748,8 @@ impl<P: PcmOutput> Runtime<P> {
         self.input_paused = true;
         self.consecutive_underruns = 0;
         self.consecutive_overruns = 0;
+        // 暂停后 resume 是新的输入会话：重新从"冷启动"语义开始（没有可补静音的节目）。
+        self.input_filled_once = false;
         match first_error {
             Some(err) => Err(err),
             None => Ok(()),
@@ -2737,6 +2769,7 @@ impl<P: PcmOutput> Runtime<P> {
             self.input_paused = false;
             self.consecutive_underruns = 0;
             self.consecutive_overruns = 0;
+            self.input_filled_once = false;
             return Ok(());
         }
         let Some(factory) = self.source_factory.as_ref() else {
@@ -2769,6 +2802,7 @@ impl<P: PcmOutput> Runtime<P> {
         self.input_paused = false;
         self.consecutive_underruns = 0;
         self.consecutive_overruns = 0;
+        self.input_filled_once = false;
         Ok(())
     }
 
@@ -2817,6 +2851,8 @@ impl<P: PcmOutput> Runtime<P> {
         self.input = fresh_input;
         self.consecutive_underruns = 0;
         self.consecutive_overruns = 0;
+        // 重建抖动缓冲 = 新输入会话（断线期间的旧包已抽走）：重新按冷启动语义 fail-closed。
+        self.input_filled_once = false;
         Ok(())
     }
 
@@ -2894,6 +2930,13 @@ impl<P: PcmOutput> Runtime<P> {
     /// 4. 输入欠载、安全监督器要求静音、或有待上报故障时，把输出块整块清零
     ///    （图状态继续前进，恢复时不带旧数据）；
     /// 5. playout 写设备。
+    ///
+    /// 输入空洞语义（2026-12-13 产品口径，详见 safety 模块文档）：
+    /// - 连续无输入 ≤ `SafetyPolicy::INPUT_HOLE_TOLERANCE_MS`（默认 250 ms）时，本块照旧
+    ///   fail-closed 整块静音，但**不**进 Faulted、不动用户静音/图版本，下一块继续跑；
+    /// - 连续无输入超过容忍时长才 `note_fault(Underrun)`（=发送端/线路真的断了）；
+    /// - 冷启动（本次输入会话还没收到过任何一块）仍用短阈值
+    ///   `SafetyPolicy::max_consecutive_underruns` 快速 fail-closed。
     ///
     /// 正常路径零分配、零锁、无日志、不 panic；错误经返回值上报并计数。
     pub fn run_block(&mut self) -> Result<&[f32], RuntimeError> {
@@ -2975,11 +3018,28 @@ impl<P: PcmOutput> Runtime<P> {
         if input_paused {
             // 暂停是控制面主动状态：不累计输入欠载，不触发安全故障。
         } else if input_filled {
+            self.input_filled_once = true;
             self.consecutive_underruns = 0;
             self.consecutive_overruns = 0;
         } else {
             self.consecutive_underruns = self.consecutive_underruns.saturating_add(1);
-            if self.consecutive_underruns >= self.config.safety.max_consecutive_underruns {
+            // 输入空洞可见性（复用既有 last_error，不新造状态字段）：本块属于"最近的输入空洞"，
+            // 输出只做逐块补静音。不覆盖设备/处理器/引擎等更强的错误码。
+            if self.last_error.is_none_or(|code| code == codes::UNDERRUN) {
+                self.last_error = Some(codes::UNDERRUN);
+            }
+            // 只有"输入长期缺失"才锁存：连续无输入超过空洞容忍时长（默认 250 ms ≈ 94 块）。
+            // 冷启动（本次输入会话还没收到过任何一块）没有可补静音的节目、链路根本没通，
+            // 仍用短阈值快速 fail-closed（行为与引入空洞容忍之前一致）。
+            let latch_blocks = if self.input_filled_once {
+                self.input_hole_latch_blocks()
+            } else {
+                self.config.safety.max_consecutive_underruns.max(1)
+            };
+            // 只在**越过阈值的那一块**报一次（== 而不是 >=）：输入持续缺失时不再每块产生
+            // 新的待上报故障（控制路径 poll 一次就把 Faulted 锁上了，重复上报只会刷日志）。
+            // 输入恢复会被干净块把计数清零，下一次空洞重新从 1 数起。
+            if self.consecutive_underruns == latch_blocks {
                 self.note_fault(FaultReason::Underrun);
             }
         }
@@ -3013,7 +3073,14 @@ impl<P: PcmOutput> Runtime<P> {
             self.note_fault(FaultReason::Internal);
             return Err(RuntimeError::Backend(err));
         }
-        self.safety.note_block_ok();
+        if !input_paused && !input_filled {
+            // 空洞块只补静音，不算"干净块"：输入没恢复时不得推进自动恢复（否则锁存的输入
+            // 欠载会在输入仍缺失时被"假恢复"，状态 running/faulted 反复跳）。
+            self.safety.note_dirty_block();
+        } else {
+            // 输入真的填上（干净块），或输入被控制面暂停（校准；沿用既有行为按正常块计）。
+            self.safety.note_block_ok();
+        }
         Ok(&self.out_block)
     }
 
@@ -3532,6 +3599,8 @@ impl<P: PcmOutput> Runtime<P> {
         self.driver = new_driver;
         self.consecutive_underruns = 0;
         self.consecutive_overruns = 0;
+        // 新块长/速率/输入总线 = 新输入会话：重新按冷启动语义 fail-closed。
+        self.input_filled_once = false;
         if !old_device_was_started {
             // 设备此前 absent：重配成功即恢复，清掉"设备丢失"锁存故障（其它锁存故障保持）。
             self.clear_device_loss_fault();
