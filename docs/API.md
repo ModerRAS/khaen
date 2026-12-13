@@ -117,7 +117,7 @@
 
 | 步骤 | 行为 |
 |---|---|
-| 1 设备健康判据 | `device_health()` 当场判定：daemon 监督器生命周期 `absent` → 不健康；rt-host 自报 `device_state=absent`/`absent_since!=null`/`fault!=null`/`runtime_state=faulted`/`silent=true&&mute=false`/`device.rate_asserted=false` → 不健康。**锁存本身不算"此刻坏着"**（否则判据变成死结） |
+| 1 设备健康判据 | `device_health()` 当场判定：daemon 监督器生命周期 `absent` → 不健康；rt-host 自报 `device_state=absent`/`absent_since!=null`/`fault!=null`/`runtime_state=faulted`/`silent=true&&mute=false` → 不健康。**速率判据只看真实的 `device_rate` 与 `plan_rate` 是否不一致**（两者都是正整数且不等才判故障，文案点名两个数值）；`device_rate=null`（没配速率断言/老设备/监督器未接线）**不产生故障**，嵌套 `device.rate_asserted` 只在监督器接线时作为故障文案的补充说明、从不单独触发。未知 ≠ 不匹配（T72：旧实现把 `rate_asserted=false` 当故障，导致 Web UI 解除静音被 409 假拒）。**锁存本身不算"此刻坏着"**（否则判据变成死结） |
 | 2 健康 | 先 `clear_fault()` 清掉陈旧锁存，再下发 `mute=false`；响应带 `latch_cleared`（人读说明），审计里一条 `outcome=latch_cleared` |
 | 3 不健康 | **不发任何 mute 请求**，返回 409 `E_MUTE_BLOCKED_BY_DEVICE`（`details.device` = 监督器 + rt-host 相关字段，`details.fault` = 逐条原因，`details.retry` = 恢复后重试）。`desired_mute` 也不写（不留假成功），消息里说明"设备恢复后再试" |
 | 4 `mute:true` | 与以前一样：加静音永远安全，不过健康门 |

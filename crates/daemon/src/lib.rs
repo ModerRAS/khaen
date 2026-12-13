@@ -891,7 +891,8 @@ pub(crate) fn persist_desired_mute(state: &DaemonState, mute: bool) -> (bool, Va
 ///   刻意**不**把 `requires_mute`/`last_error` 当“此刻坏着”——它们是锁存语义，设备恢复后
 ///   不会自己清（见 `crate::device` 模块文档），拿锁存当判据会变成死结（T47 现场根因）。
 /// - **rt-host 自报的 status**（真正打开设备的数据面）：只取**可自清**的字段
-///   （`device_state`/`absent_since`/`fault`/`runtime_state`/`silent`/`rate_asserted`）。
+///   （`device_state`/`absent_since`/`fault`/`runtime_state`/`silent`，以及**真的读到**的
+///   `device_rate` 与 `plan_rate`；见 [`rate_fault`] —— 速率未知/未配置不是硬件判据）。
 ///
 /// `verdict() == None` 表示“没有任何来源可核对”，调用方不许当成健康。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -977,6 +978,14 @@ pub(crate) fn device_health(state: &DaemonState) -> DeviceHealth {
             "mute": status.get("mute").cloned().unwrap_or(Value::Null),
             "fault": status.get("fault").cloned().unwrap_or(Value::Null),
             "device": status.get("device").cloned().unwrap_or(Value::Null),
+            // T72：速率判据的**输入**（null = 没有数据来源，不编数值）。现场排障时先看这三个
+            // 字段就能分清“设备真的跑错速率”和“这台机根本没配速率断言”。
+            "plan_rate": rate_hz(status, "plan_rate"),
+            "device_rate": rate_hz(status, "device_rate"),
+            // 嵌套 /device 是**可选的**速率监督器：只有 daemon 侧也已接线时它的
+            // rate_asserted 才算数据来源；未接线给 null（恒 false 不是硬件判据）。
+            "rate_asserted": rate_asserted(status, monitor.wired()),
+            "rate_supervisor_wired": monitor.wired(),
         });
         if status.get("device_state").and_then(Value::as_str) == Some("absent") {
             faults.push(
@@ -1011,15 +1020,8 @@ pub(crate) fn device_health(state: &DaemonState) -> DeviceHealth {
                     .to_string(),
             );
         }
-        let rate_asserted = status
-            .pointer("/device/rate_asserted")
-            .and_then(Value::as_bool)
-            .or_else(|| status.get("rate_asserted").and_then(Value::as_bool));
-        if rate_asserted == Some(false) {
-            faults.push(
-                "rt-host reports rate_asserted=false: the device rate does not match the plan yet"
-                    .to_string(),
-            );
+        if let Some(fault) = rate_fault(status, monitor.wired()) {
+            faults.push(fault);
         }
     }
     let healthy = if !faults.is_empty() {
@@ -1035,6 +1037,86 @@ pub(crate) fn device_health(state: &DaemonState) -> DeviceHealth {
         monitor,
         rt_host,
     }
+}
+
+// ---------------------------------------------------------------------------
+// 速率判据（T72，2026-12-13 现场缺陷）
+//
+// 现场（N150，0.2.24）：rt-host 控制面报 device_state=present、output_started=true、
+// plan_rate=48000、**device_rate=null、rate_asserted=false** —— 这台机器的速率监督器
+// 根本没接线（rt-host 只在 KHAEN_RATE_READ/KHAEN_RATE_ASSERT 都配置时才装监督器，
+// 否则用 NoDeviceDriver：state 恒 absent、device_rate 恒 null、rate_asserted 恒 false，
+// 见 crates/host/src/runtime.rs 与 crates/rt-host/src/main.rs）。旧判据只看
+// `rate_asserted == Some(false)` 就 push 一条“the device rate does not match the plan yet”，
+// 于是 healthy=false，用户在网页点“解除静音”永远得到 409 E_MUTE_BLOCKED_BY_DEVICE ——
+// **一条凭空的假故障**（用户诉求：这台设备没配速率断言，凭什么拦我解除静音）。
+//
+// 新判据（三条，全部可单测）：
+// 1. 只有**真的读到** device_rate 且与 plan_rate 不一致，才叫“速率不匹配”，文案点名两个数值；
+// 2. device_rate=null（没配速率断言/老设备/监督器未接线/还没读到）**不是硬件判据**：
+//    不产生 fault、不阻塞解除静音 —— 与 mute_restore 的“未配置的 supervisor 不是硬件判据”
+//    同一条纪律（见 crates/daemon/src/mute_restore.rs 的 an_unconfigured_rate_supervisor_*）；
+// 3. 嵌套 `/device/rate_asserted` 属于**可选的**速率监督器，只有 daemon 侧监督器确实接线
+//    （`MonitorHealth::wired`，由同一组 KHAEN_* 配置决定）时才读它；未接线时它恒 false，
+//    忽略。即便接线，它也只是“断言进行中/未开始”的描述，**不等于**速率不匹配：能说
+//    “不匹配”的只有真实数值比较，所以它只进故障文案的补充说明，从不单独触发 fault。
+//
+// 为什么安全（fail-closed 没放松）：
+// - `device_state=absent`/`absent_since`/`fault`/`runtime_state=faulted`/`silent && !mute`
+//   这五条判据一条没动，真故障照旧 409（见 tests/device_health.rs 的回归用例）；
+// - 真不匹配（device_rate=44100 vs plan=48000）照样故障并点名数值，用户看得到真实原因。
+// ---------------------------------------------------------------------------
+
+/// 从 rt-host status 里取一个速率（Hz）：顶层优先，其次嵌套 `/device/<key>`。
+///
+/// 只认**正整数**：null/字符串/0 都是“没有数据来源”（不编数值，也不拿 0 当速率）。
+fn rate_hz(status: &Value, key: &str) -> Option<u64> {
+    let nested = format!("/device/{key}");
+    [status.get(key), status.pointer(&nested)]
+        .into_iter()
+        .flatten()
+        .find_map(Value::as_u64)
+        .filter(|hz| *hz > 0)
+}
+
+/// rt-host 自报的“速率已断言”标志；**只有速率监督器确实接线时才算数据来源**。
+///
+/// 没接线时返回 `None`（而不是把恒 false 当成结论）；接线时有就取嵌套 `/device/rate_asserted`
+/// （监督器本体），否则退回顶层镜像字段。
+fn rate_asserted(status: &Value, rate_supervisor_wired: bool) -> Option<bool> {
+    if !rate_supervisor_wired {
+        return None;
+    }
+    status
+        .pointer("/device/rate_asserted")
+        .and_then(Value::as_bool)
+        .or_else(|| status.get("rate_asserted").and_then(Value::as_bool))
+}
+
+/// 速率故障判据（T72）：`Some(文案)` = **真的**速率不匹配；`None` = 没有可判定的速率故障。
+///
+/// 三条规则见上面的分隔注释。要点：**未知 ≠ 不匹配** —— 没有 device_rate 时一律 `None`，
+/// 不拿 `rate_asserted=false` 顶替“速率不匹配”的结论。
+fn rate_fault(status: &Value, rate_supervisor_wired: bool) -> Option<String> {
+    let plan_rate = rate_hz(status, "plan_rate");
+    let device_rate = rate_hz(status, "device_rate");
+    let (Some(plan_rate), Some(device_rate)) = (plan_rate, device_rate) else {
+        // 速率未知：没配速率断言/老设备/监督器未接线/rt-host 还没来得及读。
+        // 这不是硬件判据，不产生 fault，也不阻塞解除静音。
+        return None;
+    };
+    if device_rate == plan_rate {
+        // 读到的速率与方案一致：断言可能还在进行（rate_asserted=false 是“进行中”，
+        // 不是“不匹配”）—— 这一点单独由单测锁住。
+        return None;
+    }
+    let asserted = match rate_asserted(status, rate_supervisor_wired) {
+        Some(asserted) => format!(" (rate_asserted={asserted})"),
+        None => String::new(),
+    };
+    Some(format!(
+        "rt-host read the device rate as {device_rate} Hz but the plan requires {plan_rate} Hz{asserted}: the device really runs at a different rate (device_rate={device_rate} differs from plan_rate={plan_rate})"
+    ))
 }
 
 /// 回执 → 审计结论码：引擎没变（`idempotent`）与真的变了分开。
@@ -1743,4 +1825,172 @@ fn error_response(err: ControlError) -> (StatusCode, Json<Value>) {
 
 fn bad_request(message: impl Into<String>) -> (StatusCode, Json<Value>) {
     error_response(ControlError::new(error::BAD_REQUEST, message))
+}
+
+#[cfg(test)]
+mod rate_criteria_tests {
+    //! T72 速率判据的纯函数单测：把“**未知/未配置 ≠ 不匹配**”钉死。
+    //!
+    //! 不碰设备、不碰 socket，也不构造 `DaemonState`：判据本身是 `&Value` 上的纯函数，
+    //! 这样现场那条假故障（device_rate=null + rate_asserted=false → 一条“速率不匹配”）在这里
+    //! 一眼可复现、可回归。端到端（409/200）的用例在 `tests/device_health.rs`。
+
+    use super::{rate_asserted, rate_fault, rate_hz};
+    use serde_json::{json, Value};
+
+    /// 现场那一份 status 的关键子集（N150 实测：设备在、输出已起、速率监督器**未接线**）。
+    fn unconfigured_rate_status() -> Value {
+        json!({
+            "runtime_state": "running",
+            "device_state": "present",
+            "output_started": true,
+            "absent_since": null,
+            "silent": false,
+            "mute": false,
+            "fault": null,
+            "plan_rate": 48_000,
+            "device_rate": null,
+            "rate_asserted": false,
+            "device": {
+                "state": "absent",
+                "plan_rate": 48_000,
+                "device_rate": null,
+                "rate_asserted": false,
+                "last_error": null,
+                "attempts": 0,
+                "since_ms": 0,
+            },
+        })
+    }
+
+    #[test]
+    fn rate_hz_never_invents_a_number() {
+        // null = 没有数据来源（不是 0，也不是沿用旧值）。
+        assert_eq!(
+            rate_hz(&json!({ "device_rate": null }), "device_rate"),
+            None
+        );
+        assert_eq!(rate_hz(&json!({}), "device_rate"), None);
+        assert_eq!(
+            rate_hz(&json!({ "device_rate": "48000" }), "device_rate"),
+            None,
+            "a string is not a rate"
+        );
+        assert_eq!(
+            rate_hz(&json!({ "device_rate": 0 }), "device_rate"),
+            None,
+            "0 Hz is not a device rate"
+        );
+        assert_eq!(
+            rate_hz(&json!({ "device_rate": 44_100 }), "device_rate"),
+            Some(44_100)
+        );
+        // 顶层缺失/null 时退回嵌套 /device（rt-host 控制面同时给两处）。
+        assert_eq!(
+            rate_hz(
+                &json!({ "device_rate": null, "device": { "device_rate": 48_000 } }),
+                "device_rate"
+            ),
+            Some(48_000)
+        );
+        // 顶层有值优先（嵌套是镜像，避免两份都像权威）。
+        assert_eq!(
+            rate_hz(
+                &json!({ "device_rate": 48_000, "device": { "device_rate": 44_100 } }),
+                "device_rate"
+            ),
+            Some(48_000)
+        );
+    }
+
+    #[test]
+    fn an_unconfigured_rate_supervisor_is_never_a_rate_fault() {
+        // 现场那条假故障的复现：device_rate=null、rate_asserted=false（嵌套与顶层都是 false）。
+        let status = unconfigured_rate_status();
+        assert_eq!(
+            rate_fault(&status, false),
+            None,
+            "an unconfigured rate supervisor must not fabricate a rate fault"
+        );
+        assert_eq!(
+            rate_asserted(&status, false),
+            None,
+            "without a wired supervisor its constant false is not a data source"
+        );
+        // 即使 daemon 侧认为监督器已接线，也**不能**把“没读到速率”说成“速率不匹配”。
+        assert_eq!(
+            rate_fault(&status, true),
+            None,
+            "unknown is not mismatch, even with a wired supervisor"
+        );
+    }
+
+    #[test]
+    fn a_real_rate_mismatch_names_both_numbers() {
+        let status = json!({
+            "plan_rate": 48_000,
+            "device_rate": 44_100,
+            "rate_asserted": false,
+            "device": { "rate_asserted": false },
+        });
+        let fault = rate_fault(&status, true).expect("a real mismatch must be a fault");
+        assert!(fault.contains("44100"), "{fault}");
+        assert!(fault.contains("48000"), "{fault}");
+        assert!(fault.contains("device_rate=44100"), "{fault}");
+        assert!(fault.contains("plan_rate=48000"), "{fault}");
+        // 接线时把监督器自己的断言结论带出来（排障用）：明确它还没断言成功。
+        assert!(fault.contains("rate_asserted=false"), "{fault}");
+        // 嵌套只给了一份（顶层缺失）时同样能判出来。
+        let nested_only = json!({
+            "device": { "plan_rate": 48_000, "device_rate": 44_100 }
+        });
+        let fault = rate_fault(&nested_only, false).expect("the nested supervisor read counts");
+        assert!(
+            fault.contains("44100") && fault.contains("48000"),
+            "{fault}"
+        );
+    }
+
+    #[test]
+    fn a_matching_rate_is_not_a_fault_while_the_assertion_is_still_pending() {
+        // 监督器刚把速率写成功、连续回读还没凑齐（rate_asserted=false）：速率**一致**，
+        // 不是“不匹配”。阻塞用户解除静音没有依据。
+        let status = json!({
+            "plan_rate": 48_000,
+            "device_rate": 48_000,
+            "rate_asserted": false,
+            "device": { "rate_asserted": false },
+        });
+        assert_eq!(rate_fault(&status, true), None);
+        assert_eq!(rate_fault(&status, false), None);
+    }
+
+    #[test]
+    fn the_nested_rate_assertion_flag_only_participates_when_the_supervisor_is_wired() {
+        // 真不匹配时：接线 → 文案带出监督器的断言结论；未接线 → 那个恒 false 被忽略。
+        let status = json!({
+            "plan_rate": 48_000,
+            "device_rate": 44_100,
+            "rate_asserted": false,
+            "device": { "rate_asserted": false },
+        });
+        let wired = rate_fault(&status, true).expect("mismatch");
+        let unwired = rate_fault(&status, false).expect("mismatch");
+        assert!(wired.contains("rate_asserted=false"), "{wired}");
+        assert!(
+            !unwired.contains("rate_asserted"),
+            "an unwired supervisor's rate_asserted must be ignored: {unwired}"
+        );
+        assert_eq!(rate_asserted(&status, false), None);
+        assert_eq!(rate_asserted(&status, true), Some(false));
+    }
+
+    #[test]
+    fn a_device_rate_without_a_plan_rate_is_not_compared() {
+        // 没有 plan_rate 就没法说“不一致”：不做算术、不编数字。
+        let status = json!({ "device_rate": 44_100, "plan_rate": null });
+        assert_eq!(rate_fault(&status, true), None);
+        let missing = json!({ "device_rate": 44_100 });
+        assert_eq!(rate_fault(&missing, true), None);
+    }
 }

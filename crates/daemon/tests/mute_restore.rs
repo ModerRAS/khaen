@@ -221,8 +221,9 @@ async fn an_unconfigured_rate_supervisor_does_not_block_the_restore() {
     let server = spawn_with_link(engine_link(&transport), None).await;
     seed_model(&server);
     mark_plan_in_sync(&server);
-    // "配置里写着要出声"从持久化路径构造：/api/mute 有设备健康门（rate_asserted=false 会正当拒绝），
-    // 与 tests/mute_restore.rs 的其它"设备坏着"前置条件同一做法。
+    // "配置里写着要出声"从持久化路径构造（与 tests/mute_restore.rs 的其它前置条件同一做法）：
+    // 本用例只关心 restore 判据。（T72 起 /api/mute 的设备健康门也不再因 rate_asserted=false
+    // 拒绝 —— 未接线的速率监督器不是硬件判据，见 tests/device_health.rs。）
     seed_switch(&server, false);
     transport.simulate_engine_restart_muted();
     let before = transport.op_count("mute");
