@@ -1,20 +1,18 @@
-//! 输入空洞容忍（2026-12-13 N150 产品缺陷）：瞬时空洞只补静音、不锁整机，恢复要快。
+//! 输入缺失不是故障（D-048/D-049，2026-12-13 产品口径；本文件取代 T52 的过渡断言）。
 //!
-//! 现场证据：两路 RTP 最大到达间隔 6 ms / 3 ms（tcpdump 60 s 无 100 ms 以上空洞），
-//! 但旧实现「连续 3 块无输入 → 锁存欠载」+「锁存后要 1875 个干净块才自动恢复」把一次
-//! 6 ms 抖动放大成约 5 s 的整机 fail-closed 静音（state 在 running/faulted 之间跳，
-//! journal 反复打 "safety requires mute"）。
+//! 现场口径（用户原话）：卡就卡了，真没接到、缓冲区也没有了，就补零就行了。本文件锁住：
 //!
-//! 这里锁住产品口径（详见 crates/host/src/safety.rs 模块文档），数字都写死：
-//! - 一块空洞：本块整块静音（fail-closed），但不进 Faulted、不产生待上报故障、
-//!   不动用户静音，下一块输入回来逐位恢复；
-//! - 连续空洞到容忍阈值（48 kHz/128 帧下 250 ms = 94 块）才 note_fault(Underrun)；
-//! - 锁存后连续 188 个干净块（约 0.5 s）自动恢复，保留 last_fault 作为"已恢复"显示；
-//! - 空洞块不算干净块：输入仍缺失时不得"假恢复"（否则又是 running/faulted 反复跳）；
-//! - 用户静音与空洞互不干扰；处理器等非自动恢复故障仍必须人工确认（只放宽输入欠载）。
+//! - **输入没凑满块不算故障**：块内补零、图继续前进，永不 Faulted、永不 hard_mute；
+//! - **连续无包**只累计饥饿计数（`input.underruns`）并把饥饿事件反馈给自适应控制器；
+//!   `state` 保持 running，`fault_latched` 不受影响；
+//! - **故障判据在收包侧**：超过 [`STREAM_ABSENT_MS`] 没有任何包才在状态里报
+//!   `source_absent=true` + 原因（`no_packet_yet` / `source_silent` / `receiver_stopped`），
+//!   它是状态不是故障；
+//! - **收包恢复**：下一块立即有真实媒体，没有 188 块的自动恢复窗口；
+//! - **冷启动无包**：也只静音（补零），不快速锁存；
+//! - 用户静音与输入缺失互不干扰。
 //!
-//! 全部使用假包源 + 假 PCM 设备，Windows 本机可跑。
-//! 真机听感（N150 + 真实 AES67 两路输入）由 lead 验收，这里标 NOT_RUN。
+//! 全部使用假包源 + 假 PCM 设备，Windows 本机可跑；真机听感由 lead 验收，这里标 NOT_RUN。
 
 use std::collections::VecDeque;
 use std::io;
@@ -29,16 +27,16 @@ use khaen_host::backend::{BackendError, DeviceConfig};
 use khaen_host::engine::EngineConfig;
 use khaen_host::owner::DeviceId;
 use khaen_host::runtime::{
-    codes, PacketSource, ReceiverConfig, Runtime, RuntimeConfig, SupervisorOptions, UnloadedPolicy,
+    codes, source_absence, InputSourceStatus, PacketSource, ReceiverConfig, Runtime, RuntimeConfig,
+    SupervisorOptions, UnloadedPolicy, STREAM_ABSENT_MS,
 };
-use khaen_host::safety::{FaultReason, RuntimeState, SafetyPolicy, SafetySupervisor};
+use khaen_host::safety::{RuntimeState, SafetyPolicy, SafetySupervisor};
 
 // ===========================================================================
 // 测试常量 / 假 PCM 设备 / 假包源（与 tests/runtime.rs 同口径，独立实现）
 // ===========================================================================
 
 const SAMPLE_RATE: u32 = 48_000;
-/// 128 帧 @48 kHz = 2.667 ms/块 → 250 ms 容忍 = 94 块（产品口径的换算基准）。
 const BLOCK_FRAMES: usize = 128;
 const CHANNELS: usize = 1;
 const PT: u8 = 98;
@@ -132,24 +130,28 @@ impl PacketSource for FakeSource {
 // 夹具
 // ===========================================================================
 
+fn stream_config(addr: Ipv4Addr) -> Aes67InputConfig {
+    Aes67InputConfig {
+        multicast_addr: addr,
+        port: 5004,
+        payload_type: PT,
+        sample_rate: SAMPLE_RATE,
+        channels: CHANNELS,
+        channels_map: (0..CHANNELS as u16).collect(),
+        output_channels: CHANNELS,
+        block_frames: BLOCK_FRAMES,
+        // 0 = 不预填：凑够一块就出（测试要精确控制"哪一块有输入"）。
+        jitter_target_frames: 0,
+        expected_ssrc: None,
+        adaptive: false,
+    }
+}
+
 fn runtime_config() -> RuntimeConfig {
     RuntimeConfig {
         additional_inputs: Vec::new(),
         capture: None,
-        input: Aes67InputConfig {
-            multicast_addr: Ipv4Addr::new(239, 69, 0, 1),
-            port: 5004,
-            payload_type: PT,
-            sample_rate: SAMPLE_RATE,
-            channels: CHANNELS,
-            channels_map: (0..CHANNELS as u16).collect(),
-            output_channels: CHANNELS,
-            block_frames: BLOCK_FRAMES,
-            // 0 = 不预填：凑够一块就出（测试要精确控制"哪一块有输入"）。
-            jitter_target_frames: 0,
-            expected_ssrc: None,
-            adaptive: false,
-        },
+        input: stream_config(Ipv4Addr::new(239, 69, 0, 1)),
         engine: EngineConfig {
             block_frames: BLOCK_FRAMES,
             sample_rate: SAMPLE_RATE,
@@ -157,7 +159,7 @@ fn runtime_config() -> RuntimeConfig {
             output_channels: CHANNELS,
         },
         device: DeviceConfig {
-            device: DeviceId::new("fake-input-hole-pcm"),
+            device: DeviceId::new("fake-source-watchdog-pcm"),
             sample_rate: SAMPLE_RATE,
             block_frames: BLOCK_FRAMES,
             input_channels: CHANNELS,
@@ -176,15 +178,40 @@ fn runtime() -> (Runtime<FakePcm>, FakeSourceHandle) {
         handle: handle.clone(),
     };
     let runtime =
-        Runtime::<FakePcm>::with_source(runtime_config(), source).expect("input hole runtime");
+        Runtime::<FakePcm>::with_source(runtime_config(), source).expect("source watchdog runtime");
     (runtime, handle)
+}
+
+/// 两路输入：主流 + additional_inputs[0]（各自独立假包源）。
+fn runtime_two() -> (Runtime<FakePcm>, FakeSourceHandle, FakeSourceHandle) {
+    let primary = FakeSourceHandle::default();
+    let second = FakeSourceHandle::default();
+    let mut config = runtime_config();
+    config.additional_inputs = vec![stream_config(Ipv4Addr::new(239, 69, 0, 2))];
+    let runtime = Runtime::<FakePcm>::with_sources(
+        config,
+        vec![
+            Box::new(FakeSource {
+                handle: primary.clone(),
+            }),
+            Box::new(FakeSource {
+                handle: second.clone(),
+            }),
+        ],
+    )
+    .expect("two-stream runtime");
+    (runtime, primary, second)
 }
 
 /// 组一个 RTP 包（12 字节基础头 + L24 payload）。
 fn packet(sequence: u16, timestamp: u32, samples: &[i32]) -> Vec<u8> {
+    packet_with_pt(PT, sequence, timestamp, samples)
+}
+
+fn packet_with_pt(pt: u8, sequence: u16, timestamp: u32, samples: &[i32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(12 + samples.len() * 3);
     out.push(0x80);
-    out.push(PT);
+    out.push(pt);
     out.extend_from_slice(&sequence.to_be_bytes());
     out.extend_from_slice(&timestamp.to_be_bytes());
     out.extend_from_slice(&SSRC.to_be_bytes());
@@ -201,7 +228,7 @@ fn decoded(raw: i32) -> f32 {
     raw as f32 / L24_SCALE
 }
 
-/// 等待收包线程把注入的包推进 SPSC（看到计数即槽位可见）。
+/// 等待收包线程把注入的包推进 SPSC（看到计数即槽位/看门狗已可见）。
 fn wait_for_packets(runtime: &Runtime<FakePcm>, expected: u64) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while runtime.receiver().stats().packets_received < expected {
@@ -229,15 +256,32 @@ fn run_filled_block(
     runtime.run_block().expect("filled block").to_vec()
 }
 
-/// 跑一块"没有新输入"的块（输入空洞）。
+/// 跑一块"没有新输入"的块（本块补零）。
 fn run_hole_block(runtime: &mut Runtime<FakePcm>) -> Vec<f32> {
-    runtime.run_block().expect("hole block").to_vec()
+    runtime.run_block().expect("starved block").to_vec()
+}
+
+fn run_holes(runtime: &mut Runtime<FakePcm>, count: u32) {
+    for _ in 0..count {
+        assert_starved_tail(&run_hole_block(runtime), "starved block");
+    }
+}
+
+/// 缺数据块：媒体结束处有 1 ms 淡出（D-049：不许硬切），淡出结束后的补零帧必须逐位为 0。
+/// 块长 128 帧 > 1 ms = 48 帧，所以前半块可能带淡出尾巴、后半块必须是数字静音。
+fn assert_starved_tail(block: &[f32], what: &str) {
+    assert!(
+        block[BLOCK_FRAMES / 2..]
+            .iter()
+            .all(|sample| sample.to_bits() == 0),
+        "{what}: 淡出结束后的补零帧必须是整块数字静音"
+    );
 }
 
 fn assert_silent(block: &[f32], what: &str) {
     assert!(
         block.iter().all(|sample| sample.to_bits() == 0),
-        "{what}: fail-closed 块必须是整块数字静音"
+        "{what}: 补零块必须是整块数字静音"
     );
 }
 
@@ -257,46 +301,60 @@ fn assert_bits(actual: &[f32], value: i32, what: &str) {
     }
 }
 
-/// 连续跑 count 块"无输入"的空洞块。
-fn run_holes(runtime: &mut Runtime<FakePcm>, count: u32) {
-    for _ in 0..count {
-        let block = run_hole_block(runtime);
-        assert_silent(&block, "hole block");
-    }
+/// 恢复块：PLC 会从静音/补位区淡入（1 ms = 48 帧），因此不要求整块逐位，但必须有真实
+/// 媒体、且尾部逐位（证明"下一块就出声"，不是被锁存后还要等恢复窗口）。
+fn assert_media_resumed(block: &[f32], value: i32, what: &str) {
+    let expected = decoded(value).to_bits();
+    let exact = block
+        .iter()
+        .filter(|sample| sample.to_bits() == expected)
+        .count();
+    assert!(
+        exact >= BLOCK_FRAMES / 2,
+        "{what}: at least half of the block must be real media (PLC fade-in allowed), got {exact}"
+    );
+    assert_eq!(
+        block[BLOCK_FRAMES - 1].to_bits(),
+        expected,
+        "{what}: tail must be bit-exact media"
+    );
 }
 
-/// 连续跑 count 块干净输入（媒体时间轴从 next_timestamp 起每块 +BLOCK_FRAMES）。
-fn run_clean_blocks(
-    runtime: &mut Runtime<FakePcm>,
-    handle: &FakeSourceHandle,
-    start_sequence: u16,
-    start_timestamp: u32,
-    expected_packets_before: u64,
-    count: u32,
-) {
-    let mut timestamp = start_timestamp;
-    for index in 0..count {
-        // 锁存期间安全硬静音会把这些块的输出清零（fail-closed），所以这里不检查有声：
-        // 输入真的填上了就够（块路径据此调 note_block_ok 推进 clean 计数）。
-        run_filled_block(
-            runtime,
-            handle,
-            start_sequence.wrapping_add(index as u16),
-            timestamp,
-            1_000,
-            expected_packets_before + u64::from(index) + 1,
-        );
-        timestamp = timestamp.saturating_add(BLOCK_FRAMES as u32);
-    }
+fn source0(runtime: &Runtime<FakePcm>) -> InputSourceStatus {
+    *runtime
+        .status()
+        .input_sources
+        .first()
+        .expect("AES67 mode always reports one source status")
 }
 
 // ===========================================================================
 // 策略数字（产品口径钉死）
 // ===========================================================================
 
+// 收包侧判据阈值的**编译期**校验（改小会直接编译失败；取值理由见
+// runtime::STREAM_ABSENT_MS 文档）：≥10× 实测最大到达间隔 6 ms、> 一次重锚+预热 32 ms、
+// 早于 T52 的 250 ms。
+const _: () = assert!(STREAM_ABSENT_MS >= 10 * 6);
+const _: () = assert!(STREAM_ABSENT_MS > 32);
+const _: () = assert!(STREAM_ABSENT_MS < 250);
+
 #[test]
 fn policy_numbers_are_pinned_to_product_definition() {
-    // 默认恢复窗口：188 块约 0.5 s @48 kHz/128 帧（旧的 1875 = 5 s 是缺陷的一部分）。
+    assert_eq!(STREAM_ABSENT_MS, 200);
+    // T52 的两个数字只留统计口径：250 ms 折算仍是 48 kHz/128 帧 = 94 块。
+    assert_eq!(SafetyPolicy::INPUT_HOLE_TOLERANCE_MS, 250);
+    assert_eq!(
+        SafetyPolicy::input_hole_tolerance_blocks(48_000, 128),
+        SafetyPolicy::INPUT_HOLE_TOLERANCE_BLOCKS_48K_128
+    );
+    assert_eq!(SafetyPolicy::input_hole_tolerance_blocks(48_000, 128), 94);
+    assert_eq!(SafetyPolicy::input_hole_tolerance_blocks(48_000, 256), 47);
+    assert_eq!(SafetyPolicy::input_hole_tolerance_blocks(44_100, 128), 87);
+    assert_eq!(SafetyPolicy::input_hole_tolerance_blocks(96_000, 128), 188);
+    assert_eq!(SafetyPolicy::input_hole_tolerance_blocks(48_000, 0), 12_000);
+
+    // 默认自动恢复窗口不变（188 块 ≈ 0.5 s），只服务历史上锁存的旧路径与其它 Automatic 故障。
     let policy = SafetyPolicy::default();
     assert_eq!(policy.auto_clear_clean_blocks, 188);
     assert_eq!(
@@ -304,38 +362,7 @@ fn policy_numbers_are_pinned_to_product_definition() {
         SafetyPolicy::AUTO_CLEAR_CLEAN_BLOCKS_48K_128
     );
 
-    // 空洞容忍：250 ms，按真实采样率/块长向上取整。
-    assert_eq!(SafetyPolicy::INPUT_HOLE_TOLERANCE_MS, 250);
-    assert_eq!(
-        SafetyPolicy::input_hole_tolerance_blocks(48_000, 128),
-        SafetyPolicy::INPUT_HOLE_TOLERANCE_BLOCKS_48K_128
-    );
-    assert_eq!(SafetyPolicy::input_hole_tolerance_blocks(48_000, 128), 94);
-    // 换块长/速率行为仍是 250 ms（不是固定块数）。
-    assert_eq!(SafetyPolicy::input_hole_tolerance_blocks(48_000, 256), 47);
-    assert_eq!(SafetyPolicy::input_hole_tolerance_blocks(44_100, 128), 87);
-    assert_eq!(SafetyPolicy::input_hole_tolerance_blocks(96_000, 128), 188);
-    // 0 帧的畸形输入不 panic（除零防护；配置校验会先拒绝这种配置）。
-    assert_eq!(SafetyPolicy::input_hole_tolerance_blocks(48_000, 0), 12_000);
-
-    // 块路径阈值 = max(配置阈值, 产品空洞容忍)：默认 3 被 94 覆盖，运维调大仍尊重。
-    assert_eq!(policy.input_hole_latch_blocks(48_000, 128), 94);
-    let wide = SafetyPolicy {
-        max_consecutive_underruns: 10_000,
-        ..SafetyPolicy::default()
-    };
-    assert_eq!(wide.input_hole_latch_blocks(48_000, 128), 10_000);
-    let narrow = SafetyPolicy {
-        max_consecutive_underruns: 2,
-        ..SafetyPolicy::default()
-    };
-    assert_eq!(
-        narrow.input_hole_latch_blocks(48_000, 128),
-        94,
-        "产品空洞容忍是下界，任何老配置都不能把它压回 8 ms"
-    );
-
-    // 默认策略的 note_underrun 语义不变（监督器 API），仍然 3 次锁存。
+    // 监督器 API 语义不变（外部/旧路径入口）：note_underrun 3 次仍锁存。
     let mut supervisor = SafetySupervisor::new(SafetyPolicy::default());
     supervisor.start();
     assert!(!supervisor.note_underrun());
@@ -345,16 +372,13 @@ fn policy_numbers_are_pinned_to_product_definition() {
 }
 
 // ===========================================================================
-// ① 单块空洞：补静音、不锁存、下一块恢复
+// ① 消费侧没数据（包刚来过）：补零、计饥饿、不故障、不 hard_mute
 // ===========================================================================
 
 #[test]
-fn single_block_input_hole_is_concealed_without_faulting() {
+fn three_starved_blocks_with_live_source_do_not_fault_and_are_zero_filled() {
     let (mut runtime, handle) = runtime();
-    assert_eq!(runtime.input_hole_tolerance_blocks(), 94);
-    assert_eq!(runtime.input_hole_latch_blocks(), 94);
 
-    // 一块正常输入：未加载方案时 UnloadedPolicy::Passthrough 逐位直通。
     let filled = run_filled_block(&mut runtime, &handle, 0, 0, 1_000, 1);
     assert_bits(&filled, 1_000, "first filled block");
     let status = runtime.status();
@@ -362,223 +386,324 @@ fn single_block_input_hole_is_concealed_without_faulting() {
     assert_eq!(status.last_error, None);
     assert!(status.fault.is_none());
     assert!(!status.fault_latched);
+    let source = status.input_sources[0];
+    assert!(!source.source_absent, "包刚到过：源不缺席");
+    assert_eq!(source.reason, None);
 
-    // 一个块的输入空洞：本块输出静音（fail-closed），但不许锁整机。
-    let hole = run_hole_block(&mut runtime);
-    assert_silent(&hole, "single hole block");
+    // 连续 3 块没有新数据，但包刚刚到过（远小于 STREAM_ABSENT_MS）：
+    // 旧实现会在这里开始数"连续无输入"，本实现只补零 + 计饥饿。
+    run_holes(&mut runtime, 3);
     let status = runtime.status();
     assert_eq!(
         status.state,
         RuntimeState::Running,
-        "单块空洞不许把整机锁成 Faulted"
+        "消费侧没数据不许把整机锁成 Faulted"
     );
     assert!(status.fault.is_none(), "不许有现役故障记录");
     assert!(!status.fault_latched);
     assert!(
         !runtime.has_pending_fault(),
-        "单块空洞不许产生待上报故障（否则控制路径 poll 就锁存了）"
+        "不许产生待上报故障（否则控制路径 poll 就锁存了）"
     );
     assert_eq!(
         status.last_error,
         Some(codes::UNDERRUN),
-        "最近的输入空洞要可见：复用 last_error，不新造状态字段"
+        "最近的输入缺口仍要可见（last_error 是最近一次错误语义）"
     );
-    assert!(status.output_stage.hard_muted, "本块必须是硬静音");
     assert!(
-        status.input.underruns >= 1,
-        "既有累计口径（input.underruns）也要记到这次空洞：{}",
+        !status.output_stage.hard_muted,
+        "输入缺口不许走安全硬静音：块内是补零，不是 hard_mute"
+    );
+    assert_eq!(status.output_stage.hard_muted_blocks, 0);
+    assert!(
+        status.input.underruns >= 3,
+        "饥饿计数 must >= 3: {}",
         status.input.underruns
     );
+    let source = status.input_sources[0];
+    assert!(!source.source_absent, "最近有包就不是源缺席");
+    assert!(
+        source.absent_ms.is_some_and(|ms| ms < STREAM_ABSENT_MS),
+        "最近一次收包仍在阈值内: {:?}",
+        source.absent_ms
+    );
 
-    // 下一块输入回来：逐位恢复（说明只补了一块静音，没有锁死整机、也没有淡入吞掉开头）。
+    // 下一块输入回来：立即出声（PLC 只做 1 ms 淡入，没有锁存/恢复窗口）。
     let recovered = run_filled_block(&mut runtime, &handle, 1, BLOCK_FRAMES as u32, -2_000, 2);
-    assert_bits(&recovered, -2_000, "block after the hole");
+    assert_media_resumed(&recovered, -2_000, "block after the starvation");
+    let steady = run_filled_block(&mut runtime, &handle, 2, 2 * BLOCK_FRAMES as u32, -2_000, 3);
+    assert_bits(&steady, -2_000, "steady block after the resume fade");
     let status = runtime.status();
     assert_eq!(status.state, RuntimeState::Running);
     assert!(status.fault.is_none());
-    assert!(!status.fault_latched);
-    assert!(!status.muted, "空洞不许顺手动用户静音");
+    assert!(!status.muted, "输入缺口不许顺手动用户静音");
 }
 
 // ===========================================================================
-// ② 连续空洞到容忍阈值（94 块）才锁存
+// ② 超过 STREAM_ABSENT_MS 没包：状态上报（不是故障）；收包恢复下一块就出声
 // ===========================================================================
 
 #[test]
-fn holes_latch_only_after_the_250ms_tolerance() {
+fn source_silent_beyond_threshold_is_reported_not_faulted() {
     let (mut runtime, handle) = runtime();
     let _first = run_filled_block(&mut runtime, &handle, 0, 0, 1_000, 1);
     assert_eq!(runtime.status().state, RuntimeState::Running);
 
-    // 93 块空洞（< 250 ms）：仍然 running，没有待上报故障。
-    run_holes(&mut runtime, 93);
-    let status = runtime.status();
-    assert_eq!(
-        status.state,
-        RuntimeState::Running,
-        "250 ms 以内不许锁存（93 块）"
-    );
-    assert!(!runtime.has_pending_fault(), "93 块空洞不许产生待上报故障");
-
-    // 第 94 块（= 250 ms）越过容忍时长：块路径报一次 Underrun 待上报故障。
-    let block = run_hole_block(&mut runtime);
-    assert_silent(&block, "threshold-crossing hole block");
-    assert!(
-        runtime.has_pending_fault(),
-        "连续 94 块无输入（250 ms）必须上报 Underrun"
-    );
-    assert_ne!(
-        runtime.status().state,
-        RuntimeState::Faulted,
-        "块路径只置 pending，锁存由控制路径 poll 完成"
-    );
-
-    // 控制路径 poll（与 rt-host 同一条路径）→ 真正 fail-closed 锁存。
-    runtime.poll_device();
-    let status = runtime.status();
-    assert_eq!(status.state, RuntimeState::Faulted);
-    assert!(status.fault_latched);
-    let fault = status.fault.expect("latched fault record");
-    assert_eq!(fault.reason, FaultReason::Underrun);
-    assert_eq!(
-        status.fault_auto_clear_blocks_left, 188,
-        "锁存瞬间自动恢复还差 188 个干净块（0.5 s）"
-    );
-
-    // 锁存期间输出照旧整块静音。
-    assert_silent(&run_hole_block(&mut runtime), "latched hole block");
-}
-
-// ===========================================================================
-// ③ 锁存后 188 个干净块自动恢复（数字写死）
-// ===========================================================================
-
-#[test]
-fn latched_hole_fault_auto_clears_after_188_clean_blocks() {
-    let (mut runtime, handle) = runtime();
-    let _first = run_filled_block(&mut runtime, &handle, 0, 0, 1_000, 1);
+    // 连续 94 块（T52 的旧锁存点）没有数据：仍然 running、没有 pending。
     run_holes(&mut runtime, 94);
-    runtime.poll_device();
-    assert_eq!(runtime.status().state, RuntimeState::Faulted);
-    assert_eq!(runtime.status().fault_auto_clear_blocks_left, 188);
-
-    // 前 186 个干净块（输入已经回来，但锁存还在，输出被安全硬静音）。
-    let resume_timestamp = BLOCK_FRAMES as u32;
-    run_clean_blocks(&mut runtime, &handle, 1, resume_timestamp, 1, 186);
-
-    // 第 187 个干净块：状态仍是 Faulted，倒计时剩 1（旧的 1875 块要等 5 s，这里锁 188）。
-    let b187 = run_filled_block(
-        &mut runtime,
-        &handle,
-        187,
-        resume_timestamp + (186 * BLOCK_FRAMES as u32),
-        3_000,
-        188,
-    );
-    assert_silent(&b187, "block 187 (still latched)");
     let status = runtime.status();
-    assert_eq!(status.state, RuntimeState::Faulted, "187 块还不够恢复");
-    assert!(status.fault_latched);
-    assert_eq!(status.fault_auto_clear_blocks_left, 1);
+    assert_eq!(status.state, RuntimeState::Running);
+    assert!(!runtime.has_pending_fault());
+    assert!(!status.output_stage.hard_muted);
 
-    // 第 188 个干净块：同一块上先按 fail-closed 静音、块尾 note_block_ok 触发自动恢复
-    // （恢复后的下一块真正出声，最多多一块 ≈2.7 ms 的静音）。
-    let b188 = run_filled_block(
-        &mut runtime,
-        &handle,
-        188,
-        resume_timestamp + (187 * BLOCK_FRAMES as u32),
-        3_000,
-        189,
-    );
-    assert_silent(&b188, "block 188 (auto-clear happens at its end)");
+    // 等过阈值：收包侧判据报 source_absent + 原因，但状态/故障标志一动不动。
+    thread::sleep(Duration::from_millis(STREAM_ABSENT_MS + 100));
+    let hole = run_hole_block(&mut runtime);
+    assert_silent(&hole, "absent block");
     let status = runtime.status();
-    assert_eq!(
-        status.state,
-        RuntimeState::Running,
-        "第 188 个干净块后必须自动恢复（0.5 s）"
-    );
+    assert_eq!(status.state, RuntimeState::Running);
+    assert!(status.fault.is_none());
     assert!(!status.fault_latched);
+    assert!(!runtime.has_pending_fault(), "源缺席也不许产生待上报故障");
     assert_eq!(status.fault_auto_clear_blocks_left, 0);
+    assert!(
+        !status.output_stage.hard_muted,
+        "源缺席时输出是补零，不是 hard_mute"
+    );
+    assert_eq!(status.output_stage.hard_muted_blocks, 0);
+    let source = status.input_sources[0];
+    assert!(
+        source.source_absent,
+        "超过 STREAM_ABSENT_MS 没包必须报源缺席"
+    );
+    assert_eq!(source.reason, Some(source_absence::SOURCE_SILENT));
+    assert!(
+        source.absent_ms.is_some_and(|ms| ms >= STREAM_ABSENT_MS),
+        "absent_ms must be >= {STREAM_ABSENT_MS}: {:?}",
+        source.absent_ms
+    );
+    assert_eq!(
+        runtime.safety().status().total_faults,
+        0,
+        "全程一次故障都没有"
+    );
 
-    // 恢复后的下一块恢复出声，且逐位直通。
-    let audible = run_filled_block(
+    // 收包恢复：下一块立即有真实媒体（没有 188 块自动恢复窗口，也没有清故障步骤）。
+    let recovered = run_filled_block(&mut runtime, &handle, 1, BLOCK_FRAMES as u32, -2_000, 2);
+    assert_media_resumed(
+        &recovered,
+        -2_000,
+        "first block after the source comes back",
+    );
+    let steady = run_filled_block(&mut runtime, &handle, 2, 2 * BLOCK_FRAMES as u32, -2_000, 3);
+    assert_bits(&steady, -2_000, "steady block after the resume fade");
+    let status = runtime.status();
+    assert_eq!(status.state, RuntimeState::Running);
+    assert!(status.fault.is_none());
+    assert_eq!(status.fault_auto_clear_blocks_left, 0);
+    assert_eq!(status.output_stage.hard_muted_blocks, 0);
+    let source = status.input_sources[0];
+    assert!(!source.source_absent);
+    assert_eq!(source.reason, None);
+    assert!(source.absent_ms.is_some_and(|ms| ms < STREAM_ABSENT_MS));
+}
+
+// ===========================================================================
+// ③ 冷启动无包：同样只补零，不快速锁存；首个包到达即出声
+// ===========================================================================
+
+#[test]
+fn cold_start_without_packets_is_silent_and_not_faulted() {
+    let (mut runtime, handle) = runtime();
+
+    // 刚构造：本次会话一个包都没有 → no_packet_yet（还不知道源会不会来）。
+    let fresh = runtime.status();
+    // 还没跑过块：监督器仍是 Idle（不因为"输入没数据"就进任何故障态）。
+    assert_eq!(fresh.state, RuntimeState::Idle);
+    assert!(fresh.fault.is_none());
+    let source = fresh.input_sources[0];
+    assert!(source.source_absent);
+    assert_eq!(source.reason, Some(source_absence::NO_PACKET_YET));
+    assert_eq!(source.absent_ms, None, "没有参考时刻时不编毫秒数");
+
+    // 持续没包但跑着块：仍然只补零，绝不锁存；超过阈值后原因升级成 source_silent。
+    thread::sleep(Duration::from_millis(STREAM_ABSENT_MS + 100));
+    run_holes(&mut runtime, 250);
+    let status = runtime.status();
+    assert_eq!(status.state, RuntimeState::Running);
+    assert!(status.fault.is_none());
+    assert!(!status.fault_latched);
+    assert!(
+        !runtime.has_pending_fault(),
+        "冷启动无包不许快速 fail-closed"
+    );
+    assert_eq!(status.fault_auto_clear_blocks_left, 0);
+    assert!(!status.output_stage.hard_muted);
+    assert_eq!(status.output_stage.hard_muted_blocks, 0);
+    let source = status.input_sources[0];
+    assert!(source.source_absent, "一个包都没到 = 无信号");
+    assert_eq!(source.reason, Some(source_absence::SOURCE_SILENT));
+    assert!(source.absent_ms.is_some_and(|ms| ms >= STREAM_ABSENT_MS));
+    assert_eq!(status.last_error, Some(codes::UNDERRUN));
+
+    // 第一个包到达：下一块就能出声，没有任何锁存/恢复等待。
+    let first = run_filled_block(&mut runtime, &handle, 0, 0, 1_234, 1);
+    assert_bits(&first, 1_234, "first audible block after cold start");
+    let status = runtime.status();
+    assert_eq!(status.state, RuntimeState::Running);
+    assert!(!status.input_sources[0].source_absent);
+    assert_eq!(status.input_sources[0].reason, None);
+}
+
+// ===========================================================================
+// ④ 判定表：有包/无包 × 本块是否凑满
+// ===========================================================================
+
+#[test]
+fn decision_table_packets_vs_block_fill() {
+    let (mut runtime, handle) = runtime();
+    let mut sent = 0u64;
+
+    // 行 1：有包 + 本块凑满 → 有媒体、源不缺席、零故障。
+    let block = run_filled_block(&mut runtime, &handle, 0, 0, 1_000, 1);
+    sent += 1;
+    assert_bits(&block, 1_000, "row 1: packets arrive, block filled");
+    let status = runtime.status();
+    assert!(!status.input_sources[0].source_absent);
+    assert!(status.fault.is_none());
+    assert!(!status.output_stage.hard_muted);
+
+    // 行 2：有包 + 本块没凑满（错误的 payload type：包到了但不产生媒体）
+    // → 补零、计饥饿、**源不缺席**（这正是"缓冲/重锚让消费侧没数据"的现场形态）。
+    for index in 0..4u16 {
+        handle.send(packet_with_pt(
+            99,
+            index,
+            0,
+            &vec![0i32; BLOCK_FRAMES * CHANNELS],
+        ));
+        sent += 1;
+        wait_for_packets(&runtime, sent);
+        assert_starved_tail(&run_hole_block(&mut runtime), "row 2: starved block");
+        thread::sleep(Duration::from_millis(60));
+    }
+    let source = source0(&runtime);
+    assert!(
+        !source.source_absent,
+        "包还在到（即使不产生媒体）：源没有缺席，不许把消费侧饥饿当故障"
+    );
+    assert_eq!(source.reason, None);
+    let status = runtime.status();
+    assert_eq!(status.state, RuntimeState::Running);
+    assert!(status.fault.is_none());
+    assert!(!runtime.has_pending_fault());
+    assert!(!status.output_stage.hard_muted);
+    assert!(status.input.underruns >= 4);
+
+    // 行 3：无包 + 本块没凑满，且已超阈值 → 补零 + 源缺席上报；仍不故障、不 hard_mute。
+    thread::sleep(Duration::from_millis(STREAM_ABSENT_MS + 100));
+    let absent_block = run_hole_block(&mut runtime);
+    assert_silent(&absent_block, "row 3: absent block");
+    let status = runtime.status();
+    assert_eq!(status.state, RuntimeState::Running);
+    assert!(status.fault.is_none());
+    assert!(!runtime.has_pending_fault());
+    assert!(!status.output_stage.hard_muted);
+    let source = status.input_sources[0];
+    assert!(source.source_absent);
+    assert_eq!(source.reason, Some(source_absence::SOURCE_SILENT));
+
+    // 行 4：无包 + 本块凑满 —— 不可能发生（没有包就没有媒体），这里用"包到了但块填满"
+    // 的组合验证另一个方向：帧到达后状态立刻回到有信号。
+    let block = run_filled_block(
         &mut runtime,
         &handle,
-        189,
-        resume_timestamp + (188 * BLOCK_FRAMES as u32),
-        5_000,
-        190,
+        5,
+        BLOCK_FRAMES as u32,
+        2_000,
+        sent + 1,
     );
-    assert_bits(&audible, 5_000, "first audible block after auto-clear");
-    let status = runtime.status();
-    assert!(
-        status.fault.is_none(),
-        "已恢复后不再报现役故障（历史记录在安全监督器里）"
+    assert_media_resumed(&block, 2_000, "row 4: packets arrive again, block filled");
+    let steady = run_filled_block(
+        &mut runtime,
+        &handle,
+        6,
+        2 * BLOCK_FRAMES as u32,
+        2_000,
+        sent + 2,
     );
-    assert_eq!(
-        status.last_error,
-        Some(codes::UNDERRUN),
-        "已恢复仍能看到最近的输入空洞（last_error 是最近一次错误语义）"
-    );
-    let safety = runtime.safety().status();
-    assert_eq!(safety.total_faults, 1, "只锁存过一次");
-    assert_eq!(
-        safety.last_fault.map(|fault| fault.reason),
-        Some(FaultReason::Underrun),
-        "故障记录保留 = 界面能显示「曾发生、已自动恢复」"
-    );
-    assert!(!safety.fault_latched);
+    assert_bits(&steady, 2_000, "row 4 steady: media continues");
+    assert!(!source0(&runtime).source_absent);
+    assert!(runtime.status().fault.is_none());
 }
 
 // ===========================================================================
-// ④ 空洞块不算干净块：输入仍缺失时不得"假恢复"
+// ⑤ 两路里只有一路缺席：逐路报告；另一路照常出声，整机不故障
 // ===========================================================================
 
 #[test]
-fn hole_blocks_do_not_fake_recover_a_latched_fault() {
-    let (mut runtime, handle) = runtime();
-    let _first = run_filled_block(&mut runtime, &handle, 0, 0, 1_000, 1);
-    run_holes(&mut runtime, 94);
-    runtime.poll_device();
-    assert_eq!(runtime.status().state, RuntimeState::Faulted);
-    assert_eq!(runtime.status().fault_auto_clear_blocks_left, 188);
+fn only_one_of_two_streams_absent_is_reported_per_stream() {
+    let (mut runtime, primary, _second) = runtime_two();
+    let samples = vec![1_000i32; BLOCK_FRAMES * CHANNELS];
+    primary.send(packet(0, 0, &samples));
+    wait_for_packets(&runtime, 1);
+    let block = runtime.run_block().expect("one stream filled").to_vec();
+    assert_bits(
+        &block,
+        1_000,
+        "primary stream passthrough with the second absent",
+    );
 
-    // 输入一直缺失：再跑 500 个空洞块，恢复进度必须是 0（不许"假恢复"成 running）。
-    run_holes(&mut runtime, 500);
     let status = runtime.status();
+    assert_eq!(status.input_sources.len(), 2, "两路各一项状态");
+    assert!(!status.input_sources[0].source_absent, "主流有包");
+    assert!(status.input_sources[1].source_absent, "第二路从没来过包");
     assert_eq!(
-        status.state,
-        RuntimeState::Faulted,
-        "输入仍缺失时空洞块不许把状态恢复成 running"
+        status.input_sources[1].reason,
+        Some(source_absence::NO_PACKET_YET)
     );
-    assert!(status.fault_latched);
     assert_eq!(
-        status.fault_auto_clear_blocks_left, 188,
-        "空洞块不推进 clean 计数（否则就是 2026-12-13 现场那种 running/faulted 反复跳）"
+        status
+            .input_sources
+            .iter()
+            .filter(|source| source.source_absent)
+            .count(),
+        1
     );
+    assert_eq!(status.state, RuntimeState::Running);
+    assert!(status.fault.is_none());
+    assert!(!runtime.has_pending_fault());
+    assert!(!status.output_stage.hard_muted);
 
-    // 非自动恢复的故障（处理器）连自动恢复都不适用：空洞块同样不推进。
-    let mut supervisor = SafetySupervisor::new(SafetyPolicy::default());
-    supervisor.start();
-    supervisor.note_processor_fault("injected processor fault");
-    for _ in 0..500 {
-        supervisor.note_dirty_block();
-    }
-    let safety = supervisor.status();
-    assert_eq!(safety.state, RuntimeState::Faulted);
-    assert_eq!(safety.auto_clear_blocks_left, 0);
-    assert_eq!(safety.blocks, 500, "已处理块计数照常推进");
+    // 主流继续有包、第二路超过阈值缺席：仍然逐路报告、整机 running、输出还是主流媒体。
+    thread::sleep(Duration::from_millis(STREAM_ABSENT_MS + 100));
+    let samples = vec![2_000i32; BLOCK_FRAMES * CHANNELS];
+    primary.send(packet(1, BLOCK_FRAMES as u32, &samples));
+    wait_for_packets(&runtime, 2);
+    let block = runtime.run_block().expect("primary still filled").to_vec();
+    assert_bits(
+        &block,
+        2_000,
+        "primary audio survives the second stream being absent",
+    );
+    let status = runtime.status();
+    assert!(!status.input_sources[0].source_absent);
+    assert!(status.input_sources[1].source_absent);
+    assert_eq!(
+        status.input_sources[1].reason,
+        Some(source_absence::SOURCE_SILENT)
+    );
+    assert_eq!(status.state, RuntimeState::Running);
+    assert!(status.fault.is_none());
 }
 
 // ===========================================================================
-// ⑤ 用户静音与空洞互不干扰
+// ⑥ 用户静音与输入缺失互不干扰
 // ===========================================================================
 
 #[test]
-fn user_mute_and_input_holes_are_independent() {
+fn user_mute_and_input_starvation_are_independent() {
     let (mut runtime, handle) = runtime();
-    // 先跑一块正常输入（监督器进 Running；rt-host 的静音请求也总是在运行中到来）。
     let warm = run_filled_block(&mut runtime, &handle, 0, 0, 1_000, 1);
     assert_bits(&warm, 1_000, "warm-up block");
     assert_eq!(runtime.status().state, RuntimeState::Running);
@@ -593,27 +718,28 @@ fn user_mute_and_input_holes_are_independent() {
     assert!(status.muted);
     assert!(status.output_stage.program_mute_applied);
 
-    // 空洞：输出仍静音，但不锁存；用户静音保持（空洞不解除用户静音）。
+    // 输入缺失：输出仍静音，但既不是故障也不是硬静音；用户静音保持。
     let hole = run_hole_block(&mut runtime);
-    assert_silent(&hole, "user-muted hole block");
+    assert_silent(&hole, "user-muted starved block");
     let status = runtime.status();
     assert_eq!(
         status.state,
         RuntimeState::Muted,
-        "空洞不许把用户静音状态顶掉"
+        "输入缺失不许顶掉用户静音状态"
     );
     assert!(status.muted);
     assert!(status.output_stage.program_mute_applied);
+    assert!(!status.output_stage.hard_muted, "用户静音不是 hard_mute");
     assert!(status.fault.is_none());
     assert!(!runtime.has_pending_fault());
     assert!(runtime.safety().user_mute_requested(), "用户意图仍被记住");
 
-    // 输入恢复后仍是用户静音（静音不会被空洞/恢复顺手解开）。
+    // 输入恢复后仍是用户静音（静音不会被输入缺失/恢复顺手解开）。
     let recovered = run_filled_block(&mut runtime, &handle, 2, 2 * BLOCK_FRAMES as u32, 2_000, 3);
     assert_silent(&recovered, "recovered but user-muted block");
     assert_eq!(runtime.status().state, RuntimeState::Muted);
 
-    // 解除用户静音 → 恢复出声，安全状态是 Running（空洞没有留下故障）。
+    // 解除用户静音 → 恢复出声，安全状态是 Running（输入缺失没有留下故障）。
     runtime.request_mute(false);
     let audible = run_filled_block(&mut runtime, &handle, 3, 3 * BLOCK_FRAMES as u32, 4_000, 4);
     assert_bits(&audible, 4_000, "unmuted block");
@@ -621,8 +747,9 @@ fn user_mute_and_input_holes_are_independent() {
     assert_eq!(status.state, RuntimeState::Running);
     assert!(!status.muted);
     assert!(status.fault.is_none());
+    assert_eq!(status.output_stage.hard_muted_blocks, 0);
 
-    // 监督器层：输入欠载自动恢复后回到 Muted（不是 Running），用户静音不被顺手解除。
+    // 监督器层：note_underrun 的旧 API 语义不变，用户静音不被自动恢复顺手解除。
     let mut supervisor = SafetySupervisor::new(SafetyPolicy::default());
     supervisor.start();
     supervisor.set_user_mute(true);

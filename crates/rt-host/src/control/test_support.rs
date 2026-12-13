@@ -393,6 +393,7 @@ impl ControlTarget for FakeTarget {
             blocks: self.engine.stats().blocks,
             input: khaen_host::aes67_input::Aes67InputStats::default(),
             input_streams: vec![khaen_host::aes67_input::Aes67InputStats::default()],
+            input_sources: Vec::new(),
             input_mode: "aes67",
             capture: None,
             output: khaen_host::alsa_backend::AlsaStats::default(),

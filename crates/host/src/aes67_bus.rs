@@ -5,7 +5,10 @@
 //!
 //! - 每路只写自己 `channels_map` 指定的槽位，未映射槽位是 0；
 //! - 多个流写到同一槽位时按样本相加（f64 累加，最后转 f32），**不是** last-wins；
-//! - 断流/欠载/未锚定的流按贡献 0 处理：不 gate 其它流，也不断开总线；
+//! - 断流/欠载的流照常混入**本块已到位的媒体**（块内先放实际可用媒体、其余补零，T343 口径），
+//!   并在媒体结束处做 1 ms 淡出（[`FADE_MS`]）；包恢复时做 1 ms 淡入。输入缺数据**不许硬切**
+//!   （D-049：补零就行，但补零不是"咔一下"）；冷启动（从未出过声）不做淡入，保持逐位直通；
+//! - 未锚定/预热（Warmup）的流贡献 0：不 gate 其它流，也不断开总线；
 //! - 不自动归一化、不加 limiter；|sum| > 1.0 的样本计数上报（供上层 headroom/clip meter），
 //!   写入值保持未缩放，由调用方决定增益/保护；
 //! - 所有缓冲在构造期分配，`feed_packet` / `fill_block` 不分配、不加锁、不做 IO、不 panic。
@@ -23,6 +26,63 @@ use khaen_asrc::Interpolation;
 
 /// 一条输入总线最多容纳的 AES67 流数（内存/诊断预算；不是协议上限）。
 pub const MAX_BUS_STREAMS: usize = 16;
+
+/// 输入缺数据/恢复时的淡出淡入时长（毫秒）。
+///
+/// 为什么是 1 ms：PLC（`aes67_input`）的丢包补位尾巴/恢复十字淡化用同一口径（`PLC_FADE_MS`），
+/// 1 ms @48 kHz = 48 帧，足够把"上一块最后一个样本 → 0"和"0 → 恢复媒体"这两个台阶抹成
+/// 听感上的连续过渡，又短到不影响节拍/延迟（不引入可闻的起音延迟）。
+///
+/// 为什么在总线做：`Aes67Input` 的 PLC 只给**丢包空洞**写衰减尾巴，真正的"没数据"（欠载/
+/// 预热）帧它按设计保持数字 0 —— 于是块边界就是硬切。总线是最后一道"多流 → 一条输入块"的
+/// 汇合点，在这里给每路补 1 ms 淡出/淡入，既不动输入的媒体游标，也不 gate 其它流。
+pub const FADE_MS: u32 = 1;
+
+/// 一路输入的 1 ms 淡出/淡入状态（构造期分配；块路径只做运算）。
+#[derive(Debug)]
+struct StreamFade {
+    /// 每输出声道的"最后实际写出样本"：淡出从这里开始；全 0 = 已经静音。
+    last: Vec<f32>,
+    /// 淡出已写帧数（== `fade_frames` = 空闲/已完成）。
+    out_pos: usize,
+    /// 淡入已写帧数（== `fade_frames` = 不淡入）。
+    in_pos: usize,
+    /// 上一块是否"没填满"（用于识别 缺 → 有 的恢复沿）。
+    was_incomplete: bool,
+    /// 是否出过声：冷启动的第一段媒体不做淡入（保持逐位直通契约）。
+    ever_filled: bool,
+}
+
+impl StreamFade {
+    fn new(channels: usize, fade_frames: usize) -> Self {
+        Self {
+            last: vec![0.0; channels],
+            out_pos: fade_frames,
+            in_pos: fade_frames,
+            was_incomplete: false,
+            ever_filled: false,
+        }
+    }
+}
+
+/// 1 ms 对应的帧数（至少 1；采样率来自流配置）。
+fn fade_frames_for(sample_rate: u32) -> usize {
+    let frames = u64::from(sample_rate.max(1)) * u64::from(FADE_MS) / 1_000;
+    usize::try_from(frames).unwrap_or(usize::MAX).max(1)
+}
+
+/// 淡出包络（1 → 0）与淡入包络（0 → 1），半汉宁：端点连续、首尾都不带台阶。
+fn fade_envelopes(fade_frames: usize) -> (Vec<f32>, Vec<f32>) {
+    let step = core::f32::consts::PI / fade_frames as f32;
+    let mut out = Vec::with_capacity(fade_frames);
+    let mut into = Vec::with_capacity(fade_frames);
+    for index in 1..=fade_frames {
+        let phase = step * index as f32;
+        out.push(0.5 * (1.0 + phase.cos()));
+        into.push(0.5 * (1.0 - phase.cos()));
+    }
+    (out, into)
+}
 
 /// 多流输入总线错误（稳定名字供证据/日志；不参与 RT 决策）。
 ///
@@ -199,6 +259,14 @@ pub struct Aes67InputBus {
     ///
     /// 关闭时块路径只多这一次可预测的 bool 判断：不读时钟、不写事件、零分配。
     probe_enabled: bool,
+    /// 每路 1 ms 淡出/淡入状态（构造期分配；[`FADE_MS`]）。
+    stream_fades: Vec<StreamFade>,
+    /// 淡出包络（1 → 0；长度 = `fade_frames`）。
+    fade_out_env: Vec<f32>,
+    /// 淡入包络（0 → 1；长度 = `fade_frames`）。
+    fade_in_env: Vec<f32>,
+    /// 淡出/淡入帧数（[`FADE_MS`] 按采样率折算）。
+    fade_frames: usize,
 }
 
 impl Aes67InputBus {
@@ -325,6 +393,12 @@ impl Aes67InputBus {
         let trace = std::env::var("KHAEN_FEED_TRACE")
             .map(|value| value == "1")
             .unwrap_or(false);
+        // D-049：每路 1 ms 淡出/淡入（构造期分配包络与状态，块路径零分配）。
+        let fade_frames = fade_frames_for(first.sample_rate);
+        let (fade_out_env, fade_in_env) = fade_envelopes(fade_frames);
+        let stream_fades = (0..streams.len())
+            .map(|_| StreamFade::new(output_channels, fade_frames))
+            .collect();
         Ok(Self {
             output_channels,
             block_frames,
@@ -337,7 +411,16 @@ impl Aes67InputBus {
             over_range_samples: 0,
             trace,
             probe_enabled,
+            stream_fades,
+            fade_out_env,
+            fade_in_env,
+            fade_frames,
         })
+    }
+
+    /// 1 ms 淡出/淡入的帧数（测试/文档口径；构造期固定）。
+    pub fn fade_frames(&self) -> usize {
+        self.fade_frames
     }
 
     /// 输入事件探针是否开启（构造期固定；块路径据此决定要不要读时钟）。
@@ -448,26 +531,29 @@ impl Aes67InputBus {
         let mut filled = 0usize;
         let mut warmup = 0usize;
         let mut underrun = 0usize;
-        for (index, input) in self.inputs.iter_mut().enumerate() {
+        let block_frames = self.block_frames;
+        let stream_count = self.inputs.len();
+        for index in 0..stream_count {
             let stream = u16::try_from(index).unwrap_or(u16::MAX);
-            let outcome = input.fill_block_at(&mut self.scratch, now_ns, stream);
-            bus_fill_trace(
-                self.trace,
-                index,
-                &outcome.status,
-                input.cursor_state(),
-                input.jitter_fill(),
-                input.stats(),
-            );
-            match outcome.status {
-                BlockStatus::Filled => {
-                    filled += 1;
-                    for (mix, sample) in self.mix.iter_mut().zip(self.scratch.iter()) {
-                        *mix += f64::from(*sample);
-                    }
-                }
-                BlockStatus::Warmup => warmup += 1,
-                BlockStatus::Underrun => underrun += 1,
+            let outcome = {
+                let input = &mut self.inputs[index];
+                let outcome = input.fill_block_at(&mut self.scratch, now_ns, stream);
+                bus_fill_trace(
+                    self.trace,
+                    index,
+                    &outcome.status,
+                    input.cursor_state(),
+                    input.jitter_fill(),
+                    input.stats(),
+                );
+                outcome
+            };
+            // 块内**已到位的媒体帧数**：Filled = 整块（含 PLC 等长补位尾巴）；
+            // Underrun = 块内先放的实际可用媒体（T343：游标不越过没到的媒体）；Warmup = 0。
+            let media_frames = match outcome.status {
+                BlockStatus::Filled => block_frames,
+                BlockStatus::Underrun => outcome.frames.min(block_frames),
+                BlockStatus::Warmup => 0,
                 BlockStatus::WrongOutputLength { .. } => {
                     // scratch 长度由构造期固定，不可能走到这里；按配置错误上报而不是静默。
                     return Err(BusError::Stream {
@@ -477,7 +563,16 @@ impl Aes67InputBus {
                         ),
                     });
                 }
+            };
+            let complete = media_frames == block_frames;
+            if complete {
+                filled += 1;
+            } else if outcome.status == BlockStatus::Underrun {
+                underrun += 1;
+            } else {
+                warmup += 1;
             }
+            self.mix_stream(index, media_frames, complete);
         }
         let mut over = 0usize;
         for (slot, sum) in out.iter_mut().zip(self.mix.iter()) {
@@ -502,6 +597,89 @@ impl Aes67InputBus {
             frames: if filled > 0 { self.block_frames } else { 0 },
             over_range_samples: over,
         })
+    }
+
+    /// 把一路的 `scratch`（本块已到位媒体 + 淡出/淡入）混入 `mix`。
+    ///
+    /// D-049：输入缺数据**不许硬切**。Aes67Input 的 PLC 只给丢包空洞写衰减尾巴，
+    /// 真正的"没数据"帧保持数字 0；因此这里在媒体结束后补 1 ms 淡出，并在这路从
+    /// "没填满"回到"填满"时给媒体加 1 ms 淡入（冷启动第一段媒体不淡入：逐位直通契约）。
+    ///
+    /// 实时约束：零分配、无锁、无 IO、不 panic（包络/状态都在构造期分配）。
+    fn mix_stream(&mut self, index: usize, media_frames: usize, complete: bool) {
+        let channels = self.output_channels;
+        let block_frames = self.block_frames;
+        let fade_frames = self.fade_frames;
+        let fade = &mut self.stream_fades[index];
+        // 恢复沿：这一路上一块没填满、这一块填满了 → 从 0 淡入（冷启动除外）。
+        if complete && fade.was_incomplete && fade.ever_filled {
+            fade.in_pos = 0;
+        }
+        let fade_in = fade.in_pos < fade_frames;
+        let mut gain_pos = fade.in_pos;
+        let mut last_gain = 1.0f32;
+        for frame in 0..media_frames {
+            let gain = if fade_in {
+                self.fade_in_env[gain_pos.min(fade_frames - 1)]
+            } else {
+                1.0
+            };
+            last_gain = gain;
+            let source = frame * channels;
+            let destination = source;
+            for channel in 0..channels {
+                self.mix[destination + channel] += f64::from(self.scratch[source + channel] * gain);
+            }
+            if fade_in && gain_pos < fade_frames {
+                gain_pos += 1;
+            }
+        }
+        fade.in_pos = if fade_in {
+            gain_pos.min(fade_frames)
+        } else {
+            fade_frames
+        };
+        if complete {
+            // 填满了：记下最后实际写出的样本（下一次淡出的起点），淡出回到空闲。
+            let last = (block_frames - 1) * channels;
+            for channel in 0..channels {
+                fade.last[channel] = self.scratch[last + channel] * last_gain;
+            }
+            fade.out_pos = fade_frames;
+            fade.was_incomplete = false;
+            fade.ever_filled = true;
+            return;
+        }
+        // 没填满：媒体之后（或整块）从最后一个媒体样本 1 ms 淡出到 0。
+        if media_frames > 0 {
+            let last = (media_frames - 1) * channels;
+            for channel in 0..channels {
+                fade.last[channel] = self.scratch[last + channel] * last_gain;
+            }
+            fade.out_pos = 0;
+        } else if fade.out_pos >= fade_frames && fade.ever_filled {
+            // 上一块有声、这一块整块没媒体：从这里开始淡出。
+            fade.out_pos = 0;
+        }
+        if fade.out_pos < fade_frames && fade.last.iter().any(|sample| *sample != 0.0) {
+            let mut frame = media_frames;
+            let mut written = fade.out_pos;
+            while frame < block_frames && written < fade_frames {
+                let envelope = f64::from(self.fade_out_env[written]);
+                let destination = frame * channels;
+                for channel in 0..channels {
+                    self.mix[destination + channel] += f64::from(fade.last[channel]) * envelope;
+                }
+                written += 1;
+                frame += 1;
+            }
+            fade.out_pos = written;
+            if fade.out_pos >= fade_frames {
+                // 淡出完成：归零，后续块不再重复从旧样本淡出。
+                fade.last.fill(0.0);
+            }
+        }
+        fade.was_incomplete = true;
     }
 
     /// 累计统计快照（分配 Vec；控制面/测试用，不能在 RT 路径调用）。

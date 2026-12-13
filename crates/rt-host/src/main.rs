@@ -1438,6 +1438,14 @@ mod app {
     pub(crate) const RX_GAP_SNAPSHOT_ABSENT_REASON: &str =
         "the status file was written without the runtime's receive-gap snapshot (test/legacy entry), so the arrival shape is unknown rather than zero";
 
+    /// `input_streams[].source_absent` / `absent_ms` / `reason` 为 null 的原因
+    /// （采集模式没有 UDP 收包线程可看，或测试/旧入口不带运行时源状态）。
+    ///
+    /// 为什么不填 false：false 的含义是「最近有包到达」，采集模式/旧入口并没有这个事实，
+    /// 填 false 会被读成「源健康」。
+    pub(crate) const SOURCE_STATUS_UNAVAILABLE: &str =
+        "no receive-side source watch for this stream: capture input has no UDP receiver, and test/legacy entries write the status without the runtime source state, so the source presence is unknown rather than healthy";
+
     /// 到达偏差探针的只读视图（毫秒；负 = 早到）。
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(crate) struct ProbePeekView {
@@ -1807,7 +1815,8 @@ mod app {
                 .iter()
                 .enumerate()
                 .map(|(index, stream)| {
-                    serde_json::json!({
+                    let source = status.input_sources.get(index).copied();
+                    let mut entry = serde_json::json!({
                         "packets": stream.packets,
                         "frames_received": stream.frames_received,
                         "frames_filled": stream.frames_filled,
@@ -1826,6 +1835,9 @@ mod app {
                         "hole_concealed_frames": stream.hole_concealed_frames,
                         "hole_skipped_frames": stream.hole_skipped_frames,
                         "media_credit_frames": stream.media_credit_frames,
+                        // T55（丢包补位 PLC）：改前这两个字段恒 0 = 补位在硬切。
+                        "plc_concealed_frames": stream.plc_concealed_frames,
+                        "plc_crossfades": stream.plc_crossfades,
                         // T322：接收侧重排的可观测面（口径与发送端对齐）。
                         // - write_behind_accepted / reorder_absorbed_ms：实际吸收了多少（帧→ms）；
                         // - reorder_depth_max_pkts / _ms：观测到的最深重排（包数 + 媒体时间，跨 ptime 可比）；
@@ -1863,7 +1875,37 @@ mod app {
                         "gap": render_rx_gap(
                             input_buffers.and_then(|buffers| buffers.gaps.get(index)),
                         ),
-                    })
+                    });
+                    // D-048/D-049：收包侧输入源状态（加法字段；**不是故障**，不影响
+                    // state/fault_latched，输出照常补零）。取不到快照时给 null + 原因。
+                    if let Some(object) = entry.as_object_mut() {
+                        match source {
+                            Some(source) => {
+                                object.insert(
+                                    String::from("source_absent"),
+                                    serde_json::json!(source.source_absent),
+                                );
+                                object.insert(
+                                    String::from("absent_ms"),
+                                    serde_json::json!(source.absent_ms),
+                                );
+                                object.insert(
+                                    String::from("reason"),
+                                    serde_json::json!(source.reason),
+                                );
+                            }
+                            None => {
+                                object
+                                    .insert(String::from("source_absent"), serde_json::Value::Null);
+                                object.insert(String::from("absent_ms"), serde_json::Value::Null);
+                                object.insert(
+                                    String::from("reason"),
+                                    serde_json::json!(SOURCE_STATUS_UNAVAILABLE),
+                                );
+                            }
+                        }
+                    }
+                    entry
                 })
                 .collect(),
         );
@@ -2762,6 +2804,7 @@ mod tests {
                 jitter_fill: 192,
                 ..Default::default()
             }],
+            input_sources: Vec::new(),
             input_mode: "aes67",
             capture: None,
             output: AlsaStats::default(),
@@ -3793,6 +3836,53 @@ mod tests {
         assert_eq!(doc["last_device_error"], serde_json::Value::Null);
         // 原子替换：临时文件不残留。
         assert!(!path.with_extension("tmp").exists());
+    }
+
+    /// D-049：`input_streams[]` 每路带收包侧源状态（加法字段）。
+    ///
+    /// `source_absent` 是**状态不是故障**：顶层 `state`/`fault_latched` 不受影响；
+    /// 取不到快照（采集模式/旧入口）时给 null + 原因，不填 false。
+    #[test]
+    fn status_file_reports_receive_side_source_state() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "khaen-rt-host-status-source-{}.json",
+            std::process::id()
+        ));
+        let mut runtime_status = status();
+        runtime_status.input_sources = vec![khaen_host::runtime::InputSourceStatus {
+            stream: 0,
+            source_absent: true,
+            absent_ms: Some(321),
+            reason: Some(khaen_host::runtime::source_absence::SOURCE_SILENT),
+        }];
+        app::write_status_file(&path, &runtime_status, &DeviceLifecycle::new())
+            .expect("write status file");
+        let text = std::fs::read_to_string(&path).expect("read status file");
+        let _ = std::fs::remove_file(&path);
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let stream = &doc["input_streams"][0];
+        assert_eq!(stream["source_absent"], serde_json::json!(true));
+        assert_eq!(stream["absent_ms"], serde_json::json!(321));
+        assert_eq!(stream["reason"], serde_json::json!("source_silent"));
+        // 源缺席只是状态：顶层故障/锁存标志必须不动。
+        assert_eq!(doc["state"], serde_json::json!("running"));
+        assert_eq!(doc["fault_latched"], serde_json::json!(false));
+
+        // 取不到快照（采集模式/旧入口）：null + 原因，不填 false。
+        let mut absent = status();
+        absent.input_mode = "alsa_capture";
+        app::write_status_file(&path, &absent, &DeviceLifecycle::new()).expect("write status file");
+        let text = std::fs::read_to_string(&path).expect("read status file");
+        let _ = std::fs::remove_file(&path);
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let stream = &doc["input_streams"][0];
+        assert!(stream["source_absent"].is_null());
+        assert!(stream["absent_ms"].is_null());
+        assert_eq!(
+            stream["reason"],
+            serde_json::json!(app::SOURCE_STATUS_UNAVAILABLE)
+        );
     }
 
     #[test]

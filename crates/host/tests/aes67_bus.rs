@@ -149,14 +149,27 @@ fn two_streams_map_into_disjoint_bus_slots() {
         expected(&[0.25, -0.5, 0.5, 0.25, 0.75, -1.0, 0.125, 0.0])
     );
 
-    // 第二块两路都没有新数据：整块静音，但 fill 照常返回、不 gate。
+    // 第二块两路都没有新数据：补零 + 1 ms 淡出（D-049：缺数据不许硬切），fill 照常返回、不 gate。
     let (filled, out) = fill(&mut bus);
     assert_eq!(filled, 0);
-    assert!(out.iter().all(|&value| value == 0.0));
+    assert!(
+        out.iter().any(|&value| value != 0.0),
+        "缺数据必须从上一块最后一个样本淡出，不能整块硬切成 0"
+    );
+    // 淡出走完（1 ms @48 kHz = 48 帧；块长 2 帧 → 24 块）之后必须是数字静音。
+    let fade_blocks = bus.fade_frames().div_ceil(bus.block_frames()) + 1;
+    for _ in 0..fade_blocks {
+        let _ = fill(&mut bus);
+    }
+    let (_, silent) = fill(&mut bus);
+    assert!(
+        silent.iter().all(|&value| value == 0.0),
+        "淡出结束后必须是数字静音"
+    );
     let stats = bus.stats();
-    assert_eq!(stats.blocks, 2);
+    assert_eq!(stats.blocks, 3 + fade_blocks as u64);
     assert_eq!(stats.filled_blocks, 1);
-    assert_eq!(stats.silent_blocks, 1);
+    assert_eq!(stats.silent_blocks, stats.blocks - 1);
     assert_eq!(stats.streams.len(), 2);
 }
 

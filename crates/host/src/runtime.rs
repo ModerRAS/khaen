@@ -17,6 +17,29 @@
 //! 该时钟是进程内 [`std::time::Instant`]（Linux CLOCK_MONOTONIC / Windows QPC）：跨线程
 //! 可比较、不分配、不加锁。**禁止**用块序号/块时长合成到达时刻（那会把网络抖动抹平）。
 //!
+//! # 输入缺失不是故障（D-048/D-049，2026-12-13 产品口径）
+//!
+//! 现场口径（用户原话）：卡就卡了……真没接到、缓冲区也没有了，就补零就行了。因此：
+//!
+//! - **消费侧这一块没凑满数据 ≠ 输入源出故障**：抖动缓冲预填/重锚/预热本来就会短暂
+//!   让 `filled_streams == 0`。旧实现把「连续几块没数据」当欠载锁存，于是 6 ms 的网络
+//!   抖动被放大成约 5 s 的整机 fail-closed 静音（N150 实测）；T52 把阈值放宽到 250 ms
+//!   只是过渡，判据仍然错位——水位/重锚与故障判定会抢同一个判断权。
+//! - **块路径只补零**：本块没凑满时 `fill_block` 已经把缺口写成数字 0，图继续前进、
+//!   引擎状态保持 running，输出就是「补零后的节目」；**不再**因输入缺失硬静音整机。
+//! - **收包侧看门狗只做状态上报**：[InputSourceWatch] 在收包线程记录每路「最近一次成功
+//!   收包的到达时刻」（Relaxed 原子量），控制面 [Runtime::input_source_status] 给出
+//!   `source_absent` / `absent_ms` / `reason`。它不是故障：不改 `state`、不设
+//!   `fault_latched`、不触发静音（D-049）。
+//! - **冷启动同理**：还没有任何包时输出只能是静音（补零），收到包就出声，不「快速锁存」。
+//! - **fail-closed 只留给真正的安全风险**（D-047）：输出设备丢失、DSP/图故障、坏系数
+//!   仍锁存静音；「输入没数据」不属于这一类——那一刻输出本来就没有内容，补零即可。
+//! - **自适应控制器仍是水位唯一 owner**：饥饿/重锚事件照旧反馈给 `Aes67Input` 的自适应
+//!   控制器（提升目标水位）；安全层不碰目标水位。
+//!
+//! 判据阈值 [STREAM_ABSENT_MS] 放在收包侧而不是消费侧，是为了让「源真的不发了」与
+//! 「源还在发、只是缓冲没凑满」在状态上可区分；块线程不需要为此做任何决定。
+//!
 //! # 线程与职责
 //!
 //! | 线程 | 入口 | 允许做的事 |
@@ -156,11 +179,12 @@ pub mod codes {
     pub const ENGINE: &str = "ERR_RUNTIME_ENGINE";
     /// 输出后端错误。
     pub const BACKEND: &str = "ERR_RUNTIME_BACKEND";
-    /// 输入空洞/连续欠载：本块的输入没填上（输出已按 fail-closed 整块静音）。
+    /// 输入缺口：本块的输入没填满（块内已按「补零」处理，图继续前进）。
     ///
-    /// 两种强度共用这个码（status 的 `state`/`fault_latched` 区分）：
-    /// - 空洞在容忍时长内：只补静音，`state` 仍是 running/muted，不锁存；
-    /// - 连续无输入超过容忍时长（默认 250 ms）：`note_fault(Underrun)` 锁存进 faulted。
+    /// 2026-12-13（D-048/D-049）起**不再决定故障**：连续无数据只累计饥饿计数并让
+    /// 自适应控制器加水深；块路径不 `note_fault`、不锁存、不硬静音。源是否真的缺席
+    /// 由收包侧看门狗另行上报（`Runtime::input_source_status` 的 `source_absent`）。
+    /// 保留这个错误码只为「最近一次错误」语义与既有读方兼容。
     pub const UNDERRUN: &str = "ERR_RUNTIME_INPUT_UNDERRUN";
     /// 输入连续溢出达到安全阈值。
     pub const OVERRUN: &str = "ERR_RUNTIME_INPUT_OVERRUN";
@@ -190,6 +214,154 @@ pub mod codes {
     pub const RECONFIGURE_VERIFY: &str = "ERR_RECONFIGURE_HW_VERIFY";
     /// 热重配失败且旧配置也恢复不了（设备/收包至少一项没回到旧状态）。
     pub const RECONFIGURE_ROLLBACK: &str = "ERR_RECONFIGURE_ROLLBACK";
+}
+
+/// 一路输入源被判定为「源无信号」的阈值（毫秒，**收包侧**判据）。
+///
+/// 为什么是 200 ms（每条都有实测依据，不是拍的）：
+/// - **≥ 10× 实测到达间隔**：两路 RTP 的最大到达间隔是 6 ms / 3 ms（N150 上 tcpdump
+///   60 s，无 100 ms 以上空洞）；200 ms ≈ 33× 最坏间隔，突发排空/调度抖动不会误报；
+/// - **> 一次重锚 + 预热的代价**：一次时间线重锚实测 10–32 ms（4–12 个 Warmup 块，
+///   见 HANDOFF/20261213-khaen-input-reanchor-diagnosis/REPORT.md），200 ms ≈ 6×；
+///   而且这个看门狗看的是「包有没有到」——重锚/预热期间包照常到达，所以这条只是余量；
+/// - **足够小**：源真的断了，状态在 0.2 s 内就能说清（输出不受影响，仍在补零跑）；
+/// - **不与 T52 的 250 ms 打架**：旧容忍阈值只剩统计/兼容用途，新判据比它更早给出
+///   明确原因。
+pub const STREAM_ABSENT_MS: u64 = 200;
+
+/// 输入源状态的原因字符串（稳定名字；状态/日志直接引用，不随实现变化）。
+pub mod source_absence {
+    /// 本次输入会话还没有收到过任何包（冷启动 / 刚恢复输入）。
+    pub const NO_PACKET_YET: &str = "no_packet_yet";
+    /// 距最近一次收包已超过 [`super::STREAM_ABSENT_MS`]。
+    pub const SOURCE_SILENT: &str = "source_silent";
+    /// 该路收包线程没在跑（被停掉/已经退出），无法判断源状态。
+    pub const RECEIVER_STOPPED: &str = "receiver_stopped";
+    /// 输入被控制面暂停（校准期间）：不是源缺席，只是我们没在收。
+    pub const INPUT_PAUSED: &str = "input_paused";
+}
+
+/// 一路输入源的收包侧状态（控制面快照；**不是故障**）。
+///
+/// 语义（D-049）：`source_absent` 只回答问题「这一路最近还有没有包到达」，不改变
+/// `RuntimeState`、不设 `fault_latched`、不触发静音。输入缺失时块路径补零、图继续跑；
+/// 恢复收包后本字段下一拍就变 false，没有 188 块的自动恢复窗口。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputSourceStatus {
+    /// 流下标（0 = 主流；与 `RuntimeConfig` 流表同序）。
+    pub stream: usize,
+    /// 该路当前是否无信号（超过 [`STREAM_ABSENT_MS`] 没包，或本次会话一个包都没到）。
+    pub source_absent: bool,
+    /// 距最近一次收包的时长（毫秒）；None = 本次输入会话还没有过包（冷启动/刚恢复）。
+    pub absent_ms: Option<u64>,
+    /// `source_absent` 的原因（[`source_absence`] 里的稳定字符串；有信号时 None）。
+    pub reason: Option<&'static str>,
+}
+
+/// 收包侧输入源看门狗：每路「最近一次成功收包的到达时刻」（单调钟 ns；0 = 从未收到）。
+///
+/// 为什么放在收包线程：判断「源还在不在」的权威事实是「有没有包到达」，而不是「消费侧
+/// 这几块凑没凑满」——缓冲区预填/重锚/预热本来就会短暂让消费侧没数据（D-048）。
+///
+/// 实时约束：收包线程每成功收一个包做一次 Relaxed 原子写（无锁、不分配、不阻塞），
+/// 控制面读。块路径不读它：输入缺失已经不需要块线程做任何故障决定。
+#[derive(Debug)]
+pub struct InputSourceWatch {
+    /// 每路最近一次到达时刻（ns；0 = 本会话还没有包）。
+    last_arrival_ns: Vec<AtomicU64>,
+    /// 本输入会话的起点（ns）：一个包都没收到时，用它判断"已经静默多久"。
+    ///
+    /// 没有它的话，"从未收到包"会永远停在 `no_packet_yet`，无法在持续无包后升级成
+    /// `source_silent`（两路里有一路从开机就没接上，状态必须能说清。
+    started_ns: AtomicU64,
+}
+
+impl InputSourceWatch {
+    /// 按流数分配（构造期一次；之后零分配）。`started_ns` 是本次输入会话的起点
+    /// （与收包到达时刻同一个单调钟）。
+    pub fn new(streams: usize, started_ns: u64) -> Self {
+        Self {
+            last_arrival_ns: (0..streams).map(|_| AtomicU64::new(0)).collect(),
+            started_ns: AtomicU64::new(started_ns),
+        }
+    }
+
+    /// 收包线程：记录一路的最近到达时刻（Relaxed 原子写；RT 安全）。
+    #[inline]
+    pub fn note_arrival(&self, stream: usize, arrival_ns: u64) {
+        if let Some(slot) = self.last_arrival_ns.get(stream) {
+            slot.store(arrival_ns, Ordering::Relaxed);
+        }
+    }
+
+    /// 最近一次到达时刻（0 = 本会话还没有包）。
+    pub fn last_arrival_ns(&self, stream: usize) -> u64 {
+        self.last_arrival_ns
+            .get(stream)
+            .map_or(0, |slot| slot.load(Ordering::Relaxed))
+    }
+
+    /// 新输入会话（暂停恢复/重绑收包后）：把会话起点挪到 `now_ns` 并清掉旧时刻，
+    /// 避免把上一会话的包算成本会话的。
+    pub fn reset(&self, now_ns: u64) {
+        self.started_ns.store(now_ns, Ordering::Relaxed);
+        for slot in &self.last_arrival_ns {
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// 一路状态快照（控制面；纯读，无分配）。
+    ///
+    /// `receiver_running == false` 且没有任何包时两者都说明「看不到源」，用原因区分：
+    /// 收包线程停了是我们自己的事，不能冒充「源不发包」。
+    pub fn status(&self, stream: usize, now_ns: u64, receiver_running: bool) -> InputSourceStatus {
+        let last = self.last_arrival_ns(stream);
+        if !receiver_running {
+            return InputSourceStatus {
+                stream,
+                source_absent: true,
+                absent_ms: (last != 0).then(|| now_ns.saturating_sub(last) / 1_000_000),
+                reason: Some(source_absence::RECEIVER_STOPPED),
+            };
+        }
+        if last == 0 {
+            // 一个包都没收到：会话刚开始时是 no_packet_yet（冷启动）；持续超过阈值后
+            // 升级成 source_silent（本来就该接上的那一路一直没接上）。
+            let since_start_ms =
+                now_ns.saturating_sub(self.started_ns.load(Ordering::Relaxed)) / 1_000_000;
+            return if since_start_ms >= STREAM_ABSENT_MS {
+                InputSourceStatus {
+                    stream,
+                    source_absent: true,
+                    absent_ms: Some(since_start_ms),
+                    reason: Some(source_absence::SOURCE_SILENT),
+                }
+            } else {
+                InputSourceStatus {
+                    stream,
+                    source_absent: true,
+                    absent_ms: None,
+                    reason: Some(source_absence::NO_PACKET_YET),
+                }
+            };
+        }
+        let absent_ms = now_ns.saturating_sub(last) / 1_000_000;
+        if absent_ms >= STREAM_ABSENT_MS {
+            InputSourceStatus {
+                stream,
+                source_absent: true,
+                absent_ms: Some(absent_ms),
+                reason: Some(source_absence::SOURCE_SILENT),
+            }
+        } else {
+            InputSourceStatus {
+                stream,
+                source_absent: false,
+                absent_ms: Some(absent_ms),
+                reason: None,
+            }
+        }
+    }
 }
 
 // ===========================================================================
@@ -1429,6 +1601,20 @@ impl Aes67Receiver {
         config: &ReceiverConfig,
         clock: MonotonicNsClock,
     ) -> Result<Self, RuntimeError> {
+        Self::spawn_with_clock_and_watch(source, config, clock, None)
+    }
+
+    /// 同 [Self::spawn_with_clock]，但把每次成功收包的时刻也记到输入源看门狗
+    /// （[InputSourceWatch]；`stream` 是该收包线程对应的总线流下标）。
+    ///
+    /// 看门狗记录发生在 `recv` 成功的同一位置（**与是否推进 SPSC 无关**）：判断「源还在
+    /// 不在发」不能依赖消费侧有没有把包取走/凑满块。
+    pub(crate) fn spawn_with_clock_and_watch<S: PacketSource + 'static>(
+        source: S,
+        config: &ReceiverConfig,
+        clock: MonotonicNsClock,
+        watch: Option<(Arc<InputSourceWatch>, usize)>,
+    ) -> Result<Self, RuntimeError> {
         config.validate().map_err(RuntimeError::Config)?;
         let (producer, consumer) = ring::channel::<PacketSlot>(config.pending_packets);
         let local_addr = source.local_addr();
@@ -1471,6 +1657,7 @@ impl Aes67Receiver {
                     thread_counters,
                     packet_bytes,
                     clock,
+                    watch,
                 )
             })
             .map_err(|err| {
@@ -1690,6 +1877,7 @@ const RECV_DRAIN_BURST: usize = 64;
 ///
 /// 排空语义（T322）：内层循环把**这次已经可用**的包一次吃光（上限 [RECV_DRAIN_BURST]），
 /// 而不是一圈只取一个。外层循环保留停止标志检查与 5 s 诊断输出。
+#[allow(clippy::too_many_arguments)]
 fn receiver_loop<S: PacketSource>(
     mut source: S,
     producer: Producer<PacketSlot>,
@@ -1697,6 +1885,7 @@ fn receiver_loop<S: PacketSource>(
     counters: Arc<ReceiverCounters>,
     packet_bytes: usize,
     clock: MonotonicNsClock,
+    watch: Option<(Arc<InputSourceWatch>, usize)>,
 ) {
     let recv_len = packet_bytes.min(MAX_PACKET_BYTES);
     // 诊断开关：KHAEN_RECV_TRACE=1 时每 5 s 打一次收包计数，用于定位「内核说收到、
@@ -1723,6 +1912,11 @@ fn receiver_loop<S: PacketSource>(
                     slot.len = len as u16;
                     // 到达时刻：紧贴 recv 返回，早于任何拷贝/RTP 解析/入队。
                     slot.arrival_ns = clock.now_ns();
+                    // 收包侧看门狗：**包一到就记**，与是否推进 SPSC 无关。一次 Relaxed
+                    // 原子写（RT 安全）：判据是「源还在发」，不是「消费侧凑满块」。
+                    if let Some((watch, stream)) = &watch {
+                        watch.note_arrival(*stream, slot.arrival_ns);
+                    }
                     trace_ok = trace_ok.saturating_add(1);
                     if producer.push(slot) {
                         // 先 push 再计数：块线程/测试看到计数时槽位已经可见。
@@ -2161,6 +2355,12 @@ pub struct RuntimeStatus {
     pub input: Aes67InputStats,
     /// 每路 AES67 输入统计快照（第一项主流；单流时长度 1；顺序与 RuntimeConfig 流表一致）。
     pub input_streams: Vec<Aes67InputStats>,
+    /// 每路输入源的**收包侧**状态（与 `input_streams` 同序；采集模式为空）。
+    ///
+    /// D-049：`source_absent` 只是状态，不是故障——`state` 仍可为 running、
+    /// `fault_latched` 不受影响、输出是补零（不是 hard_mute）。判据在收包线程，
+    /// 因此"缓冲/重锚/预热让消费侧没凑满"不会被误报成源缺席。
+    pub input_sources: Vec<InputSourceStatus>,
     /// 输入模式：`"aes67"` 或 `"alsa_capture"`。
     pub input_mode: &'static str,
     /// ALSA 采集统计快照（采集模式为 Some；AES67 模式为 None）。
@@ -2254,12 +2454,11 @@ pub struct Runtime<P: PcmOutput> {
     output_errors: u64,
     consecutive_underruns: u32,
     consecutive_overruns: u32,
-    /// 本次输入会话是否至少填上过一块输入（false = 冷启动/刚 resume/刚重开设备）。
+    /// 收包侧输入源看门狗（收包线程 Relaxed 写、控制面读；块路径不读）。
     ///
-    /// 冷启动时没有可"补静音"的节目、输入链路根本没通，仍按
-    /// `SafetyPolicy::max_consecutive_underruns` 的短阈值快速 fail-closed；
-    /// 已进流之后的短空洞只做逐块补静音（见 `SafetyPolicy::INPUT_HOLE_TOLERANCE_MS`）。
-    input_filled_once: bool,
+    /// 判据在收包侧：消费侧"这一块没凑满"可能只是缓冲预填/重锚/预热，不能当源故障
+    /// （D-048）。它只服务状态上报（`Runtime::input_source_status`），不参与锁存/静音。
+    source_watch: Arc<InputSourceWatch>,
     /// 待上报给安全监督器的故障（RT 路径只写这个 Copy 记录，不构造 String）。
     pending_fault: Option<PendingFault>,
     /// 最近一次故障原因（留到控制路径清除，供"已恢复的欠载"判定；只写 Copy 枚举）。
@@ -2504,17 +2703,22 @@ impl<P: PcmOutput> Runtime<P> {
         // 一个 Runtime 一个钟：主流/额外流的收包线程与块线程都从这里取时刻，
         // 因此到达时刻与 poll_adaptive_at 的 now_ns 同基准、可互相比较。
         let clock = MonotonicNsClock::new();
-        let receiver = Aes67Receiver::spawn_with_clock(
+        // 收包侧看门狗：每路一个原子量，构造期分配一次；收包线程只做 Relaxed 写。
+        let stream_count = sources.len();
+        let source_watch = Arc::new(InputSourceWatch::new(stream_count, clock.now_ns()));
+        let receiver = Aes67Receiver::spawn_with_clock_and_watch(
             BoxedSource(sources.remove(0)),
             &config.receiver,
             clock,
+            Some((Arc::clone(&source_watch), 0)),
         )?;
         let mut additional_receivers = Vec::with_capacity(sources.len());
-        for source in sources {
-            additional_receivers.push(Aes67Receiver::spawn_with_clock(
+        for (index, source) in sources.into_iter().enumerate() {
+            additional_receivers.push(Aes67Receiver::spawn_with_clock_and_watch(
                 BoxedSource(source),
                 &config.receiver,
                 clock,
+                Some((Arc::clone(&source_watch), index + 1)),
             )?);
         }
         let capture = match (&config.capture, injected_capture) {
@@ -2555,7 +2759,7 @@ impl<P: PcmOutput> Runtime<P> {
             output_errors: 0,
             consecutive_underruns: 0,
             consecutive_overruns: 0,
-            input_filled_once: false,
+            source_watch,
             pending_fault: None,
             last_fault_reason: None,
             device_fault: false,
@@ -2645,7 +2849,11 @@ impl<P: PcmOutput> Runtime<P> {
         &self.safety
     }
 
-    /// 当前配置下的输入空洞容忍块数（250 ms 折算；status/测试查询用）。
+    /// 当前配置下 250 ms 折算成的块数（**只用于统计/证据口径**，不再决定锁存）。
+    ///
+    /// 2026-12-13（D-048/D-049）起输入缺失不锁存：块路径每块只补零 + 计饥饿，故障判据
+    /// 在收包侧（[STREAM_ABSENT_MS]）。保留这个换算是为了让状态/证据继续能用
+    /// "250 ms 折多少块"的旧口径和现场历史数字对齐，不参与任何决策。
     pub fn input_hole_tolerance_blocks(&self) -> u32 {
         SafetyPolicy::input_hole_tolerance_blocks(
             self.config.engine.sample_rate,
@@ -2653,15 +2861,37 @@ impl<P: PcmOutput> Runtime<P> {
         )
     }
 
-    /// 当前配置下已进流后的输入欠载锁存阈值（块）。
+    /// 收包侧输入源状态（控制面；每路一项，顺序与流表一致；采集模式返回空）。
     ///
-    /// 冷启动（`input_filled_once == false`）时块路径仍用
-    /// `config.safety.max_consecutive_underruns`；这里返回的是"进流之后"的阈值。
-    pub fn input_hole_latch_blocks(&self) -> u32 {
-        self.config.safety.input_hole_latch_blocks(
-            self.config.engine.sample_rate,
-            self.config.engine.block_frames,
-        )
+    /// **不是故障**（D-049）：`source_absent` 只回答"这一路最近还有没有包到达"，
+    /// 不改 `state`、不设 `fault_latched`、不触发静音。判据在**收包线程**：缓冲预填/
+    /// 重锚/预热造成的"这一块没凑满"不算源缺席（那属于水位问题，归自适应控制器）。
+    ///
+    /// 会分配一个 Vec（每路一项），只在控制路径调用；不在 RT 路径。
+    pub fn input_source_status(&self) -> Vec<InputSourceStatus> {
+        if self.capture.is_some() {
+            // 采集模式的"源"是本地 ALSA 采集，没有 UDP 收包线程可看：如实返回空，
+            // 不拿 AES67 判据冒充（status 里 input_mode 已经说明是 alsa_capture）。
+            return Vec::new();
+        }
+        let now_ns = self.clock.now_ns();
+        (0..self.input.stream_count())
+            .map(|stream| {
+                if self.input_paused {
+                    // 控制面主动停输入（校准）：不是源缺席，只是我们没在收。
+                    return InputSourceStatus {
+                        stream,
+                        source_absent: false,
+                        absent_ms: None,
+                        reason: Some(source_absence::INPUT_PAUSED),
+                    };
+                }
+                let running = self
+                    .receiver_stats(stream)
+                    .is_some_and(|stats| stats.running);
+                self.source_watch.status(stream, now_ns, running)
+            })
+            .collect()
     }
 
     /// 已处理块数。
@@ -2748,8 +2978,8 @@ impl<P: PcmOutput> Runtime<P> {
         self.input_paused = true;
         self.consecutive_underruns = 0;
         self.consecutive_overruns = 0;
-        // 暂停后 resume 是新的输入会话：重新从"冷启动"语义开始（没有可补静音的节目）。
-        self.input_filled_once = false;
+        // 暂停期间 status 用 source 原因 input_paused 说明"我们在按设计不听"，
+        // resume 时才把看门狗清零（新输入会话）。
         match first_error {
             Some(err) => Err(err),
             None => Ok(()),
@@ -2769,7 +2999,6 @@ impl<P: PcmOutput> Runtime<P> {
             self.input_paused = false;
             self.consecutive_underruns = 0;
             self.consecutive_overruns = 0;
-            self.input_filled_once = false;
             return Ok(());
         }
         let Some(factory) = self.source_factory.as_ref() else {
@@ -2783,17 +3012,21 @@ impl<P: PcmOutput> Runtime<P> {
             sources.push(factory(input, &self.config.receiver)?);
         }
         let fresh_input = Aes67InputBus::new(streams).map_err(RuntimeError::Bus)?;
-        let primary = Aes67Receiver::spawn_with_clock(
+        // 新的输入会话：旧会话的到达时刻不属于它（暂停期间收包线程已停）。
+        self.source_watch.reset(self.clock.now_ns());
+        let primary = Aes67Receiver::spawn_with_clock_and_watch(
             BoxedSource(sources.remove(0)),
             &self.config.receiver,
             self.clock,
+            Some((Arc::clone(&self.source_watch), 0)),
         )?;
         let mut additional = Vec::with_capacity(sources.len());
-        for source in sources {
-            additional.push(Aes67Receiver::spawn_with_clock(
+        for (index, source) in sources.into_iter().enumerate() {
+            additional.push(Aes67Receiver::spawn_with_clock_and_watch(
                 BoxedSource(source),
                 &self.config.receiver,
                 self.clock,
+                Some((Arc::clone(&self.source_watch), index + 1)),
             )?);
         }
         self.receiver = primary;
@@ -2802,7 +3035,6 @@ impl<P: PcmOutput> Runtime<P> {
         self.input_paused = false;
         self.consecutive_underruns = 0;
         self.consecutive_overruns = 0;
-        self.input_filled_once = false;
         Ok(())
     }
 
@@ -2851,8 +3083,7 @@ impl<P: PcmOutput> Runtime<P> {
         self.input = fresh_input;
         self.consecutive_underruns = 0;
         self.consecutive_overruns = 0;
-        // 重建抖动缓冲 = 新输入会话（断线期间的旧包已抽走）：重新按冷启动语义 fail-closed。
-        self.input_filled_once = false;
+        // 收包线程没停过：看门狗保持连续（设备重开不改变"源还在不在发"）。
         Ok(())
     }
 
@@ -2923,20 +3154,18 @@ impl<P: PcmOutput> Runtime<P> {
     /// 顺序与实时约束：
     /// 1. 从 SPSC 抽干待处理 RTP 包并 feed_packet（零分配/无锁；每个块最多处理 SPSC 容量个包，
     ///    因此解码工作量有界）；
-    /// 2. fill_block 取一块输入；欠载时块内先放实际可用媒体、其余静音补齐（T343：媒体游标
-    ///    只前进实际可用帧，不烧还没到达的媒体）；预热时整块静音。总线/输出级仍按「本块有
-    ///    流没填满」硬静音，所以设备上听到的仍是整块静音（部分媒体由调用方决定是否使用）；
+    /// 2. fill_block 取一块输入；没凑满时块内先放实际可用媒体、其余补零（T343：媒体游标只
+    ///    前进实际可用帧，不烧还没到达的媒体）；预热时整块静音；
     /// 3. SlotEngine::run_block（块边界换图/静音语义都在引擎内）；
-    /// 4. 输入欠载、安全监督器要求静音、或有待上报故障时，把输出块整块清零
-    ///    （图状态继续前进，恢复时不带旧数据）；
+    /// 4. 安全监督器要求静音、或有待上报故障时，把输出块整块清零（图状态继续前进，
+    ///    恢复时不带旧数据）；输入缺失**不**参与硬静音——缺口在第 2 步已经补成数字 0；
     /// 5. playout 写设备。
     ///
-    /// 输入空洞语义（2026-12-13 产品口径，详见 safety 模块文档）：
-    /// - 连续无输入 ≤ `SafetyPolicy::INPUT_HOLE_TOLERANCE_MS`（默认 250 ms）时，本块照旧
-    ///   fail-closed 整块静音，但**不**进 Faulted、不动用户静音/图版本，下一块继续跑；
-    /// - 连续无输入超过容忍时长才 `note_fault(Underrun)`（=发送端/线路真的断了）；
-    /// - 冷启动（本次输入会话还没收到过任何一块）仍用短阈值
-    ///   `SafetyPolicy::max_consecutive_underruns` 快速 fail-closed。
+    /// 输入缺失语义（D-048/D-049，2026-12-13 产品口径，详见模块文档与 safety 模块文档）：
+    /// - 本块没凑满：只补零 + 计饥饿（`input.underruns`、`last_error=UNDERRUN`），
+    ///   **不** note_fault、**不**锁存、**不** hard_mute，`state` 保持 running；
+    /// - 冷启动还没有任何包：同理只输出静音，收到包就出声，没有「快速 fail-closed」；
+    /// - 源是否真的缺席由收包侧看门狗上报（[`Runtime::input_source_status`]），那是状态不是故障。
     ///
     /// 正常路径零分配、零锁、无日志、不 panic；错误经返回值上报并计数。
     pub fn run_block(&mut self) -> Result<&[f32], RuntimeError> {
@@ -3018,29 +3247,19 @@ impl<P: PcmOutput> Runtime<P> {
         if input_paused {
             // 暂停是控制面主动状态：不累计输入欠载，不触发安全故障。
         } else if input_filled {
-            self.input_filled_once = true;
             self.consecutive_underruns = 0;
             self.consecutive_overruns = 0;
         } else {
+            // 消费侧这一块没凑满数据 ≠ 输入源出故障：缓冲预填/重锚/预热本来就会短暂让
+            // `filled_streams == 0`，那是水位问题（自适应控制器加水深），不是源消失
+            // （D-048/D-049，2026-12-13 用户口径：补零就行）。
+            //
+            // 这里只做三件事：计数（饥饿可见性）、补零（fill_block 已把缺口写成 0）、
+            // 标"最近一次错误"（既有读方兼容）。**不 note_fault、不锁存、不硬静音**：
+            // 源是否真的缺席由收包侧看门狗（`input_source_status`）另行上报。
             self.consecutive_underruns = self.consecutive_underruns.saturating_add(1);
-            // 输入空洞可见性（复用既有 last_error，不新造状态字段）：本块属于"最近的输入空洞"，
-            // 输出只做逐块补静音。不覆盖设备/处理器/引擎等更强的错误码。
             if self.last_error.is_none_or(|code| code == codes::UNDERRUN) {
                 self.last_error = Some(codes::UNDERRUN);
-            }
-            // 只有"输入长期缺失"才锁存：连续无输入超过空洞容忍时长（默认 250 ms ≈ 94 块）。
-            // 冷启动（本次输入会话还没收到过任何一块）没有可补静音的节目、链路根本没通，
-            // 仍用短阈值快速 fail-closed（行为与引入空洞容忍之前一致）。
-            let latch_blocks = if self.input_filled_once {
-                self.input_hole_latch_blocks()
-            } else {
-                self.config.safety.max_consecutive_underruns.max(1)
-            };
-            // 只在**越过阈值的那一块**报一次（== 而不是 >=）：输入持续缺失时不再每块产生
-            // 新的待上报故障（控制路径 poll 一次就把 Faulted 锁上了，重复上报只会刷日志）。
-            // 输入恢复会被干净块把计数清零，下一次空洞重新从 1 数起。
-            if self.consecutive_underruns == latch_blocks {
-                self.note_fault(FaultReason::Underrun);
             }
         }
 
@@ -3055,12 +3274,13 @@ impl<P: PcmOutput> Runtime<P> {
         };
         self.out_block.copy_from_slice(processed);
 
-        // 4) 输出级：安全故障/输入欠载立即硬清零；用户静音/校准旁路/淡入都在这里统一处理。
+        // 4) 输出级：安全故障立即硬清零；用户静音/校准旁路/淡入都在这里统一处理。
         //    图已处理过本块（状态保持前进），不会因为静音回退 DSP 状态。
-        let hard_mute = input_paused
-            || !input_filled
-            || self.safety.fault_requires_mute()
-            || self.pending_fault.is_some();
+        //
+        //    输入没数据**不**参与硬静音：缺口在 fill_block 里已经补成数字 0，图继续前进，
+        //    输出就是"补零后的节目"（D-048/D-049）。硬静音只留给真正的安全风险。
+        let hard_mute =
+            input_paused || self.safety.fault_requires_mute() || self.pending_fault.is_some();
         self.output_stage.apply(&mut self.out_block, hard_mute);
 
         // 5) 写输出后端。
@@ -3073,14 +3293,10 @@ impl<P: PcmOutput> Runtime<P> {
             self.note_fault(FaultReason::Internal);
             return Err(RuntimeError::Backend(err));
         }
-        if !input_paused && !input_filled {
-            // 空洞块只补静音，不算"干净块"：输入没恢复时不得推进自动恢复（否则锁存的输入
-            // 欠载会在输入仍缺失时被"假恢复"，状态 running/faulted 反复跳）。
-            self.safety.note_dirty_block();
-        } else {
-            // 输入真的填上（干净块），或输入被控制面暂停（校准；沿用既有行为按正常块计）。
-            self.safety.note_block_ok();
-        }
+        // 输入没数据不再是"脏块"：块照常处理（缺口补零），已处理块计数与自动恢复进度
+        // 照常推进。`auto_clear` 只服务于历史上锁存的旧路径与其它 Automatic 故障，
+        // 输入路径已经不再产生锁存，不存在"输入没回来就假恢复"的窗口。
+        self.safety.note_block_ok();
         Ok(&self.out_block)
     }
 
@@ -3135,10 +3351,11 @@ impl<P: PcmOutput> Runtime<P> {
         self.pending_fault.is_some()
     }
 
-    /// 控制路径：清掉「输入欠载已恢复」的安全故障。
+    /// 控制路径：清掉「输入欠载已恢复」的**历史**安全故障。
     ///
-    /// 只处理 `FaultReason::Underrun` 且当前已无连续欠载的情况（典型：启动瞬间 RTP 包还没到）；
-    /// 处理器/后端/换图故障不会自动清除，仍要求人工确认（fail-closed）。
+    /// 只处理 `FaultReason::Underrun` 且当前已无连续欠载的情况。2026-12-13（D-048/D-049）起
+    /// 块路径不再因输入缺失产生这种锁存（输入缺失只补零、不故障），因此本方法只是历史锁存
+    /// 与外部/旧路径的兼容入口；处理器/后端/换图故障仍不会自动清除，要求人工确认（fail-closed）。
     /// 返回是否真的从 Faulted 恢复。
     pub fn clear_recovered_underrun_fault(&mut self) -> bool {
         if self.safety.state() != RuntimeState::Faulted {
@@ -3163,8 +3380,9 @@ impl<P: PcmOutput> Runtime<P> {
     ///
     /// 失败时保持原状态；调用方（cal_enter）不应继续进入校准模式。
     pub fn clear_input_fault_for_calibration(&mut self) -> Result<(), RuntimeError> {
-        // 块线程刚发现欠载、控制路径还没 poll 时，故障可能只在 pending_fault 里；
-        // 也必须能清掉，否则 CalEnter 之后下一次 poll 会把它重新升级成锁存故障。
+        // 历史上块线程会因输入空洞置 pending 的 Underrun；现在输入缺失不再故障，但
+        // 其它输入域待报故障（例如连续溢出）仍可能只在 pending_fault 里，必须一并能清，
+        // 否则 CalEnter 之后下一次 poll 会把它重新升级成锁存故障。
         if let Some(pending) = self.pending_fault {
             let (scope, _, _) = pending.reason.default_policy();
             if scope != FaultScope::Input {
@@ -3289,6 +3507,7 @@ impl<P: PcmOutput> Runtime<P> {
                 .map(Aes67Input::stats)
                 .unwrap_or_default(),
             input_streams: self.input_bus_stats().streams,
+            input_sources: self.input_source_status(),
             input_mode: if self.capture.is_some() {
                 "alsa_capture"
             } else {
@@ -3599,8 +3818,10 @@ impl<P: PcmOutput> Runtime<P> {
         self.driver = new_driver;
         self.consecutive_underruns = 0;
         self.consecutive_overruns = 0;
-        // 新块长/速率/输入总线 = 新输入会话：重新按冷启动语义 fail-closed。
-        self.input_filled_once = false;
+        if self.receiver.is_running() {
+            // 重绑过收包 = 新输入会话：旧 socket 的到达时刻不能算到新会话头上。
+            self.source_watch.reset(self.clock.now_ns());
+        }
         if !old_device_was_started {
             // 设备此前 absent：重配成功即恢复，清掉"设备丢失"锁存故障（其它锁存故障保持）。
             self.clear_device_loss_fault();
@@ -3699,7 +3920,13 @@ impl<P: PcmOutput> Runtime<P> {
             )));
         };
         let source = factory(&config.input, &config.receiver)?;
-        Aes67Receiver::spawn_with_clock(BoxedSource(source), &config.receiver, self.clock)
+        // 热重配目前只支持单流（多流会 fail-closed），因此只挂主流 0 的看门狗槽位。
+        Aes67Receiver::spawn_with_clock_and_watch(
+            BoxedSource(source),
+            &config.receiver,
+            self.clock,
+            Some((Arc::clone(&self.source_watch), 0)),
+        )
     }
 
     // -----------------------------------------------------------------------

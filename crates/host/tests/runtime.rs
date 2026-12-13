@@ -40,9 +40,7 @@ use khaen_host::runtime::{
     codes, PacketSource, ReceiverConfig, Runtime, RuntimeConfig, RuntimeError, SupervisorOptions,
     UdpPacketSource, UnloadedPolicy,
 };
-use khaen_host::safety::{
-    FaultReason, FaultScope, Recoverability, RecoveryAction, RuntimeState, SafetyPolicy,
-};
+use khaen_host::safety::{FaultScope, RuntimeState, SafetyPolicy};
 use khaen_host::supervisor::{
     ClockSource, DeviceProbe, DeviceSupervisor, LifecycleState, ProbeError, RateControl,
     StreamControl, SupervisorErrorCode, SupervisorPolicy,
@@ -550,29 +548,51 @@ fn additional_inputs_must_match_primary_width_block_and_rate() {
     );
 }
 
-/// T343：欠载只输出静音补齐，**不消费还没到达的媒体**。
+/// T343 + D-049：欠载只补零、**不消费还没到达的媒体**；缺数据用 1 ms 淡出而不是硬切。
 ///
 /// 旧语义（欠载时把播放游标推前一整块）在这里表现为：紧随其后的正常包（媒体帧 4..8，正好
 /// 接在已到位媒体的后面）被判 late。T343 之后游标停在 4，这个包必须被接受并原样播出。
 #[test]
-fn underrun_outputs_silence_without_consuming_unarrived_media() {
+fn underrun_fades_out_without_consuming_unarrived_media() {
     let (mut runtime, handle) = runtime_for(1, 4);
     handle.send(packet(0, 0, &[1000, 2000, 3000, 4000]));
     wait_for_packets(&runtime, 1);
     let first = runtime.run_block().expect("first block").to_vec();
     assert_bits(&first, &decoded_all(&[1000, 2000, 3000, 4000]));
 
-    // 数据耗尽：整块静音，underruns +1；媒体游标**不**越过还没到达的媒体。
+    // 数据耗尽：1 ms 淡出（块长 4 帧，整块都在淡出窗内），不是硬切；underruns +1；
+    // 媒体游标**不**越过还没到达的媒体。
     let underrun = runtime.run_block().expect("underrun block").to_vec();
     assert!(
-        underrun.iter().all(|sample| sample.to_bits() == 0),
-        "underrun must output a silent block"
+        underrun.iter().any(|sample| sample.to_bits() != 0),
+        "缺数据必须从上一块最后样本淡出，不能硬切到 0"
     );
+    for window in underrun.windows(2) {
+        assert!(
+            window[1].abs() < window[0].abs(),
+            "淡出必须单调衰减：{:?}",
+            underrun
+        );
+    }
     let status = runtime.status();
     assert_eq!(status.blocks, 2);
     assert_eq!(status.input.underruns, 1);
     assert_eq!(status.input.late, 0);
     assert_eq!(status.state, RuntimeState::Running);
+
+    // 淡出跨 12 块走完（1 ms = 48 帧；块长 4 帧）；走完之后必须是数字静音。
+    for _ in 0..14 {
+        let _ = runtime.run_block().expect("fade block").to_vec();
+    }
+    for _ in 0..4 {
+        let block = runtime.run_block().expect("silent block").to_vec();
+        assert!(
+            block.iter().all(|sample| sample.to_bits() == 0),
+            "fade must end in digital silence: {:?}",
+            block
+        );
+    }
+    assert_eq!(runtime.status().input.underruns, 19);
 
     // 游标没有前进的证据：媒体帧 4..8 的包（正好接在已到位媒体之后）必须被接受并播出。
     // 若游标被推前（旧语义 = 8），同一个包会被判 late。
@@ -582,14 +602,37 @@ fn underrun_outputs_silence_without_consuming_unarrived_media() {
         .run_block()
         .expect("block after resumed packet")
         .to_vec();
-    assert_bits(&resumed, &decoded_all(&[5000, 6000, 7000, 8000]));
+    // 恢复块会被 PLC 从静音区淡入（PLC_FADE_MS = 1 ms；这里块长 4 帧，整块都在淡入窗内），
+    // 所以只断言"媒体真的回来了"；逐位直通用下一块（淡入结束后）验证。
+    assert!(
+        resumed.iter().any(|sample| sample.to_bits() != 0),
+        "恢复块必须是真实媒体（PLC 淡入不算静音）"
+    );
     let status = runtime.status();
     assert_eq!(
         status.input.late, 0,
         "T343：欠载不再把媒体时间轴推前，后续正常包不许被判 late"
     );
-    assert_eq!(status.input.underruns, 1);
-    assert_eq!(status.blocks, 3);
+    assert_eq!(status.input.underruns, 19, "恢复块不再累计欠载");
+    assert_eq!(status.blocks, 21);
+
+    // 淡入（PLC + 总线各 1 ms；块长 4 帧 → 12 块）走完之后：媒体内容逐位直通。
+    let mut packets = 2u64;
+    let mut sequence = 2u16;
+    let mut timestamp = 8u32;
+    for _ in 0..14 {
+        handle.send(packet(sequence, timestamp, &[5000, 6000, 7000, 8000]));
+        packets += 1;
+        wait_for_packets(&runtime, packets);
+        let _ = runtime.run_block().expect("media block");
+        sequence = sequence.wrapping_add(1);
+        timestamp += 4;
+    }
+    handle.send(packet(sequence, timestamp, &[5000, 6000, 7000, 8000]));
+    wait_for_packets(&runtime, packets + 1);
+    let steady = runtime.run_block().expect("steady block").to_vec();
+    assert_bits(&steady, &decoded_all(&[5000, 6000, 7000, 8000]));
+    assert_eq!(runtime.status().input.late, 0);
 }
 
 #[test]
@@ -1178,8 +1221,16 @@ fn receiver_stop_joins_thread_and_is_idempotent() {
     assert_eq!(again.packets_received, 1);
     assert!(!again.running);
 
-    // stop 之后块循环仍可跑：没有新包 → 欠载整块静音，不 panic。
-    let silent = runtime.run_block().expect("block after stop").to_vec();
+    // stop 之后块循环仍可跑：没有新包 → 1 ms 淡出后补零，不 panic（D-049：不许硬切）。
+    let fade = runtime.run_block().expect("block after stop").to_vec();
+    assert!(
+        fade.iter().any(|sample| sample.to_bits() != 0),
+        "停收包后第一块必须淡出，不能硬切成 0"
+    );
+    let mut silent = fade;
+    for _ in 0..16 {
+        silent = runtime.run_block().expect("block after stop").to_vec();
+    }
     assert!(silent.iter().all(|sample| sample.to_bits() == 0));
     drop(runtime);
 
@@ -1193,17 +1244,24 @@ fn receiver_stop_joins_thread_and_is_idempotent() {
 // ===========================================================================
 
 #[test]
-fn recovered_underrun_fault_is_cleared_only_explicitly() {
+fn input_starvation_never_faults_and_explicit_clear_is_a_noop() {
     let (mut runtime, handle) = runtime_for(1, 4);
-    // 没有包：连续欠载触发安全故障（默认阈值 3）。
+    // 没有包：连续欠载也只补零 + 计饥饿。2026-12-13（D-048/D-049）起输入缺失不再锁存。
     for _ in 0..3 {
         let _ = runtime.run_block().expect("block");
     }
-    // 欠载故障先作为待上报故障，控制路径 poll 一次才落到安全监督器（与 rt-host 一致）。
     runtime.poll_device();
-    assert_eq!(runtime.status().state, RuntimeState::Faulted);
+    let status = runtime.status();
+    assert_eq!(status.state, RuntimeState::Running, "输入缺失不许锁存");
+    assert!(status.fault.is_none());
+    assert!(!status.fault_latched);
+    assert!(!runtime.has_pending_fault());
+    assert!(
+        !runtime.clear_recovered_underrun_fault(),
+        "没有输入欠载锁存可清（自动恢复入口只服务历史锁存的旧路径）"
+    );
 
-    // 恢复输入：喂够一个块，欠载计数清零；故障仍锁存（不自动恢复）。
+    // 恢复输入：块照常出声，状态仍是 running；没有锁存就没有"显式清故障"这一步。
     for index in 0..4u16 {
         handle.send(packet(index, u32::from(index) * 4, &[100, 200, 300, 400]));
     }
@@ -1211,61 +1269,44 @@ fn recovered_underrun_fault_is_cleared_only_explicitly() {
     for _ in 0..3 {
         let _ = runtime.run_block().expect("filled block");
     }
-    assert_eq!(runtime.status().state, RuntimeState::Faulted);
-
-    // 显式清除后才能恢复 Running；再次调用返回 false。
-    assert!(
-        runtime.clear_recovered_underrun_fault(),
-        "{:?}",
-        runtime.status()
-    );
-    assert_eq!(runtime.status().state, RuntimeState::Running);
+    let status = runtime.status();
+    assert_eq!(status.state, RuntimeState::Running);
+    assert!(status.fault.is_none());
     assert!(!runtime.clear_recovered_underrun_fault());
 }
 #[test]
-fn input_fault_is_structured_and_calibration_can_bypass_it() {
+fn input_starvation_is_not_a_structured_fault_and_calibration_still_pauses_input() {
     let (mut runtime, _handle) = runtime_for(1, 4);
     for _ in 0..3 {
         let _ = runtime.run_block().expect("block");
     }
     runtime.poll_device();
     let status = runtime.status();
-    assert_eq!(status.state, RuntimeState::Faulted);
-    let fault = status.fault.expect("fault record");
-    assert_eq!(fault.reason, FaultReason::Underrun);
-    assert_eq!(fault.scope, FaultScope::Input);
-    assert_eq!(fault.recoverability, Recoverability::Automatic);
-    assert_eq!(fault.action, RecoveryAction::EnterCalibrationOrResumeInput);
-    assert!(fault.calibration_bypassable());
+    assert_eq!(status.state, RuntimeState::Running);
+    assert!(status.fault.is_none(), "输入缺失不是结构化故障");
 
-    // 校准入口：只允许输入域故障；先暂停输入，再清锁存。
+    // 校准入口仍然可用：没有输入故障要清，但"暂停输入"这一步照常生效。
     runtime
         .clear_input_fault_for_calibration()
-        .expect("input fault should be bypassable");
+        .expect("cal_enter must still pause input");
     let status = runtime.status();
     assert_eq!(status.state, RuntimeState::Running);
     assert!(status.input_paused);
-    assert!(
-        status.fault.is_none(),
-        "cleared fault must not keep being reported as active"
-    );
+    assert!(status.fault.is_none());
 }
 
 #[test]
-fn pending_input_fault_can_be_cleared_before_poll() {
+fn input_starvation_does_not_create_a_pending_fault() {
     let (mut runtime, _handle) = runtime_for(1, 4);
     for _ in 0..3 {
         let _ = runtime.run_block().expect("block");
     }
-    // 还没有 poll_device：故障只在 pending_fault，安全状态仍是 Running/Muted。
-    assert!(runtime.has_pending_fault());
-    assert_ne!(runtime.status().state, RuntimeState::Faulted);
-    runtime
-        .clear_input_fault_for_calibration()
-        .expect("pending input fault should be bypassable");
+    // 块路径只补零/计数：连待上报故障都不产生，控制路径 poll 也就没有东西可锁。
     assert!(!runtime.has_pending_fault());
-    assert!(runtime.status().input_paused);
+    runtime.poll_device();
     assert_ne!(runtime.status().state, RuntimeState::Faulted);
+    assert!(runtime.status().fault.is_none());
+    assert!(!runtime.clear_recovered_underrun_fault());
 }
 
 #[test]
