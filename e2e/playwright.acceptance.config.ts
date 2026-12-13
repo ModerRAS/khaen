@@ -30,7 +30,8 @@ const WEB_ORIGIN = 'http://127.0.0.1:' + WEB_PORT
 
 export default defineConfig({
   testDir: './tests',
-  testMatch: '**/acceptance-v2.spec.ts',
+  // acceptance-v2 = 逐页/四步验收；acceptance-v2-touch = 移动端触控目标（2026-12-13 §5.2 未修项）
+  testMatch: ['**/acceptance-v2.spec.ts', '**/acceptance-v2-touch.spec.ts', '**/acceptance-v2-confirm.spec.ts'],
   fullyParallel: false,
   workers: 1,
   retries: 0,

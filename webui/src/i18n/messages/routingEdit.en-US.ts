@@ -71,7 +71,7 @@ const messages = {
       inheritDac: 'Not explicit: inherit the current plan value (dac_channels is not sent)',
       inheritDacValue: 'Current plan value (output.channels): {value}',
       dacChannelsUnknown: 'Current DAC channel count unknown: tick "Send dac_channels explicitly" and enter a positive integer, or keep inheriting the plan value.',
-      dacChannelsHint: 'dac_channels only applies to this patch; when unticked the field is not sent (API.md §4 routing data).',
+      dacChannelsHint: 'dac_channels only applies to this patch; when unticked the field is not sent.',
       prepare: 'Prepare draft (prepare)',
       preparing: 'Preparing…',
       prepareBlockedMeta: 'Backend reports the routing surface as unwired (not_wired): prepare is not sent.',

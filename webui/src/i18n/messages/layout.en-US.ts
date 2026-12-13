@@ -14,7 +14,7 @@ const messages = {
       'Two-phase content fold table (folds) editing: prepare stages a patch draft and commit applies at a block boundary. There is no readback source for the current layout, so the form is a local draft.',
     capability: {
       title: 'Surface capability',
-      desc: 'From GET /api/meta surfaces / not_wired: not-wired capabilities show the reason and never render clickable fake actions (API.md §9.1).',
+      desc: 'From the metadata endpoint surfaces / not_wired: not-wired capabilities show the reason and never render clickable fake actions.',
       wired: 'Wired',
       notWired: 'Not wired (not_wired)',
       unknown: 'Capability unknown (meta not reported or unavailable)',

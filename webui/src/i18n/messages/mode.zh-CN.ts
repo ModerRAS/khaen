@@ -14,7 +14,7 @@ const messages = {
       '输入使能两阶段（off / aes67）：prepare 只生成草稿，commit 才在块边界生效。当前模式来自 GET /api/status 的 mode；为空时显示原因，不用提交回执顶替。',
     capability: {
       title: '界面能力',
-      desc: '来自 GET /api/meta 的 surfaces / not_wired：未接通的能力显示原因，不渲染可点击的假操作（API.md §9.1）。',
+      desc: '来自元数据接口的 surfaces / not_wired：未接通的能力显示原因，不渲染可点击的假操作。',
       wired: '已接通',
       notWired: '未接通（not_wired）',
       unknown: '能力未知（meta 未上报或不可用）',

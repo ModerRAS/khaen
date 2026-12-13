@@ -169,8 +169,8 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
     hostLinkConnected: '控制通道已连接',
     hostLinkStale: '控制通道状态过期',
     footerWeb: 'web {version}',
-    footerDaemon: 'daemon {version}',
-    footerDaemonUnknown: 'daemon —',
+    footerDaemon: '后台服务 {version}',
+    footerDaemonUnknown: '后台服务 —',
     upgradeAvailable: '有新版本，点此刷新',
   },
   topbar: {
@@ -295,7 +295,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
     },
     state: {
       checking: '正在检查认证状态…',
-      unavailable: '无法连接 daemon'
+      unavailable: '无法连接后台服务'
     },
     validation: {
       required: '请输入密码',
@@ -323,7 +323,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
       validation: '提交内容不合法',
       unauthenticated: '请先登录',
       sessionExpired: '会话已过期，请重新登录',
-      network: '无法连接 daemon（后端未启动或网络中断），请检查后重试',
+      network: '无法连接后台服务（后端未启动或网络中断），请检查后重试',
       server: '服务器错误，请稍后重试',
       unknown: '未知错误，请重试'
     },
@@ -336,7 +336,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
       unknown: '获取状态失败，请重试。'
     },
     calibration: {
-      network: '无法连接 daemon（后端未启动或网络中断），请检查后重试。',
+      network: '无法连接后台服务（后端未启动或网络中断），请检查后重试。',
       timeout: '校准请求超时，请重试。',
       unauthorized: '会话已过期，请重新登录。',
       notWired: '校准后端尚未接入：该操作不可用（不展示假数据/假成功）。',
@@ -362,7 +362,7 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
       unknown: '系统信息操作失败，请重试。'
     },
     control: {
-      network: '无法连接 daemon（后端未启动或网络中断），请检查后重试。',
+      network: '无法连接后台服务（后端未启动或网络中断），请检查后重试。',
       timeout: '控制请求超时，请重试。',
       unauthorized: '会话已过期，请重新登录。',
       hostLinkUnavailable:
@@ -1085,25 +1085,25 @@ applyFailedAt: '已应用 {done}/{total}，第 {next} 项失败：{reason}',
       }
     },
     restart: {
-      title: '维护：重启 rt-host',
-      desc: '仅当 daemon 以 KHAEN_ALLOW_RESTART=1 启动且后端允许时显示操作；前端负责二次确认（输入确认词）。',
+      title: '维护：重启音频引擎',
+      desc: '仅当后台服务开启了重启开关（KHAEN_ALLOW_RESTART=1）时显示操作；前端负责二次确认（输入确认词）。',
       disabledTitle: '后端未允许重启',
       disabledReason: 'daemon 未启用重启（需要 KHAEN_ALLOW_RESTART=1）：{reason}',
-      button: '重启 rt-host',
+      button: '重启音频引擎',
       running: '正在请求重启…',
-      confirmTitle: '重启 rt-host？',
+      confirmTitle: '重启音频引擎？',
       confirmDesc:
-        '将请求 daemon 执行 systemctl restart khaen-rt-host；重启会中断当前播放（约 1–3 秒），状态文件与会话会重新建立。输入下方确认词后提交。',
+        '将请求后台服务重启实时音频引擎（systemctl restart）；重启会中断当前播放（约 1–3 秒），状态文件与会话会重新建立。输入下方确认词后提交。',
       confirmWordLabel: '确认词',
-      confirmWord: 'restart',
-      confirmWordPlaceholder: '输入 {word} 以确认',
+      confirmWord: '重启',
+      confirmWordPlaceholder: '输入「{word}」以确认',
       confirm: '确认重启',
       cancel: '取消',
       confirmMismatch: '确认词不正确，操作未提交',
-      success: '已请求重启 rt-host',
+      success: '已请求重启音频引擎',
       lastRestartedAt: '最近重启请求时间',
-      daemonTitle: 'daemon 自身重启',
-      daemonReason: '不提供 daemon 自身重启（后端未实现，会返回 501）；请通过 systemd/systemctl 在主机上手动操作。'
+      daemonTitle: '后台服务自身重启',
+      daemonReason: '不提供后台服务自身重启（后端未实现，会返回 501）；请通过 systemd/systemctl 在主机上手动操作。'
     },
     password: {
       title: '修改密码',

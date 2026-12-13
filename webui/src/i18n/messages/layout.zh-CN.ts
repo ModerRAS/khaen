@@ -14,7 +14,7 @@ const messages = {
       '内容折叠表（folds）两阶段编辑：prepare 生成补丁草稿，commit 才在块边界生效；当前布局没有读回数据源，表单是本地草稿。',
     capability: {
       title: '界面能力',
-      desc: '来自 GET /api/meta 的 surfaces / not_wired：未接通的能力显示原因，不渲染可点击的假操作（API.md §9.1）。',
+      desc: '来自元数据接口的 surfaces / not_wired：未接通的能力显示原因，不渲染可点击的假操作。',
       wired: '已接通',
       notWired: '未接通（not_wired）',
       unknown: '能力未知（meta 未上报或不可用）',

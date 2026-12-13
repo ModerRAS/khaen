@@ -14,7 +14,7 @@ const messages = {
       'Two-phase input enable (off / aes67): prepare only stages a draft, commit applies at a block boundary. The current mode comes from GET /api/status mode; when it is empty the page shows the reason and never substitutes the last commit receipt.',
     capability: {
       title: 'Surface capability',
-      desc: 'From GET /api/meta surfaces / not_wired: not-wired capabilities show the reason and never render clickable fake actions (API.md §9.1).',
+      desc: 'From the metadata endpoint surfaces / not_wired: not-wired capabilities show the reason and never render clickable fake actions.',
       wired: 'Wired',
       notWired: 'Not wired (not_wired)',
       unknown: 'Capability unknown (meta not reported or unavailable)',

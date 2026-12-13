@@ -167,8 +167,8 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
     hostLinkConnected: 'Control link connected',
     hostLinkStale: 'Control link status is stale',
     footerWeb: 'web {version}',
-    footerDaemon: 'daemon {version}',
-    footerDaemonUnknown: 'daemon —',
+    footerDaemon: 'service {version}',
+    footerDaemonUnknown: 'service —',
     upgradeAvailable: 'A new version is available — click to refresh',
   },
   topbar: {
@@ -294,7 +294,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
     },
     state: {
       checking: 'Checking authentication status…',
-      unavailable: 'Cannot reach the daemon'
+      unavailable: 'Cannot reach the backend service'
     },
     validation: {
       required: 'Password is required',
@@ -322,7 +322,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
       validation: 'The submitted values are not valid.',
       unauthenticated: 'Sign in to continue.',
       sessionExpired: 'Your session has expired. Please sign in again.',
-      network: 'Cannot reach the daemon (not running or network down). Check it and retry.',
+      network: 'Cannot reach the backend service (not running or network down). Check it and retry.',
       server: 'Server error. Please retry later.',
       unknown: 'Unexpected error. Please retry.'
     },
@@ -335,7 +335,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
       unknown: 'Fetching the status failed. Please retry.'
     },
     calibration: {
-      network: 'Cannot reach the daemon (not running or network down). Check it and retry.',
+      network: 'Cannot reach the backend service (not running or network down). Check it and retry.',
       timeout: 'The calibration request timed out. Please retry.',
       unauthorized: 'Your session has expired. Please sign in again.',
       notWired: 'The calibration backend is not wired yet: this action is unavailable (no fake data or fake success).',
@@ -361,7 +361,7 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
       unknown: 'The system action failed. Please retry.'
     },
     control: {
-      network: 'Cannot reach the daemon (not running or network down). Check it and retry.',
+      network: 'Cannot reach the backend service (not running or network down). Check it and retry.',
       timeout: 'The control request timed out. Please retry.',
       unauthorized: 'Your session has expired. Please sign in again.',
       hostLinkUnavailable:
@@ -1086,25 +1086,25 @@ applyFailedAt: 'applied {done}/{total}; item {next} failed: {reason}',
       }
     },
     restart: {
-      title: 'Maintenance: restart rt-host',
-      desc: 'Shown only when the daemon runs with KHAEN_ALLOW_RESTART=1 and allows it; the UI owns the typed second confirmation.',
+      title: 'Maintenance: restart the audio engine',
+      desc: 'Shown only when the backend service enables restarting (KHAEN_ALLOW_RESTART=1); the UI owns the typed second confirmation.',
       disabledTitle: 'Restart not allowed by the backend',
       disabledReason: 'The daemon has restart disabled (KHAEN_ALLOW_RESTART=1 is required): {reason}',
-      button: 'Restart rt-host',
+      button: 'Restart the audio engine',
       running: 'Requesting restart…',
-      confirmTitle: 'Restart rt-host?',
+      confirmTitle: 'Restart the audio engine?',
       confirmDesc:
-        'The daemon will run systemctl restart khaen-rt-host. Playback is interrupted (about 1-3 seconds) and the status file / session are re-established. Type the confirmation word below to submit.',
+        'The backend service will restart the realtime audio engine (systemctl restart). Playback is interrupted (about 1-3 seconds) and the status file / session are re-established. Type the confirmation word below to submit.',
       confirmWordLabel: 'Confirmation word',
       confirmWord: 'restart',
-      confirmWordPlaceholder: 'Type {word} to confirm',
+      confirmWordPlaceholder: 'Type "{word}" to confirm',
       confirm: 'Confirm restart',
       cancel: 'Cancel',
       confirmMismatch: 'The confirmation word is incorrect; nothing was submitted',
-      success: 'Restart of rt-host requested',
+      success: 'Restart of the audio engine requested',
       lastRestartedAt: 'Last restart request',
-      daemonTitle: 'Daemon self-restart',
-      daemonReason: 'Daemon self-restart is not provided (the backend does not implement it and returns 501); use systemd/systemctl on the host instead.'
+      daemonTitle: 'Backend service self-restart',
+      daemonReason: 'Backend service self-restart is not provided (the backend does not implement it and returns 501); use systemd/systemctl on the host instead.'
     },
     password: {
       title: 'Change password',

@@ -11,7 +11,7 @@ const messages = {
     unreadable: 'unavailable',
     silent: 'silent',
     unavailableReason: 'cannot read the current volume: {reason}',
-    reasonMissing: 'the daemon reported no reason',
+    reasonMissing: 'the backend service reported no reason',
     pending: 'Pending: {db}',
     apply: 'Apply',
     applied: 'Applied',
@@ -42,7 +42,7 @@ const messages = {
       lastAttemptAt: 'Last attempt: {time}',
       nextAttemptAt: 'Next attempt: {time}',
       disabledHint: 'Automatic restore is disabled (the daemon started with KHAEN_MUTE_RESTORE=0): the mute switch is not restored after a restart and has to be toggled manually.',
-      daemonDetail: 'daemon note: {detail}',
+      daemonDetail: 'backend service note: {detail}',
       loadFailed: 'Cannot read the mute restore state: {reason}',
     },
   }

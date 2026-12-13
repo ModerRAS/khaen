@@ -11,7 +11,7 @@ const messages = {
     unreadable: '不可读',
     silent: '静音',
     unavailableReason: '读不到当前音量：{reason}',
-    reasonMissing: 'daemon 没有给出原因',
+    reasonMissing: '后台服务没有给出原因',
     pending: '待应用：{db}',
     apply: '应用',
     applied: '已应用',
@@ -42,7 +42,7 @@ const messages = {
       lastAttemptAt: '上次尝试：{time}',
       nextAttemptAt: '下次重试：{time}',
       disabledHint: '自动恢复已关闭（daemon 以 KHAEN_MUTE_RESTORE=0 启动）：重启后不会自动恢复静音开关，需要手动切换。',
-      daemonDetail: 'daemon 说明：{detail}',
+      daemonDetail: '后台服务说明：{detail}',
       loadFailed: '读取静音恢复状态失败：{reason}',
     },
   }

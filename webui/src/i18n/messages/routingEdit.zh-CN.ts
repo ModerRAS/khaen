@@ -72,7 +72,7 @@ const messages = {
       inheritDac: '未显式指定：沿用当前方案值（请求体不发送 dac_channels）',
       inheritDacValue: '当前方案值（output.channels）：{value}',
       dacChannelsUnknown: '当前 DAC 声道数未知：勾选「显式指定」后填写正整数，或保持沿用方案值。',
-      dacChannelsHint: 'dac_channels 只作用于本次补丁；不勾选时不发送该字段（API.md §4 routing data）。',
+      dacChannelsHint: 'dac_channels 只作用于本次补丁；不勾选时不发送该字段。',
       prepare: '准备草稿（prepare）',
       preparing: '正在准备…',
       prepareBlockedMeta: '后端上报 routing surface 未接入（not_wired）：不发送 prepare。',

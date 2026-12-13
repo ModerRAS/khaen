@@ -91,6 +91,9 @@
   --khaen-sidebar-w-collapsed: 64px;
   --khaen-content-max: 1400px;
   --khaen-banner-h: 40px;
+  /* 触控目标下限（移动端 44×44，Apple HIG / WCAG 2.5.5 的常用档位）：
+   * 只在 <768px 的规则里用（styles/v2.css 末尾「移动端触控目标」段），桌面端不受影响。 */
+  --khaen-touch-min: 44px;
 
   color-scheme: dark;
 }

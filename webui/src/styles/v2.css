@@ -859,3 +859,182 @@ html[data-theme] .el-button.is-text {
 .k-sheet h3 { margin: 0; font-size: 15px; }
 .k-sheet p { margin: 0; font-size: 13px; color: var(--khaen-text-secondary); line-height: 1.55; }
 .k-sheet .close { align-self: flex-end; }
+
+/* ==============================================================================
+ * 移动端触控目标（2026-12-13 验收 §5.2 未修项；用户原话「手机上我甚至点不了」）
+ *
+ * 背景（改前实测，e2e/tests/acceptance-v2-touch.spec.ts 的基线证据 touch-targets.json）：
+ *   .k-iconbtn 34×34、页面 chip 44×29、plan 页 tab 33px、.k-btn--sm 33px、
+ *   校准页数值输入 21px / 下拉 19px、attrs 勾选 13px（所在 label 仅 19px 高）、
+ *   日志页 select 26px / 输入框 29px —— 手机上都远小于 44×44 的常用下限。
+ *
+ * 做法（**只在 <768px 生效**，桌面端一处不改）：
+ *   1) 元素自身盒子长到 ≥44：min-height / min-width + 居中。命中区 = 真实盒子，
+ *      所以 Playwright boundingBox() 量与手指命中区是同一个数字（不用 ::before 骗判据）。
+ *   2) 唯一例外 .k-iconbtn：44 的实心圆钮会把页头撑高、视觉变粗，因此盒子长到 44×44、
+ *      34px 的描边圆环改由 ::before 画（视觉尺寸不变，命中区变大）。
+ *   3) 复选框/单选框本体保持原生 13–20px（放大就丑），但**整行 label** ≥44：
+ *      HTML 里点 label = 点它，这才是用户真实可点区域（e2e/lib/touch-targets.ts 按 label 并集量）。
+ *   4) 窄屏并排控件允许换行（.k-row/.actions/.k-chips/.toolbar 已有 flex-wrap），
+ *      不为凑 44 而横向溢出。
+ *
+ * 代价：页面略变高（校准页 4 个输入 + 1 个下拉从 19–21px 变 44px，整页约 +150px）。
+ * 违背信号：为了不涨高度把 min-height 写回 32；用 transform: scale() 假装放大命中区；
+ *          用 ::before 撑命中区但盒子仍是 32（boundingBox 与真实命中区分家，判据会失明）。
+ * ========================================================================== */
+
+@media (max-width: 767px) {
+  /* --- 1. 工具圆钮：盒子 44×44，34px 圆环由伪元素画（视觉不变，命中区变大） --- */
+  .k-iconbtn {
+    position: relative;
+    width: var(--khaen-touch-min);
+    min-width: var(--khaen-touch-min);
+    height: var(--khaen-touch-min);
+    background: transparent;
+    border-color: transparent;
+  }
+
+  .k-iconbtn::before {
+    content: '';
+    position: absolute;
+    inset: 5px;
+    border-radius: 999px;
+    background: var(--khaen-chip);
+    border: 1px solid var(--khaen-border-strong);
+    pointer-events: none;
+  }
+
+  .k-iconbtn:hover:not(:disabled)::before {
+    background: var(--khaen-panel-hover);
+  }
+
+  .k-iconbtn .el-icon,
+  .k-iconbtn .k-spin {
+    position: relative;
+    z-index: 1;
+  }
+
+  /* --- 2. 按钮类：小档（--sm / chip / tab）抬到 44 高；大档已 ~47 不受影响 --- */
+  .k-btn,
+  .k-btn--sm,
+  .k-chip,
+  .k-tab {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: var(--khaen-touch-min);
+  }
+
+  /* 图标型小按钮（"×"、行内删除等）宽度也补到 44，避免只有高度够。 */
+  .k-btn--sm {
+    min-width: var(--khaen-touch-min);
+  }
+
+  /* --- 3. 表单控件：文本/数字/下拉/多行一律 ≥44 高 ---
+   * 排除勾选/单选/文件/滑杆/颜色（它们由下一段与原生外观处理），
+   * 也排除 Element Plus 的内部输入盒（.el-input__inner 的高度由 wrapper 决定，单独抬）。 */
+  :where(
+    input:not([type='checkbox']):not([type='radio']):not([type='file']):not([type='range']):not([type='color']):not([type='button']):not([type='submit']):not([type='reset']),
+    select,
+    textarea
+  ):not(.el-input__inner):not(.el-select__input) {
+    min-height: var(--khaen-touch-min);
+    padding-block: 8px;
+  }
+
+  /* --- 4. 勾选/单选：本体不动，整行 label ≥44（点 label = 点它） --- */
+  label:has(> input[type='checkbox']),
+  label:has(> input[type='radio']),
+  label:has(input[type='checkbox']),
+  label:has(input[type='radio']) {
+    display: flex;
+    align-items: center;
+    min-height: var(--khaen-touch-min);
+  }
+
+  /* 没有 label 包裹的裸勾选框（表格里直接放的）：盒子撑到 20，行高由表格给。 */
+  input[type='checkbox'],
+  input[type='radio'] {
+    min-width: 20px;
+    min-height: 20px;
+  }
+
+  /* --- 5. 滑杆：整条 44 高（把手附近都能按住，不用精准戳 16px 的圆点） --- */
+  input[type='range'],
+  .volume-slider {
+    min-height: var(--khaen-touch-min);
+  }
+
+  /* --- 6. 侧栏抽屉导航项、底部面板关闭键、"更多说明"折叠头 --- */
+  .nav-item,
+  .navitem {
+    min-height: var(--khaen-touch-min);
+  }
+
+  .k-sheet__close {
+    width: var(--khaen-touch-min);
+    height: var(--khaen-touch-min);
+  }
+
+  summary {
+    display: flex;
+    align-items: center;
+    min-height: var(--khaen-touch-min);
+  }
+
+  /* --- 7. Element Plus 控件：默认 32 高，手机抬到 44 --- */
+  .el-button {
+    min-height: var(--khaen-touch-min);
+  }
+
+  .el-input__wrapper,
+  .el-select__wrapper {
+    min-height: var(--khaen-touch-min);
+  }
+
+  /* 开关：视觉仍是 40×20 的滑轨，外层盒 44 高（点周围也能切换）。 */
+  .el-switch {
+    min-height: var(--khaen-touch-min);
+  }
+
+  /* 数字输入的加减按钮（AES67 流的端口/类型/通道数）：右侧列加宽到 44。
+   * 注：controls-position="right" 时两格各占容器一半高（44/2 = 22）——组合控件的几何限制，
+   *     报告里列为残留项；输入框本身 44 高可直点。 */
+  .el-input-number__increase,
+  .el-input-number__decrease {
+    min-width: var(--khaen-touch-min);
+  }
+
+  /* --- 7.5 窄屏留白收紧（补偿命中区变高，见上）---
+   * 命中区从 21px 抬到 44px 后，校准页第 1 步的「开始测量」在 360×880 掉到首屏外
+   * （实测 y=891 > 880；acceptance-v2 的 [accept-calib-mobile] 钉住这一点）。
+   * 窄屏本来就是手机屏，收紧页头与卡片内边距比缩回命中区更合理。 */
+  .k-pagehead {
+    margin-bottom: 12px;
+  }
+
+  .k-card {
+    padding: 18px 16px;
+  }
+
+  .app-content {
+    gap: 14px;
+  }
+
+  /* --- 8. 兜底：主内容区/底部面板/侧栏里的**所有** button 至少 44 高 ---
+   * 组件各自写死高度的零散小按钮（视图切换、行内操作等）不再逐个补；
+   * 只抬高度不抬宽度：文字按钮本来够宽，图标型已在 .k-iconbtn / .k-btn--sm 里补过宽度。 */
+  .app-main button,
+  .k-sheet button,
+  .app-sidebar button {
+    min-height: var(--khaen-touch-min);
+  }
+
+  /* --- 9. 表格行操作：行内按钮（加载/删除/加入…）至少 44×44 --- */
+  .k-table .k-btn,
+  .k-table .k-btn--sm,
+  .k-table .k-chip {
+    min-height: var(--khaen-touch-min);
+    min-width: var(--khaen-touch-min);
+  }
+}

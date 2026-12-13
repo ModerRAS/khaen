@@ -1520,6 +1520,27 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
   min-width: 0;
 }
 
+/* 窄屏：输入框按触控目标抬到 44 高之后（styles/v2.css 末尾「移动端触控目标」），
+ * 这里把字段间距与安全提示内边距收紧，避免「开始测量」被顶出首屏
+ * （acceptance-v2 的 [accept-calib-mobile] 硬判据：按钮 boundingBox.y < 屏高）。 */
+@media (max-width: 767px) {
+  .c3-fields {
+    gap: 6px;
+  }
+
+  .c3-field {
+    gap: 2px;
+  }
+
+  .c3-warn {
+    padding: 8px 10px;
+  }
+
+  .c3-measure-actions {
+    gap: 8px;
+  }
+}
+
 .c3-field {
   display: flex;
   flex-direction: column;
@@ -1769,8 +1790,23 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
 }
 
 @media (max-width: 640px) {
+  /* 四步条在手机上压成一行（4 列）：2 列会把页头下移 ~70px，把第 1 步的「开始测量」顶出首屏。
+   * 命中区仍是 44 高（styles/v2.css「移动端触控目标」的按钮兜底），只是内边距与字号收紧。 */
   .c3-steps {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .c3-step {
+    padding: 6px 6px;
+    align-items: center;
+    gap: 1px;
+  }
+
+  .c3-step__t {
+    font-size: 11px;
+    line-height: 1.2;
+    text-align: center;
   }
 
   .c3-reject__list {

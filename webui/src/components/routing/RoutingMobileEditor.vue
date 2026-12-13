@@ -165,7 +165,8 @@ function openEdit(row: RowView, link: LinkView): void {
 }
 
 .rmob-seg__btn {
-  min-height: 40px;
+  /* 触控目标（2026-12-13 §5.2）：40 → 44，手机上是主视图切换，必须能稳稳点中。 */
+  min-height: var(--khaen-touch-min);
   border: 0;
   border-radius: 9px;
   background: transparent;
