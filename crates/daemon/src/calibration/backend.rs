@@ -612,7 +612,10 @@ impl MeasureSetup {
     }
 
     /// 可用于创建 measure job 的配置；不可用时给稳定原因。
-    fn config(&self) -> Result<MeasureJobConfig, String> {
+    ///
+    /// `mic_profile` 由调用方传入 daemon 手里**已有的**那个 [`MicProfileStore`]（与 REST 层
+    /// 同一个实例/状态目录，T366b）：measure job 的采集设备只认它，不从工程根推导状态目录。
+    fn config(&self, mic_profile: &MicProfileStore) -> Result<MeasureJobConfig, String> {
         if let Some(reason) = &self.unavailable {
             return Err(reason.clone());
         }
@@ -623,6 +626,7 @@ impl MeasureSetup {
             projects_root: self.projects_root.clone(),
             default_project: self.default_project.clone(),
             tool,
+            mic_profile: mic_profile.clone(),
         })
     }
 }
@@ -1642,7 +1646,7 @@ impl CalibrationService for JobManagerCalibration {
         // 1) 测量工具必须可用（选择失败/没接线都给 503 not_wired + 真实原因，不排队假 job）。
         let config = self
             .measure
-            .config()
+            .config(&self.mic)
             .map_err(|reason| CalibrationError::not_wired(&reason))?;
         // 2) 输入校验（API 层已校验；服务层不信任调用方）。
         validate_measure_inputs(inputs)

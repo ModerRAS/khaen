@@ -139,7 +139,7 @@ pub struct MeasureJobInputs {
     pub sample_rate_hz: Option<u32>,
 }
 
-/// measure-only job 的配置（工程根 + 默认工程 + 工具适配器）。
+/// measure-only job 的配置（工程根 + 默认工程 + 工具适配器 + MicProfile 存储）。
 #[derive(Clone)]
 pub struct MeasureJobConfig {
     /// 工程根（daemon 状态目录下的 `projects/`）。
@@ -148,59 +148,38 @@ pub struct MeasureJobConfig {
     pub default_project: String,
     /// 测量工具适配器。
     pub tool: Arc<dyn MeasureTool>,
+    /// MicProfile 存储（T366b：与 daemon/REST 层**同一个**实例；采集设备只看它）。
+    ///
+    /// 显式注入而不是从 `projects_root` 推导状态目录：推导是隐式约定，布局一变就静默退回
+    /// worker 的 `hw:0,0` 缺省（新装机器上采到的往往是 MOTU 自己的输入）。
+    pub mic_profile: MicProfileStore,
 }
 
 impl MeasureJobConfig {
     /// 构造（默认工程从环境变量读一次，缺省 `default`）。
-    pub fn new(projects_root: PathBuf, tool: Arc<dyn MeasureTool>) -> Self {
+    ///
+    /// `mic_profile` 是调用方手里那个 `MicProfileStore`（生产上即 `JobManagerCalibration`
+    /// 与 REST 层共用的实例）：测量 job 的采集设备只从它读，见 [`Self::capture_device`]。
+    pub fn new(
+        projects_root: PathBuf,
+        tool: Arc<dyn MeasureTool>,
+        mic_profile: MicProfileStore,
+    ) -> Self {
         Self {
             projects_root,
             default_project: default_project_from_env(),
             tool,
-        }
-    }
-
-    /// daemon 状态目录：`projects_root` 在生产后端里就是 `<state_dir>/projects`
-    /// （`JobManagerCalibration` 用 `state_dir.join(PROJECTS_DIR)` 构造，见 `backend.rs`），
-    /// 所以父目录就是状态目录；MicProfile 落在与 REST 层同一个 `<state>/calibration/mic.json`。
-    ///
-    /// 用布局推导而不是给配置加字段：`MeasureJobConfig` 的构造点在生产后端里，本任务只改测量
-    /// 链路；`projects_root` 的构造口径是同一处写死的常量，单元测试按同样的布局放 profile。
-    fn state_dir(&self) -> Option<&Path> {
-        let parent = self.projects_root.parent()?;
-        if parent.as_os_str().is_empty() {
-            None
-        } else {
-            Some(parent)
+            mic_profile,
         }
     }
 
     /// 本 job 显式传给 worker 的采集设备（T366）：**以已保存的 MicProfile.device 为准**。
     ///
-    /// 读不到（还没有 profile / 文件损坏 / 判断不出状态目录）时给 None 并打一条诊断：不猜设备，
-    /// worker 退回自己的缺省 `hw:0,0`——新装机器上那通常是 MOTU 自己的输入，采回来近似静音、
-    /// 质量门必然失败（2026-12-14 真机排查），这条日志就是排查入口。
+    /// 只从注入的 [`MicProfileStore`] 读（与 REST 层同一个状态目录/实例）；没有可用 profile 时
+    /// 给 None——不猜设备，worker 退回自己的缺省 `hw:0,0`（新装机器上那通常是 MOTU 自己的输入，
+    /// 采回来近似静音、质量门必然失败，2026-12-14 真机排查）。
     fn capture_device(&self) -> Option<String> {
-        let Some(state_dir) = self.state_dir() else {
-            eprintln!(
-                "khaen-daemon: calibration measure job: the daemon state directory cannot be derived from projects root {}; no microphone profile is read and the measurement worker falls back to its own --capture-device default",
-                self.projects_root.display()
-            );
-            return None;
-        };
-        let load = MicProfileStore::new(state_dir).load();
-        let device = capture_device_from_profile(&load);
-        if device.is_none() {
-            let reason = if load.reasons.is_empty() {
-                "the saved microphone profile has no usable device".to_string()
-            } else {
-                load.reasons.join("; ")
-            };
-            eprintln!(
-                "khaen-daemon: calibration measure job: {reason}; no --capture-device is passed and the measurement worker falls back to its own default (hw:0,0), which is usually not the UMIK"
-            );
-        }
-        device
+        capture_device_from_profile(&self.mic_profile.load())
     }
 }
 
@@ -1598,11 +1577,18 @@ mod tests {
         path
     }
 
+    /// 默认配置：MicProfile 存储也指向同一个临时状态目录（T366b：显式注入的 store）。
     fn config(root: PathBuf) -> MeasureJobConfig {
+        let mic_profile = MicProfileStore::new(&root);
+        config_with_mic(root, mic_profile)
+    }
+
+    fn config_with_mic(root: PathBuf, mic_profile: MicProfileStore) -> MeasureJobConfig {
         MeasureJobConfig {
             projects_root: root.join(PROJECTS_DIR),
             default_project: DEFAULT_PROJECT.to_string(),
             tool: FakeMeasure::new(),
+            mic_profile,
         }
     }
 
@@ -1697,10 +1683,9 @@ mod tests {
         }
     }
 
-    /// 写一份已保存的 MicProfile（T366 采集设备的来源；与 REST 层同一个 `<state>/calibration`）。
-    fn save_profile(state_dir: &Path, device: &str) {
+    /// 往注入的 store 里写一份已保存的 MicProfile（T366b：采集设备只认这个 store）。
+    fn save_profile(store: &MicProfileStore, device: &str) {
         use crate::calibration::mic::{MicParsed, MicProfile};
-        let store = MicProfileStore::new(state_dir);
         let cal_sha256 = "a".repeat(64);
         let profile = MicProfile {
             device: device.to_string(),
@@ -1733,12 +1718,14 @@ mod tests {
     }
 
     /// T366：发给 worker 的请求里带着已保存 MicProfile 的采集设备（不是 worker 的 hw:0,0 缺省），
-    /// 播放设备只来自 daemon 自己的 `KHAEN_ALSA_DEVICE`。
+    /// 播放设备只来自 daemon 自己的 `KHAEN_ALSA_DEVICE`（T366b：profile 来自**注入的** store）。
     #[test]
     fn measure_request_carries_the_saved_capture_device() {
         let root = temp_project("request-device");
-        save_profile(&root, "hw:CARD=U18dB,DEV=0");
-        let backend = MeasureJobBackend::new(config(root.clone()), measure_inputs());
+        let mic_profile = MicProfileStore::new(&root);
+        save_profile(&mic_profile, "hw:CARD=U18dB,DEV=0");
+        let backend =
+            MeasureJobBackend::new(config_with_mic(root.clone(), mic_profile), measure_inputs());
         let measurement_dir = root
             .join(PROJECTS_DIR)
             .join("demo")
@@ -1764,7 +1751,9 @@ mod tests {
     #[test]
     fn measure_request_omits_devices_when_no_profile_is_saved() {
         let root = temp_project("request-no-profile");
-        let backend = MeasureJobBackend::new(config(root.clone()), measure_inputs());
+        let mic_profile = MicProfileStore::new(&root);
+        let backend =
+            MeasureJobBackend::new(config_with_mic(root.clone(), mic_profile), measure_inputs());
         let measurement_dir = root
             .join(PROJECTS_DIR)
             .join("demo")
@@ -1784,7 +1773,38 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// T366：设备名规范化（trim；空/缺失 = None）与"不猜"的边界。
+    /// T366b：采集设备只来自**注入的** store——工程根旁边有 mic.json 也不会被推导出来
+    /// （旧实现按 `projects_root.parent()` 推导状态目录，这条用例就是它的回归测试）。
+    #[test]
+    fn capture_device_comes_only_from_the_injected_store() {
+        let root = temp_project("request-injected-store");
+        // 旧推导会找到的目录：确实写着一份有效 profile。
+        save_profile(&MicProfileStore::new(&root), "hw:CARD=U18dB,DEV=0");
+        let measurement_dir = root
+            .join(PROJECTS_DIR)
+            .join("demo")
+            .join(PROJECT_MEASUREMENT_DIR);
+        // 注入一个空的 store（另一个目录）：请求里不许出现采集设备。
+        let empty = MicProfileStore::new(&root.join("empty-state"));
+        let backend =
+            MeasureJobBackend::new(config_with_mic(root.clone(), empty), measure_inputs());
+        let request = backend.measure_request("demo", &measurement_dir);
+        assert_eq!(request.capture_device, None, "{request:?}");
+        // 换成持有 profile 的 store：同一个请求立刻带上已保存的设备。
+        let backend = MeasureJobBackend::new(
+            config_with_mic(root.clone(), MicProfileStore::new(&root)),
+            measure_inputs(),
+        );
+        let request = backend.measure_request("demo", &measurement_dir);
+        assert_eq!(
+            request.capture_device.as_deref(),
+            Some("hw:CARD=U18dB,DEV=0"),
+            "{request:?}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// T366：设备名规范化（trim；空/缺失 = None）与"不猜"的边界（load 来自注入的 store）。
     #[test]
     fn device_names_are_normalized_and_never_invented() {
         assert_eq!(PLAYBACK_DEVICE_ENV, "KHAEN_ALSA_DEVICE");
@@ -1795,12 +1815,10 @@ mod tests {
             normalize_device_name(Some(" hw:CARD=UltraLitemk5,DEV=0 ")),
             Some("hw:CARD=UltraLitemk5,DEV=0".to_string())
         );
-        let missing = MicProfileLoad {
-            profile: None,
-            reasons: vec!["no microphone profile saved yet".to_string()],
-            corruption: None,
-        };
+        let root = temp_project("device-normalize");
+        let missing = MicProfileStore::new(&root).load();
         assert_eq!(capture_device_from_profile(&missing), None);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
