@@ -141,8 +141,8 @@ fn every_known_subcommand_is_dispatched() {
         );
         let code = output.status.code().expect("子进程要有退出码");
         assert!(
-            (0..=3).contains(&code),
-            "{sub}: 退出码 {code} 不在 0..=3（旧 bin 的口径）"
+            (0..=4).contains(&code),
+            "{sub}: 退出码 {code} 不在 0..=4（0/1/2/3 旧口径 + 4 声压闸门）"
         );
     }
 }
@@ -204,4 +204,117 @@ fn status_prints_the_daily_budget() {
     for needle in ["今日已用", "剩余额度", "审计日志", "时间窗"] {
         assert!(stdout.contains(needle), "status 缺 {needle}：{stdout}");
     }
+}
+
+/// 写一个峰值**恰好**是 `peak_dbfs` 的 24 bit 单声道 WAV（48 kHz，±A 交替采样）。
+///
+/// 声压闸门的口径是「数字峰值 + 链路增益」，峰值必须准：用 ±A 方波让最大样本正好等于
+/// 目标幅度，避免正弦采样点不在峰上带来的 0.01 dB 抖动（那会让「建议增益 −27.4」的断言变脆）。
+fn write_peak_wav(dir: &Path, peak_dbfs: f64) -> PathBuf {
+    const RATE: u32 = 48_000;
+    let amp = 10f64.powf(peak_dbfs / 20.0);
+    let q = (amp * 8_388_608.0).round() as i32;
+
+    let mut samples: Vec<i32> = Vec::with_capacity(4_800);
+    for i in 0..4_800 {
+        samples.push(if i % 2 == 0 { q } else { -q });
+    }
+
+    let data_len = samples.len() * 3;
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&RATE.to_le_bytes());
+    bytes.extend_from_slice(&(RATE * 3).to_le_bytes());
+    bytes.extend_from_slice(&3u16.to_le_bytes());
+    bytes.extend_from_slice(&24u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&(data_len as u32).to_le_bytes());
+    for sample in &samples {
+        bytes.extend_from_slice(&sample.to_le_bytes()[0..3]);
+    }
+
+    let path = dir.join("peak.wav");
+    std::fs::write(&path, &bytes).expect("write the peak WAV fixture");
+    path
+}
+
+/// 声压闸门（2026-12-14，T379）：−24.5 dBFS + 默认增益 0 ⇒ 预测 107.4 dB SPL ⇒ 退出码 4。
+///
+/// 这条用例能在任何钟点跑：声压判定排在时间窗判定**之前**，而且拒绝发生在 spawn
+/// aplay/arecord 之前——既不出声，也不受「测试几点跑」影响（所以不用注入时钟也能断言退出码）。
+#[test]
+fn loud_file_is_refused_with_exit_code_4() {
+    let dir = temp_dir("spl-denied");
+    let wav = write_peak_wav(&dir, -24.5);
+    let wavp = wav.to_str().expect("utf-8 path");
+    let out = dir.join("out");
+    let outp = out.to_str().expect("utf-8 path");
+
+    // measure：真跑（不带 --dry-run）也必须在开设备前拒绝，并且说清该填什么增益。
+    for extra in [&[][..], &["--gain-db", "0"][..]] {
+        let mut args = vec!["measure", "--wav", wavp, "--out", outp, "--tag", "spl"];
+        args.extend_from_slice(extra);
+        let output = run(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(4),
+            "声压 107.4 dB SPL 必须退出 4（参数 {extra:?}）"
+        );
+        let stderr = text(&output.stderr);
+        for needle in ["107.4", "80.0", "--gain-db -27.4", "--allow-loud"] {
+            assert!(stderr.contains(needle), "拒绝说明缺 {needle}：{stderr}");
+        }
+    }
+    assert!(!out.exists(), "被拒绝时不该建输出目录");
+
+    // play 与 khaen dev sound play 走同一条实现：同样拒绝。
+    let play = run(&["play", wavp]);
+    assert_eq!(play.status.code(), Some(4), "play 也必须拒绝");
+    let stderr = text(&play.stderr);
+    assert!(
+        stderr.contains("107.4") && stderr.contains("--allow-loud"),
+        "play 的拒绝说明不完整：{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--allow-loud`：越权时输出必须写明「用户显式越权」，且声压判据不再拦（退出码不再是 4）。
+///
+/// 干跑跑：真的越权播放要出声，本机 NOT_RUN；这里的断言只覆盖「闸门放行 + 留痕」。
+#[test]
+fn allow_loud_is_reported_as_an_explicit_override() {
+    let dir = temp_dir("spl-allow-loud");
+    let wav = write_peak_wav(&dir, -24.5);
+    let output = run(&[
+        "play",
+        wav.to_str().expect("utf-8 path"),
+        "--dry-run",
+        "--allow-loud",
+    ]);
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.contains("用户显式越权"),
+        "越权必须写在输出里：{stdout}"
+    );
+    assert!(
+        stdout.contains("107.4"),
+        "越权输出要带上当时的预测声压：{stdout}"
+    );
+    assert_ne!(
+        output.status.code(),
+        Some(4),
+        "allow-loud 之后不该再被声压闸门拒"
+    );
+    match output.status.code() {
+        Some(0) => assert!(stdout.contains("DRY-RUN 全部检查通过"), "{stdout}"),
+        Some(3) => assert!(stdout.contains("真的跑的话会被拒绝"), "{stdout}"),
+        other => panic!("allow-loud 干跑只该 0 或 3（后者=窗口拒绝），实际 {other:?}：{stdout}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

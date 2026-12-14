@@ -104,9 +104,15 @@ pub fn implements(sub: &str) -> bool {
     SUBCOMMANDS.contains(&sub)
 }
 
-/// 执行一次命令行，返回退出码（0 成功 / 1 运行失败 / 2 用法错误 / 3 闸门拒绝）。
+/// 执行一次命令行，返回退出码（0 成功 / 1 运行失败 / 2 用法错误 / 3 闸门拒绝 /
+/// 4 预测声压超过用户上限）。
 ///
-/// 与旧 `khaen-sound` bin 的退出码逐字一致。`khaen dev sound …` 需要的是 `i32`
+/// 3 与 4 分开（2026-12-14，T379）：3 = 时段 / 连续时长 / 日配额拒绝（等窗口或缩时长就行），
+/// 4 = 预测声压超过 80 dB SPL（只能降 `--gain-db`，或显式 `--allow-loud` 越权）。
+/// 脚本据此能分清「该等」还是「该改参数」，不必再靠人读输出。
+///
+/// 0 / 1 / 2 / 3 与旧 `khaen-sound` bin 逐字一致；4 是 T379 新增的声压闸门。
+/// `khaen dev sound …` 需要的是 `i32`
 /// （CLI 的 `dispatch` 返回 `i32`），所以单独留这个入口，不强迫调用方再包一层。
 pub fn exit_code<I>(args: I) -> i32
 where
@@ -120,7 +126,7 @@ pub fn run<I>(args: I) -> std::process::ExitCode
 where
     I: IntoIterator<Item = String>,
 {
-    // execute 的每条路径都只返回 0..=3；越界只可能是新代码写错，按用法错误收口。
+    // execute 的每条路径都只返回 0..=4；越界只可能是新代码写错，按用法错误收口。
     std::process::ExitCode::from(u8::try_from(exit_code(args)).unwrap_or(2))
 }
 
@@ -154,6 +160,103 @@ const CHAIN_GAIN_DB: f64 = 131.9;
 /// 文件数字峰值（dBFS）→ 预测麦克风峰值（dB SPL）。
 fn predict_spl(peak_dbfs: f64) -> f64 {
     peak_dbfs + CHAIN_GAIN_DB
+}
+
+/// 预测声压上限（dB SPL，麦克风峰值口径）——用户的硬口径：**最大 80 dB**。
+///
+/// 为什么必须有这道闸门（2026-12-14 两次事故，都在 15:00 窗口）：
+/// 1. 播放过一个 −24.5 dBFS 的渲染文件，现场实测 **102 dB SPL**，用户投诉；
+///    他的口径是「最大 80 dB，100 dB 是失误」。
+/// 2. 同一天：`measure --gain-db` 的**默认值是 0.0**，而链路常数 CHAIN_GAIN_DB = 131.9，
+///    于是 −24.5 dBFS 的文件在单元增益下预测峰值 **107.4 dB SPL**；两个 15:00 窗口脚本
+///    都漏了这个参数，靠人肉 `inspect` 才发现。
+///
+/// 结论：MAX_PEAK_DBFS（−24 dBFS）只防削顶，**完全不防声压**；靠人记住 `--gain-db`
+/// 不可靠。所以把上限做进闸门：预测值超过就拒绝执行（退出码 4），唯一的越权方式是
+/// 显式 `--allow-loud`，且必须留痕（stdout「用户显式越权」+ 审计行）。
+///
+/// 口径与 [`predict_spl`] 完全一致（数字峰值 + `--gain-db` + CHAIN_GAIN_DB），
+/// **不改 CHAIN_GAIN_DB 的数值**；标定自身的不确定度 ±5 dB 见它的注释，
+/// 闸门按预测值判，不做事后修正——宁可多拒一次，也不让 107 dB 再出现一次。
+const SPL_CEILING_DB: f64 = 80.0;
+
+/// 声压闸门的浮点容差（dB）：让「恰好 80.0」稳定判为放行。
+///
+/// 边界必须是 `<=`（用户口径是「≤ 80」），而 `80.0 - 131.9 + 131.9` 这种往返在 f64 里
+/// 可能落在 80.00000000000001。1e-9 dB 远小于任何可测量、可打印的量级，只吸收表示误差，
+/// 不放松判据：80.01 照样拒绝（见 `spl_ceiling_boundary_is_exactly_80`）。
+const SPL_EPS_DB: f64 = 1e-9;
+
+/// 声压闸门的判定结果（纯数据，便于单测；没有设备、时间或全局状态）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SplPrediction {
+    /// 按当前增益播放时的预测麦克风峰值（dB SPL）。
+    predicted_spl: f64,
+    /// 把预测压回上限所需的绝对 `--gain-db` 值（例：−27.4）。
+    suggested_gain_db: f64,
+}
+
+/// 由「峰值电平 + 播放增益」算预测声压，并给出压回上限所需的增益。
+///
+/// 只做算术：`measure` / `play` 共用这一处判定，`--dry-run` 与真跑因此不可能给出两个答案
+/// （判定发生在 dry / 真跑的分叉**之前**，见两个调用点）。
+fn spl_gate(peak_dbfs: f64, gain_db: f64) -> SplPrediction {
+    let predicted_spl = predict_spl(peak_dbfs + gain_db);
+    SplPrediction {
+        predicted_spl,
+        suggested_gain_db: gain_db - (predicted_spl - SPL_CEILING_DB),
+    }
+}
+
+/// 预测声压是否在用户口径内：**恰好 80.0 放行，80.01 拒绝**。
+fn spl_within_ceiling(predicted_spl: f64) -> bool {
+    predicted_spl <= SPL_CEILING_DB + SPL_EPS_DB
+}
+
+/// 声压数字的打印精度：一般 0.1 dB 够用；但只超一点点（< 0.05 dB）时改用 0.01 dB，
+/// 否则 `80.01` 会被印成「80.0 超过 80.0」，越权建议会被印成「--gain-db -0.0」。
+fn spl_text(v: f64, over_by: f64) -> String {
+    if over_by.abs() < 0.05 {
+        format!("{v:.2}")
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+/// 声压超上限时给人看的完整说明（measure / play 共用同一条文案骨架）。
+///
+/// 必须同时说清四件事，否则用户只会看到「被拒」然后重复今天那次失误：
+/// ① 预测声压多少；② 上限多少；③ `--gain-db` 填多少才够；④ 越权开关叫什么、会留什么痕。
+/// `peers` 是命令专属的补充（play 不做衰减，得说明只能重新渲染）。
+fn spl_refusal_text(
+    scope: &str,
+    peak_dbfs: f64,
+    gain_db: f64,
+    p: &SplPrediction,
+    peers: &str,
+) -> String {
+    // 只超一点点（< 0.05 dB）时，0.1 dB 精度会把 80.01 印成「80.0 超过 80.0」、
+    // 建议增益印成「--gain-db -0.0」——自相矛盾。这种边界改用 0.01 dB（见 spl_text）。
+    let over_by = p.predicted_spl - SPL_CEILING_DB;
+    let predicted = spl_text(p.predicted_spl, over_by);
+    let suggested = spl_text(p.suggested_gain_db, over_by);
+    let ceiling = format!("{SPL_CEILING_DB:.1}");
+    format!(
+        "预测声压 {predicted} dB SPL 超过上限 {ceiling} dB SPL（口径={scope}峰值 {peak_dbfs:.2} dBFS + 增益 {gain_db:+.2} dB + 链路 {CHAIN_GAIN_DB:.1} dB；标定不确定度 ±5 dB）。加 --gain-db {suggested} 可把 {predicted} dB SPL 压到 {ceiling}{peers}。确认现场安全才越权：显式加 --allow-loud（输出与审计会写明「用户显式越权」）。"
+    )
+}
+
+/// 声压闸门拒绝：stderr 打印 + 写审计行，返回退出码 **4**。
+///
+/// 4 与 [`deny`] 的 3 分开：3 是时段/时长/配额，4 是声压超上限。这个区分是脚本可读的，
+/// 也是事后审计里「这次是被声压闸门拦下的」的直接证据。
+fn deny_loud(action: &str, target: &str, msg: &str) -> i32 {
+    let audit = Audit::from_env();
+    let _ = audit.append(action, target, &extra("denied", "-", 0.0, msg));
+    eprintln!("REFUSED  {msg}");
+    eprintln!("         目标: {target}");
+    eprintln!("         这不是时间窗问题：等多久都还是拒，只能降增益（或显式 --allow-loud）。");
+    4
 }
 
 /// 测量链的采样率（arecord/aplay 命令行里写死的那个）：48 kHz。
@@ -370,16 +473,16 @@ fn json_text(s: &str) -> String {
 
 fn usage() {
     eprintln!(
-        "khaen-sound —— 设备出声唯一入口（受时间窗、连续时长、日配额三重限制）
+        "khaen-sound —— 设备出声唯一入口（受时间窗、连续时长、日配额、预测声压四重限制）
 
 用法:
   khaen-sound gate                             检查现在能不能出声（不出声，退出码 0/3）
   khaen-sound inspect <WAV>                    看文件响多久、最长连续几秒（不播放）
   khaen-sound status                           看今日已用配额
-  khaen-sound play <WAV> [--device DEV] [--dry-run]
+  khaen-sound play <WAV> [--device DEV] [--dry-run] [--allow-loud]
   khaen-sound measure --wav <WAV> --out <DIR> --tag <NAME>
                       [--lead 2.5] [--tail 3.5] [--gain-db 0] [--segment A:B]
-                      [--measure-offset-s S] [--dry-run]
+                      [--measure-offset-s S] [--dry-run] [--allow-loud]
   khaen-sound campaign [--wav-dir DIR] [--out DIR] [--schemes a,b,c]
                        [--gain-db 0] [--pause 3] [--runsheet JSON]
                        （一次跑完整套方案：逐条 measure + 末尾自动 bench-compare）
@@ -389,9 +492,13 @@ fn usage() {
   时段  工作日 09:00-11:00、15:00-17:00（UTC+8）；周末全天禁止
   连续  单次播放最长连续有声 {:.0} 秒（按包络判定，不是文件时长）
   日额  每天累计 {:.0} 秒
+  声压  预测麦克风峰值 ≤ {:.0} dB SPL（数字峰值 + --gain-db + 链路 {:.1} dB）；
+        超过即拒绝（退出码 4），只有显式 --allow-loud 能越权，且会写进输出与审计
 审计  $KHAEN_SOUND_AUDIT，默认 /var/lib/khaen-sound/audit.jsonl",
         gate::MAX_CONTINUOUS_S,
-        gate::DAILY_BUDGET_S
+        gate::DAILY_BUDGET_S,
+        SPL_CEILING_DB,
+        CHAIN_GAIN_DB
     );
 }
 
@@ -449,7 +556,7 @@ fn positional(args: &[String]) -> Vec<&str> {
         let a = args[i].as_str();
         if a.starts_with("--") {
             // 无值开关只占一个位置，否则会把后面的参数一起吃掉
-            let takes_value = !matches!(a, "--dry-run");
+            let takes_value = !matches!(a, "--dry-run" | "--allow-loud");
             i += if takes_value { 2 } else { 1 };
             continue;
         }
@@ -607,9 +714,18 @@ fn deny(target: &str, d: &Deny) -> i32 {
 }
 
 fn cmd_play(args: &[String]) -> i32 {
+    play_inner(args, gate::now_epoch())
+}
+
+/// `play` 的实现：`now` 显式传入。
+///
+/// 为什么时钟是参数（2026-12-14，T379）：闸门判定要能用**固定时刻**做单测，否则
+/// 「同一份文件在窗口内放行」这类断言会随跑测试的钟点漂移。生产入口 [`cmd_play`]
+/// 永远传 [`gate::now_epoch`]；没有任何环境变量或参数能改它——时钟只注入到测试里。
+fn play_inner(args: &[String], now: i64) -> i32 {
     let pos = positional(args);
     let Some(path) = pos.first() else {
-        eprintln!("用法: khaen-sound play <WAV> [--device DEV] [--dry-run]");
+        eprintln!("用法: khaen-sound play <WAV> [--device DEV] [--dry-run] [--allow-loud]");
         return 2;
     };
     let dev = opt(args, "--device").unwrap_or(DEFAULT_OUT_DEV);
@@ -624,7 +740,6 @@ fn cmd_play(args: &[String]) -> i32 {
     };
     let run_s = w.longest_run_s_rel(ENV_WINDOW_S, ENV_THRESHOLD_REL_DB);
     let peak_db = 20.0 * (w.peak_abs() as f64).log10();
-    let now = gate::now_epoch();
     let audit = Audit::from_env();
     let used = audit.used_today_s();
 
@@ -649,6 +764,37 @@ fn cmd_play(args: &[String]) -> i32 {
         let _ = audit.append("play", path, &extra("denied", "-", 0.0, &msg));
         eprintln!("REFUSED  {msg}");
         return 3;
+    }
+
+    // ── 声压闸门（2026-12-14，T379）──────────────────────────────────────────
+    // MAX_PEAK_DBFS 只防削顶：−24 dBFS 的文件在这条链路上仍是 107.9 dB SPL。
+    // play 不做衰减（没有 --gain-db），所以增益恒为 0；要直接播放更响的文件，
+    // 只能先按建议增益重新渲染。判定发生在 dry / 真跑分叉之前——同一处代码、同一个答案。
+    let spl = spl_gate(peak_db, 0.0);
+    if !spl_within_ceiling(spl.predicted_spl) {
+        let msg = spl_refusal_text(
+            "全文件",
+            peak_db,
+            0.0,
+            &spl,
+            "（play 不做衰减：要直接播放，先按这个增益把文件重新渲染一次）",
+        );
+        if flag(args, "--allow-loud") {
+            let note = format!("用户显式越权（--allow-loud）：{msg}");
+            outln!("WARN  {note}");
+            let _ = audit.append("play", path, &extra("overridden", "-", 0.0, &note));
+        } else if dry {
+            outln!("DRY-RUN 真的跑的话会被拒绝: {msg}");
+            return 4;
+        } else {
+            return deny_loud("play", path, &msg);
+        }
+    } else if spl.predicted_spl.is_finite() {
+        outln!(
+            "声压闸门 通过：预测 {:.1} ≤ 上限 {:.1} dB SPL",
+            spl.predicted_spl,
+            SPL_CEILING_DB
+        );
     }
 
     let verdict = gate::check(now, run_s, used);
@@ -710,6 +856,11 @@ fn cmd_play(args: &[String]) -> i32 {
 }
 
 fn cmd_measure(args: &[String]) -> i32 {
+    measure_inner(args, gate::now_epoch())
+}
+
+/// `measure` 的实现：`now` 显式传入（理由同 [`play_inner`]：闸门判定要能用固定时刻做单测）。
+fn measure_inner(args: &[String], now: i64) -> i32 {
     let Some(wavp) = opt(args, "--wav") else {
         eprintln!(
             "用法: khaen-sound measure --wav <WAV> --out <DIR> --tag <NAME> [--segment A:B | --measure-offset-s S]"
@@ -764,7 +915,6 @@ fn cmd_measure(args: &[String]) -> i32 {
         }
     };
     let run_s = w.longest_run_s_rel(ENV_WINDOW_S, ENV_THRESHOLD_REL_DB);
-    let now = gate::now_epoch();
     let audit = Audit::from_env();
     let used = audit.used_today_s();
     let verdict = gate::check(now, run_s, used);
@@ -795,12 +945,18 @@ fn cmd_measure(args: &[String]) -> i32 {
         None => stim_segment(wavp, &w, measure_offset_override),
     };
     let mut seg_pred_spl: Option<f64> = None;
+    // 声压闸门用的峰值与口径：能定位测量段就用测量段（那才是真正被听见的那段）；
+    // 推不出来就退到全文件峰值——全文件峰值只会更高，所以这个回退只会更严，不会漏。
+    let mut gate_peak_db = peak_abs_db;
+    let mut gate_scope = "全文件";
     match &seg {
         Some((s0, dur, src)) => {
             let dur = if dur.is_finite() { *dur } else { play_s - s0 };
             let seg_peak_db = 20.0 * (w.peak_run(*s0, dur) as f64).max(1e-12).log10();
             let pred = predict_spl(seg_peak_db + gain_db);
             seg_pred_spl = Some(pred);
+            gate_peak_db = seg_peak_db;
+            gate_scope = "测量段";
             outln!(
                 "  预测声压 测量段 [{s0:.2}-{:.2} s] {pred:.1} dB SPL（口径={src}；数字峰值 {:.2} dBFS，比全文件峰值低 {:.1} dB）",
                 s0 + dur,
@@ -817,6 +973,31 @@ fn cmd_measure(args: &[String]) -> i32 {
         None => outln!(
             "  预测声压 测量段 未知（没有 --segment，同目录也没有可用的 stim.json）→ 上面那行就是全文件口径；文件若含比测量段更响的前导/尾巴，预测会偏高"
         ),
+    }
+    // ── 声压闸门（2026-12-14，T379）──────────────────────────────────────────
+    // 事故：--gain-db 默认 0.0 + CHAIN_GAIN_DB 131.9 ⇒ −24.5 dBFS 文件预测 107.4 dB SPL，
+    // 而两个 15:00 窗口脚本都漏了这个参数。判定放在 dry / 真跑分叉**之前**，
+    // 所以 --dry-run 与真跑给出的必然是同一个答案（退出码 4 / 放行）。
+    let allow_loud = flag(args, "--allow-loud");
+    let spl = spl_gate(gate_peak_db, gain_db);
+    if !spl_within_ceiling(spl.predicted_spl) {
+        let msg = spl_refusal_text(gate_scope, gate_peak_db, gain_db, &spl, "");
+        if allow_loud {
+            let note = format!("用户显式越权（--allow-loud）：{msg}");
+            outln!("WARN  {note}");
+            let _ = audit.append("measure", tag, &extra("overridden", "-", 0.0, &note));
+        } else if dry {
+            outln!("DRY-RUN 真的跑的话会被拒绝: {msg}");
+            return 4;
+        } else {
+            return deny_loud("measure", tag, &msg);
+        }
+    } else {
+        outln!(
+            "  声压闸门 通过：预测 {:.1} ≤ 上限 {:.1} dB SPL（口径={gate_scope}）",
+            spl.predicted_spl,
+            SPL_CEILING_DB
+        );
     }
     if dry {
         // dry-run 也要把声压口径报全：真实运行前就能核对「增益 / 测量段 / 预测」是否一致。
@@ -1039,6 +1220,8 @@ fn cmd_measure(args: &[String]) -> i32 {
         }
     }
     outln!("  \"gain_db\": {gain_db},");
+    outln!("  \"spl_ceiling_db\": {SPL_CEILING_DB:.1},");
+    outln!("  \"allow_loud\": {allow_loud},");
     outln!("  \"record_s\": {rec_s},");
     outln!("  \"need_s\": {total:.3},");
     outln!("  \"pred_spl_file\": {:.1},", predict_spl(eff_peak_dbfs));
@@ -2154,5 +2337,267 @@ mod tests {
         // 控制字符与超长摘要也要是真 JSON 字符串体。
         assert_eq!(json_text("a\u{0007}b").len(), 3);
         assert_eq!(json_text(&"x".repeat(500)).chars().count(), 240);
+    }
+
+    // ──────────────────────────── 声压闸门（2026-12-14，T379）
+    //
+    // 事故：−24.5 dBFS 的文件 + `--gain-db` 默认 0.0 ⇒ 预测 107.4 dB SPL（现场实测 102），
+    // 用户口径是「最大 80 dB」。这组用例把「拒绝 / 放行 / 边界 / 越权留痕 / 干跑一致」
+    // 全部钉在数字上：任何一条回归都会红，不必再靠人对着 inspect 的输出肉眼看。
+
+    /// 固定时刻：2026-12-14（周一）10:00:00 +08:00 —— 落在 09:00-11:00 窗口内。
+    ///
+    /// 闸门判定用**注入的时刻**，所以这些用例的退出码只反映声压闸门，
+    /// 不会随「跑测试的钟点」漂移（否则 12:30 跑一遍红、15:30 跑一遍绿）。
+    fn in_window_epoch() -> i64 {
+        let t = 1_797_213_600i64;
+        let (_, _, _, wd, h, mi, _) = gate::local_parts(t);
+        assert_eq!(
+            (wd, h, mi),
+            (1, 10, 0),
+            "固定时刻必须是周一 10:00（窗口内）"
+        );
+        t
+    }
+
+    /// 把审计日志指到临时目录：measure/play 会写审计，测试绝不能落到默认的
+    /// `/var/lib/khaen-sound/audit.jsonl`（Windows 上会变成 `C:\var\...`）。
+    ///
+    /// 环境变量是进程全局的，所以用一把锁把这些用例串起来（cargo test 默认多线程）。
+    fn with_audit<T>(dir: &std::path::Path, f: impl FnOnce() -> T) -> T {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("KHAEN_SOUND_AUDIT", dir.join("audit.jsonl"));
+        let value = f();
+        std::env::remove_var("KHAEN_SOUND_AUDIT");
+        value
+    }
+
+    /// 写一个峰值**恰好**等于 `peak_dbfs` 的 24 bit WAV（±A 交替采样，峰值就是 A）。
+    ///
+    /// 不用正弦：正弦的采样点很难正好压在峰上，差 0.01 dB 就会让「建议增益 −27.4」
+    /// 这种断言变脆。先取整成 24 bit 能表示的幅度，误差 < 0.001 dB。
+    fn write_peak_wav(path: &std::path::Path, peak_dbfs: f64) {
+        let amp = 10f64.powf(peak_dbfs / 20.0);
+        let a = (amp * 8_388_608.0).round() / 8_388_608.0;
+        let samples: Vec<f64> = (0..4_800)
+            .map(|i| if i % 2 == 0 { a } else { -a })
+            .collect();
+        write_wav24_mono(path, &samples, 48_000);
+    }
+
+    fn measure_args(wav: &std::path::Path, out: &std::path::Path, tail: &[&str]) -> Vec<String> {
+        let mut a = vec![
+            "measure".to_string(),
+            "--wav".to_string(),
+            wav.display().to_string(),
+            "--out".to_string(),
+            out.display().to_string(),
+            "--tag".to_string(),
+            "t379-spl".to_string(),
+        ];
+        a.extend(tail.iter().map(|s| (*s).to_string()));
+        a
+    }
+
+    /// `play_inner` 收的是子命令之后的参数（与 `execute` 的 `&args[1..]` 一致）。
+    fn play_args(wav: &std::path::Path, tail: &[&str]) -> Vec<String> {
+        let mut a = vec![wav.display().to_string()];
+        a.extend(tail.iter().map(|s| (*s).to_string()));
+        a
+    }
+
+    /// 边界：预测**恰好 80.0 dB SPL 放行**，80.01 拒绝，79.99 放行。
+    #[test]
+    fn spl_ceiling_boundary_is_exactly_80() {
+        assert!(spl_within_ceiling(SPL_CEILING_DB), "恰好 80.0 必须放行");
+        assert!(!spl_within_ceiling(SPL_CEILING_DB + 0.01), "80.01 必须拒绝");
+        assert!(spl_within_ceiling(SPL_CEILING_DB - 0.01), "79.99 必须放行");
+        // 用「峰值 + 链路 = 80.0」反推峰值：往返换算不能把边界判错。
+        let peak_at_ceiling = SPL_CEILING_DB - CHAIN_GAIN_DB;
+        let p = spl_gate(peak_at_ceiling, 0.0);
+        assert_eq!(p.predicted_spl, SPL_CEILING_DB, "反推峰值应正好落在 80.0");
+        assert!(spl_within_ceiling(p.predicted_spl));
+        let over = spl_gate(peak_at_ceiling + 0.01, 0.0).predicted_spl;
+        assert!(!spl_within_ceiling(over), "抬高 0.01 dB 就必须拒绝：{over}");
+    }
+
+    /// 事故数字：−24.5 dBFS + 默认增益 0 ⇒ 预测 107.4 dB SPL，建议 `--gain-db -27.4`；
+    /// 同一个文件加 −37 dB ⇒ 70.4 dB SPL，放行。
+    #[test]
+    fn spl_gate_predicts_the_incident_and_suggests_the_gain() {
+        let loud = spl_gate(-24.5, 0.0);
+        assert!(
+            (loud.predicted_spl - 107.4).abs() < 1e-6,
+            "−24.5 dBFS / 0 dB 增益应预测 107.4 dB SPL，实际 {}",
+            loud.predicted_spl
+        );
+        assert!(
+            (loud.suggested_gain_db - -27.4).abs() < 1e-6,
+            "建议增益应 −27.4 dB，实际 {}",
+            loud.suggested_gain_db
+        );
+        // 建议值必须真的够用（不是凑出来的数）：按它播，预测正好回到上限。
+        let fixed = spl_gate(-24.5, loud.suggested_gain_db);
+        assert!((fixed.predicted_spl - SPL_CEILING_DB).abs() < 1e-9);
+        assert!(spl_within_ceiling(fixed.predicted_spl));
+        assert!(!spl_within_ceiling(loud.predicted_spl));
+
+        let quiet = spl_gate(-24.5, -37.0);
+        assert!(
+            (quiet.predicted_spl - 70.4).abs() < 1e-6,
+            "−24.5 dBFS + (−37 dB) 应预测 70.4 dB SPL，实际 {}",
+            quiet.predicted_spl
+        );
+        assert!(spl_within_ceiling(quiet.predicted_spl));
+    }
+
+    /// 拒绝文案必须一次说清四件事：预测值、上限、该填的 `--gain-db`、越权开关。
+    #[test]
+    fn spl_refusal_text_names_prediction_ceiling_gain_and_override() {
+        let p = spl_gate(-24.5, 0.0);
+        let msg = spl_refusal_text("全文件", -24.5, 0.0, &p, "");
+        for needle in [
+            "107.4",
+            "80.0",
+            "--gain-db -27.4",
+            "--allow-loud",
+            "用户显式越权",
+        ] {
+            assert!(msg.contains(needle), "拒绝文案缺 {needle}：{msg}");
+        }
+
+        // 边界上的文案不能自相矛盾：只超 0.01 dB 时，两边都印 80.0 就变成
+        // 「80.0 超过 80.0」、建议增益变成「-0.0」。这里要求改成 0.01 dB 精度。
+        let edge = spl_gate(-51.89, 0.0); // 预测 80.01 dB SPL
+        assert!(edge.predicted_spl > SPL_CEILING_DB);
+        let msg = spl_refusal_text("全文件", -51.89, 0.0, &edge, "");
+        assert!(msg.contains("80.01"), "边界要以 0.01 dB 精度打印：{msg}");
+        assert!(
+            msg.contains("--gain-db -0.01"),
+            "建议增益不能是 -0.0：{msg}"
+        );
+        // 建议值必须真的够用：按它降，预测回到上限之内。
+        assert!(
+            spl_within_ceiling(spl_gate(-51.89, edge.suggested_gain_db).predicted_spl),
+            "按建议增益仍超上限：{}",
+            spl_gate(-51.89, edge.suggested_gain_db).predicted_spl
+        );
+    }
+
+    /// 事故复现（真跑，不 `--dry-run`）：−24.5 dBFS + 默认/显式 0 dB ⇒ 退出码 4。
+    ///
+    /// 安全：声压闸门在 spawn arecord/aplay **之前**返回，所以这条用例不碰设备、不出声。
+    #[test]
+    fn measure_refuses_the_incident_file_with_exit_code_4() {
+        let dir = temp_case_dir("spl-deny");
+        let wav = dir.join("incident.wav");
+        write_peak_wav(&wav, -24.5);
+        let out = dir.join("out");
+
+        for tail in [&[][..], &["--gain-db", "0"][..]] {
+            let args = measure_args(&wav, &out, tail);
+            let code = with_audit(&dir, || measure_inner(&args, in_window_epoch()));
+            assert_eq!(
+                code, 4,
+                "预测 107.4 dB SPL 必须拒绝（退出码 4），参数 {tail:?} 实际 {code}"
+            );
+        }
+        assert!(!out.exists(), "被拒绝时不该建输出目录：{}", out.display());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 同一个文件 + `--gain-db -37` ⇒ 70.4 dB SPL，干跑放行（退出码 0）。
+    #[test]
+    fn measure_accepts_the_same_file_at_minus_37() {
+        let dir = temp_case_dir("spl-pass");
+        let wav = dir.join("incident.wav");
+        write_peak_wav(&wav, -24.5);
+        let out = dir.join("out");
+        let args = measure_args(&wav, &out, &["--gain-db", "-37", "--dry-run"]);
+        let code = with_audit(&dir, || measure_inner(&args, in_window_epoch()));
+        assert_eq!(code, 0, "70.4 dB SPL ≤ 80.0，应放行，实际 {code}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--allow-loud` 放行，而且必须留痕：审计里有「用户显式越权」和当时的预测值。
+    #[test]
+    fn allow_loud_overrides_and_is_recorded_in_the_audit() {
+        let dir = temp_case_dir("spl-override");
+        let wav = dir.join("incident.wav");
+        write_peak_wav(&wav, -24.5);
+        let out = dir.join("out");
+        let args = measure_args(&wav, &out, &["--allow-loud", "--dry-run"]);
+        let code = with_audit(&dir, || measure_inner(&args, in_window_epoch()));
+        assert_eq!(code, 0, "--allow-loud 必须放行，实际 {code}");
+        let log = std::fs::read_to_string(dir.join("audit.jsonl")).expect("越权必须写进审计");
+        assert!(
+            log.contains("用户显式越权") && log.contains("\"status\":\"overridden\""),
+            "审计里要写明越权：{log}"
+        );
+        assert!(log.contains("107.4"), "审计要留下当时的预测值：{log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 干跑与真跑同一判定：同一个文件两边都给 4；合规文件干跑给 0。
+    ///
+    /// 判定在 dry / 真跑分叉**之前**，只有一处 [`spl_gate`] 调用点，
+    /// 所以「干跑说能跑、真跑拒绝」这种分裂不可能出现。
+    #[test]
+    fn dry_run_and_real_run_reach_the_same_verdict() {
+        let dir = temp_case_dir("spl-same");
+        let wav = dir.join("incident.wav");
+        write_peak_wav(&wav, -24.5);
+        let out = dir.join("out");
+        let dry = measure_args(&wav, &out, &["--gain-db", "0", "--dry-run"]);
+        let real = measure_args(&wav, &out, &["--gain-db", "0"]);
+        let dry_code = with_audit(&dir, || measure_inner(&dry, in_window_epoch()));
+        let real_code = with_audit(&dir, || measure_inner(&real, in_window_epoch()));
+        assert_eq!(dry_code, 4, "干跑必须报「真跑会被拒」");
+        assert_eq!(real_code, dry_code, "干跑与真跑必须是同一个答案");
+
+        // 合规文件（−52 dBFS ⇒ 79.9 dB SPL）：干跑 0。
+        // 真跑的放行分支要开设备，本机 NOT_RUN；判定本身与上面是同一行代码。
+        let quiet = dir.join("quiet.wav");
+        write_peak_wav(&quiet, -52.0);
+        let ok = measure_args(&quiet, &out, &["--dry-run"]);
+        let ok_code = with_audit(&dir, || measure_inner(&ok, in_window_epoch()));
+        assert_eq!(ok_code, 0, "79.9 dB SPL 应放行，实际 {ok_code}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `play` 与 `khaen dev sound play` 走同一条实现：107.4 dB SPL 真跑/干跑都拒绝。
+    ///
+    /// 安全：拒绝发生在 spawn aplay 之前；合规文件只跑 `--dry-run`。
+    #[test]
+    fn play_refuses_loud_and_allows_quiet() {
+        let dir = temp_case_dir("spl-play");
+        let loud = dir.join("loud.wav");
+        write_peak_wav(&loud, -24.5);
+        let loud_real = with_audit(&dir, || {
+            play_inner(&play_args(&loud, &[]), in_window_epoch())
+        });
+        assert_eq!(loud_real, 4, "107.4 dB SPL 必须拒绝（真跑也不许开 aplay）");
+        let loud_dry = with_audit(&dir, || {
+            play_inner(&play_args(&loud, &["--dry-run"]), in_window_epoch())
+        });
+        assert_eq!(loud_dry, 4, "干跑必须给出同一判定");
+
+        let quiet = dir.join("quiet.wav");
+        write_peak_wav(&quiet, -52.0); // 79.9 dB SPL
+        let quiet_dry = with_audit(&dir, || {
+            play_inner(&play_args(&quiet, &["--dry-run"]), in_window_epoch())
+        });
+        assert_eq!(quiet_dry, 0, "79.9 dB SPL 应放行，实际 {quiet_dry}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--allow-loud` 是开关：不能把它后面的 WAV 路径当成它的值吃掉。
+    #[test]
+    fn allow_loud_flag_does_not_swallow_the_wav_path() {
+        let before = vec!["--allow-loud".to_string(), "f.wav".to_string()];
+        assert_eq!(positional(&before), vec!["f.wav"]);
+        let after = vec!["f.wav".to_string(), "--allow-loud".to_string()];
+        assert_eq!(positional(&after), vec!["f.wav"]);
     }
 }
