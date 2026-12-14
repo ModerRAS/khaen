@@ -42,6 +42,13 @@ pub const SEQ_OFFSETS: [f64; 5] = [0.0, 6.5, 13.0, 19.5, 26.0];
 pub const SWEEP_S: f64 = 6.0;
 /// 默认渲染电平（dBFS 峰值）。khaen-sound play 的上限是 -24 dBFS，这里留 0.5 dB 余量。
 pub const DEFAULT_LEVEL_DBFS: f64 = -24.5;
+/// 多段布局的段电平散布告警门限（dB）：超过它说明有段基本是静音/尾巴，布局大概率不符。
+///
+/// 为什么需要这个告警（2026-12-14）：T351 之后 seq 变成"一路一个文件、每文件只含 0 s 起
+/// 一段"，但 plant 仍按旧的 5 段偏移切。录音只有 12 s、偏移排到 26 s，后三段切到的是零填充
+/// 尾巴，静默产出全零 plant（lane4 段正好全零），设计/预测全部失真。段电平散布是最直接的
+/// "布局不符"信号：正常五段（同一房间、同一录音、同一电平）不会差 40 dB。
+pub const LEVEL_SPREAD_WARN_DB: f64 = 40.0;
 
 /// 验收基线（lane 4 = 物理 ch7 低音炮；已在低实验室验证过，容差 0.1 dB）。
 pub const BASELINE_SPREAD: (f64, f64) = (12.14, 1.12);
@@ -118,7 +125,8 @@ pub fn usage() -> String {
         "  khaen-sound lab stim --mode seq --version <id> [--level -24.5] [--sweep-s 6]",
         "  khaen-sound lab stim --mode allsum --support <on|off> --version <id>",
         "                        （五路同播：峰值需求/撞顶/预算余量，详见 lab stim --help）",
-        "  khaen-sound lab plant --wav <path> --tag <t> [--sweep <path>] [--offsets 0,6.5,13,19.5,26]",
+        "  khaen-sound lab plant --wav <path> --tag <t> --single-lane <lane>        （T351 之后：一路一文件）",
+        "  khaen-sound lab plant --wav <path> --tag <t> [--sweep <path>] [--offsets 0,6.5,13,19.5,26]（旧：5 段一份录音）",
         "  khaen-sound lab verify --version <id> --wav <path> [--tol 3.0]",
         "  khaen-sound lab compare <verA> <verB>",
         "  khaen-sound lab bench-compare [--runsheet <json>] [--dir <录音目录>]",
@@ -1021,6 +1029,57 @@ fn render_seq_lane(
     chans
 }
 
+/// 唤醒前导相对测量段的电平（dB，默认低 30 dB）。
+pub const WAKE_LEAD_BELOW_DB: f64 = 30.0;
+/// 唤醒前导的默认时长（秒）：0 = 关（保持与 2026-12-14 那次录音相同的布局）。
+pub const WAKE_LEAD_DEFAULT_S: f64 = 0.0;
+
+/// 唤醒前导：auto-standby 的低音炮需要先被叫醒，6 s 弱扫频才有人应答。
+///
+/// 为什么（2026-12-14，lead 线索）：T351 的公共缩放让每个文件里「目标 lane 的扫频」只有
+/// g = -55.8 dBFS —— 文件峰值其实来自几十倍大的抵消项（raw_peak 22..37，+27..+31 dB），
+/// 于是目标通道的数字激励比名义电平低 31 dB。ch7（Line Out 8 低音炮）是自动待机的，
+/// 63–65 dB SPL 的弱扫频可能整段都叫不醒它 → plant_4 缺低频/偏小（本机数据的 plant_4 比
+/// 另外四路低 6.7 dB，而设计目标是五路等响应）。
+/// 做法：每个 seq 文件开头放 wake_s 秒 45 Hz 正弦（默认比测量段低 30 dB），**只送 ch7**；
+/// 其余声道在同一段时间补静音，保证文件长度与测量段起点一致。
+/// 代价：文件长 wake_s 秒；plant 必须按 stim.json 的 measure_offset_s 切段（不靠猜）。
+fn make_wake_lead(fs: f64, seconds: f64, level_dbfs: f64) -> Vec<f64> {
+    if seconds <= 0.0 {
+        return Vec::new();
+    }
+    let n = (seconds * fs).round() as usize;
+    let amp = 10f64.powf(level_dbfs / 20.0);
+    let fade = ((0.05 * fs) as usize).min(n / 2);
+    (0..n)
+        .map(|i| {
+            let t = i as f64 / fs;
+            let mut g = 1.0;
+            if fade > 0 && i < fade {
+                g = i as f64 / fade as f64;
+            } else if fade > 0 && i + fade > n {
+                g = (n - i) as f64 / fade as f64;
+            }
+            g * amp * (2.0 * PI * 45.0 * t).sin()
+        })
+        .collect()
+}
+
+/// 把唤醒前导拼到每个 seq 文件开头（只送 wake_ch，其余声道补等长静音）。
+fn prepend_wake(chans: &mut [Vec<f64>], wake: &[f64], wake_ch: usize) {
+    if wake.is_empty() {
+        return;
+    }
+    for (c, ch) in chans.iter_mut().enumerate() {
+        let mut v = vec![0.0f64; wake.len()];
+        if c == wake_ch {
+            v.copy_from_slice(wake);
+        }
+        v.extend_from_slice(ch);
+        *ch = v;
+    }
+}
+
 /// 生成 nseg 个 seq 激励文件，返回（文件名列表，共用缩放账本）。
 ///
 /// 关键语义：**先**建全部文件的未缩放信号、取全局峰值算出唯一 g，**再**统一缩放写入；
@@ -1035,6 +1094,7 @@ fn render_seq_stim(
     coeffs: &[Vec<Option<(Vec<f64>, String)>>],
     total: usize,
     mem_budget_bytes: usize,
+    wake: Option<&[f64]>,
 ) -> Result<(Vec<String>, StimScale)> {
     let nseg = coeffs.len();
     let est_bytes = nseg
@@ -1053,6 +1113,11 @@ fn render_seq_stim(
         scale = StimScale::from_peaks(peaks, level_dbfs);
         for f in files.iter_mut() {
             scale.apply_to(f);
+        }
+        if let Some(w) = wake {
+            for f in files.iter_mut() {
+                prepend_wake(f, w, LANE_PHYS[LANE_PHYS.len() - 1]);
+            }
         }
         for (k, f) in files.iter().enumerate() {
             let name = format!("lane{k}.wav");
@@ -1090,6 +1155,9 @@ fn render_seq_stim(
                 ch.copy_from_slice(&inter[c * total..(c + 1) * total]);
             }
             scale.apply_to(&mut chans);
+            if let Some(w) = wake {
+                prepend_wake(&mut chans, w, LANE_PHYS[LANE_PHYS.len() - 1]);
+            }
             let name = format!("lane{k}.wav");
             io::write_wav24_multi(stim_dir.join(&name), &chans, fs as u32)?;
             paths.push(name);
@@ -1122,6 +1190,10 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
     let p = params_from_json(&v)?;
     let level = opt_f64(rest, "--level", DEFAULT_LEVEL_DBFS);
     let sweep_s = opt_f64(rest, "--sweep-s", SWEEP_S);
+    // 唤醒前导（默认关，布局与 2026-12-14 那次录音一致）：见 make_wake_lead 的注释。
+    // 打开后 stim.json 会写 measure_offset_s，plant 按它切段，不靠猜。
+    let wake_s = opt_f64(rest, "--wake-lead-s", WAKE_LEAD_DEFAULT_S).clamp(0.0, 5.0);
+    let wake_dbfs = opt_f64(rest, "--wake-level-dbfs", level - WAKE_LEAD_BELOW_DB).min(level);
     let nseg = LANE_PHYS.len();
 
     let sweep = make_sweep(p.fs, SWEEP_BAND.0, SWEEP_BAND.1, sweep_s, 10.0);
@@ -1159,6 +1231,12 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         .max()
         .unwrap_or(0);
     let total = sweep.len() + max_c + 4096;
+    let wake = make_wake_lead(p.fs, wake_s, wake_dbfs);
+    let wake_arg = if wake.is_empty() {
+        None
+    } else {
+        Some(wake.as_slice())
+    };
     // 五个文件先各自建好**未缩放**信号，再取全局峰值算唯一系数——见 StimScale 的注释。
     // 这样目标 lane 的扫频幅度在五个文件里完全相同，plant 才是同一驱动标度。
     let (paths, scale) = render_seq_stim(
@@ -1169,6 +1247,7 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         &coeffs,
         total,
         STIM_MEM_BUDGET_BYTES,
+        wake_arg,
     )?;
     // 顺便把 sweep 峰值、参数与缩放账本写进 stim.json
     let stim_meta = json!({
@@ -1186,6 +1265,16 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         "seq_offsets_s": SEQ_OFFSETS,
         "segment_len": total,
         "segment_s": total as f64 / p.fs,
+        // 测量段在**文件里**的起点（秒）：唤醒前导长度。plant 按这个切段，不靠猜。
+        "measure_offset_s": wake_s,
+        "wake_lead": if wake.is_empty() { Value::Null } else { json!({
+            "seconds": wake_s,
+            "level_dbfs": wake_dbfs,
+            "freq_hz": 45.0,
+            "channel": LANE_PHYS[LANE_PHYS.len() - 1],
+            "file_len": wake.len() + total,
+            "file_s": (wake.len() + total) as f64 / p.fs,
+        }) },
         "lanes": (0..nseg).map(|k| json!({
             "lane": k, "phys": LANE_PHYS[k],
             "file": format!("stim/lane{}.wav", k),
@@ -1219,6 +1308,19 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         total as f64 / p.fs,
         level
     );
+    if wake.is_empty() {
+        println!(
+            "  唤醒前导：无（0 s）。ch7 低音炮自动待机时，弱扫频可能叫不醒它 → 用 --wake-lead-s 3 重做"
+        );
+    } else {
+        println!(
+            "  唤醒前导：{:.2} s / 45 Hz / {:.1} dBFS 只送 ch{}；测量段自文件内 {:.2} s 起（stim.json 的 measure_offset_s）",
+            wake_s,
+            wake_dbfs,
+            LANE_PHYS[LANE_PHYS.len() - 1],
+            wake_s
+        );
+    }
     println!(
         "  五个文件共用同一缩放系数 g = {:.6}（{:+.1} dB）：目标 lane 的扫频幅度在所有文件里相同",
         scale.gain,
@@ -1656,8 +1758,10 @@ fn stim_usage() -> String {
         "",
         "用法:",
         "  khaen-sound lab stim --mode seq --version <id>",
-        "      5 段分列测试：每段一只发声 + 其余四只抵消，输出 stim/lane0..4.wav（22ch/24bit/48k）",
+        "      一路一文件：每段一只发声 + 其余四只抵消，输出 stim/lane0..4.wav（22ch/24bit/48k）",
         "      可选: --level <dBFS> 渲染峰值（默认 -24.5）  --sweep-s <秒>（默认 6）",
+        "            --wake-lead-s <秒>（唤醒前导，默认 0=关；打开后文件内 measure_offset_s 起才是测量段）",
+        "            --wake-level-dbfs <dBFS>（前导电平，默认 level-30；只送 ch7 低音炮）",
         "",
         "  khaen-sound lab stim --mode allsum --support <on|off> --version <id>",
         "      五路同播总响应测试：五只同时播同一段 40–240 Hz 带通扫频",
@@ -1949,6 +2053,158 @@ struct Measured {
     mic_peak_db: f64,
 }
 
+/// 一份录音分析出来的「共同时基 + 带通 IR」。
+///
+/// 为什么单独拆出来（2026-12-14）：T351 之后 seq 是**一路一个文件、每文件只含 0 s 起一段**，
+/// 而 plant 原来只认「一份录音里 5 段分列」。拆成"分析录音 → 切段"两步后，多段布局与单路
+/// 布局共用同一套反卷积/时基口径，不会出现两套数值行为。
+struct RecIr {
+    /// 反卷积 + 带通后的 IR；长度是 FFT 长度（≥ 2^19 → 21.8 s），**不是**录音长度。
+    hb: Vec<f64>,
+    /// 真实录音长度（采样）：切段是否落在录音里只能看它——见 check_segments_fit。
+    rec_len: usize,
+    /// 共同时基 = 第一段直达声峰值 - pre
+    base: usize,
+    first_peak: usize,
+    ir_len: usize,
+    mic_peak_db: f64,
+}
+
+/// 录音样本 -> 反卷积 -> 带通 -> 找共同时基（anchor_s 起 3 s 内的最强峰）。
+fn analyse_samples(
+    mic: &[f64],
+    sweep: &[f64],
+    fs: f64,
+    anchor_s: f64,
+    deconv_band: (f64, f64),
+    plant_band: (f64, f64),
+    fir_taps: usize,
+    pre: usize,
+) -> Result<RecIr> {
+    if mic.is_empty() || sweep.is_empty() {
+        bail!("录音或扫频为空");
+    }
+    // NOTE(drive-scale): 这里的 plant 是相对**参考 sweep 的峰值**反卷积出来的。
+    // lab stim 现在让五个 seq 文件共用同一个缩放系数（cmd_stim_seq 的 StimScale，账本写在
+    // stim.json 的 "scale" 段），所以 plant_0..4 是**同一驱动标度**、可以互相比较/直接进设计。
+    // 2026-12-12 之前的 stim 是逐文件归一化（每个文件一个 g_k，且没落盘），那批 plant 带未知
+    // 逐路标度（实测 lane4/ch7 比 plant 强 +10.8 dB、其余四路 -2.7..-4.7 dB，见
+    // HANDOFF/20261212-gap-7db/SCALE-CORRECTED.md），必须用新 stim 重测；
+    // 历史 plant 不可逆，**不要**在这里按猜测系数重标定。
+    let h = deconvolve(mic, sweep, fs, deconv_band);
+    let hb = bandpass(&h, plant_band.0, plant_band.1, fir_taps, fs);
+
+    let w0 = (anchor_s * fs) as usize;
+    let w1 = (w0 + (3.0 * fs) as usize).min(hb.len());
+    let mut first = w0.min(hb.len().saturating_sub(1));
+    let mut pv = 0.0f64;
+    for i in w0..w1 {
+        if hb[i].abs() > pv {
+            pv = hb[i].abs();
+            first = i;
+        }
+    }
+    let base = first.saturating_sub(pre);
+    let mic_pk = mic.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    Ok(RecIr {
+        hb,
+        rec_len: mic.len(),
+        base,
+        first_peak: first,
+        ir_len: h.len(),
+        mic_peak_db: 20.0 * mic_pk.max(1e-300).log10(),
+    })
+}
+
+/// 读录音文件 + analyse_samples。
+fn analyse_recording(
+    rec: &Path,
+    sweep: &[f64],
+    p: &LabParams,
+    anchor_s: f64,
+    deconv_band: (f64, f64),
+    plant_band: (f64, f64),
+    fir_taps: usize,
+    pre: usize,
+) -> Result<RecIr> {
+    let mic = io::read_audio(rec).with_context(|| format!("读录音 {}", rec.display()))?;
+    analyse_samples(
+        &mic,
+        sweep,
+        p.fs,
+        anchor_s,
+        deconv_band,
+        plant_band,
+        fir_taps,
+        pre,
+    )
+}
+
+/// 从共同时基切一段：起点 = base + off_s·fs，长度 seg（超出 hb 的部分补零）。
+fn cut_segment(hb: &[f64], base: usize, off_s: f64, seg: usize, fs: f64) -> Vec<f64> {
+    let off = (off_s * fs) as usize + base;
+    let mut out = vec![0.0f64; seg];
+    let take = seg.min(hb.len().saturating_sub(off));
+    if take > 0 {
+        out[..take].copy_from_slice(&hb[off..off + take]);
+    }
+    out
+}
+
+/// 段电平（dBFS，均方根）：与 lowlab measure 的 seg 电平同口径。
+fn seg_level_db(seg: &[f64]) -> f64 {
+    let e: f64 = seg.iter().map(|v| v * v).sum();
+    20.0 * ((e / seg.len().max(1) as f64).sqrt() + 1e-300).log10()
+}
+
+/// 每段都必须完整落在**真实录音**内，否则切出来的是 FFT 零填充尾巴。
+///
+/// 为什么必须查（2026-12-14 故障）：hb 的长度是 FFT 长度（≥ 2^19 → 21.8 s），远长于录音；
+/// 只按 hb 切，超出录音的偏移不会报错，而是静默切出全零/尾巴，产出 −126 dB / 全零 plant，
+/// 直到设计/预测全错才被发现。这里宁可失败也不给假数据。
+fn check_segments_fit(
+    offsets: &[f64],
+    base: usize,
+    seg: usize,
+    rec_len: usize,
+    fs: f64,
+) -> Result<()> {
+    for (k, off_s) in offsets.iter().enumerate() {
+        let off = ((off_s * fs) as usize).saturating_add(base);
+        if off.saturating_add(seg) > rec_len {
+            bail!(
+                "第 {} 段（偏移 {:.2} s + 基准 {:.3} s + 段长 {:.2} s）超出录音（只有 {:.2} s）：切出来只能是零填充尾巴。\n                   --offsets {:?} 是「一份录音里 5 段分列」的旧 seq 布局；T351 之后 seq 是**一路一个文件**\n                   （每个文件只含 0 s 起的一段），那种录音请加 --single-lane <lane>（0..{}）。",
+                k,
+                off_s,
+                base as f64 / fs,
+                seg as f64 / fs,
+                rec_len as f64 / fs,
+                offsets,
+                LANE_PHYS.len() - 1
+            );
+        }
+    }
+    Ok(())
+}
+
+/// 段电平的散布（dB）：返回（最弱 lane、最强 lane、散布）。用于提示布局可能不符。
+fn level_spread_db(levels: &[f64]) -> Option<(usize, usize, f64)> {
+    if levels.len() < 2 {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = 0usize;
+    for (i, v) in levels.iter().enumerate() {
+        if *v < levels[lo] {
+            lo = i;
+        }
+        if *v > levels[hi] {
+            hi = i;
+        }
+    }
+    Some((lo, hi, levels[hi] - levels[lo]))
+}
+
 /// 录音 -> 反卷积 -> 带通 -> 共同时基切 5 段（与 lowlab flow::measure 同一口径）。
 fn measure_segs(
     rec: &Path,
@@ -1960,56 +2216,86 @@ fn measure_segs(
     fir_taps: usize,
     pre: usize,
 ) -> Result<Measured> {
-    let mic = io::read_audio(rec).with_context(|| format!("读录音 {}", rec.display()))?;
-    if mic.is_empty() || sweep.is_empty() {
-        bail!("录音或扫频为空");
+    if offsets.is_empty() {
+        bail!("offsets 为空（至少要一段）");
     }
-    // NOTE(drive-scale): 这里的 plant 是相对**参考 sweep 的峰值**反卷积出来的。
-    // lab stim 现在让五个 seq 文件共用同一个缩放系数（cmd_stim_seq 的 StimScale，账本写在
-    // stim.json 的 "scale" 段），所以 plant_0..4 是**同一驱动标度**、可以互相比较/直接进设计。
-    // 2026-12-12 之前的 stim 是逐文件归一化（每个文件一个 g_k，且没落盘），那批 plant 带未知
-    // 逐路标度（实测 lane4/ch7 比 plant 强 +10.8 dB、其余四路 -2.7..-4.7 dB，见
-    // HANDOFF/20261212-gap-7db/SCALE-CORRECTED.md），必须用新 stim 重测；
-    // 历史 plant 不可逆，**不要**在这里按猜测系数重标定。
-    let h = deconvolve(&mic, sweep, p.fs, deconv_band);
-    let hb = bandpass(&h, plant_band.0, plant_band.1, fir_taps, p.fs);
-
-    let w0 = (offsets[0] * p.fs) as usize;
-    let w1 = (w0 + (3.0 * p.fs) as usize).min(hb.len());
-    let mut first = w0;
-    let mut pv = 0.0f64;
-    for i in w0..w1 {
-        if hb[i].abs() > pv {
-            pv = hb[i].abs();
-            first = i;
-        }
-    }
-    let base = first.saturating_sub(pre);
-
-    let mut segs = Vec::new();
+    let ir = analyse_recording(
+        rec,
+        sweep,
+        p,
+        offsets[0],
+        deconv_band,
+        plant_band,
+        fir_taps,
+        pre,
+    )?;
+    // 先验证录音真的装得下这些段，再切——否则会静默产出全零 plant。
+    check_segments_fit(offsets, ir.base, p.seg, ir.rec_len, p.fs)?;
+    let mut segs = Vec::with_capacity(offsets.len());
     let mut onsets = Vec::new();
     let mut levels = Vec::new();
     for off_s in offsets {
-        let off = (off_s * p.fs) as usize + base;
-        let mut seg = vec![0.0f64; p.seg];
-        let take = p.seg.min(hb.len().saturating_sub(off));
-        if take > 0 {
-            seg[..take].copy_from_slice(&hb[off..off + take]);
-        }
-        let e: f64 = seg.iter().map(|v| v * v).sum();
-        levels.push(20.0 * ((e / p.seg as f64).sqrt() + 1e-300).log10());
+        let seg = cut_segment(&ir.hb, ir.base, *off_s, p.seg, p.fs);
+        levels.push(seg_level_db(&seg));
         onsets.push(crate::dsp::onset(&seg));
         segs.push(seg);
     }
-    let mic_pk = mic.iter().fold(0.0f64, |a, v| a.max(v.abs()));
     Ok(Measured {
         segs,
-        base,
-        first_peak: first,
+        base: ir.base,
+        first_peak: ir.first_peak,
         onsets,
         levels_db: levels,
-        ir_len: h.len(),
-        mic_peak_db: 20.0 * mic_pk.max(1e-300).log10(),
+        ir_len: ir.ir_len,
+        mic_peak_db: ir.mic_peak_db,
+    })
+}
+
+/// 一路一文件布局切出来的一段。
+struct OneLane {
+    seg: Vec<f64>,
+    base: usize,
+    first_peak: usize,
+    ir_len: usize,
+    mic_peak_db: f64,
+    onset: usize,
+    level_db: f64,
+}
+
+/// 一路一文件（T351 之后）布局：录音只含一段测量段 + 可能存在的唤醒前导。
+fn measure_one_lane(
+    rec: &Path,
+    sweep: &[f64],
+    p: &LabParams,
+    measure_offset_s: f64,
+    deconv_band: (f64, f64),
+    plant_band: (f64, f64),
+    fir_taps: usize,
+    pre: usize,
+) -> Result<OneLane> {
+    // 测量段在录音里从 measure_offset_s 起（唤醒前导之后）。时基锚点仍在测量段里
+    // 找（窗口 [offset, offset+3 s] 内的最强峰 = 直达声），再切 base 起的一段。
+    let anchor = measure_offset_s.max(0.0);
+    let ir = analyse_recording(
+        rec,
+        sweep,
+        p,
+        anchor,
+        deconv_band,
+        plant_band,
+        fir_taps,
+        pre,
+    )?;
+    check_segments_fit(&[0.0], ir.base, p.seg, ir.rec_len, p.fs)?;
+    let seg = cut_segment(&ir.hb, ir.base, 0.0, p.seg, p.fs);
+    Ok(OneLane {
+        onset: crate::dsp::onset(&seg),
+        level_db: seg_level_db(&seg),
+        seg,
+        base: ir.base,
+        first_peak: ir.first_peak,
+        ir_len: ir.ir_len,
+        mic_peak_db: ir.mic_peak_db,
     })
 }
 
@@ -2028,6 +2314,84 @@ fn parse_offsets(rest: &[String]) -> Vec<f64> {
             }
         }
     }
+}
+
+/// --single-lane 的取值：0..4 的整数（越界就报清楚，而不是静默回退到旧布局）。
+fn parse_single_lane(s: &str) -> Result<usize> {
+    let t = s.trim();
+    let Ok(k) = t.parse::<usize>() else {
+        bail!(
+            "--single-lane 需要 lane 序号（0..{} 的整数），收到 {:?}",
+            LANE_PHYS.len() - 1,
+            s
+        );
+    };
+    if k >= LANE_PHYS.len() {
+        bail!(
+            "--single-lane {} 越界：lane 只有 0..{}（物理 ch {:?}）",
+            k,
+            LANE_PHYS.len() - 1,
+            LANE_PHYS
+        );
+    }
+    Ok(k)
+}
+
+/// 扫频指纹（与 stim.json 的 sweep_sha256 同口径：对 f64 小端字节做 sha256）。
+fn sweep_sha256(sweep: &[f64]) -> String {
+    io::sha256_hex(
+        &sweep
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    )
+}
+
+fn plant_usage() -> String {
+    [
+        "khaen-sound lab plant —— 从已有录音反卷积出被控对象（plant），只解析、不出声",
+        "",
+        "两种录音布局：",
+        "  1) 一路一文件（T351 之后 lab stim --mode seq 的布局，推荐）",
+        "     每个文件只含一段：目标 lane 的扫频自 0 s 起。每路跑一次，写进同一个 --tag 目录：",
+        "       khaen-sound lab plant --wav lane0.wav --tag mimo5 --single-lane 0",
+        "       … 5 次之后该目录里 plant_0..4.f64 齐了，可直接 lab design --plants <dir>",
+        "  2) 一份录音里 5 段分列（旧布局，默认）",
+        "       khaen-sound lab plant --wav rec.wav --tag old --offsets 0,6.5,13,19.5,26",
+        "     每段起点 = offsets[k] + 共同时基；录音必须真的装得下 5 段，否则报错而不是静默切零",
+        "",
+        "测量段起点: 给了 --version 时自动读该版本 stim.json 的 measure_offset_s（唤醒前导长度），",
+        "           也可用 --measure-offset-s <秒> 直接指定；没账本按 0（2026-12-14 那次录音的布局）",
+        "",
+        "用法:",
+        "  khaen-sound lab plant --wav <录音> --tag <目录名> [--single-lane <0..4>]",
+        "                         [--sweep <sweep.f64> | --version <id>] [--offsets a,b,c,d,e]",
+        "                         [--measure-offset-s <秒>]",
+        "",
+        "共同参数: --data-dir <DIR>（默认 /var/lib/khaen-sound/lab，或环境变量 KHAEN_SOUND_LAB）",
+        "产物: <data-dir>/plants/<tag>/plant_<lane>.f64 + measure.json",
+        "边界: 只解析已有录音，不出声、不打开任何音频设备。",
+    ]
+    .join("\n")
+}
+
+/// 测量段在文件/录音里的起点（秒）：优先 --measure-offset-s，否则读版本 stim.json 的
+/// measure_offset_s（唤醒前导长度）。没有账本就按 0——即 2026-12-14 那次录音的布局。
+fn plant_measure_offset(data_dir: &Path, rest: &[String]) -> f64 {
+    if let Some(v) = opt(rest, "--measure-offset-s").and_then(|s| s.parse::<f64>().ok()) {
+        return v.max(0.0);
+    }
+    if let Some(id) = opt(rest, "--version") {
+        let p = report::version_dir(data_dir, id).join("stim/stim.json");
+        if let Ok(txt) = std::fs::read_to_string(&p) {
+            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                if let Some(o) = v.get("measure_offset_s").and_then(Value::as_f64) {
+                    return o.max(0.0);
+                }
+            }
+        }
+    }
+    0.0
 }
 
 fn find_sweep(data_dir: &Path, rest: &[String]) -> Result<Vec<f64>> {
@@ -2051,8 +2415,12 @@ fn find_sweep(data_dir: &Path, rest: &[String]) -> Result<Vec<f64>> {
 }
 
 fn cmd_plant(data_dir: &Path, rest: &[String]) -> Result<i32> {
+    if rest.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{}", plant_usage());
+        return Ok(0);
+    }
     let Some(wav) = opt(rest, "--wav") else {
-        bail!("用法: khaen-sound lab plant --wav <录音> --tag <名字>");
+        bail!("缺 --wav\n\n{}", plant_usage());
     };
     let Some(tag) = opt(rest, "--tag") else {
         bail!("缺 --tag（产物目录名）");
@@ -2060,6 +2428,21 @@ fn cmd_plant(data_dir: &Path, rest: &[String]) -> Result<i32> {
     let wav = io::resolve(wav);
     let sweep = find_sweep(data_dir, rest)?;
     let p = LabParams::default();
+
+    // 一路一文件（T351 之后 lab stim --mode seq 的布局）：录音只含一段，段自 0 s 起。
+    // 每路跑一次、写进同一个 --tag 目录，凑成 design 需要的 plant_0..4.f64。
+    if let Some(spec) = opt(rest, "--single-lane") {
+        let k = parse_single_lane(spec)?;
+        if opt(rest, "--offsets").is_some() {
+            println!(
+                "提示：--single-lane 时 --offsets 不参与（一路一文件的录音只有 0 s 起的一段）"
+            );
+        }
+        let offset_s = plant_measure_offset(data_dir, rest);
+        return plant_single_lane(data_dir, &wav, tag, &sweep, &p, k, offset_s);
+    }
+
+    // 旧布局：一份录音里 5 段分列。
     let offsets = parse_offsets(rest);
     let pre = p.pre();
     let m = measure_segs(
@@ -2076,7 +2459,10 @@ fn cmd_plant(data_dir: &Path, rest: &[String]) -> Result<i32> {
     let out = data_dir.join("plants").join(tag);
     io::ensure_dir(&out)?;
     let mut plant_refs = Vec::new();
-    println!("lab plant tag={} （不出声，只解析已有录音）", tag);
+    println!(
+        "lab plant tag={} 布局=一份录音 5 段分列（不出声，只解析已有录音）",
+        tag
+    );
     println!(
         "  录音 {}（IR {} 点 @{:.0} Hz，麦克风峰值 {:.1} dBFS）",
         wav.display(),
@@ -2115,8 +2501,22 @@ fn cmd_plant(data_dir: &Path, rest: &[String]) -> Result<i32> {
             name
         );
     }
+    // 段电平散布太大 = 布局不符的强信号（同一房间/同一电平的正常五段不会差 40 dB）。
+    if let Some((lo, hi, spread)) = level_spread_db(&m.levels_db) {
+        if spread > LEVEL_SPREAD_WARN_DB {
+            println!();
+            println!(
+                "⚠ 段电平散布 {:.1} dB（最强 lane {} / 最弱 lane {}）：最弱段基本是静音或尾巴，布局很可能不符。",
+                spread, hi, lo
+            );
+            println!(
+                "  T351 之后 lab stim 是一路一个文件（每文件只含 0 s 起一段），这种录音请改用 --single-lane <lane>。"
+            );
+        }
+    }
     let meta = json!({
         "schema": "khaen-sound-lab/plant/v1",
+        "layout": "multi_offset",
         "tag": tag,
         "created": report::now_string(),
         "host": report::hostname(),
@@ -2132,7 +2532,7 @@ fn cmd_plant(data_dir: &Path, rest: &[String]) -> Result<i32> {
         "plant_band": [PLANT_BAND.0, PLANT_BAND.1],
         "fir_taps": FIR_TAPS,
         "offsets_s": offsets,
-        "sweep_sha256": io::sha256_hex(&sweep.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()),
+        "sweep_sha256": sweep_sha256(&sweep),
         "plants": plant_refs,
         "lanes": (0..m.segs.len()).map(|k| json!({
             "lane": k, "phys": LANE_PHYS[k], "offset_s": offsets[k],
@@ -2151,6 +2551,192 @@ fn cmd_plant(data_dir: &Path, rest: &[String]) -> Result<i32> {
         out.display()
     );
     Ok(0)
+}
+
+/// 一路一文件布局：解析一盘录音里唯一的一段，写到 <data_dir>/plants/<tag>/plant_<k>.f64。
+///
+/// 为什么要 5 次运行写同一个 --tag 目录：design 只认 <dir>/plant_0..4.f64（design.rs 的
+/// load_plants），而一路一文件的录音天然是 5 个独立录音，所以按 lane 做 upsert 累积。
+fn plant_single_lane(
+    data_dir: &Path,
+    wav: &Path,
+    tag: &str,
+    sweep: &[f64],
+    p: &LabParams,
+    k: usize,
+    measure_offset_s: f64,
+) -> Result<i32> {
+    let pre = p.pre();
+    let m = measure_one_lane(
+        wav,
+        sweep,
+        p,
+        measure_offset_s,
+        DECONV_BAND,
+        PLANT_BAND,
+        FIR_TAPS,
+        pre,
+    )?;
+    let out = data_dir.join("plants").join(tag);
+    io::ensure_dir(&out)?;
+    let name = format!("plant_{}.f64", k);
+    io::write_f64(out.join(&name), &m.seg)?;
+    let (len, sha) = io::file_ref(out.join(&name));
+    let run = json!({
+        "lane": k,
+        "phys": LANE_PHYS[k],
+        "recording": wav.display().to_string(),
+        "created": report::now_string(),
+        "host": report::hostname(),
+        "base": m.base,
+        "first_peak": m.first_peak,
+        "mic_peak_dbfs": m.mic_peak_db,
+        "ir_len": m.ir_len,
+        "onset_ms": m.onset as f64 * 1e3 / p.fs,
+        "level_dbfs": m.level_db,
+        "plant": {"name": name, "len": len, "sha256": sha},
+    });
+    let meta = upsert_lane_measure(&out, tag, p, pre, &sweep_sha256(sweep), run)?;
+
+    println!(
+        "lab plant tag={} 布局=一路一文件（单段自 0 s；不出声，只解析已有录音）",
+        tag
+    );
+    println!(
+        "  录音 {}（IR {} 点 @{:.0} Hz，麦克风峰值 {:.1} dBFS）",
+        wav.display(),
+        m.ir_len,
+        p.fs,
+        m.mic_peak_db
+    );
+    println!(
+        "  反卷积带 {:.0}-{:.0} Hz，带通 {:.0}-{:.0} Hz（FIR {}），段长 {}，PRE {} 采样",
+        DECONV_BAND.0, DECONV_BAND.1, PLANT_BAND.0, PLANT_BAND.1, FIR_TAPS, p.seg, pre
+    );
+    println!(
+        "  驱动标度：按参考 sweep 峰值折算；新 stim 五文件共用同一系数（stim.json 的 scale 段）。旧 stim 的 plant 带未知逐路标度，需用新 stim 重测（不事后猜系数重标定）"
+    );
+    println!(
+        "  共同时基：直达声 {:.1} ms，基准 base = {} 采样；本录音只认测量段（文件内 {:.2} s 起）的一段",
+        m.first_peak as f64 * 1e3 / p.fs,
+        m.base,
+        measure_offset_s
+    );
+    println!();
+    println!(
+        "{:<5} {:>4} {:>10} {:>10} {:>12} {:>12}",
+        "lane", "ch", "起点s", "起振ms", "带内dBFS", "文件"
+    );
+    println!(
+        "{:<5} {:>4} {:>10.2} {:>10.1} {:>12.2} {:>12}",
+        k,
+        LANE_PHYS[k],
+        0.0,
+        m.onset as f64 * 1e3 / p.fs,
+        m.level_db,
+        name
+    );
+    let ready: Vec<usize> = meta["ready_lanes"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_u64().map(|x| x as usize))
+                .collect()
+        })
+        .unwrap_or_default();
+    let missing: Vec<usize> = meta["missing_lanes"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_u64().map(|x| x as usize))
+                .collect()
+        })
+        .unwrap_or_default();
+    println!();
+    println!("已写 {} 到 {}", name, out.display());
+    if missing.is_empty() {
+        println!("5 路已齐（lane {:?}）", ready);
+        println!(
+            "下一步：khaen-sound lab design --version <id> --plants {}",
+            out.display()
+        );
+    } else {
+        println!(
+            "已就绪 lane {:?}（{}/{}）；还缺 lane {:?}",
+            ready,
+            ready.len(),
+            LANE_PHYS.len(),
+            missing
+        );
+        println!(
+            "一路一文件布局要 5 次运行（同一 --tag 目录、每次 --single-lane <lane>）才凑得齐 plant_0..4.f64"
+        );
+    }
+    Ok(0)
+}
+
+/// 单路布局：把一路的结果 upsert 进 <out>/measure.json（按 lane 键），返回整份账本。
+///
+/// 为什么是 upsert 而不是覆盖：一路一文件的录音天然是 5 次独立运行，产物要落到同一个
+/// --tag 目录才能凑成 design 需要的 plant_0..4.f64；同 lane 重跑覆盖自己的旧记录，别路保留。
+fn upsert_lane_measure(
+    out: &Path,
+    tag: &str,
+    p: &LabParams,
+    pre: usize,
+    sweep_sha: &str,
+    run: Value,
+) -> Result<Value> {
+    let path = out.join("measure.json");
+    let mut runs: Vec<Value> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("runs").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    let k = run.get("lane").and_then(Value::as_u64).unwrap_or(u64::MAX);
+    runs.retain(|r| r.get("lane").and_then(Value::as_u64) != Some(k));
+    runs.push(run);
+    runs.sort_by_key(|r| r.get("lane").and_then(Value::as_u64).unwrap_or(u64::MAX));
+
+    let n = LANE_PHYS.len();
+    let plants: Vec<Value> = (0..n)
+        .map(|i| {
+            let name = format!("plant_{}.f64", i);
+            let (len, sha) = io::file_ref(out.join(&name));
+            json!({"lane": i, "name": name, "len": len, "sha256": sha, "present": len > 0})
+        })
+        .collect();
+    let ready_lanes: Vec<usize> = plants
+        .iter()
+        .filter(|x| x["present"].as_bool().unwrap_or(false))
+        .filter_map(|x| x["lane"].as_u64().map(|v| v as usize))
+        .collect();
+    let missing_lanes: Vec<usize> = (0..n).filter(|i| !ready_lanes.contains(i)).collect();
+    let meta = json!({
+        "schema": "khaen-sound-lab/plant/v1",
+        "layout": "single_lane_per_file",
+        "tag": tag,
+        "created": report::now_string(),
+        "fs": p.fs,
+        "seg": p.seg,
+        "pre": pre,
+        "deconv_band": [DECONV_BAND.0, DECONV_BAND.1],
+        "plant_band": [PLANT_BAND.0, PLANT_BAND.1],
+        "fir_taps": FIR_TAPS,
+        "sweep_sha256": sweep_sha,
+        "ready_lanes": ready_lanes,
+        "missing_lanes": missing_lanes,
+        // 兼容字段：老读者按 plants / lanes 取（旧多段布局也是这两个键）。
+        "plants": plants,
+        "lanes": runs.iter().map(|r| json!({
+            "lane": r["lane"], "phys": r["phys"], "offset_s": 0.0,
+            "onset_ms": r["onset_ms"], "level_dbfs": r["level_dbfs"],
+            "recording": r["recording"],
+        })).collect::<Vec<_>>(),
+        "runs": runs,
+    });
+    io::write_text(&path, &serde_json::to_string_pretty(&meta)?)?;
+    Ok(meta)
 }
 
 // ---------------------------------------------------------------- verify
@@ -2400,11 +2986,19 @@ mod tests {
         let total = sweep.len() + 32 - 1 + 16;
         let dir_mem = temp_stim_dir("mem");
         let dir_disk = temp_stim_dir("disk");
-        let (paths_mem, scale_mem) =
-            render_seq_stim(&dir_mem, fs, -24.5, &sweep, &coeffs, total, usize::MAX)
-                .expect("内存法生成失败");
+        let (paths_mem, scale_mem) = render_seq_stim(
+            &dir_mem,
+            fs,
+            -24.5,
+            &sweep,
+            &coeffs,
+            total,
+            usize::MAX,
+            None,
+        )
+        .expect("内存法生成失败");
         let (paths_disk, scale_disk) =
-            render_seq_stim(&dir_disk, fs, -24.5, &sweep, &coeffs, total, 0)
+            render_seq_stim(&dir_disk, fs, -24.5, &sweep, &coeffs, total, 0, None)
                 .expect("磁盘法生成失败");
 
         // 两种策略：文件名、逐字节内容、账本一致
@@ -2484,6 +3078,388 @@ mod tests {
         for c in ["list", "design", "stim", "plant", "verify", "compare"] {
             assert!(u.contains(c), "用法里缺 {}", c);
         }
+    }
+
+    // ------------------------------------------------------------ plant 录音布局（2026-12-14）
+
+    fn temp_plant_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "khaen-sound-lab-plant-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录失败");
+        dir
+    }
+
+    /// 切段只看共同时基：段起点 = base + off·fs；越界部分补零。
+    #[test]
+    fn cut_segment_uses_common_base_and_pads_tail() {
+        let hb: Vec<f64> = (0..1000).map(|i| i as f64).collect();
+        assert_eq!(
+            cut_segment(&hb, 100, 2.0, 4, 8.0),
+            vec![116.0, 117.0, 118.0, 119.0]
+        );
+        // 段尾超过 hb：补零而不是 panic / 借位
+        assert_eq!(
+            cut_segment(&hb, 990, 1.0, 4, 8.0),
+            vec![998.0, 999.0, 0.0, 0.0]
+        );
+        // 起点整个越界：全零（由 check_segments_fit 负责在真实流程里报错）
+        assert_eq!(cut_segment(&hb, 990, 100.0, 3, 8.0), vec![0.0, 0.0, 0.0]);
+    }
+
+    /// 2026-12-14 的故障形态：12 s 的一路一文件录音配默认 5 段偏移 → 必须报错并指向
+    /// --single-lane，而不是静默切出零填充尾巴（lane4 曾经正好全零）。
+    #[test]
+    fn multi_offset_layout_requires_recording_long_enough() {
+        let fs = 48000.0;
+        let base = 52_369; // 12-14 实测：录音比播放早 1.09 s
+        let seg = 32_768;
+        let err = check_segments_fit(&SEQ_OFFSETS, base, seg, 12 * 48_000, fs)
+            .expect_err("12 s 录音装不下 26 s 起的段")
+            .to_string();
+        assert!(
+            err.contains("--single-lane"),
+            "报错必须指向 --single-lane：{}",
+            err
+        );
+        assert!(err.contains("超出录音"), "{}", err);
+        // 旧式 30 s 五段录音：装得下
+        assert!(check_segments_fit(&SEQ_OFFSETS, base, seg, 30 * 48_000, fs).is_ok());
+        // 单路布局（0 s 起一段）：12 s 录音足够
+        assert!(check_segments_fit(&[0.0], base, seg, 12 * 48_000, fs).is_ok());
+    }
+
+    /// 段电平散布是"布局不符"的直接信号：正常五段不会差 40 dB。
+    #[test]
+    fn level_spread_db_finds_silent_segments() {
+        assert!(level_spread_db(&[-100.0]).is_none());
+        let (lo, hi, spread) =
+            level_spread_db(&[-100.0, -101.0, -6000.0, -99.0, -100.5]).expect("应有散布");
+        assert_eq!((lo, hi), (2, 3));
+        assert!(spread > LEVEL_SPREAD_WARN_DB);
+        let (_, _, ok_spread) = level_spread_db(&[-100.0, -104.0, -101.0, -99.0, -100.5]).unwrap();
+        assert!(ok_spread < LEVEL_SPREAD_WARN_DB);
+    }
+
+    #[test]
+    fn parse_single_lane_rejects_out_of_range() {
+        assert_eq!(parse_single_lane("0").unwrap(), 0);
+        assert_eq!(parse_single_lane(" 4 ").unwrap(), 4);
+        for bad in ["5", "-1", "x", ""] {
+            let e = parse_single_lane(bad).expect_err("必须拒绝");
+            assert!(
+                e.to_string().contains("--single-lane"),
+                "{:?} 的报错要指向 --single-lane：{}",
+                bad,
+                e
+            );
+        }
+    }
+
+    /// 合成 plant：150 采样延时 + 100 Hz 衰减（幅度与实测同量级）。
+    fn synth_plant(amp: f64) -> Vec<f64> {
+        let fs = 48000.0;
+        let mut h = vec![0.0f64; 150 + 400];
+        for i in 0..400 {
+            let t = i as f64 / fs;
+            h[150 + i] = amp * (-t / 0.05).exp() * (2.0 * PI * 100.0 * t).sin();
+        }
+        h
+    }
+
+    /// 扫频 ⊛ plant（= 录音里该段的内容）。
+    fn sweep_conv(sweep: &[f64], h: &[f64]) -> Vec<f64> {
+        let n = sweep.len() + h.len() - 1;
+        Fft::new(next_pow2(n)).convolve(sweep, h, n)
+    }
+
+    fn test_sweep() -> Vec<f64> {
+        make_sweep(48000.0, SWEEP_BAND.0, SWEEP_BAND.1, 0.25, 2.0)
+    }
+
+    /// 合成"一路一文件"录音：录音比播放早 lead 采样，测量段自 0 s 起。
+    /// 返回（录音样本、真 plant）。
+    fn synth_single_lane_rec(lead: usize, amp: f64) -> (Vec<f64>, Vec<f64>) {
+        let h = synth_plant(amp);
+        let conv = sweep_conv(&test_sweep(), &h);
+        // 录音要比"段长"长：base 在直达声处，切一段 32768 采样必须落在录音内。
+        let mut rec = vec![0.0f64; lead + conv.len() + 40_000];
+        rec[lead..lead + conv.len()].copy_from_slice(&conv);
+        (rec, h)
+    }
+
+    fn write_mono_wav(dir: &Path, name: &str, rec: &[f64]) -> PathBuf {
+        let p = dir.join(name);
+        io::write_wav24_multi(&p, &[rec.to_vec()], 48_000).expect("写 WAV 失败");
+        p
+    }
+
+    /// 单路录音（段自 0 s）必须切出它自己的 plant：
+    /// 起振落在 pre，带内幅度与真 plant 同量级——而不是像旧实现那样从 6.5 s 之后去切。
+    #[test]
+    fn single_lane_recording_recovers_its_own_plant() {
+        let p = LabParams::default();
+        let lead = (0.2 * p.fs) as usize; // 录音比播放早 0.2 s
+        let (rec, _) = synth_single_lane_rec(lead, 1e-4);
+        let dir = temp_plant_dir("single");
+        let wav = write_mono_wav(&dir, "lane1.wav", &rec);
+
+        let m = measure_one_lane(
+            &wav,
+            &make_sweep(p.fs, SWEEP_BAND.0, SWEEP_BAND.1, 0.25, 2.0),
+            &p,
+            0.0,
+            DECONV_BAND,
+            PLANT_BAND,
+            FIR_TAPS,
+            p.pre(),
+        )
+        .expect("单路解析失败");
+        // 真 plant 的峰落在 lead + 270 采样（h[150..] 里 |h| 的最大点）→ 段内应在 pre 附近
+        let peak = crate::dsp::argmax_abs(&m.seg);
+        assert!(
+            (peak as isize - p.pre() as isize).abs() <= 120,
+            "段内峰应在 PRE={} 附近，实测 {}",
+            p.pre(),
+            peak
+        );
+        // 幅度：与"真 plant 放在段内 pre 处"的 RMS 一致（容差 1 dB）
+        let mut want = vec![0.0f64; p.seg];
+        let (_, h) = synth_single_lane_rec(lead, 1e-4);
+        let rel = p.pre().saturating_sub(peak); // 真 plant 的起点相对段起点
+        for (i, v) in h.iter().enumerate() {
+            if rel + i < want.len() {
+                want[rel + i] = *v;
+            }
+        }
+        let d = seg_level_db(&m.seg) - seg_level_db(&want);
+        assert!(d.abs() < 1.0, "带内幅度差 {:.2} dB（应 <1 dB）", d);
+        // 电平必须是个有限负数，不是 -6000（全零）那种假数据
+        assert!(m.level_db.is_finite() && m.level_db > -300.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 同一盘录音用旧的 5 段布局去切必须失败（这就是 2026-12-14 的故障）；
+    /// 用 --single-lane 的切法才拿到正确的段。
+    #[test]
+    fn multi_offset_on_single_lane_recording_is_refused() {
+        let p = LabParams::default();
+        let lead = (0.2 * p.fs) as usize;
+        let (rec, _) = synth_single_lane_rec(lead, 1e-4);
+        let dir = temp_plant_dir("refuse");
+        let wav = write_mono_wav(&dir, "lane0.wav", &rec);
+        let sweep = make_sweep(p.fs, SWEEP_BAND.0, SWEEP_BAND.1, 0.25, 2.0);
+        let err = measure_segs(
+            &wav,
+            &sweep,
+            &p,
+            &SEQ_OFFSETS,
+            DECONV_BAND,
+            PLANT_BAND,
+            FIR_TAPS,
+            p.pre(),
+        )
+        .err()
+        .expect("0.55 s 的录音装不下 5 段")
+        .to_string();
+        assert!(err.contains("--single-lane"), "{}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 旧式"一份录音 5 段分列"仍要能用：两段落在各自偏移上，段内起振都在 PRE，
+    /// 电平比 = plant 幅度比。
+    #[test]
+    fn multi_offset_recording_cuts_each_segment_at_its_offset() {
+        let p = LabParams::default();
+        let fs = p.fs;
+        let lead = (0.2 * fs) as usize;
+        let gap = (0.15 * fs) as usize; // 第二段比第一段晚 0.15 s
+        let second_off_s = gap as f64 / fs;
+        let sweep = test_sweep();
+        let c1 = sweep_conv(&sweep, &synth_plant(1e-4));
+        let c2 = sweep_conv(&sweep, &synth_plant(3e-5)); // 比第一段低 10.46 dB
+        let mut rec = vec![0.0f64; lead + gap + c2.len() + 40_000];
+        rec[lead..lead + c1.len()].copy_from_slice(&c1);
+        rec[lead + gap..lead + gap + c2.len()].copy_from_slice(&c2);
+        let dir = temp_plant_dir("multi");
+        let wav = write_mono_wav(&dir, "rec.wav", &rec);
+        let m = measure_segs(
+            &wav,
+            &sweep,
+            &p,
+            &[0.0, second_off_s],
+            DECONV_BAND,
+            PLANT_BAND,
+            FIR_TAPS,
+            p.pre(),
+        )
+        .expect("旧式 2 段录音解析失败");
+        assert_eq!(m.segs.len(), 2);
+        for (k, seg) in m.segs.iter().enumerate() {
+            let peak = crate::dsp::argmax_abs(seg);
+            assert!(
+                (peak as isize - p.pre() as isize).abs() <= 120,
+                "第 {} 段峰应在 PRE 附近，实测 {}",
+                k,
+                peak
+            );
+        }
+        let d = m.levels_db[0] - m.levels_db[1];
+        assert!(
+            (d - 20.0 * (1.0f64 / 0.3).log10()).abs() < 1.0,
+            "两段电平差 {:.2} dB（应 ≈ {:.2}）",
+            d,
+            20.0 * (1.0f64 / 0.3).log10()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 单路布局的账本按 lane 做 upsert：5 次运行凑齐 plant_0..4，同 lane 重跑覆盖自己。
+    #[test]
+    fn lane_measure_upsert_accumulates_five_lanes() {
+        let p = LabParams::default();
+        let dir = temp_plant_dir("upsert");
+        io::write_f64(dir.join("plant_0.f64"), &[1.0, 2.0, 3.0]).unwrap();
+        let mk = |k: usize, rec: &str| {
+            json!({
+                "lane": k, "phys": LANE_PHYS[k], "recording": rec,
+                "onset_ms": 1.0, "level_dbfs": -100.0,
+            })
+        };
+        let meta = upsert_lane_measure(&dir, "t", &p, p.pre(), "sha", mk(0, "a.wav")).unwrap();
+        assert_eq!(meta["ready_lanes"], json!([0]));
+        assert_eq!(meta["missing_lanes"], json!([1, 2, 3, 4]));
+        assert_eq!(meta["layout"], "single_lane_per_file");
+
+        // 再跑 lane 0（新录音）应覆盖而不是追加
+        let meta = upsert_lane_measure(&dir, "t", &p, p.pre(), "sha", mk(0, "b.wav")).unwrap();
+        assert_eq!(meta["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(meta["runs"][0]["recording"], "b.wav");
+
+        io::write_f64(dir.join("plant_1.f64"), &[1.0]).unwrap();
+        let meta = upsert_lane_measure(&dir, "t", &p, p.pre(), "sha", mk(1, "c.wav")).unwrap();
+        assert_eq!(meta["ready_lanes"], json!([0, 1]));
+        assert_eq!(meta["missing_lanes"], json!([2, 3, 4]));
+        // 兼容字段：plants 固定 5 项、present 标出谁在
+        let plants = meta["plants"].as_array().unwrap();
+        assert_eq!(plants.len(), LANE_PHYS.len());
+        assert_eq!(plants[0]["present"], json!(true));
+        assert_eq!(plants[2]["present"], json!(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 唤醒前导：45 Hz、-30 dB 相对测量段、只送 ch7；空前导不改变任何东西。
+    #[test]
+    fn wake_lead_is_quiet_45hz_on_sub_channel_only() {
+        let fs = 48000.0;
+        assert!(make_wake_lead(fs, 0.0, -54.5).is_empty());
+        let w = make_wake_lead(fs, 0.5, -54.5);
+        assert_eq!(w.len(), 24_000);
+        let pk = w.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        assert!(
+            (20.0 * pk.log10() - (-54.5)).abs() < 0.2,
+            "前导峰值 {:.2} dBFS（应 -54.5）",
+            20.0 * pk.log10()
+        );
+        // 45 Hz：正负峰之间约 fs/45 ≈ 1067 采样
+        let mut chans = vec![vec![0.1f64; 8]; N_CHANNELS];
+        let sub = LANE_PHYS[LANE_PHYS.len() - 1];
+        prepend_wake(&mut chans, &w, sub);
+        assert_eq!(chans[0].len(), 8 + w.len());
+        assert!(chans[0][..w.len()].iter().all(|v| *v == 0.0));
+        assert_eq!(&chans[sub][..w.len()], w.as_slice());
+        assert!(chans[sub][w.len()..].iter().all(|v| *v == 0.1));
+        for (c, ch) in chans.iter().enumerate() {
+            if c != sub {
+                assert!(
+                    ch[..w.len()].iter().all(|v| *v == 0.0),
+                    "ch{} 前导段应静音",
+                    c
+                );
+            }
+        }
+        // 空前导：不动
+        let mut c2 = vec![vec![0.0f64; 3]; N_CHANNELS];
+        prepend_wake(&mut c2, &[], sub);
+        assert_eq!(c2[0].len(), 3);
+    }
+
+    /// 有唤醒前导时必须按 measure_offset_s 切段：前导比测量段响时，按 0 切会切到前导。
+    #[test]
+    fn single_lane_cut_uses_measure_offset_not_zero() {
+        let p = LabParams::default();
+        let lead = (0.2 * p.fs) as usize;
+        let (rec, _) = synth_single_lane_rec(lead, 1e-4);
+        let ref_m = measure_one_lane(
+            &scratch_wav(&rec, "ref"),
+            &make_sweep(p.fs, SWEEP_BAND.0, SWEEP_BAND.1, 0.25, 2.0),
+            &p,
+            0.0,
+            DECONV_BAND,
+            PLANT_BAND,
+            FIR_TAPS,
+            p.pre(),
+        )
+        .expect("无前导解析失败");
+
+        // 前导段放一段**更响的**扫频响应（3e-4 vs 1e-4）：按 0 切时锚点会落在前导上。
+        let wake_s = 0.3;
+        let sweep = test_sweep();
+        let fake = sweep_conv(&sweep, &synth_plant(3e-4));
+        assert!(fake.len() < (wake_s * p.fs) as usize);
+        let mut rec2 = vec![0.0f64; (wake_s * p.fs) as usize];
+        rec2[..fake.len()].copy_from_slice(&fake);
+        rec2.extend_from_slice(&rec);
+        let good = measure_one_lane(
+            &scratch_wav(&rec2, "withwake"),
+            &sweep,
+            &p,
+            wake_s,
+            DECONV_BAND,
+            PLANT_BAND,
+            FIR_TAPS,
+            p.pre(),
+        )
+        .expect("带前导解析失败");
+        let bad = measure_one_lane(
+            &scratch_wav(&rec2, "withwake0"),
+            &sweep,
+            &p,
+            0.0,
+            DECONV_BAND,
+            PLANT_BAND,
+            FIR_TAPS,
+            p.pre(),
+        )
+        .expect("按 0 解析失败");
+        // 正确切法：起振落在 PRE、带内幅度与无前导时一致
+        let peak = crate::dsp::argmax_abs(&good.seg);
+        assert!(
+            (peak as isize - p.pre() as isize).abs() <= 120,
+            "带前导时段内峰应在 PRE 附近，实测 {}",
+            peak
+        );
+        assert!(
+            (good.level_db - ref_m.level_db).abs() < 1.0,
+            "带前导时电平 {:.2} dB 与无前导 {:.2} dB 应差 <1 dB",
+            good.level_db,
+            ref_m.level_db
+        );
+        // 按 0 切：锚点落在前导上，切出来的是前导（电平高得多）
+        assert!(
+            bad.level_db - ref_m.level_db > 5.0,
+            "不按 measure_offset_s 切应切到前导（电平 {:.1} vs {:.1}）",
+            bad.level_db,
+            ref_m.level_db
+        );
+    }
+
+    /// 写一个临时单声道 WAV（录音样本）供 measure_one_lane 读。
+    fn scratch_wav(rec: &[f64], tag: &str) -> PathBuf {
+        let dir = temp_plant_dir(&format!("wav-{tag}"));
+        write_mono_wav(&dir, "rec.wav", rec)
     }
 
     // ------------------------------------------------------------ allsum（五路同播）
