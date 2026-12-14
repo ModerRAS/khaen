@@ -5,7 +5,8 @@
 //!    第 4080 帧出现，值 = 1.0（逐位，`a = 1` 走免乘变体）；
 //! 2. 缩放档（`a = 0.5`）幅度逐位 = 0.5；
 //! 3. 实时路径零堆分配（计数全局分配器 + thread-local 武装，500 次 `process`）；
-//! 4. 延迟估算未变（`(taps - 1) / 2 = 2040`，D-1 不改数值语义）；
+//! 4. 延迟口径（T391）：图自报延迟 = 准入延迟 = 冲激实测峰 = 4080（修前自报 2040，是
+//!    `(taps - 1) / 2` 的"容器中心"假设；T390 只改执行方式，T391 才把口径统一成实测的真相）；
 //! 5. 非 δ 格仍然按原卷积路径工作（同一张图里混一条 2-tap 密集格）。
 //!
 //! 运行：`cargo test -p khaen-host --offline --test matrix_delta_cells`。
@@ -154,12 +155,23 @@ fn engine_config(lanes: usize, block_frames: usize) -> EngineConfig {
 }
 
 fn compile(plan: &Plan, lanes: usize) -> PlanGraph {
-    PlanGraph::compile(
-        plan,
-        &engine_config(lanes, BLOCK_FRAMES),
-        &AdmissionLimits::default(),
-    )
-    .expect("compile plan")
+    compile_with(plan, lanes, &AdmissionLimits::default())
+}
+
+/// 用给定预算上限编译（低速率大变体要放宽 `max_latency_samples` 才编译得出来）。
+fn compile_with(plan: &Plan, lanes: usize, limits: &AdmissionLimits) -> PlanGraph {
+    PlanGraph::compile(plan, &engine_config(lanes, BLOCK_FRAMES), limits)
+        .unwrap_or_else(|error| panic!("compile plan: {error}"))
+}
+
+/// 冲激响应峰所在帧（全速率样本）：绝对值最大的那个样本。
+fn impulse_peak_frame(interleaved: &[f32], lanes: usize, lane: usize) -> usize {
+    lane_values(interleaved, lanes, lane)
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .map(|(frame, _)| frame)
+        .expect("输出不能为空")
 }
 
 /// 冲激输入：第 0 帧只有 `lane` 有 1.0，其余全 0；按块喂给图，返回整个输出流（帧交错）。
@@ -300,9 +312,10 @@ fn deployed_delta_matrix_impulse_lands_at_4080_exactly() {
     let lanes = 5;
     let matrix = diagonal_delta_matrix(lanes, DELTA_TAP + 1, (DELTA_TAP, 1.0));
     let graph = compile(&matrix_only_plan(matrix, lanes), lanes);
-    // 报告延迟（(taps - 1) / 2）与冲激实测位置不是一回事，这是改动前就存在的问题
-    // （审计 §2「延迟三套数」），D-1 只改执行方式、不改这个估算值。
-    assert_eq!(graph.estimated_latency_samples(), 2040);
+    // 延迟口径（T391）：图自报的延迟 = 主抽头位置 = 4080，与下面实测的冲激位置**同一个数**。
+    // 修前这里是 2040 —— `(taps - 1) / 2` 的"容器中心"假设，把 4081 tap 容器末尾的 δ@4080
+    // 报成了容器中心（审计 §2「延迟三套数」：准入 2040 / 图 12527 / 实测 4080）。
+    assert_eq!(graph.estimated_latency_samples(), DELTA_TAP as u64);
 
     let blocks = 40; // 40 * 128 = 5120 > 4080
     let output = run_impulse(graph, lanes, 0, blocks);
@@ -402,5 +415,110 @@ fn delta_matrix_process_is_allocation_free() {
     assert_eq!(
         allocations, 0,
         "δ 快路径的 RT 路径发生了 {allocations} 次堆分配"
+    );
+}
+
+// ===========================================================================
+// T391：延迟只有一个真相（准入 == 图 == 冲激实测）
+// ===========================================================================
+
+/// 部署形态：准入延迟 == 图自报延迟 == 冲激实测峰（全速率样本，允许 ±1）。
+///
+/// 部署方案（`plan_from_bench` 生成、`plan_probe` 实测过的那个）的主矩阵是
+/// 5×5 / 每格 4081 tap / 5 条对角 δ@4080 / `decimation = interpolation = 1`；实测冲激峰在
+/// 第 4080 帧 = 85.0 ms @48 kHz。修前同一份方案有三个数：
+///
+/// ~~~text
+/// 准入 `budget.latency_samples`        2040   // (taps - 1) / 2，容器中心假设
+/// 图    `estimated_latency_samples()`  12527  // 主轴容器中心 + 低频带容器中心
+/// 实测  冲激峰位置                      4080   // plan_probe，单样本冲激
+/// ~~~
+///
+/// 现在两者都调 `graph::matrix::latency_samples`（口径 = 主抽头位置），且等于实测峰。
+#[test]
+fn deployed_delta_matrix_latency_is_one_number() {
+    let lanes = 5;
+    let matrix = diagonal_delta_matrix(lanes, DELTA_TAP + 1, (DELTA_TAP, 1.0));
+    let plan = matrix_only_plan(matrix, lanes);
+    let admission = khaen_host::admission::admit(&plan, &AdmissionLimits::default());
+    assert!(
+        admission.accepted,
+        "部署形态应可准入：{}",
+        admission.summary()
+    );
+    let graph = compile(&plan, lanes);
+    let reported = graph.estimated_latency_samples();
+    let admitted = admission.budget.latency_samples;
+
+    // 实测：从矩阵输入注入单位冲激（lane 0 的第 0 帧），读输出峰所在帧。
+    // 33 块 × 128 帧 = 4224 > 4080，够覆盖峰值。
+    let output = run_impulse(graph, lanes, 0, 33);
+    let peak = impulse_peak_frame(&output, lanes, 0);
+
+    assert_eq!(peak, DELTA_TAP, "冲激峰应恰好落在第 {DELTA_TAP} 帧");
+    assert_eq!(
+        admitted, peak as u64,
+        "准入延迟 {admitted} 与实测峰 {peak} 不一致：合同值必须是实测的那个"
+    );
+    assert_eq!(
+        reported, peak as u64,
+        "图自报延迟 {reported} 与实测峰 {peak} 不一致：图与准入必须同源"
+    );
+    println!("[T391] 部署形态延迟（全速率样本）：准入 {admitted} / 图 {reported} / 实测峰 {peak}");
+}
+
+/// 同一条 4080 延迟线若搬进 16× 抽取域：延迟 = 4080×16 + 重采样器两侧 255 = 65535。
+///
+/// 这个数是**真的**（实测峰也在第 65535 帧），而且它远超默认预算 8192，所以准入如实拒绝：
+/// 1.365 s 的直达声延迟不能进实时链路。测试放宽上限把图编译出来，证明 65535 不是估算偏差。
+/// 部署方案的主延迟线必须在全速率域（4080 = 85 ms），这不是巧合而是唯一可行的形态。
+#[test]
+fn low_rate_delta_latency_is_measured_and_rejected_beyond_budget() {
+    let lanes = 5;
+    let taps = DELTA_TAP + 1;
+    let mut coeffs = vec![0.0f32; lanes * lanes * taps];
+    for lane in 0..lanes {
+        coeffs[(lane * lanes + lane) * taps + DELTA_TAP] = 1.0;
+    }
+    let matrix =
+        MatrixSection::single_band(lanes as u16, lanes as u16, 16, 16, taps as u32, coeffs);
+    let plan = matrix_only_plan(matrix, lanes);
+
+    // 默认预算 8192 样本：65535 必须被 latency 这条理由点名拒绝（不是被别的理由顺手拒掉）。
+    let strict = khaen_host::admission::admit(&plan, &AdmissionLimits::default());
+    assert!(!strict.accepted, "65535 样本的延迟必须被默认预算拒绝");
+    let rejection = strict
+        .rejections
+        .iter()
+        .find(|rejection| rejection.code == "latency")
+        .expect("应有 latency 拒绝");
+    assert!(
+        rejection.detail.contains("65535"),
+        "拒绝理由应报真实的 65535 样本：{}",
+        rejection.detail
+    );
+
+    // 放宽上限：把图编译出来实测峰值，证明准入报的数就是实测的数。
+    let limits = AdmissionLimits {
+        max_latency_samples: u64::from(u32::MAX),
+        ..AdmissionLimits::default()
+    };
+    let admission = khaen_host::admission::admit(&plan, &limits);
+    assert!(admission.accepted, "{}", admission.summary());
+    let graph = compile_with(&plan, lanes, &limits);
+    let reported = graph.estimated_latency_samples();
+    let admitted = admission.budget.latency_samples;
+    assert_eq!(admitted, 65535, "4080 × 16 + (16×16 − 1) = 65535");
+    assert_eq!(reported, admitted, "图与准入必须同源");
+
+    // 513 块 × 128 帧 = 65664 > 65535。
+    let output = run_impulse(graph, lanes, 0, 513);
+    let peak = impulse_peak_frame(&output, lanes, 0);
+    assert!(
+        (peak as i64 - admitted as i64).abs() <= 1,
+        "低速率形态实测峰 {peak} 与准入延迟 {admitted} 相差超过 1 样本"
+    );
+    println!(
+        "[T391] 低速率形态延迟（全速率样本）：准入 {admitted} / 图 {reported} / 实测峰 {peak}"
     );
 }

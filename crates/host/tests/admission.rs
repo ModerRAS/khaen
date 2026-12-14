@@ -93,12 +93,16 @@ fn reasonable_plan_is_admitted_with_budget() {
     assert_eq!(budget.coefficients, 25);
     assert_eq!(budget.lanes, 2);
     assert_eq!(budget.dac_channels, 2);
-    // 分频 GD 0 + 矩阵 139 + 保护延迟 12 = 151
+    // 分频 GD 0 + 矩阵 127 + 保护延迟 12 = 139
     //
-    // 矩阵 139 = 抽取器群延迟 63.5（长度 16×8=128）
-    //          + (taps−1)/2 × F = 1.5×8 = 12
-    //          + 插值器群延迟 63.5。旧公式只取中间那段（16），少报 123 样本。
-    assert_eq!(budget.latency_samples, 151);
+    // 矩阵 127 = 抽取器群延迟 63.5（长度 16×8=128）
+    //          + 主抽头位置 × F = 0×8（对角 δ 落在 tap 0：是直通，不是延迟）
+    //          + 插值器群延迟 63.5。
+    //
+    // 旧公式用 `(taps−1)/2 × F = 1.5×8 = 12` 的"系数居中"假设，给这条 tap 0 的 δ 凭空加了
+    // 12 样本延迟（报 151）。延迟口径统一到 `graph::matrix::latency_samples`（主抽头位置）后
+    // 与冲激实测一致：127。
+    assert_eq!(budget.latency_samples, 139);
     assert!(budget.state_samples > 0);
     assert!(budget.memory_bytes > budget.plan_bytes);
 }
@@ -127,7 +131,7 @@ fn latency_budget_is_enforced() {
         .iter()
         .find(|rejection| rejection.code == "latency")
         .expect("latency rejection");
-    assert!(latency.detail.contains("151"), "{}", latency.detail);
+    assert!(latency.detail.contains("139"), "{}", latency.detail);
 }
 
 #[test]

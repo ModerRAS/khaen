@@ -396,30 +396,16 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
                 ),
             ));
         }
-        // 矩阵在低采样率域跑：延迟必须与引擎同源，不能只算中间那段 FIR。
+        // 矩阵段延迟：**调用引擎的同一个函数**，本文件不再自己算一份。
         //
-        // 引擎口径（graph::matrix::MatrixStage::estimated_latency_samples）：
-        //   抽取器群延迟（全速率样本） + (taps−1)/2 × F + 插值器群延迟（全速率样本）
-        // 其中单侧重采样滤波器长度 = RESAMPLE_TAPS_PER_PHASE × F，
-        // 群延迟 = (len−1)/2，两侧相加正好是 (TAPS_PER_PHASE×F − 1)。
-        // 旧实现只取 `(taps/2)×F`，漏掉两端重采样器（F=16 时少报约 255 样本 ≈ 5.3 ms）。
-        let decimation = u64::from(matrix.decimation.max(1));
-        let interpolation = u64::from(matrix.interpolation.max(1));
-        if decimation > 1 || interpolation > 1 {
-            let taps_per_phase = crate::graph::RESAMPLE_TAPS_PER_PHASE as u64;
-            // 抽取器：decimation=F, interpolation=1 → 长度 = taps_per_phase×F，群延迟在**输入**样本。
-            let decimator_len = taps_per_phase.saturating_mul(decimation);
-            // 插值器：decimation=1, interpolation=F → 长度 = taps_per_phase×F，群延迟在**输出**样本。
-            let interpolator_len = taps_per_phase.saturating_mul(interpolation);
-            let decimator_delay = (decimator_len.saturating_sub(1)) as f64 / 2.0;
-            let interpolator_delay = (interpolator_len.saturating_sub(1)) as f64 / 2.0;
-            let low_rate_fir = u64::from(matrix.taps.saturating_sub(1)) as f64 / 2.0;
-            matrix_latency =
-                (decimator_delay + low_rate_fir * decimation as f64 + interpolator_delay).round()
-                    as u64;
-        } else {
-            matrix_latency = (u64::from(matrix.taps) / 2) * decimation;
-        }
+        // `graph::matrix::latency_samples` 的口径是「冲激峰落在第几帧」：重采样器两侧群延迟 +
+        // 矩阵 FIR 的**主抽头位置** × 抽取因子（主轴与各低频带取最慢的一条）。
+        //
+        // 历史（别再走回头路）：本文件与引擎曾各写一份公式，且都用 `(taps−1)/2` 那个"系数居中"
+        // 假设。部署方案的 5 条 4081 tap 延迟线唯一非零系数在 tap 4080（85 ms 前视），于是同一份
+        // 方案报了三个数：准入 2040 / 图 12527 / 冲激实测 4080。合同值是**实测那个**：4080。
+        // 现在两处调的是同一个函数，图与准入必然相等（图侧只是读编译期存下的同一个值）。
+        matrix_latency = crate::graph::matrix_latency_samples(matrix);
         // 低速率域不允许跨 lane 耦合。
         //
         // **这是正确性限制，不是性能限制** —— 将来若有人觉得这条规则太严，先读这段：
@@ -436,6 +422,8 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
         // 矩阵混进来的高频**无法恢复，只会被静默删除**。当前 ABI 没有任何字段能表达
         // 「这条 lane 只承载低频」，所以宁可拒绝，也不让一个计划悄悄把主箱变成低音喇叭。
         // 多带矩阵（每带独立速率 + 段内求和）落地后解除本条。
+        let decimation = matrix.decimation.max(1);
+        let interpolation = matrix.interpolation.max(1);
         if (decimation > 1 || interpolation > 1)
             && matrix.coeffs.len() as u64 == expected
             && matrix.rows as usize * matrix.cols as usize > 0

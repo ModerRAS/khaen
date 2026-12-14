@@ -15,18 +15,28 @@
 //! `decimation == interpolation`；其它组合（变比 / ASRC）在编译期返回
 //! [`super::CompileError::UnsupportedRates`]，0 因子另按非法区段拒绝。
 //!
-//! # 延迟（全采样率样本）
-//!
-//! 假设重采样滤波器与矩阵 FIR 都按线性相位设计：
+//! # 延迟（全采样率样本）：唯一的真相是「冲激峰落在第几帧」
 //!
 //! ~~~text
 //! latency = (L_dec - 1) / 2          // 列抽取器：输入侧群延迟（全速率样本）
-//!         + (taps - 1) / 2 * F       // 低速率域矩阵 FIR：换算回全速率
+//!         + peak_tap * F             // 低速率域矩阵 FIR 的**主抽头位置**，换算回全速率
 //!         + (L_int - 1) / 2          // 行插值器：输出侧群延迟（全速率样本）
 //! L_dec = L_int = taps_per_phase * F    （F > 1 时；见 resample 模块）
 //! ~~~
 //!
-//! 本模块只上报 matrix 段自身的估算延迟（[`MatrixStage::estimated_latency_samples`]）；
+//! `peak_tap` 是这段系数里绝对值最大的抽头（[`dominant_tap`]），也就是冲激响应的峰值位置：
+//! 全速率形态下它**就是**输出峰所在的那一帧。**它不是 `(taps - 1) / 2`** —— 那个数是
+//! 「系数居中」假设下的线性相位中心，只对居中设计的 FIR 成立：
+//!
+//! - 居中线性相位 FIR：峰值在中心，两种口径重合；
+//! - 部署方案的主矩阵：5 条 `taps = 4081` 的**纯延迟线**，唯一非零系数在 tap **4080**
+//!   （85 ms 前视）。按容器中心报 2040，按主抽头报 4080；冲激实测峰在第 4080 帧，
+//!   所以 4080 才是合同值。容器长度（4081）只决定"最迟能放多晚"，不决定延迟。
+//!
+//! [`latency_samples`] 是 matrix 段延迟的**唯一实现**：准入（`crate::admission`）与图
+//! （[`MatrixStage::estimated_latency_samples`]）都从它取值。任何一处再抄一份公式都会重新
+//! 制造「同一份方案几个延迟」的假象（本文件曾与准入各算一份，部署方案因此同时存在
+//! 2040 / 12527 / 实测 4080 三个数，见 `HANDOFF/20261214-latency-single-source/REPORT.md`）。
 //! crossover / protection 的延迟不在内。
 //!
 //! # 块长边界
@@ -162,14 +172,11 @@ impl MatrixCell {
     }
 }
 
-/// 编译期判定一个格子的执行形态（每格只算一次，不进入 RT 路径）。
-fn classify_cell(coeffs: &[f32]) -> CellKernel {
-    // 顺序有意义：全零（含 -0.0）沿用改动前的 silent 语义，先判。
-    if coeffs.iter().all(|coeff| *coeff == 0.0) {
-        return CellKernel::Silent;
-    }
-    // 主抽头 = 绝对值最大的那个；并列时取下标最小的（确定性，与系数排列顺序一致）。
-    // 上面已排除全零格，所以 magnitude 必然 > 0。
+/// 系数里绝对值最大的抽头下标（并列取最小下标，确定性）。
+///
+/// **δ 判定与延迟口径共用这一个判据**：若两处各写一遍 argmax，"哪一帧输出最大"就会有两种
+/// 答案，延迟与实测峰又会分叉。全零系数返回 0（调用方按"无贡献"处理）。
+fn dominant_tap(coeffs: &[f32]) -> usize {
     let mut main_tap = 0usize;
     let mut magnitude = 0.0f32;
     for (index, coeff) in coeffs.iter().enumerate() {
@@ -179,6 +186,17 @@ fn classify_cell(coeffs: &[f32]) -> CellKernel {
             main_tap = index;
         }
     }
+    main_tap
+}
+
+/// 编译期判定一个格子的执行形态（每格只算一次，不进入 RT 路径）。
+fn classify_cell(coeffs: &[f32]) -> CellKernel {
+    // 顺序有意义：全零（含 -0.0）沿用改动前的 silent 语义，先判。
+    if coeffs.iter().all(|coeff| *coeff == 0.0) {
+        return CellKernel::Silent;
+    }
+    // 主抽头 = 绝对值最大的那个；并列时取下标最小的（与延迟口径同一判据）。
+    let main_tap = dominant_tap(coeffs);
     let is_delta = coeffs
         .iter()
         .enumerate()
@@ -195,6 +213,94 @@ fn classify_cell(coeffs: &[f32]) -> CellKernel {
             gain,
         }
     }
+}
+
+// ===========================================================================
+// 延迟口径（全模块唯一实现）
+// ===========================================================================
+//
+// 这个块是 matrix 段延迟的**唯一**计算处。准入与图都从 `latency_samples` 取值，谁都不要再写
+// 第二份公式：本文件历史上与 `admission.rs` 各算一份、且都按"系数居中"算，部署方案因此同时
+// 存在 2040（准入）/ 12527（图）/ 4080（实测）三个数。
+
+/// 一侧重采样器的群延迟（全速率样本）。
+///
+/// 低速率路径每列构造 `RationalResampler::new(F, 1, P)`、每行构造 `new(1, F, P)`，
+/// 两者原型长度都是 `P × F`：抽取器的群延迟是 `(P×F − 1) / 2` 个**输入**样本，插值器是
+/// 同值个**输出**样本，所以支路两端的重采样器相加正好 `P×F − 1`。
+///
+/// 这里**不**重新推导 core 的原型长度公式，而是钉住它：单元测试
+/// `latency_side_delay_matches_core_resampler` 用真实的 [`RationalResampler`] 实例核对，
+/// core 改公式时这条测试先红，两套口径不会悄悄分叉。
+fn low_rate_side_delay(factor: usize) -> f64 {
+    (RESAMPLE_TAPS_PER_PHASE as f64 * factor as f64 - 1.0) / 2.0
+}
+
+/// 一条支路（主轴或某个低频带）的延迟：重采样器两侧 + **主抽头位置** × 抽取因子。
+fn branch_latency(decimation: u8, interpolation: u8, peak_tap: u64) -> u64 {
+    let decimation = u64::from(decimation.max(1));
+    let interpolation = u64::from(interpolation.max(1));
+    if decimation == 1 && interpolation == 1 {
+        // 全速率：主抽头位置就是输出峰所在帧，无重采样器。
+        return peak_tap;
+    }
+    // 低速率域一个样本 = `decimation` 个**输入**样本（抽取器群延迟的单位是输入样本），
+    // 插值器群延迟的单位是**输出**样本。变比（dec ≠ interp）在编译期被拒绝，这里只是给出
+    // 一个与引擎旧公式连续的值，不构成额外承诺。
+    let side =
+        low_rate_side_delay(decimation as usize) + low_rate_side_delay(interpolation as usize);
+    round_samples(side + peak_tap as f64 * decimation as f64)
+}
+
+/// 一段系数（`rows × cols` 个格子、每格 `taps`）里**最慢到达**的那个抽头下标。
+///
+/// 同一行是各格之和：格子之间延迟不同时最后一次到达决定"这条 lane 什么时候才有输出"，
+/// 所以取各格主抽头的最大值。系数不完整（长度与 `rows*cols*taps` 不符）时只统计完整的格子：
+/// 这种方案本来就会被准入拒绝，这里只要求不 panic。
+fn section_peak_tap(coeffs: &[f32], rows: usize, cols: usize, taps: usize) -> u64 {
+    if taps == 0 {
+        return 0;
+    }
+    let mut peak = 0u64;
+    for cell in 0..rows.saturating_mul(cols) {
+        let Some(start) = cell.checked_mul(taps) else {
+            break;
+        };
+        let Some(end) = start.checked_add(taps) else {
+            break;
+        };
+        let Some(slice) = coeffs.get(start..end) else {
+            break;
+        };
+        peak = peak.max(dominant_tap(slice) as u64);
+    }
+    peak
+}
+
+/// matrix 段延迟（全采样率样本）：主轴与每个低频带各算一条支路，取**最慢**的一条。
+///
+/// 支路之间是求和关系，延迟不同就会在输出上梳状干涉；调用方（保护段的延迟线、分支对齐）
+/// 要拿这个数去补别的支路，所以报的必须是最后一次到达，而不是平均值。
+///
+/// **这是本模块对外唯一的延迟口径**：`crate::admission` 与
+/// [`MatrixStage::estimated_latency_samples`] 都从这里取值。
+pub(crate) fn latency_samples(section: &MatrixSection) -> u64 {
+    let rows = usize::from(section.rows);
+    let cols = usize::from(section.cols);
+    let mut worst = branch_latency(
+        section.decimation,
+        section.interpolation,
+        section_peak_tap(&section.coeffs, rows, cols, section.taps as usize),
+    );
+    for band in &section.bands {
+        let band_delay = branch_latency(
+            band.decimation,
+            band.interpolation,
+            section_peak_tap(&band.coeffs, rows, cols, band.taps as usize),
+        );
+        worst = worst.max(band_delay);
+    }
+    worst
 }
 
 /// 低速率域状态（仅 `decimation == interpolation == F > 1` 时存在）。
@@ -244,6 +350,8 @@ pub(crate) struct MatrixStage {
     band_out: Vec<f32>,
     /// 临时输出平面的行跨度（= `chunk_frames`）。
     band_stride: usize,
+    /// 本段延迟（全采样率样本），编译期由 [`latency_samples`] 算**一次**，运行期只读。
+    latency_samples: u64,
 }
 
 /// 低频带子矩阵：独立速率、独立历史，输出累加到主轴输出。
@@ -397,6 +505,8 @@ impl MatrixStage {
                     *coeff == 0.0
                 }
             });
+        // 延迟口径只算一次（不变量：图上报的数与准入用的数是同一个函数的结果）。
+        let latency_samples = latency_samples(section);
         if identity {
             return Ok(Self {
                 rows,
@@ -407,6 +517,7 @@ impl MatrixStage {
                 bands,
                 band_out,
                 band_stride: chunk_frames,
+                latency_samples,
             });
         }
         let mode = if decimation == 1 {
@@ -428,6 +539,7 @@ impl MatrixStage {
             bands,
             band_out,
             band_stride: chunk_frames,
+            latency_samples,
         })
     }
 
@@ -531,6 +643,8 @@ impl MatrixStage {
             bands,
             band_out,
             band_stride,
+            // 延迟只在编译期算一次，运行期不读（RT 路径零成本）。
+            latency_samples: _,
         } = self;
         let rows = *rows;
         let cols = *cols;
@@ -783,54 +897,17 @@ impl MatrixStage {
         shift_history(&mut cell.hist, x, frames);
     }
 
-    /// 估算 matrix 段的延迟（全采样率样本）：重采样滤波器群延迟 + 矩阵 FIR 群延迟。
-    /// 本段各支路里**最慢**的一条的延迟（全采样率样本）。
+    /// 本段延迟（全采样率样本）。
     ///
-    /// 段内多条支路（主轴 + 各低频带）是求和关系，延迟不同就会在输出上梳状干涉。
-    /// 本函数报的是最大值：调用方要用它去给别的支路补延迟（例如保护段的延迟线），
-    /// 所以不能只看主轴——低频带自带「抽取 + FIR + 插值」，往往比主轴慢得多。
+    /// 数值在编译期由 [`latency_samples`] 算**一次**并存在这里（本方法只是读字段）：图上报的
+    /// 数、准入判据用的数因此必然同源。口径是「冲激峰落在第几帧」——重采样器两侧群延迟 +
+    /// **主抽头位置** × 抽取因子，不是 `(taps - 1) / 2` 那个"容器中心"假设；理由与实测见
+    /// 模块文档「延迟」。
+    ///
+    /// 段内多条支路（主轴 + 各低频带）是求和关系，延迟不同就会在输出上梳状干涉，所以报的是
+    /// 各支路里**最慢**的一条：调用方要用它去给别的支路补延迟（例如保护段的延迟线）。
     pub(crate) fn estimated_latency_samples(&self) -> u64 {
-        let main = match &self.mode {
-            MatrixMode::Identity => 0,
-            MatrixMode::FullRate => round_samples((self.taps.saturating_sub(1)) as f64 / 2.0),
-            MatrixMode::LowRate(low) => {
-                let factor = low.factor as f64;
-                let decimator_delay = low
-                    .decimators
-                    .first()
-                    .map_or(0.0, RationalResampler::group_delay_input_samples);
-                let interpolator_delay = low
-                    .interpolators
-                    .first()
-                    .map_or(0.0, RationalResampler::group_delay_output_samples);
-                round_samples(
-                    decimator_delay
-                        + (self.taps.saturating_sub(1)) as f64 / 2.0 * factor
-                        + interpolator_delay,
-                )
-            }
-        };
-        let mut worst = main;
-        for band in &self.bands {
-            let factor = band.low.factor as f64;
-            let decimator_delay = band
-                .low
-                .decimators
-                .first()
-                .map_or(0.0, RationalResampler::group_delay_input_samples);
-            let interpolator_delay = band
-                .low
-                .interpolators
-                .first()
-                .map_or(0.0, RationalResampler::group_delay_output_samples);
-            let band_delay = round_samples(
-                decimator_delay
-                    + (band.taps.saturating_sub(1)) as f64 / 2.0 * factor
-                    + interpolator_delay,
-            );
-            worst = worst.max(band_delay);
-        }
-        worst
+        self.latency_samples
     }
 }
 
@@ -1445,6 +1522,71 @@ mod tests {
         assert!(
             ratio < 0.01,
             "δ 快路径 {delta_us} µs 未达到 < 1% 原路径（{conv_us} µs）的目标（比值 {ratio}）"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 延迟口径（唯一实现）——见模块文档「延迟」
+    // -----------------------------------------------------------------------
+
+    /// 支路公式里的重采样器两侧必须等于 core 真实实例的群延迟。
+    ///
+    /// core 改原型长度 / 每相抽头数时这条先红，延迟口径不会和 core 悄悄分叉。
+    #[test]
+    fn latency_side_delay_matches_core_resampler() {
+        for factor in [2u32, 3, 4, 8, 16, 32, 63] {
+            let decimator =
+                RationalResampler::new(factor, 1, RESAMPLE_TAPS_PER_PHASE, RESAMPLE_CUTOFF_NORM)
+                    .expect("decimator");
+            let interpolator =
+                RationalResampler::new(1, factor, RESAMPLE_TAPS_PER_PHASE, RESAMPLE_CUTOFF_NORM)
+                    .expect("interpolator");
+            let side = low_rate_side_delay(factor as usize);
+            assert!(
+                (side - decimator.group_delay_input_samples()).abs() < 1.0e-9,
+                "factor {factor}: 抽取器侧 {side} != core {}",
+                decimator.group_delay_input_samples()
+            );
+            assert!(
+                (side - interpolator.group_delay_output_samples()).abs() < 1.0e-9,
+                "factor {factor}: 插值器侧 {side} != core {}",
+                interpolator.group_delay_output_samples()
+            );
+        }
+    }
+
+    /// 部署形态：延迟跟**主抽头**走（4080），不跟容器中心走（2040）。
+    #[test]
+    fn latency_follows_the_dominant_tap_not_the_container_centre() {
+        let taps = DEPLOYED_DELTA_TAP + 1;
+        let mut coeffs = vec![0.0f32; taps];
+        coeffs[DEPLOYED_DELTA_TAP] = 1.0;
+        let section = MatrixSection::single_band(1, 1, 1, 1, taps as u32, coeffs);
+        assert_eq!(latency_samples(&section), DEPLOYED_DELTA_TAP as u64);
+        // 图侧读的是编译期存下的同一个数。
+        let stage = MatrixStage::compile(&section, 1, 1, 128).expect("compile");
+        assert_eq!(stage.estimated_latency_samples(), DEPLOYED_DELTA_TAP as u64);
+
+        // 居中设计不受影响：3 tap 线性相位 [0, 1, 0] 在 F=16 域 = 255 + 1×16。
+        let mut centered = vec![0.0f32; 3];
+        centered[1] = 1.0;
+        let banded = MatrixSection::single_band(1, 1, 16, 16, 3, centered);
+        assert_eq!(latency_samples(&banded), 255 + 16);
+    }
+
+    /// 低速率形态：主抽头换算回全速率（× F）。
+    ///
+    /// 4081 tap 容器里的 δ@4080 在 F=16 域是 `(16×16 − 1) + 4080 × 16 = 65535` —— 1.365 s，
+    /// 部署方案的主延迟线因此必须在全速率域（85 ms），不能搬进 3 kHz 域。
+    #[test]
+    fn low_rate_latency_scales_the_dominant_tap_by_the_factor() {
+        let taps = DEPLOYED_DELTA_TAP + 1;
+        let mut coeffs = vec![0.0f32; taps];
+        coeffs[DEPLOYED_DELTA_TAP] = 1.0;
+        let section = MatrixSection::single_band(1, 1, 16, 16, taps as u32, coeffs);
+        assert_eq!(
+            latency_samples(&section),
+            (16 * 16 - 1) + DEPLOYED_DELTA_TAP as u64 * 16
         );
     }
 }

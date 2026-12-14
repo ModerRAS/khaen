@@ -42,8 +42,13 @@
 //!
 //! # 延迟上报
 //!
-//! [`PlanGraph::estimated_latency_samples`] 上报 matrix 段自身的估算延迟（全采样率样本）：
-//! 重采样滤波器群延迟 + 低速率域矩阵 FIR 群延迟。crossover / protection 的延迟不在内。
+//! [`PlanGraph::estimated_latency_samples`] 上报 matrix 段自身的延迟（全采样率样本），口径是
+//! **冲激峰落在第几帧**：重采样滤波器群延迟 + 矩阵 FIR **主抽头位置**（× 抽取因子）。
+//! crossover / protection 的延迟不在内。
+//!
+//! 计算只有一处——`matrix::latency_samples`，准入 `admission` 也调它（图与准入因此必然同源）。
+//! 不要再用 `(taps - 1) / 2`：那是"系数居中"假设下的线性相位中心，对把 δ 放在容器末尾的
+//! 部署形态（4081 tap、δ@4080、85 ms 前视）会少报一半（2040 vs 实测 4080）。
 //!
 //! # T22 / T39b / T56 边界
 //!
@@ -76,8 +81,11 @@ mod matrix;
 mod protection;
 mod routing;
 
-/// 重采样器每相抽头数（与 `matrix` 段共用；admission 的延迟口径必须与之同源）。
-pub(crate) use matrix::RESAMPLE_TAPS_PER_PHASE;
+/// matrix 段延迟口径（**唯一实现**，见 `matrix::latency_samples`）。
+///
+/// 准入（`crate::admission`）与图（[`PlanGraph::estimated_latency_samples`]）都从这里取值：
+/// 同一份方案只允许有一个延迟数，谁都不许在别处再写一份公式。
+pub(crate) use matrix::latency_samples as matrix_latency_samples;
 
 use content::ContentStage;
 use crossover::CrossoverStage;
@@ -515,13 +523,19 @@ impl PlanGraph {
         })
     }
 
-    /// 估算的 matrix 段延迟（全采样率样本）。
+    /// matrix 段的延迟（全采样率样本）：**冲激峰落在第几帧**。
     ///
-    /// - 全速率形态（`decimation == interpolation == 1`）：`(taps - 1) / 2`（假设系数线性相位）；
-    /// - 低速率形态（因子 `F > 1`）：列抽取器群延迟 + 低速率域矩阵 FIR 群延迟（乘 `F` 换算回
-    ///   全速率）+ 行插值器群延迟。公式见 `matrix` 模块与 `khaen_core::kernels::resample`。
+    /// - 全速率形态（`decimation == interpolation == 1`）：矩阵 FIR 的**主抽头位置**
+    ///   （绝对值最大的那个系数；δ 格就是 δ 的下标）——布置在 4081 tap 容器末尾的 δ@4080
+    ///   报 4080，实测冲激峰也在第 4080 帧；
+    /// - 低速率形态（因子 `F > 1`）：列抽取器群延迟 + 主抽头位置 × `F` + 行插值器群延迟。
     ///
-    /// 本方法**只**算 matrix 段；crossover / protection 的延迟不在内。
+    /// 主轴与各低频带取**最慢**的一条（支路求和，不同延迟会梳状干涉）。
+    /// `(taps - 1) / 2` 只对居中设计的 FIR 成立，不能拿来当合同值——它会把上面那条延迟线
+    /// 报成 2040（部署方案曾因此同时存在 2040 / 12527 / 实测 4080 三个数）。
+    ///
+    /// 计算只有一处（`matrix::latency_samples`），准入 `admission` 用同一个函数；本方法只是读
+    /// 编译期存下的值。本方法**只**算 matrix 段，crossover / protection 的延迟不在内。
     pub fn estimated_latency_samples(&self) -> u64 {
         self.matrix.estimated_latency_samples()
     }
