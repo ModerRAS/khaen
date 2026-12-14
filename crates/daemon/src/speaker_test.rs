@@ -13,7 +13,28 @@
 //!
 //! 时间来源可注入（SpeakerTestRuntime::with_clock）；窗口判断是纯函数（SoundWindow），
 //! 离线测试不依赖真实时钟。跨午夜窗口（start > end）按"环绕"处理：m >= start 或 m < end。
+//!
+//! ## 出声门禁为什么走 `khaen dev sound gate`（T387，2026-12-14）
+//!
+//! D-040 之后发布件只出三个可执行：`khaen` / `khaen-daemon` / `khaen-rt-host`。旧实现把出口写死成
+//! `/opt/khaen/current/bin/khaen-sound`，找不到再退回 PATH 的 `khaen-sound`——那是 D-040 之前的形状。
+//! 真机证据（2026-12-14，设备 0.2.42）：`/opt/khaen/current/bin/khaen-sound` → `No such file or directory`；
+//! `khaen dev sound gate` 正常（DENY + 退出码 3）；那台机器还能出声，只是因为另一条线在
+//! `/usr/local/bin` 手工放了个 `khaen-sound` 临时 fallback（不属于发布件）。后果：干净安装的设备上
+//! 「测试音」门禁找不到出口、只能 fail-closed，而我们有台机器**静默地依赖了非发布件**。
+//!
+//! 所以出口按发布件的真实形状解析（`gate_candidates`）：daemon 自己所在目录的 `khaen` →
+//! `/opt/khaen/current/bin/khaen` → PATH 里的 `khaen`，三者都配 `dev sound gate`；最后才兼容旧部署的
+//! `khaen-sound gate`。退出码语义逐字不变：0 允许 / 3 拒绝并原样带回它的输出 / 其它与起不来一律 fail-closed。
+//!
+//! 这不是给产品链路开口子：本门禁只在 `KHAEN_SPEAKER_TEST=on`（agent 出声纪律开关）下才被调用，
+//! 产品测量走 D-041 的 daemon 编排链路，不经过这里。
+//!
+//! 违背信号（再出现就该回看这段）：又在 daemon 里写死单个绝对路径；依赖手工装的 `khaen-sound`
+//! 才能出声；把 `khaen-sound` 当发布件；给门禁加「找不到就放行」的分支。
 
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -768,41 +789,223 @@ pub fn routes() -> Router<Arc<DaemonState>> {
         .route("/api/speaker-test/stop", post(speaker_test_stop))
 }
 
-/// 出声工具的发布路径（与 daemon/rt-host 同目录；systemd 不读 profile.d，所以用绝对路径）。
-const SOUND_TOOL_PATH: &str = "/opt/khaen/current/bin/khaen-sound";
+// ---------------------------------------------------------------------------
+// 出声门禁：出口按发布件真实形状解析（T387；D-040）
+// ---------------------------------------------------------------------------
 
-/// 设备上唯一的出声通道是 `khaen-sound`（工作区 AGENTS.md 2026-12-11 定）。
+/// 发布件里唯一的客户端入口名（D-040：发布件只出 khaen / khaen-daemon / khaen-rt-host）。
+const KHAEN_BINARY: &str = "khaen";
+/// 发布件里 `khaen` 的固定安装路径（deploy 布局；systemd 不读 `/etc/profile.d`，PATH 里不一定有它）。
+const KHAEN_RELEASE_BIN: &str = "/opt/khaen/current/bin/khaen";
+/// 旧部署的出声工具名（D-040 之前分发；2026-12-14 之后只剩手工装过的机器上还有）。
+const LEGACY_SOUND_BINARY: &str = "khaen-sound";
+/// 发布件的门禁参数：`khaen dev sound gate`（与旧 `khaen-sound gate` 逐字等价：0=允许 / 3=拒绝）。
+const KHAEN_GATE_ARGS: &[&str] = &["dev", "sound", "gate"];
+/// 旧部署的门禁参数。
+const LEGACY_GATE_ARGS: &[&str] = &["gate"];
+
+/// 一个门禁候选出口：可执行文件 + 传给它的参数。
+type GateCandidate = (PathBuf, &'static [&'static str]);
+
+/// 跑一次门禁的出口：生产 = 真的 spawn；测试 = 假返回值（绝不 spawn 真二进制）。
+type GateRunner<'a> = dyn Fn(&Path, &[&str]) -> Result<GateRun, String> + 'a;
+
+/// 一次门禁子进程的结果。
+///
+/// 为什么不用 `std::process::Output`：`ExitStatus` 没有跨平台构造器（Unix 是 `from_raw`，
+/// Windows 是另一个），拿它写「退出码 0/3/其它」的离线测试会把测试变成平台相关。这里只留
+/// 判定要用的三样东西，生产侧从 `Output` 转一次。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GateRun {
+    /// 退出码；被信号杀掉 / 没有退出码时是 `None`（按 fail-closed 处理）。
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// 出声门禁（工作区 AGENTS.md §5.1 的 agent 出声纪律）。
 ///
 /// daemon 在真正下发 `test_tone` 之前必须过它一次：
 /// - 退出码 0 → 允许；
 /// - 退出码 3 → 策略拒绝（时间窗外/日配额用完），把它的原因原样带回去；
 /// - 其它（含命令不存在、崩溃）→ **fail-closed 拒绝**：查不到就不许出声。
+///
+/// 生产实现是 [`CliSoundGate`]：出口按**发布件真实形状**解析（`khaen dev sound gate`，
+/// 最后才兼容旧部署的 `khaen-sound gate`）；为什么这么改见模块文档。
 pub trait SoundGate: Send + Sync + std::fmt::Debug {
     /// 允许返回 `Ok(())`；拒绝返回原因。**任何不确定都必须返回 Err**（fail-closed）。
     fn check_blocking(&self) -> Result<(), String>;
 }
 
-/// 生产实现：调用设备上的 `khaen-sound gate`。
+/// 门禁候选列表（**按优先级**排好；纯函数、无 IO，任何平台都能断言）。
+///
+/// 顺序的理由（2026-12-14 真机 0.2.42 实测，见模块文档）：
+/// 1. **daemon 自己所在目录的 `khaen`**：发布件把 `khaen` 与 `khaen-daemon` 装在同一个 `bin/`，
+///    `current_exe()` 的父目录是最可靠的线索；systemd 的 PATH 只有 `/usr/bin:/bin`，
+///    且不读 `/etc/profile.d`；
+/// 2. `/opt/khaen/current/bin/khaen`：部署约定的固定路径（exe 目录被搬走时仍能找到）；
+/// 3. PATH 里的 `khaen`：开发机 / 手工运行；
+/// 4. **旧部署兼容**：同目录或 PATH 的 `khaen-sound`，参数是旧形状 `gate`。
+///
+/// 为什么不沿用「先写死绝对路径、找不到退回 PATH」的老写法：那条路把发布件的形状写死成
+/// `khaen-sound`，而 D-040 之后它已经不在发布件里（这台设备上只剩一条手工 fallback）。
+///
+/// 最后一项（PATH 的 `khaen-sound`）永远**排在所有 `khaen` 候选之后**：旧部署只有在真的
+/// 没有任何 `khaen` 时才轮到它，干净安装的设备不会静默依赖手工 fallback。
+fn gate_candidates(exe_dir: Option<&Path>) -> Vec<GateCandidate> {
+    let mut candidates = Vec::with_capacity(5);
+    if let Some(dir) = exe_dir {
+        candidates.push((dir.join(KHAEN_BINARY), KHAEN_GATE_ARGS));
+    }
+    candidates.push((PathBuf::from(KHAEN_RELEASE_BIN), KHAEN_GATE_ARGS));
+    candidates.push((PathBuf::from(KHAEN_BINARY), KHAEN_GATE_ARGS));
+    if let Some(dir) = exe_dir {
+        candidates.push((dir.join(LEGACY_SOUND_BINARY), LEGACY_GATE_ARGS));
+    }
+    candidates.push((PathBuf::from(LEGACY_SOUND_BINARY), LEGACY_GATE_ARGS));
+    candidates
+}
+
+/// 选第一个「存在」的候选；「存在」由 `resolve` 判定（生产 = [`resolve_gate_binary`]，
+/// 测试 = 假实现 —— 这样候选顺序与参数可以离线断言，不需要真的装 khaen）。
+fn select_gate_candidate(
+    candidates: &[GateCandidate],
+    resolve: &dyn Fn(&Path) -> Option<PathBuf>,
+) -> Option<GateCandidate> {
+    candidates
+        .iter()
+        .find_map(|(path, args)| resolve(path).map(|resolved| (resolved, *args)))
+}
+
+/// 「这个候选存在吗」的生产实现。
+///
+/// 带路径分隔符的候选（`<exe dir>/khaen`、`/opt/...`）按字面找；**裸名字**（`khaen` /
+/// `khaen-sound`）按 PATH 找——语义与 `Command::new("khaen")` 的查找一致，但这里显式返回
+/// 解析后的绝对路径，拒绝/失败时能指名道姓（事后不必猜 PATH 里到底命中哪一个）。
+fn resolve_gate_binary(candidate: &Path) -> Option<PathBuf> {
+    if candidate.is_absolute() || candidate.components().count() > 1 {
+        if is_executable_file(candidate) {
+            return Some(candidate.to_path_buf());
+        }
+        return None;
+    }
+    let name = candidate.file_name()?.to_str()?;
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var).find_map(|dir| find_executable_in(&dir, name))
+}
+
+/// 在一个目录里找 `name`：先试字面名，再试平台后缀（Windows 的 `.exe`；Linux 的
+/// `EXE_SUFFIX` 是空串，等于只试字面名）。
+fn find_executable_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    let literal = dir.join(name);
+    if is_executable_file(&literal) {
+        return Some(literal);
+    }
+    let suffix = std::env::consts::EXE_SUFFIX;
+    if !suffix.is_empty() {
+        let with_suffix = dir.join(format!("{name}{suffix}"));
+        if is_executable_file(&with_suffix) {
+            return Some(with_suffix);
+        }
+    }
+    None
+}
+
+/// 可执行文件判定（与 `crates/cli/src/dev.rs` 同一口径：普通文件 + Unix 执行位）。
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows 上没有执行位，扩展名（`EXE_SUFFIX`）已经在候选名里表达了可执行形态。
+        true
+    }
+}
+
+/// 门禁主流程（可注入）：解析候选 → 选第一个存在的 → 跑它 → 按退出码判定。
+///
+/// 抽成参数化的函数是为了让「选了哪个出口、带了什么参数、退出码怎么映射」全部可离线测，
+/// 测试里绝不 spawn 真二进制（见 `mod tests` 的 fake runner）。
+fn run_gate(
+    exe_dir: Option<&Path>,
+    resolve: &dyn Fn(&Path) -> Option<PathBuf>,
+    run: &GateRunner<'_>,
+) -> Result<(), String> {
+    let candidates = gate_candidates(exe_dir);
+    let (tool, args) =
+        select_gate_candidate(&candidates, resolve).ok_or_else(|| missing_gate_binary(exe_dir))?;
+    let outcome = run(&tool, args)?;
+    finish_gate(outcome, &describe_gate_command(&tool, args))
+}
+
+/// 日志/错误文案里点名到底跑了哪条命令（例如 `/opt/khaen/current/bin/khaen dev sound gate`）。
+fn describe_gate_command(tool: &Path, args: &[&str]) -> String {
+    if args.is_empty() {
+        tool.display().to_string()
+    } else {
+        format!("{} {}", tool.display(), args.join(" "))
+    }
+}
+
+/// 一个候选都不存在：fail-closed，并把「发布件里应该是什么」说清楚（绝不退化成放行）。
+fn missing_gate_binary(exe_dir: Option<&Path>) -> String {
+    let expected = match exe_dir {
+        Some(dir) => format!("{} dev sound gate", dir.join(KHAEN_BINARY).display()),
+        None => format!(
+            "<khaen-bin-dir>{}{KHAEN_BINARY} dev sound gate",
+            std::path::MAIN_SEPARATOR
+        ),
+    };
+    format!(
+        "出声门禁不可用（找不到 {KHAEN_BINARY}，也找不到旧部署的 {LEGACY_SOUND_BINARY}）：发布件里应该是 {expected}（D-040 之后发布件只出 khaen / khaen-daemon / khaen-rt-host，{LEGACY_SOUND_BINARY} 不再分发，不要依赖手工 fallback）；出于安全默认拒绝出声"
+    )
+}
+
+/// 生产出口：真的 spawn 门禁，stdout/stderr 全收（拒绝时原样带回）。
+///
+/// 找不到候选时根本不会走到这里（[`run_gate`] 先 fail-closed）；spawn 失败同样 fail-closed。
+fn spawn_gate(tool: &Path, args: &[&str]) -> Result<GateRun, String> {
+    let output = Command::new(tool).args(args).output().map_err(|error| {
+        format!(
+            "出声门禁不可用（{} 无法执行：{error}）；出于安全默认拒绝出声",
+            describe_gate_command(tool, args)
+        )
+    })?;
+    Ok(GateRun {
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+/// 生产实现：按发布件的真实形状找出口（`khaen dev sound gate`），旧部署才退回 `khaen-sound gate`。
 #[derive(Debug)]
 pub struct CliSoundGate;
 
 impl SoundGate for CliSoundGate {
     fn check_blocking(&self) -> Result<(), String> {
-        // 绝对路径优先：systemd 不读 /etc/profile.d，PATH 里不一定有它。
-        // 找不到绝对路径再退回 PATH（开发机 / 手动运行时）。
-        let tool = if std::path::Path::new(SOUND_TOOL_PATH).is_file() {
-            SOUND_TOOL_PATH
-        } else {
-            "khaen-sound"
-        };
-        let output = std::process::Command::new(tool)
-            .arg("gate")
-            .output()
-            .map_err(|error| {
-                format!("出声门禁不可用（khaen-sound 无法执行：{error}）；出于安全默认拒绝出声")
-            })?;
-        finish_gate(output)
+        run_gate(
+            current_exe_dir().as_deref(),
+            &resolve_gate_binary,
+            &spawn_gate,
+        )
     }
+}
+
+/// daemon 自己所在目录（发布件里就是 `bin/`，与 `khaen` 同一目录）；拿不到就是 `None`。
+fn current_exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
 }
 
 /// 测试实现：永远允许（**只给测试用**；生产路径必须走 [`CliSoundGate`]）。
@@ -815,23 +1018,24 @@ impl SoundGate for AlwaysAllowGate {
     }
 }
 
-fn finish_gate(output: std::process::Output) -> Result<(), String> {
-    if output.status.success() {
+/// 退出码判定（T387 前后**语义逐字不变**）：
+/// - 0 → 允许；
+/// - 非 0（3 = 策略拒绝）→ fail-closed，把它 stdout/stderr 原样带回，不改写、不复述；
+/// - 没有输出 → 用带退出码的兜底文案（**不编造**理由）。
+fn finish_gate(run: GateRun, command: &str) -> Result<(), String> {
+    if run.code == Some(0) {
         return Ok(());
     }
-    let mut text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let mut text = run.stdout.trim().to_string();
+    let stderr = run.stderr.trim();
     if !stderr.is_empty() {
         if !text.is_empty() {
             text.push(' ');
         }
-        text.push_str(&stderr);
+        text.push_str(stderr);
     }
     if text.is_empty() {
-        text = format!(
-            "khaen-sound gate 拒绝出声（退出码 {:?}）",
-            output.status.code()
-        );
+        text = format!("{command} 拒绝出声（退出码 {:?}）", run.code);
     }
     Err(text)
 }
@@ -849,8 +1053,8 @@ pub(crate) async fn speaker_test(State(state): State<Arc<DaemonState>>, body: Bo
     if let Some(error) = gate_error(state.speaker_test().gate_now()) {
         return error.into_response();
     }
-    // 出声门禁（工作区规则）：设备上唯一允许的出声通道是 khaen-sound。
-    // fail-closed：查不到就拒绝，不许"因为查不到所以放行"。
+    // 出声门禁（工作区规则；T387）：出口按发布件形状解析（khaen dev sound gate，旧部署才退回
+    // khaen-sound gate）。fail-closed：查不到就拒绝，不许"因为查不到所以放行"。
     let gate = Arc::clone(state.sound_gate());
     let verdict = tokio::task::spawn_blocking(move || gate.check_blocking()).await;
     let denial = match verdict {
@@ -1009,6 +1213,257 @@ pub fn now_rfc3339() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -----------------------------------------------------------------------
+    // 出声门禁出口解析（T387）：候选顺序 / 选中谁 / 退出码映射。
+    // 全部离线：resolve 与 runner 都可注入，测试里绝不 spawn 真二进制。
+    // -----------------------------------------------------------------------
+
+    /// 临时目录守卫（结束即删；不引任何外部 crate）。
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "khaen-daemon-speaker-gate-{tag}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 在临时目录里放一个「可执行」的假二进制：测试只断言「选中了它」，不真的跑它。
+    fn fake_binary(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, "#!/bin/sh").expect("write fake binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&path).expect("metadata").permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&path, permissions).expect("chmod +x");
+        }
+        path
+    }
+
+    /// 候选顺序：daemon 同目录的 khaen 第一、/opt 固定路径第二、PATH khaen 第三，
+    /// 旧 khaen-sound（同目录 → PATH）垫底，参数分别是 dev sound gate / gate。
+    #[test]
+    fn gate_candidates_put_the_release_shape_first() {
+        let exe_dir = Path::new("/opt/khaen/current/bin");
+        let candidates = gate_candidates(Some(exe_dir));
+        assert_eq!(candidates.len(), 5);
+        // 1. daemon 自己所在目录的 khaen（发布件里 khaen 与 khaen-daemon 同 bin/）。
+        assert_eq!(candidates[0].0, exe_dir.join("khaen"));
+        assert_eq!(candidates[0].1, &["dev", "sound", "gate"][..]);
+        // 2. 部署约定的固定安装路径。
+        assert_eq!(
+            candidates[1].0,
+            PathBuf::from("/opt/khaen/current/bin/khaen")
+        );
+        assert_eq!(candidates[1].1, &["dev", "sound", "gate"][..]);
+        // 3. PATH 里的 khaen（裸名字 = 交给 PATH 解析）。
+        assert_eq!(candidates[2].0, PathBuf::from("khaen"));
+        assert_eq!(candidates[2].1, &["dev", "sound", "gate"][..]);
+        // 4. 旧部署：khaen-sound 垫底，参数是旧形状 gate。
+        assert_eq!(candidates[3].0, exe_dir.join("khaen-sound"));
+        assert_eq!(candidates[3].1, &["gate"][..]);
+        assert_eq!(candidates[4].0, PathBuf::from("khaen-sound"));
+        assert_eq!(candidates[4].1, &["gate"][..]);
+        // 拿不到 exe 目录时少掉同目录的两项，其余顺序不变（仍然 khaen 在 khaen-sound 之前）。
+        let without = gate_candidates(None);
+        assert_eq!(without.len(), 3);
+        assert_eq!(without[0].0, PathBuf::from("/opt/khaen/current/bin/khaen"));
+        assert_eq!(without[1].0, PathBuf::from("khaen"));
+        assert_eq!(without[2].0, PathBuf::from("khaen-sound"));
+    }
+
+    /// 临时目录里的假 khaen：选中的是它，且参数是 `dev sound gate`（不 spawn 它）。
+    #[test]
+    fn gate_picks_the_fake_khaen_from_the_daemon_directory() {
+        let dir = TempDir::new("release-shape");
+        let khaen = fake_binary(dir.path(), "khaen");
+        let calls = std::cell::RefCell::new(Vec::<(PathBuf, Vec<String>)>::new());
+        let runner = |tool: &Path, args: &[&str]| -> Result<GateRun, String> {
+            calls.borrow_mut().push((
+                tool.to_path_buf(),
+                args.iter().map(|arg| (*arg).to_string()).collect(),
+            ));
+            Ok(GateRun {
+                code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        };
+        run_gate(Some(dir.path()), &resolve_gate_binary, &runner).expect("退出码 0 = 允许");
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 1, "只该跑一次");
+        assert_eq!(calls[0].0, khaen, "必须选 daemon 同目录的 khaen");
+        assert_eq!(
+            calls[0].1,
+            ["dev", "sound", "gate"],
+            "发布件的参数是 dev sound gate"
+        );
+    }
+
+    /// 设备 0.2.42 现场（2026-12-14 真机）：`<exe dir>/khaen-sound` 不存在、只有 khaen；
+    /// 另有一条手工装在 PATH 里的 khaen-sound（**不属于发布件**）。
+    /// 门禁必须走 `khaen dev sound gate`，不许落到那条手工 fallback 上。
+    #[test]
+    fn gate_does_not_fall_back_to_a_hand_installed_khaen_sound() {
+        let dir = TempDir::new("device-0-2-42");
+        let exe_dir = dir.path();
+        let khaen = fake_binary(exe_dir, "khaen");
+        // 模拟设备上的现状：只有 <exe dir>/khaen 与 PATH 的 khaen-sound 存在；
+        // /opt 的 khaen、PATH 的 khaen、<exe dir>/khaen-sound 都不存在。
+        let resolve = |candidate: &Path| -> Option<PathBuf> {
+            let name = candidate.file_name()?.to_str()?;
+            let present = match name {
+                "khaen" => candidate.parent() == Some(exe_dir),
+                "khaen-sound" => candidate.components().count() == 1,
+                _ => false,
+            };
+            if present {
+                Some(candidate.to_path_buf())
+            } else {
+                None
+            }
+        };
+        let calls = std::cell::RefCell::new(Vec::<(PathBuf, Vec<String>)>::new());
+        let runner = |tool: &Path, args: &[&str]| -> Result<GateRun, String> {
+            calls.borrow_mut().push((
+                tool.to_path_buf(),
+                args.iter().map(|arg| (*arg).to_string()).collect(),
+            ));
+            Ok(GateRun {
+                code: Some(3),
+                stdout: "出声窗口已关闭".to_string(),
+                stderr: String::new(),
+            })
+        };
+        let denial = run_gate(Some(exe_dir), &resolve, &runner).expect_err("退出码 3 = 拒绝");
+        assert_eq!(denial, "出声窗口已关闭", "3 的输出必须原样带回");
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, khaen, "必须选发布件里的 khaen");
+        assert_eq!(calls[0].1, ["dev", "sound", "gate"]);
+        assert!(
+            !calls[0].0.to_string_lossy().ends_with("khaen-sound"),
+            "不许落到手工装的 khaen-sound 上"
+        );
+    }
+
+    /// 退出码语义逐字不变：0 允许 / 3 拒绝并原样带回输出 / 其它与无退出码一律 fail-closed /
+    /// 起不来（spawn 失败）fail-closed。
+    #[test]
+    fn gate_exit_code_mapping_is_unchanged() {
+        let dir = TempDir::new("exit-codes");
+        let _khaen = fake_binary(dir.path(), "khaen");
+        let exe_dir = dir.path();
+        let run_with = |code: Option<i32>, stdout: &str, stderr: &str| -> Result<(), String> {
+            let runner = move |_tool: &Path, _args: &[&str]| -> Result<GateRun, String> {
+                Ok(GateRun {
+                    code,
+                    stdout: stdout.to_string(),
+                    stderr: stderr.to_string(),
+                })
+            };
+            run_gate(Some(exe_dir), &resolve_gate_binary, &runner)
+        };
+        // 0 = 允许。
+        assert_eq!(run_with(Some(0), "允许", ""), Ok(()));
+        // 3 = 策略拒绝：它的输出原样带回（stdout + stderr 的拼接与旧 finish_gate 一致）。
+        assert_eq!(
+            run_with(Some(3), "出声窗口已关闭", "今日额度用完"),
+            Err("出声窗口已关闭 今日额度用完".to_string())
+        );
+        // 其它非 0 = fail-closed（没有输出时用带退出码的兜底文案，不编造理由）。
+        let message = run_with(Some(1), "", "").expect_err("退出码 1 必须拒绝");
+        assert!(message.contains("退出码"), "{message}");
+        // 没有退出码（被信号杀掉）= fail-closed。
+        let message = run_with(None, "", "").expect_err("无退出码必须拒绝");
+        assert!(message.contains("退出码"), "{message}");
+        // 起不来（spawn 失败）= fail-closed，且要点名是哪个出口。
+        let spawn_error = |_tool: &Path, _args: &[&str]| -> Result<GateRun, String> {
+            Err("出声门禁不可用（khaen dev sound gate 无法执行：没有那个文件）；出于安全默认拒绝出声"
+                .to_string())
+        };
+        let message = run_gate(Some(exe_dir), &resolve_gate_binary, &spawn_error)
+            .expect_err("起不来必须拒绝");
+        assert!(message.contains("拒绝出声"), "{message}");
+    }
+
+    /// 一个候选都不存在：Err（fail-closed），文案点名发布件的真实形状 `dev sound gate`。
+    #[test]
+    fn gate_fails_closed_with_the_release_hint_when_nothing_exists() {
+        let dir = TempDir::new("missing");
+        let none = |_candidate: &Path| -> Option<PathBuf> { None };
+        let runner = |_tool: &Path, _args: &[&str]| -> Result<GateRun, String> {
+            panic!("一个候选都不存在时绝不许 spawn");
+        };
+        let message = run_gate(Some(dir.path()), &none, &runner).expect_err("必须 fail-closed");
+        assert!(
+            message.contains("dev sound gate"),
+            "要点名发布件的形状：{message}"
+        );
+        assert!(
+            message.contains("khaen-sound"),
+            "要说清旧出口也不再靠谱：{message}"
+        );
+        assert!(
+            message.contains(&dir.path().join("khaen").display().to_string()),
+            "要给出应该在哪：{message}"
+        );
+        // 连 exe 目录都拿不到时，同样点名 dev sound gate。
+        let message = run_gate(None, &none, &runner).expect_err("必须 fail-closed");
+        assert!(message.contains("dev sound gate"), "{message}");
+    }
+
+    /// 旧部署兜底：同目录只有 khaen-sound 时才轮到它，参数仍是旧的 `gate`。
+    #[test]
+    fn gate_falls_back_to_the_legacy_khaen_sound_only_when_khaen_is_missing() {
+        let dir = TempDir::new("legacy");
+        let legacy = fake_binary(dir.path(), "khaen-sound");
+        // 只认临时目录里的文件（本机/真机可能装了真 khaen，别让测试依赖环境）。
+        let resolve = |candidate: &Path| -> Option<PathBuf> {
+            if candidate.parent() == Some(dir.path()) && is_executable_file(candidate) {
+                Some(candidate.to_path_buf())
+            } else {
+                None
+            }
+        };
+        let calls = std::cell::RefCell::new(Vec::<(PathBuf, Vec<String>)>::new());
+        let runner = |tool: &Path, args: &[&str]| -> Result<GateRun, String> {
+            calls.borrow_mut().push((
+                tool.to_path_buf(),
+                args.iter().map(|arg| (*arg).to_string()).collect(),
+            ));
+            Ok(GateRun {
+                code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        };
+        run_gate(Some(dir.path()), &resolve, &runner).expect("旧部署的 gate 允许");
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, legacy);
+        assert_eq!(calls[0].1, ["gate"], "旧部署的参数还是 gate");
+    }
 
     fn window(spec: &str) -> SoundWindow {
         SoundWindow::parse(spec).expect("window")
