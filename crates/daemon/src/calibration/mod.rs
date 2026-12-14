@@ -59,6 +59,7 @@ pub mod analysis;
 pub mod api;
 pub mod backend;
 pub mod compare;
+pub mod level_search;
 pub mod measure_job;
 pub mod measure_tool;
 pub mod mic;
