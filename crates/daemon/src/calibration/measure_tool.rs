@@ -30,6 +30,30 @@
 //!   保持老部署/测试里"程序自己吃 `measure` 子命令"的旧用法；
 //!   `KHAEN_CAL_MEASURE_RT_HOST_UNIT` 覆盖停/启的 systemd 单元名，`off` 表示不管理 rt-host）。
 //!
+//! # fake 后端的语义（E2E 专用；常数是假的，不是标定）
+//!
+//! `KHAEN_CAL_MEASURE_TOOL=fake` 只为一件事存在：**离线验证闭环收敛**（daemon 的编排 +
+//! `level_search` 的判决），不提供任何声压真值。它按请求电平**线性**回话：
+//!
+//! - 录音峰值 `peak_dbfs = 请求的驱动电平 + FAKE_CHAIN_GAIN_DB`（常数见
+//!   [`FAKE_CHAIN_GAIN_DB`]）；daemon 用 `spl_from_dbfs` 读回，于是 fake 测到的峰值声压
+//!   恒等于"驱动电平 + 140 dB"，默认起点 −60 dBFS 正好落在默认目标 80 dB SPL 上——
+//!   2026-12-14 那次"fake 每路恒 0 dBFS → 实测恒 112.2 dB SPL → 闭环 1 轮就
+//!   `E_LEVEL_SEARCH_IMPOSSIBLE`"就是这么修掉的；
+//! - **逐通道电平请求**（`--channel-level-dbfs`，闭环探针与显式 levels）时按通道加固定偏差
+//!   （[`FAKE_CHANNEL_OFFSETS_DB`]）：闭环因此必须给不同通道不同的电平才能都进容差，
+//!   "逐通道配平到各自电平"这条行为没有设备也能验；
+//! - 请求电平高到峰值 > 0 dBFS 时 24-bit PCM 表示不了：fake 钳在满量程（像真链路过载），
+//!   不假装还有动态余量；
+//! - 回执**只声明请求真的给了的东西**：逐采集 `level_dbfs` 来自 `--channel-level-dbfs`，
+//!   逐采集 `sweep` 来自 `--sweep-seconds`/`--repeats`/`--channel-band`；默认请求
+//!   （没给任何电平/扫频形状）的回执形状与改动前逐键一致。
+//!
+//! **常数是假的**：真机同一个 −24 dBFS 在五只喇叭上是 57–108 dB SPL、且随电平压缩 6–8 dB
+//! （实测见 `level_search` 模块文档），fake 的"单常数 + 线性"与真机没有任何可比性。
+//! fake 报出 80 dB SPL 只证明闭环逻辑能收敛，**不证明房间有多响**；别把这里的数值写进
+//! 标定产物或对外报告。
+//!
 //! # 设备参数（T366）
 //!
 //! worker 自己会从环境变量取设备缺省（`--playback-device` 读 `KHAEN_ALSA_DEVICE` 再缺省
@@ -84,6 +108,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+// fake 链路的假常数要用 daemon 自己的 dBFS→dB SPL 口径（spl_from_dbfs 的两项）反推峰值：
+// 这样"默认起点 = 默认目标的收敛点"是算出来的，不是抄一个数。
+use khaen_calibration::measure::{SPL_OFFSET_DB, UMIK_SENS_FACTOR_DB};
 use khaen_host::sha256_hex;
 
 /// 工具回执文件名（工具写进 measurement 目录；daemon 只认这个文件）。
@@ -1033,10 +1060,45 @@ pub trait MeasureTool: Send + Sync {
     }
 }
 
-/// 测试用假测量工具：不碰设备、不出声；按参数生成确定性 WAV + 回执。
+// ---------------------------------------------------------------------------
+// fake 后端的假链路（E2E 专用；常数是假的，不是标定）
+// ---------------------------------------------------------------------------
+
+/// fake 链路的增益（dB）：**录音峰值 = 请求的驱动电平 + 这个值**。
 ///
-/// WAV 是 24-bit PCM（与 rt-host 采集同格式族），首帧 1.0 之后指数衰减的冲激，长度固定；
-/// 回执逐字段与文件真实字节一致（除非显式打开 `corrupt_receipt_sha256` 做负向测试）。
+/// 这是**假的**，只用于 `KHAEN_CAL_MEASURE_TOOL=fake` 的 E2E：真机链路的隐含增益既不是常数、
+/// 也不是同一个数（2026-12-14 实测同一 −24 dBFS 在五只喇叭上是 57–108 dB SPL，见
+/// `level_search` 模块文档）。所以它**不是标定值**，不许写进产物、也不许拿它反推声压。
+///
+/// 取值 = 140.0 − (`SPL_OFFSET_DB` 112.2 + `UMIK_SENS_FACTOR_DB` −0.011) = 27.811 dB：
+/// daemon 用 `spl_from_dbfs` 读回，于是 fake 的峰值声压 = 驱动电平 + 140 dB，默认起点
+/// −60 dBFS（`DEFAULT_MIN_LEVEL_DBFS`）正好是默认目标 80 dB SPL（`DEFAULT_TARGET_SPL_DB`）
+/// 的收敛点——闭环不会再把"够得着"的目标判成不可能。140 这个数没有任何物理意义：
+/// 改它唯一的后果是"目标落在哪个驱动电平上"。
+pub const FAKE_CHAIN_GAIN_DB: f64 = 140.0 - SPL_OFFSET_DB - UMIK_SENS_FACTOR_DB;
+
+/// 请求没给任何电平（worker 用自己的缺省）时，fake 模拟的驱动电平（dBFS）。
+///
+/// 默认路径（`inputs.level_dbfs` 也不给）就是这种请求；回执**不**声明 `level_dbfs`
+/// （不编请求没给的数值，读侧按 T371 回落到请求/分析缺省）。
+pub const FAKE_DEFAULT_LEVEL_DBFS: f64 = -30.0;
+
+/// fake 各通道的固定偏差（dB；`(channel, offset)`，表里没有的通道按 0.0）。
+///
+/// 只在**逐通道电平请求**（闭环探针 / 显式 levels）下生效：该路的实测声压 =
+/// 请求电平 + 140 + offset，闭环因此要给不同通道不同的电平才能都进容差——这正是真机上
+/// 要验的逐通道配平。全部取 ≤ 0.0：默认起点 −60 dBFS 已经是允许的**最低**电平，正偏差会把
+/// 80 dB 目标推到下限以下，闭环会如实判 `E_LEVEL_SEARCH_IMPOSSIBLE`；假后端不替真机
+/// 掩盖这条边界（要正偏差就得同时把起始电平抬高，那是调度侧的决定）。
+pub const FAKE_CHANNEL_OFFSETS_DB: [(u32, f64); 3] = [(0, 0.0), (1, -1.5), (2, -3.0)];
+
+/// 测试用假测量工具：不碰设备、不出声；按请求电平生成确定性 WAV + 回执。
+///
+/// WAV 是 24-bit PCM（与 rt-host 采集同格式族），首帧 = 请求电平换算出的峰值、之后指数衰减，
+/// 长度固定；回执逐字段与文件真实字节一致（除非显式打开 `corrupt_receipt_sha256` 做负向测试）。
+///
+/// 它按请求电平**线性**响应（见模块文档"fake 后端的语义"），只用于离线验证闭环收敛；
+/// 常数是假的，不是标定。
 pub struct FakeMeasure {
     state: Mutex<FakeState>,
 }
@@ -1047,6 +1109,8 @@ struct FakeState {
     capture_channels: u16,
     frames: u64,
     corrupt_receipt_sha256: bool,
+    /// 假链路增益（dB；默认 [`FAKE_CHAIN_GAIN_DB`]，测试可用 `with_chain_gain_db` 覆盖）。
+    chain_gain_db: f64,
 }
 
 impl Default for FakeMeasure {
@@ -1058,6 +1122,7 @@ impl Default for FakeMeasure {
                 capture_channels: 2,
                 frames: 4_096,
                 corrupt_receipt_sha256: false,
+                chain_gain_db: FAKE_CHAIN_GAIN_DB,
             }),
         }
     }
@@ -1084,6 +1149,22 @@ impl FakeMeasure {
             state.sample_rate_hz = sample_rate_hz;
             state.capture_channels = capture_channels.max(1);
             state.frames = frames.max(1);
+        }
+        self
+    }
+
+    /// 覆盖假链路增益（**只给测试**：用来演"目标不可达"仍然 fail-closed）。
+    ///
+    /// 默认就是 [`FAKE_CHAIN_GAIN_DB`]（默认目标 80 dB SPL 在默认起点 −60 dBFS 上有解）；
+    /// 调小它就能让 fake 假装一条"怎么推都到不了目标"的链路，断言闭环仍然如实判失败，
+    /// 而不是把最后一轮电平当收敛。
+    pub fn with_chain_gain_db(self: Arc<Self>, chain_gain_db: f64) -> Arc<Self> {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.chain_gain_db = chain_gain_db;
         }
         self
     }
@@ -1118,7 +1199,7 @@ impl MeasureTool for FakeMeasure {
     }
 
     fn measure(&self, request: &MeasureRequest) -> Result<(), MeasureError> {
-        let (sample_rate_hz, capture_channels, frames, corrupt) = {
+        let (sample_rate_hz, capture_channels, frames, corrupt, chain_gain_db) = {
             let mut state = self.lock();
             state.calls.push(request.clone());
             (
@@ -1126,6 +1207,7 @@ impl MeasureTool for FakeMeasure {
                 state.capture_channels,
                 state.frames,
                 state.corrupt_receipt_sha256,
+                state.chain_gain_db,
             )
         };
         let capture_dir = request.measurement_dir.join(MEASUREMENT_CAPTURE_DIR);
@@ -1139,9 +1221,25 @@ impl MeasureTool for FakeMeasure {
             Some(channels) if !channels.is_empty() => channels.clone(),
             _ => vec![0],
         };
-        let pcm = impulse_pcm24(capture_channels, frames);
         let mut captures = Vec::with_capacity(channels.len());
         for channel in channels {
+            // 这一路**请求的**驱动电平：只有 `--channel-level-dbfs` 是逐通道声明；
+            // 全局 `--level-dbfs` 与“什么都没给”也参与模拟，但不写进回执（见模块文档）。
+            let declared_level_dbfs = request
+                .channel_levels
+                .iter()
+                .find(|(planned, _)| *planned == channel)
+                .map(|(_, level_dbfs)| *level_dbfs);
+            let simulated_level_dbfs = declared_level_dbfs
+                .or(request.level_dbfs)
+                .unwrap_or(FAKE_DEFAULT_LEVEL_DBFS);
+            // 通道偏差只在逐通道计划里生效：只给一个全局电平时所有通道一视同仁
+            // （老回归里“两路 WAV 逐字节相同”因此仍然成立）。
+            let channel_offset_db = declared_level_dbfs
+                .map(|_| fake_channel_offset_db(channel))
+                .unwrap_or(0.0);
+            let peak_dbfs = simulated_level_dbfs + channel_offset_db + chain_gain_db;
+            let pcm = impulse_pcm24_at_peak(capture_channels, frames, peak_dbfs);
             let bytes = khaen_calibration::stage_backend::encode_wav_pcm24_interleaved(
                 &pcm,
                 capture_channels,
@@ -1159,7 +1257,7 @@ impl MeasureTool for FakeMeasure {
             } else {
                 sha256_hex(&bytes)
             };
-            captures.push(json!({
+            let mut capture = json!({
                 "channel": channel,
                 "path": path.display().to_string(),
                 "sha256": sha256,
@@ -1168,7 +1266,15 @@ impl MeasureTool for FakeMeasure {
                 "channels": capture_channels,
                 "frames": frames,
                 "recorded_unix": unix_now(),
-            }));
+            });
+            // T371 的逐采集声明：只写请求真的给了的值（worker 的缺省不在 fake 这边编）。
+            if let Some(level_dbfs) = declared_level_dbfs {
+                capture["level_dbfs"] = json!(level_dbfs);
+            }
+            if let Some(sweep) = fake_sweep_declaration(request, channel) {
+                capture["sweep"] = sweep;
+            }
+            captures.push(capture);
         }
         let receipt = json!({
             "schema": TOOL_RECEIPT_SCHEMA,
@@ -2068,22 +2174,69 @@ fn string_field(
         })
 }
 
-fn impulse_pcm24(channels: u16, frames: u64) -> Vec<u8> {
+/// fake 采集的 24-bit PCM：首帧 = 换算出的峰值，其余帧指数衰减（与旧版同形，只按峰值缩放）。
+///
+/// `peak_dbfs` 由请求电平 + 假链路增益算出来；超过 0 dBFS 时 24-bit PCM 表示不了，
+/// 钳在满量程（像真链路过载），**不假装还有动态余量**——闭环读到 112.2 dB SPL 会往下调。
+fn impulse_pcm24_at_peak(channels: u16, frames: u64, peak_dbfs: f64) -> Vec<u8> {
     let channels = u64::from(channels.max(1));
+    let amplitude = if peak_dbfs.is_finite() {
+        10.0f64.powf(peak_dbfs / 20.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let mut pcm = Vec::with_capacity((frames.saturating_mul(channels) * 3) as usize);
     for frame in 0..frames {
-        let value = if frame == 0 {
+        let shape = if frame == 0 {
             1.0f64
         } else {
             (-(frame as f64) / 512.0).exp() * 0.5
         };
-        let sample = (value.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+        let value = (shape * amplitude).clamp(-1.0, 1.0);
+        let sample = (value * 8_388_607.0).round() as i32;
         let bytes = sample.to_le_bytes();
         for _ in 0..channels {
             pcm.extend_from_slice(&bytes[0..3]);
         }
     }
     pcm
+}
+
+/// 通道的假偏差（dB；表里没有的通道按 0.0，见 [`FAKE_CHANNEL_OFFSETS_DB`]）。
+fn fake_channel_offset_db(channel: u32) -> f64 {
+    FAKE_CHANNEL_OFFSETS_DB
+        .iter()
+        .find(|(planned, _)| *planned == channel)
+        .map(|(_, offset_db)| *offset_db)
+        .unwrap_or(0.0)
+}
+
+/// fake 回执的逐采集 `sweep` 声明：**只写请求真的给了的字段**（worker 的缺省不在这边编）。
+///
+/// daemon 的 T371 读侧就是从这里知道"这一遍扫频是什么形状"的：探针请求
+/// （`--sweep-seconds` / `--repeats`）与带限请求（`--channel-band`）因此能被如实记录；
+/// 默认请求（三个都不给）不写 `sweep`，回执形状与改动前一致。
+fn fake_sweep_declaration(request: &MeasureRequest, channel: u32) -> Option<Value> {
+    let mut sweep = serde_json::Map::new();
+    if let Some((_, start_hz, end_hz)) = request
+        .channel_bands
+        .iter()
+        .find(|(planned, _, _)| *planned == channel)
+    {
+        sweep.insert("start_hz".to_string(), json!(start_hz));
+        sweep.insert("end_hz".to_string(), json!(end_hz));
+    }
+    if let Some(seconds) = request.sweep_seconds {
+        sweep.insert("seconds".to_string(), json!(seconds));
+    }
+    if let Some(repeats) = request.repeats {
+        sweep.insert("repeats".to_string(), json!(repeats));
+    }
+    if sweep.is_empty() {
+        None
+    } else {
+        Some(Value::Object(sweep))
+    }
 }
 
 fn unix_now() -> u64 {
@@ -2096,6 +2249,17 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // T386：闭环在 fake 后端的 E2E 走生产的那几个接缝（电平搜索编排 + 探针读数口径）。
+    use crate::calibration::level_search::{
+        LevelProbe, LevelSearchConfig, RoundStatus, DEFAULT_MAX_LEVEL_DBFS, DEFAULT_MIN_LEVEL_DBFS,
+        DEFAULT_TARGET_SPL_DB, DEFAULT_TOLERANCE_DB, E_LEVEL_SEARCH_IMPOSSIBLE,
+    };
+    use crate::calibration::measure_job::{
+        run_level_search, MeasureProbeSpec, ProbeRoundPlan, ProbeRoundResult,
+        LEVEL_SEARCH_MAX_ROUNDS, LEVEL_SEARCH_MAX_STEP_DB, PROBE_SILENCE_PEAK_DBFS,
+    };
+    use khaen_calibration::job::StageFailure;
+    use khaen_calibration::measure::spl_from_dbfs;
 
     fn request() -> MeasureRequest {
         MeasureRequest {
@@ -2963,5 +3127,375 @@ mod tests {
         assert!(tail.contains("final error"), "{tail}");
         assert!(tail.contains("stderr:\n"), "{tail}");
         assert!(!tail.contains("line 0000"), "最早的日志必须被截掉: {tail}");
+    }
+
+    // -----------------------------------------------------------------
+    // T386：fake 后端按请求电平线性响应（离线验证闭环收敛）
+    // -----------------------------------------------------------------
+
+    /// 闭环探针的假执行器：走**生产那条接缝**（MeasureRequest -> FakeMeasure -> 回执 ->
+    /// WAV 峰值 -> spl_from_dbfs），只把 worker 换成 fake（不碰设备、不出声）。
+    fn fake_probe_round(
+        tool: &Arc<FakeMeasure>,
+        probe_root: &Path,
+        plan: &ProbeRoundPlan,
+    ) -> Result<ProbeRoundResult, StageFailure> {
+        let round_dir = probe_root.join(format!("round-{}", plan.round));
+        std::fs::create_dir_all(&round_dir).map_err(|error| {
+            StageFailure::failed(
+                "E_FAKE_PROBE",
+                format!("cannot create {}: {error}", round_dir.display()),
+            )
+        })?;
+        let channels: Vec<u32> = plan
+            .channel_levels
+            .iter()
+            .map(|(channel, _)| *channel)
+            .collect();
+        let request = MeasureRequest {
+            project: "e2e-fake-chain".to_string(),
+            measurement_dir: round_dir.clone(),
+            channels: Some(channels.clone()),
+            level_dbfs: None,
+            sample_rate_hz: Some(48_000),
+            audible: true,
+            playback_device: None,
+            capture_device: None,
+            channel_levels: plan.channel_levels.clone(),
+            channel_bands: plan.channel_bands.clone(),
+            sweep_seconds: Some(plan.seconds),
+            repeats: Some(plan.repeats),
+        };
+        tool.measure(&request)
+            .map_err(|error| StageFailure::failed(error.code, error.message))?;
+        // 以下与 daemon 的探针读数路径同口径：回执 -> 文件字节 -> WAV -> 峰值 -> 声压。
+        let receipt = read_tool_receipt(&round_dir)
+            .map_err(|error| StageFailure::failed(error.code, error.message))?;
+        let mut probes = Vec::with_capacity(receipt.captures.len());
+        for capture in &receipt.captures {
+            let bytes = std::fs::read(&capture.path).map_err(|error| {
+                StageFailure::failed(
+                    "E_FAKE_PROBE",
+                    format!("cannot read {}: {error}", capture.path.display()),
+                )
+            })?;
+            if sha256_hex(&bytes) != capture.sha256 {
+                return Err(StageFailure::failed(
+                    "E_FAKE_PROBE",
+                    format!(
+                        "fake capture {} does not hash to the value its receipt declares",
+                        capture.path.display()
+                    ),
+                ));
+            }
+            let wav = khaen_calibration::wav::parse_wav(&bytes).map_err(|error| {
+                StageFailure::failed(
+                    "E_FAKE_PROBE",
+                    format!("{} is not a usable WAV: {error}", capture.path.display()),
+                )
+            })?;
+            let peak = crate::calibration::analysis::clip_evidence(&wav.samples);
+            if peak.peak_dbfs < PROBE_SILENCE_PEAK_DBFS {
+                return Err(StageFailure::failed(
+                    E_LEVEL_SEARCH_IMPOSSIBLE,
+                    format!(
+                        "fake probe capture for channel {} peaks at {:.1} dBFS, below the {:.1} dBFS silence floor",
+                        capture.channel, peak.peak_dbfs, PROBE_SILENCE_PEAK_DBFS
+                    ),
+                ));
+            }
+            probes.push(LevelProbe {
+                channel: capture.channel,
+                level_dbfs: plan.level_for(capture.channel, DEFAULT_MIN_LEVEL_DBFS),
+                spl_peak_db: spl_from_dbfs(peak.peak_dbfs, UMIK_SENS_FACTOR_DB),
+            });
+        }
+        probes.sort_by_key(|probe| probe.channel);
+        let mut seen: Vec<u32> = probes.iter().map(|probe| probe.channel).collect();
+        let mut planned = channels;
+        seen.sort_unstable();
+        planned.sort_unstable();
+        if seen != planned {
+            return Err(StageFailure::failed(
+                "E_FAKE_PROBE",
+                format!("fake probe captured channels {seen:?} but the round drove {planned:?}"),
+            ));
+        }
+        Ok(ProbeRoundResult {
+            probes,
+            elapsed_seconds: 0.0,
+        })
+    }
+
+    /// 闭环配置：与生产的 level_search_config 同口径（起点 = 最低允许电平，不是声压预测）。
+    fn fake_chain_search_config(target_spl_db: f64, start_offset_db: f64) -> LevelSearchConfig {
+        LevelSearchConfig {
+            target_spl_db,
+            tolerance_db: DEFAULT_TOLERANCE_DB,
+            max_rounds: LEVEL_SEARCH_MAX_ROUNDS,
+            start_offset_db,
+            max_step_db: LEVEL_SEARCH_MAX_STEP_DB,
+            min_level_dbfs: DEFAULT_MIN_LEVEL_DBFS,
+            max_level_dbfs: DEFAULT_MAX_LEVEL_DBFS,
+        }
+    }
+
+    /// T386 常数是**假的**，但口径必须锁住：FAKE_CHAIN_GAIN_DB 让默认起点 -60 dBFS
+    /// 正好落在默认目标 80 dB SPL 上（闭环能收敛的唯一来源），且峰值仍在 PCM 可表示范围内。
+    #[test]
+    fn the_fake_chain_gain_puts_the_default_target_at_the_default_start_level() {
+        assert!(
+            (FAKE_CHAIN_GAIN_DB - 27.811).abs() < 1e-9,
+            "假链路常数变了：{FAKE_CHAIN_GAIN_DB}"
+        );
+        let peak_dbfs = DEFAULT_MIN_LEVEL_DBFS + FAKE_CHAIN_GAIN_DB;
+        let spl = spl_from_dbfs(peak_dbfs, UMIK_SENS_FACTOR_DB);
+        assert!(
+            (spl - DEFAULT_TARGET_SPL_DB).abs() < 1e-9,
+            "默认起点 {DEFAULT_MIN_LEVEL_DBFS} dBFS 必须正好是 {DEFAULT_TARGET_SPL_DB} dB SPL：{spl}"
+        );
+        assert!(
+            peak_dbfs < 0.0,
+            "默认起点的峰值必须仍在 PCM 可表示范围内：{peak_dbfs}"
+        );
+        // 通道偏差全部 <= 0：正偏差会把默认目标推到下限以下（闭环会如实判 Impossible）。
+        for (channel, offset_db) in FAKE_CHANNEL_OFFSETS_DB {
+            assert!(
+                offset_db <= 0.0,
+                "通道 {channel} 的正偏差会把默认目标推到下限以下：{offset_db}"
+            );
+        }
+    }
+
+    /// T386 ①：闭环真的在 fake 下收敛——2 通道、目标 80 dB SPL、起点 -60 dBFS、容差 1 dB、
+    /// 6 轮上限；两通道的假偏差不同，所以必须落在**不同**的 final 电平上（逐通道配平）。
+    #[test]
+    fn the_closed_loop_converges_against_the_linear_fake_backend() {
+        let root = temp_dir("fake-closed-loop");
+        let probe_root = root.join("probe");
+        let tool = FakeMeasure::new();
+        let config = fake_chain_search_config(DEFAULT_TARGET_SPL_DB, DEFAULT_MIN_LEVEL_DBFS);
+        let mut plans: Vec<ProbeRoundPlan> = Vec::new();
+        let outcome = run_level_search(
+            &config,
+            &[0, 1],
+            &[],
+            MeasureProbeSpec::default(),
+            |plan| {
+                plans.push(plan.clone());
+                fake_probe_round(&tool, &probe_root, plan)
+            },
+            |_round| Ok(()),
+        );
+        assert!(outcome.failure.is_none(), "{:?}", outcome.failure);
+        assert!(outcome.run.converged, "{:?}", outcome.run.rounds);
+        assert!(
+            outcome.run.rounds.len() <= LEVEL_SEARCH_MAX_ROUNDS as usize,
+            "{:?}",
+            outcome.run.rounds
+        );
+        // 首轮就是默认起点（下限电平），探针是短扫频 1 s x 1 遍。
+        assert_eq!(
+            plans[0].channel_levels,
+            vec![(0, DEFAULT_MIN_LEVEL_DBFS), (1, DEFAULT_MIN_LEVEL_DBFS)]
+        );
+        assert_eq!(plans[0].seconds, MeasureProbeSpec::default().seconds);
+        assert_eq!(plans[0].repeats, MeasureProbeSpec::default().repeats);
+        assert_eq!(outcome.run.rounds[0].status, RoundStatus::Continue);
+        // 两通道的假偏差不同 -> final 电平不同。
+        let final_levels = &outcome.run.final_levels;
+        assert_eq!(final_levels.len(), 2, "{final_levels:?}");
+        // 24-bit PCM 量化让实测 SPL 有 ~1e-5 dB 的抖动，所以按 0.001 dB 断言（语义不变）。
+        assert!(
+            (final_levels[0].1 - DEFAULT_MIN_LEVEL_DBFS).abs() < 1e-3,
+            "{final_levels:?}"
+        );
+        let expected_second = DEFAULT_MIN_LEVEL_DBFS - fake_channel_offset_db(1);
+        assert!(
+            (final_levels[1].1 - expected_second).abs() < 1e-3,
+            "{final_levels:?} 期望 ch1 收敛到 {expected_second} dBFS"
+        );
+        assert!(
+            final_levels[0].1 < final_levels[1].1,
+            "两通道必须收敛到不同电平：{final_levels:?}"
+        );
+        // 最后一轮每通道都在目标容差内（不是把上一轮当收敛）。
+        let last = outcome.run.rounds.last().expect("至少一轮");
+        for probe in &last.probes {
+            assert!(
+                (probe.spl_peak_db - DEFAULT_TARGET_SPL_DB).abs() <= DEFAULT_TOLERANCE_DB,
+                "{last:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// T386 ②：目标不可达仍然 fail-closed——假链路调成 SPL = 电平 + 70 dB，电平顶到上限
+    /// -1 dBFS 还差 11 dB，闭环必须报 E_LEVEL_SEARCH_IMPOSSIBLE，不许把最后一轮当收敛。
+    #[test]
+    fn an_unreachable_target_still_fails_closed_against_the_fake_backend() {
+        let root = temp_dir("fake-unreachable");
+        let probe_root = root.join("probe");
+        // 假链路增益：让 spl_from_dbfs(电平 + gain) = 电平 + 70 dB。
+        let chain_gain_db = 70.0 - SPL_OFFSET_DB - UMIK_SENS_FACTOR_DB;
+        let tool = FakeMeasure::new().with_chain_gain_db(chain_gain_db);
+        // 起点 -20 dBFS：每一轮的峰值都远高于 -70 dBFS 静音门（失败原因是"不可达"而不是"没声"）。
+        let config = fake_chain_search_config(DEFAULT_TARGET_SPL_DB, -20.0);
+        let outcome = run_level_search(
+            &config,
+            &[1],
+            &[],
+            MeasureProbeSpec::default(),
+            |plan| fake_probe_round(&tool, &probe_root, plan),
+            |_round| Ok(()),
+        );
+        assert!(!outcome.run.converged, "{:?}", outcome.run.rounds);
+        assert!(
+            outcome.run.final_levels.is_empty(),
+            "没收敛就没有 final_levels：{:?}",
+            outcome.run.final_levels
+        );
+        let failure = outcome.failure.expect("目标不可达必须失败");
+        assert_eq!(
+            failure.code, E_LEVEL_SEARCH_IMPOSSIBLE,
+            "{}",
+            failure.message
+        );
+        let last_level = outcome.run.rounds.last().expect("至少一轮").probes[0].level_dbfs;
+        assert!(
+            (last_level - DEFAULT_MAX_LEVEL_DBFS).abs() < 1e-6,
+            "最后一轮电平 {last_level} dBFS 应顶到上限 {DEFAULT_MAX_LEVEL_DBFS}"
+        );
+        for round in &outcome.run.rounds {
+            let probe = &round.probes[0];
+            assert!(
+                probe.spl_peak_db < DEFAULT_TARGET_SPL_DB - DEFAULT_TOLERANCE_DB,
+                "{round:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// T386 ③：回执的逐采集 level_dbfs / sweep 如实反映**收到的**请求（逐通道电平 + 探针形状），
+    /// 且 WAV 峰值 = 请求电平 + 假链路增益 + 该通道偏差，读回声压 = 电平 + 140 + 偏差。
+    #[test]
+    fn the_fake_receipt_reports_the_requested_per_channel_levels_and_probe_shape() {
+        let root = temp_dir("fake-receipt-levels");
+        let tool = FakeMeasure::new();
+        let request = MeasureRequest {
+            project: "e2e-receipt".to_string(),
+            measurement_dir: root.clone(),
+            channels: Some(vec![0, 7]),
+            level_dbfs: None,
+            sample_rate_hz: Some(48_000),
+            audible: true,
+            playback_device: None,
+            capture_device: None,
+            channel_levels: vec![(0, -40.0), (7, -52.375)],
+            channel_bands: vec![(7, 20.0, 200.0)],
+            sweep_seconds: Some(1.0),
+            repeats: Some(1),
+        };
+        tool.measure(&request).expect("fake measure");
+        let receipt = read_tool_receipt(&root).expect("fake receipt 必须合法");
+        assert_eq!(receipt.captures.len(), 2, "{receipt:?}");
+        let captures = receipt.raw["captures"].as_array().expect("captures");
+        assert_eq!(captures.len(), 2, "{captures:?}");
+        for (capture, (channel, requested_level)) in
+            captures.iter().zip([(0u32, -40.0), (7u32, -52.375)])
+        {
+            assert_eq!(capture["channel"], json!(channel));
+            assert_eq!(
+                capture["level_dbfs"],
+                json!(requested_level),
+                "逐采集 level_dbfs 必须等于请求电平：{capture}"
+            );
+            let sweep = &capture["sweep"];
+            assert_eq!(sweep["seconds"], json!(1.0), "{capture}");
+            assert_eq!(sweep["repeats"], json!(1), "{capture}");
+            if channel == 7 {
+                assert_eq!(sweep["start_hz"], json!(20.0), "{capture}");
+                assert_eq!(sweep["end_hz"], json!(200.0), "{capture}");
+            } else {
+                assert!(
+                    sweep.get("start_hz").is_none(),
+                    "ch0 没有带限请求，不许编：{capture}"
+                );
+            }
+            let path = capture["path"].as_str().expect("capture path");
+            let bytes = std::fs::read(path).expect("wav bytes");
+            let wav = khaen_calibration::wav::parse_wav(&bytes).expect("wav");
+            let peak = crate::calibration::analysis::clip_evidence(&wav.samples).peak_dbfs;
+            let offset_db = fake_channel_offset_db(channel);
+            let expected_peak = requested_level + offset_db + FAKE_CHAIN_GAIN_DB;
+            assert!(
+                (peak - expected_peak).abs() < 1e-3,
+                "ch{channel} 峰值 {peak} != {expected_peak}"
+            );
+            let spl = spl_from_dbfs(peak, UMIK_SENS_FACTOR_DB);
+            let expected_spl = requested_level + 140.0 + offset_db;
+            assert!(
+                (spl - expected_spl).abs() < 1e-3,
+                "ch{channel} 声压 {spl} != {expected_spl}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// T386 ④：默认请求（没给 target/levels、也没给扫频形状）的回执形状与改动前**逐键一致**：
+    /// 顶层 8 个键、每条采集 8 个键，没有凭空多出来的 level_dbfs / sweep。
+    #[test]
+    fn the_default_request_keeps_the_receipt_shape_unchanged() {
+        let root = temp_dir("fake-default-shape");
+        let tool = FakeMeasure::new();
+        let mut request = request();
+        request.measurement_dir = root.clone();
+        request.channels = Some(vec![0, 2]);
+        tool.measure(&request).expect("fake measure");
+        let receipt = read_tool_receipt(&root).expect("fake receipt 必须合法");
+        let raw = receipt.raw.as_object().expect("receipt object");
+        let mut keys: Vec<&str> = raw.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "audible",
+                "captures",
+                "project",
+                "recorded_unix",
+                "sample_rate_hz",
+                "schema",
+                "tool",
+                "tool_version",
+            ],
+            "{raw:?}"
+        );
+        let captures = raw["captures"].as_array().expect("captures");
+        assert_eq!(captures.len(), 2, "{captures:?}");
+        for capture in captures {
+            let capture = capture.as_object().expect("capture object");
+            let mut keys: Vec<&str> = capture.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                [
+                    "bytes",
+                    "channel",
+                    "channels",
+                    "frames",
+                    "path",
+                    "recorded_unix",
+                    "sample_rate_hz",
+                    "sha256",
+                ],
+                "{capture:?}"
+            );
+            // 回执仍逐字段与文件真实字节一致（峰值改成随电平变，这条不变）。
+            let path = capture["path"].as_str().expect("path");
+            let bytes = std::fs::read(path).expect("wav bytes");
+            assert_eq!(capture["sha256"], json!(sha256_hex(&bytes)));
+            assert_eq!(capture["bytes"], json!(bytes.len()));
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 }
