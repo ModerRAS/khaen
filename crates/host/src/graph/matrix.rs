@@ -67,6 +67,39 @@
 //! 因此本段在两条 `KernelPath` 下都是同一套标量实现（`KernelChoice` 只影响 crossover）；
 //! `PlanGraph::kernel_dispatch` 上报的是**图实际接的内核**，不会因为本段没接 SIMD 而虚报。
 //!
+//! # δ 快速路径（D-1：对角 δ 格不再当卷积算）
+//!
+//! MIMO 矩阵里"时间对齐的直达声"占绝大多数格子：这些格子的系数是**单抽头**单位脉冲（δ），
+//! 只有一个非零系数 `a` 在抽头 `d`。改动前只有**整格全零**被跳过，δ 格仍然逐样本做
+//! `taps` 次乘加 —— 审计实测（`HANDOFF/20261212-dsp-engine-audit/REPORT.md`）主矩阵
+//! 5 条 δ@4080 吃掉 62.7% 的块预算，而这 62.7% 里几乎全是浪费。
+//!
+//! 现在在**编译期**（[`MatrixStage::compile`] -> `classify_cell`）把每格判成
+//! [`CellKernel`] 之一，运行期只查表：
+//!
+//! ~~~text
+//! Silent          整格全 0            -> 跳过
+//! DeltaUnity{a=1} out[n] += x[n - d]  -> 下标偏移 + 加（连乘法都省）
+//! Delta{a, d}     out[n] += a * x[n - d]
+//! Fir             一般 FIR           -> 原有的逐样本卷积
+//! ~~~
+//!
+//! δ 判定口径：绝对值最大的抽头当主抽头 `d`（`a = coeffs[d]`，要求 `a != 0`），其余抽头
+//! 绝对值全部 `<= DELTA_TAIL_MAX_ABS`（1e-12）。**不是精确 0**：design / fork 出来的系数常带
+//! 1e-16 级尾数，精确判定会把真 δ 格漏掉（代价是整块 4081-tap 卷积）；阈值的选择与代价写在
+//! 常量注释里。
+//!
+//! **数值语义**：主抽头以外的抽头恰好为 0 时（本仓库 design 产物的实际形态），δ 快路径与逐
+//! 样本卷积**逐位相同**——卷积里那些 `0.0 * v` 只会往累加器里加 `±0.0`，而输出平面在每格
+//! 累加前是 `+0.0`（`+0.0 + (±0.0) == +0.0`），所以尾抽头的符号零不会泄漏到输出；单元测试
+//! `delta_cells_match_convolution_bit_exactly` 用 `to_bits()` 钉死。尾抽头是非零但
+//! `<= 1e-12` 时（fork 残留形态）两条路径的偏差 `<= 1e-12 × Σ|x|`（1 量级信号上 < 1 ULP），
+//! 这是阈值本身的定义，测试 `tiny_tail_delta_deviation_is_bounded` 给出实测上界。
+//!
+//! 跨块：`d` 大于块长时 `x[n - d]` 取本格历史（`hist[t] = x[block_start - 1 - t]`，与卷积
+//! 路径同一套缓冲 / 同一套更新规则，只是 δ 格只维护真正会被读到的 `d` 个样本）；`d == 0`
+//! 退化成纯缩放。快路径不分配、不加锁、不 panic、不写日志（RT 路径要求）。
+//!
 //! # T22 边界
 //!
 //! 未实现（留给后续）：系数在块边界的原子切换（方案切换由 host 的 commit 层做整图切换）、
@@ -83,16 +116,85 @@ pub(crate) const RESAMPLE_TAPS_PER_PHASE: usize = 16;
 pub(crate) const RESAMPLE_CUTOFF_NORM: f64 = 0.9;
 /// 矩阵段支持的抽取 / 插值因子上限（超过此值的比例在编译期拒绝）。
 pub(crate) const MAX_MATRIX_RATE_FACTOR: usize = 64;
+/// δ（单抽头）判定阈值：主抽头以外所有抽头的绝对值都 `<= 它`，就把整格当 δ 延迟线。
+///
+/// **为什么不是精确 0**：本仓库的 design / fork 链路把系数从 f64 落到 f32 时会留下 1e-16 级
+/// 尾数（转置、归一化、量化残留），精确判定会把真 δ 格漏成 `taps` 抽头卷积 —— 那正是本次
+/// 要消灭的 62.7% 块预算（`HANDOFF/20261212-dsp-engine-audit/REPORT.md`）。1e-12 远低于 f32
+/// 的相对分辨率（2^-23 ≈ 1.19e-7），也低于任何真实 FIR 抽头的量级：把这种尾数当 0 的输出
+/// 偏差 `<= 1e-12 × Σ|x|`（1 量级信号上不到 1 ULP），所以它不会把有用的滤波器误判成 δ。
+///
+/// 口径是**绝对值**而不是相对值：尾数来自打印 / 量化精度，与主抽头的增益无关。
+const DELTA_TAIL_MAX_ABS: f32 = 1e-12;
+
+/// 单个格子的执行形态：**编译期**（[`MatrixStage::compile`]）判定一次，运行期只查表，
+/// 不比较系数、不分配、不加锁。
+#[derive(Debug, Clone, Copy)]
+enum CellKernel {
+    /// 整格系数全 0（含 `-0.0`）：该格跳过（与改动前的 `silent` 语义一致）。
+    Silent,
+    /// δ 延迟线且增益恰为 1.0：`out[n] += x[n - tap]`（省掉那一次乘法）。
+    DeltaUnity { tap: usize },
+    /// δ 延迟线：`out[n] += gain * x[n - tap]`。
+    Delta { tap: usize, gain: f32 },
+    /// 一般 FIR：逐样本卷积（改动前的实现）。
+    Fir,
+}
 
 /// 单个矩阵格子的 FIR 状态。
 #[derive(Debug)]
 struct MatrixCell {
-    /// 该格子的 taps 抽头系数。
+    /// 该格子的 taps 抽头系数（两条路径都保留原样：便于对拍与诊断；运行期只有 Fir 读它）。
     coeffs: Vec<f32>,
-    /// 卷积历史：`hist[t] = x[block_start - 1 - t]`，长度 `taps - 1`。
+    /// 卷积历史：`hist[t] = x[block_start - 1 - t]`。
+    ///
+    /// 长度按"会被读到的那一段"分配：Fir 格 `taps - 1`；δ 格 `tap`（`tap < taps`，
+    /// 只有块首 `n < tap` 的样本会读历史）；静音格 0。
     hist: Vec<f32>,
-    /// 系数全为 0：该格子跳过。
-    silent: bool,
+    /// 执行形态（编译期判定）。
+    kernel: CellKernel,
+}
+
+impl MatrixCell {
+    /// 该格是否整格全 0（跳过）。
+    fn is_silent(&self) -> bool {
+        matches!(self.kernel, CellKernel::Silent)
+    }
+}
+
+/// 编译期判定一个格子的执行形态（每格只算一次，不进入 RT 路径）。
+fn classify_cell(coeffs: &[f32]) -> CellKernel {
+    // 顺序有意义：全零（含 -0.0）沿用改动前的 silent 语义，先判。
+    if coeffs.iter().all(|coeff| *coeff == 0.0) {
+        return CellKernel::Silent;
+    }
+    // 主抽头 = 绝对值最大的那个；并列时取下标最小的（确定性，与系数排列顺序一致）。
+    // 上面已排除全零格，所以 magnitude 必然 > 0。
+    let mut main_tap = 0usize;
+    let mut magnitude = 0.0f32;
+    for (index, coeff) in coeffs.iter().enumerate() {
+        let abs = coeff.abs();
+        if abs > magnitude {
+            magnitude = abs;
+            main_tap = index;
+        }
+    }
+    let is_delta = coeffs
+        .iter()
+        .enumerate()
+        .all(|(index, coeff)| index == main_tap || coeff.abs() <= DELTA_TAIL_MAX_ABS);
+    if !is_delta {
+        return CellKernel::Fir;
+    }
+    let gain = coeffs[main_tap];
+    if gain == 1.0 {
+        CellKernel::DeltaUnity { tap: main_tap }
+    } else {
+        CellKernel::Delta {
+            tap: main_tap,
+            gain,
+        }
+    }
 }
 
 /// 低速率域状态（仅 `decimation == interpolation == F > 1` 时存在）。
@@ -329,23 +431,26 @@ impl MatrixStage {
         })
     }
 
-    /// 把一段行优先系数切成格子（静音格子不分配历史）。
+    /// 把一段行优先系数切成格子：逐格判定执行形态，并按需分配历史。
+    ///
+    /// 历史长度只分配"会被读到的那一段"：δ 格只读块首 `tap` 个样本（`hist[tap - 1 - n]`），
+    /// 所以 `tap` 就够（`tap < taps`）；Fir 格要全 `taps - 1`；静音格 0。
     fn build_cells(coeffs: &[f32], rows: usize, cols: usize, taps: usize) -> Vec<MatrixCell> {
         let mut cells = Vec::with_capacity(rows * cols);
         for row in 0..rows {
             for col in 0..cols {
                 let base = (row * cols + col) * taps;
                 let cell_coeffs = coeffs[base..base + taps].to_vec();
-                let silent = cell_coeffs.iter().all(|coeff| *coeff == 0.0);
-                let hist = if silent {
-                    Vec::new()
-                } else {
-                    vec![0.0f32; taps - 1]
+                let kernel = classify_cell(&cell_coeffs);
+                let hist_len = match kernel {
+                    CellKernel::Silent => 0,
+                    CellKernel::Delta { tap, .. } | CellKernel::DeltaUnity { tap } => tap,
+                    CellKernel::Fir => taps - 1,
                 };
                 cells.push(MatrixCell {
                     coeffs: cell_coeffs,
-                    hist,
-                    silent,
+                    hist: vec![0.0f32; hist_len],
+                    kernel,
                 });
             }
         }
@@ -499,7 +604,7 @@ impl MatrixStage {
             let mut col = 0;
             while col < cols {
                 let cell = &mut cells[row * cols + col];
-                if !cell.silent {
+                if !cell.is_silent() {
                     let x = &input[col * stride..col * stride + frames];
                     let out = &mut output[row * stride..row * stride + frames];
                     Self::accumulate_cell(cell, x, out, taps, frames);
@@ -546,7 +651,7 @@ impl MatrixStage {
             let mut col = 0;
             while col < cols {
                 let cell = &mut cells[row * cols + col];
-                if !cell.silent {
+                if !cell.is_silent() {
                     let source = &low.low_in[col * stride_low..col * stride_low + low_frames];
                     let target = &mut low.low_out[row * stride_low..row * stride_low + low_frames];
                     Self::accumulate_cell(cell, source, target, taps, low_frames);
@@ -576,8 +681,83 @@ impl MatrixStage {
         }
     }
 
-    /// 把一个格子的 FIR 累加进输出平面（固定 tap 升序，历史跨块保留）。
+    /// 把一个格子的贡献累加进输出平面：静音格跳过，δ 格走快速路径，其余走逐样本卷积。
     fn accumulate_cell(
+        cell: &mut MatrixCell,
+        x: &[f32],
+        out: &mut [f32],
+        taps: usize,
+        frames: usize,
+    ) {
+        match cell.kernel {
+            CellKernel::Silent => {}
+            CellKernel::DeltaUnity { tap } => {
+                Self::accumulate_delta_unity(cell, tap, x, out, frames);
+            }
+            CellKernel::Delta { tap, gain } => {
+                Self::accumulate_delta(cell, tap, gain, x, out, frames);
+            }
+            CellKernel::Fir => Self::accumulate_fir(cell, x, out, taps, frames),
+        }
+    }
+
+    /// δ 快路径：`out[n] += gain * x[n - tap]`（`tap == 0` 退化成纯缩放）。
+    ///
+    /// 块首 `tap` 个样本的 `x[n - tap]` 落在上一块的历史里（`hist[tap - 1 - n]`，历史是
+    /// 从旧到新反向存的），其余直接取块内 `x` 的下标偏移。两段都是顺序读 + 标量乘，
+    /// 无分配、无锁、无分支。
+    fn accumulate_delta(
+        cell: &mut MatrixCell,
+        tap: usize,
+        gain: f32,
+        x: &[f32],
+        out: &mut [f32],
+        frames: usize,
+    ) {
+        let from_hist = tap.min(frames);
+        for (target, source) in out[..from_hist]
+            .iter_mut()
+            .zip(cell.hist[tap - from_hist..tap].iter().rev())
+        {
+            *target += gain * source;
+        }
+        for (target, source) in out[from_hist..frames]
+            .iter_mut()
+            .zip(x[..frames - from_hist].iter())
+        {
+            *target += gain * source;
+        }
+        shift_history(&mut cell.hist, x, frames);
+    }
+
+    /// δ 且增益恰为 1.0：`out[n] += x[n - tap]`（连那一次乘法都省）。
+    ///
+    /// 数值上等价：`1.0 * v` 与 `v` 逐位相同（含 ±0 与 ±inf），所以这条路径同样与卷积逐位相同。
+    fn accumulate_delta_unity(
+        cell: &mut MatrixCell,
+        tap: usize,
+        x: &[f32],
+        out: &mut [f32],
+        frames: usize,
+    ) {
+        let from_hist = tap.min(frames);
+        for (target, source) in out[..from_hist]
+            .iter_mut()
+            .zip(cell.hist[tap - from_hist..tap].iter().rev())
+        {
+            *target += *source;
+        }
+        for (target, source) in out[from_hist..frames]
+            .iter_mut()
+            .zip(x[..frames - from_hist].iter())
+        {
+            *target += *source;
+        }
+        shift_history(&mut cell.hist, x, frames);
+    }
+
+    /// 一般 FIR：逐样本卷积（tap 升序累加，历史跨块保留）。实现与改动前逐位相同。
+    fn accumulate_fir(
         cell: &mut MatrixCell,
         x: &[f32],
         out: &mut [f32],
@@ -600,16 +780,7 @@ impl MatrixStage {
             out[frame] += acc;
             frame += 1;
         }
-        // 历史更新：hist[t] = x[frames - 1 - t]，不足部分沿用旧历史（从后往前写）。
-        let mut index = taps - 1;
-        while index > 0 {
-            index -= 1;
-            cell.hist[index] = if frames > index {
-                x[frames - 1 - index]
-            } else {
-                cell.hist[index - frames]
-            };
-        }
+        shift_history(&mut cell.hist, x, frames);
     }
 
     /// 估算 matrix 段的延迟（全采样率样本）：重采样滤波器群延迟 + 矩阵 FIR 群延迟。
@@ -663,6 +834,28 @@ impl MatrixStage {
     }
 }
 
+/// 卷积历史滚动：`hist[t] = x[frames - 1 - t]`，比本块更旧的样本沿 `frames` 往下标大的方向平移。
+///
+/// `hist.len()` 就是这一格要维护的样本数（Fir 格 `taps - 1`，δ 格 `tap`）。旧值要搬到
+/// 更高的下标，所以先整体右移（`copy_within` 处理重叠），再用本块样本填最前面的一段；
+/// 目标下标全部严格大于源下标，所以不存在读写冲突。
+fn shift_history(hist: &mut [f32], x: &[f32], frames: usize) {
+    let limit = hist.len();
+    if limit == 0 {
+        return;
+    }
+    if frames >= limit {
+        for (slot, sample) in hist.iter_mut().zip(x[frames - limit..frames].iter().rev()) {
+            *slot = *sample;
+        }
+    } else {
+        hist.copy_within(..limit - frames, frames);
+        for (slot, sample) in hist[..frames].iter_mut().zip(x[..frames].iter().rev()) {
+            *slot = *sample;
+        }
+    }
+}
+
 /// `chunk_frames % factor == 0`。
 ///
 /// workspace MSRV 1.80：`usize::is_multiple_of` 自 1.87 才稳定，这里保持取模写法并
@@ -678,5 +871,580 @@ fn round_samples(value: f64) -> u64 {
         0
     } else {
         value.round() as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! δ 快速路径（D-1）的验收测试。
+    //!
+    //! 目标是"**逐位相同**"，所以参考实现是改动前 `accumulate_cell` 的**原样抄写**（不共享新
+    //! 代码路径），比较用 `f32::to_bits`。
+
+    use khaen_core::plan::MatrixSection;
+
+    use super::*;
+
+    /// 与部署配置一致的块长（48 kHz / 128 帧 = 2.667 ms 预算）。
+    const FRAMES: usize = 128;
+    /// 部署方案主矩阵的 δ 抽头下标（4080 样本 ≈ 85 ms @ 48 kHz）。
+    const DEPLOYED_DELTA_TAP: usize = 4080;
+
+    // -----------------------------------------------------------------------
+    // 信号 / 块工具
+    // -----------------------------------------------------------------------
+
+    /// 确定性伪随机信号：值域 (-1, 1)，与 `tests/graph_matrix_3k.rs` 同一 LCG（跨平台一致）。
+    fn signal(samples: usize, seed: u32) -> Vec<f32> {
+        let mut state = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let mut out = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let unit = (state >> 8) as f32 / (1u32 << 24) as f32;
+            out.push(unit * 2.0 - 1.0);
+        }
+        out
+    }
+
+    /// 往信号里掺精确 `0.0`：验证"尾抽头的符号零不泄漏到输出"这条位级边界。
+    fn sprinkle_zeros(mut samples: Vec<f32>) -> Vec<f32> {
+        for (index, value) in samples.iter_mut().enumerate() {
+            if index % 7 == 3 {
+                *value = 0.0;
+            }
+        }
+        samples
+    }
+
+    /// 把每条 lane 的整段信号切成 `frames` 帧一块的平面布局（`lane * frames + frame`）。
+    fn planar_blocks(signals: &[Vec<f32>], frames: usize) -> Vec<Vec<f32>> {
+        let lanes = signals.len();
+        let blocks = signals.first().map_or(0, |data| data.len() / frames);
+        (0..blocks)
+            .map(|block| {
+                let mut out = vec![0.0f32; lanes * frames];
+                for (lane, data) in signals.iter().enumerate() {
+                    out[lane * frames..lane * frames + frames]
+                        .copy_from_slice(&data[block * frames..block * frames + frames]);
+                }
+                out
+            })
+            .collect()
+    }
+
+    /// 按固定块长把一段块喂给矩阵段，返回每块的输出平面。
+    fn run_blocks(
+        stage: &mut MatrixStage,
+        rows: usize,
+        frames: usize,
+        blocks: &[Vec<f32>],
+    ) -> Vec<Vec<f32>> {
+        blocks
+            .iter()
+            .map(|block| {
+                let mut out = vec![0.0f32; rows * frames];
+                stage.process(block, &mut out, frames, frames);
+                out
+            })
+            .collect()
+    }
+
+    /// 逐位比较（`to_bits`：+0.0 / -0.0 与 NaN 都按位算）。
+    fn assert_bits_equal(actual: &[f32], expected: &[f32], what: &str) {
+        assert_eq!(actual.len(), expected.len(), "{what}: 长度不同");
+        for (index, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                e.to_bits(),
+                "{what}: 样本 {index} 位模式不同（{a} vs {e}）"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 改动前的实现（参考基准，别优化它）
+    // -----------------------------------------------------------------------
+
+    /// 改动前 `accumulate_cell` 的格子状态。
+    struct ReferenceCell {
+        coeffs: Vec<f32>,
+        hist: Vec<f32>,
+    }
+
+    /// 改动前的逐样本卷积 + 历史更新（从 git HEAD 的实现原样抄写）。
+    fn reference_accumulate(
+        cell: &mut ReferenceCell,
+        x: &[f32],
+        out: &mut [f32],
+        taps: usize,
+        frames: usize,
+    ) {
+        let mut frame = 0;
+        while frame < frames {
+            let mut acc = cell.coeffs[0] * x[frame];
+            let mut tap = 1;
+            while tap < taps {
+                let value = if tap <= frame {
+                    x[frame - tap]
+                } else {
+                    cell.hist[tap - 1 - frame]
+                };
+                acc += cell.coeffs[tap] * value;
+                tap += 1;
+            }
+            out[frame] += acc;
+            frame += 1;
+        }
+        let mut index = taps - 1;
+        while index > 0 {
+            index -= 1;
+            cell.hist[index] = if frames > index {
+                x[frames - 1 - index]
+            } else {
+                cell.hist[index - frames]
+            };
+        }
+    }
+
+    /// 参考矩阵：与改动前相同的跳过规则（整格全 0 才跳过），其余逐样本卷积。
+    fn reference_run(
+        coeffs: &[f32],
+        rows: usize,
+        cols: usize,
+        taps: usize,
+        blocks: &[Vec<f32>],
+        frames: usize,
+    ) -> Vec<Vec<f32>> {
+        let mut cells: Vec<ReferenceCell> = (0..rows * cols)
+            .map(|index| {
+                let base = index * taps;
+                ReferenceCell {
+                    coeffs: coeffs[base..base + taps].to_vec(),
+                    hist: vec![0.0f32; taps - 1],
+                }
+            })
+            .collect();
+        blocks
+            .iter()
+            .map(|block| {
+                let mut out = vec![0.0f32; rows * frames];
+                for row in 0..rows {
+                    for col in 0..cols {
+                        let cell = &mut cells[row * cols + col];
+                        if cell.coeffs.iter().all(|coeff| *coeff == 0.0) {
+                            continue;
+                        }
+                        reference_accumulate(
+                            cell,
+                            &block[col * frames..col * frames + frames],
+                            &mut out[row * frames..row * frames + frames],
+                            taps,
+                            frames,
+                        );
+                    }
+                }
+                out
+            })
+            .collect()
+    }
+
+    /// 编译一个 matrix 段（`chunk_frames` 取测试块长）。
+    fn compile_stage(
+        section: &MatrixSection,
+        rows: usize,
+        cols: usize,
+        frames: usize,
+    ) -> MatrixStage {
+        MatrixStage::compile(section, cols, rows, frames).expect("compile matrix stage")
+    }
+
+    // -------------------------------------------------------------------
+    // δ 格：与逐样本卷积逐位相同
+    // -------------------------------------------------------------------
+
+    /// δ 格（单抽头）必须与改动前的逐样本卷积**逐位相同**：a = 1 / 0.5 / -1，d = 0 / 1 / 7 / 4080。
+    ///
+    /// 4080 那一档跑 34 块（4352 样本）> 4080，信号真正跨过延迟，覆盖"d 跨块"的历史分支；
+    /// 纯缩放档（taps = 1、d = 0）覆盖"没有历史"的退化分支。
+    #[test]
+    fn delta_cells_match_convolution_bit_exactly() {
+        let frames = FRAMES;
+        let blocks = 34;
+        // (增益, taps, 抽头下标)
+        let cases: [(f32, usize, usize); 6] = [
+            (1.0, 2, 0),  // 免乘变体（taps = 2 才不会被 identity 判据吃掉）
+            (0.5, 1, 0),  // 纯缩放：没有历史
+            (-1.0, 2, 1), // d = 1：跨块历史的最低一档
+            (1.0, 8, 7),  // d = 7 < frames：块内偏移 + 历史前缀
+            (0.5, DEPLOYED_DELTA_TAP + 1, DEPLOYED_DELTA_TAP), // 部署形态
+            (-1.0, DEPLOYED_DELTA_TAP + 1, DEPLOYED_DELTA_TAP),
+        ];
+        for (gain, taps, tap) in cases {
+            let mut coeffs = vec![0.0f32; taps];
+            coeffs[tap] = gain;
+            let section = MatrixSection::single_band(1, 1, 1, 1, taps as u32, coeffs.clone());
+            for sprinkle in [false, true] {
+                let mut lane = signal(frames * blocks, 0x5EED);
+                if sprinkle {
+                    lane = sprinkle_zeros(lane);
+                }
+                let blocks_data = planar_blocks(&[lane], frames);
+                let mut stage = compile_stage(&section, 1, 1, frames);
+                let actual = run_blocks(&mut stage, 1, frames, &blocks_data);
+                let expected = reference_run(&coeffs, 1, 1, taps, &blocks_data, frames);
+                for (block, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+                    assert_bits_equal(
+                        a,
+                        e,
+                        &format!("δ a={gain} d={tap} taps={taps} 掺零={sprinkle} 块={block}"),
+                    );
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // 判定口径
+    // -------------------------------------------------------------------
+
+    /// δ 判定口径：主抽头 = 绝对值最大者；其余抽头绝对值 `<= 1e-12` 才算 δ；增益 1.0 走免乘变体。
+    ///
+    /// 阈值取 1e-12 而不是精确 0 的理由见 `DELTA_TAIL_MAX_ABS` 的注释（fork 尾数）。
+    #[test]
+    fn delta_classification_threshold_and_unity() {
+        // 精确 δ
+        assert!(matches!(
+            classify_cell(&[0.0, 1.0, 0.0]),
+            CellKernel::DeltaUnity { tap: 1 }
+        ));
+        assert!(matches!(
+            classify_cell(&[0.5, 0.0]),
+            CellKernel::Delta { tap: 0, gain } if gain == 0.5
+        ));
+        // 阈值内（fork 残留的 1e-16 尾数）：仍是 δ，且主抽头不被尾数抢走
+        assert!(matches!(
+            classify_cell(&[1e-16, 0.75, -1e-16]),
+            CellKernel::Delta { tap: 1, gain } if gain == 0.75
+        ));
+        assert!(matches!(
+            classify_cell(&[1e-12, 0.5, 0.0]),
+            CellKernel::Delta { tap: 1, .. }
+        ));
+        // 阈值外：普通 FIR
+        assert!(matches!(classify_cell(&[2e-12, 0.5, 0.0]), CellKernel::Fir));
+        assert!(matches!(classify_cell(&[0.5, 0.25]), CellKernel::Fir));
+        // 整格全零（含 -0.0）保持改动前的 silent 语义
+        assert!(matches!(classify_cell(&[0.0, -0.0]), CellKernel::Silent));
+        // 负增益不是免乘变体
+        assert!(matches!(
+            classify_cell(&[0.0, 0.0, -1.0]),
+            CellKernel::Delta { tap: 2, gain } if gain == -1.0
+        ));
+    }
+
+    /// δ 格的历史只分配 `d` 个样本（Fir 格 `taps - 1`，静音格 0）——构造期一次性分配。
+    #[test]
+    fn delta_cells_allocate_history_by_tap() {
+        let frames = 64;
+        // d = 4080（部署形态）
+        let mut coeffs = vec![0.0f32; DEPLOYED_DELTA_TAP + 1];
+        coeffs[DEPLOYED_DELTA_TAP] = 1.0;
+        let section =
+            MatrixSection::single_band(1, 1, 1, 1, (DEPLOYED_DELTA_TAP + 1) as u32, coeffs);
+        let stage = compile_stage(&section, 1, 1, frames);
+        assert!(matches!(
+            stage.cells[0].kernel,
+            CellKernel::DeltaUnity {
+                tap: DEPLOYED_DELTA_TAP
+            }
+        ));
+        assert_eq!(stage.cells[0].hist.len(), DEPLOYED_DELTA_TAP);
+
+        // d = 0：不需要历史
+        let mut coeffs = vec![0.0f32; 4];
+        coeffs[0] = 0.5;
+        let section = MatrixSection::single_band(1, 1, 1, 1, 4, coeffs);
+        let stage = compile_stage(&section, 1, 1, frames);
+        assert!(matches!(
+            stage.cells[0].kernel,
+            CellKernel::Delta { tap: 0, .. }
+        ));
+        assert_eq!(stage.cells[0].hist.len(), 0);
+
+        // 密集格：taps - 1
+        let section = MatrixSection::single_band(
+            1,
+            1,
+            1,
+            1,
+            6,
+            vec![0.5, 0.25, 0.125, 0.0625, 0.031_25, 0.015_625],
+        );
+        let stage = compile_stage(&section, 1, 1, frames);
+        assert!(matches!(stage.cells[0].kernel, CellKernel::Fir));
+        assert_eq!(stage.cells[0].hist.len(), 5);
+
+        // 静音格：0
+        let section = MatrixSection::single_band(1, 1, 1, 1, 3, vec![0.0; 3]);
+        let stage = compile_stage(&section, 1, 1, frames);
+        assert!(matches!(stage.cells[0].kernel, CellKernel::Silent));
+        assert_eq!(stage.cells[0].hist.len(), 0);
+    }
+
+    // -------------------------------------------------------------------
+    // 非 δ 格：改动前的数值行为逐位不变
+    // -------------------------------------------------------------------
+
+    /// 密集系数格走原路径：与改动前的逐样本卷积**逐位相同**（固定随机系数集回归）。
+    #[test]
+    fn dense_cells_still_match_convolution_bit_exactly() {
+        let frames = 64;
+        let blocks = 20;
+        let rows = 3;
+        let cols = 2;
+        let taps = 17;
+        // 固定随机系数集：seed 固定 → 跨平台确定；随机值不可能落进 δ 判定。
+        let coeffs = signal(rows * cols * taps, 0xD1CE);
+        let section =
+            MatrixSection::single_band(rows as u16, cols as u16, 1, 1, taps as u32, coeffs.clone());
+        let mut stage = compile_stage(&section, rows, cols, frames);
+        assert!(
+            stage
+                .cells
+                .iter()
+                .all(|cell| matches!(cell.kernel, CellKernel::Fir)),
+            "随机密集系数集里出现了非 Fir 格"
+        );
+        let lanes: Vec<Vec<f32>> = (0..cols)
+            .map(|lane| signal(frames * blocks, 0x5EED + lane as u32))
+            .collect();
+        let blocks_data = planar_blocks(&lanes, frames);
+        let actual = run_blocks(&mut stage, rows, frames, &blocks_data);
+        let expected = reference_run(&coeffs, rows, cols, taps, &blocks_data, frames);
+        for (block, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert_bits_equal(a, e, &format!("密集矩阵块={block}"));
+        }
+    }
+
+    /// 混合矩阵：3 个 δ 格（免乘 / 缩放 / 负增益）+ 2 个密集格 + 1 个静音格，结果与卷积逐位相同。
+    #[test]
+    fn mixed_matrix_with_delta_and_dense_cells_matches_convolution() {
+        let frames = 64;
+        let blocks = 12;
+        let rows = 2;
+        let cols = 3;
+        let taps = 9;
+        let mut unit_delta = vec![0.0f32; taps];
+        unit_delta[0] = 1.0;
+        let mut scaled_delta = vec![0.0f32; taps];
+        scaled_delta[4] = 0.5;
+        let mut negative_delta = vec![0.0f32; taps];
+        negative_delta[8] = -1.0;
+        let dense_a = vec![0.25f32, -0.5, 0.125, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let dense_b = vec![0.5f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25];
+        let silent = vec![0.0f32; taps];
+        // 行优先：(0,0) (0,1) (0,2) | (1,0) (1,1) (1,2)
+        let cells: [&[f32]; 6] = [
+            &unit_delta,
+            &scaled_delta,
+            &dense_a,
+            &silent,
+            &negative_delta,
+            &dense_b,
+        ];
+        let mut coeffs = Vec::with_capacity(rows * cols * taps);
+        for cell in cells {
+            coeffs.extend_from_slice(cell);
+        }
+        let section =
+            MatrixSection::single_band(rows as u16, cols as u16, 1, 1, taps as u32, coeffs.clone());
+        let mut stage = compile_stage(&section, rows, cols, frames);
+        // 判定：3 个 δ + 2 个密集 + 1 个静音，一格不差。
+        assert!(matches!(
+            stage.cells[0].kernel,
+            CellKernel::DeltaUnity { tap: 0 }
+        ));
+        assert!(matches!(
+            stage.cells[1].kernel,
+            CellKernel::Delta { tap: 4, gain } if gain == 0.5
+        ));
+        assert!(matches!(stage.cells[2].kernel, CellKernel::Fir));
+        assert!(matches!(stage.cells[3].kernel, CellKernel::Silent));
+        assert!(matches!(
+            stage.cells[4].kernel,
+            CellKernel::Delta { tap: 8, gain } if gain == -1.0
+        ));
+        assert!(matches!(stage.cells[5].kernel, CellKernel::Fir));
+
+        let lanes: Vec<Vec<f32>> = (0..cols)
+            .map(|lane| sprinkle_zeros(signal(frames * blocks, 0xA11CE + lane as u32)))
+            .collect();
+        let blocks_data = planar_blocks(&lanes, frames);
+        let actual = run_blocks(&mut stage, rows, frames, &blocks_data);
+        let expected = reference_run(&coeffs, rows, cols, taps, &blocks_data, frames);
+        for (block, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert_bits_equal(a, e, &format!("混合矩阵块={block}"));
+        }
+    }
+
+    /// 阈值内的非零尾数（fork 残留）：判成 δ，与卷积的偏差有上界（阈值本身的定义）。
+    ///
+    /// 上界 `1e-12 × Σ|尾抽头 × 输入| <= 1e-12 × taps × max|x|`；实测远小于它（尾数只有 1e-16，
+    /// 加进 0.75 量级的累加器时连 1 ULP 都动不了）。
+    #[test]
+    fn tiny_tail_delta_deviation_is_bounded() {
+        let frames = FRAMES;
+        let blocks = 8;
+        let taps = 65;
+        let tap = 5;
+        for tail in [1e-16f32, 1e-13] {
+            let mut coeffs = vec![tail; taps];
+            coeffs[tap] = 0.75;
+            let section = MatrixSection::single_band(1, 1, 1, 1, taps as u32, coeffs.clone());
+            let mut stage = compile_stage(&section, 1, 1, frames);
+            assert!(
+                matches!(stage.cells[0].kernel, CellKernel::Delta { tap: 5, .. }),
+                "尾数 {tail} 应该被判成 δ"
+            );
+            let lane = signal(frames * blocks, 0xF00D);
+            let blocks_data = planar_blocks(&[lane], frames);
+            let actual = run_blocks(&mut stage, 1, frames, &blocks_data);
+            let expected = reference_run(&coeffs, 1, 1, taps, &blocks_data, frames);
+            let mut worst = 0.0f32;
+            for (a, e) in actual.iter().zip(expected.iter()) {
+                for (x, y) in a.iter().zip(e.iter()) {
+                    worst = worst.max((x - y).abs());
+                }
+            }
+            let bound = DELTA_TAIL_MAX_ABS * taps as f32;
+            assert!(
+                worst <= bound,
+                "尾数 {tail} 的偏差 {worst} 超过上界 {bound}"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // 性能证据（#[ignore]：必须 --release 才有意义）
+    // -------------------------------------------------------------------
+
+    /// 每块耗时中位数（跑 `iterations` 次，`Instant` 单块计时；热身请调用方先做）。
+    fn median_block_us(
+        stage: &mut MatrixStage,
+        input: &[f32],
+        output: &mut [f32],
+        frames: usize,
+        iterations: usize,
+    ) -> f64 {
+        let mut samples = Vec::with_capacity(iterations);
+        for _ in 0..iterations {
+            let start = std::time::Instant::now();
+            stage.process(input, output, frames, frames);
+            samples.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        let _ = std::hint::black_box(output[0]);
+        samples.sort_by(f64::total_cmp);
+        samples[iterations / 2]
+    }
+
+    /// D-1 性能证据：5 条 δ@4080 + 0 个密集格的主矩阵，每块耗时"改动前 vs 改动后"。
+    ///
+    /// 运行（**必须 --release**，debug 数字无意义；本机数字，只代表这台机器）：
+    ///
+    /// ~~~text
+    /// cargo test -p khaen-host --release --offline --lib -- --ignored --nocapture bench_delta_cells
+    /// ~~~
+    ///
+    /// "改动前"用**同一形状**、但 δ 判定失败的系数集：同一格再加一个 1e-3 的尾抽头，判定退化成
+    /// `Fir`，于是跑的就是原来那条 4081-tap 逐样本卷积；taps、非零格数、20 个静音格、缓冲长度
+    /// 都与改动前完全一样，所以这是干净的 A/B。
+    #[test]
+    #[ignore = "性能证据：需要 --release 与 --nocapture"]
+    fn bench_delta_cells_against_convolution() {
+        let lanes = 5;
+        let taps = DEPLOYED_DELTA_TAP + 1;
+        let frames = FRAMES;
+        let iterations = 1000;
+        // 48 kHz / 128 帧的块预算（µs）
+        let budget_us = frames as f64 / 48_000.0 * 1e6;
+
+        let mut delta_coeffs = vec![0.0f32; lanes * lanes * taps];
+        let mut conv_coeffs = vec![0.0f32; lanes * lanes * taps];
+        for lane in 0..lanes {
+            let diag = (lane * lanes + lane) * taps;
+            // 部署形态：对角一条 4080 样本的 δ 延迟线
+            delta_coeffs[diag + DEPLOYED_DELTA_TAP] = 1.0;
+            conv_coeffs[diag + DEPLOYED_DELTA_TAP] = 1.0;
+            // 只加一个 1e-3 尾抽头：格、taps 全不变，唯一变化是判定退化成卷积
+            conv_coeffs[diag] = 1e-3;
+        }
+        let lane_signal = signal(frames, 0xBEEF);
+        let mut input = vec![0.0f32; lanes * frames];
+        for chunk in input.chunks_mut(frames) {
+            chunk.copy_from_slice(&lane_signal);
+        }
+        let mut output = vec![0.0f32; lanes * frames];
+
+        let mut delta_stage = compile_stage(
+            &MatrixSection::single_band(
+                lanes as u16,
+                lanes as u16,
+                1,
+                1,
+                taps as u32,
+                delta_coeffs,
+            ),
+            lanes,
+            lanes,
+            frames,
+        );
+        let mut conv_stage = compile_stage(
+            &MatrixSection::single_band(lanes as u16, lanes as u16, 1, 1, taps as u32, conv_coeffs),
+            lanes,
+            lanes,
+            frames,
+        );
+        assert_eq!(
+            delta_stage
+                .cells
+                .iter()
+                .filter(|cell| matches!(cell.kernel, CellKernel::DeltaUnity { .. }))
+                .count(),
+            lanes
+        );
+        assert_eq!(
+            conv_stage
+                .cells
+                .iter()
+                .filter(|cell| matches!(cell.kernel, CellKernel::Fir))
+                .count(),
+            lanes
+        );
+
+        // 热身，把首次访存的缺页成本排除在计量外。
+        let _ = median_block_us(&mut delta_stage, &input, &mut output, frames, 50);
+        let _ = median_block_us(&mut conv_stage, &input, &mut output, frames, 50);
+        let delta_us = median_block_us(&mut delta_stage, &input, &mut output, frames, iterations);
+        let conv_us = median_block_us(&mut conv_stage, &input, &mut output, frames, iterations);
+        let ratio = delta_us / conv_us;
+        let macs = lanes as f64 * taps as f64 * frames as f64;
+
+        println!(
+            "[D-1] 5x5 / taps={taps} / 5 条 δ@{DEPLOYED_DELTA_TAP} / 20 静音格 / 块长 {frames} @ 48 kHz"
+        );
+        println!(
+            "  改动前（逐样本卷积）：p50 = {conv_us:9.1} µs/块 = {:.1}% 预算（{:.3} GMAC/s）",
+            conv_us / budget_us * 100.0,
+            macs / conv_us / 1e3
+        );
+        println!(
+            "  改动后（δ 快路径，a=1）：p50 = {delta_us:9.3} µs/块 = {:.2}% 预算",
+            delta_us / budget_us * 100.0
+        );
+        println!("  δ / 卷积 = {:.4}%（目标 < 1%）", ratio * 100.0);
+        assert!(
+            ratio < 0.01,
+            "δ 快路径 {delta_us} µs 未达到 < 1% 原路径（{conv_us} µs）的目标（比值 {ratio}）"
+        );
     }
 }

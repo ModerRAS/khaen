@@ -1,0 +1,302 @@
+//! D-1 验收（主机级）：对角 δ 格走快速路径后，PlanGraph 层面的数值行为与实时约束。
+//!
+//! 覆盖：
+//! 1. 部署形态（5 x 5、每格 4081 tap、5 条对角 δ@4080）过准入、编译成功，冲激**恰好**在
+//!    第 4080 帧出现，值 = 1.0（逐位，`a = 1` 走免乘变体）；
+//! 2. 缩放档（`a = 0.5`）幅度逐位 = 0.5；
+//! 3. 实时路径零堆分配（计数全局分配器 + thread-local 武装，500 次 `process`）；
+//! 4. 延迟估算未变（`(taps - 1) / 2 = 2040`，D-1 不改数值语义）；
+//! 5. 非 δ 格仍然按原卷积路径工作（同一张图里混一条 2-tap 密集格）。
+//!
+//! 运行：`cargo test -p khaen-host --offline --test matrix_delta_cells`。
+
+#![allow(clippy::needless_range_loop, clippy::missing_const_for_thread_local)]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
+
+use khaen_core::plan::{MatrixSection, Plan, RoutingSection};
+use khaen_host::{AdmissionLimits, EngineConfig, PlanGraph, Processor};
+
+const SAMPLE_RATE: u32 = 48_000;
+const BLOCK_FRAMES: usize = 128;
+/// 部署方案主矩阵的 δ 抽头下标（4080 样本 ≈ 85 ms @ 48 kHz）。
+const DELTA_TAP: usize = 4080;
+
+// ===========================================================================
+// 计数全局分配器（零分配断言）
+// ===========================================================================
+//
+// 与 `tests/graph_matrix_3k.rs` 同一约定：只有被 `MeasureGuard` 武装的当前测试线程的分配才
+// 累加到全局计数；`MEASURE_LOCK` 串行化所有测量窗口，其它测试线程的分配不计入。
+
+static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static TRACKING: Cell<bool> = const { Cell::new(false) };
+}
+
+struct CountingAllocator;
+
+fn note_alloc() {
+    let _ = TRACKING.try_with(|enabled| {
+        if enabled.get() {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+}
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            note_alloc();
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) };
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let out = unsafe { System.realloc(ptr, layout, new_size) };
+        if !out.is_null() {
+            note_alloc();
+        }
+        out
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let out = unsafe { System.alloc_zeroed(layout) };
+        if !out.is_null() {
+            note_alloc();
+        }
+        out
+    }
+}
+
+#[global_allocator]
+static GLOBAL_ALLOCATOR: CountingAllocator = CountingAllocator;
+
+static MEASURE_LOCK: Mutex<()> = Mutex::new(());
+
+struct MeasureGuard {
+    start: usize,
+    thread_id: std::thread::ThreadId,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl MeasureGuard {
+    fn begin() -> Self {
+        let lock = MEASURE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let start = ALLOC_COUNT.load(Ordering::Relaxed);
+        let thread_id = std::thread::current().id();
+        TRACKING.with(|enabled| enabled.set(true));
+        Self {
+            start,
+            thread_id,
+            _lock: lock,
+        }
+    }
+
+    fn end(self) -> usize {
+        TRACKING.with(|enabled| enabled.set(false));
+        assert_eq!(
+            self.thread_id,
+            std::thread::current().id(),
+            "零分配测量窗口跨线程"
+        );
+        ALLOC_COUNT.load(Ordering::Relaxed) - self.start
+    }
+}
+
+// ===========================================================================
+// 方案 / 信号工具
+// ===========================================================================
+
+/// 部署形态的单带满速率矩阵：`lanes x lanes`、每格 `taps` 抽头；`diagonal(i) = (tap, gain)`。
+fn diagonal_delta_matrix(lanes: usize, taps: usize, delta: (usize, f32)) -> MatrixSection {
+    let mut coeffs = vec![0.0f32; lanes * lanes * taps];
+    for lane in 0..lanes {
+        coeffs[(lane * lanes + lane) * taps + delta.0] = delta.1;
+    }
+    MatrixSection::single_band(lanes as u16, lanes as u16, 1, 1, taps as u32, coeffs)
+}
+
+/// 只有矩阵段 + 直通路由的方案。
+fn matrix_only_plan(matrix: MatrixSection, lanes: usize) -> Plan {
+    Plan {
+        block_size: BLOCK_FRAMES as u32,
+        sample_rate: SAMPLE_RATE,
+        content: None,
+        crossover: None,
+        matrix: Some(matrix),
+        protection: None,
+        routing: Some(RoutingSection {
+            dac_channels: lanes as u16,
+            routes: (0..lanes).map(|lane| (lane as u16, lane as u16)).collect(),
+        }),
+    }
+}
+
+fn engine_config(lanes: usize, block_frames: usize) -> EngineConfig {
+    EngineConfig {
+        block_frames,
+        sample_rate: SAMPLE_RATE,
+        input_channels: lanes,
+        output_channels: lanes,
+    }
+}
+
+fn compile(plan: &Plan, lanes: usize) -> PlanGraph {
+    PlanGraph::compile(
+        plan,
+        &engine_config(lanes, BLOCK_FRAMES),
+        &AdmissionLimits::default(),
+    )
+    .expect("compile plan")
+}
+
+/// 冲激输入：第 0 帧只有 `lane` 有 1.0，其余全 0；按块喂给图，返回整个输出流（帧交错）。
+fn run_impulse(mut graph: PlanGraph, lanes: usize, lane: usize, blocks: usize) -> Vec<f32> {
+    let mut output = vec![0.0f32; BLOCK_FRAMES * blocks * lanes];
+    for block in 0..blocks {
+        let mut input = vec![0.0f32; BLOCK_FRAMES * lanes];
+        if block == 0 {
+            input[lane] = 1.0;
+        }
+        let start = block * BLOCK_FRAMES * lanes;
+        graph.process(&input, &mut output[start..start + BLOCK_FRAMES * lanes]);
+    }
+    output
+}
+
+/// 取某条输出 lane 的整段样本（帧交错 -> 平面）。
+fn lane_values(interleaved: &[f32], lanes: usize, lane: usize) -> Vec<f32> {
+    interleaved
+        .iter()
+        .skip(lane)
+        .step_by(lanes)
+        .copied()
+        .collect()
+}
+
+// ===========================================================================
+// 测试
+// ===========================================================================
+
+/// 部署形态：5 条 δ@4080 的 5x5 矩阵，冲激恰好落在第 4080 帧，且其它 lane 一点不漏。
+#[test]
+fn deployed_delta_matrix_impulse_lands_at_4080_exactly() {
+    let lanes = 5;
+    let matrix = diagonal_delta_matrix(lanes, DELTA_TAP + 1, (DELTA_TAP, 1.0));
+    let graph = compile(&matrix_only_plan(matrix, lanes), lanes);
+    // 报告延迟（(taps - 1) / 2）与冲激实测位置不是一回事，这是改动前就存在的问题
+    // （审计 §2「延迟三套数」），D-1 只改执行方式、不改这个估算值。
+    assert_eq!(graph.estimated_latency_samples(), 2040);
+
+    let blocks = 40; // 40 * 128 = 5120 > 4080
+    let output = run_impulse(graph, lanes, 0, blocks);
+    let lane_0 = lane_values(&output, lanes, 0);
+    for (frame, value) in lane_0.iter().enumerate() {
+        if frame == DELTA_TAP {
+            assert_eq!(
+                value.to_bits(),
+                1.0f32.to_bits(),
+                "冲激应恰好落在第 {DELTA_TAP} 帧且值逐位为 1.0（实得 {value}）"
+            );
+        } else {
+            assert_eq!(*value, 0.0, "第 {frame} 帧不该有能量（实得 {value}）");
+        }
+    }
+    // 其它 lane 全程静音（非对角是整格全 0，silent 跳过）。
+    for lane in 1..lanes {
+        let values = lane_values(&output, lanes, lane);
+        assert!(
+            values.iter().all(|value| *value == 0.0),
+            "lane {lane} 不该有漏音"
+        );
+    }
+}
+
+/// 缩放档：对角 `a = 0.5` 的 δ 格，冲激幅度逐位 = 0.5。
+#[test]
+fn scaled_delta_matrix_applies_exact_gain() {
+    let lanes = 2;
+    let matrix = diagonal_delta_matrix(lanes, DELTA_TAP + 1, (DELTA_TAP, 0.5));
+    let graph = compile(&matrix_only_plan(matrix, lanes), lanes);
+    let blocks = 34;
+    let output = run_impulse(graph, lanes, 1, blocks);
+    let lane_1 = lane_values(&output, lanes, 1);
+    for (frame, value) in lane_1.iter().enumerate() {
+        if frame == DELTA_TAP {
+            assert_eq!(
+                value.to_bits(),
+                0.5f32.to_bits(),
+                "缩放档第 {DELTA_TAP} 帧应为逐位 0.5（实得 {value}）"
+            );
+        } else {
+            assert_eq!(*value, 0.0, "第 {frame} 帧不该有能量（实得 {value}）");
+        }
+    }
+}
+
+/// 同一张图里混 δ 格与密集格：两条 lane 各自走对的路径（δ 偏移 / 逐样本卷积）。
+#[test]
+fn mixed_delta_and_dense_lanes_in_one_graph() {
+    let lanes = 2;
+    let taps = 8;
+    let mut coeffs = vec![0.0f32; lanes * lanes * taps];
+    // 行优先：cell(row, col) 的基址 = (row * lanes + col) * taps。
+    // (0,0)：δ，3 样本延迟、单位增益（基址 0）。
+    coeffs[3] = 1.0;
+    // (1,1)：2 抽头密集格，基址 (1 * lanes + 1) * taps（不是 δ：0.25 > 1e-12）。
+    let dense_base = (lanes + 1) * taps;
+    coeffs[dense_base] = 0.5;
+    coeffs[dense_base + 1] = 0.25;
+    let matrix = MatrixSection::single_band(lanes as u16, lanes as u16, 1, 1, taps as u32, coeffs);
+    let graph = compile(&matrix_only_plan(matrix.clone(), lanes), lanes);
+    let blocks = 4;
+
+    // lane 0 的冲激只从 δ 格出来：第 3 帧 = 1.0。
+    let lane_0 = lane_values(&run_impulse(graph, lanes, 0, blocks), lanes, 0);
+    assert_eq!(lane_0[3].to_bits(), 1.0f32.to_bits());
+    assert_eq!(lane_0.iter().sum::<f32>(), 1.0);
+
+    // lane 1 的冲激走密集格：[0.5, 0.25] 的卷积。
+    let graph = compile(&matrix_only_plan(matrix.clone(), lanes), lanes);
+    let lane_1 = lane_values(&run_impulse(graph, lanes, 1, blocks), lanes, 1);
+    assert_eq!(lane_1[0].to_bits(), 0.5f32.to_bits());
+    assert_eq!(lane_1[1].to_bits(), 0.25f32.to_bits());
+    assert_eq!(lane_1.iter().skip(2).sum::<f32>(), 0.0);
+}
+
+/// 实时路径：δ 快路径的 `process` 不做任何堆分配（500 块）。
+#[test]
+fn delta_matrix_process_is_allocation_free() {
+    let lanes = 5;
+    let matrix = diagonal_delta_matrix(lanes, DELTA_TAP + 1, (DELTA_TAP, 1.0));
+    let mut graph = compile(&matrix_only_plan(matrix, lanes), lanes);
+    let mut input = vec![0.0f32; BLOCK_FRAMES * lanes];
+    let mut output = vec![0.0f32; BLOCK_FRAMES * lanes];
+    // 先跑两块热身（首次访存 / 缺页在构造期之外发生，不该算进 RT 稳态）。
+    graph.process(&input, &mut output);
+    graph.process(&input, &mut output);
+    let guard = MeasureGuard::begin();
+    let samples = input.len();
+    for block in 0..500 {
+        // 让每块的输入都不一样（防止编译器把重复块折叠掉）；只改已有缓冲区，不分配。
+        input[block % samples] = if block % 3 == 0 { 0.25 } else { -0.5 };
+        graph.process(&input, &mut output);
+    }
+    let allocations = guard.end();
+    assert_eq!(
+        allocations, 0,
+        "δ 快路径的 RT 路径发生了 {allocations} 次堆分配"
+    );
+}
