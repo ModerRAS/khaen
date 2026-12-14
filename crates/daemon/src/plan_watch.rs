@@ -76,20 +76,55 @@
 //! - `KHAEN_RT_TARGET=process`（进程内引擎）没有“引擎进程重启”这回事，看门狗如实报 unsupported
 //!   并且不发任何控制请求。
 //!
+//! # 引擎重启检测与强制重推（T384，2026-12-14 真机）
+//!
+//! 只比 graph_id 还有一个洞：**rt-host 重启后按 `KHAEN_PLAN` 载入的方案，graph_id 可能与上一次
+//! 完全一样**。2026-12-14 N150 实测：单独 `systemctl restart khaen-rt-host` 之后引擎从同一份
+//! `KHAEN_PLAN` 载入（graph_id 17eca95b… 不变），但停在 fail-closed 的 `RuntimeState::Muted`
+//! （`state=muted, safe=true`，日志每 5 s 打 "safety requires mute"），要等控制面再
+//! prepare+commit 一次才进 running。这时看门狗判 in_sync ⇒ 不下发 ⇒ 引擎一直静音；对用户的表现
+//! 是“重启引擎后没声，得再重启一次 daemon”。
+//!
+//! 所以 in_sync 的判据除了 graph_id，还加一条**引擎身份**判据：每轮记下引擎自报的累计块数
+//! `blocks`（rt-host status 顶层字段），做**单调回退检测**：
+//!
+//! - 本轮 `blocks` < 上轮记录的 `blocks`（进程重启后计数从 0 重新长）⇒ 引擎重启；
+//! - 首次观测（本进程还没记过 `blocks`）且 `blocks` 很小（[FRESH_ENGINE_MS] 以内、或严格为 0）
+//!   ⇒ 引擎刚起；
+//! - 任一成立 ⇒ **即使 graph_id 相同也强制重推一次**（同一份已编译方案，prepare + commit），
+//!   日志写 `engine restarted (blocks reset N->M): forcing a re-push of the same graph`。
+//!
+//! 有界性：重启检测是**边沿触发**（同一个 `blocks` 值不会每轮都算一次重启），检测到的这一代重启
+//! 记在 `pending_restart` 里，**只有重推成功才清掉**——所以 1 s 轮询里引擎静音不跑块（`blocks`
+//! 一直停在 0）也只会推一次；推失败不清，按既有失败计数/指数退避重试（不放弃、也不每轮都打设备）。
+//!
+//! 用户静音态下重推是**安全**的（方案照常换、输出仍然静音），所以不因 `mute=true` 跳过：跳过只会
+//! 让引擎一直停在 fail-closed 的 muted，正是本任务要消灭的状态。
+//!
+//! 为什么不用 `age_ms` 当主判据：rt-host 的 `age_ms` 是“最近一份快照的年龄”，随发布周期在
+//! 0…周期之间来回跳，**不是单调量**；拿它做回退检测会把每个发布周期都当成一次重启（误推会打断
+//! 实时输出）。只有**不报 `blocks` 的旧 rt-host** 才退到兜底证据：控制链路连续断
+//! [LINK_GAP_MIN_MISSES] 轮以上又恢复（引擎进程当时确实不在），`age_ms` 只用来描述恢复后的快照
+//! 有多新；单轮瞬时超时不算（否则控制通道抖一下就会推一次）。
+//!
 //! # 违背信号（后续出现这些做法说明偏离原目的）
 //!
-//! - 引擎 graph 与基准一致时还下发（会打断实时输出）；
+//! - 引擎 graph 与基准一致时还下发（会打断实时输出）——**例外**只有本文上面那条引擎重启强制重推；
 //! - 把失败吞成成功（状态里 in_sync:false 但没人知道），或失败后放弃不再重试；
 //! - 看门狗里出现第二套编译/校验/指纹逻辑；
 //! - 重下发顺手改 model.json / 推 config_version；
-//! - 不看用户编辑/校准测量/重配在飞状态就换图。
+//! - 不看用户编辑/校准测量/重配在飞状态就换图；
+//! - **因为 `mute=true`（用户静音）就跳过重启重推**，或每次轮询都强制重推（没有边沿触发/有界）。
 //!
 //! # 实测 / NOT_RUN
 //!
 //! 单元测试（假引擎，Windows 可跑）：引擎换了 graph ⇒ 自动重下发一次；graph 一致 ⇒ 一次都不下发；
 //! 失败退避；离线退避且不下发；用户编辑在途让位；校准/测试音让位；旧格式方案不推；启动下发失败
-//! 后接管；开关解析。Linux 真机（N150）“systemctl restart khaen-rt-host 后 3 s 内 graph_id 回到
-//! model 编译值”为 **NOT_RUN**（设备只读，任务禁止重启服务）。
+//! 后接管；开关解析；**graph 相同但累计块数回退 ⇒ 强制重推一次且只一次**；**块数单调增长 ⇒ 不推**；
+//! **引擎刚起（blocks=0）⇒ 推一次**；**强制重推失败 ⇒ 记错、退避后仍重试且不超上限**；
+//! **mute=true 时不跳过**；**不报 blocks 的旧 rt-host ⇒ 链路断过又恢复才推**。
+//! Linux 真机（N150）“systemctl restart khaen-rt-host 后 3 s 内 graph_id 回到 model 编译值”与
+//! “重启引擎后不再需要重启 daemon 就能恢复 running”均为 **NOT_RUN**（设备只读，任务禁止重启服务）。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -120,6 +155,16 @@ pub const BACKOFF_CAP_FACTOR: u32 = 30;
 pub const COOLDOWN_FACTOR: u32 = 5;
 /// 离线探测退避上限 = 间隔 × 这个系数（默认 1 s × 15 = 15 s）。
 pub const OFFLINE_CAP_FACTOR: u32 = 15;
+/// 引擎“看起来刚起”的累计运行时长上限（毫秒）：首次观测到 `blocks` 时按它判“新进程”。
+///
+/// 取 3 s：默认 1 s 轮询 + 一次 prepare/commit 往返都在这以内，而“引擎已经跑了一阵子”的现场
+/// （daemon 比引擎晚起几十秒）远超它。折算需要 status 里的运行期格式；格式缺失时只认 `blocks==0`。
+pub const FRESH_ENGINE_MS: u64 = 3_000;
+/// 没有 `blocks` 的旧 rt-host 的兜底判据：控制链路**连续**断这么多轮以上才算“引擎进程不在过”。
+///
+/// 取 2（默认 2 s）：单轮超时是控制通道的正常抖动，不算重启；真 rt-host 重启（systemd 停 + 设备
+/// 重开）通常 ≥ 2 s。只影响不报 `blocks` 的旧版本，新版本一律走累计块数。
+pub const LINK_GAP_MIN_MISSES: u32 = 2;
 /// 还没跑过任何一轮时 /api/status.plan_watch 的 detail。
 pub const NOT_STARTED_DETAIL: &str = "the plan watchdog has not run a check yet: it starts with the daemon and its first tick usually lands within one interval";
 /// 开关关闭时 /api/status.plan_watch 的 detail。
@@ -325,6 +370,10 @@ pub struct WatchStatus {
     /// 引擎当前自报的 graph_id。
     engine_graph_id: Option<String>,
     pushes: u64,
+    /// 本进程检测到的引擎重启次数（累计块数回退/刚起；T384）。
+    engine_restarts: u64,
+    /// 其中“graph 相同、为引擎重启强制重推同一份方案”的次数（T384）。
+    restart_pushes: u64,
     consecutive_failures: u32,
     total_failures: u64,
     last_check_at: Option<String>,
@@ -345,6 +394,8 @@ impl Default for WatchStatus {
             desired_graph_id: None,
             engine_graph_id: None,
             pushes: 0,
+            engine_restarts: 0,
+            restart_pushes: 0,
             consecutive_failures: 0,
             total_failures: 0,
             last_check_at: None,
@@ -411,6 +462,8 @@ impl WatchStatus {
             "desired_graph_id": self.desired_graph_id,
             "engine_graph_id": self.engine_graph_id,
             "pushes": self.pushes,
+            "engine_restarts": self.engine_restarts,
+            "restart_pushes": self.restart_pushes,
             "consecutive_failures": self.consecutive_failures,
             "total_failures": self.total_failures,
             "last_check_at": self.last_check_at,
@@ -436,6 +489,16 @@ pub struct Tick {
     pub line: Option<String>,
 }
 
+/// “引擎看起来是新起的进程”的证据（T384；判据见模块文档）。
+///
+/// 与 graph_id 无关：rt-host 重启后按 `KHAEN_PLAN` 载入的方案 graph_id 可能一模一样，
+/// 累计块数却是从 0 重新长的。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EngineRestart {
+    /// 人读证据（进日志与 /api/status.plan_watch.detail）。
+    evidence: String,
+}
+
 /// 看门狗运行期（线程私有；跨轮的计数与退避状态在这里）。
 #[derive(Debug)]
 pub struct WatchLoop {
@@ -451,6 +514,16 @@ pub struct WatchLoop {
     last_push_graph: Option<String>,
     last_error: Option<String>,
     last_phase: Option<Phase>,
+    /// 上一次看到的引擎累计块数（引擎重启检测；None = 还没看到 / 引擎不报）。
+    last_blocks: Option<u64>,
+    /// 上一段离线持续了几轮（控制链路断过的峰值；不报 blocks 的旧 rt-host 用它做兜底证据）。
+    link_gap_misses: u32,
+    /// 引擎重启代数：每检测到一次**新的**重启 +1；同一代只强制重推一次（T384 的有界性）。
+    restart_generation: u64,
+    /// 检测到、但还没被一次成功下发“服务”掉的引擎重启：成功即清，失败留着按退避重试。
+    pending_restart: Option<EngineRestart>,
+    /// 为引擎重启强制重推且成功的次数（/api/status.plan_watch.restart_pushes）。
+    restart_pushes: u64,
 }
 
 impl WatchLoop {
@@ -467,6 +540,11 @@ impl WatchLoop {
             last_push_graph: None,
             last_error: None,
             last_phase: None,
+            last_blocks: None,
+            link_gap_misses: 0,
+            restart_generation: 0,
+            pending_restart: None,
+            restart_pushes: 0,
         }
     }
 
@@ -504,6 +582,8 @@ impl WatchLoop {
             LinkSnapshot::Unavailable { reason, .. } => {
                 // 引擎离线：不下发、不编译；探测本身按退避减速（恢复后一轮就能发现）。
                 self.offline_misses = self.offline_misses.saturating_add(1);
+                // 断过几轮要留到最后一次观测：不报 blocks 的旧 rt-host 只有这条兜底证据。
+                self.link_gap_misses = self.offline_misses;
                 let wait = offline_wait(&self.config, self.offline_misses);
                 return self.finish(
                     state,
@@ -557,24 +637,37 @@ impl WatchLoop {
             );
         }
 
+        // 引擎身份观测（T384）：累计块数单调回退/刚起 = 引擎进程重启过——graph_id 可能一模一样。
+        self.observe_engine(&status);
+
         let desired = state.applied_plan_graph_id();
+        // 这一轮要不要“graph 相同也强制重推”：只有检测到一次还没被服务掉的引擎重启才为 Some。
+        let mut forced: Option<EngineRestart> = None;
         if let Some(desired) = &desired {
             if engine_graph.as_deref() == Some(desired.as_str()) {
-                self.consecutive_failures = 0;
-                self.cooldown_until = None;
-                self.last_error = None;
-                return self.finish(
-                    state,
-                    now,
-                    Phase::InSync,
-                    Some(true),
-                    engine_graph,
-                    Some(
-                        "the engine reports the graph the daemon last pushed successfully; nothing to do"
-                            .to_string(),
-                    ),
-                    None,
-                );
+                match self.pending_restart.clone() {
+                    Some(restart) => {
+                        // 不判 in_sync：落到下面的下发路径，把同一份方案再 prepare + commit 一次。
+                        forced = Some(restart);
+                    }
+                    None => {
+                        self.consecutive_failures = 0;
+                        self.cooldown_until = None;
+                        self.last_error = None;
+                        return self.finish(
+                            state,
+                            now,
+                            Phase::InSync,
+                            Some(true),
+                            engine_graph,
+                            Some(
+                                "the engine reports the graph the daemon last pushed successfully; nothing to do"
+                                    .to_string(),
+                            ),
+                            None,
+                        );
+                    }
+                }
             }
         }
 
@@ -645,9 +738,26 @@ impl WatchLoop {
                 self.last_push_at = Some(rfc3339_now());
                 self.last_push_graph = Some(graph_id.clone());
                 self.last_error = None;
-                let line = format!(
-                    "re-pushed the plan the engine should run (graph_id {graph_id}): {detail}"
-                );
+                // 这一代引擎重启算“服务过了”：不管这次推是因为 graph 不一致还是重启强制重推，
+                // 同一个引擎重启都不会再触发第二次推（1 s 轮询里 blocks 停在 0 也只推一次）。
+                self.pending_restart = None;
+                let mut detail = detail;
+                let line = match &forced {
+                    Some(restart) => {
+                        self.restart_pushes = self.restart_pushes.saturating_add(1);
+                        detail = format!(
+                            "the engine looks like a freshly started process ({}), so the watchdog re-sent the same plan even though the engine already reported the expected graph: {detail}",
+                            restart.evidence
+                        );
+                        format!(
+                            "engine restarted ({}): forcing a re-push of the same graph (graph_id {graph_id})",
+                            restart.evidence
+                        )
+                    }
+                    None => format!(
+                        "re-pushed the plan the engine should run (graph_id {graph_id}): {detail}"
+                    ),
+                };
                 self.finish_with_line(
                     state,
                     now,
@@ -674,10 +784,17 @@ impl WatchLoop {
                 let wait = backoff_wait(&self.config, self.consecutive_failures);
                 self.cooldown_until = Some(now + wait);
                 self.last_error = Some(detail.clone());
-                let line = format!(
-                    "push attempt {} failed (consecutive failures {}): {detail}",
-                    attempt, self.consecutive_failures
-                );
+                // 失败不清 pending_restart：这一代重启还没被服务，退避后继续重试（不放弃）。
+                let line = match &forced {
+                    Some(restart) => format!(
+                        "push attempt {} failed (consecutive failures {}, forced by an engine restart: {}): {detail}",
+                        attempt, self.consecutive_failures, restart.evidence
+                    ),
+                    None => format!(
+                        "push attempt {} failed (consecutive failures {}): {detail}",
+                        attempt, self.consecutive_failures
+                    ),
+                };
                 self.finish_with_line(
                     state,
                     now,
@@ -689,6 +806,50 @@ impl WatchLoop {
                     Some(line),
                 )
             }
+        }
+    }
+
+    /// 观测一轮引擎身份（T384），发现新的引擎重启就记进 `pending_restart`。
+    ///
+    /// 判据只看**单调回退**，与 `graph_id` 无关：rt-host 重启后从 `KHAEN_PLAN` 载入的方案
+    /// graph_id 可能与上一次完全一样，而累计块数是从 0 重新长的。
+    ///
+    /// - 引擎报 `blocks`：本轮 < 上轮 ⇒ 重启；首次观测就很小（[FRESH_ENGINE_MS] 以内/为 0）⇒ 刚起；
+    /// - 引擎不报 `blocks`（旧 rt-host）：退到“控制链路连续断过 [LINK_GAP_MIN_MISSES] 轮以上又
+    ///   恢复”这条兜底证据，`age_ms` 只用来描述恢复后的快照有多新。
+    ///
+    /// 边沿触发：同一个 `blocks` 值不会每轮都算一次重启（否则 1 s 轮询会反复推）。
+    fn observe_engine(&mut self, status: &Value) {
+        let gap = std::mem::take(&mut self.link_gap_misses);
+        let blocks = status.get("blocks").and_then(Value::as_u64);
+        let restart = match blocks {
+            Some(now) => {
+                let restart = match self.last_blocks {
+                    Some(previous) if now < previous => Some(EngineRestart {
+                        evidence: format!("blocks reset {previous}->{now}"),
+                    }),
+                    None if is_fresh_engine(now, status) => Some(EngineRestart {
+                        evidence: format!("a freshly started engine reported blocks={now}"),
+                    }),
+                    _ => None,
+                };
+                self.last_blocks = Some(now);
+                restart
+            }
+            None => (gap >= LINK_GAP_MIN_MISSES).then(|| EngineRestart {
+                evidence: match status.get("age_ms").and_then(Value::as_u64) {
+                    Some(age) => format!(
+                        "the control link was down for {gap} polls and answers again with a {age} ms old snapshot; this engine reports no block counter"
+                    ),
+                    None => format!(
+                        "the control link was down for {gap} polls and answers again; this engine reports no block counter"
+                    ),
+                },
+            }),
+        };
+        if let Some(restart) = restart {
+            self.restart_generation = self.restart_generation.saturating_add(1);
+            self.pending_restart = Some(restart);
         }
     }
 
@@ -810,6 +971,8 @@ impl WatchLoop {
         status.engine_online = online;
         status.engine_graph_id = engine_graph;
         status.pushes = self.pushes;
+        status.engine_restarts = self.restart_generation;
+        status.restart_pushes = self.restart_pushes;
         status.consecutive_failures = self.consecutive_failures;
         status.total_failures = self.total_failures;
         status.last_check_at = Some(rfc3339_now());
@@ -897,6 +1060,26 @@ fn offline_wait(config: &PlanWatchConfig, misses: u32) -> Duration {
     let shift = misses.saturating_sub(1).min(16);
     let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
     scaled(config.interval(), factor).min(config.offline_cap())
+}
+
+/// 引擎是不是“刚起”：`blocks == 0` 恒真；有运行期格式时按块数折算运行时长 ≤ [FRESH_ENGINE_MS]。
+///
+/// 折算需要 status 里的 `format.block_size`/`format.sample_rate`；拿不到格式时只认 `blocks == 0`
+/// （宁可不判“刚起”，也不拿一个猜出来的块长去误推）。
+fn is_fresh_engine(blocks: u64, status: &Value) -> bool {
+    if blocks == 0 {
+        return true;
+    }
+    let block = status.pointer("/format/block_size").and_then(Value::as_u64);
+    let rate = status
+        .pointer("/format/sample_rate")
+        .and_then(Value::as_u64);
+    match (block, rate) {
+        (Some(block), Some(rate)) if block > 0 && rate > 0 => {
+            blocks.saturating_mul(block).saturating_mul(1_000) / rate <= FRESH_ENGINE_MS
+        }
+        _ => false,
+    }
 }
 
 /// 引擎侧是否正忙（换图会打断它）：重配在飞 / 校准测量中 / 测试音进行中。
@@ -1146,6 +1329,12 @@ mod tests {
         reconfigure_in_flight: bool,
         /// 已生效版本（commit 回执里自增）。
         version: u64,
+        /// 累计块数（rt-host status 顶层 `blocks`；引擎重启检测 T384 的判据）。
+        blocks: u64,
+        /// 是否在 status 里报 `blocks`（false = 模拟不报块数的旧 rt-host）。
+        report_blocks: bool,
+        /// 用户静音（status 的 `mute`/`silent`/`safe_mode`/`runtime_state=muted`）。
+        muted: bool,
     }
 
     impl FakeEngine {
@@ -1163,6 +1352,11 @@ mod tests {
                     test_tone_active: false,
                     reconfigure_in_flight: false,
                     version: 0,
+                    // 默认报一个“已经跑了一阵子”的块数：看门狗首轮看到它不会当成刚起的引擎
+                    // （重启检测的用例自己 set_blocks 改）。
+                    blocks: 10_000,
+                    report_blocks: true,
+                    muted: false,
                 }),
             })
         }
@@ -1181,6 +1375,21 @@ mod tests {
 
         fn set_prepare_ok(&self, ok: bool) {
             self.lock().prepare_ok = ok;
+        }
+
+        /// 引擎自报的累计块数（重启后从 0 重新长；T384 的单调回退判据）。
+        fn set_blocks(&self, blocks: u64) {
+            self.lock().blocks = blocks;
+        }
+
+        /// 让 status 不报 `blocks`（模拟不报块数的旧 rt-host；兜底判据的用例用）。
+        fn set_report_blocks(&self, report: bool) {
+            self.lock().report_blocks = report;
+        }
+
+        /// 用户静音态（status 里 mute/silent/safe_mode=true、runtime_state=muted）。
+        fn set_muted(&self, muted: bool) {
+            self.lock().muted = muted;
         }
 
         fn set_format(&self, sample_rate: u64, block_frames: u64) {
@@ -1249,9 +1458,15 @@ mod tests {
                 Some("status") => Ok(WireReply::Success(json!({
                     "ok": true,
                     "protocol_version": 1,
-                    "runtime_state": "running",
+                    "runtime_state": if state.muted { "muted" } else { "running" },
                     "graph_id": state.engine_graph,
                     "actual_version": state.version,
+                    // T384：累计块数（引擎重启的单调回退判据）；旧 rt-host 不报时是 null。
+                    "blocks": if state.report_blocks { json!(state.blocks) } else { Value::Null },
+                    "mute": state.muted,
+                    "silent": state.muted,
+                    "safe_mode": state.muted,
+                    "age_ms": 42,
                     "format": {
                         "sample_rate": state.sample_rate,
                         "block_size": state.block_frames,
@@ -1784,5 +1999,302 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .contains("has not run a check yet"));
+    }
+
+    // -----------------------------------------------------------------------
+    // T384：引擎重启检测与强制重推（2026-12-14 N150 真机：restart khaen-rt-host 之后
+    // graph_id 不变、引擎停在 fail-closed 的 muted，看门狗判 in_sync 就不再下发）
+    // -----------------------------------------------------------------------
+
+    /// T384 ①：graph_id 一模一样、但引擎累计块数回退（rt-host 重启后从同一份 KHAEN_PLAN 载入）
+    /// ⇒ 仍强制重推一次；同一代重启**只推一次**，之后的轮次只探测。
+    #[test]
+    fn a_restarted_engine_on_the_same_graph_is_repushed_exactly_once() {
+        let engine = FakeEngine::new();
+        let (_dir, state) = state_with_engine("same-graph-restart", &engine, true);
+        let desired = apply_model_at_start(&state);
+        engine.set_blocks(100_000);
+        let prepare_before = engine.count_op("prepare");
+        let commit_before = engine.count_op("commit");
+
+        let mut watch = WatchLoop::new(quick_config());
+        let start = Instant::now();
+        let first = watch.tick(&state, start);
+        assert_eq!(first.phase, Phase::InSync, "{first:?}");
+        assert_eq!(engine.count_op("prepare"), prepare_before);
+
+        // systemctl restart khaen-rt-host：从同一份 KHAEN_PLAN 载入 ⇒ graph_id 不变、块数归零。
+        engine.set_engine_graph(&desired);
+        engine.set_blocks(3);
+        let tick = watch.tick(&state, start + Duration::from_millis(10));
+        assert_eq!(tick.phase, Phase::Pushed, "{tick:?}");
+        let line = tick
+            .line
+            .as_deref()
+            .expect("a forced re-push must be logged");
+        assert!(
+            line.contains("engine restarted (blocks reset 100000->3)"),
+            "{line}"
+        );
+        assert!(
+            line.contains("forcing a re-push of the same graph"),
+            "{line}"
+        );
+        assert_eq!(engine.count_op("prepare"), prepare_before + 1);
+        assert_eq!(engine.count_op("commit"), commit_before + 1);
+        assert_eq!(
+            engine.engine_graph().as_deref(),
+            Some(desired.as_str()),
+            "the engine must still run the same plan"
+        );
+
+        // 同一代重启只推一次：块数没再回退 ⇒ 后续轮次只探测、不下发。
+        let mut now = start + Duration::from_millis(20);
+        for _ in 0..5 {
+            let tick = watch.tick(&state, now);
+            assert_eq!(tick.phase, Phase::InSync, "{tick:?}");
+            now += Duration::from_millis(50);
+        }
+        assert_eq!(engine.count_op("prepare"), prepare_before + 1);
+        assert_eq!(engine.count_op("commit"), commit_before + 1);
+
+        // /api/status 如实报：一致、推过一次、检出一次引擎重启、其中一次是重启强制推。
+        let status = crate::status::aggregate(&state, SystemTime::now());
+        assert_eq!(status["plan_watch"]["in_sync"], json!(true));
+        assert_eq!(status["plan_watch"]["pushes"], json!(1));
+        assert_eq!(status["plan_watch"]["engine_restarts"], json!(1));
+        assert_eq!(status["plan_watch"]["restart_pushes"], json!(1));
+        assert_eq!(status["plan_watch"]["consecutive_failures"], json!(0));
+    }
+
+    /// T384 ②（回归）：graph 一致且累计块数**单调增长** ⇒ 一次都不推（不能打断实时输出）。
+    #[test]
+    fn a_growing_block_counter_on_the_same_graph_is_never_pushed() {
+        let engine = FakeEngine::new();
+        let (_dir, state) = state_with_engine("growing-blocks", &engine, true);
+        let desired = apply_model_at_start(&state);
+        engine.set_blocks(10_000);
+        let prepare_before = engine.count_op("prepare");
+
+        let mut watch = WatchLoop::new(quick_config());
+        let mut now = Instant::now();
+        for blocks in [10_000u64, 10_100, 10_250, 10_400, 11_000, 15_000] {
+            engine.set_blocks(blocks);
+            let tick = watch.tick(&state, now);
+            assert_eq!(tick.phase, Phase::InSync, "blocks={blocks}: {tick:?}");
+            now += Duration::from_millis(50);
+        }
+        assert_eq!(
+            engine.count_op("prepare"),
+            prepare_before,
+            "a growing block counter must never trigger a push"
+        );
+        assert_eq!(engine.engine_graph().as_deref(), Some(desired.as_str()));
+        let status = crate::status::aggregate(&state, SystemTime::now());
+        assert_eq!(status["plan_watch"]["engine_restarts"], json!(0));
+        assert_eq!(status["plan_watch"]["restart_pushes"], json!(0));
+        assert_eq!(status["plan_watch"]["pushes"], json!(0));
+    }
+
+    /// T384 ③：引擎正常启动（累计块数从 0 开始）⇒ 首次观测就强制重推一次；块数随后增长不再推。
+    #[test]
+    fn a_freshly_started_engine_is_repushed_on_first_sight() {
+        let engine = FakeEngine::new();
+        let (_dir, state) = state_with_engine("fresh-engine", &engine, true);
+        let desired = apply_model_at_start(&state);
+        engine.set_blocks(0);
+        let prepare_before = engine.count_op("prepare");
+
+        let mut watch = WatchLoop::new(quick_config());
+        let start = Instant::now();
+        let tick = watch.tick(&state, start);
+        assert_eq!(tick.phase, Phase::Pushed, "{tick:?}");
+        let line = tick
+            .line
+            .as_deref()
+            .expect("a forced re-push must be logged");
+        assert!(
+            line.contains("a freshly started engine reported blocks=0"),
+            "{line}"
+        );
+        assert!(
+            line.contains("forcing a re-push of the same graph"),
+            "{line}"
+        );
+        assert_eq!(engine.count_op("prepare"), prepare_before + 1);
+
+        // 引擎开始跑块：块数增长不是重启，不再推（“刚起”只在首次观测成立）。
+        let mut now = start + Duration::from_millis(20);
+        for blocks in [1u64, 2, 40, 400] {
+            engine.set_blocks(blocks);
+            let tick = watch.tick(&state, now);
+            assert_eq!(tick.phase, Phase::InSync, "blocks={blocks}: {tick:?}");
+            now += Duration::from_millis(50);
+        }
+        assert_eq!(engine.count_op("prepare"), prepare_before + 1);
+        assert_eq!(engine.engine_graph().as_deref(), Some(desired.as_str()));
+        let status = crate::status::aggregate(&state, SystemTime::now());
+        assert_eq!(status["plan_watch"]["engine_restarts"], json!(1));
+        assert_eq!(status["plan_watch"]["restart_pushes"], json!(1));
+    }
+
+    /// T384 ④：强制重推失败 ⇒ 错误如实记录、退避后仍会重试（不放弃），退避不超过上限；
+    /// 引擎恢复接收后推成功，这一代重启才算了结。
+    #[test]
+    fn a_failed_restart_repush_is_retried_after_the_backoff() {
+        let engine = FakeEngine::new();
+        let (_dir, state) = state_with_engine("restart-push-fails", &engine, true);
+        let desired = apply_model_at_start(&state);
+        engine.set_blocks(100_000);
+        // 退避要看得见：这个用例用 10 ms 间隔（退避 10/20/40 ms）。
+        let mut watch =
+            WatchLoop::new(PlanWatchConfig::enabled().with_interval(Duration::from_millis(10)));
+        let start = Instant::now();
+        let first = watch.tick(&state, start);
+        assert_eq!(first.phase, Phase::InSync, "{first:?}");
+
+        // 引擎重启（块数回退）+ 引擎拒收 prepare。
+        engine.set_prepare_ok(false);
+        engine.set_blocks(4);
+        let prepare_before = engine.count_op("prepare");
+        let failed = watch.tick(&state, start + Duration::from_millis(10));
+        assert_eq!(failed.phase, Phase::Failed, "{failed:?}");
+        let line = failed
+            .line
+            .as_deref()
+            .expect("a failed push must be logged");
+        assert!(line.contains("blocks reset 100000->4"), "{line}");
+        assert!(line.contains("admission_rejected"), "{line}");
+        assert!(
+            failed.wait <= watch.config().max_backoff(),
+            "the backoff must stay within its cap: {failed:?}"
+        );
+        assert_eq!(engine.count_op("prepare"), prepare_before + 1);
+        let status = crate::status::aggregate(&state, SystemTime::now());
+        assert_eq!(status["plan_watch"]["consecutive_failures"], json!(1));
+        assert_eq!(status["plan_watch"]["engine_restarts"], json!(1));
+        assert_eq!(status["plan_watch"]["restart_pushes"], json!(0));
+        assert!(status["plan_watch"]["last_error"].is_string());
+
+        // 退避窗口内：只观测，不再打设备。
+        let deferred = watch.tick(&state, start + Duration::from_millis(15));
+        assert_eq!(deferred.phase, Phase::Deferred, "{deferred:?}");
+        assert_eq!(engine.count_op("prepare"), prepare_before + 1);
+
+        // 窗口过了：仍然重试（失败计数继续累加，不放弃）。
+        let again = watch.tick(&state, start + Duration::from_millis(40));
+        assert_eq!(again.phase, Phase::Failed, "{again:?}");
+        assert_eq!(engine.count_op("prepare"), prepare_before + 2);
+        let status = crate::status::aggregate(&state, SystemTime::now());
+        assert_eq!(status["plan_watch"]["consecutive_failures"], json!(2));
+
+        // 引擎恢复接收：下一次重试成功，之后这一代重启不再推。
+        engine.set_prepare_ok(true);
+        let pushed = watch.tick(&state, start + Duration::from_millis(200));
+        assert_eq!(pushed.phase, Phase::Pushed, "{pushed:?}");
+        assert_eq!(engine.engine_graph().as_deref(), Some(desired.as_str()));
+        let tick = watch.tick(&state, start + Duration::from_millis(300));
+        assert_eq!(tick.phase, Phase::InSync, "{tick:?}");
+        let status = crate::status::aggregate(&state, SystemTime::now());
+        assert_eq!(status["plan_watch"]["restart_pushes"], json!(1));
+        assert_eq!(status["plan_watch"]["consecutive_failures"], json!(0));
+    }
+
+    /// T384 ⑤：用户静音态（mute=true / runtime_state=muted）下**不跳过**强制重推——重推是安全的
+    /// （输出仍静音），跳过只会让引擎一直停在 fail-closed 的 muted。
+    #[test]
+    fn a_user_muted_engine_still_gets_the_restart_repush() {
+        let engine = FakeEngine::new();
+        let (_dir, state) = state_with_engine("muted-restart", &engine, true);
+        let desired = apply_model_at_start(&state);
+        engine.set_blocks(50_000);
+        engine.set_muted(true);
+        let prepare_before = engine.count_op("prepare");
+        let commit_before = engine.count_op("commit");
+
+        let mut watch = WatchLoop::new(quick_config());
+        let start = Instant::now();
+        let first = watch.tick(&state, start);
+        assert_eq!(
+            first.phase,
+            Phase::InSync,
+            "a muted engine that did not restart stays in sync: {first:?}"
+        );
+        assert_eq!(engine.count_op("prepare"), prepare_before);
+
+        // rt-host 重启：块数归零、graph 相同、用户静音仍在。
+        engine.set_engine_graph(&desired);
+        engine.set_blocks(0);
+        let tick = watch.tick(&state, start + Duration::from_millis(10));
+        assert_eq!(
+            tick.phase,
+            Phase::Pushed,
+            "mute=true must not skip the restart re-push: {tick:?}"
+        );
+        let line = tick.line.as_deref().unwrap_or_default();
+        assert!(
+            line.contains("forcing a re-push of the same graph"),
+            "{line}"
+        );
+        assert_eq!(engine.count_op("prepare"), prepare_before + 1);
+        assert_eq!(engine.count_op("commit"), commit_before + 1);
+        assert_eq!(engine.engine_graph().as_deref(), Some(desired.as_str()));
+    }
+
+    /// T384 ⑥（兜底）：引擎不报 `blocks`（旧 rt-host）时，用“控制链路连续断过 2 轮以上又回来”
+    /// 判引擎重启，恢复后强制重推一次；单轮瞬时超时不算。
+    #[test]
+    fn an_engine_without_a_block_counter_is_repushed_after_a_link_gap() {
+        let engine = FakeEngine::new();
+        let (_dir, state) = state_with_engine("no-blocks", &engine, true);
+        let desired = apply_model_at_start(&state);
+        engine.set_blocks(50_000);
+        engine.set_report_blocks(false);
+        let prepare_before = engine.count_op("prepare");
+
+        let mut watch = WatchLoop::new(quick_config());
+        let start = Instant::now();
+        assert_eq!(watch.tick(&state, start).phase, Phase::InSync);
+
+        // 一次瞬时超时（1 轮离线）：不算“引擎进程不在过”，不推。
+        engine.set_offline(true);
+        assert_eq!(
+            watch.tick(&state, start + Duration::from_millis(10)).phase,
+            Phase::Offline
+        );
+        engine.set_offline(false);
+        let tick = watch.tick(&state, start + Duration::from_millis(20));
+        assert_eq!(tick.phase, Phase::InSync, "{tick:?}");
+        assert_eq!(engine.count_op("prepare"), prepare_before);
+
+        // rt-host 重启：控制链路断了 2 轮以上再回来（graph 相同、不报块数）。
+        engine.set_offline(true);
+        assert_eq!(
+            watch.tick(&state, start + Duration::from_millis(30)).phase,
+            Phase::Offline
+        );
+        assert_eq!(
+            watch.tick(&state, start + Duration::from_millis(40)).phase,
+            Phase::Offline
+        );
+        engine.set_offline(false);
+        let tick = watch.tick(&state, start + Duration::from_millis(50));
+        assert_eq!(tick.phase, Phase::Pushed, "{tick:?}");
+        let line = tick.line.as_deref().unwrap_or_default();
+        assert!(
+            line.contains("the control link was down for 2 polls"),
+            "{line}"
+        );
+        assert!(
+            line.contains("forcing a re-push of the same graph"),
+            "{line}"
+        );
+        assert_eq!(engine.count_op("prepare"), prepare_before + 1);
+
+        // 只推一次：链路稳定后回到 in_sync。
+        let tick = watch.tick(&state, start + Duration::from_millis(100));
+        assert_eq!(tick.phase, Phase::InSync, "{tick:?}");
+        assert_eq!(engine.count_op("prepare"), prepare_before + 1);
+        assert_eq!(engine.engine_graph().as_deref(), Some(desired.as_str()));
     }
 }

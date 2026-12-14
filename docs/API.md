@@ -995,7 +995,7 @@ CueMix/控制面写入只允许 4 类用途：①切采样率；②切光口模�
 - 端点不碰设备、不出声：只改数字域增益。
 ## plan_watch（0.2.12 起 `/api/status` 的加法字段）
 
-daemon 的**方案看门狗**：每 `KHAEN_PLAN_WATCH_MS`（默认 1000 ms）用既有控制通道 `status` op 读引擎自报的 `graph_id`，与「本进程最后一次成功下发的 graph_id」比较；**只在不一致时**把已编译的同一份方案再 prepare+commit 一次（不重编译、不写 `model.json`、**不动 `config_version`**——引擎重启不是配置变更）。存在的理由：rt-host 启动时按 `KHAEN_PLAN`（本机为 `plans/identity22.bin`）载入静态直通方案，daemon 原先只在自身启动时下发，于是 `systemctl restart khaen-rt-host` 之后路由/下混/滤波**静默失效**而界面仍显示有路由（2026-12-12 真机复现：graph 从 `640bfeaf…` 掉成 `a0aaf336…`，重启 daemon 后恢复）。
+daemon 的**方案看门狗**：每 `KHAEN_PLAN_WATCH_MS`（默认 1000 ms）用既有控制通道 `status` op 读引擎自报的 `graph_id`，与「本进程最后一次成功下发的 graph_id」比较；**只在不一致时**把已编译的同一份方案再 prepare+commit 一次（不重编译、不写 `model.json`、**不动 `config_version`**——引擎重启不是配置变更）。唯一例外是「引擎重启检测」：graph_id 相同、但引擎累计块数显示它是**新起的进程**时，也会强制重推一次（见本节末尾「引擎重启检测与强制重推」）。存在的理由：rt-host 启动时按 `KHAEN_PLAN`（本机为 `plans/identity22.bin`）载入静态直通方案，daemon 原先只在自身启动时下发，于是 `systemctl restart khaen-rt-host` 之后路由/下混/滤波**静默失效**而界面仍显示有路由（2026-12-12 真机复现：graph 从 `640bfeaf…` 掉成 `a0aaf336…`，重启 daemon 后恢复）。
 
 `plan_watch` 字段（**加法**，旧 rt-host 或看门狗关闭时为 `null` + `reasons.plan_watch`）：
 
@@ -1004,10 +1004,33 @@ daemon 的**方案看门狗**：每 `KHAEN_PLAN_WATCH_MS`（默认 1000 ms）用
 - `engine_online`：控制 socket 是否可用；
 - `desired_graph_id` / `engine_graph_id`：期望与实测的 graph id（十六进制）；
 - `pushes` / `failures`：本进程成功重下发次数 / 连续失败次数；
+- `engine_restarts` / `restart_pushes`（T384 加法字段）：本进程检测到的**引擎重启**次数 / 其中「graph 相同、为引擎重启强制重推同一份方案」的次数（见下）；
 - `last_push_at` / `next_attempt_in_ms`：上次成功时刻、退避剩余时间；
 - `last_error` / `detail`：失败原因与人类可读说明。
 
 行为边界：用户 prepare/commit 事务在途、channels 热重配在飞、校准测量或测试音播放中一律**让位**；失败指数退避 1→2→4…上限 30 s 且每轮打日志；引擎离线退避 1→…→15 s 且不下发不编译；成功后 5 s 冷却（rt-host 状态按块发布，防连推两次）；旧运行期格式（采样率/块长变了）的方案报 `stale_plan` 不推。开关：`KHAEN_PLAN_WATCH=0` 关闭，`KHAEN_PLAN_WATCH_MS=<ms>` 调周期，**非法值启动即失败（退出码 2）**。
+
+### 引擎重启检测与强制重推（T384，2026-12-14 真机）
+
+**背景/前因（实测）**：2026-12-14 N150 上单独 `systemctl restart khaen-rt-host` 之后，rt-host 从 `KHAEN_PLAN` 载入的方案 **graph_id 与之前完全相同**（现场 `17eca95b…`），但引擎停在 fail-closed 的 `RuntimeState::Muted`（`state=muted, safe=true`，日志每 5 s 打 "safety requires mute"），要等控制面再 prepare+commit 一次才进 `running`。看门狗只比 `graph_id` ⇒ 判 `in_sync` ⇒ 不再下发 ⇒ 引擎一直静音，直到 daemon 重启（启动下发才推一次）。对用户表现为「重启引擎后没声，得再重启一次 daemon」。
+
+**判据（累计块数单调回退）**：每轮除了 `graph_id`，还记下 rt-host status 顶层的**累计块数** `blocks`：
+
+- 本轮 `blocks` < 上轮记录的 `blocks` ⇒ **引擎进程重启过**（计数从 0 重新长）；
+- 本进程首次观测到 `blocks` 且它很小（`blocks == 0`，或按 `format.block_size`/`format.sample_rate` 折算的累计运行时长 ≤ **3 s**）⇒ 引擎刚起；
+- 任一成立 ⇒ **即使 `graph_id` 相同也强制重推一次**（同一份已编译方案 prepare+commit，不重编译、不写 `model.json`、不动 `config_version`），日志为 `engine restarted (blocks reset N->M): forcing a re-push of the same graph`，`phase` 仍是 `pushed`、`restart_pushes` +1。
+
+**有界性**：检测是**边沿触发**的（同一个 `blocks` 值不会每轮都算一次重启），检测到的这一代重启只有**一次成功下发**才算服务掉——所以 1 s 轮询里引擎静音不跑块（`blocks` 一直停在 0）也只会推一次；推失败不记账，按既有失败计数/指数退避继续重试（不放弃）。`engine_restarts` 是本进程检测到的重启代数，`restart_pushes` 是其中真正推成功的次数。
+
+**用户静音不跳过**：`mute=true`/`runtime_state=muted` 时重推照样发生——换图不改变输出静音，跳过只会让引擎一直停在 fail-closed 的 muted。让位条件（用户编辑在途 / 热重配在飞 / 校准测量 / 测试音）不受影响，照样让位，下一轮再试。
+
+**为什么不拿 `age_ms` 当判据**：`age_ms` 是「最近一份快照的年龄」，随发布周期在 0…周期之间来回跳，**不是单调量**；拿它做回退检测会把每个发布周期都当成一次重启（误推会打断实时输出）。只有**不报 `blocks` 的旧 rt-host** 才退到兜底证据：控制链路**连续断 2 轮以上又恢复**（引擎进程当时确实不在），此时 `age_ms` 只用来描述恢复后的快照有多新；单轮瞬时超时不算（否则控制通道抖一下就推一次）。
+
+**代价/边界**：daemon 重启后的第一轮如果恰好看不到大块数（引擎刚起、或引擎不报 `blocks`），会多推一次同一份方案——代价是一次块边界换图（同一份字节，听感上无变化），收益是「引擎重启后必须有人再推一次」这条隐性依赖消失。`KHAEN_RT_TARGET=process`（进程内引擎）没有「引擎进程重启」，看门狗仍报 `unsupported`、不发任何控制请求。
+
+**违背信号**：① 因为 `mute=true` 就跳过重启重推；② 每轮都强制重推（丢了边沿触发/有界性）；③ 用 `age_ms` 之类非单调量当重启判据；④ 为重启重推去改 `model.json`/`config_version`。
+
+**验证**：单元测试（假引擎，Windows 可跑，见 `crates/daemon/src/plan_watch.rs` 的 `mod tests`）覆盖 graph 相同+块数回退只推一次、块数单调增长不推、引擎刚起（blocks=0）推一次、强制重推失败退避后仍重试、`mute=true` 不跳过、不报 `blocks` 的旧引擎按链路断过 2 轮判重启。**Linux 真机（N150）复验「restart khaen-rt-host 后不再需要重启 daemon」为 NOT_RUN**（设备只读，任务禁止重启服务，由 lead 安排窗口复验）。
 
 ## 14. 用户静音意图恢复（T42，`/api/status` 的加法字段）
 
