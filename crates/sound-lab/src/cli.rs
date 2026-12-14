@@ -907,50 +907,95 @@ fn db_value(v: f64) -> Value {
     }
 }
 
-/// seq 激励的缩放账本：**五个文件共用同一个系数 g**。
-///
-/// 为什么必须共用（2026-12-13 修）：plant 用**参考 sweep** 反卷积取被控对象，它假设
-/// "文件里的扫频数字电平"是一个已知量。旧实现每写完一个文件就按**该文件的峰值**归一化到
-/// level——五个文件的峰值不同（抵消项不同），于是每个文件被乘了不同的 g_k，plant_k 因此
-/// 各带一个未知的逐路标度。实测后果：lane4（物理 ch7 低音炮）的真实路径比 plant_4 强
-/// +10.8 dB、其余四路弱 2.7-4.7 dB，是 7 dB 缺口的根因
-/// （HANDOFF/20261212-gap-7db/SCALE-CORRECTED.md）。
-///
-/// 现在的做法：先建全部五个文件的未缩放信号，取**全局峰值**算唯一 g，再统一写入。于是每个
-/// 文件里目标 lane 的扫频幅度都是 g × 1.0（sweep 已归一化到峰值 1），即同一个驱动单位在所有
-/// 文件里对应同一个数字电平。
-///
-/// to_json 的账本写进 stim.json 的 scale 段：plant 侧 / 复核脚本可以用
-/// raw_peaks × gain 还原每个文件真实的渲染峰值（= 真实驱动电平）。
-#[derive(Clone, Debug)]
-struct StimScale {
-    /// 目标峰值电平（dBFS）：全组最大峰值落在这里
-    target_dbfs: f64,
-    /// 每个文件缩放前的线性峰值（顺序与 lane 一致）
-    raw_peaks: Vec<f64>,
-    /// 全部文件的原始峰值（= raw_peaks 的最大值）
-    raw_peak_max: f64,
-    /// 统一缩放系数（所有文件乘同一个数）
-    gain: f64,
+/// 线性幅度 -> dB（f64 版）：账本内部比较用；0/负值夹到 1e-300，保证是有限数。
+fn db_f64(v: f64) -> f64 {
+    20.0 * v.max(1e-300).log10()
 }
 
-impl StimScale {
-    fn from_peaks(raw_peaks: Vec<f64>, target_dbfs: f64) -> StimScale {
-        let raw_peak_max = raw_peaks.iter().copied().fold(0.0f64, f64::max);
-        let gain = if raw_peak_max > 0.0 {
-            10f64.powf(target_dbfs / 20.0) / raw_peak_max
+/// 单个声道（切片）的峰值绝对值。
+fn peak_abs_slice(x: &[f64]) -> f64 {
+    x.iter().fold(0.0f64, |a, v| a.max(v.abs()))
+}
+
+/// 按 `io::write_wav24_multi` 的 ±0.9999 夹断口径折算峰值。
+///
+/// 账本必须与 WAV 实测一致：按目标通道归一后抵消项会被一起抬起来，可能撞上 0 dBFS，
+/// 那时 WAV 里真实存在的是夹断后的波形。
+fn wav_ceiling(v: f64) -> f64 {
+    v.min(SEQ_WAV_CEILING)
+}
+
+/// 一个 seq 文件的缩放账本：**按目标通道归一**（2026-12-14 修）。
+///
+/// 为什么按目标通道、而不是整文件峰值：T351 让五个文件共用同一个 g，取的是**整文件**最大
+/// 峰值；可 seq 文件里最响的通常不是被测的那一路，而是替它抵消的另外四路。实测
+/// （2026-12-14 真机，stim.json 的 scale 段）原始峰值 22.3..36.7，即抵消项比目标通道的扫频
+/// 高 +27..+31 dB ⇒ g 被压到 -55.8 dBFS：**每个文件里目标 lane 自己的扫频只有 -55.8 dBFS**，
+/// 而同一只喇叭在别的文件里当抵消通道时被 -25..-28 dBFS 驱动。目标激励比抵消激励低约 31 dB。
+/// 真机后果：ch7 低音炮（Neumann KH 750 DSP，自动待机）收到这么弱的信号基本不出力，plant_4
+/// 比旧集低约 33 dB（其中约 25 dB 是记账电平变化、约 8 dB 是这一路真的没出声）。
+///
+/// 现在的语义：`lane{k}.wav` 的 g_k 让**第 k 个通道（LANE_PHYS[k]）的测量段峰值**
+/// 落在 target_dbfs（默认 -24.5）⇒ 五个文件的目标激励完全相同，plant 的驱动标度已知且一致。
+/// 同一文件内所有声道乘同一个 g_k，所以通道之间的相对关系与未缩放信号逐点一致（抵消项跟着
+/// 目标按原比例走——这是对的：抵消量本来就相对目标定义）。注意五个文件的 g_k **不必相同**：
+/// 逐列解的目标通道是单位扫频（g_k 相同），联合解（joint）的对角线是 FIR，每个文件不同。
+///
+/// 代价必须记账、不许藏：抵消项的绝对电平跟着抬起来，当前系数集下文件峰值会超过 0 dBFS。
+/// 所以账本同时记 required_peak_dbfs（夹断前）与 global_peak_dbfs（WAV 实测 = 夹断后），
+/// clipped 标出是否撞上 io::write_wav24_multi 的 ±0.9999。
+#[derive(Clone, Debug, PartialEq)]
+struct StimLaneScale {
+    /// lane 序号（0..LANE_PHYS.len()）：目标通道是 LANE_PHYS[lane]
+    lane: usize,
+    /// 缩放前：目标通道（LANE_PHYS[lane]）测量段峰值（线性）
+    raw_target_peak: f64,
+    /// 缩放前：整文件（全部声道）峰值（线性）
+    raw_file_peak: f64,
+    /// 本文件的缩放系数 g_k = 目标线性幅度 / 目标通道原始峰值（目标全零时退化为 1）
+    gain: f64,
+    /// 缩放（含唤醒前导）后：目标通道测量段峰值（dBFS，按 WAV 夹断口径）
+    target_peak_dbfs: f64,
+    /// 缩放（含唤醒前导）后：整文件峰值（dBFS，按 WAV 夹断口径 = 与 WAV 实测一致）
+    global_peak_dbfs: f64,
+    /// 缩放后、夹断前的整文件峰值（dBFS）：> global_peak_dbfs 就说明文件真的被夹断了
+    required_peak_dbfs: f64,
+    /// 整文件峰值是否撞上 WAV 的 ±0.9999 夹断
+    clipped: bool,
+    /// 测量段在文件里的起点（秒）= 唤醒前导长度
+    measure_offset_s: f64,
+}
+
+impl StimLaneScale {
+    /// 从**未缩放**信号算出本文件的 g_k：只让目标通道的测量段峰值落在 target_dbfs，
+    /// 不碰任何通道之间的相对关系（整文件乘同一个 g_k）。
+    fn from_raw(
+        lane: usize,
+        target_dbfs: f64,
+        chans: &[Vec<f64>],
+        measure_offset_s: f64,
+    ) -> StimLaneScale {
+        let raw_target_peak = peak_abs_slice(&chans[LANE_PHYS[lane]]);
+        let raw_file_peak = peak_abs(chans);
+        let gain = if raw_target_peak > 0.0 {
+            10f64.powf(target_dbfs / 20.0) / raw_target_peak
         } else {
             1.0
         };
-        StimScale {
-            target_dbfs,
-            raw_peaks,
-            raw_peak_max,
+        StimLaneScale {
+            lane,
+            raw_target_peak,
+            raw_file_peak,
             gain,
+            target_peak_dbfs: db_f64(wav_ceiling(raw_target_peak * gain)),
+            global_peak_dbfs: db_f64(wav_ceiling(raw_file_peak * gain)),
+            required_peak_dbfs: db_f64(raw_file_peak * gain),
+            clipped: raw_file_peak * gain > SEQ_WAV_CEILING,
+            measure_offset_s,
         }
     }
 
-    /// 乘统一系数：不碰文件之间、声道之间的相对关系。
+    /// 乘本文件的系数：整文件同一个 g_k，文件内相对关系一点不变。
     fn apply_to(&self, chans: &mut [Vec<f64>]) {
         for c in chans.iter_mut() {
             for v in c.iter_mut() {
@@ -959,39 +1004,111 @@ impl StimScale {
         }
     }
 
+    /// 缩放 + 前置唤醒前导之后，按**真正写盘的样本**重记峰值（含 24 bit 前的 ±0.9999 夹断）。
+    ///
+    /// 账本要与 WAV 实测一致，所以这里宁可重扫一遍缓冲，也不拿"应然值"。
+    fn finish(mut self, chans: &[Vec<f64>], measure_offset: usize) -> StimLaneScale {
+        let len = chans.first().map(|c| c.len()).unwrap_or(0);
+        let seg = &chans[LANE_PHYS[self.lane]][measure_offset.min(len)..];
+        self.target_peak_dbfs = db_f64(wav_ceiling(peak_abs_slice(seg)));
+        let file_peak = peak_abs(chans);
+        self.global_peak_dbfs = db_f64(wav_ceiling(file_peak));
+        self.required_peak_dbfs = db_f64(file_peak);
+        self.clipped = file_peak > SEQ_WAV_CEILING;
+        self
+    }
+
     fn gain_db(&self) -> f64 {
-        20.0 * self.gain.log10()
+        20.0 * self.gain.max(1e-300).log10()
     }
 
-    /// 某文件缩放前的峰值（dB）；峰值为 0 时给 -inf（打印用）。
-    fn raw_peak_db(&self, k: usize) -> f64 {
-        let raw = self.raw_peaks.get(k).copied().unwrap_or(0.0);
-        20.0 * raw.max(1e-300).log10()
+    /// 本文件里"整文件峰值比目标通道峰值高多少 dB"= 抵消项相对目标通道的抬升。
+    /// 当前系数集下就是它把文件峰值顶到 0 dBFS 以上。
+    fn cancel_over_target_db(&self) -> f64 {
+        db_f64(self.raw_file_peak) - db_f64(self.raw_target_peak)
     }
 
-    /// stim.json 的 scale 段：公共系数 + 各文件原始峰值 + 换算出的渲染峰值。
-    /// 用途：让 cmd_plant / 复核脚本能还原每个文件的真实驱动电平，而不是"猜"。
+    /// 单个文件的账本行（stim.json 的 scale.files[k]）。
+    fn to_json(&self, file: &str) -> Value {
+        json!({
+            "lane": self.lane,
+            "phys": LANE_PHYS[self.lane],
+            "file": file,
+            "target_peak_dbfs": self.target_peak_dbfs,
+            "global_peak_dbfs": self.global_peak_dbfs,
+            "required_peak_dbfs": self.required_peak_dbfs,
+            "clipped": self.clipped,
+            "g_k": self.gain,
+            "gain_db": self.gain_db(),
+            "raw_target_peak": self.raw_target_peak,
+            "raw_target_peak_dbfs": db_value(self.raw_target_peak),
+            "raw_file_peak": self.raw_file_peak,
+            "raw_file_peak_dbfs": db_value(self.raw_file_peak),
+            "cancel_over_target_db": self.cancel_over_target_db(),
+            "measure_offset_s": self.measure_offset_s,
+        })
+    }
+}
+
+/// 五个 seq 文件的缩放账本：每个文件自己的 g_k + 实测峰值。
+///
+/// to_json 写进 stim.json 的 scale 段：cmd_plant / 复核脚本据此还原每个文件真实的驱动电平
+/// （目标通道 = target_peak_dbfs，整文件 = global_peak_dbfs），不许再"猜"。
+#[derive(Clone, Debug, PartialEq)]
+struct StimLedger {
+    /// 目标峰值电平（dBFS）：每个文件目标通道的测量段峰值都落在这里
+    target_dbfs: f64,
+    /// 测量段在文件里的起点（秒）= 唤醒前导长度
+    measure_offset_s: f64,
+    /// 每个文件一行（顺序与 lane 一致）
+    files: Vec<StimLaneScale>,
+}
+
+impl StimLedger {
+    /// 五个文件里最坏的"抵消项比目标通道高多少 dB"。
+    fn worst_cancel_over_target_db(&self) -> f64 {
+        self.files
+            .iter()
+            .map(StimLaneScale::cancel_over_target_db)
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// 任一文件撞上 WAV 夹断？
+    fn any_clipped(&self) -> bool {
+        self.files.iter().any(|f| f.clipped)
+    }
+
+    /// 最坏文件的夹断前峰值（dBFS）。
+    fn worst_required_peak_db(&self) -> f64 {
+        self.files
+            .iter()
+            .map(|f| f.required_peak_dbfs)
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// 不撞 WAV 夹断（±0.9999）的最高目标电平（dBFS）：再高就得夹断抵消项。
+    fn max_target_without_clipping_db(&self) -> f64 {
+        db_f64(SEQ_WAV_CEILING) - self.worst_cancel_over_target_db()
+    }
+
+    /// stim.json 的 scale 段。
     fn to_json(&self, files: &[String]) -> Value {
-        let rows: Vec<Value> = (0..files.len())
-            .map(|k| {
-                let raw = self.raw_peaks.get(k).copied().unwrap_or(0.0);
-                json!({
-                    "lane": k,
-                    "file": files[k],
-                    "raw_peak": raw,
-                    "raw_peak_dbfs": db_value(raw),
-                    "rendered_peak_dbfs": db_value(raw * self.gain),
-                })
-            })
+        let rows: Vec<Value> = self
+            .files
+            .iter()
+            .enumerate()
+            .map(|(k, f)| f.to_json(files.get(k).map(String::as_str).unwrap_or("")))
             .collect();
         json!({
-            "mode": "common",
-            "note": "五个 seq 文件乘同一个系数 g（同一个驱动单位 → 同一个数字电平）；若改成逐文件归一化，plant 会带未知逐路标度，这正是 2026-12-12 7 dB 缺口的根因。",
+            "mode": "per_target_lane",
+            "note": "每个 lane{k}.wav 乘自己的 g_k，使第 k 个通道（phys = LANE_PHYS[k]）的测量段峰值 = target_peak_dbfs（默认 -24.5 dBFS），而不是整文件峰值。旧实现（T351，mode=common）按整文件峰值归一，抵消项比目标高 +27..+31 dB，把目标通道的激励压到 -55.8 dBFS（2026-12-14 真机：ch7 低音炮因此基本不出力）。文件内所有声道乘同一个 g_k，通道间相对关系不变。",
             "target_peak_dbfs": self.target_dbfs,
-            "global_peak_raw": self.raw_peak_max,
-            "global_peak_raw_dbfs": db_value(self.raw_peak_max),
-            "gain": self.gain,
-            "gain_db": self.gain_db(),
+            "measure_offset_s": self.measure_offset_s,
+            "worst_cancel_over_target_db": self.worst_cancel_over_target_db(),
+            "worst_required_peak_dbfs": self.worst_required_peak_db(),
+            "max_target_without_clipping_dbfs": self.max_target_without_clipping_db(),
+            "any_clipped": self.any_clipped(),
+            "wav_ceiling": SEQ_WAV_CEILING,
             "files": rows,
         })
     }
@@ -1029,20 +1146,32 @@ fn render_seq_lane(
     chans
 }
 
-/// 唤醒前导相对测量段的电平（dB，默认低 30 dB）。
+/// 唤醒前导相对**目标通道测量段峰值**的电平（dB，默认低 30 dB）。
 pub const WAKE_LEAD_BELOW_DB: f64 = 30.0;
-/// 唤醒前导的默认时长（秒）：0 = 关（保持与 2026-12-14 那次录音相同的布局）。
-pub const WAKE_LEAD_DEFAULT_S: f64 = 0.0;
+/// 唤醒前导的默认时长（秒）：6 s；`--wake-lead-s 0` 关闭。
+///
+/// 为什么默认开（2026-12-14 真机）：ch7 是 Neumann KH 750 DSP 低音炮，自动待机要 >5 s 持续
+/// 信号才醒。6 s / 45 Hz / 相对测量段 -30 dB 的前导把 lane4 麦克风峰值从 56.7 抬到 62.5
+/// dB SPL（+5.8 dB）。关掉就回到"文件 0 s 起即测量段"的旧布局；plant 按 stim.json 的
+/// measure_offset_s 切段，两种布局都不会猜。
+pub const WAKE_LEAD_DEFAULT_S: f64 = 6.0;
+/// 唤醒前导时长上限（秒）：再长只是白占播放时长预算（gate 按连续时长/日配额审计）。
+pub const WAKE_LEAD_MAX_S: f64 = 10.0;
+/// `io::write_wav24_multi` 的采样夹断上限（±0.9999，见 io.rs）。
+///
+/// 账本里的峰值必须按这个口径记：按目标通道归一后抵消项会被一起抬起来，可能撞上 0 dBFS；
+/// 那时写进 WAV 的真实波形就是夹断后的，stim.json 要与 WAV 实测一致，不能记"应然值"。
+pub const SEQ_WAV_CEILING: f64 = 0.9999;
 
 /// 唤醒前导：auto-standby 的低音炮需要先被叫醒，6 s 弱扫频才有人应答。
 ///
-/// 为什么（2026-12-14，lead 线索）：T351 的公共缩放让每个文件里「目标 lane 的扫频」只有
-/// g = -55.8 dBFS —— 文件峰值其实来自几十倍大的抵消项（raw_peak 22..37，+27..+31 dB），
-/// 于是目标通道的数字激励比名义电平低 31 dB。ch7（Line Out 8 低音炮）是自动待机的，
-/// 63–65 dB SPL 的弱扫频可能整段都叫不醒它 → plant_4 缺低频/偏小（本机数据的 plant_4 比
-/// 另外四路低 6.7 dB，而设计目标是五路等响应）。
-/// 做法：每个 seq 文件开头放 wake_s 秒 45 Hz 正弦（默认比测量段低 30 dB），**只送 ch7**；
-/// 其余声道在同一段时间补静音，保证文件长度与测量段起点一致。
+/// 为什么（2026-12-14 真机）：ch7 是 Neumann KH 750 DSP 低音炮，自动待机要 >5 s 持续信号才醒；
+/// 6 s / 45 Hz / 相对测量段 -30 dB 的前导把 lane4 麦克风峰值从 56.7 抬到 62.5 dB SPL
+/// （+5.8 dB），所以默认开（`--wake-lead-s 0` 关闭）。另有一层背景：T351 的
+/// "整文件峰值"公共缩放把目标 lane 的扫频压到 -55.8 dBFS（见 StimLaneScale），这一路本来就更容易
+/// 叫不醒——两件事一起改。
+/// 做法：每个 seq 文件开头放 wake_s 秒 45 Hz 正弦（默认比**目标通道测量段峰值**低 30 dB），
+/// **只送 ch7**；其余声道在同一段时间补静音，保证文件长度与测量段起点一致。
 /// 代价：文件长 wake_s 秒；plant 必须按 stim.json 的 measure_offset_s 切段（不靠猜）。
 fn make_wake_lead(fs: f64, seconds: f64, level_dbfs: f64) -> Vec<f64> {
     if seconds <= 0.0 {
@@ -1080,12 +1209,13 @@ fn prepend_wake(chans: &mut [Vec<f64>], wake: &[f64], wake_ch: usize) {
     }
 }
 
-/// 生成 nseg 个 seq 激励文件，返回（文件名列表，共用缩放账本）。
+/// 生成 nseg 个 seq 激励文件，返回（文件名列表，缩放账本）。
 ///
-/// 关键语义：**先**建全部文件的未缩放信号、取全局峰值算出唯一 g，**再**统一缩放写入；
-/// 不允许"每写完一个文件就按该文件峰值归一化"（那样每个文件的 g_k 不同，plant 会带未知
-/// 逐路标度）。内存不足（估算 > mem_budget_bytes）时走两遍磁盘法：第一遍逐个渲染并记录
-/// 峰值、把未缩放样本写成临时裸 f64；第二遍读回乘 g、写 WAV、删临时文件。
+/// 关键语义：**每个文件按自己的目标通道归一**——g_k 只让 LANE_PHYS[k] 的测量段峰值落在
+/// target_dbfs；整文件乘同一个 g_k，所以文件内各通道的相对关系与未缩放信号逐点一致。这正是
+/// 2026-12-14 "目标通道激励比抵消通道低 30 dB" 的修法（见 StimLaneScale 的注释）。
+/// 内存不足（估算 > mem_budget_bytes）时走两遍磁盘法：第一遍逐个渲染、记录目标通道/整文件
+/// 原始峰值、把未缩放样本写成临时裸 f64；第二遍读回乘 g_k、前置唤醒前导、写 WAV、删临时文件。
 fn render_seq_stim(
     stim_dir: &Path,
     fs: f64,
@@ -1095,42 +1225,52 @@ fn render_seq_stim(
     total: usize,
     mem_budget_bytes: usize,
     wake: Option<&[f64]>,
-) -> Result<(Vec<String>, StimScale)> {
+) -> Result<(Vec<String>, StimLedger)> {
     let nseg = coeffs.len();
+    // 测量段在文件里的起点：唤醒前导（前置）长度。账本与 plant 切段都用它，不靠猜。
+    let measure_offset = wake.map(|w| w.len()).unwrap_or(0);
+    let measure_offset_s = measure_offset as f64 / fs;
     let est_bytes = nseg
         .saturating_mul(N_CHANNELS)
         .saturating_mul(total)
         .saturating_mul(std::mem::size_of::<f64>());
     let mut paths = Vec::with_capacity(nseg);
-    let scale;
+    let mut scales: Vec<StimLaneScale> = Vec::with_capacity(nseg);
+    let sub = LANE_PHYS[LANE_PHYS.len() - 1];
     if est_bytes <= mem_budget_bytes {
         // 五个文件全在内存：约 nseg × 22 × total × 8 B。
         let mut files: Vec<Vec<Vec<f64>>> = Vec::with_capacity(nseg);
         for row in coeffs {
             files.push(render_seq_lane(row, sweep, total));
         }
-        let peaks: Vec<f64> = files.iter().map(|f| peak_abs(f)).collect();
-        scale = StimScale::from_peaks(peaks, level_dbfs);
-        for f in files.iter_mut() {
-            scale.apply_to(f);
-        }
-        if let Some(w) = wake {
-            for f in files.iter_mut() {
-                prepend_wake(f, w, LANE_PHYS[LANE_PHYS.len() - 1]);
+        // 先算全部 g_k（每个文件只归一自己的目标通道），再统一缩放/前置前导/写盘。
+        let raw: Vec<StimLaneScale> = files
+            .iter()
+            .enumerate()
+            .map(|(k, chans)| StimLaneScale::from_raw(k, level_dbfs, chans, measure_offset_s))
+            .collect();
+        for (k, chans) in files.iter_mut().enumerate() {
+            raw[k].apply_to(chans);
+            if let Some(w) = wake {
+                prepend_wake(chans, w, sub);
             }
-        }
-        for (k, f) in files.iter().enumerate() {
             let name = format!("lane{k}.wav");
-            io::write_wav24_multi(stim_dir.join(&name), f, fs as u32)?;
+            io::write_wav24_multi(stim_dir.join(&name), chans, fs as u32)?;
+            scales.push(raw[k].clone().finish(chans, measure_offset));
             paths.push(name);
         }
     } else {
         // 两遍磁盘法：第一遍内存里只有一个文件（+ 一个交错缓冲）。
-        let mut peaks = Vec::with_capacity(nseg);
+        let mut raw: Vec<StimLaneScale> = Vec::with_capacity(nseg);
         let mut tmp: Vec<PathBuf> = Vec::with_capacity(nseg);
         for (k, row) in coeffs.iter().enumerate() {
             let chans = render_seq_lane(row, sweep, total);
-            peaks.push(peak_abs(&chans));
+            raw.push(StimLaneScale::from_raw(
+                k,
+                level_dbfs,
+                &chans,
+                measure_offset_s,
+            ));
             let mut inter = Vec::with_capacity(N_CHANNELS * total);
             for c in &chans {
                 inter.extend_from_slice(c);
@@ -1139,7 +1279,6 @@ fn render_seq_stim(
             io::write_f64(&p, &inter)?;
             tmp.push(p);
         }
-        scale = StimScale::from_peaks(peaks, level_dbfs);
         for (k, p) in tmp.iter().enumerate() {
             let inter = io::read_f64(p)?;
             if inter.len() != N_CHANNELS * total {
@@ -1154,17 +1293,25 @@ fn render_seq_stim(
             for (c, ch) in chans.iter_mut().enumerate() {
                 ch.copy_from_slice(&inter[c * total..(c + 1) * total]);
             }
-            scale.apply_to(&mut chans);
+            raw[k].apply_to(&mut chans);
             if let Some(w) = wake {
-                prepend_wake(&mut chans, w, LANE_PHYS[LANE_PHYS.len() - 1]);
+                prepend_wake(&mut chans, w, sub);
             }
             let name = format!("lane{k}.wav");
             io::write_wav24_multi(stim_dir.join(&name), &chans, fs as u32)?;
+            scales.push(raw[k].clone().finish(&chans, measure_offset));
             paths.push(name);
             let _ = std::fs::remove_file(p);
         }
     }
-    Ok((paths, scale))
+    Ok((
+        paths,
+        StimLedger {
+            target_dbfs: level_dbfs,
+            measure_offset_s,
+            files: scales,
+        },
+    ))
 }
 
 // ---------------------------------------------------------------- stim
@@ -1190,9 +1337,9 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
     let p = params_from_json(&v)?;
     let level = opt_f64(rest, "--level", DEFAULT_LEVEL_DBFS);
     let sweep_s = opt_f64(rest, "--sweep-s", SWEEP_S);
-    // 唤醒前导（默认关，布局与 2026-12-14 那次录音一致）：见 make_wake_lead 的注释。
+    // 唤醒前导：默认 6 s（低音炮自动待机要 >5 s 才醒；--wake-lead-s 0 关闭）。
     // 打开后 stim.json 会写 measure_offset_s，plant 按它切段，不靠猜。
-    let wake_s = opt_f64(rest, "--wake-lead-s", WAKE_LEAD_DEFAULT_S).clamp(0.0, 5.0);
+    let wake_s = opt_f64(rest, "--wake-lead-s", WAKE_LEAD_DEFAULT_S).clamp(0.0, WAKE_LEAD_MAX_S);
     let wake_dbfs = opt_f64(rest, "--wake-level-dbfs", level - WAKE_LEAD_BELOW_DB).min(level);
     let nseg = LANE_PHYS.len();
 
@@ -1237,9 +1384,9 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
     } else {
         Some(wake.as_slice())
     };
-    // 五个文件先各自建好**未缩放**信号，再取全局峰值算唯一系数——见 StimScale 的注释。
-    // 这样目标 lane 的扫频幅度在五个文件里完全相同，plant 才是同一驱动标度。
-    let (paths, scale) = render_seq_stim(
+    // 每个文件按**自己的目标通道**归一（g_k），五个文件的目标激励因此完全相同——见
+    // StimLaneScale 的注释；整文件乘同一个 g_k，文件内通道相对关系不变。
+    let (paths, ledger) = render_seq_stim(
         &stim_dir,
         p.fs,
         level,
@@ -1257,8 +1404,9 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         "channels": N_CHANNELS,
         "bits": 24,
         "level_dbfs": level,
-        // 五个文件共用的缩放系数 + 各文件原始峰值：让 plant 侧/复核脚本能还原真实驱动电平。
-        "scale": scale.to_json(&paths),
+        // 每个文件自己的 g_k + 实测峰值（目标通道/整文件）+ 测量段起点：plant 侧/复核脚本
+        // 据此还原真实驱动电平，不再靠猜。
+        "scale": ledger.to_json(&paths),
         "sweep_band": [SWEEP_BAND.0, SWEEP_BAND.1],
         "sweep_s": sweep_s,
         "sweep_len": sweep.len(),
@@ -1266,9 +1414,9 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         "segment_len": total,
         "segment_s": total as f64 / p.fs,
         // 测量段在**文件里**的起点（秒）：唤醒前导长度。plant 按这个切段，不靠猜。
-        "measure_offset_s": wake_s,
+        "measure_offset_s": ledger.measure_offset_s,
         "wake_lead": if wake.is_empty() { Value::Null } else { json!({
-            "seconds": wake_s,
+            "seconds": ledger.measure_offset_s,
             "level_dbfs": wake_dbfs,
             "freq_hz": 45.0,
             "channel": LANE_PHYS[LANE_PHYS.len() - 1],
@@ -1304,37 +1452,61 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         DECONV_BAND.1
     );
     println!(
-        "  每段 {:.2} s；全组最大峰值 {:.1} dBFS（khaen-sound play 的上限是 -24 dBFS）",
+        "  每段 {:.2} s；目标通道测量段峰值 {:.1} dBFS（按目标通道归一，不再按整文件峰值）",
         total as f64 / p.fs,
         level
     );
     if wake.is_empty() {
-        println!(
-            "  唤醒前导：无（0 s）。ch7 低音炮自动待机时，弱扫频可能叫不醒它 → 用 --wake-lead-s 3 重做"
-        );
+        println!("  唤醒前导：无（--wake-lead-s 0）。ch7 低音炮自动待机时可能叫不醒——默认是 6 s");
     } else {
         println!(
-            "  唤醒前导：{:.2} s / 45 Hz / {:.1} dBFS 只送 ch{}；测量段自文件内 {:.2} s 起（stim.json 的 measure_offset_s）",
-            wake_s,
+            "  唤醒前导：{:.2} s / 45 Hz / {:.1} dBFS（比测量段低 {:.0} dB）只送 ch{}；测量段自文件内 {:.2} s 起（stim.json 的 measure_offset_s）",
+            ledger.measure_offset_s,
             wake_dbfs,
+            level - wake_dbfs,
             LANE_PHYS[LANE_PHYS.len() - 1],
-            wake_s
+            ledger.measure_offset_s
         );
     }
     println!(
-        "  五个文件共用同一缩放系数 g = {:.6}（{:+.1} dB）：目标 lane 的扫频幅度在所有文件里相同",
-        scale.gain,
-        scale.gain_db()
+        "  缩放：每个文件按自己的目标通道归一（g_k 见 stim.json 的 scale 段），五个文件的目标激励都是 {:.1} dBFS",
+        level
     );
     println!();
     println!("已生成 {} 个激励文件（不出声，只是文件）：", paths.len());
     for (k, name) in paths.iter().enumerate() {
+        let f = &ledger.files[k];
         println!(
-            "  lane {} ch{}  ->  {}（原始峰值 {:+.1} dBFS）",
+            "  lane {} ch{}  ->  {}",
             k,
             LANE_PHYS[k],
-            stim_dir.join(name).display(),
-            scale.raw_peak_db(k)
+            stim_dir.join(name).display()
+        );
+        println!(
+            "      目标通道 {:+.1} dBFS / 整文件 {:+.1} dBFS（夹断前 {:+.1}）/ g_k = {:.6}（{:+.1} dB）{}",
+            f.target_peak_dbfs,
+            f.global_peak_dbfs,
+            f.required_peak_dbfs,
+            f.gain,
+            f.gain_db(),
+            if f.clipped { "  ⚠ 已夹断" } else { "" }
+        );
+    }
+    if ledger.any_clipped() {
+        println!();
+        println!(
+            "  ⚠ 有文件的整文件峰值超过 WAV 的 ±{:.4} 夹断（最坏需 {:+.1} dBFS）：抵消项被抬到目标通道之上 {:.1} dB。",
+            SEQ_WAV_CEILING,
+            ledger.worst_required_peak_db(),
+            ledger.worst_cancel_over_target_db()
+        );
+        println!(
+            "     WAV 里被夹断的抵消波形会失真，khaen-sound play 的 {:.0} dBFS 上限也会拒绝这些文件。",
+            PLAY_PEAK_CAP_DBFS
+        );
+        println!(
+            "     要不夹断：目标电平 ≤ {:.1} dBFS，或重新设计抵消系数（当前系数集就是这个结构）。",
+            ledger.max_target_without_clipping_db()
         );
     }
     println!();
@@ -1759,8 +1931,9 @@ fn stim_usage() -> String {
         "用法:",
         "  khaen-sound lab stim --mode seq --version <id>",
         "      一路一文件：每段一只发声 + 其余四只抵消，输出 stim/lane0..4.wav（22ch/24bit/48k）",
-        "      可选: --level <dBFS> 渲染峰值（默认 -24.5）  --sweep-s <秒>（默认 6）",
-        "            --wake-lead-s <秒>（唤醒前导，默认 0=关；打开后文件内 measure_offset_s 起才是测量段）",
+        "      每文件按目标通道归一：lane{k}.wav 里 ch=LANE_PHYS[k] 的测量段峰值 = --level",
+        "      可选: --level <dBFS> 目标通道测量段峰值（默认 -24.5）  --sweep-s <秒>（默认 6）",
+        "            --wake-lead-s <秒>（唤醒前导，默认 6；0=关。打开后文件内 measure_offset_s 起才是测量段）",
         "            --wake-level-dbfs <dBFS>（前导电平，默认 level-30；只送 ch7 低音炮）",
         "",
         "  khaen-sound lab stim --mode allsum --support <on|off> --version <id>",
@@ -2085,10 +2258,12 @@ fn analyse_samples(
         bail!("录音或扫频为空");
     }
     // NOTE(drive-scale): 这里的 plant 是相对**参考 sweep 的峰值**反卷积出来的。
-    // lab stim 现在让五个 seq 文件共用同一个缩放系数（cmd_stim_seq 的 StimScale，账本写在
-    // stim.json 的 "scale" 段），所以 plant_0..4 是**同一驱动标度**、可以互相比较/直接进设计。
-    // 2026-12-12 之前的 stim 是逐文件归一化（每个文件一个 g_k，且没落盘），那批 plant 带未知
-    // 逐路标度（实测 lane4/ch7 比 plant 强 +10.8 dB、其余四路 -2.7..-4.7 dB，见
+    // lab stim 现在让**每个 seq 文件按自己的目标通道归一**（cmd_stim_seq 的 StimLaneScale，
+    // 账本写在 stim.json 的 "scale" 段：g_k / target_peak_dbfs / global_peak_dbfs）：
+    // 每个文件里被测的那一路（LANE_PHYS[k]）的测量段峰值都等于目标电平，于是 plant_0..4 是
+    // **同一驱动标度**、可以互相比较/直接进设计。
+    // 2026-12-12 之前是逐文件按**整文件峰值**归一（每个文件一个 g_k 且没落盘），那批 plant 带
+    // 未知逐路标度（实测 lane4/ch7 比 plant 强 +10.8 dB、其余四路 -2.7..-4.7 dB，见
     // HANDOFF/20261212-gap-7db/SCALE-CORRECTED.md），必须用新 stim 重测；
     // 历史 plant 不可逆，**不要**在这里按猜测系数重标定。
     let h = deconvolve(mic, sweep, fs, deconv_band);
@@ -2475,7 +2650,7 @@ fn cmd_plant(data_dir: &Path, rest: &[String]) -> Result<i32> {
         DECONV_BAND.0, DECONV_BAND.1, PLANT_BAND.0, PLANT_BAND.1, FIR_TAPS, p.seg, pre
     );
     println!(
-        "  驱动标度：按参考 sweep 峰值折算；新 stim 五文件共用同一系数（stim.json 的 scale 段）。旧 stim 的 plant 带未知逐路标度，需用新 stim 重测（不事后猜系数重标定）"
+        "  驱动标度：按参考 sweep 峰值折算；新 stim 每个文件按目标通道归一（stim.json 的 scale 段有 g_k / target_peak_dbfs / global_peak_dbfs）。旧 stim 的 plant 带未知逐路标度，需用新 stim 重测（不事后猜系数重标定）"
     );
     println!(
         "  共同时基：第一段直达声 {:.1} ms，基准 base = {} 采样",
@@ -2614,7 +2789,7 @@ fn plant_single_lane(
         DECONV_BAND.0, DECONV_BAND.1, PLANT_BAND.0, PLANT_BAND.1, FIR_TAPS, p.seg, pre
     );
     println!(
-        "  驱动标度：按参考 sweep 峰值折算；新 stim 五文件共用同一系数（stim.json 的 scale 段）。旧 stim 的 plant 带未知逐路标度，需用新 stim 重测（不事后猜系数重标定）"
+        "  驱动标度：按参考 sweep 峰值折算；新 stim 每个文件按目标通道归一（stim.json 的 scale 段有 g_k / target_peak_dbfs / global_peak_dbfs）。旧 stim 的 plant 带未知逐路标度，需用新 stim 重测（不事后猜系数重标定）"
     );
     println!(
         "  共同时基：直达声 {:.1} ms，基准 base = {} 采样；本录音只认测量段（文件内 {:.2} s 起）的一段",
@@ -2907,51 +3082,44 @@ mod tests {
         assert!(x.iter().all(|v| v.is_finite()));
     }
 
-    // ------------------------------------------------------------ stim 公共缩放（7 dB 缺口根因）
+    // ---------------------------------- stim 按目标通道归一（2026-12-14 目标激励过低）
 
-    /// 旧实现逐文件归一化：峰值不同的文件会被乘上不同的系数。
-    /// 这里用峰值差 30 倍的合成文件断言：统一缩放后相对关系保持、全局峰值落在目标电平、
-    /// 文件之间乘的是同一个系数（= 列间/文件间关系都不变）。
-    #[test]
-    fn common_scale_preserves_file_peak_ratios_and_hits_target() {
-        let mut files: Vec<Vec<Vec<f64>>> = vec![
-            vec![vec![0.9, -0.3, 0.1], vec![0.0, 0.45, 0.0]],
-            vec![vec![0.02, -0.01, 0.0], vec![0.0, 0.0, 0.03]],
-            vec![vec![0.0, 0.0, 0.0], vec![0.0, 0.0, 0.0]],
-        ];
-        let before: Vec<f64> = files.iter().map(|f| peak_abs(f)).collect();
-        assert!((before[0] / before[1] - 30.0).abs() < 1e-12);
-        let scale = StimScale::from_peaks(before.clone(), -24.5);
-        for f in files.iter_mut() {
-            scale.apply_to(f);
-        }
-        let after: Vec<f64> = files.iter().map(|f| peak_abs(f)).collect();
-        // 1) 相对关系保持：peak_i / peak_max 缩放前后一致
-        assert!((after[0] / after[1] - before[0] / before[1]).abs() < 1e-12);
-        // 2) 全局峰值等于目标电平
-        let target = 10f64.powf(-24.5 / 20.0);
-        assert!((after[0].max(after[1]) - target).abs() < 1e-15);
-        // 3) 每个文件乘的是同一个系数
-        assert!((after[0] / before[0] - after[1] / before[1]).abs() < 1e-12);
-        // 4) 全零文件不会引入 NaN / 除零
-        assert_eq!(after[2], 0.0);
-        assert!(scale.gain.is_finite() && scale.gain > 0.0);
+    /// 合成系数：文件 k 的抵消项整体比目标通道大 cancel_ratio[k] 倍（真机 +27..+31 dB 的缩比
+    /// 版），于是"按整文件峰值归一"会把目标通道压到 level − 20log10(ratio)。
+    /// diag[k] > 0 时目标通道自己走一条 FIR（模拟联合解的对角线），否则是单位扫频。
+    fn synth_coeffs(
+        nseg: usize,
+        cancel_ratio: &[f64],
+        diag: &[f64],
+    ) -> Vec<Vec<Option<(Vec<f64>, String)>>> {
+        (0..nseg)
+            .map(|k| {
+                (0..nseg)
+                    .map(|j| {
+                        if j == k {
+                            if diag[k] > 0.0 {
+                                Some((vec![diag[k]; 8], format!("coeff/c_{k}_{j}.f64")))
+                            } else {
+                                None
+                            }
+                        } else {
+                            // /32 让卷积峰值与 cancel_ratio 同量级，测试文件不至于全撞夹断。
+                            let amp = 0.1 * cancel_ratio[k] * (j as f64 + 1.0) / 32.0;
+                            Some((vec![amp; 32], format!("coeff/c_{k}_{j}.f64")))
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
-    /// 账本必须能还原真实驱动电平：公共系数、各文件原始峰值、换算出的渲染峰值。
-    #[test]
-    fn stim_scale_ledger_carries_gain_and_raw_peaks() {
-        let scale = StimScale::from_peaks(vec![0.5, 0.25], -24.5);
-        let j = scale.to_json(&["lane0.wav".to_string(), "lane1.wav".to_string()]);
-        assert_eq!(j["mode"], "common");
-        let g = j["gain"].as_f64().unwrap();
-        assert!((g - 10f64.powf(-24.5 / 20.0) / 0.5).abs() < 1e-15);
-        assert!((j["gain_db"].as_f64().unwrap() - 20.0 * g.log10()).abs() < 1e-12);
-        assert_eq!(j["files"][0]["raw_peak"].as_f64().unwrap(), 0.5);
-        // 渲染峰值 = 目标 + 20log10(raw_k / 全局峰值)：lane1 比 lane0 低 6.02 dB
-        let r1 = j["files"][1]["rendered_peak_dbfs"].as_f64().unwrap();
-        assert!((r1 - (-24.5 + 20.0 * (0.25f64 / 0.5).log10())).abs() < 1e-12);
-        assert_eq!(j["files"][0]["file"], "lane0.wav");
+    /// 一个声道（切片）的峰值（dB）。
+    fn peak_db(x: &[f64]) -> f64 {
+        20.0 * x
+            .iter()
+            .fold(0.0f64, |a, v| a.max(v.abs()))
+            .max(1e-300)
+            .log10()
     }
 
     fn temp_stim_dir(tag: &str) -> PathBuf {
@@ -2962,78 +3130,415 @@ mod tests {
         dir
     }
 
-    /// 内存法与两遍磁盘法必须写出同样的文件、同样的账本；合成系数制造出明显的逐文件峰值
-    /// 差异（旧 bug 的前提），断言公共系数把它们统一到同一驱动标度。
+    /// 核心验收 1：五个文件里**目标通道**的测量段峰值都 = 目标电平（±0.1 dB），
+    /// 且旧口径（整文件峰值归一）在这些文件上必然把目标通道压低 >3 dB——这就是 2026-12-14
+    /// 真机"目标激励比抵消激励低约 30 dB"的复现条件。
     #[test]
-    fn seq_render_uses_one_gain_across_files_for_both_strategies() {
+    fn seq_files_normalise_target_channel_not_whole_file() {
         let nseg = LANE_PHYS.len();
         let fs = 48000.0;
+        let level = -24.5;
         let sweep = make_sweep(fs, SWEEP_BAND.0, SWEEP_BAND.1, 0.05, 2.0);
-        let coeffs: Vec<Vec<Option<(Vec<f64>, String)>>> = (0..nseg)
-            .map(|k| {
-                (0..nseg)
-                    .map(|j| {
-                        if j == k {
-                            None
-                        } else {
-                            let amp = 0.3 * (j as f64 + 1.0) / (k as f64 + 1.0);
-                            Some((vec![amp; 32], format!("coeff/c_{k}_{j}.f64")))
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
+        let coeffs = synth_coeffs(nseg, &[1.0, 2.0, 3.0, 6.0, 9.0], &[0.0; 5]);
         let total = sweep.len() + 32 - 1 + 16;
-        let dir_mem = temp_stim_dir("mem");
-        let dir_disk = temp_stim_dir("disk");
-        let (paths_mem, scale_mem) = render_seq_stim(
-            &dir_mem,
+        let dir = temp_stim_dir("target-norm");
+        let wake = make_wake_lead(fs, 0.25, level - WAKE_LEAD_BELOW_DB);
+        let (paths, ledger) = render_seq_stim(
+            &dir,
             fs,
-            -24.5,
+            level,
             &sweep,
             &coeffs,
             total,
             usize::MAX,
-            None,
+            Some(&wake),
+        )
+        .expect("生成失败");
+
+        assert_eq!(paths.len(), nseg);
+        assert_eq!(ledger.files.len(), nseg);
+        assert_eq!(ledger.target_dbfs, level);
+        let offset = wake.len();
+        let raw_max = ledger
+            .files
+            .iter()
+            .map(|f| f.raw_file_peak)
+            .fold(0.0f64, f64::max);
+        for (k, name) in paths.iter().enumerate() {
+            let chans = io::read_wav24_multi(dir.join(name)).expect("读 WAV 失败");
+            assert_eq!(chans.len(), N_CHANNELS);
+            assert_eq!(chans[0].len(), total + offset);
+            // 目标通道（LANE_PHYS[k]）的测量段峰值 = level ±0.1（从 WAV 实测）
+            let db = peak_db(&chans[LANE_PHYS[k]][offset..]);
+            assert!(
+                (db - level).abs() < 0.1,
+                "lane {} 目标通道（ch{}）测量段峰值 {:.2} dBFS，应 {:.1}",
+                k,
+                LANE_PHYS[k],
+                db,
+                level
+            );
+            // 账本与 WAV 实测一致
+            let f = &ledger.files[k];
+            assert!(
+                (f.target_peak_dbfs - db).abs() < 0.05,
+                "lane {} 账本 {:.2} 与 WAV 实测 {:.2} 不一致",
+                k,
+                f.target_peak_dbfs,
+                db
+            );
+            assert!(f.gain > 0.0 && f.gain.is_finite());
+            assert_eq!(f.lane, k);
+            assert!((f.measure_offset_s - offset as f64 / fs).abs() < 1e-12);
+            // 旧口径（整文件峰值归一）会把目标通道压到 level − 20log10(整文件/目标)
+            let old_gain = 10f64.powf(level / 20.0) / raw_max;
+            let old_target_db = 20.0 * (old_gain * f.raw_target_peak).log10();
+            assert!(
+                old_target_db < level - 3.0,
+                "用例前提：整文件峰值归一必须明显压低目标通道（旧 {:.1} vs 新 {:.1}）",
+                old_target_db,
+                level
+            );
+        }
+        // 逐列解：目标通道是单位扫频 ⇒ 五个文件的 g_k 相同（"同一驱动标度"）
+        let g0 = ledger.files[0].gain;
+        for f in &ledger.files {
+            assert!((f.gain - g0).abs() < 1e-12, "逐列解五个文件应共用同一 g_k");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 核心验收 2：同一文件内 抵消/目标 的幅度比与**未缩放信号**逐通道一致（±0.01 dB）。
+    #[test]
+    fn per_file_scale_preserves_within_file_channel_ratios() {
+        let nseg = LANE_PHYS.len();
+        let fs = 48000.0;
+        let level = -24.5;
+        let sweep = make_sweep(fs, SWEEP_BAND.0, SWEEP_BAND.1, 0.05, 2.0);
+        let coeffs = synth_coeffs(nseg, &[1.0, 2.0, 3.0, 6.0, 9.0], &[0.0; 5]);
+        let total = sweep.len() + 32 - 1 + 16;
+        let dir = temp_stim_dir("ratios");
+        let wake = make_wake_lead(fs, 0.25, level - WAKE_LEAD_BELOW_DB);
+        let (paths, _) = render_seq_stim(
+            &dir,
+            fs,
+            level,
+            &sweep,
+            &coeffs,
+            total,
+            usize::MAX,
+            Some(&wake),
+        )
+        .expect("生成失败");
+        let offset = wake.len();
+        for (k, name) in paths.iter().enumerate() {
+            let raw = render_seq_lane(&coeffs[k], &sweep, total);
+            let got = io::read_wav24_multi(dir.join(name)).expect("读 WAV 失败");
+            let t_raw = peak_db(&raw[LANE_PHYS[k]]);
+            let t_got = peak_db(&got[LANE_PHYS[k]][offset..]);
+            assert!(
+                (t_got - t_raw).abs() > 1.0,
+                "lane {} 的目标通道应被缩放（{:.1} → {:.1} dB）",
+                k,
+                t_raw,
+                t_got
+            );
+            for j in 0..nseg {
+                let c_raw = peak_db(&raw[LANE_PHYS[j]]) - t_raw;
+                let c_got = peak_db(&got[LANE_PHYS[j]][offset..]) - t_got;
+                assert!(
+                    (c_got - c_raw).abs() < 0.01,
+                    "lane {} 里 ch{} 相对目标通道的比例被改动了：{:.4} vs {:.4} dB",
+                    k,
+                    LANE_PHYS[j],
+                    c_got,
+                    c_raw
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 联合解：目标通道自己走对角线 FIR ⇒ g_k 逐文件不同，但每个文件的目标通道测量段
+    /// 峰值仍等于目标电平。
+    #[test]
+    fn joint_diagonal_gives_per_file_gain_but_same_target_level() {
+        let nseg = LANE_PHYS.len();
+        let fs = 48000.0;
+        let level = -24.5;
+        let sweep = make_sweep(fs, SWEEP_BAND.0, SWEEP_BAND.1, 0.05, 2.0);
+        let coeffs = synth_coeffs(nseg, &[1.0; 5], &[0.2, 0.4, 0.6, 0.8, 1.0]);
+        let total = sweep.len() + 32 - 1 + 16;
+        let dir = temp_stim_dir("joint-diag");
+        let (paths, ledger) =
+            render_seq_stim(&dir, fs, level, &sweep, &coeffs, total, usize::MAX, None)
+                .expect("生成失败");
+        let mut gains: Vec<f64> = Vec::new();
+        for (k, name) in paths.iter().enumerate() {
+            let chans = io::read_wav24_multi(dir.join(name)).expect("读 WAV 失败");
+            let db = peak_db(&chans[LANE_PHYS[k]]);
+            assert!(
+                (db - level).abs() < 0.1,
+                "lane {} 目标通道测量段峰值 {:.2} dBFS，应 {:.1}",
+                k,
+                db,
+                level
+            );
+            gains.push(ledger.files[k].gain);
+        }
+        for w in gains.windows(2) {
+            assert!(
+                (w[0] - w[1]).abs() > 1e-6,
+                "对角线幅度不同 ⇒ g_k 必须逐文件不同（{:?}）",
+                gains
+            );
+        }
+        assert_eq!(ledger.measure_offset_s, 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 核心验收 3：stim.json 账本字段齐全（target_peak_dbfs / global_peak_dbfs / g_k /
+    /// measure_offset_s），且与 WAV 实测峰值一致。
+    #[test]
+    fn stim_ledger_matches_wav_peaks_and_carries_required_fields() {
+        let nseg = LANE_PHYS.len();
+        let fs = 48000.0;
+        let level = -24.5;
+        let sweep = make_sweep(fs, SWEEP_BAND.0, SWEEP_BAND.1, 0.05, 2.0);
+        let coeffs = synth_coeffs(nseg, &[1.0, 1.5, 2.0, 3.0, 4.0], &[0.0; 5]);
+        let total = sweep.len() + 32 - 1 + 16;
+        let dir = temp_stim_dir("ledger");
+        let wake = make_wake_lead(fs, 0.25, level - WAKE_LEAD_BELOW_DB);
+        let (paths, ledger) = render_seq_stim(
+            &dir,
+            fs,
+            level,
+            &sweep,
+            &coeffs,
+            total,
+            usize::MAX,
+            Some(&wake),
+        )
+        .expect("生成失败");
+        let offset = wake.len();
+        let j = ledger.to_json(&paths);
+        assert_eq!(j["mode"], "per_target_lane");
+        assert_eq!(j["target_peak_dbfs"].as_f64().unwrap(), level);
+        assert!((j["measure_offset_s"].as_f64().unwrap() - offset as f64 / fs).abs() < 1e-12);
+        assert_eq!(j["files"].as_array().unwrap().len(), nseg);
+        for (k, name) in paths.iter().enumerate() {
+            let chans = io::read_wav24_multi(dir.join(name)).expect("读 WAV 失败");
+            let target_db = peak_db(&chans[LANE_PHYS[k]][offset..]);
+            let mut file_pk = 0.0f64;
+            for c in &chans {
+                for v in c {
+                    file_pk = file_pk.max(v.abs());
+                }
+            }
+            let file_db = 20.0 * file_pk.log10();
+            let row = &j["files"][k];
+            let f = &ledger.files[k];
+            assert!(
+                (row["target_peak_dbfs"].as_f64().unwrap() - target_db).abs() < 0.05,
+                "lane {} 账本 target_peak_dbfs 与 WAV 实测不一致",
+                k
+            );
+            assert!(
+                (row["global_peak_dbfs"].as_f64().unwrap() - file_db).abs() < 0.05,
+                "lane {} 账本 global_peak_dbfs 与 WAV 实测不一致",
+                k
+            );
+            assert!((row["g_k"].as_f64().unwrap() - f.gain).abs() < 1e-15);
+            assert_eq!(row["lane"].as_u64().unwrap() as usize, k);
+            assert_eq!(row["phys"].as_u64().unwrap() as usize, LANE_PHYS[k]);
+            assert_eq!(row["file"].as_str().unwrap(), paths[k]);
+            assert!((row["measure_offset_s"].as_f64().unwrap() - offset as f64 / fs).abs() < 1e-12);
+            assert!(
+                (target_db - level).abs() < 0.1,
+                "lane {} 目标通道 {:.2} dBFS",
+                k,
+                target_db
+            );
+            // 这些合成文件不该夹断：夹断前峰值 = 实测峰值
+            assert!(!f.clipped, "合成用例不应夹断（lane {}）", k);
+            assert!((f.required_peak_dbfs - file_db).abs() < 0.05);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 核心验收 4：唤醒前导默认 6 s，45 Hz，峰值 = 测量段 −30 dB（±0.5 dB），只送 ch7；
+    /// --wake-lead-s 0 时没有前导、测量段自 0 s 起。
+    #[test]
+    fn wake_lead_defaults_to_six_seconds_below_measurement() {
+        let fs = 48000.0;
+        let level = -24.5;
+        assert_eq!(WAKE_LEAD_DEFAULT_S, 6.0);
+        // 上限必须容得下默认值（编译期检查，避免以后把 clamp 改回 5 s 又静默截断）
+        const { assert!(WAKE_LEAD_MAX_S >= WAKE_LEAD_DEFAULT_S) };
+        let w = make_wake_lead(fs, WAKE_LEAD_DEFAULT_S, level - WAKE_LEAD_BELOW_DB);
+        assert_eq!(w.len(), (6.0 * fs) as usize);
+        let wpk = peak_db(&w);
+        assert!(
+            (wpk - (level - WAKE_LEAD_BELOW_DB)).abs() < 0.5,
+            "前导峰值 {:.2} dBFS，应 {:.1}",
+            wpk,
+            level - WAKE_LEAD_BELOW_DB
+        );
+        // 45 Hz：两个周期内至少有 3 次过零
+        let period = (fs / 45.0).round() as usize;
+        let crossings = w[..(2 * period).min(w.len())]
+            .windows(2)
+            .filter(|p| (p[0] < 0.0) != (p[1] < 0.0))
+            .count();
+        assert!(
+            crossings >= 3,
+            "前导应是 45 Hz 正弦（数到 {} 次过零）",
+            crossings
+        );
+
+        let nseg = LANE_PHYS.len();
+        let sweep = make_sweep(fs, SWEEP_BAND.0, SWEEP_BAND.1, 0.05, 2.0);
+        let coeffs = synth_coeffs(nseg, &[1.0, 1.5, 2.0, 3.0, 4.0], &[0.0; 5]);
+        let total = sweep.len() + 32 - 1 + 16;
+        let dir = temp_stim_dir("wake-default");
+        let (paths, ledger) = render_seq_stim(
+            &dir,
+            fs,
+            level,
+            &sweep,
+            &coeffs,
+            total,
+            usize::MAX,
+            Some(&w),
+        )
+        .expect("生成失败");
+        let off = w.len();
+        assert!((ledger.measure_offset_s - 6.0).abs() < 1e-12);
+        let sub = LANE_PHYS[LANE_PHYS.len() - 1];
+        let chans = io::read_wav24_multi(dir.join(&paths[4])).expect("读 WAV 失败");
+        assert_eq!(chans[0].len(), total + off);
+        let lead_pk = peak_db(&chans[sub][..off]);
+        assert!(
+            (lead_pk - (level - WAKE_LEAD_BELOW_DB)).abs() < 0.5,
+            "ch{} 的前导峰值 {:.2} dBFS，应 {:.1}",
+            sub,
+            lead_pk,
+            level - WAKE_LEAD_BELOW_DB
+        );
+        for (c, ch) in chans.iter().enumerate() {
+            if c != sub {
+                assert!(
+                    ch[..off].iter().all(|v| v.abs() < 1e-9),
+                    "ch{} 的前导段应静音",
+                    c
+                );
+            }
+        }
+        // 前导比测量段低 30 dB
+        let seg_pk = peak_db(&chans[sub][off..]);
+        assert!(
+            ((seg_pk - lead_pk) - WAKE_LEAD_BELOW_DB).abs() < 0.5,
+            "前导应比测量段低 {:.0} dB，实测 {:.2} dB",
+            WAKE_LEAD_BELOW_DB,
+            seg_pk - lead_pk
+        );
+        // --wake-lead-s 0：无前导，测量段自 0 s 起
+        let dir0 = temp_stim_dir("wake-off");
+        let (paths0, ledger0) =
+            render_seq_stim(&dir0, fs, level, &sweep, &coeffs, total, usize::MAX, None)
+                .expect("生成失败");
+        assert_eq!(ledger0.measure_offset_s, 0.0);
+        let c0 = io::read_wav24_multi(dir0.join(&paths0[4])).expect("读 WAV 失败");
+        assert_eq!(c0[0].len(), total);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir0);
+    }
+
+    /// 抵消项大到按目标通道归一后整文件超 0 dBFS 时：必须如实记账（clipped / required），
+    /// global_peak_dbfs 与 WAV 实测（夹断后）一致，且目标通道本身仍 = 目标电平。
+    /// 这条守的是"不许藏"：真机当前系数集正是这种情形（文件峰值需求 +2.4..+6.8 dBFS）。
+    #[test]
+    fn over_ceiling_files_are_flagged_and_ledger_matches_clamped_wav() {
+        let nseg = LANE_PHYS.len();
+        let fs = 48000.0;
+        let level = -24.5;
+        let sweep = make_sweep(fs, SWEEP_BAND.0, SWEEP_BAND.1, 0.05, 2.0);
+        let coeffs = synth_coeffs(nseg, &[2000.0; 5], &[0.0; 5]);
+        let total = sweep.len() + 32 - 1 + 16;
+        let dir = temp_stim_dir("clip");
+        // mem_budget = 0 ⇒ 走两遍磁盘法，顺带守住磁盘法也要记账
+        let (paths, ledger) =
+            render_seq_stim(&dir, fs, level, &sweep, &coeffs, total, 0, None).expect("生成失败");
+        let f = &ledger.files[0];
+        assert!(
+            f.clipped,
+            "应标记夹断（夹断前峰值 {:+.1} dBFS）",
+            f.required_peak_dbfs
+        );
+        assert!(f.required_peak_dbfs > 0.0);
+        assert!((f.global_peak_dbfs - 20.0 * SEQ_WAV_CEILING.log10()).abs() < 0.01);
+        assert!(ledger.any_clipped());
+        assert!(ledger.max_target_without_clipping_db() < level);
+        let chans = io::read_wav24_multi(dir.join(&paths[0])).expect("读 WAV 失败");
+        let mut pk = 0.0f64;
+        for c in &chans {
+            for v in c {
+                pk = pk.max(v.abs());
+            }
+        }
+        assert!(
+            (pk - SEQ_WAV_CEILING).abs() < 1e-6,
+            "WAV 峰值应为夹断值 {:.4}，实测 {:.6}",
+            SEQ_WAV_CEILING,
+            pk
+        );
+        assert!(
+            (peak_db(&chans[LANE_PHYS[0]]) - level).abs() < 0.1,
+            "目标通道本身不应被夹断"
+        );
+        let left = std::fs::read_dir(&dir).expect("读目录失败").count();
+        assert_eq!(left, nseg, "磁盘法应清掉临时文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 内存法与两遍磁盘法必须写出同样的文件、同样的账本（逐字节 + 逐字段）。
+    #[test]
+    fn seq_render_memory_and_disk_strategies_agree() {
+        let nseg = LANE_PHYS.len();
+        let fs = 48000.0;
+        let level = -24.5;
+        let sweep = make_sweep(fs, SWEEP_BAND.0, SWEEP_BAND.1, 0.05, 2.0);
+        let coeffs = synth_coeffs(nseg, &[1.0, 1.5, 2.0, 3.0, 4.0], &[0.2, 0.4, 0.6, 0.8, 1.0]);
+        let total = sweep.len() + 32 - 1 + 16;
+        let dir_mem = temp_stim_dir("mem2");
+        let dir_disk = temp_stim_dir("disk2");
+        let wake = make_wake_lead(fs, 0.25, level - WAKE_LEAD_BELOW_DB);
+        let (paths_mem, ledger_mem) = render_seq_stim(
+            &dir_mem,
+            fs,
+            level,
+            &sweep,
+            &coeffs,
+            total,
+            usize::MAX,
+            Some(&wake),
         )
         .expect("内存法生成失败");
-        let (paths_disk, scale_disk) =
-            render_seq_stim(&dir_disk, fs, -24.5, &sweep, &coeffs, total, 0, None)
+        let (paths_disk, ledger_disk) =
+            render_seq_stim(&dir_disk, fs, level, &sweep, &coeffs, total, 0, Some(&wake))
                 .expect("磁盘法生成失败");
-
-        // 两种策略：文件名、逐字节内容、账本一致
         assert_eq!(paths_mem, paths_disk);
+        assert_eq!(ledger_mem, ledger_disk);
         for name in &paths_mem {
             let a = std::fs::read(dir_mem.join(name)).expect("读内存法 WAV 失败");
             let b = std::fs::read(dir_disk.join(name)).expect("读磁盘法 WAV 失败");
             assert_eq!(a, b, "两种策略写出的 {} 必须逐字节一致", name);
         }
-        assert_eq!(scale_mem.gain, scale_disk.gain);
-        assert_eq!(scale_mem.raw_peaks, scale_disk.raw_peaks);
-
-        // 用例前提：各文件原始峰值差得够大，否则旧 bug 不会显形
-        let lo = scale_mem
-            .raw_peaks
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min);
-        let spread_db = 20.0 * (scale_mem.raw_peak_max / lo).log10();
+        // 联合解对角线幅度不同 ⇒ g_k 也不同；两种策略都要一致（上面 assert_eq 已覆盖）
         assert!(
-            spread_db > 3.0,
-            "合成用例应有 >3 dB 的文件峰值差异，实测 {:.1} dB",
-            spread_db
+            ledger_mem.files[0].gain != ledger_mem.files[4].gain,
+            "用例前提：对角线/抵消不同应产生不同 g_k"
         );
-        // 公共系数：全组最大峰值正好落在目标电平；各文件渲染峰值都不超过它
-        let target = 10f64.powf(-24.5 / 20.0);
-        assert!((scale_mem.raw_peak_max * scale_mem.gain - target).abs() < 1e-15);
-        for (k, raw) in scale_mem.raw_peaks.iter().enumerate() {
-            assert!(
-                raw * scale_mem.gain <= target + 1e-15,
-                "lane {} 渲染峰值超过目标",
-                k
-            );
-        }
-        // 磁盘法的临时裸 f64 必须清理干净（目录里只剩 5 个 WAV）
         let left = std::fs::read_dir(&dir_disk).expect("读目录失败").count();
         assert_eq!(
             left, nseg,
