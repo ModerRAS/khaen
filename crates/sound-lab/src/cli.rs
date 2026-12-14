@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
-use khaen_mimo_joint::{Budget, JointConfig};
+use khaen_mimo_joint::{Allocation, Budget, JointConfig};
 
 use crate::cfg::{default_data_dir, Algo, LabParams, Target, LANE_PHYS, N_CHANNELS};
 use crate::design::{design_column, load_plants, predict};
@@ -76,6 +76,128 @@ fn opt_str(args: &[String], name: &str, def: &str) -> String {
     opt(args, name).unwrap_or(def).to_string()
 }
 
+// ---------------------------------------------------------------- 逐频段预算
+//
+// `--band-cap <lo_hz>:<hi_hz>:<cap_db>`（可重复）是求解器
+// `Allocation::band_caps` 的唯一 CLI 入口。**解析只写这一份**，`lab design` 与
+// `lab bench` 都调它（T375）：两条链路必须同一口径，历史教训是 `--budget-dbfs`
+// 在两边各解析一份，参数语义一漂移就再也对不上账。
+//
+// 语义由求解器定义，这里只做校验，不改写：
+//   * `cap_db` 是该频段内**每只喇叭**的复合增益上限，与
+//     `--budget-dbfs`/`--content-dbfs` 推出的「允许复合增益」**同一基准**
+//     （相对内容电平的 dB），不是绝对 dBFS；
+//   * 对所有喇叭生效，与每路预算取更紧者；比全局预算更松则不起作用；
+//   * 可重复：每个频段各自一个上限，多个频段取最紧。
+
+/// 把重复的 `--band-cap <lo>:<hi>:<cap_db>` 解析成 `Vec<(f64, f64, f64)>`。
+///
+/// 同时接受 `--band-cap=45:60:32` 写法。非法值一律 `Err`（上层 `lab` 入口把它
+/// 映射成**退出码 2**）：段数不对、不是有限数、`lo < 0`、`lo >= hi`。
+///
+/// **绝不静默跳过坏值**：静默跳过会让人以为设了频段上限，实际一个都没生效。
+pub(crate) fn parse_band_caps(args: &[String]) -> Result<Vec<(f64, f64, f64)>> {
+    let mut caps = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let raw: &str = if args[i] == "--band-cap" {
+            match args.get(i + 1) {
+                Some(v) => {
+                    i += 2;
+                    v.as_str()
+                }
+                None => bail!(
+                    "--band-cap 缺值：需要 <lo_hz>:<hi_hz>:<cap_db>（例：--band-cap 45:60:32）"
+                ),
+            }
+        } else if let Some(v) = args[i].strip_prefix("--band-cap=") {
+            i += 1;
+            v
+        } else {
+            i += 1;
+            continue;
+        };
+        caps.push(parse_one_band_cap(raw)?);
+    }
+    Ok(caps)
+}
+
+/// 单个 `lo:hi:cap_db`：三段都必须是可解析的有限 f64，且 `0 <= lo < hi`。
+fn parse_one_band_cap(raw: &str) -> Result<(f64, f64, f64)> {
+    let segs: Vec<&str> = raw.split(':').collect();
+    if segs.len() != 3 {
+        bail!(
+            "--band-cap {raw:?}：需要正好 3 段 <lo_hz>:<hi_hz>:<cap_db>（例：45:60:32），收到 {} 段",
+            segs.len()
+        );
+    }
+    let mut v = [0.0f64; 3];
+    for (k, s) in segs.iter().enumerate() {
+        let t = s.trim();
+        v[k] = match t.parse::<f64>() {
+            Ok(x) if x.is_finite() => x,
+            _ => bail!("--band-cap {raw:?}：第 {} 段 {t:?} 不是有限数值", k + 1),
+        };
+    }
+    let (lo, hi, cap) = (v[0], v[1], v[2]);
+    if lo < 0.0 {
+        bail!("--band-cap {raw:?}：下限必须 >= 0 Hz（收到 {lo}）");
+    }
+    if lo >= hi {
+        bail!("--band-cap {raw:?}：要求 lo < hi（收到 lo={lo} >= hi={hi}）");
+    }
+    Ok((lo, hi, cap))
+}
+
+/// 频段上限的紧凑写法（表格列用）：`45–60:32`；没给 = `—`。
+pub(crate) fn band_caps_compact(caps: &[(f64, f64, f64)]) -> String {
+    if caps.is_empty() {
+        return "—".to_string();
+    }
+    caps.iter()
+        .map(|(lo, hi, c)| format!("{}–{}:{}", num(*lo), num(*hi), num_signed(*c)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 频段上限的长写法（控制台 / 报告正文用）：`45–60 Hz <= +32 dB`。
+pub(crate) fn band_caps_text(caps: &[(f64, f64, f64)]) -> String {
+    if caps.is_empty() {
+        return "无（不加频段上限）".to_string();
+    }
+    caps.iter()
+        .map(|(lo, hi, c)| format!("{}–{} Hz <= {} dB", num(*lo), num(*hi), num_signed(*c)))
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
+/// 频段上限 → JSON（bench.json 每个方案 / version.json 的 joint 段都要记）。
+pub(crate) fn band_caps_json(caps: &[(f64, f64, f64)]) -> Value {
+    Value::Array(
+        caps.iter()
+            .map(|(lo, hi, c)| json!({ "lo_hz": lo, "hi_hz": hi, "cap_db": c }))
+            .collect(),
+    )
+}
+
+/// 数值的紧凑写法：整数不带小数点，其余保留必要小数（不把 45.5 打印成 46）。
+fn num(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 {
+        format!("{v:.0}")
+    } else {
+        format!("{v}")
+    }
+}
+
+/// 同 [`num`]，但正数带 + 号（dB 值用，一眼看出是提升还是衰减）。
+fn num_signed(v: f64) -> String {
+    if v > 0.0 {
+        format!("+{}", num(v))
+    } else {
+        num(v)
+    }
+}
+
 /// 位置参数（跳过带值选项的值）。
 fn positional(args: &[String]) -> Vec<&str> {
     let mut out = Vec::new();
@@ -119,9 +241,10 @@ pub fn usage() -> String {
         "",
         "用法:",
         "  khaen-sound lab list [--status candidate|adopted|rejected]",
-        "  khaen-sound lab design --version <id> --algo <linear|magonly|minphase|cancelonly>",
+        "  khaen-sound lab design --version <id> --algo <linear|magonly|minphase|cancelonly|joint>",
         "                        [--lookahead-ms 100] [--tail 20480] [--plants <DIR>]",
         "                        [--status candidate|adopted|rejected] [--reject-reason <s>] [--note <s>]",
+        "                        [--band-cap <lo>:<hi>:<cap_db>]…（可重复；仅 --algo joint 生效）",
         "  khaen-sound lab stim --mode seq --version <id> [--solo | --cancel] [--level -24.5] [--sweep-s 6]",
         "  khaen-sound lab stim --mode allsum --support <on|off> --version <id>",
         "                        （五路同播：峰值需求/撞顶/预算余量，详见 lab stim --help）",
@@ -132,8 +255,15 @@ pub fn usage() -> String {
         "  khaen-sound lab bench-compare [--runsheet <json>] [--dir <录音目录>]",
         "        （读 runsheet.json + 同名录音，出 预测/实测/差 表；缺录音标 NOT_RUN）",
         "  khaen-sound lab bench [--plants <DIR>] [--out <DIR>] [--only <id>] [--render]",
+        "                        [--band-cap <lo>:<hi>:<cap_db>]…（可重复）",
         "",
         "共同参数: --data-dir <DIR>（默认 /var/lib/khaen-sound/lab，或环境变量 KHAEN_SOUND_LAB）",
+        "",
+        "逐频段预算: --band-cap <lo_hz>:<hi_hz>:<cap_db>（可重复，例：--band-cap 45:60:32）",
+        "        cap_db = 该频段内每只喇叭的复合增益上限，与 --budget-dbfs/--content-dbfs 的",
+        "        「允许复合增益」同一基准（相对内容电平的 dB），不是绝对 dBFS。",
+        "        与每路预算取更紧者；比全局预算更松就不起作用。可重复 = 多个频段各一个上限。",
+        "        校验：lo < hi、lo >= 0、cap_db 有限；非法值退出码 2（不静默跳过）。",
         "",
         "产物: <data-dir>/<version>/{version.json, metrics.json, report.md, coeff/, pred/, stim/, plants/}",
         "边界: lab 不出声；要出声必须走 khaen-sound 的 gate（时段/连续时长/日配额/审计）。",
@@ -261,6 +391,7 @@ fn cmd_design_joint(
     data_dir: &Path,
     rest: &[String],
     p: &LabParams,
+    band_caps: &[(f64, f64, f64)],
     id: &str,
     status: &str,
     reject_reason: Option<String>,
@@ -276,6 +407,13 @@ fn cmd_design_joint(
     let iters = opt_usize(rest, "--joint-iters", 24);
     let step = opt_f64(rest, "--joint-step", 0.7);
     let reg = opt_f64(rest, "--joint-reg", 1e-3);
+    // 逐频段上限只动 `Allocation`，不动 `JointConfig`：预算口径保持原样，
+    // 频段上限是「与全局预算取更紧者」的附加约束（求解器 matrix.rs 的 step 6 会按
+    // 最紧频点整体回退电平，所以频段内每路复合增益一定不超 cap）。
+    let alloc = Allocation {
+        band_caps: band_caps.to_vec(),
+        ..Allocation::default()
+    };
     // 声级约束（硬要求）：预测麦克风电平不得高于原始单路同内容电平。
     // 超过上限就按原始电平重解（联合解对电平是线性的，重解只改整体缩放，形状不变）。
     let level_cap_vs_raw = opt_f64(rest, "--level-cap-vs-raw", 0.0);
@@ -328,6 +466,10 @@ fn cmd_design_joint(
         budget_db - content_db
     );
     println!(
+        "  逐频段上限 {}（cap_db 与「允许复合增益」同一基准；比全局预算更紧才起作用）",
+        band_caps_text(band_caps)
+    );
+    println!(
         "  前视 {:.1} ms（{} 采样），tail {}，滤波长度 {}，nf {}，seg {}，联合迭代 {} 轮",
         p.lookahead_ms,
         d0,
@@ -339,13 +481,13 @@ fn cmd_design_joint(
     );
     println!("  plant 来源 {}（已登记指纹）", plants_src.display());
 
-    let sol = khaen_mimo_joint::solve_joint(&plants.time, &make_cfg(budget_db, None))
+    let sol = khaen_mimo_joint::solve_joint_with(&plants.time, &make_cfg(budget_db, None), &alloc)
         .map_err(|e| anyhow::anyhow!("联合求解失败: {e}"))?;
     // 声级上限：超出「原始单路 + 上限」就按该电平重解（形状不变，只少 12 dB 之类的电平）。
     let capped = sol.level_vs_raw_db > level_cap_vs_raw + 1e-9;
     let sol = if capped {
         let target = sol.raw_level_db + level_cap_vs_raw;
-        khaen_mimo_joint::solve_joint(&plants.time, &make_cfg(budget_db, Some(target)))
+        khaen_mimo_joint::solve_joint_with(&plants.time, &make_cfg(budget_db, Some(target)), &alloc)
             .map_err(|e| anyhow::anyhow!("联合求解（声级上限重解）失败: {e}"))?
     } else {
         sol
@@ -355,7 +497,7 @@ fn cmd_design_joint(
     let sens = match compare_budget {
         Some(b) if (b - budget_db).abs() > 1e-9 => Some((
             b,
-            khaen_mimo_joint::solve_joint(&plants.time, &make_cfg(b, None)),
+            khaen_mimo_joint::solve_joint_with(&plants.time, &make_cfg(b, None), &alloc),
         )),
         _ => None,
     };
@@ -496,6 +638,9 @@ fn cmd_design_joint(
         "budget_dbfs": budget_db,
         "content_dbfs": content_db,
         "allowed_gain_db": budget_db - content_db,
+        // 逐频段上限：与 budget_dbfs / allowed_gain_db 同一基准（相对内容电平的 dB），
+        // 空数组 = 没给 --band-cap（未加频段约束）。
+        "band_caps": band_caps_json(band_caps),
         "feasible": sol.feasible,
         "level_db": sol.level_db,
         "max_level_db": sol.max_level_db,
@@ -578,6 +723,17 @@ fn cmd_design(data_dir: &Path, rest: &[String]) -> Result<i32> {
     p.pre_ms = opt_f64(rest, "--pre-ms", p.pre_ms);
     p.validate()?;
 
+    // 逐频段预算（T375）：在这里解析一次，joint 与非 joint 都经过同一处校验。
+    // 非 joint 算法不过联合求解器，频段上限没有落点——必须报错，不能静默忽略
+    // （命令行写着上限、解里却没有，是比报错更坏的失败）。
+    let band_caps = parse_band_caps(rest)?;
+    if !band_caps.is_empty() && p.algo != Algo::Joint {
+        bail!(
+            "--band-cap 只对 --algo joint 有效（当前 --algo {}）：linear/magonly/minphase/cancelonly 走逐列设计，不过联合求解器，频段上限没有落点；不做静默忽略",
+            p.algo.as_str()
+        );
+    }
+
     let status = opt_str(
         rest,
         "--status",
@@ -604,6 +760,7 @@ fn cmd_design(data_dir: &Path, rest: &[String]) -> Result<i32> {
             data_dir,
             rest,
             &p,
+            &band_caps,
             &id,
             &status,
             reject_reason.clone(),
@@ -4751,5 +4908,293 @@ mod tests {
         assert_eq!(q.filter_len(), 25280);
         assert_eq!(q.algo, Algo::Linear);
         assert!(is_baseline(&q));
+    }
+}
+
+// ---------------------------------------------------------------- 逐频段预算判据（T375）
+
+#[cfg(test)]
+mod band_cap_tests {
+    //! `--band-cap` 的两条判据：
+    //!
+    //! 1) **解析**：重复写法与 `--band-cap=` 写法都能累加；段数不对、非有限数、
+    //!    `lo < 0`、`lo >= hi` 一律 `Err`（`lab` 入口把它映射成退出码 2）。
+    //! 2) **生效**：给了频段上限后，该频段内每只喇叭的复合增益确实被压到 cap 以下，
+    //!    而**其它频段不变差超过 0.5 dB**。
+    //!
+    //! 为什么必须有 2)：求解器早就有 `Allocation::band_caps`，但 CLI 一直没有入口
+    //! （objective 第 1 项要求的逐频段预算在工具层不可达）。光加参数解析不算接通——
+    //! 参数写进结构体、结构体没被求解器用上，命令行照样「成功」。这里用合成 plant
+    //! 直接量解里的频响，**不依赖真机 plant 文件**（那套 f64 只在 lead 的 tmp 目录里）。
+    use super::*;
+    use khaen_mimo_joint::{Allocation, Budget, JointConfig};
+
+    const T_FS: f64 = 48_000.0;
+    const T_NF: usize = 1 << 13;
+    const T_SEG: usize = 4096;
+
+    /// 5 条合成 plant：三个模态（62 / 118 / 168 Hz）+ 每只喇叭延时与幅度不同，
+    /// 让各喇叭的增益需求天然拉开（与 mimo-joint tests/allocation.rs 同一构造口径）。
+    fn plants() -> Vec<Vec<f64>> {
+        let n = T_NF / 4 + 128;
+        (0..5)
+            .map(|j| {
+                let delay = 20 + 7 * j;
+                let amp = 0.2 + 0.05 * j as f64;
+                let mut h = vec![0.0f64; n];
+                for i in 0..T_NF / 4 {
+                    let t = i as f64 / T_FS;
+                    let damp = (-t / 0.20).exp();
+                    let mut v = 0.0;
+                    for (k, fq) in [62.0f64, 118.0, 168.0].iter().enumerate() {
+                        v += (0.5 + 0.25 * k as f64) * (2.0 * PI * fq * t).sin();
+                    }
+                    h[delay + i] = amp * damp * v;
+                }
+                h
+            })
+            .collect()
+    }
+
+    /// 小尺寸联合求解配置（允许复合增益 +20 dB），跑得快、不碰真机数据。
+    fn cfg() -> JointConfig {
+        JointConfig {
+            fs: T_FS,
+            n_fft: T_NF,
+            filter_len: 1024,
+            lookahead: 256,
+            iterations: 16,
+            budget: Budget {
+                max_peak_dbfs: 0.0,
+                content_peak_dbfs: -20.0,
+                per_lane_dbfs: None,
+            },
+            level_db: None,
+            ..JointConfig::default()
+        }
+    }
+
+    /// 每只喇叭的复合（行和）幅度响应，dB re 单位内容：20·log10|Σ_i H_ji(f)|。
+    fn lane_gain_db(filters: &[Vec<Vec<f64>>]) -> Vec<Vec<f64>> {
+        let fft = Fft::new(T_NF);
+        let bins = T_NF / 2 + 1;
+        filters
+            .iter()
+            .map(|cols| {
+                let mut acc = vec![Cx::new(0.0, 0.0); bins];
+                for f in cols {
+                    let buf = fft.forward_real(f);
+                    for b in 0..bins {
+                        acc[b] += buf[b];
+                    }
+                }
+                acc.iter()
+                    .map(|c| 20.0 * c.norm().max(1e-300).log10())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// [lo, hi] Hz 内的最大复合增益（dB）。
+    fn band_max(gain_db: &[f64], lo: f64, hi: f64) -> f64 {
+        let mut m = f64::NEG_INFINITY;
+        for (b, g) in gain_db.iter().enumerate() {
+            let f = b as f64 * T_FS / T_NF as f64;
+            if f >= lo && f <= hi && *g > m {
+                m = *g;
+            }
+        }
+        m
+    }
+
+    /// 五路同播的预测总响应 y[t] = Σ_j conv(plant_j, row_j)[t]（与 `lab bench` 同口径）。
+    fn total_response(pl: &[Vec<f64>], filters: &[Vec<Vec<f64>>]) -> Vec<f64> {
+        let n_lane = pl.len();
+        let max_plant = pl.iter().map(|p| p.len()).max().unwrap_or(0);
+        let max_row = filters
+            .iter()
+            .flat_map(|cols| cols.iter())
+            .map(|f| f.len())
+            .max()
+            .unwrap_or(0);
+        let fft = Fft::new(next_pow2(max_plant + max_row));
+        let mut y = vec![0.0f64; T_SEG];
+        for j in 0..n_lane {
+            let mut row = vec![0.0f64; max_row];
+            for f in &filters[j] {
+                for (t, v) in f.iter().enumerate() {
+                    row[t] += *v;
+                }
+            }
+            let c = fft.convolve(&pl[j], &row, T_SEG);
+            for (t, v) in c.iter().enumerate() {
+                y[t] += *v;
+            }
+        }
+        y
+    }
+
+    /// 频带能量（dB）：[lo, hi] Hz 内 |Y(f)|² 的平均值。
+    fn band_energy_db(y: &[f64], lo: f64, hi: f64) -> f64 {
+        let fft = Fft::new(y.len());
+        let spec = fft.forward_real(y);
+        let df = T_FS / y.len() as f64;
+        let mut acc = 0.0f64;
+        let mut n = 0usize;
+        for (b, c) in spec.iter().enumerate().take(y.len() / 2 + 1) {
+            let f = b as f64 * df;
+            if f >= lo && f <= hi {
+                acc += c.norm_sqr();
+                n += 1;
+            }
+        }
+        10.0 * (acc / n.max(1) as f64).max(1e-300).log10()
+    }
+
+    /// 解析：重复 + 等号写法都累加；没给就是空；别的参数不会被误吞。
+    #[test]
+    fn band_cap_parses_repeated_and_equals_form() {
+        let args: Vec<String> = [
+            "--plants",
+            "/tmp/x",
+            "--band-cap",
+            "45:60:32",
+            "--only",
+            "joint-pl-100",
+            "--band-cap=70.5:90:-3.5",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let caps = parse_band_caps(&args).expect("合法 --band-cap 必须解析成功");
+        assert_eq!(caps, vec![(45.0, 60.0, 32.0), (70.5, 90.0, -3.5)]);
+        assert!(parse_band_caps(&[]).expect("没给也成功").is_empty());
+        // 紧凑/长写法是给人看的，至少要带上三个数、别把 45.5 打成 46。
+        assert_eq!(band_caps_compact(&caps), "45–60:+32 70.5–90:-3.5");
+        assert!(band_caps_text(&caps).contains("45–60 Hz <= +32 dB"));
+        assert_eq!(band_caps_compact(&[]), "—");
+    }
+
+    /// 解析：所有非法值都必须 Err（否则 CLI 会静默不生效）。
+    #[test]
+    fn band_cap_rejects_bad_values() {
+        for bad in [
+            "45:60",
+            "45:60:32:9",
+            "x:60:32",
+            "45:x:32",
+            "45:60:nan",
+            "45:60:inf",
+            "45:60:-inf",
+            "-1:60:32",
+            "60:60:32",
+            "70:60:32",
+        ] {
+            let args: Vec<String> = vec!["--band-cap".to_string(), bad.to_string()];
+            assert!(
+                parse_band_caps(&args).is_err(),
+                "--band-cap {bad:?} 必须被拒（否则会静默不生效）"
+            );
+        }
+        assert!(
+            parse_band_caps(&["--band-cap".to_string()]).is_err(),
+            "缺值必须被拒"
+        );
+        assert!(
+            parse_band_caps(&["--band-cap".to_string(), "".to_string()]).is_err(),
+            "空值必须被拒"
+        );
+    }
+
+    /// 生效：频段内每路压到 cap 以下；其它频段形状/EDC 不变差超过 0.5 dB。
+    #[test]
+    fn band_cap_binds_in_band_and_keeps_other_bands() {
+        let pl = plants();
+        let c = cfg();
+        let open = khaen_mimo_joint::solve_joint_with(&pl, &c, &Allocation::default())
+            .expect("无频段上限的求解");
+        // 频段上限只给 0 dB（全局允许 +20 dB，实际可达约 +7 dB），一定最紧。
+        let caps = parse_band_caps(&["--band-cap".to_string(), "55:72:0".to_string()])
+            .expect("解析 --band-cap 55:72:0");
+        let capped = khaen_mimo_joint::solve_joint_with(
+            &pl,
+            &c,
+            &Allocation {
+                band_caps: caps.clone(),
+                ..Allocation::default()
+            },
+        )
+        .expect("带频段上限的求解");
+
+        let gain_open = lane_gain_db(&open.filters);
+        let gain_capped = lane_gain_db(&capped.filters);
+        let cap_db = 0.0;
+        for j in 0..pl.len() {
+            let m_open = band_max(&gain_open[j], 55.0, 72.0);
+            let m_cap = band_max(&gain_capped[j], 55.0, 72.0);
+            eprintln!(
+                "  lane {j}: 55–72 Hz 最大复合增益 无上限 {m_open:+.2} dB / 有上限 {m_cap:+.2} dB（cap {cap_db:+.1}）"
+            );
+            assert!(
+                m_cap <= cap_db + 0.05,
+                "lane {j} 频段内仍然超过 cap：{m_cap:+.2} > {cap_db:+.1} dB"
+            );
+        }
+        let worst_open = (0..pl.len())
+            .map(|j| band_max(&gain_open[j], 55.0, 72.0))
+            .fold(f64::NEG_INFINITY, f64::max);
+        eprintln!(
+            "  可达电平：无上限 {:+.2} dB（上限 {:+.2} dB）/ 有上限 {:+.2} dB（上限 {:+.2} dB）",
+            open.level_db, open.max_level_db, capped.level_db, capped.max_level_db
+        );
+        assert!(
+            worst_open > cap_db + 3.0,
+            "cap 没起作用：无上限时频段内最大也只有 {worst_open:+.2} dB"
+        );
+        // 最差那一路必须真的被压下来（不是「本来就没超」）。
+        let (worst_lane, m_open_worst) = (0..pl.len())
+            .map(|j| (j, band_max(&gain_open[j], 55.0, 72.0)))
+            .fold(
+                (0usize, f64::NEG_INFINITY),
+                |a, b| if b.1 > a.1 { b } else { a },
+            );
+        let m_cap_worst = band_max(&gain_capped[worst_lane], 55.0, 72.0);
+        assert!(
+            m_cap_worst < m_open_worst - 3.0,
+            "最差 lane {worst_lane} 只被压了 {:.2} dB（{m_open_worst:+.2} -> {m_cap_worst:+.2}），cap 没真的生效",
+            m_open_worst - m_cap_worst
+        );
+        assert!(
+            capped.level_db < open.level_db - 1.0,
+            "频段上限应当压低整体可达电平：capped {:+.2} vs open {:+.2} dB",
+            capped.level_db,
+            open.level_db
+        );
+
+        // 「其它频段不变差」：先扣掉整体电平变化，再看形状有没有被改坏。
+        let y_open = total_response(&pl, &open.filters);
+        let y_cap = total_response(&pl, &capped.filters);
+        let level_delta = capped.level_db - open.level_db;
+        for (lo, hi) in [(90.0f64, 130.0), (140.0, 200.0)] {
+            let d =
+                (band_energy_db(&y_cap, lo, hi) - band_energy_db(&y_open, lo, hi)) - level_delta;
+            eprintln!(
+                "  {lo:.0}–{hi:.0} Hz：扣掉整体电平 {level_delta:+.2} dB 后形状差 {d:+.3} dB"
+            );
+            assert!(
+                d.abs() <= 0.5,
+                "{lo:.0}–{hi:.0} Hz 形状被频段上限改坏了 {d:+.3} dB（> 0.5）"
+            );
+        }
+        let edc_open =
+            crate::metrics::edc_at(&y_open, crate::dsp::argmax_abs(&y_open), &[50.0], T_FS)[0];
+        let edc_cap =
+            crate::metrics::edc_at(&y_cap, crate::dsp::argmax_abs(&y_cap), &[50.0], T_FS)[0];
+        eprintln!("  EDC50：无上限 {edc_open:+.2} dB / 有上限 {edc_cap:+.2} dB");
+        assert!(
+            (edc_cap - edc_open).abs() <= 0.5,
+            "频段上限让衰减变差 {:.3} dB（> 0.5）",
+            edc_cap - edc_open
+        );
     }
 }

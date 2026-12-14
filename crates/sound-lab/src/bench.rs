@@ -26,7 +26,10 @@ use serde_json::{json, Value};
 use khaen_mimo_joint::{solve_joint_with, Allocation, Budget, JointConfig, Weighting};
 
 use crate::cfg::{LabParams, LANE_PHYS, N_CHANNELS};
-use crate::cli::{make_sweep, DEFAULT_LEVEL_DBFS, SWEEP_BAND};
+use crate::cli::{
+    band_caps_compact, band_caps_json, band_caps_text, make_sweep, parse_band_caps,
+    DEFAULT_LEVEL_DBFS, SWEEP_BAND,
+};
 use crate::design::load_plants;
 use crate::dsp::{argmax_abs, next_pow2, Fft};
 use crate::io;
@@ -180,6 +183,9 @@ struct BenchRow {
     support: f64,
     disabled: Vec<usize>,
     budget_db: f64,
+    /// 逐频段复合增益上限（`--band-cap`，所有方案共用；空 = 没给）。
+    /// 基线不经过求解器，恒为空（表里记 `—`）。
+    band_caps: Vec<(f64, f64, f64)>,
     /// 求解器达到的目标电平（dB re 单位延迟脉冲）；基线为 None（不适用）。
     level_db: Option<f64>,
     max_level_db: Option<f64>,
@@ -209,7 +215,7 @@ struct BenchRow {
 
 // ---------------------------------------------------------------- 入口
 
-/// `khaen-sound lab bench [--plants <DIR>] [--out <DIR>] [--only <id>] [--render]`
+/// `khaen-sound lab bench [--plants <DIR>] [--out <DIR>] [--only <id>] [--render] [--band-cap ...]`
 pub fn run(data_dir: &Path, rest: &[String]) -> Result<i32> {
     if rest.iter().any(|a| a == "--help" || a == "-h") {
         outln!("{}", usage());
@@ -221,6 +227,9 @@ pub fn run(data_dir: &Path, rest: &[String]) -> Result<i32> {
         _ => data_dir.join("bench"),
     };
     let render = rest.iter().any(|a| a == "--render");
+    // 逐频段预算（T375）：所有方案共用同一组上限，与 --only/--plants/--out/--render
+    // 正交（只影响 Allocation，不影响别处的解析）。非法值在解析处就 bail → 退出码 2。
+    let band_caps = parse_band_caps(rest)?;
     // --plan 只是给「这一次要跑哪套方案」一个显式名字，防止以后加第二套时混淆。
     if let Some(v) = opt(rest, "--plan") {
         if v.trim() != PLAN_ID {
@@ -265,15 +274,28 @@ pub fn run(data_dir: &Path, rest: &[String]) -> Result<i32> {
             continue;
         }
         outln!("  求解 {} …", plan.id);
-        rows.push(run_plan(&p, &plant_time, plan, render_ctx.as_ref())?);
+        rows.push(run_plan(
+            &p,
+            &plant_time,
+            plan,
+            render_ctx.as_ref(),
+            &band_caps,
+        )?);
     }
     // 基线总是算（和 --only 无关）：差值列要用它当参照。
     outln!("  算基线 {} …", BASELINE_ID);
     rows.push(baseline_row(&p, &plant_time, render_ctx.as_ref())?);
 
-    print_report(&p, &plants_dir, &plant_time, &rows, render);
-    let (md_path, json_path) =
-        write_outputs(&p, &plants_dir, &out_dir, &plant_time, &rows, render)?;
+    print_report(&p, &plants_dir, &plant_time, &rows, render, &band_caps);
+    let (md_path, json_path) = write_outputs(
+        &p,
+        &plants_dir,
+        &out_dir,
+        &plant_time,
+        &rows,
+        render,
+        &band_caps,
+    )?;
     outln!();
     outln!("  已写 {}", md_path.display());
     outln!("  已写 {}", json_path.display());
@@ -311,12 +333,14 @@ fn run_plan(
     plant_time: &[Vec<f64>],
     plan: &BenchPlan,
     render_ctx: Option<&RenderCtx>,
+    band_caps: &[(f64, f64, f64)],
 ) -> Result<BenchRow> {
     let cfg = make_cfg(p, plan.lookahead_ms, plan.budget_db);
     let alloc = Allocation {
         weighting: plan.weighting,
         support: plan.support,
         disabled: plan.disabled.to_vec(),
+        band_caps: band_caps.to_vec(),
         ..Allocation::default()
     };
     let sol = solve_joint_with(plant_time, &cfg, &alloc)
@@ -366,6 +390,7 @@ fn run_plan(
         support: plan.support,
         disabled: plan.disabled.to_vec(),
         budget_db: plan.budget_db,
+        band_caps: band_caps.to_vec(),
         level_db: Some(sol.level_db),
         max_level_db: Some(sol.max_level_db),
         raw_level_db: Some(sol.raw_level_db),
@@ -426,6 +451,8 @@ fn baseline_row(
         support: 0.0,
         disabled: Vec::new(),
         budget_db: BASELINE_BUDGET_DB,
+        // 基线不过求解器：频段上限对它没有落点，表里记 `—`。
+        band_caps: Vec::new(),
         level_db: None,
         max_level_db: None,
         raw_level_db: None,
@@ -694,6 +721,7 @@ fn print_report(
     plant_time: &[Vec<f64>],
     rows: &[BenchRow],
     render: bool,
+    caps: &[(f64, f64, f64)],
 ) {
     outln!();
     outln!("lab bench —— 六个支援方案 + 一条基线（**预测**：离线仿真，不出声）");
@@ -708,6 +736,21 @@ fn print_report(
         "  预算 数字顶 0 dBFS、内容 -{:.0} dBFS（允许复合增益 +{:.0} dB），cfg.level_db = None；联合迭代 {} 轮",
         BENCH_PLANS[0].budget_db, BENCH_PLANS[0].budget_db, JOINT_ITERATIONS
     );
+    let budget_db = BENCH_PLANS[0].budget_db;
+    outln!(
+        "  逐频段预算 {}（cap_db 与「允许复合增益 +{budget_db:.0} dB」同一基准；更松的频段上限不起作用）",
+        band_caps_text(caps)
+    );
+    let loose: Vec<String> = caps
+        .iter()
+        .filter(|(_, _, c)| *c >= budget_db)
+        .map(|(lo, hi, c)| {
+            format!("{lo:.0}–{hi:.0} Hz 的上限 {c:+.1} dB 不比 +{budget_db:.0} dB 更紧，不会起作用")
+        })
+        .collect();
+    if !loose.is_empty() {
+        outln!("  注意：{}", loose.join("；"));
+    }
     outln!(
         "  响应口径：五路同播同一内容 → y = Σ_j conv(plant_j, row_j)，row_j = Σ_i filters[j][i]"
     );
@@ -848,6 +891,7 @@ fn param_table(rows: &[BenchRow]) -> Table {
             "support",
             "关掉",
             "预算dB",
+            "频段上限",
             "迭代",
             "分配轮",
             "分配收敛",
@@ -859,8 +903,8 @@ fn param_table(rows: &[BenchRow]) -> Table {
             "feasible",
         ],
         &[
-            false, true, true, false, true, false, true, true, true, false, true, true, true, true,
-            true, false,
+            false, true, true, false, true, false, true, false, true, true, true, false, true,
+            true, true, true, true, false,
         ],
     );
     for r in rows {
@@ -884,6 +928,7 @@ fn param_table(rows: &[BenchRow]) -> Table {
                     .join(",")
             },
             format!("{:.0}", r.budget_db),
+            band_caps_compact(&r.band_caps),
             match r.iterations {
                 Some(v) => v.to_string(),
                 None => "—".to_string(),
@@ -1140,6 +1185,7 @@ fn write_outputs(
     plant_time: &[Vec<f64>],
     rows: &[BenchRow],
     render: bool,
+    band_caps: &[(f64, f64, f64)],
 ) -> Result<(PathBuf, PathBuf)> {
     let created = report::now_string();
     let plants_json: Vec<Value> = (0..plant_time.len())
@@ -1157,7 +1203,9 @@ fn write_outputs(
         })
         .collect();
 
-    let md = report_md(p, plants_dir, out_dir, plant_time, rows, &created, render);
+    let md = report_md(
+        p, plants_dir, out_dir, plant_time, rows, &created, render, band_caps,
+    );
     let md_path = out_dir.join("bench.md");
     io::write_text(&md_path, &md)?;
 
@@ -1182,6 +1230,8 @@ fn write_outputs(
             "eval_lo": p.eval_lo,
             "eval_hi": p.eval_hi,
             "budget": { "max_peak_dbfs": 0.0, "content_peak_dbfs": -BENCH_PLANS[0].budget_db, "per_lane_dbfs": null },
+            // 逐频段上限（整次运行共用；[] = 没给 --band-cap）
+            "band_caps": band_caps_json(band_caps),
             "level_db": null,
             "iterations": JOINT_ITERATIONS,
             "step": JOINT_STEP,
@@ -1225,6 +1275,8 @@ fn row_json(r: &BenchRow, p: &LabParams) -> Value {
             "support": r.support,
             "disabled": r.disabled,
             "budget_db": r.budget_db,
+            // 逐频段上限（cap_db 与 budget_db 同一基准；[] = 没给）
+            "band_caps": band_caps_json(&r.band_caps),
             "level_db": null,
         },
         "solution": {
@@ -1264,6 +1316,7 @@ fn report_md(
     rows: &[BenchRow],
     created: &str,
     render: bool,
+    band_caps: &[(f64, f64, f64)],
 ) -> String {
     let mut s = String::new();
     s.push_str("# lab bench —— 六个支援方案 + 一条基线\n\n");
@@ -1305,6 +1358,11 @@ fn report_md(
     s.push_str(&format!(
         "| 预算 | 数字顶 0 dBFS、内容 -{:.0} dBFS（允许复合增益 +{:.0} dB），`cfg.level_db = None` |\n",
         BENCH_PLANS[0].budget_db, BENCH_PLANS[0].budget_db
+    ));
+    let caps_compact = band_caps_compact(band_caps);
+    s.push_str(&format!(
+        "| 逐频段上限 | {}（cap_db 与「允许复合增益」同一基准；`—` = 没给 `--band-cap`） |\n",
+        caps_compact
     ));
     s.push_str(&format!(
         "| 迭代 | {} 轮联合迭代，step {}，reg {} |\n",
@@ -1391,6 +1449,7 @@ fn report_md(
     s.push_str("- **峰值保护(回退dB)**：是否触发峰值保护 + 回退量。没给 `--render` 时按「每路峰值需求是否超 0 dBFS」判；给了 `--render` 时按渲染 WAV 的整体回退量判（请求 -24.5 dBFS，超过顶端余量才回退）。\n");
     s.push_str("- **EDC20…400**：相对段能量的反向能量累积（dB，越负 = 衰减越快）。**EDT 秒**：T10，从峰值起反向能量掉 10 dB 的时间。**起伏 dB**：评价带内 |X| 的 p95 − p5（中位数归一后）。\n");
     s.push_str("- **pred电平dB**：五路同播**总响应**的带内中位电平（与可达电平同一参考）。五路放的是同一内容、同相叠加，所以它 ≈ 可达电平 + 20·log10(5) ≈ +14 dB；两者相差约 14 dB 是正常的，不是算错。\n");
+    s.push_str("- **逐频段上限**：`--band-cap lo:hi:cap_db` 在 [lo, hi] Hz 内给每只喇叭的复合增益设上限（与全局预算取更紧者；求解器按最紧频点整体回退电平），`—` = 本次没给。\n");
     s.push_str("- **基线**：`y = Σ_j plant_j` 本身（单位增益、无修正），是最朴素的「五路一起推同一内容」。\n");
     s.push_str(
         "- 本文件里所有数字都是仿真值；机器可读版见同目录 `bench.json`（`kind: predicted`）。\n",
@@ -1412,6 +1471,12 @@ pub fn usage() -> String {
         "                  基线不受 --only 影响，总是算（差值列要用它当参照）",
         "  --render        额外写出 22 声道 24 bit 48 kHz WAV 播放文件",
         "                  （一整段 25 s 连续扫频、五路同播；只落盘，不会出声）",
+        "  --band-cap <lo>:<hi>:<cap_db>",
+        "                  逐频段复合增益上限，可重复（例：--band-cap 45:60:32）。",
+        "                  cap_db 与方案预算同一基准（相对内容电平的 dB）：预算 38 dB 时，",
+        "                  45–60 Hz 限 32 dB = 该频段内每只喇叭的复合增益最多 +32 dB。",
+        "                  与每路预算取更紧者；比 38 dB 更松则不起作用；对所有方案生效。",
+        "                  校验 lo < hi、lo >= 0、cap_db 有限，非法值退出码 2。",
         "",
         "方案表（固定）：",
         "  joint-global-100   前视 100 ms  Global   support 1.0  预算 38 dB",
