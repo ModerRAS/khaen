@@ -300,6 +300,33 @@ const CAPTURE_TOL_S: f64 = 0.05;
 /// 这类结果以前会被当成一次成功的测量写进审计。
 const NO_STIMULUS_DB: f64 = 15.0;
 
+/// 测量段信噪比判据（dB）：**预测**声压相对录音底噪至少要高这么多。
+///
+/// 为什么要有它（2026-12-14 15:05 现场）：`campaign --gain-db -66` 把 −24.50 dBFS 的
+/// 七方案渲染压到 −90.50 dBFS 才播，预测 41.4 dB SPL 与录音底噪 41.7 dB SPL 只差
+/// 0.3 dB——麦克风录到的全是房间底噪（33/34 s 全程 −57 dBFS 平直、没有 2.5 s 起的扫频
+/// 起点），反卷积把噪声当冲激响应，`bench-compare` 于是给出 EDC50 −1.75…−2.24 dB、
+/// EDT 0.16–0.53 s，四条全判「OK」。
+///
+/// 为什么旧的 [`NO_STIMULUS_DB`] 抓不到：它只看「实测比预测**低** 15 dB」，
+/// 而这次实测（底噪）比预测**高** 14–29 dB（`mic_minus_pred_db` 就是 +13.9…+28.9），
+/// 于是 ok=true。单边判据管不了「预测本身就已经低于底噪」这一类。
+///
+/// 判据用**预测**而不是实测：预测声压与底噪都在播放前/录音后立刻可知，
+/// 不依赖扫频是否真的被录到形态对不对，纯算术、可单测。
+/// EDC50 要 25 dB 动态，12 dB 已经是松到不能再松的下限。
+const MIN_STIMULUS_SNR_DB: f64 = 12.0;
+
+/// 预测声压 − 录音底噪（dB）；负数说明预测的激励还不如底噪响。
+fn stimulus_snr_db(predicted_spl: f64, noise_spl: f64) -> f64 {
+    predicted_spl - noise_spl
+}
+
+/// 这段录音有没有可能评出衰减尾巴（见 [`MIN_STIMULUS_SNR_DB`]）。NaN 一律不放行。
+fn stimulus_snr_ok(snr_db: f64) -> bool {
+    snr_db.is_finite() && snr_db >= MIN_STIMULUS_SNR_DB
+}
+
 /// 标定隐含的「文件数字峰值 → 麦克风数字峰值」链路增益（dB）。
 ///
 /// 由两个常数反推：文件 dBFS + CHAIN_GAIN_DB = 麦克风 dB SPL，而麦克风
@@ -1200,8 +1227,9 @@ fn measure_inner(args: &[String], now: i64) -> i32 {
     // 实测 vs 预测：两个口径都写出来，别让「差 20 dB」再变成猜谜。
     let mic_stats = raw_stats(&mic_path, lead).ok();
     let mut chain_gain_observed: Option<f64> = None;
+    let mut stimulus_snr: Option<f64> = None;
     let predicted_ref = seg_pred_spl.unwrap_or_else(|| predict_spl(eff_peak_dbfs));
-    if let Some((peak, _clip, _noise)) = &mic_stats {
+    if let Some((peak, _clip, noise)) = &mic_stats {
         let pk = norm_to_dbfs(*peak);
         let spl = dbfs_to_spl(pk);
         chain_gain_observed = Some(pk - eff_peak_dbfs);
@@ -1209,6 +1237,17 @@ fn measure_inner(args: &[String], now: i64) -> i32 {
             failures.push(format!(
                 "没出声：实测麦克风峰值 {spl:.1} dB SPL 比预测 {predicted_ref:.1} dB SPL 低 {:.1} dB（判据 {NO_STIMULUS_DB:.0} dB）",
                 predicted_ref - spl
+            ));
+        }
+        // 反方向的那一半（2026-12-14，T381）：预测本身就贴着底噪时，实测只会录到底噪，
+        // 上面那条「比预测低 15 dB」永远不会触发（实测反而更高）。这种录音不可能评出
+        // 衰减尾巴，必须当场判失败并点名增益——否则下游会把它当成一次成功的测量。
+        let noise_spl = dbfs_to_spl(norm_to_dbfs(*noise));
+        let snr = stimulus_snr_db(predicted_ref, noise_spl);
+        stimulus_snr = Some(snr);
+        if !stimulus_snr_ok(snr) {
+            failures.push(format!(
+                "信噪比不足：预测 {predicted_ref:.1} dB SPL 只比录音前导底噪 {noise_spl:.1} dB SPL 高 {snr:.1} dB（判据 {MIN_STIMULUS_SNR_DB:.0} dB）——本次增益 {gain_db:+.1} dB 把激励压到了底噪附近，反卷积只会得到噪声；先把 --gain-db 调回到能听见再测"
             ));
         }
     }
@@ -1254,6 +1293,9 @@ fn measure_inner(args: &[String], now: i64) -> i32 {
             "  \"mic_noise_spl\": {:.1},",
             dbfs_to_spl(norm_to_dbfs(*noise))
         );
+        if let Some(snr) = stimulus_snr {
+            outln!("  \"stimulus_snr_db\": {snr:.1},");
+        }
         if let Some(g) = chain_gain_observed {
             outln!("  \"chain_gain_observed_db\": {g:.2},");
         }
@@ -2035,6 +2077,45 @@ mod tests {
     use super::*;
 
     /// 13.2 s 激励文件 + lead 1.0 + tail 1.5：旧口径 16 s，只比播放结束多 1.8 s。
+    /// 2026-12-14 15:05 那次：`campaign --gain-db -66` 把 −24.50 dBFS 的渲染压到
+    /// −90.50 dBFS 才播 ⇒ 预测 41.4 dB SPL，而录音前导底噪按实测 −70.48 dBFS 折成
+    /// 41.7 dB SPL。旧的单边判据（只查「实测比预测低 15 dB」）放过它：实测（底噪）
+    /// 反而比预测高。新判据必须拒绝。
+    #[test]
+    fn snr_gate_rejects_the_20261214_overattenuation() {
+        // 渲染峰值 −24.50 dBFS + 播放增益 −66 dB = −90.50 dBFS
+        let pred = predict_spl(-24.5 - 66.0);
+        assert!(
+            (pred - 41.4).abs() < 0.05,
+            "预测应约 41.4 dB SPL，实际 {pred}"
+        );
+        // rec-full/joint-global-100_motu 那次实测的左声道前导 RMS
+        let noise_spl = dbfs_to_spl(-70.48);
+        let snr = stimulus_snr_db(pred, noise_spl);
+        assert!(
+            snr < 0.0,
+            "这次 SNR 应是负的（预测还不如底噪），实际 {snr:.2} dB"
+        );
+        assert!(!stimulus_snr_ok(snr), "−66 dB 那次必须被判为信噪比不足");
+        // 为什么旧判据失效：实测比预测**高**，不是低
+        assert!(noise_spl > pred, "底噪应高于预测（这正是旧判据的盲区）");
+    }
+
+    /// 闸门不能把正常测量拦掉：2026-12-14 15:00 的真机 plant 采集（gain −37）——
+    /// 预测 70.4 dB SPL、左声道前导底噪 −69.57 dBFS ≈ 42.6 dB SPL ⇒ 27.8 dB。
+    #[test]
+    fn snr_gate_passes_a_real_capture() {
+        let pred = predict_spl(-24.5 - 37.0);
+        let noise_spl = dbfs_to_spl(-69.57);
+        let snr = stimulus_snr_db(pred, noise_spl);
+        assert!(snr > 25.0, "现场信噪比应 >25 dB，实际 {snr:.1}");
+        assert!(stimulus_snr_ok(snr));
+        // 边界：恰好在判据上放行，差一点就拒绝，NaN 一律拒绝
+        assert!(stimulus_snr_ok(MIN_STIMULUS_SNR_DB));
+        assert!(!stimulus_snr_ok(MIN_STIMULUS_SNR_DB - 0.01));
+        assert!(!stimulus_snr_ok(f64::NAN));
+    }
+
     #[test]
     fn record_window_covers_playback_plus_tail_plus_margin() {
         let (lead, play, tail) = (1.0, 13.2, 1.5);
