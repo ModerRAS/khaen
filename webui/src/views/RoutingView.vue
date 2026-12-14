@@ -1395,6 +1395,24 @@ onBeforeUnmount(() => {
       </span>
     </header>
 
+    <!-- 手机：预设入口。桌面工具条在手机上整条隐藏（T48 起的手机版布局），
+         但「预设」在手机上一度没有任何入口（用户 2026-12-14 反馈「功能变少了」）；
+         这里只补预设三键，撤销/提交仍在底部提交卡，确认框与桌面同一条路径（T367）。 -->
+    <div v-if="isMobile" class="k-row toolbar mob-preset" data-testid="mob-presets">
+      <span class="k-small k-dim">{{ t('routingV2.preset') }}</span>
+      <button
+        v-for="preset in PRESETS"
+        :key="preset.name"
+        class="k-btn k-btn--sm ghost"
+        type="button"
+        :disabled="readonly"
+        :title="t(preset.hint)"
+        @click="applyPreset(preset.name)"
+      >
+        {{ t(preset.key) }}
+      </button>
+    </div>
+
     <!-- 桌面工具条：手机不显示（手机的操作入口全在列表 + 底部提交卡里） -->
     <div v-if="!isMobile" class="k-row toolbar">
       <span class="k-small k-dim">{{ t('routingV2.preset') }}</span>
