@@ -76,6 +76,28 @@ fn opt_str(args: &[String], name: &str, def: &str) -> String {
     opt(args, name).unwrap_or(def).to_string()
 }
 
+/// 严格取一个 f64 选项（T382）：**没出现** ⇒ None；出现了但**缺值**或**不是有限数** ⇒ Err。
+///
+/// 与 `opt_f64` 的区别就是"不静默"：`opt_f64(rest, "--x", 0.0)` 会把 `--x abc` 悄悄当成默认值，
+/// 于是"我明明设了参数"与"根本没设"在产物里长得一模一样（T380 的 `--play-gain-db` 就是为此写了
+/// 专用解析）。这里做成通用版：值以 `--` 开头一律当"缺值"报——`opt` 式解析会把下一个参数当值吃掉。
+/// 上层 `run()` 把 Err 映射成**退出码 2**（用法错误）。
+fn strict_f64_opt(args: &[String], name: &str) -> Result<Option<f64>> {
+    let Some(i) = args.iter().position(|a| a == name) else {
+        return Ok(None);
+    };
+    let Some(raw) = args.get(i + 1) else {
+        bail!("{name} 缺值：后面需要一个数值");
+    };
+    if raw.starts_with("--") {
+        bail!("{name} 缺值：紧跟的 {raw:?} 像是另一个参数");
+    }
+    match raw.trim().parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(Some(v)),
+        _ => bail!("{name} {raw:?} 不是有限数值（不允许 NaN/inf）"),
+    }
+}
+
 // ---------------------------------------------------------------- 逐频段预算
 //
 // `--band-cap <lo_hz>:<hi_hz>:<cap_db>`（可重复）是求解器
@@ -1416,15 +1438,34 @@ fn render_solo_lane(
     chans
 }
 
-/// 唤醒前导相对**目标通道测量段峰值**的电平（dB，默认低 30 dB）。
-pub const WAKE_LEAD_BELOW_DB: f64 = 30.0;
+/// 唤醒前导的默认频率（Hz）：**100 Hz**（用户 2026-12-14 裁定，工作区 AGENTS.md §8.2）。
+///
+/// 为什么不是 45 Hz：2026-12-14 15:00 真机实测，45 Hz 前导把 lane4（ch7 = Neumann KH 750）
+/// 的麦克风峰值推到 **90.5 dB SPL**，远超用户 80 dB 上限——低频效率高的低音炮在 45 Hz 最"响"。
+/// 100 Hz 仍在 KH 750 自动待机的唤醒带内，且不必靠抬电平才听得见。
+pub const WAKE_LEAD_FREQ_HZ: f64 = 100.0;
+/// 唤醒前导相对**目标通道测量段峰值**的电平（dB，默认 **−47.4 dB** = 比测量段低 47.4 dB）。
+///
+/// 推导（工作区 AGENTS.md §8.1 口径 `SPL_peak ≈ 文件峰值dBFS + gain_db + 131.9`，与测量段同一 gain）：
+///   * 测量段文件峰值 −24.5 dBFS ⇒ 单元增益下 107.4 dB SPL（= −24.5 + 131.9）；
+///   * 前导要落在 **60 dB SPL** ⇒ 绝对电平 = 60 − 131.9 = **−71.9 dBFS**；
+///   * 相对测量段 = −71.9 − (−24.5) = **−47.4 dB**。
+///
+/// 旧值 −30 dB（45 Hz 时代）作废：它把前导抬到 −54.5 dBFS（单元增益 76.4 dB SPL、真机实测 90.5），
+/// 正是 2026-12-14 那次事故；用户裁定「不要比测量段更响」，所以本值必须为负。
+pub const WAKE_LEAD_REL_DB: f64 = -47.4;
 /// 唤醒前导的默认时长（秒）：6 s；`--wake-lead-s 0` 关闭。
 ///
-/// 为什么默认开（2026-12-14 真机）：ch7 是 Neumann KH 750 DSP 低音炮，自动待机要 >5 s 持续
-/// 信号才醒。6 s / 45 Hz / 相对测量段 -30 dB 的前导把 lane4 麦克风峰值从 56.7 抬到 62.5
-/// dB SPL（+5.8 dB）。关掉就回到"文件 0 s 起即测量段"的旧布局；plant 按 stim.json 的
-/// measure_offset_s 切段，两种布局都不会猜。
+/// 为什么默认开（2026-12-14 真机）：ch7 是 Neumann KH 750 DSP 低音炮，自动待机要 **>5 s 持续
+/// 信号**才醒（用户 2026-12-14 裁定：时长 > 5 s，默认 6 s）。关掉就回到"文件 0 s 起即测量段"
+/// 的旧布局；plant 按 stim.json 的 measure_offset_s 切段，两种布局都不会猜。
 pub const WAKE_LEAD_DEFAULT_S: f64 = 6.0;
+/// 链路常数（dB）：0 dBFS 文件峰值 ⇒ **131.9 dB SPL**（单元增益，标定不确定度 ±5 dB）。
+///
+/// 与 crates/sound-tool/src/cli.rs 的 `CHAIN_GAIN_DB = 131.9` 同一口径（工作区 AGENTS.md §8.1）。
+/// 这里只用于账本里的**预测**（wake_lead.predicted_spl_db），不参与任何闸门：
+/// 「预测 > 80 dB SPL 拒绝执行、退出码 6」的判定在 sound-tool。
+pub const SPL_CHAIN_GAIN_DB: f64 = 131.9;
 /// 唤醒前导时长上限（秒）：再长只是白占播放时长预算（gate 按连续时长/日配额审计）。
 pub const WAKE_LEAD_MAX_S: f64 = 10.0;
 /// `io::write_wav24_multi` 的采样夹断上限（±0.9999，见 io.rs）。
@@ -1433,19 +1474,19 @@ pub const WAKE_LEAD_MAX_S: f64 = 10.0;
 /// 那时写进 WAV 的真实波形就是夹断后的，stim.json 要与 WAV 实测一致，不能记"应然值"。
 pub const SEQ_WAV_CEILING: f64 = 0.9999;
 
-/// 唤醒前导：auto-standby 的低音炮需要先被叫醒，6 s 弱扫频才有人应答。
+/// 唤醒前导：auto-standby 的低音炮需要先被叫醒，一段**持续 >5 s** 的弱正弦才有人应答。
 ///
-/// 为什么（2026-12-14 真机）：ch7 是 Neumann KH 750 DSP 低音炮，自动待机要 >5 s 持续信号才醒；
-/// 6 s / 45 Hz / 相对测量段 -30 dB 的前导把 lane4 麦克风峰值从 56.7 抬到 62.5 dB SPL
-/// （+5.8 dB），所以默认开（`--wake-lead-s 0` 关闭）。另有一层背景：T351 的
-/// "整文件峰值"公共缩放把目标 lane 的扫频压到 -55.8 dBFS（见 StimLaneScale），这一路本来就更容易
-/// 叫不醒——两件事一起改。
-/// 做法：每个 seq 文件开头放 wake_s 秒 45 Hz 正弦（默认比**目标通道测量段峰值**低 30 dB），
-/// 只送一个声道（solo 布局：该文件的目标通道；cancel 布局：ch7 低音炮）；其余声道在同一段
-/// 时间补静音，保证文件长度与测量段起点一致。
-/// 代价：文件长 wake_s 秒；plant 必须按 stim.json 的 measure_offset_s 切段（不靠猜），
+/// 为什么（用户 2026-12-14 裁定，工作区 AGENTS.md §8.2）：唤醒信号 = **100 Hz、60 dB SPL**，
+/// 时长 > 5 s（Neumann KH 750 自动待机要持续信号才醒），默认 6 s。与测量段同一 gain 下，
+/// 60 dB SPL 对应文件峰值 −71.9 dBFS，即比测量段（−24.5 dBFS）低 47.4 dB（见 WAKE_LEAD_REL_DB）。
+/// 2026-12-14 15:00 真机实测的旧口径（45 Hz、−30 dB、−54.5 dBFS）把 lane4 推到 **90.5 dB SPL**，
+/// 是这次改口径的直接原因；前导**绝不许**成为文件里最响的部分。
+/// 做法：每个 seq 文件开头放 dur_s 秒 freq_hz 正弦（默认 6 s / 100 Hz / 比**目标通道测量段峰值**
+/// 低 47.4 dB），只送一个声道（solo 布局：该文件的目标通道；cancel 布局：ch7 低音炮）；
+/// 其余声道在同一段时间补静音，保证文件长度与测量段起点一致。两端各 50 ms 淡入淡出。
+/// 代价：文件长 dur_s 秒；plant 必须按 stim.json 的 measure_offset_s 切段（不靠猜），
 /// khaen-sound measure 也会按它算「测量段预测声压」。
-fn make_wake_lead(fs: f64, seconds: f64, level_dbfs: f64) -> Vec<f64> {
+fn make_wake_lead(fs: f64, seconds: f64, level_dbfs: f64, freq_hz: f64) -> Vec<f64> {
     if seconds <= 0.0 {
         return Vec::new();
     }
@@ -1461,7 +1502,7 @@ fn make_wake_lead(fs: f64, seconds: f64, level_dbfs: f64) -> Vec<f64> {
             } else if fade > 0 && i + fade > n {
                 g = (n - i) as f64 / fade as f64;
             }
-            g * amp * (2.0 * PI * 45.0 * t).sin()
+            g * amp * (2.0 * PI * freq_hz * t).sin()
         })
         .collect()
 }
@@ -1479,6 +1520,110 @@ fn prepend_wake(chans: &mut [Vec<f64>], wake: &[f64], wake_ch: usize) {
         v.extend_from_slice(ch);
         *ch = v;
     }
+}
+
+/// 唤醒前导的参数（用户 2026-12-14 裁定：**100 Hz、60 dB SPL**、时长 >5 s；工作区 AGENTS.md §8.2）。
+///
+/// 三个数各有一个覆盖入口，非法值一律退出码 2（见 `parse_wake_lead`）：
+///   * `dur_s`   ← `--wake-lead-s <秒>`（0 = 关；上限 `WAKE_LEAD_MAX_S`）
+///   * `freq_hz` ← `--wake-lead-freq-hz <Hz>`（必须 0 < f < fs/2）
+///   * `rel_db`  ← `--wake-lead-rel-db <dB>`（相对目标通道测量段峰值，必须 ≤ 0）
+///
+/// 为什么要有这个结构、而不是在 `cmd_stim_seq` 里散着算：前导的**绝对电平**与**预测声压**要同时
+/// 出现在 stdout 摘要、stim.json 账本与单测里，三处必须同一个推导；散着算迟早漂。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WakeLeadSpec {
+    /// 时长（秒）；≤ 0 = 关闭（不写前导、`measure_offset_s` = 0）
+    dur_s: f64,
+    /// 频率（Hz）
+    freq_hz: f64,
+    /// 相对目标通道测量段峰值的电平（dB，负值 = 更轻；> 0 被拒——不许比测量段更响）
+    rel_db: f64,
+}
+
+impl Default for WakeLeadSpec {
+    /// 默认口径：6 s / 100 Hz / −47.4 dB（⇒ −71.9 dBFS ⇒ 预测 60.0 dB SPL @单元增益）。
+    fn default() -> Self {
+        Self {
+            dur_s: WAKE_LEAD_DEFAULT_S,
+            freq_hz: WAKE_LEAD_FREQ_HZ,
+            rel_db: WAKE_LEAD_REL_DB,
+        }
+    }
+}
+
+impl WakeLeadSpec {
+    /// 前导的**绝对**电平（dBFS）= 目标通道测量段的目标电平 + 相对值。
+    ///
+    /// 默认：−24.5 + (−47.4) = **−71.9 dBFS**。
+    fn level_dbfs(&self, target_dbfs: f64) -> f64 {
+        target_dbfs + self.rel_db
+    }
+
+    /// 前导的**预测**声压（dB SPL，单元增益、±5 dB）= 绝对电平 + 链路常数 131.9。
+    ///
+    /// 默认：−71.9 + 131.9 = **60.0 dB SPL**。这只是按单元增益的预测，**不是保证**：
+    /// 单只实测偏差可达 +8…+20 dB（工作区 AGENTS.md §8.1），出声前必须先做短促试点核验。
+    fn predicted_spl_db(&self, target_dbfs: f64) -> f64 {
+        self.level_dbfs(target_dbfs) + SPL_CHAIN_GAIN_DB
+    }
+
+    /// 渲染前导波形（电平已经含在幅度里）。
+    fn render(&self, fs: f64, target_dbfs: f64) -> Vec<f64> {
+        make_wake_lead(fs, self.dur_s, self.level_dbfs(target_dbfs), self.freq_hz)
+    }
+
+    /// stim.json 的 `wake_lead` 段（只含前导自身的参数）。
+    ///
+    /// 文件布局字段（seconds / channel / on_target_lane / file_len / file_s）由调用方补——
+    /// 只有它知道实际落盘的样本数与布局。**生成出去的是什么就记什么**，复核与预测都不必再猜。
+    fn to_json(self, target_dbfs: f64) -> Value {
+        json!({
+            "freq_hz": self.freq_hz,
+            "dur_s": self.dur_s,
+            "rel_db": self.rel_db,
+            // 前导绝对电平 = 目标通道测量段电平 + rel_db（默认 −24.5 − 47.4 = −71.9 dBFS）
+            "level_dbfs": self.level_dbfs(target_dbfs),
+            // 预测声压 = level_dbfs + 131.9（单元增益、±5 dB）。不是保证，出声前必须试点核验。
+            "predicted_spl_db": self.predicted_spl_db(target_dbfs),
+            "spl_basis": "level_dbfs + SPL_CHAIN_GAIN_DB(131.9)：0 dBFS ≈ 131.9 dB SPL @单元增益、±5 dB（工作区 AGENTS.md §8.1）",
+        })
+    }
+}
+
+/// 解析三个 `--wake-lead-*` 覆盖项（T382，用户 2026-12-14 裁定）。
+///
+/// 规则（同 T380 的 `parse_play_gain_db`：**不静默**）：
+///   1. 参数没出现 ⇒ 默认值（6 s / 100 Hz / −47.4 dB）；
+///   2. 出现但没有值（在末尾，或后面紧跟另一个 `--xxx`）⇒ Err ⇒ 退出码 2；
+///   3. 值不是有限数（`abc` / `NaN` / `inf`）⇒ Err ⇒ 退出码 2；
+///   4. `--wake-lead-s` 夹到 `[0, WAKE_LEAD_MAX_S]`：0 = 关，上限是"白占播放时长预算"，历史行为保留；
+///   5. `--wake-lead-freq-hz` 必须落在 `(0, fs/2)`：Nyquist 以上发不出来；
+///   6. `--wake-lead-rel-db` 必须 **≤ 0**：用户裁定「不要比测量段更响」。正值直接拒而不是夹到 0，
+///      否则账本上的 rel_db 会是假的（写 −40 实际按 0 播，比报错难查得多）。
+fn parse_wake_lead(rest: &[String], fs: f64) -> Result<WakeLeadSpec> {
+    let mut spec = WakeLeadSpec::default();
+    if let Some(s) = strict_f64_opt(rest, "--wake-lead-s")? {
+        spec.dur_s = s.clamp(0.0, WAKE_LEAD_MAX_S);
+    }
+    if let Some(f) = strict_f64_opt(rest, "--wake-lead-freq-hz")? {
+        if !(f > 0.0 && f < fs / 2.0) {
+            bail!(
+                "--wake-lead-freq-hz {f} 超出可发范围：必须 0 < f < fs/2（fs = {fs:.0} Hz ⇒ f < {:.0}）",
+                fs / 2.0
+            );
+        }
+        spec.freq_hz = f;
+    }
+    if let Some(r) = strict_f64_opt(rest, "--wake-lead-rel-db")? {
+        if r > 0.0 {
+            bail!(
+                "--wake-lead-rel-db {r} 不能为正：用户 2026-12-14 裁定唤醒前导必须**比测量段轻**（默认 {WAKE_LEAD_REL_DB} dB = 60 dB SPL @单元增益）；前导比测量段更响就是 2026-12-14 那次 90.5 dB SPL 事故的成因"
+            );
+        }
+        spec.rel_db = r;
+    }
+    Ok(spec)
 }
 
 /// 生成 nseg 个 seq 激励文件，返回（文件名列表，缩放账本）。
@@ -1638,10 +1783,11 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
     let p = params_from_json(&v)?;
     let level = opt_f64(rest, "--level", DEFAULT_LEVEL_DBFS);
     let sweep_s = opt_f64(rest, "--sweep-s", SWEEP_S);
-    // 唤醒前导：默认 6 s（低音炮自动待机要 >5 s 才醒；--wake-lead-s 0 关闭）。
+    // 唤醒前导（用户 2026-12-14 裁定，工作区 AGENTS.md §8.2）：**100 Hz、60 dB SPL**，
+    // 与测量段同一 gain 下即比测量段低 47.4 dB；时长默认 6 s（KH 750 要 >5 s 持续信号才醒）。
+    // 三个 --wake-lead-* 可覆盖，非法值退出码 2（不静默取默认）。
     // 打开后 stim.json 会写 measure_offset_s，plant 按它切段，不靠猜。
-    let wake_s = opt_f64(rest, "--wake-lead-s", WAKE_LEAD_DEFAULT_S).clamp(0.0, WAKE_LEAD_MAX_S);
-    let wake_dbfs = opt_f64(rest, "--wake-level-dbfs", level - WAKE_LEAD_BELOW_DB).min(level);
+    let wake_spec = parse_wake_lead(rest, p.fs)?;
     // 布局：默认 solo（可播）；--cancel 才生成抵消通道。两者互斥。
     let layout = parse_stim_layout(rest)?;
     let nseg = LANE_PHYS.len();
@@ -1686,7 +1832,7 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         .max()
         .unwrap_or(0);
     let total = sweep.len() + max_c + 4096;
-    let wake = make_wake_lead(p.fs, wake_s, wake_dbfs);
+    let wake = wake_spec.render(p.fs, level);
     let wake_arg = if wake.is_empty() {
         None
     } else {
@@ -1726,17 +1872,22 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         "segment_s": total as f64 / p.fs,
         // 测量段在**文件里**的起点（秒）：唤醒前导长度。plant 按这个切段，不靠猜。
         "measure_offset_s": ledger.measure_offset_s,
-        "wake_lead": if wake.is_empty() { Value::Null } else { json!({
-            "seconds": ledger.measure_offset_s,
-            "level_dbfs": wake_dbfs,
-            "freq_hz": 45.0,
+        // 唤醒前导账本（T382）：freq_hz / dur_s / rel_db / level_dbfs（绝对 dBFS）/ predicted_spl_db
+        // 全部落盘——生成出去的是什么就记什么，复核与预测都不必再从 --level 反推。
+        "wake_lead": if wake.is_empty() { Value::Null } else {
+            let mut m = wake_spec.to_json(level);
+            let o = m.as_object_mut().expect("WakeLeadSpec::to_json 必须是对象");
+            // seconds = dur_s 的旧键（T358 起就有），保留给已有读者；
+            // 若 dur_s·fs 不是整数，落盘的真实时长以这里/measure_offset_s 为准。
+            o.insert("seconds".into(), json!(ledger.measure_offset_s));
             // solo：前导跟着每个文件的目标通道走（channel 固定不了，记 null + on_target_lane）；
             // cancel：T358 只送 ch7 低音炮。
-            "channel": if layout.is_solo() { Value::Null } else { json!(LANE_PHYS[LANE_PHYS.len() - 1]) },
-            "on_target_lane": layout.is_solo(),
-            "file_len": wake.len() + total,
-            "file_s": (wake.len() + total) as f64 / p.fs,
-        }) },
+            o.insert("channel".into(), if layout.is_solo() { Value::Null } else { json!(LANE_PHYS[LANE_PHYS.len() - 1]) });
+            o.insert("on_target_lane".into(), json!(layout.is_solo()));
+            o.insert("file_len".into(), json!(wake.len() + total));
+            o.insert("file_s".into(), json!((wake.len() + total) as f64 / p.fs));
+            m
+        },
         "lanes": (0..nseg).map(|k| json!({
             "lane": k, "phys": LANE_PHYS[k],
             "file": format!("stim/lane{}.wav", k),
@@ -1787,22 +1938,28 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         }
     );
     if wake.is_empty() {
-        outln!("  唤醒前导：无（--wake-lead-s 0）。ch7 低音炮自动待机时可能叫不醒——默认是 6 s");
-    } else if layout.is_solo() {
         outln!(
-            "  唤醒前导：{:.2} s / 45 Hz / {:.1} dBFS（比测量段低 {:.0} dB）送每个文件的目标通道（solo 布局）；测量段自文件内 {:.2} s 起（stim.json 的 measure_offset_s）",
-            ledger.measure_offset_s,
-            wake_dbfs,
-            level - wake_dbfs,
-            ledger.measure_offset_s
+            "  唤醒前导：无（--wake-lead-s 0）。ch{} 低音炮自动待机时可能叫不醒——用户口径是 {:.0} Hz / {:.0} s / {:.0} dB SPL（工作区 AGENTS.md §8.2）",
+            LANE_PHYS[LANE_PHYS.len() - 1],
+            WAKE_LEAD_FREQ_HZ,
+            WAKE_LEAD_DEFAULT_S,
+            WakeLeadSpec::default().predicted_spl_db(DEFAULT_LEVEL_DBFS)
         );
     } else {
+        let who = if layout.is_solo() {
+            "每个文件的目标通道（solo 布局）".to_string()
+        } else {
+            format!("ch{}（cancel 布局）", LANE_PHYS[LANE_PHYS.len() - 1])
+        };
+        // 2026-12-14 用户裁定口径：100 Hz / 60 dB SPL（默认值下就是 −71.9 dBFS）。
         outln!(
-            "  唤醒前导：{:.2} s / 45 Hz / {:.1} dBFS（比测量段低 {:.0} dB）只送 ch{}；测量段自文件内 {:.2} s 起（stim.json 的 measure_offset_s）",
+            "  唤醒前导 {} Hz {:.1} s → {:.1} dBFS（预测 {:.1} dB SPL @单元增益；比测量段低 {:.1} dB）送{}；测量段自文件内 {:.2} s 起（stim.json 的 measure_offset_s）",
+            wake_spec.freq_hz,
             ledger.measure_offset_s,
-            wake_dbfs,
-            level - wake_dbfs,
-            LANE_PHYS[LANE_PHYS.len() - 1],
+            wake_spec.level_dbfs(level),
+            wake_spec.predicted_spl_db(level),
+            -wake_spec.rel_db,
+            who,
             ledger.measure_offset_s
         );
     }
@@ -2299,7 +2456,11 @@ fn stim_usage() -> String {
         "              超过 0 dBFS 而夹断；仅供 allsum 类联调，账本 clipped=true 时退出码 5。",
         "      可选: --level <dBFS> 目标通道测量段峰值（默认 -24.5）  --sweep-s <秒>（默认 6）",
         "            --wake-lead-s <秒>（唤醒前导，默认 6；0=关。打开后文件内 measure_offset_s 起才是测量段）",
-        "            --wake-level-dbfs <dBFS>（前导电平，默认 level-30；solo 送该文件目标通道，cancel 只送 ch7）",
+        "            --wake-lead-freq-hz <Hz>（默认 100）  --wake-lead-rel-db <dB>（相对目标通道测量段峰值，",
+        "                    默认 -47.4 = 同一 gain 下 60 dB SPL @单元增益；必须 ≤0，不许比测量段更响）",
+        "            前导只送一个声道（solo 送该文件的目标通道，cancel 只送 ch7 低音炮）；账本写 stim.json 的",
+        "            wake_lead 段（freq_hz / dur_s / rel_db / level_dbfs / predicted_spl_db）。非法值退出码 2。",
+        "            口径来源：用户 2026-12-14 裁定「100 Hz、60 dB SPL、时长 >5 s」（工作区 AGENTS.md §8.2）。",
         "",
         "  khaen-sound lab stim --mode allsum --support <on|off> --version <id>",
         "      五路同播总响应测试：五只同时播同一段 40–240 Hz 带通扫频",
@@ -3791,6 +3952,38 @@ mod tests {
             .log10()
     }
 
+    /// 用**过零率**估一段准正弦的频率（Hz）：两端各掐掉 5%（淡入淡出段），
+    /// 用**首末过零之间的跨度**换算，而不是用窗口长度。
+    ///
+    /// 为什么不用 FFT：前导频率的验收点是"100 Hz 而不是 45 Hz"，而 100 Hz @48 kHz 正好
+    /// 480 采样/周期（80 Hz 正好 600）——过零在这类窄带正弦上又稳又便宜，不存在窗函数泄漏的
+    /// 歧义。跨度法把整数过零的 ±0.5 采样误差摊到整段上（6 s 前导上约 0.01 Hz），
+    /// 而"数个数 / 窗口长度"在 0.05 s 的段上会差 ±11 Hz。
+    fn zero_cross_freq(x: &[f64], fs: f64) -> f64 {
+        let skip = x.len() / 20;
+        assert!(
+            x.len() > 4 * skip.max(1),
+            "估频的段太短（{} 采样）",
+            x.len()
+        );
+        let w = &x[skip..x.len() - skip];
+        let mut first: Option<usize> = None;
+        let mut last = 0usize;
+        let mut n = 0usize;
+        for i in 0..w.len() - 1 {
+            if (w[i] < 0.0) != (w[i + 1] < 0.0) {
+                if first.is_none() {
+                    first = Some(i);
+                }
+                last = i;
+                n += 1;
+            }
+        }
+        assert!(n >= 3, "过零太少（{n} 次），不像正弦");
+        let span = (last - first.unwrap()) as f64;
+        0.5 * (n - 1) as f64 * fs / span
+    }
+
     fn temp_stim_dir(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("khaen-sound-lab-stim-{}-{tag}", std::process::id()));
@@ -3811,7 +4004,7 @@ mod tests {
         let coeffs = synth_coeffs(nseg, &[1.0, 2.0, 3.0, 6.0, 9.0], &[0.0; 5]);
         let total = sweep.len() + 32 - 1 + 16;
         let dir = temp_stim_dir("target-norm");
-        let wake = make_wake_lead(fs, 0.25, level - WAKE_LEAD_BELOW_DB);
+        let wake = make_wake_lead(fs, 0.25, level + WAKE_LEAD_REL_DB, WAKE_LEAD_FREQ_HZ);
         let (paths, ledger) = render_seq_stim(
             &dir,
             fs,
@@ -3888,7 +4081,7 @@ mod tests {
         let coeffs = synth_coeffs(nseg, &[1.0, 2.0, 3.0, 6.0, 9.0], &[0.0; 5]);
         let total = sweep.len() + 32 - 1 + 16;
         let dir = temp_stim_dir("ratios");
-        let wake = make_wake_lead(fs, 0.25, level - WAKE_LEAD_BELOW_DB);
+        let wake = make_wake_lead(fs, 0.25, level + WAKE_LEAD_REL_DB, WAKE_LEAD_FREQ_HZ);
         let (paths, _) = render_seq_stim(
             &dir,
             fs,
@@ -3988,7 +4181,7 @@ mod tests {
         let coeffs = synth_coeffs(nseg, &[1.0, 1.5, 2.0, 3.0, 4.0], &[0.0; 5]);
         let total = sweep.len() + 32 - 1 + 16;
         let dir = temp_stim_dir("ledger");
-        let wake = make_wake_lead(fs, 0.25, level - WAKE_LEAD_BELOW_DB);
+        let wake = make_wake_lead(fs, 0.25, level + WAKE_LEAD_REL_DB, WAKE_LEAD_FREQ_HZ);
         let (paths, ledger) = render_seq_stim(
             &dir,
             fs,
@@ -4049,43 +4242,130 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 核心验收 4：唤醒前导默认 6 s，45 Hz，峰值 = 测量段 −30 dB（±0.5 dB），只送 ch7；
-    /// --wake-lead-s 0 时没有前导、测量段自 0 s 起。
+    /// 核心验收 4（T382，用户 2026-12-14 裁定）：唤醒前导 = **100 Hz、60 dB SPL**。
+    ///
+    /// 一起守这些：
+    ///   1. 默认 6 s / 100 Hz（过零率估频）/ 峰值 = 测量段 −47.4 dB（±0.1）= 绝对 −71.9 dBFS；
+    ///   2. 预测声压 60.0 dB SPL @单元增益（−71.9 + 131.9），账本里也是这个数；
+    ///   3. **前导不是文件里最响的部分**（lead_peak < measurement_peak）——直接守 2026-12-14
+    ///      45 Hz 前导把 lane4 推到 90.5 dB SPL 的那次事故；
+    ///   4. 五个 lane 文件（默认 solo）的前导段只在自己的目标通道上、其余 21 声道逐样本严格 0；
+    ///      另验 cancel 布局仍只送 ch7（T358 的形状不变）。
+    ///
+    /// `--wake-lead-s 0` 时没有前导、测量段自 0 s 起。
     #[test]
-    fn wake_lead_defaults_to_six_seconds_below_measurement() {
+    fn wake_lead_defaults_to_100hz_60dbspl() {
         let fs = 48000.0;
         let level = -24.5;
+        let spec = WakeLeadSpec::default();
+        // 常量就是用户裁定的三个数（改口径必须先改这条测试）
         assert_eq!(WAKE_LEAD_DEFAULT_S, 6.0);
+        assert_eq!(WAKE_LEAD_FREQ_HZ, 100.0);
+        assert_eq!(WAKE_LEAD_REL_DB, -47.4);
+        assert_eq!(
+            spec,
+            WakeLeadSpec {
+                dur_s: 6.0,
+                freq_hz: 100.0,
+                rel_db: -47.4
+            }
+        );
+        // KH 750 要 >5 s 持续信号才醒（用户裁定：时长 > 5 s）
+        assert!(spec.dur_s > 5.0, "唤醒时长必须 >5 s（KH 750 自动待机）");
         // 上限必须容得下默认值（编译期检查，避免以后把 clamp 改回 5 s 又静默截断）
         const { assert!(WAKE_LEAD_MAX_S >= WAKE_LEAD_DEFAULT_S) };
-        let w = make_wake_lead(fs, WAKE_LEAD_DEFAULT_S, level - WAKE_LEAD_BELOW_DB);
+        // 电平推导：−24.5 − 47.4 = −71.9 dBFS；−71.9 + 131.9 = 60.0 dB SPL
+        assert!((spec.level_dbfs(level) - -71.9).abs() < 1e-9);
+        assert!((spec.predicted_spl_db(level) - 60.0).abs() < 1e-9);
+        // 账本段：freq_hz / dur_s / rel_db / level_dbfs（绝对 dBFS）/ predicted_spl_db
+        let j = spec.to_json(level);
+        assert_eq!(j["freq_hz"], json!(100.0));
+        assert_eq!(j["dur_s"], json!(6.0));
+        assert_eq!(j["rel_db"], json!(-47.4));
+        assert!((j["level_dbfs"].as_f64().unwrap() - -71.9).abs() < 1e-9);
+        assert!((j["predicted_spl_db"].as_f64().unwrap() - 60.0).abs() < 1e-9);
+        assert!(j["spl_basis"].as_str().unwrap().contains("131.9"));
+
+        // 波形本身：6 s、100 Hz、峰值 −71.9 dBFS
+        let w = spec.render(fs, level);
         assert_eq!(w.len(), (6.0 * fs) as usize);
-        let wpk = peak_db(&w);
         assert!(
-            (wpk - (level - WAKE_LEAD_BELOW_DB)).abs() < 0.5,
-            "前导峰值 {:.2} dBFS，应 {:.1}",
-            wpk,
-            level - WAKE_LEAD_BELOW_DB
+            (peak_db(&w) - -71.9).abs() < 0.05,
+            "前导峰值 {:.2} dBFS，应 −71.9",
+            peak_db(&w)
         );
-        // 45 Hz：两个周期内至少有 3 次过零
-        let period = (fs / 45.0).round() as usize;
-        let crossings = w[..(2 * period).min(w.len())]
-            .windows(2)
-            .filter(|p| (p[0] < 0.0) != (p[1] < 0.0))
-            .count();
+        let f = zero_cross_freq(&w, fs);
         assert!(
-            crossings >= 3,
-            "前导应是 45 Hz 正弦（数到 {} 次过零）",
-            crossings
+            (f - 100.0).abs() < 0.5,
+            "前导应是 100 Hz 正弦（过零率估 {f:.2} Hz）"
         );
 
         let nseg = LANE_PHYS.len();
         let sweep = make_sweep(fs, SWEEP_BAND.0, SWEEP_BAND.1, 0.05, 2.0);
         let coeffs = synth_coeffs(nseg, &[1.0, 1.5, 2.0, 3.0, 4.0], &[0.0; 5]);
         let total = sweep.len() + 32 - 1 + 16;
-        let dir = temp_stim_dir("wake-default");
+        let off = w.len();
+
+        // 默认布局（solo）：五个文件逐个验
+        let dir = temp_stim_dir("wake-100hz");
         let (paths, ledger) = render_seq_stim(
             &dir,
+            fs,
+            level,
+            &sweep,
+            &coeffs,
+            total,
+            usize::MAX,
+            StimLayout::Solo,
+            Some(&w),
+        )
+        .expect("生成失败");
+        assert!((ledger.measure_offset_s - 6.0).abs() < 1e-12);
+        for (k, name) in paths.iter().enumerate() {
+            let chans = io::read_wav24_multi(dir.join(name)).expect("读 WAV 失败");
+            assert_eq!(chans[0].len(), total + off);
+            let tgt = LANE_PHYS[k];
+            // 1) 前导段只有目标通道发声：其余 21 声道逐样本严格 0
+            for (c, ch) in chans.iter().enumerate() {
+                if c == tgt {
+                    continue;
+                }
+                assert!(
+                    ch[..off].iter().all(|v| *v == 0.0),
+                    "lane {k} 的 ch{c} 前导段必须逐样本为 0"
+                );
+            }
+            // 2) 频率 = 100 Hz（不是旧的 45 Hz）
+            let f = zero_cross_freq(&chans[tgt][..off], fs);
+            assert!(
+                (f - WAKE_LEAD_FREQ_HZ).abs() < 0.5,
+                "lane {k} 前导 {f:.2} Hz，应 {WAKE_LEAD_FREQ_HZ:.0} Hz"
+            );
+            // 3) 电平：比测量段低 47.4 dB（±0.1）、绝对 −71.9 dBFS（±0.1）
+            let lead_pk = peak_db(&chans[tgt][..off]);
+            let seg_pk = peak_db(&chans[tgt][off..]);
+            assert!(
+                (lead_pk - -71.9).abs() < 0.1,
+                "lane {k} 前导峰值 {lead_pk:.2} dBFS，应 −71.9"
+            );
+            assert!(
+                ((seg_pk - lead_pk) - -WAKE_LEAD_REL_DB).abs() < 0.1,
+                "lane {k} 前导应比测量段低 {:.1} dB（实测 {:.2}）",
+                -WAKE_LEAD_REL_DB,
+                seg_pk - lead_pk
+            );
+            // 4) **前导不是文件里最响的部分**：2026-12-14 事故的直接哨兵
+            assert!(
+                lead_pk < seg_pk,
+                "lane {k}：前导 {lead_pk:.2} dBFS 必须比测量段 {seg_pk:.2} dBFS 轻"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // cancel 布局：T358 的形状不变——前导只送 ch7，其余声道前导段严格 0
+        let dir_c = temp_stim_dir("wake-cancel");
+        let (paths_c, ledger_c) = render_seq_stim(
+            &dir_c,
             fs,
             level,
             &sweep,
@@ -4096,36 +4376,24 @@ mod tests {
             Some(&w),
         )
         .expect("生成失败");
-        let off = w.len();
-        assert!((ledger.measure_offset_s - 6.0).abs() < 1e-12);
+        assert!((ledger_c.measure_offset_s - 6.0).abs() < 1e-12);
         let sub = LANE_PHYS[LANE_PHYS.len() - 1];
-        let chans = io::read_wav24_multi(dir.join(&paths[4])).expect("读 WAV 失败");
-        assert_eq!(chans[0].len(), total + off);
-        let lead_pk = peak_db(&chans[sub][..off]);
-        assert!(
-            (lead_pk - (level - WAKE_LEAD_BELOW_DB)).abs() < 0.5,
-            "ch{} 的前导峰值 {:.2} dBFS，应 {:.1}",
-            sub,
-            lead_pk,
-            level - WAKE_LEAD_BELOW_DB
-        );
-        for (c, ch) in chans.iter().enumerate() {
-            if c != sub {
-                assert!(
-                    ch[..off].iter().all(|v| v.abs() < 1e-9),
-                    "ch{} 的前导段应静音",
-                    c
-                );
+        let cc = io::read_wav24_multi(dir_c.join(&paths_c[4])).expect("读 WAV 失败");
+        for (c, ch) in cc.iter().enumerate() {
+            if c == sub {
+                continue;
             }
+            assert!(
+                ch[..off].iter().all(|v| *v == 0.0),
+                "cancel 布局 ch{c} 的前导段应严格 0"
+            );
         }
-        // 前导比测量段低 30 dB
-        let seg_pk = peak_db(&chans[sub][off..]);
         assert!(
-            ((seg_pk - lead_pk) - WAKE_LEAD_BELOW_DB).abs() < 0.5,
-            "前导应比测量段低 {:.0} dB，实测 {:.2} dB",
-            WAKE_LEAD_BELOW_DB,
-            seg_pk - lead_pk
+            (peak_db(&cc[sub][..off]) - -71.9).abs() < 0.1,
+            "cancel 布局前导峰值应 −71.9 dBFS"
         );
+        let _ = std::fs::remove_dir_all(&dir_c);
+
         // --wake-lead-s 0：无前导，测量段自 0 s 起
         let dir0 = temp_stim_dir("wake-off");
         let (paths0, ledger0) = render_seq_stim(
@@ -4136,14 +4404,13 @@ mod tests {
             &coeffs,
             total,
             usize::MAX,
-            StimLayout::Cancel,
+            StimLayout::Solo,
             None,
         )
         .expect("生成失败");
         assert_eq!(ledger0.measure_offset_s, 0.0);
-        let c0 = io::read_wav24_multi(dir0.join(&paths0[4])).expect("读 WAV 失败");
-        assert_eq!(c0[0].len(), total);
-        let _ = std::fs::remove_dir_all(&dir);
+        let c0 = io::read_wav24_multi(dir0.join(&paths0[0])).expect("读 WAV 失败");
+        assert_eq!(c0[0].len(), total, "--wake-lead-s 0 时文件里没有前导");
         let _ = std::fs::remove_dir_all(&dir0);
     }
 
@@ -4241,7 +4508,7 @@ mod tests {
         let coeffs = synth_coeffs(nseg, &[2000.0; 5], &[0.0; 5]);
         let total = sweep.len() + 32 - 1 + 16;
         let dir = temp_stim_dir("solo-playable");
-        let wake = make_wake_lead(fs, WAKE_LEAD_DEFAULT_S, level - WAKE_LEAD_BELOW_DB);
+        let wake = WakeLeadSpec::default().render(fs, level);
         let (paths, ledger) = render_seq_stim(
             &dir,
             fs,
@@ -4296,12 +4563,19 @@ mod tests {
                 file_db <= PLAY_PEAK_CAP_DBFS,
                 "lane {k} 文件峰值 {file_db:.2} dBFS 超过 play 闸门 {PLAY_PEAK_CAP_DBFS:.0} dBFS，播不了"
             );
-            // 4) 唤醒前导仍在目标通道上（比测量段低 30 dB）
+            // 4) 唤醒前导仍在目标通道上（T382：100 Hz、比测量段低 47.4 dB）
             let lead_db = peak_db(&chans[LANE_PHYS[k]][..offset]);
             assert!(
-                ((target_db - lead_db) - WAKE_LEAD_BELOW_DB).abs() < 0.5,
-                "lane {k} 前导应在目标通道上、比测量段低 {WAKE_LEAD_BELOW_DB:.0} dB（实测 {:.2}）",
+                ((target_db - lead_db) - -WAKE_LEAD_REL_DB).abs() < 0.1,
+                "lane {k} 前导应在目标通道上、比测量段低 {:.1} dB（实测 {:.2}）",
+                -WAKE_LEAD_REL_DB,
                 target_db - lead_db
+            );
+            // 前导频率 100 Hz（不是旧的 45 Hz）
+            let f = zero_cross_freq(&chans[LANE_PHYS[k]][..offset], fs);
+            assert!(
+                (f - WAKE_LEAD_FREQ_HZ).abs() < 1.0,
+                "lane {k} 前导 {f:.1} Hz，应 {WAKE_LEAD_FREQ_HZ:.0} Hz"
             );
             // 5) 账本与 WAV 实测一致、不夹断、抵消抬升为 0
             let f = &ledger.files[k];
@@ -4499,6 +4773,210 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    /// T382 端到端：`lab stim --mode seq` 的 stim.json 记下用户裁定的唤醒前导
+    /// （100 Hz / −47.4 dB / 60 dB SPL），且 `--wake-lead-freq-hz` / `--wake-lead-rel-db` 能覆盖。
+    ///
+    /// 为什么要在 CLI 层验一遍：单测验的是 `WakeLeadSpec`，而口径最终是**写进 stim.json 的那几个数**——
+    /// 复核脚本与 plant 侧只看账本。账本与真正生成的波形漂了，真机上就是"以为 60 dB SPL、实际 90"。
+    #[test]
+    fn seq_stim_ledger_records_100hz_60dbspl_wake_lead_and_overrides() {
+        let data = temp_stim_dir("wake-ledger");
+        let vdir = data.join("v1-wake");
+        std::fs::create_dir_all(&vdir).expect("建版本目录失败");
+        io::write_text(
+            vdir.join("version.json"),
+            &serde_json::to_string(&json!({
+                "id": "v1-wake",
+                "algo": "linear",
+                "params": { "fs": 48000.0 },
+            }))
+            .unwrap(),
+        )
+        .expect("写 version.json 失败");
+        // 用 0.5 s 前导验电平/频率：默认 6 s 的数值口径由 WakeLeadSpec 的单测覆盖，这里不必写大文件
+        let args = |extra: &[&str]| -> Vec<String> {
+            let mut v: Vec<String> = ["--version", "v1-wake", "--sweep-s", "0.02"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            v.extend(extra.iter().map(|s| s.to_string()));
+            v
+        };
+        let read_meta = || -> Value {
+            serde_json::from_str(
+                &std::fs::read_to_string(vdir.join("stim/stim.json")).expect("读不到 stim.json"),
+            )
+            .expect("stim.json 不是合法 JSON")
+        };
+        let read_lead = |k: usize, off: usize| -> Vec<f64> {
+            io::read_wav24_multi(vdir.join(format!("stim/lane{k}.wav"))).expect("读 WAV 失败")
+                [LANE_PHYS[k]][..off]
+                .to_vec()
+        };
+        let read_seg = |k: usize, off: usize| -> f64 {
+            let chans =
+                io::read_wav24_multi(vdir.join(format!("stim/lane{k}.wav"))).expect("读 WAV 失败");
+            peak_db(&chans[LANE_PHYS[k]][off..])
+        };
+        let off = 24_000usize; // 0.5 s @ 48 kHz
+
+        // ① 默认口径：100 Hz / −47.4 dB / −71.9 dBFS / 预测 60.0 dB SPL
+        assert_eq!(
+            cmd_stim_seq(&data, &args(&["--wake-lead-s", "0.5"])).expect("生成失败"),
+            0
+        );
+        let meta = read_meta();
+        let w = &meta["wake_lead"];
+        assert_eq!(w["freq_hz"], json!(100.0));
+        assert_eq!(w["dur_s"], json!(0.5));
+        assert_eq!(w["rel_db"], json!(-47.4));
+        assert!((w["level_dbfs"].as_f64().unwrap() - -71.9).abs() < 1e-9);
+        assert!((w["predicted_spl_db"].as_f64().unwrap() - 60.0).abs() < 1e-9);
+        assert!(w["spl_basis"].as_str().unwrap().contains("131.9"));
+        assert_eq!(w["on_target_lane"], true);
+        assert_eq!(w["channel"], Value::Null);
+        assert!((w["seconds"].as_f64().unwrap() - 0.5).abs() < 1e-12);
+        assert!((meta["measure_offset_s"].as_f64().unwrap() - 0.5).abs() < 1e-12);
+        for k in 0..LANE_PHYS.len() {
+            let lead = read_lead(k, off);
+            let f = zero_cross_freq(&lead, 48000.0);
+            assert!(
+                (f - 100.0).abs() < 0.5,
+                "lane {k} 前导 {f:.1} Hz，应 100 Hz"
+            );
+            let lead_pk = peak_db(&lead);
+            assert!(
+                (lead_pk - -71.9).abs() < 0.1,
+                "lane {k} 前导 {lead_pk:.2} dBFS，应 −71.9"
+            );
+            assert!(
+                lead_pk < read_seg(k, off),
+                "lane {k}：前导必须比测量段轻（2026-12-14 事故哨兵）"
+            );
+        }
+
+        // ② 覆盖频率：80 Hz 生效（账本 + WAV 都要变），电平口径不变
+        assert_eq!(
+            cmd_stim_seq(
+                &data,
+                &args(&["--wake-lead-s", "0.5", "--wake-lead-freq-hz", "80"])
+            )
+            .expect("生成失败"),
+            0
+        );
+        let meta = read_meta();
+        assert_eq!(meta["wake_lead"]["freq_hz"], json!(80.0));
+        let f = zero_cross_freq(&read_lead(0, off), 48000.0);
+        assert!(
+            (f - 80.0).abs() < 0.5,
+            "--wake-lead-freq-hz 80 没生效（实测 {f:.1} Hz）"
+        );
+        assert_eq!(meta["wake_lead"]["rel_db"], json!(-47.4));
+
+        // ③ 覆盖相对电平：−40 dB ⇒ −64.5 dBFS ⇒ 预测 67.4 dB SPL
+        assert_eq!(
+            cmd_stim_seq(
+                &data,
+                &args(&["--wake-lead-s", "0.5", "--wake-lead-rel-db", "-40"])
+            )
+            .expect("生成失败"),
+            0
+        );
+        let meta = read_meta();
+        assert_eq!(meta["wake_lead"]["rel_db"], json!(-40.0));
+        assert!((meta["wake_lead"]["level_dbfs"].as_f64().unwrap() - -64.5).abs() < 1e-9);
+        assert!((meta["wake_lead"]["predicted_spl_db"].as_f64().unwrap() - 67.4).abs() < 1e-9);
+        assert!((peak_db(&read_lead(0, off)) - -64.5).abs() < 0.1);
+        assert_eq!(meta["wake_lead"]["freq_hz"], json!(100.0));
+
+        // ④ --wake-lead-s 0：账本 wake_lead = null、文件里没有前导
+        assert_eq!(
+            cmd_stim_seq(&data, &args(&["--wake-lead-s", "0"])).expect("生成失败"),
+            0
+        );
+        let meta = read_meta();
+        assert_eq!(meta["wake_lead"], Value::Null);
+        assert_eq!(meta["measure_offset_s"], json!(0.0));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// T382：非法的 `--wake-lead-*` 必须是**退出码 2**（用法错误），不能静默取默认。
+    ///
+    /// 为什么这条重要：唤醒前导是唯一会额外朝着低音炮出声的信号。把 `--wake-lead-rel-db -40` 写成
+    /// `abc` 而静默回落默认，产物看起来"按我说的生成了"、实际是另一回事——与 T380 的
+    /// `--play-gain-db` 同一条"不静默"原则。频率越界（0 / 负数 / ≥fs/2）与"比测量段更响"（正值）
+    /// 也必须拒，而不是夹一个值后照播。
+    #[test]
+    fn bad_wake_lead_args_exit_with_code_2() {
+        let data = temp_stim_dir("wake-bad");
+        let vdir = data.join("v1-wake-bad");
+        std::fs::create_dir_all(&vdir).expect("建版本目录失败");
+        io::write_text(
+            vdir.join("version.json"),
+            &serde_json::to_string(&json!({
+                "id": "v1-wake-bad",
+                "algo": "linear",
+                "params": { "fs": 48000.0 },
+            }))
+            .unwrap(),
+        )
+        .expect("写 version.json 失败");
+        let code = |extra: &[&str]| -> i32 {
+            let mut a: Vec<String> = [
+                "--data-dir",
+                data.to_str().unwrap(),
+                "stim",
+                "--mode",
+                "seq",
+                "--version",
+                "v1-wake-bad",
+                "--sweep-s",
+                "0.02",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            a.extend(extra.iter().map(|s| s.to_string()));
+            run(&a)
+        };
+        for extra in [
+            // 值不是数 / 不是有限数
+            &["--wake-lead-freq-hz", "abc"][..],
+            &["--wake-lead-rel-db", "abc"][..],
+            &["--wake-lead-s", "abc"][..],
+            &["--wake-lead-rel-db", "NaN"][..],
+            &["--wake-lead-freq-hz", "inf"][..],
+            // 缺值：参数在末尾
+            &["--wake-lead-freq-hz"][..],
+            &["--wake-lead-rel-db"][..],
+            // 缺值：后面紧跟另一个参数（opt 式解析会把下一个参数当值吃掉）
+            &["--wake-lead-freq-hz", "--sweep-s"][..],
+            &["--wake-lead-rel-db", "--version"][..],
+            // 频率必须落在 (0, fs/2)：48 kHz 下 24000 Hz 已经发不出来
+            &["--wake-lead-freq-hz", "0"][..],
+            &["--wake-lead-freq-hz", "-20"][..],
+            &["--wake-lead-freq-hz", "24000"][..],
+            // 不许比测量段更响（用户 2026-12-14 裁定）
+            &["--wake-lead-rel-db", "3"][..],
+        ] {
+            assert_eq!(code(extra), 2, "{extra:?} 必须退出码 2（用法错误）");
+        }
+        // 对照：合法值必须放行（负值、0 = 关），证明上面拒的是值不是参数本身
+        assert_eq!(
+            code(&[
+                "--wake-lead-s",
+                "0.05",
+                "--wake-lead-freq-hz",
+                "80",
+                "--wake-lead-rel-db",
+                "-40",
+            ]),
+            0
+        );
+        assert_eq!(code(&["--wake-lead-s", "0"]), 0);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     /// 内存法与两遍磁盘法必须写出同样的文件、同样的账本（逐字节 + 逐字段）。
     #[test]
     fn seq_render_memory_and_disk_strategies_agree() {
@@ -4510,7 +4988,7 @@ mod tests {
         let total = sweep.len() + 32 - 1 + 16;
         let dir_mem = temp_stim_dir("mem2");
         let dir_disk = temp_stim_dir("disk2");
-        let wake = make_wake_lead(fs, 0.25, level - WAKE_LEAD_BELOW_DB);
+        let wake = make_wake_lead(fs, 0.25, level + WAKE_LEAD_REL_DB, WAKE_LEAD_FREQ_HZ);
         let (paths_mem, ledger_mem) = render_seq_stim(
             &dir_mem,
             fs,
@@ -5567,20 +6045,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 唤醒前导：45 Hz、-30 dB 相对测量段、只送 ch7；空前导不改变任何东西。
+    /// 唤醒前导（T382）：100 Hz、只送一个声道（cancel 布局是 ch7）；空前导不改变任何东西。
     #[test]
-    fn wake_lead_is_quiet_45hz_on_sub_channel_only() {
+    fn wake_lead_is_quiet_100hz_on_sub_channel_only() {
         let fs = 48000.0;
-        assert!(make_wake_lead(fs, 0.0, -54.5).is_empty());
-        let w = make_wake_lead(fs, 0.5, -54.5);
+        assert!(make_wake_lead(fs, 0.0, -71.9, WAKE_LEAD_FREQ_HZ).is_empty());
+        let w = make_wake_lead(fs, 0.5, -71.9, WAKE_LEAD_FREQ_HZ);
         assert_eq!(w.len(), 24_000);
         let pk = w.iter().fold(0.0f64, |a, v| a.max(v.abs()));
         assert!(
-            (20.0 * pk.log10() - (-54.5)).abs() < 0.2,
-            "前导峰值 {:.2} dBFS（应 -54.5）",
+            (20.0 * pk.log10() - (-71.9)).abs() < 0.05,
+            "前导峰值 {:.2} dBFS（应 -71.9）",
             20.0 * pk.log10()
         );
-        // 45 Hz：正负峰之间约 fs/45 ≈ 1067 采样
+        // 100 Hz：周期 fs/100 = 480 采样（60 dB SPL 口径下比旧的 45 Hz 高一个倍频程）
+        assert!((zero_cross_freq(&w, fs) - 100.0).abs() < 0.5);
         let mut chans = vec![vec![0.1f64; 8]; N_CHANNELS];
         let sub = LANE_PHYS[LANE_PHYS.len() - 1];
         prepend_wake(&mut chans, &w, sub);
