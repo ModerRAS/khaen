@@ -49,6 +49,46 @@ export const CALIB_V3_TIMEOUT_MS = 12000
 /** 测量 job 轮询间隔（毫秒）。 */
 export const CALIB_V3_JOB_POLL_INTERVAL_MS = 1000
 
+/* ------------------------------------------- T377 测量电平（目标声压/逐通道/带限） */
+
+/**
+ * 目标声压允许范围（dB SPL）：与 daemon §7.2.1.1 的 60..=95 同口径。
+ * 前端先拦一次是为了让用户看到人话；后端仍会 400 复核（details.field=inputs.target_spl_db）。
+ */
+export const CALIB_V3_TARGET_SPL_MIN_DB = 60
+/** 目标声压上限（dB SPL）。 */
+export const CALIB_V3_TARGET_SPL_MAX_DB = 95
+/** 目标声压默认值：用户要求峰值不得超过 80 dB SPL（真机同电平各声道差 13 dB，所以只能闭环）。 */
+export const CALIB_V3_TARGET_SPL_DEFAULT_DB = 80
+/** 低音炮带限下界（Hz）：真机实测全带宽扫过炮后几乎全静音（分析报 E_ANALYSIS_ONSET）。 */
+export const CALIB_V3_SUB_BAND_START_HZ = 20
+/** 低音炮带限上界（Hz）。 */
+export const CALIB_V3_SUB_BAND_END_HZ = 200
+/** 逐通道电平下限（dBFS；与 worker 的驱动电平范围一致）。 */
+export const CALIB_V3_LEVEL_MIN_DBFS = -60
+/** 逐通道电平上限（dBFS）。 */
+export const CALIB_V3_LEVEL_MAX_DBFS = -1
+/** 探针单遍时长下限（秒）。 */
+export const CALIB_V3_PROBE_MIN_SECONDS = 0.25
+/** 探针单遍时长上限（秒）。 */
+export const CALIB_V3_PROBE_MAX_SECONDS = 5
+/** 探针重复遍数下限。 */
+export const CALIB_V3_PROBE_MIN_REPEATS = 1
+/** 探针重复遍数上限。 */
+export const CALIB_V3_PROBE_MAX_REPEATS = 8
+
+/**
+ * 闭环电平搜索的稳定错误码（job 失败时 `error.code`）。
+ * 页面**原样**展示 code + message（`error.message` 里带着每一轮的实测 SPL），不翻译、不改写。
+ */
+export const E_LEVEL_SEARCH_NOT_CONVERGED = 'E_LEVEL_SEARCH_NOT_CONVERGED'
+/** 目标不可达（顶到电平边界 / 通道集合不符 / 探针没声音）。 */
+export const E_LEVEL_SEARCH_IMPOSSIBLE = 'E_LEVEL_SEARCH_IMPOSSIBLE'
+/** 配置非法（目标越界等调用方错误）。 */
+export const E_LEVEL_SEARCH_INVALID = 'E_LEVEL_SEARCH_INVALID'
+/** 创建期 400：`levels`/`bands` 的通道不是本次 `channels` 的子集（稳定码写在 message 首段）。 */
+export const E_MEASURE_CHANNEL = 'E_MEASURE_CHANNEL'
+
 /* ------------------------------------------------------------------ 组 */
 
 export interface CalibV3Group {
@@ -175,13 +215,45 @@ export interface CalibV3CurveRejection {
 
 /* --------------------------------------------------------------- 测量 job */
 
+/** 一条显式逐通道电平（`inputs.levels[]`；给了就不再闭环搜索，电平优先）。 */
+export interface CalibV3MeasureChannelLevel {
+  channel: number
+  level_dbfs: number
+}
+
+/** 一条逐通道带限（`inputs.bands[]`；低音炮必须带限，否则扫频几乎全静音）。 */
+export interface CalibV3MeasureChannelBand {
+  channel: number
+  start_hz: number
+  end_hz: number
+}
+
+/** 探针扫频形状（`inputs.probe`；只在闭环里用，正式测量固定 5 s × 3 遍）。 */
+export interface CalibV3MeasureProbe {
+  seconds?: number
+  repeats?: number
+}
+
 export interface CalibV3MeasureInputs {
   /** 必须显式 true：真实测量会出声，daemon 拒绝静默请求。 */
   audible: true
   project?: string
+  /** 闭环/逐通道电平/带限都要求它非空（缺省会被后端 400 拒绝）。 */
   channels?: number[]
   level_dbfs?: number
   sample_rate_hz?: number
+  /**
+   * 目标峰值声压（dB SPL，60..=95）：给了就走 daemon 的闭环逐通道配平
+   * （从最低电平往上逐轮逼近，收敛后才用配平电平跑正式测量）。
+   * **必须**同时给 `channels`（每一路单独配平，不能退回测量工具的缺省单通道）。
+   */
+  target_spl_db?: number
+  /** 显式逐通道电平：给了就不再搜索（`target_spl_db` 同时给也不再搜索，电平优先）。 */
+  levels?: CalibV3MeasureChannelLevel[]
+  /** 逐通道带限：与闭环相互独立；通道必须是 `channels` 的子集。 */
+  bands?: CalibV3MeasureChannelBand[]
+  /** 探针扫频形状：只传用户实际填了的键，缺省用 daemon 的 1 s × 1 遍。 */
+  probe?: CalibV3MeasureProbe
 }
 
 export interface CalibV3MeasureJobRequest {
@@ -201,6 +273,55 @@ export interface CalibV3MeasureCapture {
   artifact: string
 }
 
+/** 一轮探针里某通道的实测（`level_search.rounds[].probes[]`）。 */
+export interface CalibV3LevelProbe {
+  channel: number
+  /** 这一轮**实际使用**的驱动电平（dBFS）。 */
+  level_dbfs: number
+  /** 这一轮实测的峰值声压（dB SPL）。 */
+  spl_peak_db: number
+}
+
+/** 一条逐通道电平（`next_levels` / `final_levels` 的形状一致）。 */
+export interface CalibV3LevelLevel {
+  channel: number
+  level_dbfs: number
+}
+
+/** 一轮的判决状态（daemon 用 snake_case；未知值原样保留，不猜）。 */
+export type CalibV3LevelRoundStatus = 'continue' | 'converged' | 'exhausted' | 'impossible'
+
+/** 一轮探针的完整记录（`level_search.rounds[]`）。 */
+export interface CalibV3LevelSearchRound {
+  round: number
+  probes: CalibV3LevelProbe[]
+  status: string
+  /** 下一轮每通道电平；终态轮是空数组（绝不用最后一轮冒充收敛结果）。 */
+  next_levels: CalibV3LevelLevel[]
+  elapsed_seconds: number
+  /** 稳定错误码（continue/converged 为 null）。 */
+  code: string | null
+  /** 非收敛终态的人读原因（后台原文）。 */
+  reason: string | null
+}
+
+/**
+ * 闭环电平搜索的全过程（`report.json` 的 `level_search` 段；没走闭环时该段是 null，
+ * 原因在 `level_search_note`）。
+ */
+export interface CalibV3LevelSearch {
+  target_spl_db: number
+  tolerance_db: number
+  start_level_dbfs: number
+  max_step_db: number
+  max_rounds: number
+  probe: { seconds: number; repeats: number }
+  rounds: CalibV3LevelSearchRound[]
+  /** 收敛后的逐通道电平（失败时是空数组，绝不用最后一轮冒充）。 */
+  final_levels: CalibV3LevelLevel[]
+  converged: boolean
+  total_elapsed_seconds: number
+}
 export interface CalibV3MeasureReport {
   schema: string
   job_id: string
@@ -216,6 +337,10 @@ export interface CalibV3MeasureReport {
   captures: CalibV3MeasureCapture[]
   verdict: string | null
   applied: boolean
+  /** 闭环逐通道配平的全过程；null = 这次没走闭环（旧版 daemon 也给 null）。 */
+  level_search: CalibV3LevelSearch | null
+  /** `level_search` 为 null 时的后台说明（原文，不翻译）。 */
+  level_search_note: string | null
 }
 
 /* --------------------------------------------------------------- 求解 job */
@@ -743,6 +868,76 @@ export function parseCurvesResponse(body: unknown): CalibV3CurvesResponse {
   }
 }
 
+/* ------------------------------------------------- 闭环电平搜索解析（T377） */
+
+function parseLevelLevel(value: unknown, endpoint: string, path: string): CalibV3LevelLevel {
+  const record = asRecord(value, endpoint, path)
+  return { channel: requireNumber(record, 'channel', endpoint, path), level_dbfs: requireNumber(record, 'level_dbfs', endpoint, path) }
+}
+
+/** 逐通道电平数组（`next_levels`/`final_levels`）：缺失/null = 空数组（终态轮本来就不给下一轮）。 */
+function parseLevelLevels(value: unknown, endpoint: string, path: string): CalibV3LevelLevel[] {
+  if (value === null || value === undefined) return []
+  if (!Array.isArray(value)) throw invalid(endpoint, path + ' must be an array of {channel,level_dbfs}')
+  return value.map((item, index) => parseLevelLevel(item, endpoint, path + '[' + index + ']'))
+}
+
+function parseLevelProbe(value: unknown, index: number, endpoint: string): CalibV3LevelProbe {
+  const path = 'level_search.rounds[].probes[' + index + ']'
+  const record = asRecord(value, endpoint, path)
+  return {
+    channel: requireNumber(record, 'channel', endpoint, path),
+    level_dbfs: requireNumber(record, 'level_dbfs', endpoint, path),
+    spl_peak_db: requireNumber(record, 'spl_peak_db', endpoint, path)
+  }
+}
+
+function parseLevelSearchRound(value: unknown, index: number, endpoint: string): CalibV3LevelSearchRound {
+  const path = 'level_search.rounds[' + index + ']'
+  const record = asRecord(value, endpoint, path)
+  const probes = record.probes
+  if (!Array.isArray(probes)) throw invalid(endpoint, path + '.probes must be an array')
+  return {
+    round: requireNumber(record, 'round', endpoint, path),
+    probes: probes.map((item, probeIndex) => parseLevelProbe(item, probeIndex, endpoint)),
+    status: requireString(record, 'status', endpoint, path),
+    next_levels: parseLevelLevels(record.next_levels, endpoint, path + '.next_levels'),
+    elapsed_seconds: requireNumber(record, 'elapsed_seconds', endpoint, path),
+    code: readString(record, 'code', endpoint, path),
+    reason: readString(record, 'reason', endpoint, path)
+  }
+}
+
+/**
+ * 解析 report.json 的 `level_search` 段（每轮每通道实测 SPL + 下一轮电平 + 收敛电平）。
+ *
+ * 缺失/null = 本次没走闭环（没给目标声压，或给了显式逐通道电平），原因在 `level_search_note`：
+ * 这里返回 null 而不是造一个空对象 ——「没走闭环」与「走了但一轮都没有」是两件事。
+ */
+export function parseLevelSearch(value: unknown): CalibV3LevelSearch | null {
+  const endpoint = 'report.json'
+  const record = optionalObject(value, endpoint, 'level_search')
+  if (record === null) return null
+  const rounds = record.rounds
+  if (!Array.isArray(rounds)) throw invalid(endpoint, 'level_search.rounds must be an array')
+  const probe = optionalObject(record.probe, endpoint, 'level_search.probe')
+  return {
+    target_spl_db: requireNumber(record, 'target_spl_db', endpoint, 'level_search'),
+    tolerance_db: requireNumber(record, 'tolerance_db', endpoint, 'level_search'),
+    start_level_dbfs: requireNumber(record, 'start_level_dbfs', endpoint, 'level_search'),
+    max_step_db: requireNumber(record, 'max_step_db', endpoint, 'level_search'),
+    max_rounds: requireNumber(record, 'max_rounds', endpoint, 'level_search'),
+    probe: {
+      seconds: probe === null ? 0 : requireNumber(probe, 'seconds', endpoint, 'level_search.probe'),
+      repeats: probe === null ? 0 : requireNumber(probe, 'repeats', endpoint, 'level_search.probe')
+    },
+    rounds: rounds.map((item, index) => parseLevelSearchRound(item, index, endpoint)),
+    final_levels: parseLevelLevels(record.final_levels, endpoint, 'level_search.final_levels'),
+    converged: requireBoolean(record, 'converged', endpoint, 'level_search'),
+    total_elapsed_seconds: requireNumber(record, 'total_elapsed_seconds', endpoint, 'level_search')
+  }
+}
+
 /** 解析测量报告 report.json（job 产物；captures 是页面摘要的唯一来源）。 */
 export function parseMeasureReport(body: unknown): CalibV3MeasureReport {
   const endpoint = 'report.json'
@@ -775,7 +970,9 @@ export function parseMeasureReport(body: unknown): CalibV3MeasureReport {
       }
     }),
     verdict: readString(root, 'verdict', endpoint, 'body'),
-    applied: readBoolean(root, 'applied', endpoint, 'body') ?? false
+    applied: readBoolean(root, 'applied', endpoint, 'body') ?? false,
+    level_search: parseLevelSearch(root.level_search),
+    level_search_note: readString(root, 'level_search_note', endpoint, 'body')
   }
 }
 

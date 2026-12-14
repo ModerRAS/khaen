@@ -202,7 +202,9 @@ function report(): CalibV3MeasureReport {
       }
     ],
     verdict: null,
-    applied: false
+    applied: false,
+    level_search: null,
+    level_search_note: null
   }
 }
 

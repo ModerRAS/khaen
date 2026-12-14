@@ -13,8 +13,22 @@ import { reactive } from 'vue'
 import { apiClient } from './session.ts'
 import { classifyCalibrationError, type CalibrationErrorInfo } from '../api/calibration.ts'
 import {
+  CALIB_V3_LEVEL_MAX_DBFS,
+  CALIB_V3_LEVEL_MIN_DBFS,
+  CALIB_V3_PROBE_MAX_REPEATS,
+  CALIB_V3_PROBE_MAX_SECONDS,
+  CALIB_V3_PROBE_MIN_REPEATS,
+  CALIB_V3_PROBE_MIN_SECONDS,
   CALIB_V3_SOLVE_JOB_KIND,
   CALIB_V3_SOLVE_SOLUTION_ARTIFACT,
+  CALIB_V3_SUB_BAND_END_HZ,
+  CALIB_V3_SUB_BAND_START_HZ,
+  CALIB_V3_TARGET_SPL_DEFAULT_DB,
+  CALIB_V3_TARGET_SPL_MAX_DB,
+  CALIB_V3_TARGET_SPL_MIN_DB,
+  E_LEVEL_SEARCH_IMPOSSIBLE,
+  E_LEVEL_SEARCH_INVALID,
+  E_LEVEL_SEARCH_NOT_CONVERGED,
   createCalibV3Api,
   curveRejection,
   daemonErrorFrom,
@@ -28,7 +42,11 @@ import {
   type CalibV3CurveSummary,
   type CalibV3CurvesResponse,
   type CalibV3GroupsResponse,
+  type CalibV3LevelSearch,
+  type CalibV3MeasureChannelBand,
+  type CalibV3MeasureChannelLevel,
   type CalibV3MeasureJobRequest,
+  type CalibV3MeasureProbe,
   type CalibV3MeasureReport,
   type CalibV3Solution,
   type CalibV3SolveApplyError,
@@ -174,6 +192,21 @@ export interface CalibV3State {
   audible: boolean
   channelsText: string
   levelText: string
+  /**
+   * 按目标声压自动配平（T377）。**默认关**：关着的时候请求与旧版逐字一致
+   * （既有 E2E 与旧 daemon 都按「不闭环」跑），打开才把 `target_spl_db` 发给后端。
+   */
+  targetSplEnabled: boolean
+  /** 目标声压草稿文本（默认 80，用户要求峰值不超过 80 dB SPL）。 */
+  targetSplText: string
+  /** 低音炮用低频扫频（只对后端派生出的 sub 组通道生效，其它组不默认带限）。 */
+  subBandEnabled: boolean
+  /** 逐通道电平草稿（键 = 通道号）；空串 = 该通道不指定（走闭环/测量工具缺省）。 */
+  channelLevelsText: Record<string, string>
+  /** 探针单遍时长（秒）草稿；空 = daemon 缺省 1 s。 */
+  probeSecondsText: string
+  /** 探针重复遍数草稿；空 = daemon 缺省 1 遍。 */
+  probeRepeatsText: string
   /** null = 由测量工具决定。 */
   sampleRate: number | null
   groups: CalibV3GroupsResponse | null
@@ -195,6 +228,12 @@ export function createInitialCalibV3State(): CalibV3State {
     audible: false,
     channelsText: '',
     levelText: '',
+    targetSplEnabled: false,
+    targetSplText: String(CALIB_V3_TARGET_SPL_DEFAULT_DB),
+    subBandEnabled: false,
+    channelLevelsText: {},
+    probeSecondsText: '',
+    probeRepeatsText: '',
     sampleRate: null,
     groups: null,
     groupsPhase: 'loading',
@@ -285,27 +324,343 @@ export type MeasureInputCheck =
   | { ok: true; request: CalibV3MeasureJobRequest }
   | { ok: false; reasonKey: string }
 
-/** 校验并构造测量请求（audible 必须显式 true；空输入 = 不传该字段）。 */
-export function buildMeasureRequest(input: {
+/** 测量请求的输入（T377 的字段全部可选：都不给时请求与旧版逐字一致）。 */
+export interface MeasureRequestInput {
   audible: boolean
   project: string
   channelsText: string
   levelText: string
   sampleRate: number | null
-}): MeasureInputCheck {
+  /** 勾了「按目标声压自动配平」（默认关）。 */
+  targetSplEnabled?: boolean
+  /** 目标声压草稿文本（dB SPL，60..=95）。 */
+  targetSplText?: string
+  /** 勾了「低音炮用低频扫频」。 */
+  subBandEnabled?: boolean
+  /** /groups 里 sub 组的通道（由调用方从后端派生结果取，本函数不碰组语义）。 */
+  subChannels?: readonly number[]
+  /** 逐通道电平草稿（键 = 通道号；空串 = 该通道不指定）。 */
+  channelLevels?: Readonly<Record<string, string>>
+  /** 探针单遍时长（秒）草稿；空 = daemon 缺省。 */
+  probeSecondsText?: string
+  /** 探针重复遍数草稿；空 = daemon 缺省。 */
+  probeRepeatsText?: string
+}
+
+/** 目标声压输入：空/非法 = null；合法 = 数值（60..=95）。 */
+export function parseTargetSplText(text: string): number | null {
+  const trimmed = text.trim()
+  if (trimmed.length === 0) return null
+  const value = Number(trimmed)
+  if (!Number.isFinite(value) || value < CALIB_V3_TARGET_SPL_MIN_DB || value > CALIB_V3_TARGET_SPL_MAX_DB) return null
+  return value
+}
+
+/** 探针输入：空 = 不传该键（daemon 缺省）；非法 = null。 */
+export function parseProbeText(secondsText: string, repeatsText: string): CalibV3MeasureProbe | null {
+  const probe: CalibV3MeasureProbe = {}
+  const seconds = secondsText.trim()
+  if (seconds.length > 0) {
+    const value = Number(seconds)
+    if (!Number.isFinite(value) || value < CALIB_V3_PROBE_MIN_SECONDS || value > CALIB_V3_PROBE_MAX_SECONDS) return null
+    probe.seconds = value
+  }
+  const repeats = repeatsText.trim()
+  if (repeats.length > 0) {
+    const value = Number(repeats)
+    if (!Number.isInteger(value) || value < CALIB_V3_PROBE_MIN_REPEATS || value > CALIB_V3_PROBE_MAX_REPEATS) return null
+    probe.repeats = value
+  }
+  return probe
+}
+
+export type ChannelLevelsParse =
+  | { ok: true; levels: CalibV3MeasureChannelLevel[] | undefined }
+  | { ok: false; reasonKey: string; channel: number | null }
+
+/**
+ * 逐通道电平草稿 → `inputs.levels`。
+ *
+ * 规则：空白 = 该通道不指定；**只发填了值的通道**（按通道号升序）；通道号必须是本次
+ * `channels` 里的（后端要求 levels ⊆ channels，越界会被 400 拒，所以这里先拦一次）。
+ */
+export function parseChannelLevels(
+  levels: Readonly<Record<string, string>>,
+  channels: readonly number[] | undefined
+): ChannelLevelsParse {
+  const filled: Array<[number, string]> = []
+  for (const [key, text] of Object.entries(levels)) {
+    if (text.trim().length === 0) continue
+    const channel = Number(key)
+    if (!Number.isSafeInteger(channel) || channel < 0) return { ok: false, reasonKey: 'calibV3.step1.levelInvalid', channel: null }
+    filled.push([channel, text])
+  }
+  if (filled.length === 0) return { ok: true, levels: undefined }
+  if (channels === undefined) return { ok: false, reasonKey: 'calibV3.step1.levelNeedsChannels', channel: null }
+  filled.sort((left, right) => left[0] - right[0])
+  const parsed: CalibV3MeasureChannelLevel[] = []
+  for (const [channel, text] of filled) {
+    if (!channels.includes(channel)) return { ok: false, reasonKey: 'calibV3.step1.channelNotMeasured', channel }
+    const value = Number(text.trim())
+    if (!Number.isFinite(value) || value < CALIB_V3_LEVEL_MIN_DBFS || value > CALIB_V3_LEVEL_MAX_DBFS) {
+      return { ok: false, reasonKey: 'calibV3.step1.levelInvalid', channel }
+    }
+    parsed.push({ channel, level_dbfs: value })
+  }
+  return { ok: true, levels: parsed }
+}
+
+/**
+ * sub 组通道（从 GET /groups 的派生结果取，**不写死通道号**）。
+ * 组派生不出来时返回空数组 —— 调用方据此不发 `bands`（绝不发一个会被 400 拒的请求）。
+ */
+export function subGroupChannels(groups: CalibV3GroupsResponse | null): number[] {
+  const group = groups?.groups.find((entry) => entry.id === 'sub')
+  return group === undefined ? [] : [...group.channels].sort((left, right) => left - right)
+}
+
+/**
+ * 低音炮带限条目（20–200 Hz）：只覆盖「sub 组通道 ∩ 本次测量通道」。
+ * 交集为空 = 不发 bands（页面上会说明为什么没生效）。
+ */
+export function subBandEntries(
+  subChannels: readonly number[],
+  channels: readonly number[] | undefined
+): CalibV3MeasureChannelBand[] {
+  if (channels === undefined) return []
+  const measured: readonly number[] = channels
+  return subChannels
+    .filter((channel) => measured.includes(channel))
+    .sort((left, right) => left - right)
+    .map((channel) => ({ channel, start_hz: CALIB_V3_SUB_BAND_START_HZ, end_hz: CALIB_V3_SUB_BAND_END_HZ }))
+}
+
+/**
+ * 校验并构造测量请求（audible 必须显式 true；空输入 = 不传该字段）。
+ *
+ * T377 的加法字段之间有一条优先级，与 daemon 同口径：
+ *   逐通道电平 `levels`（给了就不再搜索） > 目标声压 `target_spl_db`（闭环） > 旧 `level_dbfs`。
+ * 三者都不给 + 没勾带限 = 请求与旧版**逐字一致**（既有 E2E 与旧 daemon 都还按这条走）。
+ */
+export function buildMeasureRequest(input: MeasureRequestInput): MeasureInputCheck {
   if (!input.audible) return { ok: false, reasonKey: 'calibV3.step1.audibleRequired' }
   const project = normalizeProject(input.project)
   if (input.project.trim().length > 0 && project === null) return { ok: false, reasonKey: 'calibV3.step1.projectInvalid' }
   const channels = parseChannelsText(input.channelsText)
   if (channels.channels === null) return { ok: false, reasonKey: 'calibV3.step1.channelsInvalid' }
-  const level = parseLevelText(input.levelText)
-  if (level === null) return { ok: false, reasonKey: 'calibV3.step1.levelInvalid' }
+
+  const levels = parseChannelLevels(input.channelLevels ?? {}, channels.channels)
+  if (!levels.ok) return { ok: false, reasonKey: levels.reasonKey }
+
+  // 目标声压只在「勾了 + 没有逐通道电平」时生效：两个来源同时给会打架（后端也是电平优先）。
+  let target: number | null = null
+  if (input.targetSplEnabled === true && levels.levels === undefined) {
+    target = parseTargetSplText(input.targetSplText ?? String(CALIB_V3_TARGET_SPL_DEFAULT_DB))
+    if (target === null) return { ok: false, reasonKey: 'calibV3.step1.targetInvalid' }
+    // 闭环要按通道逐个配平：没有显式通道列表后端一定 400（E_MEASURE_CHANNEL）。
+    if (channels.channels === undefined) return { ok: false, reasonKey: 'calibV3.step1.targetNeedsChannels' }
+  }
+
+  // 旧「电平（dBFS）」只在闭环和逐通道电平都不生效时才发（保持旧行为）。
+  let level: number | undefined
+  if (target === null && levels.levels === undefined) {
+    const parsed = parseLevelText(input.levelText)
+    if (parsed === null) return { ok: false, reasonKey: 'calibV3.step1.levelInvalid' }
+    level = parsed
+  }
+
+  // 低音炮带限：只对 sub 组通道 ∩ 本次通道生效；交集为空就不发（不替后端编通道）。
+  let bands: CalibV3MeasureChannelBand[] = []
+  if (input.subBandEnabled === true) {
+    const subChannels = input.subChannels ?? []
+    if (subChannels.length > 0 && channels.channels === undefined) {
+      return { ok: false, reasonKey: 'calibV3.step1.bandNeedsChannels' }
+    }
+    bands = subBandEntries(subChannels, channels.channels)
+  }
+
+  // 探针：只有闭环用得上；全空 = 不传（daemon 缺省 1 s × 1 遍）。
+  let probe: CalibV3MeasureProbe | undefined
+  if (target !== null) {
+    const parsed = parseProbeText(input.probeSecondsText ?? '', input.probeRepeatsText ?? '')
+    if (parsed === null) return { ok: false, reasonKey: 'calibV3.step1.probeInvalid' }
+    if (parsed.seconds !== undefined || parsed.repeats !== undefined) probe = parsed
+  }
+
   const inputs: CalibV3MeasureJobRequest['inputs'] = { audible: true }
   if (project !== null) inputs.project = project
   if (channels.channels !== undefined) inputs.channels = channels.channels
   if (level !== undefined) inputs.level_dbfs = level
   if (input.sampleRate !== null) inputs.sample_rate_hz = input.sampleRate
+  if (target !== null) inputs.target_spl_db = target
+  if (levels.levels !== undefined) inputs.levels = levels.levels
+  if (bands.length > 0) inputs.bands = bands
+  if (probe !== undefined) inputs.probe = probe
   return { ok: true, request: { kind: 'single_point_measure', inputs } }
+}
+
+/* -------------------------------------- 第 1 步新控件的派生状态（纯函数） */
+
+/** 翻译函数（与 calibV3ErrorText 同风格：纯函数 + 传入 t，方便单测）。 */
+export type TranslateFn = (key: string, params?: Record<string, unknown>) => string
+
+/** 一位小数的显示文本（57 → "57.0"；不补多余的 0）。 */
+export function oneDecimal(value: number): string {
+  return (Math.round(value * 10) / 10).toFixed(1)
+}
+
+/** 「电平（dBFS）」输入框当前归谁管：手填 / 由目标声压配平 / 由逐通道电平决定。 */
+export type LevelFieldMode = 'manual' | 'target' | 'channelLevels'
+
+export function levelFieldMode(input: {
+  targetSplEnabled: boolean
+  channelLevels: Readonly<Record<string, string>>
+}): LevelFieldMode {
+  if (hasChannelLevel(input.channelLevels)) return 'channelLevels'
+  return input.targetSplEnabled ? 'target' : 'manual'
+}
+
+/** 逐通道电平草稿里有没有任何非空值。 */
+export function hasChannelLevel(levels: Readonly<Record<string, string>>): boolean {
+  return Object.values(levels).some((text) => text.trim().length > 0)
+}
+
+/**
+ * 「低音炮用低频扫频」勾选后给用户的一句实话（null = 没勾，不显示）。
+ * 说清楚它到底会不会生效、落到哪些通道上 —— 不让勾选看起来生效但其实没发 bands。
+ */
+export function subBandNoteKey(input: {
+  enabled: boolean
+  subChannels: readonly number[]
+  channelsText: string
+}): { key: string; params?: Record<string, unknown> } | null {
+  if (!input.enabled) return null
+  if (input.subChannels.length === 0) return { key: 'calibV3.step1.subBandNoGroups' }
+  const parsed = parseChannelsText(input.channelsText).channels
+  const sub = input.subChannels.join(', ')
+  // 通道输入非法（null）也按「还没填通道」提示：通道框自己已经有红字校验。
+  if (parsed === undefined || parsed === null) return { key: 'calibV3.step1.subBandNeedsChannels', params: { sub } }
+  const measured: readonly number[] = parsed
+  const hit = input.subChannels.filter((channel) => measured.includes(channel))
+  if (hit.length === 0) {
+    return { key: 'calibV3.step1.subBandNotMeasured', params: { sub, channels: measured.join(', ') } }
+  }
+  return {
+    key: 'calibV3.step1.subBandActive',
+    params: { channels: hit.join(', '), start: CALIB_V3_SUB_BAND_START_HZ, end: CALIB_V3_SUB_BAND_END_HZ }
+  }
+}
+
+/* ---------------------------------------- 闭环电平搜索（level_search）文案 */
+
+const LEVEL_ROUND_STATUS_KEYS: Record<string, string> = {
+  continue: 'calibV3.levelSearch.status.continue',
+  converged: 'calibV3.levelSearch.status.converged',
+  exhausted: 'calibV3.levelSearch.status.exhausted',
+  impossible: 'calibV3.levelSearch.status.impossible'
+}
+
+/** 一轮的状态翻成人话；后台将来加了新状态就原样带上（不猜成「未知错误」）。 */
+export function levelRoundStatusText(status: string, t: TranslateFn): string {
+  const key = LEVEL_ROUND_STATUS_KEYS[status]
+  return key === undefined ? t('calibV3.levelSearch.statusUnknown', { status }) : t(key)
+}
+
+/** 闭环失败码 → 页面上那句中文主句（daemon 的 code/message 仍然原样显示在它下面）。 */
+export function levelSearchFailureKey(code: string | null | undefined): string | null {
+  if (code === E_LEVEL_SEARCH_NOT_CONVERGED || code === E_LEVEL_SEARCH_IMPOSSIBLE) return 'calibV3.levelSearch.failedHint'
+  if (code === E_LEVEL_SEARCH_INVALID) return 'calibV3.levelSearch.invalidHint'
+  return null
+}
+
+/** 渲染后的一轮（页面直接画、测试直接断言，都是**纯字符串**）。 */
+export interface CalibV3LevelSearchRoundView {
+  round: number
+  /** 后台的原始状态名（continue/converged/…）。 */
+  statusCode: string
+  /** 一行话：第 1 轮：通道 0 实测 57.0 dB SPL → 下一个电平 -48.0 dBFS */
+  line: string
+  /** 本轮状态与耗时：已收敛 · 16.4 秒 */
+  meta: string
+  code: string | null
+  reason: string | null
+  failed: boolean
+}
+
+export interface CalibV3LevelSearchView {
+  /** 目标/容差/起始电平/最多轮数。 */
+  targetLine: string
+  rounds: CalibV3LevelSearchRoundView[]
+  converged: boolean
+  /** 收敛后每通道的电平与实测 SPL（失败时为空数组：daemon 不给 final_levels）。 */
+  finalLevels: string[]
+  /** 探针阶段总耗时（秒，一位小数）。 */
+  totalElapsed: string
+}
+
+function lastProbeSpl(search: CalibV3LevelSearch): Map<number, number> {
+  const converged = search.rounds.filter((round) => round.status === 'converged')
+  const source = converged.length > 0 ? converged[converged.length - 1] : search.rounds[search.rounds.length - 1]
+  const spl = new Map<number, number>()
+  for (const probe of source?.probes ?? []) spl.set(probe.channel, probe.spl_peak_db)
+  return spl
+}
+
+/**
+ * report.json 的 `level_search` 段 → 页面文案。
+ *
+ * 每一轮都渲染（包括失败那一轮）：daemon 的口径是「绝不拿最后一轮冒充收敛结果」，页面照抄这个
+ * 态度 —— 收敛才显示 final_levels，没收敛就只显示每一轮实测 + 失败原文。
+ */
+export function levelSearchView(search: CalibV3LevelSearch | null, t: TranslateFn): CalibV3LevelSearchView | null {
+  if (search === null) return null
+  const separator = t('calibV3.levelSearch.probeSeparator')
+  const rounds: CalibV3LevelSearchRoundView[] = search.rounds.map((round) => {
+    const next = new Map<number, number>(round.next_levels.map((level) => [level.channel, level.level_dbfs]))
+    const probes = round.probes.map((probe) => {
+      const nextLevel = next.get(probe.channel)
+      const spl = oneDecimal(probe.spl_peak_db)
+      return nextLevel === undefined
+        ? t('calibV3.levelSearch.probeNoNext', { channel: probe.channel, spl })
+        : t('calibV3.levelSearch.probeWithNext', {
+            channel: probe.channel,
+            spl,
+            level: oneDecimal(nextLevel)
+          })
+    })
+    return {
+      round: round.round,
+      statusCode: round.status,
+      line: t('calibV3.levelSearch.roundLine', { round: round.round, probes: probes.join(separator) }),
+      meta: t('calibV3.levelSearch.roundMeta', {
+        status: levelRoundStatusText(round.status, t),
+        elapsed: oneDecimal(round.elapsed_seconds)
+      }),
+      code: round.code,
+      reason: round.reason,
+      failed: round.status === 'exhausted' || round.status === 'impossible'
+    }
+  })
+  const spl = lastProbeSpl(search)
+  const finalLevels = search.final_levels.map((level) => {
+    const measured = spl.get(level.channel)
+    const levelText = oneDecimal(level.level_dbfs)
+    return measured === undefined
+      ? t('calibV3.levelSearch.finalNoSpl', { channel: level.channel, level: levelText })
+      : t('calibV3.levelSearch.finalLine', { channel: level.channel, level: levelText, spl: oneDecimal(measured) })
+  })
+  return {
+    targetLine: t('calibV3.levelSearch.targetLine', {
+      spl: oneDecimal(search.target_spl_db),
+      tolerance: oneDecimal(search.tolerance_db),
+      start: oneDecimal(search.start_level_dbfs),
+      rounds: search.max_rounds
+    }),
+    rounds,
+    converged: search.converged,
+    finalLevels,
+    totalElapsed: oneDecimal(search.total_elapsed_seconds)
+  }
 }
 
 /** 当前草案是否还能作为「新版本」提交（选中的曲线仍是当前版本）。 */
@@ -657,7 +1012,8 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
 
   async function startMeasurement(): Promise<CalibV3Result<{ job_id: string }>> {
     if (state.measure.starting) return { ok: false, error: localError('measure_start_in_progress', 'measurement is already starting') }
-    const check = buildMeasureRequest(state)
+    // sub 组通道来自后端派生结果（组派生不出来时为空 → 不发 bands，不写死通道号）。
+    const check = buildMeasureRequest({ ...state, subChannels: subGroupChannels(state.groups) })
     if (!check.ok) return { ok: false, error: localError('invalid_measure_inputs', check.reasonKey) }
     state.measure.starting = true
     state.measure.jobError = null

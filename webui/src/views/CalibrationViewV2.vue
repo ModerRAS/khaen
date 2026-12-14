@@ -33,14 +33,19 @@ import {
   calibV3Controller,
   calibV3State,
   draftIsVersionOfCurrent,
+  levelFieldMode,
+  levelSearchFailureKey,
+  levelSearchView,
   loadCalibV3Page,
   solveCurvesForGroup,
   solveHasApplicablePlan,
   solveIsApplied,
   stopCalibV3Polling,
+  subBandNoteKey,
+  subGroupChannels,
   type CalibV3Step
 } from '@/stores/calibV3'
-import { CURVE_GRID_HZ, MAX_BOOST_LIMIT_DB, normalizeProject } from '@/components/calibration/calibV3Curve'
+import { CURVE_GRID_HZ, MAX_BOOST_LIMIT_DB, normalizeProject, parseChannelsText } from '@/components/calibration/calibV3Curve'
 import { formatNumericText, readNumericDraft } from '@/lib/numericDraft'
 import { readMaxBoostDraft } from '@/lib/controlDrafts'
 
@@ -94,13 +99,24 @@ function onProjectChange(): void {
 /* ------------------------------------------------------------ 第 1 步测量 */
 
 const projectValid = computed(() => state.project.trim().length === 0 || /^[A-Za-z0-9_-]{1,64}$/.test(state.project.trim()))
+
+/** sub 组通道来自后端派生组（组没读到时为空 → 不发带限，页面上会说明）。 */
+const subChannels = computed(() => subGroupChannels(state.groups))
+
 const measureCheck = computed(() =>
   buildMeasureRequest({
     audible: state.audible,
     project: state.project,
     channelsText: state.channelsText,
     levelText: state.levelText,
-    sampleRate: state.sampleRate
+    sampleRate: state.sampleRate,
+    targetSplEnabled: state.targetSplEnabled,
+    targetSplText: state.targetSplText,
+    subBandEnabled: state.subBandEnabled,
+    subChannels: subChannels.value,
+    channelLevels: state.channelLevelsText,
+    probeSecondsText: state.probeSecondsText,
+    probeRepeatsText: state.probeRepeatsText
   })
 )
 const measureActive = computed(() => {
@@ -126,6 +142,22 @@ const progressPercent = computed<number | null>(() => {
 const measureSteps = computed(() => state.measure.job?.steps ?? [])
 
 const report = computed(() => state.measure.report)
+
+/** 纯函数的翻译入口（store 里的文案函数不依赖 Vue/i18n 实例，便于单测）。 */
+const translate = (key: string, params?: Record<string, unknown>): string =>
+  params === undefined ? t(key) : t(key, params)
+
+/** 闭环逐通道配平：每一轮实测 → 页面上的一行（没走闭环时 null）。 */
+const levelSearch = computed(() => levelSearchView(report.value?.level_search ?? null, translate))
+
+/** 没走闭环时后台给的原因原文（原样展示，不翻译）。 */
+const levelSearchNote = computed<string | null>(() => report.value?.level_search_note ?? null)
+
+/** 闭环失败时的中文主句（后台的 code/message 仍原样显示在它下面）。 */
+const levelSearchFailureHint = computed<string | null>(() => {
+  const key = levelSearchFailureKey(state.measure.job?.error?.code ?? null)
+  return key === null ? null : t(key)
+})
 
 function capNumber(value: number | null): string {
   return value === null ? t('calibV3.notReported') : String(value)
@@ -205,6 +237,68 @@ function onSampleRateChange(event: Event): void {
   const value = (event.target as HTMLSelectElement).value
   state.sampleRate = value === '' ? null : Number(value)
 }
+
+/* ------------------------------------ 第 1 步新控件（T377：目标声压/带限/逐通道） */
+
+/** 电平（dBFS）当前归谁管：手填 / 由目标声压配平 / 由逐通道电平决定。 */
+const levelMode = computed(() =>
+  levelFieldMode({ targetSplEnabled: state.targetSplEnabled, channelLevels: state.channelLevelsText })
+)
+
+/** 本次测量涉及的通道（逐通道电平表按它出行；空 = 还没填通道）。 */
+const measuredChannels = computed<number[]>(() => parseChannelsText(state.channelsText).channels ?? [])
+
+/** 「低音炮用低频扫频」到底会不会生效、落到哪些通道（勾了才显示）。 */
+const subBandNote = computed(() => {
+  const note = subBandNoteKey({
+    enabled: state.subBandEnabled,
+    subChannels: subChannels.value,
+    channelsText: state.channelsText
+  })
+  return note === null ? null : t(note.key, note.params ?? {})
+})
+
+/** 第 1 步新控件的本地校验（表单已禁用按钮，这里给一句人话说明为什么）。 */
+const measureInputError = computed<string | null>(() => {
+  const check = measureCheck.value
+  if (check.ok) return null
+  // 可闻授权有单独一行提示，不重复。
+  if (check.reasonKey === 'calibV3.step1.audibleRequired') return null
+  return t(check.reasonKey)
+})
+
+/**
+ * 目标声压 / 逐通道电平 / 探针都是**草稿字符串**：中间态原样留在输入框里，解析交给
+ * buildMeasureRequest（同 2026-12-13 那批缺陷：受控输入框把中间态改回去，用户键的字被吃掉）。
+ */
+function onTargetSplInput(event: Event): void {
+  const target = event.target
+  if (!(target instanceof HTMLInputElement)) return
+  state.targetSplText = target.value
+}
+
+function channelLevelDraft(channel: number): string {
+  return state.channelLevelsText[String(channel)] ?? ''
+}
+
+function onChannelLevelInput(channel: number, event: Event): void {
+  const target = event.target
+  if (!(target instanceof HTMLInputElement)) return
+  state.channelLevelsText[String(channel)] = target.value
+}
+
+function onProbeSecondsInput(event: Event): void {
+  const target = event.target
+  if (!(target instanceof HTMLInputElement)) return
+  state.probeSecondsText = target.value
+}
+
+function onProbeRepeatsInput(event: Event): void {
+  const target = event.target
+  if (!(target instanceof HTMLInputElement)) return
+  state.probeRepeatsText = target.value
+}
+
 
 /* ------------------------------------------------------------ 第 2 步曲线 */
 
@@ -603,6 +697,29 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
           <span>{{ t('calibV3.step1.channels') }}</span>
           <input v-model="state.channelsText" class="c3-channels" type="text" inputmode="numeric" placeholder="0,1,2" autocomplete="off" />
         </label>
+        <div class="c3-field c3-field--target">
+          <span>{{ t('calibV3.step1.targetTitle') }}</span>
+          <div class="c3-target">
+            <label class="c3-check c3-target-check">
+              <input
+                v-model="state.targetSplEnabled"
+                class="c3-target-toggle"
+                type="checkbox"
+                :aria-label="t('calibV3.step1.targetToggle')"
+              />
+              <span>{{ t('calibV3.step1.targetToggleShort') }}</span>
+            </label>
+            <input
+              class="c3-target-spl"
+              type="text"
+              inputmode="decimal"
+              autocomplete="off"
+              :value="state.targetSplText"
+              :disabled="!state.targetSplEnabled"
+              @input="onTargetSplInput"
+            />
+          </div>
+        </div>
         <label class="c3-field">
           <span>{{ t('calibV3.step1.level') }}</span>
           <!-- text + inputmode, NOT type=number: Vue casts the model to number and .trim() throws (see onLevelInput). -->
@@ -612,8 +729,11 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
             inputmode="decimal"
             autocomplete="off"
             :value="state.levelText"
+            :disabled="levelMode !== 'manual'"
             @input="onLevelInput"
           />
+          <span v-if="levelMode === 'target'" class="k-small k-dim">{{ t('calibV3.step1.levelAutoByTarget') }}</span>
+          <span v-else-if="levelMode === 'channelLevels'" class="k-small k-dim">{{ t('calibV3.step1.levelAutoByChannels') }}</span>
         </label>
         <label class="c3-field">
           <span>{{ t('calibV3.step1.sampleRate') }}</span>
@@ -623,7 +743,9 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
           </select>
         </label>
       </div>
+      <p class="k-small k-dim c3-target-hint">{{ t('calibV3.step1.targetHint') }}</p>
       <p v-if="!projectValid" class="c3-error" role="alert">{{ t('calibV3.step1.projectInvalid') }}</p>
+      <p v-if="measureInputError" class="c3-error" role="alert">{{ measureInputError }}</p>
 
       <div class="k-row actions c3-measure-actions">
         <label class="c3-check">
@@ -650,6 +772,74 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
         <p class="k-small k-dim">{{ t('calibV3.step1.projectHint') }}</p>
         <p class="k-small k-dim">{{ t('calibV3.step1.channelsHint') }} {{ t('calibV3.step1.levelHint') }}</p>
         <p class="k-small k-dim">{{ t('calibV3.step1.pointUnavailableWhy') }}</p>
+      </details>
+
+      <!-- 高级（折叠）：逐通道电平 + 探针。手机首屏只留「开始测量」，细节按需展开。 -->
+      <details class="c3-more c3-advanced" data-testid="measure-advanced">
+        <summary>{{ t('calibV3.step1.advanced') }}</summary>
+        <p class="k-small k-dim">{{ t('calibV3.step1.advancedHint') }}</p>
+        <label class="c3-check c3-subband">
+          <input v-model="state.subBandEnabled" class="c3-subband-toggle" type="checkbox" />
+          <span>{{ t('calibV3.step1.subBandLabel') }}</span>
+        </label>
+        <p v-if="subBandNote !== null" class="k-small k-dim">{{ subBandNote }}</p>
+        <p class="k-small k-dim">{{ t('calibV3.step1.channelLevelsHint') }}</p>
+        <p v-if="levelMode === 'channelLevels'" class="k-small k-dim">{{ t('calibV3.step1.channelLevelsIgnored') }}</p>
+        <p v-if="measuredChannels.length === 0" class="k-small k-dim">{{ t('calibV3.step1.channelLevelsNeedsChannels') }}</p>
+        <div v-else class="c3-levels">
+          <div class="c3-facts__t">{{ t('calibV3.step1.channelLevelsTitle') }}</div>
+          <div class="k-scroll-x">
+            <table class="k-table c3-levels__table">
+              <thead>
+                <tr>
+                  <th>{{ t('calibV3.step1.channelLevelsColChannel') }}</th>
+                  <th>{{ t('calibV3.step1.channelLevelsColLevel') }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="channel in measuredChannels" :key="channel">
+                  <td class="k-mono">{{ channel }}</td>
+                  <td>
+                    <input
+                      class="c3-level-row"
+                      :data-channel="channel"
+                      type="text"
+                      inputmode="decimal"
+                      autocomplete="off"
+                      :value="channelLevelDraft(channel)"
+                      @input="onChannelLevelInput(channel, $event)"
+                    />
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="c3-fields c3-probe">
+          <label class="c3-field">
+            <span>{{ t('calibV3.step1.probeSeconds') }}</span>
+            <input
+              class="c3-probe-seconds"
+              type="text"
+              inputmode="decimal"
+              autocomplete="off"
+              :value="state.probeSecondsText"
+              @input="onProbeSecondsInput"
+            />
+          </label>
+          <label class="c3-field">
+            <span>{{ t('calibV3.step1.probeRepeats') }}</span>
+            <input
+              class="c3-probe-repeats"
+              type="text"
+              inputmode="numeric"
+              autocomplete="off"
+              :value="state.probeRepeatsText"
+              @input="onProbeRepeatsInput"
+            />
+          </label>
+        </div>
+        <p class="k-small k-dim">{{ t('calibV3.step1.probeHint') }}</p>
       </details>
 
       <p v-if="localMeasureError" class="c3-error" role="alert">{{ localMeasureError }}</p>
@@ -707,6 +897,7 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
         <p v-if="state.measure.job !== null && state.measure.job.error !== null" class="c3-error" role="alert">
           <CalibV3ErrorText :error="jobErrorInfo(state.measure.job)" testid="measure-job-error" />
         </p>
+        <p v-if="levelSearchFailureHint !== null" class="k-small k-dim">{{ levelSearchFailureHint }}</p>
         <p v-if="state.measure.phase === 'failed'" class="k-small k-dim">{{ t('calibV3.step1.failedHint') }}</p>
 
         <div v-if="state.measure.phase === 'succeeded'" class="c3-summary">
@@ -762,6 +953,39 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
                 </tbody>
               </table>
             </div>
+            <div v-if="levelSearch !== null" class="c3-levelsearch" data-testid="level-search">
+              <div class="k-between">
+                <strong>{{ t('calibV3.levelSearch.title') }}</strong>
+                <span class="k-small k-dim">{{ t('calibV3.levelSearch.hint') }}</span>
+              </div>
+              <p class="k-small k-dim k-mono">{{ levelSearch.targetLine }}</p>
+              <p v-if="levelSearch.rounds.length === 0" class="k-small k-dim">{{ t('calibV3.levelSearch.noRounds') }}</p>
+              <ul v-else class="c3-levelsearch__rounds">
+                <li
+                  v-for="round in levelSearch.rounds"
+                  :key="round.round"
+                  :class="{ 'c3-levelsearch__round--failed': round.failed }"
+                >
+                  <div class="k-mono">{{ round.line }}</div>
+                  <div class="k-small k-dim">{{ round.meta }}</div>
+                  <div v-if="round.code !== null" class="k-small c3-levelsearch__failed">
+                    {{ round.code }}<span v-if="round.reason !== null"> · {{ round.reason }}</span>
+                  </div>
+                </li>
+              </ul>
+              <p v-if="!levelSearch.converged" class="c3-error" role="alert">{{ t('calibV3.levelSearch.notConverged') }}</p>
+              <template v-else>
+                <div class="c3-facts__t">{{ t('calibV3.levelSearch.finalLevelsTitle') }}</div>
+                <ul class="c3-levelsearch__final">
+                  <li v-for="level in levelSearch.finalLevels" :key="level" class="k-mono">{{ level }}</li>
+                </ul>
+                <p class="k-small k-dim">{{ t('calibV3.levelSearch.convergedHint') }}</p>
+              </template>
+              <p class="k-small k-dim">{{ t('calibV3.levelSearch.totalElapsed', { elapsed: levelSearch.totalElapsed }) }}</p>
+            </div>
+            <p v-else-if="levelSearchNote !== null" class="k-small k-dim">
+              {{ t('calibV3.levelSearch.notRun') }} <span class="k-mono">{{ levelSearchNote }}</span>
+            </p>
             <p class="k-small k-dim">{{ t('calibV3.step1.doneHint') }}</p>
           </template>
         </div>
@@ -1590,6 +1814,106 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
 .c3-check input {
   margin-top: 2px;
   flex: none;
+}
+
+.c3-field__label {
+  font-size: 11px;
+  color: var(--khaen-text-secondary);
+}
+
+.c3-target {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.c3-target-check {
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.c3-target-hint {
+  margin: -4px 0 0;
+}
+
+/* 禁用态必须看得出来：电平框在「由目标声压配平」时不该看起来还能编辑。 */
+.c3-panel input:disabled,
+.c3-panel select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.c3-target-spl {
+  width: 80px;
+  flex: none;
+}
+
+@media (max-width: 767px) {
+  .c3-target-spl {
+    width: 68px;
+  }
+
+  .c3-target-check {
+    font-size: 11px;
+    white-space: nowrap;
+  }
+}
+
+.c3-levels {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.c3-levels__table input {
+  width: 100%;
+  min-width: 88px;
+}
+
+/* 闭环逐通道配平：每一轮实测一行（含失败那一轮），失败轮用错误色。 */
+.c3-levelsearch {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--khaen-border);
+  border-radius: 10px;
+  background: var(--khaen-panel);
+}
+
+.c3-levelsearch__rounds {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.c3-levelsearch__rounds li {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.c3-levelsearch__round--failed {
+  color: var(--khaen-bad-text);
+}
+
+.c3-levelsearch__failed {
+  color: var(--khaen-bad-text);
+  overflow-wrap: anywhere;
+}
+
+.c3-levelsearch__final {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .c3-facts {
