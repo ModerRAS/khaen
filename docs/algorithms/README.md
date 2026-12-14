@@ -2,6 +2,7 @@
 
 | 线 | 文档 | 状态 |
 |---|---|---|
+| **矩阵执行核与延迟口径** | `mimo/matrix-kernel-and-latency.md` | **仿真通过 / 真机 NOT_RUN**：δ 格快速路径使矩阵段 1809.2 → **1.400 µs/块**（整图块预算 67.2% → **0.086%**，1292×），δ 与逐样本卷积 `to_bits` 逐位相同；延迟合并为单一口径 **4080 样本 = 85.0 ms**（准入=图=实测冲激峰），推翻旧口径 2040/12527 |
 | **低频协同电平预算分配（MIMO 5 声道）** | `mimo/budget-allocation.md` | **仿真通过 + 判据有回归测试**：离线预测 joint-pl-200 EDC50 -27.69 dB / 起伏 0.12 dB，逐路比全局 **+2.57 dB**（实测 +2.72 dB）；lane4 顶满 38 dB 余量 0.00。真机 7 方案重测 **NOT_RUN**（等窗口） |
 | 单点校准（扫频 → IR） | `calibration/L1-capture-chain.md` | **真机通过（L1：本底 −84 dBFS(A)、电平重复 0.02 dB、峰位置 0 漂移）** |
 | 模态均衡（削峰 EQ） | `modal/CUT-EQ-2026-12-04.md` | **v1（Python 链路）真机通过：20–200 Hz 展宽 12.92 → 3.81 dB（1 Hz）/ 10.29 → 1.12 dB（1/3 oct）**。⚠ **当前 Rust 链路没有这个算法**：全仓无「实测响应 → EQ 设计」的实现（`designer` 只有 `ModalBand::from_params` 按给定参数造段），且产物 `apply-plan.json` **没有写入者**。详见 `calibration/ARTIFACT-AND-TRUST-2026-12-10.md` §7 |
