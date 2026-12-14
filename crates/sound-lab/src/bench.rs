@@ -1,4 +1,4 @@
-//! bench.rs —— 六个支援方案 + 一条基线的一次性对比（`khaen-sound lab bench`）。
+//! bench.rs —— 八个支援方案 + 一条基线的一次性对比（`khaen-sound lab bench`）。
 //!
 //! 为什么要有这个文件（2026-12）：mimo-joint 现在能按「预算分配方式 / 支援强度 /
 //! 硬失效喇叭 / 前视」四个旋钮组合出很多解法，但每次想知道「哪个组合更划算」
@@ -14,6 +14,12 @@
 //!
 //! **全部是离线预测（predict），不是实测（measure）**：没有打开任何设备、
 //! 没有播放、没有录音。真机数字必须重新测（出声时段由 khaen-sound 的 gate 决定）。
+//!
+//! 表里第 3 行 `joint-pl-38db` 与最后一行 `joint-pl-unlimited` 是 T393 新加的：
+//!   * `joint-pl-38db`：**命名契约方案**，配置与 `joint-pl-100` 逐项相同（只换 id），
+//!     用来满足 objective 里「第 6 个方案必须叫这个名字」的写法；两边每路需求必须逐位相同。
+//!   * `joint-pl-unlimited`：**不是可用配置**，只用来量「不设预算时算法自己要多少增益」
+//!     （预算 120 dB 不构成约束）。读法见 `UNLIMITED_BUDGET_DB` 与 `budget_free_gain_db`。
 //!
 //! 边界（硬约束）：本模块**只落盘，不触发播放**。`--render` 写出来的 WAV 是给人
 //! 手动过 gate 的；将来若要在这里播放，必须先过 `khaen-sound` 的 gate（exit 0 才允许）。
@@ -66,6 +72,28 @@ pub const JOINT_ITERATIONS: usize = 24;
 pub const JOINT_STEP: f64 = 0.7;
 pub const JOINT_REG: f64 = 1e-3;
 
+/// 命名契约方案：objective 的六个方案里第 6 个**必须**叫这个名字。
+///
+/// 它的配置与 `joint-pl-100` **逐项相同**（PerLane / 前视 100 ms / support 1.0 / 不禁用 /
+/// 预算 38 dB），取名 `-38db` 只是为了满足「方案命名契约」；两边算出来的每路需求必须
+/// **逐位相同**（单测 `joint_pl_38db_is_bit_identical_to_joint_pl_100` 守着）。
+pub const CONTRACT_PLAN_ID: &str = "joint-pl-38db";
+
+/// 不设预算的方案：**不是可用配置**，只用来测量「不设预算时算法自己要多少增益」。
+///
+/// 留在表里是为了让「逐列独立设计需要 +39.x dB、不可实现」这类硬口径有**我们自己的**
+/// 数据支撑，而不是引别人的数字（T393，见 HANDOFF/20261214-bench-scheme-naming/REPORT.md）。
+pub const UNLIMITED_PLAN_ID: &str = "joint-pl-unlimited";
+
+/// `joint-pl-unlimited` 的预算（dB re 内容峰值）：120 dB 远大于任何真实需求，
+/// 每路上限不再构成约束。
+///
+/// **读法（T393 实测，别读错）**：本求解器把电平顶到预算上限（`level_db = max_level_db`），
+/// 所以 120 dB 会原样出现在「峰值增益dB」列里（最紧那一路 = 预算本身）。
+/// 与预算无关的「算法自己要多少增益」要看 `budget_free_gain_db()`
+/// （= 峰值增益dB − 可达电平dB = 单位目标下该路的峰值增益需求）。
+pub const UNLIMITED_BUDGET_DB: f64 = 120.0;
+
 /// 固定方案表的一行。
 #[derive(Clone, Copy)]
 pub struct BenchPlan {
@@ -75,10 +103,15 @@ pub struct BenchPlan {
     pub support: f64,
     pub disabled: &'static [usize],
     pub budget_db: f64,
+    /// 方案说明：进 `bench.md` 的「固定方案表」和 `--help`；空串 = 常规方案，没有额外说明。
+    pub note: &'static str,
 }
 
-/// 六个方案（固定表，改这里就能改口径）。预算都是一样的 38 dB。
-pub const BENCH_PLANS: [BenchPlan; 6] = [
+/// 八个方案（固定表，改这里就能改口径）。前六个的预算都是一样的 38 dB。
+///
+/// 第 3 行 `joint-pl-38db` 是**命名契约**方案（与 `joint-pl-100` 同配置，只换 id）；
+/// 最后一行 `joint-pl-unlimited` **不是可用配置**（只用于测量不设预算时的增益需求）。
+pub const BENCH_PLANS: [BenchPlan; 8] = [
     BenchPlan {
         id: "joint-global-100",
         lookahead_ms: 100.0,
@@ -86,6 +119,7 @@ pub const BENCH_PLANS: [BenchPlan; 6] = [
         support: 1.0,
         disabled: &[],
         budget_db: 38.0,
+        note: "",
     },
     BenchPlan {
         id: "joint-pl-100",
@@ -94,6 +128,17 @@ pub const BENCH_PLANS: [BenchPlan; 6] = [
         support: 1.0,
         disabled: &[],
         budget_db: 38.0,
+        note: "",
+    },
+    // 命名契约方案：配置与 joint-pl-100 逐项相同（单测守逐位相同），只换 id。
+    BenchPlan {
+        id: CONTRACT_PLAN_ID,
+        lookahead_ms: 100.0,
+        weighting: Weighting::PerLane,
+        support: 1.0,
+        disabled: &[],
+        budget_db: 38.0,
+        note: "命名契约：与 joint-pl-100 同配置（PerLane / 100 ms / support 1.0 / 不禁用 / 38 dB），只换 id；用于满足方案命名契约",
     },
     BenchPlan {
         id: "joint-pl-200",
@@ -102,6 +147,7 @@ pub const BENCH_PLANS: [BenchPlan; 6] = [
         support: 1.0,
         disabled: &[],
         budget_db: 38.0,
+        note: "",
     },
     BenchPlan {
         id: "joint-pl-partial",
@@ -110,6 +156,7 @@ pub const BENCH_PLANS: [BenchPlan; 6] = [
         support: 0.6,
         disabled: &[],
         budget_db: 38.0,
+        note: "support 0.6：只做 60% 支援（弱支援），看衰减收益是否还成立",
     },
     BenchPlan {
         id: "joint-pl-4lane",
@@ -118,6 +165,7 @@ pub const BENCH_PLANS: [BenchPlan; 6] = [
         support: 1.0,
         disabled: &[4],
         budget_db: 38.0,
+        note: "lane 4（低音炮 ch7）硬关掉：只做直通，不参与支援",
     },
     BenchPlan {
         id: "joint-pl-64",
@@ -126,6 +174,17 @@ pub const BENCH_PLANS: [BenchPlan; 6] = [
         support: 1.0,
         disabled: &[],
         budget_db: 38.0,
+        note: "前视 64 ms：已有 12-12 实测数据，留作对照",
+    },
+    // 不设预算：不是可用配置，只用于测量「算法自己要多少增益」。
+    BenchPlan {
+        id: UNLIMITED_PLAN_ID,
+        lookahead_ms: 100.0,
+        weighting: Weighting::PerLane,
+        support: 1.0,
+        disabled: &[],
+        budget_db: UNLIMITED_BUDGET_DB,
+        note: "不设预算（120 dB 不构成约束）：不是可用配置，只用于测量「不设预算时算法需要多少增益」；读「预算无关需求dB」列，不要读「余量」",
     },
 ];
 
@@ -287,6 +346,99 @@ fn want(only: Option<&str>, id: &str) -> bool {
 /// 预算是否没守住：求解器说不可行，或任何一路余量为负。
 fn budget_failed(r: &BenchRow) -> bool {
     r.feasible == Some(false) || r.lane_margin_db.iter().any(|m| *m < -0.05)
+}
+
+/// 「不设预算时算法自己要多少增益」：每路的峰值增益（dB re 单位延迟脉冲目标）。
+///
+/// 为什么不直接读 `lane_gain_db`：本求解器把电平顶到预算上限
+/// （`level_db == max_level_db`，最紧那一路的峰值增益 = 预算本身），所以预算一变，
+/// `lane_gain_db` 整列跟着平移——读出来的是「我们给了多少」，不是「算法要多少」。
+/// 把电平除掉之后剩下的 `lane_gain_db − level_db` 才是「把该路响应整形成单位目标」
+/// 所需的峰值增益；没有 `--band-cap` / per_lane 上限时解的形状与预算无关
+/// （单测 `unlimited_budget_only_shifts_the_level` 与每次 bench 的交叉验算一起守）。
+fn budget_free_gain_db(r: &BenchRow) -> Option<Vec<f64>> {
+    let level = r.level_db?;
+    Some(r.lane_gain_db.iter().map(|g| g - level).collect())
+}
+
+/// 不设预算那一行的「最坏需求」（dB）：`budget_free_gain_db()` 的最大值。
+fn worst_budget_free_gain_db(r: &BenchRow) -> Option<f64> {
+    let free = budget_free_gain_db(r)?;
+    let worst = free.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    if worst.is_finite() {
+        Some(worst)
+    } else {
+        None
+    }
+}
+
+/// `joint-pl-unlimited` 的「不设预算时每路峰值增益需求」表（控制台 / bench.md 共用）。
+fn unlimited_demand_table(rows: &[BenchRow]) -> Option<Table> {
+    let r = rows.iter().find(|x| x.id == UNLIMITED_PLAN_ID)?;
+    let free = budget_free_gain_db(r)?;
+    let mut t = Table::new(
+        &[
+            "喇叭",
+            "ch",
+            "峰值增益dB",
+            "需求dBFS",
+            "余量dB",
+            "预算无关需求dB",
+        ],
+        &[true, true, true, true, true, true],
+    );
+    for (j, ch) in LANE_PHYS.iter().enumerate() {
+        t.push(vec![
+            j.to_string(),
+            ch.to_string(),
+            format!("{:+.2}", r.lane_gain_db.get(j).copied().unwrap_or(0.0)),
+            format!("{:+.2}", r.lane_peak_dbfs.get(j).copied().unwrap_or(0.0)),
+            format!("{:+.2}", r.lane_margin_db.get(j).copied().unwrap_or(0.0)),
+            format!("{:+.2}", free.get(j).copied().unwrap_or(f64::NAN)),
+        ]);
+    }
+    Some(t)
+}
+
+/// 不设预算那一行的结论与读法（控制台 `outln` / bench.md 的要点同一份文字，
+/// 不许两处各写一份、迟早对不上）。
+fn unlimited_demand_notes(rows: &[BenchRow]) -> Vec<String> {
+    let Some(r) = rows.iter().find(|x| x.id == UNLIMITED_PLAN_ID) else {
+        return Vec::new();
+    };
+    let Some(free) = budget_free_gain_db(r) else {
+        return Vec::new();
+    };
+    let worst = free.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let lo = free.iter().cloned().fold(f64::INFINITY, f64::min);
+    let mut out = vec![
+        format!(
+            "lane0..4 的峰值增益需求 {:+.2}…{:+.2} dB ⇒ **最坏需求 {:+.2} dB**（不设预算、五路同播同一内容）。",
+            lo, worst, worst
+        ),
+        format!(
+            "读法：「峰值增益dB」= 求解器最终解（电平顶到预算，最紧那一路 = {:+.0} dB，是预算不是需求）；\
+             「预算无关需求dB」= 峰值增益dB − 可达电平dB（{:+.2} dB）= 把该路响应整形成单位目标所需的峰值增益。\
+             要回答「需要多少 dB」，看最后一列。",
+            r.budget_db,
+            r.level_db.unwrap_or(f64::NAN)
+        ),
+    ];
+    // 交叉验算：预算只该平移电平，不该改变形状（没有 --band-cap 时）。
+    if let Some(a) = rows.iter().find(|x| x.id == "joint-pl-100") {
+        if let (Some(fa), Some(fb)) = (budget_free_gain_db(a), budget_free_gain_db(r)) {
+            let d = fa
+                .iter()
+                .zip(fb.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f64, f64::max);
+            out.push(format!(
+                "交叉验算：与 joint-pl-100 的「预算无关需求」逐路最大差 {:.2e} dB（≤1e-6 = 形状与预算无关，82 dB 的预算差只平移了电平）。",
+                d
+            ));
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- 单个方案
@@ -688,7 +840,10 @@ fn print_report(
     caps: &[(f64, f64, f64)],
 ) {
     outln!();
-    outln!("lab bench —— 六个支援方案 + 一条基线（**预测**：离线仿真，不出声）");
+    outln!(
+        "lab bench —— {} 个支援方案 + 一条基线（**预测**：离线仿真，不出声）",
+        BENCH_PLANS.len()
+    );
     outln!("  plant 目录 {}", plants_dir.display());
     let lens: Vec<String> = plant_time.iter().map(|h| h.len().to_string()).collect();
     outln!("  plant 长度（采样）{}", lens.join(" / "));
@@ -744,6 +899,23 @@ fn print_report(
     outln!("  每只喇叭（五路同播时的复合峰值；「已关」= 只做直通、不参与支援）：");
     for line in lane_table(rows).lines() {
         outln!("  {}", line);
+    }
+    if let Some(t) = unlimited_demand_table(rows) {
+        outln!();
+        outln!(
+            "  不设预算时每路的峰值增益需求（{UNLIMITED_PLAN_ID}；预算 {:.0} dB 不构成约束）：",
+            BENCH_PLANS
+                .iter()
+                .find(|x| x.id == UNLIMITED_PLAN_ID)
+                .map(|x| x.budget_db)
+                .unwrap_or(f64::NAN)
+        );
+        for line in t.lines() {
+            outln!("  {}", line);
+        }
+        for line in unlimited_demand_notes(rows) {
+            outln!("  {}", line);
+        }
     }
     let ns = notes(rows, render);
     if !ns.is_empty() {
@@ -1010,6 +1182,13 @@ fn notes(rows: &[BenchRow], render: bool) -> Vec<String> {
     let mut out = Vec::new();
     let base = rows.iter().find(|r| r.baseline);
     let plans: Vec<&BenchRow> = rows.iter().filter(|r| !r.baseline).collect();
+    // 「可用方案」= 表里的方案去掉 joint-pl-unlimited（它不是可用配置，只用于量需求）。
+    // 排名/对比只看这些，否则 120 dB 的预算会把它顶到每一栏第一，结论就没有意义了。
+    let usable: Vec<&BenchRow> = plans
+        .iter()
+        .cloned()
+        .filter(|r| r.id != UNLIMITED_PLAN_ID)
+        .collect();
     out.push(format!(
         "迭代与收敛：每个方案都跑 {} 轮联合迭代（IRLS 分配从第 {} 轮起生效）；分配轮/收敛见上表。",
         JOINT_ITERATIONS,
@@ -1017,7 +1196,7 @@ fn notes(rows: &[BenchRow], render: bool) -> Vec<String> {
     ));
     // 峰值口径：求解器按 max|H(f)|（正弦稳态）算预算，严格上界是 Σ|h|。
     // 两者差 5-9 dB，必须说清楚「不挤爆预算」这句话的适用范围。
-    let worst_l1 = plans
+    let worst_l1 = usable
         .iter()
         .flat_map(|r| r.lane_l1_peak_dbfs.iter())
         .cloned()
@@ -1041,15 +1220,15 @@ fn notes(rows: &[BenchRow], render: bool) -> Vec<String> {
             "基线（不支援）预测：EDC50 {:.2} dB、EDT {:.3} s、起伏 {:.2} dB —— 这是对照，不是方案。",
             b.resp.edc[1], b.edt_s, b.resp.spread
         ));
-        if !plans.is_empty() {
-            let best50 = plans.iter().cloned().fold(plans[0], |a, r| {
+        if !usable.is_empty() {
+            let best50 = usable.iter().cloned().fold(usable[0], |a, r| {
                 if r.resp.edc[1] < a.resp.edc[1] {
                     r
                 } else {
                     a
                 }
             });
-            let best_sp = plans.iter().cloned().fold(plans[0], |a, r| {
+            let best_sp = usable.iter().cloned().fold(usable[0], |a, r| {
                 if r.resp.spread < a.resp.spread {
                     r
                 } else {
@@ -1063,16 +1242,17 @@ fn notes(rows: &[BenchRow], render: bool) -> Vec<String> {
             ));
         }
     }
-    if !plans.is_empty() {
-        let best_edt = plans
-            .iter()
-            .cloned()
-            .fold(plans[0], |a, r| if r.edt_s < a.edt_s { r } else { a });
+    if !usable.is_empty() {
+        let best_edt =
+            usable
+                .iter()
+                .cloned()
+                .fold(usable[0], |a, r| if r.edt_s < a.edt_s { r } else { a });
         out.push(format!(
             "EDT(T10) 最短：{}（{:.3} s）。",
             best_edt.id, best_edt.edt_s
         ));
-        let mut ranked: Vec<&BenchRow> = plans
+        let mut ranked: Vec<&BenchRow> = usable
             .iter()
             .cloned()
             .filter(|r| r.level_db.is_some())
@@ -1103,9 +1283,10 @@ fn notes(rows: &[BenchRow], render: bool) -> Vec<String> {
             })
             .collect();
         if bad.is_empty() {
-            out.push(
-                "【预算】六个方案都守住：每路余量 ≥ 0、求解器 feasible，没有超数字顶。".to_string(),
-            );
+            out.push(format!(
+                "【预算】{} 个方案都守住：每路余量 ≥ 0、求解器 feasible，没有超数字顶。",
+                plans.len()
+            ));
         } else {
             out.push(format!(
                 "【预算 FAIL】以下方案超预算，不许静默通过：{}",
@@ -1135,6 +1316,9 @@ fn notes(rows: &[BenchRow], render: bool) -> Vec<String> {
             out.push(format!("【峰值保护】触发：{}。", guarded.join(" / ")));
         }
     }
+    // 不设预算那一行的需求（T393）已经紧贴在那张需求表下面打印（`unlimited_demand_table` +
+    // `unlimited_demand_notes`），这里不再重复一遍——同一句话在报告里出现两次，读者会以为
+    // 是两个不同的量。
     out.push(
         "以上全部是**预测**（滤波器 × plant 的离线卷积仿真），不是实测；真机是否成立必须重测。"
             .to_string(),
@@ -1239,6 +1423,11 @@ fn row_json(r: &BenchRow, p: &LabParams) -> Value {
             "support": r.support,
             "disabled": r.disabled,
             "budget_db": r.budget_db,
+            "note": BENCH_PLANS
+                .iter()
+                .find(|x| x.id == r.id)
+                .map(|x| x.note)
+                .unwrap_or(""),
             // 逐频段上限（cap_db 与 budget_db 同一基准；[] = 没给）
             "band_caps": band_caps_json(&r.band_caps),
             "level_db": null,
@@ -1256,6 +1445,13 @@ fn row_json(r: &BenchRow, p: &LabParams) -> Value {
             "lane_peak_model": "max|H(f)|（正弦稳态最坏）",
             "lane_l1_peak_dbfs": r.lane_l1_peak_dbfs,
             "lane_l1_model": "Σ|h|（任意 |x|<=1 内容的硬上界）",
+            // 与预算无关的「该路需要多少增益」= 峰值增益 − 可达电平（T393）。
+            // 预算一变 lane_gain_db 整列平移（电平顶到预算），所以「需求」必须减掉电平才可比。
+            "budget_free": {
+                "note": "每路 20log10(峰值增益) − 可达电平 = 把该路响应整形成单位目标所需的峰值增益（与预算无关）",
+                "gain_db": budget_free_gain_db(r),
+                "worst_db": worst_budget_free_gain_db(r),
+            },
         },
         "response": r.resp.to_json(),
         "edt_s": r.edt_s,
@@ -1283,7 +1479,10 @@ fn report_md(
     band_caps: &[(f64, f64, f64)],
 ) -> String {
     let mut s = String::new();
-    s.push_str("# lab bench —— 六个支援方案 + 一条基线\n\n");
+    s.push_str(&format!(
+        "# lab bench —— {} 个支援方案 + 一条基线\n\n",
+        BENCH_PLANS.len()
+    ));
     s.push_str("> **口径：预测（predict），不是实测。**\n");
     s.push_str("> 离线仿真：plant 离线读入，响应由「滤波器 × plant」卷积预测；\n");
     s.push_str("> 本次没有打开任何设备、没有播放、没有录音（本命令只落盘）。\n");
@@ -1338,6 +1537,38 @@ fn report_md(
             RENDER_SWEEP_S, RENDER_SWEEP_S
         ));
     }
+    s.push_str("\n## 固定方案表（`BENCH_PLANS`，改那里就能改口径）\n\n");
+    s.push_str("| 方案 | 前视ms | 权重 | support | 关掉 | 预算dB | 说明 |\n");
+    s.push_str("|---|---|---|---|---|---|---|\n");
+    for plan in BENCH_PLANS.iter() {
+        let off = if plan.disabled.is_empty() {
+            "—".to_string()
+        } else {
+            plan.disabled
+                .iter()
+                .map(|j| format!("lane{j}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        s.push_str(&format!(
+            "| `{}` | {:.0} | {} | {:.2} | {} | {:.0} | {} |\n",
+            plan.id,
+            plan.lookahead_ms,
+            weighting_name(plan.weighting),
+            plan.support,
+            off,
+            plan.budget_db,
+            if plan.note.is_empty() {
+                "—"
+            } else {
+                plan.note
+            }
+        ));
+    }
+    s.push_str(&format!(
+        "\n基线 `{}`：不支援（`Allocation.support = 0`），`y = Σ_j plant_j`，不过求解器、不花预算。\n",
+        BASELINE_ID
+    ));
     s.push_str("\n响应口径：五路同播同一内容 → `y[t] = Σ_j conv(plant_j, row_j)[t]`，其中 `row_j[t] = Σ_i filters[j][i][t]`（已含对角直通）；`idx` = y 的峰值位置；指标来自 `metrics::evaluate`（EDC / 起伏）+ 就地 EDT(T10)。\n");
 
     s.push_str("\n## 方案对比（预测）\n\n");
@@ -1359,6 +1590,19 @@ fn report_md(
     for line in lane_table(rows).md() {
         s.push_str(&line);
         s.push('\n');
+    }
+    if let Some(t) = unlimited_demand_table(rows) {
+        s.push_str(&format!(
+            "\n### 不设预算时每路的峰值增益需求（`{UNLIMITED_PLAN_ID}`）\n\n"
+        ));
+        for line in t.md() {
+            s.push_str(&line);
+            s.push('\n');
+        }
+        s.push('\n');
+        for n in unlimited_demand_notes(rows) {
+            s.push_str(&format!("- {n}\n"));
+        }
     }
 
     if render {
@@ -1422,41 +1666,86 @@ fn report_md(
 }
 
 pub fn usage() -> String {
-    [
-        "khaen-sound lab bench —— 六个支援方案 + 一条基线的一次性对比（离线预测，不出声）",
-        "",
-        "用法:",
-        "  khaen-sound lab bench [--plants <DIR>] [--out <DIR>] [--only <id>] [--render]",
-        "",
-        "  --plants <DIR>  plant_0.f64 … plant_4.f64 所在目录（裸 little-endian f64，无头）",
-        "                  默认 C:/WorkSpace/Audio/tmp/_lead/out",
-        "  --out <DIR>     输出目录（bench.md / bench.json / 渲染 WAV），默认 <data-dir>/bench",
-        "  --only <id>     只跑一个方案（调试用；也可以写 baseline-nosupport）。",
-        "                  基线不受 --only 影响，总是算（差值列要用它当参照）",
-        "  --render        额外写出 22 声道 24 bit 48 kHz WAV 播放文件",
-        "                  （一整段 25 s 连续扫频、五路同播；只落盘，不会出声）",
-        "  --band-cap <lo>:<hi>:<cap_db>",
-        "                  逐频段复合增益上限，可重复（例：--band-cap 45:60:32）。",
-        "                  cap_db 与方案预算同一基准（相对内容电平的 dB）：预算 38 dB 时，",
-        "                  45–60 Hz 限 32 dB = 该频段内每只喇叭的复合增益最多 +32 dB。",
-        "                  与每路预算取更紧者；比 38 dB 更松则不起作用；对所有方案生效。",
-        "                  校验 lo < hi、lo >= 0、cap_db 有限，非法值退出码 2。",
-        "",
-        "方案表（固定）：",
-        "  joint-global-100   前视 100 ms  Global   support 1.0  预算 38 dB",
-        "  joint-pl-100       前视 100 ms  PerLane  support 1.0  预算 38 dB",
-        "  joint-pl-200       前视 200 ms  PerLane  support 1.0  预算 38 dB",
-        "  joint-pl-partial   前视 100 ms  PerLane  support 0.6  预算 38 dB",
-        "  joint-pl-4lane     前视 100 ms  PerLane  support 1.0  lane 4 关掉",
-        "  joint-pl-64        前视  64 ms  PerLane  support 1.0  预算 38 dB",
-        "  baseline-nosupport 不支援（Allocation.support = 0），y = Σ_j plant_j",
-        "",
-        "输出：<out>/bench.md（同一张表的 Markdown）+ <out>/bench.json（机器可读）。",
-        "退出码：0 = 预算全守住；5 = 有方案余量 < 0 或 feasible=false。",
-        "",
-        "所有数字都是**预测**（离屏仿真），不是实测；本命令不会触发任何播放。",
+    let mut out: Vec<String> = [
+        format!(
+            "khaen-sound lab bench —— {} 个支援方案 + 一条基线的一次性对比（离线预测，不出声）",
+            BENCH_PLANS.len()
+        ),
+        String::new(),
+        "用法:".to_string(),
+        "  khaen-sound lab bench [--plants <DIR>] [--out <DIR>] [--only <id>] [--render]"
+            .to_string(),
+        String::new(),
+        "  --plants <DIR>  plant_0.f64 … plant_4.f64 所在目录（裸 little-endian f64，无头）"
+            .to_string(),
+        "                  默认 C:/WorkSpace/Audio/tmp/_lead/out".to_string(),
+        "  --out <DIR>     输出目录（bench.md / bench.json / 渲染 WAV），默认 <data-dir>/bench"
+            .to_string(),
+        "  --only <id>     只跑一个方案（调试用；也可以写 baseline-nosupport）。".to_string(),
+        "                  基线不受 --only 影响，总是算（差值列要用它当参照）".to_string(),
+        "  --render        额外写出 22 声道 24 bit 48 kHz WAV 播放文件".to_string(),
+        "                  （一整段 25 s 连续扫频、五路同播；只落盘，不会出声）".to_string(),
+        "  --band-cap <lo>:<hi>:<cap_db>".to_string(),
+        "                  逐频段复合增益上限，可重复（例：--band-cap 45:60:32）。".to_string(),
+        "                  cap_db 与方案预算同一基准（相对内容电平的 dB）：预算 38 dB 时，"
+            .to_string(),
+        "                  45–60 Hz 限 32 dB = 该频段内每只喇叭的复合增益最多 +32 dB。".to_string(),
+        "                  与每路预算取更紧者；比 38 dB 更松则不起作用；对所有方案生效。"
+            .to_string(),
+        "                  校验 lo < hi、lo >= 0、cap_db 有限，非法值退出码 2。".to_string(),
+        String::new(),
+        "方案表（固定，改 `BENCH_PLANS` 就改口径）：".to_string(),
     ]
-    .join("\n")
+    .to_vec();
+    for plan in BENCH_PLANS.iter() {
+        let mut line = format!(
+            "  {:<18} 前视 {:>3.0} ms  {:<8} support {:.2}  预算 {:>3.0} dB",
+            plan.id,
+            plan.lookahead_ms,
+            weighting_name(plan.weighting),
+            plan.support,
+            plan.budget_db
+        );
+        if !plan.disabled.is_empty() {
+            line.push_str(&format!(
+                "  关掉 {}",
+                plan.disabled
+                    .iter()
+                    .map(|j| format!("lane{j}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+        }
+        if !plan.note.is_empty() {
+            line.push_str(&format!("  ← {}", plan.note));
+        }
+        out.push(line);
+    }
+    out.push(format!(
+        "  {:<18} 不支援（Allocation.support = 0），y = Σ_j plant_j",
+        BASELINE_ID
+    ));
+    out.extend(
+        [
+            String::new(),
+            format!(
+                "注：`{CONTRACT_PLAN_ID}` 是命名契约方案，与 `joint-pl-100` 同配置（数字逐位相同）；"
+            ),
+            format!(
+                "`{UNLIMITED_PLAN_ID}` 不是可用配置，只用来测「不设预算时算法需要多少增益」"
+            ),
+            format!(
+                "（预算 {UNLIMITED_BUDGET_DB:.0} dB 不构成约束；读「预算无关需求dB」= 峰值增益 − 可达电平）。"
+            ),
+            String::new(),
+            "输出：<out>/bench.md（同一张表的 Markdown）+ <out>/bench.json（机器可读）。".to_string(),
+            "退出码：0 = 预算全守住；5 = 有方案余量 < 0 或 feasible=false。".to_string(),
+            String::new(),
+            "所有数字都是**预测**（离屏仿真），不是实测；本命令不会触发任何播放。".to_string(),
+        ]
+        .to_vec(),
+    );
+    out.join("\n")
 }
 
 // ---------------------------------------------------------------- 参数小工具
@@ -4689,5 +4978,249 @@ mod mechanism_tests {
             );
         }
         outln!();
+    }
+}
+
+/// T393：方案命名契约 + 「不设预算时需要多少增益」的量化。
+///
+/// 这一组测试守三件事（**全部离线、合成 plant**，不出声、不碰设备、不依赖真机数据）：
+///   1. 方案表里两个新方案的配置就是验收要求的样子，且**原有六个方案的配置一项没动**
+///      （求解器的数字只由「这些参数 + plant」决定，参数锁死 ⇒ 既有数值行为不变）；
+///   2. `joint-pl-38db` 与 `joint-pl-100` 同配置 ⇒ 每路结果**逐位相同**；
+///   3. `joint-pl-unlimited` 的预算只**平移电平**、不改形状 ⇒ 「预算无关需求」
+///      与 `joint-pl-100` 相同；同时把「峰值增益 = 预算本身」这个现象锁住，
+///      防止以后有人把 `lane_gain_db` 当「需求」读。
+#[cfg(test)]
+mod plan_naming_tests {
+    use super::*;
+
+    /// 小号参数：跑得快，但设计带/前视/尾长与真口径同量级（45–230 Hz 不变）。
+    fn small_params() -> LabParams {
+        let p = LabParams {
+            nf: 8192,
+            seg: 4096,
+            tail: 1024,
+            ..LabParams::default()
+        };
+        p.validate().expect("小号参数应合法");
+        p
+    }
+
+    /// 合成 plant：五条阻尼模态，幅度/频率逐路不同（保证每路需求不同）。
+    fn synth_plants(p: &LabParams) -> Vec<Vec<f64>> {
+        let n = 4096usize;
+        let tau = std::f64::consts::TAU;
+        (0..LANE_PHYS.len())
+            .map(|j| {
+                let amp = 0.02 * (1.0 + 0.4 * j as f64);
+                (0..n)
+                    .map(|i| {
+                        let t = i as f64 / p.fs;
+                        let f1 = 55.0 + 8.0 * j as f64;
+                        let f2 = 120.0 + 6.0 * j as f64;
+                        amp * ((-t / 0.30).exp() * (tau * f1 * t).sin()
+                            + 0.5 * (-t / 0.12).exp() * (tau * f2 * t).sin())
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// 方案的配置四元组 + 预算（比较用；id/note 不算配置）。
+    fn config_of(plan: &BenchPlan) -> (f64, Weighting, f64, Vec<usize>, f64) {
+        (
+            plan.lookahead_ms,
+            plan.weighting,
+            plan.support,
+            plan.disabled.to_vec(),
+            plan.budget_db,
+        )
+    }
+
+    fn plan_by_id(id: &str) -> &'static BenchPlan {
+        BENCH_PLANS
+            .iter()
+            .find(|x| x.id == id)
+            .unwrap_or_else(|| panic!("方案表里应有 {id}"))
+    }
+
+    fn solve(
+        plants: &[Vec<f64>],
+        p: &LabParams,
+        plan: &BenchPlan,
+    ) -> khaen_mimo_joint::JointSolution {
+        let cfg = make_cfg(p, plan.lookahead_ms, plan.budget_db);
+        let alloc = Allocation {
+            weighting: plan.weighting,
+            support: plan.support,
+            disabled: plan.disabled.to_vec(),
+            ..Allocation::default()
+        };
+        solve_joint_with(plants, &cfg, &alloc).expect("解应当成功")
+    }
+
+    /// 每路的「预算无关需求」= 峰值增益 − 可达电平（与 bench.rs 打印/报告同一个量）。
+    fn budget_free(sol: &khaen_mimo_joint::JointSolution) -> Vec<f64> {
+        sol.lane_gain_db.iter().map(|g| g - sol.level_db).collect()
+    }
+
+    fn worst(v: &[f64]) -> f64 {
+        v.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    #[test]
+    fn plan_table_adds_two_and_keeps_the_original_six() {
+        assert_eq!(BENCH_PLANS.len(), 8, "八个支援方案 + 一条基线");
+        // 原有六个：配置逐项锁死 —— 这是「既有数值行为不变」的入口断言。
+        let expected = [
+            (
+                "joint-global-100",
+                100.0,
+                Weighting::Global,
+                1.0,
+                vec![],
+                38.0,
+            ),
+            ("joint-pl-100", 100.0, Weighting::PerLane, 1.0, vec![], 38.0),
+            ("joint-pl-200", 200.0, Weighting::PerLane, 1.0, vec![], 38.0),
+            (
+                "joint-pl-partial",
+                100.0,
+                Weighting::PerLane,
+                0.6,
+                vec![],
+                38.0,
+            ),
+            (
+                "joint-pl-4lane",
+                100.0,
+                Weighting::PerLane,
+                1.0,
+                vec![4],
+                38.0,
+            ),
+            ("joint-pl-64", 64.0, Weighting::PerLane, 1.0, vec![], 38.0),
+        ];
+        for (id, look, weight, support, off, budget) in expected {
+            assert_eq!(
+                config_of(plan_by_id(id)),
+                (look, weight, support, off, budget),
+                "方案 {id} 的配置被改了（既有六个方案必须一项不变）"
+            );
+        }
+        // 命名契约方案：与 joint-pl-100 逐项同配置（只换 id），并在表里注明来由。
+        assert_eq!(
+            config_of(plan_by_id(CONTRACT_PLAN_ID)),
+            config_of(plan_by_id("joint-pl-100")),
+            "joint-pl-38db 必须与 joint-pl-100 同配置"
+        );
+        assert!(
+            plan_by_id(CONTRACT_PLAN_ID).note.contains("joint-pl-100"),
+            "命名契约方案要在固定方案表里注明「与 joint-pl-100 同配置」"
+        );
+        // 不设预算方案：预算大到不构成约束，且注明「不是可用配置」。
+        let u = plan_by_id(UNLIMITED_PLAN_ID);
+        assert_eq!(u.budget_db, UNLIMITED_BUDGET_DB);
+        assert!(u.budget_db >= 100.0, "只有远大于需求才算「不设预算」");
+        assert_eq!(
+            config_of(u),
+            (100.0, Weighting::PerLane, 1.0, vec![], UNLIMITED_BUDGET_DB),
+            "不设预算方案 = PerLane / 100 ms / support 1.0 / 不禁用 / 120 dB"
+        );
+        assert!(u.note.contains("不是可用配置"), "必须写清它不是可用配置");
+        // joint-pl-64 不许被删（12-12 有实测数据，留作对照）。
+        assert!(plan_by_id("joint-pl-64").note.contains("实测"));
+    }
+
+    #[test]
+    fn joint_pl_38db_is_bit_identical_to_joint_pl_100() {
+        let p = small_params();
+        let plants = synth_plants(&p);
+        let a = solve(&plants, &p, plan_by_id("joint-pl-100"));
+        let b = solve(&plants, &p, plan_by_id(CONTRACT_PLAN_ID));
+        assert_eq!(
+            a.level_db.to_bits(),
+            b.level_db.to_bits(),
+            "可达电平必须逐位相同"
+        );
+        for (j, ((ga, pa), (gb, pb))) in a
+            .lane_gain_db
+            .iter()
+            .zip(a.lane_peak_dbfs.iter())
+            .zip(b.lane_gain_db.iter().zip(b.lane_peak_dbfs.iter()))
+            .enumerate()
+        {
+            assert_eq!(ga.to_bits(), gb.to_bits(), "lane {j} 峰值增益必须逐位相同");
+            assert_eq!(
+                pa.to_bits(),
+                pb.to_bits(),
+                "lane {j} 需求 dBFS 必须逐位相同"
+            );
+            assert_eq!(
+                a.lane_margin_db[j].to_bits(),
+                b.lane_margin_db[j].to_bits(),
+                "lane {j} 余量必须逐位相同"
+            );
+        }
+        assert_eq!(a.filters.len(), b.filters.len());
+        for (r, (fa, fb)) in a.filters.iter().zip(b.filters.iter()).enumerate() {
+            for (m, (ca, cb)) in fa.iter().zip(fb.iter()).enumerate() {
+                assert_eq!(ca.len(), cb.len());
+                for (t, (x, y)) in ca.iter().zip(cb.iter()).enumerate() {
+                    assert_eq!(
+                        x.to_bits(),
+                        y.to_bits(),
+                        "filters[{r}][{m}][{t}] 必须逐位相同"
+                    );
+                }
+            }
+        }
+        outln!(
+            "  joint-pl-38db vs joint-pl-100：level {:.4} dB，5×5 filters 全部逐位相同",
+            a.level_db
+        );
+    }
+
+    #[test]
+    fn unlimited_budget_only_shifts_the_level() {
+        let p = small_params();
+        let plants = synth_plants(&p);
+        let base = solve(&plants, &p, plan_by_id("joint-pl-100"));
+        let unl = solve(&plants, &p, plan_by_id(UNLIMITED_PLAN_ID));
+
+        // 现象（T393 实测）：求解器把电平顶到预算上限 ⇒ 最紧那一路的峰值增益 = 预算本身。
+        // 这就是「读峰值增益会被预算带跑、必须减掉电平」的原因。
+        let worst_base = worst(&base.lane_gain_db);
+        assert!(
+            (worst_base - 38.0).abs() < 1e-6,
+            "38 dB 预算下最紧那一路应顶在上限（实际 {worst_base:.4} dB）"
+        );
+        let worst_unl = worst(&unl.lane_gain_db);
+        assert!(
+            (worst_unl - UNLIMITED_BUDGET_DB).abs() < 1e-6,
+            "不设预算时最紧那一路的峰值增益应 = 预算 {UNLIMITED_BUDGET_DB} dB（实际 {worst_unl:.4} dB）             —— 所以「峰值增益」这一列读不出需求"
+        );
+
+        // 形状与预算无关：把电平除掉之后，两边的每路需求必须一致。
+        let fa = budget_free(&base);
+        let fb = budget_free(&unl);
+        let mut dmax = 0.0f64;
+        for (j, (x, y)) in fa.iter().zip(fb.iter()).enumerate() {
+            dmax = dmax.max((x - y).abs());
+            outln!("  lane{j}: 不设预算时的峰值增益需求 {x:+.2} dB");
+            assert!(
+                (x - y).abs() < 1e-6,
+                "lane {j}: 预算无关需求差 {:.3e} dB（形状应只被预算平移）",
+                (x - y).abs()
+            );
+        }
+        let w = worst(&fa);
+        assert!(w.is_finite(), "最坏需求必须是有限值");
+        assert!(w > 0.0, "最坏需求应为正（要提升）：{w:.2} dB");
+        outln!(
+            "  最坏需求 {:+.2} dB（38 dB 与 120 dB 两边的「预算无关需求」最大差 {:.3e} dB）",
+            w,
+            dmax
+        );
     }
 }
