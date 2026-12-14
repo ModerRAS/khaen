@@ -97,6 +97,11 @@ khaen dev —— 开发期工具（开发期工具，不用于用户环境；不
 
 工作区 `AGENTS.md` 的出声四步按这些名字写死，所以**不许改名、不许加新参数**。
 
+**「逐字一致」的边界（2026-12-14 T385 审计口径）**：
+- **必须逐字一致**：17 个子命令名、位置参数、flag 名与默认值、退出码语义（0 允许 / 3 拒绝 / 2 用法错 / 4 未迁移 / 6 声压上限拒绝）、`inspect`/`status`/`gate` 的**机器可解析输出行**、审计行格式；
+- **允许不同（不算违背）**：`-h/--help` 与裸调用的**排版文案**、未知子命令的**提示措辞**、以及**新增的能力**（例如 `--allow-loud`，它增加的是越权开关而不是改名）；
+- 实测基线（T385，2026-12-14）：17/17 名字、31 项默认值、12 个子命令 usage 逐字一致；差异只有 `--allow-loud` 与 3 条文案（`-h`、裸调用、未知子命令）。核对脚本与证据见 `HANDOFF/20261214-khaen-cli-surface/`。
+
 **实现（2026-12-13 起）**：命令行实现本体在库 `khaen_sound::cli`（`crates/sound-tool/src/cli.rs`），
 `khaen-sound` 那个 bin 只是它的薄壳（`src/main.rs`）。`khaen dev sound …` 把 argv **逐字**交给这份
 库，在 `khaen` 进程内执行：发布件里没有 `khaen-sound` 二进制，也不需要第 4 个可执行（D-040）。
@@ -296,6 +301,13 @@ daemon 的 measure-only report 也仍然是 `verdict: null`（它本来就不判
 **NOT_RUN**：真机出声测量（要授权窗口，还要先停 rt-host 让出设备）。本机只验证了 fake 后端的
 整条产物链（WAV + 回执 + daemon 口径的 sha256/RIFF 校验）与「没有 ALSA 时如实失败」的负向用例。
 
+**出声出口（2026-12-14 T385 审计澄清）**：`measure-worker` 的出声与采集走
+`khaen_calibration::stage_backend::ToolsEngine`（直接 arecord/aplay 驱动 `hw:` 设备，含独占与
+period/buffer 参数），**不经过 `khaen-sound`、也不经过 `khaen dev`**。仓库里另一处会 spawn
+`khaen-sound` 的是 `crates/measure-tool/src/emit.rs`，它属于旧 `khaen-measure` 工具（dev-only，
+不随发布件分发的第三个角色之外的历史工具）的出口，**不是产品测量链路**；读到这里时不要把它
+当成「产品还在依赖一个已不存在的二进制」的证据。
+
 ## 5. 退出码
 
 `khaen`：
@@ -340,6 +352,7 @@ daemon 的 measure-only report 也仍然是 `verdict: null`（它本来就不判
 | --- | --- | --- |
 | `deploy/build-release.sh` | 断言 1：三个可执行都构建出来；断言 2：release 目录里没有混进别的 `khaen*` / `rt-check` / `khaen-lab*` 可执行 | 构建配方变了就红（exit 1） |
 | `deploy/install.sh` | manifest / BUILD / 版本一致性；`bin/` 的**名字集合恰好三个**（多一个、少一个都 exit 1） | 发布件里混进研发工具或缺件 |
+| `deploy/release.sh` | 解包后、`install.sh` **之前**，先在本机解包目录上断言 `bin/` 恰好三个可执行（`STEP_OK package-bins`；不符 exit 17） | 发布件里混进研发工具（在落到设备之前就拦） |
 | `deploy/smoke-test.sh` | 设备侧 `KHAEN_BIN_DIR`（默认 `/opt/khaen/current/bin`）名字集合恰好三个；`KHAEN_REQUIRE_RELEASE=1` 时目录缺失也算失败 | 装机目录不对 / 发布件不完整 |
 | `deploy/verify-deploy.sh` | 第 1 项：`current/bin` 恰好三个；第 1b 项：**执行** `current/bin/khaen dev list`，必须带全部 dev 入口，且 `khaen dev sound` 用法里列出 gate / inspect / play / measure（执行二进制判断，不是 grep 帮助文本） | dev 入口缺一个就红 |
 | `.github/workflows/ci.yml` | 用**最新已发布 release 包**真跑 `deploy/install.sh`，断言 `current/bin` 文件数 == 3 且三个都可执行 | 发布包不完整 / 权限丢了 |

@@ -427,6 +427,20 @@ else
     echo "ERROR: 解包目录里没有 deploy/install.sh：$WORK/$PKG（发布件不完整）"
     exit 13
   fi
+  # D-040：发布件 bin/ 只许三个可执行。为什么在这里也断言：install.sh 的同类检查发生在
+  # **解包到设备之后**，那时多余的可执行已经落到设备上了；先在解包目录上用同一判据拦一次，
+  # 代价是一个包被拒，而不是「装完再发现」。
+  want_bins="khaen khaen-daemon khaen-rt-host"
+  got_bins=""
+  if [ -d "$WORK/$PKG/bin" ]; then
+    got_bins="$(cd "$WORK/$PKG/bin" && for f in *; do if [ -f "$f" ] && [ -x "$f" ]; then printf '%s\n' "$f"; fi; done | sort | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+  fi
+  want_sorted="$(printf '%s\n' $want_bins | sort | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+  if [ "$got_bins" != "$want_sorted" ]; then
+    echo "ERROR: 发布件 bin/ 不是恰好三个可执行（D-040）：got=[$got_bins] want=[$want_sorted]"
+    exit 17
+  fi
+  echo 'STEP_OK package-bins'
   bash "$WORK/$PKG/deploy/install.sh" "$TAR"
   echo 'STEP_OK install'
 fi
