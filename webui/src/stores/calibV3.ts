@@ -1021,7 +1021,9 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   }
 
   async function startMeasurement(): Promise<CalibV3Result<{ job_id: string }>> {
-    if (state.measure.starting) return { ok: false, error: localError('measure_start_in_progress', 'measurement is already starting') }
+    // detail 必须是 i18n 键：本地守卫错误的 status=0，页面拿不到后端 code，只能翻 detail
+    // （英文内部说明会被丢掉，用户读到的会是「校准请求不合法」——与事实不符）。
+    if (state.measure.starting) return { ok: false, error: localError('measure_start_in_progress', 'calibV3.step1.measureStarting') }
     // sub 组通道来自后端派生结果（组派生不出来时为空 → 不发 bands，不写死通道号）。
     const check = buildMeasureRequest({ ...state, subChannels: subGroupChannels(state.groups) })
     if (!check.ok) return { ok: false, error: localError('invalid_measure_inputs', check.reasonKey) }
@@ -1048,7 +1050,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   async function cancelMeasurement(): Promise<CalibV3Result<null>> {
     const jobId = pollingJobId ?? state.measure.job?.id ?? null
     if (jobId === null || state.measure.cancelling) {
-      return { ok: false, error: localError('no_active_job', 'there is no active measurement job to cancel') }
+      return { ok: false, error: localError('no_active_job', 'calibV3.step1.measureNothingToCancel') }
     }
     state.measure.cancelling = true
     try {

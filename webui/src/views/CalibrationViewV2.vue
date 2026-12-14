@@ -23,7 +23,7 @@ import RefreshButton from '@/components/RefreshButton.vue'
 import CalibV3ComparePanel from '@/components/calibration/CalibV3ComparePanel.vue'
 import CalibV3CurveBoard from '@/components/calibration/CalibV3CurveBoard.vue'
 import CalibV3ErrorText from '@/components/calibration/CalibV3ErrorText.vue'
-import { calibrationErrorText } from '@/components/calibration/calibV3ErrorText'
+import { calibrationErrorText, isI18nKey } from '@/components/calibration/calibV3ErrorText'
 import type { CalibrationErrorInfo, CalibrationJob } from '@/api/calibration'
 import { APPLY_ALREADY_APPLIED, E_SOLVE_PLAN_MISMATCH, type CalibV3CurvePoint } from '@/api/calibV3'
 import {
@@ -178,6 +178,17 @@ function errorLine(error: CalibrationErrorInfo | null): string {
 }
 
 /**
+ * 本地校验/守卫错误的文案（status=0，没有后端 code）：
+ * detail 是 i18n 键（`calibV3.*`）就翻译成人话——否则只会拿到通用主句，
+ * 把「任务正在创建中」说成「请求不合法」，用户读到的是与事实不符的失败提示。
+ * detail 不是键（英文内部说明）时仍退回通用主句，不把开发话术印到界面上。
+ */
+function localGuardText(error: CalibrationErrorInfo | null): string {
+  const detail = error?.detail ?? ''
+  return isI18nKey(detail) ? t(detail) : errorLine(error)
+}
+
+/**
  * 把 job.error（daemon 的 code + message）包成错误对象：
  * 主句用固定的中文说明，原文（code · message）照旧显示 —— 失败原因不能被翻译掉。
  */
@@ -205,13 +216,12 @@ async function startMeasure(): Promise<void> {
     ElMessage.success(t('calibV3.step1.job') + ' ' + result.value.job_id)
     return
   }
-  const detail = result.error.detail ?? ''
-  localMeasureError.value = detail.startsWith('calibV3.') ? t(detail) : errorLine(result.error)
+  localMeasureError.value = localGuardText(result.error)
 }
 
 async function cancelMeasure(): Promise<void> {
   const result = await calibV3Controller.cancelMeasurement()
-  if (!result.ok) localMeasureError.value = errorLine(result.error)
+  if (!result.ok) localMeasureError.value = localGuardText(result.error)
 }
 
 function clearMeasure(): void {
