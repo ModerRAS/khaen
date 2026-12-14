@@ -49,12 +49,15 @@
 khaen-sound gate                             检查现在能不能出声（不出声，退出码 0/3）
 khaen-sound inspect <WAV>                    看文件响多久、最长连续几秒（不播放）
 khaen-sound status                           看今日已用配额
-khaen-sound play <WAV> [--device DEV] [--dry-run]
-khaen-sound measure --wav <WAV> --out <DIR> --tag <NAME> [--lead 2.5] [--tail 3.5] [--dry-run]
+khaen-sound play <WAV> [--device DEV] [--dry-run] [--allow-loud]
+khaen-sound measure --wav <WAV> --out <DIR> --tag <NAME> [--lead 2.5] [--tail 3.5] [--dry-run] [--allow-loud]
 khaen-sound log [--since YYYY-MM-DD] [--last N]
 ```
 
-退出码：`0` 成功/允许，`2` 用法错误，`3` 被闸门拒绝。
+退出码：`0` 成功/允许，`2` 用法错误，`3` 被策略闸门拒绝（时段/连续时长/日配额），
+`6` 被**声压上限**拒绝（`measure` / `play` 预测峰值 > 80 dB SPL；见 `SPL_CEILING_DB`）。
+4 是「未实现」、5 是 sound-lab 的预算/削顶违规，本工具都不用。
+`--allow-loud` 是声压闸门唯一的显式越权开关，输出与审计都会写明「用户显式越权」。
 
 `inspect` 不播放、不录音，因此不受闸门限制，可随时用来做事前检查。
 

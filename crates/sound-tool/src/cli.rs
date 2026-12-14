@@ -2509,7 +2509,7 @@ mod tests {
     ///
     /// 安全：声压闸门在 spawn arecord/aplay **之前**返回，所以这条用例不碰设备、不出声。
     #[test]
-    fn measure_refuses_the_incident_file_with_exit_code_4() {
+    fn measure_refuses_the_incident_file_with_exit_code_6() {
         let dir = temp_case_dir("spl-deny");
         let wav = dir.join("incident.wav");
         write_peak_wav(&wav, -24.5);
