@@ -8,7 +8,9 @@
 //!    target/predicted 为 null + 稳定原因码，available=false；
 //! 3. 布局不可派生：没有 audio profile / 通道模型时三条都给 null + layout_unavailable
 //!    （200，不猜 2.0、不 500）；
-//! 4. 工程不存在 -> 404 E_COMPARE_PROJECT_NOT_FOUND；组不存在 -> 404 E_COMPARE_GROUP_NOT_FOUND；
+//! 4. 工程不存在/还没测过 -> **200** available=false + reasons.project=project_missing（T379：
+//!    "数据还没有"不再用 404，与其它缺失态同形；见 docs/API.md §7.4）；
+//!    组不在当前布局里 -> 404 E_COMPARE_GROUP_NOT_FOUND（这是请求写错，不是缺数据）；
 //! 5. 参数校验：缺 group / 未知参数 -> 400 invalid_request；
 //! 6. 只读：调用前后工程目录的文件清单（名字 + sha256）逐字节不变。
 
@@ -629,20 +631,60 @@ async fn an_underivable_layout_is_reported_instead_of_guessed() {
 // 4) 工程/组不存在
 // ---------------------------------------------------------------------------
 
+/// 工程目录不存在 = 第 1 步测量还没跑：**200 + available:false + project_missing**（T379）。
+///
+/// 改造前这里是 404 E_COMPARE_PROJECT_NOT_FOUND：前端只能把它当"请求失败"记一条 console error，
+/// 也拿不到 reasons；而且 404 与"端点不存在"无法区分。
 #[tokio::test(flavor = "current_thread")]
-async fn a_missing_project_or_group_is_a_404_with_a_stable_code() {
-    let state = support::TempStateDir::new("compare-not-found");
+async fn an_unmeasured_project_is_a_200_with_a_structured_reason() {
+    let state = support::TempStateDir::new("compare-unmeasured");
+    // 有布局（组 front 存在），只是工程目录还没被第 1 步创建出来。
+    write_front_audio_profile(state.path());
+    let server = spawn(state.path()).await;
+
+    let response = compare(&server, "project=absent&group=front").await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json();
+    assert_eq!(body["ok"], json!(true), "{body}");
+    assert_eq!(body["schema"], json!("khaen-calibration-compare/v1"));
+    assert_eq!(body["project"], json!("absent"), "{body}");
+    assert_eq!(body["available"], json!(false), "{body}");
+    assert_eq!(
+        body["reasons"]["project"],
+        json!("project_missing"),
+        "{body}"
+    );
+    assert!(
+        body["reason_details"]["project"]
+            .as_str()
+            .unwrap_or("")
+            .contains("step 1"),
+        "the detail must point at step 1: {body}"
+    );
+    // 加法而不是顶替：三条曲线的缺失原因照旧给。
+    assert_eq!(
+        body["reasons"]["measured"],
+        json!("measurement_missing"),
+        "{body}"
+    );
+    assert_eq!(body["reasons"]["target"], json!("target_missing"), "{body}");
+    assert_eq!(
+        body["reasons"]["predicted"],
+        json!("solution_missing"),
+        "{body}"
+    );
+    assert_eq!(body["curves"]["measured"], Value::Null);
+    assert!(body.get("error").is_none(), "{body}");
+}
+
+/// 组不在当前布局里 = 请求写错，仍然是 404（不跟着"缺数据"变成 200）。
+#[tokio::test(flavor = "current_thread")]
+async fn a_group_outside_the_layout_is_a_404_with_a_stable_code() {
+    let state = support::TempStateDir::new("compare-group-404");
     let project_dir = state.path().join("projects").join(PROJECT);
     fs::create_dir_all(&project_dir).expect("project dir");
     write_front_audio_profile(state.path());
     let server = spawn(state.path()).await;
-
-    let missing_project = compare(&server, "project=absent&group=front").await;
-    assert_error(&missing_project, 404, "E_COMPARE_PROJECT_NOT_FOUND");
-    assert_eq!(
-        missing_project.json()["error"]["details"]["project"],
-        json!("absent")
-    );
 
     let missing_group = compare(&server, &format!("project={PROJECT}&group=surround")).await;
     assert_error(&missing_group, 404, "E_COMPARE_GROUP_NOT_FOUND");

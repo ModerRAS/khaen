@@ -541,6 +541,7 @@ solve job 只给摘要）。本端点是**只读视图**：不测量、不求解
 
 | 键 | 稳定码 | 含义 |
 |---|---|---|
+| `project` | `project_missing` | 工程目录不存在（第 1 步测量还没跑过；工程目录由测量 job 创建）。**T379：这是 200 的缺失态，不是 404** |
 | `layout` | `layout_unavailable` | 当前布局不可派生（无 audio profile / 通道模型），组→通道未知 |
 | `measured` | `measurement_missing` / `analysis_missing` / `analysis_unreadable` / `ir_missing` / `ir_untrustworthy` / `measured_unavailable` | 没有测量索引 / 有测量但没有分析 / 分析报告畸形 / IR 文件缺失 / IR 与报告 sha256 不符 / 算不出幅度曲线 |
 | `target` | `target_missing` / `target_unreadable` | 该组没有当前版本曲线 / 有文件但内容与 id 不符 |
@@ -554,11 +555,20 @@ solve job 只给摘要）。本端点是**只读视图**：不测量、不求解
 
 | 情况 | HTTP / code | 说明 |
 |---|---|---|
-| 成功 | 200 | 三条齐全或部分缺失（缺失走 `available:false` + `reasons`，**不是** 409/500） |
+| 成功 | 200 | 三条齐全或部分缺失（缺失走 `available:false` + `reasons`，**不是** 404/409/500） |
 | 未知 query 参数 / 缺 `group` / 空 `group` / 非法 `project` | 400 `invalid_request` | `details.field` 指向字段（全局 M1 错误体，见 §1） |
-| 工程目录不存在 | 404 `E_COMPARE_PROJECT_NOT_FOUND` | 先跑第 1 步测量 |
-| 布局可派生但没有这个组 | 404 `E_COMPARE_GROUP_NOT_FOUND` | `details.groups` 给当前可派生的组 |
+| 工程目录不存在 / 还没测过（T379） | **200**（`reasons.project = project_missing`） | 先跑第 1 步测量；**不是 404**，理由见下一条 |
+| 布局可派生但没有这个组 | 404 `E_COMPARE_GROUP_NOT_FOUND` | 请求写错（该组不在当前布局里），不是缺数据；`details.groups` 给当前可派生的组 |
 | 目标曲线 / solution 文件损坏 | 200（`target_unreadable` / `solution_unreadable`） | 只读视图不修复、不 500；磁盘原文件不动 |
+
+- **为什么「工程还没测过」是 200 而不是 404（2026-12-14，T379）**：本端点的其它缺失态（没有测量、
+  没有目标曲线、没有 solution、布局不可派生）都是 200 + `available:false` + 稳定原因码；「工程没测过」
+  是同一类"数据还没有"。用 404 有两处代价：① 浏览器每次打开对比页都会记一条 404（前端只能把它当
+  "请求失败"，任何"零 console error"的验收都会被误红）；② 404 与"端点不存在"无法区分，前端也拿不到
+  `reasons`，只能原样贴 code/message。所以改成 200 + `reasons.project = project_missing` + 人读
+  `reason_details`（写清"还没有测量结果，先做第 1 步测量"），三条曲线各自的原因码照旧给（**加法，不顶替**）。
+  **真正的请求错误不变**：参数非法仍 400，组不在当前布局里仍 404。历史错误码
+  `E_COMPARE_PROJECT_NOT_FOUND` 不再由本端点返回（只留给旧客户端/旧日志查阅，不要拿它判断工程是否存在）。
 
 - 只读纪律：端点不写任何文件（集成测试断言调用前后工程目录逐字节不变），也不读设备状态。
 

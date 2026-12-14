@@ -41,13 +41,31 @@
 //! - 损坏的目标曲线/solution 不静默修复，也不 500：只读视图里给 null + target_unreadable /
 //!   solution_unreadable，并保留磁盘上的原文件不动。
 //!
+//! # 「工程还没测过」为什么是 200 + reasons 而不是 404（2026-12-14，T379）
+//!
+//! 背景：真机只读巡检里 `GET /api/calibration/compare?project=<没测过的工程>&group=front`
+//! 返回 404 E_COMPARE_PROJECT_NOT_FOUND，而同一端点其它「数据还没有」的情况（没有目标曲线、
+//! 没有 solution、布局不可派生）都是 200 + 结构化 reasons。后果是两件事分不清：浏览器每次
+//! 打开对比页都记一条 404（前端只能当成"请求失败"），而 404 与"端点不存在"无法区分，前端也
+//! 拿不到 reasons 里的原因码，只能原样贴 code/message。
+//! 备选 A（否）：保持 404，前端专门识别 E_COMPARE_PROJECT_NOT_FOUND 当"还没测"处理 —— 那是把
+//!   "缺数据"的语义写进前端，且每加一种缺失态就要再改一次前端（本端点的其它缺失态已经证明
+//!   这条路走不通）。
+//! 备选 B（否）：工程不存在时也给 200，但不带 reasons —— 前端只知道"不可用"，不知道为什么。
+//! 选择：沿用本端点已有的缺失态形状（200 + available=false + 稳定原因码 + 人读细节），新增
+//!   reasons.project = project_missing；三条曲线各自的原因码照旧给（加法，不顶替）。
+//! 代价/边界：客户端不能再靠 404 判断"工程不存在"（要读 reasons.project）；真正的请求错误
+//!   （缺 group / 未知参数 / 组不在当前布局里）仍然是 400/404，不跟着变成 200。
+//! 违背信号：如果哪天又给"工程没测过"返回 404/409，或者把 400（参数非法）也改成 200 + reasons，
+//!   就说明这个口径被推翻了。
+//!
 //! # 端点语义
 //!
 //! | 情况 | HTTP | 说明 |
 //! |---|---|---|
 //! | 参数非法（未知参数/缺 group/工程 id 非法） | 400 | invalid_request（沿用全局错误体） |
-//! | 工程目录不存在 | 404 | E_COMPARE_PROJECT_NOT_FOUND |
-//! | 布局可派生但组不在其中 | 404 | E_COMPARE_GROUP_NOT_FOUND |
+//! | 工程不存在/还没测过 | 200 | available=false，reasons.project=project_missing（**不是 404**） |
+//! | 布局可派生但组不在其中 | 404 | E_COMPARE_GROUP_NOT_FOUND（这是请求写错，不是缺数据） |
 //! | 布局不可派生 | 200 | available=false，reasons.layout=layout_unavailable |
 //! | 产物缺失/损坏 | 200 | 对应曲线 null + reason 码；available 只在三条都在时为 true |
 //!
@@ -89,11 +107,17 @@ use crate::DaemonState;
 
 /// 对比响应 schema。
 pub const COMPARE_SCHEMA: &str = "khaen-calibration-compare/v1";
-/// 工程目录不存在（404）。
+/// 历史错误码：工程目录不存在（**不再由本端点返回**）。
+///
+/// 2026-12-14（T379）起「工程不存在/还没测过」是 200 + [`REASON_PROJECT_MISSING`]（理由见模块
+/// 文档「为什么不是 404」）。常量保留只为让旧客户端/旧日志里的这个码仍有可查的出处，不会有新
+/// 响应用它；不要拿它判断"工程是否存在"，那件事读 `reasons.project`。
 pub const E_COMPARE_PROJECT_NOT_FOUND: &str = "E_COMPARE_PROJECT_NOT_FOUND";
 /// 布局里没有这个组（404）。
 pub const E_COMPARE_GROUP_NOT_FOUND: &str = "E_COMPARE_GROUP_NOT_FOUND";
 
+/// 原因码：工程目录不存在（还没跑过第 1 步测量；工程目录由测量 job 创建）。
+pub const REASON_PROJECT_MISSING: &str = "project_missing";
 /// 原因码：当前布局不可派生（不知道组 -> 通道，三条都给不出）。
 pub const REASON_LAYOUT_UNAVAILABLE: &str = "layout_unavailable";
 /// 原因码：工程里没有 measurement/measurement.json。
@@ -159,21 +183,23 @@ fn build_compare(
     let project = resolve_project(params.get("project").map(String::as_str))?;
 
     let project_dir = crate::calibration::targets::project_root(state.state_dir(), &project);
-    if !project_dir.is_dir() {
-        return Err(CalibrationError::new(
-            StatusCode::NOT_FOUND,
-            E_COMPARE_PROJECT_NOT_FOUND,
-            format!(
-                "project {project:?} does not exist: {} is not a directory (measure it first in step 1)",
-                project_dir.display()
-            ),
-        )
-        .with_detail("project", json!(project)));
-    }
 
     let derivation = groups_from_state(state);
     let mut reasons: BTreeMap<String, String> = BTreeMap::new();
     let mut reason_details: BTreeMap<String, String> = BTreeMap::new();
+
+    // 工程目录由第 1 步的测量 job 创建：不存在 = 还没测过。这是「数据还没有」而不是请求写错，
+    // 所以走 200 + reasons（与其它缺失态同形），不再 404（理由见模块文档）。
+    if !project_dir.is_dir() {
+        reasons.insert("project".to_string(), REASON_PROJECT_MISSING.to_string());
+        reason_details.insert(
+            "project".to_string(),
+            format!(
+                "project {project:?} has no measurement results yet: {} does not exist; run the measure-only job (step 1) first",
+                project_dir.display()
+            ),
+        );
+    }
 
     let (layout, channels): (Option<String>, Vec<u16>) = if derivation.is_available() {
         let layout = derivation.layout.clone();
@@ -1175,7 +1201,14 @@ fn finite_or_null(value: f64) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    use khaen_host::EngineConfig;
+
     use super::*;
+    use crate::auth::AuthConfig;
     use crate::calibration::targets::{BoostBlock, CoverageBlock, CurveContent, CurvePoint};
 
     #[test]
@@ -1365,6 +1398,7 @@ mod tests {
     #[test]
     fn reason_and_error_codes_are_stable_and_distinct() {
         let reasons = [
+            REASON_PROJECT_MISSING,
             REASON_LAYOUT_UNAVAILABLE,
             REASON_MEASUREMENT_MISSING,
             REASON_ANALYSIS_MISSING,
@@ -1388,6 +1422,10 @@ mod tests {
         assert_eq!(COMPARE_SCHEMA, "khaen-calibration-compare/v1");
         assert_ne!(E_COMPARE_PROJECT_NOT_FOUND, E_COMPARE_GROUP_NOT_FOUND);
         assert_eq!(PREDICTED_ANCHOR_HZ, 1_000.0);
+        // T379：「工程没测过」的原因码逐字钉住（daemon / 前端 / docs 三处按字符串对齐）。
+        assert_eq!(REASON_PROJECT_MISSING, "project_missing");
+        // 历史 404 错误码与原因码不是同一层的东西：它不该出现在任何 reasons 里。
+        assert!(!reasons.contains(&E_COMPARE_PROJECT_NOT_FOUND));
     }
 
     #[test]
@@ -1400,5 +1438,232 @@ mod tests {
             relative_artifact(ANALYSIS_DIR, "ir/ch0.f32"),
             "analysis/ir/ch0.f32"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // 端点行为：「工程还没测过」是 200 + reasons（T379），以及"有数据的老路径"回归
+    // -----------------------------------------------------------------------
+
+    /// 测试用临时状态目录（Drop 时递归删除）。
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU32 = AtomicU32::new(0);
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "khaen-daemon-t379-{}-{tag}-{unique}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 一个布局固定成 2.0（L/R）的 daemon 状态：组派生给 all + front（channels = [0, 1]）。
+    ///
+    /// 只写 audio-profile.json（与集成测试同一份形状）：布局可派生，才能区分
+    /// "工程缺数据"（本任务）与"布局不可派生"（另一条独立原因码）。
+    fn compare_state(state_dir: &Path) -> Arc<DaemonState> {
+        let profile = json!({
+            "schema": "khaen-audio-profile/v1",
+            "device": { "channels": 2 },
+            "outputs": [
+                { "dac": 0, "enabled": true, "role": "L" },
+                { "dac": 1, "enabled": true, "role": "R" },
+            ],
+        });
+        fs::write(
+            state_dir.join("audio-profile.json"),
+            serde_json::to_vec_pretty(&profile).expect("profile json"),
+        )
+        .expect("write audio profile");
+        let state = DaemonState::new_with_auth(
+            EngineConfig {
+                block_frames: 128,
+                sample_rate: 48_000,
+                input_channels: 2,
+                output_channels: 2,
+            },
+            AuthConfig::for_tests(state_dir),
+        )
+        .expect("daemon state");
+        Arc::new(state)
+    }
+
+    /// 走真实 handler（拿状态码 + JSON body），等价于一次 GET。
+    async fn compare_response(
+        state: &Arc<DaemonState>,
+        params: &[(&str, &str)],
+    ) -> (StatusCode, Value) {
+        let mut query: HashMap<String, String> = HashMap::new();
+        for (key, value) in params {
+            query.insert((*key).to_string(), (*value).to_string());
+        }
+        let response = get_compare(State(Arc::clone(state)), Ok(Query(query))).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+            .await
+            .expect("response body");
+        let body = serde_json::from_slice(&bytes).expect("response json");
+        (status, body)
+    }
+
+    /// 在工程目录里造一份「测量 + 分析」产物（analysis/report.json + analysis/ir/ch0.f32）。
+    ///
+    /// 只写对比端点真正读的字段（schema + channels[].ir），不跑整条分析管线：这个单测验的是
+    /// "工程已有数据时走改造前的老路径"，分析算法本身由 analysis.rs 的单测与集成测试负责。
+    fn seed_measured_analysis(state_dir: &Path, project: &str) {
+        let project_dir = crate::calibration::targets::project_root(state_dir, project);
+        let analysis_dir = project_dir.join(ANALYSIS_DIR);
+        let ir_dir = analysis_dir.join(ANALYSIS_IR_SUBDIR);
+        fs::create_dir_all(&ir_dir).expect("analysis ir dir");
+        // 单位冲激 IR：频谱平，measured_curve 的锚点与各频点都是 0 dB（有限、可算）。
+        let mut samples = vec![0.0f32; 4_096];
+        samples[0] = 1.0;
+        let ir_bytes: Vec<u8> = samples
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        fs::write(ir_dir.join("ch0.f32"), &ir_bytes).expect("analysis IR");
+        let report = json!({
+            "schema": ANALYSIS_REPORT_SCHEMA,
+            "channels": [{
+                "channel": 0,
+                "ir": {
+                    "artifact": "ir/ch0.f32",
+                    "sha256": sha256_hex(&ir_bytes),
+                    "frames": samples.len(),
+                    "sample_rate_hz": 48_000,
+                },
+            }],
+        });
+        fs::write(
+            analysis_dir.join(ANALYSIS_REPORT_FILE),
+            serde_json::to_vec_pretty(&report).expect("report json"),
+        )
+        .expect("analysis report");
+    }
+
+    /// ① 没测过的工程（工程目录根本不存在）：200 + available:false + project_missing。
+    ///
+    /// 改造前这里是 404 E_COMPARE_PROJECT_NOT_FOUND：前端只能当"请求失败"记一条 console error，
+    /// 且与"端点不存在"无法区分（见模块文档「为什么不是 404」）。
+    #[tokio::test]
+    async fn an_unmeasured_project_is_missing_data_not_a_404() {
+        let dir = TempDir::new("unmeasured-project");
+        let state = compare_state(dir.path());
+
+        let (status, body) =
+            compare_response(&state, &[("project", "never-measured"), ("group", "front")]).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], json!(true), "{body}");
+        assert_eq!(body["available"], json!(false), "{body}");
+        assert_eq!(body["project"], json!("never-measured"), "{body}");
+        // 稳定原因码（逐字钉住：前端与文档按字符串匹配）。
+        assert_eq!(
+            body["reasons"]["project"],
+            json!("project_missing"),
+            "{body}"
+        );
+        assert_eq!(
+            body["reasons"]["project"],
+            json!(REASON_PROJECT_MISSING),
+            "{body}"
+        );
+        // 人读细节必须说清「还没有测量结果 + 先做第 1 步」。
+        let detail = body["reason_details"]["project"]
+            .as_str()
+            .expect("project reason detail");
+        assert!(detail.contains("never-measured"), "{detail}");
+        assert!(detail.contains("measurement results yet"), "{detail}");
+        assert!(detail.contains("step 1"), "{detail}");
+        // 加法而不是顶替：三条曲线各自的缺失原因照旧给（前端按 curve 逐个展示原因）。
+        assert_eq!(
+            body["reasons"]["measured"],
+            json!(REASON_MEASUREMENT_MISSING),
+            "{body}"
+        );
+        assert_eq!(
+            body["reasons"]["target"],
+            json!(REASON_TARGET_MISSING),
+            "{body}"
+        );
+        assert_eq!(
+            body["reasons"]["predicted"],
+            json!(REASON_SOLUTION_MISSING),
+            "{body}"
+        );
+        assert_eq!(body["curves"]["measured"], Value::Null, "{body}");
+        assert_eq!(body["curves"]["target"], Value::Null, "{body}");
+        assert_eq!(body["curves"]["predicted"], Value::Null, "{body}");
+        // 布局与组仍是派生的真值：工程缺失不改变"这个布局里 front 是哪些通道"。
+        assert_eq!(body["layout"], json!("2.0"), "{body}");
+        assert_eq!(body["channels"], json!([0, 1]), "{body}");
+        // 不再是错误体：没有 error 段（这正是"前端不再记 404"的判据）。
+        assert!(body.get("error").is_none(), "{body}");
+    }
+
+    /// ② 已有实测数据的工程：响应与改造前**完全一致**（没有新增 project 键，measured 照旧给）。
+    ///
+    /// 这是回归测试：新增的 "工程缺失" 分支只该在工程目录不存在时触发。
+    #[tokio::test]
+    async fn a_project_with_measured_data_keeps_the_previous_response_shape() {
+        let dir = TempDir::new("measured-project");
+        let state = compare_state(dir.path());
+        seed_measured_analysis(dir.path(), "demo");
+
+        let (status, body) =
+            compare_response(&state, &[("project", "demo"), ("group", "front")]).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["schema"], json!(COMPARE_SCHEMA), "{body}");
+        assert_eq!(body["project"], json!("demo"), "{body}");
+        assert_eq!(body["group"], json!("front"), "{body}");
+        // 回归点 1：工程目录存在 -> 新分支不触发，reasons 的键集与今天逐字相同（BTreeMap 有序）。
+        assert!(body["reasons"].get("project").is_none(), "{body}");
+        let reason_keys: Vec<&str> = body["reasons"]
+            .as_object()
+            .expect("reasons object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(reason_keys, ["predicted", "target"], "{body}");
+        assert_eq!(
+            body["reasons"]["target"],
+            json!(REASON_TARGET_MISSING),
+            "{body}"
+        );
+        assert_eq!(
+            body["reasons"]["predicted"],
+            json!(REASON_SOLUTION_MISSING),
+            "{body}"
+        );
+        // 回归点 2：measured 照旧从 analysis/ir 给真实曲线（有一个通道就够，不补另一个）。
+        let measured = &body["curves"]["measured"];
+        assert_eq!(measured["source"], json!("analysis/ir"), "{body}");
+        assert_eq!(measured["unit"], json!("dB re 1 kHz"), "{body}");
+        assert_eq!(measured["channel_count"], json!(1), "{body}");
+        assert_eq!(measured["channels"][0]["dac"], json!(0), "{body}");
+        assert!(
+            measured["point_count"].as_u64().unwrap_or(0) > 100,
+            "{body}"
+        );
+        // 组里 ch1 没有产物：如实列进 missing_channels（不补点、不插值）。
+        assert_eq!(measured["missing_channels"], json!([1]), "{body}");
+        assert_eq!(body["curves"]["target"], Value::Null, "{body}");
+        assert_eq!(body["curves"]["predicted"], Value::Null, "{body}");
+        assert_eq!(body["available"], json!(false), "{body}");
     }
 }

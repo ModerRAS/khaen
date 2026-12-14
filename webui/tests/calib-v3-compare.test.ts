@@ -274,6 +274,44 @@ test('parseCompareResponse keeps missing curves null and their reason codes', ()
   assert.match(response.reason_details['predicted'] ?? '', /step 3/)
 })
 
+test('an unmeasured project is a 200 missing state, not a 404', () => {
+  // T379：daemon 对"工程还没测过"给 200 + available:false + reasons.project = project_missing，
+  // 不再 404 E_COMPARE_PROJECT_NOT_FOUND（旧实现在这里会抛 ApiError，页面显示"请求失败"）。
+  const body = compareBody({
+    project: 'absent',
+    available: false,
+    layout: null,
+    channels: [],
+    curves: { measured: null, target: null, predicted: null },
+    summary: { measured: null, target: null, predicted: null },
+    reasons: {
+      project: 'project_missing',
+      layout: 'layout_unavailable',
+      measured: 'layout_unavailable',
+      predicted: 'layout_unavailable',
+      target: 'target_missing'
+    },
+    reason_details: {
+      project:
+        'project "absent" has no measurement results yet: the project directory does not exist; run the measure-only job (step 1) first'
+    }
+  })
+  // 解析成功本身就是断言：缺失态走正常响应，不走错误分支。
+  const response = parseCompareResponse(body)
+  assert.equal(response.available, false)
+  assert.equal(response.curves.measured, null)
+  assert.equal(response.curves.target, null)
+  assert.equal(response.curves.predicted, null)
+  assert.equal(response.reasons['project'], 'project_missing')
+  assert.match(response.reason_details['project'] ?? '', /step 1/)
+
+  // 原因码原样上到页面行（daemon 的 code/detail 不被吞掉、不被改写）。
+  const entries = compareReasons(response)
+  const project = entries.find((entry) => entry.key === 'project')
+  assert.equal(project?.code, 'project_missing')
+  assert.match(project?.detail ?? '', /step 1/)
+})
+
 test('parseCompareResponse rejects type drift instead of coercing it', () => {
   const wrongSchema = compareBody()
   wrongSchema.schema = 'khaen-calibration-compare/v0'

@@ -623,7 +623,13 @@ export interface CalibV3CompareCurveSummary {
   freq_max_hz: number | null
 }
 
-/** GET /api/calibration/compare 的响应：三条曲线各自可能为 null（缺失项见 reasons）。 */
+/**
+ * GET /api/calibration/compare 的响应：三条曲线各自可能为 null（缺失项见 reasons）。
+ *
+ * 缺失态一律是 200 + `available:false` + reasons（**不是 404**）：包括"工程还没测过"
+ * （`reasons.project = 'project_missing'`，T379 之前这里是 404 E_COMPARE_PROJECT_NOT_FOUND）。
+ * 真正的请求错误（缺 group / 非法 project / 组不在布局里）仍由 ApiError 抛出，本类型不覆盖。
+ */
 export interface CalibV3CompareResponse {
   schema: typeof CALIB_V3_COMPARE_SCHEMA
   project: string
@@ -642,7 +648,7 @@ export interface CalibV3CompareResponse {
     target: CalibV3CompareTargetCurve | null
     predicted: CalibV3ComparePredictedCurve | null
   }
-  /** 缺失项的稳定原因码（键 = layout/measured/target/predicted）。 */
+  /** 缺失项的稳定原因码（键 = project/layout/measured/target/predicted；值是 daemon 的稳定码原文）。 */
   reasons: Record<string, string>
   /** 同键的人读细节（daemon 原文，展示时原样保留）。 */
   reason_details: Record<string, string>
@@ -1305,6 +1311,9 @@ function parseCompareCurveSummary(value: unknown, endpoint: string, path: string
  *
  * 缺失项（缺数据）是**正常的**：曲线为 null、原因码在 reasons 里；这里只做形状校验，
  * 不把 null 补成默认曲线、不把缺字段当空数组。
+ *
+ * `reasons` 原样保留（含 T379 新增的 `project = 'project_missing'`：工程还没测过时 daemon 给
+ * 200 + `available:false`，不再是 404，所以这里也没有 404 的特殊分支）。
  */
 export function parseCompareResponse(body: unknown): CalibV3CompareResponse {
   const endpoint = '/api/calibration/compare'
