@@ -24,6 +24,12 @@
 //!
 //! 数值口径以 lowlab（本地实验区，不入库）为准，验收基线见 cli::SELFCHECK。
 
+// stdout 出口（T376：outln!/out! 的唯一实现，bench / cli / 所有子命令共用）。
+// 必须用 #[macro_use] 且排在下面所有模块**之前**：macro_rules 是文本作用域，
+// 排在后面的模块才看得见这两个宏（这样各模块不必再写一行 use）。
+#[macro_use]
+mod out;
+
 pub mod bands;
 pub mod bench;
 pub mod cfg;

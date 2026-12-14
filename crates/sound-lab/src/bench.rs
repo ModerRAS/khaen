@@ -36,45 +36,9 @@ use crate::io;
 use crate::metrics::{evaluate, Resp};
 use crate::report;
 
-// ── stdout 输出：BrokenPipe 安全（T373） ─────────────────────────────────────
-//
-// 为什么不直接用 `println!`：agent/CI 里几乎总会 `| head` / `| tail` 截断输出。
-// 读端一关，`println!` 就对写失败 unwrap，panic 成退出码 101，把一次正常调用
-// 变成失败、还在 stderr 留一段 panic（2026-12-14 实测：`khaen-sound lab bench … | head -6`
-// 打印 6 行后 panic）。本文件**所有 stdout 输出一律走 `outln!`**：
-//
-//   * 写失败且 kind == BrokenPipe ⇒ 立即 `std::process::exit(0)`：读端已经拿到它要的
-//     前几行，等价 Unix 上 SIGPIPE 的效果（但不安装/依赖信号，Windows 同样成立；
-//     Windows 的 os error 232/109 都被 std 映射成 BrokenPipe）；
-//   * 其它写失败 ⇒ stderr 一行 + exit(1)，同样不 panic、也不假装成功。
-//
-// 有意**不装** `std::panic::set_hook`：hook 会把别的真 panic 一起吞掉。这里只收口
-// 「读端关闭」这一种，其它 panic 照旧暴露，不掩盖。
-#[inline]
-fn stdout_failed(e: std::io::Error) -> ! {
-    if e.kind() == std::io::ErrorKind::BrokenPipe {
-        std::process::exit(0);
-    }
-    eprintln!("写 stdout 失败: {e}");
-    std::process::exit(1);
-}
-
-/// 写一行到 stdout（`outln!` 的实现体；输出与 `println!` 逐字节一致）。
-fn stdout_line(args: std::fmt::Arguments<'_>) {
-    let mut out = std::io::stdout().lock();
-    if let Err(e) = std::io::Write::write_fmt(&mut out, args) {
-        stdout_failed(e);
-    }
-    if let Err(e) = std::io::Write::write_all(&mut out, b"\n") {
-        stdout_failed(e);
-    }
-}
-
-/// 替代 `println!` 的唯一 stdout 输出宏（见上面的说明）。
-macro_rules! outln {
-    () => { $crate::bench::stdout_line(::std::format_args!("")) };
-    ($($arg:tt)*) => { $crate::bench::stdout_line(::std::format_args!($($arg)*)) };
-}
+// stdout 输出统一走 crate 级 outln!（唯一实现在 crates/sound-lab/src/out.rs）。
+// T373 曾在本文件内放一份同样的小实现；T376 把它提到 crate 级共享，这里不再留第二份
+// （两份实现迟早各走各的退出码）。语义不变：BrokenPipe ⇒ exit(0)，其它写失败 ⇒ exit(1)。
 
 // ---------------------------------------------------------------- 固定参数
 

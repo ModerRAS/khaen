@@ -279,7 +279,7 @@ pub fn run(args: &[String]) -> i32 {
             Ok(2)
         }
         Some("-h") | Some("--help") | Some("help") => {
-            println!("{}", usage());
+            outln!("{}", usage());
             Ok(0)
         }
         Some("list") => cmd_list(&data_dir, &rest[1..]),
@@ -319,13 +319,13 @@ fn cmd_list(data_dir: &Path, rest: &[String]) -> Result<i32> {
     if let Some(st) = opt(rest, "--status") {
         vs.retain(|v| v.get("status").and_then(|x| x.as_str()) == Some(st));
     }
-    println!("lab 数据目录：{}", data_dir.display());
+    outln!("lab 数据目录：{}", data_dir.display());
     if vs.is_empty() {
-        println!("（还没有登记任何版本）");
+        outln!("（还没有登记任何版本）");
         return Ok(0);
     }
-    println!("\n{}", report::version_table(&vs));
-    println!("共 {} 个版本。", vs.len());
+    outln!("\n{}", report::version_table(&vs));
+    outln!("共 {} 个版本。", vs.len());
     Ok(0)
 }
 
@@ -455,21 +455,21 @@ fn cmd_design_joint(
         reg,
     };
 
-    println!(
+    outln!(
         "lab design 版本 {}（算法 joint_budget：联合求解 + 每路预算）",
         id
     );
-    println!(
+    outln!(
         "  预算 数字峰值 ≤ {:.1} dBFS，内容 {:.1} dBFS → 允许复合增益 {:+.1} dB（0 dB = 不允许任何提升）",
         budget_db,
         content_db,
         budget_db - content_db
     );
-    println!(
+    outln!(
         "  逐频段上限 {}（cap_db 与「允许复合增益」同一基准；比全局预算更紧才起作用）",
         band_caps_text(band_caps)
     );
-    println!(
+    outln!(
         "  前视 {:.1} ms（{} 采样），tail {}，滤波长度 {}，nf {}，seg {}，联合迭代 {} 轮",
         p.lookahead_ms,
         d0,
@@ -479,7 +479,7 @@ fn cmd_design_joint(
         p.seg,
         iters
     );
-    println!("  plant 来源 {}（已登记指纹）", plants_src.display());
+    outln!("  plant 来源 {}（已登记指纹）", plants_src.display());
 
     let sol = khaen_mimo_joint::solve_joint_with(&plants.time, &make_cfg(budget_db, None), &alloc)
         .map_err(|e| anyhow::anyhow!("联合求解失败: {e}"))?;
@@ -552,12 +552,14 @@ fn cmd_design_joint(
     let budget_ok = sol.feasible && sol.lane_margin_db.iter().all(|m| *m >= -0.05);
     let acceptance_ok = budget_ok && !ripple_bad && !edc_bad && loudness_ok;
 
-    println!();
-    println!(
+    outln!();
+    outln!(
         "  可达目标电平 {:.2} dB（原始单路带内中位 {:.2} dB → {:+.2} dB）",
-        sol.level_db, sol.raw_level_db, sol.level_vs_raw_db
+        sol.level_db,
+        sol.raw_level_db,
+        sol.level_vs_raw_db
     );
-    println!(
+    outln!(
         "  声级约束：预测电平相对原始单路 {:+.2} dB（上限 {:+.1} dB）→ {}；{}",
         sol.level_vs_raw_db,
         level_cap_vs_raw,
@@ -581,30 +583,48 @@ fn cmd_design_joint(
             )
         }
     );
-    println!("  每只喇叭（五路内容同播时）的复合峰值：");
-    println!(
+    outln!("  每只喇叭（五路内容同播时）的复合峰值：");
+    outln!(
         "  {:<4} {:>4} {:>12} {:>12} {:>10}",
-        "喇叭", "ch", "峰值增益dB", "需求dBFS", "余量dB"
+        "喇叭",
+        "ch",
+        "峰值增益dB",
+        "需求dBFS",
+        "余量dB"
     );
     for j in 0..n_lane {
-        println!(
+        outln!(
             "  {:<4} {:>4} {:>12.2} {:>12.2} {:>10.2}",
-            j, LANE_PHYS[j], sol.lane_gain_db[j], sol.lane_peak_dbfs[j], sol.lane_margin_db[j]
+            j,
+            LANE_PHYS[j],
+            sol.lane_gain_db[j],
+            sol.lane_peak_dbfs[j],
+            sol.lane_margin_db[j]
         );
     }
-    println!();
-    println!(
+    outln!();
+    outln!(
         "  {:<4} {:>10} {:>10} {:>10} {:>9} {:>12}",
-        "源", "起伏dB", "EDC50", "EDC100", "EDTms", "响应峰值"
+        "源",
+        "起伏dB",
+        "EDC50",
+        "EDC100",
+        "EDTms",
+        "响应峰值"
     );
     for (i, sp, e50, e100, edt, peak) in &rows {
-        println!(
+        outln!(
             "  {:<4} {:>10.2} {:>10.2} {:>10.2} {:>9.1} {:>12.2e}",
-            i, sp, e50, e100, edt, peak
+            i,
+            sp,
+            e50,
+            e100,
+            edt,
+            peak
         );
     }
-    println!();
-    println!(
+    outln!();
+    outln!(
         "  验收：预算 {}（每路余量 ≥ 0），起伏 ≤ 3 dB {}，EDC50 ≤ -25 dB {}，EDT 最差 {:.1} ms",
         if budget_ok { "PASS" } else { "FAIL" },
         if ripple_bad { "FAIL" } else { "PASS" },
@@ -613,14 +633,14 @@ fn cmd_design_joint(
     );
     if let Some((b, s)) = &sens {
         match s {
-            Ok(s) => println!(
+            Ok(s) => outln!(
                 "  放宽预算到 {:.1} dBFS（允许 {:+.1} dB）：可达电平 {:+.2} dB（比 -14 预算高 {:+.2} dB），响应形状不变",
                 b,
                 b - content_db,
                 s.level_db,
                 s.level_db - sol.level_db
             ),
-            Err(e) => println!("  放宽预算到 {:.1} dBFS：求解失败（{e}）", b),
+            Err(e) => outln!("  放宽预算到 {:.1} dBFS：求解失败（{e}）", b),
         }
     }
 
@@ -695,9 +715,9 @@ fn cmd_design_joint(
     report::write_metrics_json(&vdir, &v)?;
     report::write_version_json(&vdir, &v)?;
     io::write_text(vdir.join("report.md"), &report::report_md(&v))?;
-    println!();
-    println!("产物目录 {}", vdir.display());
-    println!(
+    outln!();
+    outln!("产物目录 {}", vdir.display());
+    outln!(
         "  version.json / metrics.json / report.md / coeff/（{} 条 5×5）/ pred/（{} 条）/ plants/",
         n_lane * n_lane,
         n_lane
@@ -784,8 +804,8 @@ fn cmd_design(data_dir: &Path, rest: &[String]) -> Result<i32> {
     let d0 = p.lookahead_samples();
     let band = p.eval_band();
 
-    println!("lab design 版本 {}", id);
-    println!(
+    outln!("lab design 版本 {}", id);
+    outln!(
         "  算法 {}（{}），target {}，前视 {:.1} ms（{} 采样），tail {}，滤波长度 {}",
         p.algo.as_str(),
         p.algo.describe(),
@@ -795,11 +815,11 @@ fn cmd_design(data_dir: &Path, rest: &[String]) -> Result<i32> {
         p.tail,
         p.filter_len()
     );
-    println!(
+    outln!(
         "  设计带 {:.0}-{:.0} Hz（过渡 {:.0}/{:.0}），评价带 {:.0}-{:.0} Hz，nf {}，seg {}，PRE {} 采样，conv {}",
         p.band_lo, p.band_hi, p.ramp_lo, p.ramp_hi, p.eval_lo, p.eval_hi, p.nf, p.seg, pre, conv_n
     );
-    println!("  plant 来源 {}（已登记指纹）", plants_src.display());
+    outln!("  plant 来源 {}（已登记指纹）", plants_src.display());
     io::ensure_dir(vdir.join("coeff"))?;
     io::ensure_dir(vdir.join("pred"))?;
 
@@ -836,7 +856,7 @@ fn cmd_design(data_dir: &Path, rest: &[String]) -> Result<i32> {
 
         let before = evaluate(&plants.time[k], pre, &seg_fft, p.fs, band);
         let after = evaluate(&pred, pre + d0, &seg_fft, p.fs, band);
-        println!(
+        outln!(
             "  lane {} ch{}: 起伏 {:6.2} -> {:6.2} dB   EDC50 {:7.2} -> {:7.2} dB   EDC100 {:7.2} -> {:7.2} dB",
             k,
             LANE_PHYS[k],
@@ -860,14 +880,18 @@ fn cmd_design(data_dir: &Path, rest: &[String]) -> Result<i32> {
     let mut worst_gain = 0.0f64;
     let mut worst_demand = f64::NEG_INFINITY;
     let mut worst_margin = f64::INFINITY;
-    println!();
-    println!(
+    outln!();
+    outln!(
         "增益需求（五路同播、内容 {:.1} dBFS 时，每只喇叭的复合峰值）：",
         content_db
     );
-    println!(
+    outln!(
         "  {:<4} {:>4} {:>12} {:>12} {:>10}",
-        "喇叭", "ch", "峰值增益dB", "需求dBFS", "余量dB"
+        "喇叭",
+        "ch",
+        "峰值增益dB",
+        "需求dBFS",
+        "余量dB"
     );
     for (j, row) in row_spec.iter().enumerate() {
         let g = row.iter().fold(0.0f64, |m, v| m.max(v.norm()));
@@ -877,9 +901,13 @@ fn cmd_design(data_dir: &Path, rest: &[String]) -> Result<i32> {
         worst_gain = worst_gain.max(gain_db);
         worst_demand = worst_demand.max(demand_db);
         worst_margin = worst_margin.min(margin_db);
-        println!(
+        outln!(
             "  {:<4} {:>4} {:>12.2} {:>12.2} {:>10.2}",
-            j, LANE_PHYS[j], gain_db, demand_db, margin_db
+            j,
+            LANE_PHYS[j],
+            gain_db,
+            demand_db,
+            margin_db
         );
         gain_lanes.push(json!({
             "lane": j, "phys": LANE_PHYS[j],
@@ -897,12 +925,14 @@ fn cmd_design(data_dir: &Path, rest: &[String]) -> Result<i32> {
         "within_budget": worst_margin >= -0.05,
     });
     if worst_margin < -0.05 {
-        println!(
+        outln!(
             "  ⚠ 超预算：最差需求 {:.2} dBFS 比预算 {:.1} dBFS 高 {:.2} dB（五路同播会削顶）",
-            worst_demand, budget_db, -worst_margin
+            worst_demand,
+            budget_db,
+            -worst_margin
         );
     } else {
-        println!("  预算内：最差余量 {:+.2} dB", worst_margin);
+        outln!("  预算内：最差余量 {:+.2} dB", worst_margin);
     }
 
     // ---- 自检（只在完全命中验收基线参数时做）----
@@ -926,19 +956,19 @@ fn cmd_design(data_dir: &Path, rest: &[String]) -> Result<i32> {
             && deb <= BASELINE_TOL
             && dea <= BASELINE_TOL;
         self_ok = ok;
-        println!();
-        println!("=== 自检（验收基线：lane 4 = 物理 ch7 低音炮）===");
-        println!(
+        outln!();
+        outln!("=== 自检（验收基线：lane 4 = 物理 ch7 低音炮）===");
+        outln!(
             "  起伏  期望 {:.2} -> {:.2} dB，实测 {:.2} -> {:.2} dB，Δ = {:.3} / {:.3} dB（容差 {:.2}）：{}",
             BASELINE_SPREAD.0, BASELINE_SPREAD.1, sb, sa, dsb, dsa, BASELINE_TOL,
             if dsb <= BASELINE_TOL && dsa <= BASELINE_TOL { "OK" } else { "FAIL" }
         );
-        println!(
+        outln!(
             "  EDC50 期望 {:.2} -> {:.2} dB，实测 {:.2} -> {:.2} dB，Δ = {:.3} / {:.3} dB（容差 {:.2}）：{}",
             BASELINE_EDC50.0, BASELINE_EDC50.1, eb, ea, deb, dea, BASELINE_TOL,
             if deb <= BASELINE_TOL && dea <= BASELINE_TOL { "OK" } else { "FAIL" }
         );
-        println!("自检结论：{}", if ok { "PASS" } else { "FAIL" });
+        outln!("自检结论：{}", if ok { "PASS" } else { "FAIL" });
         selfcheck = json!({
             "enabled": true,
             "lane": 4,
@@ -986,9 +1016,9 @@ fn cmd_design(data_dir: &Path, rest: &[String]) -> Result<i32> {
     report::write_version_json(&vdir, &v)?;
     io::write_text(vdir.join("report.md"), &report::report_md(&v))?;
 
-    println!();
-    println!("产物目录 {}", vdir.display());
-    println!(
+    outln!();
+    outln!("产物目录 {}", vdir.display());
+    outln!(
         "  version.json / metrics.json / report.md / coeff/（{} 个）/ pred/（{} 个）/ plants/",
         v.get("coeffs")
             .and_then(|x| x.as_array())
@@ -997,7 +1027,7 @@ fn cmd_design(data_dir: &Path, rest: &[String]) -> Result<i32> {
         LANE_PHYS.len()
     );
     if !baseline {
-        println!("  （参数不是验收基线组合，没跑 lane 4 自检）");
+        outln!("  （参数不是验收基线组合，没跑 lane 4 自检）");
     }
     Ok(if self_ok { 0 } else { 4 })
 }
@@ -1584,7 +1614,7 @@ fn render_seq_stim(
 
 fn cmd_stim(data_dir: &Path, rest: &[String]) -> Result<i32> {
     if rest.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{}", stim_usage());
+        outln!("{}", stim_usage());
         return Ok(0);
     }
     let mode = opt_str(rest, "--mode", "seq");
@@ -1721,11 +1751,13 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         &serde_json::to_string_pretty(&stim_meta)?,
     )?;
 
-    println!(
+    outln!(
         "lab stim 版本 {}（{} 声道 / 24 bit / {:.0} Hz）",
-        id, N_CHANNELS, p.fs
+        id,
+        N_CHANNELS,
+        p.fs
     );
-    println!(
+    outln!(
         "  扫频 {:.0}-{:.0} Hz，{:.2} s（{} 采样），反卷积带 {:.0}-{:.0} Hz",
         SWEEP_BAND.0,
         SWEEP_BAND.1,
@@ -1734,7 +1766,7 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         DECONV_BAND.0,
         DECONV_BAND.1
     );
-    println!(
+    outln!(
         "  每段 {:.2} s；目标通道测量段峰值 {:.1} dBFS（按目标通道归一{}）",
         total as f64 / p.fs,
         level,
@@ -1744,7 +1776,7 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
             "；cancel ⇒ 另有四路抵消"
         }
     );
-    println!(
+    outln!(
         "  布局：{}（{}）",
         layout.as_str(),
         if layout.is_solo() {
@@ -1754,9 +1786,9 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         }
     );
     if wake.is_empty() {
-        println!("  唤醒前导：无（--wake-lead-s 0）。ch7 低音炮自动待机时可能叫不醒——默认是 6 s");
+        outln!("  唤醒前导：无（--wake-lead-s 0）。ch7 低音炮自动待机时可能叫不醒——默认是 6 s");
     } else if layout.is_solo() {
-        println!(
+        outln!(
             "  唤醒前导：{:.2} s / 45 Hz / {:.1} dBFS（比测量段低 {:.0} dB）送每个文件的目标通道（solo 布局）；测量段自文件内 {:.2} s 起（stim.json 的 measure_offset_s）",
             ledger.measure_offset_s,
             wake_dbfs,
@@ -1764,7 +1796,7 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
             ledger.measure_offset_s
         );
     } else {
-        println!(
+        outln!(
             "  唤醒前导：{:.2} s / 45 Hz / {:.1} dBFS（比测量段低 {:.0} dB）只送 ch{}；测量段自文件内 {:.2} s 起（stim.json 的 measure_offset_s）",
             ledger.measure_offset_s,
             wake_dbfs,
@@ -1773,21 +1805,21 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
             ledger.measure_offset_s
         );
     }
-    println!(
+    outln!(
         "  缩放：每个文件按自己的目标通道归一（g_k 见 stim.json 的 scale 段），五个文件的目标激励都是 {:.1} dBFS",
         level
     );
-    println!();
-    println!("已生成 {} 个激励文件（不出声，只是文件）：", paths.len());
+    outln!();
+    outln!("已生成 {} 个激励文件（不出声，只是文件）：", paths.len());
     for (k, name) in paths.iter().enumerate() {
         let f = &ledger.files[k];
-        println!(
+        outln!(
             "  lane {} ch{}  ->  {}",
             k,
             LANE_PHYS[k],
             stim_dir.join(name).display()
         );
-        println!(
+        outln!(
             "      目标通道 {:+.1} dBFS / 整文件 {:+.1} dBFS（夹断前 {:+.1}）/ g_k = {:.6}（{:+.1} dB）{}",
             f.target_peak_dbfs,
             f.global_peak_dbfs,
@@ -1801,19 +1833,19 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         // 夹断不是「提示」是「失败」（2026-12-14，T359）：被夹断的 WAV 会失真、khaen-sound play
         // 也会拒，把它当成功返回等于把问题藏到测量结果里。账本已经写盘（便于诊断），退出码 5。
         let clipped = ledger.files.iter().filter(|f| f.clipped).count();
-        println!();
-        println!(
+        outln!();
+        outln!(
             "  ⚠ {clipped}/{} 个文件的整文件峰值超过 WAV 的 ±{:.4} 夹断（最坏需 {:+.1} dBFS）：抵消项被抬到目标通道之上 {:.1} dB。",
             ledger.files.len(),
             SEQ_WAV_CEILING,
             ledger.worst_required_peak_db(),
             ledger.worst_cancel_over_target_db()
         );
-        println!(
+        outln!(
             "     WAV 里被夹断的抵消波形会失真，khaen-sound play 的 {:.0} dBFS 上限也会拒绝这些文件。",
             PLAY_PEAK_CAP_DBFS
         );
-        println!(
+        outln!(
             "     要不夹断：用默认 --solo（只有目标通道，文件峰值 = 目标峰值），或目标电平 ≤ {:.1} dBFS，或重新设计抵消系数。",
             ledger.max_target_without_clipping_db()
         );
@@ -1831,10 +1863,8 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         );
         return Ok(5);
     }
-    println!();
-    println!(
-        "播放用：khaen-sound play <上面的 WAV>（会先过 gate：时段 / 连续时长 / 日配额 / 审计）"
-    );
+    outln!();
+    outln!("播放用：khaen-sound play <上面的 WAV>（会先过 gate：时段 / 连续时长 / 日配额 / 审计）");
     Ok(0)
 }
 
@@ -2172,10 +2202,14 @@ pub fn plan_allsum(
 }
 
 fn print_allsum_report(rep: &AllSumReport) {
-    println!();
-    println!(
+    outln!();
+    outln!(
         "{:<5} {:>4} {:>14} {:>16} {:>18}",
-        "路", "ch", "信号峰值dB", "峰值需求dBFS", "等效输出dBFS"
+        "路",
+        "ch",
+        "信号峰值dB",
+        "峰值需求dBFS",
+        "等效输出dBFS"
     );
     for (j, (sp, dm)) in rep
         .lane_signal_peak_db
@@ -2183,7 +2217,7 @@ fn print_allsum_report(rep: &AllSumReport) {
         .zip(rep.lane_peak_demand_db.iter())
         .enumerate()
     {
-        println!(
+        outln!(
             "{:<5} {:>4} {:>14.1} {:>16.1} {:>18.1}",
             j,
             rep.lane_user(j),
@@ -2192,49 +2226,53 @@ fn print_allsum_report(rep: &AllSumReport) {
             rep.lane_peak_demand_out_db[j]
         );
     }
-    println!(
+    outln!(
         "      （峰值需求dBFS = 数字域峰值；等效输出dBFS = 数字 + {:.0} dB 声卡增益，> 0 就是物理上放不下）",
         ALLSUM_OUTPUT_GAIN_DB
     );
-    println!();
-    println!(
+    outln!();
+    outln!(
         "预测麦克风峰值：目标 {:.1} dBFS（判据：各路信号与 plant 卷积后求和取最大）",
         rep.target_pred_mic_db
     );
-    println!(
+    outln!(
         "数字峰值上限 {:.1} dBFS（声卡输出 +14 dB 增益，超过就会削顶）",
         rep.digital_limit_dbfs
     );
     if rep.clipped {
-        println!(
+        outln!(
             "⚠ 撞顶：最大峰值需求 {:+.1} dBFS 超过上限 {:+.1} dBFS → 整体压低 {:.1} dB",
-            rep.max_peak_demand_db, rep.digital_limit_dbfs, rep.clamp_reduction_db
+            rep.max_peak_demand_db,
+            rep.digital_limit_dbfs,
+            rep.clamp_reduction_db
         );
-        println!(
+        outln!(
             "   实得预测麦克风峰值 {:.1} dBFS（比目标低 {:.1} dB，声级被压低的就是这个数）",
-            rep.achieved_pred_mic_db, rep.clamp_reduction_db
+            rep.achieved_pred_mic_db,
+            rep.clamp_reduction_db
         );
         if rep.max_peak_demand_out_db > 0.0 {
-            println!(
+            outln!(
                 "   绝对声级不可达：峰值需求 {:+.1} dBFS（输出口径）> 0 dBFS，即每只喇叭都要超过满刻度 {:+.1} dB",
                 rep.max_peak_demand_out_db, rep.max_peak_demand_out_db
             );
         }
         if let Some(cost) = rep.support_peak_cost_db {
             if cost > 0.0 {
-                println!(
+                outln!(
                     "   结构性问题：多路同播比「支援关」多要 {:.1} dB 峰值——逐列独立设计（每列只按自己那一路解）\n   在五路同播时不可实现；这不是文件大小问题，是设计方法本身不成立",
                     cost
                 );
             }
         }
     } else {
-        println!(
+        outln!(
             "未撞顶：最大峰值需求 {:+.1} dBFS，数字峰值 {:.1} dBFS",
-            rep.max_peak_demand_db, rep.digital_peak_dbfs
+            rep.max_peak_demand_db,
+            rep.digital_peak_dbfs
         );
     }
-    println!(
+    outln!(
         "预算余量：声级 {:+.1} dB（负=被压低）；总长 {:.2}/{:.0} s（余 {:.2} s）；单次连续 {:.2}/{:.0} s（余 {:.2} s）",
         rep.level_margin_db(),
         rep.total_s,
@@ -2435,16 +2473,19 @@ fn cmd_stim_allsum(data_dir: &Path, rest: &[String]) -> Result<i32> {
     let wav_path = stim_dir.join(&name);
     io::write_wav24_multi(&wav_path, &chans, p.fs as u32)?;
 
-    println!(
+    outln!(
         "lab stim --mode allsum 版本 {}（support={}）",
         id,
         if support { "on" } else { "off" }
     );
-    println!(
+    outln!(
         "  扫频 {:.0}–{:.0} Hz 带通（FIR {}），{:.2} s；五只同播同一段扫频",
-        ALLSUM_BAND.0, ALLSUM_BAND.1, ALLSUM_FIR_TAPS, sweep_s
+        ALLSUM_BAND.0,
+        ALLSUM_BAND.1,
+        ALLSUM_FIR_TAPS,
+        sweep_s
     );
-    println!(
+    outln!(
         "  结构：0–{:.0} s 唤醒前导（{:.0}–{:.0} Hz，测量段 {:.0} dB）→ {:.0}–{:.0} s 静音 → {:.0} s 起播放测量段",
         ALLSUM_LEAD_S,
         ap.lead_f0,
@@ -2455,20 +2496,20 @@ fn cmd_stim_allsum(data_dir: &Path, rest: &[String]) -> Result<i32> {
         ALLSUM_START_S
     );
     print_allsum_report(&rep);
-    println!();
-    println!(
+    outln!();
+    outln!(
         "  已写 {}（{:.2} s，{} 声道 / 24 bit / {:.0} Hz）",
         wav_path.display(),
         rep.total_s,
         N_CHANNELS,
         p.fs
     );
-    println!(
+    outln!(
         "  播放前记得过 gate：khaen-sound play {}",
         wav_path.display()
     );
     if rep.digital_peak_dbfs > PLAY_PEAK_CAP_DBFS {
-        println!(
+        outln!(
             "  ⚠ 注意：本文件数字峰值 {:.1} dBFS 高于 khaen-sound play 的 {:.0} dBFS 电平上限，\n    play 会直接拒绝（gate 里的 MAX_PEAK_DBFS）。要能播就得用 --digital-limit-dbfs {:.0} 重新生成，\n    或由 lead 决定这条上限是否适用于 allsum 测试。",
             rep.digital_peak_dbfs, PLAY_PEAK_CAP_DBFS, PLAY_PEAK_CAP_DBFS
         );
@@ -2504,7 +2545,7 @@ fn cmd_stim_allsum(data_dir: &Path, rest: &[String]) -> Result<i32> {
     );
     report::write_version_json(&vdir, &v)?;
     io::write_text(vdir.join("report.md"), &report::report_md(&v))?;
-    println!("  已记入 {}", vdir.join("version.json").display());
+    outln!("  已记入 {}", vdir.join("version.json").display());
     Ok(if rep.clipped { 5 } else { 0 })
 }
 
@@ -2917,7 +2958,7 @@ fn find_sweep(data_dir: &Path, rest: &[String]) -> Result<Vec<f64>> {
 
 fn cmd_plant(data_dir: &Path, rest: &[String]) -> Result<i32> {
     if rest.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{}", plant_usage());
+        outln!("{}", plant_usage());
         return Ok(0);
     }
     let Some(wav) = opt(rest, "--wav") else {
@@ -2935,9 +2976,7 @@ fn cmd_plant(data_dir: &Path, rest: &[String]) -> Result<i32> {
     if let Some(spec) = opt(rest, "--single-lane") {
         let k = parse_single_lane(spec)?;
         if opt(rest, "--offsets").is_some() {
-            println!(
-                "提示：--single-lane 时 --offsets 不参与（一路一文件的录音只有 0 s 起的一段）"
-            );
+            outln!("提示：--single-lane 时 --offsets 不参与（一路一文件的录音只有 0 s 起的一段）");
         }
         let offset_s = plant_measure_offset(data_dir, rest);
         return plant_single_lane(data_dir, &wav, tag, &sweep, &p, k, offset_s);
@@ -2960,39 +2999,50 @@ fn cmd_plant(data_dir: &Path, rest: &[String]) -> Result<i32> {
     let out = data_dir.join("plants").join(tag);
     io::ensure_dir(&out)?;
     let mut plant_refs = Vec::new();
-    println!(
+    outln!(
         "lab plant tag={} 布局=一份录音 5 段分列（不出声，只解析已有录音）",
         tag
     );
-    println!(
+    outln!(
         "  录音 {}（IR {} 点 @{:.0} Hz，麦克风峰值 {:.1} dBFS）",
         wav.display(),
         m.ir_len,
         p.fs,
         m.mic_peak_db
     );
-    println!(
+    outln!(
         "  反卷积带 {:.0}-{:.0} Hz，带通 {:.0}-{:.0} Hz（FIR {}），段长 {}，PRE {} 采样",
-        DECONV_BAND.0, DECONV_BAND.1, PLANT_BAND.0, PLANT_BAND.1, FIR_TAPS, p.seg, pre
+        DECONV_BAND.0,
+        DECONV_BAND.1,
+        PLANT_BAND.0,
+        PLANT_BAND.1,
+        FIR_TAPS,
+        p.seg,
+        pre
     );
-    println!(
+    outln!(
         "  驱动标度：按参考 sweep 峰值折算；新 stim 每个文件按目标通道归一（stim.json 的 scale 段有 g_k / target_peak_dbfs / global_peak_dbfs）。旧 stim 的 plant 带未知逐路标度，需用新 stim 重测（不事后猜系数重标定）"
     );
-    println!(
+    outln!(
         "  共同时基：第一段直达声 {:.1} ms，基准 base = {} 采样",
         m.first_peak as f64 * 1e3 / p.fs,
         m.base
     );
-    println!();
-    println!(
+    outln!();
+    outln!(
         "{:<5} {:>4} {:>10} {:>10} {:>12} {:>12}",
-        "lane", "ch", "起点s", "起振ms", "带内dBFS", "文件"
+        "lane",
+        "ch",
+        "起点s",
+        "起振ms",
+        "带内dBFS",
+        "文件"
     );
     for (k, seg) in m.segs.iter().enumerate() {
         let name = format!("plant_{}.f64", k);
         io::write_f64(out.join(&name), seg)?;
         plant_refs.push(report::file_ref(&out.join(&name), &name));
-        println!(
+        outln!(
             "{:<5} {:>4} {:>10.2} {:>10.1} {:>12.2} {:>12}",
             k,
             LANE_PHYS[k],
@@ -3005,12 +3055,12 @@ fn cmd_plant(data_dir: &Path, rest: &[String]) -> Result<i32> {
     // 段电平散布太大 = 布局不符的强信号（同一房间/同一电平的正常五段不会差 40 dB）。
     if let Some((lo, hi, spread)) = level_spread_db(&m.levels_db) {
         if spread > LEVEL_SPREAD_WARN_DB {
-            println!();
-            println!(
+            outln!();
+            outln!(
                 "⚠ 段电平散布 {:.1} dB（最强 lane {} / 最弱 lane {}）：最弱段基本是静音或尾巴，布局很可能不符。",
                 spread, hi, lo
             );
-            println!(
+            outln!(
                 "  T351 之后 lab stim 是一路一个文件（每文件只含 0 s 起一段），这种录音请改用 --single-lane <lane>。"
             );
         }
@@ -3045,9 +3095,9 @@ fn cmd_plant(data_dir: &Path, rest: &[String]) -> Result<i32> {
         out.join("measure.json"),
         &serde_json::to_string_pretty(&meta)?,
     )?;
-    println!();
-    println!("已写 {} 个 plant 到 {}", m.segs.len(), out.display());
-    println!(
+    outln!();
+    outln!("已写 {} 个 plant 到 {}", m.segs.len(), out.display());
+    outln!(
         "下一步：khaen-sound lab design --version <id> --plants {}",
         out.display()
     );
@@ -3099,36 +3149,47 @@ fn plant_single_lane(
     });
     let meta = upsert_lane_measure(&out, tag, p, pre, &sweep_sha256(sweep), run)?;
 
-    println!(
+    outln!(
         "lab plant tag={} 布局=一路一文件（单段自 0 s；不出声，只解析已有录音）",
         tag
     );
-    println!(
+    outln!(
         "  录音 {}（IR {} 点 @{:.0} Hz，麦克风峰值 {:.1} dBFS）",
         wav.display(),
         m.ir_len,
         p.fs,
         m.mic_peak_db
     );
-    println!(
+    outln!(
         "  反卷积带 {:.0}-{:.0} Hz，带通 {:.0}-{:.0} Hz（FIR {}），段长 {}，PRE {} 采样",
-        DECONV_BAND.0, DECONV_BAND.1, PLANT_BAND.0, PLANT_BAND.1, FIR_TAPS, p.seg, pre
+        DECONV_BAND.0,
+        DECONV_BAND.1,
+        PLANT_BAND.0,
+        PLANT_BAND.1,
+        FIR_TAPS,
+        p.seg,
+        pre
     );
-    println!(
+    outln!(
         "  驱动标度：按参考 sweep 峰值折算；新 stim 每个文件按目标通道归一（stim.json 的 scale 段有 g_k / target_peak_dbfs / global_peak_dbfs）。旧 stim 的 plant 带未知逐路标度，需用新 stim 重测（不事后猜系数重标定）"
     );
-    println!(
+    outln!(
         "  共同时基：直达声 {:.1} ms，基准 base = {} 采样；本录音只认测量段（文件内 {:.2} s 起）的一段",
         m.first_peak as f64 * 1e3 / p.fs,
         m.base,
         measure_offset_s
     );
-    println!();
-    println!(
+    outln!();
+    outln!(
         "{:<5} {:>4} {:>10} {:>10} {:>12} {:>12}",
-        "lane", "ch", "起点s", "起振ms", "带内dBFS", "文件"
+        "lane",
+        "ch",
+        "起点s",
+        "起振ms",
+        "带内dBFS",
+        "文件"
     );
-    println!(
+    outln!(
         "{:<5} {:>4} {:>10.2} {:>10.1} {:>12.2} {:>12}",
         k,
         LANE_PHYS[k],
@@ -3153,23 +3214,23 @@ fn plant_single_lane(
                 .collect()
         })
         .unwrap_or_default();
-    println!();
-    println!("已写 {} 到 {}", name, out.display());
+    outln!();
+    outln!("已写 {} 到 {}", name, out.display());
     if missing.is_empty() {
-        println!("5 路已齐（lane {:?}）", ready);
-        println!(
+        outln!("5 路已齐（lane {:?}）", ready);
+        outln!(
             "下一步：khaen-sound lab design --version <id> --plants {}",
             out.display()
         );
     } else {
-        println!(
+        outln!(
             "已就绪 lane {:?}（{}/{}）；还缺 lane {:?}",
             ready,
             ready.len(),
             LANE_PHYS.len(),
             missing
         );
-        println!(
+        outln!(
             "一路一文件布局要 5 次运行（同一 --tag 目录、每次 --single-lane <lane>）才凑得齐 plant_0..4.f64"
         );
     }
@@ -3270,18 +3331,19 @@ fn cmd_verify(data_dir: &Path, rest: &[String]) -> Result<i32> {
         pre,
     )?;
 
-    println!("lab verify 版本 {}（不出声，只解析已有录音）", id);
-    println!("  录音 {}", wav.display());
-    println!(
+    outln!("lab verify 版本 {}（不出声，只解析已有录音）", id);
+    outln!("  录音 {}", wav.display());
+    outln!(
         "  实测时基：第一段直达声 {:.1} ms，base = {} 采样",
         m.first_peak as f64 * 1e3 / p.fs,
         m.base
     );
-    println!(
+    outln!(
         "  评价带 {:.0}-{:.0} Hz；预测与实测各自按峰值对齐后再比（两边时基可能差一个前视延迟）",
-        band.0, band.1
+        band.0,
+        band.1
     );
-    println!();
+    outln!();
 
     let mut rows: Vec<(usize, usize, f64, f64, f64, f64, bool)> = Vec::new();
     let mut rowsv: Vec<Value> = Vec::new();
@@ -3314,7 +3376,7 @@ fn cmd_verify(data_dir: &Path, rest: &[String]) -> Result<i32> {
             (true, "预测成立")
         };
         all_ok &= ok;
-        println!(
+        outln!(
             "  lane {} ch{}: 峰值 实测 {:5} / 预测 {:5}，起伏 预测 {:6.2} -> 实测 {:6.2} dB（Δ {:+.2}），EDC50 预测 {:7.2} -> 实测 {:7.2} dB（Δ {:+.2}）  {}",
             k,
             LANE_PHYS[k],
@@ -3348,11 +3410,11 @@ fn cmd_verify(data_dir: &Path, rest: &[String]) -> Result<i32> {
     }
 
     let table = report::verify_table(&rows);
-    println!();
-    print!("{}", table);
-    println!();
-    println!("（判定：实测与预测各自峰值对齐后比较；起伏容差 {:.1} dB、EDC50 容差 {:.1} dB，且实测不得比不处理更差）", tol, tol);
-    println!("结论：{}", if all_ok { "PASS" } else { "FAIL" });
+    outln!();
+    out!("{}", table);
+    outln!();
+    outln!("（判定：实测与预测各自峰值对齐后比较；起伏容差 {:.1} dB、EDC50 容差 {:.1} dB，且实测不得比不处理更差）", tol, tol);
+    outln!("结论：{}", if all_ok { "PASS" } else { "FAIL" });
 
     let verify = json!({
         "wav": wav.display().to_string(),
@@ -3365,7 +3427,7 @@ fn cmd_verify(data_dir: &Path, rest: &[String]) -> Result<i32> {
     v["verify"] = verify;
     report::write_version_json(&vdir, &v)?;
     io::write_text(vdir.join("report.md"), &report::report_md(&v))?;
-    println!("\n已写回 {}", vdir.join("report.md").display());
+    outln!("\n已写回 {}", vdir.join("report.md").display());
     Ok(if all_ok { 0 } else { 4 })
 }
 
@@ -3381,14 +3443,14 @@ fn cmd_compare(data_dir: &Path, rest: &[String]) -> Result<i32> {
     let b = report::read_version_json(&report::version_dir(data_dir, pos[1]))
         .with_context(|| format!("读不到版本 {}", pos[1]))?;
     let table = report::compare_table(&a, &b);
-    print!("{}", table);
+    out!("{}", table);
     let out = data_dir.join(format!(
         "compare_{}_vs_{}.md",
         pos[0].replace('/', "_"),
         pos[1].replace('/', "_")
     ));
     io::write_text(&out, &format!("# {} vs {}\n\n{}\n", pos[0], pos[1], table))?;
-    println!("\n已写 {}", out.display());
+    outln!("\n已写 {}", out.display());
     Ok(0)
 }
 

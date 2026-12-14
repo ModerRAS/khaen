@@ -1033,7 +1033,7 @@ mod model_error_tests {
     }
 
     fn print_report(tag: &str, rep: &ModelErrReport) {
-        println!(
+        outln!(
             "== {tag}：对齐偏移 {:+.0} 样本（{:+.2} ms）粗相关 {:.3} 次峰/主峰 {:.3}；g = {:+.2} dB / {:+.1}°；本底 {:?} {} 帧",
             rep.lag_samples,
             rep.lag_ms,
@@ -1045,7 +1045,7 @@ mod model_error_tests {
             rep.noise_frames
         );
         for r in &rep.rows {
-            println!(
+            outln!(
                 "  {:>6.1} Hz  实测 {:>8.2}  本底 {:>8.2}  SNR {:>6.1} dB  增益误差 {:>+7.2} dB  相位误差 {:>+7.2}°  相干 {:.2}  可用 {}",
                 r.center_hz,
                 r.level_db,
@@ -1073,7 +1073,7 @@ mod model_error_tests {
         let s = synth(37, -12.0, Some(10.0));
         let rep = model_error(&s.drives, &s.plants, &s.rec, &ModelErrConfig::default());
         print_report("失真组（×-12 dB，+37 样本，63 Hz 带 SNR 10 dB）", &rep);
-        println!(
+        outln!(
             "  预测峰值 {:.3}，录音峰值 {:.3}",
             s.pred.iter().fold(0.0f64, |a, v| a.max(v.abs())),
             s.rec.iter().fold(0.0f64, |a, v| a.max(v.abs()))
