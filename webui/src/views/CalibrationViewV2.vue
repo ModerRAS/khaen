@@ -258,12 +258,25 @@ const subBandNote = computed(() => {
   return note === null ? null : t(note.key, note.params ?? {})
 })
 
+/**
+ * 「先填通道」类原因（闭环/带限/逐通道电平都需要通道）：
+ * T380 起闭环与低音炮带限**默认开**，而通道框默认是空的 —— 这时按钮本来就该禁用
+ * （后台不接受没有通道的闭环），但用户一格都还没填就先红一行错误没有意义，也会把
+ * 「开始测量」挤出手机首屏。所以通道框还空着时不出错，改用下面的 targetHint 一句说明。
+ */
+const NEEDS_CHANNELS_KEYS = [
+  'calibV3.step1.targetNeedsChannels',
+  'calibV3.step1.bandNeedsChannels',
+  'calibV3.step1.levelNeedsChannels'
+]
+
 /** 第 1 步新控件的本地校验（表单已禁用按钮，这里给一句人话说明为什么）。 */
 const measureInputError = computed<string | null>(() => {
   const check = measureCheck.value
   if (check.ok) return null
   // 可闻授权有单独一行提示，不重复。
   if (check.reasonKey === 'calibV3.step1.audibleRequired') return null
+  if (state.channelsText.trim().length === 0 && NEEDS_CHANNELS_KEYS.includes(check.reasonKey)) return null
   return t(check.reasonKey)
 })
 
@@ -732,7 +745,10 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
             :disabled="levelMode !== 'manual'"
             @input="onLevelInput"
           />
-          <span v-if="levelMode === 'target'" class="k-small k-dim">{{ t('calibV3.step1.levelAutoByTarget') }}</span>
+          <!-- 默认闭环（T380）下电平框常驻禁用，这条说明也常驻；手机上它会把「开始测量」
+               挤出首屏（acceptance-v2 的 [accept-calib-mobile] 硬判据），所以窄屏隐藏，
+               宽屏保留 —— 手机上的等价说明在下面那句 targetHint 里。 -->
+          <span v-if="levelMode === 'target'" class="k-small k-dim c3-level-note">{{ t('calibV3.step1.levelAutoByTarget') }}</span>
           <span v-else-if="levelMode === 'channelLevels'" class="k-small k-dim">{{ t('calibV3.step1.levelAutoByChannels') }}</span>
         </label>
         <label class="c3-field">
@@ -1842,6 +1858,14 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
 .c3-panel select:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+
+/* 默认闭环下「电平」框常驻禁用，说明行也常驻；窄屏隐藏它，把首屏留给「开始测量」
+ * （等价说明在 .c3-target-hint 那一句里，acceptance-v2 的 [accept-calib-mobile] 判据）。 */
+@media (max-width: 767px) {
+  .c3-level-note {
+    display: none;
+  }
 }
 
 .c3-target-spl {

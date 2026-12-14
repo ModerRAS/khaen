@@ -324,15 +324,33 @@ const CASES: CaseSpec[] = [
   {
     id: 'calibration-measure',
     page: '/calibration',
-    control: '第 1 步开始测量（POST /api/calibration/jobs single_point_measure，audible:true）',
+    control: '第 1 步开始测量（POST /api/calibration/jobs single_point_measure，默认闭环：audible:true + target_spl_db:80）',
     required: true,
     run: async (page) => {
       const audible = page.locator('.c3-audible')
       if ((await audible.count()) === 0) throw new Error('CONTROL_DISABLED: 新校准页没有出声授权勾选项')
       await audible.check({ timeout: 5000 })
+      // T380：第 1 步默认闭环（目标 80 dB SPL），闭环按通道逐个配平 —— 没有「通道」按钮就该禁用
+      // （那是新默认的正确行为，不是接线断了）。通道从后台 /groups 派生结果取，不写死通道号。
+      const groupsResponse = await page.request.get(BASE_URL + '/api/calibration/groups')
+      if (!groupsResponse.ok()) {
+        throw new Error('CONTROL_DISABLED: GET /api/calibration/groups HTTP ' + groupsResponse.status())
+      }
+      const groupsBody = (await groupsResponse.json()) as { groups?: Array<{ channels?: number[] }> }
+      const measured = new Set<number>()
+      for (const group of groupsBody.groups ?? []) for (const channel of group.channels ?? []) measured.add(channel)
+      const channels = [...measured].sort((left, right) => left - right)
+      if (channels.length === 0) {
+        throw new Error('CONTROL_DISABLED: 后台 /groups 没有派生通道，默认闭环无处可配平')
+      }
+      await page.locator('.c3-channels').fill(channels.join(','))
       const start = page.locator('.c3-start')
       await start.waitFor({ state: 'visible', timeout: 8000 })
-      if (await start.isDisabled()) throw new Error('CONTROL_DISABLED: 开始测量按钮在出声授权后仍被禁用')
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        if (!(await start.isDisabled())) break
+        await page.waitForTimeout(250)
+      }
+      if (await start.isDisabled()) throw new Error('CONTROL_DISABLED: 填好通道与出声授权后开始测量按钮仍被禁用')
       await start.click({ timeout: 5000 })
     },
     // 写后真实回读：job 列表 total 必须 >= 1（创建回执被 daemon 接受并落盘）。

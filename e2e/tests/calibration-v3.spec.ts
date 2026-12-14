@@ -76,11 +76,29 @@ for (const viewportId of VIEWPORT_IDS) {
       audits.step1 = step1
       failures.push(...step1.failures.map((item) => '[step1:' + item.kind + '] ' + item.detail))
 
-      const startDisabledBefore = await page.locator('.c3-start').isDisabled()
+      const startButton = page.locator('.c3-start')
+      const startDisabledBefore = await startButton.isDisabled()
       if (!startDisabledBefore) failures.push('[step1] 开始按钮在未勾选出声授权时未禁用（会发出静默测量请求）')
       await page.locator('.c3-audible').check()
-      const startDisabledAfter = await page.locator('.c3-start').isDisabled()
-      if (startDisabledAfter) failures.push('[step1] 勾选出声授权后开始按钮仍禁用')
+      // T380：第 1 步默认闭环（目标 80 dB SPL + 低音炮带限）。闭环要逐通道配平，
+      // 没有「通道」后台一定 400，所以按钮这时必须仍禁用 —— 这是如实禁用，不是接线断了。
+      if (!(await startButton.isDisabled())) {
+        failures.push('[step1] 默认闭环下没填「通道」时开始按钮不该可点（会发一个注定 400 的请求）')
+      }
+      const groupChannels = await page.evaluate(async () => {
+        const response = await fetch('/api/calibration/groups', { credentials: 'include' })
+        if (!response.ok) return [] as number[]
+        const payload = (await response.json()) as { groups?: Array<{ channels?: number[] }> }
+        const seen = new Set<number>()
+        for (const group of payload.groups ?? []) for (const channel of group.channels ?? []) seen.add(channel)
+        return [...seen].sort((left, right) => left - right)
+      })
+      if (groupChannels.length === 0) {
+        failures.push('[step1] 后台 /groups 没有派生通道：默认闭环无处可配平（页面会一直禁用开始按钮）')
+      } else {
+        await page.locator('.c3-channels').fill(groupChannels.join(','))
+        if (await startButton.isDisabled()) failures.push('[step1] 勾选出声授权并填好通道后开始按钮仍禁用')
+      }
 
       // ---- 第 2 步 ----
       await page.locator('.c3-step[data-step="2"]').click()

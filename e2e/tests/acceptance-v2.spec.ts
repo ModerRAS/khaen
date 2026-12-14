@@ -232,6 +232,22 @@ async function openCalibrationWithMock(page: Page, options: Parameters<typeof in
   return mock
 }
 
+/**
+ * 某组的通道列表，**从后台 GET /api/calibration/groups 取**。
+ *
+ * 为什么不能写死通道号：低音炮通道取决于布局（契约 mock 里 sub=[3]，真机 5.1 里是 7），
+ * 写死就等于把断言绑在夹具上 —— 换布局/换夹具时用例照样绿，但页面可能压根没落在 sub 组上。
+ * 页面 fetch 走同源请求，所以契约 mock 的 page.route 一样会命中。
+ */
+async function backendGroupChannels(page: Page, groupId: string): Promise<number[]> {
+  const payload = (await page.evaluate(async () => {
+    const response = await fetch('/api/calibration/groups', { credentials: 'include' })
+    return response.ok ? await response.json() : null
+  })) as { groups?: Array<{ id?: string; channels?: number[] }> } | null
+  const group = payload?.groups?.find((entry) => entry.id === groupId)
+  return (group?.channels ?? []).slice().sort((left, right) => left - right)
+}
+
 test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 → 求解 → 对比应用/回滚', async ({ page }) => {
   test.setTimeout(300_000)
   const capture: ConsoleCapture = { js: [], network: [] }
@@ -245,10 +261,20 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
   // 未勾可闻授权时开始按钮必须禁用（不出声的硬门）
   const startButton = page.locator('.c3-start')
   await expect(startButton).toBeDisabled()
+  // T380：第 1 步默认就是闭环 —— 目标声压 80 dB SPL（用户要求峰值不超过 80）+ 低音炮低频扫频。
+  await expect(page.locator('.c3-target-toggle'), '默认必须勾上「自动配平」').toBeChecked()
+  await expect(page.locator('.c3-target-spl')).toHaveValue('80')
   await page.locator('.c3-audible').check()
+  // 闭环要逐通道配平：还没填「通道」时按钮仍禁用（后台不接受没有通道的闭环，页面如实禁用）。
+  await expect(startButton).toBeDisabled()
+  // 通道全部来自后台 /groups：front 组 + sub 组（低音炮通道号不写死，随布局变）。
+  const subChannels = await backendGroupChannels(page, 'sub')
+  const frontChannels = await backendGroupChannels(page, 'front')
+  expect(subChannels.length, '后台 /groups 必须派生 sub 组（带限要落在它上面）').toBeGreaterThan(0)
+  expect(frontChannels.length, '后台 /groups 必须派生 front 组').toBeGreaterThan(0)
+  const measuredChannels = [...new Set([...frontChannels, ...subChannels])].sort((left, right) => left - right)
+  await page.locator('.c3-channels').fill(measuredChannels.join(','))
   await expect(startButton).toBeEnabled()
-  await page.locator('.c3-channels').fill('0,1,2')
-  await page.locator('.c3-level').fill('-24')
   await startButton.click()
 
   // 进度条来自 job.progress（running 阶段 0.4 → 40%）
@@ -265,8 +291,18 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
 
   const createCall = mock.callsTo('/api/calibration/jobs').find((call) => call.method === 'POST')
   expect(createCall, '测量应 POST /api/calibration/jobs').toBeTruthy()
-  expect(createCall?.body).toContain('"kind":"single_point_measure"')
-  expect(createCall?.body).toContain('"audible":true')
+  const createBody = JSON.parse(createCall?.body ?? '{}') as { kind?: string; inputs?: Record<string, unknown> }
+  expect(createBody.kind).toBe('single_point_measure')
+  const measureInputs = createBody.inputs ?? {}
+  expect(measureInputs.audible, '测量必须是显式 audible:true（不出声的静默测量不收）').toBe(true)
+  // T380 默认闭环：发目标声压，绝不能再发旧的固定电平（两个来源同时给会打架）。
+  expect(measureInputs.target_spl_db, '默认闭环：目标 80 dB SPL').toBe(80)
+  expect('level_dbfs' in measureInputs, '闭环时不许再带旧的 level_dbfs').toBe(false)
+  expect(measureInputs.channels, '闭环要对本次每个通道逐个配平').toEqual(measuredChannels)
+  // 低音炮带限必须落在后台 /groups 的 sub 组通道上（20–200 Hz），通道号来自后端而不是写死。
+  expect(measureInputs.bands, '低音炮默认带限：落在 sub 组通道上').toEqual(
+    subChannels.map((channel) => ({ channel, start_hz: 20, end_hz: 200 }))
+  )
 
   // ---------- 第 2 步：按组目标曲线 ----------
   await page.locator('.c3-step[data-step="2"]').click()
@@ -352,6 +388,54 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
   expect(capture.js, '四步链路 JS 异常').toEqual([])
 })
 
+/**
+ * 回归：显式**取消**默认勾上的「自动配平」后，必须回到旧的固定电平路径（level_dbfs，不带 target_spl_db）。
+ *
+ * 为什么留这条：默认闭环是 T380 的新默认，但旧路径不能被拆掉 —— 已经有电平预算/手动校准习惯的
+ * 用户要能显式退回；这条用例保证「取消勾选」这条路真的还通（而不是默认改了、旧路径悄悄死掉）。
+ */
+test('[accept-calib-legacy-level] 取消「自动配平」后回到旧的固定电平请求（带 level_dbfs）', async ({ page }) => {
+  test.setTimeout(180_000)
+  const capture: ConsoleCapture = { js: [], network: [] }
+  attachConsole(page, capture)
+  await login(page)
+  const mock = await openCalibrationWithMock(page)
+
+  await page.locator('.c3-audible').check()
+  const subChannels = await backendGroupChannels(page, 'sub')
+  const frontChannels = await backendGroupChannels(page, 'front')
+  // 只测非 sub 通道：这样带限（默认开）与本次通道没有交集，请求里不该出现 bands。
+  const nonSubChannels = frontChannels.filter((channel) => !subChannels.includes(channel))
+  expect(nonSubChannels.length, 'front 组里必须有非 sub 通道').toBeGreaterThan(0)
+  await page.locator('.c3-channels').fill(nonSubChannels.join(','))
+  // 显式取消默认勾上的「自动配平」→ 电平框回到可编辑（旧路径）。
+  await page.locator('.c3-target-toggle').uncheck()
+  await expect(page.locator('.c3-level')).toBeEnabled()
+  await page.locator('.c3-level').fill('-24')
+  const startButton = page.locator('.c3-start')
+  await expect(startButton).toBeEnabled()
+  await startButton.click()
+  await expect(page.locator('.c3-progress')).toBeVisible({ timeout: 30_000 })
+
+  const createCall = mock.callsTo('/api/calibration/jobs').find((call) => call.method === 'POST')
+  expect(createCall, '测量应 POST /api/calibration/jobs').toBeTruthy()
+  const createBody = JSON.parse(createCall?.body ?? '{}') as { kind?: string; inputs?: Record<string, unknown> }
+  expect(createBody.kind).toBe('single_point_measure')
+  const inputs = createBody.inputs ?? {}
+  expect(inputs.audible).toBe(true)
+  expect(inputs.level_dbfs, '取消自动配平后按旧路径发固定电平').toBe(-24)
+  expect('target_spl_db' in inputs, '取消自动配平后不许再发目标声压').toBe(false)
+  expect('bands' in inputs, '本次通道里没有低音炮通道 → 不发带限').toBe(false)
+  expect(inputs.channels).toEqual(nonSubChannels)
+
+  writeJson('calib-legacy-level.json', {
+    generatedAt: new Date().toISOString(),
+    inputs,
+    consoleErrors: capture.js
+  })
+  expect(capture.js, '旧电平路径 JS 异常').toEqual([])
+})
+
 test('[accept-calib-failure] 失败路径显示 daemon 的 code + message 原文', async ({ page }) => {
   test.setTimeout(300_000)
   const capture: ConsoleCapture = { js: [], network: [] }
@@ -361,7 +445,14 @@ test('[accept-calib-failure] 失败路径显示 daemon 的 code + message 原文
   // ---- 测量 job 失败：E_CAL_TIMEOUT
   const failed = await openCalibrationWithMock(page, { measureOutcome: 'failed' })
   await page.locator('.c3-audible').check()
-  await page.locator('.c3-start').click()
+  // T380 默认闭环：没有「通道」时开始按钮禁用，先按后台 /groups 派生出的通道填上。
+  const failedSubChannels = await backendGroupChannels(page, 'sub')
+  const failedFrontChannels = await backendGroupChannels(page, 'front')
+  const failedChannels = [...new Set([...failedFrontChannels, ...failedSubChannels])].sort((left, right) => left - right)
+  await page.locator('.c3-channels').fill(failedChannels.join(','))
+  const failedStart = page.locator('.c3-start')
+  await expect(failedStart).toBeEnabled()
+  await failedStart.click()
   await expect(page.locator('.c3-error').filter({ hasText: 'E_CAL_TIMEOUT' })).toBeVisible({ timeout: 60_000 })
   await expect(page.locator('.c3-error').filter({ hasText: 'sweep capture did not finish' })).toBeVisible()
   void failed
@@ -443,6 +534,8 @@ test('[accept-calib-mobile] 校准四步在 412×915 / 360×880 可用', async (
     await settle(page)
     const startBox = await page.locator('.c3-start').boundingBox()
     expect(startBox, '开始测量按钮必须可见').not.toBeNull()
+    // 量化证据：默认闭环（T380）后首屏还剩多少余量（写进日志，便于下次改动对比）。
+    console.log('[accept-calib-mobile] ' + viewport.id + ' start.y=' + Math.round(startBox!.y) + ' viewport.h=' + viewport.height)
     expect(startBox!.y, '开始测量按钮不能掉出首屏（' + viewport.id + '）').toBeLessThan(viewport.height)
     await mock.close()
   }

@@ -252,6 +252,52 @@ test('buildMeasureRequest refuses silent measurements and invalid inputs locally
   assert.deepEqual(minimal, { ok: true, request: { kind: 'single_point_measure', inputs: { audible: true } } })
 })
 
+/**
+ * T380：默认改为闭环。
+ *
+ * 背景（2026-12-14 真机实测）：同一 -24 dBFS 扫频各声道峰值 93 / 98–101 / 107.9 dB SPL，
+ * 用户要求校准声压不得超过 80 dB SPL —— 默认按固定 -24 dBFS 放就违反要求，所以页面默认
+ * 勾上「按目标声压自动配平」（80 dB SPL，从 -60 dBFS 探针逐轮往上调）+ 低音炮低频扫频。
+ * 这条用例钉住：默认状态的测量请求就是闭环形状（带 target_spl_db / bands，不带 level_dbfs）。
+ */
+test('默认状态 = 闭环：目标 80 dB SPL + 低音炮带限，请求不带旧的 level_dbfs', () => {
+  const state = createInitialCalibV3State()
+  assert.equal(state.targetSplEnabled, true, '默认必须按目标声压自动配平')
+  assert.equal(state.targetSplText, '80', '默认目标 = 用户要求的 80 dB SPL 上限')
+  assert.equal(state.subBandEnabled, true, '低音炮默认用低频扫频（全带宽在真机上测不到）')
+  // 其它字段默认保持：探针留空（走后端缺省 1 s × 1 遍）、逐通道电平留空、旧电平留空。
+  assert.equal(state.probeSecondsText, '')
+  assert.equal(state.probeRepeatsText, '')
+  assert.deepEqual(state.channelLevelsText, {})
+  assert.equal(state.levelText, '')
+  assert.equal(state.channelsText, '')
+
+  state.audible = true
+  state.channelsText = '0,1,3'
+  const check = buildMeasureRequest({ ...state, subChannels: [3] })
+  assert.deepEqual(check, {
+    ok: true,
+    request: {
+      kind: 'single_point_measure',
+      inputs: {
+        audible: true,
+        project: 'default',
+        channels: [0, 1, 3],
+        target_spl_db: 80,
+        bands: [{ channel: 3, start_hz: 20, end_hz: 200 }]
+      }
+    }
+  })
+  assert.equal('level_dbfs' in (check as { request: { inputs: object } }).request.inputs, false)
+
+  // 显式取消勾选「自动配平」才回到旧固定电平路径（回归路径必须留着）。
+  const legacy = buildMeasureRequest({ ...state, targetSplEnabled: false, subBandEnabled: false, levelText: '-24' })
+  assert.deepEqual(legacy, {
+    ok: true,
+    request: { kind: 'single_point_measure', inputs: { audible: true, project: 'default', channels: [0, 1, 3], level_dbfs: -24 } }
+  })
+})
+
 test('loadGroups stores backend groups and picks the all group; unavailable stays unavailable', async () => {
   const state = createInitialCalibV3State()
   const { controller } = makeController(state, { getGroups: async () => groups() })
@@ -368,6 +414,8 @@ test('measurement polling shows real backend progress and loads report.json on s
 test('measurement failure keeps daemon code/message and create not_wired is surfaced', async () => {
   const state = createInitialCalibV3State()
   state.audible = true
+  // T380 默认闭环，闭环按通道逐个配平：不填通道本地就拦住了（走不到 daemon 失败路径）。
+  state.channelsText = '0,1'
   const failed = job({ status: 'failed', progress: 1, error: { code: 'E_MEASURE_TOOL', message: 'systemctl stop khaen-rt-host cannot be executed: program not found' } })
   const { controller } = makeController(state, {
     createMeasureJob: async () => ({ job_id: 'job-0002', location: null, status: 'queued' }),
@@ -381,6 +429,7 @@ test('measurement failure keeps daemon code/message and create not_wired is surf
 
   const blocked = createInitialCalibV3State()
   blocked.audible = true
+  blocked.channelsText = '0,1'
   const notWired = new ApiError({
     status: 503,
     code: 'not_wired',

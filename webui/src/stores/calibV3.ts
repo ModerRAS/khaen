@@ -193,13 +193,19 @@ export interface CalibV3State {
   channelsText: string
   levelText: string
   /**
-   * 按目标声压自动配平（T377）。**默认关**：关着的时候请求与旧版逐字一致
-   * （既有 E2E 与旧 daemon 都按「不闭环」跑），打开才把 `target_spl_db` 发给后端。
+   * 按目标声压自动配平（T377）。**默认开**（T380）：
+   * 2026-12-14 真机实测同一 -24 dBFS 扫频的峰值是 93 / 98–101 / 107.9 dB SPL，而用户要求的
+   * 校准声压不得超过 80 dB SPL —— 默认按 -24 dBFS 放就是直接违反该要求，所以默认从很低的
+   * 探针电平逐轮往上调；用户显式取消勾选才回到旧的固定电平路径。
    */
   targetSplEnabled: boolean
   /** 目标声压草稿文本（默认 80，用户要求峰值不超过 80 dB SPL）。 */
   targetSplText: string
-  /** 低音炮用低频扫频（只对后端派生出的 sub 组通道生效，其它组不默认带限）。 */
+  /**
+   * 低音炮用低频扫频（只对后端派生出的 sub 组通道生效，其它组不默认带限）。
+   * **默认开**（T380）：真机上低音炮用全带宽扫频几乎测不到（20–200 Hz 之外全是噪声/invalid 样本），
+   * 默认开才符合实际；sub 组没派生出来或通道不含 sub 时不发 `bands`（页面会说明）。
+   */
   subBandEnabled: boolean
   /** 逐通道电平草稿（键 = 通道号）；空串 = 该通道不指定（走闭环/测量工具缺省）。 */
   channelLevelsText: Record<string, string>
@@ -228,9 +234,10 @@ export function createInitialCalibV3State(): CalibV3State {
     audible: false,
     channelsText: '',
     levelText: '',
-    targetSplEnabled: false,
+    // T380：默认闭环（目标 80 dB SPL）+ 低音炮默认低频扫频；其余字段保持原默认（探针/逐通道电平留空）。
+    targetSplEnabled: true,
     targetSplText: String(CALIB_V3_TARGET_SPL_DEFAULT_DB),
-    subBandEnabled: false,
+    subBandEnabled: true,
     channelLevelsText: {},
     probeSecondsText: '',
     probeRepeatsText: '',
@@ -331,7 +338,7 @@ export interface MeasureRequestInput {
   channelsText: string
   levelText: string
   sampleRate: number | null
-  /** 勾了「按目标声压自动配平」（默认关）。 */
+  /** 勾了「按目标声压自动配平」（默认开；显式取消才走旧固定电平路径）。 */
   targetSplEnabled?: boolean
   /** 目标声压草稿文本（dB SPL，60..=95）。 */
   targetSplText?: string
@@ -440,7 +447,10 @@ export function subBandEntries(
  *
  * T377 的加法字段之间有一条优先级，与 daemon 同口径：
  *   逐通道电平 `levels`（给了就不再搜索） > 目标声压 `target_spl_db`（闭环） > 旧 `level_dbfs`。
- * 三者都不给 + 没勾带限 = 请求与旧版**逐字一致**（既有 E2E 与旧 daemon 都还按这条走）。
+ *
+ * T380 起页面**默认勾上**闭环与低音炮带限，所以不动的默认请求就是
+ * `{audible, target_spl_db: 80, channels, bands}`（不带 `level_dbfs`）；
+ * 三者都不给 + 没勾带限仍是旧版**逐字一致**的请求，保留为显式取消勾选时的回归路径。
  */
 export function buildMeasureRequest(input: MeasureRequestInput): MeasureInputCheck {
   if (!input.audible) return { ok: false, reasonKey: 'calibV3.step1.audibleRequired' }

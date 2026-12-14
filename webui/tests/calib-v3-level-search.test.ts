@@ -102,7 +102,7 @@ test('buildMeasureRequest: 新字段一个都不填时，请求与旧版逐字�
       inputs: { audible: true, project: 'default', channels: [0, 1], level_dbfs: -24, sample_rate_hz: 48000 }
     }
   })
-  // 显式传空的新字段 = 同一条旧请求（默认关的两个开关也是空值）。
+  // 显式传空的新字段 = 同一条旧请求（T380 后页面上要显式**取消勾选**两个开关才回到这条路）。
   const explicitEmpty = buildMeasureRequest({
     audible: true,
     project: '',
