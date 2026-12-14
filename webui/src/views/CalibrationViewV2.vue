@@ -745,9 +745,10 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
             :disabled="levelMode !== 'manual'"
             @input="onLevelInput"
           />
-          <!-- 默认闭环（T380）下电平框常驻禁用，这条说明也常驻；手机上它会把「开始测量」
-               挤出首屏（acceptance-v2 的 [accept-calib-mobile] 硬判据），所以窄屏隐藏，
-               宽屏保留 —— 手机上的等价说明在下面那句 targetHint 里。 -->
+          <!-- T380: with the closed loop on by default this note is always rendered, and on a
+               phone it pushes the "start measurement" button out of the first screen (the hard
+               acceptance-v2 [accept-calib-mobile] criterion), so it is hidden on narrow screens
+               and kept on wide ones; the phone-equivalent note lives in targetHint below. -->
           <span v-if="levelMode === 'target'" class="k-small k-dim c3-level-note">{{ t('calibV3.step1.levelAutoByTarget') }}</span>
           <span v-else-if="levelMode === 'channelLevels'" class="k-small k-dim">{{ t('calibV3.step1.levelAutoByChannels') }}</span>
         </label>
