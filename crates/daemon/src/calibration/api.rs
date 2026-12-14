@@ -12,6 +12,7 @@
 //! | POST | /api/calibration/jobs/{id}/apply | 200 | prepare→commit（现有控制面）+ 回写 |
 //! | POST | /api/calibration/jobs/{id}/rollback | 200 | rollback→commit（现有控制面）+ 回写 |
 //! | GET | /api/calibration/jobs/{id}/artifacts/{name} | 200 | 白名单产物；按 manifest sha256 校验 |
+//! | POST | /api/model/calibration | 200 | **合并** apply：产物 JSON 或 `{"job":"job-00xx"}` → 模态 EQ 合并进 model（路由保留）；见 `model_artifact` |
 //! | GET/PUT | /api/calibration/wizard | 200 | 向导配置（wizard.json） |
 //! | GET | /api/calibration/wizard/state | 200 | 8 步向导状态（真实来源推导） |
 //! | POST | /api/calibration/wizard/apply | 200 | 内部转 job apply |
@@ -86,6 +87,12 @@ pub fn routes() -> Router<std::sync::Arc<DaemonState>> {
         .route(
             "/api/calibration/jobs/{job_id}/artifacts/{name}",
             get(download_artifact),
+        )
+        // T374：第 4 步 apply 的**合并**入口——把求解结果合并进 model（保留路由/低音管理），
+        // 与 raw 的 /jobs/{id}/apply（推 identity 路由的 plan.bin）是两条独立路径。
+        .route(
+            "/api/model/calibration",
+            post(super::model_artifact::model_calibration),
         )
         .route("/api/calibration/wizard", get(get_wizard).put(put_wizard))
         .route("/api/calibration/wizard/state", get(get_wizard_state))

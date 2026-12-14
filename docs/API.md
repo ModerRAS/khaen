@@ -275,6 +275,7 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
 | POST | `/api/calibration/jobs/{id}/cancel` | — | `{ok, job_id, status, state}`（状态字符串 `cancelled`；status/state 同源别名） |
 | POST | `/api/calibration/jobs/{id}/apply` | 旧单发 `{}` / 两阶段 `{stage:"prepare"}`、`{stage:"commit" 或 "abort", engine_token}`（stage 缺省 = 旧单发；未知字段 400；token 只能消费一次） | prepare 200 = 控制面 prepare 体 + 【加法】`{stage:"prepare", job_id, plan_sha256, previous_version, engine_token}`；commit 200 = `{stage:"commit", applied:true, job_id, applied_version, applied_block, graph_id, sha256, previous_version, readback, job, reasons}`；abort 200 = `{stage:"abort", aborted:true, job_id, plan_sha256, control}`；未知/已消费 token 409 `engine_token_invalid`；**kind `calibration_solve` 自 T38 起同一端点可用**（plan 在工程目录；下发前先与 `solution.json` / 工程 `manifest.sha256` / job 报告四方对账，不符 409 `E_SOLVE_PLAN_MISMATCH`，见 §7.3）；同一 job 已有应用回执再 apply → 409 `apply_already_applied`（details.receipt 给既有回执，不重复下发） |
 | POST | `/api/calibration/jobs/{id}/rollback` | 同 apply | 同 apply |
+| POST | `/api/model/calibration` | 产物 JSON（`khaen-delay-proposal/v1`，body 直接是产物本身）**或** `{"job":"job-00xx"}`（daemon 自己从该求解 job 的工程目录生成产物，推荐）；≤4 MiB | 200 `{ok:true, mode:"merged", graph_id, model_written:true, applied:{version, config_version, dac_channels, apply_at, latency, calibration, modal_eq, artifact}, model_before, model_routing, source?}`；详见 §7.6。**默认行为不变**：raw 的 `/jobs/{id}/apply` 一个字节都不动 |
 | GET | `/api/calibration/jobs/{id}/artifacts/{name}` | — | 二进制/JSON 产物（白名单 + manifest sha 重算，校验失败 400/404） |
 | GET/PUT | `/api/calibration/wizard` | 配置对象（PUT 为部分字段 patch） | GET `{ok, schema, config, defaults, saved, updated_at, reasons}`；PUT 同形 + 【加法】`set_fields`（daemon 实际写入字段；未知字段 400） |
 | POST | `/api/calibration/wizard/apply` | `{job_id?}`（缺省用 last_job_id） | **apply 回执**（与 `/jobs/{id}/apply` 旧单发同形：`{ok, applied:true, job_id, applied_version?, applied_block?, graph_id?, sha256?, snapshot, ack, readback, applied_at, job, reasons}`）；无可用 job 409 `no_applicable_job`，未接线 503 not_wired |
@@ -537,6 +538,7 @@ solve job 只给摘要）。本端点是**只读视图**：不测量、不求解
 | `channels[].stimulus_source.coverage_requirement` | 覆盖率要求的人读文案（含"要求来自哪条声明"） |
 | `channels[].stimulus_source.notes` | 该通道的回落说明（哪几个字段来自请求/缺省、pre 为什么不用再加 settle） |
 
+
 全局 `notes` 也会写：哪几条通道没有逐采集声明（回落）、哪几条通道的 `pre_seconds` 来自逐采集声明
 （已含 settle）、哪几条通道走带限相对口径。`sample_rate_hz` 记为 `capture`——它是采集自己的事实
 （索引里记录的就是 WAV 头采样率，分析从不重采样；与请求不一致直接 `E_ANALYSIS_RATE_MISMATCH`）。
@@ -556,6 +558,166 @@ solve job 只给摘要）。本端点是**只读视图**：不测量、不求解
 **声压/麦克风余量不变**：`spl_peak_db`/`spl_rms_db`/`mic_headroom_db` 与 `mic_headroom` 门
 （T370a）继续按**实际采集**算，绝不用声明电平去推（声明电平只影响参考扫频的幅度，IR 峰值归一化后
 被约掉，不参与过载判定）。
+
+### 7.6 第 4 步 apply 的**合并**路径（`POST /api/model/calibration`，T374，2026-12-14）
+
+#### 为什么需要它（真机实测缺口）
+
+四步链的第 3 步（求解）除了 `projects/<id>/solution/solution.json` 之外，还会写一份
+`projects/<id>/plan/plan.bin`：它由 `khaen_calibration::plan_compile::compile_peq_design` 生成，
+content / crossover / matrix / protection / routing **全部 identity**，只把 PEQ 加在测量过的通道上
+（"纯 PEQ 夹具"）。而设备上正在跑的方案是**从 model.json 编译出来的**（`startup_apply` +
+`model::compile`），里面有真正的路由与低音管理。
+
+2026-12-14 真机 `GET /api/status` 的 `readback.content.folds` 实测（8 lane，dst7 = 低音炮）：
+
+| src | dst | gain | 含义 |
+|---|---|---|---|
+| 0 | 0 | 1.0 | 前置左直达 |
+| 0 | 7 | 0.5012 | 前置左低频按 -6 dB 折进炮 |
+| 3 | 0 | 1.0 | LFE 进前置左 |
+| 3 | 7 | 1.0 | LFE 进炮 |
+
+所以 raw apply（`POST /api/calibration/jobs/{id}/apply`，把 `plan.bin` 推给引擎）会**用 identity
+路由覆盖设计路由**：低音炮不再收到前置低频、各通道变全频直通（小喇叭还有安全风险）。这就是当天
+真机 apply 之后只能立刻 rollback 的原因。
+
+#### 两条路径的区别（默认行为不变）
+
+| | raw apply | merged apply（本节） |
+|---|---|---|
+| 端点 | `POST /api/calibration/jobs/{id}/apply`（**不变**） | `POST /api/model/calibration`（新增） |
+| 下发的东西 | 工程里的 `plan/plan.bin` 原样 | **从 model 重新编译**的方案 |
+| 路由/分频/低音管理 | 被 plan 的 identity 段**覆盖** | **保留**（model 自己的 cells / design / bass） |
+| 模态 EQ | plan 的 protection PEQ（只有校准段） | 合并进 model 每 lane PEQ（在既有 IIR 分频段之后） |
+| model.json | 不动 | **写**（version +1，与 /api/routing 等写路径同一套事务） |
+| 产物落盘 | 不落校准产物 | 落 `<state_dir>/calibration/apply-plan.json`（重启后 `startup_apply` 会再合并一次） |
+
+#### 请求（二选一）
+
+1. **body 直接是校准产物**（`khaen-delay-proposal/v1`，见 §7.6.3 的逐字字段）：算法侧的
+   `CalibrationApplyPlan` 产物，或本 daemon 上一次生成的那一份。
+2. `{"job":"job-00xx"}`（推荐）：daemon 从该求解 job 的工程目录读 `solution/solution.json`，
+   **按当前 model 现算指纹**生成产物再合并。只在 body 恰有一个 `job` 字段时按这个形状解析（其它字段 400）。
+
+判据（全部在**写之前**核对，任一不符都不写）：
+
+- `solution.json` / 产物的 `sample_rate` 必须等于运行期采样率（不同采样率的 biquad 系数等于给错滤波器）；
+- 产物 `config_fingerprint` 必须命中**当前 model** 的候选指纹
+  （`channel 名 + 分频 + 极性 + 已连接路由格子` 的 FNV-1a 摘要；四个候选口径见 §7.6.3）；
+- `modal_eq.channels[].index`（DAC 序号）必须落在当前 lane 数内；
+- 从 `solution.json` 转换时：schema / `channels[].dac`（唯一、非负、不越界）/ `peq.bands` /
+  系数（有限、`freq_hz>0`、`q>0`、`a0=1`）/ 至少一条 band，全部 fail-closed。
+
+#### 响应（200）
+
+```json
+{
+  "ok": true,
+  "mode": "merged",
+  "graph_id": "<按 model 编译出来的那份方案的 graph_id（64 位十六进制）>",
+  "model_written": true,
+  "applied": {
+    "version": 4,
+    "config_version": 4,
+    "dac_channels": 8,
+    "apply_at": 11,
+    "latency": { "...": "与写路径同一份派生对象" },
+    "calibration": { "used": true, "session_id": "...", "config_fingerprint": "...", "modal_bands": 3,
+                     "lanes": [{"index": 0, "channel": "motu:0", "bands": 2}], "artifact_install": {"sha256": "...", "persisted": true} },
+    "modal_eq": { "used": true, "bands": 3, "lanes": [0, 7] },
+    "artifact": { "session_id": "...", "sample_rate": 48000, "config_fingerprint": "fnv1a64:...",
+                  "solution_sha256": "...", "bands": 3, "lanes": [0, 7],
+                  "channels_without_bands": [3], "artifact_sha256": "...", "preview": {"used": true} }
+  },
+  "model_before": { "version": 3, "cells": 4, "connected_cells": 4 },
+  "model_routing": { "cells": 4, "connected_cells": 4, "folds_expected": 4, "note": "..." },
+  "source": { "kind": "solve_job", "job_id": "job-0007", "project": "default", "solution_sha256": "...",
+              "runtime_source": "rt-host-channels-status", "runtime_sample_rate": 48000, "runtime_lanes": 8 }
+}
+```
+
+`applied.artifact` 只在 `{"job":...}` 入口出现（产物是 daemon 生成的）；直接送产物时为 `null`。
+`model_routing.folds_expected` = `model.cells` 里 `connected` 的条数（编译规则：每条已连接 cell 一条 fold），
+用它和 `/api/status.readback.content.folds.len()` 对账即可。
+
+#### 稳定错误码（M1 错误体，见 §1）
+
+| 状态 | code | 场景 |
+|---|---|---|
+| 400 | `bad_request` | body 不是 JSON 对象 / 既无 `schema` 也无 `job` / job 形状多出未知字段 / `job` 不是字符串 |
+| 400 | `invalid_calibration` | 产物 JSON 解析或字段校验失败（`details.kind`/`details.message` 给解析器的具体原因，如未归一化的 a0） |
+| 409 | `calibration_fingerprint_mismatch` | 产物指纹与当前 model 的四个候选指纹都不符（配置改过了 / 产物来自别的机器）：**不写** |
+| 409 | `calibration_sample_rate_mismatch` | 产物/求解声明的采样率与运行期不符，或运行期采样率未知：**不写** |
+| 409 | `calibration_dac_out_of_range` | 产物引用的 DAC 序号超出当前 lane 数：**不写** |
+| 409 | `calibration_solution_missing` | job 记着工程，但 `projects/<id>/solution/solution.json` 读不到：**不写** |
+| 409 | `calibration_job_not_solve` | 该 job 不是 `calibration_solve`（没有 `solution.json`），或 job 索引里没有 solve 摘要 |
+| 409 | `job_not_succeeded` | job 还没成功 |
+| 409 | `calibration_artifact_not_mergeable` | 产物通过解析但编译判据判定"不会合并"（防御性，正常不可达） |
+| 409 | `calibration_merge_mismatch` | 预检说会合并、apply 回执说没合并（毫秒级并发窗口里 model 被改了）：`details` 带 `model_written:true`、`graph_id`、完整回执；用同一 job 重试即可（届时按新 model 重算指纹） |
+| 404 | `job_not_found` | job 不存在 |
+| 413 | `invalid_calibration` | body 超过 4 MiB + 64 KiB |
+| 422 | `calibration_solution_*` / `invalid_calibration` | 求解结果内容不合法（下面是 `calibration_solve` 转换的细分码，全部 422） |
+| 422 | `calibration_solution_unreadable` / `_schema` / `_channels` / `_dac` / `_dac_out_of_range` / `_peq` / `_band` / `_sample_rate` / `_empty` | 分别是：读不出/坏 JSON；schema 不是 `khaen-calibration-solution/v1`；缺 `channels`；`dac` 缺失/非法/重复；`dac` 越界；缺 `peq`/[`peq.bands`]；band 系数非法；没声明 `plan.sample_rate_hz`；一条 band 都没有 |
+| 503 | `device_offline` | 拿不到运行期格式（rt-host 控制通道不可用）：与写路径同一份判据 |
+
+#### 7.6.1 怎么验证"路由没被覆盖、PEQ 段数增加了"（可断言字段）
+
+合并 apply 成功后（同一台机器上 `KHAEN_RT_TARGET=rt-host`）：
+
+1. `GET /api/status` → `readback.content.folds`：**仍然是 model 的接线**，逐条 `{src,dst,gain}`
+   与 apply 之前一致（本例 4 条，含 `{src:0,dst:7,gain:0.5012}`）。raw apply 之后这里会变成 identity
+   （通常只有 `{src:i,dst:i,gain:1.0}`）。
+2. 同响应 `readback.protection.entries[]` → 每 lane 的 `peq_bands`（段数）：合并的 lane 段数**增加**
+   （本例 lane 0：IIR LR4 高通的 2 段 + 校准 2 段 = 4；lane 7：1 + 1 = 2），其它 lane 不变。
+3. 同响应 `readback.crossover.filters[]`：分频滤波器**没变**（`kind`/`taps`/`biquads`/`invert` 与 apply 前一致）；
+   `readback.routing.routes[]`（lane→DAC）与 `readback.matrix` 同样不变。
+4. 旁证：`GET /api/channels` 的 `calibration` 块（`used`/`session_id`/`config_fingerprint`/`modal_bands`/`lanes`/`reason`）
+   与本次回执一致；`readback.available` 为 false 时（进程内目标 / 老 rt-host）读不到回读，只能靠第 4 条旁证。
+
+daemon 单元测试 `crates/daemon/src/calibration/model_artifact.rs` 的
+`merged_apply_keeps_the_model_routing_folds_instead_of_identity` 就是 1–3 的本地等价断言：
+apply 前后各编译一次 model，比较 `plan.content.folds`（逐条相等、非 identity）与
+`plan.protection.entries[].peq.len()`（合并 lane 增加、其它 lane 不变）。
+
+#### 7.6.2 重启之后
+
+产物落在 `<state_dir>/calibration/apply-plan.json`（与 raw 路径无关的独立文件，原子安装：
+编译/下发成功后才 rename）。daemon 重启的 `startup_apply` 读 model.json 编译时会**再把它合并进去**，
+所以重启不会丢模态 EQ、也不会改变路由。想撤销合并：重新对该 job 做一次合并 apply（按新指纹重算），
+或删掉该产物文件后重启（模态 EQ 关闭，model 自己的分频/路由不变）。
+
+#### 7.6.3 产物逐字字段（算法侧产出方必须照这个形状）
+
+```json
+{
+  "schema": "khaen-delay-proposal/v1",
+  "session_id": "cal-default-1797219609707",
+  "sample_rate": 48000,
+  "config_fingerprint": "fnv1a64:eec9990d74700dc7",
+  "delay": { "reference_channel": "", "channels": [] },
+  "modal_eq": {
+    "include": true,
+    "channels": [
+      { "channel": "FRONT-L", "index": 0,
+        "bands": [ { "type": "peaking", "freq_hz": 63.0, "q": 8.0, "gain_db": -4.5,
+                     "b": [0.5, -0.5, 0.25], "a": [1.0, -0.5, 0.25] } ] }
+    ]
+  },
+  "excluded": [],
+  "notes": ["..."],
+  "diagnostics": null
+}
+```
+
+- `modal_eq.channels[].index` 是**唯一 join key**（DAC 序号）；`channel` 只作人读（designer 名）。
+- `b`/`a` 必须是**已归一化**（`a[0] = 1`）的 RBJ biquad 系数；`type`/`freq_hz`/`q`/`gain_db` 只作追溯
+  （daemon 与 plan 编译只用 `b`/`a`，**不重算系数**）。
+- 本 daemon 生成的产物里 `delay.channels` 恒为空：这条路径**绝不**改 `model.hot.delay_ms`
+  （延迟由 model/其它校准产物管理）。
+- 指纹口径：四类候选（`daemon-id`/`role-name` × `user-polarity`/`effective-polarity`，见
+  `crates/daemon/src/model/calibration.rs` 的 `live_config_fingerprints`）；本 daemon 生成时用主口径
+  `daemon-id + effective-polarity`。配置一变四个候选一起变，所以"指纹不符"这条判据不会被削弱。
 
 ## 8. 系统
 | 方法 | 路径 | 请求 | 响应 |

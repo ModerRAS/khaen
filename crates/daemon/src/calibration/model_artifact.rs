@@ -1,0 +1,2153 @@
+//! 四步校准的第 4 步「应用」的**合并**路径：求解结果（projects/<id>/solution/solution.json）
+//! -> 校准产物（khaen-delay-proposal/v1）-> 合并进 model 的写路径（POST /api/model/calibration）。
+//!
+//! # 为什么需要这条路径（2026-12-14 真机缺口）
+//!
+//! 四步链（measure -> targets -> solve -> apply）的求解步骤把结果写成工程目录里的
+//! solution/solution.json **和**一份由 khaen_calibration::plan_compile::compile_peq_design
+//! 编译出来的完整 ABI v3 方案 plan/plan.bin。那份方案的 content / crossover / matrix /
+//! protection / routing **全部是 identity**，只把 PEQ 加在测量过的通道上——它是"纯 PEQ 夹具"，
+//! 不是"这台机器的方案"。
+//!
+//! 而设备上正在跑的方案是**从 model.json 编译出来的**（startup_apply + model::compile），
+//! 里面有真正的路由与低音管理。真机 /api/status.readback.content.folds（2026-12-14）实测为四条折叠：
+//! src=0 -> dst=0 gain=1.0；src=0 -> dst=7 gain=0.5012；src=3 -> dst=0 gain=1.0；
+//! src=3 -> dst=7 gain=1.0（dst7 = 低音炮；前置低频按 -6 dB 折进炮）。
+//! 所以"把 plan.bin 推给引擎"= 用 identity 路由
+//! **覆盖**设计路由：低音炮不再收到前置低频、各通道变全频直通。这就是 2026-12-14 真机
+//! apply 之后只能立刻 rollback 的原因。
+//!
+//! # 已有的正确路径（本模块把它接到求解结果上）
+//!
+//! [crate::model::apply_calibration_artifact] 会解析一份 khaen-delay-proposal/v1 产物，
+//! 把 modal_eq.channels[].bands 合并进 model 每通道的 PEQ，再走与 startup_apply **同一套**
+//! 「编译 + prepare/commit + 落盘」管线；产物同时落 <state_dir>/calibration/apply-plan.json，
+//! 所以**重启后 startup_apply 仍会把它合并进去**（路由/分频/低音管理也一并保留）。
+//! 这条路径此前没有 HTTP 入口，只有测试在用；四步 apply 走的是"推 plan.bin"。
+//!
+//! # 本模块做的三件事
+//!
+//! 1. artifact_from_solution：solution.json -> 产物 JSON（纯函数、fail-closed）；
+//! 2. prepare_from_solution / preview_merge：用 daemon 自己的事实（运行期采样率 / lane 数 /
+//!    当前 model 的配置指纹）核对，**写之前**就判定这份产物会不会被真的合并；
+//! 3. model_calibration：POST /api/model/calibration 的 handler（两种 body：产物 JSON，
+//!    或 {"job":"job-00xx"} 让 daemon 自己从工程生成产物）。
+//!
+//! # 契约（照 [crate::model::calibration] 的现有契约，不新造一套）
+//!
+//! - **modal_eq.channels[].index 是唯一 join key**（DAC 序号），只放**有解的通道**；
+//!   没有解出 PEQ 的通道**不出现在产物里**，也不编空 band（空 band 只会让段数统计失真）。
+//! - **b/a 系数逐字照抄 solution.json**：系数是 designer 的 RBJ biquad 计算结果，
+//!   **daemon 不重算系数**（重算会引入第二份实现，两边一旦漂移就会静默给错滤波器）。
+//!   freq_hz / q / gain_db 只在产物里作追溯（产物解析不参与数学）。
+//! - **采样率必须一致**：solution.json 声明的 plan.sample_rate_hz 与运行期采样率不符即
+//!   拒绝（不同采样率的 biquad 系数等于给错滤波器）。
+//! - **指纹必须对得上**：config_fingerprint 用 daemon 自己的
+//!   [crate::model::calibration::live_config_fingerprint] 从**当前** model 算（channel 名 +
+//!   分频 + 极性 + 已连接路由格子），与算法侧同一套 FNV-1a 口径。算法侧若用别的命名/极性口径，
+//!   产物解析侧的四个候选指纹仍能对上（见 live_config_fingerprints），本模块只用主口径。
+//! - **延迟段为空**：本产物只带模态 EQ，**绝不重写** model.hot.delay_ms（延迟由 model 自己
+//!   管理；求解结果里也没有延迟建议）。
+//!
+//! # 被否掉的备选
+//!
+//! - **让求解 job 直接产出一份带 model 路由的 plan.bin**：那要把 model 的 content/crossover/
+//!   matrix/protection 全量复制进算法侧，等于把 daemon 的编译规则抄一份到 crates/calibration
+//!   ——两份规则一定会漂移，而且启动/看门狗的方案来源就不再单一。
+//! - **让 POST /api/calibration/jobs/{id}/apply 默认改行为**：真机已跑过的 raw 路径（推
+//!   plan.bin）语义不能变，改默认值等于让"应用校准"在两条不同的东西之间来回切换。
+//!   所以新增独立的 POST /api/model/calibration，raw 路径一个字节都不动。
+//! - **在 daemon 里重算 b/a**：见上（第二份实现 + 静默漂移风险）。
+//! - **产物里放空 band 占位**：段数统计、receipt 的 modal_bands 都会失真，且编译期会多出
+//!   无意义段；宁可让通道缺席并把名字写进 notes。
+//!
+//! # 代价与边界
+//!
+//! - [prepare_from_solution] 复刻了 apply_calibration_artifact 构造候选模型的**同一顺序**
+//!   （ensure_structure_with -> merge_content_from_runtime -> normalize）来算指纹。
+//!   那个顺序若改了，本模块必须跟着改；**漂移的方向是安全的**：预检会以
+//!   calibration_fingerprint_mismatch 失败（什么都不写），而不是把段挂到错通道上。
+//! - 从"算指纹"到"apply 内部重算指纹"之间仍有一个毫秒级窗口（与 model 写路径同一类窗口）：
+//!   期间若有别的写事务改了 model，apply 的回执会带 used=false；本模块**不假装成功**，
+//!   返回 409 calibration_merge_mismatch 并把回执原文放进 details（model 已写、图已换）。
+//! - 每 lane 的段数上限（modal + IIR 分频 + DC blocker）由编译侧判；超限是 422
+//!   （invalid_calibration），本模块不截断（截断后的 EQ 不是算法侧验证过的那一条）。
+//! - 只支持 b/a 已归一化（a0 = 1）的 biquad：solution.json 里 designer 写出的系数本来如此，
+//!   非归一化的手写产物在解析侧就被拒（422 invalid_calibration）。
+//!
+//! # 违背信号（后续出现这些做法说明偏离了原目的）
+//!
+//! - 为了让"校准生效"去改 raw plan 路径的默认行为，或在前端把 merged 路径当可选开关藏起来；
+//! - 在 daemon 里重算 b/a，或在 channel 字段（designer 名）上做配对；
+//! - 指纹/采样率不符时跳过检查、或改用"上一次的模态 EQ"；
+//! - 把没有解出 PEQ 的通道补成空 band / 编造成段数；
+//! - 产物里顺手写延迟（覆盖 model 自己的延迟语义）。
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::{json, Map, Value};
+
+use crate::calibration::measure_job::PROJECTS_DIR;
+use crate::calibration::service::{CalibrationError, JobState, JOB_KIND_CALIBRATION_SOLVE};
+use crate::calibration::solve_job::{SOLUTION_DIR, SOLUTION_FILE, SOLUTION_SCHEMA};
+use crate::model::calibration::{
+    live_config_fingerprint, live_config_fingerprints, resolve_artifact, CalibrationArtifact,
+    CalibrationEq, SCHEMA,
+};
+use crate::model::{self, ApiError, Model, Runtime};
+use crate::DaemonState;
+
+/// 请求体上限：产物不超过 4 MiB（解析侧同口径）+ JSON 余量；job 形式只有几十字节。
+pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024 + 64 * 1024;
+/// solution.json 读取上限（与产物同量级：32 lane × 32 段足够）。
+pub const MAX_SOLUTION_BYTES: u64 = 8 * 1024 * 1024;
+/// session_id 上限（与产物解析侧 MAX_SESSION_ID_CHARS 同口径）。
+pub const MAX_SESSION_ID_CHARS: usize = 128;
+/// 工程名在 session_id 里保留的最大字符数。
+const SESSION_PROJECT_CHARS: usize = 48;
+/// 双二阶段 a0 与 1 的容差（与产物解析侧同口径：产物不带 a0，归一化是硬前提）。
+const A0_TOLERANCE: f64 = 1e-9;
+
+/// 稳定错误码（REST error.code；**不要改字符串**，前端/测试按它匹配）。
+pub mod code {
+    /// 工程里没有 solution/solution.json（job 记着工程，但目录被删/被换）。
+    pub const SOLUTION_MISSING: &str = "calibration_solution_missing";
+    /// solution.json 读不出来 / 不是合法 JSON / 不是对象。
+    pub const SOLUTION_UNREADABLE: &str = "calibration_solution_unreadable";
+    /// solution.json 的 schema 不是 khaen-calibration-solution/v1。
+    pub const SOLUTION_SCHEMA: &str = "calibration_solution_schema";
+    /// channels 缺失/不是数组/条目不是对象。
+    pub const SOLUTION_CHANNELS: &str = "calibration_solution_channels";
+    /// dac 缺失/不是非负整数/不可转 u16/重复。
+    pub const SOLUTION_DAC: &str = "calibration_solution_dac";
+    /// dac 落在运行期 lane 之外（拓扑对不上，挂上去就是把段挂错通道）。
+    pub const SOLUTION_DAC_OUT_OF_RANGE: &str = "calibration_solution_dac_out_of_range";
+    /// 通道缺 peq / peq.bands 不是数组。
+    pub const SOLUTION_PEQ: &str = "calibration_solution_peq";
+    /// band 的系数/参数非法（非有限、freq/q 非正、a0 未归一化）。
+    pub const SOLUTION_BAND: &str = "calibration_solution_band";
+    /// solution.json 没有声明 plan.sample_rate_hz（系数是按哪个采样率算的不可知）。
+    pub const SOLUTION_SAMPLE_RATE: &str = "calibration_solution_sample_rate";
+    /// 一条 band 都没有（没有任何东西可合并：报错，不写空产物）。
+    pub const SOLUTION_EMPTY: &str = "calibration_solution_empty";
+    /// 求解声明的采样率与运行期采样率不符。
+    pub const SAMPLE_RATE_MISMATCH: &str = "calibration_sample_rate_mismatch";
+    /// 产物指纹与当前 model 的候选指纹都不符（配置变了 / 产物是别的机器上的）。
+    pub const FINGERPRINT_MISMATCH: &str = "calibration_fingerprint_mismatch";
+    /// 产物引用的 DAC 序号超出当前 lane 数。
+    pub const DAC_OUT_OF_RANGE: &str = "calibration_dac_out_of_range";
+    /// 产物通过解析但编译判据判定"不会合并"（防御性；正常不可达）。
+    pub const NOT_MERGEABLE: &str = "calibration_artifact_not_mergeable";
+    /// 预检说会合并、apply 回执说没合并（毫秒级并发窗口）：如实报冲突，不假装成功。
+    pub const MERGE_MISMATCH: &str = "calibration_merge_mismatch";
+    /// 产物本身不可用（解析/校验失败）。
+    pub const INVALID_ARTIFACT: &str = "invalid_calibration";
+    /// 请求体形状不对（既不是产物也不是 {"job":...}）。
+    pub const BAD_REQUEST: &str = "bad_request";
+    /// 这个 job 不是求解 job（没有 solution.json 可读）。
+    pub const JOB_NOT_SOLVE: &str = "calibration_job_not_solve";
+}
+
+// ---------------------------------------------------------------------------
+// 转换错误（fail-closed：稳定码 + 明确文案）
+// ---------------------------------------------------------------------------
+
+/// 求解结果 -> 产物的转换失败。
+///
+/// 每一种失败都有**稳定码**（见 [code]）与点名具体字段/数值的文案；调用方把它翻成 HTTP 错误，
+/// 绝不返回半成品产物。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversionError {
+    kind: &'static str,
+    message: String,
+}
+
+impl ConversionError {
+    fn new(kind: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// 稳定码（REST error.code）。
+    pub fn kind(&self) -> &'static str {
+        self.kind
+    }
+
+    /// 人读说明。
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// HTTP 状态：工程状态不一致 409；求解结果内容不合法 422。
+    pub fn status(&self) -> StatusCode {
+        match self.kind {
+            code::SOLUTION_MISSING | code::SAMPLE_RATE_MISMATCH => StatusCode::CONFLICT,
+            _ => StatusCode::UNPROCESSABLE_ENTITY,
+        }
+    }
+
+    /// 翻成 REST 错误体（details.kind 保留稳定码，details.message 保留原文）。
+    pub fn into_api_error(self) -> ApiError {
+        ApiError::new(self.status(), self.kind, self.message.clone())
+            .with_details(json!({ "kind": self.kind, "message": self.message }))
+    }
+}
+
+impl std::fmt::Display for ConversionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.kind, self.message)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 转换上下文与结果
+// ---------------------------------------------------------------------------
+
+/// 转换需要的**daemon 侧事实**：全部由当前 model + 运行期格式推出，绝不从 solution.json 借。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactContext {
+    /// 当前 model 的配置指纹（fnv1a64:...，见 live_config_fingerprint）。
+    pub config_fingerprint: String,
+    /// 运行期采样率（Hz）：系数必须按它算出来。
+    pub sample_rate: u32,
+    /// 运行期 lane 数（= DAC 数）：dac 必须落在 0..lanes。
+    pub lanes: u16,
+    /// 这一次校准的会话 id（项目名 + 时间戳；写进产物与 apply 回执，可追溯）。
+    pub session_id: String,
+}
+
+/// 有解的通道（DAC + designer 名 + 产物里的 band 数组）。
+#[derive(Debug, Clone, PartialEq)]
+struct SolvedChannel {
+    dac: u16,
+    name: String,
+    bands: Vec<Value>,
+}
+
+/// 一次转换的结果：产物字节 + 追溯摘要。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolutionArtifact {
+    /// 可直接交给 [crate::model::apply_calibration_artifact] 的产物 JSON 字节。
+    pub bytes: Vec<u8>,
+    /// 工程 id（{"job":...} 入口有；直接送产物的入口为 None）。
+    pub project: Option<String>,
+    /// solution.json 磁盘字节的 sha256（追溯）。
+    pub solution_sha256: String,
+    /// 会话 id（写进产物）。
+    pub session_id: String,
+    /// 采样率（写进产物；= 运行期采样率）。
+    pub sample_rate: u32,
+    /// 配置指纹（写进产物；= 当前 model 的主口径指纹）。
+    pub config_fingerprint: String,
+    /// 会被合并的 lane（按 DAC 升序；只含有解的通道）。
+    pub lanes: Vec<u16>,
+    /// 段总数。
+    pub bands: usize,
+    /// 有通道但一条 band 都没有的 lane（按 DAC 升序；它们**不**出现在产物里）。
+    pub channels_without_bands: Vec<u16>,
+}
+
+impl SolutionArtifact {
+    /// 产物字节的 sha256（与 apply 回执里的 artifact_install.sha256 同源）。
+    pub fn artifact_sha256(&self) -> String {
+        khaen_host::sha256_hex(&self.bytes)
+    }
+
+    /// 回执里的追溯块（逐字字段：session_id / sample_rate / config_fingerprint / 段与 lane）。
+    pub fn summary_json(&self) -> Value {
+        json!({
+            "source": "solve result: projects/<project>/solution/solution.json",
+            "project": self.project,
+            "solution_sha256": self.solution_sha256,
+            "schema": SCHEMA,
+            "session_id": self.session_id,
+            "sample_rate": self.sample_rate,
+            "config_fingerprint": self.config_fingerprint,
+            "channels": self.lanes.len(),
+            "bands": self.bands,
+            "lanes": self.lanes,
+            "channels_without_bands": self.channels_without_bands,
+            "artifact_sha256": self.artifact_sha256(),
+        })
+    }
+}
+
+/// 预检结论：这份产物在**当前**编译判据下会不会被真的合并。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergePreview {
+    /// 模态 EQ 会被合并（指纹/采样率/lane 全部对上）。
+    Applied {
+        /// 会被合并的段总数。
+        bands: usize,
+        /// 会被挂上段的 lane（按 DAC 升序）。
+        lanes: Vec<u16>,
+    },
+    /// 产物明确只带延迟（modal_eq.include = false）：合法，只是没有模态 EQ 可合并。
+    DelayOnly,
+}
+
+impl MergePreview {
+    /// 是否真的会合并模态 EQ。
+    pub fn used(&self) -> bool {
+        matches!(self, Self::Applied { .. })
+    }
+
+    /// 回执 JSON。
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Applied { bands, lanes } => json!({
+                "used": true,
+                "bands": bands,
+                "lanes": lanes,
+            }),
+            Self::DelayOnly => json!({
+                "used": false,
+                "reason": "the artifact declares modal_eq.include = false (a delay-only calibration): nothing is merged into the per-lane PEQ",
+            }),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 纯转换：solution.json -> 产物 JSON
+// ---------------------------------------------------------------------------
+
+/// 工程目录里的求解结果路径（<project_dir>/solution/solution.json）。
+pub fn solution_path(project_dir: &Path) -> PathBuf {
+    project_dir.join(SOLUTION_DIR).join(SOLUTION_FILE)
+}
+
+/// daemon 状态目录下的工程目录（<state_dir>/projects/<project>）。
+pub fn project_dir(state: &DaemonState, project: &str) -> PathBuf {
+    state.state_dir().join(PROJECTS_DIR).join(project)
+}
+
+/// 会话 id：项目名 + unix 毫秒时间戳（稳定、可追溯；不超过 128 字符）。
+///
+/// 为什么带项目名：一个 daemon 上有多个工程时，回执里只看到一串时间戳无法回答"哪次校准"。
+/// 为什么用时间戳而不是漂亮的日期：solution.json 本身没有墙钟时间（幂等），而 apply 的回执
+/// 需要区分"同一份求解结果被应用过几次"——时间戳是唯一不需要额外状态就能给出的信息。
+pub fn session_id_for(project: &str) -> String {
+    let project_tag: String = project
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .take(SESSION_PROJECT_CHARS)
+        .collect();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let project_tag = if project_tag.is_empty() {
+        "project".to_string()
+    } else {
+        project_tag
+    };
+    let session = format!("cal-{project_tag}-{stamp}");
+    session.chars().take(MAX_SESSION_ID_CHARS).collect()
+}
+
+/// 把求解结果（solution.json 字节）转成校准产物（khaen-delay-proposal/v1）字节。
+///
+/// fail-closed：schema / 采样率 / channels[].dac / peq.bands / 系数 / 段数任何一项不对
+/// 都返回稳定码，**不生成半成品产物**。
+pub fn artifact_from_solution(
+    solution_bytes: &[u8],
+    context: &ArtifactContext,
+    project: Option<&str>,
+) -> Result<SolutionArtifact, ConversionError> {
+    if solution_bytes.len() as u64 > MAX_SOLUTION_BYTES {
+        return Err(ConversionError::new(
+            code::SOLUTION_UNREADABLE,
+            format!(
+                "the solve result is {} bytes, above the {MAX_SOLUTION_BYTES}-byte limit",
+                solution_bytes.len()
+            ),
+        ));
+    }
+    let root: Value = serde_json::from_slice(solution_bytes).map_err(|error| {
+        ConversionError::new(
+            code::SOLUTION_UNREADABLE,
+            format!("solution.json is not valid JSON: {error}"),
+        )
+    })?;
+    let object = root.as_object().ok_or_else(|| {
+        ConversionError::new(
+            code::SOLUTION_UNREADABLE,
+            "solution.json is not a JSON object",
+        )
+    })?;
+    let schema = object.get("schema").and_then(Value::as_str).unwrap_or("");
+    if schema != SOLUTION_SCHEMA {
+        return Err(ConversionError::new(
+            code::SOLUTION_SCHEMA,
+            format!(
+                "solution.json declares schema {schema:?}, expected {SOLUTION_SCHEMA:?}: this daemon does not know how to read that solve result"
+            ),
+        ));
+    }
+    let declared_sample_rate = object
+        .get("plan")
+        .and_then(|plan| plan.get("sample_rate_hz"))
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| {
+            ConversionError::new(
+                code::SOLUTION_SAMPLE_RATE,
+                "solution.json does not record a plan.sample_rate_hz: the coefficients are only valid at the rate they were computed for, so no artifact is produced",
+            )
+        })?;
+    if declared_sample_rate != context.sample_rate {
+        return Err(ConversionError::new(
+            code::SAMPLE_RATE_MISMATCH,
+            format!(
+                "the solve result was computed at {declared_sample_rate} Hz but the runtime runs at {} Hz: biquad coefficients are never applied at a rate they were not computed for",
+                context.sample_rate
+            ),
+        ));
+    }
+    let channels = object
+        .get("channels")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            ConversionError::new(
+                code::SOLUTION_CHANNELS,
+                "solution.json has no channels array: there is nothing to merge",
+            )
+        })?;
+    let mut seen_dac: BTreeSet<u16> = BTreeSet::new();
+    let mut merged: Vec<SolvedChannel> = Vec::new();
+    let mut channels_without_bands: Vec<u16> = Vec::new();
+    for (position, entry) in channels.iter().enumerate() {
+        let entry = entry.as_object().ok_or_else(|| {
+            ConversionError::new(
+                code::SOLUTION_CHANNELS,
+                format!("solution.json channels[{position}] is not an object"),
+            )
+        })?;
+        let dac = entry
+            .get("dac")
+            .and_then(Value::as_u64)
+            .and_then(|value| u16::try_from(value).ok())
+            .ok_or_else(|| {
+                ConversionError::new(
+                    code::SOLUTION_DAC,
+                    format!(
+                        "solution.json channels[{position}].dac is missing or is not a DAC index (0..={})",
+                        u16::MAX
+                    ),
+                )
+            })?;
+        if dac >= context.lanes {
+            return Err(ConversionError::new(
+                code::SOLUTION_DAC_OUT_OF_RANGE,
+                format!(
+                    "solution.json channels[{position}] was solved for DAC {dac} but the runtime has {} lane(s): the bands would be attached to the wrong channel",
+                    context.lanes
+                ),
+            ));
+        }
+        if !seen_dac.insert(dac) {
+            return Err(ConversionError::new(
+                code::SOLUTION_DAC,
+                format!(
+                    "solution.json has more than one entry for DAC {dac}: one lane cannot carry two solved PEQ chains"
+                ),
+            ));
+        }
+        let peq = entry.get("peq").and_then(Value::as_object).ok_or_else(|| {
+            ConversionError::new(
+                code::SOLUTION_PEQ,
+                format!(
+                    "solution.json channels[{position}] (DAC {dac}) has no peq object: the solve step did not record a filter design for it"
+                ),
+            )
+        })?;
+        let bands = peq.get("bands").and_then(Value::as_array).ok_or_else(|| {
+            ConversionError::new(
+                code::SOLUTION_PEQ,
+                format!("solution.json channels[{position}] (DAC {dac}) has no peq.bands array"),
+            )
+        })?;
+        if bands.is_empty() {
+            // 有通道、无段：不编 band，也不放进产物；只记下来给回执/notes。
+            channels_without_bands.push(dac);
+            continue;
+        }
+        let mut out_bands: Vec<Value> = Vec::with_capacity(bands.len());
+        for (band_position, band) in bands.iter().enumerate() {
+            out_bands.push(band_json(dac, position, band_position, band)?);
+        }
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        merged.push(SolvedChannel {
+            dac,
+            name,
+            bands: out_bands,
+        });
+    }
+    merged.sort_by_key(|channel| channel.dac);
+    if merged.is_empty() {
+        return Err(ConversionError::new(
+            code::SOLUTION_EMPTY,
+            format!(
+                "no channel in solution.json carries a solved PEQ band ({} channel(s) were recorded, all empty): there is nothing to merge, so no artifact is produced",
+                channels.len()
+            ),
+        ));
+    }
+    let bands: usize = merged.iter().map(|channel| channel.bands.len()).sum();
+    let lanes: Vec<u16> = merged.iter().map(|channel| channel.dac).collect();
+    let solution_sha256 = khaen_host::sha256_hex(solution_bytes);
+    let source_line = match project {
+        Some(project) => format!(
+            "produced by this daemon from projects/{project}/solution/solution.json (sha256 {solution_sha256}); nothing was re-fitted, the bands are the solve step's own result"
+        ),
+        None => format!(
+            "produced from a solve result (solution.json sha256 {solution_sha256}); nothing was re-fitted"
+        ),
+    };
+    let mut notes: Vec<String> = vec![
+        source_line,
+        "the b/a coefficients are the designer's normalised RBJ biquads copied verbatim from solution.json; the daemon never recomputes coefficients (a second implementation would drift silently)".to_string(),
+        "freq_hz / q / gain_db ride along for traceability only: the artifact parser and the plan compiler use b/a".to_string(),
+        "the delay section is empty on purpose: this artifact merges modal EQ into the model and never rewrites model.hot.delay_ms".to_string(),
+        format!(
+            "config_fingerprint {} was computed by the daemon from the current model (channel names + crossover + polarity + connected routing cells, FNV-1a), so the modal EQ only compiles while the configuration it was solved for is still in place",
+            context.config_fingerprint
+        ),
+        "applying this artifact merges the bands into the model's per-lane PEQ and compiles the model (POST /api/model/calibration): routing, crossover and bass management are preserved, unlike pushing the solve step's identity-routing plan.bin".to_string(),
+    ];
+    if !channels_without_bands.is_empty() {
+        notes.push(format!(
+            "channels with no solved PEQ band (left untouched, no bands invented): {}",
+            channels_without_bands
+                .iter()
+                .map(|dac| format!("motu:{dac}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let artifact = json!({
+        "schema": SCHEMA,
+        "session_id": context.session_id,
+        "sample_rate": context.sample_rate,
+        "config_fingerprint": context.config_fingerprint,
+        "delay": { "reference_channel": "", "channels": [] },
+        "modal_eq": {
+            "include": true,
+            "channels": merged
+                .iter()
+                .map(|channel| {
+                    json!({
+                        "channel": if channel.name.is_empty() {
+                            format!("motu:{}", channel.dac)
+                        } else {
+                            channel.name.clone()
+                        },
+                        "index": channel.dac,
+                        "bands": channel.bands,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        },
+        "excluded": [],
+        "notes": notes,
+        "diagnostics": null,
+    });
+    let bytes = serde_json::to_vec_pretty(&artifact).map_err(|error| {
+        ConversionError::new(
+            code::SOLUTION_UNREADABLE,
+            format!("cannot serialize the produced calibration artifact: {error}"),
+        )
+    })?;
+    Ok(SolutionArtifact {
+        bytes,
+        project: project.map(str::to_string),
+        solution_sha256,
+        session_id: context.session_id.clone(),
+        sample_rate: context.sample_rate,
+        config_fingerprint: context.config_fingerprint.clone(),
+        lanes,
+        bands,
+        channels_without_bands,
+    })
+}
+
+/// 一条 band：字段逐字校验 + 抄成产物里的形状。
+fn band_json(
+    dac: u16,
+    channel_position: usize,
+    band_position: usize,
+    band: &Value,
+) -> Result<Value, ConversionError> {
+    let field = format!(
+        "solution.json channels[{channel_position}] (DAC {dac}) peq.bands[{band_position}]"
+    );
+    let object = band.as_object().ok_or_else(|| {
+        ConversionError::new(code::SOLUTION_BAND, format!("{field} is not an object"))
+    })?;
+    let freq_hz = object
+        .get("freq_hz")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| {
+            ConversionError::new(
+                code::SOLUTION_BAND,
+                format!("{field}.freq_hz is missing or is not a number"),
+            )
+        })?;
+    let q = object.get("q").and_then(Value::as_f64).ok_or_else(|| {
+        ConversionError::new(
+            code::SOLUTION_BAND,
+            format!("{field}.q is missing or is not a number"),
+        )
+    })?;
+    let gain_db = object
+        .get("gain_db")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| {
+            ConversionError::new(
+                code::SOLUTION_BAND,
+                format!("{field}.gain_db is missing or is not a number"),
+            )
+        })?;
+    let b = coefficient_triple(object, "b").ok_or_else(|| {
+        ConversionError::new(
+            code::SOLUTION_BAND,
+            format!("{field}.b must be three finite numbers"),
+        )
+    })?;
+    let a = coefficient_triple(object, "a").ok_or_else(|| {
+        ConversionError::new(
+            code::SOLUTION_BAND,
+            format!("{field}.a must be three finite numbers"),
+        )
+    })?;
+    if !freq_hz.is_finite() || freq_hz <= 0.0 {
+        return Err(ConversionError::new(
+            code::SOLUTION_BAND,
+            format!("{field}.freq_hz {freq_hz} must be finite and > 0"),
+        ));
+    }
+    if !q.is_finite() || q <= 0.0 {
+        return Err(ConversionError::new(
+            code::SOLUTION_BAND,
+            format!("{field}.q {q} must be finite and > 0"),
+        ));
+    }
+    if !gain_db.is_finite() {
+        return Err(ConversionError::new(
+            code::SOLUTION_BAND,
+            format!("{field}.gain_db {gain_db} is not finite"),
+        ));
+    }
+    if (a[0] - 1.0).abs() > A0_TOLERANCE {
+        return Err(ConversionError::new(
+            code::SOLUTION_BAND,
+            format!(
+                "{field}.a[0] is {} but the plan ABI v3 PEQ section assumes a normalised a0 = 1: the solve result must carry normalised biquads",
+                a[0]
+            ),
+        ));
+    }
+    let band_type = object
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Ok(json!({
+        "type": band_type,
+        "freq_hz": freq_hz,
+        "q": q,
+        "gain_db": gain_db,
+        "b": b,
+        "a": a,
+    }))
+}
+
+/// 读一个 [f64; 3]（长度必须正好 3，元素必须是有限数字）。
+fn coefficient_triple(object: &Map<String, Value>, field: &str) -> Option<[f64; 3]> {
+    let array = object.get(field)?.as_array()?;
+    if array.len() != 3 {
+        return None;
+    }
+    let mut values = [0.0_f64; 3];
+    for (index, slot) in values.iter_mut().enumerate() {
+        let value = array.get(index)?.as_f64()?;
+        if !value.is_finite() {
+            return None;
+        }
+        *slot = value;
+    }
+    Some(values)
+}
+
+// ---------------------------------------------------------------------------
+// 与当前 daemon 状态对齐：候选模型 / 预检 / 从工程生成产物
+// ---------------------------------------------------------------------------
+
+/// 复刻 [crate::model::apply_calibration_artifact] 构造候选模型的同一顺序，供指纹计算与预检用。
+///
+/// 顺序必须是 ensure_structure_with -> merge_content_from_runtime -> normalize：
+/// 指纹取的是"编译这份方案时的那份 model"，两步之间任何一个顺序不同都会让预检与 apply
+/// 算出不同指纹（预检会以指纹不符失败，方向安全，但功能不生效）。
+pub fn candidate_for_state(state: &DaemonState) -> Result<(Model, Runtime), ApiError> {
+    let (runtime, reasons) = model::probe_runtime(state);
+    let Some(runtime) = runtime else {
+        let detail = reasons
+            .get("runtime")
+            .cloned()
+            .unwrap_or_else(|| "the runtime format is unknown".to_string());
+        return Err(ApiError::device_offline(format!(
+            "the runtime format (block_frames/sample_rate/channels) is unknown, so the model cannot be compiled: {detail}"
+        )));
+    };
+    let snapshot = state.model().snapshot();
+    let mut candidate = snapshot.model.clone();
+    model::ensure_structure_with(&mut candidate, runtime.dac_channels);
+    model::merge_content_from_runtime(&mut candidate, &runtime);
+    candidate.normalize();
+    Ok((candidate, runtime))
+}
+
+/// 写之前的预检：这份产物在**当前**编译判据下会不会被真的合并。
+///
+/// 判据与编译期**同一份**（[resolve_artifact]），只是把"会不会合并"提前到写之前：
+/// 指纹/采样率/lane 对不上就返回 409，一个字节都不写（否则会静默把上一份好产物换成一份
+/// 永远不会被使用的产物）。
+pub fn preview_merge(
+    bytes: &[u8],
+    model: &Model,
+    lanes: u16,
+    sample_rate: Option<u32>,
+) -> Result<MergePreview, ApiError> {
+    let artifact = CalibrationArtifact::parse(bytes).map_err(|problem| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            code::INVALID_ARTIFACT,
+            format!(
+                "the calibration artifact is unusable ({}: {}); nothing was written",
+                problem.kind, problem.message
+            ),
+        )
+        .with_details(json!({ "kind": problem.kind, "message": problem.message }))
+    })?;
+    if !artifact.modal_eq.include {
+        // 只带延迟的产物：合法（没有模态 EQ 可合并），交给 apply 的既有语义。
+        return Ok(MergePreview::DelayOnly);
+    }
+    let candidates = live_config_fingerprints(model);
+    if !candidates
+        .iter()
+        .any(|candidate| candidate.value == artifact.config_fingerprint)
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            code::FINGERPRINT_MISMATCH,
+            format!(
+                "the calibration artifact was computed for a different configuration: artifact fingerprint {} vs live fingerprints [{}]; nothing was written (a stale EQ is never merged silently)",
+                artifact.config_fingerprint,
+                candidates
+                    .iter()
+                    .map(|candidate| format!(
+                        "{} ({}, {})",
+                        candidate.value,
+                        candidate.naming.as_str(),
+                        candidate.polarity.as_str()
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )
+        .with_details(json!({
+            "artifact_fingerprint": artifact.config_fingerprint,
+            "live_fingerprints": candidates
+                .iter()
+                .map(|candidate| json!({
+                    "value": candidate.value,
+                    "naming": candidate.naming.as_str(),
+                    "polarity": candidate.polarity.as_str(),
+                }))
+                .collect::<Vec<_>>(),
+        })));
+    }
+    let Some(sample_rate) = sample_rate else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            code::SAMPLE_RATE_MISMATCH,
+            format!(
+                "the runtime sample rate is unknown, so the calibration artifact ({} Hz) cannot be checked for sample-rate compatibility; nothing was written",
+                artifact.sample_rate
+            ),
+        ));
+    };
+    if artifact.sample_rate != sample_rate {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            code::SAMPLE_RATE_MISMATCH,
+            format!(
+                "the calibration bands were computed at {} Hz but the runtime runs at {sample_rate} Hz; different-rate biquad coefficients are never applied, so nothing was written",
+                artifact.sample_rate
+            ),
+        ));
+    }
+    for channel in &artifact.modal_eq.channels {
+        if channel.index >= lanes {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                code::DAC_OUT_OF_RANGE,
+                format!(
+                    "the calibration artifact references DAC index {} but the runtime has {lanes} lanes (session {}, channel {:?}); the bands would be attached to the wrong lane, so nothing was written",
+                    channel.index, artifact.session_id, channel.channel
+                ),
+            ));
+        }
+    }
+    match resolve_artifact(&artifact, None, None, model, lanes, Some(sample_rate)) {
+        CalibrationEq::Applied(applied) => Ok(MergePreview::Applied {
+            bands: applied.bands,
+            lanes: applied.lanes.keys().copied().collect(),
+        }),
+        CalibrationEq::Off { reason, .. } => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            code::NOT_MERGEABLE,
+            format!(
+                "the compile-time judge would not merge this artifact: {reason}; nothing was written"
+            ),
+        )),
+        CalibrationEq::Invalid { reason, .. } => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            code::NOT_MERGEABLE,
+            format!(
+                "the compile-time judge rejects this artifact as inconsistent: {reason}; nothing was written"
+            ),
+        )),
+    }
+}
+
+/// 一次带追溯的"从工程生成产物"结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedArtifact {
+    /// 产物体（含字节与追溯摘要）。
+    pub artifact: SolutionArtifact,
+    /// 预检结论（写之前就知道会不会合并）。
+    pub preview: MergePreview,
+    /// 运行期 lane 数。
+    pub lanes: u16,
+    /// 运行期采样率。
+    pub sample_rate: u32,
+    /// 运行期格式来源（rt-host-channels-status / process-engine）。
+    pub runtime_source: &'static str,
+}
+
+/// 用当前 daemon 状态（运行期格式 + model 指纹）把工程里的 solution.json 转成产物并预检。
+pub fn prepare_from_solution(
+    state: &DaemonState,
+    solution_bytes: &[u8],
+    project: Option<&str>,
+    session_id: &str,
+) -> Result<PreparedArtifact, ApiError> {
+    let (candidate, runtime) = candidate_for_state(state)?;
+    let context = ArtifactContext {
+        config_fingerprint: live_config_fingerprint(&candidate),
+        sample_rate: runtime.sample_rate,
+        lanes: runtime.dac_channels,
+        session_id: session_id.to_string(),
+    };
+    let artifact = artifact_from_solution(solution_bytes, &context, project)
+        .map_err(ConversionError::into_api_error)?;
+    let preview = preview_merge(
+        &artifact.bytes,
+        &candidate,
+        runtime.dac_channels,
+        Some(runtime.sample_rate),
+    )?;
+    Ok(PreparedArtifact {
+        artifact,
+        preview,
+        lanes: runtime.dac_channels,
+        sample_rate: runtime.sample_rate,
+        runtime_source: runtime.source,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// HTTP：POST /api/model/calibration
+// ---------------------------------------------------------------------------
+
+/// POST /api/model/calibration：把一份校准产物**合并进 model** 并下发。
+///
+/// body 二选一：
+/// - 一份 khaen-delay-proposal/v1 产物 JSON（算法侧 CalibrationApplyPlan 的产物，或本 daemon
+///   上一次生成的那一份）；
+/// - {"job":"job-00xx"}：由 daemon 自己从该求解 job 的工程目录生成产物
+///   （推荐：指纹按当前 model 现算，不会因为配置改过而失效）。
+///
+/// 与 POST /api/calibration/jobs/{id}/apply（raw：把求解出来的 plan/plan.bin 原样推给引擎）
+/// 的区别：raw 的 plan 是 identity 路由，会把设计路由/低音管理**覆盖**掉；本端点走
+/// [crate::model::apply_calibration_artifact]，只把模态 EQ 合并进 model 的每 lane PEQ，
+/// 路由/分频/低音管理原样保留。默认行为（raw 端点）不变。
+pub(crate) async fn model_calibration(
+    State(state): State<std::sync::Arc<DaemonState>>,
+    body: Body,
+) -> Response {
+    let bytes = match axum::body::to_bytes(body, MAX_REQUEST_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                code::INVALID_ARTIFACT,
+                format!(
+                    "the request body is larger than the {MAX_REQUEST_BYTES}-byte limit for a calibration artifact: {error}"
+                ),
+            )
+            .into_response()
+        }
+    };
+    match tokio::task::spawn_blocking(move || merged_calibration_sync(&state, &bytes)).await {
+        Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(error) => {
+            ApiError::internal(format!("the merged calibration apply task failed: {error}"))
+                .into_response()
+        }
+    }
+}
+
+/// handler 的同步主体（阻塞 IO/编译放 blocking 线程池；测试直接调它）。
+pub fn merged_calibration_sync(
+    state: &std::sync::Arc<DaemonState>,
+    body: &[u8],
+) -> Result<Value, ApiError> {
+    let value: Value = serde_json::from_slice(body).map_err(|error| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            code::BAD_REQUEST,
+            format!("request body is not valid JSON: {error}"),
+        )
+    })?;
+    let object = value.as_object().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            code::BAD_REQUEST,
+            "request body must be a JSON object: either a khaen-delay-proposal/v1 calibration artifact or {\"job\": \"job-00xx\"}",
+        )
+    })?;
+    match object.get("job") {
+        Some(job) => {
+            for key in object.keys() {
+                if key != "job" {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        code::BAD_REQUEST,
+                        format!(
+                            "unknown field {key:?}: a job request accepts exactly one field, \"job\" (send a calibration artifact as the body to apply one directly)"
+                        ),
+                    ));
+                }
+            }
+            let job_id = job.as_str().ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    code::BAD_REQUEST,
+                    "job must be a string (e.g. {\"job\": \"job-0001\"})",
+                )
+            })?;
+            merged_from_job(state, job_id)
+        }
+        None => {
+            if !object.contains_key("schema") {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    code::BAD_REQUEST,
+                    format!(
+                        "the body is neither a calibration artifact (it has no schema field; expected {SCHEMA:?}) nor a job request (it has no job field); nothing was written"
+                    ),
+                ));
+            }
+            // 逐字节原样交给 apply：产物字节就是回执里 artifact_install.sha256 的那一份。
+            merged_apply(state, body, None)
+        }
+    }
+}
+
+/// {"job":...} 入口：job -> 工程 -> solution.json -> 产物 -> 合并。
+fn merged_from_job(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Result<Value, ApiError> {
+    let service = std::sync::Arc::clone(state.calibration().service());
+    let record = service.job(job_id).map_err(calibration_to_api)?;
+    if record.state != JobState::Succeeded {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            crate::calibration::service::code::JOB_NOT_SUCCEEDED,
+            format!(
+                "calibration job {job_id} is {}: only a succeeded solve job has a solution.json that could be merged",
+                record.state.as_str()
+            ),
+        ));
+    }
+    if record.kind != JOB_KIND_CALIBRATION_SOLVE {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            code::JOB_NOT_SOLVE,
+            format!(
+                "calibration job {job_id} is a {:?} job, not {JOB_KIND_CALIBRATION_SOLVE:?}: only a solve job writes solution/solution.json, so there is nothing to merge (see POST /api/calibration/jobs/{{id}}/apply for plan-producing jobs)",
+                record.kind
+            ),
+        ));
+    }
+    let summary = service.solve_summary(job_id).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            code::JOB_NOT_SOLVE,
+            format!(
+                "calibration job {job_id} has no solve summary in the daemon job index (recovered from a checkpoint or a corrupt index), so its project and solution.json cannot be located"
+            ),
+        )
+    })?;
+    let project = summary.project.clone();
+    let path = solution_path(&project_dir(state, &project));
+    let metadata = std::fs::metadata(&path).map_err(|error| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            code::SOLUTION_MISSING,
+            format!(
+                "solve project {project:?} of job {job_id} has no readable solution at {}: {error}; nothing was written",
+                path.display()
+            ),
+        )
+    })?;
+    if metadata.len() > MAX_SOLUTION_BYTES {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            code::SOLUTION_UNREADABLE,
+            format!(
+                "{} is {} bytes, above the {MAX_SOLUTION_BYTES}-byte limit; nothing was written",
+                path.display(),
+                metadata.len()
+            ),
+        ));
+    }
+    let solution_bytes = std::fs::read(&path).map_err(|error| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            code::SOLUTION_MISSING,
+            format!(
+                "cannot read {}: {error}; nothing was written",
+                path.display()
+            ),
+        )
+    })?;
+    let session_id = session_id_for(&project);
+    let prepared = prepare_from_solution(state, &solution_bytes, Some(&project), &session_id)?;
+    let mut response = merged_apply(state, &prepared.artifact.bytes, Some(&prepared))?;
+    if let Some(object) = response.as_object_mut() {
+        object.insert(
+            "source".to_string(),
+            json!({
+                "kind": "solve_job",
+                "job_id": job_id,
+                "project": project,
+                "solution_path": format!("projects/{project}/{SOLUTION_DIR}/{SOLUTION_FILE}"),
+                "solution_sha256": prepared.artifact.solution_sha256,
+                "runtime_source": prepared.runtime_source,
+                "runtime_sample_rate": prepared.sample_rate,
+                "runtime_lanes": prepared.lanes,
+            }),
+        );
+    }
+    Ok(response)
+}
+
+/// 预检 -> [crate::model::apply_calibration_artifact] -> 回执。
+fn merged_apply(
+    state: &std::sync::Arc<DaemonState>,
+    bytes: &[u8],
+    prepared: Option<&PreparedArtifact>,
+) -> Result<Value, ApiError> {
+    let (candidate, runtime) = candidate_for_state(state)?;
+    let preview = match prepared {
+        Some(prepared) => prepared.preview.clone(),
+        None => preview_merge(
+            bytes,
+            &candidate,
+            runtime.dac_channels,
+            Some(runtime.sample_rate),
+        )?,
+    };
+    let before = state.model().snapshot().model;
+    let applied = model::apply_calibration_artifact(state, bytes)?;
+    // 权威判据是 apply 自己的回执（它用的候选模型可能比预检时新了几毫秒）。
+    let used = applied
+        .calibration
+        .get("used")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if prepared.is_some() && preview.used() && !used {
+        // 预检说会合并，apply 的回执说没合并：只可能是这中间有人改了 model。模型与图已经写下去了，
+        // 所以如实报冲突（带完整回执），绝不假装成功、也不回滚到"半截"状态。
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            code::MERGE_MISMATCH,
+            format!(
+                "the calibration artifact was written and graph {} was committed, but the compile did not merge its modal EQ (the model changed between the fingerprint pre-check and the apply); model.json was written — re-apply to recompute the fingerprint against the current model",
+                applied.graph_id
+            ),
+        )
+        .with_details(json!({
+            "model_written": true,
+            "graph_id": applied.graph_id,
+            "version": applied.model.version,
+            "calibration": applied.calibration,
+            "preview": preview.to_json(),
+        })));
+    }
+    let connected_before = before.cells.iter().filter(|cell| cell.connected).count();
+    let connected_after = applied
+        .model
+        .cells
+        .iter()
+        .filter(|cell| cell.connected)
+        .count();
+    let artifact_block = prepared.map(|prepared| {
+        let mut summary = prepared.artifact.summary_json();
+        if let Some(object) = summary.as_object_mut() {
+            object.insert("preview".to_string(), preview.to_json());
+        }
+        summary
+    });
+    Ok(json!({
+        "ok": true,
+        "mode": "merged",
+        "graph_id": applied.graph_id,
+        "model_written": true,
+        "applied": {
+            "version": applied.model.version,
+            "config_version": applied.model.version,
+            "dac_channels": applied.model.dac_channels,
+            "apply_at": applied.apply_at,
+            "latency": applied.latency,
+            "calibration": applied.calibration,
+            "modal_eq": preview.to_json(),
+            "artifact": artifact_block.unwrap_or(Value::Null),
+        },
+        "model_before": {
+            "version": before.version,
+            "cells": before.cells.len(),
+            "connected_cells": connected_before,
+        },
+        "model_routing": {
+            "cells": applied.model.cells.len(),
+            "connected_cells": connected_after,
+            "folds_expected": connected_after,
+            "note": "the merged apply compiled the model with its own routing cells (one content fold per connected cell), so /api/status.readback.content.folds still lists the model's connections (src/dst/gain) instead of the identity folds a raw plan push would install; compare readback.protection.entries[].peq_bands with the model's own PEQ to see the merged bands",
+        },
+    }))
+}
+
+/// 校准服务的错误 -> REST 错误体（保留状态码/稳定码/details）。
+fn calibration_to_api(error: CalibrationError) -> ApiError {
+    let mut api = ApiError::new(error.status(), error.code(), error.message());
+    if !error.details().is_empty() {
+        api = api.with_details(Value::Object(error.details().clone()));
+    }
+    api
+}
+
+// ---------------------------------------------------------------------------
+// 单元测试
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use khaen_host::EngineConfig;
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::auth::AuthConfig;
+    use crate::calibration::service::{
+        AppliedVersion, ApplyPlan, ArtifactInfo, CalibrationService, CalibrationStatus, JobInputs,
+        JobPage, JobQuery, JobRecord, NewJob, RollbackTarget, SolveJobSummary, UploadRef,
+        JOB_KIND_CALIBRATION_SOLVE,
+    };
+    use crate::host_link::{HostLink, HostLinkConfig, Transport, TransportError, WireReply};
+    use crate::model::calibration::{
+        live_config_fingerprint, resolve_for_compile, CalibrationArtifact, CalibrationStore,
+    };
+
+    /// 测试用临时状态目录（Drop 时递归删除）。
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU32 = AtomicU32::new(0);
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "khaen-daemon-t374-{}-{tag}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 假 rt-host：记录收到的契约 B 请求，按 op 答 channels_status / status / prepare / commit。
+    ///
+    /// 不碰 socket、不碰设备；prepare/commit 的回执与生产同形（engine_token / version / graph_id）。
+    #[derive(Debug, Default)]
+    struct FakeRtHost {
+        calls: Mutex<Vec<Value>>,
+    }
+
+    impl FakeRtHost {
+        fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        fn calls(&self) -> Vec<Value> {
+            self.calls.lock().expect("calls").clone()
+        }
+
+        fn ops(&self) -> Vec<String> {
+            self.calls()
+                .iter()
+                .filter_map(|call| call["op"].as_str().map(str::to_string))
+                .collect()
+        }
+    }
+
+    impl Transport for FakeRtHost {
+        fn exchange(
+            &self,
+            request: &Value,
+            _timeout: Duration,
+        ) -> Result<WireReply, TransportError> {
+            self.calls.lock().expect("calls").push(request.clone());
+            match request["op"].as_str() {
+                // 4 路内容声道 -> 8 路 DAC、48 kHz、128 帧（与夹具一致）。
+                Some("channels_status") => Ok(WireReply::Success(json!({
+                    "ok": true,
+                    "input_mode": "aes67",
+                    "current": {
+                        "content_channels": 4,
+                        "channels": 8,
+                        "sample_rate": 48_000,
+                        "block_frames": 128,
+                        "plan_rate": 48_000,
+                        "aes67_channels": 4,
+                    },
+                    "format": { "sample_rate": 48_000, "block_frames": 128 },
+                }))),
+                Some("status") => Ok(WireReply::Success(json!({
+                    "ok": true,
+                    "actual_version": 7,
+                    "graph_id": "graph-around",
+                }))),
+                Some("prepare") => Ok(WireReply::Success(json!({
+                    "ok": true,
+                    "engine_token": "tok-1",
+                    "staged": true,
+                }))),
+                Some("commit") => Ok(WireReply::Success(json!({
+                    "ok": true,
+                    "version": 8,
+                    "graph_id": "graph-2",
+                    "applied_block": 11,
+                }))),
+                other => Ok(WireReply::Failure {
+                    code: "unsupported".to_string(),
+                    message: format!("op {other:?} is not served by this test rt-host"),
+                    body: json!({ "ok": false, "error": "unsupported" }),
+                }),
+            }
+        }
+    }
+
+    /// 假校准服务：只实现本模块用到的两条路（job/solve_summary 与 apply/apply_committed）。
+    struct FakeSolveService {
+        record: JobRecord,
+        summary: Option<SolveJobSummary>,
+        apply_plan: Option<ApplyPlan>,
+        committed: Mutex<Option<AppliedVersion>>,
+    }
+
+    impl FakeSolveService {
+        /// 一个 succeeded 的求解 job（工程 = project）。
+        fn solve(job_id: &str, project: &str) -> Arc<Self> {
+            let mut record = queued_record(job_id);
+            record.state = JobState::Succeeded;
+            record.verdict = Some("PREDICTED_ONLY".to_string());
+            Arc::new(Self {
+                record,
+                summary: Some(SolveJobSummary {
+                    project: project.to_string(),
+                    solution_sha256: "0".repeat(64),
+                    plan_sha256: "1".repeat(64),
+                    plan_graph_id: "graph-solved".to_string(),
+                    manifest_sha256: "2".repeat(64),
+                    channels: vec![0, 7],
+                    admission_accepted: true,
+                    verdict: "PREDICTED_ONLY".to_string(),
+                    fit_warnings: 0,
+                }),
+                apply_plan: None,
+                committed: Mutex::new(None),
+            })
+        }
+
+        /// 一个可 apply 的 job（raw 回归测试用：apply 返回工程方案路径）。
+        fn with_plan(job_id: &str, plan_path: PathBuf, plan_sha256: &str) -> Arc<Self> {
+            let service = Self {
+                record: queued_record(job_id),
+                summary: None,
+                apply_plan: Some(ApplyPlan {
+                    job_id: job_id.to_string(),
+                    plan_path,
+                    plan_sha256: plan_sha256.to_string(),
+                }),
+                committed: Mutex::new(None),
+            };
+            Arc::new(service)
+        }
+    }
+
+    fn queued_record(job_id: &str) -> JobRecord {
+        let new_job = NewJob {
+            kind: JOB_KIND_CALIBRATION_SOLVE.to_string(),
+            inputs: JobInputs {
+                plan_sha: "0".repeat(64),
+                baseline_upload_id: "1".repeat(64),
+                applied_upload_id: "2".repeat(64),
+                centers_hz: vec![100.0],
+                tolerance_db: 2.0,
+                min_bands: 1,
+            },
+            baseline: UploadRef {
+                upload_id: "1".repeat(64),
+                sha256: "1".repeat(64),
+                bytes: 1,
+                path: PathBuf::from("baseline.wav"),
+            },
+            applied: UploadRef {
+                upload_id: "2".repeat(64),
+                sha256: "2".repeat(64),
+                bytes: 2,
+                path: PathBuf::from("applied.wav"),
+            },
+        };
+        JobRecord::new_queued(job_id, &new_job, Some("2026-12-14T00:00:00Z".to_string()))
+    }
+
+    impl CalibrationService for FakeSolveService {
+        fn status(&self) -> Result<CalibrationStatus, CalibrationError> {
+            Ok(CalibrationStatus {
+                wired: true,
+                engine: Some("fake".to_string()),
+                active_job: None,
+                last_job_id: Some(self.record.job_id.clone()),
+                last_verdict: self.record.verdict.clone(),
+                reason: None,
+            })
+        }
+
+        fn start_job(&self, _request: &NewJob) -> Result<JobRecord, CalibrationError> {
+            Err(CalibrationError::internal(
+                "the test service does not start jobs",
+            ))
+        }
+
+        fn list_jobs(&self, _query: &JobQuery) -> Result<JobPage, CalibrationError> {
+            Ok(JobPage {
+                jobs: Vec::new(),
+                total: 0,
+            })
+        }
+
+        fn job(&self, job_id: &str) -> Result<JobRecord, CalibrationError> {
+            if job_id == self.record.job_id {
+                Ok(self.record.clone())
+            } else {
+                Err(CalibrationError::job_not_found(job_id))
+            }
+        }
+
+        fn cancel(&self, _job_id: &str) -> Result<JobRecord, CalibrationError> {
+            Err(CalibrationError::internal(
+                "not supported by the test service",
+            ))
+        }
+
+        fn artifacts(&self, _job_id: &str) -> Result<Vec<ArtifactInfo>, CalibrationError> {
+            Ok(Vec::new())
+        }
+
+        fn read_artifact(&self, _job_id: &str, _name: &str) -> Result<Vec<u8>, CalibrationError> {
+            Err(CalibrationError::internal(
+                "not supported by the test service",
+            ))
+        }
+
+        fn apply(&self, job_id: &str) -> Result<ApplyPlan, CalibrationError> {
+            match &self.apply_plan {
+                Some(plan) if plan.job_id == job_id => Ok(plan.clone()),
+                _ => Err(CalibrationError::plan_unavailable(
+                    job_id,
+                    "the test service has no plan for this job",
+                )),
+            }
+        }
+
+        fn apply_committed(
+            &self,
+            _job_id: &str,
+            applied: &AppliedVersion,
+        ) -> Result<JobRecord, CalibrationError> {
+            *self.committed.lock().expect("committed") = Some(applied.clone());
+            let mut record = self.record.clone();
+            record.apply.state = crate::calibration::service::ApplyState::Applied;
+            record.apply.applied_version = Some(applied.version);
+            record.apply.plan_sha256 = self.apply_plan.as_ref().map(|p| p.plan_sha256.clone());
+            Ok(record)
+        }
+
+        fn rollback(&self, _job_id: &str) -> Result<RollbackTarget, CalibrationError> {
+            Err(CalibrationError::internal(
+                "not supported by the test service",
+            ))
+        }
+
+        fn rollback_committed(
+            &self,
+            _job_id: &str,
+            _applied: &AppliedVersion,
+        ) -> Result<JobRecord, CalibrationError> {
+            Err(CalibrationError::internal(
+                "not supported by the test service",
+            ))
+        }
+
+        fn solve_summary(&self, job_id: &str) -> Option<SolveJobSummary> {
+            if job_id == self.record.job_id {
+                self.summary.clone()
+            } else {
+                None
+            }
+        }
+    }
+
+    /// 有真实路由/分频的 model.json：4 路内容声道 -> 8 路 DAC，前置低频折进炮（-6 dB）。
+    fn model_json() -> Value {
+        json!({
+            "schema": "khaen-model/v1",
+            "version": 3,
+            "dac_channels": 8,
+            "content_id_scheme": "stable-v2",
+            "content_channels": [
+                { "id": "s:bus/0", "label": "L", "stream_id": "bus", "channel_in_stream": 0 },
+                { "id": "s:bus/1", "label": "R", "stream_id": "bus", "channel_in_stream": 1 },
+                { "id": "s:bus/2", "label": "C", "stream_id": "bus", "channel_in_stream": 2 },
+                { "id": "s:bus/3", "label": "LFE", "stream_id": "bus", "channel_in_stream": 3 }
+            ],
+            "channels": [
+                {
+                    "id": "motu:0", "sink_id": "motu", "index": 0, "role": "L", "name": "front-left",
+                    "design": { "hpf_hz": 80.0, "hpf_type": "LR4", "lpf_hz": 0.0, "lpf_type": "LR4" }
+                },
+                {
+                    "id": "motu:7", "sink_id": "motu", "index": 7, "role": "Sub", "name": "sub",
+                    "design": { "hpf_hz": 0.0, "hpf_type": "LR4", "lpf_hz": 120.0, "lpf_type": "LR4" }
+                }
+            ],
+            "cells": [
+                { "in_channel": "s:bus/0", "out_channel": "motu:0", "gain_db": 0.0, "connected": true },
+                { "in_channel": "s:bus/0", "out_channel": "motu:7", "gain_db": -6.0, "connected": true },
+                { "in_channel": "s:bus/3", "out_channel": "motu:0", "gain_db": 0.0, "connected": true },
+                { "in_channel": "s:bus/3", "out_channel": "motu:7", "gain_db": 0.0, "connected": true }
+            ]
+        })
+    }
+
+    /// 写一份 model.json，返回字节（前后对比用）。
+    fn seed_model(dir: &std::path::Path) -> Vec<u8> {
+        let bytes = serde_json::to_vec_pretty(&model_json()).expect("encode model");
+        std::fs::write(dir.join("model.json"), &bytes).expect("write model.json");
+        bytes
+    }
+
+    /// 一条已知稳定的 RBJ 双二阶段（与 tests/model_calibration.rs 的夹具一致）。
+    fn band() -> Value {
+        json!({
+            "type": "peaking",
+            "freq_hz": 63.0,
+            "q": 8.0,
+            "gain_db": -4.5,
+            "b": [0.5, -0.5, 0.25],
+            "a": [1.0, -0.5, 0.25],
+        })
+    }
+
+    fn solved_channel(dac: u16, name: &str, bands: Vec<Value>) -> Value {
+        json!({
+            "dac": dac,
+            "name": name,
+            "group": "subs",
+            "curve": Value::Null,
+            "peq": { "band_count": bands.len(), "bands": bands },
+            "fit": Value::Null,
+        })
+    }
+
+    /// solution.json 字节（schema 与求解 job 一致；plan.sample_rate_hz 可改）。
+    fn solution_bytes(sample_rate: u32, channels: Vec<Value>) -> Vec<u8> {
+        json!({
+            "schema": SOLUTION_SCHEMA,
+            "kind": JOB_KIND_CALIBRATION_SOLVE,
+            "project": "default",
+            "verdict": { "status": "PREDICTED_ONLY", "applied": false },
+            "channels": channels,
+            "plan": { "path": "plan/plan.bin", "sample_rate_hz": sample_rate, "block_size": 128, "channels": 8 },
+            "notes": [],
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    /// 一份"两个通道有解、一个通道没有解"的标准 solution。
+    fn standard_solution() -> Vec<u8> {
+        solution_bytes(
+            48_000,
+            vec![
+                solved_channel(0, "FRONT-L", vec![band(), band()]),
+                solved_channel(7, "SUB1", vec![band()]),
+                solved_channel(3, "CENTER", Vec::new()),
+            ],
+        )
+    }
+
+    fn context(fingerprint: &str) -> ArtifactContext {
+        ArtifactContext {
+            config_fingerprint: fingerprint.to_string(),
+            sample_rate: 48_000,
+            lanes: 8,
+            session_id: "cal-default-1".to_string(),
+        }
+    }
+
+    /// 起一个带真 model.json + 假 rt-host（+ 可选假校准服务）的 daemon 状态。
+    fn state_with(
+        tag: &str,
+        service: Option<Arc<FakeSolveService>>,
+    ) -> (TempDir, Arc<DaemonState>, Arc<FakeRtHost>) {
+        let dir = TempDir::new(tag);
+        seed_model(dir.path());
+        let fake = FakeRtHost::new();
+        let transport: Arc<dyn Transport> = fake.clone();
+        let link = HostLink::with_transport(
+            HostLinkConfig::rt_host("/nonexistent/khaen-t374-test.sock"),
+            transport,
+        );
+        let mut build = DaemonState::new_with_auth(
+            EngineConfig {
+                block_frames: 128,
+                sample_rate: 48_000,
+                input_channels: 4,
+                output_channels: 8,
+            },
+            AuthConfig::for_tests(dir.path()),
+        )
+        .expect("daemon state");
+        if let Some(service) = service {
+            build = build.with_calibration(service);
+        }
+        let state = Arc::new(build.with_host_link(link));
+        (dir, state, fake)
+    }
+
+    /// 当前 model 生成一份模型指纹（与 daemon 预检/apply 同口径）。
+    fn model_fingerprint(state: &DaemonState) -> String {
+        let (candidate, _) = candidate_for_state(state).expect("candidate model");
+        live_config_fingerprint(&candidate)
+    }
+
+    /// 用当前 model + 状态目录里的产物编译一次（folds / 每 lane 段数）。
+    fn compile_state(state: &DaemonState) -> (Vec<(u16, u16, f32)>, Vec<usize>) {
+        let (runtime, _) = model::probe_runtime(state);
+        let runtime = runtime.expect("runtime format");
+        let snapshot = state.model().snapshot();
+        let store = CalibrationStore::new(state.state_dir());
+        let mut config = runtime.compile_config();
+        config.calibration = Some(resolve_for_compile(
+            &store,
+            &snapshot.model,
+            runtime.dac_channels,
+            Some(runtime.sample_rate),
+        ));
+        let compiled = model::compile(&snapshot.model, &config).expect("model compiles");
+        let folds = compiled
+            .plan
+            .content
+            .as_ref()
+            .map(|content| {
+                content
+                    .folds
+                    .iter()
+                    .map(|fold| (fold.src, fold.dst, fold.gain))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let peq: Vec<usize> = compiled
+            .plan
+            .protection
+            .as_ref()
+            .map(|protection| {
+                protection
+                    .entries
+                    .iter()
+                    .map(|entry| entry.peq.len())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        (folds, peq)
+    }
+
+    /// 异步调 handler 并取 (状态码, JSON body)。
+    async fn call(state: &Arc<DaemonState>, body: Vec<u8>) -> (u16, Value) {
+        use axum::extract::State as AxumState;
+        let response =
+            super::model_calibration(AxumState(Arc::clone(state)), axum::body::Body::from(body))
+                .await;
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("response is JSON")
+        };
+        (status, value)
+    }
+
+    // ---- ① 转换：bands 与 dac 下标 ----------------------------------------
+
+    #[test]
+    fn solution_converts_into_an_artifact_with_the_solver_dac_indices() {
+        let artifact = artifact_from_solution(
+            &standard_solution(),
+            &context("fnv1a64:abc"),
+            Some("default"),
+        )
+        .expect("conversion succeeds");
+        // 只含有解的通道，按 DAC 升序；没有解出 band 的通道不进产物。
+        assert_eq!(artifact.lanes, vec![0, 7], "{}", artifact.lanes.len());
+        assert_eq!(artifact.bands, 3);
+        assert_eq!(artifact.channels_without_bands, vec![3]);
+        assert_eq!(artifact.session_id, "cal-default-1");
+        assert_eq!(artifact.sample_rate, 48_000);
+        assert_eq!(artifact.config_fingerprint, "fnv1a64:abc");
+        assert_eq!(artifact.project.as_deref(), Some("default"));
+        assert_eq!(
+            artifact.solution_sha256,
+            khaen_host::sha256_hex(&standard_solution())
+        );
+        assert_eq!(
+            artifact.artifact_sha256(),
+            khaen_host::sha256_hex(&artifact.bytes)
+        );
+        // 产物必须是 daemon 自己的解析器能读的合法产物。
+        let parsed = CalibrationArtifact::parse(&artifact.bytes).expect("artifact parses");
+        assert_eq!(parsed.schema, SCHEMA);
+        assert_eq!(parsed.session_id, "cal-default-1");
+        assert_eq!(parsed.sample_rate, 48_000);
+        assert_eq!(parsed.config_fingerprint, "fnv1a64:abc");
+        assert!(parsed.modal_eq.include);
+        assert!(parsed.delay.channels.is_empty(), "no delay is invented");
+        assert_eq!(parsed.modal_eq.channels.len(), 2);
+        assert_eq!(parsed.modal_eq.channels[0].index, 0);
+        assert_eq!(parsed.modal_eq.channels[0].channel, "FRONT-L");
+        assert_eq!(parsed.modal_eq.channels[0].bands.len(), 2);
+        assert_eq!(parsed.modal_eq.channels[1].index, 7);
+        assert_eq!(parsed.modal_eq.channels[1].channel, "SUB1");
+        assert_eq!(parsed.modal_eq.channels[1].bands.len(), 1);
+        // 系数逐字照抄（daemon 不重算）。
+        let band = &parsed.modal_eq.channels[0].bands[0];
+        assert_eq!(band.band_type, "peaking");
+        assert_eq!(band.freq_hz, 63.0);
+        assert_eq!(band.q, 8.0);
+        assert_eq!(band.gain_db, -4.5);
+        assert_eq!(band.b, [0.5, -0.5, 0.25]);
+        assert_eq!(band.a, [1.0, -0.5, 0.25]);
+        // 追溯：notes 里写明系数来源、延迟段为空、指纹口径。
+        let notes = parsed.notes.join(" | ");
+        assert!(notes.contains("copied verbatim"), "{notes}");
+        assert!(notes.contains("delay section is empty"), "{notes}");
+        assert!(notes.contains("fnv1a64:abc"), "{notes}");
+        assert!(notes.contains("motu:3"), "{notes}");
+    }
+
+    #[test]
+    fn session_ids_are_project_tagged_and_bounded() {
+        let session = session_id_for("default");
+        assert!(session.starts_with("cal-default-"), "{session}");
+        assert!(session.len() <= MAX_SESSION_ID_CHARS, "{session}");
+        let weird = session_id_for("my project / 2026-12-14");
+        assert!(!weird.contains(' ') && !weird.contains('/'), "{weird}");
+        let long = session_id_for(&"x".repeat(200));
+        assert!(long.chars().count() <= MAX_SESSION_ID_CHARS, "{long}");
+        assert!(
+            long.chars().count() < 200,
+            "the project tag is capped, not copied verbatim: {long}"
+        );
+        // 两个工程不会得到同一个前缀。
+        assert_ne!(
+            session_id_for("alpha").split('-').nth(1),
+            session_id_for("beta").split('-').nth(1)
+        );
+    }
+
+    // ---- ② 转换 fail-closed ------------------------------------------------
+
+    #[test]
+    fn conversion_is_fail_closed_and_names_every_broken_field() {
+        let good = standard_solution();
+        let mut cases: Vec<(&'static str, Vec<u8>, &'static str)> = Vec::new();
+
+        // 缺 peq
+        let mut value: Value = serde_json::from_slice(&good).expect("solution json");
+        value["channels"][0]
+            .as_object_mut()
+            .expect("object")
+            .remove("peq");
+        cases.push((
+            "missing peq",
+            value.to_string().into_bytes(),
+            code::SOLUTION_PEQ,
+        ));
+        // 缺 peq.bands
+        let mut value: Value = serde_json::from_slice(&good).expect("solution json");
+        value["channels"][0]["peq"]
+            .as_object_mut()
+            .expect("peq")
+            .remove("bands");
+        cases.push((
+            "missing peq.bands",
+            value.to_string().into_bytes(),
+            code::SOLUTION_PEQ,
+        ));
+        // dac 越界（8 条 lane，dac = 8）
+        let mut value: Value = serde_json::from_slice(&good).expect("solution json");
+        value["channels"][0]["dac"] = json!(8);
+        cases.push((
+            "dac out of range",
+            value.to_string().into_bytes(),
+            code::SOLUTION_DAC_OUT_OF_RANGE,
+        ));
+        // dac 不是索引
+        let mut value: Value = serde_json::from_slice(&good).expect("solution json");
+        value["channels"][0]["dac"] = json!("zero");
+        cases.push((
+            "bad dac",
+            value.to_string().into_bytes(),
+            code::SOLUTION_DAC,
+        ));
+        // 重复 dac
+        let mut value: Value = serde_json::from_slice(&good).expect("solution json");
+        value["channels"][1]["dac"] = json!(0);
+        cases.push((
+            "duplicate dac",
+            value.to_string().into_bytes(),
+            code::SOLUTION_DAC,
+        ));
+        // 采样率不符
+        let mismatch = solution_bytes(44_100, vec![solved_channel(0, "FRONT-L", vec![band()])]);
+        cases.push(("sample rate mismatch", mismatch, code::SAMPLE_RATE_MISMATCH));
+        // 没有声明采样率
+        let mut value: Value = serde_json::from_slice(&good).expect("solution json");
+        value["plan"]
+            .as_object_mut()
+            .expect("plan")
+            .remove("sample_rate_hz");
+        cases.push((
+            "missing sample rate",
+            value.to_string().into_bytes(),
+            code::SOLUTION_SAMPLE_RATE,
+        ));
+        // schema 不符
+        let mut value: Value = serde_json::from_slice(&good).expect("solution json");
+        value["schema"] = json!("khaen-calibration-solution/v2");
+        cases.push((
+            "wrong schema",
+            value.to_string().into_bytes(),
+            code::SOLUTION_SCHEMA,
+        ));
+        // 缺 channels
+        let mut value: Value = serde_json::from_slice(&good).expect("solution json");
+        value.as_object_mut().expect("object").remove("channels");
+        cases.push((
+            "missing channels",
+            value.to_string().into_bytes(),
+            code::SOLUTION_CHANNELS,
+        ));
+        // 未归一化的 a0
+        let mut value: Value = serde_json::from_slice(&good).expect("solution json");
+        value["channels"][0]["peq"]["bands"][0]["a"][0] = json!(2.0);
+        cases.push((
+            "non-normalised a0",
+            value.to_string().into_bytes(),
+            code::SOLUTION_BAND,
+        ));
+        // freq_hz 非正
+        let mut value: Value = serde_json::from_slice(&good).expect("solution json");
+        value["channels"][0]["peq"]["bands"][0]["freq_hz"] = json!(0.0);
+        cases.push((
+            "zero frequency",
+            value.to_string().into_bytes(),
+            code::SOLUTION_BAND,
+        ));
+        // 一条 band 都没有
+        cases.push((
+            "no solved bands",
+            solution_bytes(48_000, vec![solved_channel(0, "FRONT-L", Vec::new())]),
+            code::SOLUTION_EMPTY,
+        ));
+        // 坏 JSON
+        cases.push(("broken json", b"{".to_vec(), code::SOLUTION_UNREADABLE));
+
+        for (label, bytes, expected) in cases {
+            let error = artifact_from_solution(&bytes, &context("fnv1a64:abc"), None)
+                .expect_err(&format!("{label} must fail"));
+            assert_eq!(error.kind(), expected, "{label}: {error}");
+            assert!(!error.message().is_empty(), "{label}: empty message");
+            assert!(error.status().is_client_error(), "{label}: {error}");
+        }
+    }
+
+    // ---- ③ 端点：merged apply 走通 -----------------------------------------
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn merged_apply_from_a_solve_job_merges_the_modal_eq_and_returns_a_graph_id() {
+        let service = FakeSolveService::solve("job-0007", "default");
+        let (dir, state, fake) = state_with("merged-ok", Some(Arc::clone(&service)));
+        let solution_path = dir
+            .path()
+            .join("projects")
+            .join("default")
+            .join("solution")
+            .join("solution.json");
+        std::fs::create_dir_all(solution_path.parent().expect("dir")).expect("create solution dir");
+        std::fs::write(&solution_path, standard_solution()).expect("write solution.json");
+        let fingerprint = model_fingerprint(&state);
+
+        let (status, body) = call(&state, br#"{"job":"job-0007"}"#.to_vec()).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["ok"], json!(true), "{body}");
+        assert_eq!(body["mode"], json!("merged"), "{body}");
+        assert_eq!(body["model_written"], json!(true), "{body}");
+        // merged 路径的 graph_id 是**按 model 编译出来的那份方案**自己的 graph_id
+        // （apply_candidate 记的是方案库里的 record.graph_id，不是 commit 回执里引擎自报的那个）：
+        // 64 位十六进制、与身份无关地每份方案不同。
+        let graph_id = body["graph_id"].as_str().expect("graph_id");
+        assert_eq!(graph_id.len(), 64, "{body}");
+        assert!(
+            graph_id.chars().all(|c| c.is_ascii_hexdigit()),
+            "{graph_id}"
+        );
+        // commit 回执的 applied_block 原样进回执（apply_at）。
+        assert_eq!(body["applied"]["apply_at"], json!(11), "{body}");
+        assert_eq!(body["applied"]["version"], json!(4), "{body}");
+        assert_eq!(
+            body["applied"]["calibration"]["used"],
+            json!(true),
+            "{body}"
+        );
+        assert_eq!(
+            body["applied"]["calibration"]["session_id"],
+            json!(body["applied"]["artifact"]["session_id"]
+                .as_str()
+                .expect("session")),
+            "{body}"
+        );
+        assert!(body["applied"]["artifact"]["session_id"]
+            .as_str()
+            .expect("session")
+            .starts_with("cal-default-"));
+        assert_eq!(
+            body["applied"]["artifact"]["sample_rate"],
+            json!(48_000),
+            "{body}"
+        );
+        assert_eq!(
+            body["applied"]["artifact"]["config_fingerprint"],
+            json!(fingerprint),
+            "{body}"
+        );
+        assert_eq!(body["applied"]["artifact"]["bands"], json!(3), "{body}");
+        assert_eq!(
+            body["applied"]["artifact"]["lanes"],
+            json!([0, 7]),
+            "{body}"
+        );
+        assert_eq!(
+            body["applied"]["artifact"]["channels_without_bands"],
+            json!([3]),
+            "{body}"
+        );
+        assert_eq!(body["source"]["kind"], json!("solve_job"), "{body}");
+        assert_eq!(body["source"]["project"], json!("default"), "{body}");
+        // 控制面确实走过 prepare + commit。
+        let ops = fake.ops();
+        assert!(ops.contains(&"prepare".to_string()), "{ops:?}");
+        assert!(ops.contains(&"commit".to_string()), "{ops:?}");
+        // model.json 落盘（版本 +1），产物也落盘（重启后 startup_apply 会再合并一次）。
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("model.json")).expect("model"))
+                .expect("model json");
+        assert_eq!(stored["version"], json!(4), "{stored}");
+        let artifact_path = CalibrationStore::new(dir.path()).path();
+        let persisted = std::fs::read(&artifact_path).expect("artifact persisted");
+        let persisted: Value = serde_json::from_slice(&persisted).expect("artifact json");
+        assert_eq!(
+            persisted["config_fingerprint"],
+            json!(fingerprint),
+            "{persisted}"
+        );
+        assert!(
+            persisted["notes"].as_array().map(Vec::len).unwrap_or(0) >= 5,
+            "the artifact carries its traceability notes: {persisted}"
+        );
+    }
+
+    // ---- ④ 端点：坏产物 400 且不动 model.json ------------------------------
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn merged_apply_rejects_an_unusable_artifact_without_writing_model_json() {
+        let (dir, state, fake) = state_with("merged-bad", None);
+        let before = std::fs::read(dir.path().join("model.json")).expect("model before");
+        let fingerprint = model_fingerprint(&state);
+        // 合法 JSON、合法指纹，但 a0 未归一化：解析侧必须拒。
+        let mut artifact: Value = serde_json::from_slice(
+            &artifact_from_solution(&standard_solution(), &context(&fingerprint), None)
+                .expect("conversion")
+                .bytes,
+        )
+        .expect("artifact json");
+        artifact["modal_eq"]["channels"][0]["bands"][0]["a"][0] = json!(2.0);
+
+        let (status, body) = call(&state, artifact.to_string().into_bytes()).await;
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(
+            body["error"]["code"],
+            json!(code::INVALID_ARTIFACT),
+            "{body}"
+        );
+        let message = body["error"]["message"].as_str().expect("message");
+        assert!(message.contains("a0"), "{message}");
+        // model.json 一个字节都没变；产物没落盘；控制面没被调用。
+        let after = std::fs::read(dir.path().join("model.json")).expect("model after");
+        assert_eq!(before, after, "model.json must be untouched");
+        assert!(!CalibrationStore::new(dir.path()).path().exists());
+        assert!(
+            !fake.ops().contains(&"prepare".to_string()),
+            "{:?}",
+            fake.ops()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn merged_apply_refuses_an_artifact_from_another_configuration() {
+        let (dir, state, _fake) = state_with("merged-stale", None);
+        let before = std::fs::read(dir.path().join("model.json")).expect("model before");
+        let stale = "fnv1a64:0000000000000000";
+        let artifact = artifact_from_solution(&standard_solution(), &context(stale), None)
+            .expect("conversion")
+            .bytes;
+
+        let (status, body) = call(&state, artifact).await;
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(
+            body["error"]["code"],
+            json!(code::FINGERPRINT_MISMATCH),
+            "{body}"
+        );
+        let message = body["error"]["message"].as_str().expect("message");
+        assert!(message.contains(stale), "{message}");
+        assert!(message.contains("live fingerprints"), "{message}");
+        assert_eq!(
+            std::fs::read(dir.path().join("model.json")).expect("model after"),
+            before,
+            "model.json must be untouched"
+        );
+        assert!(!CalibrationStore::new(dir.path()).path().exists());
+    }
+
+    // ---- ⑤ 路由保持：folds 不是 identity ------------------------------------
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn merged_apply_keeps_the_model_routing_folds_instead_of_identity() {
+        let service = FakeSolveService::solve("job-0009", "default");
+        let (dir, state, _fake) = state_with("merged-routing", Some(Arc::clone(&service)));
+        let solution_path = dir
+            .path()
+            .join("projects")
+            .join("default")
+            .join("solution")
+            .join("solution.json");
+        std::fs::create_dir_all(solution_path.parent().expect("dir")).expect("create dir");
+        std::fs::write(&solution_path, standard_solution()).expect("write solution.json");
+
+        let (folds_before, peq_before) = compile_state(&state);
+        assert_eq!(folds_before.len(), 4, "{folds_before:?}");
+        assert_eq!(
+            peq_before[0], 2,
+            "IIR LR4 HPF = two biquads: {peq_before:?}"
+        );
+
+        let (status, body) = call(&state, br#"{"job":"job-0009"}"#.to_vec()).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["model_routing"]["folds_expected"], json!(4), "{body}");
+
+        let (folds_after, peq_after) = compile_state(&state);
+        // 路由保持：folds 与 apply 之前逐条一致（src slot / dst DAC / 线性增益）。
+        assert_eq!(
+            folds_after, folds_before,
+            "the merged apply must not rewire"
+        );
+        // 而且它不是 identity：前置低频确实折进了炮（-6 dB = 0.5012）。
+        assert_eq!(folds_after[0], (0, 0, 1.0));
+        assert_eq!(folds_after[1].0, 0);
+        assert_eq!(folds_after[1].1, 7);
+        assert!(
+            (folds_after[1].2 - 0.501_187_3).abs() < 1e-5,
+            "{folds_after:?}"
+        );
+        assert_eq!(folds_after[2], (3, 0, 1.0));
+        assert_eq!(folds_after[3], (3, 7, 1.0));
+        // PEQ 段数增加：lane 0 多 2 段、lane 7 多 1 段，其它 lane 不变。
+        assert_eq!(
+            peq_after[0],
+            peq_before[0] + 2,
+            "lane 0 keeps its crossover sections and gains the solved bands: {peq_before:?} -> {peq_after:?}"
+        );
+        assert_eq!(
+            peq_after[7],
+            peq_before[7] + 1,
+            "lane 7 (sub) gains its solved band: {peq_before:?} -> {peq_after:?}"
+        );
+        assert_eq!(peq_after[3], peq_before[3], "lane 3 has no solved band");
+    }
+
+    // ---- ⑥ 默认 raw 路径行为不变（回归） -----------------------------------
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn raw_job_apply_still_pushes_the_project_plan_and_leaves_the_model_alone() {
+        use axum::extract::Path as AxumPath;
+        use axum::extract::State as AxumState;
+
+        let (dir, state, fake) = state_with("raw-apply", None);
+        let before = std::fs::read(dir.path().join("model.json")).expect("model before");
+        // 求解 job 推给引擎的是工程目录里的 plan.bin（identity 路由），不是 model 编译的结果。
+        let plan_path = dir
+            .path()
+            .join("projects")
+            .join("default")
+            .join("plan")
+            .join("plan.bin");
+        std::fs::create_dir_all(plan_path.parent().expect("dir")).expect("create plan dir");
+        std::fs::write(&plan_path, b"identity-plan-bytes").expect("write plan");
+        let plan_sha = khaen_host::sha256_hex(b"identity-plan-bytes");
+        let service = FakeSolveService::with_plan("job-0010", plan_path.clone(), &plan_sha);
+        let mut state = state;
+        // 服务必须在建 state 时注入：这里重建一个带服务的等价状态，但沿用同一份 model/产物目录。
+        let _ = &mut state;
+        let build = DaemonState::new_with_auth(
+            EngineConfig {
+                block_frames: 128,
+                sample_rate: 48_000,
+                input_channels: 4,
+                output_channels: 8,
+            },
+            AuthConfig::for_tests(dir.path()),
+        )
+        .expect("daemon state");
+        let transport: Arc<dyn Transport> = fake.clone();
+        let link = HostLink::with_transport(
+            HostLinkConfig::rt_host("/nonexistent/khaen-t374-raw.sock"),
+            transport,
+        );
+        let state = Arc::new(
+            build
+                .with_calibration(Arc::clone(&service) as Arc<dyn CalibrationService>)
+                .with_host_link(link),
+        );
+
+        // 旧单发语义：body 为空 = prepare + commit 一次完成。
+        let response = crate::calibration::api::apply_job(
+            AxumState(Arc::clone(&state)),
+            AxumPath("job-0010".to_string()),
+            axum::body::Body::empty(),
+        )
+        .await;
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["applied"], json!(true), "{body}");
+        assert_eq!(body["graph_id"], json!("graph-2"), "{body}");
+        assert_eq!(body["job_id"], json!("job-0010"), "{body}");
+        // raw 路径把**工程方案**原样交给控制面（prepare 的 plan_path 是工程目录那一份）。
+        let prepare = fake
+            .calls()
+            .into_iter()
+            .find(|call| call["op"] == json!("prepare"))
+            .expect("prepare was forwarded");
+        assert_eq!(
+            prepare["plan_path"],
+            json!(plan_path.to_string_lossy().to_string()),
+            "{prepare}"
+        );
+        assert_eq!(prepare["plan_sha256"], json!(plan_sha), "{prepare}");
+        // raw 路径不碰 model.json、也不写校准产物（它推的是方案，不是合并）。
+        assert_eq!(
+            std::fs::read(dir.path().join("model.json")).expect("model after"),
+            before
+        );
+        assert!(!CalibrationStore::new(dir.path()).path().exists());
+        // 回写走了服务的 apply_committed（commit 生效版本 8）。
+        let committed = service.committed.lock().expect("committed").clone();
+        assert_eq!(committed.map(|applied| applied.version), Some(8));
+    }
+}

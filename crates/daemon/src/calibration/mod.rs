@@ -26,6 +26,10 @@
 //!   `solution.json` / 工程 `manifest.sha256` / job 报告四方对账（sha256 + 字节数 + graph_id），
 //!   全部一致才复用**既有**两阶段控制面 apply（prepare -> commit）；不符即 409
 //!   `E_SOLVE_PLAN_MISMATCH`，同一 job 重复 apply 返回 409 + 既有回执（不重复下发）；
+//! - [`model_artifact`]：第 4 步 apply 的**合并**入口（POST /api/model/calibration）——把求解结果
+//!   `solution.json` 转成校准产物（`khaen-delay-proposal/v1`），再走
+//!   `model::apply_calibration_artifact` 把模态 EQ 合并进 model 的每 lane PEQ（路由/分频/低音管理
+//!   保留）；raw 的 job apply（推 `plan/plan.bin`）行为不变。
 //! - [`compare`]：第 4 步「对比」的只读端点（GET /api/calibration/compare）——把工程里已有的
 //!   真实产物拼成三条曲线（measured = analysis/ir 的实测幅度、target = targets/ 的当前目标曲线、
 //!   predicted = measured + solution.json 的 PEQ 级联），缺项一律 null + 稳定原因码，
@@ -63,6 +67,7 @@ pub mod level_search;
 pub mod measure_job;
 pub mod measure_tool;
 pub mod mic;
+pub mod model_artifact;
 pub mod not_wired;
 pub mod rt_host_backend;
 pub mod service;
