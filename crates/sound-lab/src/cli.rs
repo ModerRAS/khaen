@@ -7,6 +7,8 @@
 //!   khaen-sound lab plant --wav <path> --tag <t>
 //!   khaen-sound lab verify --version <id> --wav <path>
 //!   khaen-sound lab compare <verA> <verB>
+//!   khaen-sound lab nbd --scheme <id> --seed <N>（5 路独立内容同时播放：NBD）
+//!   khaen-sound lab nbd-compare [--runsheet <json>] [--dir <录音目录>]
 //!
 //! 共同参数：--data-dir <DIR>（默认 /var/lib/khaen-sound/lab，也可用环境变量 KHAEN_SOUND_LAB）。
 //!
@@ -279,6 +281,12 @@ pub fn usage() -> String {
         "        （读 runsheet.json + 同名录音，出 预测/实测/差 表；缺录音标 NOT_RUN）",
         "  khaen-sound lab bench [--plants <DIR>] [--out <DIR>] [--only <id>] [--render]",
         "                        [--band-cap <lo>:<hi>:<cap_db>]…（可重复）",
+        "  khaen-sound lab nbd --scheme <id|baseline-nosupport|系数目录> --seed <N>",
+        "                        [--plants <DIR>] [--out <DIR>] [--burst-s 5] [--silence-s 3]",
+        "                        [--gain-db -40] [--level-dbfs -24.5] [--noise-floor-dbfs -70.5]",
+        "        （NBD：5 路独立内容同时播放 + baseline 对照；落盘前过声压/信噪比双闸门）",
+        "  khaen-sound lab nbd-compare [--runsheet <json>] [--dir <录音目录>]",
+        "        （NBD 预测/实测/差 三列；缺录音标 NOT_RUN）",
         "",
         "共同参数: --data-dir <DIR>（默认 /var/lib/khaen-sound/lab，或环境变量 KHAEN_SOUND_LAB）",
         "",
@@ -313,6 +321,8 @@ pub fn run(args: &[String]) -> i32 {
         Some("compare") => cmd_compare(&data_dir, &rest[1..]),
         Some("bench") => crate::bench::run(&data_dir, &rest[1..]),
         Some("bench-compare") => crate::bench::compare(&data_dir, &rest[1..]),
+        Some("nbd") => crate::nbd::run(&data_dir, &rest[1..]),
+        Some("nbd-compare") => crate::nbd::compare(&data_dir, &rest[1..]),
         Some(other) => {
             eprintln!("未知 lab 子命令: {other}");
             eprintln!("{}", usage());
