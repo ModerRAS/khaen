@@ -41,6 +41,24 @@
 //! StageAudioEngine：本机（Windows 开发机）没有 ALSA，测试走 --backend fake，真设备走
 //! --backend alsa（默认）。fake 的产物在回执/JSON 里标 simulated:true，**不会**冒充真设备测量。
 //!
+//! # 逐通道驱动电平（T370b：2026-12-14 真机实测的链路增益差）
+//!
+//! 背景：一个 job 里所有通道原先共用一个驱动电平（--level-dbfs）。2026-12-14 在真机上用**同一个**
+//! -24 dBFS 扫频逐通道回采，峰值差得离谱——前置 93 dB SPL、顶置 98–101 dB SPL、低音炮
+//! **107.9 dB SPL（RMS 90.5 dB SPL）**（SPL = 采到的 dBFS + 112.2 - 0.011 的 UMIK 口径，见
+//! crates/sound-tool/src/cli.rs:1612）。即低音炮的播放链路比前置高约 15 dB。按一个电平测全部通道
+//! 只有两种结果：为低音炮把整体压低（前置就太安静），或者按前置定电平（低音炮震、超出房间线性区）。
+//! 这不是 SNR/底噪不足，而是**通道之间的固定增益差**，调一次全局电平消不掉。
+//!
+//! 选择：新增可重复的 --channel-level-dbfs <ch>:<db>，逐通道覆盖驱动电平；**没列出的通道完全
+//! 走原来的路径**（--level-dbfs，缺省 DEFAULT_LEVEL_DBFS），既有行为逐字不变。回执新增 levels
+//! 数组，逐个记下本次实际测的通道用了多少 dBFS、来源是 channel-arg 还是 default；根键
+//! level_dbfs 保持原语义（全局/缺省值），schema 字符串不动（新增字段向后兼容，旧消费者忽略即可：
+//! daemon 的 parse_tool_receipt 只取具名键）。
+//!
+//! 代价 / 边界：daemon 侧负责算出每个通道该用多少（本 worker 只照参数执行，不做电平校准，见下面的
+//! 质量门；D-038）；逐通道电平仍受 [MIN_LEVEL_DBFS, MAX_LEVEL_DBFS] 与峰值门约束，越界一律拒绝。
+//!
 //! # 质量门（如实标注，不做假）
 //!
 //! 本子命令是「测量只录」：不做 IR 提取、不做 SNR/削波/onset 质量门、不做电平校准（白噪声
@@ -169,7 +187,10 @@ pub const USAGE: &str = "khaen-measure measure —— daemon 的真实测量 wor
 
 测量选项:
   --channels 0,2       要测的播放通道（缺省 0；每个通道一次独立会话）
-  --level-dbfs -30     驱动电平（dBFS；允许 -60..=-1）
+  --level-dbfs -30     驱动电平（dBFS；允许 -60..=-1）；未在 --channel-level-dbfs 里列出的通道用它
+  --channel-level-dbfs CH:DB
+                       给单个通道单独驱动电平（可重复：--channel-level-dbfs 7:-47 --channel-level-dbfs 0:-40；
+                       允许 -60..=-1；同一通道给两次以最后一次为准并在 stderr 提示）
   --sample-rate-hz 48000  采样率（只支持 48000/96000）
   --sweep-seconds 5.0  单遍扫频时长（秒）
   --repeats 3          每通道重复遍数（1..=10）
@@ -312,6 +333,49 @@ impl fmt::Display for MeasureError {
 impl std::error::Error for MeasureError {}
 
 // ---------------------------------------------------------------------------
+// 逐通道驱动电平（T370b）：参数、来源与回执元素
+// ---------------------------------------------------------------------------
+
+/// 一条 --channel-level-dbfs：某个播放通道的驱动电平覆盖。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChannelLevel {
+    /// 播放通道（0 起）。
+    pub channel: u32,
+    /// 该通道的驱动电平（dBFS；已校验在 [MIN_LEVEL_DBFS, MAX_LEVEL_DBFS] 内）。
+    pub level_dbfs: f64,
+}
+
+/// 有效驱动电平的来源（回执 levels[].origin 的取值，字符串稳定）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LevelOrigin {
+    /// 显式 --channel-level-dbfs 给这个通道的。
+    ChannelArg,
+    /// 回落到全局电平：--level-dbfs（没给就是 DEFAULT_LEVEL_DBFS）。含没给 --level-dbfs 的情况。
+    Default,
+}
+
+impl LevelOrigin {
+    /// 机器名（回执/JSON/日志用；改这两个字符串就是改回执契约）。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            LevelOrigin::ChannelArg => "channel-arg",
+            LevelOrigin::Default => "default",
+        }
+    }
+}
+
+/// 回执 levels 的一个元素：本次**实际测量的**那个通道用了多少电平、来自哪里。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChannelLevelEntry {
+    /// 播放通道。
+    pub channel: u32,
+    /// 该通道的有效驱动电平（dBFS）。
+    pub level_dbfs: f64,
+    /// 来源（--channel-level-dbfs 还是全局 --level-dbfs/缺省）。
+    pub origin: LevelOrigin,
+}
+
+// ---------------------------------------------------------------------------
 // argv（纯解析，不读环境）+ 解析出的配置（注入环境默认值）
 // ---------------------------------------------------------------------------
 
@@ -322,6 +386,10 @@ pub struct MeasureArgs {
     output_dir: Option<String>,
     channels: Option<Vec<u32>>,
     level_dbfs: Option<f64>,
+    /// --channel-level-dbfs（可重复；同一通道给两次时后者覆盖前者，只留一条）。
+    channel_levels: Vec<ChannelLevel>,
+    /// 同一通道给了两次时的提示：不许静默（cmd 打到 stderr，同时进回执 warnings）。
+    channel_level_notes: Vec<String>,
     sample_rate_hz: Option<u32>,
     sweep_seconds: Option<f64>,
     repeats: Option<u32>,
@@ -393,8 +461,12 @@ pub struct MeasureConfig {
     pub output_dir: PathBuf,
     /// 要测的播放通道（顺序即会话顺序）。
     pub channels: Vec<u32>,
-    /// 驱动电平（dBFS）。
+    /// 全局驱动电平（dBFS）：没被 --channel-level-dbfs 覆盖的通道都用它（回执根键 level_dbfs 同值）。
     pub level_dbfs: f64,
+    /// 逐通道驱动电平覆盖（--channel-level-dbfs；只对列出的通道生效）。
+    pub channel_levels: Vec<ChannelLevel>,
+    /// 参数期的非致命提示（同名重复覆盖、给了不测的通道）：进回执 warnings，不许静默。
+    pub channel_level_notes: Vec<String>,
     /// 采样率（Hz）。
     pub sample_rate_hz: u32,
     /// 单遍扫频时长（秒）。
@@ -417,6 +489,44 @@ pub struct MeasureConfig {
     pub backend: MeasureBackend,
     /// --json：stdout 只留一行 JSON。
     pub json: bool,
+}
+
+impl MeasureConfig {
+    /// 该通道的逐通道覆盖（None = 回落到全局电平）。
+    pub fn channel_level(&self, channel: u32) -> Option<f64> {
+        self.channel_levels
+            .iter()
+            .find(|entry| entry.channel == channel)
+            .map(|entry| entry.level_dbfs)
+    }
+
+    /// 该通道的有效驱动电平：--channel-level-dbfs 优先，否则 --level-dbfs（缺省 DEFAULT_LEVEL_DBFS）。
+    ///
+    /// 播放（build_sweep）与回执（levels）必须走这一个函数，不许两处各算一遍。
+    pub fn effective_level_dbfs(&self, channel: u32) -> f64 {
+        self.channel_level(channel).unwrap_or(self.level_dbfs)
+    }
+
+    /// 该通道有效电平的来源（回执 levels[].origin）。
+    pub fn level_origin(&self, channel: u32) -> LevelOrigin {
+        if self.channel_level(channel).is_some() {
+            LevelOrigin::ChannelArg
+        } else {
+            LevelOrigin::Default
+        }
+    }
+
+    /// 本次**实际测量的**每个通道各自的有效电平（回执 levels；顺序 = channels 顺序）。
+    pub fn channel_level_entries(&self) -> Vec<ChannelLevelEntry> {
+        self.channels
+            .iter()
+            .map(|channel| ChannelLevelEntry {
+                channel: *channel,
+                level_dbfs: self.effective_level_dbfs(*channel),
+                origin: self.level_origin(*channel),
+            })
+            .collect()
+    }
 }
 
 /// 解析 measure 之后的 argv（不含子命令名本身；纯函数，不读环境）。
@@ -451,6 +561,26 @@ pub fn parse_argv(args: &[String]) -> Result<MeasureArgs, MeasureError> {
             "--level-dbfs" => {
                 let text = next_value(args, &mut index, "--level-dbfs")?;
                 parsed.level_dbfs = Some(parse_f64("--level-dbfs", &text)?);
+            }
+            "--channel-level-dbfs" => {
+                let text = next_value(args, &mut index, "--channel-level-dbfs")?;
+                let entry = parse_channel_level(&text)?;
+                match parsed
+                    .channel_levels
+                    .iter_mut()
+                    .find(|existing| existing.channel == entry.channel)
+                {
+                    None => parsed.channel_levels.push(entry),
+                    // 后者覆盖前者，但必须留痕（回执 warnings + stderr）：静默吞掉会让人以为
+                    // 第一个值生效，而实际播放用的是第二个。
+                    Some(existing) => {
+                        parsed.channel_level_notes.push(format!(
+                            "--channel-level-dbfs {} given more than once: keeping {} dBFS (the last value); the earlier {} dBFS is dropped",
+                            entry.channel, entry.level_dbfs, existing.level_dbfs
+                        ));
+                        *existing = entry;
+                    }
+                }
             }
             "--sample-rate-hz" => {
                 let text = next_value(args, &mut index, "--sample-rate-hz")?;
@@ -534,6 +664,47 @@ fn parse_channels(text: &str) -> Result<Vec<u32>, MeasureError> {
     Ok(channels)
 }
 
+/// 解析一条 `--channel-level-dbfs <ch>:<db>`（T370b）。
+///
+/// 错误码按「这一半是谁的口径」分：通道那半沿用 --channels 的稳定码 E_MEASURE_CHANNEL
+/// （非整数 / 越界都算通道错），电平那半沿用 --level-dbfs 的稳定码 E_MEASURE_USAGE
+/// （不是数字 / 越界都是用法错）。两者退出码都是 2，错误信息一律点名 --channel-level-dbfs。
+fn parse_channel_level(text: &str) -> Result<ChannelLevel, MeasureError> {
+    let entry_text = text.trim();
+    let Some((channel_text, level_text)) = entry_text.split_once(':') else {
+        return Err(MeasureError::usage(format!(
+            "--channel-level-dbfs needs <channel>:<db>, got {entry_text:?} (for example --channel-level-dbfs 7:-47)"
+        )));
+    };
+    let channel = channel_text.trim().parse::<u32>().map_err(|_| {
+        MeasureError::channel(format!(
+            "--channel-level-dbfs has a non-integer channel {:?} in {entry_text:?}",
+            channel_text.trim()
+        ))
+    })?;
+    if channel >= u32::from(MAX_PLAYBACK_CHANNELS) {
+        return Err(MeasureError::channel(format!(
+            "--channel-level-dbfs names channel {channel}, which is outside 0..{MAX_PLAYBACK_CHANNELS}"
+        )));
+    }
+    let level_text = level_text.trim();
+    let level_dbfs = level_text.parse::<f64>().map_err(|_| {
+        MeasureError::usage(format!(
+            "--channel-level-dbfs level {level_text:?} for channel {channel} is not a number"
+        ))
+    })?;
+    // "nan"/"inf" 能被 f64::from_str 吃下去，所以必须查 is_finite（与 --level-dbfs 同口径）。
+    if !level_dbfs.is_finite() || !(MIN_LEVEL_DBFS..=MAX_LEVEL_DBFS).contains(&level_dbfs) {
+        return Err(MeasureError::usage(format!(
+            "--channel-level-dbfs {level_dbfs} for channel {channel} is outside [{MIN_LEVEL_DBFS}, {MAX_LEVEL_DBFS}] dBFS"
+        )));
+    }
+    Ok(ChannelLevel {
+        channel,
+        level_dbfs,
+    })
+}
+
 fn parse_f64(name: &str, text: &str) -> Result<f64, MeasureError> {
     text.trim()
         .parse::<f64>()
@@ -589,6 +760,17 @@ pub fn resolve(args: &MeasureArgs, env: &MeasureEnv) -> Result<MeasureConfig, Me
         return Err(MeasureError::usage(format!(
             "--level-dbfs {level_dbfs} is outside [{MIN_LEVEL_DBFS}, {MAX_LEVEL_DBFS}] dBFS"
         )));
+    }
+    // 逐通道电平（T370b）：参数的形状在 parse 期已校验，这里只做「和本次要测的通道对不对得上」。
+    // 给了不测的通道不是错误（daemon 可能按整条输出布局给电平、只测其中几路），但也不许静默。
+    let mut channel_level_notes = args.channel_level_notes.clone();
+    for entry in &args.channel_levels {
+        if !channels.contains(&entry.channel) {
+            channel_level_notes.push(format!(
+                "--channel-level-dbfs {} sets {} dBFS for a channel this run does not measure (channels: {channels:?}); the entry is ignored",
+                entry.channel, entry.level_dbfs
+            ));
+        }
     }
     let sweep_seconds = args.sweep_seconds.unwrap_or(DEFAULT_SWEEP_SECONDS);
     if !sweep_seconds.is_finite() || !(0.05..=120.0).contains(&sweep_seconds) {
@@ -676,6 +858,8 @@ pub fn resolve(args: &MeasureArgs, env: &MeasureEnv) -> Result<MeasureConfig, Me
         output_dir: PathBuf::from(output_dir),
         channels,
         level_dbfs,
+        channel_levels: args.channel_levels.clone(),
+        channel_level_notes,
         sample_rate_hz,
         sweep_seconds,
         repeats,
@@ -743,8 +927,10 @@ pub struct MeasureOutcome {
     pub backend: MeasureBackend,
     /// 采样率（Hz）。
     pub sample_rate_hz: u32,
-    /// 驱动电平（dBFS）。
+    /// 全局驱动电平（dBFS；回执根键 level_dbfs 同值，语义与 T370b 之前一致）。
     pub level_dbfs: f64,
+    /// 本次实际测量的每个通道的有效电平与来源（回执 levels；T370b）。
+    pub levels: Vec<ChannelLevelEntry>,
     /// 采集。
     pub captures: Vec<CaptureRecord>,
     /// 如实提示（非致命）。
@@ -775,6 +961,10 @@ impl MeasureOutcome {
             ("audible", Json::Bool(true)),
             ("sample_rate_hz", uint(u64::from(self.sample_rate_hz))),
             ("level_dbfs", Json::Num(self.level_dbfs)),
+            (
+                "levels",
+                Json::Arr(self.levels.iter().map(channel_level_json).collect()),
+            ),
             ("recorded_unix", uint(self.recorded_unix)),
             ("quality_gate", quality_gate_json()),
             (
@@ -792,6 +982,18 @@ impl MeasureOutcome {
             ),
         ])
     }
+}
+
+/// 回执 levels 的一个元素（T370b）：本次实际测的通道 + 有效电平 + 来源。
+///
+/// channel 写成 JSON 整数（daemon 风格：as_u64 读不到 "0.0"）；level_dbfs 是数字（f64），
+/// origin 只有 "channel-arg" / "default" 两个值。
+fn channel_level_json(entry: &ChannelLevelEntry) -> Json {
+    obj(vec![
+        ("channel", uint(u64::from(entry.channel))),
+        ("level_dbfs", Json::Num(entry.level_dbfs)),
+        ("origin", Json::s(entry.origin.as_str())),
+    ])
 }
 
 fn capture_json(record: &CaptureRecord) -> Json {
@@ -874,10 +1076,14 @@ pub fn run(
                 .to_string(),
         );
     }
+    // 逐通道电平的参数期提示（同名重复覆盖 / 给了不测的通道）：如实进回执，不只在终端闪一下。
+    warnings.extend(config.channel_level_notes.iter().cloned());
     let mut captures: Vec<CaptureRecord> = Vec::with_capacity(config.channels.len());
     for channel in &config.channels {
         log(&format!(
-            "通道 {channel}：开始测量（独占设备，请勿同时播放）"
+            "通道 {channel}：开始测量（独占设备，请勿同时播放），驱动电平 {} dBFS（origin {}）",
+            config.effective_level_dbfs(*channel),
+            config.level_origin(*channel).as_str()
         ));
         let capture = measure_channel(config, &devices, *channel)?;
         let record = write_capture(config, &capture_dir, *channel, &capture, log)?;
@@ -913,6 +1119,7 @@ pub fn run(
         backend: config.backend,
         sample_rate_hz: config.sample_rate_hz,
         level_dbfs: config.level_dbfs,
+        levels: config.channel_level_entries(),
         captures,
         warnings,
         recorded_unix,
@@ -1083,7 +1290,8 @@ fn build_sweep(
         SWEEP_START_HZ,
         SWEEP_END_HZ,
         config.sweep_seconds,
-        config.level_dbfs,
+        // 逐通道有效电平（T370b）：列了就用 --channel-level-dbfs，没列仍是全局 --level-dbfs。
+        config.effective_level_dbfs(channel),
         DEFAULT_FADE_MS,
         config.repeats,
         ACOUSTIC_REPEAT_GAP_SECONDS,
@@ -1172,7 +1380,19 @@ fn receipt_json(
         ("backend", Json::s(config.backend.as_str())),
         ("simulated", Json::Bool(config.backend.is_simulated())),
         ("sample_rate_hz", uint(u64::from(config.sample_rate_hz))),
+        // 根键 level_dbfs 保持 T370b 之前的语义（全局/缺省值），既有消费者（daemon 的
+        // solve_job 从回执根键推导 stimulus）不受影响；逐通道的值只在新增的 levels 里。
         ("level_dbfs", Json::Num(config.level_dbfs)),
+        (
+            "levels",
+            Json::Arr(
+                config
+                    .channel_level_entries()
+                    .iter()
+                    .map(channel_level_json)
+                    .collect(),
+            ),
+        ),
         ("quality_gate", quality_gate_json()),
         (
             "devices",
@@ -1227,6 +1447,11 @@ pub fn cmd(args: &[String]) -> i32 {
     if args.help_requested() {
         println!("{USAGE}");
         return 0;
+    }
+    // 同名 --channel-level-dbfs 重复给的提示打到 stderr（--json 时 stdout 只留一行 JSON；
+    // 回执 warnings 里还有同一份提示）。不许静默：否则人以为第一个值生效，实际播的是最后一个。
+    for note in &args.channel_level_notes {
+        eprintln!("warning: {note}");
     }
     let config = match resolve(&args, &MeasureEnv::from_process()) {
         Ok(config) => config,
@@ -1404,6 +1629,7 @@ mod tests {
             "--audible",
             "--channels",
             "--level-dbfs",
+            "--channel-level-dbfs",
             "--sample-rate-hz",
             "--backend",
             "--json",
@@ -1797,6 +2023,235 @@ mod tests {
         ]));
         assert_eq!(ok, 0, "fake 后端的一整轮测量应当成功");
         assert!(dir.join(TOOL_RECEIPT_FILE).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- 逐通道驱动电平（T370b） -------------------------------------------
+
+    /// ① `<ch>:<db>` 解析正确：通道与电平各落到对应字段，不影响全局 --level-dbfs。
+    #[test]
+    fn channel_level_argument_parses_one_channel_and_one_level() {
+        let dir = temp_dir("ch-level-parse");
+        let mut args = daemon_shaped_argv(&dir, "1");
+        args.extend(argv(&["--channel-level-dbfs", "1:-40"]));
+        let parsed = parse_argv(&args).expect("argv parses");
+        assert_eq!(
+            parsed.channel_levels,
+            vec![ChannelLevel {
+                channel: 1,
+                level_dbfs: -40.0,
+            }]
+        );
+        assert!(parsed.channel_level_notes.is_empty(), "第一次给不该有提示");
+        let config = resolve(&parsed, &MeasureEnv::default()).expect("config resolves");
+        // 全局值不动，逐通道值只作用于列出的那个通道。
+        assert_eq!(config.level_dbfs, DEFAULT_LEVEL_DBFS);
+        assert_eq!(config.effective_level_dbfs(1), -40.0);
+        assert_eq!(config.level_origin(1), LevelOrigin::ChannelArg);
+        assert_eq!(config.effective_level_dbfs(0), DEFAULT_LEVEL_DBFS);
+        assert_eq!(config.level_origin(0), LevelOrigin::Default);
+        // 多个通道可以各给各的；奇怪的空格也不许解析失败。
+        let mut multi = daemon_shaped_argv(&dir, "0,2");
+        multi.extend(argv(&[
+            "--channel-level-dbfs",
+            "0:-40",
+            "--channel-level-dbfs",
+            " 2 : -3.5 ",
+        ]));
+        let parsed = parse_argv(&multi).expect("argv parses");
+        let config = resolve(&parsed, &MeasureEnv::default()).expect("config resolves");
+        assert_eq!(config.effective_level_dbfs(0), -40.0);
+        assert_eq!(config.effective_level_dbfs(2), -3.5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ② 格式非法 / 电平越界一律拒绝，错误码与文案稳定（退出码都是 2）。
+    ///
+    /// 口径：通道那半是 E_MEASURE_CHANNEL（同 --channels），电平那半是 E_MEASURE_USAGE（同 --level-dbfs）。
+    #[test]
+    fn channel_level_argument_rejects_malformed_and_out_of_range_values() {
+        let dir = temp_dir("ch-level-bad");
+        let cases: [(&str, &str, &str); 8] = [
+            ("abc:-40", E_MEASURE_CHANNEL, "non-integer channel"),
+            ("-1:-40", E_MEASURE_CHANNEL, "non-integer channel"),
+            ("22:-40", E_MEASURE_CHANNEL, "outside 0..22"),
+            ("1:xx", E_MEASURE_USAGE, "is not a number"),
+            ("1:", E_MEASURE_USAGE, "is not a number"),
+            ("1:-100", E_MEASURE_USAGE, "outside [-60, -1]"),
+            ("1:0", E_MEASURE_USAGE, "outside [-60, -1]"),
+            ("1", E_MEASURE_USAGE, "needs <channel>:<db>"),
+        ];
+        for (value, code, fragment) in cases {
+            let mut args = daemon_shaped_argv(&dir, "1");
+            args.extend(argv(&["--channel-level-dbfs", value]));
+            let error = expect_error(&args, &MeasureEnv::default());
+            assert_eq!(error.code, code, "{value:?}");
+            assert_eq!(error.exit_code, 2, "{value:?}");
+            assert!(
+                error.message.contains("--channel-level-dbfs"),
+                "{value:?}: 文案没点名选项: {}",
+                error.message
+            );
+            assert!(
+                error.message.contains(fragment),
+                "{value:?}: 文案里缺 {fragment:?}: {}",
+                error.message
+            );
+        }
+        // "nan"/"inf" 能被 f64::from_str 吃下去，必须被 is_finite 拦掉（不许真的播出去）。
+        for value in ["1:nan", "1:inf"] {
+            let mut args = daemon_shaped_argv(&dir, "1");
+            args.extend(argv(&["--channel-level-dbfs", value]));
+            let error = expect_error(&args, &MeasureEnv::default());
+            assert_eq!(error.code, E_MEASURE_USAGE, "{value:?}");
+            assert!(
+                error.message.contains("outside [-60, -1]"),
+                "{value:?}: {}",
+                error.message
+            );
+        }
+        assert!(!dir.join(TOOL_RECEIPT_FILE).exists(), "解析失败不写回执");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ③ 同一个通道给两次：后者覆盖前者，而且留一条提示（不许静默）。
+    #[test]
+    fn repeated_channel_level_keeps_the_last_value_and_reports_the_override() {
+        let dir = temp_dir("ch-level-dup");
+        let mut args = daemon_shaped_argv(&dir, "1");
+        args.extend(argv(&[
+            "--channel-level-dbfs",
+            "1:-40",
+            "--channel-level-dbfs",
+            "1:-48",
+        ]));
+        let parsed = parse_argv(&args).expect("argv parses");
+        assert_eq!(parsed.channel_levels.len(), 1, "同一通道只留一条");
+        assert_eq!(
+            parsed.channel_levels[0],
+            ChannelLevel {
+                channel: 1,
+                level_dbfs: -48.0,
+            },
+            "后者覆盖前者"
+        );
+        assert_eq!(parsed.channel_level_notes.len(), 1, "覆盖必须留痕");
+        let note = &parsed.channel_level_notes[0];
+        assert!(
+            note.contains("given more than once"),
+            "提示文案要稳定可检索: {note}"
+        );
+        assert!(note.contains("keeping -48"), "{note}");
+        assert!(note.contains("earlier -40"), "{note}");
+        // 有效电平取最后一个值。
+        let config = resolve(&parsed, &MeasureEnv::default()).expect("config resolves");
+        assert_eq!(config.effective_level_dbfs(1), -48.0);
+        // 提示要进回执 warnings（cmd 另有一份 eprintln 到 stderr）。
+        let mut log = |_text: &str| {};
+        let outcome = run(&config, &mut log).expect("fake measurement succeeds");
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|line| line.contains("given more than once")),
+            "warnings 里没有重复覆盖的提示: {:?}",
+            outcome.warnings
+        );
+        let receipt_text = std::fs::read_to_string(&outcome.receipt_path).expect("read receipt");
+        assert!(receipt_text.contains("given more than once"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ④ 回归：只给 --level-dbfs（或者什么都不给）时，所有通道的有效电平就是它——今天的路径逐字不变。
+    #[test]
+    fn channels_without_an_override_keep_the_global_level() {
+        let dir = temp_dir("ch-level-regression");
+        // 显式全局电平：每个待测通道都等于它，origin 全是 default。
+        let mut args = daemon_shaped_argv(&dir, "0,2");
+        args.extend(argv(&["--level-dbfs", "-42"]));
+        let config = resolve(
+            &parse_argv(&args).expect("argv parses"),
+            &MeasureEnv::default(),
+        )
+        .expect("config resolves");
+        assert_eq!(config.level_dbfs, -42.0);
+        assert!(config.channel_levels.is_empty());
+        for channel in [0u32, 2u32] {
+            assert_eq!(config.effective_level_dbfs(channel), -42.0);
+            assert_eq!(config.level_origin(channel), LevelOrigin::Default);
+        }
+        // 不给 --level-dbfs：等于缺省值（DEFAULT_LEVEL_DBFS）。
+        let config = resolve(
+            &parse_argv(&daemon_shaped_argv(&dir, "0,2")).expect("argv parses"),
+            &MeasureEnv::default(),
+        )
+        .expect("config resolves");
+        for channel in [0u32, 2u32] {
+            assert_eq!(config.effective_level_dbfs(channel), DEFAULT_LEVEL_DBFS);
+        }
+        // 真跑一遍：回执 levels 全是 default、电平一致；根键 level_dbfs 仍是全局值。
+        let outcome = run_fake(&dir, "0,2");
+        let receipt_text = std::fs::read_to_string(&outcome.receipt_path).expect("read receipt");
+        let receipt = Json::parse(&receipt_text).expect("receipt is JSON");
+        assert_eq!(receipt.get_f64("level_dbfs"), Some(DEFAULT_LEVEL_DBFS));
+        let levels = receipt.get_arr("levels").expect("levels array");
+        assert_eq!(levels.len(), 2);
+        for entry in levels {
+            assert_eq!(entry.get_str("origin"), Some("default"));
+            assert_eq!(entry.get_f64("level_dbfs"), Some(DEFAULT_LEVEL_DBFS));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ⑤ 回执 levels 只含本次实际测量的通道、origin 正确；根键 level_dbfs 语义不变、schema 不动。
+    #[test]
+    fn receipt_levels_list_only_the_measured_channels_with_their_origin() {
+        let dir = temp_dir("ch-level-receipt");
+        let mut args = daemon_shaped_argv(&dir, "0,2");
+        args.extend(argv(&[
+            "--channel-level-dbfs",
+            "0:-40",
+            // 7 号通道这次不测：不进行 levels，但必须留一条非致命提示（不许静默）。
+            "--channel-level-dbfs",
+            "7:-47",
+        ]));
+        let config = resolve(
+            &parse_argv(&args).expect("argv parses"),
+            &MeasureEnv::default(),
+        )
+        .expect("config resolves");
+        let mut log = |_text: &str| {};
+        let outcome = run(&config, &mut log).expect("fake measurement succeeds");
+        let receipt_text = std::fs::read_to_string(&outcome.receipt_path).expect("read receipt");
+        let receipt = Json::parse(&receipt_text).expect("receipt is JSON");
+        let levels = receipt.get_arr("levels").expect("levels array");
+        assert_eq!(levels.len(), 2, "levels 只列本次测的通道（7 没测，不出现）");
+        assert_eq!(levels[0].get_f64("channel"), Some(0.0));
+        assert_eq!(levels[0].get_f64("level_dbfs"), Some(-40.0));
+        assert_eq!(levels[0].get_str("origin"), Some("channel-arg"));
+        assert_eq!(levels[1].get_f64("channel"), Some(2.0));
+        assert_eq!(levels[1].get_f64("level_dbfs"), Some(DEFAULT_LEVEL_DBFS));
+        assert_eq!(levels[1].get_str("origin"), Some("default"));
+        // 根键仍是全局/缺省值，不是最后一条逐通道值（daemon 的 solve_job 靠它推导 stimulus）。
+        assert_eq!(receipt.get_f64("level_dbfs"), Some(DEFAULT_LEVEL_DBFS));
+        // schema 版本不动：新增字段向后兼容（daemon 的 parse_tool_receipt 只取具名键）。
+        assert_eq!(receipt.get_str("schema"), Some(TOOL_RECEIPT_SCHEMA));
+        // levels 里的 channel 必须是 JSON 整数（as_u64 读得到）。
+        assert_json_integer_everywhere(&receipt_text, "channel");
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|line| line.contains("does not measure")),
+            "给了不测的通道要有提示: {:?}",
+            outcome.warnings
+        );
+        // --json 的 stdout 结果里也有同一份 levels（同源同值）。
+        let result = Json::parse(&outcome.to_json().to_compact()).expect("result is JSON");
+        assert_eq!(result.get_f64("level_dbfs"), Some(DEFAULT_LEVEL_DBFS));
+        let result_levels = result.get_arr("levels").expect("result levels");
+        assert_eq!(result_levels.len(), 2);
+        assert_eq!(result_levels[0].get_f64("level_dbfs"), Some(-40.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
