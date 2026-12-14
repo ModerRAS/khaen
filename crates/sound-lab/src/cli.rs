@@ -250,6 +250,7 @@ pub fn usage() -> String {
         "                        （五路同播：峰值需求/撞顶/预算余量，详见 lab stim --help）",
         "  khaen-sound lab plant --wav <path> --tag <t> --single-lane <lane>        （T351 之后：一路一文件）",
         "  khaen-sound lab plant --wav <path> --tag <t> [--sweep <path>] [--offsets 0,6.5,13,19.5,26]（旧：5 段一份录音）",
+        "        两种布局都可加 [--play-gain-db <dB>]：当次 measure 用的 --gain-db（负值=衰减，写进账本）",
         "  khaen-sound lab verify --version <id> --wav <path> [--tol 3.0]",
         "  khaen-sound lab compare <verA> <verB>",
         "  khaen-sound lab bench-compare [--runsheet <json>] [--dir <录音目录>]",
@@ -2905,22 +2906,75 @@ fn plant_usage() -> String {
         "测量段起点: 给了 --version 时自动读该版本 stim.json 的 measure_offset_s（唤醒前导长度），",
         "           也可用 --measure-offset-s <秒> 直接指定；没账本按 0（2026-12-14 那次录音的布局）",
         "",
+        "播放增益: [--play-gain-db <dB>]（默认 0.0，负值 = 衰减）。**必须与 measure 时用的 --gain-db 一致**。",
+        "           反卷积不除驱动电平，真实驱动电平 = target_peak_dbfs + play_gain_db；T379 的声压闸门",
+        "           （预测 > 80 dB SPL 拒绝、退出码 6）之后，−24.5 dBFS 的 stim 文件在 --gain-db 0 下会被拒，",
+        "           所以真实 plant 采集一律带负增益（现场用的 −37 ⇒ plant_scale.drive_dbfs ≈ −61.5）。",
+        "           本参数只**记账**，不改 plant 的数值：写进 measure.json 的 plant_scale.play_gain_db /",
+        "           plant_scale.drive_dbfs，以及每条 lanes[].play_gain_db（同一录音里的多 lane 同一值，但",
+        "           一路一文件布局是 5 次独立运行，**不假设**五路相同）。不给 = 0.0（旧脚本行为）。",
+        "           非法值（\"abc\" / NaN / inf / 该参数后面没有值）⇒ 退出码 2，不静默当 0——把 −37 dB 的",
+        "           采集记成 0 dB 会让归一看起来做过了、实际差 37 dB，比不记账更难发现。",
+        "",
         "绝对标度: 反卷积只除掉扫频形状、**不除驱动电平** ⇒ plant ∝ 当次激励电平。measure.json 的",
-        "           stim.target_peak_dbfs / stim.measure_offset_s 记当次采集的激励账本（来自 --version",
-        "           的 stim.json 的 scale 段）。跨会话比幅度前必须归一：",
-        "           plant_norm = plant × 10^(−(target_peak_dbfs − REF)/20)；旧 stim 的 g_k 未落盘 ⇒ 不可比。",
-        "           账本不在手边时用 --target-peak-dbfs <dBFS> 显式给出（不猜）。",
+        "           stim.target_peak_dbfs / stim.play_gain_db / stim.measure_offset_s 记当次采集的激励账本",
+        "           （target 来自 --version 的 stim.json 的 scale 段，play 增益来自 --play-gain-db）。",
+        "           跨会话比幅度前必须归一：",
+        "           plant_norm = plant × 10^(−(target_peak_dbfs + play_gain_db − REF)/20)",
+        "                        = plant × 10^(−(drive_dbfs − REF)/20)（REF 任取，建议 −24.5；drive_dbfs 也落盘）",
+        "           旧 stim 的 g_k 未落盘 ⇒ 不可比。账本不在手边时用 --target-peak-dbfs <dBFS> 显式给出（不猜）。",
         "",
         "用法:",
         "  khaen-sound lab plant --wav <录音> --tag <目录名> [--single-lane <0..4>]",
         "                         [--sweep <sweep.f64> | --version <id>] [--offsets a,b,c,d,e]",
         "                         [--measure-offset-s <秒>] [--target-peak-dbfs <dBFS>]",
+        "                         [--play-gain-db <dB>]",
         "",
         "共同参数: --data-dir <DIR>（默认 /var/lib/khaen-sound/lab，或环境变量 KHAEN_SOUND_LAB）",
         "产物: <data-dir>/plants/<tag>/plant_<lane>.f64 + measure.json（含 stim / plant_scale 账本）",
         "边界: 只解析已有录音，不出声、不打开任何音频设备。",
     ]
     .join("\n")
+}
+
+/// 解析 `--play-gain-db <dB>`：当次采集时播放端实际用的增益（负值 = 衰减）。
+///
+/// 存在理由（2026-12-14，T379/T380 的缺口）：T379 的声压闸门（预测 > 80 dB SPL 即拒绝、退出码 6）
+/// 让**任何真实 plant 采集都必须带负增益**——−24.5 dBFS 的 stim 文件在 `--gain-db 0` 下预测
+/// 107.4 dB SPL，必被拒。而 `dsp::deconvolve` 只除掉扫频形状、**不除驱动电平**，于是 plant 的绝对
+/// 标度 = `target_peak_dbfs + play_gain_db` 这个**和**：只记 target 的话，归一公式只对上前半截，
+/// 剩下那半截（现场是 −37 dB）仍然留在 plant 里，跨会话照样不可比。
+///
+/// 三种情况必须分开（不能用 `opt_f64(rest, "--play-gain-db", 0.0)` 一把糊过去）：
+///   1. 参数**没出现** ⇒ 0.0（旧脚本不加参数时账本仍写 0.0，与 T378 之前的产物同解）；
+///   2. 参数出现但**没有值**（是最后一个 token，或后面紧跟另一个 `--xxx`）⇒ 报错，退出码 2；
+///   3. 值不是有限数（`abc` / `NaN` / `inf`）⇒ 报错，退出码 2。
+///
+/// 2、3 报错而不是默认 0.0：把 −37 dB 的采集静默记成 0 dB 会让"归一做过了"看起来成立、实际差 37 dB，
+/// 比不记账更难发现（这与 T378 的「不猜」同一条原则）。正的增益**允许**（不拦），但账本会如实写下，
+/// 归一公式照样成立；本机不判安全，声压安全仍由 sound-tool 的闸门管。
+fn parse_play_gain_db(args: &[String]) -> Result<f64> {
+    let Some(i) = args.iter().position(|a| a == "--play-gain-db") else {
+        return Ok(0.0);
+    };
+    let Some(raw) = args.get(i + 1) else {
+        bail!(
+            "--play-gain-db 缺值：需要 <dB>（例：--play-gain-db -37；必须与 measure 时的 --gain-db 一致）"
+        );
+    };
+    // `opt` 式解析会把后面的另一个参数当值吃掉（例如 `--play-gain-db --version v1`），
+    // 那种情况报"缺值"比报"不是数值"更接近人犯的错。
+    if raw.starts_with("--") {
+        bail!(
+            "--play-gain-db 缺值：紧跟的 {raw:?} 像是另一个参数（例：--play-gain-db -37 --version v1）"
+        );
+    }
+    match raw.trim().parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => bail!(
+            "--play-gain-db {raw:?} 不是有限数值（例：--play-gain-db -37；不允许 NaN/inf；必须与 measure 时的 --gain-db 一致）"
+        ),
+    }
 }
 
 /// 一次 plant 采集的激励账本：plant 的**绝对标度**由当次激励电平决定，必须与 plant 一起落盘。
@@ -2952,14 +3006,30 @@ struct PlantDrive {
     scale_mode: Option<String>,
     /// 本 lane 文件的 g_k（只有 stim.json 的 scale 段有）
     g_k: Option<f64>,
+    /// 当次采集的播放增益（dB，`--play-gain-db`，负值 = 衰减）。默认 0.0 = 旧脚本/旧产物的口径
+    play_gain_db: f64,
     /// target_peak_dbfs / g_k 为什么是 null（不许让读者去猜）
     note: Option<String>,
 }
 
 impl PlantDrive {
+    /// 目标通道的**真实驱动电平** = `target_peak_dbfs + play_gain_db`（dBFS，峰值口径）。
+    ///
+    /// 为什么是加法：`lab stim` 写进 WAV 的测量段峰值就是 `10^(target_peak_dbfs/20)`；
+    /// 播放端再乘 `10^(play_gain_db/20)`（负值 = 衰减，T379 声压闸门后是常态），录到的录音、
+    /// 进而反卷积出的 plant 都带着这个乘积。目标电平未知（老 stim / 没有 --version）时返回
+    /// None——**不猜**，也不拿 0.0 冒充。
+    fn drive_dbfs(&self) -> Option<f64> {
+        self.target_peak_dbfs.map(|t| t + self.play_gain_db)
+    }
+
     fn to_json(&self) -> Value {
         json!({
             "target_peak_dbfs": self.target_peak_dbfs,
+            // 播放增益是驱动电平的后半截（2026-12-14，T380）：只记 target 的话，跨会话归一
+            // 只能归一前半截，后半截仍留在 plant 里。
+            "play_gain_db": self.play_gain_db,
+            "drive_dbfs": self.drive_dbfs(),
             "measure_offset_s": self.measure_offset_s,
             "source": self.source,
             "stim_version": self.version,
@@ -2976,15 +3046,28 @@ impl PlantDrive {
 ///
 /// 为什么把这几行字写进产物：12-12 的 7 dB 缺口不是算错的，是**口径没写下来**——谁看到
 /// `plant_4.f64` 都不会知道它带着 −24.5 dBFS 的激励刻度。字段只加不改，老读者不受影响。
-fn plant_scale_json() -> Value {
+///
+/// `play_gain_db` / `drive_dbfs`（2026-12-14，T380）：T379 的声压闸门让真实 plant 采集**必须**带负
+/// 播放增益（−24.5 dBFS 的 stim 在 0 dB 下预测 107.4 dB SPL、退出码 6 拒绝），而 plant 的绝对标度
+/// 是 `target_peak_dbfs + play_gain_db` 这个**和**。只记 target 的话归一公式只对了一半——剩下那半截
+/// （现场是 −37 dB）仍然留在 plant 里，跨会话照样不可比。于是把两个数都落盘：`play_gain_db` 就是
+/// 本次 `--play-gain-db`（没给 = 0.0，与 T378 之前的行为同解），`drive_dbfs` = 两者之和（目标电平
+/// 未知时 null，不猜）。
+fn plant_scale_json(play_gain_db: f64, drive_dbfs: Option<f64>) -> Value {
     json!({
         "includes_drive_level": true,
         "reference_sweep_peak": 1.0,
         "definition": "plant = ifft(FFT(rec)·conj(FFT(sweep)) / (|FFT(sweep)|² + 1e-3·max|S|²)) 后过 PLANT_BAND 带通：只除掉参考扫频的形状与相位，**不除**驱动电平",
-        "drive_ratio": "plant ≈ 10^(target_peak_dbfs/20) · 10^(play_gain_db/20) · H（H = 真实路径，含功放/麦克风/接口增益）",
-        "cross_session": "跨会话比幅度前必须归一：plant_norm = plant × 10^(−(target_peak_dbfs − REF_dbfs)/20)（REF 任取，建议 −24.5）；并要求 play --gain-db=0、录音链增益不变、stim 的 mode/系数集相同（joint 解的 plant 还含目标通道自己的对角 FIR，换系数集就不可比）",
+        "drive_ratio": "plant ≈ 10^(target_peak_dbfs/20) · 10^(play_gain_db/20) · H = 10^(drive_dbfs/20) · H（drive_dbfs = target_peak_dbfs + play_gain_db；H = 真实路径，含功放/麦克风/接口增益）",
+        // 两个新字段就是归一公式的自变量：读者拿到 plant_*.f64 时不必再去猜那次播放用了多少衰减。
+        "play_gain_db": play_gain_db,
+        "drive_dbfs": drive_dbfs,
+        "cross_session": "跨会话比幅度前必须归一：plant_norm = plant × 10^(−(target_peak_dbfs + play_gain_db − REF_dbfs)/20) = plant × 10^(−(drive_dbfs − REF_dbfs)/20)（REF 任取，建议 −24.5）；并要求录音链增益不变、stim 的 mode/系数集相同（joint 解的 plant 还含目标通道自己的对角 FIR，换系数集就不可比）。play 增益**不再要求为 0**：它已随本次产物落盘（play_gain_db），但必须与 measure 时实际用的 --gain-db 一致，不一致就按两者之差修正后再归一",
         "not_comparable": "T351 之前的 stim（逐文件按整文件峰值归一、g_k 从未落盘）与任何新集：逐路标度未知 ⇒ 不可比，只能重测。因此 stim.json 的 scale 段只认 mode=per_target_lane；T351/T357 的 mode=common 里 target_peak_dbfs 是**整文件峰值**（当年目标通道比它低 cancel_over_target，12-14 实测 +27..+31 dB），不是目标通道电平",
         "ab_note": "solo 与 cancel 两种布局里目标通道的驱动逐样本相同，所以两种布局测出的 plant 可以直接比（见 render_solo_lane 的注释）",
+        // 顶层这两个数的**归属**必须写下来：single_lane_per_file 布局是 5 次独立运行 upsert 出来的，
+        // 顶层只是"最后一次写入的那一路"（与 stim 段同口径）；跨会话归一必须逐 lane 用自己那份。
+        "play_gain_note": "play_gain_db / drive_dbfs 是**本次写入这份 measure.json 的那次运行**的值（与顶层 stim 段同口径）。single_lane_per_file 布局是 5 次独立运行凑齐的（每次一路，可能来自不同 stim 版本、也可能用了不同播放增益）⇒ 逐 lane 各自的账本见 runs[].stim.{play_gain_db,drive_dbfs} 与 lanes[].play_gain_db，归一必须逐 lane 用自己那两个数；multi_offset 布局（一份录音 5 段）的五段共用一次播放 ⇒ 顶层就是全部 lane 的值",
     })
 }
 
@@ -2994,9 +3077,14 @@ fn plant_scale_json() -> Value {
 ///
 /// 优先级必须与旧行为一致：measure_offset_s 原来是「--measure-offset-s > stim.json > 0」。
 /// 账本缺失时 target_peak_dbfs 记 null + note，**不猜**（猜系数重标定正是 12-12 的教训）。
-fn plant_drive(data_dir: &Path, rest: &[String], lane: Option<usize>) -> PlantDrive {
+///
+/// 2026-12-14（T380）：多一个 `--play-gain-db`，它是**唯一**不能从 stim.json 抄到的半截驱动电平
+/// （`measure --gain-db` 只出现在 sound-tool 的 stdout JSON 与审计行里，没有可读的账本文件），
+/// 所以只能显式给；非法值一律 Err（上层映射成退出码 2），绝不静默当 0。
+fn plant_drive(data_dir: &Path, rest: &[String], lane: Option<usize>) -> Result<PlantDrive> {
     let mut d = PlantDrive {
         source: "none".to_string(),
+        play_gain_db: parse_play_gain_db(rest)?,
         ..PlantDrive::default()
     };
     if let Some(id) = opt(rest, "--version") {
@@ -3080,18 +3168,25 @@ fn plant_drive(data_dir: &Path, rest: &[String], lane: Option<usize>) -> PlantDr
             "args".to_string()
         };
     }
-    d
+    Ok(d)
 }
 
 /// 解释「plant 的绝对标度凭什么」的一行：先说电平与来源，再说跨会话怎么归一。
+///
+/// 2026-12-14（T380）起三个数一起说：target（stim 写的）、play 增益（播放端衰减的）、以及两者
+/// 之和 = 真实驱动电平。只报 target 会让「−61.5 dB 的 plant」看起来像「−24.5 dB 的采集」。
 fn plant_drive_line(d: &PlantDrive) -> String {
     let level = match d.target_peak_dbfs {
         Some(v) => format!("{v:.2} dBFS"),
         None => "未知（不猜）".to_string(),
     };
+    let drive = match d.drive_dbfs() {
+        Some(v) => format!("{v:.2} dBFS"),
+        None => "未知（不猜）".to_string(),
+    };
     format!(
-        "激励电平账本：target_peak_dbfs={level}（来源 {}）—— plant 的绝对标度 = 该电平 × 真实路径，跨会话比幅度前必须归一 plant × 10^(−(target−REF)/20)（判据见 measure.json 的 plant_scale）",
-        d.source
+        "激励电平账本：target_peak_dbfs={level}（来源 {}）+ play_gain_db={:+.2} dB = drive_dbfs={drive}—— plant 的绝对标度 = 真实驱动电平 × 真实路径，跨会话比幅度前必须归一 plant × 10^(−(target+play_gain−REF)/20) = plant × 10^(−(drive−REF)/20)（判据见 measure.json 的 plant_scale）",
+        d.source, d.play_gain_db
     )
 }
 
@@ -3139,13 +3234,13 @@ fn cmd_plant(data_dir: &Path, rest: &[String]) -> Result<i32> {
         }
         // 激励账本（target_peak_dbfs / measure_offset_s）与切段起点同源：都给 --version 时
         // 一次读 stim.json，避免"切段按 A 版本、记账按 B 版本"这种口径漂移。
-        let drive = plant_drive(data_dir, rest, Some(k));
+        let drive = plant_drive(data_dir, rest, Some(k))?;
         return plant_single_lane(data_dir, &wav, tag, &sweep, &p, k, &drive);
     }
 
     // 旧布局：一份录音里 5 段分列。
     let offsets = parse_offsets(rest);
-    let drive = plant_drive(data_dir, rest, None);
+    let drive = plant_drive(data_dir, rest, None)?;
     let pre = p.pre();
     let m = measure_segs(
         &wav,
@@ -3247,14 +3342,18 @@ fn cmd_plant(data_dir: &Path, rest: &[String]) -> Result<i32> {
         "fir_taps": FIR_TAPS,
         "offsets_s": offsets,
         "sweep_sha256": sweep_sha256(&sweep),
-        // 绝对标度账本（只加不改）：plant 带着当次激励电平，跨会话比幅度必须按 target_peak_dbfs 归一。
+        // 绝对标度账本（只加不改）：plant 带着当次激励电平与播放增益，跨会话比幅度必须按
+        // target_peak_dbfs + play_gain_db（= drive_dbfs）归一。
         "stim": drive.to_json(),
-        "plant_scale": plant_scale_json(),
+        "plant_scale": plant_scale_json(drive.play_gain_db, drive.drive_dbfs()),
         "plants": plant_refs,
         "lanes": (0..m.segs.len()).map(|k| json!({
             "lane": k, "phys": LANE_PHYS[k], "offset_s": offsets[k],
             "onset_ms": m.onsets[k] as f64 * 1e3 / p.fs,
             "level_dbfs": m.levels_db[k],
+            // 同一份录音的五段共用一次播放（一次 --play-gain-db），但**逐 lane 写明**而不是让
+            // 读者从顶层 plant_scale 猜：一路一文件布局下这五条来自 5 次独立运行。
+            "play_gain_db": drive.play_gain_db,
         })).collect::<Vec<_>>(),
     });
     io::write_text(
@@ -3312,11 +3411,14 @@ fn plant_single_lane(
         "ir_len": m.ir_len,
         "onset_ms": m.onset as f64 * 1e3 / p.fs,
         "level_dbfs": m.level_db,
-        // 绝对标度账本（只加不改）：这一路的 plant 带着当次激励电平，跨会话比幅度必须按它归一。
+        // 播放在这一路产身上实际用的增益（T380）。单独放在 run 顶层（stim 里也有一份）是因为
+        // lanes[] 是按 run 拼的：读 lanes[].play_gain_db 的人不必知道 stim 段的结构。
+        "play_gain_db": drive.play_gain_db,
+        // 绝对标度账本（只加不改）：这一路的 plant 带着当次激励电平 + 播放增益，跨会话比幅度必须按它归一。
         "stim": drive.to_json(),
         "plant": {"name": name, "len": len, "sha256": sha},
     });
-    let meta = upsert_lane_measure(&out, tag, p, pre, &sweep_sha256(sweep), run)?;
+    let meta = upsert_lane_measure(&out, tag, p, pre, &sweep_sha256(sweep), run, drive)?;
 
     outln!(
         "lab plant tag={} 布局=一路一文件（单段自 0 s；不出声，只解析已有录音）",
@@ -3418,6 +3520,7 @@ fn upsert_lane_measure(
     pre: usize,
     sweep_sha: &str,
     run: Value,
+    drive: &PlantDrive,
 ) -> Result<Value> {
     let path = out.join("measure.json");
     let mut runs: Vec<Value> = std::fs::read_to_string(&path)
@@ -3462,13 +3565,16 @@ fn upsert_lane_measure(
         "missing_lanes": missing_lanes,
         // 绝对标度账本（只加不改）：顶层是本次写入那一路的，每路各自见 runs[].stim。
         "stim": stim,
-        "plant_scale": plant_scale_json(),
+        "plant_scale": plant_scale_json(drive.play_gain_db, drive.drive_dbfs()),
         // 兼容字段：老读者按 plants / lanes 取（旧多段布局也是这两个键）。
         "plants": plants,
         "lanes": runs.iter().map(|r| json!({
             "lane": r["lane"], "phys": r["phys"], "offset_s": 0.0,
             "onset_ms": r["onset_ms"], "level_dbfs": r["level_dbfs"],
             "recording": r["recording"],
+            // 每条 lane 自己的播放增益（T380）：同一 tag 目录是 5 次独立运行凑的，甚至可能来自
+            // 不同 stim 版本，所以**不假设**五路相同；T380 之前写的 run 没有这个字段 ⇒ null（不猜）。
+            "play_gain_db": r.get("play_gain_db").cloned().unwrap_or(Value::Null),
         })).collect::<Vec<_>>(),
         "runs": runs,
     });
@@ -4729,26 +4835,58 @@ mod tests {
         let p = LabParams::default();
         let dir = temp_plant_dir("upsert");
         io::write_f64(dir.join("plant_0.f64"), &[1.0, 2.0, 3.0]).unwrap();
+        // 本次运行用的账本：stim 写 −24.5 dBFS、播放端 −37 dB（T379 闸门后的真实形态）
+        let drive = PlantDrive {
+            play_gain_db: -37.0,
+            target_peak_dbfs: Some(-24.5),
+            ..PlantDrive::default()
+        };
         let mk = |k: usize, rec: &str| {
             json!({
                 "lane": k, "phys": LANE_PHYS[k], "recording": rec,
                 "onset_ms": 1.0, "level_dbfs": -100.0,
+                "play_gain_db": drive.play_gain_db,
             })
         };
-        let meta = upsert_lane_measure(&dir, "t", &p, p.pre(), "sha", mk(0, "a.wav")).unwrap();
+        let meta =
+            upsert_lane_measure(&dir, "t", &p, p.pre(), "sha", mk(0, "a.wav"), &drive).unwrap();
         assert_eq!(meta["ready_lanes"], json!([0]));
         assert_eq!(meta["missing_lanes"], json!([1, 2, 3, 4]));
         assert_eq!(meta["layout"], "single_lane_per_file");
+        // 播放增益账本（T380）：顶层 plant_scale 与逐 lane 都要写
+        assert_eq!(meta["plant_scale"]["play_gain_db"], json!(-37.0));
+        assert_eq!(meta["plant_scale"]["drive_dbfs"], json!(-61.5));
+        assert_eq!(meta["lanes"][0]["play_gain_db"], json!(-37.0));
 
         // 再跑 lane 0（新录音）应覆盖而不是追加
-        let meta = upsert_lane_measure(&dir, "t", &p, p.pre(), "sha", mk(0, "b.wav")).unwrap();
+        let meta =
+            upsert_lane_measure(&dir, "t", &p, p.pre(), "sha", mk(0, "b.wav"), &drive).unwrap();
         assert_eq!(meta["runs"].as_array().unwrap().len(), 1);
         assert_eq!(meta["runs"][0]["recording"], "b.wav");
 
         io::write_f64(dir.join("plant_1.f64"), &[1.0]).unwrap();
-        let meta = upsert_lane_measure(&dir, "t", &p, p.pre(), "sha", mk(1, "c.wav")).unwrap();
+        let meta =
+            upsert_lane_measure(&dir, "t", &p, p.pre(), "sha", mk(1, "c.wav"), &drive).unwrap();
         assert_eq!(meta["ready_lanes"], json!([0, 1]));
         assert_eq!(meta["missing_lanes"], json!([2, 3, 4]));
+
+        // T380 之前写的 run 没有 play_gain_db ⇒ lanes[] 记 null，不拿本次的值冒充
+        let old = json!({
+            "lane": 2, "phys": LANE_PHYS[2], "recording": "old.wav",
+            "onset_ms": 1.0, "level_dbfs": -100.0,
+        });
+        let meta = upsert_lane_measure(&dir, "t", &p, p.pre(), "sha", old, &drive).unwrap();
+        let lane2 = meta["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["lane"] == json!(2))
+            .cloned()
+            .expect("lanes 里应有 lane 2");
+        assert!(
+            lane2["play_gain_db"].is_null(),
+            "老 run 的播放增益未知，不许拿本次的值冒充：{lane2}"
+        );
         // 兼容字段：plants 固定 5 项、present 标出谁在
         let plants = meta["plants"].as_array().unwrap();
         assert_eq!(plants.len(), LANE_PHYS.len());
@@ -4828,6 +4966,92 @@ mod tests {
             (d - 6.0).abs() < 0.5,
             "两种激励电平的 plant 差 {d:.2} dB（应 ≈ 6.00 dB = 电平差；跨会话比 plant 必须先归一）"
         );
+    }
+
+    /// T380 验收：归一公式自洽——两次采集**只差 play_gain_db**（−24.5 dBFS 直采 vs −61.5 dBFS
+    /// = 同一 stim 加 −37 dB 播放增益），按产物账本归一后 plant 峰值相对差 < 1e-9。
+    ///
+    /// 账本里的两个数不是手写的：`--play-gain-db` 与 stim.json 经 [`plant_drive`] 解析，再由
+    /// [`plant_scale_json`] 写成 measure.json 的 `play_gain_db` / `drive_dbfs`——与 `cmd_plant`
+    /// 写产物同一条路径。数值部分走真实 `deconvolve` + `bandpass`。
+    ///
+    /// 为什么不经 WAV：24 bit PCM 在 −61.5 dBFS 上的量化噪声相对幅度约 1e-4，足以把 1e-9 判据
+    /// 淹掉——那是**测试夹具**的限制，不是库的限制（WAV 全链路与"数值一字节不改"由
+    /// plant_records_play_gain_and_drive_level_in_the_ledger 守）。
+    #[test]
+    fn normalising_by_the_recorded_ledger_cancels_play_gain() {
+        let dir = temp_plant_dir("norm");
+        let vdir = dir.join("v1");
+        std::fs::create_dir_all(vdir.join("stim")).expect("建 stim 目录失败");
+        io::write_text(
+            vdir.join("stim/stim.json"),
+            &serde_json::to_string(&json!({
+                "layout": "solo",
+                "mode": "per_column",
+                "measure_offset_s": 0.0,
+                "scale": {
+                    "mode": "per_target_lane",
+                    "target_peak_dbfs": -24.5,
+                    "files": [{"lane": 0, "g_k": 1.0}],
+                },
+            }))
+            .unwrap(),
+        )
+        .expect("写 stim.json 失败");
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        // 两次采集的唯一差别：播放端增益（T379 闸门后真实采集的形态）
+        let d0 = plant_drive(&dir, &s(&["--version", "v1"]), None).expect("plant_drive 失败");
+        let d1 = plant_drive(
+            &dir,
+            &s(&["--version", "v1", "--play-gain-db", "-37"]),
+            None,
+        )
+        .expect("plant_drive 失败");
+        assert_eq!(d0.drive_dbfs(), Some(-24.5));
+        assert_eq!(d1.drive_dbfs(), Some(-61.5));
+
+        let fs = LabParams::default().fs;
+        let sweep = test_sweep();
+        let h = synth_plant(1e-4);
+        let conv = sweep_conv(&sweep, &h);
+        let ref_dbfs = -24.5;
+        let mut raw = Vec::new();
+        let mut norm = Vec::new();
+        for d in [&d0, &d1] {
+            // 录音 = 10^(真实驱动/20)·(sweep ⊛ h)：反卷积照样只除扫频形状、不除电平
+            let a = 10f64.powf(d.drive_dbfs().unwrap() / 20.0);
+            let rec: Vec<f64> = conv.iter().map(|v| a * v).collect();
+            let plant = bandpass(
+                &deconvolve(&rec, &sweep, fs, DECONV_BAND),
+                PLANT_BAND.0,
+                PLANT_BAND.1,
+                FIR_TAPS,
+                fs,
+            );
+            raw.push(plant[crate::dsp::argmax_abs(&plant)]);
+            // 账本口径：REF 任取（这里取建议值 −24.5）
+            let ledger = plant_scale_json(d.play_gain_db, d.drive_dbfs());
+            let drive = ledger["drive_dbfs"].as_f64().expect("drive_dbfs 必须落盘");
+            let n: Vec<f64> = plant
+                .iter()
+                .map(|v| v * 10f64.powf(-(drive - ref_dbfs) / 20.0))
+                .collect();
+            norm.push(n[crate::dsp::argmax_abs(&n)]);
+        }
+        let rel = (norm[0] - norm[1]).abs() / norm[0].abs().max(norm[1].abs()).max(1e-300);
+        assert!(
+            rel < 1e-9,
+            "账本归一后两次 plant 仍差 {rel:e}（应 < 1e-9；{:.6e} vs {:.6e}）",
+            norm[0],
+            norm[1]
+        );
+        // 不归一就差 −37 dB：这正是"后半截没落盘"时跨会话看到的假缺口
+        let gap = 20.0 * (raw[1] / raw[0]).log10();
+        assert!(
+            (gap - -37.0).abs() < 1e-6,
+            "未归一时两次 plant 差 {gap:.6} dB（应 ≈ −37 = 播放增益，即以前漏记的那半截）"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 问题 2/4：measure.json 必须记下当次采集的激励账本（target_peak_dbfs / measure_offset_s），
@@ -4929,6 +5153,245 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// T380 验收：`--play-gain-db` 必须落进 measure.json 的账本，且**一个字节都不改 plant 数值**。
+    ///
+    /// 现场数字：stim 的 target 是 −24.5 dBFS，T379 的声压闸门逼出 −37 dB 播放增益 ⇒ 真实驱动
+    /// = −61.5 dBFS。T378 的账本只记了 target，归一公式只对上前半截，剩下 37 dB 仍留在 plant 里。
+    #[test]
+    fn plant_records_play_gain_and_drive_level_in_the_ledger() {
+        let p = LabParams::default();
+        let dir = temp_plant_dir("play-gain");
+        let sweep = test_sweep();
+        io::write_f64(dir.join("sweep.f64"), &sweep).expect("写 sweep 失败");
+        let vdir = dir.join("v1");
+        std::fs::create_dir_all(vdir.join("stim")).expect("建 stim 目录失败");
+        io::write_text(
+            vdir.join("stim/stim.json"),
+            &serde_json::to_string(&json!({
+                "schema": "khaen-sound-lab/stim/v1",
+                "layout": "solo",
+                "mode": "per_column",
+                "level_dbfs": -24.5,
+                "measure_offset_s": 0.0,
+                "scale": {
+                    "mode": "per_target_lane",
+                    "target_peak_dbfs": -24.5,
+                    "measure_offset_s": 0.0,
+                    "files": [{"lane": 0, "g_k": 0.0596402}],
+                },
+            }))
+            .unwrap(),
+        )
+        .expect("写 stim.json 失败");
+        let lead = (0.2 * p.fs) as usize;
+        let rec = synth_lane_rec_at_drive(lead, &synth_plant(1e-4), -24.5);
+        let wav = write_mono_wav(&dir, "lane0.wav", &rec);
+        let sweep_path = dir.join("sweep.f64");
+        let args = |tag: &str, extra: &[&str]| -> Vec<String> {
+            let mut a: Vec<String> = vec![
+                "--wav".to_string(),
+                wav.display().to_string(),
+                "--tag".to_string(),
+                tag.to_string(),
+                "--single-lane".to_string(),
+                "0".to_string(),
+                "--sweep".to_string(),
+                sweep_path.display().to_string(),
+            ];
+            a.extend(extra.iter().map(|s| s.to_string()));
+            a
+        };
+        // 同一份录音、同一个 stim，只差播放增益：账本必须记下后者
+        assert_eq!(
+            cmd_plant(
+                &dir,
+                &args("gain-37", &["--version", "v1", "--play-gain-db", "-37"])
+            )
+            .expect("plant 失败"),
+            0
+        );
+        assert_eq!(
+            cmd_plant(&dir, &args("gain-0", &["--version", "v1"])).expect("plant 失败"),
+            0
+        );
+
+        let read = |tag: &str| -> Value {
+            let t = std::fs::read_to_string(dir.join("plants").join(tag).join("measure.json"))
+                .expect("读 measure.json 失败");
+            serde_json::from_str(&t).expect("measure.json 不是合法 JSON")
+        };
+        let j = read("gain-37");
+        // ① plant_scale 两个新字段（验收数字：−37 与 −61.5）
+        assert_eq!(j["plant_scale"]["play_gain_db"], json!(-37.0));
+        assert!(
+            (j["plant_scale"]["drive_dbfs"].as_f64().unwrap() - -61.5).abs() < 1e-12,
+            "drive_dbfs 应 = target(−24.5) + play(−37) = −61.5，实际 {}",
+            j["plant_scale"]["drive_dbfs"]
+        );
+        // ② 激励账本实体（stim）也带上，否则 runs[] 里的历史记录读不到（顶层只存本次）
+        assert_eq!(j["stim"]["play_gain_db"], json!(-37.0));
+        assert!((j["stim"]["drive_dbfs"].as_f64().unwrap() - -61.5).abs() < 1e-12);
+        assert_eq!(j["runs"][0]["play_gain_db"], json!(-37.0));
+        // ③ 每条 lane 也记（一路一文件布局是 5 次独立运行，不假设相同）
+        assert_eq!(j["lanes"][0]["play_gain_db"], json!(-37.0));
+        // ④ 归一公式随产物走：必须出现 play_gain_db 与 drive_dbfs 两处口径
+        let cs = j["plant_scale"]["cross_session"].as_str().unwrap();
+        assert!(cs.contains("target_peak_dbfs + play_gain_db"), "{cs}");
+        assert!(cs.contains("drive_dbfs"), "{cs}");
+        assert!(cs.contains("plant_norm"), "{cs}");
+        // ⑤ 顶层这两个数归属于"本次写入的那一路"——一路一文件是 5 次运行凑的，必须写明
+        let pg = j["plant_scale"]["play_gain_note"].as_str().unwrap();
+        assert!(pg.contains("lanes[].play_gain_db"), "{pg}");
+
+        // 不给参数 ⇒ 0.0，drive 就是 target 本身（与 T378 的产物同解）
+        let j0 = read("gain-0");
+        assert_eq!(j0["plant_scale"]["play_gain_db"], json!(0.0));
+        assert!(
+            (j0["plant_scale"]["drive_dbfs"].as_f64().unwrap() - -24.5).abs() < 1e-12,
+            "不传 --play-gain-db 时 drive_dbfs 应 = −24.5"
+        );
+        assert_eq!(j0["stim"]["play_gain_db"], json!(0.0));
+        assert_eq!(j0["lanes"][0]["play_gain_db"], json!(0.0));
+
+        // 只加账本字段、不改反卷积：两个 tag 的 plant_0.f64 必须逐字节一致
+        let a = std::fs::read(dir.join("plants/gain-37/plant_0.f64")).expect("读 plant（−37）失败");
+        let b = std::fs::read(dir.join("plants/gain-0/plant_0.f64")).expect("读 plant（0 dB）失败");
+        assert_eq!(a, b, "--play-gain-db 只许记账，不许改 plant 的数值");
+        assert_eq!(j["sweep_sha256"], j0["sweep_sha256"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 非法 `--play-gain-db` 必须是**退出码 2**（用法错误），不能静默当 0 dB。
+    ///
+    /// 为什么这条重要：把 −37 dB 的采集记成 0 dB，产物看起来"有账本、可归一"，实际差 37 dB——
+    /// 比没记账更难发现（T378 的「不猜」同一原则）。所以非法值走 `bail!` ⇒ `run()` 的 2。
+    #[test]
+    fn bad_play_gain_db_exits_with_code_2() {
+        let p = LabParams::default();
+        let dir = temp_plant_dir("play-gain-bad");
+        io::write_f64(dir.join("sweep.f64"), &test_sweep()).expect("写 sweep 失败");
+        let rec = synth_lane_rec_at_drive((0.2 * p.fs) as usize, &synth_plant(1e-4), -24.5);
+        let wav = write_mono_wav(&dir, "lane0.wav", &rec);
+        let sweep_path = dir.join("sweep.f64");
+        let code = |extra: &[&str]| -> i32 {
+            let mut a: Vec<String> = vec![
+                "--data-dir".to_string(),
+                dir.display().to_string(),
+                "plant".to_string(),
+                "--wav".to_string(),
+                wav.display().to_string(),
+                "--tag".to_string(),
+                "bad".to_string(),
+                "--single-lane".to_string(),
+                "0".to_string(),
+                "--sweep".to_string(),
+                sweep_path.display().to_string(),
+            ];
+            a.extend(extra.iter().map(|s| s.to_string()));
+            run(&a)
+        };
+        for extra in [
+            &["--play-gain-db", "abc"][..],
+            &["--play-gain-db", ""][..],
+            &["--play-gain-db", "NaN"][..],
+            &["--play-gain-db", "inf"][..],
+            // 缺参：参数在末尾
+            &["--play-gain-db"][..],
+            // 缺参：紧跟另一个参数（不能被当成值吃掉）
+            &["--play-gain-db", "--version"][..],
+        ] {
+            assert_eq!(code(extra), 2, "{extra:?} 必须退出码 2（用法错误）");
+        }
+        // 对照：合法值（含负值）必须放行，证明上面拒的是值不是参数本身
+        assert_eq!(code(&["--play-gain-db", "-37"]), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 旧布局（一份录音 5 段分列）也要**逐 lane** 记播放增益：同一份录音只有一次播放、五段同值，
+    /// 但仍然逐条写明，不靠读者从顶层 plant_scale 推；目标电平未知时 drive_dbfs 记 null 而
+    /// play_gain_db 照样有值（未知的是 target，不是增益）。
+    #[test]
+    fn multi_offset_layout_records_play_gain_per_lane() {
+        let p = LabParams::default();
+        let dir = temp_plant_dir("play-gain-multi");
+        let sweep = test_sweep();
+        // 2 s 扫频 + 0.2 s 余量：五段互不重叠，装进 10 s 录音（与旧 seq 布局同形，只是更短）
+        let offsets = [0.0f64, 2.2, 4.4, 6.6, 8.8];
+        let lead = (0.2 * p.fs) as usize;
+        let conv = sweep_conv(&sweep, &synth_plant(1e-4));
+        // 五段逐段降 10%：真实五路的响应本来就不一样；而**完全相同的副本会让共同时基落在哪一段**
+        // 由 FFT 舍入决定（实测 0.2 s 与 2.4 s 两段只差 1e-5 相对幅度，基线就飘到第二段）。
+        let mut rec = vec![0.0f64; (10.0 * p.fs) as usize];
+        for (k, off) in offsets.iter().enumerate() {
+            let start = lead + (off * p.fs) as usize;
+            let a = 1.0 - 0.1 * k as f64;
+            for (i, v) in conv.iter().enumerate() {
+                rec[start + i] += a * v;
+            }
+        }
+        let wav = write_mono_wav(&dir, "rec.wav", &rec);
+        io::write_f64(dir.join("sweep.f64"), &sweep).expect("写 sweep 失败");
+        let offsets_arg = offsets
+            .iter()
+            .map(|v| format!("{v}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let code = |extra: &[&str]| -> i32 {
+            let mut a: Vec<String> = vec![
+                "--data-dir".to_string(),
+                dir.display().to_string(),
+                "plant".to_string(),
+                "--wav".to_string(),
+                wav.display().to_string(),
+                "--tag".to_string(),
+                "multi".to_string(),
+                "--sweep".to_string(),
+                dir.join("sweep.f64").display().to_string(),
+                "--offsets".to_string(),
+                offsets_arg.clone(),
+            ];
+            a.extend(extra.iter().map(|s| s.to_string()));
+            run(&a)
+        };
+        // ① 目标电平显式给出 ⇒ drive = −24.5 + (−37) = −61.5
+        assert_eq!(
+            code(&["--target-peak-dbfs", "-24.5", "--play-gain-db", "-37"]),
+            0
+        );
+        let read = || -> Value {
+            serde_json::from_str(
+                &std::fs::read_to_string(dir.join("plants/multi/measure.json"))
+                    .expect("读 measure.json 失败"),
+            )
+            .expect("measure.json 不是合法 JSON")
+        };
+        let j = read();
+        assert_eq!(j["layout"], "multi_offset");
+        assert_eq!(j["plant_scale"]["play_gain_db"], json!(-37.0));
+        assert!(
+            (j["plant_scale"]["drive_dbfs"].as_f64().unwrap() - -61.5).abs() < 1e-12,
+            "drive_dbfs 应 = −61.5，实际 {}",
+            j["plant_scale"]["drive_dbfs"]
+        );
+        let lanes = j["lanes"].as_array().expect("lanes 必须是数组");
+        assert_eq!(lanes.len(), LANE_PHYS.len());
+        for (k, lane) in lanes.iter().enumerate() {
+            assert_eq!(
+                lane["play_gain_db"],
+                json!(-37.0),
+                "lane {k} 没记播放增益（多 lane 也逐条写）"
+            );
+        }
+        // ② 目标电平未知（没 --version / --target-peak-dbfs）⇒ drive null，但增益照样记
+        assert_eq!(code(&["--play-gain-db", "-37"]), 0);
+        let j = read();
+        assert!(j["plant_scale"]["drive_dbfs"].is_null(), "{j}");
+        assert_eq!(j["plant_scale"]["play_gain_db"], json!(-37.0));
+        assert!(j["stim"]["target_peak_dbfs"].is_null());
+        assert_eq!(j["stim"]["play_gain_db"], json!(-37.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 账本收集的优先级与"不猜"：显式参数 > stim.json；老 stim.json（没有 scale 段）不拿
     /// level_dbfs 冒充目标通道电平，只记 null + note（12-12 的教训是"猜系数重标定"）。
     #[test]
@@ -4936,8 +5399,12 @@ mod tests {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
         let dir = temp_plant_dir("drive-ledger");
         // 1) 什么都没有：offset 0、电平未知、来源 none
-        let d = plant_drive(&dir, &s(&[]), Some(0));
+        let d = plant_drive(&dir, &s(&[]), Some(0)).expect("plant_drive 失败");
         assert_eq!(d.measure_offset_s, 0.0);
+        // 没给 --play-gain-db ⇒ 0.0（旧脚本行为）；目标电平未知 ⇒ drive_dbfs 也 null（不猜）
+        assert_eq!(d.play_gain_db, 0.0);
+        assert!(d.drive_dbfs().is_none());
+        assert!(d.to_json()["drive_dbfs"].is_null());
         assert!(d.target_peak_dbfs.is_none());
         assert_eq!(d.source, "none");
         assert!(d.to_json()["target_peak_dbfs"].is_null());
@@ -4958,8 +5425,11 @@ mod tests {
             .unwrap(),
         )
         .expect("写 stim.json 失败");
-        let d = plant_drive(&dir, &s(&["--version", "v2"]), Some(1));
+        let d = plant_drive(&dir, &s(&["--version", "v2"]), Some(1)).expect("plant_drive 失败");
         assert!((d.target_peak_dbfs.unwrap() - -24.5).abs() < 1e-12);
+        // 目标电平已知 + 没给播放增益 ⇒ drive_dbfs = target + 0
+        assert_eq!(d.play_gain_db, 0.0);
+        assert!((d.drive_dbfs().unwrap() - -24.5).abs() < 1e-12);
         assert_eq!(d.measure_offset_s, 6.0);
         assert!((d.g_k.unwrap() - 0.25).abs() < 1e-12);
         assert_eq!(d.layout.as_deref(), Some("solo"));
@@ -4967,6 +5437,7 @@ mod tests {
         assert_eq!(d.source, "stim.json.scale");
         // 多段布局没有"本 lane 的 g_k"：不许拿第一路冒充
         assert!(plant_drive(&dir, &s(&["--version", "v2"]), None)
+            .expect("plant_drive 失败")
             .g_k
             .is_none());
 
@@ -4982,7 +5453,8 @@ mod tests {
                 "-30.5",
             ]),
             Some(0),
-        );
+        )
+        .expect("plant_drive 失败");
         assert_eq!(d.measure_offset_s, 1.5);
         assert!((d.target_peak_dbfs.unwrap() - -30.5).abs() < 1e-12);
         assert_eq!(d.source, "args(over stim.json)");
@@ -5000,7 +5472,7 @@ mod tests {
             .unwrap(),
         )
         .expect("写 stim.json 失败");
-        let d = plant_drive(&dir, &s(&["--version", "v3"]), Some(0));
+        let d = plant_drive(&dir, &s(&["--version", "v3"]), Some(0)).expect("plant_drive 失败");
         assert!(
             d.target_peak_dbfs.is_none(),
             "没有 scale 段就不许拿 level_dbfs 冒充目标通道电平"
@@ -5032,7 +5504,7 @@ mod tests {
             .unwrap(),
         )
         .expect("写 stim.json 失败");
-        let d = plant_drive(&dir, &s(&["--version", "v4"]), Some(0));
+        let d = plant_drive(&dir, &s(&["--version", "v4"]), Some(0)).expect("plant_drive 失败");
         assert!(
             d.target_peak_dbfs.is_none(),
             "旧口径（mode=common）的 target_peak_dbfs 是整文件峰值，不许当成目标通道电平"
@@ -5041,6 +5513,57 @@ mod tests {
         assert!(d.g_k.is_none(), "旧口径没有目标通道的 g_k");
         let note = d.note.as_deref().unwrap();
         assert!(note.contains("旧口径") && note.contains("不可比"), "{note}");
+
+        // 6) 播放增益（T380）：--play-gain-db 与 target 相加才是真实驱动电平。
+        //    现场数字：stim 写 −24.5 dBFS、T379 闸门逼出的播放增益 −37 ⇒ drive = −61.5 dBFS。
+        let d = plant_drive(
+            &dir,
+            &s(&["--version", "v2", "--play-gain-db", "-37"]),
+            Some(0),
+        )
+        .expect("plant_drive 失败");
+        assert_eq!(d.play_gain_db, -37.0);
+        assert!((d.drive_dbfs().unwrap() - -61.5).abs() < 1e-12);
+        let j = d.to_json();
+        assert_eq!(j["play_gain_db"], json!(-37.0));
+        assert_eq!(j["drive_dbfs"], json!(-61.5));
+        // 正增益也如实记（本机不判安全；声压安全归 sound-tool 的闸门）
+        let d = plant_drive(
+            &dir,
+            &s(&["--version", "v2", "--play-gain-db", "6.5"]),
+            Some(0),
+        )
+        .expect("plant_drive 失败");
+        assert_eq!(d.play_gain_db, 6.5);
+        assert!((d.drive_dbfs().unwrap() - -18.0).abs() < 1e-12);
+
+        // 7) 非法值必须报错（退出码 2 由 run() 映射），绝不静默当 0：把 −37 记成 0 会假装归一成功。
+        for bad in [
+            vec!["--play-gain-db", "abc"],
+            vec!["--play-gain-db", "NaN"],
+            vec!["--play-gain-db", "inf"],
+            vec!["--play-gain-db", ""],
+            // 缺值：参数在末尾
+            vec!["--play-gain-db"],
+            // 缺值：后面紧跟另一个参数（opt 式解析会把它当值吃掉）
+            vec!["--play-gain-db", "--version", "v2"],
+        ] {
+            let e = plant_drive(&dir, &s(&bad), Some(0))
+                .expect_err(&format!("{bad:?} 必须被拒绝"))
+                .to_string();
+            assert!(
+                e.contains("--play-gain-db"),
+                "{bad:?} 的报错要指向 --play-gain-db：{e}"
+            );
+        }
+        // 允许带空白的合法值（"--play-gain-db \" -37 \""）
+        let d = plant_drive(
+            &dir,
+            &s(&["--version", "v2", "--play-gain-db", " -37 "]),
+            Some(0),
+        )
+        .expect("plant_drive 失败");
+        assert_eq!(d.play_gain_db, -37.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
