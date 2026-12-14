@@ -56,6 +56,28 @@
 //! 样本数 / 峰位）。绝不重采样、不补零、不静默修正、不猜扫频。质量门不达标**不是错误**：
 //! 那是"分析成功、数据不合格"，写在 report.json 的 verdict 与逐通道 checks 里。
 //!
+//! # 声压与麦克风余量（T370a）
+//!
+//! 采集 WAV 就是麦克风的数字信号，所以"数字上没到满量程"不等于"没有过载"：2026-12-14
+//! N150 + MOTU + UMIK-1（18 dB 增益版）真机实测，驱动电平 -24 dBFS、质量门
+//! `clipped_samples=0` 放行，但低音炮峰值 -4.3 dBFS = **107.9 dB SPL**（RMS 90.5 dB SPL），
+//! 前置/环绕峰值 91–94 dB SPL、顶置 98–101 dB SPL——绝对声压早已超标，麦克风只剩 4 dB 余量。
+//! 所以每通道除削波证据外还上报三个实测值：
+//!
+//! - `spl_peak_db`：采集峰值声压（dB SPL）；
+//! - `spl_rms_db`：采集有声部分 RMS 声压（dB SPL；全段 RMS 会被前导静音拉低十几 dB，
+//!   口径见 crates/calibration/src/measure.rs:928 的告警）；
+//! - `mic_headroom_db`：峰值离数字满量程还剩多少 dB（= 0 - 峰值 dBFS）。
+//!
+//! dBFS -> dB SPL 用 `khaen_calibration::measure::spl_from_dbfs`，常数只有一份
+//! （crates/calibration/src/measure.rs:66 `SPL_OFFSET_DB = 112.2`、
+//! `UMIK_SENS_FACTOR_DB = -0.011`；与 crates/sound-tool/src/cli.rs:1612 同口径）——
+//! 本模块**不再抄一份**，要改只改 calibration crate 那一份。
+//!
+//! 过载门 `mic_headroom`（阈值 [`QualityThresholds::min_mic_headroom_db`]，默认 2 dB）是
+//! 逐通道质量检查：余量不足即该通道 fail -> 工程 verdict fail（fail-closed，稳定码
+//! [`E_ANALYSIS_MIC_OVERLOAD`]），绝不因为"数字上还没削波"就放行。
+//!
 //! # RT 边界
 //!
 //! 本模块只在 daemon 的 job 非实时线程里跑（读文件、FFT、写盘）。rt-check 的 RT 模块白
@@ -69,6 +91,7 @@ use serde_json::{json, Value};
 use khaen_calibration::band_levels::{band_powers, BandLevelsConfig};
 use khaen_calibration::deconvolve::deconvolve_with_nfft;
 use khaen_calibration::ir_extract::{DEFAULT_REG, DEFAULT_TAIL_S, IR_PRE_MARGIN_S};
+use khaen_calibration::measure::{spl_from_dbfs, spl_summary, UMIK_SENS_FACTOR_DB};
 use khaen_calibration::microfft::next_pow2_at_least;
 use khaen_calibration::noise_est::{self, OnsetSource, RobustSnrConfig, SILENCE_DBFS};
 use khaen_calibration::plan_levels::DEFAULT_CENTERS_HZ;
@@ -124,6 +147,12 @@ pub const E_ANALYSIS_TOO_SHORT: &str = "E_ANALYSIS_TOO_SHORT";
 pub const E_ANALYSIS_SILENT: &str = "E_ANALYSIS_SILENT";
 /// 稳定错误码：采集硬削波（削波过的扫频不能用来求 IR，必须降电平重测）。
 pub const E_ANALYSIS_CLIP: &str = "E_ANALYSIS_CLIP";
+/// 稳定错误码：麦克风/ADC 的数字满量程余量不足（峰值离满量程不足
+/// [`QualityThresholds::min_mic_headroom_db`]）——数字上还没削波，但麦克风已经/即将过载，
+/// 该采集的绝对声压不可信，必须降低驱动电平重测。**这是质量门失败（verdict 不达标），
+/// 不是分析失败**：它作为逐通道检查 `mic_headroom` 的稳定码写进报告
+/// （`channels[].checks[].code` 与 `verdict.failures[].code`），不打断分析。
+pub const E_ANALYSIS_MIC_OVERLOAD: &str = "E_ANALYSIS_MIC_OVERLOAD";
 /// 稳定错误码：能量门检不出扫频起点（拒绝按"期望位置"猜对齐）。
 pub const E_ANALYSIS_ONSET: &str = "E_ANALYSIS_ONSET";
 /// 稳定错误码：反卷积结果退化（全零/非有限/峰位无法定位）。
@@ -136,6 +165,10 @@ pub const E_ANALYSIS_IO: &str = "E_ANALYSIS_IO";
 /// 硬削波判定门（数字满量程）：24-bit PCM 的最大正样本 = 1 - 1/8388608，负满量程 = -1.0；
 /// IEEE float 采集到 ±1.0 也算。达到门即计入削波样本。
 pub const CLIP_SAMPLE_LEVEL: f64 = 1.0 - 1.0 / 8_388_608.0;
+/// 居家声压提示阈（dB SPL）：任一通道峰值声压超过它就在报告 `notes` 里提示降电平。
+/// **只是提示，不改变 verdict**（用户要求的实际目标是 <= 80 dB SPL，90 是"已经明显偏响"
+/// 的提示线；2026-12-14 真机实测低音炮峰值 107.9 dB SPL）。
+pub const SPL_DOMESTIC_NOTE_DB: f64 = 90.0;
 /// 峰值/归一化的浮点噪声下限（低于它视为零，不做除法）。
 const PEAK_EPSILON: f64 = 1e-12;
 
@@ -452,6 +485,10 @@ pub struct QualityThresholds {
     pub peak_ceiling_dbfs: f64,
     /// 峰值距离峰值门至少留多少 dB（默认与 rt-host CLIP_PEAK_HEADROOM_DB 同值 6 dB）。
     pub clip_headroom_db: f64,
+    /// 麦克风/ADC 的数字满量程余量门（dB；默认 2.0）：峰值离**数字满量程**不足该值即判
+    /// 麦克风已经/即将过载。与 `clip_headroom_db` 不是一回事：那条是"离声明的峰值门留多少"
+    /// （跟 `peak_ceiling_dbfs` 挂钩），这条是"离数字满量程还剩多少"，不参与峰值门。
+    pub min_mic_headroom_db: f64,
     /// 静音门（dBFS）：低于它直接判"没有扫频"。
     pub silence_floor_dbfs: f64,
     /// 有效覆盖频段下界要求（Hz）。
@@ -472,6 +509,7 @@ impl Default for QualityThresholds {
             min_snr_db: 10.0,
             peak_ceiling_dbfs: MEASUREMENT_PEAK_CEILING_DBFS,
             clip_headroom_db: 6.0,
+            min_mic_headroom_db: 2.0,
             silence_floor_dbfs: -120.0,
             min_coverage_hz: 50.0,
             max_coverage_hz: 16_000.0,
@@ -489,6 +527,7 @@ impl QualityThresholds {
             ("min_snr_db", self.min_snr_db),
             ("peak_ceiling_dbfs", self.peak_ceiling_dbfs),
             ("clip_headroom_db", self.clip_headroom_db),
+            ("min_mic_headroom_db", self.min_mic_headroom_db),
             ("silence_floor_dbfs", self.silence_floor_dbfs),
             ("min_coverage_hz", self.min_coverage_hz),
             ("max_coverage_hz", self.max_coverage_hz),
@@ -539,6 +578,7 @@ impl QualityThresholds {
             "min_snr_db": self.min_snr_db,
             "peak_ceiling_dbfs": self.peak_ceiling_dbfs,
             "clip_headroom_db": self.clip_headroom_db,
+            "min_mic_headroom_db": self.min_mic_headroom_db,
             "silence_floor_dbfs": self.silence_floor_dbfs,
             "min_coverage_hz": self.min_coverage_hz,
             "max_coverage_hz": self.max_coverage_hz,
@@ -641,6 +681,13 @@ pub struct ChannelAnalysis {
     pub noise_rms_dbfs: f64,
     /// 信号窗 RMS（dBFS）。
     pub signal_rms_dbfs: f64,
+    /// 采集峰值声压（dB SPL；= 采集峰值 dBFS + 112.2 + SensFactor(-0.011)）。
+    pub spl_peak_db: f64,
+    /// 采集有声部分 RMS 声压（dB SPL；口径 = `khaen_calibration::measure::spl_summary`
+    /// 的 active RMS——前导静音会把全段 RMS 拉低十几 dB，不代表实际声压）。
+    pub spl_rms_db: f64,
+    /// 麦克风/ADC 数字余量（dB；= 0 - 采集峰值 dBFS，离数字满量程还剩多少 dB）。
+    pub mic_headroom_db: f64,
     /// 能量门检出的扫频起点（采集样本下标）。
     pub onset_sample: usize,
     /// 削波证据。
@@ -945,7 +992,8 @@ fn argmax_abs(values: &[f64]) -> usize {
 /// 5. 能量门检不出扫频起点就拒绝（[`E_ANALYSIS_ONSET`]）——不按声明位置猜对齐；
 /// 6. 反卷积 -> 直达声峰 -> 截取峰值前 2 ms 到尾部 -> 峰值归一化（[`E_ANALYSIS_IR`] 兜底）；
 /// 7. 1/3 oct 覆盖频段；
-/// 8. 4 项质量检查（SNR / 峰值余量 / 直达声位置 / 覆盖频段）合成 pass。
+/// 8. 5 项质量检查（SNR / 峰值余量 / 直达声位置 / 覆盖频段 / 麦克风数字余量）合成 pass；
+///    声压（`spl_peak_db` / `spl_rms_db`）如实上报但不单独设门，过载由 `mic_headroom` 判。
 pub fn analyze_channel(
     channel: u32,
     capture: &[f64],
@@ -999,6 +1047,13 @@ pub fn analyze_channel(
             ),
         ));
     }
+
+    // 声压与麦克风余量（T370a）：采集就是麦克风的数字信号，"数字上没削波"不等于"没超压"。
+    // 峰值取整个采集（与报告里的 capture.peak_dbfs 同源），RMS 取分析窗里的"有声部分"。
+    let spl_peak_db = spl_from_dbfs(clip.peak_dbfs, UMIK_SENS_FACTOR_DB);
+    let spl_rms_db = spl_summary(&capture[..window_frames], UMIK_SENS_FACTOR_DB).active_rms_spl_db;
+    // 数字满量程余量 = 0 - 峰值 dBFS（负值只可能出现在硬削波里，那时已被 E_ANALYSIS_CLIP 拒掉）。
+    let mic_headroom_db = -clip.peak_dbfs;
 
     // 稳健 SNR + 真实起点：锚点用声明的播放起点，但只当搜索锚点用。
     // noise_est::estimate 的入参是 &[f32]（它的既有签名）；这里只做电平估计的输入转换，
@@ -1106,7 +1161,7 @@ pub fn analyze_channel(
         ));
     }
 
-    let mut checks = Vec::with_capacity(4);
+    let mut checks = Vec::with_capacity(5);
     checks.push(GateCheck {
         name: "snr",
         pass: estimate.snr_db >= thresholds.min_snr_db,
@@ -1160,6 +1215,16 @@ pub fn analyze_channel(
             thresholds.max_coverage_hz
         ),
     });
+    // 过载门（fail-closed）：数字余量不足即判该通道不达标 -> 工程 verdict 不达标。
+    let mic_headroom_gate = thresholds.min_mic_headroom_db;
+    checks.push(GateCheck {
+        name: "mic_headroom",
+        pass: mic_headroom_db >= mic_headroom_gate,
+        detail: format!(
+            "capture peak {:+.2} dBFS ({:.1} dB SPL) leaves {:+.2} dB to digital full scale (mic/ADC headroom), required >= {:.2} dB; at this level the microphone is already or soon overloaded, so the measured sound pressure cannot be trusted: lower the drive level and remeasure",
+            clip.peak_dbfs, spl_peak_db, mic_headroom_db, mic_headroom_gate
+        ),
+    });
     let pass = checks.iter().all(|check| check.pass);
     Ok(ChannelAnalysis {
         channel,
@@ -1168,6 +1233,9 @@ pub fn analyze_channel(
         snr_db: estimate.snr_db,
         noise_rms_dbfs: estimate.noise_rms_dbfs,
         signal_rms_dbfs: estimate.signal_rms_dbfs,
+        spl_peak_db,
+        spl_rms_db,
+        mic_headroom_db,
         onset_sample: estimate.onset_sample.max(0.0) as usize,
         clip,
         direct,
@@ -1728,6 +1796,19 @@ pub fn analyze_project(
     })
 }
 
+/// 质量检查名 -> 稳定错误码（报告的 `channels[].checks[].code` 与
+/// `verdict.failures[].code`）：消费方可按码分支，不必解析人读文案。
+///
+/// 为什么码要单独给：`E_ANALYSIS_*` 是**分析失败**的稳定码（job failed、没有报告），
+/// 而 `mic_headroom` 是**质量门**检查（分析成功、verdict 不达标），两者语义不同但都要
+/// 按码区分。没有专属码的检查给 null（按名取即可，保持既有形状不变）。
+fn check_code(name: &str) -> Option<&'static str> {
+    match name {
+        "mic_headroom" => Some(E_ANALYSIS_MIC_OVERLOAD),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn report_json(
     index: &MeasurementIndex,
@@ -1766,6 +1847,10 @@ fn report_json(
                     "clipped_samples": analysis.clip.clipped_samples,
                     "clip_longest_run": analysis.clip.longest_run,
                 },
+                // 声压与麦克风余量（T370a）：数字上没削波不代表绝对声压不超标。
+                "spl_peak_db": analysis.spl_peak_db,
+                "spl_rms_db": analysis.spl_rms_db,
+                "mic_headroom_db": analysis.mic_headroom_db,
                 "direct_sound": {
                     "capture_sample": analysis.direct.capture_sample,
                     "offset_samples": analysis.direct.offset_samples,
@@ -1795,6 +1880,7 @@ fn report_json(
                     .iter()
                     .map(|check| json!({
                         "name": check.name,
+                        "code": check_code(check.name),
                         "pass": check.pass,
                         "detail": check.detail,
                     }))
@@ -1815,11 +1901,30 @@ fn report_json(
                     json!({
                         "channel": analysis.channel,
                         "check": check.name,
+                        "code": check_code(check.name),
                         "detail": check.detail,
                     })
                 })
         })
         .collect();
+    let mut notes: Vec<Value> = vec![
+        json!("IR extraction, quality gating and the coverage decision all run in the daemon (D-037); rt-host only plays and captures."),
+        json!("The sweep parameters are a declaration supplied with the request, not inferred from the capture: the measurement index does not record the stimulus shape yet (D-041 worker config)."),
+        json!("Only the first sweep repeat is analysed; repeats are not averaged here."),
+        json!("A failing quality gate is not an error: the analysis succeeded and the report says why the data is not good enough."),
+        json!("Sound pressure uses the UMIK convention SPL = dBFS + 112.2 + SensFactor (SensFactor = -0.011) from khaen_calibration::measure; the daemon reuses that single copy of the constants. spl_rms_db is the active-part rms of the analysed window, not the whole-segment rms, which the leading silence pulls down by about 10 dB."),
+    ];
+    // 声压提示（T370a）：只写 notes，**不改变 verdict**——提示不是失败。
+    let loudest_spl_db = analysed
+        .iter()
+        .map(|analysis| analysis.spl_peak_db)
+        .fold(f64::NEG_INFINITY, f64::max);
+    if loudest_spl_db > SPL_DOMESTIC_NOTE_DB {
+        notes.push(json!(format!(
+            "peak sound pressure {loudest_spl_db:.1} dB SPL is above the {:.0} dB SPL domestic threshold (drive level {:+.1} dBFS): lower the drive level and remeasure. This is a note about absolute sound pressure, not a verdict change",
+            SPL_DOMESTIC_NOTE_DB, request.stimulus.level_dbfs
+        )));
+    }
     json!({
         "schema": ANALYSIS_REPORT_SCHEMA,
         "project": index.project,
@@ -1838,12 +1943,7 @@ fn report_json(
             "channels_passed": analysed.iter().filter(|analysis| analysis.pass).count(),
             "failures": failures,
         },
-        "notes": [
-            "IR extraction, quality gating and the coverage decision all run in the daemon (D-037); rt-host only plays and captures.",
-            "The sweep parameters are a declaration supplied with the request, not inferred from the capture: the measurement index does not record the stimulus shape yet (D-041 worker config).",
-            "Only the first sweep repeat is analysed; repeats are not averaged here.",
-            "A failing quality gate is not an error: the analysis succeeded and the report says why the data is not good enough.",
-        ],
+        "notes": notes,
     })
 }
 
@@ -2298,7 +2398,7 @@ mod tests {
                 .as_array()
                 .expect("checks array")
                 .len(),
-            4
+            5
         );
         let index_bytes = fs::read(
             project
@@ -2430,5 +2530,245 @@ mod tests {
             "{}",
             error.message()
         );
+    }
+
+    // -----------------------------------------------------------------
+    // 声压 / 麦克风余量（T370a）
+    // -----------------------------------------------------------------
+
+    /// 把合成采集整体归一到指定峰值（dBFS）：只改增益、不改形状，电平可以精确表达。
+    fn capture_at_peak(stimulus: &StimulusSpec, peak_dbfs: f64) -> Vec<f64> {
+        let capture = capture_with(stimulus, &delta_ir(512, 240, 0.5));
+        let peak = capture
+            .iter()
+            .fold(0.0f64, |best, value| best.max(value.abs()));
+        assert!(peak > 0.0, "the synthetic capture must not be silent");
+        let gain = 10.0f64.powf(peak_dbfs / 20.0) / peak;
+        capture.into_iter().map(|value| value * gain).collect()
+    }
+
+    /// 按名取一项检查（缺了就带上已有的检查名报错，不静默）。
+    fn channel_check<'a>(analysis: &'a ChannelAnalysis, name: &str) -> &'a GateCheck {
+        analysis
+            .checks
+            .iter()
+            .find(|check| check.name == name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "no {name} check; the channel carries {:?}",
+                    analysis
+                        .checks
+                        .iter()
+                        .map(|check| check.name)
+                        .collect::<Vec<&str>>()
+                )
+            })
+    }
+
+    #[test]
+    fn a_quiet_capture_reports_its_measured_sound_pressure_and_digital_headroom() {
+        let stimulus = spec();
+        // 数字上 -20 dBFS：离满量程还有 20 dB，但按仓库自己的换算就是 92.2 dB SPL。
+        let capture = capture_at_peak(&stimulus, -20.0);
+        let analysis = analyze_channel(0, &capture, &stimulus, &QualityThresholds::default())
+            .expect("a -20 dBFS synthetic sweep is analysable");
+        assert!(
+            (analysis.clip.peak_dbfs + 20.0).abs() < 1e-6,
+            "peak {} dBFS",
+            analysis.clip.peak_dbfs
+        );
+        assert!(
+            (analysis.spl_peak_db - 92.189).abs() < 1e-6,
+            "peak sound pressure {} dB SPL is not peak dBFS + 112.2 - 0.011",
+            analysis.spl_peak_db
+        );
+        assert!(
+            (analysis.mic_headroom_db - 20.0).abs() < 1e-6,
+            "mic headroom {} dB is not 0 - peak dBFS",
+            analysis.mic_headroom_db
+        );
+        assert!(
+            analysis.spl_rms_db > 80.0 && analysis.spl_rms_db < analysis.spl_peak_db,
+            "rms sound pressure {} dB SPL must sit below the peak {} dB SPL",
+            analysis.spl_rms_db,
+            analysis.spl_peak_db
+        );
+        let mic = channel_check(&analysis, "mic_headroom");
+        assert!(mic.pass, "{}", mic.detail);
+        assert!(analysis.pass, "checks: {:?}", analysis.checks);
+    }
+
+    #[test]
+    fn an_overloaded_capture_fails_the_mic_headroom_check_with_numbers() {
+        let stimulus = spec();
+        // 峰值 -1.0 dBFS 还没到数字满量程（CLIP_SAMPLE_LEVEL），所以削波门放行；
+        // 但离满量程只剩 1 dB：真实麦克风在这种电平下已经压缩，采到的声压不可信。
+        let capture = capture_at_peak(&stimulus, -1.0);
+        let analysis = analyze_channel(0, &capture, &stimulus, &QualityThresholds::default())
+            .expect("a -1 dBFS synthetic sweep is analysable (it is not clipped)");
+        assert_eq!(analysis.clip.clipped_samples, 0);
+        assert!(
+            (analysis.mic_headroom_db - 1.0).abs() < 1e-6,
+            "headroom {} dB",
+            analysis.mic_headroom_db
+        );
+        let mic = channel_check(&analysis, "mic_headroom");
+        assert!(!mic.pass, "{}", mic.detail);
+        assert!(mic.detail.contains("-1.00 dBFS"), "{}", mic.detail);
+        assert!(mic.detail.contains("+1.00 dB"), "{}", mic.detail);
+        assert!(mic.detail.contains("2.00 dB"), "{}", mic.detail);
+        assert!(
+            mic.detail.contains("lower the drive level and remeasure"),
+            "{}",
+            mic.detail
+        );
+        assert!(!analysis.pass, "checks: {:?}", analysis.checks);
+    }
+
+    #[test]
+    fn the_mic_headroom_boundary_is_pinned_around_the_default_two_db() {
+        let stimulus = spec();
+        // 默认门限 2.0 dB：-2.1 dBFS（余量 2.1 dB）过；-2.0 dBFS（余量恰好 2.0 dB）也过
+        // （余量 >= 门限才算够）；-1.9 dBFS（余量 1.9 dB）不过。
+        for (peak_dbfs, expected_pass) in [(-2.1, true), (-2.0, true), (-1.9, false)] {
+            let capture = capture_at_peak(&stimulus, peak_dbfs);
+            let analysis = analyze_channel(0, &capture, &stimulus, &QualityThresholds::default())
+                .expect("analysis");
+            let mic = channel_check(&analysis, "mic_headroom");
+            assert_eq!(
+                mic.pass, expected_pass,
+                "peak {peak_dbfs} dBFS leaves {:.2} dB of headroom: {}",
+                analysis.mic_headroom_db, mic.detail
+            );
+        }
+        // 门限夹在两点之间时方向同样明确（2.05 dB 门限：-2.1 dBFS 过、-2.0 dBFS 不过）。
+        let strict = QualityThresholds {
+            min_mic_headroom_db: 2.05,
+            ..QualityThresholds::default()
+        };
+        for (peak_dbfs, expected_pass) in [(-2.1, true), (-2.0, false)] {
+            let capture = capture_at_peak(&stimulus, peak_dbfs);
+            let analysis = analyze_channel(0, &capture, &stimulus, &strict).expect("analysis");
+            let mic = channel_check(&analysis, "mic_headroom");
+            assert_eq!(
+                mic.pass, expected_pass,
+                "peak {peak_dbfs} dBFS against a 2.05 dB gate: {}",
+                mic.detail
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_thresholds_carry_the_mic_headroom_gate() {
+        let thresholds = QualityThresholds::default();
+        assert_eq!(thresholds.min_mic_headroom_db, 2.0);
+        assert_eq!(
+            thresholds.to_json()["min_mic_headroom_db"],
+            json!(2.0),
+            "the gate must be serialised with the rest of the thresholds"
+        );
+        // 自造阈值也要能解释清楚：非有限值一律拒绝（不静默夹取）。
+        let broken = QualityThresholds {
+            min_mic_headroom_db: f64::NAN,
+            ..QualityThresholds::default()
+        };
+        let error = broken
+            .validate()
+            .expect_err("a NaN mic-headroom gate must be rejected");
+        assert_eq!(error.code(), E_ANALYSIS_INPUT);
+        assert!(
+            error.message().contains("min_mic_headroom_db"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn the_sound_pressure_note_appears_above_90_db_spl_without_changing_the_verdict() {
+        let project = TempProject::new("spl-note");
+        let stimulus = spec();
+        // -20 dBFS 的采集过质量门，但声压已经 92.2 dB SPL（> 90）：只该多一条 notes 提示。
+        let capture = capture_at_peak(&stimulus, -20.0);
+        let entry = write_capture(project.path(), 0, &capture, 1, RATE);
+        write_measurement_index(project.path(), "demo", vec![entry]);
+        let request = AnalysisRequest {
+            stimulus,
+            ..AnalysisRequest::default()
+        };
+        let outcome = analyze_project(project.path(), &request).expect("project analysis");
+        assert!(outcome.pass, "report: {}", outcome.report);
+        assert_eq!(outcome.report["verdict"]["pass"], json!(true));
+        assert_eq!(
+            outcome.report["request"]["thresholds"]["min_mic_headroom_db"],
+            json!(2.0)
+        );
+        for field in ["spl_peak_db", "spl_rms_db", "mic_headroom_db"] {
+            assert!(
+                outcome.report["channels"][0][field].as_f64().is_some(),
+                "the channel report has no {field}: {}",
+                outcome.report["channels"][0]
+            );
+        }
+        let spl_peak_db = outcome.report["channels"][0]["spl_peak_db"]
+            .as_f64()
+            .expect("reported spl_peak_db");
+        assert!((spl_peak_db - 92.189).abs() < 0.01, "{spl_peak_db} dB SPL");
+        let notes = outcome.report["notes"].as_array().expect("notes array");
+        let note = notes
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|text| text.contains("90 dB SPL"))
+            .unwrap_or_else(|| panic!("no domestic sound pressure note in {notes:?}"));
+        assert!(note.contains("92.2 dB SPL"), "{note}");
+        assert!(note.contains("-30.0 dBFS"), "{note}");
+        assert!(note.contains("lower the drive level"), "{note}");
+        // 提示不是失败：verdict 不变，失败的检查一条都没有。
+        assert_eq!(
+            outcome.report["verdict"]["failures"]
+                .as_array()
+                .expect("failures array")
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn the_project_verdict_fails_with_the_mic_overload_code() {
+        let project = TempProject::new("mic-overload");
+        let stimulus = spec();
+        let capture = capture_at_peak(&stimulus, -1.0);
+        let entry = write_capture(project.path(), 0, &capture, 1, RATE);
+        write_measurement_index(project.path(), "demo", vec![entry]);
+        let request = AnalysisRequest {
+            stimulus,
+            ..AnalysisRequest::default()
+        };
+        let outcome = analyze_project(project.path(), &request).expect("project analysis");
+        assert!(!outcome.pass, "report: {}", outcome.report);
+        assert_eq!(outcome.report["verdict"]["pass"], json!(false));
+        let failures = outcome.report["verdict"]["failures"]
+            .as_array()
+            .expect("failures array");
+        let overload = failures
+            .iter()
+            .find(|failure| failure["check"] == json!("mic_headroom"))
+            .unwrap_or_else(|| panic!("no mic_headroom failure in {failures:?}"));
+        assert_eq!(overload["code"], json!(E_ANALYSIS_MIC_OVERLOAD));
+        assert!(
+            overload["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("lower the drive level"),
+            "{overload}"
+        );
+        // 逐通道 checks 里同名检查也带同一个稳定码（消费方按码分支，不用解析文案）。
+        let check = outcome.report["channels"][0]["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|check| check["name"] == json!("mic_headroom"))
+            .expect("mic_headroom check in the channel report");
+        assert_eq!(check["pass"], json!(false));
+        assert_eq!(check["code"], json!(E_ANALYSIS_MIC_OVERLOAD));
     }
 }

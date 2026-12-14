@@ -451,6 +451,54 @@ solve job 只给摘要）。本端点是**只读视图**：不测量、不求解
 
 - 只读纪律：端点不写任何文件（集成测试断言调用前后工程目录逐字节不变），也不读设备状态。
 
+### 7.5 分析报告的质量码与声压字段（`projects/<id>/analysis/report.json`，T370a）
+
+第 1 步（measure-only）之后、求解之前，daemon 离线跑一次分析：产物是
+`projects/<id>/analysis/report.json`（schema `khaen-calibration-analysis-report/v1`）与
+`analysis/ir/ch<N>.f32`。本节只说明**质量门**口径（`verdict.pass` / `channels[].checks[]`），
+**不是**"声学实测 PASS"——求解 job 的 `verdict` 恒 `PREDICTED_ONLY`。
+
+**逐通道检查（5 项，全部通过该通道才 `pass:true`；任一不过 -> 通道 fail -> 工程 `verdict.pass:false`，fail-closed）**
+
+| 检查名 | 判定（括号内为默认阈值） |
+|---|---|
+| `snr` | 宽带 SNR ≥ `min_snr_db`（**10 dB**） |
+| `headroom` | 采集峰值 ≤ `peak_ceiling_dbfs - clip_headroom_db`（默认 ≤ -7 dBFS） |
+| `direct_sound` | 直达声相对声明播放起点的偏移在允许窗内 |
+| `coverage` | 有效 1/3 oct 覆盖频段满足 `min_coverage_hz..max_coverage_hz` |
+| `mic_headroom`（T370a 新增） | 峰值离**数字满量程**的余量 ≥ `min_mic_headroom_db`（**2 dB**，即峰值 ≤ -2 dBFS） |
+
+**稳定码 `E_ANALYSIS_MIC_OVERLOAD`（T370a）**：`mic_headroom` 不通过时的稳定码，判定为
+`mic_headroom_db < min_mic_headroom_db`（`mic_headroom_db = 0 - capture.peak_dbfs`，所以
+默认要求峰值 ≤ -2 dBFS）。它写在报告的 `channels[].checks[].code` 与
+`verdict.failures[].code`（其余检查的 `code` 是 `null`，按名取即可）。**它是质量门失败，
+不是分析失败**：分析照样成功、报告照样写，只是该通道与整个工程判不达标；求解 job 的
+`quality_check` 因此以 `E_SOLVE_QUALITY` 失败（消息里带失败的检查名与数值）。
+
+为什么必须加这个门（2026-12-14 真机依据，N150 + MOTU + UMIK-1 18 dB 增益版，驱动电平
+-24 dBFS）：四步校准实测 `clipped_samples=0`（数字上离满量程还差得远，旧质量门直接放行），
+但**低音炮峰值 -4.3 dBFS = 107.9 dB SPL**（RMS 90.5 dB SPL，麦克风只剩 4.3 dB 余量），
+前置/环绕峰值 91–94 dB SPL（RMS 77–80）、顶置 98–101 dB SPL——绝对声压全部远超"居家
+≤ 80 dB SPL"的目标。数字没削波 ≠ 没有过载：采集 WAV 就是麦克风的数字信号，所以既要报出声压，
+也要在余量不足时拒收该采集（提示"降低驱动电平重测"）。
+
+**三个新字段（`channels[]`，T370a 加法字段；既有字段不变）**
+
+| 字段 | 含义 |
+|---|---|
+| `spl_peak_db` | 采集峰值声压（dB SPL）= `capture.peak_dbfs` + 112.2 + SensFactor(-0.011) |
+| `spl_rms_db` | 采集**有声部分** RMS 声压（dB SPL）。口径 = `khaen_calibration::measure::spl_summary` 的 active RMS（只统计幅度 > 峰值 1% 的样本）；全段 RMS 会被前导静音拉低十几 dB，不代表实际声压，故不用 |
+| `mic_headroom_db` | 峰值离数字满量程还剩多少 dB = `0 - capture.peak_dbfs`（负值只可能出现在本就被 `E_ANALYSIS_CLIP` 拒掉的硬削波采集上） |
+
+- dBFS→dB SPL 的常数只有一份：`crates/calibration/src/measure.rs` 的
+  `SPL_OFFSET_DB = 112.2` 与 `UMIK_SENS_FACTOR_DB = -0.011`（与
+  `crates/sound-tool/src/cli.rs:1612` 同口径）；daemon 直接复用，不另抄一份。
+- 阈值随报告原样落盘：`request.thresholds.min_mic_headroom_db`（缺省 2.0），与既有阈值走同一条序列化路径。
+- **声压提示（只写 `notes`，不改变 verdict）**：任一通道 `spl_peak_db > 90.0` 时，`notes`
+  多一条"峰值声压 {最大值} dB SPL 已超过 90 dB SPL 居家提示阈值（驱动 {level_dbfs} dBFS），
+  建议降低驱动电平"。90 dB SPL 只是"已经明显偏响"的提示线，用户要求的实际目标是
+  ≤ 80 dB SPL，所以不要因为 `verdict.pass:true` 就认为声压达标。
+
 ## 8. 系统
 | 方法 | 路径 | 请求 | 响应 |
 |---|---|---|---|
