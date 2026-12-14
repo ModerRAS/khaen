@@ -30,6 +30,46 @@ use crate::gate::{self, Audit, Deny};
 use crate::wav;
 use std::process::Command;
 
+// ── stdout 输出：BrokenPipe 安全（T373） ─────────────────────────────────────
+//
+// 为什么不直接用 `println!`：agent/CI 里几乎总会 `| head` / `| tail` 截断输出。
+// 读端一关，`println!` 就对写失败 unwrap，panic 成退出码 101，把一次正常调用
+// 变成失败、还在 stderr 留一段 panic（2026-12-14 实测：`khaen-sound lab bench … | head -6`
+// 打印 6 行后 panic）。本文件**所有 stdout 输出一律走 `outln!`**：
+//
+//   * 写失败且 kind == BrokenPipe ⇒ 立即 `std::process::exit(0)`：读端已经拿到它要的
+//     前几行，等价 Unix 上 SIGPIPE 的效果（但不安装/依赖信号，Windows 同样成立；
+//     Windows 的 os error 232/109 都被 std 映射成 BrokenPipe）；
+//   * 其它写失败 ⇒ stderr 一行 + exit(1)，同样不 panic、也不假装成功。
+//
+// 有意**不装** `std::panic::set_hook`：hook 会把别的真 panic 一起吞掉。这里只收口
+// 「读端关闭」这一种，其它 panic 照旧暴露，不掩盖。
+#[inline]
+fn stdout_failed(e: std::io::Error) -> ! {
+    if e.kind() == std::io::ErrorKind::BrokenPipe {
+        std::process::exit(0);
+    }
+    eprintln!("写 stdout 失败: {e}");
+    std::process::exit(1);
+}
+
+/// 写一行到 stdout（`outln!` 的实现体；输出与 `println!` 逐字节一致）。
+fn stdout_line(args: std::fmt::Arguments<'_>) {
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = std::io::Write::write_fmt(&mut out, args) {
+        stdout_failed(e);
+    }
+    if let Err(e) = std::io::Write::write_all(&mut out, b"\n") {
+        stdout_failed(e);
+    }
+}
+
+/// 替代 `println!` 的唯一 stdout 输出宏（见上面的说明）。
+macro_rules! outln {
+    () => { $crate::cli::stdout_line(::std::format_args!("")) };
+    ($($arg:tt)*) => { $crate::cli::stdout_line(::std::format_args!($($arg)*)) };
+}
+
 /// 库实现覆盖的子命令名（含帮助名）：**名字一个都不许改**——工作区 AGENTS.md §5.1 的出声
 /// 四步按这些名字写死，改名即失效。
 ///
@@ -438,13 +478,13 @@ fn cmd_gate() -> i32 {
     );
     match gate::check_window(now) {
         Ok(()) => {
-            println!("ALLOW  {head}");
+            outln!("ALLOW  {head}");
             let _ = audit.append("gate", "-", &extra("allowed", "-", 0.0, ""));
             0
         }
         Err(d) => {
-            println!("DENY   {head}");
-            println!("       原因: {d}");
+            outln!("DENY   {head}");
+            outln!("       原因: {d}");
             let _ = audit.append("gate", "-", &extra("denied", "-", 0.0, &d.to_string()));
             3
         }
@@ -466,19 +506,21 @@ fn cmd_inspect(args: &[String]) -> i32 {
         }
     };
     let run_s = w.longest_run_s_rel(ENV_WINDOW_S, ENV_THRESHOLD_REL_DB);
-    println!("文件        {path}");
-    println!(
+    outln!("文件        {path}");
+    outln!(
         "格式        {} 声道 / {} bit / {} Hz",
-        w.channels, w.bits, w.sample_rate
+        w.channels,
+        w.bits,
+        w.sample_rate
     );
-    println!("文件时长    {:.2} s", w.duration_s());
-    println!(
+    outln!("文件时长    {:.2} s", w.duration_s());
+    outln!(
         "预测声压    峰值 {:.1} dB SPL   （数字峰值 {:.1} dBFS + 链路 {:.1} dB；±5 dB）",
         predict_spl(20.0 * (w.peak_abs() as f64).max(1e-12).log10()),
         20.0 * (w.peak_abs() as f64).max(1e-12).log10(),
         CHAIN_GAIN_DB
     );
-    println!(
+    outln!(
         "最长连续    {:.2} s   （{:.0} ms RMS 包络 / 门限 峰值{:.0} dB / 上限 {:.0} s）",
         run_s,
         ENV_WINDOW_S * 1000.0,
@@ -486,10 +528,10 @@ fn cmd_inspect(args: &[String]) -> i32 {
         gate::MAX_CONTINUOUS_S
     );
     if run_s > gate::MAX_CONTINUOUS_S {
-        println!("判定        不合规：连续发声太长");
+        outln!("判定        不合规：连续发声太长");
         3
     } else {
-        println!("判定        时长合规（还要看时间窗与日配额）");
+        outln!("判定        时长合规（还要看时间窗与日配额）");
         0
     }
 }
@@ -498,14 +540,14 @@ fn cmd_status() -> i32 {
     let now = gate::now_epoch();
     let audit = Audit::from_env();
     let used = audit.used_today_s();
-    println!("日期      {}", gate::local_day_key(now));
-    println!("当前时间  {}", gate::fmt_local(now));
-    println!("今日已用  {:.0} / {:.0} 秒", used, gate::DAILY_BUDGET_S);
-    println!("剩余额度  {:.0} 秒", (gate::DAILY_BUDGET_S - used).max(0.0));
-    println!("审计日志  {}", audit.path().display());
+    outln!("日期      {}", gate::local_day_key(now));
+    outln!("当前时间  {}", gate::fmt_local(now));
+    outln!("今日已用  {:.0} / {:.0} 秒", used, gate::DAILY_BUDGET_S);
+    outln!("剩余额度  {:.0} 秒", (gate::DAILY_BUDGET_S - used).max(0.0));
+    outln!("审计日志  {}", audit.path().display());
     match gate::check_window(now) {
-        Ok(()) => println!("时间窗    开"),
-        Err(d) => println!("时间窗    关（{d}）"),
+        Ok(()) => outln!("时间窗    开"),
+        Err(d) => outln!("时间窗    关（{d}）"),
     }
     0
 }
@@ -531,7 +573,7 @@ fn cmd_log(args: &[String]) -> i32 {
         }
     }
     for l in lines {
-        println!("{l}");
+        outln!("{l}");
     }
     0
 }
@@ -586,7 +628,7 @@ fn cmd_play(args: &[String]) -> i32 {
     let audit = Audit::from_env();
     let used = audit.used_today_s();
 
-    println!(
+    outln!(
         "文件 {} ：{} 声道 / {} bit / {} Hz / 时长 {:.2} s / 最长连续有声 {:.2} s / 峰值 {:.1} dBFS",
         path,
         w.channels,
@@ -601,7 +643,7 @@ fn cmd_play(args: &[String]) -> i32 {
             "电平 {peak_db:.1} dBFS 超过上限 {MAX_PEAK_DBFS:.0} dBFS（重新渲染到 -24 或更低）"
         );
         if dry {
-            println!("DRY-RUN 真的跑的话会被拒绝: {msg}");
+            outln!("DRY-RUN 真的跑的话会被拒绝: {msg}");
             return 3;
         }
         let _ = audit.append("play", path, &extra("denied", "-", 0.0, &msg));
@@ -615,11 +657,11 @@ fn cmd_play(args: &[String]) -> i32 {
         let _ = audit.append("play", path, &extra("dry_run", "-", 0.0, "dry-run"));
         return match &verdict {
             Ok(()) => {
-                println!("DRY-RUN 全部检查通过，未播放（不出声）");
+                outln!("DRY-RUN 全部检查通过，未播放（不出声）");
                 0
             }
             Err(d) => {
-                println!("DRY-RUN 真的跑的话会被拒绝: {d}");
+                outln!("DRY-RUN 真的跑的话会被拒绝: {d}");
                 3
             }
         };
@@ -637,12 +679,12 @@ fn cmd_play(args: &[String]) -> i32 {
             run_s
         ),
     );
-    println!("播放中 -> {dev}");
+    outln!("播放中 -> {dev}");
     let st = Command::new("aplay").arg("-D").arg(dev).arg(path).status();
     match st {
         Ok(s) if s.success() => {
             let _ = audit.append("play", path, &extra("done", "-", run_s, "ok"));
-            println!("完成");
+            outln!("完成");
             0
         }
         Ok(s) => {
@@ -730,7 +772,7 @@ fn cmd_measure(args: &[String]) -> i32 {
     let total = required_capture_s(lead, play_s, tail);
     let window_s = record_window_s(lead, play_s, tail, REC_MARGIN_S);
     let rec_s = arecord_duration_s(window_s);
-    println!(
+    outln!(
         "measure tag={tag} 文件 {play_s:.2} s 最长连续 {run_s:.2} s 播放窗口 {total:.2} s 录音窗口 {rec_s} s（含 {REC_MARGIN_S:.1} s 余量）"
     );
     if w.sample_rate != MEASURE_RATE_HZ || w.bits != 24 || w.channels != 22 {
@@ -741,8 +783,8 @@ fn cmd_measure(args: &[String]) -> i32 {
     }
     let peak_abs_db = 20.0 * (w.peak_abs() as f64).max(1e-12).log10();
     let eff_peak_dbfs = peak_abs_db + gain_db;
-    println!("  播放增益 {gain_db:+.2} dB");
-    println!(
+    outln!("  播放增益 {gain_db:+.2} dB");
+    outln!(
         "  预测声压 全文件峰值 {:.1} dB SPL（口径=全文件峰值 {peak_abs_db:.2} dBFS + 增益 {gain_db:+.2} dB + 链路 {CHAIN_GAIN_DB:.1} dB；正负 5 dB）",
         predict_spl(eff_peak_dbfs)
     );
@@ -759,7 +801,7 @@ fn cmd_measure(args: &[String]) -> i32 {
             let seg_peak_db = 20.0 * (w.peak_run(*s0, dur) as f64).max(1e-12).log10();
             let pred = predict_spl(seg_peak_db + gain_db);
             seg_pred_spl = Some(pred);
-            println!(
+            outln!(
                 "  预测声压 测量段 [{s0:.2}-{:.2} s] {pred:.1} dB SPL（口径={src}；数字峰值 {:.2} dBFS，比全文件峰值低 {:.1} dB）",
                 s0 + dur,
                 seg_peak_db + gain_db,
@@ -772,7 +814,7 @@ fn cmd_measure(args: &[String]) -> i32 {
                 );
             }
         }
-        None => println!(
+        None => outln!(
             "  预测声压 测量段 未知（没有 --segment，同目录也没有可用的 stim.json）→ 上面那行就是全文件口径；文件若含比测量段更响的前导/尾巴，预测会偏高"
         ),
     }
@@ -781,11 +823,11 @@ fn cmd_measure(args: &[String]) -> i32 {
         let _ = audit.append("measure", tag, &extra("dry_run", "-", 0.0, "dry-run"));
         return match &verdict {
             Ok(()) => {
-                println!("DRY-RUN 检查通过，未录音未播放");
+                outln!("DRY-RUN 检查通过，未录音未播放");
                 0
             }
             Err(d) => {
-                println!("DRY-RUN 真的跑的话会被拒绝: {d}");
+                outln!("DRY-RUN 真的跑的话会被拒绝: {d}");
                 3
             }
         };
@@ -941,7 +983,7 @@ fn cmd_measure(args: &[String]) -> i32 {
         }
         rec_report.push((name, path, ch, rc, bytes, detail));
     }
-    println!(
+    outln!(
         "  aplay rc={play_rc}{}",
         if play_ok {
             String::new()
@@ -950,7 +992,7 @@ fn cmd_measure(args: &[String]) -> i32 {
         }
     );
     for (name, _, ch, rc, bytes, _) in &rec_report {
-        println!(
+        outln!(
             "  录音 {name} rc={rc} {bytes} B（需至少 {} B / {ch} ch）",
             raw_bytes((total - CAPTURE_TOL_S).max(0.0), *ch, 24)
         );
@@ -975,47 +1017,47 @@ fn cmd_measure(args: &[String]) -> i32 {
     for f in &failures {
         eprintln!("FAIL  {f}");
     }
-    println!("{{");
-    println!("  \"tag\": \"{tag}\",");
-    println!("  \"ok\": {ok},");
-    println!(
+    outln!("{{");
+    outln!("  \"tag\": \"{tag}\",");
+    outln!("  \"ok\": {ok},");
+    outln!(
         "  \"play\": {{\"rc\": {play_rc}, \"stderr\": \"{}\"}},",
         json_text(&play_detail)
     );
     for (name, p, ch, rc, bytes, detail) in &rec_report {
         match raw_peak(p) {
-            Ok((peak, clip)) => println!(
+            Ok((peak, clip)) => outln!(
                 "  \"{name}\": {{\"path\": \"{}\", \"peak\": {peak:.5}, \"clipped\": {clip}, \"channels\": {ch}, \"rc\": {rc}, \"bytes\": {bytes}, \"stderr\": \"{}\"}},",
                 p.display(),
                 json_text(detail)
             ),
-            Err(e) => println!(
+            Err(e) => outln!(
                 "  \"{name}\": {{\"path\": \"{}\", \"error\": \"{}\", \"channels\": {ch}, \"rc\": {rc}, \"bytes\": {bytes}}},",
                 p.display(),
                 json_text(&e)
             ),
         }
     }
-    println!("  \"gain_db\": {gain_db},");
-    println!("  \"record_s\": {rec_s},");
-    println!("  \"need_s\": {total:.3},");
-    println!("  \"pred_spl_file\": {:.1},", predict_spl(eff_peak_dbfs));
+    outln!("  \"gain_db\": {gain_db},");
+    outln!("  \"record_s\": {rec_s},");
+    outln!("  \"need_s\": {total:.3},");
+    outln!("  \"pred_spl_file\": {:.1},", predict_spl(eff_peak_dbfs));
     if let Some(p) = seg_pred_spl {
-        println!("  \"pred_spl_segment\": {p:.1},");
+        outln!("  \"pred_spl_segment\": {p:.1},");
     }
     if let Some((peak, _clip, noise)) = &mic_stats {
         let pk = norm_to_dbfs(*peak);
-        println!("  \"mic_peak_dbfs\": {pk:.2},");
-        println!("  \"mic_peak_spl\": {:.1},", dbfs_to_spl(pk));
-        println!(
+        outln!("  \"mic_peak_dbfs\": {pk:.2},");
+        outln!("  \"mic_peak_spl\": {:.1},", dbfs_to_spl(pk));
+        outln!(
             "  \"mic_noise_spl\": {:.1},",
             dbfs_to_spl(norm_to_dbfs(*noise))
         );
         if let Some(g) = chain_gain_observed {
-            println!("  \"chain_gain_observed_db\": {g:.2},");
+            outln!("  \"chain_gain_observed_db\": {g:.2},");
         }
-        println!("  \"chain_gain_calibrated_db\": {CALIB_CHAIN_DIGITAL_DB:.2},");
-        println!(
+        outln!("  \"chain_gain_calibrated_db\": {CALIB_CHAIN_DIGITAL_DB:.2},");
+        outln!(
             "  \"mic_minus_pred_db\": {:.1},",
             dbfs_to_spl(pk) - predicted_ref
         );
@@ -1024,9 +1066,9 @@ fn cmd_measure(args: &[String]) -> i32 {
         .iter()
         .map(|f| format!("\"{}\"", json_text(f)))
         .collect();
-    println!("  \"failures\": [{}],", failed_json.join(", "));
-    println!("  \"planned_s\": {run_s:.3}");
-    println!("}}");
+    outln!("  \"failures\": [{}],", failed_json.join(", "));
+    outln!("  \"planned_s\": {run_s:.3}");
+    outln!("}}");
     if gain_db.abs() > 1e-9 {
         let _ = std::fs::remove_file(&tmp_play);
     }
@@ -1086,9 +1128,12 @@ fn cmd_music_ab(args: &[String]) -> i32 {
             std::path::Path::new(&wav),
         ) {
             Ok(r) => {
-                println!(
+                outln!(
                     "渲染 {}: {:.1} s，峰值 {:.1} dBFS，预测带内电平 {:.1} dBFS",
-                    tag, r.seconds, r.peak_dbfs, r.pred_band_rms_dbfs
+                    tag,
+                    r.seconds,
+                    r.peak_dbfs,
+                    r.pred_band_rms_dbfs
                 );
                 if !support {
                     ref_band = Some(r.pred_band_rms_dbfs);
@@ -1103,7 +1148,7 @@ fn cmd_music_ab(args: &[String]) -> i32 {
     }
 
     if free_device {
-        println!("停 khaen-daemon / khaen-rt-host 让出 MOTU");
+        outln!("停 khaen-daemon / khaen-rt-host 让出 MOTU");
         let _ = Command::new("systemctl")
             .args(["stop", "khaen-daemon", "khaen-rt-host"])
             .status();
@@ -1112,7 +1157,7 @@ fn cmd_music_ab(args: &[String]) -> i32 {
 
     let mut ok = true;
     for (tag, wav) in &files {
-        println!("播放+录音 {tag}");
+        outln!("播放+录音 {tag}");
         let sub: Vec<String> = vec![
             "--wav".into(),
             wav.clone(),
@@ -1153,13 +1198,14 @@ fn cmd_music_ab(args: &[String]) -> i32 {
         }
     }
     if per.len() == 2 {
-        println!(
+        outln!(
             "
 带Hz    OFF掉{:.0}dB   ON掉{:.0}dB    差(ms)   OFF事件/ON事件",
-            drop_db, drop_db
+            drop_db,
+            drop_db
         );
         for (a, b) in per[0].1.iter().zip(per[1].1.iter()) {
-            println!(
+            outln!(
                 "{:>6.0}  {:>10.0}  {:>9.0}  {:>8.0}   {}/{}",
                 a.center_hz,
                 a.t20_ms,
@@ -1169,7 +1215,7 @@ fn cmd_music_ab(args: &[String]) -> i32 {
                 b.events
             );
         }
-        println!(
+        outln!(
             "
 差为负 = 支援开后尾巴更短（鼓点更干净）"
         );
@@ -1182,12 +1228,12 @@ fn cmd_music_ab(args: &[String]) -> i32 {
                 .map(|i| chs.iter().map(|c| c[i]).sum::<f64>() / chs.len().max(1) as f64)
                 .collect();
             let rr = khaen_sound_lab::bands::analyse(&mix, 48_000.0, drop_db);
-            println!(
+            outln!(
                 "
 带Hz    源文件t20   OFF房间拖尾   ON房间拖尾"
             );
             for ((a, b), s) in per[0].1.iter().zip(per[1].1.iter()).zip(rr.iter()) {
-                println!(
+                outln!(
                     "{:>6.0}  {:>8.0} ms {:>9.0} ms {:>10.0} ms",
                     s.center_hz,
                     s.t20_ms,
@@ -1195,7 +1241,7 @@ fn cmd_music_ab(args: &[String]) -> i32 {
                     b.t20_ms - s.t20_ms
                 );
             }
-            println!(
+            outln!(
                 "
 拖尾 = 录音 t20 − 源文件 t20；越接近 0 越好"
             );
@@ -1277,36 +1323,47 @@ fn cmd_modelerr(args: &[String]) -> i32 {
         );
         return 3;
     }
-    println!(
+    outln!(
         "对齐: 偏移 {:+.0} 样本 ({:+.2} ms)  粗相关 {:.2}  次峰/主峰 {:.2}",
-        rep.lag_samples, rep.lag_ms, rep.lag_corr, rep.lag_ambiguity
+        rep.lag_samples,
+        rep.lag_ms,
+        rep.lag_corr,
+        rep.lag_ambiguity
     );
     if rep.lag_ambiguity > 0.9 {
-        println!(
+        outln!(
             "  注意: 次峰/主峰 {:.2} 接近 1，偏移可能有歧义（周期性内容/录音太短/SNR 不够），先确认对齐再看误差",
             rep.lag_ambiguity
         );
     }
-    println!(
+    outln!(
         "全局增益: g = {:+.2} dB（相位 {:+.1}°）—— 已从逐带误差里除掉；g 只由可用带拟合",
-        rep.gain_db, rep.gain_phase_deg
+        rep.gain_db,
+        rep.gain_phase_deg
     );
     match rep.noise_source {
-        khaen_sound_lab::bands::NoiseFloorSource::PredSilence => println!(
+        khaen_sound_lab::bands::NoiseFloorSource::PredSilence => outln!(
             "本底: 预测静音段 {} 帧（起播前 lead 与乐句间隙）",
             rep.noise_frames
         ),
-        khaen_sound_lab::bands::NoiseFloorSource::QuietDecile => println!(
+        khaen_sound_lab::bands::NoiseFloorSource::QuietDecile => outln!(
             "本底: 预测静音段不足（{} 帧），退化到实测最低十分位——偏保守",
             rep.noise_frames
         ),
     }
-    println!(
+    outln!(
         "{:>7} {:>10} {:>10} {:>8} {:>12} {:>11} {:>7} {:>5}",
-        "带Hz", "实测dB", "本底dB", "SNRdB", "增益误差dB", "相位误差°", "相干", "可用"
+        "带Hz",
+        "实测dB",
+        "本底dB",
+        "SNRdB",
+        "增益误差dB",
+        "相位误差°",
+        "相干",
+        "可用"
     );
     for x in &rep.rows {
-        println!(
+        outln!(
             "{:>7.1} {:>10.1} {:>10.1} {:>8.1} {:>12.2} {:>11.1} {:>7.2} {:>5}",
             x.center_hz,
             x.level_db,
@@ -1325,15 +1382,15 @@ fn cmd_modelerr(args: &[String]) -> i32 {
         .filter(|x| !x.usable)
         .map(|x| format!("{:.0} Hz(SNR {:.1} dB)", x.center_hz, x.snr_db))
         .collect();
-    println!(
+    outln!(
         "可用 {usable}/{} 带；SNR 门限 {:.0} dB",
         rep.rows.len(),
         cfg.min_snr_db
     );
     if !bad.is_empty() {
-        println!("不可用: {} —— 本底太近，这些带不参与结论", bad.join(", "));
+        outln!("不可用: {} —— 本底太近，这些带不参与结论", bad.join(", "));
     }
-    println!("增益误差>0 = 除掉 g 后实测仍比预测响；相位误差大 = 抵消会变成反相加能量；相干低 = 模型结构不对");
+    outln!("增益误差>0 = 除掉 g 后实测仍比预测响；相位误差大 = 抵消会变成反相加能量；相干低 = 模型结构不对");
     0
 }
 
@@ -1372,12 +1429,19 @@ fn cmd_abkick(args: &[String]) -> i32 {
         }
     };
     let rows = khaen_sound_lab::bands::triggered(&s, &a, &b, 48_000.0, drop);
-    println!(
+    outln!(
         "{:>6} {:>6} {:>9} {:>9} {:>9} {:>11} {:>11} {:>9}",
-        "带Hz", "kick", "源t20", "OFF t20", "ON t20", "OFFΔ(配对)", "ONΔ(配对)", "ON优势"
+        "带Hz",
+        "kick",
+        "源t20",
+        "OFF t20",
+        "ON t20",
+        "OFFΔ(配对)",
+        "ONΔ(配对)",
+        "ON优势"
     );
     for r in rows {
-        println!(
+        outln!(
             "{:>6.0} {:>6} {:>6.0}ms {:>6.0}ms {:>6.0}ms {:>8.0}ms {:>8.0}ms {:>6.0}ms",
             r.center_hz,
             r.events,
@@ -1389,7 +1453,7 @@ fn cmd_abkick(args: &[String]) -> i32 {
             r.d_off_ms - r.d_on_ms
         );
     }
-    println!(
+    outln!(
         "Δ(配对) = 同一次 kick 的「录音 t20 − 源 t20」中位数；ON优势 >0 表示支援后房间少拖了这么多"
     );
     0
@@ -1426,24 +1490,35 @@ fn cmd_banddecay(args: &[String]) -> i32 {
     });
     match &ref_rows {
         None => {
-            println!(
+            outln!(
                 "{:>7} {:>6} {:>12} {:>12} {:>14}",
-                "带Hz", "事件数", "峰值dB SPL", "中位电平", "掉20dB用时"
+                "带Hz",
+                "事件数",
+                "峰值dB SPL",
+                "中位电平",
+                "掉20dB用时"
             );
             for r in rows {
-                println!(
+                outln!(
                     "{:>7.0} {:>6} {:>12.1} {:>12.1} {:>11.0} ms",
-                    r.center_hz, r.events, r.peak_spl, r.level_spl, r.t20_ms
+                    r.center_hz,
+                    r.events,
+                    r.peak_spl,
+                    r.level_spl,
+                    r.t20_ms
                 );
             }
         }
         Some(rr) => {
-            println!(
+            outln!(
                 "{:>7} {:>12} {:>12} {:>13}",
-                "带Hz", "录音t20", "源文件t20", "房间拖尾"
+                "带Hz",
+                "录音t20",
+                "源文件t20",
+                "房间拖尾"
             );
             for (a, b) in rows.iter().zip(rr.iter()) {
-                println!(
+                outln!(
                     "{:>7.0} {:>9.0} ms {:>9.0} ms {:>10.0} ms",
                     a.center_hz,
                     a.t20_ms,
@@ -1487,7 +1562,7 @@ fn cmd_decay(args: &[String]) -> i32 {
         let mut i = 0;
         while i + win <= bl.len() {
             let rms = (bl[i..i + win].iter().map(|v| v * v).sum::<f64>() / win as f64).sqrt();
-            println!(
+            outln!(
                 "{:7.2} s  {:7.1} dB SPL",
                 i as f64 / 48_000.0,
                 20.0 * rms.max(1e-300).log10() + 112.2 - 0.011
@@ -1497,7 +1572,7 @@ fn cmd_decay(args: &[String]) -> i32 {
         return 0;
     }
     let r = khaen_sound_lab::decay::analyse(&x, 48_000.0, 0.0, band, target);
-    println!(
+    outln!(
         "带内 {:.0}–{:.0} Hz：EDC50 {:+.2} dB，EDT {:.1} ms，掉 {} dB 用时 {:.3} s，带内电平 {:.1} dB SPL",
         r.band.0, r.band.1, r.edc50_db, r.edt_s * 1e3, target, r.t_30db_s, r.band_spl_db
     );
@@ -1556,18 +1631,22 @@ fn cmd_music(args: &[String]) -> i32 {
         std::path::Path::new(&out),
     ) {
         Ok(r) => {
-            println!(
+            outln!(
                 "music: {} 秒，峰值 {:.1} dBFS（目标 {:.1}），support={}",
-                r.seconds, r.peak_dbfs, peak_dbfs, tag
+                r.seconds,
+                r.peak_dbfs,
+                peak_dbfs,
+                tag
             );
-            println!(
+            outln!(
                 "  滤波器长度 {} 抽头 / 前视 {} ms",
-                r.filter_len, r.lookahead_ms
+                r.filter_len,
+                r.lookahead_ms
             );
             for (j, pk) in r.lane_peak_dbfs.iter().enumerate() {
-                println!("  路 {j}: 峰值 {pk:.1} dBFS");
+                outln!("  路 {j}: 峰值 {pk:.1} dBFS");
             }
-            println!("  写出 {}", r.out);
+            outln!("  写出 {}", r.out);
             0
         }
         Err(e) => {
@@ -1599,7 +1678,7 @@ fn cmd_campaign(args: &[String]) -> i32 {
         .map(String::from)
         .unwrap_or_else(|| format!("{wav_dir}/runsheet.json"));
 
-    println!(
+    outln!(
         "campaign: {} 个方案，增益 {gain_db:+.2} dB，录音 → {out}",
         schemes.len()
     );
@@ -1612,7 +1691,7 @@ fn cmd_campaign(args: &[String]) -> i32 {
             failed += 1;
             continue;
         }
-        println!("  [{}/{}] {s}", i + 1, schemes.len());
+        outln!("  [{}/{}] {s}", i + 1, schemes.len());
         let sub: Vec<String> = vec![
             "--wav".into(),
             wav,
@@ -1640,9 +1719,9 @@ fn cmd_campaign(args: &[String]) -> i32 {
             std::thread::sleep(std::time::Duration::from_secs_f64(pause));
         }
     }
-    println!("\n方案                       麦克风峰值     峰值 SPL    底噪 SPL");
+    outln!("\n方案                       麦克风峰值     峰值 SPL    底噪 SPL");
     for (s, pk, ns, _) in &rows {
-        println!(
+        outln!(
             "{s:26} {pk:9.1} dBFS {:.1} dB {:.1} dB",
             dbfs_to_spl(*pk),
             dbfs_to_spl(*ns)

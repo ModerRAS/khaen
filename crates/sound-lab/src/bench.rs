@@ -33,6 +33,46 @@ use crate::io;
 use crate::metrics::{evaluate, Resp};
 use crate::report;
 
+// ── stdout 输出：BrokenPipe 安全（T373） ─────────────────────────────────────
+//
+// 为什么不直接用 `println!`：agent/CI 里几乎总会 `| head` / `| tail` 截断输出。
+// 读端一关，`println!` 就对写失败 unwrap，panic 成退出码 101，把一次正常调用
+// 变成失败、还在 stderr 留一段 panic（2026-12-14 实测：`khaen-sound lab bench … | head -6`
+// 打印 6 行后 panic）。本文件**所有 stdout 输出一律走 `outln!`**：
+//
+//   * 写失败且 kind == BrokenPipe ⇒ 立即 `std::process::exit(0)`：读端已经拿到它要的
+//     前几行，等价 Unix 上 SIGPIPE 的效果（但不安装/依赖信号，Windows 同样成立；
+//     Windows 的 os error 232/109 都被 std 映射成 BrokenPipe）；
+//   * 其它写失败 ⇒ stderr 一行 + exit(1)，同样不 panic、也不假装成功。
+//
+// 有意**不装** `std::panic::set_hook`：hook 会把别的真 panic 一起吞掉。这里只收口
+// 「读端关闭」这一种，其它 panic 照旧暴露，不掩盖。
+#[inline]
+fn stdout_failed(e: std::io::Error) -> ! {
+    if e.kind() == std::io::ErrorKind::BrokenPipe {
+        std::process::exit(0);
+    }
+    eprintln!("写 stdout 失败: {e}");
+    std::process::exit(1);
+}
+
+/// 写一行到 stdout（`outln!` 的实现体；输出与 `println!` 逐字节一致）。
+fn stdout_line(args: std::fmt::Arguments<'_>) {
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = std::io::Write::write_fmt(&mut out, args) {
+        stdout_failed(e);
+    }
+    if let Err(e) = std::io::Write::write_all(&mut out, b"\n") {
+        stdout_failed(e);
+    }
+}
+
+/// 替代 `println!` 的唯一 stdout 输出宏（见上面的说明）。
+macro_rules! outln {
+    () => { $crate::bench::stdout_line(::std::format_args!("")) };
+    ($($arg:tt)*) => { $crate::bench::stdout_line(::std::format_args!($($arg)*)) };
+}
+
 // ---------------------------------------------------------------- 固定参数
 
 /// 默认 plant 目录：plant_0.f64 … plant_4.f64（裸 little-endian f64，无头）。
@@ -172,7 +212,7 @@ struct BenchRow {
 /// `khaen-sound lab bench [--plants <DIR>] [--out <DIR>] [--only <id>] [--render]`
 pub fn run(data_dir: &Path, rest: &[String]) -> Result<i32> {
     if rest.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{}", usage());
+        outln!("{}", usage());
         return Ok(0);
     }
     let plants_dir = io::resolve(&opt_str(rest, "--plants", DEFAULT_PLANTS_DIR));
@@ -224,23 +264,23 @@ pub fn run(data_dir: &Path, rest: &[String]) -> Result<i32> {
         if !want(only.as_deref(), plan.id) {
             continue;
         }
-        println!("  求解 {} …", plan.id);
+        outln!("  求解 {} …", plan.id);
         rows.push(run_plan(&p, &plant_time, plan, render_ctx.as_ref())?);
     }
     // 基线总是算（和 --only 无关）：差值列要用它当参照。
-    println!("  算基线 {} …", BASELINE_ID);
+    outln!("  算基线 {} …", BASELINE_ID);
     rows.push(baseline_row(&p, &plant_time, render_ctx.as_ref())?);
 
     print_report(&p, &plants_dir, &plant_time, &rows, render);
     let (md_path, json_path) =
         write_outputs(&p, &plants_dir, &out_dir, &plant_time, &rows, render)?;
-    println!();
-    println!("  已写 {}", md_path.display());
-    println!("  已写 {}", json_path.display());
+    outln!();
+    outln!("  已写 {}", md_path.display());
+    outln!("  已写 {}", json_path.display());
     let (rs_md, rs_json) = write_runsheet(&out_dir, &rows, render)?;
-    println!("  已写 {}", rs_md.display());
-    println!("  已写 {}", rs_json.display());
-    println!("  本命令只落盘，没有触发任何播放；要出声请自己过 khaen-sound 的 gate。");
+    outln!("  已写 {}", rs_md.display());
+    outln!("  已写 {}", rs_json.display());
+    outln!("  本命令只落盘，没有触发任何播放；要出声请自己过 khaen-sound 的 gate。");
 
     // 预算没守住（余量 < 0 或求解器自己说不可行）时给非零退出码，方便脚本判定。
     let budget_bad = rows.iter().any(budget_failed);
@@ -604,7 +644,7 @@ fn write_render(rc: &RenderCtx, id: &str, p: &LabParams, rows: &[Vec<f64>]) -> R
     let path = rc.out_dir.join(&name);
     io::write_wav24_multi(&path, &chans, p.fs as u32)?;
     let (len, sha) = io::file_ref(&path);
-    println!(
+    outln!(
         "  已渲染 {}（{} 声道 / 24 bit / {:.0} Hz / {:.2} s 整段扫频；预测峰值 {:.2} dBFS{}）",
         path.display(),
         N_CHANNELS,
@@ -655,54 +695,54 @@ fn print_report(
     rows: &[BenchRow],
     render: bool,
 ) {
-    println!();
-    println!("lab bench —— 六个支援方案 + 一条基线（**预测**：离线仿真，不出声）");
-    println!("  plant 目录 {}", plants_dir.display());
+    outln!();
+    outln!("lab bench —— 六个支援方案 + 一条基线（**预测**：离线仿真，不出声）");
+    outln!("  plant 目录 {}", plants_dir.display());
     let lens: Vec<String> = plant_time.iter().map(|h| h.len().to_string()).collect();
-    println!("  plant 长度（采样）{}", lens.join(" / "));
-    println!(
+    outln!("  plant 长度（采样）{}", lens.join(" / "));
+    outln!(
         "  设计 fs {:.0} / nf {} / seg {} / tail {} / 设计带 {:.0}-{:.0} Hz / 评价带 {:.0}-{:.0} Hz",
         p.fs, p.nf, p.seg, p.tail, p.band_lo, p.band_hi, p.eval_lo, p.eval_hi
     );
-    println!(
+    outln!(
         "  预算 数字顶 0 dBFS、内容 -{:.0} dBFS（允许复合增益 +{:.0} dB），cfg.level_db = None；联合迭代 {} 轮",
         BENCH_PLANS[0].budget_db, BENCH_PLANS[0].budget_db, JOINT_ITERATIONS
     );
-    println!(
+    outln!(
         "  响应口径：五路同播同一内容 → y = Σ_j conv(plant_j, row_j)，row_j = Σ_i filters[j][i]"
     );
-    println!("  idx = y 的峰值位置；指标 = metrics::evaluate（EDC / 起伏）+ 就地 EDT(T10)");
-    println!("  注意：pred电平 是五路同播总响应的带内中位电平，五路同相叠加 → 比单源「可达电平」高约 20log10(5)=14 dB，属正常");
+    outln!("  idx = y 的峰值位置；指标 = metrics::evaluate（EDC / 起伏）+ 就地 EDT(T10)");
+    outln!("  注意：pred电平 是五路同播总响应的带内中位电平，五路同相叠加 → 比单源「可达电平」高约 20log10(5)=14 dB，属正常");
     if render {
-        println!(
+        outln!(
             "  --render：每方案另写一个 22 声道 24 bit WAV（一整段 {:.0} s 连续扫频、五路同播；只落盘）",
             RENDER_SWEEP_S
         );
     }
-    println!();
+    outln!();
     for line in main_table(rows).lines() {
-        println!("  {}", line);
+        outln!("  {}", line);
     }
-    println!();
-    println!("  与基线的差值（Δ = 本方案 − 基线；EDC/EDT/起伏 都是越小越好，所以负值 = 更好）：");
+    outln!();
+    outln!("  与基线的差值（Δ = 本方案 − 基线；EDC/EDT/起伏 都是越小越好，所以负值 = 更好）：");
     for line in delta_table(rows).lines() {
-        println!("  {}", line);
+        outln!("  {}", line);
     }
-    println!();
-    println!("  方案参数、收敛与解：");
+    outln!();
+    outln!("  方案参数、收敛与解：");
     for line in param_table(rows).lines() {
-        println!("  {}", line);
+        outln!("  {}", line);
     }
-    println!();
-    println!("  每只喇叭（五路同播时的复合峰值；「已关」= 只做直通、不参与支援）：");
+    outln!();
+    outln!("  每只喇叭（五路同播时的复合峰值；「已关」= 只做直通、不参与支援）：");
     for line in lane_table(rows).lines() {
-        println!("  {}", line);
+        outln!("  {}", line);
     }
     let ns = notes(rows, render);
     if !ns.is_empty() {
-        println!();
+        outln!();
         for n in ns {
-            println!("  {}", n);
+            outln!("  {}", n);
         }
     }
 }
@@ -1735,7 +1775,7 @@ fn compare_usage() -> String {
 /// khaen-sound lab bench-compare [--runsheet <json>] [--dir <录音目录>]
 pub fn compare(data_dir: &Path, rest: &[String]) -> Result<i32> {
     if rest.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{}", compare_usage());
+        outln!("{}", compare_usage());
         return Ok(0);
     }
     let runsheet_path = match opt(rest, "--runsheet") {
@@ -1757,12 +1797,18 @@ pub fn compare(data_dir: &Path, rest: &[String]) -> Result<i32> {
     let p = LabParams::default();
     p.validate()?;
     let sweep = make_sweep(p.fs, SWEEP_BAND.0, SWEEP_BAND.1, RENDER_SWEEP_S, 10.0);
-    println!("实测对比：runsheet = {}", runsheet_path.display());
-    println!("录音目录 = {}", rec_dir.display());
-    println!();
-    println!(
+    outln!("实测对比：runsheet = {}", runsheet_path.display());
+    outln!("录音目录 = {}", rec_dir.display());
+    outln!();
+    outln!(
         "{:<22} {:>10} {:>10} {:>8} {:>9} {:>9} {:>8}  状态",
-        "方案", "预测EDC50", "实测EDC50", "差dB", "预测EDT", "实测EDT", "差ms"
+        "方案",
+        "预测EDC50",
+        "实测EDC50",
+        "差dB",
+        "预测EDT",
+        "实测EDT",
+        "差ms"
     );
     let mut rows: Vec<Value> = Vec::new();
     let mut measured = 0usize;
@@ -1794,9 +1840,12 @@ pub fn compare(data_dir: &Path, rest: &[String]) -> Result<i32> {
             } else {
                 "缺录音"
             };
-            println!(
+            outln!(
                 "{scheme:<22} {p50s:>10} {:>10} {:>8} {pedts:>9} {:>9} {:>8}  NOT_RUN：{reason}",
-                "-", "-", "-", "-"
+                "-",
+                "-",
+                "-",
+                "-"
             );
             rows.push(json!({"scheme": scheme, "status": "NOT_RUN", "reason": reason}));
             continue;
@@ -1805,9 +1854,12 @@ pub fn compare(data_dir: &Path, rest: &[String]) -> Result<i32> {
         let (resp, edt_s, mic_peak_db) = match analyze_recording(&mic, &sweep, &p, peak_ref) {
             Ok(v) => v,
             Err(e) => {
-                println!(
+                outln!(
                     "{scheme:<22} {p50s:>10} {:>10} {:>8} {pedts:>9} {:>9} {:>8}  拒绝：{e}",
-                    "-", "-", "-", "-"
+                    "-",
+                    "-",
+                    "-",
+                    "-"
                 );
                 rows.push(
                     json!({"scheme": scheme, "status": "REJECTED", "reason": format!("{e}")}),
@@ -1824,7 +1876,7 @@ pub fn compare(data_dir: &Path, rest: &[String]) -> Result<i32> {
         let dedts = d_edt_ms
             .map(|v| format!("{v:+.0}"))
             .unwrap_or_else(|| "-".into());
-        println!(
+        outln!(
             "{scheme:<22} {p50s:>10} {:>10.2} {d50s:>8} {pedts:>9} {:>9.3} {dedts:>8}  OK（麦克风峰值 {:.1} dBFS）",
             m50, edt_s, mic_peak_db
         );
@@ -1850,12 +1902,12 @@ pub fn compare(data_dir: &Path, rest: &[String]) -> Result<i32> {
             "rows": rows,
         }))?,
     )?;
-    println!();
-    println!(
+    outln!();
+    outln!(
         "  实测 {measured}/{total} 步（拒 {rejected} 步）；已写 {}",
         out.display()
     );
-    println!("  评价口径与 bench 相同（metrics::evaluate，EDC 分母=段首，按 peak_idx 对齐）。");
+    outln!("  评价口径与 bench 相同（metrics::evaluate，EDC 分母=段首，按 peak_idx 对齐）。");
     // 只有「每一步都测到了」才给 0：缺录音或录音被拒都算没做完，不能静默当成功。
     Ok(if measured == total {
         0
@@ -2007,7 +2059,7 @@ mod compare_tests {
         let mic = vec![0.001f64; sweep.len()];
         match analyze_recording(&mic, &sweep, &p, 4800) {
             Ok(_) => panic!("短录音应被拒绝，返回 Ok 说明在静默降级"),
-            Err(e) => println!("  拒绝信息：{e}"),
+            Err(e) => outln!("  拒绝信息：{e}"),
         }
     }
 
@@ -2105,7 +2157,7 @@ mod compare_tests {
         let (dev, _edt2, _pk2) =
             analyze_recording(&mic, &sweep, &p, cfg.lookahead).expect("设备格式反卷积评价");
         let dd = (dev.edc[1] - pred.edc[1]).abs();
-        println!(
+        outln!(
             "  设备格式（2ch raw + 前导 2.5 s + 尾 3.5 s）：EDC50 {:.2} vs 预测 {:.2}（差 {:.2} dB）",
             dev.edc[1], pred.edc[1], dd
         );
@@ -2120,9 +2172,11 @@ mod compare_tests {
         let (got, _edt, _pk) =
             analyze_recording(&rec, &sweep, &p, cfg.lookahead).expect("反卷积评价");
         let d = (got.edc[1] - pred.edc[1]).abs();
-        println!(
+        outln!(
             "  渲染往返：EDC50 录音 {:.2} vs 预测 {:.2}（差 {:.2} dB）",
-            got.edc[1], pred.edc[1], d
+            got.edc[1],
+            pred.edc[1],
+            d
         );
         let _ = std::fs::remove_file(&path);
         assert!(
@@ -2160,11 +2214,17 @@ mod mechanism_tests {
         let d0 = (0.100 * p.fs).round() as usize;
         let n_src = plant_time.len() as f64;
 
-        println!();
-        println!("  理想混合目标 y = (1-a)*sum_j H_j + a*n*delta(d0)");
-        println!(
+        outln!();
+        outln!("  理想混合目标 y = (1-a)*sum_j H_j + a*n*delta(d0)");
+        outln!(
             "  {:>6} {:>10} {:>9} {:>9} {:>9} {:>9} {:>7}",
-            "a", "残余能量%", "EDC20", "EDC50", "EDC100", "EDC200", "EDTms"
+            "a",
+            "残余能量%",
+            "EDC20",
+            "EDC50",
+            "EDC100",
+            "EDC200",
+            "EDTms"
         );
         for a in [1.0f64, 0.6, 0.0] {
             let mut y = vec![0.0f64; p.seg];
@@ -2196,7 +2256,7 @@ mod mechanism_tests {
                     resp.edc[1]
                 );
             }
-            println!(
+            outln!(
                 "  {:>6.2} {:>9.2}% {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>7.2}",
                 a,
                 share,
@@ -2207,15 +2267,19 @@ mod mechanism_tests {
                 edt * 1e3
             );
         }
-        println!();
+        outln!();
 
         // 同一批理想目标，但**先过设计带限**（45-230 Hz 窗）再看衰减。
         // 全带冲激是物理上不可实现的，拿它当「理想值」会把差距放大约 30 dB；
         // 带限后的才是这套带宽真正能给出的地板。
-        println!("  带限后的理想目标（同样 45-230 Hz 窗）：");
-        println!(
+        outln!("  带限后的理想目标（同样 45-230 Hz 窗）：");
+        outln!(
             "  {:>6} {:>10} {:>10} {:>10} {:>10}",
-            "a", "EDC20", "EDC50", "EDC100", "EDC200"
+            "a",
+            "EDC20",
+            "EDC50",
+            "EDC100",
+            "EDC200"
         );
         let nf = p.nf;
         let nfft2 = Fft::new(nf);
@@ -2239,12 +2303,16 @@ mod mechanism_tests {
             nfft2.inverse(&mut yhat);
             let ybl: Vec<f64> = yhat.iter().take(p.seg).map(|c| c.re).collect();
             let (resp, _edt, _lvl) = measure(&ybl, &p);
-            println!(
+            outln!(
                 "  {:>6.2} {:>10.2} {:>10.2} {:>10.2} {:>10.2}",
-                a, resp.edc[0], resp.edc[1], resp.edc[2], resp.edc[3]
+                a,
+                resp.edc[0],
+                resp.edc[1],
+                resp.edc[2],
+                resp.edc[3]
             );
         }
-        println!();
+        outln!();
     }
 
     /// 实验设计检查：窗口只有一次机会，单次测量的 EDC50 抖动有多大？
@@ -2342,15 +2410,18 @@ mod mechanism_tests {
             }
             modes.push((mode, vals));
         }
-        println!();
-        println!("  单次测量抖动（各 {} 次，EDC50）", trials);
-        println!(
+        outln!();
+        outln!("  单次测量抖动（各 {} 次，EDC50）", trials);
+        outln!(
             "  {:>16} {:>10} {:>10} {:>10}",
-            "误差源", "均值", "标准差", "跨度"
+            "误差源",
+            "均值",
+            "标准差",
+            "跨度"
         );
         for (name, vals) in modes.iter() {
             if vals.len() < 3 {
-                println!("  {name:>16}   有效样本不足");
+                outln!("  {name:>16}   有效样本不足");
                 continue;
             }
             let n = vals.len() as f64;
@@ -2358,7 +2429,7 @@ mod mechanism_tests {
             let sd = (vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
             let min = vals.iter().cloned().fold(f64::INFINITY, f64::min);
             let max = vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            println!("  {name:>16} {mean:>10.2} {sd:>10.3} {:>10.2}", max - min);
+            outln!("  {name:>16} {mean:>10.2} {sd:>10.3} {:>10.2}", max - min);
         }
         // 增益与整体对齐都应当被口径吃掉：这两项抖动必须接近 0。
         if let Some((_, v)) = modes.iter().find(|(m, _)| *m == "仅增益 ±0.5 dB") {
@@ -2369,7 +2440,7 @@ mod mechanism_tests {
                 assert!(sd < 0.01, "EDC 必须对整体增益不变，实测标准差 {sd:.4} dB");
             }
         }
-        println!();
+        outln!();
     }
 
     /// 天花板差距归因    /// 天花板差距归因：距带限理想值 −28.35 dB 还差 0.77 dB，是结构性还是可调回来的？
@@ -2404,11 +2475,14 @@ mod mechanism_tests {
         Fft::new(base.nf).inverse(&mut yhat);
         let ybl: Vec<f64> = yhat.iter().take(base.seg).map(|c| c.re).collect();
         let ceil = measure(&ybl, &base).0.edc[1];
-        println!();
-        println!("  天花板（同带宽带限理想）= {ceil:.2} dB");
-        println!(
+        outln!();
+        outln!("  天花板（同带宽带限理想）= {ceil:.2} dB");
+        outln!(
             "  {:>22} {:>10} {:>10} {:>10}",
-            "变体", "EDC50", "距天花板", "电平dB"
+            "变体",
+            "EDC50",
+            "距天花板",
+            "电平dB"
         );
 
         let variants: [(&str, f64, usize, usize); 6] = [
@@ -2433,7 +2507,7 @@ mod mechanism_tests {
             let sol = match solve_joint_with(&plant_time, &cfg, &alloc) {
                 Ok(v) => v,
                 Err(e) => {
-                    println!("  {name:>22}   求解失败: {e}");
+                    outln!("  {name:>22}   求解失败: {e}");
                     continue;
                 }
             };
@@ -2443,13 +2517,13 @@ mod mechanism_tests {
                 .collect();
             let y = total_response(&plant_time, &rows, p.seg).expect("预测响应");
             let e50 = measure(&y, &p).0.edc[1];
-            println!(
+            outln!(
                 "  {name:>22} {e50:>10.2} {:>10.2} {:>10.2}",
                 e50 - ceil,
                 sol.level_db
             );
         }
-        println!();
+        outln!();
     }
 
     /// 直通放在哪？全速率解里行和滤波器是 `δ@0 + 校正项`，而校正项把目标做到了 d0。
@@ -2500,9 +2574,9 @@ mod mechanism_tests {
                 v
             }),
         ];
-        println!();
-        println!("  直通位置对实际响应的影响（d0 = {d0} 样本）");
-        println!("  {:>24} {:>10} {:>12}", "构造", "EDC50", "相对 A");
+        outln!();
+        outln!("  直通位置对实际响应的影响（d0 = {d0} 样本）");
+        outln!("  {:>24} {:>10} {:>12}", "构造", "EDC50", "相对 A");
         let mut base = f64::NAN;
         for (name, v) in variants {
             let y = total_response(&plant_time, &v, p.seg).expect("响应");
@@ -2510,9 +2584,9 @@ mod mechanism_tests {
             if base.is_nan() {
                 base = e;
             }
-            println!("  {name:>24} {e:>10.2} {:>12.2}", e - base);
+            outln!("  {name:>24} {e:>10.2} {:>12.2}", e - base);
         }
-        println!();
+        outln!();
     }
 
     /// 准入上限倒逼的设计取舍：主矩阵每格 ≤4096 tap（`admission`），
@@ -2530,11 +2604,14 @@ mod mechanism_tests {
         let design_fft = Fft::new(p.nf);
         let plants = load_plants(&design_fft, &dir, LANE_PHYS.len()).expect("读 plant");
         let plant_time = plants.time;
-        println!();
-        println!("  前视 vs 准入上限（主矩阵每格上限 4096 tap）");
-        println!(
+        outln!();
+        outln!("  前视 vs 准入上限（主矩阵每格上限 4096 tap）");
+        outln!(
             "  {:>12} {:>10} {:>10} {:>12}",
-            "前视 ms", "d0 样本", "filter_len", "EDC50"
+            "前视 ms",
+            "d0 样本",
+            "filter_len",
+            "EDC50"
         );
         for la in [100.0f64, 85.0, 80.0, 64.0] {
             let cfg = make_cfg(&p, la, 38.0);
@@ -2546,7 +2623,7 @@ mod mechanism_tests {
             let sol = match solve_joint_with(&plant_time, &cfg, &alloc) {
                 Ok(v) => v,
                 Err(e) => {
-                    println!("  {la:>12.0}   求解失败: {e}");
+                    outln!("  {la:>12.0}   求解失败: {e}");
                     continue;
                 }
             };
@@ -2557,7 +2634,7 @@ mod mechanism_tests {
             let y = total_response(&plant_time, &rows, p.seg).expect("预测响应");
             let e50 = measure(&y, &p).0.edc[1];
             let fits = cfg.lookahead <= 4096;
-            println!(
+            outln!(
                 "  {la:>12.0} {:>10} {flen:>10} {e50:>12.2}{}",
                 cfg.lookahead,
                 if fits {
@@ -2567,7 +2644,7 @@ mod mechanism_tests {
                 }
             );
         }
-        println!();
+        outln!();
     }
 
     /// 降采样低频带等价性：把 48 kHz 的行和滤波器按 16 倍抽取再理想插值回来，
@@ -2609,11 +2686,13 @@ mod mechanism_tests {
         let n3 = flen.div_ceil(DEC);
         let fft3 = Fft::new(next_pow2(n3 * 2));
         let mut up_rows: Vec<Vec<f64>> = Vec::with_capacity(rows.len());
-        println!();
-        println!("  只对校正项做 16 倍抽取（{flen} tap -> {n3} tap @3 kHz），直通项保留");
-        println!(
+        outln!();
+        outln!("  只对校正项做 16 倍抽取（{flen} tap -> {n3} tap @3 kHz），直通项保留");
+        outln!(
             "  {:>4} {:>16} {:>16}",
-            "lane", "校正项还原误差dB", "能量比"
+            "lane",
+            "校正项还原误差dB",
+            "能量比"
         );
         for (j, r) in rows.iter().enumerate() {
             let mut corr = r.clone();
@@ -2641,7 +2720,7 @@ mod mechanism_tests {
                 .zip(up.iter())
                 .map(|(a, b)| (a - b).powi(2))
                 .sum();
-            println!(
+            outln!(
                 "  {j:>4} {:>16.1} {:>16.3}",
                 10.0 * (err.max(1e-300) / e_corr.max(1e-300)).log10(),
                 (up.iter().map(|v| v * v).sum::<f64>() / e_corr.max(1e-300)).sqrt()
@@ -2654,12 +2733,12 @@ mod mechanism_tests {
         let y1 = total_response(&plant_time, &up_rows, p.seg).expect("还原响应");
         let e0 = measure(&y0, &p).0.edc[1];
         let e1 = measure(&y1, &p).0.edc[1];
-        println!();
-        println!(
+        outln!();
+        outln!(
             "  EDC50 原 {e0:.2} dB / 还原 {e1:.2} dB（差 {:.2} dB）",
             e1 - e0
         );
-        println!();
+        outln!();
     }
 
     /// 真实内容形态下到底要多少峰值余量？
@@ -2746,11 +2825,13 @@ mod mechanism_tests {
         sigs.push(("低通噪声 80 Hz", noise));
 
         let fft = Fft::new(next_pow2(N + flen));
-        println!();
-        println!("  内容形态 -> 需要的峰值余量（joint-pl-100，内容峰值归一为 1）");
-        println!(
+        outln!();
+        outln!("  内容形态 -> 需要的峰值余量（joint-pl-100，内容峰值归一为 1）");
+        outln!(
             "  {:>18} {:>14} {:>14}",
-            "内容", "最差lane峰值dB", "相对max|H|"
+            "内容",
+            "最差lane峰值dB",
+            "相对max|H|"
         );
         for (name, x) in sigs.iter() {
             let mut worst = f64::NEG_INFINITY;
@@ -2764,7 +2845,7 @@ mod mechanism_tests {
                 .iter()
                 .cloned()
                 .fold(f64::NEG_INFINITY, f64::max);
-            println!("  {:>18} {:>14.2} {:>14.2}", name, worst, worst - model);
+            outln!("  {:>18} {:>14.2} {:>14.2}", name, worst, worst - model);
         }
         // 单音扫频：找到最坏的单频正弦，看模型 max|H| 是否真的紧。
         let mut worst_f = 0.0f64;
@@ -2790,14 +2871,14 @@ mod mechanism_tests {
             .iter()
             .cloned()
             .fold(f64::NEG_INFINITY, f64::max);
-        println!(
+        outln!(
             "  单音扫频最坏：{:.0} Hz -> {:.2} dB（模型 max|H| = {:.2} dB，差 {:.2}）",
             worst_f,
             worst_db,
             model,
             worst_db - model
         );
-        println!();
+        outln!();
     }
 
     /// 峰值口径对比：求解器按 max|H(f)|（正弦稳态最坏）算，严格上界是 Σ|h|（L1）。
@@ -2827,11 +2908,16 @@ mod mechanism_tests {
         };
         let sol = solve_joint_with(&plant_time, &cfg, &alloc).expect("求解");
         let flen = sol.filters[0][0].len();
-        println!();
-        println!("  峰值模型对比（joint-pl-100，内容峰值 -38 dBFS）");
-        println!(
+        outln!();
+        outln!("  峰值模型对比（joint-pl-100，内容峰值 -38 dBFS）");
+        outln!(
             "  {:>4} {:>12} {:>12} {:>10} {:>12} {:>10}",
-            "lane", "max|H| dB", "L1=Σ|h| dB", "差 dB", "L1 峰值dBFS", "L1 余量dB"
+            "lane",
+            "max|H| dB",
+            "L1=Σ|h| dB",
+            "差 dB",
+            "L1 峰值dBFS",
+            "L1 余量dB"
         );
         for j in 0..sol.filters.len() {
             let row = row_of(&sol.filters, j, flen);
@@ -2839,7 +2925,7 @@ mod mechanism_tests {
             let g_inf = 10f64.powf(sol.lane_gain_db[j] / 20.0);
             let g_l1 = l1;
             let peak_l1 = -38.0 + 20.0 * g_l1.max(1e-300).log10();
-            println!(
+            outln!(
                 "  {:>4} {:>12.2} {:>12.2} {:>10.2} {:>12.2} {:>10.2}",
                 j,
                 20.0 * g_inf.max(1e-300).log10(),
@@ -2853,7 +2939,7 @@ mod mechanism_tests {
                 "L1 必须不小于 max|H|（lane {j}：{g_l1} vs {g_inf}）"
             );
         }
-        println!();
+        outln!();
     }
 
     /// 带宽取舍：把 band_hi 放宽，衰减上限提高多少、电平掉多少。
@@ -2878,11 +2964,16 @@ mod mechanism_tests {
         let d0 = base.lookahead_samples();
         let n_src = plant_time.len() as f64;
 
-        println!();
-        println!("  带宽取舍（per-lane, 38 dB 预算, 内容 -38 dBFS）");
-        println!(
+        outln!();
+        outln!("  带宽取舍（per-lane, 38 dB 预算, 内容 -38 dBFS）");
+        outln!(
             "  {:>7} {:>10} {:>10} {:>10} {:>10} {:>10}",
-            "band_hi", "可达电平", "EDC50(50-200)", "EDC50(全带)", "天花板(50-200)", "距天花板"
+            "band_hi",
+            "可达电平",
+            "EDC50(50-200)",
+            "EDC50(全带)",
+            "天花板(50-200)",
+            "距天花板"
         );
         for hi in [230.0f64, 300.0, 400.0, 600.0, 900.0] {
             let mut p = base.clone();
@@ -2899,7 +2990,7 @@ mod mechanism_tests {
             let sol = match solve_joint_with(&plant_time, &cfg, &alloc) {
                 Ok(v) => v,
                 Err(e) => {
-                    println!("  {:>7.0}   求解失败: {}", hi, e);
+                    outln!("  {:>7.0}   求解失败: {}", hi, e);
                     continue;
                 }
             };
@@ -2929,7 +3020,7 @@ mod mechanism_tests {
             let ybl: Vec<f64> = yhat.iter().take(p.seg).map(|c| c.re).collect();
             let bidx = argmax_abs(&ybl);
             let ceil = evaluate(&ybl, bidx, &seg_fft, p.fs, (base.eval_lo, base.eval_hi));
-            println!(
+            outln!(
                 "  {:>7.0} {:>10.2} {:>10.2} {:>10.2} {:>10.2} {:>10.2}",
                 hi,
                 sol.level_db,
@@ -2939,6 +3030,6 @@ mod mechanism_tests {
                 narrow.edc[1] - ceil.edc[1]
             );
         }
-        println!();
+        outln!();
     }
 }

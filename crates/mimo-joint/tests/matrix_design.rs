@@ -660,3 +660,154 @@ fn inconsistent_problem_is_rejected() {
         Err(JointError::BadPlants(_))
     ));
 }
+
+// ── objective 第 1 条判据：PerLane 电平 >= Global，且每路守预算、至少一只顶紧 ──
+
+/// 判据专用合成 plant：模态振铃 + 每条 lane **不同时延、不同带限**（一阶低通截止逐个变暗），
+/// 模拟"五只喇叭位置/耦合都不同"的真机形态。
+///
+/// 为什么必须合成、且必须固定：判据要能在任何机器上复现（不读 plant 文件、不碰设备），
+/// 所以全部由常量生成；同样的输入永远得到同样的解。
+fn criterion_plant(j: usize, n_fft: usize) -> Vec<f64> {
+    let delay = 18 + 11 * j; // 18 / 29 / 40 / 51 / 62 样本
+    let amp = 0.16 + 0.03 * j as f64;
+    // 带限：一阶低通，截止随 lane 递减（j=0 最亮、j=4 最暗）。
+    let fc = 240.0 - 40.0 * j as f64; // 240 / 200 / 160 / 120 / 80 Hz
+    let a = (1.0 - (-2.0 * std::f64::consts::PI * fc / FS).exp()).clamp(1e-6, 0.999);
+    let len = (n_fft / 8).max(512);
+    let mut h = vec![0.0f64; delay + len];
+    let mut lp = 0.0f64;
+    for i in 0..len {
+        let t = i as f64 / FS;
+        let damp = (-t / 0.05).exp();
+        let taper = 0.5 - 0.5 * (std::f64::consts::PI * (i as f64 / len as f64)).cos();
+        let mut v = 0.0;
+        for (k, fq) in [
+            52.0 + 2.0 * j as f64,
+            108.0 + 3.0 * j as f64,
+            171.0 - 6.0 * j as f64,
+        ]
+        .iter()
+        .enumerate()
+        {
+            v += (0.5 + 0.2 * k as f64) * (2.0 * std::f64::consts::PI * fq * t).sin();
+        }
+        lp += a * (v - lp);
+        h[delay + i] = amp * damp * taper * lp;
+    }
+    h
+}
+
+/// 判据算例：5 行 × 5 列（与真机同形），每路内容有少量下混。
+/// 各 lane 的 plant 不同 ⇒ 各行的增益需求天然不同 ⇒ 全局缩放会被最费的那只卡住。
+fn criterion_problem() -> MatrixProblem {
+    let n = cfg().n_fft;
+    let plants: Vec<Vec<f64>> = (0..5).map(|j| criterion_plant(j, n)).collect();
+    let mut gains = vec![vec![0.0f64; 5]; 5];
+    for r in 0..5 {
+        gains[r][r] = 1.0;
+        gains[r][(r + 1) % 5] = 0.35;
+    }
+    MatrixProblem {
+        plants,
+        roles: vec![LaneRole::NORMAL; 5],
+        content_gain: gains,
+        target_gain: None,
+        mask: None,
+        direct_delay: None,
+    }
+}
+
+/// objective 原文判据（逐字）：
+/// 「新解的电平**必须 >= 全局缩放解**，且每路都满足预算、无一路浪费余量」。
+///
+/// 这条判据是**回归门槛**，不是一次运行的观感：bench 在真 plant 上预测逐路比全局好
+/// +2.57 dB，但那只证明"那一次、那批数据"；这里用固定合成 plant 把四件事一起钉死：
+///   1) PerLane 的可达电平 >= Global（容差 1e-9 dB）；
+///   2) PerLane 每一路 demand <= 自己的 limit + 1e-9 dB（预算全守住）；
+///   3) 至少一只处于紧约束（|limit − demand| <= 0.05 dB）——否则"全体留余量"等于没做分配；
+///   4) 逐路分配确实**多拿到**电平（否则第 1 条只是求解器内部的构造性恒等，测不出东西）。
+#[test]
+fn per_lane_allocation_meets_the_objective_criterion() {
+    let mut c = cfg();
+    // 判据算例故意多给几轮让 IRLS 有权重收敛的空间（默认 24 轮在 5×5 上还没收敛）。
+    c.iterations = 40;
+    let problem = criterion_problem();
+    let global = solve_matrix(
+        &problem,
+        &c,
+        &Allocation {
+            weighting: Weighting::Global,
+            ..Allocation::default()
+        },
+    )
+    .expect("Global 求解失败");
+    let per_lane = solve_matrix(
+        &problem,
+        &c,
+        &Allocation {
+            weighting: Weighting::PerLane,
+            ..Allocation::default()
+        },
+    )
+    .expect("PerLane 求解失败");
+    dump("判据 · Global", &global, &c.budget);
+    dump("判据 · PerLane", &per_lane, &c.budget);
+
+    // 每路的预算上限（与求解器复核口径一致：per_lane_dbfs 优先，否则 max_peak_dbfs）。
+    let limit_db = |lane: usize| match &c.budget.per_lane_dbfs {
+        Some(v) if lane < v.len() => v[lane],
+        _ => c.budget.max_peak_dbfs,
+    };
+
+    // 1) objective 前半句：新解（PerLane）的电平必须 >= 全局缩放解。
+    assert!(
+        per_lane.level_db >= global.level_db - 1e-9,
+        "PerLane 电平 {:.3} dB 低于 Global {:.3} dB（objective 第 1 条判据）",
+        per_lane.level_db,
+        global.level_db
+    );
+
+    // 2) objective 后半句：每路都满足预算。
+    for (r, &lane) in per_lane.rows.iter().enumerate() {
+        let lim = limit_db(lane);
+        assert!(
+            per_lane.lane_peak_dbfs[r] <= lim + 1e-9,
+            "lane {lane} 超预算：需求 {:.3} dBFS > 上限 {:.3} dBFS",
+            per_lane.lane_peak_dbfs[r],
+            lim
+        );
+        assert!(
+            per_lane.lane_margin_db[r] >= -1e-9,
+            "lane {lane} 余量为负（{:.3} dB）",
+            per_lane.lane_margin_db[r]
+        );
+    }
+
+    // 3) 「无一路浪费余量」：至少一只顶在自己的上限上（|limit − demand| <= 0.05 dB）。
+    //    全体都留余量 = 分配根本没发生，objective 的分配目的不成立。
+    let tight = per_lane
+        .rows
+        .iter()
+        .enumerate()
+        .any(|(r, &lane)| (limit_db(lane) - per_lane.lane_peak_dbfs[r]).abs() <= 0.05);
+    assert!(
+        tight,
+        "没有任何一支处于紧约束（最紧余量 {:.3} dB）——全体留余量等于没做分配",
+        per_lane
+            .lane_margin_db
+            .iter()
+            .cloned()
+            .fold(f64::INFINITY, f64::min)
+    );
+
+    // 4) 有意义性：逐路分配必须真的比全局缩放多拿到电平。没有这一条，
+    //    第 1 条会被"内部取 max"的构造性保证掩盖，测不出分配本身是否有效。
+    assert!(
+        per_lane.level_db > global.level_db + 0.5,
+        "逐路分配没有拿到明显更多的电平：PerLane {:.3} dB vs Global {:.3} dB（差 {:+.3} dB）",
+        per_lane.level_db,
+        global.level_db,
+        per_lane.level_db - global.level_db
+    );
+}
