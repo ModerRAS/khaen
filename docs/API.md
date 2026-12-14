@@ -355,7 +355,7 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
 
 | 方法 | 路径 | 请求 | 成功响应 |
 |---|---|---|---|
-| POST | `/api/calibration/jobs` | `{kind:"single_point_measure", inputs:{audible:true, project?, channels?:[u32], level_dbfs?:f64, sample_rate_hz?}}` | 202 `{ok, job_id, state, location}` |
+| POST | `/api/calibration/jobs` | `{kind:"single_point_measure", inputs:{audible:true, project?, channels?:[u32], level_dbfs?:f64, sample_rate_hz?, target_spl_db?:f64, levels?:[{channel,level_dbfs}], bands?:[{channel,start_hz,end_hz}], probe?:{seconds?,repeats?}}}`（后四个是 T372b 的加法字段，见 §7.2.1.1） | 202 `{ok, job_id, state, location}` |
 
 - **它做什么**：daemon 先停 `khaen-rt-host`（独占声卡），调用隐藏的 `khaen measure-worker measure …` 在 `projects/<id>/measurement/capture/ch<N>.wav` 写扫频回采，再起 rt-host 并重推当前方案。这一步**只录**：不算 IR、不拟合、不出方案（第 3 步才求解）。rt-host 是否真的被停/起由 job steps 如实记录。
 - **设备（T366）**：daemon **显式**把播放设备（自己的 `KHAEN_ALSA_DEVICE`）与采集设备（已保存的 `MicProfile.device`）作为 `--playback-device`/`--capture-device` 传给 worker，**不依赖** worker 的 `hw:0,0` 缺省（新装机器上 daemon 的 env 里没有 `KHAEN_UMIK_DEVICE`，那样采到的是 MOTU 自己的输入）；没有可用 profile 时不传采集参数，worker 退回自己的缺省。
@@ -376,6 +376,104 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
 - **跨批次合并（T365）**：同一工程多次测量时，索引**累加**而不是整份覆盖——本次测到的声道用新捕获替换旧条目，本次没测的声道**保留**旧条目（artifact/sha256/bytes/frames/recorded_unix 原样），`points/frames/total_bytes/sample_rates_hz` 按合并结果重算，`job_id` 为最后写入者。加法字段：`tool_receipts:[{job_id,artifact,sha256,bytes}]`（时间序，≤32，丢最旧）、`merged:bool`、`merged_from_jobs:[...]`（≤32）。
 - **不合并的边界（不猜、不平半份）**：索引不存在/非 JSON/schema 或 `project` 不符/缺 `job_id`/captures 条目畸形时，整份退回「只用本次捕获」，原因原文写进 `merge_skipped_reason`。旧版索引（只有单条 `tool_receipt`）由 `job_id` 推导历史，不算猜。
 - **为什么重要**：0.2.35 之前分批测量会让前一批声道从索引里消失（真机 job-0035/0036 实测：先测 `[0,1]` 再测 `[2,3,4,5,7]`，索引只剩 `[2,3,4,5,7]`，front 组求解直接 `E_SOLVE_NO_CHANNELS`）。T365 之后分批测量才有意义；合并后 `bundle` 仍按磁盘真实字节复算，旧 WAV 被删/改会如实失败（`E_MEASURE_CAPTURE`）。
+
+#### 7.2.1.1 按目标声压的闭环逐通道配平（T372b，D-050）
+
+**为什么不能预测声压**：2026-12-14 在 N150 + MOTU UltraLite-mk5 + UMIK-1 上，用**同一个** -24 dBFS
+扫频逐通道回采，峰值声压是 前置 **93** / 顶置 **98–101** / 低音炮 **107.9** dB SPL——同一个数字电平
+在声道之间差 **13 dB** 以上；大信号还有 **6–8 dB 压缩**（顶置的隐含链路增益在 -24 dBFS 时
+122.4/124.9 dB，降到 -44.9 dBFS 时变成 130.0/131.0 dB）。喇叭灵敏度 + 功放增益 + 房间位置共同决定，
+没有可靠先验。用户要求「不许超过 80 dB SPL」，并明确 **D-050：不许预测声压，要用闭环从低电平往上调**。
+
+**请求（`kind:"single_point_measure"` 的 `inputs`，四个都是加法字段；都不给时行为与 T371 逐字一致）**
+
+| 字段 | 类型 | 含义与约束 |
+|---|---|---|
+| `target_spl_db` | 可选数字 | 目标峰值声压（dB SPL），**60..=95**；给了就走闭环。必须先给 `channels`（闭环要按通道逐个配平，不能退回 worker 默认单通道）。 |
+| `levels` | 可选数组 | `[{channel:u32, level_dbfs:f64}]`，显式逐通道驱动电平（-60..=-1 dBFS）。**给了就不再搜索**（`target_spl_db` 同时给也不再搜索——电平优先）。通道不得重复，且必须是本次 `channels` 的子集。 |
+| `bands` | 可选数组 | `[{channel:u32, start_hz:f64, end_hz:f64}]`，逐通道带限（对应 worker 的 `--channel-band`，T369）。范围 `20..=20000` Hz 且 `start_hz < end_hz`；通道不得重复且必须是 `channels` 的子集。与闭环**相互独立**：只给 bands 时行为同 T369。 |
+| `probe` | 可选对象 | `{seconds?:f64, repeats?:u32}`，探针扫频形状。`seconds` 默认 **1.0**（0.25..=5）、`repeats` 默认 **1**（1..=8）。只有闭环用；正式测量固定用 worker 缺省的 **5 s × 3 遍**。 |
+
+**闭环怎么做（daemon 侧编排，不碰设备代码）**
+
+1. **起始电平 = 允许的最低驱动电平（`-60 dBFS`）**，不是声压预测。真机实测链路上第一轮是
+   57 / 70 / 77.9 dB SPL（前置/顶置/低音炮），**全部低于 80 dB 目标**：任何链路都不可能在第一轮被推响。
+   （任务书里写的 `clamp(target_spl_db - 20, -60, -1)` 是量纲错的：target 是 dB SPL、电平是 dBFS，
+   按字面算恒得 -1 dBFS = 允许的最高电平，真机第一轮就会是 116–136 dB SPL。）
+2. **每轮探针**：用 `probe` 的**短扫频** + 当前逐通道电平 + 逐通道带限跑一次 worker，产物落在
+   **job 目录**的 `probe/round-<N>/`（`<job artifacts>/probe/round-<N>/`），**不进工程
+   `measurement/` 索引**（探针不是测量数据，不能进求解输入）。读每份采集 WAV 的峰值 →
+   `SPL = spl_from_dbfs(peak_dbfs, UMIK_SENS_FACTOR_DB)`（= 峰值 dBFS + **112.2 - 0.011**，与
+   §7.5 的 `channels[].spl_peak_db` 同一份常数、唯一口径）→ 交给电平搜索决定下一轮电平。
+3. **修正规则**：`step = clamp(target - 实测SPL, ±12 dB)`，下一轮电平 = 当前电平 + step（夹到
+   `[-60, -1] dBFS`）。从下往上时步长永远不超过误差本身 ⇒ 线性链路不越目标、压缩链路更不会越；
+   收敛判据只看**本轮实测**（`|target - 实测| <= 1.0 dB`），不按轮次推断。最多 **6 轮**。
+4. **收敛后才正式测量**：用**收敛后的逐通道电平** + 逐通道带限跑一次正式测量（`--sweep-seconds`/
+   `--repeats` 都不传 = worker 缺省的 5 s × 3 遍），产物进工程索引与 `manifest.sha256`；索引里每个
+   capture 自带 `level_dbfs`（T371），所以"这个采集是用多少 dBFS 测的"有唯一答案。
+5. **采集不到声音就停**：探针峰值低于 **-70 dBFS** 时判 `E_LEVEL_SEARCH_IMPOSSIBLE`——绝不把
+   "没测到"当成"还差 20 dB"去抬电平（麦克风/路由/静音断了会被一路推到上限）。
+
+**失败语义（job failed，不静默用最后一轮）**
+
+| 情况 | `error.code` | 说明 |
+|---|---|---|
+| 用了满 6 轮仍不收敛 | `E_LEVEL_SEARCH_NOT_CONVERGED` | 轮次用完；`error.message` 带**每一轮**的实测 SPL、电平与耗时。 |
+| 电平顶到 -60/-1 dBFS 仍差 / 通道集合不符 / 探针没声音 | `E_LEVEL_SEARCH_IMPOSSIBLE` | 目标不可达，不继续猜。 |
+| 配置非法（目标越界等） | `E_LEVEL_SEARCH_INVALID` | 调用方错误。 |
+
+三者都不会产出新的测量索引条目；探针轮次的证据仍留在 job 目录（`level-search.json` + `probe/`）。
+
+**400 边界错误（创建期）**：`levels`/`bands` 的通道不是本次 `channels` 的子集（或缺 `channels`）→
+HTTP **400** `invalid_request`，`error.message` 首段是 **`E_MEASURE_CHANNEL`**，`details.field`
+是 `inputs.levels` / `inputs.bands` / `inputs.channels`；`target_spl_db`、`level_dbfs`、带限范围、
+`probe.seconds`/`probe.repeats` 越界或非有限 → 400，message 首段是 **`E_LEVEL_SEARCH_INVALID`**，
+`details.field` 精确到 `inputs.target_spl_db` / `inputs.levels[0].level_dbfs` /
+`inputs.bands[0].start_hz` / `inputs.bands[0].end_hz` / `inputs.probe.seconds` / `inputs.probe.repeats`。
+（稳定码写在 message 首段是因为 `CalibrationError.code` 是固定枚举 `invalid_request`；job 失败侧
+的 `error.code` 就是上表里的真码。）未知字段在 `levels[]`/`bands[]`/`probe{}` 内部一律 400。
+
+**`report.json` 的 `level_search` 段（job 目录里另有同内容的 `level-search.json`）**
+
+```json
+{
+  "target_spl_db": 80.0,
+  "tolerance_db": 1.0,
+  "start_level_dbfs": -60.0,
+  "max_step_db": 12.0,
+  "max_rounds": 6,
+  "probe": { "seconds": 1.0, "repeats": 1 },
+  "rounds": [
+    {
+      "round": 1,
+      "probes": [{ "channel": 0, "level_dbfs": -60.0, "spl_peak_db": 57.0 },
+                 { "channel": 7, "level_dbfs": -60.0, "spl_peak_db": 77.9 }],
+      "status": "continue",
+      "next_levels": [{ "channel": 0, "level_dbfs": -48.0 },
+                      { "channel": 7, "level_dbfs": -57.9 }],
+      "elapsed_seconds": 16.4,
+      "code": null,
+      "reason": null
+    }
+  ],
+  "final_levels": [{ "channel": 0, "level_dbfs": -37.0 },
+                   { "channel": 7, "level_dbfs": -57.9 }],
+  "converged": true,
+  "total_elapsed_seconds": 38.9
+}
+```
+
+- `status` ∈ `continue | converged | exhausted | impossible`；`code` 恒等于 status 的稳定码
+  （`continue`/`converged` 为 `null`）。**终态轮不给 `next_levels`**（空数组），失败时
+  `final_levels` 也是空数组——绝不让"最后一轮的电平"看起来像收敛结果。
+- 每轮每通道的**实测 SPL** 与**实际耗时**（`elapsed_seconds`，含设备 settle）都在里面：探针是会出声的
+  （默认每通道每轮约 5.2 s），这个段就是"校准更安静但更久"的账本。
+- 没走闭环的 job（没给 `target_spl_db`，或给了显式 `levels`）该段是 `null`，原因写在
+  `report.json` 的 `level_search_note`。
+
+**时长安全**：`validate` stage 在**碰设备之前**按「通道数 × 6 轮 × (每通道 6 s 固定开销 +
+`probe.seconds` × `probe.repeats`)」核对 **600 s** 探针预算，超出即以 `E_MEASURE_INPUT` 失败
+（不让 job 超时把一轮扫频打断）。默认 8 通道 = 336 s，落在预算内。
 ### 7.3 求解 job（`calibration_solve`，T28：工程测量 + 按组曲线 -> 求解结果 + 编译好的方案）
 
 四步链的第 3 步（D-037/D-038）。它**不测量、不开设备、不出声**：吃工程目录里前两步已经落盘的测量（`projects/<id>/measurement/`）与分析产物，按"当前布局派生出的组 -> 用户目标曲线"做 PEQ 拟合，把结果编译成 ABI v3 方案字节并过 host 准入预算。判定恒 **`PREDICTED_ONLY`**（拟合残差 + 准入），没有 remeasure/holdout，**不是测量 PASS**。**job 本身永不 apply**；第 4 步"应用"是用户显式调用的两阶段控制面操作，T38 起对本 kind 生效（plan 在工程目录，apply 前先对账，见本节 apply 条）。

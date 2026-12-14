@@ -1112,9 +1112,7 @@ fn required_group(params: &HashMap<String, String>) -> Result<String, Calibratio
 fn resolve_project(value: Option<&str>) -> Result<String, CalibrationError> {
     let inputs = MeasureJobInputs {
         project: value.map(str::to_string),
-        channels: None,
-        level_dbfs: None,
-        sample_rate_hz: None,
+        ..MeasureJobInputs::default()
     };
     let default_project = default_project_from_env();
     resolve_project_id(&inputs, &default_project)

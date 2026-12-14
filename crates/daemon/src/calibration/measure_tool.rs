@@ -121,6 +121,24 @@ pub struct MeasureRequest {
     /// Some = daemon 显式把 `--capture-device <dev>` 传给 worker；None = 不传，
     /// 保留 worker 自己的缺省（`KHAEN_UMIK_DEVICE`，再缺省 `hw:0,0`——新装机器上通常是错的）。
     pub capture_device: Option<String>,
+    /// 逐通道驱动电平（dBFS；T372b：闭环搜索给出的每通道电平）。
+    ///
+    /// 空 = 不传 `--channel-level-dbfs`，该通道走 `level_dbfs` / worker 缺省（旧行为逐字不变）。
+    /// 每个 `(channel, level_dbfs)` 拼成一条 `--channel-level-dbfs <ch>:<db>`。
+    pub channel_levels: Vec<(u32, f64)>,
+    /// 逐通道扫频带限（Hz；T369 的 `--channel-band`，T372b 起由 job 直接给出）。
+    ///
+    /// 空 = 不传 `--channel-band`（全带宽 20 Hz–20 kHz）。每个
+    /// `(channel, start_hz, end_hz)` 拼成一条 `--channel-band <ch>:<low>-<high>`。
+    pub channel_bands: Vec<(u32, f64, f64)>,
+    /// 单遍扫频时长（秒；T372b：探针用短扫频）。
+    ///
+    /// None = 不传 `--sweep-seconds`，worker 用缺省 5 s（**正式测量就是这个口径**）。
+    pub sweep_seconds: Option<f64>,
+    /// 每通道重复遍数（T372b：探针 1 遍）。
+    ///
+    /// None = 不传 `--repeats`，worker 用缺省 3 遍（**正式测量就是这个口径**）。
+    pub repeats: Option<u32>,
 }
 
 /// 工具回执里的一份采集 WAV（工具自报；daemon 逐项校验）。
@@ -606,6 +624,24 @@ impl ExternalTool {
         if let Some(level) = request.level_dbfs {
             command.arg("--level-dbfs").arg(level.to_string());
         }
+        // T372b：逐通道电平/带限 + 探针扫频形状。空/None 一律**不传**，worker 走它自己的
+        // 缺省（旧行为逐字不变：没有 target_spl_db 的请求拼出来的 argv 与 T371 完全一致）。
+        for (channel, level_dbfs) in &request.channel_levels {
+            command
+                .arg("--channel-level-dbfs")
+                .arg(format!("{channel}:{level_dbfs}"));
+        }
+        for (channel, start_hz, end_hz) in &request.channel_bands {
+            command
+                .arg("--channel-band")
+                .arg(format!("{channel}:{start_hz}-{end_hz}"));
+        }
+        if let Some(seconds) = request.sweep_seconds {
+            command.arg("--sweep-seconds").arg(seconds.to_string());
+        }
+        if let Some(repeats) = request.repeats {
+            command.arg("--repeats").arg(repeats.to_string());
+        }
         if let Some(sample_rate) = request.sample_rate_hz {
             command.arg("--sample-rate-hz").arg(sample_rate.to_string());
         }
@@ -959,6 +995,11 @@ mod tests {
             // T366：默认请求不传设备（保留 worker 自己的缺省，与旧行为一致）。
             playback_device: None,
             capture_device: None,
+            // T372b：默认请求不带逐通道电平/带限，也不覆盖扫频形状（= T371 的 argv）。
+            channel_levels: Vec::new(),
+            channel_bands: Vec::new(),
+            sweep_seconds: None,
+            repeats: None,
         }
     }
 
@@ -1109,6 +1150,51 @@ mod tests {
             "{args:?}"
         );
         assert!(flag_index(&args, "--capture-device") < flag_index(&args, "--channels"));
+    }
+
+    /// T372b：闭环搜索的逐通道电平/带限 + 探针短扫频真的进了 argv（worker 的**真名**：
+    /// `--channel-level-dbfs`/`--channel-band`/`--sweep-seconds`/`--repeats`）。
+    #[test]
+    fn probe_plan_passes_channel_levels_bands_and_the_short_sweep() {
+        let tool = ExternalTool::from_env(None, Some("off"));
+        let mut request = request();
+        request.channel_levels = vec![(0, -40.0), (7, -52.375)];
+        request.channel_bands = vec![(7, 20.0, 200.0)];
+        request.sweep_seconds = Some(1.0);
+        request.repeats = Some(1);
+        let args = args_for(&tool, &request);
+        // 同一个开关可重复出现：逐条断言拼接形状（worker 用 split_once(':') 解析）。
+        let levels: Vec<&String> = args
+            .iter()
+            .enumerate()
+            .filter(|(_, arg)| arg.as_str() == "--channel-level-dbfs")
+            .filter_map(|(index, _)| args.get(index + 1))
+            .collect();
+        assert_eq!(levels, vec!["0:-40", "7:-52.375"], "{args:?}");
+        assert_eq!(flag_value(&args, "--channel-band"), Some("7:20-200"));
+        assert_eq!(flag_value(&args, "--sweep-seconds"), Some("1"));
+        assert_eq!(flag_value(&args, "--repeats"), Some("1"));
+        // 位置：逐通道电平在 `--level-dbfs` 之后、`--sample-rate-hz` 之前（与 daemon 的调用约定一致）。
+        assert!(flag_index(&args, "--channel-level-dbfs") > flag_index(&args, "--level-dbfs"));
+        assert!(flag_index(&args, "--repeats") < flag_index(&args, "--sample-rate-hz"));
+    }
+
+    /// T372b 的回归：没有逐通道计划时 argv 与 T371 **逐字一致**（一个新开关都不许出现）。
+    #[test]
+    fn request_without_a_level_plan_adds_no_new_switches() {
+        let tool = ExternalTool::from_env(None, Some("off"));
+        let args = args_of(&tool);
+        for flag in [
+            "--channel-level-dbfs",
+            "--channel-band",
+            "--sweep-seconds",
+            "--repeats",
+        ] {
+            assert!(
+                !args.iter().any(|arg| arg == flag),
+                "{flag} must not appear for a request that carries no level plan: {args:?}"
+            );
+        }
     }
 
     /// 默认程序解析：同目录有 `khaen` 就用它的绝对路径，否则退回 PATH 里的 `khaen`。

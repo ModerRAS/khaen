@@ -77,6 +77,50 @@
 //! （T370b 的 `levels[channel].level_dbfs`、根 `sweep`）> 不写。**合并（T365）时这些字段跟着
 //! 每条 capture 走**：两个不同电平/频段的 job 合并后，每个 capture 保留自己那一份，互不覆盖。
 //!
+//! # 按目标声压的闭环逐通道配平（T372b，D-050）
+//!
+//! 2026-12-14 真机依据（同一 -24 dBFS 扫频）：前置峰值 93 dB SPL、顶置 98–101 dB SPL、
+//! 低音炮 **107.9 dB SPL**——同一个数字电平在不同声道差 13 dB 以上，而且大信号还有 6–8 dB
+//! 压缩（顶置的隐含链路增益在 -24 dBFS 时 122.4/124.9 dB、降到 -44.9 dBFS 时 130.0/131.0 dB）。
+//! 用户要求「不许超过 80 dB SPL」，并明确 D-050：**不能预测声压，要用闭环从低电平往上调**。
+//!
+//! 所以 `inputs.target_spl_db` 给了就走闭环（决策全部在 [`super::level_search`]，本模块只编排）：
+//!
+//! 1. **起始电平 = [`LevelSearchConfig::min_level_dbfs`]（默认 -60 dBFS）**，不是"预测"出来的。
+//!    真机实测链路上第一轮是 57 / 70 / 77.9 dB SPL（前置/顶置/低音炮），**全部低于 80 dB 目标**。
+//!    任务书里写的 `clamp(target_spl_db - 20.0, -60, -1)` 是量纲错的（target 是 dB SPL、电平是
+//!    dBFS）：按字面算恒得 -1 dBFS = 允许的最高电平，真机第一轮就是 116–136 dB SPL，正是 D-050
+//!    要禁止的「先放一声大的」。起点不用任何链路增益预测 ⇒ 任何链路都不可能在第一轮被推响。
+//! 2. **每轮探针**：用 `probe.seconds`（默认 1 s，0.25..=5）与 `probe.repeats`（默认 1，1..=8）
+//!    的**短扫频** + 当前逐通道电平 + 逐通道带限跑一次 worker，产物落在 **job 目录**的
+//!    `probe/round-<N>/` 子目录（**不进工程 measurement 索引**：探针不是测量数据，不能进
+//!    求解输入）。读每份采集 WAV 的峰值 → SPL = `spl_from_dbfs(peak_dbfs, UMIK_SENS_FACTOR_DB)`
+//!    （dBFS + 112.2 - 0.011，与分析侧 `spl_peak_db` 同一份常数）→ 交给
+//!    [`next_round`] 决定下一轮电平。
+//! 3. **收敛后**才用**收敛后的逐通道电平**跑正式测量（`--sweep-seconds`/`--repeats` 都不传 =
+//!    worker 缺省的 5 s × 3 遍），产物进工程索引与 manifest；索引里每个 capture 自带
+//!    `level_dbfs`（T371），所以"这个采集是用多少 dBFS 测的"有唯一答案。
+//! 4. **失败语义**：`Exhausted`/`Impossible` → job failed，`error.code` 用
+//!    [`super::level_search`] 的稳定码，`error.message` 带**每一轮**的实测 SPL 与电平；
+//!    `Invalid`（配置非法）→ [`E_LEVEL_SEARCH_INVALID`]。**绝不**拿最后一轮电平当收敛结果继续
+//!    测（终态轮根本不给下一轮电平，见 `RoundStatus::is_terminal`）。
+//! 5. **可观测**：job 目录里写 `level-search.json`（schema `LEVEL_SEARCH_SCHEMA`），
+//!    `report.json` 的 `level_search` 段就是它（每轮每通道的实测 SPL + 本轮耗时 +
+//!    状态 + 下一轮电平），收敛/失败都能看到全过程；没走闭环的 job 该段是 `null` 并给原因。
+//!
+//! **显式 `inputs.levels`**（逐通道 dBFS）给了就**完全不跑闭环**：直接用给定电平测一次
+//! （目标声压此时不参与，也不再搜索）。`inputs.bands`（逐通道带限）与闭环相互独立：
+//! 只给 bands 时行为与 T369 相同（带限扫频、电平走 `level_dbfs`/worker 缺省）。
+//!
+//! **时长安全**：每轮探针都会出声（默认每通道约 5.2 s：settle 1.2 + pre 1.5 + 1 s 扫频 +
+//! post 1.5 s），所以 [`validate`] 在**碰设备之前**按"通道数 × 轮数 × 每轮估算时长"核对
+//! [`MAX_PROBE_TOTAL_SECONDS`]，超出即失败（`E_MEASURE_INPUT`，不靠"跑一半被超时杀掉"）。
+//! 每轮实际耗时逐轮记进 `level_search.rounds[].elapsed_seconds`。
+//!
+//! **采集不到声音就不许往上加**：探针峰值低于 [`PROBE_SILENCE_PEAK_DBFS`] 时按
+//! [`E_LEVEL_SEARCH_IMPOSSIBLE`] 失败（麦克风/路由/静音断了），绝不把"没测到"当成
+//! "还差 20 dB"去抬电平——那会在真机上把电平推到上限。
+//!
 //! # RT 线程边界
 //!
 //! 本模块只在 job 的非实时 stage 线程里跑（shell out 在适配器里、写盘/哈希/JSON 在这里），
@@ -85,7 +129,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -93,7 +137,17 @@ use serde_json::{json, Value};
 use khaen_calibration::job::{
     sha256_hex, ArtifactKind, CalibrationJobBackend, JobStage, StageCtx, StageFailure,
 };
+// T372b：dBFS -> dB SPL 的唯一口径（与 analysis 的 spl_peak_db / measure-tool 的平均口径同一份常数）。
+use khaen_calibration::measure::{spl_from_dbfs, UMIK_SENS_FACTOR_DB};
+// T372b：探针采集 WAV 只在这里读峰值（不重做 IR/质量门；那是分析侧的活）。
+use khaen_calibration::wav::parse_wav;
 
+use super::level_search::{
+    next_round, LevelProbe, LevelSearchConfig, LevelSearchError, RoundStatus,
+    DEFAULT_MAX_LEVEL_DBFS, DEFAULT_MIN_LEVEL_DBFS, DEFAULT_TOLERANCE_DB,
+    E_LEVEL_SEARCH_IMPOSSIBLE, E_LEVEL_SEARCH_INVALID, E_LEVEL_SEARCH_NOT_CONVERGED,
+    MAX_TARGET_SPL_DB, MIN_TARGET_SPL_DB,
+};
 use super::measure_tool::{
     read_tool_receipt, MeasureRequest, MeasureTool, MeasuredCapture, TOOL_RECEIPT_FILE,
 };
@@ -150,8 +204,637 @@ pub const MAX_TOOL_RECEIPTS: usize = 32;
 /// 索引里 `merged_from_jobs` 最多列出的 job 数（超出丢最旧）。
 pub const MAX_MERGED_JOBS: usize = 32;
 
+// ---------------------------------------------------------------------------
+// T372b：按目标声压的闭环逐通道配平（D-050）
+// ---------------------------------------------------------------------------
+
+/// 稳定错误码（REST 400 侧，写在 `error.message` 首段）：`levels`/`bands` 的通道不是本次
+/// `channels` 的子集。`CalibrationError.code` 是固定枚举（`invalid_request`），所以稳定码
+/// 与字段名（`details.field`）一起才构成完整契约，见 docs/API.md §7.2.1。
+pub const E_MEASURE_CHANNEL: &str = "E_MEASURE_CHANNEL";
+
+/// job 目录内的电平搜索过程记录（`report.json` 的 `level_search` 段就是这份 JSON）。
+pub const LEVEL_SEARCH_ARTIFACT: &str = "level-search.json";
+/// 电平搜索记录 schema。
+pub const LEVEL_SEARCH_SCHEMA: &str = "khaen-calibration-measure-level-search/v1";
+/// 探针产物的子目录（job 的 artifacts 目录下；**不进**工程 measurement 索引）。
+pub const PROBE_SUBDIR: &str = "probe";
+/// 探针单遍扫频时长默认值（秒）：短扫频只为读电平，不用于求解。
+pub const DEFAULT_PROBE_SECONDS: f64 = 1.0;
+/// 探针单遍扫频时长下限（秒）。
+pub const MIN_PROBE_SECONDS: f64 = 0.25;
+/// 探针单遍扫频时长上限（秒）。
+pub const MAX_PROBE_SECONDS: f64 = 5.0;
+/// 探针重复遍数默认值（1 遍就够读峰值；正式测量仍是 3 遍）。
+pub const DEFAULT_PROBE_REPEATS: u32 = 1;
+/// 探针重复遍数下限。
+pub const MIN_PROBE_REPEATS: u32 = 1;
+/// 探针重复遍数上限。
+pub const MAX_PROBE_REPEATS: u32 = 8;
+/// 逐通道带限下限（Hz；与 worker 的 `--channel-band` 口径一致）。
+pub const MIN_BAND_HZ: f64 = 20.0;
+/// 逐通道带限上限（Hz）。
+pub const MAX_BAND_HZ: f64 = 20_000.0;
+/// 正式测量沿用的 worker 缺省单遍时长（秒）：daemon **不覆盖**，只用于预算估算与文档口径。
+pub const FORMAL_SWEEP_SECONDS: f64 = 5.0;
+/// 正式测量沿用的 worker 缺省重复遍数。
+pub const FORMAL_REPEATS: u32 = 3;
+/// 每通道每轮的固定开销（秒）：设备 settle 1.2 + pre 1.5 + post 1.5 + 重复间隔，向上取整到 6。
+pub const PROBE_CHANNEL_OVERHEAD_SECONDS: f64 = 6.0;
+/// 探针阶段总时长预算（秒）：超出就在**碰设备之前**失败，不靠 job 超时把一轮扫频打断。
+pub const MAX_PROBE_TOTAL_SECONDS: f64 = 600.0;
+/// 闭环单轮最大修正步长（dB）：`step = clamp(实测误差, ±max_step)`，从下往上时永远不会越过目标。
+pub const LEVEL_SEARCH_MAX_STEP_DB: f64 = 12.0;
+/// 闭环最多探针轮数（用满仍不收敛 = `E_LEVEL_SEARCH_NOT_CONVERGED`）。
+pub const LEVEL_SEARCH_MAX_ROUNDS: u32 = 6;
+/// 探针采集峰值的"没声音"下限（dBFS）：低于它判 `E_LEVEL_SEARCH_IMPOSSIBLE`——绝不把"没测到"
+/// 当成"还差多少 dB"去抬电平（麦克风/路由断了会被推到上限）。
+pub const PROBE_SILENCE_PEAK_DBFS: f64 = -70.0;
+
+/// 一条逐通道驱动电平（`inputs.levels[]`，T372b）。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MeasureChannelLevel {
+    /// 输出通道号。
+    pub channel: u32,
+    /// 该通道驱动电平（dBFS）。
+    pub level_dbfs: f64,
+}
+
+/// 一条逐通道带限（`inputs.bands[]`，T372b；对应 worker 的 `--channel-band`，T369）。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MeasureChannelBand {
+    /// 输出通道号。
+    pub channel: u32,
+    /// 扫频下界（Hz）。
+    pub start_hz: f64,
+    /// 扫频上界（Hz）。
+    pub end_hz: f64,
+}
+
+/// 探针扫频形状（`inputs.probe`，T372b）。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MeasureProbeSpec {
+    /// 单遍扫频时长（秒；默认 1.0，允许 0.25..=5）。
+    pub seconds: f64,
+    /// 重复遍数（默认 1，允许 1..=8）。
+    pub repeats: u32,
+}
+
+impl Default for MeasureProbeSpec {
+    fn default() -> Self {
+        Self {
+            seconds: DEFAULT_PROBE_SECONDS,
+            repeats: DEFAULT_PROBE_REPEATS,
+        }
+    }
+}
+
+impl MeasureProbeSpec {
+    /// 校验探针形状：非有限/越界一律 `(字段, E_LEVEL_SEARCH_INVALID 原因)`。
+    fn validate(&self) -> Result<(), (String, String)> {
+        if !self.seconds.is_finite()
+            || !(MIN_PROBE_SECONDS..=MAX_PROBE_SECONDS).contains(&self.seconds)
+        {
+            return Err((
+                "inputs.probe.seconds".to_string(),
+                format!(
+                    "{E_LEVEL_SEARCH_INVALID}: inputs.probe.seconds must be a finite number in [{MIN_PROBE_SECONDS}, {MAX_PROBE_SECONDS}] (a short probe sweep), got {}",
+                    self.seconds
+                ),
+            ));
+        }
+        if !(MIN_PROBE_REPEATS..=MAX_PROBE_REPEATS).contains(&self.repeats) {
+            return Err((
+                "inputs.probe.repeats".to_string(),
+                format!(
+                    "{E_LEVEL_SEARCH_INVALID}: inputs.probe.repeats must be in [{MIN_PROBE_REPEATS}, {MAX_PROBE_REPEATS}], got {}",
+                    self.repeats
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// T372b 的输入集合（目标声压 / 显式逐通道电平 / 逐通道带限 / 探针形状）。
+///
+/// 生产上它由 [`MeasureJobInputs`] 的同名字段填充；单独成形是为了让"闭环编排 + 执行器注入"
+/// 能脱离 job 运行时单测（不碰设备、不出声）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MeasureLevelInputs {
+    /// 目标峰值声压（dB SPL；Some = 走闭环搜索）。
+    #[serde(default)]
+    pub target_spl_db: Option<f64>,
+    /// 显式的逐通道电平（Some = 不再搜索，直接用这些电平测一次）。
+    #[serde(default)]
+    pub levels: Option<Vec<MeasureChannelLevel>>,
+    /// 逐通道带限（与闭环相互独立）。
+    #[serde(default)]
+    pub bands: Option<Vec<MeasureChannelBand>>,
+    /// 探针扫频形状（只在闭环里用）。
+    #[serde(default)]
+    pub probe: Option<MeasureProbeSpec>,
+}
+
+impl MeasureLevelInputs {
+    /// 四个字段全空 = 与 T371 完全一致的行为（不闭环、不带限、不覆盖扫频形状）。
+    pub fn is_empty(&self) -> bool {
+        self.target_spl_db.is_none()
+            && self.levels.is_none()
+            && self.bands.is_none()
+            && self.probe.is_none()
+    }
+
+    /// 探针形状（缺省 = 短扫频 1 s × 1 遍）。
+    pub fn probe_spec(&self) -> MeasureProbeSpec {
+        self.probe.unwrap_or_default()
+    }
+
+    /// 显式逐通道电平（`(channel, dBFS)`，按通道号升序）。
+    pub fn explicit_levels(&self) -> Option<Vec<(u32, f64)>> {
+        let levels = self.levels.as_ref()?;
+        let mut pairs: Vec<(u32, f64)> = levels
+            .iter()
+            .map(|entry| (entry.channel, entry.level_dbfs))
+            .collect();
+        pairs.sort_by_key(|(channel, _)| *channel);
+        Some(pairs)
+    }
+
+    /// 逐通道带限（`(channel, start_hz, end_hz)`，按通道号升序）。
+    pub fn channel_bands(&self) -> Vec<(u32, f64, f64)> {
+        let mut bands: Vec<(u32, f64, f64)> = self
+            .bands
+            .as_ref()
+            .map(|bands| {
+                bands
+                    .iter()
+                    .map(|entry| (entry.channel, entry.start_hz, entry.end_hz))
+                    .collect()
+            })
+            .unwrap_or_default();
+        bands.sort_by_key(|(channel, _, _)| *channel);
+        bands
+    }
+
+    /// 是否走闭环：给了目标声压、且没有给显式电平（显式电平优先，不再搜索）。
+    pub fn wants_closed_loop(&self) -> bool {
+        self.target_spl_db.is_some() && self.levels.is_none()
+    }
+}
+
+/// 本轮 job 的驱动计划（正式测量用：逐通道电平 + 逐通道带限 + 扫频形状）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MeasureLevelPlan {
+    /// 逐通道驱动电平（空 = 不传 `--channel-level-dbfs`）。
+    pub channel_levels: Vec<(u32, f64)>,
+    /// 逐通道带限（空 = 不传 `--channel-band`）。
+    pub channel_bands: Vec<(u32, f64, f64)>,
+    /// 单遍扫频时长（None = worker 缺省 5 s = 正式测量口径）。
+    pub sweep_seconds: Option<f64>,
+    /// 重复遍数（None = worker 缺省 3 遍 = 正式测量口径）。
+    pub repeats: Option<u32>,
+}
+
+/// 本 job 的驱动计划决定（**纯函数**：显式 `levels` > 目标声压闭环 > T371 行为）。
+#[derive(Clone, Debug, PartialEq)]
+pub enum LevelPlanDecision {
+    /// 显式逐通道电平：不跑闭环，只跑一次正式测量。
+    Explicit(Vec<(u32, f64)>),
+    /// 按目标声压闭环搜索（必须有显式通道列表，校验期已保证）。
+    ClosedLoop {
+        /// 目标峰值声压（dB SPL）。
+        target_spl_db: f64,
+        /// 要配平的通道。
+        channels: Vec<u32>,
+    },
+    /// 两个都没给：T371 行为（电平取 `level_dbfs` / worker 缺省，不覆盖扫频形状）。
+    Plain,
+}
+
+/// 驱动计划的决定（纯函数；生产执行在 [`MeasureJobBackend::level_plan`]）。
+///
+/// 显式 `levels` 与 `target_spl_db` 同时给时**电平优先**：闭环一次都不跑（用户已经把每一路
+/// 电平定死了，再搜索就是覆盖用户的决定）。
+pub fn level_plan_decision(
+    level_inputs: &MeasureLevelInputs,
+    channels: Option<&[u32]>,
+) -> LevelPlanDecision {
+    if let Some(levels) = level_inputs.explicit_levels() {
+        return LevelPlanDecision::Explicit(levels);
+    }
+    match level_inputs.target_spl_db {
+        Some(target_spl_db) => LevelPlanDecision::ClosedLoop {
+            target_spl_db,
+            channels: channels.unwrap_or_default().to_vec(),
+        },
+        None => LevelPlanDecision::Plain,
+    }
+}
+
+/// 一轮探针的执行计划（交给可注入的执行器）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProbeRoundPlan {
+    /// 轮次（从 1 开始）。
+    pub round: u32,
+    /// 本轮每通道驱动电平（首轮 = 起始电平）。
+    pub channel_levels: Vec<(u32, f64)>,
+    /// 逐通道带限（与正式测量同一条，探针才代表被测的那段频率）。
+    pub channel_bands: Vec<(u32, f64, f64)>,
+    /// 单遍扫频时长（秒）。
+    pub seconds: f64,
+    /// 重复遍数。
+    pub repeats: u32,
+}
+
+impl ProbeRoundPlan {
+    /// 某通道本轮实际用的电平（用于填 `LevelProbe::level_dbfs`；找不到给起始电平）。
+    pub fn level_for(&self, channel: u32, fallback_dbfs: f64) -> f64 {
+        self.channel_levels
+            .iter()
+            .find(|(planned, _)| *planned == channel)
+            .map(|(_, level)| *level)
+            .unwrap_or(fallback_dbfs)
+    }
+}
+
+/// 一轮探针的实测结果：每通道实测峰值 SPL + 这一轮**真实耗时**（秒）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProbeRoundResult {
+    /// 本轮每通道实测（`LevelProbe`：通道 / 实际电平 / 实测峰值 SPL）。
+    pub probes: Vec<LevelProbe>,
+    /// 本轮 worker 实际耗时（秒；含设备 settle，是"这一轮出了多久声"的真实账）。
+    pub elapsed_seconds: f64,
+}
+
+/// 逐轮记录（`level_search.rounds[]`）：本轮实测 + 状态 + 下一轮电平 + 耗时 + 稳定码/原因。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LevelSearchRound {
+    /// 轮次（从 1 开始）。
+    pub round: u32,
+    /// 本轮每通道实测（通道 / 实际电平 / 实测峰值 SPL）。
+    pub probes: Vec<LevelProbe>,
+    /// 本轮判决状态。
+    pub status: RoundStatus,
+    /// 下一轮每通道电平（终态轮为空）。
+    pub next_levels: Vec<(u32, f64)>,
+    /// 本轮 worker 实际耗时（秒）。
+    pub elapsed_seconds: f64,
+    /// 稳定错误码（`RoundStatus::code()`；Continue/Converged 为 None）。
+    pub code: Option<String>,
+    /// 非收敛终态的人读原因（带实测值与差多少 dB）。
+    pub reason: Option<String>,
+}
+
+/// 一次闭环电平搜索的全过程（= `report.json` 的 `level_search` 段 = `level-search.json`）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LevelSearchRun {
+    /// 目标峰值声压（dB SPL）。
+    pub target_spl_db: f64,
+    /// 收敛容差（dB）。
+    pub tolerance_db: f64,
+    /// 起始驱动电平（dBFS；= 允许的最低驱动电平，不是声压预测）。
+    pub start_level_dbfs: f64,
+    /// 单轮最大修正步长（dB）。
+    pub max_step_db: f64,
+    /// 最多探针轮数。
+    pub max_rounds: u32,
+    /// 探针扫频形状。
+    pub probe: MeasureProbeSpec,
+    /// 逐轮记录（含失败那一轮；**每一轮**都在）。
+    pub rounds: Vec<LevelSearchRound>,
+    /// 收敛后的逐通道电平（收敛时才有；失败时为空，绝不用最后一轮冒充）。
+    pub final_levels: Vec<(u32, f64)>,
+    /// 是否收敛。
+    pub converged: bool,
+    /// 探针阶段总耗时（秒；逐轮之和）。
+    pub total_elapsed_seconds: f64,
+}
+
+/// 逐通道电平的 JSON 形状：`[{channel, level_dbfs}]`。
+fn level_pairs_json(levels: &[(u32, f64)]) -> Value {
+    Value::Array(
+        levels
+            .iter()
+            .map(|(channel, level_dbfs)| json!({"channel": channel, "level_dbfs": level_dbfs}))
+            .collect(),
+    )
+}
+
+impl LevelSearchRun {
+    /// `report.json` / `level-search.json` 的 JSON 形状（逐轮每通道实测 SPL 与耗时都在里面）。
+    pub fn to_json(&self) -> Value {
+        let rounds: Vec<Value> = self
+            .rounds
+            .iter()
+            .map(|round| {
+                json!({
+                    "round": round.round,
+                    "probes": round.probes,
+                    "status": round.status,
+                    "next_levels": level_pairs_json(&round.next_levels),
+                    "elapsed_seconds": round.elapsed_seconds,
+                    "code": round.code,
+                    "reason": round.reason,
+                })
+            })
+            .collect();
+        json!({
+            "target_spl_db": self.target_spl_db,
+            "tolerance_db": self.tolerance_db,
+            "start_level_dbfs": self.start_level_dbfs,
+            "max_step_db": self.max_step_db,
+            "max_rounds": self.max_rounds,
+            "probe": {
+                "seconds": self.probe.seconds,
+                "repeats": self.probe.repeats,
+            },
+            "rounds": rounds,
+            "final_levels": level_pairs_json(&self.final_levels),
+            "converged": self.converged,
+            "total_elapsed_seconds": self.total_elapsed_seconds,
+        })
+    }
+
+    /// 人读的"每一轮到底测到了什么"（进 job 失败消息：绝不静默用最后一轮）。
+    pub fn rounds_summary(&self) -> String {
+        self.rounds
+            .iter()
+            .map(|round| {
+                let probes: Vec<String> = round
+                    .probes
+                    .iter()
+                    .map(|probe| {
+                        let delta = self.target_spl_db - probe.spl_peak_db;
+                        format!(
+                            "ch{} {:.1} dBFS -> {:.1} dB SPL ({delta:+.1} dB)",
+                            probe.channel, probe.level_dbfs, probe.spl_peak_db
+                        )
+                    })
+                    .collect();
+                format!(
+                    "round {} [{}] {:.1} s: {}",
+                    round.round,
+                    round.status.as_str(),
+                    round.elapsed_seconds,
+                    probes.join("; ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+}
+
+/// 闭环搜索的结果：全过程（含失败时的每一轮）与失败原因（None = 收敛）。
+///
+/// 失败也返回全过程，是为了让调用方先把证据（`level-search.json`）落盘再报错——
+/// 否则真机上"没收敛"只剩一行错误信息，每一轮测到多少 dB SPL 全丢了。
+#[derive(Clone, Debug, PartialEq)]
+pub struct LevelSearchOutcome {
+    /// 全过程（每轮实测 + 耗时）。
+    pub run: LevelSearchRun,
+    /// 失败原因（None = 收敛）。
+    pub failure: Option<StageFailure>,
+}
+
+/// 闭环电平搜索的编排（**纯逻辑 + 可注入执行器**：不碰设备、不读文件、不成声）。
+///
+/// `probe` 是唯一接缝：生产实现跑一次 worker 并读回实测 SPL
+/// （[`probe_round`]），测试用闭包按「每 dB 电平 = 每 dB SPL」的线性/压缩链路给出实测值。
+/// `on_round` 每轮结束后调用（报进度 + 检查取消）。
+///
+/// 决策全部在 [`next_round`]：本函数只负责"起始电平 -> 打一轮 -> 读实测 -> 问下一轮"，
+/// 不解释、不兜底、不把失败轮当结果。
+pub fn run_level_search<P, R>(
+    config: &LevelSearchConfig,
+    channels: &[u32],
+    bands: &[(u32, f64, f64)],
+    probe_spec: MeasureProbeSpec,
+    mut probe: P,
+    mut on_round: R,
+) -> LevelSearchOutcome
+where
+    P: FnMut(&ProbeRoundPlan) -> Result<ProbeRoundResult, StageFailure>,
+    R: FnMut(&LevelSearchRound) -> Result<(), StageFailure>,
+{
+    let start_level_dbfs = config.start_level_dbfs();
+    let mut rounds: Vec<LevelSearchRound> = Vec::new();
+    let mut total_elapsed_seconds = 0.0f64;
+    // 首轮电平按通道号排序：下一轮由 next_round 给出（它本来就按通道升序），这样每轮的计划与
+    // 报告顺序稳定，计划里的通道集合与回执里的通道集合可以直接比。
+    let mut levels = config.initial_levels(channels);
+    levels.sort_by_key(|(channel, _)| *channel);
+
+    // 配置非法是"调用方给错"：没有一轮实测可跑，直接带着空过程返回。
+    let finish_invalid = |message: LevelSearchError| LevelSearchOutcome {
+        run: LevelSearchRun {
+            target_spl_db: config.target_spl_db,
+            tolerance_db: config.tolerance_db,
+            start_level_dbfs,
+            max_step_db: config.max_step_db,
+            max_rounds: config.max_rounds,
+            probe: probe_spec,
+            rounds: Vec::new(),
+            final_levels: Vec::new(),
+            converged: false,
+            total_elapsed_seconds: 0.0,
+        },
+        failure: Some(StageFailure::failed(
+            E_LEVEL_SEARCH_INVALID,
+            format!(
+                "level search configuration rejected (field {:?}): {}",
+                message.field(),
+                message.message()
+            ),
+        )),
+    };
+    let config_error = config.validate().err();
+    if let Some(error) = config_error {
+        return finish_invalid(error);
+    }
+    if channels.is_empty() {
+        return finish_invalid(LevelSearchError::new(
+            E_LEVEL_SEARCH_INVALID,
+            Some("channels"),
+            "闭环电平搜索必须先知道要配平哪些通道（inputs.channels 为空）",
+        ));
+    }
+
+    for round in 1..=config.max_rounds {
+        let plan = ProbeRoundPlan {
+            round,
+            channel_levels: levels.clone(),
+            channel_bands: bands.to_vec(),
+            seconds: probe_spec.seconds,
+            repeats: probe_spec.repeats,
+        };
+        let measured = match probe(&plan) {
+            Ok(measured) => measured,
+            Err(failure) => {
+                return LevelSearchOutcome {
+                    run: LevelSearchRun {
+                        target_spl_db: config.target_spl_db,
+                        tolerance_db: config.tolerance_db,
+                        start_level_dbfs,
+                        max_step_db: config.max_step_db,
+                        max_rounds: config.max_rounds,
+                        probe: probe_spec,
+                        rounds,
+                        final_levels: Vec::new(),
+                        converged: false,
+                        total_elapsed_seconds,
+                    },
+                    failure: Some(failure),
+                };
+            }
+        };
+        total_elapsed_seconds += measured.elapsed_seconds;
+        let run_so_far =
+            |rounds: Vec<LevelSearchRound>, final_levels: Vec<(u32, f64)>, converged| {
+                LevelSearchRun {
+                    target_spl_db: config.target_spl_db,
+                    tolerance_db: config.tolerance_db,
+                    start_level_dbfs,
+                    max_step_db: config.max_step_db,
+                    max_rounds: config.max_rounds,
+                    probe: probe_spec,
+                    rounds,
+                    final_levels,
+                    converged,
+                    total_elapsed_seconds,
+                }
+            };
+        let outcome = match next_round(config, round, &levels, &measured.probes) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // 配置在循环前已经校验过，这里只可能是"调用方给错"（防御性）：保留已经跑过的
+                // 轮次作为证据，绝不把它们的实测值丢掉。
+                return LevelSearchOutcome {
+                    run: run_so_far(rounds, Vec::new(), false),
+                    failure: Some(StageFailure::failed(
+                        E_LEVEL_SEARCH_INVALID,
+                        format!(
+                            "level search round {round} rejected the levels/probes it was given (field {:?}): {}; the rounds that already ran are kept in the evidence",
+                            error.field(),
+                            error.message()
+                        ),
+                    )),
+                };
+            }
+        };
+        let entry = LevelSearchRound {
+            round,
+            probes: outcome.probes.clone(),
+            status: outcome.status,
+            next_levels: outcome.next_levels.clone().unwrap_or_default(),
+            elapsed_seconds: measured.elapsed_seconds,
+            code: outcome.code.clone(),
+            reason: outcome.reason.clone(),
+        };
+        if let Err(failure) = on_round(&entry) {
+            let mut all = rounds.clone();
+            all.push(entry);
+            return LevelSearchOutcome {
+                run: run_so_far(all, Vec::new(), false),
+                failure: Some(failure),
+            };
+        }
+        rounds.push(entry);
+        match outcome.status {
+            RoundStatus::Continue => {
+                // Continue 必有下一轮电平（终态轮才不给）；缺了就按"不可能"处理，不猜。
+                let Some(next) = outcome.next_levels.clone() else {
+                    return LevelSearchOutcome {
+                        run: run_so_far(rounds, Vec::new(), false),
+                        failure: Some(StageFailure::failed(
+                            E_LEVEL_SEARCH_IMPOSSIBLE,
+                            format!(
+                                "level search round {round} is marked continue but carries no next levels: refusing to guess the next drive levels"
+                            ),
+                        )),
+                    };
+                };
+                levels = next;
+            }
+            RoundStatus::Converged => {
+                return LevelSearchOutcome {
+                    run: run_so_far(rounds, levels.clone(), true),
+                    failure: None,
+                };
+            }
+            RoundStatus::Exhausted | RoundStatus::Impossible => {
+                let failure = level_search_failure(config, &rounds);
+                return LevelSearchOutcome {
+                    run: run_so_far(rounds, Vec::new(), false),
+                    failure: Some(failure),
+                };
+            }
+        }
+    }
+    // 防御性兜底：max_rounds 轮都跑完还没终态（next_round 在第 max_rounds 轮必给 Exhausted，
+    // 所以正常走不到这里）。绝不返回"已收敛"。
+    LevelSearchOutcome {
+        run: LevelSearchRun {
+            target_spl_db: config.target_spl_db,
+            tolerance_db: config.tolerance_db,
+            start_level_dbfs,
+            max_step_db: config.max_step_db,
+            max_rounds: config.max_rounds,
+            probe: probe_spec,
+            rounds,
+            final_levels: Vec::new(),
+            converged: false,
+            total_elapsed_seconds,
+        },
+        failure: Some(StageFailure::failed(
+            E_LEVEL_SEARCH_NOT_CONVERGED,
+            format!(
+                "level search ran {} round(s) without reaching a terminal round: the search never reports convergence without a measured round inside the tolerance",
+                config.max_rounds
+            ),
+        )),
+    }
+}
+
+/// 非收敛终态 -> job 失败（稳定码 + **每一轮**实测值与耗时；绝不静默用最后一轮）。
+fn level_search_failure(config: &LevelSearchConfig, rounds: &[LevelSearchRound]) -> StageFailure {
+    let code = rounds
+        .last()
+        .and_then(|round| round.code.clone())
+        .unwrap_or_else(|| E_LEVEL_SEARCH_NOT_CONVERGED.to_string());
+    let reason = rounds
+        .last()
+        .and_then(|round| round.reason.clone())
+        .unwrap_or_else(|| "level search ended without a converged round".to_string());
+    let run = LevelSearchRun {
+        target_spl_db: config.target_spl_db,
+        tolerance_db: config.tolerance_db,
+        start_level_dbfs: config.start_level_dbfs(),
+        max_step_db: config.max_step_db,
+        max_rounds: config.max_rounds,
+        probe: MeasureProbeSpec::default(),
+        rounds: rounds.to_vec(),
+        final_levels: Vec::new(),
+        converged: false,
+        total_elapsed_seconds: rounds.iter().map(|round| round.elapsed_seconds).sum(),
+    };
+    StageFailure::failed(
+        code,
+        format!(
+            "closed-loop level search for target {:.1} dB SPL did not converge: {}; every probed round (target {:.1}±{:.1} dB SPL, max {} rounds): {}",
+            config.target_spl_db,
+            reason,
+            config.target_spl_db,
+            config.tolerance_db,
+            config.max_rounds,
+            run.rounds_summary()
+        ),
+    )
+}
+
 /// measure-only job 的输入（REST：`inputs`；不读任何上传录音、也不碰 rt-host 会话）。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MeasureJobInputs {
     /// 工程 id（None = 配置的默认工程）。
     #[serde(default)]
@@ -165,6 +848,32 @@ pub struct MeasureJobInputs {
     /// 采样率（Hz；None = 工具自己的默认配置）。
     #[serde(default)]
     pub sample_rate_hz: Option<u32>,
+    /// 目标峰值声压（dB SPL；T372b：Some = 走闭环逐通道配平，允许 60..=95）。
+    #[serde(default)]
+    pub target_spl_db: Option<f64>,
+    /// 显式的逐通道驱动电平（T372b：Some = 不再搜索，直接用这些电平测一次）。
+    #[serde(default)]
+    pub levels: Option<Vec<MeasureChannelLevel>>,
+    /// 逐通道带限（T372b：与闭环相互独立；None = 全带宽 20 Hz–20 kHz）。
+    #[serde(default)]
+    pub bands: Option<Vec<MeasureChannelBand>>,
+    /// 探针扫频形状（T372b：只在闭环里用；None = 短扫频 1 s × 1 遍）。
+    #[serde(default)]
+    pub probe: Option<MeasureProbeSpec>,
+}
+
+impl MeasureJobInputs {
+    /// T372b 的四个新输入（目标声压 / 显式逐通道电平 / 逐通道带限 / 探针形状）。
+    ///
+    /// 四个都不给 = 空集合 = 与 T371 **逐字一致**的行为（不闭环、不带限、不覆盖扫频形状）。
+    pub fn level_inputs(&self) -> MeasureLevelInputs {
+        MeasureLevelInputs {
+            target_spl_db: self.target_spl_db,
+            levels: self.levels.clone(),
+            bands: self.bands.clone(),
+            probe: self.probe,
+        }
+    }
 }
 
 /// measure-only job 的配置（工程根 + 默认工程 + 工具适配器 + MicProfile 存储）。
@@ -334,6 +1043,171 @@ pub fn validate_measure_inputs(inputs: &MeasureJobInputs) -> Result<(), (String,
             ));
         }
     }
+    // T372b：目标声压 / 显式逐通道电平 / 逐通道带限 / 探针形状。
+    validate_measure_level_inputs(inputs.channels.as_deref(), &inputs.level_inputs())
+}
+
+/// 探针阶段的总时长估算（秒）：通道数 × 轮数 ×（每通道固定开销 + 单遍时长 × 遍数）。
+///
+/// 保守上界（每通道按 6 s 固定开销算：settle 1.2 + pre 1.5 + post 1.5 + 重复间隔），
+/// 用来在**碰设备之前**判断整段探针能不能装进 [`MAX_PROBE_TOTAL_SECONDS`]。
+pub fn probe_budget_seconds(channel_count: usize, rounds: u32, probe: MeasureProbeSpec) -> f64 {
+    let per_channel = PROBE_CHANNEL_OVERHEAD_SECONDS + probe.seconds * f64::from(probe.repeats);
+    per_channel * channel_count as f64 * f64::from(rounds.max(1))
+}
+
+/// 校验 T372b 的四个新输入（`levels`/`bands` 的通道必须是本次 `channels` 的子集）。
+///
+/// 返回 `(字段, 稳定码 + 原因)`：稳定码写在 message 首段（`E_MEASURE_CHANNEL` /
+/// `E_LEVEL_SEARCH_INVALID`），`details.field` 由 REST 层带出——见 docs/API.md §7.2.1。
+pub fn validate_measure_level_inputs(
+    channels: Option<&[u32]>,
+    level_inputs: &MeasureLevelInputs,
+) -> Result<(), (String, String)> {
+    if level_inputs.is_empty() {
+        return Ok(());
+    }
+    // 空 channels 表示"worker 自己的缺省"，不是一个可校验的集合。
+    let channel_set = channels.filter(|channels| !channels.is_empty());
+
+    if let Some(target) = level_inputs.target_spl_db {
+        if !target.is_finite() || !(MIN_TARGET_SPL_DB..=MAX_TARGET_SPL_DB).contains(&target) {
+            return Err((
+                "inputs.target_spl_db".to_string(),
+                format!(
+                    "{E_LEVEL_SEARCH_INVALID}: inputs.target_spl_db must be a finite number in [{MIN_TARGET_SPL_DB}, {MAX_TARGET_SPL_DB}] dB SPL, got {target}"
+                ),
+            ));
+        }
+    }
+
+    // 闭环要按通道逐个配平：没有显式通道列表就没法给"每一路多少 dBFS"。
+    if level_inputs.wants_closed_loop() && channel_set.is_none() {
+        return Err((
+            "inputs.channels".to_string(),
+            format!(
+                "{E_MEASURE_CHANNEL}: inputs.channels is required when inputs.target_spl_db is given: the closed-loop balance drives every channel at its own level, so the channel list cannot fall back to the worker default"
+            ),
+        ));
+    }
+
+    if let Some(levels) = &level_inputs.levels {
+        if levels.is_empty() {
+            return Err((
+                "inputs.levels".to_string(),
+                "inputs.levels must not be empty when provided (omit it to let the daemon search levels)"
+                    .to_string(),
+            ));
+        }
+        let mut seen: Vec<u32> = Vec::with_capacity(levels.len());
+        for (index, entry) in levels.iter().enumerate() {
+            if !entry.level_dbfs.is_finite()
+                || !(RT_HOST_MIN_LEVEL_DBFS..=RT_HOST_MAX_LEVEL_DBFS).contains(&entry.level_dbfs)
+            {
+                return Err((
+                    format!("inputs.levels[{index}].level_dbfs"),
+                    format!(
+                        "{E_LEVEL_SEARCH_INVALID}: inputs.levels[{index}].level_dbfs must be a finite number in [{RT_HOST_MIN_LEVEL_DBFS}, {RT_HOST_MAX_LEVEL_DBFS}] dBFS, got {}",
+                        entry.level_dbfs
+                    ),
+                ));
+            }
+            if seen.contains(&entry.channel) {
+                return Err((
+                    "inputs.levels".to_string(),
+                    format!(
+                        "{E_MEASURE_CHANNEL}: inputs.levels names channel {} twice: one level per channel",
+                        entry.channel
+                    ),
+                ));
+            }
+            seen.push(entry.channel);
+        }
+        let Some(channels) = channel_set else {
+            return Err((
+                "inputs.channels".to_string(),
+                format!(
+                    "{E_MEASURE_CHANNEL}: inputs.channels is required when inputs.levels is given: levels must name a subset of the channels this job measures"
+                ),
+            ));
+        };
+        for entry in levels {
+            if !channels.contains(&entry.channel) {
+                return Err((
+                    "inputs.levels".to_string(),
+                    format!(
+                        "{E_MEASURE_CHANNEL}: inputs.levels names channel {} which is not in inputs.channels {channels:?}: a level can only be set for a channel this job actually measures",
+                        entry.channel
+                    ),
+                ));
+            }
+        }
+    }
+
+    if let Some(bands) = &level_inputs.bands {
+        if bands.is_empty() {
+            return Err((
+                "inputs.bands".to_string(),
+                "inputs.bands must not be empty when provided (omit it to sweep the full 20 Hz-20 kHz band)"
+                    .to_string(),
+            ));
+        }
+        let mut seen: Vec<u32> = Vec::with_capacity(bands.len());
+        for (index, entry) in bands.iter().enumerate() {
+            for (name, hz) in [("start_hz", entry.start_hz), ("end_hz", entry.end_hz)] {
+                if !hz.is_finite() || !(MIN_BAND_HZ..=MAX_BAND_HZ).contains(&hz) {
+                    return Err((
+                        format!("inputs.bands[{index}].{name}"),
+                        format!(
+                            "{E_LEVEL_SEARCH_INVALID}: inputs.bands[{index}].{name} must be a finite number in [{MIN_BAND_HZ}, {MAX_BAND_HZ}] Hz, got {hz}"
+                        ),
+                    ));
+                }
+            }
+            if entry.start_hz >= entry.end_hz {
+                return Err((
+                    format!("inputs.bands[{index}].start_hz"),
+                    format!(
+                        "{E_LEVEL_SEARCH_INVALID}: inputs.bands[{index}].start_hz ({}) must be strictly below inputs.bands[{index}].end_hz ({})",
+                        entry.start_hz, entry.end_hz
+                    ),
+                ));
+            }
+            if seen.contains(&entry.channel) {
+                return Err((
+                    "inputs.bands".to_string(),
+                    format!(
+                        "{E_MEASURE_CHANNEL}: inputs.bands names channel {} twice: one band per channel",
+                        entry.channel
+                    ),
+                ));
+            }
+            seen.push(entry.channel);
+        }
+        let Some(channels) = channel_set else {
+            return Err((
+                "inputs.channels".to_string(),
+                format!(
+                    "{E_MEASURE_CHANNEL}: inputs.channels is required when inputs.bands is given: bands must name a subset of the channels this job measures"
+                ),
+            ));
+        };
+        for entry in bands {
+            if !channels.contains(&entry.channel) {
+                return Err((
+                    "inputs.bands".to_string(),
+                    format!(
+                        "{E_MEASURE_CHANNEL}: inputs.bands names channel {} which is not in inputs.channels {channels:?}: a band can only be set for a channel this job actually measures",
+                        entry.channel
+                    ),
+                ));
+            }
+        }
+    }
+
+    if let Some(probe) = level_inputs.probe {
+        probe.validate()?;
+    }
     Ok(())
 }
 
@@ -341,12 +1215,37 @@ pub fn validate_measure_inputs(inputs: &MeasureJobInputs) -> Result<(), (String,
 pub struct MeasureJobBackend {
     config: MeasureJobConfig,
     inputs: MeasureJobInputs,
+    /// T372b：目标声压 / 显式逐通道电平 / 逐通道带限 / 探针形状（由 `inputs` 派生）。
+    level_inputs: MeasureLevelInputs,
 }
 
 impl MeasureJobBackend {
     /// 构造。
     pub fn new(config: MeasureJobConfig, inputs: MeasureJobInputs) -> Self {
-        Self { config, inputs }
+        let level_inputs = inputs.level_inputs();
+        Self {
+            config,
+            inputs,
+            level_inputs,
+        }
+    }
+
+    /// 构造并显式注入 T372b 的输入（测试/嵌入用：不经过 REST 也能跑完整闭环编排）。
+    pub fn with_level_inputs(
+        config: MeasureJobConfig,
+        inputs: MeasureJobInputs,
+        level_inputs: MeasureLevelInputs,
+    ) -> Self {
+        Self {
+            config,
+            inputs,
+            level_inputs,
+        }
+    }
+
+    /// 本 job 的 T372b 输入。
+    pub fn level_inputs(&self) -> &MeasureLevelInputs {
+        &self.level_inputs
     }
 
     /// 解析本 job 的工程 id（输入非法给稳定码）。
@@ -380,6 +1279,8 @@ impl MeasureJobBackend {
         validate_measure_inputs(&self.inputs).map_err(|(field, reason)| {
             StageFailure::failed(E_MEASURE_INPUT, format!("{field}: {reason}"))
         })?;
+        // T372b：闭环探针每一轮都会出声，总时长必须在**碰设备之前**核过预算。
+        self.validate_probe_budget()?;
         let project = self.project()?;
         let measurement_dir = self.measurement_dir(&project);
         fs::create_dir_all(&measurement_dir).map_err(|error| {
@@ -403,17 +1304,162 @@ impl MeasureJobBackend {
     ///
     /// - `capture_device`：已保存 MicProfile 的 `device`（读不到 = None，worker 用自己的缺省）；
     /// - `playback_device`：daemon 自己的 `KHAEN_ALSA_DEVICE`（未设置 = None）。
-    fn measure_request(&self, project: &str, measurement_dir: &Path) -> MeasureRequest {
+    fn measure_request(
+        &self,
+        project: &str,
+        measurement_dir: &Path,
+        plan: &MeasureLevelPlan,
+    ) -> MeasureRequest {
         MeasureRequest {
             project: project.to_string(),
             measurement_dir: measurement_dir.to_path_buf(),
             channels: self.inputs.channels.clone(),
-            level_dbfs: self.inputs.level_dbfs,
+            // 逐通道电平与全局电平不同时传：给了逐通道电平，全局值不再出现（worker 里两个口径
+            // 并存会让回执根键 level_dbfs 与逐采集的 level_dbfs 对不上）。
+            level_dbfs: if plan.channel_levels.is_empty() {
+                self.inputs.level_dbfs
+            } else {
+                None
+            },
             sample_rate_hz: self.inputs.sample_rate_hz,
             audible: true,
             playback_device: playback_device_from_env(),
             capture_device: self.config.capture_device(),
+            channel_levels: plan.channel_levels.clone(),
+            channel_bands: plan.channel_bands.clone(),
+            sweep_seconds: plan.sweep_seconds,
+            repeats: plan.repeats,
         }
+    }
+
+    /// T372b：探针阶段的总时长必须装进 [`MAX_PROBE_TOTAL_SECONDS`]。
+    ///
+    /// 在 `validate` 里算：**碰设备之前**失败，不让 job 超时把一轮扫频打断（被打断的扫频既
+    /// 不是测量也不是探针，还会在真机上留下一声半截扫频）。
+    fn validate_probe_budget(&self) -> Result<(), StageFailure> {
+        if !self.level_inputs.wants_closed_loop() {
+            return Ok(());
+        }
+        let channels = self.inputs.channels.clone().unwrap_or_default();
+        let probe = self.level_inputs.probe_spec();
+        let total = probe_budget_seconds(channels.len(), LEVEL_SEARCH_MAX_ROUNDS, probe);
+        if total > MAX_PROBE_TOTAL_SECONDS {
+            return Err(StageFailure::failed(
+                E_MEASURE_INPUT,
+                format!(
+                    "the closed-loop level search would run up to {LEVEL_SEARCH_MAX_ROUNDS} probe round(s) on {} channel(s) at {} s x {} repeat(s) plus {PROBE_CHANNEL_OVERHEAD_SECONDS} s of settling/muting per channel = {total:.0} s, above the {MAX_PROBE_TOTAL_SECONDS:.0} s probe budget; shrink inputs.channels or inputs.probe.seconds/repeats",
+                    channels.len(),
+                    probe.seconds,
+                    probe.repeats
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 本 job 的闭环搜索配置（T372b，D-050）。
+    ///
+    /// 起始电平 = [`LevelSearchConfig::min_level_dbfs`]（默认 -60 dBFS）：**不是**声压预测，
+    /// 而是"允许的最低驱动电平"。真机实测链路上第一轮是 57 / 70 / 77.9 dB SPL（前置/顶置/
+    /// 低音炮），全部低于 80 dB 目标；任何链路都不可能在第一轮被推响。
+    /// 步长上限 12 dB 且 `step = clamp(实测误差, ±max_step)`：从下往上时永远不越过目标。
+    fn level_search_config(&self, target_spl_db: f64) -> LevelSearchConfig {
+        LevelSearchConfig {
+            target_spl_db,
+            tolerance_db: DEFAULT_TOLERANCE_DB,
+            max_rounds: LEVEL_SEARCH_MAX_ROUNDS,
+            start_offset_db: DEFAULT_MIN_LEVEL_DBFS,
+            max_step_db: LEVEL_SEARCH_MAX_STEP_DB,
+            min_level_dbfs: DEFAULT_MIN_LEVEL_DBFS,
+            max_level_dbfs: DEFAULT_MAX_LEVEL_DBFS,
+        }
+    }
+
+    /// 决定本 job 的驱动计划（T372b）：**显式 levels > 闭环搜索 > 不覆盖（T371 行为）**。
+    ///
+    /// 闭环的全过程（每轮实测 SPL 与耗时）会先写进 job 目录的 `level-search.json`，
+    /// 失败时也写——真机上"没收敛"必须能看到每一轮到底测到多少 dB SPL。
+    fn level_plan(
+        &mut self,
+        ctx: &mut StageCtx<'_>,
+        project: &str,
+    ) -> Result<MeasureLevelPlan, StageFailure> {
+        let bands = self.level_inputs.channel_bands();
+        // 显式 levels > 闭环 > T371 行为（决策是纯函数，单测直接断言；这里只执行）。
+        let target_spl_db =
+            match level_plan_decision(&self.level_inputs, self.inputs.channels.as_deref()) {
+                // ① 显式逐通道电平：完全不跑闭环（只跑一次正式测量）。
+                LevelPlanDecision::Explicit(levels) => {
+                    return Ok(MeasureLevelPlan {
+                        channel_levels: levels,
+                        channel_bands: bands,
+                        sweep_seconds: None,
+                        repeats: None,
+                    })
+                }
+                // ② 都没给：T371 的行为（不传逐通道电平；带限照传）。
+                LevelPlanDecision::Plain => {
+                    return Ok(MeasureLevelPlan {
+                        channel_levels: Vec::new(),
+                        channel_bands: bands,
+                        sweep_seconds: None,
+                        repeats: None,
+                    })
+                }
+                LevelPlanDecision::ClosedLoop { target_spl_db, .. } => target_spl_db,
+            };
+
+        // ③ 闭环：从允许的最低驱动电平往上逼近目标声压。
+        let channels = self.inputs.channels.clone().unwrap_or_default();
+        let config = self.level_search_config(target_spl_db);
+        let probe_spec = self.level_inputs.probe_spec();
+        let probe_root = ctx.artifacts_dir().join(PROBE_SUBDIR);
+        let tool = self.config.tool.clone();
+        let capture_device = self.config.capture_device();
+        let playback_device = playback_device_from_env();
+        let context = ProbeContext {
+            tool: &tool,
+            probe_root: &probe_root,
+            project,
+            sample_rate_hz: self.inputs.sample_rate_hz,
+            playback_device: playback_device.as_deref(),
+            capture_device: capture_device.as_deref(),
+        };
+        let start_level_dbfs = config.start_level_dbfs();
+        let total_rounds = config.max_rounds.max(1);
+        let mut finished_rounds = 0u32;
+        let outcome = run_level_search(
+            &config,
+            &channels,
+            &bands,
+            probe_spec,
+            |round_plan| probe_round(&context, round_plan, start_level_dbfs),
+            |_round| {
+                finished_rounds = finished_rounds.saturating_add(1);
+                // 探针占 measure stage 的 5%..40%，正式测量接在后面。
+                let ratio = f64::from(finished_rounds) / f64::from(total_rounds);
+                ctx.report_progress((0.05 + 0.35 * ratio) as f32);
+                ctx.cancel_token().check()
+            },
+        );
+        // 证据先落盘（成功/失败都写；一个 job 只写一次，避免 E_ARTIFACT_IMMUTABLE）。
+        if let Ok(bytes) = serde_json::to_vec_pretty(&outcome.run.to_json()) {
+            let _ = ctx.write_artifact(
+                ArtifactKind::Other("measure_level_search".to_string()),
+                LEVEL_SEARCH_ARTIFACT,
+                &bytes,
+                LEVEL_SEARCH_SCHEMA,
+            );
+        }
+        if let Some(failure) = outcome.failure {
+            return Err(failure);
+        }
+        Ok(MeasureLevelPlan {
+            channel_levels: outcome.run.final_levels,
+            channel_bands: bands,
+            sweep_seconds: None,
+            repeats: None,
+        })
     }
 
     fn run_measurement(&mut self, ctx: &mut StageCtx<'_>) -> Result<(), StageFailure> {
@@ -430,10 +1476,14 @@ impl MeasureJobBackend {
                 ),
             )
         })?;
+        // T372b：先决定驱动计划（显式逐通道电平 / 目标声压闭环 / 都不给 = T371 行为）。
+        // 闭环的探针会出声，所以计划定完再检查一次取消（预算已在 validate 里核过）。
+        let plan = self.level_plan(ctx, &project)?;
+        ctx.cancel_token().check()?;
+        ctx.report_progress(0.5);
         // T366：设备显式传给 worker（采集以 MicProfile 为准、播放取 daemon 自己的
         // KHAEN_ALSA_DEVICE），不依赖 daemon 环境里恰好有 worker 需要的那两个缺省变量。
-        let request = self.measure_request(&project, &measurement_dir);
-        ctx.report_progress(0.1);
+        let request = self.measure_request(&project, &measurement_dir, &plan);
         // 工具执行在非实时线程（本 stage）；任何失败都如实进 job error（不伪造测量数据）。
         self.config.tool.measure(&request).map_err(|error| {
             StageFailure::failed(
@@ -600,6 +1650,8 @@ impl MeasureJobBackend {
         }
         ctx.report_progress(0.5);
         let (manifest_text, manifest_sha256) = verify_project_manifest(&project_dir)?;
+        // T372b：measure stage 写下的电平搜索证据（没走闭环时不存在 -> null + 原因）。
+        let level_search = read_level_search_artifact(&ctx.artifacts_dir());
         ctx.report_progress(0.7);
         let report = json!({
             "schema": MEASURE_REPORT_SCHEMA,
@@ -639,8 +1691,17 @@ impl MeasureJobBackend {
                 "reason": "no design/quality artifact exists for this job; IR extraction, quality gates and the FIR design are daemon-offline work that consumes these WAV files",
             },
             "applied": false,
+            // T372b：闭环逐通道配平的全过程（目标声压/容差/起始电平/每轮每通道实测 SPL 与耗时/
+            // 状态/下一轮电平/收敛电平/是否收敛）。没走闭环时是 null（原因见 level_search_note）。
+            "level_search": level_search.clone().unwrap_or(Value::Null),
+            "level_search_note": if level_search.is_some() {
+                "level_search records every probe round of the closed-loop per-channel drive balance (round -> per-channel measured SPL and elapsed seconds); the recorded captures were measured at final_levels"
+            } else {
+                "this job did not run the closed-loop level search: inputs.target_spl_db was not given (or explicit inputs.levels pinned every channel), so the drive levels come from inputs.level_dbfs / the worker default"
+            },
             "notes": [
                 "captured WAV files live in <project>/measurement/capture/ and are sealed by <project>/manifest.sha256 (sha256sum format)",
+                "probe WAV files of the closed-loop level search live in <job artifacts>/probe/round-<N>/ and are NOT part of the project measurement index: they only carry the measured level of each channel",
                 "every sha256 in this report was recomputed by the daemon from the bytes on disk and compared with the measurement index before the report was written",
                 "the job never touches the running data plane: applying a plan is a separate project stage that does not exist yet",
             ],
@@ -850,6 +1911,212 @@ fn capture_mismatch(capture: &MeasuredCapture, field: &str, actual: u64) -> Stag
             capture.path.display()
         ),
     )
+}
+
+// ---------------------------------------------------------------------------
+// T372b：探针（闭环电平搜索的一次测量）——worker 写进 job 目录，daemon 只读峰值
+// ---------------------------------------------------------------------------
+
+/// 一轮探针的执行上下文（真实实现只依赖这些；测试用闭包完全绕过它，不碰设备）。
+struct ProbeContext<'a> {
+    /// 测量工具适配器。
+    tool: &'a Arc<dyn MeasureTool>,
+    /// 探针产物根目录（job 的 artifacts 目录下的 `probe/`）。
+    probe_root: &'a Path,
+    /// 工程 id（写进回执；探针产物**不**落这个工程）。
+    project: &'a str,
+    /// 采样率（None = worker 缺省）。
+    sample_rate_hz: Option<u32>,
+    /// 播放设备（None = 不传，worker 用自己的缺省）。
+    playback_device: Option<&'a str>,
+    /// 采集设备（None = 不传，worker 用自己的缺省）。
+    capture_device: Option<&'a str>,
+}
+
+/// 跑一轮探针：worker 写进 `<job artifacts>/probe/round-<N>/`（**不进**工程 measurement 索引），
+/// daemon 读回每通道采集的峰值 SPL。
+///
+/// 与正式测量的差别只有两处：输出目录是 job 目录下的临时子目录、扫频是 `plan.seconds`/
+/// `plan.repeats` 的**短扫频**。设备、音频通路、UMIK 口径与正式测量完全同一条。
+fn probe_round(
+    context: &ProbeContext<'_>,
+    plan: &ProbeRoundPlan,
+    fallback_level_dbfs: f64,
+) -> Result<ProbeRoundResult, StageFailure> {
+    let round_dir = context.probe_root.join(format!("round-{}", plan.round));
+    fs::create_dir_all(&round_dir).map_err(|error| {
+        StageFailure::failed(
+            E_MEASURE_PROJECT,
+            format!(
+                "cannot create the probe round directory {}: {error}",
+                round_dir.display()
+            ),
+        )
+    })?;
+    let channels: Vec<u32> = plan
+        .channel_levels
+        .iter()
+        .map(|(channel, _)| *channel)
+        .collect();
+    let request = MeasureRequest {
+        project: context.project.to_string(),
+        measurement_dir: round_dir.clone(),
+        channels: Some(channels.clone()),
+        // 逐通道电平走 channel_levels；不给全局 level_dbfs（否则 worker 里两个电平口径并存）。
+        level_dbfs: None,
+        sample_rate_hz: context.sample_rate_hz,
+        audible: true,
+        playback_device: context.playback_device.map(str::to_string),
+        capture_device: context.capture_device.map(str::to_string),
+        channel_levels: plan.channel_levels.clone(),
+        channel_bands: plan.channel_bands.clone(),
+        sweep_seconds: Some(plan.seconds),
+        repeats: Some(plan.repeats),
+    };
+    let started = Instant::now();
+    context.tool.measure(&request).map_err(|error| {
+        StageFailure::failed(
+            error.code,
+            format!(
+                "probe round {} (short sweep {} s x {} repeats on {} channel(s)) failed: {}",
+                plan.round,
+                plan.seconds,
+                plan.repeats,
+                channels.len(),
+                error.message
+            ),
+        )
+    })?;
+    let elapsed_seconds = started.elapsed().as_secs_f64();
+    let receipt = read_tool_receipt(&round_dir)
+        .map_err(|error| StageFailure::failed(error.code, error.message))?;
+    let mut probes = Vec::with_capacity(receipt.captures.len());
+    let mut seen: Vec<u32> = Vec::with_capacity(receipt.captures.len());
+    for capture in &receipt.captures {
+        if seen.contains(&capture.channel) {
+            return Err(StageFailure::failed(
+                E_MEASURE_CAPTURE,
+                format!(
+                    "probe round {} reports channel {} twice: one capture per channel",
+                    plan.round, capture.channel
+                ),
+            ));
+        }
+        seen.push(capture.channel);
+        if !channels.contains(&capture.channel) {
+            return Err(StageFailure::failed(
+                E_MEASURE_CAPTURE,
+                format!(
+                    "probe round {} reports channel {} which was not asked for ({channels:?}): refusing to read a level this round did not drive",
+                    plan.round, capture.channel
+                ),
+            ));
+        }
+        let spl_peak_db = probe_capture_peak_spl(&round_dir, capture)?;
+        probes.push(LevelProbe {
+            channel: capture.channel,
+            level_dbfs: plan.level_for(capture.channel, fallback_level_dbfs),
+            spl_peak_db,
+        });
+    }
+    seen.sort_unstable();
+    if seen != channels {
+        return Err(StageFailure::failed(
+            E_MEASURE_CAPTURE,
+            format!(
+                "probe round {} captured channels {seen:?} but the round drove {channels:?}: a missing capture cannot be replaced by the previous level (that would report a SPL no round measured)",
+                plan.round
+            ),
+        ));
+    }
+    probes.sort_by_key(|probe| probe.channel);
+    Ok(ProbeRoundResult {
+        probes,
+        elapsed_seconds,
+    })
+}
+
+/// 一份探针采集的峰值声压（dB SPL）：与分析侧 `spl_peak_db` **完全同源**——
+/// 峰值 dBFS -> `spl_from_dbfs(peak_dbfs, UMIK_SENS_FACTOR_DB)`（即 dBFS + 112.2 - 0.011）。
+///
+/// 峰值低于 [`PROBE_SILENCE_PEAK_DBFS`] 时判 `E_LEVEL_SEARCH_IMPOSSIBLE`：链路没出声
+/// （麦克风/路由/静音断了）时"还差 20 dB"的结论会把电平一路推到上限，真机上就是越调越响。
+fn probe_capture_peak_spl(
+    round_dir: &Path,
+    capture: &MeasuredCapture,
+) -> Result<f64, StageFailure> {
+    let relative = capture.path.strip_prefix(round_dir).map_err(|_| {
+        StageFailure::failed(
+            E_MEASURE_CAPTURE,
+            format!(
+                "probe capture {} is outside the probe round directory {}: the daemon only reads the WAV the worker wrote into its requested output directory",
+                capture.path.display(),
+                round_dir.display()
+            ),
+        )
+    })?;
+    let mut normal = true;
+    for component in relative.components() {
+        if !matches!(component, Component::Normal(_)) {
+            normal = false;
+            break;
+        }
+    }
+    if !normal || relative.as_os_str().is_empty() {
+        return Err(StageFailure::failed(
+            E_MEASURE_CAPTURE,
+            format!(
+                "probe capture {} has a non-normal relative path: refusing to read a path that can escape the probe round directory",
+                capture.path.display()
+            ),
+        ));
+    }
+    let bytes = fs::read(&capture.path).map_err(|error| {
+        StageFailure::failed(
+            E_MEASURE_CAPTURE,
+            format!(
+                "probe capture {} cannot be read: {error}",
+                capture.path.display()
+            ),
+        )
+    })?;
+    let actual = sha256_hex(&bytes);
+    if !actual.eq_ignore_ascii_case(capture.sha256.trim()) {
+        return Err(StageFailure::failed(
+            E_MEASURE_CAPTURE,
+            format!(
+                "probe capture {} hashes to {actual}, but the tool receipt declares {}: refusing to balance levels on unverified bytes",
+                capture.path.display(),
+                capture.sha256.trim()
+            ),
+        ));
+    }
+    let wav = parse_wav(&bytes).map_err(|error| {
+        StageFailure::failed(
+            E_MEASURE_CAPTURE,
+            format!(
+                "probe capture {} is not a usable WAV: {error}",
+                capture.path.display()
+            ),
+        )
+    })?;
+    let peak = super::analysis::clip_evidence(&wav.samples);
+    if peak.peak_dbfs < PROBE_SILENCE_PEAK_DBFS {
+        return Err(StageFailure::failed(
+            E_LEVEL_SEARCH_IMPOSSIBLE,
+            format!(
+                "probe capture for channel {} peaks at {:.1} dBFS, below the {:.1} dBFS silence floor: the chain produced no usable signal (microphone/routing/mute state), so the search stops instead of raising the drive level - a missing capture is never read as 'still too quiet'",
+                capture.channel, peak.peak_dbfs, PROBE_SILENCE_PEAK_DBFS
+            ),
+        ));
+    }
+    Ok(spl_from_dbfs(peak.peak_dbfs, UMIK_SENS_FACTOR_DB))
+}
+
+/// 读回 measure stage 写下的电平搜索证据（文件不存在 = 本 job 没走闭环）。
+fn read_level_search_artifact(artifacts_dir: &Path) -> Option<Value> {
+    let bytes = fs::read(artifacts_dir.join(LEVEL_SEARCH_ARTIFACT)).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// 校验过的一份采集（daemon 从字节重算的身份）。
@@ -2007,7 +3274,9 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::calibration::measure_tool::{FakeMeasure, ToolReceipt};
+    use crate::calibration::measure_tool::{
+        FakeMeasure, MeasureError, ToolReceipt, MEASUREMENT_CAPTURE_DIR,
+    };
 
     fn temp_project(tag: &str) -> PathBuf {
         static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -2050,6 +3319,7 @@ mod tests {
             channels: None,
             level_dbfs: None,
             sample_rate_hz: None,
+            ..MeasureJobInputs::default()
         };
         assert_eq!(
             resolve_project_id(&inputs, DEFAULT_PROJECT).expect("explicit project"),
@@ -2060,6 +3330,7 @@ mod tests {
             channels: None,
             level_dbfs: None,
             sample_rate_hz: None,
+            ..MeasureJobInputs::default()
         };
         assert_eq!(
             resolve_project_id(&inputs, DEFAULT_PROJECT).expect("default project"),
@@ -2070,6 +3341,7 @@ mod tests {
             channels: None,
             level_dbfs: None,
             sample_rate_hz: None,
+            ..MeasureJobInputs::default()
         };
         let (field, reason) = resolve_project_id(&bad, DEFAULT_PROJECT).expect_err("bad project");
         assert_eq!(field, "inputs.project");
@@ -2083,6 +3355,7 @@ mod tests {
             channels: Some(vec![0, 1]),
             level_dbfs: Some(-12.0),
             sample_rate_hz: Some(48_000),
+            ..MeasureJobInputs::default()
         };
         validate_measure_inputs(&ok).expect("valid inputs");
         for (name, inputs) in [
@@ -2093,6 +3366,7 @@ mod tests {
                     channels: Some(Vec::new()),
                     level_dbfs: None,
                     sample_rate_hz: None,
+                    ..MeasureJobInputs::default()
                 },
             ),
             (
@@ -2102,6 +3376,7 @@ mod tests {
                     channels: Some(vec![0, 0]),
                     level_dbfs: None,
                     sample_rate_hz: None,
+                    ..MeasureJobInputs::default()
                 },
             ),
             (
@@ -2111,6 +3386,7 @@ mod tests {
                     channels: None,
                     level_dbfs: Some(1.0),
                     sample_rate_hz: None,
+                    ..MeasureJobInputs::default()
                 },
             ),
             (
@@ -2120,6 +3396,7 @@ mod tests {
                     channels: None,
                     level_dbfs: None,
                     sample_rate_hz: Some(7_000),
+                    ..MeasureJobInputs::default()
                 },
             ),
         ] {
@@ -2159,6 +3436,7 @@ mod tests {
             channels: Some(vec![0]),
             level_dbfs: None,
             sample_rate_hz: None,
+            ..MeasureJobInputs::default()
         }
     }
 
@@ -2175,7 +3453,8 @@ mod tests {
             .join(PROJECTS_DIR)
             .join("demo")
             .join(PROJECT_MEASUREMENT_DIR);
-        let request = backend.measure_request("demo", &measurement_dir);
+        let request =
+            backend.measure_request("demo", &measurement_dir, &MeasureLevelPlan::default());
         assert_eq!(
             request.capture_device.as_deref(),
             Some("hw:CARD=U18dB,DEV=0"),
@@ -2203,7 +3482,8 @@ mod tests {
             .join(PROJECTS_DIR)
             .join("demo")
             .join(PROJECT_MEASUREMENT_DIR);
-        let request = backend.measure_request("demo", &measurement_dir);
+        let request =
+            backend.measure_request("demo", &measurement_dir, &MeasureLevelPlan::default());
         assert_eq!(request.capture_device, None, "{request:?}");
         // 损坏的 profile 同样不猜设备。
         let calibration_dir = root.join(crate::calibration::mic::MIC_DIR);
@@ -2213,7 +3493,8 @@ mod tests {
             b"{ not json",
         )
         .expect("write corrupt profile");
-        let request = backend.measure_request("demo", &measurement_dir);
+        let request =
+            backend.measure_request("demo", &measurement_dir, &MeasureLevelPlan::default());
         assert_eq!(request.capture_device, None, "{request:?}");
         let _ = fs::remove_dir_all(root);
     }
@@ -2233,14 +3514,16 @@ mod tests {
         let empty = MicProfileStore::new(&root.join("empty-state"));
         let backend =
             MeasureJobBackend::new(config_with_mic(root.clone(), empty), measure_inputs());
-        let request = backend.measure_request("demo", &measurement_dir);
+        let request =
+            backend.measure_request("demo", &measurement_dir, &MeasureLevelPlan::default());
         assert_eq!(request.capture_device, None, "{request:?}");
         // 换成持有 profile 的 store：同一个请求立刻带上已保存的设备。
         let backend = MeasureJobBackend::new(
             config_with_mic(root.clone(), MicProfileStore::new(&root)),
             measure_inputs(),
         );
-        let request = backend.measure_request("demo", &measurement_dir);
+        let request =
+            backend.measure_request("demo", &measurement_dir, &MeasureLevelPlan::default());
         assert_eq!(
             request.capture_device.as_deref(),
             Some("hw:CARD=U18dB,DEV=0"),
@@ -3014,5 +4297,808 @@ mod tests {
         assert_eq!(captures[1]["level_dbfs"], json!(-24.0), "{index}");
         assert_eq!(captures[1]["sweep"]["pre_seconds"], json!(2.7), "{index}");
         let _ = fs::remove_dir_all(root);
+    }
+
+    // =================================================================
+    // T372b：按目标声压的闭环逐通道配平（D-050）
+    // =================================================================
+
+    /// 线性链路：1 dB 电平 = 1 dB SPL，链路增益 128 dB（真机 117–137 dB 的量级）。
+    /// 起始 -60 dBFS -> 68 dB SPL，一步 +12 dB 正好到 80 dB SPL：两轮收敛。
+    fn linear_chain(_channel: u32, level_dbfs: f64) -> f64 {
+        level_dbfs + 128.0
+    }
+
+    /// 压缩链路（2026-12-14 真机顶置的形态）：-44.9 dBFS 以下 130 dB 增益，往上只剩 0.53 dB/dB。
+    fn compressive_chain(_channel: u32, level_dbfs: f64) -> f64 {
+        const KNEE_LEVEL_DBFS: f64 = -44.9;
+        const KNEE_SPL_DB: f64 = 85.1;
+        const HIGH_LEVEL_DBFS: f64 = -24.0;
+        const HIGH_SPL_DB: f64 = 93.0;
+        if level_dbfs <= KNEE_LEVEL_DBFS {
+            level_dbfs + 130.0
+        } else {
+            KNEE_SPL_DB
+                + (level_dbfs - KNEE_LEVEL_DBFS) * (HIGH_SPL_DB - KNEE_SPL_DB)
+                    / (HIGH_LEVEL_DBFS - KNEE_LEVEL_DBFS)
+        }
+    }
+
+    /// 1 dB 只换来 0.2 dB SPL 的陡压缩：电平一路顶到上限还是差得远（用它验 Impossible）。
+    fn headroom_chain(_channel: u32, level_dbfs: f64) -> f64 {
+        30.0 + 0.2 * (level_dbfs + 60.0)
+    }
+
+    /// 每 dB 只换来 0.1 dB SPL 的极端压缩：6 轮里每一步都还没到顶，但轮次用完了（用它验 Exhausted）。
+    fn creeping_chain(_channel: u32, level_dbfs: f64) -> f64 {
+        70.0 + 0.1 * (level_dbfs + 60.0)
+    }
+
+    /// 生产口径的闭环配置（与 MeasureJobBackend::level_search_config 同一组常数）。
+    fn search_config(target_spl_db: f64) -> LevelSearchConfig {
+        LevelSearchConfig {
+            target_spl_db,
+            tolerance_db: DEFAULT_TOLERANCE_DB,
+            max_rounds: LEVEL_SEARCH_MAX_ROUNDS,
+            start_offset_db: DEFAULT_MIN_LEVEL_DBFS,
+            max_step_db: LEVEL_SEARCH_MAX_STEP_DB,
+            min_level_dbfs: DEFAULT_MIN_LEVEL_DBFS,
+            max_level_dbfs: DEFAULT_MAX_LEVEL_DBFS,
+        }
+    }
+
+    /// 用可注入的探针闭包跑一次闭环；返回全过程与每一轮的计划（断言电平/扫频形状用）。
+    fn drive_closed_loop(
+        config: &LevelSearchConfig,
+        channels: &[u32],
+        chain: &dyn Fn(u32, f64) -> f64,
+    ) -> (LevelSearchOutcome, Vec<ProbeRoundPlan>) {
+        let mut plans: Vec<ProbeRoundPlan> = Vec::new();
+        let outcome = run_level_search(
+            config,
+            channels,
+            &[],
+            MeasureProbeSpec::default(),
+            |plan| {
+                plans.push(plan.clone());
+                Ok(ProbeRoundResult {
+                    probes: plan
+                        .channel_levels
+                        .iter()
+                        .map(|(channel, level_dbfs)| LevelProbe {
+                            channel: *channel,
+                            level_dbfs: *level_dbfs,
+                            spl_peak_db: chain(*channel, *level_dbfs),
+                        })
+                        .collect(),
+                    elapsed_seconds: 5.2,
+                })
+            },
+            |_round| Ok(()),
+        );
+        (outcome, plans)
+    }
+
+    /// 硬约束（D-050）：**任何一轮**探针的实测 SPL 都不得超过 target + tolerance。
+    fn assert_never_probed_above(outcome: &LevelSearchOutcome, ceiling_db: f64) {
+        assert!(!outcome.run.rounds.is_empty(), "闭环至少要跑一轮");
+        for round in &outcome.run.rounds {
+            for probe in &round.probes {
+                assert!(
+                    probe.spl_peak_db <= ceiling_db + 1e-9,
+                    "第 {} 轮通道 {} 实测 {:.2} dB SPL 超过上限 {ceiling_db:.2} dB SPL",
+                    round.round,
+                    probe.channel,
+                    probe.spl_peak_db
+                );
+            }
+        }
+    }
+
+    // ① 输入解析/校验
+    #[test]
+    fn level_inputs_accept_a_sane_plan_and_reject_out_of_range_values() {
+        let channels = vec![0u32, 7];
+        let ok = MeasureLevelInputs {
+            target_spl_db: Some(80.0),
+            levels: Some(vec![MeasureChannelLevel {
+                channel: 0,
+                level_dbfs: -40.0,
+            }]),
+            bands: Some(vec![MeasureChannelBand {
+                channel: 7,
+                start_hz: 20.0,
+                end_hz: 200.0,
+            }]),
+            probe: Some(MeasureProbeSpec {
+                seconds: 0.5,
+                repeats: 2,
+            }),
+        };
+        validate_measure_level_inputs(Some(&channels), &ok).expect("合法输入");
+
+        // 目标声压越界/非有限 -> E_LEVEL_SEARCH_INVALID + 字段名
+        for target in [59.9, 95.1, f64::NAN] {
+            let mut inputs = ok.clone();
+            inputs.target_spl_db = Some(target);
+            let (field, reason) =
+                validate_measure_level_inputs(Some(&channels), &inputs).expect_err("target");
+            assert_eq!(field, "inputs.target_spl_db", "{reason}");
+            assert!(reason.starts_with(E_LEVEL_SEARCH_INVALID), "{reason}");
+        }
+
+        // 探针形状越界 -> 字段名指到 inputs.probe.seconds/.repeats
+        for (probe, field) in [
+            (
+                MeasureProbeSpec {
+                    seconds: 0.2,
+                    repeats: 1,
+                },
+                "inputs.probe.seconds",
+            ),
+            (
+                MeasureProbeSpec {
+                    seconds: 6.0,
+                    repeats: 1,
+                },
+                "inputs.probe.seconds",
+            ),
+            (
+                MeasureProbeSpec {
+                    seconds: 1.0,
+                    repeats: 0,
+                },
+                "inputs.probe.repeats",
+            ),
+            (
+                MeasureProbeSpec {
+                    seconds: 1.0,
+                    repeats: 9,
+                },
+                "inputs.probe.repeats",
+            ),
+        ] {
+            let mut inputs = ok.clone();
+            inputs.probe = Some(probe);
+            let (got, reason) =
+                validate_measure_level_inputs(Some(&channels), &inputs).expect_err("probe");
+            assert_eq!(got, field, "{reason}");
+            assert!(reason.starts_with(E_LEVEL_SEARCH_INVALID), "{reason}");
+        }
+
+        // 一个字段都不给 = 空集合（T371 行为），校验照样过。
+        validate_measure_level_inputs(None, &MeasureLevelInputs::default()).expect("空输入合法");
+    }
+
+    // ① 输入解析/校验：通道必须是本次 channels 的子集
+    #[test]
+    fn level_and_band_channels_must_belong_to_this_jobs_channels() {
+        let channels = vec![0u32, 1];
+        // 只给 levels / 只给 bands 的输入（其余字段缺省）。
+        let levels_inputs = |levels: Vec<MeasureChannelLevel>| MeasureLevelInputs {
+            levels: Some(levels),
+            ..MeasureLevelInputs::default()
+        };
+        let bands_inputs = |bands: Vec<MeasureChannelBand>| MeasureLevelInputs {
+            bands: Some(bands),
+            ..MeasureLevelInputs::default()
+        };
+
+        let (field, reason) = validate_measure_level_inputs(
+            Some(&channels),
+            &levels_inputs(vec![MeasureChannelLevel {
+                channel: 3,
+                level_dbfs: -40.0,
+            }]),
+        )
+        .expect_err("level channel");
+        assert_eq!(field, "inputs.levels");
+        assert!(reason.starts_with(E_MEASURE_CHANNEL), "{reason}");
+
+        let (field, reason) = validate_measure_level_inputs(
+            Some(&channels),
+            &levels_inputs(vec![
+                MeasureChannelLevel {
+                    channel: 0,
+                    level_dbfs: -40.0,
+                },
+                MeasureChannelLevel {
+                    channel: 0,
+                    level_dbfs: -30.0,
+                },
+            ]),
+        )
+        .expect_err("duplicate");
+        assert_eq!(field, "inputs.levels");
+        assert!(reason.starts_with(E_MEASURE_CHANNEL), "{reason}");
+
+        let (field, reason) = validate_measure_level_inputs(
+            Some(&channels),
+            &levels_inputs(vec![MeasureChannelLevel {
+                channel: 0,
+                level_dbfs: 1.0,
+            }]),
+        )
+        .expect_err("level range");
+        assert_eq!(field, "inputs.levels[0].level_dbfs");
+        assert!(reason.starts_with(E_LEVEL_SEARCH_INVALID), "{reason}");
+
+        for (band, field) in [
+            (
+                MeasureChannelBand {
+                    channel: 1,
+                    start_hz: 10.0,
+                    end_hz: 200.0,
+                },
+                "inputs.bands[0].start_hz",
+            ),
+            (
+                MeasureChannelBand {
+                    channel: 1,
+                    start_hz: 20.0,
+                    end_hz: 25_000.0,
+                },
+                "inputs.bands[0].end_hz",
+            ),
+            (
+                MeasureChannelBand {
+                    channel: 1,
+                    start_hz: 200.0,
+                    end_hz: 20.0,
+                },
+                "inputs.bands[0].start_hz",
+            ),
+        ] {
+            let (got, reason) =
+                validate_measure_level_inputs(Some(&channels), &bands_inputs(vec![band]))
+                    .expect_err("band");
+            assert_eq!(got, field, "{reason}");
+            assert!(reason.starts_with(E_LEVEL_SEARCH_INVALID), "{reason}");
+        }
+
+        let (field, reason) = validate_measure_level_inputs(
+            Some(&channels),
+            &bands_inputs(vec![MeasureChannelBand {
+                channel: 4,
+                start_hz: 20.0,
+                end_hz: 200.0,
+            }]),
+        )
+        .expect_err("band channel");
+        assert_eq!(field, "inputs.bands");
+        assert!(reason.starts_with(E_MEASURE_CHANNEL), "{reason}");
+
+        // 闭环必须有显式通道列表（不能拿 worker 缺省的单通道去配平多路）。
+        let target_only = MeasureLevelInputs {
+            target_spl_db: Some(80.0),
+            ..MeasureLevelInputs::default()
+        };
+        let (field, reason) =
+            validate_measure_level_inputs(None, &target_only).expect_err("no channels");
+        assert_eq!(field, "inputs.channels");
+        assert!(reason.starts_with(E_MEASURE_CHANNEL), "{reason}");
+    }
+
+    // ② 回归：省略全部新参数 -> 请求与今天逐字一致
+    #[test]
+    fn omitting_every_new_input_keeps_todays_request() {
+        let inputs = measure_inputs();
+        validate_measure_inputs(&inputs).expect("老请求仍然合法");
+        assert!(
+            inputs.level_inputs().is_empty(),
+            "老请求不该凭空长出电平搜索字段"
+        );
+        assert_eq!(
+            level_plan_decision(&inputs.level_inputs(), inputs.channels.as_deref()),
+            LevelPlanDecision::Plain,
+            "没给 target/levels 就绝不跑闭环"
+        );
+        let root = temp_project("no-level-plan");
+        let backend = MeasureJobBackend::new(config(root.clone()), inputs);
+        let measurement_dir = root
+            .join(PROJECTS_DIR)
+            .join("demo")
+            .join(PROJECT_MEASUREMENT_DIR);
+        let request =
+            backend.measure_request("demo", &measurement_dir, &MeasureLevelPlan::default());
+        assert!(request.channel_levels.is_empty(), "{request:?}");
+        assert!(request.channel_bands.is_empty(), "{request:?}");
+        assert_eq!(request.sweep_seconds, None, "{request:?}");
+        assert_eq!(request.repeats, None, "{request:?}");
+        assert_eq!(request.level_dbfs, None, "{request:?}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // ③ 闭环：线性链路两轮收敛，且任何一轮都不越过目标
+    #[test]
+    fn a_linear_chain_converges_in_two_rounds_without_ever_probing_above_the_target() {
+        let config = search_config(80.0);
+        // 128 dB 链路：-60 dBFS -> 68 dB SPL，一步 +12 -> -48 dBFS -> 80 dB SPL 收敛。
+        let (outcome, plans) = drive_closed_loop(&config, &[0], &linear_chain);
+        assert!(outcome.failure.is_none(), "{:?}", outcome.failure);
+        assert!(outcome.run.converged, "{:?}", outcome.run.rounds);
+        assert_eq!(outcome.run.rounds.len(), 2, "{:?}", outcome.run.rounds);
+        assert_eq!(outcome.run.rounds[0].status, RoundStatus::Continue);
+        assert_eq!(outcome.run.rounds[1].status, RoundStatus::Converged);
+        assert_eq!(outcome.run.final_levels, vec![(0, -48.0)]);
+        // 起始电平 = 允许的最低驱动电平（不是声压预测）。
+        assert_eq!(plans[0].channel_levels, vec![(0, DEFAULT_MIN_LEVEL_DBFS)]);
+        assert_eq!(plans[1].channel_levels, vec![(0, -48.0)]);
+        // 探针用的是短扫频（1 s x 1 遍）。
+        assert_eq!(plans[0].seconds, DEFAULT_PROBE_SECONDS);
+        assert_eq!(plans[0].repeats, DEFAULT_PROBE_REPEATS);
+        // 硬约束：任何一轮都没测到 target + tolerance 以上。
+        assert_never_probed_above(&outcome, 80.0 + DEFAULT_TOLERANCE_DB);
+        // 逐轮耗时被记录（2 轮 x 5.2 s）。
+        assert!((outcome.run.total_elapsed_seconds - 10.4).abs() < 1e-9);
+        for round in &outcome.run.rounds {
+            assert!((round.elapsed_seconds - 5.2).abs() < 1e-9);
+        }
+    }
+
+    // ③ 闭环：压缩链路也不越过目标（从下往上逼近）
+    #[test]
+    fn a_compressive_chain_converges_without_ever_probing_above_the_target() {
+        let config = search_config(80.0);
+        let (outcome, plans) = drive_closed_loop(&config, &[2], &compressive_chain);
+        assert!(outcome.run.converged, "{:?}", outcome.run.rounds);
+        assert_never_probed_above(&outcome, 80.0 + DEFAULT_TOLERANCE_DB);
+        // 电平单调上行（从下往上，不来回振）。
+        let levels: Vec<f64> = plans.iter().map(|plan| plan.channel_levels[0].1).collect();
+        for pair in levels.windows(2) {
+            assert!(pair[1] > pair[0], "电平必须单调上行：{levels:?}");
+        }
+        let last = outcome.run.rounds.last().expect("至少一轮");
+        assert!(
+            (last.probes[0].spl_peak_db - 80.0).abs() <= DEFAULT_TOLERANCE_DB,
+            "{last:?}"
+        );
+    }
+
+    // ③ 闭环：13 dB 增益差的通道各自收敛
+    #[test]
+    fn channels_with_a_13_db_gain_difference_are_balanced_independently() {
+        let config = search_config(80.0);
+        // 前置 117 dB、低音炮 137 dB（真机实测差 13 dB 以上）：目标都是 80 dB SPL。
+        let (outcome, _plans) = drive_closed_loop(&config, &[0, 7], &|channel, level| {
+            level + if channel == 0 { 117.0 } else { 137.0 }
+        });
+        assert!(outcome.run.converged, "{:?}", outcome.run.rounds);
+        assert_never_probed_above(&outcome, 80.0 + DEFAULT_TOLERANCE_DB);
+        let final_levels = &outcome.run.final_levels;
+        assert_eq!(final_levels.len(), 2, "{final_levels:?}");
+        assert!(
+            (final_levels[0].1 - (-37.0)).abs() <= DEFAULT_TOLERANCE_DB,
+            "{final_levels:?}"
+        );
+        assert!(
+            (final_levels[1].1 - (-57.0)).abs() <= DEFAULT_TOLERANCE_DB,
+            "{final_levels:?}"
+        );
+    }
+
+    // ⑤ 不收敛 -> 失败码 + 每一轮实测/耗时都在错误里（不静默用最后一轮）
+    #[test]
+    fn a_target_that_can_never_be_reached_fails_with_every_round_in_the_error() {
+        let config = search_config(80.0);
+        let (outcome, plans) = drive_closed_loop(&config, &[1], &creeping_chain);
+        assert!(!outcome.run.converged);
+        assert_eq!(
+            outcome.run.rounds.len(),
+            LEVEL_SEARCH_MAX_ROUNDS as usize,
+            "{:?}",
+            outcome.run.rounds
+        );
+        assert_eq!(plans.len(), LEVEL_SEARCH_MAX_ROUNDS as usize);
+        assert!(
+            outcome.run.final_levels.is_empty(),
+            "没收敛就没有 final_levels（绝不用最后一轮冒充）"
+        );
+        let failure = outcome.failure.expect("不收敛必须失败");
+        assert_eq!(failure.code, E_LEVEL_SEARCH_NOT_CONVERGED);
+        assert!(!failure.cancelled, "这是真失败，不是取消");
+        for round in &outcome.run.rounds {
+            let probe = &round.probes[0];
+            assert!(
+                failure
+                    .message
+                    .contains(&format!("{:.1} dBFS", probe.level_dbfs)),
+                "{}",
+                failure.message
+            );
+            assert!(
+                failure
+                    .message
+                    .contains(&format!("{:.1} dB SPL", probe.spl_peak_db)),
+                "{}",
+                failure.message
+            );
+            assert!(
+                failure.message.contains(&format!("round {}", round.round)),
+                "{}",
+                failure.message
+            );
+        }
+        // 报告形状：每一轮都在 JSON 里（失败也能落盘成 evidence）。
+        let json = outcome.run.to_json();
+        assert_eq!(json["converged"], json!(false));
+        assert_eq!(json["final_levels"], json!([]));
+        assert_eq!(json["rounds"].as_array().map(Vec::len), Some(6));
+    }
+
+    // ⑤ 目标不可达（电平顶到上限仍差）-> E_LEVEL_SEARCH_IMPOSSIBLE，同样带每一轮数据
+    #[test]
+    fn a_channel_that_runs_out_of_drive_headroom_fails_as_impossible() {
+        let config = search_config(80.0);
+        let (outcome, _plans) = drive_closed_loop(&config, &[1], &headroom_chain);
+        assert!(!outcome.run.converged);
+        assert!(!outcome.run.rounds.is_empty());
+        assert!(
+            outcome.run.final_levels.is_empty(),
+            "不可达就没有 final_levels"
+        );
+        let failure = outcome.failure.expect("不可达必须失败");
+        assert_eq!(failure.code, E_LEVEL_SEARCH_IMPOSSIBLE);
+        // 最后一轮的电平已经顶到允许的上限（不是"再多打几轮"能解决的）。
+        let last_level = outcome.run.rounds.last().expect("至少一轮").probes[0].level_dbfs;
+        assert!(
+            (last_level - DEFAULT_MAX_LEVEL_DBFS).abs() < 1e-6,
+            "最后一轮电平 {last_level} dBFS 应顶到上限 {DEFAULT_MAX_LEVEL_DBFS}",
+        );
+        assert!(
+            failure.message.contains(&format!("{last_level:.1} dBFS")),
+            "{}",
+            failure.message
+        );
+    }
+    // ⑥ 显式 levels 完全不跑闭环（决策层面 + 请求层面）
+    #[test]
+    fn explicit_levels_win_over_the_target_and_skip_the_search() {
+        let inputs = MeasureLevelInputs {
+            target_spl_db: Some(80.0),
+            levels: Some(vec![MeasureChannelLevel {
+                channel: 0,
+                level_dbfs: -42.0,
+            }]),
+            ..MeasureLevelInputs::default()
+        };
+        assert!(!inputs.wants_closed_loop(), "给了显式电平就不搜索");
+        assert_eq!(
+            level_plan_decision(&inputs, Some(&[0])),
+            LevelPlanDecision::Explicit(vec![(0, -42.0)]),
+            "显式电平优先于目标声压：闭环一次都不跑"
+        );
+        assert_eq!(
+            level_plan_decision(
+                &MeasureLevelInputs {
+                    target_spl_db: Some(80.0),
+                    ..MeasureLevelInputs::default()
+                },
+                Some(&[0, 7])
+            ),
+            LevelPlanDecision::ClosedLoop {
+                target_spl_db: 80.0,
+                channels: vec![0, 7]
+            }
+        );
+        assert_eq!(
+            level_plan_decision(&MeasureLevelInputs::default(), Some(&[0])),
+            LevelPlanDecision::Plain
+        );
+    }
+
+    // ④ 正式测量用收敛后的电平 + worker 缺省的正式参数（5 s x 3 遍）
+    #[test]
+    fn the_formal_measurement_carries_the_converged_levels_and_the_worker_default_sweep() {
+        let root = temp_project("formal-request");
+        // 同时给了全局电平：逐通道电平在场时全局值必须**不传**（两个口径不许并存）。
+        let inputs = MeasureJobInputs {
+            level_dbfs: Some(-30.0),
+            ..measure_inputs()
+        };
+        let backend = MeasureJobBackend::new(config(root.clone()), inputs);
+        let measurement_dir = root
+            .join(PROJECTS_DIR)
+            .join("demo")
+            .join(PROJECT_MEASUREMENT_DIR);
+        let plan = MeasureLevelPlan {
+            channel_levels: vec![(0, -37.0), (7, -57.0)],
+            channel_bands: vec![(7, 20.0, 200.0)],
+            sweep_seconds: None,
+            repeats: None,
+        };
+        let request = backend.measure_request("demo", &measurement_dir, &plan);
+        assert_eq!(request.channel_levels, vec![(0, -37.0), (7, -57.0)]);
+        assert_eq!(request.channel_bands, vec![(7, 20.0, 200.0)]);
+        assert_eq!(request.level_dbfs, None, "逐通道电平与全局电平不同时出现");
+        assert_eq!(request.sweep_seconds, None, "正式测量不带探针的短扫频");
+        assert_eq!(request.repeats, None, "正式测量不带探针的 1 遍");
+        assert_eq!(request.measurement_dir, measurement_dir);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // ④ + 探针读取：walk 一遍真实路径（假 worker 写 WAV，daemon 读回 SPL）
+    #[test]
+    fn a_probe_round_reads_the_measured_spl_from_the_capture_wav() {
+        let root = temp_project("probe-round");
+        let probe_root = root.join("artifacts").join(PROBE_SUBDIR);
+        let tool = PeakFakeMeasure::new(130.0);
+        let tool_dyn: std::sync::Arc<dyn MeasureTool> = tool.clone();
+        let context = ProbeContext {
+            tool: &tool_dyn,
+            probe_root: &probe_root,
+            project: "demo",
+            sample_rate_hz: Some(48_000),
+            playback_device: None,
+            capture_device: Some("hw:CARD=U18dB,DEV=0"),
+        };
+        let plan = ProbeRoundPlan {
+            round: 1,
+            channel_levels: vec![(0, -50.0), (7, -57.5)],
+            channel_bands: vec![(7, 20.0, 200.0)],
+            seconds: 1.0,
+            repeats: 1,
+        };
+        let result = probe_round(&context, &plan, DEFAULT_MIN_LEVEL_DBFS).expect("探针一轮");
+        assert_eq!(result.probes.len(), 2, "{result:?}");
+        for probe in &result.probes {
+            let expected = probe.level_dbfs + 130.0;
+            assert!(
+                (probe.spl_peak_db - expected).abs() < 0.1,
+                "{probe:?} 期望 {expected:.2} dB SPL"
+            );
+        }
+        // 请求形状：短扫频 + 逐通道电平/带限，输出目录在探针子目录里（不是工程目录）。
+        let calls = tool.calls();
+        assert_eq!(calls.len(), 1, "一轮只跑一次 worker");
+        let request = &calls[0];
+        assert_eq!(request.channel_levels, vec![(0, -50.0), (7, -57.5)]);
+        assert_eq!(request.channel_bands, vec![(7, 20.0, 200.0)]);
+        assert_eq!(request.sweep_seconds, Some(1.0), "探针用短扫频");
+        assert_eq!(request.repeats, Some(1), "探针只跑 1 遍");
+        assert_eq!(request.level_dbfs, None, "逐通道电平不叠加全局电平");
+        assert_eq!(request.measurement_dir, probe_root.join("round-1"));
+        assert_eq!(
+            request.capture_device.as_deref(),
+            Some("hw:CARD=U18dB,DEV=0")
+        );
+        assert!(result.elapsed_seconds >= 0.0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // 安全：采集没声音时停住，绝不把电平往上推
+    #[test]
+    fn a_silent_probe_capture_stops_instead_of_raising_the_level() {
+        let root = temp_project("probe-silent");
+        let probe_root = root.join("artifacts").join(PROBE_SUBDIR);
+        // 链路增益 -220 dB：采到的峰值远低于静音门（模拟麦克风/路由/静音断了）。
+        let tool = PeakFakeMeasure::new(-220.0);
+        let tool_dyn: std::sync::Arc<dyn MeasureTool> = tool.clone();
+        let context = ProbeContext {
+            tool: &tool_dyn,
+            probe_root: &probe_root,
+            project: "demo",
+            sample_rate_hz: None,
+            playback_device: None,
+            capture_device: None,
+        };
+        let plan = ProbeRoundPlan {
+            round: 1,
+            channel_levels: vec![(3, -60.0)],
+            channel_bands: Vec::new(),
+            seconds: 1.0,
+            repeats: 1,
+        };
+        let failure = probe_round(&context, &plan, DEFAULT_MIN_LEVEL_DBFS).expect_err("静音采集");
+        assert_eq!(failure.code, E_LEVEL_SEARCH_IMPOSSIBLE);
+        assert!(
+            failure.message.contains("silence floor"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(tool.calls().len(), 1, "读数失败就停，不再往上打一轮");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // 报告形状：level_search 段的字段（含每轮每通道 SPL 与耗时）
+    #[test]
+    fn the_level_search_report_records_every_round_of_every_channel() {
+        let config = search_config(80.0);
+        let (outcome, _plans) = drive_closed_loop(&config, &[0], &linear_chain);
+        let json = outcome.run.to_json();
+        assert_eq!(json["target_spl_db"], json!(80.0));
+        assert_eq!(json["tolerance_db"], json!(DEFAULT_TOLERANCE_DB));
+        assert_eq!(json["start_level_dbfs"], json!(DEFAULT_MIN_LEVEL_DBFS));
+        assert_eq!(json["max_step_db"], json!(LEVEL_SEARCH_MAX_STEP_DB));
+        assert_eq!(json["max_rounds"], json!(LEVEL_SEARCH_MAX_ROUNDS));
+        assert_eq!(json["probe"]["seconds"], json!(DEFAULT_PROBE_SECONDS));
+        assert_eq!(json["probe"]["repeats"], json!(DEFAULT_PROBE_REPEATS));
+        assert_eq!(json["converged"], json!(true));
+        assert_eq!(
+            json["final_levels"],
+            json!([{ "channel": 0, "level_dbfs": -48.0 }])
+        );
+        let rounds = json["rounds"].as_array().expect("rounds");
+        assert_eq!(rounds.len(), 2, "{json}");
+        assert_eq!(rounds[0]["round"], json!(1));
+        assert_eq!(rounds[0]["status"], json!("continue"));
+        assert_eq!(
+            rounds[0]["probes"],
+            json!([{ "channel": 0, "level_dbfs": -60.0, "spl_peak_db": 68.0 }]),
+            "{json}"
+        );
+        assert_eq!(
+            rounds[0]["next_levels"],
+            json!([{ "channel": 0, "level_dbfs": -48.0 }]),
+            "{json}"
+        );
+        assert_eq!(rounds[0]["elapsed_seconds"], json!(5.2));
+        assert_eq!(rounds[1]["status"], json!("converged"));
+        assert_eq!(rounds[1]["next_levels"], json!([]));
+    }
+
+    // 时长安全：探针预算在碰设备之前就核（超就 validate 失败）
+    #[test]
+    fn probe_budget_is_checked_before_any_sound_is_played() {
+        // 默认：8 通道 x 6 轮 x (6 + 1 s) = 336 s，装在 600 s 预算里。
+        let default_total =
+            probe_budget_seconds(8, LEVEL_SEARCH_MAX_ROUNDS, MeasureProbeSpec::default());
+        assert!(default_total <= MAX_PROBE_TOTAL_SECONDS, "{default_total}");
+        // 宽松请求（5 s x 8 遍 x 6 轮 x 22 通道）远超预算 -> validate 里直接失败。
+        let heavy = MeasureProbeSpec {
+            seconds: 5.0,
+            repeats: 8,
+        };
+        let total = probe_budget_seconds(22, LEVEL_SEARCH_MAX_ROUNDS, heavy);
+        assert!(total > MAX_PROBE_TOTAL_SECONDS, "{total}");
+        let root = temp_project("probe-budget");
+        let inputs = MeasureJobInputs {
+            project: Some("demo".to_string()),
+            channels: Some((0..22).collect()),
+            level_dbfs: None,
+            sample_rate_hz: None,
+            ..MeasureJobInputs::default()
+        };
+        let level_inputs = MeasureLevelInputs {
+            target_spl_db: Some(80.0),
+            probe: Some(heavy),
+            ..MeasureLevelInputs::default()
+        };
+        let backend =
+            MeasureJobBackend::with_level_inputs(config(root.clone()), inputs, level_inputs);
+        let failure = backend.validate_probe_budget().expect_err("超预算");
+        assert_eq!(failure.code, E_MEASURE_INPUT);
+        assert!(
+            failure.message.contains("probe budget"),
+            "{}",
+            failure.message
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 探针用的假 worker（T372b）：不碰设备、不出声；按「电平 + 链路增益 = SPL」造一份峰值已知的
+    /// 采集 WAV + 合法回执，并记下 daemon 真的传了什么。
+    struct PeakFakeMeasure {
+        gain_db: f64,
+        calls: std::sync::Mutex<Vec<MeasureRequest>>,
+    }
+
+    impl PeakFakeMeasure {
+        fn new(gain_db: f64) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                gain_db,
+                calls: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn calls(&self) -> Vec<MeasureRequest> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    impl MeasureTool for PeakFakeMeasure {
+        fn name(&self) -> &str {
+            "peak-fake-measure"
+        }
+
+        fn measure(&self, request: &MeasureRequest) -> Result<(), MeasureError> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request.clone());
+            let capture_dir = request.measurement_dir.join(MEASUREMENT_CAPTURE_DIR);
+            fs::create_dir_all(&capture_dir).map_err(|error| {
+                MeasureError::tool(format!("cannot create {}: {error}", capture_dir.display()))
+            })?;
+            let sample_rate_hz = request.sample_rate_hz.unwrap_or(48_000);
+            let capture_channels = 2u16;
+            let frames = 4_096usize;
+            let channels = request
+                .channels
+                .clone()
+                .filter(|channels| !channels.is_empty())
+                .unwrap_or_else(|| vec![0]);
+            let mut captures = Vec::with_capacity(channels.len());
+            for channel in channels {
+                let level_dbfs = request
+                    .channel_levels
+                    .iter()
+                    .find(|(planned, _)| *planned == channel)
+                    .map(|(_, level)| *level)
+                    .or(request.level_dbfs)
+                    .unwrap_or(0.0);
+                // daemon 读回的口径：SPL = peak_dbfs + SPL_OFFSET_DB + sens；这里反推峰值。
+                let peak_dbfs = level_dbfs + self.gain_db
+                    - khaen_calibration::measure::SPL_OFFSET_DB
+                    - UMIK_SENS_FACTOR_DB;
+                let bytes = wav_with_peak_dbfs(peak_dbfs, capture_channels, sample_rate_hz, frames);
+                let path = capture_dir.join(format!("ch{channel}.wav"));
+                fs::write(&path, &bytes).map_err(|error| {
+                    MeasureError::tool(format!("cannot write {}: {error}", path.display()))
+                })?;
+                captures.push(json!({
+                    "channel": channel,
+                    "path": path.display().to_string(),
+                    "sha256": sha256_hex(&bytes),
+                    "bytes": bytes.len(),
+                    "sample_rate_hz": sample_rate_hz,
+                    "channels": capture_channels,
+                    "frames": frames,
+                    "recorded_unix": 1_700_000_000u64 + u64::from(channel),
+                    "level_dbfs": level_dbfs,
+                }));
+            }
+            let receipt = json!({
+                "schema": "khaen-measure-tool-receipt/v1",
+                "tool": self.name(),
+                "tool_version": "test",
+                "recorded_unix": 1_700_000_000u64,
+                "audible": request.audible,
+                "project": request.project,
+                "sample_rate_hz": sample_rate_hz,
+                "captures": captures,
+            });
+            let bytes = serde_json::to_vec_pretty(&receipt)
+                .map_err(|error| MeasureError::tool(format!("receipt: {error}")))?;
+            fs::write(request.measurement_dir.join(TOOL_RECEIPT_FILE), bytes)
+                .map_err(|error| MeasureError::tool(format!("receipt write: {error}")))?;
+            Ok(())
+        }
+    }
+
+    /// 造一份峰值已知的 24-bit PCM WAV（第一帧 = 目标峰值，其余静音；每个声道同一信号）。
+    fn wav_with_peak_dbfs(
+        peak_dbfs: f64,
+        channels: u16,
+        sample_rate_hz: u32,
+        frames: usize,
+    ) -> Vec<u8> {
+        let amplitude = if peak_dbfs.is_finite() {
+            10.0f64.powf(peak_dbfs / 20.0)
+        } else {
+            0.0
+        };
+        let full_scale = 8_388_607.0f64;
+        let mut pcm = Vec::with_capacity(frames * usize::from(channels) * 3);
+        for frame in 0..frames {
+            let value = if frame == 0 {
+                amplitude.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            let sample = (value * full_scale).round() as i32;
+            let bytes = sample.to_le_bytes();
+            for _ in 0..channels {
+                pcm.extend_from_slice(&bytes[0..3]);
+            }
+        }
+        khaen_calibration::stage_backend::encode_wav_pcm24_interleaved(
+            &pcm,
+            channels,
+            sample_rate_hz,
+        )
     }
 }

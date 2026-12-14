@@ -44,7 +44,9 @@ use serde_json::{json, Map, Value};
 use khaen_core::sha256::sha256_hex;
 
 use super::{StagedControlKind, StagedControlOp};
-use crate::calibration::measure_job::MeasureJobInputs;
+use crate::calibration::measure_job::{
+    MeasureChannelBand, MeasureChannelLevel, MeasureJobInputs, MeasureProbeSpec,
+};
 use crate::calibration::mic;
 use crate::calibration::service::{
     AppliedVersion, ApplyState, CalibrationError, JobApply, JobInputs, JobQuery, JobRecord,
@@ -884,12 +886,204 @@ fn parse_measure_inputs(object: &Map<String, Value>) -> Result<MeasureJobInputs,
             ))
         }
     };
+    // T372b：按目标声压的闭环逐通道配平。这里只校验形状/类型（范围、通道子集、预算由服务层
+    // `validate_measure_inputs` 统一兜底，同一个函数 backend 也会再跑一次）。
+    let target_spl_db = optional_number(object, "target_spl_db", "inputs.target_spl_db")?;
+    let levels = parse_measure_levels(object)?;
+    let bands = parse_measure_bands(object)?;
+    let probe = parse_measure_probe(object)?;
     Ok(MeasureJobInputs {
         project,
         channels,
         level_dbfs,
         sample_rate_hz,
+        target_spl_db,
+        levels,
+        bands,
+        probe,
     })
+}
+
+/// 可选数字字段（缺省/`null` = None；不是数字 -> 400，字段名带完整路径）。
+fn optional_number(
+    object: &Map<String, Value>,
+    key: &str,
+    field: &str,
+) -> Result<Option<f64>, CalibrationError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => Ok(Some(number.as_f64().unwrap_or(f64::NAN))),
+        Some(_) => Err(CalibrationError::invalid_request(
+            field,
+            format!("{field} must be a number"),
+        )),
+    }
+}
+
+/// 可选数组字段（缺省/`null` = None；不是数组 -> 400，字段名带完整路径）。
+fn optional_array<'a>(
+    object: &'a Map<String, Value>,
+    key: &str,
+    field: &str,
+) -> Result<Option<&'a Vec<Value>>, CalibrationError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(entries)) => Ok(Some(entries)),
+        Some(_) => Err(CalibrationError::invalid_request(
+            field,
+            format!("{field} must be an array"),
+        )),
+    }
+}
+
+/// 嵌套对象里的必填数字（错误信息与 `details.field` 都用完整路径 `field`）。
+fn nested_number(
+    object: &Map<String, Value>,
+    key: &str,
+    field: &str,
+) -> Result<f64, CalibrationError> {
+    match object.get(key) {
+        Some(Value::Number(number)) => Ok(number.as_f64().unwrap_or(f64::NAN)),
+        Some(_) => Err(CalibrationError::invalid_request(
+            field,
+            format!("{field} must be a number"),
+        )),
+        None => Err(CalibrationError::invalid_request(
+            field,
+            format!("missing required field {field:?}"),
+        )),
+    }
+}
+
+/// 嵌套对象里的必填非负整数（通道号；错误信息与 `details.field` 都用完整路径）。
+fn nested_u32(
+    object: &Map<String, Value>,
+    key: &str,
+    field: &str,
+) -> Result<u32, CalibrationError> {
+    let number = match object.get(key) {
+        Some(Value::Number(number)) => number.as_u64().ok_or_else(|| {
+            CalibrationError::invalid_request(
+                field,
+                format!("{field} must be a non-negative integer"),
+            )
+        })?,
+        Some(_) => {
+            return Err(CalibrationError::invalid_request(
+                field,
+                format!("{field} must be a non-negative integer"),
+            ))
+        }
+        None => {
+            return Err(CalibrationError::invalid_request(
+                field,
+                format!("missing required field {field:?}"),
+            ))
+        }
+    };
+    u32::try_from(number).map_err(|_| {
+        CalibrationError::invalid_request(field, format!("{field} {number} does not fit in u32"))
+    })
+}
+
+/// 解析 `inputs.levels`：`[{channel, level_dbfs}]`（T372b 的显式逐通道电平）。
+fn parse_measure_levels(
+    object: &Map<String, Value>,
+) -> Result<Option<Vec<MeasureChannelLevel>>, CalibrationError> {
+    let Some(entries) = optional_array(object, "levels", "inputs.levels")? else {
+        return Ok(None);
+    };
+    let mut levels = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let field = format!("inputs.levels[{index}]");
+        let Some(entry) = entry.as_object() else {
+            return Err(CalibrationError::invalid_request(
+                &field,
+                format!("{field} must be an object with channel and level_dbfs"),
+            ));
+        };
+        reject_unknown_fields(entry, &["channel", "level_dbfs"], &field)?;
+        levels.push(MeasureChannelLevel {
+            channel: nested_u32(entry, "channel", &format!("{field}.channel"))?,
+            level_dbfs: nested_number(entry, "level_dbfs", &format!("{field}.level_dbfs"))?,
+        });
+    }
+    Ok(Some(levels))
+}
+
+/// 解析 `inputs.bands`：`[{channel, start_hz, end_hz}]`（T372b 的逐通道带限）。
+fn parse_measure_bands(
+    object: &Map<String, Value>,
+) -> Result<Option<Vec<MeasureChannelBand>>, CalibrationError> {
+    let Some(entries) = optional_array(object, "bands", "inputs.bands")? else {
+        return Ok(None);
+    };
+    let mut bands = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let field = format!("inputs.bands[{index}]");
+        let Some(entry) = entry.as_object() else {
+            return Err(CalibrationError::invalid_request(
+                &field,
+                format!("{field} must be an object with channel, start_hz and end_hz"),
+            ));
+        };
+        reject_unknown_fields(entry, &["channel", "start_hz", "end_hz"], &field)?;
+        bands.push(MeasureChannelBand {
+            channel: nested_u32(entry, "channel", &format!("{field}.channel"))?,
+            start_hz: nested_number(entry, "start_hz", &format!("{field}.start_hz"))?,
+            end_hz: nested_number(entry, "end_hz", &format!("{field}.end_hz"))?,
+        });
+    }
+    Ok(Some(bands))
+}
+
+/// 解析 `inputs.probe`：`{seconds?, repeats?}`（T372b 的探针扫频形状；缺省 1 s × 1 遍）。
+fn parse_measure_probe(
+    object: &Map<String, Value>,
+) -> Result<Option<MeasureProbeSpec>, CalibrationError> {
+    let Some(value) = object.get("probe") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(entry) = value.as_object() else {
+        return Err(CalibrationError::invalid_request(
+            "inputs.probe",
+            "inputs.probe must be an object with optional seconds and repeats",
+        ));
+    };
+    reject_unknown_fields(entry, &["seconds", "repeats"], "inputs.probe")?;
+    let defaults = MeasureProbeSpec::default();
+    let seconds = match entry.get("seconds") {
+        None | Some(Value::Null) => defaults.seconds,
+        Some(Value::Number(number)) => number.as_f64().unwrap_or(f64::NAN),
+        Some(_) => {
+            return Err(CalibrationError::invalid_request(
+                "inputs.probe.seconds",
+                "inputs.probe.seconds must be a number",
+            ))
+        }
+    };
+    let repeats = match entry.get("repeats") {
+        None | Some(Value::Null) => defaults.repeats,
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| {
+                CalibrationError::invalid_request(
+                    "inputs.probe.repeats",
+                    "inputs.probe.repeats must be a non-negative integer",
+                )
+            })?,
+        Some(_) => {
+            return Err(CalibrationError::invalid_request(
+                "inputs.probe.repeats",
+                "inputs.probe.repeats must be a non-negative integer",
+            ))
+        }
+    };
+    Ok(Some(MeasureProbeSpec { seconds, repeats }))
 }
 
 fn parse_job_inputs(
@@ -2773,5 +2967,99 @@ mod tests {
             assert!(parse_centers(Some(&bad)).is_err(), "{bad}");
         }
         assert!(parse_centers(None).is_err());
+    }
+
+    /// T372b：`inputs.target_spl_db/levels/bands/probe` 的 REST 形状（类型/未知字段一律 400）。
+    ///
+    /// 这一层只做形状：范围（60..=95 dB SPL、20..=20000 Hz、0.25..=5 s、1..=8 遍）与通道子集
+    /// 由服务层 `validate_measure_inputs` 统一判（同一个函数 backend 也会再跑一次），
+    /// 所以这里只断言"拼得对、缺省填对、形状错报对字段"。
+    #[test]
+    fn measure_level_inputs_are_parsed_from_the_request_shape() {
+        let mut object = Map::new();
+        object.insert("audible".into(), json!(true));
+        object.insert("channels".into(), json!([0, 7]));
+        object.insert("target_spl_db".into(), json!(80.0));
+        object.insert(
+            "levels".into(),
+            json!([{ "channel": 0, "level_dbfs": -40.0 }]),
+        );
+        object.insert(
+            "bands".into(),
+            json!([{ "channel": 7, "start_hz": 20.0, "end_hz": 200.0 }]),
+        );
+        // probe 只给 seconds：repeats 必须落到缺省 1 遍（不是 0）。
+        object.insert("probe".into(), json!({ "seconds": 0.5 }));
+        let inputs = parse_measure_inputs(&object).expect("合法形状");
+        assert_eq!(inputs.target_spl_db, Some(80.0), "{inputs:?}");
+        assert_eq!(
+            inputs.levels,
+            Some(vec![MeasureChannelLevel {
+                channel: 0,
+                level_dbfs: -40.0
+            }]),
+            "{inputs:?}"
+        );
+        assert_eq!(
+            inputs.bands,
+            Some(vec![MeasureChannelBand {
+                channel: 7,
+                start_hz: 20.0,
+                end_hz: 200.0
+            }]),
+            "{inputs:?}"
+        );
+        assert_eq!(
+            inputs.probe,
+            Some(MeasureProbeSpec {
+                seconds: 0.5,
+                repeats: 1
+            }),
+            "{inputs:?}"
+        );
+
+        // 省略全部新字段 = 与 T371 逐字一致的空集合。
+        let mut plain = Map::new();
+        plain.insert("audible".into(), json!(true));
+        let inputs = parse_measure_inputs(&plain).expect("老形状");
+        assert!(inputs.level_inputs().is_empty(), "{inputs:?}");
+
+        // 形状错：400 + details.field 指到具体字段（稳定码是 invalid_request）。
+        for (key, value, field) in [
+            ("target_spl_db", json!("loud"), "inputs.target_spl_db"),
+            ("levels", json!(5), "inputs.levels"),
+            (
+                "levels",
+                json!([{ "channel": 0 }]),
+                "inputs.levels[0].level_dbfs",
+            ),
+            (
+                "levels",
+                json!([{ "channel": 0, "level_dbfs": -40.0, "extra": 1 }]),
+                "inputs.levels[0].extra",
+            ),
+            (
+                "bands",
+                json!([{ "channel": 7, "start_hz": 20.0, "end_hz": "high" }]),
+                "inputs.bands[0].end_hz",
+            ),
+            ("probe", json!([]), "inputs.probe"),
+            (
+                "probe",
+                json!({ "seconds": 1.0, "loops": 2 }),
+                "inputs.probe.loops",
+            ),
+        ] {
+            let mut bad = Map::new();
+            bad.insert("audible".into(), json!(true));
+            bad.insert(key.into(), value.clone());
+            let error = parse_measure_inputs(&bad).expect_err("形状错必须拒");
+            assert_eq!(error.code(), code::INVALID_REQUEST, "{key}={value}");
+            assert_eq!(
+                error.details().get("field"),
+                Some(&json!(field)),
+                "{key}={value}"
+            );
+        }
     }
 }

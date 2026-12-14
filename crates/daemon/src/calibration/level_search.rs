@@ -75,8 +75,8 @@
 //! （T372b 的 measure job）填进 [`LevelProbe`]；本模块只回答"下一轮每个通道打多少 dBFS、
 //! 这一轮算不算收敛/不可能"。纯 CPU + 少量 Vec 分配，不在 RT 路径上调用。
 
-// TODO(T372b)：本模块尚未接进 measure job（正式测量仍用固定电平）；接线时删除这行 allow。
-#![allow(dead_code)]
+// T372b 已接线（`measure_job::run_level_search` 用它做每轮决策），所以不再需要 crate 级
+// `#![allow(dead_code)]`。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -383,6 +383,17 @@ pub enum RoundStatus {
 }
 
 impl RoundStatus {
+    /// 稳定的机器名（`snake_case`，与 serde 的 `rename_all` 输出一致）：给人读的逐轮摘要
+    /// （job 失败消息）用它，避免在 daemon 侧再抄一份状态名。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Continue => "continue",
+            Self::Converged => "converged",
+            Self::Exhausted => "exhausted",
+            Self::Impossible => "impossible",
+        }
+    }
+
     /// 是否终态（终态轮不带下一轮电平）。
     pub const fn is_terminal(self) -> bool {
         !matches!(self, Self::Continue)
