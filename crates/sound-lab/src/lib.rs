@@ -41,6 +41,7 @@ pub mod io;
 pub mod metrics;
 pub mod music;
 pub mod nbd;
+pub mod plantdiff;
 pub mod report;
 
 pub use cli::run;
