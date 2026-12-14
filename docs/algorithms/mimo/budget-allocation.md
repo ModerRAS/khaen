@@ -105,6 +105,7 @@ budget_db 与 cap_db 都是复合增益上限，基准是数字顶 0 dBFS：内�
 | 目标激励过低 | 目标 -55.8 dBFS、抵消 -25..-28 dBFS，低音炮不出力 | lab stim --mode seq 默认 solo（目标 -24.5 dBFS，文件峰值=目标峰值，可播不夹断） |
 | 低音炮自动待机 | 无前导时 lane4 只测到 56.7 dB SPL | KH 750 需 >5 s 持续信号；唤醒前导默认 6 s（45 Hz、-30 dB、只送目标通道） |
 | 前导被当测量段 | 切段从 0 s 起 | measure/plant 读 stim.json 的 measure_offset_s（测试相关峰 1.000000） |
+| plant 绝对标度带激励电平 | 两批 plant 幅度差 = 当次激励电平差，看着像"路径变了"（12-12 的 7 dB 假缺口） | 反卷积只除掉扫频的**形状**、不除驱动**电平** ⇒ plant ∝ 10^(target_peak_dbfs/20)·10^(play_gain_db/20)·真实路径。跨会话比幅度**必须先归一**：plant_norm = plant × 10^(−(target_peak_dbfs − REF)/20)（REF 任取，建议 -24.5），并要求 play --gain-db=0、录音链增益不变、stim 的 mode/系数集相同（joint 解还含对角 FIR）。T351 之前的 plant（逐文件按整文件峰值归一、g_k 从未落盘）与任何新集**不可比**，只能重测。账本见 measure.json 的 stim.target_peak_dbfs / stim.measure_offset_s（2026-12-14 T378 起写入） |
 | 管道截断让 CI 误判 | exit 101 + panic | 全 CLI 输出走 outln!/out!（BrokenPipe -> exit 0） |
 
 ## 11. 当前状态与数据来源（按 docs/algorithms 规则补齐）

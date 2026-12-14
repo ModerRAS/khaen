@@ -2905,35 +2905,194 @@ fn plant_usage() -> String {
         "测量段起点: 给了 --version 时自动读该版本 stim.json 的 measure_offset_s（唤醒前导长度），",
         "           也可用 --measure-offset-s <秒> 直接指定；没账本按 0（2026-12-14 那次录音的布局）",
         "",
+        "绝对标度: 反卷积只除掉扫频形状、**不除驱动电平** ⇒ plant ∝ 当次激励电平。measure.json 的",
+        "           stim.target_peak_dbfs / stim.measure_offset_s 记当次采集的激励账本（来自 --version",
+        "           的 stim.json 的 scale 段）。跨会话比幅度前必须归一：",
+        "           plant_norm = plant × 10^(−(target_peak_dbfs − REF)/20)；旧 stim 的 g_k 未落盘 ⇒ 不可比。",
+        "           账本不在手边时用 --target-peak-dbfs <dBFS> 显式给出（不猜）。",
+        "",
         "用法:",
         "  khaen-sound lab plant --wav <录音> --tag <目录名> [--single-lane <0..4>]",
         "                         [--sweep <sweep.f64> | --version <id>] [--offsets a,b,c,d,e]",
-        "                         [--measure-offset-s <秒>]",
+        "                         [--measure-offset-s <秒>] [--target-peak-dbfs <dBFS>]",
         "",
         "共同参数: --data-dir <DIR>（默认 /var/lib/khaen-sound/lab，或环境变量 KHAEN_SOUND_LAB）",
-        "产物: <data-dir>/plants/<tag>/plant_<lane>.f64 + measure.json",
+        "产物: <data-dir>/plants/<tag>/plant_<lane>.f64 + measure.json（含 stim / plant_scale 账本）",
         "边界: 只解析已有录音，不出声、不打开任何音频设备。",
     ]
     .join("\n")
 }
 
-/// 测量段在文件/录音里的起点（秒）：优先 --measure-offset-s，否则读版本 stim.json 的
-/// measure_offset_s（唤醒前导长度）。没有账本就按 0——即 2026-12-14 那次录音的布局。
-fn plant_measure_offset(data_dir: &Path, rest: &[String]) -> f64 {
-    if let Some(v) = opt(rest, "--measure-offset-s").and_then(|s| s.parse::<f64>().ok()) {
-        return v.max(0.0);
+/// 一次 plant 采集的激励账本：plant 的**绝对标度**由当次激励电平决定，必须与 plant 一起落盘。
+///
+/// 为什么（2026-12-14 审计，与 12-12 的「7 dB 假缺口」同源）：`dsp::deconvolve` 只除掉参考
+/// 扫频（`stim/sweep.f64`，峰值归一 1.0）的**形状与相位**，不除驱动**电平**，所以
+/// `plant ∝ 10^(target_peak_dbfs/20)`（还要再乘 play 的 `--gain-db` 与录音链增益）。
+/// 12-11 的 plant 带着"当次激励有多响"的印记，跨会话直接比幅度就得到 7 dB 假缺口。
+/// `stim.json` 早就有 `scale.target_peak_dbfs`，但 plant 产物 `measure.json` 从来没抄过来，
+/// 于是"两批 plant 能不能比"只能靠人记。这里把当次激励电平与测量段起点写进 measure.json。
+///
+/// 语义边界：本结构只**记录**，不参与反卷积——`plant_*.f64` 的数值一个字节都不改
+/// （守它的是 tests::plant_measure_ledger_adds_fields_without_changing_plant_values）。
+#[derive(Clone, Debug, Default, PartialEq)]
+struct PlantDrive {
+    /// 当次目标通道的激励电平（dBFS，峰值口径）；None = 不可知（不猜）
+    target_peak_dbfs: Option<f64>,
+    /// 测量段在录音文件里的起点（秒）= 唤醒前导长度
+    measure_offset_s: f64,
+    /// 账本来源，供读者判断能不能信：stim.json.scale / stim.json / args / none
+    source: String,
+    /// stim 版本号（给了 --version 且读到 stim.json 时）
+    version: Option<String>,
+    /// 布局：solo / cancel
+    layout: Option<String>,
+    /// per_column / joint_matrix_5x5（joint 的 plant 还含目标通道自己的对角 FIR）
+    mode: Option<String>,
+    /// stim.json 的 scale.mode：per_target_lane（T358+，可用来读电平）/ common（T351/T357 旧口径，读不得）
+    scale_mode: Option<String>,
+    /// 本 lane 文件的 g_k（只有 stim.json 的 scale 段有）
+    g_k: Option<f64>,
+    /// target_peak_dbfs / g_k 为什么是 null（不许让读者去猜）
+    note: Option<String>,
+}
+
+impl PlantDrive {
+    fn to_json(&self) -> Value {
+        json!({
+            "target_peak_dbfs": self.target_peak_dbfs,
+            "measure_offset_s": self.measure_offset_s,
+            "source": self.source,
+            "stim_version": self.version,
+            "layout": self.layout,
+            "mode": self.mode,
+            "scale_mode": self.scale_mode,
+            "g_k": self.g_k,
+            "note": self.note,
+        })
     }
+}
+
+/// plant 绝对标度的定义与「跨会话能不能比」的判据（文档性字段，写进 measure.json）。
+///
+/// 为什么把这几行字写进产物：12-12 的 7 dB 缺口不是算错的，是**口径没写下来**——谁看到
+/// `plant_4.f64` 都不会知道它带着 −24.5 dBFS 的激励刻度。字段只加不改，老读者不受影响。
+fn plant_scale_json() -> Value {
+    json!({
+        "includes_drive_level": true,
+        "reference_sweep_peak": 1.0,
+        "definition": "plant = ifft(FFT(rec)·conj(FFT(sweep)) / (|FFT(sweep)|² + 1e-3·max|S|²)) 后过 PLANT_BAND 带通：只除掉参考扫频的形状与相位，**不除**驱动电平",
+        "drive_ratio": "plant ≈ 10^(target_peak_dbfs/20) · 10^(play_gain_db/20) · H（H = 真实路径，含功放/麦克风/接口增益）",
+        "cross_session": "跨会话比幅度前必须归一：plant_norm = plant × 10^(−(target_peak_dbfs − REF_dbfs)/20)（REF 任取，建议 −24.5）；并要求 play --gain-db=0、录音链增益不变、stim 的 mode/系数集相同（joint 解的 plant 还含目标通道自己的对角 FIR，换系数集就不可比）",
+        "not_comparable": "T351 之前的 stim（逐文件按整文件峰值归一、g_k 从未落盘）与任何新集：逐路标度未知 ⇒ 不可比，只能重测。因此 stim.json 的 scale 段只认 mode=per_target_lane；T351/T357 的 mode=common 里 target_peak_dbfs 是**整文件峰值**（当年目标通道比它低 cancel_over_target，12-14 实测 +27..+31 dB），不是目标通道电平",
+        "ab_note": "solo 与 cancel 两种布局里目标通道的驱动逐样本相同，所以两种布局测出的 plant 可以直接比（见 render_solo_lane 的注释）",
+    })
+}
+
+/// 收集当次采集的激励账本：`--version` 读该版本 `stim.json` 的 scale 段
+/// （target_peak_dbfs / g_k）与 measure_offset_s；显式 `--measure-offset-s` /
+/// `--target-peak-dbfs` 优先于账本（解析历史录音时账本可能根本不在手边）。
+///
+/// 优先级必须与旧行为一致：measure_offset_s 原来是「--measure-offset-s > stim.json > 0」。
+/// 账本缺失时 target_peak_dbfs 记 null + note，**不猜**（猜系数重标定正是 12-12 的教训）。
+fn plant_drive(data_dir: &Path, rest: &[String], lane: Option<usize>) -> PlantDrive {
+    let mut d = PlantDrive {
+        source: "none".to_string(),
+        ..PlantDrive::default()
+    };
     if let Some(id) = opt(rest, "--version") {
         let p = report::version_dir(data_dir, id).join("stim/stim.json");
-        if let Ok(txt) = std::fs::read_to_string(&p) {
-            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                if let Some(o) = v.get("measure_offset_s").and_then(Value::as_f64) {
-                    return o.max(0.0);
+        let parsed = std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        match parsed {
+            Some(v) => {
+                d.version = Some(id.to_string());
+                d.layout = v.get("layout").and_then(Value::as_str).map(str::to_string);
+                d.mode = v.get("mode").and_then(Value::as_str).map(str::to_string);
+                d.measure_offset_s = v
+                    .get("measure_offset_s")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                let scale = v.get("scale");
+                d.scale_mode = scale
+                    .and_then(|s| s.get("mode"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                // 只认 per_target_lane 口径（T358 起）：那时 scale.target_peak_dbfs 才是**目标通道**
+                // 的测量段峰值。T351/T357 的 scale 段是同名字段的旧口径（mode=common，target 是
+                // **整文件**峰值的目标），拿它当目标通道电平会差 cancel_over_target（12-14 实测
+                // +27..+31 dB）——比没记账更糟，所以宁可不采用、只记 null + note。
+                let per_target = d.scale_mode.as_deref() == Some("per_target_lane");
+                if per_target {
+                    d.target_peak_dbfs = scale
+                        .and_then(|s| s.get("target_peak_dbfs"))
+                        .and_then(Value::as_f64);
+                    if let Some(k) = lane {
+                        d.g_k = scale
+                            .and_then(|s| s.get("files"))
+                            .and_then(Value::as_array)
+                            .and_then(|f| f.get(k))
+                            .and_then(|r| r.get("g_k"))
+                            .and_then(Value::as_f64);
+                    }
                 }
+                if d.target_peak_dbfs.is_some() {
+                    d.source = "stim.json.scale".to_string();
+                } else {
+                    d.source = "stim.json".to_string();
+                    let why = if scale.is_none() {
+                        "该 stim.json 没有 scale 段（2026-12-14 之前按整文件峰值归一的那批）"
+                            .to_string()
+                    } else if !per_target {
+                        format!(
+                            "该 stim.json 的 scale 段是旧口径（mode={}：target_peak_dbfs 是**整文件峰值**的目标，不是目标通道的激励电平）",
+                            d.scale_mode.as_deref().unwrap_or("缺")
+                        )
+                    } else {
+                        "该 stim.json 的 scale 段没有 target_peak_dbfs".to_string()
+                    };
+                    d.note = Some(format!(
+                        "{why}：当次目标通道的真实激励电平没有落盘 ⇒ 跨会话不可归一、不可比，只能重测（不拿同名字段猜）"
+                    ));
+                }
+            }
+            None => {
+                d.note = Some(format!(
+                    "读不到激励账本 {}：target_peak_dbfs 未知（不猜；可用 --target-peak-dbfs 显式给出）",
+                    p.display()
+                ));
             }
         }
     }
-    0.0
+    if let Some(o) = opt(rest, "--measure-offset-s").and_then(|s| s.parse::<f64>().ok()) {
+        d.measure_offset_s = o.max(0.0);
+        if !d.source.starts_with("stim.json") {
+            d.source = "args".to_string();
+        }
+    }
+    if let Some(lv) = opt(rest, "--target-peak-dbfs").and_then(|s| s.parse::<f64>().ok()) {
+        d.target_peak_dbfs = Some(lv);
+        d.note = None;
+        d.source = if d.version.is_some() {
+            "args(over stim.json)".to_string()
+        } else {
+            "args".to_string()
+        };
+    }
+    d
+}
+
+/// 解释「plant 的绝对标度凭什么」的一行：先说电平与来源，再说跨会话怎么归一。
+fn plant_drive_line(d: &PlantDrive) -> String {
+    let level = match d.target_peak_dbfs {
+        Some(v) => format!("{v:.2} dBFS"),
+        None => "未知（不猜）".to_string(),
+    };
+    format!(
+        "激励电平账本：target_peak_dbfs={level}（来源 {}）—— plant 的绝对标度 = 该电平 × 真实路径，跨会话比幅度前必须归一 plant × 10^(−(target−REF)/20)（判据见 measure.json 的 plant_scale）",
+        d.source
+    )
 }
 
 fn find_sweep(data_dir: &Path, rest: &[String]) -> Result<Vec<f64>> {
@@ -2978,12 +3137,15 @@ fn cmd_plant(data_dir: &Path, rest: &[String]) -> Result<i32> {
         if opt(rest, "--offsets").is_some() {
             outln!("提示：--single-lane 时 --offsets 不参与（一路一文件的录音只有 0 s 起的一段）");
         }
-        let offset_s = plant_measure_offset(data_dir, rest);
-        return plant_single_lane(data_dir, &wav, tag, &sweep, &p, k, offset_s);
+        // 激励账本（target_peak_dbfs / measure_offset_s）与切段起点同源：都给 --version 时
+        // 一次读 stim.json，避免"切段按 A 版本、记账按 B 版本"这种口径漂移。
+        let drive = plant_drive(data_dir, rest, Some(k));
+        return plant_single_lane(data_dir, &wav, tag, &sweep, &p, k, &drive);
     }
 
     // 旧布局：一份录音里 5 段分列。
     let offsets = parse_offsets(rest);
+    let drive = plant_drive(data_dir, rest, None);
     let pre = p.pre();
     let m = measure_segs(
         &wav,
@@ -3023,6 +3185,7 @@ fn cmd_plant(data_dir: &Path, rest: &[String]) -> Result<i32> {
     outln!(
         "  驱动标度：按参考 sweep 峰值折算；新 stim 每个文件按目标通道归一（stim.json 的 scale 段有 g_k / target_peak_dbfs / global_peak_dbfs）。旧 stim 的 plant 带未知逐路标度，需用新 stim 重测（不事后猜系数重标定）"
     );
+    outln!("  {}", plant_drive_line(&drive));
     outln!(
         "  共同时基：第一段直达声 {:.1} ms，基准 base = {} 采样",
         m.first_peak as f64 * 1e3 / p.fs,
@@ -3084,6 +3247,9 @@ fn cmd_plant(data_dir: &Path, rest: &[String]) -> Result<i32> {
         "fir_taps": FIR_TAPS,
         "offsets_s": offsets,
         "sweep_sha256": sweep_sha256(&sweep),
+        // 绝对标度账本（只加不改）：plant 带着当次激励电平，跨会话比幅度必须按 target_peak_dbfs 归一。
+        "stim": drive.to_json(),
+        "plant_scale": plant_scale_json(),
         "plants": plant_refs,
         "lanes": (0..m.segs.len()).map(|k| json!({
             "lane": k, "phys": LANE_PHYS[k], "offset_s": offsets[k],
@@ -3115,9 +3281,10 @@ fn plant_single_lane(
     sweep: &[f64],
     p: &LabParams,
     k: usize,
-    measure_offset_s: f64,
+    drive: &PlantDrive,
 ) -> Result<i32> {
     let pre = p.pre();
+    let measure_offset_s = drive.measure_offset_s;
     let m = measure_one_lane(
         wav,
         sweep,
@@ -3145,6 +3312,8 @@ fn plant_single_lane(
         "ir_len": m.ir_len,
         "onset_ms": m.onset as f64 * 1e3 / p.fs,
         "level_dbfs": m.level_db,
+        // 绝对标度账本（只加不改）：这一路的 plant 带着当次激励电平，跨会话比幅度必须按它归一。
+        "stim": drive.to_json(),
         "plant": {"name": name, "len": len, "sha256": sha},
     });
     let meta = upsert_lane_measure(&out, tag, p, pre, &sweep_sha256(sweep), run)?;
@@ -3173,6 +3342,7 @@ fn plant_single_lane(
     outln!(
         "  驱动标度：按参考 sweep 峰值折算；新 stim 每个文件按目标通道归一（stim.json 的 scale 段有 g_k / target_peak_dbfs / global_peak_dbfs）。旧 stim 的 plant 带未知逐路标度，需用新 stim 重测（不事后猜系数重标定）"
     );
+    outln!("  {}", plant_drive_line(drive));
     outln!(
         "  共同时基：直达声 {:.1} ms，基准 base = {} 采样；本录音只认测量段（文件内 {:.2} s 起）的一段",
         m.first_peak as f64 * 1e3 / p.fs,
@@ -3256,6 +3426,8 @@ fn upsert_lane_measure(
         .and_then(|v| v.get("runs").and_then(Value::as_array).cloned())
         .unwrap_or_default();
     let k = run.get("lane").and_then(Value::as_u64).unwrap_or(u64::MAX);
+    // 顶层 stim = 本次写入那一路的账本（每路各自的见 runs[].stim：5 次运行可能来自不同 stim 版本）。
+    let stim = run.get("stim").cloned().unwrap_or(Value::Null);
     runs.retain(|r| r.get("lane").and_then(Value::as_u64) != Some(k));
     runs.push(run);
     runs.sort_by_key(|r| r.get("lane").and_then(Value::as_u64).unwrap_or(u64::MAX));
@@ -3288,6 +3460,9 @@ fn upsert_lane_measure(
         "sweep_sha256": sweep_sha,
         "ready_lanes": ready_lanes,
         "missing_lanes": missing_lanes,
+        // 绝对标度账本（只加不改）：顶层是本次写入那一路的，每路各自见 runs[].stim。
+        "stim": stim,
+        "plant_scale": plant_scale_json(),
         // 兼容字段：老读者按 plants / lanes 取（旧多段布局也是这两个键）。
         "plants": plants,
         "lanes": runs.iter().map(|r| json!({
@@ -4579,6 +4754,293 @@ mod tests {
         assert_eq!(plants.len(), LANE_PHYS.len());
         assert_eq!(plants[0]["present"], json!(true));
         assert_eq!(plants[2]["present"], json!(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------ plant 绝对标度 vs 激励电平（2026-12-14 审计）
+
+    /// 一段已知 plant `h` 按给定激励电平（dBFS；参考 sweep 峰值归一 1.0）录音：
+    /// 录音内容 = 10^(drive_db/20) · (sweep ⊛ h)。
+    fn synth_lane_rec_at_drive(lead: usize, h: &[f64], drive_db: f64) -> Vec<f64> {
+        let a = 10f64.powf(drive_db / 20.0);
+        let conv = sweep_conv(&test_sweep(), h);
+        let mut rec = vec![0.0f64; lead + conv.len() + 40_000];
+        for (i, v) in conv.iter().enumerate() {
+            rec[lead + i] = a * v;
+        }
+        rec
+    }
+
+    /// 把已知 plant 按段内峰值对齐塞进一个段长缓冲，返回它的段内 RMS 电平（dB）——
+    /// 用来和反卷积结果比绝对幅度（与 single_lane_recording_recovers_its_own_plant 同口径）。
+    fn placed_plant_level(p: &LabParams, seg: &[f64], h: &[f64]) -> f64 {
+        let peak = crate::dsp::argmax_abs(seg);
+        let rel = p.pre().saturating_sub(peak);
+        let mut want = vec![0.0f64; p.seg];
+        for (i, v) in h.iter().enumerate() {
+            if rel + i < want.len() {
+                want[rel + i] = *v;
+            }
+        }
+        seg_level_db(&want)
+    }
+
+    /// 问题 1/3 的合成判据：反卷积只除掉扫频**形状**、**不除**驱动**电平**。
+    ///
+    /// 同一个真 plant `h`，用 −24.5 与 −30.5 dBFS 两种激励各录一次：
+    /// ① 每次恢复值都必须 ≈ 10^(drive/20)·h（不是 h 本身）；
+    /// ② 两次 plant 的幅度差必须 ≈ 激励电平差 6.00 dB —— 这就是"跨会话直接比 plant 会得到
+    ///   假路径差"的量化形式，也是先归一 plant × 10^(−(target−REF)/20) 的依据。
+    #[test]
+    fn plant_keeps_the_stimulus_level_so_cross_session_needs_normalisation() {
+        let p = LabParams::default();
+        let sweep = test_sweep();
+        let h = synth_plant(1e-4);
+        let mut levels = Vec::new();
+        for (idx, drive_db) in [-24.5f64, -30.5].iter().enumerate() {
+            let lead = (0.2 * p.fs) as usize;
+            let rec = synth_lane_rec_at_drive(lead, &h, *drive_db);
+            let dir = temp_plant_dir(&format!("drive-{idx}"));
+            let wav = write_mono_wav(&dir, "lane0.wav", &rec);
+            let m = measure_one_lane(
+                &wav,
+                &sweep,
+                &p,
+                0.0,
+                DECONV_BAND,
+                PLANT_BAND,
+                FIR_TAPS,
+                p.pre(),
+            )
+            .expect("单路解析失败");
+            let a = 10f64.powf(*drive_db / 20.0);
+            let scaled: Vec<f64> = h.iter().map(|v| v * a).collect();
+            let d = seg_level_db(&m.seg) - placed_plant_level(&p, &m.seg, &scaled);
+            assert!(
+                d.abs() < 1.0,
+                "激励 {drive_db:.1} dBFS：恢复的 plant 应 = 10^(drive/20)×h（差 {d:.2} dB）"
+            );
+            levels.push(seg_level_db(&m.seg));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let d = levels[0] - levels[1];
+        assert!(
+            (d - 6.0).abs() < 0.5,
+            "两种激励电平的 plant 差 {d:.2} dB（应 ≈ 6.00 dB = 电平差；跨会话比 plant 必须先归一）"
+        );
+    }
+
+    /// 问题 2/4：measure.json 必须记下当次采集的激励账本（target_peak_dbfs / measure_offset_s），
+    /// 且**只加字段、不改数值**——给不给账本，plant_*.f64 逐字节一致。
+    #[test]
+    fn plant_measure_ledger_adds_fields_without_changing_plant_values() {
+        let p = LabParams::default();
+        let dir = temp_plant_dir("ledger");
+        let sweep = test_sweep();
+        io::write_f64(dir.join("sweep.f64"), &sweep).expect("写 sweep 失败");
+        // 版本目录：stim.json 的 scale 段 = 当次采集真实的驱动电平账本
+        let vdir = dir.join("v1");
+        std::fs::create_dir_all(vdir.join("stim")).expect("建 stim 目录失败");
+        io::write_text(
+            vdir.join("stim/stim.json"),
+            &serde_json::to_string(&json!({
+                "schema": "khaen-sound-lab/stim/v1",
+                "layout": "solo",
+                "mode": "per_column",
+                "level_dbfs": -24.5,
+                "measure_offset_s": 0.0,
+                "scale": {
+                    // T358 起的口径：target_peak_dbfs = 目标通道测量段峰值（读它才不差 30 dB）
+                    "mode": "per_target_lane",
+                    "target_peak_dbfs": -24.5,
+                    "measure_offset_s": 0.0,
+                    "files": [{"lane": 0, "g_k": 0.0596402}],
+                },
+            }))
+            .unwrap(),
+        )
+        .expect("写 stim.json 失败");
+        let lead = (0.2 * p.fs) as usize;
+        let rec = synth_lane_rec_at_drive(lead, &synth_plant(1e-4), -24.5);
+        let wav = write_mono_wav(&dir, "lane0.wav", &rec);
+        let sweep_path = dir.join("sweep.f64");
+        let args = |tag: &str, extra: &[&str]| -> Vec<String> {
+            let mut a: Vec<String> = vec![
+                "--wav".to_string(),
+                wav.display().to_string(),
+                "--tag".to_string(),
+                tag.to_string(),
+                "--single-lane".to_string(),
+                "0".to_string(),
+                "--sweep".to_string(),
+                sweep_path.display().to_string(),
+            ];
+            a.extend(extra.iter().map(|s| s.to_string()));
+            a
+        };
+        assert_eq!(
+            cmd_plant(&dir, &args("with-ledger", &["--version", "v1"])).expect("plant 失败"),
+            0
+        );
+        assert_eq!(
+            cmd_plant(&dir, &args("no-ledger", &[])).expect("plant 失败"),
+            0
+        );
+
+        let read = |tag: &str| -> Value {
+            let t = std::fs::read_to_string(dir.join("plants").join(tag).join("measure.json"))
+                .expect("读 measure.json 失败");
+            serde_json::from_str(&t).expect("measure.json 不是合法 JSON")
+        };
+        let j = read("with-ledger");
+        // 当次激励电平与测量段起点都落盘（问题 2 的答案：现在能据 measure.json 归一）
+        assert!(
+            (j["stim"]["target_peak_dbfs"].as_f64().unwrap() - -24.5).abs() < 1e-12,
+            "measure.json 缺 stim.target_peak_dbfs：{j}"
+        );
+        assert_eq!(j["stim"]["measure_offset_s"].as_f64().unwrap(), 0.0);
+        assert_eq!(j["stim"]["source"], "stim.json.scale");
+        assert_eq!(j["stim"]["stim_version"], "v1");
+        assert_eq!(j["stim"]["layout"], "solo");
+        assert_eq!(j["stim"]["mode"], "per_column");
+        // 只认 per_target_lane 口径：T351/T357 的 scale 段同名字段是"整文件峰值"口径
+        assert_eq!(j["stim"]["scale_mode"], "per_target_lane");
+        assert!((j["stim"]["g_k"].as_f64().unwrap() - 0.0596402).abs() < 1e-12);
+        // 每路各自的账本也在（5 次运行可能来自不同 stim 版本）
+        assert!((j["runs"][0]["stim"]["target_peak_dbfs"].as_f64().unwrap() - -24.5).abs() < 1e-12);
+        // 判据随产物走：plant 含激励电平、跨会话必须归一
+        assert_eq!(j["plant_scale"]["includes_drive_level"], true);
+        assert!(j["plant_scale"]["cross_session"]
+            .as_str()
+            .unwrap()
+            .contains("plant_norm"));
+
+        // 只加字段、不改数值：有账本 / 没账本的 plant_0.f64 必须逐字节一致
+        let with_ledger = std::fs::read(dir.join("plants/with-ledger/plant_0.f64"))
+            .expect("读 plant_0 失败（有账本）");
+        let no_ledger = std::fs::read(dir.join("plants/no-ledger/plant_0.f64"))
+            .expect("读 plant_0 失败（无账本）");
+        assert_eq!(with_ledger, no_ledger, "写账本字段不许改 plant 的数值");
+
+        // 没有账本时 target_peak_dbfs 记 null，不猜
+        let j2 = read("no-ledger");
+        assert!(j2["stim"]["target_peak_dbfs"].is_null());
+        assert_eq!(j2["stim"]["source"], "none");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 账本收集的优先级与"不猜"：显式参数 > stim.json；老 stim.json（没有 scale 段）不拿
+    /// level_dbfs 冒充目标通道电平，只记 null + note（12-12 的教训是"猜系数重标定"）。
+    #[test]
+    fn plant_drive_ledger_prefers_explicit_args_and_never_guesses() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let dir = temp_plant_dir("drive-ledger");
+        // 1) 什么都没有：offset 0、电平未知、来源 none
+        let d = plant_drive(&dir, &s(&[]), Some(0));
+        assert_eq!(d.measure_offset_s, 0.0);
+        assert!(d.target_peak_dbfs.is_none());
+        assert_eq!(d.source, "none");
+        assert!(d.to_json()["target_peak_dbfs"].is_null());
+
+        // 2) --version 读到 scale 段：电平 / offset / g_k / layout / mode 全抄过来
+        let vdir = dir.join("v2");
+        std::fs::create_dir_all(vdir.join("stim")).expect("建 stim 目录失败");
+        io::write_text(
+            vdir.join("stim/stim.json"),
+            &serde_json::to_string(&json!({
+                "layout": "solo",
+                "mode": "joint_matrix_5x5",
+                "measure_offset_s": 6.0,
+                "scale": {"mode": "per_target_lane", "target_peak_dbfs": -24.5, "files": [
+                    {"lane": 0, "g_k": 0.5}, {"lane": 1, "g_k": 0.25}
+                ]},
+            }))
+            .unwrap(),
+        )
+        .expect("写 stim.json 失败");
+        let d = plant_drive(&dir, &s(&["--version", "v2"]), Some(1));
+        assert!((d.target_peak_dbfs.unwrap() - -24.5).abs() < 1e-12);
+        assert_eq!(d.measure_offset_s, 6.0);
+        assert!((d.g_k.unwrap() - 0.25).abs() < 1e-12);
+        assert_eq!(d.layout.as_deref(), Some("solo"));
+        assert_eq!(d.mode.as_deref(), Some("joint_matrix_5x5"));
+        assert_eq!(d.source, "stim.json.scale");
+        // 多段布局没有"本 lane 的 g_k"：不许拿第一路冒充
+        assert!(plant_drive(&dir, &s(&["--version", "v2"]), None)
+            .g_k
+            .is_none());
+
+        // 3) 显式参数优先于账本（解析历史录音时账本可能不在手边）
+        let d = plant_drive(
+            &dir,
+            &s(&[
+                "--version",
+                "v2",
+                "--measure-offset-s",
+                "1.5",
+                "--target-peak-dbfs",
+                "-30.5",
+            ]),
+            Some(0),
+        );
+        assert_eq!(d.measure_offset_s, 1.5);
+        assert!((d.target_peak_dbfs.unwrap() - -30.5).abs() < 1e-12);
+        assert_eq!(d.source, "args(over stim.json)");
+
+        // 4) 老 stim.json（没有 scale 段）：电平 null + note 写清"不可比，只能重测"
+        let vdir = dir.join("v3");
+        std::fs::create_dir_all(vdir.join("stim")).expect("建 stim 目录失败");
+        io::write_text(
+            vdir.join("stim/stim.json"),
+            &serde_json::to_string(&json!({
+                "layout": "solo",
+                "level_dbfs": -24.5,
+                "measure_offset_s": 0.0,
+            }))
+            .unwrap(),
+        )
+        .expect("写 stim.json 失败");
+        let d = plant_drive(&dir, &s(&["--version", "v3"]), Some(0));
+        assert!(
+            d.target_peak_dbfs.is_none(),
+            "没有 scale 段就不许拿 level_dbfs 冒充目标通道电平"
+        );
+        assert!(
+            d.note.as_deref().unwrap().contains("不可比"),
+            "{:?}",
+            d.note
+        );
+        assert_eq!(d.source, "stim.json");
+
+        // 5) T351/T357 形态：scale 段有 mode=common + target_peak_dbfs，但那个数是**整文件峰值**
+        //    的目标（当年目标通道被压到 -55.8 dBFS）。拿它当目标通道电平会差 cancel_over_target
+        //    （12-14 实测 +27..+31 dB）——比没记账更糟，所以必须拒绝。
+        let vdir = dir.join("v4");
+        std::fs::create_dir_all(vdir.join("stim")).expect("建 stim 目录失败");
+        io::write_text(
+            vdir.join("stim/stim.json"),
+            &serde_json::to_string(&json!({
+                "layout": "multi_offset",
+                "measure_offset_s": 0.0,
+                "scale": {
+                    "mode": "common",
+                    "target_peak_dbfs": -24.5,
+                    "global_peak_raw": 22.3,
+                    "files": [{"lane": 0, "raw_peak": 1.0, "rendered_peak_dbfs": -24.5}],
+                },
+            }))
+            .unwrap(),
+        )
+        .expect("写 stim.json 失败");
+        let d = plant_drive(&dir, &s(&["--version", "v4"]), Some(0));
+        assert!(
+            d.target_peak_dbfs.is_none(),
+            "旧口径（mode=common）的 target_peak_dbfs 是整文件峰值，不许当成目标通道电平"
+        );
+        assert_eq!(d.scale_mode.as_deref(), Some("common"));
+        assert!(d.g_k.is_none(), "旧口径没有目标通道的 g_k");
+        let note = d.note.as_deref().unwrap();
+        assert!(note.contains("旧口径") && note.contains("不可比"), "{note}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
