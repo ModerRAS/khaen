@@ -24,6 +24,9 @@ import { ElMessage } from 'element-plus'
 import PageHeader from '@/components/PageHeader.vue'
 import PanelCard from '@/components/PanelCard.vue'
 import RefreshButton from '@/components/RefreshButton.vue'
+import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import { muteConfirm } from '@/components/common/confirmGate'
+import { useConfirmGate } from '@/components/common/useConfirmGate'
 import { formatDaemonError } from '@/api/daemonError'
 import { fetchMuteRestoreStatus, type MuteRestoreView } from '@/api/muteRestore'
 import {
@@ -239,12 +242,38 @@ async function commitDb(): Promise<void> {
  * 与静音状态是两条独立回读字段（`volume.ts` 的 reasons 也逐字段给）。旧写法把两者绑在一起，
  * 一旦 dB 读不到（例如引擎未起来、只报了 muted）整个静音开关就被禁掉——用户点不动又看不出原因。
  */
-async function toggleMute(): Promise<void> {
+async function toggleMute(value?: string | number | boolean): Promise<void> {
   if (busy.value || muted.value === null) return
+  const next = typeof value === 'boolean' ? value : !muted.value
+  // T378：打开静音（true）只会变安静，直接下发；解除静音（false）会让声音立刻出来，必须先确认。
+  const prompt = muteConfirm(t, { nextMuted: next })
+  if (prompt === null) {
+    await commitMute(next)
+    return
+  }
+  askMuteConfirm(prompt, next)
+}
+
+/**
+ * 解除静音的确认门（T378）：2026-12-14 巡检 F2 —— 旧实现单击开关就 PUT {muted:false}，
+ * 等于把「是否出声」的总闸直接打开。确认框文案写清「声音会立刻出来」。
+ */
+const {
+  prompt: confirmMuteRequest,
+  running: confirmMuteRunning,
+  ask: askMuteConfirm,
+  approve: approveMuteConfirm,
+  cancel: cancelMuteConfirm
+} = useConfirmGate<boolean>(async (nextMuted) => {
+  await commitMute(nextMuted)
+})
+
+/** 真正下发静音状态（用户点确认后才走到这里；静态单测钉这条）。 */
+async function commitMute(nextMuted: boolean): Promise<void> {
   busy.value = true
   errorText.value = null
   try {
-    const result = await putVolumeMuted(!muted.value, apiClient)
+    const result = await putVolumeMuted(nextMuted, apiClient)
     applySnapshot(result)
     ElMessage.success(t('volumeV2.muteApplied'))
   } catch (cause) {
@@ -377,6 +406,18 @@ onBeforeUnmount(() => {
         </p>
       </PanelCard>
     </div>
+
+    <!-- 解除静音的二次确认（T378）：静音方向直接下发，只有「解除静音」走这里。 -->
+    <ConfirmDialog
+      :open="confirmMuteRequest !== null"
+      :title="confirmMuteRequest?.title ?? ''"
+      :message="confirmMuteRequest?.message ?? ''"
+      :ok-label="confirmMuteRequest?.ok ?? ''"
+      :cancel-label="t('confirmGate.cancel')"
+      :busy="confirmMuteRunning"
+      @confirm="approveMuteConfirm"
+      @cancel="cancelMuteConfirm"
+    />
   </div>
 </template>
 

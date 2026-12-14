@@ -15,6 +15,9 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { audioProfileState, startSpeakerTest, stopSpeakerTest } from '@/stores/audioProfile'
 import { ensureMeta, metaSpeakerTestReason, metaSpeakerTestState } from '@/stores/meta'
+import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import { speakerSweepConfirm, speakerTestConfirm } from '@/components/common/confirmGate'
+import { useConfirmGate } from '@/components/common/useConfirmGate'
 import type { ChannelAttrRow } from '@/api/channelAttrs'
 
 const props = withDefaults(
@@ -64,6 +67,28 @@ const testableRows = computed(() =>
     role: row.role ?? t('speakerTestUi.unassigned')
   }))
 )
+
+/**
+ * 测试音会立刻让房间出声（工作区规则：出声必须落在允许的时间窗内且用户当轮明确许可），
+ * 所以「播放」与「全部依次测」都先走统一确认门（T378）：单击只摆确认框、一个请求都不发；
+ * 用户点确认后才执行，执行期间重复点击也不会发第二次。
+ */
+type SpeakerTestAction = { kind: 'single'; dac: number } | { kind: 'all' }
+
+const {
+  prompt: confirmRequest,
+  running: confirmRunning,
+  ask: askConfirm,
+  approve: approveConfirm,
+  cancel: cancelConfirm
+} = useConfirmGate<SpeakerTestAction>(async (action) => {
+  if (action.kind === 'all') {
+    // 依次测是几十秒的长动作：确认后立刻开跑，不把确认框挂在整轮循环上。
+    void startAll()
+    return
+  }
+  await startSingle(action.dac)
+})
 
 function clearTimer(): void {
   if (timer !== null) {
@@ -115,17 +140,29 @@ async function play(dac: number): Promise<boolean> {
   return true
 }
 
-async function onRow(dac: number): Promise<void> {
+/** 点行：正在响的那只点「停止」是安全方向，不弹确认；其余一律先确认（会出声）。 */
+function onRow(dac: number): void {
   if (busy.value) return
   if (activeDac.value === dac) {
-    busy.value = true
-    try {
-      await stop()
-    } finally {
-      busy.value = false
-    }
+    void stopRow()
     return
   }
+  const role = testableRows.value.find((row) => row.dac === dac)?.role ?? t('speakerTestUi.unassigned')
+  askConfirm(speakerTestConfirm(t, { role, ms: props.singleMs }), { kind: 'single', dac })
+}
+
+/** 停止这一只（安全方向，不需要确认）。 */
+async function stopRow(): Promise<void> {
+  busy.value = true
+  try {
+    await stop()
+  } finally {
+    busy.value = false
+  }
+}
+
+/** 用户在确认框里点了确认之后，才真正开始播放这一只。 */
+async function startSingle(dac: number): Promise<void> {
   busy.value = true
   try {
     await play(dac)
@@ -141,14 +178,26 @@ async function onRow(dac: number): Promise<void> {
   }
 }
 
-/** 全部依次测：用户点击才开始；每只 1.2 s、间隔 0.4 s；随时可停。 */
-async function runAll(): Promise<void> {
+/** 「全部依次测」：正在跑时点击 = 停止（安全方向，不确认）；否则先确认会依次响几个通道。 */
+function runAll(): void {
   if (runningAll.value) {
-    cancelled = true
-    await stop()
-    runningAll.value = false
+    void stopAll()
     return
   }
+  const count = testableRows.value.length
+  if (count === 0) return
+  askConfirm(speakerSweepConfirm(t, { count, ms: props.sweepMs }), { kind: 'all' })
+}
+
+/** 停止「全部依次测」（安全方向，不需要确认）。 */
+async function stopAll(): Promise<void> {
+  cancelled = true
+  await stop()
+  runningAll.value = false
+}
+
+/** 用户在确认框里点了确认之后，才真正开始逐只播放；每只 1.2 s、间隔 0.4 s；随时可停。 */
+async function startAll(): Promise<void> {
   cancelled = false
   runningAll.value = true
   for (const row of testableRows.value) {
@@ -214,6 +263,18 @@ onBeforeUnmount(() => {
         </button>
       </li>
     </ul>
+
+    <!-- 出声动作的二次确认（T378）：焦点默认在取消，回车不会直接开始播放。 -->
+    <ConfirmDialog
+      :open="confirmRequest !== null"
+      :title="confirmRequest?.title ?? ''"
+      :message="confirmRequest?.message ?? ''"
+      :ok-label="confirmRequest?.ok ?? ''"
+      :cancel-label="t('confirmGate.cancel')"
+      :busy="confirmRunning"
+      @confirm="approveConfirm"
+      @cancel="cancelConfirm"
+    />
   </section>
 </template>
 

@@ -11,6 +11,9 @@ import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import RefreshButton from '@/components/RefreshButton.vue'
+import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import { engineConfirm } from '@/components/common/confirmGate'
+import { useConfirmGate } from '@/components/common/useConfirmGate'
 import RestartCard from '@/components/system/RestartCard.vue'
 import PasswordChangeCard from '@/components/system/PasswordChangeCard.vue'
 import UpdateCard from '@/components/system/UpdateCard.vue'
@@ -178,13 +181,12 @@ async function onPasswordChanged(): Promise<void> {
 }
 
 /**
- * 切模式：**先引擎启停，后模式配置**（B2 的安全顺序），两步都成功才算成功。
+ * 点引擎 chip：先确认，再动设备（T378）。
  *
- * 为什么不是旧顺序（先 prepare+commit 再动引擎）：默认部署没有 KHAEN_ALLOW_ENGINE_CONTROL=1 时
- * 引擎那一步必然 403，旧顺序会先把模式配置真的改掉，界面停在「配置已改、引擎没启停」的半成功。
- * 现在引擎被拒时配置一步都没动（可原样重试），并且 403 unsupported 会被记住 -> 按钮立刻预禁用。
+ * 2026-12-14 巡检 F3：旧实现单击 chip 就 POST /api/system/engine —— 停/起 khaen-rt-host，
+ * 音频链立刻中断几秒。现在单击只摆确认框（文案写清会中断几秒），确认后才走 runSwitchMode。
  */
-async function switchMode(target: RunMode): Promise<void> {
+function switchMode(target: RunMode): void {
   if (switching.value || target === engineState.value) return
   // 门禁兜底（按钮已禁用）：任何入口都不允许「先改配置再发现引擎不让动」。
   if (engineBlocked.value) {
@@ -192,6 +194,30 @@ async function switchMode(target: RunMode): Promise<void> {
     ElMessage.error(stepEngine.value)
     return
   }
+  const action: EngineAction = target === 'aes67' ? 'start' : 'stop'
+  askEngineConfirm(engineConfirm(t, { action }), target)
+}
+
+/** 引擎启停的确认门（T378）：确认后才执行，执行期间重复点击不会发第二次。 */
+const {
+  prompt: engineConfirmRequest,
+  running: engineConfirmRunning,
+  ask: askEngineConfirm,
+  approve: approveEngineConfirm,
+  cancel: cancelEngineConfirm
+} = useConfirmGate<RunMode>(async (target) => {
+  await runSwitchMode(target)
+})
+
+/**
+ * 真正切模式：**先引擎启停，后模式配置**（B2 的安全顺序），两步都成功才算成功。
+ *
+ * 为什么不是旧顺序（先 prepare+commit 再动引擎）：默认部署没有 KHAEN_ALLOW_ENGINE_CONTROL=1 时
+ * 引擎那一步必然 403，旧顺序会先把模式配置真的改掉，界面停在「配置已改、引擎没启停」的半成功。
+ * 现在引擎被拒时配置一步都没动（可原样重试），并且 403 unsupported 会被记住 -> 按钮立刻预禁用。
+ */
+async function runSwitchMode(target: RunMode): Promise<void> {
+  if (switching.value || target === engineState.value) return
   switching.value = true
   modeTarget.value = target
   const action: EngineAction = target === 'aes67' ? 'start' : 'stop'
@@ -479,6 +505,18 @@ onMounted(() => {
         <PasswordChangeCard @changed="onPasswordChanged" />
       </details>
     </section>
+
+    <!-- 引擎启停的二次确认（T378）：焦点默认在取消，回车不会直接停/起引擎。 -->
+    <ConfirmDialog
+      :open="engineConfirmRequest !== null"
+      :title="engineConfirmRequest?.title ?? ''"
+      :message="engineConfirmRequest?.message ?? ''"
+      :ok-label="engineConfirmRequest?.ok ?? ''"
+      :cancel-label="t('confirmGate.cancel')"
+      :busy="engineConfirmRunning"
+      @confirm="approveEngineConfirm"
+      @cancel="cancelEngineConfirm"
+    />
   </div>
 </template>
 

@@ -63,6 +63,8 @@ import zhUpdate from './messages/update.zh-CN'
 import enUpdate from './messages/update.en-US'
 import zhUiLayout from './messages/uiLayout.zh-CN'
 import enUiLayout from './messages/uiLayout.en-US'
+import zhConfirmGate from './messages/confirmGate.zh-CN'
+import enConfirmGate from './messages/confirmGate.en-US'
 
 export const LOCALES = ['zh-CN', 'en-US'] as const
 export type Locale = (typeof LOCALES)[number]
@@ -113,8 +115,8 @@ export const i18n = createI18n({
   locale: detectLocale(),
   fallbackLocale: FALLBACK_LOCALE,
   messages: {
-    'zh-CN': { ...zhCN, ...zhDraftReview, ...zhMeta, ...zhMotu, ...zhMode, ...zhLayout, ...zhRoutingEdit, ...zhCalibrationEdit, ...zhChannelsEdit, ...zhAes67, ...zhRoutingMatrix, ...zhAttrsPage, ...zhBassPage, ...zhRoutingV2, ...zhOverviewV2, ...zhVolumeV2, ...zhPlanV2, ...zhCalibV2, ...zhCalibV3, ...zhSysV2, ...zhLogsV2, ...zhChangeList, ...zhPending, ...zhUpdate, ...zhUiLayout, ...zhSpeakerRole, ...zhSpeakerLayout, ...zhSpeakerTest },
-    'en-US': { ...enUS, ...enDraftReview, ...enMeta, ...enMotu, ...enMode, ...enLayout, ...enRoutingEdit, ...enCalibrationEdit, ...enChannelsEdit, ...enAes67, ...enRoutingMatrix, ...enAttrsPage, ...enBassPage, ...enRoutingV2, ...enOverviewV2, ...enVolumeV2, ...enPlanV2, ...enCalibV2, ...enCalibV3, ...enSysV2, ...enLogsV2, ...enChangeList, ...enPending, ...enUpdate, ...enUiLayout, ...enSpeakerRole, ...enSpeakerLayout, ...enSpeakerTest }
+    'zh-CN': { ...zhCN, ...zhDraftReview, ...zhMeta, ...zhMotu, ...zhMode, ...zhLayout, ...zhRoutingEdit, ...zhCalibrationEdit, ...zhChannelsEdit, ...zhAes67, ...zhRoutingMatrix, ...zhAttrsPage, ...zhBassPage, ...zhRoutingV2, ...zhOverviewV2, ...zhVolumeV2, ...zhPlanV2, ...zhCalibV2, ...zhCalibV3, ...zhSysV2, ...zhLogsV2, ...zhChangeList, ...zhPending, ...zhUpdate, ...zhUiLayout, ...zhSpeakerRole, ...zhSpeakerLayout, ...zhSpeakerTest, ...zhConfirmGate },
+    'en-US': { ...enUS, ...enDraftReview, ...enMeta, ...enMotu, ...enMode, ...enLayout, ...enRoutingEdit, ...enCalibrationEdit, ...enChannelsEdit, ...enAes67, ...enRoutingMatrix, ...enAttrsPage, ...enBassPage, ...enRoutingV2, ...enOverviewV2, ...enVolumeV2, ...enPlanV2, ...enCalibV2, ...enCalibV3, ...enSysV2, ...enLogsV2, ...enChangeList, ...enPending, ...enUpdate, ...enUiLayout, ...enSpeakerRole, ...enSpeakerLayout, ...enSpeakerTest, ...enConfirmGate }
   },
   missingWarn: true,
   fallbackWarn: true,
