@@ -10,10 +10,14 @@
 //! - 传输：内存双工（平台无关）、TCP 回环（多连接串行化）、Unix socket 端到端（cfg(unix)）；
 //! - Runtime 适配层：ControlTarget for Runtime + 命令回执 + 格式不匹配拒绝 + 快照发布。
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use super::bridge::capture_snapshot;
+use super::core::DeviceRateProbe;
+use super::snapshot::SharedSnapshot;
 use super::test_support::*;
 use super::transport::serve_connection;
 use super::{ControlBridge, ControlConfig, ControlCore, ControlCoreConfig};
@@ -1786,4 +1790,296 @@ fn rt_purity_without_probe_slot_is_unsupported() {
             .any(|entry| entry["op"].as_str() == Some("rt_purity")),
         "未接通时 rt_purity 必须进 not_wired: {status}"
     );
+}
+
+// ===========================================================================
+// T392：设备实际播放速率回读（status 的 device_rate / rate_asserted / rate_mismatch）
+// ===========================================================================
+
+/// 现场形态的 `/proc/asound/cards`（N150：MOTU UltraLite-mk5 在 card2）。
+const RATE_CARDS: &str = " 0 [HDMI           ]: HDA-Intel - HDA Intel HDMI\n 2 [UltraLitemk5   ]: USB-Audio - UltraLite mk5\n";
+/// 现场设备名：只有 `hw:` 直连写法能映射到 `/proc/asound` 的 PCM 节点。
+const RATE_DEVICE: &str = "hw:CARD=UltraLitemk5,DEV=0";
+
+/// 造一棵 `/proc/asound` fixture 根（并行安全：目录名带 pid + 原子计数）。
+fn rate_fixture(tag: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "khaen-rt-host-rate-{}-{tag}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("fixture root");
+    for (relative, text) in files {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("fixture dir");
+        }
+        std::fs::write(&path, text).expect("fixture file");
+    }
+    root
+}
+
+/// 一个只带 status 的控制核心：手写快照（FakeTarget 的 plan_rate=48000）+ 注入的只读探测。
+fn rate_core(
+    probe: std::sync::Arc<DeviceRateProbe>,
+    supervisor: Option<(u32, bool)>,
+) -> ControlCore {
+    let mut snapshot = capture_snapshot(
+        &FakeTarget::new(test_config()),
+        &DeviceLifecycle::new(),
+        None,
+    );
+    if let Some((rate, asserted)) = supervisor {
+        // 监督器接线：它自报的回读值与断言口径（本任务不改它的语义）。
+        snapshot.status.device_rate = Some(rate);
+        snapshot.status.rate_asserted = asserted;
+        snapshot.status.device.device_rate = Some(rate);
+        snapshot.status.device.rate_asserted = asserted;
+    }
+    let (commands, _commands_rx) = std::sync::mpsc::channel();
+    ControlCore::new(ControlCoreConfig {
+        data_plane_format: test_config(),
+        limits: khaen_host::AdmissionLimits::default(),
+        commands,
+        snapshot: std::sync::Arc::new(std::sync::Mutex::new(Some(snapshot))),
+        mode: RuntimeMode::Aes67,
+        initial_plan: None,
+        initial_version: 0,
+        command_timeout: Duration::from_secs(1),
+        calibration: None,
+        channels: None,
+        reconfigure: None,
+        rt_purity: None,
+    })
+    .with_device_rate(probe)
+}
+
+/// 发一次 status 并解析成 JSON。
+fn rate_status(core: &mut ControlCore) -> Value {
+    serde_json::from_str(&core.handle_line(r#"{"op":"status"}"#)).expect("status json")
+}
+
+/// T392：读到 48000 Hz == plan 48000 Hz -> device_rate/rate_asserted 断言成功（来源 hw_params）。
+#[test]
+fn status_asserts_the_device_rate_read_from_proc_asound() {
+    let root = rate_fixture(
+        "asserted",
+        &[
+            ("cards", RATE_CARDS),
+            (
+                "card2/pcm0p/sub0/hw_params",
+                "access: MMAP_INTERLEAVED\nformat: S32_LE\nchannels: 22\nrate: 48000 (48000/1)\n",
+            ),
+        ],
+    );
+    let probe = std::sync::Arc::new(
+        DeviceRateProbe::new(RATE_DEVICE, Some(root.clone())).with_refresh(Duration::ZERO),
+    );
+    let mut core = rate_core(std::sync::Arc::clone(&probe), None);
+    let status = rate_status(&mut core);
+    assert_eq!(status["plan_rate"], json!(48_000));
+    assert_eq!(status["device_rate"], json!(48_000));
+    assert_eq!(status["rate_asserted"], json!(true));
+    assert_eq!(status["rate_mismatch"], Value::Null);
+    assert_eq!(status["rate_readback"]["provenance"], json!("proc_asound"));
+    assert_eq!(status["rate_readback"]["source"], json!("hw_params"));
+    assert_eq!(status["rate_readback"]["card"], json!(2));
+    assert_eq!(status["rate_readback"]["pcm"], json!(0));
+    assert_eq!(status["rate_readback"]["reason"], Value::Null);
+    assert!(status["reasons"]["device_rate"].is_null(), "{status}");
+    // 非 RT：结论变化时只打一行，且点名速率。
+    let log = probe.last_log().expect("one readback log line");
+    assert!(log.contains("48000 Hz"), "{log}");
+    assert_eq!(probe.log_lines(), 1);
+    // 再取一次 status：结论没变，不重复打日志（daemon 多秒轮询不刷屏）。
+    let again = rate_status(&mut core);
+    assert_eq!(again["device_rate"], json!(48_000));
+    assert_eq!(probe.log_lines(), 1);
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}
+
+/// T392：设备被外部改到 192 kHz -> rate_asserted=false + rate_mismatch 点名两个数值 + 一行日志。
+#[test]
+fn status_reports_a_device_rate_mismatch_with_both_numbers() {
+    let root = rate_fixture(
+        "mismatch",
+        &[
+            ("cards", RATE_CARDS),
+            (
+                "card2/pcm0p/sub0/hw_params",
+                "channels: 22\nrate: 192000 (192000/1)\n",
+            ),
+        ],
+    );
+    let probe = std::sync::Arc::new(
+        DeviceRateProbe::new(RATE_DEVICE, Some(root.clone())).with_refresh(Duration::ZERO),
+    );
+    let mut core = rate_core(std::sync::Arc::clone(&probe), None);
+    let status = rate_status(&mut core);
+    assert_eq!(status["plan_rate"], json!(48_000));
+    assert_eq!(status["device_rate"], json!(192_000));
+    assert_eq!(status["rate_asserted"], json!(false));
+    assert_eq!(
+        status["rate_mismatch"],
+        json!({ "device": 192_000, "plan": 48_000 })
+    );
+    // 可诊断：reasons 点名两个数值（daemon 把这段文本原样带给用户）。
+    let reason = status["reasons"]["rate_asserted"]
+        .as_str()
+        .expect("rate_asserted reason");
+    assert!(reason.contains("192000"), "{reason}");
+    assert!(reason.contains("48000"), "{reason}");
+    let log = probe.last_log().expect("one readback log line");
+    assert!(log.contains("192000") && log.contains("48000"), "{log}");
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}
+
+/// T392：只有 stream0（hw_params 报 closed）时兜底读到速率。
+#[test]
+fn status_falls_back_to_stream0_when_hw_params_is_closed() {
+    let root = rate_fixture(
+        "stream0",
+        &[
+            ("cards", RATE_CARDS),
+            ("card2/pcm0p/sub0/hw_params", "closed\n"),
+            (
+                "card2/stream0",
+                "MOTU UltraLite mk5 at usb-0000:00:14.0-1, high speed : USB Audio\n\nPlayback:\n  Status: Running\n    Momentary freq = 48000 Hz (0x6.0000)\n",
+            ),
+        ],
+    );
+    let mut core = rate_core(
+        std::sync::Arc::new(
+            DeviceRateProbe::new(RATE_DEVICE, Some(root.clone())).with_refresh(Duration::ZERO),
+        ),
+        None,
+    );
+    let status = rate_status(&mut core);
+    assert_eq!(status["device_rate"], json!(48_000));
+    assert_eq!(status["rate_asserted"], json!(true));
+    assert_eq!(status["rate_readback"]["source"], json!("stream0"));
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}
+
+/// T392：读不到（本平台没有 /proc/asound，例如 Windows 开发机）-> null/false + 原因，**不编**。
+#[test]
+fn status_without_a_readback_source_reports_null_and_a_reason() {
+    let probe =
+        std::sync::Arc::new(DeviceRateProbe::new(RATE_DEVICE, None).with_refresh(Duration::ZERO));
+    let mut core = rate_core(std::sync::Arc::clone(&probe), None);
+    let status = rate_status(&mut core);
+    assert_eq!(status["device_rate"], Value::Null);
+    assert_eq!(status["rate_asserted"], json!(false));
+    // 读不到不许变成“不一致”（未知 != 不匹配）。
+    assert_eq!(status["rate_mismatch"], Value::Null);
+    assert_eq!(status["rate_readback"]["provenance"], Value::Null);
+    let reason = status["rate_readback"]["reason"]
+        .as_str()
+        .expect("readback reason");
+    assert!(reason.contains("/proc/asound"), "{reason}");
+    assert!(status["reasons"]["device_rate"].is_string(), "{status}");
+    let log = probe.last_log().expect("one readback log line");
+    assert!(log.contains("unavailable"), "{log}");
+}
+
+/// T392：设备名不是 `hw:` / 卡在 cards 里但 PCM 节点读不到 -> null + 点名原因（如实失败）。
+#[test]
+fn status_reports_why_the_device_rate_cannot_be_read() {
+    let root = rate_fixture("absent", &[("cards", RATE_CARDS)]);
+    let mut core = rate_core(
+        std::sync::Arc::new(
+            DeviceRateProbe::new("default", Some(root.clone())).with_refresh(Duration::ZERO),
+        ),
+        None,
+    );
+    let status = rate_status(&mut core);
+    assert_eq!(status["device_rate"], Value::Null);
+    let reason = status["rate_readback"]["reason"]
+        .as_str()
+        .expect("readback reason");
+    assert!(reason.contains("hw:"), "{reason}");
+
+    let mut core = rate_core(
+        std::sync::Arc::new(
+            DeviceRateProbe::new(RATE_DEVICE, Some(root.clone())).with_refresh(Duration::ZERO),
+        ),
+        None,
+    );
+    let status = rate_status(&mut core);
+    assert_eq!(status["device_rate"], Value::Null);
+    let reason = status["rate_readback"]["reason"]
+        .as_str()
+        .expect("readback reason");
+    assert!(reason.contains("hw_params"), "{reason}");
+    assert!(reason.contains("stream0"), "{reason}");
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}
+
+/// T392：设备监督器接线时以它的口径为准（探测不被采信，也不去读 /proc）。
+#[test]
+fn status_keeps_the_device_supervisor_readback_when_it_is_wired() {
+    // fixture 说 48000，但监督器回读 48000 且“连续稳定回读还没凑齐”（asserted=false）：
+    // 接线时保持监督器口径（本任务不改它的断言语义），不拿探测把 false 改成 true。
+    let root = rate_fixture(
+        "supervisor",
+        &[
+            ("cards", RATE_CARDS),
+            ("card2/pcm0p/sub0/hw_params", "rate: 48000 (48000/1)\n"),
+        ],
+    );
+    let probe = std::sync::Arc::new(
+        DeviceRateProbe::new(RATE_DEVICE, Some(root.clone())).with_refresh(Duration::ZERO),
+    );
+    let mut core = rate_core(std::sync::Arc::clone(&probe), Some((48_000, false)));
+    let status = rate_status(&mut core);
+    assert_eq!(status["plan_rate"], json!(48_000));
+    assert_eq!(status["device_rate"], json!(48_000));
+    assert_eq!(status["rate_asserted"], json!(false));
+    assert_eq!(status["rate_mismatch"], Value::Null);
+    assert_eq!(
+        status["rate_readback"]["provenance"],
+        json!("device_supervisor")
+    );
+    // 监督器负责时不去读 /proc：探测一次都没被触发。
+    assert_eq!(probe.log_lines(), 0);
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}
+
+/// T392：还没有快照（方案速率未知）时仍如实回读设备速率，但**不许断言**。
+#[test]
+fn status_without_a_snapshot_still_reports_the_read_rate_but_never_asserts() {
+    let root = rate_fixture(
+        "no-snapshot",
+        &[
+            ("cards", RATE_CARDS),
+            ("card2/pcm0p/sub0/hw_params", "rate: 48000 (48000/1)\n"),
+        ],
+    );
+    let (commands, _commands_rx) = std::sync::mpsc::channel();
+    let snapshot: SharedSnapshot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let mut core = ControlCore::new(ControlCoreConfig {
+        data_plane_format: test_config(),
+        limits: khaen_host::AdmissionLimits::default(),
+        commands,
+        snapshot,
+        mode: RuntimeMode::Aes67,
+        initial_plan: None,
+        initial_version: 0,
+        command_timeout: Duration::from_secs(1),
+        calibration: None,
+        channels: None,
+        reconfigure: None,
+        rt_purity: None,
+    })
+    .with_device_rate(std::sync::Arc::new(
+        DeviceRateProbe::new(RATE_DEVICE, Some(root.clone())).with_refresh(Duration::ZERO),
+    ));
+    let status = rate_status(&mut core);
+    assert_eq!(status["runtime_state"], json!("starting"));
+    assert_eq!(status["device_rate"], json!(48_000));
+    assert_eq!(status["rate_asserted"], json!(false));
+    assert_eq!(status["rate_mismatch"], Value::Null);
+    std::fs::remove_dir_all(&root).expect("cleanup");
 }

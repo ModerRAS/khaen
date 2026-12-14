@@ -14,6 +14,12 @@
 //!   不一致（例如 MOTU 被外部改到 192 kHz），fail-closed 不播放、关掉设备并按退避重试，
 //!   状态文件记录 `last_device_error`（不带着错速播放，也不退出进程）。回读依赖 `hw:`
 //!   直连设备名；`default`/`plughw:` 读不到时只打印 unknown，不假装断言成功。
+//! - 状态里的速率回读（T392）：控制通道 `status` 的 `device_rate`/`rate_asserted` 在没有设备
+//!   监督器接线时，由**控制线程**限频（≤1 次/秒）只读 `/proc/asound` 补齐——
+//!   `card<N>/pcm<D>p/sub0/hw_params` 的 `rate:` 优先、`card<N>/stream0` 的
+//!   `Momentary freq = N Hz` 兜底；读不到就是 `null`/`false` + `reasons.device_rate` 与
+//!   `rate_readback`（来源/节点/原因），不编数值。读到但与方案速率不一致时给
+//!   `rate_mismatch {device, plan}` 并打一行非 RT 日志。**RT 块路径一行未加**。
 //!
 //! # 声卡掉线不退出（T42o）
 //!
@@ -777,6 +783,310 @@ mod app {
             .join("hw_params");
         let text = std::fs::read_to_string(path).ok()?;
         parse_hw_params_rate(&text)
+    }
+
+    // =======================================================================
+    // 设备实际播放速率回读（T392：控制/监督路径只读探测，不碰 RT 块路径）
+    // =======================================================================
+
+    /// 本平台没有 ALSA `/proc/asound` 树（Windows/macOS）时的人读原因。
+    pub const NO_PROC_ASOUND: &str = "this platform has no ALSA /proc/asound tree, so the device playback rate cannot be read back (no value is invented)";
+
+    /// 默认 `/proc/asound` 根：只有 Linux 有；其它平台 `None`（**没有数据来源就明说**，不编）。
+    pub fn default_proc_asound_root() -> Option<&'static Path> {
+        #[cfg(target_os = "linux")]
+        {
+            Some(Path::new("/proc/asound"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    /// 设备速率读回的数据来源（控制 status 的 `rate_readback.source`；读不到为 `None`）。
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum RateSource {
+        /// `<root>/card<N>/pcm<D>p/sub0/hw_params` 的 `rate:` 行（首选：流已经协商好的 hw 参数）。
+        HwParams,
+        /// `<root>/card<N>/stream0` 的 `Momentary freq = N Hz`（兜底：hw_params 报 `closed` 或
+        /// 读不到时，仍能看出设备此刻正在跑的速率）。
+        Stream0,
+    }
+
+    impl RateSource {
+        /// 稳定文本（诊断字段用，不改 `/api/status` 的既有形状）。
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::HwParams => "hw_params",
+                Self::Stream0 => "stream0",
+            }
+        }
+    }
+
+    /// 一次只读探测的事实：**读不到就是 `None` + 原因，绝不编数值**。
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct DeviceRateReading {
+        /// 读到的设备速率（Hz）；读不到为 `None`。
+        pub rate: Option<u32>,
+        /// 速率取自哪个文件（读不到为 `None`）。
+        pub source: Option<RateSource>,
+        /// 读不到/格式异常的人读原因（读到时为 `None`）。
+        pub reason: Option<String>,
+        /// 解析到的 `/proc/asound/card<N>` 序号（设备名解析不出来为 `None`）。
+        pub card: Option<u32>,
+        /// 设备名里声明的 PCM 号（`hw:0,1` 的 1；缺省 0）。
+        pub pcm: u32,
+    }
+
+    /// 解析 `stream0` 里的 `Momentary freq = N Hz`（兜底来源）。
+    ///
+    /// 只认 `Playback:` 段：`Capture:` 段是另一条流的频点（USB 采集侧通常不报 freq，但真报了
+    /// 也不该拿来说“播放速率”）。没有分段标记的文本（老内核/简化 fixture）全文可读。
+    pub fn parse_stream0_rate(text: &str) -> Option<u32> {
+        let sectioned = text
+            .lines()
+            .any(|line| is_stream_section(line, "Playback:"));
+        let mut in_playback = !sectioned;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if is_stream_section(trimmed, "Playback:") {
+                in_playback = true;
+                continue;
+            }
+            if is_stream_section(trimmed, "Capture:") {
+                in_playback = false;
+                continue;
+            }
+            if !in_playback {
+                continue;
+            }
+            if let Some(rate) = momentary_freq_hz(trimmed) {
+                return Some(rate);
+            }
+        }
+        None
+    }
+
+    /// `stream0` 的分段标题（`Playback:` / `Capture:`，行首空白已 trim）。
+    fn is_stream_section(line: &str, name: &str) -> bool {
+        line == name
+    }
+
+    /// 解析一行 `Momentary freq = 48000 Hz (0x6.0000)` 的频率部分。
+    fn momentary_freq_hz(line: &str) -> Option<u32> {
+        let (_, rest) = line.split_once("Momentary freq")?;
+        let rest = rest.trim_start().strip_prefix('=')?.trim_start();
+        let mut tokens = rest.split_whitespace();
+        let value = tokens.next()?;
+        if !tokens.next()?.eq_ignore_ascii_case("Hz") {
+            return None;
+        }
+        parse_rate_hz(value)
+    }
+
+    /// `48000` / `48000.0` -> Hz。ALSA 打印整数 Hz；非整数速率四舍五入到整数 Hz（仍是读到的值）。
+    fn parse_rate_hz(token: &str) -> Option<u32> {
+        let value: f64 = token.parse().ok()?;
+        // 设备速率的合理区间：小于 1 Hz 或大于 768 kHz 一律判格式异常（不猜）。
+        if !value.is_finite() || !(1.0..=768_000.0).contains(&value) {
+            return None;
+        }
+        Some(value.round() as u32)
+    }
+
+    /// 读一张卡一个 PCM 的**实际播放速率**（只读）：
+    /// `<root>/card<N>/pcm<D>p/sub0/hw_params` 优先（`rate: N (...)`），
+    /// `<root>/card<N>/stream0` 兜底（`Momentary freq = N Hz`）；都没有就 `None` + 原因。
+    ///
+    /// `root = None` = 本平台没有 `/proc/asound`（Windows/macOS）：如实返回“没有数据来源”。
+    pub fn read_device_rate(root: Option<&Path>, card: u32, pcm: u32) -> DeviceRateReading {
+        let Some(root) = root else {
+            return DeviceRateReading {
+                rate: None,
+                source: None,
+                reason: Some(NO_PROC_ASOUND.to_string()),
+                card: Some(card),
+                pcm,
+            };
+        };
+        let mut missed: Vec<String> = Vec::new();
+        let hw_params = root
+            .join(format!("card{card}"))
+            .join(format!("pcm{pcm}p"))
+            .join("sub0")
+            .join("hw_params");
+        match std::fs::read_to_string(&hw_params) {
+            Ok(text) => match parse_hw_params_rate(&text) {
+                Some(rate) => {
+                    return DeviceRateReading {
+                        rate: Some(rate),
+                        source: Some(RateSource::HwParams),
+                        reason: None,
+                        card: Some(card),
+                        pcm,
+                    }
+                }
+                None => missed.push(format!(
+                    "{} reports no rate: line (it is {:?})",
+                    hw_params.display(),
+                    text.trim()
+                )),
+            },
+            Err(error) => missed.push(format!("cannot read {}: {error}", hw_params.display())),
+        }
+        let stream0 = root.join(format!("card{card}")).join("stream0");
+        match std::fs::read_to_string(&stream0) {
+            Ok(text) => match parse_stream0_rate(&text) {
+                Some(rate) => DeviceRateReading {
+                    rate: Some(rate),
+                    source: Some(RateSource::Stream0),
+                    reason: None,
+                    card: Some(card),
+                    pcm,
+                },
+                None => {
+                    missed.push(format!(
+                        "{} reports no Momentary freq (it is {:?})",
+                        stream0.display(),
+                        text.trim()
+                    ));
+                    unread_rate(card, pcm, missed)
+                }
+            },
+            Err(error) => {
+                missed.push(format!("cannot read {}: {error}", stream0.display()));
+                unread_rate(card, pcm, missed)
+            }
+        }
+    }
+
+    /// 两个来源都没给出速率：把两边的失败原因拼成一句（真实原因，不编数值）。
+    fn unread_rate(card: u32, pcm: u32, missed: Vec<String>) -> DeviceRateReading {
+        DeviceRateReading {
+            rate: None,
+            source: None,
+            reason: Some(missed.join("; ")),
+            card: Some(card),
+            pcm,
+        }
+    }
+
+    /// 这个 `device_rate` 是谁给的（控制 status 的 `rate_readback.provenance`）。
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum RateProvenance {
+        /// 设备监督器回读（`KHAEN_RATE_READ`/`KHAEN_RATE_ASSERT` 接线时；口径以它为准）。
+        DeviceSupervisor,
+        /// rt-host 只读 `/proc/asound` 探测（监督器未接线时的兜底，T392）。
+        ProcAsound,
+    }
+
+    impl RateProvenance {
+        /// 稳定文本（诊断字段用）。
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::DeviceSupervisor => "device_supervisor",
+                Self::ProcAsound => "proc_asound",
+            }
+        }
+    }
+
+    /// 速率不一致的可诊断字段：**两个数值都点名**，不写“不一致”三个字了事。
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct RateMismatch {
+        /// 读到的设备速率（Hz）。
+        pub device: u32,
+        /// 方案速率（Hz）。
+        pub plan: u32,
+    }
+
+    impl RateMismatch {
+        /// 控制 status 的 `rate_mismatch` 对象。
+        pub fn to_json(self) -> serde_json::Value {
+            serde_json::json!({ "device": self.device, "plan": self.plan })
+        }
+    }
+
+    /// “设备速率 vs 方案速率”的断言结果（**两边都已知才下结论**）。
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct RateAssertion {
+        /// 方案速率（Hz；未知/0 为 `None`）。
+        pub plan_rate: Option<u32>,
+        /// 读到的设备速率（Hz；读不到为 `None`）。
+        pub device_rate: Option<u32>,
+        /// 是否断言成功：仅当两边都已知且相等。
+        pub asserted: bool,
+        /// 不一致时的两个数值；一致/未知为 `None`。
+        pub mismatch: Option<RateMismatch>,
+        /// 这个 `device_rate` 的来源；没有读数时为 `None`。
+        pub provenance: Option<RateProvenance>,
+        /// 只读探测的原始事实（来源是监督器时为空；诊断用）。
+        pub reading: Option<DeviceRateReading>,
+    }
+
+    impl RateAssertion {
+        /// 由（方案速率, 设备速率, 来源, 探测事实）构造；断言口径见 [`assert_rate`]。
+        pub fn new(
+            plan_rate: Option<u32>,
+            device_rate: Option<u32>,
+            provenance: Option<RateProvenance>,
+            reading: Option<DeviceRateReading>,
+        ) -> Self {
+            let plan_rate = plan_rate.filter(|rate| *rate > 0);
+            let device_rate = device_rate.filter(|rate| *rate > 0);
+            let (asserted, mismatch) = assert_rate(plan_rate, device_rate);
+            Self {
+                plan_rate,
+                device_rate,
+                asserted,
+                mismatch,
+                provenance,
+                reading,
+            }
+        }
+
+        /// 控制 status 的 `rate_mismatch`（一致/未知为 `null`）。
+        pub fn mismatch_json(&self) -> serde_json::Value {
+            self.mismatch
+                .map_or(serde_json::Value::Null, RateMismatch::to_json)
+        }
+
+        /// 控制 status 的 `rate_readback`：**诊断**（来源/节点/原因），不是数值来源本身。
+        pub fn readback_json(&self) -> serde_json::Value {
+            let reading = self.reading.as_ref();
+            serde_json::json!({
+                "provenance": self.provenance.map(RateProvenance::as_str),
+                "source": reading
+                    .and_then(|reading| reading.source)
+                    .map(RateSource::as_str),
+                "card": reading.and_then(|reading| reading.card),
+                "pcm": reading.map(|reading| reading.pcm),
+                "reason": reading.and_then(|reading| reading.reason.as_deref()),
+            })
+        }
+
+        /// 读不到时的人读原因（读到时为 `None`；控制 status 的 `reasons.device_rate` 用它）。
+        pub fn reason(&self) -> Option<&str> {
+            self.reading
+                .as_ref()
+                .and_then(|reading| reading.reason.as_deref())
+        }
+    }
+
+    /// 断言口径：**读到设备速率、方案速率已知、两者相等** 才是 `true`；
+    /// 读不到不是“一致”也不是“不一致”（`asserted=false`、`mismatch=None`）。
+    pub fn assert_rate(
+        plan_rate: Option<u32>,
+        device_rate: Option<u32>,
+    ) -> (bool, Option<RateMismatch>) {
+        match (
+            plan_rate.filter(|rate| *rate > 0),
+            device_rate.filter(|rate| *rate > 0),
+        ) {
+            (Some(plan), Some(device)) if plan == device => (true, None),
+            (Some(plan), Some(device)) => (false, Some(RateMismatch { device, plan })),
+            _ => (false, None),
+        }
     }
 
     /// 打开设备时按方案速率协商，打开后做一次回读校验；不一致就 fail-closed。
@@ -2407,6 +2717,12 @@ mod app {
         // 热重配追踪器（M3b）：块线程在块边界执行 channels_commit 时写，控制核心与状态文件读。
         // 没有控制通道时也创建（状态文件要如实报 generation/last_gap/last_result）。
         let reconfigure = crate::control::shared_tracker();
+        // T392：设备实际播放速率的只读探测（控制线程在 status 里限频读 /proc/asound；RT 块路径
+        // 一行不碰）。非 Linux 没有 /proc/asound -> None，status 如实报 null + 原因，不编数值。
+        let device_rate_probe = std::sync::Arc::new(crate::control::core::DeviceRateProbe::new(
+            settings.alsa_device.clone(),
+            crate::app::default_proc_asound_root().map(Path::to_path_buf),
+        ));
         // 跨进程控制通道（T70f-a）：数据面优先——控制通道起不来只打印原因并继续，不退出进程。
         // 块线程是 Runtime 的唯一 owner；控制线程只发块边界命令并读状态快照。
         let mut bridge =
@@ -2470,7 +2786,9 @@ mod app {
                 channels: Some(channels),
                 reconfigure: Some(std::sync::Arc::clone(&reconfigure)),
                 rt_purity: Some(std::sync::Arc::clone(&rt_purity)),
-            });
+            })
+            // T392：status 的 device_rate/rate_asserted 由控制线程只读探测补齐（监督器未接线时）。
+            .with_device_rate(std::sync::Arc::clone(&device_rate_probe));
             // 测试音会话槽：状态文件/桥读同一份（只有控制通道起来后才有）。
             let test_tone_shared: std::sync::Arc<crate::control::test_tone::TestToneSlot> =
                 core.test_tone_shared();
@@ -4233,6 +4551,155 @@ mod tests {
             app::check_device_rate(48_000, Some(192_000)),
             Err(app::DEVICE_RATE_MISMATCH)
         );
+    }
+
+    /// T392：`stream0` 的 `Momentary freq = N Hz` 是兜底速率来源；只认 `Playback:` 段。
+    #[test]
+    fn stream0_momentary_freq_is_the_fallback_rate_source() {
+        // 真机形态（2026-12-14 N150 MOTU UltraLite-mk5 的 /proc/asound/card2/stream0 摘录）。
+        let motu = "MOTU UltraLite mk5 at usb-0000:00:14.0-1, high speed : USB Audio\n\nPlayback:\n  Status: Running\n    Interface = 1\n    Altset = 1\n    Packet Size = 192\n    Momentary freq = 48000 Hz (0x6.0000)\n\nCapture:\n  Status: Stop\n";
+        assert_eq!(app::parse_stream0_rate(motu), Some(48_000));
+        // 只有 Capture 段的频点是另一条流：不拿来当播放速率。
+        let capture_only =
+            "Playback:\n  Status: Stop\n\nCapture:\n    Momentary freq = 96000 Hz (0xc.0000)\n";
+        assert_eq!(app::parse_stream0_rate(capture_only), None);
+        // 没有分段标题（简化 fixture/老内核）：全文可读。
+        assert_eq!(
+            app::parse_stream0_rate("Momentary freq = 44100 Hz (0x5.8300)\n"),
+            Some(44_100)
+        );
+        // 格式异常：不编（缺单位/非数字/0 Hz/空文件）。
+        assert_eq!(app::parse_stream0_rate("Momentary freq = 48000\n"), None);
+        assert_eq!(app::parse_stream0_rate("Momentary freq = fast Hz\n"), None);
+        assert_eq!(app::parse_stream0_rate("Momentary freq = 0 Hz\n"), None);
+        assert_eq!(app::parse_stream0_rate(""), None);
+    }
+
+    /// T392：`hw_params` 优先、`stream0` 兜底；两者都没有 = `None` + 原因（**不编**）。
+    #[test]
+    fn read_device_rate_prefers_hw_params_and_falls_back_to_stream0() {
+        let root = std::env::temp_dir().join(format!(
+            "khaen-rt-host-device-rate-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for (path, text) in [
+            // card0：两个来源都有 -> 取 hw_params。
+            (
+                "card0/pcm0p/sub0/hw_params",
+                "access: MMAP_INTERLEAVED\nchannels: 22\nrate: 48000 (48000/1)\n",
+            ),
+            (
+                "card0/stream0",
+                "Playback:\n  Status: Running\n    Momentary freq = 44100 Hz (0x5.8300)\n",
+            ),
+            // card1：hw_params 报 closed、只有 stream0 -> 兜底 stream0。
+            ("card1/pcm0p/sub0/hw_params", "closed\n"),
+            (
+                "card1/stream0",
+                "Playback:\n  Status: Running\n    Momentary freq = 96000 Hz (0xc.0000)\n",
+            ),
+            // card2：hw_params 格式异常 + stream0 正常 -> 仍是 stream0。
+            ("card2/pcm0p/sub0/hw_params", "rate: fast (fast/1)\n"),
+            (
+                "card2/stream0",
+                "Playback:\n    Momentary freq = 192000 Hz (0x18.0000)\n",
+            ),
+            // card3：两个来源都没有速率行。
+            ("card3/pcm0p/sub0/hw_params", "closed\n"),
+            // card4：rate 行格式异常且没有 stream0。
+            ("card4/pcm0p/sub0/hw_params", "rate: fast (fast/1)\n"),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("proc dir");
+            std::fs::write(&path, text).expect("proc file");
+        }
+
+        let reading = app::read_device_rate(Some(&root), 0, 0);
+        assert_eq!(reading.rate, Some(48_000));
+        assert_eq!(reading.source, Some(app::RateSource::HwParams));
+        assert_eq!(reading.reason, None);
+        assert_eq!(reading.card, Some(0));
+        assert_eq!(reading.pcm, 0);
+
+        let fallback = app::read_device_rate(Some(&root), 1, 0);
+        assert_eq!(fallback.rate, Some(96_000));
+        assert_eq!(fallback.source, Some(app::RateSource::Stream0));
+
+        let malformed = app::read_device_rate(Some(&root), 2, 0);
+        assert_eq!(malformed.rate, Some(192_000));
+        assert_eq!(malformed.source, Some(app::RateSource::Stream0));
+
+        // 两者都没有：null + 两个来源的真实原因（点名文件），不编数值。
+        let unread = app::read_device_rate(Some(&root), 3, 0);
+        assert_eq!(unread.rate, None);
+        assert_eq!(unread.source, None);
+        let reason = unread.reason.clone().expect("reason");
+        assert!(reason.contains("hw_params"), "{reason}");
+        assert!(reason.contains("stream0"), "{reason}");
+
+        let unread_one = app::read_device_rate(Some(&root), 4, 0);
+        assert_eq!(unread_one.rate, None);
+
+        // 本平台没有 /proc/asound（Windows/macOS）：null + 明确原因。
+        let platform = app::read_device_rate(None, 0, 0);
+        assert_eq!(platform.rate, None);
+        assert!(platform
+            .reason
+            .clone()
+            .expect("reason")
+            .contains("/proc/asound"));
+
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// T392：断言口径 —— 两边都已知且相等才是 true；读不到既不是“一致”也不是“不一致”。
+    #[test]
+    fn rate_assertion_requires_both_sides_known() {
+        assert_eq!(app::assert_rate(Some(48_000), Some(48_000)), (true, None));
+        assert_eq!(
+            app::assert_rate(Some(48_000), Some(192_000)),
+            (
+                false,
+                Some(app::RateMismatch {
+                    device: 192_000,
+                    plan: 48_000,
+                })
+            )
+        );
+        // 读不到：不是“一致”，也不许编成“不一致”。
+        assert_eq!(app::assert_rate(Some(48_000), None), (false, None));
+        assert_eq!(app::assert_rate(None, Some(48_000)), (false, None));
+        // 0 不是真实速率：按未知处理，不当成“一致”。
+        assert_eq!(app::assert_rate(Some(0), Some(0)), (false, None));
+
+        // 控制 status 的字段来源：mismatch 点名两个数值；readback 说清来源/节点/原因。
+        let mismatch = app::RateAssertion::new(
+            Some(48_000),
+            Some(192_000),
+            Some(app::RateProvenance::ProcAsound),
+            Some(app::read_device_rate(None, 2, 0)),
+        );
+        assert!(!mismatch.asserted);
+        assert_eq!(
+            mismatch.mismatch_json(),
+            serde_json::json!({ "device": 192_000, "plan": 48_000 })
+        );
+        let readback = mismatch.readback_json();
+        assert_eq!(readback["provenance"], serde_json::json!("proc_asound"));
+        assert_eq!(readback["card"], serde_json::json!(2));
+        assert_eq!(readback["pcm"], serde_json::json!(0));
+
+        // 读不到时 mismatch 必须是 null（未知 != 不匹配）。
+        let unread = app::RateAssertion::new(
+            Some(48_000),
+            None,
+            None,
+            Some(app::read_device_rate(None, 2, 0)),
+        );
+        assert_eq!(unread.mismatch_json(), serde_json::Value::Null);
+        assert!(unread.reason().is_some());
     }
 
     #[test]

@@ -19,9 +19,10 @@
 //!   会被块线程如实拒绝（not_applied），旧图基线/回滚历史同时失效（fail-closed 清理）。
 //! - status 带快照年龄（age_ms/stale），图信息来自块线程发布的快照（不阻塞块线程）。
 
+use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use khaen_core::rt::{BLOCK_SIZES, SAMPLE_RATES_HZ};
 use khaen_core::sha256::sha256;
@@ -36,6 +37,8 @@ use khaen_host::output_stage::{MASTER_VOLUME_MAX_DB, MASTER_VOLUME_MIN_DB};
 use khaen_host::plan::Plan;
 use khaen_host::runtime::{compile_plan_draft, PlanDraft, RuntimeError};
 use serde_json::{json, Map, Value};
+
+use crate::app::{DeviceRateReading, RateAssertion, RateProvenance, RateSource};
 
 use super::cal::{CalMode, CalibrationCore, CalibrationSetup, CAL_OPS};
 use super::command::{CommandReply, ControlCommand, MASTER_VOLUME_OPS};
@@ -55,6 +58,211 @@ pub const COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 已生效方案历史上限（与 host ControlState 一致：最近 16 个版本）。
 const HISTORY_LIMIT: usize = 16;
+
+// ===========================================================================
+// 设备速率只读探测（T392）：控制线程在 status 里限频读 /proc/asound
+// ===========================================================================
+
+/// 缓存的有效期：控制线程两次 `/proc` 读之间的最小间隔。
+pub const DEVICE_RATE_REFRESH: Duration = Duration::from_secs(1);
+
+/// 设备速率只读探测的共享槽（控制线程读；块线程不碰）。
+///
+/// 为什么不每次 status 都读 `/proc`：daemon 每秒轮询几次 status，每次读 `/proc/asound` 都是
+/// syscall；这里按 [`DEVICE_RATE_REFRESH`] 限频缓存一次结果，**读失败同样缓存**（如实保留
+/// “读不到”的结论，不把上一次的成功值当成现在）。结论变化时打**一行**非 RT 日志（不刷屏）。
+pub struct DeviceRateProbe {
+    /// `KHAEN_ALSA_DEVICE`（只有 `hw:` 写法才能映射到 `/proc/asound` 的 PCM 节点）。
+    device: String,
+    /// `/proc/asound` 根（非 Linux 为 `None`：没有数据来源，不编）。
+    proc_asound: Option<PathBuf>,
+    /// 缓存有效期（测试可用 `Duration::ZERO` 强制每次重读）。
+    refresh: Duration,
+    state: Mutex<RateProbeState>,
+}
+
+/// 探测槽的内部状态（只被 [`DeviceRateProbe`] 的短临界区持有）。
+#[derive(Debug, Default)]
+struct RateProbeState {
+    /// 上次真正读 `/proc` 的时刻（`None` = 还没读过）。
+    checked_at: Option<Instant>,
+    /// 上次探测的事实（与 `checked_at` 同进同出）。
+    reading: Option<DeviceRateReading>,
+    /// 最近一次“速率结论”的去重键：只有结论变化才再打一行日志。
+    logged: Option<RateLogKey>,
+    /// 已经打过的结论行数（测试断言“只打一行”；生产不读）。
+    log_lines: u64,
+    /// 最近一行日志原文（测试断言点名了两个数值/原因）。
+    last_log: Option<String>,
+}
+
+/// 速率结论（日志去重键）：一致 / 不一致 / 读不到。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RateLogKey {
+    /// 设备速率 == 方案速率。
+    Asserted(u32),
+    /// 不一致（两个数值都在）。
+    Mismatch { device: u32, plan: u32 },
+    /// 读不到（带原因）。
+    Unread(Option<String>),
+}
+
+impl DeviceRateProbe {
+    /// 新建探测：`proc_asound = None` = 本平台没有 `/proc/asound`（Windows/macOS）。
+    pub fn new(device: impl Into<String>, proc_asound: Option<PathBuf>) -> Self {
+        Self {
+            device: device.into(),
+            proc_asound,
+            refresh: DEVICE_RATE_REFRESH,
+            state: Mutex::new(RateProbeState::default()),
+        }
+    }
+
+    /// 指定缓存有效期（测试用 `Duration::ZERO` 让每次调用都重读）。
+    pub fn with_refresh(mut self, refresh: Duration) -> Self {
+        self.refresh = refresh;
+        self
+    }
+
+    /// 探测目标设备名（诊断/日志用）。
+    pub fn device(&self) -> &str {
+        &self.device
+    }
+
+    /// 当前读回（限频；读失败也算一次探测，如实缓存结论）。
+    pub fn reading(&self) -> DeviceRateReading {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fresh = state
+            .checked_at
+            .is_some_and(|checked_at| checked_at.elapsed() < self.refresh);
+        if !fresh {
+            state.reading = Some(self.probe_device());
+            state.checked_at = Some(Instant::now());
+        }
+        state.reading.clone().unwrap_or_default()
+    }
+
+    /// 当前断言（限频读 `/proc` + 结论变化时打一行非 RT 日志）。
+    pub fn assertion(&self, plan_rate: Option<u32>) -> RateAssertion {
+        let reading = self.reading();
+        // 有读数才谈得上来源；读不到就是“没有来源”，不编。
+        let provenance = reading.rate.map(|_| RateProvenance::ProcAsound);
+        let assertion = RateAssertion::new(plan_rate, reading.rate, provenance, Some(reading));
+        self.log_transition(&assertion);
+        assertion
+    }
+
+    /// 已经打过的结论行数（测试断言“只打一行”）。
+    #[cfg(test)]
+    pub fn log_lines(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .log_lines
+    }
+
+    /// 最近一行日志原文（测试断言点名了两个数值/原因）。
+    #[cfg(test)]
+    pub fn last_log(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last_log
+            .clone()
+    }
+
+    /// 真的读一次 `/proc`（控制线程；设备名 -> 卡序号 -> 卡的 hw_params/stream0）。
+    fn probe_device(&self) -> DeviceRateReading {
+        let pcm = crate::app::device_pcm_index(self.device());
+        let Some(root) = self.proc_asound.as_deref() else {
+            return DeviceRateReading {
+                rate: None,
+                source: None,
+                reason: Some(crate::app::NO_PROC_ASOUND.to_string()),
+                card: None,
+                pcm,
+            };
+        };
+        if crate::app::parse_alsa_device(self.device()).is_none() {
+            return DeviceRateReading {
+                rate: None,
+                source: None,
+                reason: Some(format!(
+                    "ALSA device {:?} is not a hw: device name, so it cannot be mapped to one /proc/asound PCM node (read-only probe; no value is invented)",
+                    self.device()
+                )),
+                card: None,
+                pcm,
+            };
+        }
+        let cards = crate::app::read_cards_text(root);
+        let Some(card) = crate::app::resolve_card_index(self.device(), &cards) else {
+            return DeviceRateReading {
+                rate: None,
+                source: None,
+                reason: Some(format!(
+                    "ALSA device {:?} is not present in {}/cards (read-only probe; the device is absent or was re-enumerated)",
+                    self.device(),
+                    root.display()
+                )),
+                card: None,
+                pcm,
+            };
+        };
+        crate::app::read_device_rate(Some(root), card, pcm)
+    }
+
+    /// 结论变化时打一行（非 RT：控制线程）。相同结论不重复打，避免 daemon 轮询刷屏。
+    fn log_transition(&self, assertion: &RateAssertion) {
+        let key = match (assertion.plan_rate, assertion.device_rate) {
+            (Some(plan), Some(device)) if plan == device => RateLogKey::Asserted(device),
+            (Some(plan), Some(device)) => RateLogKey::Mismatch { device, plan },
+            _ => RateLogKey::Unread(assertion.reason().map(str::to_string)),
+        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.logged.as_ref() == Some(&key) {
+            return;
+        }
+        let source = assertion
+            .reading
+            .as_ref()
+            .and_then(|reading| reading.source)
+            .map_or("unknown", RateSource::as_str);
+        let node = assertion.reading.as_ref().map_or_else(
+            || "unknown PCM".to_string(),
+            |reading| match reading.card {
+                Some(card) => format!("card{card}/pcm{}p", reading.pcm),
+                None => format!("pcm{}p", reading.pcm),
+            },
+        );
+        let line = match &key {
+            RateLogKey::Asserted(rate) => format!(
+                "khaen-rt-host: device rate readback: {rate} Hz == plan rate (source {source}, {node}, device {}) — the device runs at the plan rate",
+                self.device()
+            ),
+            RateLogKey::Mismatch { device, plan } => format!(
+                "khaen-rt-host: device rate readback: {device} Hz != plan {plan} Hz (source {source}, {node}, device {}) — the device is NOT running at the plan rate",
+                self.device()
+            ),
+            RateLogKey::Unread(reason) => format!(
+                "khaen-rt-host: device rate readback unavailable (device {}): {}",
+                self.device(),
+                reason.as_deref().unwrap_or("no reason reported")
+            ),
+        };
+        state.logged = Some(key);
+        state.log_lines = state.log_lines.saturating_add(1);
+        state.last_log = Some(line.clone());
+        drop(state);
+        println!("{line}");
+    }
+}
 
 /// ControlCore 的构造参数。
 pub struct ControlCoreConfig {
@@ -161,6 +369,9 @@ pub struct ControlCore {
     test_tone: Arc<TestToneSlot>,
     /// RT 纯度自检槽（块线程写、这里读；None = 本进程没接通）。
     rt_purity: Option<Arc<RtPurityState>>,
+    /// 设备速率只读探测（T392）：控制线程在 status 里限频读 `/proc/asound`；RT 块路径一行不碰。
+    /// None = 本进程没接通（status 如实给 null + 原因）。
+    device_rate: Option<Arc<DeviceRateProbe>>,
 }
 
 impl std::fmt::Debug for ControlCore {
@@ -182,6 +393,7 @@ impl std::fmt::Debug for ControlCore {
             .field("channels", &self.channels)
             .field("gate_busy", &self.gate.is_busy())
             .field("speaker_test_active", &self.test_tone.active())
+            .field("device_rate_probe", &self.device_rate.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -280,7 +492,16 @@ impl ControlCore {
             reconfigure,
             test_tone: TestToneSlot::shared(),
             rt_purity: config.rt_purity,
+            device_rate: None,
         }
+    }
+
+    /// 接上设备速率只读探测（T392）：status 的 `device_rate`/`rate_asserted` 来源之一。
+    ///
+    /// 只在控制线程里被读（`status` 限频读 `/proc/asound`）；块线程不持有、不调用。
+    pub fn with_device_rate(mut self, probe: Arc<DeviceRateProbe>) -> Self {
+        self.device_rate = Some(probe);
+        self
     }
 
     /// 测试音会话槽句柄（main 装配状态文件用；与 status.speaker_test 同一份）。
@@ -1085,6 +1306,30 @@ impl ControlCore {
         }
     }
 
+    /// 设备速率断言（T392）：**设备监督器接线时保持它的口径**（`device_rate` 有值即接线），
+    /// 未接线时走控制线程的只读 `/proc/asound` 探测；两边都读不到就是 `None` + 原因，不编。
+    fn rate_assertion(
+        &self,
+        plan_rate: Option<u32>,
+        supervisor: Option<(u32, bool)>,
+    ) -> RateAssertion {
+        if let Some((device_rate, asserted)) = supervisor {
+            let mut assertion = RateAssertion::new(
+                plan_rate,
+                Some(device_rate),
+                Some(RateProvenance::DeviceSupervisor),
+                None,
+            );
+            // 监督器的 asserted 更严（要连续稳定回读才断言）：接线时以它为准。
+            assertion.asserted = asserted;
+            return assertion;
+        }
+        match self.device_rate.as_ref() {
+            Some(probe) => probe.assertion(plan_rate),
+            None => RateAssertion::new(plan_rate, None, None, None),
+        }
+    }
+
     fn status(&self) -> Value {
         let Some(snapshot) = self.snapshot() else {
             let mut reasons = Map::new();
@@ -1092,6 +1337,11 @@ impl ControlCore {
                 "snapshot".to_string(),
                 json!("the control channel is up before the block loop published its first runtime snapshot; retry status"),
             );
+            // T392：还没快照 = 方案速率未知；设备速率仍可如实回读（读到就给读数，读不到给原因）。
+            let rate = self.rate_assertion(None, None);
+            if rate.device_rate.is_none() {
+                reasons.insert("device_rate".to_string(), json!(device_rate_reason(&rate)));
+            }
             return json!({
                 "ok": true,
                 "protocol_version": PROTOCOL_VERSION,
@@ -1116,13 +1366,14 @@ impl ControlCore {
                 "device_restart_required": false,
                 "switch_pending": Value::Null,
                 "plan_rate": Value::Null,
-                "device_rate": Value::Null,
-                "rate_asserted": Value::Null,
+                "device_rate": rate.device_rate,
+                "rate_asserted": rate.asserted,
+                "rate_mismatch": rate.mismatch_json(),
+                "rate_readback": rate.readback_json(),
                 "last_error": Value::Null,
                 "fault": Value::Null,
                 "output_errors": Value::Null,
                 "output_started": Value::Null,
-                "device_rate": Value::Null,
                 "device": Value::Null,
                 "device_state": Value::Null,
                 "absent_since": Value::Null,
@@ -1187,6 +1438,24 @@ impl ControlCore {
             );
         }
         let device = &status.device;
+        // T392：设备实际播放速率回读。设备监督器接线时以它的口径为准；未接线时控制线程限频读
+        // `/proc/asound`（hw_params 优先、stream0 兜底）。读不到 = null/false + 原因，不编。
+        let rate = self.rate_assertion(
+            Some(status.plan_rate),
+            status.device_rate.map(|rate| (rate, status.rate_asserted)),
+        );
+        if rate.device_rate.is_none() {
+            reasons.insert("device_rate".to_string(), json!(device_rate_reason(&rate)));
+        }
+        if let Some(mismatch) = rate.mismatch {
+            reasons.insert(
+                "rate_asserted".to_string(),
+                json!(format!(
+                    "rt-host read the device rate as {} Hz while the plan requires {} Hz: the device really runs at a different rate (device_rate={} differs from plan_rate={})",
+                    mismatch.device, mismatch.plan, mismatch.device, mismatch.plan
+                )),
+            );
+        }
         json!({
             "ok": true,
             "protocol_version": PROTOCOL_VERSION,
@@ -1220,8 +1489,10 @@ impl ControlCore {
             "device_restart_required": format_mismatch,
             "switch_pending": status.switch_pending,
             "plan_rate": status.plan_rate,
-            "device_rate": status.device_rate,
-            "rate_asserted": status.rate_asserted,
+            "device_rate": rate.device_rate,
+            "rate_asserted": rate.asserted,
+            "rate_mismatch": rate.mismatch_json(),
+            "rate_readback": rate.readback_json(),
             "last_error": status.last_error,
             "fault": status.fault.as_ref().map(fault_json),
             "output_errors": status.output_errors,
@@ -2110,6 +2381,17 @@ fn unexpected_reply(reply: CommandReply) -> ControlError {
             format!("rt-host block loop returned an unexpected reply: {other:?}"),
         ),
     }
+}
+
+/// 读不到设备速率时的可诊断原因（控制 status 的 `reasons.device_rate`）。
+///
+/// 有探测事实就用它自己的原因（文件名/格式异常都点名）；连探测都没接就明说“没有来源”，
+/// **不编数值**。
+fn device_rate_reason(rate: &RateAssertion) -> String {
+    rate.reason().map_or_else(
+        || "no device rate readback source is wired: the device supervisor is not enabled (KHAEN_RATE_READ/KHAEN_RATE_ASSERT) and the control channel has no read-only /proc/asound probe".to_string(),
+        str::to_string,
+    )
 }
 
 /// 已实现的语义界面（全部 true；未接通的在 NOT_WIRED_SURFACES 里）。

@@ -68,6 +68,36 @@
 | GET | `/api/system/logs?unit=&lines=` | `unit` ∈ `daemon`/`rt-host`（也接受 `rt_host`；其它值 400 `invalid_request`，details 给 `allowed`）；`lines` ∈ 1..=500（默认 200）。200 → `{ok, schema:"khaen-system-logs/v1", unit, unit_name, requested_lines, lines:[...], truncated, source:"journalctl", reason:null}`；journalctl 不可用 → 503 `logs_unavailable` + details{reason,unit}（不展示假数据） |
 | GET | `/api/system/diagnostics` | **附件下载**：`Content-Disposition: attachment; filename=...`，正文为诊断包（非内联 JSON）；前端用带认证的 blob 下载，不走 JSON 解析 |
 
+### 3.1 采样率回读字段（T392：rt-host 只读 `/proc/asound` 补 `device_rate`）
+
+`/api/status` 的 `format.device_rate` / `format.rate_asserted` 是**设备此刻实际播放速率**的回读
+结论，不再是“rt-host 没配速率监督器就永远 `null`”。数据来源按优先级取：
+
+| 优先级 | 来源 | 说明 |
+|---|---|---|
+| 1 | 设备监督器 | rt-host 配了 `KHAEN_RATE_READ`/`KHAEN_RATE_ASSERT` 时**以它为准**（它要连续稳定回读才断言，语义未改） |
+| 2 | `/proc/asound/card<N>/pcm<D>p/sub0/hw_params` | 流已经协商好的 hw 参数：`rate: 48000 (48000/1)` |
+| 3 | `/proc/asound/card<N>/stream0` | 兜底：`Momentary freq = 48000 Hz (0x6.0000)`（`hw_params` 报 `closed`/读不到时仍能看出设备正在跑的速率） |
+
+字段（全部是**加法**字段，旧读方忽略即可）：
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `format.device_rate` | 整数 Hz 或 `null` | 读到的设备实际播放速率。**读不到就是 `null`，不编数值**——典型情形：非 Linux（没有 `/proc/asound`，如 Windows 开发机）、设备名不是 `hw:` 写法（`default`/`plughw:` 映射不到单个 PCM 节点）、卡不在 `/proc/asound/cards`（设备拔了/重插后换了卡号）、两个文件都读不到或 `rate:` 行格式异常 |
+| `format.rate_asserted` | 布尔 | **仅当“读到的设备速率”与“方案速率”两边都已知且相等**时为 `true`；读不到或方案速率未知为 `false`；两者都读到但不相等为 `false`（此时必须看 `rate_mismatch`）。旧 rt-host 没有该字段时 daemon 给 `null` + 原因 |
+| `format.rate_mismatch` | `{device, plan}` 或 `null` | **不一致时的可诊断字段**：两个数值都点名（现场典型：MOTU 被外部设备改到 192 kHz → `{"device":192000,"plan":48000}`，与 `format.plan_rate=48000` 对不上）。一致或读不到都是 `null`（未知 ≠ 不匹配） |
+| `format.rate_readback` | 对象或 `null` | 诊断：`provenance`（`device_supervisor`/`proc_asound`/`null`）、`source`（`hw_params`/`stream0`/`null`）、`card`/`pcm`（读的是哪个 PCM 节点）、`reason`（读不到时的人读原因，点名文件与失败原因） |
+| `reasons.format.device_rate` | 字符串 | 读不到时的一行原因（与 `rate_readback.reason` 同源），**不把“没数据”写成 0 或上一次的成功值** |
+
+口径与代价（如实）：
+
+- **只在非 RT 的控制/监督路径读**：控制线程的 `status` 最多每 1 秒读一次 `/proc`（限频缓存；读失败同样缓存，不把上一次成功值当成现在），**RT 块路径一行未加**（`rt-check` 的 RT 依赖方向门禁保持绿）。
+- 结论变化时打**一行**非 RT 日志（例：`khaen-rt-host: device rate readback: 192000 Hz != plan 48000 Hz (source hw_params, card2/pcm0p, device hw:CARD=UltraLitemk5,DEV=0)`），相同结论不重复打，避免 daemon 每秒轮询刷屏。
+- **设备健康判据不变**：未知 ≠ 不匹配（`device_rate=null` 不产生故障，见 §4.2）；只有“两个数值都读到且不等”才点名两个数报故障。
+- 时间窗：`/proc` 是内核状态，读到的时刻 ≠ 音频块的时刻；设备在两次回读之间被改速，最多一个回读周期（≤1 s）才能被看到。
+- 边界（未接）：`KHAEN_STATUS_FILE` 的 `khaen-rt-status/v1` 状态文件里的 `device_rate`/`rate_asserted` 仍只反映**设备监督器**的回读（本任务只补控制 status → `/api/status` 的 socket 主路径）；daemon 走 file 回退时这两个字段仍是 `null`/`false` + 原因。
+- 真机验证（N150 重插 MOTU 后速率仍报 48000、被外部改到 192 kHz 能被 `rate_mismatch` 抓到）属 **NOT_RUN**：需要下一版发布件上验证（写作时设备 muted、无出声窗口）。
+
 ## 4. 控制面（两阶段）
 | 方法 | 路径 | 请求 | 说明 |
 |---|---|---|---|
