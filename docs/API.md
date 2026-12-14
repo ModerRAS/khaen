@@ -294,6 +294,7 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
 
 - 状态枚举（canonical）：`queued|running|succeeded|failed|cancelled`（双 l，与实现/现有测试一致；旧文档的 `canceled` 作废）。
 - job 审计字段：`job_id, kind, state, created_at/started_at/finished_at`（RFC3339）、`duration_ms, steps, apply, error`；【加法】`created_unix, updated_unix, progress`。
+- **`step` 字段语义（T390，与 `steps[].name` 同一套阶段名）**：`step` 是「当前 / 最近一个进入过的阶段」，取值只来自该 job 种类的冻结阶段表（离线 5 步、rt-host 6 步、measure `validate|measure|bundle`、solve `validate|solve_g|bundle`），**不新造名字**。① 运行中 = 正在跑的阶段；② 终态（`succeeded|failed|cancelled`）= **最后一个进入过的阶段**——成功即最后一步，失败/取消即失败/取消所在阶段，job 结束时**不会**被清成 `null`（因此不会出现 `step=null` 却 `steps` 全绿的自相矛盾）；③ 还没进入任何阶段（`queued`）或索引里没有可信的阶段记录（失败阶段下标越界）→ `null`，不编。**边界**：daemon 重启后从 checkpoint 恢复/重建的 job，若索引里没有阶段记录，`step` 允许为 `null`（如实不补）。
 - `measured`/`simulated` 必须如实标记；**模拟结果不得写成实测**。
 - 离线 job（`single_point_offline`）不开设备、不出声：JobRequest 对它的 `audible_sweep_authorized` 要求为 false（诚实标注）；真实 UMIK 采集 job 是 §7.2 的 `single_point_rt_host`（daemon 侧已接线；真机窗口实测 NOT_RUN）。
 - 离线 job 输入校验（2026-11-27 真 daemon 实测）：plan 的 `sample_rate` 必须等于两段 WAV 的采样率，否则 job failed + 稳定码 `E_OFFLINE_JOB_ALIGNMENT`；WAV 接受 PCM16/24/32 或 float32、1–8 通道（多通道按均值折单声道）、任意非零采样率。

@@ -387,10 +387,25 @@ async fn happy_path_reports_verdict_evidence_and_wired_capabilities() {
     assert_eq!(record["kind"], json!("single_point_offline"));
     assert_eq!(record["status"], json!("succeeded"));
     assert_eq!(record["verdict"], json!("PASS"));
+    // T390：终态也要报「最后一个进入过的阶段」（与 steps 同一套名字），不再恒 null。
+    // 缺陷来源：T389 §5 P2（0.2.43 真机 GET 详情里 step=null，而 steps 三段全 succeeded）；
+    // 根因是 khaen-calibration 在**任何终态**都把 snapshot.stage 置 None，所以在记录侧补口，
+    // 不改共享 crate 的终态语义。名字从 steps 数组取，不另写一份阶段表。
+    let steps = record["steps"].as_array().expect("steps");
+    let last_step_name = steps
+        .last()
+        .and_then(|step| step["name"].as_str())
+        .expect("last step name");
     assert_eq!(
-        record["step"],
-        Value::Null,
-        "terminal job has no active step"
+        record["step"].as_str(),
+        Some(last_step_name),
+        "terminal job reports the last entered step; steps all succeeded: {record}"
+    );
+    assert!(
+        steps
+            .iter()
+            .all(|step| step["status"] == json!("succeeded")),
+        "terminal step must agree with steps (all succeeded): {record}"
     );
     assert_eq!(record["error"], Value::Null);
 

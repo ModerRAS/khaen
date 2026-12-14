@@ -1296,7 +1296,13 @@ impl JobManagerCalibration {
             job_id: job.job_id.clone(),
             kind: job.kind.clone(),
             state,
-            active_step: job.active_step.clone(),
+            // T390：运行中 `active_step` 由 JobManager 快照的 active stage 直接刷新；终态
+            // JobManager 会清空快照的 stage，这里用「最后一个进入过的阶段」补位（与 steps
+            // 同一套冻结阶段名），不再让 REST 的 `step` 在结束时恒为 null。
+            active_step: job
+                .active_step
+                .clone()
+                .or_else(|| last_entered_step_name(job, state)),
             verdict: job.verdict.clone(),
             created_at: Some(rfc3339(job.created_unix)),
             created_unix: Some(job.created_unix),
@@ -2758,6 +2764,38 @@ fn build_result(
     }
 }
 
+/// job 终态时「最后一个进入过的阶段」名（T390：REST `step` 的补位来源，**只加不改**）。
+///
+/// # 为什么需要它
+///
+/// `khaen-calibration` 在**任何终态**都把快照的 `stage` 置 `None`（见 `job.rs` 的
+/// finish_complete / finish_non_complete），于是 [`apply_snapshot`] 把
+/// `PersistedJob.active_step` 清成 `None`，REST 的 `job.step` 就在 job 结束后恒为 null；
+/// 而同一个 job 的 `steps` 仍由 [`derive_steps`] 按 `stage_index`/`failure_stage_index` 推导，
+/// 于是出现「`step=null` + 三个阶段全 succeeded」的自相矛盾（2026-12-14 真机实测：
+/// 0.2.43 的 measure/solve job，T389 报告 §5 P2）。
+///
+/// # 口径（与 [`derive_steps`] 同一套冻结阶段名，不新造名字）
+///
+/// - `succeeded`：最后一个阶段（全部阶段都已进入过；measure/solve 是 `bundle`）；
+/// - `failed` / `cancelled`：失败/取消所在阶段——`failure_stage_index` 是精确值，缺失时
+///   退回索引里最后一个观测到的 `stage_index`；指不出可信阶段（下标越界、索引里没有阶段
+///   记录，例如从 checkpoint 恢复的重建快照）时返回 `None`，**不编**；
+/// - `queued` / `running`：运行中的 `step` 由 [`apply_snapshot`] 按快照的 active stage
+///   直接上报（JobManager 保证 running 的 stage 非空），这里不补；还没进入任何阶段就是 `None`。
+fn last_entered_step_name(job: &PersistedJob, state: JobState) -> Option<String> {
+    let names = job_step_names(&job.kind);
+    let count = names.len().max(job.stage_count as usize);
+    let index = match state {
+        JobState::Succeeded => count.checked_sub(1)?,
+        JobState::Failed | JobState::Cancelled => {
+            job.failure_stage_index.unwrap_or(job.stage_index) as usize
+        }
+        JobState::Queued | JobState::Running => return None,
+    };
+    names.get(index).map(|name| (*name).to_string())
+}
+
 /// 由审计快照推导步骤（不伪造逐 stage 时间戳：只有 job 级时间可用）。
 ///
 /// 步骤名与数量按 job 种类取（离线 5 步 / rt-host 6 步），与 JobManager plan 同源。
@@ -3563,6 +3601,162 @@ mod tests {
         assert_eq!(status.last_job_id.as_deref(), Some(started.job_id.as_str()));
         assert!(status.last_verdict.is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- T390：REST step 与 steps 同口径（终态不再恒 null）----
+
+    /// 造一个 measure job 的索引快照（只填 step 相关字段；其余继承 queued 默认值）。
+    fn persisted_measure_job(
+        state: JobState,
+        stage_index: u32,
+        failure_stage_index: Option<u32>,
+        active_step: Option<&str>,
+    ) -> PersistedJob {
+        let mut job = PersistedJob::measure_queued(
+            "job-0001".to_string(),
+            "proj".to_string(),
+            MeasureJobInputs::default(),
+            1_700_000_000,
+        );
+        job.state = state.as_str().to_string();
+        job.stage_index = stage_index;
+        job.failure_stage_index = failure_stage_index;
+        job.active_step = active_step.map(str::to_string);
+        job
+    }
+
+    /// 造一个 solve job 的索引快照（同上）。
+    fn persisted_solve_job(
+        state: JobState,
+        stage_index: u32,
+        failure_stage_index: Option<u32>,
+        active_step: Option<&str>,
+    ) -> PersistedJob {
+        let mut job = PersistedJob::solve_queued(
+            "job-0002".to_string(),
+            "plan-width".to_string(),
+            solve_inputs(None),
+            1_700_000_000,
+        );
+        job.state = state.as_str().to_string();
+        job.stage_index = stage_index;
+        job.failure_stage_index = failure_stage_index;
+        job.active_step = active_step.map(str::to_string);
+        job
+    }
+
+    /// 走真实 record()：step 只来自索引快照 + 冻结阶段表，不需要真跑 job（不测设备/不出声）。
+    fn record_for(job: &PersistedJob) -> JobRecord {
+        let dir = temp_dir("step-report");
+        let service = JobManagerCalibration::new_with_mode(&dir, Some("offline"), None, None)
+            .expect("backend");
+        let record = service.record(job);
+        let _ = fs::remove_dir_all(&dir);
+        record
+    }
+
+    /// (name, state) 列表：断言 step 与 steps 不打架时用。
+    fn step_states(record: &JobRecord) -> Vec<(&str, StepState)> {
+        record
+            .steps
+            .iter()
+            .map(|step| (step.name.as_str(), step.state))
+            .collect()
+    }
+
+    #[test]
+    fn measure_job_reports_the_running_stage_as_the_current_step() {
+        let job = persisted_measure_job(JobState::Running, 1, None, Some("measure"));
+        let record = record_for(&job);
+        assert_eq!(record.state, JobState::Running);
+        assert_eq!(record.active_step.as_deref(), Some("measure"));
+        // 运行中 step 就是 steps 里标 Running 的那一个（同一套阶段名，不是新造字符串）。
+        let running: Vec<&str> = record
+            .steps
+            .iter()
+            .filter(|step| step.state == StepState::Running)
+            .map(|step| step.name.as_str())
+            .collect();
+        assert_eq!(running, ["measure"], "steps: {:?}", step_states(&record));
+    }
+
+    #[test]
+    fn succeeded_measure_job_reports_the_last_stage_instead_of_null() {
+        // JobManager 终态会把快照的 stage 清成 None（active_step=None）——正是缺陷现场。
+        let job = persisted_measure_job(JobState::Succeeded, 3, None, None);
+        let record = record_for(&job);
+        assert_eq!(record.active_step.as_deref(), Some("bundle"));
+        assert!(record
+            .steps
+            .iter()
+            .all(|step| step.state == StepState::Succeeded));
+        // 与 steps 一致：最后一步就是它。
+        assert_eq!(
+            record.active_step.as_deref(),
+            record.steps.last().map(|step| step.name.as_str())
+        );
+    }
+
+    #[test]
+    fn failed_measure_job_reports_the_failing_stage() {
+        let job = persisted_measure_job(JobState::Failed, 3, Some(1), None);
+        let record = record_for(&job);
+        assert_eq!(record.active_step.as_deref(), Some("measure"));
+        assert_eq!(
+            step_states(&record),
+            [
+                ("validate", StepState::Succeeded),
+                ("measure", StepState::Failed),
+                ("bundle", StepState::Pending)
+            ]
+        );
+    }
+
+    #[test]
+    fn queued_measure_job_that_entered_no_stage_reports_null_step() {
+        let job = persisted_measure_job(JobState::Queued, 0, None, None);
+        let record = record_for(&job);
+        assert_eq!(record.active_step, None);
+        assert!(record
+            .steps
+            .iter()
+            .all(|step| step.state == StepState::Pending));
+    }
+
+    #[test]
+    fn succeeded_solve_job_reports_the_last_stage_instead_of_null() {
+        let record = record_for(&persisted_solve_job(JobState::Succeeded, 3, None, None));
+        assert_eq!(record.active_step.as_deref(), Some("bundle"));
+        assert_eq!(
+            record.active_step.as_deref(),
+            record.steps.last().map(|step| step.name.as_str())
+        );
+    }
+
+    #[test]
+    fn failed_solve_job_reports_the_failing_stage() {
+        let job = persisted_solve_job(JobState::Failed, 3, Some(1), None);
+        let record = record_for(&job);
+        assert_eq!(record.active_step.as_deref(), Some("solve_g"));
+        assert_eq!(
+            step_states(&record),
+            [
+                ("validate", StepState::Succeeded),
+                ("solve_g", StepState::Failed),
+                ("bundle", StepState::Pending)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unresolvable_failure_stage_is_reported_as_null_not_invented() {
+        // 索引里没有可信的阶段记录（两个下标都越界）：null，不 panic、不编一个阶段名。
+        let job = persisted_measure_job(JobState::Failed, 9, Some(9), None);
+        assert_eq!(record_for(&job).active_step, None);
+        // cancelled 没有 failure 记录时退回最后一个观测到的 index；终态 stage_index
+        // 就是阶段总数（= 没有可信观测），同样如实给 null。
+        let job = persisted_measure_job(JobState::Cancelled, 3, None, None);
+        assert_eq!(record_for(&job).active_step, None);
     }
 
     fn rt_host_inputs() -> RtHostJobInputs {
