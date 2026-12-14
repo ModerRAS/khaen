@@ -600,7 +600,20 @@ pub(crate) async fn create_job(
             };
             if let Err(error) = reject_unknown_fields(
                 inputs_object,
-                &["audible", "project", "channels", "level_dbfs", "sample_rate_hz"],
+                &[
+                    "audible",
+                    "project",
+                    "channels",
+                    "level_dbfs",
+                    "sample_rate_hz",
+                    // T372b/D-050：按目标 SPL 的闭环逐通道配平与逐通道带限。
+                    // 解析在 parse_measure_inputs 里；白名单漏了它们会让 REST 直接 400，
+                    // 而单测只调 parser 不经过这里，所以曾一度全绿但线上必然被拒。
+                    "target_spl_db",
+                    "levels",
+                    "bands",
+                    "probe",
+                ],
                 "inputs",
             ) {
                 return error.into_response();

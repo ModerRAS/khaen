@@ -455,3 +455,45 @@ async fn measure_job_creation_validates_inputs_without_queueing() {
     assert_eq!(response.status, 200);
     assert_eq!(response.json()["jobs"].as_array().map(Vec::len), Some(0));
 }
+
+/// T372b/D-050 的闭环字段（target_spl_db / levels / bands / probe）必须能穿过 REST 白名单。
+///
+/// 为什么单独有这条：解析函数 `parse_measure_inputs` 早已支持这四个字段，但 handler 里的
+/// `reject_unknown_fields` 白名单一度没跟上——单测直接调 parser 所以全绿，真机 REST 却一律
+/// 400 unknown field。这条用「值非法 → 400 但 field 指向具体字段、message 里不是 unknown
+/// field」来钉住白名单，不依赖测量工具、也不排任何 job。
+#[tokio::test(flavor = "current_thread")]
+async fn measure_job_accepts_the_closed_loop_inputs_past_the_rest_whitelist() {
+    let fake = FakeMeasure::new();
+    let (server, _dir) = spawn_with_measure_tool(Arc::clone(&fake)).await;
+    let cases = [
+        json!({
+            "kind": "single_point_measure",
+            "inputs": { "audible": true, "project": "demo", "channels": [0], "target_spl_db": 10.0 },
+        }),
+        json!({
+            "kind": "single_point_measure",
+            "inputs": { "audible": true, "project": "demo", "channels": [0],
+                        "bands": [{ "channel": 0, "start_hz": 200.0, "end_hz": 20.0 }] },
+        }),
+        json!({
+            "kind": "single_point_measure",
+            "inputs": { "audible": true, "project": "demo", "channels": [0],
+                        "levels": [{ "channel": 0, "level_dbfs": 3.0 }] },
+        }),
+    ];
+    for case in cases {
+        let response = create_job(&server, &case).await;
+        assert_eq!(response.status, 400, "{}", response.body_text());
+        let body = response.json();
+        let message = body["error"]["message"].as_str().unwrap_or("").to_string();
+        assert!(
+            !message.contains("unknown field"),
+            "the REST whitelist rejected a known closed-loop field: {message}"
+        );
+    }
+    assert!(
+        fake.calls().is_empty(),
+        "invalid inputs must not reach the measure tool"
+    );
+}
