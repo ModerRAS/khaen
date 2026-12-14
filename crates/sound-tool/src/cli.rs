@@ -189,6 +189,17 @@ const SPL_CEILING_DB: f64 = 80.0;
 /// 不放松判据：80.01 照样拒绝（见 `spl_ceiling_boundary_is_exactly_80`）。
 const SPL_EPS_DB: f64 = 1e-9;
 
+/// `--auto-gain` 的默认目标声压（dB SPL）。2026-12-14，T395。
+///
+/// 为什么是 70：同一天三次手算事故里唯一「对」的那个值是事后手算的 **−40 dB**
+/// （−24.5 dBFS + (−40) + 131.9 = 67.4 dB SPL，SNR ≈ 25 dB）；70 与它同一档，
+/// 又比用户硬口径 80 低 10 dB——正好给标定自身的 ±5 dB 不确定度留一倍余量。
+///
+/// 覆盖方式只有 `--spl-target`，而**目标本身仍受 [`SPL_CEILING_DB`] 管**：
+/// 按目标算出的预测 > 80 就按 T379b 的出口拒绝（[EXIT_SPL_CEILING]），
+/// 不是把上限改大。见 [`solve_auto_gain`]。
+const DEFAULT_SPL_TARGET_DB: f64 = 70.0;
+
 /// 声压上限拒绝的退出码：**6**。
 ///
 /// 为什么是 6（2026-12-14 撞码裁决，T379b）：
@@ -325,6 +336,298 @@ fn stimulus_snr_db(predicted_spl: f64, noise_spl: f64) -> f64 {
 /// 这段录音有没有可能评出衰减尾巴（见 [`MIN_STIMULUS_SNR_DB`]）。NaN 一律不放行。
 fn stimulus_snr_ok(snr_db: f64) -> bool {
     snr_db.is_finite() && snr_db >= MIN_STIMULUS_SNR_DB
+}
+
+// ── 自动增益（2026-12-14，T395）──────────────────────────────────────────────
+//
+// 为什么要有它——同一天三次事故全部来自「手算 --gain-db」：
+//   1. **−66 dB 事故**：给 −24.5 dBFS 的渲染文件配 `--gain-db -66`，实际播成 −90.5 dBFS，
+//      预测 41.4 dB SPL 低于房间底噪（40.9–44.8）⇒ 只录到噪底；`bench-compare` 把噪声
+//      当冲激响应，算出 EDC50 ≈ −1.8 dB 且**全程无报错**（见 MIN_STIMULUS_SNR_DB 的注释）。
+//   2. **107.4 dB 事故**：另一批文件漏了增益（默认 0），预测 107.4 dB SPL，远超 80 dB 口径
+//      （T379 闸门拦下，但那已经是「先算错、再被拦」）。
+//   3. 正确值是我事后手算的 −40（预测 67.4 dB SPL，SNR ≈ 25 dB）——**手动挡本身就不可靠**。
+//
+// 所以增益不该由人算：`--auto-gain` 直接按目标声压反解，并把口径打印成一行账本
+// （文件峰值 / 测量段峰值 + gain + 预测 + 目标），让「这次到底播多响」有可复核的证据。
+
+/// `--auto-gain` 的输入：目标声压 + 可选底噪。
+///
+/// `noise_spl_db` 来自**上一次** measure 输出的 `mic_noise_spl`（房间底噪，dB SPL）；
+/// 给不了就传 `None`，SNR 那一步整步跳过并在输出里注明——**不猜**。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AutoGainRequest {
+    spl_target_db: f64,
+    noise_spl_db: Option<f64>,
+}
+
+/// `--auto-gain` 的账本：打印与 JSON 都从这一个结构取数，两处不可能给出两个数。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AutoGain {
+    /// 用户给的目标声压（dB SPL）。
+    spl_target_db: f64,
+    /// 最终要用的播放增益（dB，已经含 SNR 抬高量）。
+    gain_db: f64,
+    /// 按最终增益的预测声压（dB SPL）。
+    predicted_spl_db: f64,
+    /// SNR 判据要求的抬升量（dB）；0 = 按目标算出来就已满足。
+    snr_need_db: f64,
+    /// 实际抬升量（dB）：∈ [0, snr_need_db]，且不许把预测抬过上限。
+    snr_lift_db: f64,
+    /// 底噪（dB SPL）；`None` = 不可得，SNR 那一步没执行。
+    noise_spl_db: Option<f64>,
+    /// 底噪可得时：抬高后的预测是否满足 SNR 判据。底噪不可得时恒 false 且无意义。
+    snr_ok: bool,
+}
+
+/// 由「目标声压 + 峰值 + 可选底噪」反解播放增益（纯算术：无设备、无 IO、无时钟）。
+///
+/// 公式与 [`predict_spl`] 是同一个刻度，**不改 CHAIN_GAIN_DB**：
+/// ```text
+///   预测 = 峰值 + gain + CHAIN_GAIN_DB
+///   令 预测 = 目标  ⇒  gain = 目标 − CHAIN_GAIN_DB − 峰值
+/// ```
+/// 代入上面三次事故：−24.5 dBFS、目标 70 ⇒ gain = 70 − 131.9 + 24.5 = **−37.4**；
+/// 若按用户硬口径 80 ⇒ −27.4（也就正好是 T379 拒绝时建议的那个值，两处口径自动自洽）。
+///
+/// 第二步是与 T381 的 SNR 闸门联动：底噪可得且「预测 − 底噪 < MIN_STIMULUS_SNR_DB」时，
+/// 按 SNR 要求抬高 gain——但**绝不许把预测抬过 [`SPL_CEILING_DB`]**（安全上限永远优先于
+/// 信噪比；抬不动就如实报 `snr_ok = false`，让 T381 在测量后照旧判失败）。
+///
+/// 这里**不做上限拒绝**：目标 > 80 是「该拒绝」而不是「算错」，由调用方按 T379b 的出口
+/// 处理（退出码 6 / `--allow-loud` 留痕），measure 与 play 因此共用同一条出口。
+fn solve_auto_gain(req: &AutoGainRequest, peak_dbfs: f64) -> AutoGain {
+    let gain_db = req.spl_target_db - CHAIN_GAIN_DB - peak_dbfs;
+    let predicted_spl_db = predict_spl(peak_dbfs + gain_db);
+    let mut out = AutoGain {
+        spl_target_db: req.spl_target_db,
+        gain_db,
+        predicted_spl_db,
+        snr_need_db: 0.0,
+        snr_lift_db: 0.0,
+        noise_spl_db: None,
+        snr_ok: false,
+    };
+    let Some(noise) = req.noise_spl_db.filter(|n| n.is_finite()) else {
+        return out;
+    };
+    out.noise_spl_db = Some(noise);
+    let need = noise + MIN_STIMULUS_SNR_DB - predicted_spl_db;
+    if need > 0.0 {
+        out.snr_need_db = need;
+        // 天花板是硬上限：SNR 再重要也不能把预测推过 80 dB SPL。
+        let room = (SPL_CEILING_DB - predicted_spl_db).max(0.0);
+        let lift = need.min(room);
+        out.snr_lift_db = lift;
+        out.gain_db += lift;
+        out.predicted_spl_db = (predicted_spl_db + lift).min(SPL_CEILING_DB);
+    }
+    out.snr_ok = stimulus_snr_ok(out.predicted_spl_db - noise);
+    out
+}
+
+/// 账本行（measure 与 play 共用同一份格式化；单测直接断言整行字符串）。
+///
+/// 格式钉死成一行，因为它是「这次到底播多响」的唯一可复核证据：
+/// `auto-gain: 文件峰值 -24.50 dBFS + gain -37.40 dB => 预测 70.0 dB SPL（目标 70.0）`
+fn auto_gain_ledger(a: &AutoGain, peak_label: &str, peak_dbfs: f64) -> String {
+    format!(
+        "auto-gain: {peak_label}峰值 {peak_dbfs:.2} dBFS + gain {:+.2} dB => 预测 {:.1} dB SPL（目标 {:.1}）",
+        a.gain_db, a.predicted_spl_db, a.spl_target_db
+    )
+}
+
+/// SNR 那一步的说明：必须回答「抬了没有、抬高多少、还差多少」。
+fn auto_gain_snr_note(a: &AutoGain) -> String {
+    let Some(noise) = a.noise_spl_db else {
+        return "auto-gain: 底噪不可得（没给 --noise-spl；上一次 measure 的 mic_noise_spl 就是它）→ 跳过 SNR 抬高（T381 仍会在录完后判 SNR）".to_string();
+    };
+    let snr = a.predicted_spl_db - noise;
+    if a.snr_lift_db > 0.0 && a.snr_ok {
+        format!(
+            "auto-gain: 为 SNR 抬高 {:.2} dB（底噪 {noise:.1} dB SPL，预测抬到 {:.1} dB SPL ⇒ SNR {snr:.1} dB ≥ 判据 {MIN_STIMULUS_SNR_DB:.0} dB）",
+            a.snr_lift_db, a.predicted_spl_db
+        )
+    } else if a.snr_lift_db > 0.0 {
+        format!(
+            "auto-gain: 为 SNR 本要抬高 {:.2} dB，但抬到上限 {:.1} dB SPL 只能抬 {:.2} dB ⇒ SNR {snr:.1} dB 仍 < 判据 {MIN_STIMULUS_SNR_DB:.0} dB（抬高让给了安全上限；这次录到的激励仍贴着底噪）",
+            a.snr_need_db, SPL_CEILING_DB, a.snr_lift_db
+        )
+    } else if a.snr_ok {
+        format!(
+            "auto-gain: 底噪 {noise:.1} dB SPL ⇒ SNR {snr:.1} dB（判据 ≥ {MIN_STIMULUS_SNR_DB:.0} dB），不用抬高"
+        )
+    } else {
+        format!(
+            "auto-gain: 底噪 {noise:.1} dB SPL ⇒ 按目标算出的预测 {:.1} dB SPL 已在上限、SNR 只有 {snr:.1} dB < 判据 {MIN_STIMULUS_SNR_DB:.0} dB ⇒ 抬不动；先把房间底噪降下来或换更响的激励",
+            a.predicted_spl_db
+        )
+    }
+}
+
+/// `--auto-gain` 账本的 JSON 片段：字段与 [`auto_gain_ledger`] 是同一组数、同样精度。
+///
+/// 精度跟账本对齐（SPL 一位小数、增益两位小数）：measure 的 JSON 是给下游脚本核账用的，
+/// 「打印说 −37.40、JSON 说 −37.3999999」就等于两个真相源。
+fn auto_gain_json(a: &AutoGain) -> String {
+    let noise = match a.noise_spl_db {
+        Some(n) => format!("{n:.1}"),
+        None => "null".to_string(),
+    };
+    // 底噪不可得时 snr_ok 没有意义：给 null，不给一个会被误读成「不达标」的 false。
+    let snr_ok = if a.noise_spl_db.is_some() {
+        a.snr_ok.to_string()
+    } else {
+        "null".to_string()
+    };
+    format!(
+        "{{\"spl_target_db\": {:.1}, \"gain_db\": {:.2}, \"predicted_spl_db\": {:.1}, \"snr_lift_db\": {:.2}, \"noise_spl_db\": {noise}, \"snr_ok\": {snr_ok}}}",
+        a.spl_target_db, a.gain_db, a.predicted_spl_db, a.snr_lift_db
+    )
+}
+
+/// 目标本身越过硬上限时的拒绝说明（T379b 出口：退出码 6 / `--allow-loud` 越权）。
+///
+/// 必须说清四件事，否则用户只会看到「被拒」然后去手算（那就是今天三次事故的来源）：
+/// ① 目标多少；② 上限多少；③ 目标该填多少；④ 越权开关叫什么、会留什么痕。
+fn auto_gain_ceiling_text(a: &AutoGain, peak_label: &str, peak_dbfs: f64) -> String {
+    format!(
+        "--auto-gain 的目标 {:.2} dB SPL 超过上限 {:.1} dB SPL（口径={peak_label}峰值 {peak_dbfs:.2} dBFS + gain {:+.2} dB + 链路 {:.1} dB；标定不确定度 ±5 dB）——目标只能 ≤ {:.1}：改 --spl-target {:.1}；确认现场安全才越权：显式加 --allow-loud（输出与审计会写明「用户显式越权」）。",
+        a.spl_target_db,
+        SPL_CEILING_DB,
+        a.gain_db,
+        CHAIN_GAIN_DB,
+        SPL_CEILING_DB,
+        SPL_CEILING_DB
+    )
+}
+
+/// 一次 `--auto-gain` 求解的上下文（口径与出口参数打包，免得七八个位置参数）。
+struct AutoGainCtx<'a> {
+    /// 反解用的峰值（dBFS）：measure 是「测量段优先、否则全文件」，play 是全文件。
+    peak_dbfs: f64,
+    /// 口径标签（账本行里用）：`"文件"` 或 `"测量段"`。
+    peak_label: &'a str,
+    /// 审计 action（`"measure"` / `"play"`）。
+    action: &'a str,
+    /// 审计 target（measure 的 tag / play 的路径）。
+    target_name: &'a str,
+    allow_loud: bool,
+    dry: bool,
+}
+
+impl AutoGainCtx<'_> {
+    /// 求解 → 打印账本 → 按 T379b 判硬上限；返回最终该用的 [`AutoGain`]。
+    ///
+    /// 退出码语义（与 T379/T379b 完全一致，不新造码）：
+    /// * 目标算出 > 80 dB SPL 且没有 `--allow-loud` ⇒ **6**（[`EXIT_SPL_CEILING`]）；
+    ///   `--dry-run` 打印同一判定（判定在 dry/真跑分叉之前）；
+    /// * 有 `--allow-loud` ⇒ 照算、返回 Ok：下游主闸门会 WARN + 写审计「用户显式越权」，
+    ///   越权只在这一处、也只留这一种痕。
+    fn resolve(&self, req: &AutoGainRequest) -> Result<AutoGain, i32> {
+        let a = solve_auto_gain(req, self.peak_dbfs);
+        outln!("{}", auto_gain_ledger(&a, self.peak_label, self.peak_dbfs));
+        outln!("{}", auto_gain_snr_note(&a));
+        if spl_within_ceiling(a.predicted_spl_db) {
+            return Ok(a);
+        }
+        let msg = auto_gain_ceiling_text(&a, self.peak_label, self.peak_dbfs);
+        if self.allow_loud {
+            // 越权交给主闸门留痕（T379 的唯一越权口），这里不重复 WARN。
+            return Ok(a);
+        }
+        if self.dry {
+            outln!("DRY-RUN 真的跑的话会被拒绝: {msg}");
+            return Err(EXIT_SPL_CEILING);
+        }
+        Err(deny_loud(self.action, self.target_name, &msg))
+    }
+}
+
+/// 解析好的增益参数（解析与求解分开：互斥 / 缺参要**连文件都不读**就能拒，退出码 2）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GainArgs {
+    /// `--gain-db` 的值（没给时 0.0）；开了 `--auto-gain` 时它必须没给。
+    gain_db: f64,
+    /// 开了 `--auto-gain` 时的求解请求。
+    auto: Option<AutoGainRequest>,
+}
+
+/// 严格解析一个数值型开关：**给了但缺参/非法必须报错**（不许静默回退默认值）。
+///
+/// 为什么不用 [`opt_f64`]：它对「没给」与「给了个 `7O`（字母 O）」返回同一个默认值，
+/// 于是参数没生效却没人知道——今天要消灭的正是这一类（手算/手填参数不可靠）。
+/// 返回 `Ok(None)` = 根本没给这个开关。
+fn opt_f64_strict(args: &[String], name: &str) -> Result<Option<f64>, String> {
+    let Some(raw) = opt(args, name) else {
+        return if flag(args, name) {
+            Err(format!("{name} 缺参（后面要跟一个数）"))
+        } else {
+            Ok(None)
+        };
+    };
+    if raw.starts_with("--") {
+        return Err(format!("{name} 缺参（后面跟的是 {raw}）"));
+    }
+    let v = raw
+        .parse::<f64>()
+        .map_err(|_| format!("{name} {raw:?} 不是数字（要一个 dB 数，例：--spl-target 70）"))?;
+    if !v.is_finite() {
+        return Err(format!("{name} {raw:?} 不是有限数"));
+    }
+    Ok(Some(v))
+}
+
+/// 解析 `--auto-gain` / `--gain-db` / `--spl-target` / `--noise-spl`，并在**读 WAV 之前**
+/// 判掉用法错误（退出码 2）：
+///
+/// * `--auto-gain` 与 `--gain-db` **互斥**——一个是反解值、一个是手算值，同时给等于让
+///   程序猜听谁的；这正是三次事故的土壤，宁可报错；
+/// * 给了 `--spl-target` / `--noise-spl` 却没开 `--auto-gain` ⇒ 也是 2：静默忽略
+///   等于骗人（参数看起来生效了，实际没有）。
+fn parse_gain_args(args: &[String]) -> Result<GainArgs, i32> {
+    let auto_on = flag(args, "--auto-gain");
+    let gain_given = opt(args, "--gain-db").is_some();
+    let spl_target = match opt_f64_strict(args, "--spl-target") {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return Err(2);
+        }
+    };
+    let noise = match opt_f64_strict(args, "--noise-spl") {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return Err(2);
+        }
+    };
+    if auto_on && gain_given {
+        eprintln!(
+            "--auto-gain 与 --gain-db 互斥：前者按目标声压反解，后者是手算值，同时给无法判断听谁的。"
+        );
+        eprintln!(
+            "       二选一：--auto-gain（可配 --spl-target / --noise-spl），或 --gain-db <dB>。"
+        );
+        return Err(2);
+    }
+    if !auto_on {
+        if spl_target.is_some() || noise.is_some() {
+            eprintln!("--spl-target / --noise-spl 只在 --auto-gain 下生效；补上 --auto-gain（或去掉它们）。");
+            return Err(2);
+        }
+        return Ok(GainArgs {
+            gain_db: opt_f64(args, "--gain-db", 0.0),
+            auto: None,
+        });
+    }
+    Ok(GainArgs {
+        gain_db: 0.0,
+        auto: Some(AutoGainRequest {
+            spl_target_db: spl_target.unwrap_or(DEFAULT_SPL_TARGET_DB),
+            noise_spl_db: noise,
+        }),
+    })
 }
 
 /// 标定隐含的「文件数字峰值 → 麦克风数字峰值」链路增益（dB）。
@@ -525,8 +828,10 @@ fn usage() {
   khaen-sound inspect <WAV>                    看文件响多久、最长连续几秒（不播放）
   khaen-sound status                           看今日已用配额
   khaen-sound play <WAV> [--device DEV] [--dry-run] [--allow-loud]
+                                 [--auto-gain [--spl-target 70] [--noise-spl DB]]
   khaen-sound measure --wav <WAV> --out <DIR> --tag <NAME>
-                      [--lead 2.5] [--tail 3.5] [--gain-db 0] [--segment A:B]
+                      [--lead 2.5] [--tail 3.5] [--segment A:B]
+                      [--gain-db 0 | --auto-gain [--spl-target 70] [--noise-spl DB]]
                       [--measure-offset-s S] [--dry-run] [--allow-loud]
   khaen-sound campaign [--wav-dir DIR] [--out DIR] [--schemes a,b,c]
                        [--gain-db 0] [--pause 3] [--runsheet JSON]
@@ -539,11 +844,19 @@ fn usage() {
   日额  每天累计 {:.0} 秒
   声压  预测麦克风峰值 ≤ {:.0} dB SPL（数字峰值 + --gain-db + 链路 {:.1} dB）；
         超过即拒绝（退出码 6），只有显式 --allow-loud 能越权，且会写进输出与审计
+  增益  --auto-gain 按目标声压反解播放增益：gain = 目标 − 链路 {:.1} dB − 峰值；
+        默认目标 {:.0} dB SPL，硬上限仍是 {:.0} dB SPL（算出超过就同样退出 6）；
+        给了 --noise-spl（上一次 measure 的 mic_noise_spl）且 预测 − 底噪 < {:.0} dB 时
+        先抬高，但不许把预测抬过上限；与 --gain-db 互斥（同时给退出 2）
 审计  $KHAEN_SOUND_AUDIT，默认 /var/lib/khaen-sound/audit.jsonl",
         gate::MAX_CONTINUOUS_S,
         gate::DAILY_BUDGET_S,
         SPL_CEILING_DB,
-        CHAIN_GAIN_DB
+        CHAIN_GAIN_DB,
+        CHAIN_GAIN_DB,
+        DEFAULT_SPL_TARGET_DB,
+        SPL_CEILING_DB,
+        MIN_STIMULUS_SNR_DB
     );
 }
 
@@ -601,7 +914,7 @@ fn positional(args: &[String]) -> Vec<&str> {
         let a = args[i].as_str();
         if a.starts_with("--") {
             // 无值开关只占一个位置，否则会把后面的参数一起吃掉
-            let takes_value = !matches!(a, "--dry-run" | "--allow-loud");
+            let takes_value = !matches!(a, "--dry-run" | "--allow-loud" | "--auto-gain");
             i += if takes_value { 2 } else { 1 };
             continue;
         }
@@ -769,12 +1082,23 @@ fn cmd_play(args: &[String]) -> i32 {
 /// 永远传 [`gate::now_epoch`]；没有任何环境变量或参数能改它——时钟只注入到测试里。
 fn play_inner(args: &[String], now: i64) -> i32 {
     let pos = positional(args);
-    let Some(path) = pos.first() else {
-        eprintln!("用法: khaen-sound play <WAV> [--device DEV] [--dry-run] [--allow-loud]");
+    let Some(path) = pos.first().copied() else {
+        eprintln!(
+            "用法: khaen-sound play <WAV> [--device DEV] [--dry-run] [--allow-loud]
+       [--auto-gain [--spl-target 70] [--noise-spl DB]]
+       越权与自动增益二选一都行，但 --auto-gain 与 --gain-db 互斥（退出码 2）"
+        );
         return 2;
     };
     let dev = opt(args, "--device").unwrap_or(DEFAULT_OUT_DEV);
     let dry = flag(args, "--dry-run");
+    // 增益参数（2026-12-14，T395）：互斥与缺参在**读文件、开设备之前**判掉（退出码 2）。
+    // play 从 v1 起就没有 --gain-db（它不衰减输入文件），所以这里只用 .auto；
+    // 「--gain-db 单独给」的历史行为（被忽略）不改，只有和 --auto-gain 同给才按互斥报 2。
+    let gain_args = match parse_gain_args(args) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
 
     let w = match wav::read(std::path::Path::new(path)) {
         Ok(w) => w,
@@ -811,18 +1135,47 @@ fn play_inner(args: &[String], now: i64) -> i32 {
         return 3;
     }
 
+    // ── 自动增益（2026-12-14，T395）──────────────────────────────────────────
+    // play 的口径从 v1 起就是全文件峰值（没有 --segment / stim.json 切段），
+    // 所以反解用的也是全文件峰值，账本标签写「文件」，与 measure 的账本同一格式。
+    let mut gain_db = 0.0;
+    let auto_gain = match &gain_args.auto {
+        None => None,
+        Some(req) => {
+            let ctx = AutoGainCtx {
+                peak_dbfs: peak_db,
+                peak_label: "文件",
+                action: "play",
+                target_name: path,
+                allow_loud: flag(args, "--allow-loud"),
+                dry,
+            };
+            match ctx.resolve(req) {
+                Ok(a) => {
+                    gain_db = a.gain_db;
+                    Some(a)
+                }
+                Err(rc) => return rc,
+            }
+        }
+    };
+    if auto_gain.is_some() && gain_db.abs() > 1e-9 {
+        outln!("播放增益 {gain_db:+.2} dB（--auto-gain 反解；播的是临时副本，原文件不动）");
+    }
+
     // ── 声压闸门（2026-12-14，T379）──────────────────────────────────────────
     // MAX_PEAK_DBFS 只防削顶：−24 dBFS 的文件在这条链路上仍是 107.9 dB SPL。
-    // play 不做衰减（没有 --gain-db），所以增益恒为 0；要直接播放更响的文件，
-    // 只能先按建议增益重新渲染。判定发生在 dry / 真跑分叉之前——同一处代码、同一个答案。
-    let spl = spl_gate(peak_db, 0.0);
+    // 增益默认 0（play 没有 --gain-db），--auto-gain 会把它解成目标声压对应的衰减值；
+    // 没有自动增益时要直接播放更响的文件，只能先按建议增益重新渲染。
+    // 判定发生在 dry / 真跑分叉之前——同一处代码、同一个答案。
+    let spl = spl_gate(peak_db, gain_db);
     if !spl_within_ceiling(spl.predicted_spl) {
         let msg = spl_refusal_text(
             "全文件",
             peak_db,
-            0.0,
+            gain_db,
             &spl,
-            "（play 不做衰减：要直接播放，先按这个增益把文件重新渲染一次）",
+            "（不想重新渲染就用 --auto-gain：它按目标声压自己算增益，播的是临时副本）",
         );
         if flag(args, "--allow-loud") {
             let note = format!("用户显式越权（--allow-loud）：{msg}");
@@ -870,8 +1223,37 @@ fn play_inner(args: &[String], now: i64) -> i32 {
             run_s
         ),
     );
+    // 带增益播放（T395）：play 从不改输入文件，衰减只能落在临时副本上
+    // （measure 用 --out 目录下的 .gain_*.wav，这里没有输出目录，落到系统临时目录并在播完删掉）。
+    let mut tmp_play: Option<std::path::PathBuf> = None;
+    let play_src: String = if gain_db.abs() > 1e-9 {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!(
+            "khaen-play-gain-{}-{stamp}.wav",
+            std::process::id()
+        ));
+        if let Err(e) = w.write_with_gain(&tmp, gain_db) {
+            eprintln!("写不了带增益的播放文件: {e}");
+            let _ = audit.append("play", path, &extra("failed", "-", 0.0, &e.to_string()));
+            return 2;
+        }
+        tmp_play = Some(tmp.clone());
+        tmp.display().to_string()
+    } else {
+        path.to_string()
+    };
     outln!("播放中 -> {dev}");
-    let st = Command::new("aplay").arg("-D").arg(dev).arg(path).status();
+    let st = Command::new("aplay")
+        .arg("-D")
+        .arg(dev)
+        .arg(&play_src)
+        .status();
+    if let Some(tmp) = &tmp_play {
+        let _ = std::fs::remove_file(tmp);
+    }
     match st {
         Ok(s) if s.success() => {
             let _ = audit.append("play", path, &extra("done", "-", run_s, "ok"));
@@ -908,7 +1290,7 @@ fn cmd_measure(args: &[String]) -> i32 {
 fn measure_inner(args: &[String], now: i64) -> i32 {
     let Some(wavp) = opt(args, "--wav") else {
         eprintln!(
-            "用法: khaen-sound measure --wav <WAV> --out <DIR> --tag <NAME> [--segment A:B | --measure-offset-s S]"
+            "用法: khaen-sound measure --wav <WAV> --out <DIR> --tag <NAME> [--segment A:B | --measure-offset-s S]\n       [--gain-db G | --auto-gain [--spl-target 70] [--noise-spl DB]] [--dry-run] [--allow-loud]"
         );
         return 2;
     };
@@ -920,14 +1302,18 @@ fn measure_inner(args: &[String], now: i64) -> i32 {
         eprintln!("缺 --tag");
         return 2;
     };
+    // 增益参数（2026-12-14，T395）：--auto-gain 按目标声压反解、--gain-db 是手算值，
+    // 两者互斥；缺参/非法/静默忽略一律在**读 WAV 之前**以退出码 2 拒掉（不开设备）。
+    // 增益仍算在二进制里、不交给外部脚本——2026-12-12 用 Python 改文件既算错过也进不了审计。
+    let gain_args = match parse_gain_args(args) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
     let lead = opt_f64(args, "--lead", 2.5);
     let tail = opt_f64(args, "--tail", 3.5);
     let dry = flag(args, "--dry-run");
     let out_dev = opt(args, "--device").unwrap_or(DEFAULT_OUT_DEV);
     let mic_dev = opt(args, "--mic").unwrap_or(DEFAULT_MIC_DEV);
-    // 播放增益：负值衰减。放在这里而不是让调用方另外生成文件——
-    // 2026-12-12 那次用 Python 改文件，既算错过也进不了审计。
-    let gain_db = opt_f64(args, "--gain-db", 0.0);
     // 测量段（可选）：给了就按它报"测量段预测声压"；没给就从同目录 stim.json 推。
     let segment_spec = match opt(args, "--segment") {
         Some(spec) => match parse_segment(spec) {
@@ -977,45 +1363,99 @@ fn measure_inner(args: &[String], now: i64) -> i32 {
         );
     }
     let peak_abs_db = 20.0 * (w.peak_abs() as f64).max(1e-12).log10();
-    let eff_peak_dbfs = peak_abs_db + gain_db;
-    outln!("  播放增益 {gain_db:+.2} dB");
-    outln!(
-        "  预测声压 全文件峰值 {:.1} dB SPL（口径=全文件峰值 {peak_abs_db:.2} dBFS + 增益 {gain_db:+.2} dB + 链路 {CHAIN_GAIN_DB:.1} dB；正负 5 dB）",
-        predict_spl(eff_peak_dbfs)
-    );
     // 测量段口径（2026-12-13）：全文件峰值可能落在唤醒前导 / 滤波尾巴上，拿它当测量段
     // 电平会把预测系统性抬高。能定位测量段就再报一行，并把两个口径的差写出来。
+    //
+    // T395 起「先定段、再定增益」：--auto-gain 必须按**真正被听见的那一段**反解，
+    // 否则前导/尾巴越响、解出来的增益越低（账本与闸门口径也会不一致）。
     let seg = match segment_spec {
         Some((s0, dur)) => Some((s0, dur, "--segment 显式指定".to_string())),
         None => stim_segment(wavp, &w, measure_offset_override),
     };
-    let mut seg_pred_spl: Option<f64> = None;
     // 声压闸门用的峰值与口径：能定位测量段就用测量段（那才是真正被听见的那段）；
     // 推不出来就退到全文件峰值——全文件峰值只会更高，所以这个回退只会更严，不会漏。
+    let mut seg_peak_db: Option<f64> = None;
     let mut gate_peak_db = peak_abs_db;
     let mut gate_scope = "全文件";
-    match &seg {
-        Some((s0, dur, src)) => {
+    if let Some((s0, dur, _)) = &seg {
+        let dur = if dur.is_finite() { *dur } else { play_s - s0 };
+        let pdb = 20.0 * (w.peak_run(*s0, dur) as f64).max(1e-12).log10();
+        seg_peak_db = Some(pdb);
+        gate_peak_db = pdb;
+        gate_scope = "测量段";
+    }
+    let gain_peak_label = if seg.is_some() { "测量段" } else { "文件" };
+
+    // ── 增益：手算 --gain-db，或 --auto-gain 按目标声压反解（2026-12-14，T395）──
+    let allow_loud = flag(args, "--allow-loud");
+    let mut gain_db = gain_args.gain_db;
+    let auto_gain = match &gain_args.auto {
+        None => None,
+        Some(req) => {
+            let ctx = AutoGainCtx {
+                peak_dbfs: gate_peak_db,
+                peak_label: gain_peak_label,
+                action: "measure",
+                target_name: tag,
+                allow_loud,
+                dry,
+            };
+            match ctx.resolve(req) {
+                Ok(a) => {
+                    gain_db = a.gain_db;
+                    Some(a)
+                }
+                Err(rc) => return rc,
+            }
+        }
+    };
+
+    let eff_peak_dbfs = peak_abs_db + gain_db;
+    outln!(
+        "  播放增益 {gain_db:+.2} dB{}",
+        if auto_gain.is_some() {
+            "（--auto-gain 反解）"
+        } else {
+            ""
+        }
+    );
+    outln!(
+        "  预测声压 全文件峰值 {:.1} dB SPL（口径=全文件峰值 {peak_abs_db:.2} dBFS + 增益 {gain_db:+.2} dB + 链路 {CHAIN_GAIN_DB:.1} dB；正负 5 dB）",
+        predict_spl(eff_peak_dbfs)
+    );
+    // 自动增益按测量段反解时，全文件峰值可能更高：前导/尾巴那一段的实际声压不由目标管。
+    // 这不是闸门口径的漏洞（T379 起闸门也按测量段判），但文件本身若已在 80 dB SPL 之上，
+    // 播出去就是超口径——必须当场说清楚，别让人以为「目标 70」等于整段都 70。
+    if auto_gain.is_some() && peak_abs_db > gate_peak_db + 1e-9 {
+        let file_pred = predict_spl(eff_peak_dbfs);
+        if !spl_within_ceiling(file_pred) {
+            eprintln!(
+                "WARN  全文件峰值比测量段高 {:.1} dB：按测量段算的目标只管测量段，前导/尾巴那一段预测 {file_pred:.1} dB SPL 超过上限——这个文件要重新渲染到峰值 ≤ {:.1} dBFS",
+                peak_abs_db - gate_peak_db,
+                SPL_CEILING_DB - CHAIN_GAIN_DB
+            );
+        }
+    }
+    let mut seg_pred_spl: Option<f64> = None;
+    match (&seg, seg_peak_db) {
+        (Some((s0, dur, src)), Some(pdb)) => {
             let dur = if dur.is_finite() { *dur } else { play_s - s0 };
-            let seg_peak_db = 20.0 * (w.peak_run(*s0, dur) as f64).max(1e-12).log10();
-            let pred = predict_spl(seg_peak_db + gain_db);
+            let pred = predict_spl(pdb + gain_db);
             seg_pred_spl = Some(pred);
-            gate_peak_db = seg_peak_db;
-            gate_scope = "测量段";
             outln!(
                 "  预测声压 测量段 [{s0:.2}-{:.2} s] {pred:.1} dB SPL（口径={src}；数字峰值 {:.2} dBFS，比全文件峰值低 {:.1} dB）",
                 s0 + dur,
-                seg_peak_db + gain_db,
-                peak_abs_db - seg_peak_db
+                pdb + gain_db,
+                peak_abs_db - pdb
             );
-            if peak_abs_db - seg_peak_db > 3.0 {
+            if peak_abs_db - pdb > 3.0 {
                 eprintln!(
                     "WARN  全文件峰值比测量段高 {:.1} dB：全文件口径会把预测抬高同样的量，请看「测量段」那行",
-                    peak_abs_db - seg_peak_db
+                    peak_abs_db - pdb
                 );
             }
         }
-        None => outln!(
+        _ => outln!(
             "  预测声压 测量段 未知（没有 --segment，同目录也没有可用的 stim.json）→ 上面那行就是全文件口径；文件若含比测量段更响的前导/尾巴，预测会偏高"
         ),
     }
@@ -1023,7 +1463,8 @@ fn measure_inner(args: &[String], now: i64) -> i32 {
     // 事故：--gain-db 默认 0.0 + CHAIN_GAIN_DB 131.9 ⇒ −24.5 dBFS 文件预测 107.4 dB SPL，
     // 而两个 15:00 窗口脚本都漏了这个参数。判定放在 dry / 真跑分叉**之前**，
     // 所以 --dry-run 与真跑给出的必然是同一个答案（退出码 6 / 放行）。
-    let allow_loud = flag(args, "--allow-loud");
+    // --auto-gain 已保证预测 ≤ 目标 ≤ 80，但闸门**照旧执行**：安全上限只有这一个执行点，
+    // 不因为「新参数算过一遍」就少一道（两道闸门是同一条判定，不是互相替代）。
     let spl = spl_gate(gate_peak_db, gain_db);
     if !spl_within_ceiling(spl.predicted_spl) {
         let msg = spl_refusal_text(gate_scope, gate_peak_db, gain_db, &spl, "");
@@ -1277,6 +1718,12 @@ fn measure_inner(args: &[String], now: i64) -> i32 {
         }
     }
     outln!("  \"gain_db\": {gain_db},");
+    // 自动增益账本（T395）：字段与 stdout 那行 auto-gain 是同一组数、同样精度。
+    // 没开 --auto-gain 时给 null 而不是省略：JSON 的键集合不该随参数变（下游按字段名取值）。
+    match &auto_gain {
+        Some(a) => outln!("  \"auto_gain\": {},", auto_gain_json(a)),
+        None => outln!("  \"auto_gain\": null,"),
+    }
     outln!("  \"spl_ceiling_db\": {SPL_CEILING_DB:.1},");
     outln!("  \"allow_loud\": {allow_loud},");
     outln!("  \"record_s\": {rec_s},");
@@ -2707,6 +3154,368 @@ mod tests {
         let before = vec!["--allow-loud".to_string(), "f.wav".to_string()];
         assert_eq!(positional(&before), vec!["f.wav"]);
         let after = vec!["f.wav".to_string(), "--allow-loud".to_string()];
+        assert_eq!(positional(&after), vec!["f.wav"]);
+    }
+
+    // ──────────────────────────── 自动增益（2026-12-14，T395）
+    //
+    // 需求来源就是同一天三次手算事故：−66 dB（播成 −90.5 dBFS、只录到噪底）、
+    // 漏给增益（预测 107.4 dB SPL）、以及事后手算出来的 −40（预测 67.4）。
+    // 这组用例把「公式 / 账本 / 硬上限 / 与 --gain-db 互斥 / SNR 联动」全部钉在数字上。
+
+    /// 默认目标 70、底噪不可得：−24.5 dBFS 的事故文件 ⇒ gain −37.40、预测 70.0、放行。
+    ///
+    /// 账本行与 JSON 必须给同一组数：两者都从 AutoGain 取数，这条断言就是防「两个真相源」。
+    #[test]
+    fn auto_gain_solves_the_incident_file_to_70() {
+        let req = AutoGainRequest {
+            spl_target_db: DEFAULT_SPL_TARGET_DB,
+            noise_spl_db: None,
+        };
+        let a = solve_auto_gain(&req, -24.5);
+        assert!(
+            (a.gain_db - -37.4).abs() < 1e-6,
+            "−24.5 dBFS 打目标 70 ⇒ gain 应 −37.40，实际 {}",
+            a.gain_db
+        );
+        assert!(
+            (a.predicted_spl_db - 70.0).abs() < 1e-6,
+            "预测应 70.0 dB SPL，实际 {}",
+            a.predicted_spl_db
+        );
+        assert!(spl_within_ceiling(a.predicted_spl_db), "70 dB SPL 必须放行");
+        assert_eq!(a.snr_lift_db, 0.0, "底噪不可得时不许乱抬 SNR");
+        assert_eq!(a.noise_spl_db, None);
+
+        // 账本行逐字钉死：它就是「这次到底播多响」的可复核证据。
+        assert_eq!(
+            auto_gain_ledger(&a, "文件", -24.5),
+            "auto-gain: 文件峰值 -24.50 dBFS + gain -37.40 dB => 预测 70.0 dB SPL（目标 70.0）"
+        );
+        // JSON 里的数与账本同精度、同数值。
+        let json = auto_gain_json(&a);
+        for needle in [
+            "\"spl_target_db\": 70.0",
+            "\"gain_db\": -37.40",
+            "\"predicted_spl_db\": 70.0",
+            "\"snr_lift_db\": 0.00",
+            "\"noise_spl_db\": null",
+            "\"snr_ok\": null",
+        ] {
+            assert!(json.contains(needle), "auto_gain JSON 缺 {needle}：{json}");
+        }
+        // 底噪不可得时输出必须注明「跳过了 SNR 这一步」，不许装成做过。
+        assert!(auto_gain_snr_note(&a).contains("跳过 SNR 抬高"));
+    }
+
+    /// 边界：目标 80 ⇒ 预测正好 80.0，放行（用户口径是 ≤ 80）；目标 81 ⇒ 超上限，按 6 拒绝。
+    #[test]
+    fn auto_gain_target_boundary_is_exactly_the_ceiling() {
+        let at80 = solve_auto_gain(
+            &AutoGainRequest {
+                spl_target_db: 80.0,
+                noise_spl_db: None,
+            },
+            -24.5,
+        );
+        assert!(
+            (at80.gain_db - -27.4).abs() < 1e-6,
+            "目标 80 ⇒ gain 应 −27.40（与 T379 的建议值同一个数），实际 {}",
+            at80.gain_db
+        );
+        assert!(
+            (at80.predicted_spl_db - SPL_CEILING_DB).abs() < 1e-9,
+            "预测应正好 80.0，实际 {}",
+            at80.predicted_spl_db
+        );
+        assert!(
+            spl_within_ceiling(at80.predicted_spl_db),
+            "恰好 80.0 必须放行"
+        );
+
+        let at81 = solve_auto_gain(
+            &AutoGainRequest {
+                spl_target_db: 81.0,
+                noise_spl_db: None,
+            },
+            -24.5,
+        );
+        assert!(
+            !spl_within_ceiling(at81.predicted_spl_db),
+            "81 dB SPL 必须拒绝"
+        );
+        // 拒绝文案要能直接照着改：目标值、上限、该填的 --spl-target、越权开关。
+        let msg = auto_gain_ceiling_text(&at81, "文件", -24.5);
+        for needle in [
+            "81.00",
+            "80.0",
+            "--spl-target 80.0",
+            "--allow-loud",
+            "用户显式越权",
+        ] {
+            assert!(msg.contains(needle), "拒绝说明缺 {needle}：{msg}");
+        }
+    }
+
+    /// T381 联动：底噪高时按 SNR 抬高 gain，但绝不许把预测抬过 80；抬不动就如实说「仍不够」。
+    #[test]
+    fn auto_gain_lifts_for_snr_without_crossing_the_ceiling() {
+        // −52 dBFS + 目标 70 ⇒ gain −9.90、预测 70.0；底噪 62.0 ⇒ SNR 8.0 < 判据 12
+        let a = solve_auto_gain(
+            &AutoGainRequest {
+                spl_target_db: 70.0,
+                noise_spl_db: Some(62.0),
+            },
+            -52.0,
+        );
+        assert!(
+            (a.snr_need_db - 4.0).abs() < 1e-6,
+            "SNR 差 4 dB，实际 {}",
+            a.snr_need_db
+        );
+        assert!(
+            (a.snr_lift_db - 4.0).abs() < 1e-6,
+            "应抬高 4 dB，实际 {}",
+            a.snr_lift_db
+        );
+        assert!(
+            (a.gain_db - -5.9).abs() < 1e-6,
+            "gain 应 −9.90 + 4 = −5.90，实际 {}",
+            a.gain_db
+        );
+        assert!(
+            (a.predicted_spl_db - 74.0).abs() < 1e-6,
+            "抬高后预测应 74.0，实际 {}",
+            a.predicted_spl_db
+        );
+        assert!(
+            a.predicted_spl_db <= SPL_CEILING_DB + SPL_EPS_DB,
+            "抬高后必须仍 ≤ 80",
+        );
+        assert!(a.snr_ok, "抬 4 dB 后 SNR 应达标");
+        let note = auto_gain_snr_note(&a);
+        assert!(note.contains("为 SNR 抬高 4.00 dB"), "{note}");
+        assert!(auto_gain_json(&a).contains("\"snr_lift_db\": 4.00"));
+
+        // 底噪 74 ⇒ 要抬 16 dB，但离上限只剩 10 dB ⇒ 只抬 10、停在 80.0，SNR 仍差 6 dB
+        let c = solve_auto_gain(
+            &AutoGainRequest {
+                spl_target_db: 70.0,
+                noise_spl_db: Some(74.0),
+            },
+            -52.0,
+        );
+        assert!(
+            (c.snr_need_db - 16.0).abs() < 1e-6,
+            "要抬 16 dB，实际 {}",
+            c.snr_need_db
+        );
+        assert!(
+            (c.snr_lift_db - 10.0).abs() < 1e-6,
+            "只能抬 10 dB，实际 {}",
+            c.snr_lift_db
+        );
+        assert!(
+            (c.predicted_spl_db - SPL_CEILING_DB).abs() < 1e-9,
+            "抬高必须停在上限 80.0 上，实际 {}",
+            c.predicted_spl_db
+        );
+        assert!(!c.snr_ok, "抬到顶仍不达标必须如实报 false");
+        let note = auto_gain_snr_note(&c);
+        assert!(note.contains("仍 <"), "抬不动时必须说清还差多少：{note}");
+
+        // 底噪低到不用抬：不许无端抬高（那会白送 dB）
+        let ok = solve_auto_gain(
+            &AutoGainRequest {
+                spl_target_db: 70.0,
+                noise_spl_db: Some(41.5),
+            },
+            -52.0,
+        );
+        assert_eq!(ok.snr_lift_db, 0.0);
+        assert!(ok.snr_ok);
+        assert!((ok.gain_db - -9.9).abs() < 1e-6);
+    }
+
+    /// 用法错误一律退出码 2：互斥、缺参、非法、以及「给了 --spl-target 却没开 --auto-gain」。
+    #[test]
+    fn auto_gain_usage_errors_are_exit_code_2() {
+        let v = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<String>>();
+        // 互斥：--auto-gain 与 --gain-db 谁先谁后都是 2
+        assert_eq!(
+            parse_gain_args(&v(&["--auto-gain", "--gain-db", "-37"])).unwrap_err(),
+            2
+        );
+        assert_eq!(
+            parse_gain_args(&v(&["--gain-db", "-37", "--auto-gain"])).unwrap_err(),
+            2
+        );
+        // --spl-target 缺参 / 非法 / 非有限
+        assert_eq!(
+            parse_gain_args(&v(&["--auto-gain", "--spl-target"])).unwrap_err(),
+            2
+        );
+        assert_eq!(
+            parse_gain_args(&v(&["--auto-gain", "--spl-target", "7O"])).unwrap_err(),
+            2,
+            "字母 O 必须报错，不许静默按 70 跑"
+        );
+        assert_eq!(
+            parse_gain_args(&v(&["--auto-gain", "--spl-target", "nan"])).unwrap_err(),
+            2
+        );
+        assert_eq!(
+            parse_gain_args(&v(&["--auto-gain", "--spl-target", "--dry-run"])).unwrap_err(),
+            2,
+            "--spl-target 后面跟另一个开关也算缺参"
+        );
+        // 没开 --auto-gain 却给了它的参数：静默忽略等于骗人
+        assert_eq!(parse_gain_args(&v(&["--spl-target", "70"])).unwrap_err(), 2);
+        assert_eq!(parse_gain_args(&v(&["--noise-spl", "45"])).unwrap_err(), 2);
+        assert_eq!(
+            parse_gain_args(&v(&["--auto-gain", "--noise-spl", "abc"])).unwrap_err(),
+            2
+        );
+
+        // 合法：默认目标 70、底噪缺省 None；显式值原样带出；--gain-db 单独给仍然照旧。
+        let def = parse_gain_args(&v(&["--auto-gain"])).unwrap();
+        let req = def.auto.expect("--auto-gain 必须给出求解请求");
+        assert_eq!(req.spl_target_db, DEFAULT_SPL_TARGET_DB);
+        assert_eq!(req.noise_spl_db, None);
+
+        let explicit = parse_gain_args(&v(&[
+            "--auto-gain",
+            "--spl-target",
+            "75",
+            "--noise-spl",
+            "41.5",
+        ]))
+        .unwrap();
+        let req = explicit.auto.unwrap();
+        assert_eq!(req.spl_target_db, 75.0);
+        assert_eq!(req.noise_spl_db, Some(41.5));
+
+        let manual = parse_gain_args(&v(&["--gain-db", "-37"])).unwrap();
+        assert_eq!(manual.auto, None);
+        assert!((manual.gain_db - -37.0).abs() < 1e-12);
+    }
+
+    /// measure 的退出码级验收：目标 70 / 80 放行、目标 81 拒绝（6）、互斥（2）、缺参（2）。
+    ///
+    /// 安全：全部走 --dry-run（真跑的放行分支要开设备，本机 NOT_RUN）；被拒的两条在
+    /// spawn arecord/aplay **之前**就返回，所以不碰设备、不出声。
+    #[test]
+    fn measure_auto_gain_exit_codes() {
+        let dir = temp_case_dir("t395-auto-gain");
+        let wav = dir.join("incident.wav");
+        write_peak_wav(&wav, -24.5);
+        let out = dir.join("out");
+
+        // 默认目标 70：−24.5 dBFS ⇒ gain −37.40 ⇒ 预测 70.0 ⇒ 放行
+        let args = measure_args(&wav, &out, &["--auto-gain", "--dry-run"]);
+        let code = with_audit(&dir, || measure_inner(&args, in_window_epoch()));
+        assert_eq!(
+            code, 0,
+            "自动增益应放行（gain −37.4 / 预测 70.0），实际 {code}"
+        );
+
+        // 边界：目标 80 ⇒ 预测 80.0 ⇒ 放行
+        let args = measure_args(
+            &wav,
+            &out,
+            &["--auto-gain", "--spl-target", "80", "--dry-run"],
+        );
+        let code = with_audit(&dir, || measure_inner(&args, in_window_epoch()));
+        assert_eq!(code, 0, "目标 80.0 必须放行，实际 {code}");
+
+        // 超上限：目标 81 ⇒ 6，干跑与真跑同一判定（真跑也拒在开设备之前）
+        for tail in [
+            &["--auto-gain", "--spl-target", "81", "--dry-run"][..],
+            &["--auto-gain", "--spl-target", "81"][..],
+        ] {
+            let args = measure_args(&wav, &out, tail);
+            let code = with_audit(&dir, || measure_inner(&args, in_window_epoch()));
+            assert_eq!(
+                code, EXIT_SPL_CEILING,
+                "目标 81 必须退出 6（{tail:?}），实际 {code}"
+            );
+        }
+
+        // 互斥 ⇒ 2；--spl-target 缺参/非法 ⇒ 2（都不该读文件、更不该开设备）
+        for tail in [
+            &["--auto-gain", "--gain-db", "-37"][..],
+            &["--auto-gain", "--spl-target"][..],
+            &["--auto-gain", "--spl-target", "abc"][..],
+            &["--spl-target", "70"][..],
+        ] {
+            let args = measure_args(&wav, &out, tail);
+            let code = with_audit(&dir, || measure_inner(&args, in_window_epoch()));
+            assert_eq!(code, 2, "用法错误必须退出 2（{tail:?}），实际 {code}");
+        }
+
+        // 底噪高：−52 dBFS + --noise-spl 62 ⇒ 为 SNR 抬 4 dB（预测 74.0）⇒ 仍放行
+        let quiet = dir.join("quiet.wav");
+        write_peak_wav(&quiet, -52.0);
+        let args = measure_args(
+            &quiet,
+            &out,
+            &["--auto-gain", "--noise-spl", "62", "--dry-run"],
+        );
+        let code = with_audit(&dir, || measure_inner(&args, in_window_epoch()));
+        assert_eq!(code, 0, "抬高后 74.0 ≤ 80 必须放行，实际 {code}");
+
+        assert!(
+            !out.exists(),
+            "被拒/干跑都不该建输出目录：{}",
+            out.display()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// play 也支持 --auto-gain：−52 dBFS + 目标 70 ⇒ gain −9.90、预测 70.0、干跑放行；
+    /// 目标 81 ⇒ 6；与 --gain-db 同给 ⇒ 2。
+    #[test]
+    fn play_auto_gain_dry_run_and_mutual_exclusion() {
+        let dir = temp_case_dir("t395-auto-gain-play");
+        let wav = dir.join("quiet.wav");
+        write_peak_wav(&wav, -52.0);
+
+        let code = with_audit(&dir, || {
+            play_inner(
+                &play_args(&wav, &["--auto-gain", "--dry-run"]),
+                in_window_epoch(),
+            )
+        });
+        assert_eq!(
+            code, 0,
+            "−52 dBFS + 目标 70 ⇒ 预测 70.0，应放行，实际 {code}"
+        );
+
+        let code = with_audit(&dir, || {
+            play_inner(
+                &play_args(&wav, &["--auto-gain", "--spl-target", "81", "--dry-run"]),
+                in_window_epoch(),
+            )
+        });
+        assert_eq!(code, EXIT_SPL_CEILING, "目标 81 必须退出 6，实际 {code}");
+
+        let code = with_audit(&dir, || {
+            play_inner(
+                &play_args(&wav, &["--auto-gain", "--gain-db", "-9"]),
+                in_window_epoch(),
+            )
+        });
+        assert_eq!(code, 2, "互斥必须退出 2，实际 {code}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// --auto-gain 是开关：不能把它后面的 WAV 路径当成它的值吃掉（play 的 WAV 是位置参数）。
+    #[test]
+    fn auto_gain_flag_does_not_swallow_the_wav_path() {
+        let before = vec!["--auto-gain".to_string(), "f.wav".to_string()];
+        assert_eq!(positional(&before), vec!["f.wav"]);
+        let after = vec!["f.wav".to_string(), "--auto-gain".to_string()];
         assert_eq!(positional(&after), vec!["f.wav"]);
     }
 }
