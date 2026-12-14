@@ -17,10 +17,11 @@
 //! - `projects/<id>/measurement/capture/ch<N>.wav`：khaen_calibration::wav::parse_wav
 //!   支持的 PCM 16/24/32 或 IEEE float 32；多声道按该函数的既有口径**算术平均**成单声道
 //!   （报告里如实记录源声道数）。
-//! - **扫频参数是显式声明**（[`StimulusSpec`]），不从采集里猜：测量索引目前不记录扫频
-//!   形状（D-041 的 worker `--config` 知道它，但还没落进 measurement.json）。调用方必须
-//!   把**发给 worker 的同一份**参数递进来；声明与实际不一致会被质量门如实判为不达标
-//!   （direct_sound 检查给出实测峰位与声明起点的差），绝不静默对齐。
+//! - **扫频参数是逐通道的显式声明**（[`StimulusSpec`]），不从采集里猜：每个通道取
+//!   `captures[].level_dbfs` / `captures[].sweep`（T371），没有就回落到请求里的
+//!   `stimulus`，再没有才用 `StimulusSpec::default()`——来源逐字段写进报告的
+//!   `channels[].stimulus_source`（见「逐采集生效声明」一节）。声明与实际不一致会被质量门
+//!   如实判为不达标（direct_sound 检查给出实测峰位与声明起点的差），绝不静默对齐。
 //!
 //! # 输出（落 `projects/<id>/analysis/`）
 //!
@@ -78,11 +79,45 @@
 //! 逐通道质量检查：余量不足即该通道 fail -> 工程 verdict fail（fail-closed，稳定码
 //! [`E_ANALYSIS_MIC_OVERLOAD`]），绝不因为"数字上还没削波"就放行。
 //!
+//! # 逐采集生效声明（T371）
+//!
+//! 2026-12-14 N150 + MOTU + UMIK-1 真机实测：同一 -24 dBFS 扫频下各声道链路增益差约 **13 dB**
+//! （前置峰值 93 dB SPL、顶置 98–101、低音炮 107.9），而且低音炮必须**带限**扫频（全带宽
+//! 扫过去几乎全静音、只剩一个瞬态，能量门直接报 [`E_ANALYSIS_ONSET`]）。所以"整个工程一个
+//! 项目级 stimulus"不成立：同一工程里不同电平/不同频段测出来的通道必须能一起分析。
+//!
+//! 测量 job（T371）现在把**每个 capture 自己的**声明写进索引（`level_dbfs` 与 `sweep`，
+//! 其中 `sweep.pre_seconds` **已经包含设备 settle**）。本模块逐通道解析生效声明，优先级：
+//!
+//! 1. `captures[].level_dbfs` / `captures[].sweep`（该通道自己的声明）；
+//! 2. 请求里的 `stimulus`（[`AnalysisRequest::stimulus`]）；
+//! 3. [`StimulusSpec::default()`]（48 kHz 口径）。
+//!
+//! 逐字段独立回落，来源记进报告：`channels[].stimulus_source.fields.<字段>` 取
+//! `capture|request|default`，`channels[].stimulus.show` 是生效值，`notes` 写清哪条通道
+//! 回落了、为什么。**不静默**：一条通道只要有一个字段不是来自逐采集声明，报告里就有对应的
+//! 说明。`pre_seconds` 用的是测量时记下的值（settle 已在里面），分析侧**不再加 settle**。
+//!
+//! # 覆盖率判定口径（T371）
+//!
+//! 覆盖率检查按**该通道自己的扫频带**要求（文案写清要求来自哪条声明）：
+//!
+//! - **全带宽**（声明起点 <= 20 Hz 且终点 >= 20000 Hz）与**没有逐采集声明**的通道：口径
+//!   **不变**——`valid_low_hz <= thresholds.min_coverage_hz`（50 Hz）且
+//!   `valid_high_hz >= thresholds.max_coverage_hz`（16000 Hz）。既有测试与真机记录都依赖它。
+//! - **带限扫频**（逐采集声明了自己的频带且不是全带宽）：按带相对判——
+//!   `valid_low_hz <= start_hz * 1.1` 且 `valid_high_hz >= end_hz * 0.9`，频带先夹到
+//!   [20, 20000] Hz。1/3 oct 网格最低带是 25 Hz，所以下界要求再抬到 25 Hz：20 Hz 起点的
+//!   低音炮扫频不可能在 25 Hz 以下有可判定的带，否则这条规则永远过不了（正是要它过的那条）。
+//!
+//! 声压 / 麦克风余量（T370a）继续按**实际采集**算，绝不用声明电平去推。
+//!
 //! # RT 边界
 //!
 //! 本模块只在 daemon 的 job 非实时线程里跑（读文件、FFT、写盘）。rt-check 的 RT 模块白
 //! 名单与本模块无关；RT 线程里不许调用这里的任何函数。
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -470,6 +505,389 @@ impl StimulusSpec {
 
 fn secs_to_frames(seconds: f64, rate: f64) -> usize {
     (seconds * rate).round().max(0.0) as usize
+}
+
+// ===========================================================================
+// 逐采集生效声明（T371）：capture > request > default
+// ===========================================================================
+
+/// StimulusSpec 的字段名（报告 `stimulus_source.fields` 的键，顺序与 spec 一致）。
+pub const STIMULUS_SPEC_FIELDS: [&str; 11] = [
+    "sample_rate_hz",
+    "start_hz",
+    "end_hz",
+    "seconds",
+    "level_dbfs",
+    "fade_ms",
+    "repeats",
+    "repeat_gap_seconds",
+    "pre_seconds",
+    "post_seconds",
+    "tail_s",
+];
+
+/// 全带宽口径的下边界（Hz）：声明起点不高于它、终点不低于 [`FULL_BAND_END_HZ`] 就是全带宽。
+pub const FULL_BAND_START_HZ: f64 = 20.0;
+/// 全带宽口径的上边界（Hz）。
+pub const FULL_BAND_END_HZ: f64 = 20_000.0;
+/// 带限扫频下界的相对容差：`valid_low_hz <= start_hz * 1.1`。
+pub const BAND_LOW_TOLERANCE: f64 = 1.1;
+/// 带限扫频上界的相对容差：`valid_high_hz >= end_hz * 0.9`。
+pub const BAND_HIGH_TOLERANCE: f64 = 0.9;
+/// 1/3 oct 网格的最低带（Hz）：带限扫频的下界要求不会比它更靠下（否则 20 Hz 起点永远过不了）。
+const LOWEST_CENTER_HZ: f64 = DEFAULT_CENTERS_HZ[0];
+
+/// 一个 stimulus 字段的来源（报告 `stimulus_source.fields` 的值）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StimulusOrigin {
+    /// 测量索引里该通道自己的声明（T371）。
+    Capture,
+    /// 请求里的 `stimulus`。
+    Request,
+    /// 分析侧缺省 [`StimulusSpec::default`]。
+    Default,
+}
+
+impl StimulusOrigin {
+    /// 机器名（报告里逐字写这个字符串）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Capture => "capture",
+            Self::Request => "request",
+            Self::Default => "default",
+        }
+    }
+}
+
+/// 覆盖率判定口径（T371）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CoverageRule {
+    /// 今天的口径：`valid_low <= min_coverage_hz`（50）且 `valid_high >= max_coverage_hz`（16000）。
+    /// 全带宽通道与没有逐采集声明的通道走这条（既有测试/真机记录依赖它，不许动）。
+    FullBand,
+    /// 带限扫频：按该通道自己的频带相对判（声明来自测量索引的逐采集 `sweep`）。
+    BandLimited {
+        /// 声明的扫频起点（Hz，原始值）。
+        start_hz: f64,
+        /// 声明的扫频终点（Hz，原始值）。
+        end_hz: f64,
+    },
+}
+
+impl CoverageRule {
+    /// 从"该通道是否自己声明了频带"推出判定口径。
+    ///
+    /// 只有"逐采集声明了起点与终点、且不是全带宽"才走相对口径；其余（没有逐采集声明、或声明
+    /// 的就是全带宽 20..20000）保持今天的 50/16000 口径不变——这是本改动的硬边界。
+    pub fn from_capture_band(band: Option<(f64, f64)>) -> Self {
+        match band {
+            Some((start_hz, end_hz))
+                if !(start_hz <= FULL_BAND_START_HZ && end_hz >= FULL_BAND_END_HZ) =>
+            {
+                Self::BandLimited { start_hz, end_hz }
+            }
+            _ => Self::FullBand,
+        }
+    }
+
+    /// 允许的最低覆盖下界（Hz；`valid_low_hz <= 它` 才算过）。
+    pub fn max_valid_low_hz(&self, thresholds: &QualityThresholds) -> f64 {
+        match *self {
+            Self::FullBand => thresholds.min_coverage_hz,
+            Self::BandLimited { start_hz, .. } => {
+                let low = start_hz.clamp(FULL_BAND_START_HZ, FULL_BAND_END_HZ);
+                (low * BAND_LOW_TOLERANCE).max(LOWEST_CENTER_HZ)
+            }
+        }
+    }
+
+    /// 必须达到的最低覆盖上界（Hz；`valid_high_hz >= 它` 才算过）。
+    pub fn min_valid_high_hz(&self, thresholds: &QualityThresholds) -> f64 {
+        match *self {
+            Self::FullBand => thresholds.max_coverage_hz,
+            Self::BandLimited { end_hz, .. } => {
+                end_hz.clamp(FULL_BAND_START_HZ, FULL_BAND_END_HZ) * BAND_HIGH_TOLERANCE
+            }
+        }
+    }
+
+    /// 该口径下这条通道的覆盖是否达标。
+    pub fn passes(&self, coverage: &Coverage, thresholds: &QualityThresholds) -> bool {
+        let low = coverage.low_hz.unwrap_or(f64::INFINITY);
+        let high = coverage.high_hz.unwrap_or(f64::NEG_INFINITY);
+        low <= self.max_valid_low_hz(thresholds) && high >= self.min_valid_high_hz(thresholds)
+    }
+
+    /// 报告用口径名（`channels[].stimulus_source.coverage_rule`）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FullBand => "full-band",
+            Self::BandLimited { .. } => "band-limited",
+        }
+    }
+
+    /// 检查文案：要求 + 要求来自哪条声明（报告消费方按名取，不解析）。
+    pub fn describe(&self, thresholds: &QualityThresholds, channel: u32) -> String {
+        match *self {
+            Self::FullBand => format!(
+                "the full-band rule of the analysis thresholds (valid_low_hz <= {:.1} Hz and valid_high_hz >= {:.1} Hz): channel {channel} has no per-capture band declaration in the measurement index, or the band it declares is the full {:.0}..{:.0} Hz range",
+                thresholds.min_coverage_hz,
+                thresholds.max_coverage_hz,
+                FULL_BAND_START_HZ,
+                FULL_BAND_END_HZ
+            ),
+            Self::BandLimited { start_hz, end_hz } => format!(
+                "the band-relative rule of the per-capture declaration in the measurement index (captures[channel={channel}].sweep {start_hz:.1}..{end_hz:.1} Hz, clamped to {:.0}..{:.0} Hz): valid_low_hz <= {:.1} Hz (= max(start_hz*{:.1}, {:.1} Hz, the lowest 1/3-oct band)) and valid_high_hz >= {:.1} Hz (= end_hz*{:.1})",
+                FULL_BAND_START_HZ,
+                FULL_BAND_END_HZ,
+                self.max_valid_low_hz(thresholds),
+                BAND_LOW_TOLERANCE,
+                LOWEST_CENTER_HZ,
+                self.min_valid_high_hz(thresholds),
+                BAND_HIGH_TOLERANCE
+            ),
+        }
+    }
+}
+
+/// 测量索引里一份采集的扫频声明（T371；索引的 `captures[].sweep`）。
+///
+/// 字段全部 `Option`：索引没写就是没声明（回落请求/缺省），不是错误。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CaptureSweepDeclaration {
+    /// 扫频起点（Hz）。
+    pub start_hz: Option<f64>,
+    /// 扫频终点（Hz）。
+    pub end_hz: Option<f64>,
+    /// 单遍扫频时长（s）。
+    pub seconds: Option<f64>,
+    /// 两端 fade（ms）。
+    pub fade_ms: Option<f64>,
+    /// 重复遍数。
+    pub repeats: Option<u32>,
+    /// 遍间静音（s）。
+    pub repeat_gap_seconds: Option<f64>,
+    /// 首遍扫频之前的静音（s；**已包含设备 settle**，测量 job 写的就是生效值）。
+    pub pre_seconds: Option<f64>,
+    /// 末遍扫频之后的静音（s）。
+    pub post_seconds: Option<f64>,
+}
+
+impl CaptureSweepDeclaration {
+    /// 一个字段都没有（索引没声明扫频形状）。
+    pub fn is_empty(&self) -> bool {
+        self.start_hz.is_none()
+            && self.end_hz.is_none()
+            && self.seconds.is_none()
+            && self.fade_ms.is_none()
+            && self.repeats.is_none()
+            && self.repeat_gap_seconds.is_none()
+            && self.pre_seconds.is_none()
+            && self.post_seconds.is_none()
+    }
+}
+
+/// 测量索引里一份采集自己的测量声明（T371）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CaptureStimulusDeclaration {
+    /// 该通道实际驱动电平（dBFS）。
+    pub level_dbfs: Option<f64>,
+    /// 该通道生效的扫频声明（`pre_seconds` 已含设备 settle）。
+    pub sweep: CaptureSweepDeclaration,
+}
+
+impl CaptureStimulusDeclaration {
+    /// 索引有没有为这个通道声明任何东西。
+    pub fn is_empty(&self) -> bool {
+        self.level_dbfs.is_none() && self.sweep.is_empty()
+    }
+
+    /// 该通道自己声明的频带（起点与终点都有才算）。
+    pub fn declared_band(&self) -> Option<(f64, f64)> {
+        match (self.sweep.start_hz, self.sweep.end_hz) {
+            (Some(start_hz), Some(end_hz)) => Some((start_hz, end_hz)),
+            _ => None,
+        }
+    }
+}
+
+/// 一个通道的生效声明 + 逐字段来源（T371）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedStimulus {
+    /// 通道（文案里要写）。
+    pub channel: u32,
+    /// 生效声明（IR 提取与质量门真正消费的那一份）。
+    pub spec: StimulusSpec,
+    /// 该通道在测量索引里有逐采集声明（哪怕只声明了一部分）。
+    pub capture_declared: bool,
+    /// 覆盖率判定口径（该通道自己声明的频带决定）。
+    pub coverage_rule: CoverageRule,
+    /// 逐字段来源。
+    fields: BTreeMap<&'static str, StimulusOrigin>,
+    /// 人读说明（哪条通道回落了、pre 为什么不用再加 settle）。
+    notes: Vec<String>,
+}
+
+impl ResolvedStimulus {
+    /// pre_seconds 是否来自逐采集声明（= 测量时记下的值，已含设备 settle）。
+    fn pre_seconds_from_capture(&self) -> bool {
+        self.fields.get("pre_seconds") == Some(&StimulusOrigin::Capture)
+    }
+
+    /// 报告的 `stimulus_source` 块（`fields` 覆盖全部 11 个字段，不静默）。
+    fn to_source_json(&self, thresholds: &QualityThresholds) -> Value {
+        let mut fields = serde_json::Map::new();
+        for field in STIMULUS_SPEC_FIELDS {
+            if let Some(origin) = self.fields.get(field) {
+                fields.insert(field.to_string(), json!(origin.as_str()));
+            }
+        }
+        json!({
+            "capture_declared": self.capture_declared,
+            "fields": fields,
+            "coverage_rule": self.coverage_rule.as_str(),
+            "coverage_requirement": self.coverage_rule.describe(thresholds, self.channel),
+            "notes": self.notes,
+        })
+    }
+}
+
+/// 逐字段选值：逐采集声明 > 请求（与缺省不同）> 缺省。
+///
+/// "请求与缺省相同就记 default"是有意的：`AnalysisRequest::stimulus` 是完整的
+/// [`StimulusSpec`]，分不出"显式写了 1.5"与"缺省 1.5"；两者数值相同，所以按 default 记，
+/// 报告里读得到"这个值没有被请求覆盖"。
+fn pick_field<T: Copy + PartialEq>(
+    declared: Option<T>,
+    request: T,
+    default: T,
+) -> (T, StimulusOrigin) {
+    if let Some(value) = declared {
+        (value, StimulusOrigin::Capture)
+    } else if request != default {
+        (request, StimulusOrigin::Request)
+    } else {
+        (default, StimulusOrigin::Default)
+    }
+}
+
+/// 解析一个通道的生效声明（T371）。
+///
+/// 优先级见模块文档「逐采集生效声明」；任何字段都不编：上游没给就回落，来源逐字段记录。
+fn resolve_stimulus(
+    capture: &IndexedCapture,
+    request: &StimulusSpec,
+) -> Result<ResolvedStimulus, AnalysisError> {
+    let declared = capture.stimulus;
+    let defaults = StimulusSpec::default();
+    let mut spec = *request;
+    let mut fields: BTreeMap<&'static str, StimulusOrigin> = BTreeMap::new();
+    // 采样率不是"声明"而是采集自己的事实（索引记的就是 WAV 头采样率；分析从不重采样，
+    // 请求与它不一致在上一层守卫里已经结构化失败）。
+    spec.sample_rate_hz = capture.sample_rate_hz;
+    fields.insert("sample_rate_hz", StimulusOrigin::Capture);
+    let (value, origin) = pick_field(declared.sweep.start_hz, request.start_hz, defaults.start_hz);
+    spec.start_hz = value;
+    fields.insert("start_hz", origin);
+    let (value, origin) = pick_field(declared.sweep.end_hz, request.end_hz, defaults.end_hz);
+    spec.end_hz = value;
+    fields.insert("end_hz", origin);
+    let (value, origin) = pick_field(declared.sweep.seconds, request.seconds, defaults.seconds);
+    spec.seconds = value;
+    fields.insert("seconds", origin);
+    let (value, origin) = pick_field(declared.level_dbfs, request.level_dbfs, defaults.level_dbfs);
+    spec.level_dbfs = value;
+    fields.insert("level_dbfs", origin);
+    let (value, origin) = pick_field(declared.sweep.fade_ms, request.fade_ms, defaults.fade_ms);
+    spec.fade_ms = value;
+    fields.insert("fade_ms", origin);
+    let (value, origin) = pick_field(declared.sweep.repeats, request.repeats, defaults.repeats);
+    spec.repeats = value;
+    fields.insert("repeats", origin);
+    let (value, origin) = pick_field(
+        declared.sweep.repeat_gap_seconds,
+        request.repeat_gap_seconds,
+        defaults.repeat_gap_seconds,
+    );
+    spec.repeat_gap_seconds = value;
+    fields.insert("repeat_gap_seconds", origin);
+    // pre_seconds 的逐采集值**已含设备 settle**（测量 job 写的就是生效值），这里直接用，
+    // 不再叠加 devices.settle_ms/1000（T368 那个坑的成因就是只算了 sweep.pre_seconds）。
+    let (value, origin) = pick_field(
+        declared.sweep.pre_seconds,
+        request.pre_seconds,
+        defaults.pre_seconds,
+    );
+    spec.pre_seconds = value;
+    fields.insert("pre_seconds", origin);
+    let (value, origin) = pick_field(
+        declared.sweep.post_seconds,
+        request.post_seconds,
+        defaults.post_seconds,
+    );
+    spec.post_seconds = value;
+    fields.insert("post_seconds", origin);
+    // 反卷积尾部是分析参数，不在逐采集契约里：只有请求/缺省两种来源。
+    let (value, origin) = pick_field(None::<f64>, request.tail_s, defaults.tail_s);
+    spec.tail_s = value;
+    fields.insert("tail_s", origin);
+
+    let capture_declared = !declared.is_empty();
+    let coverage_rule = CoverageRule::from_capture_band(declared.declared_band());
+    spec.validate().map_err(|error| {
+        AnalysisError::new(
+            E_ANALYSIS_STIMULUS,
+            format!(
+                "channel {}: the effective stimulus is not usable ({}): {}",
+                capture.channel,
+                if capture_declared {
+                    "the measurement index declares a per-capture stimulus for this channel and it overrides the request"
+                } else {
+                    "the measurement index declares nothing for this channel, so this is the request stimulus"
+                },
+                error.message()
+            ),
+        )
+    })?;
+
+    let names = |origin: StimulusOrigin| -> Vec<&'static str> {
+        STIMULUS_SPEC_FIELDS
+            .iter()
+            .copied()
+            .filter(|field| fields.get(field) == Some(&origin))
+            .collect()
+    };
+    let mut notes = Vec::new();
+    if capture_declared {
+        notes.push(format!(
+            "channel {}: the effective stimulus comes from the per-capture declaration in the measurement index (capture fields {:?}); the remaining fields come from the request {:?} and the analysis defaults {:?}",
+            capture.channel,
+            names(StimulusOrigin::Capture),
+            names(StimulusOrigin::Request),
+            names(StimulusOrigin::Default)
+        ));
+    } else {
+        notes.push(format!(
+            "channel {}: the measurement index declares no level_dbfs/sweep for this channel, so the stimulus falls back to the request ({:?}) and the analysis defaults ({:?})",
+            capture.channel,
+            names(StimulusOrigin::Request),
+            names(StimulusOrigin::Default)
+        ));
+    }
+    if fields.get("pre_seconds") == Some(&StimulusOrigin::Capture) {
+        notes.push(format!(
+            "channel {}: pre_seconds {} s is the value recorded with the per-capture declaration and already includes the device settle (the measurement job writes receipt sweep.pre_seconds + devices.settle_ms/1000); the analysis never adds settle again",
+            capture.channel, spec.pre_seconds
+        ));
+    }
+    Ok(ResolvedStimulus {
+        channel: capture.channel,
+        spec,
+        capture_declared,
+        coverage_rule,
+        fields,
+        notes,
+    })
 }
 
 // ===========================================================================
@@ -994,11 +1412,16 @@ fn argmax_abs(values: &[f64]) -> usize {
 /// 7. 1/3 oct 覆盖频段；
 /// 8. 5 项质量检查（SNR / 峰值余量 / 直达声位置 / 覆盖频段 / 麦克风数字余量）合成 pass；
 ///    声压（`spl_peak_db` / `spl_rms_db`）如实上报但不单独设门，过载由 `mic_headroom` 判。
+///
+/// 覆盖频段的判定口径由 `coverage_rule` 显式给出（T371）：全带宽通道仍是今天的 50/16000
+/// 口径，带限扫频的通道按它自己声明的频带相对判——见 [`CoverageRule`]。这里不猜"该用哪条"，
+/// 由调用方（[`analyze_project`]）从逐采集声明推出后传进来。
 pub fn analyze_channel(
     channel: u32,
     capture: &[f64],
     stimulus: &StimulusSpec,
     thresholds: &QualityThresholds,
+    coverage_rule: CoverageRule,
 ) -> Result<ChannelAnalysis, AnalysisError> {
     let frames = stimulus.validate()?;
     thresholds.validate()?;
@@ -1200,10 +1623,9 @@ pub fn analyze_channel(
     let coverage_high = coverage.high_hz.unwrap_or(f64::NEG_INFINITY);
     checks.push(GateCheck {
         name: "coverage",
-        pass: coverage_low <= thresholds.min_coverage_hz
-            && coverage_high >= thresholds.max_coverage_hz,
+        pass: coverage_rule.passes(&coverage, thresholds),
         detail: format!(
-            "valid band {coverage_low:.1}..{coverage_high:.1} Hz ({} of {} third-octave bands within {:.1} dB of the {} Hz reference) vs required <= {:.1} Hz .. >= {:.1} Hz",
+            "valid band {coverage_low:.1}..{coverage_high:.1} Hz ({} of {} third-octave bands within {:.1} dB of the {} Hz reference) vs required <= {:.1} Hz .. >= {:.1} Hz ({})",
             coverage.bands_covered,
             coverage.bands_considered,
             coverage.margin_db,
@@ -1211,8 +1633,9 @@ pub fn analyze_channel(
                 .reference_hz
                 .map(|hz| format!("{hz:.1}"))
                 .unwrap_or_else(|| "no".to_string()),
-            thresholds.min_coverage_hz,
-            thresholds.max_coverage_hz
+            coverage_rule.max_valid_low_hz(thresholds),
+            coverage_rule.min_valid_high_hz(thresholds),
+            coverage_rule.describe(thresholds, channel)
         ),
     });
     // 过载门（fail-closed）：数字余量不足即判该通道不达标 -> 工程 verdict 不达标。
@@ -1291,6 +1714,8 @@ pub struct IndexedCapture {
     pub channels: u16,
     /// 采集帧数。
     pub frames: u64,
+    /// 该采集自己的测量声明（T371；索引没写就是空的 -> 回落请求/缺省）。
+    pub stimulus: CaptureStimulusDeclaration,
 }
 
 /// 解析后的测量索引。
@@ -1426,6 +1851,7 @@ pub fn parse_measurement_index(raw: &Value) -> Result<MeasurementIndex, Analysis
             sample_rate_hz: sample_rate_hz as u32,
             channels: channels as u16,
             frames,
+            stimulus: parse_capture_stimulus(entry, position)?,
         });
     }
     let mut seen: Vec<u32> = Vec::with_capacity(parsed.len());
@@ -1490,6 +1916,99 @@ fn index_string<'a>(
         ));
     }
     Ok(text)
+}
+
+/// 解析一份采集的 T371 声明（索引里的 `captures[].level_dbfs` / `captures[].sweep`）。
+///
+/// 缺失或 `null` = 没声明（不是错误，回落请求/缺省）；类型不对/非有限 = 索引畸形（带字段名与
+/// 实值报错，不猜）。未知键忽略（将来加字段不至于让旧 daemon 读不动）。
+fn parse_capture_stimulus(
+    entry: &serde_json::Map<String, Value>,
+    position: usize,
+) -> Result<CaptureStimulusDeclaration, AnalysisError> {
+    let level_dbfs = declaration_number(entry, "level_dbfs", position, "level_dbfs")?;
+    let mut sweep = CaptureSweepDeclaration::default();
+    if let Some(raw) = entry.get("sweep") {
+        if !raw.is_null() {
+            let declared = raw.as_object().ok_or_else(|| {
+                AnalysisError::new(
+                    E_ANALYSIS_MEASUREMENT,
+                    format!("captures[{position}].sweep is not a JSON object ({raw})"),
+                )
+            })?;
+            sweep = CaptureSweepDeclaration {
+                start_hz: declaration_number(declared, "start_hz", position, "sweep.start_hz")?,
+                end_hz: declaration_number(declared, "end_hz", position, "sweep.end_hz")?,
+                seconds: declaration_number(declared, "seconds", position, "sweep.seconds")?,
+                fade_ms: declaration_number(declared, "fade_ms", position, "sweep.fade_ms")?,
+                repeats: declaration_count(declared, "repeats", position)?,
+                repeat_gap_seconds: declaration_number(
+                    declared,
+                    "repeat_gap_seconds",
+                    position,
+                    "sweep.repeat_gap_seconds",
+                )?,
+                pre_seconds: declaration_number(
+                    declared,
+                    "pre_seconds",
+                    position,
+                    "sweep.pre_seconds",
+                )?,
+                post_seconds: declaration_number(
+                    declared,
+                    "post_seconds",
+                    position,
+                    "sweep.post_seconds",
+                )?,
+            };
+        }
+    }
+    Ok(CaptureStimulusDeclaration { level_dbfs, sweep })
+}
+
+/// 索引里的一个可缺省声明数字（缺失/`null` = `None`；畸形 = 结构化失败）。
+fn declaration_number(
+    entry: &serde_json::Map<String, Value>,
+    key: &str,
+    position: usize,
+    path: &str,
+) -> Result<Option<f64>, AnalysisError> {
+    match entry.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => {
+            let number = raw
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .ok_or_else(|| {
+                    AnalysisError::new(
+                        E_ANALYSIS_MEASUREMENT,
+                        format!("captures[{position}].{path} is not a finite JSON number ({raw})"),
+                    )
+                })?;
+            Ok(Some(number))
+        }
+    }
+}
+
+/// 索引里的一个可缺省计数字段（整数或整值浮点；畸形 = 结构化失败）。
+fn declaration_count(
+    entry: &serde_json::Map<String, Value>,
+    key: &str,
+    position: usize,
+) -> Result<Option<u32>, AnalysisError> {
+    let Some(number) = declaration_number(entry, key, position, &format!("sweep.{key}"))? else {
+        return Ok(None);
+    };
+    if number < 0.0 || number.fract() != 0.0 || number > f64::from(u32::MAX) {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_MEASUREMENT,
+            format!(
+                "captures[{position}].sweep.{key} is {number}, but a repeat count must be a non-negative integer <= {}",
+                u32::MAX
+            ),
+        ));
+    }
+    Ok(Some(number as u32))
 }
 
 /// 把 artifact 相对路径安全拼到测量目录上（拒绝绝对路径/.. /盘符）。
@@ -1582,6 +2101,8 @@ pub fn analyze_project(
 
     let mut analysed: Vec<ChannelAnalysis> = Vec::with_capacity(selected.len());
     let mut inputs: Vec<Value> = Vec::with_capacity(selected.len());
+    // T371：逐通道的生效声明与来源（capture > request > default）。
+    let mut stimuli: Vec<ResolvedStimulus> = Vec::with_capacity(selected.len());
     for capture in &selected {
         let path = safe_measurement_path(&measurement_dir, &capture.artifact)?;
         let metadata = fs::symlink_metadata(&path).map_err(|error| {
@@ -1693,11 +2214,14 @@ pub fn analyze_project(
                 ),
             ));
         }
+        // T371：解析该通道自己的生效声明（逐字段 capture > 请求 > 缺省），并据此分析。
+        let resolved = resolve_stimulus(capture, &request.stimulus)?;
         let analysis = analyze_channel(
             capture.channel,
             &wav.samples,
-            &request.stimulus,
+            &resolved.spec,
             &request.thresholds,
+            resolved.coverage_rule,
         )?;
         inputs.push(json!({
             "channel": capture.channel,
@@ -1709,6 +2233,7 @@ pub fn analyze_project(
             "frames": capture.frames,
         }));
         analysed.push(analysis);
+        stimuli.push(resolved);
     }
 
     // IR 产物：先清掉旧通道文件（重算不重测，但绝不留下与本次报告混在一起的旧 IR）。
@@ -1768,6 +2293,7 @@ pub fn analyze_project(
         &index_bytes,
         &inputs,
         &analysed,
+        &stimuli,
         &irs,
         verdict_pass,
     );
@@ -1817,13 +2343,15 @@ fn report_json(
     index_bytes: &[u8],
     inputs: &[Value],
     analysed: &[ChannelAnalysis],
+    stimuli: &[ResolvedStimulus],
     irs: &[IrArtifact],
     verdict_pass: bool,
 ) -> Value {
     let channels: Vec<Value> = analysed
         .iter()
         .zip(irs.iter())
-        .map(|(analysis, ir)| {
+        .zip(stimuli.iter())
+        .map(|((analysis, ir), stimulus)| {
             json!({
                 "channel": analysis.channel,
                 "ir": {
@@ -1851,6 +2379,9 @@ fn report_json(
                 "spl_peak_db": analysis.spl_peak_db,
                 "spl_rms_db": analysis.spl_rms_db,
                 "mic_headroom_db": analysis.mic_headroom_db,
+                // 逐采集生效声明（T371）：这个通道真正用的刺激 + 逐字段来源（不静默）。
+                "stimulus": stimulus.spec.to_json(),
+                "stimulus_source": stimulus.to_source_json(&request.thresholds),
                 "direct_sound": {
                     "capture_sample": analysis.direct.capture_sample,
                     "offset_samples": analysis.direct.offset_samples,
@@ -1909,7 +2440,7 @@ fn report_json(
         .collect();
     let mut notes: Vec<Value> = vec![
         json!("IR extraction, quality gating and the coverage decision all run in the daemon (D-037); rt-host only plays and captures."),
-        json!("The sweep parameters are a declaration supplied with the request, not inferred from the capture: the measurement index does not record the stimulus shape yet (D-041 worker config)."),
+        json!("The effective stimulus is resolved per channel (T371): a per-capture declaration in the measurement index (captures[].level_dbfs / captures[].sweep) wins, then the request stimulus, then the analysis defaults; channels[].stimulus is the value actually used, channels[].stimulus_source.fields.<field> says which of the three each field came from, and no field is ever invented. A per-capture pre_seconds already includes the device settle, so the analysis never adds settle again. The top-level stimulus_frames block describes the request declaration; each channel's IR window and direct-sound check follow that channel's own channels[].stimulus."),
         json!("Only the first sweep repeat is analysed; repeats are not averaged here."),
         json!("A failing quality gate is not an error: the analysis succeeded and the report says why the data is not good enough."),
         json!("Sound pressure uses the UMIK convention SPL = dBFS + 112.2 + SensFactor (SensFactor = -0.011) from khaen_calibration::measure; the daemon reuses that single copy of the constants. spl_rms_db is the active-part rms of the analysed window, not the whole-segment rms, which the leading silence pulls down by about 10 dB."),
@@ -1923,6 +2454,45 @@ fn report_json(
         notes.push(json!(format!(
             "peak sound pressure {loudest_spl_db:.1} dB SPL is above the {:.0} dB SPL domestic threshold (drive level {:+.1} dBFS): lower the drive level and remeasure. This is a note about absolute sound pressure, not a verdict change",
             SPL_DOMESTIC_NOTE_DB, request.stimulus.level_dbfs
+        )));
+    }
+    // 逐采集声明（T371）：回落、settle 与覆盖率口径也在全局 notes 里说清（不静默）。
+    let fallback_channels: Vec<u32> = stimuli
+        .iter()
+        .filter(|stimulus| !stimulus.capture_declared)
+        .map(|stimulus| stimulus.channel)
+        .collect();
+    if !fallback_channels.is_empty() {
+        notes.push(json!(format!(
+            "channels {fallback_channels:?}: the measurement index declares no per-capture level_dbfs/sweep, so their effective stimulus comes from the request stimulus and/or the analysis defaults (per-field origins in channels[].stimulus_source)"
+        )));
+    }
+    let settle_channels: Vec<u32> = stimuli
+        .iter()
+        .filter(|stimulus| stimulus.pre_seconds_from_capture())
+        .map(|stimulus| stimulus.channel)
+        .collect();
+    if !settle_channels.is_empty() {
+        notes.push(json!(format!(
+            "channels {settle_channels:?}: pre_seconds comes from the per-capture declaration recorded by the measurement job, which already added the device settle (receipt sweep.pre_seconds + devices.settle_ms/1000); the analysis does not add settle a second time"
+        )));
+    }
+    let band_channel_values: Vec<&ResolvedStimulus> = stimuli
+        .iter()
+        .filter(|stimulus| matches!(stimulus.coverage_rule, CoverageRule::BandLimited { .. }))
+        .collect();
+    if !band_channel_values.is_empty() {
+        let described: Vec<String> = band_channel_values
+            .iter()
+            .map(|stimulus| {
+                stimulus
+                    .coverage_rule
+                    .describe(&request.thresholds, stimulus.channel)
+            })
+            .collect();
+        notes.push(json!(format!(
+            "the coverage gate judges band-limited channels against their own declared band instead of the fixed 50..16000 Hz range: {}",
+            described.join("; ")
         )));
     }
     json!({
@@ -2028,8 +2598,14 @@ mod tests {
         let frames = stimulus.validate().expect("declared frames");
         let delay = 240usize; // 5 ms @ 48 kHz
         let capture = capture_with(&stimulus, &delta_ir(512, delay, 0.5));
-        let analysis = analyze_channel(0, &capture, &stimulus, &QualityThresholds::default())
-            .expect("a synthetic sweep must be analysable");
+        let analysis = analyze_channel(
+            0,
+            &capture,
+            &stimulus,
+            &QualityThresholds::default(),
+            CoverageRule::FullBand,
+        )
+        .expect("a synthetic sweep must be analysable");
         assert_eq!(analysis.direct.capture_sample, frames.pre_frames + delay);
         assert_eq!(analysis.direct.offset_samples, delay as i64);
         assert!(
@@ -2059,6 +2635,7 @@ mod tests {
             &capture[..window - 1],
             &stimulus,
             &QualityThresholds::default(),
+            CoverageRule::FullBand,
         )
         .expect_err("one frame short must fail");
         assert_eq!(error.code(), E_ANALYSIS_TOO_SHORT);
@@ -2079,8 +2656,14 @@ mod tests {
         let stimulus = spec();
         let frames = stimulus.validate().expect("declared frames");
         let capture = vec![0.0f64; frames.window_frames()];
-        let error = analyze_channel(0, &capture, &stimulus, &QualityThresholds::default())
-            .expect_err("silence must fail");
+        let error = analyze_channel(
+            0,
+            &capture,
+            &stimulus,
+            &QualityThresholds::default(),
+            CoverageRule::FullBand,
+        )
+        .expect_err("silence must fail");
         assert_eq!(error.code(), E_ANALYSIS_SILENT);
         assert!(error.message().contains("-200.0"), "{}", error.message());
     }
@@ -2094,8 +2677,14 @@ mod tests {
         for slot in &mut capture[start..start + 16] {
             *slot = 1.0;
         }
-        let error = analyze_channel(0, &capture, &stimulus, &QualityThresholds::default())
-            .expect_err("a clipped capture must fail");
+        let error = analyze_channel(
+            0,
+            &capture,
+            &stimulus,
+            &QualityThresholds::default(),
+            CoverageRule::FullBand,
+        )
+        .expect_err("a clipped capture must fail");
         assert_eq!(error.code(), E_ANALYSIS_CLIP);
         assert!(
             error.message().contains("16 samples"),
@@ -2113,8 +2702,14 @@ mod tests {
     fn band_limited_ir_fails_the_coverage_check_with_numbers() {
         let stimulus = spec();
         let capture = capture_with(&stimulus, &lowpass_ir(1_024, 240, 100.0));
-        let analysis = analyze_channel(0, &capture, &stimulus, &QualityThresholds::default())
-            .expect("a low-passed IR is still analysable");
+        let analysis = analyze_channel(
+            0,
+            &capture,
+            &stimulus,
+            &QualityThresholds::default(),
+            CoverageRule::FullBand,
+        )
+        .expect("a low-passed IR is still analysable");
         let high = analysis.coverage.high_hz.expect("some coverage");
         assert!(
             high < 2_000.0,
@@ -2153,7 +2748,8 @@ mod tests {
             min_snr_db: 40.0,
             ..QualityThresholds::default()
         };
-        let analysis = analyze_channel(0, &capture, &stimulus, &thresholds).expect("analysis");
+        let analysis = analyze_channel(0, &capture, &stimulus, &thresholds, CoverageRule::FullBand)
+            .expect("analysis");
         let snr = analysis
             .checks
             .iter()
@@ -2570,8 +3166,14 @@ mod tests {
         let stimulus = spec();
         // 数字上 -20 dBFS：离满量程还有 20 dB，但按仓库自己的换算就是 92.2 dB SPL。
         let capture = capture_at_peak(&stimulus, -20.0);
-        let analysis = analyze_channel(0, &capture, &stimulus, &QualityThresholds::default())
-            .expect("a -20 dBFS synthetic sweep is analysable");
+        let analysis = analyze_channel(
+            0,
+            &capture,
+            &stimulus,
+            &QualityThresholds::default(),
+            CoverageRule::FullBand,
+        )
+        .expect("a -20 dBFS synthetic sweep is analysable");
         assert!(
             (analysis.clip.peak_dbfs + 20.0).abs() < 1e-6,
             "peak {} dBFS",
@@ -2604,8 +3206,14 @@ mod tests {
         // 峰值 -1.0 dBFS 还没到数字满量程（CLIP_SAMPLE_LEVEL），所以削波门放行；
         // 但离满量程只剩 1 dB：真实麦克风在这种电平下已经压缩，采到的声压不可信。
         let capture = capture_at_peak(&stimulus, -1.0);
-        let analysis = analyze_channel(0, &capture, &stimulus, &QualityThresholds::default())
-            .expect("a -1 dBFS synthetic sweep is analysable (it is not clipped)");
+        let analysis = analyze_channel(
+            0,
+            &capture,
+            &stimulus,
+            &QualityThresholds::default(),
+            CoverageRule::FullBand,
+        )
+        .expect("a -1 dBFS synthetic sweep is analysable (it is not clipped)");
         assert_eq!(analysis.clip.clipped_samples, 0);
         assert!(
             (analysis.mic_headroom_db - 1.0).abs() < 1e-6,
@@ -2632,8 +3240,14 @@ mod tests {
         // （余量 >= 门限才算够）；-1.9 dBFS（余量 1.9 dB）不过。
         for (peak_dbfs, expected_pass) in [(-2.1, true), (-2.0, true), (-1.9, false)] {
             let capture = capture_at_peak(&stimulus, peak_dbfs);
-            let analysis = analyze_channel(0, &capture, &stimulus, &QualityThresholds::default())
-                .expect("analysis");
+            let analysis = analyze_channel(
+                0,
+                &capture,
+                &stimulus,
+                &QualityThresholds::default(),
+                CoverageRule::FullBand,
+            )
+            .expect("analysis");
             let mic = channel_check(&analysis, "mic_headroom");
             assert_eq!(
                 mic.pass, expected_pass,
@@ -2648,7 +3262,8 @@ mod tests {
         };
         for (peak_dbfs, expected_pass) in [(-2.1, true), (-2.0, false)] {
             let capture = capture_at_peak(&stimulus, peak_dbfs);
-            let analysis = analyze_channel(0, &capture, &stimulus, &strict).expect("analysis");
+            let analysis = analyze_channel(0, &capture, &stimulus, &strict, CoverageRule::FullBand)
+                .expect("analysis");
             let mic = channel_check(&analysis, "mic_headroom");
             assert_eq!(
                 mic.pass, expected_pass,
@@ -2770,5 +3385,396 @@ mod tests {
             .expect("mic_headroom check in the channel report");
         assert_eq!(check["pass"], json!(false));
         assert_eq!(check["code"], json!(E_ANALYSIS_MIC_OVERLOAD));
+    }
+
+    // -----------------------------------------------------------------
+    // 逐采集生效声明与覆盖率口径（T371）
+    // -----------------------------------------------------------------
+
+    /// 请求/声明用的一份扫频声明：pre 可调（其余沿用测试口径 0.2 s / 尾部 0.3 s）。
+    fn spec_with_pre(pre_seconds: f64) -> StimulusSpec {
+        StimulusSpec {
+            pre_seconds,
+            ..spec()
+        }
+    }
+
+    /// 低音炮口径的带限扫频声明：20–200 Hz。
+    fn sub_band_spec(pre_seconds: f64) -> StimulusSpec {
+        StimulusSpec {
+            start_hz: 20.0,
+            end_hz: 200.0,
+            pre_seconds,
+            ..spec()
+        }
+    }
+
+    /// 只造"有效覆盖频段"的边界值（口径本身的纯函数测试用）。
+    fn coverage_of(low_hz: Option<f64>, high_hz: Option<f64>) -> Coverage {
+        Coverage {
+            low_hz,
+            high_hz,
+            bands_considered: 30,
+            bands_covered: 0,
+            margin_db: 30.0,
+            reference_hz: None,
+            bands: Vec::new(),
+        }
+    }
+
+    /// 报告里某条通道的某项检查（缺了就带上已有的检查名报错，不静默）。
+    fn report_check<'a>(channel: &'a Value, name: &str) -> &'a Value {
+        channel["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|check| check["name"] == json!(name))
+            .unwrap_or_else(|| panic!("no {name} check in the channel report: {channel}"))
+    }
+
+    /// T371 验收 ②：capture 的 sweep 覆盖请求声明——direct_sound 用的是 capture 的 pre，
+    /// 而不是请求里那一份（两者差 0.3 s = 14400 个样本，用错了必然判不过）。
+    #[test]
+    fn a_capture_declaration_overrides_the_request_stimulus() {
+        let project = TempProject::new("capture-over-request");
+        // 请求声明 pre 0.8 s；测量时该通道实际用的是 0.5 s（逐采集声明）。
+        let request_stimulus = spec_with_pre(0.8);
+        let actual = spec_with_pre(0.5);
+        let capture = capture_with(&actual, &delta_ir(512, 240, 0.5));
+        let mut entry = write_capture(project.path(), 0, &capture, 1, RATE);
+        entry["level_dbfs"] = json!(-24.0);
+        entry["sweep"] = json!({ "pre_seconds": 0.5 });
+        write_measurement_index(project.path(), "demo", vec![entry]);
+        let request = AnalysisRequest {
+            stimulus: request_stimulus,
+            ..AnalysisRequest::default()
+        };
+        let outcome = analyze_project(project.path(), &request).expect("project analysis");
+        let channel = &outcome.report["channels"][0];
+        // 生效值：pre/电平来自逐采集声明，其余字段回落到请求。
+        assert_eq!(
+            channel["stimulus"]["pre_seconds"],
+            json!(0.5),
+            "{}",
+            outcome.report
+        );
+        assert_eq!(
+            channel["stimulus"]["level_dbfs"],
+            json!(-24.0),
+            "{}",
+            outcome.report
+        );
+        assert_eq!(
+            channel["stimulus_source"]["fields"]["pre_seconds"],
+            json!("capture"),
+            "{}",
+            outcome.report
+        );
+        assert_eq!(
+            channel["stimulus_source"]["fields"]["level_dbfs"],
+            json!("capture"),
+            "{}",
+            outcome.report
+        );
+        assert_eq!(
+            channel["stimulus_source"]["fields"]["seconds"],
+            json!("request"),
+            "{}",
+            outcome.report
+        );
+        assert_eq!(
+            channel["stimulus_source"]["capture_declared"],
+            json!(true),
+            "{}",
+            outcome.report
+        );
+        // direct_sound 按 0.5 s 的播放起点判定（样本 = 0.5 * 48000）。
+        let declared_frames = actual.validate().expect("declared frames");
+        let direct = &channel["direct_sound"];
+        let offset_samples = direct["offset_samples"].as_i64().expect("offset samples");
+        assert!(
+            (offset_samples - 240).abs() <= 2,
+            "offset {offset_samples} samples (expected the 240-sample IR delay): {direct}"
+        );
+        assert_eq!(
+            direct["capture_sample"],
+            json!(declared_frames.pre_frames + offset_samples as usize),
+            "{}",
+            outcome.report
+        );
+        let direct_check = report_check(channel, "direct_sound");
+        assert_eq!(direct_check["pass"], json!(true), "{direct_check}");
+        let direct_detail = direct_check["detail"].as_str().unwrap_or("");
+        assert!(
+            direct_detail.contains(&format!(
+                "declared playback start at sample {}",
+                declared_frames.pre_frames
+            )),
+            "{direct_detail}"
+        );
+        assert!(outcome.pass, "report: {}", outcome.report);
+    }
+
+    /// T371 验收 ③：capture 没有逐采集字段 -> 回落到请求的 stimulus（并写清来源）。
+    #[test]
+    fn a_capture_without_declarations_falls_back_to_the_request() {
+        let project = TempProject::new("fallback-request");
+        let request_stimulus = spec_with_pre(0.8);
+        let capture = capture_with(&request_stimulus, &delta_ir(512, 240, 0.5));
+        let entry = write_capture(project.path(), 0, &capture, 1, RATE);
+        write_measurement_index(project.path(), "demo", vec![entry]);
+        let request = AnalysisRequest {
+            stimulus: request_stimulus,
+            ..AnalysisRequest::default()
+        };
+        let outcome = analyze_project(project.path(), &request).expect("project analysis");
+        let channel = &outcome.report["channels"][0];
+        assert_eq!(
+            channel["stimulus"]["pre_seconds"],
+            json!(0.8),
+            "{}",
+            outcome.report
+        );
+        assert_eq!(
+            channel["stimulus_source"]["fields"]["pre_seconds"],
+            json!("request"),
+            "{}",
+            outcome.report
+        );
+        assert_eq!(
+            channel["stimulus_source"]["capture_declared"],
+            json!(false),
+            "{}",
+            outcome.report
+        );
+        let frames = request.stimulus.validate().expect("frames");
+        let direct_check = report_check(channel, "direct_sound");
+        assert_eq!(direct_check["pass"], json!(true), "{direct_check}");
+        let direct_detail = direct_check["detail"].as_str().unwrap_or("");
+        assert!(
+            direct_detail.contains(&format!(
+                "declared playback start at sample {}",
+                frames.pre_frames
+            )),
+            "{direct_detail}"
+        );
+        assert!(outcome.pass, "report: {}", outcome.report);
+        // 回落不许静默：全局 notes 说清哪条通道没有逐采集声明。
+        let notes = outcome.report["notes"].as_array().expect("notes array");
+        assert!(
+            notes.iter().filter_map(Value::as_str).any(|note| {
+                note.contains("no per-capture level_dbfs/sweep") && note.contains("[0]")
+            }),
+            "{notes:?}"
+        );
+        let channel_notes = channel["stimulus_source"]["notes"]
+            .as_array()
+            .expect("channel notes");
+        assert!(
+            channel_notes
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|note| note.contains("declares no level_dbfs/sweep")),
+            "{channel_notes:?}"
+        );
+    }
+
+    /// T371 验收 ④：capture 与请求都没有声明 -> 缺省（来源写 default，不静默）。
+    #[test]
+    fn a_capture_and_request_without_declarations_use_the_default_and_say_so() {
+        let project = TempProject::new("fallback-default");
+        // 请求什么都不声明：AnalysisRequest::default() 的 stimulus 就是 StimulusSpec::default()。
+        let defaults = StimulusSpec::default();
+        let capture = capture_with(&defaults, &delta_ir(512, 240, 0.5));
+        let entry = write_capture(project.path(), 0, &capture, 1, RATE);
+        write_measurement_index(project.path(), "demo", vec![entry]);
+        let request = AnalysisRequest::default();
+        let outcome = analyze_project(project.path(), &request).expect("project analysis");
+        let channel = &outcome.report["channels"][0];
+        assert_eq!(
+            channel["stimulus"]["pre_seconds"],
+            json!(1.5),
+            "{}",
+            outcome.report
+        );
+        assert_eq!(
+            channel["stimulus"]["seconds"],
+            json!(5.0),
+            "{}",
+            outcome.report
+        );
+        for field in ["pre_seconds", "level_dbfs", "start_hz", "end_hz", "seconds"] {
+            assert_eq!(
+                channel["stimulus_source"]["fields"][field],
+                json!("default"),
+                "字段 {field} 的来源: {}",
+                outcome.report
+            );
+        }
+        // 采样率是采集自己的事实，不是声明。
+        assert_eq!(
+            channel["stimulus_source"]["fields"]["sample_rate_hz"],
+            json!("capture"),
+            "{}",
+            outcome.report
+        );
+        assert_eq!(
+            channel["stimulus_source"]["capture_declared"],
+            json!(false),
+            "{}",
+            outcome.report
+        );
+        let channel_notes = channel["stimulus_source"]["notes"]
+            .as_array()
+            .expect("channel notes");
+        assert!(
+            channel_notes
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|note| note.contains("analysis defaults")),
+            "来源必须写清（说清回落到了缺省）: {channel_notes:?}"
+        );
+        assert!(outcome.pass, "report: {}", outcome.report);
+    }
+
+    /// T371 验收 ⑤（回归）：全带宽 / 没有逐采集声明的通道仍是今天的 50/16000 口径。
+    #[test]
+    fn full_band_channels_keep_the_fifty_and_sixteen_kilohertz_coverage_rule() {
+        let thresholds = QualityThresholds::default();
+        // 没有逐采集声明、或声明的就是全带宽 20..20000：都走今天的口径。
+        assert_eq!(
+            CoverageRule::from_capture_band(None),
+            CoverageRule::FullBand
+        );
+        assert_eq!(
+            CoverageRule::from_capture_band(Some((20.0, 20_000.0))),
+            CoverageRule::FullBand
+        );
+        let full = CoverageRule::FullBand;
+        assert_eq!(full.max_valid_low_hz(&thresholds), 50.0);
+        assert_eq!(full.min_valid_high_hz(&thresholds), 16_000.0);
+        // 50/16000 放行的这一条，带限口径（20–200 Hz 那条）不会放行：两套口径确实不同。
+        let wide = coverage_of(Some(40.0), Some(16_000.0));
+        assert!(full.passes(&wide, &thresholds));
+        let band = CoverageRule::from_capture_band(Some((20.0, 200.0)));
+        assert!(!band.passes(&wide, &thresholds));
+        // 端到端：没有逐采集声明的工程，coverage 文案仍是 50/16000 的全带宽口径。
+        let project = TempProject::new("full-band-rule");
+        let stimulus = spec();
+        let capture = capture_with(&stimulus, &delta_ir(512, 240, 0.5));
+        let entry = write_capture(project.path(), 0, &capture, 1, RATE);
+        write_measurement_index(project.path(), "demo", vec![entry]);
+        let request = AnalysisRequest {
+            stimulus,
+            ..AnalysisRequest::default()
+        };
+        let outcome = analyze_project(project.path(), &request).expect("project analysis");
+        let channel = &outcome.report["channels"][0];
+        assert_eq!(
+            channel["stimulus_source"]["coverage_rule"],
+            json!("full-band"),
+            "{}",
+            outcome.report
+        );
+        let coverage = report_check(channel, "coverage");
+        assert_eq!(coverage["pass"], json!(true), "{coverage}");
+        let detail = coverage["detail"].as_str().unwrap_or("");
+        assert!(detail.contains("the full-band rule"), "{detail}");
+        assert!(detail.contains("50.0"), "{detail}");
+        assert!(detail.contains("16000.0"), "{detail}");
+        assert!(outcome.pass, "report: {}", outcome.report);
+    }
+
+    /// T371 验收 ⑥：带限 20–200 Hz 的通道按它自己的频带相对判。
+    #[test]
+    fn band_limited_channels_are_judged_against_their_own_band() {
+        let thresholds = QualityThresholds::default();
+        let rule = CoverageRule::from_capture_band(Some((20.0, 200.0)));
+        assert_eq!(
+            rule,
+            CoverageRule::BandLimited {
+                start_hz: 20.0,
+                end_hz: 200.0
+            }
+        );
+        // 下界要求 = max(start*1.1, 1/3 oct 最低带 25 Hz)：20 Hz 起点不可能在 25 Hz 以下有带。
+        assert_eq!(rule.max_valid_low_hz(&thresholds), 25.0);
+        // 上界要求 = end*0.9 = 180 Hz。
+        assert_eq!(rule.min_valid_high_hz(&thresholds), 180.0);
+        // 覆盖住整条带：过。
+        assert!(rule.passes(&coverage_of(Some(25.0), Some(200.0)), &thresholds));
+        // 上界只到 160：低于 end*0.9 = 180 Hz，按本条口径判不过（要它过就得改 0.9 这条口径）。
+        assert!(!rule.passes(&coverage_of(Some(25.0), Some(160.0)), &thresholds));
+        // 覆盖到 16 kHz（远超声明终点）：过。
+        assert!(rule.passes(&coverage_of(Some(25.0), Some(16_000.0)), &thresholds));
+        // 只有 100–150：上下界都不够，不过。
+        assert!(!rule.passes(&coverage_of(Some(100.0), Some(150.0)), &thresholds));
+        // 一条带都没覆盖（没有能量）：不过。
+        assert!(!rule.passes(&coverage_of(None, None), &thresholds));
+
+        // 端到端：低音炮（20–200 Hz 逐采集声明）的合成采集，coverage 用相对口径并写清来源。
+        let project = TempProject::new("sub-band");
+        let sub = sub_band_spec(0.5);
+        let capture = capture_with(&sub, &delta_ir(512, 240, 0.5));
+        let mut entry = write_capture(project.path(), 3, &capture, 1, RATE);
+        entry["level_dbfs"] = json!(-6.0);
+        entry["sweep"] = json!({
+            "start_hz": 20.0,
+            "end_hz": 200.0,
+            "seconds": 0.2,
+            "fade_ms": 10.0,
+            "repeats": 1,
+            "repeat_gap_seconds": 0.5,
+            "pre_seconds": 0.5,
+            "post_seconds": 0.2,
+        });
+        write_measurement_index(project.path(), "demo", vec![entry]);
+        // 请求声明的是全带宽（前端现实里就是这样）：逐采集声明必须赢。
+        let request = AnalysisRequest {
+            stimulus: spec(),
+            ..AnalysisRequest::default()
+        };
+        let outcome = analyze_project(project.path(), &request).expect("project analysis");
+        let channel = &outcome.report["channels"][0];
+        assert_eq!(
+            channel["stimulus"]["start_hz"],
+            json!(20.0),
+            "{}",
+            outcome.report
+        );
+        assert_eq!(
+            channel["stimulus"]["end_hz"],
+            json!(200.0),
+            "{}",
+            outcome.report
+        );
+        assert_eq!(
+            channel["stimulus_source"]["coverage_rule"],
+            json!("band-limited"),
+            "{}",
+            outcome.report
+        );
+        let reported = coverage_of(
+            channel["coverage"]["low_hz"].as_f64(),
+            channel["coverage"]["high_hz"].as_f64(),
+        );
+        let coverage = report_check(channel, "coverage");
+        assert_eq!(
+            coverage["pass"].as_bool().unwrap_or(false),
+            rule.passes(&reported, &thresholds),
+            "报告里的判定必须就是相对口径的判定: {coverage}"
+        );
+        // 全带宽口径对同一条采集必然不过（上界只有 200 Hz < 16000），所以能过就说明用的是相对口径。
+        assert!(!CoverageRule::FullBand.passes(&reported, &thresholds));
+        assert_eq!(coverage["pass"], json!(true), "{coverage}");
+        let detail = coverage["detail"].as_str().unwrap_or("");
+        assert!(detail.contains("band-relative rule"), "{detail}");
+        assert!(
+            detail.contains("captures[channel=3].sweep 20.0..200.0 Hz"),
+            "{detail}"
+        );
+        assert!(detail.contains("25.0"), "{detail}");
+        assert!(detail.contains("180.0"), "{detail}");
+        assert!(outcome.pass, "report: {}", outcome.report);
     }
 }

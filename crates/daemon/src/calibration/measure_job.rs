@@ -49,6 +49,34 @@
 //! 逐份复算，文件被删/被改会在那里如实失败。manifest 仍由 `write_project_manifest` 按
 //! `measurement/` 下真实文件重算，旧 WAV 天然被覆盖。
 //!
+//! # 逐采集测量声明（T371）
+//!
+//! 2026-12-14 N150 + MOTU + UMIK-1 真机实测暴露两件事：① 同一 -24 dBFS 扫频下各声道链路增益
+//! 差 **13 dB**（前置峰值 93 dB SPL、顶置 98–101、低音炮 107.9），所以电平必须**逐通道**给；
+//! ② 低音炮必须**带限**扫频（全带宽扫过炮后几乎全静音，分析报 `E_ANALYSIS_ONSET`）。在这之前
+//! 索引里只有一个"项目级"刺激声明（来自请求），同一工程里用不同电平/不同频段测出来的通道
+//! 没法一起求解，只能拆成两个工程。
+//!
+//! 所以索引的**每个 capture 条目**可以带两个加法字段（既有字段与 schema 不变）：
+//!
+//! - `level_dbfs`：该通道**实际**驱动电平（dBFS）；
+//! - `sweep`：该通道**生效**的扫频声明，字段
+//!   `start_hz/end_hz/seconds/fade_ms/repeats/repeat_gap_seconds/pre_seconds/post_seconds`；
+//! - `stimulus_source`：逐字段的人读来源（哪个回执键、pre 的两半怎么相加），只供排障。
+//!
+//! **生效口径**：`sweep.pre_seconds` **已经包含设备 settle**——采集文件里扫频起点在
+//! settle + pre（先起录、settle 之后才放扫频），所以这里写的是
+//! `回执 sweep.pre_seconds + 回执 devices.settle_ms/1000`（µs 取整），与 T368（`154ce43`）
+//! 在求解侧推导缺省 stimulus 的口径**完全一致**。分析侧因此不需要知道 settle、也不会重复加。
+//!
+//! **缺字段不编**：上游（回执）没给的字段就不写进索引，读侧回落到请求里的 `stimulus`，再否则
+//! `StimulusSpec::default()`。`pre_seconds` 尤其严格：回执有 `sweep.pre_seconds` 但**没有**
+//! `devices.settle_ms` 时不写（只写 pre 会少算整段 settle，正是 T368 那个坑），来源说明里写明原因。
+//!
+//! 取值优先级（回执内部）：逐采集键（T369 的 `captures[].level_dbfs`/`.sweep`）> 回执根键
+//! （T370b 的 `levels[channel].level_dbfs`、根 `sweep`）> 不写。**合并（T365）时这些字段跟着
+//! 每条 capture 走**：两个不同电平/频段的 job 合并后，每个 capture 保留自己那一份，互不覆盖。
+//!
 //! # RT 线程边界
 //!
 //! 本模块只在 job 的非实时 stage 线程里跑（shell out 在适配器里、写盘/哈希/JSON 在这里），
@@ -419,6 +447,9 @@ impl MeasureJobBackend {
         let receipt = read_tool_receipt(&measurement_dir)
             .map_err(|error| StageFailure::failed(error.code, error.message))?;
         let verified = verify_captures(&measurement_dir, &receipt)?;
+        // T371：每份采集自己的电平/扫频声明（回执畸形就失败，不把猜出来的声明写进工程索引）。
+        let declarations = receipt_stimulus_declarations(&receipt)
+            .map_err(|reason| StageFailure::failed(E_MEASURE_CAPTURE, reason))?;
         ctx.report_progress(0.8);
         let receipt_bytes = fs::read(measurement_dir.join(TOOL_RECEIPT_FILE)).map_err(|error| {
             StageFailure::failed(
@@ -440,6 +471,7 @@ impl MeasureJobBackend {
             &receipt,
             &receipt_bytes,
             &verified,
+            &declarations,
             previous_index,
         );
         let index_bytes = serde_json::to_vec_pretty(&index).map_err(|error| {
@@ -832,12 +864,375 @@ struct VerifiedCapture {
     recorded_unix: u64,
 }
 
-/// 本次 job 校验过的捕获 -> 索引条目（形状与上一份索引里的 captures 完全一致）。
-fn captured_entries(verified: &[VerifiedCapture]) -> Vec<Value> {
+// ---------------------------------------------------------------------------
+// 逐采集测量声明（T371）：电平 / 扫频形状从回执搬进索引，每条 capture 各带自己的那一份
+// ---------------------------------------------------------------------------
+
+/// 一层扫频声明（回执根键 `sweep` 与 T369 的逐采集 `captures[].sweep` 同形状）。
+///
+/// 八个字段全部 `Option`：上游没给就不写进索引，读侧回落（T371：不编、不猜）。
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SweepDeclaration {
+    start_hz: Option<f64>,
+    end_hz: Option<f64>,
+    seconds: Option<f64>,
+    fade_ms: Option<f64>,
+    repeats: Option<u32>,
+    repeat_gap_seconds: Option<f64>,
+    pre_seconds: Option<f64>,
+    post_seconds: Option<f64>,
+}
+
+impl SweepDeclaration {
+    /// 一个字段都没有（上游什么都没声明 -> 不写 `sweep` 键）。
+    fn is_empty(&self) -> bool {
+        self.start_hz.is_none()
+            && self.end_hz.is_none()
+            && self.seconds.is_none()
+            && self.fade_ms.is_none()
+            && self.repeats.is_none()
+            && self.repeat_gap_seconds.is_none()
+            && self.pre_seconds.is_none()
+            && self.post_seconds.is_none()
+    }
+
+    /// 只写有的字段（不补默认值）。
+    fn to_json(&self) -> Value {
+        let mut object = serde_json::Map::new();
+        if let Some(value) = self.start_hz {
+            object.insert("start_hz".to_string(), json!(value));
+        }
+        if let Some(value) = self.end_hz {
+            object.insert("end_hz".to_string(), json!(value));
+        }
+        if let Some(value) = self.seconds {
+            object.insert("seconds".to_string(), json!(value));
+        }
+        if let Some(value) = self.fade_ms {
+            object.insert("fade_ms".to_string(), json!(value));
+        }
+        if let Some(value) = self.repeats {
+            object.insert("repeats".to_string(), json!(value));
+        }
+        if let Some(value) = self.repeat_gap_seconds {
+            object.insert("repeat_gap_seconds".to_string(), json!(value));
+        }
+        if let Some(value) = self.pre_seconds {
+            object.insert("pre_seconds".to_string(), json!(value));
+        }
+        if let Some(value) = self.post_seconds {
+            object.insert("post_seconds".to_string(), json!(value));
+        }
+        Value::Object(object)
+    }
+}
+
+/// 一份采集的测量声明（T371）：回执为这个通道实际用的电平与扫频形状 + 人读来源。
+#[derive(Clone, Debug, Default, PartialEq)]
+struct CaptureStimulus {
+    /// DAC 通道（从回执里按它取声明）。
+    channel: u32,
+    /// 该通道实际驱动电平（dBFS；None = 回执没给，不写）。
+    level_dbfs: Option<f64>,
+    /// 该通道生效的扫频声明（`pre_seconds` 已含设备 settle）。
+    sweep: SweepDeclaration,
+    /// 逐字段来源（写进索引 `captures[].stimulus_source`，人读排障用）。
+    source: serde_json::Map<String, Value>,
+}
+
+impl CaptureStimulus {
+    /// 什么都取不到（回执没声明）：索引条目里不加任何 T371 字段。
+    fn is_empty(&self) -> bool {
+        self.level_dbfs.is_none() && self.sweep.is_empty() && self.source.is_empty()
+    }
+}
+
+/// 微秒取整：settle 只到 ms 精度，取整不损失真实信息，也避免 `2.7000000000000002`
+/// （与 T368 在 solve_job 里推导 pre_seconds 的写法同口径）。
+fn round_microseconds(seconds: f64) -> f64 {
+    (seconds * 1_000_000.0).round() / 1_000_000.0
+}
+
+/// 读一个 JSON 数字（整数/浮点都算）。缺失或 `null` = 上游没给（`Ok(None)`）；
+/// 类型不对或非有限 = 回执畸形（`Err`，不猜）。
+fn receipt_number(value: Option<&Value>, key: &str) -> Result<Option<f64>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => {
+            let number = raw
+                .as_f64()
+                .ok_or_else(|| format!("{key} is not a JSON number ({raw})"))?;
+            if !number.is_finite() {
+                return Err(format!("{key} is not finite ({number})"));
+            }
+            Ok(Some(number))
+        }
+    }
+}
+
+/// 读一个计数字段（整数或整值浮点）。
+fn receipt_count(value: Option<&Value>, key: &str) -> Result<Option<u32>, String> {
+    let Some(number) = receipt_number(value, key)? else {
+        return Ok(None);
+    };
+    if number < 0.0 || number.fract() != 0.0 || number > f64::from(u32::MAX) {
+        return Err(format!(
+            "{key} is {number}, but a repeat count must be a non-negative integer <= {}",
+            u32::MAX
+        ));
+    }
+    Ok(Some(number as u32))
+}
+
+/// 解析一层扫频声明（回执 `sweep` / 索引 `captures[].sweep` 同形状）。
+///
+/// 只认八个已知键：未知键**忽略**（将来加字段不至于让读取方失败）；类型不对整份拒绝。
+fn sweep_from_object(
+    object: &serde_json::Map<String, Value>,
+    context: &str,
+) -> Result<SweepDeclaration, String> {
+    Ok(SweepDeclaration {
+        start_hz: receipt_number(object.get("start_hz"), &format!("{context}.start_hz"))?,
+        end_hz: receipt_number(object.get("end_hz"), &format!("{context}.end_hz"))?,
+        seconds: receipt_number(object.get("seconds"), &format!("{context}.seconds"))?,
+        fade_ms: receipt_number(object.get("fade_ms"), &format!("{context}.fade_ms"))?,
+        repeats: receipt_count(object.get("repeats"), &format!("{context}.repeats"))?,
+        repeat_gap_seconds: receipt_number(
+            object.get("repeat_gap_seconds"),
+            &format!("{context}.repeat_gap_seconds"),
+        )?,
+        pre_seconds: receipt_number(object.get("pre_seconds"), &format!("{context}.pre_seconds"))?,
+        post_seconds: receipt_number(
+            object.get("post_seconds"),
+            &format!("{context}.post_seconds"),
+        )?,
+    })
+}
+
+/// 回执里一条 `levels[]`（T370b）：通道 + 有效电平 + 来源字符串。
+struct ReceiptLevel {
+    channel: u32,
+    level_dbfs: f64,
+    origin: Option<String>,
+}
+
+/// 从回执里取每份采集的生效声明（T371），顺序/通道与 `receipt.captures` 一致。
+///
+/// 优先级：逐采集键（`captures[].level_dbfs` / `captures[].sweep`）> 回执根键
+/// （`levels[channel].level_dbfs`、`level_dbfs`、`sweep`）> 不写。`pre_seconds` 最后再加上
+/// `devices.settle_ms`（T368 口径：采集里扫频起点在 settle + pre）。
+fn receipt_stimulus_declarations(
+    receipt: &super::measure_tool::ToolReceipt,
+) -> Result<Vec<CaptureStimulus>, String> {
+    let context = "the measurement tool receipt";
+    let Some(object) = receipt.raw.as_object() else {
+        return Ok(Vec::new());
+    };
+    // 回执根键：这批测量共用的扫频形状（老 worker 只有这一份）。
+    let root_sweep = match object.get("sweep") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(sweep)) => Some(sweep_from_object(sweep, &format!("{context} sweep"))?),
+        Some(raw) => {
+            return Err(format!(
+                "{context} field sweep is not a JSON object ({raw})"
+            ))
+        }
+    };
+    let root_level = receipt_number(object.get("level_dbfs"), &format!("{context} level_dbfs"))?;
+    let settle_ms = receipt_number(
+        object
+            .get("devices")
+            .and_then(|devices| devices.get("settle_ms")),
+        &format!("{context} devices.settle_ms"),
+    )?;
+    let levels = receipt_levels(object, context)?;
+    let raw_captures: &[Value] = object
+        .get("captures")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut declarations = Vec::with_capacity(receipt.captures.len());
+    for capture in &receipt.captures {
+        let channel = capture.channel;
+        let channel_context = format!("{context} captures[channel={channel}]");
+        let capture_object = raw_captures.iter().find_map(|entry| {
+            let map = entry.as_object()?;
+            let raw_channel = map.get("channel").and_then(Value::as_u64)?;
+            (u32::try_from(raw_channel).ok() == Some(channel)).then_some(map)
+        });
+        let mut source = serde_json::Map::new();
+        // 电平：逐采集 > levels[channel] > 根键 > 不写。
+        let mut level_dbfs = None;
+        if let Some(map) = capture_object {
+            if let Some(level) = receipt_number(
+                map.get("level_dbfs"),
+                &format!("{channel_context}.level_dbfs"),
+            )? {
+                level_dbfs = Some(level);
+                source.insert(
+                    "level_dbfs".to_string(),
+                    json!(format!(
+                        "{channel_context}.level_dbfs (T369 per-capture level)"
+                    )),
+                );
+            }
+        }
+        if level_dbfs.is_none() {
+            if let Some(entry) = levels.iter().find(|entry| entry.channel == channel) {
+                level_dbfs = Some(entry.level_dbfs);
+                let origin = entry
+                    .origin
+                    .as_deref()
+                    .map(|origin| format!(", origin {origin}"))
+                    .unwrap_or_default();
+                source.insert(
+                    "level_dbfs".to_string(),
+                    json!(format!(
+                        "{context} levels[channel={channel}] level_dbfs {}{origin} (T370b per-channel level)",
+                        entry.level_dbfs
+                    )),
+                );
+            }
+        }
+        if level_dbfs.is_none() {
+            if let Some(level) = root_level {
+                level_dbfs = Some(level);
+                source.insert(
+                    "level_dbfs".to_string(),
+                    json!(format!(
+                        "{context} level_dbfs {level} (the global level of this job: the receipt declares no per-channel level)"
+                    )),
+                );
+            }
+        }
+        // 扫频形状：逐采集 > 根键 > 不写。
+        let mut sweep = SweepDeclaration::default();
+        let mut sweep_context = None;
+        if let Some(map) = capture_object {
+            match map.get("sweep") {
+                None | Some(Value::Null) => {}
+                Some(Value::Object(inner)) => {
+                    let inner_context = format!("{channel_context}.sweep");
+                    sweep = sweep_from_object(inner, &inner_context)?;
+                    sweep_context = Some(format!("{inner_context} (T369 per-capture sweep)"));
+                }
+                Some(raw) => {
+                    return Err(format!(
+                        "{channel_context}.sweep is not a JSON object ({raw})"
+                    ))
+                }
+            }
+        }
+        // 逐采集的 sweep 是空对象（什么都没声明）时不算声明，仍然回落到根键。
+        if sweep.is_empty() {
+            sweep_context = None;
+            if let Some(inner) = &root_sweep {
+                sweep = inner.clone();
+                sweep_context = Some(format!(
+                    "{context} sweep (the shared sweep declaration of this job)"
+                ));
+            }
+        }
+        // pre_seconds：采集里扫频起点 = settle + pre，所以写进索引的值必须把 settle 加进去
+        // （T368 / 154ce43 同口径）。两半缺一半就不写：只写 sweep.pre_seconds 会少算整段
+        // settle，正是 T368 在真机上踩到的坑。
+        if let Some(pre) = sweep.pre_seconds {
+            let sweep_origin = sweep_context.as_deref().unwrap_or(&channel_context);
+            match settle_ms {
+                Some(settle_ms) => {
+                    let derived = round_microseconds(pre + settle_ms / 1000.0);
+                    sweep.pre_seconds = Some(derived);
+                    source.insert(
+                        "pre_seconds".to_string(),
+                        json!(format!(
+                            "{sweep_origin}.pre_seconds {pre} + {context} devices.settle_ms {settle_ms}/1000 = {derived} s: in the capture the sweep starts at settle + pre, so readers use this value as the playback start and never add settle again"
+                        )),
+                    );
+                }
+                None => {
+                    sweep.pre_seconds = None;
+                    source.insert(
+                        "pre_seconds".to_string(),
+                        json!(format!(
+                            "omitted: {sweep_origin}.pre_seconds is {pre} but {context} has no devices.settle_ms, and sweep.pre_seconds alone would under-declare the playback start by the whole settle time (T368); readers fall back to the request instead of guessing"
+                        )),
+                    );
+                }
+            }
+        }
+        if let Some(origin) = sweep_context {
+            if !sweep.is_empty() {
+                source.insert("sweep".to_string(), json!(origin));
+            }
+        }
+        declarations.push(CaptureStimulus {
+            channel,
+            level_dbfs,
+            sweep,
+            source,
+        });
+    }
+    Ok(declarations)
+}
+
+/// 回执的 `levels[]`（T370b 逐通道有效电平与来源）；畸形一律拒绝（不猜）。
+fn receipt_levels(
+    object: &serde_json::Map<String, Value>,
+    context: &str,
+) -> Result<Vec<ReceiptLevel>, String> {
+    let Some(raw) = object.get("levels") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let entries = raw
+        .as_array()
+        .ok_or_else(|| format!("{context} field levels is not a JSON array ({raw})"))?;
+    let mut levels = Vec::with_capacity(entries.len());
+    for (position, entry) in entries.iter().enumerate() {
+        let map = entry
+            .as_object()
+            .ok_or_else(|| format!("{context} levels[{position}] is not a JSON object"))?;
+        let channel = map
+            .get("channel")
+            .and_then(Value::as_u64)
+            .and_then(|channel| u32::try_from(channel).ok())
+            .ok_or_else(|| {
+                format!("{context} levels[{position}] has no unsigned integer field channel")
+            })?;
+        let level_dbfs = receipt_number(
+            map.get("level_dbfs"),
+            &format!("{context} levels[{position}].level_dbfs"),
+        )?
+        .ok_or_else(|| format!("{context} levels[{position}] has no numeric field level_dbfs"))?;
+        let origin = match map.get("origin") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(origin)) => Some(origin.clone()),
+            Some(other) => {
+                return Err(format!(
+                    "{context} levels[{position}].origin is not a JSON string ({other})"
+                ))
+            }
+        };
+        levels.push(ReceiptLevel {
+            channel,
+            level_dbfs,
+            origin,
+        });
+    }
+    Ok(levels)
+}
+
+/// 本次 job 校验过的捕获 -> 索引条目（形状与上一份索引里的 captures 完全一致 + T371 加法字段）。
+///
+/// 逐采集声明按**声道**挂到对应条目上：合并时每条 capture 各带自己那一份电平/频段，
+/// 不同 job 之间互不覆盖。
+fn captured_entries(verified: &[VerifiedCapture], declarations: &[CaptureStimulus]) -> Vec<Value> {
     verified
         .iter()
         .map(|capture| {
-            json!({
+            let mut entry = json!({
                 "channel": capture.channel,
                 "artifact": capture.artifact,
                 "bytes": capture.bytes,
@@ -846,7 +1241,24 @@ fn captured_entries(verified: &[VerifiedCapture]) -> Vec<Value> {
                 "channels": capture.channels,
                 "frames": capture.frames,
                 "recorded_unix": capture.recorded_unix,
-            })
+            });
+            // 回执什么都没声明就不加任何 T371 字段（读侧回落到请求/缺省，绝不编）。
+            if let Some(declaration) = declarations
+                .iter()
+                .find(|declaration| declaration.channel == capture.channel)
+                .filter(|declaration| !declaration.is_empty())
+            {
+                if let Some(level) = declaration.level_dbfs {
+                    entry["level_dbfs"] = json!(level);
+                }
+                if !declaration.sweep.is_empty() {
+                    entry["sweep"] = declaration.sweep.to_json();
+                }
+                if !declaration.source.is_empty() {
+                    entry["stimulus_source"] = Value::Object(declaration.source.clone());
+                }
+            }
+            entry
         })
         .collect()
 }
@@ -997,19 +1409,45 @@ fn normalize_previous_capture(capture: &Value, position: usize) -> Result<(u32, 
         return Err(format!("{context} frames is 0"));
     }
     let recorded_unix = index_field_u64(object, "recorded_unix", &context)?;
-    Ok((
-        channel,
-        json!({
-            "channel": channel,
-            "artifact": artifact,
-            "bytes": bytes,
-            "sha256": sha256,
-            "sample_rate_hz": sample_rate_hz,
-            "channels": channels,
-            "frames": frames,
-            "recorded_unix": recorded_unix,
-        }),
-    ))
+    let mut entry = json!({
+        "channel": channel,
+        "artifact": artifact,
+        "bytes": bytes,
+        "sha256": sha256,
+        "sample_rate_hz": sample_rate_hz,
+        "channels": channels,
+        "frames": frames,
+        "recorded_unix": recorded_unix,
+    });
+    // T371：逐采集声明跟着条目走——两个不同电平/频段的 job 合并后，每条 capture 保留
+    // 自己那一份。形状不对就整份不合并（与本函数其余字段同一判据：不猜、不平半份）。
+    if let Some(raw) = object.get("level_dbfs") {
+        let level = raw
+            .as_f64()
+            .filter(|level| level.is_finite())
+            .ok_or_else(|| format!("{context} level_dbfs is not a finite number ({raw})"))?;
+        entry["level_dbfs"] = json!(level);
+    }
+    if let Some(raw) = object.get("sweep") {
+        let sweep = raw
+            .as_object()
+            .ok_or_else(|| format!("{context} sweep is not a JSON object ({raw})"))?;
+        // 只校验已知字段的类型；未知键原样保留（将来加字段不会在合并时被丢掉）。
+        sweep_from_object(sweep, &format!("{context} sweep"))?;
+        entry["sweep"] = raw.clone();
+    }
+    if let Some(raw) = object.get("stimulus_source") {
+        let source = raw
+            .as_object()
+            .ok_or_else(|| format!("{context} stimulus_source is not a JSON object ({raw})"))?;
+        if let Some((key, value)) = source.iter().find(|(_, value)| !value.is_string()) {
+            return Err(format!(
+                "{context} stimulus_source.{key} is not a JSON string ({value})"
+            ));
+        }
+        entry["stimulus_source"] = raw.clone();
+    }
+    Ok((channel, entry))
 }
 
 /// 只允许普通相对路径组件（无盘符/绝对路径/`..`），与 `verify_captures` 同一判据。
@@ -1249,15 +1687,22 @@ fn merge_previous_index(
 /// 采集索引 JSON（daemon 侧；逐字段来自对字节的校验，不从回执里照抄未校验值）。
 ///
 /// T365：`previous` 可用时把旧索引里本次没测的声道并进来（同一工程分批测量 = 累加）。
+/// T371：`declarations` 是回执里逐采集的生效声明（电平/扫频形状），按声道写进 capture 条目。
 fn capture_index_json(
     job_id: &str,
     project: &str,
     receipt: &super::measure_tool::ToolReceipt,
     receipt_bytes: &[u8],
     verified: &[VerifiedCapture],
+    declarations: &[CaptureStimulus],
     previous: PreviousIndex,
 ) -> Value {
-    let merged = merge_previous_index(previous, captured_entries(verified), job_id, receipt_bytes);
+    let merged = merge_previous_index(
+        previous,
+        captured_entries(verified, declarations),
+        job_id,
+        receipt_bytes,
+    );
     let (sample_rates_hz, frames, total_bytes) = capture_totals(&merged.captures);
     let mut index = json!({
         "schema": CAPTURE_INDEX_SCHEMA,
@@ -1934,21 +2379,68 @@ mod tests {
         }
     }
 
-    /// 一次分批测量的后半段：读回旧索引，再用本次捕获生成新索引。
+    /// 一次分批测量的后半段：读回旧索引，再用本次捕获生成新索引（回执没有 T371 声明）。
     fn next_batch(
         measurement_dir: &Path,
         job_id: &str,
         receipt_bytes: &[u8],
         measured: &[VerifiedCapture],
     ) -> Value {
-        capture_index_json(
+        next_batch_with_receipt(
+            measurement_dir,
             job_id,
-            "demo",
             &receipt_stub(),
             receipt_bytes,
             measured,
+        )
+    }
+
+    /// 同上，但用给定回执：T371 的逐采集电平/扫频声明从 `receipt.raw` 里取。
+    fn next_batch_with_receipt(
+        measurement_dir: &Path,
+        job_id: &str,
+        receipt: &ToolReceipt,
+        receipt_bytes: &[u8],
+        measured: &[VerifiedCapture],
+    ) -> Value {
+        let declarations =
+            receipt_stimulus_declarations(receipt).expect("per-capture stimulus declarations");
+        capture_index_json(
+            job_id,
+            "demo",
+            receipt,
+            receipt_bytes,
+            measured,
+            &declarations,
             read_previous_index(&measurement_dir.join(PROJECT_MEASUREMENT_INDEX), "demo"),
         )
+    }
+
+    /// 回执原文换成给定 JSON（T371：回执新增 `levels`/`devices`/`sweep` 与逐采集键）。
+    ///
+    /// `channels` 必须与本次"测到的"通道一致：逐采集声明是按 `receipt.captures` 里的通道
+    /// 挂到索引条目上的（生产上这张表就是 worker 回执里校验过的采集）。
+    fn receipt_with_raw(raw: Value, channels: &[u32]) -> ToolReceipt {
+        let captures = channels
+            .iter()
+            .map(
+                |channel| crate::calibration::measure_tool::MeasuredCapture {
+                    channel: *channel,
+                    path: PathBuf::from(format!("ch{channel}.wav")),
+                    sha256: hex(0xa0),
+                    bytes: 1_234,
+                    sample_rate_hz: 48_000,
+                    channels: 2,
+                    frames: 4_096,
+                    recorded_unix: 1_700_000_500 + u64::from(*channel),
+                },
+            )
+            .collect();
+        ToolReceipt {
+            captures,
+            raw,
+            ..receipt_stub()
+        }
     }
 
     /// T365 验收 1：旧索引有 ch0/ch1、新 job 只测 ch2 -> 合并成 3 条，ch0/ch1 的 sha/bytes 未变。
@@ -2250,6 +2742,277 @@ mod tests {
             ]),
             "{index}"
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // -----------------------------------------------------------------
+    // 逐采集测量声明（T371）：电平 / 扫频形状跟着每条 capture 走
+    // -----------------------------------------------------------------
+
+    /// 一份全带宽的根键扫频声明（老 worker 的形状：一批测量共用一份）。
+    fn full_band_root_sweep(seconds: f64) -> Value {
+        json!({
+            "start_hz": 20.0,
+            "end_hz": 20_000.0,
+            "seconds": seconds,
+            "fade_ms": 10.0,
+            "repeats": 3,
+            "repeat_gap_seconds": 0.5,
+            "pre_seconds": 1.5,
+            "post_seconds": 1.5,
+        })
+    }
+
+    /// T371 验收 ①：两个 job 用不同电平/不同频段测不同通道，合并后**每个 capture 保留自己
+    /// 那一份** level_dbfs / sweep（互不覆盖）。
+    #[test]
+    fn merged_captures_keep_their_own_level_and_sweep() {
+        let root = temp_project("merge-per-capture-stimulus");
+        let measurement_dir = root.join("measurement");
+        // job-0035：全带宽、-24 dBFS、settle 1200 ms（根键声明，T370b 之前的老形状）。
+        let first = receipt_with_raw(
+            json!({
+                "level_dbfs": -24.0,
+                "devices": { "settle_ms": 1_200 },
+                "sweep": full_band_root_sweep(5.0),
+                "captures": [],
+            }),
+            &[0],
+        );
+        let index = next_batch_with_receipt(
+            &measurement_dir,
+            "job-0035",
+            &first,
+            b"receipt-0035",
+            &[verified_capture(0, 0xa0, 1_234)],
+        );
+        let capture = &index["captures"][0];
+        assert_eq!(capture["level_dbfs"], json!(-24.0), "{index}");
+        assert_eq!(capture["sweep"]["start_hz"], json!(20.0), "{index}");
+        assert_eq!(capture["sweep"]["end_hz"], json!(20_000.0), "{index}");
+        // pre = 回执 sweep.pre_seconds 1.5 + devices.settle_ms 1200/1000 = 2.7（T368 口径）。
+        assert_eq!(capture["sweep"]["pre_seconds"], json!(2.7), "{index}");
+        write_index(&measurement_dir, &index);
+
+        // job-0036：低音炮 8 号通道带限 20–200 Hz、单独给了 -6 dBFS（T369 逐采集键）。
+        let second = receipt_with_raw(
+            json!({
+                "level_dbfs": -24.0,
+                "devices": { "settle_ms": 1_200 },
+                "sweep": full_band_root_sweep(5.0),
+                "captures": [{
+                    "channel": 8,
+                    "level_dbfs": -6.0,
+                    "sweep": {
+                        "start_hz": 20.0,
+                        "end_hz": 200.0,
+                        "seconds": 8.0,
+                        "fade_ms": 10.0,
+                        "repeats": 2,
+                        "repeat_gap_seconds": 1.0,
+                        "pre_seconds": 0.8,
+                        "post_seconds": 2.0,
+                    },
+                }],
+            }),
+            &[8],
+        );
+        let index = next_batch_with_receipt(
+            &measurement_dir,
+            "job-0036",
+            &second,
+            b"receipt-0036",
+            &[verified_capture(8, 0xc0, 3_456)],
+        );
+        assert_eq!(index["merged"], json!(true), "{index}");
+        assert_eq!(index["points"], json!(2), "{index}");
+        let captures = index["captures"].as_array().expect("captures");
+        assert_eq!(captures.len(), 2, "{index}");
+        // ch0 还是 job-0035 那一份：合并没有把它的电平/频段覆盖成低音炮的。
+        assert_eq!(captures[0]["channel"], json!(0), "{index}");
+        assert_eq!(captures[0]["level_dbfs"], json!(-24.0), "{index}");
+        assert_eq!(captures[0]["sweep"]["end_hz"], json!(20_000.0), "{index}");
+        assert_eq!(captures[0]["sweep"]["seconds"], json!(5.0), "{index}");
+        assert_eq!(captures[0]["sweep"]["pre_seconds"], json!(2.7), "{index}");
+        // ch8 是 job-0036 自己那一份：不同电平、不同频段、不同 pre（0.8 + 1.2 = 2.0）。
+        assert_eq!(captures[1]["channel"], json!(8), "{index}");
+        assert_eq!(captures[1]["level_dbfs"], json!(-6.0), "{index}");
+        assert_eq!(captures[1]["sweep"]["start_hz"], json!(20.0), "{index}");
+        assert_eq!(captures[1]["sweep"]["end_hz"], json!(200.0), "{index}");
+        assert_eq!(captures[1]["sweep"]["seconds"], json!(8.0), "{index}");
+        assert_eq!(captures[1]["sweep"]["repeats"], json!(2), "{index}");
+        assert_eq!(captures[1]["sweep"]["pre_seconds"], json!(2.0), "{index}");
+        // 来源逐条写清：谁说明低音炮这条的电平是从 captures[channel=8] 来的。
+        let level_source = captures[1]["stimulus_source"]["level_dbfs"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            level_source.contains("captures[channel=8].level_dbfs"),
+            "{level_source}"
+        );
+        let sweep_source = captures[1]["stimulus_source"]["sweep"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            sweep_source.contains("captures[channel=8].sweep"),
+            "{sweep_source}"
+        );
+        let pre_source = captures[1]["stimulus_source"]["pre_seconds"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            pre_source.contains("devices.settle_ms 1200"),
+            "{pre_source}"
+        );
+        // ch0 的来源指向回执根键（同一份索引里两种来源并存）。
+        let root_source = captures[0]["stimulus_source"]["sweep"]
+            .as_str()
+            .unwrap_or("");
+        assert!(root_source.contains("sweep"), "{root_source}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// T371：pre_seconds 写进索引时**只加一次**设备 settle；缺 settle 时不写（不猜，写明原因）。
+    #[test]
+    fn capture_sweep_pre_seconds_adds_the_device_settle_exactly_once() {
+        let root = temp_project("per-capture-pre");
+        let measurement_dir = root.join("measurement");
+        let receipt = receipt_with_raw(
+            json!({
+                "level_dbfs": -24.0,
+                "devices": { "settle_ms": 1_200, "playback": "hw:1,0", "capture": "hw:2,0" },
+                "sweep": full_band_root_sweep(5.0),
+            }),
+            &[0],
+        );
+        let index = next_batch_with_receipt(
+            &measurement_dir,
+            "job-0035",
+            &receipt,
+            b"receipt-0035",
+            &[verified_capture(0, 0xa0, 1_234)],
+        );
+        let capture = &index["captures"][0];
+        assert_eq!(capture["sweep"]["pre_seconds"], json!(2.7), "{index}");
+        let source = capture["stimulus_source"]["pre_seconds"]
+            .as_str()
+            .unwrap_or("");
+        assert!(source.contains("devices.settle_ms 1200"), "{source}");
+        assert!(source.contains("1.5"), "{source}");
+        assert!(source.contains("never add settle"), "{source}");
+        // 缺 devices.settle_ms：pre_seconds 不写（只写 sweep.pre_seconds 会少算整段 settle）。
+        let receipt = receipt_with_raw(
+            json!({
+                "level_dbfs": -24.0,
+                "sweep": full_band_root_sweep(5.0),
+            }),
+            &[1],
+        );
+        let index = next_batch_with_receipt(
+            &measurement_dir,
+            "job-0036",
+            &receipt,
+            b"receipt-0036",
+            &[verified_capture(1, 0xb0, 2_345)],
+        );
+        let capture = &index["captures"][0];
+        let sweep = capture["sweep"].as_object().expect("sweep object");
+        assert!(
+            !sweep.contains_key("pre_seconds"),
+            "缺 settle 时不许写 pre_seconds: {index}"
+        );
+        // 其余扫频字段照写（缺的只有 pre）。
+        assert_eq!(sweep.get("start_hz"), Some(&json!(20.0)), "{index}");
+        let source = capture["stimulus_source"]["pre_seconds"]
+            .as_str()
+            .unwrap_or("");
+        assert!(source.contains("omitted"), "{source}");
+        assert!(source.contains("devices.settle_ms"), "{source}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// T371：回执什么都没声明时索引不加任何新字段（读侧回落请求/缺省，绝不编）。
+    #[test]
+    fn capture_stimulus_is_omitted_when_the_receipt_declares_nothing() {
+        let root = temp_project("per-capture-none");
+        let measurement_dir = root.join("measurement");
+        let index = next_batch(
+            &measurement_dir,
+            "job-0035",
+            b"receipt-0035",
+            &[verified_capture(0, 0xa0, 1_234)],
+        );
+        let capture = index["captures"][0].as_object().expect("capture object");
+        for field in ["level_dbfs", "sweep", "stimulus_source"] {
+            assert!(
+                !capture.contains_key(field),
+                "回执没声明就不写 {field}: {index}"
+            );
+        }
+        // 既有字段一个不少（T371 只做加法）。
+        for field in [
+            "channel",
+            "artifact",
+            "bytes",
+            "sha256",
+            "sample_rate_hz",
+            "channels",
+            "frames",
+            "recorded_unix",
+        ] {
+            assert!(capture.contains_key(field), "缺既有字段 {field}: {index}");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// T371：旧索引里的逐采集声明畸形 -> 整份不合并（与本模块其余字段同一判据）；
+    /// 旧索引没有这些字段（T371 之前写的）-> 正常合并，新捕获带自己的声明。
+    #[test]
+    fn a_malformed_capture_stimulus_in_the_previous_index_skips_the_merge() {
+        let root = temp_project("merge-bad-stimulus");
+        let measurement_dir = root.join("measurement");
+        let mut previous =
+            previous_index_json("job-0035", "demo", vec![capture_entry(0, 0xa0, 1_234)]);
+        previous["captures"][0]["level_dbfs"] = json!("loud");
+        write_index(&measurement_dir, &previous);
+        let index = next_batch(
+            &measurement_dir,
+            "job-0036",
+            b"receipt-0036",
+            &[verified_capture(2, 0xc0, 3_456)],
+        );
+        assert_eq!(index["merged"], json!(false), "{index}");
+        assert_eq!(index["points"], json!(1), "{index}");
+        let reason = index["merge_skipped_reason"].as_str().unwrap_or("");
+        assert!(reason.contains("level_dbfs"), "{index}");
+        // T371 之前写的旧索引（没有逐采集声明）：合并照旧，新捕获带自己的那一份。
+        write_index(
+            &measurement_dir,
+            &previous_index_json("job-0035", "demo", vec![capture_entry(0, 0xa0, 1_234)]),
+        );
+        let receipt = receipt_with_raw(
+            json!({
+                "level_dbfs": -24.0,
+                "devices": { "settle_ms": 1_200 },
+                "sweep": full_band_root_sweep(5.0),
+            }),
+            &[2],
+        );
+        let index = next_batch_with_receipt(
+            &measurement_dir,
+            "job-0036",
+            &receipt,
+            b"receipt-0036",
+            &[verified_capture(2, 0xc0, 3_456)],
+        );
+        assert_eq!(index["merged"], json!(true), "{index}");
+        let captures = index["captures"].as_array().expect("captures");
+        assert_eq!(captures.len(), 2, "{index}");
+        assert_eq!(captures[0]["channel"], json!(0), "{index}");
+        assert!(captures[0].get("level_dbfs").is_none(), "{index}");
+        assert_eq!(captures[1]["channel"], json!(2), "{index}");
+        assert_eq!(captures[1]["level_dbfs"], json!(-24.0), "{index}");
+        assert_eq!(captures[1]["sweep"]["pre_seconds"], json!(2.7), "{index}");
         let _ = fs::remove_dir_all(root);
     }
 }

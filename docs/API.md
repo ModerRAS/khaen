@@ -359,7 +359,19 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
 - **它做什么**：daemon 先停 `khaen-rt-host`（独占声卡），调用隐藏的 `khaen measure-worker measure …` 在 `projects/<id>/measurement/capture/ch<N>.wav` 写扫频回采，再起 rt-host 并重推当前方案。这一步**只录**：不算 IR、不拟合、不出方案（第 3 步才求解）。rt-host 是否真的被停/起由 job steps 如实记录。
 - **设备（T366）**：daemon **显式**把播放设备（自己的 `KHAEN_ALSA_DEVICE`）与采集设备（已保存的 `MicProfile.device`）作为 `--playback-device`/`--capture-device` 传给 worker，**不依赖** worker 的 `hw:0,0` 缺省（新装机器上 daemon 的 env 里没有 `KHAEN_UMIK_DEVICE`，那样采到的是 MOTU 自己的输入）；没有可用 profile 时不传采集参数，worker 退回自己的缺省。
 - **产物**：`measurement/capture/ch<N>.wav`、`measurement/measurement.json`（采集索引）、`measurement/tool-receipt.json`（测量工具回执，含 `backend`：真实 ALSA 时不是 `fake`；`fake` 只出现在测试后端，必须如实标注）、工程根 `manifest.sha256`（覆盖 `measurement/` 下全部文件）。
-- **采集索引字段**：`schema/job_id/kind/project/tool/tool_version/recorded_unix/imported_unix/sample_rates_hz/points/frames/total_bytes/captures[{channel,artifact,bytes,sha256,sample_rate_hz,channels,frames,recorded_unix}]/tool_receipt{artifact,sha256,bytes}`。daemon 对每个 WAV 重算 sha256 并核 RIFF/WAVE 头与回执一致后才写索引（不信任回执本身）。
+- **采集索引字段**：`schema/job_id/kind/project/tool/tool_version/recorded_unix/imported_unix/sample_rates_hz/points/frames/total_bytes/captures[{channel,artifact,bytes,sha256,sample_rate_hz,channels,frames,recorded_unix,level_dbfs?,sweep?,stimulus_source?}]/tool_receipt{artifact,sha256,bytes}`。daemon 对每个 WAV 重算 sha256 并核 RIFF/WAVE 头与回执一致后才写索引（不信任回执本身）。`level_dbfs`/`sweep`/`stimulus_source` 是 T371 的加法字段（见下一条）。
+- **逐采集测量声明（T371，纯加法）**：`captures[]` 的每个条目可以带
+  - `level_dbfs`：该通道**实际**驱动电平（dBFS）；
+  - `sweep`：该通道**生效**的扫频声明，字段 `start_hz/end_hz/seconds/fade_ms/repeats/repeat_gap_seconds/pre_seconds/post_seconds`；
+  - `stimulus_source`：逐字段的人读来源（哪个回执键、pre 的两半怎么相加），只供排障，消费方可忽略。
+
+  **`sweep.pre_seconds` 已经包含设备 settle**：测量 job 写的是 `回执 sweep.pre_seconds + 回执 devices.settle_ms/1000`（µs 取整），口径与求解侧 T368 推导缺省 stimulus **完全一致**（`154ce43`）——采集文件里扫频起点在 settle+pre，所以分析侧读到这个值就直接当播放起点用，**绝不再叠加 settle**（否则少算/多算整段 settle，质量门的 `direct_sound` 会按错误起点判）。
+  
+  **取值优先级（回执内部）**：逐采集键（T369 的 `captures[].level_dbfs`/`.sweep`）> 回执根键（T370b 的 `levels[channel].level_dbfs`、根 `sweep`）> **不写**。上游没给的字段不写进索引（缺字段不编）；读侧再回落到请求的 `stimulus`，最后才用分析缺省。`pre_seconds` 尤其严格：回执有 `sweep.pre_seconds` 但**没有** `devices.settle_ms` 时**不写**（只写 pre 会少算整段 settle，正是 T368 踩到的坑），原因原文写进 `stimulus_source.pre_seconds`。
+  
+  **合并（T365）时逐采集字段跟着条目走**：两个不同电平/频段的 job 合并后，每个 capture 保留自己那一份 `level_dbfs`/`sweep`，互不覆盖；旧索引里这些字段畸形 -> 整份不合并（与既有"不猜、不平半份"同一判据，原因写进 `merge_skipped_reason`）。
+  
+  **为什么（2026-12-14 N150 + MOTU + UMIK-1 真机实测）**：同一条 -24 dBFS 扫频下各声道链路增益差约 **13 dB**（前置峰值 93 dB SPL、顶置 98–101、低音炮 107.9），所以驱动电平必须**逐通道**给；低音炮必须**带限**扫频（全带宽扫过炮后几乎全静音、只剩一个瞬态，分析直接报 `E_ANALYSIS_ONSET`）。在这之前索引里只有一个项目级刺激声明，同一工程里用不同电平/不同频段测出来的通道没法一起求解，只能拆成两个工程（真机上的做法）。
 - **跨批次合并（T365）**：同一工程多次测量时，索引**累加**而不是整份覆盖——本次测到的声道用新捕获替换旧条目，本次没测的声道**保留**旧条目（artifact/sha256/bytes/frames/recorded_unix 原样），`points/frames/total_bytes/sample_rates_hz` 按合并结果重算，`job_id` 为最后写入者。加法字段：`tool_receipts:[{job_id,artifact,sha256,bytes}]`（时间序，≤32，丢最旧）、`merged:bool`、`merged_from_jobs:[...]`（≤32）。
 - **不合并的边界（不猜、不平半份）**：索引不存在/非 JSON/schema 或 `project` 不符/缺 `job_id`/captures 条目畸形时，整份退回「只用本次捕获」，原因原文写进 `merge_skipped_reason`。旧版索引（只有单条 `tool_receipt`）由 `job_id` 推导历史，不算猜。
 - **为什么重要**：0.2.35 之前分批测量会让前一批声道从索引里消失（真机 job-0035/0036 实测：先测 `[0,1]` 再测 `[2,3,4,5,7]`，索引只剩 `[2,3,4,5,7]`，front 组求解直接 `E_SOLVE_NO_CHANNELS`）。T365 之后分批测量才有意义；合并后 `bundle` 仍按磁盘真实字节复算，旧 WAV 被删/改会如实失败（`E_MEASURE_CAPTURE`）。
@@ -465,7 +477,7 @@ solve job 只给摘要）。本端点是**只读视图**：不测量、不求解
 | `snr` | 宽带 SNR ≥ `min_snr_db`（**10 dB**） |
 | `headroom` | 采集峰值 ≤ `peak_ceiling_dbfs - clip_headroom_db`（默认 ≤ -7 dBFS） |
 | `direct_sound` | 直达声相对声明播放起点的偏移在允许窗内 |
-| `coverage` | 有效 1/3 oct 覆盖频段满足 `min_coverage_hz..max_coverage_hz` |
+| `coverage` | 有效 1/3 oct 覆盖频段满足该通道**自己的**扫频带要求：**全带宽**或**没有逐采集声明**-> `min_coverage_hz..max_coverage_hz`（**50..16000 Hz**，今天的口径不变）；**带限扫频** -> 按带相对判（见 §7.5.1） |
 | `mic_headroom`（T370a 新增） | 峰值离**数字满量程**的余量 ≥ `min_mic_headroom_db`（**2 dB**，即峰值 ≤ -2 dBFS） |
 
 **稳定码 `E_ANALYSIS_MIC_OVERLOAD`（T370a）**：`mic_headroom` 不通过时的稳定码，判定为
@@ -498,6 +510,52 @@ solve job 只给摘要）。本端点是**只读视图**：不测量、不求解
   多一条"峰值声压 {最大值} dB SPL 已超过 90 dB SPL 居家提示阈值（驱动 {level_dbfs} dBFS），
   建议降低驱动电平"。90 dB SPL 只是"已经明显偏响"的提示线，用户要求的实际目标是
   ≤ 80 dB SPL，所以不要因为 `verdict.pass:true` 就认为声压达标。
+
+### 7.5.1 逐采集生效声明与覆盖率口径（T371）
+
+2026-12-14 N150 + MOTU + UMIK-1 真机实测：同一条 -24 dBFS 扫频下各声道链路增益差约 **13 dB**
+（前置峰值 93 dB SPL、顶置 98–101、低音炮 107.9），低音炮还必须**带限**扫频（全带宽扫过去几乎
+全静音、只剩一个瞬态，分析报 `E_ANALYSIS_ONSET`）。所以"整个工程一个项目级 stimulus"不成立：
+同一工程里不同电平/不同频段测出来的通道必须能一起分析。测量 job 从 T371 起把**每个 capture
+自己的**声明写进 `measurement/measurement.json`（见 §7.2.1），分析逐通道使用它。
+
+**逐通道优先级（逐字段独立回落，全部写进报告，不静默）**
+
+1. `captures[].level_dbfs` / `captures[].sweep`（该通道自己的声明）；
+2. 请求里的 `stimulus`（`POST /api/calibration/jobs` 的 `inputs.stimulus`）；
+3. 分析缺省 `StimulusSpec::default()`（48 kHz / 20 Hz–20 kHz / 5 s / -30 dBFS / pre 1.5 s / 尾部 0.3 s）。
+
+`pre_seconds` 用的是测量时记下的**生效值（已含设备 settle）**，分析侧不再加 settle。
+覆盖读方接口（`analysis/report.json` 的加法字段，既有字段不变）：
+
+| 字段 | 含义 |
+|---|---|
+| `channels[].stimulus` | 该通道**生效**的完整声明（11 个字段，与 `request.stimulus` 同形） |
+| `channels[].stimulus_source.capture_declared` | 该通道在测量索引里有没有逐采集声明 |
+| `channels[].stimulus_source.fields.<字段>` | 逐字段来源：`capture` / `request` / `default`（11 个字段全给） |
+| `channels[].stimulus_source.coverage_rule` | `full-band` / `band-limited`（见下） |
+| `channels[].stimulus_source.coverage_requirement` | 覆盖率要求的人读文案（含"要求来自哪条声明"） |
+| `channels[].stimulus_source.notes` | 该通道的回落说明（哪几个字段来自请求/缺省、pre 为什么不用再加 settle） |
+
+全局 `notes` 也会写：哪几条通道没有逐采集声明（回落）、哪几条通道的 `pre_seconds` 来自逐采集声明
+（已含 settle）、哪几条通道走带限相对口径。`sample_rate_hz` 记为 `capture`——它是采集自己的事实
+（索引里记录的就是 WAV 头采样率，分析从不重采样；与请求不一致直接 `E_ANALYSIS_RATE_MISMATCH`）。
+
+**覆盖率判定（`coverage` 检查）**
+
+- **全带宽 / 没有逐采集声明**：口径**不变**——`valid_low_hz <= 50` 且 `valid_high_hz >= 16000`
+  （阈值 `min_coverage_hz`/`max_coverage_hz`，随报告落盘）。既有测试与真机记录都依赖它。
+  声明了但声明起点 <= 20 Hz 且终点 >= 20000 Hz 的通道也走这条（"全带宽"就是今天那件事）。
+- **带限扫频**（逐采集声明了自己的频带且不是全带宽）：按带相对判——
+  `valid_low_hz <= start_hz * 1.1` 且 `valid_high_hz >= end_hz * 0.9`，频带先夹到 **[20, 20000] Hz**。
+  下界要求再抬到 **25 Hz**（1/3 oct 网格最低带）：20 Hz 起点的低音炮扫频不可能在 25 Hz 以下有
+  可判定的带，不加这个下限的话**正是要它过的那条真实用例永远过不了**。
+- 检查的 `detail` 逐字写清要求来自哪条声明（例如
+  `captures[channel=3].sweep 20.0..200.0 Hz ... valid_low_hz <= 25.0 Hz ... valid_high_hz >= 180.0 Hz`）。
+
+**声压/麦克风余量不变**：`spl_peak_db`/`spl_rms_db`/`mic_headroom_db` 与 `mic_headroom` 门
+（T370a）继续按**实际采集**算，绝不用声明电平去推（声明电平只影响参考扫频的幅度，IR 峰值归一化后
+被约掉，不参与过载判定）。
 
 ## 8. 系统
 | 方法 | 路径 | 请求 | 响应 |
