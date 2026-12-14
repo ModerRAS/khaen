@@ -231,26 +231,53 @@ fn json_number(text: &str, key: &str) -> Option<f64> {
     rest[..end].parse().ok()
 }
 
-/// 从 stim.json 文本里推测量段窗口（seq 布局：测量段自 0 s 起，长度 = sweep_len / fs）。
+/// 从 stim.json 文本里推测量段窗口。
 ///
 /// 只认 seq 的凭据是 sweep_len；allsum 文件的测量段从 start_s（6+3 s）起，
 /// 这里推不出来也不猜——宁可只报全文件口径，也不给一个错的口径。
-fn stim_segment_from_json(text: &str, file_s: f64) -> Option<(f64, f64, String)> {
+///
+/// **测量段起点（2026-12-14，T359）**：T358 起 seq 文件默认带 6 s 唤醒前导，测量段不再自
+/// 0 s 起；stim.json 用 measure_offset_s 写明起点，这里优先读它。旧账本（没有该字段）按
+/// 0 s——那是 2026-12-14 之前的布局。`--measure-offset-s` 可以覆盖（人工确认过偏移时用），
+/// 覆盖值必须是不小于 0 的有限秒数。
+///
+/// 起点 + 长度落在文件外时返回 None：那说明账本与文件对不上，不猜。
+fn stim_segment_from_json(
+    text: &str,
+    file_s: f64,
+    offset_override: Option<f64>,
+) -> Option<(f64, f64, String)> {
     let fs = json_number(text, "fs").filter(|v| *v > 0.0)?;
     let sweep_len = json_number(text, "sweep_len").filter(|v| *v > 0.0)?;
+    let (start, start_src) = match offset_override {
+        Some(v) if v.is_finite() && v >= 0.0 => (v, format!("--measure-offset-s {v:.3} s")),
+        _ => match json_number(text, "measure_offset_s") {
+            Some(v) if v.is_finite() && v >= 0.0 => {
+                (v, format!("stim.json 的 measure_offset_s {v:.3} s"))
+            }
+            _ => (0.0, "无 measure_offset_s（旧账本，0 s 起）".to_string()),
+        },
+    };
     let dur = sweep_len / fs;
-    if dur <= 0.0 || dur > file_s + 1e-6 {
+    if dur <= 0.0 || start + dur > file_s + 1e-6 {
         return None;
     }
     Some((
-        0.0,
+        start,
         dur,
-        format!("stim.json: sweep_len {sweep_len:.0} / fs {fs:.0} Hz（seq 布局，测量段自 0 s 起）"),
+        format!(
+            "stim.json: sweep_len {sweep_len:.0} / fs {fs:.0} Hz（seq 布局，测量段自 {start_src} 起）"
+        ),
     ))
 }
 
 /// 同目录 stim.json 提供的测量段（只认 lane 开头的 seq 命名）。
-fn stim_segment(wav_path: &str, w: &wav::WavInfo) -> Option<(f64, f64, String)> {
+/// `offset_override` 来自 `--measure-offset-s`，覆盖 stim.json 里的 measure_offset_s。
+fn stim_segment(
+    wav_path: &str,
+    w: &wav::WavInfo,
+    offset_override: Option<f64>,
+) -> Option<(f64, f64, String)> {
     let path = std::path::Path::new(wav_path);
     let name = path.file_name()?.to_str()?;
     if !name.starts_with("lane") {
@@ -258,7 +285,20 @@ fn stim_segment(wav_path: &str, w: &wav::WavInfo) -> Option<(f64, f64, String)> 
     }
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     let text = std::fs::read_to_string(dir.join("stim.json")).ok()?;
-    stim_segment_from_json(&text, w.duration_s())
+    stim_segment_from_json(&text, w.duration_s(), offset_override)
+}
+
+/// 解析 `--measure-offset-s`（秒）。不合法就报错而不是静默回退 0：
+/// 偏移错了会把 6 s 唤醒前导当成测量段，预测声压跟着错——宁可拒绝。
+fn parse_measure_offset(spec: &str) -> Result<f64, String> {
+    let v: f64 = spec
+        .trim()
+        .parse()
+        .map_err(|_| format!("{spec} 不是秒数"))?;
+    if !v.is_finite() || v < 0.0 {
+        return Err(format!("偏移 {v} 不合法（必须是不小于 0 的有限秒数）"));
+    }
+    Ok(v)
 }
 
 /// 把子进程 stderr 压成一行摘要（取最后一条非空行）。
@@ -298,7 +338,8 @@ fn usage() {
   khaen-sound status                           看今日已用配额
   khaen-sound play <WAV> [--device DEV] [--dry-run]
   khaen-sound measure --wav <WAV> --out <DIR> --tag <NAME>
-                      [--lead 2.5] [--tail 3.5] [--gain-db 0] [--segment A:B] [--dry-run]
+                      [--lead 2.5] [--tail 3.5] [--gain-db 0] [--segment A:B]
+                      [--measure-offset-s S] [--dry-run]
   khaen-sound campaign [--wav-dir DIR] [--out DIR] [--schemes a,b,c]
                        [--gain-db 0] [--pause 3] [--runsheet JSON]
                        （一次跑完整套方案：逐条 measure + 末尾自动 bench-compare）
@@ -628,7 +669,9 @@ fn cmd_play(args: &[String]) -> i32 {
 
 fn cmd_measure(args: &[String]) -> i32 {
     let Some(wavp) = opt(args, "--wav") else {
-        eprintln!("用法: khaen-sound measure --wav <WAV> --out <DIR> --tag <NAME>");
+        eprintln!(
+            "用法: khaen-sound measure --wav <WAV> --out <DIR> --tag <NAME> [--segment A:B | --measure-offset-s S]"
+        );
         return 2;
     };
     let Some(outdir) = opt(args, "--out") else {
@@ -653,6 +696,18 @@ fn cmd_measure(args: &[String]) -> i32 {
             Ok(v) => Some(v),
             Err(e) => {
                 eprintln!("--segment {spec:?} 不合法：{e}（格式 start:dur，单位秒）");
+                return 2;
+            }
+        },
+        None => None,
+    };
+    // 测量段起点覆盖（可选）：stim.json 的 measure_offset_s（唤醒前导长度）默认生效——
+    // T358 起 seq 文件开头有 6 s 前导，按 0 s 切会把前导当测量段。给了 --segment 就整体以它为准。
+    let measure_offset_override = match opt(args, "--measure-offset-s") {
+        Some(spec) => match parse_measure_offset(spec) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!("--measure-offset-s {spec:?} 不合法：{e}");
                 return 2;
             }
         },
@@ -695,7 +750,7 @@ fn cmd_measure(args: &[String]) -> i32 {
     // 电平会把预测系统性抬高。能定位测量段就再报一行，并把两个口径的差写出来。
     let seg = match segment_spec {
         Some((s0, dur)) => Some((s0, dur, "--segment 显式指定".to_string())),
-        None => stim_segment(wavp, &w),
+        None => stim_segment(wavp, &w, measure_offset_override),
     };
     let mut seg_pred_spl: Option<f64> = None;
     match &seg {
@@ -1788,20 +1843,184 @@ mod tests {
   "sweep_len": 288000,
   "segment_s": 6.612
 }"#;
-        let (start, dur, src) = stim_segment_from_json(text, 6.612).expect("应推出测量段");
+        let (start, dur, src) = stim_segment_from_json(text, 6.612, None).expect("应推出测量段");
         assert_eq!(start, 0.0);
         assert!((dur - 6.0).abs() < 1e-9, "测量段 = 288000 / 48000 = 6 s");
         assert!(src.contains("stim.json"), "口径来源必须写进输出：{src}");
 
         let long = r#"{"fs": 48000, "sweep_len": 576000}"#;
-        let (_, dur, _) = stim_segment_from_json(long, 13.2).expect("12 s 扫频");
+        let (_, dur, _) = stim_segment_from_json(long, 13.2, None).expect("12 s 扫频");
         assert!((dur - 12.0).abs() < 1e-9);
 
         // 推导出的段比文件还长 / 缺字段：一律当「不知道」，绝不猜。
-        assert!(stim_segment_from_json(text, 3.0).is_none());
-        assert!(stim_segment_from_json(r#"{"fs": 48000}"#, 6.6).is_none());
-        assert!(stim_segment_from_json(r#"{"sweep_len": 288000}"#, 6.6).is_none());
-        assert!(stim_segment_from_json("not json", 6.6).is_none());
+        assert!(stim_segment_from_json(text, 3.0, None).is_none());
+        assert!(stim_segment_from_json(r#"{"fs": 48000}"#, 6.6, None).is_none());
+        assert!(stim_segment_from_json(r#"{"sweep_len": 288000}"#, 6.6, None).is_none());
+        assert!(stim_segment_from_json("not json", 6.6, None).is_none());
+    }
+
+    // ------------------------------------- 测量段偏移（2026-12-14，T359）
+
+    fn temp_case_dir(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("khaen_sound_t359_{}_{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录失败");
+        dir
+    }
+
+    /// 写一个 24 bit / 单声道 WAV（测试用）：只为走 wav::read 的真实解码路径。
+    fn write_wav24_mono(path: &std::path::Path, samples: &[f64], rate: u32) {
+        let data_len = samples.len() * 3;
+        let mut v = Vec::with_capacity(44 + data_len);
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+        v.extend_from_slice(b"WAVEfmt ");
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        v.extend_from_slice(&1u16.to_le_bytes()); // mono
+        v.extend_from_slice(&rate.to_le_bytes());
+        v.extend_from_slice(&(rate * 3).to_le_bytes());
+        v.extend_from_slice(&3u16.to_le_bytes());
+        v.extend_from_slice(&24u16.to_le_bytes());
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&(data_len as u32).to_le_bytes());
+        for s in samples {
+            let q = (s.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+            let u = (q & 0xFF_FFFF) as u32;
+            v.push((u & 0xFF) as u8);
+            v.push(((u >> 8) & 0xFF) as u8);
+            v.push(((u >> 16) & 0xFF) as u8);
+        }
+        std::fs::write(path, &v).expect("写测试 WAV 失败");
+    }
+
+    /// 从 WAV 第 0 声道取 [start, start+n) 的样本（归一化到 ±1）。
+    fn wav_mono_take(w: &wav::WavInfo, start: usize, n: usize) -> Vec<f64> {
+        let ch = w.channels as usize;
+        let mut out = Vec::with_capacity(n);
+        for i in start..(start + n).min(w.frames as usize) {
+            let off = w.data_offset + i * ch * 3;
+            let b = [w.bytes[off], w.bytes[off + 1], w.bytes[off + 2]];
+            let raw = (b[0] as i32) | ((b[1] as i32) << 8) | ((b[2] as i32) << 16);
+            let raw = if raw & 0x80_0000 != 0 {
+                raw - (1 << 24)
+            } else {
+                raw
+            };
+            out.push(raw as f64 / 8_388_608.0);
+        }
+        out
+    }
+
+    /// 归一化互相关峰值（零均值），用来判断一段录音样本与目标扫频是否对齐。
+    fn corr(a: &[f64], b: &[f64]) -> f64 {
+        let n = a.len().min(b.len());
+        assert!(n > 1, "相关需要至少两个样本");
+        let ma = a[..n].iter().sum::<f64>() / n as f64;
+        let mb = b[..n].iter().sum::<f64>() / n as f64;
+        let mut num = 0.0;
+        let mut da = 0.0;
+        let mut db = 0.0;
+        for i in 0..n {
+            let x = a[i] - ma;
+            let y = b[i] - mb;
+            num += x * y;
+            da += x * x;
+            db += y * y;
+        }
+        num / (da.sqrt() * db.sqrt())
+    }
+
+    /// 验收（T359）：带 6 s 唤醒前导的 seq 文件必须按 stim.json 的 measure_offset_s 切段——
+    /// 切出的样本与目标扫频相关 >0.99；忽略偏移（按 0 s 切）拿到的是前导，相关明显低。
+    #[test]
+    fn measure_segment_honours_stim_json_measure_offset() {
+        use std::f64::consts::PI;
+        let rate = 48_000u32;
+        let fs = rate as f64;
+        let n = 6 * rate as usize;
+        let sweep = khaen_sound_lab::cli::make_sweep(fs, 40.0, 1100.0, 6.0, 10.0);
+        assert_eq!(sweep.len(), n);
+        // 6 s 唤醒前导（45 Hz、比测量段低 30 dB，与 lab stim 同形）+ 6 s 目标扫频。
+        let mut sig = Vec::with_capacity(2 * n);
+        for i in 0..n {
+            let t = i as f64 / fs;
+            sig.push(0.3 * (2.0 * PI * 45.0 * t).sin());
+        }
+        sig.extend_from_slice(&sweep);
+        let dir = temp_case_dir("cut");
+        let wavp = dir.join("lane0.wav");
+        write_wav24_mono(&wavp, &sig, rate);
+        std::fs::write(
+            dir.join("stim.json"),
+            r#"{
+  "schema": "khaen-sound-lab/stim/v1",
+  "fs": 48000,
+  "channels": 22,
+  "sweep_s": 6,
+  "sweep_len": 288000,
+  "segment_s": 6.612,
+  "measure_offset_s": 6.0
+}"#,
+        )
+        .expect("写 stim.json 失败");
+        let w = wav::read(&wavp).expect("读测试 WAV 失败");
+        let path = wavp.to_str().expect("路径不是 UTF-8");
+        let (start, dur, src) = stim_segment(path, &w, None).expect("应推出测量段");
+        assert!(
+            (start - 6.0).abs() < 1e-12,
+            "测量段应自 6 s 起（实际 {start}）——按 0 s 切会切到唤醒前导"
+        );
+        assert!((dur - 6.0).abs() < 1e-9);
+        assert!(src.contains("measure_offset_s"), "口径来源要写清：{src}");
+        let want_n = (dur * fs) as usize;
+        let got = wav_mono_take(&w, (start * fs) as usize, want_n);
+        let c_good = corr(&got, &sweep);
+        assert!(
+            c_good > 0.99,
+            "按 measure_offset_s 切出的段必须与目标扫频对齐（相关 {c_good:.4}）"
+        );
+        // 反向对照：忽略偏移（旧行为自 0 s 起）切到的是 45 Hz 前导 ⇒ 明显错位。
+        let text = std::fs::read_to_string(dir.join("stim.json")).expect("读 stim.json 失败");
+        let (s0, _, src0) =
+            stim_segment_from_json(&text, 12.0, Some(0.0)).expect("覆盖偏移也应给出测量段");
+        assert_eq!(s0, 0.0);
+        assert!(src0.contains("--measure-offset-s"), "{src0}");
+        let wrong = wav_mono_take(&w, 0, want_n);
+        let c_wrong = corr(&wrong, &sweep);
+        assert!(c_wrong < 0.5, "按 0 s 切应明显错位（相关 {c_wrong:.4}）");
+        assert!(
+            c_good - c_wrong > 0.5,
+            "偏移必须让对齐变好（{c_wrong:.3} -> {c_good:.3}）"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// --measure-offset-s 覆盖 stim.json；非法值必须拒（不许静默回退 0——那会切到前导）。
+    #[test]
+    fn measure_offset_override_wins_and_rejects_garbage() {
+        assert_eq!(parse_measure_offset("6").ok(), Some(6.0));
+        assert_eq!(parse_measure_offset(" 2.5 ").ok(), Some(2.5));
+        assert_eq!(parse_measure_offset("0").ok(), Some(0.0));
+        assert!(parse_measure_offset("-1").is_err(), "负偏移必须拒");
+        assert!(parse_measure_offset("abc").is_err());
+        assert!(parse_measure_offset("NaN").is_err());
+        assert!(parse_measure_offset("inf").is_err());
+
+        let text = r#"{"fs": 48000, "sweep_len": 288000, "measure_offset_s": 6.0}"#;
+        // 没有覆盖 ⇒ 用 stim.json 的 6 s
+        assert_eq!(stim_segment_from_json(text, 12.6, None).unwrap().0, 6.0);
+        // 覆盖优先
+        let (s, _, src) = stim_segment_from_json(text, 12.6, Some(2.0)).unwrap();
+        assert_eq!(s, 2.0);
+        assert!(src.contains("--measure-offset-s"), "{src}");
+        // 旧账本（没有 measure_offset_s）+ 覆盖
+        let old = r#"{"fs": 48000, "sweep_len": 288000}"#;
+        assert_eq!(stim_segment_from_json(old, 12.6, None).unwrap().0, 0.0);
+        assert_eq!(stim_segment_from_json(old, 12.6, Some(6.0)).unwrap().0, 6.0);
+        // 起点 + 段长超出文件：拒绝而不是猜
+        assert!(stim_segment_from_json(text, 11.0, None).is_none());
     }
 
     /// 两个打印口径必须是同一个声压刻度。

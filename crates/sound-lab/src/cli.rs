@@ -122,7 +122,7 @@ pub fn usage() -> String {
         "  khaen-sound lab design --version <id> --algo <linear|magonly|minphase|cancelonly>",
         "                        [--lookahead-ms 100] [--tail 20480] [--plants <DIR>]",
         "                        [--status candidate|adopted|rejected] [--reject-reason <s>] [--note <s>]",
-        "  khaen-sound lab stim --mode seq --version <id> [--level -24.5] [--sweep-s 6]",
+        "  khaen-sound lab stim --mode seq --version <id> [--solo | --cancel] [--level -24.5] [--sweep-s 6]",
         "  khaen-sound lab stim --mode allsum --support <on|off> --version <id>",
         "                        （五路同播：峰值需求/撞顶/预算余量，详见 lab stim --help）",
         "  khaen-sound lab plant --wav <path> --tag <t> --single-lane <lane>        （T351 之后：一路一文件）",
@@ -925,6 +925,49 @@ fn wav_ceiling(v: f64) -> f64 {
     v.min(SEQ_WAV_CEILING)
 }
 
+/// seq 激励的两种布局。
+///
+/// 为什么要有两种（2026-12-14，T359）：T358 把每个 lane 文件按**目标通道**归一，目标通道的
+/// 扫频确实到了 -24.5 dBFS；可同一文件里替它抵消的那四路信号比目标高 +27..+31 dB，整文件峰值
+/// 需求 +2.5..+6.8 dBFS ⇒ WAV 被 io::write_wav24_multi 的 ±0.9999 夹断，khaen-sound play 的
+/// -24 dBFS 峰值闸门也会拒绝。「目标电平」与「可播」在 cancel 布局下互斥。
+///
+/// plant 采集要的只是「第 k 只单独发声时麦克风听到什么」，根本不需要抵消通道 ⇒ **默认 solo**：
+/// 文件峰值 = 目标峰值，可播且不夹断。cancel 布局保留给 allsum 类联调，必须显式 --cancel。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StimLayout {
+    /// 每个 lane{k}.wav 只有 LANE_PHYS[k] 发目标信号，其余 21 个声道逐样本为 0。
+    Solo,
+    /// T358 布局：目标通道 + 另外四路的抵消信号。
+    Cancel,
+}
+
+impl StimLayout {
+    fn as_str(self) -> &'static str {
+        match self {
+            StimLayout::Solo => "solo",
+            StimLayout::Cancel => "cancel",
+        }
+    }
+
+    fn is_solo(self) -> bool {
+        matches!(self, StimLayout::Solo)
+    }
+}
+
+/// --solo（默认）/ --cancel：两者互斥，都不给就是 solo。
+fn parse_stim_layout(rest: &[String]) -> Result<StimLayout> {
+    let solo = rest.iter().any(|a| a == "--solo");
+    let cancel = rest.iter().any(|a| a == "--cancel");
+    match (solo, cancel) {
+        (true, true) => {
+            bail!("--solo 与 --cancel 互斥：solo 只有目标通道发声，cancel 是目标 + 四路抵消")
+        }
+        (_, true) => Ok(StimLayout::Cancel),
+        _ => Ok(StimLayout::Solo),
+    }
+}
+
 /// 一个 seq 文件的缩放账本：**按目标通道归一**（2026-12-14 修）。
 ///
 /// 为什么按目标通道、而不是整文件峰值：T351 让五个文件共用同一个 g，取的是**整文件**最大
@@ -944,6 +987,10 @@ fn wav_ceiling(v: f64) -> f64 {
 /// 代价必须记账、不许藏：抵消项的绝对电平跟着抬起来，当前系数集下文件峰值会超过 0 dBFS。
 /// 所以账本同时记 required_peak_dbfs（夹断前）与 global_peak_dbfs（WAV 实测 = 夹断后），
 /// clipped 标出是否撞上 io::write_wav24_multi 的 ±0.9999。
+///
+/// 两种布局共用本账本（2026-12-14，T359）：solo 布局里整文件峰值就等于目标通道峰值
+/// （raw_file_peak == raw_target_peak ⇒ cancel_over_target_db = 0、永不夹断）；只有 cancel 布局
+/// 才会出现抵消项抬高整文件峰值。见 StimLayout。
 #[derive(Clone, Debug, PartialEq)]
 struct StimLaneScale {
     /// lane 序号（0..LANE_PHYS.len()）：目标通道是 LANE_PHYS[lane]
@@ -1060,6 +1107,8 @@ struct StimLedger {
     target_dbfs: f64,
     /// 测量段在文件里的起点（秒）= 唤醒前导长度
     measure_offset_s: f64,
+    /// 本次生成用的布局（solo / cancel）：决定文件峰值是否等于目标峰值
+    layout: StimLayout,
     /// 每个文件一行（顺序与 lane 一致）
     files: Vec<StimLaneScale>,
 }
@@ -1099,9 +1148,16 @@ impl StimLedger {
             .enumerate()
             .map(|(k, f)| f.to_json(files.get(k).map(String::as_str).unwrap_or("")))
             .collect();
+        // 两种布局的 note 必须说清「文件峰值为什么等于 / 不等于目标峰值」——这决定文件能不能播。
+        let note = if self.layout.is_solo() {
+            "layout=solo（默认，2026-12-14 T359）：每个 lane{k}.wav 只有目标通道（phys = LANE_PHYS[k]）发声，其余 21 个声道逐样本为 0。于是文件峰值 = 目标通道测量段峰值 = target_peak_dbfs（默认 -24.5 dBFS）⇒ 不会被 khaen-sound play 的 -24 dBFS 峰值闸门拒绝，也不会撞 WAV 夹断。plant 采集要的只是「第 k 只单独发声时麦克风听到什么」，不需要抵消通道。"
+        } else {
+            "layout=cancel（--cancel，T358 布局）：每个 lane{k}.wav = 目标通道发目标信号 + 另外四路发扫频⊛c_{k,j} 抵消项。文件内所有声道乘同一个 g_k，使第 k 个通道（phys = LANE_PHYS[k]）的测量段峰值 = target_peak_dbfs（默认 -24.5 dBFS），而不是整文件峰值（旧实现 T351 mode=common 按整文件峰值归一，抵消项比目标高 +27..+31 dB，把目标通道的激励压到 -55.8 dBFS，2026-12-14 真机 ch7 低音炮因此基本不出力）。代价：抵消项被同一个 g_k 一起抬起来，整文件峰值需求会超过 0 dBFS 并撞上 WAV 夹断——clipped=true 时本命令以退出码 5 报错，不再静默产出被夹断的激励文件。"
+        };
         json!({
             "mode": "per_target_lane",
-            "note": "每个 lane{k}.wav 乘自己的 g_k，使第 k 个通道（phys = LANE_PHYS[k]）的测量段峰值 = target_peak_dbfs（默认 -24.5 dBFS），而不是整文件峰值。旧实现（T351，mode=common）按整文件峰值归一，抵消项比目标高 +27..+31 dB，把目标通道的激励压到 -55.8 dBFS（2026-12-14 真机：ch7 低音炮因此基本不出力）。文件内所有声道乘同一个 g_k，通道间相对关系不变。",
+            "layout": self.layout.as_str(),
+            "note": note,
             "target_peak_dbfs": self.target_dbfs,
             "measure_offset_s": self.measure_offset_s,
             "worst_cancel_over_target_db": self.worst_cancel_over_target_db(),
@@ -1120,7 +1176,18 @@ impl StimLedger {
 /// 约 279 MB，在预算内。超过预算时内存法不可靠（设备上还有别的进程），改用磁盘法。
 const STIM_MEM_BUDGET_BYTES: usize = 400 * 1024 * 1024;
 
-/// 渲染一个 seq 文件的**未缩放** 22 声道信号：
+/// 一路要播的信号（未缩放）：None = 原始扫频；Some = 扫频 ⊛ 系数（抵消项 / 联合解的对角线）。
+fn lane_signal(cell: Option<&(Vec<f64>, String)>, sweep: &[f64]) -> Vec<f64> {
+    match cell {
+        None => sweep.to_vec(),
+        Some((c, _)) => {
+            let n = next_pow2(sweep.len() + c.len());
+            Fft::new(n).convolve(sweep, c, sweep.len() + c.len() - 1)
+        }
+    }
+}
+
+/// 渲染一个 **cancel** 布局文件的未缩放 22 声道信号：
 /// 目标 lane 放 sweep，其余四路放 sweep ⊛ c_{k,j}（抵消项）。
 fn render_seq_lane(
     row: &[Option<(Vec<f64>, String)>],
@@ -1129,18 +1196,33 @@ fn render_seq_lane(
 ) -> Vec<Vec<f64>> {
     let mut chans = vec![vec![0.0f64; total]; N_CHANNELS];
     for (j, cell) in row.iter().enumerate() {
-        let sig: Vec<f64> = match cell {
-            None => sweep.to_vec(),
-            Some((c, _)) => {
-                let n = next_pow2(sweep.len() + c.len());
-                Fft::new(n).convolve(sweep, c, sweep.len() + c.len() - 1)
-            }
-        };
+        let sig = lane_signal(cell.as_ref(), sweep);
         let ch = LANE_PHYS[j];
         for (t, val) in sig.iter().enumerate() {
             if t < total {
                 chans[ch][t] += *val;
             }
+        }
+    }
+    chans
+}
+
+/// 渲染一个 **solo** 布局文件的未缩放 22 声道信号：只有目标通道 LANE_PHYS[lane] 发声，
+/// 其余 21 个声道恒为 0（不是「很小」——逐样本严格 0，24 bit 落盘后仍是 0）。
+/// 目标通道的信号与 cancel 布局里同一路完全一样（逐列解 = 原始扫频；联合解 = 扫频 ⊛ 对角线），
+/// 所以两种布局测出的 plant 可以直接对比。
+fn render_solo_lane(
+    target: Option<&(Vec<f64>, String)>,
+    sweep: &[f64],
+    total: usize,
+    lane: usize,
+) -> Vec<Vec<f64>> {
+    let mut chans = vec![vec![0.0f64; total]; N_CHANNELS];
+    let sig = lane_signal(target, sweep);
+    let ch = LANE_PHYS[lane];
+    for (t, val) in sig.iter().enumerate() {
+        if t < total {
+            chans[ch][t] += *val;
         }
     }
     chans
@@ -1171,8 +1253,10 @@ pub const SEQ_WAV_CEILING: f64 = 0.9999;
 /// "整文件峰值"公共缩放把目标 lane 的扫频压到 -55.8 dBFS（见 StimLaneScale），这一路本来就更容易
 /// 叫不醒——两件事一起改。
 /// 做法：每个 seq 文件开头放 wake_s 秒 45 Hz 正弦（默认比**目标通道测量段峰值**低 30 dB），
-/// **只送 ch7**；其余声道在同一段时间补静音，保证文件长度与测量段起点一致。
-/// 代价：文件长 wake_s 秒；plant 必须按 stim.json 的 measure_offset_s 切段（不靠猜）。
+/// 只送一个声道（solo 布局：该文件的目标通道；cancel 布局：ch7 低音炮）；其余声道在同一段
+/// 时间补静音，保证文件长度与测量段起点一致。
+/// 代价：文件长 wake_s 秒；plant 必须按 stim.json 的 measure_offset_s 切段（不靠猜），
+/// khaen-sound measure 也会按它算「测量段预测声压」。
 fn make_wake_lead(fs: f64, seconds: f64, level_dbfs: f64) -> Vec<f64> {
     if seconds <= 0.0 {
         return Vec::new();
@@ -1211,9 +1295,14 @@ fn prepend_wake(chans: &mut [Vec<f64>], wake: &[f64], wake_ch: usize) {
 
 /// 生成 nseg 个 seq 激励文件，返回（文件名列表，缩放账本）。
 ///
-/// 关键语义：**每个文件按自己的目标通道归一**——g_k 只让 LANE_PHYS[k] 的测量段峰值落在
+/// 关键语义 1：**每个文件按自己的目标通道归一**——g_k 只让 LANE_PHYS[k] 的测量段峰值落在
 /// target_dbfs；整文件乘同一个 g_k，所以文件内各通道的相对关系与未缩放信号逐点一致。这正是
 /// 2026-12-14 "目标通道激励比抵消通道低 30 dB" 的修法（见 StimLaneScale 的注释）。
+///
+/// 关键语义 2：**布局只管「谁在发声」**（见 StimLayout）。solo（默认）下每个文件只有目标通道，
+/// 文件峰值 = 目标峰值 ⇒ 可播；cancel 下另有四路抵消，整文件峰值可能夹断（账本如实记 clipped，
+/// cmd_stim_seq 据此以退出码 5 报错）。
+///
 /// 内存不足（估算 > mem_budget_bytes）时走两遍磁盘法：第一遍逐个渲染、记录目标通道/整文件
 /// 原始峰值、把未缩放样本写成临时裸 f64；第二遍读回乘 g_k、前置唤醒前导、写 WAV、删临时文件。
 fn render_seq_stim(
@@ -1224,6 +1313,7 @@ fn render_seq_stim(
     coeffs: &[Vec<Option<(Vec<f64>, String)>>],
     total: usize,
     mem_budget_bytes: usize,
+    layout: StimLayout,
     wake: Option<&[f64]>,
 ) -> Result<(Vec<String>, StimLedger)> {
     let nseg = coeffs.len();
@@ -1237,11 +1327,29 @@ fn render_seq_stim(
     let mut paths = Vec::with_capacity(nseg);
     let mut scales: Vec<StimLaneScale> = Vec::with_capacity(nseg);
     let sub = LANE_PHYS[LANE_PHYS.len() - 1];
+    // 唤醒前导送谁：solo 布局里每个文件只有目标通道，前导必须跟着目标通道走（否则会破坏
+    // 「非目标通道逐样本 0」）；cancel 布局沿用 T358：只送 ch7 低音炮。
+    let wake_ch = |lane: usize| {
+        if layout.is_solo() {
+            LANE_PHYS[lane]
+        } else {
+            sub
+        }
+    };
+    // 渲染一个 lane 的未缩放信号：solo 只放目标通道，cancel 放整行（目标 + 四路抵消）。
+    let render = |k: usize, row: &Vec<Option<(Vec<f64>, String)>>| -> Vec<Vec<f64>> {
+        match layout {
+            StimLayout::Solo => {
+                render_solo_lane(row.get(k).and_then(|c| c.as_ref()), sweep, total, k)
+            }
+            StimLayout::Cancel => render_seq_lane(row, sweep, total),
+        }
+    };
     if est_bytes <= mem_budget_bytes {
         // 五个文件全在内存：约 nseg × 22 × total × 8 B。
         let mut files: Vec<Vec<Vec<f64>>> = Vec::with_capacity(nseg);
-        for row in coeffs {
-            files.push(render_seq_lane(row, sweep, total));
+        for (k, row) in coeffs.iter().enumerate() {
+            files.push(render(k, row));
         }
         // 先算全部 g_k（每个文件只归一自己的目标通道），再统一缩放/前置前导/写盘。
         let raw: Vec<StimLaneScale> = files
@@ -1252,7 +1360,7 @@ fn render_seq_stim(
         for (k, chans) in files.iter_mut().enumerate() {
             raw[k].apply_to(chans);
             if let Some(w) = wake {
-                prepend_wake(chans, w, sub);
+                prepend_wake(chans, w, wake_ch(k));
             }
             let name = format!("lane{k}.wav");
             io::write_wav24_multi(stim_dir.join(&name), chans, fs as u32)?;
@@ -1264,7 +1372,7 @@ fn render_seq_stim(
         let mut raw: Vec<StimLaneScale> = Vec::with_capacity(nseg);
         let mut tmp: Vec<PathBuf> = Vec::with_capacity(nseg);
         for (k, row) in coeffs.iter().enumerate() {
-            let chans = render_seq_lane(row, sweep, total);
+            let chans = render(k, row);
             raw.push(StimLaneScale::from_raw(
                 k,
                 level_dbfs,
@@ -1295,7 +1403,7 @@ fn render_seq_stim(
             }
             raw[k].apply_to(&mut chans);
             if let Some(w) = wake {
-                prepend_wake(&mut chans, w, sub);
+                prepend_wake(&mut chans, w, wake_ch(k));
             }
             let name = format!("lane{k}.wav");
             io::write_wav24_multi(stim_dir.join(&name), &chans, fs as u32)?;
@@ -1309,6 +1417,7 @@ fn render_seq_stim(
         StimLedger {
             target_dbfs: level_dbfs,
             measure_offset_s,
+            layout,
             files: scales,
         },
     ))
@@ -1329,7 +1438,11 @@ fn cmd_stim(data_dir: &Path, rest: &[String]) -> Result<i32> {
     }
 }
 
-/// seq 模式：5 段分列测试（每段一只发声 + 其余四只抵消），产物是 5 个 22 声道 WAV。
+/// seq 模式：5 段分列测试，产物是 5 个 22 声道 WAV。
+///
+/// 布局（2026-12-14，T359）：默认 --solo，每个文件只有目标通道发声（其余四路逐样本 0），
+/// 文件峰值 = 目标峰值，可播且不夹断；--cancel 是 T358 的「目标 + 四路抵消」，只用于 allsum 类
+/// 联调，账本 clipped=true 时以退出码 5 报错（不再静默产出被夹断的文件）。
 fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
     let id = require_version(rest)?;
     let vdir = report::version_dir(data_dir, &id);
@@ -1341,6 +1454,8 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
     // 打开后 stim.json 会写 measure_offset_s，plant 按它切段，不靠猜。
     let wake_s = opt_f64(rest, "--wake-lead-s", WAKE_LEAD_DEFAULT_S).clamp(0.0, WAKE_LEAD_MAX_S);
     let wake_dbfs = opt_f64(rest, "--wake-level-dbfs", level - WAKE_LEAD_BELOW_DB).min(level);
+    // 布局：默认 solo（可播）；--cancel 才生成抵消通道。两者互斥。
+    let layout = parse_stim_layout(rest)?;
     let nseg = LANE_PHYS.len();
 
     let sweep = make_sweep(p.fs, SWEEP_BAND.0, SWEEP_BAND.1, sweep_s, 10.0);
@@ -1353,19 +1468,24 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
     // 联合解（v3-joint-budget）的对角线也是 FIR（直通 + 修正），必须一起读；
     // 逐列解的对角线是隐含的单位脉冲（播放原扫频）。
     let joint = v.get("metrics").and_then(|m| m.get("joint")).is_some();
+    // solo 布局只播目标通道：非对角线的抵消系数一条都不读（plant 不需要抵消通道，
+    // 逐列解下连对角线都不需要）。cancel 布局沿用 T358：非对角线全读，联合解再读对角线。
     let mut coeffs: Vec<Vec<Option<(Vec<f64>, String)>>> = Vec::with_capacity(nseg);
     for k in 0..nseg {
-        let mut row = Vec::with_capacity(nseg);
+        let mut row: Vec<Option<(Vec<f64>, String)>> = vec![None; nseg];
         for j in 0..nseg {
-            if j == k && !joint {
-                row.push(None);
+            let need = match layout {
+                StimLayout::Solo => j == k && joint,
+                StimLayout::Cancel => !(j == k && !joint),
+            };
+            if !need {
                 continue;
             }
             let name = format!("coeff/c_{}_{}.f64", k, j);
             let path = vdir.join(&name);
             let c = io::read_f64(&path)
                 .with_context(|| format!("读不到系数 {}（先跑 lab design）", path.display()))?;
-            row.push(Some((c, name)));
+            row[j] = Some((c, name));
         }
         coeffs.push(row);
     }
@@ -1394,6 +1514,7 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         &coeffs,
         total,
         STIM_MEM_BUDGET_BYTES,
+        layout,
         wake_arg,
     )?;
     // 顺便把 sweep 峰值、参数与缩放账本写进 stim.json
@@ -1404,8 +1525,10 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         "channels": N_CHANNELS,
         "bits": 24,
         "level_dbfs": level,
+        // 本次生成的布局（solo = 默认，只有目标通道；cancel = T358 的目标 + 四路抵消）。
+        "layout": layout.as_str(),
         // 每个文件自己的 g_k + 实测峰值（目标通道/整文件）+ 测量段起点：plant 侧/复核脚本
-        // 据此还原真实驱动电平，不再靠猜。
+        // 据此还原真实驱动电平，不再靠猜。scale.layout 与这里同值。
         "scale": ledger.to_json(&paths),
         "sweep_band": [SWEEP_BAND.0, SWEEP_BAND.1],
         "sweep_s": sweep_s,
@@ -1419,7 +1542,10 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
             "seconds": ledger.measure_offset_s,
             "level_dbfs": wake_dbfs,
             "freq_hz": 45.0,
-            "channel": LANE_PHYS[LANE_PHYS.len() - 1],
+            // solo：前导跟着每个文件的目标通道走（channel 固定不了，记 null + on_target_lane）；
+            // cancel：T358 只送 ch7 低音炮。
+            "channel": if layout.is_solo() { Value::Null } else { json!(LANE_PHYS[LANE_PHYS.len() - 1]) },
+            "on_target_lane": layout.is_solo(),
             "file_len": wake.len() + total,
             "file_s": (wake.len() + total) as f64 / p.fs,
         }) },
@@ -1452,12 +1578,34 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         DECONV_BAND.1
     );
     println!(
-        "  每段 {:.2} s；目标通道测量段峰值 {:.1} dBFS（按目标通道归一，不再按整文件峰值）",
+        "  每段 {:.2} s；目标通道测量段峰值 {:.1} dBFS（按目标通道归一{}）",
         total as f64 / p.fs,
-        level
+        level,
+        if layout.is_solo() {
+            "；solo ⇒ 整文件峰值 = 该值"
+        } else {
+            "；cancel ⇒ 另有四路抵消"
+        }
+    );
+    println!(
+        "  布局：{}（{}）",
+        layout.as_str(),
+        if layout.is_solo() {
+            "默认：每文件只有目标通道发声，文件峰值 = 目标峰值，可播、不夹断"
+        } else {
+            "--cancel：T358 的目标 + 四路抵消，仅供 allsum 类联调"
+        }
     );
     if wake.is_empty() {
         println!("  唤醒前导：无（--wake-lead-s 0）。ch7 低音炮自动待机时可能叫不醒——默认是 6 s");
+    } else if layout.is_solo() {
+        println!(
+            "  唤醒前导：{:.2} s / 45 Hz / {:.1} dBFS（比测量段低 {:.0} dB）送每个文件的目标通道（solo 布局）；测量段自文件内 {:.2} s 起（stim.json 的 measure_offset_s）",
+            ledger.measure_offset_s,
+            wake_dbfs,
+            level - wake_dbfs,
+            ledger.measure_offset_s
+        );
     } else {
         println!(
             "  唤醒前导：{:.2} s / 45 Hz / {:.1} dBFS（比测量段低 {:.0} dB）只送 ch{}；测量段自文件内 {:.2} s 起（stim.json 的 measure_offset_s）",
@@ -1493,9 +1641,13 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
         );
     }
     if ledger.any_clipped() {
+        // 夹断不是「提示」是「失败」（2026-12-14，T359）：被夹断的 WAV 会失真、khaen-sound play
+        // 也会拒，把它当成功返回等于把问题藏到测量结果里。账本已经写盘（便于诊断），退出码 5。
+        let clipped = ledger.files.iter().filter(|f| f.clipped).count();
         println!();
         println!(
-            "  ⚠ 有文件的整文件峰值超过 WAV 的 ±{:.4} 夹断（最坏需 {:+.1} dBFS）：抵消项被抬到目标通道之上 {:.1} dB。",
+            "  ⚠ {clipped}/{} 个文件的整文件峰值超过 WAV 的 ±{:.4} 夹断（最坏需 {:+.1} dBFS）：抵消项被抬到目标通道之上 {:.1} dB。",
+            ledger.files.len(),
             SEQ_WAV_CEILING,
             ledger.worst_required_peak_db(),
             ledger.worst_cancel_over_target_db()
@@ -1505,9 +1657,22 @@ fn cmd_stim_seq(data_dir: &Path, rest: &[String]) -> Result<i32> {
             PLAY_PEAK_CAP_DBFS
         );
         println!(
-            "     要不夹断：目标电平 ≤ {:.1} dBFS，或重新设计抵消系数（当前系数集就是这个结构）。",
+            "     要不夹断：用默认 --solo（只有目标通道，文件峰值 = 目标峰值），或目标电平 ≤ {:.1} dBFS，或重新设计抵消系数。",
             ledger.max_target_without_clipping_db()
         );
+        eprintln!();
+        eprintln!(
+            "FAIL  {} 个 seq 文件的整文件峰值超过 WAV 的 ±{:.4} 夹断（最坏需 {:+.1} dBFS / WAV 实测 {:+.1} dBFS）：",
+            clipped,
+            SEQ_WAV_CEILING,
+            ledger.worst_required_peak_db(),
+            ledger.files.iter().map(|f| f.global_peak_dbfs).fold(f64::NEG_INFINITY, f64::max)
+        );
+        eprintln!(
+            "      这些 WAV 已被夹断，不能当测量激励用（账本已写 stim.json，layout = {}）。用默认 --solo 重生成。",
+            layout.as_str()
+        );
+        return Ok(5);
     }
     println!();
     println!(
@@ -1929,12 +2094,16 @@ fn stim_usage() -> String {
         "khaen-sound lab stim —— 生成激励 WAV（只写文件，绝不出声）",
         "",
         "用法:",
-        "  khaen-sound lab stim --mode seq --version <id>",
-        "      一路一文件：每段一只发声 + 其余四只抵消，输出 stim/lane0..4.wav（22ch/24bit/48k）",
-        "      每文件按目标通道归一：lane{k}.wav 里 ch=LANE_PHYS[k] 的测量段峰值 = --level",
+        "  khaen-sound lab stim --mode seq --version <id> [--solo | --cancel]",
+        "      一路一文件，输出 stim/lane0..4.wav（22ch/24bit/48k），每文件按目标通道归一：",
+        "      lane{k}.wav 里 ch=LANE_PHYS[k] 的测量段峰值 = --level（默认 -24.5 dBFS）。",
+        "      --solo（默认）：只有目标通道发声，其余四路逐样本 0 ⇒ 文件峰值 = 目标峰值，可播、",
+        "              不会被 play 的 -24 dBFS 峰值闸门拒绝、不会夹断。plant 采集用这个。",
+        "      --cancel：T358 布局（目标 + 其余四路抵消），抵消项比目标高 27..31 dB，整文件峰值会",
+        "              超过 0 dBFS 而夹断；仅供 allsum 类联调，账本 clipped=true 时退出码 5。",
         "      可选: --level <dBFS> 目标通道测量段峰值（默认 -24.5）  --sweep-s <秒>（默认 6）",
         "            --wake-lead-s <秒>（唤醒前导，默认 6；0=关。打开后文件内 measure_offset_s 起才是测量段）",
-        "            --wake-level-dbfs <dBFS>（前导电平，默认 level-30；只送 ch7 低音炮）",
+        "            --wake-level-dbfs <dBFS>（前导电平，默认 level-30；solo 送该文件目标通道，cancel 只送 ch7）",
         "",
         "  khaen-sound lab stim --mode allsum --support <on|off> --version <id>",
         "      五路同播总响应测试：五只同时播同一段 40–240 Hz 带通扫频",
@@ -3151,6 +3320,7 @@ mod tests {
             &coeffs,
             total,
             usize::MAX,
+            StimLayout::Cancel,
             Some(&wake),
         )
         .expect("生成失败");
@@ -3227,6 +3397,7 @@ mod tests {
             &coeffs,
             total,
             usize::MAX,
+            StimLayout::Cancel,
             Some(&wake),
         )
         .expect("生成失败");
@@ -3270,9 +3441,18 @@ mod tests {
         let coeffs = synth_coeffs(nseg, &[1.0; 5], &[0.2, 0.4, 0.6, 0.8, 1.0]);
         let total = sweep.len() + 32 - 1 + 16;
         let dir = temp_stim_dir("joint-diag");
-        let (paths, ledger) =
-            render_seq_stim(&dir, fs, level, &sweep, &coeffs, total, usize::MAX, None)
-                .expect("生成失败");
+        let (paths, ledger) = render_seq_stim(
+            &dir,
+            fs,
+            level,
+            &sweep,
+            &coeffs,
+            total,
+            usize::MAX,
+            StimLayout::Cancel,
+            None,
+        )
+        .expect("生成失败");
         let mut gains: Vec<f64> = Vec::new();
         for (k, name) in paths.iter().enumerate() {
             let chans = io::read_wav24_multi(dir.join(name)).expect("读 WAV 失败");
@@ -3317,12 +3497,15 @@ mod tests {
             &coeffs,
             total,
             usize::MAX,
+            StimLayout::Cancel,
             Some(&wake),
         )
         .expect("生成失败");
         let offset = wake.len();
         let j = ledger.to_json(&paths);
         assert_eq!(j["mode"], "per_target_lane");
+        // 本用例走 cancel 布局：账本必须自报布局（plant 侧据此判断文件峰值含义）。
+        assert_eq!(j["layout"], "cancel");
         assert_eq!(j["target_peak_dbfs"].as_f64().unwrap(), level);
         assert!((j["measure_offset_s"].as_f64().unwrap() - offset as f64 / fs).abs() < 1e-12);
         assert_eq!(j["files"].as_array().unwrap().len(), nseg);
@@ -3409,6 +3592,7 @@ mod tests {
             &coeffs,
             total,
             usize::MAX,
+            StimLayout::Cancel,
             Some(&w),
         )
         .expect("生成失败");
@@ -3444,9 +3628,18 @@ mod tests {
         );
         // --wake-lead-s 0：无前导，测量段自 0 s 起
         let dir0 = temp_stim_dir("wake-off");
-        let (paths0, ledger0) =
-            render_seq_stim(&dir0, fs, level, &sweep, &coeffs, total, usize::MAX, None)
-                .expect("生成失败");
+        let (paths0, ledger0) = render_seq_stim(
+            &dir0,
+            fs,
+            level,
+            &sweep,
+            &coeffs,
+            total,
+            usize::MAX,
+            StimLayout::Cancel,
+            None,
+        )
+        .expect("生成失败");
         assert_eq!(ledger0.measure_offset_s, 0.0);
         let c0 = io::read_wav24_multi(dir0.join(&paths0[4])).expect("读 WAV 失败");
         assert_eq!(c0[0].len(), total);
@@ -3467,8 +3660,18 @@ mod tests {
         let total = sweep.len() + 32 - 1 + 16;
         let dir = temp_stim_dir("clip");
         // mem_budget = 0 ⇒ 走两遍磁盘法，顺带守住磁盘法也要记账
-        let (paths, ledger) =
-            render_seq_stim(&dir, fs, level, &sweep, &coeffs, total, 0, None).expect("生成失败");
+        let (paths, ledger) = render_seq_stim(
+            &dir,
+            fs,
+            level,
+            &sweep,
+            &coeffs,
+            total,
+            0,
+            StimLayout::Cancel,
+            None,
+        )
+        .expect("生成失败");
         let f = &ledger.files[0];
         assert!(
             f.clipped,
@@ -3478,6 +3681,16 @@ mod tests {
         assert!(f.required_peak_dbfs > 0.0);
         assert!((f.global_peak_dbfs - 20.0 * SEQ_WAV_CEILING.log10()).abs() < 0.01);
         assert!(ledger.any_clipped());
+        assert_eq!(ledger.layout, StimLayout::Cancel);
+        assert!(
+            f.cancel_over_target_db() > 0.0,
+            "cancel 布局必须记下抵消项比目标高多少 dB（{:+.1}）",
+            f.cancel_over_target_db()
+        );
+        let j = ledger.to_json(&paths);
+        assert_eq!(j["layout"], "cancel");
+        assert!(j["worst_cancel_over_target_db"].as_f64().unwrap() > 0.0);
+        assert_eq!(j["any_clipped"], true);
         assert!(ledger.max_target_without_clipping_db() < level);
         let chans = io::read_wav24_multi(dir.join(&paths[0])).expect("读 WAV 失败");
         let mut pk = 0.0f64;
@@ -3501,6 +3714,291 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 核心验收（T359）：默认 solo 布局下五个文件里**非目标通道逐样本严格 0**、目标通道测量段
+    /// 峰值 = -24.5±0.1 dBFS、文件峰值 = 目标峰值（因此可播、clipped=false）。
+    ///
+    /// 这守的就是 T358 暴露的互斥：cancel 布局里抵消项比目标高 27..31 dB，按目标归一后整文件峰值
+    /// 需求 +2.5..+6.8 dBFS ⇒ 夹断 + play 闸门拒。solo 把其余四路关掉，两件事同时成立。
+    #[test]
+    fn seq_solo_layout_is_playable_and_mutes_other_lanes() {
+        assert_eq!(parse_stim_layout(&Vec::new()).unwrap(), StimLayout::Solo);
+        let one = |s: &str| vec![s.to_string()];
+        assert_eq!(parse_stim_layout(&one("--solo")).unwrap(), StimLayout::Solo);
+        assert_eq!(
+            parse_stim_layout(&one("--cancel")).unwrap(),
+            StimLayout::Cancel
+        );
+        assert!(
+            parse_stim_layout(&["--solo".to_string(), "--cancel".to_string()]).is_err(),
+            "--solo 与 --cancel 必须互斥（不许静默选一个）"
+        );
+
+        let nseg = LANE_PHYS.len();
+        let fs = 48000.0;
+        let level = -24.5;
+        let sweep = make_sweep(fs, SWEEP_BAND.0, SWEEP_BAND.1, 0.05, 2.0);
+        // 抵消项故意取得很大（真机 cancel 会夹断的那种）：solo 布局必须完全不碰它们。
+        let coeffs = synth_coeffs(nseg, &[2000.0; 5], &[0.0; 5]);
+        let total = sweep.len() + 32 - 1 + 16;
+        let dir = temp_stim_dir("solo-playable");
+        let wake = make_wake_lead(fs, WAKE_LEAD_DEFAULT_S, level - WAKE_LEAD_BELOW_DB);
+        let (paths, ledger) = render_seq_stim(
+            &dir,
+            fs,
+            level,
+            &sweep,
+            &coeffs,
+            total,
+            usize::MAX,
+            StimLayout::Solo,
+            Some(&wake),
+        )
+        .expect("生成失败");
+        let offset = wake.len();
+        assert_eq!(ledger.layout, StimLayout::Solo);
+        assert!(!ledger.any_clipped(), "solo 布局不应夹断");
+        let j = ledger.to_json(&paths);
+        assert_eq!(j["layout"], "solo");
+        assert_eq!(j["files"].as_array().unwrap().len(), nseg);
+        for (k, name) in paths.iter().enumerate() {
+            let chans = io::read_wav24_multi(dir.join(name)).expect("读 WAV 失败");
+            assert_eq!(chans.len(), N_CHANNELS);
+            assert_eq!(chans[0].len(), total + offset);
+            // 1) 非目标通道逐样本严格 0（整文件，含唤醒前导段）
+            for (c, ch) in chans.iter().enumerate() {
+                if c == LANE_PHYS[k] {
+                    continue;
+                }
+                assert!(
+                    ch.iter().all(|v| *v == 0.0),
+                    "solo lane {k} 的 ch{c} 必须逐样本为 0（plant 只看目标通道）"
+                );
+            }
+            // 2) 目标通道测量段峰值 = level ±0.1
+            let target_db = peak_db(&chans[LANE_PHYS[k]][offset..]);
+            assert!(
+                (target_db - level).abs() < 0.1,
+                "lane {k} 目标通道测量段 {target_db:.2} dBFS，应 {level:.1}"
+            );
+            // 3) 文件峰值 = 目标峰值（同一电平）：不会被 play 的 -24 dBFS 闸门拒，也没有夹断
+            let mut file_pk = 0.0f64;
+            for ch in &chans {
+                for v in ch {
+                    file_pk = file_pk.max(v.abs());
+                }
+            }
+            let file_db = 20.0 * file_pk.log10();
+            assert!(
+                (file_db - target_db).abs() < 0.01,
+                "lane {k} 文件峰值 {file_db:.2} dBFS 应等于目标峰值 {target_db:.2} dBFS"
+            );
+            assert!(
+                file_db <= PLAY_PEAK_CAP_DBFS,
+                "lane {k} 文件峰值 {file_db:.2} dBFS 超过 play 闸门 {PLAY_PEAK_CAP_DBFS:.0} dBFS，播不了"
+            );
+            // 4) 唤醒前导仍在目标通道上（比测量段低 30 dB）
+            let lead_db = peak_db(&chans[LANE_PHYS[k]][..offset]);
+            assert!(
+                ((target_db - lead_db) - WAKE_LEAD_BELOW_DB).abs() < 0.5,
+                "lane {k} 前导应在目标通道上、比测量段低 {WAKE_LEAD_BELOW_DB:.0} dB（实测 {:.2}）",
+                target_db - lead_db
+            );
+            // 5) 账本与 WAV 实测一致、不夹断、抵消抬升为 0
+            let f = &ledger.files[k];
+            assert!((f.target_peak_dbfs - target_db).abs() < 0.05);
+            assert!((f.global_peak_dbfs - file_db).abs() < 0.05);
+            assert!((f.global_peak_dbfs - f.target_peak_dbfs).abs() < 0.05);
+            assert_eq!(f.cancel_over_target_db(), 0.0, "solo 没有抵消项");
+            assert!(!f.clipped);
+            assert!(f.required_peak_dbfs <= level + 0.1);
+            let row = &j["files"][k];
+            assert_eq!(row["clipped"], false);
+            for key in ["target_peak_dbfs", "global_peak_dbfs", "g_k"] {
+                assert!(row.get(key).is_some_and(|v| !v.is_null()), "账本缺 {key}");
+            }
+            assert!((row["measure_offset_s"].as_f64().unwrap() - offset as f64 / fs).abs() < 1e-12);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 联合解的对角线也是 FIR：solo 只去掉别的路，**不改目标通道自己的驱动**——
+    /// 否则两种布局测出的 plant 不可比。
+    #[test]
+    fn seq_solo_layout_keeps_the_target_lanes_designed_drive() {
+        let nseg = LANE_PHYS.len();
+        let fs = 48000.0;
+        let level = -24.5;
+        let sweep = make_sweep(fs, SWEEP_BAND.0, SWEEP_BAND.1, 0.05, 2.0);
+        // 对角线上 6 tap 的修正（非平凡 FIR），模拟 v3-joint-budget。
+        let coeffs = synth_coeffs(nseg, &[1.0; 5], &[0.6; 5]);
+        let total = sweep.len() + 8 + 16;
+        let dir = temp_stim_dir("solo-diag");
+        let (paths, ledger) = render_seq_stim(
+            &dir,
+            fs,
+            level,
+            &sweep,
+            &coeffs,
+            total,
+            usize::MAX,
+            StimLayout::Solo,
+            None,
+        )
+        .expect("生成失败");
+        for k in [0, nseg - 1] {
+            let want_raw = lane_signal(coeffs[k][k].as_ref(), &sweep);
+            let g = 10f64.powf(level / 20.0) / peak_abs_slice(&want_raw);
+            let got = io::read_wav24_multi(dir.join(&paths[k])).expect("读 WAV 失败");
+            for (t, want) in want_raw.iter().enumerate().take(total) {
+                let want = want * g;
+                let have = got[LANE_PHYS[k]][t];
+                assert!(
+                    (have - want).abs() < 3e-6,
+                    "lane {k} 目标通道 t={t}：solo 必须沿用设计的驱动（{have:.8} vs {want:.8}）"
+                );
+            }
+            assert!((peak_db(&got[LANE_PHYS[k]]) - level).abs() < 0.1);
+        }
+        assert_eq!(ledger.layout, StimLayout::Solo);
+        assert!(!ledger.any_clipped());
+        for f in &ledger.files {
+            assert!((f.target_peak_dbfs - level).abs() < 0.1);
+            assert!(!f.clipped);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 端到端（T359）：`lab stim --mode seq` 默认 solo 成功且账本 layout=solo；`--cancel` 在
+    /// 账本 clipped=true 时**以退出码 5 报错**（账本仍写盘），不再静默产出被夹断的激励文件。
+    #[test]
+    fn seq_stim_cli_defaults_to_solo_and_fails_loudly_when_cancel_clips() {
+        let data = temp_stim_dir("cli-e2e");
+        let vdir = data.join("v1-test");
+        std::fs::create_dir_all(vdir.join("coeff")).expect("建系数目录失败");
+        io::write_text(
+            vdir.join("version.json"),
+            &serde_json::to_string(&json!({
+                "id": "v1-test",
+                "algo": "linear",
+                "params": { "fs": 48000.0 },
+            }))
+            .unwrap(),
+        )
+        .expect("写 version.json 失败");
+        let args = |extra: &[&str]| -> Vec<String> {
+            let mut v: Vec<String> = [
+                "--version",
+                "v1-test",
+                "--sweep-s",
+                "0.02",
+                "--wake-lead-s",
+                "0.05",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            v.extend(extra.iter().map(|s| s.to_string()));
+            v
+        };
+        let read_meta = || -> Value {
+            serde_json::from_str(
+                &std::fs::read_to_string(vdir.join("stim/stim.json")).expect("读不到 stim.json"),
+            )
+            .expect("stim.json 不是合法 JSON")
+        };
+
+        // 默认 = solo：不需要任何抵消系数，应成功；文件可播、不夹断、非目标通道为 0。
+        assert_eq!(
+            cmd_stim_seq(&data, &args(&[])).expect("solo 生成失败"),
+            0,
+            "solo 是默认布局，应成功"
+        );
+        let meta = read_meta();
+        assert_eq!(meta["layout"], "solo");
+        assert_eq!(meta["scale"]["layout"], "solo");
+        assert_eq!(meta["scale"]["any_clipped"], false);
+        assert!((meta["measure_offset_s"].as_f64().unwrap() - 0.05).abs() < 1e-9);
+        assert_eq!(meta["wake_lead"]["on_target_lane"], true);
+        assert_eq!(meta["wake_lead"]["channel"], Value::Null);
+        for (k, row) in meta["scale"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(row["lane"].as_u64().unwrap() as usize, k);
+            for key in ["target_peak_dbfs", "global_peak_dbfs", "g_k", "clipped"] {
+                assert!(row.get(key).is_some_and(|v| !v.is_null()), "账本缺 {key}");
+            }
+            assert_eq!(row["clipped"], false);
+            assert!((row["target_peak_dbfs"].as_f64().unwrap() - DEFAULT_LEVEL_DBFS).abs() < 0.1);
+            assert!(
+                (row["target_peak_dbfs"].as_f64().unwrap()
+                    - row["global_peak_dbfs"].as_f64().unwrap())
+                .abs()
+                    < 1e-6
+            );
+            let chans =
+                io::read_wav24_multi(vdir.join(format!("stim/lane{k}.wav"))).expect("读 WAV 失败");
+            let mut file_pk = 0.0f64;
+            for (c, ch) in chans.iter().enumerate() {
+                for v in ch {
+                    file_pk = file_pk.max(v.abs());
+                }
+                if c != LANE_PHYS[k] {
+                    assert!(ch.iter().all(|v| *v == 0.0), "solo lane{k} 的 ch{c} 不是 0");
+                }
+            }
+            assert!(
+                20.0 * file_pk.log10() <= PLAY_PEAK_CAP_DBFS,
+                "solo 文件必须可播"
+            );
+        }
+
+        // 写 20 条大抵消系数 ⇒ cancel 布局整文件峰值需求爆表：必须退出码 5。
+        for k in 0..LANE_PHYS.len() {
+            for j in 0..LANE_PHYS.len() {
+                if j != k {
+                    io::write_f64(vdir.join(format!("coeff/c_{k}_{j}.f64")), &vec![50.0; 32])
+                        .expect("写系数失败");
+                }
+            }
+        }
+        assert_eq!(
+            cmd_stim_seq(&data, &args(&["--cancel"])).expect("cancel 生成失败"),
+            5,
+            "账本 clipped=true 时必须以退出码 5 报错，而不是静默夹断"
+        );
+        let meta = read_meta();
+        assert_eq!(meta["layout"], "cancel");
+        assert_eq!(meta["scale"]["layout"], "cancel");
+        assert_eq!(meta["scale"]["any_clipped"], true);
+        assert!(
+            meta["scale"]["worst_cancel_over_target_db"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+        for row in meta["scale"]["files"].as_array().unwrap() {
+            assert_eq!(row["clipped"], true);
+            assert!(row["cancel_over_target_db"].as_f64().unwrap() > 0.0);
+            assert!(
+                row["global_peak_dbfs"].as_f64().unwrap()
+                    < row["required_peak_dbfs"].as_f64().unwrap(),
+                "夹断后 WAV 实测峰值必须低于夹断前需求"
+            );
+            // 目标通道本身仍是目标电平（T358 行为不变）
+            assert!((row["target_peak_dbfs"].as_f64().unwrap() - DEFAULT_LEVEL_DBFS).abs() < 0.1);
+        }
+
+        // 互斥：--solo --cancel 必须报错（不是静默选一个）
+        assert!(
+            cmd_stim_seq(&data, &args(&["--solo", "--cancel"])).is_err(),
+            "--solo 与 --cancel 必须互斥"
+        );
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     /// 内存法与两遍磁盘法必须写出同样的文件、同样的账本（逐字节 + 逐字段）。
     #[test]
     fn seq_render_memory_and_disk_strategies_agree() {
@@ -3521,12 +4019,22 @@ mod tests {
             &coeffs,
             total,
             usize::MAX,
+            StimLayout::Cancel,
             Some(&wake),
         )
         .expect("内存法生成失败");
-        let (paths_disk, ledger_disk) =
-            render_seq_stim(&dir_disk, fs, level, &sweep, &coeffs, total, 0, Some(&wake))
-                .expect("磁盘法生成失败");
+        let (paths_disk, ledger_disk) = render_seq_stim(
+            &dir_disk,
+            fs,
+            level,
+            &sweep,
+            &coeffs,
+            total,
+            0,
+            StimLayout::Cancel,
+            Some(&wake),
+        )
+        .expect("磁盘法生成失败");
         assert_eq!(paths_mem, paths_disk);
         assert_eq!(ledger_mem, ledger_disk);
         for name in &paths_mem {
