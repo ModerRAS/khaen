@@ -38,6 +38,22 @@ pub const EXIT_DENIED: i32 = 3;
 /// 未实现：产品占位命令、还没迁移的 dev 工具。
 pub const EXIT_NOT_IMPLEMENTED: i32 = 4;
 
+/// 声压上限拒绝：预测 SPL 超过 `SPL_CEILING_DB`（用户硬口径 80 dB）。
+///
+/// 与 [`EXIT_DENIED`]（3）区分：3 是时间窗 / 连续时长 / 日配额这类**策略**闸门，
+/// 6 是**声压安全**闸门——「实现了但拒绝执行」。
+/// 与 [`EXIT_NOT_IMPLEMENTED`]（4）区分：4 是「没实现」，上层（WebUI / daemon 的
+/// unsupported 判定）看到 4 会理解成能力缺失，而声压拒绝恰恰是能力在、但拒绝执行。
+/// 也不用 5：sound-lab 的 `lab bench` 预算不守、`lab stim --cancel` 夹断已经占用 5，
+/// 同一套 CLI 家族里「5 = 预算/削顶违规」是既有惯例。
+///
+/// 2026-12-14 立（同日两次事故：实测 102 dB SPL；`--gain-db` 漏参数时预测 107.4 dB SPL）。
+pub const EXIT_SPL_CEILING: i32 = 6;
+
+// 编译期钉住：库实现（khaen-sound）与 CLI 口径必须同一个数（依赖方向 khaen-cli → khaen-sound，
+// 所以由这里引用库常量；声压拒绝的真实出处是 `khaen_sound::cli::deny_loud`）。
+const _: () = assert!(EXIT_SPL_CEILING == khaen_sound::cli::EXIT_SPL_CEILING);
+
 /// 构建期版本行。
 ///
 /// `KHAEN_BUILD_VERSION` 由 `deploy/build-release.sh` 注入（与 daemon 的 /healthz 同一事实源）；

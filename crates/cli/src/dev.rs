@@ -135,9 +135,12 @@ pub mod sound {
         println!();
         println!("  khaen dev sound gate                    现在能不能出声（0=允许 / 3=拒绝）");
         println!("  khaen dev sound inspect <WAV>            看文件响多久、最长连续几秒（不播放）");
-        println!("  khaen dev sound play <WAV> [--device DEV] [--dry-run]");
+        println!("  khaen dev sound play <WAV> [--device DEV] [--dry-run] [--allow-loud]");
         println!(
-            "  khaen dev sound measure --wav <WAV> --out <DIR> --tag <NAME> [--lead] [--tail] [--gain-db] [--dry-run]"
+            "  khaen dev sound measure --wav <WAV> --out <DIR> --tag <NAME> [--lead] [--tail] [--gain-db] [--dry-run] [--allow-loud]"
+        );
+        println!(
+            "      声压上限 80 dB SPL（预测值超了退 6，不是 3）：先给 --gain-db 降下来，确认安全才 --allow-loud"
         );
         println!("  khaen dev sound status                   今日已用配额与时间窗");
         println!("  khaen dev sound log [--since D] [--last N]   读审计日志");

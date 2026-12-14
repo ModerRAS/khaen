@@ -215,10 +215,14 @@ impl Emitter for SoundMeasureEmitter {
             } else {
                 format!("{} {}", stdout.trim(), stderr.trim())
             };
-            return Err(if code == 3 {
-                EmitError::Denied(detail)
-            } else {
-                EmitError::Device(format!("khaen-sound measure rc={code} {detail}"))
+            // 6 = 声压上限拒绝（T379b）：与 3（时段/时长/配额）分开，两者都归 Denied，
+            // 但文案必须能区分——上层据此知道是「等窗口」还是「降增益」。
+            return Err(match code {
+                khaen_sound::cli::EXIT_SPL_CEILING => {
+                    EmitError::Denied(format!("声压上限（rc=6）：{detail}"))
+                }
+                3 => EmitError::Denied(detail),
+                _ => EmitError::Device(format!("khaen-sound measure rc={code} {detail}")),
             });
         }
         let captures = parse_measure_output(&stdout, &self.streams, &request.streams)?;
@@ -411,10 +415,12 @@ impl Emitter for SoundPlayEmitter {
             }
         }
         if !plays_ok {
-            return Err(if play_code == 3 {
-                EmitError::Denied(play_detail.trim().to_string())
-            } else {
-                EmitError::Device(format!("khaen-sound play rc={play_code} {play_detail}"))
+            return Err(match play_code {
+                khaen_sound::cli::EXIT_SPL_CEILING => {
+                    EmitError::Denied(format!("声压上限（rc=6）：{}", play_detail.trim()))
+                }
+                3 => EmitError::Denied(play_detail.trim().to_string()),
+                _ => EmitError::Device(format!("khaen-sound play rc={play_code} {play_detail}")),
             });
         }
         if let Some(error) = record_failed {

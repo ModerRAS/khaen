@@ -26,8 +26,8 @@ dev 命令（开发期工具，不用于用户环境；这些工具不随发布�
   khaen dev sound <子命令>  出声/测量工具入口：子命令名与参数与 khaen-sound 逐字一致
       gate                            问权限：现在能不能出声（0=允许 / 3=拒绝）
       inspect <WAV>                   看文件响多久、最长连续几秒（不播放）
-      play <WAV> [--device DEV] [--dry-run]
-      measure --wav <WAV> --out <DIR> --tag <NAME> [--lead] [--tail] [--gain-db] [--dry-run]
+      play <WAV> [--device DEV] [--dry-run] [--allow-loud]
+      measure --wav <WAV> --out <DIR> --tag <NAME> [--lead] [--tail] [--gain-db] [--dry-run] [--allow-loud]
       status|log|campaign|music|decay|banddecay|abkick|modelerr|music-ab|lab
                                       其余子命令（全部在 khaen 进程内执行，`khaen dev sound -h` 看用法）
   khaen dev analyze|cal-tools|render|measure|motu|rt-check
@@ -41,7 +41,9 @@ dev 命令（开发期工具，不用于用户环境；这些工具不随发布�
 
 退出码：
   0 成功    1 运行失败（连不上/契约不符/自检有失败项）    2 用法错误
-  3 出声闸门拒绝（dev sound gate）    4 未实现（占位命令或未迁移的 dev 工具）
+  3 策略闸门拒绝（时段/连续时长/配额；dev sound gate）
+  4 未实现（占位命令或未迁移的 dev 工具）
+  6 声压上限拒绝（dev sound measure/play 预测 SPL > 80 dB SPL；--allow-loud 可显式越权）
 
 环境变量：
   KHAEN_CONTROL_SOCKET / KHAEN_RT_SOCKET  rt-host 控制 socket（默认 /run/khaen/rt-host.sock）

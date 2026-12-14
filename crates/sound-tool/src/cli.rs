@@ -105,13 +105,15 @@ pub fn implements(sub: &str) -> bool {
 }
 
 /// 执行一次命令行，返回退出码（0 成功 / 1 运行失败 / 2 用法错误 / 3 闸门拒绝 /
-/// 4 预测声压超过用户上限）。
+/// 6 预测声压超过用户上限）。
 ///
-/// 3 与 4 分开（2026-12-14，T379）：3 = 时段 / 连续时长 / 日配额拒绝（等窗口或缩时长就行），
-/// 4 = 预测声压超过 80 dB SPL（只能降 `--gain-db`，或显式 `--allow-loud` 越权）。
+/// 3 与 6 分开（2026-12-14，T379/T379b）：3 = 时段 / 连续时长 / 日配额拒绝（等窗口或缩时长就行），
+/// 6 = 预测声压超过 80 dB SPL（只能降 `--gain-db`，或显式 `--allow-loud` 越权）。
 /// 脚本据此能分清「该等」还是「该改参数」，不必再靠人读输出。
 ///
-/// 0 / 1 / 2 / 3 与旧 `khaen-sound` bin 逐字一致；4 是 T379 新增的声压闸门。
+/// 0 / 1 / 2 / 3 与旧 `khaen-sound` bin 逐字一致；6 是 T379b 新增的声压闸门
+/// （不用 4：4 = 「未实现」，与「实现了但拒绝执行」语义相反；也不用 5：sound-lab 已占用）。
+/// 4 / 5 本工具从不返回。
 /// `khaen dev sound …` 需要的是 `i32`
 /// （CLI 的 `dispatch` 返回 `i32`），所以单独留这个入口，不强迫调用方再包一层。
 pub fn exit_code<I>(args: I) -> i32
@@ -126,7 +128,7 @@ pub fn run<I>(args: I) -> std::process::ExitCode
 where
     I: IntoIterator<Item = String>,
 {
-    // execute 的每条路径都只返回 0..=4；越界只可能是新代码写错，按用法错误收口。
+    // execute 的每条路径都只返回 0..=6；越界只可能是新代码写错，按用法错误收口。
     std::process::ExitCode::from(u8::try_from(exit_code(args)).unwrap_or(2))
 }
 
@@ -172,7 +174,7 @@ fn predict_spl(peak_dbfs: f64) -> f64 {
 ///    都漏了这个参数，靠人肉 `inspect` 才发现。
 ///
 /// 结论：MAX_PEAK_DBFS（−24 dBFS）只防削顶，**完全不防声压**；靠人记住 `--gain-db`
-/// 不可靠。所以把上限做进闸门：预测值超过就拒绝执行（退出码 4），唯一的越权方式是
+/// 不可靠。所以把上限做进闸门：预测值超过就拒绝执行（退出码 6），唯一的越权方式是
 /// 显式 `--allow-loud`，且必须留痕（stdout「用户显式越权」+ 审计行）。
 ///
 /// 口径与 [`predict_spl`] 完全一致（数字峰值 + `--gain-db` + CHAIN_GAIN_DB），
@@ -186,6 +188,22 @@ const SPL_CEILING_DB: f64 = 80.0;
 /// 可能落在 80.00000000000001。1e-9 dB 远小于任何可测量、可打印的量级，只吸收表示误差，
 /// 不放松判据：80.01 照样拒绝（见 `spl_ceiling_boundary_is_exactly_80`）。
 const SPL_EPS_DB: f64 = 1e-9;
+
+/// 声压上限拒绝的退出码：**6**。
+///
+/// 为什么是 6（2026-12-14 撞码裁决，T379b）：
+/// - **4** 不能用：`khaen` CLI 的 `EXIT_NOT_IMPLEMENTED = 4` 是契约级常量
+///   （`crates/cli/src/lib.rs`），上层（WebUI / daemon 的 unsupported 判定）看到 4 会理解成
+///   「这个 op 没实现」；而声压拒绝恰恰是「实现了但拒绝执行」，语义相反。
+/// - **5** 不能用：sound-lab 的 `lab bench` 预算不守、`lab stim --cancel` 夹断已经占了 5，
+///   同一套 CLI 家族里「5 = 预算/削顶违规」是既有惯例，再让 5 表示声压拒绝会让 `git grep 5` 失效。
+/// - **3** 不够：3 是时间窗 / 连续时长 / 日配额这类**策略**闸门（等一等或缩时长就行），
+///   6 是**声压安全**闸门（只能降增益或显式越权）。脚本要能分清「该等」还是「该改参数」。
+///
+/// 本 crate 自带一个同名常量、不写 `use khaen_cli::…`：依赖方向是 `khaen-cli → khaen-sound`，
+/// 反向依赖会成环。数值由 `crates/cli/src/lib.rs` 的 `EXIT_SPL_CEILING` 与之一一对应，
+/// 且那边用 `const assert` 在编译期钉死相等（`git grep EXIT_SPL_CEILING` 至少能看到定义、使用、docs）。
+pub const EXIT_SPL_CEILING: i32 = 6;
 
 /// 声压闸门的判定结果（纯数据，便于单测；没有设备、时间或全局状态）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -246,9 +264,9 @@ fn spl_refusal_text(
     )
 }
 
-/// 声压闸门拒绝：stderr 打印 + 写审计行，返回退出码 **4**。
+/// 声压闸门拒绝：stderr 打印 + 写审计行，返回退出码 **6**（[`EXIT_SPL_CEILING`]）。
 ///
-/// 4 与 [`deny`] 的 3 分开：3 是时段/时长/配额，4 是声压超上限。这个区分是脚本可读的，
+/// 6 与 [`deny`] 的 3 分开：3 是时段/时长/配额，6 是声压超上限。这个区分是脚本可读的，
 /// 也是事后审计里「这次是被声压闸门拦下的」的直接证据。
 fn deny_loud(action: &str, target: &str, msg: &str) -> i32 {
     let audit = Audit::from_env();
@@ -256,7 +274,7 @@ fn deny_loud(action: &str, target: &str, msg: &str) -> i32 {
     eprintln!("REFUSED  {msg}");
     eprintln!("         目标: {target}");
     eprintln!("         这不是时间窗问题：等多久都还是拒，只能降增益（或显式 --allow-loud）。");
-    4
+    EXIT_SPL_CEILING
 }
 
 /// 测量链的采样率（arecord/aplay 命令行里写死的那个）：48 kHz。
@@ -493,7 +511,7 @@ fn usage() {
   连续  单次播放最长连续有声 {:.0} 秒（按包络判定，不是文件时长）
   日额  每天累计 {:.0} 秒
   声压  预测麦克风峰值 ≤ {:.0} dB SPL（数字峰值 + --gain-db + 链路 {:.1} dB）；
-        超过即拒绝（退出码 4），只有显式 --allow-loud 能越权，且会写进输出与审计
+        超过即拒绝（退出码 6），只有显式 --allow-loud 能越权，且会写进输出与审计
 审计  $KHAEN_SOUND_AUDIT，默认 /var/lib/khaen-sound/audit.jsonl",
         gate::MAX_CONTINUOUS_S,
         gate::DAILY_BUDGET_S,
@@ -785,7 +803,7 @@ fn play_inner(args: &[String], now: i64) -> i32 {
             let _ = audit.append("play", path, &extra("overridden", "-", 0.0, &note));
         } else if dry {
             outln!("DRY-RUN 真的跑的话会被拒绝: {msg}");
-            return 4;
+            return EXIT_SPL_CEILING;
         } else {
             return deny_loud("play", path, &msg);
         }
@@ -977,7 +995,7 @@ fn measure_inner(args: &[String], now: i64) -> i32 {
     // ── 声压闸门（2026-12-14，T379）──────────────────────────────────────────
     // 事故：--gain-db 默认 0.0 + CHAIN_GAIN_DB 131.9 ⇒ −24.5 dBFS 文件预测 107.4 dB SPL，
     // 而两个 15:00 窗口脚本都漏了这个参数。判定放在 dry / 真跑分叉**之前**，
-    // 所以 --dry-run 与真跑给出的必然是同一个答案（退出码 4 / 放行）。
+    // 所以 --dry-run 与真跑给出的必然是同一个答案（退出码 6 / 放行）。
     let allow_loud = flag(args, "--allow-loud");
     let spl = spl_gate(gate_peak_db, gain_db);
     if !spl_within_ceiling(spl.predicted_spl) {
@@ -988,7 +1006,7 @@ fn measure_inner(args: &[String], now: i64) -> i32 {
             let _ = audit.append("measure", tag, &extra("overridden", "-", 0.0, &note));
         } else if dry {
             outln!("DRY-RUN 真的跑的话会被拒绝: {msg}");
-            return 4;
+            return EXIT_SPL_CEILING;
         } else {
             return deny_loud("measure", tag, &msg);
         }
@@ -2485,7 +2503,9 @@ mod tests {
         );
     }
 
-    /// 事故复现（真跑，不 `--dry-run`）：−24.5 dBFS + 默认/显式 0 dB ⇒ 退出码 4。
+    /// 事故复现（真跑，不 `--dry-run`）：−24.5 dBFS + 默认/显式 0 dB ⇒ 退出码 6。
+    ///
+    /// 也断言「不是 3、不是 4」：3 是时间窗/配额拒绝，4 是「未实现」——声压拒绝必须与两者区分开。
     ///
     /// 安全：声压闸门在 spawn arecord/aplay **之前**返回，所以这条用例不碰设备、不出声。
     #[test]
@@ -2499,9 +2519,11 @@ mod tests {
             let args = measure_args(&wav, &out, tail);
             let code = with_audit(&dir, || measure_inner(&args, in_window_epoch()));
             assert_eq!(
-                code, 4,
-                "预测 107.4 dB SPL 必须拒绝（退出码 4），参数 {tail:?} 实际 {code}"
+                code, EXIT_SPL_CEILING,
+                "预测 107.4 dB SPL 必须拒绝（退出码 6），参数 {tail:?} 实际 {code}"
             );
+            assert_ne!(code, 3, "不是时间窗/配额拒绝（3）");
+            assert_ne!(code, 4, "不是「未实现」（4）——声压拒绝是实现了但拒绝执行");
         }
         assert!(!out.exists(), "被拒绝时不该建输出目录：{}", out.display());
         let _ = std::fs::remove_dir_all(&dir);
@@ -2553,7 +2575,10 @@ mod tests {
         let real = measure_args(&wav, &out, &["--gain-db", "0"]);
         let dry_code = with_audit(&dir, || measure_inner(&dry, in_window_epoch()));
         let real_code = with_audit(&dir, || measure_inner(&real, in_window_epoch()));
-        assert_eq!(dry_code, 4, "干跑必须报「真跑会被拒」");
+        assert_eq!(
+            dry_code, EXIT_SPL_CEILING,
+            "干跑必须报「真跑会被拒」（退出码 6）"
+        );
         assert_eq!(real_code, dry_code, "干跑与真跑必须是同一个答案");
 
         // 合规文件（−52 dBFS ⇒ 79.9 dB SPL）：干跑 0。
@@ -2577,11 +2602,14 @@ mod tests {
         let loud_real = with_audit(&dir, || {
             play_inner(&play_args(&loud, &[]), in_window_epoch())
         });
-        assert_eq!(loud_real, 4, "107.4 dB SPL 必须拒绝（真跑也不许开 aplay）");
+        assert_eq!(
+            loud_real, EXIT_SPL_CEILING,
+            "107.4 dB SPL 必须拒绝（真跑也不许开 aplay；退出码 6）"
+        );
         let loud_dry = with_audit(&dir, || {
             play_inner(&play_args(&loud, &["--dry-run"]), in_window_epoch())
         });
-        assert_eq!(loud_dry, 4, "干跑必须给出同一判定");
+        assert_eq!(loud_dry, EXIT_SPL_CEILING, "干跑必须给出同一判定");
 
         let quiet = dir.join("quiet.wav");
         write_peak_wav(&quiet, -52.0); // 79.9 dB SPL

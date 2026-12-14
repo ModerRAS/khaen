@@ -116,8 +116,8 @@ khaen dev —— 开发期工具（开发期工具，不用于用户环境；不
 | `inspect <WAV>` | 看文件响多久、最长连续几秒（不播放、不过闸门） | `<WAV>` | 库实现：同一套包络 + SPL 预测（链路增益 131.9 dB，±5 dB） |
 | `status` | 看今日已用配额与时间窗 | 无 | 库实现：0 |
 | `log` | 读审计日志 | `[--since YYYY-MM-DD] [--last N]` | 库实现：0（还没有审计文件也 0，只说「还没有」） |
-| `play <WAV>` | 干跑 / 真出声 | `[--device DEV] [--dry-run]` | 库实现：`--dry-run` 不出声；真跑必须过闸门（0 播 / 3 拒），`aplay` 起不来或失败 = 1 |
-| `measure` | 播放 + 录音（测量） | `--wav <WAV> --out <DIR> --tag <NAME> [--lead 2.5] [--tail 3.5] [--gain-db 0] [--dry-run] [--device DEV] [--mic DEV]` | 库实现：先过闸门；真跑调 `arecord` + `aplay`（要设备与时段，本机 NOT_RUN） |
+| `play <WAV>` | 干跑 / 真出声 | `[--device DEV] [--dry-run] [--allow-loud]` | 库实现：`--dry-run` 不出声；真跑必须过闸门（0 播 / 3 策略拒 / **6 声压拒**），`--allow-loud` 显式越权并留痕，`aplay` 起不来或失败 = 1 |
+| `measure` | 播放 + 录音（测量） | `--wav <WAV> --out <DIR> --tag <NAME> [--lead 2.5] [--tail 3.5] [--gain-db 0] [--dry-run] [--device DEV] [--mic DEV] [--allow-loud]` | 库实现：先过闸门（含**声压上限 80 dB SPL**，预测超了退 6）；真跑调 `arecord` + `aplay`（要设备与时段，本机 NOT_RUN） |
 | `campaign` | 一次跑完整套方案：逐条 `measure` + 末尾 bench-compare | `[--wav-dir DIR] [--out DIR] [--schemes a,b,c] [--gain-db 0] [--pause 3] [--runsheet JSON]` | 库实现：缺方案文件逐条报错，有失败 = 2 |
 | `music` | 立体声音乐 → MIMO 五路 → 22 声道播放文件（只写文件） | `--in <立体声WAV> [--plants DIR] [--support on/off] [--start 0] [--dur 60] [--peak-dbfs -52] [--lookahead 100] [--out <WAV>] [--match-band-rms <dB>]` | 库实现：只写文件、不出声 |
 | `decay` | 录音的带内余振衰减（只读文件） | `--raw <录音.raw> [--at <秒>] [--lo 50] [--hi 200] [--target-db 30] [--profile]` | 库实现：只读 |
@@ -133,7 +133,24 @@ khaen dev —— 开发期工具（开发期工具，不用于用户环境；不
 > `--band 50 200`，但代码实际解析的是 `--lo` / `--hi`（`crates/sound-tool/src/cli.rs`，随搬迁原样保留）。
 > `khaen dev sound` 走同一份库代码，因此以**代码**为准。
 
-退出码与审计：`gate` 0=允许 / 3=拒绝；其余子命令沿用旧工具的退出码（0=成功、1=运行失败如 `aplay`/文件读写失败、2=用法错误、3=闸门拒绝）。
+退出码与审计：`gate` 0=允许 / 3=拒绝；其余子命令沿用旧工具的退出码（0=成功、1=运行失败如 `aplay`/文件读写失败、2=用法错误、3=策略闸门拒绝），
+外加 T379b 的 **6 = 声压上限拒绝**（`measure` / `play` 预测峰值超过 80 dB SPL）。
+
+**声压上限（2026-12-14，T379 / T379b）**：`measure` / `play`（含 `khaen dev sound` 的同一条库实现）
+在**打开设备之前**按 `predict_spl(峰值 + --gain-db)` 算预测麦克风峰值；超过 **80.0 dB SPL** 即拒绝执行、
+退出码 **6**，stderr 同时给出预测值、上限、把预测压回 80.0 所需的 `--gain-db`（例：`--gain-db -27.4`）
+与越权开关。为什么不是 3：3 是时段/时长/配额这类**策略**拒绝（等一等就行），6 是**声压安全**拒绝
+（只能降增益）；为什么不是 4：4 是「未实现」（上层据此判能力缺失），而声压拒绝是「实现了但拒绝执行」；
+为什么不是 5：sound-lab 的 `lab bench` 预算不守、`lab stim --cancel` 夹断已占用 5。
+口径与 `predict_spl` / `CHAIN_GAIN_DB = 131.9` 一致（±5 dB 不确定度），闸门按预测值判、不做事后修正；
+`measure` 优先用**测量段**峰值（`--segment` / 同目录 `stim.json`），推不出才退全文件峰值（只会更严）。
+`--dry-run` 与真跑走**同一处判定**：干跑说会被拒，真跑一定退 6。
+`--allow-loud` 是唯一越权口：stdout 打 `WARN 用户显式越权（--allow-loud）`，审计行写
+`"status":"overridden"` + `"note":"用户显式越权…"`；`play` 本身不做衰减，所以它的建议是「先按该增益重新渲染」。
+常量：`khaen_cli::EXIT_SPL_CEILING`（`crates/cli/src/lib.rs`）与
+`khaen_sound::cli::EXIT_SPL_CEILING`（`crates/sound-tool/src/cli.rs`）——依赖方向是
+`khaen-cli → khaen-sound`，所以库自带同名常量，CLI 侧用 `const assert` 在编译期钉死两者相等；
+`measure-tool` 用库常量做 `rc=6 → Denied(声压上限)` 的映射。
 所有尝试（允许或拒绝）都写审计日志（`KHAEN_SOUND_AUDIT`，默认 `/var/lib/khaen-sound/audit.jsonl`）——库路径照写，
 配额统计与 `khaen dev sound log` / `status` 读的就是这份文件。
 
@@ -288,10 +305,11 @@ daemon 的 measure-only report 也仍然是 `verdict: null`（它本来就不判
 | 0 | 成功 |
 | 1 | 运行失败（连不上控制通道、契约不符、自检有失败项） |
 | 2 | 用法错误（未知子命令、参数不认识、`volume set` 越界、`dev sound` 裸调用） |
-| 3 | 出声闸门拒绝（`khaen dev sound gate`，与 `khaen-sound gate` 一致） |
+| 3 | 策略闸门拒绝（`khaen dev sound gate`：时段 / 连续时长 / 日配额；与 `khaen-sound gate` 一致） |
+| 6 | **声压上限拒绝**（`khaen dev sound measure` / `play` 预测峰值 > 80 dB SPL；T379b。与 3 分开：3 等一等就行，6 只能降 `--gain-db` / 重新渲染，或显式 `--allow-loud` 越权） |
 | 4 | 未实现（产品占位命令、未迁移的 dev 工具；`dev sound` 只有「库不认识该子命令且找不到外部 `khaen-sound`」才会 4——17 个名字都已在库里实现） |
 
-`dev sound` 的退出码来自库实现（与旧 `khaen-sound` 逐字一致：0/1/2/3），CLI 原样返回、不改写；
+`dev sound` 的退出码来自库实现（0/1/2/3 与旧 `khaen-sound` 逐字一致；T379b 起多一个 **6 = 声压上限拒绝**），CLI 原样返回、不改写；
 只有退回外部二进制那条路（库不认识该子命令）才换成旧工具的退出码。
 
 隐藏子命令 `khaen measure-worker` 同样**不改写**退出码：原样返回 `khaen-measure` 的取值。

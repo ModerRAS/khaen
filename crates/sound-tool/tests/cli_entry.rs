@@ -141,8 +141,8 @@ fn every_known_subcommand_is_dispatched() {
         );
         let code = output.status.code().expect("子进程要有退出码");
         assert!(
-            (0..=4).contains(&code),
-            "{sub}: 退出码 {code} 不在 0..=4（0/1/2/3 旧口径 + 4 声压闸门）"
+            [0, 1, 2, 3, 6].contains(&code),
+            "{sub}: 退出码 {code} 不在 {{0,1,2,3,6}}（4 保留给「未实现」，5 未使用）"
         );
     }
 }
@@ -244,12 +244,12 @@ fn write_peak_wav(dir: &Path, peak_dbfs: f64) -> PathBuf {
     path
 }
 
-/// 声压闸门（2026-12-14，T379）：−24.5 dBFS + 默认增益 0 ⇒ 预测 107.4 dB SPL ⇒ 退出码 4。
+/// 声压闸门（2026-12-14，T379 / T379b）：−24.5 dBFS + 默认增益 0 ⇒ 预测 107.4 dB SPL ⇒ 退出码 6。
 ///
 /// 这条用例能在任何钟点跑：声压判定排在时间窗判定**之前**，而且拒绝发生在 spawn
 /// aplay/arecord 之前——既不出声，也不受「测试几点跑」影响（所以不用注入时钟也能断言退出码）。
 #[test]
-fn loud_file_is_refused_with_exit_code_4() {
+fn loud_file_is_refused_with_exit_code_6() {
     let dir = temp_dir("spl-denied");
     let wav = write_peak_wav(&dir, -24.5);
     let wavp = wav.to_str().expect("utf-8 path");
@@ -263,8 +263,12 @@ fn loud_file_is_refused_with_exit_code_4() {
         let output = run(&args);
         assert_eq!(
             output.status.code(),
-            Some(4),
-            "声压 107.4 dB SPL 必须退出 4（参数 {extra:?}）"
+            Some(khaen_sound::cli::EXIT_SPL_CEILING),
+            "声压 107.4 dB SPL 必须退出 6（参数 {extra:?}）"
+        );
+        assert!(
+            [3, 4].iter().all(|c| output.status.code() != Some(*c)),
+            "不能与 3（策略拒绝）或 4（未实现）混码"
         );
         let stderr = text(&output.stderr);
         for needle in ["107.4", "80.0", "--gain-db -27.4", "--allow-loud"] {
@@ -275,7 +279,11 @@ fn loud_file_is_refused_with_exit_code_4() {
 
     // play 与 khaen dev sound play 走同一条实现：同样拒绝。
     let play = run(&["play", wavp]);
-    assert_eq!(play.status.code(), Some(4), "play 也必须拒绝");
+    assert_eq!(
+        play.status.code(),
+        Some(khaen_sound::cli::EXIT_SPL_CEILING),
+        "play 也必须拒绝（退出码 6）"
+    );
     let stderr = text(&play.stderr);
     assert!(
         stderr.contains("107.4") && stderr.contains("--allow-loud"),
@@ -284,7 +292,7 @@ fn loud_file_is_refused_with_exit_code_4() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `--allow-loud`：越权时输出必须写明「用户显式越权」，且声压判据不再拦（退出码不再是 4）。
+/// `--allow-loud`：越权时输出必须写明「用户显式越权」，且声压判据不再拦（退出码不再是 6）。
 ///
 /// 干跑跑：真的越权播放要出声，本机 NOT_RUN；这里的断言只覆盖「闸门放行 + 留痕」。
 #[test]
@@ -308,7 +316,7 @@ fn allow_loud_is_reported_as_an_explicit_override() {
     );
     assert_ne!(
         output.status.code(),
-        Some(4),
+        Some(khaen_sound::cli::EXIT_SPL_CEILING),
         "allow-loud 之后不该再被声压闸门拒"
     );
     match output.status.code() {
