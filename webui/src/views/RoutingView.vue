@@ -730,6 +730,21 @@ const linkEditorReadback = computed(() => {
   return out + ' · ' + text
 })
 
+/** 手机编辑面板要显示的当前滤波（草稿优先，与桌面抽屉同一来源）。 */
+const linkEditorFilter = computed<CellFilter | null>(() => {
+  const target = linkEditor.value
+  return target === null ? null : cellFilter(target.input, target.output)
+})
+
+/** 手机编辑面板要沿用的「上次填过、开关关掉」字段。 */
+const linkEditorCachedFilter = computed<FilterDraftSnapshot | null>(() => {
+  const target = linkEditor.value
+  return target === null ? null : filterDraftCache.value.get(cellKey(target.input, target.output)) ?? null
+})
+
+/** 频率上限用计划采样率；拿不到就给 null（不编数）。 */
+const planRate = computed<number | null>(() => statusState.data?.format.plan_rate ?? null)
+
 function openLinkEditor(payload: { input: string; output: string }): void {
   if (readonly.value) return
   linkEditor.value = { input: payload.input, output: payload.output }
@@ -739,15 +754,29 @@ function closeLinkEditor(): void {
   linkEditor.value = null
 }
 
-/** 编辑面板保存：只写本地草稿（进「变更清单」），点「提交」才下发。 */
-function saveLink(payload: { gainDb: number; connected: boolean }): void {
+/**
+ * 编辑面板保存：只写本地草稿（进「变更清单」），点「提交」才下发。
+ *
+ * 2026-12-14：手机这条编辑面板补了「高低切」，filter 与桌面抽屉同一份 payload 语义
+ * （开关关 = filter:null，filtersDraftCache 保留已填字段，下次打开还在）。
+ */
+function saveLink(payload: {
+  gainDb: number
+  connected: boolean
+  filter: CellFilter | null
+  filterSnapshot: FilterDraftSnapshot
+}): void {
   const target = linkEditor.value
   if (target === null) return
+  const next = new Map(filterDraftCache.value)
+  next.set(cellKey(target.input, target.output), payload.filterSnapshot)
+  filterDraftCache.value = next
   markDraft({
     in_channel: target.input,
     out_channel: target.output,
     gain_db: clamp(payload.gainDb),
-    connected: payload.connected
+    connected: payload.connected,
+    filter: payload.filter
   })
   linkEditor.value = null
 }
@@ -1698,6 +1727,9 @@ onBeforeUnmount(() => {
       :readback-text="linkEditorReadback"
       :gain-db="linkEditorGain"
       :connected="linkEditorConnected"
+      :filter="linkEditorFilter"
+      :cached-filter="linkEditorCachedFilter"
+      :plan-rate="planRate"
       @close="closeLinkEditor"
       @save="saveLink"
     />

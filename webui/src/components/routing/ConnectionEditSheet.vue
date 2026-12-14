@@ -12,6 +12,17 @@ import { useI18n } from 'vue-i18n'
 import Sheet from '@/components/Sheet.vue'
 import { formatNumericText } from '@/lib/numericDraft'
 import { readGainDraft } from '@/lib/controlDrafts'
+import type { RoutingFilter } from '@/api/routingMatrix'
+import {
+  FILTER_ALGOS,
+  buildFilterPayload,
+  filterDraftFrom,
+  filterDraftSnapshot,
+  withFilterEnabled,
+  type FilterDraftError,
+  type FilterDraftSnapshot,
+  type FilterDraftState
+} from './filterDraft'
 
 const props = defineProps<{
   title: string
@@ -21,11 +32,24 @@ const props = defineProps<{
   gainDb: number
   /** 当前显示是否连接。 */
   connected: boolean
+  /** 该交点当前滤波（daemon 回读或本地草稿）；null = 不启用。 */
+  filter: RoutingFilter | null
+  /** 上次填过、开关关掉后要保留的字段（与桌面抽屉同一份缓存语义）。 */
+  cachedFilter: FilterDraftSnapshot | null
+  /** 计划采样率：频率上限校验用；null = 未知（不做上限判断，不编数）。 */
+  planRate: number | null
 }>()
 
 const emit = defineEmits<{
   (event: 'close'): void
-  (event: 'save', payload: { gainDb: number; connected: boolean }): void
+  (event: 'save', payload: {
+    gainDb: number
+    connected: boolean
+    /** 已校验的滤波（开关关 = null）；校验不过时不会发 save。 */
+    filter: RoutingFilter | null
+    /** 开关关掉后要保留的字段（父组件按格缓存，下次打开还在）。 */
+    filterSnapshot: FilterDraftSnapshot
+  }): void
 }>()
 
 const { t } = useI18n({ useScope: 'global' })
@@ -82,6 +106,48 @@ function onNumber(event: Event): void {
 }
 
 const canSave = computed(() => gainStatus.value !== 'invalid')
+
+/* ---------------------------------------------------------------- 高低切（滤波）
+ * 2026-12-14 用户反馈「高低切没了」：手机这条路（列表编辑器 → 本面板）当初只做了增益与断开，
+ * 桌面矩阵的底部抽屉有「启用滤波 + 低切/高切 + 频率 + 算法 + 抽头」，手机上却无法设置 —
+ * 同一个功能两条路，正是这类缺陷的来源。这里补齐，语义直接复用 filterDraft.ts（同一份纯逻辑），
+ * 开关关 = 写 filter:null 但保留已填字段（用户明确不要「留空=不启用」的隐式约定）。
+ */
+const draft = ref<FilterDraftState>(filterDraftFrom(props.filter, props.cachedFilter))
+/** 只在按下保存时校验；输入过程中不打扰（与桌面抽屉一致）。 */
+const filterError = ref<string | null>(null)
+
+function filterErrorText(error: FilterDraftError): string {
+  if (error === 'hz_required') return t('routingV2.filterHzRequired')
+  if (error === 'taps_invalid') return t('routingV2.draftTapsInvalid')
+  if (error === 'hz_too_high') {
+    const limit = props.planRate === null ? '' : String(props.planRate / 2)
+    return t('routingV2.filterHzTooHigh', { limit })
+  }
+  return t('routingV2.filterInvalidNumber')
+}
+
+function onFilterToggle(event: Event): void {
+  const target = event.target
+  if (!(target instanceof HTMLInputElement)) return
+  draft.value = withFilterEnabled(draft.value, target.checked)
+  filterError.value = null
+}
+
+function submit(connected: boolean): void {
+  const result = buildFilterPayload(draft.value, props.planRate)
+  if (!result.ok) {
+    filterError.value = filterErrorText(result.error ?? 'hz_invalid')
+    return
+  }
+  filterError.value = null
+  emit('save', {
+    gainDb: clampGain(gain.value),
+    connected,
+    filter: result.filter,
+    filterSnapshot: filterDraftSnapshot(draft.value)
+  })
+}
 </script>
 
 <template>
@@ -124,13 +190,71 @@ const canSave = computed(() => gainStatus.value !== 'invalid')
       {{ gainNotice }}
     </p>
 
+    <!-- 高低切：手机也要能设（2026-12-14 用户反馈）；语义与桌面抽屉同一份 filterDraft.ts。 -->
+    <p class="edit-divider">{{ t('routingV2.sheetFilter') }}</p>
+    <label class="edit-field edit-switch">
+      <span>{{ t('routingV2.filterEnabled') }}</span>
+      <input
+        :checked="draft.enabled"
+        type="checkbox"
+        role="switch"
+        :aria-checked="draft.enabled ? 'true' : 'false'"
+        :aria-label="t('routingV2.filterEnabled')"
+        data-testid="edit-filter-enabled"
+        @change="onFilterToggle"
+      />
+    </label>
+    <p v-if="!draft.enabled" class="k-small k-dim edit-hint">{{ t('routingV2.filterDisabledHint') }}</p>
+
+    <label class="edit-field">
+      <span>{{ t('routingV2.filterKind') }}</span>
+      <select v-model="draft.kind" :disabled="!draft.enabled" data-testid="edit-filter-kind">
+        <option value="low_cut">{{ t('routingV2.lowCut') }}</option>
+        <option value="high_cut">{{ t('routingV2.highCut') }}</option>
+      </select>
+    </label>
+    <label class="edit-field">
+      <span>{{ t('routingV2.freqHz') }}</span>
+      <input
+        v-model="draft.hzText"
+        type="text"
+        inputmode="decimal"
+        autocomplete="off"
+        placeholder="Hz"
+        :disabled="!draft.enabled"
+        data-testid="edit-filter-hz"
+        @input="filterError = null"
+      />
+    </label>
+    <label class="edit-field">
+      <span>{{ t('routingV2.filterAlgo') }}</span>
+      <select v-model="draft.algo" :disabled="!draft.enabled" data-testid="edit-filter-algo">
+        <option v-for="algo in FILTER_ALGOS" :key="algo" :value="algo">{{ algo }}</option>
+      </select>
+    </label>
+    <label v-if="draft.algo === 'FIR'" class="edit-field">
+      <span>{{ t('routingV2.filterTaps') }}</span>
+      <input
+        v-model="draft.tapsText"
+        type="text"
+        inputmode="numeric"
+        autocomplete="off"
+        :disabled="!draft.enabled"
+        data-testid="edit-filter-taps"
+        @input="filterError = null"
+      />
+    </label>
+    <p v-if="filterError !== null" class="edit-notice" role="alert" data-testid="edit-filter-error">
+      {{ filterError }}
+    </p>
+
     <template #actions>
       <button
         class="k-btn ghost"
         type="button"
         :disabled="!canSave"
         data-testid="edit-disconnect"
-        @click="emit('save', { gainDb: clampGain(gain), connected: false })"
+        @click="submit(false)"
       >
         {{ t('routingV2.mobileDisconnect') }}
       </button>
@@ -139,7 +263,7 @@ const canSave = computed(() => gainStatus.value !== 'invalid')
         type="button"
         :disabled="!canSave"
         data-testid="edit-save"
-        @click="emit('save', { gainDb: clampGain(gain), connected: true })"
+        @click="submit(true)"
       >
         {{ t('routingV2.mobileSave') }}
       </button>
@@ -179,6 +303,36 @@ const canSave = computed(() => gainStatus.value !== 'invalid')
 .gain-number--bad {
   border-color: var(--khaen-danger);
   color: var(--khaen-danger);
+}
+
+.edit-divider {
+  margin: 4px 0 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--khaen-border);
+  font-size: var(--khaen-font-aux);
+  color: var(--khaen-text-secondary);
+}
+
+.edit-switch {
+  min-height: 44px;
+}
+
+.edit-hint {
+  margin: 0;
+}
+
+.edit-field input:not([type='range']),
+.edit-field select {
+  min-width: 0;
+  max-width: 160px;
+  height: 44px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--khaen-border-strong);
+  background: var(--khaen-bg);
+  color: var(--khaen-text);
+  font-family: var(--khaen-font-mono);
+  text-align: right;
 }
 
 .edit-notice {
