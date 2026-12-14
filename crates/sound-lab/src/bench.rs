@@ -1606,10 +1606,13 @@ fn write_runsheet(
             sweep_s
         ));
     }
-    md.push_str("\n## 录音命名（bench-compare 靠它匹配）\n\n");
+    md.push_str("`\n## 录音命名（bench-compare 靠它匹配）\n\n");
     md.push_str("把每步的录音放进**同一个单独目录**，文件名里包含方案 id 即可：\n\n");
     md.push_str("`<scheme>.raw`（推荐，设备原生）或 `<scheme>.wav` / `<scheme>.f64`；\n");
     md.push_str("也可以带前缀后缀，例如 `20261214_joint-pl-100_umik.raw`。\n\n");
+    md.push_str("**同一方案要重复测（D-56：≥3 次交替）时按序号命名**：`<scheme>_<i>.<ext>`（i 从 1 起，允许不连续），\n");
+    md.push_str("bench-compare 会按序号 i 配对，只有 |Δ均值| > 2×合并标准差 才判「显著」，否则「无法判定（n 不足/噪声）」。\n");
+    md.push_str("序号必须在主干末尾，带 umik 的写法是 `<scheme>_umik_<i>`；单次命名仍然支持（视为 N=1，判不了显著）。\n\n");
     md.push_str("然后：`khaen-sound lab bench-compare --runsheet <本目录>/runsheet.json --dir <录音目录>`\n");
     md.push_str("\n## 完成后\n\n");
     md.push_str(
@@ -1710,19 +1713,53 @@ pub fn analyze_recording(
     Ok((resp, edt_s, 20.0 * mic_peak.max(1e-300).log10()))
 }
 
-/// 在目录里找某方案的录音：按 .wav / .raw / .f64 顺序找第一个存在的。
+/// 拆出重复录音的尾部序号：`<主干>_<i>` → `(i, 主干)`。
 ///
-/// 设备侧 `khaen-sound measure` 产出的是 `.raw`（UMIK S24_3LE），不是 .wav；
-/// 只认 .wav 会让窗口里的对比指令直接读不到文件。
-fn find_recording(dir: &Path, scheme: &str) -> Option<PathBuf> {
+/// 序号 0 = 单次命名（`<scheme>.wav`、`<scheme>_umik.raw` 都记 0）；`i >= 1` 才是
+/// 「第 i 次重复」（T385 / D-56 要求同一方案重复 ≥3 次交替测量）。序号必须在**主干末尾**，
+/// 所以带后缀的写法是 `<scheme>_umik_<i>`，不是 `<scheme>_<i>_umik`。
+fn split_repeat_index(stem: &str) -> (usize, &str) {
+    let Some(pos) = stem.rfind('_') else {
+        return (0, stem);
+    };
+    let tail = &stem[pos + 1..];
+    if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+        return (0, stem);
+    }
+    match tail.parse::<usize>() {
+        Ok(i) => (i, &stem[..pos]),
+        // 数字长到溢出：当单次命名，别把它错认成「第 100000000000000000000 次」。
+        Err(_) => (0, stem),
+    }
+}
+
+/// 目录里的一个候选录音。
+struct Cand {
+    /// 名字匹配度：0=主干正好是方案名；1=含 umik（measure 的麦克风产物）且含方案名；2=只含方案名。
+    rank: u8,
+    /// 扩展名偏好：.wav < .raw < .f64（与 2026-12 的既有顺序一致）。
+    ext: u8,
+    /// 重复序号：0=单次命名，i>=1=第 i 次重复。
+    index: usize,
+    path: PathBuf,
+}
+
+/// 扫目录里的候选录音，按 (匹配度, 扩展名, 路径) 排好序。
+///
+/// 匹配度沿用 2026-12 的既有口径（逐字保留——窗口脚本与真机录音命名都按它对齐）：
+/// 0 = 主干正好是方案名；1 = 含 umik 且含方案名；2 = 只含方案名。
+///
+/// 必须排除 `_motu`：measure 会同时写 `<tag>_motu.raw`（22 声道输出），当录音读进来会得到
+/// 完全错误的结果，而 'm' < 'u' 的字典序会让它排在前面——静默出错，宁可不给也不能给错。
+///
+/// 重复录音（T385）走同一套匹配，只是额外的尾部序号被拆出来，供「按 i 配对」使用。
+fn scan_recordings(dir: &Path, scheme: &str) -> Vec<Cand> {
     const EXTS: [&str; 3] = ["wav", "raw", "f64"];
-    // 优先级：(名字匹配度, 扩展名偏好)，越小越优先。
-    // 名字匹配度：0=文件名正好是方案名；1=含 umik（measure 的麦克风产物）；2=含方案名。
-    // 必须排除 _motu：measure 会同时写 <tag>_motu.raw（22 声道输出），
-    // 当录音读进来会得到完全错误的结果，而 'm' < 'u' 的字典序会让它排在前面——
-    // 这是会静默出错的一类 bug，宁可不给也不能给错。
-    let mut cands: Vec<(u8, u8, PathBuf)> = Vec::new();
-    for e in std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Cand> = Vec::new();
+    for e in rd.filter_map(|e| e.ok()) {
         let p = e.path();
         let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
@@ -1739,23 +1776,56 @@ fn find_recording(dir: &Path, scheme: &str) -> Option<PathBuf> {
         let Some(ext_rank) = EXTS.iter().position(|x| *x == ext) else {
             continue;
         };
-        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let (index, base) = split_repeat_index(stem);
+        let base_lower = base.to_ascii_lowercase();
         // 注意：umik 也必须同时包含方案名，否则一个方案的录音会被所有方案共用。
-        let rank = if stem.eq_ignore_ascii_case(scheme) {
+        let rank = if base.eq_ignore_ascii_case(scheme) {
             0u8
-        } else if lower.contains("umik") && lower.contains(scheme) {
+        } else if base_lower.contains("umik") && base_lower.contains(scheme) {
             1
-        } else if lower.contains(scheme) {
+        } else if base_lower.contains(scheme) {
             2
         } else {
             continue;
         };
-        cands.push((rank, ext_rank as u8, p));
+        out.push(Cand {
+            rank,
+            ext: ext_rank as u8,
+            index,
+            path: p,
+        });
     }
-    cands.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| a.2.cmp(&b.2)));
-    cands.into_iter().next().map(|t| t.2)
+    out.sort_by(|a, b| {
+        (a.rank, a.ext)
+            .cmp(&(b.rank, b.ext))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    out
 }
 
+/// 一个方案要读的录音：`(重复序号, 文件)`，按序号升序；序号 0 = 单次命名。
+///
+/// 既有 `<scheme>_<i>`（i>=1）又有 `<scheme>.wav` / `<scheme>_umik.raw` 时**以重复命名为准**：
+/// 单次文件多半是上一轮的残留，混进均值会把 n 与 sd 一起带偏（它不在同一批交替测量里）。
+/// 序号允许不连续（只录到 _1/_3 也认），这是为了「缺一次不整体失败」，缺哪个由调用方写进备注。
+fn pick_recordings(dir: &Path, scheme: &str) -> Vec<(usize, PathBuf)> {
+    let mut picked: Vec<(usize, PathBuf)> = Vec::new();
+    for c in scan_recordings(dir, scheme) {
+        // scan 已按 (匹配度, 扩展名, 路径) 排好，第一个命中的就是该序号的最优文件。
+        if picked.iter().any(|(i, _)| *i == c.index) {
+            continue;
+        }
+        picked.push((c.index, c.path));
+    }
+    if picked.iter().any(|(i, _)| *i >= 1) {
+        picked.retain(|(i, _)| *i >= 1);
+    }
+    picked.sort_by_key(|(i, _)| *i);
+    picked
+}
 /// 某个方案是否只找到了 MOTU 输出（22 声道）而没有麦克风录音。
 /// 用于给出准确原因，而不是笼统地说「缺录音」。
 fn only_motu_files(dir: &Path, scheme: &str) -> bool {
@@ -1782,23 +1852,997 @@ fn only_motu_files(dir: &Path, scheme: &str) -> bool {
     has_motu && !has_mic
 }
 
+// ---------------------------------------------------------------- 重复测量统计（T385，D-56）
+
+/// 显著性系数：只有 `|Δ均值| > SIGMA_FACTOR × 合并标准差` 才判「显著」（D-56 口径）。
+pub const SIGMA_FACTOR: f64 = 2.0;
+
+/// 判「显著」所需的最少配对样本数。
+///
+/// 为什么是 3：n=2 时差值只有 1 个自由度，两个碰巧接近的差值就能把 sd 压到很小、
+/// 造出假显著；而 D-56 要求的正是「重复 ≥3 次交替测量」。
+/// n < 3 一律判「无法判定（n 不足）」——不猜、不插值、不拿单次测量下结论。
+pub const MIN_PAIRS_FOR_SIGNIFICANCE: usize = 3;
+
+/// 判定结论：JSON 里写 `significant` / `inconclusive`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Significant,
+    Inconclusive,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Significant => "significant",
+            Verdict::Inconclusive => "inconclusive",
+        }
+    }
+
+    /// 中文短标签（控制台 / 表格）。
+    pub fn short(self) -> &'static str {
+        match self {
+            Verdict::Significant => "显著",
+            Verdict::Inconclusive => "无法判定",
+        }
+    }
+}
+
+/// JSON 数值：非有限值（NaN / Inf）一律写 `null`。
+///
+/// serde_json 承载不了 NaN/Inf（序列化会 panic），所以所有统计量出口都必须过这里。
+fn num_json(v: f64) -> Value {
+    if v.is_finite() {
+        Value::from(v)
+    } else {
+        Value::Null
+    }
+}
+
+/// 一组重复测量的均值与样本标准差（n−1 分母）。
+///
+/// n=1 时 sd **无定义 → None**，绝不写 0：0 会被读成「噪声为零」，而 2026-12-14 的错误结论
+/// 正是一次测量被当成了「差异就是信号」（那条录音 SNR 只有 16 dB，见 D-56）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stats {
+    pub n: usize,
+    pub mean: f64,
+    pub sd: Option<f64>,
+}
+
+impl Stats {
+    pub fn of(v: &[f64]) -> Stats {
+        let n = v.len();
+        if n == 0 {
+            return Stats {
+                n: 0,
+                mean: f64::NAN,
+                sd: None,
+            };
+        }
+        let mean = v.iter().sum::<f64>() / n as f64;
+        let sd = if n >= 2 {
+            let ss: f64 = v.iter().map(|x| (x - mean) * (x - mean)).sum();
+            Some((ss / (n as f64 - 1.0)).sqrt())
+        } else {
+            None
+        };
+        Stats { n, mean, sd }
+    }
+
+    /// JSON：`{n, mean, sd}`；n=0（没配对上）或非有限值写 null。
+    fn json(&self) -> Value {
+        json!({
+            "n": self.n,
+            "mean": num_json(self.mean),
+            "sd": num_json(self.sd.unwrap_or(f64::NAN)),
+        })
+    }
+
+    /// `均值 ± sd`（sd 无定义时写 `—`，n 列会同时显示 1，说明为什么）。
+    fn mean_sd(&self, prec: usize) -> String {
+        let m = if self.n > 0 && self.mean.is_finite() {
+            format!("{:.*}", prec, self.mean)
+        } else {
+            "—".to_string()
+        };
+        match self.sd {
+            Some(sd) if sd.is_finite() => format!("{m} ± {:.*}", prec, sd),
+            _ => format!("{m} ± —"),
+        }
+    }
+
+    /// 带符号的 `Δ均值 ± sd`（配对差用）。
+    fn mean_sd_signed(&self, prec: usize) -> String {
+        let m = if self.n > 0 && self.mean.is_finite() {
+            format!("{:+.*}", prec, self.mean)
+        } else {
+            "—".to_string()
+        };
+        match self.sd {
+            Some(sd) if sd.is_finite() => format!("{m} ± {:.*}", prec, sd),
+            _ => format!("{m} ± —"),
+        }
+    }
+}
+
+/// 一次配对差的判定结果（判据见 [`judge`]）。
+#[derive(Clone, Debug)]
+pub struct Judged {
+    pub stats: Stats,
+    pub verdict: Verdict,
+    pub reason: String,
+}
+
+/// 判据（D-56；报告、表注、compare.json 的 `criterion` 段写的是同一段口径，不许含糊）：
+///
+/// > 只有当 `|Δ均值| > 2 × 合并标准差` 时才判「显著」；否则判「无法判定（n 不足 / 噪声）」。
+///
+/// * **合并标准差** = 配对差 `d_i = A_i − B_i` 的样本标准差（n−1 分母）。它同时包含两个方案
+///   各自的重复噪声和它们之间的相关性：同一天、同一房间、同一位置的漂移在配对后相消，
+///   所以它才是「这个差值能不能复现」的直接估计。
+/// * **配对**：只按重复序号 i 配对（`<scheme>_<i>` 的 i），绝不跨序号混算——跨序号会把房间
+///   漂移算进方案差异里，那正是 2026-12-14 的错法。
+/// * **n < 3** 一律无法判定：≤1 个自由度估出来的 sd 不可信。
+fn judge(deltas: &[f64]) -> Judged {
+    let stats = Stats::of(deltas);
+    if stats.n < MIN_PAIRS_FOR_SIGNIFICANCE {
+        return Judged {
+            stats,
+            verdict: Verdict::Inconclusive,
+            reason: format!(
+                "无法判定（n 不足：配对样本 {} < {}）",
+                stats.n, MIN_PAIRS_FOR_SIGNIFICANCE
+            ),
+        };
+    }
+    let Some(sd) = stats.sd else {
+        return Judged {
+            stats,
+            verdict: Verdict::Inconclusive,
+            reason: "无法判定（n 不足：标准差不成立）".to_string(),
+        };
+    };
+    if !stats.mean.is_finite() || !sd.is_finite() {
+        return Judged {
+            stats,
+            verdict: Verdict::Inconclusive,
+            reason: "无法判定（数据里有非有限值）".to_string(),
+        };
+    }
+    let thr = SIGMA_FACTOR * sd;
+    if stats.mean.abs() > thr {
+        Judged {
+            stats,
+            verdict: Verdict::Significant,
+            reason: format!(
+                "显著：|Δ均值| {:.2} > {:.0}×sd {:.2}（n={}）",
+                stats.mean.abs(),
+                SIGMA_FACTOR,
+                sd,
+                stats.n
+            ),
+        }
+    } else {
+        Judged {
+            stats,
+            verdict: Verdict::Inconclusive,
+            reason: format!(
+                "无法判定（噪声）：|Δ均值| {:.2} ≤ {:.0}×sd {:.2}（n={}）",
+                stats.mean.abs(),
+                SIGMA_FACTOR,
+                sd,
+                stats.n
+            ),
+        }
+    }
+}
+
+/// 按重复序号配对两组样本：只取两边都有的序号，返回 `(配对序号, 差值)`。
+///
+/// 配对而不是「两组均值相减」，就是为了让同一时刻、同一房间的漂移在两个方案里相消。
+fn pair_by_index(a: &[(usize, f64)], b: &[(usize, f64)]) -> (Vec<usize>, Vec<f64>) {
+    let mut indices = Vec::new();
+    let mut deltas = Vec::new();
+    for (ia, va) in a {
+        if let Some((_, vb)) = b.iter().find(|(ib, _)| ib == ia) {
+            indices.push(*ia);
+            deltas.push(va - vb);
+        }
+    }
+    (indices, deltas)
+}
+
+/// 两个方案之间的配对差（`A − B`）。EDC50 用 dB、EDT 用 ms，单位由调用方给定。
+#[derive(Clone, Debug)]
+pub struct PairedDelta {
+    pub a: String,
+    pub b: String,
+    pub indices: Vec<usize>,
+    pub judged: Judged,
+}
+
+impl PairedDelta {
+    fn of(a: &str, av: &[(usize, f64)], b: &str, bv: &[(usize, f64)]) -> PairedDelta {
+        let (indices, deltas) = pair_by_index(av, bv);
+        let mut judged = judge(&deltas);
+        if indices.is_empty() {
+            judged.reason = "无法判定（没有共同重复序号：单次录音与重复录音不能配对）".to_string();
+        }
+        PairedDelta {
+            a: a.to_string(),
+            b: b.to_string(),
+            indices,
+            judged,
+        }
+    }
+
+    fn json(&self, unit: &str) -> Value {
+        let st = self.judged.stats;
+        json!({
+            "a": self.a,
+            "b": self.b,
+            "unit": unit,
+            "n": st.n,
+            "mean": num_json(st.mean),
+            "sd": num_json(st.sd.unwrap_or(f64::NAN)),
+            "indices": self.indices,
+            "verdict": self.judged.verdict.as_str(),
+            "reason": self.judged.reason,
+        })
+    }
+}
+
 fn compare_usage() -> String {
     [
         "khaen-sound lab bench-compare [--runsheet <json>] [--dir <录音目录>]",
         "",
-        "  读 lab bench 产出的 runsheet.json，逐方案读同名录音 <scheme>.wav，",
-        "  给出 预测 / 实测 / 差 三列；缺录音的步骤标 NOT_RUN。",
+        "  读 lab bench 产出的 runsheet.json，逐方案读同名录音，给出 预测 / 实测 / 配对差；",
+        "  缺录音的步骤标 NOT_RUN（不是通过），不因为某个重复次数缺失就整体失败。",
+        "",
+        "  重复测量（T385，D-56）：同一方案录了多次时按序号命名 <scheme>_<i>.<ext>",
+        "  （i 从 1 起，允许不连续），工具按序号 i 配对后再判显著；原有的单次命名",
+        "  <scheme>.wav / <scheme>_umik.raw 继续支持（视为 N=1）。序号必须在主干末尾：",
+        "  带 umik 后缀的写法是 <scheme>_umik_<i>。",
+        "",
+        "  判据：只有当 |Δ均值| > 2×合并标准差 时才判「显著」，否则「无法判定（n 不足/噪声）」。",
+        "  合并标准差 = 配对差 d_i = A_i − B_i 的样本标准差（n−1 分母）；配对样本 <3 一律无法判定。",
+        "  单次测量（N=1）永远判不了显著——2026-12-14 的 0.87 dB 结论就是这么错出来的",
+        "  （那条录音 SNR 只有 16 dB；见 HANDOFF/20261127-khaen-requirements-alignment/DECISIONS.md D-56）。",
         "",
         "  录音必须与 bench 的扫频一致：一整段 25 s 对数扫频，五路同播。",
         "  支持 <scheme>.wav / .raw（UMIK S24_3LE）/ .f64，按这个顺序找。",
         "  measure 的 <tag>_motu.raw 是 22 声道输出，会被排除：拿它当录音得到的是错数。",
         "",
-        "  录音太短（扣掉扫频后不足一个评价窗）会**拒绝出数**并标 REJECTED：",
-        "  补零会让尾部看起来消失，EDC 假性偏好，宁可拒绝也不给错数。",
+        "  录音太短（扣掉扫频后不足一个评价窗）会**拒绝出数**：单个重复被拒只记备注，",
+        "  全部被拒才标 REJECTED（补零会让尾部看起来消失，EDC 假性偏好，宁可拒绝也不给错数）。",
         "",
-        "  退出码：0=每一步都测到；6=一条都没测到；7=只测到一部分（含被拒）。",
+        "  输出：<录音目录>/compare.json（含 n / mean / sd / paired_delta / verdict）与 compare.md。",
+        "",
+        "  退出码：0=每一步都测到；6=一条都没测到（含录音目录不存在）；7=只测到一部分（含被拒）。",
     ]
     .join("\n")
+}
+
+// ---------------------------------------------------------------- 对比行 / 报告
+
+/// 一条录音的实测指标（反卷积 + 评价之后）。
+struct SampleMetrics {
+    resp: Resp,
+    edt_s: f64,
+    mic_peak_dbfs: f64,
+}
+
+/// 读一条录音并算指标（真实路径）。测试注入假实现，免得为了验证统计再跑一遍 25 s 扫频。
+fn analyze_file(
+    path: &Path,
+    sweep: &[f64],
+    p: &LabParams,
+    peak_ref: usize,
+) -> Result<SampleMetrics> {
+    let mic = io::read_audio(path).with_context(|| format!("读录音 {}", path.display()))?;
+    let (resp, edt_s, mic_peak_dbfs) = analyze_recording(&mic, sweep, p, peak_ref)?;
+    Ok(SampleMetrics {
+        resp,
+        edt_s,
+        mic_peak_dbfs,
+    })
+}
+
+/// 注入点：`(录音路径, 对齐峰位) → 指标`。生产路径是 [`analyze_file`]，测试给合成数值。
+type Analyzer<'a> = dyn Fn(&Path, usize) -> Result<SampleMetrics> + 'a;
+
+/// 一次重复录音的实测结果。
+struct Sample {
+    /// 重复序号：0=单次命名，i>=1=第 i 次重复。
+    index: usize,
+    file: PathBuf,
+    m: SampleMetrics,
+}
+
+/// 显示用的文件名（没名字就退回全路径）。
+fn file_label(p: &Path) -> String {
+    p.file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| p.display().to_string())
+}
+
+/// 一个步骤（方案）的对比行。
+struct CompareRow {
+    scheme: String,
+    /// `OK` / `NOT_RUN` / `REJECTED`（与改动前的口径一致）。
+    status: &'static str,
+    reason: Option<String>,
+    /// 例如 `n=2（序号 1,3 不连续，用剩下 2 个样本算）`、`1 个重复被拒`。
+    notes: Vec<String>,
+    predicted_edc50: Option<f64>,
+    predicted_edt_s: Option<f64>,
+    samples: Vec<Sample>,
+    /// 被拒的重复录音（`文件名（原因）`）。
+    rejected: Vec<String>,
+    edc50: Stats,
+    edt: Stats,
+    /// 与基线的配对差：EDC50（dB）/ EDT（ms）。缺基线或本行没测到时为 None。
+    paired_edc50: Option<PairedDelta>,
+    paired_edt: Option<PairedDelta>,
+}
+
+impl CompareRow {
+    fn ok(&self) -> bool {
+        self.status == "OK"
+    }
+
+    /// N：成功用上的重复次数。
+    fn n(&self) -> usize {
+        self.samples.len()
+    }
+
+    fn edc50_pairs(&self) -> Vec<(usize, f64)> {
+        self.samples
+            .iter()
+            .map(|s| (s.index, s.m.resp.edc[1]))
+            .collect()
+    }
+
+    fn edt_ms_pairs(&self) -> Vec<(usize, f64)> {
+        self.samples
+            .iter()
+            .map(|s| (s.index, s.m.edt_s * 1e3))
+            .collect()
+    }
+
+    /// 实测 EDC50 = 重复样本的均值（N=1 时就是那一次测量，与改动前逐位一致）。
+    fn measured_edc50(&self) -> Option<f64> {
+        if self.ok() {
+            Some(self.edc50.mean)
+        } else {
+            None
+        }
+    }
+
+    fn measured_edt_s(&self) -> Option<f64> {
+        if self.ok() {
+            Some(self.edt.mean)
+        } else {
+            None
+        }
+    }
+
+    /// 实测均值 − 预测（dB）。
+    fn delta_edc50(&self) -> Option<f64> {
+        self.measured_edc50()
+            .zip(self.predicted_edc50)
+            .map(|(m, p)| m - p)
+    }
+
+    /// 实测均值 − 预测（ms）。
+    fn delta_edt_ms(&self) -> Option<f64> {
+        self.measured_edt_s()
+            .zip(self.predicted_edt_s)
+            .map(|(m, p)| (m - p) * 1e3)
+    }
+
+    /// 判定：有配对就按判据，没有就如实说为什么（不许糊过去）。
+    fn verdict(&self, edc50: bool) -> (Verdict, String) {
+        let pd = if edc50 {
+            self.paired_edc50.as_ref()
+        } else {
+            self.paired_edt.as_ref()
+        };
+        if let Some(pd) = pd {
+            return (pd.judged.verdict, pd.judged.reason.clone());
+        }
+        if self.scheme == BASELINE_ID {
+            return (
+                Verdict::Inconclusive,
+                "基线行：自己与自己不配对".to_string(),
+            );
+        }
+        if !self.ok() {
+            return (
+                Verdict::Inconclusive,
+                format!("无法判定（本行 {}）", self.status),
+            );
+        }
+        (
+            Verdict::Inconclusive,
+            "无法判定（基线录音没测到，无法配对）".to_string(),
+        )
+    }
+}
+
+/// 两两配对差的一行。
+struct PairRow {
+    a: String,
+    b: String,
+    /// 这一对里有没有基线（有的话排在前面）。
+    baseline: bool,
+    edc50: PairedDelta,
+    edt: PairedDelta,
+}
+
+/// 一次 bench-compare 的全部结果：控制台 / compare.json / compare.md 共用同一份数据。
+struct CompareReport {
+    rows: Vec<CompareRow>,
+    pairs: Vec<PairRow>,
+    measured: usize,
+    rejected_rows: usize,
+    rejected_samples: usize,
+}
+
+impl CompareReport {
+    /// 退出码沿用既有惯例（campaign 依赖它）：全测到才 0；一条都没测到 6；其余 7。
+    fn exit_code(&self) -> i32 {
+        if self.rows.is_empty() || self.measured == 0 {
+            6
+        } else if self.measured == self.rows.len() {
+            0
+        } else {
+            7
+        }
+    }
+}
+
+/// 重复序号是否正好是 `1..n`（连续、从 1 起）。不连续时报告要写明 `n=k`。
+fn indices_contiguous(samples: &[Sample]) -> bool {
+    samples.iter().enumerate().all(|(k, s)| s.index == k + 1)
+}
+
+/// 从 runsheet 的 steps 出发：逐方案读录音 → 统计 → 与基线配对 → 全部两两配对。
+fn compare_report(steps: &[Value], rec_dir: &Path, analyze: &Analyzer<'_>) -> CompareReport {
+    let mut rows: Vec<CompareRow> = steps
+        .iter()
+        .map(|st| build_row(st, rec_dir, analyze))
+        .collect();
+    attach_baseline_pairs(&mut rows);
+    let pairs = build_pair_rows(&rows);
+    let measured = rows.iter().filter(|r| r.ok()).count();
+    let rejected_rows = rows.iter().filter(|r| r.status == "REJECTED").count();
+    let rejected_samples = rows.iter().map(|r| r.rejected.len()).sum();
+    CompareReport {
+        rows,
+        pairs,
+        measured,
+        rejected_rows,
+        rejected_samples,
+    }
+}
+
+/// 一个 runsheet 步骤 → 一行：读重复录音、算统计、写备注。
+fn build_row(st: &Value, rec_dir: &Path, analyze: &Analyzer<'_>) -> CompareRow {
+    let scheme = st
+        .get("scheme")
+        .and_then(Value::as_str)
+        .unwrap_or("?")
+        .to_string();
+    let pred = st.get("predicted").cloned().unwrap_or(Value::Null);
+    let predicted_edc50 = pred
+        .get("edc_db")
+        .and_then(|e| e.get("50"))
+        .and_then(Value::as_f64);
+    let predicted_edt_s = st.get("predicted_edt_s").and_then(Value::as_f64);
+    let peak_ref = pred.get("peak_idx").and_then(Value::as_u64).unwrap_or(0) as usize;
+
+    let recs = pick_recordings(rec_dir, &scheme);
+    let mut samples: Vec<Sample> = Vec::new();
+    let mut rejected: Vec<String> = Vec::new();
+    for (index, path) in recs.iter() {
+        match analyze(path, peak_ref) {
+            Ok(m) => samples.push(Sample {
+                index: *index,
+                file: path.clone(),
+                m,
+            }),
+            // 单个重复读失败/太短只记一条，不牵连整行（宁可少一个样本，也不静默降级出数）。
+            Err(e) => rejected.push(format!("{}（{e}）", file_label(path))),
+        }
+    }
+
+    let mut notes: Vec<String> = Vec::new();
+    let n = samples.len();
+    if !rejected.is_empty() {
+        notes.push(format!("{} 个重复被拒", rejected.len()));
+    }
+    if n == 1 && samples[0].index >= 1 {
+        notes.push(format!("n=1（只找到重复序号 {}）", samples[0].index));
+    } else if n >= 2 && !indices_contiguous(&samples) {
+        let idx: Vec<String> = samples.iter().map(|s| s.index.to_string()).collect();
+        notes.push(format!(
+            "n={n}（序号 {} 不连续，用剩下 {n} 个样本算）",
+            idx.join(",")
+        ));
+    }
+
+    let (status, reason) = if n > 0 {
+        ("OK", None)
+    } else if recs.is_empty() {
+        let why = if only_motu_files(rec_dir, &scheme) {
+            "只有 MOTU 输出（22 声道），没有麦克风录音".to_string()
+        } else {
+            "缺录音".to_string()
+        };
+        ("NOT_RUN", Some(why))
+    } else {
+        (
+            "REJECTED",
+            Some(format!(
+                "{} 个录音都被拒：{}",
+                rejected.len(),
+                rejected.first().cloned().unwrap_or_default()
+            )),
+        )
+    };
+
+    let edc50 = Stats::of(&samples.iter().map(|s| s.m.resp.edc[1]).collect::<Vec<_>>());
+    let edt = Stats::of(&samples.iter().map(|s| s.m.edt_s).collect::<Vec<_>>());
+
+    CompareRow {
+        scheme,
+        status,
+        reason,
+        notes,
+        predicted_edc50,
+        predicted_edt_s,
+        samples,
+        rejected,
+        edc50,
+        edt,
+        paired_edc50: None,
+        paired_edt: None,
+    }
+}
+
+/// 把「本方案 − 基线」的配对差挂到每一行上（基线自己是参照，不配对）。
+///
+/// 基线没测到就什么都不挂，行的判定会写「基线录音没测到」——不猜、不用别的方案顶替。
+fn attach_baseline_pairs(rows: &mut [CompareRow]) {
+    let Some(bi) = rows.iter().position(|r| r.scheme == BASELINE_ID && r.ok()) else {
+        return;
+    };
+    let b_edc = rows[bi].edc50_pairs();
+    let b_edt = rows[bi].edt_ms_pairs();
+    for r in rows.iter_mut() {
+        if r.scheme == BASELINE_ID || !r.ok() {
+            continue;
+        }
+        let edc = PairedDelta::of(&r.scheme, &r.edc50_pairs(), BASELINE_ID, &b_edc);
+        let edt = PairedDelta::of(&r.scheme, &r.edt_ms_pairs(), BASELINE_ID, &b_edt);
+        r.paired_edc50 = Some(edc);
+        r.paired_edt = Some(edt);
+    }
+}
+
+/// 全部「两两方案」的配对差：与基线有关的排前面（窗口里最先看这个），组内保持 runsheet 顺序。
+fn build_pair_rows(rows: &[CompareRow]) -> Vec<PairRow> {
+    let ok: Vec<&CompareRow> = rows.iter().filter(|r| r.ok()).collect();
+    let mut out: Vec<PairRow> = Vec::new();
+    for (x, a) in ok.iter().enumerate() {
+        for b in ok.iter().skip(x + 1) {
+            out.push(PairRow {
+                a: a.scheme.clone(),
+                b: b.scheme.clone(),
+                baseline: a.scheme == BASELINE_ID || b.scheme == BASELINE_ID,
+                edc50: PairedDelta::of(&a.scheme, &a.edc50_pairs(), &b.scheme, &b.edc50_pairs()),
+                edt: PairedDelta::of(&a.scheme, &a.edt_ms_pairs(), &b.scheme, &b.edt_ms_pairs()),
+            });
+        }
+    }
+    // 稳定排序：只把「与基线有关」的配对提到前面，组内保持 runsheet 顺序。
+    out.sort_by_key(|p| if p.baseline { 0u8 } else { 1u8 });
+    out
+}
+
+// ---------------------------------------------------------------- 输出
+
+/// 判据块的 JSON：报告、表注、compare.json 用的是同一段文字，不许各写一套。
+fn criterion_json() -> Value {
+    json!({
+        "rule": format!("|Δ均值| > {SIGMA_FACTOR}×合并标准差 才判「显著」，否则「无法判定（n 不足 / 噪声）」"),
+        "factor": SIGMA_FACTOR,
+        "combined_sd": "配对差 d_i = A_i − B_i 的样本标准差（n−1 分母）：同时包含两个方案各自的重复噪声与它们之间的相关性",
+        "min_pairs": MIN_PAIRS_FOR_SIGNIFICANCE,
+        "min_pairs_why": "n<3 时差值只有 ≤1 个自由度，sd 不可信；D-56 要求重复 ≥3 次交替",
+        "paired_by": "重复录音序号 i（<scheme>_<i>.<ext>，i≥1，允许不连续），绝不跨序号混算",
+        "single_measurement": "n=1 时 sd 无定义（null），一律判 inconclusive；单次测量的差值不得当结论",
+        "layout_order": "Δ = A − B（A 是本行方案，B 是参照）；EDC/EDT 越小越好，负值 = A 更好",
+        "units": { "edc50": "dB（re 段首能量）", "edt": "s（均值）/ ms（配对差）" },
+        "source": "HANDOFF/20261127-khaen-requirements-alignment/DECISIONS.md D-56（2026-12-14：单次测量得出「PerLane 比 Global 差 0.87 dB」，而那条录音 SNR 仅 16 dB，结论不成立）",
+    })
+}
+
+/// 一行的 JSON（既有字段逐字保留：N=1 时 measured_edc50 就是那次测量）。
+fn compare_row_json(r: &CompareRow) -> Value {
+    let (v_edc, why_edc) = r.verdict(true);
+    let (v_edt, _) = r.verdict(false);
+    if !r.ok() {
+        return json!({
+            "scheme": r.scheme,
+            "status": r.status,
+            "reason": r.reason,
+            "n": 0,
+            "mean": Value::Null,
+            "sd": Value::Null,
+            "unit": "dB（EDC50，re 段首能量）",
+            "edt": { "n": 0, "mean": Value::Null, "sd": Value::Null, "unit": "s" },
+            "predicted_edc50": r.predicted_edc50,
+            "measured_edc50": Value::Null,
+            "delta_edc50_db": Value::Null,
+            "predicted_edt_s": r.predicted_edt_s,
+            "measured_edt_s": Value::Null,
+            "delta_edt_ms": Value::Null,
+            "mic_peak_dbfs": Value::Null,
+            "measured": Value::Null,
+            "samples": [],
+            "paired_delta": Value::Null,
+            "verdict": v_edc.as_str(),
+            "verdict_edt": v_edt.as_str(),
+            "verdict_reason": why_edc,
+            "notes": r.notes,
+            "rejected": r.rejected,
+        });
+    }
+    let first = &r.samples[0];
+    let paired = match (&r.paired_edc50, &r.paired_edt) {
+        (Some(a), Some(b)) => json!({
+            "vs": BASELINE_ID,
+            "edc50_db": a.json("dB"),
+            "edt_ms": b.json("ms"),
+        }),
+        _ => Value::Null,
+    };
+    let samples: Vec<Value> = r
+        .samples
+        .iter()
+        .enumerate()
+        .map(|(k, s)| {
+            json!({
+                "index": s.index,
+                "file": file_label(&s.file),
+                "edc50_db": s.m.resp.edc[1],
+                "edt_s": s.m.edt_s,
+                "mic_peak_dbfs": s.m.mic_peak_dbfs,
+                "primary": k == 0,
+            })
+        })
+        .collect();
+    json!({
+        "scheme": r.scheme,
+        "status": "OK",
+        // 需求点名的三个字段：n / mean / sd（EDC50，单位 dB）
+        "n": r.edc50.n,
+        "mean": num_json(r.edc50.mean),
+        "sd": num_json(r.edc50.sd.unwrap_or(f64::NAN)),
+        "unit": "dB（EDC50，re 段首能量）",
+        "edt": r.edt.json(),
+        "edt_unit": "s",
+        // 既有字段（N=1 时与改动前逐字段一致）
+        "predicted_edc50": r.predicted_edc50,
+        "measured_edc50": r.measured_edc50(),
+        "delta_edc50_db": r.delta_edc50(),
+        "predicted_edt_s": r.predicted_edt_s,
+        "measured_edt_s": r.measured_edt_s(),
+        "delta_edt_ms": r.delta_edt_ms(),
+        "mic_peak_dbfs": first.m.mic_peak_dbfs,
+        // 主指标取第 1 个重复的完整指标（与改动前同名字段同含义），逐重复明细见 samples
+        "measured": first.m.resp.to_json(),
+        "samples": samples,
+        "paired_delta": paired,
+        "verdict": v_edc.as_str(),
+        "verdict_edt": v_edt.as_str(),
+        "verdict_reason": why_edc,
+        "notes": r.notes,
+        "rejected": r.rejected,
+    })
+}
+
+/// compare.json 的全量内容。
+fn report_json(rep: &CompareReport, runsheet: &Path, rec_dir: &Path, created: &str) -> Value {
+    let pairs: Vec<Value> = rep
+        .pairs
+        .iter()
+        .map(|p| {
+            json!({
+                "a": p.a,
+                "b": p.b,
+                "with_baseline": p.baseline,
+                "edc50_db": p.edc50.json("dB"),
+                "edt_ms": p.edt.json("ms"),
+            })
+        })
+        .collect();
+    json!({
+        "kind": "measured_vs_predicted",
+        "created": created,
+        "runsheet": runsheet.to_string_lossy(),
+        "recordings": rec_dir.to_string_lossy(),
+        "criterion": criterion_json(),
+        "steps_total": rep.rows.len(),
+        "steps_measured": rep.measured,
+        "steps_rejected": rep.rejected_rows,
+        "samples_rejected": rep.rejected_samples,
+        "rows": rep.rows.iter().map(compare_row_json).collect::<Vec<_>>(),
+        "pairs": pairs,
+        "exit_code_hint": {
+            "0": "每一步都测到",
+            "6": "一条都没测到（含录音目录不存在）",
+            "7": "只测到一部分（含被拒）",
+        },
+    })
+}
+
+/// 备注 / 状态列：OK + 备注，或 `NOT_RUN：缺录音`。
+fn state_cell(r: &CompareRow) -> String {
+    if r.ok() {
+        if r.notes.is_empty() {
+            "OK".to_string()
+        } else {
+            format!("OK；{}", r.notes.join("；"))
+        }
+    } else if let Some(why) = &r.reason {
+        format!("{}：{why}", r.status)
+    } else {
+        r.status.to_string()
+    }
+}
+
+fn opt2(v: Option<f64>) -> String {
+    v.map(|x| format!("{x:.2}")).unwrap_or_else(|| "—".into())
+}
+
+fn opt3(v: Option<f64>) -> String {
+    v.map(|x| format!("{x:.3}")).unwrap_or_else(|| "—".into())
+}
+
+fn opt_delta2(v: Option<f64>) -> String {
+    v.map(|x| format!("{x:+.2}")).unwrap_or_else(|| "—".into())
+}
+
+fn opt_delta_ms(v: Option<f64>) -> String {
+    v.map(|x| format!("{x:+.0}")).unwrap_or_else(|| "—".into())
+}
+
+/// 主表：方案 / N / 预测 EDC50 / 实测 EDC50 均值±sd / 差 / 预测 EDT / 实测 EDT 均值±sd / 差 / 判定 / 状态。
+fn compare_main_table(rep: &CompareReport) -> Table {
+    let mut t = Table::new(
+        &[
+            "方案",
+            "N",
+            "预测EDC50",
+            "实测EDC50均值±sd",
+            "差均值dB",
+            "预测EDT秒",
+            "实测EDT均值±sd",
+            "差ms",
+            "判定EDC50",
+            "判定EDT",
+            "备注 / 状态",
+        ],
+        &[
+            false, true, true, true, true, true, true, true, false, false, false,
+        ],
+    );
+    for r in &rep.rows {
+        let (v_edc, _) = r.verdict(true);
+        let (v_edt, _) = r.verdict(false);
+        t.push(vec![
+            r.scheme.clone(),
+            r.n().to_string(),
+            opt2(r.predicted_edc50),
+            if r.ok() {
+                r.edc50.mean_sd(2)
+            } else {
+                "—".to_string()
+            },
+            opt_delta2(r.delta_edc50()),
+            opt3(r.predicted_edt_s),
+            if r.ok() {
+                r.edt.mean_sd(3)
+            } else {
+                "—".to_string()
+            },
+            opt_delta_ms(r.delta_edt_ms()),
+            v_edc.short().to_string(),
+            v_edt.short().to_string(),
+            state_cell(r),
+        ]);
+    }
+    t
+}
+
+/// 配对差表：A / B / n / ΔEDC50 均值±sd / 判定 / ΔEDT 均值±sd / 判定 / 配对的序号。
+fn pair_table(rep: &CompareReport) -> Table {
+    let mut t = Table::new(
+        &[
+            "A",
+            "B",
+            "n",
+            "ΔEDC50均值±sd",
+            "判定EDC50",
+            "ΔEDT均值±sd ms",
+            "判定EDT",
+            "配对序号",
+        ],
+        &[false, false, true, true, false, true, false, false],
+    );
+    for p in &rep.pairs {
+        let n = p.edc50.judged.stats.n;
+        let idx: Vec<String> = p.edc50.indices.iter().map(|i| i.to_string()).collect();
+        t.push(vec![
+            p.a.clone(),
+            p.b.clone(),
+            n.to_string(),
+            if n == 0 {
+                "—".to_string()
+            } else {
+                p.edc50.judged.stats.mean_sd_signed(2)
+            },
+            p.edc50.judged.verdict.short().to_string(),
+            if n == 0 {
+                "—".to_string()
+            } else {
+                p.edt.judged.stats.mean_sd_signed(2)
+            },
+            p.edt.judged.verdict.short().to_string(),
+            if idx.is_empty() {
+                "—".to_string()
+            } else {
+                idx.join(",")
+            },
+        ]);
+    }
+    t
+}
+
+/// 判据的几行表注（控制台与 compare.md 共用同一段文字）。
+fn criterion_lines() -> Vec<String> {
+    vec![
+        format!(
+            "判据（D-56）：|Δ均值| > {SIGMA_FACTOR}×合并标准差 才判「显著」，否则「无法判定（n 不足 / 噪声）」。"
+        ),
+        format!(
+            "  合并标准差 = 配对差 d_i = A_i − B_i 的样本标准差（n−1 分母）；配对样本 <{MIN_PAIRS_FOR_SIGNIFICANCE} 一律无法判定。"
+        ),
+        "  重复录音按序号配对：<scheme>_<i>.<ext>（i≥1，允许不连续）；单次命名 = N=1，n=1 判不了显著。"
+            .to_string(),
+        "  缺录音的步骤标 NOT_RUN（不是通过）；Δ = A − B，EDC/EDT 越小越好，负值 = A 更好。".to_string(),
+    ]
+}
+
+/// 控制台报告。
+fn print_compare_report(rep: &CompareReport, runsheet: &Path, rec_dir: &Path) {
+    outln!("实测对比：runsheet = {}", runsheet.display());
+    outln!("录音目录 = {}", rec_dir.display());
+    outln!();
+    for line in criterion_lines() {
+        outln!("{line}");
+    }
+    outln!();
+    for line in compare_main_table(rep).lines() {
+        outln!("  {}", line);
+    }
+    outln!();
+    outln!("  配对差（按重复序号 i 配对，不跨序号混算）：");
+    if rep.pairs.is_empty() {
+        outln!("    （没有可配对的方案：至少要两步都测到）");
+    } else {
+        for line in pair_table(rep).lines() {
+            outln!("  {}", line);
+        }
+    }
+    outln!();
+}
+
+/// compare.md：判据 + 两张表 + 逐条依据 + 未测到的步骤。
+fn compare_report_md(
+    rep: &CompareReport,
+    runsheet: &Path,
+    rec_dir: &Path,
+    created: &str,
+) -> String {
+    let mut s = String::new();
+    s.push_str("# bench-compare —— 实测 vs 预测（重复测量统计）\n\n");
+    s.push_str(&format!("生成时间：{created}\n\n"));
+    s.push_str("## 判据（D-56，不许含糊）\n\n");
+    s.push_str(&format!(
+        "> 只有当 `|Δ均值| > {SIGMA_FACTOR}×合并标准差` 时才判 **显著**；否则判 **无法判定（n 不足 / 噪声）**。\n"
+    ));
+    s.push_str("> 合并标准差 = 配对差 `d_i = A_i − B_i` 的样本标准差（n−1 分母）：同时包含两个方案各自的重复噪声与它们的相关性（同一天 / 同一房间 / 同一位置的漂移在配对后相消）。\n");
+    s.push_str(&format!(
+        "> 配对样本 <{MIN_PAIRS_FOR_SIGNIFICANCE} 一律无法判定（n<3 时差值只有 ≤1 个自由度，sd 不可信）；**单次测量（n=1）永远判不了显著**。\n"
+    ));
+    s.push_str("> 配对只按重复序号 i（`<scheme>_<i>.<ext>`，i≥1，允许不连续），绝不跨序号混算。\n");
+    s.push_str(
+        "> 缺录音的步骤标 **NOT_RUN**，不是通过。Δ = A − B；EDC/EDT 越小越好，负值 = A 更好。\n\n",
+    );
+    s.push_str("教训来源：2026-12-14 用单次测量得出「PerLane 比 Global 差 0.87 dB」，而那条录音 SNR 仅 16 dB（EDC50 约需 50 dB 动态范围），结论不成立 ⇒ `HANDOFF/20261127-khaen-requirements-alignment/DECISIONS.md` D-56。\n\n");
+    s.push_str("## 输入\n\n");
+    s.push_str(&format!("- runsheet：`{}`\n", runsheet.display()));
+    s.push_str(&format!("- 录音目录：`{}`\n", rec_dir.display()));
+    s.push_str(&format!(
+        "- 步数：{}（测到 {}，整行被拒 {}，单个重复被拒 {}）\n\n",
+        rep.rows.len(),
+        rep.measured,
+        rep.rejected_rows,
+        rep.rejected_samples
+    ));
+
+    s.push_str("## 实测 vs 预测（N / 均值±sd）\n\n");
+    for line in compare_main_table(rep).md() {
+        s.push_str(&line);
+        s.push('\n');
+    }
+    s.push_str("\n## 两两配对差（按重复序号 i 配对）\n\n");
+    if rep.pairs.is_empty() {
+        s.push_str("（没有可配对的方案：至少要两步都测到）\n");
+    } else {
+        for line in pair_table(rep).md() {
+            s.push_str(&line);
+            s.push('\n');
+        }
+    }
+
+    s.push_str("\n## 逐条判定依据\n\n");
+    let mut any = false;
+    for p in &rep.pairs {
+        any = true;
+        s.push_str(&format!(
+            "- `{} − {}`：EDC50 —— {}；EDT —— {}\n",
+            p.a, p.b, p.edc50.judged.reason, p.edt.judged.reason
+        ));
+    }
+    for r in &rep.rows {
+        if r.scheme == BASELINE_ID {
+            continue;
+        }
+        if r.paired_edc50.is_some() || !r.ok() {
+            continue;
+        }
+        any = true;
+        let (_, why) = r.verdict(true);
+        s.push_str(&format!("- `{}` 与基线：{why}\n", r.scheme));
+    }
+    if !any {
+        s.push_str("（无）\n");
+    }
+
+    s.push_str("\n## 未测到（NOT_RUN / REJECTED）\n\n");
+    let mut any_missing = false;
+    for r in rep.rows.iter().filter(|r| !r.ok()) {
+        any_missing = true;
+        s.push_str(&format!(
+            "- `{}`：{}（{}）\n",
+            r.scheme,
+            r.status,
+            r.reason.clone().unwrap_or_default()
+        ));
+    }
+    if !any_missing {
+        s.push_str("（无）\n");
+    }
+    s.push_str("\n> 真机 A/B（Global×3 / PerLane×3 交替 + baseline 参照）若本目录没录到，对应行就是 NOT_RUN；\n");
+    s.push_str("> **NOT_RUN ≠ 通过**，也不能拿单次录音的差值当结论。\n");
+    s
 }
 
 /// khaen-sound lab bench-compare [--runsheet <json>] [--dir <录音目录>]
@@ -1826,125 +2870,47 @@ pub fn compare(data_dir: &Path, rest: &[String]) -> Result<i32> {
     let p = LabParams::default();
     p.validate()?;
     let sweep = make_sweep(p.fs, SWEEP_BAND.0, SWEEP_BAND.1, RENDER_SWEEP_S, 10.0);
-    outln!("实测对比：runsheet = {}", runsheet_path.display());
-    outln!("录音目录 = {}", rec_dir.display());
-    outln!();
-    outln!(
-        "{:<22} {:>10} {:>10} {:>8} {:>9} {:>9} {:>8}  状态",
-        "方案",
-        "预测EDC50",
-        "实测EDC50",
-        "差dB",
-        "预测EDT",
-        "实测EDT",
-        "差ms"
-    );
-    let mut rows: Vec<Value> = Vec::new();
-    let mut measured = 0usize;
-    let steps = sheet
+    let analyze = |path: &Path, peak_ref: usize| analyze_file(path, &sweep, &p, peak_ref);
+    let steps: Vec<Value> = sheet
         .get("steps")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    for st in &steps {
-        let scheme = st.get("scheme").and_then(Value::as_str).unwrap_or("?");
-        let pred = st.get("predicted").cloned().unwrap_or(Value::Null);
-        let p50 = pred
-            .get("edc_db")
-            .and_then(|e| e.get("50"))
-            .and_then(Value::as_f64);
-        let p_edt = st.get("predicted_edt_s").and_then(Value::as_f64);
-        let peak_ref = pred.get("peak_idx").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let wav = match find_recording(&rec_dir, scheme) {
-            Some(v) => v,
-            None => rec_dir.join(format!("{scheme}.wav")),
-        };
-        let p50s = p50.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into());
-        let pedts = p_edt
-            .map(|v| format!("{v:.3}"))
-            .unwrap_or_else(|| "-".into());
-        if !wav.exists() {
-            let reason = if only_motu_files(&rec_dir, scheme) {
-                "只有 MOTU 输出（22 声道），没有麦克风录音"
-            } else {
-                "缺录音"
-            };
-            outln!(
-                "{scheme:<22} {p50s:>10} {:>10} {:>8} {pedts:>9} {:>9} {:>8}  NOT_RUN：{reason}",
-                "-",
-                "-",
-                "-",
-                "-"
-            );
-            rows.push(json!({"scheme": scheme, "status": "NOT_RUN", "reason": reason}));
-            continue;
-        }
-        let mic = io::read_audio(&wav).with_context(|| format!("读录音 {}", wav.display()))?;
-        let (resp, edt_s, mic_peak_db) = match analyze_recording(&mic, &sweep, &p, peak_ref) {
-            Ok(v) => v,
-            Err(e) => {
-                outln!(
-                    "{scheme:<22} {p50s:>10} {:>10} {:>8} {pedts:>9} {:>9} {:>8}  拒绝：{e}",
-                    "-",
-                    "-",
-                    "-",
-                    "-"
-                );
-                rows.push(
-                    json!({"scheme": scheme, "status": "REJECTED", "reason": format!("{e}")}),
-                );
-                continue;
-            }
-        };
-        let m50 = resp.edc[1];
-        let d50 = p50.map(|v| m50 - v);
-        let d_edt_ms = p_edt.map(|v| (edt_s - v) * 1e3);
-        let d50s = d50
-            .map(|v| format!("{v:+.2}"))
-            .unwrap_or_else(|| "-".into());
-        let dedts = d_edt_ms
-            .map(|v| format!("{v:+.0}"))
-            .unwrap_or_else(|| "-".into());
+    let rep = compare_report(&steps, &rec_dir, &analyze);
+    print_compare_report(&rep, &runsheet_path, &rec_dir);
+    if !rec_dir.is_dir() {
+        // 目录不存在（或不是目录）：不猜、不建目录，只把 NOT_RUN 结论打出来。
         outln!(
-            "{scheme:<22} {p50s:>10} {:>10.2} {d50s:>8} {pedts:>9} {:>9.3} {dedts:>8}  OK（麦克风峰值 {:.1} dBFS）",
-            m50, edt_s, mic_peak_db
+            "  录音目录不存在：{}（所有步骤 NOT_RUN，不写文件）",
+            rec_dir.display()
         );
-        measured += 1;
-        rows.push(json!({
-            "scheme": scheme, "status": "OK",
-            "predicted_edc50": p50, "measured_edc50": m50, "delta_edc50_db": d50,
-            "predicted_edt_s": p_edt, "measured_edt_s": edt_s, "delta_edt_ms": d_edt_ms,
-            "mic_peak_dbfs": mic_peak_db, "measured": resp.to_json(),
-        }));
+        return Ok(rep.exit_code());
     }
-    let total = steps.len();
-    let rejected = rows.iter().filter(|r| r["status"] == "REJECTED").count();
-    let out = rec_dir.join("compare.json");
-    std::fs::write(
-        &out,
-        serde_json::to_string_pretty(&json!({
-            "kind": "measured_vs_predicted",
-            "runsheet": runsheet_path.to_string_lossy(),
-            "recordings": rec_dir.to_string_lossy(),
-            "steps_total": steps.len(),
-            "steps_measured": measured,
-            "rows": rows,
-        }))?,
+    let created = report::now_string();
+    let json_path = rec_dir.join("compare.json");
+    io::write_text(
+        &json_path,
+        &serde_json::to_string_pretty(&report_json(&rep, &runsheet_path, &rec_dir, &created))?,
+    )?;
+    let md_path = rec_dir.join("compare.md");
+    io::write_text(
+        &md_path,
+        &compare_report_md(&rep, &runsheet_path, &rec_dir, &created),
     )?;
     outln!();
     outln!(
-        "  实测 {measured}/{total} 步（拒 {rejected} 步）；已写 {}",
-        out.display()
+        "  实测 {}/{} 步（整行被拒 {}，单个重复被拒 {}）；已写 {}、{}",
+        rep.measured,
+        rep.rows.len(),
+        rep.rejected_rows,
+        rep.rejected_samples,
+        json_path.display(),
+        md_path.display()
     );
-    outln!("  评价口径与 bench 相同（metrics::evaluate，EDC 分母=段首，按 peak_idx 对齐）。");
-    // 只有「每一步都测到了」才给 0：缺录音或录音被拒都算没做完，不能静默当成功。
-    Ok(if measured == total {
-        0
-    } else if measured == 0 {
-        6
-    } else {
-        7
-    })
+    outln!(
+        "  评价口径与 bench 相同（metrics::evaluate，EDC 分母=段首，按 peak_idx 对齐）；判据见上。"
+    );
+    Ok(rep.exit_code())
 }
 
 #[cfg(test)]
@@ -2046,17 +3012,20 @@ mod compare_tests {
     }
     /// 录音查找：必须选麦克风文件，绝不能把 measure 的 MOTU 输出当录音。
     /// 字典序 `_motu` < `_umik`，所以「直接取第一个」这种实现会静默读错文件。
+    /// 重复命名（T385）走同一套匹配：序号拆出来、同序号的 motu 变体排除、单次命名记 0。
     #[test]
-    fn find_recording_prefers_mic_and_skips_motu() {
-        let dir = std::env::temp_dir().join("khaen_find_rec_test");
+    fn pick_recordings_prefers_mic_skips_motu_and_orders_repeats() {
+        let dir = std::env::temp_dir().join("khaen_pick_rec_test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建目录");
         std::fs::write(dir.join("joint-pl-100_motu.raw"), b"x").expect("写 motu");
         std::fs::write(dir.join("joint-pl-100_umik.raw"), b"y").expect("写 umik");
         // 别的方案的录音不能被当成这个方案的（否则 7 行会读到同一个文件）
         std::fs::write(dir.join("joint-pl-200_umik.raw"), b"z").expect("写别的方案");
-        let got = find_recording(&dir, "joint-pl-100").expect("应找到麦克风录音");
-        let nm = got.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let got = pick_recordings(&dir, "joint-pl-100");
+        assert_eq!(got.len(), 1, "单次命名只该有一条，实际 {got:?}");
+        assert_eq!(got[0].0, 0, "单次命名的序号应记 0（不是 1）");
+        let nm = got[0].1.file_name().and_then(|s| s.to_str()).unwrap_or("");
         assert!(nm.contains("umik"), "必须选麦克风文件，实际选了 {nm}");
         assert!(
             nm.contains("joint-pl-100"),
@@ -2064,18 +3033,82 @@ mod compare_tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
 
-        let dir2 = std::env::temp_dir().join("khaen_find_rec_motu");
+        let dir2 = std::env::temp_dir().join("khaen_pick_rec_motu");
         let _ = std::fs::remove_dir_all(&dir2);
         std::fs::create_dir_all(&dir2).expect("建目录");
         std::fs::write(dir2.join("joint-pl-100_motu.raw"), b"x").expect("写 motu");
         assert!(
-            find_recording(&dir2, "joint-pl-100").is_none(),
+            pick_recordings(&dir2, "joint-pl-100").is_empty(),
             "只有 MOTU 输出时必须找不到，不能拿它当录音"
         );
         assert!(
             only_motu_files(&dir2, "joint-pl-100"),
             "应能识别出只有 MOTU"
         );
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// 重复命名 `<scheme>_<i>`：识别序号（允许不连续）、排除同序号的 motu 变体，
+    /// 且重复存在时丢掉散装的单次文件（上一轮残留会把 n 与 sd 一起带偏）。
+    #[test]
+    fn pick_recordings_finds_repeats_by_index() {
+        let dir = std::env::temp_dir().join("khaen_pick_rec_repeats");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建目录");
+        let files: [(&str, &[u8]); 5] = [
+            ("joint-global-100_3.raw", b"c"),
+            ("joint-global-100_1.raw", b"a"),
+            // 序号必须在主干末尾：这条被当成「单次命名」（序号 0），不是第 2 次重复
+            ("joint-global-100_2_umik.raw", b"b"),
+            // 同序号的 MOTU 输出必须排除
+            ("joint-global-100_1_motu.raw", b"m"),
+            // 别的方案
+            ("joint-pl-100_1.raw", b"z"),
+        ];
+        for (name, bytes) in files {
+            std::fs::write(dir.join(name), bytes).expect("写");
+        }
+        let got = pick_recordings(&dir, "joint-global-100");
+        let idx: Vec<usize> = got.iter().map(|(i, _)| *i).collect();
+        // 既有真实重复序号时，散装的单次命名（序号 0，含 `_2_umik` 这种序号不在末尾的写法）不参与
+        assert_eq!(
+            idx,
+            vec![1, 3],
+            "`_1_motu` 必须排除、散装单次命名不参与；实际 {idx:?}"
+        );
+        let labels: Vec<String> = got
+            .iter()
+            .map(|(_, p)| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            !labels.iter().any(|l| l.contains("motu")),
+            "motu 文件必须排除：{labels:?}"
+        );
+
+        // 有重复命名时，散装的单次文件不参与统计
+        std::fs::write(dir.join("joint-global-100.wav"), b"old").expect("写单次");
+        let idx2: Vec<usize> = pick_recordings(&dir, "joint-global-100")
+            .iter()
+            .map(|(i, _)| *i)
+            .collect();
+        assert_eq!(idx2, vec![1, 3], "有重复命名时以重复为准，实际 {idx2:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 只有「序号不在末尾」的命名时，它只能是单次命名（序号 0），不会被当成第 2 次重复
+        let dir2 = std::env::temp_dir().join("khaen_pick_rec_single_suffix");
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).expect("建目录");
+        std::fs::write(dir2.join("joint-global-100_2_umik.raw"), b"b").expect("写");
+        let single: Vec<usize> = pick_recordings(&dir2, "joint-global-100")
+            .iter()
+            .map(|(i, _)| *i)
+            .collect();
+        assert_eq!(single, vec![0], "序号必须在主干末尾：`_2_umik` 是单次命名");
         let _ = std::fs::remove_dir_all(&dir2);
     }
 
@@ -2218,6 +3251,602 @@ mod compare_tests {
     }
 }
 
+/// 重复测量统计与显著性判据（T385 / D-56）：合成数据，不出声、不碰设备。
+///
+/// 这一组测试守的是「口径」而不是声学：判据、配对方式、n/sd 的语义、NOT_RUN 的行为、
+/// 以及 N=1 与改动前逐字段一致。真机数字仍须按 D-56 重新测（本文件里的都是合成值）。
+#[cfg(test)]
+mod repeat_compare_tests {
+    use super::*;
+
+    // ------------------------------------------------ 脚手架
+
+    /// 造 runsheet 的 steps：`(方案, 预测EDC50, 预测EDT秒)`。
+    fn steps(spec: &[(&str, f64, f64)]) -> Vec<Value> {
+        spec.iter()
+            .map(|(id, e50, edt)| {
+                json!({
+                    "scheme": id,
+                    "predicted": { "edc_db": { "50": e50 }, "peak_idx": 4800 },
+                    "predicted_edt_s": edt,
+                })
+            })
+            .collect()
+    }
+
+    /// 假指标：EDC50 五个点都用同一个值（只有 50 参与统计，别的点不参与判据）。
+    fn metrics(edc50: f64, edt_s: f64) -> SampleMetrics {
+        SampleMetrics {
+            resp: Resp {
+                edc: [edc50; 5],
+                spread: 0.0,
+                spread_smoothed: 0.0,
+                late_50: 0.0,
+                late_160: 0.0,
+                late_200: 0.0,
+                crest: 0.0,
+                peak_idx: 4800,
+                rms_db: 0.0,
+            },
+            edt_s,
+            mic_peak_dbfs: -40.0,
+        }
+    }
+
+    /// 一次性临时目录（每个测试一个，Drop 时清理）。
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let path = std::env::temp_dir().join(format!("khaen_repeat_{tag}"));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("建临时目录");
+            TempDir { path }
+        }
+
+        fn touch(&self, name: &str) {
+            std::fs::write(self.path.join(name), b"x").expect("写占位录音");
+        }
+
+        fn dir(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    type FakeMap = std::collections::HashMap<String, (f64, f64)>;
+
+    /// 假分析器：文件名主干 → (EDC50, EDT 秒)。数值没给就报错（不静默出数）。
+    fn fake(map: &FakeMap) -> impl Fn(&Path, usize) -> Result<SampleMetrics> + '_ {
+        move |p: &Path, _peak_ref: usize| {
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let (e, t) = map
+                .get(&stem)
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("测试没给 {stem} 的数值"))?;
+            Ok(metrics(e, t))
+        }
+    }
+
+    fn close(a: f64, b: f64, tol: f64) -> bool {
+        (a - b).abs() <= tol
+    }
+
+    // ------------------------------------------------ 判据本体
+
+    /// 判据：|Δ| > 2×sd 判显著；|Δ| ≤ 2×sd 或 n<3 判无法判定（边界是严格大于）。
+    #[test]
+    fn judge_follows_the_two_sigma_rule() {
+        let a = judge(&[3.3, 3.0, 2.7]);
+        assert_eq!(a.stats.n, 3);
+        assert!(close(a.stats.mean, 3.0, 1e-9), "均值 {:.6}", a.stats.mean);
+        assert!(
+            close(a.stats.sd.expect("n=3 应有 sd"), 0.3, 1e-9),
+            "sd 应为 0.3"
+        );
+        assert_eq!(
+            a.verdict,
+            Verdict::Significant,
+            "Δ=3.0、sd=0.3 应判显著：{}",
+            a.reason
+        );
+
+        let b = judge(&[1.3, 0.5, -0.3]);
+        assert!(close(b.stats.mean, 0.5, 1e-9));
+        assert!(close(b.stats.sd.expect("sd"), 0.8, 1e-9));
+        assert_eq!(
+            b.verdict,
+            Verdict::Inconclusive,
+            "Δ=0.5、sd=0.8 应判无法判定（差异落在噪声里）：{}",
+            b.reason
+        );
+
+        // 边界：|Δ| 正好等于 2×sd 时**不算**显著（判据是严格大于）
+        let c = judge(&[2.0, 4.0, 6.0]);
+        assert!(close(c.stats.mean, 4.0, 1e-9));
+        assert!(close(c.stats.sd.expect("sd"), 2.0, 1e-9));
+        assert_eq!(
+            c.verdict,
+            Verdict::Inconclusive,
+            "|Δ| = 2×sd 不能判显著：{}",
+            c.reason
+        );
+
+        // n<3 一律无法判定：单次 / 两次测量都不许下结论
+        for d in [vec![3.0f64], vec![3.0, 3.0]] {
+            let j = judge(&d);
+            assert_eq!(
+                j.verdict,
+                Verdict::Inconclusive,
+                "n={} 必须无法判定",
+                d.len()
+            );
+            assert!(
+                j.reason.contains("n 不足"),
+                "原因必须写明 n 不足：{}",
+                j.reason
+            );
+        }
+
+        // n=1 的 sd 必须是无定义，不是 0（写 0 会被读成「噪声为零」）
+        let one = Stats::of(&[-24.88]);
+        assert_eq!(one.n, 1);
+        assert!(one.sd.is_none(), "n=1 时 sd 必须 None");
+        assert!(close(one.mean, -24.88, 1e-12));
+    }
+
+    // ------------------------------------------------ N=1 回归
+
+    /// N=1：单次命名仍是 N=1；measured/delta 与改动前同名字段逐字段一致（均值=那次测量），
+    /// sd 为 null，且**永远判不了显著**。
+    #[test]
+    fn single_recording_is_n1_and_never_significant() {
+        let dir = TempDir::new("single");
+        dir.touch("joint-global-100.wav");
+        dir.touch("baseline-nosupport.wav");
+        let mut map = FakeMap::new();
+        map.insert("joint-global-100".to_string(), (-24.88, 0.418));
+        map.insert("baseline-nosupport".to_string(), (-12.31, 0.402));
+        let analyze = fake(&map);
+        let st = steps(&[
+            ("joint-global-100", -25.31, 0.412),
+            (BASELINE_ID, -11.72, 0.398),
+        ]);
+        let rep = compare_report(&st, dir.dir(), &analyze);
+        assert_eq!(rep.exit_code(), 0, "两步都测到 → 退出码 0");
+
+        let row = &rep.rows[0];
+        assert!(row.ok(), "应测到：{:?}", row.reason);
+        assert_eq!(row.n(), 1, "单次录音就是 N=1");
+        assert_eq!(row.edc50.n, 1);
+        assert!(
+            row.edc50.sd.is_none(),
+            "n=1 的 sd 必须无定义（None），不能写 0"
+        );
+        assert_eq!(row.measured_edc50(), Some(-24.88));
+        assert_eq!(row.measured_edt_s(), Some(0.418));
+        assert!(close(
+            row.delta_edc50().expect("应有差"),
+            -24.88 + 25.31,
+            1e-9
+        ));
+        assert!(close(
+            row.delta_edt_ms().expect("应有差"),
+            (0.418 - 0.412) * 1e3,
+            1e-9
+        ));
+        let (v, why) = row.verdict(true);
+        assert_eq!(v, Verdict::Inconclusive, "单次测量不得判显著：{why}");
+
+        // JSON：既有字段逐字段一致 + 新增字段（n/mean/sd/paired_delta/verdict）
+        let j = compare_row_json(row);
+        assert_eq!(j["status"], "OK");
+        assert_eq!(j["n"], 1);
+        assert!(j["sd"].is_null(), "N=1 的 sd 必须是 null，不是 0");
+        assert_eq!(j["measured_edc50"].as_f64(), Some(-24.88));
+        assert_eq!(j["measured_edt_s"].as_f64(), Some(0.418));
+        assert!(close(
+            j["delta_edc50_db"].as_f64().expect("delta"),
+            -24.88 + 25.31,
+            1e-9
+        ));
+        assert_eq!(j["mic_peak_dbfs"].as_f64(), Some(-40.0));
+        assert_eq!(j["measured"]["peak_idx"].as_u64(), Some(4800));
+        assert_eq!(j["predicted_edc50"].as_f64(), Some(-25.31));
+        assert_eq!(j["verdict"], "inconclusive");
+        // 配对差仍然是 n=1：算得出均值，但判据说「n 不足」
+        let pd = &j["paired_delta"]["edc50_db"];
+        assert_eq!(pd["n"], 1);
+        assert_eq!(pd["verdict"], "inconclusive");
+        assert!(pd["sd"].is_null());
+        assert_eq!(j["paired_delta"]["vs"], BASELINE_ID);
+        assert_eq!(pd["b"], BASELINE_ID);
+        assert!(pd["reason"].as_str().unwrap_or("").contains("n 不足"));
+    }
+
+    // ------------------------------------------------ N=3 判据
+
+    /// N=3：Δ=+3.0 dB、sd=0.3 → 显著；Δ=+0.5 dB、sd=0.8 → 无法判定。
+    /// 同时覆盖 compare.json 的 n / mean / sd / paired_delta / verdict 五个字段。
+    #[test]
+    fn three_repeats_significant_vs_inconclusive() {
+        let dir = TempDir::new("three");
+        for tag in ["joint-global-100", "joint-pl-100"] {
+            for i in 1..=3 {
+                dir.touch(&format!("{tag}_{i}.wav"));
+            }
+        }
+        for i in 1..=3 {
+            dir.touch(&format!("{BASELINE_ID}_{i}.wav"));
+        }
+        let mut map = FakeMap::new();
+        // 基线三次完全一致（sd=0），于是配对差就等于方案与 −20 dB 的偏移
+        for i in 1..=3 {
+            map.insert(format!("{BASELINE_ID}_{i}"), (-20.0, 0.400));
+        }
+        // Δ = [3.3, 3.0, 2.7] → 均值 +3.0、sd 0.3 → 显著
+        map.insert("joint-global-100_1".to_string(), (-16.7, 0.400));
+        map.insert("joint-global-100_2".to_string(), (-17.0, 0.410));
+        map.insert("joint-global-100_3".to_string(), (-17.3, 0.420));
+        // Δ = [1.3, 0.5, −0.3] → 均值 +0.5、sd 0.8 → 无法判定
+        map.insert("joint-pl-100_1".to_string(), (-18.7, 0.400));
+        map.insert("joint-pl-100_2".to_string(), (-19.5, 0.410));
+        map.insert("joint-pl-100_3".to_string(), (-20.3, 0.420));
+
+        let analyze = fake(&map);
+        let st = steps(&[
+            ("joint-global-100", -25.0, 0.400),
+            ("joint-pl-100", -25.0, 0.400),
+            (BASELINE_ID, -12.0, 0.400),
+        ]);
+        let rep = compare_report(&st, dir.dir(), &analyze);
+        assert_eq!(rep.measured, 3);
+        assert_eq!(rep.exit_code(), 0);
+
+        let global = &rep.rows[0];
+        assert_eq!(global.n(), 3);
+        assert!(close(global.edc50.mean, -17.0, 1e-9));
+        assert!(close(global.edc50.sd.expect("sd"), 0.3, 1e-9));
+        let g = global.paired_edc50.as_ref().expect("应有与基线的配对差");
+        assert_eq!(g.indices, vec![1, 2, 3]);
+        assert!(close(g.judged.stats.mean, 3.0, 1e-9));
+        assert!(close(g.judged.stats.sd.expect("sd"), 0.3, 1e-9));
+        assert_eq!(
+            g.judged.verdict,
+            Verdict::Significant,
+            "Δ=+3.0、sd=0.3 必须判显著：{}",
+            g.judged.reason
+        );
+
+        let pl = &rep.rows[1];
+        let p = pl.paired_edc50.as_ref().expect("应有与基线的配对差");
+        assert!(close(p.judged.stats.mean, 0.5, 1e-9));
+        assert!(close(p.judged.stats.sd.expect("sd"), 0.8, 1e-9));
+        assert_eq!(
+            p.judged.verdict,
+            Verdict::Inconclusive,
+            "Δ=+0.5、sd=0.8 必须判无法判定：{}",
+            p.judged.reason
+        );
+
+        // EDT：0.400/0.410/0.420 减 0.400 → [0, 10, 20] ms（均值 10、sd 10）→ |10| ≤ 2×10 → 无法判定
+        let ge = global.paired_edt.as_ref().expect("应有 EDT 配对差");
+        assert!(close(ge.judged.stats.mean, 10.0, 1e-6));
+        assert_eq!(ge.judged.verdict, Verdict::Inconclusive);
+
+        // JSON 字段：n / mean / sd / paired_delta / verdict
+        let v = report_json(&rep, Path::new("runsheet.json"), dir.dir(), "t");
+        let r0 = &v["rows"][0];
+        assert_eq!(r0["n"], 3);
+        assert!(close(r0["mean"].as_f64().expect("mean"), -17.0, 1e-9));
+        assert!(close(r0["sd"].as_f64().expect("sd"), 0.3, 1e-9));
+        assert_eq!(r0["verdict"], "significant");
+        assert_eq!(r0["paired_delta"]["vs"], BASELINE_ID);
+        assert_eq!(r0["paired_delta"]["edc50_db"]["verdict"], "significant");
+        assert_eq!(r0["paired_delta"]["edc50_db"]["n"], 3);
+        assert_eq!(r0["paired_delta"]["edt_ms"]["verdict"], "inconclusive");
+        assert_eq!(r0["samples"].as_array().expect("samples").len(), 3);
+        assert_eq!(r0["measured_edc50"].as_f64(), r0["mean"].as_f64());
+
+        let r1 = &v["rows"][1];
+        assert_eq!(r1["n"], 3);
+        assert_eq!(r1["verdict"], "inconclusive");
+        assert_eq!(r1["paired_delta"]["edc50_db"]["verdict"], "inconclusive");
+
+        // 全部两两配对：3 个方案 → 3 对，且与基线的两对排在最前
+        let pairs = v["pairs"].as_array().expect("pairs");
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(pairs[0]["b"], BASELINE_ID);
+        assert_eq!(pairs[0]["with_baseline"], true);
+        assert_eq!(pairs[0]["a"], "joint-global-100");
+        assert_eq!(pairs[0]["edc50_db"]["verdict"], "significant");
+        assert_eq!(pairs[1]["a"], "joint-pl-100");
+        assert_eq!(pairs[1]["edc50_db"]["verdict"], "inconclusive");
+        assert_eq!(pairs[2]["with_baseline"], false);
+        assert!(
+            serde_json::to_string(&v).is_ok(),
+            "含 null 的 JSON 必须能序列化"
+        );
+    }
+
+    // ------------------------------------------------ 配对方式 / 缺重复
+
+    /// 配对只按序号 i：缺 _2 时用剩下样本算并注明 n=2，且配对均值 ≠ 非配对均值。
+    ///
+    /// 构造 _1 高、_3 低且两组样本集合不同的数据；如果实现是「两组均值相减」，得到的是 −1.67，
+    /// 按 i 配对才是 −5.00。这两个数必须被区分开。
+    #[test]
+    fn pairing_by_index_not_by_pooled_mean() {
+        let dir = TempDir::new("paired");
+        for i in 1..=3 {
+            dir.touch(&format!("joint-global-100_{i}.wav"));
+        }
+        dir.touch(&format!("{BASELINE_ID}_1.wav"));
+        dir.touch(&format!("{BASELINE_ID}_3.wav"));
+
+        let mut map = FakeMap::new();
+        map.insert("joint-global-100_1".to_string(), (-20.0, 0.400));
+        map.insert("joint-global-100_2".to_string(), (-20.0, 0.401));
+        map.insert("joint-global-100_3".to_string(), (-40.0, 0.402));
+        map.insert(format!("{BASELINE_ID}_1"), (-25.0, 0.400));
+        map.insert(format!("{BASELINE_ID}_3"), (-25.0, 0.400));
+
+        let analyze = fake(&map);
+        let st = steps(&[
+            ("joint-global-100", -25.0, 0.400),
+            (BASELINE_ID, -12.0, 0.400),
+        ]);
+        let rep = compare_report(&st, dir.dir(), &analyze);
+
+        let a = &rep.rows[0];
+        let b = &rep.rows[1];
+        assert_eq!(a.n(), 3);
+        assert_eq!(b.n(), 2, "基线缺 _2：用剩下的 _1/_3（不整体失败）");
+        assert!(
+            b.notes.iter().any(|n| n.contains("n=2")),
+            "必须注明 n=2：{:?}",
+            b.notes
+        );
+        assert_eq!(b.status, "OK", "缺一个重复仍然算测到");
+
+        let pd = a.paired_edc50.as_ref().expect("应有配对差");
+        assert_eq!(pd.indices, vec![1, 3], "只按共同序号 1/3 配对");
+        assert_eq!(pd.judged.stats.n, 2);
+        assert!(close(pd.judged.stats.mean, -5.0, 1e-9), "配对均值应为 −5.0");
+        // 非配对（两组各自均值相减）会是 −1.667：必须不同，证明没有跨序号混算
+        let unpaired = a.edc50.mean - b.edc50.mean;
+        assert!(
+            close(unpaired, -1.666_666_666_7, 1e-6),
+            "对照组（非配对）均值差应为 −1.667，实际 {unpaired:.4}"
+        );
+        assert!(
+            (pd.judged.stats.mean - unpaired).abs() > 1.0,
+            "配对均值 {:.3} 与非配对均值 {unpaired:.3} 必须明显不同",
+            pd.judged.stats.mean
+        );
+        assert_eq!(
+            pd.judged.verdict,
+            Verdict::Inconclusive,
+            "n=2 必须无法判定：{}",
+            pd.judged.reason
+        );
+        assert!(pd.judged.reason.contains("n 不足"));
+    }
+
+    // ------------------------------------------------ NOT_RUN / 空目录
+
+    /// 缺录音的 tag 标 NOT_RUN（不是失败）：不因为某个重复次数缺失就整体失败；
+    /// 退出码沿用 0/6/7 的既有惯例。
+    #[test]
+    fn missing_recordings_are_not_run() {
+        let dir = TempDir::new("missing");
+        dir.touch("joint-global-100_1.wav");
+        dir.touch("joint-global-100_3.wav");
+        dir.touch("baseline-nosupport.wav");
+        let mut map = FakeMap::new();
+        map.insert("joint-global-100_1".to_string(), (-20.0, 0.400));
+        map.insert("joint-global-100_3".to_string(), (-30.0, 0.402));
+        map.insert("baseline-nosupport".to_string(), (-25.0, 0.400));
+        let analyze = fake(&map);
+        let st = steps(&[
+            ("joint-global-100", -25.0, 0.400),
+            ("joint-pl-100", -25.0, 0.400),
+            (BASELINE_ID, -12.0, 0.400),
+        ]);
+        let rep = compare_report(&st, dir.dir(), &analyze);
+        assert_eq!(rep.rows[0].n(), 2, "缺 _2 不整体失败：用剩下的 2 个样本");
+        assert!(rep.rows[0].notes.iter().any(|n| n.contains("n=2")));
+        assert_eq!(rep.rows[1].status, "NOT_RUN");
+        assert!(rep.rows[1]
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("缺录音"));
+        assert_eq!(rep.rows[2].status, "OK", "基线单次命名照样认");
+        assert_eq!(rep.rows[2].n(), 1);
+        assert_eq!(rep.measured, 2);
+        assert_eq!(rep.exit_code(), 7, "只测到一部分 → 7");
+
+        let v = report_json(&rep, Path::new("runsheet.json"), dir.dir(), "t");
+        assert_eq!(v["steps_measured"], 2);
+        assert_eq!(v["steps_total"], 3);
+        let nr = &v["rows"][1];
+        assert_eq!(nr["status"], "NOT_RUN");
+        assert_eq!(nr["n"], 0);
+        assert!(
+            nr["mean"].is_null() && nr["sd"].is_null(),
+            "NOT_RUN 不能编数值"
+        );
+        assert_eq!(nr["verdict"], "inconclusive");
+        assert!(serde_json::to_string(&v).is_ok());
+    }
+
+    /// 空目录 / 不存在的目录：不 panic，全部 NOT_RUN，退出码 6。
+    #[test]
+    fn empty_or_missing_dir_is_not_run() {
+        let dir = TempDir::new("empty");
+        let map = FakeMap::new();
+        let analyze = fake(&map);
+        let st = steps(&[
+            ("joint-global-100", -25.0, 0.400),
+            (BASELINE_ID, -12.0, 0.400),
+        ]);
+
+        let rep = compare_report(&st, dir.dir(), &analyze);
+        assert_eq!(rep.measured, 0);
+        assert!(rep.rows.iter().all(|r| r.status == "NOT_RUN"));
+        assert_eq!(rep.exit_code(), 6, "一条都没测到 → 6");
+        let v = report_json(&rep, Path::new("runsheet.json"), dir.dir(), "t");
+        assert_eq!(v["rows"][0]["n"], 0);
+        assert_eq!(v["rows"][0]["verdict"], "inconclusive");
+        assert!(v["pairs"].as_array().expect("pairs").is_empty());
+
+        // 目录根本不存在：同样不 panic
+        let missing = std::env::temp_dir().join("khaen_repeat_385_does_not_exist");
+        let _ = std::fs::remove_dir_all(&missing);
+        let rep2 = compare_report(&st, &missing, &analyze);
+        assert_eq!(rep2.exit_code(), 6);
+        assert!(rep2.rows.iter().all(|r| r.status == "NOT_RUN"));
+        assert!(rep2.pairs.is_empty());
+    }
+
+    /// 基线没测到时不许拿别的方案顶替：判定写「基线录音没测到」，配对差为 null。
+    #[test]
+    fn missing_baseline_leaves_pairs_null() {
+        let dir = TempDir::new("nobase");
+        for i in 1..=3 {
+            dir.touch(&format!("joint-global-100_{i}.wav"));
+        }
+        let mut map = FakeMap::new();
+        for i in 1..=3 {
+            map.insert(format!("joint-global-100_{i}"), (-20.0 + i as f64, 0.400));
+        }
+        let analyze = fake(&map);
+        let st = steps(&[
+            ("joint-global-100", -25.0, 0.400),
+            (BASELINE_ID, -12.0, 0.400),
+        ]);
+        let rep = compare_report(&st, dir.dir(), &analyze);
+        assert_eq!(rep.rows[0].n(), 3);
+        assert!(rep.rows[0].paired_edc50.is_none(), "基线没测到就没有配对差");
+        let (v, why) = rep.rows[0].verdict(true);
+        assert_eq!(v, Verdict::Inconclusive);
+        assert!(why.contains("基线"), "原因要写明基线没测到：{why}");
+        let j = compare_row_json(&rep.rows[0]);
+        assert!(j["paired_delta"].is_null());
+        assert_eq!(rep.exit_code(), 7);
+    }
+
+    // ------------------------------------------------ 真音频端到端（N=1 回归）
+
+    /// 端到端：真音频走完整 compare()，N=1 的 measured_edc50 / measured_edt_s / delta /
+    /// mic_peak / measured.peak_idx 必须与**直接调用 analyze_recording** 逐位相同
+    /// （改动前 compare 调的就是这两个函数，所以这是「N=1 行为不变」的守门测试）。
+    ///
+    /// 用 25 s 扫频（与真窗口同长度）+ .f64 录音，所以这条要跑十几秒；其余统计测试都用假分析器。
+    #[test]
+    fn single_file_compare_matches_direct_analysis() {
+        let p = LabParams::default();
+        p.validate().expect("默认参数应合法");
+        let sweep = make_sweep(p.fs, SWEEP_BAND.0, SWEEP_BAND.1, RENDER_SWEEP_S, 10.0);
+        let peak_ref = 4800usize;
+        // 已知响应：峰在 peak_ref，之后按 0.2 s 衰减的两个模态
+        let mut y = vec![0.0f64; p.seg];
+        for i in peak_ref..p.seg {
+            let t = (i - peak_ref) as f64 / p.fs;
+            y[i] = (-t / 0.2).exp() * (2.0 * std::f64::consts::PI * 62.0 * t).sin();
+        }
+        // 录音 = y 与 sweep 卷积（长度正好过 analyze_recording 的「尾部够一个评价窗」闸门）
+        let fft = Fft::new(next_pow2(y.len() + sweep.len()));
+        let mut rec = fft.convolve(&y, &sweep, y.len() + sweep.len() - 1);
+        rec.truncate(y.len() + sweep.len() - 1);
+
+        let dir = TempDir::new("e2e_single");
+        let path = dir.dir().join("joint-pl-100.f64");
+        let bytes: Vec<u8> = rec.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(&path, &bytes).expect("写 f64 录音");
+        let pred_edc50 = -27.0f64;
+        let runsheet = dir.dir().join("runsheet.json");
+        let sheet = json!({
+            "kind": "runsheet",
+            "steps": [{
+                "order": 1,
+                "scheme": "joint-pl-100",
+                "predicted": { "edc_db": { "50": pred_edc50 }, "peak_idx": peak_ref },
+                "predicted_edt_s": 0.3,
+            }],
+        });
+        std::fs::write(
+            &runsheet,
+            serde_json::to_string_pretty(&sheet).expect("序列化 runsheet"),
+        )
+        .expect("写 runsheet");
+
+        // 直接口径（改动前 compare 调的就是这两个函数）
+        let mic = io::read_audio(&path).expect("读回录音");
+        let (want_resp, want_edt, want_pk) =
+            analyze_recording(&mic, &sweep, &p, peak_ref).expect("直接分析");
+
+        let rc = compare(
+            dir.dir(),
+            &[
+                "--runsheet".to_string(),
+                runsheet.display().to_string(),
+                "--dir".to_string(),
+                dir.dir().display().to_string(),
+            ],
+        )
+        .expect("compare 应成功");
+        assert_eq!(rc, 0, "唯一一步测到 → 退出码 0");
+
+        let text =
+            std::fs::read_to_string(dir.dir().join("compare.json")).expect("读 compare.json");
+        let doc: Value = serde_json::from_str(&text).expect("解析 compare.json");
+        let row = &doc["rows"][0];
+        assert_eq!(row["status"], "OK");
+        assert_eq!(row["n"], 1);
+        assert!(row["sd"].is_null(), "N=1 的 sd 必须是 null");
+        assert_eq!(
+            row["measured_edc50"].as_f64(),
+            Some(want_resp.edc[1]),
+            "measured_edc50 必须与直接分析逐位相同"
+        );
+        assert_eq!(row["measured_edt_s"].as_f64(), Some(want_edt));
+        assert_eq!(
+            row["delta_edc50_db"].as_f64(),
+            Some(want_resp.edc[1] - pred_edc50)
+        );
+        let d_edt = row["delta_edt_ms"].as_f64().expect("delta_edt_ms");
+        assert!(
+            (d_edt - (want_edt - 0.3) * 1e3).abs() < 1e-9,
+            "delta_edt_ms 应与直接分析一致：{d_edt} vs {}",
+            (want_edt - 0.3) * 1e3
+        );
+        assert_eq!(row["mic_peak_dbfs"].as_f64(), Some(want_pk));
+        assert_eq!(
+            row["measured"]["peak_idx"].as_u64(),
+            Some(want_resp.peak_idx as u64)
+        );
+        assert_eq!(
+            row["measured"]["edc_db"]["50"].as_f64(),
+            Some(want_resp.edc[1])
+        );
+        assert_eq!(row["verdict"], "inconclusive", "单次测量不得判显著");
+        // compare.md 也必须落盘（判据与表注写在同一处）
+        assert!(dir.dir().join("compare.md").exists(), "应写出 compare.md");
+    }
+}
 /// 机制诊断：support<1 时「理想混合目标」自己有多快衰减。
 /// 用途：判断 joint-pl-partial 的预测（强支援 vs 弱支援衰减几乎相同）是
 /// 「物理上就该如此」还是「两者都被同一个误差地板压住了」。
