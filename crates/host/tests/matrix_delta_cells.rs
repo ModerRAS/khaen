@@ -186,6 +186,110 @@ fn lane_values(interleaved: &[f32], lanes: usize, lane: usize) -> Vec<f32> {
         .collect()
 }
 
+/// 每块耗时中位数（先热身 50 块，再跑 `iterations` 次单块计时）。
+fn median_block_us(
+    graph: &mut PlanGraph,
+    input: &[f32],
+    output: &mut [f32],
+    iterations: usize,
+) -> f64 {
+    for _ in 0..50 {
+        graph.process(input, output);
+    }
+    let mut samples = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let start = std::time::Instant::now();
+        graph.process(input, output);
+        samples.push(start.elapsed().as_secs_f64() * 1e6);
+    }
+    let _ = std::hint::black_box(output[0]);
+    samples.sort_by(f64::total_cmp);
+    samples[iterations / 2]
+}
+
+/// D-1 图级性能证据：部署形态（5 条 δ@4080）整图 `PlanGraph::process` 每块耗时"改动前 vs 改动后"。
+///
+/// 运行（**必须 --release**，本机数字，只代表这台机器）：
+///
+/// ~~~text
+/// cargo test -p khaen-host --release --offline --test matrix_delta_cells -- --ignored --nocapture bench_deployed_graph
+/// ~~~
+///
+/// "改动前"用同一形状、δ 判定失败的系数集（同一格加一个 1e-3 尾抽头 → 逐样本卷积），所以
+/// 两侧的 taps / 非零格数 / 静音格数 / 缓冲长度完全一致。
+#[test]
+#[ignore = "性能证据：需要 --release 与 --nocapture"]
+fn bench_deployed_graph_delta_against_convolution() {
+    let lanes = 5;
+    let taps = DELTA_TAP + 1;
+    let iterations = 1000;
+    let budget_us = BLOCK_FRAMES as f64 / 48_000.0 * 1e6;
+
+    let make_coeffs = |conv: bool| {
+        let mut coeffs = vec![0.0f32; lanes * lanes * taps];
+        for lane in 0..lanes {
+            let diag = (lane * lanes + lane) * taps;
+            coeffs[diag + DELTA_TAP] = 1.0;
+            if conv {
+                // 判定失败的一格：加 1e-3 尾抽头（> 1e-12），tap 数不变
+                coeffs[diag] = 1e-3;
+            }
+        }
+        coeffs
+    };
+    let mut delta_graph = compile(
+        &matrix_only_plan(
+            MatrixSection::single_band(
+                lanes as u16,
+                lanes as u16,
+                1,
+                1,
+                taps as u32,
+                make_coeffs(false),
+            ),
+            lanes,
+        ),
+        lanes,
+    );
+    let mut conv_graph = compile(
+        &matrix_only_plan(
+            MatrixSection::single_band(
+                lanes as u16,
+                lanes as u16,
+                1,
+                1,
+                taps as u32,
+                make_coeffs(true),
+            ),
+            lanes,
+        ),
+        lanes,
+    );
+
+    let mut input = vec![0.0f32; BLOCK_FRAMES * lanes];
+    let mut output = vec![0.0f32; BLOCK_FRAMES * lanes];
+    for frame in 0..BLOCK_FRAMES {
+        input[frame * lanes] = if frame % 2 == 0 { 0.5 } else { -0.5 };
+    }
+    let conv_us = median_block_us(&mut conv_graph, &input, &mut output, iterations);
+    let delta_us = median_block_us(&mut delta_graph, &input, &mut output, iterations);
+    let ratio = delta_us / conv_us;
+    println!("[D-1 图级] 5x5 / taps={taps} / 5 条 δ@{DELTA_TAP} / 块长 {BLOCK_FRAMES} @ 48 kHz");
+    println!(
+        "  改动前整图：p50 = {conv_us:9.1} µs/块 = {:.1}% 预算",
+        conv_us / budget_us * 100.0
+    );
+    println!(
+        "  改动后整图：p50 = {delta_us:9.3} µs/块 = {:.3}% 预算",
+        delta_us / budget_us * 100.0
+    );
+    println!("  比值 = {:.4}%（目标 < 1%）", ratio * 100.0);
+    assert!(
+        ratio < 0.01,
+        "图级 δ 路径 {delta_us} µs 未达到 < 1% 原路径（{conv_us} µs）的目标（比值 {ratio}）"
+    );
+}
+
 // ===========================================================================
 // 测试
 // ===========================================================================
