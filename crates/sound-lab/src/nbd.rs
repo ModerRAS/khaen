@@ -21,9 +21,12 @@
 //!   khaen-sound lab nbd --scheme <id|baseline-nosupport|系数目录> --seed <N> [...]
 //!       造两个 22 声道 WAV：<scheme> 与 baseline-nosupport（F=I，完全不做滤波），
 //!       并写出 runsheet.json（预测值 + 明天的命令）。只算与落盘，不出声。
+//!       同一个 --out 里换 scheme 再跑**不再整文件覆盖**：v2 按步骤 id 合并
+//!       （见 [RUNSHEET_SCHEMA]），旧格式先备份成 runsheet.json.bak-<时间戳>。
 //!
 //!   khaen-sound lab nbd-compare [--runsheet <json>] [--dir <录音目录>]
 //!       读 runsheet + 同名录音，出「预测 / 实测 / 差」三列；缺录音标 NOT_RUN。
+//!       合并过的 runsheet 会逐个 scheme 给 Δ(该 scheme − 基线)；缺基线标 NOT_RUN。
 //!
 //! # 边界（硬约束）
 //!
@@ -49,6 +52,7 @@
 //! 6. 预测列 = 把同一批驱动信号过 plant 卷积仿真出「麦克风会听到什么」，再用**同一套**分析。
 //!    所以「预测 / 实测」的差只反映 plant 准不准，不反映口径差。
 
+use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 
@@ -1416,6 +1420,311 @@ fn write_wav(
     Ok(())
 }
 
+// ---------------------------------------------------------------- runsheet（按 scheme 合并）
+
+/// runsheet 的格式版本：**v2 起按 scheme 合并**。
+///
+/// 为什么必须合并（2026-12-14 烟测实测）：`lab nbd --scheme A --out DIR` 与
+/// `--scheme B --out DIR` 是**同一个目录里的两次运行**（窗口脚本就是先 joint、
+/// 后 baseline），v1 每次整文件重写 ⇒ A 的步骤被 B 覆盖，`nbd-compare` 只剩最后
+/// 那个 scheme，**Δ(支援 − 基线) 直接消失** —— 丢的是「比不做强多少」这个唯一判据。
+///
+/// 合并的键是**步骤 id**（`nbd_<scheme>`）：它就是 WAV 文件名里那一段、
+/// `nbd-compare` 找录音用的那一段，也是 `--scheme` 的落盘投影。同一个 id 重跑
+/// （换 seed / 换 gain / 换系数目录重设计）⇒ 原地更新（`created` 保留、`updated`
+/// 刷新、值取最新），不产生重复条目；其它 id 的条目逐字原样保留。
+pub const RUNSHEET_SCHEMA: &str = "khaen-sound-lab/nbd-runsheet/v2";
+
+/// 旧 runsheet 的备份前缀：`runsheet.json.bak-<时间戳>`（与 runsheet.json 同目录）。
+///
+/// 为什么备份而不是覆盖：v1 文件里那一个 scheme 的预测值/文件指纹是**测过的现场
+/// 记录**，静默丢掉就等于让明天没法复盘「上一版预测是多少」。
+pub const RUNSHEET_BAK_PREFIX: &str = "runsheet.json.bak-";
+
+/// 一次 `lab nbd` 运行里与 runsheet 顶层有关的量（合并只看这些 + 本次 steps）。
+///
+/// 顶层这些字段是**本次运行**的值（兼容 v1 读者：`seed`/`burst_s` 等还能读到）；
+/// **权威值在每个 step 里** —— 合并后各 scheme 的 seed / 段结构可以不同，
+/// compare 按每个 step 自己那份重建匹配滤波参考。
+struct RunsheetRun<'a> {
+    scheme: &'a str,
+    scheme_source: &'a Value,
+    seed: u64,
+    lead_s: f64,
+    burst_s: f64,
+    silence_s: f64,
+    level_dbfs: f64,
+    play_gain_db: f64,
+    predicted_spl_db: f64,
+    noise_floor_dbfs: f64,
+    noise_floor_spl_db: f64,
+    stimulus_snr_db: f64,
+    measured_chain_snr_db: f64,
+    now: String,
+}
+
+/// 合并写 runsheet 的结果（打印告警 / 测试断言用）。
+struct RunsheetMerge {
+    path: PathBuf,
+    /// 合并后文件里的全部步骤数（= 顶层 `total_steps`）。
+    total_steps: usize,
+    /// 合并后文件里的步骤 id，按文件里 `schemes` 的顺序。
+    schemes: Vec<String>,
+    /// 旧文件不可合并、已备份重建时的（备份路径, 告警文案）。
+    rebuilt: Option<(PathBuf, String)>,
+}
+
+/// 旧 runsheet 的判定结果。
+enum ExistingRunsheet {
+    /// 文件不存在：第一次运行。
+    Missing,
+    /// v2（kind 对 + 有 schemes 数组）：可以合并。
+    V2(Value),
+    /// 旧格式 / 不是 nbd / 解析失败：备份后重建，`String` 是原因。
+    Rebuild(String),
+}
+
+/// 读旧 runsheet 并判定能不能合并（**只读，不动文件**）。
+fn read_existing_runsheet(path: &Path) -> ExistingRunsheet {
+    if !path.is_file() {
+        return ExistingRunsheet::Missing;
+    }
+    let text = match io::read_text(path) {
+        Ok(t) => t,
+        Err(e) => return ExistingRunsheet::Rebuild(format!("读不了：{e:#}")),
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+        return ExistingRunsheet::Rebuild("不是合法 JSON".to_string());
+    };
+    match doc.get("kind").and_then(Value::as_str) {
+        Some("nbd_runsheet") => {}
+        other => {
+            return ExistingRunsheet::Rebuild(format!(
+                "kind={other:?} 不是 nbd 的 runsheet（可能是 lab bench 的）"
+            ))
+        }
+    }
+    if !matches!(doc.get("schemes"), Some(Value::Array(_))) {
+        return ExistingRunsheet::Rebuild(
+            "旧格式：没有 schemes 键（v1 每次整文件重写，没有合并信息）".to_string(),
+        );
+    }
+    if !matches!(doc.get("steps"), Some(Value::Array(_))) {
+        return ExistingRunsheet::Rebuild("没有 steps 数组（文件不完整）".to_string());
+    }
+    ExistingRunsheet::V2(doc)
+}
+
+/// 备份 runsheet 到 `runsheet.json.bak-<时间戳>`（同一秒撞名就追加 -2、-3…），返回备份路径。
+///
+/// 用**复制**不用改名：改名失败可能把旧文件弄丢；复制失败时原文件还在，这里直接报错。
+/// 时间戳来自 [report::now_string]（含 `:` 与 `+`，Windows 文件名不允许）⇒ 非字母数字
+/// 一律换成 `-`：`2026-12-14T19-20-43-08-00`。
+fn backup_runsheet(path: &Path) -> Result<PathBuf> {
+    let stamp: String = report::now_string()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    for k in 1..=99u32 {
+        let name = if k == 1 {
+            format!("{RUNSHEET_BAK_PREFIX}{stamp}")
+        } else {
+            format!("{RUNSHEET_BAK_PREFIX}{stamp}-{k}")
+        };
+        let cand = dir.join(name);
+        if cand.exists() {
+            continue;
+        }
+        std::fs::copy(path, &cand)
+            .with_context(|| format!("备份 {} 到 {}", path.display(), cand.display()))?;
+        return Ok(cand);
+    }
+    bail!(
+        "{} 的备份名连续撞了 99 次，放弃（不覆盖任何已有备份）",
+        path.display()
+    )
+}
+
+/// 旧 steps 按旧 `schemes` 列表的顺序排好；`schemes` 里没提到的按原顺序接在后面。
+///
+/// 顺序是给人看的（表里第一行就是最先跑的那个 scheme），不能因为某次重跑就跳位；
+/// 但**绝不允许**因为 `schemes` 与 `steps` 不一致就把步骤丢掉。
+fn ordered_old_steps(existing: Option<&Value>) -> Vec<Value> {
+    let Some(doc) = existing else {
+        return Vec::new();
+    };
+    let mut rest: Vec<Value> = doc
+        .get("steps")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut out: Vec<Value> = Vec::new();
+    if let Some(ids) = doc.get("schemes").and_then(Value::as_array) {
+        for id in ids.iter().filter_map(Value::as_str) {
+            if let Some(i) = rest
+                .iter()
+                .position(|s| s.get("scheme").and_then(Value::as_str) == Some(id))
+            {
+                out.push(rest.remove(i));
+            }
+        }
+    }
+    out.extend(rest);
+    out
+}
+
+/// 一个步骤自己的段长（秒）：合并后的 `estimated_seconds` 用（各 scheme 可以不一样长）。
+fn step_seconds(step: &Value) -> f64 {
+    ["lead_s", "burst_s", "silence_s"]
+        .iter()
+        .filter_map(|k| step.get(*k).and_then(Value::as_f64))
+        .sum()
+}
+
+/// 合并：旧 doc（可无）+ 本次运行的 steps → 新 doc。纯函数，不碰磁盘。
+fn merge_runsheet(existing: Option<&Value>, run: &RunsheetRun<'_>, new_steps: Vec<Value>) -> Value {
+    // 本次要写的条目：按 id 排队（同一次运行里两个 id 不会重复：scheme 的步 + 基线步）
+    let mut pending: Vec<Value> = new_steps;
+    // 1) 旧顺序扫描：同 id ⇒ 用新条目原地替换（created 沿用旧的），否则原样保留
+    let mut merged: Vec<Value> = Vec::new();
+    for old in ordered_old_steps(existing) {
+        // id 存成 String：下面 None 分支要 move old，借不到它的字段
+        let Some(id) = old
+            .get("scheme")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let hit = pending
+            .iter()
+            .position(|s| s.get("scheme").and_then(Value::as_str) == Some(id.as_str()));
+        match hit {
+            Some(k) => {
+                let mut fresh = pending.remove(k);
+                // 幂等：同一条目重跑只刷新值，创建时间仍是第一次
+                if let Some(c) = old.get("created").cloned() {
+                    if let Some(obj) = fresh.as_object_mut() {
+                        obj.insert("created".to_string(), c);
+                    }
+                }
+                merged.push(fresh);
+            }
+            None => merged.push(old),
+        }
+    }
+    // 2) 新 scheme 追加在后面
+    merged.extend(pending);
+
+    // 3) 基线步固定在最后：它是所有 Δ 行的参照物，位置不能随运行顺序漂
+    let (mut support, mut baseline): (Vec<Value>, Vec<Value>) = merged
+        .into_iter()
+        .partition(|s| s.get("role").and_then(Value::as_str) != Some("baseline"));
+    support.append(&mut baseline);
+    let mut steps = support;
+    for (k, s) in steps.iter_mut().enumerate() {
+        if let Some(obj) = s.as_object_mut() {
+            obj.insert("order".to_string(), json!(k + 1));
+        }
+    }
+
+    let schemes: Vec<String> = steps
+        .iter()
+        .filter_map(|s| s.get("scheme").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let total_steps = steps.len();
+    let estimated_seconds: f64 = steps.iter().map(step_seconds).sum::<f64>() + 4.0;
+    // runsheet 自身的创建时间：第一次写下的那个（不是本次运行的）
+    let created = existing
+        .and_then(|d| d.get("created"))
+        .and_then(Value::as_str)
+        .unwrap_or(&run.now)
+        .to_string();
+
+    json!({
+        "kind": "nbd_runsheet",
+        "schema": RUNSHEET_SCHEMA,
+        // 兼容 v1 读者：顶层这些是「本次运行」的值；权威值在每个 step 里。
+        "scheme": run.scheme,
+        "scheme_source": run.scheme_source,
+        // v2：合并信息
+        "schemes": schemes,
+        "total_steps": total_steps,
+        "burst_s": run.burst_s,
+        "silence_s": run.silence_s,
+        "lead_s": run.lead_s,
+        "content_channels": CONTENT_CHANNELS,
+        "seed": run.seed,
+        "level_dbfs": run.level_dbfs,
+        "play_gain_db": run.play_gain_db,
+        "predicted_spl_db": run.predicted_spl_db,
+        "spl_ceiling_db": SPL_CEILING_DB,
+        "noise_floor_dbfs": run.noise_floor_dbfs,
+        "noise_floor_spl_db": run.noise_floor_spl_db,
+        "stimulus_snr_db": run.stimulus_snr_db,
+        "min_stimulus_snr_db": MIN_STIMULUS_SNR_DB,
+        "measured_chain_snr_db": run.measured_chain_snr_db,
+        "analysis": {
+            "band_hz": [CONTENT_BAND.0, CONTENT_BAND.1],
+            "at": "突发终点（起点由累积能量/匹配滤波求，终点 = 起点 + burst_s）",
+            "edc_ms": EDC_MS,
+            "edt": "-5 -> -25 dB 斜率外推 60 dB（与 khaen-sound decay 同一公式）",
+            "edc_source": "metrics::edc_at（与 metrics::evaluate 的 EDC 同一函数）",
+            "band_limit": "decay::band_limit_pub（与 khaen-sound decay 同一实现）",
+        },
+        "gate_required": true,
+        "restore_silence_after_each": true,
+        "estimated_seconds": estimated_seconds,
+        "labs": ["实测", "预测", "NOT_RUN"],
+        "steps": steps,
+        "note": "只描述步骤，不触发播放；出声必须先过 khaen-sound gate（含声压闸门）。v2：同一个 --out 里多次 --scheme 按步骤 id 合并，不覆盖别的 scheme；旧格式会先备份成 runsheet.json.bak-<时间戳>。",
+        "created": created,
+        "updated": run.now,
+    })
+}
+
+/// 合并写 `runsheet.json`：旧文件不可合并时先备份（**不静默丢弃**），返回合并结果。
+fn write_runsheet_merged(
+    out_dir: &Path,
+    run: &RunsheetRun<'_>,
+    new_steps: Vec<Value>,
+) -> Result<RunsheetMerge> {
+    let path = out_dir.join("runsheet.json");
+    let mut rebuilt = None;
+    let existing = match read_existing_runsheet(&path) {
+        ExistingRunsheet::Missing => None,
+        ExistingRunsheet::V2(doc) => Some(doc),
+        ExistingRunsheet::Rebuild(reason) => {
+            let bak = backup_runsheet(&path)?;
+            let warn = format!(
+                "已有的 runsheet {} 不能合并（{}）：已备份到 {}，本次按 v2 重建（旧文件里的步骤不并进来，只留在备份里）",
+                path.display(),
+                reason,
+                bak.display()
+            );
+            rebuilt = Some((bak, warn));
+            None
+        }
+    };
+    let doc = merge_runsheet(existing.as_ref(), run, new_steps);
+    io::write_text(&path, &serde_json::to_string_pretty(&doc)?)?;
+    Ok(RunsheetMerge {
+        path,
+        total_steps: doc.get("total_steps").and_then(Value::as_u64).unwrap_or(0) as usize,
+        schemes: doc
+            .get("schemes")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        rebuilt,
+    })
+}
+
 // ---------------------------------------------------------------- 子命令：nbd
 
 fn nbd_usage() -> String {
@@ -1447,7 +1756,9 @@ fn nbd_usage() -> String {
     s.push_str(
         "     预测声压 - 录音底噪 < 12 dB 也拒绝（T381 判据，退出码 8）——太轻只会录到噪声；\n",
     );
-    s.push_str("  6) 写 <out>/nbd.json / runsheet.json / nbd.md（含明天真机要怎么跑）。\n\n");
+    s.push_str("  6) 写 <out>/nbd.json / runsheet.json / nbd.md（含明天真机要怎么跑）；\n");
+    s.push_str("     runsheet 按步骤 id 合并：同一个 --out 换 scheme 再跑**不覆盖**别的 scheme\n");
+    s.push_str("     （v2；旧格式 runsheet 先备份成 runsheet.json.bak-<时间戳> 再重建）。\n\n");
     s.push_str("--scheme 的三种取值:\n");
     s.push_str(&format!("  * bench 固定方案表 id：{plans}\n"));
     s.push_str(&format!(
@@ -1476,6 +1787,13 @@ fn compare_usage() -> String {
     );
     s.push_str("  读 lab nbd 产出的 runsheet.json，逐步骤找同名录音（文件名里含步骤 id），\n");
     s.push_str("  给出 预测 / 实测 / 差 三列；缺录音的步骤标 NOT_RUN。\n");
+    s.push_str(
+        "  合并过的 runsheet（v2）会逐个 scheme 再给一行 Δ(该 scheme - baseline-nosupport)：\n",
+    );
+    s.push_str("  EDC20 / EDC50 / EDT 各一个 delta；缺基线录音或缺该 scheme 录音时 Δ 标 NOT_RUN（不是 0）。\n");
+    s.push_str(
+        "  每个步骤的匹配滤波参考按它自己的 seed/段结构重建（各 scheme 的 seed 可以不同）。\n",
+    );
     s.push_str("  录音支持 .wav / .raw（UMIK S24_3LE）/ .f64；22 声道的播放文件会被拒绝\n");
     s.push_str("  （它不是麦克风录音，读进来会得到完全错误的数）。\n\n");
     s.push_str("  --at-s 覆盖「突发终点」：默认从累积能量自动拟合起点，再 + 突发时长；\n");
@@ -1486,15 +1804,24 @@ fn compare_usage() -> String {
 }
 
 /// 预测列 + 文件名 → runsheet 的一个 step。
-fn step_json(order: usize, art: &FileArt, p: &NbdParams, fs: f64) -> Value {
+///
+/// 每个 step 自带 `run_scheme`/`seed`/`lead_s`/`burst_s`/`silence_s`：合并后的 runsheet
+/// 里各 scheme 的 seed 与段结构可以不同，`nbd-compare` 必须按**这一条**重建
+/// 匹配滤波参考，不能拿顶层那份套到所有步骤上（套错了起点会偏，EDC 直接算错）。
+fn step_json(order: usize, art: &FileArt, p: &NbdParams, fs: f64, now: &str) -> Value {
     json!({
         "order": order,
         "scheme": art.step_id,
         "role": art.role,
+        "run_scheme": p.scheme,
         "wav": art.path.display().to_string(),
         "wav_sha256": art.sha,
         "wav_bytes": art.bytes,
         "play_gain_db": p.gain_db,
+        "seed": p.seed,
+        "lead_s": p.lead_s,
+        "burst_s": p.burst_s,
+        "silence_s": p.silence_s,
         "predicted_spl_db": predict_spl(art.scale.actual_dbfs + p.gain_db),
         "level_dbfs": art.scale.actual_dbfs,
         "burst_start_s": art.analysis.hit.start_s,
@@ -1514,6 +1841,8 @@ fn step_json(order: usize, art: &FileArt, p: &NbdParams, fs: f64) -> Value {
             format!("{}.wav", art.step_id),
         ],
         "fs": fs,
+        "created": now,
+        "updated": now,
     })
 }
 
@@ -1828,50 +2157,40 @@ pub fn run(data_dir: &Path, rest: &[String]) -> Result<i32> {
         }
     }
 
-    // ---- 9) runsheet / nbd.json / nbd.md ----
+    // ---- 9) runsheet（**按 scheme 合并**：同一个 --out 里多次运行不互相覆盖）----
     let created = report::now_string();
-    let steps: Vec<Value> = arts
+    let new_steps: Vec<Value> = arts
         .iter()
         .enumerate()
-        .map(|(k, a)| step_json(k + 1, a, &p, fs))
+        .map(|(k, a)| step_json(k + 1, a, &p, fs, &created))
         .collect();
-    let runsheet = json!({
-        "kind": "nbd_runsheet",
-        "scheme": p.scheme,
-        "scheme_source": filters_ledger.clone(),
-        "burst_s": p.burst_s,
-        "silence_s": p.silence_s,
-        "lead_s": p.lead_s,
-        "content_channels": CONTENT_CHANNELS,
-        "seed": p.seed,
-        "level_dbfs": worst_peak,
-        "play_gain_db": p.gain_db,
-        "predicted_spl_db": spl.predicted_db,
-        "spl_ceiling_db": SPL_CEILING_DB,
-        "noise_floor_dbfs": p.noise_floor_dbfs,
-        "noise_floor_spl_db": noise_spl,
-        "stimulus_snr_db": snr,
-        "min_stimulus_snr_db": MIN_STIMULUS_SNR_DB,
-        "measured_chain_snr_db": real_snr,
-        "analysis": {
-            "band_hz": [band.0, band.1],
-            "at": "突发终点（起点由累积能量拟合，终点 = 起点 + burst_s）",
-            "edc_ms": EDC_MS,
-            "edt": "-5 -> -25 dB 斜率外推 60 dB（与 khaen-sound decay 同一公式）",
-            "edc_source": "metrics::edc_at（与 metrics::evaluate 的 EDC 同一函数）",
-            "band_limit": "decay::band_limit_pub（与 khaen-sound decay 同一实现）",
+    let new_step_count = new_steps.len();
+    let sheet = write_runsheet_merged(
+        &p.out_dir,
+        &RunsheetRun {
+            scheme: &p.scheme,
+            scheme_source: &filters_ledger,
+            seed: p.seed,
+            lead_s: p.lead_s,
+            burst_s: p.burst_s,
+            silence_s: p.silence_s,
+            level_dbfs: worst_peak,
+            play_gain_db: p.gain_db,
+            predicted_spl_db: spl.predicted_db,
+            noise_floor_dbfs: p.noise_floor_dbfs,
+            noise_floor_spl_db: noise_spl,
+            stimulus_snr_db: snr,
+            measured_chain_snr_db: real_snr,
+            now: created.clone(),
         },
-        "gate_required": true,
-        "restore_silence_after_each": true,
-        "total_steps": steps.len(),
-        "estimated_seconds": p.total_s() * steps.len() as f64 + 4.0,
-        "labs": ["实测", "预测", "NOT_RUN"],
-        "steps": steps,
-        "note": "只描述步骤，不触发播放；出声必须先过 khaen-sound gate（含声压闸门）",
-        "created": created,
-    });
-    let runsheet_path = p.out_dir.join("runsheet.json");
-    io::write_text(&runsheet_path, &serde_json::to_string_pretty(&runsheet)?)?;
+        new_steps,
+    )?;
+    let runsheet_path = sheet.path.clone();
+    if let Some((_, warn)) = &sheet.rebuilt {
+        // 备份重建必须留下痕迹：进 notes（控制台 ⚠ + nbd.json + nbd.md 告警段），
+        // 不能只在屏幕上一闪而过。
+        notes.push(warn.clone());
+    }
 
     let nbd_json = json!({
         "schema": "khaen-sound-lab/nbd/v1",
@@ -1988,6 +2307,13 @@ pub fn run(data_dir: &Path, rest: &[String]) -> Result<i32> {
         snr,
         MIN_STIMULUS_SNR_DB
     ));
+    md.push_str(&format!(
+        "- runsheet（按 scheme 合并）：{}；本次 {} 步，合并后共 {} 步（{}）\n",
+        sheet.path.display(),
+        new_step_count,
+        sheet.total_steps,
+        sheet.schemes.join(", ")
+    ));
     md.push_str("\n## 预测（plant 卷积仿真）\n\n");
     for line in predicted_table(&arts) {
         md.push_str(&line);
@@ -2023,7 +2349,13 @@ pub fn run(data_dir: &Path, rest: &[String]) -> Result<i32> {
 
     // ---- 11) 收尾打印 ----
     outln!();
-    outln!("  已写 {}", runsheet_path.display());
+    outln!(
+        "  已写 {}（本次 {} 步；合并后共 {} 步：{}）",
+        runsheet_path.display(),
+        new_step_count,
+        sheet.total_steps,
+        sheet.schemes.join(", ")
+    );
     outln!("  已写 {}", p.out_dir.join("nbd.json").display());
     outln!("  已写 {}", p.out_dir.join("nbd.md").display());
     for n in &notes {
@@ -2155,6 +2487,145 @@ impl Row {
     }
 }
 
+/// Δ 三元组（该 scheme − 基线）：EDC20 / EDC50（dB）与 EDT（ms）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Delta3 {
+    edc20_db: f64,
+    edc50_db: f64,
+    edt_ms: f64,
+}
+
+impl Delta3 {
+    /// a − b。EDC 越负越好、EDT 越短越好 ⇒ **负值 = a 更好**。
+    fn between(a: &TailMetrics, b: &TailMetrics) -> Delta3 {
+        Delta3 {
+            edc20_db: a.edc20_db - b.edc20_db,
+            edc50_db: a.edc50_db - b.edc50_db,
+            edt_ms: (a.edt_s - b.edt_s) * 1e3,
+        }
+    }
+    fn json(self) -> Value {
+        json!({
+            "edc20_db": self.edc20_db,
+            "edc50_db": self.edc50_db,
+            "edt_ms": self.edt_ms,
+        })
+    }
+    fn text(self) -> String {
+        format!(
+            "EDC20 {:+.2} dB，EDC50 {:+.2} dB，EDT {:+.1} ms",
+            self.edc20_db, self.edc50_db, self.edt_ms
+        )
+    }
+}
+
+/// runsheet 里没有基线步骤时 Δ 的唯一诚实答案（**不是 0**，0 会被读成「一样好」）。
+const NO_BASELINE_STEP: &str = "runsheet 里没有 baseline 步（Δ 无从算）";
+
+/// 一个 scheme 相对基线的 Δ（预测 / 实测各一组；缺哪边就标 NOT_RUN）。
+struct SchemeDelta {
+    scheme: String,
+    /// 基线步骤 id（没有基线步时为 None）。
+    baseline: Option<String>,
+    predicted: Option<Delta3>,
+    measured: Option<Delta3>,
+    /// 预测列算不了的原因（NOT_RUN 的说明）。
+    predicted_why: Option<&'static str>,
+    /// 实测列算不了的原因（NOT_RUN 的说明）。
+    measured_why: Option<&'static str>,
+}
+
+/// 逐 scheme 算 Δ(该 scheme − 基线)。
+///
+/// 基线 = rows 里 role == "baseline" 的那一行：合并后的 runsheet 里也只有**一个**
+/// 基线步骤（任何一次运行都会重写 baseline-nosupport 那个 WAV 和它的条目）。
+/// 基线缺失或没录到 ⇒ 这一列只能是 NOT_RUN，绝不能给 0。
+fn scheme_deltas(rows: &[Row]) -> Vec<SchemeDelta> {
+    let baseline = rows.iter().find(|r| r.role == "baseline");
+    let mut out: Vec<SchemeDelta> = Vec::new();
+    for r in rows.iter().filter(|r| r.role != "baseline") {
+        let (predicted, predicted_why) = match (baseline, &r.pred) {
+            (None, _) => (None, Some(NO_BASELINE_STEP)),
+            (_, None) => (None, Some("该步骤没有预测值（老 runsheet？）")),
+            (Some(b), Some(p)) => match &b.pred {
+                Some(bp) => (Some(Delta3::between(p, bp)), None),
+                None => (None, Some("baseline 步没有预测值（老 runsheet？）")),
+            },
+        };
+        let (measured, measured_why) = match (baseline, &r.meas) {
+            (None, _) => (None, Some(NO_BASELINE_STEP)),
+            (_, None) => (None, Some("该步骤缺录音")),
+            (Some(b), Some(m)) => match &b.meas {
+                Some(bm) => (Some(Delta3::between(m, bm)), None),
+                None => (None, Some("baseline 缺录音")),
+            },
+        };
+        out.push(SchemeDelta {
+            scheme: r.step.clone(),
+            baseline: baseline.map(|b| b.step.clone()),
+            predicted,
+            measured,
+            predicted_why,
+            measured_why,
+        });
+    }
+    out
+}
+
+/// Δ 行的文本：**这一份就是屏幕上打出来的**，也原样进 nbd_compare.json 的 delta_lines
+/// （所以「Δ 行到底写了什么」有落盘证据，不用靠肉眼看屏）。
+fn delta_text_lines(deltas: &[SchemeDelta]) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    if deltas.is_empty() {
+        lines.push(
+            "  Δ(各 scheme - baseline)：runsheet 里只有基线步骤，没有可比的 scheme（先跑一个支援 scheme）"
+                .to_string(),
+        );
+        return lines;
+    }
+    let base = deltas
+        .iter()
+        .find_map(|d| d.baseline.clone())
+        .unwrap_or_else(|| format!("nbd_{}", bench::BASELINE_ID));
+    lines.push(format!(
+        "  Δ(各 scheme - {base})（负值 = 比不做更好；NOT_RUN = 缺录音/缺基线，不是 0）："
+    ));
+    for d in deltas {
+        match d.measured {
+            Some(v) => lines.push(format!("    {:<24} 实测：{}", d.scheme, v.text())),
+            None => lines.push(format!(
+                "    {:<24} 实测：NOT_RUN（{}）",
+                d.scheme,
+                d.measured_why.unwrap_or("缺录音")
+            )),
+        }
+        match d.predicted {
+            Some(v) => lines.push(format!("    {:<24} 预测：{}", d.scheme, v.text())),
+            None => lines.push(format!(
+                "    {:<24} 预测：NOT_RUN（{}）",
+                d.scheme,
+                d.predicted_why.unwrap_or("缺预测值")
+            )),
+        }
+    }
+    lines
+}
+
+/// 一个 scheme 的 Δ → JSON（measured 为 null + measured_status = NOT_RUN，**不写 0**）。
+fn scheme_delta_json(d: &SchemeDelta) -> Value {
+    json!({
+        "scheme": d.scheme,
+        "vs": d.baseline,
+        "predicted": d.predicted.map(Delta3::json),
+        "predicted_status": if d.predicted.is_some() { "OK" } else { "NOT_RUN" },
+        "predicted_note": d.predicted_why,
+        "measured": d.measured.map(Delta3::json),
+        "measured_status": if d.measured.is_some() { "OK" } else { "NOT_RUN" },
+        "measured_note": d.measured_why,
+        "note": "Δ = 该 scheme - baseline；EDC 越负越好、EDT 越短越好，所以负值 = 该 scheme 更好",
+    })
+}
+
 /// Option<f64> → 定宽文本（None 打短横线）。
 fn fmt_opt(v: Option<f64>, decimals: usize, signed: bool) -> String {
     match v {
@@ -2224,9 +2695,32 @@ pub fn compare(data_dir: &Path, rest: &[String]) -> Result<i32> {
     if steps.is_empty() {
         bail!("runsheet 里没有 steps：{}", runsheet_path.display());
     }
+    // v2 的 schemes 列表；老 runsheet 没有这一项 ⇒ 退回按 steps 逐个列（不改 v1 口径）
+    let sheet_schemes: Vec<String> = sheet
+        .get("schemes")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            steps
+                .iter()
+                .filter_map(|s| s.get("scheme").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        });
     outln!("NBD 实测对比");
     outln!("  runsheet = {}", runsheet_path.display());
     outln!("  录音目录 = {}", rec_dir.display());
+    if sheet_schemes.len() > 1 {
+        outln!(
+            "  合并的 runsheet：{} 步（{}），逐 scheme 给 Δ(该 scheme - baseline)",
+            sheet_schemes.len(),
+            sheet_schemes.join(", ")
+        );
+    }
     outln!(
         "  口径：{:.0}-{:.0} Hz 带限 + Schroeder 反向积分，从突发终点起算；EDC20/50 为负值（越负衰减越快），EDT 越短越好。",
         band.0,
@@ -2234,11 +2728,11 @@ pub fn compare(data_dir: &Path, rest: &[String]) -> Result<i32> {
     );
     outln!();
 
-    // 匹配滤波参考：内容由 seed 完全决定，所以能按 runsheet 逐位重算（缺 seed 的老 runsheet 退回功率法）
-    let reference = runsheet_reference(&sheet, fs);
-    if reference.is_none() {
-        outln!("  ⚠ runsheet 里没有 seed/段结构：改用累积能量法定位突发（起点精度降到几十 ms）");
-    }
+    // 匹配滤波参考：内容由 seed 完全决定，能按 runsheet 逐位重算。
+    // 合并后的 runsheet 里各 scheme 的 seed/段结构可以不同 ⇒ **按每个 step 自己那份**重建，
+    // 并按 (seed, lead_s, burst_s) 缓存（缺 seed 的老 runsheet 退回功率法）。
+    let mut ref_cache: HashMap<(u64, u64, u64), Option<Vec<f64>>> = HashMap::new();
+    let mut warned_no_ref = false;
     let mut rows: Vec<Row> = Vec::new();
     for st in steps.iter() {
         let step = st
@@ -2281,18 +2775,27 @@ pub fn compare(data_dir: &Path, rest: &[String]) -> Result<i32> {
                 continue;
             }
         };
+        // 这一条自己的段结构（合并后各 scheme 可以不同：换了 --burst-s 再跑也认）
+        let step_burst_s = st.get("burst_s").and_then(Value::as_f64).unwrap_or(burst_s);
+        let reference = step_reference(&sheet, st, fs, &mut ref_cache);
+        if reference.is_none() && !warned_no_ref {
+            outln!(
+                "  ⚠ runsheet 里没有 seed/段结构：改用累积能量法定位突发（起点精度降到几十 ms）"
+            );
+            warned_no_ref = true;
+        }
         let analysis = match (at_override, reference.as_deref()) {
             (Some(at_s), _) => {
                 let bl = band_limit(&x, fs, band);
-                detect_burst(&bl, fs, burst_s).and_then(|hit| {
+                detect_burst(&bl, fs, step_burst_s).and_then(|hit| {
                     tail_metrics_bandlimited(&bl, fs, at_s, DEFAULT_TARGET_DB)
                         .map(|metrics| RecordingAnalysis { hit, metrics })
                 })
             }
             (None, Some(rb)) => {
-                analyse_with_reference(&x, rb, fs, band, burst_s, DEFAULT_TARGET_DB)
+                analyse_with_reference(&x, rb, fs, band, step_burst_s, DEFAULT_TARGET_DB)
             }
-            (None, None) => analyse_recording(&x, fs, burst_s, band, DEFAULT_TARGET_DB),
+            (None, None) => analyse_recording(&x, fs, step_burst_s, band, DEFAULT_TARGET_DB),
         };
         match analysis {
             Ok(a) => {
@@ -2374,46 +2877,20 @@ pub fn compare(data_dir: &Path, rest: &[String]) -> Result<i32> {
         );
     }
 
-    // ---- 支援 vs 基线（「比不做强多少」）----
-    let support = rows.iter().find(|r| r.role == "support");
-    let baseline = rows.iter().find(|r| r.role == "baseline");
-    let mut delta_json = Value::Null;
-    if let (Some(s), Some(b)) = (support, baseline) {
-        let pred_delta = match (&s.pred, &b.pred) {
-            (Some(sp), Some(bp)) => Some((
-                sp.edc20_db - bp.edc20_db,
-                sp.edc50_db - bp.edc50_db,
-                (sp.edt_s - bp.edt_s) * 1e3,
-            )),
-            _ => None,
-        };
-        let meas_delta = match (&s.meas, &b.meas) {
-            (Some(sm), Some(bm)) => Some((
-                sm.edc20_db - bm.edc20_db,
-                sm.edc50_db - bm.edc50_db,
-                (sm.edt_s - bm.edt_s) * 1e3,
-            )),
-            _ => None,
-        };
-        outln!();
-        match pred_delta {
-            Some((a, c, d)) => {
-                outln!("  Δ(支援 - 基线) 预测：EDC20 {a:+.2} dB，EDC50 {c:+.2} dB，EDT {d:+.1} ms")
-            }
-            None => outln!("  Δ(支援 - 基线) 预测：-"),
-        }
-        match meas_delta {
-            Some((a, c, d)) => outln!(
-                "  Δ(支援 - 基线) 实测：EDC20 {a:+.2} dB，EDC50 {c:+.2} dB，EDT {d:+.1} ms（负值 = 支援更好）"
-            ),
-            None => outln!("  Δ(支援 - 基线) 实测：-（两边都要有录音）"),
-        }
-        delta_json = json!({
-            "predicted": pred_delta.map(|(a, c, d)| json!({"edc20_db": a, "edc50_db": c, "edt_ms": d})),
-            "measured": meas_delta.map(|(a, c, d)| json!({"edc20_db": a, "edc50_db": c, "edt_ms": d})),
-            "note": "Δ = 支援 - 基线；EDC 越负越好、EDT 越短越好，所以负值 = 支援更好",
-        });
+    // ---- 逐 scheme 的 Δ（该 scheme − baseline：「比不做强多少」）----
+    let deltas = scheme_deltas(&rows);
+    let delta_lines = delta_text_lines(&deltas);
+    outln!();
+    for line in &delta_lines {
+        outln!("{line}");
     }
+    // 兼容 v1 的键（只有一个支援 scheme 时与旧输出等价）：support_vs_baseline = 第一个 scheme 的 Δ。
+    // 两边都算不了（比如 runsheet 里根本没有基线步）时保持 null——与 v1 的「没有这一对就是 null」一致，
+    // 绝不写成一个全是 0 的对象。
+    let delta_json = deltas
+        .first()
+        .filter(|d| d.predicted.is_some() || d.measured.is_some())
+        .map_or(Value::Null, scheme_delta_json);
 
     // ---- 告警 ----
     let mut all_warn: Vec<String> = Vec::new();
@@ -2448,7 +2925,10 @@ pub fn compare(data_dir: &Path, rest: &[String]) -> Result<i32> {
             },
             "steps_total": rows.len(),
             "steps_measured": measured,
+            "schemes": sheet_schemes,
             "rows": rows.iter().map(Row::json).collect::<Vec<_>>(),
+            "scheme_deltas": deltas.iter().map(scheme_delta_json).collect::<Vec<_>>(),
+            "delta_lines": delta_lines,
             "support_vs_baseline": delta_json,
         }))?,
     )?;
@@ -2486,22 +2966,13 @@ fn json_to_tail(v: &Value) -> Option<TailMetrics> {
     })
 }
 
-/// 从 runsheet 重建匹配滤波参考（突发段）。缺 seed / 段结构就返回 None（老 runsheet）。
+/// 从 (seed, 段结构) 重建匹配滤波参考（突发段）。
 ///
 /// 内容由 seed 完全决定，所以重算出来的参考与当初造 WAV 时逐位相同——这也是为什么
 /// runsheet 必须记 seed 与段结构：不记就意味着对比时只能退回功率法（起点精度几十 ms）。
-fn runsheet_reference(sheet: &Value, fs: f64) -> Option<Vec<f64>> {
-    let seed = sheet.get("seed")?.as_u64()?;
-    let lead_s = sheet
-        .get("lead_s")
-        .and_then(Value::as_f64)
-        .unwrap_or(DEFAULT_LEAD_S);
-    let burst_s = sheet.get("burst_s").and_then(Value::as_f64)?;
-    let silence_s = sheet
-        .get("silence_s")
-        .and_then(Value::as_f64)
-        .unwrap_or(DEFAULT_SILENCE_S);
-    if !(burst_s.is_finite() && burst_s > 0.0) {
+/// 参考只取决于 [lead, lead+burst) 这一段，所以 silence_s 用默认值不影响结果。
+fn reference_from_parts(seed: u64, lead_s: f64, burst_s: f64, fs: f64) -> Option<Vec<f64>> {
+    if !(burst_s.is_finite() && burst_s > 0.0) || !(lead_s.is_finite() && lead_s >= 0.0) {
         return None;
     }
     let p = NbdParams {
@@ -2511,7 +2982,7 @@ fn runsheet_reference(sheet: &Value, fs: f64) -> Option<Vec<f64>> {
         out_dir: PathBuf::new(),
         lead_s,
         burst_s,
-        silence_s,
+        silence_s: DEFAULT_SILENCE_S,
         gain_db: DEFAULT_GAIN_DB,
         level_dbfs: DEFAULT_LEVEL_DBFS,
         noise_floor_dbfs: DEFAULT_NOISE_FLOOR_DBFS,
@@ -2520,6 +2991,47 @@ fn runsheet_reference(sheet: &Value, fs: f64) -> Option<Vec<f64>> {
     };
     let contents = make_contents(&p, fs);
     content_reference(&contents, p.lead_samples(fs), p.burst_samples(fs)).ok()
+}
+
+/// 某个步骤的匹配滤波参考。
+///
+/// 合并后的 runsheet 里各 scheme 的 seed / 段结构可以不同（明天窗口是「先 joint 后
+/// baseline」两次运行，换 seed 重跑也允许），所以**按步骤自己那份**重建；步骤里缺字段
+/// 时用顶层补（v1 老 runsheet 只有顶层）。按 (seed, lead_s, burst_s) 缓存，多个步骤
+/// 共用同一个 seed 时只算一次。
+fn step_reference(
+    sheet: &Value,
+    step: &Value,
+    fs: f64,
+    cache: &mut HashMap<(u64, u64, u64), Option<Vec<f64>>>,
+) -> Option<Vec<f64>> {
+    let Some(seed) = step.get("seed").and_then(Value::as_u64) else {
+        // v1 老 runsheet：步骤里没有 seed/段结构，只能整份用顶层那份
+        return runsheet_reference(sheet, fs);
+    };
+    let pick = |k: &str| {
+        step.get(k)
+            .and_then(Value::as_f64)
+            .or_else(|| sheet.get(k).and_then(Value::as_f64))
+    };
+    let lead_s = pick("lead_s").unwrap_or(DEFAULT_LEAD_S);
+    let burst_s = pick("burst_s")?;
+    let key = (seed, lead_s.to_bits(), burst_s.to_bits());
+    cache
+        .entry(key)
+        .or_insert_with(|| reference_from_parts(seed, lead_s, burst_s, fs))
+        .clone()
+}
+
+/// 顶层 seed/段结构 → 参考（v1 runsheet 与老测试的唯一入口）。
+fn runsheet_reference(sheet: &Value, fs: f64) -> Option<Vec<f64>> {
+    let seed = sheet.get("seed")?.as_u64()?;
+    let lead_s = sheet
+        .get("lead_s")
+        .and_then(Value::as_f64)
+        .unwrap_or(DEFAULT_LEAD_S);
+    let burst_s = sheet.get("burst_s").and_then(Value::as_f64)?;
+    reference_from_parts(seed, lead_s, burst_s, fs)
 }
 
 // ---------------------------------------------------------------- 测试
@@ -3309,6 +3821,615 @@ mod tests {
             rows[0]["status_text"].as_str().unwrap_or("").contains("22"),
             "拒绝原因要说明是 22 声道播放文件：{:?}",
             rows[0]["status_text"]
+        );
+    }
+
+    // ---- 11) runsheet v2：按 scheme 合并（同一个 --out 里多次运行不互相覆盖）----
+
+    /// 单位脉冲系数目录（当「支援」scheme 用：不用真解 bench 方案，快且确定）。
+    fn identity_coeff_dir(dir: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir).expect("建系数目录");
+        for i in 0..CONTENT_CHANNELS {
+            for j in 0..CONTENT_CHANNELS {
+                io::write_f64(
+                    dir.join(format!("c_{i}_{j}.f64")),
+                    &[if i == j { 1.0 } else { 0.0 }],
+                )
+                .expect("写系数");
+            }
+        }
+        dir.to_path_buf()
+    }
+
+    /// 「lab nbd」的最小参数组合（合成 plant + 小段结构，跑一次约 1 s）。
+    fn nbd_args(scheme: &str, out: &Path, plants: &Path, seed: u64, gain_db: f64) -> Vec<String> {
+        vec![
+            "--scheme".to_string(),
+            scheme.to_string(),
+            "--plants".to_string(),
+            plants.display().to_string(),
+            "--out".to_string(),
+            out.display().to_string(),
+            "--seed".to_string(),
+            seed.to_string(),
+            "--gain-db".to_string(),
+            format!("{gain_db:.1}"),
+            "--burst-s".to_string(),
+            "0.4".to_string(),
+            "--silence-s".to_string(),
+            "0.7".to_string(),
+            "--lead-s".to_string(),
+            "0.1".to_string(),
+        ]
+    }
+
+    fn read_json(path: &Path) -> Value {
+        let text =
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("读 {}：{e}", path.display()));
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("解析 {}：{e}", path.display()))
+    }
+
+    fn bak_files(dir: &Path) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+            .expect("读目录")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with(RUNSHEET_BAK_PREFIX))
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// 连写两个 scheme（支援 + 基线，就是明天窗口的顺序）⇒ 两个都在，total_steps == 2。
+    #[test]
+    fn runsheet_merges_two_schemes_instead_of_overwriting() {
+        let fs = 48_000.0;
+        let dir = tmp_dir("runsheet_merge");
+        let plants = dir.join("plants");
+        write_plants(&plants, &synthetic_plants(fs, 4800));
+        let coeff = identity_coeff_dir(&dir.join("ident").join("coeff"));
+        let out = dir.join("out");
+        // 1) 支援 scheme（系数目录）：写出 nbd_ident + baseline 两步
+        assert_eq!(
+            run(
+                &dir,
+                &nbd_args(
+                    &coeff.display().to_string(),
+                    &out,
+                    &plants,
+                    77,
+                    DEFAULT_GAIN_DB
+                )
+            )
+            .expect("第一次运行"),
+            0
+        );
+        let first = read_json(&out.join("runsheet.json"));
+        assert_eq!(first["schema"].as_str(), Some(RUNSHEET_SCHEMA));
+        assert_eq!(first["total_steps"].as_u64(), Some(2));
+        let support_step = first["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .find(|s| s["role"] == "support")
+            .cloned()
+            .expect("支援步");
+        assert_eq!(support_step["scheme"].as_str(), Some("nbd_ident"));
+        assert_eq!(support_step["run_scheme"].as_str(), Some("ident"));
+        assert!(support_step["updated"].as_str().is_some());
+
+        // 2) **同一个 --out** 换 scheme（baseline）：v1 会整文件覆盖 ⇒ 现在必须合并
+        assert_eq!(
+            run(
+                &dir,
+                &nbd_args(bench::BASELINE_ID, &out, &plants, 78, -39.0)
+            )
+            .expect("第二次运行"),
+            0
+        );
+        let merged = read_json(&out.join("runsheet.json"));
+        assert_eq!(merged["kind"].as_str(), Some("nbd_runsheet"));
+        let base_id = format!("nbd_{}", bench::BASELINE_ID);
+        assert_eq!(
+            merged["total_steps"].as_u64(),
+            Some(2),
+            "两个 scheme 都要在（应当是 2 步，不是 1 步）"
+        );
+        let ids: Vec<&str> = merged["schemes"]
+            .as_array()
+            .expect("schemes")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(ids, vec!["nbd_ident", base_id.as_str()]);
+        let steps = merged["steps"].as_array().expect("steps");
+        assert_eq!(steps.len(), 2);
+        // 别的 scheme 的条目逐字保留（没被重算、没丢字段）
+        let kept = steps
+            .iter()
+            .find(|s| s["scheme"] == "nbd_ident")
+            .cloned()
+            .expect("支援步必须还在");
+        assert_eq!(kept, support_step, "别的 scheme 的条目必须原样保留");
+        // 基线条目是第二次运行的最新值（seed / gain 都换了）
+        let base = steps
+            .iter()
+            .find(|s| s["scheme"] == base_id)
+            .cloned()
+            .expect("基线步");
+        assert_eq!(base["seed"].as_u64(), Some(78));
+        assert_eq!(base["play_gain_db"].as_f64(), Some(-39.0));
+        assert_eq!(base["order"].as_u64(), Some(2), "基线固定在最后");
+        assert_eq!(kept["order"].as_u64(), Some(1));
+        // compare 找录音用的是步骤 id：WAV 文件名必须与它一一对应
+        assert!(out.join("nbd_ident.wav").exists());
+        assert!(out.join(format!("nbd_{}.wav", bench::BASELINE_ID)).exists());
+    }
+
+    /// 同一 scheme 重跑（换 seed / gain）：仍 1 条，值取最新，条目里有 updated。
+    #[test]
+    fn runsheet_same_scheme_twice_updates_in_place() {
+        let fs = 48_000.0;
+        let dir = tmp_dir("runsheet_idem");
+        let plants = dir.join("plants");
+        write_plants(&plants, &synthetic_plants(fs, 4800));
+        let out = dir.join("out");
+        assert_eq!(
+            run(
+                &dir,
+                &nbd_args(bench::BASELINE_ID, &out, &plants, 77, DEFAULT_GAIN_DB)
+            )
+            .expect("第一次"),
+            0
+        );
+        let first = read_json(&out.join("runsheet.json"));
+        assert_eq!(first["total_steps"].as_u64(), Some(1));
+        let first_step = first["steps"].as_array().expect("steps")[0].clone();
+        assert_eq!(first_step["seed"].as_u64(), Some(77));
+
+        // 同 scheme 重跑，换 seed 与 gain
+        assert_eq!(
+            run(
+                &dir,
+                &nbd_args(bench::BASELINE_ID, &out, &plants, 4242, -38.0)
+            )
+            .expect("第二次"),
+            0
+        );
+        let second = read_json(&out.join("runsheet.json"));
+        assert_eq!(
+            second["total_steps"].as_u64(),
+            Some(1),
+            "同一 scheme 不能产生重复条目"
+        );
+        assert_eq!(second["schemes"].as_array().map(Vec::len), Some(1));
+        let steps = second["steps"].as_array().expect("steps");
+        assert_eq!(steps.len(), 1);
+        let step = &steps[0];
+        assert_eq!(step["seed"].as_u64(), Some(4242), "值取最新（seed）");
+        assert_eq!(
+            step["play_gain_db"].as_f64(),
+            Some(-38.0),
+            "值取最新（gain）"
+        );
+        assert!(step["updated"].as_str().is_some(), "条目里要记 updated");
+        // created 沿用第一次：幂等是「刷新值」，不是「换一条新条目」
+        assert_eq!(step["created"], first_step["created"]);
+        // 与磁盘上的 WAV 一致（值最新 ⇒ 指纹也是最新的）
+        let (_, sha) = io::file_ref(out.join(format!("nbd_{}.wav", bench::BASELINE_ID)));
+        assert_eq!(step["wav_sha256"].as_str(), Some(sha.as_str()));
+    }
+
+    /// 旧格式 runsheet（无 schemes 键）：备份成 .bak-<时间戳> 再重建，告警文案含 bak 路径。
+    #[test]
+    fn old_style_runsheet_is_backed_up_not_discarded() {
+        let fs = 48_000.0;
+        let dir = tmp_dir("runsheet_bak");
+        let plants = dir.join("plants");
+        write_plants(&plants, &synthetic_plants(fs, 4800));
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).expect("建 out");
+        // v1 老格式：kind 对、有 steps，但**没有 schemes**（v1 每次整文件重写）
+        let old = json!({
+            "kind": "nbd_runsheet",
+            "scheme": "joint-pl-100",
+            "burst_s": 0.4,
+            "steps": [{"order": 1, "scheme": "nbd_joint-pl-100", "role": "support"}],
+        });
+        let old_text = serde_json::to_string_pretty(&old).expect("序列化");
+        io::write_text(out.join("runsheet.json"), &old_text).expect("写旧 runsheet");
+
+        assert_eq!(
+            run(
+                &dir,
+                &nbd_args(bench::BASELINE_ID, &out, &plants, 5, DEFAULT_GAIN_DB)
+            )
+            .expect("运行"),
+            0
+        );
+
+        // 备份：runsheet.json.bak-<时间戳>，内容逐字节等于旧文件（不静默丢弃）
+        let baks = bak_files(&out);
+        assert_eq!(baks.len(), 1, "旧格式必须先备份再重建：{baks:?}");
+        assert_eq!(
+            std::fs::read_to_string(&baks[0]).expect("读备份"),
+            old_text,
+            "备份必须是旧文件的逐字节副本"
+        );
+
+        // 新文件是 v2，且只含本次运行的步骤（旧格式没有合并信息，不并进来）
+        let doc = read_json(&out.join("runsheet.json"));
+        assert_eq!(doc["schema"].as_str(), Some(RUNSHEET_SCHEMA));
+        assert_eq!(doc["total_steps"].as_u64(), Some(1));
+        assert_eq!(
+            doc["schemes"][0].as_str(),
+            Some(format!("nbd_{}", bench::BASELINE_ID).as_str())
+        );
+
+        // 告警文案必须含 bak 路径：进 nbd.json 的 notes（控制台 ⚠ 打的就是同一条）
+        let nbd = read_json(&out.join("nbd.json"));
+        let notes = nbd["notes"]
+            .as_array()
+            .expect("notes")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(notes.contains("bak"), "告警要提到备份：{notes}");
+        let bak_name = baks[0]
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("bak 文件名");
+        assert!(
+            notes.contains(bak_name),
+            "告警文案要含 bak 路径（{bak_name}）：{notes}"
+        );
+    }
+
+    /// 一次合并运行的上下文（直接调合并写：不必造 WAV，考分支用）。
+    fn test_runsheet_run<'a>(ledger: &'a Value, now: &str) -> RunsheetRun<'a> {
+        RunsheetRun {
+            scheme: "joint-pl-100",
+            scheme_source: ledger,
+            seed: 12_345,
+            lead_s: 0.1,
+            burst_s: 0.4,
+            silence_s: 0.7,
+            level_dbfs: -24.5,
+            play_gain_db: -40.0,
+            predicted_spl_db: 67.4,
+            noise_floor_dbfs: -70.5,
+            noise_floor_spl_db: 41.7,
+            stimulus_snr_db: 25.7,
+            measured_chain_snr_db: 45.2,
+            now: now.to_string(),
+        }
+    }
+
+    fn fake_step(id: &str, run_scheme: &str, role: &str, seed: u64, now: &str) -> Value {
+        json!({
+            "order": 1,
+            "scheme": id,
+            "role": role,
+            "run_scheme": run_scheme,
+            "play_gain_db": -40.0,
+            "seed": seed,
+            "lead_s": 0.1,
+            "burst_s": 0.4,
+            "silence_s": 0.7,
+            "predicted": {"at_s": 1.0, "edc20_db": -6.0, "edc50_db": -12.0, "edt_s": 0.4},
+            "created": now,
+            "updated": now,
+        })
+    }
+
+    /// kind 不对 / JSON 坏了：备份 + 重建（不静默丢）；v2 文件则正常合并。
+    #[test]
+    fn foreign_or_broken_runsheet_is_backed_up_and_rebuilt() {
+        let dir = tmp_dir("runsheet_rebuild");
+        let ledger = json!({"kind": "identity"});
+        let ctx = test_runsheet_run(&ledger, "2026-12-14T19:00:00+08:00");
+        let step = |c: &RunsheetRun<'_>| {
+            fake_step(
+                "nbd_joint-pl-100",
+                "joint-pl-100",
+                "support",
+                12_345,
+                &c.now,
+            )
+        };
+
+        // (a) 别的 kind（lab bench 的 runsheet）：不能当成 nbd 继续合并
+        let out = dir.join("foreign");
+        std::fs::create_dir_all(&out).expect("建 out");
+        let foreign = json!({"kind": "runsheet", "steps": [{"scheme": "joint-pl-100"}]});
+        let foreign_text = serde_json::to_string_pretty(&foreign).expect("序列化");
+        io::write_text(out.join("runsheet.json"), &foreign_text).expect("写");
+        let m = write_runsheet_merged(&out, &ctx, vec![step(&ctx)]).expect("合并写");
+        let (bak, warn) = m.rebuilt.clone().expect("kind 不对必须备份重建");
+        assert!(warn.contains("bak"), "告警文案要含 bak：{warn}");
+        assert!(
+            warn.contains(bak.file_name().and_then(|s| s.to_str()).expect("文件名")),
+            "告警要含备份路径：{warn}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&bak).expect("读备份"),
+            foreign_text,
+            "备份必须是旧文件逐字节副本"
+        );
+        assert_eq!(m.total_steps, 1);
+
+        // (b) JSON 坏了：同样备份 + 重建（不能让 nbd 直接挂，也不能静默丢）
+        let out2 = dir.join("broken");
+        std::fs::create_dir_all(&out2).expect("建 out2");
+        io::write_text(out2.join("runsheet.json"), "{不是 JSON").expect("写坏");
+        let m2 = write_runsheet_merged(&out2, &ctx, vec![step(&ctx)]).expect("坏 JSON 也要能重建");
+        assert!(m2.rebuilt.is_some());
+        assert_eq!(m2.total_steps, 1);
+
+        // (c) 正常 v2：不备份、不重建，按步骤 id 原地更新（created 保留，updated 刷新）
+        let later = test_runsheet_run(&ledger, "2026-12-14T19:10:00+08:00");
+        let m3 = write_runsheet_merged(&out, &later, vec![step(&later)]).expect("正常合并");
+        assert!(m3.rebuilt.is_none(), "v2 文件不该被当成旧格式备份");
+        assert_eq!(m3.total_steps, 1, "同一 scheme 只能有一条");
+        let doc = read_json(&out.join("runsheet.json"));
+        assert_eq!(doc["schema"].as_str(), Some(RUNSHEET_SCHEMA));
+        assert_eq!(
+            doc["created"].as_str(),
+            Some("2026-12-14T19:00:00+08:00"),
+            "runsheet 的 created 是第一次写下的那个"
+        );
+        assert_eq!(doc["updated"].as_str(), Some("2026-12-14T19:10:00+08:00"));
+    }
+
+    // ---- 12) nbd-compare：合并过的 runsheet 逐 scheme 给 Δ（缺基线标 NOT_RUN）----
+
+    /// v2 合并 runsheet 的 fixtures：steps + 由 steps 推出的 schemes/total_steps。
+    fn v2_sheet(steps: Vec<Value>) -> Value {
+        let ids: Vec<String> = steps
+            .iter()
+            .filter_map(|s| s["scheme"].as_str().map(str::to_string))
+            .collect();
+        json!({
+            "kind": "nbd_runsheet",
+            "schema": RUNSHEET_SCHEMA,
+            "burst_s": 1.0,
+            "analysis": {"band_hz": [CONTENT_BAND.0, CONTENT_BAND.1]},
+            "schemes": ids,
+            "total_steps": steps.len(),
+            "steps": steps,
+        })
+    }
+
+    fn sheet_step(order: usize, id: &str, role: &str, pred: &TailMetrics) -> Value {
+        json!({
+            "order": order,
+            "scheme": id,
+            "role": role,
+            "burst_s": 1.0,
+            "predicted": pred.to_json(),
+        })
+    }
+
+    #[test]
+    fn compare_prints_delta_lines_for_each_scheme() {
+        let fs = 48_000.0;
+        let dir = tmp_dir("compare_multi");
+        let rec = dir.join("rec");
+        std::fs::create_dir_all(&rec).expect("建录音目录");
+        // 三段合成录音：alpha 衰减最快（RT 0.4）、beta 中等（0.6）、基线最慢（0.8）
+        let a = synthetic_nbd(fs, 1.5, 1.0, 2.0, 0.4, 31);
+        let b = synthetic_nbd(fs, 1.5, 1.0, 2.0, 0.6, 32);
+        let base = synthetic_nbd(fs, 1.5, 1.0, 2.0, 0.8, 33);
+        let analyse = |x: &[f64]| {
+            analyse_recording(x, fs, 1.0, CONTENT_BAND, DEFAULT_TARGET_DB)
+                .expect("分析合成录音")
+                .metrics
+        };
+        let (pa, pb, pbase) = (analyse(&a), analyse(&b), analyse(&base));
+        let base_id = format!("nbd_{}", bench::BASELINE_ID);
+        io::write_wav24_multi(rec.join("nbd_alpha_umik.wav"), &[a], 48_000).expect("写 alpha");
+        io::write_wav24_multi(rec.join("nbd_beta_umik.wav"), &[b], 48_000).expect("写 beta");
+        io::write_wav24_multi(rec.join(format!("{base_id}_umik.wav")), &[base], 48_000)
+            .expect("写基线");
+
+        let sheet_path = dir.join("runsheet.json");
+        let args = vec![
+            "--runsheet".to_string(),
+            sheet_path.display().to_string(),
+            "--dir".to_string(),
+            rec.display().to_string(),
+        ];
+
+        // (a) 两个 scheme + 基线都在：三步全测到 ⇒ rc 0，两个 Δ 都有数
+        let sheet = v2_sheet(vec![
+            sheet_step(1, "nbd_alpha", "support", &pa),
+            sheet_step(2, "nbd_beta", "support", &pb),
+            sheet_step(3, &base_id, "baseline", &pbase),
+        ]);
+        io::write_text(
+            &sheet_path,
+            &serde_json::to_string_pretty(&sheet).expect("序列化"),
+        )
+        .expect("写 runsheet");
+        assert_eq!(compare(&dir, &args).expect("compare 两个 scheme"), 0);
+        let doc = read_json(&rec.join("nbd_compare.json"));
+        assert_eq!(doc["steps_total"].as_u64(), Some(3));
+        assert_eq!(doc["steps_measured"].as_u64(), Some(3));
+        assert_eq!(
+            doc["schemes"].as_array().map(Vec::len),
+            Some(3),
+            "合并的 runsheet 里三个步骤都要列出来"
+        );
+        let deltas = doc["scheme_deltas"].as_array().expect("scheme_deltas");
+        assert_eq!(deltas.len(), 2, "每个支援 scheme 一个 Δ");
+        for d in deltas {
+            assert_eq!(d["measured_status"].as_str(), Some("OK"), "{d}");
+            assert!(
+                d["measured"]["edc50_db"].as_f64().is_some(),
+                "Δ 要有 EDC50 数值：{d}"
+            );
+        }
+        let alpha = deltas
+            .iter()
+            .find(|d| d["scheme"] == "nbd_alpha")
+            .expect("alpha 的 Δ");
+        // 只断言 EDT 的方向：合成信号没有 seed 时起点走累积能量法（±几十 ms），
+        // 而 EDC 对起点极敏感（平台上多 50 ms，EDC50 就差 ~6 dB）——这是既有分析口径，
+        // 不在本任务里改。EDT 是斜率外推，与起点无关，用它守「衰减更快 ⇒ Δ 更负」。
+        assert!(
+            alpha["measured"]["edt_ms"].as_f64().expect("EDT Δ") < 0.0,
+            "alpha 衰减更快 ⇒ Δ(alpha - 基线) 的 EDT 应为负：{alpha}"
+        );
+        assert!(
+            alpha["measured"]["edc20_db"].as_f64().is_some(),
+            "EDC20 Δ 也要有数（不是 NOT_RUN）：{alpha}"
+        );
+        // 屏幕上打出来的 Δ 行有落盘副本（delta_lines）：标题一行 + 每 scheme 实测/预测各一行
+        let lines: Vec<&str> = doc["delta_lines"]
+            .as_array()
+            .expect("delta_lines")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            lines.iter().any(|l| l.contains("Δ(各 scheme")),
+            "要有一行 Δ 标题：{lines:?}"
+        );
+        assert_eq!(
+            lines.iter().filter(|l| l.contains("实测：")).count(),
+            2,
+            "两个 scheme 各一行实测 Δ：{lines:?}"
+        );
+        // 标题行本身就写着「NOT_RUN 表示什么」，所以只看逐 scheme 的两列行
+        assert!(
+            !lines
+                .iter()
+                .filter(|l| l.contains("实测：") || l.contains("预测："))
+                .any(|l| l.contains("NOT_RUN")),
+            "三步都测到就不该有 NOT_RUN：{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("nbd_alpha")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("nbd_beta")), "{lines:?}");
+
+        // (b) 缺 baseline 录音（跑了没录到）：Δ 只能 NOT_RUN（不是 0），rc 按旧口径 7
+        std::fs::remove_file(rec.join(format!("{base_id}_umik.wav"))).expect("删基线录音");
+        assert_eq!(
+            compare(&dir, &args).expect("compare 缺基线录音"),
+            EXIT_PARTIAL,
+            "两步测到、基线缺 ⇒ 7（判据口径不变）"
+        );
+        let doc_missing = read_json(&rec.join("nbd_compare.json"));
+        for d in doc_missing["scheme_deltas"]
+            .as_array()
+            .expect("scheme_deltas")
+        {
+            assert_eq!(
+                d["measured_status"].as_str(),
+                Some("NOT_RUN"),
+                "缺基线录音时 Δ 不能有数：{d}"
+            );
+            assert!(
+                d["measured"].is_null(),
+                "缺基线时 measured 必须是 null（不是 0）：{d}"
+            );
+        }
+        let lines_missing: Vec<&str> = doc_missing["delta_lines"]
+            .as_array()
+            .expect("delta_lines")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            lines_missing
+                .iter()
+                .filter(|l| l.contains("实测："))
+                .all(|l| l.contains("NOT_RUN")),
+            "缺 baseline 时实测 Δ 行要写 NOT_RUN：{lines_missing:?}"
+        );
+
+        // (c) runsheet 里根本没有基线步：Δ 也是 NOT_RUN（不是 0）
+        let no_base = v2_sheet(vec![
+            sheet_step(1, "nbd_alpha", "support", &pa),
+            sheet_step(2, "nbd_beta", "support", &pb),
+        ]);
+        io::write_text(
+            &sheet_path,
+            &serde_json::to_string_pretty(&no_base).expect("序列化"),
+        )
+        .expect("写 runsheet");
+        assert_eq!(
+            compare(&dir, &args).expect("compare 没有基线步"),
+            0,
+            "两个支援步都测到了 ⇒ 0（Δ 算不了不改变「测到没测到」）"
+        );
+        let doc_nb = read_json(&rec.join("nbd_compare.json"));
+        for d in doc_nb["scheme_deltas"].as_array().expect("scheme_deltas") {
+            assert_eq!(d["measured_status"].as_str(), Some("NOT_RUN"), "{d}");
+            assert_eq!(d["predicted_status"].as_str(), Some("NOT_RUN"), "{d}");
+            assert!(d["measured"].is_null(), "{d}");
+            assert!(d["predicted"].is_null(), "{d}");
+        }
+        // 兼容键：没有「支援 vs 基线」这一对时是 null（旧行为），不是 0
+        assert!(doc_nb["support_vs_baseline"].is_null());
+        let lines_nb: Vec<&str> = doc_nb["delta_lines"]
+            .as_array()
+            .expect("delta_lines")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            lines_nb
+                .iter()
+                .filter(|l| l.contains("实测：") || l.contains("预测："))
+                .all(|l| l.contains("NOT_RUN")),
+            "缺 baseline 步时逐 scheme 的 Δ 行都要写 NOT_RUN：{lines_nb:?}"
+        );
+        assert!(
+            lines_nb.iter().any(|l| l.contains("没有 baseline")),
+            "要说明是「runsheet 里没有 baseline 步」而不是含糊的 0：{lines_nb:?}"
+        );
+    }
+
+    /// 合并后的 runsheet 里各 scheme 的 seed 可以不同：参考必须按**每个步骤自己**重建。
+    #[test]
+    fn step_reference_uses_each_step_own_seed() {
+        let fs = 48_000.0;
+        let sheet = json!({"seed": 1, "lead_s": 0.1, "burst_s": 0.4});
+        let step = json!({"scheme": "nbd_other", "seed": 2, "lead_s": 0.1, "burst_s": 0.4});
+        let mut cache: HashMap<(u64, u64, u64), Option<Vec<f64>>> = HashMap::new();
+        let own =
+            step_reference(&sheet, &step, fs, &mut cache).expect("步骤自己的 seed 能重建参考");
+        assert_eq!(
+            own,
+            reference_from_parts(2, 0.1, 0.4, fs).expect("step 的参考"),
+            "必须按该步骤自己的 seed 重建"
+        );
+        assert_ne!(
+            own,
+            reference_from_parts(1, 0.1, 0.4, fs).expect("顶层的参考"),
+            "不能串用顶层 seed 的那份参考"
+        );
+        // 第二次同 key 走缓存，结果不变
+        assert_eq!(
+            step_reference(&sheet, &step, fs, &mut cache),
+            Some(own),
+            "缓存不能改变结果"
+        );
+        // v1 老步骤（没有 seed）：退回顶层那份
+        let old_step = json!({"scheme": "nbd_old", "role": "support"});
+        assert_eq!(
+            step_reference(&sheet, &old_step, fs, &mut cache),
+            reference_from_parts(1, 0.1, 0.4, fs),
+            "老 runsheet 的步骤退回顶层 seed"
+        );
+        // 顶层也没有 seed ⇒ None（compare 退回累积能量法）
+        assert!(
+            step_reference(&json!({}), &json!({"scheme": "nbd_x"}), fs, &mut cache).is_none(),
+            "没有 seed 时不能编一个参考出来"
         );
     }
 }
