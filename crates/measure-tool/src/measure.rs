@@ -59,6 +59,43 @@
 //! 代价 / 边界：daemon 侧负责算出每个通道该用多少（本 worker 只照参数执行，不做电平校准，见下面的
 //! 质量门；D-038）；逐通道电平仍受 [MIN_LEVEL_DBFS, MAX_LEVEL_DBFS] 与峰值门约束，越界一律拒绝。
 //!
+//! # 逐通道带限扫频（T369：给低音炮跑全带宽扫频是方法错误）
+//!
+//! 背景：2026-12-14 在 N150 上给 ch7 低音炮跑「20 Hz–20 kHz / 5 s 全带宽扫频」，采集 WAV 的
+//! 扫频段 RMS 只有 **-64.8 dBFS**（几乎全静音），整段只剩一个瞬态（峰值 -4.3 dBFS =
+//! **107.9 dB SPL**；SPL = 采到的 dBFS + 112.2 - 0.011，UMIK-1 口径见
+//! crates/sound-tool/src/cli.rs:1612），分析侧因此报 E_ANALYSIS_ONSET（找不到扫频起点）。
+//! 不是设备坏：低音炮只重放低频段，20 Hz–20 kHz 扫频在它那里其余频段时间等于在放静音，
+//! 于是扫频被切成一个「咔哒」。同一个 -24 dBFS 扫频下各声道峰值还差 13 dB（前置 93 dB SPL、
+//! 顶置 98–101、低音炮 107.9），所以低音炮既需要更低的电平（--channel-level-dbfs，T370b）
+//! 又需要只扫它真正重放的频段（本项）。
+//!
+//! 选择：新增可重复的 --channel-band <ch>:<low_hz>-<high_hz>（例：--channel-band 7:20-200）。
+//! **没列出的通道完全走原来的路径**（SWEEP_START_HZ..SWEEP_END_HZ = 20 Hz–20 kHz、
+//! DEFAULT_FADE_MS），既有行为逐字不变；有效频段只有一个入口 MeasureConfig::effective_band
+//! （与 effective_level_dbfs 同一个写法），播放渲染与回执都走它。
+//!
+//! 回执契约（daemon 侧要读；字段名逐字稳定）：每个 captures[i] 带它**自己**的 stimulus——
+//! captures[i].level_dbfs = 该通道实际驱动电平；captures[i].sweep =
+//! {start_hz, end_hz, seconds, fade_ms, repeats, repeat_gap_seconds, pre_seconds, post_seconds}
+//! = 该通道实际用的值。根键 sweep / level_dbfs / schema 字符串一律不动（daemon 的
+//! parse_tool_receipt 只取具名键，新增字段向后兼容）。
+//!
+//! 带限必须是真的：只把 log_sweep 的上下界换成 (low, high) 还不够——10 ms 的 fade 相对 20 Hz
+//! 的一个周期（50 ms）太短，淡入本身就是宽带瞬态：朴素 DFT 实测，20 Hz 起扫、1 s 时长时
+//! 10 Hz 处的能量只比带内平均功率低 14 dB（5 s 时 21 dB），「带限」名不副实。所以带限通道的
+//! fade 按带内最低频率的 BAND_FADE_CYCLES = 5 个周期加长（20 Hz -> 250 ms），同一口径下
+//! 10 Hz 处低 48 dB（见 tests::banded_sweep_render_is_really_band_limited）。实际用的 fade
+//! 逐 capture 写进回执，绝不假装还是 10 ms。
+//!
+//! 代价 / 边界：daemon 侧必须按 captures[i].sweep 的**实际**值构造自己的分析/反卷积
+//! stimulus，否则带限通道的 start/end/fade 会与真实播放不一致；fade 加长让带限通道最开始的
+//! 几个低频周期被淡入（对低音炮正是最小重放的 20–23 Hz 那一小段）。参数校验按
+//! (0, MAX_BAND_HZ = 24000] Hz 收，而 SweepStimulus 自己还要求
+//! 20 Hz <= low < high <= min(20000, fs/2-1)：超出后者时 build_sweep 以 E_MEASURE_USAGE
+//! 明确报「sweep config rejected: stimulus.*」，不静默夹紧。fade 因扫频太短（不足 4 个周期）
+//! 被截短时，回执 warnings 会点名说明带外抑制只做到一部分。
+//!
 //! # 质量门（如实标注，不做假）
 //!
 //! 本子命令是「测量只录」：不做 IR 提取、不做 SNR/削波/onset 质量门、不做电平校准（白噪声
@@ -136,6 +173,12 @@ pub const DEFAULT_POST_SECONDS: f64 = 1.5;
 pub const SWEEP_START_HZ: f64 = 20.0;
 /// 扫频频率上界（Hz）。
 pub const SWEEP_END_HZ: f64 = 20_000.0;
+/// --channel-band 允许的频段上界（Hz；48 kHz S24_3LE 测量路径的奈奎斯特）。
+pub const MAX_BAND_HZ: f64 = 24_000.0;
+/// 带限通道的 fade 至少覆盖带内最低频率的这么多周期（见 MeasureConfig::effective_fade_ms）。
+pub const BAND_FADE_CYCLES: f64 = 5.0;
+/// 带限通道的 fade 上限（ms；SweepStimulus 校验 fade_ms ∈ 0.01..=500）。
+pub const MAX_BAND_FADE_MS: f64 = 500.0;
 /// ALSA period 帧数（与 rt-host 运行时 BLOCK_SIZES 口径一致）。
 pub const DEFAULT_BLOCK_FRAMES: u16 = 128;
 /// ALSA buffer 帧数（period 的 4 倍）。
@@ -191,6 +234,9 @@ pub const USAGE: &str = "khaen-measure measure —— daemon 的真实测量 wor
   --channel-level-dbfs CH:DB
                        给单个通道单独驱动电平（可重复：--channel-level-dbfs 7:-47 --channel-level-dbfs 0:-40；
                        允许 -60..=-1；同一通道给两次以最后一次为准并在 stderr 提示）
+  --channel-band CH:LOW-HIGH
+                       给单个通道限定扫频频段（Hz；可重复：--channel-band 7:20-200；要求 0 < LOW < HIGH <= 24000；
+                       同一通道给两次以最后一次为准并在 stderr 提示；未列出的通道仍走 20 Hz–20 kHz、带限通道的 fade 按频段加长）
   --sample-rate-hz 48000  采样率（只支持 48000/96000）
   --sweep-seconds 5.0  单遍扫频时长（秒）
   --repeats 3          每通道重复遍数（1..=10）
@@ -376,6 +422,65 @@ pub struct ChannelLevelEntry {
 }
 
 // ---------------------------------------------------------------------------
+// 逐通道带限扫频（T369）：参数、来源与「该通道实际用的 stimulus」
+// ---------------------------------------------------------------------------
+
+/// 一条 --channel-band：某个播放通道的扫频频率范围覆盖。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChannelBand {
+    /// 播放通道（0 起）。
+    pub channel: u32,
+    /// 频段下界（Hz；已校验 0 < low_hz < high_hz）。
+    pub low_hz: f64,
+    /// 频段上界（Hz；已校验 high_hz <= MAX_BAND_HZ）。
+    pub high_hz: f64,
+}
+
+/// 有效频段的来源（日志口径的取值，字符串稳定）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BandOrigin {
+    /// 显式 --channel-band 给这个通道的。
+    ChannelArg,
+    /// 回落到全局口径：SWEEP_START_HZ..SWEEP_END_HZ（20 Hz–20 kHz）。含没给 --channel-band 的情况。
+    Default,
+}
+
+impl BandOrigin {
+    /// 机器名（日志用；改这个字符串就是改口径）。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            BandOrigin::ChannelArg => "channel-arg",
+            BandOrigin::Default => "default",
+        }
+    }
+}
+
+/// 该通道**实际**播放的扫频参数（回执 captures[i].sweep；T369）。
+///
+/// 字段名与根键 sweep 逐字一致；根键是全局/缺省口径，这里是被 --channel-band
+/// （以及由频段决定的 fade）改写之后的实际值，播放与回执共用同一个入口
+/// [MeasureConfig::effective_sweep]。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaptureSweep {
+    /// 频率下界（Hz）。
+    pub start_hz: f64,
+    /// 频率上界（Hz）。
+    pub end_hz: f64,
+    /// 单遍扫频时长（秒）。
+    pub seconds: f64,
+    /// fade 时长（ms）。
+    pub fade_ms: f64,
+    /// 重复遍数。
+    pub repeats: u32,
+    /// 遍间静音（秒）。
+    pub repeat_gap_seconds: f64,
+    /// 扫频前静音（秒）。
+    pub pre_seconds: f64,
+    /// 扫频后静音（秒）。
+    pub post_seconds: f64,
+}
+
+// ---------------------------------------------------------------------------
 // argv（纯解析，不读环境）+ 解析出的配置（注入环境默认值）
 // ---------------------------------------------------------------------------
 
@@ -390,6 +495,10 @@ pub struct MeasureArgs {
     channel_levels: Vec<ChannelLevel>,
     /// 同一通道给了两次时的提示：不许静默（cmd 打到 stderr，同时进回执 warnings）。
     channel_level_notes: Vec<String>,
+    /// --channel-band（可重复；同一通道给两次时后者覆盖前者，只留一条）。
+    channel_bands: Vec<ChannelBand>,
+    /// 同一通道的频段给了两次时的提示：不许静默（cmd 打到 stderr，同时进回执 warnings）。
+    channel_band_notes: Vec<String>,
     sample_rate_hz: Option<u32>,
     sweep_seconds: Option<f64>,
     repeats: Option<u32>,
@@ -467,6 +576,10 @@ pub struct MeasureConfig {
     pub channel_levels: Vec<ChannelLevel>,
     /// 参数期的非致命提示（同名重复覆盖、给了不测的通道）：进回执 warnings，不许静默。
     pub channel_level_notes: Vec<String>,
+    /// 逐通道频段覆盖（--channel-band；只对列出的通道生效）。
+    pub channel_bands: Vec<ChannelBand>,
+    /// 频段参数期的非致命提示（同名重复覆盖、给了不测的通道、fade 被截短）：进回执 warnings。
+    pub channel_band_notes: Vec<String>,
     /// 采样率（Hz）。
     pub sample_rate_hz: u32,
     /// 单遍扫频时长（秒）。
@@ -527,6 +640,72 @@ impl MeasureConfig {
             })
             .collect()
     }
+
+    /// 该通道的频段覆盖（None = 回落到全局口径 20 Hz–20 kHz）。
+    pub fn channel_band(&self, channel: u32) -> Option<(f64, f64)> {
+        self.channel_bands
+            .iter()
+            .find(|entry| entry.channel == channel)
+            .map(|entry| (entry.low_hz, entry.high_hz))
+    }
+
+    /// 该通道的有效频段（Hz）：--channel-band 优先，否则 SWEEP_START_HZ..SWEEP_END_HZ。
+    ///
+    /// 播放（build_sweep）与回执（captures[].sweep）必须走这一个函数，不许两处各算一遍。
+    pub fn effective_band(&self, channel: u32) -> (f64, f64) {
+        self.channel_band(channel)
+            .unwrap_or((SWEEP_START_HZ, SWEEP_END_HZ))
+    }
+
+    /// 该通道有效频段的来源（日志用）。
+    pub fn band_origin(&self, channel: u32) -> BandOrigin {
+        if self.channel_band(channel).is_some() {
+            BandOrigin::ChannelArg
+        } else {
+            BandOrigin::Default
+        }
+    }
+
+    /// 该通道实际用的 fade（ms）：未列出的通道 = DEFAULT_FADE_MS；带限通道按频段加长。
+    ///
+    /// 为什么带限通道不能继续用 10 ms：fade 相对带内最低频率的一个周期太短时，淡入本身就是
+    /// 宽带瞬态。2026-12-14 用朴素 DFT 量到：20 Hz 起扫、1 s 时长、10 ms fade 时 10 Hz 处的
+    /// 能量只比带内平均功率低 14 dB（5 s 时 21 dB）——「带限」名不副实。按 5 个周期加长
+    /// （20 Hz -> 250 ms）后同一口径下 10 Hz 处低 48 dB。
+    pub fn effective_fade_ms(&self, channel: u32) -> f64 {
+        match self.channel_band(channel) {
+            None => DEFAULT_FADE_MS,
+            Some((low_hz, _)) => band_fade_ms(low_hz, self.sweep_seconds),
+        }
+    }
+
+    /// 该通道**实际**播放的扫频参数（回执 captures[i].sweep 与 build_sweep 共用这一个入口）。
+    pub fn effective_sweep(&self, channel: u32) -> CaptureSweep {
+        let (start_hz, end_hz) = self.effective_band(channel);
+        CaptureSweep {
+            start_hz,
+            end_hz,
+            seconds: self.sweep_seconds,
+            fade_ms: self.effective_fade_ms(channel),
+            repeats: self.repeats,
+            repeat_gap_seconds: ACOUSTIC_REPEAT_GAP_SECONDS,
+            pre_seconds: self.pre_seconds,
+            post_seconds: self.post_seconds,
+        }
+    }
+}
+
+/// 带限通道实际用的 fade（ms）：至少 DEFAULT_FADE_MS，并按带内最低频率的
+/// BAND_FADE_CYCLES 个周期加长；受 MAX_BAND_FADE_MS 与扫频时长的 1/4 两道上限约束。
+fn band_fade_ms(low_hz: f64, sweep_seconds: f64) -> f64 {
+    if !low_hz.is_finite() || low_hz <= 0.0 {
+        return DEFAULT_FADE_MS;
+    }
+    let needed_ms = BAND_FADE_CYCLES * 1_000.0 / low_hz;
+    // 每端 fade 最多吃掉扫频时长的 1/4（SweepStimulus 校验要求两端 fade 之和 <= 扫频时长，
+    // 这里再留一半余量，别让带限通道整条扫频都在淡入淡出），同时不超过 fade 的硬上限。
+    let ceiling_ms = (sweep_seconds * 250.0).clamp(DEFAULT_FADE_MS, MAX_BAND_FADE_MS);
+    needed_ms.clamp(DEFAULT_FADE_MS, ceiling_ms)
 }
 
 /// 解析 measure 之后的 argv（不含子命令名本身；纯函数，不读环境）。
@@ -577,6 +756,26 @@ pub fn parse_argv(args: &[String]) -> Result<MeasureArgs, MeasureError> {
                         parsed.channel_level_notes.push(format!(
                             "--channel-level-dbfs {} given more than once: keeping {} dBFS (the last value); the earlier {} dBFS is dropped",
                             entry.channel, entry.level_dbfs, existing.level_dbfs
+                        ));
+                        *existing = entry;
+                    }
+                }
+            }
+            "--channel-band" => {
+                let text = next_value(args, &mut index, "--channel-band")?;
+                let entry = parse_channel_band(&text)?;
+                match parsed
+                    .channel_bands
+                    .iter_mut()
+                    .find(|existing| existing.channel == entry.channel)
+                {
+                    None => parsed.channel_bands.push(entry),
+                    // 后者覆盖前者，但必须留痕（回执 warnings + stderr）：静默吞掉会让人以为
+                    // 第一个频段生效，而实际播放用的是第二个。
+                    Some(existing) => {
+                        parsed.channel_band_notes.push(format!(
+                            "--channel-band {} given more than once: keeping {}..{} Hz (the last value); the earlier {}..{} Hz is dropped",
+                            entry.channel, entry.low_hz, entry.high_hz, existing.low_hz, existing.high_hz
                         ));
                         *existing = entry;
                     }
@@ -705,6 +904,76 @@ fn parse_channel_level(text: &str) -> Result<ChannelLevel, MeasureError> {
     })
 }
 
+/// 解析一条 `--channel-band <ch>:<low_hz>-<high_hz>`（T369）。
+///
+/// 错误码按「这一半是谁的口径」分：通道那半沿用 --channels 的稳定码 E_MEASURE_CHANNEL
+/// （非整数 / 越界都算通道错），频率那半沿用扫频范围（SWEEP_START_HZ/SWEEP_END_HZ 的缺省
+/// 口径）的稳定码 E_MEASURE_USAGE（不是数字 / 不是有限值 / 越界 / low >= high 都是用法错）。
+/// 两者退出码都是 2，错误信息一律点名 --channel-band。
+fn parse_channel_band(text: &str) -> Result<ChannelBand, MeasureError> {
+    let entry_text = text.trim();
+    let Some((channel_text, band_text)) = entry_text.split_once(':') else {
+        return Err(MeasureError::usage(format!(
+            "--channel-band needs <channel>:<low_hz>-<high_hz>, got {entry_text:?} (for example --channel-band 7:20-200)"
+        )));
+    };
+    let channel = channel_text.trim().parse::<u32>().map_err(|_| {
+        MeasureError::channel(format!(
+            "--channel-band has a non-integer channel {:?} in {entry_text:?}",
+            channel_text.trim()
+        ))
+    })?;
+    if channel >= u32::from(MAX_PLAYBACK_CHANNELS) {
+        return Err(MeasureError::channel(format!(
+            "--channel-band names channel {channel}, which is outside 0..{MAX_PLAYBACK_CHANNELS}"
+        )));
+    }
+    let (low_hz, high_hz) = parse_band_edges(band_text.trim(), channel)?;
+    // "nan"/"inf" 能被 f64::from_str 吃下去，所以必须查 is_finite（与 --level-dbfs 同口径）。
+    for (edge, hz) in [("low", low_hz), ("high", high_hz)] {
+        if !hz.is_finite() || hz <= 0.0 || hz > MAX_BAND_HZ {
+            return Err(MeasureError::usage(format!(
+                "--channel-band {edge} edge {hz} for channel {channel} is outside (0, {MAX_BAND_HZ}] Hz"
+            )));
+        }
+    }
+    if low_hz >= high_hz {
+        return Err(MeasureError::usage(format!(
+            "--channel-band needs low < high, got {low_hz} Hz >= {high_hz} Hz for channel {channel}"
+        )));
+    }
+    Ok(ChannelBand {
+        channel,
+        low_hz,
+        high_hz,
+    })
+}
+
+/// 解析 `<low_hz>-<high_hz>`：逐个 '-' 位置试着切开，两边都能读成 f64 才算数
+/// （这样 `-5-100` 这种负下界会落到「下界不在 (0, 24000]」而不是「格式错」）。
+fn parse_band_edges(text: &str, channel: u32) -> Result<(f64, f64), MeasureError> {
+    let mut saw_dash = false;
+    for (index, character) in text.char_indices() {
+        if character != '-' {
+            continue;
+        }
+        saw_dash = true;
+        let low = text[..index].trim().parse::<f64>();
+        let high = text[index + 1..].trim().parse::<f64>();
+        if let (Ok(low_hz), Ok(high_hz)) = (low, high) {
+            return Ok((low_hz, high_hz));
+        }
+    }
+    if saw_dash {
+        return Err(MeasureError::usage(format!(
+            "--channel-band band {text:?} for channel {channel} is not <low_hz>-<high_hz> (for example 20-200)"
+        )));
+    }
+    Err(MeasureError::usage(format!(
+        "--channel-band band {text:?} for channel {channel} needs <low_hz>-<high_hz>, got {text:?} (for example 20-200)"
+    )))
+}
+
 fn parse_f64(name: &str, text: &str) -> Result<f64, MeasureError> {
     text.trim()
         .parse::<f64>()
@@ -777,6 +1046,26 @@ pub fn resolve(args: &MeasureArgs, env: &MeasureEnv) -> Result<MeasureConfig, Me
         return Err(MeasureError::usage(format!(
             "--sweep-seconds {sweep_seconds} is outside [0.05, 120]"
         )));
+    }
+    // 逐通道频段（T369）：参数形状在 parse 期已校验，这里只做「和本次要测的通道对不对得上」，
+    // 以及 fade 被上限截短时如实留痕（截短 = 带外抑制做不到 40 dB，不许假装没这回事）。
+    let mut channel_band_notes = args.channel_band_notes.clone();
+    for entry in &args.channel_bands {
+        if !channels.contains(&entry.channel) {
+            channel_band_notes.push(format!(
+                "--channel-band {} sets {}..{} Hz for a channel this run does not measure (channels: {channels:?}); the entry is ignored",
+                entry.channel, entry.low_hz, entry.high_hz
+            ));
+            continue;
+        }
+        let fade_ms = band_fade_ms(entry.low_hz, sweep_seconds);
+        let needed_ms = BAND_FADE_CYCLES * 1_000.0 / entry.low_hz;
+        if fade_ms + 1e-9 < needed_ms {
+            channel_band_notes.push(format!(
+                "--channel-band {}:{}-{}: band-limiting the {} Hz edge needs a {needed_ms:.1} ms fade, but the fade is capped at {fade_ms:.1} ms (max {MAX_BAND_FADE_MS} ms, and at most a quarter of the {sweep_seconds} s sweep), so energy below {} Hz is only partially suppressed",
+                entry.channel, entry.low_hz, entry.high_hz, entry.low_hz, entry.low_hz
+            ));
+        }
     }
     let repeats = args.repeats.unwrap_or(DEFAULT_REPEATS);
     if !(1..=10).contains(&repeats) {
@@ -860,6 +1149,8 @@ pub fn resolve(args: &MeasureArgs, env: &MeasureEnv) -> Result<MeasureConfig, Me
         level_dbfs,
         channel_levels: args.channel_levels.clone(),
         channel_level_notes,
+        channel_bands: args.channel_bands.clone(),
+        channel_band_notes,
         sample_rate_hz,
         sweep_seconds,
         repeats,
@@ -888,10 +1179,14 @@ fn pick_device(explicit: Option<&str>, env: Option<&str>, default: &str) -> Stri
 // ---------------------------------------------------------------------------
 
 /// 一份校验过的采集（回执里的一个元素）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CaptureRecord {
     /// 播放通道。
     pub channel: u32,
+    /// 该通道实际驱动电平（dBFS；T369：每个 capture 自己的 stimulus 描述之一）。
+    pub level_dbfs: f64,
+    /// 该通道实际播放的扫频参数（T369；可能与根键 sweep 的全局/缺省口径不同）。
+    pub sweep: CaptureSweep,
     /// WAV 的绝对路径。
     pub path: PathBuf,
     /// 文件字节的 sha256（daemon 会重算比对）。
@@ -999,6 +1294,9 @@ fn channel_level_json(entry: &ChannelLevelEntry) -> Json {
 fn capture_json(record: &CaptureRecord) -> Json {
     obj(vec![
         ("channel", uint(u64::from(record.channel))),
+        // T369：这个 capture 自己的 stimulus（daemon 按通道读它，不再只看根键 sweep）。
+        ("level_dbfs", Json::Num(record.level_dbfs)),
+        ("sweep", capture_sweep_json(&record.sweep)),
         ("path", Json::s(display(&record.path))),
         ("sha256", Json::s(record.sha256.clone())),
         ("bytes", uint(record.bytes)),
@@ -1008,6 +1306,22 @@ fn capture_json(record: &CaptureRecord) -> Json {
         ("xruns", uint(record.xruns)),
         ("underruns", uint(record.underruns)),
         ("recorded_unix", uint(record.recorded_unix)),
+    ])
+}
+
+/// 回执 captures[i].sweep（T369）：该通道实际用的扫频参数，字段名与根键 sweep 逐字一致。
+///
+/// repeats 写成 JSON 整数（daemon 风格：as_u64 读不到 "3.0"），其余是数字（f64）。
+fn capture_sweep_json(stimulus: &CaptureSweep) -> Json {
+    obj(vec![
+        ("start_hz", Json::Num(stimulus.start_hz)),
+        ("end_hz", Json::Num(stimulus.end_hz)),
+        ("seconds", Json::Num(stimulus.seconds)),
+        ("fade_ms", Json::Num(stimulus.fade_ms)),
+        ("repeats", uint(u64::from(stimulus.repeats))),
+        ("repeat_gap_seconds", Json::Num(stimulus.repeat_gap_seconds)),
+        ("pre_seconds", Json::Num(stimulus.pre_seconds)),
+        ("post_seconds", Json::Num(stimulus.post_seconds)),
     ])
 }
 
@@ -1078,12 +1392,17 @@ pub fn run(
     }
     // 逐通道电平的参数期提示（同名重复覆盖 / 给了不测的通道）：如实进回执，不只在终端闪一下。
     warnings.extend(config.channel_level_notes.iter().cloned());
+    // 逐通道频段的参数期提示（同名重复覆盖 / 给了不测的通道 / fade 被截短）：同样进回执。
+    warnings.extend(config.channel_band_notes.iter().cloned());
     let mut captures: Vec<CaptureRecord> = Vec::with_capacity(config.channels.len());
     for channel in &config.channels {
+        let (band_low_hz, band_high_hz) = config.effective_band(*channel);
         log(&format!(
-            "通道 {channel}：开始测量（独占设备，请勿同时播放），驱动电平 {} dBFS（origin {}）",
+            "通道 {channel}：开始测量（独占设备，请勿同时播放），驱动电平 {} dBFS（origin {}），扫频 {band_low_hz}-{band_high_hz} Hz（fade {} ms，频段 origin {}）",
             config.effective_level_dbfs(*channel),
-            config.level_origin(*channel).as_str()
+            config.level_origin(*channel).as_str(),
+            config.effective_fade_ms(*channel),
+            config.band_origin(*channel).as_str()
         ));
         let capture = measure_channel(config, &devices, *channel)?;
         let record = write_capture(config, &capture_dir, *channel, &capture, log)?;
@@ -1271,12 +1590,14 @@ fn session_error(channel: u32, error: &StageError) -> MeasureError {
     ))
 }
 
-/// 组装该通道的 T61 扫频会话（单输出；频率/电平/fade/gap 走 rt-host 校准常量）。
+/// 组装该通道的 T61 扫频会话（单输出；频率/电平/fade/gap 走同一个 effective_sweep 入口）。
 fn build_sweep(
     config: &MeasureConfig,
     devices: &StageDeviceConfig,
     channel: u32,
 ) -> Result<SweepConfig, MeasureError> {
+    // 该通道实际用的 stimulus（T369：频段 + 由频段决定的 fade + T370b 的逐通道电平）。
+    let stimulus = config.effective_sweep(channel);
     let mut sweep = SweepConfig::acoustic(
         format!("measure-ch{channel}"),
         vec![SweepOutput::new(0, format!("C{channel}"), channel)],
@@ -1287,17 +1608,19 @@ fn build_sweep(
     // n_in 是 block 描述里的输入通道数；这里如实写采集宽度。
     sweep.n_in = devices.capture_channels;
     sweep.stimulus = SweepStimulus::log_sweep(
-        SWEEP_START_HZ,
-        SWEEP_END_HZ,
-        config.sweep_seconds,
+        // 逐通道有效频段（T369）：--channel-band 优先，否则仍是 20 Hz–20 kHz 的老口径。
+        stimulus.start_hz,
+        stimulus.end_hz,
+        stimulus.seconds,
         // 逐通道有效电平（T370b）：列了就用 --channel-level-dbfs，没列仍是全局 --level-dbfs。
         config.effective_level_dbfs(channel),
-        DEFAULT_FADE_MS,
-        config.repeats,
-        ACOUSTIC_REPEAT_GAP_SECONDS,
+        // 带限通道的 fade 按频段加长（见 effective_fade_ms），未列出的通道仍是 DEFAULT_FADE_MS。
+        stimulus.fade_ms,
+        stimulus.repeats,
+        stimulus.repeat_gap_seconds,
     );
-    sweep.pre_seconds = config.pre_seconds;
-    sweep.post_seconds = config.post_seconds;
+    sweep.pre_seconds = stimulus.pre_seconds;
+    sweep.post_seconds = stimulus.post_seconds;
     sweep.validate().map_err(|error| {
         MeasureError::usage(format!("channel {channel}: sweep config rejected: {error}"))
     })?;
@@ -1350,6 +1673,9 @@ fn write_capture(
     }
     Ok(CaptureRecord {
         channel,
+        // T369：这个 capture 自己的 stimulus 描述（与 build_sweep 同源，都是 effective_*）。
+        level_dbfs: config.effective_level_dbfs(channel),
+        sweep: config.effective_sweep(channel),
         path,
         sha256: sha256_hex(&wav),
         bytes: wav.len() as u64,
@@ -1451,6 +1777,10 @@ pub fn cmd(args: &[String]) -> i32 {
     // 同名 --channel-level-dbfs 重复给的提示打到 stderr（--json 时 stdout 只留一行 JSON；
     // 回执 warnings 里还有同一份提示）。不许静默：否则人以为第一个值生效，实际播的是最后一个。
     for note in &args.channel_level_notes {
+        eprintln!("warning: {note}");
+    }
+    // 同理：同名 --channel-band 重复给的提示（回执 warnings 里也有同一份）。
+    for note in &args.channel_band_notes {
         eprintln!("warning: {note}");
     }
     let config = match resolve(&args, &MeasureEnv::from_process()) {
@@ -1630,6 +1960,7 @@ mod tests {
             "--channels",
             "--level-dbfs",
             "--channel-level-dbfs",
+            "--channel-band",
             "--sample-rate-hz",
             "--backend",
             "--json",
@@ -2252,6 +2583,437 @@ mod tests {
         let result_levels = result.get_arr("levels").expect("result levels");
         assert_eq!(result_levels.len(), 2);
         assert_eq!(result_levels[0].get_f64("level_dbfs"), Some(-40.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- 逐通道带限扫频（T369） ---------------------------------------------
+
+    /// 把 daemon 形状的参数里的某个选项换成别的值（测试里把 0.1 s 换成真实口径）。
+    fn set_option(args: &mut [String], name: &str, value: &str) {
+        let index = args
+            .iter()
+            .position(|item| item == name)
+            .expect("option present");
+        args[index + 1] = value.to_string();
+    }
+
+    /// 把某通道的扫频段按生产同一条 SweepPlayer 渲染路径取出来（单通道样本，f64）。
+    fn render_sweep_samples(
+        config: &MeasureConfig,
+        devices: &StageDeviceConfig,
+        channel: u32,
+    ) -> Vec<f64> {
+        let sweep = build_sweep(config, devices, channel).expect("sweep config");
+        let player = SweepPlayer::new(sweep).expect("sweep timeline");
+        let segment = *player
+            .timeline()
+            .segments
+            .iter()
+            .find(|segment| segment.kind.is_sweep() && segment.repeat == Some(0))
+            .expect("first sweep segment");
+        let block_frames = usize::from(devices.block_frames);
+        let channels = usize::from(devices.playback_channels);
+        let mut planar = vec![0.0f32; channels * block_frames];
+        let mut samples = Vec::with_capacity(segment.frames as usize);
+        let base = usize::try_from(channel).expect("channel fits usize") * block_frames;
+        for block_seq in segment.start_block_seq..(segment.start_block_seq + segment.blocks) {
+            player
+                .render_block(block_seq, &mut planar)
+                .expect("render block");
+            samples.extend(
+                planar[base..base + block_frames]
+                    .iter()
+                    .map(|sample| f64::from(*sample)),
+            );
+        }
+        samples
+    }
+
+    /// 朴素 DFT 的单频点功率（矩形窗；只用来比较带内/带外能量，不做绝对标定）。
+    ///
+    /// 用欧拉公式递推而不是逐样本调 cos/sin：48k 点 x 十几个频点在 debug 测试里也够快，
+    /// 数值上只多出舍入误差（旋转矩阵保持模长）。
+    fn dft_bin_power(samples: &[f64], sample_rate_hz: f64, hz: f64) -> f64 {
+        let omega = -2.0 * std::f64::consts::PI * hz / sample_rate_hz;
+        let (cos_step, sin_step) = (omega.cos(), omega.sin());
+        let (mut cos_phase, mut sin_phase) = (1.0f64, 0.0f64);
+        let (mut real, mut imaginary) = (0.0f64, 0.0f64);
+        for sample in samples {
+            real += sample * cos_phase;
+            imaginary += sample * sin_phase;
+            let next_cos = cos_phase * cos_step - sin_phase * sin_step;
+            let next_sin = sin_phase * cos_step + cos_phase * sin_step;
+            cos_phase = next_cos;
+            sin_phase = next_sin;
+        }
+        (real * real + imaginary * imaginary) / samples.len() as f64
+    }
+
+    /// 把渲染出的单通道样本按 S24_3LE 编码成 WAV（与生产落盘同一条编码路径）。
+    fn encode_s24_3le_wav(samples: &[f64], sample_rate_hz: u32) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(samples.len() * 3);
+        for sample in samples {
+            let scaled = (sample * 8_388_608.0)
+                .round()
+                .clamp(-8_388_608.0, 8_388_607.0) as i32;
+            let bytes = scaled.to_le_bytes();
+            raw.extend_from_slice(&bytes[0..3]);
+        }
+        encode_wav_pcm24_interleaved(&raw, 1, sample_rate_hz)
+    }
+
+    /// ① <ch>:<low>-<high> 解析正确（含空格容错），不影响全局口径与其它通道。
+    #[test]
+    fn channel_band_argument_parses_one_channel_and_one_band() {
+        let dir = temp_dir("ch-band-parse");
+        let mut args = daemon_shaped_argv(&dir, "7");
+        args.extend(argv(&["--channel-band", "7:20-200"]));
+        let parsed = parse_argv(&args).expect("argv parses");
+        assert_eq!(
+            parsed.channel_bands,
+            vec![ChannelBand {
+                channel: 7,
+                low_hz: 20.0,
+                high_hz: 200.0,
+            }]
+        );
+        assert!(parsed.channel_band_notes.is_empty(), "第一次给不该有提示");
+        let config = resolve(&parsed, &MeasureEnv::default()).expect("config resolves");
+        assert_eq!(config.effective_band(7), (20.0, 200.0));
+        assert_eq!(config.band_origin(7), BandOrigin::ChannelArg);
+        // 没列出的通道仍是 20 Hz–20 kHz 的老口径。
+        assert_eq!(config.effective_band(0), (SWEEP_START_HZ, SWEEP_END_HZ));
+        assert_eq!(config.band_origin(0), BandOrigin::Default);
+        // 多个通道各给各的；奇怪的空格也不许解析失败。
+        let mut multi = daemon_shaped_argv(&dir, "0,7");
+        multi.extend(argv(&[
+            "--channel-band",
+            "0:20-80",
+            "--channel-band",
+            " 7 : 20 - 200 ",
+        ]));
+        let config = resolve(
+            &parse_argv(&multi).expect("argv parses"),
+            &MeasureEnv::default(),
+        )
+        .expect("config resolves");
+        assert_eq!(config.effective_band(0), (20.0, 80.0));
+        assert_eq!(config.effective_band(7), (20.0, 200.0));
+        // 给了本次不测的通道：不生效，但必须留一条提示（不许静默）。
+        let mut stray = daemon_shaped_argv(&dir, "7");
+        stray.extend(argv(&["--channel-band", "3:20-200"]));
+        let config = resolve(
+            &parse_argv(&stray).expect("argv parses"),
+            &MeasureEnv::default(),
+        )
+        .expect("config resolves");
+        assert!(
+            config
+                .channel_band_notes
+                .iter()
+                .any(|line| line.contains("does not measure")),
+            "{:?}",
+            config.channel_band_notes
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ② 格式非法 / 频段越界一律拒绝，错误码与文案稳定（退出码都是 2）。
+    ///
+    /// 口径：通道那半是 E_MEASURE_CHANNEL（同 --channels），频率那半是 E_MEASURE_USAGE
+    /// （同扫频范围的缺省口径 SWEEP_START_HZ/SWEEP_END_HZ）。
+    #[test]
+    fn channel_band_argument_rejects_malformed_and_out_of_range_values() {
+        let dir = temp_dir("ch-band-bad");
+        let cases: [(&str, &str, &str); 8] = [
+            ("abc:20-200", E_MEASURE_CHANNEL, "non-integer channel"),
+            ("22:20-200", E_MEASURE_CHANNEL, "outside 0..22"),
+            ("7:200-20", E_MEASURE_USAGE, "needs low < high"),
+            ("7:20", E_MEASURE_USAGE, "needs <low_hz>-<high_hz>"),
+            ("7:0-200", E_MEASURE_USAGE, "outside (0, 24000]"),
+            ("7:-5-100", E_MEASURE_USAGE, "outside (0, 24000]"),
+            ("7:20-30000", E_MEASURE_USAGE, "outside (0, 24000]"),
+            ("7:nan-200", E_MEASURE_USAGE, "outside (0, 24000]"),
+        ];
+        for (value, code, fragment) in cases {
+            let mut args = daemon_shaped_argv(&dir, "7");
+            args.extend(argv(&["--channel-band", value]));
+            let error = expect_error(&args, &MeasureEnv::default());
+            assert_eq!(error.code, code, "{value:?}");
+            assert_eq!(error.exit_code, 2, "{value:?}");
+            assert!(
+                error.message.contains("--channel-band"),
+                "{value:?}: 文案没点名选项: {}",
+                error.message
+            );
+            assert!(
+                error.message.contains(fragment),
+                "{value:?}: 文案里缺 {fragment:?}: {}",
+                error.message
+            );
+        }
+        assert!(!dir.join(TOOL_RECEIPT_FILE).exists(), "解析失败不写回执");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ③ 同一个通道给两次频段：后者覆盖前者，而且留一条提示（不许静默）。
+    #[test]
+    fn repeated_channel_band_keeps_the_last_band_and_reports_the_override() {
+        let dir = temp_dir("ch-band-dup");
+        let mut args = daemon_shaped_argv(&dir, "7");
+        args.extend(argv(&[
+            "--channel-band",
+            "7:20-200",
+            "--channel-band",
+            "7:40-160",
+        ]));
+        let parsed = parse_argv(&args).expect("argv parses");
+        assert_eq!(parsed.channel_bands.len(), 1, "同一通道只留一条");
+        assert_eq!(
+            parsed.channel_bands[0],
+            ChannelBand {
+                channel: 7,
+                low_hz: 40.0,
+                high_hz: 160.0,
+            },
+            "后者覆盖前者"
+        );
+        assert_eq!(parsed.channel_band_notes.len(), 1, "覆盖必须留痕");
+        let note = &parsed.channel_band_notes[0];
+        assert!(
+            note.contains("given more than once"),
+            "提示文案要稳定可检索: {note}"
+        );
+        assert!(note.contains("keeping 40..160"), "{note}");
+        assert!(note.contains("earlier 20..200"), "{note}");
+        // 有效频段取最后一个值。
+        let config = resolve(&parsed, &MeasureEnv::default()).expect("config resolves");
+        assert_eq!(config.effective_band(7), (40.0, 160.0));
+        // 提示要进回执 warnings（cmd 另有一份 eprintln 到 stderr）。
+        let mut log = |_text: &str| {};
+        let outcome = run(&config, &mut log).expect("fake measurement succeeds");
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|line| line.contains("given more than once")),
+            "warnings 里没有重复覆盖的提示: {:?}",
+            outcome.warnings
+        );
+        let receipt_text = std::fs::read_to_string(&outcome.receipt_path).expect("read receipt");
+        assert!(receipt_text.contains("given more than once"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ④ 回归：不给 --channel-band 时，所有通道的有效频段就是老路径（20 Hz–20 kHz / 10 ms fade）。
+    #[test]
+    fn channels_without_a_band_keep_the_global_sweep_range() {
+        let dir = temp_dir("ch-band-regression");
+        let config = resolve(
+            &parse_argv(&daemon_shaped_argv(&dir, "0,2")).expect("argv parses"),
+            &MeasureEnv::default(),
+        )
+        .expect("config resolves");
+        assert!(config.channel_bands.is_empty());
+        let devices = build_devices(&config).expect("devices");
+        for channel in [0u32, 2u32] {
+            assert_eq!(
+                config.effective_band(channel),
+                (SWEEP_START_HZ, SWEEP_END_HZ)
+            );
+            assert_eq!(config.band_origin(channel), BandOrigin::Default);
+            // 老路径的 fade 就是 DEFAULT_FADE_MS，不因为带了频段概念而变。
+            assert_eq!(config.effective_fade_ms(channel), DEFAULT_FADE_MS);
+            // 渲染出来的 SweepConfig 与老路径逐字一致：频率、fade、时长、遍数、gap 全是常量。
+            let sweep = build_sweep(&config, &devices, channel).expect("sweep config");
+            assert_eq!(sweep.stimulus.start_hz, SWEEP_START_HZ);
+            assert_eq!(sweep.stimulus.end_hz, SWEEP_END_HZ);
+            assert_eq!(sweep.stimulus.fade_ms, DEFAULT_FADE_MS);
+            assert_eq!(sweep.stimulus.seconds, config.sweep_seconds);
+            assert_eq!(sweep.stimulus.repeats, config.repeats);
+            assert_eq!(
+                sweep.stimulus.repeat_gap_seconds,
+                ACOUSTIC_REPEAT_GAP_SECONDS
+            );
+            // 回执口径的同一个入口也是老值。
+            let stimulus = config.effective_sweep(channel);
+            assert_eq!(
+                (stimulus.start_hz, stimulus.end_hz),
+                (SWEEP_START_HZ, SWEEP_END_HZ)
+            );
+            assert_eq!(stimulus.fade_ms, DEFAULT_FADE_MS);
+        }
+        // 真跑一遍：根键 sweep 一个字都不动，captures 里的值也是老口径。
+        let outcome = run_fake(&dir, "0,2");
+        let receipt =
+            Json::parse(&std::fs::read_to_string(&outcome.receipt_path).expect("read receipt"))
+                .expect("receipt is JSON");
+        let root_sweep = receipt.get("sweep").expect("root sweep");
+        assert_eq!(root_sweep.get_f64("start_hz"), Some(SWEEP_START_HZ));
+        assert_eq!(root_sweep.get_f64("end_hz"), Some(SWEEP_END_HZ));
+        assert_eq!(root_sweep.get_f64("fade_ms"), Some(DEFAULT_FADE_MS));
+        for capture in receipt.get_arr("captures").expect("captures array") {
+            let sweep = capture.get("sweep").expect("capture sweep");
+            assert_eq!(sweep.get_f64("start_hz"), Some(SWEEP_START_HZ));
+            assert_eq!(sweep.get_f64("end_hz"), Some(SWEEP_END_HZ));
+            assert_eq!(sweep.get_f64("fade_ms"), Some(DEFAULT_FADE_MS));
+            assert_eq!(capture.get_f64("level_dbfs"), Some(DEFAULT_LEVEL_DBFS));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// ⑤ 回执每个 capture 都带自己的 stimulus（level_dbfs + sweep），与逐通道/全局参数一致。
+    #[test]
+    fn receipt_captures_carry_their_own_stimulus_description() {
+        let dir = temp_dir("ch-band-receipt");
+        let mut args = daemon_shaped_argv(&dir, "0,7");
+        args.extend(argv(&[
+            "--channel-band",
+            "7:20-200",
+            "--channel-level-dbfs",
+            "7:-47",
+        ]));
+        let config = resolve(
+            &parse_argv(&args).expect("argv parses"),
+            &MeasureEnv::default(),
+        )
+        .expect("config resolves");
+        // 0.1 s 的扫频装不下 20 Hz 的 5 个周期（250 ms）：fade 被截到 1/4 时长 = 25 ms，
+        // 而且必须留痕（带外抑制只做到一部分）。
+        assert_eq!(config.effective_fade_ms(7), 25.0);
+        assert!(
+            config
+                .channel_band_notes
+                .iter()
+                .any(|line| line.contains("capped")),
+            "{:?}",
+            config.channel_band_notes
+        );
+        let mut log = |_text: &str| {};
+        let outcome = run(&config, &mut log).expect("fake measurement succeeds");
+        let receipt_text = std::fs::read_to_string(&outcome.receipt_path).expect("read receipt");
+        let receipt = Json::parse(&receipt_text).expect("receipt is JSON");
+        let captures = receipt.get_arr("captures").expect("captures array");
+        assert_eq!(captures.len(), 2);
+        // 通道 0：没给频段/电平 -> 根键口径的老值。
+        let plain = &captures[0];
+        assert_eq!(plain.get_f64("channel"), Some(0.0));
+        assert_eq!(plain.get_f64("level_dbfs"), Some(DEFAULT_LEVEL_DBFS));
+        let sweep = plain.get("sweep").expect("capture sweep");
+        assert_eq!(sweep.get_f64("start_hz"), Some(SWEEP_START_HZ));
+        assert_eq!(sweep.get_f64("end_hz"), Some(SWEEP_END_HZ));
+        assert_eq!(sweep.get_f64("fade_ms"), Some(DEFAULT_FADE_MS));
+        assert_eq!(sweep.get_f64("seconds"), Some(config.sweep_seconds));
+        assert_eq!(sweep.get_f64("repeats"), Some(f64::from(DEFAULT_REPEATS)));
+        assert_eq!(
+            sweep.get_f64("repeat_gap_seconds"),
+            Some(ACOUSTIC_REPEAT_GAP_SECONDS)
+        );
+        assert_eq!(sweep.get_f64("pre_seconds"), Some(config.pre_seconds));
+        assert_eq!(sweep.get_f64("post_seconds"), Some(config.post_seconds));
+        // 通道 7：带限 + 逐通道电平，全部是本通道的实际值。
+        let banded = &captures[1];
+        assert_eq!(banded.get_f64("channel"), Some(7.0));
+        assert_eq!(banded.get_f64("level_dbfs"), Some(-47.0));
+        let sweep = banded.get("sweep").expect("capture sweep");
+        assert_eq!(sweep.get_f64("start_hz"), Some(20.0));
+        assert_eq!(sweep.get_f64("end_hz"), Some(200.0));
+        assert_eq!(sweep.get_f64("seconds"), Some(config.sweep_seconds));
+        assert_eq!(sweep.get_f64("fade_ms"), Some(25.0));
+        assert_eq!(sweep.get_f64("repeats"), Some(f64::from(DEFAULT_REPEATS)));
+        assert_eq!(
+            sweep.get_f64("repeat_gap_seconds"),
+            Some(ACOUSTIC_REPEAT_GAP_SECONDS)
+        );
+        assert_eq!(sweep.get_f64("pre_seconds"), Some(config.pre_seconds));
+        assert_eq!(sweep.get_f64("post_seconds"), Some(config.post_seconds));
+        // 根键 sweep / level_dbfs / schema 一律不动（旧消费者与 daemon 的 parse_tool_receipt）。
+        assert_eq!(receipt.get_str("schema"), Some(TOOL_RECEIPT_SCHEMA));
+        assert_eq!(receipt.get_f64("level_dbfs"), Some(DEFAULT_LEVEL_DBFS));
+        let root_sweep = receipt.get("sweep").expect("root sweep");
+        assert_eq!(root_sweep.get_f64("start_hz"), Some(SWEEP_START_HZ));
+        assert_eq!(root_sweep.get_f64("end_hz"), Some(SWEEP_END_HZ));
+        assert_eq!(root_sweep.get_f64("fade_ms"), Some(DEFAULT_FADE_MS));
+        // 新字段里的整数必须按 daemon 的读法写成 JSON 整数（as_u64）。
+        assert_json_integer_everywhere(&receipt_text, "repeats");
+        // --json 的 stdout 结果同源同值。
+        let result = Json::parse(&outcome.to_json().to_compact()).expect("result is JSON");
+        let result_captures = result.get_arr("captures").expect("result captures");
+        assert_eq!(result_captures.len(), 2);
+        assert_eq!(result_captures[1].get_f64("level_dbfs"), Some(-47.0));
+        assert_eq!(
+            result_captures[1]
+                .get("sweep")
+                .and_then(|sweep| sweep.get_f64("end_hz")),
+            Some(200.0)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// ⑥ 带限渲染真的带限：写出来的 WAV 带外能量比带内平均功率低 >= 40 dB。
+    ///
+    /// 判据来自 T369 任务口径：high*1.5 与 low/2 两处的单点功率都比带内平均功率低 40 dB 以上。
+    /// 这条同时盯着「fade 必须按频段加长」——10 ms fade 时 10 Hz 只有 -14 dB，会在这里判红。
+    #[test]
+    fn banded_sweep_render_is_really_band_limited() {
+        let dir = temp_dir("ch-band-fft");
+        let mut args = daemon_shaped_argv(&dir, "7");
+        // 真实口径的扫频时长：0.1 s 装不下 20 Hz 的 5 个周期 fade，带限做不到 40 dB。
+        set_option(&mut args, "--sweep-seconds", "1.0");
+        args.extend(argv(&["--channel-band", "7:20-200"]));
+        let config = resolve(
+            &parse_argv(&args).expect("argv parses"),
+            &MeasureEnv::default(),
+        )
+        .expect("config resolves");
+        let devices = build_devices(&config).expect("devices");
+        // 频段与 fade 都只有一个入口：20-200 的低端 20 Hz -> 5 个周期 = 250 ms fade。
+        assert_eq!(config.effective_band(7), (20.0, 200.0));
+        assert_eq!(config.effective_fade_ms(7), 250.0);
+        let rendered = render_sweep_samples(&config, &devices, 7);
+        assert!(!rendered.is_empty());
+
+        // 渲染出来的 WAV（S24_3LE；量化 1/2^23 约 -138 dBFS，不会改变 40 dB 的结论）。
+        let wav_bytes = encode_s24_3le_wav(&rendered, config.sample_rate_hz);
+        let wav_path = dir.join("banded-sweep.wav");
+        std::fs::write(&wav_path, &wav_bytes).expect("write rendered wav");
+        let info = khaen_sound::wav::read(&wav_path).expect("rendered wav parses");
+        assert_eq!((info.channels, info.bits), (1, 24));
+        assert_eq!(info.sample_rate, config.sample_rate_hz);
+        let decoded = khaen_calibration::measure::decode_s24_3le(
+            &info.bytes[info.data_offset..],
+            1,
+            khaen_calibration::measure::ChannelSelection::Single(0),
+        )
+        .expect("decode rendered wav");
+        let samples = decoded.samples;
+        assert_eq!(samples.len(), rendered.len());
+
+        // 峰值就是该通道的驱动电平（-30 dBFS）：带限不是把扫频播成静音。
+        let expected_peak = 10f64.powf(DEFAULT_LEVEL_DBFS / 20.0);
+        let peak = samples.iter().fold(0.0f64, |acc, s| acc.max(s.abs()));
+        assert!(
+            (peak - expected_peak).abs() / expected_peak < 1e-2,
+            "峰值 {peak} 不在驱动电平 {expected_peak} 附近"
+        );
+
+        // 带内平均功率：带内（20*1.2 .. 200*0.8 Hz）对数等间隔取 16 个频点。
+        let sample_rate_hz = f64::from(config.sample_rate_hz);
+        let bins = 16usize;
+        let mut in_band = 0.0f64;
+        for index in 0..bins {
+            let u = index as f64 / (bins - 1) as f64;
+            let hz = 24.0 * (160.0f64 / 24.0).powf(u);
+            in_band += dft_bin_power(&samples, sample_rate_hz, hz);
+        }
+        let in_band = in_band / bins as f64;
+        assert!(in_band > 0.0, "带内没有能量，扫频没渲染出来");
+        for (label, hz) in [("high_hz * 1.5", 200.0 * 1.5), ("low_hz / 2", 20.0 / 2.0)] {
+            let power = dft_bin_power(&samples, sample_rate_hz, hz);
+            let down_db = 10.0 * (in_band / power).log10();
+            assert!(
+                down_db >= 40.0,
+                "{label}（{hz} Hz）只比带内平均功率低 {down_db:.1} dB：带限没做到（要求 >= 40 dB）"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
