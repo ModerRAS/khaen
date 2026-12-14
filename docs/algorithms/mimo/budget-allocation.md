@@ -106,3 +106,22 @@ budget_db 与 cap_db 都是复合增益上限，基准是数字顶 0 dBFS：内�
 | 低音炮自动待机 | 无前导时 lane4 只测到 56.7 dB SPL | KH 750 需 >5 s 持续信号；唤醒前导默认 6 s（45 Hz、-30 dB、只送目标通道） |
 | 前导被当测量段 | 切段从 0 s 起 | measure/plant 读 stim.json 的 measure_offset_s（测试相关峰 1.000000） |
 | 管道截断让 CI 误判 | exit 101 + panic | 全 CLI 输出走 outln!/out!（BrokenPipe -> exit 0） |
+
+## 11. 当前状态与数据来源（按 docs/algorithms 规则补齐）
+
+**状态**：仿真通过（离线预测有数、判据有回归测试）；真机部分通过（12-12 一轮 7 方案实测），本轮（12-14）重测 **NOT_RUN**。
+
+| 数据 | 来源 | 可追溯标识 |
+|---|---|---|
+| 12-12 七方案实测 EDC50/EDT | HANDOFF/20261212-mimo-budget-schemes/MEASURED-20261212.md | 设备 /var/lib/khaen/lab/mimo5-20261212/{rec,rec80} |
+| 离线预测表（-27.69 / 0.12 dB / +2.57 dB） | HANDOFF/20261214-stim-solo/BENCH-OFFLINE.md | lab bench --plan mimo5-budget（main 上 3fa416c 之后） |
+| 判据回归测试 | crates/mimo-joint/tests/matrix_design.rs | 3fa416c（T373） |
+| 逐频段预算 CLI | crates/sound-lab/src/cli.rs | d9178e4（T375） |
+| 激励/切段/唤醒三坑 | HANDOFF/20261214-stim-solo/{READY-1500,PREFLIGHT-1500-V2}.md | main（d9178e4 之后） |
+
+**未验证项**：见第 8 节 NOT_RUN 三条。
+
+**违背信号**：
+1. bench 显示全体余量都 >1 dB ⇒ 分配没生效，退回全局缩放行为；
+2. 逐路优势掉到 +1 dB 以下而 plant 没换 ⇒ 先查 IRLS 是否提前收敛（bench 的「分配轮/分配收敛」列）；
+3. 为让数字好看而改默认 budget，或给 band_caps 加魔法默认 ⇒ 违背第 5 节预算语义。
