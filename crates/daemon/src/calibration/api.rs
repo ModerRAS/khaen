@@ -49,8 +49,8 @@ use crate::calibration::measure_job::{
 };
 use crate::calibration::mic;
 use crate::calibration::service::{
-    AppliedVersion, ApplyState, CalibrationError, JobApply, JobInputs, JobQuery, JobRecord,
-    JobResult, JobState, JobStep, NewJob, RtHostJobInputs, JOB_KIND_CALIBRATION_SOLVE,
+    AppliedVersion, ApplyState, CalibrationError, JobApply, JobError, JobInputs, JobQuery,
+    JobRecord, JobResult, JobState, JobStep, NewJob, RtHostJobInputs, JOB_KIND_CALIBRATION_SOLVE,
     JOB_KIND_SINGLE_POINT_MEASURE, JOB_KIND_SINGLE_POINT_OFFLINE, JOB_KIND_SINGLE_POINT_RT_HOST,
     RT_HOST_MAX_CHANNELS, RT_HOST_MAX_LEVEL_DBFS, RT_HOST_MIN_LEVEL_DBFS,
 };
@@ -458,7 +458,7 @@ pub(crate) async fn list_jobs(
                 "updated_unix": summary.updated_unix,
                 "progress": summary.progress,
                 "duration_ms": summary.duration_ms,
-                "error": summary.error.as_ref().map(|error| json!({"code": error.code, "message": error.message})),
+                "error": summary.error.as_ref().map(job_error_json),
                 "reason": summary.reason,
             });
             record_json
@@ -1416,7 +1416,7 @@ fn job_json(record: &JobRecord) -> Value {
         "artifacts": artifacts,
         "inputs": record.inputs.as_ref().map(inputs_json),
         "result": record.result.as_ref().map(result_json),
-        "error": record.error.as_ref().map(|error| json!({"code": error.code, "message": error.message})),
+        "error": record.error.as_ref().map(job_error_json),
         "reason": record.reasons.get("state").cloned(),
         "apply_state": record.apply.state.as_str(),
         "applied_version": record.apply.applied_version,
@@ -1520,11 +1520,30 @@ fn apply_json(apply: &JobApply) -> Value {
         "applied_at": apply.applied_at,
         "plan_sha256": apply.plan_sha256,
         // T38【加法】：最近一次 apply 尝试的结构化失败（稳定码 + 人读）；成功 apply 后为 null。
-        "error": apply.error.as_ref().map(|error| json!({
-            "code": error.code,
-            "message": error.message,
-        })),
+        "error": apply.error.as_ref().map(job_error_json),
     })
+}
+
+/// job 失败体：`{code, message}`，**只有确实有细节时**才多一个 `details`（T382）。
+///
+/// 为什么不无条件写 `"details": null`：REST 契约是"缺字段即可"（前端/脚本按键是否存在判断），
+/// 给所有既有失败路径加一个 null 键等于改变响应形状；空对象也一样省略。
+/// 细节来自 backend 的 `StageFailure.details`（例：measure job 的 `exit_code` / `worker_output` /
+/// `device` / `holder_pid`），见 docs/API.md §7.2.1.2。
+fn job_error_json(error: &JobError) -> Value {
+    let mut object = Map::new();
+    object.insert("code".to_string(), Value::String(error.code.clone()));
+    object.insert("message".to_string(), Value::String(error.message.clone()));
+    if let Some(details) = &error.details {
+        if !details.is_empty() {
+            let details: Map<String, Value> = details
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            object.insert("details".to_string(), Value::Object(details));
+        }
+    }
+    Value::Object(object)
 }
 
 /// job 缺失字段的原因（服务给的原因 + daemon 推导，不编值）。
@@ -2894,6 +2913,124 @@ mod tests {
             let error = validate_job_id(bad).expect_err("rejected");
             assert_eq!(error.code(), code::INVALID_REQUEST, "{bad:?}");
         }
+    }
+
+    /// T382：失败 job 的 REST 体（`job_json`）在 backend 给了细节时出现 `error.details`，
+    /// message 保持人话（排障字段不塞进 message）。
+    fn failed_record(error: JobError) -> JobRecord {
+        let new_job = NewJob {
+            kind: crate::calibration::service::JOB_KIND_SINGLE_POINT_MEASURE.to_string(),
+            inputs: JobInputs {
+                plan_sha: "0".repeat(64),
+                baseline_upload_id: "1".repeat(64),
+                applied_upload_id: "2".repeat(64),
+                centers_hz: vec![100.0, 1000.0],
+                tolerance_db: 2.0,
+                min_bands: 1,
+            },
+            baseline: crate::calibration::service::UploadRef {
+                upload_id: "1".repeat(64),
+                sha256: "1".repeat(64),
+                bytes: 1,
+                path: std::path::PathBuf::from("a"),
+            },
+            applied: crate::calibration::service::UploadRef {
+                upload_id: "2".repeat(64),
+                sha256: "2".repeat(64),
+                bytes: 2,
+                path: std::path::PathBuf::from("b"),
+            },
+        };
+        let mut record = JobRecord::new_queued("job-0001", &new_job, None);
+        record.state = JobState::Failed;
+        record.error = Some(error);
+        record
+    }
+
+    #[test]
+    fn job_error_details_show_up_only_when_the_backend_reported_them() {
+        let mut details = BTreeMap::new();
+        details.insert("exit_code".to_string(), json!(4));
+        details.insert("worker_pid".to_string(), json!(4242));
+        details.insert("worker_reaped".to_string(), json!(true));
+        details.insert(
+            "worker_output".to_string(),
+            json!("stdout:\npcm open failed"),
+        );
+        let record = failed_record(JobError {
+            code: "E_MEASURE_TOOL".to_string(),
+            message: "measurement tool failed: measurement worker exited with a failure status (exit status: 4)"
+                .to_string(),
+            details: Some(details),
+        });
+        let job = job_json(&record);
+        let error = job["error"].as_object().expect("error object");
+        assert_eq!(error["code"], json!("E_MEASURE_TOOL"));
+        let message = error["message"].as_str().expect("message");
+        assert!(message.contains("exit status: 4"), "{message}");
+        assert!(!message.contains("{\""), "message 不许塞 JSON: {message}");
+        assert_eq!(error["details"]["exit_code"], json!(4));
+        assert_eq!(error["details"]["worker_pid"], json!(4242));
+        assert_eq!(error["details"]["worker_reaped"], json!(true));
+        assert_eq!(
+            error["details"]["worker_output"],
+            json!("stdout:\npcm open failed")
+        );
+        // 列表行与详情同源（同一个序列化 helper）。
+        let summary = crate::calibration::service::JobSummary::from_record(&record);
+        let summary_error = summary.error.expect("summary error");
+        let summary_json = job_error_json(&summary_error);
+        assert_eq!(summary_json["details"]["exit_code"], json!(4));
+    }
+
+    /// T382 + 需求 5 的既有形状回归：没有细节的失败路径（例：solve 的 `E_SOLVE_QUALITY`）
+    /// 响应里**没有** `details` 键（既不是 null 也不是 {}），code/message 逐字不变。
+    #[test]
+    fn a_failure_without_details_omits_the_details_key_entirely() {
+        let solve_message = "the measurement does not pass the quality gate, so nothing is solved (1 failing check(s)): channel 0 check direct_sound: ...";
+        let record = failed_record(JobError {
+            code: "E_SOLVE_QUALITY".to_string(),
+            message: solve_message.to_string(),
+            details: None,
+        });
+        let job = job_json(&record);
+        let error = job["error"].as_object().expect("error object");
+        assert_eq!(error["code"], json!("E_SOLVE_QUALITY"));
+        assert_eq!(error["message"], json!(solve_message));
+        assert!(
+            error.get("details").is_none(),
+            "无细节的失败路径不许出现 details 键: {error:?}"
+        );
+        // 空表同样省略（归一化在 backend 映射层，序列化层再兜一次）。
+        let record = failed_record(JobError {
+            code: "E_SOLVE_QUALITY".to_string(),
+            message: solve_message.to_string(),
+            details: Some(BTreeMap::new()),
+        });
+        let job = job_json(&record);
+        assert!(
+            job["error"]
+                .as_object()
+                .expect("error")
+                .get("details")
+                .is_none(),
+            "空 details 必须省略: {job}"
+        );
+        // apply.error 走同一条序列化路径。
+        let apply = JobApply {
+            error: Some(JobError {
+                code: "E_SOLVE_PLAN_MISMATCH".to_string(),
+                message: "reconcile failed".to_string(),
+                details: None,
+            }),
+            ..JobApply::default()
+        };
+        let apply_json = apply_json(&apply);
+        assert!(apply_json["error"]
+            .as_object()
+            .expect("apply error")
+            .get("details")
+            .is_none());
     }
 
     #[test]

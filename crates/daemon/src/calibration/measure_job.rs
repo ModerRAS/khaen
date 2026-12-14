@@ -121,11 +121,24 @@
 //! [`E_LEVEL_SEARCH_IMPOSSIBLE`] 失败（麦克风/路由/静音断了），绝不把"没测到"当成
 //! "还差 20 dB"去抬电平——那会在真机上把电平推到上限。
 //!
+//! # 失败诊断（T382）
+//!
+//! 2026-12-14 真机 job-0065 只剩一行 `E_MEASURE_TOOL` + "exit status: 4"：worker 到底卡在哪个 PCM、
+//! 是不是还在跑、最后几行日志是什么全丢了。现在（[`MeasureError`]）：
+//!
+//! - 工具失败 -> [`tool_failure`]：`error.code` 稳定、`message` 人话，机器可读细节
+//!   （`exit_code`/`worker_output` 尾部/`worker_pid`/`worker_reaped`/设备/持有者 pid…）走
+//!   `StageFailure::details` ⇒ job `error.details`（REST **非空才出现**这个键）；
+//! - 取消 -> `StageFailure::cancelled`（job 终态 cancelled，不冒充 failed），细节照常带；
+//! - 测量 stage 失败时另写一份**失败版 `report.json`**（schema [`FAILURE_REPORT_SCHEMA`"]）
+//!   作为 job 目录里的现场证据；写盘失败不掩盖第一现场的错误。
+//!
 //! # RT 线程边界
 //!
 //! 本模块只在 job 的非实时 stage 线程里跑（shell out 在适配器里、写盘/哈希/JSON 在这里），
 //! 不触碰 rt-check 的 RT 路径；RT 线程不许引入文件 I/O 或分配。
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -135,7 +148,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use khaen_calibration::job::{
-    sha256_hex, ArtifactKind, CalibrationJobBackend, JobStage, StageCtx, StageFailure,
+    sha256_hex, ArtifactKind, CalibrationJobBackend, FailureDetail, JobStage, StageCtx,
+    StageFailure,
 };
 // T372b：dBFS -> dB SPL 的唯一口径（与 analysis 的 spl_peak_db / measure-tool 的平均口径同一份常数）。
 use khaen_calibration::measure::{spl_from_dbfs, UMIK_SENS_FACTOR_DB};
@@ -149,7 +163,8 @@ use super::level_search::{
     MAX_TARGET_SPL_DB, MIN_TARGET_SPL_DB,
 };
 use super::measure_tool::{
-    read_tool_receipt, MeasureRequest, MeasureTool, MeasuredCapture, TOOL_RECEIPT_FILE,
+    read_tool_receipt, MeasureError, MeasureRequest, MeasureTool, MeasuredCapture,
+    TOOL_RECEIPT_FILE,
 };
 // T366：采集设备以已保存的 MicProfile 为准（与 REST 层同一个状态目录下的 mic.json）。
 use super::mic::{MicProfileLoad, MicProfileStore};
@@ -173,6 +188,8 @@ pub const REPORT_ARTIFACT: &str = "report.json";
 pub const CAPTURE_INDEX_SCHEMA: &str = "khaen-calibration-measure-capture-index/v1";
 /// measure-only report schema。
 pub const MEASURE_REPORT_SCHEMA: &str = "khaen-calibration-measure-report/v1";
+/// 测量**失败**时 job 目录里 `report.json` 的 schema（T382：失败也是证据，不是没有报告）。
+pub const FAILURE_REPORT_SCHEMA: &str = "khaen-calibration-measure-failure/v1";
 /// 稳定错误码：job 输入非法（工程 id/通道/电平/采样率；API 层已校验，这里兜底）。
 pub const E_MEASURE_INPUT: &str = "E_MEASURE_INPUT";
 /// 稳定错误码：工程目录不可创建/不可写。
@@ -1485,12 +1502,18 @@ impl MeasureJobBackend {
         // KHAEN_ALSA_DEVICE），不依赖 daemon 环境里恰好有 worker 需要的那两个缺省变量。
         let request = self.measure_request(&project, &measurement_dir, &plan);
         // 工具执行在非实时线程（本 stage）；任何失败都如实进 job error（不伪造测量数据）。
-        self.config.tool.measure(&request).map_err(|error| {
-            StageFailure::failed(
-                error.code,
-                format!("measurement tool failed: {}", error.message),
-            )
-        })?;
+        // T382：worker 可取消（取消时 kill + wait 回收，不留占设备的进程）；失败时把 worker
+        // 退出码/pid/是否回收/输出尾部写进 job `error.details` 与失败版 `report.json`。
+        let cancel = ctx.cancel_token();
+        if let Err(error) = self
+            .config
+            .tool
+            .measure_cancellable(&request, &|| cancel.is_requested())
+        {
+            let failure = tool_failure("measurement tool failed", &error);
+            self.record_tool_failure(ctx, &project, &error);
+            return Err(failure);
+        }
         ctx.report_progress(0.6);
         ctx.cancel_token().check()?;
         // 只认文件：读工具回执，逐份校验 WAV（路径在工程目录内、sha256/bytes/头字段一致）。
@@ -1554,6 +1577,23 @@ impl MeasureJobBackend {
         let _ = (manifest_sha256, manifest_bytes);
         ctx.report_progress(1.0);
         Ok(())
+    }
+
+    /// T382：测量失败时把诊断写进 job 目录的 `report.json`（失败版）。
+    ///
+    /// 现场证据（worker 退出码、pid、是否回收、输出尾部）必须随 job 留得下来；写盘失败
+    /// **不掩盖**真实错误（错误码/消息/`error.details` 已经是第一现场，这里只是耐久副本）。
+    fn record_tool_failure(&self, ctx: &StageCtx<'_>, project: &str, error: &MeasureError) {
+        let report = tool_failure_report(&ctx.job_id().to_string(), project, error);
+        let Ok(bytes) = serde_json::to_vec_pretty(&report) else {
+            return;
+        };
+        let _ = ctx.write_artifact(
+            ArtifactKind::Other("measure_report".to_string()),
+            REPORT_ARTIFACT,
+            &bytes,
+            FAILURE_REPORT_SCHEMA,
+        );
     }
 
     // -----------------------------------------------------------------
@@ -1903,6 +1943,95 @@ fn verify_captures(
     Ok(verified)
 }
 
+/// 测量工具/守卫失败 -> job stage 失败（T382）。
+///
+/// 取消保留 `cancelled` 语义（job 终态 = cancelled，不冒充 failed）；机器可读细节走
+/// `StageFailure::details`（= job `error.details`，REST 只在非空时出现），**message 只有人话**。
+fn tool_failure(context: &str, error: &MeasureError) -> StageFailure {
+    let message = format!("{context}: {}", error.message);
+    let failure = if error.cancelled {
+        StageFailure::cancelled(message)
+    } else {
+        StageFailure::failed(error.code.clone(), message)
+    };
+    failure.with_details(failure_details(&error.details))
+}
+
+/// `MeasureError.details`（JSON 值）-> job 失败细节（扁平、可点）。
+///
+/// 只搬扁平标量：文本/整数/无符号/布尔/null。嵌套对象/数组不进 job 失败体——约定是
+/// "点得到的键"；大块内容（例如完整的 worker 输出）写进失败版 `report.json`。
+fn failure_details(details: &BTreeMap<String, Value>) -> BTreeMap<String, FailureDetail> {
+    let mut mapped = BTreeMap::new();
+    for (key, value) in details {
+        let detail = if let Some(text) = value.as_str() {
+            FailureDetail::Text(text.to_string())
+        } else if let Some(flag) = value.as_bool() {
+            FailureDetail::Bool(flag)
+        } else if let Some(number) = value.as_i64() {
+            FailureDetail::Integer(number)
+        } else if let Some(number) = value.as_u64() {
+            FailureDetail::Unsigned(number)
+        } else if value.is_null() {
+            FailureDetail::Null
+        } else {
+            // 嵌套对象/数组不进 job 失败体（扁平、可点）；大块内容走 report.json。
+            continue;
+        };
+        mapped.insert(key.clone(), detail);
+    }
+    mapped
+}
+
+/// 测量阶段失败时 job 目录里的 `report.json`（失败版，schema `FAILURE_REPORT_SCHEMA`）。
+///
+/// 为什么失败也要写：2026-12-14 真机 job-0065 只剩一行 `E_MEASURE_TOOL` +
+/// "exit status: 4"，worker 到底卡在哪个 PCM、是不是还在跑、最后几行日志是什么全丢了。
+fn tool_failure_report(job_id: &str, project: &str, error: &MeasureError) -> Value {
+    let worker_started = error
+        .details
+        .get("worker_started")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    json!({
+        "schema": FAILURE_REPORT_SCHEMA,
+        "job_id": job_id,
+        "kind": "single_point_measure",
+        "generated_unix": unix_now(),
+        "project": project,
+        "failed": true,
+        "cancelled": error.cancelled,
+        "error": {
+            "code": error.code,
+            "message": error.message,
+            "details": error.details_json().unwrap_or_else(|| json!({})),
+        },
+        "verdict": Value::Null,
+        "verdict_reason": "the measure stage failed, so nothing is recorded as measured: this report is the failure evidence (worker exit code / pid / whether it was reaped / output tail), never a PASS",
+        "worker": {
+            "started": worker_started,
+            "exit_code": error.details.get("exit_code").cloned().unwrap_or(Value::Null),
+            "pid": error.details.get("worker_pid").cloned().unwrap_or(Value::Null),
+            "reaped": error.details.get("worker_reaped").cloned().unwrap_or(Value::Null),
+            "timed_out": error.details.get("timed_out").cloned().unwrap_or(Value::Null),
+            "output_tail": error.details.get("worker_output").cloned().unwrap_or(Value::Null),
+        },
+        "plan": {
+            "available": false,
+            "reason": "the measure stage failed before a plan could exist (the measure-only job never compiles a plan)",
+        },
+        "design": {
+            "available": false,
+            "reason": "the measure stage failed before a design could exist (no IR/quality/solve ran)",
+        },
+        "applied": false,
+        "notes": [
+            "this is the failure variant of report.json, written by the measure stage; the success variant (captures + sha256) is written by the bundle stage",
+            "worker.output_tail keeps the last lines of the worker's stdout/stderr (at most 4096 bytes from the end)",
+        ],
+    })
+}
+
 fn capture_mismatch(capture: &MeasuredCapture, field: &str, actual: u64) -> StageFailure {
     StageFailure::failed(
         E_MEASURE_CAPTURE,
@@ -1975,16 +2104,15 @@ fn probe_round(
     };
     let started = Instant::now();
     context.tool.measure(&request).map_err(|error| {
-        StageFailure::failed(
-            error.code,
-            format!(
-                "probe round {} (short sweep {} s x {} repeats on {} channel(s)) failed: {}",
+        tool_failure(
+            &format!(
+                "probe round {} (short sweep {} s x {} repeats on {} channel(s)) failed",
                 plan.round,
                 plan.seconds,
                 plan.repeats,
-                channels.len(),
-                error.message
+                channels.len()
             ),
+            &error,
         )
     })?;
     let elapsed_seconds = started.elapsed().as_secs_f64();
@@ -3275,7 +3403,8 @@ fn unix_now() -> u64 {
 mod tests {
     use super::*;
     use crate::calibration::measure_tool::{
-        FakeMeasure, MeasureError, ToolReceipt, MEASUREMENT_CAPTURE_DIR,
+        FakeMeasure, MeasureError, ToolReceipt, E_MEASURE_DEVICE_BUSY, E_MEASURE_TOOL,
+        MEASUREMENT_CAPTURE_DIR,
     };
 
     fn temp_project(tag: &str) -> PathBuf {
@@ -5100,5 +5229,215 @@ mod tests {
             channels,
             sample_rate_hz,
         )
+    }
+
+    /// T382：失败测试用的测量工具（只返回预置的 `MeasureError`，不碰设备、不出声）。
+    struct FailingMeasure {
+        error: MeasureError,
+    }
+
+    impl MeasureTool for FailingMeasure {
+        fn name(&self) -> &str {
+            "failing-measure"
+        }
+
+        fn measure(&self, _request: &MeasureRequest) -> Result<(), MeasureError> {
+            Err(self.error.clone())
+        }
+    }
+
+    /// T382 ③：工具失败 -> job stage 失败带 `exit_code`/`worker_output` 细节，message 只有人话。
+    #[test]
+    fn a_measure_tool_failure_carries_the_exit_code_and_the_output_tail() {
+        let error = MeasureError::tool(
+            "measurement worker \"khaen measure-worker\" exited with a failure status (exit status: 4; worker_pid=4242; worker_reaped=true; elapsed_ms=812)",
+        )
+        .with_detail("worker_started", true)
+        .with_detail("exit_code", 4u32)
+        .with_detail("worker_pid", 4242u32)
+        .with_detail("worker_reaped", true)
+        .with_detail("worker_output", "stdout:\npcm open failed: Device or resource busy\n");
+        let failure = tool_failure("measurement tool failed", &error);
+        assert_eq!(failure.code, E_MEASURE_TOOL);
+        assert!(!failure.cancelled);
+        assert!(
+            failure.message.starts_with("measurement tool failed: "),
+            "{}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("exit status: 4"),
+            "{}",
+            failure.message
+        );
+        // 人话 message 里不许塞 JSON（排障字段全部进 details）。
+        assert!(
+            !failure.message.contains("{\""),
+            "message 不许带 JSON: {}",
+            failure.message
+        );
+        let details = failure.details.as_ref().expect("details 必须存在");
+        assert_eq!(details.get("exit_code"), Some(&FailureDetail::Integer(4)));
+        assert_eq!(
+            details.get("worker_pid"),
+            Some(&FailureDetail::Integer(4242))
+        );
+        assert_eq!(
+            details.get("worker_reaped"),
+            Some(&FailureDetail::Bool(true))
+        );
+        assert_eq!(
+            details.get("worker_started"),
+            Some(&FailureDetail::Bool(true))
+        );
+        match details.get("worker_output") {
+            Some(FailureDetail::Text(output)) => {
+                assert!(output.contains("pcm open failed"), "{output}");
+            }
+            other => panic!("worker_output 必须是文本: {other:?}"),
+        }
+    }
+
+    /// T382 ①：守卫失败（设备仍被占）经 job 失败路径带设备名与持有者 pid。
+    #[test]
+    fn a_busy_device_failure_carries_the_device_and_holder_to_the_job_error() {
+        let error = MeasureError::new(
+            E_MEASURE_DEVICE_BUSY,
+            "the measurement device hw:CARD=UltraLitemk5,DEV=0 is still in use after 5.0 s (21 probe(s) every 250ms): card0/pcm0p/sub0 reports state=RUNNING, owner_pid=4711",
+        )
+        .with_detail("reason", "device_held")
+        .with_detail("device", "hw:CARD=UltraLitemk5,DEV=0")
+        .with_detail("holder_pid", 4711u32)
+        .with_detail("pcm_node", "card0/pcm0p/sub0")
+        .with_detail("state", "RUNNING");
+        let failure = tool_failure("measurement tool failed", &error);
+        assert_eq!(failure.code, E_MEASURE_DEVICE_BUSY);
+        assert!(
+            failure.message.contains("hw:CARD=UltraLitemk5,DEV=0"),
+            "{}",
+            failure.message
+        );
+        assert!(failure.message.contains("4711"), "{}", failure.message);
+        let details = failure.details.as_ref().expect("details");
+        assert_eq!(
+            details.get("device"),
+            Some(&FailureDetail::Text(
+                "hw:CARD=UltraLitemk5,DEV=0".to_string()
+            ))
+        );
+        assert_eq!(
+            details.get("holder_pid"),
+            Some(&FailureDetail::Integer(4711))
+        );
+        assert_eq!(
+            details.get("reason"),
+            Some(&FailureDetail::Text("device_held".to_string()))
+        );
+    }
+
+    /// T382 ④：取消保留 `cancelled` 语义（job 终态 cancelled），但诊断细节照常带。
+    #[test]
+    fn a_cancelled_measurement_stays_a_cancellation_with_its_details() {
+        let mut error = MeasureError::cancelled(
+            "the measurement was cancelled while worker \"khaen measure-worker\" was running; the worker was killed and reaped (worker_pid=99)",
+        );
+        error
+            .details
+            .insert("worker_started".to_string(), Value::Bool(true));
+        error.details.insert("worker_pid".to_string(), json!(99));
+        error
+            .details
+            .insert("worker_reaped".to_string(), Value::Bool(true));
+        let failure = tool_failure("measurement tool failed", &error);
+        assert!(failure.cancelled, "取消不能冒充 failed");
+        assert_eq!(failure.code, "CANCELLED");
+        assert!(failure.message.contains("cancelled"), "{}", failure.message);
+        assert_eq!(
+            failure
+                .details
+                .as_ref()
+                .and_then(|details| details.get("worker_reaped")),
+            Some(&FailureDetail::Bool(true))
+        );
+    }
+
+    /// T382：失败版 report.json 如实记 worker pid 与是否回收（不可回收 = `worker_reaped:false`）。
+    #[test]
+    fn the_failure_report_records_worker_reaped_and_the_pid() {
+        let error = MeasureError::tool("measurement worker failed")
+            .with_detail("worker_started", true)
+            .with_detail("exit_code", Value::Null)
+            .with_detail("worker_pid", 4242u32)
+            .with_detail("worker_reaped", false)
+            .with_detail("timed_out", true)
+            .with_detail("worker_output", "stdout:\nstill holding the pcm\n");
+        let report = tool_failure_report("job-0007", "demo", &error);
+        assert_eq!(report["schema"], json!(FAILURE_REPORT_SCHEMA));
+        assert_eq!(report["job_id"], json!("job-0007"));
+        assert_eq!(report["project"], json!("demo"));
+        assert_eq!(report["failed"], json!(true));
+        assert_eq!(report["error"]["code"], json!(E_MEASURE_TOOL));
+        assert_eq!(report["error"]["details"]["exit_code"], Value::Null);
+        assert_eq!(report["error"]["details"]["worker_reaped"], json!(false));
+        assert_eq!(report["worker"]["started"], json!(true));
+        assert_eq!(report["worker"]["pid"], json!(4242));
+        assert_eq!(
+            report["worker"]["reaped"],
+            json!(false),
+            "回收失败必须如实写 false"
+        );
+        assert_eq!(report["worker"]["timed_out"], json!(true));
+        assert!(report["worker"]["output_tail"]
+            .as_str()
+            .expect("output_tail")
+            .contains("still holding the pcm"));
+        assert_eq!(report["verdict"], Value::Null);
+        assert_eq!(report["applied"], json!(false));
+    }
+
+    /// T382：探针轮（闭环）失败同样带 worker 细节（闭环路径不许丢诊断）。
+    #[test]
+    fn a_probe_round_failure_carries_the_worker_details() {
+        let root = temp_project("probe-tool-failure");
+        let probe_root = root.join("artifacts").join(PROBE_SUBDIR);
+        let tool: Arc<dyn MeasureTool> = Arc::new(FailingMeasure {
+            error: MeasureError::tool(
+                "measurement worker exited with a failure status (exit status: 4; worker_pid=7; worker_reaped=true)",
+            )
+            .with_detail("exit_code", 4u32)
+            .with_detail("worker_pid", 7u32)
+            .with_detail("worker_output", "stdout:\npcm busy\n"),
+        });
+        let context = ProbeContext {
+            tool: &tool,
+            probe_root: &probe_root,
+            project: "demo",
+            sample_rate_hz: Some(48_000),
+            playback_device: None,
+            capture_device: None,
+        };
+        let plan = ProbeRoundPlan {
+            round: 1,
+            channel_levels: vec![(0, -60.0)],
+            channel_bands: Vec::new(),
+            seconds: 1.0,
+            repeats: 1,
+        };
+        let failure =
+            probe_round(&context, &plan, DEFAULT_MIN_LEVEL_DBFS).expect_err("worker 失败");
+        assert_eq!(failure.code, E_MEASURE_TOOL);
+        assert!(
+            failure.message.contains("probe round 1"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("exit status: 4"),
+            "{}",
+            failure.message
+        );
+        let details = failure.details.as_ref().expect("探针失败也要 details");
+        assert_eq!(details.get("exit_code"), Some(&FailureDetail::Integer(4)));
+        let _ = fs::remove_dir_all(root);
     }
 }

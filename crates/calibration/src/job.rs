@@ -44,6 +44,7 @@
 //! 写域纪律：只由 T60 维护本文件；T42（REST）/T44（mode）/T61–T66（sweep/capture/positions/fit/compile_apply）
 //! 通过本模块的公开 trait/类型接入，不修改本文件以外的公共注册（lib.rs/Cargo.toml 归 integrator）。
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -503,24 +504,51 @@ pub trait SafeOutputController: Send + Sync {
     fn last_good_version(&self) -> Option<String>;
 }
 
+/// 一条失败细节的值（T382：job `error.details` 的来源）。
+///
+/// 为什么不用 `serde_json::Value`：本 crate 的生产代码**刻意不依赖 serde_json**
+/// （见 Cargo.toml；serde_json 只在 dev-dependencies 里供测试解析 JSON）。这里用依赖无关的
+/// 小枚举表达"扁平的值"，daemon（有 serde_json）在把 job 快照转 REST 时翻译成 JSON。
+///
+/// 只允许**扁平**值：嵌套对象/数组不进 job 失败细节（排障字段应当是"点得到的键"）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FailureDetail {
+    /// 文本（worker 输出尾部、设备名、原因）。
+    Text(String),
+    /// 有符号整数（进程退出码）。
+    Integer(i64),
+    /// 无符号整数（pid、探测次数、耗时毫秒）。
+    Unsigned(u64),
+    /// 布尔（worker_reaped / timed_out / rt_host_restart_failed）。
+    Bool(bool),
+    /// 显式"没有值"（例如被信号杀掉所以没有退出码；不编数字）。
+    Null,
+}
+
 /// backend stage 失败（不是 panic；panic 由 runner catch 并记 BACKEND_PANIC）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageFailure {
     /// 稳定错误码（例如 E_QUALITY_SNR）。
     pub code: String,
-    /// 人读说明。
+    /// 人读说明（**一句话人话**：诊断用的机器可读信息放 `details`，不塞进 message）。
     pub message: String,
     /// true=协作式取消（backend 检测到 CancelToken）；false=真实失败。
     pub cancelled: bool,
+    /// 机器可读的失败细节（T382，**纯加法**）。
+    ///
+    /// `None` = 没有细节（既有 backend 全部保持 `None`；REST 里**省略** `details`，
+    /// 不会出现 `"details":null` 或 `"details":{}`）。空表会被规范成 `None`。
+    pub details: Option<BTreeMap<String, FailureDetail>>,
 }
 
 impl StageFailure {
-    /// 真实失败。
+    /// 真实失败（没有细节）。
     pub fn failed(code: impl Into<String>, message: impl Into<String>) -> Self {
         StageFailure {
             code: code.into(),
             message: message.into(),
             cancelled: false,
+            details: None,
         }
     }
 
@@ -530,7 +558,18 @@ impl StageFailure {
             code: "CANCELLED".to_string(),
             message: message.into(),
             cancelled: true,
+            details: None,
         }
+    }
+
+    /// 附上机器可读细节（链式；空表 = 没有细节，避免 REST 里冒出空对象）。
+    pub fn with_details(mut self, details: BTreeMap<String, FailureDetail>) -> Self {
+        self.details = if details.is_empty() {
+            None
+        } else {
+            Some(details)
+        };
+        self
     }
 }
 
@@ -764,10 +803,15 @@ impl JobRequest {
 pub struct JobFailure {
     /// 稳定错误码（stage 错误码/DEVICE_OWNERSHIP/CHECKPOINT_IO/...）。
     pub code: String,
-    /// 人读说明。
+    /// 人读说明（一句话）。
     pub message: String,
     /// 失败所在 stage（若可定位）。
     pub stage: Option<JobStage>,
+    /// 机器可读的失败细节（T382，纯加法；backend 的 `StageFailure::details` 原样带过来）。
+    ///
+    /// `None` = 没有细节（内部错误/ABANDONED/BACKEND_PANIC 都是）；REST 里省略这个键。
+    /// checkpoint 只持久化 code/message/stage，重启后 details 会退回 `None`（不伪造）。
+    pub details: Option<BTreeMap<String, FailureDetail>>,
 }
 
 /// 对 REST/evidence 暴露的 job 快照（不可变拷贝；时间单位 unix 秒；progress 0..=1）。
@@ -2119,9 +2163,11 @@ fn decode_checkpoint(text: &str) -> Result<JobCheckpoint, CheckpointError> {
         }
     };
     let failure = failure_code.map(|code| JobFailure {
+        // checkpoint 只存 code/message/stage；重启后 details 如实为 None（不伪造）。
         code,
         message: failure_message.unwrap_or_default(),
         stage: failure_stage,
+        details: None,
     });
     let checkpoint = JobCheckpoint {
         job_id,
@@ -2973,6 +3019,7 @@ impl JobManager {
             code: "ABANDONED".to_string(),
             message: reason.to_string(),
             stage: checkpoint.state.active_stage(),
+            details: None,
         });
         snapshot.terminal_reason = Some(reason.to_string());
         best_effort_manifest(&self.inner, &snapshot, &checkpoint.artifacts_dir);
@@ -3073,6 +3120,8 @@ enum Termination {
         code: String,
         message: String,
         stage: Option<JobStage>,
+        /// T382：backend 给的机器可读细节（内部错误构造时为 None）。
+        details: Option<BTreeMap<String, FailureDetail>>,
     },
     Cancelled {
         reason: String,
@@ -3122,6 +3171,7 @@ impl Worker {
                     code: "CHECKPOINT_IO".to_string(),
                     message: error,
                     stage: Some(stage),
+                    details: None,
                 });
                 return;
             }
@@ -3133,6 +3183,7 @@ impl Worker {
                             code: "DEVICE_OWNERSHIP".to_string(),
                             message: error.to_string(),
                             stage: Some(stage),
+                            details: None,
                         });
                         return;
                     }
@@ -3156,6 +3207,7 @@ impl Worker {
                             code: "CHECKPOINT_IO".to_string(),
                             message: error,
                             stage: Some(stage),
+                            details: None,
                         });
                         return;
                     }
@@ -3170,6 +3222,7 @@ impl Worker {
                                 code: "DEVICE_RELEASE".to_string(),
                                 message: error.to_string(),
                                 stage: Some(stage),
+                                details: None,
                             });
                             return;
                         }
@@ -3180,6 +3233,7 @@ impl Worker {
                                 code: "CHECKPOINT_IO".to_string(),
                                 message: error,
                                 stage: Some(stage),
+                                details: None,
                             });
                             return;
                         }
@@ -3190,6 +3244,7 @@ impl Worker {
                                         code: "CHECKPOINT_IO".to_string(),
                                         message: error,
                                         stage: Some(stage),
+                                        details: None,
                                     });
                                     return;
                                 }
@@ -3212,6 +3267,7 @@ impl Worker {
                                     message: "apply was not confirmed in time; last-good kept"
                                         .to_string(),
                                     stage: Some(stage),
+                                    details: None,
                                 });
                                 return;
                             }
@@ -3244,6 +3300,8 @@ impl Worker {
                             code: failure.code,
                             message: failure.message,
                             stage: Some(stage),
+                            // T382：backend 的机器可读失败细节跟着失败进入 job 快照。
+                            details: failure.details,
                         });
                     }
                     return;
@@ -3408,6 +3466,7 @@ impl Worker {
                     code: "DEVICE_RELEASE".to_string(),
                     message: error.to_string(),
                     stage: None,
+                    details: None,
                 });
                 return;
             }
@@ -3432,6 +3491,7 @@ impl Worker {
                 code: "ARTIFACT_MANIFEST_IO".to_string(),
                 message: error,
                 stage: None,
+                details: None,
             });
             return;
         }
@@ -3441,6 +3501,7 @@ impl Worker {
                 code: "CHECKPOINT_IO".to_string(),
                 message: error,
                 stage: None,
+                details: None,
             });
             return;
         }
@@ -3454,12 +3515,14 @@ impl Worker {
                 code,
                 message,
                 stage,
+                details,
             } => (
                 format!("stage_failed:{}", code),
                 Some(JobFailure {
                     code,
                     message,
                     stage,
+                    details,
                 }),
                 JobState::Failed,
             ),
@@ -3591,6 +3654,7 @@ fn recover_from_panic(inner: &Arc<ManagerInner>, slot: &Arc<JobSlotShared>) {
             code: "BACKEND_PANIC".to_string(),
             message: "calibration backend panicked; job contained and recovered".to_string(),
             stage: data.snapshot.stage,
+            details: None,
         });
         data.snapshot.terminal_reason = Some("backend_panic".to_string());
         data.device_held = device_held;

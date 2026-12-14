@@ -359,7 +359,7 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
 
 - **它做什么**：daemon 先停 `khaen-rt-host`（独占声卡），调用隐藏的 `khaen measure-worker measure …` 在 `projects/<id>/measurement/capture/ch<N>.wav` 写扫频回采，再起 rt-host 并重推当前方案。这一步**只录**：不算 IR、不拟合、不出方案（第 3 步才求解）。rt-host 是否真的被停/起由 job steps 如实记录。
 - **设备（T366）**：daemon **显式**把播放设备（自己的 `KHAEN_ALSA_DEVICE`）与采集设备（已保存的 `MicProfile.device`）作为 `--playback-device`/`--capture-device` 传给 worker，**不依赖** worker 的 `hw:0,0` 缺省（新装机器上 daemon 的 env 里没有 `KHAEN_UMIK_DEVICE`，那样采到的是 MOTU 自己的输入）；没有可用 profile 时不传采集参数，worker 退回自己的缺省。
-- **产物**：`measurement/capture/ch<N>.wav`、`measurement/measurement.json`（采集索引）、`measurement/tool-receipt.json`（测量工具回执，含 `backend`：真实 ALSA 时不是 `fake`；`fake` 只出现在测试后端，必须如实标注）、工程根 `manifest.sha256`（覆盖 `measurement/` 下全部文件）。
+- **产物**：`measurement/capture/ch<N>.wav`、`measurement/measurement.json`（采集索引）、`measurement/tool-receipt.json`（测量工具回执，含 `backend`：真实 ALSA 时不是 `fake`；`fake` 只出现在测试后端，必须如实标注）、工程根 `manifest.sha256`（覆盖 `measurement/` 下全部文件）。**T382 加法**：测量 stage 失败时 job 目录里也会写一份**失败版 `report.json`**（schema `khaen-calibration-measure-failure/v1`，含 worker 退出码/pid/是否回收/输出尾部；成功版由 bundle stage 写），见 §7.2.1.2。
 - **采集索引字段**：`schema/job_id/kind/project/tool/tool_version/recorded_unix/imported_unix/sample_rates_hz/points/frames/total_bytes/captures[{channel,artifact,bytes,sha256,sample_rate_hz,channels,frames,recorded_unix,level_dbfs?,sweep?,stimulus_source?}]/tool_receipt{artifact,sha256,bytes}`。daemon 对每个 WAV 重算 sha256 并核 RIFF/WAVE 头与回执一致后才写索引（不信任回执本身）。`level_dbfs`/`sweep`/`stimulus_source` 是 T371 的加法字段（见下一条）。
 - **逐采集测量声明（T371，纯加法）**：`captures[]` 的每个条目可以带
   - `level_dbfs`：该通道**实际**驱动电平（dBFS）；
@@ -474,6 +474,97 @@ HTTP **400** `invalid_request`，`error.message` 首段是 **`E_MEASURE_CHANNEL`
 **时长安全**：`validate` stage 在**碰设备之前**按「通道数 × 6 轮 × (每通道 6 s 固定开销 +
 `probe.seconds` × `probe.repeats`)」核对 **600 s** 探针预算，超出即以 `E_MEASURE_INPUT` 失败
 （不让 job 超时把一轮扫频打断）。默认 8 通道 = 336 s，落在预算内。
+#### 7.2.1.2 设备独占守卫与失败诊断（T382）
+
+**真机依据（2026-12-14 下午，N150 + MOTU UltraLite-mk5 + UMIK-1，三次测量失败）**
+
+1. **job-0059 / job-0062 `ABANDONED`**：另一个会话在同一台设备上反复
+   `systemctl stop/start khaen-daemon`（journal 15:00/15:05/15:06/15:09/15:10），把正在跑的
+   measure-only job 直接打断成 abandoned。
+2. **job-0065 `E_MEASURE_TOOL` "measurement worker ... failed (exit status: 4)"**：worker 日志显示它
+   已经开始测通道 0（驱动电平 -60 dBFS）随后退出 4；同一时刻 daemon journal 有
+   `rt-host control socket ... Connection refused`，而
+   `/proc/asound/card0/pcm0p/sub0/status` 是 `state RUNNING, owner_pid = khaen-rt-host`——
+   **"停掉 rt-host" 与 "worker 抢设备" 之间存在竞态**：rt-host 还没真正让出 PCM，worker 起来必然拿不到。
+   旧错误还把诊断丢光了，只剩一行 "exit status: 4"。
+
+**起 worker 前的守卫（停 rt-host 之后、spawn 之前）**
+
+`ExternalTool` 在 `suspend()` 之后、spawn worker 之前等两件事**同时**成立：
+
+1. **rt-host 确实停了**：`systemctl is-active --quiet khaen-rt-host` 说 inactive，
+   **且**控制 socket（默认 `/run/khaen/rt-host.sock`）不再可连接（能连 = 进程还在，哪怕 systemd 说它停了）；
+2. **目标播放设备空了**：默认读 `/proc/asound`——`cards` 把 `hw:CARD=<id>,DEV=<n>` 的卡名映射成
+   card 序号，再逐 `card<N>/pcm<M>p/sub<K>/status` 读 `state` 与 `owner_pid`；**只有
+   `state: CLOSED` 算空闲**（`RUNNING` 就是真机那次 rt-host 仍握着 card0 的样子）。
+   探测实现可注入（`DeviceOccupancyProbe`），单测用假实现与 `/proc/asound` fixture 目录，
+   不碰设备。请求没点名播放设备 / 不是 `hw:` 名字 / 读不到 `/proc/asound` = **判断不了**：
+   不因为"探测不到"阻塞测量（回执里写原因），这也是 Windows 开发机上的行为。
+
+仍被占用就有界重试：**21 次 × 250 ms = 5 s**（`DEVICE_GUARD_PROBES`/`DEVICE_GUARD_INTERVAL`），
+耗尽即失败——此时 **worker 一次都没起**，不会出现两个进程抢同一块 PCM。
+
+**稳定错误码（job `error.code`）**
+
+| 情况 | `error.code` | 说明 |
+|---|---|---|
+| 停 rt-host 后设备仍被占用（或 rt-host 仍可达） | `E_MEASURE_DEVICE_BUSY` | `error.message` 点名**设备**（如 `hw:CARD=UltraLitemk5,DEV=0`）与**持有者 pid**，并说明"另一个会话/服务正在使用设备、worker 没有启动"。`details` 见下表（`reason=device_held` 或 `rt_host_running`）。 |
+| 停/启 rt-host 本身失败（systemctl 执行不了/命令失败） | `E_MEASURE_TOOL` | 既有语义不变：`suspend()` 失败直接失败，不 spawn worker。 |
+| 测量成功但 rt-host 启不回来 | `E_MEASURE_RT_HOST_RESTART` | **绝不报成功**：数据面没人管，必须显式失败；message 说明 data plane is down，`details.rt_host_restart_failed=true`、`details.rt_host_error` 给 systemctl 原文。 |
+| 测量失败 + rt-host 也启不回来 | 原错误码 | 第一现场优先（例如 `E_MEASURE_DEVICE_BUSY`/`E_MEASURE_TOOL`），message 追加恢复失败，同样带 `details.rt_host_restart_failed=true` + `details.rt_host_error`。 |
+| worker 退出非 0 / 超时 / 观察不了 | `E_MEASURE_TOOL` | `error.message` 是**人话**（退出码、pid、是否回收、耗时），完整排障信息在 `details`（`exit_code`/`worker_output`/…）。绝不再出现只有 "exit status: 4" 的哑错误。 |
+
+**job 失败体的形状（T382 加法）**
+
+`GET /api/calibration/jobs/{id}`、列表行与 `apply.error` 里的失败体是
+`{code, message}`，**只有当 backend 真的提供了细节时**才多一个 `details` 键（对象）：
+**没有细节时省略该键**——不是 `"details": null`，也不是 `"details": {}`（既有失败路径的形状不变，
+例如 solve 的 `E_SOLVE_QUALITY` 仍是 code+message）。`details` 的值是**扁平标量**
+（字符串/整数/布尔/null；不嵌套对象/数组），键名稳定：
+
+| `details` 键 | 类型 | 含义 |
+|---|---|---|
+| `exit_code` | 整数或 null | worker 进程退出码（被信号杀掉时为 null，不编 0）。 |
+| `worker_output` | 字符串 | worker 的 stdout/stderr **尾部**：各取最后 **20 行**，合并后从尾部截断到 **≤4096 字节**。 |
+| `worker_pid` | 整数或 null | worker 子进程 pid。 |
+| `worker_reaped` | 布尔 | 子进程是否已被 `wait()` 回收；**false = 可能还残留**（如实报，不假装干净）。 |
+| `worker_started` | 布尔 | 是否真的起过 worker（守卫失败时为 false：一次都没起）。 |
+| `timed_out` | 布尔 | 是否因超时被杀。 |
+| `elapsed_ms` | 整数 | 本次 worker 执行耗时（毫秒）。 |
+| `device` | 字符串或 null | 守卫探测的播放设备（ALSA 名）。 |
+| `holder_pid` | 整数或 null | `/proc/asound` 里占着 PCM 的 `owner_pid`。 |
+| `pcm_node` / `state` | 字符串 | 占用的 PCM 节点（如 `card0/pcm0p/sub0`）与 `status` 的 `state`。 |
+| `reason` | 字符串 | `device_held` / `rt_host_running`（守卫失败）；其它失败不写。 |
+| `probes` / `waited_ms` | 整数 | 守卫探测了几次、等了多久。 |
+| `rt_host` / `rt_host_evidence` | 字符串 | 守卫看到的 rt-host 状态（`stopped`/`running`/`unknown`）与判据。 |
+| `rt_host_restart_failed` / `rt_host_error` | 布尔 / 字符串 | 启回 rt-host 失败时如实写（见上表）。 |
+
+**取消与回收**：`POST /api/calibration/jobs/{id}/cancel` 在校验/测量进行中协作式生效；
+worker 轮询循环每 100 ms 检查取消，**取消时 kill + wait 回收子进程**（不能让一个进程继续占设备），
+job 终态是 `cancelled`（不冒充 failed），`details` 照常带 `worker_pid`/`worker_reaped`/`worker_output`；
+如果回收失败，`worker_reaped=false` 与 pid 会写进失败版 `report.json`（见下）。
+
+**失败版 `report.json`（job 目录，schema `khaen-calibration-measure-failure/v1`）**：
+测量 stage 失败时 daemon 会把现场证据写进 job 目录的 `report.json`（成功版的
+`report.json` 由 bundle stage 写，两者不会同时出现）：`{schema, job_id, kind:"single_point_measure",
+generated_unix, project, failed:true, cancelled, error:{code,message,details}, verdict:null,
+verdict_reason, worker:{started,exit_code,pid,reaped,timed_out,output_tail}, plan/design:{available:false,
+reason}, applied:false, notes}`。写盘失败不掩盖真实错误（`error.code`/`error.message`/`error.details`
+已经是第一现场）。
+
+**NOT_RUN / 边界**
+
+- 2026-12-14 那个"rt-host 仍持有 card0 时 worker 起来必挂"的竞态**本身**无法在单测里复现：单测用
+  注入的设备探测 + 假 runner 证明"忙就重试、耗尽就 `E_MEASURE_DEVICE_BUSY`、空闲才 spawn"，
+  真机复现仍需设备窗口（NOT_RUN）。
+- `/proc/asound` 解析用 fixture 目录测过（cards 映射、`state`/`owner_pid`、CLOSED 才算空闲），
+  真机 `/proc/asound` 结构与 fixture 一致（2026-12-14 现场读取），但**非 Linux 平台不做设备探测**
+  （恒"判断不了"= 不阻塞，原因写进回执）。
+- daemon 被 `SIGKILL`/重启时，已经 spawn 的 worker 子进程**不会**被旧进程回收（没有 parent-death
+  signal）；这类 `ABANDONED` job 仍由 JobManager 的 abandon 语义报出来（如实写 abandoned，
+  不假装成功）。**父进程死亡后子进程的自动回收不在本任务范围**（需 systemd KillMode / pdeathsig，
+  另派任务）。
+
 ### 7.3 求解 job（`calibration_solve`，T28：工程测量 + 按组曲线 -> 求解结果 + 编译好的方案）
 
 四步链的第 3 步（D-037/D-038）。它**不测量、不开设备、不出声**：吃工程目录里前两步已经落盘的测量（`projects/<id>/measurement/`）与分析产物，按"当前布局派生出的组 -> 用户目标曲线"做 PEQ 拟合，把结果编译成 ABI v3 方案字节并过 host 准入预算。判定恒 **`PREDICTED_ONLY`**（拟合残差 + 准入），没有 remeasure/holdout，**不是测量 PASS**。**job 本身永不 apply**；第 4 步"应用"是用户显式调用的两阶段控制面操作，T38 起对本 kind 生效（plan 在工程目录，apply 前先对账，见本节 apply 条）。
@@ -1139,7 +1230,7 @@ daemon 的直接子进程与 daemon 在同一个 systemd cgroup 里，restart �
 | `installing` | 已交棒 `systemd-run ... <stage>/deploy/install.sh <archive>`；daemon 即将被脚本重启 | 0.90 |
 | `rolling_back` | 安装失败后的自动回滚 / 手动回滚正在执行（同样是脱离生命周期执行） | 0.90 |
 | `succeeded` | 新 daemon 的 `/healthz` 版本 == 目标版本（**重启后对账**写入） | 1.0 |
-| `failed` | 任一步失败（`job.error.code/message` 原样给前端；失败时进度停在失败那一刻，不补到 100%） | 失败时的值 |
+| `failed` | 任一步失败（`job.error.code/message` 原样给前端；失败时进度停在失败那一刻，不补到 100%）。**T382 加法**：backend 提供细节时 `job.error` 还会带 `details`（扁平标量对象；**没有细节时该键省略**，见 §7.2.1.2） | 失败时的值 |
 | `rolled_back` | 回滚后 daemon 的版本 == 回滚目标 | 1.0 |
 
 **安装结果如何判定（重启后对账 + 超时）**：交棒前 daemon 先把状态写成 `step=installing` +

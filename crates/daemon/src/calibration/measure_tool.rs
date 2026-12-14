@@ -48,14 +48,37 @@
 //! 没有）。因此本模块的默认调用目前会拿到 worker 的"未知子命令"失败（退出码 2）——这是
 //! 真实测量实现与 worker 参数契约尚未裁决的缺口，不是配置问题；daemon 不会伪造测量数据。
 //!
+//! # 起 worker 前的设备独占守卫（T382）
+//!
+//! 2026-12-14 下午 N150 真机实测三次失败：job-0065 的 worker 已经在测通道 0（-60 dBFS）后
+//! 退 4，同一时刻 daemon journal 有 `rt-host control socket ... Connection refused`，而
+//! `/proc/asound/card0/pcm0p/sub0/status` 是 `state RUNNING, owner_pid = khaen-rt-host`——
+//! **停 rt-host 与 worker 抢设备之间有竞态**：rt-host还没真正让出 PCM，worker 起来必然拿不到。
+//! 另有 job-0059/0062 被**另一个会话**反复 `systemctl stop/start khaen-daemon` 打断成
+//! `ABANDONED`。所以"测量要独占设备"必须在竞态下**要么成功、要么明确失败**：
+//!
+//! 1. 停 rt-host（[`RtHostLifecycle::suspend`]）之后、spawn worker **之前**先过守位
+//!    （[`ExclusivityGuard`]）：确认 rt-host 已停（[`RtHostLifecycle::stopped`]：
+//!    systemd `is-active` + 控制 socket 是否仍可达）且目标播放设备空闲（探测可注入；默认读
+//!    `/proc/asound/card*/pcm*p/sub*/status` 的 `state`/`owner_pid`）；仍被占用就有界重试
+//!    （[`DEVICE_GUARD_PROBES`] × [`DEVICE_GUARD_INTERVAL`] = 5 s），耗尽即
+//!    [`E_MEASURE_DEVICE_BUSY`]，消息点名**设备名与持有者 pid**；
+//! 2. 测完启回 rt-host 失败绝不报成功：测量本身成功 -> [`E_MEASURE_RT_HOST_RESTART`]；
+//!    测量也失败 -> 保留原码并在 details 里写 `rt_host_restart_failed`；
+//! 3. worker 失败/超时/取消一律 kill + wait 回收，诊断（`exit_code`、`worker_output` 尾部
+//!    ≤ 4 KB、`worker_pid`、`worker_reaped`）进 [`MeasureError::details`]——绝不
+//!    再出现只有 `exit status: 4` 的哑错误。
+//!
 //! # RT 线程边界
 //!
 //! 本模块只在 daemon 的**控制面/job 非实时线程**里执行：`Command::spawn`、文件读写、锁都
 //! 在这里；rt-check 的 RT 路径（[scan] 模块）与本模块无关，不许在 RT 线程里引入文件 I/O
 //! 或分配。WAV 生成（`FakeMeasure`）也只发生在非 RT 线程。
 
+use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -95,6 +118,30 @@ pub const MEASURE_WORKER_SUBCOMMAND: &str = "measure-worker";
 pub const MAX_TOOL_RECEIPT_BYTES: u64 = 1024 * 1024;
 /// 默认工具执行超时（扫频 + 录回；真实工具自己有更细的超时）。
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+// ---------------------------------------------------------------------------
+// T382：设备独占守卫 / worker 诊断的稳定形状
+// ---------------------------------------------------------------------------
+
+/// 稳定错误码：停掉 rt-host 之后目标播放设备仍被占用（另一个会话/服务还握着它）。
+///
+/// 消息点名设备名（如 `hw:CARD=UltraLitemk5,DEV=0`）与持有者 pid，并提示"另一个会话/服务
+/// 正在使用设备"；此时 **worker 一次都没起**，没有第二份 PCM 被打开。
+pub const E_MEASURE_DEVICE_BUSY: &str = "E_MEASURE_DEVICE_BUSY";
+/// 稳定错误码：测量成功/失败之后 rt-host 没能启回来（数据面没人管，必须显式失败）。
+pub const E_MEASURE_RT_HOST_RESTART: &str = "E_MEASURE_RT_HOST_RESTART";
+/// 守卫默认探测次数（21 × 250 ms = 5 s；与任务书"≤5 s、每 250 ms 一次"同一口径）。
+pub const DEVICE_GUARD_PROBES: u32 = 21;
+/// 守卫默认探测间隔。
+pub const DEVICE_GUARD_INTERVAL: Duration = Duration::from_millis(250);
+/// worker 输出尾部字节上限（进 `details.worker_output`）。
+pub const MAX_WORKER_OUTPUT_BYTES: usize = 4096;
+/// worker 输出尾部每路保留的行数（stdout/stderr 各取最后 N 行）。
+pub const WORKER_OUTPUT_TAIL_LINES: usize = 20;
+/// 默认 /proc/asound 根（Linux；测试可注入 fixture 目录）。
+pub const PROC_ASOUND_ROOT: &str = "/proc/asound";
+/// 默认 rt-host 控制 socket 路径（与 deploy 的 `/run/khaen/rt-host.sock` 一致）。
+pub const DEFAULT_RT_HOST_SOCKET: &str = "/run/khaen/rt-host.sock";
 
 /// 一次测量的请求（daemon -> 工具）。
 #[derive(Debug, Clone, PartialEq)]
@@ -177,27 +224,64 @@ pub struct ToolReceipt {
     pub raw: Value,
 }
 
-/// 测量失败（稳定码 + 人读消息）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 测量失败（稳定码 + 人读消息 + 机器可读细节）。
+#[derive(Debug, Clone, PartialEq)]
 pub struct MeasureError {
-    /// 稳定错误码（`E_MEASURE_TOOL` 或工具自己的稳定码）。
+    /// 稳定错误码（`E_MEASURE_TOOL` / `E_MEASURE_DEVICE_BUSY` / `E_MEASURE_RT_HOST_RESTART`
+    /// 或工具自己的稳定码）。
     pub code: String,
-    /// 人读消息。
+    /// 人读消息（**一句话人话**：设备名、持有者 pid、worker 退出码可以点出来，
+    /// 但完整的 worker 输出尾部只进 `details.worker_output`，不往 message 里塞 JSON）。
     pub message: String,
+    /// 机器可读细节（进 job `error.details` 与失败版 `report.json`）。
+    ///
+    /// 约定键（T382）：`exit_code` / `worker_output`(≤4 KB 尾部) / `worker_pid` /
+    /// `worker_reaped` / `worker_started` / `timed_out` / `device` / `holder_pid` /
+    /// `pcm_node` / `state` / `probes` / `waited_ms` / `rt_host_restart_failed`。
+    /// 没有细节 = 空表（不编）。
+    pub details: BTreeMap<String, Value>,
+    /// true = 协作式取消（不是真实失败；job 应以 `cancelled` 终态收尾，不冒充失败）。
+    pub cancelled: bool,
 }
 
 impl MeasureError {
-    /// 构造。
+    /// 构造（没有细节）。
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
             message: message.into(),
+            details: BTreeMap::new(),
+            cancelled: false,
         }
     }
 
     /// 工具层失败（固定 `E_MEASURE_TOOL`）。
     pub fn tool(message: impl Into<String>) -> Self {
         Self::new(E_MEASURE_TOOL, message)
+    }
+
+    /// 协作式取消（worker 已被 kill + wait 回收；`details` 照常带 pid/reaped/output）。
+    pub fn cancelled(message: impl Into<String>) -> Self {
+        Self {
+            code: "CANCELLED".to_string(),
+            message: message.into(),
+            details: BTreeMap::new(),
+            cancelled: true,
+        }
+    }
+
+    /// 加一条机器可读细节（链式）。
+    pub fn with_detail(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.details.insert(key.into(), value.into());
+        self
+    }
+
+    /// details 的 JSON 对象（空表 -> `None`：不把空对象/空字符串塞给调用方）。
+    pub fn details_json(&self) -> Option<Value> {
+        if self.details.is_empty() {
+            return None;
+        }
+        Some(Value::Object(self.details.clone().into_iter().collect()))
     }
 }
 
@@ -209,6 +293,38 @@ impl std::fmt::Display for MeasureError {
 
 impl std::error::Error for MeasureError {}
 
+/// rt-host 停掉之后的状态（[`RtHostLifecycle::stopped`] 的结果，T382）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RtHostStopped {
+    /// 已停：进程不在、控制 socket 也不再可达。
+    Stopped {
+        /// 判据（systemctl 的输出 / socket 探测；进守卫回执，供排障）。
+        evidence: String,
+    },
+    /// 仍在运行：systemd 说 active，或控制 socket 还能连上（= 设备可能还被它握着）。
+    Running {
+        /// 判据。
+        evidence: String,
+    },
+    /// 判断不了（没有 systemctl、平台不支持、探测失败）：**不因探测不到而阻塞测量**，
+    /// 原因进守卫回执；设备占用探测仍是第二道判据。
+    Unknown {
+        /// 为什么判断不了。
+        reason: String,
+    },
+}
+
+impl RtHostStopped {
+    /// 机器名（回执/details 用）。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RtHostStopped::Stopped { .. } => "stopped",
+            RtHostStopped::Running { .. } => "running",
+            RtHostStopped::Unknown { .. } => "unknown",
+        }
+    }
+}
+
 /// 真实的 rt-host 停/启抽象（D-038：工具执行期间设备必须归工具独占）。
 ///
 /// 生产实现走 systemd；测试只在构造层面覆盖选择逻辑，**不执行**（不碰设备、不动服务）。
@@ -217,6 +333,15 @@ pub trait RtHostLifecycle: Send + Sync {
     fn suspend(&self) -> Result<(), MeasureError>;
     /// 启回 rt-host（它会重新编排并继续播放；plan_watch 约 1 s 内重推方案）。
     fn resume(&self) -> Result<(), MeasureError>;
+    /// 停掉之后 rt-host 是否真的已经让出设备/退出（T382 守卫的第一道判据）。
+    ///
+    /// 默认实现 = [`RtHostStopped::Unknown`]（不因"这个实现不报存活"而阻塞测量）；
+    /// 真实实现见 [`SystemdRtHostLifecycle`]。
+    fn stopped(&self) -> Result<RtHostStopped, MeasureError> {
+        Ok(RtHostStopped::Unknown {
+            reason: "this rt-host lifecycle implementation does not report liveness".to_string(),
+        })
+    }
 }
 
 /// 不管理 rt-host（测试/嵌入式；真实环境里若 rt-host 仍独占设备，工具会自己如实失败）。
@@ -233,16 +358,112 @@ impl RtHostLifecycle for NoopRtHostLifecycle {
     }
 }
 
-/// systemd 停/启 `khaen-rt-host`（真实生产路径）。
+/// rt-host 存活探测（可注入：生产走 systemd + 控制 socket；测试用假实现）。
+pub trait RtHostLiveness: Send + Sync {
+    /// `Ok(true)` = 仍在运行；`Ok(false)` = 已停；`Err(reason)` = 判断不了（原因进守卫回执）。
+    fn running(&self) -> Result<bool, String>;
+}
+
+/// 生产存活探测：`systemctl is-active --quiet <unit>` + 控制 socket 是否仍可连接。
+///
+/// 为什么要看 socket：真机实测（2026-12-14）systemd 的 stop 已经返回、socket 也 Connection
+/// refused，但 rt-host 进程仍持有 `card0`——所以"控制面不可达"与"设备已释放"是两件事，
+/// 守卫两道判据都要过（进程/控制面看这里，PCM 占用看设备探测）。
 #[derive(Debug, Clone)]
+pub struct SystemdLiveness {
+    unit: String,
+    socket: Option<PathBuf>,
+}
+
+impl SystemdLiveness {
+    /// 指定单元名（默认控制 socket = [`DEFAULT_RT_HOST_SOCKET`]）。
+    pub fn new(unit: impl Into<String>) -> Self {
+        Self {
+            unit: unit.into(),
+            socket: Some(PathBuf::from(DEFAULT_RT_HOST_SOCKET)),
+        }
+    }
+
+    /// 覆盖控制 socket 路径（`None` = 不探测 socket）。
+    pub fn with_socket(mut self, socket: Option<PathBuf>) -> Self {
+        self.socket = socket;
+        self
+    }
+}
+
+impl RtHostLiveness for SystemdLiveness {
+    fn running(&self) -> Result<bool, String> {
+        let output = Command::new("systemctl")
+            .arg("is-active")
+            .arg("--quiet")
+            .arg(&self.unit)
+            .output();
+        match output {
+            Ok(output) if output.status.success() => Ok(true),
+            // systemd 说它没在跑：再看控制 socket（防"systemd 说停了、进程还在"的真机情况）。
+            Ok(_) => Ok(self
+                .socket
+                .as_deref()
+                .map(control_socket_reachable)
+                .unwrap_or(false)),
+            Err(error) => match self.socket.as_deref() {
+                Some(path) if control_socket_reachable(path) => Ok(true),
+                Some(path) => Err(format!(
+                    "systemctl is-active {} cannot be executed ({error}) and the control socket {} is not reachable",
+                    self.unit,
+                    path.display()
+                )),
+                None => Err(format!(
+                    "systemctl is-active {} cannot be executed: {error}",
+                    self.unit
+                )),
+            },
+        }
+    }
+}
+
+/// 控制 socket 是否还能连上（能连 = 进程还在，哪怕 systemd 说它停了）。
+#[cfg(unix)]
+fn control_socket_reachable(path: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
+/// 非 unix 平台没有 unix domain socket 探测（真实部署在 Linux）：恒不可达。
+#[cfg(not(unix))]
+fn control_socket_reachable(_path: &Path) -> bool {
+    false
+}
+
+/// systemd 停/启 `khaen-rt-host`（真实生产路径）。
+#[derive(Clone)]
 pub struct SystemdRtHostLifecycle {
     unit: String,
+    liveness: Arc<dyn RtHostLiveness>,
+}
+
+impl std::fmt::Debug for SystemdRtHostLifecycle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SystemdRtHostLifecycle")
+            .field("unit", &self.unit)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SystemdRtHostLifecycle {
     /// 指定单元名（默认 `DEFAULT_RT_HOST_UNIT`）。
     pub fn new(unit: impl Into<String>) -> Self {
-        Self { unit: unit.into() }
+        let unit = unit.into();
+        Self {
+            liveness: Arc::new(SystemdLiveness::new(unit.clone())),
+            unit,
+        }
+    }
+
+    /// 注入存活探测（测试/嵌入式；生产用 systemd + 控制 socket）。
+    pub fn with_liveness(mut self, liveness: Arc<dyn RtHostLiveness>) -> Self {
+        self.liveness = liveness;
+        self
     }
 
     fn run(&self, action: &str) -> Result<(), MeasureError> {
@@ -276,6 +497,515 @@ impl RtHostLifecycle for SystemdRtHostLifecycle {
     fn resume(&self) -> Result<(), MeasureError> {
         self.run("start")
     }
+
+    fn stopped(&self) -> Result<RtHostStopped, MeasureError> {
+        match self.liveness.running() {
+            Ok(true) => Ok(RtHostStopped::Running {
+                evidence: format!(
+                    "{} is still active (systemctl is-active says active, or the control socket still answers)",
+                    self.unit
+                ),
+            }),
+            Ok(false) => Ok(RtHostStopped::Stopped {
+                evidence: format!(
+                    "{} is inactive and its control socket is gone",
+                    self.unit
+                ),
+            }),
+            Err(reason) => Ok(RtHostStopped::Unknown { reason }),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T382：起 worker 前的设备独占守卫（停 rt-host 之后、spawn worker 之前）
+// ---------------------------------------------------------------------------
+
+/// 一次设备占用探测的结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceOccupancy {
+    /// 空闲：目标 PCM 没有别的进程打开。
+    Free,
+    /// 仍被占用：点名 PCM 节点、状态与持有者 pid。
+    Busy {
+        /// `/proc/asound` 下的节点（例如 `card0/pcm0p/sub0`）。
+        node: String,
+        /// `status` 里的 `state:`（真机实测 rt-host 持有时是 `RUNNING`）。
+        state: String,
+        /// `status` 里的 `owner_pid`（拿不到就是 None，不编）。
+        owner_pid: Option<u32>,
+    },
+    /// 判断不了（不是 `hw:` 名字、没有 /proc/asound、平台不支持）：不因探测不到而阻塞测量。
+    Unknown {
+        /// 为什么判断不了。
+        reason: String,
+    },
+}
+
+/// 设备占用探测（**可注入**：生产读 `/proc/asound`，测试用假实现/别的根目录）。
+pub trait DeviceOccupancyProbe: Send + Sync {
+    /// 探测一次 `device`（ALSA 名，如 `hw:CARD=UltraLitemk5,DEV=0`；None = 请求没点名设备）。
+    fn occupancy(&self, device: Option<&str>) -> DeviceOccupancy;
+}
+
+/// 默认探测：读 `/proc/asound`（Linux；别处读不到 = `Unknown`，不阻塞）。
+///
+/// 只读两个东西：`cards`（`hw:CARD=<id>,DEV=<n>` 的卡名 -> card 序号）与
+/// `card<N>/pcm<M>p/sub<K>/status` 的 `state`/`owner_pid`。`state != CLOSED` 就算占用
+/// （真机实测：rt-host 持有 card0 时是 `state: RUNNING, owner_pid: khaen-rt-host`）。
+pub struct ProcAsoundProbe {
+    root: PathBuf,
+}
+
+impl ProcAsoundProbe {
+    /// 默认根 `/proc/asound`。
+    pub fn new() -> Self {
+        Self {
+            root: PathBuf::from(PROC_ASOUND_ROOT),
+        }
+    }
+
+    /// 指向别的根（测试 fixture：解析逻辑与生产完全同一条）。
+    pub fn with_root(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+}
+
+impl Default for ProcAsoundProbe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DeviceOccupancyProbe for ProcAsoundProbe {
+    fn occupancy(&self, device: Option<&str>) -> DeviceOccupancy {
+        let Some(device) = device.map(str::trim).filter(|value| !value.is_empty()) else {
+            return DeviceOccupancy::Unknown {
+                reason: "the request names no playback device (the worker would use its own default), so /proc/asound cannot tell which PCM node it needs".to_string(),
+            };
+        };
+        let Some((card, _index)) = parse_hw_device_name(device) else {
+            return DeviceOccupancy::Unknown {
+                reason: format!(
+                    "{device:?} is not a hw:/plughw: device name, so it cannot be mapped to one /proc/asound PCM node"
+                ),
+            };
+        };
+        let cards_path = self.root.join("cards");
+        let cards = match std::fs::read_to_string(&cards_path) {
+            Ok(cards) => cards,
+            Err(error) => {
+                return DeviceOccupancy::Unknown {
+                    reason: format!(
+                        "cannot read {} ({error}), so the device is not proven free",
+                        cards_path.display()
+                    ),
+                }
+            }
+        };
+        let Some(card_index) = parse_asound_card_index(&cards, &card) else {
+            return DeviceOccupancy::Unknown {
+                reason: format!(
+                    "{} has no card named {card:?}, so the device is not proven free",
+                    cards_path.display()
+                ),
+            };
+        };
+        let card_dir = self.root.join(format!("card{card_index}"));
+        let card_name = format!("card{card_index}");
+        let Ok(entries) = std::fs::read_dir(&card_dir) else {
+            return DeviceOccupancy::Unknown {
+                reason: format!(
+                    "cannot list {} , so the device is not proven free",
+                    card_dir.display()
+                ),
+            };
+        };
+        let mut pcm_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(is_playback_pcm_dir_name)
+            })
+            .collect();
+        pcm_dirs.sort();
+        for pcm_dir in pcm_dirs {
+            let pcm_name = pcm_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("pcm?")
+                .to_string();
+            let Ok(sub_entries) = std::fs::read_dir(&pcm_dir) else {
+                continue;
+            };
+            let mut sub_dirs: Vec<PathBuf> = sub_entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("sub"))
+                })
+                .collect();
+            sub_dirs.sort();
+            for sub_dir in sub_dirs {
+                let status_path = sub_dir.join("status");
+                let Ok(status) = std::fs::read_to_string(&status_path) else {
+                    continue;
+                };
+                let (state, owner_pid) = parse_asound_status(&status);
+                let Some(state) = state else {
+                    continue;
+                };
+                if status_is_busy(&state) {
+                    let sub_name = sub_dir
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("sub?");
+                    return DeviceOccupancy::Busy {
+                        node: format!("{card_name}/{pcm_name}/{sub_name}"),
+                        state,
+                        owner_pid,
+                    };
+                }
+            }
+        }
+        DeviceOccupancy::Free
+    }
+}
+
+/// 回退探测（测试/嵌入式）：恒"判断不了"，即"不因为设备探测而阻塞"的旧行为。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopDeviceProbe;
+
+impl DeviceOccupancyProbe for NoopDeviceProbe {
+    fn occupancy(&self, _device: Option<&str>) -> DeviceOccupancy {
+        DeviceOccupancy::Unknown {
+            reason: "device occupancy probing is not configured (noop probe)".to_string(),
+        }
+    }
+}
+
+/// `pcm<M>p` = 播放 PCM 节点（任务书要求只读 `pcm*p`；采集节点 `pcm<M>c` 不动）。
+fn is_playback_pcm_dir_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("pcm") else {
+        return false;
+    };
+    let digits = rest.trim_end_matches('p');
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) && rest.ends_with('p')
+}
+
+/// 解析 ALSA hw 设备名：`hw:CARD=UltraLitemk5,DEV=0` / `plughw:CARD=X,DEV=1` / `hw:0,0`。
+///
+/// 返回 `(card, dev)`：`card` 要么是 `CARD=` 的 id，要么是数字形式的卡序号（"0"）；
+/// `dev` 是 `DEV=`（数字形式取第二个数）。不是 hw/plughw 名字 -> None（= 判断不了）。
+fn parse_hw_device_name(device: &str) -> Option<(String, Option<u32>)> {
+    let rest = device
+        .strip_prefix("plughw:")
+        .or_else(|| device.strip_prefix("hw:"))?;
+    let mut card = None;
+    let mut index = None;
+    let mut dev = None;
+    for part in rest.split(',') {
+        let part = part.trim();
+        if let Some(value) = part.strip_prefix("CARD=") {
+            let value = value.trim();
+            if !value.is_empty() {
+                card = Some(value.to_string());
+            }
+        } else if let Some(value) = part.strip_prefix("DEV=") {
+            dev = value.trim().parse::<u32>().ok();
+        } else if let Ok(value) = part.parse::<u32>() {
+            if index.is_none() {
+                index = Some(value);
+            } else if dev.is_none() {
+                dev = Some(value);
+            }
+        }
+    }
+    let card = card.or_else(|| index.map(|index| index.to_string()))?;
+    Some((card, dev))
+}
+
+/// 从 `/proc/asound/cards` 找卡序号（按方括号里的 id 或数字序号匹配，大小写不敏感）。
+fn parse_asound_card_index(cards: &str, card: &str) -> Option<u32> {
+    let wanted = card.trim();
+    let numeric = wanted.parse::<u32>().ok();
+    for line in cards.lines() {
+        let trimmed = line.trim();
+        let Some(open) = trimmed.find('[') else {
+            continue;
+        };
+        let Some(close) = trimmed.find(']') else {
+            continue;
+        };
+        if close < open {
+            continue;
+        }
+        let Ok(index) = trimmed[..open].trim().parse::<u32>() else {
+            continue;
+        };
+        let id = trimmed[open + 1..close].trim();
+        if id.eq_ignore_ascii_case(wanted) || numeric == Some(index) {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// 解析 PCM status 的 `state:` 与 `owner_pid`（形如 `owner_pid   : 4711`）。
+fn parse_asound_status(status: &str) -> (Option<String>, Option<u32>) {
+    let mut state = None;
+    let mut owner_pid = None;
+    for line in status.lines() {
+        if let Some(value) = line.strip_prefix("state:") {
+            let value = value.trim();
+            if !value.is_empty() {
+                state = Some(value.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("owner_pid") {
+            owner_pid = rest
+                .split_once(':')
+                .and_then(|(_, value)| value.trim().parse::<u32>().ok());
+        }
+    }
+    (state, owner_pid)
+}
+
+/// `state != CLOSED` 就是有人在用（真机实测 rt-host 持有时是 `RUNNING`）。
+fn status_is_busy(state: &str) -> bool {
+    !state.trim().eq_ignore_ascii_case("CLOSED")
+}
+
+/// 守卫策略：最多探测几次、每次间隔多久（默认 21 × 250 ms = 5 s）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuardPolicy {
+    /// 最多探测次数（含第一次；0 会被当成 1）。
+    pub probes: u32,
+    /// 两次探测之间的等待。
+    pub interval: Duration,
+}
+
+impl Default for GuardPolicy {
+    fn default() -> Self {
+        Self {
+            probes: DEVICE_GUARD_PROBES,
+            interval: DEVICE_GUARD_INTERVAL,
+        }
+    }
+}
+
+/// 守卫回执（成功时记在工具上；失败时同样的证据进 [`MeasureError::details`]）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExclusivityReceipt {
+    /// 探测的目标设备（None = 请求没点名设备，跳过设备探测）。
+    pub device: Option<String>,
+    /// 实际探测次数。
+    pub probes: u32,
+    /// 守卫总共花了多久（毫秒）。
+    pub waited_ms: u64,
+    /// rt-host 的状态：`stopped` / `running` / `unknown`。
+    pub rt_host: &'static str,
+    /// 设备占用结论：`free` / `busy` / `unknown`。
+    pub occupancy: &'static str,
+    /// 人读判据（"判断不了"的原因也在这里，便于排障）。
+    pub note: String,
+}
+
+impl ExclusivityReceipt {
+    /// JSON 形状（进 diagnostics / 失败报告；键名稳定）。
+    pub fn to_json(&self) -> Value {
+        json!({
+            "device": self.device,
+            "probes": self.probes,
+            "waited_ms": self.waited_ms,
+            "rt_host": self.rt_host,
+            "occupancy": self.occupancy,
+            "note": self.note,
+        })
+    }
+}
+
+/// 起 worker 前的独占守卫：停 rt-host 之后确认 (a) rt-host 已停、(b) 目标 PCM 空闲。
+///
+/// 两道判据都过才 spawn worker；仍被占用就按 [`GuardPolicy`] 有界重试，耗尽即
+/// [`E_MEASURE_DEVICE_BUSY`]（消息点名设备与持有者 pid）。此时 **worker 一次都没起**，
+/// 不会出现"两个进程抢一块 PCM"。
+pub struct ExclusivityGuard {
+    device: Arc<dyn DeviceOccupancyProbe>,
+    policy: GuardPolicy,
+}
+
+impl ExclusivityGuard {
+    /// 指定探测实现与策略。
+    pub fn new(device: Arc<dyn DeviceOccupancyProbe>, policy: GuardPolicy) -> Self {
+        Self { device, policy }
+    }
+
+    /// 生产默认：读 `/proc/asound` + 默认策略（21 × 250 ms）。
+    pub fn system() -> Self {
+        Self::new(Arc::new(ProcAsoundProbe::new()), GuardPolicy::default())
+    }
+
+    /// 不探测设备（测试/嵌入式：等价于旧行为，只等 rt-host 停）。
+    pub fn noop() -> Self {
+        Self::new(Arc::new(NoopDeviceProbe), GuardPolicy::default())
+    }
+
+    /// 当前策略。
+    pub fn policy(&self) -> GuardPolicy {
+        self.policy
+    }
+
+    /// 等设备空出来：`rt_host_stopped` 每次探测都会调用（返回 [`RtHostStopped`]）。
+    pub fn wait<F>(
+        &self,
+        device: Option<&str>,
+        mut rt_host_stopped: F,
+    ) -> Result<ExclusivityReceipt, MeasureError>
+    where
+        F: FnMut() -> RtHostStopped,
+    {
+        let started = Instant::now();
+        let max_probes = self.policy.probes.max(1);
+        let mut probes = 0u32;
+        let mut last_rt_host;
+        let mut last_occupancy;
+        loop {
+            probes = probes.saturating_add(1);
+            last_rt_host = rt_host_stopped();
+            last_occupancy = self.device.occupancy(device);
+            let rt_host_running = matches!(last_rt_host, RtHostStopped::Running { .. });
+            let device_busy = matches!(last_occupancy, DeviceOccupancy::Busy { .. });
+            if !rt_host_running && !device_busy {
+                return Ok(ExclusivityReceipt {
+                    device: device.map(str::to_string),
+                    probes,
+                    waited_ms: started.elapsed().as_millis() as u64,
+                    rt_host: last_rt_host.as_str(),
+                    occupancy: occupancy_word(&last_occupancy),
+                    note: format!(
+                        "rt-host: {}; device: {}",
+                        rt_host_note(&last_rt_host),
+                        occupancy_note(&last_occupancy)
+                    ),
+                });
+            }
+            if probes >= max_probes {
+                break;
+            }
+            std::thread::sleep(self.policy.interval);
+        }
+        let waited_ms = started.elapsed().as_millis() as u64;
+        let (reason, evidence) = match (&last_rt_host, &last_occupancy) {
+            (RtHostStopped::Running { evidence }, _) => (
+                "rt_host_running",
+                format!("rt-host did not stop: {evidence}"),
+            ),
+            (
+                _,
+                DeviceOccupancy::Busy {
+                    node,
+                    state,
+                    owner_pid,
+                },
+            ) => (
+                "device_held",
+                match owner_pid {
+                    Some(pid) => format!("{node} reports state={state}, owner_pid={pid}"),
+                    None => format!("{node} reports state={state}, owner pid unknown"),
+                },
+            ),
+            _ => (
+                "device_held",
+                "the device could not be proven free".to_string(),
+            ),
+        };
+        let mut error = MeasureError::new(
+            E_MEASURE_DEVICE_BUSY,
+            format!(
+                "the measurement device {} is still in use after {:.1} s ({} probe(s) every {:?}): {evidence}. Another session or service (typically khaen-rt-host, or a second daemon session restarting it) is still holding the device; stop it and retry - the measurement worker was NOT started, so no PCM was opened twice and no sweep was played",
+                device.unwrap_or("<the worker default device>"),
+                waited_ms as f64 / 1000.0,
+                probes,
+                self.policy.interval
+            ),
+        );
+        error
+            .details
+            .insert("reason".to_string(), Value::from(reason));
+        error.details.insert(
+            "device".to_string(),
+            device.map(Value::from).unwrap_or(Value::Null),
+        );
+        error
+            .details
+            .insert("probes".to_string(), Value::from(probes));
+        error
+            .details
+            .insert("waited_ms".to_string(), Value::from(waited_ms));
+        error
+            .details
+            .insert("rt_host".to_string(), Value::from(last_rt_host.as_str()));
+        error.details.insert(
+            "rt_host_evidence".to_string(),
+            Value::from(rt_host_note(&last_rt_host)),
+        );
+        if let DeviceOccupancy::Busy {
+            node,
+            state,
+            owner_pid,
+        } = &last_occupancy
+        {
+            error
+                .details
+                .insert("pcm_node".to_string(), Value::from(node.clone()));
+            error
+                .details
+                .insert("state".to_string(), Value::from(state.clone()));
+            error.details.insert(
+                "holder_pid".to_string(),
+                owner_pid.map(Value::from).unwrap_or(Value::Null),
+            );
+        }
+        Err(error)
+    }
+}
+
+/// 占用结论的机器名。
+fn occupancy_word(occupancy: &DeviceOccupancy) -> &'static str {
+    match occupancy {
+        DeviceOccupancy::Free => "free",
+        DeviceOccupancy::Busy { .. } => "busy",
+        DeviceOccupancy::Unknown { .. } => "unknown",
+    }
+}
+
+/// 人读的 rt-host 判据。
+fn rt_host_note(stopped: &RtHostStopped) -> String {
+    match stopped {
+        RtHostStopped::Stopped { evidence } => format!("stopped ({evidence})"),
+        RtHostStopped::Running { evidence } => format!("still running ({evidence})"),
+        RtHostStopped::Unknown { reason } => format!("liveness unknown ({reason})"),
+    }
+}
+
+/// 人读的设备占用判据。
+fn occupancy_note(occupancy: &DeviceOccupancy) -> String {
+    match occupancy {
+        DeviceOccupancy::Free => "free".to_string(),
+        DeviceOccupancy::Busy {
+            node,
+            state,
+            owner_pid,
+        } => match owner_pid {
+            Some(pid) => format!("{node} state={state} owner_pid={pid}"),
+            None => format!("{node} state={state} owner pid unknown"),
+        },
+        DeviceOccupancy::Unknown { reason } => format!("unknown ({reason})"),
+    }
 }
 
 /// 测量工具适配器：跑一次测量，把 WAV + 回执写进 `request.measurement_dir`。
@@ -287,6 +1017,20 @@ pub trait MeasureTool: Send + Sync {
 
     /// 跑一次测量；成功时 `request.measurement_dir` 里已有 WAV 与 `tool-receipt.json`。
     fn measure(&self, request: &MeasureRequest) -> Result<(), MeasureError>;
+
+    /// 可取消版本（T382）：默认 = 忽略取消、直接 [`MeasureTool::measure`]。
+    ///
+    /// 真实 worker 的实现在轮询循环里检查 `cancelled`，取消时 **kill + wait 回收**子进程
+    /// （不能让一个进程继续占着设备），并返回 [`MeasureError::cancelled`] 让 job 以
+    /// `cancelled` 终态收尾（不冒充失败）。
+    fn measure_cancellable(
+        &self,
+        request: &MeasureRequest,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), MeasureError> {
+        let _ = cancelled;
+        self.measure(request)
+    }
 }
 
 /// 测试用假测量工具：不碰设备、不出声；按参数生成确定性 WAV + 回执。
@@ -514,6 +1258,12 @@ pub struct ExternalTool {
     subcommand: Option<&'static str>,
     timeout: Duration,
     rt_host: Arc<dyn RtHostLifecycle>,
+    /// T382：停 rt-host 之后、spawn worker 之前的独占守卫（设备真的空出来才起 worker）。
+    guard: ExclusivityGuard,
+    /// 上一次守卫回执（诊断/测试；REST 读的是 job 的 `error.details`）。
+    last_guard: Mutex<Option<ExclusivityReceipt>>,
+    /// 测试接缝：注入 runner 而不真的 spawn 子进程（生产恒 None）。
+    runner: Option<Arc<WorkerRunner>>,
 }
 
 impl ExternalTool {
@@ -526,6 +1276,9 @@ impl ExternalTool {
             subcommand: None,
             timeout: DEFAULT_TOOL_TIMEOUT,
             rt_host: Arc::new(SystemdRtHostLifecycle::new(DEFAULT_RT_HOST_UNIT)),
+            guard: ExclusivityGuard::system(),
+            last_guard: Mutex::new(None),
+            runner: None,
         }
     }
 
@@ -547,6 +1300,36 @@ impl ExternalTool {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// 注入设备占用探测 + 守卫策略（测试/嵌入式；生产读 `/proc/asound`）。
+    pub fn with_device_guard(
+        mut self,
+        probe: Arc<dyn DeviceOccupancyProbe>,
+        policy: GuardPolicy,
+    ) -> Self {
+        self.guard = ExclusivityGuard::new(probe, policy);
+        self
+    }
+
+    /// 关掉设备探测（测试/嵌入式：只等 rt-host 停，等价于旧行为）。
+    pub fn with_noop_device_guard(mut self) -> Self {
+        self.guard = ExclusivityGuard::noop();
+        self
+    }
+
+    /// 测试接缝：注入 runner 而不 spawn 子进程（生产恒 `None`）。
+    pub fn with_runner(mut self, runner: Arc<WorkerRunner>) -> Self {
+        self.runner = Some(runner);
+        self
+    }
+
+    /// 上一次守卫回执（None = 还没跑过）。
+    pub fn last_guard(&self) -> Option<ExclusivityReceipt> {
+        self.last_guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// 从环境变量构造（`KHAEN_CAL_MEASURE_PROGRAM` / `KHAEN_CAL_MEASURE_RT_HOST_UNIT`）。
@@ -590,6 +1373,8 @@ impl ExternalTool {
             "measurement worker {:?} cannot be executed: {error}; in a published install the worker is <khaen-bin-dir>/khaen {MEASURE_WORKER_SUBCOMMAND} next to khaen-daemon ({PROGRAM_ENV} overrides the program only, and then no worker subcommand is added)",
             self.invocation()
         ))
+        .with_detail("worker_started", false)
+        .with_detail("spawn_error", error.to_string())
     }
 
     fn command(&self, request: &MeasureRequest) -> Command {
@@ -653,49 +1438,378 @@ impl ExternalTool {
         command
     }
 
-    fn run_tool(&self, request: &MeasureRequest) -> Result<(), MeasureError> {
+    /// 停 rt-host 之后、spawn 之前的守卫 + 一次可取消的 worker 执行。
+    fn guarded_measure(
+        &self,
+        request: &MeasureRequest,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), MeasureError> {
+        let lifecycle = Arc::clone(&self.rt_host);
+        let receipt = self.guard.wait(request.playback_device.as_deref(), || {
+            lifecycle
+                .stopped()
+                .unwrap_or_else(|error| RtHostStopped::Unknown {
+                    reason: error.message,
+                })
+        })?;
+        *self
+            .last_guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(receipt);
+        self.run_worker(request, cancelled).map(|_| ())
+    }
+
+    /// 跑一次 worker（生产 = spawn 子进程；测试可注入 runner）。
+    ///
+    /// 两条路都必须过同一道"结果判定"（[`worker_outcome`]）：注入的 runner 也可能
+    /// 交回失败报告，绝不能因为"跑完了"就当成功。
+    fn run_worker(
+        &self,
+        request: &MeasureRequest,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<WorkerReport, MeasureError> {
+        match &self.runner {
+            Some(runner) => {
+                let report = runner(request, cancelled)?;
+                worker_outcome(&self.invocation(), report, self.timeout)
+            }
+            None => self.spawn_worker(request, cancelled),
+        }
+    }
+
+    /// 真实 spawn：读干净 stdout/stderr（只留尾部）、poll 退出/取消/超时，失败带完整诊断。
+    fn spawn_worker(
+        &self,
+        request: &MeasureRequest,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<WorkerReport, MeasureError> {
+        let started = Instant::now();
         let mut child = self
             .command(request)
             .spawn()
             .map_err(|error| self.cannot_execute(&error))?;
-        let deadline = Instant::now() + self.timeout;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let output = child.wait_with_output().map_err(|error| {
-                        MeasureError::tool(format!(
-                            "measurement worker {:?} finished but its output cannot be collected: {error}",
-                            self.invocation()
-                        ))
-                    })?;
-                    if status.success() {
-                        return Ok(());
-                    }
-                    return Err(MeasureError::tool(format!(
-                        "measurement worker {:?} failed ({}): {}",
-                        self.invocation(),
-                        status,
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    )));
+        let pid = child.id();
+        let stdout = child.stdout.take().map(pump_tail);
+        let stderr = child.stderr.take().map(pump_tail);
+        let deadline = started + self.timeout;
+        let exit = wait_child(&mut child, deadline, cancelled);
+        let stdout_tail = join_tail(stdout);
+        let stderr_tail = join_tail(stderr);
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let mut report = WorkerReport {
+            exit_code: None,
+            stdout_tail,
+            stderr_tail,
+            pid: Some(pid),
+            reaped: false,
+            elapsed_ms,
+            success: false,
+            timed_out: false,
+        };
+        match exit {
+            ChildExit::Exited(status) => {
+                report.exit_code = status.code();
+                report.reaped = true;
+                report.success = status.success();
+                worker_outcome(&self.invocation(), report, self.timeout)
+            }
+            ChildExit::Cancelled { reaped } => {
+                report.reaped = reaped;
+                Err(cancelled_worker_failure(&self.invocation(), &report))
+            }
+            ChildExit::TimedOut { reaped } => {
+                report.reaped = reaped;
+                report.timed_out = true;
+                Err(worker_failure(
+                    &self.invocation(),
+                    &report,
+                    &format!(
+                        "did not finish within {:?}; it was killed and no measurement is recorded",
+                        self.timeout
+                    ),
+                ))
+            }
+            ChildExit::Unobservable { error, reaped } => {
+                report.reaped = reaped;
+                Err(worker_failure(
+                    &self.invocation(),
+                    &report,
+                    &format!("cannot be observed: {error}"),
+                ))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T382：worker 子进程的观察与失败诊断（纯逻辑 + 可单测；不依赖 job 运行时）
+// ---------------------------------------------------------------------------
+
+/// worker 轮询间隔（取消/超时要在一个可控的延迟内被发现）。
+const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// worker 一次运行的实体结果（成功/失败都有：失败诊断全靠它）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkerReport {
+    /// 退出码（被信号杀掉时 None；不编 0）。
+    pub exit_code: Option<i32>,
+    /// stdout 尾部（原始字节，已按 `MAX_WORKER_OUTPUT_BYTES * 2` 滚动截断）。
+    pub stdout_tail: Vec<u8>,
+    /// stderr 尾部。
+    pub stderr_tail: Vec<u8>,
+    /// 子进程 pid（spawn 之后就有；拿不到为 None）。
+    pub pid: Option<u32>,
+    /// 子进程是否已被回收（`wait()` 成功；false = 可能还残留，必须如实报）。
+    pub reaped: bool,
+    /// 本次执行耗时（毫秒）。
+    pub elapsed_ms: u64,
+    /// 是否以成功状态退出。
+    pub success: bool,
+    /// 是否因超时被杀。
+    pub timed_out: bool,
+}
+
+impl WorkerReport {
+    /// 合并后的输出尾部：stdout 最后 [`WORKER_OUTPUT_TAIL_LINES`] 行 + stderr 最后同样行数，
+    /// 从尾部截断到 ≤ [`MAX_WORKER_OUTPUT_BYTES`]（尾部优先：最后一行通常就是原因）。
+    pub fn output_tail(&self) -> String {
+        let stdout = last_lines(&self.stdout_tail, WORKER_OUTPUT_TAIL_LINES);
+        let stderr = last_lines(&self.stderr_tail, WORKER_OUTPUT_TAIL_LINES);
+        let mut text = String::new();
+        if !stdout.trim().is_empty() {
+            text.push_str("stdout:\n");
+            text.push_str(&stdout);
+            text.push('\n');
+        }
+        if !stderr.trim().is_empty() {
+            text.push_str("stderr:\n");
+            text.push_str(&stderr);
+            text.push('\n');
+        }
+        truncate_tail(&text, MAX_WORKER_OUTPUT_BYTES)
+    }
+
+    /// 失败细节（扁平键，直接进 job `error.details` 与失败版 `report.json`）。
+    pub fn failure_details(&self) -> BTreeMap<String, Value> {
+        let mut details = BTreeMap::new();
+        details.insert("worker_started".to_string(), Value::Bool(true));
+        details.insert(
+            "exit_code".to_string(),
+            self.exit_code.map(Value::from).unwrap_or(Value::Null),
+        );
+        details.insert(
+            "worker_pid".to_string(),
+            self.pid.map(Value::from).unwrap_or(Value::Null),
+        );
+        details.insert("worker_reaped".to_string(), Value::Bool(self.reaped));
+        details.insert("timed_out".to_string(), Value::Bool(self.timed_out));
+        details.insert("elapsed_ms".to_string(), Value::from(self.elapsed_ms));
+        details.insert(
+            "worker_output".to_string(),
+            Value::String(self.output_tail()),
+        );
+        details
+    }
+}
+
+/// worker 执行接缝（生产 = spawn 子进程；测试注入假 runner：不碰设备、不出声）。
+pub type WorkerRunner =
+    dyn Fn(&MeasureRequest, &dyn Fn() -> bool) -> Result<WorkerReport, MeasureError> + Send + Sync;
+
+/// 子进程的观察结果。
+#[derive(Clone, Debug, PartialEq)]
+enum ChildExit {
+    /// 自己退出了。
+    Exited(ExitStatus),
+    /// 被取消：已经 kill + wait（`reaped` = wait 是否成功收尸）。
+    Cancelled { reaped: bool },
+    /// 超时：已经 kill + wait。
+    TimedOut { reaped: bool },
+    /// 观察不了（`try_wait` 出错）：已尽力 kill + wait。
+    Unobservable { error: String, reaped: bool },
+}
+
+/// 轮询子进程：退出 -> 结果；取消/超时 -> kill + wait 再返回（**不留占设备的进程**）。
+fn wait_child(child: &mut Child, deadline: Instant, cancelled: &dyn Fn() -> bool) -> ChildExit {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return ChildExit::Exited(status),
+            Ok(None) => {
+                if cancelled() {
+                    return ChildExit::Cancelled {
+                        reaped: kill_and_wait(child),
+                    };
                 }
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(MeasureError::tool(format!(
-                            "measurement worker {:?} did not finish within {:?}; it was killed and no measurement is recorded",
-                            self.invocation(), self.timeout
-                        )));
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
+                if Instant::now() >= deadline {
+                    return ChildExit::TimedOut {
+                        reaped: kill_and_wait(child),
+                    };
                 }
-                Err(error) => {
-                    return Err(MeasureError::tool(format!(
-                        "measurement worker {:?} cannot be observed: {error}",
-                        self.invocation()
-                    )))
+                std::thread::sleep(WORKER_POLL_INTERVAL);
+            }
+            Err(error) => {
+                return ChildExit::Unobservable {
+                    error: error.to_string(),
+                    reaped: kill_and_wait(child),
                 }
             }
+        }
+    }
+}
+
+/// kill + wait；返回是否成功收尸（false = 进程可能还残留，调用方必须如实报出来）。
+fn kill_and_wait(child: &mut Child) -> bool {
+    let _ = child.kill();
+    child.wait().is_ok()
+}
+
+/// 后台把一条管道读干净、只留尾部（worker 日志可能很长：不能无限占内存，也不能因为
+/// 管道写满把 worker 卡死）。
+fn pump_tail<R: Read + Send + 'static>(mut reader: R) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let keep = MAX_WORKER_OUTPUT_BYTES.saturating_mul(2).max(1);
+        let mut tail: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    tail.extend_from_slice(&chunk[..read]);
+                    if tail.len() > keep {
+                        let drain = tail.len() - keep;
+                        tail.drain(..drain);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        tail
+    })
+}
+
+/// 收读管线程的结果（线程 panic/被杀 = 空尾部，不 panic 调用方）。
+fn join_tail(handle: Option<std::thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
+    match handle {
+        Some(handle) => handle.join().unwrap_or_default(),
+        None => Vec::new(),
+    }
+}
+
+/// 取一段输出的最后 `lines` 行（非法 UTF-8 用替换字符，不丢行数）。
+fn last_lines(bytes: &[u8], lines: usize) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join(
+        "
+",
+    )
+}
+
+/// 从**尾部**截断到 `limit` 字节（UTF-8 边界用 lossy 处理；尾部信息最重要）。
+fn truncate_tail(text: &str, limit: usize) -> String {
+    let bytes = text.as_bytes();
+    if bytes.len() <= limit {
+        return text.to_string();
+    }
+    String::from_utf8_lossy(&bytes[bytes.len() - limit..]).into_owned()
+}
+
+/// 把一次 worker 运行的实体结果翻成 `Result`：成功通过；失败/超时都带完整诊断。
+///
+/// spawn 与注入 runner 两条路共用这一道判定（"跑完了"不等于"成功"）。
+fn worker_outcome(
+    invocation: &str,
+    report: WorkerReport,
+    timeout: Duration,
+) -> Result<WorkerReport, MeasureError> {
+    if report.success {
+        return Ok(report);
+    }
+    let reason = if report.timed_out {
+        format!("did not finish within {timeout:?}; it was killed and no measurement is recorded")
+    } else {
+        "exited with a failure status".to_string()
+    };
+    Err(worker_failure(invocation, &report, &reason))
+}
+
+/// worker 失败 -> 可诊断的 [`MeasureError`]（退出码/pid/回收状态进 message 的**人话**，
+/// 输出尾部等大字段进 `details`——绝不再出现只有 `exit status: 4` 的哑错误）。
+fn worker_failure(invocation: &str, report: &WorkerReport, reason: &str) -> MeasureError {
+    let status = match report.exit_code {
+        Some(code) => format!("exit status: {code}"),
+        None => "no exit status (killed by a signal or never started)".to_string(),
+    };
+    let pid = report
+        .pid
+        .map(|pid| pid.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let mut error = MeasureError::tool(format!(
+        "measurement worker {invocation:?} {reason} ({status}; worker_pid={pid}; worker_reaped={}; elapsed_ms={})",
+        report.reaped, report.elapsed_ms
+    ));
+    error.details = report.failure_details();
+    error
+}
+
+/// 取消 -> `cancelled` 语义（不是失败），但诊断与失败同款（pid / reaped / 输出尾部）。
+fn cancelled_worker_failure(invocation: &str, report: &WorkerReport) -> MeasureError {
+    let pid = report
+        .pid
+        .map(|pid| pid.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let mut error = MeasureError::cancelled(format!(
+        "the measurement was cancelled while worker {invocation:?} was running; the worker was {} (worker_pid={pid})",
+        if report.reaped {
+            "killed and reaped"
+        } else {
+            "killed but could NOT be reaped, so it may still hold the device"
+        }
+    ));
+    error.details = report.failure_details();
+    error
+        .details
+        .insert("cancelled".to_string(), Value::Bool(true));
+    error
+}
+
+/// 测量结果与 rt-host 恢复结果的合并（**纯函数**，便于单测；绝不把失败吞成成功）。
+///
+/// - 测量成功 + 恢复成功：OK；
+/// - 测量成功 + 恢复失败：[`E_MEASURE_RT_HOST_RESTART`]（数据面没人管，绝不报成功）；
+/// - 测量失败 + 恢复成功：原错误原样；
+/// - 都失败：保留原码（更接近第一现场），message 追加恢复失败并置
+///   `details.rt_host_restart_failed`。
+fn finish_measurement(
+    outcome: Result<(), MeasureError>,
+    resumed: Result<(), MeasureError>,
+) -> Result<(), MeasureError> {
+    match (outcome, resumed) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(restart)) => {
+            let reason = restart.message;
+            Err(MeasureError::new(
+                E_MEASURE_RT_HOST_RESTART,
+                format!(
+                    "the measurement finished but rt-host could not be started again, so the audio data plane is down: {reason}"
+                ),
+            )
+            .with_detail("rt_host_restart_failed", true)
+            .with_detail("rt_host_error", reason))
+        }
+        (Err(error), Ok(())) => Err(error),
+        (Err(mut error), Err(restart)) => {
+            error.message = format!(
+                "{}; additionally rt-host could not be started again ({E_MEASURE_RT_HOST_RESTART}), so the audio data plane is down: {}",
+                error.message, restart.message
+            );
+            error
+                .details
+                .insert("rt_host_restart_failed".to_string(), Value::Bool(true));
+            error
+                .details
+                .insert("rt_host_error".to_string(), Value::String(restart.message));
+            Err(error)
         }
     }
 }
@@ -706,26 +1820,25 @@ impl MeasureTool for ExternalTool {
     }
 
     fn measure(&self, request: &MeasureRequest) -> Result<(), MeasureError> {
+        self.measure_cancellable(request, &|| false)
+    }
+
+    fn measure_cancellable(
+        &self,
+        request: &MeasureRequest,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), MeasureError> {
         if !request.audible {
             return Err(MeasureError::tool(
                 "measurement worker refuses an unauthorized run: request.audible must be true (P08)",
             ));
         }
         self.rt_host.suspend()?;
-        let outcome = self.run_tool(request);
+        // T382：停 rt-host 之后先过独占守卫，再跑（可取消的）worker；无论走哪条路都必须
+        // 尝试把 rt-host 启回来（失败要显式进 error.code / details，不吞）。
+        let outcome = self.guarded_measure(request, cancelled);
         let resumed = self.rt_host.resume();
-        match (outcome, resumed) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Ok(()), Err(error)) => Err(MeasureError::tool(format!(
-                "measurement finished but rt-host could not be started again: {}",
-                error.message
-            ))),
-            (Err(error), Ok(())) => Err(error),
-            (Err(error), Err(resume_error)) => Err(MeasureError::tool(format!(
-                "{}; additionally rt-host could not be started again: {}",
-                error.message, resume_error.message
-            ))),
-        }
+        finish_measurement(outcome, resumed)
     }
 }
 
@@ -1320,5 +2433,535 @@ mod tests {
             });
             assert!(parse_tool_receipt(&receipt).is_err(), "{key}");
         }
+    }
+
+    // -----------------------------------------------------------------
+    // T382：设备独占守卫 / worker 诊断 / rt-host 恢复
+    // -----------------------------------------------------------------
+
+    /// 临时目录（测试之间互不共享；结束自己删）。
+    fn temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "khaen-measure-tool-{}-{tag}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("temp dir");
+        path
+    }
+
+    /// 一台按脚本回答案的假设备探测（探测次数可断言；脚本用完回落到 fallback）。
+    struct ScriptedProbe {
+        script: Mutex<std::collections::VecDeque<DeviceOccupancy>>,
+        fallback: DeviceOccupancy,
+        calls: std::sync::atomic::AtomicU32,
+    }
+
+    impl ScriptedProbe {
+        fn new(script: Vec<DeviceOccupancy>, fallback: DeviceOccupancy) -> Arc<Self> {
+            Arc::new(Self {
+                script: Mutex::new(script.into()),
+                fallback,
+                calls: std::sync::atomic::AtomicU32::new(0),
+            })
+        }
+
+        fn calls(&self) -> u32 {
+            self.calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl DeviceOccupancyProbe for ScriptedProbe {
+        fn occupancy(&self, _device: Option<&str>) -> DeviceOccupancy {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.script
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop_front()
+                .unwrap_or_else(|| self.fallback.clone())
+        }
+    }
+
+    /// `Arc<ScriptedProbe>` -> 守卫要的 trait object（保留另一个 handle 以便断言探测次数）。
+    fn probe_object(probe: &Arc<ScriptedProbe>) -> Arc<dyn DeviceOccupancyProbe> {
+        probe.clone()
+    }
+
+    fn busy(state: &str, owner_pid: Option<u32>) -> DeviceOccupancy {
+        DeviceOccupancy::Busy {
+            node: "card0/pcm0p/sub0".to_string(),
+            state: state.to_string(),
+            owner_pid,
+        }
+    }
+
+    fn free_device() -> DeviceOccupancy {
+        DeviceOccupancy::Free
+    }
+
+    fn rt_host_stopped() -> RtHostStopped {
+        RtHostStopped::Stopped {
+            evidence: "test: systemctl is-active says inactive".to_string(),
+        }
+    }
+
+    fn quick_policy(probes: u32) -> GuardPolicy {
+        GuardPolicy {
+            probes,
+            interval: Duration::from_millis(1),
+        }
+    }
+
+    /// 固定答案的存活探测（不执行 systemctl，不碰设备）。
+    struct FixedLiveness {
+        running: Result<bool, String>,
+    }
+
+    impl RtHostLiveness for FixedLiveness {
+        fn running(&self) -> Result<bool, String> {
+            self.running.clone()
+        }
+    }
+
+    /// 已停的 rt-host（suspend/resume 都成功）。
+    struct StoppedRtHostLifecycle;
+
+    impl RtHostLifecycle for StoppedRtHostLifecycle {
+        fn suspend(&self) -> Result<(), MeasureError> {
+            Ok(())
+        }
+
+        fn resume(&self) -> Result<(), MeasureError> {
+            Ok(())
+        }
+
+        fn stopped(&self) -> Result<RtHostStopped, MeasureError> {
+            Ok(rt_host_stopped())
+        }
+    }
+
+    /// 启回 rt-host 会失败（测量本身没问题）。
+    struct FailingResumeLifecycle;
+
+    impl RtHostLifecycle for FailingResumeLifecycle {
+        fn suspend(&self) -> Result<(), MeasureError> {
+            Ok(())
+        }
+
+        fn resume(&self) -> Result<(), MeasureError> {
+            Err(MeasureError::tool(
+                "systemctl start khaen-rt-host failed (exit status: 1): Unit khaen-rt-host not found",
+            ))
+        }
+
+        fn stopped(&self) -> Result<RtHostStopped, MeasureError> {
+            Ok(rt_host_stopped())
+        }
+    }
+
+    fn free_report(pid: u32) -> WorkerReport {
+        WorkerReport {
+            exit_code: Some(0),
+            stdout_tail: b"measure ok\n".to_vec(),
+            stderr_tail: Vec::new(),
+            pid: Some(pid),
+            reaped: true,
+            elapsed_ms: 12,
+            success: true,
+            timed_out: false,
+        }
+    }
+
+    fn failing_report(pid: u32) -> WorkerReport {
+        WorkerReport {
+            exit_code: Some(4),
+            stdout_tail:
+                b"channel 0: opening hw:CARD=UltraLitemk5,DEV=0\npcm open failed: Device or resource busy\n"
+                    .to_vec(),
+            stderr_tail: b"worker: measurement aborted\n".to_vec(),
+            pid: Some(pid),
+            reaped: true,
+            elapsed_ms: 812,
+            success: false,
+            timed_out: false,
+        }
+    }
+
+    fn runner_of(report: WorkerReport) -> Arc<WorkerRunner> {
+        Arc::new(move |_request: &MeasureRequest, _cancelled: &dyn Fn() -> bool| Ok(report.clone()))
+    }
+
+    fn spawn_long_running_child() -> Child {
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args(["/c", "ping -n 30 127.0.0.1 > nul"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn a long-running child")
+        }
+        #[cfg(unix)]
+        {
+            Command::new("sh")
+                .args(["-c", "sleep 30"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn a long-running child")
+        }
+    }
+
+    /// ① 停 rt-host 之后设备仍被占用 -> 重试预算用完 -> `E_MEASURE_DEVICE_BUSY`，
+    /// 消息点名设备与持有者 pid（worker 一次都没起）。
+    #[test]
+    fn a_busy_device_fails_the_guard_with_the_holder_pid_after_the_retry_budget() {
+        let probe = ScriptedProbe::new(Vec::new(), busy("RUNNING", Some(4711)));
+        let guard = ExclusivityGuard::new(probe_object(&probe), quick_policy(3));
+        let error = guard
+            .wait(Some("hw:CARD=UltraLitemk5,DEV=0"), rt_host_stopped)
+            .expect_err("设备仍被占用");
+        assert_eq!(error.code, E_MEASURE_DEVICE_BUSY);
+        assert!(
+            error.message.contains("hw:CARD=UltraLitemk5,DEV=0"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("4711"), "{}", error.message);
+        assert!(error.message.contains("RUNNING"), "{}", error.message);
+        assert!(error.message.contains("NOT started"), "{}", error.message);
+        assert_eq!(error.details.get("holder_pid"), Some(&json!(4711)));
+        assert_eq!(
+            error.details.get("device"),
+            Some(&json!("hw:CARD=UltraLitemk5,DEV=0"))
+        );
+        assert_eq!(error.details.get("reason"), Some(&json!("device_held")));
+        assert_eq!(
+            error.details.get("pcm_node"),
+            Some(&json!("card0/pcm0p/sub0"))
+        );
+        assert_eq!(error.details.get("state"), Some(&json!("RUNNING")));
+        assert_eq!(probe.calls(), 3, "守卫必须用完重试预算才判失败");
+    }
+
+    /// ② 占用在前 2 次探测后消失 -> 第 3 次成功继续（不误报，也不多探）。
+    #[test]
+    fn the_guard_accepts_the_device_when_it_frees_up_inside_the_budget() {
+        let probe = ScriptedProbe::new(
+            vec![busy("RUNNING", Some(11)), busy("RUNNING", Some(11))],
+            free_device(),
+        );
+        let guard = ExclusivityGuard::new(probe_object(&probe), quick_policy(5));
+        let receipt = guard
+            .wait(Some("hw:CARD=UltraLitemk5,DEV=0"), rt_host_stopped)
+            .expect("第 3 次探测时设备已空出");
+        assert_eq!(receipt.probes, 3, "{receipt:?}");
+        assert_eq!(receipt.occupancy, "free");
+        assert_eq!(receipt.rt_host, "stopped");
+        assert_eq!(
+            receipt.device.as_deref(),
+            Some("hw:CARD=UltraLitemk5,DEV=0")
+        );
+        assert_eq!(probe.calls(), 3);
+    }
+
+    /// rt-host 没停（控制 socket 还可达）同样按"设备被占"失败，原因可机读。
+    #[test]
+    fn a_still_running_rt_host_keeps_the_guard_waiting_and_fails_as_device_busy() {
+        let probe = ScriptedProbe::new(Vec::new(), free_device());
+        let guard = ExclusivityGuard::new(probe_object(&probe), quick_policy(2));
+        let error = guard
+            .wait(Some("hw:CARD=UltraLitemk5,DEV=0"), || {
+                RtHostStopped::Running {
+                    evidence: "control socket /run/khaen/rt-host.sock answered".to_string(),
+                }
+            })
+            .expect_err("rt-host 还在跑");
+        assert_eq!(error.code, E_MEASURE_DEVICE_BUSY);
+        assert_eq!(error.details.get("reason"), Some(&json!("rt_host_running")));
+        assert_eq!(error.details.get("rt_host"), Some(&json!("running")));
+        assert!(error.message.contains("rt-host"), "{}", error.message);
+        assert!(error.message.contains("did not stop"), "{}", error.message);
+    }
+
+    /// 默认探测读 /proc/asound 的口径：cards 映射卡序号、status 的 state/owner_pid、
+    /// 只有 `state == CLOSED` 才算空闲；不是 hw 名字/找不到卡 = 判断不了（不阻塞）。
+    #[test]
+    fn the_proc_asound_probe_reads_the_pcm_state_and_the_owner_pid() {
+        let root = temp_dir("proc-asound");
+        std::fs::create_dir_all(root.join("card0/pcm0p/sub0")).expect("card0");
+        std::fs::create_dir_all(root.join("card1/pcm0p/sub0")).expect("card1");
+        std::fs::write(
+            root.join("cards"),
+            " 0 [UltraLitemk5   ]: USB-Audio - UltraLite mk5\n 1 [U18dB          ]: USB-Audio - U18dB\n",
+        )
+        .expect("cards");
+        std::fs::write(
+            root.join("card0/pcm0p/sub0/status"),
+            "state: RUNNING\nowner_pid   : 4711\ntrigger_time: 1234.567890000\n",
+        )
+        .expect("status busy");
+        std::fs::write(root.join("card1/pcm0p/sub0/status"), "state: CLOSED\n")
+            .expect("status free");
+        let probe = ProcAsoundProbe::with_root(&root);
+        assert_eq!(
+            probe.occupancy(Some("hw:CARD=UltraLitemk5,DEV=0")),
+            DeviceOccupancy::Busy {
+                node: "card0/pcm0p/sub0".to_string(),
+                state: "RUNNING".to_string(),
+                owner_pid: Some(4711),
+            }
+        );
+        assert_eq!(
+            probe.occupancy(Some("hw:CARD=U18dB,DEV=0")),
+            DeviceOccupancy::Free
+        );
+        // 判断不了的三条：非 hw 名字 / 没点名设备 / 卡不存在。都不许冒充"忙"。
+        for device in [Some("default"), None, Some("hw:CARD=Missing,DEV=0")] {
+            assert!(
+                matches!(probe.occupancy(device), DeviceOccupancy::Unknown { .. }),
+                "{device:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// systemd 生命周期把存活探测映射成 stopped/running/unknown（不执行 systemctl）。
+    #[test]
+    fn the_systemd_lifecycle_maps_liveness_to_stopped_running_and_unknown() {
+        let stopped = SystemdRtHostLifecycle::new("khaen-rt-host")
+            .with_liveness(Arc::new(FixedLiveness { running: Ok(false) }));
+        assert!(matches!(
+            stopped.stopped().expect("stopped"),
+            RtHostStopped::Stopped { .. }
+        ));
+        let running = SystemdRtHostLifecycle::new("khaen-rt-host")
+            .with_liveness(Arc::new(FixedLiveness { running: Ok(true) }));
+        assert!(matches!(
+            running.stopped().expect("running"),
+            RtHostStopped::Running { .. }
+        ));
+        let unknown =
+            SystemdRtHostLifecycle::new("khaen-rt-host").with_liveness(Arc::new(FixedLiveness {
+                running: Err("systemctl is not installed".to_string()),
+            }));
+        assert!(matches!(
+            unknown.stopped().expect("unknown"),
+            RtHostStopped::Unknown { .. }
+        ));
+    }
+
+    /// ③ worker 失败：`details` 带退出码/pid/是否回收/输出尾部，message 有值得读的人话。
+    #[test]
+    fn a_failed_worker_reports_the_exit_code_and_the_output_tail_in_details() {
+        let tool = ExternalTool::new("khaen")
+            .with_noop_device_guard()
+            .with_rt_host_lifecycle(Arc::new(StoppedRtHostLifecycle))
+            .with_runner(runner_of(failing_report(4242)));
+        let error = tool.measure(&request()).expect_err("worker 退出 4");
+        assert_eq!(error.code, E_MEASURE_TOOL);
+        assert!(
+            error.message.contains("exit status: 4"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("exited with a failure status"),
+            "哑错误回归：{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("worker_pid=4242"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("worker_reaped=true"),
+            "{}",
+            error.message
+        );
+        assert_eq!(error.details.get("exit_code"), Some(&json!(4)));
+        assert_eq!(error.details.get("worker_pid"), Some(&json!(4242)));
+        assert_eq!(error.details.get("worker_reaped"), Some(&json!(true)));
+        assert_eq!(error.details.get("worker_started"), Some(&json!(true)));
+        assert_eq!(error.details.get("timed_out"), Some(&json!(false)));
+        let output = error
+            .details
+            .get("worker_output")
+            .and_then(Value::as_str)
+            .expect("worker_output 必须有");
+        assert!(output.contains("pcm open failed"), "{output}");
+        assert!(output.contains("worker: measurement aborted"), "{output}");
+        assert!(output.len() <= MAX_WORKER_OUTPUT_BYTES, "{}", output.len());
+    }
+
+    /// ④ 取消：子进程必须被 kill + 回收（不能留一个进程继续占设备）。
+    #[test]
+    fn a_cancelled_worker_is_killed_and_reaped_instead_of_left_holding_the_device() {
+        let mut child = spawn_long_running_child();
+        let started = Instant::now();
+        let exit = wait_child(
+            &mut child,
+            Instant::now() + Duration::from_secs(30),
+            &|| started.elapsed() > Duration::from_millis(50),
+        );
+        assert!(
+            matches!(exit, ChildExit::Cancelled { reaped: true }),
+            "{exit:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "取消必须在轮询延迟内生效"
+        );
+        assert!(
+            child.try_wait().expect("reap check").is_some(),
+            "取消后子进程必须已被回收"
+        );
+    }
+
+    /// 超时同样 kill + 回收；诊断里带 timed_out（不把超时当成普通失败）。
+    #[test]
+    fn a_worker_that_overruns_its_deadline_is_killed_and_reaped() {
+        let mut child = spawn_long_running_child();
+        let exit = wait_child(
+            &mut child,
+            Instant::now() + Duration::from_millis(30),
+            &|| false,
+        );
+        assert!(
+            matches!(exit, ChildExit::TimedOut { reaped: true }),
+            "{exit:?}"
+        );
+        assert!(child.try_wait().expect("reap check").is_some());
+    }
+
+    /// ⑤ 测量成功但 rt-host 启不回来：稳定码 + 明确不是成功。
+    #[test]
+    fn a_failed_rt_host_restart_is_never_reported_as_a_successful_measurement() {
+        let tool = ExternalTool::new("khaen")
+            .with_noop_device_guard()
+            .with_rt_host_lifecycle(Arc::new(FailingResumeLifecycle))
+            .with_runner(runner_of(free_report(777)));
+        let error = tool.measure(&request()).expect_err("rt-host 没启回来");
+        assert_eq!(error.code, E_MEASURE_RT_HOST_RESTART);
+        assert!(
+            error.message.contains("rt-host could not be started again"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("data plane is down"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            error.details.get("rt_host_restart_failed"),
+            Some(&json!(true))
+        );
+        let restart_error = error
+            .details
+            .get("rt_host_error")
+            .and_then(Value::as_str)
+            .expect("rt_host_error");
+        assert!(
+            restart_error.contains("Unit khaen-rt-host not found"),
+            "{restart_error}"
+        );
+    }
+
+    /// 测量失败 + 恢复失败：保留第一现场的码，追加恢复失败，不吞任何一边。
+    #[test]
+    fn a_measurement_failure_keeps_its_code_and_marks_the_restart_failure() {
+        let error = finish_measurement(
+            Err(MeasureError::new(
+                E_MEASURE_DEVICE_BUSY,
+                "the measurement device is still in use",
+            )),
+            Err(MeasureError::tool("systemctl start khaen-rt-host failed")),
+        )
+        .expect_err("两个都失败");
+        assert_eq!(
+            error.code, E_MEASURE_DEVICE_BUSY,
+            "原错误码不能被恢复失败吞掉"
+        );
+        assert!(
+            error.message.contains(E_MEASURE_RT_HOST_RESTART),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            error.details.get("rt_host_restart_failed"),
+            Some(&json!(true))
+        );
+    }
+
+    /// ⑥ 空闲设备回归：守卫不改变 worker argv，成功路径行为与今天一致（一次测量、一次探测）。
+    #[test]
+    fn an_idle_device_leaves_the_worker_invocation_and_success_path_untouched() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&calls);
+        let runner: Arc<WorkerRunner> = Arc::new(
+            move |request: &MeasureRequest, _cancelled: &dyn Fn() -> bool| {
+                sink.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(request.clone());
+                Ok(free_report(777))
+            },
+        );
+        let probe = ScriptedProbe::new(Vec::new(), free_device());
+        let tool = ExternalTool::from_env(None, Some("off"))
+            .with_rt_host_lifecycle(Arc::new(StoppedRtHostLifecycle))
+            .with_device_guard(probe_object(&probe), quick_policy(3))
+            .with_runner(runner);
+        let before = args_of(&tool);
+        tool.measure_cancellable(&request(), &|| false)
+            .expect("空闲设备路径必须成功");
+        assert_eq!(
+            args_of(&tool),
+            before,
+            "守卫不能改变 worker 的 argv（一个开关都不许加）"
+        );
+        for flag in ["--device-guard", "--wait-device", "--guard"] {
+            assert!(!before.iter().any(|arg| arg == flag), "{flag}");
+        }
+        assert_eq!(probe.calls(), 1, "空闲设备只需一次探测");
+        let receipt = tool.last_guard().expect("成功要留下守卫回执");
+        assert_eq!(receipt.occupancy, "free");
+        assert_eq!(receipt.rt_host, "stopped");
+        assert_eq!(receipt.probes, 1);
+        let calls = calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(calls.len(), 1, "一次测量只跑一次 worker");
+        assert_eq!(*calls.first().expect("recorded request"), request());
+    }
+
+    /// 输出尾部：只留最后 N 行、从尾部截到 ≤4 KB（最早的日志必须被丢掉）。
+    #[test]
+    fn the_worker_output_tail_keeps_the_last_lines_and_stays_bounded() {
+        let mut stdout = Vec::new();
+        for index in 0..2_000 {
+            stdout.extend_from_slice(format!("line {index:04}\n").as_bytes());
+        }
+        let report = WorkerReport {
+            exit_code: Some(4),
+            stdout_tail: stdout,
+            stderr_tail: b"final error\n".to_vec(),
+            pid: Some(1),
+            reaped: true,
+            elapsed_ms: 1,
+            success: false,
+            timed_out: false,
+        };
+        let tail = report.output_tail();
+        assert!(tail.len() <= MAX_WORKER_OUTPUT_BYTES, "{}", tail.len());
+        assert!(tail.contains("line 1999"), "{tail}");
+        assert!(tail.contains("final error"), "{tail}");
+        assert!(tail.contains("stderr:\n"), "{tail}");
+        assert!(!tail.contains("line 0000"), "最早的日志必须被截掉: {tail}");
     }
 }

@@ -758,13 +758,20 @@ pub struct JobResult {
     pub simulated: Option<JobSimulated>,
 }
 
-/// job 失败详情（稳定码 + 人读）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// job 失败详情（稳定码 + 人读消息 + 可选的机器可读细节）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobError {
     /// 稳定错误码（backend 提供，例如 E_CLOSED_LOOP_INPUT）。
     pub code: String,
-    /// 人读消息。
+    /// 人读消息（一句话；排障字段在 `details`，不往这里塞 JSON）。
     pub message: String,
+    /// 机器可读的失败细节（T382，**纯加法**）。
+    ///
+    /// `None` = 没有细节：REST 序列化时**省略** `details` 键（既不是 `null` 也不是 `{}`），
+    /// 旧索引里没有这个字段也照常反序列化（`serde(default)`）。来源是 backend 的
+    /// `StageFailure::details`（见 `khaen_calibration::job::FailureDetail`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<BTreeMap<String, Value>>,
 }
 
 /// job 的 apply 状态快照。

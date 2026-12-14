@@ -40,9 +40,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use khaen_calibration::job::{
-    sha256_hex, ExitDisposition, InputHash, JobError as CalJobError, JobKind as CalJobKind,
-    JobManager, JobManagerConfig, JobRequest, JobSnapshot, JobState as CalJobState,
-    SafeOutputController, SafetyError, ARTIFACT_MANIFEST_FILE_NAME,
+    sha256_hex, ExitDisposition, FailureDetail, InputHash, JobError as CalJobError,
+    JobKind as CalJobKind, JobManager, JobManagerConfig, JobRequest, JobSnapshot,
+    JobState as CalJobState, SafeOutputController, SafetyError, ARTIFACT_MANIFEST_FILE_NAME,
 };
 use khaen_calibration::offline_job::{
     OfflineJobBackend, OfflineJobConfig, CLOSED_LOOP_REPORT_FILE, COMPILE_REPORT_FILE,
@@ -447,6 +447,7 @@ impl PersistedJob {
             error: snapshot.failure.as_ref().map(|failure| JobError {
                 code: failure.code.clone(),
                 message: failure.message.clone(),
+                details: failure_details(&failure.details),
             }),
             failure_stage_index: None,
             plan: None,
@@ -1498,6 +1499,9 @@ impl JobManagerCalibration {
         let failed = JobError {
             code: error.code().to_string(),
             message: error.message().to_string(),
+            // apply 对账失败是 REST 4xx 的同一份错误（details 走 M1 错误体），
+            // job 的 apply.error 保持既有 {code,message} 形状（T382：不加细节，不改变契约）。
+            details: None,
         };
         let changed = {
             let mut jobs = self.lock();
@@ -2181,6 +2185,33 @@ fn map_state(state: CalJobState) -> JobState {
     }
 }
 
+/// backend 的失败细节（`khaen-calibration` 的依赖无关表示）-> job `error.details` 的 JSON。
+///
+/// T382：`StageFailure.details` 是 `None`（既有 backend 都是）时 job error 就没有 details；
+/// 空表也归一成 `None`，保证 REST 里**省略**这个键而不是给 `null`/`{}`。
+fn failure_details(
+    details: &Option<BTreeMap<String, FailureDetail>>,
+) -> Option<BTreeMap<String, Value>> {
+    let details = details.as_ref().filter(|details| !details.is_empty())?;
+    Some(
+        details
+            .iter()
+            .map(|(key, detail)| (key.clone(), failure_detail_json(detail)))
+            .collect(),
+    )
+}
+
+/// 一条失败细节 -> JSON 值（Text/Integer/Unsigned/Bool/Null，扁平、可点）。
+fn failure_detail_json(detail: &FailureDetail) -> Value {
+    match detail {
+        FailureDetail::Text(text) => Value::String(text.clone()),
+        FailureDetail::Integer(value) => Value::from(*value),
+        FailureDetail::Unsigned(value) => Value::from(*value),
+        FailureDetail::Bool(value) => Value::Bool(*value),
+        FailureDetail::Null => Value::Null,
+    }
+}
+
 /// 把 JobManager 快照刷新进索引；返回是否有字段变化。
 fn apply_snapshot(
     artifacts_root: &Path,
@@ -2255,6 +2286,7 @@ fn apply_snapshot(
     let error = snapshot.failure.as_ref().map(|failure| JobError {
         code: failure.code.clone(),
         message: failure.message.clone(),
+        details: failure_details(&failure.details),
     });
     if job.error != error {
         job.error = error;
@@ -3108,6 +3140,33 @@ mod tests {
         ));
         fs::create_dir_all(&path).expect("temp dir");
         path
+    }
+
+    /// T382：`khaen-calibration` 的 `FailureDetail` -> job `error.details` 的 JSON 映射：
+    /// 空表归一成 `None`（REST 里省略 `details` 键），扁平标量逐个翻译，不猜、不丢。
+    #[test]
+    fn failure_details_map_to_flat_json_and_empty_becomes_none() {
+        use serde_json::json;
+        assert_eq!(failure_details(&None), None);
+        assert_eq!(failure_details(&Some(BTreeMap::new())), None);
+        let mut details = BTreeMap::new();
+        details.insert("exit_code".to_string(), FailureDetail::Integer(4));
+        details.insert("worker_pid".to_string(), FailureDetail::Unsigned(4242));
+        details.insert("worker_reaped".to_string(), FailureDetail::Bool(false));
+        details.insert(
+            "worker_output".to_string(),
+            FailureDetail::Text("stdout:\npcm busy".to_string()),
+        );
+        details.insert("holder_pid".to_string(), FailureDetail::Null);
+        let mapped = failure_details(&Some(details)).expect("details");
+        assert_eq!(mapped.get("exit_code"), Some(&json!(4)));
+        assert_eq!(mapped.get("worker_pid"), Some(&json!(4242)));
+        assert_eq!(mapped.get("worker_reaped"), Some(&json!(false)));
+        assert_eq!(
+            mapped.get("worker_output"),
+            Some(&json!("stdout:\npcm busy"))
+        );
+        assert_eq!(mapped.get("holder_pid"), Some(&Value::Null));
     }
 
     // ---- 方案宽度（T360）：只测一组时方案宽度必须等于运行期通道数，否则第 4 步 apply 必挂 ----
