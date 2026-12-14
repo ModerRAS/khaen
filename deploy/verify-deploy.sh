@@ -1232,8 +1232,13 @@ else
       bad "status 缺 runtime_state 字段（旧 rt-host？）"
     elif [[ "${runtime_state}" == "running" ]]; then
       ok "runtime_state=running"
+    elif [[ "${runtime_state}" == "muted" && "${mute}" == "true" ]]; then
+      # RuntimeState::Muted 的语义是「用户静音，不是故障」（crates/host/src/safety.rs:46），
+      # 引擎此时照常跑块、只输出静音。用户把设备静音着装机是合法状态，硬期望 running 会假红
+      # （2026-12-14 实测：0.2.41 装好后用户静音，其它 20 项全 PASS，只有这一条红）。
+      ok "runtime_state=muted 且 mute=true（用户静音，不是故障）"
     else
-      bad "runtime_state=${runtime_state}（期望 running）"
+      bad "runtime_state=${runtime_state}（期望 running，或 muted 且 mute=true；faulted 一律红）"
     fi
     if [[ -z "${mute}" ]]; then
       bad "status 缺 mute 字段"
