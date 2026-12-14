@@ -63,10 +63,10 @@ use khaen_core::plan::Plan;
 use super::measure_job::{PROJECT_MEASUREMENT_DIR, PROJECT_MEASUREMENT_INDEX};
 use super::service::JOB_KIND_CALIBRATION_SOLVE;
 use super::solve_job::{
-    resolve_solve_request, runtime_plan_channels, settle_plan_channels, solve_project,
-    SolveJobInputs, SolveRequest, E_SOLVE_GROUP_UNKNOWN, E_SOLVE_INPUT, E_SOLVE_IO,
-    E_SOLVE_MANIFEST, E_SOLVE_MEASUREMENT, E_SOLVE_PLAN, E_SOLVE_PROJECT, PLAN_FILE, SOLUTION_FILE,
-    SOLUTION_SCHEMA,
+    resolve_solve_request, resolve_stimulus, runtime_plan_channels, settle_plan_channels,
+    solve_project_with_stimulus, SolveJobInputs, SolveRequest, E_SOLVE_GROUP_UNKNOWN,
+    E_SOLVE_INPUT, E_SOLVE_IO, E_SOLVE_MANIFEST, E_SOLVE_MEASUREMENT, E_SOLVE_PLAN,
+    E_SOLVE_PROJECT, PLAN_FILE, SOLUTION_FILE, SOLUTION_SCHEMA,
 };
 use super::targets::{groups_from_state_dir, GroupsDerivation};
 
@@ -200,17 +200,23 @@ impl SolveJobBackend {
         ctx.report_progress(0.1);
         // 失败码原样透传：求解器自己的 E_SOLVE_*/E_TARGET_CURVE_INVALID，加上它报告的细粒度
         // 步骤（quality_check/solve_g/compile/bundle）——本模块不改码、不把细步骤抹成笼统失败。
-        solve_project(&project_dir, &request, &derivation).map_err(|error| {
-            StageFailure::failed(
-                error.code(),
-                format!(
-                    "{} step {}: {}",
-                    JOB_KIND_CALIBRATION_SOLVE,
-                    error.stage(),
-                    error.message()
-                ),
-            )
-        })?;
+        // T368：请求里没给的 stimulus 字段从测量回执推导（pre_seconds = 回执 sweep.pre_seconds +
+        // devices.settle_ms/1000；显式声明优先）。推导结果与逐字段来源一起写进 solution.json 的
+        // inputs.stimulus / stimulus_source / notes，所以这里必须把解析结果一起交给求解。
+        let stimulus = resolve_stimulus(self.inputs.stimulus.as_ref(), &project_dir);
+        solve_project_with_stimulus(&project_dir, &request, &derivation, &stimulus).map_err(
+            |error| {
+                StageFailure::failed(
+                    error.code(),
+                    format!(
+                        "{} step {}: {}",
+                        JOB_KIND_CALIBRATION_SOLVE,
+                        error.stage(),
+                        error.message()
+                    ),
+                )
+            },
+        )?;
         ctx.report_progress(1.0);
         Ok(())
     }
@@ -422,6 +428,7 @@ impl SolveJobBackend {
             "verdict": solution["verdict"],
             "channels": channels,
             "inputs": solution["inputs"],
+            "stimulus_source": solution["stimulus_source"],
             "applied": false,
             "artifacts": {
                 "downloadable": [SOLVE_SOLUTION_ARTIFACT_NAME, SOLVE_PLAN_ARTIFACT_NAME, SOLVE_REPORT_ARTIFACT],

@@ -22,7 +22,7 @@
 //! |---|---|---|---|
 //! | project | string | 否 | 工程 id（1..=64 个 ASCII 字母/数字/-/_）；缺省取 KHAEN_CAL_MEASURE_PROJECT，再缺省 default（与测量 job 同一解析） |
 //! | group_curves | object {组 id: 曲线 id} | 是 | 至少一条。组 id 必须是当前布局派生出的组（all/front/surround/height/sub/custom）；曲线 id 是 projects/<id>/targets/<id>.json 的内容 sha256 |
-//! | stimulus | object | 否 | 本次测量的扫频声明（见 StimulusInput）。测量索引目前不记录扫频形状（D-041），所以必须显式声明；缺省 = StimulusSpec::default（48 kHz 口径） |
+//! | stimulus | object | 否 | 本次测量的扫频声明（见 StimulusInput）。请求里**显式给了**的字段永远优先；没给的字段从测量工具回执 projects/<id>/measurement/tool-receipt.json 推导（`pre_seconds` = 回执 `sweep.pre_seconds` + `devices.settle_ms`/1000，见 resolve_stimulus）；回执里也没有的才退回 StimulusSpec::default（48 kHz 口径）并写清原因 |
 //! | block_size | integer | 否 | 方案块长（BLOCK_SIZES 成员，缺省 khaen_core::rt::DEFAULT_BLOCK_SIZE） |
 //! | channels | integer | 否 | 方案 DAC 宽度（缺省 = 最大被处理通道号 + 1；未处理 lane 恒等直通） |
 //!
@@ -120,6 +120,7 @@ use crate::calibration::analysis::{
 use crate::calibration::measure_job::{
     is_valid_project_id, PROJECT_MANIFEST_FILE, PROJECT_MEASUREMENT_DIR, PROJECT_MEASUREMENT_INDEX,
 };
+use crate::calibration::measure_tool::TOOL_RECEIPT_FILE;
 use crate::calibration::targets::{
     is_curve_id, read_curve_file, CurveReadError, GroupsDerivation, GROUP_ALL, GROUP_CUSTOM,
     GROUP_FRONT, GROUP_HEIGHT, GROUP_IDS, GROUP_SUB, GROUP_SURROUND, TARGETS_DIR,
@@ -263,10 +264,19 @@ impl std::error::Error for SolveError {}
 // 输入（REST inputs 的 JSON 形状）
 // ---------------------------------------------------------------------------
 
-/// 一次测量的扫频声明（全部字段可选；缺省取 StimulusSpec::default 的对应字段）。
+/// 一次测量的扫频声明（全部字段可选）。
 ///
-/// 为什么需要它：测量索引（measurement.json）目前不记录扫频形状（D-041 的 worker 配置待补），
-/// 而分析/求解必须知道扫频参数才能反卷积与算覆盖；所以由调用方声明，分析侧不反推。
+/// 缺省从**测量工具回执**推导而不是猜：
+///
+/// - 请求里显式给了的字段永远优先（显式值不被回执覆盖，`pre_seconds` 也不会再叠加 settle）；
+/// - 没给的字段取 projects/<id>/measurement/tool-receipt.json（worker 自报的扫频形状与设备参数），
+///   其中 `pre_seconds` = 回执 `sweep.pre_seconds` + 回执 `devices.settle_ms`/1000——采集文件里
+///   扫频起点在 settle+pre，不叠加 settle 的话质量门的 direct_sound 检查会把整段 settle 算成
+///   "扫频提前了"（T368：2026-12-14 N150 真机实测 E_SOLVE_QUALITY 12 条）；
+/// - 回执不存在/坏/字段缺失时该字段退回 StimulusSpec::default，原因写进 solution 的
+///   stimulus_source 与 notes（不猜、不静默）。
+///
+/// 推导实现见 resolve_stimulus；本结构只负责"请求声明了什么"。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StimulusInput {
@@ -343,6 +353,673 @@ impl StimulusInput {
             spec.tail_s = value;
         }
         spec
+    }
+}
+
+impl StimulusInput {
+    /// 11 个 stimulus 字段是否全部显式声明（全部给了就没有要推导的字段，连回执都不读）。
+    pub fn declares_every_field(&self) -> bool {
+        self.sample_rate_hz.is_some()
+            && self.start_hz.is_some()
+            && self.end_hz.is_some()
+            && self.seconds.is_some()
+            && self.level_dbfs.is_some()
+            && self.fade_ms.is_some()
+            && self.repeats.is_some()
+            && self.repeat_gap_seconds.is_some()
+            && self.pre_seconds.is_some()
+            && self.post_seconds.is_some()
+            && self.tail_s.is_some()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// stimulus 的来源：请求声明 > 测量回执 > 分析缺省（T368）
+// ---------------------------------------------------------------------------
+
+/// solution.json 的 stimulus_source.receipt.status：回执读到了（且是 JSON 对象）。
+pub const RECEIPT_STATUS_READ: &str = "read";
+/// 回执文件不存在（这个工程没测过，或旧版工具没写）。
+pub const RECEIPT_STATUS_MISSING: &str = "missing";
+/// 回执文件存在但读不出来（IO/权限）。
+pub const RECEIPT_STATUS_UNREADABLE: &str = "unreadable";
+/// 回执不是合法 JSON 对象。
+pub const RECEIPT_STATUS_INVALID_JSON: &str = "invalid_json";
+/// 每个字段都由请求显式声明，没有要推导的字段（不读回执）。
+pub const RECEIPT_STATUS_SKIPPED: &str = "skipped";
+
+/// StimulusSpec 的全部字段名（与 solution.json 的 stimulus 块同名同序）。
+pub const STIMULUS_FIELDS: [&str; 11] = [
+    "sample_rate_hz",
+    "start_hz",
+    "end_hz",
+    "seconds",
+    "level_dbfs",
+    "fade_ms",
+    "repeats",
+    "repeat_gap_seconds",
+    "pre_seconds",
+    "post_seconds",
+    "tail_s",
+];
+
+/// 一个 stimulus 字段的来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StimulusOrigin {
+    /// 请求里显式声明（永远优先：不叠加 settle、不被回执覆盖）。
+    Request,
+    /// 测量工具回执 measurement/tool-receipt.json。
+    Receipt,
+    /// 回执里没有可用值，退回分析侧缺省（原因写在 reason 里）。
+    Default,
+}
+
+impl StimulusOrigin {
+    /// 机器名（solution.json 里逐字写这个字符串）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Receipt => "receipt",
+            Self::Default => "default",
+        }
+    }
+}
+
+/// 测量工具回执的读取状态（缺省推导"为什么没成"的第一手线索）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiptStatus {
+    /// 读到了，且是 JSON 对象。
+    Read,
+    /// 文件不存在。
+    Missing,
+    /// 文件存在但读不出来。
+    Unreadable,
+    /// 不是合法 JSON 对象。
+    InvalidJson,
+    /// 没有要推导的字段，没读。
+    Skipped,
+}
+
+impl ReceiptStatus {
+    /// 机器名（solution.json 的 stimulus_source.receipt.status）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => RECEIPT_STATUS_READ,
+            Self::Missing => RECEIPT_STATUS_MISSING,
+            Self::Unreadable => RECEIPT_STATUS_UNREADABLE,
+            Self::InvalidJson => RECEIPT_STATUS_INVALID_JSON,
+            Self::Skipped => RECEIPT_STATUS_SKIPPED,
+        }
+    }
+}
+
+/// 一个 stimulus 字段的来源记录（写进 solution.json 的 stimulus_source.fields）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StimulusFieldSource {
+    /// 字段名（STIMULUS_FIELDS 之一）。
+    pub field: &'static str,
+    /// 来源。
+    pub origin: StimulusOrigin,
+    /// 人读原因：来自回执时写明取的是回执哪个键（pre_seconds 写明两条相加），
+    /// 退回缺省时写明为什么没得用（不猜、不静默）。
+    pub reason: String,
+}
+
+/// 一次 stimulus 的解析结果：有效声明 + 逐字段来源 + 人读备注。
+#[derive(Clone, Debug, PartialEq)]
+pub struct StimulusResolution {
+    /// 有效声明（分析与求解真正消费的那一份）。
+    pub spec: StimulusSpec,
+    fields: BTreeMap<&'static str, StimulusFieldSource>,
+    receipt_status: ReceiptStatus,
+    receipt_detail: Option<String>,
+    receipt_relative: String,
+    notes: Vec<String>,
+}
+
+impl StimulusResolution {
+    /// 请求里已完整声明（声明式入口）：不读回执，全部字段来源 = request。
+    pub fn declared(spec: StimulusSpec) -> Self {
+        Self::declared_with_reason(
+            spec,
+            "declared by the caller through solve_project: that entry point takes request.stimulus as the full stimulus and never consults the measurement receipt",
+        )
+    }
+
+    /// 同上，但用给定原因（"全部字段显式声明"与"声明式入口"共用一套字段记录）。
+    fn declared_with_reason(spec: StimulusSpec, reason: &str) -> Self {
+        let mut fields = BTreeMap::new();
+        for field in STIMULUS_FIELDS {
+            fields.insert(
+                field,
+                StimulusFieldSource {
+                    field,
+                    origin: StimulusOrigin::Request,
+                    reason: reason.to_string(),
+                },
+            );
+        }
+        Self {
+            spec,
+            fields,
+            receipt_status: ReceiptStatus::Skipped,
+            receipt_detail: Some(reason.to_string()),
+            receipt_relative: receipt_relative(),
+            notes: Vec::new(),
+        }
+    }
+
+    /// 某字段的来源记录（字段名不在 STIMULUS_FIELDS 里时 None）。
+    pub fn field(&self, field: &str) -> Option<&StimulusFieldSource> {
+        self.fields.get(field)
+    }
+
+    /// 某字段的来源。
+    pub fn origin(&self, field: &str) -> Option<StimulusOrigin> {
+        self.fields.get(field).map(|source| source.origin)
+    }
+
+    /// 回执的读取状态。
+    pub fn receipt_status(&self) -> ReceiptStatus {
+        self.receipt_status
+    }
+
+    /// 回执状态的说明（缺省替换时用来说明"为什么退回缺省"）。
+    pub fn receipt_detail(&self) -> Option<&str> {
+        self.receipt_detail.as_deref()
+    }
+
+    /// 回执文件在工程目录里的相对路径。
+    pub fn receipt_relative(&self) -> &str {
+        &self.receipt_relative
+    }
+
+    /// 人读备注（有字段退回缺省、或 pre_seconds 由回执推导时非空）。
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    /// solution.json 里的 stimulus_source 块（逐字段来源 + 回执状态）。
+    pub fn source_json(&self) -> Value {
+        let fields: serde_json::Map<String, Value> = self
+            .fields
+            .values()
+            .map(|source| {
+                (
+                    source.field.to_string(),
+                    json!({
+                        "origin": source.origin.as_str(),
+                        "reason": source.reason,
+                    }),
+                )
+            })
+            .collect();
+        json!({
+            "receipt": {
+                "path": self.receipt_relative,
+                "status": self.receipt_status.as_str(),
+                "detail": self.receipt_detail,
+            },
+            "fields": fields,
+        })
+    }
+}
+
+/// 回执里某个键的读取结果。
+enum ReceiptRead<T> {
+    /// 取到了（类型也对）。
+    Value(T),
+    /// 回执里没有这个键。
+    Missing,
+    /// 有这个键但类型/形状不对（原文放进说明）。
+    Invalid(String),
+}
+
+/// 回执读取结果的人读说明（= 退回缺省的原因）。
+fn receipt_reason<T>(read: &ReceiptRead<T>, pointer: &str) -> String {
+    match read {
+        ReceiptRead::Value(_) => format!("the measurement tool receipt records {pointer}"),
+        ReceiptRead::Missing => format!("the measurement tool receipt records no {pointer}"),
+        ReceiptRead::Invalid(detail) => {
+            format!("the measurement tool receipt {pointer} is unusable: {detail}")
+        }
+    }
+}
+
+/// 一个从回执直取的数值字段（字段名 / 回执里的点分路径 / 分析缺省值）。
+#[derive(Clone, Copy)]
+struct ReceiptField<T> {
+    field: &'static str,
+    pointer: &'static str,
+    default: T,
+}
+
+/// 回执文件在工程目录里的相对路径。
+fn receipt_relative() -> String {
+    format!("{PROJECT_MEASUREMENT_DIR}/{TOOL_RECEIPT_FILE}")
+}
+
+/// JSON 值的一行摘要（写进原因时截短，避免整份回执刷屏）。
+fn brief(value: &Value) -> String {
+    let text = value.to_string();
+    let limit = 120;
+    if text.chars().count() <= limit {
+        text
+    } else {
+        let mut short: String = text.chars().take(limit).collect();
+        short.push('…');
+        short
+    }
+}
+
+/// 读工程目录里的测量工具回执（只读一个小 JSON；坏掉不报错，交给调用方退回缺省）。
+fn read_tool_receipt(project_dir: &Path) -> (Option<Value>, ReceiptStatus, Option<String>) {
+    let path = project_dir
+        .join(PROJECT_MEASUREMENT_DIR)
+        .join(TOOL_RECEIPT_FILE);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let status = if error.kind() == std::io::ErrorKind::NotFound {
+                ReceiptStatus::Missing
+            } else {
+                ReceiptStatus::Unreadable
+            };
+            return (None, status, Some(error.to_string()));
+        }
+    };
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Object(object)) => (Some(Value::Object(object)), ReceiptStatus::Read, None),
+        Ok(other) => (
+            None,
+            ReceiptStatus::InvalidJson,
+            Some(format!("valid JSON but not an object: {}", brief(&other))),
+        ),
+        Err(error) => (None, ReceiptStatus::InvalidJson, Some(error.to_string())),
+    }
+}
+
+/// 回执里的一个 JSON 节点（点分路径 -> JSON pointer）。
+fn receipt_node<'a>(receipt: Option<&'a Value>, pointer: &str) -> Option<&'a Value> {
+    receipt?.pointer(&format!("/{}", pointer.replace('.', "/")))
+}
+
+/// 读回执里的一个数值（有限值才算数）。
+fn receipt_number(receipt: Option<&Value>, pointer: &str) -> ReceiptRead<f64> {
+    let Some(node) = receipt_node(receipt, pointer) else {
+        return ReceiptRead::Missing;
+    };
+    match node.as_f64() {
+        Some(value) if value.is_finite() => ReceiptRead::Value(value),
+        _ => ReceiptRead::Invalid(format!("expected a number, got {}", brief(node))),
+    }
+}
+
+/// 读回执里的一个非负整数（写成 1200.0 这种整数值浮点也认，非整数不认）。
+fn receipt_count(receipt: Option<&Value>, pointer: &str) -> ReceiptRead<u32> {
+    let Some(node) = receipt_node(receipt, pointer) else {
+        return ReceiptRead::Missing;
+    };
+    if let Some(value) = node.as_u64() {
+        return match u32::try_from(value) {
+            Ok(value) => ReceiptRead::Value(value),
+            Err(_) => ReceiptRead::Invalid(format!("{value} does not fit in u32")),
+        };
+    }
+    match node.as_f64() {
+        Some(value) if value.is_finite() && value >= 0.0 && value.fract() == 0.0 => {
+            match u32::try_from(value as u64) {
+                Ok(value) => ReceiptRead::Value(value),
+                Err(_) => ReceiptRead::Invalid(format!("{value} does not fit in u32")),
+            }
+        }
+        _ => ReceiptRead::Invalid(format!(
+            "expected a non-negative integer, got {}",
+            brief(node)
+        )),
+    }
+}
+
+/// 把一个回执直取字段落到 spec：取到了用回执，没取到退回分析缺省并记原因（不猜）。
+fn settle_value<T: Copy + std::fmt::Display>(
+    slot: &mut T,
+    descriptor: ReceiptField<T>,
+    read: ReceiptRead<T>,
+    fields: &mut BTreeMap<&'static str, StimulusFieldSource>,
+    fallback_notes: &mut Vec<String>,
+) {
+    if let ReceiptRead::Value(value) = &read {
+        *slot = *value;
+        fields.insert(
+            descriptor.field,
+            StimulusFieldSource {
+                field: descriptor.field,
+                origin: StimulusOrigin::Receipt,
+                reason: format!(
+                    "the measurement tool receipt records {} = {value}",
+                    descriptor.pointer
+                ),
+            },
+        );
+        return;
+    }
+    let reason = receipt_reason(&read, descriptor.pointer);
+    *slot = descriptor.default;
+    fields.insert(
+        descriptor.field,
+        StimulusFieldSource {
+            field: descriptor.field,
+            origin: StimulusOrigin::Default,
+            reason: reason.clone(),
+        },
+    );
+    fallback_notes.push(format!(
+        "stimulus {} = {} comes from the analysis default, not from the measurement: {reason}",
+        descriptor.field, descriptor.default
+    ));
+}
+
+/// 请求里显式给的字段永远优先（不叠加 settle、不被回执覆盖）。
+fn override_value<T: Copy>(
+    slot: &mut T,
+    field: &'static str,
+    value: Option<T>,
+    fields: &mut BTreeMap<&'static str, StimulusFieldSource>,
+) {
+    let Some(value) = value else {
+        return;
+    };
+    *slot = value;
+    fields.insert(
+        field,
+        StimulusFieldSource {
+            field,
+            origin: StimulusOrigin::Request,
+            reason: "declared explicitly in inputs.stimulus: an explicit value is never replaced by the measurement receipt and never gets the settle time added".to_string(),
+        },
+    );
+}
+
+/// 从工程目录的测量回执推导 stimulus 的缺省值（T368）。
+///
+/// 优先级（从高到低）：
+///
+/// 1. inputs.stimulus 里**显式给了**的字段：永远优先，不叠加 settle、不被回执覆盖；
+/// 2. 测量工具回执 projects/<id>/measurement/tool-receipt.json：采样率与电平取根键
+///    （sample_rate_hz / level_dbfs），扫频形状取 sweep.*（start_hz / end_hz / seconds /
+///    fade_ms / repeats / repeat_gap_seconds / post_seconds）；
+/// 3. **pre_seconds = 回执 sweep.pre_seconds + 回执 devices.settle_ms / 1000**：采集文件里扫频
+///    起点在 settle+pre（先起录、settle 之后才放扫频），只按 sweep.pre_seconds 声明会让质量门的
+///    direct_sound 检查把整段 settle 算成"扫频提前了"。2026-12-14 N150 真机实测（0.2.38）：
+///    sweep.pre_seconds=1.5 + devices.settle_ms=1200 时直声出现在声明播放起点 +1221.75 ms，
+///    质量门 E_SOLVE_QUALITY 12 条失败；同一份测量把 pre_seconds 显式声明成 2.7 后全过
+///    （重算不重测）。所以这条是**推导**而不是猜缺省；
+/// 4. 回执不存在 / 不是 JSON 对象 / 字段缺失或类型不对 → 该字段**退回分析缺省**，原因写进
+///    stimulus_source.fields.<字段>.reason 与 notes（不猜、不静默）。pre_seconds 的两半缺任一半
+///    都不走"只用 sweep.pre_seconds"的捷径：那正是上面那个坑的成因；
+/// 5. 类型对但**取值越界**（例如回执写了 12345 Hz 这种非允许采样率）不算"缺失"：推导值照原样
+///    交给分析侧的 StimulusSpec::validate（结构化失败 E_ANALYSIS_STIMULUS），不在这里悄悄夹取
+///    或换成缺省——那样会把"回执本身不对"伪装成"缺省值"。
+///
+/// 本函数只读一个小 JSON，不碰设备、不出声；回执坏掉也不返回错误（求解照旧，只是缺省值退回
+/// 分析默认并写明原因）。返回的 spec 就是分析与求解真正消费的声明。
+pub fn resolve_stimulus(input: Option<&StimulusInput>, project_dir: &Path) -> StimulusResolution {
+    let defaults = StimulusSpec::default();
+    // 每个字段都显式声明时没有可推导的东西：连回执都不读，让显式请求与回执文件解耦。
+    if let Some(input) = input {
+        if input.declares_every_field() {
+            return StimulusResolution::declared_with_reason(
+                input.to_spec(),
+                "every stimulus field is declared explicitly in inputs.stimulus: there is nothing to derive, so the measurement receipt is not consulted",
+            );
+        }
+    }
+    let (receipt, receipt_status, receipt_detail) = read_tool_receipt(project_dir);
+    let mut spec = defaults;
+    let mut fields: BTreeMap<&'static str, StimulusFieldSource> = BTreeMap::new();
+    let mut fallback_notes: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let receipt = receipt.as_ref();
+
+    // 回执根键：采集采样率、数字驱动电平。
+    settle_value(
+        &mut spec.sample_rate_hz,
+        ReceiptField {
+            field: "sample_rate_hz",
+            pointer: "sample_rate_hz",
+            default: defaults.sample_rate_hz,
+        },
+        receipt_count(receipt, "sample_rate_hz"),
+        &mut fields,
+        &mut fallback_notes,
+    );
+    settle_value(
+        &mut spec.level_dbfs,
+        ReceiptField {
+            field: "level_dbfs",
+            pointer: "level_dbfs",
+            default: defaults.level_dbfs,
+        },
+        receipt_number(receipt, "level_dbfs"),
+        &mut fields,
+        &mut fallback_notes,
+    );
+    // 回执 sweep 块：扫频形状。
+    settle_value(
+        &mut spec.start_hz,
+        ReceiptField {
+            field: "start_hz",
+            pointer: "sweep.start_hz",
+            default: defaults.start_hz,
+        },
+        receipt_number(receipt, "sweep.start_hz"),
+        &mut fields,
+        &mut fallback_notes,
+    );
+    settle_value(
+        &mut spec.end_hz,
+        ReceiptField {
+            field: "end_hz",
+            pointer: "sweep.end_hz",
+            default: defaults.end_hz,
+        },
+        receipt_number(receipt, "sweep.end_hz"),
+        &mut fields,
+        &mut fallback_notes,
+    );
+    settle_value(
+        &mut spec.seconds,
+        ReceiptField {
+            field: "seconds",
+            pointer: "sweep.seconds",
+            default: defaults.seconds,
+        },
+        receipt_number(receipt, "sweep.seconds"),
+        &mut fields,
+        &mut fallback_notes,
+    );
+    settle_value(
+        &mut spec.fade_ms,
+        ReceiptField {
+            field: "fade_ms",
+            pointer: "sweep.fade_ms",
+            default: defaults.fade_ms,
+        },
+        receipt_number(receipt, "sweep.fade_ms"),
+        &mut fields,
+        &mut fallback_notes,
+    );
+    settle_value(
+        &mut spec.repeats,
+        ReceiptField {
+            field: "repeats",
+            pointer: "sweep.repeats",
+            default: defaults.repeats,
+        },
+        receipt_count(receipt, "sweep.repeats"),
+        &mut fields,
+        &mut fallback_notes,
+    );
+    settle_value(
+        &mut spec.repeat_gap_seconds,
+        ReceiptField {
+            field: "repeat_gap_seconds",
+            pointer: "sweep.repeat_gap_seconds",
+            default: defaults.repeat_gap_seconds,
+        },
+        receipt_number(receipt, "sweep.repeat_gap_seconds"),
+        &mut fields,
+        &mut fallback_notes,
+    );
+    settle_value(
+        &mut spec.post_seconds,
+        ReceiptField {
+            field: "post_seconds",
+            pointer: "sweep.post_seconds",
+            default: defaults.post_seconds,
+        },
+        receipt_number(receipt, "sweep.post_seconds"),
+        &mut fields,
+        &mut fallback_notes,
+    );
+
+    // pre_seconds 不是单一回执键：扫频起点 = settle + pre（见函数文档第 3 条）。
+    // 请求显式给了就不推导（显式值不叠加 settle），由下面的覆盖统一写来源。
+    if input.and_then(|input| input.pre_seconds).is_none() {
+        let pre_read = receipt_number(receipt, "sweep.pre_seconds");
+        let settle_read = receipt_count(receipt, "devices.settle_ms");
+        match (&pre_read, &settle_read) {
+            (ReceiptRead::Value(pre_seconds), ReceiptRead::Value(settle_ms)) => {
+                // 按 1 µs 取整：1.5 + 1200/1000 在 f64 里是 2.6999999999999997 / 2.7000000000000002
+                // 这类噪声，直接写进产物会让 solution.json 的 pre_seconds 变成 2.7000000000000002
+                // （settle 只到 ms 精度，µs 取整不损失任何真实信息）。
+                let derived = ((*pre_seconds + f64::from(*settle_ms) / 1000.0) * 1_000_000.0)
+                    .round()
+                    / 1_000_000.0;
+                spec.pre_seconds = derived;
+                fields.insert(
+                    "pre_seconds",
+                    StimulusFieldSource {
+                        field: "pre_seconds",
+                        origin: StimulusOrigin::Receipt,
+                        reason: format!(
+                            "sweep.pre_seconds {pre_seconds} + devices.settle_ms {settle_ms}/1000 = {derived}: the capture starts at settle + pre, not at pre"
+                        ),
+                    },
+                );
+                notes.push(format!(
+                    "stimulus pre_seconds = {derived} is derived from the measurement tool receipt (sweep.pre_seconds {pre_seconds} + devices.settle_ms {settle_ms}/1000), not from the {} s analysis default",
+                    defaults.pre_seconds
+                ));
+            }
+            _ => {
+                let mut causes: Vec<String> = Vec::new();
+                if !matches!(&pre_read, ReceiptRead::Value(_)) {
+                    causes.push(receipt_reason(&pre_read, "sweep.pre_seconds"));
+                }
+                if !matches!(&settle_read, ReceiptRead::Value(_)) {
+                    causes.push(receipt_reason(&settle_read, "devices.settle_ms"));
+                }
+                let reason = format!(
+                    "pre_seconds = sweep.pre_seconds + devices.settle_ms/1000 and cannot be derived ({}): the {} s analysis default is used instead of guessing, because sweep.pre_seconds alone would under-declare the playback start by the whole settle time",
+                    causes.join("; "),
+                    defaults.pre_seconds
+                );
+                spec.pre_seconds = defaults.pre_seconds;
+                fields.insert(
+                    "pre_seconds",
+                    StimulusFieldSource {
+                        field: "pre_seconds",
+                        origin: StimulusOrigin::Default,
+                        reason: reason.clone(),
+                    },
+                );
+                fallback_notes.push(format!(
+                    "stimulus pre_seconds = {} comes from the analysis default, not from the measurement: {reason}",
+                    defaults.pre_seconds
+                ));
+            }
+        }
+    }
+
+    // tail_s 回执不记录（反卷积尾部是分析侧参数）：恒取分析缺省，字段记录照样写清楚。
+    spec.tail_s = defaults.tail_s;
+    fields.insert(
+        "tail_s",
+        StimulusFieldSource {
+            field: "tail_s",
+            origin: StimulusOrigin::Default,
+            reason: "the measurement tool receipt records no deconvolution tail: tail_s is an analysis-side parameter and always comes from the analysis default".to_string(),
+        },
+    );
+
+    // 显式声明最后覆盖（永远优先）。
+    if let Some(input) = input {
+        override_value(
+            &mut spec.sample_rate_hz,
+            "sample_rate_hz",
+            input.sample_rate_hz,
+            &mut fields,
+        );
+        override_value(&mut spec.start_hz, "start_hz", input.start_hz, &mut fields);
+        override_value(&mut spec.end_hz, "end_hz", input.end_hz, &mut fields);
+        override_value(&mut spec.seconds, "seconds", input.seconds, &mut fields);
+        override_value(
+            &mut spec.level_dbfs,
+            "level_dbfs",
+            input.level_dbfs,
+            &mut fields,
+        );
+        override_value(&mut spec.fade_ms, "fade_ms", input.fade_ms, &mut fields);
+        override_value(&mut spec.repeats, "repeats", input.repeats, &mut fields);
+        override_value(
+            &mut spec.repeat_gap_seconds,
+            "repeat_gap_seconds",
+            input.repeat_gap_seconds,
+            &mut fields,
+        );
+        override_value(
+            &mut spec.pre_seconds,
+            "pre_seconds",
+            input.pre_seconds,
+            &mut fields,
+        );
+        override_value(
+            &mut spec.post_seconds,
+            "post_seconds",
+            input.post_seconds,
+            &mut fields,
+        );
+        override_value(&mut spec.tail_s, "tail_s", input.tail_s, &mut fields);
+    }
+
+    // 回执不可用：只写一条总结（逐字段原因在 stimulus_source.fields 里），不把 notes 刷满。
+    match receipt_status {
+        ReceiptStatus::Read => notes.extend(fallback_notes),
+        other => {
+            let mut kept: Vec<&str> = fields
+                .values()
+                .filter(|source| source.origin == StimulusOrigin::Default)
+                .map(|source| source.field)
+                .collect();
+            kept.sort_unstable();
+            notes.push(format!(
+                "every stimulus field that inputs.stimulus does not declare falls back to the analysis defaults, not to the measurement: {} is {} ({}) so {:?} could not be derived (the per-field reason is in stimulus_source.fields)",
+                receipt_relative(),
+                other.as_str(),
+                receipt_detail.as_deref().unwrap_or("no detail"),
+                kept
+            ));
+        }
+    }
+
+    StimulusResolution {
+        spec,
+        fields,
+        receipt_status,
+        receipt_detail,
+        receipt_relative: receipt_relative(),
+        notes,
     }
 }
 
@@ -1251,11 +1928,14 @@ fn stimulus_json(spec: &StimulusSpec) -> Value {
 // 主流水线：validate -> quality_check -> solve_g -> compile -> bundle
 // ---------------------------------------------------------------------------
 
-/// 求解一个工程：测量 + 按组目标曲线 -> solution.json + plan/plan.bin + manifest 封存。
+/// 求解一个工程（声明式入口）：request.stimulus 就是本次测量的完整声明。
 ///
-/// 调用方（未来的 REST/backend）负责提供当前布局派生出的组
+/// 调用方（REST/backend）负责提供当前布局派生出的组
 /// （crate::calibration::targets::groups_from_state）；本函数只做"布局 -> 组 -> 曲线"的
 /// 分配与求解，不读 daemon 状态、不开设备、不出声。
+///
+/// 这个入口**不读**测量回执：SolveRequest 里的 stimulus 是调用方给的声明。需要"缺省字段从
+/// 回执推导"的 job 路径走 solve_project_with_stimulus（T368）。
 ///
 /// 幂等：同输入（同测量字节、同曲线、同 stimulus/block_size/channels）反复调用得到逐字节
 /// 相同的 plan.bin 与 solution.json。
@@ -1263,6 +1943,29 @@ pub fn solve_project(
     project_dir: &Path,
     request: &SolveRequest,
     derivation: &GroupsDerivation,
+) -> Result<SolveOutcome, SolveError> {
+    solve_project_with_stimulus(
+        project_dir,
+        request,
+        derivation,
+        &StimulusResolution::declared(request.stimulus),
+    )
+}
+
+/// 求解一个工程（job 入口）：stimulus 的缺省值由调用方按测量回执解析好后传进来。
+///
+/// 为什么多这一层：请求里没给的 stimulus 字段必须从 projects/<id>/measurement/tool-receipt.json
+/// 推导（尤其是 pre_seconds = 回执 sweep.pre_seconds + devices.settle_ms/1000，见
+/// resolve_stimulus），而 SolveRequest 里的 stimulus 是"请求 + 分析缺省"的合成值，分不出
+/// "显式写 1.5"与"缺省 1.5"这两种情况——所以要带上逐字段来源（StimulusResolution），一起
+/// 记进 solution.json 的 inputs.stimulus / stimulus_source / notes。
+///
+/// 幂等性同 solve_project：回执字节也是输入之一（同回执 + 同请求 -> 逐字节相同的产物）。
+pub fn solve_project_with_stimulus(
+    project_dir: &Path,
+    request: &SolveRequest,
+    derivation: &GroupsDerivation,
+    stimulus: &StimulusResolution,
 ) -> Result<SolveOutcome, SolveError> {
     // ---- validate ----
     if !is_valid_project_id(&request.project) {
@@ -1301,7 +2004,7 @@ pub fn solve_project(
 
     // ---- quality_check：与第 2 步同一条分析函数；质量门不过就失败，不硬算 ----
     let analysis_request = AnalysisRequest {
-        stimulus: request.stimulus,
+        stimulus: stimulus.spec,
         thresholds: QualityThresholds::default(),
         channels: None,
     };
@@ -1351,7 +2054,7 @@ pub fn solve_project(
     }
 
     // ---- solve_g：读 IR -> 幅度曲线 -> 按组取曲线 -> PEQ fit ----
-    let sample_rate_hz = request.stimulus.sample_rate_hz;
+    let sample_rate_hz = stimulus.spec.sample_rate_hz;
     let mut measured: BTreeMap<u16, MeasuredCurve> = BTreeMap::new();
     let mut ir_entries: Vec<Value> = Vec::with_capacity(analysis.irs.len());
     for ir in &analysis.irs {
@@ -1599,6 +2302,17 @@ pub fn solve_project(
         })
         .collect();
     let budget = &admission.budget;
+    // 求解说明 + stimulus 的逐字段来源备注：缺省值被替换/退回的原因必须能从产物里看出来
+    // （T368：pre_seconds 是否叠加了 settle、为什么叠加，都在这里）。
+    let mut solution_notes: Vec<Value> = vec![
+        json!("the solve step reads the project measurement + analysis outputs and the per-group user target curves; it opens no device, plays nothing and applies nothing"),
+        json!("the analysis quality gate runs again inside this step (same function as the analysis step): a failing gate is a structured failure and nothing is fitted"),
+        json!("the plan is written to <project>/plan/plan.bin and sealed by <project>/manifest.sha256 together with <project>/solution/solution.json; the job's own artifacts directory does not get a second copy (one plan, one path: apply reads <project>/plan/plan.bin)"),
+        json!("solution.json carries no wall-clock timestamp, so the same inputs produce byte-identical plan.bin and solution.json (reproducible sha256)"),
+        json!("require_design_quality is declared false: the measure-only chain has no T63 design-scope quality report yet; the analysis quality gate stands in for it"),
+        json!("inputs.stimulus is the effective declaration: the fields inputs.stimulus did not set were derived from the measurement tool receipt, and stimulus_source.fields records where every field came from (explicit request, measurement receipt, or the analysis default with its reason)"),
+    ];
+    solution_notes.extend(stimulus.notes().iter().map(|note| json!(note)));
     let solution = json!({
         "schema": SOLUTION_SCHEMA,
         "kind": JOB_KIND_CALIBRATION_SOLVE,
@@ -1611,10 +2325,11 @@ pub fn solve_project(
         "inputs": {
             "project": request.project,
             "group_curves": request.group_curves,
-            "stimulus": stimulus_json(&request.stimulus),
+            "stimulus": stimulus_json(&stimulus.spec),
             "block_size": request.block_size,
             "channels": plan_channels,
         },
+        "stimulus_source": stimulus.source_json(),
         "measurement": {
             "index": format!("{PROJECT_MEASUREMENT_DIR}/{PROJECT_MEASUREMENT_INDEX}"),
             "index_sha256": sha256_hex(&measurement_index_bytes),
@@ -1675,13 +2390,7 @@ pub fn solve_project(
             "warnings": fit_warnings,
         },
         "not_applied": true,
-        "notes": [
-            "the solve step reads the project measurement + analysis outputs and the per-group user target curves; it opens no device, plays nothing and applies nothing",
-            "the analysis quality gate runs again inside this step (same function as the analysis step): a failing gate is a structured failure and nothing is fitted",
-            "the plan is written to <project>/plan/plan.bin and sealed by <project>/manifest.sha256 together with <project>/solution/solution.json; the job's own artifacts directory does not get a second copy (one plan, one path: apply reads <project>/plan/plan.bin)",
-            "solution.json carries no wall-clock timestamp, so the same inputs produce byte-identical plan.bin and solution.json (reproducible sha256)",
-            "require_design_quality is declared false: the measure-only chain has no T63 design-scope quality report yet; the analysis quality gate stands in for it",
-        ],
+        "notes": solution_notes,
     });
     let solution_bytes = serde_json::to_vec_pretty(&solution).map_err(|error| {
         SolveError::new(
@@ -1740,11 +2449,253 @@ pub fn solve_project(
         channels,
     })
 }
-
 /// 工程目录内的相对路径（'/' 分隔）；不在工程内时退回原路径（只用于报告，不用于读文件）。
 fn relative_to(project_dir: &Path, path: &Path) -> String {
     match path.strip_prefix(project_dir) {
         Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
         Err(_) => path.to_string_lossy().replace('\\', "/"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 单测：stimulus 缺省从测量回执推导（T368）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_project(tag: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "khaen-solve-stimulus-{}-{tag}-{unique}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(path.join(PROJECT_MEASUREMENT_DIR)).expect("temp project dir");
+        path
+    }
+
+    /// 与 2026-12-14 N150 真机实测（0.2.38）的 tool-receipt.json 同形：worker 自报
+    /// sweep.pre_seconds=1.5、devices.settle_ms=1200（采集里扫频起点 = settle + pre = 2.7 s）。
+    fn device_receipt() -> Value {
+        json!({
+            "schema": "khaen-measure-tool-receipt/v1",
+            "sample_rate_hz": 48_000,
+            "level_dbfs": -30.0,
+            "devices": { "playback": "hw:1,0", "capture": "hw:2,0", "settle_ms": 1_200 },
+            "sweep": {
+                "start_hz": 20.0,
+                "end_hz": 20_000.0,
+                "seconds": 5.0,
+                "fade_ms": 10.0,
+                "repeats": 3,
+                "repeat_gap_seconds": 0.5,
+                "pre_seconds": 1.5,
+                "post_seconds": 1.5,
+            },
+        })
+    }
+
+    fn write_receipt(project_dir: &Path, receipt: &Value) {
+        let path = project_dir
+            .join(PROJECT_MEASUREMENT_DIR)
+            .join(TOOL_RECEIPT_FILE);
+        fs::write(
+            &path,
+            serde_json::to_vec_pretty(receipt).expect("receipt json"),
+        )
+        .expect("write tool receipt");
+    }
+
+    fn assert_close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 1e-12,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    /// 回执 pre 1.5 + settle 1200 -> 推导出的 pre_seconds = 2.7；其它字段与回执一致。
+    #[test]
+    fn pre_seconds_is_derived_from_the_receipt_sweep_plus_the_device_settle() {
+        let project = temp_project("derive");
+        write_receipt(&project, &device_receipt());
+
+        let resolution = resolve_stimulus(None, &project);
+
+        assert_eq!(resolution.receipt_status(), ReceiptStatus::Read);
+        // 核心：pre = 回执 sweep.pre_seconds 1.5 + devices.settle_ms 1200/1000 = 2.7
+        assert_close(resolution.spec.pre_seconds, 2.7);
+        // 其余字段跟着回执（不是分析缺省）。
+        assert_eq!(resolution.spec.sample_rate_hz, 48_000);
+        assert_close(resolution.spec.level_dbfs, -30.0);
+        assert_close(resolution.spec.start_hz, 20.0);
+        assert_close(resolution.spec.end_hz, 20_000.0);
+        assert_close(resolution.spec.seconds, 5.0);
+        assert_close(resolution.spec.fade_ms, 10.0);
+        assert_eq!(resolution.spec.repeats, 3);
+        assert_close(resolution.spec.repeat_gap_seconds, 0.5);
+        assert_close(resolution.spec.post_seconds, 1.5);
+        // 来源与原因可诊断（= solution.json 的 stimulus_source）。
+        assert_eq!(
+            resolution.origin("pre_seconds"),
+            Some(StimulusOrigin::Receipt)
+        );
+        let reason = &resolution.field("pre_seconds").expect("pre field").reason;
+        assert!(reason.contains("devices.settle_ms 1200"), "{reason}");
+        assert_eq!(
+            resolution.source_json()["fields"]["pre_seconds"]["origin"].as_str(),
+            Some("receipt")
+        );
+        // notes 写明"从回执推导"，读者不用猜 2.7 是哪儿来的。
+        assert!(
+            resolution
+                .notes()
+                .iter()
+                .any(|note| note.contains("pre_seconds = 2.7")
+                    && note.contains("devices.settle_ms 1200")),
+            "{:?}",
+            resolution.notes()
+        );
+    }
+
+    /// 请求显式给 pre_seconds 1.5 -> 结果用 1.5（显式优先），settle 不再叠加。
+    #[test]
+    fn explicit_pre_seconds_wins_and_gets_no_settle_added() {
+        let project = temp_project("explicit");
+        write_receipt(&project, &device_receipt());
+        let input = StimulusInput {
+            pre_seconds: Some(1.5),
+            ..StimulusInput::default()
+        };
+
+        let resolution = resolve_stimulus(Some(&input), &project);
+
+        // 显式 1.5 就是 1.5：没有 +1.2，也没有被回执的 2.7 覆盖。
+        assert_close(resolution.spec.pre_seconds, 1.5);
+        assert_eq!(
+            resolution.origin("pre_seconds"),
+            Some(StimulusOrigin::Request)
+        );
+        // 其余没给的字段照样来自回执（逐字段兜底，不是整份放弃推导）。
+        assert_eq!(resolution.spec.repeats, 3);
+        assert_close(resolution.spec.seconds, 5.0);
+        // 没有任何"退回缺省"的字段 -> 没有备注噪声。
+        assert!(resolution.notes().is_empty(), "{:?}", resolution.notes());
+    }
+
+    /// 回执缺失 / 坏 JSON -> 退回现有缺省，并把"来自缺省 + 原因"写进 notes 与字段记录（不静默）。
+    #[test]
+    fn missing_or_broken_receipt_falls_back_to_defaults_and_says_why() {
+        let defaults = StimulusSpec::default();
+
+        // (a) 回执文件不存在。
+        let missing = temp_project("missing");
+        let resolution = resolve_stimulus(None, &missing);
+        assert_eq!(resolution.receipt_status(), ReceiptStatus::Missing);
+        assert_eq!(resolution.spec, defaults);
+        assert_eq!(
+            resolution.origin("pre_seconds"),
+            Some(StimulusOrigin::Default)
+        );
+        let note = resolution
+            .notes()
+            .first()
+            .expect("a note explaining the fallback");
+        assert!(note.contains("analysis defaults"), "{note}");
+        assert!(note.contains("missing"), "{note}");
+        assert!(note.contains("measurement/tool-receipt.json"), "{note}");
+        let reason = &resolution.field("pre_seconds").expect("pre field").reason;
+        assert!(reason.contains("records no sweep.pre_seconds"), "{reason}");
+        assert!(reason.contains("settle_ms"), "{reason}");
+
+        // (b) 回执是坏 JSON：同样是"退回缺省 + 说出为什么"，不是静默，也不是错误。
+        let broken = temp_project("broken");
+        fs::write(
+            broken.join(PROJECT_MEASUREMENT_DIR).join(TOOL_RECEIPT_FILE),
+            br#"{"sweep": ["#,
+        )
+        .expect("write broken receipt");
+        let resolution = resolve_stimulus(None, &broken);
+        assert_eq!(resolution.receipt_status(), ReceiptStatus::InvalidJson);
+        assert_eq!(resolution.spec, defaults);
+        let note = resolution
+            .notes()
+            .first()
+            .expect("a note explaining the fallback");
+        assert!(note.contains("invalid_json"), "{note}");
+        assert!(!resolution.receipt_detail().unwrap_or_default().is_empty());
+    }
+
+    /// 回执有 sweep.pre_seconds 但少了 devices.settle_ms：不猜（不用 1.5 顶 2.7），退回缺省并说明。
+    #[test]
+    fn a_receipt_without_settle_ms_does_not_guess_pre_seconds() {
+        let project = temp_project("no-settle");
+        let mut receipt = device_receipt();
+        receipt["devices"]
+            .as_object_mut()
+            .expect("devices block")
+            .remove("settle_ms");
+        write_receipt(&project, &receipt);
+
+        let resolution = resolve_stimulus(None, &project);
+
+        // 只用 sweep.pre_seconds 会少算整段 settle（正是 T368 那个坑）：退回分析缺省。
+        assert_close(
+            resolution.spec.pre_seconds,
+            StimulusSpec::default().pre_seconds,
+        );
+        assert_eq!(
+            resolution.origin("pre_seconds"),
+            Some(StimulusOrigin::Default)
+        );
+        let reason = &resolution.field("pre_seconds").expect("pre field").reason;
+        assert!(reason.contains("devices.settle_ms"), "{reason}");
+        assert!(reason.contains("under-declare"), "{reason}");
+        assert!(
+            resolution
+                .notes()
+                .iter()
+                .any(|note| note.contains("pre_seconds") && note.contains("devices.settle_ms")),
+            "{:?}",
+            resolution.notes()
+        );
+        // 其它字段仍然来自回执（逐字段兜底）。
+        assert_close(resolution.spec.seconds, 5.0);
+        assert_eq!(resolution.spec.repeats, 3);
+    }
+
+    /// 11 个字段全部显式声明 -> 连回执都不读（显式请求与回执文件解耦）。
+    #[test]
+    fn a_full_explicit_stimulus_does_not_read_the_receipt() {
+        let project = temp_project("full");
+        fs::write(
+            project
+                .join(PROJECT_MEASUREMENT_DIR)
+                .join(TOOL_RECEIPT_FILE),
+            b"not json",
+        )
+        .expect("write broken receipt");
+        let input = StimulusInput {
+            sample_rate_hz: Some(48_000),
+            start_hz: Some(20.0),
+            end_hz: Some(20_000.0),
+            seconds: Some(5.0),
+            level_dbfs: Some(-30.0),
+            fade_ms: Some(10.0),
+            repeats: Some(3),
+            repeat_gap_seconds: Some(0.5),
+            pre_seconds: Some(2.7),
+            post_seconds: Some(1.5),
+            tail_s: Some(0.9),
+        };
+
+        let resolution = resolve_stimulus(Some(&input), &project);
+
+        assert_eq!(resolution.receipt_status(), ReceiptStatus::Skipped);
+        assert_eq!(resolution.spec, input.to_spec());
+        assert!(resolution.notes().is_empty(), "{:?}", resolution.notes());
     }
 }
