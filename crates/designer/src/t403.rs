@@ -1,0 +1,919 @@
+//! T403 离线设计核：实测 IR + 幅度目标 → 因果混合相位校正 FIR（参考实现）。
+//!
+//! 背景：T403（每输出声道混合相位 FIR 校准）需要把「测量 IR → 复频响 → 与目标配平 → 因果 FIR
+//! （含质量门/预测残差）」做成可复用设计核，而不是一次性 CLI。本模块从 `examples/t403_design.rs`
+//! 收敛出的库 API；当前实现复用 `crate::corrected`（OBSOLETE 参考实现，见 docs/OBSOLETE.md），
+//! **尚未接入生产计划 / ABI v4**，也不做任何设备 I/O。
+//!
+//! 语义（与 `HANDOFF/20261216-khaen-t403a-design-kernel/REPORT.md` 一致）：
+//! - `H_m`：测量 IR 去对齐峰延迟 + `smooth_oct`（默认 1/3）oct 复数平滑后的复频响；幅度目标 `T`
+//!   按 log-f 线性插值并在 1 kHz 归零。
+//! - 校正目标（`phase_ref=delay_removed`）：`C_ex = clip(T/|H_m|, -cut..+boost)·e^{j·phase_ex}`；
+//!   FIR 总相位 `phase_ex - ωD`；预测输出 `H_m·H_fir ≈ T·e^{-jωD}`。
+//! - `PhasePolicy::Zero`：`phase_ex = -arg H_m`（全带零相位/线性相位输出）。因果要求
+//!   `D ≥ 带内最大超额群延迟`；否则 `corrected::design` 返回 `E_FIR_NONCAUSAL`。
+//! - `PhasePolicy::Budget { frac, frac_lo }`：把相位修正限制在 D 的因果预算内。逐段取 `-arg H_m`
+//!   弦斜率 `g_adj`，带内 `gd_c = min(g_adj, D·frac·0.97)`（`f < 500 Hz` 用 `frac_lo`），`phase_ex`
+//!   按 `gd_c` 积分并以 `band_hi` 为锚归零；于是 FIR 分段 GD = `D-gd_c ≥ 0.03D`，构造上因果；
+//!   `g_adj > D` 的尖峰不被提前，其未修正群延迟累积为低/中频输出相位残差（高带仍线性相位）。
+//! - `eval_smooth_oct`：预测残差用另一平滑宽度的实测频响评估（如设计 1/1 oct、评估 1/3 oct），
+//!   防止把「只修宽趋势」误读成「房间细节修平」。
+//!
+//! 质量门的两种口径（不要混）：
+//! - `corrected::design` 的 1 dB/5°/0.5 dB 门检验 FIR 对目标 `C` 的拟合（`C` 已按 boost/cut/band_cap 封顶）；
+//! - `predicted` 是 `H_m_eval·H_fir` 对原始目标 `T` 的残差（同样对齐 `-ωD`）。
+//!   ch7 这类目标错位通道可出现 `accepted=true` 但 `predicted` 幅度残差 20 dB。
+
+use std::f64::consts::PI;
+use std::fmt;
+
+use crate::corrected::{design, CorrectedSpec};
+use crate::report::fft_in_place;
+use crate::targets::{import_json_bytes, ImportOptions};
+
+/// T403 原型固定 48 kHz。
+pub const FS_48K: f64 = 48_000.0;
+/// 目标/频响 log 网格点数（20 Hz–20 kHz，约 48 点/oct）。
+pub const GRID_POINTS: usize = 480;
+/// budget 策略给因果 GD 检查留的相对余量（数值差分误差）。
+pub const PHASE_BUDGET_SAFETY: f64 = 0.03;
+const MIN_SMOOTH_OCT: f64 = 0.05;
+const MAX_SMOOTH_OCT: f64 = 2.0;
+const LOW_BAND_SPLIT_HZ: f64 = 500.0;
+const MIN_TAPS: usize = 8;
+const MAX_TAPS: usize = 16_384;
+const MAX_DELAY_MS: f64 = 200.0;
+const GRID_LO_HZ: f64 = 20.0;
+const GRID_HI_HZ: f64 = 20_000.0;
+
+/// 相位目标族（T403a 的三种实验路线里，`Zero` 与 `Budget` 已在本模块实现；最小相位未实现）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PhasePolicy {
+    /// 全带零相位（输出线性相位 `T·e^{-jωD}`）；因果要求 D ≥ 带内最大超额群延迟。
+    Zero,
+    /// 相位修正限制在 D 的因果预算内；`frac` 为高带预算比例，`frac_lo` 为 <500 Hz 的预算比例（None=同 frac）。
+    Budget { frac: f64, frac_lo: Option<f64> },
+}
+
+impl PhasePolicy {
+    /// 是否 budget 策略。
+    pub fn is_budget(&self) -> bool {
+        matches!(self, Self::Budget { .. })
+    }
+    /// 输出标签：`zero` / `budget`。
+    pub fn label(&self) -> &'static str {
+        if self.is_budget() {
+            "budget"
+        } else {
+            "zero"
+        }
+    }
+}
+
+/// 幅度目标点：`freq_hz`（Hz，正、递增）与 `mag_db`（dB，相对 1 kHz 的归零由本模块完成）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TargetPoint {
+    /// 频率（Hz）。
+    pub freq_hz: f64,
+    /// 目标幅度（dB）。
+    pub mag_db: f64,
+}
+
+impl TargetPoint {
+    /// 构造目标点。
+    pub fn new(freq_hz: f64, mag_db: f64) -> Self {
+        Self { freq_hz, mag_db }
+    }
+}
+
+/// T403 设计参数。
+#[derive(Clone, Debug, PartialEq)]
+pub struct T403Spec {
+    /// 采样率（目前只支持 48000）。
+    pub fs: f64,
+    /// FIR taps（8..=16384；corrected 上限）。
+    pub taps: usize,
+    /// 校正带 `[lo, hi]`（Hz；20..=20000 且 lo<hi）。
+    pub band_hz: [f64; 2],
+    /// 声明延迟 D（samples；0..=200 ms）。
+    pub delay_samples: u32,
+    /// 设计平滑宽度（oct；默认 1/3；0.05..=2）。
+    pub smooth_oct: f64,
+    /// 预测评估平滑宽度（oct；默认同 `smooth_oct`）。
+    pub eval_smooth_oct: f64,
+    /// 幅度提升上限（dB）。
+    pub boost_db: f64,
+    /// 幅度衰减上限（dB）。
+    pub cut_db: f64,
+    /// 额外带限幅 `(lo_hz, hi_hz, cap_db)`（例如 45–180 Hz ±3 dB）。
+    pub band_cap: Option<(f64, f64, f64)>,
+    /// 相位策略。
+    pub phase_policy: PhasePolicy,
+    /// corrected 质量门 `(max_mag_db, max_phase_deg, rms_db)`；None 用默认 1/5/0.5。
+    pub limits: Option<(f64, f64, f64)>,
+}
+
+impl Default for T403Spec {
+    fn default() -> Self {
+        Self {
+            fs: FS_48K,
+            taps: 4096,
+            band_hz: [200.0, 16_000.0],
+            delay_samples: 576,
+            smooth_oct: 1.0 / 3.0,
+            eval_smooth_oct: 1.0 / 3.0,
+            boost_db: 6.0,
+            cut_db: 12.0,
+            band_cap: None,
+            phase_policy: PhasePolicy::Zero,
+            limits: None,
+        }
+    }
+}
+
+impl T403Spec {
+    /// 最小构造：taps、校正带、延迟；其余用默认值（1/3 oct 平滑、+6/−12 dB、Zero）。
+    pub fn new(taps: usize, band_hz: [f64; 2], delay_samples: u32) -> Self {
+        Self {
+            taps,
+            band_hz,
+            delay_samples,
+            ..Self::default()
+        }
+    }
+
+    /// 设置设计/评估平滑宽度。
+    pub fn with_smoothing(mut self, design_oct: f64, eval_oct: f64) -> Self {
+        self.smooth_oct = design_oct;
+        self.eval_smooth_oct = eval_oct;
+        self
+    }
+
+    /// 设置 budget 相位策略（`frac_lo=None` 表示 <500 Hz 与高带同比例）。
+    pub fn with_budget(mut self, frac: f64, frac_lo: Option<f64>) -> Self {
+        self.phase_policy = PhasePolicy::Budget { frac, frac_lo };
+        self
+    }
+
+    /// 校验参数（`design_t403` 入口会再次调用）。
+    pub fn validate(&self) -> Result<(), T403Error> {
+        let bad = |m: &str| Err(T403Error::InvalidSpec(m.to_string()));
+        if (self.fs - FS_48K).abs() > 1e-9 {
+            return bad("fs 目前只支持 48000 Hz");
+        }
+        if self.taps < MIN_TAPS || self.taps > MAX_TAPS {
+            return bad("taps 超出 8..=16384");
+        }
+        let [lo, hi] = self.band_hz;
+        if !(GRID_LO_HZ..=GRID_HI_HZ).contains(&lo)
+            || !(GRID_LO_HZ..=GRID_HI_HZ).contains(&hi)
+            || lo >= hi
+        {
+            return bad("band 必须在 20..=20000 且 lo < hi");
+        }
+        let delay_ms = self.delay_samples as f64 / self.fs * 1000.0;
+        if delay_ms > MAX_DELAY_MS {
+            return bad("delay 超过 200 ms 上限");
+        }
+        for (name, v) in [
+            ("smooth_oct", self.smooth_oct),
+            ("eval_smooth_oct", self.eval_smooth_oct),
+        ] {
+            if !v.is_finite() || !(MIN_SMOOTH_OCT..=MAX_SMOOTH_OCT).contains(&v) {
+                return Err(T403Error::InvalidSpec(format!("{name} 必须在 0.05..=2")));
+            }
+        }
+        if !self.boost_db.is_finite() || self.boost_db <= 0.0 || self.boost_db > 60.0 {
+            return bad("boost_db 必须在 (0, 60]");
+        }
+        if !self.cut_db.is_finite() || self.cut_db <= 0.0 || self.cut_db > 60.0 {
+            return bad("cut_db 必须在 (0, 60]");
+        }
+        if let Some((a, b, c)) = self.band_cap {
+            if !a.is_finite() || !b.is_finite() || !c.is_finite() || a >= b || c < 0.0 {
+                return bad("band_cap 需要有限 lo<hi 且 cap_db>=0");
+            }
+        }
+        if let Some((m, p, r)) = self.limits {
+            if !m.is_finite()
+                || !p.is_finite()
+                || !r.is_finite()
+                || m <= 0.0
+                || p <= 0.0
+                || r <= 0.0
+            {
+                return bad("limits 需要有限正数");
+            }
+        }
+        match self.phase_policy {
+            PhasePolicy::Zero => {}
+            PhasePolicy::Budget { frac, frac_lo } => {
+                if !frac.is_finite() || !(0.0..=1.0).contains(&frac) {
+                    return bad("budget frac 必须在 0..=1");
+                }
+                if let Some(f) = frac_lo {
+                    if !f.is_finite() || !(0.0..=1.0).contains(&f) {
+                        return bad("budget frac_lo 必须在 0..=1");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// T403 设计错误（带阶段与错误码，可直接映射到离线工具 JSON）。
+#[derive(Clone, Debug, PartialEq)]
+pub enum T403Error {
+    /// 参数非法。
+    InvalidSpec(String),
+    /// 目标点非法（过少/非递增/非有限）。
+    InvalidTarget(String),
+    /// 目标 JSON 导入失败（T11 错误码）。
+    TargetImport { code: String, message: String },
+    /// 设计失败（corrected 错误码，如 `E_FIR_NONCAUSAL`）。
+    Design { code: String, message: String },
+}
+
+impl T403Error {
+    /// 阶段标签：`spec` / `target` / `target_import` / `design`。
+    pub fn stage(&self) -> &'static str {
+        match self {
+            Self::InvalidSpec(_) => "spec",
+            Self::InvalidTarget(_) => "target",
+            Self::TargetImport { .. } => "target_import",
+            Self::Design { .. } => "design",
+        }
+    }
+    /// 错误码。
+    pub fn code(&self) -> &str {
+        match self {
+            Self::InvalidSpec(_) => "E_T403_SPEC",
+            Self::InvalidTarget(_) => "E_T403_TARGET",
+            Self::TargetImport { code, .. } | Self::Design { code, .. } => code,
+        }
+    }
+    /// 人类可读说明。
+    pub fn message(&self) -> &str {
+        match self {
+            Self::InvalidSpec(m) | Self::InvalidTarget(m) => m,
+            Self::TargetImport { message, .. } | Self::Design { message, .. } => message,
+        }
+    }
+}
+
+impl fmt::Display for T403Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code(), self.message())
+    }
+}
+
+impl std::error::Error for T403Error {}
+
+/// budget 策略统计（仅 `PhasePolicy::Budget` 时存在）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct BudgetStats {
+    /// 高带（≥500 Hz）D 预算（samples）。
+    pub budget_hi_samples: f64,
+    /// 低带（<500 Hz）D 预算（samples）。
+    pub budget_lo_samples: f64,
+    /// 高带预算比例。
+    pub frac_hi: f64,
+    /// 低带预算比例。
+    pub frac_lo: f64,
+    /// 被限幅的带内段数。
+    pub clamped_points: usize,
+    /// 最大未修正群延迟（samples）。
+    pub max_uncorrected_gd_samples: f64,
+    /// FIR 目标的最小分段 GD（samples；构造上 ≥ 0.03·D）。
+    pub min_fir_gd_samples: f64,
+}
+
+/// 逐频点预测残差（`H_m_eval·H_fir` vs `T·e^{-jωD}`）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PredictedPoint {
+    /// 频率（Hz）。
+    pub freq_hz: f64,
+    /// 幅度误差（dB，输出/目标）。
+    pub mag_err_db: f64,
+    /// 相位误差（deg，相对 `-ωD`；wrap 到 ±180）。
+    pub phase_err_deg: f64,
+}
+
+/// 带内预测残差汇总。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Predicted {
+    /// 幅度 RMS（dB）。
+    pub band_mag_rms_db: f64,
+    /// 幅度最大绝对误差（dB）。
+    pub band_mag_max_abs_db: f64,
+    /// 相位 RMS（deg）。
+    pub band_phase_rms_deg: f64,
+    /// 相位最大绝对误差（deg）。
+    pub band_phase_max_abs_deg: f64,
+    /// 带内点数。
+    pub points: usize,
+    /// 逐频点残差。
+    pub rows: Vec<PredictedPoint>,
+}
+
+/// 预振铃/能量统计（来自 corrected §1.4）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ringing {
+    /// 系数峰值位置（sample）。
+    pub peak_index: usize,
+    /// 系数峰值绝对值。
+    pub peak_abs: f64,
+    /// 峰前最大旁瓣相对峰值（dB）。
+    pub pre_db: Option<f64>,
+    /// 峰后最大旁瓣相对峰值（dB）。
+    pub post_db: Option<f64>,
+    /// 峰前能量占总能量（dB）。
+    pub pre_energy_db: Option<f64>,
+    /// 峰后能量占总能量（dB）。
+    pub post_energy_db: Option<f64>,
+}
+
+/// T403 设计结果（含 FIR 系数、质量门、预测残差与 budget 统计）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct T403Design {
+    /// 实际使用的参数。
+    pub spec: T403Spec,
+    /// 实际应用延迟（samples）。
+    pub applied_delay_samples: u32,
+    /// 实际应用延迟（ms）。
+    pub delay_ms: f64,
+    /// 输入 IR 的对齐峰索引。
+    pub ir_peak_index: usize,
+    /// `corrected` 生成的校正目标 JSON（`phase_ref=delay_removed`）。
+    pub target_json: String,
+    /// FIR 系数（长度 = taps）。
+    pub coeffs: Vec<f64>,
+    /// 设计器是否通过全部质量门。
+    pub accepted: bool,
+    /// 验证是否通过。
+    pub passed: bool,
+    /// 带内最大幅度误差（dB；对目标 C）。
+    pub max_mag_error_db: f64,
+    /// 带内最大相位误差（deg；对目标 C）。
+    pub max_phase_error_deg: Option<f64>,
+    /// 归一化 RMS 复误差（dB）。
+    pub rms_error_db: f64,
+    /// 质量门失败项。
+    pub failures: Vec<String>,
+    /// 预振铃/能量统计。
+    pub ringing: Ringing,
+    /// 有效支撑 (first, last, length)。
+    pub effective_support: (usize, usize, usize),
+    /// 有效支撑起点（ms）。
+    pub onset_ms: f64,
+    /// 系数峰值绝对值。
+    pub peak_abs: f64,
+    /// 系数和。
+    pub sum_coeffs: f64,
+    /// 预测残差（对 `H_m_eval·H_fir`）。
+    pub predicted: Predicted,
+    /// budget 统计；`PhasePolicy::Zero` 时为 None。
+    pub budget: Option<BudgetStats>,
+}
+
+/// 480 点 log 网格（20 Hz–20 kHz）。
+pub fn log_grid() -> Vec<f64> {
+    (0..GRID_POINTS)
+        .map(|i| GRID_LO_HZ * (GRID_HI_HZ / GRID_LO_HZ).powf(i as f64 / (GRID_POINTS - 1) as f64))
+        .collect()
+}
+
+/// 找 IR 绝对峰值位置（空 IR 返回 0）。
+pub fn find_peak(ir: &[f64]) -> usize {
+    let (mut pk, mut best) = (0usize, 0.0f64);
+    for (i, &v) in ir.iter().enumerate() {
+        if v.abs() > best {
+            best = v.abs();
+            pk = i;
+        }
+    }
+    pk
+}
+
+/// 幅度目标 log-f 线性插值（边界 hold）。`points` 需按频率递增且 ≥2 点。
+pub fn interpolate_target(points: &[TargetPoint], f_hz: f64) -> f64 {
+    if points.is_empty() {
+        return 0.0;
+    }
+    let lf = f_hz.log10();
+    let first = points[0];
+    let first_l = first.freq_hz.log10();
+    if lf <= first_l {
+        return first.mag_db;
+    }
+    for w in points.windows(2) {
+        let (x0, y0) = (w[0].freq_hz, w[0].mag_db);
+        let (x1, y1) = (w[1].freq_hz, w[1].mag_db);
+        let l0 = x0.log10();
+        let l1 = x1.log10();
+        if lf <= l1 {
+            let t = if l1 > l0 { (lf - l0) / (l1 - l0) } else { 0.0 };
+            return y0 + (y1 - y0) * t;
+        }
+    }
+    points[points.len() - 1].mag_db
+}
+
+/// 测量 IR → 复频响 `H_m`（480 点 log 网格；`smooth_oct` 宽复数平滑；去峰值延迟；按 1 kHz 幅度归一）。
+pub fn measured_response(ir: &[f64], peak: usize, fs: f64, smooth_oct: f64) -> Vec<(f64, f64)> {
+    if ir.is_empty() {
+        return Vec::new();
+    }
+    let nfft = ir.len().next_power_of_two().max(8192);
+    let mut re = vec![0.0f64; nfft];
+    let mut im = vec![0.0f64; nfft];
+    re[..ir.len()].copy_from_slice(ir);
+    fft_in_place(&mut re, &mut im);
+    let df = fs / nfft as f64;
+    let grid = log_grid();
+    let half = 0.5 * smooth_oct;
+    let peak = peak.min(ir.len() - 1);
+    let mut out = Vec::with_capacity(grid.len());
+    for &fc in &grid {
+        let lo = fc / 2.0f64.powf(half);
+        let hi = fc * 2.0f64.powf(half);
+        let klo = ((lo / df).floor() as usize).min(nfft / 2);
+        let khi = ((hi / df).ceil() as usize).min(nfft / 2);
+        let mut sr = 0.0f64;
+        let mut si = 0.0f64;
+        let mut sw = 0.0f64;
+        for k in klo..=khi.max(klo) {
+            let ang = 2.0 * PI * (k as f64 * df) * (peak as f64) / fs;
+            let (sa, ca) = ang.sin_cos();
+            let xr = re[k];
+            let xi = im[k];
+            let rr = xr * ca - xi * sa;
+            let ri = xr * sa + xi * ca;
+            let w = xr * xr + xi * xi + 1e-30;
+            sr += rr * w;
+            si += ri * w;
+            sw += w;
+        }
+        out.push((sr / sw, si / sw));
+    }
+    let mut best = 0usize;
+    let mut bestd = f64::INFINITY;
+    for (i, &fc) in grid.iter().enumerate() {
+        let d = (fc - 1000.0).abs();
+        if d < bestd {
+            bestd = d;
+            best = i;
+        }
+    }
+    let mag1k = (out[best].0 * out[best].0 + out[best].1 * out[best].1)
+        .sqrt()
+        .max(1e-30);
+    for v in out.iter_mut() {
+        v.0 /= mag1k;
+        v.1 /= mag1k;
+    }
+    out
+}
+
+fn measured_unwrapped_phase(hm: &[(f64, f64)]) -> Vec<f64> {
+    let n = hm.len();
+    let mut arg = vec![0.0f64; n];
+    if n == 0 {
+        return arg;
+    }
+    let mut prev_raw = hm[0].1.atan2(hm[0].0);
+    arg[0] = prev_raw;
+    for i in 1..n {
+        let raw = hm[i].1.atan2(hm[i].0);
+        let mut d = raw - prev_raw;
+        while d > PI {
+            d -= 2.0 * PI;
+        }
+        while d <= -PI {
+            d += 2.0 * PI;
+        }
+        arg[i] = arg[i - 1] + d;
+        prev_raw = raw;
+    }
+    arg
+}
+
+fn band_weight(f: f64, lo: f64, hi: f64, oct_taper: f64) -> f64 {
+    if f >= lo && f <= hi {
+        return 1.0;
+    }
+    let lo_s = lo / 2.0f64.powf(oct_taper);
+    let hi_e = hi * 2.0f64.powf(oct_taper);
+    if f >= lo_s && f < lo {
+        return 0.5 * (1.0 - (PI * (f / lo_s).log2() / oct_taper).cos());
+    }
+    if f > hi && f <= hi_e {
+        return 0.5 * (1.0 + (PI * (f / hi).log2() / oct_taper).cos());
+    }
+    0.0
+}
+
+fn wrap180(mut deg: f64) -> f64 {
+    while deg > 180.0 {
+        deg -= 360.0;
+    }
+    while deg <= -180.0 {
+        deg += 360.0;
+    }
+    deg
+}
+
+fn rms(v: &[f64]) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    (v.iter().map(|x| x * x).sum::<f64>() / v.len() as f64).sqrt()
+}
+
+fn max_abs(v: &[f64]) -> f64 {
+    v.iter().fold(0.0f64, |a, &b| a.max(b.abs()))
+}
+
+struct TargetBuild {
+    target_json: String,
+    target_points: Vec<TargetPoint>,
+    t1k: f64,
+    eval_hm: Vec<(f64, f64)>,
+    budget: Option<BudgetStats>,
+}
+
+fn sort_and_validate_target(target: &[TargetPoint]) -> Result<Vec<TargetPoint>, T403Error> {
+    if target.len() < 2 || target.len() > 20_000 {
+        return Err(T403Error::InvalidTarget(
+            "目标至少 2 点、至多 20000 点".to_string(),
+        ));
+    }
+    for p in target {
+        if !p.freq_hz.is_finite() || p.freq_hz <= 0.0 || !p.mag_db.is_finite() {
+            return Err(T403Error::InvalidTarget(format!(
+                "目标点非法（freq={}, mag={}）",
+                p.freq_hz, p.mag_db
+            )));
+        }
+    }
+    let mut pts: Vec<TargetPoint> = target.to_vec();
+    pts.sort_by(|a, b| {
+        a.freq_hz
+            .partial_cmp(&b.freq_hz)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    // 重复频率按 T11 的 drop_duplicates? 这里直接拒绝，避免静默改变语义。
+    for w in pts.windows(2) {
+        if (w[1].freq_hz - w[0].freq_hz).abs() <= f64::EPSILON * w[0].freq_hz.max(1.0) {
+            return Err(T403Error::InvalidTarget(format!(
+                "目标频率重复：{} Hz",
+                w[0].freq_hz
+            )));
+        }
+    }
+    Ok(pts)
+}
+
+fn build_internal(
+    ir: &[f64],
+    peak: usize,
+    target: &[TargetPoint],
+    spec: &T403Spec,
+) -> Result<TargetBuild, T403Error> {
+    spec.validate()?;
+    if ir.is_empty() {
+        return Err(T403Error::InvalidSpec("IR 为空".to_string()));
+    }
+    if peak >= ir.len() {
+        return Err(T403Error::InvalidSpec(format!(
+            "peak_index {} 超出 IR 长度 {}",
+            peak,
+            ir.len()
+        )));
+    }
+    let target_points = sort_and_validate_target(target)?;
+    let grid = log_grid();
+    let hm = measured_response(ir, peak, spec.fs, spec.smooth_oct);
+    let eval_hm = measured_response(ir, peak, spec.fs, spec.eval_smooth_oct);
+    let [band_lo, band_hi] = spec.band_hz;
+    let delay = spec.delay_samples as f64;
+    let arg_u = measured_unwrapped_phase(&hm);
+    let mut phase_ex_budget = vec![0.0f64; grid.len()];
+    let mut budget = None;
+    if let PhasePolicy::Budget { frac, frac_lo } = spec.phase_policy {
+        phase_ex_budget[0] = -arg_u[0];
+        let budget_hi = delay * frac * (1.0 - PHASE_BUDGET_SAFETY);
+        let budget_lo = delay * frac_lo.unwrap_or(frac) * (1.0 - PHASE_BUDGET_SAFETY);
+        let mut clamped_points = 0usize;
+        let mut min_fir_gd = f64::INFINITY;
+        let mut max_clip = 0.0f64;
+        for i in 1..grid.len() {
+            let fmid = 0.5 * (grid[i - 1] + grid[i]);
+            let df = grid[i] - grid[i - 1];
+            let g_adj = (arg_u[i - 1] - arg_u[i]) / (2.0 * PI / spec.fs * df);
+            let in_band = fmid >= band_lo && fmid <= band_hi;
+            let budget_samples = if fmid < LOW_BAND_SPLIT_HZ {
+                budget_lo
+            } else {
+                budget_hi
+            };
+            let mut gd_c = g_adj;
+            if in_band {
+                if g_adj > budget_samples {
+                    gd_c = budget_samples;
+                    clamped_points += 1;
+                    max_clip = max_clip.max(g_adj - budget_samples);
+                }
+                min_fir_gd = min_fir_gd.min(delay - gd_c);
+            }
+            phase_ex_budget[i] = phase_ex_budget[i - 1] + 2.0 * PI / spec.fs * gd_c * df;
+        }
+        let ref_idx = grid
+            .iter()
+            .position(|&f| f >= band_hi)
+            .unwrap_or(grid.len() - 1);
+        let corr = phase_ex_budget[ref_idx] + arg_u[ref_idx];
+        for v in phase_ex_budget.iter_mut() {
+            *v -= corr;
+        }
+        budget = Some(BudgetStats {
+            budget_hi_samples: budget_hi,
+            budget_lo_samples: budget_lo,
+            frac_hi: frac,
+            frac_lo: frac_lo.unwrap_or(frac),
+            clamped_points,
+            max_uncorrected_gd_samples: max_clip,
+            min_fir_gd_samples: if min_fir_gd.is_finite() {
+                min_fir_gd
+            } else {
+                0.0
+            },
+        });
+    }
+    let t1k = interpolate_target(&target_points, 1000.0);
+    let budget_mode = spec.phase_policy.is_budget();
+    let mut points = String::from("[");
+    for (i, &f) in grid.iter().enumerate() {
+        let (hr, hi) = hm[i];
+        let mag_h = (hr * hr + hi * hi).sqrt().max(1e-12);
+        let arg_h = hi.atan2(hr);
+        let wb = band_weight(f, band_lo, band_hi, 0.5);
+        let t_lin = 10.0f64.powf((interpolate_target(&target_points, f) - t1k) / 20.0);
+        let mut mag_c = (t_lin / mag_h).clamp(
+            10.0f64.powf(-spec.cut_db / 20.0),
+            10.0f64.powf(spec.boost_db / 20.0),
+        );
+        if let Some((cap_lo, cap_hi, cap_db)) = spec.band_cap {
+            if f >= cap_lo && f <= cap_hi {
+                let g = (20.0 * mag_c.log10()).clamp(-cap_db, cap_db);
+                mag_c = 10.0f64.powf(g / 20.0);
+            }
+        }
+        // delay_removed 目标：phase_ex 是 FIR 扣掉线性延迟 ωD 后的剩余相位。
+        let phase_ex = if budget_mode {
+            phase_ex_budget[i]
+        } else {
+            -arg_h
+        };
+        let (sr, cr) = phase_ex.sin_cos();
+        let (c_r, c_i) = (mag_c * cr, mag_c * sr);
+        let (er, ei) = (1.0 + wb * (c_r - 1.0), wb * c_i);
+        let mag_db = 20.0 * (er * er + ei * ei).sqrt().max(1e-30).log10();
+        let phase_deg = wrap180(ei.atan2(er).to_degrees());
+        if i > 0 {
+            points.push(',');
+        }
+        points.push_str(&format!(
+            "{{\"freq_hz\":{f:.6},\"mag_db\":{mag_db:.9},\"phase_deg\":{phase_deg:.9}}}"
+        ));
+    }
+    points.push(']');
+    let target_json = format!(
+        "{{\"schema\":\"khaen-target-draft/v1\",\"frequency_unit\":\"Hz\",\"magnitude_unit\":\"dB\",\"phase_unit\":\"deg\",\"phase_ref\":\"delay_removed\",\"target_delay_samples\":{delay_samples},\"unwrap_policy\":\"auto\",\"runtime_rate\":{rate},\"normalization\":\"none\",\"reference_gain_db\":0,\"interpolation\":\"log_frequency_linear\",\"edge_policy\":\"hold\",\"note\":\"t403_design measured-derived correction target\",\"points\":{points}}}",
+        delay_samples = spec.delay_samples,
+        rate = spec.fs as u32,
+    );
+    Ok(TargetBuild {
+        target_json,
+        target_points,
+        t1k,
+        eval_hm,
+        budget,
+    })
+}
+
+/// 只构造校正目标 JSON（等价于 `design_t403` 的中间产物；`--dump-target` 等调试用）。
+pub fn build_target_json(
+    ir: &[f64],
+    peak: usize,
+    target: &[TargetPoint],
+    spec: &T403Spec,
+) -> Result<String, T403Error> {
+    Ok(build_internal(ir, peak, target, spec)?.target_json)
+}
+
+/// T403 设计入口：测量 IR + 幅度目标 → 因果混合相位 FIR + 质量门 + 预测残差。
+///
+/// `peak` 是对齐峰样本位置（`find_peak` 可给）；目标点可未排序（内部按频率排序）。
+pub fn design_t403(
+    ir: &[f64],
+    peak: usize,
+    target: &[TargetPoint],
+    spec: &T403Spec,
+) -> Result<T403Design, T403Error> {
+    let build = build_internal(ir, peak, target, spec)?;
+    let target_curve =
+        import_json_bytes(build.target_json.as_bytes(), &ImportOptions::new(spec.fs)).map_err(
+            |e| T403Error::TargetImport {
+                code: e.code_str().to_string(),
+                message: e.detail.clone(),
+            },
+        )?;
+    let mut cspec = CorrectedSpec::corrected(
+        spec.fs,
+        spec.taps,
+        spec.delay_samples,
+        [spec.band_hz[0], spec.band_hz[1]],
+    );
+    if let Some((m, p, r)) = spec.limits {
+        cspec = cspec.with_limits(m, p, r);
+    }
+    let d = design(&cspec, &target_curve).map_err(|e| T403Error::Design {
+        code: e.code().to_string(),
+        message: e.message().to_string(),
+    })?;
+    let [band_lo, band_hi] = spec.band_hz;
+    let delay_sec = spec.delay_samples as f64 / spec.fs;
+    let grid = log_grid();
+    let mut mag_err = Vec::new();
+    let mut ph_err = Vec::new();
+    let mut rows = Vec::new();
+    for (i, &f) in grid.iter().enumerate() {
+        if f < band_lo || f > band_hi {
+            continue;
+        }
+        let w = 2.0 * PI * f / spec.fs;
+        let mut fr = 0.0f64;
+        let mut fi = 0.0f64;
+        for (n, &h) in d.coeffs.iter().enumerate() {
+            let (s, c) = (w * n as f64).sin_cos();
+            fr += h * c;
+            fi -= h * s;
+        }
+        let (hr, hi) = build.eval_hm[i];
+        let out_r = hr * fr - hi * fi;
+        let out_i = hr * fi + hi * fr;
+        let t_lin = 10.0f64.powf((interpolate_target(&build.target_points, f) - build.t1k) / 20.0);
+        let mag = (out_r * out_r + out_i * out_i).sqrt().max(1e-30);
+        let me = 20.0 * (mag / t_lin.max(1e-30)).log10();
+        mag_err.push(me);
+        let target_phase = -2.0 * PI * f * delay_sec;
+        let (sp, cp) = target_phase.sin_cos();
+        let diff_r = out_r * cp + out_i * sp;
+        let diff_i = out_i * cp - out_r * sp;
+        let pe = diff_i.atan2(diff_r).to_degrees();
+        ph_err.push(pe);
+        rows.push(PredictedPoint {
+            freq_hz: f,
+            mag_err_db: me,
+            phase_err_deg: pe,
+        });
+    }
+    let ver = &d.verification;
+    let ring = &ver.ringing;
+    let predicted = Predicted {
+        band_mag_rms_db: rms(&mag_err),
+        band_mag_max_abs_db: max_abs(&mag_err),
+        band_phase_rms_deg: rms(&ph_err),
+        band_phase_max_abs_deg: max_abs(&ph_err),
+        points: mag_err.len(),
+        rows,
+    };
+    Ok(T403Design {
+        spec: spec.clone(),
+        applied_delay_samples: d.applied_delay_samples,
+        delay_ms: d.delay_ms(),
+        ir_peak_index: peak,
+        target_json: build.target_json,
+        coeffs: d.coeffs.clone(),
+        accepted: d.accepted(),
+        passed: ver.passed(),
+        max_mag_error_db: ver.max_mag_error_db,
+        max_phase_error_deg: ver.max_phase_error_deg,
+        rms_error_db: ver.rms_error_db,
+        failures: ver.failures.clone(),
+        ringing: Ringing {
+            peak_index: ring.peak_index,
+            peak_abs: ring.peak_abs,
+            pre_db: ring.pre_db,
+            post_db: ring.post_db,
+            pre_energy_db: ring.pre_energy_db,
+            post_energy_db: ring.post_energy_db,
+        },
+        effective_support: d.effective_support,
+        onset_ms: d.onset_ms,
+        peak_abs: d.peak_abs,
+        sum_coeffs: d.sum_coeffs,
+        predicted,
+        budget: build.budget,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flat_target() -> Vec<TargetPoint> {
+        vec![TargetPoint::new(20.0, 0.0), TargetPoint::new(20_000.0, 0.0)]
+    }
+
+    #[test]
+    fn target_interpolation_is_log_frequency_linear_with_edge_hold() {
+        let pts = vec![
+            TargetPoint::new(100.0, -6.0),
+            TargetPoint::new(1000.0, 0.0),
+            TargetPoint::new(10_000.0, 6.0),
+        ];
+        assert!((interpolate_target(&pts, 50.0) + 6.0).abs() < 1e-12);
+        assert!((interpolate_target(&pts, 100.0) + 6.0).abs() < 1e-12);
+        assert!(interpolate_target(&pts, 1000.0).abs() < 1e-12);
+        assert!((interpolate_target(&pts, 10_000.0) - 6.0).abs() < 1e-12);
+        assert!((interpolate_target(&pts, 50_000.0) - 6.0).abs() < 1e-12);
+        // 316.2 Hz 是 100–1000 Hz 的 log 中点 → −3 dB。
+        assert!((interpolate_target(&pts, 316.227766) + 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn spec_validation_rejects_bad_parameters() {
+        let mut s = T403Spec::default();
+        assert!(s.validate().is_ok());
+        s.band_hz = [500.0, 300.0];
+        assert!(matches!(s.validate(), Err(T403Error::InvalidSpec(_))));
+        let mut s = T403Spec::default();
+        s.smooth_oct = 0.0;
+        assert!(matches!(s.validate(), Err(T403Error::InvalidSpec(_))));
+        let mut s = T403Spec::default();
+        s.phase_policy = PhasePolicy::Budget {
+            frac: 1.5,
+            frac_lo: None,
+        };
+        assert!(matches!(s.validate(), Err(T403Error::InvalidSpec(_))));
+    }
+
+    #[test]
+    fn unit_ir_zero_phase_design_is_causal_and_flattens() {
+        let mut ir = vec![0.0f64; 64];
+        ir[32] = 1.0;
+        let peak = find_peak(&ir);
+        assert_eq!(peak, 32);
+        let spec = T403Spec::new(256, [500.0, 8000.0], 64);
+        let d = design_t403(&ir, peak, &flat_target(), &spec).expect("design must succeed");
+        assert_eq!(d.coeffs.len(), 256);
+        assert!(d.predicted.points > 0);
+        assert!(d.budget.is_none());
+        assert!(d.ringing.peak_index == 64 || d.ringing.peak_index + 2 >= 64);
+        assert!(
+            d.accepted,
+            "pure impulse zero-phase target should pass: {:?}",
+            d.failures
+        );
+        assert!(
+            d.predicted.band_mag_rms_db < 0.05,
+            "mag rms={}",
+            d.predicted.band_mag_rms_db
+        );
+        assert!(
+            d.predicted.band_phase_rms_deg < 1.0,
+            "phase rms={}",
+            d.predicted.band_phase_rms_deg
+        );
+    }
+
+    #[test]
+    fn zero_phase_target_rejects_echo_that_needs_more_delay() {
+        // 直达 + 2 ms(96 samples) 回声：在 500 Hz 附近超额群延迟约 45 samples。
+        let mut ir = vec![0.0f64; 256];
+        ir[0] = 1.0;
+        ir[96] = 0.9;
+        let peak = find_peak(&ir);
+        let spec = T403Spec::new(256, [500.0, 16_000.0], 24);
+        let err = design_t403(&ir, peak, &flat_target(), &spec).expect_err("D=24 应非因果");
+        assert_eq!(err.code(), "E_FIR_NONCAUSAL", "got {err}");
+        assert_eq!(err.stage(), "design");
+    }
+
+    #[test]
+    fn budget_policy_is_causal_when_zero_phase_is_not() {
+        let mut ir = vec![0.0f64; 256];
+        ir[0] = 1.0;
+        ir[96] = 0.9;
+        let peak = find_peak(&ir);
+        let spec = T403Spec::new(256, [500.0, 16_000.0], 24).with_budget(1.0, None);
+        let d = design_t403(&ir, peak, &flat_target(), &spec).expect("budget 必须因果");
+        let b = d.budget.as_ref().expect("budget stats");
+        assert!(b.clamped_points > 0, "应有限幅段: {b:?}");
+        assert!(b.min_fir_gd_samples > 0.0, "FIR 最小 GD 应 >0: {b:?}");
+        assert!(d.predicted.points > 0);
+    }
+}

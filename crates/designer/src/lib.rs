@@ -80,4 +80,5 @@ pub mod phase;
     note = "独立 oracle 报告器，零生产调用方；仅作数值对照参考，见 docs/OBSOLETE.md"
 )]
 pub mod report;
+pub mod t403;
 pub mod targets;
