@@ -49,6 +49,14 @@ export default {
     autoRollbackOn: 'a failed install is rolled back automatically',
     autoRollbackOff: 'automatic rollback is disabled',
     source: 'Update source',
+    confirm: {
+      applyTitle: 'Update and restart the service?',
+      applyMessage: 'The new release will be downloaded and verified, then the version is switched and the background service restarts; audio is interrupted for several seconds. Reload the page afterwards. Continue?',
+      applyOk: 'Download and update',
+      rollbackTitle: 'Roll back to the previous release?',
+      rollbackMessage: 'The previous release will be restored and the background service restarts; audio is interrupted. Reload the page afterwards. Continue?',
+      rollbackOk: 'Roll back and restart'
+    },
     gate: {
       disabled: 'Update switch is off: {reason}',
       disabledNoReason: 'Update is switched off (no reason given)',

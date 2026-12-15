@@ -9,9 +9,14 @@
  * - 进度条只画后端给的 job.progress（+ 后端 step_label），**不做本地动画/插值**；
  * - 失败原样显示 daemon 的 code + message（不替换成「未知错误」）；
  * - 成功后提示刷新页面（刷新前在卡片里写明会丢失未保存内容）。
+ * - 一键更新 / 回滚会下载、切换版本并重启服务（期间音频中断若干秒）：单击只摆统一确认框
+ *   （T402，ConfirmDialog + useConfirmGate），确认后才发一次写请求；只读的「检查更新」不弹确认。
  */
 import { computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
+import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import { useConfirmGate } from '@/components/common/useConfirmGate'
+import { updateConfirm } from '@/components/common/confirmGate'
 import {
   applyUpdate,
   checkForUpdate,
@@ -203,14 +208,48 @@ const rollbackLabel = computed(() =>
   updateState.action === 'rolling_back' ? t('update.rollingBack') : t('update.rollback')
 )
 
+/* ------------------------------------------ 更新 / 回滚的二次确认门（T402） */
+
+/** 一键更新的确认门：单击只摆确认框（不下载、不切版本、不重启），确认后才执行一次。 */
+const {
+  prompt: applyConfirm,
+  running: applyConfirmRunning,
+  ask: askApplyConfirm,
+  approve: approveApplyConfirm,
+  cancel: cancelApplyConfirm
+} = useConfirmGate<null>(async () => {
+  await runApply()
+})
+
+/** 回滚的确认门：单击只摆确认框，确认后才执行一次。 */
+const {
+  prompt: rollbackConfirm,
+  running: rollbackConfirmRunning,
+  ask: askRollbackConfirm,
+  approve: approveRollbackConfirm,
+  cancel: cancelRollbackConfirm
+} = useConfirmGate<null>(async () => {
+  await runRollback()
+})
+
+/** 检查更新是只读检查：直接发请求，不弹确认框。 */
 function onCheck(): void {
   void checkForUpdate()
 }
+/** 一键更新：单击只摆确认框；确认前的点击不会发 POST /api/update/apply。 */
 function onApply(): void {
-  void applyUpdate()
+  askApplyConfirm(updateConfirm(t, { action: 'apply' }), null)
 }
+/** 回滚：单击只摆确认框；确认前的点击不会发 POST /api/update/rollback。 */
 function onRollback(): void {
-  void rollbackUpdate()
+  askRollbackConfirm(updateConfirm(t, { action: 'rollback' }), null)
+}
+/** 确认后才真正发请求；失败由 store 记到 actionError（daemon 原始 code + message），页面原样显示。 */
+async function runApply(): Promise<void> {
+  await applyUpdate()
+}
+async function runRollback(): Promise<void> {
+  await rollbackUpdate()
 }
 function reloadPage(): void {
   window.location.reload()
@@ -349,6 +388,28 @@ onUnmounted(() => {
     </details>
     <p class="k-small k-dim">{{ t('update.cardHint') }}</p>
     <p v-if="autoRollbackText !== null" class="k-small k-dim">{{ autoRollbackText }}</p>
+
+    <!-- 二次确认（T402）：一键更新会下载/校验/切版本并重启服务；回滚会切回上一版并重启。 -->
+    <ConfirmDialog
+      :open="applyConfirm !== null"
+      :title="applyConfirm?.title ?? ''"
+      :message="applyConfirm?.message ?? ''"
+      :ok-label="applyConfirm?.ok ?? ''"
+      :cancel-label="t('confirmGate.cancel')"
+      :busy="applyConfirmRunning"
+      @confirm="approveApplyConfirm"
+      @cancel="cancelApplyConfirm"
+    />
+    <ConfirmDialog
+      :open="rollbackConfirm !== null"
+      :title="rollbackConfirm?.title ?? ''"
+      :message="rollbackConfirm?.message ?? ''"
+      :ok-label="rollbackConfirm?.ok ?? ''"
+      :cancel-label="t('confirmGate.cancel')"
+      :busy="rollbackConfirmRunning"
+      @confirm="approveRollbackConfirm"
+      @cancel="cancelRollbackConfirm"
+    />
   </section>
 </template>
 

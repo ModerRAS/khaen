@@ -8,7 +8,8 @@
  * - GET /api/channels：current 里的 AES67 组地址、端口、载荷类型、声道数和映射
  *   （不读 /api/status 里恒为 null 的 format.aes67）；
  * - POST /api/format {sample_rate?, chunksize?} → POST /api/commit {engine_token}：两阶段；
- * - POST /api/device/retry：rate_asserted=false 时请求设备监督器立即重试一次并回读；
+ * - POST /api/device/retry：rate_asserted=false 时请求设备监督器立即重试一次并回读
+ *   （T402：单击先弹二次确认，确认后才发请求；它会改设备监督器的重试节奏，可能短暂中断音频）；
  * - abort：POST /api/abort 丢弃草稿。
  *
  * 诚实边界（不把"控制面已切换"说成"设备已生效"）：
@@ -26,6 +27,9 @@ import { ElMessage } from 'element-plus'
 import RefreshButton from '@/components/RefreshButton.vue'
 import StatRow from '@/components/StatRow.vue'
 import ControlErrorNotice from '@/components/control/ControlErrorNotice.vue'
+import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import { useConfirmGate } from '@/components/common/useConfirmGate'
+import { retryReadbackConfirm } from '@/components/common/confirmGate'
 import { useStatusPolling } from '@/composables/useStatusPolling'
 import { ApiError } from '@/api/client'
 import { isStatusStale, reasonForPath, runStateKind, runStateLabelKey } from '@/api/status'
@@ -454,7 +458,26 @@ async function onAbort(): Promise<void> {
   }
 }
 
-async function onRetryReadback(): Promise<void> {
+/* ---------------------------------------------- 重试回读的二次确认门（T402） */
+
+/** 「重试回读」的确认门：单击只摆确认框（不碰设备监督器），确认后才发一次请求。 */
+const {
+  prompt: retryConfirm,
+  running: retryConfirmRunning,
+  ask: askRetryConfirm,
+  approve: approveRetryConfirm,
+  cancel: cancelRetryConfirm
+} = useConfirmGate<null>(async () => {
+  await runRetryReadback()
+})
+
+/** 单击「重试回读」：只摆确认框；确认前的点击不会发 POST /api/device/retry。 */
+function onRetryReadback(): void {
+  askRetryConfirm(retryReadbackConfirm(t), null)
+}
+
+/** 确认后才真正请求一次；失败由 control store 记下 daemon 原始 code/message，页面 ControlErrorNotice 原样显示。 */
+async function runRetryReadback(): Promise<void> {
   const ack = await retryDeviceReadback()
   if (ack === null) {
     return
@@ -631,7 +654,13 @@ function onRefresh(): void {
         </div>
         <div v-if="rateAsserted === false" class="inline-warn" role="status">
           <span>{{ t('formatPage.current.rateNotAsserted') }}</span>
-          <button class="k-btn k-btn--sm" type="button" :disabled="controlBusy !== null" @click="onRetryReadback">
+          <button
+            class="k-btn k-btn--sm"
+            type="button"
+            data-testid="format-retry-readback"
+            :disabled="controlBusy !== null"
+            @click="onRetryReadback"
+          >
             {{ t('formatPage.current.retryReadback') }}
           </button>
         </div>
@@ -759,6 +788,18 @@ function onRefresh(): void {
     <div v-else-if="statusState.phase === 'loading'" class="banner banner--info" aria-busy="true">
       {{ t('common.loading') }}
     </div>
+
+    <!-- 二次确认（T402）：重试回读会让设备监督器立刻重读设备速率/状态，可能短暂中断音频，但不改配置。 -->
+    <ConfirmDialog
+      :open="retryConfirm !== null"
+      :title="retryConfirm?.title ?? ''"
+      :message="retryConfirm?.message ?? ''"
+      :ok-label="retryConfirm?.ok ?? ''"
+      :cancel-label="t('confirmGate.cancel')"
+      :busy="retryConfirmRunning"
+      @confirm="approveRetryConfirm"
+      @cancel="cancelRetryConfirm"
+    />
   </div>
 </template>
 

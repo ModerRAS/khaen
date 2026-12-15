@@ -49,6 +49,14 @@ export default {
     autoRollbackOn: '安装失败会自动回滚到上一版本',
     autoRollbackOff: '自动回滚已关闭',
     source: '更新源',
+    confirm: {
+      applyTitle: '一键更新并重启服务？',
+      applyMessage: '将下载并校验新版本，然后切换版本并重启服务，期间音频会中断若干秒；完成后需要刷新页面。确认吗？',
+      applyOk: '下载并更新',
+      rollbackTitle: '回滚到上一个版本？',
+      rollbackMessage: '将切回上一个版本并重启服务，期间音频会中断；完成后需要刷新页面。确认吗？',
+      rollbackOk: '回滚并重启'
+    },
     gate: {
       disabled: '更新开关已关闭：{reason}',
       disabledNoReason: '更新开关已关闭（后台未给原因）',

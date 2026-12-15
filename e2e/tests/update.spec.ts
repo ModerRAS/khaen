@@ -137,6 +137,11 @@ test('one-click update: 202 -> backend progress -> succeeded prompt (no fake pro
 
   const responsePromise = page.waitForResponse((response) => response.url().includes('/api/update/apply'))
   await applyButton.click()
+  // T402：一键更新现在先弹二次确认（ConfirmDialog，.k-confirm）；确认前不得发出写请求。
+  const applyConfirm = page.locator('.k-confirm[role="alertdialog"]')
+  await expect(applyConfirm).toBeVisible({ timeout: 5000 })
+  expect(applyRequests).toBe(0)
+  await page.locator('.k-confirm__btn--ok').click()
   const response = await responsePromise
   expect(response.status()).toBe(202)
   expect(response.status()).not.toBe(403)

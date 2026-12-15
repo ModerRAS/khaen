@@ -1,4 +1,4 @@
-/** i18n fragment: confirmGate (en-US) — second-confirmation texts for audible / unmute / engine control (T378). */
+/** i18n fragment: confirmGate (en-US) — second-confirmation texts for audible / unmute / engine control / retry readback (T378 / T402). */
 
 const messages = {
   confirmGate: {
@@ -17,7 +17,10 @@ const messages = {
     engineStartOk: 'Start engine',
     engineStopTitle: 'Stop the audio engine?',
     engineStopMessage: 'Stopping the audio engine interrupts the audio for a few seconds; nothing is heard until it is started again. Continue?',
-    engineStopOk: 'Stop engine'
+    engineStopOk: 'Stop engine',
+    retryReadbackTitle: 'Ask the device supervisor to retry the readback now?',
+    retryReadbackMessage: 'The device supervisor will immediately re-read the device rate/state; audio may be interrupted briefly. No configuration is changed. Continue?',
+    retryReadbackOk: 'Retry readback'
   }
 }
 

@@ -1,4 +1,4 @@
-/** i18n 分片：confirmGate（zh-CN）—— 出声 / 解除静音 / 引擎启停的二次确认框文案（T378）。 */
+/** i18n 分片：confirmGate（zh-CN）—— 出声 / 解除静音 / 引擎启停 / 重试回读的二次确认框文案（T378 / T402）。 */
 
 const messages = {
   confirmGate: {
@@ -17,7 +17,10 @@ const messages = {
     engineStartOk: '启动引擎',
     engineStopTitle: '停止音频引擎？',
     engineStopMessage: '将停止实时音频引擎：音频会中断几秒，重新启动前不会出声。确认吗？',
-    engineStopOk: '停止引擎'
+    engineStopOk: '停止引擎',
+    retryReadbackTitle: '让设备监督器立刻重试回读？',
+    retryReadbackMessage: '会让设备监督器立刻重读设备速率/状态，可能短暂中断音频；不会修改配置。确认吗？',
+    retryReadbackOk: '重试回读'
   }
 }
 
