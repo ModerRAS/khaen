@@ -167,7 +167,7 @@ routing:   lane j → DAC（默认 [0,1,2,3,7]）；block_size 默认 256，dac_
 
 默认 `S=5, lf_taps=512, hf_taps=1536`：主带 5×10×256 = 12,800 系数 + 低频带 5×10×512 = 25,600 系数 + crossover 20 biquad×5 = 100 → **38,500 系数**；plan **185,154 B**；`plan_admit` 延迟 **959 样本**、常驻 0.37 MiB、准入**通过**；`plan_probe` 确认：源 0..4 各自只主驱动 DAC0/1/2/3/7（峰 921–1023，E 0.56–1.44），串扰 E≤0.002；源 5..9 同理驱动同一 DAC（HF 支路）。`--block-size` 只改 `content.block_size`（系数/路由/大小不变）。
 
-**block_size 与设备 env**：N150 rt-host env 为 `BLOCK_FRAMES=128`，而本 crate 默认 `block_size=256`。设备版请直接加 `--block-size 128`（与 `plan_set_block` 的 128 副本逐字节相同，sha256 `6b62a80f…`；peer 在 N150 实测的正是该字节流）。`plan_probe` 示例硬编码 `config.block_frames=256`，对 b128 plan 会报 `plan block_size 128 != config block_frames 256`（示例限制，非 plan 问题）；结构探测用同一系数的 b256 导出即可（见 `evidence/demo-device/plan_probe.txt`；b128 报错记录在 `plan_probe_block128_error.txt`）。
+**block_size 与设备 env**：N150 rt-host env 为 `BLOCK_FRAMES=128`，而本 crate 默认 `block_size=256`。设备版请直接加 `--block-size 128`（与 `plan_set_block` 的 128 副本逐字节相同，sha256 `6b62a80f…`；peer 在 N150 实测的正是该字节流）。`plan_probe` 现支持 `--block-frames N`（host commit 4c64604）；对 b128 plan 用 `--block-frames 128` 探测通过：输入槽 3..7 分别驱动 DAC0/1/2/3/7（主峰 921–1023 样本），lanes 8/9 全零，其余 DAC 仅 ~0.001 量级串扰（低频带/HF fold 泄漏）；见 `evidence/demo-device/plan_probe.txt`。
 
 **设备版导出**（N150 生产：`input_channels=22`，NSP 8ch→slots 3..10，本方案取 NSP 前 5 路 slots 3..7；block 128）：
 ```powershell
@@ -242,6 +242,7 @@ cargo run -p khaen-dualrate-cal --release --example dualrate_demo -- --out <输�
 cargo run -p khaen-dualrate-cal --release --example dualrate_demo -- --out <设备输出目录> --in-channels 22 --fold-src 3,4,5,6,7 --block-size 128 --no-phase-compare
 cargo run -p khaen-host --offline --example plan_admit -- <输出目录>\dualrate.plan
 cargo run -p khaen-host --offline --example plan_probe -- <输出目录>\dualrate.plan
+cargo run -p khaen-host --offline --example plan_probe -- <设备输出目录>\dualrate.plan --block-frames 128
 ```
 
 ## 11. 局限 / NOT_RUN
