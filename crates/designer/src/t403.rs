@@ -653,11 +653,36 @@ fn build_internal(
     }
     let t1k = interpolate_target(&target_points, 1000.0);
     let budget_mode = spec.phase_policy.is_budget();
+    // 带边处理：相位在带外保持为带边的值（不向 1 混成 0），避免带边 0.5 oct taper 在极小 Δf 下
+    // 产生负 GD（合成 IR/D=24/band=100 的边界用例；见 REPORT §9.3）。幅度仍用 wb 在带边 taper 到 1；
+    // LS 权重在带外为 0，故带外目标相位只影响带边插值的连续性，不改变带内拟合。
+    let edge_lo = grid
+        .iter()
+        .position(|&f| f >= band_lo)
+        .unwrap_or(grid.len() - 1);
+    let edge_hi = grid.iter().rposition(|&f| f <= band_hi).unwrap_or(0);
+    let mut base_phase = vec![0.0f64; grid.len()];
+    for (i, v) in base_phase.iter_mut().enumerate() {
+        *v = if budget_mode {
+            phase_ex_budget[i]
+        } else {
+            -arg_u[i]
+        };
+    }
+    let mut phase_ex_grid = vec![0.0f64; grid.len()];
+    for (i, v) in phase_ex_grid.iter_mut().enumerate() {
+        *v = if i < edge_lo {
+            base_phase[edge_lo]
+        } else if i > edge_hi {
+            base_phase[edge_hi]
+        } else {
+            base_phase[i]
+        };
+    }
     let mut points = String::from("[");
     for (i, &f) in grid.iter().enumerate() {
         let (hr, hi) = hm[i];
         let mag_h = (hr * hr + hi * hi).sqrt().max(1e-12);
-        let arg_h = hi.atan2(hr);
         let wb = band_weight(f, band_lo, band_hi, 0.5);
         let t_lin = 10.0f64.powf((interpolate_target(&target_points, f) - t1k) / 20.0);
         let mut mag_c = (t_lin / mag_h).clamp(
@@ -670,15 +695,11 @@ fn build_internal(
                 mag_c = 10.0f64.powf(g / 20.0);
             }
         }
-        // delay_removed 目标：phase_ex 是 FIR 扣掉线性延迟 ωD 后的剩余相位。
-        let phase_ex = if budget_mode {
-            phase_ex_budget[i]
-        } else {
-            -arg_h
-        };
+        // delay_removed 目标：phase_ex 是 FIR 扣掉线性延迟 ωD 后的剩余相位；带外相位为带边常值。
+        let phase_ex = phase_ex_grid[i];
+        let m_blend = 1.0 + wb * (mag_c - 1.0);
         let (sr, cr) = phase_ex.sin_cos();
-        let (c_r, c_i) = (mag_c * cr, mag_c * sr);
-        let (er, ei) = (1.0 + wb * (c_r - 1.0), wb * c_i);
+        let (er, ei) = (m_blend * cr, m_blend * sr);
         let mag_db = 20.0 * (er * er + ei * ei).sqrt().max(1e-30).log10();
         let phase_deg = wrap180(ei.atan2(er).to_degrees());
         if i > 0 {
@@ -901,6 +922,21 @@ mod tests {
         let err = design_t403(&ir, peak, &flat_target(), &spec).expect_err("D=24 应非因果");
         assert_eq!(err.code(), "E_FIR_NONCAUSAL", "got {err}");
         assert_eq!(err.stage(), "design");
+    }
+
+    #[test]
+    fn budget_band_edge_taper_stays_causal_at_low_band() {
+        // band_lo=100 落在回声相位剧变区、D=24：旧版把带外相位向 1 混合（taper-to-1），
+        // 在 100.124 Hz 产生 −58 samples 的瞬时负 GD；现在带外相位保持带边值，应通过因果。
+        let mut ir = vec![0.0f64; 256];
+        ir[0] = 1.0;
+        ir[96] = 0.9;
+        let peak = find_peak(&ir);
+        let spec = T403Spec::new(256, [100.0, 16_000.0], 24).with_budget(1.0, None);
+        let d = design_t403(&ir, peak, &flat_target(), &spec).expect("budget 带边必须因果");
+        let b = d.budget.as_ref().expect("budget stats");
+        assert!(b.clamped_points > 0, "应有限幅段: {b:?}");
+        assert!(b.min_fir_gd_samples > 0.0, "FIR 最小 GD 应 >0: {b:?}");
     }
 
     #[test]
