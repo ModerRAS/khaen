@@ -38,6 +38,8 @@ struct Args {
     band_cap: Option<(f64, f64, f64)>,
     limits: Option<(f64, f64, f64)>,
     phase_policy: String,
+    budget_frac: f64,
+    budget_frac_lo: Option<f64>,
     coeffs: Option<String>,
     pred_csv: Option<String>,
     out: Option<String>,
@@ -77,6 +79,8 @@ fn parse_args() -> Result<Args, String> {
         band_cap: None,
         limits: None,
         phase_policy: "zero".to_string(),
+        budget_frac: 1.0,
+        budget_frac_lo: None,
         coeffs: None,
         pred_csv: None,
         out: None,
@@ -140,6 +144,20 @@ fn parse_args() -> Result<Args, String> {
                     return Err(format!("--phase-policy 只支持 zero 或 budget，实际 {v:?}"));
                 }
                 args.phase_policy = v;
+            }
+            "--budget-frac" => {
+                let v = parse_f64(&take(&mut i)?, "--budget-frac")?;
+                if !(0.0..=1.0).contains(&v) {
+                    return Err(format!("--budget-frac 必须在 0..=1，实际 {v}"));
+                }
+                args.budget_frac = v;
+            }
+            "--budget-frac-lo" => {
+                let v = parse_f64(&take(&mut i)?, "--budget-frac-lo")?;
+                if !(0.0..=1.0).contains(&v) {
+                    return Err(format!("--budget-frac-lo 必须在 0..=1，实际 {v}"));
+                }
+                args.budget_frac_lo = Some(v);
             }
             "--out" => args.out = Some(take(&mut i)?),
             "--dump-target" => args.dump_target = Some(take(&mut i)?),
@@ -364,7 +382,10 @@ fn run() -> Result<i32, String> {
     let budget_mode = args.phase_policy == "budget";
     let delay_samples = (args.delay_ms / 1000.0 * FS).round() as u32;
     let delay_sec = delay_samples as f64 / FS;
-    let budget_samples = delay_samples as f64 * (1.0 - PHASE_BUDGET_SAFETY);
+    let budget_samples_hi = delay_samples as f64 * args.budget_frac * (1.0 - PHASE_BUDGET_SAFETY);
+    let budget_samples_lo = delay_samples as f64
+        * args.budget_frac_lo.unwrap_or(args.budget_frac)
+        * (1.0 - PHASE_BUDGET_SAFETY);
     // budget：把相位修正限制在 D 的因果预算内。
     //   逐段用相邻 log 网格点的弦斜率 g_adj（samples）作为该段的修正 GD：
     //   段内 GD_corr = min(g_adj, budget)（带内）；phase_ex 按 GD_corr 积分，故设计器看到的
@@ -382,6 +403,11 @@ fn run() -> Result<i32, String> {
         // -arg_u 的弦斜率 = 该段 GD（samples）。
         let g_adj = (arg_u[i - 1] - arg_u[i]) / (2.0 * PI / FS * df);
         let in_band = fmid >= args.band_lo && fmid <= args.band_hi;
+        let budget_samples = if fmid < 500.0 {
+            budget_samples_lo
+        } else {
+            budget_samples_hi
+        };
         let mut gd_c = g_adj;
         if budget_mode && in_band {
             if g_adj > budget_samples {
@@ -526,8 +552,8 @@ fn run() -> Result<i32, String> {
             let ring = &ver.ringing;
             let budget_json = if budget_mode {
                 format!(
-                    "\"budget_samples\":{:.1},\"safety_frac\":{:.2},\"clamped_points\":{},\"max_uncorrected_gd_samples\":{:.2},\"min_fir_gd_samples\":{:.2}",
-                    budget_samples, PHASE_BUDGET_SAFETY, clamped_points, max_clip_samples, min_fir_gd
+                    "\"budget_hi_samples\":{:.1},\"budget_lo_samples\":{:.1},\"budget_frac\":{:.2},\"budget_frac_lo\":{:.2},\"safety_frac\":{:.2},\"clamped_points\":{},\"max_uncorrected_gd_samples\":{:.2},\"min_fir_gd_samples\":{:.2}",
+                    budget_samples_hi, budget_samples_lo, args.budget_frac, args.budget_frac_lo.unwrap_or(args.budget_frac), PHASE_BUDGET_SAFETY, clamped_points, max_clip_samples, min_fir_gd
                 )
             } else {
                 "\"mode\":\"zero\"".to_string()
