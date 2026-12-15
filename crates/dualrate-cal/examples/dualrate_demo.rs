@@ -4,6 +4,7 @@
 //!   cargo run -p khaen-dualrate-cal --release --example dualrate_demo -- \
 //!       [--out <目录>] [--seed 20261216] [--joint-rounds 2] [--hf-mode fir|peq]
 //!       [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan] [--no-plan]
+//!       [--in-channels 22] [--fold-src 3,4,5,6,7] [--block-size 128]
 //!
 //! 产出：report.md、result.json、filters.json、dualrate.plan 与 SVG 图（01..08）。
 //! 全部为离线仿真结果，不含任何实测数据。
@@ -44,6 +45,7 @@ struct Args {
     emit_plan: bool,
     in_channels: u16,
     fold_src: Vec<u16>,
+    block_size: u32,
 }
 
 fn parse_args() -> Result<Args> {
@@ -57,6 +59,7 @@ fn parse_args() -> Result<Args> {
         emit_plan: true,
         in_channels: 0,
         fold_src: Vec::new(),
+        block_size: 256,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -94,10 +97,16 @@ fn parse_args() -> Result<Args> {
                     .map(|t| t.trim().parse::<u16>())
                     .collect::<std::result::Result<Vec<_>, _>>()?;
             }
+            "--block-size" => {
+                a.block_size = next(&mut i)?.parse()?;
+                if a.block_size == 0 {
+                    bail!("--block-size 必须 > 0");
+                }
+            }
             "--plan" => a.emit_plan = true,
             "--no-plan" => a.emit_plan = false,
             "-h" | "--help" => {
-                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 3,4,5,6,7]");
+                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 3,4,5,6,7] [--block-size N]");
                 std::process::exit(0);
             }
             other => bail!("未知参数 {other}"),
@@ -406,6 +415,7 @@ fn main() -> Result<()> {
     let mut plan_info = String::new();
     if args.emit_plan {
         let plan_opts = PlanExportOptions {
+            block_size: args.block_size,
             input_channels: args.in_channels,
             fold_src: args.fold_src.clone(),
             ..PlanExportOptions::default()

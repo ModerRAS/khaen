@@ -4,8 +4,10 @@
 **多测量位置、复数幅相统一建模、LR4 分频器进入求解器、交越区联合优化**的离线设计系统，
 并导出实时 DSP 可直接执行的系数包（JSON + 可选 ABI v3 `.plan`）。
 
-> 状态：离线设计/仿真 + 自动化测试；`.plan` 已通过 `khaen-host --example plan_admit` 准入与 `plan_probe` 检查，
-> 但**未在 N150 实时引擎/真实房间上实测**（设备实测为 NOT_RUN；详见 HANDOFF 报告）。
+> 状态：离线设计/仿真 + 自动化测试；`.plan` 已通过 `khaen-host --example plan_admit` 准入与 `plan_probe` 结构探测。
+> **设备侧**：设备版 plan（22 输入通道 / fold src 3..7 / block 128）已由 peer/lead 在 N150 上 standalone（muted，生产 22in/22out 环境）
+> **实测跑通**（374.98 blocks/s、xruns=0、延迟 959、CPU 增量 ≈48.5% 单核）；真实房间声学测量、生产 daemon apply、4+1 通道、block 64 仍为 NOT_RUN。
+> 详见 `HANDOFF\20261216-dualrate-cal\REPORT.md` §10。
 > 默认案例：`cargo run -p khaen-dualrate-cal --release --example dualrate_demo -- --out <dir>`
 > 产物（report.md / result.json / filters.json / dualrate.plan / 8 张 SVG）见
 > `C:\WorkSpace\Audio\HANDOFF\20261216-dualrate-cal\evidence\demo\`。
@@ -163,14 +165,16 @@ matrix:    rows=S, cols=2S；主带（全速率）δ@255 在 (j, S+j)；低频�
 routing:   lane j → DAC（默认 [0,1,2,3,7]）；block_size 默认 256，dac_channels 22
 ```
 
-默认 `S=5, lf_taps=512, hf_taps=1536`：主带 5×10×256 = 12,800 系数 + 低频带 5×10×512 = 25,600 系数 + crossover 20 biquad×5 = 100 → **38,500 系数**；plan **185,154 B**；`plan_admit` 延迟 **959 样本**、常驻 0.37 MiB、准入**通过**；`plan_probe` 确认：源 0..4 各自只主驱动 DAC0/1/2/3/7（峰 921–1023，E 0.56–1.44），串扰 E≤0.002；源 5..9 同理驱动同一 DAC（HF 支路）。
+默认 `S=5, lf_taps=512, hf_taps=1536`：主带 5×10×256 = 12,800 系数 + 低频带 5×10×512 = 25,600 系数 + crossover 20 biquad×5 = 100 → **38,500 系数**；plan **185,154 B**；`plan_admit` 延迟 **959 样本**、常驻 0.37 MiB、准入**通过**；`plan_probe` 确认：源 0..4 各自只主驱动 DAC0/1/2/3/7（峰 921–1023，E 0.56–1.44），串扰 E≤0.002；源 5..9 同理驱动同一 DAC（HF 支路）。`--block-size` 只改 `content.block_size`（系数/路由/大小不变）。
 
-**设备版导出**（N150 生产：`input_channels=22`，NSP 8ch→slots 3..10，本方案取 NSP 前 5 路 slots 3..7）：
+**block_size 与设备 env**：N150 rt-host env 为 `BLOCK_FRAMES=128`，而本 crate 默认 `block_size=256`。设备版请直接加 `--block-size 128`（与 `plan_set_block` 的 128 副本逐字节相同，sha256 `6b62a80f…`；peer 在 N150 实测的正是该字节流）。`plan_probe` 示例硬编码 `config.block_frames=256`，对 b128 plan 会报 `plan block_size 128 != config block_frames 256`（示例限制，非 plan 问题）；结构探测用同一系数的 b256 导出即可（见 `evidence/demo-device/plan_probe.txt`；b128 报错记录在 `plan_probe_block128_error.txt`）。
+
+**设备版导出**（N150 生产：`input_channels=22`，NSP 8ch→slots 3..10，本方案取 NSP 前 5 路 slots 3..7；block 128）：
 ```powershell
 cargo run -p khaen-dualrate-cal --release --example dualrate_demo -- `
-  --out <dir> --in-channels 22 --fold-src 3,4,5,6,7 --no-phase-compare
+  --out <dir> --in-channels 22 --fold-src 3,4,5,6,7 --block-size 128 --no-phase-compare
 ```
-产物在 `evidence/demo-device/dualrate.plan`（185,154 B，准入通过，延迟 959；`plan_probe` 显示输入源 3..7 驱动 DAC0/1/2/3/7，源 0..2 为 0）；与默认 plan 仅 content/fold src 不同，系数/矩阵/路由一致。
+产物在 `evidence/demo-device/dualrate.plan`（185,154 B，b128，sha256 `6b62a80f…`，与 `plan_set_block` 的 128 副本逐字节相同；准入通过，延迟 959；`plan_probe`（b256 同系数）显示输入源 3..7 驱动 DAC0/1/2/3/7，源 0..2 为 0）；与默认 plan 仅 content/fold src/block_size 不同，系数/矩阵/路由一致。**N150 实测**：standalone muted、生产 22in/22out env、folds src 3..7：374.98 blocks/s、mean 2666 µs、max 3048–3079 µs、over4ms=0、xruns/underrun/stall=0、adaptive 1024 零调整；CPU 64.5% 单核（base 16.0% → 增量 ≈48.5% 单核 ≈1.29 ms/块 ≈48% 块预算）。本机 Windows release `plan_bench` p50 734.3 µs（27.5%）、max 1368.6 µs（51.3%）。→ 单线程能跑，余量约 1/3 块预算；比 phase-1 LF MIMO（增量 33%）重约 1.5×；叠加 per-lane 长 FIR / 低延迟 block 64 / 更多 lane 时多核拆分才必要。
 `khaen-host --example plan_remap_content <in> <out> 22 3,4,5,6,7` 可对已有 plan 做同语义重映射（peer 提供，已用于 phase-1 plan）。
 
 准入限制（host `admission.rs`）：plan ≤ 4 MiB、系数 ≤ 1e6、每格 taps ≤ 4096、延迟 ≤ 8192、nor/low-rate coupling 规则（低频带不受主轴耦合限制）。
@@ -213,6 +217,7 @@ cargo run -p khaen-dualrate-cal --release --example dualrate_demo -- `
 - 时域多速率链：总峰 1279（=1024+255），LF 峰 1290、HF 峰 1279；20–16 kHz 带内重建误差 −32.7 dB（基线 +2.7 dB）；
 - 计算量估算（离线估算，非实测）：LF MIMO 直接卷积 0.04 + HF FIR 0.37 + LR4 0.00 + 矩阵带 0.04 + 重采样 0.01 ≈ **0.46 GMAC/s**；状态 ≈ 82.5 KB；
 - `.plan`：185,154 B、38,500 系数、准入通过、延迟 959 样本、常驻 0.37 MiB。
+- **N150 设备实测（2026-12-16 01:19–01:21，standalone muted，生产 env，b128）**：374.98 blocks/s、mean 2666 µs、max 3048–3079 µs、over4ms=0、xruns=0、underrun=0、stall=0；CPU 64.5% 单核（base 16.0% → 增量 ≈48.5% 单核 ≈1.29 ms/块 ≈48% 块预算）；延迟（admission/图）959；测后恢复生产配置。这是**实时链路运行实测**，不是声学/房间实测。
 
 ## 9. 测试映射（`cargo test -p khaen-dualrate-cal --offline`：53 lib + 6 集成，全绿）
 
@@ -234,15 +239,15 @@ cargo run -p khaen-dualrate-cal --release --example dualrate_demo -- `
 cd C:\WorkSpace\Audio\khaen
 cargo test -p khaen-dualrate-cal --offline
 cargo run -p khaen-dualrate-cal --release --example dualrate_demo -- --out <输出目录>
-cargo run -p khaen-dualrate-cal --release --example dualrate_demo -- --out <设备输出目录> --in-channels 22 --fold-src 3,4,5,6,7 --no-phase-compare
+cargo run -p khaen-dualrate-cal --release --example dualrate_demo -- --out <设备输出目录> --in-channels 22 --fold-src 3,4,5,6,7 --block-size 128 --no-phase-compare
 cargo run -p khaen-host --offline --example plan_admit -- <输出目录>\dualrate.plan
 cargo run -p khaen-host --offline --example plan_probe -- <输出目录>\dualrate.plan
 ```
 
 ## 11. 局限 / NOT_RUN
 
-- 全部结果为**离线仿真预测**；未在 N150 / MOTU / 真实房间测量验证（NOT_RUN）；
-- `.plan` 只做了 host 侧准入（`plan_admit`）与脉冲探测（`plan_probe`）+ ABI 编码/结构断言；**未在 rt-host/N150 上加载运行**（NOT_RUN）；peer 在 N150 上实测的是 phase-1 的 `mimo5-lr4-b128` 重映射 plan（不同设计），不能当作本 dualrate plan 的实测；
+- 算法/指标全部来自**离线仿真预测**；**未做真实房间/UMIK 声学测量**，也**未做端到端 SINAD/THD、A/V 延迟实测**（NOT_RUN）；
+- 设备侧：设备版 plan（22ch/fold 3..7/b128）已在 N150 独立 rt-host 上 standalone（muted，生产 env）**实测运行**（§8/§6.2；延迟 959、xruns 0、CPU 增量 ≈48.5% 单核）；**未做**：生产 daemon 路径 apply（`/api/plan/upload`/项目 apply）、真实 4+1 通道（低音炮无高频）重算与实测、低延迟 block 64 下的 dualrate、长时间 soak（NOT_RUN）；
 - 模拟 plant 假定 5 只全频扬声器、线性时不变声学、无测量噪声/非线性/时变；真实 4 卫星 + 1 低音炮需按“该通道无高频”重设 HF 目标；
 - **模拟假设**：plant 1.8× 尺度；模态沿与直达声相同延迟传播；**远场单延迟近似**（同一扬声器对所有座位共用直达延迟；幅度按距离 1.3–3.2 m 变化）→ HF 相位跨座位相干。真实房间座位间路径差在 HF 处可能 > λ/4，逐扬声器 FIR 不能同时对齐所有座位；HF 稳健目标（功率平均幅度 + 参考位相位）在那种情况下仍稳健，但**逐位置 HF 复误差不会像本仿真一样低**（本仿真 −13.7 dB 含座椅间幅度差）；
 - Linear 相位族目标延迟 ≈22.5 ms（(taps−1)/2 + plant 延迟 + GD_HP）与 21.33 ms 失配 → 参考位复误差 3.1 dB；若需 Linear 也精确对齐，可把 `target_delay` 调到 ≈1077 或缩短 HF taps（未改默认）；MinPhase/PEQ 无附加延迟，相位失配 ~104°；Mixed 是唯一同时满足幅度/相位/延迟的相位族；
