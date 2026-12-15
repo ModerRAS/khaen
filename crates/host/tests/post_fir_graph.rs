@@ -291,6 +291,81 @@ fn direct_and_upols_post_fir_lanes_can_mix_in_one_section() {
 }
 
 #[test]
+fn direct_post_fir_amplitude_and_phase_match_dtft() {
+    // 设计验收：幅度/相位与直接 DTFT 对比（≤0.01 dB / <1°）。
+    // 33 taps、峰在 16；lane1 是 D=16 的纯延迟 δ（只有 taps=D+1 的恒等延迟才合法）。
+    let mut coeffs = vec![0.0f32; 33];
+    for (index, value) in [
+        (12usize, 0.05f32),
+        (14, -0.1),
+        (15, 0.25),
+        (16, 0.6),
+        (17, 0.25),
+        (18, 0.1),
+        (20, -0.05),
+    ] {
+        coeffs[index] = value;
+    }
+    let mut lane1 = vec![0.0f32; 17];
+    lane1[16] = 1.0;
+    let plan = make_plan(
+        128,
+        section(16, vec![(0, coeffs.clone()), (1, lane1)]),
+        None,
+    );
+    let mut graph = PlanGraph::compile(&plan, &config(128), &AdmissionLimits::default())
+        .expect("compile direct post_fir");
+
+    const BLOCK: usize = 128;
+    const BLOCKS: usize = 128;
+    const TOTAL: usize = BLOCK * BLOCKS; // 16384 samples
+    const MEASURE_START: usize = 8192;
+    // k 取整数周期：k=128/512/1024/2048 → 750/3000/6000/12000 Hz @48k。
+    for k in [128usize, 512, 1024, 2048] {
+        let omega = std::f64::consts::TAU * (k as f64) / (TOTAL as f64);
+        let mut input = vec![0.0f32; TOTAL * 2];
+        for n in 0..TOTAL {
+            input[n * 2] = (omega * (n as f64)).cos() as f32;
+        }
+        let mut output = vec![0.0f32; input.len()];
+        graph.process(&input, &mut output);
+
+        let count = TOTAL - MEASURE_START;
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        for n in MEASURE_START..TOTAL {
+            let y = f64::from(output[n * 2]);
+            let phase = omega * (n as f64);
+            re += y * phase.cos();
+            im -= y * phase.sin();
+        }
+        let scale = 2.0 / (count as f64);
+        let measured = (re * scale, im * scale);
+        let (mut h_re, mut h_im) = (0.0f64, 0.0f64);
+        for (index, coeff) in coeffs.iter().enumerate() {
+            let phase = omega * (index as f64);
+            h_re += f64::from(*coeff) * phase.cos();
+            h_im -= f64::from(*coeff) * phase.sin();
+        }
+        let mag_err_db = 20.0 * (measured.0.hypot(measured.1) / h_re.hypot(h_im)).log10();
+        let mut phase_err = (measured.1.atan2(measured.0) - h_im.atan2(h_re)).to_degrees();
+        while phase_err > 180.0 {
+            phase_err -= 360.0;
+        }
+        while phase_err < -180.0 {
+            phase_err += 360.0;
+        }
+        assert!(
+            mag_err_db.abs() < 0.01,
+            "k={k}: magnitude error {mag_err_db} dB (limit 0.01 dB)"
+        );
+        assert!(
+            phase_err.abs() < 0.5,
+            "k={k}: phase error {phase_err} deg (limit 0.5 deg)"
+        );
+    }
+}
+
+#[test]
 fn post_fir_after_matrix_combines_matrix_and_fir_delays() {
     // matrix 满速率 3 taps，首行 δ 在 tap 2 → matrix 延迟 2；post_fir D=5 → 输出峰 7。
     let mut plan = make_plan(
