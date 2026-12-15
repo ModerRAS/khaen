@@ -153,12 +153,12 @@ daemon 进程是设备生命周期状态机的**唯一 owner**（`Absent → Enu
 | 档位 | `KHAEN_BLOCK_FRAMES` | `KHAEN_BUFFER_PERIODS` | `KHAEN_JITTER_FRAMES` | `KHAEN_JITTER_MIN_FRAMES` | 适用与实测 |
 | --- | --- | --- | --- | --- | --- |
 | 缺省（当前生产） | 128 | 4 | 1024 | 0（不设） | 稳态自适应零调整；MIMO/dualrate 方案在此档实测通过 |
-| 低延迟 | 128 | 2 | 384 | 384 | 生产形态 20 s 流 + 5 min 满速 2-period soak：xruns=0、max 3.02–3.19 ms（重启瞬间一次 4.00 ms/over4ms=1）；下限锁 384 防止稳定期下调回 192 后遇迟到峰值再抬升 |
+| 低延迟 | 128 | 2 | 384 | 384 | 生产形态 20 s 流 + 5 min 与 12 min 满速 2-period soak：xruns=0；12 min soak 全程仅启动首窗一次 4.41 ms（over4ms=1），其后 142 窗 max ≤3.12 ms、目标锁 384 零调整（>300 s 未下调）；下限锁 384 防止稳定期下调回 192 后遇迟到峰值再抬升 |
 | MIMO / dualrate | 128 | 4 | 1024 | 0 | MIMO 5×LR4 单核增量 ≈0.9 ms/块（≈33% 单核预算）；dualrate（5×10 tap/band、LR4 IIR、HF fold FIR）≈1.29 ms/块（≈48% 单核预算）；均 xruns/underrun/stall=0 |
-| 低延迟 + MIMO/dualrate（block 64） | 64 | 2 或 4 | 384（2p）/ 1024（4p） | 384（2p）/ 0（4p） | 需 block 64 方案（`plan_set_block` / `plan_remap_content` 副本）；N150 实测 MIMO 51% 单核、dualrate 67% 单核（相对 b128 每核占用几乎不变）；24 s × 4 case 与 120 s soak（2p）均 xruns=0、over4ms=0；2-period 下 dualrate 最坏块 2.11 ms vs 缓冲 2.67 ms（余量 ~0.56 ms） |
+| 低延迟 + MIMO/dualrate（block 64） | 64 | 2 或 4 | 384（2p）/ 1024（4p） | 384（2p）/ 0（4p） | 需 block 64 方案（`plan_set_block` / `plan_remap_content` 副本）；N150 实测 MIMO 51% 单核、dualrate 67% 单核（相对 b128 每核占用几乎不变）；24 s × 4 case、120 s 与 10 min soak（2p，dualrate b64）均 xruns=0、over4ms=0；2-period 下 dualrate 最坏块 2.10–2.11 ms vs 缓冲 2.67 ms（余量 ~0.56 ms） |
 
 - **有效下限**：host 侧把设定值夹到 `max(block_frames, min(设定, 该流 max_frames))`；`max_frames = min(环容量 - 4×block, 环容量×3/4, 1536)`，环容量 = `next_pow2(max(4×block, jitter+4×block, 512))`。例：block=128、jitter=384 时环 1024、`max_frames=512`，所以 384 合法；block=128、jitter=1024 时环 2048、`max_frames=1536`。实际生效上限看状态 `input_buffers[].adaptive.max_frames`。
-- **低延迟档注意**：MOTU 实测接受 `buffer_periods=2` 的 128/256 与 64/128、64/256；block 64 需要对应 `block_frames=64` 的项目方案（当前生产方案是 128 块）。MIMO/dualrate 的 b64 副本在 N150 上实测过：MIMO 51% 单核、dualrate 67% 单核，2-period 下 120 s soak 均 xruns=0、over4ms=0，但 dualrate 最坏块 2.11 ms / 2.67 ms 缓冲（余量 ~0.56 ms），>10 min 长稳与出声仍 NOT_RUN。当前 N150 设备仍跑缺省档（periods=4、jitter=1024、min=0）；何时切低延迟档由用户拍板。
+- **低延迟档注意**：MOTU 实测接受 `buffer_periods=2` 的 128/256 与 64/128、64/256；block 64 需要对应 `block_frames=64` 的项目方案（当前生产方案是 128 块）。MIMO/dualrate 的 b64 副本在 N150 上实测过：MIMO 51% 单核、dualrate 67% 单核，2-period 下 120 s soak 均 xruns=0、over4ms=0，但 dualrate 最坏块 2.10–2.11 ms / 2.67 ms 缓冲（余量 ~0.56 ms）；10–12 min 长稳已测（xruns=0/over4ms=0），>30 min 长稳与出声仍 NOT_RUN。当前 N150 设备仍跑缺省档（periods=4、jitter=1024、min=0）；何时切低延迟档由用户拍板。
 - **环境变量合法性**：`KHAEN_JITTER_MIN_FRAMES` 越界（非 0 且 < block_frames 或 > 1536）或非数字 → 启动 fail-closed（不静默夹取）；设 0/不设 = 旧行为。
 
 ## 5. 验证状态（如实标注）
