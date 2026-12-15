@@ -312,7 +312,16 @@ fn fixed_mode_is_bit_identical_with_and_without_arrival_timestamps() {
     assert!(snapshot.recent_adjustments.is_empty());
     assert_eq!(snapshot.floor_frames, 0);
     assert_eq!(snapshot.last_decision, "none");
-    assert_eq!(without.stats(), with.stats(), "累计统计也必须一致");
+    // `session_started_unix_ms` 取墙钟（毫秒）：两个引擎的构造可能跨毫秒边界，
+    // 这属于采样时刻差异、不是行为差异（CI 曾因此偶发红：…809 vs …810）。
+    let mut without_stats = without.stats();
+    let mut with_stats = with.stats();
+    without_stats.session_started_unix_ms = 0;
+    with_stats.session_started_unix_ms = 0;
+    assert_eq!(
+        without_stats, with_stats,
+        "累计统计也必须一致（墙钟起点除外）"
+    );
 }
 
 #[test]
