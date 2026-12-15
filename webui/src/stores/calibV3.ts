@@ -48,6 +48,7 @@ import {
   type CalibV3MeasureJobRequest,
   type CalibV3MeasureProbe,
   type CalibV3MeasureReport,
+  type CalibV3MergedApplyReceipt,
   type CalibV3Solution,
   type CalibV3SolveApplyError,
   type CalibV3CompareResponse,
@@ -67,6 +68,7 @@ import {
   parseChannelsText,
   parseLevelText
 } from '../components/calibration/calibV3Curve.ts'
+import { mergedApplySummary } from '../components/calibration/calibV3Apply.ts'
 
 export const CALIB_V3_STEPS = [1, 2, 3, 4] as const
 export type CalibV3Step = (typeof CALIB_V3_STEPS)[number]
@@ -108,8 +110,11 @@ export type CalibV3SolvePhase = 'idle' | 'creating' | 'running' | 'succeeded' | 
 
 /** apply 成功回执（只用 daemon 回执里的字段；缺失为 null，不补值）。 */
 export interface CalibV3ApplyReceipt {
-  /** single = 旧单发（prepare+commit 一次完成）；commit = 两阶段 commit。 */
-  stage: 'single' | 'commit'
+  /**
+   * merged = 合并 apply（POST /api/model/calibration，保留路由/分频/低音管理，T401 主路径）；
+   * single = raw apply 旧单发（prepare+commit 一次完成）；commit = 两阶段 commit。
+   */
+  stage: 'merged' | 'single' | 'commit'
   applied_version: number | null
   previous_version: number | null
   graph_id: string | null
@@ -157,12 +162,16 @@ export interface CalibV3SolveState {
   rollingBack: boolean
   /** 本次 apply 的成功回执。 */
   applyReceipt: CalibV3ApplyReceipt | null
+  /** 本次合并 apply 的完整回执（T374：版本/图号/模态频带/路由格子/产物落盘；raw apply 时为 null）。 */
+  mergedReceipt: CalibV3MergedApplyReceipt | null
   /** 本次 rollback 的成功回执（daemon 事实：回滚后用它的 restored_version）。 */
   rollbackReceipt: CalibV3RollbackReceipt | null
   /** 最近一次 rollback 的失败原文（daemon code/message/details 原样）。 */
   rollbackFailure: CalibV3ApplyFailure | null
   /** 最近一次 apply 的失败原文（本次会话）。 */
   applyFailure: CalibV3ApplyFailure | null
+  /** 最近一次 apply 失败来自哪条路径（merged = 主按钮合并应用；raw = 高级里的直接应用）。 */
+  applyFailureMode: 'merged' | 'raw' | null
   /** job 详情里记录的 apply.error（daemon 侧留痕；只有 code/message）。 */
   applyErrorPersisted: CalibV3SolveApplyError | null
   /** 方案是否已应用（daemon 事实）。 */
@@ -307,9 +316,11 @@ export function createInitialSolveState(): CalibV3SolveState {
     applying: false,
     rollingBack: false,
     applyReceipt: null,
+    mergedReceipt: null,
     rollbackReceipt: null,
     rollbackFailure: null,
     applyFailure: null,
+    applyFailureMode: null,
     applyErrorPersisted: null,
     applied: false,
     appliedAt: null
@@ -781,6 +792,8 @@ export interface CalibV3Controller {
   stopSolvePolling(): void
   clearSolve(): void
   applySolve(): Promise<CalibV3Result<CalibV3ApplyReceipt>>
+  /** 第 4 步高级/排障：直接应用原始方案（raw apply，会覆盖路由/低音管理；视图必须先二次确认）。 */
+  applyRawSolve(): Promise<CalibV3Result<CalibV3ApplyReceipt>>
   rollbackSolve(): Promise<CalibV3Result<CalibV3RollbackReceipt>>
   /** 第 4 步：读一次三条曲线对比（只读；缺失项在响应里 null + reasons）。 */
   loadCompare(): Promise<CalibV3Result<CalibV3CompareResponse>>
@@ -1245,7 +1258,9 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     state.solve.solutionNote = null
     state.solve.solutionError = null
     state.solve.applyReceipt = null
+    state.solve.mergedReceipt = null
     state.solve.applyFailure = null
+    state.solve.applyFailureMode = null
     state.solve.applyErrorPersisted = null
     state.solve.rollbackReceipt = null
     state.solve.rollbackFailure = null
@@ -1334,9 +1349,12 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   }
 
   /**
-   * 应用方案：POST /jobs/{id}/apply 旧单发（{}）——prepare+commit 一次完成，只有 applied:true 才算成功。
-   * 失败时把 daemon 的 code/message/details **原样**留在 applyFailure 里（不改写、不降级成"未知错误"），
-   * 并回读一次 job（daemon 会把对账失败写进 job.apply.error）。
+   * 应用方案（主路径，T401）：POST /api/model/calibration {job} —— T374 合并 apply。
+   *
+   * 一步到位：daemon 从该 solve job 读 solution.json、按当前 model 现算指纹生成产物，
+   * 只把模态 EQ 合并进 model 每 lane PEQ 并立即生效；路由/分频/低音管理保留。
+   * 只有 mode:"merged" 才回执成功；失败把 daemon 的 code/message/details **原样**留在
+   * applyFailure 里（不改写、不降级成"未知错误"），并回读一次 job。
    */
   async function applySolve(): Promise<CalibV3Result<CalibV3ApplyReceipt>> {
     if (state.solve.applying) {
@@ -1354,6 +1372,64 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     }
     state.solve.applying = true
     state.solve.applyFailure = null
+    state.solve.applyFailureMode = null
+    state.solve.mergedReceipt = null
+    try {
+      const merged = await deps.api.applyMergedSolve(job.id)
+      const receipt: CalibV3ApplyReceipt = { ...mergedApplySummary(merged) }
+      state.solve.mergedReceipt = merged
+      state.solve.applyReceipt = receipt
+      state.solve.applied = true
+      state.solve.appliedAt = receipt.applied_at
+      await refreshSolveJob()
+      return { ok: true, value: receipt }
+    } catch (error) {
+      const daemon = daemonErrorFrom(error)
+      state.solve.applyFailure =
+        daemon ??
+        {
+          status: 0,
+          code: 'unknown_error',
+          message: error instanceof Error ? error.message : String(error),
+          details: null
+        }
+      state.solve.applyFailureMode = 'merged'
+      state.solve.mergedReceipt = null
+      state.solve.applied = false
+      await refreshSolveJob()
+      return failure(error)
+    } finally {
+      state.solve.applying = false
+    }
+  }
+
+  /**
+   * 直接应用原始方案（高级/排障入口，T401）：POST /jobs/{id}/apply 旧单发（{}）。
+   *
+   * 警告：raw plan 的 content/crossover/matrix/routing 是 identity，会把设计路由/低音管理覆盖掉；
+   * 视图侧必须经二次确认（useConfirmGate + ConfirmDialog）才允许调用本函数。
+   * 失败时同样把 daemon 的 code/message/details 原样留在 applyFailure，并回读一次 job。
+   */
+  async function applyRawSolve(): Promise<CalibV3Result<CalibV3ApplyReceipt>> {
+    if (state.solve.applying) {
+      return { ok: false, error: localError('solve_apply_in_progress', 'apply is already running') }
+    }
+    const job = state.solve.job
+    if (job === null || job.status !== 'succeeded') {
+      return { ok: false, error: localError('solve_not_applicable', 'there is no succeeded solve job to apply') }
+    }
+    if (state.solve.summary === null) {
+      return { ok: false, error: localError('solve_plan_unknown', 'the daemon has not reported a solve summary, so the plan is unknown') }
+    }
+    // raw apply 只按 daemon 的 raw apply 事实判重（合并应用成功不算 raw 已应用：排障入口仍可用）。
+    const rawAlreadyApplied = job.apply_state === 'applied' || state.solve.summary.applied === true
+    if (rawAlreadyApplied) {
+      return { ok: false, error: localError('solve_already_applied', 'this solve job has already been applied directly') }
+    }
+    state.solve.applying = true
+    state.solve.applyFailure = null
+    state.solve.applyFailureMode = null
+    state.solve.mergedReceipt = null
     try {
       const outcome = await deps.api.applyJob(job.id)
       const receipt = receiptFromOutcome(outcome)
@@ -1372,6 +1448,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
           message: error instanceof Error ? error.message : String(error),
           details: null
         }
+      state.solve.applyFailureMode = 'raw'
       state.solve.applied = false
       await refreshSolveJob()
       return failure(error)
@@ -1514,6 +1591,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     stopSolvePolling,
     clearSolve,
     applySolve,
+    applyRawSolve,
     rollbackSolve,
     loadCompare,
     setCompareGroup,

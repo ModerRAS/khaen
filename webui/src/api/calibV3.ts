@@ -31,6 +31,7 @@ import {
   type CalibrationJobStatus,
   type CalibrationRollbackOutcome
 } from './calibration.ts'
+import { parseMergedApplyReceipt } from '../components/calibration/calibV3Apply.ts'
 
 /** 组派生 schema。 */
 export const CALIB_V3_GROUPS_SCHEMA = 'khaen-calibration-groups/v1'
@@ -661,6 +662,112 @@ export interface CalibV3DaemonError {
   code: string
   message: string
   details: Record<string, unknown> | null
+}
+
+/* ------------------------------------------- 第 4 步合并 apply（T374 / T401） */
+
+/** 合并 apply 写请求的超时（毫秒）：daemon 要现编译 model 再提交，比只读超时宽松。 */
+export const CALIB_V3_MERGED_APPLY_TIMEOUT_MS = 30000
+
+/** POST /api/model/calibration 的请求体：恰一个 job 字段（多出字段会被 400）。 */
+export interface CalibV3MergedApplyRequest {
+  job: string
+}
+
+/** 合并回执 applied.calibration.lanes[]（每 lane 合并的段数）。 */
+export interface CalibV3MergedCalibrationLane {
+  index: number
+  channel: string | null
+  bands: number
+}
+
+/** 合并回执 applied.calibration.artifact_install（校准产物落盘事实）。 */
+export interface CalibV3MergedArtifactInstall {
+  sha256: string | null
+  persisted: boolean | null
+}
+
+/** 合并回执 applied.calibration（配置里实际生效的校准回执）。 */
+export interface CalibV3MergedAppliedCalibration {
+  used: boolean
+  session_id: string | null
+  config_fingerprint: string | null
+  modal_bands: number | null
+  lanes: CalibV3MergedCalibrationLane[]
+  artifact_install: CalibV3MergedArtifactInstall | null
+}
+
+/** 合并回执 applied.modal_eq（预检/编译的合并摘要）。 */
+export interface CalibV3MergedModalEq {
+  used: boolean
+  bands: number | null
+  lanes: number[]
+}
+
+/** 合并回执 applied.artifact（由求解 job 现算出的校准产物；直接送产物时为 null）。 */
+export interface CalibV3MergedArtifact {
+  session_id: string | null
+  sample_rate: number | null
+  config_fingerprint: string | null
+  solution_sha256: string | null
+  bands: number | null
+  lanes: number[]
+  channels_without_bands: number[]
+  artifact_sha256: string | null
+  preview: Record<string, unknown> | null
+}
+
+/** 合并回执 applied 段（daemon 写路径回执原文；apply_at 可能是块号或字符串）。 */
+export interface CalibV3MergedApplied {
+  version: number | null
+  config_version: number | null
+  dac_channels: number | null
+  apply_at: string | number | null
+  latency: Record<string, unknown> | null
+  calibration: CalibV3MergedAppliedCalibration | null
+  modal_eq: CalibV3MergedModalEq | null
+  artifact: CalibV3MergedArtifact | null
+}
+
+export interface CalibV3MergedModelBefore {
+  version: number | null
+  cells: number | null
+  connected_cells: number | null
+}
+
+export interface CalibV3MergedModelRouting {
+  cells: number | null
+  connected_cells: number | null
+  folds_expected: number | null
+  note: string | null
+}
+
+export interface CalibV3MergedSource {
+  kind: string | null
+  job_id: string | null
+  project: string | null
+  solution_path: string | null
+  solution_sha256: string | null
+  runtime_source: string | null
+  runtime_sample_rate: number | null
+  runtime_lanes: number | null
+}
+
+/**
+ * POST /api/model/calibration 的 200 回执（docs/API.md §7.6）。
+ *
+ * `mode` 必须是 `merged`：非合并响应不能被当成合并成功（解析器 fail-closed）。
+ * 字段全部搬运 daemon 回执，缺失为 null，不补值。
+ */
+export interface CalibV3MergedApplyReceipt {
+  ok: true
+  mode: 'merged'
+  graph_id: string
+  model_written: boolean
+  applied: CalibV3MergedApplied
+  model_before: CalibV3MergedModelBefore | null
+  model_routing: CalibV3MergedModelRouting | null
+  source: CalibV3MergedSource | null
 }
 
 /* --------------------------------------------------------------- 解析辅助 */
@@ -1418,6 +1525,8 @@ export interface CalibV3Api {
   getSolveJob(jobId: string, options?: CalibV3RequestOptions): Promise<CalibV3SolveJobDetail>
   /** POST /jobs/{id}/apply 旧单发（body {}）：prepare+commit 一次完成，成功才回 applied:true。 */
   applyJob(jobId: string, options?: CalibV3RequestOptions): Promise<CalibrationApplyOutcome>
+  /** POST /api/model/calibration {job}：T374 合并 apply（保留路由/分频/低音管理，只合并模态 EQ）。 */
+  applyMergedSolve(jobId: string, options?: CalibV3RequestOptions): Promise<CalibV3MergedApplyReceipt>
   /** POST /jobs/{id}/rollback 旧单发（body {}）：回滚到应用前的版本。 */
   rollbackJob(jobId: string, options?: CalibV3RequestOptions): Promise<CalibrationRollbackOutcome>
   cancelJob(jobId: string, options?: CalibV3RequestOptions): Promise<{ job_id: string | null; status: CalibrationJobStatus | null }>
@@ -1532,6 +1641,15 @@ export function createCalibV3Api(client: ApiClient): CalibV3Api {
 
     async applyJob(jobId, options = {}) {
       return await jobs.applyJob(jobId, null, options)
+    },
+
+    async applyMergedSolve(jobId, options = {}) {
+      // body 恰一个 job 字段（多出字段 daemon 会 400）；写请求走共享 ApiClient 自动带 CSRF。
+      const body = await client.post<unknown>('/api/model/calibration', { job: jobId }, {
+        timeoutMs: CALIB_V3_MERGED_APPLY_TIMEOUT_MS,
+        ...(options.signal ? { signal: options.signal } : {})
+      })
+      return parseMergedApplyReceipt(body)
     },
 
     async rollbackJob(jobId, options = {}) {

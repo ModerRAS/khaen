@@ -4,7 +4,8 @@
  *   第 1 步 测量（只录，single_point_measure job，真实后端状态 + report.json 产物摘要）
  *   第 2 步 按组目标曲线（组来自 GET /groups，画板可拖动 + 键盘，保存/读取/新版本走 target-curves CRUD）
  *   第 3 步 求解（calibration_solve job：选组 + 该组当前目标曲线 -> 轮询真实 job -> solution 摘要/每通道）
- *   第 4 步 应用（POST /jobs/{id}/apply 旧单发：展示将应用的 plan sha256/graph_id -> 回执或 daemon 原文）
+ *   第 4 步 应用（主按钮走 POST /api/model/calibration 合并 apply：保留路由/分频/低音管理，一步到位；
+ *            raw apply 收进高级/排障折叠区并强制二次确认；回滚同样二次确认）
  *
  * 旧页 CalibrationView.vue 按 D-029 保留，路由见 router/index.ts（/calibration/legacy）。
  *
@@ -24,6 +25,20 @@ import CalibV3ComparePanel from '@/components/calibration/CalibV3ComparePanel.vu
 import CalibV3CurveBoard from '@/components/calibration/CalibV3CurveBoard.vue'
 import CalibV3ErrorText from '@/components/calibration/CalibV3ErrorText.vue'
 import { calibrationErrorText, isI18nKey } from '@/components/calibration/calibV3ErrorText'
+import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import { useConfirmGate } from '@/components/common/useConfirmGate'
+import {
+  applyErrorTextKey,
+  applyRawConfirm,
+  applyRetryHintKey,
+  applyRollbackConfirm,
+  formatApplyAt,
+  formatCalibrationLanes,
+  formatChannelList,
+  mergedArtifactSha,
+  mergedModalBands,
+  mergedSolutionSha
+} from '@/components/calibration/calibV3Apply'
 import type { CalibrationErrorInfo, CalibrationJob } from '@/api/calibration'
 import { APPLY_ALREADY_APPLIED, E_SOLVE_PLAN_MISMATCH, type CalibV3CurvePoint } from '@/api/calibV3'
 import {
@@ -551,12 +566,81 @@ function clearSolve(): void {
 /* ------------------------------------------------------- 第 4 步应用 */
 
 const applyReceipt = computed(() => state.solve.applyReceipt)
+const mergedReceipt = computed(() => state.solve.mergedReceipt)
 const applyFailure = computed(() => state.solve.applyFailure)
+const applyFailureMode = computed(() => state.solve.applyFailureMode)
 const applyErrorPersisted = computed(() => state.solve.applyErrorPersisted)
 const hasApplicablePlan = computed(() => solveHasApplicablePlan(state.solve))
 const canApply = computed(
-  () => hasApplicablePlan.value && !solveApplied.value && !state.solve.applying && solveSummary.value !== null
+  () =>
+    hasApplicablePlan.value &&
+    !solveApplied.value &&
+    !state.solve.applying &&
+    !state.solve.rollingBack &&
+    solveSummary.value !== null
 )
+/** raw apply（高级/排障）：只按 daemon 的 raw apply 事实判重；合并应用成功不挡排障入口。 */
+const rawAlreadyApplied = computed(
+  () => state.solve.job?.apply_state === 'applied' || state.solve.summary?.applied === true
+)
+const canApplyRaw = computed(
+  () =>
+    hasApplicablePlan.value &&
+    !rawAlreadyApplied.value &&
+    !state.solve.applying &&
+    !state.solve.rollingBack
+)
+
+/** 稳定错误码 → 可读主句（daemon 的 code/message/details 仍原样在下方展示）。 */
+const applyErrorText = computed<string | null>(() => {
+  const key = applyErrorTextKey(applyFailure.value?.code)
+  return key === null ? null : t(key)
+})
+const applyRetryHint = computed<string | null>(() => {
+  const key = applyRetryHintKey(applyFailure.value?.code)
+  return key === null ? null : t(key)
+})
+const applyPersistedErrorText = computed<string | null>(() => {
+  const key = applyErrorTextKey(applyErrorPersisted.value?.code)
+  return key === null ? null : t(key)
+})
+
+/* -------- 合并回执映射（纯函数在 components/calibration/calibV3Apply.ts） -------- */
+
+const mergedModalBandsValue = computed<number | null>(() =>
+  mergedReceipt.value === null ? null : mergedModalBands(mergedReceipt.value)
+)
+const mergedModalLanesText = computed(
+  () => formatChannelList(mergedReceipt.value?.applied.modal_eq?.lanes ?? []) ?? t('calibV3.notReported')
+)
+const mergedCalibrationLanesText = computed(
+  () => formatCalibrationLanes(mergedReceipt.value?.applied.calibration?.lanes ?? []) ?? t('calibV3.notReported')
+)
+const mergedArtifactShaText = computed(
+  () => (mergedReceipt.value === null ? null : mergedArtifactSha(mergedReceipt.value)) ?? t('calibV3.notReported')
+)
+const mergedSolutionShaText = computed(
+  () => (mergedReceipt.value === null ? null : mergedSolutionSha(mergedReceipt.value)) ?? t('calibV3.notReported')
+)
+const mergedApplyAtText = computed(
+  () => formatApplyAt(mergedReceipt.value?.applied.apply_at ?? null) ?? t('calibV3.notReported')
+)
+
+function mergedRoutingValue(key: 'cells' | 'connected_cells' | 'folds_expected'): string {
+  const routing = mergedReceipt.value?.model_routing ?? null
+  if (routing === null) return t('calibV3.notReported')
+  const value = routing[key]
+  return value === null ? t('calibV3.notReported') : String(value)
+}
+
+function mergedVersionText(value: number | null | undefined): string {
+  return value === null || value === undefined ? t('calibV3.notReported') : String(value)
+}
+
+function mergedYesNo(value: boolean | null | undefined): string {
+  if (value === null || value === undefined) return t('calibV3.notReported')
+  return value ? t('calibV3.step4.mergedYes') : t('calibV3.step4.mergedNo')
+}
 
 /** apply 失败 details 的键值对（原样，不翻译、不挑字段：期望/实际 sha256 也在里面）。 */
 const applyFailureDetails = computed<Array<[string, string]>>(() => {
@@ -596,7 +680,7 @@ const rollbackFailureDetails = computed<Array<[string, string]>>(() => {
   return Object.entries(details).map(([key, value]) => [key, detailValueText(value)])
 })
 
-async function rollbackSolve(): Promise<void> {
+async function runRollback(): Promise<void> {
   const result = await calibV3Controller.rollbackSolve()
   if (result.ok) {
     ElMessage.success(t('calibV3.step4.rollbackDone'))
@@ -619,13 +703,57 @@ const appliedVersionText = computed(() => {
 const receiptStageText = computed(() => {
   const stage = applyReceipt.value?.stage ?? null
   if (stage === null) return t('calibV3.notReported')
+  if (stage === 'merged') return t('calibV3.step4.receiptStageMerged')
   return stage === 'commit' ? t('calibV3.step4.receiptStageCommit') : t('calibV3.step4.receiptStageSingle')
 })
 
-async function applySolve(): Promise<void> {
+/** 第 4 步主按钮：一步合并 apply（POST /api/model/calibration，保留路由/分频/低音管理）。 */
+async function applyMergedSolve(): Promise<void> {
   const result = await calibV3Controller.applySolve()
   if (result.ok) {
-    ElMessage.success(t('calibV3.step4.applied'))
+    ElMessage.success(t('calibV3.step4.mergedAppliedDone'))
+    return
+  }
+  if (applyFailure.value === null) ElMessage.error(errorLine(result.error))
+}
+
+/* ------------------------------------------------ 第 4 步：raw apply / 回滚 确认门（T401） */
+
+/** raw apply 的确认门：单击只摆确认框（不写），用户确认后才执行一次。 */
+const {
+  prompt: rawConfirmRequest,
+  running: rawConfirmRunning,
+  ask: askRawConfirm,
+  approve: approveRawConfirm,
+  cancel: cancelRawConfirm
+} = useConfirmGate<null>(async () => {
+  await runRawApply()
+})
+
+/** 回滚的确认门：回滚会换方案/版本，确认后才执行一次。 */
+const {
+  prompt: rollbackConfirmRequest,
+  running: rollbackConfirmRunning,
+  ask: askRollbackConfirm,
+  approve: approveRollbackConfirm,
+  cancel: cancelRollbackConfirm
+} = useConfirmGate<null>(async () => {
+  await runRollback()
+})
+
+function onRawApplyClick(): void {
+  // 只摆确认框：绝不直接调用 controller.applyRawSolve()（raw 方案会覆盖设计路由）。
+  askRawConfirm(applyRawConfirm(t), null)
+}
+
+function onRollbackClick(): void {
+  askRollbackConfirm(applyRollbackConfirm(t), null)
+}
+
+async function runRawApply(): Promise<void> {
+  const result = await calibV3Controller.applyRawSolve()
+  if (result.ok) {
+    ElMessage.success(t('calibV3.step4.rawApplied'))
     return
   }
   if (applyFailure.value === null) ElMessage.error(errorLine(result.error))
@@ -1535,15 +1663,22 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
         </div>
 
         <div class="k-row actions">
-          <button class="k-btn primary c3-apply" type="button" :disabled="!canApply" @click="applySolve">
+          <button
+            class="k-btn primary c3-apply"
+            data-testid="calib-apply-merged"
+            type="button"
+            :disabled="!canApply"
+            @click="applyMergedSolve"
+          >
             {{ state.solve.applying ? t('calibV3.step4.applying') : solveApplied ? t('calibV3.step4.applied') : t('calibV3.step4.apply') }}
           </button>
           <button
             v-if="solveApplied || state.solve.rollingBack"
             class="k-btn ghost c3-rollback"
+            data-testid="calib-rollback"
             type="button"
             :disabled="!canRollback"
-            @click="rollbackSolve"
+            @click="onRollbackClick"
           >
             {{ state.solve.rollingBack ? t('calibV3.step4.rollingBack') : t('calibV3.step4.rollback') }}
           </button>
@@ -1551,7 +1686,31 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
             {{ t('calibV3.step4.refresh') }}
           </button>
         </div>
+        <p class="k-small k-dim c3-apply-merged-hint">{{ t('calibV3.step4.mergedHint') }}</p>
         <p v-if="solveApplied" class="k-small k-dim">{{ t('calibV3.step4.rollbackHint') }}</p>
+
+        <!-- 高级/排障（折叠）：raw apply 会覆盖设计路由/低音管理，必须二次确认（T401）。 -->
+        <details class="c3-more c3-advanced c3-raw-apply" data-testid="calib-apply-raw-advanced">
+          <summary>{{ t('calibV3.step4.rawAdvanced') }}</summary>
+          <div class="c3-warn c3-raw-apply-warn" role="alert">
+            <strong>{{ t('calibV3.step4.rawWarningTitle') }}</strong>
+            <p>{{ t('calibV3.step4.rawWarningBody') }}</p>
+          </div>
+          <div class="k-row actions">
+            <button
+              class="k-btn ghost c3-apply-raw"
+              data-testid="calib-apply-raw"
+              type="button"
+              :disabled="!canApplyRaw"
+              @click="onRawApplyClick"
+            >
+              {{ state.solve.applying ? t('calibV3.step4.applying') : t('calibV3.step4.rawApply') }}
+            </button>
+          </div>
+          <p v-if="!canApplyRaw && !state.solve.applying && !state.solve.rollingBack" class="k-small k-dim">
+            {{ t('calibV3.step4.rawApplyUnavailable') }}
+          </p>
+        </details>
 
         <div v-if="rollbackReceipt !== null" class="c3-summary c3-rollback-receipt">
           <strong>{{ t('calibV3.step4.rollbackReceiptTitle') }}</strong>
@@ -1592,6 +1751,8 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
 
         <div v-if="applyFailure !== null" class="c3-reject c3-apply-error" role="alert">
           <strong>{{ t('calibV3.step4.errorTitle') }}</strong>
+          <p v-if="applyFailureMode === 'raw'" class="k-small k-dim">{{ t('calibV3.step4.rawFailureHint') }}</p>
+          <p v-if="applyErrorText !== null" class="k-small c3-apply-error-text" data-testid="calib-apply-error-text">{{ applyErrorText }}</p>
           <p class="k-small k-dim">{{ t('calibV3.step4.errorHint') }}</p>
           <dl class="c3-reject__list">
             <dt>{{ t('calibV3.step4.errorCode') }}</dt>
@@ -1604,11 +1765,13 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
             </template>
           </dl>
           <p v-if="applyFailureDetails.length === 0" class="k-small k-dim">{{ t('calibV3.step4.errorDetailsEmpty') }}</p>
+          <p v-if="applyRetryHint !== null" class="k-small" data-testid="calib-apply-retry-hint">{{ applyRetryHint }}</p>
           <p v-if="applyMismatch" class="k-small">{{ t('calibV3.step4.mismatchHint') }}</p>
           <p v-if="applyAlreadyApplied" class="k-small">{{ t('calibV3.step4.alreadyAppliedHint') }}</p>
         </div>
         <div v-else-if="applyErrorPersisted !== null" class="c3-reject c3-apply-error" role="alert">
           <strong>{{ t('calibV3.step4.errorTitle') }}</strong>
+          <p v-if="applyPersistedErrorText !== null" class="k-small c3-apply-error-text">{{ applyPersistedErrorText }}</p>
           <p class="k-small k-dim">{{ t('calibV3.step4.errorPersistedHint') }}</p>
           <dl class="c3-reject__list">
             <dt>{{ t('calibV3.step4.errorCode') }}</dt>
@@ -1619,7 +1782,85 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
           <p v-if="applyErrorPersistedMismatch" class="k-small">{{ t('calibV3.step4.mismatchHint') }}</p>
         </div>
 
-        <div v-if="applyReceipt !== null" class="c3-summary c3-apply-receipt">
+        <div v-if="mergedReceipt !== null" class="c3-summary c3-apply-receipt c3-merged-receipt" data-testid="calib-apply-merged-receipt">
+          <strong>{{ t('calibV3.step4.mergedReceiptTitle') }}</strong>
+          <p class="c3-route-kept" data-testid="calib-merged-route-kept">{{ t('calibV3.step4.routePreservedHint') }}</p>
+          <div class="c3-facts">
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.appliedVersion') }}</div>
+              <div class="c3-facts__v k-mono">{{ mergedVersionText(mergedReceipt.applied.version) }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.mergedGraphId') }}</div>
+              <div class="c3-facts__v k-mono">{{ mergedReceipt.graph_id }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.mergedModalBands') }}</div>
+              <div class="c3-facts__v k-mono">{{ mergedModalBandsValue === null ? t('calibV3.notReported') : mergedModalBandsValue }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.mergedModalLanes') }}</div>
+              <div class="c3-facts__v k-mono">{{ mergedModalLanesText }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.mergedApplyAt') }}</div>
+              <div class="c3-facts__v k-mono">{{ mergedApplyAtText }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.mergedDacChannels') }}</div>
+              <div class="c3-facts__v k-mono">{{ mergedVersionText(mergedReceipt.applied.dac_channels) }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.mergedSourceJob') }}</div>
+              <div class="c3-facts__v k-mono">{{ mergedReceipt.source?.job_id ?? t('calibV3.notReported') }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.mergedCalibrationBands') }}</div>
+              <div class="c3-facts__v k-mono">{{ mergedVersionText(mergedReceipt.applied.calibration?.modal_bands ?? null) }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.mergedCalibrationLanes') }}</div>
+              <div class="c3-facts__v k-mono">{{ mergedCalibrationLanesText }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.mergedModelWritten') }}</div>
+              <div class="c3-facts__v">{{ mergedYesNo(mergedReceipt.model_written) }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.mergedArtifactPersisted') }}</div>
+              <div class="c3-facts__v">{{ mergedYesNo(mergedReceipt.applied.calibration?.artifact_install?.persisted) }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.mergedArtifactSha') }}</div>
+              <div class="c3-facts__v k-mono">{{ mergedArtifactShaText }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.mergedSolutionSha') }}</div>
+              <div class="c3-facts__v k-mono">{{ mergedSolutionShaText }}</div>
+            </div>
+          </div>
+          <div class="c3-facts__t">{{ t('calibV3.step4.mergedRoutingTitle') }}</div>
+          <div class="c3-facts">
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.mergedRoutingCells') }}</div>
+              <div class="c3-facts__v k-mono">{{ mergedRoutingValue('cells') }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.mergedRoutingConnected') }}</div>
+              <div class="c3-facts__v k-mono">{{ mergedRoutingValue('connected_cells') }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.mergedRoutingFolds') }}</div>
+              <div class="c3-facts__v k-mono">{{ mergedRoutingValue('folds_expected') }}</div>
+            </div>
+            <div>
+              <div class="c3-facts__t">{{ t('calibV3.step4.mergedModelBeforeVersion') }}</div>
+              <div class="c3-facts__v k-mono">{{ mergedVersionText(mergedReceipt.model_before?.version ?? null) }}</div>
+            </div>
+          </div>
+        </div>
+
+        <div v-else-if="applyReceipt !== null" class="c3-summary c3-apply-receipt">
           <strong>{{ t('calibV3.step4.receiptTitle') }}</strong>
           <div class="c3-facts">
             <div>
@@ -1660,6 +1901,28 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
         </div>
       </template>
     </section>
+
+    <!-- 二次确认（T401）：raw apply 会覆盖设计路由/低音管理；回滚会换方案/版本。 -->
+    <ConfirmDialog
+      :open="rawConfirmRequest !== null"
+      :title="rawConfirmRequest?.title ?? ''"
+      :message="rawConfirmRequest?.message ?? ''"
+      :ok-label="rawConfirmRequest?.ok ?? ''"
+      :cancel-label="t('confirmGate.cancel')"
+      :busy="rawConfirmRunning"
+      @confirm="approveRawConfirm"
+      @cancel="cancelRawConfirm"
+    />
+    <ConfirmDialog
+      :open="rollbackConfirmRequest !== null"
+      :title="rollbackConfirmRequest?.title ?? ''"
+      :message="rollbackConfirmRequest?.message ?? ''"
+      :ok-label="rollbackConfirmRequest?.ok ?? ''"
+      :cancel-label="t('confirmGate.cancel')"
+      :busy="rollbackConfirmRunning"
+      @confirm="approveRollbackConfirm"
+      @cancel="cancelRollbackConfirm"
+    />
   </div>
 </template>
 <style scoped>
@@ -2116,6 +2379,22 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
 .c3-reject__list dd {
   margin: 0;
   overflow-wrap: anywhere;
+}
+
+.c3-route-kept {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--khaen-ok-line);
+  border-radius: 8px;
+  background: var(--khaen-ok-bg);
+  color: var(--khaen-ok-text);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.c3-raw-apply .c3-warn {
+  margin: 6px 0;
 }
 
 .c3-reason-list {

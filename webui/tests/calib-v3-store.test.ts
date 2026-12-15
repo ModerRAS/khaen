@@ -4,7 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { ApiError } from '../src/api/client.ts'
-import type { CalibrationApplyOutcome, CalibrationArtifactDownload, CalibrationJob } from '../src/api/calibration.ts'
+import type { CalibrationArtifactDownload, CalibrationJob } from '../src/api/calibration.ts'
 import type {
   CalibV3Api,
   CalibV3CurveDetail,
@@ -12,6 +12,7 @@ import type {
   CalibV3CurvesResponse,
   CalibV3GroupsResponse,
   CalibV3MeasureReport,
+  CalibV3MergedApplyReceipt,
   CalibV3SolveJobDetail,
   CalibV3SolveSummary
 } from '../src/api/calibV3.ts'
@@ -106,6 +107,7 @@ function fakeApi(overrides: Partial<CalibV3Api> = {}): CalibV3Api {
     createSolveJob: notImplemented,
     getSolveJob: notImplemented,
     applyJob: notImplemented,
+    applyMergedSolve: notImplemented,
     rollbackJob: notImplemented,
     cancelJob: notImplemented,
     downloadArtifact: notImplemented,
@@ -553,6 +555,59 @@ function selectSolve(state: CalibV3State): void {
   state.project = 'default'
 }
 
+/** T401：POST /api/model/calibration 的 200 合并回执（与 docs/API.md §7.6 同形）。 */
+function mergedReceipt(overrides: Partial<CalibV3MergedApplyReceipt> = {}): CalibV3MergedApplyReceipt {
+  return {
+    ok: true,
+    mode: 'merged',
+    graph_id: 'e'.repeat(64),
+    model_written: true,
+    applied: {
+      version: 4,
+      config_version: 4,
+      dac_channels: 8,
+      apply_at: 11,
+      latency: { total_ms: 1.25 },
+      calibration: {
+        used: true,
+        session_id: 'cal-default-1',
+        config_fingerprint: 'fnv1a64:abc',
+        modal_bands: 3,
+        lanes: [
+          { index: 0, channel: 'motu:0', bands: 2 },
+          { index: 7, channel: 'motu:7', bands: 1 }
+        ],
+        artifact_install: { sha256: 'f'.repeat(64), persisted: true }
+      },
+      modal_eq: { used: true, bands: 3, lanes: [0, 7] },
+      artifact: {
+        session_id: 'cal-default-1',
+        sample_rate: 48000,
+        config_fingerprint: 'fnv1a64:abc',
+        solution_sha256: '9'.repeat(64),
+        bands: 3,
+        lanes: [0, 7],
+        channels_without_bands: [3],
+        artifact_sha256: 'f'.repeat(64),
+        preview: { used: true }
+      }
+    },
+    model_before: { version: 3, cells: 4, connected_cells: 4 },
+    model_routing: { cells: 4, connected_cells: 4, folds_expected: 4, note: 'kept' },
+    source: {
+      kind: 'solve_job',
+      job_id: 'job-solve-1',
+      project: 'default',
+      solution_path: 'projects/default/solution/solution.json',
+      solution_sha256: '9'.repeat(64),
+      runtime_source: 'rt-host-channels-status',
+      runtime_sample_rate: 48000,
+      runtime_lanes: 8
+    },
+    ...overrides
+  }
+}
+
 test('buildSolveRequest validates group/curve/project locally (no doomed requests)', () => {
   assert.deepEqual(buildSolveRequest({ group: '', curveId: '', project: '' }), {
     ok: false,
@@ -667,64 +722,48 @@ test('a failed solve keeps the daemon code/message and reports the missing plan 
   assert.equal(solveHasApplicablePlan(state.solve), false)
 })
 
-test('applySolve sends the daemon apply and marks applied from the readback', async () => {
+test('applySolve (T401) sends the merged apply and maps its receipt', async () => {
   const state = createInitialCalibV3State()
   selectSolve(state)
   state.solve.phase = 'succeeded'
   state.solve.job = solveJob({ status: 'succeeded', step: null, progress: 1 })
   state.solve.summary = solveSummary()
-  const appliedJob = solveJob({
-    status: 'succeeded',
-    step: null,
-    progress: 1,
-    apply_state: 'applied',
-    applied_version: 2,
-    apply: {
-      state: 'applied',
-      applied_version: 2,
-      previous_version: 1,
-      applied_at: '2026-12-13T01:02:03Z',
-      plan_sha256: PLAN_SHA,
-      error: null
-    }
-  })
-  const applyCalls: string[] = []
+  const mergedCalls: string[] = []
+  let rawCalls = 0
   const { controller } = makeController(state, {
-    applyJob: async (jobId) => {
-      applyCalls.push(jobId)
-      const outcome: CalibrationApplyOutcome = {
-        kind: 'applied',
-        stage: 'single',
-        applied: true,
-        job_id: jobId,
-        applied_version: 2,
-        previous_version: 1,
-        graph_id: GRAPH_ID,
-        sha256: PLAN_SHA,
-        snapshot: { version: 1, graph_id: GRAPH_ID, sha256: null },
-        ack: { synthetic: false, actual: true },
-        readback: { version: 2 },
-        applied_at: '2026-12-13T01:02:03Z',
-        job: null,
-        reasons: {}
-      }
-      return outcome
+    applyMergedSolve: async (jobId) => {
+      mergedCalls.push(jobId)
+      return mergedReceipt()
     },
-    getSolveJob: async () => solveDetail(appliedJob, { solve: solveSummary({ applied: true }) })
+    applyJob: async () => {
+      rawCalls += 1
+      throw new Error('raw apply must not be called by the main path')
+    },
+    // 合并应用不动 job.apply_state：refresh 后仍按本次回执保持「已应用」。
+    getSolveJob: async () => solveDetail(solveJob({ status: 'succeeded', step: null, progress: 1 }), { solve: solveSummary() })
   })
   const result = await controller.applySolve()
   assert.ok(result.ok)
-  assert.deepEqual(applyCalls, ['job-solve-1'])
-  assert.equal(state.solve.applyReceipt?.stage, 'single')
-  assert.equal(state.solve.applyReceipt?.applied_version, 2)
-  assert.equal(state.solve.applyReceipt?.readback_version, 2)
-  assert.equal(state.solve.appliedAt, '2026-12-13T01:02:03Z')
+  assert.deepEqual(mergedCalls, ['job-solve-1'])
+  assert.equal(rawCalls, 0, '主路径不能发 raw apply')
+  assert.equal(state.solve.applyReceipt?.stage, 'merged')
+  assert.equal(state.solve.applyReceipt?.applied_version, 4)
+  assert.equal(state.solve.applyReceipt?.previous_version, 3)
+  assert.equal(state.solve.applyReceipt?.graph_id, 'e'.repeat(64))
+  assert.equal(state.solve.applyReceipt?.readback_version, null)
+  assert.equal(state.solve.applyReceipt?.sha256, null, '合并回执没有 plan sha，不拿产物 sha 冒充')
+  assert.equal(state.solve.mergedReceipt?.applied.modal_eq?.bands, 3)
+  assert.equal(state.solve.mergedReceipt?.model_routing?.cells, 4)
+  assert.equal(state.solve.mergedReceipt?.model_routing?.folds_expected, 4)
+  assert.equal(state.solve.applyFailureMode, null)
+  // apply_at=11 是块号不是时刻：applied_at 保持 null，不把块号当时刻。
+  assert.equal(state.solve.appliedAt, null)
   assert.equal(state.solve.applyFailure, null)
   assert.equal(solveIsApplied(state.solve), true)
-  assert.equal(state.solve.job?.apply_state, 'applied')
+  assert.equal(state.solve.job?.apply_state, null, '合并 apply 不回写 job.apply_state（daemon 事实）')
 })
 
-test('apply failure keeps E_SOLVE_PLAN_MISMATCH code/message/details verbatim', async () => {
+test('applyRawSolve failure keeps E_SOLVE_PLAN_MISMATCH code/message/details verbatim', async () => {
   const state = createInitialCalibV3State()
   selectSolve(state)
   state.solve.phase = 'succeeded'
@@ -759,10 +798,11 @@ test('apply failure keeps E_SOLVE_PLAN_MISMATCH code/message/details verbatim', 
         { solve: solveSummary(), apply_error: { code: 'E_SOLVE_PLAN_MISMATCH', message: error.message } }
       )
   })
-  const result = await controller.applySolve()
+  const result = await controller.applyRawSolve()
   assert.equal(result.ok, false)
   assert.equal(state.solve.applyFailure?.code, 'E_SOLVE_PLAN_MISMATCH')
   assert.equal(state.solve.applyFailure?.status, 409)
+  assert.equal(state.solve.applyFailureMode, 'raw')
   assert.match(state.solve.applyFailure?.message ?? '', /expected .* actual/)
   assert.equal(state.solve.applyFailure?.details?.step, 'plan_sha256')
   assert.equal(state.solve.applyFailure?.details?.actual_sha256, actual)
@@ -792,12 +832,13 @@ test('a prepare receipt is never treated as an applied plan', async () => {
     }),
     getSolveJob: async () => solveDetail(solveJob({ status: 'succeeded', step: null, progress: 1 }), { solve: solveSummary() })
   })
-  const result = await controller.applySolve()
+  const result = await controller.applyRawSolve()
   assert.equal(result.ok, false)
   assert.equal(state.solve.applyReceipt, null)
   assert.equal(state.solve.applied, false)
   assert.equal(solveIsApplied(state.solve), false)
   assert.match(state.solve.applyFailure?.message ?? '', /not a commit receipt/)
+  assert.equal(state.solve.applyFailureMode, 'raw')
 })
 
 /* ------------------------------------------------------------ 第 4 步回滚 */
