@@ -438,6 +438,15 @@ pub fn drive_loop_with_control<P: PcmOutput + 'static, C: LoopPacer>(
     pacer: &mut C,
     bridge: &mut crate::control::ControlBridge,
 ) -> (ExitCode, DeviceLifecycle) {
+    // denormal（次正规数）处理必须开在**块线程**上：输入非零信号中途断流时，58 段 PEQ 的
+    // 状态会衰减进 f32 次正规区，x86 SSE 慢约 100×（2.66→6.4 ms/块、100% 单核；实测见
+    // HANDOFF/20261215-khaen-rt-input-loss-spin/）。不是 RT 的一部分：未设 KHAEN_RT_PRIORITY
+    // 也必须开；MXCSR 是 per-thread，所以放在块循环入口（本线程），不能放到 main/其它线程。
+    match khaen_core::realtime::enable_denormal_flush() {
+        Ok(true) => eprintln!("khaen-rt-host: denormal flush (FTZ/DAZ) enabled on block thread"),
+        Ok(false) => {}
+        Err(error) => eprintln!("khaen-rt-host: denormal flush not enabled: {error}"),
+    }
     // RT 调度/内存锁是 opt-in：未设置 env 时行为与之前一致。失败只记录，不阻断数据面。
     // 结果同时登记进 rt_purity 自检槽（真实读数来自这里的返回值 + Linux /proc），不编数。
     let requested_priority =

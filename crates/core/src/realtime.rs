@@ -114,6 +114,65 @@ pub fn lock_process_memory() -> Result<(), String> {
     Err("mlockall is only implemented on Linux".to_string())
 }
 
+/// 打开本线程的 x86/SSE flush-to-zero（FTZ）与 denormals-are-zero（DAZ）。
+///
+/// 为什么必须有（2026-12-15 N150 实测，`HANDOFF/20261215-khaen-rt-input-loss-spin/`）：
+/// 输入是**非零信号中途断流**时，58 段 PEQ/biquad 的状态从 ~1e-2 按指数衰减进 f32 次正规
+/// 区（~1e-38 以下）；x86 SSE 处理次正规数会慢约 100 倍——块线程从 2.66 ms/块涨到 6.4 ms/块、
+/// 单核 100%，`KHAEN_RT_PRIORITY=60` 时还会饿死同 CPU 的 `rcuc`/IRQ 线程导致整机 RCU stall；
+/// 全零输入（状态恒 0）不触发，所以冷启动无输入/喂全零包都看不出来。
+///
+/// 语义：DAZ 把次正规输入当 0、FTZ 把下溢结果冲成 0；只影响调用线程（MXCSR 是 per-thread），
+/// 所以**必须在真正跑块循环的线程上调用**（`rt-host` 在 `drive_loop_with_control` 入口调）。
+/// 门限：`|x| < 2^-126` 的样本被清零，对音频（最低有效位也远高于 1e-38）无可测影响。
+///
+/// 返回 `Ok(true)` = 已置位（含原本已置位）；`Ok(false)` = 非 x86_64 平台（no-op，按平台如实报告）；
+/// `Err` 保留给未来平台实现。未调用时保持 IEEE 默认（行为不变）。
+pub fn enable_denormal_flush() -> Result<bool, String> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        const FTZ_BIT: u32 = 1 << 15;
+        const DAZ_BIT: u32 = 1 << 6;
+        write_mxcsr(read_mxcsr() | FTZ_BIT | DAZ_BIT);
+        Ok(true)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        Ok(false)
+    }
+}
+
+/// 读本线程 MXCSR（x86_64：`stmxcsr`）。
+///
+/// 为什么不直接用 `_mm_getcsr`：新版本 rustc 已把它标成 deprecated（提示改用内联汇编）；
+/// `-D warnings` 门禁下会红。内联汇编只碰本栈槽，不触碰其它内存。
+#[cfg(target_arch = "x86_64")]
+fn read_mxcsr() -> u32 {
+    let mut csr: u32 = 0;
+    // SAFETY: `stmxcsr` 只写 `csr` 这个本栈槽；不访问其它内存；不改 EFLAGS。
+    unsafe {
+        std::arch::asm!(
+            "stmxcsr [{0}]",
+            in(reg) core::ptr::addr_of_mut!(csr),
+            options(nostack, preserves_flags)
+        );
+    }
+    csr
+}
+
+/// 写本线程 MXCSR（x86_64：`ldmxcsr`）；只影响当前线程的 SSE 控制状态。
+#[cfg(target_arch = "x86_64")]
+fn write_mxcsr(csr: u32) {
+    // SAFETY: `ldmxcsr` 只读 `csr` 这个本栈槽；不访问其它内存；不改 EFLAGS。
+    unsafe {
+        std::arch::asm!(
+            "ldmxcsr [{0}]",
+            in(reg) core::ptr::addr_of!(csr),
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +201,37 @@ mod tests {
         assert_eq!(parse_flag(Some("true"), false), Ok(true));
         assert_eq!(parse_flag(Some("off"), true), Ok(false));
         assert!(parse_flag(Some("maybe"), false).is_err());
+    }
+
+    /// 非 x86_64 平台如实返回 no-op；x86_64 的置位/行为测试见下一个 #[cfg] 块。
+    #[cfg(not(target_arch = "x86_64"))]
+    #[test]
+    fn denormal_flush_is_noop_off_x86_64() {
+        assert_eq!(enable_denormal_flush(), Ok(false));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn denormal_flush_sets_ftz_daz_and_flushes_subnormals() {
+        const FTZ_DAZ: u32 = (1 << 15) | (1 << 6);
+        // 先清位，确保断言测的是 enable 的效果而不是残留状态；测试线程私有。
+        write_mxcsr(read_mxcsr() & !FTZ_DAZ);
+        assert!(enable_denormal_flush().unwrap());
+        assert_eq!(read_mxcsr() & FTZ_DAZ, FTZ_DAZ, "FTZ/DAZ 位必须已置");
+        // 行为（不依赖计时）：最小次正规数乘 1.0，DAZ/FTZ 下必须变成 +0.0；
+        // 清回普通 IEEE 时应仍是次正规数（非零），证明上面的 0 不是常量折叠/巧合。
+        let sub = std::hint::black_box(f32::from_bits(1));
+        let one = std::hint::black_box(1.0f32);
+        assert_eq!(std::hint::black_box(sub * one).to_bits(), 0);
+        // 二阶滤波器的衰减递推也验证一遍：次正规状态 y <- 0.5*y 应被冲成 0。
+        let mut y = sub;
+        for _ in 0..4 {
+            y = std::hint::black_box(std::hint::black_box(y) * std::hint::black_box(0.5f32));
+        }
+        assert_eq!(y.to_bits(), 0);
+        write_mxcsr(read_mxcsr() & !FTZ_DAZ);
+        let sub_ieee = std::hint::black_box(f32::from_bits(1));
+        let one_ieee = std::hint::black_box(1.0f32);
+        assert_ne!(std::hint::black_box(sub_ieee * one_ieee).to_bits(), 0);
     }
 }
