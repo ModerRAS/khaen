@@ -1,0 +1,20 @@
+[package]
+name = "khaen-dualrate-cal"
+description = "双采样率（48 kHz / 3 kHz）低频 MIMO 与全频段联合校准：离线设计、验证与导出"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "khaen_dualrate_cal"
+path = "src/lib.rs"
+# 文档中的公式/ASCII 图为 text 代码块，没有可执行 doctest；关闭 doctest 收集。
+doctest = false
+
+[dependencies]
+anyhow = "1"
+num-complex = "0.4"
+rustfft = "6.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+khaen-core = { path = "../core" }

@@ -506,6 +506,18 @@ name = "khaen-designer"
 version = "0.2.53"
 
 [[package]]
+name = "khaen-dualrate-cal"
+version = "0.2.53"
+dependencies = [
+ "anyhow",
+ "khaen-core",
+ "num-complex",
+ "rustfft",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "khaen-host"
 version = "0.2.53"
 dependencies = [

@@ -22,6 +22,7 @@ members = [
   "crates/analyze",
   "crates/sound-tool",
   "crates/sound-lab",
+  "crates/dualrate-cal",
   "crates/render",
   "crates/metrics",
   "crates/td-design",

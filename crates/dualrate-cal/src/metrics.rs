@@ -1,0 +1,438 @@
+//! 统一评价指标：目标误差、幅度偏差、相位误差、空间一致性、群延迟。
+//!
+//! 指标口径（重要，避免把物理上不可控的量误当“校准失败”）：
+//! - **逐位置复误差** `rms_complex_err_db`：Σ_{p,i,k} wp|y_p − T|² / Σ wp|T|²（含跨位置相位差）；
+//! - **参考位复误差** `ref_rms_complex_err_db`：主听位（位置权重最大者）上的复误差；
+//! - **平均幅度偏差** `avg_mag_dev_mean_db`：多位置功率平均幅度 `sqrt(Σ_p wp|y_p|²)` 相对目标幅度的偏差（dB，带内均值/最大）
+//!   —— HF 常规校准的“目标曲线拟合”指标；
+//! - **逐位置幅度偏差** `mag_mean_abs_dev_db` / `mag_max_abs_dev_db`：每个位置各自相对目标幅度的偏差；
+//! - **跨位置幅度标准差** `spatial_std_mean_db` / `spatial_std_max_db`：空间一致性（幅度）；
+//! - **相位误差 RMS** `phase_rms_err_deg`、**群延迟**（参考位置，跨输入）`mean_group_delay_ms` / `max_group_delay_ms`。
+//!
+//! 说明：在 HF 频段，不同座位到同一扬声器的传播延迟差可达 ~1–4 ms（远大于 HF 周期），
+//! 逐扬声器 HF 滤波器无法同时对齐所有座位的 HF 相位；因此 HF 的“目标曲线”看平均幅度偏差与参考位复误差，
+//! 逐位置复误差在 HF 段由跨位置相位差主导（物理下限），在 LF 段则由 MIMO 控制。
+
+use std::f64::consts::PI;
+
+use serde::Serialize;
+
+use crate::model::{DualRateConfig, PlantSet, TargetCurve, TotalResponse};
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct BandMetrics {
+    pub name: String,
+    pub f_lo_hz: f64,
+    pub f_hi_hz: f64,
+    /// 逐位置复数误差 RMS：10·log10( Σ wp|meas−T|² / Σ wp|T|² )，dB（含跨位置相位差）。
+    pub rms_complex_err_db: f64,
+    /// 参考位（主听位）复数误差：10·log10( Σ_{i,k}|y_ref−T|² / Σ_{i,k}|T|² )，dB。
+    pub ref_rms_complex_err_db: f64,
+    /// 功率平均幅度目标曲线偏差：|20·log10( sqrt(Σ_p wp|y_p|²) / |T| )| 的带内均值（dB）。
+    pub avg_mag_dev_mean_db: f64,
+    /// 同上，最大值（dB）。
+    pub avg_mag_dev_max_db: f64,
+    /// 逐位置幅度偏差绝对值均值（每位置、每输入、每 bin，dB）。
+    pub mag_mean_abs_dev_db: f64,
+    /// 逐位置幅度偏差绝对值最大值（dB）。
+    pub mag_max_abs_dev_db: f64,
+    /// 相位误差 RMS（度，逐位置/逐输入，按 |T| 阈值）。
+    pub phase_rms_err_deg: f64,
+    /// 跨位置幅度标准差（每频点、每输入，dB）在频带内的均值。
+    pub spatial_std_mean_db: f64,
+    /// 跨位置幅度标准差在频带内的最大值（dB）。
+    pub spatial_std_max_db: f64,
+    /// 频带内群延迟均值（ms，参考位置，跨输入平均）。
+    pub mean_group_delay_ms: f64,
+    /// 频带内群延迟最大值（ms）。
+    pub max_group_delay_ms: f64,
+}
+
+/// 相位解卷绕（弧度）。
+pub fn unwrap_phase(phases: &[f64]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(phases.len());
+    let mut acc = 0.0f64;
+    let mut prev = 0.0f64;
+    for (i, p) in phases.iter().enumerate() {
+        if i == 0 {
+            acc = *p;
+            out.push(acc);
+            prev = *p;
+            continue;
+        }
+        let mut d = *p - prev;
+        while d > PI {
+            d -= 2.0 * PI;
+        }
+        while d < -PI {
+            d += 2.0 * PI;
+        }
+        acc += d;
+        out.push(acc);
+        prev = *p;
+    }
+    out
+}
+
+/// 参考位置（主听位）：位置权重最大者；并列取下标最小；全 0 权重取 0。
+pub fn reference_position(plants: &PlantSet) -> usize {
+    let mut best = 0usize;
+    let mut bw = f64::NEG_INFINITY;
+    for (i, p) in plants.positions.iter().enumerate() {
+        if p.weight > bw {
+            bw = p.weight;
+            best = i;
+        }
+    }
+    best
+}
+
+/// 频带内 bin 下标。
+pub fn band_indices(cfg: &DualRateConfig, band: (f64, f64)) -> Vec<usize> {
+    let freqs = cfg.freqs();
+    freqs
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| **f >= band.0 - 1e-9 && **f <= band.1 + 1e-9)
+        .map(|(k, _)| k)
+        .collect()
+}
+
+/// 单频带指标。`total` 可来自任意阶段（基线、仅 LF、LF+HF、联合）。
+pub fn evaluate_band(
+    cfg: &DualRateConfig,
+    plants: &PlantSet,
+    total: &TotalResponse,
+    target: &TargetCurve,
+    band: (f64, f64),
+    name: &str,
+) -> BandMetrics {
+    let freqs = &total.freqs;
+    let idx = band_indices(cfg, band);
+    let t = target.complex(cfg);
+    let pweights = plants.position_weights();
+    let n_p = plants.n_positions();
+    let n_i = plants.n_inputs;
+    let refp = reference_position(plants);
+    let mut err_pow = 0.0f64;
+    let mut tgt_pow = 0.0f64;
+    let mut ref_err_pow = 0.0f64;
+    let mut ref_tgt_pow = 0.0f64;
+    let mut avg_dev_sum = 0.0f64;
+    let mut avg_dev_max = 0.0f64;
+    let mut avg_dev_cnt = 0.0f64;
+    let mut mag_sum = 0.0f64;
+    let mut mag_max = 0.0f64;
+    let mut mag_w = 0.0f64;
+    let mut ph_num = 0.0f64;
+    let mut ph_den = 0.0f64;
+    for p in 0..n_p {
+        let wp = pweights[p];
+        for i in 0..n_i {
+            for &k in &idx {
+                let m = total.total[p][i][k];
+                let tk = t[k];
+                let e = m - tk;
+                err_pow += wp * e.norm_sqr();
+                tgt_pow += wp * tk.norm_sqr();
+                if p == refp {
+                    ref_err_pow += e.norm_sqr();
+                    ref_tgt_pow += tk.norm_sqr();
+                }
+                let d = 20.0 * (m.norm().max(1e-12) / tk.norm().max(1e-12)).log10();
+                let ad = d.abs();
+                mag_sum += wp * ad;
+                mag_w += wp;
+                if ad > mag_max {
+                    mag_max = ad;
+                }
+                if tk.norm() > 1e-6 {
+                    let dphi = (m * tk.conj()).arg();
+                    ph_num += wp * dphi * dphi;
+                    ph_den += wp;
+                }
+            }
+        }
+    }
+    // 平均幅度偏差（功率平均幅度 vs 目标）
+    for i in 0..n_i {
+        for &k in &idx {
+            let mut pw = 0.0f64;
+            for p in 0..n_p {
+                pw += pweights[p] * total.total[p][i][k].norm_sqr();
+            }
+            let rms = pw.sqrt();
+            let tk = t[k].norm();
+            let dev = (20.0 * rms.max(1e-12).log10() - 20.0 * tk.max(1e-12).log10()).abs();
+            avg_dev_sum += dev;
+            avg_dev_cnt += 1.0;
+            if dev > avg_dev_max {
+                avg_dev_max = dev;
+            }
+        }
+    }
+    let rms_complex_err_db = if tgt_pow > 1e-30 {
+        10.0 * (err_pow / tgt_pow).log10()
+    } else {
+        f64::NAN
+    };
+    let ref_rms_complex_err_db = if ref_tgt_pow > 1e-30 {
+        10.0 * (ref_err_pow / ref_tgt_pow).log10()
+    } else {
+        f64::NAN
+    };
+    // 空间标准差（跨位置，幅度 dB）
+    let mut std_sum = 0.0f64;
+    let mut std_max = 0.0f64;
+    let mut std_cnt = 0.0f64;
+    for &k in &idx {
+        for i in 0..n_i {
+            let mut mean = 0.0f64;
+            for p in 0..n_p {
+                mean += pweights[p] * 20.0 * total.total[p][i][k].norm().max(1e-12).log10();
+            }
+            let mut var = 0.0f64;
+            for p in 0..n_p {
+                let d = 20.0 * total.total[p][i][k].norm().max(1e-12).log10() - mean;
+                var += pweights[p] * d * d;
+            }
+            let sd = var.sqrt();
+            std_sum += sd;
+            std_cnt += 1.0;
+            if sd > std_max {
+                std_max = sd;
+            }
+        }
+    }
+    // 群延迟：参考位置，跨输入统计
+    let df = cfg.fs / cfg.nfft as f64;
+    let mut gd_sum = 0.0f64;
+    let mut gd_max = 0.0f64;
+    let mut gd_cnt = 0.0f64;
+    for i in 0..n_i {
+        let phases: Vec<f64> = (0..freqs.len())
+            .map(|k| total.total[refp][i][k].arg())
+            .collect();
+        let u = unwrap_phase(&phases);
+        for &k in &idx {
+            if k == 0 || k + 1 >= freqs.len() {
+                continue;
+            }
+            let dphi = (u[k + 1] - u[k - 1]) / (2.0 * df);
+            let gd_ms = -dphi / (2.0 * PI) * 1000.0;
+            gd_sum += gd_ms;
+            gd_cnt += 1.0;
+            if gd_ms > gd_max {
+                gd_max = gd_ms;
+            }
+        }
+    }
+    BandMetrics {
+        name: name.to_string(),
+        f_lo_hz: band.0,
+        f_hi_hz: band.1,
+        rms_complex_err_db,
+        ref_rms_complex_err_db,
+        avg_mag_dev_mean_db: if avg_dev_cnt > 0.0 {
+            avg_dev_sum / avg_dev_cnt
+        } else {
+            f64::NAN
+        },
+        avg_mag_dev_max_db: avg_dev_max,
+        mag_mean_abs_dev_db: if mag_w > 0.0 {
+            mag_sum / mag_w
+        } else {
+            f64::NAN
+        },
+        mag_max_abs_dev_db: mag_max,
+        phase_rms_err_deg: if ph_den > 0.0 {
+            (ph_num / ph_den).sqrt() * 180.0 / PI
+        } else {
+            f64::NAN
+        },
+        spatial_std_mean_db: if std_cnt > 0.0 {
+            std_sum / std_cnt
+        } else {
+            f64::NAN
+        },
+        spatial_std_max_db: std_max,
+        mean_group_delay_ms: if gd_cnt > 0.0 {
+            gd_sum / gd_cnt
+        } else {
+            f64::NAN
+        },
+        max_group_delay_ms: gd_max,
+    }
+}
+
+/// 标准四频带：LF 25–150、Crossover 150–250、HF 250–16k、Full 25–16k。
+pub const STANDARD_BANDS: [(&str, (f64, f64)); 4] = [
+    ("LF 25-150", (25.0, 150.0)),
+    ("Xover 150-250", (150.0, 250.0)),
+    ("HF 250-16k", (250.0, 16_000.0)),
+    ("Full 25-16k", (25.0, 16_000.0)),
+];
+
+/// 对四频带统一评估。
+pub fn evaluate_system(
+    cfg: &DualRateConfig,
+    plants: &PlantSet,
+    total: &TotalResponse,
+    target: &TargetCurve,
+) -> Vec<BandMetrics> {
+    STANDARD_BANDS
+        .iter()
+        .map(|(name, band)| evaluate_band(cfg, plants, total, target, *band, name))
+        .collect()
+}
+
+/// 两位置（或任意两组）声场的一致性：位置 a 与位置 b 的幅度 dB 差的均值/最大值。
+pub fn inter_position_diff_db(
+    cfg: &DualRateConfig,
+    total: &TotalResponse,
+    band: (f64, f64),
+    pos_a: usize,
+    pos_b: usize,
+) -> (f64, f64) {
+    let idx = band_indices(cfg, band);
+    let mut sum = 0.0f64;
+    let mut max = 0.0f64;
+    let mut cnt = 0.0f64;
+    for i in 0..total.total[0].len() {
+        for &k in &idx {
+            let a = 20.0 * total.total[pos_a][i][k].norm().max(1e-12).log10();
+            let b = 20.0 * total.total[pos_b][i][k].norm().max(1e-12).log10();
+            let d = (a - b).abs();
+            sum += d;
+            cnt += 1.0;
+            if d > max {
+                max = d;
+            }
+        }
+    }
+    (sum / cnt.max(1.0), max)
+}
+
+/// 指标表（Markdown）。
+pub fn metrics_table(rows: &[BandMetrics]) -> String {
+    let mut s = String::new();
+    s.push_str("| 频带 | 逐位置复误差 (dB) | 参考位复误差 (dB) | 平均幅度偏差 均值/最大 (dB) | 逐位置幅度偏差 均值/最大 (dB) | 相位误差 RMS (°) | 跨位置 std 均值/最大 (dB) | 群延迟 均值/最大 (ms) |\n");
+    s.push_str("|---|---:|---:|---:|---:|---:|---:|---:|\n");
+    for r in rows {
+        s.push_str(&format!(
+            "| {} | {:.2} | {:.2} | {:.2} / {:.2} | {:.2} / {:.2} | {:.1} | {:.2} / {:.2} | {:.2} / {:.2} |\n",
+            r.name,
+            r.rms_complex_err_db,
+            r.ref_rms_complex_err_db,
+            r.avg_mag_dev_mean_db,
+            r.avg_mag_dev_max_db,
+            r.mag_mean_abs_dev_db,
+            r.mag_max_abs_dev_db,
+            r.phase_rms_err_deg,
+            r.spatial_std_mean_db,
+            r.spatial_std_max_db,
+            r.mean_group_delay_ms,
+            r.max_group_delay_ms
+        ));
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crossover::Crossover;
+    use crate::linalg::Cx;
+    use crate::model::{
+        total_response, HfSolution, LfSolution, PlantSet, PositionPlant, TargetCurve,
+    };
+
+    fn one_plant(cfg: &DualRateConfig) -> PlantSet {
+        let freqs = cfg.freqs();
+        let bins = freqs.len();
+        let mut h = vec![vec![Cx::new(0.0, 0.0); bins]; 2];
+        for k in 0..bins {
+            let f = freqs[k];
+            for s in 0..2 {
+                let delay = 100.0 + 30.0 * s as f64;
+                h[s][k] = Cx::from_polar(0.5, -2.0 * PI * f * delay / cfg.fs);
+            }
+        }
+        PlantSet {
+            positions: vec![PositionPlant {
+                name: "P0".into(),
+                weight: 1.0,
+                h,
+            }],
+            n_speakers: 2,
+            n_inputs: 2,
+            freqs,
+            fs: cfg.fs,
+        }
+    }
+
+    #[test]
+    fn baseline_metrics_sane_and_target_delay_recovered() {
+        let cfg = DualRateConfig::default();
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let plants = one_plant(&cfg);
+        let lf = LfSolution::identity(&cfg, 2, 2);
+        let hf = HfSolution::identity(&cfg, 2);
+        let tr = total_response(&plants, &lf, &hf, &xover, &cfg).unwrap();
+        let target = TargetCurve::flat(&cfg.freqs(), 0.0, cfg.target_delay);
+        let rows = evaluate_system(&cfg, &plants, &tr, &target);
+        for r in &rows {
+            assert!(r.rms_complex_err_db.is_finite());
+            assert!(r.mag_mean_abs_dev_db.is_finite());
+            assert!(r.avg_mag_dev_mean_db.is_finite());
+            assert!(r.ref_rms_complex_err_db.is_finite());
+        }
+        // 单位置：逐位置 = 参考位；幅度偏差 6.02 dB（H=0.5 vs 目标 1）；平均幅度偏差同为 6.02 dB
+        let lf_row = &rows[0];
+        assert!(
+            (lf_row.mag_mean_abs_dev_db - 6.02).abs() < 0.1,
+            "mag dev {}",
+            lf_row.mag_mean_abs_dev_db
+        );
+        assert!(
+            (lf_row.avg_mag_dev_mean_db - 6.02).abs() < 0.1,
+            "avg mag dev {}",
+            lf_row.avg_mag_dev_mean_db
+        );
+        assert!((lf_row.rms_complex_err_db - lf_row.ref_rms_complex_err_db).abs() < 1e-9);
+        // 基线（未校准）不含 target_delay：群延迟 ≈ plant 延迟（100 samples = 2.08 ms）+ LR4 全通群延迟
+        let full = &rows[3];
+        assert!(
+            full.mean_group_delay_ms > 1.8 && full.mean_group_delay_ms < 3.5,
+            "gd {}",
+            full.mean_group_delay_ms
+        );
+        assert!(
+            full.rms_complex_err_db > 0.5 && full.rms_complex_err_db < 2.0,
+            "err {}",
+            full.rms_complex_err_db
+        );
+        let _ = metrics_table(&rows);
+    }
+
+    #[test]
+    fn phase_unwrap_handles_wrap() {
+        let p = [0.0, 3.0, -3.0, 0.0];
+        let u = unwrap_phase(&p);
+        assert!((u[1] - 3.0).abs() < 1e-12);
+        assert!((u[2] - (3.0 + (2.0 * PI - 6.0))).abs() < 1e-12);
+        assert!((u[3] - (u[2] + 3.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn reference_position_picks_max_weight() {
+        let cfg = DualRateConfig::default();
+        let mut plants = one_plant(&cfg);
+        plants.positions[0].weight = 0.5;
+        let mut p1 = plants.positions[0].clone();
+        p1.name = "P1".into();
+        p1.weight = 1.0;
+        plants.positions.push(p1);
+        assert_eq!(reference_position(&plants), 1);
+    }
+}

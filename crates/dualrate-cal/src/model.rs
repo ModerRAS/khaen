@@ -1,0 +1,762 @@
+//! 双采样率校准系统的数据模型：配置、声学测量（plant）、目标曲线、权重、滤波器解与
+//! 统一总响应评估。
+//!
+//! 频率网格：`nfft` 点（48 kHz 网格，默认 16384 → Δf ≈ 2.93 Hz，bins 0..=8192）。
+//! LF 滤波器以 3 kHz 采样，固定补零到 `nfft/16` 点做 FFT：3 kHz 网格 Δf = 3000/1024 = 2.93 Hz
+//! 与 48 kHz 网格完全对齐，故 LF 响应直接落在 48 kHz bin 0..=512（0–1500 Hz），更高 bin 记 0。
+
+use std::f64::consts::PI;
+
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::crossover::{biquad_response, peaking_biquad, Biquad, Crossover};
+use crate::linalg::{fir_response, Cx, Fft};
+
+/// 双采样率系统配置。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DualRateConfig {
+    /// 输入/输出采样率（Hz）。
+    pub fs: f64,
+    /// 低频支路降采样倍数（48 kHz → fs / lf_factor）。
+    pub lf_factor: usize,
+    /// LR4 分频点（Hz）。
+    pub fc_hz: f64,
+    /// 设计频率网格 FFT 长度（48 kHz 网格，2 的幂）。
+    pub nfft: usize,
+    /// LF MIMO FIR 长度（3 kHz 采样点）。
+    pub lf_taps: usize,
+    /// HF 校准 FIR 长度（48 kHz 采样点）；PEQ 模式不使用。
+    pub hf_taps: usize,
+    /// 名义目标延迟（48 kHz 采样点）；同时作为 LF/HF 对准的时间基准。
+    pub target_delay: usize,
+    /// 重采样器每相抽头数（与引擎 `RationalResampler` 一致，默认 16）。
+    pub resampler_taps_per_phase: usize,
+    /// 重采样器归一化截止（相对低速率 Nyquist，引擎默认 0.9）。
+    pub resampler_cutoff_norm: f64,
+}
+
+impl Default for DualRateConfig {
+    fn default() -> Self {
+        Self {
+            fs: 48_000.0,
+            lf_factor: 16,
+            fc_hz: 200.0,
+            nfft: 16_384,
+            lf_taps: 512,
+            hf_taps: 1536,
+            target_delay: 1024,
+            resampler_taps_per_phase: 16,
+            resampler_cutoff_norm: 0.9,
+        }
+    }
+}
+
+impl DualRateConfig {
+    /// 低频支路采样率（Hz）。
+    pub fn fs_lf(&self) -> f64 {
+        self.fs / self.lf_factor as f64
+    }
+    /// 设计网格 bin 数（0..=nfft/2）。
+    pub fn bins(&self) -> usize {
+        self.nfft / 2 + 1
+    }
+    /// LF 滤波器 FFT 长度（3 kHz 网格，= nfft / lf_factor）。
+    pub fn lf_fft_len(&self) -> usize {
+        self.nfft / self.lf_factor
+    }
+    /// LF 滤波器的有效 bin 上界（0..=nfft/(2·lf_factor)），即 3 kHz 域 Nyquist。
+    pub fn lf_valid_bins(&self) -> usize {
+        self.lf_fft_len() / 2 + 1
+    }
+    /// 48 kHz 设计网格频率（Hz）。
+    pub fn freqs(&self) -> Vec<f64> {
+        (0..self.bins())
+            .map(|k| k as f64 * self.fs / self.nfft as f64)
+            .collect()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.fs <= 0.0 || self.lf_factor == 0 {
+            bail!("非法 fs/lf_factor");
+        }
+        if !self.nfft.is_power_of_two() || self.nfft < 256 || self.nfft % self.lf_factor != 0 {
+            bail!(
+                "nfft 必须是 2 的幂、能被 lf_factor 整除且 >= 256（当前 {}）",
+                self.nfft
+            );
+        }
+        if self.lf_factor > self.nfft {
+            bail!("lf_factor 过大");
+        }
+        let fs_lf = self.fs_lf();
+        if fs_lf <= 0.0 {
+            bail!("非法低频采样率");
+        }
+        if self.fc_hz <= 0.0 || self.fc_hz >= fs_lf / 2.0 {
+            bail!(
+                "分频点 fc={} Hz 必须落在 (0, fs_lf/2={}) 内",
+                self.fc_hz,
+                fs_lf / 2.0
+            );
+        }
+        if self.lf_taps == 0 || self.lf_taps > self.lf_fft_len() {
+            bail!(
+                "lf_taps={} 必须落在 1..={}（3 kHz 域 FFT 长度）",
+                self.lf_taps,
+                self.lf_fft_len()
+            );
+        }
+        if self.hf_taps == 0 || self.hf_taps > self.nfft {
+            bail!("hf_taps={} 必须落在 1..={}", self.hf_taps, self.nfft);
+        }
+        if self.target_delay >= self.nfft {
+            bail!("target_delay 必须 < nfft");
+        }
+        Ok(())
+    }
+}
+
+/// 单一测量位置（麦克风）的声学 plant：`h[s][k]` = 扬声器 s 到该位置的复频响。
+#[derive(Clone, Debug)]
+pub struct PositionPlant {
+    /// 位置名（如“皇帝位/左/右”）。
+    pub name: String,
+    /// 位置权重（目标/空间项中的相对权重，内部归一化）。
+    pub weight: f64,
+    /// `h[s][bin]`，s ∈ 0..S。
+    pub h: Vec<Vec<Cx>>,
+}
+
+/// 多位置声学测量集合。假定输入通道 i 与扬声器 i 一一对应（I == S）。
+#[derive(Clone, Debug)]
+pub struct PlantSet {
+    pub positions: Vec<PositionPlant>,
+    pub n_speakers: usize,
+    pub n_inputs: usize,
+    pub freqs: Vec<f64>,
+    pub fs: f64,
+}
+
+impl PlantSet {
+    pub fn bins(&self) -> usize {
+        self.freqs.len()
+    }
+    pub fn n_positions(&self) -> usize {
+        self.positions.len()
+    }
+    /// 归一化位置权重（和为 1；全 0 时等权）。
+    pub fn position_weights(&self) -> Vec<f64> {
+        let mut w: Vec<f64> = self.positions.iter().map(|p| p.weight.max(0.0)).collect();
+        let s: f64 = w.iter().sum();
+        if s <= 0.0 {
+            vec![1.0 / w.len().max(1) as f64; w.len()]
+        } else {
+            w.iter_mut().for_each(|v| *v /= s);
+            w
+        }
+    }
+    pub fn validate(&self, cfg: &DualRateConfig) -> Result<()> {
+        cfg.validate()?;
+        if self.positions.is_empty() {
+            bail!("至少需要一个测量位置");
+        }
+        if self.n_speakers == 0 {
+            bail!("扬声器数量必须 > 0");
+        }
+        if self.n_inputs != self.n_speakers {
+            bail!(
+                "当前模型要求输入通道数 == 扬声器数（HF 校准按扬声器对角；LF MIMO 为 S×I），得到 I={} S={}",
+                self.n_inputs,
+                self.n_speakers
+            );
+        }
+        let bins = cfg.bins();
+        if self.freqs.len() != bins {
+            bail!("freqs 长度 {} != cfg.bins() {}", self.freqs.len(), bins);
+        }
+        for (k, f) in self.freqs.iter().enumerate() {
+            let want = k as f64 * cfg.fs / cfg.nfft as f64;
+            if (f - want).abs() > 1e-9 {
+                bail!("freqs[{k}]={f} 与配置网格 {want} 不符");
+            }
+        }
+        if (self.fs - cfg.fs).abs() > 1e-9 {
+            bail!("plant fs={} != cfg.fs={}", self.fs, cfg.fs);
+        }
+        for p in &self.positions {
+            if p.h.len() != self.n_speakers {
+                bail!(
+                    "位置 {} 的 h 行数 {} != S={}",
+                    p.name,
+                    p.h.len(),
+                    self.n_speakers
+                );
+            }
+            for (s, row) in p.h.iter().enumerate() {
+                if row.len() != bins {
+                    bail!(
+                        "位置 {} 扬声器 {} 的 h 长度 {} != bins {}",
+                        p.name,
+                        s,
+                        row.len(),
+                        bins
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 目标曲线：每 bin 的幅度（dB）与整体延迟（48 kHz 采样点）。
+/// 目标复响应 `T(f) = 10^(gain_db/20) · e^{-j2π f·delay/fs}`。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TargetCurve {
+    pub gain_db: Vec<f64>,
+    pub delay_samples: usize,
+}
+
+impl TargetCurve {
+    /// 平坦目标（所有 bin 同一 dB）。
+    pub fn flat(freqs: &[f64], gain_db: f64, delay_samples: usize) -> Self {
+        Self {
+            gain_db: vec![gain_db; freqs.len()],
+            delay_samples,
+        }
+    }
+    /// 由 (Hz, dB) 控制点在 log-f 上线性插值（端点外平延）。
+    pub fn from_points(freqs: &[f64], points: &[(f64, f64)], delay_samples: usize) -> Result<Self> {
+        if points.len() < 2 {
+            bail!("目标曲线至少需要 2 个控制点");
+        }
+        let mut pts = points.to_vec();
+        pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        if pts.iter().any(|p| p.0 <= 0.0) {
+            bail!("控制点频率必须 > 0");
+        }
+        let mut gain_db = Vec::with_capacity(freqs.len());
+        for f in freqs {
+            let f = f.max(1e-6);
+            let db = if f <= pts[0].0 {
+                pts[0].1
+            } else if f >= pts[pts.len() - 1].0 {
+                pts[pts.len() - 1].1
+            } else {
+                let mut seg = 0;
+                for i in 0..pts.len() - 1 {
+                    if f >= pts[i].0 && f <= pts[i + 1].0 {
+                        seg = i;
+                        break;
+                    }
+                }
+                let (f0, d0) = pts[seg];
+                let (f1, d1) = pts[seg + 1];
+                let t = (f.ln() - f0.ln()) / (f1.ln() - f0.ln());
+                d0 + t * (d1 - d0)
+            };
+            gain_db.push(db);
+        }
+        Ok(Self {
+            gain_db,
+            delay_samples,
+        })
+    }
+    /// 目标复响应（长度 = cfg.bins()）。
+    pub fn complex(&self, cfg: &DualRateConfig) -> Vec<Cx> {
+        let bins = cfg.bins();
+        let delay = self.delay_samples as f64;
+        (0..bins)
+            .map(|k| {
+                let f = k as f64 * cfg.fs / cfg.nfft as f64;
+                let mag = 10f64.powf(self.gain_db.get(k).copied().unwrap_or(0.0) / 20.0);
+                let phase = -2.0 * PI * f * delay / cfg.fs;
+                Cx::from_polar(mag, phase)
+            })
+            .collect()
+    }
+}
+
+/// 余弦平滑阶跃：f<=a → 0，f>=b → 1。
+pub fn smoothstep(f: f64, a: f64, b: f64) -> f64 {
+    if f <= a {
+        0.0
+    } else if f >= b {
+        1.0
+    } else {
+        let t = (f - a) / (b - a);
+        0.5 - 0.5 * (PI * t).cos()
+    }
+}
+
+/// 统一目标函数 J = J_target + μ·J_spatial + λ·J_regularization 的权重配置。
+///
+/// 约定：所有频带权重都是“软”的（余弦过渡），交越区 150–250 Hz 在联合目标里被单独加权；
+/// 不使用硬切 200 Hz。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Weights {
+    /// LF MIMO 阶段目标误差的逐 bin 权重（25–150 为 1，150→260 余弦降为 0，<10 Hz 为 0）。
+    pub lf_freq: Vec<f64>,
+    /// LF 空间项 J_spatial 的逐 bin 权重。
+    pub lf_spatial_freq: Vec<f64>,
+    /// HF 校准阶段目标误差的逐 bin 权重（<80 Hz 为 0，80→300 升到 1，18k→20k 降为 0；软过渡，不硬切）。
+    pub hf_freq: Vec<f64>,
+    /// HF 空间项逐 bin 权重（默认仅作可选；`hf_spatial_weight=0` 时不用）。
+    pub hf_spatial_freq: Vec<f64>,
+    /// 联合阶段的逐 bin 权重：25–150 为 1，150–250 交越区升到 2.0（单独加权），>250 为 1，>18 kHz 衰减。
+    pub joint_freq: Vec<f64>,
+    /// 联合阶段空间项逐 bin 权重（主要保护 LF 空间结果）。
+    pub joint_spatial_freq: Vec<f64>,
+    /// LF 阶段 μ（空间差异项相对目标误差的权重）。
+    pub lf_spatial_weight: f64,
+    /// HF 阶段 μ（默认为 0：HF 以多位置加权平均为目标）。
+    pub hf_spatial_weight: f64,
+    /// 联合阶段 μ。
+    pub joint_spatial_weight: f64,
+    /// LF 正则化系数（相对 Tikhonov，按有效算子增益归一化）。
+    pub lf_reg: f64,
+    /// HF 正则化系数。
+    pub hf_reg: f64,
+    /// LF 滤波器最大增益（dB，在 `lf_cap_band` 内检查 |W_LF|）。
+    pub lf_max_gain_db: f64,
+    /// HF 滤波器最大增益（dB，在 `hf_cap_band` 内检查 |W_HF|）。
+    pub hf_max_gain_db: f64,
+    /// LF 增益上限检查频带（Hz）。
+    pub lf_cap_band: (f64, f64),
+    /// HF 增益上限检查频带（Hz）。
+    pub hf_cap_band: (f64, f64),
+}
+
+impl Weights {
+    /// 默认权重：LF 目标 25–150 Hz，交越 150–250，HF 300 Hz 起软过渡；联合阶段交越 ×2。
+    pub fn default_for(cfg: &DualRateConfig) -> Self {
+        let freqs = cfg.freqs();
+        let bins = freqs.len();
+        let mut w = Weights {
+            lf_freq: vec![0.0; bins],
+            lf_spatial_freq: vec![0.0; bins],
+            hf_freq: vec![0.0; bins],
+            hf_spatial_freq: vec![0.0; bins],
+            joint_freq: vec![0.0; bins],
+            joint_spatial_freq: vec![0.0; bins],
+            lf_spatial_weight: 0.8,
+            hf_spatial_weight: 0.0,
+            joint_spatial_weight: 0.6,
+            lf_reg: 0.01,
+            hf_reg: 0.01,
+            lf_max_gain_db: 24.0,
+            hf_max_gain_db: 18.0,
+            lf_cap_band: (20.0, 1400.0),
+            hf_cap_band: (100.0, 20_000.0),
+        };
+        for (k, f) in freqs.iter().enumerate() {
+            let f = *f;
+            w.lf_freq[k] = smoothstep(f, 10.0, 25.0) * (1.0 - smoothstep(f, 150.0, 260.0));
+            w.lf_spatial_freq[k] = smoothstep(f, 10.0, 25.0) * (1.0 - smoothstep(f, 150.0, 280.0));
+            w.hf_freq[k] = smoothstep(f, 80.0, 300.0) * (1.0 - smoothstep(f, 18_000.0, 20_000.0));
+            w.hf_spatial_freq[k] =
+                smoothstep(f, 200.0, 400.0) * (1.0 - smoothstep(f, 12_000.0, 16_000.0));
+            let xover_boost =
+                1.0 + smoothstep(f, 150.0, 170.0) * (1.0 - smoothstep(f, 230.0, 250.0));
+            w.joint_freq[k] =
+                smoothstep(f, 10.0, 25.0) * (1.0 - smoothstep(f, 17_000.0, 20_000.0)) * xover_boost;
+            w.joint_spatial_freq[k] =
+                smoothstep(f, 10.0, 25.0) * (1.0 - smoothstep(f, 150.0, 300.0));
+            // joint_freq 在 170–230 区间应为 2.0，边界余弦过渡
+            if f >= 170.0 && f <= 230.0 {
+                w.joint_freq[k] = 2.0 * smoothstep(f, 10.0, 25.0);
+            }
+        }
+        w
+    }
+
+    pub fn validate(&self, cfg: &DualRateConfig) -> Result<()> {
+        let bins = cfg.bins();
+        for (name, v) in [
+            ("lf_freq", &self.lf_freq),
+            ("lf_spatial_freq", &self.lf_spatial_freq),
+            ("hf_freq", &self.hf_freq),
+            ("hf_spatial_freq", &self.hf_spatial_freq),
+            ("joint_freq", &self.joint_freq),
+            ("joint_spatial_freq", &self.joint_spatial_freq),
+        ] {
+            if v.len() != bins {
+                bail!("权重组 {name} 长度 {} != bins {}", v.len(), bins);
+            }
+            if v.iter().any(|x| !x.is_finite() || *x < 0.0) {
+                bail!("权重组 {name} 含非有限值或负值");
+            }
+        }
+        if self.lf_spatial_weight < 0.0
+            || self.hf_spatial_weight < 0.0
+            || self.joint_spatial_weight < 0.0
+        {
+            bail!("空间权重 μ 必须 >= 0");
+        }
+        if self.lf_reg < 0.0 || self.hf_reg < 0.0 {
+            bail!("正则化系数必须 >= 0");
+        }
+        for (name, band) in [
+            ("lf_cap_band", self.lf_cap_band),
+            ("hf_cap_band", self.hf_cap_band),
+        ] {
+            if !(band.0 > 0.0 && band.1 > band.0) {
+                bail!("频带 {name} 非法: {:?}", band);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// LF MIMO 滤波器解：`filters[s][i][t]`，3 kHz 采样，S 扬声器 × I 输入。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LfSolution {
+    pub taps: usize,
+    pub filters: Vec<Vec<Vec<f64>>>,
+}
+
+impl LfSolution {
+    /// 未校准的 LF 支路：单位矩阵（每个输入直通到同序号扬声器，δ[0]）。
+    pub fn identity(cfg: &DualRateConfig, n_speakers: usize, n_inputs: usize) -> Self {
+        let mut filters = vec![vec![vec![0.0; cfg.lf_taps]; n_inputs]; n_speakers];
+        for s in 0..n_speakers.min(n_inputs) {
+            filters[s][s][0] = 1.0;
+        }
+        Self {
+            taps: cfg.lf_taps,
+            filters,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HfMode {
+    /// 48 kHz 因果 FIR 校准（混合/线性/最小相位由 `phase` 决定）。
+    Fir,
+    /// 参量均衡（peaking biquad 级联，最小相位）。
+    Peq,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PhaseMode {
+    /// 混合相位：直接对目标复响应做因果 LS（含延迟/target_delay 与分频相位补偿）。
+    Mixed,
+    /// 线性相位：目标取幅值 × 线性相位 e^{-jω(taps-1)/2}。
+    Linear,
+    /// 最小相位：由目标幅值经倒谱法得到最小相位响应。
+    MinPhase,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PeqBand {
+    pub fc_hz: f64,
+    pub q: f64,
+    pub gain_db: f64,
+}
+
+/// HF 校准滤波器解：FIR 模式用 `fir[s][t]`（48 kHz），PEQ 模式用 `peq[s]`。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HfSolution {
+    pub mode: HfMode,
+    pub phase: PhaseMode,
+    pub fir: Vec<Vec<f64>>,
+    pub peq: Vec<Vec<PeqBand>>,
+}
+
+impl HfSolution {
+    /// 未校准的 HF 支路：每个扬声器 δ[0]。
+    pub fn identity(cfg: &DualRateConfig, n_speakers: usize) -> Self {
+        let mut fir = vec![vec![0.0; cfg.hf_taps]; n_speakers];
+        for s in 0..n_speakers {
+            fir[s][0] = 1.0;
+        }
+        Self {
+            mode: HfMode::Fir,
+            phase: PhaseMode::Mixed,
+            fir,
+            peq: vec![Vec::new(); n_speakers],
+        }
+    }
+}
+
+/// 频域评估 LF 滤波器：返回 `[S][I][bins]`（0–1500 Hz 有效，更高 bin 为 0）。
+pub fn eval_lf_filters(lf: &LfSolution, cfg: &DualRateConfig) -> Result<Vec<Vec<Vec<Cx>>>> {
+    cfg.validate()?;
+    let bins = cfg.bins();
+    let n_s = lf.filters.len();
+    let n_i = lf.filters.first().map_or(0, |r| r.len());
+    let mut out = vec![vec![vec![Cx::new(0.0, 0.0); bins]; n_i]; n_s];
+    let fft = Fft::new(cfg.lf_fft_len());
+    for s in 0..n_s {
+        for i in 0..n_i {
+            let taps = &lf.filters[s][i];
+            if taps.len() > cfg.lf_fft_len() {
+                bail!(
+                    "LF 滤波器 taps 长度 {} > lf_fft_len {}",
+                    taps.len(),
+                    cfg.lf_fft_len()
+                );
+            }
+            out[s][i] = fir_response(taps, &fft, bins);
+        }
+    }
+    Ok(out)
+}
+
+/// 频域评估 HF 滤波器：返回 `[S][bins]`。
+pub fn eval_hf_filters(hf: &HfSolution, cfg: &DualRateConfig) -> Result<Vec<Vec<Cx>>> {
+    cfg.validate()?;
+    let freqs = cfg.freqs();
+    let bins = cfg.bins();
+    match hf.mode {
+        HfMode::Fir => {
+            let n_s = hf.fir.len();
+            if hf.fir.iter().any(|t| t.len() > cfg.nfft) {
+                bail!("HF FIR taps 长度超过 nfft={}", cfg.nfft);
+            }
+            let fft = Fft::new(cfg.nfft);
+            let mut out = Vec::with_capacity(n_s);
+            for s in 0..n_s {
+                out.push(fir_response(&hf.fir[s], &fft, bins));
+            }
+            Ok(out)
+        }
+        HfMode::Peq => {
+            let n_s = hf.peq.len();
+            let mut out = Vec::with_capacity(n_s);
+            for s in 0..n_s {
+                out.push(peq_response(&hf.peq[s], &freqs, cfg.fs));
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// 级联 peaking biquad 的复频响。
+pub fn peq_response(bands: &[PeqBand], freqs: &[f64], fs: f64) -> Vec<Cx> {
+    let mut resp = vec![Cx::new(1.0, 0.0); freqs.len()];
+    for b in bands {
+        let bq: Biquad = peaking_biquad(b.fc_hz, b.q, b.gain_db, fs);
+        for (k, f) in freqs.iter().enumerate() {
+            resp[k] *= biquad_response(&bq, 2.0 * PI * f / fs);
+        }
+    }
+    resp
+}
+
+/// 目标按 LR4 分频分摊：`T_LF = T·C_LP/(C_LP+C_HP)`，`T_HF = T·C_HP/(C_LP+C_HP)`；
+/// 两者之和恒等于 T（C_LP+C_HP 为全通）。
+pub fn split_targets(
+    target: &TargetCurve,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+) -> (Vec<Cx>, Vec<Cx>) {
+    let freqs = cfg.freqs();
+    let t = target.complex(cfg);
+    let (c_lp, c_hp) = xover.responses(&freqs);
+    let mut t_lf = vec![Cx::new(0.0, 0.0); freqs.len()];
+    let mut t_hf = vec![Cx::new(0.0, 0.0); freqs.len()];
+    for k in 0..freqs.len() {
+        let ap = c_lp[k] + c_hp[k];
+        let inv = Cx::new(1.0, 0.0) / ap;
+        t_lf[k] = t[k] * c_lp[k] * inv;
+        t_hf[k] = t[k] * c_hp[k] * inv;
+    }
+    (t_lf, t_hf)
+}
+
+/// 完整系统总响应（每个位置、每个内容输入）。
+#[derive(Clone, Debug)]
+pub struct TotalResponse {
+    pub freqs: Vec<f64>,
+    pub c_lp: Vec<Cx>,
+    pub c_hp: Vec<Cx>,
+    /// `[p][i][bin]`：LF 支路贡献 `C_LP·Σ_s H[p][s]·W_LF[s][i]`。
+    pub lf: Vec<Vec<Vec<Cx>>>,
+    /// `[p][i][bin]`：HF 支路贡献 `C_HP·H[p][i]·W_HF[i]`（对角假设）。
+    pub hf: Vec<Vec<Vec<Cx>>>,
+    /// `[p][i][bin]`：`lf + hf`。
+    pub total: Vec<Vec<Vec<Cx>>>,
+}
+
+/// 统一模型评估：`H_total = H·(C_LP·W_LF + C_HP·W_HF)`（逐位置、逐输入）。
+pub fn total_response(
+    plants: &PlantSet,
+    lf: &LfSolution,
+    hf: &HfSolution,
+    xover: &Crossover,
+    cfg: &DualRateConfig,
+) -> Result<TotalResponse> {
+    plants.validate(cfg)?;
+    let freqs = plants.freqs.clone();
+    let bins = freqs.len();
+    let (c_lp, c_hp) = xover.responses(&freqs);
+    let wlf = eval_lf_filters(lf, cfg)?;
+    let whf = eval_hf_filters(hf, cfg)?;
+    let n_s = plants.n_speakers;
+    let n_i = plants.n_inputs;
+    let n_p = plants.n_positions();
+    if wlf.len() != n_s || wlf.iter().any(|r| r.len() != n_i) {
+        bail!("LF 滤波器维度 [{n_s}?][{n_i}?] 与 plant S={n_s} I={n_i} 不符");
+    }
+    if whf.len() != n_s {
+        bail!("HF 滤波器数量 {} != S={}", whf.len(), n_s);
+    }
+    if n_i > n_s {
+        bail!("输入数 I={n_i} 不能超过扬声器数 S={n_s}（HF 对角假设）");
+    }
+    let mut lf_out = vec![vec![vec![Cx::new(0.0, 0.0); bins]; n_i]; n_p];
+    let mut hf_out = vec![vec![vec![Cx::new(0.0, 0.0); bins]; n_i]; n_p];
+    let mut total = vec![vec![vec![Cx::new(0.0, 0.0); bins]; n_i]; n_p];
+    for p in 0..n_p {
+        for i in 0..n_i {
+            for k in 0..bins {
+                let mut sum = Cx::new(0.0, 0.0);
+                for s in 0..n_s {
+                    sum += plants.positions[p].h[s][k] * wlf[s][i][k];
+                }
+                let l = c_lp[k] * sum;
+                let h = if i < n_s {
+                    c_hp[k] * plants.positions[p].h[i][k] * whf[i][k]
+                } else {
+                    Cx::new(0.0, 0.0)
+                };
+                lf_out[p][i][k] = l;
+                hf_out[p][i][k] = h;
+                total[p][i][k] = l + h;
+            }
+        }
+    }
+    Ok(TotalResponse {
+        freqs,
+        c_lp,
+        c_hp,
+        lf: lf_out,
+        hf: hf_out,
+        total,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_plants(cfg: &DualRateConfig) -> PlantSet {
+        let freqs = cfg.freqs();
+        let bins = freqs.len();
+        let mut h = vec![vec![Cx::new(0.0, 0.0); bins]; 2];
+        for k in 0..bins {
+            let f = freqs[k];
+            let d1 = (-2.0 * PI * f * 100.0 / cfg.fs).exp();
+            let d2 = (-2.0 * PI * f * 150.0 / cfg.fs).exp();
+            h[0][k] = Cx::from_polar(0.5, 0.0) * Cx::new(d1.cos(), d1.sin());
+            h[1][k] = Cx::from_polar(0.4, 0.0) * Cx::new(d2.cos(), d2.sin());
+        }
+        PlantSet {
+            positions: vec![PositionPlant {
+                name: "P0".into(),
+                weight: 1.0,
+                h,
+            }],
+            n_speakers: 2,
+            n_inputs: 2,
+            freqs,
+            fs: cfg.fs,
+        }
+    }
+
+    #[test]
+    fn split_targets_sum_to_target_and_compensate_crossover() {
+        let cfg = DualRateConfig::default();
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let target = TargetCurve::flat(&cfg.freqs(), -3.0, cfg.target_delay);
+        let t = target.complex(&cfg);
+        let (t_lf, t_hf) = split_targets(&target, &cfg, &xover);
+        for k in 0..t.len() {
+            assert!((t_lf[k] + t_hf[k] - t[k]).norm() < 1e-9);
+        }
+        // 用分支目标直接合成（W_LF = T_LF/C_LP，W_HF = T_HF/C_HP）应还原 T
+        let (c_lp, c_hp) = xover.responses(&cfg.freqs());
+        for k in [10, 50, 68, 100, 512, 1000] {
+            let recon = c_lp[k] * (t_lf[k] / c_lp[k]) + c_hp[k] * (t_hf[k] / c_hp[k]);
+            assert!((recon - t[k]).norm() < 1e-9, "bin {k}");
+        }
+        // 200 Hz 附近（网格上最近 bin 199.2 Hz）两支路目标近似相等（各 T/2）；
+        // 精确的 fc 不在 48 kHz/16384 网格上，故允许 ~2% 偏差。
+        let k200 = (200.0 * cfg.nfft as f64 / cfg.fs).round() as usize;
+        assert!((t_lf[k200] - t_hf[k200]).norm() < 0.05 * t[k200].norm());
+    }
+
+    #[test]
+    fn identity_solution_reproduces_plant_times_allpass() {
+        let cfg = DualRateConfig::default();
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let plants = tiny_plants(&cfg);
+        let lf = LfSolution::identity(&cfg, 2, 2);
+        let hf = HfSolution::identity(&cfg, 2);
+        let tr = total_response(&plants, &lf, &hf, &xover, &cfg).unwrap();
+        let k_lf_max = cfg.lf_valid_bins() - 1; // 512 → 1500 Hz
+        for i in 0..2 {
+            for k in 0..cfg.bins() {
+                let h = plants.positions[0].h[i][k];
+                if k <= k_lf_max {
+                    let ap = tr.c_lp[k] + tr.c_hp[k];
+                    let want = h * ap;
+                    assert!((tr.total[0][i][k] - want).norm() < 1e-9, "i={i} k={k}");
+                    assert!((tr.lf[0][i][k] - tr.c_lp[k] * h).norm() < 1e-9);
+                } else {
+                    // 3 kHz 域 Nyquist 以上 LF 滤波器不可表示（记 0）；此区 LR4 LP <= -70 dB，
+                    // 总响应 = HF 支路。
+                    assert!(tr.lf[0][i][k].norm() < 1e-12);
+                    assert!(
+                        (tr.total[0][i][k] - tr.c_hp[k] * h).norm() < 1e-9,
+                        "i={i} k={k}"
+                    );
+                }
+                assert!((tr.hf[0][i][k] - tr.c_hp[k] * h).norm() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn weights_are_soft_and_boost_crossover() {
+        let cfg = DualRateConfig::default();
+        let w = Weights::default_for(&cfg);
+        w.validate(&cfg).unwrap();
+        let f = cfg.freqs();
+        let at = |v: &[f64], hz: f64| v[(hz * cfg.nfft as f64 / cfg.fs).round() as usize];
+        assert!(at(&w.lf_freq, 60.0) > 0.99);
+        assert!(at(&w.lf_freq, 100.0) > 0.99);
+        assert!(at(&w.lf_freq, 150.0) > 0.99);
+        assert!(at(&w.lf_freq, 200.0) < 0.7 && at(&w.lf_freq, 200.0) > 0.0);
+        assert!(at(&w.lf_freq, 300.0) < 1e-6);
+        assert!(at(&w.hf_freq, 60.0) == 0.0);
+        assert!(at(&w.hf_freq, 200.0) > 0.2 && at(&w.hf_freq, 200.0) < 0.9);
+        assert!(at(&w.hf_freq, 500.0) > 0.99);
+        assert!(at(&w.joint_freq, 100.0) > 0.99);
+        assert!((at(&w.joint_freq, 200.0) - 2.0).abs() < 1e-9);
+        assert!((at(&w.joint_freq, 400.0) - 1.0).abs() < 1e-9);
+        assert!(at(&w.lf_spatial_freq, 200.0) > 0.3);
+        let _ = f;
+    }
+
+    #[test]
+    fn lf_filters_evaluated_on_aligned_grid() {
+        let cfg = DualRateConfig::default();
+        // 3 kHz 域 δ[n-n0] → 48k 网格上应等于 e^{-j2π f n0/3000}，直到 1500 Hz
+        let n0 = 64usize;
+        let mut filters = vec![vec![vec![0.0; cfg.lf_taps]; 1]; 1];
+        filters[0][0][n0] = 1.0;
+        let lf = LfSolution {
+            taps: cfg.lf_taps,
+            filters,
+        };
+        let eval = eval_lf_filters(&lf, &cfg).unwrap();
+        for k in 0..=512 {
+            let f = cfg.freqs()[k];
+            let want = Cx::from_polar(1.0, -2.0 * PI * f * n0 as f64 / cfg.fs_lf());
+            assert!((eval[0][0][k] - want).norm() < 1e-9, "k={k}");
+        }
+        assert!(eval[0][0][513].norm() < 1e-12);
+    }
+}
