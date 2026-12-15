@@ -2,7 +2,9 @@
 //!
 //! 不碰设备：直接在内存里编图、喂冲激、收输出。
 //!
-//! 用法：`cargo run -p khaen-host --example plan_probe -- <a.plan>`
+//! 用法：`cargo run -p khaen-host --example plan_probe -- [--block-frames N] [--minimal] <a.plan>`
+//!
+//! 说明：`--block-frames` 必须与方案的 `block_size` 一致（缺省 256；设备侧 b128 方案传 128）。
 //!
 //! 输出：每个输入 lane 到每个 DAC 通道的冲激响应峰值位置与幅度，
 //! 以及与「按方案系数重建的期望响应」的误差。
@@ -14,10 +16,10 @@ use khaen_host::admission::AdmissionLimits;
 use khaen_host::engine::{EngineConfig, Passthrough, SlotEngine};
 use khaen_host::graph::PlanGraph;
 
-const BLOCK: usize = 256;
-const NBLK: usize = 400; // 400 * 256 = 102400 采样，够覆盖 4081 + 1535*16
+/// 探测时长：至少 102400 采样（覆盖 4081 + 1535*16 等长 FIR/重采样延迟）。
+const PROBE_SAMPLES: usize = 102400;
 
-fn build_minimal() -> Plan {
+fn build_minimal(block: u32) -> Plan {
     use khaen_core::plan::{ContentSection, Fold, MatrixSection, RoutingSection};
     let dacs = [0u16, 1, 2, 3, 7];
     let mut coeffs = vec![0.0f32; 25];
@@ -25,7 +27,7 @@ fn build_minimal() -> Plan {
         coeffs[j * 5 + j] = 1.0;
     }
     Plan {
-        block_size: 256,
+        block_size: block,
         sample_rate: 48_000,
         content: Some(ContentSection {
             in_channels: 5,
@@ -45,19 +47,56 @@ fn build_minimal() -> Plan {
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("用法: plan_probe <a.plan>");
+        eprintln!("用法: plan_probe [--block-frames N] [--minimal] <a.plan>");
         return std::process::ExitCode::from(2);
     }
     // `--minimal`：不读文件，就地构造一个 5×5 单位矩阵方案（1 tap、无 band），
     // 用来隔离「路由/管线」与「多 tap/延迟/band 构造」两类问题。
-    let minimal = args[0] == "--minimal";
+    let mut block: usize = 256;
+    let mut minimal = false;
+    let mut path: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--minimal" => minimal = true,
+            "--block-frames" => {
+                let Some(value) = args.get(index + 1) else {
+                    eprintln!("--block-frames 需要一个正整数");
+                    return std::process::ExitCode::from(2);
+                };
+                match value.parse::<usize>() {
+                    Ok(v) if v > 0 => block = v,
+                    _ => {
+                        eprintln!("--block-frames 必须是正整数: {value}");
+                        return std::process::ExitCode::from(2);
+                    }
+                }
+                index += 1;
+            }
+            other => {
+                if path.is_none() {
+                    path = Some(other.to_string());
+                } else {
+                    eprintln!("未知参数: {other}");
+                    return std::process::ExitCode::from(2);
+                }
+            }
+        }
+        index += 1;
+    }
     let bytes = if minimal {
-        build_minimal().encode_checked().expect("编最小方案")
+        build_minimal(block as u32)
+            .encode_checked()
+            .expect("编最小方案")
     } else {
-        match std::fs::read(Path::new(&args[0])) {
+        let Some(path) = path.as_deref() else {
+            eprintln!("用法: plan_probe [--block-frames N] [--minimal] <a.plan>");
+            return std::process::ExitCode::from(2);
+        };
+        match std::fs::read(Path::new(path)) {
             Ok(b) => b,
             Err(e) => {
-                eprintln!("读不到 {}: {e}", args[0]);
+                eprintln!("读不到 {path}: {e}");
                 return std::process::ExitCode::from(2);
             }
         }
@@ -79,7 +118,7 @@ fn main() -> std::process::ExitCode {
         matrix.taps as usize,
     );
     let cfg = EngineConfig {
-        block_frames: BLOCK,
+        block_frames: block,
         sample_rate: plan.sample_rate,
         input_channels: plan
             .content
@@ -111,6 +150,7 @@ fn main() -> std::process::ExitCode {
         })
         .unwrap_or_default();
 
+    let nblk = PROBE_SAMPLES.div_ceil(block);
     for lane_in in 0..cols {
         let graph = match PlanGraph::compile(&plan, &cfg, &AdmissionLimits::default()) {
             Ok(g) => g,
@@ -131,8 +171,8 @@ fn main() -> std::process::ExitCode {
 
         let in_per_block = cfg.input_samples_per_block();
         let out_per_block = cfg.output_samples_per_block();
-        let mut outs: Vec<Vec<f32>> = vec![Vec::with_capacity(NBLK * out_per_block); n_out];
-        for blk in 0..NBLK {
+        let mut outs: Vec<Vec<f32>> = vec![Vec::with_capacity(nblk * out_per_block); n_out];
+        for blk in 0..nblk {
             let mut input = vec![0.0f32; in_per_block];
             if blk == 0 {
                 // 引擎接口是帧交错：input[frame * in_ch + ch]
@@ -145,7 +185,7 @@ fn main() -> std::process::ExitCode {
                     return std::process::ExitCode::from(1);
                 }
             };
-            for frame in 0..BLOCK {
+            for frame in 0..block {
                 for (c, slot) in outs.iter_mut().enumerate() {
                     slot.push(out[frame * n_out + c]);
                 }
