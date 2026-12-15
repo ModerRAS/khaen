@@ -92,6 +92,18 @@ export function writeResult(fileName: string, data: unknown): void {
 /** 截图到证据目录，文件名 <engine>-<viewport>-<page>.png（用户要求可直接翻）。 */
 export async function shot(page: Page, name: string): Promise<string> {
   const file = path.join(evidenceDir(), name + '.png')
-  await page.screenshot({ path: file, fullPage: false, animations: 'disabled' })
-  return file
+  let lastError: unknown
+  // Chromium 在重 DOM 页面偶发 "Protocol error (Page.captureScreenshot): Unable to capture screenshot"
+  // （2026-12-16 CI：chromium 1440x960 /system/logs 一次）。截图是证据采集，不应把一次浏览器
+  // 协议抖动判成 UI 缺陷；重试 3 次（退避 250/500/750 ms）。若仍失败照实抛出，不静默丢证据。
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await page.screenshot({ path: file, fullPage: false, animations: 'disabled' })
+      return file
+    } catch (error) {
+      lastError = error
+      await page.waitForTimeout(250 * (attempt + 1))
+    }
+  }
+  throw lastError
 }
