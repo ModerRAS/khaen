@@ -137,6 +137,8 @@ daemon 进程是设备生命周期状态机的**唯一 owner**（`Absent → Enu
 | `KHAEN_CAL` | rt-host | 进程内校准播放/采集开关；`off/0` 关闭 | 开 |
 | `KHAEN_START_MUTED` | rt-host | 启动后立即请求应用软件静音（`1/true/on`）；`0/false/off` 才允许启动即输出 | `1`（安全默认） |
 | `KHAEN_BUFFER_PERIODS` | rt-host | ALSA 缓冲 period 数（2..=8）：`buffer_frames = periods × block_frames`；2 = 双缓冲低延迟档，设备接受度需实测（以 hw_params 回读为准，不接受则 fail-closed） | `4` |
+| `KHAEN_JITTER_FRAMES` | rt-host | 自适应输入缓冲初始目标/固定模式延迟（媒体帧；0 = 不预填） | `192`（4 ms @48k） |
+| `KHAEN_JITTER_MIN_FRAMES` | rt-host | 自适应目标**下限**（媒体帧）：目标不会被下调到该值以下，初始目标低于它会被夹到它；0 = 不设（按一块）；合法 0 或 `block_frames..=1536`，实际还会被该流环上限 `max_frames` 夹取（见状态 `input_buffers`） | `0` |
 | `KHAEN_CAL_DIR` | rt-host | 校准产物目录 | `/var/lib/khaen/cal` |
 | `KHAEN_UMIK_DEVICE/SERIAL/CAL_FILE/CAL_SHA256` | rt-host | UMIK 采集声明（必填项缺失即 `mic_declaration_missing`，不猜） | 未声明 |
 | `KHAEN_CAL_CAPTURE_CHANNELS` | rt-host | 采集读块通道数（1ch 设备设 1） | `2` |
@@ -145,6 +147,18 @@ daemon 进程是设备生命周期状态机的**唯一 owner**（`Absent → Enu
 - **MOTU/CueMix 写入边界（硬规则）**：只允许 4 类用途——切采样率、切光口模式（ADAT↔Toslink）、整体静音、整体音量；不做 per-channel 写入，不给未使用 DAC 静音。
 - **测试音安全**：默认关；开启后仍要求 `audible:true`+`confirm:true`、单次 ≤10 s（默认 1 s、-30 dBFS）、自动恢复节目输出、`/api/mute` 可立即打断；真机出声验证需白天窗口与用户许可。
 - **深度诊断**：`GET /api/status` 加法 `mode`（rt-host socket 主路径有真值；file/process/不可用 → null+reason）；`GET /api/meta` 加法 `speaker_test` 能力三态。
+
+### 4.5 低延迟档与 MIMO/dualrate 档参数建议（2026-12-16 N150 实测）
+
+| 档位 | `KHAEN_BLOCK_FRAMES` | `KHAEN_BUFFER_PERIODS` | `KHAEN_JITTER_FRAMES` | `KHAEN_JITTER_MIN_FRAMES` | 适用与实测 |
+| --- | --- | --- | --- | --- | --- |
+| 缺省（当前生产） | 128 | 4 | 1024 | 0（不设） | 稳态自适应零调整；MIMO/dualrate 方案在此档实测通过 |
+| 低延迟 | 128 | 2 | 384 | 384 | 生产形态 20 s 流 + 5 min 满速 2-period soak：xruns=0、max 3.02–3.19 ms（重启瞬间一次 4.00 ms/over4ms=1）；下限锁 384 防止稳定期下调回 192 后遇迟到峰值再抬升 |
+| MIMO / dualrate | 128 | 4 | 1024 | 0 | MIMO 5×LR4 单核增量 ≈0.9 ms/块（≈33% 单核预算）；dualrate（5×10 tap/band、LR4 IIR、HF fold FIR）≈1.29 ms/块（≈48% 单核预算）；均 xruns/underrun/stall=0 |
+
+- **有效下限**：host 侧把设定值夹到 `max(block_frames, min(设定, 该流 max_frames))`；`max_frames = min(环容量 - 4×block, 环容量×3/4, 1536)`，环容量 = `next_pow2(max(4×block, jitter+4×block, 512))`。例：block=128、jitter=384 时环 1024、`max_frames=512`，所以 384 合法；block=128、jitter=1024 时环 2048、`max_frames=1536`。实际生效上限看状态 `input_buffers[].adaptive.max_frames`。
+- **低延迟档注意**：MOTU 实测接受 `buffer_periods=2` 的 128/256 与 64/128、64/256；block 64 需要对应 `block_frames=64` 的项目方案（当前生产方案是 128 块），且 MIMO/dualrate 在 block 64 下的算力余量未测。当前 N150 设备仍跑缺省档（periods=4、jitter=1024、min=0）；何时切低延迟档由用户拍板。
+- **环境变量合法性**：`KHAEN_JITTER_MIN_FRAMES` 越界（非 0 且 < block_frames 或 > 1536）或非数字 → 启动 fail-closed（不静默夹取）；设 0/不设 = 旧行为。
 
 ## 5. 验证状态（如实标注）
 

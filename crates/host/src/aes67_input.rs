@@ -300,6 +300,13 @@ pub struct Aes67InputConfig {
     /// 例：4 ms @48k = 192 帧。该值只决定"首块预填水位"与抖动环容量，不引入额外时钟延迟；
     /// 真实播放延迟由上层媒体时钟策略决定。
     pub jitter_target_frames: usize,
+    /// 自适应目标下限（媒体帧；`0` = 未设置，沿用默认「一块」）。
+    ///
+    /// 只影响 adaptive 控制器：目标不会被下调到该值以下；初始目标低于它时会被夹到它。
+    /// 该值会夹到 `[block_frames, max_frames]`（`max_frames` 由环容量推导，见
+    /// [`crate::input_latency::AdaptiveConfig::for_ring`]）。
+    /// rt-host 用 `KHAEN_JITTER_MIN_FRAMES` 设置它；缺省 0 与旧行为逐字节一致。
+    pub adaptive_min_frames: u64,
 }
 
 impl Default for Aes67InputConfig {
@@ -316,6 +323,7 @@ impl Default for Aes67InputConfig {
             block_frames: crate::engine::DEFAULT_BLOCK_FRAMES,
             adaptive: false,
             jitter_target_frames: 0,
+            adaptive_min_frames: 0,
         }
     }
 }
@@ -1954,9 +1962,19 @@ impl Aes67Input {
         //
         // T340：驻留/300 s 下调/缺口一次到位/floor 记忆的判据全在
         // `crate::input_latency`（写范围是 host；aoip crate 的控制器不再参与生产环）。
-        let adaptive_config = config
-            .adaptive
-            .then(|| AdaptiveConfig::for_ring(config.block_frames as u64, capacity as u64));
+        let adaptive_config = config.adaptive.then(|| {
+            let mut adaptive =
+                AdaptiveConfig::for_ring(config.block_frames as u64, capacity as u64);
+            if config.adaptive_min_frames > 0 {
+                // 下限至少一块、至多环上限的上限（超了由 bounds() 收敛到 max，不 panic）。
+                let block = (config.block_frames as u64).max(1);
+                adaptive.min_frames = config
+                    .adaptive_min_frames
+                    .max(block)
+                    .min(adaptive.max_frames);
+            }
+            adaptive
+        });
         let adaptive_ctl = match adaptive_config {
             Some(adaptive_config) => {
                 AdaptiveLatency::enabled(adaptive_config, config.jitter_target_frames as u64)
@@ -3873,6 +3891,7 @@ mod asrc_unit_tests {
             block_frames: crate::engine::DEFAULT_BLOCK_FRAMES,
             jitter_target_frames: 0,
             adaptive: false,
+            adaptive_min_frames: 0,
         }
     }
 

@@ -30,6 +30,7 @@ fn config(expected_ssrc: Option<u32>) -> Aes67InputConfig {
         block_frames: BLOCK,
         expected_ssrc,
         adaptive: false,
+        adaptive_min_frames: 0,
         jitter_target_frames: 0,
     }
 }

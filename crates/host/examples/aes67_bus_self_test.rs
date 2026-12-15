@@ -46,6 +46,7 @@ fn stream(port: u16, pt: u8, map: &[u16]) -> Aes67InputConfig {
         jitter_target_frames: 4096,
         expected_ssrc: None,
         adaptive: false,
+        adaptive_min_frames: 0,
     }
 }
 

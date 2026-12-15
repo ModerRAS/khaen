@@ -33,6 +33,7 @@ fn config(expected_ssrc: Option<u32>) -> Aes67InputConfig {
         expected_ssrc,
         adaptive: false,
         jitter_target_frames: 0,
+        adaptive_min_frames: 0,
     }
 }
 

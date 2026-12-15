@@ -42,3 +42,25 @@ fn disabled_mode_never_counts_adjustments() {
     }
     assert_eq!(input.stats().adaptive.adjustments, 0);
 }
+
+/// KHAEN_JITTER_MIN_FRAMES：自适应目标下限。初始目标低于下限时，构造即被夹到下限；
+/// 之后控制器永远不会把目标降到下限以下（这里只验构造口径，稳定期下调由 input_latency 单测覆盖）。
+#[test]
+fn adaptive_min_frames_clamps_initial_target_up_to_the_floor() {
+    let mut cfg = config(true);
+    cfg.jitter_target_frames = 128; // 初始低于下限
+    cfg.adaptive_min_frames = 384;
+    let snapshot = Aes67Input::new(cfg).expect("input").adaptive_snapshot();
+    assert_eq!(snapshot.target_frames, 384, "初始目标必须被夹到下限");
+    assert_eq!(snapshot.max_frames, 512, "环上限不变（1024 环 - 4 块）");
+}
+
+/// 下限超过环上限时由 bounds() 收敛到 max_frames，不 panic、不越界。
+#[test]
+fn adaptive_min_frames_above_ring_ceiling_converges_to_max() {
+    let mut cfg = config(true);
+    cfg.adaptive_min_frames = 1536;
+    let snapshot = Aes67Input::new(cfg).expect("input").adaptive_snapshot();
+    assert_eq!(snapshot.target_frames, 512, "夹到环上限");
+    assert_eq!(snapshot.max_frames, 512);
+}

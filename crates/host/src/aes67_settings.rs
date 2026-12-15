@@ -376,6 +376,7 @@ impl InputSettings {
                 expected_ssrc: stream.ssrc,
                 adaptive,
                 jitter_target_frames: target_frames,
+                adaptive_min_frames: 0,
             };
             config.validate().map_err(|error| {
                 SettingsError::new(format!("streams[{index}] is invalid: {error}"))

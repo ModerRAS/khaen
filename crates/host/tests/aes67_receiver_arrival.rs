@@ -181,6 +181,7 @@ fn runtime_config(adaptive: bool) -> RuntimeConfig {
             jitter_target_frames: 0,
             expected_ssrc: None,
             adaptive,
+            adaptive_min_frames: 0,
         },
         engine: EngineConfig {
             block_frames: BLOCK,

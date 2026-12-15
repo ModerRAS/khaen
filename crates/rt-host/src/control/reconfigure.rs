@@ -987,6 +987,8 @@ impl ChannelsState {
             expected_ssrc: self.base_config.input.expected_ssrc,
             // 主流是否自适应来自启动配置：热重配不改变缓冲模式（to_config 沿用 base）。
             adaptive: self.base_config.input.adaptive,
+            // 目标下限同样来自启动配置（KHAEN_JITTER_MIN_FRAMES）；热重配只改通道映射，不重置下限。
+            adaptive_min_frames: self.base_config.input.adaptive_min_frames,
         };
         let mut streams = Vec::with_capacity(1 + self.base_config.additional_inputs.len());
         streams.push(stream(

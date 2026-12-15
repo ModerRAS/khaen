@@ -144,6 +144,7 @@ fn stream_config(addr: Ipv4Addr) -> Aes67InputConfig {
         jitter_target_frames: 0,
         expected_ssrc: None,
         adaptive: false,
+        adaptive_min_frames: 0,
     }
 }
 

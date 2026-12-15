@@ -183,6 +183,7 @@ fn base_config(device: &str) -> RuntimeConfig {
             jitter_target_frames: 0,
             expected_ssrc: None,
             adaptive: false,
+            adaptive_min_frames: 0,
         },
         engine: EngineConfig {
             block_frames: BLOCK_FRAMES,

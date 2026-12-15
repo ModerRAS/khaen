@@ -49,6 +49,7 @@ fn config(jitter_target_frames: usize) -> Aes67InputConfig {
         jitter_target_frames,
         expected_ssrc: None,
         adaptive: false,
+        adaptive_min_frames: 0,
     }
 }
 

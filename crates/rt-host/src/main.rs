@@ -82,6 +82,7 @@
 //! | `KHAEN_AES67_ADDITIONAL_STREAMS` | 未设置 | 额外 AES67 流的 JSON 数组（旧多流配置；与 `KHAEN_AES67_INPUT_FILE` 互斥） |
 //! | `KHAEN_AES67_INPUT_FILE` | 未设置 | 完整多流设置文件（`khaen-aes67-input/v1`；daemon 的「AES67 输入」页写入，优先级最高） |
 //! | `KHAEN_JITTER_FRAMES` | `192` | 首块预填抖动水位（媒体帧；192 = 4 ms @48k，只是自适应起点；0 = 不预填） |
+//! | `KHAEN_JITTER_MIN_FRAMES` | `0`（= 一块） | 自适应输入缓冲**目标下限**（媒体帧）：目标不会被下调到它以下，初始目标低于它会被夹到它；0 = 不设（按一块）；须为 0 或 `block_frames..=1536`，实际还会被该流环上限夹取（有效值见状态 `input_buffers`） |
 //! | `KHAEN_PLAN` | 未设置 | 方案文件路径（ABI v3）；未设置时按 `KHAEN_UNLOADED` 策略运行 |
 //! | `KHAEN_UNLOADED` | `silence` | 未加载方案时的策略：`silence`（fail-closed）或 `passthrough` |
 //! | `KHAEN_START_MUTED` | `1` | 启动后立即请求用户软件静音（1/true/on）；`0` 才允许启动即输出 |
@@ -410,6 +411,7 @@ mod app {
     use khaen_host::{AdmissionLimits, DeviceConfig, DeviceId, EngineConfig, SafetyPolicy};
 
     /// 环境变量读取失败：退出码 2，信息点名变量。
+    #[derive(Debug)]
     pub struct ConfigError(String);
 
     impl ConfigError {
@@ -456,6 +458,26 @@ mod app {
                 "{key} must be 1/true/on or 0/false/off, got {other:?}"
             ))),
         }
+    }
+
+    /// 校验 `KHAEN_JITTER_MIN_FRAMES`：`0` = 未设置（按一块）；否则必须落在 `block_frames..=1536`。
+    ///
+    /// 越界 fail-closed（不静默夹取）：下限比一块还小没有意义；比 32 ms（1536 帧 @48k）还大等于把延迟顶死。
+    /// 通过校验后，host 侧还会把它夹到该流自适应上限 `max_frames`（由环容量推导；见 `input_buffers` 状态）。
+    pub(crate) fn validate_jitter_min_frames(
+        value: u64,
+        block_frames: usize,
+    ) -> Result<u64, ConfigError> {
+        if value == 0 {
+            return Ok(0);
+        }
+        let block = block_frames as u64;
+        if value < block || value > 1536 {
+            return Err(ConfigError::new(format!(
+                "KHAEN_JITTER_MIN_FRAMES must be 0 (unset) or in {block}..=1536 (block_frames={block_frames}), got {value}"
+            )));
+        }
+        Ok(value)
     }
 
     /// 读 SDP 文件（启动期一次；限制 64 KiB，避免误指大文件）。
@@ -642,6 +664,7 @@ mod app {
                 // T311e：与其余路径同一条缺省——额外流也默认开自适应；这个文件格式没有
                 // "每流 mode"字段（加字段属于契约变更），所以来源恒为 default。
                 adaptive: true,
+                adaptive_min_frames: 0,
             };
             config.validate().map_err(|error| {
                 ConfigError::new(format!(
@@ -1345,6 +1368,9 @@ mod app {
         // T311e：缺省也从这里起步——没写 mode 的流跑 adaptive，初始目标就是这 192 帧
         // （48 kHz 下 4 ms，正好一块 128 帧 + 半块余量），控制器再按实测到达偏差收敛。
         let jitter_frames: usize = env_parse("KHAEN_JITTER_FRAMES", 192)?;
+        // 自适应目标下限（KHAEN_JITTER_MIN_FRAMES，缺省 0 = 一块）：对全部输入流生效（主流+额外流+设置文件）。
+        let jitter_min_raw: u64 = env_parse("KHAEN_JITTER_MIN_FRAMES", 0)?;
+        let jitter_min_frames = validate_jitter_min_frames(jitter_min_raw, block_frames)?;
         if let Some(path) = env_optional(khaen_host::AES67_INPUT_FILE_ENV) {
             if env_optional("KHAEN_AES67_SDP").is_some() {
                 return Err(ConfigError::new(
@@ -1370,7 +1396,7 @@ mod app {
                 }
             }
             let (settings, _text, sha256) = read_input_settings_file(&path)?;
-            let resolved = runtime_inputs_from_settings(
+            let mut resolved = runtime_inputs_from_settings(
                 &settings,
                 sample_rate,
                 block_frames,
@@ -1383,6 +1409,10 @@ mod app {
                     error.message()
                 ))
             })?;
+            resolved.primary.adaptive_min_frames = jitter_min_frames;
+            for stream in &mut resolved.additional {
+                stream.adaptive_min_frames = jitter_min_frames;
+            }
             return Ok(ResolvedInputs {
                 primary: resolved.primary,
                 additional: resolved.additional,
@@ -1511,9 +1541,10 @@ mod app {
             // T311e：缺省开自适应（与设置文件路径的缺省一致）。这条链上没有"每流 mode"旋钮，
             // 所以来源如实标 default（见 ResolvedInputs::mode_sources）。
             adaptive: true,
+            adaptive_min_frames: jitter_min_frames,
         };
         // 多路 AES67（IO I3c）：额外的流从 JSON 文件读入；宽度/块长/速率继承主流。
-        let additional_inputs = match env_optional("KHAEN_AES67_ADDITIONAL_STREAMS") {
+        let mut additional_inputs = match env_optional("KHAEN_AES67_ADDITIONAL_STREAMS") {
             Some(path) => {
                 let text = read_streams_file(&path)?;
                 let streams = parse_additional_streams(
@@ -1535,6 +1566,9 @@ mod app {
             }
             None => Vec::new(),
         };
+        for stream in &mut additional_inputs {
+            stream.adaptive_min_frames = jitter_min_frames;
+        }
         // 没有设置文件：这条链上没有任何"每流 mode"旋钮，每一路跑的都是缺省模式
         // （[DEFAULT_BUFFER_MODE] = adaptive），来源如实标 default。
         let mode_sources: Vec<&'static str> = vec!["default"; 1 + additional_inputs.len()];
@@ -3196,6 +3230,29 @@ mod tests {
         )
     }
 
+    /// KHAEN_JITTER_MIN_FRAMES：0 = 不设（旧行为）；否则必须落在 block_frames..=1536，
+    /// 非法值 fail-closed（不静默夹取——静默夹取会让运维误以为设置已生效）。
+    #[test]
+    fn jitter_min_frames_validation_is_fail_closed() {
+        assert_eq!(app::validate_jitter_min_frames(0, 128).expect("0 合法"), 0);
+        assert_eq!(
+            app::validate_jitter_min_frames(128, 128).expect("一块"),
+            128
+        );
+        assert_eq!(app::validate_jitter_min_frames(384, 128).expect("384"), 384);
+        assert_eq!(
+            app::validate_jitter_min_frames(1536, 128).expect("上限"),
+            1536
+        );
+        for bad in [1u64, 127, 1537, 4096] {
+            let error = app::validate_jitter_min_frames(bad, 128).expect_err("越界必须拒绝");
+            let message = error.message();
+            assert!(message.contains("KHAEN_JITTER_MIN_FRAMES"), "{message}");
+            assert!(message.contains(&bad.to_string()), "{message}");
+            assert!(message.contains("128..=1536"), "{message}");
+        }
+    }
+
     /// T311e 的新契约：不配 latency_ms/mode ⇒ **缺省开自适应**，初始目标仍是 192 帧
     /// （48 kHz 下 4 ms，与 host 既有默认同值），来源如实标 `default`。
     ///
@@ -3216,6 +3273,7 @@ mod tests {
             jitter_target_frames: 192,
             expected_ssrc: None,
             adaptive: true,
+            adaptive_min_frames: 0,
         };
         assert_eq!(inputs.primary, expected, "缺省 = adaptive + 192 帧（4 ms）");
         assert_eq!(inputs.additional.len(), 1);
@@ -3290,6 +3348,7 @@ mod tests {
             "KHAEN_AES67_SDP",
             "KHAEN_AES67_ADDITIONAL_STREAMS",
             "KHAEN_JITTER_FRAMES",
+            "KHAEN_JITTER_MIN_FRAMES",
         ] {
             std::env::remove_var(name);
         }
@@ -3370,6 +3429,109 @@ mod tests {
         );
         // 交接用样例：真实渲染结果逐字段打印（cargo test -- --nocapture 可见）。
         println!("no-config-file input_buffers[0] = {entry}");
+    }
+
+    /// KHAEN_JITTER_MIN_FRAMES 的完整落点：env → build_settings → RuntimeConfig（主流 + 额外流）
+    /// → 真实 host 输入对象的初始目标。手工 env（含 ADDITIONAL_STREAMS）与设置文件两条路径都要生效；
+    /// 越界必须 fail-closed 并点名变量与范围。
+    #[test]
+    fn jitter_min_frames_env_reaches_primary_and_additional_streams() {
+        let _guard = lock_env();
+        struct EnvCleanup(&'static [&'static str]);
+        impl Drop for EnvCleanup {
+            fn drop(&mut self) {
+                for name in self.0 {
+                    std::env::remove_var(name);
+                }
+            }
+        }
+        const TOUCHED: &[&str] = &[
+            khaen_host::AES67_INPUT_FILE_ENV,
+            "KHAEN_AES67_ADDITIONAL_STREAMS",
+            "KHAEN_AES67_SDP",
+            "KHAEN_AES67_GROUP",
+            "KHAEN_AES67_PORT",
+            "KHAEN_AES67_PAYLOAD_TYPE",
+            "KHAEN_AES67_CHANNELS",
+            "KHAEN_AES67_MAP",
+            "KHAEN_CHANNELS",
+            "KHAEN_INPUT_CHANNELS",
+            "KHAEN_JITTER_FRAMES",
+            "KHAEN_JITTER_MIN_FRAMES",
+        ];
+        for name in TOUCHED {
+            std::env::remove_var(name);
+        }
+        let _cleanup = EnvCleanup(TOUCHED);
+
+        // ① 手工 env + ADDITIONAL_STREAMS：主流与额外流都带上下限；初始 192 被夹到 384。
+        let streams_path = std::env::temp_dir().join(format!(
+            "khaen-jitter-min-streams-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &streams_path,
+            r#"[{"group":"239.69.16.151","port":5004,"payload_type":96,"channels":2,"map":[2,3]}]"#,
+        )
+        .expect("write streams");
+        std::env::set_var("KHAEN_AES67_ADDITIONAL_STREAMS", &streams_path);
+        std::env::set_var("KHAEN_CHANNELS", "4");
+        std::env::set_var("KHAEN_INPUT_CHANNELS", "4");
+        std::env::set_var("KHAEN_AES67_CHANNELS", "2");
+        std::env::set_var("KHAEN_AES67_MAP", "0,1");
+        std::env::set_var("KHAEN_JITTER_FRAMES", "192");
+        std::env::set_var("KHAEN_JITTER_MIN_FRAMES", "384");
+        let manual = app::build_settings().unwrap_or_else(|error| panic!("{}", error.message()));
+        assert_eq!(manual.config.input.adaptive_min_frames, 384, "主流下限");
+        assert_eq!(manual.config.additional_inputs.len(), 1);
+        assert_eq!(
+            manual.config.additional_inputs[0].adaptive_min_frames, 384,
+            "额外流下限"
+        );
+        let input = khaen_host::aes67_input::Aes67Input::new(manual.config.input.clone())
+            .unwrap_or_else(|error| panic!("Aes67Input::new: {}", error.name()));
+        let snapshot = input.adaptive_snapshot();
+        assert_eq!(snapshot.target_frames, 384, "初始 192 被夹到下限 384");
+        assert_eq!(snapshot.max_frames, 512, "128 块 + 1024 环 ⇒ 上限 512");
+        let _ = std::fs::remove_file(&streams_path);
+        std::env::remove_var("KHAEN_AES67_ADDITIONAL_STREAMS");
+
+        // ② 设置文件路径（KHAEN_AES67_INPUT_FILE）：两路都带上下限。
+        let input_path = std::env::temp_dir().join(format!(
+            "khaen-jitter-min-input-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &input_path,
+            r#"{"schema":"khaen-aes67-input/v1","streams":[{"group":"239.69.16.150","port":5004,"payload_type":96,"channels":2,"map":[0,1]},{"group":"239.69.16.151","port":5004,"payload_type":96,"channels":2,"map":[2,3]}]}"#,
+        )
+        .expect("write settings");
+        std::env::remove_var("KHAEN_AES67_GROUP");
+        std::env::remove_var("KHAEN_AES67_CHANNELS");
+        std::env::remove_var("KHAEN_AES67_MAP");
+        std::env::set_var(khaen_host::AES67_INPUT_FILE_ENV, &input_path);
+        let from_file = app::build_settings().unwrap_or_else(|error| panic!("{}", error.message()));
+        assert_eq!(
+            from_file.config.input.adaptive_min_frames, 384,
+            "设置文件主流下限"
+        );
+        assert_eq!(from_file.config.additional_inputs.len(), 1);
+        assert_eq!(
+            from_file.config.additional_inputs[0].adaptive_min_frames, 384,
+            "设置文件额外流下限"
+        );
+        let _ = std::fs::remove_file(&input_path);
+
+        // ③ 越界：build_settings 必须 fail-closed，点名变量与范围。
+        std::env::remove_var(khaen_host::AES67_INPUT_FILE_ENV);
+        std::env::set_var("KHAEN_JITTER_MIN_FRAMES", "127");
+        let error = match app::build_settings() {
+            Ok(_) => panic!("低于一块必须拒绝"),
+            Err(error) => error,
+        };
+        let message = error.message();
+        assert!(message.contains("KHAEN_JITTER_MIN_FRAMES"), "{message}");
+        assert!(message.contains("128..=1536"), "{message}");
     }
 
     /// 越界/未知 mode 必须报错（点名字段与范围），不静默 clamp、不静默 fixed。

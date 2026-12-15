@@ -1005,6 +1005,7 @@ pub(crate) fn fake_runtime() -> Runtime<FakePcm> {
             jitter_target_frames: 0,
             expected_ssrc: None,
             adaptive: false,
+            adaptive_min_frames: 0,
         },
         engine: test_config(),
         device: DeviceConfig {
@@ -1118,6 +1119,7 @@ pub(crate) fn fake_runtime_config() -> RuntimeConfig {
             jitter_target_frames: 0,
             expected_ssrc: None,
             adaptive: false,
+            adaptive_min_frames: 0,
         },
         engine: test_config(),
         device: DeviceConfig {
