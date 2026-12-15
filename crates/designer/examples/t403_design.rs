@@ -3,12 +3,15 @@
 //! 目的：给 T403（每输出声道混合相位 FIR 校准）做**离线可行性/决策**实验，不接生产计划、不碰设备。
 //! 流程：读测量 IR（f32le）→ 去对齐峰延迟 + 1/3 oct 复数平滑 → 实测复频响 H_m(f)；
 //! 与用户幅度目标 T(f) 配平得到复修正目标 C(f) = clip(T/|H_m|)·exp(-j(arg H_m + ωD))（线性相位目标在总延迟 D）；
+//! `--phase-policy budget` 时把相位修正限制在 D 的因果预算内：测量超额群延迟 g_m>D 的频段不强行提前，
+//! 其未修正的群延迟留在输出相位里（高带仍为线性相位），以低延迟覆盖更低频带；默认 `zero` 为全带零相位目标。
 //! 复用 `khaen_designer::corrected` 的 LS 设计器求因果 FIR（带幅度/相位/RMS/因果性质量门），
 //! 再算预测室内响应 H_m·H_fir 对目标 T·e^{-jωD} 的幅度/相位残差与预振铃。
 //!
 //! 用法：
 //!   t403_design --ir ch0.f32 --target target.csv --taps 2048 --band 200,16000 --delay-ms 10
-//!               [--boost-db 6] [--cut-db 12] [--band-cap 45,180,3] [--coeffs out.csv] [--out out.json]
+//!               [--phase-policy zero|budget] [--boost-db 6] [--cut-db 12] [--band-cap 45,180,3]
+//!               [--coeffs out.csv] [--pred-csv pred.csv] [--out out.json]
 //! --target：CSV，`freq_hz,mag_db`（表头可选；按 log-f 线性插值；自动在 1 kHz 归零）。
 //! 输出：一行 JSON（参数、设计器验证、预测室内响应残差、预振铃、错误码）。
 #![allow(deprecated)]
@@ -20,6 +23,8 @@ use khaen_designer::targets::{import_json_bytes, ImportOptions};
 const FS: f64 = 48_000.0;
 const PI: f64 = std::f64::consts::PI;
 const GRID_POINTS: usize = 480;
+/// budget 策略给因果 GD 检查留的相对余量（数值差分误差）。
+const PHASE_BUDGET_SAFETY: f64 = 0.03;
 
 struct Args {
     ir: String,
@@ -32,13 +37,15 @@ struct Args {
     cut_db: f64,
     band_cap: Option<(f64, f64, f64)>,
     limits: Option<(f64, f64, f64)>,
+    phase_policy: String,
     coeffs: Option<String>,
+    pred_csv: Option<String>,
     out: Option<String>,
     dump_target: Option<String>,
 }
 
 fn usage() -> String {
-    "用法: t403_design --ir <ir.f32> --target <target.csv> --taps N --band lo,hi --delay-ms X [--boost-db 6] [--cut-db 12] [--band-cap lo,hi,db] [--coeffs out.csv] [--out out.json]".to_string()
+    "用法: t403_design --ir <ir.f32> --target <target.csv> --taps N --band lo,hi --delay-ms X [--phase-policy zero|budget] [--boost-db 6] [--cut-db 12] [--band-cap lo,hi,db] [--coeffs out.csv] [--pred-csv pred.csv] [--out out.json]".to_string()
 }
 
 fn parse_f64(s: &str, what: &str) -> Result<f64, String> {
@@ -69,7 +76,9 @@ fn parse_args() -> Result<Args, String> {
         cut_db: 12.0,
         band_cap: None,
         limits: None,
+        phase_policy: "zero".to_string(),
         coeffs: None,
+        pred_csv: None,
         out: None,
         dump_target: None,
     };
@@ -124,6 +133,14 @@ fn parse_args() -> Result<Args, String> {
                 ));
             }
             "--coeffs" => args.coeffs = Some(take(&mut i)?),
+            "--pred-csv" => args.pred_csv = Some(take(&mut i)?),
+            "--phase-policy" => {
+                let v = take(&mut i)?;
+                if v != "zero" && v != "budget" {
+                    return Err(format!("--phase-policy 只支持 zero 或 budget，实际 {v:?}"));
+                }
+                args.phase_policy = v;
+            }
             "--out" => args.out = Some(take(&mut i)?),
             "--dump-target" => args.dump_target = Some(take(&mut i)?),
             "--help" | "-h" => return Err(usage()),
@@ -289,6 +306,27 @@ fn band_weight(f: f64, lo: f64, hi: f64, oct_taper: f64) -> f64 {
     0.0
 }
 
+/// 测量 H_m 的 unwrap 相位（rad；相对对齐峰）。
+fn measured_unwrapped_phase(hm: &[(f64, f64)]) -> Vec<f64> {
+    let n = hm.len();
+    let mut arg = vec![0.0f64; n];
+    let mut prev_raw = hm[0].1.atan2(hm[0].0);
+    arg[0] = prev_raw;
+    for i in 1..n {
+        let raw = hm[i].1.atan2(hm[i].0);
+        let mut d = raw - prev_raw;
+        while d > PI {
+            d -= 2.0 * PI;
+        }
+        while d <= -PI {
+            d += 2.0 * PI;
+        }
+        arg[i] = arg[i - 1] + d;
+        prev_raw = raw;
+    }
+    arg
+}
+
 fn wrap180(mut deg: f64) -> f64 {
     while deg > 180.0 {
         deg -= 360.0;
@@ -322,9 +360,51 @@ fn run() -> Result<i32, String> {
     let (ir, peak) = load_ir(&args.ir)?;
     let hm = measured_response(&ir, peak);
     let grid = log_grid();
-    let t1k = target_db(&target_pts, 1000.0);
+    let arg_u = measured_unwrapped_phase(&hm);
+    let budget_mode = args.phase_policy == "budget";
     let delay_samples = (args.delay_ms / 1000.0 * FS).round() as u32;
     let delay_sec = delay_samples as f64 / FS;
+    let budget_samples = delay_samples as f64 * (1.0 - PHASE_BUDGET_SAFETY);
+    // budget：把相位修正限制在 D 的因果预算内。
+    //   逐段用相邻 log 网格点的弦斜率 g_adj（samples）作为该段的修正 GD：
+    //   段内 GD_corr = min(g_adj, budget)（带内）；phase_ex 按 GD_corr 积分，故设计器看到的
+    //   分段 GD 恰为 D - GD_corr >= D - budget = 0.03·D，天然因果。g_adj>D 的尖峰不被强行提前，
+    //   未修正的 GD 变成低/中频的相位残差；最后以 band_hi 为锚把高带残差归零（线性相位）。
+    // zero：Δ(f)=-arg H_m(f)（全带零相位目标）。
+    let mut phase_ex_budget = vec![0.0f64; grid.len()];
+    phase_ex_budget[0] = -arg_u[0];
+    let mut clamped_points = 0usize;
+    let mut min_fir_gd = f64::INFINITY;
+    let mut max_clip_samples = 0.0f64;
+    for i in 1..grid.len() {
+        let fmid = 0.5 * (grid[i - 1] + grid[i]);
+        let df = grid[i] - grid[i - 1];
+        // -arg_u 的弦斜率 = 该段 GD（samples）。
+        let g_adj = (arg_u[i - 1] - arg_u[i]) / (2.0 * PI / FS * df);
+        let in_band = fmid >= args.band_lo && fmid <= args.band_hi;
+        let mut gd_c = g_adj;
+        if budget_mode && in_band {
+            if g_adj > budget_samples {
+                gd_c = budget_samples;
+                clamped_points += 1;
+                max_clip_samples = max_clip_samples.max(g_adj - budget_samples);
+            }
+            min_fir_gd = min_fir_gd.min(delay_samples as f64 - gd_c);
+        }
+        phase_ex_budget[i] = phase_ex_budget[i - 1] + 2.0 * PI / FS * gd_c * df;
+    }
+    if budget_mode {
+        // 以 band_hi 及以上为锚：高带相位保持 -arg H_m（输出线性相位），残差只留在更低频。
+        let ref_idx = grid
+            .iter()
+            .position(|&f| f >= args.band_hi)
+            .unwrap_or(grid.len() - 1);
+        let corr = phase_ex_budget[ref_idx] + arg_u[ref_idx];
+        for v in phase_ex_budget.iter_mut() {
+            *v -= corr;
+        }
+    }
+    let t1k = target_db(&target_pts, 1000.0);
     let mut points = String::from("[");
     for (i, &f) in grid.iter().enumerate() {
         let (hr, hi) = hm[i];
@@ -342,9 +422,15 @@ fn run() -> Result<i32, String> {
                 mag_c = 10.0f64.powf(g / 20.0);
             }
         }
-        // delay_removed 目标：先只放 -arg(H_m)（去粗延迟），总相位 = phase_ex - ωD，由设计器按 D 加上。
-        // 这样相邻频点 phase_ex 变化小、auto unwrap 不会误判；带外 C_ex=1 即纯延迟 D。
-        let phase_ex = -arg_h;
+        // delay_removed 目标：phase_ex 是 FIR 扣掉线性延迟 ωD 后的剩余相位。
+        // zero：全带零相位目标（phase_ex=-arg H_m，输出 T·e^{-jωD}，因果要求 D≥带内最大超额 GD）。
+        // budget：phase_ex=按限幅弦 GD 积分并高带锚定的相位；FIR 目标 GD=D-gd_c≥0；
+        //         幅度仍全带修正（带外 C_ex=1 即纯延迟 D）。
+        let phase_ex = if budget_mode {
+            phase_ex_budget[i]
+        } else {
+            -arg_h
+        };
         let (sr, cr) = phase_ex.sin_cos();
         let (c_r, c_i) = (mag_c * cr, mag_c * sr);
         let (er, ei) = (1.0 + wb * (c_r - 1.0), wb * c_i);
@@ -401,6 +487,7 @@ fn run() -> Result<i32, String> {
             }
             let mut mag_err = Vec::new();
             let mut ph_err = Vec::new();
+            let mut pred_rows: Vec<(f64, f64, f64)> = Vec::new();
             for (i, &f) in grid.iter().enumerate() {
                 if f < args.band_lo || f > args.band_hi {
                     continue;
@@ -418,23 +505,41 @@ fn run() -> Result<i32, String> {
                 let out_i = hr * fi + hi * fr;
                 let t_lin = 10.0f64.powf((target_db(&target_pts, f) - t1k) / 20.0);
                 let mag = (out_r * out_r + out_i * out_i).sqrt().max(1e-30);
-                mag_err.push(20.0 * (mag / t_lin.max(1e-30)).log10());
+                let me = 20.0 * (mag / t_lin.max(1e-30)).log10();
+                mag_err.push(me);
                 let target_phase = -2.0 * PI * f * delay_sec;
                 let (sp, cp) = target_phase.sin_cos();
                 let diff_r = out_r * cp + out_i * sp;
                 let diff_i = out_i * cp - out_r * sp;
-                ph_err.push(diff_i.atan2(diff_r).to_degrees());
+                let pe = diff_i.atan2(diff_r).to_degrees();
+                ph_err.push(pe);
+                pred_rows.push((f, me, pe));
+            }
+            if let Some(path) = &args.pred_csv {
+                let mut text = String::from("freq_hz,mag_err_db,phase_err_deg\n");
+                for (f, me, pe) in &pred_rows {
+                    text.push_str(&format!("{f:.6},{me:.6},{pe:.6}\n"));
+                }
+                std::fs::write(path, text).map_err(|e| format!("写预测 CSV 失败 {path}: {e}"))?;
             }
             let ver = &d.verification;
             let ring = &ver.ringing;
+            let budget_json = if budget_mode {
+                format!(
+                    "\"budget_samples\":{:.1},\"safety_frac\":{:.2},\"clamped_points\":{},\"max_uncorrected_gd_samples\":{:.2},\"min_fir_gd_samples\":{:.2}",
+                    budget_samples, PHASE_BUDGET_SAFETY, clamped_points, max_clip_samples, min_fir_gd
+                )
+            } else {
+                "\"mode\":\"zero\"".to_string()
+            };
             let out = format!(
                 concat!(
-                    "{{\"ok\":true,\"taps\":{},\"band\":[{},{}],\"delay_samples\":{},\"delay_ms\":{:.3},\"peak_index\":{},",
+                    "{{\"ok\":true,\"taps\":{},\"band\":[{},{}],\"delay_samples\":{},\"delay_ms\":{:.3},\"peak_index\":{},\"phase_policy\":\"{}\",",
                     "\"designer\":{{\"accepted\":{},\"passed\":{},\"max_mag_error_db\":{:.4},\"max_phase_error_deg\":{},\"rms_error_db\":{:.4},\"failures\":{},",
                     "\"ringing\":{{\"peak_index\":{},\"peak_abs\":{:.6},\"pre_db\":{},\"post_db\":{},\"pre_energy_db\":{},\"post_energy_db\":{}}},",
                     "\"effective_support\":[{},{},{}],\"onset_ms\":{:.3},\"coeffs_peak\":{:.6},\"coeffs_sum\":{:.6}}},",
                     "\"predicted\":{{\"band_mag_rms_db\":{:.3},\"band_mag_max_abs_db\":{:.3},\"band_phase_rms_deg\":{:.2},\"band_phase_max_abs_deg\":{:.2},\"points\":{}}},",
-                    "\"params\":{{\"ir\":\"{}\",\"target\":\"{}\",\"boost_db\":{:.2},\"cut_db\":{:.2},\"band_cap\":\"{}\"}}}}"
+                    "\"params\":{{\"ir\":\"{}\",\"target\":\"{}\",\"boost_db\":{:.2},\"cut_db\":{:.2},\"band_cap\":\"{}\"}},\"budget\":{{{}}}}}"
                 ),
                 d.taps(),
                 args.band_lo,
@@ -442,6 +547,7 @@ fn run() -> Result<i32, String> {
                 d.applied_delay_samples,
                 d.delay_ms(),
                 peak,
+                args.phase_policy,
                 d.accepted(),
                 ver.passed(),
                 ver.max_mag_error_db,
@@ -469,7 +575,8 @@ fn run() -> Result<i32, String> {
                 escape(&args.target),
                 args.boost_db,
                 args.cut_db,
-                args.band_cap.map(|(a, b, c)| format!("{a},{b},{c}")).unwrap_or_default()
+                args.band_cap.map(|(a, b, c)| format!("{a},{b},{c}")).unwrap_or_default(),
+                budget_json
             );
             emit(&out, &args.out)?;
             Ok(if d.accepted() { 0 } else { 1 })
