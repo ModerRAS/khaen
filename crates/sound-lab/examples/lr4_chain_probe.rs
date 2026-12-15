@@ -28,6 +28,10 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 
+use khaen_core::plan::{
+    ContentSection, Fold, FoldFilter, FoldFilterKind, FoldFilterMode, MatrixBand, MatrixSection,
+    PeqSection, Plan, RoutingSection,
+};
 use khaen_mimo_joint::{solve_joint_with, Allocation, Budget, JointConfig, Weighting};
 use khaen_sound_lab::cfg::LabParams;
 use khaen_sound_lab::dsp::{argmax_abs, Cx, Fft};
@@ -53,6 +57,7 @@ fn main() -> Result<()> {
     let mut band_hi = 230.0f64;
     let mut ramp_hi = 30.0f64;
     let mut eval_hi = 200.0f64;
+    let mut emit_plan: Option<PathBuf> = None;
     let mut weighting = Weighting::PerLane;
     let mut i = 1;
     while i < args.len() {
@@ -75,6 +80,10 @@ fn main() -> Result<()> {
             }
             "--eval-hi" => {
                 eval_hi = args.get(i + 1).context("--eval-hi 缺值")?.parse()?;
+                i += 2;
+            }
+            "--emit-plan" => {
+                emit_plan = Some(PathBuf::from(args.get(i + 1).context("--emit-plan 缺值")?));
                 i += 2;
             }
             "--weighting" => {
@@ -238,6 +247,148 @@ fn main() -> Result<()> {
     println!(
         "注：全部为离线预测；comp 设计把 LR4 低通（{:.0} Hz）算进 plant，目标仍是单位延迟 T。",
         fc
+    );
+
+    if let Some(dir) = emit_plan {
+        emit(&dir, &p, &cfg, &sol_comp, fc, l_hf, n_taps_low)?;
+    }
+    Ok(())
+}
+
+/// 落一份 10 lane / 5×10 的 LR4 部署 plan（主带全速率 δ@L_hf + 低频带 16× 的完整 F）。
+///
+/// 结构（ABI v3，不改契约）：
+///   content: 5 输入 → 10 lane（前 5 = LF，后 5 = HF；同一内容各一条），LR4@fc 用 fold 的 IIR 滤波器
+///   matrix: rows=5, cols=10；主带全速率 δ@L_hf 只放在 (j, 5+j)；
+///           低频带 decimation=interpolation=16，列 0..4 放完整 F（comp 设计），列 5..9 为 0
+///   routing: lane j → DAC [0,1,2,3,7]
+fn emit(
+    dir: &std::path::Path,
+    p: &LabParams,
+    cfg: &JointConfig,
+    sol: &khaen_mimo_joint::JointSolution,
+    fc: f64,
+    l_hf: usize,
+    n_taps_low: usize,
+) -> Result<()> {
+    let biquads = |highpass: bool| {
+        let q = 0.7071067811865476f64;
+        let w0 = 2.0 * std::f64::consts::PI * fc / p.fs;
+        let (cs, sn) = (w0.cos(), w0.sin());
+        let alpha = sn / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        let (b0, b1, b2) = if highpass {
+            ((1.0 + cs) / 2.0, -(1.0 + cs), (1.0 + cs) / 2.0)
+        } else {
+            ((1.0 - cs) / 2.0, 1.0 - cs, (1.0 - cs) / 2.0)
+        };
+        let stage = PeqSection {
+            b0: (b0 / a0) as f32,
+            b1: (b1 / a0) as f32,
+            b2: (b2 / a0) as f32,
+            a1: (-2.0 * cs / a0) as f32,
+            a2: ((1.0 - alpha) / a0) as f32,
+        };
+        vec![stage; 2]
+    };
+    let lp = biquads(false);
+    let hp = biquads(true);
+    // 200 Hz LR4 用 content fold 的 IIR 滤波器表达（DSP 侧选择；A.2.3）：
+    // 前 5 lane = 高切（保留低频，LP）；后 5 lane = 低切（保留高频，HP）。
+    let mut folds = Vec::with_capacity(10);
+    for i in 0..5u16 {
+        folds.push(Fold {
+            src: i,
+            dst: i,
+            gain: 1.0,
+            filter: Some(FoldFilter {
+                kind: FoldFilterKind::HighCut,
+                mode: FoldFilterMode::Iir,
+                label: 1, // FilterType::Lr4 的数值，仅用于显示/审计
+                hz: fc as f32,
+                sections: lp.clone(),
+                taps: Vec::new(),
+            }),
+        });
+        folds.push(Fold {
+            src: i,
+            dst: 5 + i,
+            gain: 1.0,
+            filter: Some(FoldFilter {
+                kind: FoldFilterKind::LowCut,
+                mode: FoldFilterMode::Iir,
+                label: 1,
+                hz: fc as f32,
+                sections: hp.clone(),
+                taps: Vec::new(),
+            }),
+        });
+    }
+
+    let delta = 10f64.powf(sol.level_db / 20.0);
+    let main_taps = l_hf + 1;
+    let mut main = vec![0.0f32; 5 * 10 * main_taps];
+    for j in 0..5usize {
+        let idx = (j * 10 + (5 + j)) * main_taps + l_hf;
+        main[idx] = delta as f32;
+    }
+
+    let mut band = vec![0.0f32; 5 * 10 * n_taps_low];
+    for j in 0..5usize {
+        for i in 0..5usize {
+            let f = &sol.filters[j][i];
+            for k in 0..n_taps_low {
+                let v = f.get(k * 16).copied().unwrap_or(0.0);
+                band[(j * 10 + i) * n_taps_low + k] = v as f32;
+            }
+        }
+    }
+
+    let plan = Plan {
+        block_size: 256,
+        sample_rate: p.fs as u32,
+        content: Some(ContentSection {
+            in_channels: 5,
+            out_lanes: 10,
+            folds,
+        }),
+        crossover: None,
+        matrix: Some(MatrixSection {
+            rows: 5,
+            cols: 10,
+            bands: vec![MatrixBand {
+                decimation: 16,
+                interpolation: 16,
+                taps: n_taps_low as u32,
+                coeffs: band,
+            }],
+            decimation: 1,
+            interpolation: 1,
+            taps: main_taps as u32,
+            coeffs: main,
+        }),
+        protection: None,
+        routing: Some(RoutingSection {
+            dac_channels: 22,
+            routes: (0..5u16)
+                .map(|j| (j, [0u16, 1, 2, 3, 7][j as usize]))
+                .collect(),
+        }),
+    };
+    let _ = cfg;
+    let bytes = plan
+        .encode_checked()
+        .map_err(|e| anyhow::anyhow!("编码 plan 失败: {e}"))?;
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("mimo5-lr4.plan");
+    std::fs::write(&path, &bytes)?;
+    println!(
+        "已写 {}（{} 字节 = {:.2} MiB；主带 {} tap ×5×10 + 低频带 {} tap ×5×10）",
+        path.display(),
+        bytes.len(),
+        bytes.len() as f64 / (1024.0 * 1024.0),
+        main_taps,
+        n_taps_low
     );
     Ok(())
 }
