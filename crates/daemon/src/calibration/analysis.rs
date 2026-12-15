@@ -406,11 +406,15 @@ impl StimulusSpec {
                 ),
             ));
         }
-        if !self.fade_ms.is_finite() || !(0.0..=100.0).contains(&self.fade_ms) {
+        // 上限与 measure worker 的带限 fade 同一口径：带限扫频的 fade 按带内最低频率的 5 个周期加长
+        // （20 Hz -> 250 ms，见 crates/measure-tool/src/measure.rs 的 BAND_FADE_CYCLES 与 500 ms 上限）。
+        // 分析侧若继续用 T61 全带宽的 100 ms 上限，带限低音炮采集会被判「stimulus 不可用」
+        // （2026-12-15 真机：ch7 20-200 Hz 带限，fade_ms 250 被拒）。
+        if !self.fade_ms.is_finite() || !(0.0..=500.0).contains(&self.fade_ms) {
             return Err(AnalysisError::new(
                 E_ANALYSIS_STIMULUS,
                 format!(
-                    "stimulus fade_ms {} is outside [0, 100] (the T61 default is 10 ms)",
+                    "stimulus fade_ms {} is outside [0, 500] (10 ms is the T61 default; band-limited sweeps use 5 cycles of the lowest band frequency, e.g. 250 ms at 20 Hz)",
                     self.fade_ms
                 ),
             ));
@@ -2825,6 +2829,28 @@ mod tests {
             assert_eq!(error.code(), E_ANALYSIS_STIMULUS, "{field}");
             assert!(error.message().contains(field), "{field}: {error}");
         }
+    }
+
+    #[test]
+    fn band_limited_sweeps_may_use_a_longer_fade_than_the_full_band_default() {
+        // 2026-12-15 真机：ch7 20-200 Hz 带限扫频的 fade 按带内最低频率的 5 个周期加长到 250 ms，
+        // 分析侧旧的 100 ms 上限会把它判成「stimulus 不可用」（E_ANALYSIS_STIMULUS，solve 直接失败）。
+        let banded = StimulusSpec {
+            fade_ms: 250.0,
+            ..spec()
+        };
+        banded
+            .validate()
+            .expect("250 ms fade must be accepted for a band-limited sweep");
+        let too_long = StimulusSpec {
+            fade_ms: 501.0,
+            ..spec()
+        };
+        let error = too_long
+            .validate()
+            .expect_err("fade above the worker's 500 ms bound must still be rejected");
+        assert_eq!(error.code(), E_ANALYSIS_STIMULUS);
+        assert!(error.message().contains("fade_ms"), "{error}");
     }
 
     // -----------------------------------------------------------------
