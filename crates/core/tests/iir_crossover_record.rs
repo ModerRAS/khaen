@@ -9,6 +9,7 @@ use khaen_core::plan::{CrossoverFilter, CrossoverSection, PeqSection, Plan};
 
 fn fir_plan(coeffs: Vec<f32>) -> Plan {
     Plan {
+        post_fir: None,
         crossover: Some(CrossoverSection {
             lanes: 1,
             filters: vec![CrossoverFilter::fir(0, coeffs)],
@@ -40,6 +41,7 @@ fn fir_record_bytes_are_unchanged_by_the_iir_extension() {
 #[test]
 fn iir_record_roundtrips_canonically() {
     let plan = Plan {
+        post_fir: None,
         crossover: Some(CrossoverSection {
             lanes: 1,
             filters: vec![CrossoverFilter::iir(

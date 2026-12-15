@@ -58,6 +58,7 @@ fn plan_with_band() -> Plan {
         coeffs: band_coeffs,
     });
     Plan {
+        post_fir: None,
         block_size: BLOCK_FRAMES as u32,
         sample_rate: SAMPLE_RATE,
         content: None,

@@ -5,6 +5,7 @@ use khaen_core::plan::{MatrixBand, MatrixSection, Plan};
 
 fn base_plan(matrix: MatrixSection) -> Plan {
     Plan {
+        post_fir: None,
         matrix: Some(matrix),
         ..Plan::default()
     }

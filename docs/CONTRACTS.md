@@ -1,16 +1,21 @@
 # khaen v2 契约
 
-三份契约：方案文件 ABI v3、主机控制协议、校准产物 manifest。字段名一旦发布不再改动，只能追加。
+三份契约：方案文件 ABI v3/v4、主机控制协议、校准产物 manifest。字段名一旦发布不再改动，只能追加。
 
-## A. 方案文件 ABI v3
+## A. 方案文件 ABI v3 / v4
 
 **用途**：host 启动或切换时加载的一次性产物；解析后全部常驻内存，运行期不改。
+
+**版本选择**：`post_fir` 为 None 时仍编码 **v3**（header `abi_version=3`，既有字节 / graph_id 逐字节不变）；
+存在 `post_fir` 区段时编码 **v4**（header `abi_version=4`，graph_id 用 `khaen-plan/v4` 域）。
+解码同时接受 v3 与 v4。老 rt-host（≤0.2.54，只认 v3）收到 v4 会返回 `UnsupportedAbi(4)` fail-closed，
+不会静默忽略 FIR 后照跑；v3 文件里出现 kind 6 仍按未知区段 `UnknownSection(6)` 拒绝。
 
 ### A.1 文件布局
 
 | 区段 | 内容 |
 | --- | --- |
-| Header | magic `KHAENPLN`、abi_version=3、block_size、sample_rate、stage_count、section_table_offset、total_bytes |
+| Header | magic `KHAENPLN`、abi_version=3 或 4、block_size、sample_rate、stage_count、section_table_offset、total_bytes |
 | Section Table | 每项：kind(u16)、offset(u64)、bytes(u64)、crc32c(u32) |
 | Sections | 按 kind 排列，见下 |
 | Trailer | 全文件 crc32c、graph_id(32 字节) |
@@ -24,6 +29,7 @@
 | 3 | matrix | 满矩阵：行列数、抽取/插值因子、系数（按行优先）；可选尾部追加低频带（见 A.2.1） |
 | 4 | protection | 每 lane：延迟（样本）、极性、增益、PEQ 段、保护滤波器 |
 | 5 | routing | lane → DAC 通道映射，空通道填静音 |
+| 6 | post_fir | **ABI v4**：矩阵后 per-lane FIR（每 lane 一条，统一声明延迟；见 A.2.4） |
 
 ### A.2.1 matrix 段载荷与低频带（bands）
 
@@ -70,29 +76,55 @@ crossover 段的每条记录以 `lane u16` 开头。**bit15 是记录类型标�
 因为标记只占 lane 的高位，**FIR 记录的字节与引入 IIR 之前逐字节一致**；lane 的可用范围是 0–32767。
 执行语义：IIR 记录在 ④ crossover 段按 DF-II transposed 级联跑满采样率，然后应用极性；FIR 记录仍走卷积路径。
 
-区段在文件中按 kind 升序（1 content → 2 crossover → 3 matrix → 4 protection → 5 routing）排列，
-每个 kind 至多一次；这是规范形式，见 A.3。
+### A.2.4 post_fir 段载荷（ABI v4）
+
+post_fir 位于 **matrix 之后、protection 之前**（matrix 输出 lane = post_fir lane = protection lane = matrix.rows）。
+每 lane 恰好一条完整 FIR（不允许缺省 lane 不延迟）；恒等只在 `latency_samples = 0` 时可用 `taps=[1.0]`
+（D>0 的恒等延迟线须写成 `taps = D+1`、`coeff[D] = 1.0`，否则被准入按 `post_fir_latency` 拒绝）。
+
+载荷：`lanes u16 | latency_samples u32 | entry_count u16 | entry_count × 记录`，每条记录：
+`lane u16 | phase_family u8 | taps u32 | taps × f32`。
+
+- `lanes` 必须等于 `matrix.rows`，也计入总 lane 数；`entry_count` 是 u16 域；每条 lane 0..=lanes-1 恰好出现一次。
+- `taps`：1..=4096（`MAX_POST_FIR_TAPS`）；系数必须有限；超过 4096 在 `encode_checked` 报
+  `PostFirTapsTooLong`，解码超限报 `BadPayload("post_fir taps exceed limit")`。
+- `phase_family`：0=zero/linear、1=budget/mixed、2=minimum、3=other；只用于显示/审计，不参与卷积；
+  准入拒绝 >3（`post_fir_phase_family`）。
+- `latency_samples`：**全 lane 统一的对齐目标延迟（samples）**，进入总延迟预算；**绝不**用 `(taps−1)/2` 推算。
+  每 lane 冲激峰位置（`argmax |coeff|`）不得早于声明值（`post_fir_latency`）；允许晚于声明值
+  （T403 实测：零相位主通道峰 = D、budget 峰 = D+1..2、低频/超低 lane 峰 = D+68..123）。
+  **延迟预算口径**：`post_fir 延迟 = max(声明 latency_samples, 各 lane 峰位置)`，即 worst-lane 实际峰位；
+  准入总延迟 = `crossover + matrix + post_fir + protection`；`PlanGraph::estimated_latency_samples()`
+  仍只报 `matrix + post_fir`（crossover/protection 不在内，v3 口径不变）。
+- 执行：复用 crossover 的 direct（≤96 taps）/ UPOLS（>96 taps）卷积内核与 identity 折叠；
+  构造期分配、RT 零分配/零锁/无 IO/无日志/无 panic。
+
+区段在文件中按 kind 升序（v3：1 content → 2 crossover → 3 matrix → 4 protection → 5 routing；
+v4 在 5 之后追加 6 post_fir）排列，每个 kind 至多一次；这是规范形式，见 A.3。
 
 ### A.3 规则
 
 - 解析必须校验每段 crc32c 与总长；任一不符拒绝加载（fail-closed）。
-- `graph_id = sha256(domain="khaen-plan/v3" || 规范化序列化)`，同内容必同 id。
-- 未知 kind：拒绝加载，不做跳过。
+- `graph_id = sha256(domain || 规范化序列化)`，同内容必同 id：v3 用 `khaen-plan/v3`；v4 用 `khaen-plan/v4`
+  （`header.abi_version` 决定域，交叉域拼接会 `GraphIdMismatch`）。
+- 未知 kind：拒绝加载，不做跳过；v3 里的 kind 6 也按未知区段拒绝。
 - 系数一律 f32 小端；延迟一律整数样本。
 - **编码同样 fail-closed**：`Plan::encode_checked()` 对 ABI 字段域放不下的方案返回 `PlanError`
-  （folds / filters / entries / PEQ / routes 计数超 u16、分频抽头或矩阵系数超解码器上限、
+  （folds / filters / entries / PEQ / routes 计数超 u16、post_fir 条目超 u16 或抽头超 4096、
+  分频抽头或矩阵系数超解码器上限、
   编码后总长超 u32 `total_bytes`），绝不静默截断成"encode 得出来、decode 不回去"的文件；
   `Plan::encode()` 是它的 panic 包装（已由 `Plan::decode` 或 plan-builder 校验过的方案不会触发）。
   字段域之外的区段语义（矩阵系数个数、lane/DAC 引用）仍归准入与组装器校验，本层不重复。
 - **规范形式（canonical form）**：`Plan::encode_checked()` 的输出是唯一合法字节串，`Plan::decode()`
-  只接受它。规范形式 = ① 区段表按 kind 严格升序（1→5）、每个 kind 至多一次；② payload 从 header
+  只接受它。规范形式 = ① 区段表按 kind 严格升序（v3：1→5；v4：1→6）、每个 kind 至多一次；② payload 从 header
   之后连续排布：第一个 payload 的 offset = 32，后续每个 payload 紧跟上一个（无重叠、无间隙、
   无重复引用），区段表紧跟最后一个 payload（`table_offset = 32 + Σ payload bytes`）。
   违反任一条都 fail-closed 拒绝，错误码依次为 `DuplicateSection` / `SectionOrder` /
   `SectionLayout` / `SectionTableOffset`，不静默重排或去重。
-  **推论**：任何被接受的字节串都满足 `encode(decode(data)) == data`，同一语义的方案只有一种
-  字节串，graph_id 才真正是内容寻址。
-- **无保留字段 / 填充字节**：v3 的 header（32 B）、表项（22 B）、trailer（36 B）每个字节都有定义，
+  **推论**：v3 与含 post_fir 的 v4 被接受的字节串都满足 `encode(decode(data)) == data`，同一语义的方案只有一种
+  字节串，graph_id 才真正是内容寻址。**唯一例外**：v4 头但不含 post_fir 的字节串也接受（兼容读取，
+  语义等同 v3）；重新编码会规范化为 v3，daemon 不生成这种形式。
+- **无保留字段 / 填充字节**：v3/v4 的 header（32 B）、表项（22 B）、trailer（36 B）每个字节都有定义，
   没有保留位、保留字节或对齐填充；因此不存在"同一语义两串字节"的填充歧义，decode 也不做保留
   字节校验（没有可校验的保留字节）。将来若新增保留字段，规则是 encoder 写 0、decode 校验为 0。
 - **解码不 panic**：任何恶意字节都必须走 `Result` / `PlanError` 返回，不得 panic（fail-closed 的

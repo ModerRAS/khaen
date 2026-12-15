@@ -36,6 +36,7 @@ fn identity_matrix() -> MatrixSection {
 
 fn base_plan() -> Plan {
     Plan {
+        post_fir: None,
         block_size: BLOCK,
         sample_rate: FS,
         content: Some(ContentSection {

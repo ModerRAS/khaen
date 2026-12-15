@@ -2,7 +2,7 @@
 //!
 //! 覆盖两件事：
 //! 1. 合法方案 `encode_checked()` 成功，与 `encode()` 字节一致，且 decode 回原方案；
-//! 2. 每个 ABI v3 字段域超限路径都返回稳定错误码，而不是静默截断 / panic。
+//! 2. 每个 ABI v3/v4 字段域超限路径都返回稳定错误码，而不是静默截断 / panic。
 //!
 //! 总长超过 u32（`PlanError::EncodedTooLarge`）无法用真实 Plan 构造（需要 > 4 GiB 内存），
 //! 该守卫在 `crates/core/src/plan.rs` 的单元测试里直接断言。
@@ -10,11 +10,12 @@
 use khaen_core::plan::{
     ContentSection, CrossoverFilter, CrossoverSection, Fold, MatrixSection, PeqSection, Plan,
     PlanError, ProtectionEntry, ProtectionSection, RoutingSection, MAX_CROSSOVER_TAPS,
-    MAX_MATRIX_COEFFICIENTS, MAX_SECTION_ENTRIES,
+    MAX_MATRIX_COEFFICIENTS, MAX_POST_FIR_TAPS, MAX_SECTION_ENTRIES,
 };
 
 fn base_plan() -> Plan {
     Plan {
+        post_fir: None,
         block_size: 128,
         sample_rate: 48_000,
         ..Plan::default()
@@ -23,6 +24,7 @@ fn base_plan() -> Plan {
 
 fn full_plan() -> Plan {
     Plan {
+        post_fir: None,
         block_size: 256,
         sample_rate: 96_000,
         content: Some(ContentSection {
@@ -136,6 +138,7 @@ fn fold_count_at_the_u16_limit_is_accepted() {
         MAX_SECTION_ENTRIES
     ];
     let plan = Plan {
+        post_fir: None,
         content: Some(ContentSection {
             in_channels: 1,
             out_lanes: 1,
@@ -154,6 +157,7 @@ fn fold_count_at_the_u16_limit_is_accepted() {
 #[test]
 fn too_many_folds_is_rejected() {
     let plan = Plan {
+        post_fir: None,
         content: Some(ContentSection {
             in_channels: 1,
             out_lanes: 1,
@@ -181,6 +185,7 @@ fn too_many_folds_is_rejected() {
 #[test]
 fn too_many_crossover_filters_is_rejected() {
     let plan = Plan {
+        post_fir: None,
         crossover: Some(CrossoverSection {
             lanes: 1,
             filters: vec![CrossoverFilter::fir(0, vec![1.0]); MAX_SECTION_ENTRIES + 1],
@@ -201,6 +206,7 @@ fn crossover_taps_beyond_decoder_limit_are_rejected() {
     // 抽头数超过解码器防护（1 << 20）的方案 encode 得出来、decode 不回去，必须拒绝。
     let taps = usize::try_from(MAX_CROSSOVER_TAPS).expect("u32 taps fits usize") + 1;
     let plan = Plan {
+        post_fir: None,
         crossover: Some(CrossoverSection {
             lanes: 1,
             filters: vec![CrossoverFilter::fir(0, vec![0.0; taps])],
@@ -221,6 +227,7 @@ fn crossover_taps_beyond_decoder_limit_are_rejected() {
 fn matrix_coefficients_beyond_decoder_limit_are_rejected() {
     let count = usize::try_from(MAX_MATRIX_COEFFICIENTS).expect("u32 count fits usize") + 1;
     let plan = Plan {
+        post_fir: None,
         matrix: Some(MatrixSection {
             bands: Vec::new(),
             rows: 1,
@@ -244,6 +251,7 @@ fn matrix_coefficients_beyond_decoder_limit_are_rejected() {
 #[test]
 fn too_many_protection_entries_is_rejected() {
     let plan = Plan {
+        post_fir: None,
         protection: Some(ProtectionSection {
             lanes: 1,
             entries: vec![entry(); MAX_SECTION_ENTRIES + 1],
@@ -264,6 +272,7 @@ fn too_many_peq_sections_is_rejected() {
     let mut single = entry();
     single.peq = vec![peq(); MAX_SECTION_ENTRIES + 1];
     let plan = Plan {
+        post_fir: None,
         protection: Some(ProtectionSection {
             lanes: 1,
             entries: vec![single],
@@ -283,6 +292,7 @@ fn too_many_peq_sections_is_rejected() {
 #[test]
 fn too_many_routes_is_rejected() {
     let plan = Plan {
+        post_fir: None,
         routing: Some(RoutingSection {
             dac_channels: 1,
             routes: vec![(0, 0); MAX_SECTION_ENTRIES + 1],
@@ -330,6 +340,15 @@ fn limit_errors_all_have_display_messages() {
         PlanError::TooManyRoutes {
             count: 65_536,
             limit: MAX_SECTION_ENTRIES,
+        },
+        PlanError::TooManyPostFirEntries {
+            count: 65_536,
+            limit: MAX_SECTION_ENTRIES,
+        },
+        PlanError::PostFirTapsTooLong {
+            lane: 5,
+            taps: MAX_POST_FIR_TAPS as usize + 1,
+            limit: MAX_POST_FIR_TAPS,
         },
         PlanError::EncodedTooLarge { bytes: 1 << 33 },
     ];

@@ -1,12 +1,17 @@
-//! 方案文件 ABI v3（见 docs/CONTRACTS.md §A）。
+//! 方案文件 ABI v3 / v4（见 docs/CONTRACTS.md §A）。
 //!
 //! 布局：Header(32B) | Sections | SectionTable | Trailer(36B)
 //!
 //! - 解析必须校验每段 CRC-32C 与整体 CRC，任一不符拒绝加载（fail-closed）。
-//! - graph_id = sha256("khaen-plan/v3" || 除 trailer 外的全部字节)。
+//! - graph_id = sha256("khaen-plan/v3" || 除 trailer 外的全部字节)；v4 用 `khaen-plan/v4` 域。
+//! - **版本选择**：`post_fir` 为 None 时仍编码 ABI v3（既有字节/graph_id 逐字节不变）；
+//!   出现 `post_fir` 时编码 ABI v4（新增 `SectionKind::PostFir = 6`，矩阵后 per-lane FIR）。
+//!   解码同时接受 v3 与 v4；v3 里出现 kind=6 仍按未知区段拒绝；v4 解码器与旧 v3 不兼容是
+//!   预期行为（旧 rt-host 收到 v4 必须 `UnsupportedAbi(4)` fail-closed，不得忽略 FIR）。
 //! - 未知区段类型拒绝加载，不静默跳过。
 //! - 解码只接受**规范形式**（= encode 的输出）：区段表按 kind 升序无重复、payload 连续
-//!   不重叠、表紧跟最后一个 payload；违反即拒绝，保证 encode(decode(data)) == data。
+//!   不重叠、表紧跟最后一个 payload；违反即拒绝，保证 encode(decode(data)) == data
+//!   （唯一例外：v4 头无 post_fir 的兼容读取形式，重编码规范化为 v3）。
 
 use crate::crc32c::crc32c;
 use crate::sha256::sha256;
@@ -15,8 +20,12 @@ use crate::sha256::sha256;
 pub const MAGIC: [u8; 8] = *b"KHAENPLN";
 /// 当前 ABI 版本。
 pub const ABI_VERSION: u16 = 3;
+/// ABI v4：新增矩阵后 per-lane FIR（`PostFir` 区段）；无 post_fir 时仍编码 v3。
+pub const ABI_VERSION_V4: u16 = 4;
 /// graph_id 的域分隔串。
 pub const GRAPH_ID_DOMAIN: &[u8] = b"khaen-plan/v3";
+/// ABI v4 的 graph_id 域分隔串（v3 与 v4 的 graph_id 域不同，避免同字节不同语义的混用）。
+pub const GRAPH_ID_DOMAIN_V4: &[u8] = b"khaen-plan/v4";
 
 const HEADER_BYTES: usize = 32;
 /// 表项：kind(2) + offset(8) + bytes(8) + crc(4)。
@@ -29,6 +38,10 @@ pub const MAX_SECTION_ENTRIES: usize = u16::MAX as usize;
 pub const MAX_CROSSOVER_TAPS: u32 = 1 << 20;
 /// 矩阵系数总数上限：与解码器防护一致。
 pub const MAX_MATRIX_COEFFICIENTS: u32 = 1 << 22;
+/// 单个 post_fir lane 的抽头上限（ABI v4；与 host/crossover 的 4096 上限同口径）。
+pub const MAX_POST_FIR_TAPS: u32 = 4_096;
+/// post_fir `phase_family` 的合法上界（0=zero/linear、1=budget/mixed、2=minimum、3=other）。
+pub const MAX_POST_FIR_PHASE_FAMILY: u8 = 3;
 
 /// 方案文件错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +84,10 @@ pub enum PlanError {
     },
     /// 编码时路由表项数超过 u16 计数域。
     TooManyRoutes { count: usize, limit: usize },
+    /// 编码时 post_fir 条目数超过 u16 计数域（ABI v4）。
+    TooManyPostFirEntries { count: usize, limit: usize },
+    /// 编码时单个 post_fir lane 的抽头数超过解码器上限（ABI v4）。
+    PostFirTapsTooLong { lane: u16, taps: usize, limit: u32 },
     /// 编码后的总字节数超过头部 `total_bytes` 的 u32 域。
     EncodedTooLarge { bytes: u64 },
     /// 解码时同一区段 kind 在区段表里出现多次（规范形式要求每个 kind 至多一次）。
@@ -126,6 +143,13 @@ impl core::fmt::Display for PlanError {
             PlanError::TooManyRoutes { count, limit } => {
                 write!(f, "cannot encode {count} routes (ABI v3 limit {limit})")
             }
+            PlanError::TooManyPostFirEntries { count, limit } => {
+                write!(f, "cannot encode {count} post_fir entries (ABI v4 limit {limit})")
+            }
+            PlanError::PostFirTapsTooLong { lane, taps, limit } => write!(
+                f,
+                "cannot encode post_fir lane {lane} with {taps} taps (ABI v4 limit {limit})"
+            ),
             PlanError::EncodedTooLarge { bytes } => {
                 write!(f, "encoded plan is {bytes} bytes (ABI v3 total_bytes is u32)")
             }
@@ -167,6 +191,8 @@ pub enum SectionKind {
     Protection = 4,
     /// lane 到 DAC 通道的路由。
     Routing = 5,
+    /// 矩阵后 per-lane FIR（ABI v4 新增；v3 文件里出现即未知区段）。
+    PostFir = 6,
 }
 
 impl SectionKind {
@@ -177,6 +203,7 @@ impl SectionKind {
             3 => Some(SectionKind::Matrix),
             4 => Some(SectionKind::Protection),
             5 => Some(SectionKind::Routing),
+            6 => Some(SectionKind::PostFir),
             _ => None,
         }
     }
@@ -415,6 +442,59 @@ pub struct RoutingSection {
     pub routes: Vec<(u16, u16)>,
 }
 
+/// 单 lane 的矩阵后 FIR（ABI v4 `post_fir` 区段）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaneFir {
+    /// 目标 lane（矩阵输出行号）。
+    pub lane: u16,
+    /// 相位族标签（0=zero/linear、1=budget/mixed、2=minimum、3=other）；仅显示/审计，不参与卷积。
+    pub phase_family: u8,
+    /// FIR 系数（长度 = taps；语义要求 1..=[`MAX_POST_FIR_TAPS`]，由准入/组装器校验）。
+    pub coeffs: Vec<f32>,
+}
+
+impl LaneFir {
+    /// 冲激峰位置：`|coeff|` 最大的抽头下标（并列取最早；空/全零/全非有限返回 0）。
+    ///
+    /// 与 `pass::find_peak` / `matrix::dominant_tap` / 设计器 `t403::find_peak` 同一口径；
+    /// 准入对齐检查与 post_fir 延迟预算都调用它，避免各写一份“峰在哪”的判定。
+    pub fn peak_index(&self) -> usize {
+        fir_peak_index(&self.coeffs)
+    }
+}
+
+/// FIR 冲激峰位置：`|coeff|` 最大的抽头下标（并列取最早；空/全零/全非有限返回 0）。
+pub fn fir_peak_index(coeffs: &[f32]) -> usize {
+    let mut peak_index = 0usize;
+    let mut peak_abs = 0.0f32;
+    for (index, coeff) in coeffs.iter().enumerate() {
+        if !coeff.is_finite() {
+            continue;
+        }
+        let abs = coeff.abs();
+        if abs > peak_abs {
+            peak_abs = abs;
+            peak_index = index;
+        }
+    }
+    peak_index
+}
+
+/// 矩阵后 per-lane FIR 区段（ABI v4）。
+///
+/// 位于 matrix 之后、protection 之前；每 lane 一条；`latency_samples` 为全 lane 统一的**声明对齐延迟**
+/// （设计 D，samples）；每 lane 冲激峰不得早于它，允许更晚；延迟预算取 max(声明, 各 lane 峰)，
+/// 不按 `(taps-1)/2` 推算。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PostFirSection {
+    /// lane 数（必须与 matrix.rows 一致）。
+    pub lanes: u16,
+    /// 全 lane 统一声明延迟（samples；对齐目标/设计 D；实际峰位可晚于它，见区段文档）。
+    pub latency_samples: u32,
+    /// 每 lane 一条（建议覆盖 0..lanes-1；语义校验归 host 准入/plan-builder）。
+    pub entries: Vec<LaneFir>,
+}
+
 /// 一份完整方案。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Plan {
@@ -432,6 +512,8 @@ pub struct Plan {
     pub protection: Option<ProtectionSection>,
     /// 路由。
     pub routing: Option<RoutingSection>,
+    /// 矩阵后 per-lane FIR（ABI v4；None 时仍编码 v3，旧 rt-host 兼容）。
+    pub post_fir: Option<PostFirSection>,
 }
 
 impl Plan {
@@ -443,6 +525,7 @@ impl Plan {
             self.matrix.is_some(),
             self.protection.is_some(),
             self.routing.is_some(),
+            self.post_fir.is_some(),
         ]
         .iter()
         .filter(|present| **present)
@@ -475,9 +558,24 @@ impl Plan {
         if let Some(section) = &self.routing {
             sections.push((SectionKind::Routing, encode_routing(section)?));
         }
+        if let Some(section) = &self.post_fir {
+            sections.push((SectionKind::PostFir, encode_post_fir(section)?));
+        }
         sections.sort_by_key(|(kind, _)| *kind);
 
-        // stage_count 由五个固定 Optional 区段计数得到，最小上界是 5，u16 域必然放得下。
+        // 版本选择：无 post_fir 仍编码 ABI v3（字节/graph_id 与加 v4 前逐字节一致）；
+        // 有 post_fir 编码 ABI v4（旧 rt-host 会 UnsupportedAbi(4) fail-closed）。
+        let abi = if self.post_fir.is_some() {
+            ABI_VERSION_V4
+        } else {
+            ABI_VERSION
+        };
+        let domain = if abi == ABI_VERSION_V4 {
+            GRAPH_ID_DOMAIN_V4
+        } else {
+            GRAPH_ID_DOMAIN
+        };
+        // stage_count 由六个固定 Optional 区段计数得到，最小上界是 6，u16 域必然放得下。
         let stage_count = self.stage_count();
         debug_assert_eq!(sections.len(), usize::from(stage_count));
 
@@ -498,15 +596,15 @@ impl Plan {
         let total = check_total_bytes(body.len() + TRAILER_BYTES)?;
 
         body[0..8].copy_from_slice(&MAGIC);
-        body[8..10].copy_from_slice(&ABI_VERSION.to_le_bytes());
+        body[8..10].copy_from_slice(&abi.to_le_bytes());
         body[10..12].copy_from_slice(&stage_count.to_le_bytes());
         body[12..16].copy_from_slice(&self.block_size.to_le_bytes());
         body[16..20].copy_from_slice(&self.sample_rate.to_le_bytes());
         body[20..28].copy_from_slice(&table_offset.to_le_bytes());
         body[28..32].copy_from_slice(&total.to_le_bytes());
 
-        let mut graph_input = Vec::with_capacity(GRAPH_ID_DOMAIN.len() + body.len());
-        graph_input.extend_from_slice(GRAPH_ID_DOMAIN);
+        let mut graph_input = Vec::with_capacity(domain.len() + body.len());
+        graph_input.extend_from_slice(domain);
         graph_input.extend_from_slice(&body);
         let graph_id = sha256(&graph_input);
 
@@ -516,7 +614,7 @@ impl Plan {
         Ok(body)
     }
 
-    /// 编码为字节；方案超出 ABI v3 字段域时 **panic**（fail-closed）。
+    /// 编码为字节；方案超出 ABI v3/v4 字段域时 **panic**（fail-closed）。
     ///
     /// 便捷包装，等价于 encode_checked().unwrap_or_else(|error| panic!(...))；
     /// 需要错误返回值时用 Plan::encode_checked。保持不可失败签名是为了不破坏既有
@@ -526,21 +624,24 @@ impl Plan {
     /// # Panics
     ///
     /// 方案的折叠 / 滤波器 / 保护 / 路由计数超过 u16 域、分频抽头或矩阵系数超过解码器
-    /// 上限、编码后总长超过 u32 时 panic。能由 Plan::decode 得到或经
+    /// 上限、post_fir 抽头/条目超过上限、编码后总长超过 u32 时 panic。能由 Plan::decode 得到或经
     /// khaen_plan_builder 校验的方案不会触发。
     pub fn encode(&self) -> Vec<u8> {
         self.encode_checked()
-            .unwrap_or_else(|error| panic!("plan exceeds ABI v3 encoding limits: {error}"))
+            .unwrap_or_else(|error| panic!("plan exceeds ABI v3/v4 encoding limits: {error}"))
     }
 
     /// 从字节解码并做全部校验。
     ///
-    /// 只接受**规范形式**（[Plan::encode_checked] 的输出）：区段表按 kind 严格升序、
+    /// 接受 ABI v3 与 v4。只接受**规范形式**（[Plan::encode_checked] 的输出）：区段表按 kind 严格升序、
     /// 每个 kind 至多一次，payload 从 header 之后连续排布（无重叠 / 间隙），区段表紧跟
     /// 最后一个 payload。违反任一条都 fail-closed 拒绝（[PlanError::DuplicateSection] /
     /// [PlanError::SectionOrder] / [PlanError::SectionLayout] /
-    /// [PlanError::SectionTableOffset]），不静默重排或去重。因此任何被接受的字节串都满足
+    /// [PlanError::SectionTableOffset]），不静默重排或去重。因此 v3 与含 `post_fir` 的 v4 都满足
     /// encode(decode(data)) == data，同一语义方案只有一种字节串。
+    ///
+    /// 唯一例外：**v4 头但不含 `post_fir` 区段**的字节串也接受（兼容读取，语义等同 v3）；
+    /// 重新编码会规范化为 v3（daemon 不生成这种形式）。
     pub fn decode(data: &[u8]) -> Result<Plan, PlanError> {
         if data.len() < HEADER_BYTES + TRAILER_BYTES {
             return Err(PlanError::Truncated);
@@ -549,7 +650,7 @@ impl Plan {
             return Err(PlanError::BadMagic);
         }
         let abi = u16::from_le_bytes([data[8], data[9]]);
-        if abi != ABI_VERSION {
+        if abi != ABI_VERSION && abi != ABI_VERSION_V4 {
             return Err(PlanError::UnsupportedAbi(abi));
         }
         let stage_count = u16::from_le_bytes([data[10], data[11]]);
@@ -577,7 +678,11 @@ impl Plan {
             return Err(PlanError::CrcMismatch);
         }
         let mut graph_input = Vec::with_capacity(GRAPH_ID_DOMAIN.len() + body_end);
-        graph_input.extend_from_slice(GRAPH_ID_DOMAIN);
+        graph_input.extend_from_slice(if abi == ABI_VERSION_V4 {
+            GRAPH_ID_DOMAIN_V4
+        } else {
+            GRAPH_ID_DOMAIN
+        });
         graph_input.extend_from_slice(&data[..body_end]);
         let expected_id = sha256(&graph_input);
         if data[body_end + 4..body_end + 36] != expected_id {
@@ -642,6 +747,7 @@ impl Plan {
         }
 
         let mut plan = Plan {
+            post_fir: None,
             block_size,
             sample_rate,
             ..Plan::default()
@@ -659,6 +765,13 @@ impl Plan {
                 SectionKind::Matrix => plan.matrix = Some(decode_matrix(payload)?),
                 SectionKind::Protection => plan.protection = Some(decode_protection(payload)?),
                 SectionKind::Routing => plan.routing = Some(decode_routing(payload)?),
+                SectionKind::PostFir => {
+                    // v3 没有 post_fir：v3 文件里出现 kind=6 仍按未知区段拒绝（fail-closed）。
+                    if abi != ABI_VERSION_V4 {
+                        return Err(PlanError::UnknownSection(SectionKind::PostFir as u16));
+                    }
+                    plan.post_fir = Some(decode_post_fir(payload)?);
+                }
             }
         }
         Ok(plan)
@@ -666,7 +779,8 @@ impl Plan {
 
     /// graph_id（十六进制）。
     ///
-    /// trailer 里存的就是 32 字节摘要 `sha256("khaen-plan/v3" || body)`；这里只做十六进制
+    /// trailer 里存的就是 32 字节摘要 `sha256("khaen-plan/v3"或"khaen-plan/v4" || body)`；
+    /// 这里只做十六进制
     /// 编码，**不再**对它散列一次（双重散列会与 CONTRACTS.md A.3 的 graph_id 定义不符）。
     pub fn graph_id_hex(&self) -> String {
         let bytes = self.encode();
@@ -1272,6 +1386,65 @@ fn decode_protection(data: &[u8]) -> Result<ProtectionSection, PlanError> {
     }
     reader.finish()?;
     Ok(ProtectionSection { lanes, entries })
+}
+
+fn encode_post_fir(section: &PostFirSection) -> Result<Vec<u8>, PlanError> {
+    let entry_count =
+        u16::try_from(section.entries.len()).map_err(|_| PlanError::TooManyPostFirEntries {
+            count: section.entries.len(),
+            limit: MAX_SECTION_ENTRIES,
+        })?;
+    let mut out = Vec::new();
+    put_u16(&mut out, section.lanes);
+    put_u32(&mut out, section.latency_samples);
+    put_u16(&mut out, entry_count);
+    for entry in &section.entries {
+        if entry.coeffs.len() as u64 > u64::from(MAX_POST_FIR_TAPS) {
+            return Err(PlanError::PostFirTapsTooLong {
+                lane: entry.lane,
+                taps: entry.coeffs.len(),
+                limit: MAX_POST_FIR_TAPS,
+            });
+        }
+        put_u16(&mut out, entry.lane);
+        out.push(entry.phase_family);
+        put_u32(&mut out, entry.coeffs.len() as u32);
+        for coeff in &entry.coeffs {
+            put_f32(&mut out, *coeff);
+        }
+    }
+    Ok(out)
+}
+
+fn decode_post_fir(data: &[u8]) -> Result<PostFirSection, PlanError> {
+    let mut reader = Reader::new(data);
+    let lanes = reader.u16()?;
+    let latency_samples = reader.u32()?;
+    let count = reader.u16()? as usize;
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let lane = reader.u16()?;
+        let phase_family = reader.u8()?;
+        let taps = reader.u32()?;
+        if taps > MAX_POST_FIR_TAPS {
+            return Err(PlanError::BadPayload("post_fir taps exceed limit"));
+        }
+        let mut coeffs = Vec::with_capacity(taps as usize);
+        for _ in 0..taps {
+            coeffs.push(reader.f32()?);
+        }
+        entries.push(LaneFir {
+            lane,
+            phase_family,
+            coeffs,
+        });
+    }
+    reader.finish()?;
+    Ok(PostFirSection {
+        lanes,
+        latency_samples,
+        entries,
+    })
 }
 
 fn encode_routing(section: &RoutingSection) -> Result<Vec<u8>, PlanError> {

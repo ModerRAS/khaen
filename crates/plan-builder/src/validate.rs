@@ -1,20 +1,22 @@
 //! fail-closed 校验：把组装器的输入变成合法 Plan，或返回稳定错误码。
 //!
-//! 校验顺序固定（config -> content -> crossover -> matrix -> protection -> routing -> lane 链），
+//! 校验顺序固定（config -> content -> crossover -> matrix -> post_fir -> protection -> routing -> lane 链），
 //! 因此同一份非法输入总返回同一个错误（确定性错误，不随实现细节漂移）。
 //!
 //! 只校验 ABI v3 能表达的结构性约束与 host 图编译要求的引用/链序不变式；
 //! 内存/延迟/系数预算等准入策略归 khaen_host::admission，不在这里重复。
 
 use khaen_core::plan::{
-    ContentSection, CrossoverSection, MatrixSection, Plan, ProtectionSection, RoutingSection,
+    ContentSection, CrossoverSection, MatrixSection, Plan, PostFirSection, ProtectionSection,
+    RoutingSection,
 };
 use khaen_core::rt::{BLOCK_SIZES, SAMPLE_RATES_HZ};
 
 use crate::{
     BuildStage, PlanBuildError, PlanBuildErrorCode, PlanBuilder, PlanConfig,
     MAX_CROSSOVER_BIQUADS_PER_LANE, MAX_CROSSOVER_FILTERS, MAX_CROSSOVER_TAPS, MAX_FOLDS,
-    MAX_MATRIX_COEFFICIENTS, MAX_PEQ_SECTIONS, MAX_PROTECTION_ENTRIES, MAX_ROUTES,
+    MAX_MATRIX_COEFFICIENTS, MAX_PEQ_SECTIONS, MAX_POST_FIR_ENTRIES, MAX_POST_FIR_PHASE_FAMILY,
+    MAX_POST_FIR_TAPS, MAX_PROTECTION_ENTRIES, MAX_ROUTES,
 };
 
 fn err(code: PlanBuildErrorCode, stage: BuildStage, detail: impl Into<String>) -> PlanBuildError {
@@ -289,6 +291,117 @@ fn validate_matrix(matrix: &MatrixSection) -> Result<(), PlanBuildError> {
     Ok(())
 }
 
+fn validate_post_fir(post_fir: &PostFirSection, matrix_rows: u16) -> Result<(), PlanBuildError> {
+    if post_fir.lanes == 0 {
+        return Err(err(
+            PlanBuildErrorCode::ZeroLaneCount,
+            BuildStage::PostFir,
+            "post_fir.lanes = 0",
+        ));
+    }
+    if post_fir.lanes != matrix_rows {
+        return Err(err(
+            PlanBuildErrorCode::LaneCountMismatch,
+            BuildStage::PostFir,
+            format!(
+                "post_fir.lanes = {}, matrix rows = {matrix_rows}",
+                post_fir.lanes
+            ),
+        ));
+    }
+    if post_fir.entries.len() > MAX_POST_FIR_ENTRIES {
+        return Err(err(
+            PlanBuildErrorCode::TooManyPostFirEntries,
+            BuildStage::PostFir,
+            format!(
+                "{} post_fir entries, ABI v4 limit {MAX_POST_FIR_ENTRIES}",
+                post_fir.entries.len()
+            ),
+        ));
+    }
+    let mut seen = vec![false; usize::from(post_fir.lanes)];
+    for entry in &post_fir.entries {
+        if entry.lane >= post_fir.lanes {
+            return Err(err(
+                PlanBuildErrorCode::PostFirLaneOutOfRange,
+                BuildStage::PostFir,
+                format!(
+                    "post_fir lane {} out of range (lanes {})",
+                    entry.lane, post_fir.lanes
+                ),
+            ));
+        }
+        let lane_index = usize::from(entry.lane);
+        if seen[lane_index] {
+            return Err(err(
+                PlanBuildErrorCode::DuplicatePostFirLane,
+                BuildStage::PostFir,
+                format!("duplicate post_fir lane {}", entry.lane),
+            ));
+        }
+        seen[lane_index] = true;
+        if entry.phase_family > MAX_POST_FIR_PHASE_FAMILY {
+            return Err(err(
+                PlanBuildErrorCode::InvalidPostFirPhaseFamily,
+                BuildStage::PostFir,
+                format!(
+                    "post_fir lane {}: phase_family {} not in 0..={MAX_POST_FIR_PHASE_FAMILY}",
+                    entry.lane, entry.phase_family
+                ),
+            ));
+        }
+        if entry.coeffs.is_empty() {
+            return Err(err(
+                PlanBuildErrorCode::EmptyPostFirFilter,
+                BuildStage::PostFir,
+                format!("post_fir lane {} has no taps", entry.lane),
+            ));
+        }
+        if entry.coeffs.len() > MAX_POST_FIR_TAPS {
+            return Err(err(
+                PlanBuildErrorCode::PostFirTapsTooLong,
+                BuildStage::PostFir,
+                format!(
+                    "post_fir lane {}: {} taps, ABI v4 limit {MAX_POST_FIR_TAPS}",
+                    entry.lane,
+                    entry.coeffs.len()
+                ),
+            ));
+        }
+        if entry.coeffs.iter().any(|coeff| !coeff.is_finite()) {
+            return Err(err(
+                PlanBuildErrorCode::NonFiniteCoefficient,
+                BuildStage::PostFir,
+                format!(
+                    "post_fir lane {}: FIR contains a non-finite coefficient",
+                    entry.lane
+                ),
+            ));
+        }
+        let peak = entry.peak_index();
+        if (peak as u64) < u64::from(post_fir.latency_samples) {
+            return Err(err(
+                PlanBuildErrorCode::PostFirLatencyTooEarly,
+                BuildStage::PostFir,
+                format!(
+                    "post_fir lane {}: FIR peak at tap {peak} is earlier than latency_samples {}",
+                    entry.lane, post_fir.latency_samples
+                ),
+            ));
+        }
+    }
+    for (lane, covered) in seen.iter().enumerate() {
+        if !covered {
+            return Err(err(
+                PlanBuildErrorCode::MissingPostFirLane,
+                BuildStage::PostFir,
+                format!("lane {lane} has no post_fir entry"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_protection(protection: &ProtectionSection) -> Result<(), PlanBuildError> {
     if protection.lanes == 0 {
         return Err(err(
@@ -534,6 +647,9 @@ pub(crate) fn assemble(builder: &PlanBuilder) -> Result<Plan, PlanBuildError> {
         )
     })?;
     validate_matrix(matrix)?;
+    if let Some(post_fir) = builder.post_fir() {
+        validate_post_fir(post_fir, matrix.rows)?;
+    }
     if let Some(protection) = builder.protection() {
         validate_protection(protection)?;
     }
@@ -543,6 +659,7 @@ pub(crate) fn assemble(builder: &PlanBuilder) -> Result<Plan, PlanBuildError> {
     validate_chain(builder, matrix)?;
 
     Ok(Plan {
+        post_fir: builder.post_fir().cloned(),
         block_size: builder.config().block_size,
         sample_rate: builder.config().sample_rate,
         content: builder.content().cloned(),

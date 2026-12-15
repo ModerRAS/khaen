@@ -752,6 +752,7 @@ fn identity_routing(lanes: usize) -> RoutingSection {
 
 fn base_plan(config: &BenchConfig, crossover: CrossoverSection, matrix: MatrixSection) -> Plan {
     Plan {
+        post_fir: None,
         block_size: config.block_frames as u32,
         sample_rate: config.sample_rate,
         content: Some(identity_content(config.lanes)),

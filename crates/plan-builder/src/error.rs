@@ -16,6 +16,8 @@ pub enum BuildStage {
     Crossover,
     /// matrix 区段（跨 lane 满矩阵）。
     Matrix,
+    /// post_fir 区段（ABI v4；矩阵后 per-lane FIR）。
+    PostFir,
     /// protection 区段（每 lane 延迟 / 极性 / 电平 / PEQ）。
     Protection,
     /// routing 区段（lane 到 DAC 通道的路由）。
@@ -30,6 +32,7 @@ impl BuildStage {
             Self::Content => "content",
             Self::Crossover => "crossover",
             Self::Matrix => "matrix",
+            Self::PostFir => "post_fir",
             Self::Protection => "protection",
             Self::Routing => "routing",
         }
@@ -89,6 +92,22 @@ pub enum PlanBuildErrorCode {
     MatrixCoefficientsTooMany,
     /// 矩阵抽取或插值因子为 0。
     MatrixRateZero,
+    /// post_fir 条目数超过 ABI v4 的 u16 计数上限。
+    TooManyPostFirEntries,
+    /// post_fir 引用的 lane 越界。
+    PostFirLaneOutOfRange,
+    /// 同一 lane 出现多条 post_fir（host 要求每 lane 恰好一条）。
+    DuplicatePostFirLane,
+    /// 有 matrix 输出 lane 没有 post_fir 条目（每 lane 必须恰好一条）。
+    MissingPostFirLane,
+    /// post_fir 某 lane 的 FIR 没有任何抽头。
+    EmptyPostFirFilter,
+    /// post_fir 某 lane 的抽头数超过 ABI v4 上限（4096）。
+    PostFirTapsTooLong,
+    /// post_fir 的 phase_family 不在 0..=3。
+    InvalidPostFirPhaseFamily,
+    /// post_fir 某 lane 的冲激峰早于声明的 latency_samples（会早到错位）。
+    PostFirLatencyTooEarly,
     /// 保护项数量超过 ABI v3 的 u16 计数上限。
     TooManyProtectionEntries,
     /// 保护项的目标 lane 越界。
@@ -138,6 +157,14 @@ impl PlanBuildErrorCode {
             Self::MatrixCoefficientCountMismatch => "matrix_coefficient_count_mismatch",
             Self::MatrixCoefficientsTooMany => "matrix_coefficients_too_many",
             Self::MatrixRateZero => "matrix_rate_zero",
+            Self::TooManyPostFirEntries => "too_many_post_fir_entries",
+            Self::PostFirLaneOutOfRange => "post_fir_lane_out_of_range",
+            Self::DuplicatePostFirLane => "duplicate_post_fir_lane",
+            Self::MissingPostFirLane => "missing_post_fir_lane",
+            Self::EmptyPostFirFilter => "empty_post_fir_filter",
+            Self::PostFirTapsTooLong => "post_fir_taps_too_long",
+            Self::InvalidPostFirPhaseFamily => "invalid_post_fir_phase_family",
+            Self::PostFirLatencyTooEarly => "post_fir_latency_too_early",
             Self::TooManyProtectionEntries => "too_many_protection_entries",
             Self::ProtectionLaneOutOfRange => "protection_lane_out_of_range",
             Self::DuplicateProtectionLane => "duplicate_protection_lane",

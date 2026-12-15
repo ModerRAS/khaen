@@ -310,6 +310,7 @@ pub fn compile(model: &Model, config: &CompileConfig) -> Result<Compiled, Compil
         },
     };
     let plan = Plan {
+        post_fir: None,
         block_size: config.block_frames,
         sample_rate: config.sample_rate,
         content: Some(content_section),

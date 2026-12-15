@@ -35,6 +35,7 @@ fn identity_matrix() -> MatrixSection {
 
 fn plan_with(matrix: MatrixSection) -> Plan {
     Plan {
+        post_fir: None,
         block_size: BLOCK_FRAMES,
         sample_rate: SAMPLE_RATE,
         content: None,

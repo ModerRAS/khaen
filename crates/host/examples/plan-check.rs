@@ -32,6 +32,7 @@ fn identity_plan(lanes: u16, with_matrix: bool) -> Plan {
         coeffs[i * n + i] = 1.0;
     }
     Plan {
+        post_fir: None,
         block_size: 128,
         sample_rate: 48_000,
         content: Some(ContentSection {

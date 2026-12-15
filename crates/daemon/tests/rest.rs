@@ -666,6 +666,7 @@ fn identity_plan() -> Plan {
         matrix_coeffs[lane * count + lane] = 1.0;
     }
     Plan {
+        post_fir: None,
         block_size: BLOCK_FRAMES,
         sample_rate: SAMPLE_RATE,
         content: Some(ContentSection {

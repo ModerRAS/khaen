@@ -46,6 +46,23 @@ fn main() -> std::process::ExitCode {
             plan.matrix.as_ref().map_or(0, |m| m.cols),
             plan.matrix.as_ref().map_or(0, |m| m.taps)
         );
+        if let Some(post_fir) = &plan.post_fir {
+            println!(
+                "  post_fir {} lane / 声明延迟 {} 样本 / taps {:?} / 各 lane 峰 {:?}",
+                post_fir.lanes,
+                post_fir.latency_samples,
+                post_fir
+                    .entries
+                    .iter()
+                    .map(|entry| entry.coeffs.len())
+                    .collect::<Vec<_>>(),
+                post_fir
+                    .entries
+                    .iter()
+                    .map(|entry| entry.peak_index())
+                    .collect::<Vec<_>>()
+            );
+        }
         {
             let b = &adm.budget;
             println!(

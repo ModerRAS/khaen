@@ -17,6 +17,7 @@ const TRAILER_BYTES: usize = 36;
 
 fn content_only_plan() -> Plan {
     Plan {
+        post_fir: None,
         block_size: 128,
         sample_rate: 48_000,
         content: Some(ContentSection {
@@ -43,6 +44,7 @@ fn content_only_plan() -> Plan {
 
 fn content_routing_plan() -> Plan {
     Plan {
+        post_fir: None,
         routing: Some(RoutingSection {
             dac_channels: 1,
             routes: vec![(0, 0), (0, 1)],
@@ -120,6 +122,7 @@ fn accepted_files_are_exactly_the_canonical_bytes() {
     // 且 decode → encode 必须逐字节还原（同语义只有一种字节串）。
     let plans = [
         Plan {
+            post_fir: None,
             block_size: 64,
             sample_rate: 96_000,
             ..Plan::default()
@@ -279,6 +282,7 @@ fn malicious_matrix_dimensions_are_rejected_without_panic() {
     // decode 不得在恶意 payload 上 panic：matrix 的 rows * cols * taps 走 checked 乘法
     // （64 位 usize 上该乘积上界 < 2^64 不会溢出，32 位会，因此期望 BadPayload 家族而不是 panic）。
     let plan = Plan {
+        post_fir: None,
         block_size: 128,
         sample_rate: 48_000,
         matrix: Some(MatrixSection {

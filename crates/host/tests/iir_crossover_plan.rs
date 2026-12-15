@@ -101,6 +101,7 @@ fn routing_identity() -> RoutingSection {
 
 fn base_plan() -> Plan {
     Plan {
+        post_fir: None,
         block_size: BLOCK,
         sample_rate: FS,
         content: Some(content()),

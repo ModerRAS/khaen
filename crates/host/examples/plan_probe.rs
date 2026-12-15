@@ -27,6 +27,7 @@ fn build_minimal(block: u32) -> Plan {
         coeffs[j * 5 + j] = 1.0;
     }
     Plan {
+        post_fir: None,
         block_size: block,
         sample_rate: 48_000,
         content: Some(ContentSection {
@@ -137,6 +138,19 @@ fn main() -> std::process::ExitCode {
         main_taps,
         matrix.bands.len()
     );
+    if let Some(post_fir) = &plan.post_fir {
+        println!(
+            "  post_fir: {} lane，声明 D={} samples ({:.2} ms)，各 lane 峰 {:?}",
+            post_fir.lanes,
+            post_fir.latency_samples,
+            f64::from(post_fir.latency_samples) * 1000.0 / f64::from(plan.sample_rate),
+            post_fir
+                .entries
+                .iter()
+                .map(|entry| entry.peak_index())
+                .collect::<Vec<_>>()
+        );
+    }
 
     // routing：lane -> dac
     let routes: Vec<(usize, usize)> = plan

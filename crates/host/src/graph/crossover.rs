@@ -83,8 +83,8 @@ use khaen_core::kernels::direct::{
 };
 use khaen_core::kernels::dispatch::{direct_block_f32_optimized, partitioned_block_f32_optimized};
 use khaen_core::kernels::partitioned::{partitioned_block_f32, PartitionedLayout, PartitionedPlan};
-use khaen_core::plan::CrossoverSection;
 use khaen_core::plan::PeqSection;
+use khaen_core::plan::{CrossoverFilter, CrossoverSection, PostFirSection};
 
 use super::{CompileError, KernelPath};
 
@@ -202,6 +202,29 @@ pub(crate) struct CrossoverStage {
 }
 
 impl CrossoverStage {
+    /// 编译 post_fir 段（ABI v4）：把每 lane 一条 FIR 合成为分频段同款 stage（复用 direct/UPOLS
+    /// 内核与 identity 折叠）。语义顺序由 `PlanGraph` 保证在 matrix 之后、protection 之前。
+    ///
+    /// 准入（`admission`）已经校验 lane 覆盖/重复、taps 上限、有限系数与 phase_family；这里仍走
+    /// 同一条编译路径做防御性校验（lane 越界/重复/taps>4096/非有限系数都会拒绝）。
+    pub(crate) fn compile_post_fir(
+        section: &PostFirSection,
+        lanes: usize,
+        block_size: usize,
+        path: KernelPath,
+    ) -> Result<Self, CompileError> {
+        let filters = section
+            .entries
+            .iter()
+            .map(|entry| CrossoverFilter::fir(entry.lane, entry.coeffs.clone()))
+            .collect();
+        let synth = CrossoverSection {
+            lanes: section.lanes,
+            filters,
+        };
+        Self::compile(Some(&synth), lanes, block_size, path)
+    }
+
     /// 编译 crossover 段；缺少区段时整段直通。
     ///
     /// block_size 是图的子块帧数 B（min(block_frames, DIRECT_MAX_BLOCK)），分区 plan

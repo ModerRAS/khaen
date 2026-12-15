@@ -5,6 +5,7 @@
 //!
 //! 这里所有数字都是**估算下界**（由 taps/延迟/系数直接算），不是实测；实测延迟归 T22/T26。
 
+use khaen_core::plan::{MAX_POST_FIR_PHASE_FAMILY, MAX_POST_FIR_TAPS};
 use khaen_core::rt::SAMPLE_RATES_HZ;
 use khaen_core::Plan;
 
@@ -107,9 +108,12 @@ pub struct Budget {
     pub matrix_cells: u64,
     /// 每格抽头数。
     pub matrix_taps_per_cell: u32,
-    /// 卷积抽头总数（分频 + 矩阵）。
+    /// 卷积抽头总数（分频 + 矩阵 + post_fir；ABI v4）。
     pub convolution_taps: u64,
-    /// 估算延迟（全采样率样本）。
+    /// 估算延迟（全采样率样本）：crossover + matrix + post_fir + protection。
+    ///
+    /// post_fir 取 `max(声明 latency_samples, 各 lane FIR 冲激峰位置)`，**不是** (taps-1)/2；
+    /// 与 `graph::post_fir_latency_samples` 是同一个函数（单一来源）。
     pub latency_samples: u64,
     /// lane 数。
     pub lanes: u16,
@@ -515,6 +519,111 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
         }
     }
 
+    let mut post_fir_latency = 0u64;
+    let mut post_fir_state = 0u64;
+    if let Some(section) = &plan.post_fir {
+        lanes = lanes.max(section.lanes);
+        match &plan.matrix {
+            Some(matrix) => {
+                if section.lanes != matrix.rows {
+                    rejections.push(Rejection::new(
+                        "post_fir_lanes",
+                        format!(
+                            "post_fir lanes {} != matrix rows {} (post_fir is per matrix output lane)",
+                            section.lanes, matrix.rows
+                        ),
+                    ));
+                }
+            }
+            None => rejections.push(Rejection::new(
+                "post_fir_requires_matrix",
+                "post_fir section requires a matrix section",
+            )),
+        }
+        if section.lanes == 0 {
+            rejections.push(Rejection::new("post_fir_lanes", "post_fir lanes = 0"));
+        }
+        // 延迟预算：声明 D 只是设计目标/对齐声明；实测冲激峰可能晚于 D（T403 数据：budget +1..2，
+        // 低频/超低 lane +68..123）。这里取 max(声明, 各 lane 峰) 作为保守的 worst-lane 延迟；
+        // 与 graph::post_fir_latency_samples 共用同一个函数。
+        post_fir_latency = crate::graph::post_fir_latency_samples(section);
+        let mut seen = vec![false; section.lanes as usize];
+        for entry in &section.entries {
+            if entry.lane >= section.lanes {
+                rejections.push(Rejection::new(
+                    "post_fir_lane_range",
+                    format!("entry lane {} >= lanes {}", entry.lane, section.lanes),
+                ));
+            } else if seen[entry.lane as usize] {
+                rejections.push(Rejection::new(
+                    "post_fir_duplicate_lane",
+                    format!("lane {} appears more than once in post_fir", entry.lane),
+                ));
+            } else {
+                seen[entry.lane as usize] = true;
+            }
+            if entry.phase_family > MAX_POST_FIR_PHASE_FAMILY {
+                rejections.push(Rejection::new(
+                    "post_fir_phase_family",
+                    format!(
+                        "lane {}: phase_family {} not in 0..={}",
+                        entry.lane, entry.phase_family, MAX_POST_FIR_PHASE_FAMILY
+                    ),
+                ));
+            }
+            let taps = entry.coeffs.len();
+            if taps == 0 {
+                rejections.push(Rejection::new(
+                    "post_fir_taps",
+                    format!("lane {} has an empty FIR", entry.lane),
+                ));
+                continue;
+            }
+            if taps as u64 > u64::from(MAX_POST_FIR_TAPS) {
+                rejections.push(Rejection::new(
+                    "post_fir_taps",
+                    format!(
+                        "lane {}: {taps} taps, limit {MAX_POST_FIR_TAPS}",
+                        entry.lane
+                    ),
+                ));
+            }
+            coefficients += taps as u64;
+            convolution_taps += taps as u64;
+            post_fir_state += (taps - 1) as u64;
+            if entry.coeffs.iter().any(|coeff| !coeff.is_finite()) {
+                rejections.push(Rejection::new(
+                    "post_fir_coeff",
+                    format!("lane {}: FIR contains a non-finite coefficient", entry.lane),
+                ));
+            }
+            // 对齐合同：声明 latency_samples 是**对齐目标**，每条 lane 的冲激峰不得早于它
+            // （否则该 lane 会比声明更早到达，与同段其他 lane 错位；典型误用是 D>0 却给
+            // taps=[1.0] 恒等）。峰晚于声明允许（T403 实测 budget +1..2、低频/超低 +68..123），
+            // 延迟预算由 post_fir_latency_samples 按最晚峰保守计。
+            let peak = khaen_core::plan::fir_peak_index(&entry.coeffs);
+            if (peak as u64) < u64::from(section.latency_samples) {
+                rejections.push(Rejection::new(
+                    "post_fir_latency",
+                    format!(
+                        "lane {}: FIR peak at tap {} is earlier than declared latency_samples {} (no lane may arrive before the declared alignment latency)",
+                        entry.lane, peak, section.latency_samples
+                    ),
+                ));
+            }
+        }
+        for (lane, covered) in seen.iter().enumerate() {
+            if !covered {
+                rejections.push(Rejection::new(
+                    "post_fir_missing_lane",
+                    format!(
+                        "lane {lane} has no post_fir entry; every matrix output lane needs exactly one FIR"
+                    ),
+                ));
+            }
+        }
+    }
+
     if let Some(routing) = &plan.routing {
         dac_channels = routing.dac_channels;
         for (lane, dac) in &routing.routes {
@@ -537,8 +646,8 @@ pub fn admit(plan: &Plan, limits: &AdmissionLimits) -> Admission {
     budget.dac_channels = dac_channels;
     budget.coefficients = coefficients;
     budget.convolution_taps = convolution_taps;
-    budget.state_samples = crossover_state + matrix_state + protection_state;
-    let latency = crossover_latency + matrix_latency + protection_latency;
+    budget.state_samples = crossover_state + matrix_state + post_fir_state + protection_state;
+    let latency = crossover_latency + matrix_latency + post_fir_latency + protection_latency;
     budget.latency_samples = latency;
     budget.memory_bytes = (coefficients + budget.state_samples) * 4 + plan_bytes;
 

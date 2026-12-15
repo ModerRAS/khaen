@@ -7,6 +7,7 @@ use khaen_core::plan::{
 
 fn sample_plan() -> Plan {
     Plan {
+        post_fir: None,
         block_size: 256,
         sample_rate: 96_000,
         content: Some(ContentSection {
@@ -117,6 +118,7 @@ fn header_fields_are_where_the_contract_says() {
 #[test]
 fn subset_of_sections_is_allowed() {
     let plan = Plan {
+        post_fir: None,
         block_size: 128,
         sample_rate: 48_000,
         content: None,
@@ -136,6 +138,7 @@ fn subset_of_sections_is_allowed() {
 #[test]
 fn empty_plan_roundtrips() {
     let plan = Plan {
+        post_fir: None,
         block_size: 64,
         sample_rate: 44_100,
         ..Plan::default()
@@ -269,6 +272,7 @@ fn graph_id_ignores_section_insertion_order_in_memory() {
 #[test]
 fn nan_coefficient_is_preserved_bit_exactly() {
     let plan = Plan {
+        post_fir: None,
         block_size: 128,
         sample_rate: 48_000,
         crossover: Some(CrossoverSection {

@@ -63,6 +63,7 @@ fn plan(decimation: u8, hp_delay: u32) -> Plan {
         });
     }
     Plan {
+        post_fir: None,
         block_size: BLOCK as u32,
         sample_rate: FS as u32,
         content: None,

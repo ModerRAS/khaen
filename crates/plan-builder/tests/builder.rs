@@ -38,6 +38,7 @@ fn engine() -> EngineConfig {
 /// 手工写出的 2x2 identity 方案，逐字段与 PlanBuilder::identity 对照。
 fn identity_expected() -> Plan {
     Plan {
+        post_fir: None,
         block_size: BLOCK_SIZE,
         sample_rate: SAMPLE_RATE,
         content: Some(ContentSection {

@@ -491,6 +491,7 @@ pub fn build_plan(
     };
 
     Ok(Plan {
+        post_fir: None,
         block_size: opts.block_size,
         sample_rate: cfg.fs as u32,
         content: Some(content),

@@ -99,6 +99,7 @@ pub(crate) fn identity_plan_with_gain(gain_db: f32) -> Plan {
         })
         .collect();
     Plan {
+        post_fir: None,
         block_size: BLOCK_FRAMES as u32,
         sample_rate: SAMPLE_RATE,
         content: Some(ContentSection {
@@ -166,6 +167,7 @@ pub(crate) fn wide_plan(lanes: u16) -> Plan {
         })
         .collect();
     Plan {
+        post_fir: None,
         block_size: BLOCK_FRAMES as u32,
         sample_rate: SAMPLE_RATE,
         content: Some(ContentSection {

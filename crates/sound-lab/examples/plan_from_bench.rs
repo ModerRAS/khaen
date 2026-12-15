@@ -77,6 +77,7 @@ fn main() -> Result<()> {
         }
     }
     let plan_full = Plan {
+        post_fir: None,
         block_size: 256,
         sample_rate: 48_000,
         content: Some(ContentSection {
@@ -130,6 +131,7 @@ fn main() -> Result<()> {
         }
     }
     let plan_band = Plan {
+        post_fir: None,
         block_size: 256,
         sample_rate: 48_000,
         content: Some(ContentSection {

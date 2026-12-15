@@ -1,6 +1,6 @@
-//! 方案图执行器：把方案 ABI v3 编译成可执行的实时处理图。
+//! 方案图执行器：把方案 ABI v3/v4 编译成可执行的实时处理图。
 //!
-//! 链序严格固定为 content -> crossover -> matrix -> protection -> routing（见
+//! 链序严格固定为 content -> crossover -> matrix -> post_fir -> protection -> routing（见
 //! `docs/DESIGN.md` 第 3 节的运行时数据面）：
 //!
 //! 1. **content**：容器通道到 lane 的静态映射与折叠增益；运行期不做动态混音。
@@ -12,8 +12,11 @@
 //!    判据下逐位直通）；`decimation == interpolation == F > 1` 时走低速率域：每列抽取到
 //!    `fs / F`、在低速率域做满矩阵 FIR、每行插值回全速率（T22；见 `matrix` 模块）。
 //!    变比（抽取 ≠ 插值，即 ASRC）在编译期返回 `CompileError::UnsupportedRates`。
-//! 4. **protection**：每 lane 延迟 / 极性 / 电平 / PEQ（Direct Form I biquad 级联）。
-//! 5. **routing**：lane 到 DAC 通道的静态路由；未映射的 DAC 通道逐样本输出 +0.0。
+//! 4. **post_fir**（ABI v4 可选）：每 lane 一条完整 FIR（混合相位/零相位/最小相位），复用
+//!    crossover 的 direct/UPOLS 内核；缺省（v3）时整段不存在。`latency_samples` 是声明对齐目标，
+//!    实际冲激峰可晚于它；延迟预算取 `max(声明, 各 lane 峰)`（见 [`post_fir_latency_samples`]）。
+//! 5. **protection**：每 lane 延迟 / 极性 / 电平 / PEQ（Direct Form I biquad 级联）。
+//! 6. **routing**：lane 到 DAC 通道的静态路由；未映射的 DAC 通道逐样本输出 +0.0。
 //!
 //! # 实时约束
 //!
@@ -42,9 +45,10 @@
 //!
 //! # 延迟上报
 //!
-//! [`PlanGraph::estimated_latency_samples`] 上报 matrix 段自身的延迟（全采样率样本），口径是
-//! **冲激峰落在第几帧**：重采样滤波器群延迟 + 矩阵 FIR **主抽头位置**（× 抽取因子）。
-//! crossover / protection 的延迟不在内。
+//! [`PlanGraph::estimated_latency_samples`] 上报 matrix 段自身的延迟（全采样率样本）加 ABI v4 的
+//! post_fir 段延迟，口径是**冲激峰落在第几帧**：矩阵为重采样滤波器群延迟 + 矩阵 FIR **主抽头位置**
+//! （× 抽取因子）；post_fir 为 `max(声明 D, 各 lane 峰)`。crossover / protection 的延迟不在内
+//! （它们在准入总延迟里）。
 //!
 //! 计算只有一处——`matrix::latency_samples`，准入 `admission` 也调它（图与准入因此必然同源）。
 //! 不要再用 `(taps - 1) / 2`：那是"系数居中"假设下的线性相位中心，对把 δ 放在容器末尾的
@@ -70,7 +74,7 @@
 
 use khaen_core::kernels::direct::DIRECT_MAX_BLOCK;
 use khaen_core::kernels::dispatch::SimdBackend;
-use khaen_core::plan::Plan;
+use khaen_core::plan::{fir_peak_index, Plan, PostFirSection};
 
 use crate::admission::{admit, Admission, AdmissionLimits};
 use crate::engine::{EngineConfig, EngineError, Processor};
@@ -86,6 +90,23 @@ mod routing;
 /// 准入（`crate::admission`）与图（[`PlanGraph::estimated_latency_samples`]）都从这里取值：
 /// 同一份方案只允许有一个延迟数，谁都不许在别处再写一份公式。
 pub(crate) use matrix::latency_samples as matrix_latency_samples;
+
+/// post_fir 段的延迟估算（全采样率样本）：`max(声明 latency_samples, 各 lane FIR 冲激峰位置)`。
+///
+/// **不是** `(taps-1)/2`：ABI v4 的 post_fir 是混合相位/零相位/最小相位 FIR 的容器，抽头居中假设
+/// 不成立。声明值 `latency_samples` 是对齐目标；实际冲激峰可能晚于它（T403 实测：零相位主通道峰=D，
+/// budget 峰=D+1..2，个别低频/超低 lane 峰=D+68..123）。延迟预算按最慢 lane 的峰位保守计；
+/// 准入（`crate::admission`）与图（[`PlanGraph::estimated_latency_samples`]）共用本函数，
+/// 与 matrix 延迟一样保持单一来源。
+pub fn post_fir_latency_samples(section: &PostFirSection) -> u64 {
+    let mut latency = u64::from(section.latency_samples);
+    for entry in &section.entries {
+        if !entry.coeffs.is_empty() {
+            latency = latency.max(fir_peak_index(&entry.coeffs) as u64);
+        }
+    }
+    latency
+}
 
 use content::ContentStage;
 use crossover::CrossoverStage;
@@ -359,12 +380,18 @@ pub struct PlanGraph {
     planes_b: Vec<f32>,
     /// matrix 输出 / protection 输入输出 / routing 输入平面（`rows * chunk_frames`）。
     planes_c: Vec<f32>,
+    /// post_fir 输出 / protection 输入 / routing 输入平面（`rows * chunk_frames`；无 post_fir 时为空）。
+    planes_d: Vec<f32>,
     /// content 段。
     content: ContentStage,
     /// crossover 段。
     crossover: CrossoverStage,
     /// matrix 段。
     matrix: MatrixStage,
+    /// 矩阵后 per-lane FIR（ABI v4；None 表示无该段，图与 v3 完全一致）。
+    post_fir: Option<CrossoverStage>,
+    /// post_fir 段延迟（声明 D 与各 lane 冲激峰的较大者；无 post_fir 时为 0）。
+    post_fir_latency: u64,
     /// protection 段。
     protection: ProtectionStage,
     /// routing 段。
@@ -423,7 +450,7 @@ impl PlanGraph {
         let input_channels = config.input_channels;
         let output_channels = config.output_channels;
 
-        // lane 链：content -> crossover -> matrix -> protection -> routing；缺段按恒等段处理。
+        // lane 链：content -> crossover -> matrix -> post_fir -> protection -> routing；缺段按恒等段处理。
         // 输入宽度（content.in_channels）与输出宽度（routing.dac_channels）分别校验；
         // 中间 lane 宽度由各段自行衔接（D-009：三个宽度不合并成一个数）。
         let (in_channels, lanes_after_content) = match &plan.content {
@@ -464,6 +491,15 @@ impl PlanGraph {
             });
         }
         let rows = matrix_section.rows as usize;
+        if let Some(post_fir) = &plan.post_fir {
+            if post_fir.lanes as usize != rows {
+                return Err(CompileError::LaneMismatch {
+                    stage: "post_fir",
+                    expected: rows,
+                    actual: post_fir.lanes as usize,
+                });
+            }
+        }
         if let Some(protection) = &plan.protection {
             if protection.lanes as usize != rows {
                 return Err(CompileError::LaneMismatch {
@@ -499,6 +535,20 @@ impl PlanGraph {
         )?;
         let matrix =
             MatrixStage::compile(matrix_section, lanes_after_crossover, rows, chunk_frames)?;
+        let post_fir = match &plan.post_fir {
+            Some(section) => Some(CrossoverStage::compile_post_fir(
+                section,
+                rows,
+                chunk_frames,
+                kernel.path,
+            )?),
+            None => None,
+        };
+        let post_fir_latency = plan
+            .post_fir
+            .as_ref()
+            .map(post_fir_latency_samples)
+            .unwrap_or(0);
         let protection = ProtectionStage::compile(plan.protection.as_ref(), rows)?;
         let routing = RoutingStage::compile(plan.routing.as_ref(), rows, out_channels)?;
 
@@ -506,6 +556,11 @@ impl PlanGraph {
         let planes_a = vec![0.0f32; lanes_after_content * chunk_frames];
         let planes_b = vec![0.0f32; lanes_after_crossover * chunk_frames];
         let planes_c = vec![0.0f32; rows * chunk_frames];
+        let planes_d = if post_fir.is_some() {
+            vec![0.0f32; rows * chunk_frames]
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             input_channels,
             output_channels,
@@ -514,9 +569,12 @@ impl PlanGraph {
             planes_a,
             planes_b,
             planes_c,
+            planes_d,
             content,
             crossover,
             matrix,
+            post_fir,
+            post_fir_latency,
             protection,
             routing,
             kernel,
@@ -535,9 +593,11 @@ impl PlanGraph {
     /// 报成 2040（部署方案曾因此同时存在 2040 / 12527 / 实测 4080 三个数）。
     ///
     /// 计算只有一处（`matrix::latency_samples`），准入 `admission` 用同一个函数；本方法只是读
-    /// 编译期存下的值。本方法**只**算 matrix 段，crossover / protection 的延迟不在内。
+    /// 编译期存下的值。本方法算 matrix 段 + post_fir 段（ABI v4；[`post_fir_latency_samples`]）；
+    /// crossover / protection 的延迟仍不在内（它们在准入总延迟里）。无 post_fir 的 v3 方案返回值
+    /// 与加 v4 前完全一致。
     pub fn estimated_latency_samples(&self) -> u64 {
-        self.matrix.estimated_latency_samples()
+        self.matrix.estimated_latency_samples() + self.post_fir_latency
     }
 
     /// 本图的卷积内核派发状态快照（后端 / 选择 / 实际路径）。
@@ -603,10 +663,18 @@ impl Processor for PlanGraph {
                 .process(&self.planes_a, &mut self.planes_b, stride, frames);
             self.matrix
                 .process(&self.planes_b, &mut self.planes_c, stride, frames);
-            self.protection.process(&mut self.planes_c, stride, frames);
-            // 再交错回写：routing 直接写帧交错输出块。
-            self.routing
-                .process(&self.planes_c, out_chunk, output_channels, stride, frames);
+            if let Some(post_fir) = self.post_fir.as_mut() {
+                post_fir.process(&self.planes_c, &mut self.planes_d, stride, frames);
+                self.protection.process(&mut self.planes_d, stride, frames);
+                // 再交错回写：routing 直接写帧交错输出块。
+                self.routing
+                    .process(&self.planes_d, out_chunk, output_channels, stride, frames);
+            } else {
+                self.protection.process(&mut self.planes_c, stride, frames);
+                // 再交错回写：routing 直接写帧交错输出块。
+                self.routing
+                    .process(&self.planes_c, out_chunk, output_channels, stride, frames);
+            }
 
             cursor += frames;
             frames_left -= frames;

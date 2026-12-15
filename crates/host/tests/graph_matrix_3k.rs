@@ -149,6 +149,7 @@ fn matrix_only_plan(block_frames: u32, factor: u8, lanes: &[Vec<f32>], sample_ra
         }
     }
     Plan {
+        post_fir: None,
         block_size: block_frames,
         sample_rate,
         content: None,

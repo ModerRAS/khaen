@@ -663,6 +663,7 @@ mod tests {
     fn plan_bytes() -> Vec<u8> {
         let lanes: u16 = 2;
         let plan = Plan {
+            post_fir: None,
             block_size: 128,
             sample_rate: 48_000,
             content: Some(ContentSection {

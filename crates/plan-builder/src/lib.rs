@@ -1,10 +1,11 @@
-//! 方案组装：把设计/校准产物（通道布局、分频、矩阵、保护、路由）拼成 plan ABI v3。
+//! 方案组装：把设计/校准产物（通道布局、分频、矩阵、post_fir、保护、路由）拼成 plan ABI v3/v4。
 //!
 //! # 公共入口
 //!
 //! 组装器叫 PlanBuilder（方案组装器）：PlanBuilder::new(config) 带方案级配置
 //! （块大小 / 采样率 / 通道数），各段 setter 直接对应 ABI v3 的五个区段
-//! （ContentSection / CrossoverSection / MatrixSection / ProtectionSection / RoutingSection），
+//! （ContentSection / CrossoverSection / MatrixSection / ProtectionSection / RoutingSection，
+//! 以及 ABI v4 的 PostFirSection，设置后编码为 v4、未设置时仍编码 v3），
 //! PlanBuilder::build 做 fail-closed 校验后产出 khaen_core::plan::Plan，
 //! PlanBuilder::build_bytes 再走 Plan::encode 返回可直接落盘的字节。
 //!
@@ -62,8 +63,8 @@ mod validate;
 pub use error::{BuildStage, PlanBuildError, PlanBuildErrorCode};
 
 use khaen_core::plan::{
-    ContentSection, CrossoverFilter, CrossoverSection, Fold, MatrixBand, MatrixSection, PeqSection,
-    Plan, ProtectionEntry, ProtectionSection, RoutingSection,
+    ContentSection, CrossoverFilter, CrossoverSection, Fold, LaneFir, MatrixBand, MatrixSection,
+    PeqSection, Plan, PostFirSection, ProtectionEntry, ProtectionSection, RoutingSection,
 };
 
 /// content 区段折叠表项数上限（ABI v3 的计数域是 u16）。
@@ -84,6 +85,15 @@ pub const MAX_CROSSOVER_BIQUADS_PER_LANE: usize = 64;
 ///
 /// 与 khaen_core::plan 的解码器防护一致（rows * cols * taps 超过它的方案 decode 不回去）。
 pub const MAX_MATRIX_COEFFICIENTS: usize = 1 << 22;
+
+/// post_fir 区段条目数上限（ABI v4 的 u16 计数域）。
+pub const MAX_POST_FIR_ENTRIES: usize = u16::MAX as usize;
+
+/// 单个 post_fir lane 的抽头上限（ABI v4 解码器防护；与 host/crossover 的 4096 同口径）。
+pub const MAX_POST_FIR_TAPS: usize = khaen_core::plan::MAX_POST_FIR_TAPS as usize;
+
+/// post_fir `phase_family` 合法上界（0=zero/linear、1=budget/mixed、2=minimum、3=other）。
+pub const MAX_POST_FIR_PHASE_FAMILY: u8 = khaen_core::plan::MAX_POST_FIR_PHASE_FAMILY;
 
 /// protection 区段保护项数量上限（ABI v3 的计数域是 u16）。
 pub const MAX_PROTECTION_ENTRIES: usize = u16::MAX as usize;
@@ -154,7 +164,7 @@ impl PlanConfig {
     }
 }
 
-/// 方案组装器：五个可选区段 + 方案级配置，build 时统一 fail-closed 校验。
+/// 方案组装器：六个可选区段（v3 五段 + ABI v4 `post_fir`）+ 方案级配置，build 时统一 fail-closed 校验。
 ///
 /// setter 都是消耗式链式调用（返回 Self），未设置的区段在 Plan 里保持 None：
 /// host 的图执行器把缺省区段按恒等处理，但 matrix 例外（必须有）。便捷方法
@@ -166,6 +176,7 @@ pub struct PlanBuilder {
     content: Option<ContentSection>,
     crossover: Option<CrossoverSection>,
     matrix: Option<MatrixSection>,
+    post_fir: Option<PostFirSection>,
     protection: Option<ProtectionSection>,
     routing: Option<RoutingSection>,
 }
@@ -178,6 +189,7 @@ impl PlanBuilder {
             content: None,
             crossover: None,
             matrix: None,
+            post_fir: None,
             protection: None,
             routing: None,
         }
@@ -234,6 +246,11 @@ impl PlanBuilder {
     /// matrix 区段（未设置返回 None；build 要求必须有）。
     pub fn matrix(&self) -> Option<&MatrixSection> {
         self.matrix.as_ref()
+    }
+
+    /// post_fir 区段（ABI v4；未设置返回 None，此时 build/encode 仍走 v3）。
+    pub fn post_fir(&self) -> Option<&PostFirSection> {
+        self.post_fir.as_ref()
     }
 
     /// protection 区段（未设置返回 None）。
@@ -428,6 +445,34 @@ impl PlanBuilder {
     /// 只设置 matrix 区段（content / crossover / protection / routing 保持原样）。
     pub fn set_matrix_identity(mut self, lanes: u16) -> Self {
         self.matrix = Some(identity_matrix(lanes));
+        self
+    }
+
+    /// 替换 post_fir 区段（ABI v4：矩阵后 per-lane FIR）。
+    ///
+    /// 设置后 `build()` 产出带 `post_fir` 的 Plan，编码为 ABI v4；未设置时仍编码 v3（字节不变）。
+    /// 校验：lanes 必须等于 matrix.rows、每 lane 恰好一条、taps 1..=4096、系数有限、
+    /// `phase_family` 0..=3、每 lane 冲激峰不早于 `latency_samples`。
+    pub fn set_post_fir(mut self, post_fir: PostFirSection) -> Self {
+        self.post_fir = Some(post_fir);
+        self
+    }
+
+    /// identity post_fir：每 lane taps=[1.0]、phase_family=0、latency_samples=0。
+    ///
+    /// host 编译期把 `[1.0]` 折叠为直通；只应在需要显式 v4 区段时使用（D=0 时峰 0 合法）。
+    pub fn set_post_fir_identity(mut self, lanes: u16) -> Self {
+        self.post_fir = Some(PostFirSection {
+            lanes,
+            latency_samples: 0,
+            entries: (0..lanes)
+                .map(|lane| LaneFir {
+                    lane,
+                    phase_family: 0,
+                    coeffs: vec![1.0],
+                })
+                .collect(),
+        });
         self
     }
 

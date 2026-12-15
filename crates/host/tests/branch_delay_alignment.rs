@@ -17,6 +17,7 @@ const FRAMES: usize = 4096;
 
 fn base(matrix: MatrixSection, protection: Option<ProtectionSection>) -> Plan {
     Plan {
+        post_fir: None,
         block_size: BLOCK as u32,
         sample_rate: SAMPLE_RATE,
         content: None,

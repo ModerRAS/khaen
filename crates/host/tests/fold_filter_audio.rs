@@ -37,6 +37,7 @@ fn plan(cutoff: f64) -> Plan {
     let mut fold = Fold::new(0, 0, 1.0);
     fold.filter = Some(filter);
     Plan {
+        post_fir: None,
         block_size: BLOCK as u32,
         sample_rate: FS as u32,
         content: Some(ContentSection {

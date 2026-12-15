@@ -8,6 +8,7 @@ use khaen_host::admission::{admit, AdmissionLimits};
 
 fn base_plan() -> Plan {
     Plan {
+        post_fir: None,
         block_size: 128,
         sample_rate: 96_000,
         content: Some(ContentSection {

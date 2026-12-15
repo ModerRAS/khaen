@@ -127,6 +127,7 @@ fn plan(hp_delay: u32, with_band: bool) -> Plan {
         });
     }
     Plan {
+        post_fir: None,
         block_size: BLOCK as u32,
         sample_rate: SAMPLE_RATE as u32,
         content: None,

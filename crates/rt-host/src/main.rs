@@ -4634,6 +4634,7 @@ mod tests {
             })
             .collect();
         let plan = Plan {
+            post_fir: None,
             block_size: 128,
             sample_rate: 48_000,
             content: Some(ContentSection {

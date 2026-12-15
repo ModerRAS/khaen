@@ -132,6 +132,7 @@ fn diagonal_delta_matrix(lanes: usize, taps: usize, delta: (usize, f32)) -> Matr
 /// 只有矩阵段 + 直通路由的方案。
 fn matrix_only_plan(matrix: MatrixSection, lanes: usize) -> Plan {
     Plan {
+        post_fir: None,
         block_size: BLOCK_FRAMES as u32,
         sample_rate: SAMPLE_RATE,
         content: None,

@@ -51,6 +51,7 @@ fn plan() -> Plan {
     let mut fold = Fold::new(0, 0, 1.0);
     fold.filter = Some(filter);
     Plan {
+        post_fir: None,
         block_size: 128,
         sample_rate: 48_000,
         content: Some(ContentSection {

@@ -8,8 +8,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use khaen_core::plan::{
-    ContentSection, CrossoverFilter, CrossoverSection, Fold, MatrixSection, PeqSection, Plan,
-    ProtectionEntry, ProtectionSection, RoutingSection,
+    ContentSection, CrossoverFilter, CrossoverSection, Fold, LaneFir, MatrixSection, PeqSection,
+    Plan, PostFirSection, ProtectionEntry, ProtectionSection, RoutingSection,
 };
 use khaen_host::graph::{KernelChoice, KernelPath};
 use khaen_host::{AdmissionLimits, EngineConfig, PlanGraph, Processor};
@@ -58,6 +58,7 @@ fn long_fir(taps: usize) -> Vec<f32> {
 /// lane 1 用 3 taps（direct 直算路径）：零分配断言同时覆盖两条卷积实现。
 fn busy_plan() -> Plan {
     Plan {
+        post_fir: None,
         block_size: 128,
         sample_rate: 96_000,
         content: Some(ContentSection {
@@ -124,6 +125,35 @@ fn busy_plan() -> Plan {
             routes: vec![(0, 0), (1, 1)],
         }),
     }
+}
+
+/// 在 busy 链上加 ABI v4 `post_fir`：lane0 128 taps（>96 → UPOLS 分区）、lane1 65 taps（direct），
+/// 两 lane 峰都在 D=64。零分配断言同时覆盖 post_fir 的两条卷积实现。
+fn busy_plan_with_post_fir() -> Plan {
+    let mut plan = busy_plan();
+    let mut lane0 = vec![0.0f32; 128];
+    lane0[64] = 1.0;
+    lane0[65] = -0.25;
+    let mut lane1 = vec![0.0f32; 65];
+    lane1[63] = 0.25;
+    lane1[64] = 0.5;
+    plan.post_fir = Some(PostFirSection {
+        lanes: 2,
+        latency_samples: 64,
+        entries: vec![
+            LaneFir {
+                lane: 0,
+                phase_family: 0,
+                coeffs: lane0,
+            },
+            LaneFir {
+                lane: 1,
+                phase_family: 1,
+                coeffs: lane1,
+            },
+        ],
+    });
+    plan
 }
 
 #[test]
@@ -202,5 +232,30 @@ fn graph_process_performs_no_heap_allocation() {
     assert!(
         output.iter().any(|sample| *sample != 0.0),
         "scalar busy chain produced only silence"
+    );
+
+    // ABI v4 post_fir（direct + UPOLS 两条路径）：process 同样零分配。
+    let post_plan = busy_plan_with_post_fir();
+    let mut post_graph = PlanGraph::compile(&post_plan, &config, &AdmissionLimits::default())
+        .expect("compile v4 graph");
+    assert_eq!(post_graph.estimated_latency_samples(), 64);
+    for _ in 0..8usize {
+        post_graph.process(&input, &mut output);
+    }
+    let before_post = ALLOCATIONS.load(Ordering::Relaxed);
+    for round in 0..200usize {
+        for (index, sample) in input.iter_mut().enumerate() {
+            *sample = (((round * 17 + index) % 83) as f32) * 1.0e-2 - 0.4;
+        }
+        post_graph.process(&input, &mut output);
+    }
+    let allocated_post = ALLOCATIONS.load(Ordering::Relaxed) - before_post;
+    assert_eq!(
+        allocated_post, 0,
+        "v4 post_fir graph process allocated {allocated_post} times"
+    );
+    assert!(
+        output.iter().any(|sample| *sample != 0.0),
+        "v4 busy chain produced only silence"
     );
 }

@@ -17,13 +17,36 @@
 
 运行时（数据面）：
 
-    内容适配 → 分频（切 lane）→ MIMO 矩阵 G → 保护（延迟/极性/电平/PEQ/HP-LP）→ 角色到 DAC 路由 → 声卡
+    内容适配 → 分频（切 lane）→ MIMO 矩阵 G → [post_fir（ABI v4，可选）] → 保护（延迟/极性/电平/PEQ/HP-LP）→ 角色到 DAC 路由 → 声卡
 
 - 内容适配：布局映射与中置折叠，在图之前（图内禁止运行期混音）。
 - 分频：定义 lane 的物理含义，对角处理。
 - 矩阵 G：满矩阵，跨 lane；目标域速率 3 kHz（按 150 Hz 修正带宽选的，非 12 kHz）。
 - 保护：最后一层，对角，最小相位，负责不烧单元。
 - 控制面（daemon）与数据面（host）分离，只经 Unix socket 通信。
+
+### 3.1 post_fir（ABI v4，可选；引擎已支持，daemon 默认仍走 v3）
+
+**背景**：T403a 的混合相位/零相位 per-lane FIR 设计核要修的是「MIMO 矩阵合并之后的每只喇叭」
+（含低音炮、折叠之后）；ABI v3 在 matrix 之后只有 protection 的延迟/极性/增益/PEQ，没有 FIR 槽位。
+
+**备选与否掉的理由**：① 路线 A「pre-matrix 复用 crossover 槽」不动 ABI，但只能修内容声道、修不到矩阵/
+低音炮之后（T403a 报告中的 ch7/sub 残差）；② 扩展 protection 塞 FIR 会让既有 PEQ/合并 apply 全部
+理解新字段；③ 新开 `PlanV4` 包装则 host/rt-host/admission 都要版本分发，代码重复。
+
+**选择**：新增可选区段 `SectionKind::PostFir = 6`（`matrix → post_fir → protection`），复用 crossover
+的 direct/UPOLS 卷积内核；无 post_fir 时仍编码 v3（既有字节 / graph_id 不变），有则编码 v4
+（graph_id 用 `khaen-plan/v4` 域）；老 rt-host 收到 v4 `UnsupportedAbi(4)` fail-closed。
+
+**延迟口径**：`post_fir` 统一声明 `latency_samples`（对齐目标，不是 `(taps−1)/2`）；每 lane 冲激峰
+不得早于声明值，允许更晚（T403 实测 budget +1..2、低频/超低 +68..123）。准入/图延迟预算按
+`max(声明, 各 lane 峰)` = worst-lane 峰位计；`PlanGraph::estimated_latency_samples()` 报 matrix + post_fir。
+
+**边界**：ABI v4 目前只落到 core / plan-builder / admission / host 图与测试；daemon 的 model v2、
+编译/合并 apply/求解接线、设备验证均未接（待 T403 语义路线拍板）。引擎支持 v4 不等于生产启用 v4。
+
+**违背信号**：v4 文件被旧 rt-host 接受并照跑（忽略 FIR）；准入/图用 `(taps−1)/2` 报 post_fir 延迟；
+无 post_fir 的 v3 方案字节或 graph_id 变化；daemon 在未拍板前默认产出 v4。
 
 ## 4. 模块清单
 
@@ -43,7 +66,7 @@
 
 ## 5. 契约
 
-三份契约见 `CONTRACTS.md`：方案文件 ABI v3、主机控制协议、校准产物 manifest。
+三份契约见 `CONTRACTS.md`：方案文件 ABI v3/v4、主机控制协议、校准产物 manifest。
 
 ## 6. 工作分解（WBS）
 
@@ -300,4 +323,3 @@ MOTU/CueMix 是同一项目内的**独立可选控制模块**，不是输出链�
   `aes67-buffers` 的 default / PUT 用例。
 - **NOT_RUN**：真机（N150 + MOTU）上的到达偏差收敛行为本次未重测；Linux ALSA 路径未在 Windows
   上运行（由 CI 覆盖）。
-

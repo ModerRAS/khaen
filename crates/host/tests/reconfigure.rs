@@ -249,6 +249,7 @@ fn identity_plan(channels: u16, block_frames: u32, sample_rate: u32) -> Plan {
         matrix_coeffs[lane * count + lane] = 1.0;
     }
     Plan {
+        post_fir: None,
         block_size: block_frames,
         sample_rate,
         content: Some(ContentSection {

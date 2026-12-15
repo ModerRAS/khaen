@@ -80,6 +80,7 @@ fn identity_plan(block_frames: u32, channels: u16) -> Plan {
         matrix_coeffs[lane * count + lane] = 1.0;
     }
     Plan {
+        post_fir: None,
         block_size: block_frames,
         sample_rate: SAMPLE_RATE,
         content: Some(ContentSection {
@@ -219,6 +220,7 @@ fn encoded_identity_plan_compiles_and_passes_through() {
 #[test]
 fn content_folds_sum_channels_and_map_lanes() {
     let plan = Plan {
+        post_fir: None,
         block_size: 64,
         sample_rate: SAMPLE_RATE,
         content: Some(ContentSection {
@@ -429,6 +431,7 @@ fn routing_maps_lanes_and_keeps_unmapped_dacs_silent() {
         matrix_coeffs[lane * 3 + lane] = 1.0;
     }
     let plan = Plan {
+        post_fir: None,
         block_size: block_frames as u32,
         sample_rate: SAMPLE_RATE,
         content: Some(ContentSection {
@@ -501,6 +504,7 @@ fn full_rate_matrix_matches_naive_convolution_reference() {
         }
     }
     let plan = Plan {
+        post_fir: None,
         block_size: block_frames as u32,
         sample_rate: SAMPLE_RATE,
         content: None,
@@ -567,6 +571,7 @@ fn full_rate_matrix_matches_naive_convolution_reference() {
 /// 非平凡链：content fold、crossover FIR、满矩阵、保护（延迟/极性/电平/PEQ）、identity 路由。
 fn busy_plan(block_frames: u32) -> Plan {
     Plan {
+        post_fir: None,
         block_size: block_frames,
         sample_rate: SAMPLE_RATE,
         content: Some(ContentSection {
@@ -784,6 +789,7 @@ fn split_2_to_22_plan(block_frames: u32) -> Plan {
         coeffs[lane * count + lane] = 1.0;
     }
     Plan {
+        post_fir: None,
         block_size: block_frames,
         sample_rate: SAMPLE_RATE,
         content: Some(ContentSection {

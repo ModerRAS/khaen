@@ -47,6 +47,7 @@ fn plan() -> Plan {
         coeffs[lane * LANES + lane] = 1.0;
     }
     Plan {
+        post_fir: None,
         block_size: BLOCK as u32,
         sample_rate: FS as u32,
         content: None,

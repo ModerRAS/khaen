@@ -354,6 +354,7 @@ fn emit(
     }
 
     let plan = Plan {
+        post_fir: None,
         block_size: block_size as u32,
         sample_rate: p.fs as u32,
         content: Some(ContentSection {

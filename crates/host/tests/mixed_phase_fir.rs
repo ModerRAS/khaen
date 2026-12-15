@@ -69,6 +69,7 @@ fn mixed_phase_taps() -> Vec<f32> {
 
 fn plan(taps: &[f32]) -> Plan {
     Plan {
+        post_fir: None,
         block_size: BLOCK as u32,
         sample_rate: SAMPLE_RATE as u32,
         content: Some(ContentSection {

@@ -2011,6 +2011,7 @@ mod tests {
     fn abi_plan_bytes(sample_rate: u32, block_size: u32, channels: u16) -> Vec<u8> {
         use khaen_core::plan::{ContentSection, Plan};
         Plan {
+            post_fir: None,
             block_size,
             sample_rate,
             content: Some(ContentSection {

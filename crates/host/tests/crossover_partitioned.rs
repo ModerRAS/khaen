@@ -157,6 +157,7 @@ fn identity_matrix(lanes: u16) -> MatrixSection {
 /// 图输出 = 每 lane 的 crossover FIR 结果（direct 路径下与 direct 内核逐位一致）。
 fn crossover_plan(block_frames: u32, lanes: u16, filters: Vec<(u16, Vec<f32>)>) -> Plan {
     Plan {
+        post_fir: None,
         block_size: block_frames,
         sample_rate: SAMPLE_RATE,
         content: Some(identity_content(lanes)),
