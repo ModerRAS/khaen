@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use khaen_host::plan::{
-    ContentSection, CrossoverFilter, CrossoverSection, Fold, MatrixSection, Plan, ProtectionEntry,
-    ProtectionSection, RoutingSection,
+    ContentSection, CrossoverFilter, CrossoverSection, Fold, LaneFir, MatrixSection, Plan,
+    PostFirSection, ProtectionEntry, ProtectionSection, RoutingSection,
 };
 use khaen_host::sha256_hex;
 
@@ -75,6 +75,27 @@ pub fn identity_plan() -> Plan {
             routes: (0..lanes).map(|lane| (lane, lane)).collect(),
         }),
     }
+}
+
+/// ABI v4 恒等方案 + post_fir 纯延迟占位（每 lane `taps=D+1`、δ@D；D=4 时为 5 taps 的延迟线）。
+pub fn post_fir_identity_plan(delay: u32) -> Plan {
+    let mut plan = identity_plan();
+    let lanes = CHANNELS;
+    let taps = delay as usize + 1;
+    let mut coeffs = vec![0.0f32; taps];
+    coeffs[delay as usize] = 1.0;
+    plan.post_fir = Some(PostFirSection {
+        lanes,
+        latency_samples: delay,
+        entries: (0..lanes)
+            .map(|lane| LaneFir {
+                lane,
+                phase_family: 0,
+                coeffs: coeffs.clone(),
+            })
+            .collect(),
+    });
+    plan
 }
 
 /// identity 方案 + protection 每 lane 加 `gain_db` dB（用来造两份内容不同的方案）。

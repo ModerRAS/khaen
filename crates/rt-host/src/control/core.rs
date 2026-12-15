@@ -2340,18 +2340,22 @@ impl ControlCore {
                 "message": admission.summary(),
             })
         };
+        let mut plan_json = json!({
+            "block_size": plan.block_size,
+            "sample_rate": plan.sample_rate,
+            "in_channels": plan.content.as_ref().map(|content| content.in_channels),
+            "lanes": plan.content.as_ref().map(|content| content.out_lanes),
+            "dac_channels": plan.routing.as_ref().map(|routing| routing.dac_channels),
+        });
+        if let Some(post_fir) = plan.post_fir.as_ref() {
+            plan_json["post_fir"] = khaen_host::control::post_fir_summary_json(post_fir);
+        }
         Ok(json!({
             "ok": true,
             "staged": false,
             "sha256": actual_sha,
             "graph_id": plan.graph_id_hex(),
-            "plan": {
-                "block_size": plan.block_size,
-                "sample_rate": plan.sample_rate,
-                "in_channels": plan.content.as_ref().map(|content| content.in_channels),
-                "lanes": plan.content.as_ref().map(|content| content.out_lanes),
-                "dac_channels": plan.routing.as_ref().map(|routing| routing.dac_channels),
-            },
+            "plan": plan_json,
             "admission": {
                 "accepted": admission.accepted,
                 "rejections": rejections,

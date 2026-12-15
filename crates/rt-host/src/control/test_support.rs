@@ -21,8 +21,8 @@ use khaen_host::control::RuntimeMode;
 use khaen_host::engine::{EngineConfig, GraphInfo, MuteReceipt, Passthrough, SlotEngine};
 use khaen_host::output_stage::MasterVolumeReceipt;
 use khaen_host::plan::{
-    ContentSection, CrossoverFilter, CrossoverSection, Fold, MatrixSection, Plan, ProtectionEntry,
-    ProtectionSection, RoutingSection,
+    ContentSection, CrossoverFilter, CrossoverSection, Fold, LaneFir, MatrixSection, Plan,
+    PostFirSection, ProtectionEntry, ProtectionSection, RoutingSection,
 };
 use khaen_host::runtime::{
     CalibrationPlayback, HwReadback, PacketSource, PlanDraft, ReceiverConfig, ReconfigureFailure,
@@ -128,6 +128,27 @@ pub(crate) fn identity_plan_with_gain(gain_db: f32) -> Plan {
 /// 2 通道恒等方案（lane gain 0 dB）。
 pub(crate) fn identity_plan() -> Plan {
     identity_plan_with_gain(0.0)
+}
+
+/// ABI v4 恒等方案 + post_fir 纯延迟占位（每 lane `taps=D+1`、δ@D；只增加 D 样本延迟、不改幅度）。
+pub(crate) fn post_fir_identity_plan(delay: u32) -> Plan {
+    let mut plan = identity_plan();
+    let lanes = CHANNELS as u16;
+    let taps = delay as usize + 1;
+    let mut coeffs = vec![0.0f32; taps];
+    coeffs[delay as usize] = 1.0;
+    plan.post_fir = Some(PostFirSection {
+        lanes,
+        latency_samples: delay,
+        entries: (0..lanes)
+            .map(|lane| LaneFir {
+                lane,
+                phase_family: 0,
+                coeffs: coeffs.clone(),
+            })
+            .collect(),
+    });
+    plan
 }
 
 /// 变体方案：只改 protection lane 0 增益（用于验证两次 commit 的 graph_id 不同）。

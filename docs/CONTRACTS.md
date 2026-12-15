@@ -206,7 +206,7 @@ v4 在 5 之后追加 6 post_fir）排列，每个 kind 至多一次；这是规
 | commit | engine_token | 块边界生效：applied_block、version、all_ack |
 | abort | engine_token | 丢弃草稿，无副作用 |
 | coeff | — | 当前系数版本与 last-good |
-| inspect | plan_path、可选 plan_sha256 | 只读试运行：读文件→校验 sha→解码→准入→图编译；返回 sha256/graph_id/plan 摘要/admission（accepted+rejections+budget）/compile（compiled+latency 或 error_code）；`staged` 恒 false，不产生草稿、不改变正在跑的图 |
+| inspect | plan_path、可选 plan_sha256 | 只读试运行：读文件→校验 sha→解码（v3/v4）→准入→图编译；返回 sha256/graph_id/plan 摘要/admission（accepted+rejections+budget）/compile（compiled+latency 或 error_code）；`staged` 恒 false，不产生草稿、不改变正在跑的图；v4 方案的 plan 摘要含 `post_fir{lanes,latency_samples,entries[{lane,phase_family,taps,peak_index}]}`（不复制系数） |
 | surface | surface、data | 语义界面两阶段：准备补丁草稿（engine_token、planned_version、graph_id、admission）；生效仍走 commit |
 | rollback | 可选 target(版本号) | 回滚第一阶段：把历史里的旧版本重新准备成草稿（engine_token、planned_version、**rolled_back_to**、graph_id、admission）；版本号**递增**、历史不改写；生效仍走 commit；无历史返回 no_history(409) |
 | format | 可选 sample_rate(u32)、chunksize(u16) | 格式变更第一阶段：校验目标格式（须在 `SAMPLE_RATES_HZ` / `BLOCK_SIZES` 内）→ 草稿（engine_token、planned_version、format{}、**changed**、applies_to="control-plane engine"、device_restart_required=true）；commit 重建执行器并**丢弃正在跑的图**（方案嵌格式），生效仍走 commit、abort 可丢弃 |
@@ -233,7 +233,7 @@ v4 在 5 之后追加 6 post_fir）排列，每个 kind 至多一次；这是规
     使“没有 AES67 输入”的阿本地测量不再被输入欠载永久挡住。输入以外的故障一律拒绝，
     仍保持 fail-closed。
   - `block`：故障首次被块路径发现的块号（无则为 `null`）；`message`：人读描述，不承诺稳定。
-- `readback`：`status` 的加法字段，控制面 `base_plan`（启动时加载或最近一次 commit）的只读回读（`available/source:"base_plan"/sample_rate/block_size/content{in_channels,out_lanes,folds}/crossover{lanes,filters[{lane,taps}]}/matrix{rows,cols,decimation,interpolation,taps}/protection{lanes,entries[{lane,delay_samples,polarity,gain_db,peq_bands}]}/routing{dac_channels,routes[{lane,dac}]}`）。只给控制面语义，不复制 FIR/矩阵系数；没有已加载方案时 `available:false` + `reason`，不返回默认布局。
+- `readback`：`status` 的加法字段，控制面 `base_plan`（启动时加载或最近一次 commit）的只读回读（`available/source:"base_plan"/sample_rate/block_size/content{in_channels,out_lanes,folds}/crossover{lanes,filters[{lane,taps}]}/matrix{rows,cols,decimation,interpolation,taps}/protection{lanes,entries[{lane,delay_samples,polarity,gain_db,peq_bands}]}/routing{dac_channels,routes[{lane,dac}]}`）。只给控制面语义，不复制 FIR/矩阵系数；没有已加载方案时 `available:false` + `reason`，不返回默认布局。**ABI v4 加法字段**：方案含 `post_fir` 时额外给 `readback.post_fir{lanes,latency_samples,entries[{lane,phase_family,taps,peak_index}]}`（同样不复制系数）；v3 方案不出现该键，旧回读形状不变。
 
 ### B.1.2 语义界面（surface）
 

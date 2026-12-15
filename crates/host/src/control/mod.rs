@@ -185,6 +185,27 @@ pub fn budget_json(budget: &Budget) -> Value {
     })
 }
 
+/// ABI v4 `post_fir` 的只读摘要（inspect 的 `plan.post_fir` 与 status 的 `readback.post_fir` 共用）。
+///
+/// 只暴露 UI/审计需要的结构：lanes、声明延迟、每 lane 的 phase_family / taps / 峰位；
+/// **不复制系数数组**（与 readback 对其余 FIR 的口径一致）。v3 方案没有 post_fir，调用方不插入该键。
+pub fn post_fir_summary_json(section: &khaen_core::plan::PostFirSection) -> Value {
+    json!({
+        "lanes": section.lanes,
+        "latency_samples": section.latency_samples,
+        "entries": section
+            .entries
+            .iter()
+            .map(|entry| json!({
+                "lane": entry.lane,
+                "phase_family": entry.phase_family,
+                "taps": entry.coeffs.len(),
+                "peak_index": entry.peak_index(),
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
 /// `PlanGraph::compile` 的失败映射（prepare 阶段，非实时）：
 ///
 /// - **admission_rejected**：方案本身不能进实时图——准入拒绝、结构非法、抽头超限、
@@ -731,18 +752,22 @@ impl ControlState {
                 "message": admission.summary(),
             })
         };
+        let mut plan_json = json!({
+            "block_size": plan.block_size,
+            "sample_rate": plan.sample_rate,
+            "in_channels": plan.content.as_ref().map(|content| content.in_channels),
+            "lanes": plan.content.as_ref().map(|content| content.out_lanes),
+            "dac_channels": plan.routing.as_ref().map(|routing| routing.dac_channels),
+        });
+        if let Some(post_fir) = plan.post_fir.as_ref() {
+            plan_json["post_fir"] = post_fir_summary_json(post_fir);
+        }
         Ok(json!({
             "ok": true,
             "staged": false,
             "sha256": actual_sha,
             "graph_id": plan.graph_id_hex(),
-            "plan": {
-                "block_size": plan.block_size,
-                "sample_rate": plan.sample_rate,
-                "in_channels": plan.content.as_ref().map(|content| content.in_channels),
-                "lanes": plan.content.as_ref().map(|content| content.out_lanes),
-                "dac_channels": plan.routing.as_ref().map(|routing| routing.dac_channels),
-            },
+            "plan": plan_json,
             "admission": {
                 "accepted": admission.accepted,
                 "rejections": rejections,
@@ -1286,6 +1311,8 @@ impl ControlState {
     /// 为什么只给这些字段：五个语义界面（volume/layout/routing/mode/format）的“当前值”需要的是
     /// 控制面语义（逐 lane 增益/延迟/极性、内容折叠、lane→DAC），而矩阵/FIR 系数是实时执行数据，
     /// 不是 UI 当前值；把大数组塞进每 5 s 轮询的 status 既浪费又容易被误当成“系数确认”。
+    /// ABI v4 的 `post_fir` 只以摘要出现（lanes / 声明延迟 / 每 lane phase_family、taps、峰位），
+    /// 同样不复制系数数组；v3 方案（post_fir=None）不出现该键，旧回读形状不变。
     /// 拿不到方案时返回 `available:false` + 原因，不返回默认/假值。
     pub fn plan_readback_json(plan: Option<&Plan>) -> Value {
         let Some(plan) = plan else {
@@ -1368,7 +1395,7 @@ impl ControlState {
                     .collect::<Vec<_>>(),
             })
         });
-        json!({
+        let mut readback = json!({
             "available": true,
             "source": "base_plan",
             "sample_rate": plan.sample_rate,
@@ -1378,7 +1405,11 @@ impl ControlState {
             "matrix": matrix,
             "protection": protection,
             "routing": routing,
-        })
+        });
+        if let Some(post_fir) = plan.post_fir.as_ref() {
+            readback["post_fir"] = post_fir_summary_json(post_fir);
+        }
+        readback
     }
 
     fn status(&self) -> Value {

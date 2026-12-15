@@ -649,6 +649,49 @@ fn prepare_then_commit_switches_graph_at_block_boundary() {
 }
 
 #[test]
+fn prepare_commit_abi_v4_post_fir_plan_applies_at_block_boundary() {
+    // T403b：控制面/控制核必须接受 ABI v4 plan（post_fir = 每 lane δ@D 延迟占位，D=4）。
+    // prepare 走解码→准入→图编译；commit 在块边界换图；status 报 v4 plan 的 graph_id。
+    let mut harness = Harness::new();
+    let plan = post_fir_identity_plan(4);
+    let bytes = encode_plan(&plan);
+    assert_eq!(
+        u16::from_le_bytes([bytes[8], bytes[9]]),
+        4,
+        "post_fir plan must encode as ABI v4"
+    );
+    let file = TempPlan::new("post-fir-v4", &bytes);
+    harness.publish();
+
+    let prepared = prepare_plan(&mut harness, file.path(), &file.sha256());
+    assert_ok(&prepared);
+    assert_eq!(prepared["graph_id"], json!(plan.graph_id_hex()));
+    assert_eq!(prepared["admission"]["accepted"], json!(true));
+    // matrix 全速率恒等延迟 0；crossover [1.0] 折叠；protection delay 0；post_fir δ@4 → 4。
+    assert_eq!(prepared["admission"]["budget"]["latency_samples"], json!(4));
+    assert_eq!(
+        prepared["admission"]["budget"]["plan_bytes"],
+        json!(bytes.len())
+    );
+
+    let committed = commit_token(&mut harness, &text(&prepared));
+    assert_ok(&committed);
+    assert_eq!(committed["graph_id"], json!(plan.graph_id_hex()));
+    let status = run_block_then_status(&mut harness, |status| status["blocks"] == json!(1));
+    assert_eq!(status["actual_version"], json!(1));
+    assert_eq!(status["graph_id"], json!(plan.graph_id_hex()));
+    assert_eq!(status["switch_pending"], json!(false));
+
+    // v4 readback：post_fir 摘要（不复制系数数组）；v3 方案不出现该键。
+    let readback = &status["readback"];
+    assert_eq!(readback["post_fir"]["lanes"], json!(2));
+    assert_eq!(readback["post_fir"]["latency_samples"], json!(4));
+    assert_eq!(readback["post_fir"]["entries"][0]["taps"], json!(5));
+    assert_eq!(readback["post_fir"]["entries"][0]["peak_index"], json!(4));
+    assert_eq!(readback["post_fir"]["entries"][1]["lane"], json!(1));
+}
+
+#[test]
 fn block_boundary_status_recovers_from_a_late_stale_snapshot() {
     // CI run 49107290966 的失败模式：假块线程在 commit 之后写的那份「块边界前」快照后落地，
     // status 于是回到 actual_version=null / switch_pending=true。这里让第一次取数就返回这样

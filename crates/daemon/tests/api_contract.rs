@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use khaen_daemon::DaemonState;
 use serde_json::{json, Value};
-use support::plan_fixture::{gain_plan, identity_plan, TempPlan};
+use support::plan_fixture::{gain_plan, identity_plan, post_fir_identity_plan, TempPlan};
 
 const STATUS: &str = "/api/status";
 const DEVICE: &str = "/api/device";
@@ -518,6 +518,39 @@ async fn plan_inspect_reports_ok_decoded_admission_graph_budget() {
             .is_some_and(|lanes| lanes >= 1),
         "budget.lanes 必须是真实数值: {body}"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn plan_inspect_accepts_abi_v4_post_fir_plan() {
+    // T403b：/api/plan/inspect 必须支持 ABI v4（post_fir=每 lane δ@D 延迟占位，D=4）；
+    // 解码→准入→图编译全链路，预算报 post_fir 延迟 4。
+    let server = support::spawn().await;
+    let plan = post_fir_identity_plan(4);
+    let bytes = plan.encode();
+    assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), 4);
+    let graph_id = plan.graph_id_hex();
+    let plan_file = TempPlan::new("contract-inspect-v4", &bytes);
+    let payload = json!({ "plan_path": plan_file.path(), "plan_sha256": plan_file.sha256() });
+    let response = support::request_json(&server, "POST", INSPECT, &payload.to_string()).await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json();
+    assert_eq!(body["ok"], Value::Bool(true));
+    assert_eq!(body["graph_id"], json!(graph_id));
+    let admission = body["admission"].as_object().expect("admission object");
+    assert_eq!(admission.get("accepted"), Some(&Value::Bool(true)));
+    let budget = body["budget"].as_object().expect("budget object");
+    assert_eq!(budget.get("latency_samples"), Some(&json!(4u64)));
+    let post_fir = body["decoded"]["plan"]["post_fir"]
+        .as_object()
+        .unwrap_or_else(|| panic!("inspect decoded plan must expose post_fir: {body}"));
+    assert_eq!(post_fir.get("latency_samples"), Some(&json!(4u64)));
+    assert_eq!(post_fir.get("lanes"), Some(&json!(2u64)));
+    let entries = post_fir["entries"]
+        .as_array()
+        .expect("post_fir.entries array");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["taps"], json!(5));
+    assert_eq!(entries[0]["peak_index"], json!(4));
 }
 
 #[tokio::test(flavor = "current_thread")]
