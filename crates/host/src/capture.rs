@@ -684,9 +684,9 @@ mod linux {
     use alsa::pcm::{Access, Format, Frames, HwParams, State, PCM};
     use alsa::{Direction, ValueOr};
 
-    use super::{CaptureConfig, CaptureError, PcmCapture, PcmError, PcmFault, BUFFER_PERIODS};
+    use super::{CaptureConfig, CaptureError, PcmCapture, PcmError, PcmFault};
     use crate::aes67_input::FULL_SCALE_DIVISOR;
-    use crate::alsa_backend::BYTES_PER_SAMPLE;
+    use crate::alsa_backend::{requested_buffer_periods, BYTES_PER_SAMPLE};
 
     /// 真实的 ALSA capture PCM 流。
     #[derive(Debug)]
@@ -708,7 +708,7 @@ mod linux {
             let period = Frames::try_from(config.block_frames)
                 .map_err(|_| CaptureError::config("block_frames does not fit in i64"))?;
             let buffer = period
-                .checked_mul(BUFFER_PERIODS as Frames)
+                .checked_mul(requested_buffer_periods() as Frames)
                 .ok_or(CaptureError::config("buffer frame count overflow"))?;
             let pcm = PCM::new(config.device.as_str(), Direction::Capture, false)
                 .map_err(|err| open_fault("open capture pcm", err))?;

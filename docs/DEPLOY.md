@@ -136,6 +136,7 @@ daemon 进程是设备生命周期状态机的**唯一 owner**（`Absent → Enu
 | `KHAEN_SOUND_WINDOW` | daemon | 测试音出声窗口（`HH:MM-HH:MM` 逗号分隔，本地时间） | 不限（仍受开关约束） |
 | `KHAEN_CAL` | rt-host | 进程内校准播放/采集开关；`off/0` 关闭 | 开 |
 | `KHAEN_START_MUTED` | rt-host | 启动后立即请求应用软件静音（`1/true/on`）；`0/false/off` 才允许启动即输出 | `1`（安全默认） |
+| `KHAEN_BUFFER_PERIODS` | rt-host | ALSA 缓冲 period 数（2..=8）：`buffer_frames = periods × block_frames`；2 = 双缓冲低延迟档，设备接受度需实测（以 hw_params 回读为准，不接受则 fail-closed） | `4` |
 | `KHAEN_CAL_DIR` | rt-host | 校准产物目录 | `/var/lib/khaen/cal` |
 | `KHAEN_UMIK_DEVICE/SERIAL/CAL_FILE/CAL_SHA256` | rt-host | UMIK 采集声明（必填项缺失即 `mic_declaration_missing`，不猜） | 未声明 |
 | `KHAEN_CAL_CAPTURE_CHANNELS` | rt-host | 采集读块通道数（1ch 设备设 1） | `2` |

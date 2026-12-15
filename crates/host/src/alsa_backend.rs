@@ -33,12 +33,42 @@
 //! 得到同一字节序列（便于对拍与零分配测试）。
 
 use crate::backend::{AudioBackend, BackendError, DeviceConfig};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 每个样本的字节数：S24_3LE 为 3 字节 packed。
 pub const BYTES_PER_SAMPLE: usize = 3;
 
-/// Linux 适配层请求的缓冲 period 数：`buffer_frames = 4 * block_frames`。
+/// Linux 适配层请求的**默认**缓冲 period 数：`buffer_frames = 4 * block_frames`。
+///
+/// 低延迟档可用 `KHAEN_BUFFER_PERIODS`（见 [`set_buffer_periods`]）改成 2..=8；缺省 4 与旧行为一致。
 pub const BUFFER_PERIODS: usize = 4;
+
+/// 低延迟档允许的最小 period 数（2 = 双缓冲；再小不是合法 ALSA 缓冲）。
+pub const MIN_BUFFER_PERIODS: usize = 2;
+/// 低延迟档允许的最大 period 数（8 = 保守档；再大只增加延迟）。
+pub const MAX_BUFFER_PERIODS: usize = 8;
+
+/// 本次进程打开 PCM 时请求的 period 数（启动期由 `KHAEN_BUFFER_PERIODS` 设定，运行期只读）。
+static REQUESTED_BUFFER_PERIODS: AtomicUsize = AtomicUsize::new(BUFFER_PERIODS);
+
+/// 设置请求的缓冲 period 数（`KHAEN_BUFFER_PERIODS`，缺省 4，只允许 2..=8）。
+///
+/// 非法值返回带具体数字的错误文本，由调用方按配置错误 fail-closed（不静默回退到默认值）。
+/// 这是启动期/重开设备前的一次性设定：ALSA 适配层在 `open` 时读取；运行期热重配重开 PCM 时同样沿用。
+pub fn set_buffer_periods(periods: usize) -> Result<(), String> {
+    if !(MIN_BUFFER_PERIODS..=MAX_BUFFER_PERIODS).contains(&periods) {
+        return Err(format!(
+            "KHAEN_BUFFER_PERIODS must be in {MIN_BUFFER_PERIODS}..={MAX_BUFFER_PERIODS}, got {periods}"
+        ));
+    }
+    REQUESTED_BUFFER_PERIODS.store(periods, Ordering::Relaxed);
+    Ok(())
+}
+
+/// 当前请求的 period 数（缺省 [`BUFFER_PERIODS`] = 4）。
+pub fn requested_buffer_periods() -> usize {
+    REQUESTED_BUFFER_PERIODS.load(Ordering::Relaxed)
+}
 
 /// 每块允许成功恢复的 xrun 次数上限；超过即视为设备故障，不再无限重试。
 pub const MAX_XRUN_RECOVERIES: u32 = 2;
@@ -420,7 +450,7 @@ mod linux {
     use alsa::pcm::{Access, Format, Frames, HwParams, State, PCM};
     use alsa::{Direction, ValueOr};
 
-    use super::{PcmError, PcmFault, PcmOutput, BUFFER_PERIODS};
+    use super::{requested_buffer_periods, PcmError, PcmFault, PcmOutput};
     use crate::backend::{BackendError, DeviceConfig};
 
     /// 真实的 ALSA 播放 PCM 流。
@@ -438,7 +468,7 @@ mod linux {
             let period = Frames::try_from(config.block_frames)
                 .map_err(|_| BackendError::BadConfig("block_frames does not fit in i64"))?;
             let buffer = period
-                .checked_mul(BUFFER_PERIODS as Frames)
+                .checked_mul(requested_buffer_periods() as Frames)
                 .ok_or(BackendError::BadConfig("buffer frame count overflow"))?;
 
             let pcm = PCM::new(device, Direction::Playback, false)

@@ -71,6 +71,7 @@
 //! | `KHAEN_ALSA_DEVICE` | `default` | ALSA PCM 设备名（例如 `hw:MOTU,0`） |
 //! | `KHAEN_SAMPLE_RATE` | `48000` | 方案/媒体采样率（唯一事实来源） |
 //! | `KHAEN_BLOCK_FRAMES` | `128` | 块长（帧） |
+//! | `KHAEN_BUFFER_PERIODS` | `4` | ALSA 缓冲 period 数（2..=8；`buffer_frames = periods × block_frames`；2 = 低延迟双缓冲，设备接受度需实测） |
 //! | `KHAEN_CHANNELS` | `2` | 输出通道数 |
 //! | `KHAEN_AES67_GROUP` | `239.69.0.1` | AES67 组播地址 |
 //! | `KHAEN_AES67_PORT` | `5004` | RTP 目的端口 |
@@ -2637,11 +2638,28 @@ mod app {
                 return ExitCode::from(2);
             }
         };
+        // 低延迟档（TA）：ALSA 缓冲 period 数（2..=8；默认 4 = 旧行为）。打开设备前设定一次；
+        // 非法值 fail-closed 退出 2，不静默回退。真实生效的 period/buffer 以设备 hw_params 回读为准。
+        let buffer_periods = match env_parse(
+            "KHAEN_BUFFER_PERIODS",
+            khaen_host::alsa_backend::BUFFER_PERIODS,
+        ) {
+            Ok(value) => value,
+            Err(err) => {
+                eprintln!("khaen-rt-host config error: {}", err.message());
+                return ExitCode::from(2);
+            }
+        };
+        if let Err(message) = khaen_host::alsa_backend::set_buffer_periods(buffer_periods) {
+            eprintln!("khaen-rt-host config error: {message}");
+            return ExitCode::from(2);
+        }
         println!(
-            "khaen-rt-host: device={} rate={} block={} in_channels={} out_channels={} aes67={}:{} plan={:?}",
+            "khaen-rt-host: device={} rate={} block={} buffer_periods={} in_channels={} out_channels={} aes67={}:{} plan={:?}",
             settings.alsa_device,
             settings.config.engine.sample_rate,
             settings.config.engine.block_frames,
+            buffer_periods,
             settings.config.engine.input_channels,
             settings.config.engine.output_channels,
             settings.config.input.multicast_addr,
