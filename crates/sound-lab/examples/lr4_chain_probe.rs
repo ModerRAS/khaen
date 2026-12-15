@@ -1,3 +1,6 @@
+// 探测/发射函数参数多，与 crate 内的 allow 一致；示例不承担库接口稳定性。
+#![allow(clippy::too_many_arguments)]
+
 //! lr4_chain_probe.rs —— 离线探测「LR4@200 分频 + 3 kHz 低频矩阵」部署链路的预测（不出声）。
 //!
 //! 12-14 的 bench 预测/实测口径是「五路同播同一内容，每路播行和滤波器」，链路里没有
@@ -58,6 +61,7 @@ fn main() -> Result<()> {
     let mut ramp_hi = 30.0f64;
     let mut eval_hi = 200.0f64;
     let mut emit_plan: Option<PathBuf> = None;
+    let mut block_size = 256usize;
     let mut weighting = Weighting::PerLane;
     let mut i = 1;
     while i < args.len() {
@@ -84,6 +88,10 @@ fn main() -> Result<()> {
             }
             "--emit-plan" => {
                 emit_plan = Some(PathBuf::from(args.get(i + 1).context("--emit-plan 缺值")?));
+                i += 2;
+            }
+            "--block-size" => {
+                block_size = args.get(i + 1).context("--block-size 缺值")?.parse()?;
                 i += 2;
             }
             "--weighting" => {
@@ -250,7 +258,7 @@ fn main() -> Result<()> {
     );
 
     if let Some(dir) = emit_plan {
-        emit(&dir, &p, &cfg, &sol_comp, fc, l_hf, n_taps_low)?;
+        emit(&dir, &p, &cfg, &sol_comp, fc, l_hf, n_taps_low, block_size)?;
     }
     Ok(())
 }
@@ -270,6 +278,7 @@ fn emit(
     fc: f64,
     l_hf: usize,
     n_taps_low: usize,
+    block_size: usize,
 ) -> Result<()> {
     let biquads = |highpass: bool| {
         let q = std::f64::consts::FRAC_1_SQRT_2;
@@ -345,7 +354,7 @@ fn emit(
     }
 
     let plan = Plan {
-        block_size: 256,
+        block_size: block_size as u32,
         sample_rate: p.fs as u32,
         content: Some(ContentSection {
             in_channels: 5,
@@ -380,7 +389,7 @@ fn emit(
         .encode_checked()
         .map_err(|e| anyhow::anyhow!("编码 plan 失败: {e}"))?;
     std::fs::create_dir_all(dir)?;
-    let path = dir.join("mimo5-lr4.plan");
+    let path = dir.join(format!("mimo5-lr4-b{block_size}.plan"));
     std::fs::write(&path, &bytes)?;
     println!(
         "已写 {}（{} 字节 = {:.2} MiB；主带 {} tap ×5×10 + 低频带 {} tap ×5×10）",
