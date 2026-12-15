@@ -22,6 +22,8 @@ UNIT="khaen-daemon.service"
 UNIT_RT="khaen-rt-host.service"
 UNIT_DIR="${KHAEN_INSTALL_UNIT_DIR:-/etc/systemd/system}"
 CONF_DIR="${KHAEN_INSTALL_CONF_DIR:-/etc/khaen}"
+# legacy v1 keeper 的 udev 规则目录（只用于把 tspi-motu-48k-keeper 的规则改名让位；测试重定向用）。
+UDEV_DIR="${KHAEN_INSTALL_UDEV_DIR:-/etc/udev/rules.d}"
 
 ARCHIVE="${1:-}"
 RESTART=1
@@ -57,6 +59,13 @@ fi
 #      但 rt-host **只 enable、不 start**：它独占 ALSA 设备，出声需要窗口与明确许可。控制面也不在这里
 #      启动——重启留在调用方，受 --no-restart 控制。
 #   4. /etc/khaen/*.env 缺失时用 release 里的 example 补上；已有的**一律不覆盖**（现场调过的不能冲掉）。
+#   5. legacy v1 keeper 让位（2026-12-15 N150 重启实测）：停用并 disable legacy keeper 的
+#      service/timer，把它的 udev 规则改名为 *.disabled-by-khaen（保留原文件，可改回），
+#      再 udevadm control --reload-rules。原因：unit 的 Conflicts 只在 keeper 正在运行时挡住
+#      rt-host；v1 的 udev 规则在 MOTU USB add 时 `systemctl --no-block restart
+#      tspi-motu-48k-keeper.service`，开机时 keeper 先起，rt-host 就被 Conflicts 跳过（journal 里
+#      可能一行都没有），daemon 报 startup apply FAILED。只动名字带 tspi-motu-48k-keeper 的
+#      规则；tspi-motu-net.service 不动（MOTU CueMix 控制需要）。找不到 legacy 文件时什么都不做。
 # 不做什么：不写 release 目录、不动 current 符号链接（拒绝覆盖路径**不切换版本**，换版用 rollback.sh）、
 #   不重启任何进程。
 #
@@ -68,6 +77,7 @@ CONVERGE_ENABLE_STATE=""
 converge_installed_state() {
   local release_dir="$1"
   local unit state installed="" unit_dir_ready=0 pair example target
+  local legacy_unit legacy_rule moved=0
 
   CONVERGE_ENABLE_STATE=""
 
@@ -112,6 +122,26 @@ converge_installed_state() {
       echo "    installed ${CONF_DIR}/${target} from example; edit before starting"
     fi
   done
+
+  # 5. legacy v1 keeper 让位（见函数头注释）
+  for legacy_unit in tspi-motu-48k-keeper.service tspi-motu-48k-keeper.timer; do
+    if [[ -e "${UNIT_DIR}/${legacy_unit}" ]]; then
+      systemctl disable --now "${legacy_unit}" >/dev/null 2>&1 || true
+      echo "    legacy keeper neutralized: systemctl disable --now ${legacy_unit}（恢复 v1：systemctl enable --now ${legacy_unit}）"
+    fi
+  done
+  shopt -s nullglob
+  for legacy_rule in "${UDEV_DIR}"/*tspi-motu-48k-keeper*.rules; do
+    [[ -e "${legacy_rule}" ]] || continue
+    mv "${legacy_rule}" "${legacy_rule}.disabled-by-khaen"
+    moved=1
+    echo "    legacy keeper udev rule moved aside: ${legacy_rule} -> ${legacy_rule}.disabled-by-khaen"
+  done
+  shopt -u nullglob
+  if (( moved == 1 )) && command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload-rules >/dev/null 2>&1 || true
+    echo "    udevadm control --reload-rules"
+  fi
 
   echo "    unit enable state: ${CONVERGE_ENABLE_STATE:-<这个 release 不带 unit>}"
 }

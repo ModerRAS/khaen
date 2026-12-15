@@ -17,8 +17,9 @@
 #
 # 做法与边界（为什么这样能测）：
 #   - 落盘位置全部重定向到临时目录：KHAEN_INSTALL_ROOT / KHAEN_INSTALL_UNIT_DIR /
-#     KHAEN_INSTALL_CONF_DIR（install.sh 为此提供三个环境变量；生产部署不设它们，默认就是
-#     /opt/khaen、/etc/systemd/system、/etc/khaen）。所以本测试不写 /opt、不写 /etc。
+#     KHAEN_INSTALL_CONF_DIR / KHAEN_INSTALL_UDEV_DIR（install.sh 为此提供四个环境变量；生产部署
+#     不设它们，默认就是 /opt/khaen、/etc/systemd/system、/etc/khaen、/etc/udev/rules.d）。
+#     所以本测试不写 /opt、不写 /etc，也不会碰工作站上真实的 udev 规则。
 #   - PATH 最前面放三个假命令，真 systemd 与真属主操作完全没被碰：
 #       systemctl  只记账（daemon-reload/enable/is-enabled/start/restart…），enable 状态存临时文件；
 #       chown      空实现（工作站上不是 root；Windows 的 chown 对 root:root 直接报 invalid user）；
@@ -71,8 +72,10 @@ trap cleanup EXIT
 BIN="${WORK}/bin"
 SYSL="${WORK}/systemctl.log"
 STATE="${WORK}/systemd-state"
+UDAL="${WORK}/udevadm.log"
 mkdir -p "${BIN}" "${STATE}"
 : > "${SYSL}"
+: > "${UDAL}"
 
 # ---------------- 假 systemctl：只记账 ----------------
 cat > "${BIN}/systemctl" <<'FAKE_SYSTEMCTL'
@@ -117,6 +120,16 @@ FAKE_CHOWN
 
 chmod +x "${BIN}/systemctl" "${BIN}/chown"
 
+# ---------------- 假 udevadm：只记账（legacy keeper 规则改名后 reload 用） ----------------
+cat > "${BIN}/udevadm" <<'FAKE_UDEVADM'
+#!/usr/bin/env bash
+set -u
+: "${FAKE_UDEVADM_LOG:?}"
+printf '%s\n' "$*" >> "${FAKE_UDEVADM_LOG}"
+exit 0
+FAKE_UDEVADM
+chmod +x "${BIN}/udevadm"
+
 # Windows 的 python3 是 Store 占位器（跑起来只打印"去商店装 Python"）；install.sh 的 manifest 校验
 # 用 python3，所以真不可用时指到 python。
 if ! python3 -c 'import sys' >/dev/null 2>&1; then
@@ -135,11 +148,14 @@ fi
 export PATH="${BIN}:${PATH}"
 export FAKE_SYSTEMCTL_LOG="${SYSL}"
 export FAKE_SYSTEMCTL_STATE="${STATE}"
+export FAKE_UDEVADM_LOG="${UDAL}"
 
 # ---------------- 被测环境：重定向后的安装根 ----------------
 ROOT="${WORK}/opt-khaen"
 UNIT_DIR="${WORK}/etc-systemd-system"
 CONF_DIR="${WORK}/etc-khaen"
+UDEV_DIR="${WORK}/etc-udev"
+mkdir -p "${UDEV_DIR}"
 VERSION="0.2.19"
 COMMIT="0123456789abcdef0123456789abcdef01234567"
 TARGET="x86_64-unknown-linux-gnu"
@@ -193,9 +209,11 @@ PY
 run_install() {
   LAST_LOG="${WORK}/install-$$-$RANDOM.log"
   : > "${SYSL}"   # 只保留本次运行的 systemctl 调用记录
+  : > "${UDAL}"   # 只保留本次运行的 udevadm 调用记录
   KHAEN_INSTALL_ROOT="${ROOT}" \
   KHAEN_INSTALL_UNIT_DIR="${UNIT_DIR}" \
   KHAEN_INSTALL_CONF_DIR="${CONF_DIR}" \
+  KHAEN_INSTALL_UDEV_DIR="${UDEV_DIR}" \
     bash "${INSTALL_SH}" "${ARCHIVE}" "$@" > "${LAST_LOG}" 2>&1
   LAST_RC=$?
 }
@@ -258,13 +276,13 @@ print_summary() {
 }
 
 # =====================================================================================
-section "0/4 准备：造一个真发布件形状的包（${PKG}）"
+section "0/5 准备：造一个真发布件形状的包（${PKG}）"
 make_release || die "造测试发布件失败"
 ok "发布件：${ARCHIVE}"
 note "被测脚本：${INSTALL_SH}"
 
 # =====================================================================================
-section "1/4 新装（没有已安装的 release）：解包 -> 切 current -> 收敛状态"
+section "1/5 新装（没有已安装的 release）：解包 -> 切 current -> 收敛状态"
 run_install
 eq "1.1 新装退出码 0" "0" "${LAST_RC}"
 if [[ -d "${ROOT}/releases/${VERSION}" ]]; then
@@ -304,10 +322,17 @@ fi
 # rt-host 只 enable、不 start：它独占 ALSA 设备，出声需要窗口与明确许可。
 assert_log_lacks "1.9 没有 start/restart rt-host（只 enable，不抢 ALSA）" '^(start|restart|enable --now) khaen-rt-host'
 assert_log_has "1.10 真的执行了 systemctl enable khaen-rt-host" '^enable khaen-rt-host\.service$'
+if grep -q '^RuntimeDirectory=khaen$' "${UNIT_DIR}/khaen-rt-host.service" && \
+   grep -q '^RuntimeDirectoryPreserve=yes$' "${UNIT_DIR}/khaen-rt-host.service"; then
+  ok "1.11 rt-host unit 自带 RuntimeDirectory=khaen（/run tmpfs，重启后目录必须由 unit 创建）"
+else
+  bad "1.11 rt-host unit 缺 RuntimeDirectory=khaen / RuntimeDirectoryPreserve=yes"
+fi
+assert_log_lacks "1.12 没有 legacy keeper 时不动 keeper/udev" 'tspi-motu-48k-keeper'
 if (( FAIL > 0 )); then note "install.sh 输出："; show_log; fi
 
 # =====================================================================================
-section "2/4 回归（本次修复）：同版本已安装 + 两个 unit 都 disabled -> 跑完必须 enabled"
+section "2/5 回归（本次修复）：同版本已安装 + 两个 unit 都 disabled -> 跑完必须 enabled"
 # 现场状态：unit 被人手工 disable 过（或旧版脚本从没 enable 过）。
 printf 'disabled\n' > "${STATE}/khaen-daemon.service.enabled"
 printf 'disabled\n' > "${STATE}/khaen-rt-host.service.enabled"
@@ -337,7 +362,7 @@ assert_log_lacks "2.10 早退路径不重启控制面（二进制没换）" '^(s
 if (( FAIL > 0 )); then note "install.sh 输出："; show_log; fi
 
 # =====================================================================================
-section "3/4 --no-restart 重装：状态收敛与 RESTART 开关无关"
+section "3/5 --no-restart 重装：状态收敛与 RESTART 开关无关"
 printf 'disabled\n' > "${STATE}/khaen-daemon.service.enabled"
 printf 'disabled\n' > "${STATE}/khaen-rt-host.service.enabled"
 run_install --no-restart
@@ -348,11 +373,42 @@ assert_log_lacks "3.4 --no-restart 下没有启动/重启任何 unit" '^(start|r
 if (( FAIL > 0 )); then note "install.sh 输出："; show_log; fi
 
 # =====================================================================================
-section "4/4 已经 enabled 时再跑一次：仍然 enabled（幂等，不报错）"
+section "4/5 已经 enabled 时再跑一次：仍然 enabled（幂等，不报错）"
 run_install
 eq "4.1 退出码 1（同版本拒绝覆盖）" "1" "${LAST_RC}"
 assert_enabled "4.2 khaen-rt-host 仍 enabled" "khaen-rt-host.service"
 assert_enabled "4.3 khaen-daemon 仍 enabled" "khaen-daemon.service"
+# =====================================================================================
+section "5/5 legacy v1 keeper 让位（2026-12-15 N150 重启实测）"
+# 现场：v1 keeper 在 UNIT_DIR 里，udev 规则会在 MOTU USB add 时 restart 它；unit 的 Conflicts
+# 让 rt-host 开机被跳过（journal 一行都没有，daemon 报 startup apply FAILED）。
+# install.sh 必须：disable --now keeper service/timer、udev 规则改名（保留原文件）、reload 规则；
+# tspi-motu-net 不动（MOTU CueMix 控制需要）。
+printf '[Unit]\nDescription=fake legacy keeper\n' > "${UNIT_DIR}/tspi-motu-48k-keeper.service"
+printf '[Unit]\nDescription=fake legacy keeper timer\n' > "${UNIT_DIR}/tspi-motu-48k-keeper.timer"
+printf 'ACTION=="add", RUN+="/bin/systemctl --no-block restart tspi-motu-48k-keeper.service"\n' > "${UDEV_DIR}/95-tspi-motu-48k-keeper.rules"
+printf 'ACTION=="add", RUN+="/bin/systemctl restart tspi-motu-net.service"\n' > "${UDEV_DIR}/96-tspi-motu-net.rules"
+run_install
+eq "5.1 退出码 1（同版本拒绝覆盖，但状态收敛照做）" "1" "${LAST_RC}"
+if [[ -e "${UDEV_DIR}/95-tspi-motu-48k-keeper.rules.disabled-by-khaen" && ! -e "${UDEV_DIR}/95-tspi-motu-48k-keeper.rules" ]]; then
+  ok "5.2 keeper udev 规则改名为 .disabled-by-khaen（原文件保留，可改回）"
+else
+  bad "5.2 keeper udev 规则没有改名（原文件应保留为 .disabled-by-khaen）"
+fi
+if [[ -e "${UDEV_DIR}/96-tspi-motu-net.rules" ]]; then
+  ok "5.3 tspi-motu-net 的 udev 规则没被动（CueMix 控制要用）"
+else
+  bad "5.3 误动了 tspi-motu-net 的 udev 规则"
+fi
+assert_log_has "5.4 停用并 disable legacy keeper.service" '^disable --now tspi-motu-48k-keeper\.service$'
+assert_log_has "5.5 停用并 disable legacy keeper.timer" '^disable --now tspi-motu-48k-keeper\.timer$'
+if grep -qx 'control --reload-rules' "${UDAL}" 2>/dev/null; then
+  ok "5.6 改了 udev 规则后执行 udevadm control --reload-rules"
+else
+  bad "5.6 没有执行 udevadm control --reload-rules"
+fi
+assert_enabled "5.7 keeper 让位不妨碍 rt-host 继续 enabled" "khaen-rt-host.service"
+if (( FAIL > 0 )); then note "install.sh 输出："; show_log; fi
 
 print_summary
 exit $?
