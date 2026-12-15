@@ -1058,6 +1058,38 @@ mod tests {
             .is_none());
     }
 
+    /// 配置下限 `min_frames`（KHAEN_JITTER_MIN_FRAMES 的落点）：稳定期下调不能越过它，
+    /// 即便没有欠载记忆；到下限后目标保持、last_decision 显示 needed_met。
+    #[test]
+    fn lowering_never_crosses_configured_min_frames() {
+        let floored = AdaptiveConfig {
+            min_frames: 384,
+            max_frames: 512,
+            ..config()
+        };
+        let mut adaptive = AdaptiveLatency::enabled(floored, 512);
+        // 首个轮询确立 started_at（预热期只测量）；300 s 干净窗口从启动时刻算起。
+        assert!(adaptive
+            .poll(Some(calm()), None, 4_000 * MS, BLOCK, BLOCK_NS)
+            .is_none());
+        // 第一档：512 -> 384（= 下限），300 s 干净窗口后允许。
+        let lower = adaptive
+            .poll(Some(calm()), None, 304_000 * MS, BLOCK, BLOCK_NS)
+            .expect("允许降到配置下限");
+        assert_eq!(lower.before_frames, 512);
+        assert_eq!(lower.target_frames, 384);
+        assert_eq!(lower.cause, AdaptiveCause::DrainAfterStable);
+        // 再来 300 s 干净窗口：不允许降到 384 以下；候选被 .max(min_frames) 夹回 384。
+        assert!(adaptive
+            .poll(Some(calm()), None, 604_000 * MS, BLOCK, BLOCK_NS)
+            .is_none());
+        assert_eq!(adaptive.target_frames(), Some(384));
+        assert_eq!(
+            adaptive.status(512).last_decision,
+            AdaptiveDecision::NeededMet
+        );
+    }
+
     /// floor 记忆：欠载发生在 192 时，允许下调的安全线是 192 + 1 块 = 320；
     /// 目标 384 想降到 256 会被 floor_guard 挡住，且目标不动。
     #[test]
