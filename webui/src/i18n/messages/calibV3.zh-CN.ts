@@ -365,6 +365,7 @@ export default {
       compareDelta: '预测 − 实测：{count} 个同频点上最大差 {max} dB（{hz}）；不做插值，网格不同只比同频点。',
       compareDeltaUnavailable: '没有可用于差值的同频点（实测或预测缺失）。',
       compareReason: {
+        project_missing: '该工程不存在或还没测过（先做第 1 步测量）。',
         layout_unavailable: '当前布局不可派生（没有已保存的 audio profile / 通道模型），组到通道未知。',
         measurement_missing: '工程里没有测量索引，先做第 1 步测量。',
         analysis_missing: '有测量但还没有分析产物（分析在求解时跑）。',

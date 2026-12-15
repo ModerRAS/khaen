@@ -309,6 +309,8 @@ test('an unmeasured project is a 200 missing state, not a 404', () => {
   const entries = compareReasons(response)
   const project = entries.find((entry) => entry.key === 'project')
   assert.equal(project?.code, 'project_missing')
+  // T379 的新原因码必须在前端白名单 + i18n 里（否则页面行显示「未知原因码：project_missing」）。
+  assert.equal(project?.textKey, 'calibV3.step4.compareReason.project_missing')
   assert.match(project?.detail ?? '', /step 1/)
 })
 
@@ -442,7 +444,8 @@ test('channel options and the default channel come from the payload', () => {
 /* -------------------------------------------------------- 原因码映射 */
 
 test('every daemon reason code maps to a step-4 i18n key and unknown codes do not', () => {
-  assert.equal(CALIB_V3_COMPARE_REASON_CODES.length, 14)
+  // 15 = compare.rs 的 15 个稳定原因码（T379 前是 14 个，缺 project_missing）。
+  assert.equal(CALIB_V3_COMPARE_REASON_CODES.length, 15)
   for (const code of CALIB_V3_COMPARE_REASON_CODES) {
     assert.equal(compareReasonKey(code), 'calibV3.step4.compareReason.' + code)
   }

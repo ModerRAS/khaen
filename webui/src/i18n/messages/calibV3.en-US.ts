@@ -363,6 +363,7 @@ export default {
       compareDelta: 'Predicted minus measured: max difference {max} dB at {hz} over {count} shared frequencies (no interpolation; different grids are compared on shared points only).',
       compareDeltaUnavailable: 'There is no shared frequency to difference (measured or predicted is missing).',
       compareReason: {
+        project_missing: 'This project does not exist or has not been measured yet (run step 1 first).',
         layout_unavailable: 'The current layout cannot be derived (no saved audio profile or channel model), so group to channel is unknown.',
         measurement_missing: 'The project has no measurement index; run step 1 first.',
         analysis_missing: 'A measurement exists but there is no analysis output yet (the analysis runs inside the solve step).',

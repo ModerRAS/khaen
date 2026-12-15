@@ -17,6 +17,7 @@ export type CalibV3CompareSeriesKey = (typeof COMPARE_SERIES_KEYS)[number]
 
 /** daemon 的稳定原因码（与 crates/daemon/src/calibration/compare.rs 同源）。 */
 export const CALIB_V3_COMPARE_REASON_CODES = [
+  'project_missing',
   'layout_unavailable',
   'measurement_missing',
   'analysis_missing',
