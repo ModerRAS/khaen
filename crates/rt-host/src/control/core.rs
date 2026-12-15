@@ -119,6 +119,10 @@ impl DeviceRateProbe {
     }
 
     /// 指定缓存有效期（测试用 `Duration::ZERO` 让每次调用都重读）。
+    ///
+    /// 只在测试里用：生产路径固定用 [`DEVICE_RATE_REFRESH`]（1 s 限频），所以标 `cfg(test)`——
+    /// 否则 Linux 上 `-D warnings` 会把「bin 里从未被调用」判成 dead_code（CI 2026-12-15 红）。
+    #[cfg(test)]
     pub fn with_refresh(mut self, refresh: Duration) -> Self {
         self.refresh = refresh;
         self
