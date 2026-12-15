@@ -272,7 +272,7 @@ fn emit(
     n_taps_low: usize,
 ) -> Result<()> {
     let biquads = |highpass: bool| {
-        let q = 0.7071067811865476f64;
+        let q = std::f64::consts::FRAC_1_SQRT_2;
         let w0 = 2.0 * std::f64::consts::PI * fc / p.fs;
         let (cs, sn) = (w0.cos(), w0.sin());
         let alpha = sn / (2.0 * q);
