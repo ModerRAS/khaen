@@ -837,6 +837,87 @@ async function mockSolveBackend(
     }
     await route.continue()
   })
+  // T401：第 4 步「应用」主按钮现在走合并 apply（POST /api/model/calibration {job}）。
+  // 这里按 daemon 契约（docs/API.md §7.6）回执：success 回 mode:"merged" 的完整回执；
+  // mismatch 回 409 calibration_fingerprint_mismatch（带 config_fingerprint 详情）。
+  await page.route('**/api/model/calibration**', async (route) => {
+    const request = route.request()
+    const pathname = new URL(request.url()).pathname
+    backend.mutations.push({ method: request.method(), path: pathname, bodyText: request.postData() ?? '', csrf: request.headers()['x-khaen-csrf'] ?? null })
+    if (mode === 'mismatch') {
+      await route.fulfill({
+        status: 409,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ok: false,
+          error: {
+            code: 'calibration_fingerprint_mismatch',
+            message: 'the calibration artifact fingerprint does not match the current model (job job-solve-1)',
+            details: {
+              config_fingerprint: 'fnv1a64:mock-model',
+              job_id: 'job-solve-1',
+              project: 'default',
+              solution_sha256: SOLVE_PLAN_SHA
+            }
+          }
+        })
+      })
+      return
+    }
+    applied = true
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ok: true,
+        mode: 'merged',
+        graph_id: SOLVE_PLAN_GRAPH_ID,
+        model_written: true,
+        applied: {
+          version: 3,
+          config_version: 3,
+          dac_channels: 8,
+          apply_at: SOLVE_APPLIED_AT,
+          latency: {},
+          calibration: {
+            used: true,
+            session_id: 'cal-mock-1',
+            config_fingerprint: 'fnv1a64:mock-model',
+            modal_bands: 2,
+            lanes: [
+              { index: 0, channel: 'motu:0', bands: 1 },
+              { index: 1, channel: 'motu:1', bands: 1 }
+            ],
+            artifact_install: { sha256: SOLVE_PLAN_SHA, persisted: true }
+          },
+          modal_eq: { used: true, bands: 2, lanes: [0, 1] },
+          artifact: {
+            session_id: 'cal-mock-1',
+            sample_rate: 48000,
+            config_fingerprint: 'fnv1a64:mock-model',
+            solution_sha256: SOLVE_PLAN_SHA,
+            bands: 2,
+            lanes: [0, 1],
+            channels_without_bands: [],
+            artifact_sha256: SOLVE_PLAN_SHA,
+            preview: { used: true }
+          }
+        },
+        model_before: { version: 2, cells: 4, connected_cells: 4 },
+        model_routing: { cells: 4, connected_cells: 4, folds_expected: 4, note: 'mock' },
+        source: {
+          kind: 'solve_job',
+          job_id: 'job-solve-1',
+          project: 'default',
+          solution_path: '',
+          solution_sha256: SOLVE_PLAN_SHA,
+          runtime_source: 'mock',
+          runtime_sample_rate: 48000,
+          runtime_lanes: 8
+        }
+      })
+    })
+  })
   return backend
 }
 
@@ -904,7 +985,9 @@ test('[write-path] 校准求解/应用（假后端：真按钮 + 摘要 + 应用
       } else {
         const receiptText = (await receipt.innerText()).trim()
         if (!receiptText.includes(SOLVE_APPLIED_AT)) failures.push('[apply] 回执没有应用时刻')
-        if (!receiptText.includes('2')) failures.push('[apply] 回执没有应用版本')
+        if (!receiptText.includes('3')) failures.push('[apply] 回执没有应用版本（合并回执 applied.version=3）')
+        if (!receiptText.includes(SOLVE_PLAN_GRAPH_ID)) failures.push('[apply] 合并回执没有 graph_id')
+        if ((await page.locator('[data-testid="calib-merged-route-kept"]').count()) === 0) failures.push('[apply] 合并回执没有「路由已保留」提示')
         if (!(await page.locator('.c3-apply').isDisabled())) failures.push('[apply] 应用成功后按钮未禁用')
         const appliedText = (await page.locator('.c3-apply').innerText()).trim()
         if (!appliedText.includes('已应用')) failures.push('[apply] 应用成功后按钮文案不是「已应用」：' + appliedText)
@@ -933,12 +1016,14 @@ test('[write-path] 校准求解/应用（假后端：真按钮 + 摘要 + 应用
         failures.push('[solve] 请求 group_curves 不对：' + JSON.stringify(body.inputs?.group_curves))
       }
     }
-    const applyPost = backend.mutations.find((entry) => entry.method === 'POST' && entry.path.endsWith('/apply'))
+    const applyPost = backend.mutations.find((entry) => entry.method === 'POST' && entry.path === '/api/model/calibration')
     if (applyPost === undefined) {
-      failures.push('[apply] 页面上没有发出 POST /api/calibration/jobs/{id}/apply')
+      failures.push('[apply] 页面上没有发出合并 apply POST /api/model/calibration（T401 没接线）')
     } else {
       if (applyPost.csrf === null || applyPost.csrf.length === 0) failures.push('[apply] 应用 POST 没有带 X-KHAEN-CSRF')
-      if ((applyPost.bodyText || '{}').trim() !== '{}') failures.push('[apply] 应用请求体应为 {}（旧单发）：' + applyPost.bodyText)
+      const mergedBody = JSON.parse(applyPost.bodyText || '{}') as Record<string, unknown>
+      if (mergedBody.job !== 'job-solve-1') failures.push('[apply] 合并 apply 请求体 job 不对：' + applyPost.bodyText)
+      if (Object.keys(mergedBody).length !== 1) failures.push('[apply] 合并 apply 请求体只能有 job 一个字段：' + applyPost.bodyText)
     }
 
     if (consoleCollector.consoleErrors.length > 0) {
@@ -955,7 +1040,7 @@ test('[write-path] 校准求解/应用（假后端：真按钮 + 摘要 + 应用
   }
 })
 
-test('[write-path] 校准应用失败：E_SOLVE_PLAN_MISMATCH 的 code/期望/实际 sha256 原样显示', async ({ browser }, testInfo) => {
+test('[write-path] 校准合并应用失败：calibration_fingerprint_mismatch 的 code/详情/人话原样显示（T401）', async ({ browser }, testInfo) => {
   test.skip(testInfo.project.name !== 'chromium', '写路径 E2E 只在 chromium 跑（CI 同一套流程）')
   const context = await newContext(browser, 1440, 960, 1)
   const page = await context.newPage()
@@ -972,11 +1057,8 @@ test('[write-path] 校准应用失败：E_SOLVE_PLAN_MISMATCH 的 code/期望/�
       const error = page.locator('.c3-apply-error')
       await error.waitFor({ state: 'visible', timeout: 20000 })
       const text = await error.innerText()
-      for (const expected of ['E_SOLVE_PLAN_MISMATCH', 'plan_sha256', SOLVE_PLAN_SHA, SOLVE_TAMPERED_PLAN_SHA]) {
+      for (const expected of ['calibration_fingerprint_mismatch', 'config_fingerprint', 'fnv1a64:mock-model', '当前方案配置和求解时的配置对不上']) {
         if (!text.includes(expected)) failures.push('[apply-error] daemon 原文缺少 ' + expected)
-      }
-      if (!text.includes('expected_sha256') || !text.includes('actual_sha256')) {
-        failures.push('[apply-error] details 没有原样展示 expected_sha256/actual_sha256')
       }
       if ((await page.locator('.c3-apply-receipt').count()) > 0) failures.push('[apply] 对账失败却显示了回执（假成功）')
       if (await applyButton.isDisabled()) failures.push('[apply] 对账失败后应用按钮被禁用（无法重试）')
@@ -984,7 +1066,7 @@ test('[write-path] 校准应用失败：E_SOLVE_PLAN_MISMATCH 的 code/期望/�
       if (appliedLabel.includes('已应用')) failures.push('[apply] 对账失败却显示「已应用」')
       await shot(page, 'writepath-calibration-apply-mismatch')
     }
-    const applyPost = backend.mutations.find((entry) => entry.method === 'POST' && entry.path.endsWith('/apply'))
+    const applyPost = backend.mutations.find((entry) => entry.method === 'POST' && entry.path === '/api/model/calibration')
     if (applyPost === undefined) failures.push('[apply] 没有发出 apply 写请求')
     writeResult('write-path-calibration-apply-mismatch', { failures, mutations: backend.mutations })
     expect(failures, failures.join('\n')).toEqual([])
