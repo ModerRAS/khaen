@@ -10,7 +10,7 @@
 //!
 //! 用法：
 //!   t403_design --ir ch0.f32 --target target.csv --taps 2048 --band 200,16000 --delay-ms 10
-//!               [--phase-policy zero|budget] [--boost-db 6] [--cut-db 12] [--band-cap 45,180,3]
+//!               [--phase-policy zero|budget] [--smooth-oct 0.333] [--boost-db 6] [--cut-db 12] [--band-cap 45,180,3]
 //!               [--coeffs out.csv] [--pred-csv pred.csv] [--out out.json]
 //! --target：CSV，`freq_hz,mag_db`（表头可选；按 log-f 线性插值；自动在 1 kHz 归零）。
 //! 输出：一行 JSON（参数、设计器验证、预测室内响应残差、预振铃、错误码）。
@@ -33,6 +33,8 @@ struct Args {
     band_lo: f64,
     band_hi: f64,
     delay_ms: f64,
+    smooth_oct: f64,
+    eval_smooth_oct: Option<f64>,
     boost_db: f64,
     cut_db: f64,
     band_cap: Option<(f64, f64, f64)>,
@@ -74,6 +76,8 @@ fn parse_args() -> Result<Args, String> {
         band_lo: 200.0,
         band_hi: 16_000.0,
         delay_ms: 10.0,
+        smooth_oct: 1.0 / 3.0,
+        eval_smooth_oct: None,
         boost_db: 6.0,
         cut_db: 12.0,
         band_cap: None,
@@ -110,6 +114,10 @@ fn parse_args() -> Result<Args, String> {
                 args.band_hi = hi;
             }
             "--delay-ms" => args.delay_ms = parse_f64(&take(&mut i)?, "--delay-ms")?,
+            "--smooth-oct" => args.smooth_oct = parse_f64(&take(&mut i)?, "--smooth-oct")?,
+            "--eval-smooth-oct" => {
+                args.eval_smooth_oct = Some(parse_f64(&take(&mut i)?, "--eval-smooth-oct")?)
+            }
             "--boost-db" => args.boost_db = parse_f64(&take(&mut i)?, "--boost-db")?,
             "--cut-db" => args.cut_db = parse_f64(&take(&mut i)?, "--cut-db")?,
             "--band-cap" => {
@@ -180,6 +188,12 @@ fn parse_args() -> Result<Args, String> {
     }
     if args.delay_ms < 0.0 || args.delay_ms > 200.0 {
         return Err(format!("--delay-ms 必须在 0..=200，实际 {}", args.delay_ms));
+    }
+    if args.smooth_oct < 0.05 || args.smooth_oct > 2.0 {
+        return Err(format!(
+            "--smooth-oct 必须在 0.05..=2，实际 {}",
+            args.smooth_oct
+        ));
     }
     Ok(args)
 }
@@ -259,7 +273,8 @@ fn load_ir(path: &str) -> Result<(Vec<f64>, usize), String> {
 }
 
 /// 测量 IR → 复频响 H_m（480 点 log 网格；1/3 oct 复数平滑；去峰值延迟；按 1 kHz 幅度归一）。
-fn measured_response(x: &[f64], peak: usize) -> Vec<(f64, f64)> {
+fn measured_response(x: &[f64], peak: usize, smooth_oct: f64) -> Vec<(f64, f64)> {
+    let half = 0.5 * smooth_oct;
     let nfft = x.len().next_power_of_two().max(8192);
     let mut re = vec![0.0f64; nfft];
     let mut im = vec![0.0f64; nfft];
@@ -269,8 +284,8 @@ fn measured_response(x: &[f64], peak: usize) -> Vec<(f64, f64)> {
     let grid = log_grid();
     let mut out = Vec::with_capacity(grid.len());
     for &fc in &grid {
-        let lo = fc / 2.0f64.powf(1.0 / 6.0);
-        let hi = fc * 2.0f64.powf(1.0 / 6.0);
+        let lo = fc / 2.0f64.powf(half);
+        let hi = fc * 2.0f64.powf(half);
         let klo = ((lo / df).floor() as usize).min(nfft / 2);
         let khi = ((hi / df).ceil() as usize).min(nfft / 2);
         let mut sr = 0.0f64;
@@ -376,7 +391,9 @@ fn run() -> Result<i32, String> {
     let args = parse_args()?;
     let target_pts = load_target_csv(&args.target)?;
     let (ir, peak) = load_ir(&args.ir)?;
-    let hm = measured_response(&ir, peak);
+    let hm = measured_response(&ir, peak, args.smooth_oct);
+    let eval_smooth = args.eval_smooth_oct.unwrap_or(args.smooth_oct);
+    let hm_eval = measured_response(&ir, peak, eval_smooth);
     let grid = log_grid();
     let arg_u = measured_unwrapped_phase(&hm);
     let budget_mode = args.phase_policy == "budget";
@@ -526,7 +543,8 @@ fn run() -> Result<i32, String> {
                     fr += h * c;
                     fi -= h * s;
                 }
-                let (hr, hi) = hm[i];
+                // 预测用 eval 频响（默认同设计平滑；可设 1/3 oct 看窄模态/细节还剩多少）。
+                let (hr, hi) = hm_eval[i];
                 let out_r = hr * fr - hi * fi;
                 let out_i = hr * fi + hi * fr;
                 let t_lin = 10.0f64.powf((target_db(&target_pts, f) - t1k) / 20.0);
@@ -565,7 +583,7 @@ fn run() -> Result<i32, String> {
                     "\"ringing\":{{\"peak_index\":{},\"peak_abs\":{:.6},\"pre_db\":{},\"post_db\":{},\"pre_energy_db\":{},\"post_energy_db\":{}}},",
                     "\"effective_support\":[{},{},{}],\"onset_ms\":{:.3},\"coeffs_peak\":{:.6},\"coeffs_sum\":{:.6}}},",
                     "\"predicted\":{{\"band_mag_rms_db\":{:.3},\"band_mag_max_abs_db\":{:.3},\"band_phase_rms_deg\":{:.2},\"band_phase_max_abs_deg\":{:.2},\"points\":{}}},",
-                    "\"params\":{{\"ir\":\"{}\",\"target\":\"{}\",\"boost_db\":{:.2},\"cut_db\":{:.2},\"band_cap\":\"{}\"}},\"budget\":{{{}}}}}"
+                    "\"params\":{{\"ir\":\"{}\",\"target\":\"{}\",\"boost_db\":{:.2},\"cut_db\":{:.2},\"band_cap\":\"{}\",\"smooth_oct\":{:.3},\"eval_smooth_oct\":{:.3}}},\"budget\":{{{}}}}}"
                 ),
                 d.taps(),
                 args.band_lo,
@@ -602,6 +620,8 @@ fn run() -> Result<i32, String> {
                 args.boost_db,
                 args.cut_db,
                 args.band_cap.map(|(a, b, c)| format!("{a},{b},{c}")).unwrap_or_default(),
+                args.smooth_oct,
+                eval_smooth,
                 budget_json
             );
             emit(&out, &args.out)?;
