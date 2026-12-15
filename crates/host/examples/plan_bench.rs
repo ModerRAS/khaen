@@ -80,6 +80,16 @@ fn main() -> ExitCode {
         block,
         plan.sample_rate
     );
+    if let Some(content) = plan.content.as_ref() {
+        let filtered = content.folds.iter().filter(|f| f.filter.is_some()).count();
+        println!(
+            "  content: in_channels={} out_lanes={} folds={}（带滤波 {}）",
+            content.in_channels,
+            content.out_lanes,
+            content.folds.len(),
+            filtered
+        );
+    }
     let graph = match PlanGraph::compile(&plan, &cfg, &AdmissionLimits::default()) {
         Ok(g) => g,
         Err(e) => {
