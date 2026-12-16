@@ -236,7 +236,24 @@ impl ContentStage {
         stride: usize,
         frames: usize,
     ) {
-        for (lane, map) in self.lanes.iter_mut().enumerate() {
+        let lanes = self.lanes.len();
+        self.process_lane_range(0..lanes, input, output, stride, frames);
+    }
+
+    /// 只处理一段连续 lane（离线并行原型/bench 用；生产 `process` 仍是 0..全部 lane）。
+    ///
+    /// 各 lane 的映射与 FIR 状态互相独立，因此调用方可以把 lane 区间拆给不同线程；
+    /// 输出必须仍按原 lane 偏移写入（`output[lane * stride..]`）。
+    pub(crate) fn process_lane_range(
+        &mut self,
+        lane_range: std::ops::Range<usize>,
+        input: &[f32],
+        output: &mut [f32],
+        stride: usize,
+        frames: usize,
+    ) {
+        for (offset, map) in self.lanes[lane_range.clone()].iter_mut().enumerate() {
+            let lane = lane_range.start + offset;
             let out = &mut output[lane * stride..lane * stride + frames];
             match map {
                 LaneMap::Copy(src) => {
@@ -274,5 +291,104 @@ impl ContentStage {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use khaen_core::plan::Plan;
+
+    fn compile_content(plan: &Plan) -> ContentStage {
+        let content = plan.content.as_ref().expect("plan has content");
+        let lanes = content.out_lanes as usize;
+        let in_channels = content.in_channels as usize;
+        ContentStage::compile(plan.content.as_ref(), in_channels, lanes).expect("compile content")
+    }
+
+    /// T404：content 段 HF FIR 两线程上界（只读真实 plan；不算 dispatch/merge，不代表生产）。
+    /// 运行：`KHAEN_T404_PLAN=<plan> cargo test -p khaen-host --release --offline --lib -- --ignored --nocapture bench_content_two_thread_hf_fir`
+    #[test]
+    #[ignore = "性能证据：设置 KHAEN_T404_PLAN 并 --release --nocapture"]
+    fn bench_content_two_thread_hf_fir() {
+        let path = std::env::var("KHAEN_T404_PLAN")
+            .expect("set KHAEN_T404_PLAN to a real plan file (e.g. demo-412-b128/dualrate.plan)");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        let plan = Plan::decode(&bytes).expect("decode plan");
+        let frames = plan.block_size as usize;
+        let content = plan.content.as_ref().expect("plan has content");
+        let in_channels = content.in_channels as usize;
+        let lanes = content.out_lanes as usize;
+        let mut stage_single = compile_content(&plan);
+        let first_fir = stage_single
+            .lanes
+            .iter()
+            .position(
+                |m| matches!(m, LaneMap::Fold(folds) if folds.iter().any(|f| f.filter.is_some())),
+            )
+            .unwrap_or(lanes);
+        let heavy = lanes.saturating_sub(first_fir);
+        let split = first_fir + heavy.div_ceil(2);
+        let mut stage_a = compile_content(&plan);
+        let mut stage_b = compile_content(&plan);
+        let mut input = vec![0.0f32; in_channels * frames];
+        for (i, v) in input.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.013).sin() * 0.1;
+        }
+        let mut out_single = vec![0.0f32; lanes * frames];
+        let mut out_a = vec![0.0f32; lanes * frames];
+        let mut out_b = vec![0.0f32; lanes * frames];
+        let blocks = 1200usize;
+        let warmup = 100usize;
+        for _ in 0..warmup {
+            stage_single.process(&input, &mut out_single, frames, frames);
+            stage_a.process_lane_range(0..split, &input, &mut out_a, frames, frames);
+            stage_b.process_lane_range(split..lanes, &input, &mut out_b, frames, frames);
+        }
+        let mut single_times = Vec::with_capacity(blocks);
+        for _ in 0..blocks {
+            let start = std::time::Instant::now();
+            stage_single.process(&input, &mut out_single, frames, frames);
+            single_times.push(start.elapsed().as_secs_f64() * 1e6);
+            let _ = std::hint::black_box(out_single[0]);
+        }
+        let start = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let handle_a = scope.spawn(|| {
+                for _ in 0..blocks {
+                    stage_a.process_lane_range(0..split, &input, &mut out_a, frames, frames);
+                }
+                let _ = std::hint::black_box(out_a[0]);
+            });
+            let handle_b = scope.spawn(|| {
+                for _ in 0..blocks {
+                    stage_b.process_lane_range(split..lanes, &input, &mut out_b, frames, frames);
+                }
+                let _ = std::hint::black_box(out_b[0]);
+            });
+            handle_a.join().expect("worker a");
+            handle_b.join().expect("worker b");
+        });
+        let parallel_total_us = start.elapsed().as_secs_f64() * 1e6;
+        single_times.sort_by(f64::total_cmp);
+        let single_p50 = single_times[blocks / 2];
+        let parallel_p50 = parallel_total_us / blocks as f64;
+        let mut bit_equal = true;
+        for lane in 0..lanes {
+            let base = lane * frames;
+            let range = base..base + frames;
+            let other = if lane < split { &out_a } else { &out_b };
+            if out_single[range.clone()] != other[range] {
+                bit_equal = false;
+            }
+        }
+        println!(
+            "content two threads {path}: frames={frames} lanes={lanes} hf_lanes={heavy} split={split} single_p50={single_p50:.2}us parallel_p50={parallel_p50:.2}us speedup={:.3}x bit_equal={bit_equal}",
+            single_p50 / parallel_p50
+        );
+        assert!(
+            bit_equal,
+            "parallel lane ranges must match single-thread output bit-exactly"
+        );
     }
 }
