@@ -137,7 +137,7 @@ fn real_t403_ir_hf_branches_design_with_t403() {
         positions: vec![PositionPlant {
             name: "real-t403-reference".to_string(),
             weight: 1.0,
-            h: hs,
+            h: hs.clone(),
         }],
         n_speakers: 7,
         n_inputs: 7,
@@ -152,7 +152,19 @@ fn real_t403_ir_hf_branches_design_with_t403() {
         T403LatencyProfile::Standard,
         T403LatencyProfile::High,
     ] {
-        let opts = T403HfOptions::for_profile(profile);
+        let mut opts = T403HfOptions::for_profile(profile);
+        let t403_boost = std::env::var("KHAEN_T403_BOOST_DB")
+            .ok()
+            .map(|v| v.parse::<f64>().expect("boost"));
+        let t403_cut = std::env::var("KHAEN_T403_CUT_DB")
+            .ok()
+            .map(|v| v.parse::<f64>().expect("cut"));
+        if let Some(v) = t403_boost {
+            opts.spec.boost_db = v;
+        }
+        if let Some(v) = t403_cut {
+            opts.spec.cut_db = v;
+        }
         let result = match design_t403_hf(&plants, &cfg, &xover, &opts) {
             Ok(result) => result,
             Err(e) => {
@@ -162,20 +174,54 @@ fn real_t403_ir_hf_branches_design_with_t403() {
             }
         };
         let want_taps = profile.spec().taps;
+        let freqs = cfg.freqs();
+        let (_, c_hp) = xover.responses(&freqs);
         let mut passed = 0usize;
         for lane in &result.lanes {
             if lane.design.accepted && lane.design.passed {
                 passed += 1;
             }
+            // 未平滑实际响应：把设计出的 W_HF 乘到真实 HF 支路 C_HP·H 上，直接算
+            // 500–16k 相对平直目标的幅度误差（与 demo 的 evaluate_band 口径一致）。
+            let mut taps = vec![0.0f64; cfg.nfft];
+            for (i, v) in lane.design.coeffs.iter().take(cfg.nfft).enumerate() {
+                taps[i] = *v;
+            }
+            let w = fft.rfft(&taps);
+            // T403 目标按 1 kHz 平滑幅度归一化；真实原始频响在 1 kHz 可能是深谷，
+            // 直接按 1 kHz 电平归一化会放大误差。这里只比较 500–16k 的**形状**：
+            // 先减去带内平均 dB 偏移，再算起伏 RMS/最大绝对值。
+            let mut dbs = Vec::new();
+            for k in 0..cfg.bins() {
+                if freqs[k] < 500.0 || freqs[k] > 16_000.0 {
+                    continue;
+                }
+                let branch = c_hp[k] * hs[lane.speaker][k];
+                let out = branch * w[k];
+                dbs.push(20.0 * out.norm().max(1e-12).log10());
+            }
+            let mean_db = dbs.iter().sum::<f64>() / dbs.len().max(1) as f64;
+            let actual_m_rms = (dbs.iter().map(|d| (d - mean_db).powi(2)).sum::<f64>()
+                / dbs.len().max(1) as f64)
+                .sqrt();
+            let max_abs = dbs
+                .iter()
+                .map(|d| (d - mean_db).abs())
+                .fold(0.0f64, f64::max);
             println!(
-                "real profile={} lane={} accepted={} passed={} maxM={:.3}dB maxP={:.3}deg predP={:.3}deg pre={:?}",
+                "real profile={} lane={} accepted={} passed={} maxM={:.3}dB maxP={:.3}deg predM_rms={:.3}dB predM_max={:.3}dB predP_rms={:.3}deg predP_max={:.3}deg actualM_rms={:.3}dB actualM_max={:.3}dB pre={:?}",
                 profile.label(),
                 lane.speaker,
                 lane.design.accepted,
                 lane.design.passed,
                 lane.design.max_mag_error_db,
                 lane.design.max_phase_error_deg.unwrap_or(f64::NAN),
+                lane.design.predicted.band_mag_rms_db,
+                lane.design.predicted.band_mag_max_abs_db,
                 lane.design.predicted.band_phase_rms_deg,
+                lane.design.predicted.band_phase_max_abs_deg,
+                actual_m_rms,
+                max_abs,
                 lane.design.ringing.pre_db
             );
         }

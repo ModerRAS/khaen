@@ -105,7 +105,7 @@ pub struct T403Spec {
     pub smooth_oct: f64,
     /// 预测评估平滑宽度（oct；默认同 `smooth_oct`）。
     pub eval_smooth_oct: f64,
-    /// 幅度提升上限（dB）。
+    /// 幅度提升上限（dB）。超过 12 dB 时视为显式放开 `allow_boost`（硬上限 18 dB）。
     pub boost_db: f64,
     /// 幅度衰减上限（dB）。
     pub cut_db: f64,
@@ -748,13 +748,14 @@ pub fn design_t403(
     spec: &T403Spec,
 ) -> Result<T403Design, T403Error> {
     let build = build_internal(ir, peak, target, spec)?;
-    let target_curve =
-        import_json_bytes(build.target_json.as_bytes(), &ImportOptions::new(spec.fs)).map_err(
-            |e| T403Error::TargetImport {
-                code: e.code_str().to_string(),
-                message: e.detail.clone(),
-            },
-        )?;
+    let target_curve = import_json_bytes(
+        build.target_json.as_bytes(),
+        &ImportOptions::new(spec.fs).with_allow_boost(spec.boost_db > 12.0),
+    )
+    .map_err(|e| T403Error::TargetImport {
+        code: e.code_str().to_string(),
+        message: e.detail.clone(),
+    })?;
     let mut cspec = CorrectedSpec::corrected(
         spec.fs,
         spec.taps,

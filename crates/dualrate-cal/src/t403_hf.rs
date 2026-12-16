@@ -40,11 +40,18 @@ impl T403LatencyProfile {
 
     /// 该档的 T403 设计参数（500 Hz–20 kHz 平直目标、零相位）。
     pub fn spec(self) -> T403Spec {
-        match self {
+        let mut spec = match self {
             Self::Low => T403Spec::new(1024, [500.0, 20_000.0], 240),
             Self::Standard => T403Spec::new(2048, [500.0, 20_000.0], 480),
             Self::High => T403Spec::new(4096, [500.0, 20_000.0], 960),
-        }
+        };
+        // HF 支路默认 +18/−18 dB 的幅度上限：与联合 HF 求解器的 18 dB 增益上限对齐。
+        // 真实 IR 扫描表明，旧的 +6/−12 dB 会把“校正目标拟合”做得很漂亮，却让最终
+        // 预测残差最大到 6.7 dB（例如 ch0 的深谷无法提升）；放到 +18 dB 后高档预测
+        // 最大幅度误差降到 0.58 dB 以内。>+12 dB 由 t403 显式 allow_boost 放开。
+        spec.boost_db = 18.0;
+        spec.cut_db = 18.0;
+        spec
     }
 }
 
@@ -82,7 +89,7 @@ impl T403HfOptions {
 impl Default for T403HfOptions {
     fn default() -> Self {
         Self {
-            spec: T403Spec::new(4096, [500.0, 20_000.0], 960),
+            spec: T403LatencyProfile::High.spec(),
             target_delay_samples: None,
             position: 0,
             average_positions: false,
@@ -259,6 +266,13 @@ mod tests {
             assert_eq!(spec.taps, taps, "{}", profile.label());
             assert_eq!(spec.delay_samples, delay, "{}", profile.label());
             assert_eq!(spec.band_hz, [500.0, 20_000.0]);
+            assert_eq!(
+                spec.boost_db,
+                18.0,
+                "{}: HF 支路 boost 上限",
+                profile.label()
+            );
+            assert_eq!(spec.cut_db, 18.0, "{}: HF 支路 cut 上限", profile.label());
             assert!(!profile.label().is_empty());
         }
     }
