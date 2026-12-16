@@ -185,6 +185,7 @@ cargo run -p khaen-dualrate-cal --offline --example dualrate_demo -- --out <dir>
 - Linear 相位族的目标延迟与 `target_delay=1024` 有固定失配（线性相位峰在 (taps−1)/2）；Mixed 相位族同时满足幅度/相位/延迟，默认推荐。
 - plan 的 `estimated_latency_samples` 不含 HF fold FIR 延迟（A/V 对齐以模型 target_delay+255 为准，设备端需实测确认）。
 - 本 crate 不改引擎、不改 host/core/plan-builder/designer、不引入 ABI v4/post_fir、不使用固定设备槽位映射。
+- **HF 模式算力/精度离线对照（合成仿真 + Windows `plan_bench`，非 N150 实测）**：`--hf-mode peq`（10 段/卫星）b128 plan 281,774 B / p50 179.7 µs（6.7% 块预算）vs 默认 Mixed FIR 317,438 B / 916.5 µs（34.4%，PEQ ≈1/5.1 算力）；但 PEQ 仿真最终 HF 参考位 +3.39 dB、相位误差 103.9°、J=2.1364，远差于 Mixed FIR（−20.76 dB / 0.9° / 0.0124），**不能替代默认**。N150 PEQ 实测、缩短 FIR taps / PEQ+FIR / 多核均 NOT_RUN/待拍板（见 HANDOFF REPORT §16、`evidence/demo-412-peq-b128/`）。
 
 ## 11. NOT_RUN（未验证项）
 
