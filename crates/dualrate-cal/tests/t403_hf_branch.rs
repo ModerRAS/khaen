@@ -7,7 +7,9 @@
 use khaen_core::plan::FoldFilterMode;
 use khaen_dualrate_cal::crossover::Crossover;
 use khaen_dualrate_cal::export::{build_plan, PlanExportOptions};
+use khaen_dualrate_cal::linalg::Fft;
 use khaen_dualrate_cal::model::{DualRateConfig, LfSolution};
+use khaen_dualrate_cal::model::{PlantSet, PositionPlant};
 use khaen_dualrate_cal::sim::{synthetic_plants, SimSpec};
 use khaen_dualrate_cal::t403_hf::{design_t403_hf, T403HfOptions};
 
@@ -101,4 +103,64 @@ fn t403_hf_goes_into_abi_v3_hf_fold_fir_without_post_fir() {
             .expect("alignment and cost");
     let want_hf_mac = (plants.n_hf_speakers * 4096) as f64 * cfg.fs;
     assert!((cost.hf_fir_mac_per_sec - want_hf_mac).abs() < 1e-6);
+}
+
+#[test]
+#[ignore = "real data: set KHAEN_T403_IR_DIR to analysis/ir (ch0..ch5.f32)"]
+#[allow(clippy::chunks_exact_to_as_chunks)]
+fn real_t403_ir_hf_branches_design_with_t403() {
+    let dir = std::env::var("KHAEN_T403_IR_DIR")
+        .expect("set KHAEN_T403_IR_DIR to the real analysis/ir directory");
+    let cfg = DualRateConfig::default();
+    let fft = Fft::new(cfg.nfft);
+    let mut hs = Vec::new();
+    for ch in 0..6usize {
+        let path = std::path::Path::new(&dir).join(format!("ch{ch}.f32"));
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        assert_eq!(bytes.len() % 4, 0);
+        let samples: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        let mut ir = vec![0.0f64; cfg.nfft];
+        for (i, v) in samples.iter().take(cfg.nfft).enumerate() {
+            ir[i] = *v as f64;
+        }
+        hs.push(fft.rfft(&ir));
+    }
+    // 第 7 只（Sub）只走 LF，不需要 HF；占位为零。
+    hs.push(vec![
+        khaen_dualrate_cal::linalg::Cx::new(0.0, 0.0);
+        cfg.bins()
+    ]);
+    let plants = PlantSet {
+        positions: vec![PositionPlant {
+            name: "real-t403-reference".to_string(),
+            weight: 1.0,
+            h: hs,
+        }],
+        n_speakers: 7,
+        n_inputs: 7,
+        n_hf_speakers: 6,
+        freqs: cfg.freqs(),
+        fs: cfg.fs,
+    };
+    let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+    let result = design_t403_hf(&plants, &cfg, &xover, &T403HfOptions::default())
+        .expect("real branch T403 design");
+    for lane in &result.lanes {
+        println!(
+            "real lane={} accepted={} passed={} maxM={:.3}dB maxP={:.3}deg predP={:.3}deg pre={:?}",
+            lane.speaker,
+            lane.design.accepted,
+            lane.design.passed,
+            lane.design.max_mag_error_db,
+            lane.design.max_phase_error_deg.unwrap_or(f64::NAN),
+            lane.design.predicted.band_phase_rms_deg,
+            lane.design.ringing.pre_db
+        );
+    }
+    assert_eq!(result.lanes.len(), 6);
+    // 只要求真实数据能跑通并产出系数；门通过数留给报告，不在这里强制全过。
+    assert!(result.solution.fir.iter().all(|f| f.len() == 4096));
 }
