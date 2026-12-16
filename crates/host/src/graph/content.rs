@@ -480,4 +480,130 @@ mod tests {
             "persistent two-worker output must match single-thread output bit-exactly"
         );
     }
+
+    /// T404：原子自旋握手 + 块边界归并拷贝（无 mutex/condvar）。worker 写 `out_b` 的 lane
+    /// 区间，主线程完成后把该区间拷回 `out_a`，再与单线程输出逐位比较；仅离线 bench。
+    /// 运行：`KHAEN_T404_PLAN=<plan> cargo test -p khaen-host --release --offline --lib -- --ignored --nocapture bench_content_two_thread_atomic_handshake`
+    #[test]
+    #[ignore = "性能证据：设置 KHAEN_T404_PLAN 并 --release --nocapture"]
+    fn bench_content_two_thread_atomic_handshake() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let path = std::env::var("KHAEN_T404_PLAN")
+            .expect("set KHAEN_T404_PLAN to a real plan file (e.g. demo-412-b128/dualrate.plan)");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        let plan = Plan::decode(&bytes).expect("decode plan");
+        let frames = plan.block_size as usize;
+        let content = plan.content.as_ref().expect("plan has content");
+        let in_channels = content.in_channels as usize;
+        let lanes = content.out_lanes as usize;
+        let mut stage_single = compile_content(&plan);
+        let first_fir = stage_single
+            .lanes
+            .iter()
+            .position(
+                |m| matches!(m, LaneMap::Fold(folds) if folds.iter().any(|f| f.filter.is_some())),
+            )
+            .unwrap_or(lanes);
+        let heavy = lanes.saturating_sub(first_fir);
+        let split = first_fir + heavy.div_ceil(2);
+        let mut stage_a = compile_content(&plan);
+        let mut stage_b = compile_content(&plan);
+        let mut input = vec![0.0f32; in_channels * frames];
+        for (i, v) in input.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.013).sin() * 0.1;
+        }
+        let blocks = 1200usize;
+        let warmup = 100usize;
+        let total = (warmup + blocks) as u32;
+        let mut out_single = vec![0.0f32; lanes * frames];
+        let mut out_a = vec![0.0f32; lanes * frames];
+        let mut out_b = vec![0.0f32; lanes * frames];
+        let mut single_times = Vec::with_capacity(blocks);
+        for i in 0..(warmup + blocks) {
+            let start = std::time::Instant::now();
+            stage_single.process(&input, &mut out_single, frames, frames);
+            if i >= warmup {
+                single_times.push(start.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+        struct Handshake {
+            go: AtomicU32,
+            done: AtomicU32,
+        }
+        let handshake = Handshake {
+            go: AtomicU32::new(0),
+            done: AtomicU32::new(0),
+        };
+        let out_b_addr = out_b.as_mut_ptr() as usize;
+        let input_addr = input.as_ptr() as usize;
+        let mut atomic_times = Vec::with_capacity(blocks);
+        std::thread::scope(|scope| {
+            let shared = &handshake;
+            let worker = scope.spawn(move || {
+                // SAFETY: worker 只写 out_b 的 lane `split..lanes`；主线程只写 out_a，并在
+                // `done == seq`（Release/Acquire）之后拷读 out_b 同一区间。out_b 在 scope
+                // 结束前不会被 drop/重分配，帧数与 stage 编译时一致。
+                let out_b_slice = unsafe {
+                    std::slice::from_raw_parts_mut(out_b_addr as *mut f32, lanes * frames)
+                };
+                // SAFETY: input 在 scope 结束前只读且不重分配；worker 只读它。
+                let input_slice = unsafe {
+                    std::slice::from_raw_parts(input_addr as *const f32, in_channels * frames)
+                };
+                for seq in 1..=total {
+                    while shared.go.load(Ordering::Acquire) < seq {
+                        std::hint::spin_loop();
+                    }
+                    stage_b.process_lane_range(
+                        split..lanes,
+                        input_slice,
+                        out_b_slice,
+                        frames,
+                        frames,
+                    );
+                    shared.done.store(seq, Ordering::Release);
+                }
+            });
+            for seq in 1..=total {
+                let start = std::time::Instant::now();
+                handshake.go.store(seq, Ordering::Release);
+                stage_a.process_lane_range(0..split, &input, &mut out_a, frames, frames);
+                while handshake.done.load(Ordering::Acquire) < seq {
+                    std::hint::spin_loop();
+                }
+                // 模拟块边界输出归并：只拷 worker 负责的 lane 区间。
+                for lane in split..lanes {
+                    let base = lane * frames;
+                    let range = base..base + frames;
+                    out_a[range.clone()].copy_from_slice(&out_b[range]);
+                }
+                if (seq as usize) >= warmup {
+                    atomic_times.push(start.elapsed().as_secs_f64() * 1e6);
+                }
+            }
+            worker.join().expect("worker join");
+        });
+        let mut bit_equal = true;
+        for lane in 0..lanes {
+            let base = lane * frames;
+            let range = base..base + frames;
+            if out_single[range.clone()] != out_a[range] {
+                bit_equal = false;
+            }
+        }
+        single_times.sort_by(f64::total_cmp);
+        atomic_times.sort_by(f64::total_cmp);
+        let single_p50 = single_times[blocks / 2];
+        let atomic_p50 = atomic_times[blocks / 2];
+        let atomic_p90 = atomic_times[blocks * 9 / 10];
+        println!(
+            "content two threads atomic+merge {path}: frames={frames} lanes={lanes} hf_lanes={heavy} split={split} single_p50={single_p50:.2}us atomic_p50={atomic_p50:.2}us atomic_p90={atomic_p90:.2}us speedup_p50={:.3}x bit_equal={bit_equal}",
+            single_p50 / atomic_p50
+        );
+        assert!(
+            bit_equal,
+            "atomic handshake + merge output must match single-thread bit-exactly"
+        );
+    }
 }
