@@ -33,7 +33,7 @@
 )]
 // 废弃标注（since 0.2.12，总表见 `docs/OBSOLETE.md`）：其余 7 个模块（6 个家族设计器 + 报告器）已无任何
 // 生产调用方，标 #[deprecated]；corrected 原在此列，已于 2026-12-16 解除废弃（用户裁定：当初只是没人用
-// 被标；现为 T403 设计核与 dualrate-cal HF per-lane 混合相位 FIR 设计的设计核，见 `docs/OBSOLETE.md` §8），
+// 被标；现为 T403 设计核，见 `docs/OBSOLETE.md` §8；dualrate-cal 当前未接入、仍用自身 hf_cal），
 // 不再标废弃。本 crate 内仍有交叉引用（crossover 用 linear 的测量工具、各模块尾 include! 的自注册测试），
 // 所以在 crate 级静默；**外部消费者使用那 7 个模块时仍会收到 deprecation warning**——这正是要的信号。
 // 在用的 crossover / modal_peq / targets / phase / corrected **不标废弃**。

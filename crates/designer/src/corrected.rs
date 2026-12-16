@@ -11,12 +11,12 @@
 //! 使用方（2026-12-16 起）：
 //! - `khaen_designer::t403::design_t403` 直接调用本模块（当前唯一已编译调用）：由实测 IR +
 //!   幅度目标先生成 `phase_ref=delay_removed` 的显式复目标，再交给 `design` 设计；
-//! - dualrate-cal 的 HF per-lane 混合相位 FIR 设计按 2026-12-16 用户决定改由 corrected/t403 承担
-//!   （lead 本次改造接线；接线前 dualrate-cal 的 `hf_cal.rs` 仍是自有 CGLS 实现）。
+//! - dualrate-cal 的 HF 支路 FIR/PEQ 目前仍由自身 `src/hf_cal.rs`（CGLS）设计，未接入本模块
+//!   （2026-12-16 `0073de9` 重做后仍如此）。
 //!
 //! 废弃与解除：本模块曾于 0.2.12 标为废弃（当时 crate 外 0 命中、无生产调用方）；用户 2026-12-16
-//! 裁定「只是看着没人用就这么标了」，要求恢复为在用模块；现不再标 `#[deprecated]`，作为 T403 与
-//! dualrate-cal HF 设计的生产设计核。解除废弃的裁定与验证记录见仓库文档废弃实现总表 §8（2026-12-16）。
+//! 裁定「只是看着没人用就这么标了」，要求恢复为在用模块；现不再标 `#[deprecated]`，作为 T403 的
+//! 生产设计核（dualrate-cal 未接入，仍用自身 `hf_cal`）。解除废弃的裁定与验证记录见仓库文档废弃实现总表 §8（2026-12-16）。
 //!
 //! 以下为原 spec/fir-toolbox 的设计、算法与裁决说明（保留原样，不删理由）。
 //! [NONRT] corrected / lowdelay 显式幅相族 FIR 设计（WBS T37）—— T37 写域。
@@ -2947,7 +2947,7 @@ fn build_delay_scan(
 ///
 /// 输入：
 /// - `spec`：用 [`CorrectedSpec::corrected`] 构造（也可用 `lowdelay`）；默认质量门 1 dB / 5° /
-///   0.5 dB、`ridge=1e-6`、uniform 权重——这是 T403 与 dualrate-cal HF 设计使用的生产入口。
+///   0.5 dB、`ridge=1e-6`、uniform 权重——这是 T403 使用的生产入口（dualrate-cal 当前未接入，仍用自身 `hf_cal`）。
 /// - `target`：[`TargetCurve`]（由 `crate::targets` 从 `khaen-target-draft/v1` 导入）。**必须带
 ///   显式相位**：`phase_ref=absolute`（`phase_deg` 是期望总相位）或 `phase_ref=delay_removed`
 ///   （`phase_deg` 是去粗延迟相位，`target_delay_samples` 必须等于 `spec.delay_samples`）；
@@ -2964,8 +2964,8 @@ fn build_delay_scan(
 /// fail-closed 时改用 [`design_strict`]。同一输入/版本两次设计系数逐位一致（无随机数/时间戳）。
 ///
 /// 当前直接调用方是 `crate::t403::design_t403`：它先从实测 IR 与幅度目标构造 `delay_removed`
-/// 显式复目标，再把 `TargetCurve` 交给本函数。外部调用方（如 dualrate-cal 的 HF per-lane FIR
-/// 设计）走同一条路：构造 `khaen-target-draft/v1` JSON（幅度 + 显式相位），
+/// 显式复目标，再把 `TargetCurve` 交给本函数。其他调用方（例如未来若 dualrate-cal 改用本设计核）
+/// 走同一条路：构造 `khaen-target-draft/v1` JSON（幅度 + 显式相位），
 /// `import_json_bytes` 后调用 `design` / `design_strict`。
 ///
 /// # 示例：显式复目标（幅度 + 相位）→ 因果混合相位 FIR

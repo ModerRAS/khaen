@@ -6,7 +6,7 @@
 //! 混合相位 FIR 设计核在用（见 `docs/OBSOLETE.md` §8）；`design_t403` 是它当前唯一已编译的直接
 //! 调用方。T403 设计核已接入 plan v4 `post_fir`（T403b：`1e4554a`/`2177a8c`/`7cea6ef`；引擎/准入/
 //! 图与控制面验收，实测系数离线过 v4 plan 准入/图）；dualrate-cal 的 HF per-lane 混合相位 FIR
-//! 设计按 2026-12-16 用户决定亦改由 corrected/t403 承担（lead 本次改造接线）。本模块不做任何设备 I/O。
+//! 设计目前仍由 dualrate-cal 自身 `hf_cal` 承担（未接入 corrected/t403）。本模块不做任何设备 I/O。
 //!
 //! 语义（与 `HANDOFF/20261216-khaen-t403a-design-kernel/REPORT.md` 一致）：
 //! - `H_m`：测量 IR 去对齐峰延迟 + `smooth_oct`（默认 1/3）oct 复数平滑后的复频响；幅度目标 `T`

@@ -49,7 +49,7 @@
 | `crates/designer/src/report.rs` | 4573 | T55 家族独立报告器（数值 oracle），零生产调用方 | 报告产物已不被 calibration/daemon 消费；只有 T55 自注册测试 | 确认设计器家族不再需要独立 oracle（数值对照） | 2026-12-12 |
 
 > `crates/designer/src/corrected.rs` **不在上表**：2026-12-16 用户裁定解除废弃，恢复为在用设计核
-> （`t403::design_t403` 直接调用；dualrate-cal HF per-lane 混合相位 FIR 设计按同日决定接线中）；
+> （`t403::design_t403` 直接调用；dualrate-cal 的 HF 支路设计目前仍用自身 `hf_cal`，尚未接入 corrected）；
 > 原因、现状、验证与边界见 §8。
 >
 > `crates/rt-check/` **不在上表**：2026-12-12（T321）已接入 CI，废弃解除；
@@ -104,7 +104,7 @@ F-/D- 规则因此重新有了自动门禁。旧文本「forbid/drop-audit 从�
   `listen` / `mdns` / `rtsp` / `sap` / `sdp` / `sdp_write`（控制面与 host 在用的数据面配置）。
 - `crates/designer`：`crossover` / `modal_peq` / `targets` / `phase`——**这四个绝对不要标废弃**，
   calibration / cal-tools / daemon / modal-design 都在用。`corrected` 亦为在用模块（2026-12-16 解除
-  废弃，见 §8；`t403::design_t403` 直接调用，dualrate-cal HF 设计接线中），**同样不要标废弃**。
+  废弃，见 §8；`t403::design_t403` 直接调用），**同样不要标废弃**。
 
 ## 6. 边界
 
@@ -163,7 +163,8 @@ cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-aud
 
 > 决定：用户 2026-12-16 裁定——`corrected` 当年（0.2.12）被标 OBSOLETE 只是「看着没人用就这么标了」，
 > 不是「不应再用」；要求去掉 OBSOLETE 并把模块完善到可用。T403（`khaen_designer::t403::design_t403`）
-> 与 dualrate-cal 的 HF per-lane 混合相位 FIR 设计要把它作为生产设计核使用。
+> 已直接把它作为生产设计核使用；它是可复用的显式幅相 FIR 设计核（dualrate-cal 的 HF 设计目前仍用自身
+> `hf_cal`，本轮未接入 corrected）。
 > **其余 7 个 designer 废弃模块与 `aoip-aes67` 的 5 个废弃模块均未动。**
 
 ### 8.1 为什么解除（原废弃理由与事实变化）
@@ -177,10 +178,10 @@ cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-aud
   `phase_ref=delay_removed` 的显式复目标，再调用 `corrected` 做加权 LS 设计与质量门；`t403` 是
   `corrected` 当前唯一已编译的直接调用方。
 - T403 设计核已接入 plan v4 `post_fir`（T403b：`1e4554a`/`2177a8c`/`7cea6ef`；ABI v4 引擎/准入/图与
-  控制面 inspect/readback 验收，真实 7 通道 T403 系数离线过 plan v4 准入与图）。dualrate-cal 的
-  HF per-lane 混合相位 FIR 设计按 2026-12-16 决定亦改由 `corrected`/`t403` 承担，lead 本次改造接线；
-  **截至本记录** dualrate-cal 的 `Cargo.toml` 仍不依赖 `khaen-designer`，`src/hf_cal.rs` 仍是自有 CGLS
-  实现，其 README 仍写着旧状态——接入提交落地后再在本节补 commit 与「已接入」。
+  控制面 inspect/readback 验收，真实 7 通道 T403 系数离线过 plan v4 准入与图）。此外 dualrate-cal 已于
+  `0073de9`（2026-12-16）按真实 4.1.2 重做求解器与 ABI v3 导出；**截至本记录** dualrate-cal 的
+  `Cargo.toml` 仍不依赖 `khaen-designer`，HF 支路 FIR/PEQ 仍由自有 `src/hf_cal.rs`（CGLS）设计，
+  未接入 `corrected`/`t403`——是否切换为 corrected 设计核尚未拍板，不得把本模块当作已被 dualrate-cal 调用。
 - 所以原删除条件不成立：不是「不需要显式复数目标参考实现」，而是正要把它生产化。按 D-029「不预判删码，
   标状态可逆」恢复为在用模块，而不是继续留在废弃表。
 
@@ -196,7 +197,7 @@ cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-aud
   `OBSOLETE`/`不要在这里继续开发`/`删除条件` 字样（grep 复验见 §8.3）。数值路径未改。
 - `crates/designer/src/t403.rs`：头部把「corrected（OBSOLETE 参考实现）」「尚未接入生产计划/ABI v4」
   更新为：corrected 已解除废弃并作为设计核在用、`design_t403` 为当前唯一已编译直接调用方、T403 设计核
-  已接入 plan v4 `post_fir`（T403b 提交）与 dualrate-cal HF 设计（接线中）；语义说明保留。
+  已接入 plan v4 `post_fir`（T403b 提交）；dualrate-cal 当前未接入（仍用自身 `hf_cal`）；语义说明保留。
 - `crates/designer/src/corrected.rs`（`design`/`design_strict`/`CorrectedSpec::corrected` 文档）：
   给 `design` 补完整文档与可运行 doctest（显式幅相目标 → T11 `import_json_bytes` → `design`/
   `design_strict`/`verify`），写明输入须显式相位、未达门 `design` 仍 `Ok` 而 `design_strict` fail-closed。
@@ -227,7 +228,8 @@ cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-aud
     （apodizing/brickwall/linear/min_fast/min_slow/nos/report；另有 1 行注释提及），corrected 上已无。
 - **NOT_RUN**：全仓门禁（`cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` /
   `cargo test --workspace`）由 lead 集成时跑；其它并行线正在改 host/rt-host/daemon 测试，本任务只跑
-  `-p khaen-designer`。dualrate-cal 接线、daemon 求解/apply 与设备应用均不在本次范围。
+  `-p khaen-designer`。dualrate-cal 接线、daemon 求解/apply 与设备应用均不在本次范围（2026-12-16 后续
+  `0073de9` 重做了 dualrate-cal 4.1.2 但未接入 corrected，仍用自身 `hf_cal`）。
 
 ### 8.4 边界与后续
 
@@ -240,5 +242,6 @@ cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-aud
 - `corrected` 已解除废弃，但 `khaen-designer` crate 级 `#![allow(deprecated)]` 仍需保留：`crossover`
   引用 `linear` 的 5 个测量项（§3），其余 7 个被标模块的自注册测试也在同一 crate；外部消费者若使用那 7 个
   模块仍会收到 deprecation warning（`corrected` 不会再产生）。
-- dualrate-cal 的接入（加 `khaen-designer` 依赖、HF per-lane 设计改走 `corrected`/`t403`）与 README
-  更新由 lead 并行落地；**本任务未改 dualrate-cal 任何文件、未改 Cargo.toml/Cargo.lock、未 commit**。
+- dualrate-cal 的接入（加 `khaen-designer` 依赖、HF 支路设计改走 `corrected`/`t403`）尚未发生：
+  当前 dualrate-cal 仍用自身 `hf_cal`（见其 README，`0073de9`），是否切换由用户/lead 后续决定；
+  本任务未改 dualrate-cal 任何文件、未改 Cargo.toml/Cargo.lock。
