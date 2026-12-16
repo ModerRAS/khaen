@@ -67,7 +67,7 @@ export function parseRoutingFilter(raw: unknown): RoutingFilter | null {
 
 export type GraphIdStatus = 'active' | 'stale' | 'unknown'
 
-/** latency.parts：三段（真实响应只有这三项）。 */
+/** latency.parts：分段延迟。crossover/matrix/protection 是旧三项；align/user 是上一批加法字段；post_fir 是 T403b 加法字段（无 FIR 的旧 daemon / v3 方案不返回，按 null）。 */
 export interface LatencyParts {
   crossover_samples: number | null
   matrix_samples: number | null
@@ -76,6 +76,8 @@ export interface LatencyParts {
   align_samples: number | null
   /** 最大用户 delay 换算成样本。 */
   user_samples: number | null
+  /** T403b：ABI v4 post_fir 的实际延迟（max(声明 D, 各 lane 峰)）；旧 daemon 可能不返回该键。 */
+  post_fir_samples: number | null
 }
 
 /** latency.delay_parts：per-lane 拆分（与 parts 不同层，真实响应如此）。 */
@@ -188,7 +190,8 @@ function parseLatency(raw: unknown): LatencyInfo | null {
       matrix_samples: num(parts.matrix_samples),
       protection_samples: num(parts.protection_samples),
       align_samples: num(parts.align_samples),
-      user_samples: num(parts.user_samples)
+      user_samples: num(parts.user_samples),
+      post_fir_samples: num(parts.post_fir_samples)
     },
     delay_parts: delayParts === null
       ? null

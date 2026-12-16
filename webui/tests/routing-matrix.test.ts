@@ -117,5 +117,20 @@ test('只给三个键的旧形状也能解析（不崩，缺的为 null）', () 
       parts: { crossover_samples: 511, matrix_samples: 0, protection_samples: 511 } }
   })
   assert.equal(parsed.latency?.parts.align_samples, null)
+  assert.equal(parsed.latency?.parts.post_fir_samples, null)
   assert.equal(parsed.latency?.delay_parts, null)
 })
+
+test('T403b：ABI v4 的 post_fir_samples 是加法字段（缺失为 null，出现时读数）', () => {
+  const withFir = parseRouting({
+    cells: [], inputs: [], outputs: [], version: 1,
+    latency: { total_samples: 991, total_ms: 20.6, admission_samples: 2047, budget_samples: 8192,
+      parts: { crossover_samples: 0, matrix_samples: 31, protection_samples: 0, align_samples: 480, user_samples: 0, post_fir_samples: 480 } }
+  })
+  assert.equal(withFir.latency?.total_samples, 991)
+  assert.equal(withFir.latency?.parts.post_fir_samples, 480)
+  const v3 = parseRouting(REAL)
+  assert.equal(v3.latency?.parts.post_fir_samples, null)
+})
+
+
