@@ -149,6 +149,7 @@ pub fn t403_phase_family(policy: PhasePolicy) -> u8 {
     match policy {
         PhasePolicy::Zero => 0,
         PhasePolicy::Budget { .. } => 1,
+        PhasePolicy::MinPhase => 2,
     }
 }
 
@@ -580,6 +581,8 @@ mod tests {
         assert_eq!(outcomes[2].fir.as_ref().unwrap().lane, 7);
         let budget = T403Spec::new(256, [500.0, 8000.0], 64).with_budget(0.5, None);
         assert_eq!(t403_phase_family(budget.phase_policy), 1);
+        let minphase = T403Spec::new(256, [500.0, 8000.0], 64).with_min_phase();
+        assert_eq!(t403_phase_family(minphase.phase_policy), 2);
         // Budget with an impulse should remain accepted; its phase_family must be 1.
         let outcome = design_t403_fir_lane(&T403FirLaneInput {
             lane: 0,
