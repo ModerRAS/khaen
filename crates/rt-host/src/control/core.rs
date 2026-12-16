@@ -21,7 +21,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use khaen_core::plan::PLAN_ABI_MAX;
@@ -297,6 +297,50 @@ pub struct ControlCoreConfig {
     pub rt_purity: Option<Arc<RtPurityState>>,
 }
 
+/// T404 content worker 的 opt-in 配置（进程级，只读一次环境变量）。
+///
+/// 启动 plan 与后续控制面 prepare/commit 必须用同一份配置：启动 plan 走
+/// [`crate::control::core::content_worker_config`]，控制核心的新建也读同一份缓存，
+/// 避免「启动时单线程、运行期 apply 才起 worker」或反过来的半开状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentWorkerConfig {
+    /// 启用的 content helper 数（只允许 0 或 1）。
+    pub workers: usize,
+    /// helper 绑核目标；workers == 0 时恒为 None。
+    pub cpu: Option<u32>,
+}
+
+impl ContentWorkerConfig {
+    /// 读 `KHAEN_CONTENT_WORKERS` / `KHAEN_CONTENT_WORKER_CPU`（只应在进程启动/测试时调一次）。
+    fn from_env() -> Self {
+        let env_value = std::env::var("KHAEN_CONTENT_WORKERS").ok();
+        let mut workers = ControlCore::content_workers_from_value(env_value.as_deref());
+        let cpu_env = std::env::var("KHAEN_CONTENT_WORKER_CPU").ok();
+        let cpu = match ControlCore::content_worker_cpu_from_value(cpu_env.as_deref(), workers) {
+            Ok(cpu) => cpu,
+            Err(message) => {
+                eprintln!("khaen-rt-host: {message}; content workers stay disabled");
+                workers = 0;
+                None
+            }
+        };
+        if workers > 0 {
+            eprintln!(
+                "khaen-rt-host: content_workers=1 opt-in enabled (experimental; worker pinned to CPU {}; PTP/IRQ impact on that core not yet validated)",
+                cpu.unwrap_or(2)
+            );
+        }
+        Self { workers, cpu }
+    }
+}
+
+/// 进程级 content worker 配置：main 在启动 plan 之前初始化一次，控制核心复用同一份。
+pub fn content_worker_config() -> ContentWorkerConfig {
+    *CONTENT_WORKER_CONFIG.get_or_init(ContentWorkerConfig::from_env)
+}
+
+static CONTENT_WORKER_CONFIG: OnceLock<ContentWorkerConfig> = OnceLock::new();
+
 /// prepare 产出的方案草稿：token、编译好的图、方案对象（生效后成为基线/历史）。
 struct DraftPlan {
     /// 确定性 engine_token（版本号 + 文件内容 sha256 前 8 字节）。
@@ -476,25 +520,10 @@ impl ControlCore {
 
     /// 新建控制核心。
     pub fn new(config: ControlCoreConfig) -> Self {
-        // T404 opt-in：只在控制线程读一次；默认/缺省/非法都回 0，不静默改变测试或生产。
-        let env_value = std::env::var("KHAEN_CONTENT_WORKERS").ok();
-        let mut content_workers = Self::content_workers_from_value(env_value.as_deref());
-        let cpu_env = std::env::var("KHAEN_CONTENT_WORKER_CPU").ok();
-        let content_worker_cpu =
-            match Self::content_worker_cpu_from_value(cpu_env.as_deref(), content_workers) {
-                Ok(cpu) => cpu,
-                Err(message) => {
-                    eprintln!("khaen-rt-host: {message}; content workers stay disabled");
-                    content_workers = 0;
-                    None
-                }
-            };
-        if content_workers > 0 {
-            eprintln!(
-                "khaen-rt-host: content_workers=1 opt-in enabled (experimental; worker pinned to CPU {}; PTP/IRQ impact on that core not yet validated)",
-                content_worker_cpu.unwrap_or(2)
-            );
-        }
+        // T404 opt-in：启动 plan 与控制面共用同一份进程级配置（main 已提前初始化）。
+        let content = content_worker_config();
+        let content_workers = content.workers;
+        let content_worker_cpu = content.cpu;
         let initial_plan = config.initial_plan;
         let gate = Arc::new(ReconfigGate::new());
         let reconfigure = config.reconfigure.unwrap_or_else(shared_tracker);

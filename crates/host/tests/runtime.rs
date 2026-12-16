@@ -24,8 +24,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use khaen_core::plan::{
-    ContentSection, CrossoverFilter, CrossoverSection, Fold, MatrixSection, Plan, ProtectionEntry,
-    ProtectionSection, RoutingSection,
+    ContentSection, CrossoverFilter, CrossoverSection, Fold, FoldFilter, FoldFilterKind,
+    FoldFilterMode, MatrixSection, Plan, ProtectionEntry, ProtectionSection, RoutingSection,
 };
 use khaen_host::admission::AdmissionLimits;
 use khaen_host::aes67_input::Aes67InputConfig;
@@ -894,6 +894,43 @@ fn silence_policy_outputs_zeros_until_plan_applied() {
     let block = runtime.run_block().expect("block").to_vec();
     assert_bits(&block, &decoded_all(&[5000, 6000, 7000, 8000]));
     assert_eq!(runtime.status().graph.version, Some(1));
+}
+
+/// 启动 plan 的 worker 入口（T404）：与单线程入口对同一 FIR fold 方案逐位相同。
+#[test]
+fn apply_plan_with_content_worker_matches_single_thread() {
+    let mut plan = identity_plan(2, 4, SAMPLE_RATE);
+    plan.content.as_mut().expect("content").folds[1].filter = Some(FoldFilter {
+        kind: FoldFilterKind::LowCut,
+        mode: FoldFilterMode::Fir,
+        label: 0,
+        hz: 0.0,
+        sections: Vec::new(),
+        taps: vec![1.0],
+    });
+    let bytes = plan.encode();
+    let samples: [i32; 8] = [1000, -2000, 3000, -4000, 5000, -6000, 7000, -8000];
+    let (mut serial, serial_source) = runtime_for(2, 4);
+    let (mut worker, worker_source) = runtime_for(2, 4);
+    serial_source.send(packet(0, 0, &samples));
+    worker_source.send(packet(0, 0, &samples));
+    wait_for_packets(&serial, 1);
+    wait_for_packets(&worker, 1);
+    assert_eq!(
+        serial
+            .apply_plan(&bytes, &AdmissionLimits::default())
+            .expect("apply serial plan"),
+        1
+    );
+    assert_eq!(
+        worker
+            .apply_plan_with_workers(&bytes, &AdmissionLimits::default(), 1, None)
+            .expect("apply worker plan"),
+        1
+    );
+    let serial_out = serial.run_block().expect("serial block").to_vec();
+    let worker_out = worker.run_block().expect("worker block").to_vec();
+    assert_bits(&worker_out, &serial_out);
 }
 
 #[test]

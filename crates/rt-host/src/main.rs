@@ -2724,6 +2724,8 @@ mod app {
 
         // 方案先于设备校验/加载：文件/ABI/准入错误属于不可恢复的配置类错误，必须退出
         // （即使声卡此刻不在位）；设备缺失不影响方案加载与 version/graph_id 语义。
+        // T404：启动 plan 与控制面共用同一份 content worker 配置（默认 0 = 单线程）。
+        let content_workers = crate::control::core::content_worker_config();
         let mut initial_plan: Option<(Plan, u64)> = None;
         if let Some(path) = settings.plan_path.as_deref() {
             let startup = match load_startup_plan(path) {
@@ -2741,7 +2743,18 @@ mod app {
                 "khaen-rt-host: plan preflight ok (graph_id {}, est. latency {} samples)",
                 startup.graph_id, startup.latency_samples
             );
-            match runtime.apply_plan(&startup.bytes, &AdmissionLimits::default()) {
+            if content_workers.workers > 0 {
+                println!(
+                    "khaen-rt-host: startup plan content_workers={} worker_cpu={:?}",
+                    content_workers.workers, content_workers.cpu
+                );
+            }
+            match runtime.apply_plan_with_workers(
+                &startup.bytes,
+                &AdmissionLimits::default(),
+                content_workers.workers,
+                content_workers.cpu,
+            ) {
                 Ok(version) => {
                     // 控制通道的 surface 补丁需要"最近一次已生效方案"作基线：这里按预检结果
                     // 再解码一次（启动期一次性开销；预检已证明能解码）。

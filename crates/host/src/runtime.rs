@@ -3572,9 +3572,30 @@ impl<P: PcmOutput> Runtime<P> {
         bytes: &[u8],
         limits: &AdmissionLimits,
     ) -> Result<PlanDraft, RuntimeError> {
+        self.prepare_plan_with_workers(bytes, limits, 0, None)
+    }
+
+    /// 同 [`Self::prepare_plan`]，但显式指定 content worker 数与绑核目标。
+    ///
+    /// 启动期 `KHAEN_PLAN` 与 rt-host 控制面必须用同一种编译方式：控制面走
+    /// [`compile_plan_draft_with_workers`]，这里给它同样的入口；0/None 保持原单线程。
+    pub fn prepare_plan_with_workers(
+        &mut self,
+        bytes: &[u8],
+        limits: &AdmissionLimits,
+        content_workers: usize,
+        content_worker_cpu: Option<u32>,
+    ) -> Result<PlanDraft, RuntimeError> {
         let plan = Plan::decode(bytes).map_err(RuntimeError::Plan)?;
         let version = self.pending_plan_version();
-        compile_plan_draft(&plan, self.engine.config(), limits, version)
+        compile_plan_draft_with_workers(
+            &plan,
+            self.engine.config(),
+            limits,
+            version,
+            content_workers,
+            content_worker_cpu,
+        )
     }
 
     /// 方案加载第二步：把草稿排入 SlotEngine 的下一块边界，返回将生效的块号。
@@ -4071,7 +4092,19 @@ impl<P: PcmOutput> Runtime<P> {
         bytes: &[u8],
         limits: &AdmissionLimits,
     ) -> Result<u64, RuntimeError> {
-        let draft = self.prepare_plan(bytes, limits)?;
+        self.apply_plan_with_workers(bytes, limits, 0, None)
+    }
+
+    /// 同 [`Self::apply_plan`]，但显式指定 content worker 数与绑核目标。
+    pub fn apply_plan_with_workers(
+        &mut self,
+        bytes: &[u8],
+        limits: &AdmissionLimits,
+        content_workers: usize,
+        content_worker_cpu: Option<u32>,
+    ) -> Result<u64, RuntimeError> {
+        let draft =
+            self.prepare_plan_with_workers(bytes, limits, content_workers, content_worker_cpu)?;
         self.commit_plan(draft)
     }
 
