@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -1408,7 +1409,20 @@ async fn solve_job_is_idempotent_for_the_same_inputs() {
 
     let mut shas = Vec::new();
     for _ in 0..2 {
-        let created = create_solve_job(&server, &solve_body("demo", "front", &curve)).await;
+        let body = solve_body("demo", "front", &curve);
+        let mut created = create_solve_job(&server, &body).await;
+        // 终态 job 先出现在 job 列表、manager 快照随后才清掉 active：CI 慢机上第二次创建
+        // 可能短暂拿到 409 switch_busy。这里等它收敛（不是放宽“同时两个 job”的约束）。
+        for _ in 0..20 {
+            if created.status == 202 {
+                break;
+            }
+            if created.status != 409 || created.json()["error"]["code"] != json!("switch_busy") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            created = create_solve_job(&server, &body).await;
+        }
         assert_eq!(created.status, 202, "{}", created.body_text());
         let job_id = created.json()["job_id"]
             .as_str()
