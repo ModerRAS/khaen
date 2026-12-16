@@ -375,11 +375,30 @@ impl CrossoverStage {
         stride: usize,
         frames: usize,
     ) {
+        let lanes = self.filters.len();
+        self.process_lane_range(0..lanes, input, output, stride, frames);
+    }
+
+    /// 只处理一段连续 lane；各 lane 的 FIR/IIR 状态互相独立。
+    ///
+    /// content 段的 HF 分支 FIR 复用本段内核时按 lane 区间拆分（单线程整段 = 0..lanes，
+    /// worker 只处理自己的 lane）；`input`/`output` 仍是完整 `lanes * stride` 平面，
+    /// 未选中的 lane 不读不写。
+    pub(crate) fn process_lane_range(
+        &mut self,
+        lane_range: std::ops::Range<usize>,
+        input: &[f32],
+        output: &mut [f32],
+        stride: usize,
+        frames: usize,
+    ) {
         // 拷贝出 Copy 的路径标记：循环里 filters 被可变借用，不能同时读 self.path。
         let path = self.path;
-        for (lane, filter) in self.filters.iter_mut().enumerate() {
+        let start = lane_range.start.min(self.filters.len());
+        let end = lane_range.end.min(self.filters.len());
+        for lane in start..end {
             let base = lane * stride;
-            match filter {
+            match &mut self.filters[lane] {
                 None => {
                     output[base..base + frames].copy_from_slice(&input[base..base + frames]);
                 }

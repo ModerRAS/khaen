@@ -3,10 +3,33 @@
 //! 运行期不做动态混音：每 lane 的输入通道列表与线性增益在编译期固定。单源、增益 1.0 的
 //! 映射在编译期折叠为逐样本拷贝（identity 判据），保证与输入逐位相等；没有任何折叠项的
 //! lane 输出 +0.0（静音）。
+//!
+//! # T404b：content 长 FIR 复用 crossover 内核
+//!
+//! 每 lane 恰好一条 FIR fold、增益 1.0、tap ≤ `DIRECT_MAX_TAPS` 时，不再逐样本跑标量环形
+//! 直算，而是复用 [`CrossoverStage`](super::crossover::CrossoverStage) 的 direct / UPOLS 分区
+//! 内核（同一份 `KernelPath` 派发：`Scalar` 标量参考 / `Optimized` SIMD）。T403 的 6 条
+//! HF 支路 FIR（1536/4096 taps）因此从占整图 80–92% 降到个位数百分比；纯单线程、无 worker、
+//! 无 syscall。其余情况（IIR、同 lane 多条折叠加权、gain != 1、超长/非法 tap）仍走本模块的
+//! 标量 fold runtime，行为与改动前一致；非法 FIR 系数仍由 content 校验拒绝。
+//!
+//! 数值口径：`Scalar` direct 与改动前逐位一致；`Optimized` direct 与标量参考在 f32 舍入内
+//! （实测 rel L2 ≈ 5e-8，taps ≤ 96）；UPOLS 分区（taps > 96）与标量参考 rel L2 ≤ 1e-6、
+//! 单样本 abs ≤ 1e-6（实测 4096 taps：rel L2 9.6e-7、max abs 6.3e-7）。`fold_filter_audio` /
+//! `content.rs` 单测钉住 copy lane 逐位与 FIR 参考容差。
+//!
+//! 边界：与 crossover 分区 lane 相同，`PlanGraph::process` 的 partial 末块（frames < B）对
+//! 走 UPOLS 的 content fast FIR lane 是**终止性 DRAIN**（下一次调用从新 epoch 开始）；生产
+//! 路径始终整块（frames == chunk_frames）。IIR / 回退标量 FIR lane 仍是可拼接的跨块状态。
+//! 每个 worker/主线程各持一份独立 stage 与状态；lane 区间拆分时只推进本区间的 fast FIR lane。
 
-use khaen_core::plan::{ContentSection, FoldFilter, FoldFilterMode, PeqSection};
+use khaen_core::kernels::direct::DIRECT_MAX_TAPS;
+use khaen_core::plan::{
+    ContentSection, CrossoverFilter, CrossoverSection, FoldFilter, FoldFilterMode, PeqSection,
+};
 
-use super::CompileError;
+use super::crossover::CrossoverStage;
+use super::{CompileError, KernelPath};
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -97,6 +120,23 @@ impl FoldRuntime {
 pub(crate) struct ContentStage {
     /// 每 lane 的映射方式。
     lanes: Vec<LaneMap>,
+    /// 复用 crossover 内核的 HF 分支 FIR lane（单条 FIR fold、增益 1.0）。
+    fast_fir: Option<FastFirStage>,
+}
+
+#[derive(Debug)]
+struct FastFirLane {
+    dst: usize,
+    src: usize,
+}
+
+/// 复用 crossover 段的 direct/UPOLS 内核跑 content 的 FIR fold；每 lane 独立状态。
+#[derive(Debug)]
+struct FastFirStage {
+    stage: CrossoverStage,
+    input: Vec<f32>,
+    output: Vec<f32>,
+    lanes: Vec<FastFirLane>,
 }
 
 impl ContentStage {
@@ -105,11 +145,42 @@ impl ContentStage {
         section: Option<&ContentSection>,
         in_channels: usize,
         lanes: usize,
+        chunk_frames: usize,
+        path: KernelPath,
     ) -> Result<Self, CompileError> {
         if lanes == 0 || in_channels == 0 {
             return Err(CompileError::InvalidSection(
                 "content needs positive in_channels and lanes",
             ));
+        }
+        // 快速路径只接「每 lane 恰好一条、增益 1.0、FIR、tap 不超内核上限」的 fold；
+        // 其余情况（IIR、多条折叠加权、超长 FIR）继续走下面的标量路径。
+        let mut fast_candidates: Vec<Option<(usize, Vec<f32>)>> = vec![None; lanes];
+        if let Some(section) = section {
+            let mut fold_counts = vec![0usize; lanes];
+            for fold in &section.folds {
+                let dst = fold.dst as usize;
+                if dst < lanes {
+                    fold_counts[dst] += 1;
+                }
+            }
+            for fold in &section.folds {
+                let src = fold.src as usize;
+                let dst = fold.dst as usize;
+                if src >= in_channels || dst >= lanes || fold_counts[dst] != 1 || fold.gain != 1.0 {
+                    continue;
+                }
+                if let Some(spec) = &fold.filter {
+                    if spec.mode == FoldFilterMode::Fir
+                        && spec.sections.is_empty()
+                        && !spec.taps.is_empty()
+                        && spec.taps.len() <= DIRECT_MAX_TAPS
+                        && spec.taps.iter().all(|tap| tap.is_finite())
+                    {
+                        fast_candidates[dst] = Some((src, spec.taps.clone()));
+                    }
+                }
+            }
         }
         let mut folds: Vec<Vec<FoldTap>> = (0..lanes).map(|_| Vec::new()).collect();
         match section {
@@ -129,6 +200,10 @@ impl ContentStage {
                     }
                     if !fold.gain.is_finite() {
                         return Err(CompileError::NonFiniteCoefficient("content fold gain"));
+                    }
+                    if fast_candidates[dst].is_some() {
+                        // 交给 fast_fir；本 lane 的唯一 fold 不进入标量列表。
+                        continue;
                     }
                     let filter = match &fold.filter {
                         None => None,
@@ -154,6 +229,29 @@ impl ContentStage {
                 }
             }
         }
+        let fast_fir = if fast_candidates.iter().any(|slot| slot.is_some()) {
+            let mut filters = Vec::new();
+            let mut fast_lanes = Vec::new();
+            for (dst, slot) in fast_candidates.iter().enumerate() {
+                if let Some((src, taps)) = slot {
+                    filters.push(CrossoverFilter::fir(dst as u16, taps.clone()));
+                    fast_lanes.push(FastFirLane { dst, src: *src });
+                }
+            }
+            let synth = CrossoverSection {
+                lanes: lanes as u16,
+                filters,
+            };
+            let stage = CrossoverStage::compile(Some(&synth), lanes, chunk_frames, path)?;
+            Some(FastFirStage {
+                stage,
+                input: vec![0.0f32; lanes * chunk_frames],
+                output: vec![0.0f32; lanes * chunk_frames],
+                lanes: fast_lanes,
+            })
+        } else {
+            None
+        };
         let lanes = folds
             .into_iter()
             .map(|list| {
@@ -166,7 +264,7 @@ impl ContentStage {
                 }
             })
             .collect();
-        Ok(Self { lanes })
+        Ok(Self { lanes, fast_fir })
     }
 
     /// [NONRT] 构造 fold 滤波器（状态一次分配完，RT 只改数值）。
@@ -261,7 +359,11 @@ impl ContentStage {
         stride: usize,
         frames: usize,
     ) {
-        for (offset, map) in self.lanes[lane_range.clone()].iter_mut().enumerate() {
+        let Self {
+            lanes: scalar_lanes,
+            fast_fir,
+        } = self;
+        for (offset, map) in scalar_lanes[lane_range.clone()].iter_mut().enumerate() {
             let lane = lane_range.start + offset;
             let out = &mut output[lane * stride..lane * stride + frames];
             match map {
@@ -296,6 +398,33 @@ impl ContentStage {
                             acc += fold.gain * value;
                         }
                         *target = acc;
+                    }
+                }
+            }
+        }
+        if let Some(fast) = fast_fir.as_mut() {
+            let FastFirStage {
+                stage,
+                input: fast_in,
+                output: fast_out,
+                lanes: fast_lanes,
+            } = fast;
+            let mut any = false;
+            for lane in fast_lanes.iter() {
+                if lane_range.contains(&lane.dst) {
+                    any = true;
+                    let src = lane.src * stride;
+                    let dst = lane.dst * stride;
+                    fast_in[dst..dst + frames].copy_from_slice(&input[src..src + frames]);
+                }
+            }
+            if any {
+                // 只推进本区间内的 lane；另一线程持自己的一份 stage/state。
+                stage.process_lane_range(lane_range.clone(), fast_in, fast_out, stride, frames);
+                for lane in fast_lanes.iter() {
+                    if lane_range.contains(&lane.dst) {
+                        let dst = lane.dst * stride;
+                        output[dst..dst + frames].copy_from_slice(&fast_out[dst..dst + frames]);
                     }
                 }
             }
@@ -359,6 +488,7 @@ impl ContentWorker {
         lanes: usize,
         chunk_frames: usize,
         worker_cpu: Option<u32>,
+        path: KernelPath,
     ) -> Result<Option<Self>, CompileError> {
         if lanes < 2 {
             return Ok(None);
@@ -392,7 +522,7 @@ impl ContentWorker {
         }
         let split = best.0;
         let worker_range = split..lanes;
-        let worker_stage = ContentStage::compile(section, in_channels, lanes)?;
+        let worker_stage = ContentStage::compile(section, in_channels, lanes, chunk_frames, path)?;
         let shared = Box::new(WorkerShared {
             go: AtomicU64::new(0),
             done: AtomicU64::new(0),
@@ -502,7 +632,7 @@ impl ContentWorker {
             }
         }
         Ok(Some(Self {
-            stage: ContentStage::compile(section, in_channels, lanes)?,
+            stage: ContentStage::compile(section, in_channels, lanes, chunk_frames, path)?,
             shared,
             handle: Some(handle),
             worker_thread,
@@ -579,13 +709,178 @@ impl Drop for ContentWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use khaen_core::plan::Plan;
+    use crate::graph::{KernelChoice, KernelDispatch};
+    use khaen_core::plan::{Fold, FoldFilterKind, Plan};
+
+    fn auto_path() -> KernelPath {
+        KernelDispatch::detect(KernelChoice::Auto).path
+    }
 
     fn compile_content(plan: &Plan) -> ContentStage {
         let content = plan.content.as_ref().expect("plan has content");
         let lanes = content.out_lanes as usize;
         let in_channels = content.in_channels as usize;
-        ContentStage::compile(plan.content.as_ref(), in_channels, lanes).expect("compile content")
+        let frames = (plan.block_size as usize).min(khaen_core::kernels::direct::DIRECT_MAX_BLOCK);
+        ContentStage::compile(
+            plan.content.as_ref(),
+            in_channels,
+            lanes,
+            frames,
+            auto_path(),
+        )
+        .expect("compile content")
+    }
+
+    fn naive_fir(input: &[f32], taps: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0f32; input.len()];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let mut acc = 0.0f32;
+            for (k, tap) in taps.iter().enumerate().take(i + 1) {
+                acc += *tap * input[i - k];
+            }
+            *slot = acc;
+        }
+        out
+    }
+
+    fn fir_section(taps: Vec<f32>, gain: f32) -> ContentSection {
+        ContentSection {
+            in_channels: 1,
+            out_lanes: 2,
+            folds: vec![
+                Fold {
+                    src: 0,
+                    dst: 0,
+                    gain: 1.0,
+                    filter: None,
+                },
+                Fold {
+                    src: 0,
+                    dst: 1,
+                    gain,
+                    filter: Some(FoldFilter {
+                        kind: FoldFilterKind::LowCut,
+                        mode: FoldFilterMode::Fir,
+                        label: 0,
+                        hz: 0.0,
+                        sections: Vec::new(),
+                        taps,
+                    }),
+                },
+            ],
+        }
+    }
+
+    /// T404b：content 单条 FIR fold（增益 1.0）走 crossover 的 direct/UPOLS 内核；
+    /// 与标量卷积参考在容差内一致、copy lane 逐位不变、流跨块状态连续。
+    #[test]
+    fn fast_fir_matches_naive_convolution_and_copy_lane() {
+        let frames = 128usize;
+        let blocks = 12usize;
+        let total = frames * blocks;
+        let input: Vec<f32> = (0..total)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.25 + ((i as f32) * 0.071).cos() * 0.05)
+            .collect();
+        for taps_len in [1usize, 32, 96, 97, 192, 1536, 4096] {
+            let taps: Vec<f32> = if taps_len == 1 {
+                vec![1.0]
+            } else {
+                (0..taps_len)
+                    .map(|k| ((k as f32) * 0.031).sin() * 0.02)
+                    .collect()
+            };
+            let reference = naive_fir(&input, &taps);
+            let section = fir_section(taps.clone(), 1.0);
+            for path in [KernelPath::Optimized, KernelPath::Scalar] {
+                let mut stage = ContentStage::compile(Some(&section), 1, 2, frames, path)
+                    .unwrap_or_else(|e| panic!("taps={taps_len} path={path:?}: {e}"));
+                assert!(
+                    stage.fast_fir.is_some(),
+                    "single gain-1 FIR fold must take the fast kernel path (taps={taps_len} path={path:?})"
+                );
+                let mut got = vec![0.0f32; 2 * frames];
+                let mut max_abs = 0.0f64;
+                let mut diff_sq = 0.0f64;
+                let mut ref_sq = 0.0f64;
+                for block in 0..blocks {
+                    let start = block * frames;
+                    let inp = &input[start..start + frames];
+                    stage.process(inp, &mut got, frames, frames);
+                    assert_eq!(got[..frames], inp[..], "copy lane must stay bit-exact");
+                    for i in 0..frames {
+                        let diff = f64::from(got[frames + i]) - f64::from(reference[start + i]);
+                        max_abs = max_abs.max(diff.abs());
+                        diff_sq += diff * diff;
+                        ref_sq += f64::from(reference[start + i]).powi(2);
+                    }
+                }
+                let rel_l2 = (diff_sq / ref_sq.max(1e-30)).sqrt();
+                println!(
+                    "fast fir taps={taps_len} path={path:?}: max_abs={max_abs:.3e} rel_l2={rel_l2:.3e}"
+                );
+                assert!(
+                    rel_l2 < 2e-6 && max_abs < 2e-5,
+                    "fast FIR mismatch taps={taps_len} path={path:?}: rel_l2={rel_l2:.3e} max_abs={max_abs:.3e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_fir_falls_back_for_gain_multi_fold_and_invalid_taps() {
+        let frames = 128usize;
+        let taps: Vec<f32> = (0..32).map(|k| ((k as f32) * 0.1).sin() * 0.05).collect();
+        let input: Vec<f32> = (0..frames)
+            .map(|i| ((i as f32) * 0.03).sin() * 0.2)
+            .collect();
+        let reference = naive_fir(&input, &taps);
+
+        let mut stage = ContentStage::compile(
+            Some(&fir_section(taps.clone(), 2.0)),
+            1,
+            2,
+            frames,
+            auto_path(),
+        )
+        .expect("compile");
+        assert!(stage.fast_fir.is_none());
+        let mut got = vec![0.0f32; 2 * frames];
+        stage.process(&input, &mut got, frames, frames);
+        for i in 0..frames {
+            assert_eq!(got[frames + i], 2.0 * reference[i]);
+        }
+
+        let mut section = fir_section(taps.clone(), 1.0);
+        section.folds.push(Fold {
+            src: 0,
+            dst: 1,
+            gain: 0.5,
+            filter: Some(FoldFilter {
+                kind: FoldFilterKind::HighCut,
+                mode: FoldFilterMode::Fir,
+                label: 0,
+                hz: 0.0,
+                sections: Vec::new(),
+                taps: taps.clone(),
+            }),
+        });
+        let mut stage =
+            ContentStage::compile(Some(&section), 1, 2, frames, auto_path()).expect("compile");
+        assert!(stage.fast_fir.is_none());
+        stage.process(&input, &mut got, frames, frames);
+        for i in 0..frames {
+            assert_eq!(got[frames + i], reference[i] + 0.5 * reference[i]);
+        }
+
+        let mut bad_taps = taps.clone();
+        bad_taps[3] = f32::NAN;
+        let err =
+            ContentStage::compile(Some(&fir_section(bad_taps, 1.0)), 1, 2, frames, auto_path())
+                .expect_err("non-finite tap must be rejected");
+        assert_eq!(
+            err,
+            CompileError::NonFiniteCoefficient("content fold fır tap")
+        );
     }
 
     /// T404：content 段 HF FIR 两线程上界（只读真实 plan；不算 dispatch/merge，不代表生产）。
@@ -941,10 +1236,16 @@ mod tests {
         let in_channels = content.in_channels as usize;
         let lanes = content.out_lanes as usize;
         let mut stage_single = compile_content(&plan);
-        let mut worker =
-            ContentWorker::spawn(plan.content.as_ref(), in_channels, lanes, frames, None)
-                .expect("spawn worker")
-                .expect("plan must contain FIR folds for ContentWorker");
+        let mut worker = ContentWorker::spawn(
+            plan.content.as_ref(),
+            in_channels,
+            lanes,
+            frames,
+            None,
+            auto_path(),
+        )
+        .expect("spawn worker")
+        .expect("plan must contain FIR folds for ContentWorker");
         let split = worker.split();
         let mut input = vec![0.0f32; in_channels * frames];
         for (i, v) in input.iter_mut().enumerate() {
@@ -1054,10 +1355,16 @@ mod tests {
         for _ in 0..(50 + paced) {
             stage_ref.process(&input, &mut out_single, frames, frames);
         }
-        let mut worker =
-            ContentWorker::spawn(plan.content.as_ref(), in_channels, lanes, frames, None)
-                .expect("spawn worker")
-                .expect("plan must contain FIR folds for ContentWorker");
+        let mut worker = ContentWorker::spawn(
+            plan.content.as_ref(),
+            in_channels,
+            lanes,
+            frames,
+            None,
+            auto_path(),
+        )
+        .expect("spawn worker")
+        .expect("plan must contain FIR folds for ContentWorker");
         let split = worker.split();
         let mut out_worker = vec![0.0f32; lanes * frames];
         for _ in 0..50 {

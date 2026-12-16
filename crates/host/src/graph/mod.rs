@@ -28,11 +28,12 @@
 //! 块内按不超过 `khaen_core::kernels::direct::DIRECT_MAX_BLOCK` 帧的子块推进；direct 内核与
 //! 各段状态都满足块长无关，因此同一图在任意块长切分下输出逐位一致。
 //!
-//! 例外是 crossover 段的分区 lane：UPOLS 的 partial 块是**终止性 DRAIN**（内核契约）。生产
-//! 路径（`BlockEngine` 固定块长）与"每次调用帧数是子块帧数整数倍"的调用都只产生 full-B 块，
-//! 此时 block-length 不变性成立；若公开的 `PlanGraph::process` 收到非整块末块，分区 lane 的
-//! 输出在该块仍是正确的（valid_frames 内），但之后从新 epoch（零历史）开始，与 direct lane
-//! 可拼接 partial 的语义不同。差异与理由见 `graph::crossover` 模块文档。
+//! 例外是走 UPOLS 分区内核的 lane（crossover 段，以及 T404b 起复用同一内核的 content
+//! 长 FIR fold）：UPOLS 的 partial 块是**终止性 DRAIN**（内核契约）。生产
+//! 路径（`BlockEngine` 固定块长）与"每次调用帧数是子块帧数整数倍"的调用都只产生 full-B 块；
+//! 若公开的 `PlanGraph::process` 收到非整块末块，分区 lane 的 valid_frames 内输出仍是正确的，
+//! 但之后从新 epoch（零历史）开始，与 direct lane 可拼接 partial 的语义不同。差异与理由见
+//! `graph::crossover` 与 `graph::content` 模块文档。
 //!
 //! # identity 判据
 //!
@@ -552,8 +553,13 @@ impl PlanGraph {
         let chunk_frames = config.block_frames.min(DIRECT_MAX_BLOCK);
         // 卷积内核派发：探测 + 解析一次，编译期固定（运行期不再探测/切换）。
         let kernel = KernelDispatch::detect(kernel_choice);
-        let content =
-            ContentStage::compile(plan.content.as_ref(), in_channels, lanes_after_content)?;
+        let content = ContentStage::compile(
+            plan.content.as_ref(),
+            in_channels,
+            lanes_after_content,
+            chunk_frames,
+            kernel.path,
+        )?;
         let content_worker = if content_workers > 0 {
             ContentWorker::spawn(
                 plan.content.as_ref(),
@@ -561,6 +567,7 @@ impl PlanGraph {
                 lanes_after_content,
                 chunk_frames,
                 content_worker_cpu,
+                kernel.path,
             )?
         } else {
             None
