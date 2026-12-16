@@ -56,6 +56,8 @@ struct Args {
     hf_t403_multi_align: bool,
     hf_t403_robust: bool,
     hf_t403_profile: T403QualityProfile,
+    hf_t403_band_lo: Option<f64>,
+    hf_t403_low_cap_db: Option<f64>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -75,6 +77,8 @@ fn parse_args() -> Result<Args> {
         hf_t403_multi_align: false,
         hf_t403_robust: false,
         hf_t403_profile: T403QualityProfile::High,
+        hf_t403_band_lo: None,
+        hf_t403_low_cap_db: None,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -143,8 +147,24 @@ fn parse_args() -> Result<Args> {
                 a.hf_t403 = true;
                 a.hf_t403_robust = true;
             }
+            "--hf-t403-band-lo" => {
+                a.hf_t403 = true;
+                let v: f64 = next(&mut i)?.parse()?;
+                if !v.is_finite() || v <= 0.0 || v >= 20000.0 {
+                    bail!("--hf-t403-band-lo 必须在 (0, 20000) 内");
+                }
+                a.hf_t403_band_lo = Some(v);
+            }
+            "--hf-t403-low-cap-db" => {
+                a.hf_t403 = true;
+                let v: f64 = next(&mut i)?.parse()?;
+                if !v.is_finite() || v <= 0.0 {
+                    bail!("--hf-t403-low-cap-db 必须 > 0");
+                }
+                a.hf_t403_low_cap_db = Some(v);
+            }
             "-h" | "--help" => {
-                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 0,1,2,3,4,5,6] [--block-size N] [--hf-t403] [--hf-t403-profile low|standard|high] [--hf-t403-multi] [--hf-t403-multi-align] [--hf-t403-robust]");
+                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 0,1,2,3,4,5,6] [--block-size N] [--hf-t403] [--hf-t403-profile low|standard|high] [--hf-t403-multi] [--hf-t403-multi-align] [--hf-t403-robust] [--hf-t403-band-lo Hz] [--hf-t403-low-cap-db dB]");
                 std::process::exit(0);
             }
             other => bail!("未知参数 {other}"),
@@ -379,7 +399,13 @@ fn main() -> Result<()> {
             t403_opts.spec.smooth_oct = 0.1;
             t403_opts.spec.eval_smooth_oct = 0.1;
             // 交越区 250–500 Hz 也要由 HF 支路补齐（与联合 HF 同口径）。
-            t403_opts.spec.band_hz = [150.0, 20_000.0];
+            // 默认 200 Hz：实测 150 Hz 起点 LF 全系统最大偏差 4.48 dB，200 Hz 降到 1.21 dB，
+            // 同时 Full/HF 仍约 −13.9/−13.87 dB；250 Hz 起点会让交越 150–250 变差（9.99 dB）。
+            t403_opts.spec.band_hz = [args.hf_t403_band_lo.unwrap_or(200.0), 20_000.0];
+            if let Some(cap_db) = args.hf_t403_low_cap_db {
+                // 只约束交越低频段的绝对增益，压住 HF 支路向 LF 区的泄漏。
+                t403_opts.spec.band_cap = Some((t403_opts.spec.band_hz[0], 500.0, cap_db));
+            }
             // 低频交越区目标需要比 1 kHz 低很多才能压住 HF 泄漏；联合 HF 无 18 dB 衰减上限。
             t403_opts.spec.cut_db = 48.0;
             let (lane_targets, lane_scales) = robust_hf_target_points(
