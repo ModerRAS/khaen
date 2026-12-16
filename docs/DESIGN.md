@@ -42,8 +42,13 @@
 不得早于声明值，允许更晚（T403 实测 budget +1..2、低频/超低 +68..123）。准入/图延迟预算按
 `max(声明, 各 lane 峰)` = worst-lane 峰位计；`PlanGraph::estimated_latency_samples()` 报 matrix + post_fir。
 
-**边界**：ABI v4 目前只落到 core / plan-builder / admission / host 图与测试；daemon 的 model v2、
-编译/合并 apply/求解接线、设备验证均未接（待 T403 语义路线拍板）。引擎支持 v4 不等于生产启用 v4。
+**边界（2026-12-16 更新）**：ABI v4 已落到 core / plan-builder / admission / host 图，并接到
+daemon 的 model 编译（`eb5ee55`，仅当传入 `CompileConfig.post_fir`）、prepare 前 ABI 版本门（`9f1810b`）、
+校准产物可选 `fir_lanes` → 编译/合并 apply/启动重放/GET 延迟（`57c87d8`）；FIR 产出方的拼装桥
+`attach_fir_lanes_to_artifact` 已加（真实 22-lane 工程离线验证见 T403b real-artifact 报告）。
+**未接**：model v2（未采用，走校准产物加法字段）、求解 job 内调用 `t403` 设计并生成 `fir_lanes`、
+WebUI 的 FIR 显示、设备加载 v4/声学验证。生产默认仍 v3（无 `fir_lanes` 的产物不产出 v4）；待 T403
+语义路线拍板。引擎支持 v4 不等于生产启用 v4。
 
 **违背信号**：v4 文件被旧 rt-host 接受并照跑（忽略 FIR）；准入/图用 `(taps−1)/2` 报 post_fir 延迟；
 无 post_fir 的 v3 方案字节或 graph_id 变化；daemon 在未拍板前默认产出 v4。

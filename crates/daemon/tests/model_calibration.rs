@@ -17,7 +17,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use khaen_daemon::model::calibration::{live_config_fingerprint, CalibrationStore};
-use khaen_daemon::model::{Model, MODEL_SCHEMA};
+use khaen_daemon::model::{Cell, ContentChannel, Model, MODEL_SCHEMA};
 use support::host_link_fake::{channels_status_document, rt_status_document, FakeTransport};
 use support::TempStateDir;
 
@@ -534,5 +534,352 @@ async fn calibration_apply_with_fir_lanes_is_refused_before_prepare_on_old_rt_ho
     assert!(
         !CalibrationStore::new(dir.path()).path().exists(),
         "the FIR artifact must not be persisted when prepare is refused"
+    );
+}
+
+/// T403 `t403_design --coeffs` 的 CSV 解析（`n,coeff`，跳过表头；与 plan-builder 示例同口径）。
+fn parse_fir_coeff_csv(text: &str) -> Vec<f32> {
+    let mut coeffs: Vec<f32> = Vec::new();
+    for (line_index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split(',');
+        let Some(n) = parts.next() else { continue };
+        let Ok(n) = n.trim().parse::<usize>() else {
+            assert_eq!(
+                line_index, 0,
+                "only the header may be non-numeric: {line:?}"
+            );
+            continue;
+        };
+        let value: f32 = parts
+            .next()
+            .unwrap_or_else(|| panic!("missing coefficient at line {}", line_index + 1))
+            .trim()
+            .parse()
+            .unwrap_or_else(|error| panic!("bad coefficient at line {}: {error}", line_index + 1));
+        assert_eq!(n, coeffs.len(), "coefficient indices must be contiguous");
+        coeffs.push(value);
+    }
+    assert!(!coeffs.is_empty(), "empty coefficient CSV");
+    coeffs
+}
+
+/// 真实 T403 工程的离线端到端（默认不跑；不依赖仓库内 fixture）：
+///
+/// `KHAEN_T403_SOLUTION=<projects/full-1215-1004/solution/solution.json>`
+/// `KHAEN_T403_FIR="0=<coeff_ch0.csv>;2=<coeff_ch2.csv>;5=<coeff_ch5.csv>"`
+/// 可选 `KHAEN_T403_LANES`（默认 22）、`KHAEN_T403_LATENCY`（默认 480）。
+///
+/// 用真实 solution.json（58 段 PEQ）+ 真实 T403 系数（3 条 FIR + 19 条 δ@D）拼出产物，
+/// 经 daemon 的合并 apply 编译成 ABI v4 plan，逐项核对 22 lane 覆盖/峰位/延迟/落盘/GET。
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "real-data T403 replay: set KHAEN_T403_SOLUTION and KHAEN_T403_FIR to local project files"]
+async fn real_t403_project_artifact_with_fir_lanes_compiles_to_22_lane_abi_v4() {
+    use khaen_daemon::calibration::model_artifact::{
+        artifact_from_solution, attach_fir_lanes_to_artifact, ArtifactContext, FirLaneDesign,
+    };
+    let solution_path = std::env::var("KHAEN_T403_SOLUTION")
+        .expect("set KHAEN_T403_SOLUTION to projects/<id>/solution/solution.json");
+    let fir_spec = std::env::var("KHAEN_T403_FIR")
+        .expect("set KHAEN_T403_FIR to lane=csv pairs separated by ';'");
+    let lanes: u16 = std::env::var("KHAEN_T403_LANES")
+        .ok()
+        .map(|value| value.parse().expect("KHAEN_T403_LANES is an integer"))
+        .unwrap_or(22);
+    let latency: u32 = std::env::var("KHAEN_T403_LATENCY")
+        .ok()
+        .map(|value| value.parse().expect("KHAEN_T403_LATENCY is an integer"))
+        .unwrap_or(480);
+    let mut designs: Vec<FirLaneDesign> = Vec::new();
+    for item in fir_spec
+        .split(';')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+    {
+        let (lane, path) = item
+            .split_once('=')
+            .unwrap_or_else(|| panic!("KHAEN_T403_FIR item must be lane=path: {item:?}"));
+        let lane: u16 = lane.trim().parse().expect("FIR lane is an integer");
+        let text = std::fs::read_to_string(path.trim())
+            .unwrap_or_else(|error| panic!("read {path}: {error}"));
+        designs.push(FirLaneDesign {
+            lane,
+            phase_family: 0,
+            coeffs: parse_fir_coeff_csv(&text),
+        });
+    }
+    assert!(
+        !designs.is_empty(),
+        "KHAEN_T403_FIR must name at least one lane"
+    );
+
+    let dir = TempStateDir::new("model-cal-t403-real");
+    let mut model = Model::empty(lanes);
+    model.schema = MODEL_SCHEMA.to_string();
+    // 真实基线的形状：22 个内容声道 → 22×22 恒等矩阵 → 22 lane 全部接 DAC 0..21。
+    // 临时状态目录没有 AES67 settings 文件，运行时流表回落到单条 "bus"（22 槽）；
+    // 这里按该槽位写 22 条 content 与 22 个对角连接，保证 plan 真正把 22 lane 接到 DAC。
+    for index in 0..lanes {
+        let id = format!("s:bus/{index}");
+        model.content.push(ContentChannel {
+            id: id.clone(),
+            label: format!("CH{index}"),
+            stream_id: "bus".to_string(),
+            channel_in_stream: index,
+            orphaned: false,
+        });
+        model.cells.push(Cell {
+            in_channel: id,
+            out_channel: format!("motu:{index}"),
+            gain_db: 0.0,
+            connected: true,
+            last_connected_gain_db: None,
+            connected_at_version: None,
+            filter: None,
+        });
+    }
+    std::fs::write(
+        dir.path().join("model.json"),
+        serde_json::to_vec_pretty(&model).expect("encode model"),
+    )
+    .expect("write model.json");
+    let fingerprint = live_config_fingerprint(&model);
+    let solution_bytes = std::fs::read(&solution_path)
+        .unwrap_or_else(|error| panic!("read {solution_path}: {error}"));
+    let context = ArtifactContext {
+        config_fingerprint: fingerprint.clone(),
+        sample_rate: 48_000,
+        lanes,
+        session_id: "cal-t403-real-offline".to_string(),
+    };
+    let base = artifact_from_solution(&solution_bytes, &context, Some("full-1215-1004"))
+        .expect("the real T403 solution converts into an artifact");
+    let bytes = attach_fir_lanes_to_artifact(&base.bytes, lanes, latency, &designs)
+        .expect("real T403 FIR lanes attach to the artifact");
+    let parsed = khaen_daemon::model::calibration::CalibrationArtifact::parse(&bytes)
+        .expect("assembled artifact parses");
+    assert_eq!(parsed.modal_eq.channels.len(), 7, "7 solved channels");
+    assert_eq!(parsed.modal_band_count(), base.bands, "bands preserved");
+    let fir_section = parsed.fir_lanes.as_ref().expect("fir_lanes present");
+    assert_eq!(fir_section.lanes, lanes);
+    assert_eq!(fir_section.latency_samples, latency);
+    assert_eq!(fir_section.entries.len(), usize::from(lanes));
+    let designed_lanes: Vec<u16> = designs.iter().map(|design| design.lane).collect();
+    for design in &designs {
+        let entry = &fir_section.entries[usize::from(design.lane)];
+        assert_eq!(
+            entry.coeffs, design.coeffs,
+            "lane {} coeffs round-trip",
+            design.lane
+        );
+        assert_eq!(
+            entry.peak_index(),
+            latency as usize,
+            "lane {} peaks at D",
+            design.lane
+        );
+    }
+    for lane in 0..lanes {
+        if designed_lanes.contains(&lane) {
+            continue;
+        }
+        let entry = &fir_section.entries[usize::from(lane)];
+        assert_eq!(entry.phase_family, 0, "lane {lane}");
+        assert_eq!(
+            entry.coeffs.len(),
+            latency as usize + 1,
+            "lane {lane} delta taps"
+        );
+        assert_eq!(
+            entry.coeffs[latency as usize], 1.0,
+            "lane {lane} delta at D"
+        );
+    }
+
+    let mut runtime_channels = channels_status(u64::from(lanes), u64::from(lanes));
+    // aes67_channels 决定运行期流宽：与 22 个内容声道一致（否则流表回落的 bus 只有 2 槽）。
+    runtime_channels["current"]["aes67_channels"] = json!(u64::from(lanes));
+    runtime_channels["current"]["aes67_map"] = json!((0..lanes).collect::<Vec<_>>());
+    let fake = FakeTransport::with_rt_status_and_channels(rt_status_document(), runtime_channels);
+    let link = support::injected_link(Arc::clone(&fake));
+    let mut server = support::spawn_at_with_link(dir.path(), link, None).await;
+    server.sign_in().await;
+    let applied = khaen_daemon::model::apply_calibration_artifact(&server.state, &bytes)
+        .expect("the real T403 artifact applies through the merged apply path");
+    assert_eq!(applied.model.dac_channels, lanes);
+    assert_eq!(
+        applied.latency["parts"]["post_fir_samples"],
+        json!(latency),
+        "{}",
+        applied.latency
+    );
+    assert_eq!(
+        applied.latency["total_samples"],
+        json!(latency),
+        "{}",
+        applied.latency
+    );
+    assert_eq!(
+        applied.latency["admission_samples"],
+        json!(latency),
+        "{}",
+        applied.latency
+    );
+    assert_eq!(
+        std::fs::read(CalibrationStore::new(dir.path()).path()).expect("artifact persisted"),
+        bytes
+    );
+    // 最终下发的 plan 必须是 ABI v4、22 lane，且每 lane 的 FIR 系数与产物一致。
+    let calls = fake.calls();
+    let prepare = calls
+        .iter()
+        .find(|call| call["op"] == json!("prepare"))
+        .expect("prepare forwarded");
+    let plan_path = prepare["plan_path"].as_str().expect("plan_path");
+    let plan_bytes = std::fs::read(plan_path).expect("compiled plan file");
+    assert_eq!(
+        u16::from_le_bytes([plan_bytes[8], plan_bytes[9]]),
+        4,
+        "a plan with post_fir must be ABI v4"
+    );
+    let plan = khaen_core::plan::Plan::decode(&plan_bytes).expect("v4 plan decodes");
+    // 22 条 content fold + 22×22 矩阵把 22 个输入 lane 一一接到 DAC 0..21（真实基线形状）。
+    let folds = plan
+        .content
+        .as_ref()
+        .map(|content| content.folds.clone())
+        .unwrap_or_default();
+    assert_eq!(folds.len(), usize::from(lanes), "22 content folds");
+    // 格子/通道按字符串 id 规范排序（motu:10 在 motu:2 前），所以按 (src,dst) 排序后比恒等。
+    let mut fold_pairs: Vec<(u16, u16)> = folds.iter().map(|fold| (fold.src, fold.dst)).collect();
+    fold_pairs.sort_unstable();
+    assert_eq!(
+        fold_pairs,
+        (0..lanes).map(|lane| (lane, lane)).collect::<Vec<_>>(),
+        "folds must map input slot i -> lane i"
+    );
+    for fold in &folds {
+        assert!((fold.gain - 1.0).abs() < 1e-6, "fold gain must be unity");
+    }
+    let routes = plan
+        .routing
+        .as_ref()
+        .map(|routing| routing.routes.clone())
+        .unwrap_or_default();
+    assert_eq!(
+        routes,
+        (0..lanes).map(|lane| (lane, lane)).collect::<Vec<_>>(),
+        "routing must be the 22 lane -> DAC identity"
+    );
+    let matrix_lanes = plan
+        .matrix
+        .as_ref()
+        .map(|matrix| matrix.rows as usize)
+        .unwrap_or(0);
+    assert_eq!(matrix_lanes, usize::from(lanes), "matrix rows = lanes");
+    let plan_fir = plan.post_fir.as_ref().expect("post_fir in plan");
+    assert_eq!(plan_fir.lanes, lanes);
+    assert_eq!(plan_fir.entries.len(), usize::from(lanes));
+    for lane in 0..lanes {
+        let entry = &plan_fir.entries[usize::from(lane)];
+        assert_eq!(entry.lane, lane);
+        assert_eq!(
+            entry.peak_index(),
+            latency as usize,
+            "plan lane {lane} peak"
+        );
+        assert_eq!(
+            entry.coeffs,
+            fir_section.entries[usize::from(lane)].coeffs,
+            "plan lane {lane} coefficients differ from the artifact"
+        );
+    }
+    let plan_peq_bands: usize = plan
+        .protection
+        .as_ref()
+        .map(|protection| protection.entries.iter().map(|entry| entry.peq.len()).sum())
+        .unwrap_or(0);
+    assert_eq!(
+        plan_peq_bands, base.bands,
+        "the real modal EQ bands reached the plan"
+    );
+
+    // 不靠 fake transport 的“假成功”：用 host 自己的准入与图编译再验一遍。
+    let limits = khaen_host::admission::AdmissionLimits::default();
+    let admission = khaen_host::admission::admit(&plan, &limits);
+    assert!(
+        admission.accepted,
+        "the compiled v4 plan must pass admission: {}",
+        admission.summary()
+    );
+    assert_eq!(
+        admission.budget.latency_samples,
+        u64::from(latency),
+        "admission latency must include the worst post_fir peak"
+    );
+    let engine_config = khaen_host::engine::EngineConfig {
+        block_frames: plan.block_size as usize,
+        sample_rate: plan.sample_rate,
+        input_channels: plan
+            .content
+            .as_ref()
+            .map_or(matrix_lanes, |content| content.in_channels as usize),
+        output_channels: plan
+            .routing
+            .as_ref()
+            .map_or(matrix_lanes, |routing| routing.dac_channels as usize),
+    };
+    let graph = khaen_host::graph::PlanGraph::compile(&plan, &engine_config, &limits)
+        .expect("the engine's own graph compiler accepts the plan");
+    assert_eq!(
+        graph.estimated_latency_samples(),
+        u64::from(latency),
+        "graph latency must report post_fir (matrix latency is 0 in this 1-tap topology)"
+    );
+
+    // 可选：把真实输入生成的产物/plan 落到证据目录，交给 plan_admit/plan_probe 独立复核。
+    if let Ok(out_dir) = std::env::var("KHAEN_T403_OUT") {
+        let out_dir = std::path::PathBuf::from(out_dir);
+        std::fs::create_dir_all(&out_dir).expect("create KHAEN_T403_OUT");
+        std::fs::write(out_dir.join("artifact.json"), &bytes).expect("write artifact evidence");
+        std::fs::write(out_dir.join("plan.bin"), &plan_bytes).expect("write plan evidence");
+        std::fs::write(
+            out_dir.join("apply_summary.json"),
+            serde_json::to_vec_pretty(&json!({
+                "solution_sha256": base.solution_sha256,
+                "artifact_sha256": khaen_host::sha256_hex(&bytes),
+                "artifact_bytes": bytes.len(),
+                "plan_sha256": khaen_host::sha256_hex(&plan_bytes),
+                "plan_bytes": plan_bytes.len(),
+                "model_dac_channels": applied.model.dac_channels,
+                "model_version": applied.model.version,
+                "config_fingerprint": fingerprint,
+                "lanes": lanes,
+                "latency_samples": latency,
+                "designed_fir_lanes": designs.iter().map(|design| design.lane).collect::<Vec<_>>(),
+                "modal_eq_channels": base.lanes,
+                "modal_eq_bands": base.bands,
+                "plan_modal_eq_bands": plan_peq_bands,
+                "admission_accepted": admission.accepted,
+                "admission_latency_samples": admission.budget.latency_samples,
+                "graph_estimated_latency_samples": graph.estimated_latency_samples(),
+                "apply_latency": applied.latency,
+            }))
+            .expect("encode apply summary"),
+        )
+        .expect("write apply summary evidence");
+    }
+
+    // GET /api/routing 与写路径同口径。
+    let response = support::request(&server, "GET", "/api/routing").await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let routing = response.json();
+    assert_eq!(
+        routing["latency"]["parts"]["post_fir_samples"],
+        json!(latency),
+        "GET /api/routing latency: {routing}"
     );
 }

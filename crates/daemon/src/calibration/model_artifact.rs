@@ -92,6 +92,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use khaen_core::plan::MAX_POST_FIR_TAPS;
 use serde_json::{json, Map, Value};
 
 use crate::calibration::measure_job::PROJECTS_DIR;
@@ -153,6 +154,8 @@ pub mod code {
     pub const BAD_REQUEST: &str = "bad_request";
     /// 这个 job 不是求解 job（没有 solution.json 可读）。
     pub const JOB_NOT_SOLVE: &str = "calibration_job_not_solve";
+    /// T403b：`attach_fir_lanes_to_artifact` 的 FIR 输入非法（lane 越界/重复、taps/D/phase 超限、非有限系数）。
+    pub const INVALID_FIR_LANES: &str = "invalid_fir_lanes";
 }
 
 // ---------------------------------------------------------------------------
@@ -887,6 +890,185 @@ pub fn prepare_from_solution(
         sample_rate: runtime.sample_rate,
         runtime_source: runtime.source,
     })
+}
+
+// ---------------------------------------------------------------------------
+// T403b：给既有产物附加 fir_lanes（求解侧 FIR 设计 → daemon apply 的桥）
+// ---------------------------------------------------------------------------
+
+/// 一条已设计的每 lane FIR（T403 设计核的输出，f32 量化后的系数）。
+///
+/// 没出现在 `designs` 里的 lane 由 [`attach_fir_lanes_to_artifact`] 写成纯延迟 δ@D
+/// （`taps = D+1, coeff[D] = 1.0`）；哪些 lane 通过质量门由产出方决定，本层不重跑门。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FirLaneDesign {
+    /// 矩阵输出 lane 下标（0..lanes）。
+    pub lane: u16,
+    /// 相位族（0=zero/linear、1=budget/mixed、2=minimum、3=other）。
+    pub phase_family: u8,
+    /// 该 lane 的 FIR 系数（f32；长度 1..=4096）。
+    pub coeffs: Vec<f32>,
+}
+
+/// 给一份已有的 `khaen-delay-proposal/v1` 产物附加 `fir_lanes` 段（T403b）。
+///
+/// 这是 **FIR 产出方（求解/离线设计）与 daemon 消费侧之间的唯一拼装点**：
+/// - 产物其余字段（`modal_eq`/`delay`/指纹/采样率/notes）原样保留，只加 `fir_lanes`；
+/// - `lanes` 必须等于矩阵 lane 数（真实 T403 基线是 22，不是已校准通道数 7）；
+/// - 给 `designs` 的 lane 用其 f32 系数与 `phase_family`；其余 lane 写纯延迟
+///   δ@D（`taps = D+1, coeff[D] = 1.0`，`phase_family = 0`），保证覆盖每条 lane；
+/// - 每 lane 都写 `coeff_sha256`（ABI 顺序 f32 little-endian 字节的 SHA-256）；
+/// - 写完后**用 daemon 自己的解析器再读一遍**，任何 lane/taps/phase/峰早于 D/指纹形状
+///   问题都在这里暴露（fail-closed），不会产出 daemon 读不懂的半成品；
+/// - 已有 `fir_lanes` 的产物拒绝覆盖（避免静默换掉上一次设计的 FIR）。
+///
+/// 为什么需要它：`artifact_from_solution` 只把 PEQ 解转成产物（T403 之前）；T403 设计核
+/// 产出的是 f32 系数，直接手写 JSON 很容易把 lane 数（7 vs 22）或 δ@D 形状写错。
+pub fn attach_fir_lanes_to_artifact(
+    artifact_bytes: &[u8],
+    lanes: u16,
+    latency_samples: u32,
+    designs: &[FirLaneDesign],
+) -> Result<Vec<u8>, ConversionError> {
+    let fir_error = |message: String| ConversionError::new(code::INVALID_FIR_LANES, message);
+    // 先确认底稿本身是 daemon 读得懂的产物（status/指纹/delay 形状合法）。
+    CalibrationArtifact::parse(artifact_bytes).map_err(|problem| {
+        ConversionError::new(
+            code::INVALID_ARTIFACT,
+            format!("cannot attach fir_lanes: the base artifact is not valid: {problem}"),
+        )
+    })?;
+    if lanes == 0 {
+        return Err(fir_error(
+            "lanes must be >= 1: a post_fir section needs one entry per matrix lane".to_string(),
+        ));
+    }
+    if latency_samples as usize >= MAX_POST_FIR_TAPS as usize {
+        return Err(fir_error(format!(
+            "latency_samples {latency_samples} is too large: delta@D needs D+1 <= {MAX_POST_FIR_TAPS} taps"
+        )));
+    }
+    let mut selected: std::collections::BTreeMap<u16, &FirLaneDesign> =
+        std::collections::BTreeMap::new();
+    for design in designs {
+        if design.lane >= lanes {
+            return Err(fir_error(format!(
+                "lane {} is outside the {lanes} lane(s) of this artifact",
+                design.lane
+            )));
+        }
+        if design.phase_family > 3 {
+            return Err(fir_error(format!(
+                "lane {} phase_family {} is not in 0..=3",
+                design.lane, design.phase_family
+            )));
+        }
+        if design.coeffs.is_empty() || design.coeffs.len() > MAX_POST_FIR_TAPS as usize {
+            return Err(fir_error(format!(
+                "lane {} has {} taps, allowed 1..={MAX_POST_FIR_TAPS}",
+                design.lane,
+                design.coeffs.len()
+            )));
+        }
+        if let Some((tap, value)) = design
+            .coeffs
+            .iter()
+            .enumerate()
+            .find(|(_, value)| !value.is_finite())
+        {
+            return Err(fir_error(format!(
+                "lane {} coeffs[{tap}] is not finite: {value}",
+                design.lane
+            )));
+        }
+        if selected.insert(design.lane, design).is_some() {
+            return Err(fir_error(format!(
+                "lane {} is listed more than once in the FIR designs",
+                design.lane
+            )));
+        }
+    }
+    let mut object: Map<String, Value> = match serde_json::from_slice(artifact_bytes) {
+        Ok(Value::Object(object)) => object,
+        Ok(_) => {
+            return Err(ConversionError::new(
+                code::INVALID_ARTIFACT,
+                "cannot attach fir_lanes: the base artifact is not a JSON object".to_string(),
+            ))
+        }
+        Err(error) => {
+            return Err(ConversionError::new(
+                code::INVALID_ARTIFACT,
+                format!("cannot attach fir_lanes: the base artifact is not valid JSON: {error}"),
+            ))
+        }
+    };
+    if object.contains_key("fir_lanes") {
+        return Err(fir_error(
+            "the base artifact already carries fir_lanes; refusing to overwrite a previous FIR design"
+                .to_string(),
+        ));
+    }
+    let mut entries: Vec<Value> = Vec::with_capacity(usize::from(lanes));
+    let mut designed = 0usize;
+    for lane in 0..lanes {
+        let (phase_family, coeffs): (u8, Vec<f32>) = match selected.get(&lane) {
+            Some(design) => {
+                designed += 1;
+                (design.phase_family, design.coeffs.clone())
+            }
+            None => {
+                let mut delta = vec![0.0f32; latency_samples as usize + 1];
+                delta[latency_samples as usize] = 1.0;
+                (0, delta)
+            }
+        };
+        entries.push(json!({
+            "lane": lane,
+            "phase_family": phase_family,
+            "coeffs": coeffs,
+            "coeff_sha256": crate::model::calibration::fir_coeffs_sha256(&coeffs),
+        }));
+    }
+    object.insert(
+        "fir_lanes".to_string(),
+        json!({
+            "schema": crate::model::calibration::FIR_LANES_SCHEMA,
+            "latency_samples": latency_samples,
+            "entries": entries,
+        }),
+    );
+    let notes = object
+        .entry("notes".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(notes) = notes.as_array_mut() {
+        notes.push(Value::String(format!(
+            "fir_lanes: attached by attach_fir_lanes_to_artifact (lanes={lanes}, latency_samples={latency_samples}, designed_fir_lanes={designed}, delta_lanes={}, phase_family default 0 for delta placeholders)",
+            usize::from(lanes) - designed
+        )));
+    }
+    let bytes = serde_json::to_vec(&Value::Object(object)).map_err(|error| {
+        ConversionError::new(
+            code::INVALID_FIR_LANES,
+            format!("cannot encode the artifact with fir_lanes: {error}"),
+        )
+    })?;
+    // 最后一道：用真正消费这份字节的解析器验一遍（不信任自己拼的 JSON）。
+    let parsed = CalibrationArtifact::parse(&bytes).map_err(|problem| {
+        fir_error(format!(
+            "the assembled artifact is rejected by the daemon parser: {problem}"
+        ))
+    })?;
+    let section = parsed.fir_lanes.as_ref().ok_or_else(|| {
+        fir_error("the assembled artifact has no fir_lanes after serialization".to_string())
+    })?;
+    if section.lanes != lanes || section.latency_samples != latency_samples {
+        return Err(fir_error(format!(
+            "the assembled fir_lanes section declares lanes={} latency_samples={}, expected lanes={lanes} latency_samples={latency_samples}",
+            section.lanes, section.latency_samples
+        )));
+    }
+    Ok(bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -2149,5 +2331,181 @@ mod tests {
         // 回写走了服务的 apply_committed（commit 生效版本 8）。
         let committed = service.committed.lock().expect("committed").clone();
         assert_eq!(committed.map(|applied| applied.version), Some(8));
+    }
+
+    // ---- ⑦ T403b：FIR 产出方拼装 fir_lanes（不影响 modal_eq / delay） --------
+
+    #[test]
+    fn attaching_fir_lanes_keeps_modal_eq_and_fills_the_remaining_lanes_with_delta_at_d() {
+        let artifact = artifact_from_solution(
+            &standard_solution(),
+            &context("fnv1a64:abc"),
+            Some("default"),
+        )
+        .expect("conversion succeeds");
+        let lane0 = vec![0.0f32, 0.5, 0.75, 0.25]; // peak at 2 = D
+        let lane7 = vec![0.0f32, 0.25, 1.0, 0.5]; // peak at 2 = D
+        let bytes = attach_fir_lanes_to_artifact(
+            &artifact.bytes,
+            8,
+            2,
+            &[
+                FirLaneDesign {
+                    lane: 7,
+                    phase_family: 1,
+                    coeffs: lane7.clone(),
+                },
+                FirLaneDesign {
+                    lane: 0,
+                    phase_family: 0,
+                    coeffs: lane0.clone(),
+                },
+            ],
+        )
+        .expect("fir_lanes attaches to a valid artifact");
+        let before = CalibrationArtifact::parse(&artifact.bytes).expect("base parses");
+        let after = CalibrationArtifact::parse(&bytes).expect("assembled artifact parses");
+        // 其余段逐项保留：只多了 fir_lanes 与一条说明。
+        assert_eq!(after.schema, before.schema);
+        assert_eq!(after.session_id, before.session_id);
+        assert_eq!(after.sample_rate, before.sample_rate);
+        assert_eq!(after.config_fingerprint, before.config_fingerprint);
+        assert_eq!(after.modal_eq, before.modal_eq);
+        assert_eq!(after.delay, before.delay);
+        assert_eq!(after.excluded, before.excluded);
+        assert_eq!(after.diagnostics, before.diagnostics);
+        assert_eq!(after.notes.len(), before.notes.len() + 1);
+        assert!(after.notes.iter().any(|note| {
+            note.contains("designed_fir_lanes=2") && note.contains("delta_lanes=6")
+        }));
+        // 8 条 lane：设计的 2 条 + 其余 6 条 δ@D（taps=3, coeff[2]=1）。
+        let fir = after.fir_lanes.expect("fir_lanes section");
+        assert_eq!(fir.lanes, 8);
+        assert_eq!(fir.latency_samples, 2);
+        assert_eq!(
+            fir.entries
+                .iter()
+                .map(|entry| entry.lane)
+                .collect::<Vec<_>>(),
+            (0..8).collect::<Vec<_>>()
+        );
+        assert_eq!(fir.entries[0].coeffs, lane0);
+        assert_eq!(fir.entries[7].phase_family, 1);
+        assert_eq!(fir.entries[7].coeffs, lane7);
+        for lane in [1u16, 2, 3, 4, 5, 6] {
+            let entry = &fir.entries[usize::from(lane)];
+            assert_eq!(entry.phase_family, 0, "lane {lane}");
+            assert_eq!(entry.coeffs, vec![0.0f32, 0.0, 1.0], "lane {lane}");
+        }
+        // 每条 lane 的 coeff_sha256 覆盖的是实际写入 JSON 的 f32 系数。
+        let raw: Value = serde_json::from_slice(&bytes).expect("json");
+        let entries = raw["fir_lanes"]["entries"].as_array().expect("entries");
+        assert_eq!(entries.len(), 8);
+        assert_eq!(raw["fir_lanes"]["schema"], json!("khaen-fir-lanes/v1"));
+        for entry in entries {
+            let coeffs: Vec<f32> = entry["coeffs"]
+                .as_array()
+                .expect("coeffs")
+                .iter()
+                .map(|value| value.as_f64().expect("number") as f32)
+                .collect();
+            assert_eq!(
+                entry["coeff_sha256"].as_str().expect("sha"),
+                crate::model::calibration::fir_coeffs_sha256(&coeffs),
+                "sha of lane {}",
+                entry["lane"]
+            );
+        }
+        assert!(
+            bytes.len() > artifact.bytes.len(),
+            "the FIR section adds bytes"
+        );
+    }
+
+    #[test]
+    fn attaching_fir_lanes_is_fail_closed_for_bad_designs_and_never_overwrites() {
+        let artifact = artifact_from_solution(
+            &standard_solution(),
+            &context("fnv1a64:abc"),
+            Some("default"),
+        )
+        .expect("conversion succeeds");
+        let base = artifact.bytes.clone();
+        let design = |lane: u16, phase_family: u8, coeffs: Vec<f32>| FirLaneDesign {
+            lane,
+            phase_family,
+            coeffs,
+        };
+        let delta = |lane: u16| design(lane, 0, vec![0.0, 0.0, 1.0]);
+        let attach = |designs: &[FirLaneDesign]| {
+            attach_fir_lanes_to_artifact(&base, 8, 2, designs).expect_err("must reject")
+        };
+        assert_eq!(
+            attach(&[delta(0), delta(0)]).kind(),
+            code::INVALID_FIR_LANES,
+            "duplicate lane"
+        );
+        assert_eq!(
+            attach(&[delta(8)]).kind(),
+            code::INVALID_FIR_LANES,
+            "lane outside 0..lanes"
+        );
+        assert_eq!(
+            attach(&[design(0, 4, vec![0.0, 0.0, 1.0])]).kind(),
+            code::INVALID_FIR_LANES,
+            "phase_family above 3"
+        );
+        assert_eq!(
+            attach(&[design(0, 0, vec![f32::NAN, 0.0, 1.0])]).kind(),
+            code::INVALID_FIR_LANES,
+            "non-finite coefficient"
+        );
+        assert_eq!(
+            attach(&[design(0, 0, vec![0.0; 4097])]).kind(),
+            code::INVALID_FIR_LANES,
+            "more than 4096 taps"
+        );
+        assert_eq!(
+            attach(&[design(0, 0, vec![0.0, 1.0, 0.0])]).kind(),
+            code::INVALID_FIR_LANES,
+            "a FIR peaking before the declared D would be early"
+        );
+        assert_eq!(
+            attach_fir_lanes_to_artifact(&base, 8, 2, &[design(0, 0, vec![0.0, 0.0, 0.0])])
+                .expect_err("all-zero FIR peaks at 0 < D")
+                .kind(),
+            code::INVALID_FIR_LANES,
+            "all-zero lane cannot meet the declared D"
+        );
+        assert_eq!(
+            attach_fir_lanes_to_artifact(&base, 8, 4096, &[])
+                .expect_err("delta@4096 needs 4097 taps")
+                .kind(),
+            code::INVALID_FIR_LANES,
+            "D+1 above the taps limit"
+        );
+        assert_eq!(
+            attach_fir_lanes_to_artifact(&base, 0, 0, &[])
+                .expect_err("zero lanes is not a usable artifact")
+                .kind(),
+            code::INVALID_FIR_LANES,
+            "no lanes"
+        );
+        assert_eq!(
+            attach_fir_lanes_to_artifact(b"not json", 8, 2, &[])
+                .expect_err("base artifact must parse")
+                .kind(),
+            code::INVALID_ARTIFACT,
+            "malformed base artifact"
+        );
+        // 已有 fir_lanes 的产物拒绝覆盖（不静默替换上一份设计）。
+        let attached = attach_fir_lanes_to_artifact(&base, 8, 2, &[delta(0)]).expect("valid");
+        let error = attach_fir_lanes_to_artifact(&attached, 8, 2, &[delta(0)])
+            .expect_err("must not overwrite existing fir_lanes");
+        assert_eq!(error.kind(), code::INVALID_FIR_LANES);
+        assert!(
+            error.message().contains("already carries fir_lanes"),
+            "{error}"
+        );
     }
 }
