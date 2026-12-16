@@ -10,7 +10,7 @@
 - 导出 JSON 滤波器包与 **ABI v3 `.plan`（13 lane）**；不使用 ABI v4，不出现 `post_fir`（`plan.post_fir = None`，仍编码 v3）。
 
 > 状态：离线设计/仿真 + 自动化测试。`cargo test -p khaen-dualrate-cal --offline` 当前 **62 个测试**（56 lib + 6 集成）。
-> 所有指标均为**合成 plant 的离线仿真预测**，不是实测；真实房间测量与设备端到端验证见 §11 NOT_RUN。
+> 所有指标均为**合成 plant 的离线仿真预测**，不是实测；N150 上的 13-lane b128 standalone muted 实时运行已由 lead 实测（见 §11 与 HANDOFF REPORT §14），真实房间测量与端到端 SINAD/THD 仍 NOT_RUN。
 
 ## 1. 背景、备选方案与选择
 
@@ -189,10 +189,10 @@ cargo run -p khaen-dualrate-cal --offline --example dualrate_demo -- --out <dir>
 ## 11. NOT_RUN（未验证项）
 
 - **真实房间/UMIK 声学测量**：NOT_RUN（无真实 4.1.2 测量数据；本 crate 仅有合成 plant 离线仿真）。
-- **真实设备端到端播放/录制 SINAD/THD/延迟实测**：NOT_RUN（不接触设备；未在任何设备上运行 13-lane plan）。
-- **设备侧 rt-host 准入与运行**：NOT_RUN（不接触设备）。本机 host `plan_admit` / `plan_probe` 已由 lead 验证通过：**block 256**（`--block-frames 256`）与 **block 128**（`--block-frames 128`，block=128 的 plan sha256 `BC850F4A…`）均通过——7×13、317438 B、4 段、ABI v3、准入通过、延迟 1071 样本。本机 release `plan_bench`：block 256 p50 1898.5 µs（35.6%）/ block 128 p50 927.6 µs（34.8%，max 1564.9 µs = 58.7%）；均为 Windows 离线估计，不是 N150 实测（见 HANDOFF `20261216-dualrate-cal/REPORT.md` §12–§13）。
+- **真实设备端到端播放/录制 SINAD/THD/延迟实测**：NOT_RUN（不接触设备声学测量）。
+- **设备侧 rt-host 准入与运行**：**已实测（lead，2026-12-16 15:07–15:08，N150 standalone muted，block 128，24 s）**。22in 测试 plan（`--in-channels 22 --fold-src 3,4,5,6,7,8,9`；fold 3..9 仅作 8ch 合成流的负载夹具，不是 4.1.2 生产槽位映射）sha256 `5077DEEE…`、graph `8666762c…`、延迟 1071；preflight OK 后 applied v1：**374.98–375.03 blocks/s、mean 2666.0–2666.3 µs、max 3069–3079 µs、over4ms=0、xruns=0、underrun=0、stall=0、realerr=0、muted=True**；CPU **79.5% 单核**（旧 5ch b128 为 64.5%，+15pt；单线程余量约 20%）。测后生产已恢复（active、muted=True、xruns=0、graph 6435004b…）。详见 HANDOFF `20261216-dualrate-cal/REPORT.md` §14 与 `evidence/demo-412-device22/`。本机 host `plan_admit` / `plan_probe` 对 **block 256** 与 **block 128** 均通过（7×13、317438 B、4 段、ABI v3、准入通过、延迟 1071）；本机 release `plan_bench`：block 256 p50 1898.5 µs（35.6%）/ block 128 p50 927.6 µs（34.8%，max 1564.9 µs = 58.7%），为 Windows 离线估计。**长期 soak 仍 NOT_RUN**。
 - **生产 daemon `/api/plan/upload` 与项目 apply 链路**：NOT_RUN。
-- **真实 4.1.2 房间的 Sub 分频/目标参数调优、低延迟 block 64、长时间 soak**：NOT_RUN。
+- **真实 4.1.2 房间的 Sub 分频/目标参数调优、低延迟 block 64、长时间 soak（仅 24 s 短测）、生产 daemon `/api/plan/upload` + 项目 apply**：NOT_RUN。
 - **设备槽位映射**：不在本任务范围；本 crate 只定义 7 内容输入，实际槽位由部署侧传入。
 
 ## 12. 参考
