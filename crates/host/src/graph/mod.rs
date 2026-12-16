@@ -681,3 +681,116 @@ impl Processor for PlanGraph {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admission::AdmissionLimits;
+    use crate::engine::{EngineConfig, Processor};
+    use khaen_core::plan::Plan;
+
+    fn p50_us<T>(blocks: usize, warmup: usize, mut f: impl FnMut() -> T) -> f64 {
+        for _ in 0..warmup {
+            let _ = std::hint::black_box(f());
+        }
+        let mut times = Vec::with_capacity(blocks);
+        for _ in 0..blocks {
+            let start = std::time::Instant::now();
+            let out = f();
+            times.push(start.elapsed().as_secs_f64() * 1e6);
+            let _ = std::hint::black_box(out);
+        }
+        times.sort_by(f64::total_cmp);
+        times[blocks / 2]
+    }
+
+    /// T404 真实 plan 分段耗时：content / crossover / matrix / protection / routing / 整图。
+    /// 用于判断长 FIR 与 matrix 是否值得并行；只读 plan 文件，不碰设备。
+    /// 运行（**必须 --release**）：`KHAEN_T404_PLAN=<plan> cargo test -p khaen-host --release --offline --lib -- --ignored --nocapture bench_real_plan_stage_breakdown`
+    #[test]
+    #[ignore = "性能证据：设置 KHAEN_T404_PLAN 并 --release --nocapture"]
+    fn bench_real_plan_stage_breakdown() {
+        let path = std::env::var("KHAEN_T404_PLAN")
+            .expect("set KHAEN_T404_PLAN to a real plan file (e.g. demo-412-b128/dualrate.plan)");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        let plan = Plan::decode(&bytes).expect("decode plan");
+        let plan_frames = plan.block_size as usize;
+        let matrix = plan.matrix.as_ref().expect("plan has matrix");
+        let rows = matrix.rows as usize;
+        let cols = matrix.cols as usize;
+        let content = plan.content.as_ref().expect("plan has content");
+        let in_channels = content.in_channels as usize;
+        let out_channels = plan
+            .routing
+            .as_ref()
+            .map_or(rows, |r| r.dac_channels as usize);
+        let cfg = EngineConfig {
+            block_frames: plan_frames,
+            sample_rate: plan.sample_rate,
+            input_channels: in_channels,
+            output_channels: out_channels,
+        };
+        let mut graph = PlanGraph::compile(&plan, &cfg, &AdmissionLimits::default())
+            .expect("compile real plan graph");
+        let stride = graph.chunk_frames;
+        let frames = stride;
+        let chunks = plan_frames.div_ceil(frames);
+        let mut inter_in = vec![0.0f32; in_channels * plan_frames];
+        let mut inter_out = vec![0.0f32; out_channels * plan_frames];
+        for (i, v) in inter_in.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.03).sin() * 0.1;
+        }
+        let blocks = 1200usize;
+        let warmup = 100usize;
+        let graph_p50 = p50_us(blocks, warmup, || {
+            graph.process(&inter_in, &mut inter_out);
+            inter_out[0]
+        });
+        // 用一次完整处理填好各段平面，再分别计时各段（重复输入；只作相对占比）。
+        // 注意：各段单独重复跑会继续推进滤波器历史，但系数路径/循环次数不变。
+        let content_p50 = p50_us(blocks, warmup, || {
+            graph
+                .content
+                .process(&graph.planes_in, &mut graph.planes_a, stride, frames);
+            graph.planes_a[0]
+        });
+        let crossover_p50 = p50_us(blocks, warmup, || {
+            graph
+                .crossover
+                .process(&graph.planes_a, &mut graph.planes_b, stride, frames);
+            graph.planes_b[0]
+        });
+        let matrix_p50 = p50_us(blocks, warmup, || {
+            graph
+                .matrix
+                .process(&graph.planes_b, &mut graph.planes_c, stride, frames);
+            graph.planes_c[0]
+        });
+        let protection_p50 = p50_us(blocks, warmup, || {
+            graph
+                .protection
+                .process(&mut graph.planes_c, stride, frames);
+            graph.planes_c[0]
+        });
+        let routing_p50 = p50_us(blocks, warmup, || {
+            graph.routing.process(
+                &graph.planes_c,
+                &mut inter_out,
+                out_channels,
+                stride,
+                frames,
+            );
+            inter_out[0]
+        });
+        let post_fir_p50 = graph.post_fir.as_mut().map(|stage| {
+            p50_us(blocks, warmup, || {
+                stage.process(&graph.planes_c, &mut graph.planes_d, stride, frames);
+                graph.planes_d[0]
+            })
+        });
+        println!(
+                        "stage breakdown {path}: plan_block={plan_frames} chunk={frames} chunks={chunks} in={in_channels} lanes={cols} rows={rows} out={out_channels} graph_block_p50={graph_p50:.2}us graph_chunk_p50={:.2}us content={content_p50:.2}us crossover={crossover_p50:.2}us matrix={matrix_p50:.2}us post_fir={post_fir_p50:?} protection={protection_p50:.2}us routing={routing_p50:.2}us",
+            graph_p50 / chunks as f64
+        );
+    }
+}
