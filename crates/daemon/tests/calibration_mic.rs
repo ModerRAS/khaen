@@ -485,11 +485,13 @@ async fn upload_parses_real_umik_file_and_stores_it_content_addressed() {
         server.state_dir.join("auth.json").is_file(),
         "auth.json 不该被动过"
     );
-    let entries: Vec<String> = std::fs::read_dir(mic_dir(&server.state_dir).join("mics"))
+    let mut entries: Vec<String> = std::fs::read_dir(mic_dir(&server.state_dir).join("mics"))
         .expect("mics dir")
         .filter_map(Result::ok)
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
+    // 目录枚举顺序不保证（ext4 上不一定按创建顺序返回）；这是集合断言，比较前排序。
+    entries.sort();
     assert_eq!(
         entries,
         vec![format!("{sha256}.json"), format!("{sha256}.txt")],
