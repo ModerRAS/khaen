@@ -59,6 +59,7 @@ struct Args {
     hf_t403_band_lo: Option<f64>,
     hf_t403_low_cap_db: Option<f64>,
     hf_t403_budget: bool,
+    hf_t403_min_phase: bool,
     hf_t403_budget_frac: f64,
     hf_t403_budget_frac_lo: f64,
 }
@@ -83,6 +84,7 @@ fn parse_args() -> Result<Args> {
         hf_t403_band_lo: None,
         hf_t403_low_cap_db: None,
         hf_t403_budget: false,
+        hf_t403_min_phase: false,
         hf_t403_budget_frac: 0.5,
         hf_t403_budget_frac_lo: 0.1,
     };
@@ -172,14 +174,25 @@ fn parse_args() -> Result<Args> {
             "--hf-t403-phase" => {
                 a.hf_t403 = true;
                 match next(&mut i)?.as_str() {
-                    "zero" => a.hf_t403_budget = false,
-                    "budget" => a.hf_t403_budget = true,
-                    other => bail!("未知 --hf-t403-phase {other}（支持 zero|budget）"),
+                    "zero" => {
+                        a.hf_t403_budget = false;
+                        a.hf_t403_min_phase = false;
+                    }
+                    "budget" => {
+                        a.hf_t403_budget = true;
+                        a.hf_t403_min_phase = false;
+                    }
+                    "minphase" => {
+                        a.hf_t403_budget = false;
+                        a.hf_t403_min_phase = true;
+                    }
+                    other => bail!("未知 --hf-t403-phase {other}（支持 zero|budget|minphase）"),
                 }
             }
             "--hf-t403-budget-frac" => {
                 a.hf_t403 = true;
                 a.hf_t403_budget = true;
+                a.hf_t403_min_phase = false;
                 let v: f64 = next(&mut i)?.parse()?;
                 if !(v.is_finite() && (0.0..=1.0).contains(&v)) {
                     bail!("--hf-t403-budget-frac 必须在 0..=1");
@@ -189,6 +202,7 @@ fn parse_args() -> Result<Args> {
             "--hf-t403-budget-frac-lo" => {
                 a.hf_t403 = true;
                 a.hf_t403_budget = true;
+                a.hf_t403_min_phase = false;
                 let v: f64 = next(&mut i)?.parse()?;
                 if !(v.is_finite() && (0.0..=1.0).contains(&v)) {
                     bail!("--hf-t403-budget-frac-lo 必须在 0..=1");
@@ -196,7 +210,7 @@ fn parse_args() -> Result<Args> {
                 a.hf_t403_budget_frac_lo = v;
             }
             "-h" | "--help" => {
-                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 0,1,2,3,4,5,6] [--block-size N] [--hf-t403] [--hf-t403-profile low|standard|high] [--hf-t403-multi] [--hf-t403-multi-align] [--hf-t403-robust] [--hf-t403-band-lo Hz] [--hf-t403-low-cap-db dB] [--hf-t403-phase zero|budget] [--hf-t403-budget-frac F] [--hf-t403-budget-frac-lo F]");
+                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 0,1,2,3,4,5,6] [--block-size N] [--hf-t403] [--hf-t403-profile low|standard|high] [--hf-t403-multi] [--hf-t403-multi-align] [--hf-t403-robust] [--hf-t403-band-lo Hz] [--hf-t403-low-cap-db dB] [--hf-t403-phase zero|budget|minphase] [--hf-t403-budget-frac F] [--hf-t403-budget-frac-lo F]");
                 std::process::exit(0);
             }
             other => bail!("未知参数 {other}"),
@@ -454,7 +468,9 @@ fn main() -> Result<()> {
             t403_opts.lane_targets = lane_targets;
             t403_opts.lane_scales = lane_scales;
         }
-        if args.hf_t403_budget {
+        if args.hf_t403_min_phase {
+            t403_opts.spec.phase_policy = PhasePolicy::MinPhase;
+        } else if args.hf_t403_budget {
             t403_opts.spec.phase_policy = PhasePolicy::Budget {
                 frac: args.hf_t403_budget_frac,
                 frac_lo: Some(args.hf_t403_budget_frac_lo),
@@ -525,7 +541,9 @@ fn main() -> Result<()> {
             }
             None => format!("支路 D={d_min}..{d_max} 样本"),
         };
-        let t403_phase_text = if args.hf_t403_budget {
+        let t403_phase_text = if args.hf_t403_min_phase {
+            "最小相位（只修幅度、保留自然相位）".to_string()
+        } else if args.hf_t403_budget {
             format!(
                 "预算相位 frac={:.2}/frac_lo={:.2}",
                 args.hf_t403_budget_frac, args.hf_t403_budget_frac_lo

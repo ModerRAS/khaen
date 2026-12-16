@@ -414,7 +414,10 @@ pub fn design_t403_hf(
     Ok(T403HfResult {
         solution: HfSolution {
             mode: HfMode::Fir,
-            phase: PhaseMode::Mixed,
+            phase: match opts.spec.phase_policy {
+                PhasePolicy::MinPhase => PhaseMode::MinPhase,
+                PhasePolicy::Zero | PhasePolicy::Budget { .. } => PhaseMode::Mixed,
+            },
             fir,
             peq: vec![Vec::new(); n_hf],
         },

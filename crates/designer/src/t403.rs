@@ -20,6 +20,9 @@
 //!   弦斜率 `g_adj`，带内 `gd_c = min(g_adj, D·frac·0.97)`（`f < 500 Hz` 用 `frac_lo`），`phase_ex`
 //!   按 `gd_c` 积分并以 `band_hi` 为锚归零；于是 FIR 分段 GD = `D-gd_c ≥ 0.03D`，构造上因果；
 //!   `g_adj > D` 的尖峰不被提前，其未修正群延迟累积为低/中频输出相位残差（高带仍线性相位）。
+//! - `PhasePolicy::MinPhase`：只修幅度、不强行拉平相位。对封顶后的目标幅度 `C` 做同态最小相位
+//!   FIR 取 `phase_ex=arg C_min`，于是 FIR 总相位 `phase_ex-ωD`，输出 `H·C_min·e^{-jωD}`；
+//!   构造上因果，保留自然相位，不承诺相位门通过。
 //! - `eval_smooth_oct`：预测残差用另一平滑宽度的实测频响评估（如设计 1/1 oct、评估 1/3 oct），
 //!   防止把「只修宽趋势」误读成「房间细节修平」。
 //!
@@ -31,7 +34,7 @@
 use std::f64::consts::PI;
 use std::fmt;
 
-use crate::corrected::{design, CorrectedSpec};
+use crate::corrected::{design, min_phase_from_magnitude_table, CorrectedSpec};
 use crate::report::fft_in_place;
 use crate::targets::{import_json_bytes, ImportOptions};
 
@@ -50,13 +53,15 @@ const MAX_DELAY_MS: f64 = 200.0;
 const GRID_LO_HZ: f64 = 20.0;
 const GRID_HI_HZ: f64 = 20_000.0;
 
-/// 相位目标族（T403a 的三种实验路线里，`Zero` 与 `Budget` 已在本模块实现；最小相位未实现）。
+/// 相位目标族（Zero / Budget / MinPhase 三条路线）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PhasePolicy {
     /// 全带零相位（输出线性相位 `T·e^{-jωD}`）；因果要求 D ≥ 带内最大超额群延迟。
     Zero,
     /// 相位修正限制在 D 的因果预算内；`frac` 为高带预算比例，`frac_lo` 为 <500 Hz 的预算比例（None=同 frac）。
     Budget { frac: f64, frac_lo: Option<f64> },
+    /// 最小相位（只修幅度，保留自然相位）：因果、无预振铃；不满足相位平直门。
+    MinPhase,
 }
 
 impl PhasePolicy {
@@ -64,12 +69,12 @@ impl PhasePolicy {
     pub fn is_budget(&self) -> bool {
         matches!(self, Self::Budget { .. })
     }
-    /// 输出标签：`zero` / `budget`。
+    /// 输出标签：`zero` / `budget` / `minphase`。
     pub fn label(&self) -> &'static str {
-        if self.is_budget() {
-            "budget"
-        } else {
-            "zero"
+        match self {
+            PhasePolicy::Zero => "zero",
+            PhasePolicy::Budget { .. } => "budget",
+            PhasePolicy::MinPhase => "minphase",
         }
     }
 }
@@ -159,6 +164,12 @@ impl T403Spec {
         self
     }
 
+    /// 设置最小相位策略（只修幅度、保留自然相位；不承诺相位平直门）。
+    pub fn with_min_phase(mut self) -> Self {
+        self.phase_policy = PhasePolicy::MinPhase;
+        self
+    }
+
     /// 校验参数（`design_t403` 入口会再次调用）。
     pub fn validate(&self) -> Result<(), T403Error> {
         let bad = |m: &str| Err(T403Error::InvalidSpec(m.to_string()));
@@ -210,7 +221,7 @@ impl T403Spec {
             }
         }
         match self.phase_policy {
-            PhasePolicy::Zero => {}
+            PhasePolicy::Zero | PhasePolicy::MinPhase => {}
             PhasePolicy::Budget { frac, frac_lo } => {
                 if !frac.is_finite() || !(0.0..=1.0).contains(&frac) {
                     return bad("budget frac 必须在 0..=1");
@@ -657,6 +668,52 @@ fn build_internal(
     }
     let t1k = interpolate_target(&target_points, 1000.0);
     let budget_mode = spec.phase_policy.is_budget();
+    // 先把封顶/带边混合后的目标幅度算出来：MinPhase 需要它做同态最小相位。
+    let mut m_blend_grid = vec![1.0f64; grid.len()];
+    for (i, &f) in grid.iter().enumerate() {
+        let (hr, hi) = hm[i];
+        let mag_h = (hr * hr + hi * hi).sqrt().max(1e-12);
+        let wb = band_weight(f, band_lo, band_hi, 0.5);
+        let t_lin = 10.0f64.powf((interpolate_target(&target_points, f) - t1k) / 20.0);
+        let mut mag_c = (t_lin / mag_h).clamp(
+            10.0f64.powf(-spec.cut_db / 20.0),
+            10.0f64.powf(spec.boost_db / 20.0),
+        );
+        if let Some((cap_lo, cap_hi, cap_db)) = spec.band_cap {
+            if f >= cap_lo && f <= cap_hi {
+                let g = (20.0 * mag_c.log10()).clamp(-cap_db, cap_db);
+                mag_c = 10.0f64.powf(g / 20.0);
+            }
+        }
+        m_blend_grid[i] = 1.0 + wb * (mag_c - 1.0);
+    }
+    let minphase_ex: Option<Vec<f64>> = if matches!(spec.phase_policy, PhasePolicy::MinPhase) {
+        let n_fft = (2 * spec.taps.next_power_of_two()).max(4096);
+        let mag_db: Vec<f64> = m_blend_grid
+            .iter()
+            .map(|m| 20.0 * m.max(1e-12).log10())
+            .collect();
+        let coeffs = min_phase_from_magnitude_table(&grid, &mag_db, spec.fs, spec.taps, n_fft)
+            .map_err(|e| T403Error::Design {
+                code: e.code.to_string(),
+                message: e.message,
+            })?;
+        let mut ph = vec![0.0f64; grid.len()];
+        for (i, &f) in grid.iter().enumerate() {
+            let w = 2.0 * PI * f / spec.fs;
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            for (n, c) in coeffs.iter().enumerate() {
+                let a = w * n as f64;
+                re += c * a.cos();
+                im -= c * a.sin();
+            }
+            ph[i] = im.atan2(re);
+        }
+        Some(ph)
+    } else {
+        None
+    };
     // 带边处理：相位在带外保持为带边的值（不向 1 混成 0），避免带边 0.5 oct taper 在极小 Δf 下
     // 产生负 GD（合成 IR/D=24/band=100 的边界用例；见 REPORT §9.3）。幅度仍用 wb 在带边 taper 到 1；
     // LS 权重在带外为 0，故带外目标相位只影响带边插值的连续性，不改变带内拟合。
@@ -669,6 +726,8 @@ fn build_internal(
     for (i, v) in base_phase.iter_mut().enumerate() {
         *v = if budget_mode {
             phase_ex_budget[i]
+        } else if let Some(mp) = minphase_ex.as_ref() {
+            mp[i]
         } else {
             -arg_u[i]
         };
@@ -685,23 +744,9 @@ fn build_internal(
     }
     let mut points = String::from("[");
     for (i, &f) in grid.iter().enumerate() {
-        let (hr, hi) = hm[i];
-        let mag_h = (hr * hr + hi * hi).sqrt().max(1e-12);
-        let wb = band_weight(f, band_lo, band_hi, 0.5);
-        let t_lin = 10.0f64.powf((interpolate_target(&target_points, f) - t1k) / 20.0);
-        let mut mag_c = (t_lin / mag_h).clamp(
-            10.0f64.powf(-spec.cut_db / 20.0),
-            10.0f64.powf(spec.boost_db / 20.0),
-        );
-        if let Some((cap_lo, cap_hi, cap_db)) = spec.band_cap {
-            if f >= cap_lo && f <= cap_hi {
-                let g = (20.0 * mag_c.log10()).clamp(-cap_db, cap_db);
-                mag_c = 10.0f64.powf(g / 20.0);
-            }
-        }
         // delay_removed 目标：phase_ex 是 FIR 扣掉线性延迟 ωD 后的剩余相位；带外相位为带边常值。
         let phase_ex = phase_ex_grid[i];
-        let m_blend = 1.0 + wb * (mag_c - 1.0);
+        let m_blend = m_blend_grid[i];
         let (sr, cr) = phase_ex.sin_cos();
         let (er, ei) = (m_blend * cr, m_blend * sr);
         let mag_db = 20.0 * (er * er + ei * ei).sqrt().max(1e-30).log10();
@@ -885,6 +930,18 @@ mod tests {
             frac_lo: None,
         };
         assert!(matches!(s.validate(), Err(T403Error::InvalidSpec(_))));
+    }
+
+    #[test]
+    fn min_phase_policy_builds_and_labels_minphase() {
+        let spec = T403Spec::new(1024, [200.0, 16_000.0], 240).with_min_phase();
+        assert_eq!(spec.phase_policy.label(), "minphase");
+        assert!(spec.validate().is_ok());
+        let mut ir = vec![0.0f64; 4096];
+        ir[512] = 1.0;
+        let d = design_t403(&ir, 512, &flat_target(), &spec).expect("min-phase design");
+        assert_eq!(d.spec.phase_policy, PhasePolicy::MinPhase);
+        assert_eq!(d.coeffs.len(), 1024);
     }
 
     #[test]
