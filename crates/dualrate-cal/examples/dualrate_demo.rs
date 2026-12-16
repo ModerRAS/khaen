@@ -34,7 +34,7 @@ use khaen_dualrate_cal::model::{
 };
 use khaen_dualrate_cal::plot::{line_plot_svg, write_svg, PlotOptions, Series};
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
-use khaen_dualrate_cal::t403_hf::{design_t403_hf, T403HfOptions, T403LatencyProfile};
+use khaen_dualrate_cal::t403_hf::{design_t403_hf, T403HfOptions, T403QualityProfile};
 use khaen_dualrate_cal::verify::lr4_report;
 
 #[derive(Clone, Debug)]
@@ -52,7 +52,7 @@ struct Args {
     hf_t403: bool,
     hf_t403_multi: bool,
     hf_t403_multi_align: bool,
-    hf_t403_profile: T403LatencyProfile,
+    hf_t403_profile: T403QualityProfile,
 }
 
 fn parse_args() -> Result<Args> {
@@ -70,7 +70,7 @@ fn parse_args() -> Result<Args> {
         hf_t403: false,
         hf_t403_multi: false,
         hf_t403_multi_align: false,
-        hf_t403_profile: T403LatencyProfile::High,
+        hf_t403_profile: T403QualityProfile::High,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -120,9 +120,9 @@ fn parse_args() -> Result<Args> {
             "--hf-t403-profile" => {
                 a.hf_t403 = true;
                 a.hf_t403_profile = match next(&mut i)?.as_str() {
-                    "low" => T403LatencyProfile::Low,
-                    "standard" | "std" => T403LatencyProfile::Standard,
-                    "high" => T403LatencyProfile::High,
+                    "low" => T403QualityProfile::Low,
+                    "standard" | "std" => T403QualityProfile::Standard,
+                    "high" => T403QualityProfile::High,
                     other => bail!("未知 --hf-t403-profile {other}"),
                 };
             }
@@ -410,7 +410,7 @@ fn main() -> Result<()> {
             None => format!("支路 D={d_min}..{d_max} 样本"),
         };
         t403_note = Some(format!(
-            "T403 HF 支路（实验，{t403_profile}）：{lanes} 只卫星，{}，{:.0} Hz–{:.0} Hz / {t403_taps} taps 混合相位，{t403_delay_text}，最大相位门误差 {max_phase:.2}°；全系统四频带复数误差 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB；500–16k 复误差 {:.2} dB。plan 仍 ABI v3、post_fir=None。T403 设计耗时 {t403_ms:.0} ms。注意：固定 target_delay 时档位只改变抽头数，独立 5/10/20 ms 延迟档只在无 target_delay 的支路测试验证；这是{}、平直分支目标的实验接线，不等价于多位置联合 HF；生产不要用此档替代联合解。",
+            "T403 HF 支路（实验，{t403_profile} 质量档）：{lanes} 只卫星，{}，{:.0} Hz–{:.0} Hz / {t403_taps} taps 混合相位，{t403_delay_text}，最大相位门误差 {max_phase:.2}°；全系统四频带复数误差 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB；500–16k 复误差 {:.2} dB。plan 仍 ABI v3、post_fir=None。T403 设计耗时 {t403_ms:.0} ms。注意：质量档只改变抽头数，不是系统延迟档（D-61）；独立支路实验的 5/10/20 ms D 不等价于系统延迟。这是{}、平直分支目标的实验接线，不等价于多位置联合 HF；生产不要用此档替代联合解。",
             if args.hf_t403_multi_align {
                 "全位置按 IR 峰对齐后复数平均"
             } else if args.hf_t403_multi {

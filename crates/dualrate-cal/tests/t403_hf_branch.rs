@@ -11,7 +11,7 @@ use khaen_dualrate_cal::linalg::Fft;
 use khaen_dualrate_cal::model::{DualRateConfig, LfSolution};
 use khaen_dualrate_cal::model::{PlantSet, PositionPlant};
 use khaen_dualrate_cal::sim::{synthetic_plants, SimSpec};
-use khaen_dualrate_cal::t403_hf::{design_t403_hf, T403HfOptions, T403LatencyProfile};
+use khaen_dualrate_cal::t403_hf::{design_t403_hf, T403HfOptions, T403QualityProfile};
 
 #[test]
 fn t403_designs_all_six_hf_branches_with_500_to_20k_20ms_spec() {
@@ -149,9 +149,9 @@ fn real_t403_ir_hf_branches_design_with_t403() {
     // 三档都跑：D-59 的低/标准/高；真实 IR 上低/标准可能过不了门，只打印不强制。
     let only_profile = std::env::var("KHAEN_T403_PROFILE").ok();
     for profile in [
-        T403LatencyProfile::Low,
-        T403LatencyProfile::Standard,
-        T403LatencyProfile::High,
+        T403QualityProfile::Low,
+        T403QualityProfile::Standard,
+        T403QualityProfile::High,
     ] {
         if let Some(want) = only_profile.as_deref() {
             if profile.label() != want {

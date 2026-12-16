@@ -8,7 +8,10 @@
 //!
 //! 边界：默认只用单个参考位置的支路响应（`position`，默认 0）；`average_positions=true`
 //! 时用全位置平均幅度 + 参考位置相位（多座位折中，不是逐位置最优）。目标默认
-//! 500 Hz–20 kHz 平直（D-59 的 20 ms/4096 taps 高档），低频交给 LF/BC/PEQ。
+//! 500 Hz–20 kHz 平直，低频交给 LF/BC/PEQ。
+//!
+//! **档位语义（D-61）**：`T403QualityProfile` 只表示 HF 支路的抽头数/质量，不是系统延迟档；
+//! 分频支路架构没有每 lane 独立 FIR 延迟，系统延迟由 `target_delay_samples` + LF 重采样器/W_LF 决定。
 
 use anyhow::{bail, Context, Result};
 
@@ -17,18 +20,18 @@ use crate::linalg::{Cx, Fft};
 use crate::model::{DualRateConfig, HfMode, HfSolution, PhaseMode, PlantSet};
 use khaen_designer::t403::{design_t403, find_peak, T403Design, T403Spec, TargetPoint};
 
-/// T403 HF 支路延迟档（D-59：低/标准/高；FIR 只负责 500 Hz–20 kHz）。
+/// T403 HF 支路质量档（低/标准/高；只改变 500 Hz–20 kHz FIR 抽头数，不是系统延迟）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum T403LatencyProfile {
-    /// 5 ms / 1024 taps：最低延迟，只适合容许多 lane 回退的场景。
+pub enum T403QualityProfile {
+    /// 1024 taps：最低成本，只适合容许多 lane 回退的场景。
     Low,
-    /// 10 ms / 2048 taps：默认候选（真实单点 500–20k 约 3/6 过门）。
+    /// 2048 taps：中等成本（真实单点 500–20k 约 4/6 过门）。
     Standard,
-    /// 20 ms / 4096 taps：追求全通道/单座位高带修正（真实单点 6/6 过门）。
+    /// 4096 taps：追求全通道/单座位高带修正（真实单点 6/6 过门）。
     High,
 }
 
-impl T403LatencyProfile {
+impl T403QualityProfile {
     /// 档位标签（用于报告/CLI）。
     pub fn label(self) -> &'static str {
         match self {
@@ -38,7 +41,8 @@ impl T403LatencyProfile {
         }
     }
 
-    /// 该档的 T403 设计参数（500 Hz–20 kHz 平直目标、零相位）。
+    /// 该档的 T403 设计参数（500 Hz–20 kHz 平直目标、零相位）；
+    /// `delay_samples` 只在没有 `target_delay_samples` 的独立支路实验里直接使用。
     pub fn spec(self) -> T403Spec {
         let mut spec = match self {
             Self::Low => T403Spec::new(1024, [500.0, 20_000.0], 240),
@@ -77,8 +81,8 @@ pub struct T403HfOptions {
 }
 
 impl T403HfOptions {
-    /// 按延迟档构造选项（保留默认目标/多位置开关）。
-    pub fn for_profile(profile: T403LatencyProfile) -> Self {
+    /// 按质量档构造选项（保留默认目标/多位置开关）。
+    pub fn for_profile(profile: T403QualityProfile) -> Self {
         Self {
             spec: profile.spec(),
             ..Self::default()
@@ -89,7 +93,7 @@ impl T403HfOptions {
 impl Default for T403HfOptions {
     fn default() -> Self {
         Self {
-            spec: T403LatencyProfile::High.spec(),
+            spec: T403QualityProfile::High.spec(),
             target_delay_samples: None,
             position: 0,
             average_positions: false,
@@ -258,9 +262,9 @@ mod tests {
     #[test]
     fn latency_profiles_are_5_10_20_ms_and_500_to_20k() {
         for (profile, taps, delay) in [
-            (T403LatencyProfile::Low, 1024, 240),
-            (T403LatencyProfile::Standard, 2048, 480),
-            (T403LatencyProfile::High, 4096, 960),
+            (T403QualityProfile::Low, 1024, 240),
+            (T403QualityProfile::Standard, 2048, 480),
+            (T403QualityProfile::High, 4096, 960),
         ] {
             let spec = profile.spec();
             assert_eq!(spec.taps, taps, "{}", profile.label());
