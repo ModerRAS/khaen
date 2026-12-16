@@ -190,7 +190,7 @@ cargo run -p khaen-dualrate-cal --offline --example dualrate_demo -- --out <dir>
 
 - **真实房间/UMIK 声学测量**：NOT_RUN（无真实 4.1.2 测量数据；本 crate 仅有合成 plant 离线仿真）。
 - **真实设备端到端播放/录制 SINAD/THD/延迟实测**：NOT_RUN（不接触设备；未在任何设备上运行 13-lane plan）。
-- **设备侧 rt-host 准入与运行**：NOT_RUN（不接触设备）。本机 host `plan_admit` / `plan_probe --block-frames 256` 已由 lead 验证通过：7×13、317438 B、4 段、ABI v3、准入通过、延迟 1071 样本（见 HANDOFF `20261216-dualrate-cal/REPORT.md` §12）。
+- **设备侧 rt-host 准入与运行**：NOT_RUN（不接触设备）。本机 host `plan_admit` / `plan_probe` 已由 lead 验证通过：**block 256**（`--block-frames 256`）与 **block 128**（`--block-frames 128`，block=128 的 plan sha256 `BC850F4A…`）均通过——7×13、317438 B、4 段、ABI v3、准入通过、延迟 1071 样本。本机 release `plan_bench`：block 256 p50 1898.5 µs（35.6%）/ block 128 p50 927.6 µs（34.8%，max 1564.9 µs = 58.7%）；均为 Windows 离线估计，不是 N150 实测（见 HANDOFF `20261216-dualrate-cal/REPORT.md` §12–§13）。
 - **生产 daemon `/api/plan/upload` 与项目 apply 链路**：NOT_RUN。
 - **真实 4.1.2 房间的 Sub 分频/目标参数调优、低延迟 block 64、长时间 soak**：NOT_RUN。
 - **设备槽位映射**：不在本任务范围；本 crate 只定义 7 内容输入，实际槽位由部署侧传入。
