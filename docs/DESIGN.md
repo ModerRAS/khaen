@@ -48,10 +48,14 @@ daemon 的 model 编译（`eb5ee55`，仅当传入 `CompileConfig.post_fir`）�
 `attach_fir_lanes_to_artifact` 已加（真实 22-lane 工程离线验证见 T403b real-artifact 报告）；每 lane 质量门/回退决策
 `calibration::t403_fir`（`design_t403_fir_lanes`：`accepted && passed` + f32 有限 + taps 对齐才出 `FirLaneDesign`，
 门失败/设计错误的 lane 省略、由拼装桥补 δ@D；真实 full-1215-1004 IR 回放复现 T403a-6 门表：主通道 0/2/5 过、1/3/4 不过，
-ch7 平直目标也过门但按 T403a-5 建议由调用方省略）已加，**尚未被 solve job/离线 CLI 调用**。
-**未接**：model v2（未采用，走校准产物加法字段）、求解 job 内调用 `t403` 设计并生成 `fir_lanes`、
-WebUI 的 FIR 显示、设备加载 v4/声学验证。生产默认仍 v3（无 `fir_lanes` 的产物不产出 v4）；待 T403
-语义路线拍板。引擎支持 v4 不等于生产启用 v4。
+ch7 平直目标也过门但按 T403a-5 建议由调用方省略）已加；**solve job 现在只在请求显式给 `inputs.fir` 时**调用
+`design_t403_fir_lanes` 并产出 `solution.fir_lanes` + `solution.fir`、编译 ABI v4 plan（无 `inputs.fir` 仍逐字节 v3）；
+`artifact_from_solution` 把 `solution.fir_lanes` 原样带进校准产物并 fail-closed 重解析；合并 apply（`POST /api/model/calibration`
+的 artifact 或 `{"job":...}`）据此把 FIR 编进 machine model v4。`inputs.fir` 必填 `taps`/`band_hz`/`latency_samples`/`lanes`
+（明确列哪些 DAC lane 设计，其余 lane 一律 δ@D），可选平滑/boost/cut/band_cap/limits/phase_policy（缺省按 T403Spec）；
+不是默认路线。
+**未接**：model v2（未采用，走校准产物加法字段）、离线工程产物流水线/WebUI 的 FIR 显示、设备加载 v4/声学验证。
+生产默认仍 v3（无 `inputs.fir` 的请求不设 post_fir、不产出 v4）；待 T403 语义路线拍板。引擎支持 v4 不等于生产启用 v4。
 
 **违背信号**：v4 文件被旧 rt-host 接受并照跑（忽略 FIR）；准入/图用 `(taps−1)/2` 报 post_fir 延迟；
 无 post_fir 的 v3 方案字节或 graph_id 变化；daemon 在未拍板前默认产出 v4。

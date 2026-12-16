@@ -23,6 +23,7 @@
 //! 违背信号：任何 lane 在 `accepted/passed=false` 时仍出现在 `fir` 里；失败 lane 被编造成通过；
 //! 拼装桥之外再写一份 δ@D；或本模块偷偷决定/写死路线参数。
 
+use khaen_core::plan::{LaneFir, PostFirSection, MAX_POST_FIR_TAPS};
 use khaen_designer::t403::{design_t403, find_peak, PhasePolicy, T403Error, T403Spec, TargetPoint};
 
 use super::model_artifact::FirLaneDesign;
@@ -105,6 +106,8 @@ pub enum T403FirError {
         /// 原说明。
         message: String,
     },
+    /// 输出装配问题（D/lanes 越界、Applied 却缺 FIR、或非 Applied 却带 FIR 等内部不一致）。
+    InvalidLayout(String),
 }
 
 impl std::fmt::Display for T403FirError {
@@ -123,6 +126,18 @@ impl std::fmt::Display for T403FirError {
                     "lane {lane} has invalid T403 configuration ({code}): {message}"
                 )
             }
+            Self::InvalidLayout(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl T403FirError {
+    /// 稳定错误码：配置错误保留设计核的码；内部装配错误给稳定兜底码。
+    pub fn code(&self) -> &str {
+        match self {
+            Self::DuplicateLane(_) => "E_SOLVE_FIR_LANE",
+            Self::InvalidConfig { code, .. } => code.as_str(),
+            Self::InvalidLayout(_) => "E_SOLVE_FIR",
         }
     }
 }
@@ -292,6 +307,102 @@ pub fn design_t403_fir_lanes(
         outcomes.push(design_t403_fir_lane(input)?);
     }
     Ok(outcomes)
+}
+
+/// 把逐 lane 决策变成 ABI v4 `PostFirSection`：Applied lane 用设计系数；其余 lane 一律写
+/// 纯延迟 δ@D（`taps = D + 1`、`coeff[D] = 1.0`、`phase_family = 0`）。这与拼装桥
+/// `attach_fir_lanes_to_artifact` 的 δ 形状逐字节一致（同一 D / 同一 f32 字节序）。
+///
+/// `outcomes` 只包含本次要求设计的 lane；未出现的 lane（没要求设计/未校准/按策略排除的 sub 等）
+/// 同样填 δ@D。`lanes` 是方案的矩阵/输出 lane 数（真实 T403 基线是 22，不是 7）。
+pub fn post_fir_section_from_outcomes(
+    lanes: u16,
+    latency_samples: u32,
+    outcomes: &[T403FirLaneOutcome],
+) -> Result<PostFirSection, T403FirError> {
+    let invalid = |message: String| T403FirError::InvalidLayout(message);
+    if lanes == 0 {
+        return Err(invalid(
+            "lanes must be >= 1: a post_fir section needs one entry per matrix lane".to_string(),
+        ));
+    }
+    if latency_samples as usize >= MAX_POST_FIR_TAPS as usize {
+        return Err(invalid(format!(
+            "latency_samples {latency_samples} is too large: delta@D needs D + 1 <= {MAX_POST_FIR_TAPS} taps"
+        )));
+    }
+    let mut by_lane: std::collections::BTreeMap<u16, &T403FirLaneOutcome> =
+        std::collections::BTreeMap::new();
+    for outcome in outcomes {
+        if outcome.lane >= lanes {
+            return Err(invalid(format!(
+                "outcome lane {} is outside the {lanes} plan lane(s)",
+                outcome.lane
+            )));
+        }
+        if by_lane.insert(outcome.lane, outcome).is_some() {
+            return Err(invalid(format!(
+                "lane {} appears more than once in the T403 outcomes",
+                outcome.lane
+            )));
+        }
+        if matches!(outcome.status, T403FirLaneStatus::Applied) != outcome.fir.is_some() {
+            return Err(invalid(format!(
+                "lane {} has status {:?} but fir {} present: an applied lane needs FIR and a fallback lane must not carry one",
+                outcome.lane,
+                outcome.status,
+                if outcome.fir.is_some() { "is" } else { "is not" }
+            )));
+        }
+    }
+    let mut entries = Vec::with_capacity(usize::from(lanes));
+    for lane in 0..lanes {
+        let (phase_family, coeffs) =
+            match by_lane.get(&lane).and_then(|outcome| outcome.fir.as_ref()) {
+                Some(fir) => (fir.phase_family, fir.coeffs.clone()),
+                None => {
+                    let mut delta = vec![0.0f32; latency_samples as usize + 1];
+                    delta[latency_samples as usize] = 1.0;
+                    (0, delta)
+                }
+            };
+        if coeffs.is_empty() || coeffs.len() > MAX_POST_FIR_TAPS as usize {
+            return Err(invalid(format!(
+                "lane {lane} has {} taps, allowed 1..={MAX_POST_FIR_TAPS}",
+                coeffs.len()
+            )));
+        }
+        if phase_family > 3 {
+            return Err(invalid(format!(
+                "lane {lane} phase_family {phase_family} is not in 0..=3"
+            )));
+        }
+        if let Some((tap, value)) = coeffs
+            .iter()
+            .enumerate()
+            .find(|(_, value)| !value.is_finite())
+        {
+            return Err(invalid(format!(
+                "lane {lane} coeffs[{tap}] is not finite: {value}"
+            )));
+        }
+        let peak = khaen_core::plan::fir_peak_index(&coeffs);
+        if peak < latency_samples as usize {
+            return Err(invalid(format!(
+                "lane {lane} peaks at {peak}, earlier than the declared latency_samples {latency_samples}: refusing to emit an early FIR"
+            )));
+        }
+        entries.push(LaneFir {
+            lane,
+            phase_family,
+            coeffs,
+        });
+    }
+    Ok(PostFirSection {
+        lanes,
+        latency_samples,
+        entries,
+    })
 }
 
 #[cfg(test)]
@@ -616,5 +727,74 @@ mod tests {
             sub.fir.is_some(),
             "ch7 passes the flat-target gate; T403a-5 policy may omit it"
         );
+    }
+
+    #[test]
+    fn post_fir_section_keeps_applied_fir_and_fills_every_other_lane_with_delta_at_d() {
+        let spec = T403Spec::new(64, [500.0, 8000.0], 32);
+        let ir = impulse(32, 64);
+        let target = flat();
+        let applied = design_t403_fir_lane(&T403FirLaneInput {
+            lane: 0,
+            ir: &ir,
+            target: &target,
+            spec: &spec,
+        })
+        .expect("applied design");
+        let mut fallback = applied.clone();
+        fallback.lane = 1;
+        fallback.status = T403FirLaneStatus::FallbackGate;
+        fallback.fir = None;
+        let section =
+            post_fir_section_from_outcomes(4, 32, &[applied.clone(), fallback]).expect("section");
+        assert_eq!(section.lanes, 4);
+        assert_eq!(section.latency_samples, 32);
+        assert_eq!(section.entries.len(), 4);
+        for (index, entry) in section.entries.iter().enumerate() {
+            assert_eq!(entry.lane, index as u16);
+        }
+        assert_eq!(section.entries[0].coeffs, applied.fir.expect("fir").coeffs);
+        for lane in [1usize, 2, 3] {
+            let delta = &section.entries[lane];
+            assert_eq!(delta.phase_family, 0);
+            assert_eq!(delta.coeffs.len(), 33);
+            assert_eq!(delta.coeffs[32], 1.0);
+            assert!((0..32).all(|tap| delta.coeffs[tap] == 0.0));
+            assert_eq!(delta.peak_index(), 32);
+        }
+    }
+
+    #[test]
+    fn post_fir_section_rejects_inconsistent_outcomes_and_oversized_d() {
+        let spec = T403Spec::new(64, [500.0, 8000.0], 32);
+        let ir = impulse(32, 64);
+        let target = flat();
+        let applied = design_t403_fir_lane(&T403FirLaneInput {
+            lane: 0,
+            ir: &ir,
+            target: &target,
+            spec: &spec,
+        })
+        .expect("applied design");
+        assert!(matches!(
+            post_fir_section_from_outcomes(0, 32, &[]),
+            Err(T403FirError::InvalidLayout(_))
+        ));
+        assert!(matches!(
+            post_fir_section_from_outcomes(2, 4096, &[]),
+            Err(T403FirError::InvalidLayout(_))
+        ));
+        let mut missing_fir = applied.clone();
+        missing_fir.status = T403FirLaneStatus::FallbackGate;
+        assert!(matches!(
+            post_fir_section_from_outcomes(2, 32, &[missing_fir]),
+            Err(T403FirError::InvalidLayout(_))
+        ));
+        let mut unexpected_fir = applied.clone();
+        unexpected_fir.status = T403FirLaneStatus::FallbackGate;
+        assert!(matches!(
+            post_fir_section_from_outcomes(2, 32, &[applied.clone(), unexpected_fir]),
+            Err(T403FirError::InvalidLayout(_))
+        ));
     }
 }

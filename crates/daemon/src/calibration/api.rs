@@ -637,7 +637,14 @@ pub(crate) async fn create_job(
             };
             if let Err(error) = reject_unknown_fields(
                 inputs_object,
-                &["project", "group_curves", "stimulus", "block_size", "channels"],
+                &[
+                    "project",
+                    "group_curves",
+                    "stimulus",
+                    "block_size",
+                    "channels",
+                    "fir",
+                ],
                 "inputs",
             ) {
                 return error.into_response();
@@ -1437,7 +1444,7 @@ fn step_json(step: &JobStep) -> Value {
     })
 }
 
-/// 求解 job 的 inputs 回显（T28；原始请求形状：project/group_curves/stimulus/block_size/channels，
+/// 求解 job 的 inputs 回显（T28；原始请求形状：project/group_curves/stimulus/block_size/channels/fir，
 /// 不补默认值——缺省由求解器按 StimulusSpec::default / DEFAULT_BLOCK_SIZE 解释）。
 fn solve_inputs_json(inputs: &SolveJobInputs) -> Value {
     json!({
@@ -1450,6 +1457,7 @@ fn solve_inputs_json(inputs: &SolveJobInputs) -> Value {
             .unwrap_or(Value::Null),
         "block_size": inputs.block_size,
         "channels": inputs.channels,
+        "fir": inputs.fir,
     })
 }
 
@@ -1624,7 +1632,7 @@ fn job_reasons(record: &JobRecord) -> Map<String, Value> {
         "inputs",
         record.inputs.is_none(),
         if solve {
-            "solve jobs take no uploaded recordings and no rt-host session inputs: project/group_curves/stimulus/block_size/channels are echoed as inputs_solve"
+            "solve jobs take no uploaded recordings and no rt-host session inputs: project/group_curves/stimulus/block_size/channels/fir are echoed as inputs_solve"
         } else if measure {
             "measure-only jobs take no uploaded recordings and no rt-host session inputs: project/channels/level_dbfs/sample_rate_hz are echoed as inputs_measure"
         } else if rt_host {

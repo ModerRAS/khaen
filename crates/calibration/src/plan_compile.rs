@@ -1,4 +1,6 @@
-//! 方案编译（T66 的 v2 部分）：把设计/校准产物编译成 plan ABI v3 字节，并给出可复现摘要。
+//! 方案编译（T66 的 v2 部分）：把设计/校准产物编译成 plan 字节，并给出可复现摘要。
+//! T403b：可选追加 `post_fir`（每 lane 混合相位 FIR）时编码 ABI v4；不传时仍逐字节
+//! 产出原来的 ABI v3 方案（既有调用方/字节/graph_id 不变）。
 //!
 //! 输入是生产链路里已有的 `khaen_designer::modal_peq::PeqDesign`（每通道对模态频段的
 //! RBJ biquad 链）；输出是 **合法的方案字节 + sha256 + graph_id**，可直接交给 daemon 的
@@ -14,7 +16,10 @@
 
 use std::fmt;
 
-use khaen_core::plan::{PeqSection, Plan, ProtectionEntry, ProtectionSection};
+use khaen_core::plan::{
+    fir_peak_index, PeqSection, Plan, PostFirSection, ProtectionEntry, ProtectionSection,
+    MAX_POST_FIR_TAPS,
+};
 use khaen_core::rt::{BLOCK_SIZES, SAMPLE_RATES_HZ};
 use khaen_designer::modal_peq::PeqDesign;
 use khaen_plan_builder::{PlanBuilder, PlanConfig};
@@ -44,6 +49,8 @@ pub mod error {
     pub const BUILD_REJECTED: &str = "build_rejected";
     /// 组装出的方案无法编码（ABI 边界，正常不可达）。
     pub const ENCODE_FAILED: &str = "encode_failed";
+    /// 可选的 `post_fir` 段不合法（lanes/覆盖/系数/峰早于声明 D）。
+    pub const POST_FIR_INVALID: &str = "post_fir_invalid";
 }
 
 /// 方案编译错误：稳定码 + 给人看的说明。
@@ -172,11 +179,11 @@ impl PlanCompileOptions {
 pub struct CompiledPlan {
     /// 组装好的方案（未经 ABI 编码前的结构）。
     pub plan: Plan,
-    /// ABI v3 字节（`Plan::encode_checked` 产物，可复现）。
+    /// 方案字节（`Plan::encode_checked` 产物：无 post_fir 为 ABI v3，有 post_fir 为 ABI v4；可复现）。
     pub bytes: Vec<u8>,
     /// `bytes` 的 sha256（64 位小写十六进制）。
     pub sha256: String,
-    /// 方案 graph_id（ABI v3 契约：sha256("khaen-plan/v3"‖body) 的十六进制）。
+    /// 方案 graph_id（契约：无 post_fir 用 v3 域，有 post_fir 用 v4 域）。
     pub graph_id: String,
 }
 
@@ -187,12 +194,25 @@ impl CompiledPlan {
     }
 }
 
-/// 把一个模态 PEQ 设计编译成 plan ABI v3 字节。
+/// 把一个模态 PEQ 设计编译成 plan ABI v3 字节（不追加 post_fir；行为与 T403b 之前逐字节相同）。
 ///
 /// 确定性：同一 `design` + 同一 `options` 永远产出同一 `bytes` / `sha256` / `graph_id`。
 pub fn compile_peq_design(
     design: &PeqDesign,
     options: &PlanCompileOptions,
+) -> Result<CompiledPlan, PlanCompileError> {
+    compile_peq_design_with_post_fir(design, options, None)
+}
+
+/// 与 [`compile_peq_design`] 相同，但可选追加每 lane `post_fir`（ABI v4）。
+///
+/// `post_fir = None` 时与旧函数完全等价（输出逐字节相同的 ABI v3）；`Some` 时验证
+/// 段形状（lanes == channels、每 lane 恰好一条、taps 1..=4096、系数有限、峰不早于声明 D）
+/// 并编码 ABI v4。语义准入（保护段/矩阵等预算）仍由调用方过 `khaen_host::admission::admit`。
+pub fn compile_peq_design_with_post_fir(
+    design: &PeqDesign,
+    options: &PlanCompileOptions,
+    post_fir: Option<&PostFirSection>,
 ) -> Result<CompiledPlan, PlanCompileError> {
     options.validate()?;
     if design.channels.is_empty() {
@@ -302,12 +322,16 @@ pub fn compile_peq_design(
         entries,
     })
     .set_routing_identity(options.channels);
-    let plan = builder.build().map_err(|err| {
+    let mut plan = builder.build().map_err(|err| {
         PlanCompileError::new(
             error::BUILD_REJECTED,
             format!("{} ({}, stage {:?})", err, err.code().as_str(), err.stage()),
         )
     })?;
+    if let Some(section) = post_fir {
+        validate_post_fir(section, options.channels)?;
+        plan.post_fir = Some(section.clone());
+    }
     let bytes = plan.encode_checked().map_err(|err| {
         PlanCompileError::new(
             error::ENCODE_FAILED,
@@ -322,4 +346,65 @@ pub fn compile_peq_design(
         sha256,
         graph_id,
     })
+}
+
+/// 编译前的 `post_fir` 形状校验（fail-closed；不重跑设计门，只保证 ABI/语义形状）。
+fn validate_post_fir(section: &PostFirSection, channels: u16) -> Result<(), PlanCompileError> {
+    let bad = |message: String| Err(PlanCompileError::new(error::POST_FIR_INVALID, message));
+    if section.lanes != channels {
+        return bad(format!(
+            "post_fir declares {} lane(s) but the plan has {channels}",
+            section.lanes
+        ));
+    }
+    let lanes = usize::from(channels);
+    let mut seen = vec![false; lanes];
+    for entry in &section.entries {
+        let lane = usize::from(entry.lane);
+        if lane >= lanes {
+            return bad(format!(
+                "post_fir lane {} is outside the {} plan lane(s)",
+                entry.lane, channels
+            ));
+        }
+        if seen[lane] {
+            return bad(format!("post_fir has more than one entry for lane {lane}"));
+        }
+        seen[lane] = true;
+        if entry.coeffs.is_empty() || entry.coeffs.len() > MAX_POST_FIR_TAPS as usize {
+            return bad(format!(
+                "post_fir lane {lane} has {} taps, allowed 1..={MAX_POST_FIR_TAPS}",
+                entry.coeffs.len()
+            ));
+        }
+        if entry.phase_family > 3 {
+            return bad(format!(
+                "post_fir lane {lane} phase_family {} is not in 0..=3",
+                entry.phase_family
+            ));
+        }
+        if let Some((tap, value)) = entry
+            .coeffs
+            .iter()
+            .enumerate()
+            .find(|(_, value)| !value.is_finite())
+        {
+            return bad(format!(
+                "post_fir lane {lane} coeffs[{tap}] is not finite: {value}"
+            ));
+        }
+        let peak = fir_peak_index(&entry.coeffs);
+        if peak < section.latency_samples as usize {
+            return bad(format!(
+                "post_fir lane {lane} peaks at {peak}, earlier than the declared latency_samples {}",
+                section.latency_samples
+            ));
+        }
+    }
+    if let Some(missing) = seen.iter().position(|present| !present) {
+        return bad(format!(
+            "post_fir is missing lane {missing}: every one of the {channels} lane(s) needs exactly one entry"
+        ));
+    }
+    Ok(())
 }

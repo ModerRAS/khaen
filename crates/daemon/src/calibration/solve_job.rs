@@ -108,9 +108,13 @@ use khaen_calibration::peq_fit::{
     fit_peq, PeqFitOptions, PeqFitRequest, PositionCurve, TargetSource, E_TARGET_CURVE_INVALID,
     REFERENCE_FREQ_HZ,
 };
-use khaen_calibration::plan_compile::{compile_peq_design, PlanCompileOptions, PLAN_ARTIFACT_PATH};
+use khaen_calibration::plan_compile::{
+    compile_peq_design_with_post_fir, PlanCompileOptions, PLAN_ARTIFACT_PATH,
+};
 use khaen_calibration::positions::{MultipointPlan, MultipointPosition};
+use khaen_core::plan::{PostFirSection, MAX_POST_FIR_TAPS};
 use khaen_designer::modal_peq::{ChannelPeq, CurvePoint, PeqDesign};
+use khaen_designer::t403::{PhasePolicy, T403Spec, TargetPoint as T403TargetPoint};
 use khaen_designer::targets::TargetCurve;
 use khaen_host::admission::{admit, AdmissionLimits, DEFAULT_MAX_DAC_CHANNELS};
 
@@ -121,10 +125,14 @@ use crate::calibration::measure_job::{
     is_valid_project_id, PROJECT_MANIFEST_FILE, PROJECT_MEASUREMENT_DIR, PROJECT_MEASUREMENT_INDEX,
 };
 use crate::calibration::measure_tool::TOOL_RECEIPT_FILE;
+use crate::calibration::t403_fir::{
+    design_t403_fir_lanes, post_fir_section_from_outcomes, T403FirLaneInput, T403FirLaneOutcome,
+};
 use crate::calibration::targets::{
     is_curve_id, read_curve_file, CurveReadError, GroupsDerivation, GROUP_ALL, GROUP_CUSTOM,
     GROUP_FRONT, GROUP_HEIGHT, GROUP_IDS, GROUP_SUB, GROUP_SURROUND, TARGETS_DIR,
 };
+use crate::model::calibration::FIR_LANES_SCHEMA;
 
 // ---------------------------------------------------------------------------
 // 常量（schema / 路径 / 步骤 / 稳定错误码）
@@ -144,6 +152,10 @@ pub const PLAN_DIR: &str = "plan";
 pub const PLAN_FILE: &str = "plan.bin";
 /// 方案文件 schema（ABI v3 的报告口径）。
 pub const PLAN_SCHEMA: &str = "khaen-plan/v3";
+/// 带 `post_fir` 的 ABI v4 方案报告 schema。
+pub const PLAN_SCHEMA_V4: &str = "khaen-plan/v4";
+/// 求解结果里 T403 FIR 诊断块的 schema。
+pub const FIR_SOLUTION_SCHEMA: &str = "khaen-t403-solve-fir/v1";
 /// 求解判定：**预测**（拟合残差 + 准入），不是测量 PASS。
 pub const VERDICT_PREDICTED_ONLY: &str = "PREDICTED_ONLY";
 
@@ -210,6 +222,9 @@ pub const HOLD_POSITION: &str = "H1";
 pub const MIC_ORIENTATION: &str = "90deg";
 /// 相位基准语义（幅度拟合不消费相位，用 T49 的 aligned_segment 契约值）。
 pub const PHASE_REF: &str = "aligned_segment";
+
+/// T403 FIR 设计/装配失败（单 lane 门失败是回退，不是错误）。
+pub const E_SOLVE_FIR: &str = "E_SOLVE_FIR";
 
 /// 求解失败：稳定错误码 + 失败步骤 + 人读说明。
 ///
@@ -1023,6 +1038,152 @@ pub fn resolve_stimulus(input: Option<&StimulusInput>, project_dir: &Path) -> St
     }
 }
 
+/// T403 混合相位 FIR 的相位策略（REST 输入；缺省 = zero）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SolveFirPhaseInput {
+    /// `zero`（全带零相位）或 `budget`（D 预算内的受限相位修正）。
+    pub mode: String,
+    /// budget 高带比例（`mode=budget` 必填）。
+    #[serde(default)]
+    pub frac: Option<f64>,
+    /// budget 低频（<500 Hz）比例；缺省 = `frac`。
+    #[serde(default)]
+    pub frac_lo: Option<f64>,
+}
+
+/// 求解 job 的可选 T403 FIR 设计请求（`inputs.fir`；缺省整个求解仍只产出 PEQ/ABI v3）。
+///
+/// 字段口径与 `khaen_designer::t403::T403Spec` 同名同义；`taps`/`band_hz`/`latency_samples`/`lanes`
+/// 必填，其余缺省按 T403Spec::default（1/3 oct 平滑、+6/−12 dB、Zero、默认 1/5/0.5 dB 门）。
+/// `lanes` 是**明确要求设计 FIR 的 DAC lane 列表**（由调用方决定，例如是否排除 sub）；不在列表里的
+/// lane 全部由 `post_fir`/拼装桥写 δ@D。本模块不替调用方选路线或 sub 策略。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SolveFirInputs {
+    /// FIR taps（8..=4096，ABI v4 上限）。
+    pub taps: u32,
+    /// 校正带 `[lo_hz, hi_hz]`（20..=20000，lo<hi）。
+    pub band_hz: [f64; 2],
+    /// 声明对齐延迟 D（samples；D+1 <= 4096，且 <= 200 ms）。
+    pub latency_samples: u32,
+    /// 要求参与设计的 DAC lane（升序非必须，不可重复；越界/未测/无目标 -> 结构化失败）。
+    pub lanes: Vec<u16>,
+    /// 设计平滑宽度（oct；缺省 1/3）。
+    #[serde(default)]
+    pub smoothing_oct: Option<f64>,
+    /// 评估平滑宽度（oct；缺省 = smoothing_oct 或 1/3）。
+    #[serde(default)]
+    pub eval_smoothing_oct: Option<f64>,
+    /// 幅度提升上限（dB；缺省 6）。
+    #[serde(default)]
+    pub boost_db: Option<f64>,
+    /// 幅度衰减上限（dB；缺省 12）。
+    #[serde(default)]
+    pub cut_db: Option<f64>,
+    /// 相位策略；缺省 Zero。
+    #[serde(default)]
+    pub phase_policy: Option<SolveFirPhaseInput>,
+    /// 额外带限幅 `[lo_hz, hi_hz, cap_db]`。
+    #[serde(default)]
+    pub band_cap: Option<[f64; 3]>,
+    /// 质量门 `[max_mag_db, max_phase_deg, rms_db]`（缺省设计核的 1/5/0.5）。
+    #[serde(default)]
+    pub limits: Option<[f64; 3]>,
+}
+
+impl SolveFirInputs {
+    /// 把 REST 输入解析成 T403Spec（先做 ABI/设计核边界校验；错误是给人读的原因）。
+    pub fn to_spec(&self, sample_rate_hz: u32) -> Result<T403Spec, String> {
+        if self.taps < 8 || self.taps > MAX_POST_FIR_TAPS {
+            return Err(format!(
+                "fir.taps {} is outside 8..={MAX_POST_FIR_TAPS} (ABI v4 post_fir limit)",
+                self.taps
+            ));
+        }
+        if self.latency_samples as usize >= MAX_POST_FIR_TAPS as usize {
+            return Err(format!(
+                "fir.latency_samples {} is too large: delta@D needs D+1 <= {MAX_POST_FIR_TAPS} taps",
+                self.latency_samples
+            ));
+        }
+        let mut spec = T403Spec::new(self.taps as usize, self.band_hz, self.latency_samples);
+        spec.fs = f64::from(sample_rate_hz);
+        if let Some(value) = self.smoothing_oct {
+            spec.smooth_oct = value;
+            spec.eval_smooth_oct = value;
+        }
+        if let Some(value) = self.eval_smoothing_oct {
+            spec.eval_smooth_oct = value;
+        }
+        if let Some(value) = self.boost_db {
+            spec.boost_db = value;
+        }
+        if let Some(value) = self.cut_db {
+            spec.cut_db = value;
+        }
+        if let Some(cap) = self.band_cap {
+            spec.band_cap = Some((cap[0], cap[1], cap[2]));
+        }
+        if let Some(limits) = self.limits {
+            spec.limits = Some((limits[0], limits[1], limits[2]));
+        }
+        if let Some(policy) = &self.phase_policy {
+            match policy.mode.as_str() {
+                "zero" => {
+                    if policy.frac.is_some() || policy.frac_lo.is_some() {
+                        return Err("fir.phase_policy mode=zero takes no frac/frac_lo".to_string());
+                    }
+                }
+                "budget" => {
+                    let frac = policy.frac.ok_or_else(|| {
+                        "fir.phase_policy mode=budget requires frac (0..=1)".to_string()
+                    })?;
+                    spec.phase_policy = PhasePolicy::Budget {
+                        frac,
+                        frac_lo: policy.frac_lo,
+                    };
+                }
+                other => {
+                    return Err(format!(
+                        "fir.phase_policy.mode {other:?} must be \"zero\" or \"budget\""
+                    ));
+                }
+            }
+        }
+        spec.validate()
+            .map_err(|error| error.message().to_string())?;
+        Ok(spec)
+    }
+
+    /// 求解输入校验（validate 阶段；错误码 E_SOLVE_INPUT/字段路径与其它 inputs 校验同形）。
+    /// `sample_rate_hz` 是生效扫频采样率（显式值或默认 48 kHz；T403 只支持 48 kHz）。
+    pub fn validate_input(&self, sample_rate_hz: u32) -> Result<(), (String, String)> {
+        let bad = |reason: String| Err(("inputs.fir".to_string(), reason));
+        if self.lanes.is_empty() {
+            return bad(
+                "fir.lanes must list at least one DAC lane to design (other lanes stay delta@D)"
+                    .to_string(),
+            );
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for lane in &self.lanes {
+            if !seen.insert(*lane) {
+                return bad(format!("fir.lanes lists lane {lane} more than once"));
+            }
+            if *lane >= DEFAULT_MAX_DAC_CHANNELS {
+                return bad(format!(
+                    "fir.lanes entry {lane} is outside 0..{DEFAULT_MAX_DAC_CHANNELS}"
+                ));
+            }
+        }
+        if let Err(reason) = self.to_spec(sample_rate_hz) {
+            return bad(reason);
+        }
+        Ok(())
+    }
+}
+
 /// 求解 job 的输入（REST inputs 与 backend 共用同一形状）。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1042,6 +1203,9 @@ pub struct SolveJobInputs {
     /// 方案 DAC 宽度（None = 最大被处理通道号 + 1）。
     #[serde(default)]
     pub channels: Option<u16>,
+    /// 可选 T403 混合相位 FIR 设计（None = 只求 PEQ，输出 ABI v3 与旧行为逐字节相同）。
+    #[serde(default)]
+    pub fir: Option<SolveFirInputs>,
 }
 
 /// 解析后的求解请求（组 id 之外的全部参数都已落成强类型值）。
@@ -1057,6 +1221,8 @@ pub struct SolveRequest {
     pub block_size: u32,
     /// 方案 DAC 宽度（None = 从被处理通道推导）。
     pub channels: Option<u16>,
+    /// 可选 T403 FIR 设计请求（已通过 validate_solve_inputs；求解时解析成 spec）。
+    pub fir: Option<SolveFirInputs>,
 }
 
 /// 输入形状校验（API 层已校验；服务层/backend 不信任调用方）。
@@ -1111,6 +1277,14 @@ pub fn validate_solve_inputs(inputs: &SolveJobInputs) -> Result<(), (String, Str
             ));
         }
     }
+    if let Some(fir) = &inputs.fir {
+        let sample_rate_hz = inputs
+            .stimulus
+            .as_ref()
+            .and_then(|stimulus| stimulus.sample_rate_hz)
+            .unwrap_or(48_000);
+        fir.validate_input(sample_rate_hz)?;
+    }
     Ok(())
 }
 
@@ -1161,6 +1335,7 @@ pub fn resolve_solve_request(
             .block_size
             .unwrap_or(u32::from(khaen_core::rt::DEFAULT_BLOCK_SIZE)),
         channels: inputs.channels,
+        fir: inputs.fir.clone(),
     })
 }
 
@@ -1201,6 +1376,186 @@ pub fn settle_plan_channels(
         )),
         _ => Ok(request),
     }
+}
+
+// ---------------------------------------------------------------------------
+// T403 混合相位 FIR（可选 inputs.fir）：设计 -> post_fir/json 诊断
+// ---------------------------------------------------------------------------
+
+/// 一次求解里 T403 FIR 的设计结果（plan 的 post_fir 段与 solution 的审计块共用同一份 outcomes）。
+struct FirSolveData {
+    spec: T403Spec,
+    outcomes: Vec<T403FirLaneOutcome>,
+    section: PostFirSection,
+}
+
+/// 为显式请求的 lane 跑 `design_t403_fir_lanes`，并把结果装配成覆盖全部 plan lane 的 post_fir 段。
+///
+/// 单 lane 门失败/设计错误是回退（未通过 lane 不产生 FIR，由 `post_fir_section_from_outcomes` 写 δ@D）；
+/// 只有配置/输入错误（lane 未测/无目标、参数非法、重复 lane）才让整个求解结构化失败。
+fn solve_t403_fir(
+    fir: &SolveFirInputs,
+    sample_rate_hz: u32,
+    plan_channels: u16,
+    ir_samples: &BTreeMap<u16, Vec<f32>>,
+    targets: &BTreeMap<u16, Vec<T403TargetPoint>>,
+) -> Result<FirSolveData, SolveError> {
+    let spec = fir.to_spec(sample_rate_hz).map_err(|reason| {
+        SolveError::new(
+            E_SOLVE_FIR,
+            STAGE_SOLVE_G,
+            format!("inputs.fir cannot be used for this solve: {reason}"),
+        )
+    })?;
+    let mut ordered_lanes = fir.lanes.clone();
+    ordered_lanes.sort_unstable();
+    for lane in &ordered_lanes {
+        if *lane >= plan_channels {
+            return Err(SolveError::new(
+                E_SOLVE_FIR,
+                STAGE_SOLVE_G,
+                format!(
+                    "inputs.fir.lanes contains {lane}, but the plan only has {plan_channels} lane(s)"
+                ),
+            ));
+        }
+        if !ir_samples.contains_key(lane) {
+            let measured: Vec<u16> = ir_samples.keys().copied().collect();
+            return Err(SolveError::new(
+                E_SOLVE_FIR,
+                STAGE_SOLVE_G,
+                format!(
+                    "inputs.fir.lanes contains {lane}, which has no measured IR (measured lanes: {measured:?}); refusing to design a FIR for an unmeasured lane"
+                ),
+            ));
+        }
+        if !targets.contains_key(lane) {
+            return Err(SolveError::new(
+                E_SOLVE_FIR,
+                STAGE_SOLVE_G,
+                format!(
+                    "inputs.fir.lanes contains {lane}, which has no assigned target curve (requested lanes: {ordered_lanes:?}); refusing to design a FIR without a target"
+                ),
+            ));
+        }
+    }
+    let inputs: Vec<T403FirLaneInput<'_>> = ordered_lanes
+        .iter()
+        .map(|lane| T403FirLaneInput {
+            lane: *lane,
+            ir: ir_samples.get(lane).map_or(&[][..], Vec::as_slice),
+            target: targets.get(lane).map_or(&[][..], Vec::as_slice),
+            spec: &spec,
+        })
+        .collect();
+    let outcomes = design_t403_fir_lanes(&inputs).map_err(|error| {
+        SolveError::new(
+            E_SOLVE_FIR,
+            STAGE_SOLVE_G,
+            format!("T403 FIR design failed ({}): {error}", error.code()),
+        )
+    })?;
+    let section = post_fir_section_from_outcomes(plan_channels, fir.latency_samples, &outcomes)
+        .map_err(|error| {
+            SolveError::new(
+                E_SOLVE_FIR,
+                STAGE_COMPILE,
+                format!("T403 post_fir assembly failed ({}): {error}", error.code()),
+            )
+        })?;
+    Ok(FirSolveData {
+        spec,
+        outcomes,
+        section,
+    })
+}
+
+/// `solution.fir_lanes`：与产物 `fir_lanes` 段同形的机器载荷（schema/延迟/每 lane 系数与 sha）。
+fn fir_lanes_solution_json(section: &PostFirSection) -> Value {
+    let entries: Vec<Value> = section
+        .entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "lane": entry.lane,
+                "phase_family": entry.phase_family,
+                "coeffs": entry.coeffs,
+                "coeff_sha256": crate::model::calibration::fir_coeffs_sha256(&entry.coeffs),
+            })
+        })
+        .collect();
+    json!({
+        "schema": FIR_LANES_SCHEMA,
+        "latency_samples": section.latency_samples,
+        "entries": entries,
+    })
+}
+
+/// 一条 T403 lane 的审计记录（Applied 带系数 sha/长度；回退带门诊断或错误码）。
+fn fir_outcome_json(outcome: &T403FirLaneOutcome) -> Value {
+    let mut value = json!({
+        "lane": outcome.lane,
+        "status": outcome.status.as_str(),
+        "accepted": outcome.accepted,
+        "passed": outcome.passed,
+        "max_mag_error_db": outcome.max_mag_error_db,
+        "max_phase_error_deg": outcome.max_phase_error_deg,
+        "predicted_band_mag_rms_db": outcome.predicted_band_mag_rms_db,
+        "predicted_band_phase_rms_deg": outcome.predicted_band_phase_rms_deg,
+        "failures": outcome.failures,
+        "error_code": outcome.error_code,
+        "error_message": outcome.error_message,
+    });
+    if let Some(fir) = &outcome.fir {
+        value["phase_family"] = json!(fir.phase_family);
+        value["coeffs_len"] = json!(fir.coeffs.len());
+        value["coeff_sha256"] = json!(crate::model::calibration::fir_coeffs_sha256(&fir.coeffs));
+        value["peak_index"] = json!(khaen_core::plan::fir_peak_index(&fir.coeffs));
+    }
+    value
+}
+
+/// `solution.fir`：T403 配置与逐 lane 结论的审计块（不是 apply 输入；apply 读 `fir_lanes`）。
+fn fir_diagnostics_json(fir: &FirSolveData, plan_channels: u16) -> Value {
+    let outcomes: Vec<Value> = fir.outcomes.iter().map(fir_outcome_json).collect();
+    let applied_lanes: Vec<u16> = fir
+        .outcomes
+        .iter()
+        .filter(|outcome| outcome.fir.is_some())
+        .map(|outcome| outcome.lane)
+        .collect();
+    let fallback_lanes: Vec<u16> = fir
+        .outcomes
+        .iter()
+        .filter(|outcome| outcome.fir.is_none())
+        .map(|outcome| outcome.lane)
+        .collect();
+    let delta_lanes: Vec<u16> = (0..plan_channels)
+        .filter(|lane| !applied_lanes.contains(lane))
+        .collect();
+    json!({
+        "schema": FIR_SOLUTION_SCHEMA,
+        "in_plan": true,
+        "route": "T403 per-lane FIR designed by design_t403_fir_lanes; non-applied lanes are delta@D",
+        "spec": {
+            "taps": fir.spec.taps,
+            "band_hz": fir.spec.band_hz,
+            "latency_samples": fir.spec.delay_samples,
+            "phase_policy": fir.spec.phase_policy.label(),
+            "smoothing_oct": fir.spec.smooth_oct,
+            "eval_smooth_oct": fir.spec.eval_smooth_oct,
+            "boost_db": fir.spec.boost_db,
+            "cut_db": fir.spec.cut_db,
+            "band_cap": fir.spec.band_cap,
+            "limits": fir.spec.limits,
+        },
+        "plan_lanes": plan_channels,
+        "requested_lanes": fir.outcomes.iter().map(|outcome| outcome.lane).collect::<Vec<u16>>(),
+        "applied_lanes": applied_lanes,
+        "fallback_lanes": fallback_lanes,
+        "delta_lanes": delta_lanes,
+        "outcomes": outcomes,
+    })
 }
 
 /// 求解产物（写盘后的真实身份；plan 字节也带回，便于调用方二次校验）。
@@ -2056,6 +2411,8 @@ pub fn solve_project_with_stimulus(
     // ---- solve_g：读 IR -> 幅度曲线 -> 按组取曲线 -> PEQ fit ----
     let sample_rate_hz = stimulus.spec.sample_rate_hz;
     let mut measured: BTreeMap<u16, MeasuredCurve> = BTreeMap::new();
+    // T403 FIR 用原始 f32 IR（design_t403 的输入必须是 f32 量化后的样本，不能拿 dB 曲线倒推）。
+    let mut ir_samples_f32: BTreeMap<u16, Vec<f32>> = BTreeMap::new();
     let mut ir_entries: Vec<Value> = Vec::with_capacity(analysis.irs.len());
     for ir in &analysis.irs {
         let dac = u16::try_from(ir.channel).map_err(|_| {
@@ -2069,6 +2426,7 @@ pub fn solve_project_with_stimulus(
             )
         })?;
         let samples = read_ir_f32le(&ir.path, &ir.sha256)?;
+        let raw_f32: Vec<f32> = samples.iter().map(|&value| value as f32).collect();
         let curve = measured_curve(&samples, sample_rate_hz)?;
         ir_entries.push(json!({
             "channel": ir.channel,
@@ -2080,6 +2438,7 @@ pub fn solve_project_with_stimulus(
             "measured_curve_points": curve.grid.len(),
         }));
         measured.insert(dac, curve);
+        ir_samples_f32.insert(dac, raw_f32);
     }
     if measured.is_empty() {
         return Err(SolveError::new(
@@ -2106,6 +2465,7 @@ pub fn solve_project_with_stimulus(
         ));
     }
     let layout = derivation.layout.clone().unwrap_or_default();
+    let mut target_points_by_dac: BTreeMap<u16, Vec<T403TargetPoint>> = BTreeMap::new();
     let mut by_group: BTreeMap<String, Vec<ChannelTarget>> = BTreeMap::new();
     for assignment in &assignments {
         by_group
@@ -2120,6 +2480,15 @@ pub fn solve_project_with_stimulus(
     for (group, channels) in &by_group {
         let curve_id = channels[0].curve.clone();
         let loaded = load_group_target(project_dir, group, &curve_id, sample_rate_hz)?;
+        let target_points: Vec<T403TargetPoint> = loaded
+            .target
+            .raw_points()
+            .iter()
+            .map(|point| T403TargetPoint::new(point.freq_hz, point.mag_db))
+            .collect();
+        for channel in channels {
+            target_points_by_dac.insert(channel.dac, target_points.clone());
+        }
         let fit = fit_group(
             &request.project,
             &layout,
@@ -2162,7 +2531,7 @@ pub fn solve_project_with_stimulus(
         ));
     }
 
-    // ---- compile：设计 -> ABI v3 字节 + 准入预算 ----
+    // ---- compile：设计 -> ABI v3（无 FIR）或 v4（带 post_fir）字节 + 准入预算 ----
     let max_dac = design
         .channels
         .iter()
@@ -2191,6 +2560,17 @@ pub fn solve_project_with_stimulus(
             )
         })?,
     };
+    // T403 FIR 只在显式请求 inputs.fir 时设计；未请求时下面的输出与旧路径逐字节相同。
+    let fir_plan = match &request.fir {
+        Some(fir) => Some(solve_t403_fir(
+            fir,
+            sample_rate_hz,
+            plan_channels,
+            &ir_samples_f32,
+            &target_points_by_dac,
+        )?),
+        None => None,
+    };
     let compile_options = PlanCompileOptions {
         sample_rate: sample_rate_hz,
         block_size: request.block_size,
@@ -2198,7 +2578,12 @@ pub fn solve_project_with_stimulus(
         lane_gain_db: Vec::new(),
         lane_delay: Vec::new(),
     };
-    let compiled = compile_peq_design(&design, &compile_options).map_err(|error| {
+    let compiled = compile_peq_design_with_post_fir(
+        &design,
+        &compile_options,
+        fir_plan.as_ref().map(|fir| &fir.section),
+    )
+    .map_err(|error| {
         SolveError::new(
             E_SOLVE_PLAN,
             STAGE_COMPILE,
@@ -2223,6 +2608,11 @@ pub fn solve_project_with_stimulus(
     let plan_bytes = compiled.bytes.clone();
     let plan_sha256 = compiled.sha256.clone();
     let plan_graph_id = compiled.graph_id.clone();
+    let plan_schema = if fir_plan.is_some() {
+        PLAN_SCHEMA_V4
+    } else {
+        PLAN_SCHEMA
+    };
 
     // ---- bundle：写 plan.bin + solution.json，封 manifest ----
     let plan_path = project_dir.join(PLAN_ARTIFACT_PATH);
@@ -2313,14 +2703,48 @@ pub fn solve_project_with_stimulus(
         json!("inputs.stimulus is the effective declaration: the fields inputs.stimulus did not set were derived from the measurement tool receipt, and stimulus_source.fields records where every field came from (explicit request, measurement receipt, or the analysis default with its reason)"),
     ];
     solution_notes.extend(stimulus.notes().iter().map(|note| json!(note)));
-    let solution = json!({
+    let fir_input_json = match &request.fir {
+        Some(fir) => Some(serde_json::to_value(fir).map_err(|error| {
+            SolveError::new(
+                E_SOLVE_IO,
+                STAGE_BUNDLE,
+                format!("cannot serialize inputs.fir: {error}"),
+            )
+        })?),
+        None => None,
+    };
+    if let Some(fir) = &fir_plan {
+        let applied: Vec<u16> = fir
+            .outcomes
+            .iter()
+            .filter(|outcome| outcome.fir.is_some())
+            .map(|outcome| outcome.lane)
+            .collect();
+        let fallback: Vec<u16> = fir
+            .outcomes
+            .iter()
+            .filter(|outcome| outcome.fir.is_none())
+            .map(|outcome| outcome.lane)
+            .collect();
+        solution_notes.push(json!(format!(
+            "T403 FIR (inputs.fir): {} lane(s) requested, applied {:?}, fell back {:?}; every other plan lane (including the non-applied requested lanes) is pure delta@D with D={} (taps=D+1); single-lane gate/design failures do not abort the whole solve",
+            fir.outcomes.len(), applied, fallback, fir.spec.delay_samples
+        )));
+        solution_notes.push(json!("fir_lanes is the machine payload of the ABI v4 post_fir section (same shape as the calibration artifact field, coeff_sha256 included); artifact_from_solution carries it into the calibration artifact and the merged apply compiles the model (not an identity plan) with these FIRs. The verdict stays PREDICTED_ONLY: no acoustic re-measurement or device apply happened"));
+    }
+    let verdict_reason = if fir_plan.is_some() {
+        "a solved PEQ design and T403 per-lane FIR compiled into a plan ABI v4 file: the verdict is PREDICTED_ONLY (fit residual + designer gate + admission budget), not a measured PASS. Nothing is applied by this step: applying the plan or the merged calibration artifact is a separate explicit control-plane operation"
+    } else {
+        "a solved PEQ design compiled into a plan ABI v3 file: the verdict is PREDICTED_ONLY (fit residual + admission budget), not a measured PASS. Nothing is applied by this step: applying the plan is a separate explicit two-phase control-plane operation"
+    };
+    let mut solution = json!({
         "schema": SOLUTION_SCHEMA,
         "kind": JOB_KIND_CALIBRATION_SOLVE,
         "project": analysis.project,
         "verdict": {
             "status": VERDICT_PREDICTED_ONLY,
             "applied": false,
-            "reason": "a solved PEQ design compiled into a plan ABI v3 file: the verdict is PREDICTED_ONLY (fit residual + admission budget), not a measured PASS. Nothing is applied by this step: applying the plan is a separate explicit two-phase control-plane operation",
+            "reason": verdict_reason,
         },
         "inputs": {
             "project": request.project,
@@ -2356,7 +2780,7 @@ pub fn solve_project_with_stimulus(
             "sha256": plan_sha256,
             "bytes": plan_bytes.len(),
             "graph_id": plan_graph_id,
-            "schema": PLAN_SCHEMA,
+            "schema": plan_schema,
             "sample_rate_hz": sample_rate_hz,
             "block_size": request.block_size,
             "channels": plan_channels,
@@ -2392,6 +2816,33 @@ pub fn solve_project_with_stimulus(
         "not_applied": true,
         "notes": solution_notes,
     });
+    if let Some(fir) = &fir_plan {
+        let object = solution
+            .as_object_mut()
+            .expect("solution is built from a JSON object");
+        object.insert(
+            "fir_lanes".to_string(),
+            fir_lanes_solution_json(&fir.section),
+        );
+        object.insert("fir".to_string(), fir_diagnostics_json(fir, plan_channels));
+        if let Some(inputs) = object.get_mut("inputs").and_then(Value::as_object_mut) {
+            if let Some(fir_input) = fir_input_json {
+                inputs.insert("fir".to_string(), fir_input);
+            }
+        }
+        if let Some(plan) = object.get_mut("plan").and_then(Value::as_object_mut) {
+            plan.insert(
+                "post_fir".to_string(),
+                json!({
+                    "lanes": plan_channels,
+                    "latency_samples": fir.spec.delay_samples,
+                    "applied_lanes": fir.outcomes.iter().filter(|outcome| outcome.fir.is_some()).map(|outcome| outcome.lane).collect::<Vec<u16>>(),
+                    "delta_lanes": (0..plan_channels).filter(|lane| !fir.outcomes.iter().any(|outcome| outcome.fir.is_some() && outcome.lane == *lane)).collect::<Vec<u16>>(),
+                    "schema": FIR_LANES_SCHEMA,
+                }),
+            );
+        }
+    }
     let solution_bytes = serde_json::to_vec_pretty(&solution).map_err(|error| {
         SolveError::new(
             E_SOLVE_IO,

@@ -549,7 +549,12 @@ pub fn artifact_from_solution(
                 .join(", ")
         ));
     }
-    let artifact = json!({
+    if object.contains_key("fir_lanes") {
+        notes.push(
+            "fir_lanes was carried over verbatim from solution.json (T403 post_fir payload; schema khaen-fir-lanes/v1); the daemon re-parses the assembled artifact with CalibrationArtifact::parse below and refuses to emit bytes its own parser rejects".to_string(),
+        );
+    }
+    let mut artifact = json!({
         "schema": SCHEMA,
         "session_id": context.session_id,
         "sample_rate": context.sample_rate,
@@ -576,12 +581,35 @@ pub fn artifact_from_solution(
         "notes": notes,
         "diagnostics": null,
     });
+    let has_fir_lanes = match object.get("fir_lanes") {
+        Some(fir_lanes) => {
+            artifact
+                .as_object_mut()
+                .expect("artifact is built from a JSON object")
+                .insert("fir_lanes".to_string(), fir_lanes.clone());
+            true
+        }
+        None => false,
+    };
     let bytes = serde_json::to_vec_pretty(&artifact).map_err(|error| {
         ConversionError::new(
             code::SOLUTION_UNREADABLE,
             format!("cannot serialize the produced calibration artifact: {error}"),
         )
     })?;
+    if has_fir_lanes {
+        // The solution is user-editable input: re-parse with the same parser the apply path uses
+        // before returning any bytes (fail-closed on bad schema/lanes/coeffs/peak/sha).
+        if let Err(problem) = crate::model::calibration::CalibrationArtifact::parse(&bytes) {
+            return Err(ConversionError::new(
+                code::INVALID_FIR_LANES,
+                format!(
+                    "the fir_lanes carried by solution.json is rejected by the daemon artifact parser ({}: {}); no artifact was produced",
+                    problem.kind, problem.message
+                ),
+            ));
+        }
+    }
     Ok(SolutionArtifact {
         bytes,
         project: project.map(str::to_string),

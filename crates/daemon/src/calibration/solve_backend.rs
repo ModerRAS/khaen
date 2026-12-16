@@ -298,7 +298,7 @@ impl SolveJobBackend {
             StageFailure::failed(
                 E_SOLVE_PLAN,
                 format!(
-                    "the compiled plan {} does not decode as a khaen plan ABI v3 file: {error}",
+                    "the compiled plan {} does not decode as a khaen plan (ABI v3/v4) file: {error}",
                     plan_path.display()
                 ),
             )
@@ -437,7 +437,7 @@ impl SolveJobBackend {
             },
             "notes": [
                 "solution/solution.json and plan/plan.bin are the only copies: they live in the project directory and the job's own artifacts directory does not get a second copy (one plan, one path). The REST download is a read-only view over the project file, re-hashed on every request",
-                "the plan bytes were re-decoded as khaen plan ABI v3 and their graph_id/sample_rate/block_size were compared with solution.json before this report was written",
+                "the plan bytes were re-decoded as a khaen plan (ABI v3, or v4 with post_fir) and their graph_id/sample_rate/block_size were compared with solution.json before this report was written",
                 "every sha256 in this report was recomputed by the daemon from the bytes on disk and checked against the project manifest (sha256sum format) before the report was written",
                 "verdict is PREDICTED_ONLY (fit residual + admission budget): no remeasure/holdout was run, so this is not a measured PASS; the job never applies the plan (applying is a separate explicit two-phase control-plane operation that is not wired for this kind yet)",
             ],

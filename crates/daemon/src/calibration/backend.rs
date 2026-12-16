@@ -1242,12 +1242,12 @@ impl JobManagerCalibration {
         } else if job.kind == JOB_KIND_CALIBRATION_SOLVE {
             reasons.insert(
                 "inputs".to_string(),
-                "solve jobs take no uploaded recordings and no rt-host session inputs: project/group_curves/stimulus/block_size/channels are echoed as inputs_solve".to_string(),
+                "solve jobs take no uploaded recordings and no rt-host session inputs: project/group_curves/stimulus/block_size/channels/fir are echoed as inputs_solve".to_string(),
             );
             reasons.insert(
                 "result".to_string(),
                 format!(
-                    "job is {}: a solve job has no closed-loop comparison result. It solves a PEQ design from the project measurement + the per-group target curves and compiles it into projects/<project>/plan/plan.bin, recording projects/<project>/solution/solution.json; the job's own evidence is report.json. The verdict is PREDICTED_ONLY (fit residual + admission budget), not a measured PASS",
+                    "job is {}: a solve job has no closed-loop comparison result. It solves a PEQ design (plus optional T403 per-lane FIR when inputs.fir is given) from the project measurement + the per-group target curves and compiles it into projects/<project>/plan/plan.bin (ABI v3, or v4 with post_fir), recording projects/<project>/solution/solution.json; the job's own evidence is report.json. The verdict is PREDICTED_ONLY (fit residual (+ designer gate) + admission budget), not a measured PASS",
                     state.as_str()
                 ),
             );
@@ -1258,7 +1258,7 @@ impl JobManagerCalibration {
                         if meta.plan_sha256.is_some() && meta.plan_graph_id.is_some() =>
                     {
                         format!(
-                            "the project plan is projects/{}/plan/plan.bin (sha256 {}, graph_id {}): it was compiled by the solve step and re-decoded as plan ABI v3 by the bundle stage. The job itself never applies it: applying is a separate explicit two-phase control-plane operation (POST /api/calibration/jobs/{{id}}/apply with stage=prepare then stage=commit), and the daemon re-verifies solution.json / the project manifest.sha256 / the plan bytes against this job's report before it hands the plan to the control plane",
+                            "the project plan is projects/{}/plan/plan.bin (sha256 {}, graph_id {}): it was compiled by the solve step and re-decoded by the bundle stage (ABI v3, or v4 when the solve included T403 post_fir). The job itself never applies it: applying is a separate explicit two-phase control-plane operation (POST /api/calibration/jobs/{{id}}/apply with stage=prepare then stage=commit), and the daemon re-verifies solution.json / the project manifest.sha256 / the plan bytes against this job's report before it hands the plan to the control plane",
                             meta.project.as_deref().unwrap_or("?"),
                             meta.plan_sha256.as_deref().unwrap_or("?"),
                             meta.plan_graph_id.as_deref().unwrap_or("?")
@@ -3217,6 +3217,7 @@ mod tests {
             stimulus: None,
             block_size: None,
             channels,
+            fir: None,
         }
     }
 

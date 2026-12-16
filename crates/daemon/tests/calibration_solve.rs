@@ -390,6 +390,7 @@ fn request(project: &str, group_curves: BTreeMap<String, String>) -> SolveReques
         stimulus: stimulus(),
         block_size: u32::from(khaen_core::rt::DEFAULT_BLOCK_SIZE),
         channels: None,
+        fir: None,
     }
 }
 
@@ -769,6 +770,7 @@ fn solve_inputs_are_validated_with_stable_field_reasons() {
         stimulus: None,
         block_size: None,
         channels: None,
+        fir: None,
     };
     let error = resolve_solve_request(&inputs, "default").expect_err("bad curve id");
     assert_eq!(error.code(), E_SOLVE_INPUT);
@@ -781,6 +783,7 @@ fn solve_inputs_are_validated_with_stable_field_reasons() {
         stimulus: None,
         block_size: Some(100),
         channels: None,
+        fir: None,
     };
     let error = resolve_solve_request(&inputs, "default").expect_err("bad block size");
     assert_eq!(error.code(), E_SOLVE_INPUT);
@@ -793,6 +796,7 @@ fn solve_inputs_are_validated_with_stable_field_reasons() {
         stimulus: None,
         block_size: None,
         channels: Some(0),
+        fir: None,
     };
     let error = resolve_solve_request(&inputs, "default").expect_err("zero channels");
     assert_eq!(error.code(), E_SOLVE_INPUT);
@@ -1940,4 +1944,310 @@ async fn solve_apply_missing_plan_file_keeps_plan_unavailable() {
         "{detail}"
     );
     assert_eq!(detail["job"]["applied"], json!(false));
+}
+
+// ---------------------------------------------------------------------------
+// 8) T403b：可选 inputs.fir -> ABI v4 plan + solution.fir_lanes -> artifact
+// ---------------------------------------------------------------------------
+
+fn t403_fir_request() -> khaen_daemon::calibration::solve_job::SolveFirInputs {
+    khaen_daemon::calibration::solve_job::SolveFirInputs {
+        taps: 1024,
+        band_hz: [500.0, 8000.0],
+        latency_samples: 240,
+        lanes: vec![0, 1],
+        smoothing_oct: Some(0.333),
+        eval_smoothing_oct: Some(0.333),
+        boost_db: None,
+        cut_db: None,
+        phase_policy: None,
+        band_cap: None,
+        // Loose gate for this synthetic 240-sample delta fixture: this test is about
+        // wiring/serialization/compile, not about the T403 quality thresholds (the real
+        // IR gate replay is t403_fir::tests::real_t403_project_irs_through_gate_match_the_measured_gate_table).
+        limits: Some([100.0, 1000.0, 100.0]),
+    }
+}
+
+#[test]
+fn solve_with_explicit_fir_writes_abi_v4_plan_and_solution_carries_fir_lanes() {
+    let project = TempProject::new("fir");
+    write_two_channel_measurement(project.path());
+    let group = derivation();
+    let layout = group.layout.clone().expect("derived layout");
+    let curve = default_curve_group(project.path(), "front", &layout);
+    let mut request = request("demo", curves(&[("front", &curve)]));
+    request.fir = Some(t403_fir_request());
+
+    let solved = solve_project(project.path(), &request, &group).expect("FIR solve");
+    let solution = &solved.solution;
+    assert_eq!(
+        solution["plan"]["schema"],
+        json!("khaen-plan/v4"),
+        "{solution}"
+    );
+    assert_eq!(solution["plan"]["channels"], json!(2));
+    assert_eq!(solution["plan"]["post_fir"]["lanes"], json!(2));
+    assert_eq!(solution["fir"]["in_plan"], json!(true), "{solution}");
+    assert_eq!(solution["fir"]["schema"], json!("khaen-t403-solve-fir/v1"));
+    let outcomes = solution["fir"]["outcomes"].as_array().expect("outcomes");
+    assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+    let applied: Vec<u64> = solution["fir"]["applied_lanes"]
+        .as_array()
+        .expect("applied")
+        .iter()
+        .map(|value| value.as_u64().expect("lane"))
+        .collect();
+    assert!(
+        !applied.is_empty(),
+        "at least one lane must produce FIR with the loose test gate: {outcomes:?}"
+    );
+    let plan = Plan::decode(&solved.plan_bytes).expect("v4 plan decodes");
+    assert_eq!(
+        khaen_core::plan::Plan::decode(&solved.plan_bytes)
+            .expect("abi")
+            .graph_id_hex(),
+        solved.plan_graph_id
+    );
+    let post_fir = plan.post_fir.as_ref().expect("post_fir present");
+    assert_eq!(post_fir.lanes, 2);
+    assert_eq!(post_fir.latency_samples, 240);
+    assert_eq!(post_fir.entries.len(), 2);
+    let step = solution["fir_lanes"].as_object().expect("fir_lanes");
+    assert_eq!(
+        step["schema"],
+        json!(khaen_daemon::model::calibration::FIR_LANES_SCHEMA)
+    );
+    let entries = step["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 2);
+    for (lane, entry) in post_fir.entries.iter().enumerate() {
+        assert_eq!(entry.lane as usize, lane);
+        assert!(
+            entry.peak_index() >= 240,
+            "lane {lane} peaks at {}",
+            entry.peak_index()
+        );
+        let value = &entries[lane];
+        assert_eq!(value["lane"], json!(lane as u64));
+        assert_eq!(value["phase_family"], json!(entry.phase_family));
+        assert_eq!(
+            value["coeff_sha256"],
+            json!(khaen_daemon::model::calibration::fir_coeffs_sha256(
+                &entry.coeffs
+            ))
+        );
+        let json_coeffs: Vec<f32> = value["coeffs"]
+            .as_array()
+            .expect("coeffs")
+            .iter()
+            .map(|c| c.as_f64().expect("number") as f32)
+            .collect();
+        assert_eq!(
+            json_coeffs, entry.coeffs,
+            "lane {lane} plan vs solution coeffs"
+        );
+    }
+    // Same input twice -> byte-identical solution and plan (fir_lanes is deterministic).
+    let again = solve_project(project.path(), &request, &group).expect("FIR solve again");
+    assert_eq!(again.plan_bytes, solved.plan_bytes);
+    assert_eq!(again.solution_sha256, solved.solution_sha256);
+    assert_eq!(again.plan_sha256, solved.plan_sha256);
+
+    // solution -> artifact carries fir_lanes; the assembled artifact parses with the apply parser.
+    use khaen_daemon::calibration::model_artifact::{artifact_from_solution, ArtifactContext};
+    use khaen_daemon::model::calibration::CalibrationArtifact;
+    let context = ArtifactContext {
+        config_fingerprint: "fnv1a64:0000000000000000".to_string(),
+        sample_rate: RATE,
+        lanes: 2,
+        session_id: "cal-t403-solve".to_string(),
+    };
+    let artifact = artifact_from_solution(
+        &fs::read(&solved.solution_path).expect("solution bytes"),
+        &context,
+        Some("demo"),
+    )
+    .expect("artifact from FIR solution");
+    let parsed = CalibrationArtifact::parse(&artifact.bytes).expect("artifact parses");
+    let artifact_fir = parsed
+        .fir_lanes
+        .as_ref()
+        .expect("artifact fir_lanes present");
+    assert_eq!(artifact_fir.lanes, post_fir.lanes);
+    assert_eq!(artifact_fir.latency_samples, post_fir.latency_samples);
+    assert_eq!(artifact_fir.entries.len(), post_fir.entries.len());
+    for (left, right) in artifact_fir.entries.iter().zip(post_fir.entries.iter()) {
+        assert_eq!(left.lane, right.lane);
+        assert_eq!(left.phase_family, right.phase_family);
+        assert_eq!(left.coeffs, right.coeffs);
+    }
+    // The solution is user-editable: a corrupted fir_lanes payload is rejected by
+    // artifact_from_solution before any artifact bytes are returned (fail-closed).
+    let mut tampered: Value =
+        serde_json::from_slice(&fs::read(&solved.solution_path).expect("solution bytes"))
+            .expect("solution json");
+    tampered["fir_lanes"]["entries"][0]["coeff_sha256"] = json!("00");
+    let tampered_bytes = serde_json::to_vec(&tampered).expect("tampered bytes");
+    let error = artifact_from_solution(&tampered_bytes, &context, Some("demo"))
+        .expect_err("bad fir_lanes must be rejected");
+    assert_eq!(error.kind(), "invalid_fir_lanes", "{}", error.message());
+    assert!(
+        error.message().contains("coeff_sha256"),
+        "{}",
+        error.message()
+    );
+}
+
+#[test]
+fn solve_with_fir_rejects_an_unmeasured_lane_and_touches_no_artifacts() {
+    let project = TempProject::new("fir-bad-lane");
+    write_two_channel_measurement(project.path());
+    let group = derivation();
+    let layout = group.layout.clone().expect("derived layout");
+    let curve = default_curve_group(project.path(), "front", &layout);
+    let mut request = request("demo", curves(&[("front", &curve)]));
+    request.channels = Some(4); // lanes 0/1 are measured; lane 3 exists in the plan but has no IR
+    let mut fir = t403_fir_request();
+    fir.lanes = vec![0, 3];
+    request.fir = Some(fir);
+    let error = solve_project(project.path(), &request, &group).expect_err("unmeasured FIR lane");
+    expect_code(
+        &error,
+        khaen_daemon::calibration::solve_job::E_SOLVE_FIR,
+        STAGE_SOLVE_G,
+    );
+    assert!(error.message().contains("no measured IR"), "{}", error);
+    assert!(!project.path().join("solution/solution.json").exists());
+    assert!(!project.path().join("plan/plan.bin").exists());
+}
+
+#[test]
+fn solve_input_validation_covers_fir_shape() {
+    use khaen_daemon::calibration::solve_job::{validate_solve_inputs, SolveFirInputs};
+    let base = || SolveJobInputs {
+        project: None,
+        group_curves: curves(&[("front", &"c".repeat(64))]),
+        stimulus: None,
+        block_size: None,
+        channels: None,
+        fir: Some(t403_fir_request()),
+    };
+    validate_solve_inputs(&base()).expect("the test FIR request is valid");
+    let mut empty = base();
+    empty.fir.as_mut().unwrap().lanes.clear();
+    let (field, reason) = validate_solve_inputs(&empty).expect_err("empty fir.lanes");
+    assert_eq!(field, "inputs.fir");
+    assert!(reason.contains("at least one"), "{reason}");
+    let mut duplicate = base();
+    duplicate.fir.as_mut().unwrap().lanes = vec![1, 1];
+    let (_, reason) = validate_solve_inputs(&duplicate).expect_err("duplicate fir.lanes");
+    assert!(reason.contains("more than once"), "{reason}");
+    let mut huge = base();
+    huge.fir.as_mut().unwrap().taps = 4097;
+    let (_, reason) = validate_solve_inputs(&huge).expect_err("taps over ABI limit");
+    assert!(reason.contains("fir.taps"), "{reason}");
+    let mut late = base();
+    late.fir.as_mut().unwrap().latency_samples = 4096;
+    let (_, reason) = validate_solve_inputs(&late).expect_err("D too large for delta@D");
+    assert!(reason.contains("latency_samples"), "{reason}");
+    let mut bad_band = base();
+    bad_band.fir.as_mut().unwrap().band_hz = [8000.0, 500.0];
+    let (_, reason) = validate_solve_inputs(&bad_band).expect_err("inverted band");
+    assert!(reason.contains("band"), "{reason}");
+    let mut budget_without_frac = base();
+    budget_without_frac.fir.as_mut().unwrap().phase_policy =
+        Some(khaen_daemon::calibration::solve_job::SolveFirPhaseInput {
+            mode: "budget".into(),
+            frac: None,
+            frac_lo: None,
+        });
+    let (_, reason) = validate_solve_inputs(&budget_without_frac).expect_err("budget without frac");
+    assert!(reason.contains("requires frac"), "{reason}");
+    let mut zero_with_frac = base();
+    zero_with_frac.fir.as_mut().unwrap().phase_policy =
+        Some(khaen_daemon::calibration::solve_job::SolveFirPhaseInput {
+            mode: "zero".into(),
+            frac: Some(0.5),
+            frac_lo: None,
+        });
+    let (_, reason) = validate_solve_inputs(&zero_with_frac).expect_err("zero with frac");
+    assert!(reason.contains("takes no frac"), "{reason}");
+    let mut wrong_rate = base();
+    wrong_rate.stimulus = Some(khaen_daemon::calibration::solve_job::StimulusInput {
+        sample_rate_hz: Some(96_000),
+        ..Default::default()
+    });
+    let (_, reason) = validate_solve_inputs(&wrong_rate).expect_err("T403 only supports 48 kHz");
+    assert!(
+        reason.contains("48000") || reason.contains("48"),
+        "{reason}"
+    );
+    // Unknown fields inside fir are rejected by serde (deny_unknown_fields), not silently ignored.
+    let unknown = json!({
+        "group_curves": { "front": "c".repeat(64) },
+        "fir": { "taps": 1024, "band_hz": [500.0, 8000.0], "latency_samples": 240, "lanes": [0], "surprise": true }
+    });
+    assert!(serde_json::from_value::<SolveJobInputs>(unknown).is_err());
+    // The public type is nameable from the test (guards against accidental removal).
+    let _typed: Option<SolveFirInputs> = base().fir;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn solve_job_accepts_optional_fir_inputs_and_writes_a_v4_plan() {
+    let state = support::TempStateDir::new("solve-job-fir");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let server = spawn_solve_daemon(&state).await;
+    let mut body = solve_body("demo", "front", &curve);
+    body["inputs"]["fir"] = json!(t403_fir_request());
+    let created = create_solve_job(&server, &body).await;
+    assert_eq!(created.status, 202, "{}", created.body_text());
+    let created = created.json();
+    let job_id = created["job_id"].as_str().expect("job_id").to_string();
+    let detail = wait_solve_terminal(&server, &job_id).await;
+    let job = &detail["job"];
+    assert_eq!(job["status"], json!("succeeded"), "{detail}");
+    assert_eq!(
+        detail["inputs_solve"]["fir"]["taps"],
+        json!(1024),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["inputs_solve"]["fir"]["lanes"],
+        json!([0, 1]),
+        "{detail}"
+    );
+    assert_eq!(job["error"], Value::Null, "{detail}");
+    let project_dir = state.path().join("projects/demo");
+    let plan_bytes = fs::read(project_dir.join("plan/plan.bin")).expect("plan bytes");
+    let solution: Value = serde_json::from_slice(
+        &fs::read(project_dir.join("solution/solution.json")).expect("solution"),
+    )
+    .expect("solution json");
+    assert_eq!(
+        solution["plan"]["schema"],
+        json!("khaen-plan/v4"),
+        "{solution}"
+    );
+    assert_eq!(solution["fir_lanes"]["schema"], json!("khaen-fir-lanes/v1"));
+    assert_eq!(solution["inputs"]["fir"]["lanes"], json!([0, 1]));
+    assert!(
+        solution["fir"]["applied_lanes"]
+            .as_array()
+            .expect("applied")
+            .iter()
+            .any(|lane| lane == &json!(0)),
+        "{solution}"
+    );
+    let plan = Plan::decode(&plan_bytes).expect("v4 plan decodes");
+    let post_fir = plan.post_fir.as_ref().expect("post_fir present");
+    assert_eq!(post_fir.lanes, 2);
+    assert_eq!(post_fir.latency_samples, 240);
+    assert_eq!(post_fir.entries.len(), 2);
+    assert_eq!(solution["plan"]["graph_id"], json!(plan.graph_id_hex()));
+    // Job report / bundle also accepted the v4 plan (the job reached succeeded, not failed).
+    assert_eq!(
+        step_status(&detail, "bundle").as_deref(),
+        Some("succeeded"),
+        "{detail}"
+    );
 }
