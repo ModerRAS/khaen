@@ -5,7 +5,9 @@
 //!     --lanes 2 --latency 480 --out /tmp/t403.plan \
 //!     --lane 0:lane0.csv --lane 1:lane1.csv
 //!
-//! 设备形状（22 输入 / 22 DAC / 7 输出 lane，lane6 -> DAC7）：
+//! 旧 7-lane 夹具的显式拓扑示例（22 输入 / 22 DAC / 7 输出 lane，lane6 -> DAC7）：
+//! 注意：真实 T403 项目基线是 **22 lanes / 22 DAC**（CH0–CH5→lane0–5，CH7 sub→lane7）；
+//! 设备形状见下方 `--base` 示例。
 //!   t403_plan --lanes 7 --latency 480 --out /tmp/dev.plan \
 //!     --input-channels 22 --dac-channels 22 --dac-map 0,1,2,3,4,5,7 \
 //!     --delta-lanes 1,3,4,6 --lane 0:ch0.csv --lane 2:ch2.csv --lane 5:ch5.csv
