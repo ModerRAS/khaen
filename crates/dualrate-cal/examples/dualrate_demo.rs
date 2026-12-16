@@ -50,6 +50,7 @@ struct Args {
     fold_src: Vec<u16>,
     block_size: u32,
     hf_t403: bool,
+    hf_t403_multi: bool,
 }
 
 fn parse_args() -> Result<Args> {
@@ -65,6 +66,7 @@ fn parse_args() -> Result<Args> {
         fold_src: Vec::new(),
         block_size: 256,
         hf_t403: false,
+        hf_t403_multi: false,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -111,8 +113,12 @@ fn parse_args() -> Result<Args> {
             "--plan" => a.emit_plan = true,
             "--no-plan" => a.emit_plan = false,
             "--hf-t403" => a.hf_t403 = true,
+            "--hf-t403-multi" => {
+                a.hf_t403 = true;
+                a.hf_t403_multi = true;
+            }
             "-h" | "--help" => {
-                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 0,1,2,3,4,5,6] [--block-size N] [--hf-t403]");
+                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 0,1,2,3,4,5,6] [--block-size N] [--hf-t403] [--hf-t403-multi]");
                 std::process::exit(0);
             }
             other => bail!("未知参数 {other}"),
@@ -329,6 +335,7 @@ fn main() -> Result<()> {
         // 由 design_t403_hf 逐卫星折算 D = target_delay − 支路峰。
         let t403_opts = T403HfOptions {
             target_delay_samples: Some(cfg.target_delay as u32),
+            average_positions: args.hf_t403_multi,
             ..T403HfOptions::default()
         };
         let designed =
@@ -359,12 +366,15 @@ fn main() -> Result<()> {
             metrics[3].rms_complex_err_db,
         );
         t403_note = Some(format!(
-            "T403 HF 支路（实验）：{lanes} 只卫星，500 Hz–20 kHz / 20 ms / 4096 taps 混合相位，最大相位门误差 {max_phase:.2}°；全系统四频带复数误差 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB；500–16k 复误差 {:.2} dB。plan 仍 ABI v3、post_fir=None。T403 设计耗时 {t403_ms:.0} ms。注意：这是单参考位置、平直分支目标的实验接线，不等价于多位置联合 HF；全系统 HF/Full 仍比联合解差约 7 dB，生产不要用此档替代联合解。",
-            hf_500_16k.rms_complex_err_db
+            "T403 HF 支路（实验）：{lanes} 只卫星，{}，500 Hz–20 kHz / 20 ms / 4096 taps 混合相位，最大相位门误差 {max_phase:.2}°；全系统四频带复数误差 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB；500–16k 复误差 {:.2} dB。plan 仍 ABI v3、post_fir=None。T403 设计耗时 {t403_ms:.0} ms。注意：这是{}、平直分支目标的实验接线，不等价于多位置联合 HF；生产不要用此档替代联合解。",
+            if args.hf_t403_multi { "全位置 RMS 平均幅度 + 参考位置相位" } else { "单参考位置" },
+            hf_500_16k.rms_complex_err_db,
+            if args.hf_t403_multi { "多位置幅度平均" } else { "单参考位置" },
         ));
         t403_metrics = Some((metrics, hf_500_16k));
         println!(
-            "T403 HF 支路：{lanes} 只卫星，最大相位门误差 {max_phase:.2}°，全系统 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB，{t403_ms:.0} ms"
+            "T403 HF 支路：{lanes} 只卫星（{}），最大相位门误差 {max_phase:.2}°，全系统 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB，{t403_ms:.0} ms",
+            if args.hf_t403_multi { "多位置平均" } else { "单位置" }
         );
     }
 
@@ -968,7 +978,7 @@ fn main() -> Result<()> {
         "sim": truth,
         "config": cfg,
         "target_delay": cfg.target_delay,
-        "joint_options": { "hf_mode": format!("{:?}", args.hf_mode), "hf_phase": format!("{:?}", args.hf_phase), "joint_rounds": args.joint_rounds, "lf_taps": opts.lf_taps, "hf_taps": opts.hf_taps, "hf_t403": args.hf_t403 },
+        "joint_options": { "hf_mode": format!("{:?}", args.hf_mode), "hf_phase": format!("{:?}", args.hf_phase), "joint_rounds": args.joint_rounds, "lf_taps": opts.lf_taps, "hf_taps": opts.hf_taps, "hf_t403": args.hf_t403, "hf_t403_multi": args.hf_t403_multi },
         "t403_note": t403_note,
         "t403_metrics": t403_metrics.as_ref().map(|(m, h)| json!({ "system": m, "hf_500_16k": h })),
         "design_ms": design_ms,

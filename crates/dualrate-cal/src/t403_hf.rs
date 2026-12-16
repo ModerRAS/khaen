@@ -6,8 +6,9 @@
 //! 设计因果混合相位 FIR，产出可直接放进 `HfSolution.fir`（即 ABI v3 plan 的 HF lane
 //! fold FIR）的系数；不产生 `post_fir`，不要求 ABI v4。
 //!
-//! 边界：当前只用单个参考位置的支路响应（`position`，默认 0），不是多位置加权；
-//! 目标默认 500 Hz–20 kHz 平直（D-59 的 20 ms/4096 taps 高档），低频交给 LF/BC/PEQ。
+//! 边界：默认只用单个参考位置的支路响应（`position`，默认 0）；`average_positions=true`
+//! 时用全位置平均幅度 + 参考位置相位（多座位折中，不是逐位置最优）。目标默认
+//! 500 Hz–20 kHz 平直（D-59 的 20 ms/4096 taps 高档），低频交给 LF/BC/PEQ。
 
 use anyhow::{bail, Context, Result};
 
@@ -27,6 +28,9 @@ pub struct T403HfOptions {
     pub target_delay_samples: Option<u32>,
     /// 使用哪个测量位置的 HF 支路响应（0..P；默认 0）作为设计输入。
     pub position: usize,
+    /// 多位置平均：`true` 时幅度取全位置 RMS 平均、相位仍取 `position` 参考位置。
+    /// 默认 `false`（保持单位置实验行为）。
+    pub average_positions: bool,
     /// 目标幅度曲线（按 log-f 线性插值；默认 500–20k 平直 0 dB）。
     pub target: Vec<TargetPoint>,
 }
@@ -37,6 +41,7 @@ impl Default for T403HfOptions {
             spec: T403Spec::new(4096, [500.0, 20_000.0], 960),
             target_delay_samples: None,
             position: 0,
+            average_positions: false,
             target: vec![
                 TargetPoint::new(500.0, 0.0),
                 TargetPoint::new(20_000.0, 0.0),
@@ -98,9 +103,21 @@ pub fn design_t403_hf(
     let mut fir = Vec::with_capacity(n_hf);
     let mut lanes = Vec::with_capacity(n_hf);
     for s in 0..n_hf {
-        // HF 支路（identity W_HF）：C_HP·H[p][s]。
+        // HF 支路（identity W_HF）：C_HP·H[p][s]。多位置模式下幅度取全位置 RMS 平均，
+        // 相位保持参考位置（一个 FIR 无法同时对齐所有座位的绝对到达时间）。
         let branch: Vec<Cx> = (0..bins)
-            .map(|k| c_hp[k] * plants.positions[opts.position].h[s][k])
+            .map(|k| {
+                let reference = c_hp[k] * plants.positions[opts.position].h[s][k];
+                if !opts.average_positions {
+                    return reference;
+                }
+                let mut power = 0.0f64;
+                for p in 0..n_p {
+                    power += (c_hp[k] * plants.positions[p].h[s][k]).norm_sqr();
+                }
+                let avg_mag = (power / n_p as f64).sqrt();
+                Cx::from_polar(avg_mag, reference.arg())
+            })
             .collect();
         let ir = fft.irfft(&branch);
         let peak = find_peak(&ir);
@@ -168,5 +185,31 @@ mod tests {
         plants.n_hf_speakers = 0;
         o.position = 0;
         assert!(design_t403_hf(&plants, &cfg, &xover, &o).is_err());
+    }
+
+    #[test]
+    fn multi_position_average_equals_single_when_all_positions_are_identical() {
+        let cfg = DualRateConfig::default();
+        let (mut plants, _) = synthetic_plants(&cfg, &SimSpec::default()).unwrap();
+        // 只设计 1 只卫星，并把所有位置设成同一响应：平均幅度/参考相位应逐 bit 不变。
+        plants.n_hf_speakers = 1;
+        let first = plants.positions[0].clone();
+        for p in 1..plants.positions.len() {
+            plants.positions[p] = first.clone();
+        }
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let single = T403HfOptions {
+            spec: T403Spec::new(512, [500.0, 8_000.0], 120),
+            ..T403HfOptions::default()
+        };
+        let multi = T403HfOptions {
+            average_positions: true,
+            ..single.clone()
+        };
+        let a = design_t403_hf(&plants, &cfg, &xover, &single).unwrap();
+        let b = design_t403_hf(&plants, &cfg, &xover, &multi).unwrap();
+        assert_eq!(a.solution.fir.len(), 1);
+        assert_eq!(b.solution.fir.len(), 1);
+        assert_eq!(a.solution.fir[0], b.solution.fir[0]);
     }
 }
