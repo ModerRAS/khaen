@@ -31,6 +31,9 @@ pub struct T403HfOptions {
     /// 多位置平均：`true` 时幅度取全位置 RMS 平均、相位仍取 `position` 参考位置。
     /// 默认 `false`（保持单位置实验行为）。
     pub average_positions: bool,
+    /// 仅 `average_positions=true` 时有效：先按各位置支路 IR 峰对齐到参考峰，再做复数平均
+    /// （而不是 RMS 幅度 + 参考相位）。默认 `false`。
+    pub align_positions: bool,
     /// 目标幅度曲线（按 log-f 线性插值；默认 500–20k 平直 0 dB）。
     pub target: Vec<TargetPoint>,
 }
@@ -42,6 +45,7 @@ impl Default for T403HfOptions {
             target_delay_samples: None,
             position: 0,
             average_positions: false,
+            align_positions: false,
             target: vec![
                 TargetPoint::new(500.0, 0.0),
                 TargetPoint::new(20_000.0, 0.0),
@@ -105,20 +109,49 @@ pub fn design_t403_hf(
     for s in 0..n_hf {
         // HF 支路（identity W_HF）：C_HP·H[p][s]。多位置模式下幅度取全位置 RMS 平均，
         // 相位保持参考位置（一个 FIR 无法同时对齐所有座位的绝对到达时间）。
-        let branch: Vec<Cx> = (0..bins)
-            .map(|k| {
-                let reference = c_hp[k] * plants.positions[opts.position].h[s][k];
-                if !opts.average_positions {
-                    return reference;
-                }
-                let mut power = 0.0f64;
-                for p in 0..n_p {
-                    power += (c_hp[k] * plants.positions[p].h[s][k]).norm_sqr();
-                }
-                let avg_mag = (power / n_p as f64).sqrt();
-                Cx::from_polar(avg_mag, reference.arg())
-            })
-            .collect();
+        let branch: Vec<Cx> = if opts.average_positions && opts.align_positions {
+            // 逐位置建支路 IR，找峰，再按峰差做相位旋转后复数平均。
+            let mut branches: Vec<Vec<Cx>> = Vec::with_capacity(n_p);
+            let mut peaks: Vec<usize> = Vec::with_capacity(n_p);
+            for p in 0..n_p {
+                let b: Vec<Cx> = (0..bins)
+                    .map(|k| c_hp[k] * plants.positions[p].h[s][k])
+                    .collect();
+                let ir = fft.irfft(&b);
+                peaks.push(find_peak(&ir));
+                branches.push(b);
+            }
+            let ref_peak = peaks[opts.position] as f64;
+            (0..bins)
+                .map(|k| {
+                    let mut sum = Cx::new(0.0, 0.0);
+                    for p in 0..n_p {
+                        let delta = ref_peak - peaks[p] as f64;
+                        let rot = Cx::from_polar(
+                            1.0,
+                            2.0 * std::f64::consts::PI * k as f64 * delta / cfg.nfft as f64,
+                        );
+                        sum += branches[p][k] * rot;
+                    }
+                    sum / n_p as f64
+                })
+                .collect()
+        } else {
+            (0..bins)
+                .map(|k| {
+                    let reference = c_hp[k] * plants.positions[opts.position].h[s][k];
+                    if !opts.average_positions {
+                        return reference;
+                    }
+                    let mut power = 0.0f64;
+                    for p in 0..n_p {
+                        power += (c_hp[k] * plants.positions[p].h[s][k]).norm_sqr();
+                    }
+                    let avg_mag = (power / n_p as f64).sqrt();
+                    Cx::from_polar(avg_mag, reference.arg())
+                })
+                .collect()
+        };
         let ir = fft.irfft(&branch);
         let peak = find_peak(&ir);
         let mut lane_spec = opts.spec.clone();
@@ -206,10 +239,18 @@ mod tests {
             average_positions: true,
             ..single.clone()
         };
+        let aligned = T403HfOptions {
+            average_positions: true,
+            align_positions: true,
+            ..single.clone()
+        };
         let a = design_t403_hf(&plants, &cfg, &xover, &single).unwrap();
         let b = design_t403_hf(&plants, &cfg, &xover, &multi).unwrap();
+        let c = design_t403_hf(&plants, &cfg, &xover, &aligned).unwrap();
         assert_eq!(a.solution.fir.len(), 1);
         assert_eq!(b.solution.fir.len(), 1);
+        assert_eq!(c.solution.fir.len(), 1);
         assert_eq!(a.solution.fir[0], b.solution.fir[0]);
+        assert_eq!(a.solution.fir[0], c.solution.fir[0]);
     }
 }
