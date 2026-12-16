@@ -4,7 +4,7 @@
 //!   cargo run -p khaen-dualrate-cal --example dualrate_demo -- \
 //!       [--out <目录>] [--seed 20261216] [--joint-rounds 2] [--hf-mode fir|peq]
 //!       [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan] [--no-plan]
-//!       [--in-channels 7] [--fold-src 0,1,2,3,4,5,6] [--block-size 256]
+//!       [--in-channels 7] [--fold-src 0,1,2,3,4,5,6] [--block-size 256] [--hf-t403]
 //!
 //! 默认案例：4.1.2 = 7 内容输入/7 扬声器（L,R,SL,SR,TopL,TopR,Sub）× 5 位置；
 //! LF 7×7 MIMO（Sub 只 LF）+ HF 仅 6 只卫星。设备输入槽位由部署侧通过 --in-channels/--fold-src 传入。
@@ -34,6 +34,7 @@ use khaen_dualrate_cal::model::{
 };
 use khaen_dualrate_cal::plot::{line_plot_svg, write_svg, PlotOptions, Series};
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
+use khaen_dualrate_cal::t403_hf::{design_t403_hf, T403HfOptions};
 use khaen_dualrate_cal::verify::lr4_report;
 
 #[derive(Clone, Debug)]
@@ -48,6 +49,7 @@ struct Args {
     in_channels: u16,
     fold_src: Vec<u16>,
     block_size: u32,
+    hf_t403: bool,
 }
 
 fn parse_args() -> Result<Args> {
@@ -62,6 +64,7 @@ fn parse_args() -> Result<Args> {
         in_channels: 7,
         fold_src: Vec::new(),
         block_size: 256,
+        hf_t403: false,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -107,8 +110,9 @@ fn parse_args() -> Result<Args> {
             }
             "--plan" => a.emit_plan = true,
             "--no-plan" => a.emit_plan = false,
+            "--hf-t403" => a.hf_t403 = true,
             "-h" | "--help" => {
-                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 0,1,2,3,4,5,6] [--block-size N]");
+                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 0,1,2,3,4,5,6] [--block-size N] [--hf-t403]");
                 std::process::exit(0);
             }
             other => bail!("未知参数 {other}"),
@@ -281,8 +285,9 @@ fn main() -> Result<()> {
 
     // ---- 四阶段联合优化（Test 4 主流程）----
     let t_start = Instant::now();
-    let res: JointResult = run_joint_calibration(&plants, &cfg, &xover, &target, &weights, &opts)
-        .context("联合校准失败")?;
+    let mut res: JointResult =
+        run_joint_calibration(&plants, &cfg, &xover, &target, &weights, &opts)
+            .context("联合校准失败")?;
     let design_ms = t_start.elapsed().as_secs_f64() * 1000.0;
     println!(
         "联合优化完成：{:.0} ms（{} 个阶段记录）",
@@ -311,6 +316,55 @@ fn main() -> Result<()> {
         println!(
             "  [{}] LF {:.2} dB | Xover {:.2} dB | HF {:.2} dB | J={:.4}",
             s.name, lf, xo, hf, s.objective.j_total
+        );
+    }
+
+    // ---- 可选：用 T403 设计核替换 HF 支路（仍 ABI v3，post_fir=None）----
+    // 用户 2026-12-16 裁定：不做分频合并后的 per-lane FIR；W_HF 放 HF lane 的 fold FIR。
+    let mut t403_note = None;
+    let mut t403_metrics = None;
+    if args.hf_t403 {
+        let t_t403 = Instant::now();
+        // 系统目标延迟是 target_delay；T403 设计核会先按支路 IR 峰对齐，因此给系统总延迟，
+        // 由 design_t403_hf 逐卫星折算 D = target_delay − 支路峰。
+        let t403_opts = T403HfOptions {
+            target_delay_samples: Some(cfg.target_delay as u32),
+            ..T403HfOptions::default()
+        };
+        let designed =
+            design_t403_hf(&plants, &cfg, &xover, &t403_opts).context("T403 HF 支路设计失败")?;
+        let t403_ms = t_t403.elapsed().as_secs_f64() * 1000.0;
+        let lanes = designed.solution.fir.len();
+        let max_phase = designed
+            .lanes
+            .iter()
+            .map(|l| l.design.max_phase_error_deg.unwrap_or(f64::NAN))
+            .fold(0.0f64, f64::max);
+        res.hf = designed.solution;
+        res.total =
+            khaen_dualrate_cal::model::total_response(&plants, &res.lf, &res.hf, &xover, &cfg)?;
+        let metrics = evaluate_system(&cfg, &plants, &res.total, &target);
+        let hf_500_16k = khaen_dualrate_cal::metrics::evaluate_band(
+            &cfg,
+            &plants,
+            &res.total,
+            &target,
+            (500.0, 16_000.0),
+            "T403 HF 500-16k",
+        );
+        let (lf_db, xo_db, hf_db, full_db) = (
+            metrics[0].rms_complex_err_db,
+            metrics[1].rms_complex_err_db,
+            metrics[2].rms_complex_err_db,
+            metrics[3].rms_complex_err_db,
+        );
+        t403_note = Some(format!(
+            "T403 HF 支路（实验）：{lanes} 只卫星，500 Hz–20 kHz / 20 ms / 4096 taps 混合相位，最大相位门误差 {max_phase:.2}°；全系统四频带复数误差 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB；500–16k 复误差 {:.2} dB。plan 仍 ABI v3、post_fir=None。T403 设计耗时 {t403_ms:.0} ms。注意：这是单参考位置、平直分支目标的实验接线，不等价于多位置联合 HF；全系统 HF/Full 仍比联合解差约 7 dB，生产不要用此档替代联合解。",
+            hf_500_16k.rms_complex_err_db
+        ));
+        t403_metrics = Some((metrics, hf_500_16k));
+        println!(
+            "T403 HF 支路：{lanes} 只卫星，最大相位门误差 {max_phase:.2}°，全系统 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB，{t403_ms:.0} ms"
         );
     }
 
@@ -415,6 +469,10 @@ fn main() -> Result<()> {
         "卫星目标按 T_LF=T·C_LP/(C_LP+C_HP)、T_HF=T·C_HP/(C_LP+C_HP) 分摊；Sub 系统目标 T_sub=T·C_LP（HF 目标 0），只走 LF。".to_string(),
         "ABI v3 plan：13 lane = 7 LF lane(0..6) + 6 HF lane(7..12)；W_HF 放在 HF lane 的 fold FIR/PEQ，post_fir=None，仍编码 v3。".to_string(),
     ];
+    let mut notes = notes;
+    if let Some(n) = &t403_note {
+        notes.push(n.clone());
+    }
     let pkg = build_filter_package(&cfg, &xover, &res.lf, &res.hf, &target, &weights, notes)?;
     let pkg_path = args.out.join("filters.json");
     write_filter_package(&pkg_path, &pkg)?;
@@ -756,10 +814,13 @@ fn main() -> Result<()> {
     let mut md = String::new();
     md.push_str("# 双采样率低频 MIMO + 全频段联合校准：离线演示报告\n\n");
     md.push_str("> 本报告由 `examples/dualrate_demo.rs` 自动生成；**全部为离线仿真预测**（合成 plant），不含任何实测数据。\n\n");
-    md.push_str(&format!("生成参数：seed={}，joint_rounds={}，hf_mode={:?}，hf_phase={:?}，设计总耗时 {:.0} ms。\n\n", args.seed, args.joint_rounds, args.hf_mode, args.hf_phase, design_ms));
+    md.push_str(&format!("生成参数：seed={}，joint_rounds={}，hf_mode={:?}，hf_phase={:?}，hf_t403={}，设计总耗时 {:.0} ms。\n\n", args.seed, args.joint_rounds, args.hf_mode, args.hf_phase, args.hf_t403, design_ms));
+    if let Some(n) = &t403_note {
+        md.push_str(&format!("> {n}\n\n"));
+    }
     md.push_str("## 1. 系统与统一模型\n\n");
     md.push_str("- 4.1.2 拓扑：7 内容输入 / 7 扬声器，索引 0..6 = L, R, SL, SR, TopL, TopR, Sub（输入 i ↔ 扬声器 i）。前 6 只为卫星（带 HF 支路）；Sub 只走 LF，无 HF 校准、无 HF 目标。\n");
-    md.push_str("- 输入 48 kHz；LR4@200 Hz 分频；LF 支路 48k → LR4 LP → 16× 抽取至 3 kHz → **7×7 全 MIMO FIR W_LF**（512 tap/格，含 Sub 行/列与交叉项）→ 16× 插值 → 48k；HF 支路 48k → LR4 HP → 校准 FIR/PEQ W_HF（1536 tap，**仅 6 只卫星**）→ 48k；输出 y = y_LF + y_HF（Sub 的 y_HF = 0）。\n");
+    md.push_str("- 输入 48 kHz；LR4@200 Hz 分频；LF 支路 48k → LR4 LP → 16× 抽取至 3 kHz → **7×7 全 MIMO FIR W_LF**（512 tap/格，含 Sub 行/列与交叉项）→ 16× 插值 → 48k；HF 支路 48k → LR4 HP → 校准 FIR/PEQ W_HF（默认 1536 tap；T403 模式 4096 tap，**仅 6 只卫星**）→ 48k；输出 y = y_LF + y_HF（Sub 的 y_HF = 0）。\n");
     md.push_str("- 统一复数模型：`H_total,m,i(f) = Σ_s H_m,s(f)·[C_LP(f)·W_LF[s,i](f) + C_HP(f)·W_HF[s,i](f)]`，W_HF 仅卫星对角。卫星目标分摊：`T_LF = T·C_LP/(C_LP+C_HP)`，`T_HF = T·C_HP/(C_LP+C_HP)`，和为 T；Sub 系统目标 `T_sub = T·C_LP`（HF 目标 0，不进入 HF 求解）。LR4 全通相位由两分支滤波器吸收。\n");
     md.push_str("- 联合目标：`J = J_target + μ·J_spatial`；`J_target = J_mag + J_phase`：`J_mag`=全位置功率平均幅度目标误差（目标曲线），`J_phase`=参考位（主听位）复误差（相位/延迟/交越），权重用联合权重（150–250 Hz ×2）；`J_spatial`=跨位置复方差（LF 权重，>300 Hz 为 0）；μ = joint_spatial_weight。正则化 λ 在各分支求解器内。\n");
     md.push_str("- 阶段：0 基线 → 1 LF MIMO（HF 直通）→ 2 HF 校准（稳健多位置目标：功率平均幅度 + 参考位相位，由 T − LF 贡献构造）→ 3 全系统评估 → 4 块坐标下降联合调整（交越优先；线搜索混合）。\n");
@@ -907,7 +968,9 @@ fn main() -> Result<()> {
         "sim": truth,
         "config": cfg,
         "target_delay": cfg.target_delay,
-        "joint_options": { "hf_mode": format!("{:?}", args.hf_mode), "hf_phase": format!("{:?}", args.hf_phase), "joint_rounds": args.joint_rounds, "lf_taps": opts.lf_taps, "hf_taps": opts.hf_taps },
+        "joint_options": { "hf_mode": format!("{:?}", args.hf_mode), "hf_phase": format!("{:?}", args.hf_phase), "joint_rounds": args.joint_rounds, "lf_taps": opts.lf_taps, "hf_taps": opts.hf_taps, "hf_t403": args.hf_t403 },
+        "t403_note": t403_note,
+        "t403_metrics": t403_metrics.as_ref().map(|(m, h)| json!({ "system": m, "hf_500_16k": h })),
         "design_ms": design_ms,
         "stages": res.stages,
         "hf_only": hf_only_stage,

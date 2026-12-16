@@ -21,6 +21,10 @@ use khaen_designer::t403::{design_t403, find_peak, T403Design, T403Spec, TargetP
 pub struct T403HfOptions {
     /// T403 设计参数（taps / 校正带 / 延迟 / 相位策略 / 质量门）。
     pub spec: T403Spec,
+    /// 若给出：把 `spec.delay_samples` 解释为**系统目标延迟**，逐卫星按
+    /// `目标延迟 − 该卫星 HF 支路 IR 峰` 计算 T403 的 D（设计核会先对齐 IR 峰）。
+    /// 不给出时按 `spec.delay_samples` 原样（独立 HF 支路实验）。
+    pub target_delay_samples: Option<u32>,
     /// 使用哪个测量位置的 HF 支路响应（0..P；默认 0）作为设计输入。
     pub position: usize,
     /// 目标幅度曲线（按 log-f 线性插值；默认 500–20k 平直 0 dB）。
@@ -31,6 +35,7 @@ impl Default for T403HfOptions {
     fn default() -> Self {
         Self {
             spec: T403Spec::new(4096, [500.0, 20_000.0], 960),
+            target_delay_samples: None,
             position: 0,
             target: vec![
                 TargetPoint::new(500.0, 0.0),
@@ -99,24 +104,30 @@ pub fn design_t403_hf(
             .collect();
         let ir = fft.irfft(&branch);
         let peak = find_peak(&ir);
-        let design = design_t403(&ir, peak, &opts.target, &opts.spec).with_context(|| {
+        let mut lane_spec = opts.spec.clone();
+        if let Some(total) = opts.target_delay_samples {
+            lane_spec.delay_samples = total.checked_sub(peak as u32).ok_or_else(|| {
+                anyhow::anyhow!("T403 HF lane {s}: 目标延迟 {total} < 支路峰 {peak}，无法用 D 对齐")
+            })?;
+        }
+        let design = design_t403(&ir, peak, &opts.target, &lane_spec).with_context(|| {
             format!(
                 "T403 HF lane {s} (position {}) design failed",
                 opts.position
             )
         })?;
-        if design.coeffs.len() != opts.spec.taps {
+        if design.coeffs.len() != lane_spec.taps {
             bail!(
                 "T403 HF lane {s} returned {} taps, expected {}",
                 design.coeffs.len(),
-                opts.spec.taps
+                lane_spec.taps
             );
         }
-        if design.ringing.peak_index < opts.spec.delay_samples as usize {
+        if design.ringing.peak_index < lane_spec.delay_samples as usize {
             bail!(
                 "T403 HF lane {s} peak {} is earlier than declared D={}",
                 design.ringing.peak_index,
-                opts.spec.delay_samples
+                lane_spec.delay_samples
             );
         }
         fir.push(design.coeffs.clone());
