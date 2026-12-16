@@ -2251,3 +2251,269 @@ async fn solve_job_accepts_optional_fir_inputs_and_writes_a_v4_plan() {
         "{detail}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 9) 真实 full-1215-1004 工程 + 真实 model.json：显式 inputs.fir 走完整 solve
+// ---------------------------------------------------------------------------
+
+/// Real-data replay (default ignored): set KHAEN_T403_PROJECT to a *writable copy* of the
+/// full-1215-1004 project (measurement/ + analysis/ + targets/ + solution/ + plan/ +
+/// manifest.sha256) and KHAEN_T403_STATE to a directory containing the matching 22-lane
+/// model.json. Optional KHAEN_T403_OUT writes the solved artifact + a summary JSON there.
+#[test]
+#[ignore = "real-data full-1215-1004 solve: set KHAEN_T403_PROJECT (writable copy) and KHAEN_T403_STATE (model.json dir)"]
+fn real_full_1215_1004_solve_with_explicit_fir_writes_v4_and_gate_table() {
+    use khaen_daemon::calibration::model_artifact::{artifact_from_solution, ArtifactContext};
+    use khaen_daemon::calibration::solve_job::{
+        resolve_stimulus, runtime_plan_channels, settle_plan_channels, solve_project_with_stimulus,
+        SolveFirInputs,
+    };
+    use khaen_daemon::calibration::targets::groups_from_state_dir;
+    use khaen_daemon::model::calibration::{
+        live_config_fingerprint, resolve_post_fir_artifact, CalibrationArtifact,
+    };
+    use khaen_daemon::model::ModelStore;
+
+    let project_dir = PathBuf::from(
+        std::env::var("KHAEN_T403_PROJECT")
+            .expect("set KHAEN_T403_PROJECT to a writable project copy"),
+    );
+    let state_dir = PathBuf::from(
+        std::env::var("KHAEN_T403_STATE")
+            .expect("set KHAEN_T403_STATE to the model.json directory"),
+    );
+    let project = "full-1215-1004";
+    let before_solution_bytes =
+        fs::read(project_dir.join("solution/solution.json")).expect("read original solution");
+    let before_solution_sha256 = sha256_hex(&before_solution_bytes);
+    let before_solution: Value =
+        serde_json::from_slice(&before_solution_bytes).expect("original solution json");
+    let mut group_curves = BTreeMap::new();
+    for target in before_solution["targets"].as_array().expect("targets") {
+        group_curves.insert(
+            target["group"].as_str().expect("group").to_string(),
+            target["curve"].as_str().expect("curve").to_string(),
+        );
+    }
+    assert_eq!(group_curves.len(), 4, "{group_curves:?}");
+    let derivation = groups_from_state_dir(&state_dir);
+    assert_eq!(
+        derivation.layout.as_deref(),
+        Some("4.1.2"),
+        "{derivation:?}"
+    );
+    let inputs = SolveJobInputs {
+        project: Some(project.to_string()),
+        group_curves,
+        stimulus: None,
+        block_size: Some(128),
+        channels: None,
+        fir: Some(SolveFirInputs {
+            taps: 2048,
+            band_hz: [500.0, 16_000.0],
+            latency_samples: 480,
+            // T403a-5/6: main channels 0..5 are designed; sub (lane7) and unmeasured lanes stay delta@D.
+            lanes: vec![0, 1, 2, 3, 4, 5],
+            smoothing_oct: Some(0.333),
+            eval_smoothing_oct: Some(0.333),
+            boost_db: None,
+            cut_db: None,
+            phase_policy: None,
+            band_cap: None,
+            limits: None,
+        }),
+    };
+    let request = resolve_solve_request(&inputs, project).expect("resolve real solve request");
+    let request =
+        settle_plan_channels(request, runtime_plan_channels(&state_dir)).expect("settle channels");
+    assert_eq!(request.channels, Some(22));
+    let stimulus = resolve_stimulus(inputs.stimulus.as_ref(), &project_dir);
+    assert_eq!(stimulus.spec.sample_rate_hz, 48_000);
+    let solved = solve_project_with_stimulus(&project_dir, &request, &derivation, &stimulus)
+        .expect("the real full-1215-1004 project solves with explicit T403 FIR");
+    let solution = &solved.solution;
+    assert_eq!(
+        solution["plan"]["schema"],
+        json!("khaen-plan/v4"),
+        "{}",
+        solution["verdict"]
+    );
+    assert_eq!(solution["plan"]["channels"], json!(22));
+    assert_eq!(solution["plan"]["block_size"], json!(128));
+    assert_eq!(solution["plan"]["post_fir"]["lanes"], json!(22));
+    assert_eq!(solution["plan"]["post_fir"]["latency_samples"], json!(480));
+    let fir = &solution["fir"];
+    let applied: Vec<u64> = fir["applied_lanes"]
+        .as_array()
+        .expect("applied")
+        .iter()
+        .map(|v| v.as_u64().expect("lane"))
+        .collect();
+    assert_eq!(
+        applied,
+        vec![0, 2, 5],
+        "real gate table (1/3 oct 500-16k D=480, limits 1/5/0.5): {fir}"
+    );
+    let fallback: Vec<u64> = fir["fallback_lanes"]
+        .as_array()
+        .expect("fallback")
+        .iter()
+        .map(|v| v.as_u64().expect("lane"))
+        .collect();
+    assert_eq!(fallback, vec![1, 3, 4], "{fir}");
+    assert_eq!(fir["requested_lanes"], json!([0, 1, 2, 3, 4, 5]));
+    let outcomes = fir["outcomes"].as_array().expect("outcomes");
+    assert_eq!(outcomes.len(), 6);
+    for outcome in outcomes {
+        let lane = outcome["lane"].as_u64().expect("lane");
+        let want = if [0u64, 2, 5].contains(&lane) {
+            "applied"
+        } else {
+            "fallback_gate"
+        };
+        assert_eq!(outcome["status"], json!(want), "lane {lane}: {outcome}");
+        if want == "applied" {
+            assert_eq!(outcome["coeffs_len"], json!(2048), "lane {lane}");
+            assert_eq!(outcome["accepted"], json!(true), "lane {lane}");
+            assert_eq!(outcome["passed"], json!(true), "lane {lane}");
+        } else {
+            assert_eq!(outcome["accepted"], json!(false), "lane {lane}");
+            assert!(
+                outcome["failures"]
+                    .as_array()
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false),
+                "lane {lane}"
+            );
+        }
+    }
+    let delta: Vec<u64> = fir["delta_lanes"]
+        .as_array()
+        .expect("delta")
+        .iter()
+        .map(|v| v.as_u64().expect("lane"))
+        .collect();
+    assert_eq!(delta.len(), 19, "22 lanes minus 3 applied: {delta:?}");
+    assert!(delta.contains(&1) && delta.contains(&3) && delta.contains(&4) && delta.contains(&7));
+
+    let plan = Plan::decode(&solved.plan_bytes).expect("real v4 plan decodes");
+    assert_eq!(solution["plan"]["graph_id"], json!(plan.graph_id_hex()));
+    assert_eq!(
+        solution["plan"]["sha256"],
+        json!(sha256_hex(&solved.plan_bytes))
+    );
+    let post_fir = plan.post_fir.as_ref().expect("post_fir present");
+    assert_eq!(post_fir.lanes, 22);
+    assert_eq!(post_fir.latency_samples, 480);
+    assert_eq!(post_fir.entries.len(), 22);
+    for entry in &post_fir.entries {
+        assert_eq!(entry.peak_index(), 480, "lane {} peak", entry.lane);
+        if [0u16, 2, 5].contains(&entry.lane) {
+            assert_eq!(
+                entry.coeffs.len(),
+                2048,
+                "lane {} designed taps",
+                entry.lane
+            );
+            assert_eq!(entry.phase_family, 0, "zero policy");
+        } else {
+            assert_eq!(entry.coeffs.len(), 481, "lane {} delta taps", entry.lane);
+            assert_eq!(entry.coeffs[480], 1.0, "lane {} delta at D", entry.lane);
+        }
+    }
+    let solution_fir_lanes = solution["fir_lanes"]
+        .as_object()
+        .expect("solution.fir_lanes");
+    assert_eq!(solution_fir_lanes["schema"], json!("khaen-fir-lanes/v1"));
+    assert_eq!(
+        solution_fir_lanes["entries"].as_array().map(Vec::len),
+        Some(22)
+    );
+    assert_eq!(solution["admission"]["accepted"], json!(true));
+    assert_eq!(
+        solution["admission"]["budget"]["latency_samples"],
+        json!(480)
+    );
+
+    // artifact_from_solution against the matching real 22-lane model context.
+    let snapshot = ModelStore::new(&state_dir).snapshot();
+    assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+    let lanes = snapshot.model.dac_channels;
+    assert_eq!(lanes, 22);
+    let fingerprint = live_config_fingerprint(&snapshot.model);
+    let context = ArtifactContext {
+        config_fingerprint: fingerprint,
+        sample_rate: stimulus.spec.sample_rate_hz,
+        lanes,
+        session_id: "cal-t403-full-1215-1004".to_string(),
+    };
+    let solved_solution_bytes = fs::read(&solved.solution_path).expect("solved solution bytes");
+    let artifact = artifact_from_solution(&solved_solution_bytes, &context, Some(project))
+        .expect("solution with fir_lanes converts to a calibration artifact");
+    let parsed = CalibrationArtifact::parse(&artifact.bytes).expect("assembled artifact parses");
+    assert_eq!(
+        parsed.modal_eq.channels.len(),
+        7,
+        "7 solved PEQ channels preserved"
+    );
+    let artifact_fir = parsed.fir_lanes.as_ref().expect("artifact fir_lanes");
+    assert_eq!(artifact_fir.lanes, 22);
+    assert_eq!(artifact_fir.latency_samples, 480);
+    assert_eq!(artifact_fir.entries.len(), 22);
+    for (left, right) in artifact_fir.entries.iter().zip(post_fir.entries.iter()) {
+        assert_eq!(left.lane, right.lane);
+        assert_eq!(left.phase_family, right.phase_family);
+        assert_eq!(
+            left.coeffs, right.coeffs,
+            "lane {} artifact vs plan coeffs",
+            left.lane
+        );
+    }
+    let resolved = resolve_post_fir_artifact(&parsed, &snapshot.model, lanes, Some(48_000))
+        .expect("artifact FIR resolves against the real model fingerprint");
+    assert_eq!(resolved.entries.len(), 22);
+
+    if let Ok(out) = std::env::var("KHAEN_T403_OUT") {
+        let out_dir = PathBuf::from(out);
+        fs::create_dir_all(&out_dir).expect("create out dir");
+        fs::write(out_dir.join("apply-plan-with-fir.json"), &artifact.bytes)
+            .expect("write artifact");
+        let summary = json!({
+            "schema": "khaen-t403-real-solve-summary/v1",
+            "project": project,
+            "source_solution_sha256_before": before_solution_sha256,
+            "plan": {
+                "schema": solution["plan"]["schema"],
+                "sha256": solved.plan_sha256,
+                "graph_id": solved.plan_graph_id,
+                "bytes": solved.plan_bytes.len(),
+                "channels": solution["plan"]["channels"],
+                "block_size": solution["plan"]["block_size"],
+            },
+            "solution": {
+                "sha256": solved.solution_sha256,
+                "bytes": fs::metadata(&solved.solution_path).expect("meta").len(),
+                "verdict": solution["verdict"]["status"],
+            },
+            "fir": fir,
+            "fir_lanes_schema": solution["fir_lanes"]["schema"],
+            "admission": solution["admission"],
+            "artifact": {
+                "sha256": artifact.artifact_sha256(),
+                "bytes": artifact.bytes.len(),
+                "modal_eq_channels": parsed.modal_eq.channels.len(),
+                "fir_lanes": 22,
+                "config_fingerprint": parsed.config_fingerprint,
+                "sample_rate": parsed.sample_rate,
+            },
+            "manifest_sha256": solved.manifest_sha256,
+            "model_fingerprint": live_config_fingerprint(&snapshot.model),
+            "note": "PREDICTED_ONLY: solve/artifact only, nothing applied to a device; real full-1215-1004 project copy + real 22-lane model.json"
+        });
+        fs::write(
+            out_dir.join("real_solve_summary.json"),
+            serde_json::to_vec_pretty(&summary).expect("summary json"),
+        )
+        .expect("write summary");
+    }
+}
