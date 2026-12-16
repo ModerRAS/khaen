@@ -34,7 +34,9 @@ use khaen_dualrate_cal::model::{
 };
 use khaen_dualrate_cal::plot::{line_plot_svg, write_svg, PlotOptions, Series};
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
-use khaen_dualrate_cal::t403_hf::{design_t403_hf, T403HfOptions, T403QualityProfile};
+use khaen_dualrate_cal::t403_hf::{
+    design_t403_hf, robust_hf_target_points, T403HfOptions, T403QualityProfile,
+};
 use khaen_dualrate_cal::verify::lr4_report;
 
 #[derive(Clone, Debug)]
@@ -52,6 +54,7 @@ struct Args {
     hf_t403: bool,
     hf_t403_multi: bool,
     hf_t403_multi_align: bool,
+    hf_t403_robust: bool,
     hf_t403_profile: T403QualityProfile,
 }
 
@@ -70,6 +73,7 @@ fn parse_args() -> Result<Args> {
         hf_t403: false,
         hf_t403_multi: false,
         hf_t403_multi_align: false,
+        hf_t403_robust: false,
         hf_t403_profile: T403QualityProfile::High,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
@@ -135,8 +139,12 @@ fn parse_args() -> Result<Args> {
                 a.hf_t403_multi = true;
                 a.hf_t403_multi_align = true;
             }
+            "--hf-t403-robust" => {
+                a.hf_t403 = true;
+                a.hf_t403_robust = true;
+            }
             "-h" | "--help" => {
-                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 0,1,2,3,4,5,6] [--block-size N] [--hf-t403] [--hf-t403-profile low|standard|high] [--hf-t403-multi] [--hf-t403-multi-align]");
+                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 0,1,2,3,4,5,6] [--block-size N] [--hf-t403] [--hf-t403-profile low|standard|high] [--hf-t403-multi] [--hf-t403-multi-align] [--hf-t403-robust]");
                 std::process::exit(0);
             }
             other => bail!("未知参数 {other}"),
@@ -351,13 +359,43 @@ fn main() -> Result<()> {
         let t_t403 = Instant::now();
         // 系统目标延迟是 target_delay；T403 设计核会先按支路 IR 峰对齐，因此给系统总延迟，
         // 由 design_t403_hf 逐卫星折算 D = target_delay − 支路峰。
-        let t403_opts = T403HfOptions {
+        let mut t403_opts = T403HfOptions {
             spec: args.hf_t403_profile.spec(),
             target_delay_samples: Some(cfg.target_delay as u32),
             average_positions: args.hf_t403_multi,
             align_positions: args.hf_t403_multi_align,
             ..T403HfOptions::default()
         };
+        if args.hf_t403_robust {
+            // 多位置稳健目标：与联合 HF 同口径（功率平均理想滤波器幅度 + 参考位相位），
+            // 目标是 T_full − 最终 LF 分支贡献；最终仍由 T403 输出零相位 FIR。
+            t403_opts.average_positions = false;
+            t403_opts.align_positions = false;
+            // 参考位必须与联合 HF 的目标参考位一致（主听位）；否则零相位 FIR 会在
+            // 其他位置引入参考位之间的固有传播相位差，复误差会大幅变差。
+            t403_opts.position = khaen_dualrate_cal::metrics::reference_position(&plants);
+            // 稳健目标含房间细纹；1/3 oct 平滑会把它抹平，预测门虽过但真实残差大。
+            // 先试 0.1 oct 平滑，保留低频模态细节（设计核允许下限 0.05）。
+            t403_opts.spec.smooth_oct = 0.1;
+            t403_opts.spec.eval_smooth_oct = 0.1;
+            // 交越区 250–500 Hz 也要由 HF 支路补齐（与联合 HF 同口径）。
+            t403_opts.spec.band_hz = [150.0, 20_000.0];
+            // 低频交越区目标需要比 1 kHz 低很多才能压住 HF 泄漏；联合 HF 无 18 dB 衰减上限。
+            t403_opts.spec.cut_db = 48.0;
+            let (lane_targets, lane_scales) = robust_hf_target_points(
+                &plants,
+                &cfg,
+                &xover,
+                &res.lf,
+                &target,
+                t403_opts.position,
+                weights.hf_max_gain_db,
+                t403_opts.spec.band_hz,
+            )
+            .context("T403 多位置稳健目标构造失败")?;
+            t403_opts.lane_targets = lane_targets;
+            t403_opts.lane_scales = lane_scales;
+        }
         let designed =
             design_t403_hf(&plants, &cfg, &xover, &t403_opts).context("T403 HF 支路设计失败")?;
         let t403_ms = t_t403.elapsed().as_secs_f64() * 1000.0;
@@ -367,6 +405,20 @@ fn main() -> Result<()> {
             .iter()
             .map(|l| l.design.max_phase_error_deg.unwrap_or(f64::NAN))
             .fold(0.0f64, f64::max);
+        let max_mag = designed
+            .lanes
+            .iter()
+            .map(|l| l.design.max_mag_error_db)
+            .fold(0.0f64, f64::max);
+        let n_passed = designed.lanes.iter().filter(|l| l.design.passed).count();
+        let pred_mag = designed
+            .lanes
+            .iter()
+            .map(|l| l.design.predicted.band_mag_max_abs_db)
+            .fold(0.0f64, f64::max);
+        println!(
+            "T403 设计门：passed {n_passed}/{lanes}, maxM={max_mag:.3} dB, maxP={max_phase:.3}°, predicted maxMag={pred_mag:.3} dB"
+        );
         res.hf = designed.solution;
         res.total =
             khaen_dualrate_cal::model::total_response(&plants, &res.lf, &res.hf, &xover, &cfg)?;
@@ -411,7 +463,9 @@ fn main() -> Result<()> {
         };
         t403_note = Some(format!(
             "T403 HF 支路（实验，{t403_profile} 质量档）：{lanes} 只卫星，{}，{:.0} Hz–{:.0} Hz / {t403_taps} taps 混合相位，{t403_delay_text}，最大相位门误差 {max_phase:.2}°；全系统四频带复数误差 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB；500–16k 复误差 {:.2} dB。plan 仍 ABI v3、post_fir=None。T403 设计耗时 {t403_ms:.0} ms。注意：质量档只改变抽头数，不是系统延迟档（D-61）；独立支路实验的 5/10/20 ms D 不等价于系统延迟。这是{}、平直分支目标的实验接线，不等价于多位置联合 HF；生产不要用此档替代联合解。",
-            if args.hf_t403_multi_align {
+            if args.hf_t403_robust {
+                "全位置功率平均理想滤波器（参考位相位），目标 = T_full − LF 贡献"
+            } else if args.hf_t403_multi_align {
                 "全位置按 IR 峰对齐后复数平均"
             } else if args.hf_t403_multi {
                 "全位置 RMS 平均幅度 + 参考位置相位"
@@ -421,7 +475,9 @@ fn main() -> Result<()> {
             t403_band[0],
             t403_band[1],
             hf_500_16k.rms_complex_err_db,
-            if args.hf_t403_multi_align {
+            if args.hf_t403_robust {
+                "多位置稳健目标（Robust HF target）"
+            } else if args.hf_t403_multi_align {
                 "多位置复平均（峰对齐）"
             } else if args.hf_t403_multi {
                 "多位置幅度平均"
@@ -432,7 +488,9 @@ fn main() -> Result<()> {
         t403_metrics = Some((metrics, hf_500_16k));
         println!(
             "T403 HF 支路：{lanes} 只卫星（{}），最大相位门误差 {max_phase:.2}°，全系统 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB，{t403_ms:.0} ms",
-            if args.hf_t403_multi_align {
+            if args.hf_t403_robust {
+                "多位置稳健目标"
+            } else if args.hf_t403_multi_align {
                 "多位置复平均"
             } else if args.hf_t403_multi {
                 "多位置平均"

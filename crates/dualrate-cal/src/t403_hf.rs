@@ -17,7 +17,10 @@ use anyhow::{bail, Context, Result};
 
 use crate::crossover::Crossover;
 use crate::linalg::{Cx, Fft};
-use crate::model::{DualRateConfig, HfMode, HfSolution, PhaseMode, PlantSet};
+use crate::model::{
+    eval_lf_filters, DualRateConfig, HfMode, HfSolution, LfSolution, PhaseMode, PlantSet,
+    TargetCurve,
+};
 use khaen_designer::t403::{design_t403, find_peak, T403Design, T403Spec, TargetPoint};
 
 /// T403 HF 支路质量档（低/标准/高；只改变 500 Hz–20 kHz FIR 抽头数，不是系统延迟）。
@@ -78,6 +81,13 @@ pub struct T403HfOptions {
     pub align_positions: bool,
     /// 目标幅度曲线（按 log-f 线性插值；默认 500–20k 平直 0 dB）。
     pub target: Vec<TargetPoint>,
+    /// 可选：逐卫星幅度目标（如 `robust_hf_target_points` 的结果）；给定时优先于 `target`，
+    /// 长度必须等于 `n_hf_speakers`。空表示所有卫星共用 `target`。
+    pub lane_targets: Vec<Vec<TargetPoint>>,
+    /// 可选：逐卫星绝对幅度缩放（`robust_hf_target_points` 返回的 |W_t(1 kHz)|）。
+    /// T403 内部把目标在 1 kHz 归零；给定缩放后，实际 |W_HF| 回到目标绝对值。
+    /// 空表示按 T403 原始相对口径（1 kHz 增益 0 dB，即不缩放）。
+    pub lane_scales: Vec<f64>,
 }
 
 impl T403HfOptions {
@@ -88,6 +98,138 @@ impl T403HfOptions {
             ..Self::default()
         }
     }
+}
+
+/// 多位置稳健目标（与 `joint::robust_hf_targets` 同口径，但只输出幅度控制点）：
+///
+/// 对每个卫星 s、频点 k：
+/// - 各位置理想 HF 滤波器 `W_ideal_p = (T_full − LF_contrib_p,s) / (C_HP·H_p,s)`；
+/// - 幅度目标 `|W_t| = sqrt(Σ wp·|W_ideal_p|² / Σ wp)`，上限 `cap_db`；
+/// - 参考位输出目标 `|a_ref·W_t|`，按 1 kHz 归零并夹到 ±`cap_db`；
+/// - 返回 `band_hz` 内的 `TargetPoint`（升序）。相位由 T403 的 Zero 策略统一为线性相位，
+///   这里只提供幅度目标，因此它和联合 HF 的“参考位相位 + 功率平均幅度”目标同向。
+///
+/// 必须传入最终 LF 解 `lf`：HF 分支要补的是 `T_full − C_LP·H·W_LF`，不是裸目标 `T_full`。
+pub fn robust_hf_target_points(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    lf: &LfSolution,
+    target: &TargetCurve,
+    position: usize,
+    cap_db: f64,
+    band_hz: [f64; 2],
+) -> Result<(Vec<Vec<TargetPoint>>, Vec<f64>)> {
+    plants.validate(cfg)?;
+    let n_p = plants.n_positions();
+    if position >= n_p {
+        bail!("position={position} 越界（P={n_p}）");
+    }
+    if !(cap_db.is_finite() && cap_db > 0.0) {
+        bail!("cap_db 必须有限且 >0，实际 {cap_db}");
+    }
+    if !(band_hz[0].is_finite()
+        && band_hz[1].is_finite()
+        && band_hz[0] > 0.0
+        && band_hz[0] < band_hz[1])
+    {
+        bail!("band_hz={band_hz:?} 非法");
+    }
+    let n_hf = plants.n_hf_speakers;
+    let n_s = plants.n_speakers;
+    if n_hf == 0 || n_hf > n_s {
+        bail!("n_hf_speakers={n_hf} 必须落在 1..=n_speakers({n_s})");
+    }
+    let freqs = cfg.freqs();
+    let bins = freqs.len();
+    let t_full = target.complex(cfg);
+    let (c_lp, c_hp) = xover.responses(&freqs);
+    let w_lf = eval_lf_filters(lf, cfg)?;
+    if w_lf.len() != n_s || w_lf.iter().any(|r| r.len() < n_hf) {
+        bail!(
+            "LF 解维度 {}×{} 与扬声器/输入数 {n_s}×{n_hf} 不一致",
+            w_lf.len(),
+            w_lf.first().map_or(0, |r| r.len())
+        );
+    }
+    let wp = plants.position_weights();
+    let cap = 10f64.powf(cap_db / 20.0);
+    let band: Vec<usize> = (0..bins)
+        .filter(|&k| freqs[k] >= band_hz[0] && freqs[k] <= band_hz[1])
+        .collect();
+    if band.len() < 2 {
+        bail!("band_hz={band_hz:?} 内网格点不足 2 个");
+    }
+    let k1k = (0..bins)
+        .min_by(|&a, &b| {
+            (freqs[a] - 1000.0)
+                .abs()
+                .partial_cmp(&(freqs[b] - 1000.0).abs())
+                .unwrap()
+        })
+        .unwrap();
+    let mut all_points = Vec::with_capacity(n_hf);
+    let mut all_scales = Vec::with_capacity(n_hf);
+    for s in 0..n_hf {
+        let mut raw_db = vec![f64::NAN; bins];
+        let mut wt_1k = f64::NAN;
+        for k in 0..bins {
+            let mut mag2 = 0.0f64;
+            let mut msum = 0.0f64;
+            let mut ref_a = Cx::new(0.0, 0.0);
+            let mut has_ref = false;
+            for p in 0..n_p {
+                let a = c_hp[k] * plants.positions[p].h[s][k];
+                if a.norm() < 1e-9 {
+                    continue;
+                }
+                let mut lf_contrib = Cx::new(0.0, 0.0);
+                for j in 0..n_s {
+                    lf_contrib += plants.positions[p].h[j][k] * w_lf[j][s][k];
+                }
+                lf_contrib *= c_lp[k];
+                let w = (t_full[k] - lf_contrib) / a;
+                let m = w.norm();
+                if !(m.is_finite() && m > 0.0) {
+                    continue;
+                }
+                mag2 += wp[p] * m * m;
+                msum += wp[p];
+                if p == position {
+                    ref_a = a;
+                    has_ref = true;
+                }
+            }
+            if msum > 0.0 && has_ref && ref_a.norm() > 1e-12 {
+                let wt = (mag2 / msum).sqrt().min(cap);
+                let out_mag = ref_a.norm() * wt;
+                raw_db[k] = 20.0 * out_mag.max(1e-30).log10();
+                if k == k1k {
+                    wt_1k = wt;
+                }
+            }
+        }
+        let ref_db = raw_db[k1k];
+        if !(ref_db.is_finite() && wt_1k.is_finite() && wt_1k > 0.0) {
+            bail!("T403 robust target lane {s}: 1 kHz 参考目标无效");
+        }
+        all_scales.push(wt_1k);
+        let mut lane_points = Vec::with_capacity(band.len());
+        for &k in &band {
+            if !raw_db[k].is_finite() {
+                continue;
+            }
+            lane_points.push(TargetPoint::new(
+                freqs[k],
+                (raw_db[k] - ref_db).clamp(-cap_db, cap_db),
+            ));
+        }
+        if lane_points.len() < 2 {
+            bail!("T403 robust target lane {s}: 带内有效点不足 2 个");
+        }
+        all_points.push(lane_points);
+    }
+    Ok((all_points, all_scales))
 }
 
 impl Default for T403HfOptions {
@@ -102,6 +244,8 @@ impl Default for T403HfOptions {
                 TargetPoint::new(500.0, 0.0),
                 TargetPoint::new(20_000.0, 0.0),
             ],
+            lane_targets: Vec::new(),
+            lane_scales: Vec::new(),
         }
     }
 }
@@ -156,6 +300,27 @@ pub fn design_t403_hf(
     }
     let (_c_lp, c_hp) = xover.responses(&freqs);
     let fft = Fft::new(cfg.nfft);
+    if !opts.lane_targets.is_empty() && opts.lane_targets.len() != n_hf {
+        bail!(
+            "lane_targets 有 {} 路，必须等于 n_hf_speakers({n_hf})",
+            opts.lane_targets.len()
+        );
+    }
+    if !opts.lane_scales.is_empty() {
+        if opts.lane_scales.len() != n_hf {
+            bail!(
+                "lane_scales 有 {} 路，必须等于 n_hf_speakers({n_hf})",
+                opts.lane_scales.len()
+            );
+        }
+        if opts
+            .lane_scales
+            .iter()
+            .any(|v| !(v.is_finite() && *v > 0.0))
+        {
+            bail!("lane_scales 必须全为有限正数");
+        }
+    }
     let mut fir = Vec::with_capacity(n_hf);
     let mut lanes = Vec::with_capacity(n_hf);
     for s in 0..n_hf {
@@ -212,7 +377,8 @@ pub fn design_t403_hf(
                 anyhow::anyhow!("T403 HF lane {s}: 目标延迟 {total} < 支路峰 {peak}，无法用 D 对齐")
             })?;
         }
-        let design = design_t403(&ir, peak, &opts.target, &lane_spec).with_context(|| {
+        let target = opts.lane_targets.get(s).unwrap_or(&opts.target);
+        let mut design = design_t403(&ir, peak, target, &lane_spec).with_context(|| {
             format!(
                 "T403 HF lane {s} (position {}) design failed",
                 opts.position
@@ -224,6 +390,14 @@ pub fn design_t403_hf(
                 design.coeffs.len(),
                 lane_spec.taps
             );
+        }
+        if let Some(&scale) = opts.lane_scales.get(s) {
+            for c in design.coeffs.iter_mut() {
+                *c *= scale;
+            }
+            design.peak_abs *= scale;
+            design.sum_coeffs *= scale;
+            design.ringing.peak_abs *= scale;
         }
         if design.ringing.peak_index < lane_spec.delay_samples as usize {
             bail!(
@@ -292,6 +466,66 @@ mod tests {
         plants.n_hf_speakers = 0;
         o.position = 0;
         assert!(design_t403_hf(&plants, &cfg, &xover, &o).is_err());
+    }
+
+    #[test]
+    fn robust_target_zero_lf_single_position_flat_is_zero_db_and_scale_is_inverse_branch() {
+        let cfg = DualRateConfig::default();
+        let spec = SimSpec {
+            n_positions: 1,
+            ..SimSpec::default()
+        };
+        let (plants, _) = synthetic_plants(&cfg, &spec).unwrap();
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let lf = LfSolution {
+            taps: cfg.lf_taps,
+            filters: vec![vec![vec![0.0; cfg.lf_taps]; plants.n_inputs]; plants.n_speakers],
+        };
+        let target = TargetCurve::flat(&cfg.freqs(), 0.0, cfg.target_delay);
+        let (points, scales) = robust_hf_target_points(
+            &plants,
+            &cfg,
+            &xover,
+            &lf,
+            &target,
+            0,
+            18.0,
+            [500.0, 20_000.0],
+        )
+        .unwrap();
+        assert_eq!(points.len(), plants.n_hf_speakers);
+        assert_eq!(scales.len(), plants.n_hf_speakers);
+        let freqs = cfg.freqs();
+        let k1k = freqs
+            .iter()
+            .enumerate()
+            .min_by(|a, b| {
+                (a.1 - 1000.0)
+                    .abs()
+                    .partial_cmp(&(b.1 - 1000.0).abs())
+                    .unwrap()
+            })
+            .unwrap()
+            .0;
+        let (_, c_hp) = xover.responses(&freqs);
+        for s in 0..plants.n_hf_speakers {
+            assert!(points[s].len() >= 2);
+            for p in &points[s] {
+                assert!(
+                    p.mag_db.abs() < 1e-9,
+                    "lane {s} @{} Hz: flat target with zero LF should be 0 dB, got {}",
+                    p.freq_hz,
+                    p.mag_db
+                );
+            }
+            let a = c_hp[k1k] * plants.positions[0].h[s][k1k];
+            let want = 1.0 / a.norm();
+            assert!(
+                (scales[s] - want).abs() / want < 1e-9,
+                "lane {s}: scale {} != 1/|a(1k)| {want}",
+                scales[s]
+            );
+        }
     }
 
     #[test]
