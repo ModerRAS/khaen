@@ -735,7 +735,7 @@ impl MatrixStage {
         cells: &mut [MatrixCell],
         low: &mut LowRateState,
         cols: usize,
-        rows: usize,
+        _rows: usize,
         taps: usize,
         input: &[f32],
         output: &mut [f32],
@@ -744,10 +744,41 @@ impl MatrixStage {
     ) {
         let factor = low.factor;
         let stride_low = low.stride_low;
-        // 运行期块长必须是 F 的整数倍；不足一组的尾部后面按 fail-safe 静音。
         let aligned = frames - frames % factor;
         let low_frames = aligned / factor;
-        // 1) 每列抽取到低速率域（列间状态互相独立）。
+        // 1) 每列抽取到低速率域（列间状态互相独立；块线程串行）。
+        Self::low_rate_decimate(low, cols, input, stride, aligned, low_frames);
+        // 2) 每行的低速率矩阵卷积 + 插值。这里只按完整行做；每行的 `low_out` 和插值器
+        // 都是独立状态，后续多核 worker 可按行区间切分（T404，尚未接线）。
+        let low_in = &low.low_in;
+        let low_out = &mut low.low_out;
+        let interpolators = &mut low.interpolators;
+        Self::low_rate_rows(
+            cells,
+            low_in,
+            low_out,
+            interpolators,
+            cols,
+            taps,
+            factor,
+            stride_low,
+            output,
+            stride,
+            aligned,
+            frames,
+        );
+    }
+
+    /// 低速率域列抽取（单线程共享段）：输入 `cols` 个全速率平面 → `low.low_in`。
+    fn low_rate_decimate(
+        low: &mut LowRateState,
+        cols: usize,
+        input: &[f32],
+        stride: usize,
+        aligned: usize,
+        low_frames: usize,
+    ) {
+        let stride_low = low.stride_low;
         let mut col = 0;
         while col < cols {
             let source = &input[col * stride..col * stride + aligned];
@@ -758,34 +789,52 @@ impl MatrixStage {
             }
             col += 1;
         }
-        // 2) 低速率域满矩阵 FIR：复用全速率的格子卷积（只是块长换成低速率块长）。
+    }
+
+    /// 低速率域的按行工作：矩阵 FIR 累加 + 该行插值 + 尾部静音。
+    ///
+    /// `cells` / `low_out` / `interpolators` 必须同为整段行（调用方负责按行切片的对应关系）。
+    /// 行状态互不共享，`low_in` 只读；这是 T404 row-worker 的候选切分点，本函数本身不创建线程。
+    #[allow(clippy::too_many_arguments)]
+    fn low_rate_rows(
+        cells: &mut [MatrixCell],
+        low_in: &[f32],
+        low_out: &mut [f32],
+        interpolators: &mut [RationalResampler],
+        cols: usize,
+        taps: usize,
+        factor: usize,
+        stride_low: usize,
+        output: &mut [f32],
+        stride: usize,
+        aligned: usize,
+        frames: usize,
+    ) {
+        let low_frames = aligned / factor;
+        let rows = interpolators.len();
+        debug_assert_eq!(rows * cols, cells.len());
         let mut row = 0;
         while row < rows {
-            low.low_out[row * stride_low..row * stride_low + low_frames].fill(0.0);
+            low_out[row * stride_low..row * stride_low + low_frames].fill(0.0);
             let mut col = 0;
             while col < cols {
                 let cell = &mut cells[row * cols + col];
                 if !cell.is_silent() {
-                    let source = &low.low_in[col * stride_low..col * stride_low + low_frames];
-                    let target = &mut low.low_out[row * stride_low..row * stride_low + low_frames];
+                    let source = &low_in[col * stride_low..col * stride_low + low_frames];
+                    let target = &mut low_out[row * stride_low..row * stride_low + low_frames];
                     Self::accumulate_cell(cell, source, target, taps, low_frames);
                 }
                 col += 1;
             }
-            row += 1;
-        }
-        // 3) 每行插值回全速率。
-        let mut row = 0;
-        while row < rows {
-            let source = &low.low_out[row * stride_low..row * stride_low + low_frames];
+            let source = &low_out[row * stride_low..row * stride_low + low_frames];
             let target = &mut output[row * stride..row * stride + aligned];
-            let written = low.interpolators[row].process(source, target);
+            let written = interpolators[row].process(source, target);
             if written < aligned {
                 target[written..].fill(0.0);
             }
             row += 1;
         }
-        // 4) 尾部不足一组：fail-safe 静音（不 panic、不破坏跨块状态）。
+        // 尾部不足一组：fail-safe 静音（不 panic、不破坏跨块状态）。
         if aligned < frames {
             let mut row = 0;
             while row < rows {
@@ -1422,6 +1471,249 @@ mod tests {
         let _ = std::hint::black_box(output[0]);
         samples.sort_by(f64::total_cmp);
         samples[iterations / 2]
+    }
+
+    /// T404 行并行上限：真实 `low_rate` 矩阵（7×13×512，抽取/插值 16，块 128）里
+    /// 「列抽取（串行）」与「行卷积+插值（可并行）」各占多少；两线程理想收益 = dec + rows/2。
+    /// 本函数只测 `low_rate_matrix` 这一段，不含 crossover/protection/routing；不创建线程、不改引擎。
+    /// 运行（**必须 --release**）：`cargo test -p khaen-host --release --offline --lib -- --ignored --nocapture bench_low_rate_band_decimate_vs_rows`
+    #[test]
+    #[ignore = "性能证据：需要 --release 与 --nocapture"]
+    fn bench_low_rate_band_decimate_vs_rows_upper_bound() {
+        let rows = 7usize;
+        let cols = 13usize;
+        let taps = 512usize;
+        let factor = 16usize;
+        let frames = FRAMES;
+        let blocks = 2000usize;
+        let coeffs = signal(rows * cols * taps, 0x5404);
+        let input = signal(cols * frames, 0xA11C);
+        let aligned = frames - frames % factor;
+        let low_frames = aligned / factor;
+
+        // 串行整段（当前生产路径）。
+        let mut cells = MatrixStage::build_cells(&coeffs, rows, cols, taps);
+        let mut low = MatrixStage::compile_low_rate(factor, cols, rows, frames).expect("low rate");
+        let mut output = vec![0.0f32; rows * frames];
+        MatrixStage::low_rate_matrix(
+            &mut cells,
+            &mut low,
+            cols,
+            rows,
+            taps,
+            &input,
+            &mut output,
+            frames,
+            frames,
+        );
+        let start = std::time::Instant::now();
+        for _ in 0..blocks {
+            MatrixStage::low_rate_matrix(
+                &mut cells,
+                &mut low,
+                cols,
+                rows,
+                taps,
+                &input,
+                &mut output,
+                frames,
+                frames,
+            );
+            let _ = std::hint::black_box(output[0]);
+        }
+        let full_us = start.elapsed().as_secs_f64() * 1e6 / blocks as f64;
+
+        // 只测列抽取（共享串行段）。
+        let mut low_dec =
+            MatrixStage::compile_low_rate(factor, cols, rows, frames).expect("low rate");
+        let start = std::time::Instant::now();
+        for _ in 0..blocks {
+            MatrixStage::low_rate_decimate(&mut low_dec, cols, &input, frames, aligned, low_frames);
+            let _ = std::hint::black_box(low_dec.low_in[0]);
+        }
+        let dec_us = start.elapsed().as_secs_f64() * 1e6 / blocks as f64;
+
+        // 只测行卷积+插值（预抽取一次；同一 low_in 反复跑行状态）。
+        let mut cells_rows = MatrixStage::build_cells(&coeffs, rows, cols, taps);
+        let mut low_rows =
+            MatrixStage::compile_low_rate(factor, cols, rows, frames).expect("low rate");
+        MatrixStage::low_rate_decimate(&mut low_rows, cols, &input, frames, aligned, low_frames);
+        let mut output_rows = vec![0.0f32; rows * frames];
+        let stride_low = low_rows.stride_low;
+        let start = std::time::Instant::now();
+        for _ in 0..blocks {
+            let low_in = &low_rows.low_in;
+            let low_out = &mut low_rows.low_out;
+            let interps = &mut low_rows.interpolators;
+            MatrixStage::low_rate_rows(
+                &mut cells_rows,
+                low_in,
+                low_out,
+                interps,
+                cols,
+                taps,
+                factor,
+                stride_low,
+                &mut output_rows,
+                frames,
+                aligned,
+                frames,
+            );
+            let _ = std::hint::black_box(output_rows[0]);
+        }
+        let rows_us = start.elapsed().as_secs_f64() * 1e6 / blocks as f64;
+        let ideal_two = dec_us + rows_us / 2.0;
+        println!(
+            "low_rate 7x13x512@16: full={full_us:.2}us decimate={dec_us:.2}us rows={rows_us:.2}us ideal2={ideal_two:.2}us stage_speedup={:.3}x",
+            full_us / ideal_two
+        );
+    }
+
+    /// T404 两线程原型（仅离线 bench）：真实 `low_rate` 行按 4/3 行分给两个线程，块线程做列抽取，
+    /// 三线程用 `Barrier`（测试专用；不进 RT）。比较整段耗时、检查输出逐位一致。
+    /// 运行（**必须 --release**）：`cargo test -p khaen-host --release --offline --lib -- --ignored --nocapture bench_low_rate_band_two_thread_rows`
+    #[test]
+    #[ignore = "性能证据：需要 --release 与 --nocapture"]
+    fn bench_low_rate_band_two_thread_rows() {
+        use std::cell::UnsafeCell;
+        use std::sync::Barrier;
+        // 测试专用：用 UnsafeCell 模拟 RT 的「写者发布 → 读者读取」；屏障保证块线程写 low_in 时
+        // 两个 worker 未读、worker 读时块线程未写。真实实现应换成原子发布 + 所有权切分。
+        struct SharedLowIn(UnsafeCell<Vec<f32>>);
+        // SAFETY: 仅本测试的两个 worker 与块线程访问；访问由两个 Barrier 互斥（start/done）。
+        unsafe impl Sync for SharedLowIn {}
+        let rows = 7usize;
+        let cols = 13usize;
+        let taps = 512usize;
+        let factor = 16usize;
+        let frames = FRAMES;
+        let blocks = 2000usize;
+        let mid = 4usize;
+        let aligned = frames - frames % factor;
+        let low_frames = aligned / factor;
+        let coeffs = signal(rows * cols * taps, 0x5404);
+        let input = signal(cols * frames, 0xA11C);
+
+        // 串行基线。
+        let mut cells_s = MatrixStage::build_cells(&coeffs, rows, cols, taps);
+        let mut low_s =
+            MatrixStage::compile_low_rate(factor, cols, rows, frames).expect("low rate");
+        let mut output_s = vec![0.0f32; rows * frames];
+        MatrixStage::low_rate_matrix(
+            &mut cells_s,
+            &mut low_s,
+            cols,
+            rows,
+            taps,
+            &input,
+            &mut output_s,
+            frames,
+            frames,
+        );
+        let start = std::time::Instant::now();
+        for _ in 0..blocks {
+            MatrixStage::low_rate_matrix(
+                &mut cells_s,
+                &mut low_s,
+                cols,
+                rows,
+                taps,
+                &input,
+                &mut output_s,
+                frames,
+                frames,
+            );
+            let _ = std::hint::black_box(output_s[0]);
+        }
+        let serial_us = start.elapsed().as_secs_f64() * 1e6 / blocks as f64;
+
+        // 两线程行拆分：块线程抽取 → 两个 worker 各做自己的行 → 下一块。
+        let mut cells = MatrixStage::build_cells(&coeffs, rows, cols, taps);
+        let mut low = MatrixStage::compile_low_rate(factor, cols, rows, frames).expect("low rate");
+        let mut output = vec![0.0f32; rows * frames];
+        let LowRateState {
+            factor: _,
+            stride_low,
+            decimators,
+            interpolators,
+            low_in: _,
+            low_out,
+        } = &mut low;
+        let stride_low = *stride_low;
+        let (cells_a, cells_b) = cells.split_at_mut(mid * cols);
+        let (low_out_a, low_out_b) = low_out.split_at_mut(mid * stride_low);
+        let (interp_a, interp_b) = interpolators.split_at_mut(mid);
+        let (out_a, out_b) = output.split_at_mut(mid * frames);
+        let shared_low_in = SharedLowIn(UnsafeCell::new(vec![0.0f32; cols * stride_low]));
+        let mut dec_buf = vec![0.0f32; cols * stride_low];
+        let shared_low_in = &shared_low_in;
+        let start_gate = Barrier::new(3);
+        let done_gate = Barrier::new(3);
+        let start_gate = &start_gate;
+        let done_gate = &done_gate;
+        let start = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            for (cells_part, low_out_part, interp_part, out_part) in [
+                (cells_a, low_out_a, interp_a, out_a),
+                (cells_b, low_out_b, interp_b, out_b),
+            ] {
+                scope.spawn(move || {
+                    for _ in 0..blocks {
+                        start_gate.wait();
+                        // SAFETY: 块线程在 start_gate.wait() 前写完 low_in，done_gate 前不会改。
+                        let low_in = unsafe { &*shared_low_in.0.get() };
+                        MatrixStage::low_rate_rows(
+                            cells_part,
+                            low_in,
+                            low_out_part,
+                            interp_part,
+                            cols,
+                            taps,
+                            factor,
+                            stride_low,
+                            out_part,
+                            frames,
+                            aligned,
+                            frames,
+                        );
+                        done_gate.wait();
+                    }
+                });
+            }
+            for _ in 0..blocks {
+                let mut col = 0;
+                while col < cols {
+                    let source = &input[col * frames..col * frames + aligned];
+                    let target = &mut dec_buf[col * stride_low..col * stride_low + low_frames];
+                    let written = decimators[col].process(source, target);
+                    if written < low_frames {
+                        target[written..].fill(0.0);
+                    }
+                    col += 1;
+                }
+                // SAFETY: 上一轮 done_gate.wait() 已确保两个 worker 都读完上一次的 low_in。
+                unsafe {
+                    (*shared_low_in.0.get()).copy_from_slice(&dec_buf);
+                }
+                start_gate.wait();
+                done_gate.wait();
+            }
+        });
+        let parallel_us = start.elapsed().as_secs_f64() * 1e6 / blocks as f64;
+        let mut diff = 0usize;
+        for (a, b) in output.iter().zip(output_s.iter()) {
+            if a.to_bits() != b.to_bits() {
+                diff += 1;
+            }
+        }
+        println!(
+            "low_rate 7x13x512@16 two threads: serial={serial_us:.2}us parallel={parallel_us:.2}us speedup={:.3}x bit_diff={diff}",
+            serial_us / parallel_us
+        );
+        assert_eq!(
+            diff, 0,
+            "two-thread row split must be bit-identical to serial"
+        );
     }
 
     /// D-1 性能证据：5 条 δ@4080 + 0 个密集格的主矩阵，每块耗时"改动前 vs 改动后"。
