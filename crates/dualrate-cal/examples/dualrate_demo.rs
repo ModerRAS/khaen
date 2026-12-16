@@ -34,7 +34,7 @@ use khaen_dualrate_cal::model::{
 };
 use khaen_dualrate_cal::plot::{line_plot_svg, write_svg, PlotOptions, Series};
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
-use khaen_dualrate_cal::t403_hf::{design_t403_hf, T403HfOptions};
+use khaen_dualrate_cal::t403_hf::{design_t403_hf, T403HfOptions, T403LatencyProfile};
 use khaen_dualrate_cal::verify::lr4_report;
 
 #[derive(Clone, Debug)]
@@ -52,6 +52,7 @@ struct Args {
     hf_t403: bool,
     hf_t403_multi: bool,
     hf_t403_multi_align: bool,
+    hf_t403_profile: T403LatencyProfile,
 }
 
 fn parse_args() -> Result<Args> {
@@ -69,6 +70,7 @@ fn parse_args() -> Result<Args> {
         hf_t403: false,
         hf_t403_multi: false,
         hf_t403_multi_align: false,
+        hf_t403_profile: T403LatencyProfile::High,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -115,6 +117,15 @@ fn parse_args() -> Result<Args> {
             "--plan" => a.emit_plan = true,
             "--no-plan" => a.emit_plan = false,
             "--hf-t403" => a.hf_t403 = true,
+            "--hf-t403-profile" => {
+                a.hf_t403 = true;
+                a.hf_t403_profile = match next(&mut i)?.as_str() {
+                    "low" => T403LatencyProfile::Low,
+                    "standard" | "std" => T403LatencyProfile::Standard,
+                    "high" => T403LatencyProfile::High,
+                    other => bail!("未知 --hf-t403-profile {other}"),
+                };
+            }
             "--hf-t403-multi" => {
                 a.hf_t403 = true;
                 a.hf_t403_multi = true;
@@ -125,7 +136,7 @@ fn parse_args() -> Result<Args> {
                 a.hf_t403_multi_align = true;
             }
             "-h" | "--help" => {
-                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 0,1,2,3,4,5,6] [--block-size N] [--hf-t403] [--hf-t403-multi] [--hf-t403-multi-align]");
+                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 0,1,2,3,4,5,6] [--block-size N] [--hf-t403] [--hf-t403-profile low|standard|high] [--hf-t403-multi] [--hf-t403-multi-align]");
                 std::process::exit(0);
             }
             other => bail!("未知参数 {other}"),
@@ -341,6 +352,7 @@ fn main() -> Result<()> {
         // 系统目标延迟是 target_delay；T403 设计核会先按支路 IR 峰对齐，因此给系统总延迟，
         // 由 design_t403_hf 逐卫星折算 D = target_delay − 支路峰。
         let t403_opts = T403HfOptions {
+            spec: args.hf_t403_profile.spec(),
             target_delay_samples: Some(cfg.target_delay as u32),
             average_positions: args.hf_t403_multi,
             align_positions: args.hf_t403_multi_align,
@@ -373,8 +385,12 @@ fn main() -> Result<()> {
             metrics[2].rms_complex_err_db,
             metrics[3].rms_complex_err_db,
         );
+        let t403_profile = args.hf_t403_profile.label();
+        let t403_taps = t403_opts.spec.taps;
+        let t403_band = t403_opts.spec.band_hz;
+        let t403_delay_ms = t403_opts.spec.delay_samples as f64 / 48.0;
         t403_note = Some(format!(
-            "T403 HF 支路（实验）：{lanes} 只卫星，{}，500 Hz–20 kHz / 20 ms / 4096 taps 混合相位，最大相位门误差 {max_phase:.2}°；全系统四频带复数误差 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB；500–16k 复误差 {:.2} dB。plan 仍 ABI v3、post_fir=None。T403 设计耗时 {t403_ms:.0} ms。注意：这是{}、平直分支目标的实验接线，不等价于多位置联合 HF；生产不要用此档替代联合解。",
+            "T403 HF 支路（实验，{t403_profile}）：{lanes} 只卫星，{}，{:.0} Hz–{:.0} Hz / {t403_delay_ms:.0} ms / {t403_taps} taps 混合相位，最大相位门误差 {max_phase:.2}°；全系统四频带复数误差 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB；500–16k 复误差 {:.2} dB。plan 仍 ABI v3、post_fir=None。T403 设计耗时 {t403_ms:.0} ms。注意：这是{}、平直分支目标的实验接线，不等价于多位置联合 HF；生产不要用此档替代联合解。",
             if args.hf_t403_multi_align {
                 "全位置按 IR 峰对齐后复数平均"
             } else if args.hf_t403_multi {
@@ -382,6 +398,8 @@ fn main() -> Result<()> {
             } else {
                 "单参考位置"
             },
+            t403_band[0],
+            t403_band[1],
             hf_500_16k.rms_complex_err_db,
             if args.hf_t403_multi_align {
                 "多位置复平均（峰对齐）"

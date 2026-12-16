@@ -17,6 +17,37 @@ use crate::linalg::{Cx, Fft};
 use crate::model::{DualRateConfig, HfMode, HfSolution, PhaseMode, PlantSet};
 use khaen_designer::t403::{design_t403, find_peak, T403Design, T403Spec, TargetPoint};
 
+/// T403 HF 支路延迟档（D-59：低/标准/高；FIR 只负责 500 Hz–20 kHz）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum T403LatencyProfile {
+    /// 5 ms / 1024 taps：最低延迟，只适合容许多 lane 回退的场景。
+    Low,
+    /// 10 ms / 2048 taps：默认候选（真实单点 500–20k 约 3/6 过门）。
+    Standard,
+    /// 20 ms / 4096 taps：追求全通道/单座位高带修正（真实单点 6/6 过门）。
+    High,
+}
+
+impl T403LatencyProfile {
+    /// 档位标签（用于报告/CLI）。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Standard => "standard",
+            Self::High => "high",
+        }
+    }
+
+    /// 该档的 T403 设计参数（500 Hz–20 kHz 平直目标、零相位）。
+    pub fn spec(self) -> T403Spec {
+        match self {
+            Self::Low => T403Spec::new(1024, [500.0, 20_000.0], 240),
+            Self::Standard => T403Spec::new(2048, [500.0, 20_000.0], 480),
+            Self::High => T403Spec::new(4096, [500.0, 20_000.0], 960),
+        }
+    }
+}
+
 /// T403 → HF 支路的设计选项。
 #[derive(Clone, Debug)]
 pub struct T403HfOptions {
@@ -36,6 +67,16 @@ pub struct T403HfOptions {
     pub align_positions: bool,
     /// 目标幅度曲线（按 log-f 线性插值；默认 500–20k 平直 0 dB）。
     pub target: Vec<TargetPoint>,
+}
+
+impl T403HfOptions {
+    /// 按延迟档构造选项（保留默认目标/多位置开关）。
+    pub fn for_profile(profile: T403LatencyProfile) -> Self {
+        Self {
+            spec: profile.spec(),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for T403HfOptions {
@@ -205,6 +246,21 @@ mod tests {
         assert_eq!(o.spec.taps, 4096);
         assert_eq!(o.spec.band_hz, [500.0, 20_000.0]);
         assert_eq!(o.spec.delay_samples, 960);
+    }
+
+    #[test]
+    fn latency_profiles_are_5_10_20_ms_and_500_to_20k() {
+        for (profile, taps, delay) in [
+            (T403LatencyProfile::Low, 1024, 240),
+            (T403LatencyProfile::Standard, 2048, 480),
+            (T403LatencyProfile::High, 4096, 960),
+        ] {
+            let spec = profile.spec();
+            assert_eq!(spec.taps, taps, "{}", profile.label());
+            assert_eq!(spec.delay_samples, delay, "{}", profile.label());
+            assert_eq!(spec.band_hz, [500.0, 20_000.0]);
+            assert!(!profile.label().is_empty());
+        }
     }
 
     #[test]
