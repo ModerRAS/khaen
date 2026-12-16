@@ -897,6 +897,8 @@ fn silence_policy_outputs_zeros_until_plan_applied() {
 }
 
 /// 启动 plan 的 worker 入口（T404）：与单线程入口对同一 FIR fold 方案逐位相同。
+/// 同时覆盖空闲超过短自旋窗后 worker 已 park、下一块由主线程 unpark 的往返，
+/// 以及停在 parked 状态时 Drop 能 unpark 并 join 回收。
 #[test]
 fn apply_plan_with_content_worker_matches_single_thread() {
     let mut plan = identity_plan(2, 4, SAMPLE_RATE);
@@ -931,6 +933,34 @@ fn apply_plan_with_content_worker_matches_single_thread() {
     let serial_out = serial.run_block().expect("serial block").to_vec();
     let worker_out = worker.run_block().expect("worker block").to_vec();
     assert_bits(&worker_out, &serial_out);
+    // 每轮先睡过 worker 的短自旋窗（约 0.4 ms），让它确实 park；再由 run_block
+    // 唤醒。若 SeqCst 握手丢了唤醒，这里会卡在等 done，测试超时/失败。
+    for cycle in 0..20u16 {
+        thread::sleep(Duration::from_millis(5));
+        let sequence = 1 + cycle;
+        let timestamp = u32::from(sequence) * 4;
+        let samples: [i32; 4] = [
+            100 * i32::from(sequence),
+            -200 * i32::from(sequence),
+            300 * i32::from(sequence),
+            -400 * i32::from(sequence),
+        ];
+        serial_source.send(packet(sequence, timestamp, &samples));
+        worker_source.send(packet(sequence, timestamp, &samples));
+        wait_for_packets(&serial, u64::from(sequence) + 1);
+        wait_for_packets(&worker, u64::from(sequence) + 1);
+        let serial_out = serial
+            .run_block()
+            .expect("serial idle-cycle block")
+            .to_vec();
+        let worker_out = worker
+            .run_block()
+            .expect("worker idle-cycle block")
+            .to_vec();
+        assert_bits(&worker_out, &serial_out);
+    }
+    // 让 worker 再次进入 parked 状态；随后函数结束触发的 Drop 应 unpark+join 成功。
+    thread::sleep(Duration::from_millis(5));
 }
 
 #[test]
