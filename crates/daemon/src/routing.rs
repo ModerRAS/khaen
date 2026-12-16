@@ -403,7 +403,23 @@ fn compose(state: &DaemonState) -> Value {
         .filter(|rate| *rate > 0);
     let latency = match plan_rate {
         Some(plan_rate) => {
-            Some(model::compile::latency_of_model(model, lanes, plan_rate).to_json())
+            // T403b：GET 与写路径用同一份已安装产物里的 post_fir；读不到/不匹配则仍 v3（无 post_fir）。
+            let store = crate::model::calibration::CalibrationStore::new(state.state_dir());
+            let post_fir = crate::model::calibration::resolve_post_fir_for_compile(
+                &store,
+                model,
+                lanes,
+                Some(plan_rate),
+            );
+            Some(
+                model::compile::latency_of_model_with_post_fir(
+                    model,
+                    lanes,
+                    plan_rate,
+                    post_fir.as_ref(),
+                )
+                .to_json(),
+            )
         }
         None => {
             reasons.insert("latency".to_string(), NO_PLAN_RATE.to_string());

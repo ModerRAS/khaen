@@ -66,7 +66,8 @@ pub mod compile;
 pub mod store;
 
 pub use compile::{
-    compile, latency_of_model, CompileConfig, CompileError, Compiled, Latency, Note,
+    compile, latency_of_model, latency_of_model_with_post_fir, CompileConfig, CompileError,
+    Compiled, Latency, Note,
 };
 pub use store::{ModelStore, StoreError};
 
@@ -1227,6 +1228,12 @@ fn apply_model_inner(
         runtime.dac_channels,
         Some(runtime.sample_rate),
     ));
+    config.post_fir = calibration::resolve_post_fir_for_compile(
+        &store,
+        &candidate,
+        runtime.dac_channels,
+        Some(runtime.sample_rate),
+    );
     apply_candidate(state, candidate, &config, None, expected_version)
 }
 
@@ -1290,6 +1297,12 @@ pub fn apply_calibration_artifact(state: &DaemonState, bytes: &[u8]) -> Result<A
     );
     let mut config = runtime.compile_config();
     config.calibration = Some(outcome);
+    config.post_fir = calibration::resolve_post_fir_artifact(
+        &artifact,
+        &candidate,
+        runtime.dac_channels,
+        Some(runtime.sample_rate),
+    );
     // 先暂存产物（commit 成功后才安装；失败时 Drop 删临时文件，正式路径不变）。
     let mut pending = store.stage(bytes).map_err(|error| {
         ApiError::internal(format!(
@@ -1416,7 +1429,13 @@ fn apply_candidate(
         .cloned()
         .filter(|value| !value.is_null())
         .unwrap_or_else(|| json!("next-block-boundary"));
-    let latency = latency_of_model(&applied, applied.dac_channels, config.sample_rate).to_json();
+    let latency = latency_of_model_with_post_fir(
+        &applied,
+        applied.dac_channels,
+        config.sample_rate,
+        config.post_fir.as_ref(),
+    )
+    .to_json();
     Ok(Applied {
         model: applied,
         graph_id: record.graph_id,

@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use khaen_daemon::model::calibration::{live_config_fingerprint, CalibrationStore};
 use khaen_daemon::model::{Model, MODEL_SCHEMA};
-use support::host_link_fake::{channels_status_document, FakeTransport};
+use support::host_link_fake::{channels_status_document, rt_status_document, FakeTransport};
 use support::TempStateDir;
 
 /// rt-host channels status 文档：补齐写路径需要的 content_channels / channels / input_mode。
@@ -355,4 +355,184 @@ async fn calibration_apply_rejects_a_malformed_artifact_before_touching_anything
     let after = std::fs::read(dir.path().join("model.json")).expect("read model");
     assert_eq!(before, after);
     assert!(!CalibrationStore::new(dir.path()).path().exists());
+}
+
+fn fir_entry(lane: u16, phase_family: u8, coeffs: &[f64]) -> Value {
+    let f32_coeffs: Vec<f32> = coeffs.iter().map(|value| *value as f32).collect();
+    json!({
+        "lane": lane,
+        "phase_family": phase_family,
+        "coeffs": coeffs,
+        "coeff_sha256": khaen_daemon::model::calibration::fir_coeffs_sha256(&f32_coeffs),
+    })
+}
+
+fn fir_artifact_bytes(
+    session: &str,
+    fingerprint: &str,
+    latency: u32,
+    entries: Vec<Value>,
+) -> Vec<u8> {
+    let mut value: Value =
+        serde_json::from_slice(&artifact_bytes(session, fingerprint, vec![], vec![]))
+            .expect("artifact json");
+    value["fir_lanes"] = json!({
+        "schema": "khaen-fir-lanes/v1",
+        "latency_samples": latency,
+        "entries": entries,
+    });
+    serde_json::to_vec(&value).expect("encode fir artifact")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn calibration_apply_with_fir_lanes_compiles_abi_v4_and_reports_post_fir_latency() {
+    let dir = TempStateDir::new("model-cal-fir");
+    let model = seed_model(dir.path());
+    let fingerprint = live_config_fingerprint(&model);
+    // 新 rt-host：status 广告 plan_abi_max=4，v4 prepare 才允许转发。
+    let fake =
+        FakeTransport::with_rt_status_and_channels(rt_status_document(), channels_status(2, 4));
+    let link = support::injected_link(Arc::clone(&fake));
+    let mut server = support::spawn_at_with_link(dir.path(), link, None).await;
+    server.sign_in().await;
+
+    let mut lane0 = vec![0.0f64; 9];
+    lane0[8] = 1.0;
+    let mut lane1 = vec![0.0f64; 10];
+    lane1[0] = 0.25;
+    lane1[8] = 0.5;
+    lane1[9] = 0.125;
+    let entries = vec![
+        fir_entry(0, 0, &lane0),
+        fir_entry(1, 0, &lane1),
+        fir_entry(2, 0, &lane0),
+        fir_entry(3, 0, &lane0),
+    ];
+    let bytes = fir_artifact_bytes("cal-fir-apply", &fingerprint, 8, entries);
+    let applied = khaen_daemon::model::apply_calibration_artifact(&server.state, &bytes)
+        .expect("FIR artifact apply must succeed on a v4-capable rt-host");
+    assert_eq!(
+        applied.latency["parts"]["post_fir_samples"],
+        json!(8),
+        "{}",
+        applied.latency
+    );
+    assert_eq!(
+        applied.latency["total_samples"],
+        json!(8),
+        "{}",
+        applied.latency
+    );
+    assert_eq!(
+        applied.latency["admission_samples"],
+        json!(8),
+        "{}",
+        applied.latency
+    );
+    assert_eq!(
+        std::fs::read(CalibrationStore::new(dir.path()).path()).expect("artifact persisted"),
+        bytes
+    );
+
+    let calls = fake.calls();
+    let prepare = calls
+        .iter()
+        .find(|call| call["op"] == json!("prepare"))
+        .expect("prepare must be forwarded on a v4-capable rt-host");
+    let plan_path = prepare["plan_path"].as_str().expect("plan_path");
+    let plan_bytes = std::fs::read(plan_path).expect("compiled plan file exists");
+    assert_eq!(
+        u16::from_le_bytes([plan_bytes[8], plan_bytes[9]]),
+        4,
+        "a plan with post_fir must be encoded as ABI v4"
+    );
+    let plan = khaen_core::plan::Plan::decode(&plan_bytes).expect("v4 plan decodes");
+    let fir = plan.post_fir.expect("post_fir section present");
+    assert_eq!(fir.latency_samples, 8);
+    assert_eq!(fir.entries.len(), 4);
+    assert_eq!(fir.entries[0].coeffs[8], 1.0);
+    assert_eq!(fir.entries[1].coeffs[8], 0.5);
+
+    // 重启重放/GET 用同一份已安装产物解析 FIR；延迟口径与写路径一致。
+    let store = CalibrationStore::new(dir.path());
+    let installed = khaen_daemon::model::calibration::resolve_post_fir_for_compile(
+        &store,
+        &applied.model,
+        4,
+        Some(48_000),
+    )
+    .expect("installed FIR resolves after apply");
+    let latency = khaen_daemon::model::compile::latency_of_model_with_post_fir(
+        &applied.model,
+        4,
+        48_000,
+        Some(&installed),
+    )
+    .to_json();
+    assert_eq!(latency["parts"]["post_fir_samples"], json!(8), "{latency}");
+
+    // GET /api/routing 也读同一份已安装产物：latency 不能少报 post_fir。
+    let response = support::request(&server, "GET", "/api/routing").await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let routing = response.json();
+    assert_eq!(
+        routing["latency"]["parts"]["post_fir_samples"],
+        json!(8),
+        "GET /api/routing must report the installed post_fir latency: {routing}"
+    );
+    let ops: Vec<String> = calls
+        .iter()
+        .filter_map(|call| call["op"].as_str().map(str::to_string))
+        .collect();
+    let status = ops
+        .iter()
+        .position(|op| op == "status")
+        .expect("gate read status");
+    let prepared = ops.iter().position(|op| op == "prepare").expect("prepare");
+    assert!(
+        status < prepared,
+        "the ABI gate must read status before forwarding prepare: {ops:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn calibration_apply_with_fir_lanes_is_refused_before_prepare_on_old_rt_host() {
+    let dir = TempStateDir::new("model-cal-fir-old");
+    let model = seed_model(dir.path());
+    let fingerprint = live_config_fingerprint(&model);
+    let before = std::fs::read(dir.path().join("model.json")).expect("read model");
+    // 旧 rt-host（status 不报 plan_abi_max）：v4 prepare 不允许转发。
+    let fake = FakeTransport::with_channels_status(channels_status(2, 4));
+    let link = support::injected_link(Arc::clone(&fake));
+    let mut server = support::spawn_at_with_link(dir.path(), link, None).await;
+    server.sign_in().await;
+
+    let mut lane0 = vec![0.0f64; 9];
+    lane0[8] = 1.0;
+    let entries = vec![
+        fir_entry(0, 0, &lane0),
+        fir_entry(1, 0, &lane0),
+        fir_entry(2, 0, &lane0),
+        fir_entry(3, 0, &lane0),
+    ];
+    let bytes = fir_artifact_bytes("cal-fir-old", &fingerprint, 8, entries);
+    let error = khaen_daemon::model::apply_calibration_artifact(&server.state, &bytes)
+        .expect_err("old rt-host must refuse a v4 plan before prepare");
+    assert_eq!(error.code(), "plan_abi_unsupported", "{error:?}");
+    assert_eq!(error.status().as_u16(), 409, "{error:?}");
+    let ops: Vec<String> = fake
+        .calls()
+        .iter()
+        .filter_map(|call| call["op"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        !ops.iter().any(|op| op == "prepare"),
+        "prepare must not be forwarded to an old rt-host: {ops:?}"
+    );
+    let after = std::fs::read(dir.path().join("model.json")).expect("read model");
+    assert_eq!(before, after, "model.json must be untouched");
+    assert!(
+        !CalibrationStore::new(dir.path()).path().exists(),
+        "the FIR artifact must not be persisted when prepare is refused"
+    );
 }

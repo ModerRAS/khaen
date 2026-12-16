@@ -1658,6 +1658,34 @@ pub fn latency_of_model(model: &Model, lanes: u16, sample_rate: u32) -> Latency 
     }
 }
 
+/// T403b：与 [`latency_of_model`] 同一公式，但把已解析的 `post_fir` 计入（GET/回执用）。
+///
+/// `post_fir` 的延迟用与 admission 相同的 [`post_fir_latency_samples`]（max(声明 D, 各 lane 峰)）；
+/// `total = crossover + post_fir + max(用户 delay)`，`admission = crossover + matrix + post_fir + protection`。
+pub fn latency_of_model_with_post_fir(
+    model: &Model,
+    lanes: u16,
+    sample_rate: u32,
+    post_fir: Option<&PostFirSection>,
+) -> Latency {
+    let mut latency = latency_of_model(model, lanes, sample_rate);
+    let Some(section) = post_fir else {
+        return latency;
+    };
+    let post_fir_samples = post_fir_latency_samples(section);
+    latency.post_fir_samples = post_fir_samples;
+    latency.total_samples = latency
+        .crossover_samples
+        .saturating_add(post_fir_samples)
+        .saturating_add(latency.user_samples);
+    latency.admission_samples = latency
+        .crossover_samples
+        .saturating_add(latency.matrix_samples)
+        .saturating_add(post_fir_samples)
+        .saturating_add(latency.protection_samples);
+    latency
+}
+
 /// dB -> 线性倍数（-60 dB 是 0.001，不是 0）。
 pub fn db_to_linear(db: f64) -> f32 {
     10f64.powf(db / 20.0) as f32

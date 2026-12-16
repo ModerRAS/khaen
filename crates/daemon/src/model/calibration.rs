@@ -59,12 +59,14 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use khaen_calibration::{config_fingerprint, ChannelConfigEntry, RoutingCellEntry};
-use khaen_core::plan::PeqSection;
+use khaen_core::plan::{LaneFir, PeqSection, PostFirSection, MAX_POST_FIR_TAPS};
 
 use super::{Model, MAX_DELAY_MS};
 
 /// 校准产物的 schema（算法侧定稿的权威 JSON schema）。
 pub const SCHEMA: &str = "khaen-delay-proposal/v1";
+/// 产物内可选 `fir_lanes` 段的 schema（T403b：每 lane 混合相位 FIR）。
+pub const FIR_LANES_SCHEMA: &str = "khaen-fir-lanes/v1";
 /// 校准产物在状态目录下的子目录。
 pub const DIR_NAME: &str = "calibration";
 /// 已应用产物的文件名（`<state_dir>/calibration/apply-plan.json`）。
@@ -254,6 +256,8 @@ pub struct CalibrationArtifact {
     pub notes: Vec<String>,
     /// 可选诊断。
     pub diagnostics: Option<Diagnostics>,
+    /// T403b：可选的每 lane FIR（`fir_lanes` 段）。旧产物/无 FIR 为 None，编译仍 ABI v3。
+    pub fir_lanes: Option<PostFirSection>,
 }
 
 /// `delay` 段。
@@ -417,6 +421,7 @@ impl CalibrationArtifact {
             });
         }
         let diagnostics = raw.diagnostics.map(Diagnostics::from_json);
+        let fir_lanes = raw.fir_lanes.map(parse_fir_lanes).transpose()?;
         Ok(Self {
             schema,
             session_id,
@@ -440,6 +445,7 @@ impl CalibrationArtifact {
                 .collect(),
             notes: raw.notes,
             diagnostics,
+            fir_lanes,
         })
     }
 
@@ -504,6 +510,147 @@ fn validate_band(index: u16, position: usize, band: &BandJson) -> Result<(), Art
     Ok(())
 }
 // ---------------------------------------------------------------------------
+// T403b：产物可选 `fir_lanes` 段的校验（每 lane 混合相位 FIR -> PostFirSection）
+// ---------------------------------------------------------------------------
+
+/// 每条 lane 系数的 SHA-256（hex）：把 f32 系数按 ABI 系数顺序编码为 little-endian 字节。
+pub fn fir_coeffs_sha256(coeffs: &[f32]) -> String {
+    let mut bytes = Vec::with_capacity(coeffs.len() * 4);
+    for coeff in coeffs {
+        bytes.extend_from_slice(&coeff.to_le_bytes());
+    }
+    khaen_core::sha256::sha256_hex(&bytes)
+}
+
+fn parse_fir_lanes(raw: FirLanesJson) -> Result<PostFirSection, ArtifactProblem> {
+    let schema = raw
+        .schema
+        .ok_or_else(|| ArtifactProblem::new("bad_fir_lanes", "fir_lanes.schema is missing"))?;
+    if schema != FIR_LANES_SCHEMA {
+        return Err(ArtifactProblem::new(
+            "bad_fir_lanes",
+            format!("fir_lanes.schema is {schema:?}, expected {FIR_LANES_SCHEMA:?}"),
+        ));
+    }
+    let latency_samples = raw.latency_samples.ok_or_else(|| {
+        ArtifactProblem::new(
+            "bad_fir_lanes",
+            "fir_lanes.latency_samples is required: post_fir needs a declared alignment latency",
+        )
+    })?;
+    let lane_count = raw.entries.len();
+    if lane_count == 0 {
+        return Err(ArtifactProblem::new(
+            "bad_fir_lanes",
+            "fir_lanes.entries is empty: a post_fir section needs one entry per matrix lane",
+        ));
+    }
+    let lanes = u16::try_from(lane_count).map_err(|_| {
+        ArtifactProblem::new(
+            "bad_fir_lanes",
+            format!("fir_lanes has {lane_count} entries, above the u16 lane limit"),
+        )
+    })?;
+    let mut seen = vec![false; lane_count];
+    let mut entries = Vec::with_capacity(lane_count);
+    for (position, entry) in raw.entries.into_iter().enumerate() {
+        let lane = u16::try_from(entry.lane).map_err(|_| {
+            ArtifactProblem::new(
+                "bad_fir_lanes",
+                format!(
+                    "fir_lanes.entries[{position}].lane {} is not a u16",
+                    entry.lane
+                ),
+            )
+        })?;
+        if usize::from(lane) >= lane_count {
+            return Err(ArtifactProblem::new(
+                "bad_fir_lanes",
+                format!(
+                    "fir_lanes.entries[{position}].lane {lane} is out of range for {lane_count} lane(s)"
+                ),
+            ));
+        }
+        if seen[usize::from(lane)] {
+            return Err(ArtifactProblem::new(
+                "bad_fir_lanes",
+                format!("fir_lanes has more than one entry for lane {lane}"),
+            ));
+        }
+        seen[usize::from(lane)] = true;
+        let phase_family = u8::try_from(entry.phase_family).map_err(|_| {
+            ArtifactProblem::new(
+                "bad_fir_lanes",
+                format!(
+                    "fir_lanes.entries[{position}].phase_family {} is out of range",
+                    entry.phase_family,
+                ),
+            )
+        })?;
+        if phase_family > 3 {
+            return Err(ArtifactProblem::new(
+                "bad_fir_lanes",
+                format!(
+                    "fir_lanes.entries[{position}].phase_family {phase_family} is not in 0..=3"
+                ),
+            ));
+        }
+        if entry.coeffs.is_empty() || entry.coeffs.len() > MAX_POST_FIR_TAPS as usize {
+            return Err(ArtifactProblem::new(
+                "bad_fir_lanes",
+                format!(
+                    "fir_lanes.entries[{position}].coeffs has {} taps, allowed 1..={MAX_POST_FIR_TAPS}",
+                    entry.coeffs.len()
+                ),
+            ));
+        }
+        let mut coeffs = Vec::with_capacity(entry.coeffs.len());
+        for (tap, value) in entry.coeffs.iter().enumerate() {
+            let value = *value as f32;
+            if !value.is_finite() {
+                return Err(ArtifactProblem::new(
+                    "bad_fir_lanes",
+                    format!("fir_lanes.entries[{position}].coeffs[{tap}] is not a finite f32"),
+                ));
+            }
+            coeffs.push(value);
+        }
+        let filter = LaneFir {
+            lane,
+            phase_family,
+            coeffs,
+        };
+        if let Some(expected) = entry.coeff_sha256.as_deref() {
+            let actual = fir_coeffs_sha256(&filter.coeffs);
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(ArtifactProblem::new(
+                    "bad_fir_lanes",
+                    format!(
+                        "fir_lanes.entries[{position}].coeff_sha256 {expected:?} does not match the f32 coefficients ({actual})"
+                    ),
+                ));
+            }
+        }
+        if filter.peak_index() < latency_samples as usize {
+            return Err(ArtifactProblem::new(
+                "bad_fir_lanes",
+                format!(
+                    "fir_lanes.entries[{position}] (lane {lane}) peaks at {} but latency_samples is {latency_samples}: the filter would be early",
+                    filter.peak_index()
+                ),
+            ));
+        }
+        entries.push(filter);
+    }
+    entries.sort_by_key(|entry| entry.lane);
+    Ok(PostFirSection {
+        lanes,
+        latency_samples,
+        entries,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // JSON（serde）形态：只用于解析，不当公共类型
 // ---------------------------------------------------------------------------
 
@@ -521,6 +668,27 @@ struct ArtifactJson {
     notes: Vec<String>,
     #[serde(default)]
     diagnostics: Option<DiagnosticsJson>,
+    #[serde(default)]
+    fir_lanes: Option<FirLanesJson>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FirLanesJson {
+    schema: Option<String>,
+    latency_samples: Option<u32>,
+    #[serde(default)]
+    entries: Vec<FirLaneJson>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FirLaneJson {
+    lane: u32,
+    #[serde(default)]
+    phase_family: u32,
+    #[serde(default)]
+    coeffs: Vec<f64>,
+    #[serde(default)]
+    coeff_sha256: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1282,6 +1450,46 @@ pub fn resolve_for_compile(
     runtime_sample_rate: Option<u32>,
 ) -> CalibrationEq {
     resolve(&store.load(), model, lanes, runtime_sample_rate)
+}
+
+/// T403b：从内存产物取可用的 `post_fir`。指纹/采样率/lane 数不匹配 -> None（不套旧 FIR）。
+///
+/// 与模态 EQ 的取舍规则同向：读不到/配置变了/采样率不符时**关闭**，不静默套用旧系数；
+/// 区别是 FIR 关闭后编译仍产出合法的 ABI v3 方案（不是报错）。
+pub fn resolve_post_fir_artifact(
+    artifact: &CalibrationArtifact,
+    model: &Model,
+    lanes: u16,
+    runtime_sample_rate: Option<u32>,
+) -> Option<PostFirSection> {
+    let section = artifact.fir_lanes.as_ref()?;
+    let runtime_sample_rate = runtime_sample_rate?;
+    if runtime_sample_rate != artifact.sample_rate {
+        return None;
+    }
+    let matched = live_config_fingerprints(model)
+        .iter()
+        .any(|candidate| candidate.value == artifact.config_fingerprint);
+    if !matched {
+        return None;
+    }
+    if section.entries.len() != usize::from(lanes) {
+        return None;
+    }
+    Some(section.clone())
+}
+
+/// T403b：读状态目录里的已安装产物并取可用的 `post_fir`（编译/GET 一行调用）。
+pub fn resolve_post_fir_for_compile(
+    store: &CalibrationStore,
+    model: &Model,
+    lanes: u16,
+    runtime_sample_rate: Option<u32>,
+) -> Option<PostFirSection> {
+    let ArtifactLoad::Loaded(loaded) = store.load() else {
+        return None;
+    };
+    resolve_post_fir_artifact(&loaded.artifact, model, lanes, runtime_sample_rate)
 }
 
 /// 同 resolve，但产物来自内存（apply 时用：还没落盘的那一份）。
@@ -2214,6 +2422,148 @@ mod tests {
             first,
             live_config_fingerprint(&changed),
             "changing the crossover must change the fingerprint"
+        );
+    }
+
+    fn fir_artifact_json(model: &Model, latency: u32, coeffs: [Vec<f64>; 2]) -> Vec<u8> {
+        let fingerprint = live_config_fingerprint(model);
+        let mut value: Value = serde_json::from_slice(&artifact_json(
+            "cal-fir",
+            48_000,
+            &fingerprint,
+            vec![],
+            vec![],
+            Value::Null,
+        ))
+        .expect("artifact json");
+        let entries: Vec<Value> = coeffs
+            .iter()
+            .enumerate()
+            .map(|(lane, taps)| {
+                let f32_coeffs: Vec<f32> = taps.iter().map(|value| *value as f32).collect();
+                json!({
+                    "lane": lane,
+                    "phase_family": 0,
+                    "coeffs": taps,
+                    "coeff_sha256": fir_coeffs_sha256(&f32_coeffs),
+                })
+            })
+            .collect();
+        value["fir_lanes"] = json!({
+            "schema": FIR_LANES_SCHEMA,
+            "latency_samples": latency,
+            "entries": entries,
+        });
+        serde_json::to_vec(&value).expect("encode")
+    }
+
+    #[test]
+    fn fir_lanes_field_is_optional_and_parses_into_a_verified_post_fir_section() {
+        let model = model_with_lpf(2);
+        let plain = artifact_json(
+            "cal-plain",
+            48_000,
+            &live_config_fingerprint(&model),
+            vec![],
+            vec![],
+            Value::Null,
+        );
+        let parsed = CalibrationArtifact::parse(&plain).expect("old artifact parses");
+        assert!(
+            parsed.fir_lanes.is_none(),
+            "old artifacts must not invent FIR lanes"
+        );
+        let mut lane0 = vec![0.0f64; 9];
+        lane0[8] = 1.0;
+        let mut lane1 = vec![0.0f64; 10];
+        lane1[0] = 0.25;
+        lane1[8] = 0.5;
+        lane1[9] = 0.125;
+        let bytes = fir_artifact_json(&model, 8, [lane0, lane1]);
+        let artifact = CalibrationArtifact::parse(&bytes).expect("fir artifact parses");
+        let section = artifact.fir_lanes.clone().expect("fir_lanes");
+        assert_eq!(section.lanes, 2);
+        assert_eq!(section.latency_samples, 8);
+        assert_eq!(section.entries.len(), 2);
+        assert_eq!(section.entries[0].lane, 0);
+        assert_eq!(section.entries[0].coeffs[8], 1.0);
+        assert_eq!(section.entries[1].coeffs[8], 0.5);
+        assert_eq!(section.entries[1].phase_family, 0);
+        let resolved = resolve_post_fir_artifact(&artifact, &model, 2, Some(48_000))
+            .expect("matching config resolves the FIR section");
+        assert_eq!(resolved, section);
+        assert!(
+            resolve_post_fir_artifact(&artifact, &model, 2, Some(96_000)).is_none(),
+            "sample-rate mismatch must turn FIR off"
+        );
+        assert!(
+            resolve_post_fir_artifact(&artifact, &model, 3, Some(48_000)).is_none(),
+            "lane-count mismatch must turn FIR off"
+        );
+        let mut changed = model.clone();
+        changed.channels[0].design = Some(design_iir_lpf(100.0));
+        assert!(
+            resolve_post_fir_artifact(&artifact, &changed, 2, Some(48_000)).is_none(),
+            "a stale fingerprint must turn FIR off"
+        );
+        let dir = TempDir::new("fir-resolve");
+        let store = dir.store();
+        let mut pending = store.stage(&bytes).expect("stage");
+        pending.install().expect("install");
+        assert_eq!(
+            resolve_post_fir_for_compile(&store, &model, 2, Some(48_000)),
+            Some(section)
+        );
+    }
+
+    #[test]
+    fn fir_lanes_rejects_bad_shape_sha_and_early_peaks() {
+        let model = model_with_lpf(2);
+        let mut lane0 = vec![0.0f64; 9];
+        lane0[8] = 1.0;
+        let good = fir_artifact_json(&model, 8, [lane0.clone(), lane0]);
+        let base: Value = serde_json::from_slice(&good).expect("good artifact json");
+
+        let mut dup = base.clone();
+        dup["fir_lanes"]["entries"][1]["lane"] = json!(0);
+        let error = CalibrationArtifact::parse(&serde_json::to_vec(&dup).unwrap())
+            .expect_err("duplicate lane must fail");
+        assert_eq!(error.kind, "bad_fir_lanes");
+        assert!(error.message.contains("more than one"), "{}", error.message);
+
+        let mut bad_sha = base.clone();
+        bad_sha["fir_lanes"]["entries"][0]["coeff_sha256"] = json!("00");
+        let error = CalibrationArtifact::parse(&serde_json::to_vec(&bad_sha).unwrap())
+            .expect_err("wrong coeff sha256 must fail");
+        assert_eq!(error.kind, "bad_fir_lanes");
+        assert!(error.message.contains("coeff_sha256"), "{}", error.message);
+
+        let mut early = base.clone();
+        early["fir_lanes"]["latency_samples"] = json!(9);
+        let error = CalibrationArtifact::parse(&serde_json::to_vec(&early).unwrap())
+            .expect_err("peak before declared D must fail");
+        assert_eq!(error.kind, "bad_fir_lanes");
+        assert!(error.message.contains("peaks at 8"), "{}", error.message);
+
+        let mut phase = base.clone();
+        phase["fir_lanes"]["entries"][0]["phase_family"] = json!(4);
+        assert!(
+            CalibrationArtifact::parse(&serde_json::to_vec(&phase).unwrap()).is_err(),
+            "phase_family above 3 must fail"
+        );
+
+        let mut too_many = base.clone();
+        too_many["fir_lanes"]["entries"][0]["coeffs"] = json!(vec![0.0f64; 4097]);
+        let error = CalibrationArtifact::parse(&serde_json::to_vec(&too_many).unwrap())
+            .expect_err("4097 taps must fail");
+        assert_eq!(error.kind, "bad_fir_lanes");
+        assert!(error.message.contains("4097"), "{}", error.message);
+
+        let mut wrong_schema = base.clone();
+        wrong_schema["fir_lanes"]["schema"] = json!("khaen-fir-lanes/v9");
+        assert!(
+            CalibrationArtifact::parse(&serde_json::to_vec(&wrong_schema).unwrap()).is_err(),
+            "unknown fir_lanes schema must fail"
         );
     }
 }

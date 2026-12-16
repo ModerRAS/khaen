@@ -950,6 +950,31 @@ apply 前后各编译一次 model，比较 `plan.content.folds`（逐条相等�
   `crates/daemon/src/model/calibration.rs` 的 `live_config_fingerprints`）；本 daemon 生成时用主口径
   `daemon-id + effective-polarity`。配置一变四个候选一起变，所以"指纹不符"这条判据不会被削弱。
 
+**T403b 加法字段：`fir_lanes`（可选，每 lane 混合相位 FIR → ABI v4 `post_fir`）**
+
+```json
+"fir_lanes": {
+  "schema": "khaen-fir-lanes/v1",
+  "latency_samples": 480,
+  "entries": [
+    { "lane": 0, "phase_family": 0, "coeffs": [0.0, "…"], "coeff_sha256": "<hex>" }
+  ]
+}
+```
+
+- `entries` 必须覆盖 `0..lanes-1` 每条 lane 恰好一次；`lanes = entries.len()` 必须等于运行期 DAC/lane 数
+  （真实 T403 基线是 22 lane：CH0–CH5 → lane 0–5、CH7(sub) → lane 7，其余 lane 用 δ@D 占位；见
+  `HANDOFF/20261216-khaen-t403b-device-plan/REPORT.md`）。
+- 每条 `coeffs` 为 1..=4096 个有限 f32（JSON 数字按 f32 量化）；`phase_family` ∈ 0..=3；每 lane 冲激峰位必须
+  ≥ `latency_samples`（声明对齐延迟 D；否则 422）。`coeff_sha256` 可选；若给出必须等于系数按 ABI 顺序编码为
+  little-endian f32 字节的 SHA-256（`fir_coeffs_sha256`），不符即拒绝。
+- 无该字段的旧产物行为不变（仍按 ABI v3 编译，字节/graph_id 不变）。有该字段且当前配置指纹/采样率/lane 数匹配时，
+  合并 apply 编译出 ABI v4 方案；指纹/采样率不符时关闭 FIR（不静默套旧系数），仍产出 v3。
+- 解析/形状/峰位/校验失败：apply 返回 422 `invalid_calibration`，什么都不写。旧 rt-host 在 prepare 前被 daemon 的
+  409 `plan_abi_unsupported` 拒绝（`status.plan_abi_max < 4` 或缺失；见 CONTRACTS B.1），不产生草稿、当前方案不变。
+- `fir_lanes` 随 `calibration/apply-plan.json` 一起落盘；`startup_apply`/`apply_model` 从同一份产物再读取并合并；
+  `GET /api/routing` 的 `latency.parts.post_fir_samples` 也取这份已安装 FIR，延迟口径为 `max(声明 D, 各 lane 峰)`。
+
 ## 8. 系统
 | 方法 | 路径 | 请求 | 响应 |
 |---|---|---|---|
