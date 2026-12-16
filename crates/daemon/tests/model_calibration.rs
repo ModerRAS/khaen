@@ -883,3 +883,283 @@ async fn real_t403_project_artifact_with_fir_lanes_compiles_to_22_lane_abi_v4() 
         "GET /api/routing latency: {routing}"
     );
 }
+
+/// Real-data HTTP e2e (default ignored): apply the artifact produced by the real
+/// `full-1215-1004` solve + T403 FIR round through `POST /api/model/calibration`
+/// (artifact bytes, one-shot merged apply) against a copy of the real 22-lane model.json.
+///
+/// Env: `KHAEN_T403_ARTIFACT=<apply-plan-with-fir.json>`
+///      `KHAEN_T403_REAL_MODEL=<model.json>`
+///      optional `KHAEN_T403_OUT=<dir>` for plan/summary evidence.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "real-data T403 HTTP merged apply: set KHAEN_T403_ARTIFACT and KHAEN_T403_REAL_MODEL"]
+async fn real_t403_solve_artifact_http_merged_apply_compiles_22_lane_abi_v4() {
+    use khaen_daemon::model::calibration::CalibrationArtifact;
+    let artifact_path = std::env::var("KHAEN_T403_ARTIFACT")
+        .expect("set KHAEN_T403_ARTIFACT to apply-plan-with-fir.json");
+    let model_path = std::env::var("KHAEN_T403_REAL_MODEL")
+        .expect("set KHAEN_T403_REAL_MODEL to the real model.json");
+    let bytes = std::fs::read(&artifact_path).expect("read real artifact");
+    let model_bytes = std::fs::read(&model_path).expect("read real model.json");
+    let model = khaen_daemon::model::store::decode(&model_bytes).expect("real model decodes");
+    let lanes = model.dac_channels;
+    assert_eq!(lanes, 22, "real T403 model is 22 DAC lanes");
+    let fingerprint = live_config_fingerprint(&model);
+    let parsed = CalibrationArtifact::parse(&bytes).expect("real artifact parses");
+    assert_eq!(
+        parsed.config_fingerprint, fingerprint,
+        "artifact was produced for this real model"
+    );
+    assert_eq!(parsed.sample_rate, 48_000);
+    let artifact_fir = parsed.fir_lanes.as_ref().expect("artifact has fir_lanes");
+    assert_eq!(artifact_fir.lanes, lanes);
+    assert_eq!(artifact_fir.latency_samples, 480);
+    assert_eq!(artifact_fir.entries.len(), usize::from(lanes));
+    let modal_lanes = parsed.modal_eq.channels.len();
+    let modal_bands = parsed.modal_band_count();
+    assert_eq!(modal_lanes, 7, "7 solved channels from the real solution");
+    assert_eq!(modal_bands, 58, "58 real modal bands");
+
+    let dir = TempStateDir::new("model-cal-t403-real-http");
+    std::fs::write(dir.path().join("model.json"), &model_bytes).expect("seed real model.json");
+    // The real model's content channels refer to the real AES67 input stream names (Zidoo bridge 2ch /
+    // NSP-FLP01 flow0); without the matching aes67-input.json the daemon correctly refuses to compile
+    // ("stream is not in the current AES67 stream list"). Stage the read-only copy alongside model.json.
+    let aes67_path = std::env::var("KHAEN_T403_REAL_AES67")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(&model_path).with_file_name("aes67-input.json")
+        });
+    let aes67_bytes = std::fs::read(&aes67_path).unwrap_or_else(|error| {
+        panic!("read real AES67 settings {}: {error}", aes67_path.display())
+    });
+    std::fs::write(dir.path().join("aes67-input.json"), &aes67_bytes)
+        .expect("seed real aes67-input.json");
+    let mut runtime_channels = channels_status(u64::from(lanes), u64::from(lanes));
+    runtime_channels["current"]["aes67_channels"] = json!(u64::from(lanes));
+    runtime_channels["current"]["aes67_map"] = json!((0..lanes).collect::<Vec<_>>());
+    let fake = FakeTransport::with_rt_status_and_channels(rt_status_document(), runtime_channels);
+    let link = support::injected_link(Arc::clone(&fake));
+    let mut server = support::spawn_at_with_link(dir.path(), link, None).await;
+    server.sign_in().await;
+
+    // One-shot merged apply over HTTP (artifact bytes body; not raw plan push).
+    let response = support::request_bytes(
+        &server,
+        "POST",
+        "/api/model/calibration",
+        "application/json",
+        &bytes,
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json();
+    assert_eq!(body["ok"], json!(true), "{body}");
+    assert_eq!(body["mode"], json!("merged"), "{body}");
+    assert_eq!(body["model_written"], json!(true), "{body}");
+    assert_eq!(body["applied"]["dac_channels"], json!(22), "{body}");
+    let latency = &body["applied"]["latency"];
+    assert_eq!(
+        latency["parts"]["post_fir_samples"],
+        json!(480),
+        "merged apply latency must include T403 post_fir: {latency}"
+    );
+    assert_eq!(
+        body["applied"]["calibration"]["used"],
+        json!(true),
+        "the real artifact must be merged (not ignored as stale): {body}"
+    );
+    // Artifact is persisted byte-for-byte after the successful commit.
+    let persisted = CalibrationStore::new(dir.path()).path();
+    assert_eq!(
+        std::fs::read(&persisted).expect("artifact persisted"),
+        bytes,
+        "POST /api/model/calibration must persist the exact artifact bytes"
+    );
+    // model.json was written: version bumped, DAC width stays 22.
+    let stored = stored_model(dir.path());
+    assert_eq!(stored["dac_channels"], json!(22), "{stored}");
+    assert_eq!(
+        stored["version"].as_u64(),
+        Some(model.version + 1),
+        "merged apply bumps the model version once: before={} after={}",
+        model.version,
+        stored["version"]
+    );
+
+    // Fake transport saw prepare -> commit; the prepared plan must be ABI v4 with 22 FIR lanes.
+    let calls = fake.calls();
+    let ops: Vec<String> = calls
+        .iter()
+        .filter_map(|call| call["op"].as_str().map(str::to_string))
+        .collect();
+    let prepare_index = ops
+        .iter()
+        .position(|op| op == "prepare")
+        .expect("prepare forwarded");
+    let commit_index = ops
+        .iter()
+        .position(|op| op == "commit")
+        .expect("commit forwarded");
+    assert!(
+        prepare_index < commit_index,
+        "prepare must precede commit: {ops:?}"
+    );
+    let prepare = &calls[prepare_index];
+    let plan_path = prepare["plan_path"].as_str().expect("plan_path in prepare");
+    let plan_bytes = std::fs::read(plan_path).expect("compiled plan bytes");
+    assert_eq!(
+        u16::from_le_bytes([plan_bytes[8], plan_bytes[9]]),
+        4,
+        "a merged apply with T403 FIR must compile ABI v4"
+    );
+    let plan = khaen_core::plan::Plan::decode(&plan_bytes).expect("v4 plan decodes");
+    assert_eq!(
+        body["graph_id"],
+        json!(plan.graph_id_hex()),
+        "response graph_id matches prepared plan"
+    );
+    let post_fir = plan.post_fir.as_ref().expect("post_fir in compiled plan");
+    assert_eq!(post_fir.lanes, lanes);
+    assert_eq!(post_fir.latency_samples, 480);
+    assert_eq!(post_fir.entries.len(), usize::from(lanes));
+    for lane in 0..lanes {
+        let entry = &post_fir.entries[usize::from(lane)];
+        let artifact_entry = &artifact_fir.entries[usize::from(lane)];
+        assert_eq!(entry.lane, lane);
+        assert_eq!(
+            entry.phase_family, artifact_entry.phase_family,
+            "lane {lane}"
+        );
+        assert_eq!(
+            entry.coeffs, artifact_entry.coeffs,
+            "lane {lane} plan FIR differs from artifact"
+        );
+        assert_eq!(entry.peak_index(), 480, "lane {lane} peak");
+    }
+    for lane in [0u16, 2, 5] {
+        assert_eq!(
+            post_fir.entries[usize::from(lane)].coeffs.len(),
+            2048,
+            "applied lane {lane} taps"
+        );
+    }
+    for lane in 0..lanes {
+        if ![0u16, 2, 5].contains(&lane) {
+            assert_eq!(
+                post_fir.entries[usize::from(lane)].coeffs.len(),
+                481,
+                "delta lane {lane} taps"
+            );
+            assert_eq!(
+                post_fir.entries[usize::from(lane)].coeffs[480],
+                1.0,
+                "delta lane {lane} at D"
+            );
+        }
+    }
+    let plan_peq_bands: usize = plan
+        .protection
+        .as_ref()
+        .map(|protection| protection.entries.iter().map(|entry| entry.peq.len()).sum())
+        .unwrap_or(0);
+    assert!(
+        plan_peq_bands >= modal_bands,
+        "the merged plan must contain the {modal_bands} modal bands (got {plan_peq_bands})"
+    );
+
+    // Independent host checks: admission + graph compile + latency accounting.
+    let limits = khaen_host::admission::AdmissionLimits::default();
+    let admission = khaen_host::admission::admit(&plan, &limits);
+    assert!(
+        admission.accepted,
+        "merged v4 plan must pass host admission: {}",
+        admission.summary()
+    );
+    let engine_config = khaen_host::engine::EngineConfig {
+        block_frames: plan.block_size as usize,
+        sample_rate: plan.sample_rate,
+        input_channels: plan
+            .content
+            .as_ref()
+            .map_or(usize::from(lanes), |content| content.in_channels as usize),
+        output_channels: plan
+            .routing
+            .as_ref()
+            .map_or(usize::from(lanes), |routing| routing.dac_channels as usize),
+    };
+    let graph = khaen_host::graph::PlanGraph::compile(&plan, &engine_config, &limits)
+        .expect("the engine graph compiler accepts the merged real plan");
+    assert_eq!(
+        admission.budget.latency_samples,
+        graph.estimated_latency_samples(),
+        "admission latency must equal the graph latency (includes post_fir)"
+    );
+    assert_eq!(
+        latency["total_samples"],
+        json!(graph.estimated_latency_samples()),
+        "apply latency total must include post_fir and matrix/crossover: {latency}"
+    );
+
+    // Readback after apply: the same latency parts (GET /api/routing uses the installed artifact).
+    let routing_response = support::request(&server, "GET", "/api/routing").await;
+    assert_eq!(
+        routing_response.status,
+        200,
+        "{}",
+        routing_response.body_text()
+    );
+    let routing = routing_response.json();
+    assert_eq!(
+        routing["latency"]["parts"]["post_fir_samples"],
+        json!(480),
+        "GET /api/routing must report post_fir after the merged apply: {routing}"
+    );
+    assert_eq!(
+        routing["latency"]["total_samples"], latency["total_samples"],
+        "GET /api/routing total latency must match the apply receipt"
+    );
+    // The persisted calibration artifacts directory still holds exactly the applied bytes.
+    assert_eq!(
+        std::fs::read(CalibrationStore::new(dir.path()).path()).expect("persisted after readback"),
+        bytes
+    );
+
+    if let Ok(out_dir) = std::env::var("KHAEN_T403_OUT") {
+        let out_dir = std::path::PathBuf::from(out_dir);
+        std::fs::create_dir_all(&out_dir).expect("create KHAEN_T403_OUT");
+        std::fs::write(out_dir.join("plan-http-v4.bin"), &plan_bytes).expect("write plan evidence");
+        let summary = json!({
+            "artifact_path": artifact_path,
+            "artifact_sha256": khaen_host::sha256_hex(&bytes),
+            "artifact_bytes": bytes.len(),
+            "model_path": model_path,
+            "model_version_before": model.version,
+            "model_version_after": stored["version"],
+            "config_fingerprint": fingerprint,
+            "lanes": lanes,
+            "modal_eq_channels": modal_lanes,
+            "modal_eq_bands": modal_bands,
+            "plan_peq_bands": plan_peq_bands,
+            "plan_path": plan_path,
+            "plan_sha256": khaen_host::sha256_hex(&plan_bytes),
+            "plan_bytes": plan_bytes.len(),
+            "graph_id": plan.graph_id_hex(),
+            "latency": latency,
+            "routing_latency": routing["latency"],
+            "modal_eq": body["applied"]["modal_eq"],
+            "calibration": body["applied"]["calibration"],
+            "admission_accepted": admission.accepted,
+            "admission_latency_samples": admission.budget.latency_samples,
+            "graph_latency_samples": graph.estimated_latency_samples(),
+            "plan_post_fir_lanes": post_fir.lanes,
+            "plan_post_fir_latency_samples": post_fir.latency_samples,
+            "fake_ops": ops,
+        });
+        std::fs::write(
+            out_dir.join("http_apply_summary.json"),
+            serde_json::to_vec_pretty(&summary).expect("encode http apply summary"),
+        )
+        .expect("write http apply summary");
+    }
+}
