@@ -388,9 +388,29 @@ fn main() -> Result<()> {
         let t403_profile = args.hf_t403_profile.label();
         let t403_taps = t403_opts.spec.taps;
         let t403_band = t403_opts.spec.band_hz;
-        let t403_delay_ms = t403_opts.spec.delay_samples as f64 / 48.0;
+        // 注意：demo 把系统 target_delay 固定给联合设计；T403 的 D 会按“系统目标 − 支路峰”
+        // 逐卫星折算，所以固定 target_delay 时“低/标准/高”只改变抽头数，不是 5/10/20 ms 延迟。
+        // 真正的 5/10/20 ms 档位在无 target_delay 的支路测试（tests/t403_hf_branch.rs）里验证。
+        let d_min = designed
+            .lanes
+            .iter()
+            .map(|l| l.design.applied_delay_samples)
+            .min()
+            .unwrap_or(0);
+        let d_max = designed
+            .lanes
+            .iter()
+            .map(|l| l.design.applied_delay_samples)
+            .max()
+            .unwrap_or(0);
+        let t403_delay_text = match t403_opts.target_delay_samples {
+            Some(total) => {
+                format!("固定系统 target_delay={total} 样本（逐卫星支路 D={d_min}..{d_max}）")
+            }
+            None => format!("支路 D={d_min}..{d_max} 样本"),
+        };
         t403_note = Some(format!(
-            "T403 HF 支路（实验，{t403_profile}）：{lanes} 只卫星，{}，{:.0} Hz–{:.0} Hz / {t403_delay_ms:.0} ms / {t403_taps} taps 混合相位，最大相位门误差 {max_phase:.2}°；全系统四频带复数误差 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB；500–16k 复误差 {:.2} dB。plan 仍 ABI v3、post_fir=None。T403 设计耗时 {t403_ms:.0} ms。注意：这是{}、平直分支目标的实验接线，不等价于多位置联合 HF；生产不要用此档替代联合解。",
+            "T403 HF 支路（实验，{t403_profile}）：{lanes} 只卫星，{}，{:.0} Hz–{:.0} Hz / {t403_taps} taps 混合相位，{t403_delay_text}，最大相位门误差 {max_phase:.2}°；全系统四频带复数误差 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB；500–16k 复误差 {:.2} dB。plan 仍 ABI v3、post_fir=None。T403 设计耗时 {t403_ms:.0} ms。注意：固定 target_delay 时档位只改变抽头数，独立 5/10/20 ms 延迟档只在无 target_delay 的支路测试验证；这是{}、平直分支目标的实验接线，不等价于多位置联合 HF；生产不要用此档替代联合解。",
             if args.hf_t403_multi_align {
                 "全位置按 IR 峰对齐后复数平均"
             } else if args.hf_t403_multi {
