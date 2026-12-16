@@ -75,6 +75,7 @@ pub mod solve_apply;
 pub mod solve_backend;
 pub mod solve_job;
 pub mod store;
+pub mod t403_fir;
 pub mod targets;
 pub mod wizard;
 

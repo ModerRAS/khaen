@@ -45,7 +45,10 @@
 **边界（2026-12-16 更新）**：ABI v4 已落到 core / plan-builder / admission / host 图，并接到
 daemon 的 model 编译（`eb5ee55`，仅当传入 `CompileConfig.post_fir`）、prepare 前 ABI 版本门（`9f1810b`）、
 校准产物可选 `fir_lanes` → 编译/合并 apply/启动重放/GET 延迟（`57c87d8`）；FIR 产出方的拼装桥
-`attach_fir_lanes_to_artifact` 已加（真实 22-lane 工程离线验证见 T403b real-artifact 报告）。
+`attach_fir_lanes_to_artifact` 已加（真实 22-lane 工程离线验证见 T403b real-artifact 报告）；每 lane 质量门/回退决策
+`calibration::t403_fir`（`design_t403_fir_lanes`：`accepted && passed` + f32 有限 + taps 对齐才出 `FirLaneDesign`，
+门失败/设计错误的 lane 省略、由拼装桥补 δ@D；真实 full-1215-1004 IR 回放复现 T403a-6 门表：主通道 0/2/5 过、1/3/4 不过，
+ch7 平直目标也过门但按 T403a-5 建议由调用方省略）已加，**尚未被 solve job/离线 CLI 调用**。
 **未接**：model v2（未采用，走校准产物加法字段）、求解 job 内调用 `t403` 设计并生成 `fir_lanes`、
 WebUI 的 FIR 显示、设备加载 v4/声学验证。生产默认仍 v3（无 `fir_lanes` 的产物不产出 v4）；待 T403
 语义路线拍板。引擎支持 v4 不等于生产启用 v4。
