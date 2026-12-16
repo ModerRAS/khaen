@@ -1881,4 +1881,83 @@ mod tests {
             (16 * 16 - 1) + DEPLOYED_DELTA_TAP as u64 * 16
         );
     }
+
+    /// T404 真实方案占比：同一份真实 plan 上，matrix 段单独耗时 vs 整个 PlanGraph.process。
+    /// 决定是否值得接 worker 池的判据：matrix 段占比 * (1 - 1/1.44) 是否 ≥ 整块 15%。
+    /// 只读离线方案文件，不碰设备。
+    /// 运行（**必须 --release**）：`KHAEN_T404_PLAN=<plan> cargo test -p khaen-host --release --offline --lib -- --ignored --nocapture bench_real_plan_matrix_share`
+    #[test]
+    #[ignore = "性能证据：设置 KHAEN_T404_PLAN 并 --release --nocapture"]
+    fn bench_real_plan_matrix_share() {
+        use crate::admission::AdmissionLimits;
+        use crate::engine::{EngineConfig, Processor};
+        use crate::graph::PlanGraph;
+        use khaen_core::plan::Plan;
+
+        let path = std::env::var("KHAEN_T404_PLAN")
+            .expect("set KHAEN_T404_PLAN to a real plan file (e.g. demo-412-b128/dualrate.plan)");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        let plan = Plan::decode(&bytes).expect("decode plan");
+        let matrix = plan.matrix.as_ref().expect("plan has matrix");
+        let rows = matrix.rows as usize;
+        let cols = matrix.cols as usize;
+        let frames = plan.block_size as usize;
+        let content = plan.content.as_ref().expect("plan has content");
+        let in_channels = content.in_channels as usize;
+        let out_channels = plan
+            .routing
+            .as_ref()
+            .map_or(rows, |r| r.dac_channels as usize);
+        let cfg = EngineConfig {
+            block_frames: frames,
+            sample_rate: plan.sample_rate,
+            input_channels: in_channels,
+            output_channels: out_channels,
+        };
+        let mut graph = PlanGraph::compile(&plan, &cfg, &AdmissionLimits::default())
+            .expect("compile real plan graph");
+        let mut stage = MatrixStage::compile(matrix, cols, rows, frames).expect("compile matrix");
+        let mut planar_in = vec![0.0f32; cols * frames];
+        let mut planar_out = vec![0.0f32; rows * frames];
+        let mut inter_in = vec![0.0f32; in_channels * frames];
+        let mut inter_out = vec![0.0f32; out_channels * frames];
+        for (i, v) in planar_in.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.03).sin() * 0.1;
+        }
+        for (i, v) in inter_in.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.03).sin() * 0.1;
+        }
+        let blocks = 1200usize;
+        let warmup = 100usize;
+        for _ in 0..warmup {
+            stage.process(&planar_in, &mut planar_out, frames, frames);
+            graph.process(&inter_in, &mut inter_out);
+        }
+        let mut matrix_times = Vec::with_capacity(blocks);
+        for _ in 0..blocks {
+            let start = std::time::Instant::now();
+            stage.process(&planar_in, &mut planar_out, frames, frames);
+            matrix_times.push(start.elapsed().as_secs_f64() * 1e6);
+            let _ = std::hint::black_box(planar_out[0]);
+        }
+        let mut graph_times = Vec::with_capacity(blocks);
+        for _ in 0..blocks {
+            let start = std::time::Instant::now();
+            graph.process(&inter_in, &mut inter_out);
+            graph_times.push(start.elapsed().as_secs_f64() * 1e6);
+            let _ = std::hint::black_box(inter_out[0]);
+        }
+        matrix_times.sort_by(f64::total_cmp);
+        graph_times.sort_by(f64::total_cmp);
+        let mp50 = matrix_times[blocks / 2];
+        let gp50 = graph_times[blocks / 2];
+        let share = mp50 / gp50;
+        let saved = share * (1.0 - 1.0 / 1.441);
+        println!(
+            "real plan {path}: frames={frames} rows={rows} cols={cols} bands={} matrix_p50={mp50:.2}us graph_p50={gp50:.2}us matrix_share={:.1}% projected_1.44x_block_save={:.1}%",
+            matrix.bands.len(),
+            share * 100.0,
+            saved * 100.0
+        );
+    }
 }
