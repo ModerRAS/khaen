@@ -192,7 +192,7 @@ cargo run -p khaen-dualrate-cal --offline --example dualrate_demo -- --out <dir>
 - **真实设备端到端播放/录制 SINAD/THD/延迟实测**：NOT_RUN（不接触设备声学测量）。
 - **设备侧 rt-host 准入与运行**：**已实测（lead，2026-12-16 15:07–15:08，N150 standalone muted，block 128，24 s）**。22in 测试 plan（`--in-channels 22 --fold-src 3,4,5,6,7,8,9`；fold 3..9 仅作 8ch 合成流的负载夹具，不是 4.1.2 生产槽位映射）sha256 `5077DEEE…`、graph `8666762c…`、延迟 1071；preflight OK 后 applied v1：**374.98–375.03 blocks/s、mean 2666.0–2666.3 µs、max 3069–3079 µs、over4ms=0、xruns=0、underrun=0、stall=0、realerr=0、muted=True**；CPU **79.5% 单核**（旧 5ch b128 为 64.5%，+15pt；单线程余量约 20%）。测后生产已恢复（active、muted=True、xruns=0、graph 6435004b…）。详见 HANDOFF `20261216-dualrate-cal/REPORT.md` §14 与 `evidence/demo-412-device22/`。本机 host `plan_admit` / `plan_probe` 对 **block 256** 与 **block 128** 均通过（7×13、317438 B、4 段、ABI v3、准入通过、延迟 1071）；本机 release `plan_bench`：block 256 p50 1898.5 µs（35.6%）/ block 128 p50 927.6 µs（34.8%，max 1564.9 µs = 58.7%），为 Windows 离线估计。**长期 soak 仍 NOT_RUN**。
 - **生产 daemon `/api/plan/upload` 与项目 apply 链路**：NOT_RUN。
-- **真实 4.1.2 房间的 Sub 分频/目标参数调优、低延迟 block 64、长时间 soak（仅 24 s 短测）、生产 daemon `/api/plan/upload` + 项目 apply**：NOT_RUN。
+- **真实 4.1.2 房间的 Sub 分频/目标参数调优、block 64 + periods=2、长时间 soak（仅 24 s 短测）、生产 daemon `/api/plan/upload` + 项目 apply**：NOT_RUN。**block 64（periods=4）已短测（lead，15:19，24 s，standalone muted）**：22in 测试 plan sha256 `690A94A8…`、graph `8117ed12…`、延迟 1071；749.94–749.95 blocks/s、mean 1333.0 µs、max 1997–2030 µs、over4ms=0、xruns=0、underrun=0、stall=0、realerr=0；CPU **79.4% 单核**（与 b128 的 79.5% 基本同总负载）。证据 HANDOFF REPORT §15 与 `evidence/demo-412-device64/`。
 - **设备槽位映射**：不在本任务范围；本 crate 只定义 7 内容输入，实际槽位由部署侧传入。
 
 ## 12. 参考
