@@ -147,11 +147,17 @@ fn real_t403_ir_hf_branches_design_with_t403() {
     };
     let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
     // 三档都跑：D-59 的低/标准/高；真实 IR 上低/标准可能过不了门，只打印不强制。
+    let only_profile = std::env::var("KHAEN_T403_PROFILE").ok();
     for profile in [
         T403LatencyProfile::Low,
         T403LatencyProfile::Standard,
         T403LatencyProfile::High,
     ] {
+        if let Some(want) = only_profile.as_deref() {
+            if profile.label() != want {
+                continue;
+            }
+        }
         let mut opts = T403HfOptions::for_profile(profile);
         let t403_boost = std::env::var("KHAEN_T403_BOOST_DB")
             .ok()
@@ -164,6 +170,12 @@ fn real_t403_ir_hf_branches_design_with_t403() {
         }
         if let Some(v) = t403_cut {
             opts.spec.cut_db = v;
+        }
+        // 诊断旋钮：真实 IR 上试设计平滑宽度（默认 0.333 oct）；只影响本 ignored 探针。
+        if let Ok(v) = std::env::var("KHAEN_T403_SMOOTH_OCT") {
+            let v: f64 = v.parse().expect("smooth oct");
+            opts.spec.smooth_oct = v;
+            opts.spec.eval_smooth_oct = v;
         }
         let result = match design_t403_hf(&plants, &cfg, &xover, &opts) {
             Ok(result) => result,
