@@ -227,7 +227,8 @@ pub fn compile_error_to_control(err: CompileError) -> ControlError {
         | CompileError::BlockSizeMismatch { .. }
         | CompileError::SampleRateMismatch { .. }
         | CompileError::ChannelMismatch { .. }
-        | CompileError::LaneMismatch { .. } => bad_request(message),
+        | CompileError::LaneMismatch { .. }
+        | CompileError::ContentWorkerSpawn(_) => bad_request(message),
     }
 }
 

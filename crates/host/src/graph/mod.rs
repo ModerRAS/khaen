@@ -78,6 +78,7 @@ use khaen_core::plan::{fir_peak_index, Plan, PostFirSection};
 
 use crate::admission::{admit, Admission, AdmissionLimits};
 use crate::engine::{EngineConfig, EngineError, Processor};
+use content::ContentWorker;
 
 mod content;
 mod crossover;
@@ -313,6 +314,8 @@ pub enum CompileError {
     InvalidSection(&'static str),
     /// 系数含 NaN / ±inf。
     NonFiniteCoefficient(&'static str),
+    /// 可选 content worker 线程无法创建（控制面/编译期错误，不是 RT 路径错误）。
+    ContentWorkerSpawn(String),
 }
 
 impl core::fmt::Display for CompileError {
@@ -355,6 +358,9 @@ impl core::fmt::Display for CompileError {
             CompileError::NonFiniteCoefficient(stage) => {
                 write!(f, "{stage} has a non-finite coefficient")
             }
+            CompileError::ContentWorkerSpawn(message) => {
+                write!(f, "{message}")
+            }
         }
     }
 }
@@ -384,6 +390,8 @@ pub struct PlanGraph {
     planes_d: Vec<f32>,
     /// content 段。
     content: ContentStage,
+    /// T404 可选单 worker（None = 原单线程路径）。
+    content_worker: Option<ContentWorker>,
     /// crossover 段。
     crossover: CrossoverStage,
     /// matrix 段。
@@ -425,6 +433,22 @@ impl PlanGraph {
         config: &EngineConfig,
         limits: &AdmissionLimits,
         kernel_choice: KernelChoice,
+    ) -> Result<Self, CompileError> {
+        Self::compile_with_kernel_and_workers(plan, config, limits, kernel_choice, 0)
+    }
+
+    /// T404 原型：与 [`Self::compile_with_kernel`] 相同，但 `content_workers > 0` 时在编译期
+    /// （控制路径）为 content 段启动一个 helper 线程。默认 API/生产路径传 0，仍是原单线程。
+    ///
+    /// 约束：只在 content 有足够 FIR 工作时才会真正起线程（无 FIR/单 lane 返回 None）；
+    /// 线程在 `Drop`（控制路径换图/销毁）时 join。RT `process` 只做原子发布/自旋和 lane 拷贝。
+    /// 本原型不设线程亲和性（部署侧应在控制面绑到空闲计算核再开）；不是 RT 线程自己 spawn。
+    pub fn compile_with_kernel_and_workers(
+        plan: &Plan,
+        config: &EngineConfig,
+        limits: &AdmissionLimits,
+        kernel_choice: KernelChoice,
+        content_workers: usize,
     ) -> Result<Self, CompileError> {
         config.validate().map_err(CompileError::Engine)?;
         let admission = admit(plan, limits);
@@ -527,6 +551,16 @@ impl PlanGraph {
         let kernel = KernelDispatch::detect(kernel_choice);
         let content =
             ContentStage::compile(plan.content.as_ref(), in_channels, lanes_after_content)?;
+        let content_worker = if content_workers > 0 {
+            ContentWorker::spawn(
+                plan.content.as_ref(),
+                in_channels,
+                lanes_after_content,
+                chunk_frames,
+            )?
+        } else {
+            None
+        };
         let crossover = CrossoverStage::compile(
             plan.crossover.as_ref(),
             lanes_after_crossover,
@@ -571,6 +605,7 @@ impl PlanGraph {
             planes_c,
             planes_d,
             content,
+            content_worker,
             crossover,
             matrix,
             post_fir,
@@ -657,8 +692,12 @@ impl Processor for PlanGraph {
                 channel += 1;
             }
 
-            self.content
-                .process(&self.planes_in, &mut self.planes_a, stride, frames);
+            if let Some(worker) = self.content_worker.as_mut() {
+                worker.process(&self.planes_in, &mut self.planes_a, stride, frames);
+            } else {
+                self.content
+                    .process(&self.planes_in, &mut self.planes_a, stride, frames);
+            }
             self.crossover
                 .process(&self.planes_a, &mut self.planes_b, stride, frames);
             self.matrix
@@ -804,6 +843,157 @@ mod tests {
         println!(
                         "stage breakdown {path}: plan_block={plan_frames} chunk={frames} chunks={chunks} in={in_channels} lanes={cols} rows={rows} out={out_channels} graph_block_p50={graph_p50:.2}us graph_chunk_p50={:.2}us content={content_p50:.2}us crossover={crossover_p50:.2}us matrix={matrix_p50:.2}us post_fir={post_fir_p50:?} protection={protection_p50:.2}us routing={routing_p50:.2}us",
             graph_p50 / chunks as f64
+        );
+    }
+
+    fn worker_test_plan() -> Plan {
+        use khaen_core::plan::{
+            ContentSection, Fold, FoldFilter, FoldFilterKind, FoldFilterMode, MatrixSection,
+            RoutingSection,
+        };
+        Plan {
+            block_size: 128,
+            sample_rate: 48_000,
+            content: Some(ContentSection {
+                in_channels: 1,
+                out_lanes: 2,
+                folds: vec![
+                    Fold::new(0, 0, 1.0),
+                    Fold {
+                        src: 0,
+                        dst: 1,
+                        gain: 1.0,
+                        filter: Some(FoldFilter {
+                            kind: FoldFilterKind::LowCut,
+                            mode: FoldFilterMode::Fir,
+                            label: 0,
+                            hz: 500.0,
+                            sections: Vec::new(),
+                            taps: vec![0.5, 0.25, 0.125, 0.0625],
+                        }),
+                    },
+                ],
+            }),
+            crossover: None,
+            matrix: Some(MatrixSection::single_band(
+                2,
+                2,
+                1,
+                1,
+                1,
+                vec![1.0, 0.0, 0.0, 1.0],
+            )),
+            protection: None,
+            routing: Some(RoutingSection {
+                dac_channels: 2,
+                routes: vec![(0, 0), (1, 1)],
+            }),
+            post_fir: None,
+        }
+    }
+
+    /// T404 原型：content worker 路径与单线程逐位相同（含多块 FIR 历史与块边界归并）。
+    #[test]
+    fn content_worker_graph_is_bit_identical_to_single_thread() {
+        let plan = worker_test_plan();
+        let cfg = EngineConfig {
+            block_frames: 128,
+            sample_rate: 48_000,
+            input_channels: 1,
+            output_channels: 2,
+        };
+        let limits = AdmissionLimits::default();
+        let mut serial = PlanGraph::compile_with_kernel(&plan, &cfg, &limits, KernelChoice::Scalar)
+            .expect("serial graph");
+        let mut parallel = PlanGraph::compile_with_kernel_and_workers(
+            &plan,
+            &cfg,
+            &limits,
+            KernelChoice::Scalar,
+            1,
+        )
+        .expect("parallel graph");
+        let worker = parallel
+            .content_worker
+            .as_ref()
+            .expect("FIR content plan must get a worker");
+        assert_eq!(worker.split(), (0..1, 1..2));
+        let mut input = vec![0.0f32; 128];
+        let mut out_serial = vec![0.0f32; 2 * 128];
+        let mut out_parallel = vec![0.0f32; 2 * 128];
+        for block in 0..24usize {
+            for (i, value) in input.iter_mut().enumerate() {
+                let n = block * 128 + i;
+                *value = ((n as f32) * 0.071).sin() * 0.3 + ((n as f32) * 0.019).cos() * 0.05;
+            }
+            serial.process(&input, &mut out_serial);
+            parallel.process(&input, &mut out_parallel);
+            assert_eq!(
+                out_serial, out_parallel,
+                "content worker output diverged at block {block}"
+            );
+        }
+    }
+
+    /// T404 原型：真实 plan 的整图单线程 vs 1 个 content worker（含 dispatch/归并）。
+    /// 运行：`KHAEN_T404_PLAN=<plan> cargo test -p khaen-host --release --offline --lib -- --ignored --nocapture bench_real_plan_with_content_worker`
+    #[test]
+    #[ignore = "性能证据：设置 KHAEN_T404_PLAN 并 --release --nocapture"]
+    fn bench_real_plan_with_content_worker() {
+        let path = std::env::var("KHAEN_T404_PLAN")
+            .expect("set KHAEN_T404_PLAN to a real plan file (e.g. demo-412-b128/dualrate.plan)");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        let plan = Plan::decode(&bytes).expect("decode plan");
+        let plan_frames = plan.block_size as usize;
+        let content = plan.content.as_ref().expect("plan has content");
+        let in_channels = content.in_channels as usize;
+        let out_channels = plan
+            .routing
+            .as_ref()
+            .map_or(plan.matrix.as_ref().expect("matrix").rows as usize, |r| {
+                r.dac_channels as usize
+            });
+        let cfg = EngineConfig {
+            block_frames: plan_frames,
+            sample_rate: plan.sample_rate,
+            input_channels: in_channels,
+            output_channels: out_channels,
+        };
+        let limits = AdmissionLimits::default();
+        let mut serial = PlanGraph::compile_with_kernel(&plan, &cfg, &limits, KernelChoice::Auto)
+            .expect("compile serial graph");
+        let mut parallel =
+            PlanGraph::compile_with_kernel_and_workers(&plan, &cfg, &limits, KernelChoice::Auto, 1)
+                .expect("compile graph with content worker");
+        let split = parallel
+            .content_worker
+            .as_ref()
+            .map(|w| w.split())
+            .unwrap_or((0..0, 0..0));
+        let mut input = vec![0.0f32; in_channels * plan_frames];
+        for (i, value) in input.iter_mut().enumerate() {
+            *value = ((i as f32) * 0.03).sin() * 0.1;
+        }
+        let mut out_s = vec![0.0f32; out_channels * plan_frames];
+        let mut out_p = vec![0.0f32; out_channels * plan_frames];
+        for block in 0..8 {
+            serial.process(&input, &mut out_s);
+            parallel.process(&input, &mut out_p);
+            assert_eq!(out_s, out_p, "real plan diverged at block {block}");
+        }
+        let blocks = 800usize;
+        let warmup = 80usize;
+        let serial_p50 = p50_us(blocks, warmup, || {
+            serial.process(&input, &mut out_s);
+            out_s[0]
+        });
+        let parallel_p50 = p50_us(blocks, warmup, || {
+            parallel.process(&input, &mut out_p);
+            out_p[0]
+        });
+        println!(
+            "real plan worker {path}: block={plan_frames} split={split:?} serial_p50={serial_p50:.2}us parallel_p50={parallel_p50:.2}us speedup={:.3}x bit_equal=true",
+            serial_p50 / parallel_p50
         );
     }
 }

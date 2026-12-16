@@ -8,6 +8,10 @@ use khaen_core::plan::{ContentSection, FoldFilter, FoldFilterMode, PeqSection};
 
 use super::CompileError;
 
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
+
 /// 单 lane 的映射方式（编译期固定）。
 #[derive(Debug)]
 enum LaneMap {
@@ -290,6 +294,209 @@ impl ContentStage {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Shared block handshake for one optional content worker thread.
+///
+/// The worker only ever touches its own lane range of its own output buffer; the main
+/// thread copies those lanes after `done == seq`. Input is read-only from both threads.
+struct WorkerShared {
+    go: AtomicU64,
+    done: AtomicU64,
+    stop: AtomicU32,
+    input: AtomicUsize,
+    out: AtomicUsize,
+    stride: AtomicUsize,
+    frames: AtomicUsize,
+    /// Worker-private planar output buffer (`lanes * chunk_frames` f32).
+    worker_out: UnsafeCell<Vec<f32>>,
+}
+
+/// Optional one-thread content helper (T404 prototype; created in compile/control path).
+///
+/// The RT path only stores atomics and spins on `done`; the worker thread is spawned at
+/// compile time and joined in `Drop` (control path). No mutex/channel is used. Pin the
+/// process/thread from the control plane in production; this prototype does not set affinity.
+pub(crate) struct ContentWorker {
+    stage: ContentStage,
+    shared: Box<WorkerShared>,
+    handle: Option<JoinHandle<()>>,
+    main_range: std::ops::Range<usize>,
+    worker_range: std::ops::Range<usize>,
+    next_seq: u64,
+}
+
+impl std::fmt::Debug for ContentWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContentWorker")
+            .field("main_range", &self.main_range)
+            .field("worker_range", &self.worker_range)
+            .finish()
+    }
+}
+
+impl ContentWorker {
+    /// Spawn one worker when the content section has enough FIR work to split. Returns
+    /// `Ok(None)` for plans with no FIR folds (or fewer than two lanes): the graph then
+    /// stays on the exact single-thread path. Failure to spawn is a compile error.
+    pub(crate) fn spawn(
+        section: Option<&ContentSection>,
+        in_channels: usize,
+        lanes: usize,
+        chunk_frames: usize,
+    ) -> Result<Option<Self>, CompileError> {
+        if lanes < 2 {
+            return Ok(None);
+        }
+        let mut weights = vec![0usize; lanes];
+        if let Some(section) = section {
+            for fold in &section.folds {
+                let dst = fold.dst as usize;
+                if dst < lanes {
+                    if let Some(filter) = &fold.filter {
+                        weights[dst] += match filter.mode {
+                            FoldFilterMode::Fir => filter.taps.len(),
+                            FoldFilterMode::Iir => 1,
+                        };
+                    }
+                }
+            }
+        }
+        let total: usize = weights.iter().sum();
+        if total == 0 {
+            return Ok(None);
+        }
+        let mut prefix = 0usize;
+        let mut best = (1usize, usize::MAX);
+        for split in 1..lanes {
+            prefix += weights[split - 1];
+            let cost = prefix.max(total - prefix);
+            if cost < best.1 {
+                best = (split, cost);
+            }
+        }
+        let split = best.0;
+        let worker_range = split..lanes;
+        let worker_stage = ContentStage::compile(section, in_channels, lanes)?;
+        let shared = Box::new(WorkerShared {
+            go: AtomicU64::new(0),
+            done: AtomicU64::new(0),
+            stop: AtomicU32::new(0),
+            input: AtomicUsize::new(0),
+            out: AtomicUsize::new(0),
+            stride: AtomicUsize::new(0),
+            frames: AtomicUsize::new(0),
+            worker_out: UnsafeCell::new(vec![0.0f32; lanes * chunk_frames]),
+        });
+        let addr = (&*shared as *const WorkerShared) as usize;
+        let worker_range_for_thread = worker_range.clone();
+        let handle = std::thread::Builder::new()
+            .name("khaen-content-worker".to_string())
+            .spawn(move || {
+                let mut work = worker_stage;
+                // SAFETY: `shared` is boxed and stays alive until `ContentWorker::drop`
+                // joins this thread (stop is published before join).
+                let shared = unsafe { &*(addr as *const WorkerShared) };
+                let mut seq = 1u64;
+                loop {
+                    if shared.stop.load(Ordering::Acquire) != 0 {
+                        break;
+                    }
+                    if shared.go.load(Ordering::Acquire) == seq {
+                        let input_ptr = shared.input.load(Ordering::Relaxed) as *const f32;
+                        let out_ptr = shared.out.load(Ordering::Relaxed) as *mut f32;
+                        let stride = shared.stride.load(Ordering::Relaxed);
+                        let frames = shared.frames.load(Ordering::Relaxed);
+                        // SAFETY: main publishes buffers/stride/frames before `go` (Release)
+                        // and waits for `done` (Acquire) before invalidating them. Both
+                        // buffers are sized for chunk_frames >= frames and lane offsets.
+                        let input = unsafe {
+                            std::slice::from_raw_parts(input_ptr, in_channels * chunk_frames)
+                        };
+                        let output = unsafe {
+                            std::slice::from_raw_parts_mut(out_ptr, lanes * chunk_frames)
+                        };
+                        work.process_lane_range(
+                            worker_range_for_thread.clone(),
+                            input,
+                            output,
+                            stride,
+                            frames,
+                        );
+                        shared.done.store(seq, Ordering::Release);
+                        seq = seq.wrapping_add(1);
+                        if seq == 0 {
+                            seq = 1;
+                        }
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                }
+            })
+            .map_err(|error| {
+                CompileError::ContentWorkerSpawn(format!("content worker spawn failed: {error}"))
+            })?;
+        Ok(Some(Self {
+            stage: ContentStage::compile(section, in_channels, lanes)?,
+            shared,
+            handle: Some(handle),
+            main_range: 0..split,
+            worker_range,
+            next_seq: 1,
+        }))
+    }
+
+    /// Run one content chunk: main range directly, worker range in the worker's buffer,
+    /// then copy the worker lanes into the caller's output after `done`.
+    pub(crate) fn process(
+        &mut self,
+        input: &[f32],
+        output: &mut [f32],
+        stride: usize,
+        frames: usize,
+    ) {
+        let shared = &*self.shared;
+        // SAFETY: main does not hold a reference into `worker_out` across the wait; the
+        // worker writes it only between `go` and `done` (and only its own lanes).
+        let out_ptr = unsafe { (*shared.worker_out.get()).as_mut_ptr() };
+        shared
+            .input
+            .store(input.as_ptr() as usize, Ordering::Relaxed);
+        shared.out.store(out_ptr as usize, Ordering::Relaxed);
+        shared.stride.store(stride, Ordering::Relaxed);
+        shared.frames.store(frames, Ordering::Relaxed);
+        let seq = self.next_seq;
+        shared.go.store(seq, Ordering::Release);
+        self.stage
+            .process_lane_range(self.main_range.clone(), input, output, stride, frames);
+        while shared.done.load(Ordering::Acquire) != seq {
+            std::hint::spin_loop();
+        }
+        // SAFETY: worker has published done (Release) for this seq and is now waiting
+        // for the next go; it will not touch worker_out again until the next call.
+        let worker_out = unsafe { &*shared.worker_out.get() };
+        for lane in self.worker_range.clone() {
+            let start = lane * stride;
+            output[start..start + frames].copy_from_slice(&worker_out[start..start + frames]);
+        }
+        let next = seq.wrapping_add(1);
+        self.next_seq = if next == 0 { 1 } else { next };
+    }
+
+    /// Diagnostic range split chosen at compile time (tests/bench only).
+    #[cfg(test)]
+    pub(crate) fn split(&self) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+        (self.main_range.clone(), self.worker_range.clone())
+    }
+}
+
+impl Drop for ContentWorker {
+    fn drop(&mut self) {
+        self.shared.stop.store(1, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
     }
 }
