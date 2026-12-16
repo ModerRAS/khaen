@@ -1,6 +1,6 @@
 //! 端到端集成测试（Test 1–4 + 时域多速率链验证）。
 //!
-//! 全部为离线仿真：`sim::synthetic_plants` 生成 5 扬声器 × 5 位置 plant，
+//! 全部为离线仿真：`sim::synthetic_plants` 生成 4.1.2（7 扬声器 × 5 位置）plant，
 //! `joint::run_joint_calibration` 跑四阶段联合优化；断言覆盖：
 //! - Test 1 纯 LR4：幅度/相位/全通/200 Hz 无异常/抗混叠（见 verify::lr4_report）；
 //! - Test 2 仅 LF MIMO：多位置改善、空间方差降低、增益上限、交越区分支不被破坏；
@@ -22,8 +22,8 @@ use khaen_dualrate_cal::joint::{
 use khaen_dualrate_cal::linalg::{Cx, Fft};
 use khaen_dualrate_cal::metrics::evaluate_system;
 use khaen_dualrate_cal::model::{
-    split_targets, total_response, DualRateConfig, HfMode, HfSolution, LfSolution, PhaseMode,
-    PlantSet, TargetCurve, Weights,
+    lf_branch_targets, split_targets, total_response, DualRateConfig, HfMode, HfSolution,
+    LfSolution, PhaseMode, PlantSet, TargetCurve, Weights,
 };
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
 use khaen_dualrate_cal::verify::lr4_report;
@@ -265,14 +265,25 @@ fn test4_joint_pipeline_stages_and_comparison() {
         base[2].spatial_std_mean_db,
         fin[2].spatial_std_mean_db
     );
-    // 滤波器长度
-    assert_eq!(r.lf.filters.len(), c.plants.n_speakers);
-    assert_eq!(r.lf.filters[0].len(), c.plants.n_inputs);
+    // 滤波器长度：LF 7×7；HF 仅 6 只卫星（Sub 无 HF 求解）。
+    assert_eq!(r.lf.filters.len(), 7);
+    assert_eq!(r.lf.filters[0].len(), 7);
     assert!(r
         .lf
         .filters
         .iter()
         .all(|row| row.iter().all(|f| f.len() == c.cfg.lf_taps)));
+    assert_eq!(r.hf.fir.len(), 6);
+    assert_eq!(r.hf.peq.len(), 6);
+    // Sub（输入/扬声器 6）无 HF 贡献：所有位置频点 HF 贡献恒为 0。
+    for p in 0..c.plants.n_positions() {
+        for k in 0..c.cfg.bins() {
+            assert!(
+                r.total.hf[p][6][k].norm() < 1e-15,
+                "Sub HF contribution nonzero p={p} k={k}"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -282,15 +293,21 @@ fn test4_joint_pipeline_stages_and_comparison() {
 fn test2_lf_mimo_only_spatial_and_crossover() {
     let c = ctx();
     let r = run();
-    let (t_lf, _) = split_targets(&c.target, &c.cfg, &c.xover);
-    let hf_id = HfSolution::identity(&c.cfg, c.plants.n_speakers);
+    // 逐输入 LF 分支目标：卫星 T_LF；Sub T_sub=T·C_LP（7×7 MIMO 含 Sub）。
+    let lf_targets_sys = lf_branch_targets(&c.plants, &c.cfg, &c.xover, &c.target);
+    let lf_targets: Vec<Vec<Vec<Cx>>> = lf_targets_sys
+        .iter()
+        .map(|col| (0..c.plants.n_positions()).map(|_| col.clone()).collect())
+        .collect();
+    // HF 只有前 n_hf=6 只卫星；Sub 无 HF 支路。
+    let hf_id = HfSolution::identity(&c.cfg, c.plants.n_hf_speakers);
     let lf_id = LfSolution::identity(&c.cfg, c.plants.n_speakers, c.plants.n_inputs);
     let tr_base = total_response(&c.plants, &lf_id, &hf_id, &c.xover, &c.cfg).unwrap();
     let tr1 = total_response(&c.plants, &r.stage1_lf, &hf_id, &c.xover, &c.cfg).unwrap();
-    let base_lf = branch_metrics(&c.cfg, &c.plants, &tr_base.lf, &t_lf, (25.0, 150.0));
-    let s1_lf = branch_metrics(&c.cfg, &c.plants, &tr1.lf, &t_lf, (25.0, 150.0));
-    let base_xo = branch_metrics(&c.cfg, &c.plants, &tr_base.lf, &t_lf, (150.0, 250.0));
-    let s1_xo = branch_metrics(&c.cfg, &c.plants, &tr1.lf, &t_lf, (150.0, 250.0));
+    let base_lf = branch_metrics(&c.cfg, &c.plants, &tr_base.lf, &lf_targets, (25.0, 150.0));
+    let s1_lf = branch_metrics(&c.cfg, &c.plants, &tr1.lf, &lf_targets, (25.0, 150.0));
+    let base_xo = branch_metrics(&c.cfg, &c.plants, &tr_base.lf, &lf_targets, (150.0, 250.0));
+    let s1_xo = branch_metrics(&c.cfg, &c.plants, &tr1.lf, &lf_targets, (150.0, 250.0));
     // LF 分支：25–150 Hz 误差与跨位置幅度 std 明显改善
     assert!(
         s1_lf.0 < base_lf.0 - 10.0,
@@ -463,7 +480,8 @@ fn test3_hf_only_and_phase_families() {
     }
     let peq_sol = &results.iter().find(|(n, _, _)| *n == "peq").unwrap().2;
     assert_eq!(peq_sol.mode, HfMode::Peq);
-    assert_eq!(peq_sol.peq.len(), c.plants.n_speakers);
+    assert_eq!(peq_sol.peq.len(), c.plants.n_hf_speakers);
+    assert_eq!(peq_sol.peq.len(), 6);
     assert!(peq_sol.peq.iter().all(|b| b.len() == c.opts.hf_peq_bands));
     let peak = |h: &[f64]| -> usize {
         h.iter()
@@ -661,7 +679,7 @@ fn test_time_domain_multirate_chain_alignment_and_reconstruction() {
     let err_inband_sim = in_band_reconstruction_error_db(&y, expected, cf.fs, (20.0, 20_000.0));
     // 基线（identity）对照
     let lf_id = LfSolution::identity(cf, c.plants.n_speakers, c.plants.n_inputs);
-    let hf_id = HfSolution::identity(cf, c.plants.n_speakers);
+    let hf_id = HfSolution::identity(cf, c.plants.n_hf_speakers);
     let (y0, _, _) = simulate_time_domain(c, &lf_id, &hf_id, p0, 0);
     let err0 = in_band_reconstruction_error_db(&y0, expected, cf.fs, (20.0, 16_000.0));
     println!(

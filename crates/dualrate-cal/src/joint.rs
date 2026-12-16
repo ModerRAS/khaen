@@ -23,8 +23,8 @@ use crate::lf_mimo::{solve_lf_mimo, LfMimoOptions};
 use crate::linalg::Cx;
 use crate::metrics::{evaluate_system, reference_position, BandMetrics};
 use crate::model::{
-    smoothstep, split_targets, total_response, DualRateConfig, HfMode, HfSolution, LfSolution,
-    PhaseMode, PlantSet, TargetCurve, TotalResponse, Weights,
+    input_targets, lf_branch_targets, smoothstep, total_response, DualRateConfig, HfMode,
+    HfSolution, LfSolution, PhaseMode, PlantSet, TargetCurve, TotalResponse, Weights,
 };
 
 /// 统一目标函数分量（归一化：目标功率为分母）。
@@ -141,14 +141,28 @@ pub fn objective_from_total(
     total: &TotalResponse,
 ) -> Objective {
     let bins = total.freqs.len();
-    let t = target.complex(cfg);
+    let t_all = target.complex(cfg);
+    let n_hf = plants.n_hf_speakers;
     let pw = plants.position_weights();
     let n_p = plants.n_positions();
     let n_i = plants.n_inputs;
     let refp = reference_position(plants);
+    // 逐输入系统目标：卫星（i < n_hf）为 T；Sub（i >= n_hf，只 LF）为 T_sub = T·C_LP。
+    // Sub 不参与 HF 目标/求解；在 J 中其高频目标幅度随 C_LP 衰减，贡献自然趋零。
+    let targets: Vec<Vec<Cx>> = (0..n_i)
+        .map(|i| {
+            if i < n_hf {
+                t_all.clone()
+            } else {
+                (0..bins).map(|k| t_all[k] * total.c_lp[k]).collect()
+            }
+        })
+        .collect();
     let mut norm = 0.0f64;
-    for k in 0..bins {
-        norm += weights.joint_freq[k] * t[k].norm_sqr() * n_i as f64;
+    for i in 0..n_i {
+        for k in 0..bins {
+            norm += weights.joint_freq[k] * targets[i][k].norm_sqr();
+        }
     }
     let norm = norm.max(1e-30);
     let mut mag_pow = 0.0f64;
@@ -157,9 +171,9 @@ pub fn objective_from_total(
     for k in 0..bins {
         let w = weights.joint_freq[k];
         let ws = weights.joint_spatial_freq[k];
-        let tk = t[k];
-        let tk_mag = tk.norm();
         for i in 0..n_i {
+            let tk = targets[i][k];
+            let tk_mag = tk.norm();
             let mut mean = Cx::new(0.0, 0.0);
             let mut pw_sum = 0.0f64;
             for p in 0..n_p {
@@ -167,7 +181,7 @@ pub fn objective_from_total(
                 mean += y * pw[p];
                 pw_sum += pw[p] * y.norm_sqr();
             }
-            // 幅度目标误差（功率平均幅度 vs |T|）
+            // 幅度目标误差（功率平均幅度 vs |T_i|）
             let rms = pw_sum.sqrt();
             let dm = rms - tk_mag;
             mag_pow += w * dm * dm;
@@ -271,9 +285,10 @@ fn hf_opts(
     }
 }
 
-/// 残差目标：`T_target − 分支当前贡献`（[i][p][k]）。
+/// 残差目标：`T_sys,i − 分支当前贡献`（[i][p][k]）。
+/// `t_sys[i][k]` 是逐输入系统目标：卫星 T，Sub T_sub = T·C_LP（Sub 的 HF 贡献恒为 0）。
 fn residual_targets(
-    t_full: &[Cx],
+    t_sys: &[Vec<Cx>],
     branch: &[Vec<Vec<Cx>>],
     n_i: usize,
     n_p: usize,
@@ -283,7 +298,7 @@ fn residual_targets(
     for i in 0..n_i {
         for p in 0..n_p {
             for k in 0..bins {
-                out[i][p][k] = t_full[k] - branch[p][i][k];
+                out[i][p][k] = t_sys[i][k] - branch[p][i][k];
             }
         }
     }
@@ -327,11 +342,12 @@ fn robust_hf_targets(
     let wp = plants.position_weights();
     let refp = reference_position(plants);
     let cap = 10f64.powf(hf_max_gain_db / 20.0);
-    let n_s = plants.n_speakers;
+    // HF 只对前 n_hf 只卫星构造目标/求解；Sub（索引 >= n_hf）不参与，也不生成 HF 目标。
+    let n_hf = plants.n_hf_speakers;
     let n_p = plants.n_positions();
     let bins = cfg.bins();
-    let mut out = vec![vec![vec![Cx::new(0.0, 0.0); bins]; n_p]; n_s];
-    for s in 0..n_s {
+    let mut out = vec![vec![vec![Cx::new(0.0, 0.0); bins]; n_p]; n_hf];
+    for s in 0..n_hf {
         for k in 0..bins {
             let mut mag2 = 0.0f64;
             let mut msum = 0.0f64;
@@ -505,9 +521,10 @@ pub fn solve_hf_only(
     weights.validate(cfg)?;
     let n_s = plants.n_speakers;
     let n_i = plants.n_inputs;
+    let n_hf = plants.n_hf_speakers;
     let t_full = target.complex(cfg);
     let lf_id = LfSolution::identity(cfg, n_s, n_i);
-    let hf_id = HfSolution::identity(cfg, n_s);
+    let hf_id = HfSolution::identity(cfg, n_hf);
     let tr0 = total_response(plants, &lf_id, &hf_id, xover, cfg)?;
     let targets_hf =
         robust_hf_targets(plants, cfg, xover, &t_full, &tr0.lf, weights.hf_max_gain_db);
@@ -525,13 +542,15 @@ pub fn solve_hf_only(
     Ok((res.solution, res.max_gain_db, tr))
 }
 
-/// 分支级指标：某分支贡献（`[p][i][k]`）相对指定分支目标（`[k]`）的带内复数误差与空间标准差。
+/// 分支级指标：某分支贡献（`[p][i][k]`）相对**逐输入**分支目标（`[i][p][k]`）的带内复数误差与空间标准差。
 /// 返回 `(rms_complex_err_db, mag_mean_abs_dev_db, spatial_std_mean_db)`。
+/// - LF 分支：传入全部 n_i 个输入（卫星 T_LF，Sub T_sub=T·C_LP）；
+/// - HF 分支：只传入前 n_hf 只卫星的目标（Sub 不进入 HF 分支指标/目标）。
 pub fn branch_metrics(
     cfg: &DualRateConfig,
     plants: &PlantSet,
     branch: &[Vec<Vec<Cx>>],
-    target_branch: &[Cx],
+    target_branch: &[Vec<Vec<Cx>>],
     band: (f64, f64),
 ) -> (f64, f64, f64) {
     let freqs = cfg.freqs();
@@ -543,7 +562,7 @@ pub fn branch_metrics(
         .collect();
     let pw = plants.position_weights();
     let n_p = plants.n_positions();
-    let n_i = plants.n_inputs;
+    let n_i = plants.n_inputs.min(target_branch.len());
     let mut err_pow = 0.0f64;
     let mut tgt_pow = 0.0f64;
     let mut mag_sum = 0.0f64;
@@ -557,12 +576,11 @@ pub fn branch_metrics(
                 mean += pw[p] * 20.0 * branch[p][i][k].norm().max(1e-12).log10();
             }
             for p in 0..n_p {
-                let e = branch[p][i][k] - target_branch[k];
+                let tpk = target_branch[i][p][k];
+                let e = branch[p][i][k] - tpk;
                 err_pow += pw[p] * e.norm_sqr();
-                tgt_pow += pw[p] * target_branch[k].norm_sqr();
-                let d = 20.0
-                    * (branch[p][i][k].norm().max(1e-12) / target_branch[k].norm().max(1e-12))
-                        .log10();
+                tgt_pow += pw[p] * tpk.norm_sqr();
+                let d = 20.0 * (branch[p][i][k].norm().max(1e-12) / tpk.norm().max(1e-12)).log10();
                 mag_sum += pw[p] * d.abs();
                 mag_w += pw[p];
                 let dm = 20.0 * branch[p][i][k].norm().max(1e-12).log10() - mean;
@@ -603,12 +621,15 @@ pub fn run_joint_calibration(
     let n_p = plants.n_positions();
     let n_s = plants.n_speakers;
     let n_i = plants.n_inputs;
+    let n_hf = plants.n_hf_speakers;
     let t_full = target.complex(cfg);
-    let (t_lf, _t_hf) = split_targets(target, cfg, xover);
+    // 逐输入系统目标（卫星 T；Sub T_sub=T·C_LP）与逐输入 LF 分支目标（卫星 T_LF；Sub T_sub）。
+    let t_sys = input_targets(plants, cfg, xover, target);
+    let t_lf_sys = lf_branch_targets(plants, cfg, xover, target);
 
     // ---------- 阶段 0：基线（未校准） ----------
     let lf_id = LfSolution::identity(cfg, n_s, n_i);
-    let hf_id = HfSolution::identity(cfg, n_s);
+    let hf_id = HfSolution::identity(cfg, n_hf);
     let t_begin = Instant::now();
     let tr0 = total_response(plants, &lf_id, &hf_id, xover, cfg)?;
     let baseline = build_stage(
@@ -621,13 +642,14 @@ pub fn run_joint_calibration(
         0.0,
         0.0,
         t_begin.elapsed().as_secs_f64() * 1000.0,
-        "W_LF=I, W_HF=I；总响应 = H·(C_LP+C_HP)（LR4 全通）。",
+        "W_LF=I, W_HF=I；卫星总响应 = H·(C_LP+C_HP)（LR4 全通），Sub 总响应 = C_LP·H（仅 LF，无 HF 贡献）。",
     );
 
-    // ---------- 阶段 1：LF MIMO 初始解 ----------
-    // 目标：T_LF = T·C_LP/(C_LP+C_HP)；HF 保持 identity。
-    let targets_lf: Vec<Vec<Vec<Cx>>> = (0..n_i)
-        .map(|_| (0..n_p).map(|_| t_lf.clone()).collect())
+    // ---------- 阶段 1：LF MIMO 初始解（7×7 全 MIMO，含 Sub 与交叉项） ----------
+    // 卫星输入：T_LF = T·C_LP/(C_LP+C_HP)；Sub 输入：T_sub = T·C_LP（HF 目标 0）；HF 保持 identity。
+    let targets_lf: Vec<Vec<Vec<Cx>>> = t_lf_sys
+        .iter()
+        .map(|col| (0..n_p).map(|_| col.clone()).collect())
         .collect();
     let lf_stage1_opts = lf_opts(
         weights,
@@ -653,7 +675,7 @@ pub fn run_joint_calibration(
         0.0,
         t1.elapsed().as_secs_f64() * 1000.0,
         &format!(
-            "LF 目标 T_LF=T·C_LP/(C_LP+C_HP)，LF 权重 25–150 Hz、150→260 余弦降 0；μ={:.2}；{} 列 CGLS 迭代合计 {}。",
+            "7×7 LF MIMO：卫星目标 T_LF=T·C_LP/(C_LP+C_HP)，Sub 目标 T_sub=T·C_LP（仅 LF，无 HF 目标）；LF 权重 25–150 Hz、150→260 余弦降 0；μ={:.2}；{} 列 CGLS 迭代合计 {}。",
             weights.lf_spatial_weight,
             lf1_res.per_input.len(),
             lf1_res.per_input.iter().map(|c| c.iterations).sum::<usize>()
@@ -689,7 +711,8 @@ pub fn run_joint_calibration(
         hf2_res.max_gain_db,
         t2.elapsed().as_secs_f64() * 1000.0,
         &format!(
-            "HF 目标 = T_total − LF 支路贡献（残差目标）；模式 {:?}/{:?}；权重 <80 Hz 为 0、80→300 升到 1（软过渡，不硬切 200 Hz）；{} 路求解。",
+            "HF 仅校准前 {} 只卫星（Sub 不参与 HF 求解/目标）；HF 目标 = T − LF 支路贡献（残差目标）；模式 {:?}/{:?}；权重 <80 Hz 为 0、80→300 升到 1（软过渡，不硬切 200 Hz）；{} 路求解。",
+            n_hf,
             opts.hf_mode,
             opts.hf_phase,
             hf2_res.per_lane.len()
@@ -707,7 +730,7 @@ pub fn run_joint_calibration(
         lf1_res.max_gain_db,
         hf2_res.max_gain_db,
         0.0,
-        "与阶段 2 同解；按统一目标 J = J_target + μ·J_spatial 与四频带指标评估完整系统（含交越区 150–250 Hz）。",
+        "与阶段 2 同解；按统一目标 J = J_target + μ·J_spatial 与四频带指标评估完整系统（卫星 T，Sub T_sub=T·C_LP；Sub 不进 HF 目标/求解；含交越区 150–250 Hz）。",
     );
 
     // ---------- 阶段 4：联合调整（块坐标下降 + 线搜索混合） ----------
@@ -720,8 +743,9 @@ pub fn run_joint_calibration(
 
     for round in 1..=opts.joint_rounds {
         let ts = Instant::now();
-        // (a) LF 更新：目标 = T_total − 当前 HF 支路贡献；权重 = 联合权重（交越区 ×2）。
-        let targets_lf_j = residual_targets(&t_full, &tr.hf, n_i, n_p, bins);
+        // (a) LF 更新：目标 = 逐输入系统目标 − 当前 HF 支路贡献；权重 = 联合权重（交越区 ×2）。
+        // 卫星：T − HF 贡献；Sub：T_sub − 0 = T·C_LP（Sub 无 HF 支路）。
+        let targets_lf_j = residual_targets(&t_sys, &tr.hf, n_i, n_p, bins);
         let lf_joint_freq = lf_joint_weights(cfg);
         let lf_j_opts = lf_opts(
             weights,
@@ -785,8 +809,11 @@ pub fn run_joint_calibration(
             hf_gain_max,
             ts.elapsed().as_secs_f64() * 1000.0,
             &format!(
-                "LF 更新：目标=T−HF 贡献，联合权重（交越 150–250 Hz ×2，空间项 μ={:.2}）；线搜索 α_LF={alpha_lf:.2}（J_LF={:.5}）。HF 更新：目标=T−LF 贡献；线搜索 α_HF={alpha_hf:.2}（J_HF={:.5}）。",
-                weights.joint_spatial_weight, obj_lf.j_total, obj_hf.j_total
+                "LF 更新：目标=逐输入系统目标−HF 贡献（卫星 T−HF；Sub T_sub）；联合权重（交越 150–250 Hz ×2，空间项 μ={:.2}）；线搜索 α_LF={alpha_lf:.2}（J_LF={:.5}）。HF 更新（仅 {} 只卫星）：目标=T−LF 贡献；线搜索 α_HF={alpha_hf:.2}（J_HF={:.5}）。",
+                weights.joint_spatial_weight,
+                obj_lf.j_total,
+                n_hf,
+                obj_hf.j_total
             ),
         ));
     }
@@ -806,7 +833,7 @@ pub fn run_joint_calibration(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{PositionPlant, TargetCurve};
+    use crate::model::{split_targets, PositionPlant, TargetCurve};
 
     fn tiny(plants: &PlantSet, cfg: &DualRateConfig) -> (Crossover, TargetCurve, Weights) {
         let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
@@ -841,6 +868,7 @@ mod tests {
             positions,
             n_speakers: n,
             n_inputs: n,
+            n_hf_speakers: n,
             freqs,
             fs: cfg.fs,
         }
@@ -988,7 +1016,10 @@ mod tests {
         let lf = LfSolution::identity(&cfg, 1, 1);
         let hf = HfSolution::identity(&cfg, 1);
         let tr = total_response(&plants, &lf, &hf, &xover, &cfg).unwrap();
-        let (rms, mag, sp) = branch_metrics(&cfg, &plants, &tr.lf, &t_lf, (25.0, 150.0));
+        let targets_lf: Vec<Vec<Vec<Cx>>> = (0..plants.n_inputs)
+            .map(|_| vec![t_lf.clone(); plants.n_positions()])
+            .collect();
+        let (rms, mag, sp) = branch_metrics(&cfg, &plants, &tr.lf, &targets_lf, (25.0, 150.0));
         assert!(rms.is_finite() && mag.is_finite() && sp.is_finite());
         assert!(rms > -20.0);
     }

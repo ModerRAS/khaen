@@ -134,6 +134,9 @@ pub struct PlantSet {
     pub positions: Vec<PositionPlant>,
     pub n_speakers: usize,
     pub n_inputs: usize,
+    /// 带 HF 支路的扬声器数（4.1.2 真实系统：7 扬声器中的前 6 只卫星；
+    /// 索引 >= n_hf_speakers 的扬声器（低音炮）只有 LF 支路、没有 HF 校准与 HF 目标）。
+    pub n_hf_speakers: usize,
     pub freqs: Vec<f64>,
     pub fs: f64,
 }
@@ -166,8 +169,15 @@ impl PlantSet {
         }
         if self.n_inputs != self.n_speakers {
             bail!(
-                "当前模型要求输入通道数 == 扬声器数（HF 校准按扬声器对角；LF MIMO 为 S×I），得到 I={} S={}",
+                "当前模型要求输入通道数 == 扬声器数（输入 i 与扬声器 i 对应；LF MIMO 为 S×I），得到 I={} S={}",
                 self.n_inputs,
+                self.n_speakers
+            );
+        }
+        if self.n_hf_speakers > self.n_speakers {
+            bail!(
+                "n_hf_speakers={} 不能超过扬声器数 S={}",
+                self.n_hf_speakers,
                 self.n_speakers
             );
         }
@@ -565,6 +575,69 @@ pub fn split_targets(
     (t_lf, t_hf)
 }
 
+/// 逐内容输入的系统目标（[I][bins]）。
+///
+/// 4.1.2 拓扑：内容输入 i < n_hf_speakers（卫星）的目标为卫星目标 T；
+/// i >= n_hf_speakers（低音炮 Sub）无 HF 支路，系统目标为低通带限 T_sub(f) = T(f)·C_LP(f)。
+/// 评测、目标函数与 LF 联合残差都使用本函数，而不是把同一个 T 套给所有输入。
+pub fn input_targets(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+) -> Vec<Vec<Cx>> {
+    let freqs = cfg.freqs();
+    let (c_lp, _) = xover.responses(&freqs);
+    input_targets_with_lp(plants, cfg, target, &c_lp)
+}
+
+/// 与 [`input_targets`] 相同，但直接使用给定的 `C_LP[k]`（例如 `TotalResponse.c_lp`）。
+/// 这样指标/目标函数与响应评估共用同一套分频系数。
+pub fn input_targets_with_lp(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    target: &TargetCurve,
+    c_lp: &[Cx],
+) -> Vec<Vec<Cx>> {
+    let bins = cfg.bins();
+    let t = target.complex(cfg);
+    let n_i = plants.n_inputs;
+    let n_hf = plants.n_hf_speakers;
+    let mut out = Vec::with_capacity(n_i);
+    for i in 0..n_i {
+        if i < n_hf {
+            out.push(t.clone());
+        } else {
+            out.push((0..bins).map(|k| t[k] * c_lp[k]).collect());
+        }
+    }
+    out
+}
+
+/// 逐内容输入的 LF 分支目标（[I][bins]，是 LF 求解器 y = C_LP·Σ_s H·W_LF 的目标）：
+/// - 卫星输入：T_LF = T·C_LP/(C_LP+C_HP)（与 HF 分摊，和为 T）；
+/// - 低音炮输入：T_sub = T·C_LP（HF 目标为 0，不参与 HF 校准）。
+pub fn lf_branch_targets(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+) -> Vec<Vec<Cx>> {
+    let (t_lf, _t_hf) = split_targets(target, cfg, xover);
+    let sys = input_targets(plants, cfg, xover, target);
+    let n_i = plants.n_inputs;
+    let n_hf = plants.n_hf_speakers;
+    let mut out = Vec::with_capacity(n_i);
+    for i in 0..n_i {
+        if i < n_hf {
+            out.push(t_lf.clone());
+        } else {
+            out.push(sys[i].clone());
+        }
+    }
+    out
+}
+
 /// 完整系统总响应（每个位置、每个内容输入）。
 #[derive(Clone, Debug)]
 pub struct TotalResponse {
@@ -573,7 +646,8 @@ pub struct TotalResponse {
     pub c_hp: Vec<Cx>,
     /// `[p][i][bin]`：LF 支路贡献 `C_LP·Σ_s H[p][s]·W_LF[s][i]`。
     pub lf: Vec<Vec<Vec<Cx>>>,
-    /// `[p][i][bin]`：HF 支路贡献 `C_HP·H[p][i]·W_HF[i]`（对角假设）。
+    /// `[p][i][bin]`：HF 支路贡献 `C_HP·H[p][i]·W_HF[i]`（仅对 i < n_hf_speakers 的卫星；
+    /// 低音炮输入 i >= n_hf_speakers 无 HF 支路，此处置 0）。
     pub hf: Vec<Vec<Vec<Cx>>>,
     /// `[p][i][bin]`：`lf + hf`。
     pub total: Vec<Vec<Vec<Cx>>>,
@@ -599,11 +673,16 @@ pub fn total_response(
     if wlf.len() != n_s || wlf.iter().any(|r| r.len() != n_i) {
         bail!("LF 滤波器维度 [{n_s}?][{n_i}?] 与 plant S={n_s} I={n_i} 不符");
     }
-    if whf.len() != n_s {
-        bail!("HF 滤波器数量 {} != S={}", whf.len(), n_s);
+    let n_hf = plants.n_hf_speakers;
+    if whf.len() != n_hf {
+        bail!(
+            "HF 滤波器数量 {} != n_hf_speakers={}（HF 支路仅覆盖前 n_hf 只卫星）",
+            whf.len(),
+            n_hf
+        );
     }
     if n_i > n_s {
-        bail!("输入数 I={n_i} 不能超过扬声器数 S={n_s}（HF 对角假设）");
+        bail!("输入数 I={n_i} 不能超过扬声器数 S={n_s}（输入 i 与扬声器 i 对应）");
     }
     let mut lf_out = vec![vec![vec![Cx::new(0.0, 0.0); bins]; n_i]; n_p];
     let mut hf_out = vec![vec![vec![Cx::new(0.0, 0.0); bins]; n_i]; n_p];
@@ -616,9 +695,10 @@ pub fn total_response(
                     sum += plants.positions[p].h[s][k] * wlf[s][i][k];
                 }
                 let l = c_lp[k] * sum;
-                let h = if i < n_s {
+                let h = if i < n_hf {
                     c_hp[k] * plants.positions[p].h[i][k] * whf[i][k]
                 } else {
+                    // 低音炮（以及任何无 HF 支路的输入）没有 HF 贡献。
                     Cx::new(0.0, 0.0)
                 };
                 lf_out[p][i][k] = l;
@@ -660,6 +740,7 @@ mod tests {
             }],
             n_speakers: 2,
             n_inputs: 2,
+            n_hf_speakers: 2,
             freqs,
             fs: cfg.fs,
         }
@@ -758,5 +839,72 @@ mod tests {
             assert!((eval[0][0][k] - want).norm() < 1e-9, "k={k}");
         }
         assert!(eval[0][0][513].norm() < 1e-12);
+    }
+
+    #[test]
+    fn sub_input_has_t_sub_target_no_hf_branch() {
+        let cfg = DualRateConfig::default();
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let target = TargetCurve::flat(&cfg.freqs(), 0.0, cfg.target_delay);
+        // 3 扬声器 = 2 卫星 + 1 Sub（n_hf_speakers = 2）
+        let mut plants = tiny_plants(&cfg);
+        let mut h = vec![vec![Cx::new(0.0, 0.0); cfg.bins()]; 3];
+        for k in 0..cfg.bins() {
+            h[2][k] = Cx::from_polar(0.6, 0.0);
+        }
+        let p0 = &plants.positions[0];
+        let new_h = vec![p0.h[0].clone(), p0.h[1].clone(), h[2].clone()];
+        plants.positions = vec![PositionPlant {
+            name: "P0".into(),
+            weight: 1.0,
+            h: new_h,
+        }];
+        plants.n_speakers = 3;
+        plants.n_inputs = 3;
+        plants.n_hf_speakers = 2;
+        plants.validate(&cfg).unwrap();
+
+        // 逐输入目标：卫星 = T；Sub = T·C_LP
+        let sys = input_targets(&plants, &cfg, &xover, &target);
+        let t = target.complex(&cfg);
+        let freqs = cfg.freqs();
+        let (c_lp, _) = xover.responses(&freqs);
+        assert_eq!(sys.len(), 3);
+        for k in 0..cfg.bins() {
+            assert!((sys[0][k] - t[k]).norm() < 1e-12);
+            assert!((sys[1][k] - t[k]).norm() < 1e-12);
+            assert!(
+                (sys[2][k] - t[k] * c_lp[k]).norm() < 1e-12,
+                "Sub target k={k}"
+            );
+        }
+        // LF 分支目标：卫星 T_LF；Sub T_sub = T·C_LP
+        let lf_t = lf_branch_targets(&plants, &cfg, &xover, &target);
+        let (t_lf, _t_hf) = split_targets(&target, &cfg, &xover);
+        for k in 0..cfg.bins() {
+            assert!((lf_t[0][k] - t_lf[k]).norm() < 1e-12);
+            assert!((lf_t[2][k] - t[k] * c_lp[k]).norm() < 1e-12);
+        }
+        // HF identity 只有 2 路；Sub 总响应 = C_LP·H_sub（HF 贡献为 0）
+        let lf = LfSolution::identity(&cfg, 3, 3);
+        let hf = HfSolution::identity(&cfg, 2);
+        let tr = total_response(&plants, &lf, &hf, &xover, &cfg).unwrap();
+        let lf_valid = cfg.lf_valid_bins(); // 512 → 0..=512 有效；更高 bin LF 滤波器记 0
+        for k in 0..cfg.bins() {
+            assert!(tr.hf[0][2][k].norm() < 1e-15, "Sub 不得有 HF 贡献 k={k}");
+            if k < lf_valid {
+                let want = c_lp[k] * plants.positions[0].h[2][k];
+                assert!((tr.total[0][2][k] - want).norm() < 1e-9, "Sub total k={k}");
+            } else {
+                // 3 kHz 域 Nyquist 以上 LF 不可表示；Sub 无 HF 支路 → 总响应为 0。
+                assert!(
+                    tr.total[0][2][k].norm() < 1e-12,
+                    "Sub 高频 total 应为 0 k={k}"
+                );
+            }
+        }
+        // vector with 3 HF lanes 被拒（HF 只允许 n_hf 只卫星）
+        let hf_bad = HfSolution::identity(&cfg, 3);
+        assert!(total_response(&plants, &lf, &hf_bad, &xover, &cfg).is_err());
     }
 }

@@ -17,7 +17,7 @@ use std::f64::consts::PI;
 
 use serde::Serialize;
 
-use crate::model::{DualRateConfig, PlantSet, TargetCurve, TotalResponse};
+use crate::model::{input_targets_with_lp, DualRateConfig, PlantSet, TargetCurve, TotalResponse};
 
 #[derive(Clone, Debug, Serialize, Default)]
 pub struct BandMetrics {
@@ -109,11 +109,16 @@ pub fn evaluate_band(
 ) -> BandMetrics {
     let freqs = &total.freqs;
     let idx = band_indices(cfg, band);
-    let t = target.complex(cfg);
+    // 逐输入系统目标：卫星（i < n_hf）为 T；Sub（i >= n_hf，只 LF）为 T_sub = T·C_LP。
+    // Sub 无 HF 目标；其只 LF 的职责在 LF / 交越 / Full 低频段评估。
+    let targets = input_targets_with_lp(plants, cfg, target, &total.c_lp);
     let pweights = plants.position_weights();
     let n_p = plants.n_positions();
     let n_i = plants.n_inputs;
+    let n_hf = plants.n_hf_speakers;
     let refp = reference_position(plants);
+    // Sub 只在 <= 250 Hz（LF / 交越）进入指标；HF 段及 Full 高频段只评卫星。
+    let in_scope = |i: usize, k: usize| -> bool { i < n_hf || freqs[k] <= 250.0 + 1e-9 };
     let mut err_pow = 0.0f64;
     let mut tgt_pow = 0.0f64;
     let mut ref_err_pow = 0.0f64;
@@ -130,8 +135,11 @@ pub fn evaluate_band(
         let wp = pweights[p];
         for i in 0..n_i {
             for &k in &idx {
+                if !in_scope(i, k) {
+                    continue;
+                }
                 let m = total.total[p][i][k];
-                let tk = t[k];
+                let tk = targets[i][k];
                 let e = m - tk;
                 err_pow += wp * e.norm_sqr();
                 tgt_pow += wp * tk.norm_sqr();
@@ -146,7 +154,8 @@ pub fn evaluate_band(
                 if ad > mag_max {
                     mag_max = ad;
                 }
-                if tk.norm() > 1e-6 {
+                // 相位只对卫星（i < n_hf）；Sub 无 HF 相位/目标。
+                if i < n_hf && tk.norm() > 1e-6 {
                     let dphi = (m * tk.conj()).arg();
                     ph_num += wp * dphi * dphi;
                     ph_den += wp;
@@ -157,12 +166,15 @@ pub fn evaluate_band(
     // 平均幅度偏差（功率平均幅度 vs 目标）
     for i in 0..n_i {
         for &k in &idx {
+            if !in_scope(i, k) {
+                continue;
+            }
             let mut pw = 0.0f64;
             for p in 0..n_p {
                 pw += pweights[p] * total.total[p][i][k].norm_sqr();
             }
             let rms = pw.sqrt();
-            let tk = t[k].norm();
+            let tk = targets[i][k].norm();
             let dev = (20.0 * rms.max(1e-12).log10() - 20.0 * tk.max(1e-12).log10()).abs();
             avg_dev_sum += dev;
             avg_dev_cnt += 1.0;
@@ -187,6 +199,9 @@ pub fn evaluate_band(
     let mut std_cnt = 0.0f64;
     for &k in &idx {
         for i in 0..n_i {
+            if !in_scope(i, k) {
+                continue;
+            }
             let mut mean = 0.0f64;
             for p in 0..n_p {
                 mean += pweights[p] * 20.0 * total.total[p][i][k].norm().max(1e-12).log10();
@@ -209,7 +224,8 @@ pub fn evaluate_band(
     let mut gd_sum = 0.0f64;
     let mut gd_max = 0.0f64;
     let mut gd_cnt = 0.0f64;
-    for i in 0..n_i {
+    // 群延迟只看卫星（Sub 无 HF 相位/延迟目标；其 LF 群延迟由 LF/交越指标单独覆盖）。
+    for i in 0..n_hf {
         let phases: Vec<f64> = (0..freqs.len())
             .map(|k| total.total[refp][i][k].arg())
             .collect();
@@ -366,6 +382,7 @@ mod tests {
             }],
             n_speakers: 2,
             n_inputs: 2,
+            n_hf_speakers: 2,
             freqs,
             fs: cfg.fs,
         }

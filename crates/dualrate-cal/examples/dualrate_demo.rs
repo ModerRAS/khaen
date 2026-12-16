@@ -1,12 +1,14 @@
 //! 双采样率低频 MIMO + 全频段联合校准离线演示（可复现模拟案例）。
 //!
 //! 用法（在仓库根）：
-//!   cargo run -p khaen-dualrate-cal --release --example dualrate_demo -- \
+//!   cargo run -p khaen-dualrate-cal --example dualrate_demo -- \
 //!       [--out <目录>] [--seed 20261216] [--joint-rounds 2] [--hf-mode fir|peq]
 //!       [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan] [--no-plan]
-//!       [--in-channels 22] [--fold-src 3,4,5,6,7] [--block-size 128]
+//!       [--in-channels 7] [--fold-src 0,1,2,3,4,5,6] [--block-size 256]
 //!
-//! 产出：report.md、result.json、filters.json、dualrate.plan 与 SVG 图（01..08）。
+//! 默认案例：4.1.2 = 7 内容输入/7 扬声器（L,R,SL,SR,TopL,TopR,Sub）× 5 位置；
+//! LF 7×7 MIMO（Sub 只 LF）+ HF 仅 6 只卫星。设备输入槽位由部署侧通过 --in-channels/--fold-src 传入。
+//! 产出：report.md、result.json、filters.json、dualrate.plan（ABI v3）与 SVG 图（01..08）。
 //! 全部为离线仿真结果，不含任何实测数据。
 
 #![allow(clippy::needless_range_loop)]
@@ -27,7 +29,7 @@ use khaen_dualrate_cal::joint::{
 use khaen_dualrate_cal::linalg::Cx;
 use khaen_dualrate_cal::metrics::{evaluate_system, metrics_table, unwrap_phase, BandMetrics};
 use khaen_dualrate_cal::model::{
-    split_targets, DualRateConfig, HfMode, HfSolution, LfSolution, PhaseMode, TotalResponse,
+    lf_branch_targets, DualRateConfig, HfMode, HfSolution, LfSolution, PhaseMode, TotalResponse,
     Weights,
 };
 use khaen_dualrate_cal::plot::{line_plot_svg, write_svg, PlotOptions, Series};
@@ -57,7 +59,7 @@ fn parse_args() -> Result<Args> {
         hf_phase: PhaseMode::Mixed,
         phase_compare: true,
         emit_plan: true,
-        in_channels: 0,
+        in_channels: 7,
         fold_src: Vec::new(),
         block_size: 256,
     };
@@ -106,7 +108,7 @@ fn parse_args() -> Result<Args> {
             "--plan" => a.emit_plan = true,
             "--no-plan" => a.emit_plan = false,
             "-h" | "--help" => {
-                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 3,4,5,6,7] [--block-size N]");
+                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 0,1,2,3,4,5,6] [--block-size N]");
                 std::process::exit(0);
             }
             other => bail!("未知参数 {other}"),
@@ -120,31 +122,33 @@ fn db20(v: f64) -> f64 {
     20.0 * v.max(1e-15).log10()
 }
 
-/// 给定位置 p、频点 k 的跨输入平均幅度（dB）。
-fn mean_over_inputs_db(total: &[Vec<Vec<Cx>>], p: usize, k: usize) -> f64 {
+/// 给定位置 p、频点 k 的前 n_inputs 个输入平均幅度（dB）。
+/// 绘图统一用卫星输入（n_hf=6）：Sub 无 HF 内容，若计入高频 dB 平均会拉低曲线；Sub 的 LF 指标另见四频带表。
+fn mean_over_inputs_db(total: &[Vec<Vec<Cx>>], p: usize, k: usize, n_inputs: usize) -> f64 {
     let n_i = total[p].len();
+    let n = n_inputs.min(n_i);
     let mut s = 0.0;
-    for i in 0..n_i {
+    for i in 0..n {
         s += db20(total[p][i][k].norm());
     }
-    s / n_i.max(1) as f64
+    s / n.max(1) as f64
 }
 
-/// 跨位置加权平均幅度（dB，先对输入平均再按位置权重平均）。
-fn weighted_mag_db(total: &TotalResponse, pweights: &[f64], k: usize) -> f64 {
+/// 跨位置加权平均幅度（dB，先对前 n_inputs 个输入平均再按位置权重平均）。
+fn weighted_mag_db(total: &TotalResponse, pweights: &[f64], k: usize, n_inputs: usize) -> f64 {
     let n_p = total.total.len();
     let mut s = 0.0;
     for p in 0..n_p {
-        s += pweights[p] * mean_over_inputs_db(&total.total, p, k);
+        s += pweights[p] * mean_over_inputs_db(&total.total, p, k, n_inputs);
     }
     let w: f64 = pweights.iter().sum::<f64>().max(1e-30);
     s / w
 }
 
-/// 跨位置幅度标准差（dB，每输入先算跨位置 std，再对输入平均）。
-fn spatial_std_db(total: &TotalResponse, pweights: &[f64], k: usize) -> f64 {
+/// 跨位置幅度标准差（dB，每输入先算跨位置 std，再对前 n_inputs 个输入平均）。
+fn spatial_std_db(total: &TotalResponse, pweights: &[f64], k: usize, n_inputs: usize) -> f64 {
     let n_p = total.total.len();
-    let n_i = total.total[0].len();
+    let n_i = n_inputs.min(total.total[0].len());
     let w: f64 = pweights.iter().sum::<f64>().max(1e-30);
     let mut acc = 0.0;
     for i in 0..n_i {
@@ -259,6 +263,7 @@ fn main() -> Result<()> {
     };
     let (plants, truth) = synthetic_plants(&cfg, &spec).context("生成模拟 plant 失败")?;
     plants.validate(&cfg)?;
+    let n_hf = plants.n_hf_speakers;
     let target = synthetic_target(&cfg);
     let weights = Weights::default_for(&cfg);
     weights.validate(&cfg)?;
@@ -309,18 +314,23 @@ fn main() -> Result<()> {
         );
     }
 
-    // ---- Test 2：LF 分支在交越区的表现（阶段 1，仅 LF MIMO）----
-    let (t_lf, _t_hf) = split_targets(&target, &cfg, &xover);
+    // ---- Test 2：LF 分支在交越区的表现（阶段 1，仅 LF MIMO；7×7 含 Sub）----
+    // 逐输入 LF 分支目标（卫星 T_LF；Sub T_sub=T·C_LP），branch_metrics 接收 [i][p][k]。
+    let lf_targets_sys = lf_branch_targets(&plants, &cfg, &xover, &target);
+    let lf_targets: Vec<Vec<Vec<Cx>>> = lf_targets_sys
+        .iter()
+        .map(|col| (0..plants.n_positions()).map(|_| col.clone()).collect())
+        .collect();
     let lf1_res = res.stage1_lf.clone();
-    let hf_id = HfSolution::identity(&cfg, plants.n_speakers);
+    // HF 只有前 n_hf 只卫星（6 路）；Sub 无 HF 支路。
+    let hf_id = HfSolution::identity(&cfg, n_hf);
     let tr1 = khaen_dualrate_cal::model::total_response(&plants, &lf1_res, &hf_id, &xover, &cfg)?;
-    let lf_branch_lf_band = branch_metrics(&cfg, &plants, &tr1.lf, &t_lf, (25.0, 150.0));
-    let lf_branch_xover = branch_metrics(&cfg, &plants, &tr1.lf, &t_lf, (150.0, 250.0));
-    let (t_lf0, _t_hf0) = split_targets(&target, &cfg, &xover);
+    let lf_branch_lf_band = branch_metrics(&cfg, &plants, &tr1.lf, &lf_targets, (25.0, 150.0));
+    let lf_branch_xover = branch_metrics(&cfg, &plants, &tr1.lf, &lf_targets, (150.0, 250.0));
     let lf_id = LfSolution::identity(&cfg, plants.n_speakers, plants.n_inputs);
     let tr0 = khaen_dualrate_cal::model::total_response(&plants, &lf_id, &hf_id, &xover, &cfg)?;
-    let lf_branch_base = branch_metrics(&cfg, &plants, &tr0.lf, &t_lf0, (25.0, 150.0));
-    let lf_branch_base_xo = branch_metrics(&cfg, &plants, &tr0.lf, &t_lf0, (150.0, 250.0));
+    let lf_branch_base = branch_metrics(&cfg, &plants, &tr0.lf, &lf_targets, (25.0, 150.0));
+    let lf_branch_base_xo = branch_metrics(&cfg, &plants, &tr0.lf, &lf_targets, (150.0, 250.0));
     println!(
         "Test2 LF 分支（阶段1）: 25–150 Hz 复数误差 {:.2} dB（基线 {:.2}），空间 std {:.2} dB（基线 {:.2}）；交越 150–250 Hz 分支误差 {:.2} dB（基线 {:.2}）",
         lf_branch_lf_band.0, lf_branch_base.0, lf_branch_lf_band.2, lf_branch_base.2, lf_branch_xover.0, lf_branch_base_xo.0
@@ -400,9 +410,10 @@ fn main() -> Result<()> {
 
     // ---- 导出：JSON 滤波器包 + ABI v3 plan ----
     let notes = vec![
-        format!("离线仿真案例：{} 扬声器 × {} 位置，seed={}；全部结果为仿真预测，不含实测。", plants.n_speakers, plants.n_positions(), args.seed),
-        "目标：平坦 0 dB 幅度 + target_delay 延迟；LR4 fc=200 Hz；LF 16× 降采样至 3 kHz；LF FIR 512 tap、HF FIR 1536 tap。".to_string(),
-        "LF/HF 目标按 T_LF=T·C_LP/(C_LP+C_HP)、T_HF=T·C_HP/(C_LP+C_HP) 分摊，LR4 进入求解器与联合目标。".to_string(),
+        format!("离线仿真案例（4.1.2）：{} 扬声器（前 {} 只卫星带 HF + {} 路 Sub 只 LF）× {} 位置，seed={}；全部结果为仿真预测，不含实测。", plants.n_speakers, n_hf, plants.n_speakers - n_hf, plants.n_positions(), args.seed),
+        "目标：平坦 0 dB 幅度 + target_delay 延迟；LR4 fc=200 Hz；LF 16× 降采样至 3 kHz；LF 7×7 MIMO FIR 512 tap（含 Sub 与交叉项）；HF 仅 6 只卫星，48 kHz FIR 1536 tap 或 PEQ。".to_string(),
+        "卫星目标按 T_LF=T·C_LP/(C_LP+C_HP)、T_HF=T·C_HP/(C_LP+C_HP) 分摊；Sub 系统目标 T_sub=T·C_LP（HF 目标 0），只走 LF。".to_string(),
+        "ABI v3 plan：13 lane = 7 LF lane(0..6) + 6 HF lane(7..12)；W_HF 放在 HF lane 的 fold FIR/PEQ，post_fir=None，仍编码 v3。".to_string(),
     ];
     let pkg = build_filter_package(&cfg, &xover, &res.lf, &res.hf, &target, &weights, notes)?;
     let pkg_path = args.out.join("filters.json");
@@ -438,7 +449,9 @@ fn main() -> Result<()> {
     let t_db: Vec<f64> = (0..cfg.bins()).map(|k| target.gain_db[k]).collect();
     let n_bins = cfg.bins();
     let avg_curve = |tr: &TotalResponse| -> Vec<f64> {
-        (0..n_bins).map(|k| weighted_mag_db(tr, &pw, k)).collect()
+        (0..n_bins)
+            .map(|k| weighted_mag_db(tr, &pw, k, n_hf))
+            .collect()
     };
     let base_curve = avg_curve(&tr0);
     let s1_curve = avg_curve(&tr1);
@@ -482,7 +495,7 @@ fn main() -> Result<()> {
     ];
     for p in 0..plants.n_positions() {
         let curve: Vec<f64> = (0..n_bins)
-            .map(|k| mean_over_inputs_db(&res.total.total, p, k))
+            .map(|k| mean_over_inputs_db(&res.total.total, p, k, n_hf))
             .collect();
         series.push(Series::new(
             plants.positions[p].name.clone(),
@@ -508,16 +521,16 @@ fn main() -> Result<()> {
     let (xz, _) = select_range(&freqs, &t_db, 120.0, 320.0);
     let selr = |ys: &[f64], lo: f64, hi: f64| -> Vec<f64> { select_range(&freqs, ys, lo, hi).1 };
     let lf_branch_curve: Vec<f64> = (0..n_bins)
-        .map(|k| mean_over_inputs_db(&res.total.lf, 0, k))
+        .map(|k| mean_over_inputs_db(&res.total.lf, 0, k, n_hf))
         .collect();
     let hf_branch_curve: Vec<f64> = (0..n_bins)
-        .map(|k| mean_over_inputs_db(&res.total.hf, 0, k))
+        .map(|k| mean_over_inputs_db(&res.total.hf, 0, k, n_hf))
         .collect();
     let total_p0_curve: Vec<f64> = (0..n_bins)
-        .map(|k| mean_over_inputs_db(&res.total.total, 0, k))
+        .map(|k| mean_over_inputs_db(&res.total.total, 0, k, n_hf))
         .collect();
     let base_p0_curve: Vec<f64> = (0..n_bins)
-        .map(|k| mean_over_inputs_db(&tr0.total, 0, k))
+        .map(|k| mean_over_inputs_db(&tr0.total, 0, k, n_hf))
         .collect();
     let svg = line_plot_svg(
         &format!(
@@ -640,11 +653,17 @@ fn main() -> Result<()> {
     write_svg(&args.out.join("05_group_delay.svg"), &svg)?;
 
     // 06 空间一致性（std vs freq）
-    let sp_base: Vec<f64> = (0..n_bins).map(|k| spatial_std_db(&tr0, &pw, k)).collect();
-    let sp_s1: Vec<f64> = (0..n_bins).map(|k| spatial_std_db(&tr1, &pw, k)).collect();
-    let sp_s2: Vec<f64> = (0..n_bins).map(|k| spatial_std_db(&tr2, &pw, k)).collect();
+    let sp_base: Vec<f64> = (0..n_bins)
+        .map(|k| spatial_std_db(&tr0, &pw, k, n_hf))
+        .collect();
+    let sp_s1: Vec<f64> = (0..n_bins)
+        .map(|k| spatial_std_db(&tr1, &pw, k, n_hf))
+        .collect();
+    let sp_s2: Vec<f64> = (0..n_bins)
+        .map(|k| spatial_std_db(&tr2, &pw, k, n_hf))
+        .collect();
     let sp_fin: Vec<f64> = (0..n_bins)
-        .map(|k| spatial_std_db(&res.total, &pw, k))
+        .map(|k| spatial_std_db(&res.total, &pw, k, n_hf))
         .collect();
     let svg = line_plot_svg(
         "跨位置幅度标准差（空间一致性，20 Hz–20 kHz）",
@@ -703,9 +722,11 @@ fn main() -> Result<()> {
         HfMode::Peq => 0,
     };
     let hf_ms: Vec<f64> = (0..hf_taps).map(|t| t as f64 / cfg.fs * 1000.0).collect();
+    // 注：HF FIR 仅为 6 只卫星的 W_HF[0..6]。
     let mut hf_series = Vec::new();
     if res.hf.mode == HfMode::Fir {
-        for s in 0..plants.n_speakers {
+        // HF 只含前 n_hf 只卫星的 W_HF；Sub 没有 HF FIR。
+        for s in 0..n_hf {
             let y = res.hf.fir[s].clone();
             hf_series.push(Series::new(
                 format!("{} W_HF", plants.positions[0].name),
@@ -737,8 +758,9 @@ fn main() -> Result<()> {
     md.push_str("> 本报告由 `examples/dualrate_demo.rs` 自动生成；**全部为离线仿真预测**（合成 plant），不含任何实测数据。\n\n");
     md.push_str(&format!("生成参数：seed={}，joint_rounds={}，hf_mode={:?}，hf_phase={:?}，设计总耗时 {:.0} ms。\n\n", args.seed, args.joint_rounds, args.hf_mode, args.hf_phase, design_ms));
     md.push_str("## 1. 系统与统一模型\n\n");
-    md.push_str("- 输入 48 kHz；LR4@200 Hz 分频；LF 支路 48k → LR4 LP → 16× 抽取至 3 kHz → MIMO FIR W_LF（512 tap/格，S×I）→ 16× 插值 → 48k；HF 支路 48k → LR4 HP → 校准 FIR/PEQ W_HF（1536 tap，S 路）→ 48k；输出 y = y_LF + y_HF。\n");
-    md.push_str("- 统一复数模型：`H_total,m,i(f) = Σ_s H_m,s(f)·[C_LP(f)·W_LF[s,i](f) + C_HP(f)·W_HF[s,i](f)]`。目标分摊：`T_LF = T·C_LP/(C_LP+C_HP)`，`T_HF = T·C_HP/(C_LP+C_HP)`，和为 T；LR4 全通相位由两分支滤波器吸收。\n");
+    md.push_str("- 4.1.2 拓扑：7 内容输入 / 7 扬声器，索引 0..6 = L, R, SL, SR, TopL, TopR, Sub（输入 i ↔ 扬声器 i）。前 6 只为卫星（带 HF 支路）；Sub 只走 LF，无 HF 校准、无 HF 目标。\n");
+    md.push_str("- 输入 48 kHz；LR4@200 Hz 分频；LF 支路 48k → LR4 LP → 16× 抽取至 3 kHz → **7×7 全 MIMO FIR W_LF**（512 tap/格，含 Sub 行/列与交叉项）→ 16× 插值 → 48k；HF 支路 48k → LR4 HP → 校准 FIR/PEQ W_HF（1536 tap，**仅 6 只卫星**）→ 48k；输出 y = y_LF + y_HF（Sub 的 y_HF = 0）。\n");
+    md.push_str("- 统一复数模型：`H_total,m,i(f) = Σ_s H_m,s(f)·[C_LP(f)·W_LF[s,i](f) + C_HP(f)·W_HF[s,i](f)]`，W_HF 仅卫星对角。卫星目标分摊：`T_LF = T·C_LP/(C_LP+C_HP)`，`T_HF = T·C_HP/(C_LP+C_HP)`，和为 T；Sub 系统目标 `T_sub = T·C_LP`（HF 目标 0，不进入 HF 求解）。LR4 全通相位由两分支滤波器吸收。\n");
     md.push_str("- 联合目标：`J = J_target + μ·J_spatial`；`J_target = J_mag + J_phase`：`J_mag`=全位置功率平均幅度目标误差（目标曲线），`J_phase`=参考位（主听位）复误差（相位/延迟/交越），权重用联合权重（150–250 Hz ×2）；`J_spatial`=跨位置复方差（LF 权重，>300 Hz 为 0）；μ = joint_spatial_weight。正则化 λ 在各分支求解器内。\n");
     md.push_str("- 阶段：0 基线 → 1 LF MIMO（HF 直通）→ 2 HF 校准（稳健多位置目标：功率平均幅度 + 参考位相位，由 T − LF 贡献构造）→ 3 全系统评估 → 4 块坐标下降联合调整（交越优先；线搜索混合）。\n");
     md.push_str("- 指标口径：逐位置复误差、参考位复误差、平均幅度偏差（功率平均幅度 vs 目标）、逐位置幅度偏差、跨位置幅度 std、相位误差、群延迟。本模拟的 plant 采用**远场单延迟近似**（同一扬声器对所有座位共用直达延迟；幅度仍按各位置距离），因此 HF 多位置相位相干、可被逐扬声器 FIR 对齐；真实房间若座位间路径差显著（HF 处 > λ/4），不可控的跨座位相位差会抬高逐位置复误差的 HF 部分，故 HF 目标曲线以**平均幅度偏差**与**参考位复误差**为准（详见 §11）。\n\n");
@@ -861,7 +883,7 @@ fn main() -> Result<()> {
             "- ABI v3 方案：`dualrate.plan` — {}。\n",
             plan_info
         ));
-        md.push_str(&format!("- 设备映射：本 plan 的 content.in_channels={}，fold_src={:?}；N150 生产引擎 input_channels=22、NSP 前 5 路在 slots 3..7 时，用 `--in-channels 22 --fold-src 3,4,5,6,7` 重新导出（folds src 改 3..7，其余不变）。\n", if args.in_channels == 0 { plants.n_speakers as u16 } else { args.in_channels }, if args.fold_src.is_empty() { (0..plants.n_speakers as u16).collect::<Vec<_>>() } else { args.fold_src.clone() }));
+        md.push_str(&format!("- 设备映射：本 plan 的 content.in_channels={}，fold_src={:?}（默认 7 通道源）。设备输入槽位由部署侧给出，用 `--in-channels N --fold-src ...` 按部署传入；本 crate 不内置固定设备槽位映射。\n", args.in_channels, if args.fold_src.is_empty() { (0..7u16).collect::<Vec<_>>() } else { args.fold_src.clone() }));
     } else {
         md.push_str("- ABI v3 方案：未导出（--no-plan）。\n");
     }
@@ -871,13 +893,13 @@ fn main() -> Result<()> {
     md.push_str("## 10. 图\n\n");
     md.push_str("- `01_final_response.svg`：全系统平均幅度响应（基线/仅LF/LF+HF/联合/目标）。\n- `02_per_position_final.svg`：最终系统各位置幅度响应。\n- `03_crossover_zoom.svg`：交越区 120–320 Hz 放大（LF/HF 分支与总响应）。\n- `04_phase.svg`：相位响应（20–500 Hz，解卷绕）。\n- `05_group_delay.svg`：群延迟（20–1000 Hz）。\n- `06_spatial_std.svg`：跨位置幅度标准差。\n- `07_lf_impulses.svg`：LF MIMO 脉冲响应（3 kHz 域）。\n- `08_hf_impulses.svg`：HF 校准 FIR 脉冲响应（48 kHz 域）。\n\n");
     md.push_str("## 11. 说明与局限\n\n");
-    md.push_str("- 本模拟假定 5 只全频有源扬声器（每只覆盖 30 Hz–20 kHz）；真实 4 卫星 + 1 低音炮系统中，低音炮通道的 HF 目标应设为 0，HF 校准只对卫星通道生效。\n");
+    md.push_str("- 本模拟为 **4.1.2**：6 只卫星（L/R/SL/SR/TopL/TopR，全频 30 Hz–20 kHz）+ 1 只 Sub（索引 6，只合成 250 Hz 2 阶低通 LF plant）。LF 为 7×7 全 MIMO（含 Sub 与交叉项）；HF 只校准前 6 只卫星（48 kHz FIR 或 PEQ），**Sub 只 LF、无 HF 校准、无 HF 目标**；系统目标 T_sub = T·C_LP。HF 频带指标（250–16k）只统计 6 只卫星；Sub 在 LF/交越及 Full 低频段评估。\n");
     md.push_str(
         "- 目标曲线为平坦 0 dB；空间权重 μ、频带权重、增益上限均可配置（见 `model::Weights`）。\n",
     );
-    md.push_str("- 离线设计；未在 N150 实时引擎上实测（plan 准入由 `khaen-host --example plan_admit` 单独验证，见 HANDOFF 报告）。\n");
-    md.push_str("- **HF 稳健目标与模拟假设**：plant 采用远场单延迟近似（同一扬声器对各座位共用直达延迟；幅度按位置距离 1.3–3.2 m 变化，座椅间幅度差约 ±2–3 dB，LF 模态/染色保留）。因此 HF 多位置相位相干、可被逐扬声器 FIR 对齐；逐位置 HF 幅度仍受座位间距离幅度差限制（HF 跨位置幅度 std 约 1.66 dB 不变）。真实房间若座位间路径差显著（HF 处 > λ/4），跨座位 HF 相位差不可由逐扬声器滤波器同时对齐；本设计 HF 目标取**功率平均幅度 + 参考位相位**，在该情况下仍稳健（不会出现复平均 LS 的逐位置深谷/尖峰）。\n");
-    md.push_str("- **J 定义说明**：J_target = J_mag（全位置功率平均幅度目标误差）+ J_phase（参考位/主听位复误差），J_spatial = LF 跨位置复方差（>300 Hz 权重 0）；这样 J 同时覆盖“目标曲线拟合”“听音位相位/延迟/交越”与“低频空间一致性”，不把不可控的跨座位 HF 相位差计入目标（若计入，相位不相干场景下 J 会被不可控量主导）。基线 J 2.247 主要来自 J_phase 2.15（未校准的延迟/相位失配）；校准后 J 0.0063。\n");
+    md.push_str("- 离线设计；未在实时引擎/设备上实测。本 13-lane 4.1.2 plan 的 host 准入（`plan_admit`/`plan_probe`）与设备端运行 **NOT_RUN**，由集成/部署阶段验证。\n");
+    md.push_str("- **HF 稳健目标与模拟假设**：plant 采用远场单延迟近似（同一扬声器对各座位共用直达延迟；幅度按位置距离 0.69–3.20 m 变化，座椅间幅度差约 ±2–3 dB，LF 模态/染色保留）。因此 HF 多位置相位相干、可被逐扬声器 FIR 对齐；逐位置 HF 幅度仍受座位间距离幅度差限制（HF 跨位置幅度 std 约 1.6 dB 不变）。真实房间若座位间路径差显著（HF 处 > λ/4），跨座位 HF 相位差不可由逐扬声器滤波器同时对齐；本设计 HF 目标取**功率平均幅度 + 参考位相位**，在该情况下仍稳健（不会出现复平均 LS 的逐位置深谷/尖峰）。\n");
+    md.push_str("- **J 定义说明**：J_target = J_mag（全位置功率平均幅度目标误差）+ J_phase（参考位/主听位复误差），J_spatial = LF 跨位置复方差（>300 Hz 权重 0）；目标按逐输入系统目标 T_i（卫星 T；Sub T_sub=T·C_LP）计算，Sub 不进入 HF 目标。这样 J 同时覆盖“目标曲线拟合”“听音位相位/延迟/交越”与“低频空间一致性”，不把不可控的跨座位 HF 相位差计入目标。具体 J 数值见 §3 汇总。\n");
     write_text(&args.out.join("report.md"), &md)?;
 
     // ---- result.json（机器可读）----

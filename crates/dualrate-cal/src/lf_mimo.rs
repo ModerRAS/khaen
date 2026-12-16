@@ -823,6 +823,7 @@ mod tests {
             positions,
             n_speakers: n_s,
             n_inputs: n_s,
+            n_hf_speakers: n_s,
             freqs: cfg.freqs(),
             fs: cfg.fs,
         }
@@ -860,7 +861,7 @@ mod tests {
         xover: &Crossover,
         lf: &LfSolution,
     ) -> Vec<Vec<Vec<Cx>>> {
-        let hf = HfSolution::identity(cfg, plants.n_speakers);
+        let hf = HfSolution::identity(cfg, plants.n_hf_speakers);
         let tr = total_response(plants, lf, &hf, xover, cfg).expect("total_response");
         tr.lf
     }

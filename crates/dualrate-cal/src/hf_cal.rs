@@ -242,11 +242,15 @@ fn validate_inputs(
     if n_s == 0 || n_p == 0 {
         bail!("扬声器数与位置数必须 > 0（S={n_s}, P={n_p}）");
     }
-    if targets.len() != n_s {
+    // HF 只覆盖前 n_hf 只卫星（4.1.2：S=7、n_hf=6）；低音炮不参与 HF 求解、不生成 HF 目标。
+    let n_hf = plants.n_hf_speakers;
+    if n_hf == 0 || n_hf > n_s {
+        bail!("n_hf_speakers={n_hf} 必须落在 1..=n_speakers({n_s})（HF 只覆盖前 n_hf 只卫星）");
+    }
+    if targets.len() != n_hf {
         bail!(
-            "targets 输入通道数 {} != 扬声器数 S={}（HF 对角线模型要求 I == S）",
-            targets.len(),
-            n_s
+            "targets 的 HF 路数 {} != n_hf_speakers={n_hf}（HF 只覆盖前 n_hf 只卫星，Sub 不参与）",
+            targets.len()
         );
     }
     for (s, by_p) in targets.iter().enumerate() {
@@ -1645,7 +1649,8 @@ fn solve_peq_lane(
 /// 求解 HF 常规校准：对每个扬声器/输入 s（对角线）独立求 W_HF[s]，使
 /// c_hp·H[p][s]·W_HF[s] 在加权意义下逼近 targets[s][p]。
 ///
-/// - targets[s][p][k]：[I][P][bins]（I == S），通常为 T_target − LF支路贡献 的残差目标；
+/// - targets[s][p][k]：[n_hf][P][bins]（n_hf = plants.n_hf_speakers，只含前 n_hf 只卫星；Sub 不参与），
+///   通常为 T_target − LF支路贡献 的残差目标；
 /// - 返回 HfSolution（FIR 或 PEQ）、全体 lane 最大增益与逐 lane 统计；
 /// - 维度/参数错误返回 Err；增益上限无法满足（理论/数值极端）返回 Err。
 pub fn solve_hf_cal(
@@ -1664,18 +1669,21 @@ pub fn solve_hf_cal(
         bail!("cap_band {:?} 在网格上没有频率点", opts.cap_band);
     }
     let fft = Fft::new(cfg.nfft);
+    // HF 只求解前 n_hf 只卫星（targets.len()）；索引 >= n_hf 的扬声器（Sub）不参与。
+    let n_hf = targets.len();
     let n_s = plants.n_speakers;
+    debug_assert!(n_hf <= n_s);
 
-    let mut per_lane: Vec<HfLaneSolve> = Vec::with_capacity(n_s);
+    let mut per_lane: Vec<HfLaneSolve> = Vec::with_capacity(n_hf);
     let mut fir: Vec<Vec<f64>> = Vec::new();
     let mut peq: Vec<Vec<PeqBand>> = Vec::new();
     let mut phase = opts.phase;
 
     match opts.mode {
         HfMode::Fir => {
-            fir.reserve(n_s);
-            peq = vec![Vec::new(); n_s];
-            for s in 0..n_s {
+            fir.reserve(n_hf);
+            peq = vec![Vec::new(); n_hf];
+            for s in 0..n_hf {
                 let (h, stat) = match opts.phase {
                     PhaseMode::Mixed => solve_mixed_lane(
                         plants, cfg, xover, targets, s, opts, &wp, &freqs, &c_hp, &fft, &cap_bins,
@@ -1706,9 +1714,9 @@ pub fn solve_hf_cal(
         }
         HfMode::Peq => {
             phase = PhaseMode::MinPhase;
-            fir = vec![Vec::new(); n_s];
-            peq.reserve(n_s);
-            for s in 0..n_s {
+            fir = vec![Vec::new(); n_hf];
+            peq.reserve(n_hf);
+            for s in 0..n_hf {
                 let (bands, stat) =
                     solve_peq_lane(plants, cfg, targets, s, opts, &wp, &freqs, &c_hp, &cap_bins)?;
                 peq.push(bands);
@@ -1826,6 +1834,7 @@ mod tests {
             positions,
             n_speakers: n_s,
             n_inputs: n_s,
+            n_hf_speakers: n_s,
             freqs,
             fs: cfg.fs,
         }
