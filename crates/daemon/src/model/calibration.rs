@@ -1742,6 +1742,7 @@ mod tests {
             dac_channels: model.dac_channels,
             streams: Vec::new(),
             calibration,
+            post_fir: None,
         }
     }
 

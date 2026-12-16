@@ -162,6 +162,7 @@ fn run() -> Result<(), Failure> {
         streams,
         // plan-dump 只编“模型本身”，不读校准产物（校准是写路径的职责）。
         calibration: None,
+        post_fir: None,
     };
     let compiled = compile(&model, &config).map_err(|error| {
         format!(

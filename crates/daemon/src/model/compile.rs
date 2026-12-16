@@ -1,4 +1,7 @@
-//! 通道模型 -> ABI v3 方案（khaen_core::plan::Plan）的编译。
+//! 通道模型 -> ABI v3/v4 方案（khaen_core::plan::Plan）的编译。
+//!
+//! T403b：`CompileConfig.post_fir = Some(_)` 时在 matrix 后追加 per-lane FIR 并编码为 ABI v4；
+//! `None` 时仍编码 ABI v3（既有字节/graph_id 逐字节不变）。
 //!
 //! # 为什么需要这一层
 //!
@@ -42,10 +45,11 @@ use std::collections::BTreeMap;
 
 use khaen_core::plan::{
     ContentSection, CrossoverFilter, CrossoverSection, Fold, FoldFilter, FoldFilterKind,
-    FoldFilterMode, MatrixSection, PeqSection, Plan, ProtectionEntry, ProtectionSection,
-    RoutingSection,
+    FoldFilterMode, MatrixSection, PeqSection, Plan, PostFirSection, ProtectionEntry,
+    ProtectionSection, RoutingSection, MAX_POST_FIR_PHASE_FAMILY, MAX_POST_FIR_TAPS,
 };
 use khaen_host::admission::AdmissionLimits;
+use khaen_host::graph::post_fir_latency_samples;
 use khaen_host::sha256_hex;
 
 use super::calibration::CalibrationEq;
@@ -84,6 +88,9 @@ pub struct CompileConfig {
     /// 区别只在 notes：前者把“为什么没用模态 EQ”写进编译提示（运营可见），后者是纯编译入口
     /// （测试/工具用它对比“完全没有校准层”的基准）。
     pub calibration: Option<CalibrationEq>,
+    /// T403b：可选 post_fir（matrix 后 per-lane FIR）。Some 时方案编码 ABI v4；None 仍编码 ABI v3。
+    /// 由上层从校准产物构造（编译只校验形状并举进 plan，不改 v3 字节）。
+    pub post_fir: Option<PostFirSection>,
 }
 
 impl CompileConfig {
@@ -97,8 +104,8 @@ impl CompileConfig {
 ///
 /// 两个总量**必须都给**（SPEC v11）：
 /// - [`Self::total_samples`] = **物理延迟** = max over lane(自身分频群延迟 + protection.delay)
-///   = D_max + max(用户 delay 样本)（UI 展示用这个，`total_ms` 由它换算）；
-/// - [`Self::admission_samples`] = **预算口径** = crossover_max + matrix + protection_max，
+///   = D_max + post_fir + max(用户 delay 样本)（UI 展示用这个，`total_ms` 由它换算；无 post_fir 时 post_fir=0）；
+/// - [`Self::admission_samples`] = **预算口径** = crossover_max + matrix + post_fir + protection_max，
 ///   admission 用的是跨级相加（`crates/host/src/admission.rs` 的 total），编译前校验用这个。
 ///
 /// 两者只在“每条 lane 都补了 D_max”的简单情形下相等；FIR lane 自身带 D_self 时物理延迟
@@ -109,11 +116,13 @@ pub struct Latency {
     pub crossover_samples: u64,
     /// 矩阵段群延迟（样本；identity 为 0）。
     pub matrix_samples: u64,
+    /// post_fir 段延迟（样本；无 post_fir 为 0；按声明 D 与各 lane 峰的最大值计）。
+    pub post_fir_samples: u64,
     /// 所有 lane 的最大 protection.delay（样本，含对齐补偿）。
     pub protection_samples: u64,
-    /// 物理延迟（样本）：D_max + max(用户 delay 样本)。
+    /// 物理延迟（样本）：cross_max + post_fir + max(用户 delay 样本)。
     pub total_samples: u64,
-    /// 预算口径（样本）：crossover + matrix + protection。
+    /// 预算口径（样本）：crossover + matrix + post_fir + protection。
     pub admission_samples: u64,
     /// 预算（样本）。
     pub budget_samples: u64,
@@ -147,6 +156,7 @@ impl Latency {
             "parts": {
                 "crossover_samples": self.crossover_samples,
                 "matrix_samples": self.matrix_samples,
+                "post_fir_samples": self.post_fir_samples,
                 "protection_samples": self.protection_samples,
                 // SPEC v28：三段之外，对齐补偿与用户手工延迟也单独给（前端要拆开显示）。
                 "align_samples": self.align_samples,
@@ -175,7 +185,7 @@ pub struct Note {
 pub struct Compiled {
     /// 拼好的方案。
     pub plan: Plan,
-    /// ABI v3 编码字节（已过 encode_checked）。
+    /// ABI v3（无 post_fir）或 ABI v4（有 post_fir）编码字节（已过 encode_checked）。
     pub bytes: Vec<u8>,
     /// 方案 graph_id（十六进制）。
     pub graph_id: String,
@@ -265,6 +275,7 @@ struct LanePlan {
 /// 编译入口：模型 + 运行期配置 -> 可下发的 ABI v3 方案。
 pub fn compile(model: &Model, config: &CompileConfig) -> Result<Compiled, CompileError> {
     validate_config(config)?;
+    validate_post_fir(config)?;
     // 校准产物自相矛盾（例如 modal index 越界）必须**编译失败**：挑一半用等于把段挂到
     // 错误的通道上。读不到/读不懂产物不在这里报错（那只是“没有模态 EQ”，见 calibration::resolve）。
     if let Some(CalibrationEq::Invalid { reason, .. }) = config.calibration.as_ref() {
@@ -310,7 +321,7 @@ pub fn compile(model: &Model, config: &CompileConfig) -> Result<Compiled, Compil
         },
     };
     let plan = Plan {
-        post_fir: None,
+        post_fir: config.post_fir.clone(),
         block_size: config.block_frames,
         sample_rate: config.sample_rate,
         content: Some(content_section),
@@ -337,10 +348,11 @@ pub fn compile(model: &Model, config: &CompileConfig) -> Result<Compiled, Compil
         return Err(CompileError::range(
             "latency",
             format!(
-                "admission latency is {} samples (crossover {} + matrix {} + protection {}), above the {} samples budget",
+                "admission latency is {} samples (crossover {} + matrix {} + post_fir {} + protection {}), above the {} samples budget",
                 latency.admission_samples,
                 latency.crossover_samples,
                 latency.matrix_samples,
+                latency.post_fir_samples,
                 latency.protection_samples,
                 latency.budget_samples
             ),
@@ -500,6 +512,94 @@ pub fn validate_config(config: &CompileConfig) -> Result<(), CompileError> {
                 config.sample_rate,
                 khaen_core::rt::SAMPLE_RATES_HZ
             ),
+        ));
+    }
+    Ok(())
+}
+
+/// T403b：`post_fir` 形状自检（与 ABI v4 admission 规则一致；`None` 直接通过）。
+///
+/// 逐项 fail-closed：lane 数必须等于 matrix rows（本编译器的 matrix 是 dac_channels 恒等）、
+/// 每 lane 恰好一条、taps 1..=4096、phase_family 0..=3、系数有限、峰不早于声明的 D。
+/// 预算（系数/状态/延迟）仍由后面的 admission 口径检查。
+fn validate_post_fir(config: &CompileConfig) -> Result<(), CompileError> {
+    let Some(section) = config.post_fir.as_ref() else {
+        return Ok(());
+    };
+    let lanes = config.dac_channels;
+    if section.lanes != lanes {
+        return Err(CompileError::range(
+            "post_fir.lanes",
+            format!(
+                "post_fir.lanes = {} must equal the matrix rows / dac_channels = {lanes}",
+                section.lanes
+            ),
+        ));
+    }
+    if section.entries.len() != usize::from(lanes) {
+        return Err(CompileError::range(
+            "post_fir.entries",
+            format!(
+                "post_fir must have exactly one entry per lane ({lanes}), got {}",
+                section.entries.len()
+            ),
+        ));
+    }
+    let mut seen = vec![false; usize::from(lanes)];
+    for entry in &section.entries {
+        let lane = usize::from(entry.lane);
+        if lane >= usize::from(lanes) {
+            return Err(CompileError::range(
+                "post_fir.entries",
+                format!("post_fir entry lane {} is outside 0..{lanes}", entry.lane),
+            ));
+        }
+        if seen[lane] {
+            return Err(CompileError::range(
+                "post_fir.entries",
+                format!("post_fir has more than one entry for lane {lane}"),
+            ));
+        }
+        seen[lane] = true;
+        if entry.coeffs.is_empty() || entry.coeffs.len() > MAX_POST_FIR_TAPS as usize {
+            return Err(CompileError::range(
+                format!("post_fir.entries[lane={}].coeffs", entry.lane),
+                format!(
+                    "post_fir lane {lane} has {} taps; must be 1..={MAX_POST_FIR_TAPS}",
+                    entry.coeffs.len()
+                ),
+            ));
+        }
+        if !entry.coeffs.iter().all(|coeff| coeff.is_finite()) {
+            return Err(CompileError::range(
+                format!("post_fir.entries[lane={}].coeffs", entry.lane),
+                format!("post_fir lane {lane} has a non-finite coefficient"),
+            ));
+        }
+        if entry.phase_family > MAX_POST_FIR_PHASE_FAMILY {
+            return Err(CompileError::range(
+                format!("post_fir.entries[lane={}].phase_family", entry.lane),
+                format!(
+                    "post_fir lane {lane} phase_family = {} is above {MAX_POST_FIR_PHASE_FAMILY}",
+                    entry.phase_family
+                ),
+            ));
+        }
+        let peak = entry.peak_index() as u64;
+        if peak < u64::from(section.latency_samples) {
+            return Err(CompileError::range(
+                format!("post_fir.entries[lane={}].coeffs", entry.lane),
+                format!(
+                    "post_fir lane {lane} peaks at {peak} samples, earlier than the declared latency {}; the declaration is an alignment target, not a maximum",
+                    section.latency_samples
+                ),
+            ));
+        }
+    }
+    if let Some(missing) = seen.iter().position(|seen_lane| !seen_lane) {
+        return Err(CompileError::range(
+            "post_fir.entries",
+            format!("post_fir is missing lane {missing}"),
         ));
     }
     Ok(())
@@ -1446,13 +1546,20 @@ fn latency_of(
     } else {
         user_samples_max as f64 * 1000.0 / f64::from(config.sample_rate)
     };
+    // post_fir 延迟按 admission 同一口径：声明的 D 与各 lane 峰的最大值。无 post_fir 为 0。
+    let post_fir_samples = plan.post_fir.as_ref().map_or(0, post_fir_latency_samples);
     Latency {
         crossover_samples,
         matrix_samples,
+        post_fir_samples,
         protection_samples,
-        // 物理延迟：每条 lane 都是 D_self + (user + D_max - D_self) = user + D_max。
-        total_samples: crossover_samples + user_samples_max,
-        admission_samples: crossover_samples + matrix_samples + protection_samples,
+        // 物理延迟：每条 lane 都是分频群延迟 + post_fir 峰 + protection（含用户 delay）；
+        // post_fir 位于 protection 之前。
+        total_samples: crossover_samples + post_fir_samples + user_samples_max,
+        admission_samples: crossover_samples
+            + matrix_samples
+            + post_fir_samples
+            + protection_samples,
         budget_samples: CompileConfig::latency_budget_samples(),
         sample_rate: config.sample_rate,
         user_delay_ms,
@@ -1536,6 +1643,8 @@ pub fn latency_of_model(model: &Model, lanes: u16, sample_rate: u32) -> Latency 
     Latency {
         crossover_samples: d_max,
         matrix_samples,
+        // GET 派生路径当前没有 post_fir 产物来源；编译路径 latency_of 会填真实值。
+        post_fir_samples: 0,
         protection_samples,
         // 物理延迟：D_max + 最大用户 delay（每条 lane 都是 user + D_max）。
         total_samples: d_max + user_samples_max,
@@ -1726,6 +1835,174 @@ mod tests {
         assert_eq!(json["delay_parts"]["total_samples"], json!(991));
     }
 
+    fn post_fir_config(dac_channels: u16) -> CompileConfig {
+        CompileConfig {
+            block_frames: 128,
+            sample_rate: 48_000,
+            input_channels: dac_channels,
+            dac_channels,
+            streams: Vec::new(),
+            calibration: None,
+            post_fir: None,
+        }
+    }
+
+    /// 每条 lane 一条 δ@delay 的 post_fir（同一声明 D）。
+    fn delta_post_fir(declared: u32, lane_delays: &[u32]) -> PostFirSection {
+        PostFirSection {
+            lanes: lane_delays.len() as u16,
+            latency_samples: declared,
+            entries: lane_delays
+                .iter()
+                .enumerate()
+                .map(|(lane, delay)| {
+                    let mut coeffs = vec![0.0f32; *delay as usize + 1];
+                    coeffs[*delay as usize] = 1.0;
+                    khaen_core::plan::LaneFir {
+                        lane: lane as u16,
+                        phase_family: 0,
+                        coeffs,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// T403b：无 post_fir 仍编码 ABI v3、字节不变；有 post_fir 时编码 ABI v4 并保留段/延迟。
+    #[test]
+    fn post_fir_compiles_to_abi_v4_and_v3_stays_v3() {
+        let model = Model::empty(2);
+        let mut config = post_fir_config(2);
+        let v3 = compile(&model, &config).expect("v3 compile");
+        assert_eq!(
+            &v3.bytes[8..10],
+            &khaen_core::plan::ABI_VERSION.to_le_bytes()
+        );
+        assert_eq!(v3.plan.post_fir, None);
+        assert_eq!(v3.latency.post_fir_samples, 0);
+        assert_eq!(v3.latency.admission_samples, 0);
+        assert_eq!(v3.latency.to_json()["parts"]["post_fir_samples"], json!(0));
+
+        let section = delta_post_fir(8, &[8, 8]);
+        config.post_fir = Some(section.clone());
+        let v4 = compile(&model, &config).expect("v4 compile");
+        assert_eq!(
+            &v4.bytes[8..10],
+            &khaen_core::plan::ABI_VERSION_V4.to_le_bytes()
+        );
+        let plan = khaen_core::plan::Plan::decode(&v4.bytes).expect("decode v4");
+        let decoded = plan.post_fir.as_ref().expect("post_fir decoded");
+        assert_eq!(decoded.latency_samples, 8);
+        assert_eq!(decoded.entries.len(), 2);
+        assert_eq!(
+            decoded.entries[0].coeffs,
+            vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(v4.latency.post_fir_samples, 8);
+        assert_eq!(v4.latency.total_samples, 8);
+        assert_eq!(v4.latency.admission_samples, 8);
+        assert_eq!(v4.latency.to_json()["parts"]["post_fir_samples"], json!(8));
+        // 同一模型 + 同一 post_fir 两次编译字节一致（确定性/可复现）。
+        let again = compile(&model, &config).expect("v4 recompile");
+        assert_eq!(v4.bytes, again.bytes);
+        assert_ne!(
+            v3.graph_id, v4.graph_id,
+            "ABI v4 uses a distinct graph_id domain"
+        );
+    }
+
+    /// post_fir 的延迟按“声明 D 与各 lane 峰的最大值”计入预算/物理延迟（与 admission 同口径）。
+    #[test]
+    fn post_fir_latency_uses_slowest_lane_peak() {
+        let model = Model::empty(2);
+        let mut config = post_fir_config(2);
+        // 声明 D=4，但 lane1 的峰在 8：预算必须按 8，不能按 4 少报。
+        config.post_fir = Some(delta_post_fir(4, &[4, 8]));
+        let compiled = compile(&model, &config).expect("late peak is allowed");
+        assert_eq!(compiled.latency.post_fir_samples, 8);
+        assert_eq!(compiled.latency.total_samples, 8);
+        assert_eq!(compiled.latency.admission_samples, 8);
+        let plan = khaen_core::plan::Plan::decode(&compiled.bytes).expect("decode");
+        assert_eq!(plan.post_fir.as_ref().expect("post_fir").latency_samples, 4);
+        assert_eq!(
+            plan.post_fir.as_ref().expect("post_fir").entries[1].peak_index(),
+            8
+        );
+    }
+
+    /// post_fir 形状错误必须编译失败（不静默截断/丢弃）：lanes、缺/重 lane、taps、相位族、有限性、峰早于 D。
+    #[test]
+    fn post_fir_rejects_invalid_shapes() {
+        let model = Model::empty(2);
+        let mut config = post_fir_config(2);
+
+        // lanes 与 matrix rows/dac_channels 不一致。
+        let mut section = delta_post_fir(4, &[4, 4]);
+        section.lanes = 1;
+        config.post_fir = Some(section);
+        let error = compile(&model, &config).expect_err("lanes mismatch");
+        assert_eq!(error.field.as_deref(), Some("post_fir.lanes"));
+
+        // 缺 lane 1。
+        let mut section = delta_post_fir(4, &[4, 4]);
+        section.entries.truncate(1);
+        config.post_fir = Some(section);
+        let error = compile(&model, &config).expect_err("missing lane");
+        assert_eq!(error.field.as_deref(), Some("post_fir.entries"));
+        assert!(
+            error.message.contains("exactly one entry per lane"),
+            "{}",
+            error.message
+        );
+
+        // 重复 lane 0。
+        let mut section = delta_post_fir(4, &[4, 4]);
+        section.entries[1].lane = 0;
+        config.post_fir = Some(section);
+        let error = compile(&model, &config).expect_err("duplicate lane");
+        assert!(
+            error.message.contains("more than one entry for lane 0"),
+            "{}",
+            error.message
+        );
+
+        // taps 超上限。
+        let mut section = delta_post_fir(4, &[4, 4]);
+        section.entries[0].coeffs = vec![0.0; 4097];
+        config.post_fir = Some(section);
+        let error = compile(&model, &config).expect_err("taps too long");
+        assert!(error.message.contains("4097 taps"), "{}", error.message);
+
+        // 非有限系数。
+        let mut section = delta_post_fir(4, &[4, 4]);
+        section.entries[0].coeffs[0] = f32::NAN;
+        config.post_fir = Some(section);
+        let error = compile(&model, &config).expect_err("non-finite");
+        assert!(error.message.contains("non-finite"), "{}", error.message);
+
+        // phase_family 越界。
+        let mut section = delta_post_fir(4, &[4, 4]);
+        section.entries[0].phase_family = 4;
+        config.post_fir = Some(section);
+        let error = compile(&model, &config).expect_err("phase family");
+        assert!(
+            error.message.contains("phase_family = 4"),
+            "{}",
+            error.message
+        );
+
+        // 峰早于声明的 D。
+        config.post_fir = Some(delta_post_fir(8, &[4, 8]));
+        let error = compile(&model, &config).expect_err("early peak");
+        assert!(
+            error
+                .message
+                .contains("earlier than the declared latency 8"),
+            "{}",
+            error.message
+        );
+    }
+
     /// 空模型必须编译出**显式**的空 content / routing 段（不能是 None）。
     ///
     /// 引擎在段缺失时回落到恒等映射（content: lane == channel，routing: lane i -> dac i），
@@ -1740,6 +2017,7 @@ mod tests {
             dac_channels: 22,
             streams: Vec::new(),
             calibration: None,
+            post_fir: None,
         };
         let compiled = compile(&model, &config).expect("an empty routing table must still compile");
         assert_eq!(compiled.folds, 0);
@@ -1840,6 +2118,7 @@ mod tests {
             input_channels: 2,
             dac_channels: 2,
             calibration: None,
+            post_fir: None,
             streams: vec![StreamInfo {
                 id: "aes67-1".to_string(),
                 group: "239.69.1.1".to_string(),
@@ -1870,6 +2149,7 @@ mod tests {
             dac_channels: 2,
             streams: Vec::new(),
             calibration: None,
+            post_fir: None,
         };
         let mut lanes: BTreeMap<u16, Vec<PeqSection>> = BTreeMap::new();
         lanes.insert(
@@ -1941,6 +2221,7 @@ mod tests {
                 map: vec![0, 1],
             }],
             calibration: None,
+            post_fir: None,
         };
         (model, config)
     }

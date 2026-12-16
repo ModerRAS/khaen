@@ -1634,6 +1634,7 @@ impl Runtime {
             // 校准产物由写路径（apply_model / apply_calibration_artifact）单独解析后填入：
             // 探测运行期格式的地方不该顺带读状态目录。
             calibration: None,
+            post_fir: None,
         }
     }
 }
