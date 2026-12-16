@@ -7,11 +7,12 @@
 
 ## 0. 标注方式（三处，缺一不可）
 
-1. **模块文档头**：每个被标文件第一行起就是
+1. **模块文档头**：仍被标的文件（`corrected` 除外：2026-12-16 已解除废弃，见 §8）第一行起就是
    `⚠️ **OBSOLETE — 不要在这里继续开发**（since 0.2.12）` + 「现状 / 证据 / 处置（删除条件）」三段。
 2. **Rust 属性**：
    - `khaen-aoip-aes67`、`khaen-designer`：在 `src/lib.rs` 的 `pub mod <name>;` 上加
      `#[deprecated(since = "0.2.12", note = "…")]`；`deprecated` 会向下覆盖该模块内所有公共项。
+     截至 2026-12-16：`khaen-designer` 仍有 7 个模块带该属性；`corrected` 已解除废弃（§8），不再带。
    - ~~`khaen-rt-check`：整个 crate 未接线，用 **crate 级** `#![deprecated(…)]`~~ ——
      **2026-12-12（T321）已接入 CI，crate 级废弃标记已删除**；现状见 §4，规则见
      `crates/rt-check/rt-modules.txt`。
@@ -26,6 +27,9 @@
 
    `khaen-designer` 的 integration test `tests/public_registration.rs` 也加了
    `#![allow(deprecated)]`（它就是这些冻结回归自己的入口，不是新路径）。
+
+   （2026-12-16：`corrected` 解除废弃后，调用它不再产生 deprecation warning；`#![allow(deprecated)]`
+   仍为其余 7 个仍被标模块与 `crossover` → `linear` 的 crate 内引用保留，见 §8。）
 
 ## 1. 总表
 
@@ -43,8 +47,11 @@
 | `crates/designer/src/brickwall.rs` | 1733 | 设计期工具，零生产调用方 | 同上 | 同上 | 2026-12-12 |
 | `crates/designer/src/nos.rs` | 1572 | 设计期工具，零生产调用方 | 同上 | 同上 | 2026-12-12 |
 | `crates/designer/src/report.rs` | 4573 | T55 家族独立报告器（数值 oracle），零生产调用方 | 报告产物已不被 calibration/daemon 消费；只有 T55 自注册测试 | 确认设计器家族不再需要独立 oracle（数值对照） | 2026-12-12 |
-| `crates/designer/src/corrected.rs` | 3087 | 设计期工具：corrected/lowdelay 显式幅相族，零生产调用方 | 外部唯一提及是 `crates/host/tests/mixed_phase_fir.rs:183` 的一行注释（`#[ignore]` 测试内说明文字，未编译引用） | 确认 host 混合相位 FIR 不需要「显式复数目标」参考实现 | 2026-12-12 |
 
+> `crates/designer/src/corrected.rs` **不在上表**：2026-12-16 用户裁定解除废弃，恢复为在用设计核
+> （`t403::design_t403` 直接调用；dualrate-cal HF per-lane 混合相位 FIR 设计按同日决定接线中）；
+> 原因、现状、验证与边界见 §8。
+>
 > `crates/rt-check/` **不在上表**：2026-12-12（T321）已接入 CI，废弃解除；
 > 现状、边界与清单规则见 §4 与 §7。
 
@@ -54,8 +61,9 @@
 # A 批：5 个数据面模块在 crate 外应 0 命中（期望：只有 crates/aoip-aes67/ 自己的 tests/examples）
 grep -rn "khaen_aoip_aes67::\(rtp\|jitter\|receiver\|sender\|clock\)" crates/
 
-# B 批：8 个 designer 模块在 crate 外应 0 命中（期望：只有 designer 自己的 tests/T10 与一条 host 注释）
-grep -rn "khaen_designer::\(linear\|min_fast\|min_slow\|apodizing\|brickwall\|nos\|report\|corrected\)" crates/
+# B 批：其余 7 个 designer 废弃模块在 crate 外应 0 命中（期望：只有 designer 自己的 tests/T10 与一条 host 注释）
+# （corrected 已于 2026-12-16 解除废弃、移出本表，故不在下面这条 grep 里；见 §8）
+grep -rn "khaen_designer::\(linear\|min_fast\|min_slow\|apodizing\|brickwall\|nos\|report\)" crates/
 
 # C 批：rt-check 必须在 CI 里（T321 起这是「已接线」的证据）
 grep -n "rt-check" .github/workflows/ci.yml
@@ -95,7 +103,8 @@ F-/D- 规则因此重新有了自动门禁。旧文本「forbid/drop-audit 从�
 - `crates/aoip-aes67`：`capture` / `group` / `http_sdp` / `iface` / `input_profile` / `latency` /
   `listen` / `mdns` / `rtsp` / `sap` / `sdp` / `sdp_write`（控制面与 host 在用的数据面配置）。
 - `crates/designer`：`crossover` / `modal_peq` / `targets` / `phase`——**这四个绝对不要标废弃**，
-  calibration / cal-tools / daemon / modal-design 都在用。
+  calibration / cal-tools / daemon / modal-design 都在用。`corrected` 亦为在用模块（2026-12-16 解除
+  废弃，见 §8；`t403::design_t403` 直接调用，dualrate-cal HF 设计接线中），**同样不要标废弃**。
 
 ## 6. 边界
 
@@ -149,3 +158,87 @@ cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-aud
 | --- | ---: | --- | --- | --- |
 | `crates/sound-tool`（bin `khaen-sound`） | 见 crate | **开发期工具**，发布件不再包含；入口改为 `khaen dev sound`（子命令与参数逐字一致） | 时间窗/配额是 agent 测试纪律，不是产品功能（D-039） | 2026-12-13 |
 | `deploy/closed-loop-verdict.sh` | 见文件 | 不再进发布件（依赖已不发布的 `khaen-closed-loop-run`），仓库内保留 | 打包清单已移除（T98-01） | 2026-12-13 |
+
+## 8. corrected 设计器解除废弃（2026-12-16）
+
+> 决定：用户 2026-12-16 裁定——`corrected` 当年（0.2.12）被标 OBSOLETE 只是「看着没人用就这么标了」，
+> 不是「不应再用」；要求去掉 OBSOLETE 并把模块完善到可用。T403（`khaen_designer::t403::design_t403`）
+> 与 dualrate-cal 的 HF per-lane 混合相位 FIR 设计要把它作为生产设计核使用。
+> **其余 7 个 designer 废弃模块与 `aoip-aes67` 的 5 个废弃模块均未动。**
+
+### 8.1 为什么解除（原废弃理由与事实变化）
+
+- 原 §1 旧行（2026-12-12，已从总表移除，理由保留在此不删）：「设计期工具：corrected/lowdelay 显式幅相族，
+  零生产调用方」；「外部唯一提及是 `crates/host/tests/mixed_phase_fir.rs:183` 的一行注释
+  （`#[ignore]` 测试内说明文字，未编译引用）」；删除条件「确认 host 混合相位 FIR 不需要『显式复数目标』
+  参考实现」。
+- 事实变化：T403 设计核 `khaen_designer::t403::design_t403` 从 2026-12-16（`66c79ee`；带边 taper 修复
+  `787f519`）起把 `corrected::design` 作为混合相位 FIR 设计核直接使用——先由实测 IR + 幅度目标生成
+  `phase_ref=delay_removed` 的显式复目标，再调用 `corrected` 做加权 LS 设计与质量门；`t403` 是
+  `corrected` 当前唯一已编译的直接调用方。
+- T403 设计核已接入 plan v4 `post_fir`（T403b：`1e4554a`/`2177a8c`/`7cea6ef`；ABI v4 引擎/准入/图与
+  控制面 inspect/readback 验收，真实 7 通道 T403 系数离线过 plan v4 准入与图）。dualrate-cal 的
+  HF per-lane 混合相位 FIR 设计按 2026-12-16 决定亦改由 `corrected`/`t403` 承担，lead 本次改造接线；
+  **截至本记录** dualrate-cal 的 `Cargo.toml` 仍不依赖 `khaen-designer`，`src/hf_cal.rs` 仍是自有 CGLS
+  实现，其 README 仍写着旧状态——接入提交落地后再在本节补 commit 与「已接入」。
+- 所以原删除条件不成立：不是「不需要显式复数目标参考实现」，而是正要把它生产化。按 D-029「不预判删码，
+  标状态可逆」恢复为在用模块，而不是继续留在废弃表。
+
+### 8.2 本次改动（只动 designer/docs；不改数值算法）
+
+- `crates/designer/src/lib.rs`：`pub mod corrected;` 去掉 `#[deprecated(...)]`；顶部注释由「8 个模块
+  （7 个家族设计器 + 报告器）已无生产调用方」改为「其余 7 个模块（6 个家族设计器 + 报告器）」，注明
+  corrected 于 2026-12-16 解除废弃、`crossover`/`modal_peq`/`targets`/`phase`/`corrected` 在用；
+  `#![allow(deprecated)]` 保留（`crossover` 仍引用 `linear`，其余 7 个仍带 `#[deprecated]`，见 §3）。
+- `crates/designer/src/corrected.rs`：文件头 OBSOLETE 警告段（第一行警告 + 现状/证据/处置删除条件）替换为
+  现行模块说明（用途、`CorrectedSpec::corrected`/`design`/`design_strict`/`verify` 入口、使用方、
+  2026-12-16 解除废弃）；原 spec/fir-toolbox 设计、算法与 A1–A4 裁决说明保留原样；源码中不再含
+  `OBSOLETE`/`不要在这里继续开发`/`删除条件` 字样（grep 复验见 §8.3）。数值路径未改。
+- `crates/designer/src/t403.rs`：头部把「corrected（OBSOLETE 参考实现）」「尚未接入生产计划/ABI v4」
+  更新为：corrected 已解除废弃并作为设计核在用、`design_t403` 为当前唯一已编译直接调用方、T403 设计核
+  已接入 plan v4 `post_fir`（T403b 提交）与 dualrate-cal HF 设计（接线中）；语义说明保留。
+- `crates/designer/src/corrected.rs`（`design`/`design_strict`/`CorrectedSpec::corrected` 文档）：
+  给 `design` 补完整文档与可运行 doctest（显式幅相目标 → T11 `import_json_bytes` → `design`/
+  `design_strict`/`verify`），写明输入须显式相位、未达门 `design` 仍 `Ok` 而 `design_strict` fail-closed。
+- `crates/designer/tests/T37/corrected_cases.rs` + `tests/T37/README.md`：新增 1 个单测
+  `t37_explicit_complex_target_design_path_accepted_finite_deterministic`（`phase_ref=absolute` 显式
+  复目标：幅度 shelf + 总相位 `−360·f·D/fs + wave10`，T11 导入，`design`/`design_strict`/`verify`；
+  accepted/passed、系数有限、两次设计逐位一致、`verify` 同过）。不改算法；T37 私有测试 24 → 25。
+- 本表 §0/§1/§2/§5 同步，其余模块内容不动。
+
+### 8.3 验证（2026-12-16 本机实测，仓库根）
+
+- `cargo fmt -p khaen-designer` → 退出码 **0**。
+- `cargo clippy -p khaen-designer --offline --all-targets -- -D warnings` → 退出码 **0**（0 warnings）。
+- `cargo test -p khaen-designer --offline` → 退出码 **0**：
+  - lib 单测：340 个（**338 passed, 0 failed, 2 ignored**；2 个 ignored 是既有
+    `t39_xover_error_codes_align_spec`、`t11_targets_phase_real_ownership`，非本次引入）；
+  - integration `tests/public_registration.rs`：**34 passed**；
+  - doctest：**1 passed**（`corrected::design` 文档示例）；
+  - 合计 **373 passed, 0 failed, 2 ignored**。其中 `corrected` T37 私有测试 25 个全过、`t403` 单测 6 个全过。
+- grep 复验（本机 `rg`）：
+  - `rg -n "OBSOLETE|不要在这里继续开发|删除条件" crates/designer/src/corrected.rs` → **0 命中**（exit 1）；
+  - `rg -n "khaen_designer::corrected|crate::corrected" crates/` → 仅 `crates/designer/src/t403.rs`
+    （唯一编译引用）、`crates/designer/src/corrected.rs`（doctest）与 `crates/host/tests/mixed_phase_fir.rs`
+    （一行 `#[ignore]` 测试注释）；crate 外无编译调用；
+  - `rg -n "khaen_designer::(linear|min_fast|min_slow|apodizing|brickwall|nos|report)" crates/` → 命中都在
+    `crates/designer` 内（T10 冻结测试、各模块头注释、public_registration 注释），crate 外 0 命中；
+  - `rg -n "#\[deprecated" crates/designer/src/lib.rs` → 7 个 `#[deprecated(...)]` 属性
+    （apodizing/brickwall/linear/min_fast/min_slow/nos/report；另有 1 行注释提及），corrected 上已无。
+- **NOT_RUN**：全仓门禁（`cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` /
+  `cargo test --workspace`）由 lead 集成时跑；其它并行线正在改 host/rt-host/daemon 测试，本任务只跑
+  `-p khaen-designer`。dualrate-cal 接线、daemon 求解/apply 与设备应用均不在本次范围。
+
+### 8.4 边界与后续
+
+- 本次只是解除废弃 + 文档/单测完善，**不改数值算法**；`corrected` 设计与 T403 数值结果不变。
+- **外部调用方传显式复目标的方式**：`TargetCurve` 目前没有公开的 `from_complex` 构造器，只能经 T11
+  导入（`import_json_bytes` / `import_csv_bytes` / builtin）。`t403` 的做法是拼 `khaen-target-draft/v1`
+  JSON（`phase_ref=delay_removed`）再导入；`design` 文档示例演示了 `phase_ref=absolute` 的同一路径。
+  这是当前 API 的便利性缺口而非 bug：若后续 dualrate-cal 接线觉得需要更直接的数组构造器，建议在
+  `targets.rs` 另立任务（不在本次写范围），不要各自拼不同 JSON 方言。
+- `corrected` 已解除废弃，但 `khaen-designer` crate 级 `#![allow(deprecated)]` 仍需保留：`crossover`
+  引用 `linear` 的 5 个测量项（§3），其余 7 个被标模块的自注册测试也在同一 crate；外部消费者若使用那 7 个
+  模块仍会收到 deprecation warning（`corrected` 不会再产生）。
+- dualrate-cal 的接入（加 `khaen-designer` 依赖、HF per-lane 设计改走 `corrected`/`t403`）与 README
+  更新由 lead 并行落地；**本任务未改 dualrate-cal 任何文件、未改 Cargo.toml/Cargo.lock、未 commit**。

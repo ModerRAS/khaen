@@ -828,3 +828,41 @@ fn t37_summary_lines_contain_required_facts() {
         println!("{line}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// 12) 对外使用路径：显式复目标（幅+相）→ design/design_strict/verify
+// ---------------------------------------------------------------------------
+
+#[test]
+fn t37_explicit_complex_target_design_path_accepted_finite_deterministic() {
+    // 调用方（T403 / dualrate-cal HF 设计）的路径：构造 phase_ref=absolute 的显式复目标
+    // （幅度 shelf + 期望总相位 = −360·f·D/fs + wave10），T11 导入后直接调用
+    // corrected::design / design_strict / verify。
+    let phase: &dyn Fn(f64) -> f64 = &|f: f64| -360.0 * f * 64.0 / FS + wave10(f);
+    let json = build_target_json(FS, &shelf, Some("absolute"), None, Some(phase));
+    let target = import_target(&json, FS);
+    let spec = CorrectedSpec::corrected(FS, 128, 64, [20.0, 20_000.0]);
+
+    let report = design(&spec, &target).expect("explicit complex target design");
+    assert_eq!(report.family, "corrected");
+    assert_eq!(report.target_phase_class.as_str(), "absolute");
+    assert_eq!(report.taps(), 128);
+    assert!(!report.magnitude_only);
+    assert!(report.accepted(), "{:?}", report.verification.failures);
+    assert!(report.verification.passed());
+    assert!(report.coeffs.iter().all(|h| h.is_finite()));
+    assert!(report.verification.group_delay.at_1khz_samples.is_finite());
+
+    // 确定性：同输入两次设计逐位一致；严格入口与 design 给出同一组系数。
+    let again = design(&spec, &target).expect("second design");
+    assert_eq!(report.coeffs, again.coeffs, "同输入两次设计必须逐位一致");
+    let strict = design_strict(&spec, &target).expect("strict design");
+    assert_eq!(strict.coeffs, report.coeffs);
+
+    // 独立复算（直接 DTFT + 解析 GD）通过；报告与 verify 同为 passed。
+    let verified = verify(&spec, &target, &report.coeffs).expect("verify");
+    assert!(verified.passed(), "{:?}", verified.failures);
+    assert!(verified.checks.passed());
+    assert_eq!(verified.max_mag_error_db, report.verification.max_mag_error_db);
+    assert_eq!(verified.max_phase_error_deg, report.verification.max_phase_error_deg);
+}

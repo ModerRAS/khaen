@@ -52,6 +52,7 @@ khaen-designer lib 的单元测试（模块路径 corrected::corrected_tests::*�
 | t37_budget_facts_profile_caps | §7.2：regular/extended 上限与 f32 内存事实（准入归 T56） |
 | t37_narrow_band_grid_infeasible | §3.6 判据 8/§2.5：网格可判性不足 -> E_FIR_BUDGET/INFEASIBLE |
 | t37_summary_lines_contain_required_facts | 报告摘要字段（证据日志用） |
+| t37_explicit_complex_target_design_path_accepted_finite_deterministic | 对外使用路径（T403/dualrate-cal 同路径）：`phase_ref=absolute` 显式复目标（幅度 shelf + 总相位 `−360·f·D/fs + wave10`）经 T11 导入 → `design`/`design_strict`/`verify`；accepted/passed、系数有限、两次设计逐位一致；不改算法 |
 
 ## oracle 说明
 

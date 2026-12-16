@@ -1,9 +1,12 @@
-//! T403 离线设计核：实测 IR + 幅度目标 → 因果混合相位校正 FIR（参考实现）。
+//! T403 离线设计核：实测 IR + 幅度目标 → 因果混合相位校正 FIR。
 //!
 //! 背景：T403（每输出声道混合相位 FIR 校准）需要把「测量 IR → 复频响 → 与目标配平 → 因果 FIR
 //! （含质量门/预测残差）」做成可复用设计核，而不是一次性 CLI。本模块从 `examples/t403_design.rs`
-//! 收敛出的库 API；当前实现复用 `crate::corrected`（OBSOLETE 参考实现，见 docs/OBSOLETE.md），
-//! **尚未接入生产计划 / ABI v4**，也不做任何设备 I/O。
+//! 收敛出的库 API；当前实现复用 `crate::corrected`——corrected 已于 2026-12-16 解除废弃，作为
+//! 混合相位 FIR 设计核在用（见 `docs/OBSOLETE.md` §8）；`design_t403` 是它当前唯一已编译的直接
+//! 调用方。T403 设计核已接入 plan v4 `post_fir`（T403b：`1e4554a`/`2177a8c`/`7cea6ef`；引擎/准入/
+//! 图与控制面验收，实测系数离线过 v4 plan 准入/图）；dualrate-cal 的 HF per-lane 混合相位 FIR
+//! 设计按 2026-12-16 用户决定亦改由 corrected/t403 承担（lead 本次改造接线）。本模块不做任何设备 I/O。
 //!
 //! 语义（与 `HANDOFF/20261216-khaen-t403a-design-kernel/REPORT.md` 一致）：
 //! - `H_m`：测量 IR 去对齐峰延迟 + `smooth_oct`（默认 1/3）oct 复数平滑后的复频响；幅度目标 `T`

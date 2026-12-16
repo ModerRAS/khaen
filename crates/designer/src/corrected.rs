@@ -1,14 +1,24 @@
-//! ⚠️ **OBSOLETE — 不要在这里继续开发**（since 0.2.12）
+//! corrected / lowdelay 显式幅相族 FIR 设计核（spec fir-toolbox v1.2-draft §3.6）。
 //!
-//! 现状：corrected/lowdelay 显式幅相族设计器，无任何生产调用方；只有本文件尾 `#[cfg(test)] include!` 的
-//! `tests/T37` 自注册测试。
-//! 证据：`khaen_designer::corrected` 在 crate 外 0 命中；唯一提及是 `crates/host/tests/mixed_phase_fir.rs:183`
-//! 的一行注释（`#[ignore]` 测试内的说明文字，未编译引用，且 host 不依赖 khaen-designer）；
-//! src 内 0 处 `crate::corrected` 引用。
-//! 处置：保留作参考实现，删除条件：确认 host 混合相位 FIR 不需要「显式复数目标」参考实现，
-//! 且设计器家族不再需要 corrected。
+//! 用途：给定**显式复数目标**（幅度 + 相位；`phase_ref=absolute` 或 `delay_removed`），在因果
+//! 冲激响应上用频域加权最小二乘逼近复目标（幅相一起拟合），并独立复算复误差/因果性/群延迟/
+//! 振铃/支撑/端点/参考归一化质量门。对外入口：
+//! - `CorrectedSpec::corrected` / `CorrectedSpec::lowdelay` 构造参数；
+//! - `design` / `design_with` 设计并返回诚实质量报告（`accepted` 可为 `false`）；
+//! - `design_strict` / `design_strict_with` 未达判据即 `E_FIR_BUDGET`/`INFEASIBLE`；
+//! - `verify` / `verify_with` 独立复核任意系数；`CorrectedDesign` 携带系数与全部报告。
 //!
-//! 入口总表见 `docs/OBSOLETE.md`。下方为 0.2.12 之前的历史文档，保留原样。
+//! 使用方（2026-12-16 起）：
+//! - `khaen_designer::t403::design_t403` 直接调用本模块（当前唯一已编译调用）：由实测 IR +
+//!   幅度目标先生成 `phase_ref=delay_removed` 的显式复目标，再交给 `design` 设计；
+//! - dualrate-cal 的 HF per-lane 混合相位 FIR 设计按 2026-12-16 用户决定改由 corrected/t403 承担
+//!   （lead 本次改造接线；接线前 dualrate-cal 的 `hf_cal.rs` 仍是自有 CGLS 实现）。
+//!
+//! 废弃与解除：本模块曾于 0.2.12 标为废弃（当时 crate 外 0 命中、无生产调用方）；用户 2026-12-16
+//! 裁定「只是看着没人用就这么标了」，要求恢复为在用模块；现不再标 `#[deprecated]`，作为 T403 与
+//! dualrate-cal HF 设计的生产设计核。解除废弃的裁定与验证记录见仓库文档废弃实现总表 §8（2026-12-16）。
+//!
+//! 以下为原 spec/fir-toolbox 的设计、算法与裁决说明（保留原样，不删理由）。
 //! [NONRT] corrected / lowdelay 显式幅相族 FIR 设计（WBS T37）—— T37 写域。
 //!
 //! 本模块只实现 corrected/lowdelay 家族（spec fir-toolbox v1.2-draft §3.6）：目标来自 T11
@@ -333,7 +343,8 @@ pub struct CorrectedSpec {
 }
 
 impl CorrectedSpec {
-    /// corrected 构造器：默认 uniform 权重、默认误差门/ridge、无等价声明。
+    /// corrected 构造器：默认 uniform 权重、默认误差门（1 dB / 5° / 0.5 dB）、`ridge=1e-6`、无等价声明；
+    /// 目标须带显式相位（`phase_ref=absolute`/`delay_removed`，见 [`design`] 的文档示例）。
     pub fn corrected(fs: f64, taps: usize, delay_samples: u32, band_hz: [f64; 2]) -> Self {
         Self {
             mode: CorrectedMode::Corrected,
@@ -2933,6 +2944,74 @@ fn build_delay_scan(
 // ---------------------------------------------------------------------------
 
 /// 设计（规范测量网格）：corrected/lowdelay。
+///
+/// 输入：
+/// - `spec`：用 [`CorrectedSpec::corrected`] 构造（也可用 `lowdelay`）；默认质量门 1 dB / 5° /
+///   0.5 dB、`ridge=1e-6`、uniform 权重——这是 T403 与 dualrate-cal HF 设计使用的生产入口。
+/// - `target`：[`TargetCurve`]（由 `crate::targets` 从 `khaen-target-draft/v1` 导入）。**必须带
+///   显式相位**：`phase_ref=absolute`（`phase_deg` 是期望总相位）或 `phase_ref=delay_removed`
+///   （`phase_deg` 是去粗延迟相位，`target_delay_samples` 必须等于 `spec.delay_samples`）；
+///   幅度-only 目标默认返回 `E_TGT_PHASE_UNSUPPORTED`（除非显式 `with_allow_magnitude_only(true)`）。
+///
+/// 输出：[`CorrectedDesign`]：`coeffs`（长度 = `taps` 的 f64 实系数因果 FIR）与 `verification`
+/// （幅度/相位/复误差门、目标因果性、群延迟、振铃/支撑/端点/参考归一化）。`accepted()` 是
+/// 全部质量门的诚实结果。
+///
+/// 语义与错误（§3.6 判据 1–8）：在因果冲激响应上做频域加权最小二乘逼近显式复目标（幅度与相位
+/// 一起拟合）；目标在声明 `D` 下不可因果返回 `E_FIR_NONCAUSAL`（不猜、不截、不静默改 D）；
+/// `delay_removed` 的 D 与 `spec` 不一致返回 `E_TGT_DELAY`；其余参数/目标错误按 §2.5 返回
+/// `E_FIR_*` / `E_TGT_*`。**未达误差门时仍返回 `Ok(design)` 且 `accepted()==false`**；需要
+/// fail-closed 时改用 [`design_strict`]。同一输入/版本两次设计系数逐位一致（无随机数/时间戳）。
+///
+/// 当前直接调用方是 `crate::t403::design_t403`：它先从实测 IR 与幅度目标构造 `delay_removed`
+/// 显式复目标，再把 `TargetCurve` 交给本函数。外部调用方（如 dualrate-cal 的 HF per-lane FIR
+/// 设计）走同一条路：构造 `khaen-target-draft/v1` JSON（幅度 + 显式相位），
+/// `import_json_bytes` 后调用 `design` / `design_strict`。
+///
+/// # 示例：显式复目标（幅度 + 相位）→ 因果混合相位 FIR
+///
+/// 构造 480 点、20 Hz–20 kHz 的目标：平坦幅度 + 总相位 `−360·f·D/fs`（纯延迟 `D=64`，
+/// `phase_ref=absolute`），经 T11 导入后做 128-tap 设计；验证 `accepted()`/`passed()` 并独立复算：
+///
+/// ```rust
+/// use khaen_designer::corrected::{design, design_strict, verify, CorrectedSpec};
+/// use khaen_designer::targets::{import_json_bytes, ImportOptions};
+///
+/// fn main() -> Result<(), Box<dyn std::error::Error>> {
+///     let fs = 48_000.0_f64;
+///     let d = 64_u32;
+///     let mut points = String::from("[");
+///     for i in 0..480 {
+///         let f = 20.0_f64 * 1000.0_f64.powf(i as f64 / 479.0);
+///         let phase_deg = -360.0 * f * d as f64 / fs;
+///         if i > 0 {
+///             points.push(',');
+///         }
+///         points.push_str(&format!(
+///             "{{\"freq_hz\":{f:.6},\"mag_db\":0.0,\"phase_deg\":{phase_deg:.6}}}"
+///         ));
+///     }
+///     points.push(']');
+///     let json = format!(
+///         "{{\"schema\":\"khaen-target-draft/v1\",\"frequency_unit\":\"Hz\",\"magnitude_unit\":\"dB\",\"phase_unit\":\"deg\",\"phase_ref\":\"absolute\",\"unwrap_policy\":\"auto\",\"runtime_rate\":48000,\"normalization\":\"none\",\"interpolation\":\"log_frequency_linear\",\"edge_policy\":\"hold\",\"points\":{points}}}"
+///     );
+///     let target = import_json_bytes(json.as_bytes(), &ImportOptions::new(fs))?;
+///     let spec = CorrectedSpec::corrected(fs, 128, d, [20.0, 20_000.0]);
+///
+///     let report = design(&spec, &target)?;
+///     assert_eq!(report.taps(), 128);
+///     assert!(report.accepted(), "{:?}", report.verification.failures);
+///     assert!(report.verification.passed());
+///     assert!(report.coeffs.iter().all(|h| h.is_finite()));
+///     // 严格入口在可达时同样成功，且设计逐位一致；verify 可独立复核任意系数。
+///     let strict = design_strict(&spec, &target)?;
+///     assert_eq!(strict.coeffs, report.coeffs);
+///     assert!(verify(&spec, &target, &report.coeffs)?.passed());
+///     let peak = report.verification.group_delay.at_1khz_samples;
+///     println!("corrected FIR: taps={} coeffs[64]={:.6} GD(1k)={peak:.3} samples", report.taps(), report.coeffs[64]);
+///     Ok(())
+/// }
+/// ```
 pub fn design(
     spec: &CorrectedSpec,
     target: &TargetCurve,
@@ -3035,7 +3114,8 @@ pub fn design_with(
     })
 }
 
-/// 严格设计：未达 §3.6 判据即 E_FIR_BUDGET/INFEASIBLE（报告 best achieved，不静默放行）。
+/// 严格设计：与 [`design`] 同输入/同选项，但未达 §3.6 判据即返回 `E_FIR_BUDGET`/`INFEASIBLE`
+/// （消息含 best achieved 与失败项，不静默放行；`design` 对同样输入返回 `Ok` 且 `accepted()==false`）。
 pub fn design_strict(
     spec: &CorrectedSpec,
     target: &TargetCurve,
