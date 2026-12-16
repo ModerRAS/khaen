@@ -391,4 +391,93 @@ mod tests {
             "parallel lane ranges must match single-thread output bit-exactly"
         );
     }
+
+    /// T404：content 两线程 + 每块 Barrier 同步的代价（persistent threads，但每块握手；仅离线 bench）。
+    /// 运行：`KHAEN_T404_PLAN=<plan> cargo test -p khaen-host --release --offline --lib -- --ignored --nocapture bench_content_two_thread_sync_overhead`
+    #[test]
+    #[ignore = "性能证据：设置 KHAEN_T404_PLAN 并 --release --nocapture"]
+    fn bench_content_two_thread_sync_overhead() {
+        use std::sync::Barrier;
+
+        let path = std::env::var("KHAEN_T404_PLAN")
+            .expect("set KHAEN_T404_PLAN to a real plan file (e.g. demo-412-b128/dualrate.plan)");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        let plan = Plan::decode(&bytes).expect("decode plan");
+        let frames = plan.block_size as usize;
+        let content = plan.content.as_ref().expect("plan has content");
+        let in_channels = content.in_channels as usize;
+        let lanes = content.out_lanes as usize;
+        let mut stage_single = compile_content(&plan);
+        let first_fir = stage_single
+            .lanes
+            .iter()
+            .position(
+                |m| matches!(m, LaneMap::Fold(folds) if folds.iter().any(|f| f.filter.is_some())),
+            )
+            .unwrap_or(lanes);
+        let heavy = lanes.saturating_sub(first_fir);
+        let split = first_fir + heavy.div_ceil(2);
+        let mut stage_a = compile_content(&plan);
+        let mut stage_b = compile_content(&plan);
+        let mut input = vec![0.0f32; in_channels * frames];
+        for (i, v) in input.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.013).sin() * 0.1;
+        }
+        let mut out_single = vec![0.0f32; lanes * frames];
+        let mut out_a = vec![0.0f32; lanes * frames];
+        let mut out_b = vec![0.0f32; lanes * frames];
+        let blocks = 1200usize;
+        let warmup = 100usize;
+        let mut single_times = Vec::with_capacity(blocks);
+        for i in 0..(warmup + blocks) {
+            let start = std::time::Instant::now();
+            stage_single.process(&input, &mut out_single, frames, frames);
+            if i >= warmup {
+                single_times.push(start.elapsed().as_secs_f64() * 1e6);
+            }
+            let _ = std::hint::black_box(out_single[0]);
+        }
+        let barrier = Barrier::new(2);
+        let mut sync_times = Vec::with_capacity(blocks);
+        std::thread::scope(|scope| {
+            let handle_b = scope.spawn(|| {
+                for _ in 0..(warmup + blocks) {
+                    stage_b.process_lane_range(split..lanes, &input, &mut out_b, frames, frames);
+                    barrier.wait();
+                }
+                let _ = std::hint::black_box(out_b[0]);
+            });
+            for i in 0..(warmup + blocks) {
+                let start = std::time::Instant::now();
+                stage_a.process_lane_range(0..split, &input, &mut out_a, frames, frames);
+                barrier.wait();
+                if i >= warmup {
+                    sync_times.push(start.elapsed().as_secs_f64() * 1e6);
+                }
+            }
+            handle_b.join().expect("worker b");
+        });
+        let mut bit_equal = true;
+        for lane in 0..lanes {
+            let base = lane * frames;
+            let range = base..base + frames;
+            let other = if lane < split { &out_a } else { &out_b };
+            if out_single[range.clone()] != other[range] {
+                bit_equal = false;
+            }
+        }
+        single_times.sort_by(f64::total_cmp);
+        sync_times.sort_by(f64::total_cmp);
+        let single_p50 = single_times[blocks / 2];
+        let sync_p50 = sync_times[blocks / 2];
+        let sync_p90 = sync_times[blocks * 9 / 10];
+        println!(
+            "content two threads + per-block barrier {path}: frames={frames} lanes={lanes} hf_lanes={heavy} split={split} single_p50={single_p50:.2}us sync_p50={sync_p50:.2}us sync_p90={sync_p90:.2}us speedup_p50={:.3}x bit_equal={bit_equal}",
+            single_p50 / sync_p50
+        );
+        assert!(
+            bit_equal,
+            "persistent two-worker output must match single-thread output bit-exactly"
+        );
+    }
 }
