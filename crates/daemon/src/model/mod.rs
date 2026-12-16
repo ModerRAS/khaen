@@ -1462,6 +1462,13 @@ fn prepare_plan(
                 .ok_or_else(|| ApiError::internal("prepare answered ok without an engine_token"))
         }
         Target::RtHost => {
+            if let Err(reason) = crate::plan_abi::ensure_plan_abi_supported(state, &path) {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    crate::plan_abi::PLAN_ABI_UNSUPPORTED,
+                    reason,
+                ));
+            }
             let reply = state.host_link().call(json!({
                 "op": "prepare",
                 "plan_path": path,

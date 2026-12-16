@@ -30,6 +30,7 @@ pub fn rt_status_document() -> Value {
         r#"{
   "ok": true,
   "protocol_version": 1,
+  "plan_abi_max": 4,
   "runtime_state": "running",
   "graph_id": "cafebabe0011",
   "epoch": 3,

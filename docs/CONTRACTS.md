@@ -199,10 +199,10 @@ v4 在 5 之后追加 6 post_fir）排列，每个 kind 至多一次；这是规
 
 | op | 请求字段 | 响应要点 |
 | --- | --- | --- |
-| status | — | 快照：runtime_state、graph_id、epoch、blocks、xruns、underruns、faults、silent、mute、safe_mode、actual_version、mode、readback{}、format{}、surfaces{}、surface_reasons{}、wired[]、not_wired[] |
+| status | — | 快照：runtime_state、graph_id、epoch、blocks、xruns、underruns、faults、silent、mute、safe_mode、actual_version、mode、readback{}、format{}、surfaces{}、surface_reasons{}、wired[]、not_wired[]、**plan_abi_max**（当前 rt-host 能解码的最高 plan ABI，整数；旧 rt-host 不报=只支持 v3） |
 | mute | mute(bool) | 回执：applied_block、mute（生效后 actual）、idempotent |
 | master_volume | db(f32，范围 **[-60, 0]**，上限恒为 0) | 回执：previous_db、db、applied_block、idempotent；越界返回 400 并点名 `db` 与范围。**软件总音量**（D-030）：输出链路上一级标量增益，位于保护之后、静音之前；不改 graph/config_version、不触发换图；0 dB 时逐样本 bit-exact；−60 dB 视作静音；与 `surface=volume` 的**逐 lane** 保护增益相乘、互不替代 |
-| prepare | plan_path、plan_sha256 | 准入结果：engine_token、planned_version、admission{} |
+| prepare | plan_path、plan_sha256 | 准入结果：engine_token、planned_version、admission{}。daemon 在转发前检查 plan ABI 版本门：带 `post_fir` 的 v4 方案在旧 rt-host（status 无 `plan_abi_max` 或值 < 4）上直接 409 `plan_abi_unsupported`，**不转发 prepare、不产生草稿、当前方案保持不变** |
 | commit | engine_token | 块边界生效：applied_block、version、all_ack |
 | abort | engine_token | 丢弃草稿，无副作用 |
 | coeff | — | 当前系数版本与 last-good |
@@ -213,6 +213,7 @@ v4 在 5 之后追加 6 post_fir）排列，每个 kind 至多一次；这是规
 
 ### B.1.1 字段形状
 
+- `plan_abi_max`：`status` 的加法字段，整数，当前 rt-host 可解码的最高 plan ABI（ABI v4 `post_fir` 为 4）；旧 rt-host 不报该字段（视为只支持 v3）。daemon 在 prepare 转发前读取它：本地可读且解码为 v4 的方案只有在 `plan_abi_max >= 4` 时才转发；缺失/不足/status 不可得均 fail-closed（409 `plan_abi_unsupported`，不发送 prepare），v3 方案不受影响。
 - `wired`：已实现 op 的名字数组，例如 `["status","mute"]`。
 - `not_wired`：对象数组 `{"op": "...", "reason": "..."}`，reason 不得为空。
 - `reasons`：`status` 的附加字段；凡是当前没有数据来源的字段（值为 null）必须在这里给出原因，禁止编造数值。

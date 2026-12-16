@@ -22,6 +22,9 @@ pub const MAGIC: [u8; 8] = *b"KHAENPLN";
 pub const ABI_VERSION: u16 = 3;
 /// ABI v4：新增矩阵后 per-lane FIR（`PostFir` 区段）；无 post_fir 时仍编码 v3。
 pub const ABI_VERSION_V4: u16 = 4;
+/// 当前引擎能解码的最高 plan ABI（rt-host 在控制 status 里用 `plan_abi_max` 上报此值；
+/// daemon 在 prepare 前据此拒绝旧 rt-host 收不了的 v4 方案）。
+pub const PLAN_ABI_MAX: u16 = ABI_VERSION_V4;
 /// graph_id 的域分隔串。
 pub const GRAPH_ID_DOMAIN: &[u8] = b"khaen-plan/v3";
 /// ABI v4 的 graph_id 域分隔串（v3 与 v4 的 graph_id 域不同，避免同字节不同语义的混用）。

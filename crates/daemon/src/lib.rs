@@ -115,6 +115,8 @@ pub mod mute_audit;
 /// 看门狗在**方案重推完成**（`plan_watch.in_sync`）且安全门放行之后才解除静音，
 /// 设备缺失/安全故障时保持 fail-closed 并如实写 `/api/status.mute_restore`。
 pub mod mute_restore;
+/// T403b / ABI v4 版本门：prepare 前检查 rt-host 的 `plan_abi_max`（旧 rt-host fail-closed 不接 v4）。
+pub mod plan_abi;
 /// M4 方案 REST（T55）：POST /api/plan/upload、GET /api/plan/history。
 pub mod plan_api;
 /// 方案库（T55）：上传内容寻址存储 + 已 prepare/commit 方案元数据与生效历史。
@@ -1582,6 +1584,16 @@ async fn prepare(
             }
             Err(err) => error_response(err),
         };
+    }
+    if let Err(reason) = crate::plan_abi::ensure_plan_abi_supported(&state, &plan_path) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": crate::plan_abi::PLAN_ABI_UNSUPPORTED,
+                "message": reason,
+            })),
+        );
     }
     let reply = forward(
         &state,

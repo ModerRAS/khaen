@@ -24,6 +24,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use khaen_core::plan::PLAN_ABI_MAX;
 use khaen_core::rt::{BLOCK_SIZES, SAMPLE_RATES_HZ};
 use khaen_core::sha256::sha256;
 use khaen_host::admission::{admit, AdmissionLimits};
@@ -1349,6 +1350,7 @@ impl ControlCore {
             return json!({
                 "ok": true,
                 "protocol_version": PROTOCOL_VERSION,
+                "plan_abi_max": PLAN_ABI_MAX,
                 "runtime_state": "starting",
                 "graph_id": Value::Null,
                 "epoch": Value::Null,
@@ -1463,6 +1465,7 @@ impl ControlCore {
         json!({
             "ok": true,
             "protocol_version": PROTOCOL_VERSION,
+                "plan_abi_max": PLAN_ABI_MAX,
             "runtime_state": status.state.as_str(),
             "graph_id": graph.graph_id,
             "epoch": graph.epoch,

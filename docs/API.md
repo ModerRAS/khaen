@@ -20,6 +20,7 @@
 | `not_found` | 404 | 资源/端点不存在 |
 | `engine_token_invalid` / `no_base_plan` / `no_history` / `busy` | 409 | 两阶段/历史/并发冲突 |
 | `admission_rejected` | 409 | 方案准入拒绝 |
+| `plan_abi_unsupported` | 409 | plan 需要 ABI v4（`post_fir`），但当前 rt-host 不支持（旧 rt-host 无 `plan_abi_max`/值 < 4，或控制 status 不可得）；daemon 在转发 prepare 前拒绝，当前方案不变（T403b 版本门） |
 | `model_structure_mismatch` | 409 | 请求的方案需要通道模型里不存在的 DAC 行（audio-profile commit 拒绝，且**不写任何东西**） |
 | `unsupported` | 501 | op 存在但未实现（不假成功） |
 | `not_wired` | 503 | 后端能力未接线（不假成功） |
@@ -102,7 +103,7 @@
 | 方法 | 路径 | 请求 | 说明 |
 |---|---|---|---|
 | POST | `/api/mute` | `{mute:bool}`（旧名 `muted` 作为别名接受） | 静音立即生效，响应带真实回执（mute/muted 均回传）+ `persisted` / `persist_reason`（用户意图是否写进 `model.json`；见 §14）+ `latch_cleared`（T47：这次解除静音顺带清掉的陈旧安全锁存说明；null = 没清）。解除静音要先过设备健康门：不健康 → **409 `E_MUTE_BLOCKED_BY_DEVICE`** 且不发请求（§4.2） |
-| POST | `/api/prepare` | `{plan_path, plan_sha256}`（**必填**，缺省视为 400） | 方案草稿 -> `{ok, engine_token, graph_id, action, budget}` |
+| POST | `/api/prepare` | `{plan_path, plan_sha256}`（**必填**，缺省视为 400） | 方案草稿 -> `{ok, engine_token, graph_id, action, budget}`；v4 方案在旧 rt-host 上 409 `plan_abi_unsupported`（不转发 prepare，当前方案不变） |
 | POST | `/api/commit` | `{engine_token}` | 生效 -> `{ok, version, graph_id, applied_block}` |
 | POST | `/api/abort` | `{engine_token}` | 丢弃草稿 -> `{ok, aborted}` |
 | POST | `/api/surface` | `{surface:"volume"|"routing"|"layout", data:{...}}` | 语义界面第一阶段（返回 engine_token）；mode/format 分别走各自字段见下 |

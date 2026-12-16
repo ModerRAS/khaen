@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 use support::host_link_fake::{
     rt_status_document, DownTransport, FakeTransport, LoopbackAction, LoopbackServer,
 };
+use support::plan_fixture::{identity_plan, post_fir_identity_plan, TempPlan};
 use support::{TempStateDir, TestServer};
 
 /// 断言 /api 响应带既有契约头（M1 语义不因转发而改变）。
@@ -647,4 +648,97 @@ async fn forwarded_ops_still_require_session_and_csrf() {
     let response = support::request_json(&server, "POST", "/api/mute", r#"{"mute":true}"#).await;
     assert_eq!(response.status, 200);
     assert_eq!(fake.call_count(), before + 1);
+}
+
+// ---------------------------------------------------------------------------
+// T403b / ABI v4 版本门：旧 rt-host 不得收到 v4 prepare（fail-closed；当前方案保持不变）
+// ---------------------------------------------------------------------------
+
+/// 旧 rt-host 的 status 不报 `plan_abi_max`：v4 prepare 必须在 daemon 侧被拒，不转发。
+#[tokio::test(flavor = "current_thread")]
+async fn prepare_v4_plan_is_rejected_when_rt_host_has_no_plan_abi_capability() {
+    let mut old_status = rt_status_document();
+    old_status
+        .as_object_mut()
+        .expect("status fixture object")
+        .remove("plan_abi_max");
+    let fake = FakeTransport::with_rt_status(old_status);
+    let server = support::spawn_with_link(support::injected_link(Arc::clone(&fake)), None).await;
+    let plan = TempPlan::new("v4-old-rt-host", &post_fir_identity_plan(4).encode());
+    let body = json!({"plan_path": plan.path(), "plan_sha256": plan.sha256()});
+    let response = support::request_json(&server, "POST", "/api/prepare", &body.to_string()).await;
+    assert_eq!(response.status, 409, "{}", response.body_text());
+    let body = response.json();
+    assert_eq!(body["ok"], json!(false));
+    assert_eq!(body["error"], json!("plan_abi_unsupported"));
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("plan_abi_max") && message.contains("v4")),
+        "{body}"
+    );
+    assert_eq!(
+        fake.op_count("prepare"),
+        0,
+        "旧 rt-host 不得收到 v4 prepare；调用: {:?}",
+        fake.calls()
+    );
+    assert_eq!(
+        fake.op_count("status"),
+        1,
+        "版本门的只读 status 调用: {:?}",
+        fake.calls()
+    );
+}
+
+/// 新 rt-host 报 `plan_abi_max=4`：v4 prepare 正常转发，且先读 status 再转发 prepare。
+#[tokio::test(flavor = "current_thread")]
+async fn prepare_v4_plan_is_forwarded_when_rt_host_reports_plan_abi_4() {
+    let fake = FakeTransport::with_rt_status(rt_status_document());
+    let server = support::spawn_with_link(support::injected_link(Arc::clone(&fake)), None).await;
+    let plan = TempPlan::new("v4-new-rt-host", &post_fir_identity_plan(4).encode());
+    let body = json!({"plan_path": plan.path(), "plan_sha256": plan.sha256()});
+    let response = support::request_json(&server, "POST", "/api/prepare", &body.to_string()).await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    assert_eq!(response.json()["engine_token"], json!("0123456789abcdef"));
+    assert_eq!(fake.op_count("prepare"), 1);
+    let calls = fake.calls();
+    let ops: Vec<&str> = calls
+        .iter()
+        .map(|call| call["op"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        ops,
+        vec!["status", "prepare"],
+        "版本门必须先读 status 再转发: {:?}",
+        calls
+    );
+    assert_eq!(calls[1]["plan_path"], json!(plan.path()));
+}
+
+/// v3 方案不走版本门：旧 rt-host 仍直接收到 prepare（不额外发 status，旧行为不变）。
+#[tokio::test(flavor = "current_thread")]
+async fn prepare_v3_plan_still_forwards_to_old_rt_host_without_plan_abi_capability() {
+    let mut old_status = rt_status_document();
+    old_status
+        .as_object_mut()
+        .expect("status fixture object")
+        .remove("plan_abi_max");
+    let fake = FakeTransport::with_rt_status(old_status);
+    let server = support::spawn_with_link(support::injected_link(Arc::clone(&fake)), None).await;
+    let plan = TempPlan::new("v3-old-rt-host", &identity_plan().encode());
+    let body = json!({"plan_path": plan.path(), "plan_sha256": plan.sha256()});
+    let response = support::request_json(&server, "POST", "/api/prepare", &body.to_string()).await;
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    assert_eq!(response.json()["engine_token"], json!("0123456789abcdef"));
+    let calls = fake.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| call["op"].as_str().unwrap_or(""))
+            .collect::<Vec<_>>(),
+        vec!["prepare"],
+        "v3 不需要能力检查: {:?}",
+        calls
+    );
 }

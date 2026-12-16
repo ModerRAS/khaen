@@ -2056,6 +2056,17 @@ async fn control_prepare_plan(
             .prepare_json(plan_path, plan_sha256)
             .map_err(|error| error_response(error).into_response());
     }
+    if let Err(reason) = crate::plan_abi::ensure_plan_abi_supported(state, plan_path) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": crate::plan_abi::PLAN_ABI_UNSUPPORTED,
+                "message": reason,
+            })),
+        )
+            .into_response());
+    }
     let reply = crate::forward(
         state,
         json!({ "op": "prepare", "plan_path": plan_path, "plan_sha256": plan_sha256 }),

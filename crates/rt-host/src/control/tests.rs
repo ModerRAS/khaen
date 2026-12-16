@@ -277,6 +277,12 @@ fn status_reports_snapshot_fields_capabilities_and_age() {
         response["protocol_version"],
         json!(khaen_host::control::PROTOCOL_VERSION)
     );
+    // T403b：控制面能力——运行中的 rt-host 能解码的最高 plan ABI（daemon 用它做 v4 版本门）。
+    assert_eq!(
+        response["plan_abi_max"],
+        json!(khaen_core::plan::PLAN_ABI_MAX),
+        "{response}"
+    );
     assert_eq!(response["runtime_state"], json!("running"));
     assert_eq!(response["blocks"], json!(0));
     assert_eq!(response["mute"], json!(false));
