@@ -1889,9 +1889,7 @@ mod tests {
     #[test]
     #[ignore = "性能证据：设置 KHAEN_T404_PLAN 并 --release --nocapture"]
     fn bench_real_plan_matrix_share() {
-        use crate::admission::AdmissionLimits;
         use crate::engine::{EngineConfig, Processor};
-        use crate::graph::PlanGraph;
         use khaen_core::plan::Plan;
 
         let path = std::env::var("KHAEN_T404_PLAN")
@@ -1914,8 +1912,8 @@ mod tests {
             input_channels: in_channels,
             output_channels: out_channels,
         };
-        let mut graph = PlanGraph::compile(&plan, &cfg, &AdmissionLimits::default())
-            .expect("compile real plan graph");
+        let mut graph =
+            crate::graph::compile_test_graph(&plan, &cfg).expect("compile real plan graph");
         let mut stage = MatrixStage::compile(matrix, cols, rows, frames).expect("compile matrix");
         let mut planar_in = vec![0.0f32; cols * frames];
         let mut planar_out = vec![0.0f32; rows * frames];

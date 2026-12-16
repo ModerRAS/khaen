@@ -682,6 +682,19 @@ impl Processor for PlanGraph {
     }
 }
 
+/// 测试专用：按默认准入限制编译图。
+///
+/// 放在 `graph/mod.rs` 是因为本模块已被 `rt-check` 的 `[allow-dep]` 评审登记为
+/// 控制面构造入口（`PlanGraph::compile`）；`graph/matrix.rs` 的 RT 模块本身不得
+/// 直接 `use crate::admission`，测试也不行（避免依赖方向门禁被测试代码绕过）。
+#[cfg(test)]
+pub(crate) fn compile_test_graph(
+    plan: &Plan,
+    config: &EngineConfig,
+) -> Result<PlanGraph, CompileError> {
+    PlanGraph::compile(plan, config, &AdmissionLimits::default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
