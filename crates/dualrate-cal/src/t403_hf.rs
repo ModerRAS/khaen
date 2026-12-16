@@ -23,6 +23,8 @@ use crate::model::{
 };
 use khaen_designer::t403::{design_t403, find_peak, T403Design, T403Spec, TargetPoint};
 
+pub use khaen_designer::t403::PhasePolicy;
+
 /// T403 HF 支路质量档（低/标准/高；只改变 500 Hz–20 kHz FIR 抽头数，不是系统延迟）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum T403QualityProfile {

@@ -35,7 +35,7 @@ use khaen_dualrate_cal::model::{
 use khaen_dualrate_cal::plot::{line_plot_svg, write_svg, PlotOptions, Series};
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
 use khaen_dualrate_cal::t403_hf::{
-    design_t403_hf, robust_hf_target_points, T403HfOptions, T403QualityProfile,
+    design_t403_hf, robust_hf_target_points, PhasePolicy, T403HfOptions, T403QualityProfile,
 };
 use khaen_dualrate_cal::verify::lr4_report;
 
@@ -58,6 +58,9 @@ struct Args {
     hf_t403_profile: T403QualityProfile,
     hf_t403_band_lo: Option<f64>,
     hf_t403_low_cap_db: Option<f64>,
+    hf_t403_budget: bool,
+    hf_t403_budget_frac: f64,
+    hf_t403_budget_frac_lo: f64,
 }
 
 fn parse_args() -> Result<Args> {
@@ -79,6 +82,9 @@ fn parse_args() -> Result<Args> {
         hf_t403_profile: T403QualityProfile::High,
         hf_t403_band_lo: None,
         hf_t403_low_cap_db: None,
+        hf_t403_budget: false,
+        hf_t403_budget_frac: 0.5,
+        hf_t403_budget_frac_lo: 0.1,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -163,8 +169,34 @@ fn parse_args() -> Result<Args> {
                 }
                 a.hf_t403_low_cap_db = Some(v);
             }
+            "--hf-t403-phase" => {
+                a.hf_t403 = true;
+                match next(&mut i)?.as_str() {
+                    "zero" => a.hf_t403_budget = false,
+                    "budget" => a.hf_t403_budget = true,
+                    other => bail!("未知 --hf-t403-phase {other}（支持 zero|budget）"),
+                }
+            }
+            "--hf-t403-budget-frac" => {
+                a.hf_t403 = true;
+                a.hf_t403_budget = true;
+                let v: f64 = next(&mut i)?.parse()?;
+                if !(v.is_finite() && (0.0..=1.0).contains(&v)) {
+                    bail!("--hf-t403-budget-frac 必须在 0..=1");
+                }
+                a.hf_t403_budget_frac = v;
+            }
+            "--hf-t403-budget-frac-lo" => {
+                a.hf_t403 = true;
+                a.hf_t403_budget = true;
+                let v: f64 = next(&mut i)?.parse()?;
+                if !(v.is_finite() && (0.0..=1.0).contains(&v)) {
+                    bail!("--hf-t403-budget-frac-lo 必须在 0..=1");
+                }
+                a.hf_t403_budget_frac_lo = v;
+            }
             "-h" | "--help" => {
-                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 0,1,2,3,4,5,6] [--block-size N] [--hf-t403] [--hf-t403-profile low|standard|high] [--hf-t403-multi] [--hf-t403-multi-align] [--hf-t403-robust] [--hf-t403-band-lo Hz] [--hf-t403-low-cap-db dB]");
+                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 0,1,2,3,4,5,6] [--block-size N] [--hf-t403] [--hf-t403-profile low|standard|high] [--hf-t403-multi] [--hf-t403-multi-align] [--hf-t403-robust] [--hf-t403-band-lo Hz] [--hf-t403-low-cap-db dB] [--hf-t403-phase zero|budget] [--hf-t403-budget-frac F] [--hf-t403-budget-frac-lo F]");
                 std::process::exit(0);
             }
             other => bail!("未知参数 {other}"),
@@ -422,6 +454,12 @@ fn main() -> Result<()> {
             t403_opts.lane_targets = lane_targets;
             t403_opts.lane_scales = lane_scales;
         }
+        if args.hf_t403_budget {
+            t403_opts.spec.phase_policy = PhasePolicy::Budget {
+                frac: args.hf_t403_budget_frac,
+                frac_lo: Some(args.hf_t403_budget_frac_lo),
+            };
+        }
         let designed =
             design_t403_hf(&plants, &cfg, &xover, &t403_opts).context("T403 HF 支路设计失败")?;
         let t403_ms = t_t403.elapsed().as_secs_f64() * 1000.0;
@@ -487,8 +525,16 @@ fn main() -> Result<()> {
             }
             None => format!("支路 D={d_min}..{d_max} 样本"),
         };
+        let t403_phase_text = if args.hf_t403_budget {
+            format!(
+                "预算相位 frac={:.2}/frac_lo={:.2}",
+                args.hf_t403_budget_frac, args.hf_t403_budget_frac_lo
+            )
+        } else {
+            "零相位".to_string()
+        };
         t403_note = Some(format!(
-            "T403 HF 支路（实验，{t403_profile} 质量档）：{lanes} 只卫星，{}，{:.0} Hz–{:.0} Hz / {t403_taps} taps 混合相位，{t403_delay_text}，最大相位门误差 {max_phase:.2}°；全系统四频带复数误差 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB；500–16k 复误差 {:.2} dB。plan 仍 ABI v3、post_fir=None。T403 设计耗时 {t403_ms:.0} ms。注意：质量档只改变抽头数，不是系统延迟档（D-61）；独立支路实验的 5/10/20 ms D 不等价于系统延迟。这是{}、平直分支目标的实验接线，不等价于多位置联合 HF；生产不要用此档替代联合解。",
+            "T403 HF 支路（实验，{t403_profile} 质量档）：{lanes} 只卫星，{}，{:.0} Hz–{:.0} Hz / {t403_taps} taps 混合相位，{t403_phase_text}，{t403_delay_text}，最大相位门误差 {max_phase:.2}°；全系统四频带复数误差 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB；500–16k 复误差 {:.2} dB。plan 仍 ABI v3、post_fir=None。T403 设计耗时 {t403_ms:.0} ms。注意：质量档只改变抽头数，不是系统延迟档（D-61）；独立支路实验的 5/10/20 ms D 不等价于系统延迟。这是{}、平直分支目标的实验接线，不等价于多位置联合 HF；生产不要用此档替代联合解。",
             if args.hf_t403_robust {
                 "全位置功率平均理想滤波器（参考位相位），目标 = T_full − LF 贡献"
             } else if args.hf_t403_multi_align {
