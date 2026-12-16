@@ -428,9 +428,10 @@ impl ContentWorker {
                 // Keep spinning for a normal inter-block gap; after that park until the main
                 // thread unparks it for the next block, so an idle/muted stream burns no CPU.
                 // After publishing `parked == 1` the worker rechecks `go` before parking; main
-                // publishes `go` then reads `parked` and unparks when it sees 1. Whichever store
-                // lands last, either the worker sees `go` or main sees `parked`, so no wakeup is
-                // lost (and a redundant unpark token is harmless).
+                // publishes `go` then reads `parked` and unparks when it sees 1. Both sides use
+                // SeqCst store-load pairs (Dekker): at least one side must observe the other's
+                // flag, so no wakeup is lost on x86 store buffers or weaker memory models. A
+                // redundant unpark token is harmless.
                 let mut spin_left = 0usize;
                 loop {
                     if shared.stop.load(Ordering::Acquire) != 0 {
@@ -468,11 +469,11 @@ impl ContentWorker {
                         spin_left -= 1;
                         std::hint::spin_loop();
                     } else {
-                        shared.parked.store(1, Ordering::Release);
+                        shared.parked.store(1, Ordering::SeqCst);
                         if shared.stop.load(Ordering::Acquire) != 0 {
                             break;
                         }
-                        if shared.go.load(Ordering::Acquire) == seq {
+                        if shared.go.load(Ordering::SeqCst) == seq {
                             shared.parked.store(0, Ordering::Release);
                             continue;
                         }
@@ -492,7 +493,7 @@ impl ContentWorker {
         }
         if let Some(cpu) = worker_cpu {
             if shared.pin_status.load(Ordering::Acquire) != 1 {
-                shared.stop.store(1, Ordering::Release);
+                shared.stop.store(1, Ordering::SeqCst);
                 worker_thread.unpark();
                 let _ = handle.join();
                 return Err(CompileError::ContentWorkerSpawn(format!(
@@ -531,8 +532,9 @@ impl ContentWorker {
         shared.stride.store(stride, Ordering::Relaxed);
         shared.frames.store(frames, Ordering::Relaxed);
         let seq = self.next_seq;
-        shared.go.store(seq, Ordering::Release);
-        if shared.parked.load(Ordering::Acquire) == 1 {
+        // SeqCst pairs with the worker's parked.store(SeqCst)/go.load(SeqCst) recheck.
+        shared.go.store(seq, Ordering::SeqCst);
+        if shared.parked.load(Ordering::SeqCst) == 1 {
             self.worker_thread.unpark();
         }
         self.stage
@@ -566,7 +568,7 @@ impl ContentWorker {
 
 impl Drop for ContentWorker {
     fn drop(&mut self) {
-        self.shared.stop.store(1, Ordering::Release);
+        self.shared.stop.store(1, Ordering::SeqCst);
         self.worker_thread.unpark();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
