@@ -940,6 +940,41 @@ mod tests {
         }
     }
 
+    /// T404：显式绑核失败必须 fail-closed，并且已启动的 worker 要能被 stop+unpark 立刻回收
+    /// （不能卡在 park 上导致编译/换图挂死）。用不存在的 CPU 号强制 `pin_current_thread_to_cpu` 失败。
+    #[test]
+    fn content_worker_invalid_pin_fails_closed() {
+        let plan = worker_test_plan();
+        let cfg = EngineConfig {
+            block_frames: 128,
+            sample_rate: 48_000,
+            input_channels: 1,
+            output_channels: 2,
+        };
+        let limits = AdmissionLimits::default();
+        let started = std::time::Instant::now();
+        let result = PlanGraph::compile_with_kernel_and_workers(
+            &plan,
+            &cfg,
+            &limits,
+            KernelChoice::Scalar,
+            1,
+            Some(u32::MAX),
+        );
+        let error = match result {
+            Ok(_) => panic!("worker pin failure must fail the compile closed"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, CompileError::ContentWorkerSpawn(ref message) if message.contains("could not be pinned")),
+            "unexpected compile error: {error:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "pin-failure teardown must wake a parked worker promptly"
+        );
+    }
+
     /// T404 原型：真实 plan 的整图单线程 vs 1 个 content worker（含 dispatch/归并）。
     /// 运行：`KHAEN_T404_PLAN=<plan> cargo test -p khaen-host --release --offline --lib -- --ignored --nocapture bench_real_plan_with_content_worker`
     #[test]

@@ -137,7 +137,7 @@ daemon 进程是设备生命周期状态机的**唯一 owner**（`Absent → Enu
 | `KHAEN_CAL` | rt-host | 进程内校准播放/采集开关；`off/0` 关闭 | 开 |
 | `KHAEN_START_MUTED` | rt-host | 启动后立即请求应用软件静音（`1/true/on`）；`0/false/off` 才允许启动即输出 | `1`（安全默认） |
 | `KHAEN_BUFFER_PERIODS` | rt-host | ALSA 缓冲 period 数（2..=8）：`buffer_frames = periods × block_frames`；2 = 双缓冲低延迟档，设备接受度需实测（以 hw_params 回读为准，不接受则 fail-closed） | `4` |
-| `KHAEN_CONTENT_WORKERS` | rt-host | **实验**：content 段 HF FIR 的 worker 线程数；只有 `1` 启用，其他/非法值 → 0（单线程）。默认关；开启前需确认 worker 绑到空闲计算核、换图/停止不在 RT 线程 join。N150 未验收 | `0`（单线程） |
+| `KHAEN_CONTENT_WORKERS` | rt-host | **实验**：content 段 HF FIR 的 worker 线程数；只有 `1` 启用，其他/非法值 → 0（单线程）。默认关。worker 每块后短自旋约 0.5 ms 即 park（连续流也如此），下一块由主线程 unpark；无块调用时 500 ms 实测进程 CPU 增量 0.000 ms（打印 0.00%）。Windows host 整图实测仍 1.68–1.82×、逐位相同；N150、同核 PTP/IRQ 影响未验收。换图/停止在控制路径 join | `0`（单线程） |
 | `KHAEN_CONTENT_WORKER_CPU` | rt-host | **实验**：workers=1 时 worker 绑定的 CPU（`sched_setaffinity`）；缺省/空 = 2（与 PTP 同核，影响未测）；非法值 → 关闭 workers；绑核失败 → 编译失败（不静默未绑运行） | `2` |
 | `KHAEN_JITTER_FRAMES` | rt-host | 自适应输入缓冲初始目标/固定模式延迟（媒体帧；0 = 不预填） | `192`（4 ms @48k） |
 | `KHAEN_JITTER_MIN_FRAMES` | rt-host | 自适应目标**下限**（媒体帧）：目标不会被下调到该值以下，初始目标低于它会被夹到它；0 = 不设（按一块）；合法 0 或 `block_frames..=1536`，实际还会被该流环上限 `max_frames` 夹取（见状态 `input_buffers`） | `0` |

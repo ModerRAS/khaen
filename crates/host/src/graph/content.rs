@@ -12,6 +12,11 @@ use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
+/// 空闲退避前的短暂自旋轮数（本机约 0.4 ms）。足够覆盖主线程发布/唤醒的抖动，但远短于
+/// 48 kHz / 128 帧（2.67 ms）与 / 256 帧（5.33 ms）的块间隔：连续流中 worker 每块完成后
+/// 也会 park，把 CPU 让给同核的 PTP；下一块由主线程 unpark。
+const IDLE_SPIN_ITERS: usize = 30_000;
+
 /// 单 lane 的映射方式（编译期固定）。
 #[derive(Debug)]
 enum LaneMap {
@@ -310,6 +315,8 @@ struct WorkerShared {
     ready: AtomicU32,
     /// 0 = not requested, 1 = pinned, -1 = pin failed. Parent fails closed on -1.
     pin_status: AtomicI32,
+    /// Worker publishes 1 before entering `park` and clears it when it starts a block.
+    parked: AtomicU32,
     input: AtomicUsize,
     out: AtomicUsize,
     stride: AtomicUsize,
@@ -327,6 +334,7 @@ pub(crate) struct ContentWorker {
     stage: ContentStage,
     shared: Box<WorkerShared>,
     handle: Option<JoinHandle<()>>,
+    worker_thread: std::thread::Thread,
     main_range: std::ops::Range<usize>,
     worker_range: std::ops::Range<usize>,
     next_seq: u64,
@@ -391,6 +399,7 @@ impl ContentWorker {
             stop: AtomicU32::new(0),
             ready: AtomicU32::new(0),
             pin_status: AtomicI32::new(0),
+            parked: AtomicU32::new(0),
             input: AtomicUsize::new(0),
             out: AtomicUsize::new(0),
             stride: AtomicUsize::new(0),
@@ -416,11 +425,19 @@ impl ContentWorker {
                 }
                 shared.ready.store(1, Ordering::Release);
                 let mut seq = 1u64;
+                // Keep spinning for a normal inter-block gap; after that park until the main
+                // thread unparks it for the next block, so an idle/muted stream burns no CPU.
+                // After publishing `parked == 1` the worker rechecks `go` before parking; main
+                // publishes `go` then reads `parked` and unparks when it sees 1. Whichever store
+                // lands last, either the worker sees `go` or main sees `parked`, so no wakeup is
+                // lost (and a redundant unpark token is harmless).
+                let mut spin_left = 0usize;
                 loop {
                     if shared.stop.load(Ordering::Acquire) != 0 {
                         break;
                     }
                     if shared.go.load(Ordering::Acquire) == seq {
+                        shared.parked.store(0, Ordering::Release);
                         let input_ptr = shared.input.load(Ordering::Relaxed) as *const f32;
                         let out_ptr = shared.out.load(Ordering::Relaxed) as *mut f32;
                         let stride = shared.stride.load(Ordering::Relaxed);
@@ -442,18 +459,31 @@ impl ContentWorker {
                             frames,
                         );
                         shared.done.store(seq, Ordering::Release);
+                        spin_left = IDLE_SPIN_ITERS;
                         seq = seq.wrapping_add(1);
                         if seq == 0 {
                             seq = 1;
                         }
-                    } else {
+                    } else if spin_left > 0 {
+                        spin_left -= 1;
                         std::hint::spin_loop();
+                    } else {
+                        shared.parked.store(1, Ordering::Release);
+                        if shared.stop.load(Ordering::Acquire) != 0 {
+                            break;
+                        }
+                        if shared.go.load(Ordering::Acquire) == seq {
+                            shared.parked.store(0, Ordering::Release);
+                            continue;
+                        }
+                        std::thread::park();
                     }
                 }
             })
             .map_err(|error| {
                 CompileError::ContentWorkerSpawn(format!("content worker spawn failed: {error}"))
             })?;
+        let worker_thread = handle.thread().clone();
         // Control-path handshake: wait until the worker has completed (or skipped) affinity
         // setup. This is not on the RT path. If an explicit pin was requested and failed, join
         // the worker and fail the compile instead of silently running unpinned.
@@ -463,6 +493,7 @@ impl ContentWorker {
         if let Some(cpu) = worker_cpu {
             if shared.pin_status.load(Ordering::Acquire) != 1 {
                 shared.stop.store(1, Ordering::Release);
+                worker_thread.unpark();
                 let _ = handle.join();
                 return Err(CompileError::ContentWorkerSpawn(format!(
                     "content worker could not be pinned to CPU {cpu}; refusing to run unpinned"
@@ -473,6 +504,7 @@ impl ContentWorker {
             stage: ContentStage::compile(section, in_channels, lanes)?,
             shared,
             handle: Some(handle),
+            worker_thread,
             main_range: 0..split,
             worker_range,
             next_seq: 1,
@@ -500,6 +532,9 @@ impl ContentWorker {
         shared.frames.store(frames, Ordering::Relaxed);
         let seq = self.next_seq;
         shared.go.store(seq, Ordering::Release);
+        if shared.parked.load(Ordering::Acquire) == 1 {
+            self.worker_thread.unpark();
+        }
         self.stage
             .process_lane_range(self.main_range.clone(), input, output, stride, frames);
         while shared.done.load(Ordering::Acquire) != seq {
@@ -521,11 +556,18 @@ impl ContentWorker {
     pub(crate) fn split(&self) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
         (self.main_range.clone(), self.worker_range.clone())
     }
+
+    /// 测试/bench 诊断：worker 当前是否停在空闲 park 状态。
+    #[cfg(test)]
+    pub(crate) fn is_parked(&self) -> bool {
+        self.shared.parked.load(Ordering::Acquire) == 1
+    }
 }
 
 impl Drop for ContentWorker {
     fn drop(&mut self) {
         self.shared.stop.store(1, Ordering::Release);
+        self.worker_thread.unpark();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -843,5 +885,236 @@ mod tests {
             bit_equal,
             "atomic handshake + merge output must match single-thread bit-exactly"
         );
+    }
+    #[cfg(windows)]
+    fn process_cpu_seconds() -> f64 {
+        #[repr(C)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn GetProcessTimes(
+                process: *mut core::ffi::c_void,
+                creation: *mut FileTime,
+                exit: *mut FileTime,
+                kernel: *mut FileTime,
+                user: *mut FileTime,
+            ) -> i32;
+        }
+        let mut creation = FileTime { low: 0, high: 0 };
+        let mut exit = FileTime { low: 0, high: 0 };
+        let mut kernel = FileTime { low: 0, high: 0 };
+        let mut user = FileTime { low: 0, high: 0 };
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        assert_ne!(ok, 0, "GetProcessTimes failed");
+        fn ticks(time: FileTime) -> u64 {
+            (u64::from(time.high) << 32) | u64::from(time.low)
+        }
+        (ticks(kernel) + ticks(user)) as f64 * 1e-7
+    }
+
+    /// T404：worker 空闲退避（短自旋 → park/unpark）与恢复延迟、连续流逐位一致。
+    /// 运行：`KHAEN_T404_PLAN=<plan> cargo test -p khaen-host --release --offline --lib -- --test-threads=1 --ignored --nocapture bench_content_worker_idle_backoff`
+    /// （CPU 断言使用进程级计数，必须单测试串行跑，避免同进程其它测试线程干扰。）
+    #[test]
+    #[ignore = "性能证据：设置 KHAEN_T404_PLAN 并 --release --nocapture"]
+    fn bench_content_worker_idle_backoff() {
+        let path = std::env::var("KHAEN_T404_PLAN")
+            .expect("set KHAEN_T404_PLAN to a real plan file (e.g. demo-412-b128/dualrate.plan)");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        let plan = Plan::decode(&bytes).expect("decode plan");
+        let frames = plan.block_size as usize;
+        let content = plan.content.as_ref().expect("plan has content");
+        let in_channels = content.in_channels as usize;
+        let lanes = content.out_lanes as usize;
+        let mut stage_single = compile_content(&plan);
+        let mut worker =
+            ContentWorker::spawn(plan.content.as_ref(), in_channels, lanes, frames, None)
+                .expect("spawn worker")
+                .expect("plan must contain FIR folds for ContentWorker");
+        let split = worker.split();
+        let mut input = vec![0.0f32; in_channels * frames];
+        for (i, v) in input.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.013).sin() * 0.1;
+        }
+        let mut out_single = vec![0.0f32; lanes * frames];
+        let mut out_worker = vec![0.0f32; lanes * frames];
+        let warmup = 100usize;
+        let blocks = 800usize;
+        for _ in 0..warmup {
+            stage_single.process(&input, &mut out_single, frames, frames);
+            worker.process(&input, &mut out_worker, frames, frames);
+        }
+        let mut block_times = Vec::with_capacity(blocks);
+        for _ in 0..blocks {
+            stage_single.process(&input, &mut out_single, frames, frames);
+            let start = std::time::Instant::now();
+            worker.process(&input, &mut out_worker, frames, frames);
+            block_times.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        // 连续流结束后，worker 应在一个短自旋窗口内进入 park；此后静止等待不再烧 CPU。
+        let wait_start = std::time::Instant::now();
+        while !worker.is_parked() {
+            assert!(
+                wait_start.elapsed() < std::time::Duration::from_secs(1),
+                "worker did not reach parked state after idle spin window"
+            );
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        let idle_spin_ms = wait_start.elapsed().as_secs_f64() * 1e3;
+        #[cfg(windows)]
+        let cpu_before = process_cpu_seconds();
+        let idle_start = std::time::Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let idle_wall_ms = idle_start.elapsed().as_secs_f64() * 1e3;
+        #[cfg(windows)]
+        let idle_cpu_ms = (process_cpu_seconds() - cpu_before) * 1e3;
+        let still_parked = worker.is_parked();
+        // 从 park 状态恢复：主线程发布下一块时 unpark，测量该块端到端时间。
+        let mut resume_times = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let wait_start = std::time::Instant::now();
+            while !worker.is_parked() {
+                assert!(
+                    wait_start.elapsed() < std::time::Duration::from_secs(1),
+                    "worker did not re-enter parked state"
+                );
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+            stage_single.process(&input, &mut out_single, frames, frames);
+            let start = std::time::Instant::now();
+            worker.process(&input, &mut out_worker, frames, frames);
+            resume_times.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        let bit_equal = out_single == out_worker;
+        block_times.sort_by(f64::total_cmp);
+        resume_times.sort_by(f64::total_cmp);
+        let p50 = block_times[blocks / 2];
+        let p90 = block_times[blocks * 9 / 10];
+        let resume_p50 = resume_times[resume_times.len() / 2];
+        let resume_p90 = resume_times[resume_times.len() * 9 / 10];
+        println!(
+            "content worker idle backoff {path}: frames={frames} lanes={lanes} split={split:?} spin_window_ms={idle_spin_ms:.2} still_parked={still_parked} idle_wall_ms={idle_wall_ms:.1} block_p50={p50:.2}us block_p90={p90:.2}us resume_p50={resume_p50:.2}us resume_p90={resume_p90:.2}us bit_equal={bit_equal}"
+        );
+        #[cfg(windows)]
+        println!(
+            "content worker idle CPU: wall_ms={idle_wall_ms:.1} cpu_ms={idle_cpu_ms:.3} cpu_pct={:.2}",
+            idle_cpu_ms / idle_wall_ms * 100.0
+        );
+        #[cfg(not(windows))]
+        let _ = idle_wall_ms;
+        assert!(still_parked, "worker must stay parked during idle");
+        assert!(
+            bit_equal,
+            "worker output must match single-thread bit-exactly"
+        );
+        #[cfg(windows)]
+        assert!(
+            idle_cpu_ms / idle_wall_ms < 0.10,
+            "idle worker must not burn a CPU core"
+        );
+    }
+
+    /// T404：模拟实时块间隔（128 帧约 2.67 ms、256 帧约 5.33 ms）下，每块间隙 worker 应 park，
+    /// 主线程唤醒后恢复并保持逐位一致；同时看进程 CPU 不再被 worker 占满。
+    /// 运行：`KHAEN_T404_PLAN=<plan> cargo test -p khaen-host --release --offline --lib -- --test-threads=1 --ignored --nocapture bench_content_worker_park_resume_paced`
+    #[test]
+    #[ignore = "性能证据：设置 KHAEN_T404_PLAN 并 --release --nocapture"]
+    fn bench_content_worker_park_resume_paced() {
+        let path = std::env::var("KHAEN_T404_PLAN")
+            .expect("set KHAEN_T404_PLAN to a real plan file (e.g. demo-412-b128/dualrate.plan)");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        let plan = Plan::decode(&bytes).expect("decode plan");
+        let frames = plan.block_size as usize;
+        let sample_rate = plan.sample_rate as u64;
+        let content = plan.content.as_ref().expect("plan has content");
+        let in_channels = content.in_channels as usize;
+        let lanes = content.out_lanes as usize;
+        let mut stage_ref = compile_content(&plan);
+        let mut input = vec![0.0f32; in_channels * frames];
+        for (i, v) in input.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.013).sin() * 0.1;
+        }
+        let paced = 200usize;
+        // 单线程参考在计时窗口外先跑满同样总块数（50 预热 + 200 流），与 paced worker 结束时对齐。
+        let mut out_single = vec![0.0f32; lanes * frames];
+        for _ in 0..(50 + paced) {
+            stage_ref.process(&input, &mut out_single, frames, frames);
+        }
+        let mut worker =
+            ContentWorker::spawn(plan.content.as_ref(), in_channels, lanes, frames, None)
+                .expect("spawn worker")
+                .expect("plan must contain FIR folds for ContentWorker");
+        let split = worker.split();
+        let mut out_worker = vec![0.0f32; lanes * frames];
+        for _ in 0..50 {
+            worker.process(&input, &mut out_worker, frames, frames);
+        }
+        let period = std::time::Duration::from_nanos(frames as u64 * 1_000_000_000 / sample_rate);
+        let mut resume_times = Vec::with_capacity(paced);
+        let mut parked_before = 0usize;
+        #[cfg(windows)]
+        let cpu_before = process_cpu_seconds();
+        let wall_start = std::time::Instant::now();
+        for _ in 0..paced {
+            let wait_start = std::time::Instant::now();
+            while !worker.is_parked() {
+                assert!(
+                    wait_start.elapsed() < std::time::Duration::from_secs(2),
+                    "worker did not park within the simulated block gap"
+                );
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+            parked_before += 1;
+            let block_start = std::time::Instant::now();
+            let start = std::time::Instant::now();
+            worker.process(&input, &mut out_worker, frames, frames);
+            resume_times.push(start.elapsed().as_secs_f64() * 1e6);
+            let elapsed = block_start.elapsed();
+            if elapsed < period {
+                std::thread::sleep(period - elapsed);
+            }
+        }
+        let wall_ms = wall_start.elapsed().as_secs_f64() * 1e3;
+        #[cfg(windows)]
+        let cpu_ms = (process_cpu_seconds() - cpu_before) * 1e3;
+        let bit_equal = out_single == out_worker;
+        resume_times.sort_by(f64::total_cmp);
+        let resume_p50 = resume_times[paced / 2];
+        let resume_p90 = resume_times[paced * 9 / 10];
+        println!(
+            "content worker paced {path}: frames={frames} split={split:?} period_ms={:.2} parked_before={parked_before}/{paced} resume_p50={resume_p50:.2}us resume_p90={resume_p90:.2}us bit_equal={bit_equal}",
+            period.as_secs_f64() * 1e3
+        );
+        #[cfg(windows)]
+        println!(
+            "content worker paced CPU: wall_ms={wall_ms:.1} cpu_ms={cpu_ms:.1} cpu_pct={:.2}",
+            cpu_ms / wall_ms * 100.0
+        );
+        #[cfg(not(windows))]
+        let _ = wall_ms;
+        assert!(
+            parked_before * 10 >= paced * 9,
+            "worker should park in at least 90% of real-time block gaps"
+        );
+        assert!(
+            bit_equal,
+            "paced worker output must match single-thread bit-exactly"
+        );
+        // 进程 CPU 含主线程与 worker 的真实 DSP 工作：T403 并行段本身合计约一个核的工作量，
+        // 不能拿进程 CPU 百分比当空闲自旋判据（双核实测 92–113%，dualrate 44–73%）。
+        // 这里只把 CPU 打印出来作参考；是否让出 CPU 由 parked_before（每块开始前已 park）
+        // 证明，流停止后的空闲 CPU 由 bench_content_worker_idle_backoff 单独量（0.000 ms/500 ms）。
     }
 }
