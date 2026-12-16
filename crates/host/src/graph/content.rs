@@ -9,7 +9,7 @@ use khaen_core::plan::{ContentSection, FoldFilter, FoldFilterMode, PeqSection};
 use super::CompileError;
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
 /// 单 lane 的映射方式（编译期固定）。
@@ -306,6 +306,10 @@ struct WorkerShared {
     go: AtomicU64,
     done: AtomicU64,
     stop: AtomicU32,
+    /// Spawn handshake: worker stores 1 after pinning (or skipping pin) and before the loop.
+    ready: AtomicU32,
+    /// 0 = not requested, 1 = pinned, -1 = pin failed. Parent fails closed on -1.
+    pin_status: AtomicI32,
     input: AtomicUsize,
     out: AtomicUsize,
     stride: AtomicUsize,
@@ -346,6 +350,7 @@ impl ContentWorker {
         in_channels: usize,
         lanes: usize,
         chunk_frames: usize,
+        worker_cpu: Option<u32>,
     ) -> Result<Option<Self>, CompileError> {
         if lanes < 2 {
             return Ok(None);
@@ -384,6 +389,8 @@ impl ContentWorker {
             go: AtomicU64::new(0),
             done: AtomicU64::new(0),
             stop: AtomicU32::new(0),
+            ready: AtomicU32::new(0),
+            pin_status: AtomicI32::new(0),
             input: AtomicUsize::new(0),
             out: AtomicUsize::new(0),
             stride: AtomicUsize::new(0),
@@ -399,6 +406,15 @@ impl ContentWorker {
                 // SAFETY: `shared` is boxed and stays alive until `ContentWorker::drop`
                 // joins this thread (stop is published before join).
                 let shared = unsafe { &*(addr as *const WorkerShared) };
+                if let Some(cpu) = worker_cpu {
+                    let status = if khaen_core::realtime::pin_current_thread_to_cpu(cpu).is_ok() {
+                        1
+                    } else {
+                        -1
+                    };
+                    shared.pin_status.store(status, Ordering::Release);
+                }
+                shared.ready.store(1, Ordering::Release);
                 let mut seq = 1u64;
                 loop {
                     if shared.stop.load(Ordering::Acquire) != 0 {
@@ -438,6 +454,21 @@ impl ContentWorker {
             .map_err(|error| {
                 CompileError::ContentWorkerSpawn(format!("content worker spawn failed: {error}"))
             })?;
+        // Control-path handshake: wait until the worker has completed (or skipped) affinity
+        // setup. This is not on the RT path. If an explicit pin was requested and failed, join
+        // the worker and fail the compile instead of silently running unpinned.
+        while shared.ready.load(Ordering::Acquire) == 0 {
+            std::hint::spin_loop();
+        }
+        if let Some(cpu) = worker_cpu {
+            if shared.pin_status.load(Ordering::Acquire) != 1 {
+                shared.stop.store(1, Ordering::Release);
+                let _ = handle.join();
+                return Err(CompileError::ContentWorkerSpawn(format!(
+                    "content worker could not be pinned to CPU {cpu}; refusing to run unpinned"
+                )));
+            }
+        }
         Ok(Some(Self {
             stage: ContentStage::compile(section, in_channels, lanes)?,
             shared,

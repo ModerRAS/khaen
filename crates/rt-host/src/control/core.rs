@@ -349,6 +349,8 @@ pub struct ControlCore {
     /// T404 实验开关（默认 0）：方案编译时启用的 content HF FIR helper 线程数。
     /// 来自进程环境 `KHAEN_CONTENT_WORKERS`（仅 0/1 合法；生产默认单线程）。
     content_workers: usize,
+    /// 显式绑核目标（`KHAEN_CONTENT_WORKER_CPU`，默认 2；仅 workers>0 时有效）。
+    content_worker_cpu: Option<u32>,
     commands: Sender<ControlCommand>,
     snapshot: SharedSnapshot,
     command_timeout: Duration,
@@ -455,13 +457,43 @@ impl ControlCore {
         }
     }
 
+    /// 解析 T404 worker 绑核：仅 workers>0 时有效；缺省/空 = CPU2；非法返回错误由调用方关掉 workers。
+    fn content_worker_cpu_from_value(
+        raw: Option<&str>,
+        workers: usize,
+    ) -> Result<Option<u32>, String> {
+        if workers == 0 {
+            return Ok(None);
+        }
+        match raw.map(str::trim) {
+            None | Some("") => Ok(Some(2)),
+            Some(value) => value
+                .parse::<u32>()
+                .map(Some)
+                .map_err(|_| format!("KHAEN_CONTENT_WORKER_CPU={value:?} is not a CPU number")),
+        }
+    }
+
     /// 新建控制核心。
     pub fn new(config: ControlCoreConfig) -> Self {
         // T404 opt-in：只在控制线程读一次；默认/缺省/非法都回 0，不静默改变测试或生产。
         let env_value = std::env::var("KHAEN_CONTENT_WORKERS").ok();
-        let content_workers = Self::content_workers_from_value(env_value.as_deref());
+        let mut content_workers = Self::content_workers_from_value(env_value.as_deref());
+        let cpu_env = std::env::var("KHAEN_CONTENT_WORKER_CPU").ok();
+        let content_worker_cpu =
+            match Self::content_worker_cpu_from_value(cpu_env.as_deref(), content_workers) {
+                Ok(cpu) => cpu,
+                Err(message) => {
+                    eprintln!("khaen-rt-host: {message}; content workers stay disabled");
+                    content_workers = 0;
+                    None
+                }
+            };
         if content_workers > 0 {
-            eprintln!("khaen-rt-host: content_workers=1 opt-in enabled (experimental; worker runs unpinned until deployment affinity is configured)");
+            eprintln!(
+                "khaen-rt-host: content_workers=1 opt-in enabled (experimental; worker pinned to CPU {}; PTP/IRQ impact on that core not yet validated)",
+                content_worker_cpu.unwrap_or(2)
+            );
         }
         let initial_plan = config.initial_plan;
         let gate = Arc::new(ReconfigGate::new());
@@ -503,6 +535,7 @@ impl ControlCore {
             data_plane_format: config.data_plane_format,
             limits: config.limits,
             content_workers,
+            content_worker_cpu,
             commands: config.commands,
             snapshot: config.snapshot,
             command_timeout: config.command_timeout,
@@ -1966,6 +1999,7 @@ impl ControlCore {
             &self.limits,
             version,
             self.content_workers,
+            self.content_worker_cpu,
         )
         .map_err(draft_error)?;
         let graph_id = plan.graph_id_hex();
@@ -2161,6 +2195,7 @@ impl ControlCore {
             &self.limits,
             version,
             self.content_workers,
+            self.content_worker_cpu,
         )
         .map_err(draft_error)?;
         let graph_id = plan.graph_id_hex();
@@ -2363,6 +2398,7 @@ impl ControlCore {
                 &self.limits,
                 0,
                 self.content_workers,
+                self.content_worker_cpu,
             ) {
                 Ok(draft) => json!({
                     "compiled": true,
@@ -2508,5 +2544,35 @@ mod content_workers_env_tests {
         assert_eq!(ControlCore::content_workers_from_value(Some("2")), 0);
         assert_eq!(ControlCore::content_workers_from_value(Some("yes")), 0);
         assert_eq!(ControlCore::content_workers_from_value(Some("-1")), 0);
+    }
+
+    #[test]
+    fn content_worker_cpu_defaults_to_two_only_when_workers_enabled() {
+        assert_eq!(
+            ControlCore::content_worker_cpu_from_value(None, 0),
+            Ok(None)
+        );
+        assert_eq!(
+            ControlCore::content_worker_cpu_from_value(Some("2"), 0),
+            Ok(None)
+        );
+        assert_eq!(
+            ControlCore::content_worker_cpu_from_value(None, 1),
+            Ok(Some(2))
+        );
+        assert_eq!(
+            ControlCore::content_worker_cpu_from_value(Some(""), 1),
+            Ok(Some(2))
+        );
+        assert_eq!(
+            ControlCore::content_worker_cpu_from_value(Some(" 2 "), 1),
+            Ok(Some(2))
+        );
+        assert_eq!(
+            ControlCore::content_worker_cpu_from_value(Some("3"), 1),
+            Ok(Some(3))
+        );
+        assert!(ControlCore::content_worker_cpu_from_value(Some("cpu2"), 1).is_err());
+        assert!(ControlCore::content_worker_cpu_from_value(Some("-1"), 1).is_err());
     }
 }

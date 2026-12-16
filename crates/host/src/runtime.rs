@@ -2307,7 +2307,7 @@ pub fn compile_plan_draft(
     limits: &AdmissionLimits,
     version: u64,
 ) -> Result<PlanDraft, RuntimeError> {
-    compile_plan_draft_with_workers(plan, engine_config, limits, version, 0)
+    compile_plan_draft_with_workers(plan, engine_config, limits, version, 0, None)
 }
 
 /// 同 [`compile_plan_draft`]，但显式指定 content worker 数（0 = 原单线程；1 = opt-in helper）。
@@ -2320,6 +2320,7 @@ pub fn compile_plan_draft_with_workers(
     limits: &AdmissionLimits,
     version: u64,
     content_workers: usize,
+    content_worker_cpu: Option<u32>,
 ) -> Result<PlanDraft, RuntimeError> {
     let graph = match PlanGraph::compile_with_kernel_and_workers(
         plan,
@@ -2327,6 +2328,7 @@ pub fn compile_plan_draft_with_workers(
         limits,
         KernelChoice::Auto,
         content_workers,
+        content_worker_cpu,
     ) {
         Ok(graph) => graph,
         Err(CompileError::AdmissionRejected(admission)) => {

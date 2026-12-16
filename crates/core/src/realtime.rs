@@ -114,6 +114,42 @@ pub fn lock_process_memory() -> Result<(), String> {
     Err("mlockall is only implemented on Linux".to_string())
 }
 
+/// 把当前线程绑到指定 CPU（仅 Linux；`sched_setaffinity(0, ...)`）。
+///
+/// 只供控制面显式创建的辅助线程调用（例如 T404 content worker 绑 CPU2）；
+/// 主实时线程的绑核由 systemd `CPUAffinity`/部署层负责，不在块循环里调用。
+/// 失败返回 Err（调用方应 fail-closed 或不启用辅助线程），不静默当已绑定。
+#[cfg(target_os = "linux")]
+pub fn pin_current_thread_to_cpu(cpu: u32) -> Result<(), String> {
+    // SAFETY: sysconf 只读系统参数。
+    let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    if online > 0 && cpu as i64 >= online {
+        return Err(format!("CPU {cpu} out of range for {online} online CPU(s)"));
+    }
+    // SAFETY: cpu_set_t 是 POD；先清零再设置单个 bit。
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: set 是本地有效指针；cpu 已做范围检查（若 sysconf 失败则交由内核校验）。
+    unsafe {
+        libc::CPU_ZERO(&mut set);
+        libc::CPU_SET(cpu as usize, &mut set);
+    }
+    // SAFETY: 0 = 当前线程；set 生命周期覆盖调用；size 为 libc 定义的集合大小。
+    let rc = unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "sched_setaffinity(CPU {cpu}) failed: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn pin_current_thread_to_cpu(_cpu: u32) -> Result<(), String> {
+    Err("thread CPU affinity is only implemented on Linux".to_string())
+}
+
 /// 打开本线程的 x86/SSE flush-to-zero（FTZ）与 denormals-are-zero（DAZ）。
 ///
 /// 为什么必须有（2026-12-15 N150 实测，`HANDOFF/20261215-khaen-rt-input-loss-spin/`）：

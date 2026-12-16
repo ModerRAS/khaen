@@ -434,7 +434,7 @@ impl PlanGraph {
         limits: &AdmissionLimits,
         kernel_choice: KernelChoice,
     ) -> Result<Self, CompileError> {
-        Self::compile_with_kernel_and_workers(plan, config, limits, kernel_choice, 0)
+        Self::compile_with_kernel_and_workers(plan, config, limits, kernel_choice, 0, None)
     }
 
     /// T404 原型：与 [`Self::compile_with_kernel`] 相同，但 `content_workers > 0` 时在编译期
@@ -442,13 +442,16 @@ impl PlanGraph {
     ///
     /// 约束：只在 content 有足够 FIR 工作时才会真正起线程（无 FIR/单 lane 返回 None）；
     /// 线程在 `Drop`（控制路径换图/销毁）时 join。RT `process` 只做原子发布/自旋和 lane 拷贝。
-    /// 本原型不设线程亲和性（部署侧应在控制面绑到空闲计算核再开）；不是 RT 线程自己 spawn。
+    /// `content_worker_cpu`：显式绑核目标（Linux `sched_setaffinity`；`None` 不绑，用于测试/旧平台）。
+    /// rt-host opt-in 默认传 `Some(2)`；绑核失败时 worker 在控制路径 join 并让 compile fail-closed
+    /// （不静默以未绑状态跑两线程）。不是 RT 线程自己 spawn。
     pub fn compile_with_kernel_and_workers(
         plan: &Plan,
         config: &EngineConfig,
         limits: &AdmissionLimits,
         kernel_choice: KernelChoice,
         content_workers: usize,
+        content_worker_cpu: Option<u32>,
     ) -> Result<Self, CompileError> {
         config.validate().map_err(CompileError::Engine)?;
         let admission = admit(plan, limits);
@@ -557,6 +560,7 @@ impl PlanGraph {
                 in_channels,
                 lanes_after_content,
                 chunk_frames,
+                content_worker_cpu,
             )?
         } else {
             None
@@ -911,6 +915,7 @@ mod tests {
             &limits,
             KernelChoice::Scalar,
             1,
+            None,
         )
         .expect("parallel graph");
         let worker = parallel
@@ -962,9 +967,15 @@ mod tests {
         let limits = AdmissionLimits::default();
         let mut serial = PlanGraph::compile_with_kernel(&plan, &cfg, &limits, KernelChoice::Auto)
             .expect("compile serial graph");
-        let mut parallel =
-            PlanGraph::compile_with_kernel_and_workers(&plan, &cfg, &limits, KernelChoice::Auto, 1)
-                .expect("compile graph with content worker");
+        let mut parallel = PlanGraph::compile_with_kernel_and_workers(
+            &plan,
+            &cfg,
+            &limits,
+            KernelChoice::Auto,
+            1,
+            None,
+        )
+        .expect("compile graph with content worker");
         let split = parallel
             .content_worker
             .as_ref()
