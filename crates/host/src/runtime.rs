@@ -142,7 +142,7 @@ use crate::capture::{
 use crate::engine::{
     EngineConfig, EngineError, GraphInfo, MuteReceipt, Passthrough, Processor, Silent, SlotEngine,
 };
-use crate::graph::{CompileError, PlanGraph};
+use crate::graph::{CompileError, KernelChoice, PlanGraph};
 use crate::output_stage::{MasterVolumeReceipt, OutputStage, OutputStageStatus};
 use crate::ring::{self, Consumer, Producer};
 use crate::safety::{
@@ -2307,7 +2307,27 @@ pub fn compile_plan_draft(
     limits: &AdmissionLimits,
     version: u64,
 ) -> Result<PlanDraft, RuntimeError> {
-    let graph = match PlanGraph::compile(plan, engine_config, limits) {
+    compile_plan_draft_with_workers(plan, engine_config, limits, version, 0)
+}
+
+/// 同 [`compile_plan_draft`]，但显式指定 content worker 数（0 = 原单线程；1 = opt-in helper）。
+///
+/// 只在控制线程调用；worker 线程在 `PlanGraph::compile` 里创建、随图 `Drop` join。
+/// 默认生产路径仍走 `compile_plan_draft`（0），本入口供 rt-host 的 opt-in 开关/测试使用。
+pub fn compile_plan_draft_with_workers(
+    plan: &Plan,
+    engine_config: &EngineConfig,
+    limits: &AdmissionLimits,
+    version: u64,
+    content_workers: usize,
+) -> Result<PlanDraft, RuntimeError> {
+    let graph = match PlanGraph::compile_with_kernel_and_workers(
+        plan,
+        engine_config,
+        limits,
+        KernelChoice::Auto,
+        content_workers,
+    ) {
         Ok(graph) => graph,
         Err(CompileError::AdmissionRejected(admission)) => {
             return Err(RuntimeError::Admission(admission));

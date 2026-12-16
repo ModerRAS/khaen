@@ -36,7 +36,7 @@ use khaen_host::control::{
 use khaen_host::engine::EngineConfig;
 use khaen_host::output_stage::{MASTER_VOLUME_MAX_DB, MASTER_VOLUME_MIN_DB};
 use khaen_host::plan::Plan;
-use khaen_host::runtime::{compile_plan_draft, PlanDraft, RuntimeError};
+use khaen_host::runtime::{compile_plan_draft_with_workers, PlanDraft, RuntimeError};
 use serde_json::{json, Map, Value};
 
 use crate::app::{DeviceRateReading, RateAssertion, RateProvenance, RateSource};
@@ -346,6 +346,9 @@ pub struct ControlCore {
     /// 数据面执行器格式（进程内固定）。
     data_plane_format: EngineConfig,
     limits: AdmissionLimits,
+    /// T404 实验开关（默认 0）：方案编译时启用的 content HF FIR helper 线程数。
+    /// 来自进程环境 `KHAEN_CONTENT_WORKERS`（仅 0/1 合法；生产默认单线程）。
+    content_workers: usize,
     commands: Sender<ControlCommand>,
     snapshot: SharedSnapshot,
     command_timeout: Duration,
@@ -399,6 +402,7 @@ impl std::fmt::Debug for ControlCore {
             .field("gate_busy", &self.gate.is_busy())
             .field("speaker_test_active", &self.test_tone.active())
             .field("device_rate_probe", &self.device_rate.is_some())
+            .field("content_workers", &self.content_workers)
             .finish_non_exhaustive()
     }
 }
@@ -439,8 +443,26 @@ fn draft_error(err: RuntimeError) -> ControlError {
 }
 
 impl ControlCore {
+    /// 解析 T404 opt-in 开关值：只有 `1` 启用一个 content helper；`0`/空/缺失/非法均为 0。
+    fn content_workers_from_value(raw: Option<&str>) -> usize {
+        match raw.map(str::trim) {
+            Some("1") => 1,
+            Some("0") | Some("") | None => 0,
+            Some(other) => {
+                eprintln!("khaen-rt-host: KHAEN_CONTENT_WORKERS={other:?} is not 0/1; content workers stay disabled");
+                0
+            }
+        }
+    }
+
     /// 新建控制核心。
     pub fn new(config: ControlCoreConfig) -> Self {
+        // T404 opt-in：只在控制线程读一次；默认/缺省/非法都回 0，不静默改变测试或生产。
+        let env_value = std::env::var("KHAEN_CONTENT_WORKERS").ok();
+        let content_workers = Self::content_workers_from_value(env_value.as_deref());
+        if content_workers > 0 {
+            eprintln!("khaen-rt-host: content_workers=1 opt-in enabled (experimental; worker runs unpinned until deployment affinity is configured)");
+        }
         let initial_plan = config.initial_plan;
         let gate = Arc::new(ReconfigGate::new());
         let reconfigure = config.reconfigure.unwrap_or_else(shared_tracker);
@@ -480,6 +502,7 @@ impl ControlCore {
             engine_config: config.data_plane_format.clone(),
             data_plane_format: config.data_plane_format,
             limits: config.limits,
+            content_workers,
             commands: config.commands,
             snapshot: config.snapshot,
             command_timeout: config.command_timeout,
@@ -1937,8 +1960,14 @@ impl ControlCore {
             }
             return Err(admission_rejected(message));
         }
-        let draft = compile_plan_draft(&plan, &self.engine_config, &self.limits, version)
-            .map_err(draft_error)?;
+        let draft = compile_plan_draft_with_workers(
+            &plan,
+            &self.engine_config,
+            &self.limits,
+            version,
+            self.content_workers,
+        )
+        .map_err(draft_error)?;
         let graph_id = plan.graph_id_hex();
         let mut response = json!({
             "ok": true,
@@ -2126,8 +2155,14 @@ impl ControlCore {
                 admission.summary()
             )));
         }
-        let draft = compile_plan_draft(&plan, &self.engine_config, &self.limits, version)
-            .map_err(draft_error)?;
+        let draft = compile_plan_draft_with_workers(
+            &plan,
+            &self.engine_config,
+            &self.limits,
+            version,
+            self.content_workers,
+        )
+        .map_err(draft_error)?;
         let graph_id = plan.graph_id_hex();
         let response = json!({
             "ok": true,
@@ -2322,7 +2357,13 @@ impl ControlCore {
             .collect();
         let budget = budget_json(&admission.budget);
         let compile = if admission.accepted {
-            match compile_plan_draft(&plan, &self.engine_config, &self.limits, 0) {
+            match compile_plan_draft_with_workers(
+                &plan,
+                &self.engine_config,
+                &self.limits,
+                0,
+                self.content_workers,
+            ) {
                 Ok(draft) => json!({
                     "compiled": true,
                     "latency_samples": draft.latency_samples(),
@@ -2452,4 +2493,20 @@ fn notes_json() -> Value {
         json!("mode is an output-enable switch over the currently implemented aes67 input; real capture-source switching (toslink/dante) is T70g and not implemented"),
     );
     Value::Object(notes)
+}
+
+#[cfg(test)]
+mod content_workers_env_tests {
+    use super::ControlCore;
+
+    #[test]
+    fn content_workers_env_only_accepts_zero_or_one() {
+        assert_eq!(ControlCore::content_workers_from_value(None), 0);
+        assert_eq!(ControlCore::content_workers_from_value(Some("")), 0);
+        assert_eq!(ControlCore::content_workers_from_value(Some("0")), 0);
+        assert_eq!(ControlCore::content_workers_from_value(Some(" 1 ")), 1);
+        assert_eq!(ControlCore::content_workers_from_value(Some("2")), 0);
+        assert_eq!(ControlCore::content_workers_from_value(Some("yes")), 0);
+        assert_eq!(ControlCore::content_workers_from_value(Some("-1")), 0);
+    }
 }
