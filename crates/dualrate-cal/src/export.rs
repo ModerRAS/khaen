@@ -229,8 +229,12 @@ pub fn alignment_and_cost(
     };
 
     let lf_mac = n_s as f64 * n_i as f64 * lf.taps as f64 * fs_lf; // 7×7 LF MIMO @3 kHz
+                                                                   // 用实际系数长度而不是 cfg.hf_taps：T403 HF 支路可用 4096 taps（D-59 高档），
+                                                                   // 而 cfg.hf_taps 默认 1536；用固定值会低估算力/状态内存。
+    let hf_fir_taps_total: usize = hf.fir.iter().map(Vec::len).sum();
+    let hf_fir_state: usize = hf.fir.iter().map(|t| t.len().saturating_sub(1)).sum();
     let hf_mac = match hf.mode {
-        HfMode::Fir => n_hf as f64 * cfg.hf_taps as f64 * fs, // 仅 6 只卫星 @48 kHz
+        HfMode::Fir => hf_fir_taps_total as f64 * fs, // 仅卫星 @48 kHz
         HfMode::Peq => 0.0,
     };
     // 13 lane：7 条 LF lane（LR4 LP，2 biquad）+ 6 条卫星 HF lane（LR4 HP，2 biquad）。
@@ -250,7 +254,7 @@ pub fn alignment_and_cost(
     // 状态内存粗估（f32）：矩阵带 FIR 每格 (taps−1)（7×13）、HF fold FIR 每卫星路 (taps−1)（6）、
     // LR4 biquad 每段 2、PEQ 状态、重采样器状态等。
     let state_bytes = ((n_s * n_lanes * (lf.taps.saturating_sub(1)))
-        + (n_hf * (cfg.hf_taps.saturating_sub(1)))
+        + hf_fir_state
         + (lr4_bq * 2)
         + (hf_peq_bq * 2)
         + (2 * n_lanes * 16 * 4))
@@ -266,7 +270,7 @@ pub fn alignment_and_cost(
         total_mac_per_sec: total,
         state_bytes_estimate: state_bytes,
         notes: vec![
-            "LF MIMO 为 3 kHz 域直接卷积（7×7×512 @3 kHz，含 Sub 行/列与交叉项）；HF 为 48 kHz 直接 FIR（仅 6 只卫星 ×1536 @48 kHz），实际可换分区卷积/SIMD。".into(),
+            format!("LF MIMO 为 3 kHz 域直接卷积（7×7×512 @3 kHz，含 Sub 行/列与交叉项）；HF 为 48 kHz 直接 FIR（仅 {n_hf} 只卫星，实际总抽头 {hf_fir_taps_total} @48 kHz），实际可换分区卷积/SIMD。"),
             "重采样器按每相 16 抽头、2×13 个实例（13 lane 的抽取/插值各 1）粗估；矩阵带（7 行 × 13 列）MAC 按全部列计（HF 列系数为 0）。".into(),
             "以上为离线估算（非实测）；N150 单核 3+ GHz、NEON 可用时估算余量充足；以 plan 实测为准。".into(),
         ],

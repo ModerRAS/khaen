@@ -19,7 +19,8 @@
 //!
 //! 模块：`model`（系统模型/目标/权重）、`crossover`（LR4）、`linalg`（FFT/CGLS）、
 //! `lf_mimo`（LF 多位置 MIMO）、`hf_cal`（HF 常规校准）、`joint`（四阶段联合优化）、
-//! `metrics`（统一指标）、`sim`（可复现模拟案例）、`plot`（SVG 图）、`export`（DSP 可执行导出）。
+//! `metrics`（统一指标）、`sim`（可复现模拟案例）、`plot`（SVG 图）、`export`（DSP 可执行导出）、
+//! `t403_hf`（T403 混合相位设计核 → HF 支路 `W_HF`）。
 
 #![allow(
     // 数值/DSP 代码大量按下标循环（频点/抽头/位置/扬声器），显式下标比迭代器更清晰且不易错位；
@@ -48,6 +49,7 @@ pub mod metrics;
 pub mod model;
 pub mod plot;
 pub mod sim;
+pub mod t403_hf;
 pub mod verify;
 
 pub use model::{
