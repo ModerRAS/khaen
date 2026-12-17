@@ -21,6 +21,7 @@
  * - 纯函数（解析/校验/增益模型/错误归类）不依赖 Vue / DOM，Node 单测可直接覆盖。
  */
 import { ApiClient, ApiError } from './client.ts'
+import { formatDaemonErrorInfo } from './daemonError.ts'
 
 /** 后端支持的采样率（镜像 crates/core/src/rt.rs 的 SAMPLE_RATES_HZ；不另编一套）。 */
 export const SUPPORTED_SAMPLE_RATES_HZ: readonly number[] = [48000, 96000]
@@ -703,6 +704,8 @@ export interface ControlErrorInfo {
   i18nKey: string
   /** 后端 message / 异常消息（仅详情展示）。 */
   detail?: string
+  /** daemon 错误的 details（原样保留；controlErrorMessage 会拼在 code · message 之后）。 */
+  details?: unknown
   /** 是否值得重试（401 不重试：会话失效应去登录）。 */
   retryable: boolean
   /** 控制面错误不包含设备副作用：/api/mute 只做应用软件静音。 */
@@ -783,6 +786,7 @@ export function classifyControlError(error: unknown): ControlErrorInfo {
     code: error.code,
     i18nKey: CONTROL_ERROR_KEYS[category],
     ...(detail ? { detail } : {}),
+    ...(error.details !== null && error.details !== undefined ? { details: error.details } : {}),
     retryable: category !== 'unauthorized' && category !== 'invalid_response'
   }
 }
@@ -797,8 +801,8 @@ export function classifyControlError(error: unknown): ControlErrorInfo {
  */
 export function controlErrorMessage(info: ControlErrorInfo | null): string | null {
   if (info === null) return null
-  const detail = info.detail ?? ''
-  return detail.length === 0 ? info.code : info.code + ' · ' + detail
+  // 与其它页面同一种摊平格式：code · message · details（缺哪段就少哪段）。
+  return formatDaemonErrorInfo({ code: info.code, message: info.detail ?? null, details: info.details })
 }
 
 /** 逐 lane 增益「应用」按钮门禁的三种拦下原因（busy 由调用方自己处理，仍列出来便于统一文案）。 */

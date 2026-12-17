@@ -1184,3 +1184,74 @@ test('[write-path] 校准合并应用失败：calibration_fingerprint_mismatch �
     await context.close()
   }
 })
+
+/**
+ * T409：引擎启停成功后才准备模式配置；prepare 失败时旧代码只把 controlState.error.detail
+ * （daemon message，没有 code/details）塞进失败行，顶栏「最近一次应用」也一起丢掉 daemon 原文。
+ * 本地栈默认关闭引擎控制（KHAEN_ALLOW_ENGINE_CONTROL 未设）→ 本用例只把 system/info 的
+ * engine.allowed 与 POST /api/system/engine 回执 stub 成成功（写请求仍由页面自己的 client 发），
+ * 后面的 POST /api/surface 仍打到真实 daemon：没有 rt-host 时 daemon 返回结构化 503，
+ * 页面必须把 `code · message` 原样写进配置失败行与顶栏「最近一次应用」。
+ * 真实 daemon 这个 503 响应体是扁平的 {error,message,ok}（没有 details）；`details` 的保留由
+ * controlErrorMessage 单测与 B5f 静态守卫覆盖。
+ */
+test('[write-path] 切模式配置失败保留 daemon code/message（T409）', async ({ browser }, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium', '写路径 E2E 只在 chromium 跑（CI 同一套流程）')
+  const context = await newContext(browser, 1440, 960, 1)
+  const page = await context.newPage()
+  const writes = watchWrites(page)
+  try {
+    await page.route('**/api/system/info', async (route) => {
+      if (route.request().method() !== 'GET') {
+        await route.continue()
+        return
+      }
+      const response = await route.fetch()
+      const body = (await response.json()) as Record<string, unknown>
+      body.engine = { allowed: true, reason: null, source: 'e2e-stub' }
+      await route.fulfill({ response, json: body })
+    })
+    await page.route('**/api/system/engine', async (route) => {
+      if (route.request().method() !== 'POST') {
+        await route.continue()
+        return
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ ok: true, action: 'start', unit: 'khaen-rt-host', changed: true, reason: null })
+      })
+    })
+    await gotoPage(page, BASE_URL, '/system')
+    const chip = page.locator('.chips button.k-chip', { hasText: 'aes67' }).first()
+    await chip.waitFor({ state: 'visible', timeout: 12_000 })
+    await chip.click({ timeout: 5000 })
+    const confirm = page.locator('.k-confirm__btn--ok').first()
+    await confirm.waitFor({ state: 'visible', timeout: 5000 })
+    await confirm.click({ timeout: 5000 })
+    // 真实 daemon 的 POST /api/surface 失败（本地无 rt-host）后进入「引擎已启停，配置失败」分支。
+    const failed = page.locator('.sys-v2 p.step', { hasText: '模式配置提交失败' }).first()
+    await failed.waitFor({ state: 'visible', timeout: 15_000 })
+    const text = await failed.innerText()
+    const notice = page.locator('.apply-notice').first()
+    const noticeText = (await notice.count()) > 0 ? await notice.innerText() : ''
+    await settle(page, 300)
+    await shot(page, 'writepath-system-mode-config-failed')
+    const surface = writes.find((entry) => entry.method === 'POST' && entry.path === '/api/surface')
+    const engine = writes.find((entry) => entry.method === 'POST' && entry.path === '/api/system/engine')
+    writeResult('write-path-system-mode-config-failed', {
+      status: surface?.status ?? null,
+      body: surface?.bodyText ?? '',
+      text,
+      noticeText,
+      engineStatus: engine?.status ?? null
+    })
+    expect(engine?.status, '引擎启停步骤应由页面 client 发出（本用例只把这一步 stub 成成功）').toBe(200)
+    expect(surface?.status, '本地无 rt-host，POST /api/surface 应为结构化 503').toBe(503)
+    expect(text, '配置失败行必须带 daemon code（不能只剩 message）').toContain('host_link_unavailable · ')
+    expect(text, '配置失败行必须保留 daemon 原始 message').toContain('rt-host')
+    expect(noticeText, '顶栏「最近一次应用」也要保留同一份失败原因').toContain('host_link_unavailable · ')
+  } finally {
+    await context.close()
+  }
+})

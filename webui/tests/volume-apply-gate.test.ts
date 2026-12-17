@@ -137,6 +137,19 @@ test('D-11: failures show the daemon code + message, never a bare "unknown"', ()
     new ApiError({ status: 503, code: 'host_link_unavailable', message: 'rt-host link is down' })
   )
   assert.equal(controlErrorMessage(info), 'host_link_unavailable · rt-host link is down')
+  // details 也属于 daemon 原文：控制面失败与其它页面一样摊成 code · message · details。
+  const withDetails = classifyControlError(
+    new ApiError({
+      status: 503,
+      code: 'host_link_unavailable',
+      message: 'rt-host link is down',
+      details: { op: 'surface', socket: '/run/khaen/rt-host.sock' }
+    })
+  )
+  assert.equal(
+    controlErrorMessage(withDetails),
+    'host_link_unavailable · rt-host link is down · {"op":"surface","socket":"/run/khaen/rt-host.sock"}'
+  )
   // 没有错误对象时给出的必须是具体原因（正忙），不是「未知错误」。
   assert.equal(controlErrorMessage(null), null)
   // 新页面只用 daemon 原文（formatDaemonError 摊平 code · message），失败提示带 i18n 外壳。

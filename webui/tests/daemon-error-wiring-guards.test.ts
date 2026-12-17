@@ -93,3 +93,12 @@ test('B5e: DevicesView 顶栏「应用全部」必须复用 applyPreset 的 daem
   assert.equal(source.includes("if (!ok) throw new Error(t('devicesPage.v2.preset.applyFailed'))"), false, '不得再 throw 通用 applyFailed')
   assert.match(source, /lastPresetFailure\.value = readbackFailure/)
 })
+
+test('B5f: SystemView 切模式的配置阶段失败必须用 controlErrorMessage 保留 code/details（T409）', () => {
+  const source = readFileSync(join(srcDir, 'views', 'SystemView.vue'), 'utf8')
+  // controlState.error.detail 只有 daemon message，没有 code/details；旧写法把配置失败
+  // 说成只剩人话（或裸 code），顶栏「最近一次应用」也一起丢 daemon 原文。
+  assert.match(source, /reason: controlErrorMessage\(controlState\.error\) \?\? 'prepare'/)
+  assert.match(source, /reason: controlErrorMessage\(controlState\.error\) \?\? 'commit'/)
+  assert.equal(source.includes('controlState.error?.detail ?? controlState.error?.code'), false, '不得再只取 detail 或裸 code')
+})

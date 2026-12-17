@@ -35,7 +35,7 @@ import {
 import { abortControlDraft, commitControlDraft, controlState, prepareMode } from '@/stores/control'
 import { daemonReason, engineControlCapability, isEnginePolicyDenial } from '@/components/system/engineGate'
 import { ensureMeta, metaCapabilityReason, metaOpState, metaState, refreshMeta } from '@/stores/meta'
-import type { RunMode } from '@/api/control'
+import { controlErrorMessage, type RunMode } from '@/api/control'
 
 const { t } = useI18n({ useScope: 'global' })
 const client = apiClient
@@ -239,7 +239,7 @@ async function runSwitchMode(target: RunMode): Promise<void> {
       await abortControlDraft()
       stepConfig.value = t('sysV2.engineDoneConfigFailed', {
         action,
-        reason: controlState.error?.detail ?? controlState.error?.code ?? 'prepare'
+        reason: controlErrorMessage(controlState.error) ?? 'prepare'
       })
       setLastApplyNotice(stepConfig.value)
       ElMessage.error(stepConfig.value)
@@ -250,7 +250,7 @@ async function runSwitchMode(target: RunMode): Promise<void> {
       await abortControlDraft()
       stepConfig.value = t('sysV2.engineDoneConfigFailed', {
         action,
-        reason: controlState.error?.detail ?? controlState.error?.code ?? 'commit'
+        reason: controlErrorMessage(controlState.error) ?? 'commit'
       })
       setLastApplyNotice(stepConfig.value)
       ElMessage.error(stepConfig.value)
