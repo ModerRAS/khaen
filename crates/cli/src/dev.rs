@@ -19,6 +19,7 @@ pub fn run(command: &DevCommand) -> i32 {
         DevCommand::List => list(),
         DevCommand::NotImplemented { tool } => not_migrated(tool),
         DevCommand::Sound(sound) => sound::run(sound),
+        DevCommand::Measure { argv } => measure::run(argv),
     }
 }
 
@@ -35,6 +36,7 @@ fn list() -> i32 {
     println!();
     println!("  发布件只装 khaen / khaen-daemon / khaen-rt-host 三个可执行文件。");
     println!("  khaen dev sound 的子命令与参数与 khaen-sound 逐字一致（17 个名字，全部在 khaen 进程内执行）。");
+    println!("  khaen dev measure 的参数与 khaen-measure 逐字一致（全部在 khaen 进程内执行）。");
     EXIT_OK
 }
 
@@ -52,8 +54,20 @@ fn not_migrated(tool: &str) -> i32 {
         "  原工具：{}（只在工作区构建，不进发布件）",
         original_of(tool)
     );
-    eprintln!("  已接入：khaen dev sound（子命令与 khaen-sound 逐字一致）");
+    eprintln!("  已接入：khaen dev sound（与 khaen-sound 逐字一致）、khaen dev measure（与 khaen-measure 逐字一致）");
     EXIT_NOT_IMPLEMENTED
+}
+
+/// `khaen dev measure …`：argv 原样交给 `khaen_measure::cli`（与旧 `khaen-measure` 同一份实现）。
+///
+/// 为什么走库：发布件只装三个可执行（D-040），不再分发 `khaen-measure`；这里不是重写测量工具，
+/// 而是把既有 argv 解析/执行/退出码原样复用。它不接 daemon 的产品测量编排（那是隐藏子命令
+/// `khaen measure-worker` 的职责，D-041），只服务研发/排障。
+pub mod measure {
+    /// 执行 `khaen dev measure <argv…>`。
+    pub fn run(argv: &[String]) -> i32 {
+        i32::from(khaen_measure::cli::exit_code(argv.iter().cloned()))
+    }
 }
 
 /// `khaen dev sound …`：**库优先**，外部二进制只在库不认识该子命令时才用。

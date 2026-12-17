@@ -30,14 +30,15 @@ dev 命令（开发期工具，不用于用户环境；这些工具不随发布�
       measure --wav <WAV> --out <DIR> --tag <NAME> [--lead] [--tail] [--gain-db] [--dry-run] [--allow-loud]
       status|log|campaign|music|decay|banddecay|abkick|modelerr|music-ab|lab
                                       其余子命令（全部在 khaen 进程内执行，`khaen dev sound -h` 看用法）
-  khaen dev analyze|cal-tools|render|measure|motu|rt-check
-                            未迁移占位：报出原可执行文件名，退出码 4
+  khaen dev measure <子命令>  研发期测量工具：参数与 khaen-measure 逐字一致（进程内走 khaen-measure 库）
+  khaen dev analyze|cal-tools|render|motu|rt-check
+                             未迁移占位：报出原可执行文件名，退出码 4
 
 发布件硬规则：
   /opt/khaen/current/bin 只允许 khaen、khaen-daemon、khaen-rt-host 三个可执行文件。
   khaen-sound / khaen-analyze / khaen-cal-tools / khaen-sweep / khaen-render /
   khaen-measure / khaen-closed-loop* 等只在工作区构建，不进发布件；
-  要出声/测量就走 khaen dev sound（开发期工具）。
+  要出声/声学测量走 khaen dev sound；研发期测量工具走 khaen dev measure（开发期工具）。
 
 退出码：
   0 成功    1 运行失败（连不上/契约不符/自检有失败项）    2 用法错误

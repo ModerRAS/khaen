@@ -88,10 +88,16 @@ khaen dev —— 开发期工具（开发期工具，不用于用户环境；不
   khaen dev analyze     原工具 khaen-analyze        未迁移
   khaen dev cal-tools   原工具 khaen-cal-tools      未迁移
   khaen dev render      原工具 khaen-render         未迁移
-  khaen dev measure     原工具 khaen-measure        未迁移
+  khaen dev measure     原工具 khaen-measure        已接入口：参数与 khaen-measure 逐字一致（进程内走 khaen-measure 库）
   khaen dev motu        原工具 khaen-motu           未迁移
   khaen dev rt-check    原工具 rt-check             未迁移
 ```
+
+### 3.1.1 `khaen dev measure`：参数与旧 `khaen-measure` 逐字一致
+
+- `khaen dev measure <argv…>` 把 argv 原样交给 `khaen_measure::cli`（`crates/measure-tool` 的库），与旧 `khaen-measure` 的 bin 是同一份实现；输出、退出码（0/1/2/3/4）都照工具自己的约定，不假装成功。
+- 它只服务研发/排障；daemon 的产品测量链路仍走隐藏子命令 `khaen measure-worker`（D-041），不由 `dev measure` 承担。`khaen dev measure --help` 是测量工具的帮助（转发给库），不是 `khaen dev` 的工具表。
+- 发布件仍只装 `khaen` / `khaen-daemon` / `khaen-rt-host` 三个可执行；`khaen-measure` 不分发。
 
 ### 3.2 `khaen dev sound`：子命令与参数与旧 `khaen-sound` **逐字一致**
 

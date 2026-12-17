@@ -102,6 +102,8 @@ pub enum DevCommand {
     List,
     /// `khaen dev sound …`：出声/测量工具入口。
     Sound(SoundCommand),
+    /// `khaen dev measure …`：研发期测量工具入口；argv 原样交给 `khaen_measure::cli`（与 `khaen-measure` 逐字一致）。
+    Measure { argv: Vec<String> },
     /// 还没迁移的工具（占位，退出码 4，报出原可执行文件名）。
     NotImplemented { tool: String },
 }
@@ -175,7 +177,7 @@ pub const DEV_TOOLS: &[DevTool] = &[
     DevTool {
         name: "measure",
         original: "khaen-measure",
-        status: "未迁移",
+        status: "已接入口：参数与 khaen-measure 逐字一致（进程内走 khaen-measure 库）",
     },
     DevTool {
         name: "motu",
@@ -324,6 +326,12 @@ fn parse_dev(args: &[String]) -> Result<DevCommand, ParseError> {
     let rest = &args[1..];
     if head == "sound" {
         return parse_sound(rest).map(DevCommand::Sound);
+    }
+    // 测量工具：argv 逐字交给 khaen_measure::cli（`--help`/裸调用也由库自己处理，不被 dev 的 help 分支吞掉）。
+    if head == "measure" {
+        return Ok(DevCommand::Measure {
+            argv: rest.to_vec(),
+        });
     }
     if args
         .iter()
@@ -508,8 +516,11 @@ mod tests {
     #[test]
     fn dev_namespace_is_separate_from_product_commands() {
         assert_eq!(parse(&argv(&["dev"])), Ok(Command::Dev(DevCommand::List)));
-        // `sound` 有自己的解析器（子命令逐字转发），单独在下面的测试里覆盖。
-        for tool in DEV_TOOLS.iter().filter(|tool| tool.name != "sound") {
+        // `sound` / `measure` 有自己的解析器（argv 逐字转发），单独覆盖。
+        for tool in DEV_TOOLS
+            .iter()
+            .filter(|tool| tool.name != "sound" && tool.name != "measure")
+        {
             assert_eq!(
                 parse(&argv(&["dev", tool.name])),
                 Ok(Command::Dev(DevCommand::NotImplemented {
@@ -655,15 +666,25 @@ mod tests {
                 ]
             })
         );
-        // 它不是产品命令、也不是 dev 工具：`measure` 仍是产品占位，`dev measure` 仍是未迁移。
+        // `measure` 产品命令仍是占位；`dev measure` 已接 khaen-measure 库，argv 原样带走。
         assert!(matches!(
             parse(&argv(&["measure"])),
             Ok(Command::NotImplemented { .. })
         ));
         assert_eq!(
             parse(&argv(&["dev", "measure"])),
-            Ok(Command::Dev(DevCommand::NotImplemented {
-                tool: "measure".to_string()
+            Ok(Command::Dev(DevCommand::Measure { argv: vec![] }))
+        );
+        assert_eq!(
+            parse(&argv(&["dev", "measure", "--help"])),
+            Ok(Command::Dev(DevCommand::Measure {
+                argv: vec!["--help".to_string()]
+            }))
+        );
+        assert_eq!(
+            parse(&argv(&["dev", "measure", "run", "--project", "p1"])),
+            Ok(Command::Dev(DevCommand::Measure {
+                argv: vec!["run".to_string(), "--project".to_string(), "p1".to_string()]
             }))
         );
     }
