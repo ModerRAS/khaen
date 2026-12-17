@@ -446,12 +446,11 @@ async fn check_reports_stable_codes_for_missing_source_and_bad_json() {
 
 #[tokio::test]
 async fn check_reports_a_network_error_for_an_unreachable_http_source() {
-    // 找一个当前没人监听的端口（绑了就释放）。
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    drop(listener);
+    // 固定用端口 0：TCP 不可能有服务监听端口 0，connect 必然在传输层失败（E_UPDATE_NETWORK）。
+    // 2026-12-17 CI 实测：先 bind 再 drop 取“空闲端口”有竞态——端口在请求前被别的进程占走，
+    // 对方返回非 JSON → 按契约得到 E_UPDATE_PARSE，测试假红（run 50031792119）。
     let dir = TempStateDir::new("update-network");
-    let source = format!("http://127.0.0.1:{port}/releases");
+    let source = "http://127.0.0.1:0/releases".to_string();
     let hub = UpdateHub::new(hub_config(dir.path(), &source));
     let server = spawn_with_update(build_info("0.2.19"), Arc::new(hub)).await;
     let response = request(&server, "POST", "/api/update/check").await;
