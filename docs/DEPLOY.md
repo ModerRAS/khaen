@@ -51,7 +51,7 @@ CI（`.github/workflows/release.yml`，打 `v*` 标签触发）产出：
     sudo ./deploy/rollback.sh              # 回到上一个版本
     sudo ./deploy/rollback.sh 0.1.2        # 回到指定版本
 
-同样只做符号链接原子切换 + 重启，不动 `releases/` 里的任何文件。
+同样只做符号链接原子切换 + 重启，不动 `releases/` 里的任何文件。**在跑的 `khaen-rt-host` 也会被重启**（先 restart rt-host，再 restart daemon），否则 daemon 换了版本而数据面进程还留在旧 release；rt-host 未运行时回滚不会自动把它拉起来（避免意外出声）。
 
 ## 4. 运行时
 
