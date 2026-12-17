@@ -1180,7 +1180,7 @@ fn main() -> Result<()> {
     md.push_str(
         "- 目标曲线为平坦 0 dB；空间权重 μ、频带权重、增益上限均可配置（见 `model::Weights`）。\n",
     );
-    md.push_str("- 离线设计；未在实时引擎/设备上实测。本 13-lane 4.1.2 plan 的 host 准入（`plan_admit`/`plan_probe`）与设备端运行 **NOT_RUN**，由集成/部署阶段验证。\n");
+    md.push_str("- 本 demo 全部指标为合成 plant 的离线仿真预测，不是声学实测。截至 2026-12-17：本 13-lane 4.1.2 plan 的本机 host `plan_admit`/`plan_probe` 已通过（block 256/128/64）；N150 `0.2.56` standalone muted 实机运行已验（block 128 长稳、block 64 + periods=2 短测、xruns=0）；**真实房间/UMIK 声学测量、生产 daemon apply、真实 4.1.2 内容映射与 Sub 参数细调仍 NOT_RUN**。详见 `HANDOFF/20261216-dualrate-cal/REPORT.md` 与 `HANDOFF/20261217-*` 交接。\n");
     md.push_str("- **HF 稳健目标与模拟假设**：plant 采用远场单延迟近似（同一扬声器对各座位共用直达延迟；幅度按位置距离 0.69–3.20 m 变化，座椅间幅度差约 ±2–3 dB，LF 模态/染色保留）。因此 HF 多位置相位相干、可被逐扬声器 FIR 对齐；逐位置 HF 幅度仍受座位间距离幅度差限制（HF 跨位置幅度 std 约 1.6 dB 不变）。真实房间若座位间路径差显著（HF 处 > λ/4），跨座位 HF 相位差不可由逐扬声器滤波器同时对齐；本设计 HF 目标取**功率平均幅度 + 参考位相位**，在该情况下仍稳健（不会出现复平均 LS 的逐位置深谷/尖峰）。\n");
     md.push_str("- **J 定义说明**：J_target = J_mag（全位置功率平均幅度目标误差）+ J_phase（参考位/主听位复误差），J_spatial = LF 跨位置复方差（>300 Hz 权重 0）；目标按逐输入系统目标 T_i（卫星 T；Sub T_sub=T·C_LP）计算，Sub 不进入 HF 目标。这样 J 同时覆盖“目标曲线拟合”“听音位相位/延迟/交越”与“低频空间一致性”，不把不可控的跨座位 HF 相位差计入目标。具体 J 数值见 §3 汇总。\n");
     write_text(&args.out.join("report.md"), &md)?;
