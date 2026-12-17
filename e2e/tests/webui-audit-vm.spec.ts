@@ -1250,7 +1250,7 @@ test('calibration: 四步导航 + 对比重读（写操作只做测量/求解/�
   }
   record.steps = steps
 
-  // 第 4 步：对比面板「重新读取」必须真的再发 GET /api/calibration/compare
+  // 第 4 步：对比面板「重新读取」必须真的再发 GET /api/calibration/compare（T435 硬断言）
   const compareReload = page.locator('button').filter({ hasText: '重新读取' }).first()
   record.compare = { buttonCount: await compareReload.count() }
   if ((await compareReload.count()) > 0) {
@@ -1282,19 +1282,43 @@ test('calibration: 四步导航 + 对比重读（写操作只做测量/求解/�
       await audible.check()
       await page.waitForTimeout(300)
       measure.startDisabledAfterAuth = await start.isDisabled()
-      api.length = 0
-      if (!measure.startDisabledAfterAuth) {
-        await start.click()
-        // 等 job 出现或页面给出 daemon 原文（都是有效结果）
-        await Promise.race([
-          page.locator('.c3-job, .c3-measure-job, [data-testid="measure-job"]').first().waitFor({ state: 'visible', timeout: 30_000 }),
-          page.locator('.error, .k-error, [role=alert]').first().waitFor({ state: 'visible', timeout: 30_000 })
-        ]).catch(() => undefined)
-        await page.waitForTimeout(2500)
-        measure.calls = api
-          .filter((entry) => WRITE_METHODS.has(entry.method))
-          .map((entry) => ({ method: entry.method, path: entry.path, status: entry.status, csrf: entry.csrfHeader !== null, body: entry.body.slice(0, 240) }))
-        measure.pageText = (await page.locator('.app-content').first().innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 600)
+      // T435：默认闭环，通道为空时开始按钮必须仍禁用（不能发注定 400 的请求）；从后台 /groups
+      // 派生通道填入后必须可点，并真的点到出现后端 job —— 不再因为通道空而整段跳过。
+      const groupChannels = await page.evaluate(async () => {
+        const response = await fetch('/api/calibration/groups', { credentials: 'include' })
+        if (!response.ok) return [] as number[]
+        const payload = (await response.json()) as { groups?: Array<{ channels?: number[] }> }
+        const seen = new Set<number>()
+        for (const group of payload.groups ?? []) for (const channel of group.channels ?? []) seen.add(channel)
+        return [...seen].sort((left, right) => left - right)
+      })
+      measure.groupChannels = groupChannels
+      measure.startDisabledEmptyChannels = measure.startDisabledAfterAuth
+      if (groupChannels.length > 0) {
+        await page.locator('.c3-channels').fill(groupChannels.join(','))
+        await page.waitForTimeout(300)
+        measure.startDisabledAfterChannels = await start.isDisabled()
+        measure.startEnabledAfterChannels = !measure.startDisabledAfterChannels
+        if (!measure.startDisabledAfterChannels) {
+          api.length = 0
+          const jobRequest = page
+            .waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname === '/api/calibration/jobs', { timeout: 15_000 })
+            .catch(() => null)
+          await start.click()
+          const capturedJobRequest = await jobRequest
+          measure.requestBody = capturedJobRequest?.postData() ?? ''
+          // 真 daemon + fake 后端：等实际情况（job 面板出现 / daemon 原文出现；两者都不能“没反应”）
+          await Promise.race([
+            page.locator('.c3-progress').first().waitFor({ state: 'visible', timeout: 30_000 }),
+            page.locator('.c3-error, .error, .k-error, [role=alert]').first().waitFor({ state: 'visible', timeout: 30_000 })
+          ]).catch(() => undefined)
+          await page.waitForTimeout(1500)
+          measure.jobIdShown = (await page.locator('.c3-progress').first().innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 300)
+          measure.calls = api
+            .filter((entry) => WRITE_METHODS.has(entry.method))
+            .map((entry) => ({ method: entry.method, path: entry.path, status: entry.status, csrf: entry.csrfHeader !== null, body: entry.body.slice(0, 400) }))
+          measure.pageText = (await page.locator('.app-content').first().innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 600)
+        }
       }
       await shot(page, 'calib-step1-measure')
     }
@@ -1309,8 +1333,40 @@ test('calibration: 四步导航 + 对比重读（写操作只做测量/求解/�
   expect(missing, '四步都必须能点开').toEqual([])
   const shortPanel = steps.filter((entry) => (entry.textLength as number) < 100)
   expect(shortPanel, '每步点开后必须有正文内容').toEqual([])
+  // T435：对比「重新读取」与第 1 步「开始测量」不再只记录 —— 必须真的发请求并走到底。
+  const compare = record.compare as { buttonCount?: number; disabled?: boolean | null; calls?: number[]; panelText?: string }
+  expect(compare.buttonCount, '第 4 步必须有「重新读取对比」按钮').toBe(1)
+  expect(compare.disabled, '「重新读取对比」按钮必须可用').toBe(false)
+  expect(compare.calls, '点「重新读取对比」必须真发 GET /api/calibration/compare 并 200（无工程时也是结构化缺失态）').toEqual([200])
+  expect(String(compare.panelText ?? ''), '重新读取后必须渲染三条曲线对比面板').toContain('三条曲线对比')
+  const measure = record.measure as {
+    audibleCheckbox?: number
+    startButton?: number
+    startDisabled?: boolean | null
+    startDisabledEmptyChannels?: boolean | null
+    groupChannels?: number[]
+    startEnabledAfterChannels?: boolean
+    jobIdShown?: string
+    requestBody?: string
+    calls?: Array<{ method: string; path: string; status: number; csrf: boolean; body: string }>
+  } | undefined
+  expect(measure, '第 1 步测量记录必须存在').toBeDefined()
+  expect(measure?.audibleCheckbox, '第 1 步必须有出声授权勾选项').toBe(1)
+  expect(measure?.startButton, '第 1 步必须有开始测量按钮').toBe(1)
+  expect(measure?.startDisabled, '未勾选出声授权时开始测量必须禁用').toBe(true)
+  expect(measure?.startDisabledEmptyChannels, '默认闭环未填通道时开始测量必须仍禁用（不能发注定 400 的请求）').toBe(true)
+  expect((measure?.groupChannels ?? []).length, '后台 /api/calibration/groups 必须派生通道给默认闭环').toBeGreaterThan(0)
+  expect(measure?.startEnabledAfterChannels, '勾选出声授权并填好后台派生的通道后开始测量必须可用').toBe(true)
+  expect(String(measure?.jobIdShown ?? ''), '点开始测量后页面必须显示后端 job 面板（不能点了没反应）').toMatch(/job-|单点|测量|job/i)
+  const measurePosts = (measure?.calls ?? []).filter((entry) => entry.method === 'POST' && entry.path === '/api/calibration/jobs')
+  expect(measurePosts, '点开始测量必须由页面发出 POST /api/calibration/jobs').toHaveLength(1)
+  expect(measurePosts[0]?.status, '创建测量 job 必须 202').toBe(202)
+  expect(measurePosts[0]?.csrf, '测量写请求必须带 X-KHAEN-CSRF').toBe(true)
+  expect(measurePosts[0]?.body ?? '', '创建测量 job 的回执必须带 job_id 与 ok:true').toMatch(/"job_id":"job-|"ok":true/)
+  expect(String(measure?.requestBody ?? ''), '测量请求必须是 single_point_measure 且显式 audible:true（不出声的静默测量不收）').toContain('"audible":true')
+  expect(String(measure?.requestBody ?? ''), '测量请求必须是 single_point_measure（kind）').toContain('"kind":"single_point_measure"')
   // 写请求一旦发生：不许 403/401，且必须带 CSRF
-  const measureCalls = (record.measure as { calls?: Array<{ status: number; csrf: boolean }> } | undefined)?.calls ?? []
+  const measureCalls = measure?.calls ?? []
   for (const call of measureCalls) {
     expect([403, 401], '测量写请求不能 403/401').not.toContain(call.status)
     expect(call.csrf, '测量写请求必须带 X-KHAEN-CSRF').toBe(true)
