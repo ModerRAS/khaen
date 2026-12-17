@@ -630,11 +630,28 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
   record.routing = { cellCount, menuVisible, filterEditorVisible, filterRowCount }
   await shot(page, 'overlay-routing-after-close')
 
-  // (c) /plan 历史表（只读；历史来自 GET /api/plan/history）
+  // (c) /plan 空态（只读；全新临时栈没有已生效方案与历史版本，空态与禁用原因必须写明，不能是空白/死按钮）
   await goto(page, '/plan')
-  const historyRows = await page.locator('table.history tbody tr').count()
-  const downloadDisabled = await page.locator('.app-content button').filter({ hasText: '下载' }).first().isDisabled().catch(() => null)
-  record.plan = { historyRows, downloadDisabled }
+  const planWritesBefore = api.filter((entry) => WRITE_METHODS.has(entry.method)).length
+  const planSection = page.locator('.app-content section.k-card').first()
+  const historySection = page.locator('.app-content section.k-card').nth(1)
+  const planNoPlan = planSection.locator('p.k-empty.solo').first()
+  const historyEmpty = historySection.locator('p.empty').first()
+  const downloadPlanBtn = page.locator('.app-content button').filter({ hasText: '下载方案文件' }).first()
+  const uploadPlanBtn = page.locator('.app-content button').filter({ hasText: '上传方案' }).first()
+  const openHistoryBtn = page.locator('.app-content button').filter({ hasText: '在新标签打开历史' }).first()
+  record.plan = {
+    noPlanVisible: await planNoPlan.isVisible().catch(() => false),
+    noPlanText: (await planNoPlan.innerText().catch(() => '')).trim(),
+    historyRows: await page.locator('table.history tbody tr').count(),
+    historyEmptyVisible: await historyEmpty.isVisible().catch(() => false),
+    historyEmptyText: (await historyEmpty.innerText().catch(() => '')).trim(),
+    downloadDisabled: await downloadPlanBtn.isDisabled().catch(() => null),
+    downloadTitle: (await downloadPlanBtn.getAttribute('title').catch(() => '')) ?? '',
+    uploadDisabled: await uploadPlanBtn.isDisabled().catch(() => null),
+    openHistoryDisabled: await openHistoryBtn.isDisabled().catch(() => null),
+    writeCalls: api.filter((entry) => WRITE_METHODS.has(entry.method)).length - planWritesBefore
+  }
   await shot(page, 'overlay-plan-history')
 
   // (d) /system 重启确认词：确认词错 → 必须报错且**不发** POST /api/system/restart
@@ -687,6 +704,54 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
     const body = await response.json()
     return { available: body.available, rowsInDom: document.querySelectorAll('[data-testid="buffer-setting-row"]').length }
   })
+  // T433：只改草稿验证「保存缓冲设置 / 保存并重启引擎」按钮的出现与消失（不点保存，零写请求）
+  const bufferRows = fold.locator('[data-testid="buffer-setting-row"]')
+  if ((await bufferRows.count()) > 0) {
+    const firstRow = bufferRows.first()
+    const bufferSaveBtn = fold.locator('[data-testid="buffer-save"]').first()
+    const bufferSaveRestartBtn = fold.locator('.actions button').filter({ hasText: '保存并重启引擎' }).first()
+    const dirtyBadge = fold.locator('.fold__badge').first()
+    const activeMode = async (): Promise<string> =>
+      (await firstRow.locator('.el-radio-button:has(input:checked)').first().innerText().catch(() => '')).trim()
+    const modeBefore = await activeMode()
+    const fixedRadio = firstRow.locator('.el-radio-button', { hasText: '固定' }).first()
+    const adaptiveRadio = firstRow.locator('.el-radio-button', { hasText: '自适应' }).first()
+    const bufferWritesBefore = api.filter((entry) => WRITE_METHODS.has(entry.method)).length
+    const beforeDraft = {
+      activeMode: modeBefore,
+      saveVisible: await bufferSaveBtn.isVisible().catch(() => false),
+      saveRestartVisible: await bufferSaveRestartBtn.isVisible().catch(() => false),
+      dirtyBadgeVisible: await dirtyBadge.isVisible().catch(() => false)
+    }
+    let bufferDraft: Record<string, unknown> = { ...beforeDraft }
+    if (modeBefore.includes('固定') || modeBefore.includes('自适应')) {
+      const other = modeBefore.includes('固定') ? adaptiveRadio : fixedRadio
+      const original = modeBefore.includes('固定') ? fixedRadio : adaptiveRadio
+      await other.click()
+      await page.waitForTimeout(400)
+      bufferDraft = {
+        ...bufferDraft,
+        modeAfterClick: await activeMode(),
+        saveVisibleAfterClick: await bufferSaveBtn.isVisible().catch(() => false),
+        saveDisabledAfterClick: await bufferSaveBtn.isDisabled().catch(() => null),
+        saveRestartVisibleAfterClick: await bufferSaveRestartBtn.isVisible().catch(() => false),
+        dirtyBadgeVisibleAfterClick: await dirtyBadge.isVisible().catch(() => false),
+        dirtyNoteCountAfterClick: await fold.locator('.dirty-note').count(),
+        writeCallsAfterClick: api.filter((entry) => WRITE_METHODS.has(entry.method)).length - bufferWritesBefore
+      }
+      await original.click()
+      await page.waitForTimeout(400)
+      bufferDraft = {
+        ...bufferDraft,
+        modeAfterRestore: await activeMode(),
+        saveVisibleAfterRestore: await bufferSaveBtn.isVisible().catch(() => false),
+        saveRestartVisibleAfterRestore: await bufferSaveRestartBtn.isVisible().catch(() => false),
+        dirtyBadgeVisibleAfterRestore: await dirtyBadge.isVisible().catch(() => false),
+        writeCallsAfterRestore: api.filter((entry) => WRITE_METHODS.has(entry.method)).length - bufferWritesBefore
+      }
+    }
+    aes67.bufferDraft = bufferDraft
+  }
   record.aes67 = aes67
   await shot(page, 'overlay-aes67-buffers')
 
@@ -755,6 +820,7 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
   await shot(page, 'overlay-format-chips')
 
   // (g) /system/logs 过滤下拉（GET /api/system/logs）
+  // T433：切到 rt-host 必须真的重发日志请求；503（无 journalctl）必须把 daemon code 原文显示出来，200 时不能是空白。
   await goto(page, '/system/logs')
   const selects = page.locator('.app-content select')
   const logs: Record<string, unknown> = { selectCount: await selects.count() }
@@ -766,6 +832,13 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
       await selects.first().selectOption(optionValues[1] as string)
       await page.waitForTimeout(900)
       logs.logsCalls = api.filter((entry) => entry.path === '/api/system/logs').map((entry) => entry.status)
+      logs.alertText = (await page.locator('.logs-v2 [role="alert"]').allInnerTexts().catch(() => [] as string[])).join(' | ').replace(/\s+/g, ' ').trim()
+      logs.alertVisible = await page.locator('.logs-v2 [role="alert"]').first().isVisible().catch(() => false)
+      // T433：日志不可用走 role="status"（不是 alert）：503 时页面显示「日志不可用 — logs_unavailable · ...」
+      logs.statusText = (await page.locator('.logs-v2 [role="status"]').allInnerTexts().catch(() => [] as string[])).join(' | ').replace(/\s+/g, ' ').trim()
+      logs.statusVisible = await page.locator('.logs-v2 [role="status"]').first().isVisible().catch(() => false)
+      logs.logLineCount = await page.locator('.logs-v2 .log-lines li').count()
+      logs.pageText = (await page.locator('.logs-v2').innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 500)
     }
   }
   record.logs = logs
@@ -841,6 +914,102 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
     expect(formatRecord.pendingVisibleAfterRevert, '还原后顶栏「未应用的改动」入口必须消失').toBe(false)
   }
   expect(formatRecord.writeCallsAfterRevert, '还原实际值只清草稿，绝不能发出写请求').toBe(0)
+
+  // T433：/plan 空态必须写明原因，禁用下载按钮要带 title；上传/打开历史是真可用按钮
+  const planRecord = record.plan as {
+    noPlanVisible: boolean
+    noPlanText: string
+    historyRows: number
+    historyEmptyVisible: boolean
+    historyEmptyText: string
+    downloadDisabled: boolean | null
+    downloadTitle: string
+    uploadDisabled: boolean | null
+    openHistoryDisabled: boolean | null
+    writeCalls: number
+  }
+  expect(planRecord.noPlanVisible, '/plan 没有已生效方案时必须显示空态说明，不能白屏').toBe(true)
+  expect(planRecord.noPlanText, '/plan 空态必须写明「还没有已生效方案」').toContain('还没有已生效方案')
+  expect(planRecord.historyRows, '全新栈不应有历史版本行').toBe(0)
+  expect(planRecord.historyEmptyVisible, '/plan 无历史版本时必须显示「没有历史版本」空态').toBe(true)
+  expect(planRecord.historyEmptyText, '/plan 历史空态必须写明「没有历史版本」').toContain('没有历史版本')
+  expect(planRecord.downloadDisabled, '/plan 没有可下载方案时「下载方案文件」必须禁用').toBe(true)
+  expect(planRecord.downloadTitle, '/plan 禁用的「下载方案文件」必须带 title 说明原因').toBeTruthy()
+  expect(planRecord.uploadDisabled, '/plan「上传方案…」必须可用').toBe(false)
+  expect(planRecord.openHistoryDisabled, '/plan「在新标签打开历史」必须可用').toBe(false)
+  expect(planRecord.writeCalls, '/plan 只读巡检不能发出写请求').toBe(0)
+
+  // T433：/aes67 缓冲草稿按钮：无草稿时隐藏，切模式后出现且可点，切回后消失（不点保存、零写请求）
+  const aes67Record = record.aes67 as {
+    foldCount: number
+    rowCount?: number
+    saveButtonVisible?: boolean
+    noteVisible?: boolean
+    bufferUnavailable?: { available: boolean; rowsInDom: number }
+    bufferDraft?: {
+      activeMode?: string
+      saveVisible?: boolean
+      saveRestartVisible?: boolean
+      dirtyBadgeVisible?: boolean
+      modeAfterClick?: string
+      saveVisibleAfterClick?: boolean
+      saveDisabledAfterClick?: boolean | null
+      saveRestartVisibleAfterClick?: boolean
+      dirtyBadgeVisibleAfterClick?: boolean
+      dirtyNoteCountAfterClick?: number
+      writeCallsAfterClick?: number
+      modeAfterRestore?: string
+      saveVisibleAfterRestore?: boolean
+      saveRestartVisibleAfterRestore?: boolean
+      dirtyBadgeVisibleAfterRestore?: boolean
+      writeCallsAfterRestore?: number
+    }
+  }
+  expect(aes67Record.foldCount, '/aes67 必须有「缓冲设置」折叠面板').toBeGreaterThan(0)
+  expect(aes67Record.noteVisible, '/aes67 缓冲设置展开后必须有说明').toBe(true)
+  expect(aes67Record.bufferUnavailable?.available, 'process 目标下实时缓冲快照应为 available=false（审计按真实值走）').toBe(false)
+  expect(aes67Record.bufferUnavailable?.rowsInDom, '不可用时也必须显示设置文件派生的两路缓冲行').toBe(2)
+  const bufferDraft = aes67Record.bufferDraft ?? {}
+  expect(bufferDraft.saveVisible, '没有缓冲草稿时「保存缓冲设置」按钮不应出现（与 T49 契约一致）').toBe(false)
+  expect(bufferDraft.dirtyBadgeVisible, '没有缓冲草稿时不应出现「未保存」badge').toBe(false)
+  expect(bufferDraft.modeAfterClick, '切换缓冲模式 radio 后活动模式必须变化').not.toBe(bufferDraft.activeMode)
+  expect(bufferDraft.saveVisibleAfterClick, '有缓冲草稿后「保存缓冲设置」必须出现').toBe(true)
+  expect(bufferDraft.saveDisabledAfterClick, '只切模式、延迟未越界时「保存缓冲设置」必须可用').toBe(false)
+  expect(bufferDraft.saveRestartVisibleAfterClick, '有缓冲草稿后「保存并重启引擎」必须出现').toBe(true)
+  expect(bufferDraft.dirtyBadgeVisibleAfterClick, '有缓冲草稿后折叠头必须显示「未保存」badge').toBe(true)
+  expect(bufferDraft.dirtyNoteCountAfterClick ?? 0, '有缓冲草稿后该行必须标「有未保存的缓冲改动」').toBeGreaterThan(0)
+  expect(bufferDraft.writeCallsAfterClick, '切换缓冲模式只改草稿，绝不能发出写请求').toBe(0)
+  expect(bufferDraft.modeAfterRestore, '切回原模式后活动模式必须恢复').toBe(bufferDraft.activeMode)
+  expect(bufferDraft.saveVisibleAfterRestore, '切回原模式后「保存缓冲设置」必须消失').toBe(false)
+  expect(bufferDraft.saveRestartVisibleAfterRestore, '切回原模式后「保存并重启引擎」必须消失').toBe(false)
+  expect(bufferDraft.dirtyBadgeVisibleAfterRestore, '切回原模式后「未保存」badge 必须消失').toBe(false)
+  expect(bufferDraft.writeCallsAfterRestore, '切回原模式只清草稿，绝不能发出写请求').toBe(0)
+
+  // T433：/logs 切到 rt-host 必须重发请求；503 时显示 daemon 的 code；200 时不能是空白
+  const logsRecord = record.logs as {
+    selectCount: number
+    optionValues?: string[]
+    logsCalls?: number[]
+    alertText?: string
+    alertVisible?: boolean
+    statusText?: string
+    statusVisible?: boolean
+    logLineCount?: number
+    pageText?: string
+  }
+  expect(logsRecord.selectCount, '/system/logs 必须有单位与行数两个下拉').toBeGreaterThanOrEqual(2)
+  expect(logsRecord.optionValues, '/system/logs 单位下拉必须有 daemon / rt-host').toEqual(['daemon', 'rt-host'])
+  expect(logsRecord.logsCalls?.length ?? 0, '切到 rt-host 必须重新请求 GET /api/system/logs').toBeGreaterThan(0)
+  expect((logsRecord.logsCalls ?? []).every((status) => status === 200 || status === 503), '日志请求只允许 200 或环境的 503，不能出现 401/403/其它 5xx：' + JSON.stringify(logsRecord.logsCalls)).toBe(true)
+  expect(logsRecord.pageText?.length ?? 0, '/system/logs 切换后页面必须有内容（不能空白）').toBeGreaterThan(20)
+  if ((logsRecord.logsCalls ?? []).includes(503)) {
+    expect(logsRecord.statusVisible, '日志请求 503 时页面必须显示不可用说明（不能静默成空态）').toBe(true)
+    expect(logsRecord.statusText ?? '', '日志请求 503 时必须显示 daemon 原始 code（logs_unavailable）').toContain('logs_unavailable')
+    expect(logsRecord.statusText ?? '', '日志请求 503 时必须保留 daemon 原始 message 中的原因').toMatch(/journal|logs are unavailable/i)
+  } else {
+    expect(logsRecord.alertVisible ?? false, '日志请求 200 时不应显示错误条').toBe(false)
+    expect(logsRecord.statusVisible ?? false, '日志请求 200 时不应显示不可用说明').toBe(false)
+  }
 })
 
 // ---------------------------------------------------------------------------
