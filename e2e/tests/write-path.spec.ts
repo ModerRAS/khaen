@@ -628,6 +628,47 @@ test('[write-path] 设备预设经顶栏「应用全部」失败保留 daemon co
   }
 })
 
+
+/**
+ * T410：系统信息加载失败（GET /api/system/info 非 2xx）旧代码只显示 `detail ?? code`，
+ * 有 message 时就丢掉 daemon code。这里用假后端返回结构化 503（带 details），真实浏览器里
+ * 断言页面「加载失败」行保留 `code · message · details` 三段。
+ */
+test('[write-path] 系统信息加载失败保留 daemon code/message/details（T410）', async ({ browser }, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium', '写路径 E2E 只在 chromium 跑（CI 同一套流程）')
+  const context = await newContext(browser, 1280, 800, 1)
+  const page = await context.newPage()
+  const body = JSON.stringify({
+    ok: false,
+    error: {
+      code: 'host_link_unavailable',
+      message: 'synthetic system info failure for T410',
+      details: { reason: 'e2e-details' }
+    }
+  })
+  try {
+    await page.route('**/api/system/info', async (route) => {
+      if (route.request().method() !== 'GET') {
+        await route.continue()
+        return
+      }
+      await route.fulfill({ status: 503, contentType: 'application/json', body })
+    })
+    await gotoPage(page, BASE_URL, '/system')
+    const failed = page.locator('.sys-v2 p.warn', { hasText: '读取失败' }).first()
+    await failed.waitFor({ state: 'visible', timeout: 12_000 })
+    const text = await failed.innerText()
+    await settle(page, 300)
+    await shot(page, 'writepath-system-info-load-failed')
+    writeResult('write-path-system-info-load-failed', { status: 503, body, text })
+    expect(text, '读取失败必须带 daemon code').toContain('host_link_unavailable · ')
+    expect(text, '读取失败必须保留 daemon message').toContain('synthetic system info failure for T410')
+    expect(text, '读取失败必须保留 daemon details').toContain('{"reason":"e2e-details"}')
+  } finally {
+    await context.close()
+  }
+})
+
 /**
  * 负向用例：**故意不带 CSRF 的写请求必须 403**。
  *

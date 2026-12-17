@@ -14,6 +14,8 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { audioProfileState, startSpeakerTest, stopSpeakerTest } from '@/stores/audioProfile'
+import type { AudioProfileErrorInfo } from '@/api/audioProfile'
+import { formatDaemonErrorInfo } from '@/api/daemonError'
 import { ensureMeta, metaSpeakerTestReason, metaSpeakerTestState } from '@/stores/meta'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import { speakerSweepConfirm, speakerTestConfirm } from '@/components/common/confirmGate'
@@ -97,18 +99,23 @@ function clearTimer(): void {
   }
 }
 
+/** daemon 原文（code · reason/message）——403 门禁原因和 503 未接线同理，不把 code 吞掉。 */
+function errorReasonWithCode(error: AudioProfileErrorInfo): string {
+  return formatDaemonErrorInfo({ code: error.code, message: error.reason ?? error.detail, details: null })
+}
+
 function errorText(): string {
   const error = audioProfileState.error
   if (error === null) return t('speakerTestUi.failed')
   if (error.status === 409) return t('speakerTestUi.busy')
   // 出声门禁由 daemon 执行（khaen-sound gate）；403 的 reason 原样显示，不改写
   if (error.status === 403 || error.code === 'sound_window_closed') {
-    return t('speakerTestUi.gateDenied', { reason: error.reason ?? error.detail ?? error.code })
+    return t('speakerTestUi.gateDenied', { reason: errorReasonWithCode(error) })
   }
   if (error.status === 503 || error.code === 'not_wired') {
-    return t('speakerTestUi.notWired', { reason: error.reason ?? error.detail ?? error.code })
+    return t('speakerTestUi.notWired', { reason: errorReasonWithCode(error) })
   }
-  return t('speakerTestUi.failedReason', { reason: error.detail ?? error.code })
+  return t('speakerTestUi.failedReason', { reason: errorReasonWithCode(error) })
 }
 
 async function stop(): Promise<void> {

@@ -10,6 +10,7 @@ import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { Download } from '@element-plus/icons-vue'
 import TruthTag from '@/components/TruthTag.vue'
+import { formatDaemonErrorInfo } from '@/api/daemonError'
 import VerdictBadge from './VerdictBadge.vue'
 import {
   resultTruth,
@@ -57,7 +58,7 @@ async function downloadArtifact(artifact: CalibrationArtifact): Promise<void> {
   try {
     const download = await downloadCalibrationArtifact(props.job.id, artifact.name)
     if (download.ok !== true) {
-      const detail = download.error.detail ?? download.error.code
+      const detail = formatDaemonErrorInfo({ code: download.error.code, message: download.error.detail ?? null, details: null })
       ElMessage.error(t('calibrationEdit.artifact.failed') + ': ' + t(download.error.i18nKey) + ' — ' + detail)
       return
     }

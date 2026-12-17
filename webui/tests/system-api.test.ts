@@ -412,6 +412,7 @@ test('classifySystemError maps daemon errors to UI categories', () => {
   )
   assert.equal(disabled.category, 'disabled')
   assert.equal(disabled.reason, 'KHAEN_ALLOW_RESTART is not set')
+  assert.deepEqual(disabled.details, { reason: 'KHAEN_ALLOW_RESTART is not set' }, 'T410: 原始 details 必须保留给 formatDaemonErrorInfo')
 
   const unavailable = classifySystemError(
     new ApiError({
@@ -443,6 +444,7 @@ test('classifySystemError maps daemon errors to UI categories', () => {
   assert.equal(notApi.category, 'unknown')
   assert.equal(notApi.code, 'unknown_error')
   assert.equal(notApi.detail, 'code bug')
+  assert.equal(notApi.details, null)
 })
 
 test('createSystemApi GETs /api/system/info and parses the body', async () => {

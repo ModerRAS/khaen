@@ -716,6 +716,8 @@ export interface SystemErrorInfo {
   detail: string | null
   /** 503/403 时后端给出的具体原因（details.reason）。 */
   reason: string | null
+  /** daemon 原始 details（不丢给下一层；展示用 formatDaemonErrorInfo 的第三段）。 */
+  details: unknown
 }
 
 const SYSTEM_ERROR_KEYS: Record<SystemErrorCategory, string> = {
@@ -760,11 +762,13 @@ export function classifySystemError(error: unknown): SystemErrorInfo {
   let code = 'unknown_error'
   let detail: string | null = null
   let reason: string | null = null
+  let details: unknown = null
 
   if (error instanceof ApiError) {
     code = error.code
     detail = error.message.length > 0 ? error.message : null
     reason = readDetailReason(error.details)
+    details = error.details ?? null
     if (error.status === 0 && code === 'request_timeout') {
       category = 'timeout'
     } else if (error.status === 0) {
@@ -797,7 +801,8 @@ export function classifySystemError(error: unknown): SystemErrorInfo {
     retryable: category === 'network' || category === 'timeout' || category === 'server',
     code,
     detail,
-    reason
+    reason,
+    details
   }
 }
 

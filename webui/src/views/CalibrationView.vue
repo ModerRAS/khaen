@@ -237,7 +237,7 @@ async function saveSettings(): Promise<void> {
       single_point: { centers_hz: centers, tolerance_db: tolerance, min_bands: minBands }
     })
     if (!result.ok) {
-      ElMessage.error(t('calibV2.saveFailed', { reason: result.error.detail ?? result.error.code }))
+      ElMessage.error(t('calibV2.saveFailed', { reason: errorReason(result.error) }))
       return
     }
     ElMessage.success(t('calibV2.savedFields', { fields: result.value.set_fields.join(', ') || t('calibV2.unknown') }))
@@ -260,7 +260,7 @@ async function onMicCalFile(event: Event): Promise<void> {
     const bytes = await file.arrayBuffer()
     const result = await uploadCalibrationMicCal({ bytes, filename: file.name, contentType: file.type || 'text/plain' })
     if (!result.ok) {
-      ElMessage.error(t('calibV2.micFailed', { reason: result.error.detail ?? result.error.code }))
+      ElMessage.error(t('calibV2.micFailed', { reason: errorReason(result.error) }))
       return
     }
     const save = await saveCalibrationWizard({
@@ -275,7 +275,7 @@ async function onMicCalFile(event: Event): Promise<void> {
       }
     })
     if (!save.ok) {
-      ElMessage.error(t('calibV2.saveFailed', { reason: save.error.detail ?? save.error.code }))
+      ElMessage.error(t('calibV2.saveFailed', { reason: errorReason(save.error) }))
       return
     }
     ElMessage.success(t('calibV2.micOk', { sha: result.value.sha256.slice(0, 12) }))
@@ -374,7 +374,7 @@ async function start(): Promise<void> {
       ...(level !== null ? { level_dbfs: level } : {})
     })
     if (!result.ok) {
-      ElMessage.error(t('calibV2.startFailed', { reason: result.error.detail ?? result.error.code }))
+      ElMessage.error(t('calibV2.startFailed', { reason: errorReason(result.error) }))
       return
     }
     go(4)
@@ -447,7 +447,7 @@ async function uploadMeasurementFile(event: Event, role: 'baseline' | 'applied')
     const bytes = await file.arrayBuffer()
     const result = await uploadCalibrationMeasurement({ bytes, filename: file.name, contentType: file.type || 'audio/wav', role })
     if (!result.ok) {
-      ElMessage.error(t('calibV2.measureUploadFailed', { reason: result.error.detail ?? result.error.code }))
+      ElMessage.error(t('calibV2.measureUploadFailed', { reason: errorReason(result.error) }))
       return
     }
     if (role === 'baseline') baselineUpload.value = result.value
@@ -469,7 +469,7 @@ async function saveMeasurementDraft(): Promise<void> {
     plan_sha: planSha.value
   })
   if (!result.ok) {
-    ElMessage.error(t('calibV2.saveFailed', { reason: result.error.detail ?? result.error.code }))
+    ElMessage.error(t('calibV2.saveFailed', { reason: errorReason(result.error) }))
   }
 }
 
@@ -497,7 +497,7 @@ async function startOffline(): Promise<void> {
       min_bands: minBands
     })
     if (!result.ok) {
-      ElMessage.error(t('calibV2.startFailed', { reason: result.error.detail ?? result.error.code }))
+      ElMessage.error(t('calibV2.startFailed', { reason: errorReason(result.error) }))
       return
     }
     go(4)
