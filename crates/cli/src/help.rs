@@ -35,8 +35,8 @@ dev 命令（开发期工具，不用于用户环境；这些工具不随发布�
   khaen dev rt-check <子命令> 离线 RT 契约检查：参数与 rt-check 逐字一致（进程内走 khaen-rt-check 库）
   khaen dev analyze <子命令>  离线 WAV 分析：参数与 khaen-analyze 逐字一致（进程内走 khaen-analyze 库）
   khaen dev render <子命令>   离线测量 WAV 渲染/回读：参数与 khaen-render 逐字一致（进程内走 khaen-render 库）
-  khaen dev cal-tools
-                             未迁移占位：报出原可执行文件名，退出码 4
+  khaen dev cal-tools <工具> [参数…]
+                             13 个离线校准 CLI 的组入口（旧 khaen-* 参数逐字一致；`khaen dev cal-tools list` 看工具）
 
 发布件硬规则：
   /opt/khaen/current/bin 只允许 khaen、khaen-daemon、khaen-rt-host 三个可执行文件。
@@ -47,7 +47,7 @@ dev 命令（开发期工具，不用于用户环境；这些工具不随发布�
 退出码：
   0 成功    1 运行失败（连不上/契约不符/自检有失败项）    2 用法错误
   3 策略闸门拒绝（时段/连续时长/配额；dev sound gate）
-  4 未实现（占位命令或未迁移的 dev 工具）
+  4 未实现（产品占位命令；7 个 dev 工具均已接入口）
   6 声压上限拒绝（dev sound measure/play 预测 SPL > 80 dB SPL；--allow-loud 可显式越权）
 
 环境变量：

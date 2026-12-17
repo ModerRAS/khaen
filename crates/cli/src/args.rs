@@ -112,6 +112,8 @@ pub enum DevCommand {
     Analyze { argv: Vec<String> },
     /// `khaen dev render …`：离线测量 WAV 渲染/回读入口；argv 原样交给 `khaen_render::cli`（与 `khaen-render` 逐字一致）。
     Render { argv: Vec<String> },
+    /// `khaen dev cal-tools …`：13 个离线校准 CLI 的组入口；argv 原样交给 `khaen_cal_tools::cli`（`<工具> [参数…]`）。
+    CalTools { argv: Vec<String> },
     /// 还没迁移的工具（占位，退出码 4，报出原可执行文件名）。
     NotImplemented { tool: String },
 }
@@ -175,7 +177,7 @@ pub const DEV_TOOLS: &[DevTool] = &[
     DevTool {
         name: "cal-tools",
         original: "khaen-cal-tools",
-        status: "未迁移",
+        status: "已接入口：`khaen dev cal-tools <工具> [参数…]`（13 个工具，旧 khaen-* 参数逐字一致）",
     },
     DevTool {
         name: "render",
@@ -365,6 +367,12 @@ fn parse_dev(args: &[String]) -> Result<DevCommand, ParseError> {
             argv: rest.to_vec(),
         });
     }
+    // 13 个离线校准 CLI 的组入口：整段 argv 留给组内分派（`list`/`help`/未知工具由库处理）。
+    if head == "cal-tools" {
+        return Ok(DevCommand::CalTools {
+            argv: rest.to_vec(),
+        });
+    }
     if args
         .iter()
         .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
@@ -548,11 +556,11 @@ mod tests {
     #[test]
     fn dev_namespace_is_separate_from_product_commands() {
         assert_eq!(parse(&argv(&["dev"])), Ok(Command::Dev(DevCommand::List)));
-        // `sound` / `measure` / `motu` / `rt-check` / `analyze` / `render` 有自己的解析器（argv 逐字转发），单独覆盖。
+        // `sound` / `measure` / `motu` / `rt-check` / `analyze` / `render` / `cal-tools` 有自己的解析器（argv 逐字转发），单独覆盖。
         for tool in DEV_TOOLS.iter().filter(|tool| {
             !matches!(
                 tool.name,
-                "sound" | "measure" | "motu" | "rt-check" | "analyze" | "render"
+                "sound" | "measure" | "motu" | "rt-check" | "analyze" | "render" | "cal-tools"
             )
         }) {
             assert_eq!(

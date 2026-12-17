@@ -39,3 +39,7 @@ khaen-analyze = { path = "../analyze" }
 # `khaen dev render` 复用 khaen-render 的库入口（cli::run，与旧 khaen-render 逐字一致）；
 # 只做离线 WAV 合成/回读/频段电平，不碰 ALSA、不播放；旧 bin 仍是研发工具，不进发布件。
 khaen-render = { path = "../render" }
+
+# `khaen dev cal-tools` 复用 khaen-cal-tools 的库入口（cli::run + 13 个 tools::* 模块）；
+# 旧 13 个 `khaen-*` bin 仍是研发工具、不进发布件；全部离线计算，无设备路径。
+khaen-cal-tools = { path = "../cal-tools" }

@@ -469,6 +469,7 @@ name = "khaen-cli"
 version = "0.2.57"
 dependencies = [
  "khaen-analyze",
+ "khaen-cal-tools",
  "khaen-measure",
  "khaen-motu-cuemix",
  "khaen-render",

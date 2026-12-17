@@ -4,8 +4,8 @@
 //! 可执行文件，研发期工具（`khaen-sound`、`khaen-analyze`、`khaen-cal-tools` …）不再分发；
 //! 但它们的能力还在，于是统一挂到 `khaen dev …` 下面：入口唯一，产品面干净。
 //!
-//! 纪律：已迁移的就真能用（**进程内**复用库逻辑，见 [`sound`]），没迁移的只报
-//! 「未迁移 + 原可执行文件名」并返回 4。
+//! 纪律：7 个 dev 工具现在全部已接入口、真能用（**进程内**复用库逻辑，见 [`sound`]）；
+//! 保留 `NotImplemented` 兜底，只用于以后新增工具时如实报「未迁移 + 原可执行文件名」并返回 4。
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,6 +24,7 @@ pub fn run(command: &DevCommand) -> i32 {
         DevCommand::RtCheck { argv } => rt_check::run(argv),
         DevCommand::Analyze { argv } => analyze::run(argv),
         DevCommand::Render { argv } => render::run(argv),
+        DevCommand::CalTools { argv } => cal_tools::run(argv),
     }
 }
 
@@ -45,6 +46,7 @@ fn list() -> i32 {
     println!("  khaen dev rt-check 的参数与 rt-check 逐字一致（全部在 khaen 进程内执行）。");
     println!("  khaen dev analyze 的参数与 khaen-analyze 逐字一致（全部在 khaen 进程内执行）。");
     println!("  khaen dev render 的参数与 khaen-render 逐字一致（全部在 khaen 进程内执行）。");
+    println!("  khaen dev cal-tools <工具> [参数…] 的 13 个工具参数与旧 khaen-* 逐一逐字一致（全部在 khaen 进程内执行）。");
     EXIT_OK
 }
 
@@ -62,7 +64,7 @@ fn not_migrated(tool: &str) -> i32 {
         "  原工具：{}（只在工作区构建，不进发布件）",
         original_of(tool)
     );
-    eprintln!("  已接入：khaen dev sound（与 khaen-sound 逐字一致）、khaen dev measure（与 khaen-measure 逐字一致）、khaen dev motu（与 khaen-motu 逐字一致）、khaen dev rt-check（与 rt-check 逐字一致）、khaen dev analyze（与 khaen-analyze 逐字一致）、khaen dev render（与 khaen-render 逐字一致）");
+    eprintln!("  已接入：khaen dev sound（与 khaen-sound 逐字一致）、khaen dev measure（与 khaen-measure 逐字一致）、khaen dev motu（与 khaen-motu 逐字一致）、khaen dev rt-check（与 rt-check 逐字一致）、khaen dev analyze（与 khaen-analyze 逐字一致）、khaen dev render（与 khaen-render 逐字一致）、khaen dev cal-tools（13 个工具与旧 khaen-* 逐字一致）");
     EXIT_NOT_IMPLEMENTED
 }
 
@@ -108,6 +110,14 @@ pub mod analyze {
 pub mod render {
     pub fn run(argv: &[String]) -> i32 {
         khaen_render::cli::run(argv)
+    }
+}
+
+/// `khaen dev cal-tools …`：argv 原样交给 `khaen_cal_tools::cli::run`（13 个旧 `khaen-*` 校准 CLI 的组入口）。
+/// `<工具>` 可写全名或短名；工具自己的退出码原样保留，组入口用法错误返回 2。
+pub mod cal_tools {
+    pub fn run(argv: &[String]) -> i32 {
+        khaen_cal_tools::cli::run(argv)
     }
 }
 

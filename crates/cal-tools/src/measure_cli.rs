@@ -72,7 +72,9 @@ impl Args {
     /// 从进程参数构造（跳过 argv[0]）。
     pub fn from_env() -> Self {
         Args {
-            items: std::env::args().skip(1).collect(),
+            // 由 `khaen dev cal-tools` 在进程内调用时，`crate::cli::argv()` 返回分派后的子工具参数；
+            // 旧 bin 直接调用时它回落到 `std::env::args().skip(1)`。
+            items: crate::cli::argv(),
             index: 0,
         }
     }

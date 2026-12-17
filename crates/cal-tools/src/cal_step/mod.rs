@@ -407,7 +407,7 @@ pub struct Args {
 
 impl Default for Args {
     fn default() -> Self {
-        Self::from_items(std::env::args().skip(1))
+        Self::from_items(crate::cli::argv())
     }
 }
 
