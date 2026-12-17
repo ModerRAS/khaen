@@ -39,6 +39,8 @@ case "$PHASE" in
     npx playwright test --project=chromium tests/known-bugs.spec.ts || rc=1
     # Phase 4：写路径（真实 client + 真实 CSRF）。0.2.13 的 403 就是只读 E2E 漏掉的。
     npx playwright test --project=chromium tests/write-path.spec.ts || rc=1
+    # 属性页输入/应用/回读：T412 起进 CI（2xx 回读一致 + 回读不一致报错），同时钉住旧页本机任务名。
+    npx playwright test --project=chromium tests/webui-inputs-stick.spec.ts || rc=1
     # 判据自检放最后：它证明遮挡检测本身还活着（防"为了跑绿放宽判据"）
     npx playwright test --project=chromium tests/criteria-selfcheck.spec.ts || rc=1
     if [ "${SKIP_PHASE2:-0}" != "1" ]; then

@@ -212,7 +212,8 @@ test('校准向导（旧页）任务名：打字后刷新仍在（本机备忘�
   await expect(labelInput).toBeVisible()
   const note = page.locator('[data-testid="calibv2-label-note"]')
   await expect(note).toBeVisible()
-  await expect(note).toContainText('本机')
+  // 文案在 T406 附近改为「只存在这台浏览器里，不会上传；刷新后还在。」；旧断言还找「本机」。
+  await expect(note).toContainText('只存在这台浏览器里')
   await labelInput.click()
   await labelInput.press('ControlOrMeta+a')
   await labelInput.pressSequentially('e2e-memo-20261213', { delay: 40 })
@@ -220,6 +221,89 @@ test('校准向导（旧页）任务名：打字后刷新仍在（本机备忘�
   await page.reload()
   const afterReload = page.locator('.calib-v2 .field input[type="text"]').first()
   await expect(afterReload, 'the local memo must survive a reload').toHaveValue('e2e-memo-20261213')
+})
+
+
+/** T412：通道属性真点击「应用」——假后端 2xx + 回读一致（PUT 必须带 CSRF，草稿清空）。 */
+test('通道属性页：应用成功 → PUT 带 CSRF → 回读一致并清空草稿（假后端 2xx）', async ({ page }) => {
+  await pinChinese(page)
+  let level = 0
+  const puts: Array<{ id: string; patch: Record<string, unknown>; csrf: string | null }> = []
+  await page.route('**/api/channels**', async (route) => {
+    const request = route.request()
+    if (request.method() === 'GET') {
+      const body = JSON.parse(JSON.stringify(CHANNELS_BODY)) as { channels: Array<{ attr: { level_db: number } }> }
+      body.channels[0]!.attr.level_db = level
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) })
+      return
+    }
+    if (request.method() === 'PUT') {
+      const id = decodeURIComponent(new URL(request.url()).pathname.split('/').pop() ?? '')
+      const patch = JSON.parse(request.postData() ?? '{}') as Record<string, unknown>
+      puts.push({ id, patch, csrf: request.headers()['x-khaen-csrf'] ?? null })
+      if (id === 'out-0' && typeof patch.level_db === 'number') level = patch.level_db
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' })
+      return
+    }
+    await route.continue()
+  })
+  await page.goto('/attrs')
+  const input = page.locator('table.attrs tbody tr').first().locator('td.edit-cell input').nth(1)
+  await expect(input).toBeVisible()
+  await input.click()
+  await input.press('ControlOrMeta+a')
+  await input.pressSequentially('-12.5', { delay: 50 })
+  await input.blur()
+  const apply = page.locator('.attrs-panel .toolbar button.k-btn.primary')
+  await expect(apply, '改一格后「应用」必须可用').toBeEnabled()
+  const putRequest = page.waitForRequest((request) => request.method() === 'PUT' && new URL(request.url()).pathname === '/api/channels/out-0')
+  const reloaded = page.waitForResponse((response) => response.request().method() === 'GET' && new URL(response.url()).pathname === '/api/channels')
+  await apply.click()
+  const sent = await putRequest
+  const response = await reloaded
+  expect(response.status(), '回读 GET /api/channels 必须 200').toBe(200)
+  expect(sent.headers()['x-khaen-csrf'] ?? null, 'PUT /api/channels 必须经页面 client 带 CSRF').not.toBeNull()
+  expect(JSON.parse(sent.postData() ?? '{}'), '只发改动字段 level_db').toEqual({ level_db: -12.5 })
+  await expect(input, '回读为 daemon 的新值').toHaveValue('-12.5')
+  await expect(apply, '回读一致后草稿清空、应用禁用').toBeDisabled()
+  await expect(page.locator('.attrs-panel p.error[role="alert"]')).toHaveCount(0)
+  expect(puts).toHaveLength(1)
+  expect(puts[0]?.id).toBe('out-0')
+})
+
+/** T412：写被接受（2xx）但回读仍是旧值 → 必须报「回读与预期不一致」，不假成功、保留草稿可重试。 */
+test('通道属性页：写入 2xx 但回读不一致 → 报回读不一致并保留草稿（假后端）', async ({ page }) => {
+  await pinChinese(page)
+  let putSeen = false
+  await page.route('**/api/channels**', async (route) => {
+    const request = route.request()
+    if (request.method() === 'GET') {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(CHANNELS_BODY) })
+      return
+    }
+    if (request.method() === 'PUT') {
+      putSeen = true
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' })
+      return
+    }
+    await route.continue()
+  })
+  await page.goto('/attrs')
+  const input = page.locator('table.attrs tbody tr').first().locator('td.edit-cell input').nth(1)
+  await expect(input).toBeVisible()
+  await input.click()
+  await input.press('ControlOrMeta+a')
+  await input.pressSequentially('-12.5', { delay: 50 })
+  await input.blur()
+  const apply = page.locator('.attrs-panel .toolbar button.k-btn.primary')
+  await expect(apply).toBeEnabled()
+  await apply.click()
+  const alert = page.locator('.attrs-panel p.error[role="alert"]').first()
+  await expect(alert, '回读不符必须可见报错').toBeVisible()
+  await expect(alert).toContainText('回读与预期不一致')
+  expect(putSeen, '必须先真的发出 PUT').toBe(true)
+  await expect(input, '草稿保留，便于核对后重试').toHaveValue('-12.5')
+  await expect(apply, '回读不一致后仍可重试').toBeEnabled()
 })
 
 /*
