@@ -33,7 +33,8 @@ dev 命令（开发期工具，不用于用户环境；这些工具不随发布�
   khaen dev measure <子命令>  研发期测量工具：参数与 khaen-measure 逐字一致（进程内走 khaen-measure 库）
   khaen dev motu <子命令>     MOTU CueMix 控制：参数与 khaen-motu 逐字一致（进程内走 khaen-motu-cuemix 库）
   khaen dev rt-check <子命令> 离线 RT 契约检查：参数与 rt-check 逐字一致（进程内走 khaen-rt-check 库）
-  khaen dev analyze|cal-tools|render
+  khaen dev analyze <子命令>  离线 WAV 分析：参数与 khaen-analyze 逐字一致（进程内走 khaen-analyze 库）
+  khaen dev cal-tools|render
                              未迁移占位：报出原可执行文件名，退出码 4
 
 发布件硬规则：

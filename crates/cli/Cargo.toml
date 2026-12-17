@@ -31,3 +31,7 @@ khaen-motu-cuemix = { path = "../motu-cuemix" }
 # `khaen dev rt-check` 复用 khaen-rt-check 的库入口（cli::run，与旧 rt-check 逐字一致）；
 # rt-check 仍是研发/CI 工具，不进发布件；它是纯 std 库，无新第三方依赖。
 khaen-rt-check = { path = "../rt-check" }
+
+# `khaen dev analyze` 复用 khaen-analyze 的库入口（cli::run，与旧 khaen-analyze 逐字一致）；
+# 只读 WAV、只写 JSON，无设备/网络路径；旧 bin 仍是研发工具，不进发布件。
+khaen-analyze = { path = "../analyze" }

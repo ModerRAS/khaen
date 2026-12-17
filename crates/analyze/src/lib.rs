@@ -28,6 +28,7 @@
 //! 见 codes 模块：CLI 退出码 0 = 成功、2 = 输入/用法错误、1 = 写输出失败；错误写 stderr
 //! 一行 "khaen-analyze: <CODE>: <message>"。
 
+pub mod cli;
 pub mod compare;
 pub mod envelope;
 pub mod json;
