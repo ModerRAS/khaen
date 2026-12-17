@@ -1320,33 +1320,130 @@ test('calibration: 四步导航 + 对比重读（写操作只做测量/求解/�
 // ---------------------------------------------------------------------------
 // 8. 下载类 GET：诊断包 / 系数（client.getRaw / getRawBytes 路径）
 // ---------------------------------------------------------------------------
-test('downloads: 诊断包与系数导出能真的拿到内容', async ({ browser }) => {
+test('downloads: 诊断包与系数导出必须真的拿到正确内容（T434 补硬断言）', async ({ browser }) => {
   const page = await newLoggedInPage(browser)
   const errors = watchErrors(page)
   await goto(page, '/system')
   const record: Record<string, unknown> = {}
   const api = watchApi(page)
 
+  // ---- 1) 诊断包（GET /api/system/diagnostics → getRawBytes → blob 下载）
   const diagnostics = page.locator('.app-content button').filter({ hasText: '下载诊断包' }).first()
   record.diagnosticsButton = await diagnostics.count()
-  if ((await diagnostics.count()) > 0 && !(await diagnostics.isDisabled())) {
-    api.length = 0
+  api.length = 0
+  let diagnosticsDownloaded = false
+  let diagnosticsBytes = 0
+  let diagnosticsSchema = ''
+  if (record.diagnosticsButton === 1 && !(await diagnostics.isDisabled())) {
     const downloadPromise = page.waitForEvent('download', { timeout: 20_000 }).catch(() => null)
     await diagnostics.click()
     const download = await downloadPromise
-    record.diagnostics = {
-      downloaded: download !== null,
-      filename: download?.suggestedFilename() ?? null,
-      calls: api.filter((entry) => entry.path === '/api/system/diagnostics').map((entry) => entry.status)
-    }
+    diagnosticsDownloaded = download !== null
     if (download) {
       const target = path.join(EVIDENCE, 'download-diagnostics.bin')
       await download.saveAs(target).catch(() => undefined)
-      record.diagnosticsBytes = fs.existsSync(target) ? fs.statSync(target).size : 0
+      if (fs.existsSync(target)) {
+        diagnosticsBytes = fs.statSync(target).size
+        try {
+          const parsed = JSON.parse(fs.readFileSync(target, 'utf8')) as { schema?: unknown }
+          diagnosticsSchema = String(parsed.schema ?? '')
+        } catch {
+          diagnosticsSchema = ''
+        }
+      }
+    }
+    record.diagnostics = {
+      buttonCount: record.diagnosticsButton,
+      buttonDisabled: false,
+      downloaded: diagnosticsDownloaded,
+      filename: download?.suggestedFilename() ?? null,
+      calls: api.filter((entry) => entry.path === '/api/system/diagnostics').map((entry) => entry.status),
+      bytes: diagnosticsBytes,
+      schema: diagnosticsSchema
+    }
+  } else {
+    record.diagnostics = {
+      buttonCount: record.diagnosticsButton,
+      buttonDisabled: await diagnostics.isDisabled().catch(() => null),
+      downloaded: false
     }
   }
+
+  // ---- 2) 当前系数导出（GET /api/coeff → fetchCoeffJson → JSON 原样落盘）
+  const coeff = page.locator('.app-content button').filter({ hasText: '导出当前系数' }).first()
+  record.coeffButton = await coeff.count()
+  api.length = 0
+  let coeffDownloaded = false
+  let coeffJsonText = ''
+  let coeffMatchesApi = false
+  if (record.coeffButton === 1 && !(await coeff.isDisabled())) {
+    const downloadPromise = page.waitForEvent('download', { timeout: 20_000 }).catch(() => null)
+    await coeff.click()
+    const download = await downloadPromise
+    coeffDownloaded = download !== null
+    if (download) {
+      const target = path.join(EVIDENCE, 'download-coeff.json')
+      await download.saveAs(target).catch(() => undefined)
+      if (fs.existsSync(target)) coeffJsonText = fs.readFileSync(target, 'utf8')
+    }
+    // watchApi 的响应体是异步读的：等 /api/coeff 那条有 body 再比较
+    await expect.poll(() => api.find((entry) => entry.path === '/api/coeff')?.body?.length ?? 0, { timeout: 5000 }).toBeGreaterThan(0)
+    const coeffCall = api.filter((entry) => entry.path === '/api/coeff').at(-1)
+    try {
+      coeffMatchesApi =
+        coeffCall !== undefined &&
+        JSON.stringify(JSON.parse(coeffJsonText)) === JSON.stringify(JSON.parse(coeffCall.body))
+    } catch {
+      coeffMatchesApi = false
+    }
+    let topLevelKeys: string[] = []
+    try {
+      topLevelKeys = Object.keys(JSON.parse(coeffJsonText) as Record<string, unknown>).slice(0, 12)
+    } catch {
+      topLevelKeys = []
+    }
+    record.coeff = {
+      buttonCount: record.coeffButton,
+      buttonDisabled: false,
+      downloaded: coeffDownloaded,
+      filename: download?.suggestedFilename() ?? null,
+      calls: api.filter((entry) => entry.path === '/api/coeff').map((entry) => entry.status),
+      bytes: fs.existsSync(path.join(EVIDENCE, 'download-coeff.json'))
+        ? fs.statSync(path.join(EVIDENCE, 'download-coeff.json')).size
+        : 0,
+      matchesApi: coeffMatchesApi,
+      topLevelKeys
+    }
+  } else {
+    record.coeff = {
+      buttonCount: record.coeffButton,
+      buttonDisabled: await coeff.isDisabled().catch(() => null),
+      downloaded: false
+    }
+  }
+  record.writeCalls = api
+    .filter((entry) => ['POST', 'PUT', 'PATCH', 'DELETE'].includes(entry.method))
+    .map((entry) => entry.method + ' ' + entry.path)
+
   await shot(page, 'downloads-system')
   writeResult('downloads', record)
+
+  // 硬断言（T434）：两个下载入口都必须一步到位给出正确内容
+  expect(record.diagnosticsButton, '诊断包按钮必须存在').toBe(1)
+  expect(record.coeffButton, '导出当前系数按钮必须存在').toBe(1)
+  const diag = record.diagnostics as Record<string, unknown>
+  expect(diag.downloaded, '诊断包必须真的触发下载').toBe(true)
+  expect(String(diag.filename ?? ''), '诊断包文件名必须以 khaen-diagnostics- 开头 .json 结尾').toMatch(/^khaen-diagnostics-.*\.json$/)
+  expect(diag.calls, 'GET /api/system/diagnostics 必须 200').toEqual([200])
+  expect(Number(diag.bytes ?? 0), '诊断包文件不能为空').toBeGreaterThan(1000)
+  expect(diag.schema, '诊断包必须是 khaen-diagnostics/v1 JSON').toBe('khaen-diagnostics/v1')
+  const cf = record.coeff as Record<string, unknown>
+  expect(cf.downloaded, '导出当前系数必须真的触发下载').toBe(true)
+  expect(String(cf.filename ?? ''), '系数文件名必须以 khaen-coeff- 开头 .json 结尾').toMatch(/^khaen-coeff-.*\.json$/)
+  expect(cf.calls, 'GET /api/coeff 必须 200').toEqual([200])
+  expect(Number(cf.bytes ?? 0), '系数 JSON 文件不能为空').toBeGreaterThan(2)
+  expect(cf.matchesApi, '下载的系数 JSON 必须与 GET /api/coeff 响应体等价').toBe(true)
+  expect(record.writeCalls, '下载只读，不得发出写请求').toEqual([])
   expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
   expect(errors.consoleErrors, 'console.error 必须为 0').toEqual([])
 })
