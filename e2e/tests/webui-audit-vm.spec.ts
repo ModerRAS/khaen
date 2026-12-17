@@ -245,7 +245,7 @@ test.afterEach(async ({ browser }) => {
 // ---------------------------------------------------------------------------
 // 1. 登录按钮：表单登录必须一步到位
 // ---------------------------------------------------------------------------
-test('login: 表单登录一步到位 + 会话自述一致', async ({ browser }) => {
+test('login: 表单登录一步到位 + 会话自述一致 + 登录页语言切换与刷新后保持', async ({ browser }) => {
   const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, locale: 'zh-CN' })
   const page = await context.newPage()
   const api = watchApi(page)
@@ -253,6 +253,46 @@ test('login: 表单登录一步到位 + 会话自述一致', async ({ browser })
 
   await page.goto(BASE_URL + '/login', { waitUntil: 'domcontentloaded' })
   await page.waitForSelector('.login-card__form', { timeout: 15_000 })
+
+  // T438：登录页是壳层唯一的语言切换入口（.login-card__locale；登录后用户菜单只有主题/退出）。
+  // 必须真的切到英文、写入 localStorage / <html lang>，整页刷新后仍保持英文，再切回中文登录。
+  const localeButton = page.locator('.login-card__locale').first()
+  const readLocale = async (): Promise<Record<string, unknown>> => ({
+    label: (await page.locator('.login-card__locale').first().innerText().catch(() => '')).trim(),
+    submit: (await page.locator('.login-card__submit').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim(),
+    htmlLang: await page.evaluate(() => document.documentElement.lang).catch(() => null),
+    stored: await page.evaluate(() => localStorage.getItem('khaen.locale')).catch(() => null)
+  })
+  const locale: Record<string, unknown> = { buttonCount: await localeButton.count(), initial: await readLocale() }
+  if (locale.buttonCount === 1) {
+    await localeButton.click()
+    await page.waitForTimeout(350)
+    locale.afterClickEn = await readLocale()
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.login-card__form', { timeout: 15_000 })
+    await page.waitForTimeout(450)
+    locale.afterReloadEn = await readLocale()
+    await page.locator('.login-card__locale').first().click()
+    await page.waitForTimeout(350)
+    locale.afterBackZh = await readLocale()
+  }
+  expect(locale.buttonCount, '登录页必须有语言切换按钮').toBe(1)
+  const loc = locale as Record<string, { label?: string; submit?: string; htmlLang?: string | null; stored?: string | null }>
+  expect(loc.initial?.label, '默认中文时语言按钮显示当前语言').toBe('简体中文')
+  expect(loc.initial?.submit, '默认中文登录按钮应是「登录」').toBe('登录')
+  expect(loc.initial?.htmlLang).toBe('zh-CN')
+  expect(loc.afterClickEn?.label, '点语言按钮后必须切换为 English').toBe('English')
+  expect(loc.afterClickEn?.submit, '切英文后登录按钮文案必须立即变成 Sign in').toBe('Sign in')
+  expect(loc.afterClickEn?.htmlLang, '切英文后 <html lang> 必须为 en-US').toBe('en-US')
+  expect(loc.afterClickEn?.stored, '切英文后必须写入 localStorage[khaen.locale]').toBe('en-US')
+  expect(loc.afterReloadEn?.label, '整页刷新后必须仍是英文').toBe('English')
+  expect(loc.afterReloadEn?.submit, '刷新后登录按钮仍应是 Sign in').toBe('Sign in')
+  expect(loc.afterReloadEn?.htmlLang).toBe('en-US')
+  expect(loc.afterReloadEn?.stored).toBe('en-US')
+  expect(loc.afterBackZh?.label, '再点一次必须切回简体中文').toBe('简体中文')
+  expect(loc.afterBackZh?.submit).toBe('登录')
+  expect(loc.afterBackZh?.htmlLang).toBe('zh-CN')
+  expect(loc.afterBackZh?.stored).toBe('zh-CN')
 
   const password = page.locator('.login-card__form input[type=password]').first()
   await password.fill(PASSWORD)
@@ -275,7 +315,7 @@ test('login: 表单登录一步到位 + 会话自述一致', async ({ browser })
 
   expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
   expect(errors.consoleErrors, 'console.error 必须为 0').toEqual([])
-  writeResult('login', { loginCall, sessionBody: { authenticated: sessionBody.authenticated, csrfLength: sessionBody.csrf.length }, errors })
+  writeResult('login', { loginCall, sessionBody: { authenticated: sessionBody.authenticated, csrfLength: sessionBody.csrf.length }, locale, errors })
   await context.close()
 })
 
@@ -420,8 +460,9 @@ test('inventory: 逐页清点可交互控件（含禁用与原因）', async ({ 
 // ---------------------------------------------------------------------------
 // 4. 壳层：侧栏 11 项逐个点开 / 主题 / 折叠 / 语言 / 刷新
 // ---------------------------------------------------------------------------
-test('shell: 侧栏 11 项逐个点击导航 + 主题/折叠/语言/刷新', async ({ browser }) => {
+test('shell: 侧栏 11 项逐个点击导航 + 主题/折叠/刷新（只读；语言在登录页）', async ({ browser }) => {
   const page = await newLoggedInPage(browser)
+  const api = watchApi(page)
   const errors = watchErrors(page)
   await goto(page, '/')
   const rows: Array<Record<string, unknown>> = []
@@ -443,6 +484,170 @@ test('shell: 侧栏 11 项逐个点击导航 + 主题/折叠/语言/刷新', asy
 
   const failed = rows.filter((row) => row.navigated === false)
   expect(failed, '侧栏每个菜单项点下去都必须真的切到对应路由').toEqual([])
+
+  // T438：旧用例标题写了主题/折叠/刷新，实际只点了导航。现在真正点这些壳层控件并硬断言效果。
+  // (a) 折叠：点 brand__collapse → 壳层 collapsed / 标签消失 / aria 反转 / localStorage 持久化 → reload 保持 → 再点展开。
+  const appShell = page.locator('.app-shell').first()
+  const collapseBtn = page.locator('.app-sidebar .brand__collapse').first()
+  const navLabels = page.locator('.app-sidebar .nav-item__label')
+  const sidebarState = async (): Promise<Record<string, unknown>> => ({
+    collapsed: await appShell.evaluate((element) => element.classList.contains('app-shell--collapsed')).catch(() => null),
+    labels: await navLabels.count(),
+    aria: (await page.locator('.app-sidebar .brand__collapse').first().getAttribute('aria-label').catch(() => '')) ?? '',
+    stored: await page.evaluate(() => localStorage.getItem('khaen.sidebar')).catch(() => null)
+  })
+  const collapse: Record<string, unknown> = { buttonCount: await collapseBtn.count(), before: await sidebarState() }
+  if (collapse.buttonCount === 1) {
+    await collapseBtn.click()
+    await page.waitForTimeout(450)
+    collapse.afterCollapse = await sidebarState()
+    await shot(page, 'shell-collapsed')
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.app-shell', { timeout: 15_000 })
+    await page.waitForTimeout(900)
+    collapse.afterReload = await sidebarState()
+    await page.locator('.app-sidebar .brand__collapse').first().click()
+    await page.waitForTimeout(450)
+    collapse.afterExpand = await sidebarState()
+    await shot(page, 'shell-expanded')
+  }
+  const cs = collapse as Record<string, Record<string, unknown>>
+  expect(collapse.buttonCount, '侧栏必须有折叠按钮').toBe(1)
+  expect(cs.before?.collapsed, '1440 宽全新会话默认应展开侧栏').toBe(false)
+  expect(cs.before?.labels, '展开时 11 个导航项的可见文字标签应齐全').toBe(NAV.length)
+  expect(cs.before?.aria, '展开时折叠按钮 aria 应为「收起侧栏」').toBe('收起侧栏')
+  expect(cs.afterCollapse?.collapsed, '点折叠后壳层必须进入 app-shell--collapsed 态').toBe(true)
+  expect(cs.afterCollapse?.labels, '折叠后导航文字标签必须消失（只留图标）').toBe(0)
+  expect(cs.afterCollapse?.aria, '折叠后 aria 必须变为「展开侧栏」').toBe('展开侧栏')
+  expect(cs.afterCollapse?.stored, '折叠状态必须写入 localStorage[khaen.sidebar]').toBe('collapsed')
+  expect(cs.afterReload?.collapsed, '整页刷新后折叠状态必须保持').toBe(true)
+  expect(cs.afterReload?.labels, '刷新后仍应保持折叠（不能闪回展开）').toBe(0)
+  expect(cs.afterReload?.aria).toBe('展开侧栏')
+  expect(cs.afterExpand?.collapsed, '再点展开后必须恢复 expanded 态').toBe(false)
+  expect(cs.afterExpand?.labels, '展开后 11 个导航文字标签必须回来').toBe(NAV.length)
+  expect(cs.afterExpand?.aria, '展开后 aria 必须变回「收起侧栏」').toBe('收起侧栏')
+  expect(cs.afterExpand?.stored, '展开状态必须写入 localStorage[khaen.sidebar]').toBe('expanded')
+
+  // (b) 主题：顶栏快捷按钮 + 用户菜单三条命令都要真的改 html[data-theme]/mode、dark class、meta、localStorage。
+  const readTheme = async (): Promise<Record<string, unknown>> =>
+    page.evaluate(() => ({
+      theme: document.documentElement.getAttribute('data-theme'),
+      mode: document.documentElement.getAttribute('data-theme-mode'),
+      darkClass: document.documentElement.classList.contains('dark'),
+      colorScheme: document.documentElement.style.colorScheme,
+      meta: document.getElementById('khaen-theme-color')?.getAttribute('content') ?? null,
+      stored: localStorage.getItem('khaen.theme')
+    })).catch(() => ({ theme: null, mode: null, darkClass: null, colorScheme: null, meta: null, stored: null }))
+  const themeBtn = page.locator('.app-sidebar .sidebar-footer button[aria-label="切换深浅色"]').first()
+  const theme: Record<string, unknown> = { quickButtonCount: await themeBtn.count(), initial: await readTheme() }
+  if (theme.quickButtonCount === 1) {
+    await themeBtn.click()
+    await page.waitForTimeout(350)
+    theme.afterQuickToggle = await readTheme()
+    await themeBtn.click()
+    await page.waitForTimeout(350)
+    theme.afterQuickToggleBack = await readTheme()
+  }
+  const menuBtn = page.locator('.app-sidebar .sidebar-footer button[aria-label="用户菜单"]').first()
+  theme.menuButtonCount = await menuBtn.count()
+  theme.menuItems = []
+  if (theme.menuButtonCount === 1) {
+    const chooseMenu = async (label: string): Promise<void> => {
+      await menuBtn.click()
+      await page.waitForTimeout(300)
+      const item = page.locator('.el-dropdown-menu__item:visible').filter({ hasText: label }).first()
+      await item.waitFor({ state: 'visible', timeout: 5000 })
+      await item.click()
+      await page.waitForTimeout(450)
+    }
+    await menuBtn.click()
+    await page.waitForTimeout(300)
+    theme.menuItems = (await page.locator('.el-dropdown-menu__item:visible').allInnerTexts().catch(() => [] as string[])).map((text) => text.replace(/\s+/g, ' ').trim())
+    const itemSystem = page.locator('.el-dropdown-menu__item:visible').filter({ hasText: '跟随系统' }).first()
+    if (await itemSystem.count()) {
+      await itemSystem.click()
+      await page.waitForTimeout(350)
+      theme.afterMenuSystem = await readTheme()
+    }
+    await chooseMenu('深色')
+    theme.afterMenuDark = await readTheme()
+    await chooseMenu('浅色')
+    theme.afterMenuLight = await readTheme()
+    await chooseMenu('跟随系统')
+    theme.afterMenuSystemAgain = await readTheme()
+    await shot(page, 'shell-theme-menu')
+  }
+  const th = theme as Record<string, Record<string, unknown>>
+  expect(theme.quickButtonCount, '侧栏必须有深浅色快捷切换按钮').toBe(1)
+  expect(['dark', 'light'], '初始 html[data-theme] 必须由运行时解析并写入').toContain(th.initial?.theme)
+  expect(th.initial?.mode, '全新会话默认主题模式应为 system').toBe('system')
+  expect(th.initial?.stored, '全新会话不应预置 localStorage[khaen.theme]').toBe(null)
+  expect(th.afterQuickToggle?.theme, '点深浅色按钮后解析主题必须翻转').not.toBe(th.initial?.theme)
+  expect(th.afterQuickToggle?.mode, '快捷切换必须落成显式 dark/light（覆盖 system）').toBe(th.afterQuickToggle?.theme)
+  expect(th.afterQuickToggle?.stored).toBe(th.afterQuickToggle?.mode)
+  expect(th.afterQuickToggle?.darkClass, 'html.dark 必须与解析主题同步').toBe(th.afterQuickToggle?.theme === 'dark')
+  expect(th.afterQuickToggle?.colorScheme).toBe(th.afterQuickToggle?.theme)
+  expect(th.afterQuickToggle?.meta, 'theme-color meta 必须跟随主题背景色').toBe(th.afterQuickToggle?.theme === 'dark' ? '#0f1115' : '#f5f7fb')
+  expect(th.afterQuickToggleBack?.theme, '再点一次必须回到初始解析主题').toBe(th.initial?.theme)
+  expect(th.afterQuickToggleBack?.mode).toBe(th.afterQuickToggleBack?.theme)
+  expect(th.afterQuickToggleBack?.stored).toBe(th.afterQuickToggleBack?.mode)
+  expect(theme.menuButtonCount, '侧栏必须有用户菜单按钮').toBe(1)
+  const menuText = ((theme.menuItems as string[]) ?? []).join(' | ')
+  expect(menuText, '用户菜单必须列出三条主题命令与退出登录').toContain('跟随系统')
+  expect(menuText).toContain('深色')
+  expect(menuText).toContain('浅色')
+  expect(menuText).toContain('退出登录')
+  expect(th.afterMenuSystem?.mode, '菜单「跟随系统」必须把 data-theme-mode 设为 system').toBe('system')
+  expect(th.afterMenuSystem?.stored).toBe('system')
+  expect(th.afterMenuSystem?.theme).toBe(th.initial?.theme)
+  expect(th.afterMenuDark?.theme, '菜单「深色」必须把解析主题设为 dark').toBe('dark')
+  expect(th.afterMenuDark?.mode).toBe('dark')
+  expect(th.afterMenuDark?.stored).toBe('dark')
+  expect(th.afterMenuDark?.darkClass).toBe(true)
+  expect(th.afterMenuDark?.meta).toBe('#0f1115')
+  expect(th.afterMenuLight?.theme, '菜单「浅色」必须把解析主题设为 light').toBe('light')
+  expect(th.afterMenuLight?.mode).toBe('light')
+  expect(th.afterMenuLight?.stored).toBe('light')
+  expect(th.afterMenuLight?.darkClass).toBe(false)
+  expect(th.afterMenuLight?.meta).toBe('#f5f7fb')
+  expect(th.afterMenuSystemAgain?.mode, '菜单再次「跟随系统」必须恢复 system').toBe('system')
+  expect(th.afterMenuSystemAgain?.stored).toBe('system')
+  expect(th.afterMenuSystemAgain?.theme).toBe(th.initial?.theme)
+  expect(th.afterMenuSystemAgain?.darkClass).toBe(th.initial?.theme === 'dark')
+
+  // (c) 刷新：点侧栏刷新按钮必须真的再发 GET /api/status 并 200，状态点仍渲染；全程零写请求。
+  const refreshBtn = page.locator('.app-sidebar .sidebar-footer button[aria-label="刷新"]').first()
+  const refresh: Record<string, unknown> = { buttonCount: await refreshBtn.count(), disabledBefore: await refreshBtn.isDisabled().catch(() => null) }
+  if (refresh.buttonCount === 1) {
+    const statusBefore = api.filter((entry) => entry.method === 'GET' && entry.path === '/api/status').length
+    const waitStatus = page
+      .waitForResponse((response) => {
+        try {
+          return response.request().method() === 'GET' && new URL(response.url()).pathname === '/api/status'
+        } catch {
+          return false
+        }
+      }, { timeout: 15_000 })
+      .catch(() => null)
+    await refreshBtn.click()
+    const statusResponse = await waitStatus
+    await page.waitForTimeout(600)
+    refresh.responseStatus = statusResponse?.status() ?? null
+    refresh.apiStatusCalls = api.filter((entry) => entry.method === 'GET' && entry.path === '/api/status').slice(statusBefore).map((entry) => entry.status)
+    refresh.disabledAfter = await refreshBtn.isDisabled().catch(() => null)
+    refresh.statusDotCount = await page.locator('.app-sidebar .sidebar-footer .connection-dot').count()
+  }
+  const rf = refresh as { buttonCount: number; disabledBefore?: boolean | null; responseStatus?: number | null; apiStatusCalls?: number[]; disabledAfter?: boolean | null; statusDotCount?: number }
+  expect(rf.buttonCount, '侧栏必须有刷新状态按钮').toBe(1)
+  expect(rf.disabledBefore, '刷新按钮初始必须可用').toBe(false)
+  expect(rf.responseStatus, '点刷新必须真的发出 GET /api/status 并收到 200').toBe(200)
+  expect((rf.apiStatusCalls ?? []).length, '点刷新后应观察到新的 GET /api/status 响应').toBeGreaterThan(0)
+  expect((rf.apiStatusCalls ?? []).every((status) => status === 200), '刷新触发的 /api/status 必须全为 200').toBe(true)
+  expect(rf.statusDotCount ?? 0, '刷新后侧栏状态点仍必须渲染').toBeGreaterThan(0)
+  expect(rf.disabledAfter, '刷新完成后按钮必须恢复可用').toBe(false)
+  const writes = api.filter((entry) => WRITE_METHODS.has(entry.method)).map((entry) => entry.method + ' ' + entry.path)
+  expect(writes, '壳层只读巡检（导航/折叠/主题/刷新）全程不得发出写请求').toEqual([])
+  writeResult('shell-controls', { collapse, theme, refresh, writes })
 
   await shot(page, 'shell-ends')
   expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
