@@ -6,6 +6,8 @@
 建立这个工程的原因：旧的 728 个逻辑单测 + `vue-tsc` 类型检查都**查不出「被挡住」**。
 路由矩阵左侧行标题被推到格子上、文字盖住格子这种事，在旧判据下全绿，最后是用户自己发现的。
 
+> 状态（2026-12-18）：本地可跑的 E2E 全套已接入 CI（T412–T429）。日常全量看 §2.4；单跑看 §2.2。
+
 ---
 
 ## 1. 它怎么跑起来的（方案 E：本地临时栈，不碰设备）
@@ -31,46 +33,73 @@
 ### 2.1 前置
 
 ```bash
-# 1) 构建 daemon（webui/dist 会被编译期嵌进二进制，所以要先构建前端）
-cd webui && npm ci && npm run build && cd ..
+# 1) 构建 daemon（webui/dist 会被编译期嵌进二进制，所以要先构建前端；webui 用 pnpm，e2e 用 npm）
+pnpm --dir webui install --frozen-lockfile
+pnpm --dir webui build
 cargo build -p khaen-daemon
 
-# 2) 装 Playwright 与浏览器
+# 2) 装 Playwright 与浏览器（CI 装三引擎：npx playwright install --with-deps chromium webkit firefox）
 cd e2e && npm ci
-npx playwright install chromium          # CI 只装这个
-npx playwright install webkit firefox    # 本地要跑 Safari/Firefox 才装
+npx playwright install chromium webkit firefox
 ```
 
-### 2.2 跑
+### 2.2 单跑与脚本
 
 ```bash
 cd e2e
+# 默认真 daemon 栈（playwright.config.ts）
 npx playwright test --project=chromium tests/matrix.spec.ts          # Phase 1
-npx playwright test --project=webkit --project=firefox tests/matrix.spec.ts   # Phase 2
+npx playwright test --project=webkit --project=firefox tests/matrix.spec.ts   # Phase 2 代表视口
 npx playwright test --project=chromium tests/routing-pin.spec.ts     # Phase 3
-npx playwright test --project=chromium tests/dpr.spec.ts             # 高分屏
+npx playwright test --project=chromium tests/dpr.spec.ts             # 高分屏（故意单引擎）
 npx playwright test --project=chromium tests/known-bugs.spec.ts      # 四个已知 bug
+
+# 或脚本：默认真 daemon 栈，all = chromium 全量 + Phase 2（见 §2.4）
+bash scripts/e2e.sh                 # 全量（CI 用这个）
+PHASE=1 bash scripts/e2e.sh         # 只跑 matrix chromium
+PHASE=2 bash scripts/e2e.sh         # 只跑 webkit/firefox（matrix + 各专项）
+SKIP_PHASE2=1 bash scripts/e2e.sh   # 本地缺 webkit/firefox 时只跑 chromium
 ```
 
-或用脚本一次跑全：
+Windows 请在 Git Bash 里运行脚本；PowerShell 下裸 `bash` 可能是不可解析的占位，语法校验请用显式 Git bash 路径（T421 教训）。
 
+**mock 后端配置**（各自起 mock-auth-server + vite dev，纯内存不碰设备；见 §2.4）：
 ```bash
-bash scripts/e2e.sh              # 全量
-PHASE=1 bash scripts/e2e.sh      # 只跑 Phase 1
-SKIP_PHASE2=1 bash scripts/e2e.sh   # CI（只装了 chromium）
+npx playwright test --config=playwright.compare.config.ts tests/compare-step.spec.ts
+npx playwright test --config=playwright.acceptance.config.ts
+npx playwright test --config=playwright.mock.config.ts --project=chromium
+npx playwright test --config=playwright.mock.config.ts --project=webkit
+```
+**真 daemon 全页审计**（本地临时栈、零 page.route mock；必须逐引擎单独调用，各自新栈 + 独立证据目录）：
+```bash
+npx playwright test --config=playwright.audit.config.ts --project=chromium tests/webui-audit-vm.spec.ts
+KHAEN_AUDIT_EVIDENCE=test-results/audit-evidence-webkit npx playwright test --config=playwright.audit.config.ts --project=webkit tests/webui-audit-vm.spec.ts
+KHAEN_AUDIT_EVIDENCE=test-results/audit-evidence-firefox npx playwright test --config=playwright.audit.config.ts --project=firefox tests/webui-audit-vm.spec.ts
 ```
 
-产物：截图与结果 JSON 落在 `HANDOFF/<date>-khaen-webui-e2e/evidence/`
-（可用 `KHAEN_E2E_EVIDENCE` 覆盖），Playwright 报告在 `.tmp/playwright-report`。
+产物：默认栈的截图/结果 JSON 落 `HANDOFF/20261212-khaen-webui-e2e/evidence/`（可用 `KHAEN_E2E_EVIDENCE` 覆盖）；专项证据见 §2.3。Playwright 报告在 `playwright-report/`，失败产物在 `test-results/`。
 
 ### 2.3 环境变量
 
 | 变量 | 默认 | 作用 |
 | --- | --- | --- |
-| `KHAEN_E2E_PORT` | 8799 | 本地栈端口（同一时间只能跑一个 Playwright 进程，用锁文件挡住并发） |
+| `KHAEN_E2E_PORT` | 8799 | 默认栈端口（同一时间只能跑一个 Playwright 进程，用锁文件挡住并发） |
 | `KHAEN_E2E_WORKERS` | 4（CI 2） | 并发 worker 数 |
-| `KHAEN_E2E_EVIDENCE` | HANDOFF 证据目录 | 截图/结果落盘位置 |
+| `KHAEN_E2E_EVIDENCE` | `HANDOFF/20261212-khaen-webui-e2e/evidence` | 默认栈截图/结果落盘位置 |
 | `KHAEN_DAEMON_BIN` | `target/debug/khaen-daemon` | 指定 daemon 二进制 |
+| `KHAEN_ACCEPT_EVIDENCE` | `HANDOFF/20261213-khaen-webui-prototype-v2-acceptance/evidence` | acceptance mock 与真 daemon 11 页布局的证据目录；CI 设 `.tmp/acceptance-evidence` |
+| `KHAEN_CONTROL_TOUR_EVIDENCE` | `HANDOFF/20261213-khaen-webui-e2e/evidence` | 控件巡检证据目录（chromium=`control-tour.json`，webkit=`control-tour-webkit.json`） |
+| `KHAEN_AUDIT_EVIDENCE` | `HANDOFF/20261214-khaen-webui-audit-vm/evidence` | 真 daemon 审计证据目录；CI 三引擎分别 `test-results/audit-evidence[-webkit|-firefox]` |
+| `KHAEN_CONTROL_TOUR_OBSERVE_MS` | 1500 | 控件巡检每控件点击后观察窗口（ms） |
+| `KHAEN_MOCK_EVENTS_SSE` | 关 | mock-auth-server 是否提供 `GET /api/events` SSE（acceptance 配置开；防 Firefox 把 EventSource 报成 JS 错误；control tour 保持关） |
+
+### 2.4 CI 跑什么（`.github/workflows/ci.yml` 的 E2E job）
+
+1. `Run E2E` → `bash scripts/e2e.sh`（`all`）：chromium 全量（matrix 143 + routing-pin + dpr + known-bugs + write-path + calibration-v3 + inputs-stick + routing-matrix-state + format-apply-error + aes67-layout + buffer-latency + routing-mobile-edit + mobile-page-height + update + layout-quality + acceptance-v2-daemon + criteria-selfcheck），随后 `SKIP_PHASE2≠1` 跑 Phase 2：`matrix`、`layout-quality`、`calibration-v3`、`mobile-page-height`、`acceptance-v2-daemon`、`format-apply-error`+`inputs-stick`、`buffer-latency`（`--workers=1`）、`aes67-layout`、`routing-mobile-edit`、`routing-matrix-state`、`routing-pin`、`update`、`known-bugs`、`write-path`（webkit/firefox **各自独立调用**，各起全新栈）、`criteria-selfcheck`。
+2. `Run E2E (calibration compare step, mock backend)` → `playwright.compare.config.ts`，5 条 × 3 引擎 = 15。
+3. `Run E2E (prototype-v2 acceptance, mock backend)` → `playwright.acceptance.config.ts`，8 条 × 3 引擎 = 24（`KHAEN_MOCK_EVENTS_SSE=1`）。
+4. `Run E2E (WebUI control tour, mock backend)` → `playwright.mock.config.ts`，chromium 与 webkit 各 1 条**分别调用**（同一 mock 进程不能先后跑两引擎的初始化登录）。
+5. `Run E2E (real-daemon WebUI audit, local temp stack)` → `playwright.audit.config.ts`，chromium / webkit / firefox 各 8 passed + 1 skipped（volume 在 process 目标下按设计 skip），**逐引擎独立调用**、各自新栈与证据目录。
 
 ---
 
@@ -119,19 +148,22 @@ SKIP_PHASE2=1 bash scripts/e2e.sh   # CI（只装了 chromium）
 手机档带 `hasTouch: true`（等价 `pointer: coarse`）——路由矩阵的 `--pin` hack 只在
 `max-width:767px` 或 `pointer:coarse` 下生效，不开触摸会把横屏手机跑成假绿。
 
-分层：Phase 1 = chromium × 全 13 视口 × 11 页面；Phase 2 = webkit/firefox × 4 代表视口；
-Phase 3 = `/routing` × 全 13 视口 × 3 个滚动位置；DPR = 1280×800 固定视口 × 8 档 DPR。
+分层：`matrix` Phase 1 = chromium × 全 13 视口 × 11 页面；`matrix` Phase 2 = webkit/firefox × 4 代表视口；
+Phase 3 = `/routing` × 全 13 视口 × 3 个滚动位置；DPR = 1280×800 固定视口 × 8 档 DPR（故意只跑 chromium）。
+除 `matrix` 外，Phase 2 还跑 §2.4 列出的专项 spec（各自固定视口/引擎；`write-path` 每引擎单独起栈）。
 
 ---
 
 ## 4. 已知限制（别当成"全绿"）
 
-- **本地栈没有 rt-host**：`/api/routing` 在 Windows 上是空表，所以路由矩阵专项
+- **本地默认栈没有 rt-host**：`/api/routing` 在 Windows 上是空表，所以路由矩阵专项
   用 `fixtures/device-routing.json`（由真机 `model.json` 派生）**顶替 GET /api/routing**；
 - **engine/设备相关页面**在本地大量显示"未知"，这是宿主能力缺失，不是前端 bug；
-- **webkit/firefox 只在 4 个代表视口跑**（全 13 视口 × 3 引擎 = 462 次，太慢）；
-- 本工程**只做只读交互**：不点保存/应用/静音/改路由/校准；
-- 尚未接入 CI（等基线稳定、bug 修完再接）。
+- **`matrix` 的 webkit/firefox 只在 4 个代表视口跑**（全 13 视口 × 3 引擎 = 462 次，太慢）；其余专项按各自 spec；
+- **真实设备写路径/声学仍未自动化**：`write-path` 走真实 client + 真 daemon（本地临时栈，rt-host 目标为 process，多处 503 是宿主缺失）；mock 配置覆盖契约；N150 真写回读与 `device-smoke` 需要 `KHAEN_DEPLOY_PASSWORD`/`KHAEN_AUDIT_PASSWORD`，没凭据时 5 条 device-smoke 全 skip（不是通过）；
+- **按设计跳过的项**（出现 skipped 不等于失败）：Firefox 上 `write-path` 的 T406 整条与写接口全覆盖的 `routing-apply` 一格（Playwright Firefox 报 pointer:coarse，触屏守卫忽略滚轮）、`routing-matrix-state` 的「桌面滚轮改一格」一条（另有 Firefox `routing-mobile-edit` 覆盖路由写）；`audit` 的 volume 写用例（process 目标无软件总音量，真实写由 write-path/device-smoke 覆盖）；`device-smoke` 无凭据 5 条跳过；
+- **`dpr.spec.ts` 故意只跑 chromium**（8 档 DPR 全页扫描太慢）；三引擎 DPR 行为另案；
+- 审计栈的 `KHAEN_MEASURE_BACKEND=fake` 不出声；`/api/system/logs` 在无 journalctl 的机器上 503 属环境能力缺失（T411 已验错误展示；CI runner 上正常 200）。
 
 ---
 
@@ -139,22 +171,30 @@ Phase 3 = `/routing` × 全 13 视口 × 3 个滚动位置；DPR = 1280×800 固
 
 ```
 e2e/
-├── playwright.config.ts        三种引擎 project + globalSetup/Teardown
-├── global-setup.ts             起本地临时栈
-├── global-teardown.ts          停栈 + 删临时目录
-├── lib/
-│   ├── stack.ts                daemon 生命周期 + 会话 + storageState + 并发锁
-│   ├── checks.ts               几何可见 / 遮挡 / 截断 / 区域重叠 判据实现
-│   ├── key-elements.ts         每页"用户必须看到才能操作"的元素清单
-│   ├── viewports.ts            视口 / 页面 / DPR 矩阵定义
-│   └── run.ts                  上下文、console 采集、截图与结果落盘
+├── playwright.config.ts            默认真 daemon 栈 + 三引擎 project
+├── playwright.device.config.ts     对 N150 的 device-smoke（无 globalSetup）
+├── playwright.compare.config.ts    第 4 步对比（mock-auth-server 8941 + vite dev 8942）
+├── playwright.acceptance.config.ts prototype-v2 逐页验收 + 四步主链路（8931/8932，mock SSE）
+├── playwright.mock.config.ts       WebUI 控件动态巡检（8801/8802）
+├── playwright.audit.config.ts      真 daemon 全页审计（本地临时栈、fake 测量后端）
+├── global-setup.ts / global-teardown.ts + global-setup-audit.ts / global-teardown-audit.ts
+├── lib/                            stack / checks / key-elements / viewports / run / calib-mock 等
+├── scripts/
+│   ├── e2e.sh                      CI/本地真 daemon 入口（all / 1 / 2 / 3 / dpr / bugs / selfcheck / 4）
+│   └── mock-auth-server.mjs        mock 后端（含 opt-in /api/events SSE）
 ├── tests/
-│   ├── matrix.spec.ts          Phase 1/2 全矩阵
-│   ├── routing-pin.spec.ts     Phase 3 路由矩阵横向滚动专项
-│   ├── dpr.spec.ts             高分屏 DPR 扫描
-│   └── known-bugs.spec.ts      四个已知 bug 定点取证
-├── fixtures/                   真机状态只读快照（model / aes67-input / 派生 routing）
-└── scripts/e2e.sh              CI/本地入口
+│   ├── matrix.spec.ts              视口全矩阵（Phase 1/2）
+│   ├── layout-quality.spec.ts      布局质量（英文正文/纵向/页高）
+│   ├── acceptance-v2*.spec.ts      prototype-v2 验收：逐页/四步/触屏/确认/真 daemon 11 页
+│   ├── calibration-v3.spec.ts      真 daemon 四步主链路（三视口）
+│   ├── compare-step.spec.ts        第 4 步三曲线/缺失态/失败态（mock）
+│   ├── write-path.spec.ts          真实 client + CSRF + 2xx 回读 + 结构化错误
+│   ├── routing-*.spec.ts / aes67-layout / webui-* / update / format-apply-error / mobile-page-height / known-bugs / dpr / criteria-selfcheck
+│   ├── webui-controls.spec.ts      121 控件动态巡检（mock）
+│   ├── webui-audit-vm.spec.ts      12 路由真 daemon 全页审计
+│   └── device-smoke.spec.ts        真设备门禁（凭据只从环境变量读）
+├── fixtures/                       真机状态只读快照（model / aes67-input / 派生 routing）
+└── package.json
 ```
 
 ---
@@ -179,4 +219,3 @@ KHAEN_DEPLOY_PASSWORD='<设备管理员密码>' \
 判据摘要：每个路由都渲染出主内容 + console/pageerror/404 为 0；`/volume` 真的点一次滑杆 →
 无 403 + 回读一致 + 还原；折叠侧栏后与主内容不相交；路由矩阵横向 0/中/最大三处表头不压格子。
 **不点静音开关**（解除静音是出声前置动作，门禁不许顺手把设备解除静音）。
-
