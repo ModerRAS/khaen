@@ -27,6 +27,13 @@
  *   BASE_URL=http://127.0.0.1:18730 KHAEN_AUDIT_PASSWORD=... \
  *     npx playwright test --config=.tmp/vm-audit.config.ts tests/webui-audit-vm.spec.ts
  *
+ * 本地 / CI（T428 起）：
+ *   npx playwright test --config=playwright.audit.config.ts tests/webui-audit-vm.spec.ts
+ *   栈由 global-setup-audit.ts 起：本地临时真 daemon（KHAEN_RT_TARGET=process、KHAEN_MEASURE_BACKEND=fake 不出声、
+ *   KHAEN_SPEAKER_TEST=off、允许重启/引擎对话框但本 spec 只打开对话框、确认词填错不发写请求）；
+ *   一次性口令只进进程环境。process 目标没有软件总音量 → volume 写用例显式 skip（真实写回读由 write-path/device-smoke 负责）；
+ *   无 journalctl 的机器 /api/system/logs 503 logs_unavailable 由 tour 单列，不算 5xx（页面仍显示错误）。
+ *
  * 证据：截图 + 每次巡检的 JSON 落在 HANDOFF/20261214-khaen-webui-audit-vm/evidence/
  * （可用 KHAEN_AUDIT_EVIDENCE 覆盖）；目录只用 gitignore 挡住的 HANDOFF，不入库。
  */
@@ -291,8 +298,21 @@ test('tour: 12 个路由页面都能渲染，且没有前端错误', async ({ br
   expect(consoleErrorRoutes.map((row) => ({ route: row.route, errors: row.consoleErrors })), 'console.error 必须为 0').toEqual([])
   const resourceErrorRoutes = rows.filter((row) => (row.resourceErrors as string[]).length > 0)
   console.log('[tour] 资源层 4xx/5xx（浏览器 console 的 "Failed to load resource"，单列，不判失败）：' + JSON.stringify(resourceErrorRoutes.map((row) => ({ route: row.route, count: (row.resourceErrors as string[]).length, api: row.apiFailures }))))
+  // 环境能力不可用：本地开发机/无 systemd 的 runner 上 journalctl 不可用，/api/system/logs 会如实回
+  // 503 logs_unavailable（页面据此显示错误，T411 已验）。它不是 daemon 崩溃；单列，不算 5xx 失败。
+  // 其它任何 5xx 仍判红。
+  const isLogsUnavailable = (entry: { path: string; status: number; body?: string }): boolean =>
+    entry.status === 503 && entry.path === '/api/system/logs' && (entry.body ?? '').includes('"code":"logs_unavailable"')
+  const knownUnavailable = rows.flatMap((row) =>
+    (row.apiFailures as Array<{ path: string; status: number; body?: string }>)
+      .filter((entry) => isLogsUnavailable(entry))
+      .map((entry) => row.route + ' → ' + entry.path + ' ' + entry.status)
+  )
+  console.log('[tour] 环境能力不可用（单列，不判失败）：' + JSON.stringify(knownUnavailable))
   const serverErrors = rows.flatMap((row) =>
-    (row.apiFailures as Array<{ path: string; status: number }>).filter((entry) => entry.status >= 500).map((entry) => row.route + ' → ' + entry.path + ' ' + entry.status)
+    (row.apiFailures as Array<{ path: string; status: number; body?: string }>)
+      .filter((entry) => entry.status >= 500 && !isLogsUnavailable(entry))
+      .map((entry) => row.route + ' → ' + entry.path + ' ' + entry.status)
   )
   expect(serverErrors, '只读巡检不允许 5xx（daemon 侧崩溃/未实现）').toEqual([])
 })
@@ -819,6 +839,7 @@ test('drafts: 通道属性数值输入 + 设备角色下拉 + 矩阵格点点选
   expect(attrs.undoBefore, '「撤销改动」在无草稿时必须禁用').toBe(true)
   expect(attrs.undoAfterEdit, '改了一个数值后「撤销改动」必须可用（否则就是「点了没反应」）').toBe(false)
   expect(attrs.undoAfterUndo, '点「撤销改动」后必须回到无草稿态').toBe(true)
+  expect(attrs.valueRestored, '点「撤销改动」后输入框必须真的恢复原值（只清草稿计数、不恢复输入框 = 假撤销）').toBe(true)
   expect(attrs.invalidNotice, '非法数值必须给出可见提示（不静默）').toBeTruthy()
   expect(attrs.applyWhenInvalid, '非法数值时「应用」必须被禁用').toBe(true)
   expect(devices.roleSelects, '/devices 每个通道必须有一个角色下拉').toBeGreaterThan(0)

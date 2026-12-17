@@ -207,6 +207,10 @@ function restoreDraft(): void {
 
 function undoEdits(): void {
   edits.value = {}
+  // 只清 edits 不够：输入框显示优先取 drafts 字面文本（见 draftText），不清会把用户刚改的数字留在框里，
+  // 而「撤销改动」已禁用、应用按钮也禁用 → 看起来像撤销失败/保存不了。草稿状态（含 invalid）一并清。
+  drafts.value = {}
+  draftStatus.value = {}
   applyError.value = null
   persistDraft()
   clearPendingLayer('attrs')
@@ -330,6 +334,9 @@ async function applyEdits(): Promise<boolean> {
     return false
   }
   edits.value = {}
+  // 成功应用后回读刷新 rows；字面草稿与状态也必须清，显示回到 daemon 回读值（而不是用户输入格式）。
+  drafts.value = {}
+  draftStatus.value = {}
   persistDraft()
   return true
 }

@@ -134,8 +134,12 @@ async function acquireLock(): Promise<void> {
   await fsp.writeFile(LOCK_FILE, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }), 'utf8')
 }
 
-/** 起栈 + 建会话 + 写 storageState。返回栈信息。 */
-export async function startStack(): Promise<StackInfo> {
+/**
+ * 起栈 + 建会话 + 写 storageState。返回栈信息。
+ * envOverrides：给特殊用途的本地真实栈加环境（例如 WebUI 全页审计要允许重启/引擎对话框、fake 测量后端）；
+ * 默认不传 = 只读/写路径 E2E 的原有环境，逐字不变。
+ */
+export async function startStack(envOverrides: Record<string, string> = {}): Promise<StackInfo> {
   const port = defaultPort()
   await acquireLock()
   if (await isPortBusy(port)) {
@@ -154,7 +158,8 @@ export async function startStack(): Promise<StackInfo> {
       KHAEN_BIND: '127.0.0.1:' + port,
       // 引擎/设备都不可用是**预期**的：本地栈只验前端渲染，不验音频。
       KHAEN_ALLOW_RESTART: '',
-      KHAEN_ALLOW_ENGINE_CONTROL: ''
+      KHAEN_ALLOW_ENGINE_CONTROL: '',
+      ...envOverrides
     },
     stdio: ['ignore', logFd, logFd],
     detached: false

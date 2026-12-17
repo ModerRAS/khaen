@@ -353,6 +353,17 @@ jobs:
         run: |
           npx playwright test --config=playwright.mock.config.ts --project=chromium
           npx playwright test --config=playwright.mock.config.ts --project=webkit
+      # WebUI 全页真实 daemon 审计（playwright.audit.config.ts：本地临时真 daemon + 真前端 + chromium，零 page.route mock）：
+      # 12 路由只读巡检、控件清点、侧栏、重启确认词（错词不发请求）、草稿/撤销、四步导航、诊断包/系数下载。
+      # 栈参数：KHAEN_RT_TARGET=process、KHAEN_MEASURE_BACKEND=fake（不出声）、KHAEN_SPEAKER_TEST=off、允许重启/引擎对话框。
+      # 已知边界：process 目标无软件总音量 → volume 写用例显式 skip（真实写回读由 write-path/device-smoke 负责）；
+      # 无 journalctl 的机器 /api/system/logs 503 logs_unavailable 由 tour 单列，不算 5xx。
+      # T428 起进 CI；证据落 test-results/audit-evidence，失败随 artifact 上传。
+      - name: Run E2E (real-daemon WebUI audit, local temp stack)
+        working-directory: e2e
+        env:
+          KHAEN_AUDIT_EVIDENCE: test-results/audit-evidence
+        run: npx playwright test --config=playwright.audit.config.ts tests/webui-audit-vm.spec.ts
       - name: Upload Playwright report on failure
         if: failure()
         uses: actions/upload-artifact@v4
