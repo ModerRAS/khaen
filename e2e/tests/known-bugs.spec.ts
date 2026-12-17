@@ -7,10 +7,15 @@
  *   bug 3 /aes67    —— 用户报"整页白屏 + 一条 toast"：抓 pageerror 完整堆栈
  *   bug 4 /volume   —— 没有总音量、页面写满开发术语：抓真实 DOM 文本
  */
-import { expect, test } from '@playwright/test'
+import { expect, test, type TestInfo } from '@playwright/test'
 import { collectConsole, gotoPage, newContext, shot, writeResult } from '../lib/run'
 
 const BASE_URL = process.env.KHAEN_E2E_BASE_URL ?? 'http://127.0.0.1:' + (process.env.KHAEN_E2E_PORT ?? 8799)
+
+/** T422：三引擎都跑；非 chromium 的截图/JSON 加引擎后缀，避免并行互相覆盖（chromium 文件名不变）。 */
+function engineSuffix(testInfo: TestInfo): string {
+  return testInfo.project.name === 'chromium' ? '' : '-' + testInfo.project.name
+}
 
 /** 只在两档代表性视口跑：手机（用户实际设备档）+ 桌面。 */
 const VIEWPORTS = [
@@ -20,7 +25,6 @@ const VIEWPORTS = [
 
 for (const vp of VIEWPORTS) {
   test(`[bug2-devices] ${vp.id} 预设高亮 vs daemon 真实角色`, async ({ browser }, testInfo) => {
-    test.skip(testInfo.project.name !== 'chromium', '定点取证只在 chromium 跑')
     const context = await newContext(browser, vp.width, vp.height, vp.dpr, vp.touch)
     const page = await context.newPage()
     const consoleCollector = collectConsole(page)
@@ -80,7 +84,7 @@ for (const vp of VIEWPORTS) {
         })
       }
 
-      const shotName = 'bug2-devices-' + vp.id
+      const shotName = 'bug2-devices-' + vp.id + engineSuffix(testInfo)
       await shot(page, shotName)
       writeResult(shotName, { viewport: vp, data, mismatches, failures, screenshot: shotName + '.png' })
       expect(failures, vp.id + '\n' + failures.map((f) => ' - [' + f.kind + '] ' + f.detail).join('\n')).toEqual([])
@@ -90,7 +94,6 @@ for (const vp of VIEWPORTS) {
   })
 
   test(`[bug4-volume] ${vp.id} 总音量缺失 + 开发术语`, async ({ browser }, testInfo) => {
-    test.skip(testInfo.project.name !== 'chromium', '定点取证只在 chromium 跑')
     const context = await newContext(browser, vp.width, vp.height, vp.dpr, vp.touch)
     const page = await context.newPage()
     const consoleCollector = collectConsole(page)
@@ -121,7 +124,7 @@ for (const vp of VIEWPORTS) {
         }
       })
 
-      const shotName = 'bug4-volume-' + vp.id
+      const shotName = 'bug4-volume-' + vp.id + engineSuffix(testInfo)
       await shot(page, shotName)
       // 这一条**不判 FAIL**：用户的意思是"记录实际 DOM 文本作为待改清单"，
       // 是否是缺陷由 lead/用户裁决（去掉总音量的说法可能是产品决策）。
@@ -136,7 +139,6 @@ for (const vp of VIEWPORTS) {
   })
 
   test(`[bug3-aes67] ${vp.id} 白屏取证 + 两个夹具变体`, async ({ browser }, testInfo) => {
-    test.skip(testInfo.project.name !== 'chromium', '定点取证只在 chromium 跑')
     const context = await newContext(browser, vp.width, vp.height, vp.dpr, vp.touch)
     const page = await context.newPage()
     const consoleCollector = collectConsole(page)
@@ -209,7 +211,7 @@ for (const vp of VIEWPORTS) {
           visibleText: (document.body.innerText ?? '').replace(/\s+/g, ' ').slice(0, 220)
         }))
 
-        const shotName = 'bug3-aes67-' + variant.id + '-' + vp.id
+        const shotName = 'bug3-aes67-' + variant.id + '-' + vp.id + engineSuffix(testInfo)
         await shot(page, shotName)
         results.push({
           variant: variant.id,
@@ -220,7 +222,7 @@ for (const vp of VIEWPORTS) {
         })
       }
 
-      writeResult('bug3-aes67-' + vp.id, { viewport: vp, results })
+      writeResult('bug3-aes67-' + vp.id + engineSuffix(testInfo), { viewport: vp, results })
       // 白屏判据：既没有 app-shell 也没有正文文本
       const whiteScreens = results.filter((r) => !(r.appShellPresent as boolean) || (r.innerTextLength as number) <= 50)
       expect(whiteScreens, '出现白屏的组合：' + JSON.stringify(whiteScreens.map((r) => r.variant))).toEqual([])

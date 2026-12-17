@@ -7,7 +7,7 @@
 # 用法：
 #   bash scripts/e2e.sh                 # 全量（CI 用这个）
 #   PHASE=1 bash scripts/e2e.sh         # Phase 1: chromium 13 视口 × 11 页面
-#   PHASE=2 bash scripts/e2e.sh         # Phase 2: webkit + firefox（matrix + layout-quality + calibration-v3 + mobile-page-height + acceptance-v2-daemon + format-apply-error + webui-inputs-stick + webui-aes67-buffer-latency）
+#   PHASE=2 bash scripts/e2e.sh         # Phase 2: webkit + firefox（matrix + layout-quality + calibration-v3 + mobile-page-height + acceptance-v2-daemon + format-apply-error + webui-inputs-stick + webui-aes67-buffer-latency + aes67-layout + routing-mobile-edit + routing-matrix-state + routing-pin + update + known-bugs）
 #   PHASE=3 bash scripts/e2e.sh         # Phase 3: 路由矩阵横向滚动专项
 #   PHASE=4 bash scripts/e2e.sh         # 写路径（真实 client + 真实 CSRF）与 CSRF 负向用例
 #   PHASE=dpr bash scripts/e2e.sh       # 高分屏 DPR 扫描
@@ -26,6 +26,7 @@ case "$PHASE" in
   1)   npx playwright test --project=chromium tests/matrix.spec.ts ;;
   2)
     npx playwright test --project=webkit --project=firefox tests/matrix.spec.ts tests/layout-quality.spec.ts tests/calibration-v3.spec.ts tests/mobile-page-height.spec.ts tests/acceptance-v2-daemon.spec.ts tests/format-apply-error.spec.ts tests/webui-inputs-stick.spec.ts
+    npx playwright test --project=webkit --project=firefox tests/aes67-layout.spec.ts tests/routing-mobile-edit.spec.ts tests/routing-matrix-state.spec.ts tests/routing-pin.spec.ts tests/update.spec.ts tests/known-bugs.spec.ts
     npx playwright test --project=webkit --project=firefox --workers=1 tests/webui-aes67-buffer-latency.spec.ts
     ;;
   3)   npx playwright test --project=chromium tests/routing-pin.spec.ts ;;
@@ -78,6 +79,9 @@ case "$PHASE" in
       npx playwright test --project=webkit --project=firefox tests/format-apply-error.spec.ts tests/webui-inputs-stick.spec.ts || rc=1
       # AES67 缓冲目标延迟会写本地临时 daemon 的设置文件：两引擎 --workers=1 串行，避免并发写同一份设置。
       npx playwright test --project=webkit --project=firefox --workers=1 tests/webui-aes67-buffer-latency.spec.ts || rc=1
+      # T422：AES67 布局、路由手机编辑/矩阵状态、路由钉列、一键更新、已知 bug 取证也扩到 webkit/firefox。
+      # 证据都按引擎命名；routing-matrix-state 的「滚轮改一格」在 Firefox 因 Playwright 报 pointer:coarse 而按设计跳过（其余判据仍跑）。
+      npx playwright test --project=webkit --project=firefox tests/aes67-layout.spec.ts tests/routing-mobile-edit.spec.ts tests/routing-matrix-state.spec.ts tests/routing-pin.spec.ts tests/update.spec.ts tests/known-bugs.spec.ts || rc=1
     fi
     exit "$rc"
     ;;

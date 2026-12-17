@@ -7,7 +7,7 @@
  * 3. 后端把任务推进到 succeeded 后，页面出现「已更新到 0.3.0 + 刷新页面」提示。
  *
  * 为什么用假后端：真更新会 systemctl restart，本地栈没有设备/端口/权限；本用例只验前端写路径与
- * 渲染纪律。只跑 chromium（与其它写路径用例一致，避免三引擎重复）。
+ * 渲染纪律。T422 起三引擎都跑（此前只锁 chromium）；纯 page.route 假后端，不写真实设置/设备。
  */
 import { expect, test } from '@playwright/test'
 
@@ -69,7 +69,6 @@ function buildJob(overrides: Record<string, unknown> = {}) {
 }
 
 test('one-click update: 202 -> backend progress -> succeeded prompt (no fake progress)', async ({ page }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', 'write-path e2e runs on chromium only')
 
   // 假后端状态机：idle -> (apply) downloading 20% 持续 4 次轮询 -> succeeded。
   let downloadingPolls = 0

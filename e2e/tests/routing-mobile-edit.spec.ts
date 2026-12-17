@@ -21,7 +21,7 @@
  * （于是页面的回读核对是真的在读「写后的状态」）。真实 daemon 侧另有一条负向断言：
  * 不带 CSRF 的写请求必须 403（见第 4 条用例）。
  */
-import { expect, test } from '@playwright/test'
+import { expect, test, type TestInfo } from '@playwright/test'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Page } from '@playwright/test'
@@ -29,6 +29,11 @@ import { E2E_ROOT, readStackInfo } from '../lib/stack'
 import { collectConsole, gotoPage, newContext, shot, writeResult } from '../lib/run'
 
 const BASE_URL = process.env.KHAEN_E2E_BASE_URL ?? 'http://127.0.0.1:' + (process.env.KHAEN_E2E_PORT ?? 8799)
+
+/** T422：三引擎都跑；非 chromium 的截图/JSON 加引擎后缀，避免并行互相覆盖（chromium 文件名不变）。 */
+function engineSuffix(testInfo: TestInfo): string {
+  return testInfo.project.name === 'chromium' ? '' : '-' + testInfo.project.name
+}
 
 /** 与 routing-pin.spec.ts 同一份只读夹具（10 输入 / 22 输出 / 4 格点，与真机同形）。 */
 const FIXTURE = JSON.parse(fs.readFileSync(path.join(E2E_ROOT, 'fixtures', 'device-routing.json'), 'utf8')) as {
@@ -236,7 +241,6 @@ const MOBILE_VIEWPORTS = [
 
 for (const viewport of MOBILE_VIEWPORTS) {
   test('[routing-mobile] ' + viewport.id + ' 不横向滚动就能看到 >=8 个输入行（无矩阵/无一字一行/<=6 屏）', async ({ browser }, testInfo) => {
-    test.skip(testInfo.project.name !== 'chromium', '手机路由页判据只在 chromium 跑')
     const context = await newContext(browser, viewport.width, viewport.height, viewport.dpr, true)
     const page = await context.newPage()
     const consoleCollector = collectConsole(page)
@@ -329,8 +333,8 @@ for (const viewport of MOBILE_VIEWPORTS) {
         failures.push('页面内容高度 ' + layout.contentHeight + ' > 6 屏（' + layout.innerHeight * 6 + '）')
       }
       if (backend.forbidden > 0) failures.push('只读浏览期间出现了 403（' + backend.forbidden + ' 次）')
-      await shot(page, 'routing-mobile-' + viewport.id + '-list')
-      await writeResult('routing-mobile-' + viewport.id + '-layout', { failures, evidence, consoleErrors: consoleCollector.consoleErrors })
+      await shot(page, 'routing-mobile-' + viewport.id + '-list' + engineSuffix(testInfo))
+      await writeResult('routing-mobile-' + viewport.id + '-layout' + engineSuffix(testInfo), { failures, evidence, consoleErrors: consoleCollector.consoleErrors })
       expect(failures, failures.join('\n')).toEqual([])
     } finally {
       await context.close()
@@ -338,7 +342,6 @@ for (const viewport of MOBILE_VIEWPORTS) {
   })
 
   test('[routing-mobile] ' + viewport.id + ' 添加 / 改增益 / 断开 全流程：提交 2xx 非 403 + 回读一致', async ({ browser }, testInfo) => {
-    test.skip(testInfo.project.name !== 'chromium', '手机路由页判据只在 chromium 跑')
     const context = await newContext(browser, viewport.width, viewport.height, viewport.dpr, true)
     const page = await context.newPage()
     const consoleCollector = collectConsole(page)
@@ -373,7 +376,7 @@ for (const viewport of MOBILE_VIEWPORTS) {
       await gainNumbers.first().fill('-6')
       await page.locator('[data-testid="picker-confirm"]').click()
       await expect(page.locator('.change-list tbody tr'), '变更清单必须出现 1 项').toHaveCount(1, { timeout: 8000 })
-      await shot(page, 'routing-mobile-' + viewport.id + '-changelist')
+      await shot(page, 'routing-mobile-' + viewport.id + '-changelist' + engineSuffix(testInfo))
 
       const putsBefore = puts(backend).length
       await page.locator('[data-testid="commit-apply"]').click()
@@ -469,8 +472,8 @@ for (const viewport of MOBILE_VIEWPORTS) {
         failures.push('[pageerror] ' + consoleCollector.pageErrors.slice(0, 2).join(' | ').slice(0, 400))
       }
       expect(backend.gets > 0, '页面必须真的读过 GET /api/routing').toBe(true)
-      await shot(page, 'routing-mobile-' + viewport.id + '-after-submit')
-      await writeResult('routing-mobile-' + viewport.id + '-flow', {
+      await shot(page, 'routing-mobile-' + viewport.id + '-after-submit' + engineSuffix(testInfo))
+      await writeResult('routing-mobile-' + viewport.id + '-flow' + engineSuffix(testInfo), {
         viewport,
         failures,
         steps,
@@ -486,7 +489,6 @@ for (const viewport of MOBILE_VIEWPORTS) {
 }
 
 test('[routing-mobile] 真实 daemon：读到真矩阵，但本机没有 rt-host 时 PUT 是结构化 503（这就是 2xx 写路径必须用假后端的原因）', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '手机路由页判据只在 chromium 跑')
   const context = await newContext(browser, 412, 915, 2, true)
   const page = await context.newPage()
   try {
@@ -514,7 +516,7 @@ test('[routing-mobile] 真实 daemon：读到真矩阵，但本机没有 rt-host
     })
     const putBody = (await put.json()) as { error?: { code?: string; message?: string } }
     record.write = { status: put.status(), code: putBody.error?.code ?? null, message: (putBody.error?.message ?? '').slice(0, 160) }
-    writeResult('routing-mobile-real-daemon', record)
+    writeResult('routing-mobile-real-daemon' + engineSuffix(testInfo), record)
     expect(record.write, '本机无 rt-host 时真 daemon 的 PUT 必须是结构化 503（不是 403/2xx）').toMatchObject({ status: 503, code: 'device_offline' })
   } finally {
     await context.close()
@@ -522,7 +524,6 @@ test('[routing-mobile] 真实 daemon：读到真矩阵，但本机没有 rt-host
 })
 
 test('[routing-mobile] 真实 daemon 负向：不带 CSRF 的写请求必须 403（证明手机提交链路的鉴权不是摆设）', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '手机路由页判据只在 chromium 跑')
   const context = await newContext(browser, 412, 915, 2, true)
   const page = await context.newPage()
   try {
@@ -537,7 +538,7 @@ test('[routing-mobile] 真实 daemon 负向：不带 CSRF 的写请求必须 403
       })
       return { status: response.status, body: await response.text() }
     })
-    writeResult('routing-mobile-csrf-negative', outcome)
+    writeResult('routing-mobile-csrf-negative' + engineSuffix(testInfo), outcome)
     expect(outcome.status, '不带 CSRF 的 PUT 必须被 daemon 拒绝：' + outcome.body.slice(0, 200)).toBe(403)
   } finally {
     await context.close()
@@ -545,7 +546,6 @@ test('[routing-mobile] 真实 daemon 负向：不带 CSRF 的写请求必须 403
 })
 
 test('[routing-mobile] 桌面 1440x960：行标题列 <=320px、首屏露出 >=6 列输出、点格子开设置面板', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '桌面矩阵判据只在 chromium 跑')
   const context = await newContext(browser, 1440, 960, 1)
   const page = await context.newPage()
   const consoleCollector = collectConsole(page)
@@ -622,8 +622,8 @@ test('[routing-mobile] 桌面 1440x960：行标题列 <=320px、首屏露出 >=6
     if (consoleCollector.consoleErrors.length > 0) {
       failures.push('[console] ' + consoleCollector.consoleErrors.slice(0, 3).join(' | ').slice(0, 400))
     }
-    await shot(page, 'routing-desktop-1440x960-matrix')
-    await writeResult('routing-mobile-desktop', { probe, failures, consoleErrors: consoleCollector.consoleErrors })
+    await shot(page, 'routing-desktop-1440x960-matrix' + engineSuffix(testInfo))
+    await writeResult('routing-mobile-desktop' + engineSuffix(testInfo), { probe, failures, consoleErrors: consoleCollector.consoleErrors })
     expect(failures, failures.join('\n')).toEqual([])
   } finally {
     await context.close()

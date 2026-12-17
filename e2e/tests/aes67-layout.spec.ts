@@ -14,12 +14,17 @@
  *   5. 一个流 = 一块（>= 2 块）、状态短句、无「最近调整」列、「查看日志」链接带 q=khaen-aes67-adapt；
  *   6. 「诊断」默认收起，展开后能看到后端原文。
  */
-import { expect, test } from '@playwright/test'
+import { expect, test, type TestInfo } from '@playwright/test'
 import { auditLayoutQuality, layoutQualityFailures } from '../lib/checks'
 import { installAes67Fixture } from '../lib/aes67-fixture'
 import { gotoPage, newContext, shot, writeResult } from '../lib/run'
 
 const BASE_URL = process.env.KHAEN_E2E_BASE_URL ?? 'http://127.0.0.1:' + (process.env.KHAEN_E2E_PORT ?? 8799)
+
+/** T422：三引擎都跑；非 chromium 的截图/JSON 加引擎后缀，避免并行互相覆盖（chromium 文件名不变）。 */
+function engineSuffix(testInfo: TestInfo): string {
+  return testInfo.project.name === 'chromium' ? '' : '-' + testInfo.project.name
+}
 
 const VIEWPORTS = [
   { id: 'phone-412x915', width: 412, height: 915, dpr: 3, touch: true, maxScreens: 4 },
@@ -29,7 +34,6 @@ const VIEWPORTS = [
 
 for (const vp of VIEWPORTS) {
   test('[aes67-layout] ' + vp.id + ' 真实夹具下：页面高度/横向滚动/一字一行/正文英文', async ({ browser }, testInfo) => {
-    test.skip(testInfo.project.name !== 'chromium', '布局判据只跑 chromium（其余引擎由 matrix 的代表视口覆盖）')
     const context = await newContext(browser, vp.width, vp.height, vp.dpr, vp.touch)
     const page = await context.newPage()
     try {
@@ -58,8 +62,8 @@ for (const vp of VIEWPORTS) {
         ascii: quality.asciiParagraphs.length,
         minCell: quality.minCellTextWidth
       }))
-      writeResult('aes67-layout-' + vp.id, evidence)
-      await shot(page, 'aes67-layout-' + vp.id)
+      writeResult('aes67-layout-' + vp.id + engineSuffix(testInfo), evidence)
+      await shot(page, 'aes67-layout-' + vp.id + engineSuffix(testInfo))
       expect(failures, '[' + vp.id + ']\n' + failures.join('\n')).toEqual([])
     } finally {
       await context.close()
@@ -68,7 +72,6 @@ for (const vp of VIEWPORTS) {
 }
 
 test('[aes67-layout] 桌面列宽 >= 96px：6 列紧凑表格，列不够就减列不缩列', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '只看 chromium')
   const context = await newContext(browser, 1440, 960, 1, false)
   const page = await context.newPage()
   try {
@@ -87,7 +90,6 @@ test('[aes67-layout] 桌面列宽 >= 96px：6 列紧凑表格，列不够就减�
 })
 
 test('[aes67-layout] 结构判据：一个流一块 + 无「最近调整」列 + 日志链接 + 诊断默认收起', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '只看 chromium')
   const context = await newContext(browser, 412, 915, 3, true)
   const page = await context.newPage()
   try {
@@ -144,7 +146,6 @@ test('[aes67-layout] 结构判据：一个流一块 + 无「最近调整」列 +
 })
 
 test('[aes67-layout] 「查看日志」落地页预填 ?q=khaen-aes67-adapt', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '只看 chromium')
   const context = await newContext(browser, 412, 915, 3, true)
   const page = await context.newPage()
   try {

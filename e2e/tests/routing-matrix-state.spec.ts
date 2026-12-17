@@ -12,7 +12,7 @@
  * 数据：GET/PUT /api/routing 全部由 page.route 顶替（设备 model.json 派生的同形夹具），
  * 不碰真设备/真 daemon 的路由表；PUT 按 daemon 的整表替换语义落地并回写 version。
  */
-import { expect, test } from '@playwright/test'
+import { expect, test, type TestInfo } from '@playwright/test'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Page } from '@playwright/test'
@@ -20,6 +20,11 @@ import { E2E_ROOT } from '../lib/stack'
 import { collectConsole, gotoPage, newContext, shot, writeResult } from '../lib/run'
 
 const BASE_URL = process.env.KHAEN_E2E_BASE_URL ?? 'http://127.0.0.1:' + (process.env.KHAEN_E2E_PORT ?? 8799)
+
+/** T422：三引擎都跑；非 chromium 的截图/JSON 加引擎后缀，避免并行互相覆盖（chromium 文件名不变）。 */
+function engineSuffix(testInfo: TestInfo): string {
+  return testInfo.project.name === 'chromium' ? '' : '-' + testInfo.project.name
+}
 
 /** 与 routing-pin/routing-mobile-edit 同一份只读夹具：10 输入（2 条流） / 22 输出 / 4 格点。 */
 const FIXTURE = JSON.parse(fs.readFileSync(path.join(E2E_ROOT, 'fixtures', 'device-routing.json'), 'utf8')) as Fixture
@@ -163,7 +168,10 @@ async function matrixGeometry(page: Page): Promise<{
 }
 
 test('[routing-matrix] 首屏全部展开；折叠后改一格并应用，展开状态不被 load() 重置', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '矩阵折叠回归只在 chromium 跑')
+  // T422：Playwright 的 Firefox（Windows）把 (pointer: coarse) 报成 true（fine=false、touch=0），
+  // 页面按触屏语义故意忽略滚轮改增益（onWheel: if isMobile || isTouch return），改走点开面板；
+  // 这条桌面「滚轮改一格」判据在 Firefox 不成立，只跑 chromium/webkit；其余矩阵判据仍跑 Firefox。
+  test.skip(testInfo.project.name === 'firefox', 'Playwright Firefox 报 pointer:coarse，应用的触屏守卫故意忽略滚轮')
   const context = await newContext(browser, 1440, 900, 1)
   const page = await context.newPage()
   const consoleCollector = collectConsole(page)
@@ -209,8 +217,8 @@ test('[routing-matrix] 首屏全部展开；折叠后改一格并应用，展开
     const openLabelsAfter = await openGroupLabels(page)
     const childRowsAfter = await page.locator('.k-mx tr.child').count()
     evidence.afterApply = { openAfter, openLabelsAfter, childRowsAfter, puts: backend.puts.length }
-    await shot(page, 'routing-matrix-expand-state')
-    await writeResult('routing-matrix-expand-state', { evidence, consoleErrors: consoleCollector.consoleErrors })
+    await shot(page, 'routing-matrix-expand-state' + engineSuffix(testInfo))
+    await writeResult('routing-matrix-expand-state' + engineSuffix(testInfo), { evidence, consoleErrors: consoleCollector.consoleErrors })
 
     expect(openAfter, '刷新后展开分组数必须与刷新前相同').toBe(1)
     expect(openLabelsAfter, '刷新后展开的分组必须还是用户展开的那一条').toEqual(openLabelsBefore)
@@ -226,7 +234,6 @@ for (const viewport of [
   { id: '1920x1080', width: 1920, height: 1080 }
 ] as const) {
   test('[routing-matrix] ' + viewport.id + '：矩阵铺满可用宽高（不是写死 470px、表格不铺满）', async ({ browser }, testInfo) => {
-    test.skip(testInfo.project.name !== 'chromium', '矩阵几何回归只在 chromium 跑')
     const context = await newContext(browser, viewport.width, viewport.height, 1)
     const page = await context.newPage()
     const consoleCollector = collectConsole(page)
@@ -236,8 +243,8 @@ for (const viewport of [
       await page.waitForSelector('.k-mx-wrap td.c', { timeout: 12_000 })
       const geo = await matrixGeometry(page)
       const contentBottom = geo.mainBottom - geo.mainPadBottom
-      await shot(page, 'routing-matrix-fill-' + viewport.id)
-      await writeResult('routing-matrix-fill-' + viewport.id, { viewport, geo, contentBottom, consoleErrors: consoleCollector.consoleErrors })
+      await shot(page, 'routing-matrix-fill-' + viewport.id + engineSuffix(testInfo))
+      await writeResult('routing-matrix-fill-' + viewport.id + engineSuffix(testInfo), { viewport, geo, contentBottom, consoleErrors: consoleCollector.consoleErrors })
 
       expect(geo.cols, '夹具应有 22 个输出列').toBe(22)
       // 多列：容器必须横向可滚，而且真的滚得动（不是被裁掉看不全）。
@@ -266,7 +273,6 @@ for (const viewport of [
 }
 
 test('[routing-matrix] 列少时表格铺满容器宽度（按内容宽留白是缺陷）', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '矩阵几何回归只在 chromium 跑')
   const context = await newContext(browser, 1440, 900, 1)
   const page = await context.newPage()
   try {
@@ -284,8 +290,8 @@ test('[routing-matrix] 列少时表格铺满容器宽度（按内容宽留白是
       const cell = document.querySelector('.k-mx tr.child td.c') as HTMLElement
       return +cell.getBoundingClientRect().width.toFixed(1)
     })
-    await shot(page, 'routing-matrix-fill-few-cols')
-    await writeResult('routing-matrix-fill-few-cols', { geo, cellWidth })
+    await shot(page, 'routing-matrix-fill-few-cols' + engineSuffix(testInfo))
+    await writeResult('routing-matrix-fill-few-cols' + engineSuffix(testInfo), { geo, cellWidth })
 
     expect(geo.cols).toBe(3)
     expect(Math.abs(geo.tableW - geo.wrapClientW), '列少时表格宽度应铺满容器').toBeLessThanOrEqual(2)
@@ -298,7 +304,6 @@ test('[routing-matrix] 列少时表格铺满容器宽度（按内容宽留白是
 })
 
 test('[routing-matrix] 滤波是显式开关：关掉写 filter:null 且频率保留；开启时频率必填', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '滤波开关回归只在 chromium 跑')
   const context = await newContext(browser, 1440, 900, 1)
   const page = await context.newPage()
   const consoleCollector = collectConsole(page)
@@ -369,8 +374,8 @@ test('[routing-matrix] 滤波是显式开关：关掉写 filter:null 且频率�
     await expect(sheet, '报错时面板不能关').toBeVisible()
     evidence.blocked = { puts: backend.puts.length, error: await page.locator('[data-testid="sheet-hz-error"]').innerText() }
 
-    await shot(page, 'routing-matrix-filter-switch')
-    await writeResult('routing-matrix-filter-switch', { evidence, consoleErrors: consoleCollector.consoleErrors })
+    await shot(page, 'routing-matrix-filter-switch' + engineSuffix(testInfo))
+    await writeResult('routing-matrix-filter-switch' + engineSuffix(testInfo), { evidence, consoleErrors: consoleCollector.consoleErrors })
     expect(consoleCollector.consoleErrors, consoleCollector.consoleErrors.slice(0, 3).join(' | ')).toEqual([])
   } finally {
     await context.close()
@@ -378,7 +383,6 @@ test('[routing-matrix] 滤波是显式开关：关掉写 filter:null 且频率�
 })
 
 test('[routing-matrix] 右键菜单也是同一套显式开关（关掉 → 写 filter:null，不是靠频率留空）', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '滤波开关回归只在 chromium 跑')
   const context = await newContext(browser, 1440, 900, 1)
   const page = await context.newPage()
   try {
@@ -424,7 +428,6 @@ test('[routing-matrix] 右键菜单也是同一套显式开关（关掉 → 写 
 })
 
 test('[routing-matrix] 手机 390x844：仍走列表式编辑器，不渲染矩阵（铺满高度不能回归到手机）', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '手机档只在 chromium 跑')
   const context = await newContext(browser, 390, 844, 3, true)
   const page = await context.newPage()
   try {
