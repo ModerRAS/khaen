@@ -819,15 +819,14 @@ test('drafts: 通道属性数值输入 + 设备角色下拉 + 矩阵格点点选
       await page.waitForTimeout(500)
       routing.sheetClosed = !(await page.locator('.k-sheet').first().isVisible().catch(() => true))
     }
-    // 草稿路径 NOT_RUN：本 VM 的 /api/routing 里 crosspoints 为空（矩阵 0 条接线），
-    // 格点点选 / Alt+点断开都要求「已接线」的格子；唯一能一次生成草稿的入口是工具栏预设按钮，
-    // 而它其实是**立即写**（POST /api/routing:preset，见 RoutingView.applyPreset），
-    // 不属于本轮允许的写操作 —— 所以这里不点它，只记录「无草稿时按钮必须禁用」。
-    routing.draftCreation = 'NOT_RUN: matrix has 0 crosspoints; the only draft-creating entry (toolbar preset) writes immediately'
+    // 无草稿时工具条「应用」「还原实际」必须禁用（有接线也不许凭空可点）。
+    // 草稿路径由下面右键滤波编辑器真正走一遍：旧注释写「本 VM /api/routing 0 条接线、无法造草稿」
+    // 是 2026-12-14 旧 VM 的状态；现在本地临时栈实测有 4 条接线，必须把这条路径跑起来（T431）。
     routing.applyWithNoDraft = await toolbarApply.isDisabled().catch(() => null)
     routing.revertWithNoDraft = await toolbarRevert.isDisabled().catch(() => null)
   }
-  // 滤波开关：右键 → 「设置滤波器」→ 切一次开关（只改草稿）→ 关掉菜单
+  // 草稿路径：右键 → 「设置滤波器」→ 切一次开关（需要时填 80 Hz）→ 保存 = 只进草稿 → 工具条「还原实际」清掉。
+  // 不点「应用」、不点工具栏预设（预设是 POST /api/routing:preset 立即写）；全程应保持 writes=[]。
   const cell = cells.first()
   const box = await cell.boundingBox().catch(() => null)
   if (box) {
@@ -843,11 +842,41 @@ test('drafts: 通道属性数值输入 + 设备角色下拉 + 矩阵格点点选
         await toggle.click()
         await page.waitForTimeout(300)
         routing.filterToggled = true
+        const enabledNow = await toggle.isChecked().catch(() => false)
+        if (enabledNow) {
+          const hzInput = page.locator('.ctxmenu .row input[type="number"]').first()
+          if (await hzInput.count()) {
+            await hzInput.fill('80')
+            await page.waitForTimeout(150)
+          }
+        }
+        await shot(page, 'drafts-routing-filter')
+        const saveFilter = page.locator('.ctxmenu .actions button.primary').first()
+        if ((await saveFilter.count()) > 0) {
+          await saveFilter.click()
+          await page.waitForTimeout(600)
+          routing.draftCreated = !(await toolbarApply.isDisabled().catch(() => true))
+          routing.applyWithDraft = await toolbarApply.isDisabled().catch(() => null)
+          routing.revertWithDraft = await toolbarRevert.isDisabled().catch(() => null)
+          routing.draftCountText = (await page.locator('.footer .k-muted').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim()
+          routing.changeRows = await page.locator('.change-list tbody tr').count().catch(() => null)
+          await shot(page, 'drafts-routing-after-filter-save')
+          if (routing.draftCreated === true) {
+            await toolbarRevert.click()
+            await page.waitForTimeout(600)
+            routing.applyAfterRevert = await toolbarApply.isDisabled().catch(() => null)
+            routing.revertAfterRevert = await toolbarRevert.isDisabled().catch(() => null)
+            routing.reverted = (await toolbarApply.isDisabled().catch(() => false)) && (await toolbarRevert.isDisabled().catch(() => false))
+            await shot(page, 'drafts-routing-after-revert')
+          }
+        }
       }
-      await shot(page, 'drafts-routing-filter')
-      await page.keyboard.press('Escape')
-      await page.mouse.click(3, 3)
-      await page.waitForTimeout(300)
+      // 如果编辑器没保存（无接线/无保存按钮的旧环境），仍然把菜单关掉，避免残留遮挡。
+      if ((await page.locator('.ctxmenu').count()) > 0) {
+        await page.keyboard.press('Escape')
+        await page.mouse.click(3, 3)
+        await page.waitForTimeout(300)
+      }
     }
   }
   record.routing = routing
@@ -876,6 +905,12 @@ test('drafts: 通道属性数值输入 + 设备角色下拉 + 矩阵格点点选
   expect(routing.sheetHasApply, '点格子打开的面板必须有「应用本格」按钮').toBeGreaterThan(0)
   expect(routing.applyWithNoDraft, '没有草稿时「应用」必须禁用').toBe(true)
   expect(routing.revertWithNoDraft, '没有草稿时「还原实际」必须禁用').toBe(true)
+  expect(routing.crosspointCount, '本地审计栈应读到真实接线格（当前 fixture 4 条；为 0 时草稿路径会假 NOT_RUN）').toBeGreaterThan(0)
+  expect(routing.draftCreated, '右键滤波编辑器保存后「应用」必须变为可用（矩阵草稿路径没跑起来）').toBe(true)
+  expect(routing.applyWithDraft, '有草稿时「应用」必须可用').toBe(false)
+  expect(routing.revertWithDraft, '有草稿时「还原实际」必须可用').toBe(false)
+  expect(String(routing.draftCountText ?? ''), '草稿计数必须显示为 1').toContain('1')
+  expect(routing.reverted, '点「还原实际」后必须回到无草稿态（应用/还原都禁用）').toBe(true)
   expect(record.writes, '这一组用例全程不得发出任何写请求').toEqual([])
 })
 
