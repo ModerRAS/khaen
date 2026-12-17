@@ -83,3 +83,13 @@ test('B5d: FormatView 的 prepare/commit 失败必须用 controlErrorMessage 保
   assert.equal(source.includes("throw new Error(t('formatPage.apply.prepareFailed'))"), false, '不得再 throw 通用 prepareFailed')
   assert.equal(source.includes("throw new Error(t('formatPage.apply.commitFailed'))"), false, '不得再 throw 通用 commitFailed')
 })
+
+test('B5e: DevicesView 顶栏「应用全部」必须复用 applyPreset 的 daemon 原始失败原因（T408）', () => {
+  const source = readFileSync(join(srcDir, 'views', 'DevicesView.vue'), 'utf8')
+  // applyPreset() 失败时把详细原因放进 lastPresetFailure；pending 层的 apply 若仍 throw 通用
+  // 「草稿未生效」，顶栏失败面板就只剩人话，丢掉步骤 + code · message。
+  assert.match(source, /lastPresetFailure\.value = detail/)
+  assert.match(source, /if \(!ok\) throw new Error\(lastPresetFailure\.value \?\? t\('devicesPage\.v2\.preset\.applyFailed'\)\)/)
+  assert.equal(source.includes("if (!ok) throw new Error(t('devicesPage.v2.preset.applyFailed'))"), false, '不得再 throw 通用 applyFailed')
+  assert.match(source, /lastPresetFailure\.value = readbackFailure/)
+})

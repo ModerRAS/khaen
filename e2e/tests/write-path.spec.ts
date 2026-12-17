@@ -585,6 +585,50 @@ test('[write-path] 顶栏「应用全部」失败保留 daemon code+message（T4
 })
 
 /**
+ * 设备与映射页的预设也走顶栏「未应用的改动 → 应用全部」。它的 applyPreset() 以前失败时只 toast
+ * 详细原因、返回 false，pending 层再 throw 一句通用「应用失败：草稿未生效」；于是顶栏失败面板
+ * 把链路的步骤 + code · message 吞掉（T408，和 T406/T407 同一类缺陷）。这里从顶栏发起，
+ * 让链路停在 POST /api/plan/inspect 的 503，断言面板保留 daemon 原始 code。
+ */
+test('[write-path] 设备预设经顶栏「应用全部」失败保留 daemon code+message（T408）', async ({ browser }, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium', '写路径 E2E 只在 chromium 跑')
+  const context = await newContext(browser, 1440, 960, 1)
+  const page = await context.newPage()
+  const writes = watchWrites(page)
+  try {
+    await gotoPage(page, BASE_URL, '/devices')
+    // 前面的 devices-apply 用例已经应用过 5.1；这里选不同的预设，保证在整套顺序运行时
+    // 也一定产生「未应用的改动」层（单独跑时 7.1.4 同样不同于初始 profile）。
+    const chip = page.locator('.app-content .k-chip', { hasText: '7.1.4' }).first()
+    await chip.waitFor({ state: 'visible', timeout: 12_000 })
+    await chip.click({ timeout: 5000 })
+    await page.locator('.pending-chip').click({ timeout: 5000 })
+    const panel = page.locator('.pending-panel')
+    await panel.waitFor({ state: 'visible', timeout: 5000 })
+    const requestPromise = page.waitForRequest((request) => {
+      if (request.method() !== 'POST') return false
+      try { return new URL(request.url()).pathname === '/api/plan/inspect' } catch { return false }
+    })
+    await panel.locator('.pending-actions button.primary').first().click({ timeout: 5000 })
+    const request = await requestPromise
+    const csrf = request.headers()['x-khaen-csrf'] ?? null
+    const error = panel.locator('.pending-error')
+    await error.waitFor({ state: 'visible', timeout: 15_000 })
+    const text = await error.innerText()
+    await settle(page, 400)
+    await shot(page, 'writepath-devices-pending-apply-all')
+    const inspect = writes.find((entry) => entry.method === 'POST' && entry.path === '/api/plan/inspect')
+    writeResult('write-path-devices-pending-apply-all', { csrf: csrf !== null, status: inspect?.status ?? null, text, body: inspect?.bodyText ?? '' })
+    expect(csrf, '设备预设应用全部必须经页面 ApiClient 带 X-KHAEN-CSRF').not.toBeNull()
+    expect(inspect?.status, '本地无 rt-host，POST /api/plan/inspect 应为 503').toBe(503)
+    expect(text, '顶栏失败面板必须保留步骤 + daemon 原始 code · message').toContain('host_link_unavailable · ')
+    expect(text, '不得只剩通用「草稿未生效」').not.toContain('草稿未生效')
+  } finally {
+    await context.close()
+  }
+})
+
+/**
  * 负向用例：**故意不带 CSRF 的写请求必须 403**。
  *
  * 为什么要有：如果哪天 daemon 的鉴权被放松了，或者写路径判据写错了，

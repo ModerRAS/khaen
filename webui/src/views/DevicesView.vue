@@ -190,6 +190,12 @@ const presetSeeded = ref(false)
 /** 用户是否真的动过草稿：只有动过才进「未应用的改动」（默认预设只是预计算，不算改动）。 */
 const presetTouched = ref(initialDraft.touched)
 const applying = ref(false)
+/**
+ * 最近一次预设应用失败的原因（步骤 + daemon 原始 code · message，或回读字段差异）。
+ * 顶栏「应用全部」复用 applyPreset()，必须拿到这份原始原因（T408）；否则失败面板只剩
+ * 「草稿未生效」，daemon code/message 被吞掉。
+ */
+const lastPresetFailure = ref<string | null>(null)
 
 /**
  * D-13：回读来源 + daemon 的 reasons。
@@ -258,7 +264,7 @@ watch(changeItems, (items) => {
     entries: items,
     apply: async () => {
       const ok = await applyPreset()
-      if (!ok) throw new Error(t('devicesPage.v2.preset.applyFailed'))
+      if (!ok) throw new Error(lastPresetFailure.value ?? t('devicesPage.v2.preset.applyFailed'))
     },
     discard: () => discardPreset()
   })
@@ -393,6 +399,7 @@ function discardPreset(): void {
   presetProfile.value = null
   presetId.value = null
   presetTouched.value = false
+  lastPresetFailure.value = null
   persistDraft()
 }
 
@@ -400,6 +407,7 @@ async function applyPreset(): Promise<boolean> {
   const draft = presetProfile.value
   if (draft === null || applying.value) return true
   applying.value = true
+  lastPresetFailure.value = null
   lastReadback = null
   reconcileNotes.value = []
   const expected = cloneValue(draft)
@@ -411,6 +419,7 @@ async function applyPreset(): Promise<boolean> {
       const detail = failed === null
         ? formatCodeMessage(result.error)
         : stepLabel(failed.step) + ' · ' + formatCodeMessage({ code: failed.code, message: failed.message })
+      lastPresetFailure.value = detail
       ElMessage.error(t('devicesPage.v2.preset.applyFailedDetail', { reason: detail }))
       return false
     }
@@ -424,7 +433,9 @@ async function applyPreset(): Promise<boolean> {
     const reconcile = await reconcileAfterApply(expected)
     const diffs = mergeReconcileDiffs(resourceDiffs, reconcile.diffs)
     if (diffs.length > 0) {
-      ElMessage.error(t('devicesPage.v2.preset.readbackFields', { fields: describeReconcileDiffs(diffs) }))
+      const readbackFailure = t('devicesPage.v2.preset.readbackFields', { fields: describeReconcileDiffs(diffs) })
+      lastPresetFailure.value = readbackFailure
+      ElMessage.error(readbackFailure)
       showReconcileNotes(reconcile.notes)
       return false
     }
