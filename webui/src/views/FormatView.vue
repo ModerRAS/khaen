@@ -40,7 +40,8 @@ import {
   SUPPORTED_SAMPLE_RATES_HZ,
   type ControlCommitAck,
   type ControlDraft,
-  type FormatPatch
+  type FormatPatch,
+  controlErrorMessage
 } from '@/api/control'
 import {
   abortControlDraft,
@@ -395,11 +396,13 @@ async function applyFormatPatch(): Promise<void> {
   }
   const draft = await prepareFormat(patch)
   if (draft === null) {
-    throw new Error(t('formatPage.apply.prepareFailed'))
+    // store 的 prepare/commit 失败不抛异常，原因在 controlState.error；直接用通用
+    // 「后台没有返回草稿」会吞掉 daemon 的 code/message（T407：toast 与顶栏「应用全部」都丢）。
+    throw new Error(controlErrorMessage(controlState.error) ?? t('formatPage.apply.prepareFailed'))
   }
   const ack = await commitControlDraft()
   if (ack === null) {
-    throw new Error(t('formatPage.apply.commitFailed'))
+    throw new Error(controlErrorMessage(controlState.error) ?? t('formatPage.apply.commitFailed'))
   }
   const expectedRate = patch.sample_rate ?? null
   const expectedBlock = patch.chunksize ?? null

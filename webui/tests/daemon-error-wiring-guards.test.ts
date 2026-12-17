@@ -73,3 +73,13 @@ test('B5c: views 不得用 instanceof Error ? x.message 吞掉 ApiError 的 code
   }
   assert.deepEqual(hits, [], '这些位置是 ApiError 的子类 Error，只取 message 会吞掉 daemon code/details，应改用 formatDaemonError():\n' + hits.join('\n'))
 })
+
+test('B5d: FormatView 的 prepare/commit 失败必须用 controlErrorMessage 保留 daemon code/message（T407）', () => {
+  const source = readFileSync(join(srcDir, 'views', 'FormatView.vue'), 'utf8')
+  // store 的 prepare/commit 失败只把原因放进 controlState.error 并返回 null；若此处再 throw
+  // 一句通用文案，toast 与顶栏「应用全部」都会丢掉 daemon 的 code+message。
+  assert.match(source, /controlErrorMessage\(controlState\.error\) \?\? t\('formatPage\.apply\.prepareFailed'\)/)
+  assert.match(source, /controlErrorMessage\(controlState\.error\) \?\? t\('formatPage\.apply\.commitFailed'\)/)
+  assert.equal(source.includes("throw new Error(t('formatPage.apply.prepareFailed'))"), false, '不得再 throw 通用 prepareFailed')
+  assert.equal(source.includes("throw new Error(t('formatPage.apply.commitFailed'))"), false, '不得再 throw 通用 commitFailed')
+})
