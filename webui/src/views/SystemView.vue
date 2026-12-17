@@ -299,7 +299,7 @@ async function downloadCoeff(): Promise<void> {
     link.click()
     URL.revokeObjectURL(url)
   } catch (cause) {
-    ElMessage.error(t('sysV2.coeffFailed', { reason: cause instanceof ApiError ? cause.message : String(cause) }))
+    ElMessage.error(t('sysV2.coeffFailed', { reason: formatDaemonError(cause) }))
   } finally {
     coeffBusy.value = false
   }
@@ -320,7 +320,7 @@ async function downloadDiagnostics(): Promise<void> {
     link.click()
     URL.revokeObjectURL(url)
   } catch (cause) {
-    ElMessage.error(t('sysV2.diagFailed', { reason: cause instanceof ApiError ? cause.message : String(cause) }))
+    ElMessage.error(t('sysV2.diagFailed', { reason: formatDaemonError(cause) }))
   } finally {
     diagnosticsBusy.value = false
   }

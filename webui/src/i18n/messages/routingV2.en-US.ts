@@ -77,6 +77,7 @@ const messages = {
   discardDraftsConfirmOk: 'Discard and continue',
     discardDraftsKept: '{count} unsaved change(s) kept (nothing was re-read and no preset was applied)',
     failed: 'Could not read: {reason}',
+    applyFailed: 'Apply failed: {reason}',
     loading: 'Reading routing…',
     emptyTitle: 'No routes yet',
     emptyHint: 'Apply a downmix preset to start, or click a crosspoint to connect.',

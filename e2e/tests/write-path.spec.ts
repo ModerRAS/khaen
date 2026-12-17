@@ -248,21 +248,32 @@ const CASES: CaseSpec[] = [
     id: 'routing-apply',
     page: '/routing',
     control: '「应用」矩阵草稿（PUT /api/routing）',
-    required: false,
+    required: true,
     run: async (page) => {
-      // 先点一个预设制造草稿（否则「应用」永远禁用，写路径走不到）
-      const preset = page.locator('.app-content button', { hasText: '中置并入' }).first()
-      if ((await preset.count()) > 0) {
-        await preset.click({ timeout: 5000 }).catch(() => undefined)
-        await acceptPresetConfirm(page)
-        await page.waitForTimeout(600)
-      }
-      const apply = page.locator('.app-content button', { hasText: '应用' }).last()
+      // 本地栈有 model.json 夹具（4 格/10 输入/22 输出），但预设写接口在无 rt-host 时失败、
+      // 不会留下草稿。要验证「改一格 → 应用」按钮真的接线，必须像用户一样改草稿：
+      // 悬停第一行第 3 格滚轮 -0.5 dB → 出现变更清单 → 点工具条「应用」。
+      await page.waitForSelector('.k-mx-wrap td.c', { timeout: 12_000 })
+      const cell = page.locator('.k-mx-wrap td.c').nth(2)
+      await cell.scrollIntoViewIfNeeded()
+      await cell.hover()
+      await page.mouse.wheel(0, 120)
+      const change = page.locator('.change-list tbody tr').first()
+      // 桌面端变更清单默认折叠（tr 在 DOM 里但 hidden），attached 即可证明草稿已产生。
+      await change.waitFor({ state: 'attached', timeout: 5000 })
+      const apply = page.locator('.toolbar button.primary').first()
       if ((await apply.count()) === 0) throw new Error('CONTROL_DISABLED: 路由页没有「应用」按钮')
-      if (await apply.isDisabled()) {
-        throw new Error('CONTROL_DISABLED: 「应用」按钮在本栈被禁用（草稿为空或引擎不可用）')
-      }
+      if (await apply.isDisabled()) throw new Error('CONTROL_DISABLED: 改出草稿后「应用」仍被禁用')
       await apply.click({ timeout: 5000 })
+      // 本地无 rt-host：daemon 一定回 503 device_offline（结构化）。桌面端错误以 ElMessage 提示，
+      // 必须带原始 code+message，不能只显示 message 或「未知错误」（B5：code 被吞）。
+      // 成功路径（写后回读）由真设备巡检/其它用例覆盖。
+      const toast = page.locator('.el-message--error').first()
+      await toast.waitFor({ state: 'visible', timeout: 8000 })
+      const text = await toast.innerText()
+      if (!text.includes('device_offline')) {
+        throw new Error('APPLY_ERROR_LOST_CODE: 应用失败提示没有 daemon code（应为 device_offline）：' + text.slice(0, 240))
+      }
     }
   },
   {
@@ -272,17 +283,26 @@ const CASES: CaseSpec[] = [
     required: false,
     run: async (page) => {
       // 先制造一处草稿：把第一个可编辑数字输入改掉
-      const input = page.locator('.app-content input[type=number]').first()
+      // 2026-12-13 输入审计后 attr 输入改为 type="text" + inputmode="decimal"（负数可输入），
+      // 旧选择器 input[type=number] 已失效，导致此用例一直被误记为「无输入框被禁用」。
+      const input = page.locator('.app-content input.edit-input').first()
       if ((await input.count()) === 0) throw new Error('CONTROL_DISABLED: 通道属性页没有可编辑数字输入')
       if (await input.isDisabled()) throw new Error('CONTROL_DISABLED: 通道属性输入被禁用')
       const current = await input.inputValue()
       const next = String(Number(current) + 1)
       await input.fill(next)
       await input.blur()
-      const apply = page.locator('.app-content button', { hasText: '应用' }).first()
+      const apply = page.locator('.app-content button.k-btn.primary', { hasText: '应用' }).first()
       if ((await apply.count()) === 0) throw new Error('CONTROL_DISABLED: 通道属性页没有「应用」按钮')
       if (await apply.isDisabled()) throw new Error('CONTROL_DISABLED: 通道属性「应用」被禁用（草稿未生效）')
       await apply.click({ timeout: 5000 })
+      // 本地无 rt-host：PUT /api/channels/{id} 返回 503 device_offline；页面必须显示 daemon 原文。
+      const alert = page.locator('.app-content [role="alert"]').first()
+      await alert.waitFor({ state: 'visible', timeout: 8000 })
+      const text = await alert.innerText()
+      if (!text.includes('device_offline')) {
+        throw new Error('APPLY_ERROR_LOST_CODE: 通道属性失败提示没有 daemon code（应为 device_offline）：' + text.slice(0, 240))
+      }
     }
   },
   {

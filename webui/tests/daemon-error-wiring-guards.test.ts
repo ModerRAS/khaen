@@ -52,3 +52,8 @@ test('B5: 错误提示不得把 daemon 错误压成裸 code（统一 formatDaemo
   const bareCode = offenders(/instanceof\s+ApiError\s*\?\s*[A-Za-z_$][A-Za-z0-9_$]*\.code\s*:/)
   assert.deepEqual(bareCode, [], '这些位置只显示裸 code，daemon message/details 被吞掉，应改用 formatDaemonError():\n' + bareCode.join('\n'))
 })
+
+test('B5b: 错误提示不得只显示 daemon message 而丢掉 code（统一 formatDaemonError）', () => {
+  const messageOnly = offenders(/instanceof\s+ApiError\s*\?\s*[A-Za-z_$][A-Za-z0-9_$]*\.message\b/)
+  assert.deepEqual(messageOnly, [], '这些位置只显示 daemon message，code/details 被吞掉，应改用 formatDaemonError():\n' + messageOnly.join('\n'))
+})

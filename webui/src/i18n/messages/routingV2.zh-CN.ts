@@ -77,6 +77,7 @@ const messages = {
   discardDraftsConfirmOk: '丢弃并继续',
     discardDraftsKept: '已保留 {count} 项未保存的改动（本次没有重读、也没有套预设）',
     failed: '读取失败：{reason}',
+    applyFailed: '应用失败：{reason}',
     loading: '正在读取路由…',
     emptyTitle: '还没有任何路由',
     emptyHint: '套用一个下混预设开始，或直接点交点建立连接。',

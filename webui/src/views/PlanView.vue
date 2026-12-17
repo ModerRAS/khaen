@@ -60,7 +60,7 @@ async function loadKinds(): Promise<void> {
     admission.value = typeof raw.admission === 'object' && raw.admission !== null ? (raw.admission as Record<string, unknown>) : null
     compile.value = typeof raw.compile === 'object' && raw.compile !== null ? (raw.compile as Record<string, unknown>) : null
   } catch (err) {
-    structError.value = err instanceof ApiError ? err.message : String(err)
+    structError.value = formatDaemonError(err)
   } finally {
     structLoading.value = false
   }

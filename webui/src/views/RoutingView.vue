@@ -1350,10 +1350,10 @@ async function apply(): Promise<boolean> {
       applyReceipt.value = { ok: false, text: lastApplyError.value }
       ElMessage.error(lastApplyError.value)
     } else {
-      // 4xx 一律显示 daemon message（400/422 都可能在用，不硬编码状态码或 code）
-      lastApplyError.value = cause instanceof ApiError ? cause.message : String(cause)
+      // 4xx/5xx 一律显示 daemon 原文（code · message · details），不能只取 message 丢掉 code。
+      lastApplyError.value = formatDaemonError(cause)
       applyReceipt.value = { ok: false, text: lastApplyError.value }
-      ElMessage.error(t('routingV2.failed', { reason: lastApplyError.value }))
+      ElMessage.error(t('routingV2.applyFailed', { reason: lastApplyError.value }))
     }
     return false
   } finally {
