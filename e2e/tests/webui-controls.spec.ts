@@ -17,16 +17,18 @@
  *   - 危险确认框（.el-message-box/.el-dialog）只按 Esc 关掉，**绝不点「确定/确认」**；
  *   - 不用固定 sleep：等可见「加载中」消失 + 连续 350ms 无在飞请求；点击后按 100ms 轮询直到有反应或 1.5s 上限。
  *
- * 产物：C:\WorkSpace\Audio\HANDOFF\20261213-khaen-webui-e2e\evidence\control-tour.json
+ * 产物：默认写到 HANDOFF/20261213-khaen-webui-e2e/evidence/control-tour.json（按 E2E_ROOT 相对定位，
+ *       Linux CI 不再落到 Windows 盘符）；可用 KHAEN_CONTROL_TOUR_EVIDENCE 覆盖。
  *       + 每个 FAIL/DEAD 项一张 control-tour-<page>-<n>.png（同目录）。
  */
 import fs from 'node:fs'
 import path from 'node:path'
 import { expect, test, type Page, type Request as PWRequest } from '@playwright/test'
+import { E2E_ROOT } from '../lib/stack'
 
 const EVIDENCE_DIR =
   process.env.KHAEN_CONTROL_TOUR_EVIDENCE ??
-  'C:/WorkSpace/Audio/HANDOFF/20261213-khaen-webui-e2e/evidence'
+  path.resolve(E2E_ROOT, '..', '..', 'HANDOFF', '20261213-khaen-webui-e2e', 'evidence')
 const OBSERVE_MS = Number(process.env.KHAEN_CONTROL_TOUR_OBSERVE_MS ?? 1500)
 const MAX_PER_PAGE = Number(process.env.KHAEN_CONTROL_TOUR_MAX ?? 20)
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])

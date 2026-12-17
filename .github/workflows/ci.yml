@@ -338,6 +338,15 @@ jobs:
         env:
           KHAEN_ACCEPT_EVIDENCE: .tmp/acceptance-evidence
         run: npx playwright test --config=playwright.acceptance.config.ts
+      # WebUI 控件动态巡检（mock-auth-server 8801 + vite dev 8802，纯内存不碰设备）：
+      # 逐页点击全部可见控件，查写请求 401/403、缺 CSRF、错误被吞、点了没反应（DEAD）。
+      # T416 起进 CI：此前只在本地跑过（2026-12-14，121 控件 0 FAIL/DEAD）。
+      # 证据与 FAIL/DEAD 截图落在 test-results/control-tour，失败时随 artifact 一起上传。
+      - name: Run E2E (WebUI control tour, mock backend)
+        working-directory: e2e
+        env:
+          KHAEN_CONTROL_TOUR_EVIDENCE: test-results/control-tour
+        run: npx playwright test --config=playwright.mock.config.ts
       - name: Upload Playwright report on failure
         if: failure()
         uses: actions/upload-artifact@v4
