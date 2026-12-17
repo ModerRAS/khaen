@@ -12,6 +12,7 @@
  *   GET  /api/auth/session  -> {authenticated, csrf, expires_at}     (401 when anonymous)
  *   POST /api/auth/logout   -> clears session (idempotent)
  *   POST /api/auth/password -> {old, new}, requires session + CSRF
+ *   GET  /api/events        -> text/event-stream（仅 KHAEN_MOCK_EVENTS_SSE=1 时；需会话；先发一帧空 status {} 再每 15s 注释保活）
  *
  * 只读视图：
  *   GET  /api/status        -> 401 without session; khaen-status/v1 fixture（present | stale | missing，
@@ -4454,6 +4455,34 @@ export function createMockAuthServer(options = {}) {
         return
       }
       await handleSystem(req, res, path, method, url)
+      return
+    }
+
+    // SSE 实时状态流（GET /api/events）：真实 daemon 每秒推 event: status；mock 不编数据，
+    // 先回一帧空 status {}（applyLiveFrame 对空帧无操作，仅让 EventSource 进入 open），
+    // 之后每 15s 写注释保活。没有它 Firefox 会把 EventSource 连接失败报成 JS 异常（T425 实测）。
+    // 默认关闭（未实现，回原有 404）：只有需要三引擎验收的 acceptance 配置显式打开。
+    // 常开会让 control-tour 的 HTTP 监视器把长连接的 /api/events 当在飞请求，单次巡检 1.5m → 4.3m。
+    if (method === 'GET' && path === '/api/events' && process.env.KHAEN_MOCK_EVENTS_SSE === '1') {
+      if (!sessionFromRequest(req)) {
+        sendError(res, 401, 'not_authenticated', 'authentication required')
+        return
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no'
+      })
+      res.write('event: status\ndata: {}\n\n')
+      const keepAlive = setInterval(() => {
+        if (!res.writableEnded) res.write(': keep-alive\n\n')
+      }, 15_000)
+      keepAlive.unref?.()
+      req.on('close', () => {
+        clearInterval(keepAlive)
+        if (!res.writableEnded) res.end()
+      })
       return
     }
 

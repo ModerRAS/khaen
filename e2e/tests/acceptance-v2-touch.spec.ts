@@ -157,9 +157,17 @@ function summarizeSizes(report: TouchReport): Record<string, SizeSummary> {
   return out
 }
 
+/** 证据名按引擎隔离：chromium 原名不变，webkit/firefox 加 -<engine> 后缀（T425 三引擎并行前）。 */
+function evidenceFile(name: string): string {
+  const engine = test.info().project.name
+  const suffix = engine === 'chromium' ? '' : '-' + engine
+  const ext = path.extname(name)
+  return path.join(EVIDENCE_DIR, name.slice(0, name.length - ext.length) + suffix + ext)
+}
+
 function writeJson(name: string, payload: unknown): void {
   fs.mkdirSync(EVIDENCE_DIR, { recursive: true })
-  fs.writeFileSync(path.join(EVIDENCE_DIR, name), JSON.stringify(payload, null, 2), 'utf8')
+  fs.writeFileSync(evidenceFile(name), JSON.stringify(payload, null, 2), 'utf8')
 }
 
 /** SVG 里的曲线圆点（role=slider）：密集数据编辑器，单独记录、不进 44px 断言（报告里说明原因）。 */
@@ -201,7 +209,7 @@ test('[accept-touch-targets] 手机视口每个交互元素命中区 ≥44×44 +
         sizes: summarizeSizes(report)
       })
       fs.mkdirSync(EVIDENCE_DIR, { recursive: true })
-      await page.screenshot({ path: path.join(EVIDENCE_DIR, 'touch-' + spec.id + '-' + viewport.id + '.png'), fullPage: false })
+      await page.screenshot({ path: evidenceFile('touch-' + spec.id + '-' + viewport.id + '.png'), fullPage: false })
     }
 
     // 校准四步：每步都量（第 2 步画板、第 3 步求解、第 4 步应用/回滚的控件都不同）

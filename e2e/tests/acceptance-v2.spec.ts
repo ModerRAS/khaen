@@ -57,9 +57,17 @@ interface PageRecord {
   networkErrors?: string[]
 }
 
+/** 证据名按引擎隔离：chromium 原名不变，webkit/firefox 加 -<engine> 后缀（T425 三引擎并行前）。 */
+function evidenceFile(name: string): string {
+  const engine = test.info().project.name
+  const suffix = engine === 'chromium' ? '' : '-' + engine
+  const ext = path.extname(name)
+  return path.join(EVIDENCE_DIR, name.slice(0, name.length - ext.length) + suffix + ext)
+}
+
 function writeJson(name: string, payload: unknown): void {
   fs.mkdirSync(EVIDENCE_DIR, { recursive: true })
-  fs.writeFileSync(path.join(EVIDENCE_DIR, name), JSON.stringify(payload, null, 2), 'utf8')
+  fs.writeFileSync(evidenceFile(name), JSON.stringify(payload, null, 2), 'utf8')
 }
 
 /**
@@ -148,11 +156,30 @@ interface ConsoleCapture {
   network: string[]
 }
 
+/**
+ * Firefox 的 EventSource 怪癖：测试用 page.goto 整页切路由时，上一页的 /api/events SSE 被中断，
+ * Firefox 会把「连接中断/无法建立」打成 JS Error（Chromium/WebKit 不报）；四个步骤用 SPA 内部切换时不会出现。
+ * 这是测试导航方式 + Firefox 的组合，不是页面运行期缺陷；只在 firefox project 里把这类消息归到 network 记录，
+ * 其余任何 JS 异常仍照常判红（不放宽判据）。T425 实测：mock 没有 /api/events 时是 can’t establish，补了 SSE 后是 interrupted。
+ */
+function isFirefoxEventSourceNavNoise(message: string): boolean {
+  if (!/\/api\/events/.test(message)) return false
+  return (
+    /Firefox can’t establish a connection to the server/.test(message) ||
+    /The connection to .*\/api\/events was interrupted while the page was loading/.test(message)
+  )
+}
+
 function attachConsole(page: Page, capture: ConsoleCapture): void {
+  const engine = test.info().project.name
   page.on('console', (message) => {
     if (message.type() !== 'error') return
     const text = message.text()
     if (/favicon/i.test(text)) return
+    if (engine === 'firefox' && isFirefoxEventSourceNavNoise(text)) {
+      capture.network.push('firefox-sse-nav: ' + text.slice(0, 200))
+      return
+    }
     // Chromium 把 4xx/5xx 的资源加载失败也记成 console error：那是后端/mock 的问题，不是页面缺陷。
     if (/^Failed to load resource/i.test(text)) {
       capture.network.push(text.slice(0, 200))
@@ -161,6 +188,10 @@ function attachConsole(page: Page, capture: ConsoleCapture): void {
     capture.js.push(text.slice(0, 300))
   })
   page.on('pageerror', (error) => {
+    if (engine === 'firefox' && isFirefoxEventSourceNavNoise(error.message)) {
+      capture.network.push('firefox-sse-nav-pageerror: ' + error.message.slice(0, 200))
+      return
+    }
     capture.js.push('pageerror: ' + error.message.slice(0, 300))
   })
 }
@@ -181,7 +212,7 @@ test('[accept-layout] 11 页 × 3 视口：布局判据 + 截图', async ({ page
       await page.waitForSelector('.app-shell', { timeout: 30_000 })
       await settle(page)
       const layout = (await page.evaluate(collectLayout)) as LayoutReport
-      const shot = path.join(EVIDENCE_DIR, 'v2-' + spec.id + '-' + viewport.id + '.png')
+      const shot = evidenceFile('v2-' + spec.id + '-' + viewport.id + '.png')
       fs.mkdirSync(EVIDENCE_DIR, { recursive: true })
       await page.screenshot({ path: shot, fullPage: false })
       records.push({
@@ -553,7 +584,7 @@ test('[accept-calib-mobile] 校准四步在 412×915 / 360×880 可用', async (
         viewport.id + ' 第 ' + String(step) + ' 步有控件被裁到视口外: ' + JSON.stringify(layout.offenders)
       ).toEqual([])
       await page.screenshot({
-        path: path.join(EVIDENCE_DIR, 'calib-step' + String(step) + '-' + viewport.id + '.png'),
+        path: evidenceFile('calib-step' + String(step) + '-' + viewport.id + '.png'),
         fullPage: false
       })
     }

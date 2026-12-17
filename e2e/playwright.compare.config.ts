@@ -1,5 +1,7 @@
 /**
- * 第 4 步「对比」E2E 的 Playwright 配置：**契约 mock 后端 + 最新前端源码 + 真实 Chromium**。
+ * 第 4 步「对比」E2E 的 Playwright 配置：**契约 mock 后端 + 最新前端源码 + 三种引擎（chromium / webkit / firefox）**。
+ * T425 起扩到三引擎：compare 面板的 SVG 坐标/缺失态/失败态必须在 Safari、Firefox 内核下同样成立；
+ * workers=1 串行跑，mock 进程只初始化一次密码（固定 ADMIN_PASSWORD，后续用例走普通登录）。
  *
  * 为什么不复用 playwright.mock.config.ts：那份配置的 testMatch 只收 webui-controls.spec.ts
  * （控件动态巡检是长跑、单用例，混进来会让两件事互相拖慢/互相影响）；也不需要
@@ -57,6 +59,14 @@ export default defineConfig({
     {
       name: 'chromium',
       use: { ...devices['Desktop Chrome'], viewport: { width: 1600, height: 1100 } }
+    },
+    {
+      name: 'webkit',
+      use: { ...devices['Desktop Safari'], viewport: { width: 1600, height: 1100 } }
+    },
+    {
+      name: 'firefox',
+      use: { ...devices['Desktop Firefox'], viewport: { width: 1600, height: 1100 } }
     }
   ],
   webServer: [

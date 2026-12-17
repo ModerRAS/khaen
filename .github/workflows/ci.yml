@@ -327,12 +327,13 @@ jobs:
           KHAEN_ACCEPT_EVIDENCE: .tmp/acceptance-evidence
         run: bash scripts/e2e.sh
       # 四步校准第 4 步「对比」的 mock 用例（自带 mock-auth-server + vite dev，端口 8941/8942），
-      # 不并在 scripts/e2e.sh 的默认栈里（它要真 daemon），单独跑一条。
+      # 不并在 scripts/e2e.sh 的默认栈里（它要真 daemon），单独跑一条。T425 起三引擎（5×3=15 条）。
       - name: Run E2E (calibration compare step, mock backend)
         working-directory: e2e
         run: npx playwright test --config=playwright.compare.config.ts tests/compare-step.spec.ts
       # prototype-v2 逐页验收 + 四步校准主链路（mock-auth-server 8931 + vite dev 8932，纯内存不碰设备）。
       # T415 起进 CI：此前只在本地跑，T401 改合并 apply 后夹具过期（unmocked 404）久未发现。
+      # T425 起三引擎（8×3=24 条）；acceptance 配置给 mock 开 KHAEN_MOCK_EVENTS_SSE=1（Firefox EventSource 需要）。
       - name: Run E2E (prototype-v2 acceptance, mock backend)
         working-directory: e2e
         env:
