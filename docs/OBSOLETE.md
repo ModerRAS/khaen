@@ -197,7 +197,7 @@ cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-aud
   `OBSOLETE`/`不要在这里继续开发`/`删除条件` 字样（grep 复验见 §8.3）。数值路径未改。
 - `crates/designer/src/t403.rs`：头部把「corrected（OBSOLETE 参考实现）」「尚未接入生产计划/ABI v4」
   更新为：corrected 已解除废弃并作为设计核在用、`design_t403` 为当前唯一已编译直接调用方、T403 设计核
-  已接入 plan v4 `post_fir`（T403b 提交）；dualrate-cal 当前未接入（仍用自身 `hf_cal`）；语义说明保留。
+  已接入 plan v4 `post_fir`（T403b 提交）；dualrate-cal 当时未接入（仍用自身 `hf_cal`；2026-12-17 起已由 `t403_hf` 接入，见 §8.5）；语义说明保留。
 - `crates/designer/src/corrected.rs`（`design`/`design_strict`/`CorrectedSpec::corrected` 文档）：
   给 `design` 补完整文档与可运行 doctest（显式幅相目标 → T11 `import_json_bytes` → `design`/
   `design_strict`/`verify`），写明输入须显式相位、未达门 `design` 仍 `Ok` 而 `design_strict` fail-closed。
@@ -229,7 +229,7 @@ cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-aud
 - **NOT_RUN**：全仓门禁（`cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` /
   `cargo test --workspace`）由 lead 集成时跑；其它并行线正在改 host/rt-host/daemon 测试，本任务只跑
   `-p khaen-designer`。dualrate-cal 接线、daemon 求解/apply 与设备应用均不在本次范围（2026-12-16 后续
-  `0073de9` 重做了 dualrate-cal 4.1.2 但未接入 corrected，仍用自身 `hf_cal`）。
+  `0073de9` 重做了 dualrate-cal 4.1.2，当时未接入 corrected；2026-12-17 起已接入，见 §8.5）。
 
 ### 8.4 边界与后续
 
@@ -242,6 +242,22 @@ cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-aud
 - `corrected` 已解除废弃，但 `khaen-designer` crate 级 `#![allow(deprecated)]` 仍需保留：`crossover`
   引用 `linear` 的 5 个测量项（§3），其余 7 个被标模块的自注册测试也在同一 crate；外部消费者若使用那 7 个
   模块仍会收到 deprecation warning（`corrected` 不会再产生）。
-- dualrate-cal 的接入（加 `khaen-designer` 依赖、HF 支路设计改走 `corrected`/`t403`）尚未发生：
-  当前 dualrate-cal 仍用自身 `hf_cal`（见其 README，`0073de9`），是否切换由用户/lead 后续决定；
-  本任务未改 dualrate-cal 任何文件、未改 Cargo.toml/Cargo.lock。
+- 截至 2026-12-16 本次 T37 任务时，dualrate-cal 的接入（加 `khaen-designer` 依赖、HF 支路设计改走 `corrected`/`t403`）尚未发生：
+  当时 dualrate-cal 仍用自身 `hf_cal`（`0073de9`）。**2026-12-17 已接入**（`t403_hf` 可选 HF 支路，默认关；见 §8.5）。
+  本任务（T37）未改 dualrate-cal 任何文件、未改 Cargo.toml/Cargo.lock。
+
+
+### 8.5 后续更新（2026-12-17）：dualrate-cal 已接入 corrected/T403，作为可选实验 HF 支路
+
+- `crates/dualrate-cal/Cargo.toml` 已加 `khaen-designer = { path = "../designer" }`；新增 `src/t403_hf.rs`：
+  用 `khaen_designer::t403::design_t403` 设计 HF 支路 `W_HF`（输入为分频后 `C_HP·H` 的支路响应），输出直接进
+  `HfSolution.fir`（即 ABI v3 plan 的 HF lane fold FIR）；**不产生 `post_fir`、不要求 ABI v4**。
+- `crates/dualrate-cal/examples/dualrate_demo.rs` 新增 `--hf-t403` 及实验选项（`--hf-t403-profile low|standard|high`、
+  `--hf-t403-robust`、`--hf-t403-multi`/`--hf-t403-multi-align`、`--hf-t403-band-lo`、`--hf-t403-low-cap-db`、
+  `--hf-t403-phase zero|budget|minphase`、`--hf-t403-budget-frac`/`-lo`）；**默认关**，默认 HF 仍为联合校准 `hf_cal`。
+- 相关提交：`43c8ec1`（demo 可选 HF 支路）、`39fba7a`/`2b19dac`（三档/真实 IR）、`4ec0362`/`7efec43`（boost/诊断）、
+  `664656e`（多位置稳健目标）、`d2903af`/`d984d28`（budget/minphase 诊断）等；详见
+  `HANDOFF/20261216-khaen-t403-branch-fir/`、`HANDOFF/20261217-khaen-t403-robust-target/`。
+- **当前定位**：T403 是可选实验 HF 设计核；单点平直/旧多位置平均仍不足，`budget`/`minphase` 诊断无改善；
+  robust 高档只在合成 5 位置把 HF/Full 追近联合解；真实多位置测量、真实 LF 解联合、daemon model/apply 均 NOT_RUN。
+  生产候选/默认仍是联合 HF（`hf_cal`）；README §4/§8/§9/§10/§11 已同步。
