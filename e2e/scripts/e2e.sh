@@ -41,6 +41,10 @@ case "$PHASE" in
     npx playwright test --project=chromium tests/write-path.spec.ts || rc=1
     # 属性页输入/应用/回读：T412 起进 CI（2xx 回读一致 + 回读不一致报错），同时钉住旧页本机任务名。
     npx playwright test --project=chromium tests/webui-inputs-stick.spec.ts || rc=1
+    # 路由矩阵展开/铺满/显式滤波回归（T405；T413 起进 CI——此前只在本地跑，CI 漏回归）。
+    npx playwright test --project=chromium tests/routing-matrix-state.spec.ts || rc=1
+    # 格式页「应用」失败 toast/顶栏保留 daemon 原文（T407；T413 起进 CI）。
+    npx playwright test --project=chromium tests/format-apply-error.spec.ts || rc=1
     # 判据自检放最后：它证明遮挡检测本身还活着（防"为了跑绿放宽判据"）
     npx playwright test --project=chromium tests/criteria-selfcheck.spec.ts || rc=1
     if [ "${SKIP_PHASE2:-0}" != "1" ]; then
