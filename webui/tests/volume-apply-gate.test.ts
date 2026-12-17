@@ -180,3 +180,34 @@ test('daemon error text keeps code, message and details', () => {
   assert.equal(formatDaemonErrorInfo({ code: null, message: 'plain failure', details: null }), 'plain failure')
   assert.equal(formatDaemonErrorInfo({ code: 'busy', message: null, details: {} }), 'busy')
 })
+
+test('layout-quality: volume daemon English diagnostics live only inside collapsed details', () => {
+  // T418：volume 页正文不得出现 daemon 的长英文原文（layout-quality 硬判据），
+  // 但原文不能丢（D-11）：可见文案用本地化提示，英文原文只进 <details>。
+  const levelStart = VOLUME_SOURCE.indexOf('<p v-if="!available" class="aux-text level__reason"')
+  assert.notEqual(levelStart, -1, 'unavailable reason block must exist')
+  const levelEnd = VOLUME_SOURCE.indexOf('<input', levelStart)
+  const levelBlock = VOLUME_SOURCE.slice(levelStart, levelEnd)
+  const levelVisible = levelBlock.slice(0, levelBlock.indexOf('<details'))
+  assert.equal(/reasonText\s*\}\}/.test(levelVisible), false, 'visible unavailable reason must not print raw reasonText')
+  assert.ok(levelVisible.includes("t('volumeV2.reasonSeeDetails')"), 'visible line must point to the folded details')
+  assert.ok(
+    levelBlock.includes('<details v-if="reasonText !== null" class="volume-raw level__raw">'),
+    'raw reasonText must be inside a details element'
+  )
+  assert.ok(levelBlock.includes('{{ reasonText }}'), 'raw reasonText must still be shown inside details')
+
+  const restoreStart = VOLUME_SOURCE.indexOf('<PanelCard class="span-12" title-key="volumeV2.restore.title">')
+  assert.notEqual(restoreStart, -1, 'restore card must exist')
+  const restoreBlock = VOLUME_SOURCE.slice(restoreStart, VOLUME_SOURCE.indexOf('</PanelCard>', restoreStart))
+  const rawStart = restoreBlock.indexOf('<details v-if="restoreRawRows.length > 0"')
+  assert.notEqual(rawStart, -1, 'restore raw details must exist')
+  const restoreVisible = restoreBlock.slice(0, rawStart)
+  assert.equal(/blockedReasonText\s*\}\}/.test(restoreVisible), false, 'visible blocked reason must not print raw English')
+  assert.equal(/daemonDetailText\s*\}\}/.test(restoreVisible), false, 'visible daemon detail must not print raw English')
+  assert.ok(restoreVisible.includes("t('volumeV2.restore.reasonSeeDetails')"))
+  assert.ok(restoreVisible.includes("t('volumeV2.restore.detailSeeDetails')"))
+  assert.ok(restoreBlock.includes('{{ row.text }}'), 'raw restore texts must be rendered inside details')
+  assert.ok(VOLUME_SOURCE.includes("add(t('volumeV2.restore.reasonLabel'), blockedReasonText.value)"))
+  assert.ok(VOLUME_SOURCE.includes("add(t('volumeV2.restore.detailLabel'), daemonDetailText.value)"))
+})

@@ -152,6 +152,25 @@ const daemonDetailText = computed<string | null>(() => {
   return view.detail
 })
 
+interface RawDaemonRow {
+  label: string
+  text: string
+}
+
+/** 折叠展示的 daemon 英文原文：blocked_reason 与 detail 相同文本只留一条。 */
+const restoreRawRows = computed<RawDaemonRow[]>(() => {
+  const rows: RawDaemonRow[] = []
+  const seen = new Set<string>()
+  const add = (label: string, text: string | null): void => {
+    if (text === null || text.trim().length === 0 || seen.has(text)) return
+    seen.add(text)
+    rows.push({ label, text })
+  }
+  add(t('volumeV2.restore.reasonLabel'), blockedReasonText.value)
+  add(t('volumeV2.restore.detailLabel'), daemonDetailText.value)
+  return rows
+})
+
 let restoreTimer: ReturnType<typeof setInterval> | null = null
 
 function startRestorePolling(): void {
@@ -317,8 +336,20 @@ onBeforeUnmount(() => {
           </span>
         </div>
         <p v-if="!available" class="aux-text level__reason" role="status">
-          {{ t('volumeV2.unavailableReason', { reason: reasonText ?? t('volumeV2.reasonMissing') }) }}
+          {{
+            t('volumeV2.unavailableReason', {
+              reason:
+                reasonText === null
+                  ? t('volumeV2.reasonMissing')
+                  : t('volumeV2.reasonSeeDetails')
+            })
+          }}
         </p>
+        <!-- 后端英文原文只许进折叠详情（layout-quality 判据：正文不得出现长英文段落）。 -->
+        <details v-if="reasonText !== null" class="volume-raw level__raw">
+          <summary>{{ t('volumeV2.rawSummary') }}</summary>
+          <p class="volume-raw__text k-mono">{{ reasonText }}</p>
+        </details>
 
         <input
           v-model.number="draftDb"
@@ -379,7 +410,7 @@ onBeforeUnmount(() => {
           {{ t('volumeV2.restore.loadFailed', { reason: restoreError }) }}
         </p>
         <p v-if="blockedReasonText !== null" class="restore__note aux-text">
-          {{ t('volumeV2.restore.reason', { reason: blockedReasonText }) }}
+          {{ t('volumeV2.restore.reason', { reason: t('volumeV2.restore.reasonSeeDetails') }) }}
         </p>
         <p v-if="mismatchText !== null" class="restore__note aux-text">
           {{ mismatchText }}
@@ -399,8 +430,17 @@ onBeforeUnmount(() => {
           </template>
         </div>
         <p v-if="daemonDetailText !== null" class="restore__note aux-text">
-          {{ t('volumeV2.restore.daemonDetail', { detail: daemonDetailText }) }}
+          {{ t('volumeV2.restore.daemonDetail', { detail: t('volumeV2.restore.detailSeeDetails') }) }}
         </p>
+        <details v-if="restoreRawRows.length > 0" class="volume-raw restore__raw">
+          <summary>{{ t('volumeV2.rawSummary') }}</summary>
+          <dl class="volume-raw__list">
+            <template v-for="row in restoreRawRows" :key="row.label">
+              <dt class="volume-raw__label">{{ row.label }}</dt>
+              <dd class="volume-raw__text k-mono">{{ row.text }}</dd>
+            </template>
+          </dl>
+        </details>
         <p class="restore__note aux-text">
           {{ isDisabled ? t('volumeV2.restore.disabledHint') : t('volumeV2.restore.hint') }}
         </p>
@@ -518,6 +558,37 @@ onBeforeUnmount(() => {
 .restore__note {
   margin: 0;
   overflow-wrap: anywhere;
+}
+
+.volume-raw {
+  font-size: var(--khaen-font-aux);
+  color: var(--khaen-text-secondary);
+}
+
+.volume-raw > summary {
+  cursor: pointer;
+  width: fit-content;
+}
+
+.level__raw {
+  margin-top: 4px;
+}
+
+.volume-raw__list {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px var(--khaen-space-2);
+  margin: 6px 0 0;
+}
+
+.volume-raw__label,
+.volume-raw__text {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.volume-raw__text {
+  white-space: pre-wrap;
 }
 
 .restore__facts {

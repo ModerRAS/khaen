@@ -50,18 +50,24 @@ for (const vp of VPS) {
             ' asciiParagraphs=' + quality.asciiParagraphs.length +
             ' minCell=' + String(quality.minCellTextWidth)
         )
-        // 页面高度预算只对 AES67 生效（用户这次骂的是它）；其它页面的正文英文段落
-        // （例如 volume 页直接把 rt-host 的英文原因铺在正文里）不是本任务的写范围，
-        // 这里只报数、不判红——判据本身（layoutQualityFailures）对所有页面通用。
-        const budget =
-          pageSpec.id === 'aes67'
-            ? { maxScreens: vp.maxScreens }
-            : { maxScreens: 1000, maxAsciiParagraphs: 1000, maxVerticalText: 1000 }
-        if (pageSpec.id !== 'aes67' && quality.asciiParagraphs.length > 0) {
-          console.log('[layout] WARN ' + vp.id + ' ' + pageSpec.id + ' 正文有 ' + quality.asciiParagraphs.length + ' 段英文（不在本任务写范围，已报 lead）')
-        }
+        // 页面高度预算只对 AES67 生效（用户这次骂的是它）；横向滚动 / 一字一行 / 正文长英文段落
+        // 对所有页面都是硬判据（volume 的 daemon 英文原文已收进「后台原文」折叠详情，T418）。
+        const budget = pageSpec.id === 'aes67' ? { maxScreens: vp.maxScreens } : { maxScreens: 1000 }
         const failures = layoutQualityFailures(quality, budget)
         expect(failures, '[' + vp.id + ' ' + pageSpec.id + ']\n' + failures.join('\n')).toEqual([])
+
+        // volume：daemon 原文必须仍可展开查看（不是删掉英文，而是只许进折叠详情）。
+        if (pageSpec.id === 'volume') {
+          const raw = page.locator('details.volume-raw')
+          if ((await raw.count()) > 0) {
+            const first = raw.first()
+            await expect(first, '后台原文默认必须是折叠的').not.toHaveAttribute('open', '')
+            await first.locator('summary').click()
+            const rawText = (await first.innerText()).trim()
+            expect(rawText.length, '展开「后台原文」后必须能看到 daemon 原文').toBeGreaterThan(20)
+            expect(rawText, '折叠详情里必须保留 daemon 的原始英文说明').toMatch(/[A-Za-z]{3,}/)
+          }
+        }
       } finally {
         await context.close()
       }
