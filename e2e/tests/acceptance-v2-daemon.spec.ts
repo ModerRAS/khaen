@@ -37,8 +37,10 @@ const VIEWPORTS = [
   { id: '360x880', width: 360, height: 880, mobile: true }
 ]
 
-test('[accept-daemon-layout] 真 daemon 数据下 11 页 × 3 视口布局判据 + 截图', async ({ page }) => {
+test('[accept-daemon-layout] 真 daemon 数据下 11 页 × 3 视口布局判据 + 截图', async ({ page }, testInfo) => {
   test.setTimeout(600_000)
+  // T420：三引擎都跑；非 chromium 的截图/JSON 加引擎后缀，避免并行互相覆盖（chromium 名称不变）。
+  const engineSuffix = testInfo.project.name === 'chromium' ? '' : '-' + testInfo.project.name
   const records: Array<Record<string, unknown>> = []
   const jsErrors: string[] = []
   page.on('pageerror', (error) => jsErrors.push(error.message.slice(0, 300)))
@@ -52,7 +54,7 @@ test('[accept-daemon-layout] 真 daemon 数据下 11 页 × 3 视口布局判据
       const layout = (await page.evaluate(collectLayout)) as LayoutReport
       fs.mkdirSync(EVIDENCE_DIR, { recursive: true })
       await page.screenshot({
-        path: path.join(EVIDENCE_DIR, 'daemon-' + spec.id + '-' + viewport.id + '.png'),
+        path: path.join(EVIDENCE_DIR, 'daemon' + engineSuffix + '-' + spec.id + '-' + viewport.id + '.png'),
         fullPage: false
       })
       const text = (await page.locator('.app-main').innerText().catch(() => '')).slice(0, 1500)
@@ -61,7 +63,7 @@ test('[accept-daemon-layout] 真 daemon 数据下 11 页 × 3 视口布局判据
   }
 
   fs.writeFileSync(
-    path.join(EVIDENCE_DIR, 'layout-sweep-daemon.json'),
+    path.join(EVIDENCE_DIR, 'layout-sweep-daemon' + engineSuffix + '.json'),
     JSON.stringify({ generatedAt: new Date().toISOString(), jsErrors, records }, null, 2),
     'utf8'
   )

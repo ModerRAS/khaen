@@ -173,7 +173,8 @@ async function visibleBodies(page: Page): Promise<boolean[]> {
 }
 
 test('[mobile-height] /devices 与 /attrs 在 412×915、360×740 的页高（改前 → 改后）', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '页高测量只在 chromium 跑（与 matrix 的引擎分层一致）')
+  // T420：三引擎都跑；非 chromium 证据文件名加引擎后缀，避免并行写同一个文件。
+  const stage = testInfo.project.name === 'chromium' ? STAGE : STAGE + '-' + testInfo.project.name
   test.setTimeout(300_000)
   const samples: Array<{
     page: string
@@ -193,7 +194,7 @@ test('[mobile-height] /devices 与 /attrs 在 412×915、360×740 的页高（�
         // 等表格/行数据落地（真栈上 /api/channels、/api/audio-profile 都是异步的）
         await page.waitForTimeout(1200)
         const report = await measureHeights(page)
-        const screenshot = STAGE + '-' + spec.id + '-' + viewport.id + '-top'
+        const screenshot = stage + '-' + spec.id + '-' + viewport.id + '-top'
         await shot(page, screenshot)
 
         // 「另一种默认策略」的高度：点第一个折叠头（默认只开第一组 ↔ 全部收起 互换）。
@@ -214,7 +215,7 @@ test('[mobile-height] /devices 与 /attrs 在 412×915、360×740 的页高（�
           if (main !== null) main.scrollTop = main.scrollHeight
         })
         await page.waitForTimeout(200)
-        await shot(page, STAGE + '-' + spec.id + '-' + viewport.id + '-bottom')
+        await shot(page, stage + '-' + spec.id + '-' + viewport.id + '-bottom')
 
         samples.push({
           page: spec.id,
@@ -225,7 +226,7 @@ test('[mobile-height] /devices 与 /attrs 在 412×915、360×740 的页高（�
           screenshot
         })
         console.log(
-          '[mobile-height] ' + STAGE + ' ' + spec.id + '@' + viewport.id +
+          '[mobile-height] ' + stage + ' ' + spec.id + '@' + viewport.id +
             ' doc=' + report.docHeight +
             ' main=' + report.mainScrollHeight +
             ' alt(main)=' + altReport.mainScrollHeight +
@@ -243,7 +244,7 @@ test('[mobile-height] /devices 与 /attrs 在 412×915、360×740 的页高（�
     }
   }
 
-  writeJson(STAGE + '-page-heights.json', {
+  writeJson(stage + '-page-heights.json', {
     generatedAt: new Date().toISOString(),
     stage: STAGE,
     mode: BASELINE_MODE ? 'baseline-measure-only' : 'acceptance',
@@ -280,7 +281,8 @@ test('[mobile-height] /devices 与 /attrs 在 412×915、360×740 的页高（�
 })
 
 test('[mobile-height-groups] 折叠分组：默认最多开一组 / 点标题展开 / 刷新保持 / 触控 ≥44 / 桌面不变', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '折叠行为只在 chromium 跑')
+  // T420：三引擎都跑；非 chromium 截图加引擎后缀，不覆盖 chromium 证据。
+  const stage = testInfo.project.name === 'chromium' ? STAGE : STAGE + '-' + testInfo.project.name
   test.setTimeout(300_000)
 
   for (const viewport of MOBILE_VIEWPORTS) {
@@ -323,7 +325,7 @@ test('[mobile-height-groups] 折叠分组：默认最多开一组 / 点标题展
           controlCount > 0 || detailText.length > 10,
           spec.id + ' 展开后的详情里必须有内容（表格/控件/说明文字），实际 controls=' + String(controlCount) + ' text=' + String(detailText.length)
         ).toBe(true)
-        await shot(page, 'groups-' + spec.id + '-' + viewport.id + '-last-open')
+        await shot(page, 'groups-' + stage + '-' + spec.id + '-' + viewport.id + '-last-open')
         await heads.nth(last).click()
         await expect(page.locator(BODY).nth(last), spec.id + ' 再点一次应收起').toBeHidden()
 

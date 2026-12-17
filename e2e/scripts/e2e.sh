@@ -7,7 +7,7 @@
 # 用法：
 #   bash scripts/e2e.sh                 # 全量（CI 用这个）
 #   PHASE=1 bash scripts/e2e.sh         # Phase 1: chromium 13 视口 × 11 页面
-#   PHASE=2 bash scripts/e2e.sh         # Phase 2: webkit + firefox 代表性视口（matrix + layout-quality + calibration-v3）
+#   PHASE=2 bash scripts/e2e.sh         # Phase 2: webkit + firefox 代表性视口（matrix + layout-quality + calibration-v3 + mobile-page-height + acceptance-v2-daemon）
 #   PHASE=3 bash scripts/e2e.sh         # Phase 3: 路由矩阵横向滚动专项
 #   PHASE=4 bash scripts/e2e.sh         # 写路径（真实 client + 真实 CSRF）与 CSRF 负向用例
 #   PHASE=dpr bash scripts/e2e.sh       # 高分屏 DPR 扫描
@@ -24,7 +24,7 @@ echo "[e2e] phase=$PHASE port=$KHAEN_E2E_PORT"
 
 case "$PHASE" in
   1)   npx playwright test --project=chromium tests/matrix.spec.ts ;;
-  2)   npx playwright test --project=webkit --project=firefox tests/matrix.spec.ts tests/layout-quality.spec.ts tests/calibration-v3.spec.ts ;;
+  2)   npx playwright test --project=webkit --project=firefox tests/matrix.spec.ts tests/layout-quality.spec.ts tests/calibration-v3.spec.ts tests/mobile-page-height.spec.ts tests/acceptance-v2-daemon.spec.ts ;;
   3)   npx playwright test --project=chromium tests/routing-pin.spec.ts ;;
   dpr) npx playwright test --project=chromium tests/dpr.spec.ts ;;
   bugs) npx playwright test --project=chromium tests/known-bugs.spec.ts ;;
@@ -68,6 +68,9 @@ case "$PHASE" in
       # Phase 2 也跑布局质量判据与真 daemon 四步校准（T419 起；此前只锁 chromium，多引擎只覆盖 matrix）。
       npx playwright test --project=webkit --project=firefox tests/layout-quality.spec.ts || rc=1
       npx playwright test --project=webkit --project=firefox tests/calibration-v3.spec.ts || rc=1
+      # T420：手机页高/折叠分组 + 真 daemon 11 页 × 3 视口也扩到 webkit/firefox（证据文件名按引擎隔离）。
+      npx playwright test --project=webkit --project=firefox tests/mobile-page-height.spec.ts || rc=1
+      npx playwright test --project=webkit --project=firefox tests/acceptance-v2-daemon.spec.ts || rc=1
     fi
     exit "$rc"
     ;;
