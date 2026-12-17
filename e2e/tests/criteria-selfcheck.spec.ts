@@ -13,8 +13,7 @@ import { gotoPage, newContext } from '../lib/run'
 
 const BASE_URL = process.env.KHAEN_E2E_BASE_URL ?? 'http://127.0.0.1:' + (process.env.KHAEN_E2E_PORT ?? 8799)
 
-test('[selfcheck] 真遮挡必须被抓到（注入全屏浮层）', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '自检只在 chromium 跑')
+test('[selfcheck] 真遮挡必须被抓到（注入全屏浮层）', async ({ browser }) => {
   const context = await newContext(browser, 1280, 800, 1)
   const page = await context.newPage()
   try {
@@ -35,8 +34,7 @@ test('[selfcheck] 真遮挡必须被抓到（注入全屏浮层）', async ({ br
   }
 })
 
-test('[selfcheck] 未被遮挡的元素不许报 occluded（防误报）', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '自检只在 chromium 跑')
+test('[selfcheck] 未被遮挡的元素不许报 occluded（防误报）', async ({ browser }) => {
   const context = await newContext(browser, 1280, 800, 1)
   const page = await context.newPage()
   try {
@@ -55,8 +53,7 @@ test('[selfcheck] 未被遮挡的元素不许报 occluded（防误报）', async
  * T49 布局判据自检：如果判据被改松，这两条会变绿——那就是缺陷。
  * 自检不依赖 khaen 业务数据：人工注入必被判据抓到的元素。
  */
-test('[selfcheck] 一字一行的单元格必须被抓到（注入 40px 宽的中文长句）', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '自检只在 chromium 跑')
+test('[selfcheck] 一字一行的单元格必须被抓到（注入 40px 宽的中文长句）', async ({ browser }) => {
   const context = await newContext(browser, 412, 915, 3)
   const page = await context.newPage()
   try {
@@ -78,8 +75,7 @@ test('[selfcheck] 一字一行的单元格必须被抓到（注入 40px 宽的�
   }
 })
 
-test('[selfcheck] 正文里的长英文段落必须被抓到（注入 12 个英文单词）', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '自检只在 chromium 跑')
+test('[selfcheck] 正文里的长英文段落必须被抓到（注入 12 个英文单词）', async ({ browser }) => {
   const context = await newContext(browser, 412, 915, 3)
   const page = await context.newPage()
   try {

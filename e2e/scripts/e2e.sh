@@ -7,7 +7,7 @@
 # 用法：
 #   bash scripts/e2e.sh                 # 全量（CI 用这个）
 #   PHASE=1 bash scripts/e2e.sh         # Phase 1: chromium 13 视口 × 11 页面
-#   PHASE=2 bash scripts/e2e.sh         # Phase 2: webkit + firefox（matrix + layout-quality + calibration-v3 + mobile-page-height + acceptance-v2-daemon + format-apply-error + webui-inputs-stick + webui-aes67-buffer-latency + aes67-layout + routing-mobile-edit + routing-matrix-state + routing-pin + update + known-bugs）
+#   PHASE=2 bash scripts/e2e.sh         # Phase 2: webkit + firefox（matrix + layout-quality + calibration-v3 + mobile-page-height + acceptance-v2-daemon + format-apply-error + webui-inputs-stick + webui-aes67-buffer-latency + aes67-layout + routing-mobile-edit + routing-matrix-state + routing-pin + update + known-bugs + criteria-selfcheck）
 #   PHASE=3 bash scripts/e2e.sh         # Phase 3: 路由矩阵横向滚动专项
 #   PHASE=4 bash scripts/e2e.sh         # 写路径（真实 client + 真实 CSRF）与 CSRF 负向用例
 #   PHASE=dpr bash scripts/e2e.sh       # 高分屏 DPR 扫描
@@ -32,6 +32,7 @@ case "$PHASE" in
     # 必须每个引擎各自起一份全新栈（单独 npx 调用、顺序执行），不能把两引擎并进同一次多 project 运行。
     npx playwright test --project=webkit tests/write-path.spec.ts
     npx playwright test --project=firefox tests/write-path.spec.ts
+    npx playwright test --project=webkit --project=firefox tests/criteria-selfcheck.spec.ts
     ;;
   3)   npx playwright test --project=chromium tests/routing-pin.spec.ts ;;
   dpr) npx playwright test --project=chromium tests/dpr.spec.ts ;;
@@ -90,6 +91,8 @@ case "$PHASE" in
       # 每个引擎单独起栈、顺序执行（证据名已按引擎后缀隔离）。
       npx playwright test --project=webkit tests/write-path.spec.ts || rc=1
       npx playwright test --project=firefox tests/write-path.spec.ts || rc=1
+      # T424：判据自检（遮挡/误报/一字一行/长英文段落）也扩到 webkit/firefox，证明判据在三引擎都活着。
+      npx playwright test --project=webkit --project=firefox tests/criteria-selfcheck.spec.ts || rc=1
     fi
     exit "$rc"
     ;;
