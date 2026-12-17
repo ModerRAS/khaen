@@ -22,6 +22,7 @@
  */
 import { ApiError } from './client.ts'
 import type { ApiClient } from './client.ts'
+import { formatDaemonErrorInfo } from './daemonError.ts'
 
 /** 系统信息端点 schema（T46 若暂未带 schema，前端按字段校验并容忍缺省）。 */
 export const SYSTEM_INFO_SCHEMA = 'khaen-system-info/v1'
@@ -804,6 +805,19 @@ export function classifySystemError(error: unknown): SystemErrorInfo {
     reason,
     details
   }
+}
+
+/**
+ * 系统类错误的原文一行：`code · message · details`（缺哪段少哪段）。
+ * 统一给信息页/日志页/重启卡/改密卡使用；纯函数，Node 单测可直接覆盖。
+ */
+export function formatSystemErrorText(error: SystemErrorInfo | null): string {
+  if (error === null) return ''
+  return formatDaemonErrorInfo({
+    code: error.code,
+    message: error.detail ?? error.reason,
+    details: error.details
+  })
 }
 
 /* ------------------------------------------------------------------ 端点封装 */

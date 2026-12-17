@@ -18,7 +18,8 @@ const messages = {
     queryLabel: '关键字',
     queryPlaceholder: '按关键字过滤（例：khaen-aes67-adapt）',
     queryClear: '清空',
-    queryActive: '已按「{q}」过滤'
+    queryActive: '已按「{q}」过滤',
+    refreshFailed: '刷新失败：{reason}（显示的是最后一次成功的日志）'
   }
 }
 

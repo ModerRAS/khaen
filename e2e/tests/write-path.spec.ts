@@ -669,6 +669,48 @@ test('[write-path] 系统信息加载失败保留 daemon code/message/details（
   }
 })
 
+
+/**
+ * T411：日志加载失败（GET /api/system/logs 非 2xx 且不是 logs_unavailable）。旧日志页只处理
+ * unavailable，其它错误落到「没有日志行」= 静默失败；系统页内嵌面板只显示 detail（丢 code）。
+ * 这里用假后端返回结构化 500（带 details），真浏览器断言日志页与系统页面板都显示
+ * `code · message · details`。
+ */
+test('[write-path] 日志加载失败保留 daemon code/message/details（T411）', async ({ browser }, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium', '写路径 E2E 只在 chromium 跑（CI 同一套流程）')
+  const context = await newContext(browser, 1440, 960, 1)
+  const page = await context.newPage()
+  const body = JSON.stringify({
+    ok: false,
+    error: {
+      code: 'internal_error',
+      message: 'synthetic logs failure for T411',
+      details: { reason: 'e2e-logs-details' }
+    }
+  })
+  try {
+    await page.route('**/api/system/logs**', async (route) => {
+      if (route.request().method() !== 'GET') {
+        await route.continue()
+        return
+      }
+      await route.fulfill({ status: 500, contentType: 'application/json', body })
+    })
+    await gotoPage(page, BASE_URL, '/system/logs')
+    const failed = page.locator('.logs-v2 p.warn[role="alert"]').first()
+    await failed.waitFor({ state: 'visible', timeout: 12_000 })
+    const text = await failed.innerText()
+    await settle(page, 300)
+    await shot(page, 'writepath-logs-load-failed')
+    writeResult('write-path-logs-load-failed', { status: 500, body, text })
+    expect(text, '日志页加载失败必须带 daemon code').toContain('internal_error · ')
+    expect(text, '日志页加载失败必须保留 daemon message').toContain('synthetic logs failure for T411')
+    expect(text, '日志页加载失败必须保留 daemon details').toContain('{"reason":"e2e-logs-details"}')
+  } finally {
+    await context.close()
+  }
+})
+
 /**
  * 负向用例：**故意不带 CSRF 的写请求必须 403**。
  *

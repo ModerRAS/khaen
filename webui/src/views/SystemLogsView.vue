@@ -19,7 +19,7 @@ import {
   stopSystemLogs,
   systemLogsState
 } from '@/stores/system'
-import { LOG_LINE_OPTIONS, type LogUnit } from '@/api/system'
+import { LOG_LINE_OPTIONS, formatSystemErrorText, type LogUnit } from '@/api/system'
 
 const { t } = useI18n({ useScope: 'global' })
 const route = useRoute()
@@ -71,7 +71,11 @@ function clearQuery(): void {
 }
 
 const unavailable = computed(() => state.phase === 'error' && state.error?.category === 'unavailable')
-const reason = computed(() => state.error?.reason ?? state.error?.detail ?? state.data?.reason ?? null)
+/** 失败原因必须保留 daemon 原文 code · message · details（刷新失败时有旧数据也要提示）。 */
+const errorText = computed(() => formatSystemErrorText(state.error))
+const reason = computed(() =>
+  state.error !== null ? errorText.value : state.data?.reason ?? null
+)
 
 function onUnit(value: LogUnit): void {
   setSystemLogsUnit(value)
@@ -151,8 +155,14 @@ onBeforeUnmount(() => {
 
       <p class="k-small k-dim">{{ t('logsV2.filterNote') }}</p>
 
-      <p v-if="unavailable" class="k-small warn">
+      <p v-if="unavailable" class="k-small warn" role="status">
         {{ t('logsV2.unavailable') }}<span v-if="reason !== null"> — {{ reason }}</span>
+      </p>
+      <p v-else-if="state.phase === 'error'" class="k-small warn" role="alert">
+        {{ t('system.logs.errorTitle') }}<span v-if="errorText.length > 0"> — {{ errorText }}</span>
+      </p>
+      <p v-else-if="state.error !== null" class="k-small warn" role="status">
+        {{ t('logsV2.refreshFailed', { reason: errorText }) }}
       </p>
       <p v-else-if="lines.length === 0" class="k-small k-dim">{{ t('logsV2.empty') }}</p>
       <ol v-else class="log-lines">

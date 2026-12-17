@@ -11,6 +11,7 @@ import {
   classifySystemError,
   createSystemApi,
   diagnosticsFallbackFilename,
+  formatSystemErrorText,
   formatVersionLabel,
   isLogUnit,
   isMotuDevice,
@@ -445,6 +446,19 @@ test('classifySystemError maps daemon errors to UI categories', () => {
   assert.equal(notApi.code, 'unknown_error')
   assert.equal(notApi.detail, 'code bug')
   assert.equal(notApi.details, null)
+})
+
+test('formatSystemErrorText keeps code · message · details (T411)', () => {
+  const info = classifySystemError(
+    new ApiError({ status: 503, code: 'logs_unavailable', message: 'journalctl missing', details: { reason: 'systemd not detected' } })
+  )
+  assert.equal(formatSystemErrorText(info), 'logs_unavailable · journalctl missing · {"reason":"systemd not detected"}')
+  // 只有 reason（没有 message）时也保留 code 与 details。
+  const reasonOnly = classifySystemError(
+    new ApiError({ status: 503, code: 'logs_unavailable', message: '', details: { reason: 'systemd not detected' } })
+  )
+  assert.equal(formatSystemErrorText(reasonOnly), 'logs_unavailable · systemd not detected · {"reason":"systemd not detected"}')
+  assert.equal(formatSystemErrorText(null), '')
 })
 
 test('createSystemApi GETs /api/system/info and parses the body', async () => {

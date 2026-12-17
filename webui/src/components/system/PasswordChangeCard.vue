@@ -16,6 +16,7 @@ import { ElMessage } from 'element-plus'
 import PanelCard from '@/components/PanelCard.vue'
 import { MIN_PASSWORD_LENGTH } from '@/config'
 import { classifyAuthError } from '@/api/errors'
+import { formatDaemonErrorInfo } from '@/api/daemonError'
 import { probeWriteSession, validatePasswordChange, type WriteSessionProbe } from '@/api/system'
 import { systemApi } from '@/stores/system'
 import { apiClient, applySessionToken, ensureSession } from '@/stores/session'
@@ -89,7 +90,8 @@ async function submit(): Promise<void> {
   } catch (error) {
     const info = classifyAuthError(error, 'changePassword')
     errorKey.value = info.i18nKey
-    errorDetail.value = info.detail ?? ''
+    // 保留后端原始稳定码 + message；没有 rawCode 的本地校验/网络错误只给 message。
+    errorDetail.value = formatDaemonErrorInfo({ code: info.rawCode ?? null, message: info.detail ?? null, details: null })
   } finally {
     busy.value = false
   }

@@ -23,7 +23,7 @@ import {
   stopSystemLogs,
   systemLogsState
 } from '@/stores/system'
-import { LOG_LINE_OPTIONS, LOG_UNITS, isLogUnit, type LogUnit } from '@/api/system'
+import { LOG_LINE_OPTIONS, LOG_UNITS, formatSystemErrorText, isLogUnit, type LogUnit } from '@/api/system'
 import { formatClock } from '@/utils/format'
 
 const props = defineProps<{
@@ -40,8 +40,10 @@ const lineOptions = LOG_LINE_OPTIONS.map((lines) => ({ value: lines, label: Stri
 
 const lines = computed(() => state.data?.lines ?? [])
 const unavailable = computed(() => state.phase === 'error' && state.error?.category === 'unavailable')
+/** 失败原因保留 daemon 原始 code · message · details。 */
+const errorText = computed(() => formatSystemErrorText(state.error))
 const unavailableReason = computed(
-  () => state.error?.reason ?? state.error?.detail ?? t('common.unknown')
+  () => (state.error === null ? t('common.unknown') : errorText.value)
 )
 const lastUpdate = computed(() => {
   if (state.loadedAt === null) {
@@ -200,7 +202,7 @@ onBeforeUnmount(() => {
       <div class="logs-panel__state-text">
         <strong>{{ t('system.logs.errorTitle') }}</strong>
         <span>{{ state.error === null ? t('error.system.unknown') : t(state.error.i18nKey) }}</span>
-        <span v-if="state.error?.detail" class="aux-text">{{ state.error.detail }}</span>
+        <span v-if="errorText.length > 0" class="aux-text">{{ errorText }}</span>
       </div>
       <el-button size="small" :loading="state.loading" @click="onRefresh">{{ t('system.actions.retry') }}</el-button>
     </div>
@@ -208,7 +210,7 @@ onBeforeUnmount(() => {
     <template v-else>
       <p v-if="state.error !== null" class="banner banner--warn logs-panel__state" role="status">
         {{ t('system.notices.refreshFailed', {
-          message: t(state.error.i18nKey),
+          message: errorText.length > 0 ? errorText : t(state.error.i18nKey),
           time: state.loadedAt === null ? t('common.dash') : formatClock(state.loadedAt, localeId) ?? t('common.dash')
         }) }}
       </p>

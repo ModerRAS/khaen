@@ -17,7 +17,7 @@ import { ElMessage } from 'element-plus'
 import PanelCard from '@/components/PanelCard.vue'
 import TruthTag from '@/components/TruthTag.vue'
 import { annotateGapById, gapLocaleOf } from '@/api/capabilityGaps'
-import { classifySystemError, isRestartAvailable, type SystemInfo } from '@/api/system'
+import { classifySystemError, formatSystemErrorText, isRestartAvailable, type SystemInfo } from '@/api/system'
 import { formatTimestamp } from '@/utils/format'
 import { systemApi } from '@/stores/system'
 import { matchesConfirmWord } from '@/lib/confirmWord'
@@ -82,7 +82,7 @@ async function submit(): Promise<void> {
   } catch (error) {
     const info = classifySystemError(error)
     formError.value = t(info.i18nKey)
-    errorDetail.value = info.reason ?? info.detail ?? ''
+    errorDetail.value = formatSystemErrorText(info)
   } finally {
     submitting.value = false
   }

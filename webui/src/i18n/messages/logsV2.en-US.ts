@@ -18,7 +18,8 @@ const messages = {
     queryLabel: 'Keyword',
     queryPlaceholder: 'filter by keyword (e.g. khaen-aes67-adapt)',
     queryClear: 'clear',
-    queryActive: 'filtered by "{q}"'
+    queryActive: 'filtered by "{q}"',
+    refreshFailed: 'Refresh failed: {reason} (showing the last successful logs)'
   }
 }
 

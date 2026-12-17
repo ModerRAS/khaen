@@ -21,13 +21,14 @@ import { systemInfoState, refreshSystemInfo } from '@/stores/system'
 import { statusState, refreshStatus } from '@/stores/status'
 import { ensureLimits, limitsState } from '@/stores/limits'
 import { ApiError } from '@/api/client'
-import { formatDaemonError, formatDaemonErrorInfo } from '@/api/daemonError'
+import { formatDaemonError } from '@/api/daemonError'
 import { apiClient, ensureSession } from '@/stores/session'
 import { setLastApplyNotice } from '@/stores/pending'
 import {
   controlEngine,
   createSystemApi,
   fetchCoeffJson,
+  formatSystemErrorText,
   formatVersionLabel,
   versionConsistency,
   type EngineAction
@@ -47,7 +48,7 @@ const loading = computed(() => systemInfoState.refreshing || systemInfoState.pha
 const errorText = computed<string | null>(() => {
   const err = systemInfoState.error
   // 失败提示必须保留 daemon 原始 code · message · details，不能只取 detail（丢了 code）。
-  return err === null ? null : formatDaemonErrorInfo({ code: err.code, message: err.detail, details: err.details })
+  return err === null ? null : formatSystemErrorText(err)
 })
 
 /** 引擎当前是不是在跑（off = 不播放，fail-closed）。 */
