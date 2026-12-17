@@ -11,9 +11,11 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { expect, test } from '@playwright/test'
 import { collectLayout, type LayoutReport } from '../lib/accept-layout'
+import { E2E_ROOT } from '../lib/stack'
 
 const EVIDENCE_DIR =
-  process.env.KHAEN_ACCEPT_EVIDENCE ?? 'C:/WorkSpace/Audio/HANDOFF/20261213-khaen-webui-prototype-v2-acceptance/evidence'
+  process.env.KHAEN_ACCEPT_EVIDENCE ??
+  path.resolve(E2E_ROOT, '..', '..', 'HANDOFF', '20261213-khaen-webui-prototype-v2-acceptance', 'evidence')
 
 const PAGES = [
   { route: '/', id: 'overview', label: '概览' },

@@ -15,6 +15,7 @@
  *   GET  /api/calibration/jobs/{id}                    khaen-calibration-job/v1 + inputs_solve/solve
  *   POST /api/calibration/jobs/{id}/cancel
  *   POST /api/calibration/jobs/{id}/apply | rollback
+ *   POST /api/model/calibration                 合并 apply 主路径（T401；返回 mode:"merged" 回执）
  *   GET  /api/calibration/jobs/{id}/artifacts/{name}   report.json / solution.json
  *
  * 纪律：纯内存，不出声、不碰设备。
@@ -28,8 +29,8 @@ export interface CalibMockOptions {
   measureOutcome?: JobOutcome
   /** 求解 job 的终态（默认 succeeded）。 */
   solveOutcome?: JobOutcome
-  /** apply 的响应：applied（默认）/ mismatch（409 E_SOLVE_PLAN_MISMATCH）/ failure（500）。 */
-  applyOutcome?: 'applied' | 'mismatch' | 'failure'
+  /** apply 的响应：applied（默认）/ mismatch（409 calibration_fingerprint_mismatch）/ failure（500）。 */
+ applyOutcome?: 'applied' | 'mismatch' | 'failure'
   /** rollback 的响应：rolled_back（默认）/ failure（409）。 */
   rollbackOutcome?: 'rolled_back' | 'failure'
   /** 曲线保存时 daemon 是否拒绝（E_TARGET_CURVE_INVALID）。 */
@@ -599,16 +600,103 @@ export async function installCalibV3Mock(page: Page, options: CalibMockOptions =
     await fail(404, 'not_found', 'unmocked: ' + method + ' ' + pathname)
   }
 
-  await page.route('**/api/calibration/**', handler)
+ await page.route('**/api/calibration/**', handler)
 
-  return {
+  // T415：T401 起第 4 步主按钮走「合并 apply」POST /api/model/calibration {job}；
+  // 旧 raw apply（/jobs/{id}/apply）只留给高级/排障入口。这里补齐 daemon 契约（docs/API.md §7.6），
+  // 否则 acceptance-v2 的 apply/rollback 用例会拿到 unmocked 404 —— 那是测试夹具过期，不是页面回归。
+  const mergedApplyHandler = async (route: Route): Promise<void> => {
+    const request = route.request()
+    const method = request.method()
+    const url = new URL(request.url())
+    const pathname = url.pathname
+    if (method !== 'POST' || pathname !== '/api/model/calibration') {
+      await route.fallback()
+      return
+    }
+    const body = request.postData() ?? ''
+    calls.push({ method, path: pathname, body, at: Date.now() })
+    const json = async (status: number, payload: unknown): Promise<void> => {
+      await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(payload) })
+    }
+    const fail = async (status: number, code: string, message: string, details?: Record<string, unknown>): Promise<void> => {
+      await route.fulfill({ status, contentType: 'application/json', body: failure(status, code, message, details) })
+    }
+    if (options.applyOutcome === 'mismatch') {
+      await fail(409, 'calibration_fingerprint_mismatch', 'the calibration artifact fingerprint does not match the current model (' + solveJobId + ')', {
+        config_fingerprint: 'fnv1a64:mock-model',
+        job_id: solveJobId,
+        project: PROJECT,
+        solution_sha256: SOLVE_PLAN_SHA
+      })
+      return
+    }
+    if (options.applyOutcome === 'failure') {
+      await fail(500, 'E_CONTROL_UNAVAILABLE', 'control plane is not available on this host')
+      return
+    }
+    state.applied = true
+    state.appliedVersion = 7
+    await json(200, {
+      ok: true,
+      mode: 'merged',
+      graph_id: 'graph-acc-1',
+      model_written: true,
+      applied: {
+        version: 7,
+        config_version: 7,
+        dac_channels: 8,
+        apply_at: '2026-12-13T04:05:06.000Z',
+        latency: {},
+        calibration: {
+          used: true,
+          session_id: 'cal-acc-1',
+          config_fingerprint: 'fnv1a64:mock-model',
+          modal_bands: 2,
+          lanes: [
+            { index: 0, channel: 'motu:0', bands: 1 },
+            { index: 1, channel: 'motu:1', bands: 1 }
+          ],
+          artifact_install: { sha256: SOLVE_PLAN_SHA, persisted: true }
+        },
+        modal_eq: { used: true, bands: 2, lanes: [0, 1] },
+        artifact: {
+          session_id: 'cal-acc-1',
+          sample_rate: 48000,
+          config_fingerprint: 'fnv1a64:mock-model',
+          solution_sha256: SOLVE_PLAN_SHA,
+          bands: 2,
+          lanes: [0, 1],
+          channels_without_bands: [],
+          artifact_sha256: SOLVE_PLAN_SHA,
+          preview: { used: true }
+        }
+      },
+      model_before: { version: 6, cells: 4, connected_cells: 4 },
+      model_routing: { cells: 4, connected_cells: 4, folds_expected: 4, note: 'mock' },
+      source: {
+        kind: 'solve_job',
+        job_id: solveJobId,
+        project: PROJECT,
+        solution_path: '',
+        solution_sha256: SOLVE_PLAN_SHA,
+        runtime_source: 'mock',
+        runtime_sample_rate: 48000,
+        runtime_lanes: 8
+      }
+    })
+  }
+  await page.route('**/api/model/calibration**', mergedApplyHandler)
+
+ return {
     calls,
     state,
     callsTo(pathFragment: string) {
       return calls.filter((call) => call.path.includes(pathFragment))
     },
-    async close() {
-      await page.unroute('**/api/calibration/**', handler)
-    }
-  }
+   async close() {
+     await page.unroute('**/api/calibration/**', handler)
+      await page.unroute('**/api/model/calibration**', mergedApplyHandler)
+   }
+ }
 }

@@ -15,9 +15,11 @@ import { fileURLToPath } from 'node:url'
 import { expect, test, type Page } from '@playwright/test'
 import { collectTouchTargets, type TouchReport } from '../lib/touch-targets'
 import { installCalibV3Mock } from '../lib/calib-mock'
+import { E2E_ROOT } from '../lib/stack'
 
 const EVIDENCE_DIR =
-  process.env.KHAEN_ACCEPT_EVIDENCE ?? 'C:/WorkSpace/Audio/HANDOFF/20261213-khaen-webui-prototype-v2-acceptance/evidence'
+  process.env.KHAEN_ACCEPT_EVIDENCE ??
+  path.resolve(E2E_ROOT, '..', '..', 'HANDOFF', '20261213-khaen-webui-prototype-v2-acceptance', 'evidence')
 
 const PAGES = [
   { route: '/', id: 'overview' },

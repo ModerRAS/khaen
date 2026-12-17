@@ -55,6 +55,10 @@ case "$PHASE" in
     npx playwright test --project=chromium tests/mobile-page-height.spec.ts || rc=1
     # 一键更新写路径（假后端 202→进度→succeeded；T414 起进 CI）。
     npx playwright test --project=chromium tests/update.spec.ts || rc=1
+    # 布局质量判据（三视口 × aes67/volume/routing；AES67 页高预算 + 正文英文/纵向判据；T415 起进 CI）。
+    npx playwright test --project=chromium tests/layout-quality.spec.ts || rc=1
+    # 真 daemon 数据下 11 页 × 3 视口逐页布局走查（T415 起进 CI；证据路径可用 KHAEN_ACCEPT_EVIDENCE 改）。
+    npx playwright test --project=chromium tests/acceptance-v2-daemon.spec.ts || rc=1
     # 判据自检放最后：它证明遮挡检测本身还活着（防"为了跑绿放宽判据"）
     npx playwright test --project=chromium tests/criteria-selfcheck.spec.ts || rc=1
     if [ "${SKIP_PHASE2:-0}" != "1" ]; then

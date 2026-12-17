@@ -13,9 +13,12 @@ import path from 'node:path'
 import { expect, test, type Page } from '@playwright/test'
 import { collectLayout, type LayoutReport } from '../lib/accept-layout'
 import { installCalibV3Mock, FLAT_CURVE_ID, SOLVE_PLAN_SHA } from '../lib/calib-mock'
+import { installCompareMock } from '../lib/calib-compare-mock'
+import { E2E_ROOT } from '../lib/stack'
 
 const EVIDENCE_DIR =
-  process.env.KHAEN_ACCEPT_EVIDENCE ?? 'C:/WorkSpace/Audio/HANDOFF/20261213-khaen-webui-prototype-v2-acceptance/evidence'
+  process.env.KHAEN_ACCEPT_EVIDENCE ??
+  path.resolve(E2E_ROOT, '..', '..', 'HANDOFF', '20261213-khaen-webui-prototype-v2-acceptance', 'evidence')
 
 interface PageSpec {
   route: string
@@ -226,10 +229,20 @@ test('[accept-layout] 11 页 × 3 视口：布局判据 + 截图', async ({ page
 async function openCalibrationWithMock(page: Page, options: Parameters<typeof installCalibV3Mock>[1] = {}) {
   // running 阶段多留几轮轮询：否则「进度条 40%」这类断言会和 succeeded 抢时间（实测第一版就撞了）。
   const mock = await installCalibV3Mock(page, { runningPolls: 3, ...options })
+  // T415：第 4 步的「三条曲线对比」走单独端点（GET /api/calibration/compare）；以前没装它，
+  // 成功链路的第 4 步一直挂着「读取对比失败 · unmocked」。装复用 mock，让验收走完整成功路径。
+  const compare = await installCompareMock(page)
   await page.goto('/calibration', { waitUntil: 'domcontentloaded' })
   await page.waitForSelector('.c3-steps', { timeout: 30_000 })
   await settle(page)
-  return mock
+  return {
+    ...mock,
+    compare,
+    async close() {
+      await compare.close()
+      await mock.close()
+    }
+  }
 }
 
 /**
@@ -360,19 +373,34 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
   // ---------- 第 4 步：对比应用 ----------
   await page.locator('.c3-step[data-step="4"]').click()
   await expect(page.locator('[data-testid=apply-panel]')).toBeVisible()
+  // 第 4 步「对比」：三条曲线（实测/目标/预测）都来自 mock 后端，正常态不得出错误提示。
+  await expect(page.locator('[data-testid="calib-compare-panel"]')).toBeVisible({ timeout: 15_000 })
+  await expect(page.locator('[data-testid="compare-chart"] polyline[data-series]')).toHaveCount(3)
+  await expect(page.locator('[data-testid="compare-state"]')).toHaveClass(/tone-ok/)
+  await expect(page.locator('[data-testid="compare-error"]')).toHaveCount(0)
   await expect(page.locator('.c3-apply-plan')).toContainText(SOLVE_PLAN_SHA)
   await expect(page.locator('.c3-apply')).toBeEnabled()
-  await page.locator('.c3-apply').click()
-  await expect(page.locator('.c3-apply-receipt')).toBeVisible({ timeout: 30_000 })
-  await expect(page.locator('.c3-apply-receipt')).toContainText('7')
-  await expect(page.locator('.c3-apply-receipt')).toContainText('graph-acc-1')
-  // 应用后按钮不得再可点（不许重复应用）
-  await expect(page.locator('.c3-apply')).toBeDisabled()
+ await page.locator('.c3-apply').click()
+ await expect(page.locator('.c3-apply-receipt')).toBeVisible({ timeout: 30_000 })
+ await expect(page.locator('.c3-apply-receipt')).toContainText('7')
+ await expect(page.locator('.c3-apply-receipt')).toContainText('graph-acc-1')
+ // 应用后按钮不得再可点（不许重复应用）
+ await expect(page.locator('.c3-apply')).toBeDisabled()
+  // T401：主按钮走合并 apply（POST /api/model/calibration，body 恰一个 job），不再走旧 raw apply。
+  const mergedApply = mock.callsTo('/api/model/calibration').find((call) => call.method === 'POST')
+  expect(mergedApply, '应用主按钮应 POST /api/model/calibration').toBeTruthy()
+  expect(JSON.parse(mergedApply?.body ?? '{}')).toEqual({ job: 'job-acc-solve-1' })
+  expect(mock.calls.filter((call) => call.method === 'POST' && call.path.endsWith('/apply')), '主路径不应再调用旧 raw apply').toHaveLength(0)
 
-  // ---------- 第 4 步：回滚（应用后觉得不对要能退回） ----------
-  await expect(page.locator('.c3-rollback'), '应用后必须提供回滚入口').toBeVisible()
-  await page.locator('.c3-rollback').click()
-  await expect(page.locator('.c3-rollback-receipt'), '回滚成功应显示 daemon 回执').toBeVisible({ timeout: 30_000 })
+ // ---------- 第 4 步：回滚（应用后觉得不对要能退回） ----------
+ await expect(page.locator('.c3-rollback'), '应用后必须提供回滚入口').toBeVisible()
+ await page.locator('.c3-rollback').click()
+  // T401：回滚会换方案/版本，必须先过二次确认；未确认前不得发 rollback 请求。
+  const rollbackConfirm = page.locator('.k-confirm__btn--ok').first()
+  await expect(rollbackConfirm, '点回滚应弹出确认框').toBeVisible()
+  expect(mock.calls.filter((call) => call.method === 'POST' && call.path.endsWith('/rollback')), '确认前不应发 rollback 请求').toHaveLength(0)
+  await rollbackConfirm.click()
+ await expect(page.locator('.c3-rollback-receipt'), '回滚成功应显示 daemon 回执').toBeVisible({ timeout: 30_000 })
   await expect(page.locator('.c3-rollback-receipt')).toContainText('6')
   const rollbackCall = mock.calls.find((call) => call.path.endsWith('/rollback'))
   expect(rollbackCall?.method, '回滚应 POST /jobs/{id}/rollback').toBe('POST')
@@ -490,12 +518,17 @@ test('[accept-calib-failure] 失败路径显示 daemon 的 code + message 原文
   await page.locator('.c3-solve-curve').selectOption((mismatch.state.curves[0]?.id as string) ?? FLAT_CURVE_ID)
   await page.locator('.c3-solve').click()
   await expect(page.locator('.c3-solve-summary')).toBeVisible({ timeout: 60_000 })
-  await page.locator('.c3-step[data-step="4"]').click()
-  await page.locator('.c3-apply').click()
-  await expect(page.locator('.c3-apply-error')).toBeVisible({ timeout: 30_000 })
-  await expect(page.locator('.c3-apply-error')).toContainText('E_SOLVE_PLAN_MISMATCH')
-  await expect(page.locator('.c3-apply-error')).toContainText('expected_sha256')
-  await expect(page.locator('.c3-apply-error')).toContainText('actual_sha256')
+ await page.locator('.c3-step[data-step="4"]').click()
+ await page.locator('.c3-apply').click()
+ await expect(page.locator('.c3-apply-error')).toBeVisible({ timeout: 30_000 })
+  // T401：合并 apply 对账失败回 409 calibration_fingerprint_mismatch，页面原样展示 code + details + 人话。
+  await expect(page.locator('.c3-apply-error')).toContainText('calibration_fingerprint_mismatch')
+  await expect(page.locator('.c3-apply-error')).toContainText('config_fingerprint')
+  await expect(page.locator('.c3-apply-error')).toContainText('fnv1a64:mock-model')
+  await expect(page.locator('.c3-apply-error')).toContainText('当前方案配置和求解时的配置对不上')
+  await expect(page.locator('.c3-apply-receipt'), '对账失败不得显示成功回执').toHaveCount(0)
+  const failedApply = mismatch.callsTo('/api/model/calibration').find((call) => call.method === 'POST')
+  expect(JSON.parse(failedApply?.body ?? '{}')).toEqual({ job: 'job-acc-solve-1' })
 
   writeJson('calib-failures.json', { generatedAt: new Date().toISOString(), consoleErrors: capture.js })
   expect(capture.js, '失败路径 JS 异常').toEqual([])

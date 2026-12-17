@@ -9,7 +9,7 @@
  *     四步页第二步会显示「组不可用」，第三步没有曲线可选 —— 只能验空态，验不了主链路。
  *
  * 所以本配置 = mock-auth-server（页面其它 10 页的契约数据）+ 本 spec 内 `page.route` 拦截
- * 四步校准的 5 个 v3 端点（groups / target-curves / jobs / artifacts / apply|rollback）。
+ * 四步校准的 v3 端点（groups / target-curves / jobs / artifacts / compare / 合并 apply / rollback）。
  * 好处：路由拦截在浏览器侧生效，不依赖 mock 进程实现，也不碰任何真设备。
  *
  * 纪律：全程不发声、不改设备状态（mock + 路由 mock 都是纯内存）。
