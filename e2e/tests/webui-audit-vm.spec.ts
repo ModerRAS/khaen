@@ -100,6 +100,8 @@ interface ErrorSink {
   consoleErrors: string[]
   /** 浏览器为 HTTP 4xx/5xx 资源自动打的那条（不是前端代码）：单独统计，不当前端 bug。 */
   resourceErrors: string[]
+  /** Firefox 在整页 goto/导航时把 /api/events 长连接中断/拒绝报成的浏览器 JS 级噪声（T425 同口径），单列。 */
+  eventSourceNoise: string[]
   pageErrors: string[]
   requestFailures: string[]
 }
@@ -136,7 +138,7 @@ function watchApi(page: Page): ApiCall[] {
 
 /** 采集 JS 级错误（console.error 与 pageerror 一条都不许有；资源 4xx/5xx 单列）。 */
 function watchErrors(page: Page): ErrorSink {
-  const sink: ErrorSink = { consoleErrors: [], resourceErrors: [], pageErrors: [], requestFailures: [] }
+  const sink: ErrorSink = { consoleErrors: [], resourceErrors: [], eventSourceNoise: [], pageErrors: [], requestFailures: [] }
   page.on('console', (message) => {
     if (message.type() !== 'error') return
     const text = message.text()
@@ -144,6 +146,18 @@ function watchErrors(page: Page): ErrorSink {
     // 它没有 JS 堆栈、不代表前端代码报错（例如第 4 步对比在「还没有工程」时 daemon 回 404）。
     if (/^Failed to load resource/i.test(text)) {
       sink.resourceErrors.push(text)
+      return
+    }
+    // T429：Firefox 的 EventSource（/api/events 是应用自己的 SSE）在整页导航时会由浏览器
+    // 报两条 JS 异常：「...was interrupted while the page was loading」/「cannot establish a
+    // connection...」。这是浏览器内置 EventSource 的导航噪声，不是前端代码 console.error；
+    // 仅在文本同时命中 /api/events 与这两句时单列，其余 JS 异常仍判红（T425 acceptance 同口径）。
+    if (
+      /\/api\/events/.test(text) &&
+      (/The connection to .*\/api\/events was interrupted while the page was loading/.test(text) ||
+        /Firefox can(?:not|’t) establish a connection to the server/.test(text))
+    ) {
+      sink.eventSourceNoise.push(text)
       return
     }
     sink.consoleErrors.push(text)
@@ -216,6 +230,15 @@ test.beforeAll(() => {
 })
 
 test.describe.configure({ mode: 'serial' })
+
+// T429：串行 9 条各自 newContext，却不关闭；WebKit 跑到第 8 条 calibration 时
+// page.goto('/calibration') 卡满 30s（单独跑 9.4s 通过），Firefox 同样需防连接/上下文累积。
+// 每条结束统一关闭本浏览器打开的全部 context，确保下一引擎/下一条都是干净连接。
+test.afterEach(async ({ browser }) => {
+  for (const context of browser.contexts()) {
+    await context.close().catch(() => undefined)
+  }
+})
 
 // ---------------------------------------------------------------------------
 // 1. 登录按钮：表单登录必须一步到位
