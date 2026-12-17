@@ -4,6 +4,7 @@
  *
  * 现在用 e2e/lib/checks.ts 的 auditLayoutQuality（量真正的滚动容器）：
  * - 三个视口（412×915、360×880、1440×960）× 三个页面（aes67/volume/routing）；
+ * - T419 起不再锁 chromium：webkit / firefox（Phase 2）跑同一套 DOM 判据；
  * - 通用判据（所有页面都断言）：无横向滚动、无一字一行、正文无长英文段落；
  * - 页面高度只对 AES67 断言（用户这次骂的就是它；其它页面的高度还没定产品预算，只报数）。
  *
@@ -29,8 +30,8 @@ const PAGES = [
 
 for (const vp of VPS) {
   for (const pageSpec of PAGES) {
-    test('[layout] ' + vp.id + ' ' + pageSpec.id, async ({ browser }, testInfo) => {
-      test.skip(testInfo.project.name !== 'chromium', '布局测量只在 chromium 跑（与 matrix 的引擎分层一致）')
+    test('[layout] ' + vp.id + ' ' + pageSpec.id, async ({ browser }) => {
+      // T419：布局判据不锁 chromium，Phase 2（webkit/firefox）同样跑（同一套 DOM 判据，多引擎验证）。
       const context = await newContext(browser, vp.w, vp.h, vp.dpr, vp.touch)
       const page = await context.newPage()
       try {
