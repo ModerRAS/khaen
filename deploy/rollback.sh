@@ -28,6 +28,12 @@ TARGET_DIR="${RELEASES}/${TARGET_VERSION}"
 echo "rollback ${CURRENT_VERSION} -> ${TARGET_VERSION}"
 ln -sfn "${TARGET_DIR}" "${CURRENT}.tmp"
 mv -Tf "${CURRENT}.tmp" "${CURRENT}"
+# 数据面二进制也要跟着 current 切换：rt-host 在跑时重启它，否则实例仍跑切换前的版本
+# （rollback 只重启 daemon 的话，/proc/<rt-host>/exe 还指向旧 release）。
+# rt-host 未运行时不自动启动——出声需要窗口与明确许可。
+if systemctl is-active --quiet khaen-rt-host.service; then
+  systemctl restart khaen-rt-host.service
+fi
 systemctl restart "${UNIT}"
 systemctl --no-pager --lines=5 status "${UNIT}" || true
 echo "current -> ${CURRENT}"
