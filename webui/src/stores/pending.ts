@@ -15,6 +15,7 @@
  * - discard 清本地草稿（不写设备）。
  */
 import { computed, reactive, ref } from 'vue'
+import { formatDaemonError } from '../api/daemonError.ts'
 
 export interface PendingEntry {
   /** 稳定键（同页内唯一） */
@@ -161,7 +162,10 @@ export async function applyAllPending(onProgress?: (group: string, index: number
       applied.push(layer.group)
     } catch (cause) {
       pendingApplying.value = false
-      return { appliedGroups: applied, failedGroup: layer.group, reason: cause instanceof Error ? cause.message : String(cause) }
+      // 失败原因必须原样带出 daemon 的 code · message · details（T406）；只取 Error.message
+      // 会把 ApiError.code/details 吞掉，顶栏「应用全部」的失败提示只剩一句人话。
+      const text = formatDaemonError(cause)
+      return { appliedGroups: applied, failedGroup: layer.group, reason: text.length > 0 ? text : String(cause) }
     }
   }
   pendingApplying.value = false

@@ -539,6 +539,52 @@ test('[write-path] 写接口全覆盖：无 403/401 + 结构化错误 + 2xx 回�
 })
 
 /**
+ * 顶栏「未应用的改动 → 应用全部」是跨页批量提交的主入口；失败原因以前只取 Error.message，
+ * 把 ApiError 的 code/details 吞掉（T406）。这里用真实 daemon 造一个 routing 草稿，
+ * 从顶栏面板应用（不是页面工具条），确认：① 请求仍由页面 client 带 CSRF 发出；
+ * ② 失败面板显示 daemon 原始 `device_offline · 人话`，不是只剩人话或「未知错误」。
+ */
+test('[write-path] 顶栏「应用全部」失败保留 daemon code+message（T406）', async ({ browser }, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium', '写路径 E2E 只在 chromium 跑')
+  const context = await newContext(browser, 1440, 960, 1)
+  const page = await context.newPage()
+  const writes = watchWrites(page)
+  try {
+    await gotoPage(page, BASE_URL, '/routing')
+    await page.waitForSelector('.k-mx-wrap td.c', { timeout: 12_000 })
+    const cell = page.locator('.k-mx-wrap td.c').nth(2)
+    await cell.scrollIntoViewIfNeeded()
+    await cell.hover()
+    await page.mouse.wheel(0, 120)
+    await page.locator('.change-list tbody tr').first().waitFor({ state: 'attached', timeout: 5000 })
+    await page.locator('.pending-chip').click({ timeout: 5000 })
+    const panel = page.locator('.pending-panel')
+    await panel.waitFor({ state: 'visible', timeout: 5000 })
+    const requestPromise = page.waitForRequest((request) => {
+      if (request.method() !== 'PUT') return false
+      try { return new URL(request.url()).pathname === '/api/routing' } catch { return false }
+    })
+    await panel.locator('.pending-actions button.primary').first().click({ timeout: 5000 })
+    const request = await requestPromise
+    const csrf = request.headers()['x-khaen-csrf'] ?? null
+    const error = panel.locator('.pending-error')
+    await error.waitFor({ state: 'visible', timeout: 10_000 })
+    const text = await error.innerText()
+    await settle(page, 400)
+    await shot(page, 'writepath-pending-apply-all')
+    const put = writes.find((entry) => entry.method === 'PUT' && entry.path === '/api/routing')
+    const result = { csrf: csrf !== null, status: put?.status ?? null, text, body: put?.bodyText ?? '' }
+    writeResult('write-path-pending-apply-all', result)
+    expect(csrf, '顶栏应用全部也必须经页面 ApiClient 带 X-KHAEN-CSRF').not.toBeNull()
+    expect(put?.status, '本地无 rt-host，PUT /api/routing 应为 503').toBe(503)
+    expect(text, '顶栏失败面板必须保留 daemon 原始 code + message').toContain('device_offline · ')
+    expect(text).toContain('rt-host')
+  } finally {
+    await context.close()
+  }
+})
+
+/**
  * 负向用例：**故意不带 CSRF 的写请求必须 403**。
  *
  * 为什么要有：如果哪天 daemon 的鉴权被放松了，或者写路径判据写错了，

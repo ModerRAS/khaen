@@ -31,7 +31,6 @@ import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import { useConfirmGate } from '@/components/common/useConfirmGate'
 import { retryReadbackConfirm } from '@/components/common/confirmGate'
 import { useStatusPolling } from '@/composables/useStatusPolling'
-import { ApiError } from '@/api/client'
 import { isStatusStale, reasonForPath, runStateKind, runStateLabelKey } from '@/api/status'
 import { aes67FromChannels } from '@/api/formatAes67'
 import { annotateGapById, gapLocaleOf } from '@/api/capabilityGaps'
@@ -52,6 +51,7 @@ import {
 } from '@/stores/control'
 import { formatClock, formatDecimal, formatInteger, shortenId, toRateUnit } from '@/utils/format'
 import { applyPendingLayer, clearPendingLayer, setPendingLayer, type PendingEntry } from '@/stores/pending'
+import { formatDaemonError } from '@/api/daemonError'
 import type { StatusKind } from '@/types/ui'
 
 const { t, locale } = useI18n({ useScope: 'global' })
@@ -435,9 +435,8 @@ async function onApplyFormat(): Promise<void> {
     }
     ElMessage.success(t('formatPage.apply.applied'))
   } catch (cause) {
-    const reason = cause instanceof ApiError
-      ? cause.code + (cause.message ? ' · ' + cause.message : '')
-      : cause instanceof Error ? cause.message : String(cause)
+    const formatted = formatDaemonError(cause)
+    const reason = formatted.length > 0 ? formatted : String(cause)
     ElMessage.error(t('formatPage.apply.applyFailed', { reason }))
   }
 }

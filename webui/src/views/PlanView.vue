@@ -16,7 +16,6 @@ import { createChannelsApi, fetchPlanBytes, type PlanHistoryEntry } from '@/api/
 import { fetchChannelAttrs, type ChannelAttrsSnapshot } from '@/api/channelAttrs'
 import { createAes67Api, type Aes67StreamSettings } from '@/api/aes67'
 import ChannelAttrsEditor from '@/components/channelAttrs/ChannelAttrsEditor.vue'
-import { ApiError } from '@/api/client'
 import { formatDaemonError } from '@/api/daemonError'
 import { apiClient } from '@/stores/session'
 import { ElMessage } from 'element-plus'
@@ -110,7 +109,8 @@ async function load(): Promise<void> {
 }
 
 function reason(err: unknown): string {
-  return err instanceof ApiError ? `${err.code}: ${err.message}` : String(err)
+  const text = formatDaemonError(err)
+  return text.length > 0 ? text : String(err)
 }
 
 /** 上传前本地校验：大小 + KHAENPLN 魔数；ABI 版本由 daemon 解码校验，失败如实回显。 */
@@ -183,8 +183,7 @@ async function downloadPlan(): Promise<void> {
     URL.revokeObjectURL(url)
     ElMessage.success(t('planV2.downloadDone', { file: link.download }))
   } catch (cause) {
-    const err = cause instanceof ApiError ? cause : null
-    ElMessage.error(t('planV2.downloadFailed', { reason: err?.message ?? String(cause) }))
+    ElMessage.error(t('planV2.downloadFailed', { reason: reason(cause) }))
   }
 }
 

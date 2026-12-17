@@ -57,3 +57,19 @@ test('B5b: 错误提示不得只显示 daemon message 而丢掉 code（统一 fo
   const messageOnly = offenders(/instanceof\s+ApiError\s*\?\s*[A-Za-z_$][A-Za-z0-9_$]*\.message\b/)
   assert.deepEqual(messageOnly, [], '这些位置只显示 daemon message，code/details 被吞掉，应改用 formatDaemonError():\n' + messageOnly.join('\n'))
 })
+
+test('B5c: views 不得用 instanceof Error ? x.message 吞掉 ApiError 的 code/details', () => {
+  const viewDir = join(srcDir, 'views')
+  const hits: string[] = []
+  for (const name of readdirSync(viewDir, { encoding: 'utf8' })) {
+    if (!name.endsWith('.vue')) continue
+    const lines = readFileSync(join(viewDir, name), 'utf8').split('\n')
+    lines.forEach((line, index) => {
+      if (/^\s*(\*|\/\/|\/\*|<!--|-->)/.test(line)) return
+      if (/instanceof\s+Error\s*\?\s*[A-Za-z_$][A-Za-z0-9_$]*\.message\b/.test(line)) {
+        hits.push('views/' + name + ':' + String(index + 1) + ' ' + line.trim())
+      }
+    })
+  }
+  assert.deepEqual(hits, [], '这些位置是 ApiError 的子类 Error，只取 message 会吞掉 daemon code/details，应改用 formatDaemonError():\n' + hits.join('\n'))
+})

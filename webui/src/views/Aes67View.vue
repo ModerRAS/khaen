@@ -56,7 +56,7 @@ import {
   type LastAdjust,
   type StreamCard
 } from '@/components/aes67/display.ts'
-import { ApiError } from '@/api/client'
+import { formatDaemonError } from '@/api/daemonError'
 import { apiClient } from '@/stores/session.ts'
 import { refreshStatus, statusState } from '@/stores/status'
 
@@ -146,7 +146,8 @@ async function loadInput(): Promise<void> {
     }
     resetBufferDrafts()
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : String(cause)
+    const text = formatDaemonError(cause)
+    error.value = text.length > 0 ? text : String(cause)
   } finally {
     loading.value = false
   }
@@ -157,10 +158,11 @@ async function loadSap(): Promise<void> {
   try {
     sap.value = await api.getSap()
   } catch (cause) {
+    const text = formatDaemonError(cause)
     sap.value = {
       schema: 'khaen-aes67-sap/v1',
       available: false,
-      reason: cause instanceof Error ? cause.message : String(cause),
+      reason: text.length > 0 ? text : String(cause),
       sessions: [],
       counters: null
     }
@@ -371,8 +373,8 @@ async function saveBuffers(apply: boolean): Promise<void> {
       ElMessage.error(detail)
     }
   } catch (cause) {
-    const info = saveErrorInfo(cause)
-    const text = info.code !== null ? info.code + ' · ' + info.message : info.message
+    const formatted = formatDaemonError(cause)
+    const text = formatted.length > 0 ? formatted : String(cause)
     bufferSaveError.value = text
     ElMessage.error(t('aes67Page.bufferSaveFailed', { message: text }))
   } finally {
@@ -1157,10 +1159,9 @@ async function save(apply: boolean): Promise<void> {
       ElMessage.error(detail)
     }
   } catch (cause) {
-    // daemon 的跨流冲突等错误原样显示（code + message），不吞成通用错误
-    error.value = cause instanceof ApiError
-      ? (cause.message ? cause.code + ' · ' + cause.message : cause.code)
-      : cause instanceof Error ? cause.message : String(cause)
+    // daemon 的跨流冲突等错误原样显示（code · message · details），不吞成通用错误
+    const text = formatDaemonError(cause)
+    error.value = text.length > 0 ? text : String(cause)
     ElMessage.error(error.value)
   } finally {
     saving.value = false

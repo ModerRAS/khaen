@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { ApiError } from '../src/api/client.ts'
 import {
   appliedRecords,
   applyAllPending,
@@ -50,4 +51,17 @@ test('applyAllPending: batch path reuses the same implementation and records eac
   assert.deepEqual(calls, ['routing', 'volume'], 'fixed apply order')
   assert.equal(pendingCount.value, 0)
   assert.equal(appliedRecords.value.length, 2)
+})
+
+test('applyAllPending: failure reason keeps daemon code, message and details (T406)', async () => {
+  resetPendingLayers()
+  layer('routing', 'routing', async () => {})
+  layer('attrs', 'attrs', async () => {
+    throw new ApiError({ status: 503, code: 'device_offline', message: 'rt-host is unavailable', details: { socket: '/run/khaen/rt-host.sock' } })
+  })
+  const result = await applyAllPending()
+  assert.deepEqual(result.appliedGroups, ['routing'])
+  assert.equal(result.failedGroup, 'attrs')
+  assert.equal(result.reason, 'device_offline · rt-host is unavailable · {"socket":"/run/khaen/rt-host.sock"}')
+  assert.equal(pendingCount.value, 1, 'failed layer stays pending for retry')
 })
