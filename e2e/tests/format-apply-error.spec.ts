@@ -44,7 +44,9 @@ async function pick96k(page: import('@playwright/test').Page): Promise<void> {
   await expect(page.locator('.pending-chip')).toBeVisible()
 }
 
-test('[format] 主按钮应用失败：toast 保留 daemon 原始 code+message（T407）', async ({ page }) => {
+test('[format] 主按钮应用失败：toast 保留 daemon 原始 code+message（T407）', async ({ page }, testInfo) => {
+  // T421：三引擎都跑；非 chromium 的证据文件名加引擎后缀，避免并行互相覆盖。
+  const engineSuffix = testInfo.project.name === 'chromium' ? '' : '-' + testInfo.project.name
   await pick96k(page)
   const responsePromise = page.waitForResponse(
     (r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/format'
@@ -60,9 +62,9 @@ test('[format] 主按钮应用失败：toast 保留 daemon 原始 code+message�
   const notice = page.locator('.control-error').first()
   await expect(notice, '页面控制面错误条必须可见').toBeVisible()
   const noticeText = await notice.innerText()
-  await shot(page, 'format-apply-error')
+  await shot(page, 'format-apply-error' + engineSuffix)
   const result = { csrf: csrf !== null, status: response.status(), code: parsed.code, message: parsed.message, toastText, noticeText }
-  writeResult('format-apply-error', result)
+  writeResult('format-apply-error' + engineSuffix, result)
   expect(csrf, 'POST /api/format 必须由页面 ApiClient 带 X-KHAEN-CSRF').not.toBeNull()
   expect(response.status(), '本地无 rt-host，POST /api/format 应为 503').toBe(503)
   expect(parsed.code).toBe('host_link_unavailable')
@@ -75,7 +77,8 @@ test('[format] 主按钮应用失败：toast 保留 daemon 原始 code+message�
   expect(noticeText).toContain('rt-host control socket')
 })
 
-test('[format] 顶栏「应用全部」失败：面板保留 daemon 原始 code+message（T407）', async ({ page }) => {
+test('[format] 顶栏「应用全部」失败：面板保留 daemon 原始 code+message（T407）', async ({ page }, testInfo) => {
+  const engineSuffix = testInfo.project.name === 'chromium' ? '' : '-' + testInfo.project.name
   await pick96k(page)
   await page.locator('.pending-chip').click()
   const panel = page.locator('.pending-panel')
@@ -91,9 +94,9 @@ test('[format] 顶栏「应用全部」失败：面板保留 daemon 原始 code+
   const err = panel.locator('.pending-error')
   await expect(err, '顶栏面板必须显示失败原因').toBeVisible()
   const panelText = await err.innerText()
-  await shot(page, 'format-pending-apply-error')
+  await shot(page, 'format-pending-apply-error' + engineSuffix)
   const result = { csrf: csrf !== null, status: response.status(), code: parsed.code, message: parsed.message, panelText }
-  writeResult('format-pending-apply-error', result)
+  writeResult('format-pending-apply-error' + engineSuffix, result)
   expect(csrf, '顶栏应用全部也必须经页面 ApiClient 带 X-KHAEN-CSRF').not.toBeNull()
   expect(response.status()).toBe(503)
   expect(parsed.code).toBe('host_link_unavailable')
