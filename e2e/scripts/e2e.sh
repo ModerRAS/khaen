@@ -24,8 +24,10 @@ echo "[e2e] phase=$PHASE port=$KHAEN_E2E_PORT"
 
 case "$PHASE" in
   1)   npx playwright test --project=chromium tests/matrix.spec.ts ;;
-  2)   npx playwright test --project=webkit --project=firefox tests/matrix.spec.ts tests/layout-quality.spec.ts tests/calibration-v3.spec.ts tests/mobile-page-height.spec.ts tests/acceptance-v2-daemon.spec.ts tests/format-apply-error.spec.ts tests/webui-inputs-stick.spec.ts ;;
-       npx playwright test --project=webkit --project=firefox --workers=1 tests/webui-aes67-buffer-latency.spec.ts ;;
+  2)
+    npx playwright test --project=webkit --project=firefox tests/matrix.spec.ts tests/layout-quality.spec.ts tests/calibration-v3.spec.ts tests/mobile-page-height.spec.ts tests/acceptance-v2-daemon.spec.ts tests/format-apply-error.spec.ts tests/webui-inputs-stick.spec.ts
+    npx playwright test --project=webkit --project=firefox --workers=1 tests/webui-aes67-buffer-latency.spec.ts
+    ;;
   3)   npx playwright test --project=chromium tests/routing-pin.spec.ts ;;
   dpr) npx playwright test --project=chromium tests/dpr.spec.ts ;;
   bugs) npx playwright test --project=chromium tests/known-bugs.spec.ts ;;
