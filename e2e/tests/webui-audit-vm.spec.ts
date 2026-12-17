@@ -851,6 +851,10 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
   expect(record.routing, '路由矩阵必须先渲染出格点').toMatchObject({ cellCount: expect.any(Number) })
   expect((record.routing as { cellCount: number }).cellCount, '路由矩阵格点数为 0 = 页面没数据').toBeGreaterThan(0)
   expect((record.routing as { menuVisible: boolean }).menuVisible, '格点右键必须弹出上下文菜单（点了没反应就是这里）').toBe(true)
+  // T436：点菜单里的「设置滤波器」后编辑器必须真的出现（不再只记录 filterEditorVisible / filterRowCount）。
+  const routingOverlay = record.routing as { filterEditorVisible?: boolean; filterRowCount?: number }
+  expect(routingOverlay.filterEditorVisible, '右键菜单点「设置滤波器」必须真的打开滤波编辑器（不能点了没反应）').toBe(true)
+  expect(routingOverlay.filterRowCount ?? 0, '滤波编辑器必须渲染滤波开关行').toBeGreaterThan(0)
   expect(restart.dialogVisible, '「重启」对话框必须能打开').toBeTruthy()
   expect(restart.confirmWordShown, '对话框必须显示确认词').toBeTruthy()
   expect(restart.errorShown, '确认词错时必须显示 daemon 的确认词错误（不是静默）').toBeTruthy()
@@ -886,6 +890,9 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
     rateChipCount: number
     blockChipCount: number
     pendingBefore: boolean
+    applyDisabledBefore: boolean | null
+    revertDisabledBefore: boolean | null
+    pendingChipText?: string
     selectedRateOn?: boolean
     applyDisabledAfterSelect?: boolean | null
     revertDisabledAfterSelect?: boolean | null
@@ -900,10 +907,14 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
   }
   expect(formatRecord.rateChipCount, '/format 必须有 2 个采样率 chip（48,000 / 96,000，按千分位文本匹配）').toBe(2)
   expect(formatRecord.blockChipCount, '/format 必须有 2 个块大小 chip（64 / 128 帧）').toBe(2)
+  expect(formatRecord.pendingBefore, '没有格式草稿时顶栏不应出现「未应用的改动」入口').toBe(false)
+  expect(formatRecord.applyDisabledBefore, '没有格式草稿时「应用（立即生效）」必须禁用').toBe(true)
+  expect(formatRecord.revertDisabledBefore, '没有格式草稿时「还原实际值」必须禁用').toBe(true)
   expect(formatRecord.selectedRateOn, '点 48,000 chip 后必须高亮（草稿选中态生效）').toBe(true)
   expect(formatRecord.applyDisabledAfterSelect, '选中采样率后「应用（立即生效）」必须可用（只改草稿、不点它）').toBe(false)
   expect(formatRecord.revertDisabledAfterSelect, '选中采样率后「还原实际值」必须可用').toBe(false)
   expect(formatRecord.pendingVisible, '改采样率草稿后顶栏必须出现「未应用的改动」入口').toBe(true)
+  expect(String(formatRecord.pendingChipText ?? ''), '顶栏「未应用的改动」入口必须显示草稿数量 1').toMatch(/未应用的改动\s*1/)
   expect(formatRecord.pendingPanelText ?? '', '「未应用的改动」面板必须列出音频格式的 48,000 采样率草稿').toMatch(/48,?000/)
   expect(formatRecord.pendingPanelText ?? '', '「未应用的改动」面板必须标明是采样率/音频格式').toMatch(/采样率|sample rate|音频格式|Audio format/i)
   expect(formatRecord.writeCallsAfterSelect, '选采样率 chip 只改草稿，绝不能发出写请求').toBe(0)
@@ -1062,6 +1073,19 @@ test('drafts: 通道属性数值输入 + 设备角色下拉 + 矩阵格点点选
     }
   }
   // 逐喇叭测试：VM 未开 KHAEN_SPEAKER_TEST，按钮必须禁用并给出 daemon 原文原因
+  // T436：这是 /attrs 唯一发声入口——能力门禁必须预先禁用「全部依次测」与每行「播放」，
+  // 并把 daemon 原文原因显示出来；全程不点任何测试音按钮。
+  const speakerCard = page.locator('.speaker-test').first()
+  const speakerStatus = speakerCard.locator('[role="status"]').first()
+  attrs.speakerTestCard = await speakerCard.count()
+  attrs.speakerTestStatusVisible = await speakerStatus.isVisible().catch(() => false)
+  attrs.speakerTestStatus = (await speakerStatus.innerText().catch(() => '')).replace(/\s+/g, ' ').trim()
+  attrs.speakerTestAllDisabled = await speakerCard.locator('.tools button').first().isDisabled().catch(() => null)
+  attrs.speakerTestRowButtons = await speakerCard.locator('.speaker-test__list button').count()
+  attrs.speakerTestRowsDisabled = await speakerCard
+    .locator('.speaker-test__list button')
+    .evaluateAll((nodes) => nodes.length > 0 && nodes.every((node) => (node as HTMLButtonElement).disabled))
+    .catch(() => null)
   attrs.speakerTestBlockedReason = (await page.locator('.app-content').first().innerText().catch(() => ''))
     .split('\n')
     .filter((line) => /后端未接入喇叭测试|speaker test/i.test(line))
@@ -1203,7 +1227,20 @@ test('drafts: 通道属性数值输入 + 设备角色下拉 + 矩阵格点点选
   expect(attrs.valueRestored, '点「撤销改动」后输入框必须真的恢复原值（只清草稿计数、不恢复输入框 = 假撤销）').toBe(true)
   expect(attrs.invalidNotice, '非法数值必须给出可见提示（不静默）').toBeTruthy()
   expect(attrs.applyWhenInvalid, '非法数值时「应用」必须被禁用').toBe(true)
+  expect(attrs.applyBefore, '没有属性草稿时「应用」必须禁用').toBe(true)
+  expect(attrs.applyAfterEdit, '改了有效数值后「应用」必须可用（不能改完还按不了）').toBe(false)
+  expect(attrs.speakerTestCard, '/attrs 必须有逐喇叭测试卡（唯一发声入口）').toBe(1)
+  expect(attrs.speakerTestStatusVisible, 'KHAEN_SPEAKER_TEST=off 时必须显示逐喇叭测试不可用说明').toBe(true)
+  expect(String(attrs.speakerTestStatus ?? ''), '逐喇叭测试不可用原因必须显示 daemon 原文，不能是占位').toContain('后端未接入喇叭测试')
+  expect(String(attrs.speakerTestStatus ?? ''), '逐喇叭测试不可用原因必须带具体配置原因（KHAEN_SPEAKER_TEST=off）').toMatch(/KHAEN_SPEAKER_TEST=off|disabled by configuration/)
+  expect(String(attrs.speakerTestStatus ?? ''), '逐喇叭测试不可用原因不能退化成「后台没有给出原因」').not.toContain('后台没有给出原因')
+  expect(attrs.speakerTestAllDisabled, '逐喇叭测试不可用时「全部依次测」必须预先禁用').toBe(true)
+  expect(Number(attrs.speakerTestRowButtons ?? 0), '逐喇叭测试必须为每个可测试行渲染播放按钮').toBeGreaterThan(0)
+  expect(attrs.speakerTestRowsDisabled, '逐喇叭测试不可用时每行「播放」按钮必须全部预先禁用').toBe(true)
   expect(devices.roleSelects, '/devices 每个通道必须有一个角色下拉').toBeGreaterThan(0)
+  expect(devices.discardBefore, '角色无草稿时不应出现「放弃」入口').toBe(false)
+  expect(String(devices.changeSummary ?? ''), '改了角色后草稿摘要必须写明 1 项改动与「放弃/应用并重启生效」').toMatch(/1 项改动.*放弃.*应用并重启生效/)
+  expect(devices.applyVisible, '改了角色后必须出现「应用并重启生效」入口').toBe(true)
   expect(devices.discardVisible, '改了角色后必须出现「放弃」入口（草稿可见）').toBe(true)
   expect(devices.roleRestored, '「放弃」后角色必须回到原值').toBe(true)
   expect(devices.discardAfter, '「放弃」后草稿入口必须消失').toBe(false)
@@ -1220,6 +1257,9 @@ test('drafts: 通道属性数值输入 + 设备角色下拉 + 矩阵格点点选
   expect(routing.revertWithDraft, '有草稿时「还原实际」必须可用').toBe(false)
   expect(String(routing.draftCountText ?? ''), '草稿计数必须显示为 1').toContain('1')
   expect(routing.reverted, '点「还原实际」后必须回到无草稿态（应用/还原都禁用）').toBe(true)
+  expect(routing.filterSwitchRows, '右键「设置滤波器」必须打开带滤波开关的编辑器').toBeGreaterThan(0)
+  expect(routing.filterToggled, '滤波编辑器开关必须真的能切换').toBe(true)
+  expect(Number(routing.changeRows ?? 0), '滤波草稿必须出现在改动清单中（不能只变按钮不列改动）').toBeGreaterThan(0)
   expect(record.writes, '这一组用例全程不得发出任何写请求').toEqual([])
 })
 
