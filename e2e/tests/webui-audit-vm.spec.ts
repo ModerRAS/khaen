@@ -555,19 +555,51 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
   const errors = watchErrors(page)
   const record: Record<string, unknown> = {}
 
-  // (a) /devices 预设 chip：点一下必须出现草稿回执（不改角色、不提交）
+  // (a) /devices 预设 chip：点一个与当前不同的预设 → 出现草稿回执（不改角色、不提交）→ 放弃还原
+  // T432：旧审计固定点 5.1.2（当前就是它 → presetChanges=0，没有回执），且用 .preset .summary 旧结构；
+  // 改为先读当前高亮预设、点另一个预设、硬断言选中/摘要/放弃；同时记录是否发出写请求。
   await goto(page, '/devices')
-  const chip = page.locator('.k-chips .k-chip').filter({ hasText: '5.1.2' }).first()
-  const chipCount = await page.locator('.k-chips .k-chip').count()
-  if (await chip.count()) {
-    await chip.click()
+  const presetChips = page.locator('.preset .k-chips .k-chip')
+  const presetTexts = (await presetChips.allInnerTexts().catch(() => [] as string[])).map((text) => text.trim())
+  const activePreset = page.locator('.preset .k-chips .k-chip.on').first()
+  const beforePreset = (await activePreset.innerText().catch(() => '')).trim()
+  const targetPresetText = presetTexts.find((text) => text.length > 0 && text !== beforePreset) ?? presetTexts[0] ?? ''
+  const targetPreset = presetChips.filter({ hasText: targetPresetText }).first()
+  const devicesSummary = page.locator('.devices-v2 .summary').first()
+  let devicesRecord: Record<string, unknown> = {
+    chipCount: await presetChips.count(),
+    presetTexts,
+    beforePreset
+  }
+  if (targetPresetText.length > 0 && (await targetPreset.count()) > 0) {
+    const writesBefore = api.filter((entry) => WRITE_METHODS.has(entry.method)).length
+    await targetPreset.click()
     await page.waitForTimeout(600)
+    const summaryVisible = await devicesSummary.isVisible().catch(() => false)
+    const summaryText = summaryVisible ? (await devicesSummary.innerText().catch(() => '')).replace(/\s+/g, ' ').trim() : ''
+    const discardButton = devicesSummary.locator('button').filter({ hasText: /放弃|还原|Discard/i }).first()
+    devicesRecord = {
+      ...devicesRecord,
+      clicked: targetPresetText,
+      afterActive: (await page.locator('.preset .k-chips .k-chip.on').first().innerText().catch(() => '')).trim(),
+      summaryVisible,
+      summaryText,
+      discardVisible: await discardButton.isVisible().catch(() => false),
+      applyVisible: await devicesSummary.locator('button').filter({ hasText: '应用' }).first().isVisible().catch(() => false),
+      writesAfterChip: api.filter((entry) => WRITE_METHODS.has(entry.method)).length - writesBefore
+    }
+    if (await discardButton.isVisible().catch(() => false)) {
+      await discardButton.click()
+      await page.waitForTimeout(500)
+      devicesRecord = {
+        ...devicesRecord,
+        afterDiscardActive: (await page.locator('.preset .k-chips .k-chip.on').first().innerText().catch(() => '')).trim(),
+        summaryVisibleAfterDiscard: await devicesSummary.isVisible().catch(() => false),
+        writesAfterDiscard: api.filter((entry) => WRITE_METHODS.has(entry.method)).length - writesBefore
+      }
+    }
   }
-  record.devices = {
-    chipCount,
-    afterChip: (await page.locator('.preset .summary').first().innerText().catch(() => '')).trim(),
-    applyVisible: await page.locator('button').filter({ hasText: '应用' }).first().isVisible().catch(() => false)
-  }
+  record.devices = devicesRecord
   await shot(page, 'overlay-devices-chip')
 
   // (b) /routing 矩阵格点右键 → 上下文菜单；再进「设置滤波器」子面板
@@ -659,15 +691,64 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
   await shot(page, 'overlay-aes67-buffers')
 
   // (f) /format 采样率/块大小 chip 只改草稿（不点「应用」，那是写操作）
+  // T432：旧选择器 `.app-content button` + hasText '48000' 命中 0 个——页面按 zh-CN 显示 "48,000"（带千分位），
+  // 不是页面没有 chip；改为按 .k-chip 文本规律识别（rate 为千分位数字，block 带 帧/frames），并硬断言选中/待应用/还原。
   await goto(page, '/format')
-  const rateChips = page.locator('.app-content button').filter({ hasText: '48000' })
-  let format: Record<string, unknown> = { rateChipCount: await rateChips.count() }
-  if ((await rateChips.count()) > 0) {
-    await rateChips.first().click()
+  const formatChips = page.locator('.app-content .pick .chips .k-chip')
+  const formatChipTexts = (await formatChips.allInnerTexts().catch(() => [] as string[])).map((text) => text.replace(/\s+/g, ' ').trim())
+  const rateChips = formatChips.filter({ hasText: /^\s*\d{1,3}([,，\s]?\d{3})+\s*$/ })
+  const rateChipCount = await rateChips.count()
+  const blockChipCount = formatChipTexts.filter((text) => /帧|frame/i.test(text)).length
+  const rateChip = formatChips.filter({ hasText: /48[,，\s]?000/ }).first()
+  const formatActions = page.locator('.app-content .k-row.actions button')
+  const applyFormatBtn = formatActions.filter({ hasText: '应用（立即生效）' }).first()
+  const revertFormatBtn = formatActions.filter({ hasText: '还原实际值' }).first()
+  const pendingChip = page.locator('.pending-chip').first()
+  const pendingBefore = await pendingChip.isVisible().catch(() => false)
+  let format: Record<string, unknown> = {
+    chipTexts: formatChipTexts,
+    rateChipCount,
+    blockChipCount,
+    pendingBefore,
+    applyDisabledBefore: await applyFormatBtn.isDisabled().catch(() => null),
+    revertDisabledBefore: await revertFormatBtn.isDisabled().catch(() => null)
+  }
+  if (rateChipCount > 0) {
+    const writesBefore = api.filter((entry) => WRITE_METHODS.has(entry.method)).length
+    await rateChip.click()
     await page.waitForTimeout(400)
+    const pendingVisible = await pendingChip.isVisible().catch(() => false)
+    const pendingChipText = pendingVisible ? (await pendingChip.innerText().catch(() => '')).replace(/\s+/g, ' ').trim() : ''
+    let pendingPanelText = ''
+    if (pendingVisible) {
+      await pendingChip.click()
+      await page.waitForTimeout(250)
+      pendingPanelText = (await page.locator('.pending-panel').innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 400)
+      const closePending = page.locator('.pending-panel button').filter({ hasText: '×' }).first()
+      if (await closePending.count()) await closePending.click().catch(() => undefined)
+      await page.waitForTimeout(200)
+    }
     format = {
       ...format,
-      applyDisabled: await page.locator('.app-content button').filter({ hasText: '应用' }).first().isDisabled().catch(() => null)
+      selectedRateOn: await rateChip.evaluate((element) => element.classList.contains('on')).catch(() => false),
+      applyDisabledAfterSelect: await applyFormatBtn.isDisabled().catch(() => null),
+      revertDisabledAfterSelect: await revertFormatBtn.isDisabled().catch(() => null),
+      pendingVisible,
+      pendingChipText,
+      pendingPanelText,
+      writeCallsAfterSelect: api.filter((entry) => WRITE_METHODS.has(entry.method)).length - writesBefore
+    }
+    if ((await revertFormatBtn.count()) > 0 && !(await revertFormatBtn.isDisabled())) {
+      await revertFormatBtn.click()
+      await page.waitForTimeout(400)
+      format = {
+        ...format,
+        selectedRateOnAfterRevert: await rateChip.evaluate((element) => element.classList.contains('on')).catch(() => false),
+        applyDisabledAfterRevert: await applyFormatBtn.isDisabled().catch(() => null),
+        revertDisabledAfterRevert: await revertFormatBtn.isDisabled().catch(() => null),
+        pendingVisibleAfterRevert: await pendingChip.isVisible().catch(() => false),
+        writeCallsAfterRevert: api.filter((entry) => WRITE_METHODS.has(entry.method)).length - writesBefore
+      }
     }
   }
   record.format = format
@@ -701,6 +782,65 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
   expect(restart.confirmWordShown, '对话框必须显示确认词').toBeTruthy()
   expect(restart.errorShown, '确认词错时必须显示 daemon 的确认词错误（不是静默）').toBeTruthy()
   expect(restart.wroteRestart, '确认词错时绝不能发出 POST /api/system/restart').toBe(false)
+
+  // T432：/devices 预设 chip 必须真的进入草稿态（旧审计固定点当前已选中的 5.1.2，看不到草稿回执）
+  const devicesChipRecord = record.devices as {
+    chipCount: number
+    clicked?: string
+    afterActive?: string
+    summaryVisible?: boolean
+    summaryText?: string
+    discardVisible?: boolean
+    applyVisible?: boolean
+    afterDiscardActive?: string
+    summaryVisibleAfterDiscard?: boolean
+    writesAfterChip?: number
+    writesAfterDiscard?: number
+  }
+  expect(devicesChipRecord.chipCount, '/devices 预设 chip 必须 >= 5 个（2.0/5.1/5.1.2/5.1.4/7.1.4/9.1.6）').toBeGreaterThanOrEqual(5)
+  expect(devicesChipRecord.summaryVisible, '点另一个布局预设后必须出现草稿摘要（改动数量 + 放弃/应用）').toBe(true)
+  expect(devicesChipRecord.summaryText ?? '', '布局预设草稿摘要必须写明改动数量').toMatch(/\d/)
+  expect(devicesChipRecord.afterActive, '点击的预设 chip 必须成为当前高亮').toBe(devicesChipRecord.clicked)
+  expect(devicesChipRecord.discardVisible, '布局预设草稿必须提供「放弃」入口').toBe(true)
+  expect(devicesChipRecord.applyVisible, '布局预设草稿必须提供「应用」入口').toBe(true)
+  expect(devicesChipRecord.writesAfterChip, '点布局预设 chip 只改草稿，绝不能发出写请求').toBe(0)
+  expect(devicesChipRecord.afterDiscardActive, '点「放弃」后必须回到改动前的高亮预设').toBe((record.devices as { beforePreset?: string }).beforePreset ?? '')
+  expect(devicesChipRecord.summaryVisibleAfterDiscard, '点「放弃」后草稿摘要必须消失').toBe(false)
+  expect(devicesChipRecord.writesAfterDiscard, '「放弃」只清草稿，绝不能发出写请求').toBe(0)
+
+  // T432：/format 的采样率/块大小 chip 必须真的能选（旧审计选择器按无千分位的 48000 查，命中 0 个 = 审计盲区）
+  const formatRecord = record.format as {
+    rateChipCount: number
+    blockChipCount: number
+    pendingBefore: boolean
+    selectedRateOn?: boolean
+    applyDisabledAfterSelect?: boolean | null
+    revertDisabledAfterSelect?: boolean | null
+    pendingVisible?: boolean
+    pendingPanelText?: string
+    writeCallsAfterSelect?: number
+    selectedRateOnAfterRevert?: boolean
+    applyDisabledAfterRevert?: boolean | null
+    revertDisabledAfterRevert?: boolean | null
+    pendingVisibleAfterRevert?: boolean
+    writeCallsAfterRevert?: number
+  }
+  expect(formatRecord.rateChipCount, '/format 必须有 2 个采样率 chip（48,000 / 96,000，按千分位文本匹配）').toBe(2)
+  expect(formatRecord.blockChipCount, '/format 必须有 2 个块大小 chip（64 / 128 帧）').toBe(2)
+  expect(formatRecord.selectedRateOn, '点 48,000 chip 后必须高亮（草稿选中态生效）').toBe(true)
+  expect(formatRecord.applyDisabledAfterSelect, '选中采样率后「应用（立即生效）」必须可用（只改草稿、不点它）').toBe(false)
+  expect(formatRecord.revertDisabledAfterSelect, '选中采样率后「还原实际值」必须可用').toBe(false)
+  expect(formatRecord.pendingVisible, '改采样率草稿后顶栏必须出现「未应用的改动」入口').toBe(true)
+  expect(formatRecord.pendingPanelText ?? '', '「未应用的改动」面板必须列出音频格式的 48,000 采样率草稿').toMatch(/48,?000/)
+  expect(formatRecord.pendingPanelText ?? '', '「未应用的改动」面板必须标明是采样率/音频格式').toMatch(/采样率|sample rate|音频格式|Audio format/i)
+  expect(formatRecord.writeCallsAfterSelect, '选采样率 chip 只改草稿，绝不能发出写请求').toBe(0)
+  expect(formatRecord.selectedRateOnAfterRevert, '点「还原实际值」后 48,000 chip 必须不再高亮').toBe(false)
+  expect(formatRecord.applyDisabledAfterRevert, '还原后「应用（立即生效）」必须重新禁用').toBe(true)
+  expect(formatRecord.revertDisabledAfterRevert, '还原后「还原实际值」必须重新禁用').toBe(true)
+  if (formatRecord.pendingBefore === false) {
+    expect(formatRecord.pendingVisibleAfterRevert, '还原后顶栏「未应用的改动」入口必须消失').toBe(false)
+  }
+  expect(formatRecord.writeCallsAfterRevert, '还原实际值只清草稿，绝不能发出写请求').toBe(0)
 })
 
 // ---------------------------------------------------------------------------
