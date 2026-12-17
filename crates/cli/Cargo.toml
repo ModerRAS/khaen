@@ -27,3 +27,7 @@ khaen-measure = { path = "../measure-tool" }
 # `khaen dev motu` 复用 khaen-motu 的库入口（cli::run_with_args，参数/退出码与旧 bin 一致）；
 # 旧 bin `khaen-motu` 只是同一份库的薄壳，不进发布件。motu-cuemix 是纯 std 库，无新第三方依赖。
 khaen-motu-cuemix = { path = "../motu-cuemix" }
+
+# `khaen dev rt-check` 复用 khaen-rt-check 的库入口（cli::run，与旧 rt-check 逐字一致）；
+# rt-check 仍是研发/CI 工具，不进发布件；它是纯 std 库，无新第三方依赖。
+khaen-rt-check = { path = "../rt-check" }

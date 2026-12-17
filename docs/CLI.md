@@ -90,7 +90,7 @@ khaen dev —— 开发期工具（开发期工具，不用于用户环境；不
   khaen dev render      原工具 khaen-render         未迁移
   khaen dev measure     原工具 khaen-measure        已接入口：参数与 khaen-measure 逐字一致（进程内走 khaen-measure 库）
   khaen dev motu        原工具 khaen-motu           已接入口：参数与 khaen-motu 逐字一致（进程内走 khaen-motu-cuemix 库）
-  khaen dev rt-check    原工具 rt-check             未迁移
+  khaen dev rt-check    原工具 rt-check             已接入口：参数与 rt-check 逐字一致（进程内走 khaen-rt-check 库）
 ```
 
 ### 3.1.1 `khaen dev measure`：参数与旧 `khaen-measure` 逐字一致
@@ -183,7 +183,7 @@ khaen dev sound status                                   # 今日配额与时间
 出声四步照旧：`gate`（0 才继续）→ `play --dry-run` → 限时真出声（单次连续 ≤ 10 分钟）→
 立刻恢复静音（`khaen volume mute`，或直接给控制 socket 发 `{"op":"mute","mute":true}`）。
 
-### 3.3 其余 dev 工具（现在是占位：报「未迁移」+ 原可执行名，退出码 4）
+### 3.3 其余 dev 工具（rt-check 已接入口；analyze / cal-tools / render 仍占位）
 
 | `khaen dev …` | 原可执行 | 是什么（crate 的 description） | 现状 |
 | --- | --- | --- | --- |
@@ -192,12 +192,12 @@ khaen dev sound status                                   # 今日配额与时间
 | `render` | `khaen-render` | 由 FIR 系数 + SPL 校准产物合成 MOTU 22 声道测量 WAV（唤醒前奏、逐路增益、峰值上限） | 未迁移（4） |
 | `measure` | `khaen-measure` | 测量编排：多点/多麦计划、受闸门控制的 burst、流偏移、只读设备快照 | 已接入口（见 §3.1.1） |
 | `motu` | `khaen-motu`（crate `khaen-motu-cuemix`） | MOTU UltraLite-mk5 CueMix 5 控制：WS datastore、单键写 + 立即回读 | 已接入口（见 §3.1.2） |
-| `rt-check` | `rt-check` | 离线 RT 契约检查：ABI 布局、禁止调用、析构审计、RT 模块清单覆盖、依赖方向 | 未迁移（4） |
+| `rt-check` | `rt-check` | 离线 RT 契约检查：ABI 布局、禁止调用、析构审计、RT 模块清单覆盖、依赖方向 | 已接入口（见下） |
 
 注意 `khaen measure`（产品命令，占位）与 `khaen dev measure`（开发期工具 `khaen-measure`）**同名不同物**：
 前者是产品测量链路，后者是旧的测量编排工具。
 
-关于 `rt-check`：它是**工作区**里的门禁工具，真正的用法是
+关于 `rt-check`：它是**工作区**里的门禁工具，CI 与常规用法是
 
 ```bash
 cargo run -q -p khaen-rt-check -- abi-layout
@@ -207,10 +207,9 @@ cargo run -q -p khaen-rt-check -- coverage
 cargo run -q -p khaen-rt-check -- deps
 ```
 
-`rt-check` 自己的退出码是 **0=PASS / 1=检查失败 / 2=用法或 IO 错误 / 3=子命令尚未实现**
-（`plan-hash`、`state-machine` 目前是 3）。`khaen dev rt-check` 只是把它登记进 dev 命名空间，
-**还没有转发**——现在调用它得到的是 4（未迁移）。CI 的 `RT contract checks` 步骤直接跑 `cargo run`，
-不经过 `khaen dev`。
+也可以在 `khaen dev rt-check` 下逐字调用（与旧 `rt-check` 同一份库入口）；退出码是
+**0=PASS / 1=检查失败 / 2=用法或 IO 错误 / 3=子命令尚未实现**（`plan-hash`、`state-machine`
+目前是 3）。CI 的 `RT contract checks` 步骤仍直接跑 `cargo run`，不经过 `khaen dev`。
 
 ### 3.4 还没收进 `khaen dev` 的 bin（诚实清单）
 
@@ -341,7 +340,7 @@ period/buffer 参数），**不经过 `khaen-sound`、也不经过 `khaen dev`**
 4 设备或运行错误，见 §4），其余子命令沿用 0 / 1 / 2 / 3 / 4（1 = 有失败组）。daemon 只按
 0 / 非 0 判成败，非 0 时把 worker 的 stderr 作为失败原因写进 job error（不伪造测量数据）。
 
-`rt-check`（工作区工具，不是 `khaen` 的子命令）：0=PASS / 1=检查失败 / 2=用法或 IO 错误 / 3=尚未实现。
+`rt-check`（工作区工具；也经 `khaen dev rt-check` 逐字调用）：0=PASS / 1=检查失败 / 2=用法或 IO 错误 / 3=尚未实现。
 
 ## 6. 环境变量
 

@@ -30,6 +30,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub mod abi_layout;
+pub mod cli;
 /// v1.1.2 ABI/RT 契约镜像（TODO(core)：core 提供 ABI/RT 类型后删除）。
 pub mod contract;
 pub mod coverage;

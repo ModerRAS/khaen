@@ -106,6 +106,8 @@ pub enum DevCommand {
     Measure { argv: Vec<String> },
     /// `khaen dev motu …`：MOTU CueMix 控制工具入口；argv 原样交给 `khaen_motu_cuemix::cli`（与 `khaen-motu` 逐字一致）。
     Motu { argv: Vec<String> },
+    /// `khaen dev rt-check …`：RT 契约检查入口；argv 原样交给 `khaen_rt_check::cli`（与 `rt-check` 逐字一致）。
+    RtCheck { argv: Vec<String> },
     /// 还没迁移的工具（占位，退出码 4，报出原可执行文件名）。
     NotImplemented { tool: String },
 }
@@ -192,7 +194,7 @@ pub const DEV_TOOLS: &[DevTool] = &[
     DevTool {
         name: "rt-check",
         original: "rt-check",
-        status: "未迁移",
+        status: "已接入口：参数与 rt-check 逐字一致（进程内走 khaen-rt-check 库）",
     },
 ];
 
@@ -338,6 +340,12 @@ fn parse_dev(args: &[String]) -> Result<DevCommand, ParseError> {
     // MOTU 控制工具：同样整段 argv 留给自己（`--help`/`--version`/裸调用都由 khaen-motu 库处理）。
     if head == "motu" {
         return Ok(DevCommand::Motu {
+            argv: rest.to_vec(),
+        });
+    }
+    // RT 契约检查：同样整段 argv 留给自己（`--help`/未知命令/裸调用由 rt-check 库处理）。
+    if head == "rt-check" {
+        return Ok(DevCommand::RtCheck {
             argv: rest.to_vec(),
         });
     }
@@ -524,10 +532,10 @@ mod tests {
     #[test]
     fn dev_namespace_is_separate_from_product_commands() {
         assert_eq!(parse(&argv(&["dev"])), Ok(Command::Dev(DevCommand::List)));
-        // `sound` / `measure` / `motu` 有自己的解析器（argv 逐字转发），单独覆盖。
+        // `sound` / `measure` / `motu` / `rt-check` 有自己的解析器（argv 逐字转发），单独覆盖。
         for tool in DEV_TOOLS
             .iter()
-            .filter(|tool| !matches!(tool.name, "sound" | "measure" | "motu"))
+            .filter(|tool| !matches!(tool.name, "sound" | "measure" | "motu" | "rt-check"))
         {
             assert_eq!(
                 parse(&argv(&["dev", tool.name])),
