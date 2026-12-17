@@ -40,6 +40,10 @@ async function acceptPresetConfirm(page: Page): Promise<boolean> {
 
 
 const BASE_URL = process.env.KHAEN_E2E_BASE_URL ?? 'http://127.0.0.1:' + (process.env.KHAEN_E2E_PORT ?? 8799)
+/** 非 chromium 的引擎在证据名后加后缀，避免三引擎共用证据目录时互相覆盖（T423）。 */
+function engineSuffix(projectName: string): string {
+  return projectName === 'chromium' ? '' : '-' + projectName
+}
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
 interface RawMutation {
@@ -417,7 +421,7 @@ const CASES: CaseSpec[] = [
 ]
 
 test('[write-path] 写接口全覆盖：无 403/401 + 结构化错误 + 2xx 回读一致', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '写路径 E2E 只在 chromium 跑（CI 同一套流程）')
+  const suffix = engineSuffix(testInfo.project.name)
   const context = await newContext(browser, 1440, 960, 1)
   const page = await context.newPage()
   const rows: WriteRecord[] = []
@@ -426,6 +430,14 @@ test('[write-path] 写接口全覆盖：无 403/401 + 结构化错误 + 2xx 回�
 
   try {
     for (const spec of CASES) {
+      // Firefox 在 Playwright 下 matchMedia('(pointer: coarse)')=true；路由矩阵的滚轮改格会被
+      // 应用自身触屏守卫忽略（T422 同因）。只跳过这一格，其余写路径照跑；路由写由 Firefox
+      // 的 routing-mobile-edit 用例覆盖。
+      if (testInfo.project.name === 'firefox' && spec.id === 'routing-apply') {
+        skipped.push({ page: spec.page, control: spec.control, reason: 'Firefox 在 Playwright 下 pointer:coarse：滚轮改格被触屏守卫忽略（路由写路径由 routing-mobile-edit 的 Firefox 用例覆盖）' })
+        rows.push({ page: spec.page, control: spec.control, method: '-', path: '-', status: 0, code: null, message: null, structured: false, readback: { attempted: false, consistent: null, detail: 'Firefox 触屏守卫跳过滚轮建草稿' }, bodySnippet: 'SKIPPED_FIREFOX_POINTER_COARSE' })
+        continue
+      }
       const mutations = watchWrites(page)
       await page.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => undefined)
       if (spec.prepare) await spec.prepare(page)
@@ -440,7 +452,7 @@ test('[write-path] 写接口全覆盖：无 403/401 + 结构化错误 + 2xx 回�
         actionError = error instanceof Error ? error.message : String(error)
       }
       await settle(page, 1200)
-      await shot(page, 'writepath-' + spec.id)
+      await shot(page, 'writepath-' + spec.id + suffix)
 
       const relevant = mutations.filter((entry) => entry.method !== 'GET')
       if (actionError !== null) {
@@ -530,7 +542,7 @@ test('[write-path] 写接口全覆盖：无 403/401 + 结构化错误 + 2xx 回�
       await page.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => undefined)
     }
 
-    writeResult('write-path', { rows, failures, skipped })
+    writeResult('write-path' + suffix, { rows, failures, skipped })
     expect(skipped, '被禁用的控件（必须出现在报告里，不算通过）').toBeDefined()
     expect(failures, failures.join('\n')).toEqual([])
   } finally {
@@ -545,7 +557,8 @@ test('[write-path] 写接口全覆盖：无 403/401 + 结构化错误 + 2xx 回�
  * ② 失败面板显示 daemon 原始 `device_offline · 人话`，不是只剩人话或「未知错误」。
  */
 test('[write-path] 顶栏「应用全部」失败保留 daemon code+message（T406）', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '写路径 E2E 只在 chromium 跑')
+  test.skip(testInfo.project.name === 'firefox', 'Firefox 在 Playwright 下 pointer:coarse：滚轮建路由草稿被触屏守卫忽略；T406 在 chromium/webkit 跑，路由写路径另有 routing-mobile-edit Firefox 用例')
+  const suffix = engineSuffix(testInfo.project.name)
   const context = await newContext(browser, 1440, 960, 1)
   const page = await context.newPage()
   const writes = watchWrites(page)
@@ -571,10 +584,10 @@ test('[write-path] 顶栏「应用全部」失败保留 daemon code+message（T4
     await error.waitFor({ state: 'visible', timeout: 10_000 })
     const text = await error.innerText()
     await settle(page, 400)
-    await shot(page, 'writepath-pending-apply-all')
+    await shot(page, 'writepath-pending-apply-all' + suffix)
     const put = writes.find((entry) => entry.method === 'PUT' && entry.path === '/api/routing')
     const result = { csrf: csrf !== null, status: put?.status ?? null, text, body: put?.bodyText ?? '' }
-    writeResult('write-path-pending-apply-all', result)
+    writeResult('write-path-pending-apply-all' + suffix, result)
     expect(csrf, '顶栏应用全部也必须经页面 ApiClient 带 X-KHAEN-CSRF').not.toBeNull()
     expect(put?.status, '本地无 rt-host，PUT /api/routing 应为 503').toBe(503)
     expect(text, '顶栏失败面板必须保留 daemon 原始 code + message').toContain('device_offline · ')
@@ -591,7 +604,7 @@ test('[write-path] 顶栏「应用全部」失败保留 daemon code+message（T4
  * 让链路停在 POST /api/plan/inspect 的 503，断言面板保留 daemon 原始 code。
  */
 test('[write-path] 设备预设经顶栏「应用全部」失败保留 daemon code+message（T408）', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '写路径 E2E 只在 chromium 跑')
+  const suffix = engineSuffix(testInfo.project.name)
   const context = await newContext(browser, 1440, 960, 1)
   const page = await context.newPage()
   const writes = watchWrites(page)
@@ -616,9 +629,9 @@ test('[write-path] 设备预设经顶栏「应用全部」失败保留 daemon co
     await error.waitFor({ state: 'visible', timeout: 15_000 })
     const text = await error.innerText()
     await settle(page, 400)
-    await shot(page, 'writepath-devices-pending-apply-all')
+    await shot(page, 'writepath-devices-pending-apply-all' + suffix)
     const inspect = writes.find((entry) => entry.method === 'POST' && entry.path === '/api/plan/inspect')
-    writeResult('write-path-devices-pending-apply-all', { csrf: csrf !== null, status: inspect?.status ?? null, text, body: inspect?.bodyText ?? '' })
+    writeResult('write-path-devices-pending-apply-all' + suffix, { csrf: csrf !== null, status: inspect?.status ?? null, text, body: inspect?.bodyText ?? '' })
     expect(csrf, '设备预设应用全部必须经页面 ApiClient 带 X-KHAEN-CSRF').not.toBeNull()
     expect(inspect?.status, '本地无 rt-host，POST /api/plan/inspect 应为 503').toBe(503)
     expect(text, '顶栏失败面板必须保留步骤 + daemon 原始 code · message').toContain('host_link_unavailable · ')
@@ -635,7 +648,7 @@ test('[write-path] 设备预设经顶栏「应用全部」失败保留 daemon co
  * 断言页面「加载失败」行保留 `code · message · details` 三段。
  */
 test('[write-path] 系统信息加载失败保留 daemon code/message/details（T410）', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '写路径 E2E 只在 chromium 跑（CI 同一套流程）')
+  const suffix = engineSuffix(testInfo.project.name)
   const context = await newContext(browser, 1280, 800, 1)
   const page = await context.newPage()
   const body = JSON.stringify({
@@ -659,8 +672,8 @@ test('[write-path] 系统信息加载失败保留 daemon code/message/details（
     await failed.waitFor({ state: 'visible', timeout: 12_000 })
     const text = await failed.innerText()
     await settle(page, 300)
-    await shot(page, 'writepath-system-info-load-failed')
-    writeResult('write-path-system-info-load-failed', { status: 503, body, text })
+    await shot(page, 'writepath-system-info-load-failed' + suffix)
+    writeResult('write-path-system-info-load-failed' + suffix, { status: 503, body, text })
     expect(text, '读取失败必须带 daemon code').toContain('host_link_unavailable · ')
     expect(text, '读取失败必须保留 daemon message').toContain('synthetic system info failure for T410')
     expect(text, '读取失败必须保留 daemon details').toContain('{"reason":"e2e-details"}')
@@ -677,7 +690,7 @@ test('[write-path] 系统信息加载失败保留 daemon code/message/details（
  * `code · message · details`。
  */
 test('[write-path] 日志加载失败保留 daemon code/message/details（T411）', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '写路径 E2E 只在 chromium 跑（CI 同一套流程）')
+  const suffix = engineSuffix(testInfo.project.name)
   const context = await newContext(browser, 1440, 960, 1)
   const page = await context.newPage()
   const body = JSON.stringify({
@@ -701,8 +714,8 @@ test('[write-path] 日志加载失败保留 daemon code/message/details（T411�
     await failed.waitFor({ state: 'visible', timeout: 12_000 })
     const text = await failed.innerText()
     await settle(page, 300)
-    await shot(page, 'writepath-logs-load-failed')
-    writeResult('write-path-logs-load-failed', { status: 500, body, text })
+    await shot(page, 'writepath-logs-load-failed' + suffix)
+    writeResult('write-path-logs-load-failed' + suffix, { status: 500, body, text })
     expect(text, '日志页加载失败必须带 daemon code').toContain('internal_error · ')
     expect(text, '日志页加载失败必须保留 daemon message').toContain('synthetic logs failure for T411')
     expect(text, '日志页加载失败必须保留 daemon details').toContain('{"reason":"e2e-logs-details"}')
@@ -718,7 +731,7 @@ test('[write-path] 日志加载失败保留 daemon code/message/details（T411�
  * 这条会立刻变红。它用裸 fetch（不经过 ApiClient），故意不发送 X-KHAEN-CSRF。
  */
 test('[write-path] 负向：不带 CSRF 的写请求必须被 daemon 403 拒绝', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '写路径 E2E 只在 chromium 跑')
+  const suffix = engineSuffix(testInfo.project.name)
   const context = await newContext(browser, 1280, 800, 1)
   const page = await context.newPage()
   try {
@@ -733,7 +746,7 @@ test('[write-path] 负向：不带 CSRF 的写请求必须被 daemon 403 拒绝'
       })
       return { status: response.status, body: await response.text() }
     })
-    writeResult('write-path-csrf-negative', outcome)
+    writeResult('write-path-csrf-negative' + suffix, outcome)
     expect(outcome.status, '不带 CSRF 的写请求必须被拒绝（否则鉴权被放松了）：' + outcome.body.slice(0, 200)).toBe(403)
     const parsed = parseDaemonError(outcome.body)
     expect(parsed.code, '403 的稳定错误码应为 forbidden').toBe('forbidden')
@@ -1150,7 +1163,7 @@ async function solveToSummary(
 }
 
 test('[write-path] 校准求解/应用（假后端：真按钮 + 摘要 + 应用回执 + CSRF）', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '写路径 E2E 只在 chromium 跑（CI 同一套流程）')
+  const suffix = engineSuffix(testInfo.project.name)
   const context = await newContext(browser, 1440, 960, 1)
   const page = await context.newPage()
   const consoleCollector = collectConsole(page)
@@ -1161,7 +1174,7 @@ test('[write-path] 校准求解/应用（假后端：真按钮 + 摘要 + 应用
     await gotoPage(page, BASE_URL, '/calibration')
     const solved = await solveToSummary(page, failures)
     if (solved) {
-      await shot(page, 'writepath-calibration-solve-summary')
+      await shot(page, 'writepath-calibration-solve-summary' + suffix)
       await page.locator('.c3-step[data-step="4"]').click()
       await page.locator('[data-testid="apply-panel"]').waitFor({ state: 'visible', timeout: 8000 })
       const planText = (await page.locator('.c3-apply-plan').innerText()).trim()
@@ -1190,7 +1203,7 @@ test('[write-path] 校准求解/应用（假后端：真按钮 + 摘要 + 应用
         apply: { applied: (await page.locator('.c3-apply-receipt').count()) > 0, disabled: await page.locator('.c3-apply').isDisabled() },
         mutations: backend.mutations
       })
-      await shot(page, 'writepath-calibration-apply-receipt')
+      await shot(page, 'writepath-calibration-apply-receipt' + suffix)
     }
 
     // 写请求必须带 CSRF（缺 CSRF 就是 403 —— 0.2.13 的漏测点）。
@@ -1226,7 +1239,7 @@ test('[write-path] 校准求解/应用（假后端：真按钮 + 摘要 + 应用
       failures.push('[pageerror] ' + consoleCollector.pageErrors.slice(0, 2).join(' | ').slice(0, 400))
     }
 
-    writeResult('write-path-calibration-solve', { failures, rows, mutations: backend.mutations })
+    writeResult('write-path-calibration-solve' + suffix, { failures, rows, mutations: backend.mutations })
     expect(failures, failures.join('\n')).toEqual([])
   } finally {
     await context.close()
@@ -1234,7 +1247,7 @@ test('[write-path] 校准求解/应用（假后端：真按钮 + 摘要 + 应用
 })
 
 test('[write-path] 校准合并应用失败：calibration_fingerprint_mismatch 的 code/详情/人话原样显示（T401）', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '写路径 E2E 只在 chromium 跑（CI 同一套流程）')
+  const suffix = engineSuffix(testInfo.project.name)
   const context = await newContext(browser, 1440, 960, 1)
   const page = await context.newPage()
   const failures: string[] = []
@@ -1257,11 +1270,11 @@ test('[write-path] 校准合并应用失败：calibration_fingerprint_mismatch �
       if (await applyButton.isDisabled()) failures.push('[apply] 对账失败后应用按钮被禁用（无法重试）')
       const appliedLabel = (await applyButton.innerText()).trim()
       if (appliedLabel.includes('已应用')) failures.push('[apply] 对账失败却显示「已应用」')
-      await shot(page, 'writepath-calibration-apply-mismatch')
+      await shot(page, 'writepath-calibration-apply-mismatch' + suffix)
     }
     const applyPost = backend.mutations.find((entry) => entry.method === 'POST' && entry.path === '/api/model/calibration')
     if (applyPost === undefined) failures.push('[apply] 没有发出 apply 写请求')
-    writeResult('write-path-calibration-apply-mismatch', { failures, mutations: backend.mutations })
+    writeResult('write-path-calibration-apply-mismatch' + suffix, { failures, mutations: backend.mutations })
     expect(failures, failures.join('\n')).toEqual([])
   } finally {
     await context.close()
@@ -1279,7 +1292,7 @@ test('[write-path] 校准合并应用失败：calibration_fingerprint_mismatch �
  * controlErrorMessage 单测与 B5f 静态守卫覆盖。
  */
 test('[write-path] 切模式配置失败保留 daemon code/message（T409）', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name !== 'chromium', '写路径 E2E 只在 chromium 跑（CI 同一套流程）')
+  const suffix = engineSuffix(testInfo.project.name)
   const context = await newContext(browser, 1440, 960, 1)
   const page = await context.newPage()
   const writes = watchWrites(page)
@@ -1319,10 +1332,10 @@ test('[write-path] 切模式配置失败保留 daemon code/message（T409）', a
     const notice = page.locator('.apply-notice').first()
     const noticeText = (await notice.count()) > 0 ? await notice.innerText() : ''
     await settle(page, 300)
-    await shot(page, 'writepath-system-mode-config-failed')
+    await shot(page, 'writepath-system-mode-config-failed' + suffix)
     const surface = writes.find((entry) => entry.method === 'POST' && entry.path === '/api/surface')
     const engine = writes.find((entry) => entry.method === 'POST' && entry.path === '/api/system/engine')
-    writeResult('write-path-system-mode-config-failed', {
+    writeResult('write-path-system-mode-config-failed' + suffix, {
       status: surface?.status ?? null,
       body: surface?.bodyText ?? '',
       text,

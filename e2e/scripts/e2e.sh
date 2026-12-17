@@ -28,6 +28,10 @@ case "$PHASE" in
     npx playwright test --project=webkit --project=firefox tests/matrix.spec.ts tests/layout-quality.spec.ts tests/calibration-v3.spec.ts tests/mobile-page-height.spec.ts tests/acceptance-v2-daemon.spec.ts tests/format-apply-error.spec.ts tests/webui-inputs-stick.spec.ts
     npx playwright test --project=webkit --project=firefox tests/aes67-layout.spec.ts tests/routing-mobile-edit.spec.ts tests/routing-matrix-state.spec.ts tests/routing-pin.spec.ts tests/update.spec.ts tests/known-bugs.spec.ts
     npx playwright test --project=webkit --project=firefox --workers=1 tests/webui-aes67-buffer-latency.spec.ts
+    # T423：写路径（真实 client + CSRF）扩到 webkit/firefox；写接口全覆盖断言新栈曲线 total=1 / jobs total=1，
+    # 必须每个引擎各自起一份全新栈（单独 npx 调用、顺序执行），不能把两引擎并进同一次多 project 运行。
+    npx playwright test --project=webkit tests/write-path.spec.ts
+    npx playwright test --project=firefox tests/write-path.spec.ts
     ;;
   3)   npx playwright test --project=chromium tests/routing-pin.spec.ts ;;
   dpr) npx playwright test --project=chromium tests/dpr.spec.ts ;;
@@ -82,6 +86,10 @@ case "$PHASE" in
       # T422：AES67 布局、路由手机编辑/矩阵状态、路由钉列、一键更新、已知 bug 取证也扩到 webkit/firefox。
       # 证据都按引擎命名；routing-matrix-state 的「滚轮改一格」在 Firefox 因 Playwright 报 pointer:coarse 而按设计跳过（其余判据仍跑）。
       npx playwright test --project=webkit --project=firefox tests/aes67-layout.spec.ts tests/routing-mobile-edit.spec.ts tests/routing-matrix-state.spec.ts tests/routing-pin.spec.ts tests/update.spec.ts tests/known-bugs.spec.ts || rc=1
+      # T423：写路径也扩到 webkit/firefox。写接口全覆盖依赖全新 daemon 状态（目标曲线/job total=1），
+      # 每个引擎单独起栈、顺序执行（证据名已按引擎后缀隔离）。
+      npx playwright test --project=webkit tests/write-path.spec.ts || rc=1
+      npx playwright test --project=firefox tests/write-path.spec.ts || rc=1
     fi
     exit "$rc"
     ;;
