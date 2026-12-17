@@ -18,6 +18,8 @@
  *
  * 安全边界（本 spec 只做这些写操作）：
  *   - /volume 的软件总音量（D-030，数字域，不出声），写完**还原**；
+ *   - 校准第 ②步目标曲线（T437 起）：保存/新版本会写 POST/PUT /api/calibration/target-curves，
+ *     **只允许跑在本地临时审计栈**（写临时 state 的 project=default，不碰真实设备工程）；
  *   - 校准第 ①步测量 / ③步求解 / ④步对比（VM 里是 fake 后端，不会真出声）；
  *   - 其余写操作（静音开关、角色/路由/方案/格式/引擎启停、重启）**不执行**，
  *     只在报告里记 NOT_RUN + 原因。开关对话框/抽屉/右键菜单是允许的（不发写请求）。
@@ -1266,7 +1268,7 @@ test('drafts: 通道属性数值输入 + 设备角色下拉 + 矩阵格点点选
 // ---------------------------------------------------------------------------
 // 7. 校准四步：步骤导航 / 对比重读 / 测量（fake 后端，允许）
 // ---------------------------------------------------------------------------
-test('calibration: 四步导航 + 对比重读（写操作只做测量/求解/对比）', async ({ browser }) => {
+test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + 测量 job + 对比重读（仅本地临时栈）', async ({ browser }) => {
   const page = await newLoggedInPage(browser)
   const api = watchApi(page)
   const errors = watchErrors(page)
@@ -1290,7 +1292,341 @@ test('calibration: 四步导航 + 对比重读（写操作只做测量/求解/�
   }
   record.steps = steps
 
-  // 第 4 步：对比面板「重新读取」必须真的再发 GET /api/calibration/compare（T435 硬断言）
+  // T437：第 2 步目标曲线 —— 不再只点导航。真实 daemon + 真浏览器下走：
+  // 键盘改圆点 → 超上限被 daemon 原样拒绝（E_TARGET_CURVE_INVALID，不静默降级）→ 重置平直 →
+  // 保存（POST 201）→ 独立 GET 回读 points/name/id 一致 → 再编辑保存新版本（PUT 200 新 id，旧 id 写 superseded_by）→
+  // 新建曲线清草稿 → 「读取」当前版本回读。只写本地临时栈的 project=default 目标曲线，不发声。
+  const curve: Record<string, unknown> = {}
+  const step2Button = page.locator('.c3-step[data-step="2"]').first()
+  if ((await step2Button.count()) > 0) {
+    await step2Button.click()
+    await page.waitForSelector('.c3-board', { timeout: 15_000 })
+    await page.waitForTimeout(600)
+    const handles = page.locator('.c3-board__handle')
+    const saveCurveBtn = page.locator('.c3-save').first()
+    const resetBtn = page.locator('.c3-reset').first()
+    const deleteBtn = page.locator('.c3-delete').first()
+    const groupSelect = page.locator('.c3-group').first()
+    const readout = page.locator('[data-testid="curve-readout"]').first()
+    curve.handleCount = await handles.count()
+    curve.group = await groupSelect.inputValue().catch(() => '')
+    curve.saveLabelBefore = (await saveCurveBtn.innerText().catch(() => '')).trim()
+    const firstHandle = handles.first()
+    await firstHandle.focus()
+    await page.waitForTimeout(150)
+    curve.readoutBefore = (await readout.innerText().catch(() => '')).trim()
+    curve.handleBefore = Number(await firstHandle.getAttribute('aria-valuenow'))
+    await firstHandle.press('ArrowUp')
+    await page.waitForTimeout(200)
+    curve.handleAfterArrowUp = Number(await firstHandle.getAttribute('aria-valuenow'))
+    curve.readoutAfterArrowUp = (await readout.innerText().catch(() => '')).trim()
+    // 把 20 Hz 点抬到 +12.5 dB（超过默认 max_boost_db=6）：必须被后端拒绝，页面原样显示 code/reason。
+    for (let press = 0; press < 6; press += 1) await firstHandle.press('PageUp')
+    await page.waitForTimeout(150)
+    await page.locator('.c3-name').first().fill('T437 invalid over boost')
+    api.length = 0
+    const badReqP = page.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname === '/api/calibration/target-curves', { timeout: 15_000 }).catch(() => null)
+    const badRespP = page.waitForResponse((response) => response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/calibration/target-curves', { timeout: 15_000 }).catch(() => null)
+    await saveCurveBtn.click()
+    const badReq = await badReqP
+    const badResp = await badRespP
+    const badHeaders = badReq ? await badReq.allHeaders().catch(() => ({} as Record<string, string>)) : ({} as Record<string, string>)
+    let badBody: Record<string, unknown> | null = null
+    try { badBody = badResp ? ((await badResp.json()) as Record<string, unknown>) : null } catch { badBody = null }
+    await page.locator('.c3-reject').first().waitFor({ state: 'visible', timeout: 8000 }).catch(() => undefined)
+    await page.waitForTimeout(300)
+    const badError = (badBody?.error ?? null) as Record<string, unknown> | null
+    curve.invalid = {
+      requestBody: badReq?.postData() ?? '',
+      postStatus: badResp?.status() ?? null,
+      csrf: Boolean((badHeaders as Record<string, string>)['x-khaen-csrf']),
+      responseCode: badError?.code ?? null,
+      rejectVisible: await page.locator('.c3-reject').first().isVisible().catch(() => false),
+      rejectText: (await page.locator('.c3-reject').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 600),
+      rowsAfterReject: await page.locator('.c3-curve-table tbody tr').count(),
+      writesAfterReject: api.filter((entry) => WRITE_METHODS.has(entry.method)).map((entry) => ({ method: entry.method, path: entry.path, status: entry.status, csrf: entry.csrfHeader !== null }))
+    }
+    // 重置为平直：所有点归零，上一次拒绝提示清掉。
+    await resetBtn.click()
+    await page.waitForTimeout(350)
+    curve.resetValues = await handles.evaluateAll((nodes) => nodes.map((node) => Number(node.getAttribute('aria-valuenow'))))
+    curve.rejectVisibleAfterReset = await page.locator('.c3-reject').first().isVisible().catch(() => false)
+    curve.deleteDisabledWhenNoSelection = await deleteBtn.isDisabled().catch(() => null)
+    // 用户手画：中间点 +1.0 dB（两次 ArrowUp），命名后保存。
+    const midHandle = handles.nth(5)
+    await midHandle.focus()
+    await midHandle.press('ArrowUp')
+    await midHandle.press('ArrowUp')
+    await page.waitForTimeout(200)
+    await page.locator('.c3-name').first().fill('T437 audit target')
+    await page.locator('.c3-note').first().fill('T437 real-daemon audit: user-drawn target curve')
+    const createReqP = page.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname === '/api/calibration/target-curves', { timeout: 15_000 }).catch(() => null)
+    const createRespP = page.waitForResponse((response) => response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/calibration/target-curves', { timeout: 15_000 }).catch(() => null)
+    await saveCurveBtn.click()
+    const createReq = await createReqP
+    const createResp = await createRespP
+    const createHeaders = createReq ? await createReq.allHeaders().catch(() => ({} as Record<string, string>)) : ({} as Record<string, string>)
+    let createBody: Record<string, unknown> = {}
+    try { createBody = createResp ? ((await createResp.json()) as Record<string, unknown>) : {} } catch { createBody = {} }
+    await page.locator('.c3-readback').first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined)
+    await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(1)
+    await page.waitForTimeout(300)
+    let createReqJson: Record<string, unknown> = {}
+    try { createReqJson = JSON.parse(createReq?.postData() ?? '{}') as Record<string, unknown> } catch { createReqJson = {} }
+    const createdId = String(createBody.id ?? '')
+    const readbackOne = createdId.length > 0
+      ? await page.evaluate(async (id) => {
+          const res = await fetch('/api/calibration/target-curves/' + encodeURIComponent(id) + '?project=default', { credentials: 'include' })
+          let body: Record<string, unknown> | null = null
+          try { body = (await res.json()) as Record<string, unknown> } catch { body = null }
+          return { status: res.status, body }
+        }, createdId)
+      : null
+    const createPoints = Array.isArray(createReqJson.points) ? (createReqJson.points as unknown[]) : []
+    const readbackPoints = Array.isArray(readbackOne?.body?.points) ? (readbackOne?.body?.points as unknown[]) : []
+    const normalizedPoints = (points: unknown[]): Array<{ hz: number; db: number }> =>
+      points.map((point) => {
+        const entry = point as { hz?: unknown; db?: unknown }
+        return { hz: Number(entry.hz), db: Number(entry.db) }
+      })
+    curve.created = {
+      requestBody: createReq?.postData() ?? '',
+      request: {
+        group: createReqJson.group ?? null,
+        project: createReqJson.project ?? null,
+        name: createReqJson.name ?? null,
+        note: createReqJson.note ?? null,
+        max_boost_db: createReqJson.max_boost_db ?? null,
+        points: createPoints.length,
+        nonZeroPoints: createPoints.filter((point) => Number((point as { db?: unknown }).db) !== 0)
+      },
+      postStatus: createResp?.status() ?? null,
+      csrf: Boolean((createHeaders as Record<string, string>)['x-khaen-csrf']),
+      response: {
+        id: createdId,
+        group: createBody.group ?? null,
+        name: createBody.name ?? null,
+        point_count: createBody.point_count ?? null,
+        max_boost_db: createBody.max_boost_db ?? null,
+        superseded_by: createBody.superseded_by ?? null,
+        superseded_from: createBody.superseded_from ?? null,
+        points_sha256: createBody.points_sha256 ?? null
+      },
+      tableRows: await page.locator('.c3-curve-table tbody tr').count(),
+      tableTexts: (await page.locator('.c3-curve-table tbody tr').allInnerTexts().catch(() => [] as string[])).map((text) => text.replace(/\s+/g, ' ').trim()),
+      readbackText: (await page.locator('.c3-readback').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 400),
+      saveLabelAfterCreate: (await saveCurveBtn.innerText().catch(() => '')).trim(),
+      readback: {
+        status: readbackOne?.status ?? null,
+        idMatches: readbackOne?.body?.id === createdId,
+        name: readbackOne?.body?.name ?? null,
+        nameMatches: readbackOne?.body?.name === createReqJson.name,
+        pointCount: readbackPoints.length,
+        pointsMatchRequest: JSON.stringify(normalizedPoints(readbackPoints)) === JSON.stringify(normalizedPoints(createPoints)),
+        normalizeBy: 'hz+db numeric values (daemon serializes object keys alphabetically: db before hz)',
+        supersededBy: readbackOne?.body?.superseded_by ?? null,
+        points_sha256: readbackOne?.body?.points_sha256 ?? null
+      }
+    }
+    await shot(page, 'calib-step2-curve-saved')
+    // 再改一个点 + 改名字 → 保存必须走 PUT 生成新版本（新 id，旧条目 superseded_by=新 id）。
+    await midHandle.focus()
+    await midHandle.press('PageUp')
+    await page.waitForTimeout(150)
+    await page.locator('.c3-name').first().fill('T437 audit target v2')
+    api.length = 0
+    const v2ReqP = page.waitForRequest((request) => request.method() === 'PUT' && new URL(request.url()).pathname === '/api/calibration/target-curves/' + createdId, { timeout: 15_000 }).catch(() => null)
+    const v2RespP = page.waitForResponse((response) => response.request().method() === 'PUT' && new URL(response.url()).pathname === '/api/calibration/target-curves/' + createdId, { timeout: 15_000 }).catch(() => null)
+    await saveCurveBtn.click()
+    const v2Req = await v2ReqP
+    const v2Resp = await v2RespP
+    const v2Headers = v2Req ? await v2Req.allHeaders().catch(() => ({} as Record<string, string>)) : ({} as Record<string, string>)
+    let v2Body: Record<string, unknown> = {}
+    try { v2Body = v2Resp ? ((await v2Resp.json()) as Record<string, unknown>) : {} } catch { v2Body = {} }
+    const v2Id = String(v2Body.id ?? '')
+    await expect.poll(async () => (await page.locator('.c3-readback').first().innerText().catch(() => '')).includes(v2Id), { timeout: 10_000 }).toBe(true)
+    await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(1)
+    await page.waitForTimeout(300)
+    const oldReadback = createdId.length > 0
+      ? await page.evaluate(async (id) => {
+          const res = await fetch('/api/calibration/target-curves/' + encodeURIComponent(id) + '?project=default', { credentials: 'include' })
+          let body: Record<string, unknown> | null = null
+          try { body = (await res.json()) as Record<string, unknown> } catch { body = null }
+          return { status: res.status, body }
+        }, createdId)
+      : null
+    const newReadback = v2Id.length > 0
+      ? await page.evaluate(async (id) => {
+          const res = await fetch('/api/calibration/target-curves/' + encodeURIComponent(id) + '?project=default', { credentials: 'include' })
+          let body: Record<string, unknown> | null = null
+          try { body = (await res.json()) as Record<string, unknown> } catch { body = null }
+          return { status: res.status, body }
+        }, v2Id)
+      : null
+    const lists = await page.evaluate(async () => {
+      const read = async (url: string): Promise<Record<string, unknown>> => {
+        const res = await fetch(url, { credentials: 'include' })
+        let body: Record<string, unknown> | null = null
+        try { body = (await res.json()) as Record<string, unknown> } catch { body = null }
+        return { status: res.status, body }
+      }
+      return {
+        defaultList: await read('/api/calibration/target-curves?project=default'),
+        allList: await read('/api/calibration/target-curves?project=default&include_superseded=true')
+      }
+    })
+    const listIds = (resp: unknown): string[] => {
+      const body = (resp as { body?: { curves?: Array<{ id?: string }> } } | null)?.body
+      return (body?.curves ?? []).map((entry) => String(entry.id ?? ''))
+    }
+    let v2ReqJson: Record<string, unknown> = {}
+    try { v2ReqJson = JSON.parse(v2Req?.postData() ?? '{}') as Record<string, unknown> } catch { v2ReqJson = {} }
+    curve.newVersion = {
+      requestBody: v2Req?.postData() ?? '',
+      requestName: v2ReqJson.name ?? null,
+      requestPoints: Array.isArray(v2ReqJson.points) ? (v2ReqJson.points as unknown[]).length : 0,
+      putStatus: v2Resp?.status() ?? null,
+      csrf: Boolean((v2Headers as Record<string, string>)['x-khaen-csrf']),
+      response: {
+        id: v2Id,
+        name: v2Body.name ?? null,
+        superseded_by: v2Body.superseded_by ?? null,
+        superseded_from: v2Body.superseded_from ?? null,
+        points_sha256: v2Body.points_sha256 ?? null
+      },
+      tableRows: await page.locator('.c3-curve-table tbody tr').count(),
+      tableTexts: (await page.locator('.c3-curve-table tbody tr').allInnerTexts().catch(() => [] as string[])).map((text) => text.replace(/\s+/g, ' ').trim()),
+      readbackHasNewId: (await page.locator('.c3-readback').first().innerText().catch(() => '')).includes(v2Id),
+      saveLabelAfterNewVersion: (await saveCurveBtn.innerText().catch(() => '')).trim(),
+      oldReadback: { status: oldReadback?.status ?? null, supersededBy: oldReadback?.body?.superseded_by ?? null },
+      newReadback: { status: newReadback?.status ?? null, supersededBy: newReadback?.body?.superseded_by ?? null, name: newReadback?.body?.name ?? null },
+      listDefault: { status: lists.defaultList.status ?? null, total: lists.defaultList.body?.total ?? null, ids: listIds(lists.defaultList) },
+      listAll: { status: lists.allList.status ?? null, total: lists.allList.body?.total ?? null, ids: listIds(lists.allList) },
+      calls: api.filter((entry) => WRITE_METHODS.has(entry.method)).map((entry) => ({ method: entry.method, path: entry.path, status: entry.status, csrf: entry.csrfHeader !== null }))
+    }
+    await shot(page, 'calib-step2-curve-new-version')
+    // 新建曲线（清草稿）→ 删除按钮禁用、回读区消失；再点列表里的「读取」恢复已保存当前版本。
+    await page.locator('.c3-new').first().click()
+    await page.waitForTimeout(350)
+    curve.newCurve = {
+      readbackVisible: await page.locator('.c3-readback').first().isVisible().catch(() => false),
+      deleteDisabled: await deleteBtn.isDisabled().catch(() => null),
+      saveLabel: (await saveCurveBtn.innerText().catch(() => '')).trim(),
+      tableRows: await page.locator('.c3-curve-table tbody tr').count()
+    }
+    const loadBtn = page.locator('.c3-curve-table tbody tr .c3-load').first()
+    curve.loadButtonCount = await loadBtn.count()
+    if ((await loadBtn.count()) > 0) {
+      await loadBtn.click()
+      await expect.poll(async () => (await page.locator('.c3-readback').first().innerText().catch(() => '')).includes(v2Id), { timeout: 10_000 }).toBe(true)
+      await page.waitForTimeout(300)
+    }
+    curve.loaded = {
+      readbackVisible: await page.locator('.c3-readback').first().isVisible().catch(() => false),
+      readbackHasNewId: (await page.locator('.c3-readback').first().innerText().catch(() => '')).includes(v2Id),
+      deleteDisabled: await deleteBtn.isDisabled().catch(() => null),
+      handleCount: await handles.count(),
+      nonZeroHandleValues: await handles.evaluateAll((nodes) => nodes.map((node) => Number(node.getAttribute('aria-valuenow'))).filter((value) => value !== 0)),
+      tableRows: await page.locator('.c3-curve-table tbody tr').count()
+    }
+  }
+  record.curve = curve
+
+  // T437：第 3 步求解 —— 不再只点导航。用刚保存的当前目标曲线真的点一次「求解」：
+  // 断言 POST /api/calibration/jobs（kind=calibration_solve、group_curves 指向该曲线 id、CSRF、202）、
+  // 页面出现 job 面板并轮询到终态。本轮此前**没有完成有效测量**（测量 job 放在最后），所以 daemon 必然
+  // 以 E_SOLVE_MEASUREMENT 失败（页面原样显示，不伪造方案/摘要）；求解成功/应用路径由 acceptance/calibration-v3/真机覆盖。
+  const solve: Record<string, unknown> = {}
+  const step3Button = page.locator('.c3-step[data-step="3"]').first()
+  if ((await step3Button.count()) > 0) {
+    await step3Button.click()
+    await page.locator('[data-testid="solve-panel"]').first().waitFor({ state: 'visible', timeout: 8000 }).catch(() => undefined)
+    await page.waitForTimeout(700)
+    const solveGroup = page.locator('.c3-solve-group').first()
+    const solveCurve = page.locator('.c3-solve-curve').first()
+    const solveBtn = page.locator('.c3-solve').first()
+    const curveOptions = await solveCurve.locator('option').evaluateAll((nodes) => nodes.map((node) => ({ value: (node as HTMLOptionElement).value, text: (node as HTMLOptionElement).textContent?.replace(/\s+/g, ' ').trim() ?? '' }))).catch(() => [] as Array<{ value: string; text: string }>)
+    solve.panelVisible = await page.locator('[data-testid="solve-panel"]').first().isVisible().catch(() => false)
+    solve.group = await solveGroup.inputValue().catch(() => '')
+    solve.curveOptions = curveOptions
+    let solveCurveId = await solveCurve.inputValue().catch(() => '')
+    if (!solveCurveId) {
+      const option = curveOptions.find((entry) => /^[0-9a-f]{64}$/.test(entry.value))
+      if (option) {
+        await solveCurve.selectOption(option.value)
+        await page.waitForTimeout(250)
+        solveCurveId = await solveCurve.inputValue().catch(() => '')
+      }
+    }
+    solve.curveId = solveCurveId
+    solve.buttonDisabledBeforeClick = await solveBtn.isDisabled().catch(() => null)
+    if (solve.buttonDisabledBeforeClick === false) {
+      api.length = 0
+      const solveReqP = page.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname === '/api/calibration/jobs', { timeout: 15_000 }).catch(() => null)
+      const solveRespP = page.waitForResponse((response) => response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/calibration/jobs', { timeout: 15_000 }).catch(() => null)
+      await solveBtn.click()
+      const solveReq = await solveReqP
+      const solveResp = await solveRespP
+      const solveHeaders = solveReq ? await solveReq.allHeaders().catch(() => ({} as Record<string, string>)) : ({} as Record<string, string>)
+      let solveRespBody: Record<string, unknown> = {}
+      try { solveRespBody = solveResp ? ((await solveResp.json()) as Record<string, unknown>) : {} } catch { solveRespBody = {} }
+      let solveReqJson: Record<string, unknown> = {}
+      try { solveReqJson = JSON.parse(solveReq?.postData() ?? '{}') as Record<string, unknown> } catch { solveReqJson = {} }
+      solve.requestBody = solveReq?.postData() ?? ''
+      solve.request = solveReqJson
+      solve.postStatus = solveResp?.status() ?? null
+      solve.csrf = Boolean((solveHeaders as Record<string, string>)['x-khaen-csrf'])
+      solve.responseJobId = solveRespBody.job_id ?? null
+      await Promise.race([
+        page.locator('.c3-solve-job, .c3-solve-error').first().waitFor({ state: 'visible', timeout: 20_000 }),
+        page.locator('.c3-progress.c3-solve-job').first().waitFor({ state: 'visible', timeout: 20_000 })
+      ]).catch(() => undefined)
+      await page.waitForTimeout(700)
+      solve.jobPanelVisible = await page.locator('.c3-solve-job').first().isVisible().catch(() => false)
+      solve.jobPanelTextInitial = (await page.locator('.c3-solve-job').first().innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 400)
+      const shownJobId = String(solve.responseJobId ?? (solve.jobPanelTextInitial.match(/job-\d+/) ?? [''])[0] ?? '')
+      solve.jobId = shownJobId
+      let jobDetail: { status: number; body: Record<string, unknown> | null } | null = null
+      if (shownJobId.length > 0) {
+        for (let attempt = 0; attempt < 60; attempt += 1) {
+          jobDetail = await page.evaluate(async (id) => {
+            const res = await fetch('/api/calibration/jobs/' + encodeURIComponent(id), { credentials: 'include' })
+            let body: Record<string, unknown> | null = null
+            try { body = (await res.json()) as Record<string, unknown> } catch { body = null }
+            return { status: res.status, body }
+          }, shownJobId)
+          const job = (jobDetail?.body?.job ?? null) as Record<string, unknown> | null
+          const st = String(job?.status ?? '')
+          if (['succeeded', 'failed', 'cancelled'].includes(st)) break
+          await page.waitForTimeout(500)
+        }
+      }
+      const finalJob = (jobDetail?.body?.job ?? null) as Record<string, unknown> | null
+      const finalError = (finalJob?.error ?? null) as Record<string, unknown> | null
+      solve.terminal = {
+        httpStatus: jobDetail?.status ?? null,
+        jobId: finalJob?.id ?? null,
+        status: finalJob?.status ?? null,
+        errorCode: finalError?.code ?? null,
+        errorMessage: finalError?.message ?? null
+      }
+      await page.waitForTimeout(800)
+      solve.jobPanelTextFinal = (await page.locator('.c3-solve-job').first().innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 900)
+      solve.summaryVisible = await page.locator('.c3-solve-summary').first().isVisible().catch(() => false)
+      solve.errorVisible = await page.locator('.c3-solve-error').first().isVisible().catch(() => false)
+      solve.errorText = (await page.locator('.c3-solve-error').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 500)
+      solve.calls = api.filter((entry) => WRITE_METHODS.has(entry.method)).map((entry) => ({ method: entry.method, path: entry.path, status: entry.status, csrf: entry.csrfHeader !== null }))
+      await shot(page, 'calib-step3-solve-job')
+    }
+  }
+  record.solve = solve
+
+  // 第 4 步：T437 的交互结束后先点回第 4 步；随后对比「重新读取」必须真的再发 GET /api/calibration/compare（T435 硬断言）
+  const step4Button = page.locator('.c3-step[data-step="4"]').first()
+  if ((await step4Button.count()) > 0) {
+    await step4Button.click()
+    await page.waitForTimeout(900)
+  }
   const compareReload = page.locator('button').filter({ hasText: '重新读取' }).first()
   record.compare = { buttonCount: await compareReload.count() }
   if ((await compareReload.count()) > 0) {
@@ -1411,6 +1747,109 @@ test('calibration: 四步导航 + 对比重读（写操作只做测量/求解/�
     expect([403, 401], '测量写请求不能 403/401').not.toContain(call.status)
     expect(call.csrf, '测量写请求必须带 X-KHAEN-CSRF').toBe(true)
   }
+
+  // T437：第 2 步目标曲线硬断言（用户手画 → daemon 拒绝非法 → 保存回读 → 新版本不覆盖旧版本 → 新建/读取）
+  const curveRec = (record.curve ?? {}) as Record<string, any>
+  const inv = curveRec.invalid ?? {}
+  expect(curveRec.handleCount, '第 2 步画板必须有 17 个可键盘/指针操作的目标曲线圆点').toBe(17)
+  expect(Number(curveRec.handleAfterArrowUp), '圆点聚焦后 ArrowUp 必须真的把增益抬高 0.5 dB').toBeCloseTo(Number(curveRec.handleBefore) + 0.5, 5)
+  expect(String(curveRec.readoutAfterArrowUp ?? ''), '画板读数必须随键盘编辑更新（不能只改 aria 值）').not.toBe(String(curveRec.readoutBefore ?? ''))
+  expect(inv.postStatus, '超上限目标曲线必须被 daemon 以 400 拒绝（不静默裁剪）').toBe(400)
+  expect(inv.csrf, '目标曲线写请求必须带 X-KHAEN-CSRF').toBe(true)
+  expect(inv.responseCode, '拒绝码必须是 E_TARGET_CURVE_INVALID').toBe('E_TARGET_CURVE_INVALID')
+  expect(inv.rejectVisible, '被拒曲线必须显示 .c3-reject 拒绝区（不能静默失败）').toBe(true)
+  expect(String(inv.rejectText ?? ''), '拒绝区必须原样显示 E_TARGET_CURVE_INVALID 与 E_TGT_* reason').toMatch(/E_TARGET_CURVE_INVALID[\s\S]*E_TGT_[A-Z_]+/)
+  expect(inv.rowsAfterReject, '被拒曲线不得出现在已保存列表').toBe(0)
+  expect((inv.writesAfterReject ?? []).every((call: any) => call.status !== 401 && call.status !== 403), '越界保存的写请求不能 401/403（CSRF 必须有效）').toBe(true)
+  expect(curveRec.rejectVisibleAfterReset, '点「重置为平直」必须清掉上一次拒绝提示').toBe(false)
+  expect((curveRec.resetValues as number[]).every((value) => value === 0), '重置为平直后 17 个点必须都为 0 dB').toBe(true)
+  expect(curveRec.deleteDisabledWhenNoSelection, '没有选中已保存曲线时删除按钮必须禁用').toBe(true)
+  const created = curveRec.created ?? {}
+  const cReq = created.request ?? {}
+  const cResp = created.response ?? {}
+  const cRb = created.readback ?? {}
+  expect(created.postStatus, '保存新目标曲线必须 POST /api/calibration/target-curves 并 201').toBe(201)
+  expect(created.csrf, '新建目标曲线写请求必须带 X-KHAEN-CSRF').toBe(true)
+  expect(cReq.group, '曲线组必须来自后端派生组').toBe(curveRec.group)
+  expect(cReq.project, '请求必须带默认工程 project=default').toBe('default')
+  expect(cReq.max_boost_db, '默认 max_boost_db=6 必须显式随请求发送').toBe(6)
+  expect(cReq.points, '请求必须带 17 个目标曲线点').toBe(17)
+  expect((cReq.nonZeroPoints ?? []).length, '用户手画的一个中间点 +1.0 dB 必须进入请求体').toBe(1)
+  expect(cReq.nonZeroPoints?.[0]?.db, '被编辑的中间点增益必须是 +1.0 dB（不是被静默置 0）').toBe(1)
+  expect(String(cReq.name ?? ''), 'name 必须进入请求体').toBe('T437 audit target')
+  expect(cResp.id, 'POST 回执必须给出 64 位小写 hex 内容 id').toMatch(/^[0-9a-f]{64}$/)
+  expect(cResp.name, '回执里的 name 必须与写入一致').toBe('T437 audit target')
+  expect(cResp.point_count, '回执 point_count 必须为 17').toBe(17)
+  expect(cResp.superseded_by, '新保存曲线的 superseded_by 必须为 null').toBeNull()
+  expect(created.tableRows, '保存后已保存曲线列表必须刷新为 1 行').toBe(1)
+  expect((created.tableTexts ?? []).join(' '), '列表行必须显示刚保存的曲线名').toContain('T437 audit target')
+  expect(String(created.readbackText ?? ''), '页面回读区必须显示服务端返回的完整 id').toContain(cResp.id)
+  expect(String(created.saveLabelAfterCreate ?? ''), '保存后已有当前版本，按钮必须变成「保存新版本」').toContain('保存新版本')
+  expect(cRb.status, '独立 GET /target-curves/{id} 必须 200').toBe(200)
+  expect(cRb.idMatches, '独立回读 id 必须与 POST 回执一致').toBe(true)
+  expect(cRb.nameMatches, '独立回读 name 必须与写入一致').toBe(true)
+  expect(cRb.pointCount, '独立回读必须返回 17 个点').toBe(17)
+  expect(cRb.pointsMatchRequest, '独立回读 points 必须与请求体逐点数值一致（写路径回读判据；按 hz/db 取值比较，不依赖 JSON 键序）').toBe(true)
+  expect(cRb.supersededBy, '当前版本 superseded_by 必须为 null').toBeNull()
+  const v2 = curveRec.newVersion ?? {}
+  const v2Resp = v2.response ?? {}
+  expect(v2.putStatus, '保存已有曲线必须走 PUT /target-curves/{id} 返回 200').toBe(200)
+  expect(v2.csrf, '新版本写请求必须带 X-KHAEN-CSRF').toBe(true)
+  expect(v2.requestName, '新版本请求必须带新名字').toBe('T437 audit target v2')
+  expect(v2.requestPoints, '新版本请求必须仍带 17 点').toBe(17)
+  expect(v2Resp.id, '新版本必须得到新的 64 位 hex id').toMatch(/^[0-9a-f]{64}$/)
+  expect(v2Resp.id, '新版本 id 不能等于旧 id（旧版本不得被覆盖）').not.toBe(cResp.id)
+  expect(v2Resp.superseded_from, 'PUT 回执必须标明 superseded_from=旧 id').toBe(cResp.id)
+  expect(v2Resp.name, '新版本回执 name 必须为新名字').toBe('T437 audit target v2')
+  expect(v2Resp.superseded_by, '新版本自身 superseded_by 必须为 null').toBeNull()
+  expect(v2.tableRows, '默认列表只显示当前版本：新版本保存后仍为 1 行').toBe(1)
+  expect((v2.tableTexts ?? []).join(' '), '列表行必须更新为新名字').toContain('T437 audit target v2')
+  expect(v2.readbackHasNewId, '页面回读区必须更新为新版本 id').toBe(true)
+  expect(String(v2.saveLabelAfterNewVersion ?? ''), '新版本保存后按钮仍为「保存新版本」').toContain('保存新版本')
+  expect(v2.oldReadback?.status, '按旧 id GET 详情必须仍可读（旧版本不丢）').toBe(200)
+  expect(v2.oldReadback?.supersededBy, '旧版本必须记录 superseded_by=新版本 id').toBe(v2Resp.id)
+  expect(v2.newReadback?.status, '按新 id GET 详情必须 200').toBe(200)
+  expect(v2.newReadback?.supersededBy, '新版本 detail 的 superseded_by 必须为 null').toBeNull()
+  expect(v2.listDefault?.total, '默认列表只含当前版本 total=1').toBe(1)
+  expect(v2.listDefault?.ids, '默认列表 id 必须只有新版本').toEqual([v2Resp.id])
+  expect(v2.listAll?.total, 'include_superseded=true 必须同时列出新旧两个版本').toBe(2)
+  expect(v2.listAll?.ids, '带 superseded 列表必须同时包含旧 id 与新 id').toEqual(expect.arrayContaining([cResp.id, v2Resp.id]))
+  expect((v2.calls ?? []).some((call: any) => call.method === 'PUT' && call.path === '/api/calibration/target-curves/' + cResp.id && call.status === 200 && call.csrf === true), 'PUT 写请求必须带 CSRF、非 401/403 且 200').toBe(true)
+  const newC = curveRec.newCurve ?? {}
+  expect(newC.readbackVisible, '点「新建曲线」必须清掉回读区').toBe(false)
+  expect(newC.deleteDisabled, '新建曲线未选中已保存曲线时删除按钮必须禁用').toBe(true)
+  expect(String(newC.saveLabel ?? ''), '新建曲线后保存按钮恢复为「保存」（不是新版本）').toContain('保存')
+  expect(newC.tableRows, '新建草稿不得删除已保存曲线（列表仍 1 行）').toBe(1)
+  expect(curveRec.loadButtonCount, '已保存曲线行必须有「读取」按钮').toBe(1)
+  const loaded = curveRec.loaded ?? {}
+  expect(loaded.readbackVisible, '点「读取」后回读区必须重新可见').toBe(true)
+  expect(loaded.readbackHasNewId, '点「读取」必须读回当前版本 id').toBe(true)
+  expect(loaded.deleteDisabled, '选中已保存曲线后删除按钮必须可用').toBe(false)
+  expect(loaded.handleCount, '读取后画板仍渲染 17 个圆点').toBe(17)
+  expect((loaded.nonZeroHandleValues ?? []).length, '读取后画板必须恢复非零用户点（不能读回成平直）').toBeGreaterThan(0)
+
+  // T437：第 3 步求解硬断言（真发 POST → 202 + CSRF → job 面板 → 终态 E_SOLVE_MEASUREMENT 原文）
+  const solveRec = (record.solve ?? {}) as Record<string, any>
+  expect(solveRec.panelVisible, '第 3 步求解面板必须可见').toBe(true)
+  expect(String(solveRec.group ?? ''), '求解组必须由后端派生（非空）').not.toBe('')
+  expect(solveRec.curveId, '求解曲线必须自动/显式选中第 2 步保存的当前版本').toBe(v2Resp.id)
+  expect((solveRec.curveOptions ?? []).map((option: any) => option.value), '求解曲线下拉必须包含刚保存的当前版本').toContain(v2Resp.id)
+  expect(solveRec.buttonDisabledBeforeClick, '有当前目标曲线后「求解」按钮必须可用（不能一直禁用）').toBe(false)
+  expect(solveRec.postStatus, '点求解必须由页面发 POST /api/calibration/jobs 并 202').toBe(202)
+  expect(solveRec.csrf, '求解写请求必须带 X-KHAEN-CSRF').toBe(true)
+  const sReq = solveRec.request ?? {}
+  expect(sReq.kind, '求解请求 kind 必须是 calibration_solve').toBe('calibration_solve')
+  expect(sReq.inputs?.project, '求解请求必须带 project=default').toBe('default')
+  expect(sReq.inputs?.group_curves?.[solveRec.group], '求解请求 group_curves[组] 必须指向刚保存的当前曲线 id').toBe(v2Resp.id)
+  expect(solveRec.jobPanelVisible, '点求解后页面必须显示 .c3-solve-job 面板（不能点了没反应）').toBe(true)
+  expect(String(solveRec.jobPanelTextFinal ?? ''), '求解 job 面板必须显示后端 job id 与终态').toContain(String(solveRec.jobId))
+  expect(solveRec.terminal?.status, '求解 job 必须轮询到终态（queued/running 不可当结果）').toMatch(/^(succeeded|failed|cancelled)$/)
+  expect(solveRec.terminal?.errorCode, '本轮未完成有效测量：求解 job 必须以 daemon 稳定码 E_SOLVE_MEASUREMENT 失败（不伪造方案）').toBe('E_SOLVE_MEASUREMENT')
+  expect(solveRec.errorVisible, '求解失败时页面必须显示 daemon 错误块（不能静默）').toBe(true)
+  expect(String(solveRec.errorText ?? ''), '求解错误块必须原样显示 E_SOLVE_MEASUREMENT 和原因').toMatch(/E_SOLVE_MEASUREMENT[\s\S]*measurement/i)
+  expect(solveRec.summaryVisible, '失败时不得出现求解成功摘要/伪造方案').toBe(false)
+  const solveCalls = (solveRec.calls ?? []) as Array<{ method: string; path: string; status: number; csrf: boolean }>
+  expect(solveCalls.some((call) => call.method === 'POST' && call.path === '/api/calibration/jobs' && call.status === 202 && call.csrf === true), '求解写请求必须带 CSRF、非 401/403 且 202').toBe(true)
 })
 
 // ---------------------------------------------------------------------------
