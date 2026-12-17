@@ -342,12 +342,17 @@ jobs:
       # WebUI 控件动态巡检（mock-auth-server 8801 + vite dev 8802，纯内存不碰设备）：
       # 逐页点击全部可见控件，查写请求 401/403、缺 CSRF、错误被吞、点了没反应（DEAD）。
       # T416 起进 CI：此前只在本地跑过（2026-12-14，121 控件 0 FAIL/DEAD）。
-      # 证据与 FAIL/DEAD 截图落在 test-results/control-tour，失败时随 artifact 一起上传。
+      # T426 起扩到 webkit（Safari 内核）；**每条命令只跑一个引擎、各自起全新 mock**：
+      # 巡检走页面「初始化密码」用的是本次随机口令，而 mock 只在进程启动时回到未配置态；
+      # 同一进程里先跑 chromium 再跑 webkit 会因口令已配置/不匹配而登录超时（本地实测 1 passed + 1 failed）。
+      # 证据落 test-results/control-tour：chromium=control-tour.json，webkit=control-tour-webkit.json。
       - name: Run E2E (WebUI control tour, mock backend)
         working-directory: e2e
         env:
           KHAEN_CONTROL_TOUR_EVIDENCE: test-results/control-tour
-        run: npx playwright test --config=playwright.mock.config.ts
+        run: |
+          npx playwright test --config=playwright.mock.config.ts --project=chromium
+          npx playwright test --config=playwright.mock.config.ts --project=webkit
       - name: Upload Playwright report on failure
         if: failure()
         uses: actions/upload-artifact@v4

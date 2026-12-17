@@ -1,5 +1,5 @@
 /**
- * WebUI 控件动态巡检（契约 mock 后端 + 最新前端源码 + 真实 Chromium）。
+ * WebUI 控件动态巡检（契约 mock 后端 + 最新前端源码 + 真实 Chromium / WebKit）。
  *
  * 做什么：走页面自己的「初始化密码」流程登录 mock，然后逐页（共 11 个路由）把**可见可点**的控件逐个点一遍，
  * 每条记录：页面 → 控件 → 请求(method path) → 状态码 → daemon code → 页面可见反馈 → 判定。
@@ -19,7 +19,9 @@
  *
  * 产物：默认写到 HANDOFF/20261213-khaen-webui-e2e/evidence/control-tour.json（按 E2E_ROOT 相对定位，
  *       Linux CI 不再落到 Windows 盘符）；可用 KHAEN_CONTROL_TOUR_EVIDENCE 覆盖。
- *       + 每个 FAIL/DEAD 项一张 control-tour-<page>-<n>.png（同目录）。
+ *       chromium 保持 control-tour.json / control-tour-<page>-<n>.png 原名；
+ *       webkit 用 control-tour-webkit.json / control-tour-webkit-<page>-<n>.png，两引擎互不覆盖。
+ *       + 每个 FAIL/DEAD 项一张 control-tour[-<engine>]-<page>-<n>.png（同目录）。
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -447,9 +449,13 @@ function allowlistReason(kind: string, text: string, classes: string): string | 
   return null
 }
 
-test('[control-tour] 登录（页面初始化密码）并逐页点击全部可见控件', async ({ page }) => {
+test('[control-tour] 登录（页面初始化密码）并逐页点击全部可见控件', async ({ page }, testInfo) => {
   test.setTimeout(900_000)
-  expect(test.info().project.name).toBe('chromium')
+  const engine = testInfo.project.name
+  const suffix = engine === 'chromium' ? '' : '-' + engine
+  // 多 project 同一 worker 时模块级数组会复用：每个引擎从空记录开始，避免把上个引擎的控件带进报告。
+  records.length = 0
+  screenshots.length = 0
 
   const monitor = new NetMonitor(page)
   const dialogs: string[] = []
@@ -479,6 +485,7 @@ test('[control-tour] 登录（页面初始化密码）并逐页点击全部可�
     for (const record of records) counts[record.verdict] += 1
     const payload = {
       generatedAt: new Date().toISOString(),
+      engine,
       baseURL: 'http://127.0.0.1:8802',
       mockURL: 'http://127.0.0.1:8801',
       login: { viaSetupFlow: true, passwordUsed: '随机（仅本次运行，未落盘明文之外使用）' },
@@ -494,7 +501,7 @@ test('[control-tour] 登录（页面初始化密码）并逐页点击全部可�
       records,
       ...extra
     }
-    fs.writeFileSync(evidencePath('control-tour.json'), JSON.stringify(payload, null, 2), 'utf8')
+    fs.writeFileSync(evidencePath('control-tour' + suffix + '.json'), JSON.stringify(payload, null, 2), 'utf8')
   }
 
   // ---- 登录：mock 默认未配置密码 → 走页面自己的「初始化密码」流程 ----
@@ -612,7 +619,7 @@ test('[control-tour] 登录（页面初始化密码）并逐页点击全部可�
       clickedCount += 1
       const before = await snapshot(page)
       const startIndex = monitor.records.length
-      const clickAt = Date.now()
+      const clickStart = Date.now()
       let clickError: string | null = null
       try {
         const locator = page.locator('[data-khaen-tour="' + next.tourId + '"]').first()
@@ -621,6 +628,9 @@ test('[control-tour] 登录（页面初始化密码）并逐页点击全部可�
       } catch (error) {
         clickError = String(error).slice(0, 260)
       }
+      // 轮询判定窗口从「点击动作真正完成」起算：WebKit 上 scrollIntoView/可操作性检查可能耗 500ms+，
+      // 若从点击前起算（旧写法），按钮自己触发的 GET 会因 >450ms 被误判成后台轮询，进而把有请求的按钮判 DEAD。
+      const clickAt = Date.now()
 
       let after = before
       const deadline = Date.now() + OBSERVE_MS
@@ -724,7 +734,7 @@ test('[control-tour] 登录（页面初始化密码）并逐页点击全部可�
 
       let screenshot: string | null = null
       if (verdict === 'FAIL' || verdict === 'DEAD') {
-        const name = 'control-tour-' + pageDef.slug + '-' + perPageIndex + '.png'
+        const name = 'control-tour' + suffix + '-' + pageDef.slug + '-' + perPageIndex + '.png'
         try {
           await page.screenshot({ path: evidencePath(name), fullPage: false, animations: 'disabled' })
           screenshot = name
@@ -751,7 +761,7 @@ test('[control-tour] 登录（页面初始化密码）并逐页点击全部可�
           message: record.message,
           csrf: record.csrf !== null,
           poll: monitor.isPoll(record, clickAt),
-          atMs: record.at - clickAt
+          atMs: record.at - clickStart
         })),
         reaction: {
           kinds: reactionKinds,
