@@ -20,6 +20,7 @@ pub fn run(command: &DevCommand) -> i32 {
         DevCommand::NotImplemented { tool } => not_migrated(tool),
         DevCommand::Sound(sound) => sound::run(sound),
         DevCommand::Measure { argv } => measure::run(argv),
+        DevCommand::Motu { argv } => motu::run(argv),
     }
 }
 
@@ -37,6 +38,7 @@ fn list() -> i32 {
     println!("  发布件只装 khaen / khaen-daemon / khaen-rt-host 三个可执行文件。");
     println!("  khaen dev sound 的子命令与参数与 khaen-sound 逐字一致（17 个名字，全部在 khaen 进程内执行）。");
     println!("  khaen dev measure 的参数与 khaen-measure 逐字一致（全部在 khaen 进程内执行）。");
+    println!("  khaen dev motu 的参数与 khaen-motu 逐字一致（全部在 khaen 进程内执行）。");
     EXIT_OK
 }
 
@@ -54,7 +56,7 @@ fn not_migrated(tool: &str) -> i32 {
         "  原工具：{}（只在工作区构建，不进发布件）",
         original_of(tool)
     );
-    eprintln!("  已接入：khaen dev sound（与 khaen-sound 逐字一致）、khaen dev measure（与 khaen-measure 逐字一致）");
+    eprintln!("  已接入：khaen dev sound（与 khaen-sound 逐字一致）、khaen dev measure（与 khaen-measure 逐字一致）、khaen dev motu（与 khaen-motu 逐字一致）");
     EXIT_NOT_IMPLEMENTED
 }
 
@@ -67,6 +69,15 @@ pub mod measure {
     /// 执行 `khaen dev measure <argv…>`。
     pub fn run(argv: &[String]) -> i32 {
         i32::from(khaen_measure::cli::exit_code(argv.iter().cloned()))
+    }
+}
+
+/// `khaen dev motu …`：argv 原样交给 `khaen_motu_cuemix::cli::run_with_args`（与旧 `khaen-motu` 同一份实现）。
+/// 密码仍只从 `KHAEN_CUEMIX_PASSWORD` 读；这里不打印、不落盘，也不改设备。
+pub mod motu {
+    pub fn run(argv: &[String]) -> i32 {
+        let password = std::env::var(khaen_motu_cuemix::cli::PASSWORD_ENV).ok();
+        khaen_motu_cuemix::cli::run_with_args(argv, password)
     }
 }
 

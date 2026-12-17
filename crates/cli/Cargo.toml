@@ -23,3 +23,7 @@ khaen-sound = { path = "../sound-tool" }
 # 执行是同一份代码，发布件里不新增第 4 个可执行（D-040），也不能 shell out（发布件没有
 # khaen-measure）。measure-tool 的 bin 仍是研发工具。
 khaen-measure = { path = "../measure-tool" }
+
+# `khaen dev motu` 复用 khaen-motu 的库入口（cli::run_with_args，参数/退出码与旧 bin 一致）；
+# 旧 bin `khaen-motu` 只是同一份库的薄壳，不进发布件。motu-cuemix 是纯 std 库，无新第三方依赖。
+khaen-motu-cuemix = { path = "../motu-cuemix" }

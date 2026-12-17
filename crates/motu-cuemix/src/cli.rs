@@ -482,7 +482,15 @@ pub fn execute<W: Write, E: Write>(command: Command, out: &mut W, err: &mut E) -
 pub fn run_from_env() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let env_password = std::env::var(PASSWORD_ENV).ok();
-    match parse_args(&args, env_password) {
+    run_with_args(&args, env_password)
+}
+
+/// Execute with an explicit argv (without the program name) and password.
+///
+/// Same parser/executor/exit codes as [`run_from_env`], for embedding the CLI in
+/// `khaen dev motu` where the outer process argv also carries `dev motu`.
+pub fn run_with_args(args: &[String], env_password: Option<String>) -> i32 {
+    match parse_args(args, env_password) {
         Ok(command) => {
             let stdout = std::io::stdout();
             let stderr = std::io::stderr();

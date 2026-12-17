@@ -104,6 +104,8 @@ pub enum DevCommand {
     Sound(SoundCommand),
     /// `khaen dev measure …`：研发期测量工具入口；argv 原样交给 `khaen_measure::cli`（与 `khaen-measure` 逐字一致）。
     Measure { argv: Vec<String> },
+    /// `khaen dev motu …`：MOTU CueMix 控制工具入口；argv 原样交给 `khaen_motu_cuemix::cli`（与 `khaen-motu` 逐字一致）。
+    Motu { argv: Vec<String> },
     /// 还没迁移的工具（占位，退出码 4，报出原可执行文件名）。
     NotImplemented { tool: String },
 }
@@ -185,7 +187,7 @@ pub const DEV_TOOLS: &[DevTool] = &[
         // 这个字段会被 `khaen doctor` 的 release-layout 检查拿去做**文件名**比对，
         // 写 crate 名就永远匹配不上（开发期工具混进发布件也查不出来）。
         original: "khaen-motu",
-        status: "未迁移",
+        status: "已接入口：参数与 khaen-motu 逐字一致（进程内走 khaen-motu-cuemix 库）",
     },
     DevTool {
         name: "rt-check",
@@ -330,6 +332,12 @@ fn parse_dev(args: &[String]) -> Result<DevCommand, ParseError> {
     // 测量工具：argv 逐字交给 khaen_measure::cli（`--help`/裸调用也由库自己处理，不被 dev 的 help 分支吞掉）。
     if head == "measure" {
         return Ok(DevCommand::Measure {
+            argv: rest.to_vec(),
+        });
+    }
+    // MOTU 控制工具：同样整段 argv 留给自己（`--help`/`--version`/裸调用都由 khaen-motu 库处理）。
+    if head == "motu" {
+        return Ok(DevCommand::Motu {
             argv: rest.to_vec(),
         });
     }
@@ -516,10 +524,10 @@ mod tests {
     #[test]
     fn dev_namespace_is_separate_from_product_commands() {
         assert_eq!(parse(&argv(&["dev"])), Ok(Command::Dev(DevCommand::List)));
-        // `sound` / `measure` 有自己的解析器（argv 逐字转发），单独覆盖。
+        // `sound` / `measure` / `motu` 有自己的解析器（argv 逐字转发），单独覆盖。
         for tool in DEV_TOOLS
             .iter()
-            .filter(|tool| tool.name != "sound" && tool.name != "measure")
+            .filter(|tool| !matches!(tool.name, "sound" | "measure" | "motu"))
         {
             assert_eq!(
                 parse(&argv(&["dev", tool.name])),

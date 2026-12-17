@@ -89,7 +89,7 @@ khaen dev —— 开发期工具（开发期工具，不用于用户环境；不
   khaen dev cal-tools   原工具 khaen-cal-tools      未迁移
   khaen dev render      原工具 khaen-render         未迁移
   khaen dev measure     原工具 khaen-measure        已接入口：参数与 khaen-measure 逐字一致（进程内走 khaen-measure 库）
-  khaen dev motu        原工具 khaen-motu           未迁移
+  khaen dev motu        原工具 khaen-motu           已接入口：参数与 khaen-motu 逐字一致（进程内走 khaen-motu-cuemix 库）
   khaen dev rt-check    原工具 rt-check             未迁移
 ```
 
@@ -98,6 +98,12 @@ khaen dev —— 开发期工具（开发期工具，不用于用户环境；不
 - `khaen dev measure <argv…>` 把 argv 原样交给 `khaen_measure::cli`（`crates/measure-tool` 的库），与旧 `khaen-measure` 的 bin 是同一份实现；输出、退出码（0/1/2/3/4）都照工具自己的约定，不假装成功。
 - 它只服务研发/排障；daemon 的产品测量链路仍走隐藏子命令 `khaen measure-worker`（D-041），不由 `dev measure` 承担。`khaen dev measure --help` 是测量工具的帮助（转发给库），不是 `khaen dev` 的工具表。
 - 发布件仍只装 `khaen` / `khaen-daemon` / `khaen-rt-host` 三个可执行；`khaen-measure` 不分发。
+
+### 3.1.2 `khaen dev motu`：参数与旧 `khaen-motu` 逐字一致
+
+- `khaen dev motu <argv…>` 把 argv 原样交给 `khaen_motu_cuemix::cli::run_with_args`（与旧 `khaen-motu` bin 同一份解析/执行/退出码）；`--help`/`--version`/裸调用也由该库处理。
+- CueMix 控制密码仍只从 `KHAEN_CUEMIX_PASSWORD` 读取，不经 argv，也不打印/落盘。它是开发/排障工具：会不会写设备取决于子命令（`info` 只读，`mute`/`volume` 写），生产控制面不走它。
+- 发布件仍不装 `khaen-motu`；`khaen-motu-cuemix` 只是 `khaen` 进程内链接的纯 std 库。
 
 ### 3.2 `khaen dev sound`：子命令与参数与旧 `khaen-sound` **逐字一致**
 
@@ -184,8 +190,8 @@ khaen dev sound status                                   # 今日配额与时间
 | `analyze` | `khaen-analyze` | WAV 频谱 / 包络 / 频段电平对比（纯 Rust，确定性 JSON） | 未迁移（4） |
 | `cal-tools` | `khaen-cal-tools`（crate；13 个 CLI：`khaen-single-point`、`khaen-closed-loop`、`khaen-closed-loop-run`、`khaen-plan-levels`、`khaen-band-levels`、`khaen-fir-plan`、`khaen-scene-plan`、`khaen-sweep`、`khaen-cal-step`、`khaen-cal-metrics`、`khaen-cal-plant`、`khaen-level-ramp`、`khaen-render-levels`） | 离线校准 CLI（单点 scene job、闭环判决、各级电平、扫频、plant 拟合…） | 组入口，未迁移（4） |
 | `render` | `khaen-render` | 由 FIR 系数 + SPL 校准产物合成 MOTU 22 声道测量 WAV（唤醒前奏、逐路增益、峰值上限） | 未迁移（4） |
-| `measure` | `khaen-measure` | 测量编排：多点/多麦计划、受闸门控制的 burst、流偏移、只读设备快照 | 未迁移（4） |
-| `motu` | `khaen-motu`（crate `khaen-motu-cuemix`） | MOTU UltraLite-mk5 CueMix 5 控制：WS datastore、单键写 + 立即回读 | 未迁移（4） |
+| `measure` | `khaen-measure` | 测量编排：多点/多麦计划、受闸门控制的 burst、流偏移、只读设备快照 | 已接入口（见 §3.1.1） |
+| `motu` | `khaen-motu`（crate `khaen-motu-cuemix`） | MOTU UltraLite-mk5 CueMix 5 控制：WS datastore、单键写 + 立即回读 | 已接入口（见 §3.1.2） |
 | `rt-check` | `rt-check` | 离线 RT 契约检查：ABI 布局、禁止调用、析构审计、RT 模块清单覆盖、依赖方向 | 未迁移（4） |
 
 注意 `khaen measure`（产品命令，占位）与 `khaen dev measure`（开发期工具 `khaen-measure`）**同名不同物**：
