@@ -49,7 +49,7 @@
 | `crates/designer/src/report.rs` | 4573 | T55 家族独立报告器（数值 oracle），零生产调用方 | 报告产物已不被 calibration/daemon 消费；只有 T55 自注册测试 | 确认设计器家族不再需要独立 oracle（数值对照） | 2026-12-12 |
 
 > `crates/designer/src/corrected.rs` **不在上表**：2026-12-16 用户裁定解除废弃，恢复为在用设计核
-> （`t403::design_t403` 直接调用；dualrate-cal 的 HF 支路设计目前仍用自身 `hf_cal`，尚未接入 corrected）；
+> （`t403::design_t403` 直接调用；2026-12-17 起 dualrate-cal 的 `t403_hf` 可选 HF 支路也经 `design_t403` 接入 corrected，默认 HF 仍用自身 `hf_cal`）；
 > 原因、现状、验证与边界见 §8。
 >
 > `crates/rt-check/` **不在上表**：2026-12-12（T321）已接入 CI，废弃解除；
@@ -163,8 +163,8 @@ cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-aud
 
 > 决定：用户 2026-12-16 裁定——`corrected` 当年（0.2.12）被标 OBSOLETE 只是「看着没人用就这么标了」，
 > 不是「不应再用」；要求去掉 OBSOLETE 并把模块完善到可用。T403（`khaen_designer::t403::design_t403`）
-> 已直接把它作为生产设计核使用；它是可复用的显式幅相 FIR 设计核（dualrate-cal 的 HF 设计目前仍用自身
-> `hf_cal`，本轮未接入 corrected）。
+> 已直接把它作为生产设计核使用；它是可复用的显式幅相 FIR 设计核（T37 当时 dualrate-cal 的 HF 设计仍用自身
+> `hf_cal`，该轮未接入 corrected；2026-12-17 已由 `t403_hf` 可选接入，见 §8.5）。
 > **其余 7 个 designer 废弃模块与 `aoip-aes67` 的 5 个废弃模块均未动。**
 
 ### 8.1 为什么解除（原废弃理由与事实变化）
@@ -179,9 +179,10 @@ cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-aud
   `corrected` 当前唯一已编译的直接调用方。
 - T403 设计核已接入 plan v4 `post_fir`（T403b：`1e4554a`/`2177a8c`/`7cea6ef`；ABI v4 引擎/准入/图与
   控制面 inspect/readback 验收，真实 7 通道 T403 系数离线过 plan v4 准入与图）。此外 dualrate-cal 已于
-  `0073de9`（2026-12-16）按真实 4.1.2 重做求解器与 ABI v3 导出；**截至本记录** dualrate-cal 的
+  `0073de9`（2026-12-16）按真实 4.1.2 重做求解器与 ABI v3 导出；**T37 记录时（2026-12-16）** dualrate-cal 的
   `Cargo.toml` 仍不依赖 `khaen-designer`，HF 支路 FIR/PEQ 仍由自有 `src/hf_cal.rs`（CGLS）设计，
-  未接入 `corrected`/`t403`——是否切换为 corrected 设计核尚未拍板，不得把本模块当作已被 dualrate-cal 调用。
+  未接入 `corrected`/`t403`。**2026-12-17 已接入**：`t403_hf` 作为可选实验 HF 支路（`--hf-t403`，默认关），
+  默认仍联合 `hf_cal`，见 §8.5。
 - 所以原删除条件不成立：不是「不需要显式复数目标参考实现」，而是正要把它生产化。按 D-029「不预判删码，
   标状态可逆」恢复为在用模块，而不是继续留在废弃表。
 
