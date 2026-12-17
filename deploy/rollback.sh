@@ -6,10 +6,11 @@
 #   带参数：切到指定版本（必须已安装）。
 set -euo pipefail
 
-ROOT="/opt/khaen"
+ROOT="${KHAEN_ROLLBACK_ROOT:-/opt/khaen}"
 RELEASES="${ROOT}/releases"
 CURRENT="${ROOT}/current"
-UNIT="khaen-daemon.service"
+UNIT="${KHAEN_ROLLBACK_DAEMON_UNIT:-khaen-daemon.service}"
+RT_UNIT="${KHAEN_ROLLBACK_RT_UNIT:-khaen-rt-host.service}"
 
 CURRENT_TARGET="$(readlink -f "${CURRENT}" || true)"
 [[ -n "${CURRENT_TARGET}" ]] || { echo "current symlink is missing; nothing to roll back from" >&2; exit 1; }
@@ -31,8 +32,8 @@ mv -Tf "${CURRENT}.tmp" "${CURRENT}"
 # 数据面二进制也要跟着 current 切换：rt-host 在跑时重启它，否则实例仍跑切换前的版本
 # （rollback 只重启 daemon 的话，/proc/<rt-host>/exe 还指向旧 release）。
 # rt-host 未运行时不自动启动——出声需要窗口与明确许可。
-if systemctl is-active --quiet khaen-rt-host.service; then
-  systemctl restart khaen-rt-host.service
+if systemctl is-active --quiet "${RT_UNIT}"; then
+  systemctl restart "${RT_UNIT}"
 fi
 systemctl restart "${UNIT}"
 systemctl --no-pager --lines=5 status "${UNIT}" || true

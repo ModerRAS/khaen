@@ -57,6 +57,12 @@ jobs:
         run: |
           set -euo pipefail
           bash deploy/tests/install-idempotent.test.sh
+      # rollback.sh 必须同步重启正在跑的 rt-host：0.2.55↔0.2.56 真机演练踩过
+      # 「daemon 已回退、rt-host exe 还留在新版本」的缺口（CI 只查 daemon healthz 未发现）。
+      - name: Deploy rollback restarts active rt-host (no root, fake systemctl)
+        run: |
+          set -euo pipefail
+          bash deploy/tests/rollback.test.sh
       - name: System deps (ALSA dev headers for alsa-sys)
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
       # 发版脚本的编排测试（假 gh/ssh/cargo + 一次性 fixture 仓库，不需要 root/网络）。
