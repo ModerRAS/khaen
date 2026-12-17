@@ -45,6 +45,16 @@ case "$PHASE" in
     npx playwright test --project=chromium tests/routing-matrix-state.spec.ts || rc=1
     # 格式页「应用」失败 toast/顶栏保留 daemon 原文（T407；T413 起进 CI）。
     npx playwright test --project=chromium tests/format-apply-error.spec.ts || rc=1
+    # AES67 页布局回归（三视口审计 + 列宽/结构/日志链接；T414 起进 CI）。
+    npx playwright test --project=chromium tests/aes67-layout.spec.ts || rc=1
+    # AES67 缓冲目标延迟：逐字输入 12.5 真回读（真 daemon 写设置文件；T414 起进 CI）。
+    npx playwright test --project=chromium tests/webui-aes67-buffer-latency.spec.ts || rc=1
+    # 路由页手机列表式编辑器 + 桌面矩阵可读性（2xx 回读 + CSRF 负向；T414 起进 CI）。
+    npx playwright test --project=chromium tests/routing-mobile-edit.spec.ts || rc=1
+    # 手机页高收敛/折叠组（/devices、/attrs；T414 起进 CI）。
+    npx playwright test --project=chromium tests/mobile-page-height.spec.ts || rc=1
+    # 一键更新写路径（假后端 202→进度→succeeded；T414 起进 CI）。
+    npx playwright test --project=chromium tests/update.spec.ts || rc=1
     # 判据自检放最后：它证明遮挡检测本身还活着（防"为了跑绿放宽判据"）
     npx playwright test --project=chromium tests/criteria-selfcheck.spec.ts || rc=1
     if [ "${SKIP_PHASE2:-0}" != "1" ]; then

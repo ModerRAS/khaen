@@ -27,11 +27,15 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { expect, test, type Page } from '@playwright/test'
 import { gotoPage, newContext } from '../lib/run'
+import { E2E_ROOT } from '../lib/stack'
 
 const BASE_URL = process.env.KHAEN_E2E_BASE_URL ?? 'http://127.0.0.1:' + (process.env.KHAEN_E2E_PORT ?? 8799)
 
+// 默认证据目录相对仓库根（与 lib/run.ts 的 evidenceDir 同构）：不能用 Windows 绝对路径，
+// 否则 Linux CI 上会落到相对路径 `C:/…` 并且本地/CI 证据分叉。
 const EVIDENCE_DIR =
-  process.env.KHAEN_MOBILE_HEIGHT_EVIDENCE ?? 'C:/WorkSpace/Audio/HANDOFF/20261213-khaen-mobile-pageheight/evidence'
+  process.env.KHAEN_MOBILE_HEIGHT_EVIDENCE ??
+  path.resolve(E2E_ROOT, '..', '..', 'HANDOFF', '20261213-khaen-mobile-pageheight', 'evidence')
 
 /** 基线模式：只量不判（改前跑一次，数字进 JSON）。 */
 const BASELINE_MODE = process.env.KHAEN_MOBILE_HEIGHT_BASELINE === '1'
