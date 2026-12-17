@@ -23,6 +23,7 @@ pub fn run(command: &DevCommand) -> i32 {
         DevCommand::Motu { argv } => motu::run(argv),
         DevCommand::RtCheck { argv } => rt_check::run(argv),
         DevCommand::Analyze { argv } => analyze::run(argv),
+        DevCommand::Render { argv } => render::run(argv),
     }
 }
 
@@ -43,6 +44,7 @@ fn list() -> i32 {
     println!("  khaen dev motu 的参数与 khaen-motu 逐字一致（全部在 khaen 进程内执行）。");
     println!("  khaen dev rt-check 的参数与 rt-check 逐字一致（全部在 khaen 进程内执行）。");
     println!("  khaen dev analyze 的参数与 khaen-analyze 逐字一致（全部在 khaen 进程内执行）。");
+    println!("  khaen dev render 的参数与 khaen-render 逐字一致（全部在 khaen 进程内执行）。");
     EXIT_OK
 }
 
@@ -60,7 +62,7 @@ fn not_migrated(tool: &str) -> i32 {
         "  原工具：{}（只在工作区构建，不进发布件）",
         original_of(tool)
     );
-    eprintln!("  已接入：khaen dev sound（与 khaen-sound 逐字一致）、khaen dev measure（与 khaen-measure 逐字一致）、khaen dev motu（与 khaen-motu 逐字一致）、khaen dev rt-check（与 rt-check 逐字一致）、khaen dev analyze（与 khaen-analyze 逐字一致）");
+    eprintln!("  已接入：khaen dev sound（与 khaen-sound 逐字一致）、khaen dev measure（与 khaen-measure 逐字一致）、khaen dev motu（与 khaen-motu 逐字一致）、khaen dev rt-check（与 rt-check 逐字一致）、khaen dev analyze（与 khaen-analyze 逐字一致）、khaen dev render（与 khaen-render 逐字一致）");
     EXIT_NOT_IMPLEMENTED
 }
 
@@ -98,6 +100,14 @@ pub mod rt_check {
 pub mod analyze {
     pub fn run(argv: &[String]) -> i32 {
         i32::from(khaen_analyze::cli::run(argv))
+    }
+}
+
+/// `khaen dev render …`：argv 原样交给 `khaen_render::cli::run`（与旧 `khaen-render` 同一份实现）。
+/// 只做离线 WAV 渲染/回读/频段电平，不碰 ALSA；退出码 0/2/3 原样保留。
+pub mod render {
+    pub fn run(argv: &[String]) -> i32 {
+        khaen_render::cli::run(argv)
     }
 }
 

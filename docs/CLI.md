@@ -87,7 +87,7 @@ khaen dev —— 开发期工具（开发期工具，不用于用户环境；不
   khaen dev sound       原工具 khaen-sound          已接入口：17 个子命令在 khaen 进程内走 khaen-sound 库（与旧 bin 逐字一致）；库不认识时才找外部 khaen-sound
   khaen dev analyze     原工具 khaen-analyze        已接入口：参数与 khaen-analyze 逐字一致（进程内走 khaen-analyze 库）
   khaen dev cal-tools   原工具 khaen-cal-tools      未迁移
-  khaen dev render      原工具 khaen-render         未迁移
+  khaen dev render      原工具 khaen-render         已接入口：参数与 khaen-render 逐字一致（进程内走 khaen-render 库）
   khaen dev measure     原工具 khaen-measure        已接入口：参数与 khaen-measure 逐字一致（进程内走 khaen-measure 库）
   khaen dev motu        原工具 khaen-motu           已接入口：参数与 khaen-motu 逐字一致（进程内走 khaen-motu-cuemix 库）
   khaen dev rt-check    原工具 rt-check             已接入口：参数与 rt-check 逐字一致（进程内走 khaen-rt-check 库）
@@ -183,13 +183,13 @@ khaen dev sound status                                   # 今日配额与时间
 出声四步照旧：`gate`（0 才继续）→ `play --dry-run` → 限时真出声（单次连续 ≤ 10 分钟）→
 立刻恢复静音（`khaen volume mute`，或直接给控制 socket 发 `{"op":"mute","mute":true}`）。
 
-### 3.3 其余 dev 工具（analyze / rt-check 已接入口；cal-tools / render 仍占位）
+### 3.3 其余 dev 工具（analyze / rt-check / render 已接入口；cal-tools 仍占位）
 
 | `khaen dev …` | 原可执行 | 是什么（crate 的 description） | 现状 |
 | --- | --- | --- | --- |
 | `analyze` | `khaen-analyze` | WAV 频谱 / 包络 / 频段电平对比（纯 Rust，确定性 JSON） | 已接入口（见下） |
 | `cal-tools` | `khaen-cal-tools`（crate；13 个 CLI：`khaen-single-point`、`khaen-closed-loop`、`khaen-closed-loop-run`、`khaen-plan-levels`、`khaen-band-levels`、`khaen-fir-plan`、`khaen-scene-plan`、`khaen-sweep`、`khaen-cal-step`、`khaen-cal-metrics`、`khaen-cal-plant`、`khaen-level-ramp`、`khaen-render-levels`） | 离线校准 CLI（单点 scene job、闭环判决、各级电平、扫频、plant 拟合…） | 组入口，未迁移（4） |
-| `render` | `khaen-render` | 由 FIR 系数 + SPL 校准产物合成 MOTU 22 声道测量 WAV（唤醒前奏、逐路增益、峰值上限） | 未迁移（4） |
+| `render` | `khaen-render` | 由 FIR 系数 + SPL 校准产物合成 MOTU 22 声道测量 WAV（唤醒前奏、逐路增益、峰值上限） | 已接入口（见下） |
 | `measure` | `khaen-measure` | 测量编排：多点/多麦计划、受闸门控制的 burst、流偏移、只读设备快照 | 已接入口（见 §3.1.1） |
 | `motu` | `khaen-motu`（crate `khaen-motu-cuemix`） | MOTU UltraLite-mk5 CueMix 5 控制：WS datastore、单键写 + 立即回读 | 已接入口（见 §3.1.2） |
 | `rt-check` | `rt-check` | 离线 RT 契约检查：ABI 布局、禁止调用、析构审计、RT 模块清单覆盖、依赖方向 | 已接入口（见下） |
@@ -216,6 +216,11 @@ cargo run -q -p khaen-rt-check -- deps
 进程内执行；只读 WAV、只写 JSON，不碰设备、不联网。退出码 0 成功 / 2 输入或用法错误 /
 1 写输出失败；stdout 一行 JSON 摘要（含输出文件 sha256），错误写 stderr 一行 `<CODE>: <message>`。
 
+关于 `render`：`khaen dev render` 把 argv 逐字交给 `khaen_render::cli`（与旧 `khaen-render`
+同一份实现），`render`（spec → 22 声道测量 WAV）/ `inspect`（回读自检）/ `bands`（量频段电平）
+全部在 `khaen` 进程内执行，**只做离线文件生成与回读，不碰 ALSA、不播放、不访问设备**。
+退出码 0 成功 / 2 用法或输入错误 / 3 渲染完成但未达目标 SPL（那份文件不可用于测量）。
+
 ### 3.4 还没收进 `khaen dev` 的 bin（诚实清单）
 
 D-040 的目标是「现有测试/实验工具**全部**收进 `khaen dev <name>`」。当前实际只落了上表的 7 个名字，
@@ -232,7 +237,7 @@ D-040 的目标是「现有测试/实验工具**全部**收进 `khaen dev <name>
 `khaen dev cal-step` 这种**逐个名字**的入口还不存在。这两条都属于「还没做完」，不是「已经做完」。
 
 **核对结论：截至本文，测试工具没有全部收进 `khaen dev`——`sound`（17 个子命令）、`measure`、
-`motu`、`rt-check`、`analyze` 已接入口；`cal-tools`、`render` 仍是纯占位（4）。**
+`motu`、`rt-check`、`analyze`、`render` 已接入口；`cal-tools` 仍是纯占位（4）。**
 
 ## 4. 隐藏子命令（D-041）：`khaen measure-worker` —— 已实现真实测量（只录，不判）
 
@@ -423,7 +428,7 @@ sudo touch /opt/khaen/current/bin/khaen-sound
 
 ## 9. 还没做的（如实清单）
 
-- `khaen dev` 下 `sound` / `measure` / `motu` / `rt-check` / `analyze` 已接入口；`cal-tools`、`render` 仍是占位（4）。`khaen dev sound` 的 17 个名字已在库实现、
+- `khaen dev` 下 `sound` / `measure` / `motu` / `rt-check` / `analyze` / `render` 已接入口；`cal-tools` 仍是占位（4）。`khaen dev sound` 的 17 个名字已在库实现、
   发布件里可用（2026-12-13 起）；**真出声类子命令（`play` 真跑 / `measure` / `campaign` / `music-ab`）
   本机 NOT_RUN**：需要设备与出声时段，且 2026-12-13 是周日（全天禁止出声）。
 - `khaen measure-worker measure` 已实现（`measure` 子命令 + `capture/ch<ch>.wav` +

@@ -22,6 +22,7 @@
 //! 边界：本 crate 只做文件生成，不碰 ALSA、不播放、不访问设备、不排队发送。
 
 pub mod band;
+pub mod cli;
 pub mod fft;
 pub mod fir;
 pub mod json;

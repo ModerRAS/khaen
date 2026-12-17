@@ -471,6 +471,7 @@ dependencies = [
  "khaen-analyze",
  "khaen-measure",
  "khaen-motu-cuemix",
+ "khaen-render",
  "khaen-rt-check",
  "khaen-sound",
  "serde_json",

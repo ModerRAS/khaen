@@ -35,3 +35,7 @@ khaen-rt-check = { path = "../rt-check" }
 # `khaen dev analyze` 复用 khaen-analyze 的库入口（cli::run，与旧 khaen-analyze 逐字一致）；
 # 只读 WAV、只写 JSON，无设备/网络路径；旧 bin 仍是研发工具，不进发布件。
 khaen-analyze = { path = "../analyze" }
+
+# `khaen dev render` 复用 khaen-render 的库入口（cli::run，与旧 khaen-render 逐字一致）；
+# 只做离线 WAV 合成/回读/频段电平，不碰 ALSA、不播放；旧 bin 仍是研发工具，不进发布件。
+khaen-render = { path = "../render" }
