@@ -7,8 +7,9 @@
  *       并把「引擎状态」和「设备通道/速率」显示出来——不能只弹一个 toast 就算切换成功。
  * 诊断：GET /api/coeff（控制面 op，只读）原样下载，标「调试用途」。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import RefreshButton from '@/components/RefreshButton.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
@@ -39,6 +40,7 @@ import { ensureMeta, metaCapabilityReason, metaOpState, metaState, refreshMeta }
 import { controlErrorMessage, type RunMode } from '@/api/control'
 
 const { t } = useI18n({ useScope: 'global' })
+const route = useRoute()
 const client = apiClient
 const api = createSystemApi(client)
 
@@ -328,10 +330,33 @@ async function downloadDiagnostics(): Promise<void> {
   }
 }
 
+/**
+ * T439：改密卡片（#system-password）在「高级」折叠 details 里。只把 hash 改成 #system-password 不会展开 details，
+ * 用户从菜单点「修改密码」会落在折叠的卡片上（看起来点了没反应）。路由 hash 到位、或 AppShell 广播打开事件时：
+ * 展开 details 并在 nextTick 后把卡片滚进视口（只展开这一个卡片，不改其它布局）。
+ */
+const advancedDetails = ref<HTMLDetailsElement | null>(null)
+const PASSWORD_REVEAL_EVENT = 'khaen:open-password-card'
+function revealPasswordCard(): void {
+  if (route.hash !== '#system-password') return
+  if (advancedDetails.value !== null) advancedDetails.value.open = true
+  void nextTick(() => {
+    document.getElementById('system-password')?.scrollIntoView({ block: 'start' })
+  })
+}
+watch(() => route.hash, () => {
+  revealPasswordCard()
+})
+
 onMounted(() => {
   // 能力快照通常已由 AppShell 预热；直接深链进入 /system 时这里保证也有数据（B2 门禁要用）。
   void ensureMeta()
   void reload()
+  window.addEventListener(PASSWORD_REVEAL_EVENT, revealPasswordCard)
+  revealPasswordCard()
+})
+onBeforeUnmount(() => {
+  window.removeEventListener(PASSWORD_REVEAL_EVENT, revealPasswordCard)
 })
 </script>
 
@@ -502,7 +527,7 @@ onMounted(() => {
     </section>
 
     <section class="k-card advanced">
-      <details>
+      <details ref="advancedDetails">
         <summary>{{ t('sysV2.advanced') }}</summary>
         <PasswordChangeCard @changed="onPasswordChanged" />
       </details>

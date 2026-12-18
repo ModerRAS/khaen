@@ -7,7 +7,7 @@
  * - 内容区最大 1440px 居中，左右 24px。
  * - 全部导航项均已落地（无灰显/占位项）；页面能力差异由各页面按 /api/meta 自行如实标注。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
@@ -159,10 +159,16 @@ async function signOut(): Promise<void> {
   }
 }
 
-/** 打开系统页的「修改密码」卡片（用户菜单里的 system:password 命令）。 */
-function gotoPassword(): void {
+/**
+ * 打开系统页的「修改密码」卡片（用户菜单里的 system:password 命令）。
+ * T439：卡片在系统页「高级」折叠 <details> 里——只改 hash 浏览器不会展开它，重复点同一个 hash 也不会触发路由变化；
+ * 所以路由到位后再广播窗口事件，由 SystemView 负责展开 details 并滚到卡片（真展开逻辑只在那里）。
+ */
+async function gotoPassword(): Promise<void> {
   drawerOpen.value = false
-  void router.push({ name: 'system', hash: '#system-password' })
+  await router.push({ name: 'system', hash: '#system-password' })
+  await nextTick()
+  window.dispatchEvent(new Event('khaen:open-password-card'))
 }
 
 /**
@@ -387,6 +393,21 @@ async function discardAll(): Promise<void> {
                   <span>{{ t('theme.light') }}</span>
                 </span>
               </el-dropdown-item>
+              <!-- T439: menuCommands already dispatches locale:* and system:password, but these entries were missing here.
+                   Locale items check the active locale; change-password jumps to /system#system-password. -->
+              <el-dropdown-item command="locale:zh-CN" divided>
+                <span class="menu-line">
+                  <el-icon v-if="locale === 'zh-CN'"><Check /></el-icon>
+                  <span>{{ t('locale.zhCN') }}</span>
+                </span>
+              </el-dropdown-item>
+              <el-dropdown-item command="locale:en-US">
+                <span class="menu-line">
+                  <el-icon v-if="locale === 'en-US'"><Check /></el-icon>
+                  <span>{{ t('locale.enUS') }}</span>
+                </span>
+              </el-dropdown-item>
+              <el-dropdown-item command="system:password" divided>{{ t('topbar.changePassword') }}</el-dropdown-item>
               <el-dropdown-item command="auth:logout" divided>{{ t('topbar.logout') }}</el-dropdown-item>
             </el-dropdown-menu>
           </template>

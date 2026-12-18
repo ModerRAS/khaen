@@ -254,7 +254,7 @@ test('login: 表单登录一步到位 + 会话自述一致 + 登录页语言切�
   await page.goto(BASE_URL + '/login', { waitUntil: 'domcontentloaded' })
   await page.waitForSelector('.login-card__form', { timeout: 15_000 })
 
-  // T438：登录页是壳层唯一的语言切换入口（.login-card__locale；登录后用户菜单只有主题/退出）。
+  // T438/T439：未登录时语言切换在登录页（.login-card__locale）；登录后用户菜单也补齐 locale:zh-CN / locale:en-US（T439）。
   // 必须真的切到英文、写入 localStorage / <html lang>，整页刷新后仍保持英文，再切回中文登录。
   const localeButton = page.locator('.login-card__locale').first()
   const readLocale = async (): Promise<Record<string, unknown>> => ({
@@ -460,7 +460,7 @@ test('inventory: 逐页清点可交互控件（含禁用与原因）', async ({ 
 // ---------------------------------------------------------------------------
 // 4. 壳层：侧栏 11 项逐个点开 / 主题 / 折叠 / 语言 / 刷新
 // ---------------------------------------------------------------------------
-test('shell: 侧栏 11 项逐个点击导航 + 主题/折叠/刷新（只读；语言在登录页）', async ({ browser }) => {
+test('shell: 侧栏 11 项逐个点击导航 + 主题/折叠/刷新/语言/改密入口（只读）', async ({ browser }) => {
   const page = await newLoggedInPage(browser)
   const api = watchApi(page)
   const errors = watchErrors(page)
@@ -593,9 +593,12 @@ test('shell: 侧栏 11 项逐个点击导航 + 主题/折叠/刷新（只读；�
   expect(th.afterQuickToggleBack?.stored).toBe(th.afterQuickToggleBack?.mode)
   expect(theme.menuButtonCount, '侧栏必须有用户菜单按钮').toBe(1)
   const menuText = ((theme.menuItems as string[]) ?? []).join(' | ')
-  expect(menuText, '用户菜单必须列出三条主题命令与退出登录').toContain('跟随系统')
+  expect(menuText, '用户菜单必须列出三条主题命令、两种语言、修改密码与退出登录').toContain('跟随系统')
   expect(menuText).toContain('深色')
   expect(menuText).toContain('浅色')
+  expect(menuText, 'T439：登录后用户菜单必须补上「简体中文」语言入口').toContain('简体中文')
+  expect(menuText, 'T439：登录后用户菜单必须补上 English 语言入口').toContain('English')
+  expect(menuText, 'T439：用户菜单必须补上「修改密码」入口（menuCommands 已有 system:password 分发）').toContain('修改密码')
   expect(menuText).toContain('退出登录')
   expect(th.afterMenuSystem?.mode, '菜单「跟随系统」必须把 data-theme-mode 设为 system').toBe('system')
   expect(th.afterMenuSystem?.stored).toBe('system')
@@ -645,9 +648,94 @@ test('shell: 侧栏 11 项逐个点击导航 + 主题/折叠/刷新（只读；�
   expect((rf.apiStatusCalls ?? []).every((status) => status === 200), '刷新触发的 /api/status 必须全为 200').toBe(true)
   expect(rf.statusDotCount ?? 0, '刷新后侧栏状态点仍必须渲染').toBeGreaterThan(0)
   expect(rf.disabledAfter, '刷新完成后按钮必须恢复可用').toBe(false)
+
+  // (d) T439：登录后的用户菜单补齐语言切换（locale:zh-CN / locale:en-US）。切 English 必须让壳层文案立即变英文
+  // 并写 localStorage / <html lang>；再切回简体中文恢复。用结构选择器打开菜单，因为按钮 aria 本身会随语言变。
+  const dropdownBtn = page.locator('.app-sidebar .sidebar-footer .el-dropdown button').first()
+  const readShellLocale = async (): Promise<Record<string, unknown>> => ({
+    htmlLang: await page.evaluate(() => document.documentElement.lang).catch(() => null),
+    stored: await page.evaluate(() => localStorage.getItem('khaen.locale')).catch(() => null),
+    navLabels: await page.locator('.app-sidebar .nav-item__label').allInnerTexts().catch(() => [] as string[]),
+    userMenuAria: (await page.locator('.app-sidebar .sidebar-footer .el-dropdown button').first().getAttribute('aria-label').catch(() => '')) ?? ''
+  })
+  const chooseDropdown = async (label: string): Promise<void> => {
+    await dropdownBtn.click()
+    await page.waitForTimeout(300)
+    const item = page.locator('.el-dropdown-menu__item:visible').filter({ hasText: label }).first()
+    await item.waitFor({ state: 'visible', timeout: 5000 })
+    await item.click()
+    await page.waitForTimeout(550)
+  }
+  const menuLocale: Record<string, unknown> = { before: await readShellLocale() }
+  await chooseDropdown('English')
+  menuLocale.afterEn = await readShellLocale()
+  await shot(page, 'shell-locale-en')
+  await chooseDropdown('简体中文')
+  menuLocale.afterZh = await readShellLocale()
+  const ml = menuLocale as Record<string, Record<string, unknown>>
+  const beforeNav = (ml.before?.navLabels as string[] | undefined) ?? []
+  const enNav = (ml.afterEn?.navLabels as string[] | undefined) ?? []
+  const zhNav = (ml.afterZh?.navLabels as string[] | undefined) ?? []
+  expect(ml.before?.htmlLang, '初始壳层语言应为 zh-CN').toBe('zh-CN')
+  expect(ml.before?.stored, '全新会话不应预置 localStorage[khaen.locale]').toBe(null)
+  expect(beforeNav.length, '初始侧栏 11 个导航标签应渲染').toBe(NAV.length)
+  expect(beforeNav[0], '初始侧栏首项应为中文「概览」').toBe('概览')
+  expect(ml.before?.userMenuAria, '初始用户菜单按钮 aria 应为「用户菜单」').toBe('用户菜单')
+  expect(ml.afterEn?.htmlLang, '菜单选 English 后 <html lang> 必须立即变为 en-US').toBe('en-US')
+  expect(ml.afterEn?.stored, '菜单选 English 后必须写 localStorage[khaen.locale]=en-US').toBe('en-US')
+  expect(enNav.length, '切英文后侧栏 11 个导航标签仍应渲染').toBe(NAV.length)
+  expect(enNav[0], '切英文后侧栏首项应变成 Overview（壳层文案立即切换）').toBe('Overview')
+  expect(enNav.join('|'), '切英文后导航文案必须整体变英文（含 Calibration/Logs）').toMatch(/Calibration.*Logs/)
+  expect(ml.afterEn?.userMenuAria, '切英文后用户菜单按钮 aria 必须同步为 User menu').toBe('User menu')
+  expect(ml.afterZh?.htmlLang, '菜单选简体中文后 <html lang> 必须回到 zh-CN').toBe('zh-CN')
+  expect(ml.afterZh?.stored).toBe('zh-CN')
+  expect(zhNav.length).toBe(NAV.length)
+  expect(zhNav[0], '切回中文后侧栏首项应是「概览」').toBe('概览')
+  expect(ml.afterZh?.userMenuAria).toBe('用户菜单')
+
+  // (e) T439：菜单「修改密码」（system:password）必须跳到 /system#system-password 并且**真的看得到改密卡片**。
+  // card 在系统页 <details> 高级区里；若只改 hash 不展开，用户会以为点了没反应。只看不填、不发 POST。
+  await dropdownBtn.click()
+  await page.waitForTimeout(300)
+  const pwdItems = await page.locator('.el-dropdown-menu__item:visible').allInnerTexts().catch(() => [] as string[])
+  const pwdItem = page.locator('.el-dropdown-menu__item:visible').filter({ hasText: '修改密码' }).first()
+  const passwordNav: Record<string, unknown> = {
+    menuItemVisible: await pwdItem.isVisible().catch(() => false),
+    menuItems: pwdItems.map((text) => text.replace(/\s+/g, ' ').trim())
+  }
+  if (passwordNav.menuItemVisible === true) {
+    await pwdItem.click()
+    await page.waitForTimeout(1000)
+    const pwdCard = page.locator('#system-password').first()
+    passwordNav.path = new URL(page.url()).pathname
+    passwordNav.hash = new URL(page.url()).hash
+    passwordNav.detailsOpen = await pwdCard
+      .evaluate((element) => {
+        const details = element.closest('details')
+        return details === null ? null : (details as HTMLDetailsElement).open
+      })
+      .catch(() => null)
+    passwordNav.cardVisible = await pwdCard.isVisible().catch(() => false)
+    passwordNav.cardText = (await pwdCard.innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 400)
+    passwordNav.inViewport = await pwdCard
+      .evaluate((element) => {
+        const rect = element.getBoundingClientRect()
+        return rect.top >= 0 && rect.top < window.innerHeight && rect.height > 20
+      })
+      .catch(() => false)
+    await shot(page, 'shell-password-nav')
+  }
+  expect(passwordNav.menuItemVisible, '用户菜单必须列出「修改密码」入口').toBe(true)
+  expect(passwordNav.path, '点「修改密码」必须路由到 /system').toBe('/system')
+  expect(passwordNav.hash, '必须落到 #system-password 锚点').toBe('#system-password')
+  expect(passwordNav.detailsOpen, '改密卡片所在的「高级」折叠 details 必须自动展开（否则卡片被藏起来 = 点了没反应）').toBe(true)
+  expect(passwordNav.cardVisible, '路由后 #system-password 改密卡片必须真的可见').toBe(true)
+  expect(String(passwordNav.cardText ?? ''), '可见卡片必须含修改密码表单正文').toMatch(/修改密码|当前密码|旧密码|新密码/)
+  expect(passwordNav.inViewport, '路由后改密卡片必须滚入视口').toBe(true)
+
   const writes = api.filter((entry) => WRITE_METHODS.has(entry.method)).map((entry) => entry.method + ' ' + entry.path)
-  expect(writes, '壳层只读巡检（导航/折叠/主题/刷新）全程不得发出写请求').toEqual([])
-  writeResult('shell-controls', { collapse, theme, refresh, writes })
+  expect(writes, '壳层只读巡检（导航/折叠/主题/刷新/语言/改密入口）全程不得发出写请求').toEqual([])
+  writeResult('shell-controls', { collapse, theme, refresh, menuLocale, passwordNav, writes })
 
   await shot(page, 'shell-ends')
   expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])

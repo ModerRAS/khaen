@@ -21,6 +21,8 @@ const SHELL_SOURCE = readFileSync(resolve(HERE, '..', 'src', 'components', 'AppS
  *  1. dispatchMenuCommand('auth:logout' | 'logout') 确实调用退出逻辑（点击 = 调退出）；
  *  2. 模板里每个 el-dropdown-item 的 command 都是分发器认得的值（命令名漂移立刻失败）；
  *  3. AppShell 真的把菜单事件接到了分发器上（不是留着旧 handler）。
+ *  4. T439：分发器支持的每类用户菜单命令（主题 / 语言 / 修改密码 / 退出登录）都必须真有入口；
+ *     menuCommands 能分发但模板漏渲染 = 功能不可达，用户找不到。
  */
 
 interface Recorder {
@@ -96,6 +98,23 @@ test('every dropdown command in the shell template is handled by the dispatcher'
     assert.notEqual(result, 'ignored', 'menu command "' + command + '" has no handler (silent dead button)')
     assert.equal(recorder.events.length, 1, 'menu command "' + command + '" must trigger exactly one action')
   }
+})
+
+test('the user menu exposes all handled command families: theme, locale, password and logout', () => {
+  const commands = menuCommandsInTemplate(SHELL_SOURCE)
+  const expected = [
+    'theme:system',
+    'theme:dark',
+    'theme:light',
+    'locale:zh-CN',
+    'locale:en-US',
+    'system:password',
+    'auth:logout'
+  ]
+  for (const command of expected) {
+    assert.ok(commands.includes(command), 'user menu must expose ' + command + ', got: ' + commands.join(', '))
+  }
+  assert.equal(commands.length, expected.length, 'each handled menu command must appear exactly once: ' + commands.join(', '))
 })
 
 test('AppShell routes its dropdown event through dispatchMenuCommand', () => {
