@@ -749,7 +749,7 @@ test('shell: 侧栏 11 项逐个点击导航 + 主题/折叠/刷新/语言/改�
 // 4b. 移动端抽屉（T440）：此前所有真 daemon 审计都在 1440 桌面视口，<768 的头部「打开导航」按钮、
 //     抽屉、遮罩、Escape、导航后自动收起在真浏览器里从未被点过（acceptance 手机用例只验布局/触控尺寸）。
 // ---------------------------------------------------------------------------
-test('mobile-drawer: 390×844 抽屉打开 → 遮罩/Esc 关闭 + 抽屉内导航后自动收起（只读）', async ({ browser }) => {
+test('mobile-drawer: 390×844 抽屉打开/关闭 + footer 三按钮真实点击 + 导航后自动收起（只读）', async ({ browser }) => {
   const page = await newLoggedInPage(browser, { width: 390, height: 844 })
   const api = watchApi(page)
   const errors = watchErrors(page)
@@ -854,6 +854,100 @@ test('mobile-drawer: 390×844 抽屉打开 → 遮罩/Esc 关闭 + 抽屉内导�
       record.afterNavClick = await readDrawerState()
       record.formatHeading = (await page.locator('.app-main').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 200)
       await shot(page, 'mobile-drawer-after-nav')
+      // T441：T440 只验证了 footer 三按钮在视口里可见；本轮在移动抽屉打开态下真的逐个点击：
+      // 主题（亮→暗→亮）、刷新（新发 GET /api/status 200）、用户菜单（切 English → Change password）。
+      const afterNavState = record.afterNavClick as DrawerState
+      if (afterNavState.menuButtonCount === 1) {
+        await menuButton.click()
+        await page.waitForTimeout(500)
+        record.drawerReopenedForFooter = await readDrawerState()
+        const readTheme = async (): Promise<Record<string, unknown>> =>
+          page.evaluate(() => ({
+            theme: document.documentElement.getAttribute('data-theme'),
+            mode: document.documentElement.getAttribute('data-theme-mode'),
+            darkClass: document.documentElement.classList.contains('dark'),
+            stored: localStorage.getItem('khaen.theme')
+          })).catch(() => ({ theme: null, mode: null, darkClass: null, stored: null }))
+        const footerThemeBtn = page.locator('.app-sidebar .sidebar-footer button[aria-label="切换深浅色"]').first()
+        record.footerThemeBefore = await readTheme()
+        await footerThemeBtn.click()
+        await page.waitForTimeout(400)
+        record.footerThemeAfter = await readTheme()
+        await footerThemeBtn.click()
+        await page.waitForTimeout(400)
+        record.footerThemeRestored = await readTheme()
+
+        const footerRefreshBtn = page.locator('.app-sidebar .sidebar-footer button[aria-label="刷新"]').first()
+        const statusBefore = api.filter((entry) => entry.method === 'GET' && entry.path === '/api/status').length
+        const waitStatus = page
+          .waitForResponse((response) => {
+            try {
+              return response.request().method() === 'GET' && new URL(response.url()).pathname === '/api/status'
+            } catch {
+              return false
+            }
+          }, { timeout: 15_000 })
+          .catch(() => null)
+        await footerRefreshBtn.click()
+        const footerStatusResponse = await waitStatus
+        await page.waitForTimeout(600)
+        record.footerRefresh = {
+          status: footerStatusResponse?.status() ?? null,
+          apiStatusCalls: api.filter((entry) => entry.method === 'GET' && entry.path === '/api/status').slice(statusBefore).map((entry) => entry.status),
+          drawerStillOpen: (await readDrawerState()).drawerOpen
+        }
+        await shot(page, 'mobile-drawer-footer-actions')
+
+        const drawerMenuBtn = page.locator('.app-sidebar .sidebar-footer .el-dropdown button').first()
+        await drawerMenuBtn.click()
+        await page.waitForTimeout(300)
+        record.footerMenuItems = (await page.locator('.el-dropdown-menu__item:visible').allInnerTexts().catch(() => [] as string[])).map((text) => text.replace(/\s+/g, ' ').trim())
+        const mobileEn = page.locator('.el-dropdown-menu__item:visible').filter({ hasText: 'English' }).first()
+        await mobileEn.waitFor({ state: 'visible', timeout: 5000 })
+        await mobileEn.click()
+        await page.waitForTimeout(550)
+        record.afterMobileLocaleEn = {
+          after: await readDrawerState(),
+          htmlLang: await page.evaluate(() => document.documentElement.lang).catch(() => null),
+          stored: await page.evaluate(() => localStorage.getItem('khaen.locale')).catch(() => null),
+          navLabels: await page.locator('.app-sidebar .nav-item__label').allInnerTexts().catch(() => [] as string[]),
+          userMenuAria: (await page.locator('.app-sidebar .sidebar-footer .el-dropdown button').first().getAttribute('aria-label').catch(() => '')) ?? ''
+        }
+        await shot(page, 'mobile-drawer-locale-en')
+
+        await drawerMenuBtn.click()
+        await page.waitForTimeout(300)
+        const mobilePwdItem = page.locator('.el-dropdown-menu__item:visible').filter({ hasText: 'Change password' }).first()
+        record.mobilePwdItemVisible = await mobilePwdItem.isVisible().catch(() => false)
+        if (record.mobilePwdItemVisible === true) {
+          await mobilePwdItem.click()
+          await page.waitForTimeout(1000)
+        }
+        const mobilePwdCard = page.locator('#system-password').first()
+        const mobilePwdState = await readDrawerState()
+        record.afterMobilePasswordNav = {
+          drawerOpen: mobilePwdState.drawerOpen,
+          sidebarCount: mobilePwdState.sidebarCount,
+          backdropCount: mobilePwdState.backdropCount,
+          path: new URL(page.url()).pathname,
+          hash: new URL(page.url()).hash,
+          detailsOpen: await mobilePwdCard
+            .evaluate((element) => {
+              const details = element.closest('details')
+              return details === null ? null : (details as HTMLDetailsElement).open
+            })
+            .catch(() => null),
+          cardVisible: await mobilePwdCard.isVisible().catch(() => false),
+          inViewport: await mobilePwdCard
+            .evaluate((element) => {
+              const rect = element.getBoundingClientRect()
+              return rect.top >= 0 && rect.top < window.innerHeight && rect.height > 20
+            })
+            .catch(() => false),
+          cardText: (await mobilePwdCard.innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 300)
+        }
+        await shot(page, 'mobile-drawer-password')
+      }
     }
   }
   const writes = api.filter((entry) => WRITE_METHODS.has(entry.method)).map((entry) => entry.method + ' ' + entry.path)
@@ -905,7 +999,40 @@ test('mobile-drawer: 390×844 抽屉打开 → 遮罩/Esc 关闭 + 抽屉内导�
   expect(afterNav?.backdropCount).toBe(0)
   expect(afterNav?.url, '点抽屉里的「音频格式」必须路由到 /format').toBe('/format')
   expect(String(record.formatHeading ?? ''), '导航后主内容区必须真的渲染音频格式页').toContain('音频格式')
-  expect(writes, '移动抽屉只读巡检（打开/遮罩/Esc/导航）全程不得发出写请求').toEqual([])
+  expect((record.drawerReopenedForFooter as DrawerState | undefined)?.drawerOpen, '点完抽屉导航后必须能再次打开抽屉点 footer').toBe(true)
+  const footerThemeBefore = record.footerThemeBefore as Record<string, unknown> | undefined
+  const footerThemeAfter = record.footerThemeAfter as Record<string, unknown> | undefined
+  const footerThemeRestored = record.footerThemeRestored as Record<string, unknown> | undefined
+  expect(['light', 'dark']).toContain(footerThemeBefore?.theme)
+  expect(footerThemeAfter?.theme, '移动抽屉 footer「切换深浅色」必须真的翻转主题').not.toBe(footerThemeBefore?.theme)
+  expect(footerThemeAfter?.darkClass).toBe(footerThemeAfter?.theme === 'dark')
+  expect(footerThemeAfter?.stored).toBe(footerThemeAfter?.mode)
+  expect(footerThemeRestored?.theme, '再点一次 footer 主题按钮必须恢复初始解析主题').toBe(footerThemeBefore?.theme)
+  const footerRefresh = record.footerRefresh as { status?: number | null; apiStatusCalls?: number[]; drawerStillOpen?: boolean | null } | undefined
+  expect(footerRefresh?.status, '移动抽屉 footer「刷新」必须真的发出 GET /api/status 并 200').toBe(200)
+  expect((footerRefresh?.apiStatusCalls ?? []).length).toBeGreaterThan(0)
+  expect((footerRefresh?.apiStatusCalls ?? []).every((status) => status === 200)).toBe(true)
+  expect(footerRefresh?.drawerStillOpen, '点 footer 刷新后抽屉应保持打开（不能莫名其妙收起）').toBe(true)
+  const footerMenuItems = (record.footerMenuItems as string[] | undefined) ?? []
+  expect(footerMenuItems.join(' | '), '移动抽屉 footer 用户菜单必须列出全部 7 项（含语言/修改密码）').toMatch(/跟随系统.*深色.*浅色.*简体中文.*English.*修改密码.*退出登录/)
+  const mobileLocale = record.afterMobileLocaleEn as { after?: DrawerState; htmlLang?: string | null; stored?: string | null; navLabels?: string[]; userMenuAria?: string } | undefined
+  expect(mobileLocale?.after?.drawerOpen, '移动抽屉菜单切 English 后抽屉应保持打开，让用户看到即时翻译').toBe(true)
+  expect(mobileLocale?.htmlLang, '移动端切 English 后 <html lang> 必须为 en-US').toBe('en-US')
+  expect(mobileLocale?.stored).toBe('en-US')
+  expect((mobileLocale?.navLabels ?? []).length).toBe(NAV.length)
+  expect((mobileLocale?.navLabels ?? [])[0], '移动端切 English 后抽屉导航首项应变为 Overview').toBe('Overview')
+  expect(mobileLocale?.userMenuAria).toBe('User menu')
+  const mobilePassword = record.afterMobilePasswordNav as { drawerOpen?: boolean | null; sidebarCount?: number; backdropCount?: number; path?: string; hash?: string; detailsOpen?: boolean | null; cardVisible?: boolean; inViewport?: boolean; cardText?: string } | undefined
+  expect(record.mobilePwdItemVisible, 'English 用户菜单必须出现 Change password 可点项').toBe(true)
+  expect(mobilePassword?.path, '移动端点「修改密码」必须路由到 /system').toBe('/system')
+  expect(mobilePassword?.hash, '移动端改密必须落到 #system-password').toBe('#system-password')
+  expect(mobilePassword?.drawerOpen, '点「修改密码」后移动抽屉必须自动收起').toBe(false)
+  expect(mobilePassword?.sidebarCount).toBe(0)
+  expect(mobilePassword?.detailsOpen, '移动端跳到改密 hash 后所在 details 必须自动展开').toBe(true)
+  expect(mobilePassword?.cardVisible, '移动端 #system-password 改密卡片必须真的可见').toBe(true)
+  expect(mobilePassword?.inViewport, '移动端改密卡片必须滚入 390×844 视口').toBe(true)
+  expect(String(mobilePassword?.cardText ?? ''), '移动端可见改密卡片正文必须是英文 Change password 表单').toMatch(/Change password|current password|new password/i)
+  expect(writes, '移动抽屉只读巡检（打开/遮罩/Esc/导航/footer 主题/刷新/语言/改密入口）全程不得发出写请求').toEqual([])
   expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
   expect(errors.consoleErrors, 'console.error 必须为 0').toEqual([])
 })
