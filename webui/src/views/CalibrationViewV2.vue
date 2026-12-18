@@ -225,28 +225,49 @@ function jobErrorInfo(job: CalibrationJob | null): CalibrationErrorInfo | null {
 
 async function startMeasure(): Promise<void> {
   localMeasureError.value = null
-  const check = measureCheck.value
-  if (!check.ok) {
-    localMeasureError.value = t(check.reasonKey)
-    return
-  }
+  // T452：输入校验统一交给 store（startMeasurement 会在任何守卫之前清掉旧 jobError）；
+  // 服务端/网络失败由 state.measure.jobError 经统一 CalibV3ErrorText 显示「主句 + code · message」，
+  // 这里只在 store 没记录 jobError（本地守卫错误）时兜底，绝不重复显示第二份本地主句。
   const result = await calibV3Controller.startMeasurement()
   if (result.ok) {
     ElMessage.success(t('calibV3.step1.job') + ' ' + result.value.job_id)
     return
   }
-  localMeasureError.value = localGuardText(result.error)
+  if (state.measure.jobError === null) localMeasureError.value = localGuardText(result.error)
 }
 
 async function cancelMeasure(): Promise<void> {
+  localMeasureError.value = null
   const result = await calibV3Controller.cancelMeasurement()
-  if (!result.ok) localMeasureError.value = localGuardText(result.error)
+  if (!result.ok && state.measure.jobError === null) localMeasureError.value = localGuardText(result.error)
 }
 
 function clearMeasure(): void {
   localMeasureError.value = null
   calibV3Controller.clearMeasurement()
 }
+
+/** T452：改测量草稿（通道/授权/目标声压/电平/采样率/探针）后，上一轮创建失败的旧提示不能粘着；
+ *  非活动 job 时连 store.jobError 一起清；活动 job 仍轮询时保留其错误（取消失败仍关乎正在跑的 job）。 */
+watch(
+  () => [
+    state.audible,
+    state.project,
+    state.channelsText,
+    state.levelText,
+    state.sampleRate,
+    state.targetSplEnabled,
+    state.targetSplText,
+    state.subBandEnabled,
+    Object.values(state.channelLevelsText).join('|'),
+    state.probeSecondsText,
+    state.probeRepeatsText
+  ],
+  () => {
+    localMeasureError.value = null
+    if (!measureActive.value) calibV3Controller.clearMeasureError()
+  }
+)
 
 /**
  * 电平草稿保持**字符串**：中间态（"-"、""）原样留在输入框，解析交给 buildMeasureRequest。

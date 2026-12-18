@@ -3125,6 +3125,101 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     }
     record.solveFeedback = solveFeedback
 
+    // T452：第 1 步测量的服务端失败同样只能显示一份统一错误块（主句 + 原始 code·message），
+    // 不能既写 localMeasureError 又保留 jobError；改草稿后旧请求错误必须消失；再次开始测量必须清旧错。
+    const measureFeedback: Record<string, unknown> = {}
+    if (calibCsrf.length > 0) {
+      const baseChannels = ((record.measure as Record<string, unknown> | undefined)?.groupChannels as number[] | undefined) ?? []
+      await goto(page, '/calibration')
+      const t452Step1 = page.locator('.c3-step[data-step="1"]').first()
+      await t452Step1.click()
+      const t452Start = page.locator('.c3-start').first()
+      await t452Start.waitFor({ state: 'visible', timeout: 15_000 })
+      const t452Audible = page.locator('.c3-audible').first()
+      const t452Channels = page.locator('.c3-channels').first()
+      if ((await t452Audible.count()) > 0 && (await t452Channels.count()) > 0) {
+        if (!(await t452Audible.isChecked().catch(() => false))) await t452Audible.check()
+        await t452Channels.fill(baseChannels.join(','))
+        await expect.poll(async () => t452Start.isDisabled(), { timeout: 15_000 }).toBe(false)
+        measureFeedback.fixture = { channels: baseChannels.join(',') }
+        const measureSnapshot = async (): Promise<Record<string, unknown>> => {
+          await page.waitForTimeout(250)
+          const rawBlocks = await page.evaluate(() => Array.from(document.querySelectorAll('.c3-panel .c3-error[role="alert"]')).map((node) => {
+            const el = node as HTMLElement
+            return {
+              tag: el.tagName,
+              text: (el.innerText ?? '').replace(/\s+/g, ' ').trim().slice(0, 600),
+              hasMeasureError: Boolean(el.querySelector('[data-testid="measure-error"]')),
+              hasMeasureJobError: Boolean(el.querySelector('[data-testid="measure-job-error"]')),
+              hasSolveError: Boolean(el.querySelector('[data-testid="solve-error"]'))
+            }
+          }))
+          const local = rawBlocks.filter((entry) => entry.tag === 'P' && !entry.hasMeasureError && !entry.hasMeasureJobError && !entry.hasSolveError)
+          const topMeasure = rawBlocks.filter((entry) => entry.hasMeasureError)
+          return {
+            errorBlocks: rawBlocks.length,
+            blocks: rawBlocks,
+            localErrorVisible: local.length > 0,
+            localErrorText: local.map((entry) => entry.text).join(' '),
+            measureErrorVisible: await page.locator('[data-testid="measure-error"]').isVisible().catch(() => false),
+            measureErrorText: (await page.locator('[data-testid="measure-error"]').allInnerTexts().catch(() => [] as string[])).join(' ').replace(/\s+/g, ' ').trim().slice(0, 800),
+            topMeasureBlocks: topMeasure.length,
+            startDisabled: await t452Start.isDisabled().catch(() => null),
+            pageHasSwitchBusy: ((await page.locator('.app-content').first().innerText().catch(() => '')) ?? '').includes('switch_busy')
+          }
+        }
+        let injectFirst = true
+        let t452PostCount = 0
+        const t452Body = JSON.stringify({ error: { code: 'switch_busy', message: 'another calibration job is active: job-t452-fixture; wait for it to finish or cancel it', details: { active_job_id: 'job-t452-fixture' } } })
+        const t452Handler = async (route: any, request: any): Promise<void> => {
+          if (request.method() !== 'POST' || new URL(request.url()).pathname !== '/api/calibration/jobs') { await route.continue(); return }
+          t452PostCount += 1
+          if (injectFirst) { injectFirst = false; await route.fulfill({ status: 409, contentType: 'application/json', body: t452Body }) } else { await route.continue() }
+        }
+        await page.route('**/api/calibration/jobs', t452Handler)
+        try {
+          measureFeedback.before = await measureSnapshot()
+          const reqP = page.waitForRequest((r) => r.method() === 'POST' && new URL(r.url()).pathname === '/api/calibration/jobs', { timeout: 10_000 })
+          const respP = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/calibration/jobs', { timeout: 10_000 })
+          await t452Start.click()
+          const req = await reqP
+          const resp = await respP
+          const headers = await req.allHeaders().catch(() => ({} as Record<string, string>))
+          measureFeedback.request = { method: req.method(), path: new URL(req.url()).pathname, csrf: Boolean(headers['x-khaen-csrf']), body: req.postData() ?? '' }
+          measureFeedback.response = { status: resp.status() }
+          await expect(page.locator('[data-testid="measure-error"]')).toBeVisible({ timeout: 5_000 })
+          await shot(page, 'calib-step1-t452-start-409-error')
+          measureFeedback.afterServerError = await measureSnapshot()
+          await t452Audible.uncheck()
+          await page.waitForTimeout(250)
+          measureFeedback.afterDraftEdit = await measureSnapshot()
+          await shot(page, 'calib-step1-t452-after-draft-edit')
+          await t452Audible.check()
+          await expect.poll(async () => t452Start.isDisabled(), { timeout: 10_000 }).toBe(false)
+          const retryReqP = page.waitForRequest((r) => r.method() === 'POST' && new URL(r.url()).pathname === '/api/calibration/jobs', { timeout: 10_000 })
+          const retryRespP = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/calibration/jobs', { timeout: 10_000 })
+          await t452Start.click()
+          const retryReq = await retryReqP
+          const retryResp = await retryRespP
+          const retryHeaders = await retryReq.allHeaders().catch(() => ({} as Record<string, string>))
+          let retryBody: Record<string, unknown> = {}
+          try { retryBody = (await retryResp.json()) as Record<string, unknown> } catch { retryBody = {} }
+          measureFeedback.retryRequest = { method: retryReq.method(), path: new URL(retryReq.url()).pathname, csrf: Boolean(retryHeaders['x-khaen-csrf']), body: retryReq.postData() ?? '' }
+          measureFeedback.retry = { status: retryResp.status(), jobId: String(retryBody.job_id ?? '') }
+          await page.waitForTimeout(1800)
+          measureFeedback.afterRetry = await measureSnapshot()
+          measureFeedback.afterRetryJobText = ((await page.locator('.c3-progress').first().innerText().catch(() => '')) ?? '').replace(/\s+/g, ' ').trim().slice(0, 500)
+          await shot(page, 'calib-step1-t452-after-retry')
+          const clearBtn = page.locator('.c3-clear').first()
+          if ((await clearBtn.count()) > 0) { await clearBtn.click(); await page.waitForTimeout(300); measureFeedback.afterClear = await measureSnapshot() }
+        } finally {
+          await page.unroute('**/api/calibration/jobs', t452Handler)
+        }
+        measureFeedback.postCount = t452PostCount
+      }
+    }
+    record.measureFeedback = measureFeedback
+
 
   writeResult('calibration', record)
   expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
@@ -3704,6 +3799,36 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     expect(sfRec.afterSwitch?.postCount, 'T450：换曲线只改本地选择，不应自动再发求解 POST').toBe(sfRec.afterSwitch?.postBeforeSwitch)
     expect(sfRec.cleanup?.statuses, 'T450 清理：两条 fixture 曲线 API 删除必须均 204').toEqual({ a: 204, b: 204 })
     expect(sfRec.cleanup?.afterReloadRows, 'T450 清理：重载第 2 步必须 0 行').toBe(0)
+    // T452：第 1 步测量创建 409 失败只显示一份统一错误块；改草稿清旧错；再次开始进入新 job 后旧错消失。
+    const mfRec = (record.measureFeedback ?? {}) as Record<string, any>
+    expect(mfRec.before?.errorBlocks, 'T452：初始第 1 步不应有错误块').toBe(0)
+    expect(mfRec.request?.method, 'T452：点开始测量必须发出 POST').toBe('POST')
+    expect(mfRec.request?.path, 'T452：测量创建 POST 路径必须是 /api/calibration/jobs').toBe('/api/calibration/jobs')
+    expect(mfRec.request?.csrf, 'T452：测量创建 POST 必须带 X-KHAEN-CSRF').toBe(true)
+    expect(String(mfRec.request?.body ?? ''), 'T452：测量创建请求仍必须是真实 single_point_measure 体').toContain('"kind":"single_point_measure"')
+    expect(mfRec.response?.status, 'T452：首次测量创建失败由一次性 409 注入').toBe(409)
+    expect(mfRec.afterServerError?.errorBlocks, 'T452：测量创建 409 只能显示一个错误块（原先本地主句 + jobError 原文重复两遍）').toBe(1)
+    expect(mfRec.afterServerError?.localErrorVisible, 'T452：服务端已记录 jobError 时不得再显示本地主句').toBe(false)
+    expect(mfRec.afterServerError?.measureErrorVisible, 'T452：测量创建失败必须显示统一 measure-error 块').toBe(true)
+    expect(String(mfRec.afterServerError?.measureErrorText ?? ''), 'T452：measure-error 必须显示 daemon 原始 code（switch_busy）').toContain('switch_busy')
+    expect(String(mfRec.afterServerError?.measureErrorText ?? ''), 'T452：measure-error 必须显示 daemon 原始 message（不能只剩泛化主句）').toContain('another calibration job is active: job-t452-fixture')
+    expect(String(mfRec.afterServerError?.measureErrorText ?? ''), 'T452：错误原文必须保持 code · message 一行').toMatch(/switch_busy\s*·\s*another calibration job is active: job-t452-fixture/)
+    expect(mfRec.afterDraftEdit?.errorBlocks, 'T452：改草稿（取消出声授权）后旧的测量创建错误必须立即消失').toBe(0)
+    expect(mfRec.afterDraftEdit?.localErrorVisible, 'T452：改草稿后本地错误也不得残留').toBe(false)
+    expect(mfRec.afterDraftEdit?.measureErrorVisible, 'T452：改草稿后旧 measure-error 必须消失').toBe(false)
+    expect(mfRec.afterDraftEdit?.startDisabled, 'T452：取消出声授权后开始按钮必须禁用').toBe(true)
+    expect(mfRec.retryRequest?.method, 'T452：重试测量创建必须发出 POST').toBe('POST')
+    expect(mfRec.retryRequest?.csrf, 'T452：重试测量创建 POST 必须仍带 X-KHAEN-CSRF').toBe(true)
+    expect(String(mfRec.retryRequest?.body ?? ''), 'T452：重试测量创建仍必须是真实 single_point_measure 请求').toContain('"kind":"single_point_measure"')
+    expect(mfRec.retry?.status, 'T452：重试测量创建必须走真实 daemon 并 202').toBe(202)
+    expect(String(mfRec.retry?.jobId ?? ''), 'T452：重试必须返回 job id').toMatch(/^job-/)
+    expect(mfRec.afterRetry?.topMeasureBlocks, 'T452：再次开始测量进入新 job 后旧 measure-error 顶层块必须为 0').toBe(0)
+    expect(mfRec.afterRetry?.measureErrorVisible, 'T452：重试后旧 409 错误不得继续可见').toBe(false)
+    expect(mfRec.afterRetry?.localErrorVisible, 'T452：重试后本地错误不得残留').toBe(false)
+    expect(mfRec.afterRetry?.pageHasSwitchBusy, 'T452：重试后页面任何位置不得残留旧 switch_busy 文案').toBe(false)
+    expect(mfRec.postCount, 'T452：首次注入 409 + 重试真实 POST，共应发出 2 次 POST').toBe(2)
+    expect(mfRec.afterClear?.errorBlocks, 'T452：点清空测量结果后不得残留错误块').toBe(0)
+    expect(mfRec.afterClear?.measureErrorVisible, 'T452：点清空测量结果后 measure-error 必须消失').toBe(false)
 
 
 })

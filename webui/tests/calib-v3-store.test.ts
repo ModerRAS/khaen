@@ -630,6 +630,58 @@ test('measurement failure keeps daemon code/message and create not_wired is surf
   assert.match(blocked.measure.jobError?.detail ?? '', /not wired/)
 })
 
+test('T452：测量新尝试先清旧 jobError；cancel 失败/重试清旧错且 clearMeasureError 不清 job/报告', async () => {
+  const state = createInitialCalibV3State()
+  state.audible = true
+  state.channelsText = '0,1'
+  const conflict = new ApiError({ status: 409, code: 'switch_busy', message: 'another calibration job is active: job-t452-fixture' })
+  let createCalls = 0
+  let cancelCalls = 0
+  const { controller } = makeController(state, {
+    createMeasureJob: async () => {
+      createCalls += 1
+      if (createCalls === 1) throw conflict
+      return { job_id: 'job-t452', location: null, status: 'queued' }
+    },
+    getJob: async () => ({ schema: 'khaen-calibration-job/v1', job: job({ id: 'job-t452', status: cancelCalls === 0 ? 'running' : 'cancelled', progress: 0.5 }), reasons: {} }),
+    cancelJob: async () => {
+      cancelCalls += 1
+      if (cancelCalls === 1) throw new ApiError({ status: 500, code: 'E_MEASURE_TOOL', message: 'cancel failed: simulated' })
+      return { job_id: 'job-t452', status: 'cancelled' }
+    }
+  })
+  const failed = await controller.startMeasurement()
+  assert.equal(failed.ok, false)
+  assert.equal(state.measure.jobError?.code, 'switch_busy')
+  // 改草稿但仍不合法（清空必填通道）：发起新尝试时 store 必须先清旧 409，不能让它和新守卫错误一起显示。
+  state.channelsText = ''
+  const blocked = await controller.startMeasurement()
+  assert.equal(blocked.ok, false)
+  assert.equal(state.measure.jobError, null, 'T452：被本地守卫拦下的新尝试也必须先清旧 jobError')
+  assert.equal(blocked.ok ? -1 : blocked.error.status, 0, 'T452：本地守卫错误 status=0（由视图本地兜底显示）')
+  // 合法草稿重试成功 → 正在轮询；第一次取消失败写 jobError，第二次取消成功必须清掉上次取消失败。
+  state.channelsText = '0,1'
+  const created = await controller.startMeasurement()
+  assert.equal(created.ok, true)
+  assert.equal(state.measure.jobError, null)
+  const cancelFailed = await controller.cancelMeasurement()
+  assert.equal(cancelFailed.ok, false)
+  assert.equal(state.measure.jobError?.code, 'E_MEASURE_TOOL')
+  assert.match(state.measure.jobError?.detail ?? '', /cancel failed: simulated/)
+  const cancelOk = await controller.cancelMeasurement()
+  assert.equal(cancelOk.ok, true, 'T452：cancel 重试成功（成功前先清掉旧取消失败）')
+  assert.equal(state.measure.jobError, null, 'T452：取消成功不得再残留上次 jobError')
+  assert.equal(state.measure.phase, 'cancelled')
+  assert.equal(state.measure.polling, false)
+  // clearMeasureError 只清请求错误，不动当前 job 事实。
+  const keptJob = state.measure.job
+  state.measure.jobError = { category: 'server', status: 500, code: 'E_MEASURE_TOOL', i18nKey: 'error.calibration.invalidRequest', detail: 'old', retryable: false }
+  controller.clearMeasureError()
+  assert.equal(state.measure.jobError, null)
+  assert.equal(state.measure.job, keptJob, 'T452：clearMeasureError 必须保留当前 job')
+  assert.equal(state.measure.phase, 'cancelled', 'T452：clearMeasureError 不得重置 phase/报告')
+})
+
 /* ------------------------------------------------------ 第 3/4 步求解/应用 */
 
 const CURVE_ID = 'a'.repeat(64)

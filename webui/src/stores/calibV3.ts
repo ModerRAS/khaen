@@ -796,6 +796,8 @@ export interface CalibV3Controller {
   pollOnce(jobId: string): Promise<void>
   stopPolling(): void
   clearMeasurement(): void
+  /** T452：只清测量请求/轮询错误（保留当前 job/报告）；草稿变化且无活动 job 时由视图调用。 */
+  clearMeasureError(): void
   setSolveGroup(groupId: string): void
   setSolveCurve(curveId: string): void
   syncSolveSelection(): void
@@ -1061,6 +1063,9 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   }
 
   async function startMeasurement(): Promise<CalibV3Result<{ job_id: string }>> {
+    // T452：任何一次新尝试都先清上一轮请求错误——包含随后被本地守卫拦下、根本没发请求的路径；
+    // 否则旧的 409/500 原文会和新一次本地校验提示一起留在页面上（或单独残留）。
+    state.measure.jobError = null
     // detail 必须是 i18n 键：本地守卫错误的 status=0，页面拿不到后端 code，只能翻 detail
     // （英文内部说明会被丢掉，用户读到的会是「校准请求不合法」——与事实不符）。
     if (state.measure.starting) return { ok: false, error: localError('measure_start_in_progress', 'calibV3.step1.measureStarting') }
@@ -1068,7 +1073,6 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     const check = buildMeasureRequest({ ...state, subChannels: subGroupChannels(state.groups) })
     if (!check.ok) return { ok: false, error: localError('invalid_measure_inputs', check.reasonKey) }
     state.measure.starting = true
-    state.measure.jobError = null
     state.measure.report = null
     state.measure.reportError = null
     state.measure.reportNote = null
@@ -1088,6 +1092,8 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   }
 
   async function cancelMeasurement(): Promise<CalibV3Result<null>> {
+    // T452：新一次取消尝试先清旧错误；若仍无活动 job 或取消失败，本地/服务端各自重新给出当前失败。
+    state.measure.jobError = null
     const jobId = pollingJobId ?? state.measure.job?.id ?? null
     if (jobId === null || state.measure.cancelling) {
       return { ok: false, error: localError('no_active_job', 'calibV3.step1.measureNothingToCancel') }
@@ -1118,6 +1124,11 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
       starting: false,
       cancelling: false
     }
+  }
+
+  /** T452：只清测量的请求/轮询错误，不动当前 job、进度与报告（草稿变化且无活动 job 时用）。 */
+  function clearMeasureError(): void {
+    state.measure.jobError = null
   }
 
 
@@ -1640,6 +1651,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     pollOnce,
     stopPolling,
     clearMeasurement,
+    clearMeasureError,
     setSolveGroup,
     setSolveCurve,
     syncSolveSelection,
