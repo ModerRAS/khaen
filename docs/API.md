@@ -319,7 +319,7 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
 | GET | `/api/calibration/target-curves` | `?project=&layout=&group=&include_superseded=&limit=&offset=` | 200 `{ok, schema:"khaen-calibration-target-curves/v1", project, total, limit, offset, curves:[...摘要...], reasons}` |
 | GET | `/api/calibration/target-curves/{id}` | `?project=` | 200 单条曲线（含 `layout_current`/`layout_matches_current`/`group_channels`）；不存在 404 `E_TARGET_CURVE_NOT_FOUND`；文件与 id 不符 500 `E_TARGET_CURVE_STORE` |
 | PUT | `/api/calibration/target-curves/{id}` | body 同 POST | 200 新版本（新 id + `superseded_from`）；旧条目写 `superseded_by`；已 superseded 再 PUT 409 `E_TARGET_CURVE_IN_USE` |
-| DELETE | `/api/calibration/target-curves/{id}` | `?project=` | 204；被别的曲线引用 409 `E_TARGET_CURVE_IN_USE`（details.referenced_by） |
+| DELETE | `/api/calibration/target-curves/{id}` | `?project=` | 204；被 `base_id` 引用 409 `E_TARGET_CURVE_IN_USE`（details.referenced_by）；删除当前版本时先把版本链里的直接前驱清空 `superseded_by` 提升回当前（`updated_at` 更新），再删当前版本；删除仍有旧版本指向它的被取代历史版本 409 |
 
 - **wizard/state 第 2 步（`layout_channels`）**：`/api/channels` 已实现，daemon 不再固定返回 `not_available`/`task=M4`。daemon 按 `/api/status` 的 `format.channels` 判定：可读（非 null、>0）→ `passed`（只读步骤；reason 说明实时映射看 `/api/channels`、编辑用「方案与声道」页）；不可读 → `blocked` + 真实 reason（fail-closed）。
 

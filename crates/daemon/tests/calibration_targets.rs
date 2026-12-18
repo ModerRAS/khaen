@@ -17,7 +17,7 @@
 //!   E_TGT_POINTS / E_TGT_BOOST 码表），不再"201 保存成功、第 3 步才失败"；PUT 同判据且
 //!   拒收时旧版本原样保留。
 //! - 版本链：PUT = 新 id + 旧条目 superseded_by；列表默认隐藏旧版本；已 superseded 再 PUT 409。
-//! - 删除：被 base_id 引用的曲线 409 E_TARGET_CURVE_IN_USE，解除后可 204 删除；404/400 语义。
+//! - 删除：被 base_id 引用的曲线 409 E_TARGET_CURVE_IN_USE，解除后可 204 删除；删除当前版本时把版本链直接前驱（superseded_by 指向它的旧版本）提升回当前，删除仍有前驱指向的历史版本仍 409；404/400 语义。
 //! - 回读不可信：改文件内容留 id -> 详情 500 E_TARGET_CURVE_STORE，列表跳过 + reason。
 //! - 鉴权：未登录 401、Cookie 会话写方法缺 X-KHAEN-CSRF 403 forbidden。
 
@@ -655,6 +655,184 @@ async fn delete_removes_the_file_and_refuses_while_referenced() {
     )
     .await;
     assert_error(&malformed, 400, "invalid_request");
+}
+
+/// T442：删除版本链末端的当前版本时，直接前驱（superseded_by 指向它的旧版本）被提升回当前；
+/// base_id 依赖仍挡删除，且 details.referenced_by 只列真正的阻碍者（不把旧版本的前向指针算进去）。
+#[tokio::test(flavor = "current_thread")]
+async fn delete_current_version_promotes_its_predecessor() {
+    let (server, dir) = spawn_with_layout(&[(0, "L"), (1, "R")]).await;
+    let first = create(&server, &curve_body("front")).await;
+    assert_eq!(first.status, 201, "{}", first.body_text());
+    let old_id = first.json()["id"].as_str().expect("id").to_string();
+
+    let mut updated = curve_body("front");
+    updated["name"] = json!("前置-白天");
+    let put = support::request_json(
+        &server,
+        "PUT",
+        &format!("{CURVES}/{old_id}"),
+        &updated.to_string(),
+    )
+    .await;
+    assert_eq!(put.status, 200, "{}", put.body_text());
+    let new_id = put.json()["id"].as_str().expect("id").to_string();
+    assert_ne!(new_id, old_id);
+
+    // 另一条曲线把当前版本当 base_id：真实依赖，必须挡住删除；旧版本的前向指针不应混进 referenced_by。
+    let mut derived = curve_body("all");
+    derived["name"] = json!("全部-基于新版");
+    derived["base_id"] = json!(new_id);
+    let derived_resp = create(&server, &derived).await;
+    assert_eq!(derived_resp.status, 201, "{}", derived_resp.body_text());
+    let derived_id = derived_resp.json()["id"].as_str().expect("id").to_string();
+
+    let blocked = support::request(
+        &server,
+        "DELETE",
+        &format!("{CURVES}/{new_id}?project={PROJECT}"),
+    )
+    .await;
+    assert_error(&blocked, 409, "E_TARGET_CURVE_IN_USE");
+    assert_eq!(
+        blocked.json()["error"]["details"]["referenced_by"],
+        json!([derived_id]),
+        "only the base_id dependent blocks the delete; the old version's superseded_by pointer must not"
+    );
+    // 被挡后原样保留：两条链记录都没有被改。
+    let old_blocked = support::request(
+        &server,
+        "GET",
+        &format!("{CURVES}/{old_id}?project={PROJECT}"),
+    )
+    .await;
+    assert_eq!(old_blocked.json()["superseded_by"], json!(new_id));
+    assert_eq!(curve_files(dir.path()).len(), 3);
+
+    // 先删依赖者，再删当前版本：204，旧版本被提升回当前。
+    let deleted_derived = support::request(
+        &server,
+        "DELETE",
+        &format!("{CURVES}/{derived_id}?project={PROJECT}"),
+    )
+    .await;
+    assert_eq!(
+        deleted_derived.status,
+        204,
+        "{}",
+        deleted_derived.body_text()
+    );
+    let deleted_new = support::request(
+        &server,
+        "DELETE",
+        &format!("{CURVES}/{new_id}?project={PROJECT}"),
+    )
+    .await;
+    assert_eq!(deleted_new.status, 204, "{}", deleted_new.body_text());
+
+    let old_after = support::request(
+        &server,
+        "GET",
+        &format!("{CURVES}/{old_id}?project={PROJECT}"),
+    )
+    .await;
+    assert_eq!(old_after.status, 200, "{}", old_after.body_text());
+    let old_body = old_after.json();
+    assert_eq!(old_body["name"], json!("前置-夜间"));
+    assert_eq!(
+        old_body["superseded_by"],
+        Value::Null,
+        "deleting the tip must promote its predecessor back to current"
+    );
+    let gone = support::request(
+        &server,
+        "GET",
+        &format!("{CURVES}/{new_id}?project={PROJECT}"),
+    )
+    .await;
+    assert_error(&gone, 404, "E_TARGET_CURVE_NOT_FOUND");
+    let listed = list(&server, &format!("project={PROJECT}")).await.json();
+    assert_eq!(listed["total"], json!(1), "{listed}");
+    assert_eq!(listed["curves"][0]["id"], json!(old_id));
+    let listed_all = list(
+        &server,
+        &format!("project={PROJECT}&include_superseded=true"),
+    )
+    .await
+    .json();
+    assert_eq!(listed_all["total"], json!(1), "{listed_all}");
+    assert_eq!(
+        curve_files(dir.path()),
+        vec![format!("{old_id}.json")],
+        "only the promoted predecessor's file remains on disk"
+    );
+
+    // 被提升回来的旧版本也是普通当前版本，可以再删掉，列表归零。
+    let deleted_old = support::request(
+        &server,
+        "DELETE",
+        &format!("{CURVES}/{old_id}?project={PROJECT}"),
+    )
+    .await;
+    assert_eq!(deleted_old.status, 204, "{}", deleted_old.body_text());
+    let empty = list(&server, &format!("project={PROJECT}")).await.json();
+    assert_eq!(empty["total"], json!(0), "{empty}");
+    assert!(curve_files(dir.path()).is_empty());
+}
+
+/// T442：删除一个自身已被取代、且仍有旧版本指向它的历史版本仍必须 409；先把前驱删掉后可按链顺序清理。
+#[tokio::test(flavor = "current_thread")]
+async fn delete_a_superseded_middle_version_is_refused_while_a_predecessor_points_to_it() {
+    let (server, dir) = spawn_with_layout(&[(0, "L"), (1, "R")]).await;
+    let first = create(&server, &curve_body("front")).await;
+    assert_eq!(first.status, 201, "{}", first.body_text());
+    let v1 = first.json()["id"].as_str().expect("id").to_string();
+
+    let mut night = curve_body("front");
+    night["name"] = json!("前置-白天");
+    let put_v2 = support::request_json(
+        &server,
+        "PUT",
+        &format!("{CURVES}/{v1}"),
+        &night.to_string(),
+    )
+    .await;
+    assert_eq!(put_v2.status, 200, "{}", put_v2.body_text());
+    let v2 = put_v2.json()["id"].as_str().expect("id").to_string();
+
+    let mut dusk = curve_body("front");
+    dusk["name"] = json!("前置-傍晚");
+    let put_v3 =
+        support::request_json(&server, "PUT", &format!("{CURVES}/{v2}"), &dusk.to_string()).await;
+    assert_eq!(put_v3.status, 200, "{}", put_v3.body_text());
+    let v3 = put_v3.json()["id"].as_str().expect("id").to_string();
+    assert_eq!(curve_files(dir.path()).len(), 3);
+
+    // v2 自身被 v3 取代，且 v1.superseded_by=v2：删 v2 会留下悬空前向指针 -> 409，referenced_by 只有 v1。
+    let blocked = support::request(
+        &server,
+        "DELETE",
+        &format!("{CURVES}/{v2}?project={PROJECT}"),
+    )
+    .await;
+    assert_error(&blocked, 409, "E_TARGET_CURVE_IN_USE");
+    assert_eq!(
+        blocked.json()["error"]["details"]["referenced_by"],
+        json!([v1])
+    );
+    assert_eq!(curve_files(dir.path()).len(), 3);
+
+    // 先删最老的 v1（没有前驱指向它）-> 204；再删 v2（前驱已消失）-> 204；最后 v3 -> 204。
+    for id in [&v1, &v2, &v3] {
+        let deleted = support::request(
+            &server,
+            "DELETE",
+            &format!("{CURVES}/{id}?project={PROJECT}"),
+        )
+        .await;
+        assert_eq!(deleted.status, 204, "{}", deleted.body_text());
+    }
+    assert!(curve_files(dir.path()).is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]

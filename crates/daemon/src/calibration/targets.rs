@@ -90,7 +90,7 @@
 //! | GET | /api/calibration/target-curves | 列表（project/layout/group/include_superseded/limit/offset） |
 //! | GET | /api/calibration/target-curves/{id} | 详情（含当前布局核对结果） |
 //! | PUT | /api/calibration/target-curves/{id} | 语义 = 新版本（新 id，旧条目写 superseded_by） |
-//! | DELETE | /api/calibration/target-curves/{id} | 204；被别的曲线引用 -> 409 |
+//! | DELETE | /api/calibration/target-curves/{id} | 204；删除当前版本时把直接前驱提升回当前；被 base_id 引用或删除仍有前驱的历史版本 -> 409 |
 //!
 //! # 未做（本任务边界，见报告 NOT_RUN）
 //!
@@ -1528,10 +1528,19 @@ fn write_curve_file(path: &Path, file: &TargetCurveFile) -> Result<(), String> {
         .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
-/// 一条曲线的引用关系（删除前的 409 判据）：
-/// 被别的曲线当 base_id 或被别的曲线 superseded_by 指向。
-fn curve_references(dir: &Path, id: &str) -> Vec<String> {
-    let mut references = Vec::new();
+/// 指向一条曲线的其它曲线，分成两类：
+/// - `as_base`：别的曲线把 `id` 当 base_id —— 真实依赖，任何情况下都挡删除；
+/// - `as_superseded_by`：别的曲线用 superseded_by 指向 `id`（旧版本 → 新版本的前向版本指针）。
+///   删除版本链末端（当前版本）时这些前驱会被提升回当前，所以它们不挡删除；
+///   但删除一个自身已被取代的历史版本时，这些前驱仍会挡删除（不能留下悬空前向指针）。
+#[derive(Default)]
+struct CurveReferences {
+    as_base: Vec<String>,
+    as_superseded_by: Vec<String>,
+}
+
+fn curve_references(dir: &Path, id: &str) -> CurveReferences {
+    let mut references = CurveReferences::default();
     let Ok(entries) = fs::read_dir(dir) else {
         return references;
     };
@@ -1548,8 +1557,11 @@ fn curve_references(dir: &Path, id: &str) -> Vec<String> {
         }
         let as_base = file.content.base_id.as_deref() == Some(id);
         let as_superseder = file.superseded_by.as_deref() == Some(id);
-        if as_base || as_superseder {
-            references.push(file.id);
+        if as_base {
+            references.as_base.push(file.id.clone());
+        }
+        if as_superseder {
+            references.as_superseded_by.push(file.id);
         }
     }
     references
@@ -2207,7 +2219,10 @@ pub(crate) async fn update_target_curve(
 // DELETE /api/calibration/target-curves/{id}
 // ---------------------------------------------------------------------------
 
-/// DELETE /api/calibration/target-curves/{id}：204；被别的曲线引用 -> 409。
+/// DELETE /api/calibration/target-curves/{id}：204；被 base_id 引用 -> 409。
+/// 删除当前版本（superseded_by=null）时，把它在版本链里的直接前驱（superseded_by 指向它的旧版本）
+/// 清空 superseded_by 提升回当前版本，再删除当前版本；删除本身已被取代的历史版本时，若仍有旧版本
+/// 指向它则 409。这样界面默认只列当前版本也能删除更新过的目标曲线，且不留下悬空指针。
 pub(crate) async fn delete_target_curve(
     State(state): State<Arc<DaemonState>>,
     UrlPath(curve_id): UrlPath<String>,
@@ -2229,31 +2244,72 @@ pub(crate) async fn delete_target_curve(
     }
     let dir = targets_dir(state.state_dir(), &project);
     let path = curve_path(state.state_dir(), &project, &curve_id);
-    if let Err(error) = read_curve_file(&path) {
-        return match error {
-            CurveReadError::NotFound => not_found(&project, &curve_id).into_response(),
-            CurveReadError::Corrupt(reason) => {
-                stored_error(&project, &curve_id, reason).into_response()
-            }
-        };
-    }
+    let target = match read_curve_file(&path) {
+        Ok(file) => file,
+        Err(error) => {
+            return match error {
+                CurveReadError::NotFound => not_found(&project, &curve_id).into_response(),
+                CurveReadError::Corrupt(reason) => {
+                    stored_error(&project, &curve_id, reason).into_response()
+                }
+            };
+        }
+    };
     let references = curve_references(&dir, &curve_id);
-    if !references.is_empty() {
+    let is_tip = target.superseded_by.is_none();
+    // 被 base_id 引用永远挡删除；历史版本（自身已有 superseded_by）还额外被前驱指针挡。
+    let mut blockers = references.as_base;
+    if !is_tip {
+        blockers.extend(references.as_superseded_by.iter().cloned());
+    }
+    if !blockers.is_empty() {
         return CalibrationError::new(
             StatusCode::CONFLICT,
             E_TARGET_CURVE_IN_USE,
             format!(
                 "target curve {curve_id} is referenced by {} other curve(s) (as base_id or as the superseded version); remove those references first",
-                references.len()
+                blockers.len()
             ),
         )
         .with_detail("project", json!(project))
         .with_detail("id", json!(curve_id))
-        .with_detail("referenced_by", json!(references))
+        .with_detail("referenced_by", json!(blockers))
         .into_response();
+    }
+    // 删除当前版本：先把直接前驱清空 superseded_by（提升回当前版本）。先写前驱再删当前版本；
+    // 若提升或删除失败，尽力把已提升的前驱恢复为指向当前版本，避免留下两条 current。
+    let mut promoted: Vec<(PathBuf, TargetCurveFile)> = Vec::new();
+    if is_tip && !references.as_superseded_by.is_empty() {
+        let now = now_rfc3339();
+        for predecessor_id in &references.as_superseded_by {
+            let predecessor_path = curve_path(state.state_dir(), &project, predecessor_id);
+            let predecessor = match read_curve_file(&predecessor_path) {
+                Ok(file) => file,
+                Err(error) => {
+                    for (path, original) in promoted.iter().rev() {
+                        let _ = write_curve_file(path, original);
+                    }
+                    return stored_error(&project, predecessor_id, error.reason()).into_response();
+                }
+            };
+            let original = predecessor.clone();
+            let mut promoted_file = predecessor;
+            promoted_file.superseded_by = None;
+            promoted_file.updated_at = now.clone();
+            if let Err(reason) = write_curve_file(&predecessor_path, &promoted_file) {
+                for (path, original) in promoted.iter().rev() {
+                    let _ = write_curve_file(path, original);
+                }
+                return stored_error(&project, predecessor_id, reason).into_response();
+            }
+            promoted.push((predecessor_path, original));
+        }
     }
     if let Err(error) = fs::remove_file(&path) {
         if error.kind() != std::io::ErrorKind::NotFound {
+            for (predecessor_path, original) in promoted.iter().rev() {
+                let _ = write_curve_file(predecessor_path, original);
+            }
             return stored_error(
                 &project,
                 &curve_id,

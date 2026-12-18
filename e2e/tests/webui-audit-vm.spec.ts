@@ -1885,6 +1885,8 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   // 保存（POST 201）→ 独立 GET 回读 points/name/id 一致 → 再编辑保存新版本（PUT 200 新 id，旧 id 写 superseded_by）→
   // 新建曲线清草稿 → 「读取」当前版本回读。只写本地临时栈的 project=default 目标曲线，不发声。
   const curve: Record<string, unknown> = {}
+  let targetCurveOldId = ''
+  let targetCurveV2Id = ''
   const step2Button = page.locator('.c3-step[data-step="2"]').first()
   if ((await step2Button.count()) > 0) {
     await step2Button.click()
@@ -1962,6 +1964,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     let createReqJson: Record<string, unknown> = {}
     try { createReqJson = JSON.parse(createReq?.postData() ?? '{}') as Record<string, unknown> } catch { createReqJson = {} }
     const createdId = String(createBody.id ?? '')
+    targetCurveOldId = createdId
     const readbackOne = createdId.length > 0
       ? await page.evaluate(async (id) => {
           const res = await fetch('/api/calibration/target-curves/' + encodeURIComponent(id) + '?project=default', { credentials: 'include' })
@@ -2032,6 +2035,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     let v2Body: Record<string, unknown> = {}
     try { v2Body = v2Resp ? ((await v2Resp.json()) as Record<string, unknown>) : {} } catch { v2Body = {} }
     const v2Id = String(v2Body.id ?? '')
+    targetCurveV2Id = v2Id
     await expect.poll(async () => (await page.locator('.c3-readback').first().innerText().catch(() => '')).includes(v2Id), { timeout: 10_000 }).toBe(true)
     await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(1)
     await page.waitForTimeout(300)
@@ -2289,6 +2293,121 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     record.measure = measure
   }
 
+  // T442：第 2 步「删除选中曲线」不再只验禁用/启用 —— 把新版本真的删掉。PUT 新版本后旧版本记录里
+  // superseded_by 指向当前版本；后端把这种前向指针当引用，DELETE 当前版本会 409 E_TARGET_CURVE_IN_USE，
+  // 而默认列表只列当前版本，界面上看不到也删不掉旧版本 → 用户永远删不掉更新过的目标曲线。
+  // 期望：删当前版本 204，旧版本被提升回「当前」（superseded_by 清空）；再读取并删掉旧版本 204，列表清空。
+  // 全程只删本地临时栈 project=default 的目标曲线，不发声；删除后没有任何求解/测量再依赖它。
+  const targetDelete: Record<string, unknown> = {}
+  const deleteCounts = async (): Promise<Record<string, unknown>> => {
+    const readDefaults = async (includeSuperseded: boolean): Promise<Record<string, unknown>> => {
+      const query = 'project=default' + (includeSuperseded ? '&include_superseded=true' : '')
+      return page.evaluate(async (qs) => {
+        const res = await fetch('/api/calibration/target-curves?' + qs, { credentials: 'include' })
+        let body: Record<string, unknown> | null = null
+        try { body = (await res.json()) as Record<string, unknown> } catch { body = null }
+        return { status: res.status, total: body?.total ?? null, ids: Array.isArray(body?.curves) ? (body?.curves as Array<{ id?: unknown }>).map((entry) => entry.id ?? null) : null }
+      }, query)
+    }
+    return {
+      rows: await page.locator('.c3-curve-table tbody tr').count(),
+      rowTexts: (await page.locator('.c3-curve-table tbody tr').allInnerTexts().catch(() => [] as string[])).map((text) => text.replace(/\s+/g, ' ').trim().slice(0, 220)),
+      readbackVisible: await page.locator('.c3-readback').first().isVisible().catch(() => false),
+      // 可选区块（回读/错误）用 allInnerTexts：元素 v-if 卸载后 innerText 会等到默认超时才返回。
+      readbackText: (await page.locator('.c3-readback').allInnerTexts().catch(() => [] as string[])).join(' ').replace(/\s+/g, ' ').trim().slice(0, 400),
+      deleteDisabled: await page.locator('.c3-delete').first().isDisabled().catch(() => null),
+      deleteLabel: (await page.locator('.c3-delete').first().innerText().catch(() => '')).trim(),
+      saveLabel: (await page.locator('.c3-save').first().innerText().catch(() => '')).trim(),
+      errorVisible: await page.locator('.c3-error').first().isVisible().catch(() => false),
+      errorText: (await page.locator('.c3-error').allInnerTexts().catch(() => [] as string[])).join(' ').replace(/\s+/g, ' ').trim().slice(0, 500),
+      curvesText: (await page.locator('.c3-curves').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 500),
+      defaultList: await readDefaults(false),
+      allList: await readDefaults(true)
+    }
+  }
+  const getCurve = async (id: string): Promise<Record<string, unknown>> => page.evaluate(async (curveId) => {
+    const res = await fetch('/api/calibration/target-curves/' + encodeURIComponent(curveId) + '?project=default', { credentials: 'include' })
+    let body: Record<string, unknown> | null = null
+    try { body = (await res.json()) as Record<string, unknown> } catch { body = null }
+    return { status: res.status, id: body?.id ?? null, superseded_by: body !== null && Object.prototype.hasOwnProperty.call(body, 'superseded_by') ? (body.superseded_by ?? null) : 'MISSING', name: body?.name ?? null }
+  }, id)
+  const step2Back = page.locator('.c3-step[data-step="2"]').first()
+  if ((await step2Back.count()) > 0 && targetCurveV2Id.length > 0 && targetCurveOldId.length > 0) {
+    await step2Back.click()
+    await page.locator('.c3-curve-table').first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined)
+    await page.waitForTimeout(700)
+    targetDelete.ids = { old: targetCurveOldId, v2: targetCurveV2Id }
+    targetDelete.before = {
+      ...(await deleteCounts()),
+      oldGet: await getCurve(targetCurveOldId),
+      v2Get: await getCurve(targetCurveV2Id)
+    }
+    const delBtn = page.locator('.c3-delete').first()
+    if (!(await delBtn.isDisabled().catch(() => true))) {
+      api.length = 0
+      const delReqP = page.waitForRequest((request) => request.method() === 'DELETE' && new URL(request.url()).pathname === '/api/calibration/target-curves/' + targetCurveV2Id, { timeout: 15_000 }).catch(() => null)
+      const delRespP = page.waitForResponse((response) => response.request().method() === 'DELETE' && new URL(response.url()).pathname === '/api/calibration/target-curves/' + targetCurveV2Id, { timeout: 15_000 }).catch(() => null)
+      await delBtn.click()
+      const delReq = await delReqP
+      const delResp = await delRespP
+      const delHeaders = delReq ? await delReq.allHeaders().catch(() => ({} as Record<string, string>)) : ({} as Record<string, string>)
+      let delBodyText = ''
+      try { delBodyText = delResp ? await delResp.text() : '' } catch { delBodyText = '' }
+      await page.waitForTimeout(1200)
+      let firstError: Record<string, unknown> | null = null
+      try { firstError = (JSON.parse(delBodyText).error ?? null) as Record<string, unknown> | null } catch { firstError = null }
+      targetDelete.first = {
+        requestMethod: delReq?.method() ?? null,
+        requestPath: delReq ? new URL(delReq.url()).pathname : null,
+        requestQuery: delReq ? new URL(delReq.url()).search : null,
+        csrf: Boolean((delHeaders as Record<string, string>)['x-khaen-csrf']),
+        status: delResp?.status() ?? null,
+        responseErrorCode: firstError?.code ?? null,
+        responseErrorMessage: firstError?.message ?? null,
+        responseReferencedBy: ((firstError?.details as Record<string, unknown> | undefined)?.referenced_by ?? null),
+        responseBody: delBodyText.slice(0, 1200),
+        calls: api.filter((entry) => WRITE_METHODS.has(entry.method)).map((entry) => ({ method: entry.method, path: entry.path, status: entry.status, csrf: entry.csrfHeader !== null })),
+        ...(await deleteCounts()),
+        oldGet: await getCurve(targetCurveOldId),
+        v2Get: await getCurve(targetCurveV2Id)
+      }
+      await shot(page, 'calib-step2-delete-current')
+      if (delResp?.status() === 204) {
+        await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(1)
+        await expect.poll(async () => (await page.locator('.c3-curve-table tbody tr').first().innerText().catch(() => '')).includes('T437 audit target'), { timeout: 10_000 }).toBe(true)
+        const loadBtn = page.locator('.c3-curve-table tbody tr .c3-load').first()
+        await loadBtn.click()
+        await expect.poll(async () => (await page.locator('.c3-readback').first().innerText().catch(() => '')).includes(targetCurveOldId), { timeout: 10_000 }).toBe(true)
+        await page.waitForTimeout(400)
+        targetDelete.promotedSelected = await deleteCounts()
+        api.length = 0
+        const delOldReqP = page.waitForRequest((request) => request.method() === 'DELETE' && new URL(request.url()).pathname === '/api/calibration/target-curves/' + targetCurveOldId, { timeout: 15_000 }).catch(() => null)
+        const delOldRespP = page.waitForResponse((response) => response.request().method() === 'DELETE' && new URL(response.url()).pathname === '/api/calibration/target-curves/' + targetCurveOldId, { timeout: 15_000 }).catch(() => null)
+        await delBtn.click()
+        const delOldReq = await delOldReqP
+        const delOldResp = await delOldRespP
+        const delOldHeaders = delOldReq ? await delOldReq.allHeaders().catch(() => ({} as Record<string, string>)) : ({} as Record<string, string>)
+        let delOldText = ''
+        try { delOldText = delOldResp ? await delOldResp.text() : '' } catch { delOldText = '' }
+        await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(0)
+        await page.waitForTimeout(700)
+        targetDelete.second = {
+          requestMethod: delOldReq?.method() ?? null,
+          requestPath: delOldReq ? new URL(delOldReq.url()).pathname : null,
+          csrf: Boolean((delOldHeaders as Record<string, string>)['x-khaen-csrf']),
+          status: delOldResp?.status() ?? null,
+          responseBody: delOldText.slice(0, 300),
+          calls: api.filter((entry) => WRITE_METHODS.has(entry.method)).map((entry) => ({ method: entry.method, path: entry.path, status: entry.status, csrf: entry.csrfHeader !== null })),
+          ...(await deleteCounts()),
+          oldGet: await getCurve(targetCurveOldId),
+          v2Get: await getCurve(targetCurveV2Id)
+        }
+        await shot(page, 'calib-step2-delete-promoted-and-empty')
+      }
+    }
+  }
+  record.targetDelete = targetDelete
+
   writeResult('calibration', record)
   expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
   expect(errors.consoleErrors, 'console.error 必须为 0').toEqual([])
@@ -2438,6 +2557,72 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(solveRec.summaryVisible, '失败时不得出现求解成功摘要/伪造方案').toBe(false)
   const solveCalls = (solveRec.calls ?? []) as Array<{ method: string; path: string; status: number; csrf: boolean }>
   expect(solveCalls.some((call) => call.method === 'POST' && call.path === '/api/calibration/jobs' && call.status === 202 && call.csrf === true), '求解写请求必须带 CSRF、非 401/403 且 202').toBe(true)
+
+  // T442：第 2 步删除当前版本 + 旧版本被提升 + 再删旧版本至空列表。
+  // 旧版本记录里的 superseded_by 指向当前版本；后端若把它当作删除阻碍，DELETE 当前版本会 409 E_TARGET_CURVE_IN_USE，
+  // 但默认列表又不展示被取代的旧版本，用户永远无法从界面删除更新过的目标曲线。期望删除当前版本时把旧版本提升回当前。
+  const targetDeleteRec = (record.targetDelete ?? {}) as Record<string, any>
+  const delIds = targetDeleteRec.ids ?? {}
+  expect(delIds.v2, '删除记录里的当前版本 id 必须与 PUT 回执一致').toBe(v2Resp.id)
+  expect(delIds.old, '删除记录里的旧版本 id 必须与 POST 回执一致').toBe(cResp.id)
+  const delBefore = targetDeleteRec.before ?? {}
+  expect(delBefore.rows, '删除前默认列表必须只有当前版本 1 行').toBe(1)
+  expect(delBefore.readbackVisible, '删除前当前版本必须处于选中回读态').toBe(true)
+  expect(String(delBefore.readbackText ?? ''), '删除前回读区必须显示当前版本 id').toContain(v2Resp.id)
+  expect(delBefore.deleteDisabled, '删除前当前版本已选中，删除按钮必须可用').toBe(false)
+  expect(delBefore.v2Get?.status, '删除前按当前版本 id 回读必须 200').toBe(200)
+  expect(delBefore.v2Get?.superseded_by, '删除前当前版本 superseded_by 必须为 null').toBeNull()
+  expect(delBefore.oldGet?.status, '删除前旧版本仍可回读 200').toBe(200)
+  expect(delBefore.oldGet?.superseded_by, '删除前旧版本的 superseded_by 必须指向当前版本（触发 409 的前向指针）').toBe(v2Resp.id)
+  const delFirst = targetDeleteRec.first ?? {}
+  expect(delFirst.requestMethod, '点删除必须由页面发出 DELETE').toBe('DELETE')
+  expect(delFirst.requestPath, 'DELETE 路径必须指向当前版本 id').toBe('/api/calibration/target-curves/' + v2Resp.id)
+  expect(String(delFirst.requestQuery ?? ''), 'DELETE 必须带 project=default').toContain('project=default')
+  expect(delFirst.csrf, '删除写请求必须带 X-KHAEN-CSRF').toBe(true)
+  expect(delFirst.status, 'T442：删除有旧版本的目标曲线当前版本必须 204 并提升旧版本，不能 409 E_TARGET_CURVE_IN_USE 把界面卡死').toBe(204)
+  expect(delFirst.responseErrorCode, '删除当前版本不得返回错误码').toBeNull()
+  expect(delFirst.calls, '删除当前版本必须恰好发出一次带 CSRF 的 DELETE 并 204').toEqual([{ method: 'DELETE', path: '/api/calibration/target-curves/' + v2Resp.id, status: 204, csrf: true }])
+  expect(delFirst.rows, '删除当前版本后旧版本必须提升为当前：列表仍有 1 行（不能空了或保留已删版本）').toBe(1)
+  expect((delFirst.rowTexts ?? []).join(' '), '提升后的行必须显示旧版本名字').toContain('T437 audit target')
+  expect((delFirst.rowTexts ?? []).join(' '), '提升后的行不能仍是已删的 v2 名字').not.toContain('T437 audit target v2')
+  expect((delFirst.rowTexts ?? []).join(' '), '提升后的唯一行状态必须是「当前」').toContain('当前')
+  expect(delFirst.errorVisible, '删除成功时不得显示 .c3-error 错误块').toBe(false)
+  expect(delFirst.readbackVisible, '删除后选中必须清空：回读区隐藏').toBe(false)
+  expect(delFirst.deleteDisabled, '删除后未选中任何曲线：删除按钮必须禁用').toBe(true)
+  expect(String(delFirst.deleteLabel ?? ''), '删除后按钮文字恢复为「删除选中曲线」').toContain('删除选中曲线')
+  expect(String(delFirst.saveLabel ?? ''), '删除后按钮恢复为「保存」').toContain('保存')
+  expect(String(delFirst.saveLabel ?? ''), '删除后不能再显示「保存新版本」').not.toContain('保存新版本')
+  expect(delFirst.oldGet?.status, '被提升的旧版本必须仍可回读 200').toBe(200)
+  expect(delFirst.oldGet?.superseded_by, '被提升的旧版本 superseded_by 必须清空（提升回当前版本）').toBeNull()
+  expect(delFirst.oldGet?.name, '被提升的旧版本名字必须保持原值').toBe('T437 audit target')
+  expect(delFirst.v2Get?.status, '被删的当前版本必须 404').toBe(404)
+  expect(delFirst.defaultList?.status, '删除后默认列表 GET 必须 200').toBe(200)
+  expect(delFirst.defaultList?.total, '删除后默认列表必须只有被提升的旧版本 total=1').toBe(1)
+  expect(delFirst.defaultList?.ids, '删除后默认列表 id 必须等于旧版本 id').toEqual([cResp.id])
+  expect(delFirst.allList?.total, '删除后 include_superseded=true 也只能剩旧版本 total=1').toBe(1)
+  expect(delFirst.allList?.ids, '删除后带 superseded 列表不得再含已删的 v2').toEqual([cResp.id])
+  const delPromotedSelected = targetDeleteRec.promotedSelected ?? {}
+  expect(delPromotedSelected.readbackVisible, '点「读取」提升后的旧版本，回读区必须可见').toBe(true)
+  expect(String(delPromotedSelected.readbackText ?? ''), '回读区必须显示被提升的旧版本完整 id').toContain(cResp.id)
+  expect(delPromotedSelected.deleteDisabled, '读取旧版本后删除按钮必须可用').toBe(false)
+  expect((delPromotedSelected.rowTexts ?? []).join(' '), '读取旧版本后列表行仍为「当前」').toContain('当前')
+  const delSecond = targetDeleteRec.second ?? {}
+  expect(delSecond.requestMethod, '第二次删除旧版本必须由页面发出 DELETE').toBe('DELETE')
+  expect(delSecond.requestPath, '第二次 DELETE 必须指向旧版本 id').toBe('/api/calibration/target-curves/' + cResp.id)
+  expect(delSecond.csrf, '第二次删除写请求必须带 X-KHAEN-CSRF').toBe(true)
+  expect(delSecond.status, '删除被提升的旧版本必须 204').toBe(204)
+  expect(delSecond.calls, '第二次删除必须恰好发出一次带 CSRF 的 DELETE 并 204').toEqual([{ method: 'DELETE', path: '/api/calibration/target-curves/' + cResp.id, status: 204, csrf: true }])
+  expect(delSecond.rows, '删空后已保存曲线列表必须 0 行').toBe(0)
+  expect(delSecond.readbackVisible, '删空后回读区必须隐藏').toBe(false)
+  expect(delSecond.deleteDisabled, '删空后删除按钮必须禁用').toBe(true)
+  expect(String(delSecond.saveLabel ?? ''), '删空后保存按钮恢复为「保存」').toContain('保存')
+  expect(String(delSecond.saveLabel ?? ''), '删空后不能再显示「保存新版本」').not.toContain('保存新版本')
+  expect(delSecond.errorVisible, '删除旧版本成功时不得显示错误块').toBe(false)
+  expect(String(delSecond.curvesText ?? ''), '删空后必须显示空列表提示「该工程还没有目标曲线。」').toContain('该工程还没有目标曲线。')
+  expect(delSecond.defaultList?.total, '删空后默认列表 total=0').toBe(0)
+  expect(delSecond.allList?.total, '删空后 include_superseded=true 仍 total=0').toBe(0)
+  expect(delSecond.oldGet?.status, '被删的旧版本必须 404').toBe(404)
+  expect(delSecond.v2Get?.status, '已删的当前版本必须仍为 404').toBe(404)
 })
 
 // ---------------------------------------------------------------------------
