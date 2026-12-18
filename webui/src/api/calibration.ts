@@ -1981,6 +1981,11 @@ const CODE_CATEGORY: Record<string, CalibrationErrorCategory> = {
   invalid_response: 'invalid_response'
 }
 
+/** T443：有专门人话主句的 daemon 稳定码；未列出的仍回落到类别主句。 */
+const CODE_I18N_KEYS: Record<string, string> = {
+  E_TARGET_CURVE_IN_USE: 'error.calibration.targetCurveInUse'
+}
+
 /** 把校准 API 失败归类为 UI 可分支的稳定类别 + 本地化文案键。 */
 export function classifyCalibrationError(error: unknown): CalibrationErrorInfo {
   if (!(error instanceof ApiError)) {
@@ -2025,7 +2030,7 @@ export function classifyCalibrationError(error: unknown): CalibrationErrorInfo {
     category,
     status: error.status,
     code: error.code,
-    i18nKey: ERROR_KEYS[category],
+    i18nKey: CODE_I18N_KEYS[error.code] ?? ERROR_KEYS[category],
     ...(detail ? { detail } : {}),
     retryable: category !== 'unauthorized' && category !== 'not_wired'
   }

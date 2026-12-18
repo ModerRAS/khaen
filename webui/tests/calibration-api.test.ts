@@ -862,6 +862,23 @@ test('classifyCalibrationError maps stable codes to UI categories', () => {
   assert.equal(unknown.detail, 'code bug')
 })
 
+test('E_TARGET_CURVE_IN_USE maps to its own human main line (T443)', () => {
+  const inUse = classifyCalibrationError(
+    new ApiError({ status: 409, code: 'E_TARGET_CURVE_IN_USE', message: 'target curve abc is referenced by 1 other curve(s)' })
+  )
+  assert.equal(inUse.category, 'conflict')
+  assert.equal(inUse.i18nKey, 'error.calibration.targetCurveInUse')
+  assert.equal(inUse.status, 409)
+  assert.equal(inUse.code, 'E_TARGET_CURVE_IN_USE')
+  assert.equal(inUse.detail, 'target curve abc is referenced by 1 other curve(s)')
+  assert.equal(inUse.retryable, true)
+  // 其他没有专门主句的 409 仍用通用冲突主句（不能把所有冲突都说成曲引用）。
+  assert.equal(
+    classifyCalibrationError(new ApiError({ status: 409, code: 'E_SOLVE_PLAN_MISMATCH', message: 'sha' })).i18nKey,
+    'error.calibration.conflict'
+  )
+})
+
 /* ---------------------------------------------------------------------- 端点 */
 
 test('listJobs/getJob/createJob build correct requests and create body is canonical §7', async () => {

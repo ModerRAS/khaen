@@ -31,6 +31,22 @@ test('daemon error: Chinese main sentence + verbatim code/detail', () => {
   assert.equal(text.original, 'E_SOLVE_PLAN_MISMATCH · expected sha 1, actual sha 2')
 })
 
+test('T443: curve-in-use 409 keeps its specific main line and still shows raw code/message', () => {
+  const main = '这条目标曲线仍被引用。请先解除引用或先删除旧版本，再删除它。'
+  const text = calibrationErrorText(
+    info({
+      status: 409,
+      code: 'E_TARGET_CURVE_IN_USE',
+      i18nKey: 'error.calibration.targetCurveInUse',
+      detail: 'target curve abc is referenced by 1 other curve(s)'
+    }),
+    (key) => (key === 'error.calibration.targetCurveInUse' ? main : echo(key))
+  )
+  assert.equal(text.main, main)
+  assert.equal(text.main.includes('当前状态不允许该操作'), false)
+  assert.equal(text.original, 'E_TARGET_CURVE_IN_USE · target curve abc is referenced by 1 other curve(s)')
+})
+
 test('local validation error (status 0): no internal code is shown', () => {
   const text = calibrationErrorText(
     info({ status: 0, code: 'invalid_measure_inputs', i18nKey: 'error.calibration.invalidRequest', detail: 'calibV3.step1.channelsInvalid' }),

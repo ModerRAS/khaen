@@ -2329,7 +2329,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     const res = await fetch('/api/calibration/target-curves/' + encodeURIComponent(curveId) + '?project=default', { credentials: 'include' })
     let body: Record<string, unknown> | null = null
     try { body = (await res.json()) as Record<string, unknown> } catch { body = null }
-    return { status: res.status, id: body?.id ?? null, superseded_by: body !== null && Object.prototype.hasOwnProperty.call(body, 'superseded_by') ? (body.superseded_by ?? null) : 'MISSING', name: body?.name ?? null }
+    return { status: res.status, id: body?.id ?? null, superseded_by: body !== null && Object.prototype.hasOwnProperty.call(body, 'superseded_by') ? (body.superseded_by ?? null) : 'MISSING', name: body?.name ?? null, base_id: body?.base_id ?? null }
   }, id)
   const step2Back = page.locator('.c3-step[data-step="2"]').first()
   if ((await step2Back.count()) > 0 && targetCurveV2Id.length > 0 && targetCurveOldId.length > 0) {
@@ -2407,6 +2407,123 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     }
   }
   record.targetDelete = targetDelete
+
+  // T443：删除被 base_id 引用的目标曲线 —— 真 daemon 的 409 端到端 UI 反馈。
+  // 原缺陷：E_TARGET_CURVE_IN_USE 归到通用 conflict，toast/内联主句说「当前状态不允许该操作（可能已应用/已回滚…）」，
+  // 与「被别的曲线当作 base_id」无关。修复后主句说明「仍被引用」，mono 原文行仍保留 daemon code/message。
+  // 前置条件：当前 WebUI 没有「派生曲线」入口，无法从按钮造出 base_id 引用；fixture 用同一登录会话的 API 建两条
+  // 本地临时栈 project=default 曲线（derived.base_id=base），然后只用 UI 点「读取 base」→「删除选中曲线」，验证 409 后不删数据；
+  // 清理 likewise 走 API（先删 derived 再删 base）。这不是声称 UI 能创建派生曲线。
+  const baseIdConflict: Record<string, unknown> = {}
+  const calibContext = page.context()
+  const csrfRead = await calibContext.request.get(BASE_URL + '/api/auth/session')
+  const csrfJson = csrfRead.ok() ? ((await csrfRead.json()) as { csrf?: string }) : {}
+  const calibCsrf = typeof csrfJson.csrf === 'string' ? csrfJson.csrf : ''
+  const fixtureGroup = String(((record.curve ?? {}) as Record<string, any>).group ?? '')
+  const flatPoints: Array<{ hz: number; db: number }> = (() => {
+    const ratio = Math.pow(20000 / 20, 1 / 16)
+    const grid: number[] = []
+    for (let index = 0; index < 17; index += 1) grid.push(index === 16 ? 20000 : Math.round(20 * Math.pow(ratio, index) * 100) / 100)
+    return grid.map((hz) => ({ hz, db: 0 }))
+  })()
+  let conflictBaseId = ''
+  let conflictDerivedId = ''
+  if (calibCsrf.length > 0) {
+    const baseResp = await calibContext.request.post(BASE_URL + '/api/calibration/target-curves', {
+      headers: { 'X-KHAEN-CSRF': calibCsrf },
+      data: { project: 'default', group: fixtureGroup, name: 'T443 referenced base', max_boost_db: 6, points: flatPoints }
+    })
+    const baseJson = (await baseResp.json().catch(() => ({}))) as Record<string, unknown>
+    conflictBaseId = String(baseJson.id ?? '')
+    const derivedResp = await calibContext.request.post(BASE_URL + '/api/calibration/target-curves', {
+      headers: { 'X-KHAEN-CSRF': calibCsrf },
+      data: { project: 'default', group: fixtureGroup, name: 'T443 derived curve', max_boost_db: 6, points: flatPoints, base_id: conflictBaseId }
+    })
+    const derivedJson = (await derivedResp.json().catch(() => ({}))) as Record<string, unknown>
+    conflictDerivedId = String(derivedJson.id ?? '')
+    baseIdConflict.fixture = {
+      csrfPresent: true,
+      baseStatus: baseResp.status(), baseId: conflictBaseId, baseName: baseJson.name ?? null,
+      derivedStatus: derivedResp.status(), derivedId: conflictDerivedId, derivedName: derivedJson.name ?? null, derivedBaseId: derivedJson.base_id ?? null
+    }
+  } else {
+    baseIdConflict.fixture = { csrfPresent: false }
+  }
+  if (conflictBaseId.length > 0 && conflictDerivedId.length > 0) {
+    await goto(page, '/calibration')
+    const conflictStep2 = page.locator('.c3-step[data-step="2"]').first()
+    if ((await conflictStep2.count()) > 0) {
+      await conflictStep2.click()
+      await page.locator('.c3-curve-table').first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined)
+      await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(2)
+      await page.waitForTimeout(400)
+      const baseRow = page.locator('.c3-curve-table tbody tr').filter({ hasText: 'T443 referenced base' }).first()
+      await baseRow.locator('.c3-load').click()
+      await expect.poll(async () => (await page.locator('.c3-readback').first().innerText().catch(() => '')).includes(conflictBaseId), { timeout: 10_000 }).toBe(true)
+      await page.waitForTimeout(400)
+      baseIdConflict.before = await deleteCounts()
+      api.length = 0
+      const conflictReqP = page.waitForRequest((request) => request.method() === 'DELETE' && new URL(request.url()).pathname === '/api/calibration/target-curves/' + conflictBaseId, { timeout: 15_000 }).catch(() => null)
+      const conflictRespP = page.waitForResponse((response) => response.request().method() === 'DELETE' && new URL(response.url()).pathname === '/api/calibration/target-curves/' + conflictBaseId, { timeout: 15_000 }).catch(() => null)
+      await page.locator('.c3-delete').first().click()
+      const conflictReq = await conflictReqP
+      const conflictResp = await conflictRespP
+      const conflictReqHeaders = conflictReq ? await conflictReq.allHeaders().catch(() => ({} as Record<string, string>)) : ({} as Record<string, string>)
+      const conflictResponseText = conflictResp ? await conflictResp.text().catch(() => '') : ''
+      let conflictError: Record<string, unknown> | null = null
+      try { conflictError = (JSON.parse(conflictResponseText).error ?? null) as Record<string, unknown> | null } catch { conflictError = null }
+      await page.locator('.c3-error').first().waitFor({ state: 'visible', timeout: 8000 }).catch(() => undefined)
+      await page.waitForTimeout(500)
+      const toastText = (await page.locator('.el-message').last().innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 300)
+      baseIdConflict.attempt = {
+        requestMethod: conflictReq?.method() ?? null,
+        requestPath: conflictReq ? new URL(conflictReq.url()).pathname : null,
+        csrf: Boolean((conflictReqHeaders as Record<string, string>)['x-khaen-csrf']),
+        status: conflictResp?.status() ?? null,
+        responseCode: conflictError?.code ?? null,
+        responseMessage: conflictError?.message ?? null,
+        referencedBy: ((conflictError?.details as Record<string, unknown> | undefined)?.referenced_by ?? null),
+        calls: api.filter((entry) => WRITE_METHODS.has(entry.method)).map((entry) => ({ method: entry.method, path: entry.path, status: entry.status, csrf: entry.csrfHeader !== null })),
+        toastText,
+        errorMain: (await page.locator('.c3-error .c3-errtext__main').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 300),
+        errorOriginal: (await page.locator('.c3-error .c3-errtext__orig').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 400),
+        ...(await deleteCounts()),
+        baseGet: await getCurve(conflictBaseId),
+        derivedGet: await getCurve(conflictDerivedId)
+      }
+      await shot(page, 'calib-step2-delete-base-id-409')
+      // 清理 fixture：先删引用者（derived），再删被引用者（base）；均为本地临时栈 project=default。
+      const cleanupDelete = async (id: string): Promise<number> => {
+        const response = await calibContext.request.delete(BASE_URL + '/api/calibration/target-curves/' + id + '?project=default', { headers: { 'X-KHAEN-CSRF': calibCsrf } })
+        return response.status()
+      }
+      const delDerivedStatus = await cleanupDelete(conflictDerivedId)
+      const delBaseStatus = await cleanupDelete(conflictBaseId)
+      baseIdConflict.cleanup = {
+        derivedStatus: delDerivedStatus,
+        baseStatus: delBaseStatus,
+        list: await page.evaluate(async () => {
+          const res = await fetch('/api/calibration/target-curves?project=default&include_superseded=true', { credentials: 'include' })
+          let body: Record<string, unknown> | null = null
+          try { body = (await res.json()) as Record<string, unknown> } catch { body = null }
+          return { status: res.status, total: body?.total ?? null }
+        })
+      }
+      await goto(page, '/calibration')
+      const cleanupStep2 = page.locator('.c3-step[data-step="2"]').first()
+      if ((await cleanupStep2.count()) > 0) {
+        await cleanupStep2.click()
+        await page.locator('.c3-curves').first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined)
+        await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(0)
+        await page.waitForTimeout(500)
+        baseIdConflict.afterCleanup = {
+          rows: await page.locator('.c3-curve-table tbody tr').count(),
+          curvesText: (await page.locator('.c3-curves').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 300)
+        }
+      }
+    }
+  }
+  record.baseIdConflict = baseIdConflict
 
   writeResult('calibration', record)
   expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
@@ -2623,6 +2740,56 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(delSecond.allList?.total, '删空后 include_superseded=true 仍 total=0').toBe(0)
   expect(delSecond.oldGet?.status, '被删的旧版本必须 404').toBe(404)
   expect(delSecond.v2Get?.status, '已删的当前版本必须仍为 404').toBe(404)
+
+  // T443：base_id 引用 409 的 UI 反馈（具体主句 + 原文保留 + 不删数据 + 清理）
+  const conflictRec = (record.baseIdConflict ?? {}) as Record<string, any>
+  const conflictFixture = conflictRec.fixture ?? {}
+  expect(conflictFixture.csrfPresent, 'fixture 必须能从同一登录会话拿到 CSRF').toBe(true)
+  expect(conflictFixture.baseStatus, 'fixture base 曲线 API 创建必须 201').toBe(201)
+  expect(conflictFixture.baseId, 'fixture base id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
+  expect(conflictFixture.derivedStatus, 'fixture derived 曲线 API 创建必须 201').toBe(201)
+  expect(conflictFixture.derivedId, 'fixture derived id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
+  expect(conflictFixture.derivedBaseId, 'fixture derived.base_id 必须指向 base').toBe(conflictFixture.baseId)
+  const conflictBefore = conflictRec.before ?? {}
+  expect(conflictBefore.rows, '409 前列表必须显示 base 与 derived 两条当前曲线').toBe(2)
+  expect((conflictBefore.rowTexts ?? []).join(' '), '409 前列表必须含 base 行').toContain('T443 referenced base')
+  expect((conflictBefore.rowTexts ?? []).join(' '), '409 前列表必须含 derived 行').toContain('T443 derived curve')
+  expect(String(conflictBefore.readbackText ?? ''), '409 前读取 base 后回读区必须显示 base id').toContain(conflictFixture.baseId)
+  expect(conflictBefore.deleteDisabled, '409 前 base 已选中，删除按钮必须可用').toBe(false)
+  const conflictAttempt = conflictRec.attempt ?? {}
+  expect(conflictAttempt.requestMethod, '点删除必须由页面发出 DELETE').toBe('DELETE')
+  expect(conflictAttempt.requestPath, 'DELETE 路径必须指向被引用的 base id').toBe('/api/calibration/target-curves/' + conflictFixture.baseId)
+  expect(conflictAttempt.csrf, '删除写请求必须带 X-KHAEN-CSRF').toBe(true)
+  expect(conflictAttempt.status, '被 base_id 引用的目标曲线删除必须 409（不能删掉）').toBe(409)
+  expect(conflictAttempt.responseCode, 'daemon 稳定码必须是 E_TARGET_CURVE_IN_USE').toBe('E_TARGET_CURVE_IN_USE')
+  expect(String(conflictAttempt.responseMessage ?? ''), 'daemon 原文必须说明被其他曲线引用').toMatch(/referenced by 1 other curve\(\)?/i)
+  expect(conflictAttempt.referencedBy, 'details.referenced_by 必须只列 derived 引用者').toEqual([conflictFixture.derivedId])
+  expect(conflictAttempt.calls, '点删除必须恰好发出一次带 CSRF 的 DELETE 并 409').toEqual([{ method: 'DELETE', path: '/api/calibration/target-curves/' + conflictFixture.baseId, status: 409, csrf: true }])
+  expect(String(conflictAttempt.toastText ?? ''), 'T443：toast 主句必须直接说明这条目标曲线仍被引用').toContain('仍被引用')
+  expect(String(conflictAttempt.toastText ?? ''), 'T443：toast 不得再显示不适用于 base_id 引用的通用「当前状态不允许该操作」').not.toContain('当前状态不允许该操作')
+  expect(String(conflictAttempt.errorMain ?? ''), 'T443：内联 .c3-error 主句必须说明仍被引用').toContain('仍被引用')
+  expect(String(conflictAttempt.errorMain ?? ''), 'T443：内联主句不得是通用冲突文案').not.toContain('当前状态不允许该操作')
+  expect(String(conflictAttempt.errorOriginal ?? ''), '原文行必须保留 daemon code E_TARGET_CURVE_IN_USE').toContain('E_TARGET_CURVE_IN_USE')
+  expect(String(conflictAttempt.errorOriginal ?? ''), '原文行必须保留 daemon message（referenced by…）').toMatch(/referenced by 1 other curve/i)
+  expect(conflictAttempt.errorVisible, '409 必须显示 .c3-error 错误块（不能静默失败）').toBe(true)
+  expect(String(conflictAttempt.errorText ?? ''), '错误块整体必须同时含具体主句与 daemon 原文').toMatch(/仍被引用[\s\S]*E_TARGET_CURVE_IN_USE/)
+  expect(conflictAttempt.rows, '409 后列表必须仍有 2 行（base 不得被删）').toBe(2)
+  expect(conflictAttempt.readbackVisible, '409 后 base 选中/回读区必须保持可见').toBe(true)
+  expect(String(conflictAttempt.readbackText ?? ''), '409 后回读区必须仍显示 base id').toContain(conflictFixture.baseId)
+  expect(conflictAttempt.deleteDisabled, '409 后 base 仍在且仍选中，删除按钮必须仍可用以便重试').toBe(false)
+  expect(conflictAttempt.baseGet?.status, '409 后独立回读 base 必须仍 200（数据未被删）').toBe(200)
+  expect(conflictAttempt.derivedGet?.status, '409 后独立回读 derived 必须仍 200').toBe(200)
+  expect(conflictAttempt.derivedGet?.base_id, '独立回读 derived 的 base_id 必须仍指向 base').toBe(conflictFixture.baseId)
+  expect(conflictAttempt.defaultList?.total, '409 后默认列表必须仍 total=2').toBe(2)
+  expect(conflictAttempt.allList?.total, '409 后含 superseded 列表必须仍 total=2').toBe(2)
+  const conflictCleanup = conflictRec.cleanup ?? {}
+  expect(conflictCleanup.derivedStatus, '清理：先删 derived 必须 204').toBe(204)
+  expect(conflictCleanup.baseStatus, '清理：再删 base 必须 204（解除引用后可删）').toBe(204)
+  expect(conflictCleanup.list?.status, '清理后列表 GET 必须 200').toBe(200)
+  expect(conflictCleanup.list?.total, '清理后目标曲线列表必须总数为 0').toBe(0)
+  const conflictAfterCleanup = conflictRec.afterCleanup ?? {}
+  expect(conflictAfterCleanup.rows, '清理后重载第 2 步必须 0 行').toBe(0)
+  expect(String(conflictAfterCleanup.curvesText ?? ''), '清理后重载第 2 步必须显示空列表提示').toContain('该工程还没有目标曲线。')
 })
 
 // ---------------------------------------------------------------------------
