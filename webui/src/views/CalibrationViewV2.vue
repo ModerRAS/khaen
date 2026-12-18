@@ -380,6 +380,12 @@ async function loadCurve(id: string): Promise<void> {
   if (result.ok) ElMessage.success(t('calibV3.step2.loaded', { id: shortId(result.value.id) }))
 }
 
+/** T444：勾选/取消「显示被取代版本」时带 include_superseded=true/false 重读列表。 */
+function onIncludeSupersededChange(event: Event): void {
+  const checked = (event.target as HTMLInputElement).checked
+  void calibV3Controller.setCurveListIncludeSuperseded(checked)
+}
+
 /**
  * 最大提升（dB）的字面草稿与校验（2026-12-13 输入类缺陷清扫）。
  *
@@ -1308,7 +1314,18 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
         <section class="c3-curves">
           <div class="k-between">
             <h4>{{ t('calibV3.step2.curvesTitle') }}</h4>
-            <span class="k-small k-dim">{{ state.curves?.total ?? 0 }}</span>
+            <div class="c3-curves__tools">
+              <label class="c3-check c3-show-superseded">
+                <input
+                  class="c3-show-superseded__input"
+                  type="checkbox"
+                  :checked="state.curvesIncludeSuperseded"
+                  @change="onIncludeSupersededChange"
+                />
+                <span>{{ t('calibV3.step2.includeSuperseded') }}</span>
+              </label>
+              <span class="k-small k-dim">{{ state.curves?.total ?? 0 }}</span>
+            </div>
           </div>
           <p class="k-small k-dim">{{ t('calibV3.step2.curvesHint') }}</p>
           <p v-if="curveList.length === 0" class="k-small k-dim">{{ t('calibV3.step2.curvesEmpty') }}</p>
@@ -2263,6 +2280,23 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
   padding-top: 10px;
   border-top: 1px solid var(--khaen-border);
   min-width: 0;
+}
+
+.c3-curves__tools {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.c3-curves__tools .c3-check {
+  align-items: center;
+  cursor: pointer;
+}
+
+.c3-curves__tools .c3-check input {
+  margin-top: 0;
 }
 
 .c3-bar {

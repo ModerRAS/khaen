@@ -2525,6 +2525,152 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   }
   record.baseIdConflict = baseIdConflict
 
+
+  // T444：被取代旧版本可见性。产品改动：第 2 步「已保存曲线」新增「显示被取代版本」开关（GET include_superseded=true）。
+  // 原缺口：默认列表只显示当前版本，UI 没有入口查看/清理旧版（T442/T443 均记为盲区）。
+  // 历史链 fixture（本地临时栈 project=default）用同一登录会话 API 建 v1 → PUT v2 → PUT v3；
+  // 之后全程 UI：重载第 2 步默认 1 行 → 勾选开关（GET 带 include_superseded=true）3 行 → 读取中间版本 v2 →
+  // 删除仍有前驱 v1 指向的 v2 → 409 不删数据 → 依次用 UI 删 v1（最旧，204）、v2（不再有前驱，204）、v3（当前，204）→ 空。
+  // 不声称 UI 能创建版本链（PUT 新版本由 T437 覆盖；本轮验证历史可见性与清理/409 反馈）。
+  const supersededHistory: Record<string, unknown> = {}
+  const historyIds = { v1: '', v2: '', v3: '' }
+  const historyFixture: Record<string, unknown> = { csrfPresent: calibCsrf.length > 0 }
+  if (calibCsrf.length > 0 && fixtureGroup.length > 0) {
+    const historyBody = (name: string): Record<string, unknown> => ({ project: 'default', group: fixtureGroup, name, max_boost_db: 6, points: flatPoints })
+    const v1Resp = await calibContext.request.post(BASE_URL + '/api/calibration/target-curves', { headers: { 'X-KHAEN-CSRF': calibCsrf }, data: historyBody('T444 superseded oldest') })
+    const v1Json = (await v1Resp.json().catch(() => ({}))) as Record<string, unknown>
+    historyIds.v1 = String(v1Json.id ?? '')
+    let v2Status = 0
+    let v2Json: Record<string, unknown> = {}
+    if (historyIds.v1.length > 0) {
+      const v2Resp = await calibContext.request.put(BASE_URL + '/api/calibration/target-curves/' + historyIds.v1, { headers: { 'X-KHAEN-CSRF': calibCsrf }, data: historyBody('T444 superseded middle') })
+      v2Status = v2Resp.status()
+      v2Json = (await v2Resp.json().catch(() => ({}))) as Record<string, unknown>
+      historyIds.v2 = String(v2Json.id ?? '')
+    }
+    let v3Status = 0
+    let v3Json: Record<string, unknown> = {}
+    if (historyIds.v2.length > 0) {
+      const v3Resp = await calibContext.request.put(BASE_URL + '/api/calibration/target-curves/' + historyIds.v2, { headers: { 'X-KHAEN-CSRF': calibCsrf }, data: historyBody('T444 current tip') })
+      v3Status = v3Resp.status()
+      v3Json = (await v3Resp.json().catch(() => ({}))) as Record<string, unknown>
+      historyIds.v3 = String(v3Json.id ?? '')
+    }
+    historyFixture.v1Status = v1Resp.status()
+    historyFixture.v1Id = historyIds.v1
+    historyFixture.v1Name = v1Json.name ?? null
+    historyFixture.v2Status = v2Status
+    historyFixture.v2Id = historyIds.v2
+    historyFixture.v2Name = v2Json.name ?? null
+    historyFixture.v2SupersededFrom = v2Json.superseded_from ?? null
+    historyFixture.v3Status = v3Status
+    historyFixture.v3Id = historyIds.v3
+    historyFixture.v3Name = v3Json.name ?? null
+    historyFixture.v3SupersededFrom = v3Json.superseded_from ?? null
+  }
+  supersededHistory.fixture = historyFixture
+  if (historyIds.v1.length > 0 && historyIds.v2.length > 0 && historyIds.v3.length > 0) {
+    await goto(page, '/calibration')
+    const historyStep2 = page.locator('.c3-step[data-step="2"]').first()
+    if ((await historyStep2.count()) > 0) {
+      await historyStep2.click()
+      await page.locator('.c3-curves').first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined)
+      await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(1)
+      await page.waitForTimeout(500)
+      const historyToggle = page.locator('.c3-show-superseded__input').first()
+      supersededHistory.beforeToggle = {
+        ...(await deleteCounts()),
+        toggleCount: await historyToggle.count(),
+        toggleChecked: await historyToggle.isChecked().catch(() => null),
+        toggleLabel: (await page.locator('.c3-show-superseded').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim()
+      }
+      if ((await historyToggle.count()) > 0) {
+        api.length = 0
+        const includeReqP = page.waitForRequest((request) => request.method() === 'GET' && new URL(request.url()).pathname === '/api/calibration/target-curves' && new URL(request.url()).searchParams.get('include_superseded') === 'true', { timeout: 10_000 }).catch(() => null)
+        const includeRespP = page.waitForResponse((response) => response.request().method() === 'GET' && new URL(response.url()).pathname === '/api/calibration/target-curves' && new URL(response.url()).searchParams.get('include_superseded') === 'true', { timeout: 10_000 }).catch(() => null)
+        await historyToggle.check()
+        const includeReq = await includeReqP
+        const includeResp = await includeRespP
+        await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(3)
+        await page.waitForTimeout(500)
+        supersededHistory.afterToggle = {
+          requestQuery: includeReq ? new URL(includeReq.url()).search : null,
+          getStatus: includeResp?.status() ?? null,
+          calls: api.filter((entry) => entry.method === 'GET' && entry.path === '/api/calibration/target-curves').map((entry) => entry.status),
+          ...(await deleteCounts())
+        }
+        await shot(page, 'calib-step2-show-superseded')
+        const middleRow = page.locator('.c3-curve-table tbody tr').filter({ hasText: 'T444 superseded middle' }).first()
+        await middleRow.locator('.c3-load').click()
+        await expect.poll(async () => (await page.locator('.c3-readback').first().innerText().catch(() => '')).includes(historyIds.v2), { timeout: 10_000 }).toBe(true)
+        await page.waitForTimeout(400)
+        supersededHistory.middleSelected = await deleteCounts()
+        api.length = 0
+        const midReqP = page.waitForRequest((request) => request.method() === 'DELETE' && new URL(request.url()).pathname === '/api/calibration/target-curves/' + historyIds.v2, { timeout: 15_000 }).catch(() => null)
+        const midRespP = page.waitForResponse((response) => response.request().method() === 'DELETE' && new URL(response.url()).pathname === '/api/calibration/target-curves/' + historyIds.v2, { timeout: 15_000 }).catch(() => null)
+        await page.locator('.c3-delete').first().click()
+        const midReq = await midReqP
+        const midResp = await midRespP
+        const midHeaders = midReq ? await midReq.allHeaders().catch(() => ({} as Record<string, string>)) : ({} as Record<string, string>)
+        const midText = midResp ? await midResp.text().catch(() => '') : ''
+        let midError: Record<string, unknown> | null = null
+        try { midError = (JSON.parse(midText).error ?? null) as Record<string, unknown> | null } catch { midError = null }
+        await page.locator('.c3-error').first().waitFor({ state: 'visible', timeout: 8000 }).catch(() => undefined)
+        await page.waitForTimeout(500)
+        supersededHistory.middleAttempt = {
+          requestMethod: midReq?.method() ?? null,
+          requestPath: midReq ? new URL(midReq.url()).pathname : null,
+          csrf: Boolean((midHeaders as Record<string, string>)['x-khaen-csrf']),
+          status: midResp?.status() ?? null,
+          responseCode: midError?.code ?? null,
+          responseMessage: midError?.message ?? null,
+          referencedBy: ((midError?.details as Record<string, unknown> | undefined)?.referenced_by ?? null),
+          calls: api.filter((entry) => WRITE_METHODS.has(entry.method)).map((entry) => ({ method: entry.method, path: entry.path, status: entry.status, csrf: entry.csrfHeader !== null })),
+          toastText: (await page.locator('.el-message').last().innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 300),
+          errorMain: (await page.locator('.c3-error .c3-errtext__main').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 300),
+          errorOriginal: (await page.locator('.c3-error .c3-errtext__orig').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 400),
+          ...(await deleteCounts()),
+          v1Get: await getCurve(historyIds.v1),
+          v2Get: await getCurve(historyIds.v2),
+          v3Get: await getCurve(historyIds.v3)
+        }
+        await shot(page, 'calib-step2-delete-superseded-middle-409')
+        // 同一页面上开关保持勾选；deleteCurve 后 loadCurves 仍带 include_superseded=true，所以旧版行仍在。
+        const uiDeleteHistoryRow = async (name: string, id: string, shotName?: string): Promise<Record<string, unknown>> => {
+          const row = page.locator('.c3-curve-table tbody tr').filter({ hasText: name }).first()
+          await expect.poll(async () => row.count(), { timeout: 10_000 }).toBe(1)
+          await row.locator('.c3-load').click()
+          await expect.poll(async () => (await page.locator('.c3-readback').allInnerTexts().catch(() => [] as string[])).join(' ').includes(id), { timeout: 12_000 }).toBe(true)
+          await page.waitForTimeout(350)
+          api.length = 0
+          const delReqP = page.waitForRequest((request) => request.method() === 'DELETE' && new URL(request.url()).pathname === '/api/calibration/target-curves/' + id, { timeout: 15_000 }).catch(() => null)
+          const delRespP = page.waitForResponse((response) => response.request().method() === 'DELETE' && new URL(response.url()).pathname === '/api/calibration/target-curves/' + id, { timeout: 15_000 }).catch(() => null)
+          await page.locator('.c3-delete').first().click()
+          const delReq = await delReqP
+          const delResp = await delRespP
+          const delHeaders = delReq ? await delReq.allHeaders().catch(() => ({} as Record<string, string>)) : ({} as Record<string, string>)
+          await page.waitForTimeout(1200)
+          if (shotName) await shot(page, shotName)
+          return {
+            requestMethod: delReq?.method() ?? null,
+            requestPath: delReq ? new URL(delReq.url()).pathname : null,
+            csrf: Boolean((delHeaders as Record<string, string>)['x-khaen-csrf']),
+            status: delResp?.status() ?? null,
+            calls: api.filter((entry) => WRITE_METHODS.has(entry.method)).map((entry) => ({ method: entry.method, path: entry.path, status: entry.status, csrf: entry.csrfHeader !== null })),
+            ...(await deleteCounts()),
+            v1Get: await getCurve(historyIds.v1),
+            v2Get: await getCurve(historyIds.v2),
+            v3Get: await getCurve(historyIds.v3)
+          }
+        }
+        supersededHistory.deleteOldest = await uiDeleteHistoryRow('T444 superseded oldest', historyIds.v1, 'calib-step2-superseded-oldest-deleted')
+        supersededHistory.deleteMiddle = await uiDeleteHistoryRow('T444 superseded middle', historyIds.v2, 'calib-step2-superseded-middle-deleted')
+        supersededHistory.deleteTip = await uiDeleteHistoryRow('T444 current tip', historyIds.v3, 'calib-step2-superseded-cleaned')
+      }
+    }
+  }
+  record.supersededHistory = supersededHistory
+
   writeResult('calibration', record)
   expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
   expect(errors.consoleErrors, 'console.error 必须为 0').toEqual([])
@@ -2790,6 +2936,124 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   const conflictAfterCleanup = conflictRec.afterCleanup ?? {}
   expect(conflictAfterCleanup.rows, '清理后重载第 2 步必须 0 行').toBe(0)
   expect(String(conflictAfterCleanup.curvesText ?? ''), '清理后重载第 2 步必须显示空列表提示').toContain('该工程还没有目标曲线。')
+
+  // T444：被取代旧版本可见性 + 历史版本清理/前向指针 409 硬断言。
+  const historyRec = (record.supersededHistory ?? {}) as Record<string, any>
+  const histFixture = historyRec.fixture ?? {}
+  expect(histFixture.csrfPresent, 'T444 fixture 必须能从同一登录会话拿到 CSRF').toBe(true)
+  expect(histFixture.v1Status, 'T444 fixture v1 POST 必须 201').toBe(201)
+  expect(histFixture.v1Id, 'T444 fixture v1 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
+  expect(histFixture.v2Status, 'T444 fixture PUT v2 必须 200').toBe(200)
+  expect(histFixture.v2Id, 'T444 fixture v2 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
+  expect(histFixture.v2Id, 'T444 fixture v2 id 不能等于 v1').not.toBe(histFixture.v1Id)
+  expect(histFixture.v2SupersededFrom, 'T444 fixture PUT v2 回执 superseded_from 必须为 v1').toBe(histFixture.v1Id)
+  expect(histFixture.v3Status, 'T444 fixture PUT v3 必须 200').toBe(200)
+  expect(histFixture.v3Id, 'T444 fixture v3 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
+  expect(histFixture.v3Id, 'T444 fixture v3 id 不能等于 v2').not.toBe(histFixture.v2Id)
+  expect(histFixture.v3SupersededFrom, 'T444 fixture PUT v3 回执 superseded_from 必须为 v2').toBe(histFixture.v2Id)
+  const histBefore = historyRec.beforeToggle ?? {}
+  expect(histBefore.toggleCount, '第 2 步曲线列表必须有「显示被取代版本」开关').toBe(1)
+  expect(histBefore.toggleLabel, '开关文案必须是「显示被取代版本」').toBe('显示被取代版本')
+  expect(histBefore.toggleChecked, '默认状态开关必须未勾选（列表默认只看当前版本）').toBe(false)
+  expect(histBefore.rows, '默认列表只显示当前版本：v1→v2→v3 链必须只有 1 行').toBe(1)
+  expect((histBefore.rowTexts ?? []).join(' '), '默认列表当前版本必须是 T444 current tip').toContain('T444 current tip')
+  expect((histBefore.rowTexts ?? []).join(' '), '默认列表当前行状态必须是「当前版本」').toContain('当前版本')
+  expect((histBefore.rowTexts ?? []).join(' '), '默认列表不得出现最旧被取代版本').not.toContain('T444 superseded oldest')
+  expect((histBefore.rowTexts ?? []).join(' '), '默认列表不得出现中间被取代版本').not.toContain('T444 superseded middle')
+  expect(histBefore.defaultList?.total, '默认 GET 列表 total 必须为 1').toBe(1)
+  expect(histBefore.defaultList?.ids, '默认 GET 列表只含当前版本 v3').toEqual([histFixture.v3Id])
+  expect(histBefore.allList?.total, 'include_superseded=true 的 GET 必须能读到 v1/v2/v3 共 3 条').toBe(3)
+  expect(histBefore.allList?.ids, '含 superseded 的 GET 必须包含 v1/v2/v3').toEqual(expect.arrayContaining([histFixture.v1Id, histFixture.v2Id, histFixture.v3Id]))
+  const histAfter = historyRec.afterToggle ?? {}
+  expect(String(histAfter.requestQuery ?? ''), '勾选开关必须由页面发 GET target-curves 且带 include_superseded=true').toContain('include_superseded=true')
+  expect(String(histAfter.requestQuery ?? ''), '勾选开关的 GET 必须仍带 project=default').toContain('project=default')
+  expect(histAfter.getStatus, '勾选开关后 GET 必须 200').toBe(200)
+  expect(histAfter.calls, '勾选开关必须由页面发出 GET 且 200').toContain(200)
+  expect(histAfter.rows, '勾选「显示被取代版本」后列表必须显示 3 行（v1/v2 旧版 + v3 当前）').toBe(3)
+  const histRows = (histAfter.rowTexts ?? []) as string[]
+  expect(histRows.some((text) => text.includes('T444 superseded oldest') && text.includes('已被取代')), '列表必须显示最旧版本 v1 且标记「已被取代」').toBe(true)
+  expect(histRows.some((text) => text.includes('T444 superseded middle') && text.includes('已被取代')), '列表必须显示中间版本 v2 且标记「已被取代」').toBe(true)
+  expect(histRows.some((text) => text.includes('T444 current tip') && text.includes('当前版本')), '列表必须仍显示当前版本 v3 且标记「当前版本」').toBe(true)
+  expect(histAfter.defaultList?.total, '打开开关不影响默认 GET 列表仍 total=1').toBe(1)
+  expect(histAfter.allList?.total, '打开开关后独立 GET include_superseded=true 仍 total=3').toBe(3)
+  const histSelected = historyRec.middleSelected ?? {}
+  expect(histSelected.readbackVisible, '点中间版本 v2 的「读取」后回读区必须可见').toBe(true)
+  expect(String(histSelected.readbackText ?? ''), '回读区必须显示中间版本 v2 的完整 id').toContain(histFixture.v2Id)
+  expect(histSelected.deleteDisabled, '选中中间版本 v2 后删除按钮必须可用').toBe(false)
+  const histAttempt = historyRec.middleAttempt ?? {}
+  expect(histAttempt.requestMethod, '点删除必须由页面发出 DELETE').toBe('DELETE')
+  expect(histAttempt.requestPath, 'DELETE 路径必须指向中间版本 v2').toBe('/api/calibration/target-curves/' + histFixture.v2Id)
+  expect(histAttempt.csrf, '删除历史中间版本的写请求必须带 X-KHAEN-CSRF').toBe(true)
+  expect(histAttempt.status, '删除仍有前驱 v1 指向的历史中间版本必须 409（不能删掉）').toBe(409)
+  expect(histAttempt.responseCode, 'daemon 稳定码必须是 E_TARGET_CURVE_IN_USE').toBe('E_TARGET_CURVE_IN_USE')
+  expect(String(histAttempt.responseMessage ?? ''), 'daemon 原文必须说明被其他曲线引用').toMatch(/referenced by 1 other curve/i)
+  expect(histAttempt.referencedBy, 'details.referenced_by 必须只列前驱 v1').toEqual([histFixture.v1Id])
+  expect(histAttempt.calls, '删除历史中间版本必须恰好发出一次带 CSRF 的 DELETE 并 409').toEqual([{ method: 'DELETE', path: '/api/calibration/target-curves/' + histFixture.v2Id, status: 409, csrf: true }])
+  expect(String(histAttempt.toastText ?? ''), '409 toast 主句必须直接说明目标曲线仍被引用').toContain('仍被引用')
+  expect(String(histAttempt.errorMain ?? ''), '409 内联主句必须直接说明目标曲线仍被引用').toContain('仍被引用')
+  expect(String(histAttempt.errorMain ?? ''), '409 内联主句不能再是通用「当前状态不允许该操作」').not.toContain('当前状态不允许该操作')
+  expect(String(histAttempt.errorOriginal ?? ''), '原文行必须保留 daemon code E_TARGET_CURVE_IN_USE').toContain('E_TARGET_CURVE_IN_USE')
+  expect(String(histAttempt.errorOriginal ?? ''), '原文行必须保留 daemon message（referenced by…）').toMatch(/referenced by 1 other curve/i)
+  expect(histAttempt.rows, '409 后历史链必须仍有 3 行（中间版本不得被删）').toBe(3)
+  expect(histAttempt.readbackVisible, '409 后 v2 选中/回读区必须保持可见').toBe(true)
+  expect(String(histAttempt.readbackText ?? ''), '409 后回读区必须仍显示 v2 id').toContain(histFixture.v2Id)
+  expect(histAttempt.deleteDisabled, '409 后 v2 仍在且仍选中，删除按钮必须仍可用以便重试').toBe(false)
+  expect(histAttempt.v1Get?.status, '409 后 v1 必须仍 200').toBe(200)
+  expect(histAttempt.v2Get?.status, '409 后 v2 必须仍 200（数据未被删）').toBe(200)
+  expect(histAttempt.v3Get?.status, '409 后 v3 必须仍 200').toBe(200)
+  expect(histAttempt.v1Get?.superseded_by, '409 后 v1.superseded_by 必须仍指向 v2').toBe(histFixture.v2Id)
+  expect(histAttempt.v2Get?.superseded_by, '409 后 v2.superseded_by 必须仍指向 v3').toBe(histFixture.v3Id)
+  expect(histAttempt.v3Get?.superseded_by, '409 后 v3 必须仍是当前版本（superseded_by=null）').toBeNull()
+  const histDelOld = historyRec.deleteOldest ?? {}
+  expect(histDelOld.requestMethod, '删除最旧版本 v1 必须由页面发出 DELETE').toBe('DELETE')
+  expect(histDelOld.requestPath, '删除最旧版本路径必须指向 v1').toBe('/api/calibration/target-curves/' + histFixture.v1Id)
+  expect(histDelOld.csrf, '删除最旧版本写请求必须带 X-KHAEN-CSRF').toBe(true)
+  expect(histDelOld.status, '删除最旧被取代版本 v1（无前驱指向它）必须 204').toBe(204)
+  expect(histDelOld.calls, '删除 v1 必须恰好发出一次带 CSRF 的 DELETE 并 204').toEqual([{ method: 'DELETE', path: '/api/calibration/target-curves/' + histFixture.v1Id, status: 204, csrf: true }])
+  expect(histDelOld.rows, '删 v1 后列表必须还剩 v2/v3 两行').toBe(2)
+  expect((histDelOld.rowTexts ?? []).join(' '), '删 v1 后旧版 v2 行必须仍在且标「已被取代」').toMatch(/T444 superseded middle[\s\S]*已被取代/)
+  expect((histDelOld.rowTexts ?? []).join(' '), '删 v1 后当前 v3 行必须仍在').toContain('T444 current tip')
+  expect((histDelOld.rowTexts ?? []).join(' '), '删 v1 后最旧行必须消失').not.toContain('T444 superseded oldest')
+  expect(histDelOld.allList?.total, '删 v1 后独立 include_superseded=true 列表必须 total=2').toBe(2)
+  expect(histDelOld.allList?.ids, '删 v1 后独立列表只含 v2/v3').toEqual(expect.arrayContaining([histFixture.v2Id, histFixture.v3Id]))
+  expect(histDelOld.v1Get?.status, '删 v1 后 GET v1 必须 404').toBe(404)
+  expect(histDelOld.v2Get?.status, '删 v1 后 v2 仍 200（未被连带删除）').toBe(200)
+  expect(histDelOld.v2Get?.superseded_by, '删 v1 后 v2 仍标 superseded_by=v3').toBe(histFixture.v3Id)
+  expect(histDelOld.readbackVisible, '删 v1 后回读区必须隐藏').toBe(false)
+  expect(histDelOld.deleteDisabled, '删 v1 后未选中任何曲线，删除按钮必须禁用').toBe(true)
+  expect(histDelOld.errorVisible, '删 v1 成功后不显示错误块').toBe(false)
+  const histDelMid = historyRec.deleteMiddle ?? {}
+  expect(histDelMid.requestMethod, '删除剩余旧版 v2 必须由页面发出 DELETE').toBe('DELETE')
+  expect(histDelMid.requestPath, '删除 v2 路径必须指向 v2').toBe('/api/calibration/target-curves/' + histFixture.v2Id)
+  expect(histDelMid.csrf, '删除 v2 写请求必须带 X-KHAEN-CSRF').toBe(true)
+  expect(histDelMid.status, 'v1 已删后 v2 无前驱指向它，删除旧版 v2 必须 204').toBe(204)
+  expect(histDelMid.calls, '删除 v2 必须恰好发出一次带 CSRF 的 DELETE 并 204').toEqual([{ method: 'DELETE', path: '/api/calibration/target-curves/' + histFixture.v2Id, status: 204, csrf: true }])
+  expect(histDelMid.rows, '删 v2 后列表必须只剩当前版本 v3 一行').toBe(1)
+  expect((histDelMid.rowTexts ?? []).join(' '), '唯一行必须是 T444 current tip 且为「当前版本」').toMatch(/T444 current tip[\s\S]*当前版本/)
+  expect((histDelMid.rowTexts ?? []).join(' '), '删 v2 后不得再出现被取代行').not.toContain('已被取代')
+  expect(histDelMid.allList?.total, '删 v2 后独立 include_superseded=true 列表必须 total=1').toBe(1)
+  expect(histDelMid.allList?.ids, '删 v2 后独立列表只含 v3').toEqual([histFixture.v3Id])
+  expect(histDelMid.v1Get?.status, '删 v2 后 GET v1 仍 404').toBe(404)
+  expect(histDelMid.v2Get?.status, '删 v2 后 GET v2 必须 404').toBe(404)
+  expect(histDelMid.v3Get?.status, '删 v2 后当前 v3 仍 200').toBe(200)
+  expect(histDelMid.v3Get?.superseded_by, '删 v2 后 v3 必须仍是当前版本').toBeNull()
+  const histDelTip = historyRec.deleteTip ?? {}
+  expect(histDelTip.requestMethod, '删除当前版本 v3 必须由页面发出 DELETE').toBe('DELETE')
+  expect(histDelTip.requestPath, '删除当前版本路径必须指向 v3').toBe('/api/calibration/target-curves/' + histFixture.v3Id)
+  expect(histDelTip.csrf, '删除当前版本写请求必须带 X-KHAEN-CSRF').toBe(true)
+  expect(histDelTip.status, '无前驱时删除当前版本 v3 必须 204').toBe(204)
+  expect(histDelTip.calls, '删除 v3 必须恰好发出一次带 CSRF 的 DELETE 并 204').toEqual([{ method: 'DELETE', path: '/api/calibration/target-curves/' + histFixture.v3Id, status: 204, csrf: true }])
+  expect(histDelTip.rows, '删 v3 后已保存曲线列表必须 0 行').toBe(0)
+  expect(String(histDelTip.curvesText ?? ''), '删空后必须显示空列表提示「该工程还没有目标曲线。」').toContain('该工程还没有目标曲线。')
+  expect(histDelTip.allList?.total, '删空后独立 include_superseded=true 列表必须 total=0').toBe(0)
+  expect(histDelTip.allList?.ids, '删空后独立列表必须为空').toEqual([])
+  expect(histDelTip.defaultList?.total, '删空后默认列表必须 total=0').toBe(0)
+  expect(histDelTip.v1Get?.status, '删空后 GET v1 必须 404').toBe(404)
+  expect(histDelTip.v2Get?.status, '删空后 GET v2 必须 404').toBe(404)
+  expect(histDelTip.v3Get?.status, '删空后 GET v3 必须 404').toBe(404)
+  expect(histDelTip.readbackVisible, '删空后回读区必须隐藏').toBe(false)
+  expect(histDelTip.deleteDisabled, '删空后删除按钮必须禁用').toBe(true)
+
 })
 
 // ---------------------------------------------------------------------------

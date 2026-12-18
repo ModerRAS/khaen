@@ -230,6 +230,8 @@ export interface CalibV3State {
   curves: CalibV3CurvesResponse | null
   curvesPhase: CalibV3Phase
   curvesError: CalibrationErrorInfo | null
+  /** T444：是否在已保存曲线列表里显示被取代的旧版本（GET include_superseded=true）。 */
+  curvesIncludeSuperseded: boolean
   curve: CalibV3CurveDraftState
   measure: CalibV3MeasureState
   solve: CalibV3SolveState
@@ -257,6 +259,7 @@ export function createInitialCalibV3State(): CalibV3State {
     curves: null,
     curvesPhase: 'loading',
     curvesError: null,
+    curvesIncludeSuperseded: false,
     curve: {
       group: '',
       points: createFlatCurve(),
@@ -771,6 +774,8 @@ export interface CalibV3ControllerDeps {
 export interface CalibV3Controller {
   loadGroups(): Promise<CalibV3Result<CalibV3GroupsResponse>>
   loadCurves(): Promise<CalibV3Result<CalibV3CurvesResponse>>
+  /** T444：切换「显示被取代版本」并重读列表（默认 false：只含当前版本）。 */
+  setCurveListIncludeSuperseded(value: boolean): Promise<CalibV3Result<CalibV3CurvesResponse>>
   loadCurve(id: string): Promise<CalibV3Result<CalibV3CurveDetail>>
   newCurve(): void
   resetToFlat(): void
@@ -847,7 +852,10 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     state.curvesError = null
     try {
       const project = normalizeProject(state.project)
-      const response = await deps.api.listCurves(project === null ? {} : { project })
+      // 默认请求体保持 { project } 不变；只有用户打开「显示被取代版本」才带 includeSuperseded=true。
+      const params: { project?: string; includeSuperseded?: boolean } = project === null ? {} : { project }
+      if (state.curvesIncludeSuperseded) params.includeSuperseded = true
+      const response = await deps.api.listCurves(params)
       state.curves = response
       state.curvesPhase = 'ready'
       syncSolveSelection()
@@ -857,6 +865,11 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
       state.curvesError = classifyCalibrationError(error)
       return failure(error)
     }
+  }
+
+  async function setCurveListIncludeSuperseded(value: boolean): Promise<CalibV3Result<CalibV3CurvesResponse>> {
+    state.curvesIncludeSuperseded = value
+    return loadCurves()
   }
 
   function applyDetail(detail: CalibV3CurveDetail): void {
@@ -1570,6 +1583,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   return {
     loadGroups,
     loadCurves,
+    setCurveListIncludeSuperseded,
     loadCurve,
     newCurve,
     resetToFlat,

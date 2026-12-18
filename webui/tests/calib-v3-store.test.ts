@@ -322,6 +322,67 @@ test('loadGroups stores backend groups and picks the all group; unavailable stay
   assert.equal(second.curve.group, '')
 })
 
+/**
+ * T444：「显示被取代版本」开关。
+ * 默认请求必须仍只带 project（不改变既有行为）；打开后带 includeSuperseded=true 重读旧版本 + 当前版本，
+ * 关闭后恢复不带该参数。历史旧版可见/可清理依赖这条 GET 参数真正发出去。
+ */
+test('T444: include-superseded toggle sends include_superseded=true only when enabled and reloads history', async () => {
+  const state = createInitialCalibV3State()
+  assert.equal(state.curvesIncludeSuperseded, false, '默认不显示被取代旧版本')
+  const oldCurve = curveSummary({ id: 'a'.repeat(64), name: 'old version', superseded_by: 'b'.repeat(64) })
+  const newCurve = curveSummary({ id: 'b'.repeat(64), name: 'current version', superseded_by: null })
+  const seen: Array<Record<string, unknown>> = []
+  const { controller } = makeController(state, {
+    listCurves: async (params = {}) => {
+      seen.push(params as Record<string, unknown>)
+      const include = (params as { includeSuperseded?: boolean }).includeSuperseded === true
+      return include
+        ? emptyCurves({ total: 2, curves: [oldCurve, newCurve] })
+        : emptyCurves({ total: 1, curves: [newCurve] })
+    }
+  })
+  const first = await controller.loadCurves()
+  assert.ok(first.ok)
+  assert.deepEqual(seen[0], { project: 'default' }, '默认请求不能多带 includeSuperseded')
+  assert.equal('includeSuperseded' in seen[0], false)
+  assert.equal(state.curves?.total, 1)
+  assert.equal(state.curves?.curves[0]?.id, newCurve.id)
+  const on = await controller.setCurveListIncludeSuperseded(true)
+  assert.ok(on.ok)
+  assert.equal(state.curvesIncludeSuperseded, true)
+  assert.deepEqual(seen[1], { project: 'default', includeSuperseded: true }, '打开开关必须带 include_superseded=true')
+  assert.equal(state.curves?.total, 2)
+  assert.deepEqual(state.curves?.curves.map((curve) => curve.superseded_by), ['b'.repeat(64), null], '旧版本 + 当前版本都进入列表')
+  assert.equal(state.curvesPhase, 'ready')
+  const off = await controller.setCurveListIncludeSuperseded(false)
+  assert.ok(off.ok)
+  assert.equal(state.curvesIncludeSuperseded, false)
+  assert.deepEqual(seen[2], { project: 'default' }, '关闭开关后恢复原请求')
+  assert.equal(state.curves?.total, 1)
+})
+
+test('T444: include-superseded reload failure shows curves error and does not drop the previous list', async () => {
+  const state = createInitialCalibV3State()
+  const current = curveSummary({ id: 'b'.repeat(64), name: 'current version', superseded_by: null })
+  let calls = 0
+  const { controller } = makeController(state, {
+    listCurves: async () => {
+      calls += 1
+      if (calls === 1) return emptyCurves({ total: 1, curves: [current] })
+      throw new ApiError({ status: 500, code: 'E_INTERNAL', message: 'list failed' })
+    }
+  })
+  await controller.loadCurves()
+  assert.equal(state.curvesPhase, 'ready')
+  const result = await controller.setCurveListIncludeSuperseded(true)
+  assert.equal(result.ok, false)
+  assert.equal(state.curvesIncludeSuperseded, true, '开关保留用户选择')
+  assert.equal(state.curvesPhase, 'error', '失败必须显式进入 error 态（不显示假成功列表）')
+  assert.equal(state.curvesError?.status, 500)
+  assert.equal(state.curves?.total, 1, '失败时不清掉最后一次成功的列表，页面用错误块提示重试')
+})
+
 test('saveCurve exposes E_TARGET_CURVE_INVALID details.reason verbatim', async () => {
   const state = createInitialCalibV3State()
   state.curve.group = 'front'
