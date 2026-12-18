@@ -134,6 +134,11 @@ a:hover {
   top: var(--khaen-header-h);
   bottom: 0;
   left: 0;
+  /* T440: v2.css gives .app-sidebar height:100vh; with top:56px (and bottom:0) that over-constrains the box,
+     pushing the sidebar bottom to y=900 on a 844-high phone — the footer buttons (refresh/theme/user menu)
+     sit at y=832..876, clipped by the viewport and unreachable (scrollHeight==clientHeight, cannot scroll).
+     top+bottom already size the drawer exactly; height:auto lets them win on mobile. */
+  height: auto;
   width: var(--khaen-sidebar-w);
   max-width: 82vw;
   transform: translateX(-100%);
@@ -723,4 +728,3 @@ a:hover {
 :where(.actions, .k-row, .k-between, .k-kbar, .k-chips, .toolbar, .k-pagehead, .status-band) {
   flex-wrap: wrap;
 }
-

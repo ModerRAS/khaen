@@ -212,9 +212,12 @@ function daemonError(bodyText: string): { code: string | null; message: string |
 }
 
 /** 一次「登录态上下文」：API 登录（走真 daemon，Cookie 与页面共用同一罐）。 */
-async function newLoggedInPage(browser: import('@playwright/test').Browser): Promise<Page> {
+async function newLoggedInPage(
+  browser: import('@playwright/test').Browser,
+  viewport: { width: number; height: number } = { width: 1440, height: 960 }
+): Promise<Page> {
   const context = await browser.newContext({
-    viewport: { width: 1440, height: 960 },
+    viewport,
     locale: 'zh-CN',
     timezoneId: 'Asia/Shanghai',
     reducedMotion: 'reduce',
@@ -233,7 +236,7 @@ test.beforeAll(() => {
 
 test.describe.configure({ mode: 'serial' })
 
-// T429：串行 9 条各自 newContext，却不关闭；WebKit 跑到第 8 条 calibration 时
+// T429：串行每条各自 newContext，却不关闭；WebKit 跑到第 8 条 calibration 时
 // page.goto('/calibration') 卡满 30s（单独跑 9.4s 通过），Firefox 同样需防连接/上下文累积。
 // 每条结束统一关闭本浏览器打开的全部 context，确保下一引擎/下一条都是干净连接。
 test.afterEach(async ({ browser }) => {
@@ -738,6 +741,171 @@ test('shell: 侧栏 11 项逐个点击导航 + 主题/折叠/刷新/语言/改�
   writeResult('shell-controls', { collapse, theme, refresh, menuLocale, passwordNav, writes })
 
   await shot(page, 'shell-ends')
+  expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
+  expect(errors.consoleErrors, 'console.error 必须为 0').toEqual([])
+})
+
+// ---------------------------------------------------------------------------
+// 4b. 移动端抽屉（T440）：此前所有真 daemon 审计都在 1440 桌面视口，<768 的头部「打开导航」按钮、
+//     抽屉、遮罩、Escape、导航后自动收起在真浏览器里从未被点过（acceptance 手机用例只验布局/触控尺寸）。
+// ---------------------------------------------------------------------------
+test('mobile-drawer: 390×844 抽屉打开 → 遮罩/Esc 关闭 + 抽屉内导航后自动收起（只读）', async ({ browser }) => {
+  const page = await newLoggedInPage(browser, { width: 390, height: 844 })
+  const api = watchApi(page)
+  const errors = watchErrors(page)
+  await goto(page, '/')
+
+  type DrawerState = {
+    mobileClass: boolean | null
+    drawerOpen: boolean | null
+    headerVisible: boolean
+    menuButtonCount: number
+    menuButtonVisible: boolean
+    sidebarCount: number
+    backdropCount: number
+    url: string
+  }
+  const readDrawerState = async (): Promise<DrawerState> => {
+    const shell = page.locator('.app-shell').first()
+    const menuBtn = page.locator('.app-header button[aria-label="打开导航"]').first()
+    return {
+      mobileClass: await shell.evaluate((element) => element.classList.contains('app-shell--mobile')).catch(() => null),
+      drawerOpen: await shell.evaluate((element) => element.classList.contains('is-drawer-open')).catch(() => null),
+      headerVisible: await page.locator('.app-header').first().isVisible().catch(() => false),
+      menuButtonCount: await menuBtn.count(),
+      menuButtonVisible: await menuBtn.isVisible().catch(() => false),
+      sidebarCount: await page.locator('.app-sidebar').count(),
+      backdropCount: await page.locator('.drawer-backdrop').count(),
+      url: new URL(page.url()).pathname
+    }
+  }
+  const record: Record<string, unknown> = { initial: await readDrawerState() }
+  const initial = record.initial as DrawerState
+  const menuButton = page.locator('.app-header button[aria-label="打开导航"]').first()
+  if (initial.menuButtonCount === 1) {
+    await menuButton.click()
+    await page.waitForTimeout(500)
+    record.afterOpen = await readDrawerState()
+    const sidebar = page.locator('.app-sidebar').first()
+    record.sidebarVisibleAfterOpen = await sidebar.isVisible().catch(() => false)
+    record.sidebarBoxAfterOpen = await sidebar.boundingBox().catch(() => null)
+    record.drawerNavCount = await page.locator('.app-sidebar a.nav-item').count()
+    record.drawerNavLabels = await page.locator('.app-sidebar .nav-item__label').allInnerTexts().catch(() => [] as string[])
+    record.drawerBrandVisible = await page.locator('.app-sidebar .brand__name').first().isVisible().catch(() => false)
+    record.brandCollapseCount = await page.locator('.app-sidebar .brand__collapse').count()
+    record.footerButtonsVisible = await page
+      .locator('.app-sidebar .sidebar-footer button')
+      .evaluateAll((nodes) => nodes.filter((node) => { const rect = node.getBoundingClientRect(); return rect.width > 0 && rect.height > 0 }).length)
+      .catch(() => 0)
+    // T440：不仅要有尺寸——抽屉底部三个按钮必须真的落在 390×844 视口里。v2.css 的 height:100vh 叠在
+    // main.css 移动抽屉 top:56px 上会把侧栏底边推到 y=900（屏外 56px），footer 按钮就点不到了。
+    record.footerButtons = await page
+      .locator('.app-sidebar .sidebar-footer button')
+      .evaluateAll((nodes) =>
+        nodes.map((node) => {
+          const rect = node.getBoundingClientRect()
+          return {
+            label: node.getAttribute('aria-label') ?? '',
+            top: Math.round(rect.top),
+            bottom: Math.round(rect.bottom),
+            left: Math.round(rect.left),
+            right: Math.round(rect.right),
+            inViewport: rect.top >= 0 && rect.bottom <= window.innerHeight && rect.left >= 0 && rect.right <= window.innerWidth
+          }
+        })
+      )
+      .catch(() => [] as Array<Record<string, unknown>>)
+    record.sidebarMetrics = await sidebar
+      .evaluate((element) => {
+        const rect = element.getBoundingClientRect()
+        return {
+          clientHeight: element.clientHeight,
+          scrollHeight: element.scrollHeight,
+          scrollTop: element.scrollTop,
+          rectTop: Math.round(rect.top),
+          rectBottom: Math.round(rect.bottom),
+          innerHeight: window.innerHeight
+        }
+      })
+      .catch(() => null)
+    record.backdropVisible = await page.locator('.drawer-backdrop').first().isVisible().catch(() => false)
+    await shot(page, 'mobile-drawer-open')
+    // 遮罩露在抽屉右边的区域（抽屉宽 232，点在 x=360）→ 点击必须关闭抽屉。
+    await page.locator('.drawer-backdrop').first().click({ position: { x: 360, y: 400 } })
+    await page.waitForTimeout(500)
+    record.afterBackdropClick = await readDrawerState()
+    const afterBackdrop = record.afterBackdropClick as DrawerState
+    if (afterBackdrop.menuButtonCount === 1) {
+      await menuButton.click()
+      await page.waitForTimeout(400)
+      record.reopenedForEsc = await readDrawerState()
+      await page.keyboard.press('Escape')
+      await page.waitForTimeout(450)
+      record.afterEscape = await readDrawerState()
+    }
+    const afterEscape = record.afterEscape as DrawerState | undefined
+    if (afterEscape?.menuButtonCount === 1) {
+      await menuButton.click()
+      await page.waitForTimeout(400)
+      const formatLink = page.locator('.app-sidebar a.nav-item[href="/format"]').first()
+      record.drawerLinkVisible = await formatLink.isVisible().catch(() => false)
+      await formatLink.click()
+      await page.waitForTimeout(900)
+      record.afterNavClick = await readDrawerState()
+      record.formatHeading = (await page.locator('.app-main').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 200)
+      await shot(page, 'mobile-drawer-after-nav')
+    }
+  }
+  const writes = api.filter((entry) => WRITE_METHODS.has(entry.method)).map((entry) => entry.method + ' ' + entry.path)
+  record.writes = writes
+  writeResult('mobile-drawer', record)
+
+  const afterOpen = record.afterOpen as DrawerState | undefined
+  const afterBackdrop = record.afterBackdropClick as DrawerState | undefined
+  const afterEscape = record.afterEscape as DrawerState | undefined
+  const afterNav = record.afterNavClick as DrawerState | undefined
+  const drawerBox = record.sidebarBoxAfterOpen as { x: number; y: number; width: number; height: number } | null
+  expect(initial.mobileClass, '390 宽必须进入 app-shell--mobile（<768 断点）').toBe(true)
+  expect(initial.drawerOpen, '初始不应是抽屉打开态').toBe(false)
+  expect(initial.headerVisible, '移动端必须显示带菜单按钮的 .app-header').toBe(true)
+  expect(initial.menuButtonCount, '移动端头部必须有「打开导航」按钮').toBe(1)
+  expect(initial.menuButtonVisible, '「打开导航」按钮必须可见').toBe(true)
+  expect(initial.sidebarCount, '抽屉关闭时不应渲染侧栏').toBe(0)
+  expect(initial.backdropCount, '抽屉关闭时不应渲染遮罩').toBe(0)
+  expect(afterOpen, '点「打开导航」后必须有读回状态').toBeDefined()
+  expect(afterOpen?.mobileClass).toBe(true)
+  expect(afterOpen?.drawerOpen, '点「打开导航」后必须进入 is-drawer-open').toBe(true)
+  expect(afterOpen?.sidebarCount, '抽屉打开后必须渲染侧栏').toBe(1)
+  expect(afterOpen?.backdropCount, '抽屉打开后必须渲染遮罩').toBe(1)
+  expect(record.sidebarVisibleAfterOpen, '抽屉打开后侧栏必须可见').toBe(true)
+  expect(drawerBox !== null && drawerBox.x >= 0 && drawerBox.x + drawerBox.width <= 390, '抽屉必须滑入 390 宽视口内（不能仍被 translateX(-100%) 留在屏外）').toBe(true)
+  expect(record.drawerNavCount, '抽屉必须列出 11 个导航项').toBe(NAV.length)
+  expect(((record.drawerNavLabels as string[]) ?? []).length, '抽屉展开态应显示 11 个导航文字标签').toBe(NAV.length)
+  expect(record.drawerBrandVisible, '抽屉必须显示品牌名').toBe(true)
+  expect(record.brandCollapseCount, '移动端抽屉没有桌面侧栏的折叠按钮').toBe(0)
+  expect(Number(record.footerButtonsVisible ?? 0), '抽屉底部刷新/主题/用户菜单三个按钮必须可见').toBe(3)
+  const footerButtons = (record.footerButtons as Array<{ label?: string; inViewport?: boolean }> | undefined) ?? []
+  const sidebarMetrics = record.sidebarMetrics as { rectTop?: number; rectBottom?: number; innerHeight?: number } | null
+  expect(footerButtons.length, '抽屉底部应捕到刷新/主题/用户菜单三个按钮').toBe(3)
+  expect(footerButtons.every((button) => button.inViewport === true), '抽屉底部三个按钮必须全部落在视口内（不能被 100vh+56px 推到屏外）: ' + JSON.stringify(footerButtons)).toBe(true)
+  expect(Number(sidebarMetrics?.rectBottom ?? 9999), '抽屉下边缘不得超出视口底部: ' + JSON.stringify(sidebarMetrics)).toBeLessThanOrEqual(Number(sidebarMetrics?.innerHeight ?? 0) + 1)
+  expect(Number(sidebarMetrics?.rectTop ?? 0), '抽屉上边缘应紧贴 56px 头部下方').toBe(56)
+  expect(record.backdropVisible, '抽屉打开后遮罩必须可见').toBe(true)
+  expect(afterBackdrop?.drawerOpen, '点遮罩后抽屉必须关闭').toBe(false)
+  expect(afterBackdrop?.sidebarCount, '点遮罩后侧栏必须卸载').toBe(0)
+  expect(afterBackdrop?.backdropCount, '点遮罩后遮罩必须消失').toBe(0)
+  expect((record.reopenedForEsc as DrawerState | undefined)?.drawerOpen, '遮罩关闭后再次点菜单必须能重新打开').toBe(true)
+  expect(afterEscape?.drawerOpen, '按 Escape 后抽屉必须关闭').toBe(false)
+  expect(afterEscape?.sidebarCount).toBe(0)
+  expect(afterEscape?.backdropCount).toBe(0)
+  expect(record.drawerLinkVisible, '抽屉内导航链接必须可点（/format）').toBe(true)
+  expect(afterNav, '抽屉内点导航后必须有读回状态').toBeDefined()
+  expect(afterNav?.drawerOpen, '抽屉里点导航后必须自动收起（不能留在页面上挡住内容）').toBe(false)
+  expect(afterNav?.sidebarCount).toBe(0)
+  expect(afterNav?.backdropCount).toBe(0)
+  expect(afterNav?.url, '点抽屉里的「音频格式」必须路由到 /format').toBe('/format')
+  expect(String(record.formatHeading ?? ''), '导航后主内容区必须真的渲染音频格式页').toContain('音频格式')
+  expect(writes, '移动抽屉只读巡检（打开/遮罩/Esc/导航）全程不得发出写请求').toEqual([])
   expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
   expect(errors.consoleErrors, 'console.error 必须为 0').toEqual([])
 })

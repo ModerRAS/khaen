@@ -99,7 +99,7 @@ KHAEN_AUDIT_EVIDENCE=test-results/audit-evidence-firefox npx playwright test --c
 2. `Run E2E (calibration compare step, mock backend)` → `playwright.compare.config.ts`，5 条 × 3 引擎 = 15。
 3. `Run E2E (prototype-v2 acceptance, mock backend)` → `playwright.acceptance.config.ts`，8 条 × 3 引擎 = 24（`KHAEN_MOCK_EVENTS_SSE=1`）。
 4. `Run E2E (WebUI control tour, mock backend)` → `playwright.mock.config.ts`，chromium 与 webkit 各 1 条**分别调用**（同一 mock 进程不能先后跑两引擎的初始化登录）。
-5. `Run E2E (real-daemon WebUI audit, local temp stack)` → `playwright.audit.config.ts`，chromium / webkit / firefox 各 8 passed + 1 skipped（volume 在 process 目标下按设计 skip），**逐引擎独立调用**、各自新栈与证据目录。
+5. `Run E2E (real-daemon WebUI audit, local temp stack)` → `playwright.audit.config.ts`，chromium / webkit / firefox 各 9 passed + 1 skipped（含 T440 的 390×844 移动抽屉只读巡检；volume 在 process 目标下按设计 skip），**逐引擎独立调用**、各自新栈与证据目录。
 
 ---
 
