@@ -2773,6 +2773,126 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
         currentGet: await getCurve(branchIds.current),
         copyGet: await getCurve(branchIds.copy)
       }
+      // T446：同组出现两条当前版本后，第 3 步的求解曲线选择必须跟随"刚保存的当前曲线"（新副本），
+      // 不能停留在保存前自动补上的旧当前版本；下拉必须同时列出两条当前版本且绝不包含被取代旧版。
+      // 切换下拉只是本地选择（不发写请求）；只有用户明确选择后才让求解按钮可用。
+      const multiCurrent: Record<string, unknown> = {}
+      const step3T446 = page.locator('.c3-step[data-step="3"]').first()
+      if ((await step3T446.count()) > 0) {
+        api.length = 0
+        await step3T446.click()
+        await page.locator('[data-testid="solve-panel"]').first().waitFor({ state: 'visible', timeout: 8000 }).catch(() => undefined)
+        await page.waitForTimeout(800)
+        const groupSel = page.locator('.c3-solve-group').first()
+        const curveSel = page.locator('.c3-solve-curve').first()
+        const solveBtn = page.locator('.c3-solve').first()
+        const warning = page.locator('.c3-panel p.k-small.warn').first()
+        const readOptions = async (): Promise<Array<{ value: string; text: string }>> =>
+          curveSel.locator('option').evaluateAll((nodes) => nodes.map((node) => ({ value: (node as HTMLOptionElement).value, text: (node.textContent ?? '').replace(/\s+/g, ' ').trim() })))
+        multiCurrent.group = await groupSel.inputValue().catch(() => '')
+        multiCurrent.options = await readOptions()
+        multiCurrent.initialValue = await curveSel.inputValue().catch(() => '')
+        multiCurrent.initialButtonDisabled = await solveBtn.isDisabled().catch(() => null)
+        multiCurrent.initialWarningVisible = await warning.isVisible().catch(() => false)
+        multiCurrent.initialWarningText = (await warning.innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 200)
+        await shot(page, 'calib-step3-t446-multi-current-initial')
+        await curveSel.selectOption(branchIds.current)
+        await page.waitForTimeout(350)
+        multiCurrent.afterSelectOriginal = {
+          value: await curveSel.inputValue().catch(() => ''),
+          buttonDisabled: await solveBtn.isDisabled().catch(() => null),
+          warningVisible: await warning.isVisible().catch(() => false)
+        }
+        await curveSel.selectOption(branchIds.copy)
+        await page.waitForTimeout(350)
+        multiCurrent.afterSelectCopy = {
+          value: await curveSel.inputValue().catch(() => ''),
+          buttonDisabled: await solveBtn.isDisabled().catch(() => null),
+          warningVisible: await warning.isVisible().catch(() => false)
+        }
+        multiCurrent.finalValue = await curveSel.inputValue().catch(() => '')
+        multiCurrent.writes = api.filter((entry) => WRITE_METHODS.has(entry.method)).map((entry) => ({ method: entry.method, path: entry.path, status: entry.status }))
+        await shot(page, 'calib-step3-t446-multi-current-selected')
+      }
+      supersededSave.multiCurrentSolve = multiCurrent
+
+      // T446：T444/T445 新控件在 390×844 英文界面下可用且不横向溢出（默认 2 行当前 → 勾选 3 行含旧版 → 读旧版）。
+      const mobileEnglish: Record<string, unknown> = {}
+      const mobile = await newLoggedInPage(browser, { width: 390, height: 844 })
+      const mobileErrors = watchErrors(mobile)
+      await mobile.addInitScript(() => {
+        try { window.localStorage.setItem('khaen.locale', 'en-US') } catch { /* ignore */ }
+      })
+      await goto(mobile, '/calibration')
+      const mobileStep2 = mobile.locator('.c3-step[data-step="2"]').first()
+      if ((await mobileStep2.count()) > 0) {
+        await mobileStep2.click()
+        await mobile.locator('.c3-curves').first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined)
+        await expect.poll(async () => mobile.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(2)
+        await mobile.waitForTimeout(500)
+        const mobileToggle = mobile.locator('.c3-show-superseded__input').first()
+        mobileEnglish.viewport = { width: 390, height: 844 }
+        mobileEnglish.htmlLang = await mobile.evaluate(() => document.documentElement.lang).catch(() => null)
+        mobileEnglish.stored = await mobile.evaluate(() => localStorage.getItem('khaen.locale')).catch(() => null)
+        mobileEnglish.defaultRows = await mobile.locator('.c3-curve-table tbody tr').count()
+        mobileEnglish.toggleLabel = (await mobile.locator('.c3-show-superseded').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim()
+        mobileEnglish.toggleChecked = await mobileToggle.isChecked().catch(() => null)
+        if ((await mobileToggle.count()) > 0) {
+          await mobileToggle.check()
+          await expect.poll(async () => mobile.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(3)
+          await mobile.waitForTimeout(500)
+          mobileEnglish.toggledRows = await mobile.locator('.c3-curve-table tbody tr').count()
+          await shot(mobile, 'calib-mobile-390x844-en-t446-toggled')
+          const oldRowMobile = mobile.locator('.c3-curve-table tbody tr').filter({ hasText: 'T445 draft source' }).first()
+          await oldRowMobile.locator('.c3-load').click()
+          await expect.poll(async () => (await mobile.locator('.c3-readback').allInnerTexts().catch(() => [] as string[])).join(' ').includes(branchIds.old), { timeout: 10_000 }).toBe(true)
+          const mobileNotice = mobile.locator('.c3-superseded-notice').first()
+          await mobileNotice.waitFor({ state: 'visible', timeout: 8_000 }).catch(() => undefined)
+          await mobileNotice.scrollIntoViewIfNeeded().catch(() => undefined)
+          await mobile.waitForTimeout(600)
+          mobileEnglish.noticeVisible = await mobileNotice.isVisible().catch(() => false)
+          mobileEnglish.noticeRole = await mobileNotice.getAttribute('role').catch(() => null)
+          mobileEnglish.noticeText = (await mobileNotice.allInnerTexts().catch(() => [] as string[])).join(' ').replace(/\s+/g, ' ').trim().slice(0, 500)
+          mobileEnglish.saveLabel = (await mobile.locator('.c3-save').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim()
+          mobileEnglish.curvesTitle = (await mobile.locator('.c3-curves h4').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim()
+          mobileEnglish.layout = await mobile.evaluate(() => {
+            const rect = (selector: string): { left: number; right: number; top: number; bottom: number } | null => {
+              const el = document.querySelector(selector)
+              if (el === null) return null
+              const r = el.getBoundingClientRect()
+              return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom) }
+            }
+            const selectors = ['.c3-curves > .k-between', '.c3-show-superseded', '.c3-name', '.c3-save', '.c3-superseded-notice']
+            const rects: Record<string, { left: number; right: number; top: number; bottom: number } | null> = {}
+            const offenders: string[] = []
+            for (const selector of selectors) {
+              const r = rect(selector)
+              rects[selector] = r
+              if (r !== null && (r.left < -0.5 || r.right > window.innerWidth + 0.5)) offenders.push(selector)
+            }
+            const table = rect('.c3-curve-table')
+            rects['.c3-curve-table'] = table
+            const scrollerEl = document.querySelector('.c3-curves .k-scroll-x')
+            const tableScroller = scrollerEl === null ? null : { clientWidth: scrollerEl.clientWidth, scrollWidth: scrollerEl.scrollWidth, overflowX: window.getComputedStyle(scrollerEl).overflowX }
+            const notice = rect('.c3-superseded-notice')
+            return {
+              innerWidth: window.innerWidth,
+              innerHeight: window.innerHeight,
+              clientWidth: document.documentElement.clientWidth,
+              scrollWidth: document.documentElement.scrollWidth,
+              offenders,
+              rects,
+              table,
+              tableScroller,
+              noticeInViewport: notice !== null && notice.top >= -0.5 && notice.bottom <= window.innerHeight + 0.5
+            }
+          })
+          await shot(mobile, 'calib-mobile-390x844-en-t446-superseded-loaded')
+        }
+      }
+      mobileEnglish.errors = { pageErrors: mobileErrors.pageErrors.slice(), consoleErrors: mobileErrors.consoleErrors.slice() }
+      supersededSave.mobileEnglish = mobileEnglish
+      await mobile.context().close().catch(() => undefined)
       const cleanupStatuses: Record<string, number | null> = {}
       for (const [key, id] of [['copy', branchIds.copy], ['old', branchIds.old], ['current', branchIds.current]] as Array<[string, string]>) {
         if (id.length === 0) continue
@@ -3232,6 +3352,50 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(saveAfter.copyGet?.name, 'T445：新副本 name 必须为改名后的值').toBe('T445 draft saved copy')
   expect(saveAfter.copyGet?.superseded_by, 'T445：新副本 detail 的 superseded_by 必须为 null').toBeNull()
   expect(saveAfter.copyGet?.base_id, 'T445：另存新曲线不得悄悄写 base_id 改动请求').toBeNull()
+  // T446：同组两条当前曲线时的第 3 步求解选择 + T444/T445 新控件英文/390×844 移动端。
+  const multiRec = (saveRec.multiCurrentSolve ?? {}) as Record<string, any>
+  const multiOptions = (multiRec.options ?? []) as Array<{ value: string; text: string }>
+  expect(multiOptions.length, '求解曲线下拉必须是一个占位 option + 两条当前版本').toBe(3)
+  expect(multiOptions[0]?.value, '求解下拉第一个 option 必须是占位空值（先选择…）').toBe('')
+  expect(multiOptions.slice(1).map((option) => option.value), '求解下拉必须同时包含原当前版本与新副本').toEqual(expect.arrayContaining([saveFix.currentId, saveAttempt.responseId]))
+  expect(multiOptions.slice(1).map((option) => option.value), '求解下拉只能有两条当前版本').toHaveLength(2)
+  expect(multiOptions.some((option) => option.value === saveFix.oldId), '被取代旧版即使显示在列表中也绝不能进入求解下拉').toBe(false)
+  const multiOptionTexts = (multiOptions.slice(1).map((option) => option.text) ?? []).join(' ')
+  expect(multiOptionTexts, '求解下拉文案必须含原当前版本名').toContain('T445 draft current')
+  expect(multiOptionTexts, '求解下拉文案必须含另存的新副本名').toContain('T445 draft saved copy')
+  expect(String(multiRec.group ?? ''), '求解组必须与第 2 步曲线组一致').toBe(curveRec.group)
+  expect(multiRec.initialValue, 'T446：保存新当前副本后第 3 步必须默认选中刚保存的新副本（不能停留在保存前自动补上的旧当前版本）').toBe(saveAttempt.responseId)
+  expect(multiRec.initialButtonDisabled, '默认已选中刚保存的当前曲线时求解按钮必须可用').toBe(false)
+  expect(multiRec.initialWarningVisible, '已选中曲线时不应显示「先选择目标曲线」警告').toBe(false)
+  const selOriginal = multiRec.afterSelectOriginal ?? {}
+  expect(selOriginal.value, 'T446：下拉显式切到原当前版本后选择值必须随之改变').toBe(saveFix.currentId)
+  expect(selOriginal.buttonDisabled, '选择原当前版本后求解按钮必须可用').toBe(false)
+  expect(selOriginal.warningVisible, '选择原当前版本后不应显示未选警告').toBe(false)
+  const selCopy = multiRec.afterSelectCopy ?? {}
+  expect(selCopy.value, 'T446：再切回新副本后选择值必须为副本 id').toBe(saveAttempt.responseId)
+  expect(selCopy.buttonDisabled, '选择新副本后求解按钮必须可用').toBe(false)
+  expect(selCopy.warningVisible, '选择新副本后不应显示未选警告').toBe(false)
+  expect(multiRec.finalValue, 'T446：最终选择必须保持新副本').toBe(saveAttempt.responseId)
+  expect(multiRec.writes, 'T446：第 3 步只切换求解下拉/查看，不得发任何写请求（不替用户触发求解）').toEqual([])
+  const mob = (saveRec.mobileEnglish ?? {}) as Record<string, any>
+  expect(mob.htmlLang, '移动端英文页 <html lang> 必须为 en-US').toBe('en-US')
+  expect(mob.stored, '移动端英文页 localStorage[khaen.locale] 必须为 en-US').toBe('en-US')
+  expect(mob.defaultRows, '英文移动端默认列表必须有 2 条当前版本（原当前+新副本）').toBe(2)
+  expect(String(mob.toggleLabel ?? ''), '英文开关文案必须是 Show superseded versions').toBe('Show superseded versions')
+  expect(mob.toggleChecked, '英文移动端默认开关必须未勾选').toBe(false)
+  expect(mob.toggledRows, '英文移动端勾选后列表必须显示 3 行（含已被取代旧版）').toBe(3)
+  expect(String(mob.curvesTitle ?? ''), '英文已保存曲线标题必须是 Saved curves').toBe('Saved curves')
+  expect(mob.noticeVisible, '英文移动端读取旧版后必须显示另存提示').toBe(true)
+  expect(mob.noticeRole, '英文移动端旧版提示必须有 role=status（读屏可感知）').toBe('status')
+  expect(String(mob.noticeText ?? ''), '英文提示必须说明查看旧版、保存创建新当前曲线、不改当前版本/不恢复链').toMatch(/superseded version[\s\S]*creates a new current curve[\s\S]*does not modify the current version[\s\S]*restore the version chain/i)
+  expect(String(mob.saveLabel ?? ''), '英文移动端读取旧版后保存按钮必须是 Save as new curve').toBe('Save as new curve')
+  const mobLayout = (mob.layout ?? {}) as Record<string, any>
+  expect(mobLayout.scrollWidth, 'T446：390×844 英文下文档不得横向溢出').toBeLessThanOrEqual(Number(mobLayout.clientWidth ?? 0))
+  expect(mobLayout.offenders, 'T446：T444/T445 新控件不得被水平裁到视口外').toEqual([])
+  expect(Number(mobLayout.tableScroller?.scrollWidth ?? 0), 'T446：宽曲线表必须在自身横向滚动容器内可滚（不撑破文档）').toBeGreaterThan(Number(mobLayout.tableScroller?.clientWidth ?? 0))
+  expect(mobLayout.noticeInViewport, 'T446：滚动到旧版提示后提示必须完整落在 390×844 视口内').toBe(true)
+  expect(mob.errors?.pageErrors, '英文移动端页面 pageerror 必须为 0').toEqual([])
+  expect(mob.errors?.consoleErrors, '英文移动端页面 console.error 必须为 0').toEqual([])
   const saveCleanup = saveRec.cleanup ?? {}
   expect(saveCleanup.statuses, 'T445 清理：按副本、旧版、原当前顺序 API 删除必须均 204').toEqual({ copy: 204, old: 204, current: 204 })
   const saveCleanupAfter = saveCleanup.afterReload ?? {}

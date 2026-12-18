@@ -1126,7 +1126,19 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     if (state.solve.curveId.length > 0 && !options.some((curve) => curve.id === state.solve.curveId)) {
       state.solve.curveId = ''
     }
-    // 只有一条曲线时直接选中（多条时让用户自己选，不替他猜）。
+    // T446：第 2 步刚读取/刚保存的当前版本优先成为求解选择——否则保存前只有一条当前曲线时
+    // 自动补上的旧当前版本会在「另存为新曲线」后继续占着下拉，用户以为在求解新副本实际却用了旧版。
+    const selected = state.curve.detail
+    if (
+      state.curve.selectedId !== null &&
+      selected !== null &&
+      selected.superseded_by === null &&
+      options.some((curve) => curve.id === selected.id)
+    ) {
+      state.solve.curveId = state.curve.selectedId
+      return
+    }
+    // 没有选中的当前版本时：保留仍存在的显式选择；只有一条曲线时直接选中（多条时让用户自己选，不替他猜）。
     if (state.solve.curveId.length === 0 && options.length === 1 && options[0] !== undefined) {
       state.solve.curveId = options[0].id
     }

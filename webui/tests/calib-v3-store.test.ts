@@ -478,6 +478,46 @@ test('saving a loaded superseded curve creates a new current curve via POST with
   assert.equal(draftIsVersionOfCurrent(state.curve), true)
 })
 
+/**
+ * T446：同组出现两条当前版本时，求解选择必须跟随第 2 步刚保存的当前版本（新副本），
+ * 不能停留在保存前只有一条当前曲线时自动补上的旧当前版本；没有选中当前版本时不得替用户猜。
+ */
+test('T446: solve selection follows the just-saved current copy and does not guess between two currents', async () => {
+  const state = createInitialCalibV3State()
+  state.project = 'default'
+  state.groups = groups()
+  state.groupsPhase = 'ready'
+  state.curve.group = 'front'
+  state.solve.group = 'front'
+  state.solve.curveId = 'b'.repeat(64) // 保存前该组只有一条当前曲线，syncSolveSelection 自动选中了它
+  state.curve.name = 'saved copy'
+  state.curve.points = [{ hz: 20, db: -3 }, { hz: 1000, db: 0 }]
+  state.curve.selectedId = 'a'.repeat(64)
+  state.curve.detail = detail({ group: 'front', points: state.curve.points, superseded_by: 'b'.repeat(64) })
+  state.curve.maxBoostDb = DEFAULT_MAX_BOOST_DB
+  const current = curveSummary({ id: 'b'.repeat(64), group: 'front', name: 'T445 draft current', superseded_by: null })
+  const copy = curveSummary({ id: 'c'.repeat(64), group: 'front', name: 'saved copy', superseded_by: null })
+  const { controller } = makeController(state, {
+    createCurve: async (request) => detail({ id: copy.id, group: 'front', name: request.name, superseded_by: null }),
+    updateCurve: async () => {
+      throw new Error('a superseded version must not be updated through PUT')
+    },
+    listCurves: async () => emptyCurves({ total: 2, curves: [copy, current] })
+  })
+  const result = await controller.saveCurve()
+  assert.ok(result.ok)
+  assert.equal(state.curve.selectedId, copy.id, '保存后第 2 步选中的是新副本')
+  assert.equal(state.solve.curveId, copy.id, 'T446：第 3 步求解选择必须跟随刚保存的当前副本，而不是旧当前版本')
+  assert.equal(solveCurvesForGroup(state.curves?.curves ?? [], 'front').length, 2, '同组现在有两条当前版本')
+  // 没有「选中的当前草案」且有多条当前版本时，加载列表不得替用户猜（保持未选，由 UI 禁用求解并提示选择）。
+  state.curve.selectedId = null
+  state.curve.detail = null
+  state.solve.curveId = ''
+  const reloaded = await controller.loadCurves()
+  assert.ok(reloaded.ok)
+  assert.equal(state.solve.curveId, '', '多条当前版本且未选中任何当前草案时不得自动选中')
+})
+
 test('measurement polling shows real backend progress and loads report.json on success', async () => {
   const state = createInitialCalibV3State()
   state.audible = true
