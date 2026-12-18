@@ -311,6 +311,16 @@ const CAPTURE_TOL_S: f64 = 0.05;
 /// 这类结果以前会被当成一次成功的测量写进审计。
 const NO_STIMULUS_DB: f64 = 15.0;
 
+/// 判定「确实录到激励」的实测门槛：整段麦克风峰值必须比录音前导噪声峰值高这么多 dB。
+///
+/// 为什么需要它（2026-12-18 实测）：真实链路比固定标定 `CHAIN_GAIN_DB` 低 15–17 dB 时，
+/// 按 pilot 实测把 96 dB 目标打准后，nominal 预测仍是 112.5 dB SPL、实测 95.9 dB SPL；
+/// 旧判据「实测比预测低 15 dB → 没出声」会把有效高电平录音判 `ok=false`/审计 `failed`。
+/// 所以在「实测比预测低 >15 dB」时再问一句录音里到底有没有信号：整段峰值相对前导
+/// 噪声峰值 ≥ 6 dB 即视为有激励，改为 WARN 链路偏离标定；否则才是真的没出声。
+/// 6 dB 取在噪声峰值的自然起伏之上、真正激励之下（12-18 L/R 两次实测余量 45–46 dB）。
+const SIGNAL_OVER_NOISE_PEAK_DB: f64 = 6.0;
+
 /// 测量段信噪比判据（dB）：**预测**声压相对录音底噪至少要高这么多。
 ///
 /// 为什么要有它（2026-12-14 15:05 现场）：`campaign --gain-db -66` 把 −24.50 dBFS 的
@@ -336,6 +346,47 @@ fn stimulus_snr_db(predicted_spl: f64, noise_spl: f64) -> f64 {
 /// 这段录音有没有可能评出衰减尾巴（见 [`MIN_STIMULUS_SNR_DB`]）。NaN 一律不放行。
 fn stimulus_snr_ok(snr_db: f64) -> bool {
     snr_db.is_finite() && snr_db >= MIN_STIMULUS_SNR_DB
+}
+
+/// 录音后对「实测峰值 vs nominal 预测 + 噪声」的三分判定（纯函数，可单测）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StimulusPresence {
+    /// 实测没有比 nominal 预测低超过 [`NO_STIMULUS_DB`]：照旧。
+    AsPredicted,
+    /// 实测比 nominal 预测低 >15 dB，但整段峰值明显高于前导噪声峰值：
+    /// 是链路增益偏离固定标定，不是「没出声」。
+    SignalPresentChainBelow {
+        delta_db: f64,
+        over_noise_peak_db: f64,
+    },
+    /// 实测比 nominal 预测低 >15 dB，且只比前导噪声峰值高不到 6 dB：真的没录到激励。
+    NoStimulus {
+        delta_db: f64,
+        over_noise_peak_db: f64,
+    },
+}
+
+fn classify_stimulus_presence(
+    measured_spl_db: f64,
+    predicted_spl_db: f64,
+    noise_peak_spl_db: f64,
+) -> StimulusPresence {
+    let delta_db = predicted_spl_db - measured_spl_db;
+    let over_noise_peak_db = measured_spl_db - noise_peak_spl_db;
+    if delta_db.is_finite() && delta_db <= NO_STIMULUS_DB {
+        return StimulusPresence::AsPredicted;
+    }
+    if over_noise_peak_db.is_finite() && over_noise_peak_db >= SIGNAL_OVER_NOISE_PEAK_DB {
+        StimulusPresence::SignalPresentChainBelow {
+            delta_db,
+            over_noise_peak_db,
+        }
+    } else {
+        StimulusPresence::NoStimulus {
+            delta_db,
+            over_noise_peak_db,
+        }
+    }
 }
 
 // ── 自动增益（2026-12-14，T395）──────────────────────────────────────────────
@@ -1670,20 +1721,36 @@ fn measure_inner(args: &[String], now: i64) -> i32 {
     let mut chain_gain_observed: Option<f64> = None;
     let mut stimulus_snr: Option<f64> = None;
     let predicted_ref = seg_pred_spl.unwrap_or_else(|| predict_spl(eff_peak_dbfs));
-    if let Some((peak, _clip, noise)) = &mic_stats {
+    if let Some((peak, _clip, noise, lead_peak)) = &mic_stats {
         let pk = norm_to_dbfs(*peak);
         let spl = dbfs_to_spl(pk);
         chain_gain_observed = Some(pk - eff_peak_dbfs);
-        if spl < predicted_ref - NO_STIMULUS_DB {
-            failures.push(format!(
-                "没出声：实测麦克风峰值 {spl:.1} dB SPL 比预测 {predicted_ref:.1} dB SPL 低 {:.1} dB（判据 {NO_STIMULUS_DB:.0} dB）",
-                predicted_ref - spl
-            ));
+        let noise_spl = dbfs_to_spl(norm_to_dbfs(*noise));
+        // 2026-12-18：nominal 预测比实测低 >15 dB 不必然是「没出声」——先看录音里
+        // 有没有明显高于前导噪声峰值的信号（否则有效的高电平测量会被判失败）。
+        let noise_peak_spl = dbfs_to_spl(norm_to_dbfs(*lead_peak));
+        match classify_stimulus_presence(spl, predicted_ref, noise_peak_spl) {
+            StimulusPresence::AsPredicted => {}
+            StimulusPresence::SignalPresentChainBelow {
+                delta_db,
+                over_noise_peak_db,
+            } => {
+                eprintln!(
+                    "WARN  链路增益偏离标定（不是没出声）：实测麦克风峰值 {spl:.1} dB SPL 比 nominal 预测 {predicted_ref:.1} dB SPL 低 {delta_db:.1} dB，但整段峰值比前导噪声峰值 {noise_peak_spl:.1} dB SPL 高 {over_noise_peak_db:.1} dB（≥{SIGNAL_OVER_NOISE_PEAK_DB:.0} dB 判为录到激励）——以实测为准，本次仍记为有效录音"
+                );
+            }
+            StimulusPresence::NoStimulus {
+                delta_db,
+                over_noise_peak_db,
+            } => {
+                failures.push(format!(
+                    "没出声：实测麦克风峰值 {spl:.1} dB SPL 比预测 {predicted_ref:.1} dB SPL 低 {delta_db:.1} dB（判据 {NO_STIMULUS_DB:.0} dB），且只比前导噪声峰值 {noise_peak_spl:.1} dB SPL 高 {over_noise_peak_db:.1} dB（判据 ≥{SIGNAL_OVER_NOISE_PEAK_DB:.0} dB 才算录到激励）"
+                ));
+            }
         }
         // 反方向的那一半（2026-12-14，T381）：预测本身就贴着底噪时，实测只会录到底噪，
         // 上面那条「比预测低 15 dB」永远不会触发（实测反而更高）。这种录音不可能评出
         // 衰减尾巴，必须当场判失败并点名增益——否则下游会把它当成一次成功的测量。
-        let noise_spl = dbfs_to_spl(norm_to_dbfs(*noise));
         let snr = stimulus_snr_db(predicted_ref, noise_spl);
         stimulus_snr = Some(snr);
         if !stimulus_snr_ok(snr) {
@@ -1732,13 +1799,19 @@ fn measure_inner(args: &[String], now: i64) -> i32 {
     if let Some(p) = seg_pred_spl {
         outln!("  \"pred_spl_segment\": {p:.1},");
     }
-    if let Some((peak, _clip, noise)) = &mic_stats {
+    if let Some((peak, _clip, noise, lead_peak)) = &mic_stats {
         let pk = norm_to_dbfs(*peak);
         outln!("  \"mic_peak_dbfs\": {pk:.2},");
         outln!("  \"mic_peak_spl\": {:.1},", dbfs_to_spl(pk));
         outln!(
             "  \"mic_noise_spl\": {:.1},",
             dbfs_to_spl(norm_to_dbfs(*noise))
+        );
+        let noise_peak_spl = dbfs_to_spl(norm_to_dbfs(*lead_peak));
+        outln!("  \"mic_noise_peak_spl\": {noise_peak_spl:.1},");
+        outln!(
+            "  \"signal_over_noise_peak_db\": {:.1},",
+            dbfs_to_spl(pk) - noise_peak_spl
         );
         if let Some(snr) = stimulus_snr {
             outln!("  \"stimulus_snr_db\": {snr:.1},");
@@ -2397,7 +2470,7 @@ fn cmd_campaign(args: &[String]) -> i32 {
             continue;
         }
         let mic = std::path::Path::new(out).join(format!("{s}_umik.raw"));
-        if let Ok((peak, _c, noise)) = raw_stats(&mic, 2.4) {
+        if let Ok((peak, _c, noise, _lead_peak)) = raw_stats(&mic, 2.4) {
             rows.push((
                 s.clone(),
                 norm_to_dbfs(peak),
@@ -2446,15 +2519,18 @@ fn norm_to_dbfs(v: f32) -> f64 {
     20.0 * (v.max(1e-20) as f64).log10()
 }
 
-/// 裸 24bit 小端（2 声道）的峰值、是否削顶、以及前导静音段的 RMS。
+/// 裸 24bit 小端（2 声道）的峰值、是否削顶、前导静音段 RMS 与前导峰值。
 ///
 /// 底噪是判断"这个电平下 EDC 还能不能测"的唯一依据：
 /// 2026-12-12 用 Python 算过一次，用户要求这类统计也留在 Rust 里。
-fn raw_stats(path: &std::path::Path, lead_s: f64) -> Result<(f32, bool, f32), String> {
+/// 前导峰值用于区分「链路比 nominal 低 >15 dB 但仍有明确激励」与真的「没出声」
+/// （2026-12-18：L/R 96 dB 的 final2 被 nominal 判 ok=false，实测噪声峰值余量 45–46 dB）。
+fn raw_stats(path: &std::path::Path, lead_s: f64) -> Result<(f32, bool, f32, f32), String> {
     let b = std::fs::read(path).map_err(|e| e.to_string())?;
     let n = b.len() / 3 * 3;
     let lead_bytes = ((lead_s * 48_000.0) as usize * 2 * 3).min(n);
     let mut peak: i32 = 0;
+    let mut lead_peak: i32 = 0;
     let mut clip = 0usize;
     let mut acc = 0f64;
     let mut cnt = 0usize;
@@ -2474,6 +2550,9 @@ fn raw_stats(path: &std::path::Path, lead_s: f64) -> Result<(f32, bool, f32), St
             clip += 1;
         }
         if i < lead_bytes {
+            if a > lead_peak {
+                lead_peak = a;
+            }
             let x = v as f64 / 8_388_608.0;
             acc += x * x;
             cnt += 1;
@@ -2485,7 +2564,12 @@ fn raw_stats(path: &std::path::Path, lead_s: f64) -> Result<(f32, bool, f32), St
     } else {
         0.0
     };
-    Ok((peak as f32 / 8_388_608.0, clip > 0, rms as f32))
+    Ok((
+        peak as f32 / 8_388_608.0,
+        clip > 0,
+        rms as f32,
+        lead_peak as f32 / 8_388_608.0,
+    ))
 }
 
 /// 裸 24bit 小端的峰值与是否削顶（只用于 measure 的快速自检）。
@@ -2561,6 +2645,91 @@ mod tests {
         assert!(stimulus_snr_ok(MIN_STIMULUS_SNR_DB));
         assert!(!stimulus_snr_ok(MIN_STIMULUS_SNR_DB - 0.01));
         assert!(!stimulus_snr_ok(f64::NAN));
+    }
+
+    /// 2026-12-18：L/R 96 dB final2 真实数字。nominal 预测 112.5 / 111.0 dB SPL，实测 95.87 / 95.91；
+    /// 前导噪声峰值约 49.5 / 50.2 dB SPL。旧判据因差 15.1–16.6 dB 判「没出声」/ok=false；
+    /// 但实际峰值比前导噪声峰值高 45–46 dB（远 ≥6 dB），是明确有激励，应只 WARN 链路偏离。
+    #[test]
+    fn chain_below_nominal_with_clear_signal_is_not_no_stimulus() {
+        let lead_peak_l = dbfs_to_spl(-62.69);
+        let lead_peak_r = dbfs_to_spl(-61.97);
+        match classify_stimulus_presence(95.87, 112.5, lead_peak_l) {
+            StimulusPresence::SignalPresentChainBelow {
+                delta_db,
+                over_noise_peak_db,
+            } => {
+                assert!((delta_db - 16.63).abs() < 0.02, "delta {delta_db}");
+                assert!(
+                    over_noise_peak_db >= 45.0,
+                    "over noise peak {over_noise_peak_db}"
+                );
+            }
+            other => panic!("L 95.87 应判有激励而非没出声：{other:?}"),
+        }
+        assert!(matches!(
+            classify_stimulus_presence(95.91, 111.0, lead_peak_r),
+            StimulusPresence::SignalPresentChainBelow { .. }
+        ));
+        // 边界：恰好低 15 dB 仍 AsPredicted；低 15.01 dB 才进入信号/噪声判定。
+        assert_eq!(
+            classify_stimulus_presence(55.0, 70.0, 30.0),
+            StimulusPresence::AsPredicted
+        );
+        // 高 6.00 dB 判有激励；高 5.99 dB 判没出声（fail-closed）。
+        assert!(matches!(
+            classify_stimulus_presence(80.0, 100.0, 74.0),
+            StimulusPresence::SignalPresentChainBelow { .. }
+        ));
+        assert!(matches!(
+            classify_stimulus_presence(80.0, 100.0, 74.01),
+            StimulusPresence::NoStimulus { .. }
+        ));
+        // 2026-12-12 事故（实测 49.6、预测 69.9、前导噪声峰值 48）：仍必须判没出声。
+        assert!(matches!(
+            classify_stimulus_presence(49.6, 69.9, 48.0),
+            StimulusPresence::NoStimulus { .. }
+        ));
+        // NaN 实测峰值 fail-closed。
+        assert!(matches!(
+            classify_stimulus_presence(f64::NAN, 100.0, 30.0),
+            StimulusPresence::NoStimulus { .. }
+        ));
+    }
+
+    #[test]
+    fn raw_stats_separates_full_peak_from_lead_noise_peak() {
+        let path =
+            std::env::temp_dir().join(format!("khaen-sound-raw-stats-{}.raw", std::process::id()));
+        let mut bytes = Vec::new();
+        let mut push = |value: i32| {
+            let raw = value.to_le_bytes();
+            bytes.extend_from_slice(&raw[0..3]);
+        };
+        // 2 ch, 2400 frames：前 1200 帧（投影 lead 0.025 s）ch0=100/ch1=200；后 1200 帧 ch0=1_000_000/ch1=0。
+        for frame in 0..2400 {
+            if frame < 1200 {
+                push(100);
+                push(200);
+            } else {
+                push(1_000_000);
+                push(0);
+            }
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let stats = raw_stats(&path, 0.025);
+        let _ = std::fs::remove_file(&path);
+        let (peak, clip, rms, lead_peak) = stats.unwrap();
+        assert!(
+            (peak - 1_000_000.0 / 8_388_608.0).abs() < 1e-6,
+            "peak {peak}"
+        );
+        assert!(
+            (lead_peak - 200.0 / 8_388_608.0).abs() < 1e-6,
+            "lead_peak {lead_peak}"
+        );
+        assert!(!clip);
+        assert!(rms > 0.0);
     }
 
     #[test]

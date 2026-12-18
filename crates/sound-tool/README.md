@@ -59,6 +59,14 @@ khaen-sound log [--since YYYY-MM-DD] [--last N]
 4 是「未实现」、5 是 sound-lab 的预算/削顶违规，本工具都不用。
 `--allow-loud` 是声压闸门唯一的显式越权开关，输出与审计都会写明「用户显式越权」。
 
+`measure` 的录音后 QC（2026-12-18 修订）：实测峰值比 nominal 预测低超过 15 dB 时，不再直接判「没出声」，
+而是再看整段峰值相对录音前导噪声峰值有没有高 ≥ 6 dB：
+- 高 ≥ 6 dB：确认确实录到激励，只打 WARN「链路增益偏离标定（不是没出声）」并留 `ok=true`（2026-12-18 L/R 96 dB
+  实测就是这种情况：固定 nominal 131.9 dB 链路口径比真实链路高 15–17 dB，旧判据把 95.9 dB SPL 的有效录音判成 `failed`）；
+- 高 < 6 dB：仍判「没出声」失败（fail-closed；2026-12-12 只录到底噪那次仍会失败）。
+JSON 新增 `mic_noise_peak_spl`、`signal_over_noise_peak_db`；`stimulus_snr_db` 仍是「nominal 预测 − 前导 RMS 底噪」的既有口径，
+`mic_minus_pred_db` 仍报告相对 nominal 的偏差。
+
 `inspect` 不播放、不录音，因此不受闸门限制，可随时用来做事前检查。
 
 ## 构建与部署
@@ -85,5 +93,5 @@ cargo build -p khaen-sound --release --target x86_64-unknown-linux-musl
 - 设备上仍有 26 个旧 python/shell 播放脚本被改名 `*.DISABLED-20261209` 留着，
   没有删除；两个保留的（`plant_cap.py` / `play_rec_qc2.py`）各自带了一层 Python 闸门。
   长期应当把它们全部改为调用 `khaen-sound`，删掉重复实现。
-- `measure` 的 QC 只做了峰值与削顶判断，还没有并进扫频完整性与起振位置检查
+- `measure` 的 QC 现有峰值/削顶、nominal 偏离与“是否真的有激励”判定（2026-12-18），还没有并进扫频完整性与起振位置检查
   （目前仍在 `play_rec_qc2.py` 里）。

@@ -35,7 +35,7 @@
 
 - **L+R 同播一次**（第一版）：单只 MA1 录到的是合成声，无法拆出 L/R；用户要两张独立图 → 否决，v1 结果移入 `superseded-lr-pair/`，不作为结论。
 - **盲信 `--auto-gain --spl-target 96` nominal 131.9 dB**：本次同一链路 pilot 实测比 nominal 低约 12–14 dB（final 工具 mic_minus_pred 约 −15~−17 dB）；按 nominal 会严重偏离 96 dB → 否决，改用 pilot 实测反解。`--allow-loud` 仍按用户直接要求保留，并在审计写 `overridden`。
-- **把工具 `ok=false` 当没测到**：final2 因「实测比 nominal 预测低 >15 dB」触发内置 fail（audit failed），但 `aplay rc=0`、`mic rc=0`、SNR 77.5/76.6 dB、raw 无削顶、MA1 实测 95.87/95.91 dB SPL → 视为 nominal 模型与真实链路的偏差/误报，不是静音；已保留日志与审计。真正可采信的是 raw + MA1 口径。
+- **把工具 `ok=false` 当没测到**：final2 因「实测比 nominal 预测低 >15 dB」触发内置 fail（audit failed），但 `aplay rc=0`、`mic rc=0`、SNR 77.5/76.6 dB、raw 无削顶、MA1 实测 95.87/95.91 dB SPL → 视为 nominal 模型与真实链路的偏差/误报，不是静音；已保留日志与审计。真正可采信的是 raw + MA1 口径。**后续已修判据**（见 §8）；旧 final2 的 audit 仍保留为历史记录。
 - **REW GUI 原生导出**：用户工程在 REW 中打开，不扰动；按 REW help 定义自行分析（图标题亦写「REW 风格」）；若要 REW 原生 `.mdat` 可下午/离线导入。
 - **stepped sine（THD+N）**：更慢，需逐频点；本窗口用户只要一次扫频图 → 不跑，标 NOT_RUN。
 
@@ -97,7 +97,7 @@
 - 生产 rt-host 图/校准/MIMO 开启后的同测；REW GUI 原生 `.mdat`/截图。
 
 **下一轮验证 / 优化项**：
-1. **先校准工具 nominal 与实测的偏差**：本次工具 nominal 预测比实测高 15–17 dB，`ok=false` 误报；建议把 `CHAIN_GAIN_DB` 按实际 MOTU 主输出/前放档位或 pilot 校准纳入 `measure`，或至少把「pilot 实测 vs nominal」写进审计，避免下一次把 95.9 dB 实测判成「没出声」；不要直接禁用 SPL 上限。
+1. **先校准工具 nominal 与实测的偏差**：本次工具 nominal 预测比实测高 15–17 dB，`ok=false` 误报；**判据误报已修**（见 §8：实测明确有激励时只 WARN 链路偏离，不再判没出声）；**nominal 标定本身仍待校准**：把 `CHAIN_GAIN_DB` 按实际 MOTU 主输出/前放档位或 pilot 校准纳入 `measure`，或把「pilot 实测 vs nominal」写进审计；不要直接禁用 SPL 上限。
 2. **stepped-sine 复核低频**：重点 20–100 Hz（L 20 Hz 132.5%、R 88.5% 是否真实）；同时用 1M-sample / <10 Hz 起扫长 sweep 对照；把结果并入 `calibration` 的线性/红线包络（3% / 10%）作为 MIMO/PEQ 驱动上限的安全边界。
 3. **解释 L/R 不对称**：L ~196 Hz 深谷 vs R ~107 Hz 峰、在 100.8 Hz 的 4.4 dB 差与 H2/H3 差；先做位置/摆位与单箱轴向对照（是否 MA1 听音位偏差/房间模态），再决定校准时是否分别做 L/R 目标或先做音量均衡（E32）。
 4. **多电平与重复性**：至少对 L/R 各测 80/88/96 dB 三档 + 同档重复，确认 LR 喇叭在高电平端压缩/失真拐点（本次 pilot→final 已显示 ~2.3–2.7 dB 压缩迹象）；再决定 96 dB 是否适合当 MIMO 高电平基准。
@@ -112,3 +112,10 @@
 - 比较不同电平/位置/通道的 THD% 而不先对齐峰值 SPL；把百分比在深谷频率处放大当「喇叭在谷点失真大」；
 - 把单点房间合成曲线当消声室/自由场，或外推到其它座位、其它通道、MIMO 开启状态；
 - 未恢复软件静音/未清 inuse 锁就结束窗口（本次 10:44:49 已恢复并 11:02 复核 `muted=true, safe=true, xruns=0`）。
+
+## 8. 后续修复（2026-12-18 12:xx，离线；T38）
+
+- **问题**：`measure` 录音后只要实测峰值比 nominal 预测低 >15 dB 就判 `没出声`（`ok=false`/审计 `failed`），把「真实链路比固定 131.9 dB 标定低 15–17 dB 但实测 95.9 dB SPL 的有效录音」（本次 L/R final2）误判。
+- **修复**（`crates/sound-tool/src/cli.rs`）：`raw_stats` 增返回前导噪声峰值；新增纯函数 `classify_stimulus_presence`：在「实测比 nominal 预测低 >15 dB」时再看整段峰值相对前导噪声峰值 ≥6 dB → 只打 WARN「链路增益偏离标定（不是没出声）」，`ok=true`；<6 dB 才判没出声。SNR 判据（nominal 预测 − 前导 RMS ≥12 dB）与 80 dB 声压上限/`--allow-loud` 均未放宽。JSON 增 `mic_noise_peak_spl`、`signal_over_noise_peak_db`。
+- **验证**：`cargo test -p khaen-sound --offline` → 43 lib + 8 cli_entry passed（含新 `chain_below_nominal_with_clear_signal_is_not_no_stimulus`、`raw_stats_separates_full_peak_from_lead_noise_peak`）；`cargo clippy -p khaen-sound --offline --all-targets -- -D warnings` 0、`cargo test -p khaen-cli --offline` 全过（14 lib + dev_* 集成）、`cargo check --workspace --offline --all-targets` 0。
+- **边界**：nominal `CHAIN_GAIN_DB` 没改（仍按 131.9 做预测/警告）；本次是**事后判定**修复，不改旧 final2 已落盘的 audit `failed`；真实设备上未再次出声复测（离线时段，按规则不出声）。见 `HANDOFF/20261218-khaen-measure-chain-below/REPORT.md`。
