@@ -3031,6 +3031,101 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     }
     record.curveDraftReset = curveDraftReset
 
+    // T450：第 3 步求解创建失败时，页面必须显示 daemon 的原始 code+message（不能只剩一句主句）。
+    // 失败响应用一次性 page.route 注入 409 switch_busy（POST 仍由真实页面带 CSRF 发出；真实 daemon 契约已由上面求解 job 验证）；
+    // 随后换一条曲线，旧错误必须立即消失、不能粘在新草稿上，也不能产生额外 POST。
+    const solveFeedback: Record<string, unknown> = {}
+    if (calibCsrf.length > 0 && fixtureGroup.length > 0) {
+      const createSolveCurve = async (name: string): Promise<{ status: number; id: string }> => {
+        const resp = await calibContext.request.post(BASE_URL + '/api/calibration/target-curves', {
+          headers: { 'X-KHAEN-CSRF': calibCsrf },
+          data: { project: 'default', group: fixtureGroup, name, note: '', max_boost_db: 6, points: flatPoints }
+        })
+        const body = (await resp.json().catch(() => ({}))) as { id?: string }
+        return { status: resp.status(), id: body.id ?? '' }
+      }
+      const fixA = await createSolveCurve('T450 solve curve A')
+      const fixB = await createSolveCurve('T450 solve curve B')
+      solveFeedback.fixtures = [fixA, fixB]
+      if (fixA.status === 201 && fixB.status === 201 && fixA.id.length > 0 && fixB.id.length > 0) {
+        await goto(page, '/calibration')
+        const t450Step3 = page.locator('.c3-step[data-step="3"]').first()
+        await t450Step3.click()
+        await page.locator('[data-testid="solve-panel"]').first().waitFor({ state: 'visible', timeout: 15_000 })
+        const curveSel = page.locator('.c3-solve-curve').first()
+        await expect.poll(async () => curveSel.locator('option').count(), { timeout: 10_000 }).toBeGreaterThanOrEqual(3)
+        await curveSel.selectOption(fixA.id)
+        const solveBtn = page.locator('.c3-solve').first()
+        solveFeedback.buttonDisabled = await solveBtn.isDisabled()
+        let injected = false
+        let postCount = 0
+        const injectedBody = JSON.stringify({ error: { code: 'switch_busy', message: 'another calibration job is active: job-t450-fixture; wait for it to finish or cancel it', details: { active_job_id: 'job-t450-fixture' } } })
+        const t450Handler = async (route: any, request: any): Promise<void> => {
+          if (request.method() !== 'POST') { await route.continue(); return }
+          postCount += 1
+          if (!injected) {
+            injected = true
+            await route.fulfill({ status: 409, contentType: 'application/json', body: injectedBody })
+          } else {
+            await route.continue()
+          }
+        }
+        await page.route('**/api/calibration/jobs', t450Handler)
+        try {
+          const reqP = page.waitForRequest((r) => r.method() === 'POST' && new URL(r.url()).pathname === '/api/calibration/jobs', { timeout: 10_000 })
+          const respP = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/calibration/jobs', { timeout: 10_000 })
+          await solveBtn.click()
+          const req = await reqP
+          const resp = await respP
+          const headers = await req.allHeaders().catch(() => ({} as Record<string, string>))
+          solveFeedback.request = { method: req.method(), path: new URL(req.url()).pathname, csrf: Boolean(headers['x-khaen-csrf']), body: req.postData() ?? '' }
+          solveFeedback.response = { status: resp.status() }
+          await expect(page.locator('.c3-solve-error')).toBeVisible({ timeout: 5_000 })
+          await page.waitForTimeout(250)
+          await shot(page, 'calib-step3-t450-submit-error')
+          solveFeedback.errorVisible = await page.locator('.c3-solve-error').first().isVisible()
+          solveFeedback.errorText = (await page.locator('.c3-solve-error').first().innerText()).replace(/\s+/g, ' ').trim()
+          solveFeedback.errorBlocks = await page.locator('.c3-error[role="alert"], .c3-reject[role="alert"]').count()
+          solveFeedback.errorRoleAlert = await page.locator('.c3-solve-error[role="alert"]').count()
+          solveFeedback.originalText = (await page.locator('.c3-solve-error .c3-errtext__orig').first().innerText().catch(() => '')).trim()
+          solveFeedback.jobPanelBeforeSwitch = await page.locator('.c3-solve-job').count()
+          const postBeforeSwitch = postCount
+          await curveSel.selectOption(fixB.id)
+          await expect.poll(async () => page.locator('.c3-error[role="alert"], .c3-reject[role="alert"], .c3-solve-job').count(), { timeout: 5_000 }).toBe(0)
+          await page.waitForTimeout(300)
+          await shot(page, 'calib-step3-t450-after-curve-switch')
+          solveFeedback.afterSwitch = {
+            curveId: await curveSel.inputValue(),
+            errorCount: await page.locator('.c3-error[role="alert"], .c3-reject[role="alert"]').count(),
+            errorTexts: await page.locator('.c3-error[role="alert"], .c3-reject[role="alert"]').allInnerTexts(),
+            jobPanel: await page.locator('.c3-solve-job').count(),
+            postCount,
+            postBeforeSwitch
+          }
+        } finally {
+          await page.unroute('**/api/calibration/jobs', t450Handler)
+        }
+        solveFeedback.postCount = postCount
+        const cleanupStatuses: Record<string, number | null> = {}
+        for (const [key, id] of [['a', fixA.id], ['b', fixB.id]] as Array<[string, string]>) {
+          const r = await calibContext.request.delete(BASE_URL + '/api/calibration/target-curves/' + id + '?project=default', { headers: { 'X-KHAEN-CSRF': calibCsrf } })
+          cleanupStatuses[key] = r.status()
+        }
+        solveFeedback.cleanup = { statuses: cleanupStatuses }
+        await goto(page, '/calibration')
+        const cleanStep2 = page.locator('.c3-step[data-step="2"]').first()
+        if ((await cleanStep2.count()) > 0) {
+          await cleanStep2.click()
+          await page.locator('.c3-curves').first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined)
+          await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(0)
+          await page.waitForTimeout(300)
+          solveFeedback.cleanup = { statuses: cleanupStatuses, afterReloadRows: await page.locator('.c3-curve-table tbody tr').count() }
+        }
+      }
+    }
+    record.solveFeedback = solveFeedback
+
+
   writeResult('calibration', record)
   expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
   expect(errors.consoleErrors, 'console.error 必须为 0').toEqual([])
@@ -3579,6 +3674,37 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     const resetCleanup = resetRec.cleanup ?? {}
     expect(resetCleanup.status, 'T448 清理：API 删除 fixture 曲线必须 204').toBe(204)
     expect(resetCleanup.afterReload?.rows, 'T448 清理：重载第 2 步必须 0 行').toBe(0)
+
+    // T450：求解创建失败保留 daemon 原始 code+message；换曲线后旧错误消失且不发额外请求。
+    const sfRec = (record.solveFeedback ?? {}) as Record<string, any>
+    const sfFix = sfRec.fixtures ?? []
+    expect(sfFix.length, 'T450：两条求解 fixture 曲线都必须通过 API 创建').toBe(2)
+    for (const f of sfFix) {
+      expect(f.status, 'T450：fixture 曲线创建必须 201').toBe(201)
+      expect(f.id, 'T450：fixture 曲线 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
+    }
+    expect(sfRec.buttonDisabled, 'T450：已选曲线且无活动 job 时求解按钮必须可用').toBe(false)
+    expect(sfRec.request?.method, 'T450：点求解必须发出 POST').toBe('POST')
+    expect(sfRec.request?.path, 'T450：求解 POST 路径必须是 /api/calibration/jobs').toBe('/api/calibration/jobs')
+    expect(sfRec.request?.csrf, 'T450：求解 POST 必须带 X-KHAEN-CSRF').toBe(true)
+    expect(String(sfRec.request?.body ?? ''), 'T450：求解 POST 仍必须是真实 calibration_solve 请求体').toContain('"kind":"calibration_solve"')
+    expect(sfRec.response?.status, 'T450：页面必须走 409 失败分支（响应由一次性路由注入）').toBe(409)
+    expect(sfRec.errorVisible, 'T450：求解创建失败后必须显示可见错误块').toBe(true)
+    expect(sfRec.errorBlocks, 'T450：同一次 409 失败只能显示一个错误块（原先本地主句 + jobError 原文重复两遍）').toBe(1)
+    expect(sfRec.errorRoleAlert, 'T450：求解创建失败错误块必须 role=alert').toBe(1)
+    expect(String(sfRec.errorText ?? ''), 'T450：错误块必须显示 daemon 原始 code（switch_busy）').toContain('switch_busy')
+    expect(String(sfRec.errorText ?? ''), 'T450：错误块必须显示 daemon 原始 message（不能只剩泛化主句）').toContain('another calibration job is active: job-t450-fixture')
+    expect(String(sfRec.originalText ?? ''), 'T450：第二条原文行必须是 code · message 原样').toMatch(/switch_busy\s*·\s*another calibration job is active: job-t450-fixture/)
+    expect(sfRec.jobPanelBeforeSwitch, 'T450：同步 409 失败不应生成假求解 job 面板').toBe(0)
+    expect(sfRec.postCount, 'T450：整个失败场景只应点击求解并发出一次 POST').toBe(1)
+    expect(sfRec.afterSwitch?.curveId, 'T450：换曲线后下拉必须真的切到第二条 fixture').toBe(sfFix[1]?.id)
+    expect(sfRec.afterSwitch?.errorCount, 'T450：换曲线后旧求解错误（本地主句与 jobError 原文）必须全部消失，不能残留').toBe(0)
+    expect(sfRec.afterSwitch?.errorTexts, 'T450：换曲线后页面上不应残留任何 role=alert 错误块').toEqual([])
+    expect(sfRec.afterSwitch?.jobPanel, 'T450：换曲线后旧 job 面板/结果也不能残留').toBe(0)
+    expect(sfRec.afterSwitch?.postCount, 'T450：换曲线只改本地选择，不应自动再发求解 POST').toBe(sfRec.afterSwitch?.postBeforeSwitch)
+    expect(sfRec.cleanup?.statuses, 'T450 清理：两条 fixture 曲线 API 删除必须均 204').toEqual({ a: 204, b: 204 })
+    expect(sfRec.cleanup?.afterReloadRows, 'T450 清理：重载第 2 步必须 0 行').toBe(0)
+
 
 })
 

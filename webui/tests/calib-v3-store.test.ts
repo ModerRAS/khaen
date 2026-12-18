@@ -903,6 +903,38 @@ test('a failed solve keeps the daemon code/message and reports the missing plan 
   assert.equal(solveHasApplicablePlan(state.solve), false)
 })
 
+test('T450: changing solve curve/group clears a finished job error/result but keeps an active job', () => {
+  const state = createInitialCalibV3State()
+  state.groups = groups()
+  state.groupsPhase = 'ready'
+  state.curves = emptyCurves({ total: 2, curves: [curveSummary({ id: CURVE_ID, group: 'front', superseded_by: null }), curveSummary({ id: 'b'.repeat(64), group: 'front', superseded_by: null })] })
+  state.curvesPhase = 'ready'
+  selectSolve(state)
+  const { controller } = makeController(state, {})
+  state.solve.phase = 'failed'
+  state.solve.jobError = { category: 'conflict', status: 409, code: 'switch_busy', i18nKey: 'error.calibration.invalidRequest', detail: 'another calibration job is active', retryable: true }
+  state.solve.job = solveJob({ status: 'failed', error: { code: 'switch_busy', message: 'another calibration job is active' } })
+  controller.setSolveCurve('b'.repeat(64))
+  assert.equal(state.solve.curveId, 'b'.repeat(64))
+  assert.equal(state.solve.jobError, null, 'T450：换曲线后旧 job 错误必须清掉')
+  assert.equal(state.solve.job, null, 'T450：换曲线后旧 job 面板数据必须清掉')
+  assert.equal(state.solve.phase, 'idle', 'T450：换曲线后求解阶段回到 idle')
+  state.solve.phase = 'failed'
+  state.solve.jobError = { category: 'conflict', status: 409, code: 'switch_busy', i18nKey: 'error.calibration.invalidRequest', detail: 'another calibration job is active', retryable: true }
+  controller.setSolveGroup('all')
+  assert.equal(state.solve.group, 'all')
+  assert.equal(state.solve.jobError, null, 'T450：换组后旧 job 错误必须清掉')
+  state.solve.polling = true
+  state.solve.phase = 'running'
+  state.solve.jobError = { category: 'conflict', status: 409, code: 'switch_busy', i18nKey: 'error.calibration.invalidRequest', detail: 'another calibration job is active', retryable: true }
+  state.solve.job = solveJob({ status: 'running' })
+  controller.setSolveCurve('b'.repeat(64))
+  assert.equal(state.solve.curveId, 'b'.repeat(64))
+  assert.notEqual(state.solve.jobError, null, 'T450：活动 job 期间换下拉不得清掉正在轮询的结果/错误')
+  assert.notEqual(state.solve.job, null, 'T450：活动 job 期间保留 job 面板')
+  state.solve.polling = false
+})
+
 test('applySolve (T401) sends the merged apply and maps its receipt', async () => {
   const state = createInitialCalibV3State()
   selectSolve(state)

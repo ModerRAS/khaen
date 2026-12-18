@@ -122,3 +122,44 @@ test('校准页：换草稿（读取/新建/删除）必须同步复位「最大
   const watcher = between('() => state.curve.maxBoostDb', 'async function saveCurve')
   assert.ok(watcher.includes('curveLocalError.value = null'), '模型驱动的 maxBoost 变化也要清掉旧本地错误')
 })
+
+test('求解页：服务端失败原文只显示一份（不重复本地主句），换组/换曲线/换工程必须清掉旧错误与结果', () => {
+  const view = read('src/views/CalibrationViewV2.vue')
+  const solve = view.slice(
+    view.indexOf('const solveLocalError'),
+    view.indexOf('/* ------------------------------------------------------- 第 4 步应用')
+  )
+  assert.ok(!view.includes('solveSubmitError'), '不得再引入第二个错误块：store.jobError 已由 CalibV3ErrorText 显示原文')
+  assert.ok(solve.includes('function clearSolveFeedback(): void {'), '必须有一个统一清本地错误的函数')
+  const clear = solve.slice(solve.indexOf('function clearSolveFeedback'), solve.indexOf('const solveCheck'))
+  assert.ok(clear.includes('solveLocalError.value = null'), 'clearSolveFeedback 必须清本地校验错误')
+  const start = solve.slice(solve.indexOf('async function startSolve'), solve.indexOf('async function cancelSolve'))
+  assert.ok(start.includes('else if (state.solve.jobError === null)'),
+    '只有 store 没记录服务端错误时，才由本地兜底显示；服务端/网络失败交给统一 jobError 块，否则同错显示两遍')
+  assert.ok(start.indexOf('state.solve.jobError === null') < start.indexOf('solveLocalError.value = errorLine(result.error)'),
+    '本地兜底 errorLine 必须位于 jobError 判空分支内')
+  const cancel = solve.slice(solve.indexOf('async function cancelSolve'), solve.indexOf('function clearSolve(): void'))
+  assert.ok(cancel.includes('else if (state.solve.jobError === null)'), '取消失败同样不能在 store 已记录 jobError 时重复显示')
+  assert.ok(solve.includes('watch([() => state.solve.group, () => state.solve.curveId, () => state.project]'),
+    '换组/换曲线/换工程时必须清旧本地求解错误')
+  const onGroup = solve.slice(solve.indexOf('function onSolveGroupChange'), solve.indexOf('function onSolveCurveChange'))
+  assert.ok(onGroup.includes('clearSolveFeedback()'), '换求解组必须清旧错误')
+  const onCurve = solve.slice(solve.indexOf('function onSolveCurveChange'), solve.indexOf('// store 自动同步'))
+  assert.ok(onCurve.includes('clearSolveFeedback()'), '换求解曲线必须清旧错误')
+  const project = view.slice(view.indexOf('function onProjectChange'), view.indexOf('/* ------------------------------------------------------------ 第 1 步测量'))
+  assert.ok(project.includes('calibV3Controller.clearSolve()'), '换工程提交后必须清掉旧工程的求解结果/错误（非活动 job 时）')
+  assert.ok(solve.includes('attemptSelection'), '请求在途时用户换了选择，旧失败响应必须被丢弃')
+  const store = read('src/stores/calibV3.ts')
+  const helper = store.slice(store.indexOf('function clearSolveOutcomeForDraftChange'), store.indexOf('/** 用后端组/曲线同步求解选择'))
+  assert.ok(helper.includes('if (state.solve.group === previousGroup && state.solve.curveId === previousCurveId) return'),
+    '选择未变时不得无故清掉求解结果')
+  assert.ok(helper.includes('if (solveIsActive()) return'), '活动 job 的结果/轮询不能因为换下拉被清掉')
+  assert.ok(helper.includes('clearSolveResult()') && helper.includes("state.solve.phase = 'idle'"),
+    '非活动 job 换选择必须清空旧 job/错误/方案并回到 idle')
+  const setGroup = store.slice(store.indexOf('function setSolveGroup'), store.indexOf('function setSolveCurve'))
+  assert.ok(setGroup.includes('clearSolveOutcomeForDraftChange(previousGroup, previousCurveId)'), 'setSolveGroup 必须清旧结果')
+  const setCurve = store.slice(store.indexOf('function setSolveCurve'), store.indexOf('function readbackVersion'))
+  assert.ok(setCurve.includes('clearSolveOutcomeForDraftChange(previousGroup, previousCurveId)'), 'setSolveCurve 必须清旧结果')
+  const sync = store.slice(store.indexOf('function syncSolveSelection'), store.indexOf('function setSolveGroup'))
+  assert.ok(sync.includes('clearSolveOutcomeForDraftChange(previousGroup, previousCurveId)'), 'syncSolveSelection 自动改选时也必须清旧结果')
+})

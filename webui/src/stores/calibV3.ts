@@ -1123,8 +1123,19 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
 
   /* -------------------------------------------------------- 第 3/4 步求解/应用 */
 
+  /** T450：换求解草稿（组/曲线）或工程换了数据来源时，旧 job 的结果/错误不能粘在新选择上。 */
+  function clearSolveOutcomeForDraftChange(previousGroup: string, previousCurveId: string): void {
+    if (state.solve.group === previousGroup && state.solve.curveId === previousCurveId) return
+    // 正在跑的 job 仍归服务端管，不能因为页面换下拉就丢掉轮询/结果；等终态后用户改选再清。
+    if (solveIsActive()) return
+    clearSolveResult()
+    state.solve.phase = 'idle'
+  }
+
   /** 用后端组/曲线同步求解选择（组必须存在；曲线必须属于该组且是当前版本）。 */
   function syncSolveSelection(): void {
+    const previousGroup = state.solve.group
+    const previousCurveId = state.solve.curveId
     const preferred = state.solve.group.length > 0 ? state.solve.group : state.curve.group
     state.solve.group = defaultSolveGroup(state.groups, preferred)
     const options = solveCurvesForGroup(state.curves?.curves ?? [], state.solve.group)
@@ -1143,23 +1154,28 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
         options.some((curve) => curve.id === selected.id)
       ) {
         state.solve.curveId = state.curve.selectedId
-        return
-      }
-      // 没有选中的当前版本且只有一条候选时直接选中；多条时让用户自己选，不替他猜。
-      if (options.length === 1 && options[0] !== undefined) {
+      } else if (options.length === 1 && options[0] !== undefined) {
+        // 没有选中的当前版本且只有一条候选时直接选中；多条时让用户自己选，不替他猜。
         state.solve.curveId = options[0].id
       }
     }
+    clearSolveOutcomeForDraftChange(previousGroup, previousCurveId)
   }
 
   function setSolveGroup(groupId: string): void {
+    const previousGroup = state.solve.group
+    const previousCurveId = state.solve.curveId
     state.solve.group = groupId
     state.solve.curveId = ''
     syncSolveSelection()
+    clearSolveOutcomeForDraftChange(previousGroup, previousCurveId)
   }
 
   function setSolveCurve(curveId: string): void {
+    const previousGroup = state.solve.group
+    const previousCurveId = state.solve.curveId
     state.solve.curveId = curveId
+    clearSolveOutcomeForDraftChange(previousGroup, previousCurveId)
   }
 
   function readbackVersion(readback: Record<string, unknown> | null): number | null {

@@ -106,6 +106,9 @@ function onProjectChange(): void {
   if (state.project.trim().length > 0 && project === null) return
   if (project === loadedProject) return
   loadedProject = project
+  // T450：换工程 = 换数据来源；旧工程的求解 job/错误不能继续挂在新工程下（活动 job 仍由 store 轮询，不在这里掐断）。
+  const solveBusy = state.solve.polling || state.solve.starting || state.solve.job?.status === 'queued' || state.solve.job?.status === 'running'
+  if (!solveBusy) calibV3Controller.clearSolve()
   void calibV3Controller.loadCurves()
   // 换工程 = 换数据来源：清掉对比响应，避免把上一个工程的三条线当成本工程的。
   calibV3Controller.setCompareGroup('')
@@ -489,6 +492,10 @@ function resetFlat(): void {
 /** 本地输入校验错误（没有发出请求，所以没有后端 code）。 */
 const solveLocalError = ref<string | null>(null)
 
+function clearSolveFeedback(): void {
+  solveLocalError.value = null
+}
+
 const solveCheck = computed(() =>
   buildSolveRequest({ group: state.solve.group, curveId: state.solve.curveId, project: state.project })
 )
@@ -541,12 +548,20 @@ function solveCurveLabel(curve: { id: string; name: string | null; point_count: 
 }
 
 function onSolveGroupChange(event: Event): void {
+  // T450：换组/换曲线是换了一次求解草稿，上一次的本地/服务端失败提示不能粘在新选择上。
+  clearSolveFeedback()
   calibV3Controller.setSolveGroup((event.target as HTMLSelectElement).value)
 }
 
 function onSolveCurveChange(event: Event): void {
+  clearSolveFeedback()
   calibV3Controller.setSolveCurve((event.target as HTMLSelectElement).value)
 }
+
+// store 自动同步选择（例如从第 2 步新建/读取曲线回来）或换工程时也清掉旧错误。
+watch([() => state.solve.group, () => state.solve.curveId, () => state.project], () => {
+  clearSolveFeedback()
+})
 
 function admissionText(accepted: boolean | null): string {
   if (accepted === null) return t('calibV3.notReported')
@@ -565,28 +580,41 @@ function fitWarningsText(): string {
 }
 
 async function startSolve(): Promise<void> {
-  solveLocalError.value = null
+  clearSolveFeedback()
   const check = solveCheck.value
   if (!check.ok) {
     solveLocalError.value = t(check.reasonKey)
     return
   }
+  const attemptSelection = JSON.stringify([state.project, state.solve.group, state.solve.curveId])
   const result = await calibV3Controller.startSolve()
   if (result.ok) {
     ElMessage.success(t('calibV3.jobCard.job') + ' ' + result.value.job_id)
     return
   }
+  // 请求在途时用户已换了选择：旧响应的错误不属于当前草稿，直接丢弃（watch 已清过）。
+  if (JSON.stringify([state.project, state.solve.group, state.solve.curveId]) !== attemptSelection) return
   const detail = result.error.detail ?? ''
-  solveLocalError.value = detail.startsWith('calibV3.') ? t(detail) : errorLine(result.error)
+  if (detail.startsWith('calibV3.')) {
+    solveLocalError.value = t(detail)
+  } else if (state.solve.jobError === null) {
+    // T450：服务端/网络失败已由 store 写入 jobError，并由页面统一 CalibV3ErrorText 显示主句 + code·message 原文；
+    // 这里原来又写一条只有主句的 solveLocalError，导致同一失败显示两遍。只有 store 没记录错误（本地早退）才由本地兜底。
+    solveLocalError.value = errorLine(result.error)
+  }
 }
 
 async function cancelSolve(): Promise<void> {
   const result = await calibV3Controller.cancelSolve()
-  if (!result.ok) solveLocalError.value = errorLine(result.error)
+  if (!result.ok) {
+    const detail = result.error.detail ?? ''
+    if (detail.startsWith('calibV3.')) solveLocalError.value = t(detail)
+    else if (state.solve.jobError === null) solveLocalError.value = errorLine(result.error)
+  }
 }
 
 function clearSolve(): void {
-  solveLocalError.value = null
+  clearSolveFeedback()
   calibV3Controller.clearSolve()
 }
 
