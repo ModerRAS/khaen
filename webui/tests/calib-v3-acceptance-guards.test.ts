@@ -93,3 +93,32 @@ test('校准页：数值输入不能用 v-model + type="number"（模型会被 V
   const legacy = read('src/views/CalibrationView.vue')
   assert.ok(!/v-model="levelText"[^>]*type="number"/.test(legacy), '旧校准页电平输入也不能用 v-model + type=number')
 })
+
+test('校准页：换草稿（读取/新建/删除）必须同步复位「最大提升」字面草稿并清掉本地校验错误', () => {
+  // T448 实测缺陷：非法输入 25 被保存前校验拦住后点「新建曲线」，模型 6→6 不触发 watcher，
+  // 输入框停在 25、inline 错误与本地 error 块都残留；点「读取」另一条回执 12 dB 时输入框更新了，
+  // 但本地 error 块仍显示旧错误。三条换草稿路径都必须显式按新模型回填文本并清 error。
+  const view = read('src/views/CalibrationViewV2.vue')
+  // 去掉注释后再定位，避免把说明文字当成代码。
+  const code = view.replace(/<!--[\s\S]*?-->/g, '').replace(/\/\*[\s\S]*?\*\//g, '')
+  const between = (start: string, end: string): string => {
+    const a = code.indexOf(start)
+    const b = code.indexOf(end, a + start.length)
+    assert.ok(a >= 0 && b > a, `找不到代码区段 ${start} … ${end}`)
+    return code.slice(a, b)
+  }
+  assert.ok(code.includes('DEFAULT_MAX_BOOST_DB') && code.includes('DEFAULT_MAX_BOOST_DB,'), '必须从 calibV3Curve 引入默认最大提升')
+  const helper = between('function adoptMaxBoostText', 'watch(')
+  assert.ok(helper.includes('maxBoostText.value = formatNumericText(value, 2)'), 'adoptMaxBoostText 必须回填字面草稿')
+  assert.ok(helper.includes('curveLocalError.value = null'), 'adoptMaxBoostText 必须清掉本地校验错误')
+  const load = between('async function loadCurve', 'function onIncludeSupersededChange')
+  assert.ok(load.includes('adoptMaxBoostText(result.value.max_boost_db)'), '读取成功必须按回执 max_boost_db 回填并清错（同值回执 watcher 不会触发）')
+  const del = between('async function deleteCurve', 'function newCurve')
+  assert.ok(del.includes('if (result.ok) {'), '删除成功分支应存在')
+  assert.ok(del.indexOf('if (result.ok) {') < del.indexOf('adoptMaxBoostText(DEFAULT_MAX_BOOST_DB)'), '删除成功后才复位字面草稿与错误')
+  const fresh = between('function newCurve', 'function resetFlat')
+  assert.ok(fresh.includes('calibV3Controller.newCurve()'), '新建仍由 store 重置曲线草稿')
+  assert.ok(fresh.includes('adoptMaxBoostText(DEFAULT_MAX_BOOST_DB)'), '新建必须显式复位字面草稿并清错（模型同为 6 时 watcher 不触发）')
+  const watcher = between('() => state.curve.maxBoostDb', 'async function saveCurve')
+  assert.ok(watcher.includes('curveLocalError.value = null'), '模型驱动的 maxBoost 变化也要清掉旧本地错误')
+})

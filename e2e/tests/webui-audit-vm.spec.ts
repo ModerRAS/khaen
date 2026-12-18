@@ -1857,6 +1857,8 @@ test('drafts: 通道属性数值输入 + 设备角色下拉 + 矩阵格点点选
 // 7. 校准四步：步骤导航 / 对比重读 / 测量（fake 后端，允许）
 // ---------------------------------------------------------------------------
 test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + 测量 job + 对比重读（仅本地临时栈）', async ({ browser }) => {
+  // T448 起该用例继续追加「最大提升本地错误重置」交互与截图；原 180 s 余量不足，放宽到 420 s（Windows 本地修复后实测 4.3 m，CI 约 1.1–1.3 m）。
+  test.setTimeout(420_000)
   const page = await newLoggedInPage(browser)
   const api = watchApi(page)
   const errors = watchErrors(page)
@@ -2935,6 +2937,100 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   }
   record.supersededSave = supersededSave
 
+    // T448：最大提升「本地校验错误」在新建/读取替换草稿后必须消失。
+    // 缺陷路径：输入 25 → 点保存被本地校验拦住（curveLocalError 显示）→ 点新建（模型回默认 6.00）
+    // 或读另一条合法曲线（模型回 12.00）：maxBoost 文本已恢复合法、inline 错误已消失，但 curveLocalError 仍残留旧提示。
+    const curveDraftReset: Record<string, unknown> = {}
+    if (calibCsrf.length > 0 && fixtureGroup.length > 0) {
+      const draftFixtureBody = { project: 'default', group: fixtureGroup, name: 'T448 saved curve', max_boost_db: 12, points: flatPoints }
+      const draftFixtureResp = await calibContext.request.post(BASE_URL + '/api/calibration/target-curves', { headers: { 'X-KHAEN-CSRF': calibCsrf }, data: draftFixtureBody })
+      const draftFixtureJson = (await draftFixtureResp.json().catch(() => ({}))) as Record<string, unknown>
+      const draftFixtureId = String(draftFixtureJson.id ?? '')
+      curveDraftReset.fixture = { status: draftFixtureResp.status(), id: draftFixtureId, name: draftFixtureJson.name ?? null, maxBoostDb: draftFixtureJson.max_boost_db ?? null }
+      if (draftFixtureId.length > 0) {
+        await goto(page, '/calibration')
+        const resetStep2 = page.locator('.c3-step[data-step="2"]').first()
+        if ((await resetStep2.count()) > 0) {
+          await resetStep2.click()
+          await page.locator('.c3-curves').first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined)
+          await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(1)
+          await page.waitForTimeout(500)
+          const maxBoostInput = page.locator('.c3-maxboost').first()
+          const saveButton = page.locator('.c3-save').first()
+          const newButton = page.locator('.c3-new').first()
+          const loadButton = page.locator('.c3-curve-table tbody tr .c3-load').first()
+          const inlineInvalid = page.locator('[data-testid="maxboost-invalid"]')
+          const localError = page.locator('[data-testid="curve-local-error"]')
+          const resetSnap = async (): Promise<Record<string, unknown>> => ({
+            maxBoostText: await maxBoostInput.inputValue().catch(() => ''),
+            ariaInvalid: await maxBoostInput.getAttribute('aria-invalid').catch(() => null),
+            inlineInvalidVisible: await inlineInvalid.first().isVisible().catch(() => false),
+            inlineInvalidText: (await inlineInvalid.first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 240),
+            localErrorVisible: await localError.first().isVisible().catch(() => false),
+            localErrorText: (await localError.first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 300),
+            errorBlocks: await page.locator('.c3-error').count().catch(() => -1),
+            saveLabel: (await saveButton.innerText().catch(() => '')).replace(/\s+/g, ' ').trim(),
+            nameValue: await page.locator('.c3-name').first().inputValue().catch(() => ''),
+            readbackVisible: await page.locator('.c3-readback').first().isVisible().catch(() => false)
+          })
+          const resetWrites = async (): Promise<Array<Record<string, unknown>>> => api.filter((entry) => WRITE_METHODS.has(entry.method)).map((entry) => ({ method: entry.method, path: entry.path, status: entry.status }))
+          const resetToasts = async (): Promise<string[]> => (await page.locator('.el-message').allInnerTexts().catch(() => [] as string[])).map((text) => text.replace(/\s+/g, ' ').trim().slice(0, 240))
+          curveDraftReset.before = await resetSnap()
+          await maxBoostInput.fill('25')
+          await page.waitForTimeout(300)
+          curveDraftReset.afterInvalidInput = await resetSnap()
+          api.length = 0
+          await saveButton.click()
+          await page.waitForTimeout(600)
+          curveDraftReset.afterBlockedSave = { ...(await resetSnap()), writes: await resetWrites(), toastTexts: await resetToasts() }
+          await shot(page, 'calib-step2-t448-out-of-range-blocked')
+          api.length = 0
+          await newButton.click()
+          await page.waitForTimeout(700)
+          curveDraftReset.afterNewCurve = { ...(await resetSnap()), writes: await resetWrites() }
+          await shot(page, 'calib-step2-t448-after-new-curve')
+          await maxBoostInput.fill('abc')
+          await page.waitForTimeout(300)
+          api.length = 0
+          await saveButton.click()
+          await page.waitForTimeout(600)
+          curveDraftReset.afterInvalidTextSave = { ...(await resetSnap()), writes: await resetWrites(), toastTexts: await resetToasts() }
+          await shot(page, 'calib-step2-t448-invalid-text-blocked')
+          api.length = 0
+          await loadButton.click()
+          await page.waitForTimeout(900)
+          curveDraftReset.afterLoadSaved = {
+            ...(await resetSnap()),
+            readbackText: (await page.locator('.c3-readback').first().innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 300),
+            rowTexts: await page.locator('.c3-curve-table tbody tr').allInnerTexts().catch(() => [] as string[]),
+            writes: await resetWrites()
+          }
+          await shot(page, 'calib-step2-t448-after-load-saved')
+          // 回归：手动把 maxBoost 改成合法值仍应清掉错误（既有 onMaxBoostInput 行为）。
+          await maxBoostInput.fill('25')
+          await page.waitForTimeout(250)
+          await saveButton.click()
+          await page.waitForTimeout(450)
+          await maxBoostInput.fill('9')
+          await page.waitForTimeout(350)
+          curveDraftReset.afterManualFix = { ...(await resetSnap()), writes: await resetWrites() }
+          await shot(page, 'calib-step2-t448-after-manual-fix')
+        }
+        const draftCleanup = await calibContext.request.delete(BASE_URL + '/api/calibration/target-curves/' + draftFixtureId + '?project=default', { headers: { 'X-KHAEN-CSRF': calibCsrf } })
+        curveDraftReset.cleanup = { status: draftCleanup.status() }
+        await goto(page, '/calibration')
+        const resetCleanupStep2 = page.locator('.c3-step[data-step="2"]').first()
+        if ((await resetCleanupStep2.count()) > 0) {
+          await resetCleanupStep2.click()
+          await page.locator('.c3-curves').first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined)
+          await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(0)
+          await page.waitForTimeout(350)
+          curveDraftReset.cleanup = { ...(curveDraftReset.cleanup as Record<string, unknown>), afterReload: await deleteCounts() }
+        }
+      }
+    }
+    record.curveDraftReset = curveDraftReset
+
   writeResult('calibration', record)
   expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
   expect(errors.consoleErrors, 'console.error 必须为 0').toEqual([])
@@ -3435,6 +3531,54 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(saveCleanupAfter.rows, 'T445 清理后重载第 2 步必须 0 行').toBe(0)
   expect(saveCleanupAfter.defaultList?.total, 'T445 清理后默认列表必须 total=0').toBe(0)
   expect(saveCleanupAfter.allList?.total, 'T445 清理后含 superseded 列表必须 total=0').toBe(0)
+
+    // T448：最大提升本地校验错误在新建/读取替换草稿后必须清除（不能把旧错误留在新草稿上）。
+    const resetRec = (record.curveDraftReset ?? {}) as Record<string, any>
+    const resetFix = resetRec.fixture ?? {}
+    expect(resetFix.status, 'T448 fixture 曲线必须能通过 API 创建（201）').toBe(201)
+    expect(resetFix.id, 'T448 fixture 曲线 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
+    expect(resetFix.maxBoostDb, 'T448 fixture 曲线最大提升必须是 12 dB').toBe(12)
+    const rBefore = resetRec.before ?? {}
+    expect(rBefore.localErrorVisible, 'T448：初始状态不应有本地校验错误块').toBe(false)
+    expect(rBefore.inlineInvalidVisible, 'T448：初始状态不应有 inline 最大提升错误').toBe(false)
+    const rInvalidInput = resetRec.afterInvalidInput ?? {}
+    expect(rInvalidInput.maxBoostText, 'T448：输入 25 后最大提升输入框必须保留用户字面值').toBe('25')
+    expect(rInvalidInput.ariaInvalid, 'T448：超范围时最大提升输入必须 aria-invalid=true').toBe('true')
+    expect(rInvalidInput.inlineInvalidVisible, 'T448：输入 25 后 inline 最大提升错误必须可见').toBe(true)
+    expect(String(rInvalidInput.inlineInvalidText ?? ''), 'T448：inline 错误必须给出 25 与 0…18 范围（不静默裁剪）').toMatch(/最大提升 25(?:\.00)? dB 超出 0…18/)
+    expect(rInvalidInput.localErrorVisible, 'T448：只输入非法值还没点保存时，不应显示保存错误块 curve-local-error').toBe(false)
+    const rBlocked = resetRec.afterBlockedSave ?? {}
+    expect(rBlocked.localErrorVisible, 'T448：点保存被本地校验拦住后必须显示 curve-local-error（不能静默）').toBe(true)
+    expect(String(rBlocked.localErrorText ?? ''), 'T448：curve-local-error 必须显示超范围原文').toMatch(/最大提升 25(?:\.00)? dB 超出 0…18/)
+    expect(rBlocked.writes, 'T448：本地校验拦住保存时不得发出任何写请求').toEqual([])
+    expect((rBlocked.toastTexts ?? []).some((text: string) => text.includes('最大提升')), 'T448：被本地校验拦住时 toast 必须提示最大提升错误').toBe(true)
+    const rNew = resetRec.afterNewCurve ?? {}
+    expect(rNew.maxBoostText, 'T448：点「新建曲线」后最大提升输入必须回到默认 6').toBe('6')
+    expect(rNew.inlineInvalidVisible, 'T448：新建曲线后 inline 最大提升错误必须消失').toBe(false)
+    expect(rNew.localErrorVisible, 'T448：点「新建曲线」替换草稿后，旧的本地校验错误提示必须消失（不能残留）').toBe(false)
+    expect(rNew.errorBlocks, 'T448：新建曲线后页面上不应残留任何 .c3-error').toBe(0)
+    expect(rNew.writes, 'T448：点「新建曲线」不得发写请求').toEqual([])
+    const rBad = resetRec.afterInvalidTextSave ?? {}
+    expect(rBad.localErrorVisible, 'T448：输入非数字 abc 保存被拦住后必须显示 curve-local-error').toBe(true)
+    expect(String(rBad.localErrorText ?? ''), 'T448：非数字错误主句必须是「最大提升必须是 0…18 之间的数字」').toContain('最大提升必须是 0…18 之间的数字')
+    expect(rBad.writes, 'T448：非数字最大提升被本地校验拦住时不得发写请求').toEqual([])
+    const rLoad = resetRec.afterLoadSaved ?? {}
+    expect(rLoad.maxBoostText, 'T448：读取已保存曲线后最大提升必须回填服务端值 12').toBe('12')
+    expect(rLoad.nameValue, 'T448：读取已保存曲线后名称必须回填 T448 saved curve').toBe('T448 saved curve')
+    expect(rLoad.inlineInvalidVisible, 'T448：读取合法曲线后 inline 最大提升错误必须消失').toBe(false)
+    expect(rLoad.localErrorVisible, 'T448：点「读取」已保存曲线替换草稿后，旧的本地校验错误提示必须消失（不能残留）').toBe(false)
+    expect(rLoad.errorBlocks, 'T448：读取合法曲线后页面上不应残留任何 .c3-error').toBe(0)
+    expect(rLoad.writes, 'T448：读取曲线只应 GET/本地更新，不得发写请求').toEqual([])
+    expect(String(rLoad.readbackText ?? ''), 'T448：读取后回读区必须显示 T448 fixture 完整 id').toContain(resetFix.id)
+    const rFix = resetRec.afterManualFix ?? {}
+    expect(rFix.maxBoostText, 'T448：手动改回合法值 9 后输入框保持 9').toBe('9')
+    expect(rFix.inlineInvalidVisible, 'T448：手动改回合法值后 inline 错误必须消失').toBe(false)
+    expect(rFix.localErrorVisible, 'T448：手动改回合法值后 curve-local-error 也必须消失（既有 onMaxBoostInput 行为）').toBe(false)
+    expect(rFix.errorBlocks, 'T448：手动改回合法值后不应残留 .c3-error').toBe(0)
+    expect(rFix.writes, 'T448：手动修改最大提升本身不得发写请求').toEqual([])
+    const resetCleanup = resetRec.cleanup ?? {}
+    expect(resetCleanup.status, 'T448 清理：API 删除 fixture 曲线必须 204').toBe(204)
+    expect(resetCleanup.afterReload?.rows, 'T448 清理：重载第 2 步必须 0 行').toBe(0)
 
 })
 

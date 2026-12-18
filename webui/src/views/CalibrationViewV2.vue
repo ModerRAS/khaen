@@ -61,7 +61,7 @@ import {
   subGroupChannels,
   type CalibV3Step
 } from '@/stores/calibV3'
-import { CURVE_GRID_HZ, MAX_BOOST_LIMIT_DB, normalizeProject, parseChannelsText } from '@/components/calibration/calibV3Curve'
+import { CURVE_GRID_HZ, DEFAULT_MAX_BOOST_DB, MAX_BOOST_LIMIT_DB, normalizeProject, parseChannelsText } from '@/components/calibration/calibV3Curve'
 import { formatNumericText, readNumericDraft } from '@/lib/numericDraft'
 import { readMaxBoostDraft } from '@/lib/controlDrafts'
 
@@ -379,7 +379,12 @@ async function refreshGroupsAndCurves(): Promise<void> {
 
 async function loadCurve(id: string): Promise<void> {
   const result = await calibV3Controller.loadCurve(id)
-  if (result.ok) ElMessage.success(t('calibV3.step2.loaded', { id: shortId(result.value.id) }))
+  if (result.ok) {
+    // T448：读回的 maxBoostDb 可能与当前模型相同（例如都是默认 6），watcher 不会触发；
+    // 必须按回执显式回填字面草稿并清掉本地校验错误，否则上次非法输入/错误提示会粘在新草稿上。
+    adoptMaxBoostText(result.value.max_boost_db)
+    ElMessage.success(t('calibV3.step2.loaded', { id: shortId(result.value.id) }))
+  }
 }
 
 /** T444：勾选/取消「显示被取代版本」时带 include_superseded=true/false 重读列表。 */
@@ -423,12 +428,21 @@ function onMaxBoostInput(event: Event): void {
   if (draft.commit !== undefined) state.curve.maxBoostDb = draft.commit
 }
 
+/** T448：模型侧换草稿（新建/读取/删除后重置）时，字面草稿与本地错误一起按新模型对齐。 */
+function adoptMaxBoostText(value: number): void {
+  maxBoostText.value = formatNumericText(value, 2)
+  curveLocalError.value = null
+}
+
 /** 读回曲线 / 新建曲线会改模型：文本跟着模型走（用户没在打字时才可能发生）。 */
 watch(
   () => state.curve.maxBoostDb,
   (value) => {
     const parsed = readNumericDraft(maxBoostText.value).value
-    if (parsed !== value) maxBoostText.value = formatNumericText(value, 2)
+    if (parsed !== value) {
+      maxBoostText.value = formatNumericText(value, 2)
+      curveLocalError.value = null
+    }
   }
 )
 
@@ -451,6 +465,8 @@ async function deleteCurve(): Promise<void> {
   const id = state.curve.selectedId
   const result = await calibV3Controller.deleteCurve()
   if (result.ok) {
+    // store.deleteCurve() 内部已 newCurve()；若模型值恰好未变，watcher 不会触发，这里显式复位。
+    adoptMaxBoostText(DEFAULT_MAX_BOOST_DB)
     ElMessage.success(t('calibV3.step2.deleted', { id: shortId(id) }))
     return
   }
@@ -459,6 +475,9 @@ async function deleteCurve(): Promise<void> {
 
 function newCurve(): void {
   calibV3Controller.newCurve()
+  // T448：newCurve() 把模型设回默认 6 dB；若此前模型也是 6（非法输入 25 不会提交模型），
+  // watcher 不会触发，字面文本会停在 25、inline 错误停着不走 —— 这里显式复位字面草稿并清错。
+  adoptMaxBoostText(DEFAULT_MAX_BOOST_DB)
 }
 
 function resetFlat(): void {
