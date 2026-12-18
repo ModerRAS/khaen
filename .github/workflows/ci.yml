@@ -291,7 +291,10 @@ jobs:
     # 必须钉版本：ubuntu-latest 已切到 26.04，而 Playwright 1.57 只支持到 24.04
     # （实测报 "Playwright does not support chromium on ubuntu26.04-x64"）。
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # T451（2026-12-19）：T450 加入曲线切换失败审计后，真实 daemon 三引擎审计收尾超过 45 分钟，
+    # CI run 50362908870 的 e2e job 在 19:25:16Z 被 job 超时取消（当时 firefox 正跑 calibration）；
+    # 上一个绿 run 50342038714 已用 43m06s。留余量改为 60 分钟；测试内容与判据不变。
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
