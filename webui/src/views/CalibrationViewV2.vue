@@ -47,6 +47,7 @@ import {
   buildSolveRequest,
   calibV3Controller,
   calibV3State,
+  draftIsSupersededVersion,
   draftIsVersionOfCurrent,
   levelFieldMode,
   levelSearchFailureKey,
@@ -348,6 +349,7 @@ const curveList = computed(() => state.curves?.curves ?? [])
 const selectedDetail = computed(() => state.curve.detail)
 const detailReasons = computed(() => Object.entries(state.curve.detail?.reasons ?? {}))
 const savingVersion = computed(() => draftIsVersionOfCurrent(state.curve))
+const draftSuperseded = computed(() => draftIsSupersededVersion(state.curve))
 
 function groupOptionLabel(group: { id: string; roles: string[]; channels: number[] }): string {
   const roles = group.roles.length > 0 ? group.roles.join('/') : t('calibV3.unknown')
@@ -1245,7 +1247,7 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
 
             <div class="k-row actions c3-curve-actions">
               <button class="k-btn primary c3-save" type="button" :disabled="state.curve.saving || state.curve.points.length === 0" @click="saveCurve">
-                {{ state.curve.saving ? t('calibV3.step2.saving') : savingVersion ? t('calibV3.step2.saveVersion') : t('calibV3.step2.save') }}
+                {{ state.curve.saving ? t('calibV3.step2.saving') : savingVersion ? t('calibV3.step2.saveVersion') : draftSuperseded ? t('calibV3.step2.saveAsNew') : t('calibV3.step2.save') }}
               </button>
               <button class="k-btn ghost c3-reset" type="button" :disabled="state.curve.saving" @click="resetFlat">
                 {{ t('calibV3.step2.reset') }}
@@ -1257,6 +1259,9 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
                 {{ state.curve.deleting ? t('calibV3.step2.deleting') : t('calibV3.step2.delete') }}
               </button>
             </div>
+            <p v-if="draftSuperseded" class="k-small warn c3-superseded-notice" role="status" data-testid="superseded-draft-notice">
+              {{ t('calibV3.step2.supersededDraftNotice') }}
+            </p>
 
             <div v-if="state.curve.rejection !== null" class="c3-reject" role="alert">
               <strong>{{ t('calibV3.step2.rejectedTitle') }}</strong>
@@ -2379,6 +2384,10 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
 
 .c3-curve-actions {
   flex-wrap: wrap;
+}
+
+.c3-superseded-notice {
+  margin: 0;
 }
 
 .c3-reject {

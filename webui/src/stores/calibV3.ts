@@ -693,6 +693,15 @@ export function draftIsVersionOfCurrent(draft: CalibV3CurveDraftState): boolean 
 }
 
 /**
+ * T445：选中/读取的是已被取代的旧版本。
+ * 这种草案不能走 PUT 新版本（不能修改旧版本）；保存会另存为一条新的当前曲线（POST 新建），
+ * 界面必须把按钮文案与保存后果明确告知用户，不能显示成普通的「保存」。
+ */
+export function draftIsSupersededVersion(draft: CalibV3CurveDraftState): boolean {
+  return draft.selectedId !== null && draft.detail !== null && draft.detail.superseded_by !== null
+}
+
+/**
  * 已读回曲线的点：原样保留后端的频率网格（升序），不重采样。
  * 从旧曲线读回后编辑时若把点吸附到默认 17 点网格，会静默改动用户曲线，所以这里不做映射。
  */

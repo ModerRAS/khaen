@@ -2671,6 +2671,128 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   }
   record.supersededHistory = supersededHistory
 
+  // T445：读取被取代旧版本后保存 —— 不能显示成普通「保存」后悄悄另建一条曲线。
+  // 预期产品行为：选中已被取代的旧版本时保存按钮改「另存为新曲线」并显示明确提示；
+  // 点击后页面发 POST /api/calibration/target-curves（201，带 CSRF）新建一条当前曲线，
+  // 不 PUT 旧版本/当前版本、不恢复版本链；旧版链 v1(superseded_by=v2)→v2 保持不变。
+  // fixture 用同一登录会话 API 建新链（旧名 T445 draft source → PUT 生成 T445 draft current）；
+  // 全程 UI 读取旧版、改名、点保存；清理走 API。
+  const supersededSave: Record<string, unknown> = {}
+  const branchIds = { old: '', current: '', copy: '' }
+  const branchFixture: Record<string, unknown> = { csrfPresent: calibCsrf.length > 0 }
+  if (calibCsrf.length > 0 && fixtureGroup.length > 0) {
+    const branchBody = (name: string): Record<string, unknown> => ({ project: 'default', group: fixtureGroup, name, max_boost_db: 6, points: flatPoints })
+    const oldResp = await calibContext.request.post(BASE_URL + '/api/calibration/target-curves', { headers: { 'X-KHAEN-CSRF': calibCsrf }, data: branchBody('T445 draft source') })
+    const oldJson = (await oldResp.json().catch(() => ({}))) as Record<string, unknown>
+    branchIds.old = String(oldJson.id ?? '')
+    let currentStatus = 0
+    let currentJson: Record<string, unknown> = {}
+    if (branchIds.old.length > 0) {
+      const currentResp = await calibContext.request.put(BASE_URL + '/api/calibration/target-curves/' + branchIds.old, { headers: { 'X-KHAEN-CSRF': calibCsrf }, data: branchBody('T445 draft current') })
+      currentStatus = currentResp.status()
+      currentJson = (await currentResp.json().catch(() => ({}))) as Record<string, unknown>
+      branchIds.current = String(currentJson.id ?? '')
+    }
+    branchFixture.oldStatus = oldResp.status()
+    branchFixture.oldId = branchIds.old
+    branchFixture.oldName = oldJson.name ?? null
+    branchFixture.currentStatus = currentStatus
+    branchFixture.currentId = branchIds.current
+    branchFixture.currentName = currentJson.name ?? null
+    branchFixture.currentSupersededFrom = currentJson.superseded_from ?? null
+  }
+  supersededSave.fixture = branchFixture
+  if (branchIds.old.length > 0 && branchIds.current.length > 0) {
+    await goto(page, '/calibration')
+    const branchStep2 = page.locator('.c3-step[data-step="2"]').first()
+    if ((await branchStep2.count()) > 0) {
+      await branchStep2.click()
+      await page.locator('.c3-curves').first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined)
+      await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(1)
+      await page.waitForTimeout(400)
+      const branchToggle = page.locator('.c3-show-superseded__input').first()
+      await expect.poll(async () => branchToggle.count(), { timeout: 10_000 }).toBe(1)
+      const beforeSelectSaveLabel = (await page.locator('.c3-save').first().innerText().catch(() => '')).trim()
+      const beforeSelectNoticeVisible = await page.locator('.c3-superseded-notice').first().isVisible().catch(() => false)
+      await branchToggle.check()
+      await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(2)
+      await shot(page, 'calib-step2-t445-branch-before')
+      const oldRow = page.locator('.c3-curve-table tbody tr').filter({ hasText: 'T445 draft source' }).first()
+      await oldRow.locator('.c3-load').click()
+      await expect.poll(async () => (await page.locator('.c3-readback').allInnerTexts().catch(() => [] as string[])).join(' ').includes(branchIds.old), { timeout: 10_000 }).toBe(true)
+      const oldNotice = page.locator('.c3-superseded-notice').first()
+      await oldNotice.waitFor({ state: 'visible', timeout: 8_000 }).catch(() => undefined)
+      await page.waitForTimeout(500)
+      supersededSave.before = {
+        ...(await deleteCounts()),
+        beforeSelectSaveLabel,
+        beforeSelectNoticeVisible,
+        noticeVisible: await oldNotice.isVisible().catch(() => false),
+        noticeText: (await oldNotice.allInnerTexts().catch(() => [] as string[])).join(' ').replace(/\s+/g, ' ').trim().slice(0, 500),
+        nameValue: await page.locator('.c3-name').first().inputValue().catch(() => '')
+      }
+      await shot(page, 'calib-step2-t445-superseded-loaded')
+      await page.locator('.c3-name').first().fill('T445 draft saved copy')
+      await page.waitForTimeout(250)
+      api.length = 0
+      const postReqP = page.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname === '/api/calibration/target-curves', { timeout: 15_000 }).catch(() => null)
+      const postRespP = page.waitForResponse((response) => response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/calibration/target-curves', { timeout: 15_000 }).catch(() => null)
+      await page.locator('.c3-save').first().click()
+      const postReq = await postReqP
+      const postResp = await postRespP
+      const postHeaders = postReq ? await postReq.allHeaders().catch(() => ({} as Record<string, string>)) : ({} as Record<string, string>)
+      let postRespBody: Record<string, unknown> = {}
+      try { postRespBody = postResp ? ((await postResp.json()) as Record<string, unknown>) : {} } catch { postRespBody = {} }
+      let postReqBody: Record<string, unknown> = {}
+      try { postReqBody = JSON.parse(postReq?.postData() ?? '{}') as Record<string, unknown> } catch { postReqBody = {} }
+      branchIds.copy = String(postRespBody.id ?? '')
+      await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 15_000 }).toBe(3)
+      await page.waitForTimeout(1000)
+      await shot(page, 'calib-step2-t445-saved-as-new')
+      const afterNotice = page.locator('.c3-superseded-notice').first()
+      supersededSave.attempt = {
+        requestMethod: postReq?.method() ?? null,
+        requestPath: postReq ? new URL(postReq.url()).pathname : null,
+        requestQuery: postReq ? new URL(postReq.url()).search : null,
+        csrf: Boolean((postHeaders as Record<string, string>)['x-khaen-csrf']),
+        status: postResp?.status() ?? null,
+        requestName: postReqBody.name ?? null,
+        requestProject: postReqBody.project ?? null,
+        requestPoints: Array.isArray(postReqBody.points) ? (postReqBody.points as unknown[]).length : null,
+        responseId: postRespBody.id ?? null,
+        responseName: postRespBody.name ?? null,
+        responseSupersededBy: Object.prototype.hasOwnProperty.call(postRespBody, 'superseded_by') ? (postRespBody.superseded_by ?? null) : 'MISSING',
+        calls: api.filter((entry) => WRITE_METHODS.has(entry.method)).map((entry) => ({ method: entry.method, path: entry.path, status: entry.status, csrf: entry.csrfHeader !== null })),
+        toastText: (await page.locator('.el-message').last().innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 300),
+        noticeVisible: await afterNotice.isVisible().catch(() => false),
+        noticeText: (await afterNotice.allInnerTexts().catch(() => [] as string[])).join(' ').replace(/\s+/g, ' ').trim().slice(0, 400),
+        ...(await deleteCounts())
+      }
+      supersededSave.after = {
+        oldGet: await getCurve(branchIds.old),
+        currentGet: await getCurve(branchIds.current),
+        copyGet: await getCurve(branchIds.copy)
+      }
+      const cleanupStatuses: Record<string, number | null> = {}
+      for (const [key, id] of [['copy', branchIds.copy], ['old', branchIds.old], ['current', branchIds.current]] as Array<[string, string]>) {
+        if (id.length === 0) continue
+        const cleanupResp = await calibContext.request.delete(BASE_URL + '/api/calibration/target-curves/' + id + '?project=default', { headers: { 'X-KHAEN-CSRF': calibCsrf } })
+        cleanupStatuses[key] = cleanupResp.status()
+      }
+      supersededSave.cleanup = { statuses: cleanupStatuses }
+      await goto(page, '/calibration')
+      const branchCleanupStep2 = page.locator('.c3-step[data-step="2"]').first()
+      if ((await branchCleanupStep2.count()) > 0) {
+        await branchCleanupStep2.click()
+        await page.locator('.c3-curves').first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => undefined)
+        await expect.poll(async () => page.locator('.c3-curve-table tbody tr').count(), { timeout: 10_000 }).toBe(0)
+        await page.waitForTimeout(400)
+        supersededSave.cleanup = { statuses: cleanupStatuses, afterReload: await deleteCounts() }
+      }
+    }
+  }
+  record.supersededSave = supersededSave
+
   writeResult('calibration', record)
   expect(errors.pageErrors, 'pageerror 必须为 0').toEqual([])
   expect(errors.consoleErrors, 'console.error 必须为 0').toEqual([])
@@ -3053,6 +3175,69 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(histDelTip.v3Get?.status, '删空后 GET v3 必须 404').toBe(404)
   expect(histDelTip.readbackVisible, '删空后回读区必须隐藏').toBe(false)
   expect(histDelTip.deleteDisabled, '删空后删除按钮必须禁用').toBe(true)
+
+  // T445：读取被取代旧版后保存 —— 专用按钮/提示 + POST 新建（不是 PUT）硬断言。
+  const saveRec = (record.supersededSave ?? {}) as Record<string, any>
+  const saveFix = saveRec.fixture ?? {}
+  expect(saveFix.csrfPresent, 'T445 fixture 必须能从同一登录会话拿到 CSRF').toBe(true)
+  expect(saveFix.oldStatus, 'T445 fixture 旧版 POST 必须 201').toBe(201)
+  expect(saveFix.oldId, 'T445 fixture 旧版 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
+  expect(saveFix.currentStatus, 'T445 fixture PUT 当前版本必须 200').toBe(200)
+  expect(saveFix.currentId, 'T445 fixture 当前版本 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
+  expect(saveFix.currentId, 'T445 fixture 当前版本 id 不能等于旧版').not.toBe(saveFix.oldId)
+  expect(saveFix.currentSupersededFrom, 'T445 fixture 当前版本 superseded_from 必须为旧版').toBe(saveFix.oldId)
+  const saveBefore = saveRec.before ?? {}
+  expect(String(saveBefore.beforeSelectSaveLabel ?? ''), '未读取旧版前保存按钮仍应是普通「保存」').toBe('保存')
+  expect(saveBefore.beforeSelectNoticeVisible, '未读取旧版前不应显示旧版提示').toBe(false)
+  expect(String(saveBefore.readbackText ?? ''), '读取旧版后回读区必须显示旧版完整 id').toContain(saveFix.oldId)
+  expect(String(saveBefore.nameValue ?? ''), '读取旧版后名称输入必须回填旧版名称').toBe('T445 draft source')
+  expect(String(saveBefore.saveLabel ?? ''), 'T445：读取已被取代旧版后保存按钮必须改为「另存为新曲线」').toContain('另存为新曲线')
+  expect(saveBefore.noticeVisible, 'T445：读取已被取代旧版后必须显示明确提示（不能静默当普通保存）').toBe(true)
+  expect(String(saveBefore.noticeText ?? ''), '提示必须说明正在查看旧版本、保存会创建新当前曲线且不修改当前版本/不恢复链').toMatch(/已被取代的旧版本[\s\S]*创建一条新的当前曲线[\s\S]*不会修改当前版本[\s\S]*不会恢复版本链/)
+  const saveAttempt = saveRec.attempt ?? {}
+  expect(saveAttempt.requestMethod, 'T445：读取旧版后点保存必须发 POST（新建），不能发 PUT').toBe('POST')
+  expect(saveAttempt.requestPath, 'T445：保存必须 POST 到 /api/calibration/target-curves').toBe('/api/calibration/target-curves')
+  expect(String(saveAttempt.requestQuery ?? ''), 'T445：保存 POST 不应把旧版 id 塞进 query').toBe('')
+  expect(saveAttempt.csrf, 'T445：保存 POST 必须带 X-KHAEN-CSRF').toBe(true)
+  expect(saveAttempt.status, 'T445：保存唯一新当前曲线必须 201').toBe(201)
+  expect(String(saveAttempt.requestName ?? ''), 'T445：改名必须进入 POST 请求体').toBe('T445 draft saved copy')
+  expect(saveAttempt.requestProject, 'T445：POST 请求必须带 project=default').toBe('default')
+  expect(saveAttempt.requestPoints, 'T445：POST 请求必须带原始 17 个点（读旧版不重采样/不丢点）').toBe(17)
+  expect(saveAttempt.responseId, 'T445：POST 回执必须给出新的 64 位 hex id').toMatch(/^[0-9a-f]{64}$/)
+  expect(saveAttempt.responseId, 'T445：新曲线 id 不能等于旧版 id').not.toBe(saveFix.oldId)
+  expect(saveAttempt.responseId, 'T445：新曲线 id 不能等于原当前版本 id').not.toBe(saveFix.currentId)
+  expect(saveAttempt.responseName, 'T445：回执 name 必须为改名后的新名字').toBe('T445 draft saved copy')
+  expect(saveAttempt.responseSupersededBy, 'T445：新曲线自身 superseded_by 必须为 null（是一条新的当前曲线）').toBeNull()
+  expect(saveAttempt.calls, 'T445：点保存只能发出一次带 CSRF 的 POST 201；不得 PUT/PATCH').toEqual([{ method: 'POST', path: '/api/calibration/target-curves', status: 201, csrf: true }])
+  expect(String(saveAttempt.toastText ?? ''), 'T445：保存成功提示应显示新曲线 id/17 点').toMatch(/已保存曲线[\s\S]*17/)
+  expect(saveAttempt.noticeVisible, 'T445：保存为新当前曲线后旧版提示必须消失').toBe(false)
+  expect(String(saveAttempt.saveLabel ?? ''), 'T445：保存后选中的是新当前版本，按钮应变为「保存新版本」').toContain('保存新版本')
+  expect(String(saveAttempt.readbackText ?? ''), 'T445：保存后回读区必须显示新曲线 id').toContain(String(saveAttempt.responseId ?? ''))
+  expect(saveAttempt.rows, 'T445：保存后（开关仍勾选）列表应为 3 行：旧版 v1、原当前 v2、新当前副本').toBe(3)
+  expect((saveAttempt.rowTexts ?? []).join(' '), 'T445：列表中旧版 v1 必须仍在且仍标「已被取代」').toMatch(/T445 draft source[\s\S]*已被取代/)
+  expect((saveAttempt.rowTexts ?? []).join(' '), 'T445：原当前 v2 必须仍在且仍为「当前版本」').toMatch(/T445 draft current[\s\S]*当前版本/)
+  expect((saveAttempt.rowTexts ?? []).join(' '), 'T445：新副本必须出现在列表且为「当前版本」').toMatch(/T445 draft saved copy[\s\S]*当前版本/)
+  expect(saveAttempt.allList?.total, 'T445：独立 include_superseded=true 列表必须 total=3').toBe(3)
+  expect(saveAttempt.allList?.ids, 'T445：含 superseded 列表必须同时含 v1、v2、新副本').toEqual(expect.arrayContaining([saveFix.oldId, saveFix.currentId, saveAttempt.responseId]))
+  expect(saveAttempt.defaultList?.total, 'T445：独立默认列表（不含旧版）必须 total=2（原当前 + 新当前副本）').toBe(2)
+  expect(saveAttempt.defaultList?.ids, 'T445：默认列表 id 必须为原当前 v2 + 新副本').toEqual(expect.arrayContaining([saveFix.currentId, saveAttempt.responseId]))
+  const saveAfter = saveRec.after ?? {}
+  expect(saveAfter.oldGet?.status, 'T445：保存后独立 GET 旧版 v1 必须仍 200（没被修改/删除）').toBe(200)
+  expect(saveAfter.oldGet?.name, 'T445：保存后旧版 v1 名称必须保持原值（没被 PUT 改名）').toBe('T445 draft source')
+  expect(saveAfter.oldGet?.superseded_by, 'T445：保存后旧版 v1 仍指向原当前 v2（版本链不恢复）').toBe(saveFix.currentId)
+  expect(saveAfter.currentGet?.status, 'T445：保存后独立 GET 原当前 v2 必须仍 200').toBe(200)
+  expect(saveAfter.currentGet?.name, 'T445：原当前 v2 名称必须保持「T445 draft current」（没被覆盖）').toBe('T445 draft current')
+  expect(saveAfter.currentGet?.superseded_by, 'T445：原当前 v2 仍为当前版本').toBeNull()
+  expect(saveAfter.copyGet?.status, 'T445：保存后独立 GET 新副本必须 200').toBe(200)
+  expect(saveAfter.copyGet?.name, 'T445：新副本 name 必须为改名后的值').toBe('T445 draft saved copy')
+  expect(saveAfter.copyGet?.superseded_by, 'T445：新副本 detail 的 superseded_by 必须为 null').toBeNull()
+  expect(saveAfter.copyGet?.base_id, 'T445：另存新曲线不得悄悄写 base_id 改动请求').toBeNull()
+  const saveCleanup = saveRec.cleanup ?? {}
+  expect(saveCleanup.statuses, 'T445 清理：按副本、旧版、原当前顺序 API 删除必须均 204').toEqual({ copy: 204, old: 204, current: 204 })
+  const saveCleanupAfter = saveCleanup.afterReload ?? {}
+  expect(saveCleanupAfter.rows, 'T445 清理后重载第 2 步必须 0 行').toBe(0)
+  expect(saveCleanupAfter.defaultList?.total, 'T445 清理后默认列表必须 total=0').toBe(0)
+  expect(saveCleanupAfter.allList?.total, 'T445 清理后含 superseded 列表必须 total=0').toBe(0)
 
 })
 

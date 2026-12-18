@@ -21,6 +21,8 @@ import {
   buildSolveRequest,
   createCalibV3Controller,
   createInitialCalibV3State,
+  draftIsSupersededVersion,
+  draftIsVersionOfCurrent,
   solveCurvesForGroup,
   solveHasApplicablePlan,
   solveIsApplied,
@@ -431,6 +433,49 @@ test('saving a loaded current curve creates a new version via PUT and applies th
   assert.equal(state.curve.selectedId, 'd'.repeat(64))
   assert.equal(state.curve.points.length, 3, 'readback points replace the draft')
   assert.equal(state.curve.rejection, null)
+})
+
+test('draft version flags distinguish current from superseded loaded curves', () => {
+  const state = createInitialCalibV3State()
+  assert.equal(draftIsVersionOfCurrent(state.curve), false)
+  assert.equal(draftIsSupersededVersion(state.curve), false)
+  state.curve.selectedId = 'a'.repeat(64)
+  state.curve.detail = detail({ superseded_by: 'b'.repeat(64) })
+  assert.equal(draftIsVersionOfCurrent(state.curve), false)
+  assert.equal(draftIsSupersededVersion(state.curve), true)
+  state.curve.detail = detail()
+  assert.equal(draftIsVersionOfCurrent(state.curve), true)
+  assert.equal(draftIsSupersededVersion(state.curve), false)
+})
+
+test('saving a loaded superseded curve creates a new current curve via POST without touching the old version', async () => {
+  const state = createInitialCalibV3State()
+  state.curve.group = 'front'
+  state.curve.name = 'saved copy'
+  state.curve.points = [{ hz: 20, db: -3 }, { hz: 1000, db: 0 }]
+  state.curve.selectedId = 'a'.repeat(64)
+  state.curve.detail = detail({ points: state.curve.points, superseded_by: 'b'.repeat(64) })
+  state.curve.maxBoostDb = DEFAULT_MAX_BOOST_DB
+
+  const calls: string[] = []
+  const { controller } = makeController(state, {
+    createCurve: async (request) => {
+      calls.push('create:' + request.name + ':' + request.points.length)
+      return detail({ id: 'c'.repeat(64), name: request.name })
+    },
+    updateCurve: async () => {
+      calls.push('update')
+      throw new Error('a superseded version must not be updated through PUT')
+    },
+    listCurves: async () => emptyCurves({ total: 1, curves: [curveSummary({ id: 'c'.repeat(64), name: 'saved copy', superseded_by: null })] })
+  })
+  const result = await controller.saveCurve()
+  assert.ok(result.ok)
+  assert.deepEqual(calls, ['create:saved copy:2'], '保存旧版必须走 POST 新建，而不是 PUT 修改旧版/当前版')
+  assert.equal(state.curve.selectedId, 'c'.repeat(64), '保存后选中的是新当前曲线')
+  assert.equal(state.curve.detail?.superseded_by, null, '新曲线是当前版本')
+  assert.equal(draftIsSupersededVersion(state.curve), false)
+  assert.equal(draftIsVersionOfCurrent(state.curve), true)
 })
 
 test('measurement polling shows real backend progress and loads report.json on success', async () => {
