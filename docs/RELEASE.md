@@ -23,6 +23,7 @@ bash deploy/release.sh --bump patch
 | 3 | **用户没声音**：rt-host 重启后 fail-closed 静音，没人处理 | 手工流程里「恢复静音」只是口头约定 | **第 8 步**：打印 `program_mute` 实测值并给提示/人工命令。**默认不解除静音**（解除静音是出声前置动作，需要出声窗口与许可，见工作区 AGENTS §5.1）；只有显式 `--unmute` 才做，并先打印许可提示 |
 | 4 | 改了 `Cargo.toml` 版本却忘了 `Cargo.lock` | `cargo check` 不加 `--locked` 时 Cargo 会自动改锁文件，看不出漏 | **第 3 步**：`cargo update --workspace --offline` 只刷新 workspace 成员，然后 **`cargo check --workspace --locked --offline`**（`--locked` 才是判据） |
 | 5 | tag 与 `Cargo.toml` 版本不一致 / 重打已存在的 tag | 靠人记 | **第 3 步**：版本必须递增、tag 必须以 `v` 开头且版本部分等于目标版本；tag 已存在时只有「已指向 HEAD 且 Cargo.toml 已是目标版本（续跑）」才放行。**已推的 tag 永不删/改** |
+| 6 | **本机 `webui/dist` 旧构建让门禁假红**（0.2.68 实测）：前端只改注释也会改 Vue scope id 与 asset 名；旧 dist 被门禁当权威参考件，正确 CI 发布件被判 PASS18/FAIL2 | `dist` 是 ignored 构建产物，git 干净 + HEAD 一致仍不代表它是最新 | **第 1 步**：源码比 `webui/dist/index.html` 新时自动 `pnpm build` 重建（dry-run 只打印）；`verify-deploy.sh` 直跑时把过期参考件降级 WARN，设备侧仍用第 5b 项硬判据 |
 
 ## 3. 用法
 
@@ -57,10 +58,10 @@ bash deploy/release.sh --bump patch --notes /tmp/notes-0.2.27.md
 | `--unit <name>` | 数据面 unit（默认 `khaen-rt-host`） |
 | `--out-dir <dir>` | 发布件下载目录（默认 `dist/release/<tag>`，已被 `.gitignore`） |
 | `--wait-seconds <s>` | `systemctl restart` 之后等多久再核 exe（默认 8） |
-| `--ci-timeout <s>` | 等 CI 的总超时（默认 2400 s = 40 分钟） |
+| `--ci-timeout <s>` | 等 CI 的总超时（默认 3600 s = 60 分钟；2026-12-18 实测 CI 43m30s，原 40 分钟默认值会误超时） |
 | `--unmute` | **显式**解除静音（默认不做）。先打印「出声前置动作需许可」再做 |
 | `--dry-run` | 只打印将要执行的命令与顺序：不写任何文件、不联网、不连设备、不跑 cargo/gh |
-| `--self-test` | 不联网/不连设备，自检纯函数与设备脚本形状（57 条断言，可进 CI） |
+| `--self-test` | 不联网/不连设备，自检纯函数与设备脚本形状（65 条断言，可进 CI） |
 | `--help, -h` | 用法 |
 
 环境变量：
@@ -120,7 +121,7 @@ khaen 发版（一条命令）：deploy/release.sh
 
 ==> 步骤 6/10 · 等 CI：这次 commit 的 ci.yml 与 release.yml 都必须 success  [DRY-RUN]
   [DRY-RUN]   gh run list --workflow=ci.yml --limit 30 --json databaseId,headSha,status,conclusion,event --jq <表达式>
-  [DRY-RUN]   # 每 20 s 轮询一次，直到两个 run 都 completed；超时 2400 s 退出非零
+  [DRY-RUN]   # 每 20 s 轮询一次，直到两个 run 都 completed；超时 3600 s 退出非零
 
 ==> 步骤 8/10 · 部署到设备（scp → sha256sum -c → install.sh → restart khaen-rt-host → 等 8s → 核 exe）  [DRY-RUN]
   [DRY-RUN]   scp -o BatchMode=yes -o ConnectTimeout=10 <tar> <tar>.sha256 root@192.168.63.222:/tmp/
@@ -177,7 +178,7 @@ bash deploy/release.sh --version 0.2.27 --notes /tmp/notes-0.2.27.md
 
 | 失败在哪 | 处理 | 重跑 |
 | --- | --- | --- |
-| 第 1 步前置 | 提交/移走非发版改动；或 `git switch main && git pull --rebase`；或补 `webui/dist` | `--version <同一版本>` |
+| 第 1 步前置 | 提交/移走非发版改动；或 `git switch main && git pull --rebase`；缺 `webui/dist` 时先 `(cd webui && pnpm install --frozen-lockfile && pnpm build)`；源码比 dist 新时真跑会自动重建（dry-run 只提示） | `--version <同一版本>` |
 | 第 2/3 步 cargo | 修编译/lock 问题 | `--version <同一版本>` |
 | 第 3/4 步 tag 冲突 | **换新版本号**（已推的 tag 不许删/改；也不许 amend 已推提交） | `--bump patch` |
 | 第 5 步 push 被拒 | `git fetch && git status` 看清差异，必要时 `git pull --rebase` | `--version <同一版本>` |
@@ -186,7 +187,7 @@ bash deploy/release.sh --version 0.2.27 --notes /tmp/notes-0.2.27.md
 | 第 7 步下载/sha | 删 `dist/release/<tag>` 重下（`--clobber` 会覆盖） | `--version <同一版本>` |
 | 第 8 步设备侧 | 按提示排（`systemctl status khaen-rt-host`、`journalctl -u khaen-rt-host`、核对 `/opt/khaen/current`）；设备已是该版本时第 8 步会跳过安装、只重启并复核 | `--version <同一版本>` |
 | 第 9 步门禁红 | 按门禁的 `[FAIL]` 逐条修；门禁红了＝部署没完成 | `--version <同一版本>` |
-| 第 9 步 5/7「index asset 名/sha 不一致」 | 本地 `webui/dist` 是**旧构建**（门禁拿它当参考件）：`(cd webui && npm run build)` 或 `cargo xtask ui` 重建到与 HEAD 一致，再重跑 | `--version <同一版本>` |
+| 第 9 步 5/7「index asset 名/sha 不一致」 | 本地 `webui/dist` 是**旧构建**（门禁拿它当参考件）：`(cd webui && pnpm build)` 重建到与当前前端源码一致（`release.sh` 发版前会自动重建；直接跑 `verify-deploy.sh` 时过期参考件只降级 WARN），再重跑 | `--version <同一版本>` |
 
 ## 8. 硬保证（都在代码里，不靠自觉）
 

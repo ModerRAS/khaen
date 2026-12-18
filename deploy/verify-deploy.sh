@@ -334,11 +334,14 @@ manifest_paths() {
 #   - 用户用 --dist 显式指定 = 声明"这份 dist 是发布件的"，仍判 FAIL（不猜用户意图）；
 #   - 真正的硬判据搬到设备侧第 5b 项（二进制内嵌 asset 名 == 服务端 asset 名，不依赖本机 dist）。
 # 纯函数（不读环境），便于 --self-test 覆盖归类。
-# dist_provenance <git_ok 0|1> <porcelain 文本> <HEAD commit> <发布件 commit> <--dist 显式 0|1>
-# 输出：explicit | no_git | dirty | commit_mismatch | clean
+# dist_provenance <git_ok 0|1> <porcelain 文本> <HEAD commit> <发布件 commit> <--dist 显式 0|1> [dist 过期 0|1]
+# 输出：explicit | stale | no_git | dirty | commit_mismatch | clean
+# stale：本地 dist 比前端源码旧（0.2.68 门禁事故）——即使 git 干净且 HEAD 是发布件 commit，
+# 旧参考件也不能当作权威判 FAIL；显式 --dist 仍优先（用户声明它权威）。
 dist_provenance() {
-  local git_ok="${1:-0}" porcelain="${2:-}" head_commit="${3:-}" release_commit="${4:-}" explicit="${5:-0}"
+  local git_ok="${1:-0}" porcelain="${2:-}" head_commit="${3:-}" release_commit="${4:-}" explicit="${5:-0}" stale="${6:-0}"
   if [[ "${explicit}" == "1" ]]; then printf 'explicit'; return 0; fi
+  if [[ "${stale}" == "1" ]]; then printf 'stale'; return 0; fi
   if [[ "${git_ok}" != "1" ]]; then printf 'no_git'; return 0; fi
   # porcelain 的状态行以空格开头（" M path"），所以先去掉所有空白再判空。
   if [[ -n "$(printf '%s' "${porcelain}" | tr -d '[:space:]')" ]]; then printf 'dirty'; return 0; fi
@@ -349,10 +352,23 @@ dist_provenance() {
   printf 'clean'
 }
 # 归类的【人读理由】（打印到 note 行；也用于 WARN 文本：必须说清"为什么不可信"）。
+# webui_dist_stale_reason <仓库根> <dist 目录>：dist/index.html 比任一前端输入旧时输出该输入（相对仓库根），否则输出空。
+# 没有 webui/src 或没有 index.html 时不判过期（缺件由下游 SKIP/既有检查负责）。
+webui_dist_stale_reason() {
+  local root="${1:-}" dist="${2:-}" ref="${2:-}/index.html" newer=""
+  [[ -n "${root}" && -n "${dist}" && -d "${root}/webui/src" && -f "${ref}" ]] || return 0
+  newer="$(find "${root}/webui/src" "${root}/webui/public" "${root}/webui/index.html" "${root}/webui/package.json" \
+       "${root}/webui/pnpm-lock.yaml" "${root}/webui/vite.config.ts" "${root}/webui/vite.config.js" \
+       "${root}/webui/vite.config.mts" "${root}/webui/vite.config.mjs" \
+       -type f -newer "${ref}" -print -quit 2>/dev/null || true)"
+  [[ -n "${newer}" ]] && printf '%s' "${newer#"${root}/"}"
+  return 0
+}
 dist_provenance_reason() {
-  local verdict="${1:-}" head_commit="${2:-}" release_commit="${3:-}"
+  local verdict="${1:-}" head_commit="${2:-}" release_commit="${3:-}" stale_detail="${4:-}"
   case "${verdict}" in
     explicit) printf '用户用 --dist 显式指定了权威参考件（视为发布件对应的 dist）' ;;
+    stale) printf '本机 webui/dist 比前端源码旧（%s 比 dist/index.html 新）：参考件已过期，需先 (cd webui && pnpm build) 再比对' "${stale_detail:-?}" ;;
     no_git) printf '本机没有可用的 git 元数据（脚本不在仓库工作树里），无法证明参考件来自当前提交' ;;
     dirty) printf '工作树里有未提交的前端改动（git status --porcelain -- webui/src webui/package.json webui/vite.config.*），参考件可能已被重建成新哈希' ;;
     commit_mismatch) printf '本机 HEAD（%s）不是发布件的 commit（%s），参考件不代表这个发布件' "${head_commit:-?}" "${release_commit:-?}" ;;
@@ -640,6 +656,10 @@ self_test() {
   # 而设备上的二进制其实是对的）。来源归类是纯函数，这里把 5 种取值与优先级钉住。
   eq '来源 clean（干净 + HEAD == 发布件 commit）' \
     "$(dist_provenance 1 '' 'abc123' 'abc123' 0)" 'clean'
+  eq '来源 stale（dist 比源码旧 -> 不判权威 FAIL）' \
+    "$(dist_provenance 1 '' 'abc123' 'abc123' 0 1)" 'stale'
+  eq '来源 stale 仍被显式 --dist 压过' \
+    "$(dist_provenance 1 '' 'abc123' 'abc123' 1 1)" 'explicit'
   eq '来源 explicit（--dist 显式指定 = 权威参考件）' \
     "$(dist_provenance 0 '' '' '' 1)" 'explicit'
   eq '来源 no_git（工作站不在仓库工作树里）' \
@@ -665,6 +685,24 @@ self_test() {
     *fff000*abc123*) st_ok 'commit_mismatch 的理由文本带两个 commit' ;;
     *) st_bad 'commit_mismatch 的理由文本缺 commit' ;;
   esac
+  case "$(dist_provenance_reason stale 'abc123' 'abc123' 'webui/src/views/CalibrationViewV2.vue')" in
+    *"比前端源码旧"*CalibrationViewV2.vue*"pnpm build"*) st_ok 'stale 的理由文本带旧文件与重建办法' ;;
+    *) st_bad 'stale 的理由文本没说清过期与重建办法' ;;
+  esac
+  # 过期检测：用临时目录（不动仓库）验证 mtime 判定；没有 webui/src 的夹具不判旧。
+  local stale_root="" stale_dist=""
+  stale_root="$(mktemp -d)"
+  stale_dist="${stale_root}/webui/dist"
+  mkdir -p "${stale_root}/webui/src/views" "${stale_dist}/assets"
+  : > "${stale_root}/webui/src/views/A.vue"
+  : > "${stale_dist}/index.html"
+  touch -t 202601010000 "${stale_root}/webui/src/views/A.vue"
+  touch -t 202601010001 "${stale_dist}/index.html"
+  eq 'dist 比源码新 -> 不判过期' "$(webui_dist_stale_reason "${stale_root}" "${stale_dist}")" ''
+  touch -t 202601020000 "${stale_root}/webui/src/views/A.vue"
+  eq '源码比 dist 新 -> 判过期并指出该文件' "$(webui_dist_stale_reason "${stale_root}" "${stale_dist}")" 'webui/src/views/A.vue'
+  eq '没有 webui/src 的夹具 -> 不判过期' "$(webui_dist_stale_reason "${stale_root}/no-such-repo" "${stale_dist}")" ''
+  rm -rf "${stale_root}"
 
   # --- H（第 5b 项）：二进制内嵌 asset 名 ↔ 服务端提供的 asset 名（不依赖本机 dist 的硬判据）。
   # 样本是 strings 输出的真实形状：同一个 asset 名会在 URL 字符串与 include 路径里重复出现，
@@ -1051,15 +1089,20 @@ else
         webui/src webui/package.json webui/vite.config.ts webui/vite.config.js \
         webui/vite.config.mts webui/vite.config.mjs 2>/dev/null)"
     fi
-    DIST_PROVENANCE="$(dist_provenance "${GIT_OK}" "${WEBUI_PORCELAIN}" "${HEAD_COMMIT}" "${MANIFEST_COMMIT}" "${DIST_EXPLICIT}")"
-    note "参考件来源: ${DIST_PROVENANCE} —— $(dist_provenance_reason "${DIST_PROVENANCE}" "${HEAD_COMMIT}" "${MANIFEST_COMMIT}")"
+    # 本地 dist 过期（源码比 dist/index.html 新）也不能当权威参考件；release.sh 会在发版前自动重建，
+    # 这里再把关一次：直接跑门禁时旧参考件降级 WARN，避免把正确的 CI 发布件误判 RED。
+    DIST_STALE_REASON="$(webui_dist_stale_reason "${REPO_ROOT}" "${DIST_DIR}")"
+    DIST_STALE=0
+    [[ -n "${DIST_STALE_REASON}" ]] && DIST_STALE=1
+    DIST_PROVENANCE="$(dist_provenance "${GIT_OK}" "${WEBUI_PORCELAIN}" "${HEAD_COMMIT}" "${MANIFEST_COMMIT}" "${DIST_EXPLICIT}" "${DIST_STALE}")"
+    note "参考件来源: ${DIST_PROVENANCE} —— $(dist_provenance_reason "${DIST_PROVENANCE}" "${HEAD_COMMIT}" "${MANIFEST_COMMIT}" "${DIST_STALE_REASON}")"
 
     if [[ -z "${DIST_DIR}" || ! -d "${DIST_DIR}/assets" ]]; then
       skip "没有 dist 参考件，无法比对 ${SERVED_ASSET} 的文件名与 sha256（用 --dist 或 --release 指定）"
     else
       # 只在「真的要拿参考件比对」时才提醒降级（连参考件都没有就只是 SKIP，不必再造一条 WARN）。
       if [[ "${DIST_PROVENANCE}" != "clean" && "${DIST_PROVENANCE}" != "explicit" ]]; then
-        warn "第 5 项已降级：本机 webui/dist 不能代表这个发布件（$(dist_provenance_reason "${DIST_PROVENANCE}" "${HEAD_COMMIT}" "${MANIFEST_COMMIT}")）。要得到干净的比对：① 把前端改动提交后重跑；② 用 --dist <发布件对应的 dist 目录> 显式指定权威参考件。旧 bundle 的硬判据见第 5b 项（设备侧内嵌 asset 名），本项降级不放宽它。"
+        warn "第 5 项已降级：本机 webui/dist 不能代表这个发布件（$(dist_provenance_reason "${DIST_PROVENANCE}" "${HEAD_COMMIT}" "${MANIFEST_COMMIT}" "${DIST_STALE_REASON}")）。要得到干净的比对：① 重新 (cd webui && pnpm build)（源码/参考件过期时）或把前端改动提交后重跑；② 用 --dist <发布件对应的 dist 目录> 显式指定权威参考件。旧 bundle 的硬判据见第 5b 项（设备侧内嵌 asset 名），本项降级不放宽它。"
       fi
       local_ref="$(ls -1 "${DIST_DIR}/assets"/index-*.js 2>/dev/null | head -n 1)"
       if [[ -z "${local_ref}" ]]; then

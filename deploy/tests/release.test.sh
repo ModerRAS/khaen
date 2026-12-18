@@ -180,11 +180,26 @@ FAKE
   chmod +x "${GATE_SH}"
 }
 
+# 假 pnpm：只有 webui/dist 比源码旧时 preflight 才调用；记录调用并按 Vite 形状刷新 dist/index.html。
+write_fake_pnpm() {
+  cat > "${BIN}/pnpm" <<'FAKE'
+#!/usr/bin/env bash
+printf 'pnpm %s (cwd=%s)\n' "$*" "${PWD##*/}" >> "${FAKE_LOG:?}"
+if [[ "${1:-}" == "build" ]]; then
+  printf '<!doctype html><script src="/assets/index-fixture.js"></script>\n' > dist/index.html
+  : > dist/assets/index-fixture.js
+fi
+exit "${FAKE_PNPM_RC:-0}"
+FAKE
+  chmod +x "${BIN}/pnpm"
+}
+
 write_fake_cargo
 write_fake_gh
 write_fake_ssh
 write_fake_scp
 write_fake_gate
+write_fake_pnpm
 export PATH="${BIN}:${REAL_PATH}"
 
 # ============================================================================
@@ -192,7 +207,7 @@ export PATH="${BIN}:${REAL_PATH}"
 # ============================================================================
 setup_fixture() {
   rm -rf "${FIXTURE}" "${REMOTE_DIR}"
-  mkdir -p "${FIXTURE}/deploy" "${FIXTURE}/webui/dist/assets"
+  mkdir -p "${FIXTURE}/deploy" "${FIXTURE}/webui/dist/assets" "${FIXTURE}/webui/src" "${FIXTURE}/webui/node_modules"
   mkdir -p "${FIXTURE}/tools/khaen_lab"
   cat > "${FIXTURE}/Cargo.toml" <<'TOML'
 [workspace]
@@ -207,8 +222,10 @@ rust-version = "1.87"
 lto = "thin"
 TOML
   printf '# fixture lock（假 cargo 的 update 会往这里追加一行）\n' > "${FIXTURE}/Cargo.lock"
-  printf '/dist/\n/target/\n' > "${FIXTURE}/.gitignore"
+  printf '/dist/\n/target/\n/webui/node_modules/\n' > "${FIXTURE}/.gitignore"
   : > "${FIXTURE}/webui/dist/assets/index-fixture.js"
+  printf 'export const fixture = 1\n' > "${FIXTURE}/webui/src/main.ts"
+  printf '<!doctype html><script src="/assets/index-fixture.js"></script>\n' > "${FIXTURE}/webui/dist/index.html"
   # 明确例外之一：工作区里长期存在的非发版文件（不许被提交）
   printf '# fake metrics tool\n' > "${FIXTURE}/tools/khaen_lab/metrics.py"
   cp "${RELEASE_SH}" "${FIXTURE}/deploy/release.sh"
@@ -224,6 +241,10 @@ TOML
   git init -q --bare "${REMOTE_DIR}"
   git -C "${FIXTURE}" remote add origin "${REMOTE_DIR}"
   git -C "${FIXTURE}" push -q -u origin main
+
+  # 基准：dist/index.html 比前端源码新（不触发自动重建）；场景 18 单独把源码改新。
+  touch -t 202601010000 "${FIXTURE}/webui/src/main.ts"
+  touch -t 202601010001 "${FIXTURE}/webui/dist/index.html"
 
   : > "${FAKE_LOG}"
   LAST_OUT="${WORK}/last.out"
@@ -290,7 +311,7 @@ assert_eq() { # <名字> <期望> <实得>
 # ============================================================================
 # 场景 1：--dry-run 只打印计划，零写、零外部调用
 # ============================================================================
-section "1/17 --dry-run：打印 10 步，但零写操作、零外部调用"
+section "1/18 --dry-run：打印 10 步，但零写操作、零外部调用"
 setup_fixture
 HEAD_BEFORE="$(git_fx rev-parse HEAD)"
 run_release --bump patch --dry-run
@@ -312,7 +333,7 @@ assert_eq '1.12 没有生成下载目录' '' "$(ls -1 "${FIXTURE}/dist" 2>/dev/n
 # ============================================================================
 # 场景 2：正常路径（CI 绿 → 下载 → 部署 → 门禁 PASS）
 # ============================================================================
-section "2/17 正常路径：bump → commit → tag → push → 等 CI → 下载 → 部署 → 门禁"
+section "2/18 正常路径：bump → commit → tag → push → 等 CI → 下载 → 部署 → 门禁"
 setup_fixture
 export FAKE_DEVICE_SCRIPT_LOG="${WORK}/device-script.sh"
 export FAKE_SSH_OUT="$(device_ok_output 0.2.27)"
@@ -367,7 +388,7 @@ unset FAKE_DEVICE_SCRIPT_LOG FAKE_SSH_OUT KHAEN_RELEASE_GATE_SCRIPT
 # ============================================================================
 # 场景 3：ci.yml 红（2026-12-13 的「CI 还没绿就发版」）
 # ============================================================================
-section "3/17 ci.yml 红：退出非零、打印失败 job 与日志命令，且不下载/不装机/不跑门禁"
+section "3/18 ci.yml 红：退出非零、打印失败 job 与日志命令，且不下载/不装机/不跑门禁"
 setup_fixture
 export FAKE_GH_CI="$(printf '101\tcompleted\tfailure')"
 export FAKE_GH_JOBS="$(printf '77\tcheck')"
@@ -389,7 +410,7 @@ unset FAKE_GH_CI FAKE_GH_JOBS KHAEN_RELEASE_GATE_SCRIPT
 # ============================================================================
 # 场景 4：release.yml 红
 # ============================================================================
-section "4/17 release.yml 红：同样退出非零且不碰设备"
+section "4/18 release.yml 红：同样退出非零且不碰设备"
 setup_fixture
 export FAKE_GH_RELEASE="$(printf '202\tcompleted\tfailure')"
 export KHAEN_RELEASE_GATE_SCRIPT="${GATE_SH}"
@@ -404,7 +425,7 @@ unset FAKE_GH_RELEASE KHAEN_RELEASE_GATE_SCRIPT
 # ============================================================================
 # 场景 5：等 CI 超时（run 一直没 completed）
 # ============================================================================
-section "5/17 等 CI 超时：退出非零（超时 ≠ 通过）"
+section "5/18 等 CI 超时：退出非零（超时 ≠ 通过）"
 setup_fixture
 export FAKE_GH_CI="$(printf '101\tin_progress\tnull')"
 export KHAEN_RELEASE_GATE_SCRIPT="${GATE_SH}"
@@ -419,7 +440,7 @@ unset FAKE_GH_CI KHAEN_RELEASE_GATE_SCRIPT
 # ============================================================================
 # 场景 6：scp 失败
 # ============================================================================
-section "6/17 scp 失败：停在上传，不上设备、不跑门禁"
+section "6/18 scp 失败：停在上传，不上设备、不跑门禁"
 setup_fixture
 export FAKE_SCP_RC=1
 export FAKE_DEVICE_SCRIPT_LOG="${WORK}/device-script.sh"
@@ -435,7 +456,7 @@ unset FAKE_SCP_RC FAKE_DEVICE_SCRIPT_LOG KHAEN_RELEASE_GATE_SCRIPT
 # ============================================================================
 # 场景 7：设备上跑的还是旧版本（exe 不是新版本）
 # ============================================================================
-section "7/17 设备跑的还是旧版（exe 不匹配）：退出非零，不跑门禁"
+section "7/18 设备跑的还是旧版（exe 不匹配）：退出非零，不跑门禁"
 setup_fixture
 export FAKE_DEVICE_SCRIPT_LOG="${WORK}/device-script.sh"
 export FAKE_SSH_OUT="$(printf 'STEP_OK checksum\nSTEP_OK install\nSTEP_OK restart\nSTEP_OK waited\nRUNNING_PID=1111\nRUNNING_EXE=/opt/khaen/releases/0.2.26/bin/khaen-rt-host\nBUILD_VERSION=0.2.26\n')"
@@ -449,7 +470,7 @@ unset FAKE_DEVICE_SCRIPT_LOG FAKE_SSH_OUT KHAEN_RELEASE_GATE_SCRIPT
 # ============================================================================
 # 场景 8：门禁 FAIL
 # ============================================================================
-section "8/17 门禁 FAIL：退出非零，且不打印「全部完成」"
+section "8/18 门禁 FAIL：退出非零，且不打印「全部完成」"
 setup_fixture
 export FAKE_DEVICE_SCRIPT_LOG="${WORK}/device-script.sh"
 export FAKE_SSH_OUT="$(device_ok_output 0.2.27)"
@@ -465,7 +486,7 @@ unset FAKE_DEVICE_SCRIPT_LOG FAKE_SSH_OUT FAKE_GATE_RC KHAEN_RELEASE_GATE_SCRIPT
 # ============================================================================
 # 场景 9：工作树里有非例外改动 → 停在第 1 步（不写任何东西）
 # ============================================================================
-section "9/17 工作树脏（非例外路径）：退出码 2，第 1 步就停"
+section "9/18 工作树脏（非例外路径）：退出码 2，第 1 步就停"
 setup_fixture
 mkdir -p "${FIXTURE}/crates/core/src"
 printf '// in-flight work of another agent\n' > "${FIXTURE}/crates/core/src/lib.rs"
@@ -482,7 +503,7 @@ rm -rf "${FIXTURE}/crates"
 # ============================================================================
 # 场景 10：允许清单（metrics.py / specs/）不阻断、也不被提交
 # ============================================================================
-section "10/17 允许清单：metrics.py 改动 + specs/ 未跟踪，不阻断发版也不进货"
+section "10/18 允许清单：metrics.py 改动 + specs/ 未跟踪，不阻断发版也不进货"
 setup_fixture
 printf '# local tweak\n' >> "${FIXTURE}/tools/khaen_lab/metrics.py"
 mkdir -p "${FIXTURE}/specs"
@@ -500,7 +521,7 @@ unset FAKE_DEVICE_SCRIPT_LOG FAKE_SSH_OUT KHAEN_RELEASE_GATE_SCRIPT
 # ============================================================================
 # 场景 11：分支不是 main
 # ============================================================================
-section "11/17 分支不是 main：退出码 2"
+section "11/18 分支不是 main：退出码 2"
 setup_fixture
 git_fx checkout -q -b feature
 run_release --bump patch
@@ -511,7 +532,7 @@ assert_eq '11.3 没有建 tag' '' "$(git_fx tag -l)"
 # ============================================================================
 # 场景 12：版本号不递增
 # ============================================================================
-section "12/17 --version 比当前版本小：退出码 2（版本只能递增）"
+section "12/18 --version 比当前版本小：退出码 2（版本只能递增）"
 setup_fixture
 run_release --version 0.2.1
 assert_rc '12.1 退出码 2' 2
@@ -520,7 +541,7 @@ assert_out_has '12.2 说明版本只能递增' '版本号只能递增'
 # ============================================================================
 # 场景 13：tag 已存在且不指向 HEAD
 # ============================================================================
-section "13/17 tag 已存在且不指向 HEAD：退出码 2（不许改已推的 tag）"
+section "13/18 tag 已存在且不指向 HEAD：退出码 2（不许改已推的 tag）"
 setup_fixture
 git_fx tag -a v0.2.27 -m "old tag"
 run_release --version 0.2.27
@@ -532,7 +553,7 @@ assert_log_lacks '13.4 没有跑 cargo（冲突在改版本之后、推送之前
 # ============================================================================
 # 场景 14：缺 --version / --bump
 # ============================================================================
-section "14/17 缺 --version/--bump：退出码 2 并给用法"
+section "14/18 缺 --version/--bump：退出码 2 并给用法"
 setup_fixture
 run_release --dry-run
 assert_rc '14.1 退出码 2' 2
@@ -541,7 +562,7 @@ assert_out_has '14.2 提示必须给 --version 或 --bump' '必须给 --version 
 # ============================================================================
 # 场景 15：--unmute（默认不做，显式才做）
 # ============================================================================
-section "15/17 --unmute：显式解除静音（并打印出声许可提示）"
+section "15/18 --unmute：显式解除静音（并打印出声许可提示）"
 setup_fixture
 export FAKE_DEVICE_SCRIPT_LOG="${WORK}/device-script.sh"
 export FAKE_SSH_OUT="$(device_ok_output 0.2.27; printf 'STEP_OK unmute\n')"
@@ -556,7 +577,7 @@ unset FAKE_DEVICE_SCRIPT_LOG FAKE_SSH_OUT KHAEN_RELEASE_GATE_SCRIPT
 # ============================================================================
 # 场景 16：发布件 sha256 与 .sha256 不一致
 # ============================================================================
-section "16/17 发布件 sha 不符：停在第 7 步（不上设备）"
+section "16/18 发布件 sha 不符：停在第 7 步（不上设备）"
 setup_fixture
 export FAKE_GH_CORRUPT=1
 export KHAEN_RELEASE_GATE_SCRIPT="${GATE_SH}"
@@ -570,7 +591,7 @@ unset FAKE_GH_CORRUPT KHAEN_RELEASE_GATE_SCRIPT
 # ============================================================================
 # 场景 17：续跑幂等（同一条命令再跑一次：不改版本、不重复提交、不重打 tag）
 # ============================================================================
-section "17/17 续跑幂等：同一条命令再跑一次仍然 rc=0，且不产生第二个提交"
+section "17/18 续跑幂等：同一条命令再跑一次仍然 rc=0，且不产生第二个提交"
 setup_fixture
 export FAKE_DEVICE_SCRIPT_LOG="${WORK}/device-script.sh"
 export FAKE_SSH_OUT="$(device_ok_output 0.2.27)"
@@ -594,6 +615,30 @@ assert_log_lacks '17.8 续跑没有再跑 cargo update' '^cargo update'
 assert_log_has '17.9 续跑仍然跑了 cargo check --locked' '^cargo check --workspace --locked --offline'
 assert_log_has '17.10 续跑仍然等 CI（两个 run 都绿）' 'gh run list --workflow=release\.yml'
 assert_log_has '17.11 续跑仍然跑门禁' '^gate '
+unset FAKE_DEVICE_SCRIPT_LOG FAKE_SSH_OUT KHAEN_RELEASE_GATE_SCRIPT
+
+# ============================================================================
+# 场景 18：本机 webui/dist 过期（0.2.68 门禁假红事故）→ preflight 自动重建后再发版
+# ============================================================================
+section "18/18 本机 webui/dist 过期：preflight 自动重建，不让门禁拿旧参考件误判"
+setup_fixture
+export FAKE_DEVICE_SCRIPT_LOG="${WORK}/device-script.sh"
+export FAKE_SSH_OUT="$(device_ok_output 0.2.27)"
+export KHAEN_RELEASE_GATE_SCRIPT="${GATE_SH}"
+touch -t 202601010000 "${FIXTURE}/webui/dist/index.html"
+touch -t 202601020000 "${FIXTURE}/webui/src/main.ts"
+run_release --bump patch --dry-run
+assert_rc '18.1 过期时 --dry-run 仍退出 0' 0
+assert_out_has '18.2 dry-run 说明真跑会先重建旧 dist' 'DRY-RUN.*本机 webui/dist 比前端源码旧.*pnpm build'
+assert_log_lacks '18.3 dry-run 不调用 pnpm（零写）' '^pnpm '
+assert_eq '18.4 dry-run 不重建 dist（mtime 仍旧于源码）' 'newer' "$([[ "${FIXTURE}/webui/src/main.ts" -nt "${FIXTURE}/webui/dist/index.html" ]] && printf newer || printf older)"
+run_release --bump patch
+assert_rc '18.5 过期时真跑自动重建并成功' 0
+assert_out_has '18.6 真跑日志说明检测到旧 dist' '本机 webui/dist 比前端源码旧'
+assert_log_has '18.7 真跑在发版前调用 pnpm build' '^pnpm build \(cwd=webui\)'
+assert_out_has '18.8 重建后正常完成并打印门禁 PASS 3' '门禁 PASS 3'
+assert_eq '18.9 重建后 dist 不再旧于源码' 'older' "$([[ "${FIXTURE}/webui/src/main.ts" -nt "${FIXTURE}/webui/dist/index.html" ]] && printf newer || printf older)"
+assert_eq '18.10 重建只动 ignored dist，工作树仍干净' '' "$(git_fx status --porcelain)"
 unset FAKE_DEVICE_SCRIPT_LOG FAKE_SSH_OUT KHAEN_RELEASE_GATE_SCRIPT
 
 # ============================================================================

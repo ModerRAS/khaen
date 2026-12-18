@@ -25,7 +25,7 @@
 #                git tag -a vX.Y.Z -F <说明文件>（--notes 给文件，否则用「khaen X.Y.Z」）
 #   5 推送       git push origin main；git push origin refs/tags/vX.Y.Z（**永不 --force**）
 #   6 等 CI      gh run list 找这次 commit 的 ci.yml 与 release.yml 两个 run，两个都 success 才继续；
-#                任一失败 → 打印失败 job 与日志命令；超时（默认 40 分钟）→ 也退出非零
+#                任一失败 → 打印失败 job 与日志命令；超时（默认 60 分钟）→ 也退出非零
 #   7 下载发布件 gh release download vX.Y.Z --clobber → 校验 sha256 与 .sha256 文件一致
 #   8 部署       scp 包+sha → 设备 sha256sum -c → install.sh → systemctl restart khaen-rt-host
 #                → 等 8 s → 核运行进程 exe == 新版本目录里的二进制（+ 打印静音状态；--unmute 才解除）
@@ -90,7 +90,7 @@ DEVICE_UNPACK_ROOT="/tmp/khaen-release"
 REMOTE_TMP="/tmp"
 RT_UNIT="khaen-rt-host"
 OUT_DIR=""
-CI_TIMEOUT=2400          # 40 分钟
+CI_TIMEOUT=3600          # 60 分钟（2026-12-18 实测 CI 43m30s：原 40 分钟默认值会在 E2E 收尾前误超时）
 CI_POLL=20               # 每 20 s 查一次 gh run list
 POST_RESTART_WAIT=8      # systemctl restart 之后等 8 s 再核 exe
 PASSWORD_VAR="KHAEN_DEPLOY_PASSWORD"
@@ -202,7 +202,7 @@ usage() {
   --unit <name>            数据面 unit（默认 khaen-rt-host）。
   --out-dir <dir>          发布件下载目录（默认 <repo>/dist/release/<tag>；dist/ 已被 .gitignore）。
   --wait-seconds <s>       systemctl restart 之后等多久再核 exe（默认 8；测试用 0）。
-  --ci-timeout <s>         等 CI 的总超时（默认 2400 s = 40 分钟）。
+--ci-timeout <s>         等 CI 的总超时（默认 3600 s = 60 分钟）。
   --unmute                 部署后**显式**解除静音（默认不做）。解除静音是出声前置动作，
                            需要出声窗口与用户许可（工作区 AGENTS §5.1）；脚本会先打印提示再做。
   --dry-run                只打印将要执行的命令与顺序：不写任何文件、不联网、不连设备、不跑 cargo/gh。
@@ -491,6 +491,19 @@ DEVICE_SCRIPT
 PF_BLOCKS=()
 PF_WARNS=()
 
+# 本机 webui/dist 的新鲜度（0.2.68 门禁事故）：它被 .gitignore 忽略，但既是 daemon 编译期内嵌件、
+# 又是 verify-deploy 第 5 项的参考件。前端源码（哪怕只改注释/空白）比 dist/index.html 新时必须先重建，
+# 否则门禁会拿旧参考件把正确的 CI 发布件误判 RED。没有 webui/src 的测试夹具直接返回空（不判旧）。
+# 输出：比 dist/index.html 新的前端输入文件（每行一个，可能为空）。
+webui_dist_stale_files() {
+  local root="${1:-}" dist_index="${1:-}/webui/dist/index.html"
+  [[ -n "${root}" && -d "${root}/webui/src" && -f "${dist_index}" ]] || return 0
+  find "${root}/webui/src" "${root}/webui/public" "${root}/webui/index.html" "${root}/webui/package.json" \
+       "${root}/webui/pnpm-lock.yaml" "${root}/webui/vite.config.ts" "${root}/webui/vite.config.js" \
+       "${root}/webui/vite.config.mts" "${root}/webui/vite.config.mjs" \
+       -type f -newer "${dist_index}" -print 2>/dev/null || true
+}
+
 preflight() {
   stage "前置检查（工作树干净 / 分支 main / 远端已同步）"
   PF_BLOCKS=()
@@ -556,6 +569,32 @@ preflight() {
   # 第 2 步要编译 daemon：它编译期 include_bytes! 内嵌 webui/dist，没有 dist 一定红
   if [[ ! -d "${REPO_ROOT}/webui/dist/assets" ]]; then
     PF_BLOCKS+=("缺少 webui/dist（daemon 编译期 include_bytes! 需要它）：先跑 cargo xtask ui 或 (cd webui && pnpm install --frozen-lockfile && pnpm build)")
+  fi
+
+  # 参考件新鲜度：源码比 dist 新 → 真跑时自动 pnpm build（dry-run 只打印计划）。
+  # 为什么自动而不是只阻断：dist 是 ignored 构建产物，漏重建是流程坑；构建与架构无关，重建后本机参考件才可信。
+  local stale_first="" stale_after="" pnpm_log="${WORK_DIR}/webui-rebuild.log" rebuilt_asset=""
+  stale_first="$(webui_dist_stale_files "${REPO_ROOT}" | head -n 1)"
+  if [[ -n "${stale_first}" ]]; then
+    stale_first="${stale_first#"${REPO_ROOT}/"}"
+    if (( DRY_RUN )); then
+      note "[DRY-RUN] 本机 webui/dist 比前端源码旧（${stale_first}）：真跑会先 (cd webui && pnpm build) 再发版"
+    elif ! command -v pnpm >/dev/null 2>&1; then
+      PF_BLOCKS+=("本机 webui/dist 比前端源码旧（${stale_first}），但缺少 pnpm 无法重建：先 (cd webui && pnpm install --frozen-lockfile && pnpm build)")
+    else
+      note "本机 webui/dist 比前端源码旧（${stale_first}）：先重建前端参考件（pnpm build，日志 ${pnpm_log}）"
+      if ( cd "${REPO_ROOT}/webui" && if [[ -d node_modules ]]; then pnpm build; else pnpm install --frozen-lockfile && pnpm build; fi ) >"${pnpm_log}" 2>&1; then
+        stale_after="$(webui_dist_stale_files "${REPO_ROOT}" | head -n 1)"
+        if [[ -n "${stale_after}" ]]; then
+          PF_BLOCKS+=("pnpm build 返回 0，但 webui/dist 仍比前端源码旧（${stale_after#"${REPO_ROOT}/"}）：检查 ${pnpm_log}（构建是否真的刷新了 dist）")
+        else
+          rebuilt_asset="$(ls -1 "${REPO_ROOT}/webui/dist/assets"/index-*.js 2>/dev/null | head -n 1 || true)"
+          note "前端参考件已重建：${rebuilt_asset##*/}"
+        fi
+      else
+        PF_BLOCKS+=("重建 webui/dist 失败（pnpm build 退出码非 0，日志 ${pnpm_log}）：修复前端构建后重跑")
+      fi
+    fi
   fi
 
   # 依赖（dry-run 不要求，只提示）
@@ -1287,6 +1326,7 @@ self_test() {
   if is_semver '0.2'; then st_bad 'is_semver 放过了 0.2'; else st_ok 'is_semver 拒 0.2'; fi
 
   eq 'semver_cmp 相等' "$(semver_cmp '0.2.26' '0.2.26')" '0'
+  eq '默认 CI 超时 60 分钟（实测 43m30s 的回归）' "${CI_TIMEOUT}" '3600'
   eq 'semver_cmp 大于' "$(semver_cmp '0.2.27' '0.2.26')" '1'
   eq 'semver_cmp 小于' "$(semver_cmp '0.2.25' '0.2.26')" '-1'
   eq 'semver_cmp minor 进位' "$(semver_cmp '0.3.0' '0.2.99')" '1'
@@ -1299,6 +1339,19 @@ self_test() {
   if bump_version '0.2.26' 'weird' >/dev/null 2>&1; then st_bad 'bump_version 接受了非法 kind'; else st_ok 'bump_version 拒非法 kind'; fi
 
   # Cargo.toml 版本行的定位与单行替换（用临时副本，不碰仓库文件）
+  # webui/dist 新鲜度：临时目录里验证「源码比 dist 新」判据（不碰仓库 dist）。
+  local stale_root="${WORK_DIR}/stale-fixture"
+  mkdir -p "${stale_root}/webui/src/views" "${stale_root}/webui/dist/assets"
+  : > "${stale_root}/webui/src/views/A.vue"
+  : > "${stale_root}/webui/dist/index.html"
+  touch -t 202601010000 "${stale_root}/webui/src/views/A.vue"
+  touch -t 202601010001 "${stale_root}/webui/dist/index.html"
+  eq 'dist 比前端源码新 -> 不判旧' "$(webui_dist_stale_files "${stale_root}")" ''
+  touch -t 202601020000 "${stale_root}/webui/src/views/A.vue"
+  eq '前端源码比 dist 新 -> 判旧并指出该文件' "$(webui_dist_stale_files "${stale_root}")" "${stale_root}/webui/src/views/A.vue"
+  eq '没有 webui/src 的夹具 -> 不判旧' "$(webui_dist_stale_files "${stale_root}/no-such-repo")" ''
+  rm -rf "${stale_root}"
+
   local tmpdir cargo dlines ds o_install o_restart o_exe log tsv
   tmpdir="$(mktemp -d)"
   cargo="${tmpdir}/Cargo.toml"
