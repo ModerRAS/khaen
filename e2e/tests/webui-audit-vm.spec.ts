@@ -2803,6 +2803,28 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
           buttonDisabled: await solveBtn.isDisabled().catch(() => null),
           warningVisible: await warning.isVisible().catch(() => false)
         }
+        // T447：用户显式选了另一条当前曲线后，去第 4 步看对比再回第 3 步；选择必须保持原样，
+        // 不得因第 2 步仍选着当前草案就被 setStep(3|4) 的 sync 重置回草案。
+        const step4T447 = page.locator('.c3-step[data-step="4"]').first()
+        if ((await step4T447.count()) > 0) {
+          const step4ReqP = page.waitForRequest((request) => request.method() === 'GET' && new URL(request.url()).pathname === '/api/calibration/compare', { timeout: 10_000 }).catch(() => null)
+          await step4T447.click()
+          const step4Req = await step4ReqP
+          await page.waitForTimeout(900)
+          await shot(page, 'calib-step4-t447-before-return')
+          await step3T446.click()
+          await page.waitForTimeout(900)
+          multiCurrent.afterStepRoundtrip = {
+            compareRequested: step4Req !== null,
+            value: await curveSel.inputValue().catch(() => ''),
+            buttonDisabled: await solveBtn.isDisabled().catch(() => null),
+            warningVisible: await warning.isVisible().catch(() => false),
+            panelVisible: await page.locator('[data-testid="solve-panel"]').first().isVisible().catch(() => false),
+            options: await readOptions(),
+            writes: api.filter((entry) => WRITE_METHODS.has(entry.method)).map((entry) => ({ method: entry.method, path: entry.path, status: entry.status }))
+          }
+          await shot(page, 'calib-step3-t447-after-roundtrip')
+        }
         await curveSel.selectOption(branchIds.copy)
         await page.waitForTimeout(350)
         multiCurrent.afterSelectCopy = {
@@ -3371,6 +3393,17 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(selOriginal.value, 'T446：下拉显式切到原当前版本后选择值必须随之改变').toBe(saveFix.currentId)
   expect(selOriginal.buttonDisabled, '选择原当前版本后求解按钮必须可用').toBe(false)
   expect(selOriginal.warningVisible, '选择原当前版本后不应显示未选警告').toBe(false)
+  // T447：第 3 步显式选原当前 → 去第 4 步看对比 → 回第 3 步，选择不得被重置成第 2 步的当前草案（新副本）。
+  const rt447 = multiRec.afterStepRoundtrip ?? {}
+  expect(rt447.value, 'T447：第 3 步显式选原当前后，切到第 4 步再回第 3 步，求解选择必须仍是原当前（不得被重置回第 2 步当前草案）').toBe(saveFix.currentId)
+  expect(rt447.buttonDisabled, 'T447：往返后所选原当前仍是有效候选，求解按钮必须可用').toBe(false)
+  expect(rt447.warningVisible, 'T447：往返后已有有效选择，不应显示未选警告').toBe(false)
+  expect(rt447.panelVisible, 'T447：回到第 3 步后求解面板必须可见').toBe(true)
+  const rtOptions = (rt447.options ?? []) as Array<{ value: string; text: string }>
+  expect(rtOptions.length, 'T447：往返后求解下拉仍是占位 + 两条当前版本').toBe(3)
+  expect(rtOptions.map((option) => option.value), 'T447：往返后求解下拉仍含原当前与副本、不含旧版').toEqual(expect.arrayContaining([saveFix.currentId, saveAttempt.responseId]))
+  expect(rtOptions.some((option) => option.value === saveFix.oldId), 'T447：往返后下拉仍不得出现被取代旧版').toBe(false)
+  expect(rt447.writes, 'T447：步骤往返只允许读 compare，不得发任何写请求').toEqual([])
   const selCopy = multiRec.afterSelectCopy ?? {}
   expect(selCopy.value, 'T446：再切回新副本后选择值必须为副本 id').toBe(saveAttempt.responseId)
   expect(selCopy.buttonDisabled, '选择新副本后求解按钮必须可用').toBe(false)

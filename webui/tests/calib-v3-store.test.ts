@@ -518,6 +518,41 @@ test('T446: solve selection follows the just-saved current copy and does not gue
   assert.equal(state.solve.curveId, '', '多条当前版本且未选中任何当前草案时不得自动选中')
 })
 
+/**
+ * T447：用户在第 3 步显式选了另一条当前曲线后，切到第 4 步看对比再回第 3 步，
+ * 选择必须保持原样；不得因为第 2 步仍选中着一条当前草案，就在每次 setStep(3|4) 时被覆盖回去。
+ */
+test('T447: explicit solve curve choice survives step 3→4→3 navigation', async () => {
+  const state = createInitialCalibV3State()
+  state.project = 'default'
+  state.groups = groups()
+  state.groupsPhase = 'ready'
+  state.curve.group = 'front'
+  state.solve.group = 'front'
+  const current = curveSummary({ id: 'b'.repeat(64), group: 'front', name: 'original current', superseded_by: null })
+  const copy = curveSummary({ id: 'c'.repeat(64), group: 'front', name: 'saved copy', superseded_by: null })
+  state.curves = emptyCurves({ total: 2, curves: [copy, current] })
+  state.curvesPhase = 'ready'
+  state.curve.selectedId = copy.id
+  state.curve.detail = detail({ id: copy.id, group: 'front', name: 'saved copy', superseded_by: null })
+  const { controller } = makeController(state, {})
+  controller.syncSolveSelection()
+  assert.equal(state.solve.curveId, copy.id, 'T446：默认仍跟随第 2 步选中的当前副本')
+  controller.setStep(3)
+  controller.setSolveCurve(current.id)
+  assert.equal(state.solve.curveId, current.id, 'T447：第 3 步显式选择原当前曲线')
+  controller.setStep(4)
+  assert.equal(state.solve.curveId, current.id, 'T447：切到第 4 步不得把显式选择重置回第 2 步当前草案')
+  controller.setStep(3)
+  assert.equal(state.solve.curveId, current.id, 'T447：回到第 3 步后显式选择必须仍在')
+  // 若之后再明确切回副本，选择仍按用户操作生效。
+  controller.setSolveCurve(copy.id)
+  assert.equal(state.solve.curveId, copy.id)
+  // 切组（换求解组）仍是显式重置：清空后按新组重算默认，不回退到旧组选择。
+  controller.setSolveGroup('front')
+  assert.equal(state.solve.group, 'front')
+})
+
 test('measurement polling shows real backend progress and loads report.json on success', async () => {
   const state = createInitialCalibV3State()
   state.audible = true

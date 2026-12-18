@@ -891,6 +891,11 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     state.curve.maxBoostDb = detail.max_boost_db
     state.curve.rejection = null
     state.curve.error = null
+    // T447：用户刚读取/刚保存了一条当前版本 —— 这是 T446「求解默认跟随第 2 步当前草案」的触发点。
+    // 只在这里清空旧的求解选择，让随后 loadCurves()/setStep(3) 的 sync 采纳新草案；
+    // 普通步骤切换（setStep）不得反复重跑这条覆盖逻辑，否则会吞掉用户在第 3 步的显式选择。
+    // 读取被取代的旧版不清空：旧版不是求解候选，用户原来的显式选择应保留（若仍有效）。
+    if (detail.superseded_by === null) state.solve.curveId = ''
   }
 
   async function loadCurve(id: string): Promise<CalibV3Result<CalibV3CurveDetail>> {
@@ -1126,21 +1131,24 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     if (state.solve.curveId.length > 0 && !options.some((curve) => curve.id === state.solve.curveId)) {
       state.solve.curveId = ''
     }
-    // T446：第 2 步刚读取/刚保存的当前版本优先成为求解选择——否则保存前只有一条当前曲线时
+    // T446/T447：只有当前没有求解选择时，才用第 2 步刚读取/刚保存的当前版本补默认——否则保存前只有一条当前曲线时
     // 自动补上的旧当前版本会在「另存为新曲线」后继续占着下拉，用户以为在求解新副本实际却用了旧版。
-    const selected = state.curve.detail
-    if (
-      state.curve.selectedId !== null &&
-      selected !== null &&
-      selected.superseded_by === null &&
-      options.some((curve) => curve.id === selected.id)
-    ) {
-      state.solve.curveId = state.curve.selectedId
-      return
-    }
-    // 没有选中的当前版本时：保留仍存在的显式选择；只有一条曲线时直接选中（多条时让用户自己选，不替他猜）。
-    if (state.solve.curveId.length === 0 && options.length === 1 && options[0] !== undefined) {
-      state.solve.curveId = options[0].id
+    // 用户在第 3 步显式选的曲线（仍属于当前组且仍是当前版本）必须优先保留；setStep(3|4) 只是导航，不能覆盖它。
+    if (state.solve.curveId.length === 0) {
+      const selected = state.curve.detail
+      if (
+        state.curve.selectedId !== null &&
+        selected !== null &&
+        selected.superseded_by === null &&
+        options.some((curve) => curve.id === selected.id)
+      ) {
+        state.solve.curveId = state.curve.selectedId
+        return
+      }
+      // 没有选中的当前版本且只有一条候选时直接选中；多条时让用户自己选，不替他猜。
+      if (options.length === 1 && options[0] !== undefined) {
+        state.solve.curveId = options[0].id
+      }
     }
   }
 
