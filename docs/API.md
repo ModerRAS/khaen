@@ -917,8 +917,18 @@ apply 前后各编译一次 model，比较 `plan.content.folds`（逐条相等�
 
 产物落在 `<state_dir>/calibration/apply-plan.json`（与 raw 路径无关的独立文件，原子安装：
 编译/下发成功后才 rename）。daemon 重启的 `startup_apply` 读 model.json 编译时会**再把它合并进去**，
-所以重启不会丢模态 EQ、也不会改变路由。想撤销合并：重新对该 job 做一次合并 apply（按新指纹重算），
-或删掉该产物文件后重启（模态 EQ 关闭，model 自己的分频/路由不变）。
+所以重启不会丢模态 EQ、也不会改变路由。
+
+想撤销合并（T461）：对 `{"job":...}` 合并调用 legacy `POST /api/calibration/jobs/{id}/rollback {}`。
+合并成功前 daemon 把旧 `model.json`、旧 `calibration/apply-plan.json`（或“当时不存在”的标记）与旧控制面
+`actual_version` 保存在 `<state_dir>/calibration/merged-rollback/<job_id>/`；回滚时先把控制面切回旧版本，
+再恢复旧模型/产物的原始字节，成功后删掉快照，响应形状与 raw rollback 相同（`rolled_back:true`，
+`restored_version` 是控制面旧版本，`job` 为 `rolled_back`）。job 的 `apply_state` 仍是 `not_applied`，
+所以 raw 排障入口依旧可用；一旦 raw apply 成功或当前 `model.json` 版本已不等于那次合并写入的版本，
+旧快照不再可用（后者返回 409 `rollback_unavailable`，绝不覆盖之后改过的模型）。
+
+边界：只支持 legacy（单发）回滚；`stage:"prepare"/"commit"` 的两阶段回滚暂未支持 merged apply。
+直接 POST artifact body（不带 `job`）的合并没有 job 回执，也没有快照，仍可用重新合并或删产物后重启来撤销。
 
 #### 7.6.3 产物逐字字段（算法侧产出方必须照这个形状）
 
@@ -1366,4 +1376,3 @@ rollback.sh 都是**发布包内**的版本（不执行设备上被手改过的�
 **NOT_RUN**：N150 真机的一键更新（真下载 GitHub 资产 + systemd-run + 重启 + 对账）需要设备窗口，
 本轮只有假更新源/假执行器的自动化测试（`crates/daemon/tests/update.rs`，25 条）；前端 E2E 用假后端
 验证写路径。
-

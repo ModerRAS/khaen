@@ -2531,3 +2531,255 @@ fn real_full_1215_1004_solve_with_explicit_fir_writes_v4_and_gate_table() {
         .expect("write summary");
     }
 }
+
+// ===========================================================================
+// T461：合并 apply（POST /api/model/calibration）后的回滚
+// ===========================================================================
+
+/// 与假 rt-host 的 channels_status 相符的 4 路 DAC 模型（内容 4 路 / 稳定 id）。
+fn merged_rollback_model() -> Value {
+    json!({
+        "schema": "khaen-model/v1",
+        "version": 3,
+        "dac_channels": 4,
+        "content_id_scheme": "stable-v2",
+        "content_channels": [
+            { "id": "s:bus/0", "label": "L", "stream_id": "bus", "channel_in_stream": 0 },
+            { "id": "s:bus/1", "label": "R", "stream_id": "bus", "channel_in_stream": 1 },
+            { "id": "s:bus/2", "label": "C", "stream_id": "bus", "channel_in_stream": 2 },
+            { "id": "s:bus/3", "label": "LFE", "stream_id": "bus", "channel_in_stream": 3 }
+        ],
+        "channels": [
+            { "id": "motu:0", "sink_id": "motu", "index": 0, "role": "L", "name": "front-left", "design": { "hpf_hz": 80.0, "hpf_type": "LR4", "lpf_hz": 0.0, "lpf_type": "LR4" } },
+            { "id": "motu:1", "sink_id": "motu", "index": 1, "role": "R", "name": "front-right", "design": { "hpf_hz": 80.0, "hpf_type": "LR4", "lpf_hz": 0.0, "lpf_type": "LR4" } },
+            { "id": "motu:2", "sink_id": "motu", "index": 2, "role": "C", "name": "center", "design": { "hpf_hz": 80.0, "hpf_type": "LR4", "lpf_hz": 0.0, "lpf_type": "LR4" } },
+            { "id": "motu:3", "sink_id": "motu", "index": 3, "role": "Sub", "name": "sub", "design": { "hpf_hz": 0.0, "hpf_type": "LR4", "lpf_hz": 120.0, "lpf_type": "LR4" } }
+        ],
+        "cells": [
+            { "in_channel": "s:bus/0", "out_channel": "motu:0", "gain_db": 0.0, "connected": true },
+            { "in_channel": "s:bus/1", "out_channel": "motu:1", "gain_db": 0.0, "connected": true },
+            { "in_channel": "s:bus/2", "out_channel": "motu:2", "gain_db": 0.0, "connected": true },
+            { "in_channel": "s:bus/3", "out_channel": "motu:3", "gain_db": -6.0, "connected": true }
+        ]
+    })
+}
+
+fn merged_rollback_channels_status() -> Value {
+    let mut document = support::host_link_fake::channels_status_document();
+    document["current"]["content_channels"] = json!(4);
+    document["current"]["channels"] = json!(4);
+    document["current"]["aes67_channels"] = json!(4);
+    document
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn merged_apply_then_rollback_restores_the_previous_model_and_artifact() {
+    let state = support::TempStateDir::new("solve-merged-rollback");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let seeded = serde_json::to_vec_pretty(&merged_rollback_model()).expect("model json");
+    fs::write(state.path().join("model.json"), &seeded).expect("seed model");
+
+    let mut rt_status = support::host_link_fake::rt_status_document();
+    rt_status["actual_version"] = json!(7);
+    let transport = support::host_link_fake::FakeTransport::with_rt_status_and_channels(
+        rt_status,
+        merged_rollback_channels_status(),
+    );
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+
+    // 合并 apply：真实 daemon 路由 + 真实 model 写入（只假 rt-host 传输）。
+    let merged = support::request_json(
+        &server,
+        "POST",
+        "/api/model/calibration",
+        &json!({ "job": job_id }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        merged.status,
+        200,
+        "merged apply failed: {}",
+        merged.body_text()
+    );
+    let merged_body = merged.json();
+    assert_eq!(merged_body["mode"], json!("merged"), "{merged_body}");
+    assert_eq!(merged_body["model_written"], json!(true), "{merged_body}");
+    let model_after: Value =
+        serde_json::from_slice(&fs::read(state.path().join("model.json")).expect("model after"))
+            .expect("model after json");
+    assert_eq!(model_after["version"], json!(4), "{model_after}");
+    assert!(state.path().join("calibration/apply-plan.json").exists());
+    // T454：合并不回写 job.apply_state，raw 排障入口保持可用。
+    let before_rollback = get_job(&server, &job_id).await;
+    assert_eq!(before_rollback["job"]["apply_state"], json!("not_applied"));
+
+    // 回滚：真实 daemon 必须能撤销刚完成的合并 apply，恢复 model 与校准产物。
+    let rollback =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/rollback"), "{}").await;
+    assert_eq!(
+        rollback.status,
+        200,
+        "rollback after merged apply failed: {}",
+        rollback.body_text()
+    );
+    let body = rollback.json();
+    assert_eq!(body["rolled_back"], json!(true), "{body}");
+    assert_eq!(body["restored_version"], json!(7), "{body}");
+    // legacy rollback 响应沿用 raw rollback 的 job 包装：{"schema", "job": {...}}。
+    assert_eq!(
+        body["job"]["job"]["apply_state"],
+        json!("rolled_back"),
+        "{body}"
+    );
+    assert_eq!(body["job"]["job"]["applied"], json!(false), "{body}");
+
+    let restored = fs::read(state.path().join("model.json")).expect("model restored to disk");
+    let restored_model: Value = serde_json::from_slice(&restored).expect("restored model json");
+    assert_eq!(restored_model["version"], json!(3), "{restored_model}");
+    let before_model: Value = serde_json::from_slice(&seeded).expect("seeded json");
+    assert_eq!(
+        restored_model, before_model,
+        "model must be restored to the pre-merged snapshot"
+    );
+    assert!(
+        !state.path().join("calibration/apply-plan.json").exists(),
+        "the pre-merged state had no calibration artifact; rollback must remove the merged one"
+    );
+
+    // 回滚后的 job 状态来自真实回执，不再允许再次回滚。
+    let after = get_job(&server, &job_id).await;
+    assert_eq!(after["job"]["apply_state"], json!("rolled_back"), "{after}");
+    assert_eq!(after["job"]["applied"], json!(false), "{after}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn merged_rollback_is_refused_when_the_model_changed_after_merged_apply() {
+    let state = support::TempStateDir::new("solve-merged-rollback-stale");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let seeded = serde_json::to_vec_pretty(&merged_rollback_model()).expect("model json");
+    fs::write(state.path().join("model.json"), &seeded).expect("seed model");
+
+    let mut rt_status = support::host_link_fake::rt_status_document();
+    rt_status["actual_version"] = json!(7);
+    let transport = support::host_link_fake::FakeTransport::with_rt_status_and_channels(
+        rt_status,
+        merged_rollback_channels_status(),
+    );
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+    let merged = support::request_json(
+        &server,
+        "POST",
+        "/api/model/calibration",
+        &json!({ "job": job_id }).to_string(),
+    )
+    .await;
+    assert_eq!(merged.status, 200, "{}", merged.body_text());
+    let model_after = fs::read(state.path().join("model.json")).expect("model after");
+    let artifact_after =
+        fs::read(state.path().join("calibration/apply-plan.json")).expect("artifact after");
+
+    // 合并之后用户又改了模型（版本 4 → 5）：旧快照不能覆盖这个新模型。
+    let mut changed: Value = serde_json::from_slice(&model_after).expect("model json");
+    changed["version"] = json!(5);
+    let changed_bytes = serde_json::to_vec_pretty(&changed).expect("changed json");
+    fs::write(state.path().join("model.json"), &changed_bytes).expect("write changed model");
+    assert_eq!(server.state.model().reload().model.version, 5);
+
+    let blocked =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/rollback"), "{}").await;
+    assert_eq!(blocked.status, 409, "{}", blocked.body_text());
+    assert_eq!(
+        blocked.json()["error"]["code"],
+        json!("rollback_unavailable")
+    );
+    assert_eq!(
+        fs::read(state.path().join("model.json")).expect("model still there"),
+        changed_bytes,
+        "stale snapshot must not overwrite the changed model"
+    );
+    assert_eq!(
+        fs::read(state.path().join("calibration/apply-plan.json")).expect("artifact still there"),
+        artifact_after,
+        "stale snapshot must not overwrite the changed artifact"
+    );
+
+    // 把模型放回合并后的版本：快照未被破坏，此时回滚应成功并恢复 seed。
+    fs::write(state.path().join("model.json"), &model_after).expect("restore merged model");
+    assert_eq!(server.state.model().reload().model.version, 4);
+    let rollback =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/rollback"), "{}").await;
+    assert_eq!(rollback.status, 200, "{}", rollback.body_text());
+    assert_eq!(
+        fs::read(state.path().join("model.json")).expect("restored model"),
+        seeded,
+        "rollback after restoring the merged model must restore the pre-merged bytes"
+    );
+    assert!(!state.path().join("calibration/apply-plan.json").exists());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn merged_rollback_restores_a_preexisting_calibration_artifact() {
+    let state = support::TempStateDir::new("solve-merged-rollback-artifact");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let seeded = serde_json::to_vec_pretty(&merged_rollback_model()).expect("model json");
+    fs::write(state.path().join("model.json"), &seeded).expect("seed model");
+
+    let mut rt_status = support::host_link_fake::rt_status_document();
+    rt_status["actual_version"] = json!(7);
+    let transport = support::host_link_fake::FakeTransport::with_rt_status_and_channels(
+        rt_status,
+        merged_rollback_channels_status(),
+    );
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+
+    // 第一次合并产生一份真实 artifact A。把它留下并把手动模型复原为 seed（版本 3），
+    // 模拟“合并前已有一份校准产物”的现场。
+    let first = support::request_json(
+        &server,
+        "POST",
+        "/api/model/calibration",
+        &json!({ "job": job_id }).to_string(),
+    )
+    .await;
+    assert_eq!(first.status, 200, "{}", first.body_text());
+    let existing_artifact =
+        fs::read(state.path().join("calibration/apply-plan.json")).expect("first merged artifact");
+    assert!(!existing_artifact.is_empty());
+    fs::write(state.path().join("model.json"), &seeded).expect("reset model");
+    assert_eq!(server.state.model().reload().model.version, 3);
+
+    // 带着已有 artifact A 再次合并：成功后应保存 A，回滚时恢复 A 的原始字节。
+    let second = support::request_json(
+        &server,
+        "POST",
+        "/api/model/calibration",
+        &json!({ "job": job_id }).to_string(),
+    )
+    .await;
+    assert_eq!(second.status, 200, "{}", second.body_text());
+    let merged_model: Value =
+        serde_json::from_slice(&fs::read(state.path().join("model.json")).expect("merged model"))
+            .expect("merged model json");
+    assert_eq!(
+        merged_model["version"],
+        json!(4),
+        "sanity: merged apply writes version 4"
+    );
+
+    let rollback =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/rollback"), "{}").await;
+    assert_eq!(rollback.status, 200, "{}", rollback.body_text());
+    assert_eq!(
+        fs::read(state.path().join("model.json")).expect("restored model"),
+        seeded,
+        "model bytes restored to the pre-merged snapshot"
+    );
+    assert_eq!(
+        fs::read(state.path().join("calibration/apply-plan.json")).expect("restored artifact"),
+        existing_artifact,
+        "pre-existing artifact bytes restored exactly"
+    );
+}

@@ -1267,7 +1267,22 @@ fn merged_from_job(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Result<
     })?;
     let session_id = session_id_for(&project);
     let prepared = prepare_from_solution(state, &solution_bytes, Some(&project), &session_id)?;
-    let mut response = merged_apply(state, &prepared.artifact.bytes, Some(&prepared))?;
+    // T461：在写 model/产物前保存合并前快照；legacy rollback 在 service.rollback 拒绝后用它恢复。
+    let rollback_backup = super::merged_rollback::prepare(state, job_id)?;
+    let mut response = match merged_apply(state, &prepared.artifact.bytes, Some(&prepared)) {
+        Ok(response) => {
+            super::merged_rollback::after_apply(
+                state,
+                rollback_backup.as_ref(),
+                response["applied"]["version"].as_u64(),
+            );
+            response
+        }
+        Err(error) => {
+            super::merged_rollback::after_failed_apply(state, rollback_backup.as_ref());
+            return Err(error);
+        }
+    };
     if let Some(object) = response.as_object_mut() {
         object.insert(
             "source".to_string(),

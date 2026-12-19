@@ -66,6 +66,7 @@ pub mod compare;
 pub mod level_search;
 pub mod measure_job;
 pub mod measure_tool;
+pub(crate) mod merged_rollback;
 pub mod mic;
 pub mod model_artifact;
 pub mod not_wired;

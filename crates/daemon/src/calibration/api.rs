@@ -1828,6 +1828,8 @@ async fn apply_flow(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Respon
             match service.apply_committed(job_id, &applied) {
                 Ok(record) => {
                     reasons.extend(record.reasons.clone());
+                    // T461：raw apply 已取代这个 job 之前的 merged apply，旧快照不再有效。
+                    super::merged_rollback::discard(state, job_id);
                     json!({
                         "schema": JOB_SCHEMA,
                         "job": job_json(&record),
@@ -1906,7 +1908,27 @@ async fn rollback_flow(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Res
     let service = std::sync::Arc::clone(state.calibration().service());
     let target = match service.rollback(&job_id) {
         Ok(target) => target,
-        Err(error) => return error.into_response(),
+        Err(error) => {
+            // T461：merged apply 不把 job 标成 applied（T454），service.rollback 因此返回
+            // rollback_unavailable。若该 job 留有合并前快照且当前模型仍是合并后的版本，
+            // 走模型/产物级回滚；其它情况保留原来的错误响应。
+            if error.code() == crate::calibration::service::code::ROLLBACK_UNAVAILABLE {
+                match super::merged_rollback::load(&state, &job_id) {
+                    super::merged_rollback::MergedRollbackLookup::Ready(loaded) => {
+                        return rollback_merged_flow(&state, &job_id, loaded).await;
+                    }
+                    super::merged_rollback::MergedRollbackLookup::Stale(reason) => {
+                        return CalibrationError::rollback_unavailable(
+                            &job_id,
+                            format!("merged apply rollback is no longer available: {reason}"),
+                        )
+                        .into_response();
+                    }
+                    super::merged_rollback::MergedRollbackLookup::Missing => {}
+                }
+            }
+            return error.into_response();
+        }
     };
     let before = control_status(&state).await;
     let prepare = match control_rollback(&state, Some(target.target_version)).await {
@@ -1922,6 +1944,9 @@ async fn rollback_flow(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Res
         Err(response) => return response,
     };
     crate::record_commit(&state, &commit);
+    // 原始 apply 的 job 不可能同时保留有效的 merged 快照；清掉同 job 的遗留快照，
+    // 防止 raw rollback 后再次调用 rollback 时误走 merged 分支。
+    super::merged_rollback::discard(&state, &job_id);
     let readback = control_status(&state).await;
     let version = commit["version"].as_u64();
     let graph_id = commit["graph_id"].as_str().unwrap_or_default().to_string();
@@ -1972,6 +1997,120 @@ async fn rollback_flow(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Res
         "rolled_back": true,
         "job_id": job_id,
         "restored_version": target.target_version,
+        "applied_version": version,
+        "graph_id": graph_id,
+        "sha256": Value::Null,
+        "readback": readback,
+        "rolled_back_at": rolled_back_at,
+        "job": job_value,
+        "reasons": reasons.into_iter().map(|(key, value)| (key, Value::String(value))).collect::<Map<String, Value>>(),
+    }))
+}
+
+/// T461：真实 daemon 的 merged apply → legacy rollback。
+///
+/// 顺序：先按合并前的控制面版本 prepare（拿不到 token 时不改磁盘）→ 恢复旧产物/旧 model →
+/// commit 引擎；commit 失败则把 model/产物恢复成合并后的快照。成功后 job 以 rolled_back 记账，
+/// 并删除快照；响应形状与 raw rollback 的 legacy 流程一致。
+async fn rollback_merged_flow(
+    state: &std::sync::Arc<DaemonState>,
+    job_id: &str,
+    loaded: super::merged_rollback::LoadedMergedRollback,
+) -> Response {
+    let current = match super::merged_rollback::capture_state(state) {
+        Ok(current) => current,
+        Err(error) => return error.into_response(),
+    };
+    let prepare = match control_rollback(state, Some(loaded.record.previous_control_version)).await
+    {
+        Ok(prepare) => prepare,
+        Err(response) => return response,
+    };
+    let Some(engine_token) = prepare["engine_token"].as_str() else {
+        return CalibrationError::internal("control plane rollback response has no engine_token")
+            .into_response();
+    };
+    if let Err(error) = super::merged_rollback::restore_state(
+        state,
+        &loaded.previous_model_bytes,
+        loaded.previous_artifact.as_deref(),
+    ) {
+        let _ = super::merged_rollback::restore_state(
+            state,
+            &current.model_bytes,
+            current.artifact.as_deref(),
+        );
+        return error.into_response();
+    }
+    let commit = match control_commit(state, engine_token).await {
+        Ok(commit) => commit,
+        Err(response) => {
+            // 引擎没有切到旧版本：恢复合并后的 model/产物，保持回滚前现场。
+            let _ = super::merged_rollback::restore_state(
+                state,
+                &current.model_bytes,
+                current.artifact.as_deref(),
+            );
+            return response;
+        }
+    };
+    crate::record_commit(state, &commit);
+    super::merged_rollback::discard(state, job_id);
+    let readback = control_status(state).await;
+    let version = commit["version"].as_u64();
+    let graph_id = commit["graph_id"].as_str().unwrap_or_default().to_string();
+    let rolled_back_at = now_rfc3339();
+    let mut reasons: BTreeMap<String, String> = BTreeMap::new();
+    reasons.insert(
+        "sha256".to_string(),
+        "the control plane rollback response does not expose the restored plan sha256; only version/graph_id are available".to_string(),
+    );
+    reasons.insert(
+        "merged_rollback".to_string(),
+        format!(
+            "restored model.json version {} -> {} and calibration artifact from the snapshot saved before merged apply (previous_control_version={})",
+            loaded.record.model_after_version,
+            loaded.record.model_before_version,
+            loaded.record.previous_control_version
+        ),
+    );
+    let service = std::sync::Arc::clone(state.calibration().service());
+    let job_value = match version {
+        Some(version) => {
+            let applied = AppliedVersion {
+                version,
+                graph_id: graph_id.clone(),
+                previous_version: Some(loaded.record.previous_control_version),
+            };
+            match service.rollback_committed(job_id, &applied) {
+                Ok(record) => json!({
+                    "schema": JOB_SCHEMA,
+                    "job": job_json(&record),
+                }),
+                Err(error) => {
+                    reasons.insert(
+                        "job".to_string(),
+                        format!(
+                            "the plan was rolled back and model restored, but the calibration service could not record it: {}",
+                            error.message()
+                        ),
+                    );
+                    Value::Null
+                }
+            }
+        }
+        None => {
+            reasons.insert(
+                "job".to_string(),
+                "the control plane rollback response has no version, so the calibration service was not updated".to_string(),
+            );
+            Value::Null
+        }
+    };
+    ok_json(json!({
+        "rolled_back": true,
+        "job_id": job_id,
+        "restored_version": loaded.record.previous_control_version,
         "applied_version": version,
         "graph_id": graph_id,
         "sha256": Value::Null,
@@ -2222,6 +2361,8 @@ async fn apply_commit(
         Err(response) => return response,
     };
     crate::record_commit(state, &commit);
+    // T461：raw apply 已提交（即使下面的 job 回写失败），旧的 merged 快照不再能代表当前现场。
+    super::merged_rollback::discard(state, job_id);
     let version = commit["version"].as_u64();
     let graph_id = commit["graph_id"].as_str().unwrap_or_default().to_string();
     let readback = control_status(state).await;
@@ -2354,6 +2495,8 @@ async fn rollback_commit(
         Err(response) => return response,
     };
     crate::record_commit(state, &commit);
+    // T461：raw rollback 后不能再用旧的 merged 快照回滚同一个 job。
+    super::merged_rollback::discard(state, job_id);
     let version = commit["version"].as_u64();
     let graph_id = commit["graph_id"].as_str().unwrap_or_default().to_string();
     let readback = control_status(state).await;
