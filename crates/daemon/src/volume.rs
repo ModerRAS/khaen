@@ -484,6 +484,9 @@ pub(crate) async fn put_volume(
         .into_response();
     }
 
+    // T473：总音量/静音意图写入 model.json（不涨 version），与校准 apply/rollback 及其他
+    // 直接写 model 的入口共用流程锁；否则合并的读-改-写会把这个字段覆盖回旧值。
+    let _flow = crate::calibration::merged_rollback::lock_flow().await;
     let worker = Arc::clone(&state);
     match tokio::task::spawn_blocking(move || apply_volume(&worker, request)).await {
         Ok(response) => response,

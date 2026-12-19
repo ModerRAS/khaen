@@ -1487,6 +1487,9 @@ async fn mute(
         }
         (None, None) => return bad_request("missing field: mute"),
     };
+    // T473：静音意图写入 model.json（不涨 version）；与校准 apply/rollback 共用流程锁，
+    // 避免与合并的 model 读-改-写互相覆盖。加锁在参数校验之后、任何下发/落盘之前。
+    let _flow = crate::calibration::merged_rollback::lock_flow().await;
     if state.host_link().target() == Target::Process {
         // T47：解除静音前先过设备健康门（进程内引擎也有设备监督器；不健康就不下发，
         // 也不写用户意图）。加静音永远安全，不需要这道门。

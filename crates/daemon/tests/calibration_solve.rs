@@ -4764,3 +4764,329 @@ async fn concurrent_merged_apply_and_aes67_input_sync_serialize_without_losing_e
     );
     assert_eq!(job_after["job"]["applied"], json!(false), "{job_after}");
 }
+
+// T473：总音量/静音意图与通道编辑一样直接写 model（不涨 version）；必须与合并 apply 共用
+// FLOW_LOCK。无锁时 volume/mute 在合并持锁窗口内完成，随后被合并基于旧快照的 save 覆盖。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_merged_apply_and_volume_mute_serialize_without_losing_model_fields() {
+    let state = support::TempStateDir::new("solve-merged-rollback-volume-mute-race");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let seeded = serde_json::to_vec_pretty(&merged_rollback_model()).expect("model json");
+    fs::write(state.path().join("model.json"), &seeded).expect("seed model");
+
+    let mut rt_status = support::host_link_fake::rt_status_document();
+    rt_status["actual_version"] = json!(7);
+    let transport = support::host_link_fake::FakeTransport::with_rt_status_and_channels(
+        rt_status,
+        merged_rollback_channels_status(),
+    );
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+
+    let gate = support::host_link_fake::OpGate::new();
+    transport.gate_next_op("commit", std::sync::Arc::clone(&gate));
+    let merged_body = json!({ "job": job_id }).to_string();
+    let merged_fut = support::request_json(&server, "POST", "/api/model/calibration", &merged_body);
+    tokio::pin!(merged_fut);
+    let polled = tokio::time::timeout(std::time::Duration::from_millis(80), &mut merged_fut).await;
+    assert!(
+        polled.is_err(),
+        "T473: merged apply unexpectedly completed before the commit gate: {:?}",
+        polled.map(|response| (response.status, response.body_text()))
+    );
+    let waiter = std::sync::Arc::clone(&gate);
+    tokio::task::spawn_blocking(move || waiter.wait_until_reached())
+        .await
+        .expect("gate waiter must not panic");
+
+    let volume_fut = support::request_json(&server, "PUT", "/api/volume", r#"{"db":-12.0}"#);
+    tokio::pin!(volume_fut);
+    let early_volume = tokio::time::timeout(std::time::Duration::from_millis(300), &mut volume_fut)
+        .await
+        .ok();
+    let volume_finished_early = early_volume
+        .as_ref()
+        .map(|response| (response.status, response.body_text()));
+
+    let mute_fut = support::request_json(&server, "POST", "/api/mute", r#"{"mute":true}"#);
+    tokio::pin!(mute_fut);
+    let early_mute = tokio::time::timeout(std::time::Duration::from_millis(300), &mut mute_fut)
+        .await
+        .ok();
+    let mute_finished_early = early_mute
+        .as_ref()
+        .map(|response| (response.status, response.body_text()));
+
+    gate.release();
+    let merged = merged_fut.await;
+    let volume = match early_volume {
+        Some(response) => response,
+        None => volume_fut.await,
+    };
+    let muted = match early_mute {
+        Some(response) => response,
+        None => mute_fut.await,
+    };
+    assert_eq!(
+        merged.status,
+        200,
+        "merged apply failed after gate release: {}",
+        merged.body_text()
+    );
+    assert_eq!(
+        volume.status,
+        200,
+        "volume write failed: {}",
+        volume.body_text()
+    );
+    assert_eq!(
+        muted.status,
+        200,
+        "mute write failed: {}",
+        muted.body_text()
+    );
+    assert!(
+        volume_finished_early.is_none(),
+        "T473: volume write completed while merged apply still held the flow lock (lost-update window): {volume_finished_early:?}"
+    );
+    assert!(
+        mute_finished_early.is_none(),
+        "T473: mute write completed while merged apply still held the flow lock (lost-update window): {mute_finished_early:?}"
+    );
+
+    let final_model: Value =
+        serde_json::from_slice(&fs::read(state.path().join("model.json")).expect("final model"))
+            .expect("final model JSON");
+    assert_eq!(
+        final_model["version"],
+        json!(4),
+        "T473: volume/mute must not bump the plan version: {final_model}"
+    );
+    assert_eq!(
+        final_model["master_volume_db"],
+        json!(-12.0),
+        "T473: the volume write must survive the concurrent merged apply: {final_model}"
+    );
+    assert_eq!(
+        final_model["desired_mute"],
+        json!(true),
+        "T473: the mute intent must survive the concurrent merged apply: {final_model}"
+    );
+    assert_eq!(
+        final_model["cells"].as_array().map(Vec::len),
+        Some(4),
+        "T473: merged routing cells must survive: {final_model}"
+    );
+    let artifact_path = state.path().join("calibration/apply-plan.json");
+    let artifact_before = fs::read(&artifact_path).expect("merged artifact must exist");
+
+    // T472 的 model_after_sha256：音量/静音不涨 version 但改变 model 字节，旧快照回滚必须拒绝。
+    let rollback =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/rollback"), "{}").await;
+    assert_eq!(
+        rollback.status,
+        409,
+        "rollback after volume/mute writes must be refused: {}",
+        rollback.body_text()
+    );
+    assert_eq!(
+        rollback.json()["error"]["code"],
+        json!("rollback_unavailable"),
+        "{}",
+        rollback.body_text()
+    );
+    let model_after: Value =
+        serde_json::from_slice(&fs::read(state.path().join("model.json")).expect("model after"))
+            .expect("model after JSON");
+    assert_eq!(
+        model_after["master_volume_db"],
+        json!(-12.0),
+        "refused rollback must keep the volume write: {model_after}"
+    );
+    assert_eq!(
+        model_after["desired_mute"],
+        json!(true),
+        "refused rollback must keep the mute intent: {model_after}"
+    );
+    assert_eq!(
+        model_after["cells"].as_array().map(Vec::len),
+        Some(4),
+        "refused rollback must keep the merged routing cells: {model_after}"
+    );
+    assert_eq!(
+        fs::read(&artifact_path).expect("artifact after refused rollback"),
+        artifact_before,
+        "refused rollback must keep the merged calibration artifact"
+    );
+    let job_after = get_job(&server, &job_id).await;
+    assert_eq!(
+        job_after["job"]["apply_state"],
+        json!("not_applied"),
+        "{job_after}"
+    );
+    assert_eq!(job_after["job"]["applied"], json!(false), "{job_after}");
+}
+
+// T473：音频档案 commit 会读 model 快照、同步角色再保存（失败还可能回滚整份 model）；
+// 必须与合并 apply 共用 FLOW_LOCK，不能把合并刚写入的 model/快照覆盖成操作前版本。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_merged_apply_and_audio_profile_commit_serialize_without_losing_roles() {
+    let state = support::TempStateDir::new("solve-merged-rollback-profile-race");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let seeded = serde_json::to_vec_pretty(&merged_rollback_model()).expect("model json");
+    fs::write(state.path().join("model.json"), &seeded).expect("seed model");
+
+    let mut rt_status = support::host_link_fake::rt_status_document();
+    rt_status["actual_version"] = json!(7);
+    let transport = support::host_link_fake::FakeTransport::with_rt_status_and_channels(
+        rt_status,
+        merged_rollback_channels_status(),
+    );
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+
+    // 默认 profile（22 行，只启用 DAC0/1）提交时会把 DAC2/3 的模型角色从 C/Sub 清成 None。
+    // prepare 纯内存、不碰 model；先把 token 拿到，随后在合并持锁窗口内发 commit。
+    let profile = khaen_daemon::audio_profile::AudioProfile::default().to_json();
+    let prepared = support::request_json(
+        &server,
+        "PUT",
+        "/api/audio-profile",
+        &json!({ "stage": "prepare", "profile": profile }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        prepared.status,
+        200,
+        "audio-profile prepare failed: {}",
+        prepared.body_text()
+    );
+    let token = prepared.json()["token"]
+        .as_str()
+        .expect("profile prepare token")
+        .to_string();
+
+    let gate = support::host_link_fake::OpGate::new();
+    transport.gate_next_op("commit", std::sync::Arc::clone(&gate));
+    let merged_body = json!({ "job": job_id }).to_string();
+    let merged_fut = support::request_json(&server, "POST", "/api/model/calibration", &merged_body);
+    tokio::pin!(merged_fut);
+    let polled = tokio::time::timeout(std::time::Duration::from_millis(80), &mut merged_fut).await;
+    assert!(
+        polled.is_err(),
+        "T473 profile: merged apply unexpectedly completed before the commit gate: {:?}",
+        polled.map(|response| (response.status, response.body_text()))
+    );
+    let waiter = std::sync::Arc::clone(&gate);
+    tokio::task::spawn_blocking(move || waiter.wait_until_reached())
+        .await
+        .expect("gate waiter must not panic");
+
+    let commit_body = json!({ "stage": "commit", "token": token }).to_string();
+    let commit_fut = support::request_json(&server, "PUT", "/api/audio-profile", &commit_body);
+    tokio::pin!(commit_fut);
+    let early_commit = tokio::time::timeout(std::time::Duration::from_millis(300), &mut commit_fut)
+        .await
+        .ok();
+    let commit_finished_early = early_commit
+        .as_ref()
+        .map(|response| (response.status, response.body_text()));
+
+    gate.release();
+    let merged = merged_fut.await;
+    let committed = match early_commit {
+        Some(response) => response,
+        None => commit_fut.await,
+    };
+    assert_eq!(
+        merged.status,
+        200,
+        "merged apply failed after gate release: {}",
+        merged.body_text()
+    );
+    assert_eq!(
+        committed.status,
+        200,
+        "audio-profile commit failed: {}",
+        committed.body_text()
+    );
+    assert!(
+        commit_finished_early.is_none(),
+        "T473: audio-profile commit completed while merged apply still held the flow lock (lost-update window): {commit_finished_early:?}"
+    );
+    assert_eq!(
+        committed.json()["revision"],
+        json!(1),
+        "{}",
+        committed.body_text()
+    );
+    assert_eq!(
+        committed.json()["model_sync"]["roles_written"],
+        json!(2),
+        "the profile commit must write the two role changes: {}",
+        committed.body_text()
+    );
+    assert!(
+        state.path().join("audio-profile.json").exists(),
+        "audio-profile.json must be saved after the serialized commit"
+    );
+
+    let final_model: Value =
+        serde_json::from_slice(&fs::read(state.path().join("model.json")).expect("final model"))
+            .expect("final model JSON");
+    assert_eq!(
+        final_model["version"],
+        json!(4),
+        "T473 profile: profile commit must not bump the plan version: {final_model}"
+    );
+    assert_eq!(
+        final_model["channels"][2]["role"],
+        Value::Null,
+        "T473: the profile role sync (C -> None) must survive the concurrent merged apply: {final_model}"
+    );
+    assert_eq!(
+        final_model["channels"][3]["role"],
+        Value::Null,
+        "T473: the profile role sync (Sub -> None) must survive the concurrent merged apply: {final_model}"
+    );
+    assert_eq!(
+        final_model["cells"].as_array().map(Vec::len),
+        Some(4),
+        "T473 profile: merged routing cells must survive: {final_model}"
+    );
+    let artifact_path = state.path().join("calibration/apply-plan.json");
+    let artifact_before = fs::read(&artifact_path).expect("merged artifact must exist");
+
+    // 角色同步不涨 version 但改变 model 字节：T472 hash 校验必须让旧合并快照回滚 409。
+    let rollback =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/rollback"), "{}").await;
+    assert_eq!(
+        rollback.status,
+        409,
+        "rollback after profile role sync must be refused: {}",
+        rollback.body_text()
+    );
+    assert_eq!(
+        rollback.json()["error"]["code"],
+        json!("rollback_unavailable"),
+        "{}",
+        rollback.body_text()
+    );
+    assert_eq!(
+        fs::read(&artifact_path).expect("artifact after refused rollback"),
+        artifact_before,
+        "refused rollback must keep the merged calibration artifact"
+    );
+    let after: Value =
+        serde_json::from_slice(&fs::read(state.path().join("model.json")).expect("model after"))
+            .expect("model after JSON");
+    assert_eq!(after["version"], json!(4), "{after}");
+    assert_eq!(after["channels"][2]["role"], Value::Null, "{after}");
+    let job_after = get_job(&server, &job_id).await;
+    assert_eq!(
+        job_after["job"]["apply_state"],
+        json!("not_applied"),
+        "{job_after}"
+    );
+    assert_eq!(job_after["job"]["applied"], json!(false), "{job_after}");
+}

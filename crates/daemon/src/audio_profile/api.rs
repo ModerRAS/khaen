@@ -646,6 +646,9 @@ async fn commit_profile(state: Arc<DaemonState>, object: Map<String, Value>) -> 
         Err(error) => return error.into_response(),
     };
     let now_rfc = status::rfc3339_utc(SystemTime::now());
+    // T473：commit 会先读 model 快照、把 profile 角色写入再保存（失败还可能回滚整份 model）；
+    // 与校准 apply/rollback 共用流程锁，避免把并发合并刚写入的 model 覆盖成操作前快照。
+    let _flow = crate::calibration::merged_rollback::lock_flow().await;
     let worker = Arc::clone(&state);
     let result = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
         let draft = worker
