@@ -515,6 +515,52 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
 })
 
 /**
+ * T457：求解轮询第一次读取遇到瞬时 503 —— 不能把仍在运行的求解标成失败或停掉轮询。
+ * 页面必须原样显示 daemon 错误，但任务卡仍在、取消仍可用、不出现「求解失败」提示；
+ * 下一轮读取成功后错误自动消失、摘要出现，第 4 步可应用（不需要用户先点清空再重开）。
+ */
+test('[accept-calib-poll-retry] 求解轮询首次读取 503 后自动恢复，不把运行中任务标成失败', async ({ page }) => {
+  test.setTimeout(180_000)
+  const capture: ConsoleCapture = { js: [], network: [] }
+  attachConsole(page, capture)
+  await login(page)
+  const mock = await openCalibrationWithMock(page)
+  await page.locator('.c3-step[data-step="3"]').click()
+  await expect(page.locator('[data-testid=solve-panel]')).toBeVisible()
+  await page.locator('.c3-solve-group').selectOption('all')
+  const curveId = mock.state.curves[0]?.id as string
+  await page.locator('.c3-solve-curve').selectOption(curveId)
+  await expect(page.locator('.c3-solve')).toBeEnabled()
+  let failNextRead = true
+  await page.route('**/api/calibration/jobs/job-acc-solve-1', async (route) => {
+    if (route.request().method() === 'GET' && failNextRead) {
+      failNextRead = false
+      await route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: { code: 'overloaded', message: 'temporary solve poll failure' } })
+      })
+      return
+    }
+    await route.fallback()
+  })
+  await page.locator('.c3-solve').click()
+  await expect(page.locator('.c3-solve-error'), 'T457：第一次轮询 503 必须原样显示 daemon 错误').toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('.c3-solve-error')).toContainText('overloaded')
+  await expect(page.locator('.c3-solve'), 'T457：仍在轮询时不得允许重复发起求解').toBeDisabled()
+  await expect(page.locator('.c3-solve-cancel'), 'T457：瞬时读取失败后仍必须能取消正在跑的任务').toBeVisible()
+  await expect(page.getByText('求解失败：下面保留后台返回的原始错误码和说明', { exact: false }), 'T457：读取失败不得显示成后台求解失败').toHaveCount(0)
+  // 自动重试（下一轮）成功后：旧读取错误消失、摘要出现、job 卡显示已成功。
+  await expect(page.locator('.c3-solve-error'), 'T457：自动重试成功后旧读取错误必须消失').toHaveCount(0, { timeout: 60_000 })
+  await expect(page.locator('.c3-solve-summary'), 'T457：自动重试成功后应拿到 solve 摘要').toBeVisible({ timeout: 60_000 })
+  await expect(page.locator('.c3-solve-job')).toContainText('已成功')
+  await page.locator('.c3-step[data-step="4"]').click()
+  await expect(page.locator('[data-testid=apply-panel]')).toBeVisible()
+  await expect(page.locator('.c3-apply'), 'T457：自愈后第 4 步应可直接应用').toBeEnabled()
+  expect(capture.js, 'T457 求解轮询自愈 JS 异常').toEqual([])
+})
+
+/**
  * 回归：显式**取消**默认勾上的「自动配平」后，必须回到旧的固定电平路径（level_dbfs，不带 target_spl_db）。
  *
  * 为什么留这条：默认闭环是 T380 的新默认，但旧路径不能被拆掉 —— 已经有电平预算/手动校准习惯的

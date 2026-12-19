@@ -1074,6 +1074,97 @@ test('T456: a successful poll clears the stale solve.jobError left by a failed r
   assert.equal(state.solve.phase, 'running', '轮询读到 running 应恢复为 running（不能停在旧 failed）')
 })
 
+test('T457: a transient solve poll failure keeps polling and self-heals on the next read', async () => {
+  const state = createInitialCalibV3State()
+  selectSolve(state)
+  let reads = 0
+  let status: 'running' | 'succeeded' = 'running'
+  const { controller, scheduler } = makeController(state, {
+    createSolveJob: async () => ({ job_id: 'job-solve-1', location: null, status: 'queued' }),
+    getSolveJob: async () => {
+      reads += 1
+      if (reads === 1) {
+        throw new ApiError({ status: 503, code: 'overloaded', message: 'temporary solve poll failure' })
+      }
+      if (status === 'running') return solveDetail(solveJob())
+      return solveDetail(
+        solveJob({ status: 'succeeded', step: null, progress: 1, steps: [], artifacts: [
+          { name: 'solution.json', sha256: '2'.repeat(64), bytes: 4096, content_type: 'application/json', downloadable: true }
+        ] }),
+        { solve: solveSummary() }
+      )
+    },
+    downloadArtifact: async () => artifact(JSON.stringify(solutionFile()))
+  })
+  const started = await controller.startSolve()
+  assert.ok(started.ok)
+  assert.equal(scheduler.pending(), 1)
+  await controller.pollSolveOnce('job-solve-1')
+  assert.equal(state.solve.jobError?.code, 'overloaded')
+  assert.equal(state.solve.polling, true, 'T457：瞬时读取失败不得停止轮询')
+  assert.equal(state.solve.phase, 'running', 'T457：读取失败不能把仍在运行的求解标成 failed')
+  assert.equal(scheduler.pending(), 1, 'T457：失败后必须继续排下一次读取')
+  await controller.pollSolveOnce('job-solve-1')
+  assert.equal(state.solve.jobError, null, 'T457：下一次读取成功必须清掉旧读取错误')
+  assert.equal(state.solve.job?.status, 'running')
+  assert.equal(state.solve.phase, 'running')
+  assert.equal(scheduler.pending(), 1)
+  status = 'succeeded'
+  await controller.pollSolveOnce('job-solve-1')
+  assert.equal(state.solve.phase, 'succeeded')
+  assert.equal(state.solve.polling, false)
+  assert.equal(state.solve.summary?.plan.graph_id, GRAPH_ID)
+  assert.equal(state.solve.solution?.channels.length, 1)
+})
+
+test('T457: a first-poll network failure keeps the job id so cancel still works', async () => {
+  const state = createInitialCalibV3State()
+  selectSolve(state)
+  let reads = 0
+  const cancelled: string[] = []
+  const { controller, scheduler } = makeController(state, {
+    createSolveJob: async () => ({ job_id: 'job-solve-1', location: null, status: 'queued' }),
+    getSolveJob: async () => {
+      reads += 1
+      if (reads === 1) throw new ApiError({ status: 0, code: 'network_error', message: 'daemon temporarily unreachable' })
+      return solveDetail(solveJob({ status: 'cancelled', step: null, progress: null, steps: [] }))
+    },
+    cancelJob: async (jobId: string) => {
+      cancelled.push(jobId)
+    }
+  })
+  const started = await controller.startSolve()
+  assert.ok(started.ok)
+  await controller.pollSolveOnce('job-solve-1')
+  assert.equal(state.solve.job, null, '首次读取失败时还没有 job detail')
+  assert.equal(state.solve.polling, true, 'T457：首次读取瞬时失败仍必须保持轮询（不能丢掉刚创建的 job id）')
+  assert.equal(state.solve.phase, 'running')
+  assert.equal(scheduler.pending(), 1)
+  const cancel = await controller.cancelSolve()
+  assert.ok(cancel.ok)
+  assert.deepEqual(cancelled, ['job-solve-1'], 'T457：轮询仍在，取消必须还能找到 job id')
+  assert.equal(state.solve.phase, 'cancelled')
+  assert.equal(state.solve.polling, false)
+})
+
+test('T457: a fatal solve read error stops polling instead of retrying forever', async () => {
+  const state = createInitialCalibV3State()
+  selectSolve(state)
+  const { controller, scheduler } = makeController(state, {
+    createSolveJob: async () => ({ job_id: 'job-solve-1', location: null, status: 'queued' }),
+    getSolveJob: async () => {
+      throw new ApiError({ status: 404, code: 'not_found', message: 'solve job no longer exists' })
+    }
+  })
+  const started = await controller.startSolve()
+  assert.ok(started.ok)
+  await controller.pollSolveOnce('job-solve-1')
+  assert.equal(state.solve.jobError?.category, 'not_found')
+  assert.equal(state.solve.polling, false, 'T457：not_found 读取失败必须停止轮询')
+  assert.equal(state.solve.phase, 'failed')
+  assert.equal(scheduler.pending(), 0)
+})
+
 test('applyRawSolve failure keeps E_SOLVE_PLAN_MISMATCH code/message/details verbatim', async () => {
   const state = createInitialCalibV3State()
   selectSolve(state)

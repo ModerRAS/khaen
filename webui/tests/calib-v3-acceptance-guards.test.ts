@@ -241,3 +241,19 @@ test('第 3 步：收到 daemon detail 必须清掉上一轮读取失败的旧 s
     assert.ok(body.includes('applySolveDetail(detail)'), name + ' 收到 detail 必须走统一的 applySolveDetail（清旧 jobError 才能生效）')
   }
 })
+
+test('第 3 步：轮询读失败只有致命错误才停，其余保持 running 并继续重试（T457）', () => {
+  const store = read('src/stores/calibV3.ts')
+  const poll = store.slice(store.indexOf('async function pollSolveOnce('), store.indexOf('function startSolvePolling('))
+  const catchAt = poll.indexOf('} catch (error) {')
+  assert.ok(catchAt >= 0, '找不到 pollSolveOnce 的 catch')
+  const catchBody = poll.slice(catchAt)
+  assert.ok(catchBody.includes("info.category === 'not_found'") && catchBody.includes("info.category === 'unauthorized'") && catchBody.includes("info.category === 'not_wired'"), '只有 not_found / unauthorized / not_wired 才允许停止轮询')
+  assert.ok(catchBody.includes('scheduleSolveNext(jobId)'), '瞬时读取失败必须继续排下一次读取')
+  assert.ok(catchBody.includes('return') && catchBody.indexOf('stopSolvePolling()') < catchBody.indexOf('return'), '致命分支才 stopSolvePolling 并返回')
+  const view = read('src/views/CalibrationViewV2.vue')
+  assert.ok(view.includes("v-if=\"state.solve.job?.status === 'failed'\" class=\"k-small k-dim\">{{ t('calibV3.step3.jobFailedHint') }}"), '「求解失败」提示只能由 daemon 的 job.status=failed 触发，不能由读取失败相位触发')
+  assert.ok(!view.includes("v-if=\"state.solve.phase === 'failed'\" class=\"k-small k-dim\">{{ t('calibV3.step3.jobFailedHint') }}"), '读取失败不得显示成后台求解失败')
+  assert.ok(view.includes('const solveLiveStatus = (): boolean =>'), '取消/活动判定必须区分仍在轮询与陈旧 running 快照')
+  assert.ok(view.includes('const solveActive = computed(() => state.solve.polling || state.solve.starting || solveLiveStatus())'), 'solveActive 必须走 phase-aware 的 solveLiveStatus')
+})

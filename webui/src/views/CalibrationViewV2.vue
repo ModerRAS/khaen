@@ -107,8 +107,8 @@ function onProjectChange(): void {
   if (project === loadedProject) return
   loadedProject = project
   // T450：换工程 = 换数据来源；旧工程的求解 job/错误不能继续挂在新工程下（活动 job 仍由 store 轮询，不在这里掐断）。
-  const solveBusy = state.solve.polling || state.solve.starting || state.solve.job?.status === 'queued' || state.solve.job?.status === 'running'
-  if (!solveBusy) calibV3Controller.clearSolve()
+  // T457：轮询因致命读取错误停掉后，旧 detail 的 running 不再算活动 job；此时换工程应清掉旧求解状态。
+  if (!solveActive.value) calibV3Controller.clearSolve()
   void calibV3Controller.loadCurves()
   // 换工程 = 换数据来源：清掉对比响应，避免把上一个工程的三条线当成本工程的。
   calibV3Controller.setCompareGroup('')
@@ -526,15 +526,15 @@ const solveSummary = computed(() => state.solve.summary)
 const solveSolution = computed(() => state.solve.solution)
 const solvePlanBytes = computed<number | null>(() => state.solve.solution?.plan.bytes ?? null)
 const solveApplied = computed(() => solveIsApplied(state.solve))
-const solveActive = computed(() => {
+const solveLiveStatus = (): boolean => {
   const status = state.solve.job?.status
-  return state.solve.polling || state.solve.starting || status === 'queued' || status === 'running'
-})
+  // T457：只有 running/creating 阶段里的 queued/running job 才算活；轮询因致命读取错误停掉后
+  // phase=failed，旧 detail 的 running 只是陈旧快照，不能再锁住「求解」或让取消按钮去取消一个不存在的 job。
+  return (status === 'queued' || status === 'running') && (state.solve.phase === 'running' || state.solve.phase === 'creating')
+}
+const solveActive = computed(() => state.solve.polling || state.solve.starting || solveLiveStatus())
 /** 取消按钮只在"真的有一个可取消的 job"时出现（creating 阶段还没有 id）。 */
-const solveCancellable = computed(() => {
-  const status = state.solve.job?.status
-  return state.solve.polling || status === 'queued' || status === 'running'
-})
+const solveCancellable = computed(() => state.solve.polling || solveLiveStatus())
 const canSolve = computed(
   () =>
     groupsAvailable.value &&
@@ -1566,7 +1566,7 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
           <p v-if="state.solve.job !== null && state.solve.job.error !== null" class="c3-error c3-solve-error" role="alert">
             <CalibV3ErrorText :error="jobErrorInfo(state.solve.job)" testid="solve-job-error" />
           </p>
-          <p v-if="state.solve.phase === 'failed'" class="k-small k-dim">{{ t('calibV3.step3.jobFailedHint') }}</p>
+          <p v-if="state.solve.job?.status === 'failed'" class="k-small k-dim">{{ t('calibV3.step3.jobFailedHint') }}</p>
 
           <div v-if="solveSummary !== null || state.solve.phase === 'succeeded'" class="c3-summary c3-solve-summary">
             <div class="k-between">

@@ -1308,9 +1308,18 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
       state.solve.solutionError = null
       state.solve.solutionNote = 'missing'
     } catch (error) {
-      state.solve.jobError = classifyCalibrationError(error)
-      state.solve.phase = 'failed'
-      stopSolvePolling()
+      const info = classifyCalibrationError(error)
+      state.solve.jobError = info
+      // T457：轮询读失败 ≠ 后台 job 失败。只有 404/401/not_wired 这类再读也不会好的错误才停；
+      // 其它（网络中断、超时、5xx、响应不合法…）保持 running 并继续按 interval 读取，
+      // 这样首次读取就失败时刚创建的 job id 也不会丢，页面还能取消，后续读成功由 applySolveDetail 清旧错。
+      if (info.category === 'not_found' || info.category === 'unauthorized' || info.category === 'not_wired') {
+        state.solve.phase = 'failed'
+        stopSolvePolling()
+        return
+      }
+      state.solve.phase = 'running'
+      scheduleSolveNext(jobId)
     }
   }
 
@@ -1342,7 +1351,10 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
 
   function solveIsActive(): boolean {
     const status = state.solve.job?.status
-    return state.solve.polling || state.solve.starting || status === 'queued' || status === 'running'
+    // T457：只有仍在轮询/创建中，或处于 running 阶段的 queued/running job 才挡新求解。
+    // 轮询因致命读取错误停掉后（phase=failed），旧 job detail 的 running 只是陈旧事实，不能把新求解也锁死。
+    const jobLive = (status === 'queued' || status === 'running') && (state.solve.phase === 'running' || state.solve.phase === 'creating')
+    return state.solve.polling || state.solve.starting || jobLive
   }
 
   async function startSolve(): Promise<CalibV3Result<{ job_id: string }>> {
