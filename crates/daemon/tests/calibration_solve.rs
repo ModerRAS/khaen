@@ -3400,6 +3400,58 @@ async fn nested_merged_applies_roll_back_in_reverse_order_restoring_each_layer()
     );
     assert!(snapshot_root.join(&job_b).is_dir(), "snapshot B must exist");
 
+    // T469：非 LIFO 直接回滚被 B 压住的 A 必须 409 rollback_unavailable；不得只切引擎/改盘/删任一层快照。
+    let rollback_a_while_b =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_a}/rollback"), "{}").await;
+    assert_eq!(
+        rollback_a_while_b.status,
+        409,
+        "{}",
+        rollback_a_while_b.body_text()
+    );
+    let refused = rollback_a_while_b.json();
+    assert_eq!(
+        refused["error"]["code"],
+        json!("rollback_unavailable"),
+        "{refused}"
+    );
+    let refused_message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        refused_message.contains("current model version 5"),
+        "refusal must explain the current model version: {refused}"
+    );
+    assert!(
+        refused_message.contains("merged apply result 4"),
+        "refusal must name the superseded merged apply version: {refused}"
+    );
+    assert_eq!(
+        fs::read(state.path().join("model.json")).expect("model after refused A rollback"),
+        model_b,
+        "refusing a non-LIFO rollback must not touch the current model"
+    );
+    assert_eq!(
+        fs::read(&artifact_path).expect("artifact after refused A rollback"),
+        artifact_b,
+        "refusing a non-LIFO rollback must not touch the current artifact"
+    );
+    assert!(
+        snapshot_root.join(&job_a).is_dir(),
+        "refused A rollback must keep snapshot A for after B is rolled back"
+    );
+    assert!(
+        snapshot_root.join(&job_b).is_dir(),
+        "refused A rollback must keep snapshot B"
+    );
+    for job in [&job_a, &job_b] {
+        let body = get_job(&server, job).await;
+        assert_eq!(
+            body["job"]["apply_state"],
+            json!("not_applied"),
+            "refused rollback must not mark {job} applied/rolled_back: {body}"
+        );
+        assert_eq!(body["job"]["applied"], json!(false), "{body}");
+    }
+
     // 只能先撤销最后一层 B：恢复 B 合并前的 model/产物（即 A 合并后的现场），A 的快照仍可用。
     let rollback_b =
         support::request_json(&server, "POST", &format!("{JOBS}/{job_b}/rollback"), "{}").await;
