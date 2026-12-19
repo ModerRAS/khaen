@@ -2783,3 +2783,307 @@ async fn merged_rollback_restores_a_preexisting_calibration_artifact() {
         "pre-existing artifact bytes restored exactly"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn staged_merged_rollback_prepare_is_side_effect_free_and_commit_restores_previous_state() {
+    let state = support::TempStateDir::new("solve-merged-rollback-staged");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let seeded = serde_json::to_vec_pretty(&merged_rollback_model()).expect("model json");
+    fs::write(state.path().join("model.json"), &seeded).expect("seed model");
+
+    let mut rt_status = support::host_link_fake::rt_status_document();
+    rt_status["actual_version"] = json!(7);
+    let transport = support::host_link_fake::FakeTransport::with_rt_status_and_channels(
+        rt_status,
+        merged_rollback_channels_status(),
+    );
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+
+    let merged = support::request_json(
+        &server,
+        "POST",
+        "/api/model/calibration",
+        &json!({ "job": job_id }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        merged.status,
+        200,
+        "merged apply failed: {}",
+        merged.body_text()
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(
+            &fs::read(state.path().join("model.json")).expect("model after")
+        )
+        .expect("model after json")["version"],
+        json!(4)
+    );
+    assert!(state.path().join("calibration/apply-plan.json").exists());
+
+    // T462：staged prepare 只签发控制面草稿，不得提前改 model/产物，也不得回写 job。
+    let prepare = support::request_json(
+        &server,
+        "POST",
+        &format!("{JOBS}/{job_id}/rollback"),
+        &json!({ "stage": "prepare" }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        prepare.status,
+        200,
+        "staged prepare failed: {}",
+        prepare.body_text()
+    );
+    let pbody = prepare.json();
+    assert_eq!(pbody["stage"], json!("prepare"), "{pbody}");
+    assert_eq!(pbody["target_version"], json!(7), "{pbody}");
+    assert_eq!(pbody["merged_rollback"], json!(true), "{pbody}");
+    let token = pbody["engine_token"]
+        .as_str()
+        .expect("staged rollback prepare must return engine_token")
+        .to_string();
+    let after_prepare: Value = serde_json::from_slice(
+        &fs::read(state.path().join("model.json")).expect("model after prepare"),
+    )
+    .expect("model after prepare json");
+    assert_eq!(
+        after_prepare["version"],
+        json!(4),
+        "prepare must not restore the model yet: {after_prepare}"
+    );
+    assert!(
+        state.path().join("calibration/apply-plan.json").exists(),
+        "prepare must not remove the artifact yet"
+    );
+    assert_eq!(
+        get_job(&server, &job_id).await["job"]["apply_state"],
+        json!("not_applied")
+    );
+
+    let commit = support::request_json(
+        &server,
+        "POST",
+        &format!("{JOBS}/{job_id}/rollback"),
+        &json!({ "stage": "commit", "engine_token": token }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        commit.status,
+        200,
+        "staged commit failed: {}",
+        commit.body_text()
+    );
+    let body = commit.json();
+    assert_eq!(body["stage"], json!("commit"), "{body}");
+    assert_eq!(body["rolled_back"], json!(true), "{body}");
+    assert_eq!(body["restored_version"], json!(7), "{body}");
+    assert_eq!(body["job"]["apply_state"], json!("rolled_back"), "{body}");
+    assert_eq!(body["job"]["applied"], json!(false), "{body}");
+    assert_eq!(
+        fs::read(state.path().join("model.json")).expect("model restored"),
+        seeded,
+        "staged rollback must restore the exact pre-merge model.json bytes"
+    );
+    assert!(
+        !state.path().join("calibration/apply-plan.json").exists(),
+        "staged rollback must remove the merged artifact when none existed before"
+    );
+    assert!(
+        !state
+            .path()
+            .join(format!("calibration/merged-rollback/{job_id}"))
+            .exists(),
+        "successful staged rollback must discard its snapshot"
+    );
+    let after = get_job(&server, &job_id).await;
+    assert_eq!(after["job"]["apply_state"], json!("rolled_back"), "{after}");
+    assert_eq!(after["job"]["applied"], json!(false), "{after}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn raw_apply_after_merged_apply_discards_merged_snapshot_and_raw_rollback_stays_raw() {
+    let state = support::TempStateDir::new("solve-merged-then-raw");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let seeded = serde_json::to_vec_pretty(&merged_rollback_model()).expect("model json");
+    fs::write(state.path().join("model.json"), &seeded).expect("seed model");
+
+    let mut rt_status = support::host_link_fake::rt_status_document();
+    rt_status["actual_version"] = json!(7);
+    let transport = support::host_link_fake::FakeTransport::with_rt_status_and_channels(
+        rt_status,
+        merged_rollback_channels_status(),
+    );
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+
+    let merged = support::request_json(
+        &server,
+        "POST",
+        "/api/model/calibration",
+        &json!({ "job": job_id }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        merged.status,
+        200,
+        "merged apply failed: {}",
+        merged.body_text()
+    );
+    let snapshot_dir = state
+        .path()
+        .join(format!("calibration/merged-rollback/{job_id}"));
+    assert!(state.path().join("calibration/apply-plan.json").exists());
+    assert!(
+        snapshot_dir.exists(),
+        "merged apply should leave a rollback snapshot"
+    );
+
+    // T454/T461：合并之后 raw apply 仍可用；raw 提交成功后不能再被旧 merged 快照回滚。
+    let raw_apply =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/apply"), "{}").await;
+    assert_eq!(
+        raw_apply.status,
+        200,
+        "raw apply after merged apply failed: {}",
+        raw_apply.body_text()
+    );
+    let raw_body = raw_apply.json();
+    assert_eq!(
+        raw_body["job"]["job"]["apply_state"],
+        json!("applied"),
+        "{raw_body}"
+    );
+    assert_eq!(raw_body["applied"], json!(true), "{raw_body}");
+    assert!(
+        !snapshot_dir.exists(),
+        "raw apply success must discard the stale merged snapshot"
+    );
+    let model_after_raw: Value = serde_json::from_slice(
+        &fs::read(state.path().join("model.json")).expect("model after raw apply"),
+    )
+    .expect("model after raw apply json");
+    assert_eq!(
+        model_after_raw["version"],
+        json!(4),
+        "raw apply does not edit model.json: {model_after_raw}"
+    );
+    assert!(state.path().join("calibration/apply-plan.json").exists());
+
+    // raw rollback 只切回控制面版本，不恢复 model/产物（那是 merged rollback 的职责）。
+    let rollback =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/rollback"), "{}").await;
+    assert_eq!(
+        rollback.status,
+        200,
+        "raw rollback failed: {}",
+        rollback.body_text()
+    );
+    let rollback_body = rollback.json();
+    assert_eq!(rollback_body["rolled_back"], json!(true), "{rollback_body}");
+    assert_eq!(
+        rollback_body["restored_version"],
+        json!(7),
+        "{rollback_body}"
+    );
+    assert_eq!(
+        rollback_body["job"]["job"]["apply_state"],
+        json!("rolled_back"),
+        "{rollback_body}"
+    );
+    let model_after_rollback: Value = serde_json::from_slice(
+        &fs::read(state.path().join("model.json")).expect("model after raw rollback"),
+    )
+    .expect("model after raw rollback json");
+    assert_eq!(
+        model_after_rollback["version"],
+        json!(4),
+        "{model_after_rollback}"
+    );
+    assert!(state.path().join("calibration/apply-plan.json").exists());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn staged_merged_rollback_commit_refuses_a_missing_snapshot_without_changing_state() {
+    let state = support::TempStateDir::new("solve-merged-rollback-stale");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let seeded = serde_json::to_vec_pretty(&merged_rollback_model()).expect("model json");
+    fs::write(state.path().join("model.json"), &seeded).expect("seed model");
+    let mut rt_status = support::host_link_fake::rt_status_document();
+    rt_status["actual_version"] = json!(7);
+    let transport = support::host_link_fake::FakeTransport::with_rt_status_and_channels(
+        rt_status,
+        merged_rollback_channels_status(),
+    );
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+    let merged = support::request_json(
+        &server,
+        "POST",
+        "/api/model/calibration",
+        &json!({ "job": job_id }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        merged.status,
+        200,
+        "merged apply failed: {}",
+        merged.body_text()
+    );
+    let prepare = support::request_json(
+        &server,
+        "POST",
+        &format!("{JOBS}/{job_id}/rollback"),
+        &json!({ "stage": "prepare" }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        prepare.status,
+        200,
+        "staged prepare failed: {}",
+        prepare.body_text()
+    );
+    let token = prepare.json()["engine_token"]
+        .as_str()
+        .expect("engine_token")
+        .to_string();
+    // 模拟快照在 prepare 与 commit 之间丢失/失效：commit 必须拒绝，不能只切引擎或改模型。
+    let snapshot_dir = state
+        .path()
+        .join(format!("calibration/merged-rollback/{job_id}"));
+    fs::remove_dir_all(&snapshot_dir).expect("remove snapshot for stale test");
+    let commit = support::request_json(
+        &server,
+        "POST",
+        &format!("{JOBS}/{job_id}/rollback"),
+        &json!({ "stage": "commit", "engine_token": token }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        commit.status,
+        409,
+        "stale staged commit must be refused: {}",
+        commit.body_text()
+    );
+    let body = commit.json();
+    assert_eq!(
+        body["error"]["code"],
+        json!("rollback_unavailable"),
+        "{body}"
+    );
+    let model_after: Value = serde_json::from_slice(
+        &fs::read(state.path().join("model.json")).expect("model after refused commit"),
+    )
+    .expect("model json");
+    assert_eq!(
+        model_after["version"],
+        json!(4),
+        "refused commit must leave model untouched: {model_after}"
+    );
+    assert!(state.path().join("calibration/apply-plan.json").exists());
+    assert_eq!(
+        get_job(&server, &job_id).await["job"]["apply_state"],
+        json!("not_applied")
+    );
+}

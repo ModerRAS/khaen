@@ -2329,6 +2329,7 @@ async fn apply_prepare(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Res
         plan_sha256: Some(apply_plan.plan_sha256.clone()),
         target_version: None,
         previous_version,
+        merged_rollback: false,
         created_at: now_rfc3339(),
     });
     let mut body = prepare;
@@ -2440,14 +2441,34 @@ async fn apply_abort(
 }
 
 /// rollback 第一阶段：job apply 前的版本 -> 控制面 rollback 草稿 + token。
+/// T462：merged apply 的 legacy 与 staged 共用同一份快照校验；prepare 只签发控制面草稿，不碰磁盘。
 async fn rollback_prepare(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Response {
     let service = std::sync::Arc::clone(state.calibration().service());
-    let target = match service.rollback(job_id) {
-        Ok(target) => target,
-        Err(error) => return error.into_response(),
-    };
     let before = control_status(state).await;
-    let prepare = match control_rollback(state, Some(target.target_version)).await {
+    let (target_version, merged_rollback) = match service.rollback(job_id) {
+        Ok(target) => (target.target_version, false),
+        Err(error) => {
+            if error.code() != crate::calibration::service::code::ROLLBACK_UNAVAILABLE {
+                return error.into_response();
+            }
+            match super::merged_rollback::load(state, job_id) {
+                super::merged_rollback::MergedRollbackLookup::Ready(loaded) => {
+                    (loaded.record.previous_control_version, true)
+                }
+                super::merged_rollback::MergedRollbackLookup::Stale(reason) => {
+                    return CalibrationError::rollback_unavailable(
+                        job_id,
+                        format!("merged apply rollback is no longer available: {reason}"),
+                    )
+                    .into_response();
+                }
+                super::merged_rollback::MergedRollbackLookup::Missing => {
+                    return error.into_response();
+                }
+            }
+        }
+    };
+    let prepare = match control_rollback(state, Some(target_version)).await {
         Ok(prepare) => prepare,
         Err(response) => return response,
     };
@@ -2461,17 +2482,21 @@ async fn rollback_prepare(state: &std::sync::Arc<DaemonState>, job_id: &str) -> 
         kind: StagedControlKind::Rollback,
         control_token: engine_token.clone(),
         plan_sha256: None,
-        target_version: Some(target.target_version),
+        target_version: Some(target_version),
         previous_version,
+        merged_rollback,
         created_at: now_rfc3339(),
     });
     let mut body = prepare;
     if let Some(object) = body.as_object_mut() {
         object.insert("stage".to_string(), json!("prepare"));
         object.insert("job_id".to_string(), json!(job_id));
-        object.insert("target_version".to_string(), json!(target.target_version));
+        object.insert("target_version".to_string(), json!(target_version));
         object.insert("previous_version".to_string(), json!(previous_version));
         object.insert("engine_token".to_string(), json!(engine_token));
+        if merged_rollback {
+            object.insert("merged_rollback".to_string(), json!(true));
+        }
     }
     ok_json(body)
 }
@@ -2490,12 +2515,74 @@ async fn rollback_commit(
     else {
         return engine_token_invalid(engine_token).into_response();
     };
+    // T462：merged apply 的两阶段回滚。commit 引擎前按快照恢复旧 model/产物；
+    // commit 失败则恢复合并后的现场，避免留下“引擎旧、模型新”的半回滚。
+    let mut rollback_restore: Option<super::merged_rollback::MergedStateSnapshot> = None;
+    if op.merged_rollback {
+        let loaded = match super::merged_rollback::load(state, job_id) {
+            super::merged_rollback::MergedRollbackLookup::Ready(loaded) => loaded,
+            super::merged_rollback::MergedRollbackLookup::Stale(reason) => {
+                let _ = control_abort(state, engine_token).await;
+                return CalibrationError::rollback_unavailable(
+                    job_id,
+                    format!("merged apply rollback is no longer available: {reason}"),
+                )
+                .into_response();
+            }
+            super::merged_rollback::MergedRollbackLookup::Missing => {
+                let _ = control_abort(state, engine_token).await;
+                return CalibrationError::rollback_unavailable(
+                    job_id,
+                    "merged rollback snapshot is missing",
+                )
+                .into_response();
+            }
+        };
+        if op.target_version != Some(loaded.record.previous_control_version) {
+            let _ = control_abort(state, engine_token).await;
+            return CalibrationError::rollback_unavailable(
+                job_id,
+                "merged rollback snapshot does not match the staged target version",
+            )
+            .into_response();
+        }
+        let current = match super::merged_rollback::capture_state(state) {
+            Ok(current) => current,
+            Err(error) => {
+                let _ = control_abort(state, engine_token).await;
+                return error.into_response();
+            }
+        };
+        if let Err(error) = super::merged_rollback::restore_state(
+            state,
+            &loaded.previous_model_bytes,
+            loaded.previous_artifact.as_deref(),
+        ) {
+            let _ = super::merged_rollback::restore_state(
+                state,
+                &current.model_bytes,
+                current.artifact.as_deref(),
+            );
+            let _ = control_abort(state, engine_token).await;
+            return error.into_response();
+        }
+        rollback_restore = Some(current);
+    }
     let commit = match control_commit(state, engine_token).await {
         Ok(commit) => commit,
-        Err(response) => return response,
+        Err(response) => {
+            if let Some(current) = rollback_restore.as_ref() {
+                let _ = super::merged_rollback::restore_state(
+                    state,
+                    &current.model_bytes,
+                    current.artifact.as_deref(),
+                );
+            }
+            return response;
+        }
     };
     crate::record_commit(state, &commit);
-    // T461：raw rollback 后不能再用旧的 merged 快照回滚同一个 job。
+    // T461：任何 rollback（raw 或 merged）提交后，这个 job 的旧 merged 快照都不能再被使用。
     super::merged_rollback::discard(state, job_id);
     let version = commit["version"].as_u64();
     let graph_id = commit["graph_id"].as_str().unwrap_or_default().to_string();

@@ -255,6 +255,8 @@ pub struct StagedControlOp {
     pub target_version: Option<u64>,
     /// prepare 时的运行版本（apply 的回滚目标 / rollback 的快照）。
     pub previous_version: Option<u64>,
+    /// T462：这是 merged apply 的 rollback 草稿；commit 时先按合并前快照恢复 model/产物。
+    pub merged_rollback: bool,
     /// 签发时刻（RFC3339 UTC）。
     pub created_at: String,
 }
@@ -407,6 +409,7 @@ mod tests {
             plan_sha256: Some("a".repeat(64)),
             target_version: None,
             previous_version: Some(1),
+            merged_rollback: false,
             created_at: "2026-11-26T00:00:00Z".to_string(),
         });
         assert_eq!(staging.len(), 1);
@@ -435,6 +438,7 @@ mod tests {
             plan_sha256: None,
             target_version: Some(1),
             previous_version: Some(2),
+            merged_rollback: false,
             created_at: "2026-11-26T00:00:01Z".to_string(),
         });
         assert!(staging.remove("tok-2").is_some());

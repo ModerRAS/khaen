@@ -927,7 +927,7 @@ apply 前后各编译一次 model，比较 `plan.content.folds`（逐条相等�
 所以 raw 排障入口依旧可用；一旦 raw apply 成功或当前 `model.json` 版本已不等于那次合并写入的版本，
 旧快照不再可用（后者返回 409 `rollback_unavailable`，绝不覆盖之后改过的模型）。
 
-边界：只支持 legacy（单发）回滚；`stage:"prepare"/"commit"` 的两阶段回滚暂未支持 merged apply。
+两阶段回滚（T462）：`POST .../rollback {"stage":"prepare"}` 对 merged apply 返回 `stage:"prepare"`、`target_version`（旧控制面版本）、`merged_rollback:true` 与 `engine_token`；prepare 只签发控制面草稿，**不改 model/产物/job**。随后 `{"stage":"commit","engine_token":"..."}` 在提交引擎前恢复快照中的旧 model/产物，成功后与 legacy 一样回到 `rolled_back` 并删快照；commit 时若快照已失效/缺失，返回 409 `rollback_unavailable` 并 abort 已取走的草稿 token，不覆盖当前状态。
 直接 POST artifact body（不带 `job`）的合并没有 job 回执，也没有快照，仍可用重新合并或删产物后重启来撤销。
 
 #### 7.6.3 产物逐字字段（算法侧产出方必须照这个形状）
