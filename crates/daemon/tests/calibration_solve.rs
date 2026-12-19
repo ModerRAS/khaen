@@ -4594,3 +4594,173 @@ async fn concurrent_merged_apply_and_channel_edit_serialize_without_losing_eithe
     let after = get_job(&server, &job_id).await;
     assert_eq!(after["job"]["apply_state"], json!("not_applied"), "{after}");
 }
+
+// T472：合并 apply 与 PUT /api/aes67/input 的内容通道对齐（sync_content_from_runtime）共用 FLOW_LOCK。
+// 合并 apply 的 commit 被闸门停在持锁窗口内；此时保存 AES67 设置。
+// 有锁 -> 内容对齐必须等合并完成，再读新快照并保留 merged 现场（model v4，4 原有内容声道 + 2 新声道）；
+// 无锁 -> 对齐读旧快照先落盘，随后被合并写入覆盖，新声道丢失。
+// 另外：对齐只改结构、不涨 model.version，回滚快照必须靠 model_after_sha256 识别“合并后模型已变”并拒绝。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_merged_apply_and_aes67_input_sync_serialize_without_losing_either_write() {
+    let state = support::TempStateDir::new("solve-merged-rollback-aes67-race");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let seeded = serde_json::to_vec_pretty(&merged_rollback_model()).expect("model json");
+    fs::write(state.path().join("model.json"), &seeded).expect("seed model");
+
+    let mut rt_status = support::host_link_fake::rt_status_document();
+    rt_status["actual_version"] = json!(7);
+    let transport = support::host_link_fake::FakeTransport::with_rt_status_and_channels(
+        rt_status,
+        merged_rollback_channels_status(),
+    );
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+
+    let gate = support::host_link_fake::OpGate::new();
+    transport.gate_next_op("commit", std::sync::Arc::clone(&gate));
+    let merged_body = json!({ "job": job_id }).to_string();
+    let merged_fut = support::request_json(&server, "POST", "/api/model/calibration", &merged_body);
+    tokio::pin!(merged_fut);
+    let polled = tokio::time::timeout(std::time::Duration::from_millis(80), &mut merged_fut).await;
+    assert!(
+        polled.is_err(),
+        "T472: merged apply unexpectedly completed before the commit gate: {:?}",
+        polled.map(|response| (response.status, response.body_text()))
+    );
+    let waiter = std::sync::Arc::clone(&gate);
+    tokio::task::spawn_blocking(move || waiter.wait_until_reached())
+        .await
+        .expect("gate waiter must not panic");
+
+    // 模拟保存 AES67 设置后运行期报告的新内容总线宽度（4 条旧 + 2 条新流声道）。
+    let mut after_sync = merged_rollback_channels_status();
+    after_sync["current"]["content_channels"] = json!(6);
+    after_sync["current"]["aes67_channels"] = json!(6);
+    transport.set_channels_status(after_sync);
+    let aes67_body = json!({
+        "config": {
+            "schema": "khaen-aes67-input/v1",
+            "streams": [
+                {"group": "239.69.67.29", "port": 5004, "payload_type": 96, "channels": 2, "map": [0, 1]}
+            ]
+        },
+        "apply": false
+    })
+    .to_string();
+    let put_fut = support::request_json(&server, "PUT", "/api/aes67/input", &aes67_body);
+    tokio::pin!(put_fut);
+    let put_during_hold =
+        tokio::time::timeout(std::time::Duration::from_millis(300), &mut put_fut).await;
+    let early_put = put_during_hold.ok();
+    let put_finished_early = early_put
+        .as_ref()
+        .map(|response| (response.status, response.body_text()));
+
+    gate.release();
+    let merged = merged_fut.await;
+    let put = match early_put {
+        Some(response) => response,
+        None => put_fut.await,
+    };
+    assert_eq!(
+        merged.status,
+        200,
+        "merged apply failed after gate release: {}",
+        merged.body_text()
+    );
+    assert_eq!(
+        put.status,
+        200,
+        "AES67 settings save failed after gate release: {} (finished early: {:?})",
+        put.body_text(),
+        put_finished_early
+    );
+    assert!(
+        !put_finished_early.is_some(),
+        "T472: PUT /api/aes67/input must wait for the merged apply FLOW_LOCK; it finished early: {:?}",
+        put_finished_early
+    );
+    let put_body = put.json();
+    assert_eq!(put_body["saved"], json!(true), "{put_body}");
+    assert_eq!(put_body["applied"], json!(false), "{put_body}");
+    assert_eq!(
+        put_body["content_channels"]["persisted"],
+        json!(true),
+        "{put_body}"
+    );
+    assert_eq!(
+        put_body["content_channels"]["added"],
+        json!(2),
+        "{put_body}"
+    );
+    assert_eq!(
+        put_body["content_channels"]["total"],
+        json!(6),
+        "{put_body}"
+    );
+
+    let stored: Value =
+        serde_json::from_slice(&fs::read(state.path().join("model.json")).expect("final model"))
+            .expect("model json");
+    assert_eq!(stored["version"], json!(4), "{stored}");
+    let content = stored["content_channels"].as_array().expect("content");
+    assert_eq!(content.len(), 6, "{stored}");
+    assert_eq!(
+        stored["cells"].as_array().map(Vec::len),
+        Some(4),
+        "{stored}"
+    );
+    assert!(
+        content.iter().any(|channel| channel["id"]
+            .as_str()
+            .is_some_and(|id| id.contains("239.69.67.29"))),
+        "new AES67 stream channels must survive the merged apply: {stored}"
+    );
+    let model_before = fs::read(state.path().join("model.json")).expect("model before rollback");
+    let artifact_path = state.path().join("calibration/apply-plan.json");
+    let artifact_before = fs::read(&artifact_path).expect("merged artifact must exist");
+    let snapshot_dir = state
+        .path()
+        .join("calibration/merged-rollback")
+        .join(&job_id);
+    let snapshot_before = fs::read(snapshot_dir.join("record.json")).expect("rollback record");
+
+    // 对齐不改 version：回滚快照必须靠 model_after_sha256 发现模型已变，拒绝覆盖 6 条内容声道。
+    let rollback =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/rollback"), "{}").await;
+    assert_eq!(
+        rollback.status,
+        409,
+        "rollback after non-versioned content sync must be refused: {} (early PUT: {:?})",
+        rollback.body_text(),
+        put_finished_early
+    );
+    assert_eq!(
+        rollback.json()["error"]["code"],
+        json!("rollback_unavailable"),
+        "{}",
+        rollback.body_text()
+    );
+    assert_eq!(
+        fs::read(state.path().join("model.json")).expect("model after refused rollback"),
+        model_before,
+        "refused rollback must not change model.json (6 content channels + merged cells)"
+    );
+    assert_eq!(
+        fs::read(&artifact_path).expect("artifact after refused rollback"),
+        artifact_before,
+        "refused rollback must keep the merged calibration artifact"
+    );
+    assert_eq!(
+        fs::read(snapshot_dir.join("record.json")).expect("record after refused rollback"),
+        snapshot_before,
+        "refused rollback must keep the snapshot untouched"
+    );
+    let job_after = get_job(&server, &job_id).await;
+    assert_eq!(
+        job_after["job"]["apply_state"],
+        json!("not_applied"),
+        "{job_after}"
+    );
+    assert_eq!(job_after["job"]["applied"], json!(false), "{job_after}");
+}

@@ -412,8 +412,13 @@ pub(crate) async fn put_input(State(state): State<Arc<DaemonState>>, body: Bytes
     // 设置文件已经落盘：控制面的“有哪些输入”立刻按新配置对齐（并随整份模型落盘）。
     // 数据面要重启 rt-host 才换流，但矩阵里的输入通道不该等重启才出现；运行期格式/流表
     // 拿不到或模型不可用时只如实说明原因，绝不编造通道（见 ContentSync::skipped 的各条原因）。
+    // T472：与合并 apply/回滚/其他 model 写入共用 FLOW_LOCK——sync 读快照→探测运行期→落盘
+    // 的“读-改-写”若不在锁内，可能与合并 apply 交叉并把新通道对齐结果覆盖丢失。
+    let _flow = crate::calibration::merged_rollback::lock_flow().await;
     let sync_state = Arc::clone(&state);
     let content_sync = match tokio::task::spawn_blocking(move || {
+        // 锁随闭包持有到同步完成；drop 后再继续响应。
+        let _flow = _flow;
         crate::model::sync_content_from_runtime(&sync_state)
     })
     .await

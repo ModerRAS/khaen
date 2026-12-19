@@ -924,8 +924,13 @@ apply 前后各编译一次 model，比较 `plan.content.folds`（逐条相等�
 `actual_version` 保存在 `<state_dir>/calibration/merged-rollback/<job_id>/`；回滚时先把控制面切回旧版本，
 再恢复旧模型/产物的原始字节，成功后删掉快照，响应形状与 raw rollback 相同（`rolled_back:true`，
 `restored_version` 是控制面旧版本，`job` 为 `rolled_back`）。job 的 `apply_state` 仍是 `not_applied`，
-所以 raw 排障入口依旧可用；一旦 raw apply 成功或当前 `model.json` 版本已不等于那次合并写入的版本，
-旧快照不再可用（后者返回 409 `rollback_unavailable`，绝不覆盖之后改过的模型）。
+所以 raw 排障入口依旧可用；一旦 raw apply 成功，或当前 `model.json` 的版本/落盘字节已不等于那次合并的结果
+（T472：版本号不涨的 AES67 内容对齐、mute 等写入也会用合并后的 sha256 识别），旧快照不再可用
+（返回 409 `rollback_unavailable`，绝不覆盖之后改过的模型）。
+
+并发（T470–T472）：合并 apply/回滚、直接写 model 的 HTTP 入口（通道属性 / 路由 / 预设 / 低音）与
+`PUT /api/aes67/input` 保存后的内容通道对齐共用同一把流程锁；合并的“读旧快照→合并→落盘”不会与这些写入
+互相覆盖（T471/T472 用 FakeTransport commit 闸门做确定性并发测试）。
 
 两阶段回滚（T462）：`POST .../rollback {"stage":"prepare"}` 对 merged apply 返回 `stage:"prepare"`、`target_version`（旧控制面版本）、`merged_rollback:true` 与 `engine_token`；prepare 只签发控制面草稿，**不改 model/产物/job**。随后 `{"stage":"commit","engine_token":"..."}` 在提交引擎前恢复快照中的旧 model/产物，成功后与 legacy 一样回到 `rolled_back` 并删快照；commit 时若快照已失效/缺失，返回 409 `rollback_unavailable` 并 abort 已取走的草稿 token，不覆盖当前状态。
 直接 POST artifact body（不带 `job`）的合并没有 job 回执，也没有快照，仍可用重新合并或删产物后重启来撤销。

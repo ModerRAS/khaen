@@ -251,6 +251,11 @@ impl FakeTransport {
         transport
     }
 
+    /// T472：在同一测试里更新 channels_status 文档（模拟 rt-host 重配后内容通道数变化）。
+    pub fn set_channels_status(&self, channels_status: Value) {
+        self.state.lock().expect("fake transport").channels_status = Some(channels_status);
+    }
+
     /// 预设下一次调用返回完整的 ok=false 响应体（rt-host 回滚失败之类的多字段错误）。
     pub fn push_error_body(&self, body: Value) {
         let code = body

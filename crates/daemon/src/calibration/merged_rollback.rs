@@ -31,6 +31,10 @@ pub(crate) struct MergedRollbackRecord {
     pub model_before_version: u64,
     pub model_after_version: u64,
     pub has_previous_artifact: bool,
+    /// 合并 apply 落盘后的 model.json 字节 sha256：版本号不涨的写入（AES67 内容对齐/mute 等）
+    /// 也必须被识别为“模型已变”，否则回滚会覆盖这些后续写入。旧记录没有该字段时按 None 兼容。
+    #[serde(default)]
+    pub model_after_sha256: Option<String>,
 }
 
 /// 合并 apply 之前落盘的备份。`finalize` 成功后才成为可回滚记录；apply 失败时按当前模型版本清理。
@@ -156,6 +160,7 @@ pub(crate) fn prepare(
             model_before_version: snapshot.model.version,
             model_after_version: snapshot.model.version.saturating_add(1),
             has_previous_artifact: previous_artifact.is_some(),
+            model_after_sha256: None,
         };
         let bytes = serde_json::to_vec_pretty(&record)
             .map_err(|err| std::io::Error::other(err.to_string()))?;
@@ -174,6 +179,7 @@ pub(crate) fn prepare(
         model_before_version: snapshot.model.version,
         model_after_version: snapshot.model.version.saturating_add(1),
         has_previous_artifact: previous_artifact.is_some(),
+        model_after_sha256: None,
     };
     Ok(Some(PendingMergedRollback {
         job_id: job_id.to_string(),
@@ -181,7 +187,7 @@ pub(crate) fn prepare(
     }))
 }
 
-/// 合并 apply 成功后确认 record 的 `model_after_version` 与真实模型版本一致。
+/// 合并 apply 成功后把 record 的 `model_after_version` 与 model.json 字节 sha256 固定为真实落盘结果。
 pub(crate) fn after_apply(
     state: &DaemonState,
     pending: Option<&PendingMergedRollback>,
@@ -190,17 +196,17 @@ pub(crate) fn after_apply(
     let Some(pending) = pending else {
         return;
     };
-    let Some(applied_version) = applied_model_version else {
-        return;
-    };
-    if pending.record.model_after_version == applied_version {
-        return;
-    }
     let Some(dir) = job_dir(state, &pending.job_id) else {
         return;
     };
     let mut record = pending.record.clone();
-    record.model_after_version = applied_version;
+    if let Some(applied_version) = applied_model_version {
+        record.model_after_version = applied_version;
+    }
+    // 读磁盘字节而不是缓存：快照校验的就是落盘内容。读失败时保持 None（旧版弱校验），不阻止 apply。
+    if let Ok(bytes) = std::fs::read(state.model().path()) {
+        record.model_after_sha256 = Some(khaen_host::sha256_hex(&bytes));
+    }
     if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
         let _ = std::fs::write(dir.join(RECORD_FILE), bytes);
     }
@@ -251,6 +257,20 @@ pub(crate) fn load(state: &DaemonState, job_id: &str) -> MergedRollbackLookup {
             "current model version {} does not match the merged apply result {} (model changed after merged apply)",
             snapshot.model.version, record.model_after_version
         ));
+    }
+    // T472：版本号不涨的写入（AES67 内容对齐 / mute 等）也会改 model.json；用字节 hash 兜底，
+    // 任何合并后的模型改动都必须让旧快照失效，绝不能回滚时把后续写入一起抹掉。
+    if let Some(expected_sha256) = &record.model_after_sha256 {
+        let current_bytes = match std::fs::read(state.model().path()) {
+            Ok(bytes) => bytes,
+            Err(err) => return stale(format!("current model.json cannot be read: {err}")),
+        };
+        let actual_sha256 = khaen_host::sha256_hex(&current_bytes);
+        if &actual_sha256 != expected_sha256 {
+            return stale(format!(
+                "current model.json content changed after merged apply (sha256 {actual_sha256} != {expected_sha256})"
+            ));
+        }
     }
     let model_bytes = match std::fs::read(dir.join(MODEL_BACKUP)) {
         Ok(bytes) => bytes,
