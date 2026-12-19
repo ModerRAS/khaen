@@ -2040,6 +2040,9 @@ async fn rollback_merged_flow(
             &current.model_bytes,
             current.artifact.as_deref(),
         );
+        // T464：restore 失败时引擎仍握着刚签发的 rollback 草稿；必须 abort，
+        // 否则下一次 prepare/回滚会被遗留 token 挡住（staged 路径已有同等清理）。
+        let _ = control_abort(state, engine_token).await;
         return error.into_response();
     }
     let commit = match control_commit(state, engine_token).await {

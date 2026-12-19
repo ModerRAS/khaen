@@ -3210,6 +3210,172 @@ async fn legacy_merged_rollback_commit_failure_restores_merged_state_and_allows_
     );
 }
 
+// T464：legacy merged rollback 的 restore 失败注入。必须让 capture_state 能读、restore_state 写失败。
+#[cfg(windows)]
+fn block_model_restore(state_dir: &std::path::Path) {
+    let path = state_dir.join("model.json");
+    let mut perms = fs::metadata(&path).expect("model metadata").permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&path, perms).expect("block model restore on Windows");
+}
+
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+fn unblock_model_restore(state_dir: &std::path::Path) {
+    let path = state_dir.join("model.json");
+    let mut perms = fs::metadata(&path).expect("model metadata").permissions();
+    perms.set_readonly(false);
+    fs::set_permissions(&path, perms).expect("unblock model restore on Windows");
+}
+
+#[cfg(unix)]
+fn block_model_restore(state_dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(state_dir)
+        .expect("state dir metadata")
+        .permissions();
+    perms.set_mode(0o555);
+    fs::set_permissions(state_dir, perms).expect("block state dir writes on Unix");
+}
+
+#[cfg(unix)]
+fn unblock_model_restore(state_dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(state_dir)
+        .expect("state dir metadata")
+        .permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(state_dir, perms).expect("unblock state dir writes on Unix");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn legacy_merged_rollback_restore_failure_aborts_prepared_rollback_and_retries() {
+    let state = support::TempStateDir::new("solve-merged-rollback-restore-fail");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let seeded = serde_json::to_vec_pretty(&merged_rollback_model()).expect("model json");
+    fs::write(state.path().join("model.json"), &seeded).expect("seed model");
+    let mut rt_status = support::host_link_fake::rt_status_document();
+    rt_status["actual_version"] = json!(7);
+    let transport = support::host_link_fake::FakeTransport::with_rt_status_and_channels(
+        rt_status,
+        merged_rollback_channels_status(),
+    );
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+    let merged = support::request_json(
+        &server,
+        "POST",
+        "/api/model/calibration",
+        &json!({ "job": job_id }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        merged.status,
+        200,
+        "merged apply failed: {}",
+        merged.body_text()
+    );
+    let merged_model_bytes = fs::read(state.path().join("model.json")).expect("merged model");
+    let merged_artifact = fs::read(state.path().join("calibration/apply-plan.json"))
+        .expect("merged calibration artifact");
+    let snapshot_dir = state
+        .path()
+        .join(format!("calibration/merged-rollback/{job_id}"));
+    assert!(snapshot_dir.join("record.json").exists());
+
+    // T464：让 restore 对 model.json 的原子写失败，但允许 capture 读取当前模型：
+    // Windows 置只读（rename 覆盖只读目标失败）；Unix 收走状态目录写权限（目录内 tmp 写失败）。
+    block_model_restore(state.path());
+    assert_eq!(
+        fs::read(state.path().join("model.json")).expect("merged model remains readable"),
+        merged_model_bytes,
+        "failure injection must keep the merged model readable for capture_state"
+    );
+
+    let failed =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/rollback"), "{}").await;
+    assert_eq!(
+        failed.status,
+        500,
+        "restore failure must be reported: {}",
+        failed.body_text()
+    );
+    let failed_body: Value = serde_json::from_str(&failed.body_text())
+        .unwrap_or_else(|_| panic!("restore failure must be JSON: {}", failed.body_text()));
+    assert_eq!(
+        failed_body["error"]["code"],
+        json!("internal_error"),
+        "restore failure must keep its structured error: {failed_body}"
+    );
+    assert!(
+        failed_body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("restore model.json"),
+        "restore failure must name the model restore step: {failed_body}"
+    );
+    // 解除写阻塞：后续断言失败也不留下只读状态目录；快照/产物仍保持失败后的现场。
+    unblock_model_restore(state.path());
+    // 已签发 rollback 草稿必须被 abort（staged 回滚已有这条清理，legacy 此前漏了），否则遗留 token 会挡住重试。
+    assert_eq!(
+        transport.op_count("abort"),
+        1,
+        "restore failure must abort the prepared rollback token"
+    );
+    assert_eq!(
+        transport.op_count("rollback"),
+        1,
+        "first attempt prepared exactly one rollback"
+    );
+    assert_eq!(
+        fs::read(state.path().join("calibration/apply-plan.json"))
+            .expect("artifact after failed restore"),
+        merged_artifact,
+        "revert must put the merged artifact back"
+    );
+    assert!(
+        snapshot_dir.join("record.json").exists(),
+        "failed rollback must keep the snapshot for retry"
+    );
+    let job_after_failure = get_job(&server, &job_id).await;
+    assert_eq!(
+        job_after_failure["job"]["apply_state"],
+        json!("not_applied"),
+        "{job_after_failure}"
+    );
+    assert_eq!(
+        job_after_failure["job"]["applied"],
+        json!(false),
+        "{job_after_failure}"
+    );
+
+    // 直接重试 legacy rollback：快照仍可用，不需要 daemon 重启，也不需要改写模型。
+    let retry =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/rollback"), "{}").await;
+    assert_eq!(retry.status, 200, "retry failed: {}", retry.body_text());
+    let retry_body = retry.json();
+    assert_eq!(retry_body["rolled_back"], json!(true), "{retry_body}");
+    assert_eq!(retry_body["restored_version"], json!(7), "{retry_body}");
+    assert_eq!(
+        transport.op_count("rollback"),
+        2,
+        "retry must prepare a fresh rollback"
+    );
+    assert_eq!(
+        fs::read(state.path().join("model.json")).expect("restored model"),
+        seeded,
+        "retry must restore the pre-merged model bytes"
+    );
+    assert!(
+        !state.path().join("calibration/apply-plan.json").exists(),
+        "retry must remove the merged artifact that did not exist before merged apply"
+    );
+    assert!(!snapshot_dir.exists(), "retry must consume the snapshot");
+    let after = get_job(&server, &job_id).await;
+    assert_eq!(after["job"]["apply_state"], json!("rolled_back"), "{after}");
+    assert_eq!(after["job"]["applied"], json!(false), "{after}");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn staged_merged_rollback_commit_failure_restores_merged_state_and_fresh_prepare_retries() {
     let state = support::TempStateDir::new("solve-merged-rollback-staged-commit-fail");
