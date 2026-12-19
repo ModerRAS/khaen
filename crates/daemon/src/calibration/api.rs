@@ -1804,7 +1804,11 @@ async fn apply_flow(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Respon
     // 再 best-effort 记录方案元数据；记录失败不影响已成功的 commit。
     let commit = match control_commit(state, engine_token).await {
         Ok(commit) => commit,
-        Err(response) => return response,
+        Err(response) => {
+            // T466：apply 草稿已签发但 commit 被拒绝；best-effort abort 清掉引擎草稿/旧 token。
+            let _ = control_abort(state, engine_token).await;
+            return response;
+        }
     };
     crate::record_prepared_plan(state, plan_path.clone()).await;
     crate::record_commit(state, &commit);
@@ -2370,7 +2374,12 @@ async fn apply_commit(
     };
     let commit = match control_commit(state, engine_token).await {
         Ok(commit) => commit,
-        Err(response) => return response,
+        Err(response) => {
+            // T466：staged apply 的 daemon token 已在 take() 里消费；commit 被拒时
+            // 引擎还握着 apply 草稿，best-effort abort，避免旧 token 可被重放 commit。
+            let _ = control_abort(state, engine_token).await;
+            return response;
+        }
     };
     crate::record_commit(state, &commit);
     // T461：raw apply 已提交（即使下面的 job 回写失败），旧的 merged 快照不再能代表当前现场。

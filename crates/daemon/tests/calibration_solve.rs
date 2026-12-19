@@ -1884,10 +1884,85 @@ async fn solve_apply_commit_failure_leaves_the_job_not_applied() {
     assert_eq!(job["apply"]["plan_sha256"], Value::Null);
     // NOTE：控制面拒绝的码在本次 POST 的响应体里（上面的 commit_rejected），不进 job.apply.error
     // ——那一栏只记 daemon 侧对账失败（稳定码）。这里断言它没被伪造成"已应用"。
+    // T466：staged apply commit 被拒后引擎仍握着 apply 草稿，必须 best-effort abort（token 已消费）。
+    assert_eq!(
+        transport.op_count("abort"),
+        1,
+        "T466：staged apply commit 被拒后必须 best-effort abort 已签发的 apply 草稿"
+    );
     // 同一个 token 已消费：再 commit 是既有的 409 engine_token_invalid。
     let response = apply_commit(&server, &job_id, &token).await;
     assert_eq!(response.status, 409, "{}", response.body_text());
     assert_error_code(&response.json(), "engine_token_invalid");
+}
+
+// T466：legacy raw apply 的 commit 失败也必须 best-effort abort 已签发的 apply 草稿，
+// 不把 job 标成 applied、不吞控制面原始码；随后直接重试必须成功（无需重启/重新求解）。
+#[tokio::test(flavor = "current_thread")]
+async fn legacy_apply_commit_failure_aborts_prepared_draft_and_allows_retry() {
+    let state = support::TempStateDir::new("solve-legacy-apply-commit-fail");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let transport = support::host_link_fake::FakeTransport::new();
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+
+    // 单发 legacy apply：status、prepare 成功，commit 被控制面拒绝。
+    transport.push_reply(json!({ "ok": true, "actual_version": Value::Null }));
+    transport.push_reply(json!({
+        "ok": true,
+        "engine_token": "apply-token-legacy-1",
+        "planned_version": 1,
+        "graph_id": "graph-fake",
+    }));
+    transport.push_error_reply("commit_rejected", "the control plane refused the commit");
+    let failed = apply_single_shot(&server, &job_id).await;
+    assert_eq!(
+        failed.status,
+        500,
+        "the control channel rejection must be forwarded as-is: {}",
+        failed.body_text()
+    );
+    assert_eq!(
+        failed.json()["error"],
+        json!("commit_rejected"),
+        "{}",
+        failed.body_text()
+    );
+    assert_eq!(
+        transport.op_count("abort"),
+        1,
+        "T466：legacy apply commit 被拒后必须 best-effort abort 已签发的 apply 草稿"
+    );
+
+    // job 仍如实为 not_applied，没有假回执/假应用时刻。
+    let detail = get_job(&server, &job_id).await;
+    let job = &detail["job"];
+    assert_eq!(job["status"], json!("succeeded"), "{detail}");
+    assert_eq!(job["applied"], json!(false), "{detail}");
+    assert_eq!(job["apply_state"], json!("not_applied"), "{detail}");
+    assert_eq!(job["applied_version"], Value::Null, "{detail}");
+    assert_eq!(job["apply"]["applied_at"], Value::Null, "{detail}");
+    assert_eq!(job["apply"]["plan_sha256"], Value::Null, "{detail}");
+
+    // 不重启、不重新求解：默认假传输应答，直接重试单发 apply 必须 200 且回读 applied。
+    let retried = apply_single_shot(&server, &job_id).await;
+    assert_eq!(retried.status, 200, "{}", retried.body_text());
+    let applied = retried.json();
+    assert_eq!(applied["applied"], json!(true), "{applied}");
+    assert_eq!(
+        applied["job"]["job"]["apply_state"],
+        json!("applied"),
+        "{applied}"
+    );
+    assert_eq!(
+        transport.op_count("prepare"),
+        2,
+        "首次 apply 一次 prepare，重试再一次 prepare"
+    );
+    let detail = get_job(&server, &job_id).await;
+    assert_eq!(detail["job"]["applied"], json!(true), "{detail}");
+    assert_eq!(detail["job"]["apply_state"], json!("applied"), "{detail}");
+    assert_eq!(detail["job"]["applied_version"], json!(2), "{detail}");
 }
 
 // ---------------------------------------------------------------------------
