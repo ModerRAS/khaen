@@ -3293,6 +3293,146 @@ async fn legacy_merged_rollback_commit_failure_restores_merged_state_and_allows_
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn raw_apply_failure_after_merged_apply_keeps_snapshot_and_merged_rollback_still_restores() {
+    // T467 / T454+T466：合并方案生效时 raw apply 是排障覆盖入口。raw apply 在 commit 阶段被拒绝时：
+    // 不能清掉 merged-rollback 快照、不能改 model/产物；页面上的回滚入口必须仍能真正恢复旧方案。
+    let state = support::TempStateDir::new("solve-raw-fail-after-merged");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let seeded = serde_json::to_vec_pretty(&merged_rollback_model()).expect("model json");
+    fs::write(state.path().join("model.json"), &seeded).expect("seed model");
+
+    let mut rt_status = support::host_link_fake::rt_status_document();
+    rt_status["actual_version"] = json!(7);
+    let transport = support::host_link_fake::FakeTransport::with_rt_status_and_channels(
+        rt_status,
+        merged_rollback_channels_status(),
+    );
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+
+    let merged = support::request_json(
+        &server,
+        "POST",
+        "/api/model/calibration",
+        &json!({ "job": job_id }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        merged.status,
+        200,
+        "merged apply failed: {}",
+        merged.body_text()
+    );
+    let snapshot_dir = state
+        .path()
+        .join("calibration/merged-rollback")
+        .join(&job_id);
+    assert!(
+        snapshot_dir.join("record.json").exists(),
+        "merged apply must create a rollback snapshot"
+    );
+    let merged_model_bytes = fs::read(state.path().join("model.json")).expect("merged model");
+    let merged_artifact_bytes =
+        fs::read(state.path().join("calibration/apply-plan.json")).expect("merged artifact");
+
+    // raw 单发 apply：status、prepare 成功，commit 被控制面拒绝。
+    transport.push_reply(json!({ "ok": true, "actual_version": Value::Null }));
+    transport.push_reply(json!({
+        "ok": true,
+        "engine_token": "apply-token-after-merged",
+        "planned_version": 1,
+        "graph_id": "graph-raw-fail",
+    }));
+    transport.push_error_reply(
+        "commit_rejected",
+        "the control plane refused the raw apply commit",
+    );
+    let failed = apply_single_shot(&server, &job_id).await;
+    assert_eq!(
+        failed.status,
+        500,
+        "raw apply rejection after merged apply must be forwarded: {}",
+        failed.body_text()
+    );
+    assert_eq!(
+        failed.json()["error"],
+        json!("commit_rejected"),
+        "{}",
+        failed.body_text()
+    );
+    assert_eq!(
+        transport.op_count("abort"),
+        1,
+        "T466: rejected legacy raw apply must abort its prepared draft even over a merged apply"
+    );
+
+    // 失败的 raw apply 没有改变生效现场：model/产物仍是合并后的字节，job 仍 not_applied。
+    assert_eq!(
+        fs::read(state.path().join("model.json")).expect("model after failed raw apply"),
+        merged_model_bytes,
+        "failed raw apply must not modify the merged model bytes"
+    );
+    assert_eq!(
+        fs::read(state.path().join("calibration/apply-plan.json"))
+            .expect("artifact after failed raw apply"),
+        merged_artifact_bytes,
+        "failed raw apply must not modify the merged calibration artifact bytes"
+    );
+    let detail_after_failure = get_job(&server, &job_id).await;
+    assert_eq!(
+        detail_after_failure["job"]["apply_state"],
+        json!("not_applied"),
+        "failed raw apply over merged must leave the job not_applied: {detail_after_failure}"
+    );
+    assert_eq!(
+        detail_after_failure["job"]["applied"],
+        json!(false),
+        "{detail_after_failure}"
+    );
+    assert!(
+        snapshot_dir.join("record.json").exists(),
+        "T467: failed raw apply must keep the merged rollback snapshot (T454/T466)"
+    );
+
+    // 紧接着走 legacy 回滚（脚本耗尽后回到默认成功应答）：必须仍恢复合并前的旧 model/产物。
+    let rolled =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/rollback"), "{}").await;
+    assert_eq!(
+        rolled.status,
+        200,
+        "merged rollback after failed raw apply must still succeed: {}",
+        rolled.body_text()
+    );
+    let rolled_body = rolled.json();
+    assert_eq!(rolled_body["rolled_back"], json!(true), "{rolled_body}");
+    assert_eq!(rolled_body["restored_version"], json!(7), "{rolled_body}");
+    assert_eq!(
+        fs::read(state.path().join("model.json")).expect("restored model"),
+        seeded,
+        "T467: merged rollback after failed raw apply must restore the pre-merge model bytes"
+    );
+    assert!(
+        !state.path().join("calibration/apply-plan.json").exists(),
+        "T467: merged rollback after failed raw apply must remove the merged artifact"
+    );
+    assert!(
+        !snapshot_dir.exists(),
+        "merged rollback must consume its snapshot"
+    );
+    let detail_after_rollback = get_job(&server, &job_id).await;
+    assert_eq!(
+        detail_after_rollback["job"]["apply_state"],
+        json!("rolled_back"),
+        "{detail_after_rollback}"
+    );
+    assert_eq!(
+        detail_after_rollback["job"]["applied"],
+        json!(false),
+        "{detail_after_rollback}"
+    );
+}
+
 // T464：legacy merged rollback 的 restore 失败注入。必须让 capture_state 能读、restore_state 写失败。
 #[cfg(windows)]
 fn block_model_restore(state_dir: &std::path::Path) {
