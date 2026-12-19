@@ -1703,7 +1703,10 @@ pub(crate) async fn apply_job(
     if let Err(error) = validate_job_id(&job_id) {
         return error.into_response();
     }
-    match parse_staged_request(body).await {
+    let parsed = parse_staged_request(body).await;
+    // T470：与合并 apply / rollback 共用同一把流程锁，避免并发读同一旧版本或回滚中插入新合并。
+    let _flow = super::merged_rollback::lock_flow().await;
+    match parsed {
         Ok(StagedRequest::Legacy) => apply_flow(&state, &job_id).await,
         Ok(StagedRequest::Prepare) => apply_prepare(&state, &job_id).await,
         Ok(StagedRequest::Commit { engine_token }) => {
@@ -1777,6 +1780,7 @@ pub(crate) async fn wizard_apply(
             }
         }
     };
+    let _flow = super::merged_rollback::lock_flow().await;
     apply_flow(&state, &job_id).await
 }
 
@@ -1892,7 +1896,9 @@ pub(crate) async fn rollback_job(
     if let Err(error) = validate_job_id(&job_id) {
         return error.into_response();
     }
-    match parse_staged_request(body).await {
+    let parsed = parse_staged_request(body).await;
+    let _flow = super::merged_rollback::lock_flow().await;
+    match parsed {
         Ok(StagedRequest::Legacy) => rollback_flow(&state, &job_id).await,
         Ok(StagedRequest::Prepare) => rollback_prepare(&state, &job_id).await,
         Ok(StagedRequest::Commit { engine_token }) => {

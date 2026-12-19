@@ -1132,6 +1132,8 @@ pub(crate) async fn model_calibration(
             .into_response()
         }
     };
+    // T470：与 apply/rollback 共用流程锁；合并 apply 的“读-改-写”必须串行。
+    let _flow = super::merged_rollback::lock_flow().await;
     match tokio::task::spawn_blocking(move || merged_calibration_sync(&state, &bytes)).await {
         Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),
         Ok(Err(error)) => error.into_response(),

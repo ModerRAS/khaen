@@ -367,3 +367,17 @@ pub(crate) fn discard(state: &DaemonState, job_id: &str) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// T470：串行化会改 `model.json` / 回滚快照的校准 apply 与 rollback 流程。
+///
+/// 合并 apply 是“读当前 model → 合并 → 写新版本”，两个并发请求在没有串行化时会读到同一个旧版本
+/// 并各自写出 version+1（实测两个 200 都报 version=4，最后一层覆盖另一层）。rollback 也需要与新的
+/// apply 互斥，否则可能在恢复旧 model 后又有人基于旧快照合并。路由 handler 在进入流程前持有此锁；
+/// 同步的 `merged_calibration_sync` 只从已持锁的 handler 的 blocking 任务里调用（测试可直接调用）。
+/// 注意：这条锁只覆盖校准 apply/rollback 流程；其他直接改 model 的端点仍由快照版本校验拦住“之后”的
+/// 回滚，但不在这把锁的保护范围内。
+static FLOW_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(crate) async fn lock_flow() -> tokio::sync::MutexGuard<'static, ()> {
+    FLOW_LOCK.lock().await
+}
