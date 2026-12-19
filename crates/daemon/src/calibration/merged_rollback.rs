@@ -374,8 +374,11 @@ pub(crate) fn discard(state: &DaemonState, job_id: &str) {
 /// 并各自写出 version+1（实测两个 200 都报 version=4，最后一层覆盖另一层）。rollback 也需要与新的
 /// apply 互斥，否则可能在恢复旧 model 后又有人基于旧快照合并。路由 handler 在进入流程前持有此锁；
 /// 同步的 `merged_calibration_sync` 只从已持锁的 handler 的 blocking 任务里调用（测试可直接调用）。
-/// 注意：这条锁只覆盖校准 apply/rollback 流程；其他直接改 model 的端点仍由快照版本校验拦住“之后”的
-/// 回滚，但不在这把锁的保护范围内。
+/// T471：直接改 model 的四个 HTTP 写入口（`PUT /api/channels/{id}`、`PUT /api/routing`、
+/// `POST /api/routing:preset`、`PUT /api/bass`）也持有同一把锁，避免这些编辑插进合并 apply 的
+/// 读-改-写窗口造成 version 覆盖；之后才到达的编辑仍会让旧快照因 model 版本不符而被 409 拒绝。
+/// 边界：仍有其他不持此锁的 model/状态写入（启动下发、plan_watch、静音/音量等），未在本任务
+/// 逐一覆盖；`calibration_solve` 并发测试覆盖合并 apply 与 `PUT /api/channels/{id}` 的交叉。
 static FLOW_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(crate) async fn lock_flow() -> tokio::sync::MutexGuard<'static, ()> {

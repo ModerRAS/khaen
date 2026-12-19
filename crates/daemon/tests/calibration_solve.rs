@@ -4459,3 +4459,138 @@ async fn raw_legacy_rollback_commit_failure_aborts_prepared_draft_and_allows_ret
         "{job_after_retry}"
     );
 }
+
+// T471：合并 apply 与直接修改 model 的通道属性写入必须共用 FLOW_LOCK。
+// 用 FakeTransport 的 commit 闸门把合并 apply 确定性地停在持锁窗口内，再发通道写入：
+// 有锁 -> 通道写入必须等到合并完成；无锁 -> 它会立即成功，随后合并基于旧快照覆盖它。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_merged_apply_and_channel_edit_serialize_without_losing_either_write() {
+    let state = support::TempStateDir::new("solve-merged-rollback-channel-race");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let seeded = serde_json::to_vec_pretty(&merged_rollback_model()).expect("model json");
+    fs::write(state.path().join("model.json"), &seeded).expect("seed model");
+
+    let mut rt_status = support::host_link_fake::rt_status_document();
+    rt_status["actual_version"] = json!(7);
+    let transport = support::host_link_fake::FakeTransport::with_rt_status_and_channels(
+        rt_status,
+        merged_rollback_channels_status(),
+    );
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+
+    // 合并 apply 的 commit op 会被闸门停住；此时它已经持有 FLOW_LOCK 且 model 还是旧版本。
+    let gate = support::host_link_fake::OpGate::new();
+    transport.gate_next_op("commit", std::sync::Arc::clone(&gate));
+    let merged_body = json!({ "job": job_id }).to_string();
+    let edit_body = json!({ "level_db": -3.0 }).to_string();
+    let merged_fut = support::request_json(&server, "POST", "/api/model/calibration", &merged_body);
+    tokio::pin!(merged_fut);
+    let polled = tokio::time::timeout(std::time::Duration::from_millis(80), &mut merged_fut).await;
+    assert!(
+        polled.is_err(),
+        "T471: merged apply unexpectedly completed before the commit gate: {:?}",
+        polled.map(|response| (response.status, response.body_text()))
+    );
+    let waiter = std::sync::Arc::clone(&gate);
+    tokio::task::spawn_blocking(move || waiter.wait_until_reached())
+        .await
+        .expect("gate waiter must not panic");
+
+    let edit_fut = support::request_json(&server, "PUT", "/api/channels/motu:0", &edit_body);
+    tokio::pin!(edit_fut);
+    let edit_during_hold =
+        tokio::time::timeout(std::time::Duration::from_millis(300), &mut edit_fut).await;
+    // 先只记录是否提前完成，立刻放行闸门；等待中的 edit_fut 只能在放行后再 await（否则有锁路径会自锁）。
+    let early_edit = edit_during_hold.ok();
+    let edit_finished_early = early_edit
+        .as_ref()
+        .map(|response| (response.status, response.body_text()));
+
+    gate.release();
+    let merged = merged_fut.await;
+    let edited = match early_edit {
+        Some(response) => response,
+        None => edit_fut.await,
+    };
+    assert_eq!(
+        merged.status,
+        200,
+        "merged apply failed after gate release: {}",
+        merged.body_text()
+    );
+    assert_eq!(
+        edited.status,
+        200,
+        "channel edit failed: {}",
+        edited.body_text()
+    );
+    assert!(
+        edit_finished_early.is_none(),
+        "T471: channel edit completed while merged apply still held the flow lock (lost-update window): {edit_finished_early:?}"
+    );
+
+    let final_model: Value =
+        serde_json::from_slice(&fs::read(state.path().join("model.json")).expect("final model"))
+            .expect("final model JSON");
+    assert_eq!(
+        final_model["version"],
+        json!(5),
+        "T471: merged apply + channel edit must serialize into two increments, not overwrite at v4: {final_model}"
+    );
+    assert_eq!(
+        final_model["channels"][0]["hot"]["level_db"],
+        json!(-3.0),
+        "T471: the channel edit must survive the concurrent merged apply: {final_model}"
+    );
+    assert!(
+        state.path().join("calibration/apply-plan.json").exists(),
+        "T471: the merged calibration artifact must also survive: final model={final_model}"
+    );
+
+    // 确定的顺序：合并先落 v4，通道编辑随后落 v5；旧合并快照已过期，回滚必须 409 且不动盘。
+    let snapshot_dir = state
+        .path()
+        .join("calibration/merged-rollback")
+        .join(&job_id);
+    let record: Value = serde_json::from_slice(
+        &fs::read(snapshot_dir.join("record.json")).expect("merged snapshot record"),
+    )
+    .expect("merged snapshot record JSON");
+    assert_eq!(record["model_before_version"], json!(3), "{record}");
+    assert_eq!(record["model_after_version"], json!(4), "{record}");
+    let rollback =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/rollback"), "{}").await;
+    assert_eq!(
+        rollback.status,
+        409,
+        "rollback must refuse when a channel edit advanced the model after merged apply: {}",
+        rollback.body_text()
+    );
+    let body = rollback.json();
+    assert_eq!(
+        body["error"]["code"],
+        json!("rollback_unavailable"),
+        "{body}"
+    );
+    let after_model: Value = serde_json::from_slice(
+        &fs::read(state.path().join("model.json")).expect("model after refused rollback"),
+    )
+    .expect("model after refused rollback JSON");
+    assert_eq!(after_model["version"], json!(5), "{after_model}");
+    assert_eq!(
+        after_model["channels"][0]["hot"]["level_db"],
+        json!(-3.0),
+        "{after_model}"
+    );
+    assert!(
+        state.path().join("calibration/apply-plan.json").exists(),
+        "T471: refused rollback must leave the merged artifact in place"
+    );
+    assert!(
+        snapshot_dir.exists(),
+        "T471: refused rollback must keep the snapshot"
+    );
+    let after = get_job(&server, &job_id).await;
+    assert_eq!(after["job"]["apply_state"], json!("not_applied"), "{after}");
+}

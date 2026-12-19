@@ -72,6 +72,8 @@ pub(crate) async fn put_bass(
     State(state): State<Arc<DaemonState>>,
     Json(payload): Json<Value>,
 ) -> Response {
+    // T471：低音关系/分频写入会改 model；与校准 apply/rollback 共用流程锁。
+    let _flow = crate::calibration::merged_rollback::lock_flow().await;
     let worker = Arc::clone(&state);
     match tokio::task::spawn_blocking(move || put_bass_sync(&worker, payload)).await {
         Ok(Ok(body)) => (StatusCode::OK, Json(body)).into_response(),

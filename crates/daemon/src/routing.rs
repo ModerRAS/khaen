@@ -133,6 +133,8 @@ pub(crate) async fn put_routing(
     State(state): State<Arc<DaemonState>>,
     Json(payload): Json<Value>,
 ) -> Response {
+    // T471：与校准 apply/rollback 共用流程锁；直接改 model 的整表写入不能插进合并的读-改-写。
+    let _flow = crate::calibration::merged_rollback::lock_flow().await;
     let worker = Arc::clone(&state);
     // 编译 + prepare/commit 都是阻塞路径：放到 blocking 线程池。
     match tokio::task::spawn_blocking(move || put_routing_sync(&worker, payload)).await {
@@ -476,6 +478,8 @@ pub(crate) async fn preset_routing(
     State(state): State<Arc<DaemonState>>,
     Json(payload): Json<Value>,
 ) -> Response {
+    // T471：预设最终也走 `put_routing_sync` 改 model，与校准 apply/rollback 串行。
+    let _flow = crate::calibration::merged_rollback::lock_flow().await;
     let worker = Arc::clone(&state);
     match tokio::task::spawn_blocking(move || preset_routing_sync(&worker, payload)).await {
         Ok(Ok(body)) => (StatusCode::OK, Json(body)).into_response(),

@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use khaen_daemon::host_link::protocol::{self, WireReply};
@@ -189,6 +189,8 @@ pub fn channels_commit_document() -> Value {
 #[derive(Debug, Default)]
 pub struct FakeTransport {
     state: Mutex<FakeState>,
+    /// T471：可选的单次“到点阻塞”闸门，按 op 名匹配；只由并发测试显式安装。
+    gate: Mutex<Option<(String, Arc<OpGate>)>>,
 }
 
 #[derive(Debug, Default)]
@@ -211,6 +213,13 @@ impl FakeTransport {
     /// 空脚本：按 op 返回默认成功响应（status 用 `starting` 的诚实降级形状）。
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// T471：安装一次性闸门——下一次匹配 `op` 的请求会阻塞在 `gate.arrive_and_wait()`，
+    /// 直到测试线程调用 `gate.release()`。用来确定性地让“合并 apply 正持有流程锁”的窗口
+    /// 覆盖到另一个写请求（而不是靠调度运气）。默认不安装，所有既有测试行为不变。
+    pub fn gate_next_op(&self, op: &str, gate: Arc<OpGate>) {
+        *self.gate.lock().expect("fake transport gate") = Some((op.to_string(), gate));
     }
 
     /// status op 返回给定文档（其它 op 仍是默认成功响应）。
@@ -355,6 +364,20 @@ impl FakeTransport {
 
 impl Transport for FakeTransport {
     fn exchange(&self, request: &Value, _timeout: Duration) -> Result<WireReply, TransportError> {
+        let op_name = request.get("op").and_then(Value::as_str).unwrap_or("");
+        let pending_gate = {
+            let mut slot = self.gate.lock().expect("fake transport gate");
+            match slot.take() {
+                Some((op, gate)) if op == op_name => Some(gate),
+                other => {
+                    *slot = other;
+                    None
+                }
+            }
+        };
+        if let Some(gate) = pending_gate {
+            gate.arrive_and_wait();
+        }
         let mut state = self.state.lock().expect("fake transport");
         state.calls.push(request.clone());
         if let Some(next) = state.script.pop_front() {
@@ -362,6 +385,47 @@ impl Transport for FakeTransport {
         }
         let op = request.get("op").and_then(Value::as_str).unwrap_or("");
         Ok(default_reply(op, request, &mut state))
+    }
+}
+
+/// T471：测试用单次闸门。`arrive_and_wait` 由服务器线程调用；`wait_until_reached`/`release` 由测试线程调用。
+#[derive(Debug, Default)]
+pub struct OpGate {
+    state: Mutex<GateState>,
+    ready: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct GateState {
+    reached: bool,
+    released: bool,
+}
+
+impl OpGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn arrive_and_wait(&self) {
+        let mut state = self.state.lock().expect("op gate");
+        state.reached = true;
+        self.ready.notify_all();
+        while !state.released {
+            state = self.ready.wait(state).expect("op gate wait");
+        }
+    }
+
+    pub fn wait_until_reached(&self) {
+        let mut state = self.state.lock().expect("op gate");
+        while !state.reached {
+            state = self.ready.wait(state).expect("op gate wait");
+        }
+    }
+
+    pub fn release(&self) {
+        let mut state = self.state.lock().expect("op gate");
+        state.released = true;
+        self.ready.notify_all();
     }
 }
 

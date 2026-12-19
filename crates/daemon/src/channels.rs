@@ -121,6 +121,8 @@ pub(crate) async fn put_channel(
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(payload): Json<Value>,
 ) -> Response {
+    // T471：单通道属性写入会改 model；与校准 apply/rollback 共用流程锁，避免并发读旧版本互相覆盖。
+    let _flow = crate::calibration::merged_rollback::lock_flow().await;
     let worker = Arc::clone(&state);
     match tokio::task::spawn_blocking(move || put_channel_sync(&worker, &id, payload)).await {
         Ok(Ok(body)) => (StatusCode::OK, Json(body)).into_response(),
