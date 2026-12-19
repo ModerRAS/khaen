@@ -3148,6 +3148,14 @@ async fn legacy_merged_rollback_commit_failure_restores_merged_state_and_allows_
         "{}",
         failed.body_text()
     );
+    assert_eq!(
+        forwarded_ops(&transport)
+            .iter()
+            .filter(|op| op.as_str() == "abort")
+            .count(),
+        1,
+        "T465: a rejected merged legacy rollback commit must best-effort abort the draft",
+    );
     let after_failure_model: Value = serde_json::from_slice(
         &fs::read(state.path().join("model.json")).expect("model after failure"),
     )
@@ -3458,6 +3466,14 @@ async fn staged_merged_rollback_commit_failure_restores_merged_state_and_fresh_p
         "{}",
         commit.body_text()
     );
+    assert_eq!(
+        forwarded_ops(&transport)
+            .iter()
+            .filter(|op| op.as_str() == "abort")
+            .count(),
+        1,
+        "T465: a rejected staged rollback commit must best-effort abort the engine draft",
+    );
     let after_failure_model: Value = serde_json::from_slice(
         &fs::read(state.path().join("model.json")).expect("model after failure"),
     )
@@ -3554,6 +3570,99 @@ async fn staged_merged_rollback_commit_failure_restores_merged_state_and_fresh_p
         !snapshot_dir.exists(),
         "successful retry must consume the snapshot"
     );
+    let job_after_retry = get_job(&server, &job_id).await;
+    assert_eq!(
+        job_after_retry["job"]["apply_state"],
+        json!("rolled_back"),
+        "{job_after_retry}"
+    );
+    assert_eq!(
+        job_after_retry["job"]["applied"],
+        json!(false),
+        "{job_after_retry}"
+    );
+}
+
+// T465：raw legacy rollback 的 commit 失败也必须 best-effort abort 已签发的 rollback 草稿，
+// 且不能把 job 标成 rolled_back 或吞掉控制面的原始错误码；随后直接重试必须成功。
+#[tokio::test(flavor = "current_thread")]
+async fn raw_legacy_rollback_commit_failure_aborts_prepared_draft_and_allows_retry() {
+    let state = support::TempStateDir::new("solve-raw-rollback-commit-fail");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let mut rt_status = support::host_link_fake::rt_status_document();
+    rt_status["actual_version"] = json!(7);
+    let transport = support::host_link_fake::FakeTransport::with_rt_status(rt_status);
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+
+    let applied = apply_single_shot(&server, &job_id).await;
+    assert_eq!(
+        applied.status,
+        200,
+        "raw apply failed: {}",
+        applied.body_text()
+    );
+    let job_before = get_job(&server, &job_id).await;
+    assert_eq!(
+        job_before["job"]["apply_state"],
+        json!("applied"),
+        "{job_before}"
+    );
+
+    // raw legacy rollback 会先读一次控制面 status 作为 before 快照；脚本必须先应答它，
+    // 再排 rollback prepare 成功（签发 engine_token）与随后被拒绝的 commit。
+    let mut status_reply = support::host_link_fake::rt_status_document();
+    status_reply["actual_version"] = json!(7);
+    transport.push_reply(status_reply);
+    transport.push_reply(json!({
+        "ok": true,
+        "rolled_back_to": 7,
+        "engine_token": "8899001122334455",
+        "planned_version": 8,
+        "graph_id": "graph-8",
+    }));
+    transport.push_error_reply("commit_rejected", "the control plane refused the commit");
+    let failed =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/rollback"), "{}").await;
+    assert_eq!(
+        failed.status,
+        500,
+        "raw rollback commit rejection must be forwarded: {}",
+        failed.body_text()
+    );
+    assert_eq!(
+        failed.json()["error"],
+        json!("commit_rejected"),
+        "{}",
+        failed.body_text()
+    );
+    assert_eq!(
+        forwarded_ops(&transport)
+            .iter()
+            .filter(|op| op.as_str() == "abort")
+            .count(),
+        1,
+        "T465: a rejected raw legacy rollback commit must best-effort abort the draft"
+    );
+    let job_after_failure = get_job(&server, &job_id).await;
+    assert_eq!(
+        job_after_failure["job"]["apply_state"],
+        json!("applied"),
+        "failed raw rollback must not mark the job rolled_back: {job_after_failure}"
+    );
+    assert_eq!(
+        job_after_failure["job"]["applied"],
+        json!(true),
+        "{job_after_failure}"
+    );
+
+    // 直接重试（脚本耗尽后回到默认成功应答）：不重启 daemon 也能完成回滚。
+    let retried =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/rollback"), "{}").await;
+    assert_eq!(retried.status, 200, "retry failed: {}", retried.body_text());
+    let retried_body = retried.json();
+    assert_eq!(retried_body["rolled_back"], json!(true), "{retried_body}");
+    assert_eq!(retried_body["restored_version"], json!(7), "{retried_body}");
     let job_after_retry = get_job(&server, &job_id).await;
     assert_eq!(
         job_after_retry["job"]["apply_state"],

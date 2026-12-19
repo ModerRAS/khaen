@@ -1941,7 +1941,13 @@ async fn rollback_flow(state: &std::sync::Arc<DaemonState>, job_id: &str) -> Res
     };
     let commit = match control_commit(&state, engine_token).await {
         Ok(commit) => commit,
-        Err(response) => return response,
+        Err(response) => {
+            // T465：commit 失败后引擎可能仍握着已签发的 rollback 草稿；best-effort abort，
+            // 避免旧 token 还能被重放 commit（rt-host 的 rollback_json 会覆盖旧草稿，
+            // 下一次 prepare 并不依赖这里；这是清理，不是硬阻塞的唯一修复）。
+            let _ = control_abort(&state, engine_token).await;
+            return response;
+        }
     };
     crate::record_commit(&state, &commit);
     // 原始 apply 的 job 不可能同时保留有效的 merged 快照；清掉同 job 的遗留快照，
@@ -2040,8 +2046,9 @@ async fn rollback_merged_flow(
             &current.model_bytes,
             current.artifact.as_deref(),
         );
-        // T464：restore 失败时引擎仍握着刚签发的 rollback 草稿；必须 abort，
-        // 否则下一次 prepare/回滚会被遗留 token 挡住（staged 路径已有同等清理）。
+        // T464/T465：restore 或 commit 失败时引擎可能仍握着刚签发的 rollback 草稿；
+        // best-effort abort 清掉它（rt-host 的下一次 rollback prepare 会覆盖旧草稿，
+        // 但遗留 token 仍可被重放 commit；staged 路径同样需要清理）。
         let _ = control_abort(state, engine_token).await;
         return error.into_response();
     }
@@ -2054,6 +2061,7 @@ async fn rollback_merged_flow(
                 &current.model_bytes,
                 current.artifact.as_deref(),
             );
+            let _ = control_abort(state, engine_token).await;
             return response;
         }
     };
@@ -2581,6 +2589,7 @@ async fn rollback_commit(
                     current.artifact.as_deref(),
                 );
             }
+            let _ = control_abort(state, engine_token).await;
             return response;
         }
     };

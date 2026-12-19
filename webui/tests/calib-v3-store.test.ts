@@ -1540,6 +1540,40 @@ test('rollback failure keeps the daemon code/message verbatim and does not prete
   assert.equal(solveIsApplied(state.solve), true)
 })
 
+// T465：daemon 的 rollback commit 被拒绝（500 commit_rejected）时，合并应用仍在生效：
+// 页面必须保留 mergedReceipt/已应用状态、不得伪造回滚回执，并原样显示 daemon code/message/status。
+test('T465: merged rollback commit rejection keeps merged receipt and surfaces daemon code/message verbatim', async () => {
+  const state = appliedState()
+  state.solve.mergedReceipt = mergedReceipt()
+  let rollbackCalls = 0
+  const { controller } = makeController(state, {
+    rollbackJob: async () => {
+      rollbackCalls += 1
+      throw new ApiError({
+        status: 500,
+        code: 'commit_rejected',
+        message: 'the control plane refused the commit',
+        details: { job_id: state.solve.job?.id ?? 'job-1' }
+      })
+    },
+    getSolveJob: async () =>
+      solveDetail(
+        solveJob({ status: 'succeeded', step: null, progress: 1, apply_state: 'not_applied' }),
+        { solve: solveSummary({ applied: false }) }
+      )
+  })
+  const result = await controller.rollbackSolve()
+  assert.equal(result.ok, false)
+  assert.equal(rollbackCalls, 1, 'the rollback POST must be attempted exactly once')
+  assert.equal(state.solve.rollbackFailure?.code, 'commit_rejected')
+  assert.equal(state.solve.rollbackFailure?.status, 500)
+  assert.equal(state.solve.rollbackFailure?.message, 'the control plane refused the commit')
+  assert.equal(state.solve.rollbackReceipt, null, 'failed rollback must not fabricate a rolled_back receipt')
+  assert.notEqual(state.solve.mergedReceipt, null, 'failed rollback leaves the merged plan in effect; keep its receipt')
+  assert.equal(state.solve.applied, true)
+  assert.equal(solveIsApplied(state.solve), true)
+})
+
 test('rollback is refused before anything is applied (no request sent)', async () => {
   const state = createInitialCalibV3State()
   selectSolve(state)
