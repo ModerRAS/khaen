@@ -1233,6 +1233,9 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   /** 把 detail 的 daemon 事实写进 state（job / 输入回显 / solve 摘要 / apply 段）。 */
   function applySolveDetail(detail: CalibV3SolveJobDetail): void {
     const job = detail.response.job
+    // T456：拿到真实 detail 即证明这次读取成功 —— 清掉上一轮轮询/刷新失败留下的旧 jobError；
+    // 否则刷新成功后第 3 步仍挂着旧读取错误，主按钮和旧错误同时出现。
+    state.solve.jobError = null
     state.solve.job = job
     state.solve.inputs = detail.extras.inputs_solve
     state.solve.summary = detail.extras.solve

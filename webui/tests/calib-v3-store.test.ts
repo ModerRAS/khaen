@@ -1028,6 +1028,52 @@ test('applySolve (T401) sends the merged apply and maps its receipt', async () =
   assert.equal(state.solve.job?.apply_state, null, '合并 apply 不回写 job.apply_state（daemon 事实）')
 })
 
+test('T456: a successful refresh clears the stale solve.jobError left by a failed read', async () => {
+  const state = createInitialCalibV3State()
+  selectSolve(state)
+  state.solve.phase = 'succeeded'
+  state.solve.job = solveJob({ status: 'succeeded', step: null, progress: 1 })
+  state.solve.summary = solveSummary()
+  let reads = 0
+  const { controller } = makeController(state, {
+    getSolveJob: async () => {
+      reads += 1
+      if (reads === 1) {
+        throw new ApiError({ status: 503, code: 'overloaded', message: 'temporary solve read failure' })
+      }
+      return solveDetail(solveJob({ status: 'succeeded', step: null, progress: 1 }), { solve: solveSummary() })
+    }
+  })
+  const failed = await controller.refreshSolveJob()
+  assert.equal(failed.ok, false)
+  assert.equal(state.solve.jobError?.code, 'overloaded')
+  const recovered = await controller.refreshSolveJob()
+  assert.equal(recovered.ok, true)
+  assert.equal(state.solve.jobError, null, 'T456：刷新成功必须清掉上一轮读取失败留下的旧 jobError')
+  assert.equal(state.solve.phase, 'succeeded')
+})
+
+test('T456: a successful poll clears the stale solve.jobError left by a failed read', async () => {
+  const state = createInitialCalibV3State()
+  selectSolve(state)
+  state.solve.phase = 'failed'
+  state.solve.job = solveJob({ status: 'running' })
+  state.solve.jobError = {
+    category: 'network',
+    status: 503,
+    code: 'overloaded',
+    i18nKey: 'error.calibration.network',
+    detail: 'temporary solve poll failure',
+    retryable: true
+  }
+  const { controller } = makeController(state, {
+    getSolveJob: async () => solveDetail(solveJob({ status: 'running' }))
+  })
+  await controller.pollSolveOnce('job-solve-1')
+  assert.equal(state.solve.jobError, null, 'T456：轮询成功必须清掉上一轮读取失败留下的旧 jobError')
+  assert.equal(state.solve.phase, 'running', '轮询读到 running 应恢复为 running（不能停在旧 failed）')
+})
+
 test('applyRawSolve failure keeps E_SOLVE_PLAN_MISMATCH code/message/details verbatim', async () => {
   const state = createInitialCalibV3State()
   selectSolve(state)

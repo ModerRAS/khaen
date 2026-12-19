@@ -412,6 +412,41 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
   await expect(page.locator('[data-testid="compare-error"]')).toHaveCount(0)
   await expect(page.locator('.c3-apply-plan')).toContainText(SOLVE_PLAN_SHA)
   await expect(page.locator('.c3-apply')).toBeEnabled()
+  // T456：第 4 步「刷新」读取求解 job 失败一次（503）后再点一次成功；读取成功必须清掉旧 jobError，
+  // 切回第 3 步不得再挂着上一轮读取失败，同时当前方案仍可继续应用。
+  let failSolveRead = true
+  const solveReadPattern = '**/api/calibration/jobs/job-acc-solve-1'
+  await page.route(solveReadPattern, async (route) => {
+    if (route.request().method() === 'GET' && failSolveRead) {
+      failSolveRead = false
+      await route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: { code: 'overloaded', message: 'temporary solve read failure' } })
+      })
+      return
+    }
+    await route.fallback()
+  })
+  const isSolveRead = (response: { url: () => string; request: () => { method: () => string } }) =>
+    response.request().method() === 'GET' && response.url().endsWith('/api/calibration/jobs/job-acc-solve-1')
+  const [failedRefresh] = await Promise.all([
+    page.waitForResponse(isSolveRead),
+    page.locator('.c3-apply-refresh').click()
+  ])
+  expect(failedRefresh.status(), 'T456：第一次刷新应命中注入的 503').toBe(503)
+  const [okRefresh] = await Promise.all([
+    page.waitForResponse(isSolveRead),
+    page.locator('.c3-apply-refresh').click()
+  ])
+  expect(okRefresh.status(), 'T456：第二次刷新应重新读到 200').toBe(200)
+  await page.unroute(solveReadPattern)
+  await page.locator('.c3-step[data-step="3"]').click()
+  await expect(page.locator('[data-testid=solve-panel]')).toBeVisible()
+  await expect(page.locator('.c3-solve-error'), 'T456：刷新成功后上一轮读取失败提示必须消失').toHaveCount(0)
+  await page.locator('.c3-step[data-step="4"]').click()
+  await expect(page.locator('[data-testid=apply-panel]')).toBeVisible()
+  await expect(page.locator('.c3-apply')).toBeEnabled()
   await page.locator('.c3-apply').click()
   await expect(page.locator('.c3-apply-receipt')).toBeVisible({ timeout: 30_000 })
   await expect(page.locator('.c3-apply-receipt')).toContainText('7')

@@ -228,3 +228,16 @@ test('第 4 步：raw apply 失败不得抹掉仍在生效的合并应用（T454
   assert.ok(!rawApply.includes('state.solve.applied = false'), 'T454：raw 失败不得把仍生效的合并应用写成未应用（否则回滚入口被误关）')
   assert.ok(rawApply.includes('state.solve.applied = true'), 'raw apply 成功仍必须标为已应用')
 })
+
+test('第 3 步：收到 daemon detail 必须清掉上一轮读取失败的旧 solve.jobError（T456）', () => {
+  const store = read('src/stores/calibV3.ts')
+  const sync = store.slice(store.indexOf('function applySolveDetail('), store.indexOf('function stopSolvePolling('))
+  const clearAt = sync.indexOf('state.solve.jobError = null')
+  assert.ok(clearAt >= 0, 'applySolveDetail 必须清掉旧 solve.jobError（刷新/轮询成功后不能继续挂着旧读取错误）')
+  assert.ok(clearAt < sync.indexOf('state.solve.job = job'), '必须先清旧错，再写入这次读到的 daemon 事实')
+  const poll = store.slice(store.indexOf('async function pollSolveOnce('), store.indexOf('function startSolvePolling('))
+  const refresh = store.slice(store.indexOf('async function refreshSolveJob('), store.indexOf('function clearSolve('))
+  for (const [name, body] of [['pollSolveOnce', poll], ['refreshSolveJob', refresh]] as const) {
+    assert.ok(body.includes('applySolveDetail(detail)'), name + ' 收到 detail 必须走统一的 applySolveDetail（清旧 jobError 才能生效）')
+  }
+})
