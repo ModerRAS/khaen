@@ -3293,6 +3293,232 @@ async fn legacy_merged_rollback_commit_failure_restores_merged_state_and_allows_
     );
 }
 
+/// T468：同一 daemon 上两个工程各自求解/合并 apply，验证按 LIFO 逐层回滚快照。
+async fn run_solve_job_for_project(
+    server: &support::TestServer,
+    project: &str,
+    curve: &str,
+) -> String {
+    let created = create_solve_job(server, &solve_body(project, "front", curve)).await;
+    assert_eq!(created.status, 202, "{}", created.body_text());
+    let job_id = created.json()["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_string();
+    let body = wait_solve_terminal(server, &job_id).await;
+    assert_eq!(body["job"]["status"], json!("succeeded"), "{body}");
+    job_id
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nested_merged_applies_roll_back_in_reverse_order_restoring_each_layer() {
+    let state = support::TempStateDir::new("solve-merged-rollback-nested");
+    let (_layout_a, curve_a) = prepare_solve_project(state.path(), "demo");
+    let (layout_b, _default_curve_b) = prepare_solve_project(state.path(), "demo-b");
+    // 共享的合成测量 fixture 把工程名写死为 demo；第二个工程要改成自己的 id 并重封 manifest。
+    let project_b_dir = state.path().join("projects/demo-b");
+    let index_b_path = project_b_dir.join("measurement/measurement.json");
+    let mut index_b: Value =
+        serde_json::from_slice(&fs::read(&index_b_path).expect("index B json"))
+            .expect("measurement index must be JSON");
+    index_b["project"] = json!("demo-b");
+    fs::write(
+        &index_b_path,
+        serde_json::to_vec_pretty(&index_b).expect("index B bytes"),
+    )
+    .expect("write index B");
+    seal_measurement_manifest(&project_b_dir);
+    // 第二个工程用不同的用户曲线（200 Hz 附近 -3 dB 谷），确保第二层 model/产物与第一层不同。
+    let curve_b = write_curve(
+        &state.path().join("projects/demo-b"),
+        curve_content("front", &layout_b, |hz| {
+            if (160.0..=250.0).contains(&hz) {
+                -3.0
+            } else {
+                0.0
+            }
+        }),
+    );
+    let seeded = serde_json::to_vec_pretty(&merged_rollback_model()).expect("model json");
+    fs::write(state.path().join("model.json"), &seeded).expect("seed model");
+    let mut rt_status = support::host_link_fake::rt_status_document();
+    rt_status["actual_version"] = json!(7);
+    let transport = support::host_link_fake::FakeTransport::with_rt_status_and_channels(
+        rt_status,
+        merged_rollback_channels_status(),
+    );
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_a = run_solve_job(&server, &curve_a).await;
+    let job_b = run_solve_job_for_project(&server, "demo-b", &curve_b).await;
+    let artifact_path = state.path().join("calibration/apply-plan.json");
+    let snapshot_root = state.path().join("calibration/merged-rollback");
+
+    let applied_a = support::request_json(
+        &server,
+        "POST",
+        "/api/model/calibration",
+        &json!({ "job": job_a }).to_string(),
+    )
+    .await;
+    assert_eq!(applied_a.status, 200, "{}", applied_a.body_text());
+    let model_a = fs::read(state.path().join("model.json")).expect("model after A");
+    let artifact_a = fs::read(&artifact_path).expect("artifact after A");
+    assert_ne!(model_a, seeded, "first merged apply must change the model");
+    assert!(snapshot_root.join(&job_a).is_dir(), "snapshot A must exist");
+
+    let applied_b = support::request_json(
+        &server,
+        "POST",
+        "/api/model/calibration",
+        &json!({ "job": job_b }).to_string(),
+    )
+    .await;
+    assert_eq!(applied_b.status, 200, "{}", applied_b.body_text());
+    let model_b = fs::read(state.path().join("model.json")).expect("model after B");
+    let artifact_b = fs::read(&artifact_path).expect("artifact after B");
+    assert_ne!(
+        model_b, model_a,
+        "second merged apply must change the model again"
+    );
+    assert_ne!(
+        artifact_b, artifact_a,
+        "second merged apply must replace the artifact"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&model_a).expect("model A json")["version"],
+        json!(4),
+        "A writes model version 4"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&model_b).expect("model B json")["version"],
+        json!(5),
+        "B writes model version 5"
+    );
+    assert!(
+        snapshot_root.join(&job_a).is_dir(),
+        "snapshot A must survive merge B"
+    );
+    assert!(snapshot_root.join(&job_b).is_dir(), "snapshot B must exist");
+
+    // 只能先撤销最后一层 B：恢复 B 合并前的 model/产物（即 A 合并后的现场），A 的快照仍可用。
+    let rollback_b =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_b}/rollback"), "{}").await;
+    assert_eq!(rollback_b.status, 200, "{}", rollback_b.body_text());
+    let rollback_b_body = rollback_b.json();
+    assert_eq!(
+        rollback_b_body["rolled_back"],
+        json!(true),
+        "{rollback_b_body}"
+    );
+    assert_eq!(
+        rollback_b_body["restored_version"],
+        json!(7),
+        "{rollback_b_body}"
+    );
+    assert_eq!(
+        fs::read(state.path().join("model.json")).expect("model after rolling back B"),
+        model_a,
+        "rolling back B must restore the model layer written by A"
+    );
+    assert_eq!(
+        fs::read(&artifact_path).expect("artifact after rolling back B"),
+        artifact_a,
+        "rolling back B must restore A's calibration artifact"
+    );
+    assert!(
+        snapshot_root.join(&job_a).is_dir(),
+        "snapshot A must remain after B rollback"
+    );
+    assert!(
+        !snapshot_root.join(&job_b).exists(),
+        "snapshot B must be consumed"
+    );
+    let after_b = get_job(&server, &job_b).await;
+    assert_eq!(
+        after_b["job"]["apply_state"],
+        json!("rolled_back"),
+        "{after_b}"
+    );
+    assert_eq!(after_b["job"]["applied"], json!(false), "{after_b}");
+    let a_still_merged = get_job(&server, &job_a).await;
+    assert_eq!(
+        a_still_merged["job"]["apply_state"],
+        json!("not_applied"),
+        "{a_still_merged}"
+    );
+    assert_eq!(
+        a_still_merged["job"]["applied"],
+        json!(false),
+        "{a_still_merged}"
+    );
+
+    // 再撤销 A：恢复到最初 seed 的 model，并删除 A 首次写入的产物。
+    let rollback_a =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_a}/rollback"), "{}").await;
+    assert_eq!(rollback_a.status, 200, "{}", rollback_a.body_text());
+    let rollback_a_body = rollback_a.json();
+    assert_eq!(
+        rollback_a_body["rolled_back"],
+        json!(true),
+        "{rollback_a_body}"
+    );
+    assert_eq!(
+        rollback_a_body["restored_version"],
+        json!(7),
+        "{rollback_a_body}"
+    );
+    assert_eq!(
+        fs::read(state.path().join("model.json")).expect("model after rolling back A"),
+        seeded,
+        "rolling back A must restore the original seeded model bytes"
+    );
+    assert!(
+        !artifact_path.exists(),
+        "rolling back A must remove the first artifact"
+    );
+    assert!(
+        !snapshot_root.join(&job_a).exists(),
+        "snapshot A must be consumed"
+    );
+    let after_a = get_job(&server, &job_a).await;
+    assert_eq!(
+        after_a["job"]["apply_state"],
+        json!("rolled_back"),
+        "{after_a}"
+    );
+    assert_eq!(after_a["job"]["applied"], json!(false), "{after_a}");
+    let b_still_rolled_back = get_job(&server, &job_b).await;
+    assert_eq!(
+        b_still_rolled_back["job"]["apply_state"],
+        json!("rolled_back"),
+        "{b_still_rolled_back}"
+    );
+    assert_eq!(
+        b_still_rolled_back["job"]["applied"],
+        json!(false),
+        "{b_still_rolled_back}"
+    );
+
+    // 已撤销的 B 不得再次回退到 A 的层（没有快照可重放），且不得改动当前磁盘现场。
+    let rollback_b_again =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_b}/rollback"), "{}").await;
+    assert_eq!(
+        rollback_b_again.status,
+        409,
+        "a rolled_back job cannot be rolled back twice: {}",
+        rollback_b_again.body_text()
+    );
+    assert_eq!(
+        fs::read(state.path().join("model.json")).expect("model after repeated rollback"),
+        seeded,
+        "repeated B rollback must not overwrite the current model"
+    );
+    assert!(
+        !artifact_path.exists(),
+        "repeated B rollback must not resurrect an artifact"
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn raw_apply_failure_after_merged_apply_keeps_snapshot_and_merged_rollback_still_restores() {
     // T467 / T454+T466：合并方案生效时 raw apply 是排障覆盖入口。raw apply 在 commit 阶段被拒绝时：
