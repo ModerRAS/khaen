@@ -3087,3 +3087,316 @@ async fn staged_merged_rollback_commit_refuses_a_missing_snapshot_without_changi
         json!("not_applied")
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn legacy_merged_rollback_commit_failure_restores_merged_state_and_allows_retry() {
+    let state = support::TempStateDir::new("solve-merged-rollback-legacy-commit-fail");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let seeded = serde_json::to_vec_pretty(&merged_rollback_model()).expect("model json");
+    fs::write(state.path().join("model.json"), &seeded).expect("seed model");
+    let mut rt_status = support::host_link_fake::rt_status_document();
+    rt_status["actual_version"] = json!(7);
+    let transport = support::host_link_fake::FakeTransport::with_rt_status_and_channels(
+        rt_status,
+        merged_rollback_channels_status(),
+    );
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+    let merged = support::request_json(
+        &server,
+        "POST",
+        "/api/model/calibration",
+        &json!({ "job": job_id }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        merged.status,
+        200,
+        "merged apply failed: {}",
+        merged.body_text()
+    );
+    let merged_model_bytes = fs::read(state.path().join("model.json")).expect("merged model");
+    let merged_model: Value =
+        serde_json::from_slice(&merged_model_bytes).expect("merged model json");
+    let merged_artifact = fs::read(state.path().join("calibration/apply-plan.json"))
+        .expect("merged calibration artifact");
+    let snapshot_dir = state
+        .path()
+        .join(format!("calibration/merged-rollback/{job_id}"));
+    assert!(snapshot_dir.join("record.json").exists());
+
+    // rollback prepare 成功，但控制面 commit 拒绝：不能留下“引擎旧、模型新”的半回滚。
+    transport.push_reply(json!({
+        "ok": true,
+        "rolled_back_to": 7,
+        "engine_token": "0011223344556677",
+        "planned_version": 8,
+        "graph_id": "graph-8",
+    }));
+    transport.push_error_reply("commit_rejected", "the control plane refused the commit");
+    let failed =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/rollback"), "{}").await;
+    assert_eq!(
+        failed.status,
+        500,
+        "commit rejection must be forwarded: {}",
+        failed.body_text()
+    );
+    assert_eq!(
+        failed.json()["error"],
+        json!("commit_rejected"),
+        "{}",
+        failed.body_text()
+    );
+    let after_failure_model: Value = serde_json::from_slice(
+        &fs::read(state.path().join("model.json")).expect("model after failure"),
+    )
+    .expect("model json");
+    assert_eq!(
+        after_failure_model, merged_model,
+        "failed rollback must restore the merged model; got {after_failure_model}"
+    );
+    assert_eq!(
+        fs::read(state.path().join("calibration/apply-plan.json")).expect("artifact after failure"),
+        merged_artifact,
+        "failed rollback must restore the merged calibration artifact byte-for-byte"
+    );
+    assert!(
+        snapshot_dir.join("record.json").exists(),
+        "a failed commit must keep the merged rollback snapshot for retry"
+    );
+    let job_after_failure = get_job(&server, &job_id).await;
+    assert_eq!(
+        job_after_failure["job"]["apply_state"],
+        json!("not_applied"),
+        "{job_after_failure}"
+    );
+    assert_eq!(
+        job_after_failure["job"]["applied"],
+        json!(false),
+        "{job_after_failure}"
+    );
+
+    // 同一 job 再试一次（默认控制面应答成功）：恢复合并前的模型/产物，并记录 rolled_back。
+    let retried =
+        support::request_json(&server, "POST", &format!("{JOBS}/{job_id}/rollback"), "{}").await;
+    assert_eq!(retried.status, 200, "retry failed: {}", retried.body_text());
+    let retried_body = retried.json();
+    assert_eq!(retried_body["rolled_back"], json!(true), "{retried_body}");
+    assert_eq!(retried_body["restored_version"], json!(7), "{retried_body}");
+    assert_eq!(
+        fs::read(state.path().join("model.json")).expect("restored model"),
+        seeded,
+        "retry must restore the pre-merged model bytes"
+    );
+    assert!(
+        !state.path().join("calibration/apply-plan.json").exists(),
+        "retry must remove the merged artifact that did not exist before merged apply"
+    );
+    assert!(
+        !snapshot_dir.exists(),
+        "successful retry must consume the snapshot"
+    );
+    let job_after_retry = get_job(&server, &job_id).await;
+    assert_eq!(
+        job_after_retry["job"]["apply_state"],
+        json!("rolled_back"),
+        "{job_after_retry}"
+    );
+    assert_eq!(
+        job_after_retry["job"]["applied"],
+        json!(false),
+        "{job_after_retry}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn staged_merged_rollback_commit_failure_restores_merged_state_and_fresh_prepare_retries() {
+    let state = support::TempStateDir::new("solve-merged-rollback-staged-commit-fail");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let seeded = serde_json::to_vec_pretty(&merged_rollback_model()).expect("model json");
+    fs::write(state.path().join("model.json"), &seeded).expect("seed model");
+    let mut rt_status = support::host_link_fake::rt_status_document();
+    rt_status["actual_version"] = json!(7);
+    let transport = support::host_link_fake::FakeTransport::with_rt_status_and_channels(
+        rt_status,
+        merged_rollback_channels_status(),
+    );
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+    let merged = support::request_json(
+        &server,
+        "POST",
+        "/api/model/calibration",
+        &json!({ "job": job_id }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        merged.status,
+        200,
+        "merged apply failed: {}",
+        merged.body_text()
+    );
+    let merged_model: Value =
+        serde_json::from_slice(&fs::read(state.path().join("model.json")).expect("merged model"))
+            .expect("merged model json");
+    let merged_artifact = fs::read(state.path().join("calibration/apply-plan.json"))
+        .expect("merged calibration artifact");
+    let snapshot_dir = state
+        .path()
+        .join(format!("calibration/merged-rollback/{job_id}"));
+    assert!(snapshot_dir.join("record.json").exists());
+
+    let prepare = support::request_json(
+        &server,
+        "POST",
+        &format!("{JOBS}/{job_id}/rollback"),
+        &json!({ "stage": "prepare" }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        prepare.status,
+        200,
+        "staged prepare failed: {}",
+        prepare.body_text()
+    );
+    let prepare_body = prepare.json();
+    assert_eq!(
+        prepare_body["merged_rollback"],
+        json!(true),
+        "{prepare_body}"
+    );
+    let token = prepare_body["engine_token"]
+        .as_str()
+        .expect("engine_token")
+        .to_string();
+
+    // commit 被控制面拒绝：token 已消费，但 model/产物要回到合并后的现场，快照仍可再次 prepare。
+    transport.push_error_reply("commit_rejected", "the control plane refused the commit");
+    let commit = support::request_json(
+        &server,
+        "POST",
+        &format!("{JOBS}/{job_id}/rollback"),
+        &json!({ "stage": "commit", "engine_token": token }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        commit.status,
+        500,
+        "staged commit rejection must be forwarded: {}",
+        commit.body_text()
+    );
+    assert_eq!(
+        commit.json()["error"],
+        json!("commit_rejected"),
+        "{}",
+        commit.body_text()
+    );
+    let after_failure_model: Value = serde_json::from_slice(
+        &fs::read(state.path().join("model.json")).expect("model after failure"),
+    )
+    .expect("model json");
+    assert_eq!(
+        after_failure_model, merged_model,
+        "failed staged rollback must restore the merged model; got {after_failure_model}"
+    );
+    assert_eq!(
+        fs::read(state.path().join("calibration/apply-plan.json")).expect("artifact after failure"),
+        merged_artifact,
+        "failed staged rollback must restore the merged calibration artifact byte-for-byte"
+    );
+    assert!(
+        snapshot_dir.join("record.json").exists(),
+        "failed staged commit must keep the snapshot so a fresh prepare can retry"
+    );
+    let job_after_failure = get_job(&server, &job_id).await;
+    assert_eq!(
+        job_after_failure["job"]["apply_state"],
+        json!("not_applied"),
+        "{job_after_failure}"
+    );
+    assert_eq!(
+        job_after_failure["job"]["applied"],
+        json!(false),
+        "{job_after_failure}"
+    );
+
+    // 已消费的 token 不能复用；重新 prepare 后 commit 成功。
+    let replay = support::request_json(
+        &server,
+        "POST",
+        &format!("{JOBS}/{job_id}/rollback"),
+        &json!({ "stage": "commit", "engine_token": token }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        replay.status,
+        409,
+        "consumed token replay: {}",
+        replay.body_text()
+    );
+    assert_eq!(
+        replay.json()["error"]["code"],
+        json!("engine_token_invalid"),
+        "{}",
+        replay.body_text()
+    );
+
+    let prepare2 = support::request_json(
+        &server,
+        "POST",
+        &format!("{JOBS}/{job_id}/rollback"),
+        &json!({ "stage": "prepare" }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        prepare2.status,
+        200,
+        "fresh prepare failed: {}",
+        prepare2.body_text()
+    );
+    let token2 = prepare2.json()["engine_token"]
+        .as_str()
+        .expect("engine_token")
+        .to_string();
+    let commit2 = support::request_json(
+        &server,
+        "POST",
+        &format!("{JOBS}/{job_id}/rollback"),
+        &json!({ "stage": "commit", "engine_token": token2 }).to_string(),
+    )
+    .await;
+    assert_eq!(
+        commit2.status,
+        200,
+        "retry commit failed: {}",
+        commit2.body_text()
+    );
+    let commit2_body = commit2.json();
+    assert_eq!(commit2_body["rolled_back"], json!(true), "{commit2_body}");
+    assert_eq!(commit2_body["restored_version"], json!(7), "{commit2_body}");
+    assert_eq!(
+        fs::read(state.path().join("model.json")).expect("restored model"),
+        seeded,
+        "retry must restore the pre-merged model bytes"
+    );
+    assert!(
+        !state.path().join("calibration/apply-plan.json").exists(),
+        "retry must remove the merged artifact that did not exist before merged apply"
+    );
+    assert!(
+        !snapshot_dir.exists(),
+        "successful retry must consume the snapshot"
+    );
+    let job_after_retry = get_job(&server, &job_id).await;
+    assert_eq!(
+        job_after_retry["job"]["apply_state"],
+        json!("rolled_back"),
+        "{job_after_retry}"
+    );
+    assert_eq!(
+        job_after_retry["job"]["applied"],
+        json!(false),
+        "{job_after_retry}"
+    );
+}
