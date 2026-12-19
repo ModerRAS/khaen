@@ -1106,6 +1106,123 @@ test('a prepare receipt is never treated as an applied plan', async () => {
   assert.equal(state.solve.applyFailureMode, 'raw')
 })
 
+/* ------------------------------------------- T454：合并已应用后 raw 失败不得抹掉回执/回滚 */
+
+test('T454: raw apply failure after a merged apply keeps the merged receipt, applied state and rollback', async () => {
+  const state = createInitialCalibV3State()
+  selectSolve(state)
+  state.solve.phase = 'succeeded'
+  state.solve.job = solveJob({ status: 'succeeded', step: null, progress: 1 })
+  state.solve.summary = solveSummary()
+  const merged = mergedReceipt()
+  let rawCalls = 0
+  let rollbackCalls = 0
+  const actual = '9'.repeat(64)
+  const rawError = new ApiError({
+    status: 409,
+    code: 'E_SOLVE_PLAN_MISMATCH',
+    message: 'plan sha256 mismatch: expected ' + PLAN_SHA + ', actual ' + actual,
+    details: { step: 'plan_sha256', expected_sha256: PLAN_SHA, actual_sha256: actual }
+  })
+  const { controller } = makeController(state, {
+    applyMergedSolve: async () => merged,
+    applyJob: async () => {
+      rawCalls += 1
+      throw rawError
+    },
+    getSolveJob: async () => solveDetail(solveJob({ status: 'succeeded', step: null, progress: 1 }), { solve: solveSummary() }),
+    rollbackJob: async (jobId) => {
+      rollbackCalls += 1
+      return {
+        kind: 'rolled_back',
+        stage: 'commit',
+        rolled_back: true,
+        job_id: jobId,
+        restored_version: 3,
+        applied_version: 4,
+        graph_id: merged.graph_id,
+        sha256: null,
+        readback: { version: 3 },
+        rolled_back_at: '2026-12-19T02:10:00Z',
+        job: null,
+        reasons: {}
+      }
+    }
+  })
+  const first = await controller.applySolve()
+  assert.ok(first.ok, '前置：合并应用成功')
+  const mergedBefore = state.solve.mergedReceipt
+  const receiptBefore = state.solve.applyReceipt
+  const appliedAtBefore = state.solve.appliedAt
+  assert.equal(state.solve.applied, true)
+  assert.equal(state.solve.job?.apply_state, null, '合并 apply 不回写 job.apply_state')
+
+  const raw = await controller.applyRawSolve()
+  assert.equal(raw.ok, false)
+  assert.equal(rawCalls, 1)
+  assert.equal(state.solve.applyFailureMode, 'raw')
+  assert.equal(state.solve.applyFailure?.code, 'E_SOLVE_PLAN_MISMATCH')
+  assert.equal(state.solve.applyFailure?.details?.step, 'plan_sha256')
+  assert.equal(state.solve.mergedReceipt, mergedBefore, 'T454：raw 失败不得清掉仍在生效的合并回执')
+  assert.equal(state.solve.applyReceipt, receiptBefore, 'T454：raw 失败不得丢失原合并应用回执')
+  assert.equal(state.solve.applied, true, 'T454：raw 失败后仍为已应用（模型未被覆盖/回退）')
+  assert.equal(state.solve.appliedAt, appliedAtBefore)
+  assert.equal(solveIsApplied(state.solve), true, 'T454：回滚入口的条件必须保持为真')
+
+  const rolled = await controller.rollbackSolve()
+  assert.ok(rolled.ok, 'T454：raw 失败后用户仍能回滚上一次合并应用')
+  assert.equal(rollbackCalls, 1)
+  assert.equal(state.solve.applied, false)
+  assert.equal(state.solve.mergedReceipt, null)
+  assert.equal(state.solve.applyReceipt, null)
+  assert.notEqual(state.solve.rollbackReceipt, null)
+})
+
+test('T454: raw apply success after a merged apply replaces the merged receipt with the raw one', async () => {
+  const state = createInitialCalibV3State()
+  selectSolve(state)
+  state.solve.phase = 'succeeded'
+  state.solve.job = solveJob({ status: 'succeeded', step: null, progress: 1 })
+  state.solve.summary = solveSummary()
+  let rawCalls = 0
+  const { controller } = makeController(state, {
+    applyMergedSolve: async () => mergedReceipt(),
+    applyJob: async (jobId) => {
+      rawCalls += 1
+      return {
+        kind: 'applied',
+        stage: 'single',
+        applied: true,
+        job_id: jobId,
+        applied_version: 5,
+        previous_version: 4,
+        graph_id: GRAPH_ID,
+        sha256: PLAN_SHA,
+        snapshot: null,
+        ack: null,
+        readback: { version: 5 },
+        applied_at: '2026-12-19T02:12:00Z',
+        job: null,
+        reasons: {}
+      }
+    },
+    getSolveJob: async () => solveDetail(solveJob({ status: 'succeeded', step: null, progress: 1 }), { solve: solveSummary() })
+  })
+  const first = await controller.applySolve()
+  assert.ok(first.ok)
+  assert.notEqual(state.solve.mergedReceipt, null)
+
+  const raw = await controller.applyRawSolve()
+  assert.ok(raw.ok)
+  assert.equal(rawCalls, 1)
+  assert.equal(state.solve.mergedReceipt, null, 'T454：raw 成功后旧的合并回执必须消失')
+  assert.equal(state.solve.applyReceipt?.stage, 'single')
+  assert.equal(state.solve.applyReceipt?.applied_version, 5)
+  assert.equal(state.solve.appliedAt, '2026-12-19T02:12:00Z')
+  assert.equal(state.solve.applyFailure, null)
+  assert.equal(state.solve.applyFailureMode, null)
+})
+
 /* ------------------------------------------------------------ 第 4 步回滚 */
 
 /** 已应用状态（apply 之后）：solveIsApplied 为 true。 */

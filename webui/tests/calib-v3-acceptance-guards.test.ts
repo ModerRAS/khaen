@@ -217,3 +217,14 @@ test('第 4 步：重新应用/回滚后旧 apply/rollback 回执与旧回滚失
   assert.ok(rollback.includes('state.solve.mergedReceipt = null'), 'rollbackSolve 成功后必须清掉旧 mergedReceipt（不能同时显示已应用旧回执与已回滚）')
   assert.ok(rollback.indexOf('state.solve.mergedReceipt = null') < rollback.indexOf('return { ok: true, value: receipt }'), '清 mergedReceipt 必须在回滚成功返回前')
 })
+
+test('第 4 步：raw apply 失败不得抹掉仍在生效的合并应用（T454）', () => {
+  const store = read('src/stores/calibV3.ts')
+  const rawApply = store.slice(store.indexOf('async function applyRawSolve('), store.indexOf('async function rollbackSolve('))
+  const requestAt = rawApply.indexOf('await deps.api.applyJob(job.id)')
+  const clearMergedAt = rawApply.indexOf('state.solve.mergedReceipt = null')
+  assert.ok(requestAt >= 0, 'raw apply 必须调用 deps.api.applyJob')
+  assert.ok(clearMergedAt > requestAt, 'T454：mergedReceipt 只能在 raw apply 成功拿到回执后清，请求前/失败路径不得清')
+  assert.ok(!rawApply.includes('state.solve.applied = false'), 'T454：raw 失败不得把仍生效的合并应用写成未应用（否则回滚入口被误关）')
+  assert.ok(rawApply.includes('state.solve.applied = true'), 'raw apply 成功仍必须标为已应用')
+})

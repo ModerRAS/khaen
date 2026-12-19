@@ -1504,11 +1504,14 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     state.solve.rollbackFailure = null
     state.solve.applyFailure = null
     state.solve.applyFailureMode = null
-    state.solve.mergedReceipt = null
+    // T454：不要在请求前清 mergedReceipt/applied —— 合并已应用时 raw 是排障覆盖入口，
+    // 若 raw 失败，上一轮合并应用仍在生效，必须保留其回执与回滚入口；只有 raw 成功才替换。
     try {
       const outcome = await deps.api.applyJob(job.id)
       const receipt = receiptFromOutcome(outcome)
       state.solve.applyReceipt = receipt
+      // T454：raw 成功才作废旧的合并回执（raw 的 identity 路由已经覆盖了合并结果）。
+      state.solve.mergedReceipt = null
       state.solve.applied = true
       state.solve.appliedAt = receipt.applied_at
       await refreshSolveJob()
@@ -1524,7 +1527,8 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
           details: null
         }
       state.solve.applyFailureMode = 'raw'
-      state.solve.applied = false
+      // T454：失败不伪造「未应用」。raw 守卫保证此时不可能有 raw-applied job；
+      // 但合并应用可能仍然生效（且没有 raw apply 记录），保留原 applied/appliedAt/回执，回滚入口才不会被误关。
       await refreshSolveJob()
       return failure(error)
     } finally {
