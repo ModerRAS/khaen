@@ -845,7 +845,8 @@ async function refreshSolve(): Promise<void> {
 /** 面板里的「重新读取」：失败时弹出 daemon 原文（面板里同时保留 code/message）。 */
 async function reloadCompare(): Promise<void> {
   const result = await calibV3Controller.loadCompare()
-  if (!result.ok) ElMessage.error(errorLine(result.error))
+  // T458：已被更新选择取代的旧对比读取不弹错误（新请求的结果/错误由它自己落地）。
+  if (!result.ok && result.error.code !== 'compare_superseded') ElMessage.error(errorLine(result.error))
 }
 
 /** 切换对比组：先清旧响应再读，绝不把上一个组的曲线留成"当前组"。 */

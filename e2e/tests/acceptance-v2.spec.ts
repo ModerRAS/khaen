@@ -561,6 +561,88 @@ test('[accept-calib-poll-retry] 求解轮询首次读取 503 后自动恢复，�
 })
 
 /**
+ * T458：对比读取并发顺序 —— 初始组 all 的响应被闸门扣住，用户切到 sub 并先拿到 sub 数据后，
+ * 才放行旧 all 响应。旧响应不得覆盖当前 sub 的对比，也不得让页面出现 error。
+ */
+test('[accept-calib-compare-race] 快速切换对比组时旧组慢响应不得覆盖新组', async ({ page }) => {
+  test.setTimeout(180_000)
+  const capture: ConsoleCapture = { js: [], network: [] }
+  attachConsole(page, capture)
+  await login(page)
+  const mock = await openCalibrationWithMock(page)
+  const comparePayload = (group: string): string => JSON.stringify({
+    ok: true,
+    schema: 'khaen-calibration-compare/v1',
+    project: 'default',
+    group,
+    layout: '4.1.2',
+    channels: [0, 1],
+    available: false,
+    summary: { measured: null, target: null, predicted: null },
+    curves: { measured: null, target: null, predicted: null },
+    reasons: { measured: 'measurement_missing' },
+    reason_details: {},
+    notes: ['compare-group:' + group]
+  })
+  let releaseAll!: () => void
+  const allGate = new Promise<void>((resolve) => {
+    releaseAll = resolve
+  })
+  let noteAllSeen!: () => void
+  const allSeen = new Promise<void>((resolve) => {
+    noteAllSeen = resolve
+  })
+  const hits: string[] = []
+  const compareHandler = async (route: import('@playwright/test').Route): Promise<void> => {
+    const url = new URL(route.request().url())
+    const group = url.searchParams.get('group') ?? 'all'
+    hits.push(group)
+    if (group === 'all') {
+      noteAllSeen()
+      await allGate
+      await route.fulfill({ status: 200, contentType: 'application/json', body: comparePayload('all') })
+      return
+    }
+    if (group === 'sub') {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: comparePayload('sub') })
+      return
+    }
+    await route.fallback()
+  }
+  await page.route('**/api/calibration/compare**', compareHandler)
+  await page.locator('.c3-step[data-step="3"]').click()
+  await expect(page.locator('[data-testid=solve-panel]')).toBeVisible()
+  await page.locator('.c3-solve-group').selectOption('all')
+  const curveId = mock.state.curves[0]?.id as string
+  await page.locator('.c3-solve-curve').selectOption(curveId)
+  await expect(page.locator('.c3-solve')).toBeEnabled()
+  await page.locator('.c3-solve').click()
+  await expect(page.locator('.c3-solve-summary')).toBeVisible({ timeout: 60_000 })
+  const isCompare = (response: { url: () => string; request: () => { method: () => string } }): boolean =>
+    response.request().method() === 'GET' && response.url().includes('/api/calibration/compare')
+  const allResponse = page.waitForResponse((response) => isCompare(response) && response.url().includes('group=all'))
+  await page.locator('.c3-step[data-step="4"]').click()
+  await expect(page.locator('[data-testid=calib-compare-panel]')).toBeVisible()
+  await allSeen
+  const subResponse = page.waitForResponse((response) => isCompare(response) && response.url().includes('group=sub'))
+  await page.locator('[data-testid=compare-group]').selectOption('sub')
+  await subResponse
+  await expect(page.locator('[data-testid=compare-notes]')).toContainText('compare-group:sub')
+  // 现在才放行旧 all 的响应（此时 sub 已经是当前选择且数据已落地）。
+  releaseAll()
+  await allResponse
+  await page.waitForTimeout(300)
+  await expect(page.locator('[data-testid=compare-notes]'), 'T458：旧组 all 的慢响应不得覆盖当前 sub 的对比').toContainText('compare-group:sub')
+  await expect(page.locator('[data-testid=compare-notes]')).not.toContainText('compare-group:all')
+  await expect(page.locator('[data-testid=compare-error]'), 'T458：旧组响应到达后不得把页面打成错误态').toHaveCount(0)
+  await expect(page.locator('[data-testid=compare-group]'), 'T458：对比组下拉必须保持用户选择的 sub').toHaveValue('sub')
+  expect(hits.filter((group) => group === 'all')).toHaveLength(1)
+  expect(hits.filter((group) => group === 'sub')).toHaveLength(1)
+  await page.unroute('**/api/calibration/compare**', compareHandler)
+  expect(capture.js, 'T458 对比切组并发 JS 异常').toEqual([])
+})
+
+/**
  * 回归：显式**取消**默认勾上的「自动配平」后，必须回到旧的固定电平路径（level_dbfs，不带 target_spl_db）。
  *
  * 为什么留这条：默认闭环是 T380 的新默认，但旧路径不能被拆掉 —— 已经有电平预算/手动校准习惯的

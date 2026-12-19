@@ -826,6 +826,8 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   let pollingJobId: string | null = null
   let solveTimer: TimerHandle | null = null
   let solvePollingJobId: string | null = null
+  /** T458：对比读取的单调请求序号；只有最新一次请求可以写 state（切组/换工程/重读都作废旧在飞响应）。 */
+  let compareRequestSeq = 0
 
   function clearTimer(): void {
     if (timer !== null) {
@@ -1614,10 +1616,13 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   }
 
   function setCompareGroup(groupId: string): void {
+    // T458：换组即作废所有旧在飞读取，旧 loading 归新选择接管（下一次 loadCompare 会重新置 true）。
+    compareRequestSeq += 1
     state.compare.group = groupId
     state.compare.response = null
     state.compare.error = null
     state.compare.phase = 'idle'
+    state.compare.loading = false
   }
 
   /**
@@ -1627,12 +1632,20 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
    * code/message（页面原样展示），响应置 null（不拿上一次的旧数据冒充这一次）。
    */
   async function loadCompare(): Promise<CalibV3Result<CalibV3CompareResponse>> {
+    // T458：每次读取取新序号；成功/失败落地前都验seq。切组后旧组响应再回来既不能覆盖新组曲线，
+    // 也不能把新组的 ready 打成 error 或把 loading 关掉。旧请求返回 compare_superseded，由调用方静默丢弃。
+    const seq = ++compareRequestSeq
+    const superseded = (): CalibV3Result<CalibV3CompareResponse> => ({
+      ok: false,
+      error: localError('compare_superseded', 'a newer comparison request replaced this one')
+    })
     const group = resolveCompareGroup()
     if (group.length === 0) {
       const error = localError('no_group', 'no derived group is available, so there is nothing to compare')
       state.compare.phase = 'error'
       state.compare.error = error
       state.compare.response = null
+      state.compare.loading = false
       return { ok: false, error }
     }
     const project = normalizeProject(state.project)
@@ -1641,6 +1654,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
       state.compare.phase = 'error'
       state.compare.error = error
       state.compare.response = null
+      state.compare.loading = false
       return { ok: false, error }
     }
     state.compare.group = group
@@ -1649,16 +1663,18 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     state.compare.error = null
     try {
       const response = await deps.api.getCompare(project === null ? { group } : { project, group })
+      if (seq !== compareRequestSeq) return superseded()
       state.compare.response = response
       state.compare.phase = 'ready'
       return { ok: true, value: response }
     } catch (error) {
+      if (seq !== compareRequestSeq) return superseded()
       state.compare.response = null
       state.compare.error = classifyCalibrationError(error)
       state.compare.phase = 'error'
       return failure(error)
     } finally {
-      state.compare.loading = false
+      if (seq === compareRequestSeq) state.compare.loading = false
     }
   }
 

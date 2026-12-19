@@ -694,3 +694,117 @@ test('setCompareGroup clears the previous group response and loadCompare needs a
   assert.equal(state.compare.error?.code, 'no_group')
   assert.equal(state.compare.response, null)
 })
+
+/* ------------------------------------------------- T458：对比读取并发顺序 */
+
+function deferredCompare(): {
+  promise: Promise<CalibV3CompareResponse>
+  resolve: (value: CalibV3CompareResponse) => void
+  reject: (reason?: unknown) => void
+} {
+  let resolve!: (value: CalibV3CompareResponse) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<CalibV3CompareResponse>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+test('T458: a slow compare response for an older group cannot overwrite the newer group selection', async () => {
+  const state = compareState({ project: 'demo' })
+  state.solve.group = 'front'
+  const first = deferredCompare()
+  const second = deferredCompare()
+  const requested: string[] = []
+  const controller = createCalibV3Controller(state, {
+    api: compareApi(async (params) => {
+      requested.push(params.group)
+      return params.group === 'front' ? first.promise : second.promise
+    })
+  })
+  const firstLoad = controller.loadCompare()
+  assert.equal(state.compare.loading, true)
+  assert.equal(state.compare.phase, 'loading')
+  controller.setCompareGroup('sub')
+  assert.equal(state.compare.loading, false, 'T458：切组即作废旧请求，loading 必须由新选择接管')
+  const secondLoad = controller.loadCompare()
+  assert.equal(state.compare.loading, true)
+  second.resolve(parseCompareResponse(compareBody({ group: 'sub' })))
+  const fresh = await secondLoad
+  assert.equal(fresh.ok, true)
+  assert.equal(state.compare.response?.group, 'sub')
+  assert.equal(state.compare.phase, 'ready')
+  assert.equal(state.compare.loading, false)
+  first.resolve(parseCompareResponse(compareBody({ group: 'front', notes: ['stale front response'] })))
+  const stale = await firstLoad
+  assert.equal(stale.ok, false, 'T458：被更新选择取代的旧响应不能当成功回执')
+  assert.equal((stale as { ok: false; error: { code: string } }).error.code, 'compare_superseded')
+  assert.equal(state.compare.group, 'sub')
+  assert.equal(state.compare.response?.group, 'sub', 'T458：旧组响应后到不得覆盖当前组的对比')
+  assert.deepEqual(state.compare.response?.notes, ['read-only'])
+  assert.equal(state.compare.phase, 'ready')
+  assert.equal(state.compare.error, null)
+  assert.equal(state.compare.loading, false)
+  assert.deepEqual(requested, ['front', 'sub'])
+})
+
+test('T458: a slow failing compare read for an older group cannot wipe the newer group response', async () => {
+  const state = compareState({ project: 'demo' })
+  state.solve.group = 'front'
+  const first = deferredCompare()
+  const second = deferredCompare()
+  const controller = createCalibV3Controller(state, {
+    api: compareApi(async (params) => (params.group === 'front' ? first.promise : second.promise))
+  })
+  const firstLoad = controller.loadCompare()
+  controller.setCompareGroup('sub')
+  const secondLoad = controller.loadCompare()
+  second.resolve(parseCompareResponse(compareBody({ group: 'sub' })))
+  const fresh = await secondLoad
+  assert.equal(fresh.ok, true)
+  first.reject(new ApiError({ status: 503, code: 'E_COMPARE_UNAVAILABLE', message: 'temporary compare failure' }))
+  const stale = await firstLoad
+  assert.equal(stale.ok, false)
+  assert.equal((stale as { ok: false; error: { code: string } }).error.code, 'compare_superseded')
+  assert.equal(state.compare.response?.group, 'sub', 'T458：旧组失败不得清掉新组已拿到的曲线')
+  assert.equal(state.compare.error, null, 'T458：旧组失败不得把新组打成 error 态')
+  assert.equal(state.compare.phase, 'ready')
+  assert.equal(state.compare.loading, false)
+})
+
+test('T458: setCompareGroup invalidates an in-flight compare read and clears loading', async () => {
+  const state = compareState({ project: 'demo' })
+  state.solve.group = 'front'
+  const pending = deferredCompare()
+  const controller = createCalibV3Controller(state, { api: compareApi(async () => pending.promise) })
+  const load = controller.loadCompare()
+  assert.equal(state.compare.loading, true)
+  controller.setCompareGroup('sub')
+  assert.equal(state.compare.group, 'sub')
+  assert.equal(state.compare.loading, false, 'T458：切组后旧请求的 loading 必须立刻清掉')
+  assert.equal(state.compare.phase, 'idle')
+  pending.resolve(parseCompareResponse(compareBody({ group: 'front' })))
+  const stale = await load
+  assert.equal(stale.ok, false)
+  assert.equal((stale as { ok: false; error: { code: string } }).error.code, 'compare_superseded')
+  assert.equal(state.compare.response, null, 'T458：已被切组作废的旧响应不得落进新组')
+  assert.equal(state.compare.phase, 'idle')
+  assert.equal(state.compare.loading, false)
+})
+
+test('T458：对比读取带请求序号；旧成功/旧失败/切组作废都不得覆盖当前选择', () => {
+  const store = read('src/stores/calibV3.ts')
+  assert.ok(store.includes('let compareRequestSeq = 0'), 'controller 必须有单调递增的对比请求序号')
+  const load = store.slice(store.indexOf('async function loadCompare('), store.indexOf('function setStep('))
+  assert.ok(load.includes('const seq = ++compareRequestSeq'), 'loadCompare 开头必须取新的请求序号')
+  assert.ok(load.includes('if (seq !== compareRequestSeq)'), '响应/失败落地前必须比较请求序号')
+  assert.ok(load.includes('compare_superseded'), '旧请求必须返回 compare_superseded，不能伪装成功或 daemon 错误')
+  assert.ok(load.indexOf('if (seq !== compareRequestSeq)') < load.indexOf('state.compare.response = response'), '成功响应必须先验序号再写 state')
+  assert.ok(load.includes('if (seq === compareRequestSeq) state.compare.loading = false'), '只有当前请求可以结束 loading')
+  const setGroup = store.slice(store.indexOf('function setCompareGroup('), store.indexOf('async function loadCompare('))
+  assert.ok(setGroup.includes('compareRequestSeq += 1'), 'setCompareGroup 必须作废在飞请求')
+  assert.ok(setGroup.includes('state.compare.loading = false'), 'setCompareGroup 必须清 loading')
+  const view = read('src/views/CalibrationViewV2.vue')
+  assert.ok(view.includes("result.error.code !== 'compare_superseded'"), '视图不得把被取代的旧请求弹成错误')
+})
