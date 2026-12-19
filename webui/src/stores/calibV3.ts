@@ -759,11 +759,23 @@ export function buildSolveRequest(input: {
   return { ok: true, request: { kind: CALIB_V3_SOLVE_JOB_KIND, inputs } }
 }
 
-/** 方案是否已应用：只认 daemon 事实（apply 回执 / job.apply_state / solve.applied），不乐观推断。 */
+/**
+ * 方案是否已应用：只认 daemon 事实 / 成功回执，不乐观推断。
+ *
+ * T460：job.apply_state='rolled_back' 是 daemon 对 raw apply 的终态事实，必须压过之前成功留下的粘性
+ * state.solve.applied —— 否则别的客户端回滚、或 rollback 请求在 commit 后响应丢失时，页面会永久停在
+ * 「已应用」，apply 被本地 solve_already_applied 挡住。唯一例外：当前生效的是合并 apply
+ * （mergedReceipt !== null）—— 合并路径有意不回写 job.apply_state，从更早 raw apply 遗留的 rolled_back
+ * 不能清掉刚成功的合并应用；raw 成功 / 回滚成功 / 新一轮 apply 失败都会清掉 mergedReceipt。
+ */
 export function solveIsApplied(solve: CalibV3SolveState): boolean {
+  if (solve.mergedReceipt !== null) return true
+  if (solve.job !== null && (solve.job.apply_state === 'applied' || solve.job.apply_state === 'rolled_back')) {
+    return solve.job.apply_state === 'applied'
+  }
   if (solve.applied) return true
   if (solve.summary !== null && solve.summary.applied) return true
-  return solve.job !== null && solve.job.apply_state === 'applied'
+  return false
 }
 
 /** 第 4 步是否有可应用的方案（求解成功且 daemon 给了 plan 摘要）。 */
@@ -1273,9 +1285,18 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     state.solve.inputs = detail.extras.inputs_solve
     state.solve.summary = detail.extras.solve
     state.solve.applyErrorPersisted = detail.extras.apply_error
-    state.solve.applied = solveIsApplied(state.solve)
-    const appliedAt = job.apply?.applied_at ?? null
-    if (appliedAt !== null) state.solve.appliedAt = appliedAt
+    // T460：daemon 回读是 raw apply 的终态事实 —— rolled_back 时清掉本地粘性 applied / 旧时刻 / 旧 apply 回执，
+    // 让「已回滚」的 job 可以重新应用；mergedReceipt 非空（合并应用仍生效）时不走这条：合并路径
+    // 有意不回写 job.apply_state，更早 raw apply 遗留的 rolled_back 不能清掉刚成功的合并应用。
+    if (job.apply_state === 'rolled_back' && state.solve.mergedReceipt === null) {
+      state.solve.applied = false
+      state.solve.appliedAt = null
+      state.solve.applyReceipt = null
+    } else {
+      state.solve.applied = solveIsApplied(state.solve)
+      const appliedAt = job.apply?.applied_at ?? null
+      if (appliedAt !== null) state.solve.appliedAt = appliedAt
+    }
   }
 
   function stopSolvePolling(): void {

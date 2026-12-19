@@ -721,6 +721,69 @@ test('[accept-calib-curve-list-race] 切换工程时旧工程的慢曲线列表�
 })
 
 /**
+ * T460：daemon 回读的终态必须纠正本地粘性「已应用」——先 raw apply 成功，再让 GET job 返回
+ * apply_state=rolled_back（模拟另一客户端回滚 / rollback 响应丢失但 daemon 已提交）。点「刷新」后
+ * 必须收起回滚入口、撤掉旧 apply 回执、重新允许应用；再应用合并方案也必须成功保留回执。
+ */
+test('[accept-calib-apply-rolled-back] 刷新读到 rolled_back 后必须解除已应用并允许重新应用', async ({ page }) => {
+  test.setTimeout(180_000)
+  const capture: ConsoleCapture = { js: [], network: [] }
+  attachConsole(page, capture)
+  await login(page)
+  const mock = await openCalibrationWithMock(page)
+  await page.locator('.c3-step[data-step="3"]').click()
+  await expect(page.locator('[data-testid=solve-panel]')).toBeVisible()
+  await page.locator('.c3-solve-group').selectOption('all')
+  const curveId = mock.state.curves[0]?.id as string
+  await page.locator('.c3-solve-curve').selectOption(curveId)
+  await expect(page.locator('.c3-solve')).toBeEnabled()
+  await page.locator('.c3-solve').click()
+  await expect(page.locator('.c3-solve-summary')).toBeVisible({ timeout: 60_000 })
+  await page.locator('.c3-step[data-step="4"]').click()
+  await expect(page.locator('[data-testid=apply-panel]')).toBeVisible()
+  // 走旧 raw apply（唯一会写 job.apply_state 的路径），先得到真实的 applied 状态。
+  await page.locator('.c3-raw-apply summary').click()
+  await page.locator('.c3-apply-raw').click()
+  const rawConfirm = page.locator('.k-confirm__btn--ok').first()
+  await expect(rawConfirm, 'raw apply 必须二次确认').toBeVisible()
+  await rawConfirm.click()
+  await expect(page.locator('.c3-apply-receipt')).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('.c3-rollback')).toBeVisible()
+  await expect(page.locator('.c3-apply')).toBeDisabled()
+  // 取一份 daemon 当前的 job 详情，只改 apply 段为已回滚，其余字段原样，作为刷新回读。
+  const rawDetail = (await page.evaluate(async () => {
+    const response = await fetch('/api/calibration/jobs/job-acc-solve-1')
+    return await response.json()
+  })) as { job: { apply_state: string; applied?: boolean; apply?: { state?: string } }; solve?: { applied: boolean } }
+  expect(rawDetail.job.apply_state, '前置：raw apply 后 job.apply_state 必须是 applied').toBe('applied')
+  const rolled = JSON.parse(JSON.stringify(rawDetail)) as typeof rawDetail
+  rolled.job.apply_state = 'rolled_back'
+  rolled.job.applied = false
+  if (rolled.job.apply) rolled.job.apply.state = 'rolled_back'
+  if (rolled.solve) rolled.solve.applied = false
+  const rolledHandler = async (route: import('@playwright/test').Route): Promise<void> => {
+    if (route.request().method() === 'GET') {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(rolled) })
+      return
+    }
+    await route.fallback()
+  }
+  await page.route('**/api/calibration/jobs/job-acc-solve-1', rolledHandler)
+  await page.locator('.c3-apply-refresh').click()
+  await expect(page.locator('.c3-rollback'), 'T460：daemon 回读 rolled_back 后刷新必须收起回滚入口').toHaveCount(0)
+  await expect(page.locator('.c3-apply'), 'T460：daemon 已回滚后主按钮必须重新可点，不能被粘性 applied 挡住').toBeEnabled()
+  await expect(page.locator('.c3-apply-receipt'), 'T460：回滚后旧 raw apply 回执不得继续展示').toHaveCount(0)
+  // 回滚对账后重新应用（主路径走合并 apply）；回读仍是旧 rolled_back 记录，但合并回执必须保留为已应用。
+  const mergedResponse = page.waitForResponse((response) => response.request().method() === 'POST' && response.url().includes('/api/model/calibration'))
+  await page.locator('.c3-apply').click()
+  await mergedResponse
+  await expect(page.locator('[data-testid=calib-apply-merged-receipt]')).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('.c3-rollback'), 'T460：合并应用成功后回滚入口必须再次出现').toBeVisible()
+  await page.unroute('**/api/calibration/jobs/job-acc-solve-1', rolledHandler)
+  expect(capture.js, 'T460 回滚回读对账 JS 异常').toEqual([])
+})
+
+/**
  * 回归：显式**取消**默认勾上的「自动配平」后，必须回到旧的固定电平路径（level_dbfs，不带 target_spl_db）。
  *
  * 为什么留这条：默认闭环是 T380 的新默认，但旧路径不能被拆掉 —— 已经有电平预算/手动校准习惯的

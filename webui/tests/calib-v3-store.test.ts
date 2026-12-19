@@ -1585,3 +1585,135 @@ test('a prepare rollback receipt is never treated as rolled back', async () => {
   assert.equal(solveIsApplied(state.solve), true)
   assert.match(state.solve.rollbackFailure?.message ?? '', /not a commit receipt/)
 })
+
+
+/* ------------------------------------------- T460：daemon 回读对 applied 事实的纠正 */
+
+/** raw 已应用：job.apply_state=applied、summary.applied=true、本地 applied 与 raw 回执齐全。 */
+function rawAppliedState(): CalibV3State {
+  const state = appliedState()
+  state.solve.appliedAt = '2026-12-19T02:00:00Z'
+  state.solve.applyReceipt = {
+    stage: 'single',
+    applied_version: 2,
+    previous_version: 1,
+    graph_id: GRAPH_ID,
+    sha256: PLAN_SHA,
+    applied_at: '2026-12-19T02:00:00Z',
+    readback_version: 2
+  }
+  return state
+}
+
+/** daemon 回读：这条 raw apply 已被回滚（job.apply_state=rolled_back、summary.applied=false）。 */
+function rolledBackDetail(): CalibV3SolveJobDetail {
+  return solveDetail(solveJob({ status: 'succeeded', step: null, progress: 1, apply_state: 'rolled_back', applied_version: 2 }), {
+    solve: solveSummary({ applied: false })
+  })
+}
+
+test('T460: refreshing a raw-applied job that daemon reports rolled_back clears applied state and stale receipt', async () => {
+  const state = rawAppliedState()
+  const { controller } = makeController(state, { getSolveJob: async () => rolledBackDetail() })
+  const result = await controller.refreshSolveJob()
+  assert.equal(result.ok, true)
+  assert.equal(state.solve.job?.apply_state, 'rolled_back')
+  assert.equal(state.solve.applied, false, "T460：daemon 已回滚时本地 applied 不得靠粘性 flag 继续为真")
+  assert.equal(solveIsApplied(state.solve), false, "T460：solveIsApplied 必须跟随 daemon 的 rolled_back")
+  assert.equal(state.solve.appliedAt, null, "T460：回滚后旧应用时刻必须清掉")
+  assert.equal(state.solve.applyReceipt, null, "T460：回滚后旧 apply 回执不得继续展示")
+})
+
+test('T460: after daemon-side rollback is reconciled, the same job can be applied again and the merged result survives a stale rolled_back record', async () => {
+  const state = rawAppliedState()
+  const { controller } = makeController(state, {
+    applyMergedSolve: async () => mergedReceipt(),
+    getSolveJob: async () => rolledBackDetail()
+  })
+  assert.equal((await controller.refreshSolveJob()).ok, true)
+  assert.equal(solveIsApplied(state.solve), false)
+  const again = await controller.applySolve()
+  assert.equal(again.ok, true, "T460：daemon 已回滚后同一 job 必须可重新应用，而不能被本地粘性 applied 永久挡住")
+  assert.equal(state.solve.applied, true)
+  assert.equal(solveIsApplied(state.solve), true)
+  assert.notEqual(state.solve.mergedReceipt, null)
+  assert.notEqual(state.solve.applyReceipt, null)
+})
+
+test('T460: a merged apply is not cleared by a stale rolled_back job record from an earlier raw apply', async () => {
+  const state = createInitialCalibV3State()
+  selectSolve(state)
+  state.solve.phase = 'succeeded'
+  state.solve.job = solveJob({ status: 'succeeded', step: null, progress: 1, apply_state: 'rolled_back', applied_version: 2 })
+  state.solve.summary = solveSummary({ applied: false })
+  const { controller } = makeController(state, {
+    applyMergedSolve: async () => mergedReceipt(),
+    getSolveJob: async () => rolledBackDetail()
+  })
+  const applied = await controller.applySolve()
+  assert.equal(applied.ok, true)
+  assert.notEqual(state.solve.mergedReceipt, null, "T460：合并应用成功必须保留 mergedReceipt")
+  assert.equal(state.solve.applied, true, "T460：合并 apply 不回写 job.apply_state，旧的 rolled_back 记录不得清掉刚成功的合并应用")
+  assert.equal(solveIsApplied(state.solve), true)
+  assert.equal(state.solve.job?.apply_state, 'rolled_back')
+})
+
+test('T460: rollback failure reconciles to daemon rolled_back when the commit actually completed', async () => {
+  const state = rawAppliedState()
+  const { controller } = makeController(state, {
+    rollbackJob: async () => {
+      throw new ApiError({ status: 503, code: 'E_TEST_ROLLBACK_TIMEOUT', message: 'rollback response lost' })
+    },
+    getSolveJob: async () => rolledBackDetail()
+  })
+  const result = await controller.rollbackSolve()
+  assert.equal(result.ok, false)
+  assert.equal(state.solve.rollbackReceipt, null)
+  assert.equal(state.solve.rollbackFailure?.code, 'E_TEST_ROLLBACK_TIMEOUT', 'T460：回执失败原文仍原样保留')
+  assert.equal(state.solve.job?.apply_state, 'rolled_back')
+  assert.equal(state.solve.applied, false, "T460：回滚请求失败但 daemon 已回滚时，applied 必须被回读纠正")
+  assert.equal(solveIsApplied(state.solve), false)
+  assert.equal(state.solve.appliedAt, null)
+  assert.equal(state.solve.applyReceipt, null)
+})
+
+test('T460: rollback failure while daemon still reports applied keeps the raw receipt and applied state', async () => {
+  const state = rawAppliedState()
+  const { controller } = makeController(state, {
+    rollbackJob: async () => {
+      throw new ApiError({ status: 409, code: 'rollback_unavailable', message: 'rollback not committed' })
+    },
+    getSolveJob: async () => solveDetail(
+      solveJob({ status: 'succeeded', step: null, progress: 1, apply_state: 'applied', applied_version: 2 }),
+      { solve: solveSummary({ applied: true }) }
+    )
+  })
+  const result = await controller.rollbackSolve()
+  assert.equal(result.ok, false)
+  assert.equal(state.solve.applied, true, "T460：daemon 仍报 applied 时不得误清 applied")
+  assert.equal(solveIsApplied(state.solve), true)
+  assert.notEqual(state.solve.applyReceipt, null, "T460：仍生效时 raw 回执保留")
+  assert.equal(state.solve.appliedAt, '2026-12-19T02:00:00Z')
+})
+
+test('T460: merged apply stays applied across a failed rollback refresh carrying a stale rolled_back record', async () => {
+  const state = createInitialCalibV3State()
+  selectSolve(state)
+  state.solve.phase = 'succeeded'
+  state.solve.job = solveJob({ status: 'succeeded', step: null, progress: 1, apply_state: 'rolled_back', applied_version: 2 })
+  state.solve.summary = solveSummary({ applied: false })
+  const { controller } = makeController(state, {
+    applyMergedSolve: async () => mergedReceipt(),
+    rollbackJob: async () => {
+      throw new ApiError({ status: 503, code: 'E_TEST_ROLLBACK_TIMEOUT', message: 'rollback response lost' })
+    },
+    getSolveJob: async () => rolledBackDetail()
+  })
+  assert.equal((await controller.applySolve()).ok, true)
+  const rolled = await controller.rollbackSolve()
+  assert.equal(rolled.ok, false)
+  assert.equal(state.solve.applied, true, "T460：合并应用仍在生效（mergedReceipt 未作废），失败的 rollback 回读不得清掉它")
+  assert.equal(solveIsApplied(state.solve), true)
+  assert.notEqual(state.solve.mergedReceipt, null)
+  assert.equal(state.solve.rollbackFailure?.code, 'E_TEST_ROLLBACK_TIMEOUT')
+})
