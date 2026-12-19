@@ -30,7 +30,9 @@ export interface CalibMockOptions {
   /** 求解 job 的终态（默认 succeeded）。 */
   solveOutcome?: JobOutcome
   /** apply 的响应：applied（默认）/ mismatch（409 calibration_fingerprint_mismatch）/ failure（500）。 */
- applyOutcome?: 'applied' | 'mismatch' | 'failure'
+  applyOutcome?: 'applied' | 'mismatch' | 'failure'
+  /** 仅旧 raw apply（/jobs/{id}/apply）的响应；未指定时沿用 applyOutcome。用于「合并已应用后 raw 失败」场景。 */
+  rawApplyOutcome?: 'applied' | 'mismatch' | 'failure'
   /** rollback 的响应：rolled_back（默认）/ failure（409）。 */
   rollbackOutcome?: 'rolled_back' | 'failure'
   /** 曲线保存时 daemon 是否拒绝（E_TARGET_CURVE_INVALID）。 */
@@ -58,7 +60,10 @@ export interface CalibMock {
     measurePolls: number
     solvePolls: number
     solvedCurveId: string
+    /** 运行态当前是否已应用（merged/raw 成功都会置 true；rollback 置 false）。 */
     applied: boolean
+    /** T455：仅旧 raw apply 的 job 事实；merged apply 不回写 job.apply_state（daemon 事实）。 */
+    rawApplied: boolean
     appliedVersion: number
     curves: Array<Record<string, unknown>>
   }
@@ -321,6 +326,7 @@ export async function installCalibV3Mock(page: Page, options: CalibMockOptions =
     solvePolls: 0,
     solvedCurveId: FLAT_CURVE_ID,
     applied: false,
+    rawApplied: false,
     appliedVersion: 6,
     curves: [curveSummary({})]
   }
@@ -432,18 +438,20 @@ export async function installCalibV3Mock(page: Page, options: CalibMockOptions =
       return
     }
     if (rest.length === 3 && rest[0] === 'jobs' && rest[2] === 'apply' && method === 'POST') {
-      if (options.applyOutcome === 'mismatch') {
+      const rawOutcome = options.rawApplyOutcome ?? options.applyOutcome
+      if (rawOutcome === 'mismatch') {
         await fail(409, 'E_SOLVE_PLAN_MISMATCH', 'plan on disk does not match the solved plan', {
           expected_sha256: SOLVE_PLAN_SHA,
           actual_sha256: hex64('tampered-plan')
         })
         return
       }
-      if (options.applyOutcome === 'failure') {
+      if (rawOutcome === 'failure') {
         await fail(500, 'E_CONTROL_UNAVAILABLE', 'control plane is not available on this host')
         return
       }
       state.applied = true
+      state.rawApplied = true
       state.appliedVersion = 7
       await json(200, {
         ok: true,
@@ -468,6 +476,7 @@ export async function installCalibV3Mock(page: Page, options: CalibMockOptions =
         return
       }
       state.applied = false
+      state.rawApplied = false
       await json(200, {
         ok: true,
         rolled_back: true,
@@ -579,7 +588,9 @@ export async function installCalibV3Mock(page: Page, options: CalibMockOptions =
           return
         }
         const solve = solveSummary()
-        if (state.applied) solve.applied = true
+        // T455：只有 raw apply 才写 job.apply_state / summary.applied（与 daemon 的 apply_committed 一致）；
+        // merged apply 只改运行态，不能把排障入口 raw apply 判成「已直接应用」而禁用。
+        if (state.rawApplied) solve.applied = true
         await json(200, jobDetail({
           id, kind: 'calibration_solve', status: 'succeeded', progress: 1, step: null,
           steps: [
@@ -587,8 +598,8 @@ export async function installCalibV3Mock(page: Page, options: CalibMockOptions =
             { name: 'fit', status: 'succeeded', started_at: null, finished_at: null, sha256: null, detail: null }
           ],
           artifacts: [SOLUTION_ARTIFACT],
-          applyState: state.applied ? 'applied' : 'not_applied',
-          appliedVersion: state.applied ? state.appliedVersion : null,
+          applyState: state.rawApplied ? 'applied' : 'not_applied',
+          appliedVersion: state.rawApplied ? state.appliedVersion : null,
           extras: { ...extrasRunning, solve }
         }))
         return

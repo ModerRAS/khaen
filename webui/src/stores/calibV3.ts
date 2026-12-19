@@ -1566,6 +1566,10 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
       state.solve.applyReceipt = null
       // T453：回滚成功即旧应用回执作废；不保留 mergedReceipt，否则页面同时显示「已应用」旧回执与「已回滚」。
       state.solve.mergedReceipt = null
+      // T455：回滚成功也表示那一轮应用（含其中的 raw 失败尝试）已结束；旧 applyFailure 不能与新回滚回执同屏。
+      state.solve.applyFailure = null
+      state.solve.applyFailureMode = null
+      state.solve.applyErrorPersisted = null
       await refreshSolveJob()
       return { ok: true, value: receipt }
     } catch (error) {

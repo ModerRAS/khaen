@@ -297,7 +297,8 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
   const capture: ConsoleCapture = { js: [], network: [] }
   attachConsole(page, capture)
   await login(page)
-  const mock = await openCalibrationWithMock(page)
+  // T454/T455：合并 apply 仍正常；只让旧 raw apply（排障入口）失败，验证失败不抹掉已生效的合并回执。
+  const mock = await openCalibrationWithMock(page, { rawApplyOutcome: 'mismatch' })
 
   // ---------- 第 1 步：测量（只录） ----------
   await expect(page.locator('.c3-steps .c3-step')).toHaveCount(4)
@@ -411,27 +412,49 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
   await expect(page.locator('[data-testid="compare-error"]')).toHaveCount(0)
   await expect(page.locator('.c3-apply-plan')).toContainText(SOLVE_PLAN_SHA)
   await expect(page.locator('.c3-apply')).toBeEnabled()
- await page.locator('.c3-apply').click()
- await expect(page.locator('.c3-apply-receipt')).toBeVisible({ timeout: 30_000 })
- await expect(page.locator('.c3-apply-receipt')).toContainText('7')
- await expect(page.locator('.c3-apply-receipt')).toContainText('graph-acc-1')
- // 应用后按钮不得再可点（不许重复应用）
- await expect(page.locator('.c3-apply')).toBeDisabled()
+  await page.locator('.c3-apply').click()
+  await expect(page.locator('.c3-apply-receipt')).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('.c3-apply-receipt')).toContainText('7')
+  await expect(page.locator('.c3-apply-receipt')).toContainText('graph-acc-1')
+  // 应用后按钮不得再可点（不许重复应用）
+  await expect(page.locator('.c3-apply')).toBeDisabled()
   // T401：主按钮走合并 apply（POST /api/model/calibration，body 恰一个 job），不再走旧 raw apply。
   const mergedApply = mock.callsTo('/api/model/calibration').find((call) => call.method === 'POST')
   expect(mergedApply, '应用主按钮应 POST /api/model/calibration').toBeTruthy()
   expect(JSON.parse(mergedApply?.body ?? '{}')).toEqual({ job: 'job-acc-solve-1' })
   expect(mock.calls.filter((call) => call.method === 'POST' && call.path.endsWith('/apply')), '主路径不应再调用旧 raw apply').toHaveLength(0)
 
- // ---------- 第 4 步：回滚（应用后觉得不对要能退回） ----------
- await expect(page.locator('.c3-rollback'), '应用后必须提供回滚入口').toBeVisible()
- await page.locator('.c3-rollback').click()
+  // T454：合并已应用后，排障入口 raw apply 失败 —— 页面必须原样显示 daemon 的 code/message，
+  // 且上一轮合并回执与回滚入口仍在（raw 失败并没有覆盖/回退正在生效的合并方案）。
+  await page.locator('.c3-raw-apply summary').click()
+  await page.locator('.c3-apply-raw').click()
+  const rawConfirm = page.locator('.k-confirm__btn--ok').first()
+  await expect(rawConfirm, '点 raw apply 必须弹出二次确认').toBeVisible()
+  await expect(page.locator('.k-confirm'), 'raw 确认必须说明 identity 路由覆盖与低音管理丢失').toContainText('identity')
+  await expect(page.locator('.k-confirm')).toContainText('低音管理丢失')
+  expect(mock.calls.filter((call) => call.method === 'POST' && call.path.endsWith('/apply')), '未确认前不得发 raw apply').toHaveLength(0)
+  await rawConfirm.click()
+  await expect(page.locator('.c3-apply-error'), 'raw 失败必须显示 daemon 原始错误').toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('.c3-apply-error')).toContainText('E_SOLVE_PLAN_MISMATCH')
+  await expect(page.locator('.c3-apply-error')).toContainText('plan on disk does not match the solved plan')
+  await expect(page.locator('.c3-apply-error')).toContainText('actual_sha256')
+  await expect(page.locator('.c3-apply-receipt'), 'T454：raw 失败后上一轮合并回执必须仍在').toContainText('graph-acc-1')
+  await expect(page.locator('.c3-rollback'), 'T454：raw 失败后仍必须能回滚上一轮合并应用').toBeVisible()
+  await expect(page.locator('.c3-rollback')).toBeEnabled()
+  await expect(page.locator('.c3-apply'), '合并方案仍生效，主按钮不得重新变成可应用').toBeDisabled()
+  const rawFailed = mock.callsTo('/api/calibration/jobs/job-acc-solve-1/apply').filter((call) => call.method === 'POST')
+  expect(rawFailed, '确认后只发一次旧 raw apply').toHaveLength(1)
+  expect(JSON.parse(rawFailed[0]?.body ?? '{}')).toEqual({})
+
+  // ---------- 第 4 步：回滚（应用后觉得不对要能退回） ----------
+  await expect(page.locator('.c3-rollback'), '应用后必须提供回滚入口').toBeVisible()
+  await page.locator('.c3-rollback').click()
   // T401：回滚会换方案/版本，必须先过二次确认；未确认前不得发 rollback 请求。
   const rollbackConfirm = page.locator('.k-confirm__btn--ok').first()
   await expect(rollbackConfirm, '点回滚应弹出确认框').toBeVisible()
   expect(mock.calls.filter((call) => call.method === 'POST' && call.path.endsWith('/rollback')), '确认前不应发 rollback 请求').toHaveLength(0)
   await rollbackConfirm.click()
- await expect(page.locator('.c3-rollback-receipt'), '回滚成功应显示 daemon 回执').toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('.c3-rollback-receipt'), '回滚成功应显示 daemon 回执').toBeVisible({ timeout: 30_000 })
   await expect(page.locator('.c3-rollback-receipt')).toContainText('6')
   const rollbackCall = mock.calls.find((call) => call.path.endsWith('/rollback'))
   expect(rollbackCall?.method, '回滚应 POST /jobs/{id}/rollback').toBe('POST')
@@ -440,6 +463,7 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
   await expect(page.locator('.c3-apply')).toBeEnabled()
   // T453：回滚成功即旧应用回执作废 —— 不能同时显示「已应用」的旧合并回执与「已回滚」新回执。
   await expect(page.locator('.c3-apply-receipt'), 'T453：回滚成功后上一轮「已应用」回执必须消失').toHaveCount(0)
+  await expect(page.locator('.c3-apply-error'), 'T455：回滚成功后上一轮 raw apply 失败提示必须消失').toHaveCount(0)
   // T453：再应用一次；上一轮「已回滚」回执必须清掉，不能挂在新「已应用」回执旁。
   await page.locator('.c3-apply').click()
   await expect(page.locator('.c3-apply-receipt')).toBeVisible({ timeout: 30_000 })

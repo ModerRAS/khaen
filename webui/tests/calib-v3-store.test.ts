@@ -1178,6 +1178,62 @@ test('T454: raw apply failure after a merged apply keeps the merged receipt, app
   assert.notEqual(state.solve.rollbackReceipt, null)
 })
 
+/** T455：合并已应用 → raw 失败留下 applyFailure → 回滚成功；旧 raw 失败必须随回滚清掉。 */
+function mergedAppliedThenRawFailed(): { state: CalibV3State; controller: ReturnType<typeof makeController>['controller'] } {
+  const state = createInitialCalibV3State()
+  selectSolve(state)
+  state.solve.phase = 'succeeded'
+  state.solve.job = solveJob({ status: 'succeeded', step: null, progress: 1 })
+  state.solve.summary = solveSummary()
+  const { controller } = makeController(state, {
+    applyMergedSolve: async () => mergedReceipt(),
+    applyJob: async () => {
+      throw new ApiError({
+        status: 409,
+        code: 'E_SOLVE_PLAN_MISMATCH',
+        message: 'plan on disk does not match the solved plan',
+        details: { expected_sha256: PLAN_SHA, actual_sha256: '9'.repeat(64) }
+      })
+    },
+    getSolveJob: async () => solveDetail(solveJob({ status: 'succeeded', step: null, progress: 1 }), { solve: solveSummary() }),
+    rollbackJob: async (jobId) => ({
+      kind: 'rolled_back',
+      stage: 'commit',
+      rolled_back: true,
+      job_id: jobId,
+      restored_version: 3,
+      applied_version: 4,
+      graph_id: GRAPH_ID,
+      sha256: null,
+      readback: { version: 3 },
+      rolled_back_at: '2026-12-19T02:25:00Z',
+      job: null,
+      reasons: {}
+    })
+  })
+  return { state, controller }
+}
+
+test('T455: rollback success after a failed raw apply clears the old raw applyFailure', async () => {
+  const { state, controller } = mergedAppliedThenRawFailed()
+  const first = await controller.applySolve()
+  assert.ok(first.ok)
+  const raw = await controller.applyRawSolve()
+  assert.equal(raw.ok, false)
+  assert.equal(state.solve.applyFailureMode, 'raw', '前置：raw 失败提示已出现')
+  assert.equal(state.solve.applyFailure?.code, 'E_SOLVE_PLAN_MISMATCH')
+
+  const rolled = await controller.rollbackSolve()
+  assert.ok(rolled.ok, 'raw 失败后仍可回滚前一轮合并应用')
+  assert.notEqual(state.solve.rollbackReceipt, null)
+  assert.equal(state.solve.applyFailure, null, 'T455：回滚成功必须清掉旧 raw applyFailure')
+  assert.equal(state.solve.applyFailureMode, null, 'T455：回滚成功必须清掉旧 applyFailureMode')
+  assert.equal(state.solve.applyErrorPersisted, null, 'T455：回滚成功必须清掉旧持久 apply 错误')
+  assert.equal(state.solve.mergedReceipt, null)
+  assert.equal(state.solve.applyReceipt, null)
+  assert.equal(state.solve.applied, false)
+})
+
 test('T454: raw apply success after a merged apply replaces the merged receipt with the raw one', async () => {
   const state = createInitialCalibV3State()
   selectSolve(state)
