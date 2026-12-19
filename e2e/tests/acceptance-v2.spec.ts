@@ -643,6 +643,84 @@ test('[accept-calib-compare-race] 快速切换对比组时旧组慢响应不得�
 })
 
 /**
+ * T459：目标曲线列表并发顺序 —— 连续把工程从 project-a 改到 project-b；a 的列表响应被闸门扣住，
+ * b 先返回并显示。此后放行旧 a 响应，列表必须仍显示 b 工程的曲线，不能被旧响应改回去，也不能出现错误。
+ */
+test('[accept-calib-curve-list-race] 切换工程时旧工程的慢曲线列表不得覆盖新工程', async ({ page }) => {
+  test.setTimeout(180_000)
+  const capture: ConsoleCapture = { js: [], network: [] }
+  attachConsole(page, capture)
+  await login(page)
+  const mock = await openCalibrationWithMock(page)
+  const baseCurve = mock.state.curves[0]
+  expect(baseCurve, '契约 mock 必须提供至少一条目标曲线摘要').toBeTruthy()
+  const curveListPayload = (project: string, name: string, id: string): string => JSON.stringify({
+    schema: 'khaen-calibration-target-curves/v1',
+    project,
+    total: 1,
+    limit: 20,
+    offset: 0,
+    curves: [{ ...baseCurve, id, sha256: id, name, group: 'all' }],
+    reasons: {}
+  })
+  let releaseA!: () => void
+  const gateA = new Promise<void>((resolve) => {
+    releaseA = resolve
+  })
+  let noteASeen!: () => void
+  const seenA = new Promise<void>((resolve) => {
+    noteASeen = resolve
+  })
+  let noteBSeen!: () => void
+  const seenB = new Promise<void>((resolve) => {
+    noteBSeen = resolve
+  })
+  const hits: string[] = []
+  const curveListHandler = async (route: import('@playwright/test').Route): Promise<void> => {
+    const request = route.request()
+    const url = new URL(request.url())
+    if (request.method() !== 'GET' || !url.pathname.endsWith('/api/calibration/target-curves')) {
+      await route.fallback()
+      return
+    }
+    const project = url.searchParams.get('project') ?? ''
+    hits.push(project)
+    if (project === 'project-a') {
+      noteASeen()
+      await gateA
+      await route.fulfill({ status: 200, contentType: 'application/json', body: curveListPayload('project-a', 'A工程目标曲线', 'a'.repeat(64)) })
+      return
+    }
+    if (project === 'project-b') {
+      noteBSeen()
+      await route.fulfill({ status: 200, contentType: 'application/json', body: curveListPayload('project-b', 'B工程目标曲线', 'b'.repeat(64)) })
+      return
+    }
+    await route.fallback()
+  }
+  await page.route('**/api/calibration/target-curves**', curveListHandler)
+  const projectInput = page.locator('.c3-project')
+  await projectInput.fill('project-a')
+  await projectInput.blur()
+  await seenA
+  await projectInput.fill('project-b')
+  await projectInput.blur()
+  await seenB
+  await page.locator('.c3-step[data-step="2"]').click()
+  await expect(page.locator('.c3-curve-table'), 'T459：先落地的 project-b 列表必须显示').toContainText('B工程目标曲线')
+  // 此时 b 的列表已落地且是当前列表，才放行旧 a 的响应。
+  releaseA()
+  await page.waitForTimeout(400)
+  await expect(page.locator('.c3-curve-table'), 'T459：旧工程 project-a 的慢响应不得覆盖当前 project-b 的列表').toContainText('B工程目标曲线')
+  await expect(page.locator('.c3-curve-table')).not.toContainText('A工程目标曲线')
+  await expect(page.locator('[data-testid=curves-error]'), 'T459：被取代的旧列表响应不得把页面打成错误态').toHaveCount(0)
+  expect(hits.filter((project) => project === 'project-a')).toHaveLength(1)
+  expect(hits.filter((project) => project === 'project-b')).toHaveLength(1)
+  await page.unroute('**/api/calibration/target-curves**', curveListHandler)
+  expect(capture.js, 'T459 曲线列表并发 JS 异常').toEqual([])
+})
+
+/**
  * 回归：显式**取消**默认勾上的「自动配平」后，必须回到旧的固定电平路径（level_dbfs，不带 target_spl_db）。
  *
  * 为什么留这条：默认闭环是 T380 的新默认，但旧路径不能被拆掉 —— 已经有电平预算/手动校准习惯的

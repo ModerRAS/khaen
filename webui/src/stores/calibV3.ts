@@ -828,6 +828,10 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   let solvePollingJobId: string | null = null
   /** T458：对比读取的单调请求序号；只有最新一次请求可以写 state（切组/换工程/重读都作废旧在飞响应）。 */
   let compareRequestSeq = 0
+  /** T459：第 2 步列表/详情读取的单调请求序号；只有最新一次请求或更新的本地动作可以写 state。 */
+  let groupsRequestSeq = 0
+  let curvesRequestSeq = 0
+  let curveDetailRequestSeq = 0
 
   function clearTimer(): void {
     if (timer !== null) {
@@ -844,16 +848,23 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   }
 
   async function loadGroups(): Promise<CalibV3Result<CalibV3GroupsResponse>> {
+    const seq = ++groupsRequestSeq
     state.groupsPhase = 'loading'
     state.groupsError = null
     try {
       const response = await deps.api.getGroups()
+      if (seq !== groupsRequestSeq) {
+        return { ok: false, error: localError('groups_superseded', 'a newer derived-groups request replaced this one') }
+      }
       state.groups = response
       state.curve.group = chooseGroup(response)
       state.groupsPhase = response.source === 'unavailable' || response.groups.length === 0 ? 'unavailable' : 'ready'
       syncSolveSelection()
       return { ok: true, value: response }
     } catch (error) {
+      if (seq !== groupsRequestSeq) {
+        return { ok: false, error: localError('groups_superseded', 'a newer derived-groups request replaced this one') }
+      }
       state.groupsPhase = 'error'
       state.groupsError = classifyCalibrationError(error)
       return failure(error)
@@ -861,6 +872,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   }
 
   async function loadCurves(): Promise<CalibV3Result<CalibV3CurvesResponse>> {
+    const seq = ++curvesRequestSeq
     state.curvesPhase = 'loading'
     state.curvesError = null
     try {
@@ -869,11 +881,17 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
       const params: { project?: string; includeSuperseded?: boolean } = project === null ? {} : { project }
       if (state.curvesIncludeSuperseded) params.includeSuperseded = true
       const response = await deps.api.listCurves(params)
+      if (seq !== curvesRequestSeq) {
+        return { ok: false, error: localError('curves_superseded', 'a newer target-curve list request replaced this one') }
+      }
       state.curves = response
       state.curvesPhase = 'ready'
       syncSolveSelection()
       return { ok: true, value: response }
     } catch (error) {
+      if (seq !== curvesRequestSeq) {
+        return { ok: false, error: localError('curves_superseded', 'a newer target-curve list request replaced this one') }
+      }
       state.curvesPhase = 'error'
       state.curvesError = classifyCalibrationError(error)
       return failure(error)
@@ -903,20 +921,30 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   }
 
   async function loadCurve(id: string): Promise<CalibV3Result<CalibV3CurveDetail>> {
+    const seq = ++curveDetailRequestSeq
+    const project = normalizeProject(state.project)
     state.curve.error = null
     state.curve.rejection = null
     try {
-      const project = normalizeProject(state.project)
       const detail = await deps.api.getCurve(id, project === null ? {} : { project })
+      // T459：换工程也是更新的用户意图 —— 旧工程在飞的详情读取即使晚到，也不能把旧曲线写进新工程。
+      if (seq !== curveDetailRequestSeq || normalizeProject(state.project) !== project) {
+        return { ok: false, error: localError('curve_superseded', 'a newer target-curve action replaced this read') }
+      }
       applyDetail(detail)
       return { ok: true, value: detail }
     } catch (error) {
+      if (seq !== curveDetailRequestSeq || normalizeProject(state.project) !== project) {
+        return { ok: false, error: localError('curve_superseded', 'a newer target-curve action replaced this read') }
+      }
       state.curve.error = classifyCalibrationError(error)
       return failure(error)
     }
   }
 
   function newCurve(): void {
+    // T459：新建/删除/重置/保存都是比在飞详情读取更新的用户意图，旧响应不得把草案改回去。
+    curveDetailRequestSeq += 1
     state.curve.selectedId = null
     state.curve.detail = null
     state.curve.points = createFlatCurve()
@@ -928,6 +956,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   }
 
   function resetToFlat(): void {
+    curveDetailRequestSeq += 1
     state.curve.points = CURVE_GRID_HZ.map((hz) => ({ hz, db: 0 }))
     state.curve.error = null
     state.curve.rejection = null
@@ -954,6 +983,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
       note: state.curve.note,
       maxBoostDb: state.curve.maxBoostDb
     })
+    curveDetailRequestSeq += 1
     state.curve.saving = true
     state.curve.error = null
     state.curve.rejection = null
@@ -981,6 +1011,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     const id = state.curve.selectedId
     if (id === null || state.curve.deleting) return { ok: false, error: localError('no_curve_selected', 'no target curve is selected') }
     state.curve.deleting = true
+    curveDetailRequestSeq += 1
     try {
       const project = normalizeProject(state.project)
       await deps.api.deleteCurve(id, project === null ? {} : { project })
