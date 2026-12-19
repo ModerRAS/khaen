@@ -203,3 +203,17 @@ test('测量页：服务端失败只在 store 无 jobError 时本地兜底；新
   assert.ok(!clearFn.includes('state.measure.job ='), 'clearMeasureError 不得清当前 job 事实')
   assert.ok(/return \{[\s\S]*?clearMeasureError,/.test(store), 'controller 必须导出 clearMeasureError 供视图调用')
 })
+
+test('第 4 步：重新应用/回滚后旧 apply/rollback 回执与旧回滚失败必须清掉（T453）', () => {
+  const store = read('src/stores/calibV3.ts')
+  const applySolve = store.slice(store.indexOf('async function applySolve('), store.indexOf('async function applyRawSolve('))
+  const rawApply = store.slice(store.indexOf('async function applyRawSolve('), store.indexOf('async function rollbackSolve('))
+  const rollback = store.slice(store.indexOf('async function rollbackSolve('), store.indexOf('function resolveCompareGroup('))
+  for (const [name, body] of [['applySolve', applySolve], ['applyRawSolve', rawApply]] as const) {
+    assert.ok(body.includes('state.solve.rollbackReceipt = null'), name + ' 必须在大功告成前清掉上一轮回滚回执（成功后不能挂旧已回滚回执）')
+    assert.ok(body.includes('state.solve.rollbackFailure = null'), name + ' 必须清掉上一轮回滚失败（新回执旁不能挂旧失败）')
+    assert.ok(body.indexOf('state.solve.applying = true') < body.indexOf('state.solve.rollbackReceipt = null'), name + ' 必须在真正开始新一轮应用时清旧回滚状态')
+  }
+  assert.ok(rollback.includes('state.solve.mergedReceipt = null'), 'rollbackSolve 成功后必须清掉旧 mergedReceipt（不能同时显示已应用旧回执与已回滚）')
+  assert.ok(rollback.indexOf('state.solve.mergedReceipt = null') < rollback.indexOf('return { ok: true, value: receipt }'), '清 mergedReceipt 必须在回滚成功返回前')
+})

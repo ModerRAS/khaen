@@ -1440,6 +1440,9 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
       return { ok: false, error: localError('solve_already_applied', 'this solve job is already applied') }
     }
     state.solve.applying = true
+    // T453：开始新一轮应用即清掉上一轮回滚的回执/失败；成功后不能同时显示旧的「已回滚」回执。
+    state.solve.rollbackReceipt = null
+    state.solve.rollbackFailure = null
     state.solve.applyFailure = null
     state.solve.applyFailureMode = null
     state.solve.mergedReceipt = null
@@ -1496,6 +1499,9 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
       return { ok: false, error: localError('solve_already_applied', 'this solve job has already been applied directly') }
     }
     state.solve.applying = true
+    // T453：raw apply 同样是一轮新应用 —— 清掉上一轮回滚回执/失败，避免成功回执旁挂着旧回滚状态。
+    state.solve.rollbackReceipt = null
+    state.solve.rollbackFailure = null
     state.solve.applyFailure = null
     state.solve.applyFailureMode = null
     state.solve.mergedReceipt = null
@@ -1554,6 +1560,8 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
       state.solve.applied = false
       state.solve.appliedAt = null
       state.solve.applyReceipt = null
+      // T453：回滚成功即旧应用回执作废；不保留 mergedReceipt，否则页面同时显示「已应用」旧回执与「已回滚」。
+      state.solve.mergedReceipt = null
       await refreshSolveJob()
       return { ok: true, value: receipt }
     } catch (error) {

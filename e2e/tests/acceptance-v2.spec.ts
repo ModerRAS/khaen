@@ -438,6 +438,14 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
   // 回滚后回到"可应用"状态，回滚按钮消失
   await expect(page.locator('.c3-rollback')).toHaveCount(0)
   await expect(page.locator('.c3-apply')).toBeEnabled()
+  // T453：回滚成功即旧应用回执作废 —— 不能同时显示「已应用」的旧合并回执与「已回滚」新回执。
+  await expect(page.locator('.c3-apply-receipt'), 'T453：回滚成功后上一轮「已应用」回执必须消失').toHaveCount(0)
+  // T453：再应用一次；上一轮「已回滚」回执必须清掉，不能挂在新「已应用」回执旁。
+  await page.locator('.c3-apply').click()
+  await expect(page.locator('.c3-apply-receipt')).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('.c3-apply-receipt')).toContainText('7')
+  await expect(page.locator('.c3-rollback-receipt'), 'T453：重新应用成功后上一轮「已回滚」回执必须消失').toHaveCount(0)
+  await expect(page.locator('.c3-rollback'), 'T453：重新应用后回滚入口必须再次出现').toBeVisible()
 
   writeJson('calib-four-step.json', {
     generatedAt: new Date().toISOString(),

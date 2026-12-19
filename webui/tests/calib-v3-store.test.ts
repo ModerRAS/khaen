@@ -1122,6 +1122,7 @@ function appliedState(): CalibV3State {
 
 test('rollbackSolve rolls back a committed apply and keeps the daemon receipt', async () => {
   const state = appliedState()
+  state.solve.mergedReceipt = mergedReceipt()
   const rollbackCalls: string[] = []
   const { controller } = makeController(state, {
     rollbackJob: async (jobId) => {
@@ -1155,8 +1156,51 @@ test('rollbackSolve rolls back a committed apply and keeps the daemon receipt', 
   assert.equal(state.solve.applied, false)
   assert.equal(state.solve.appliedAt, null)
   assert.equal(state.solve.applyReceipt, null)
+  assert.equal(state.solve.mergedReceipt, null, 'T453：回滚成功后旧合并应用回执必须清掉，不能同时显示已应用与已回滚')
   assert.equal(solveIsApplied(state.solve), false)
   assert.equal(state.solve.rollbackFailure, null)
+})
+
+test('T453：回滚后重新应用必须清掉上一轮回滚回执/失败，不能与新的已应用回执同时显示', async () => {
+  const state = appliedState()
+  state.solve.mergedReceipt = mergedReceipt()
+  const { controller } = makeController(state, {
+    rollbackJob: async (jobId) => ({
+      kind: 'rolled_back',
+      stage: 'commit',
+      rolled_back: true,
+      job_id: jobId,
+      restored_version: 1,
+      applied_version: 2,
+      graph_id: GRAPH_ID,
+      sha256: PLAN_SHA,
+      readback: { version: 1 },
+      rolled_back_at: '2026-12-13T05:06:07Z',
+      job: null,
+      reasons: {}
+    }),
+    applyMergedSolve: async () => mergedReceipt(),
+    getSolveJob: async () =>
+      solveDetail(solveJob({ status: 'succeeded', step: null, progress: 1 }), { solve: solveSummary() })
+  })
+  const rollback = await controller.rollbackSolve()
+  assert.ok(rollback.ok)
+  assert.equal(state.solve.mergedReceipt, null, 'T453：回滚成功后旧合并回执必须清掉')
+  assert.equal(state.solve.applyReceipt, null, 'T453：回滚成功后旧 applyReceipt 必须清掉')
+  assert.notEqual(state.solve.rollbackReceipt, null)
+  // 模拟上一轮残留的回滚失败（例如 raw apply 挽救前）；新一轮应用开始/成功后旧失败必须消失。
+  state.solve.rollbackFailure = {
+    status: 409,
+    code: 'rollback_unavailable',
+    message: 'job has no rollback target: it was not applied',
+    details: null
+  }
+  const reapply = await controller.applySolve()
+  assert.ok(reapply.ok)
+  assert.notEqual(state.solve.applyReceipt, null, 'T453：重新应用成功必须有新的 daemon 回执')
+  assert.notEqual(state.solve.mergedReceipt, null, 'T453：重新应用成功必须保留新的合并回执')
+  assert.equal(state.solve.rollbackReceipt, null, 'T453：重新应用后上一轮回滚回执必须清掉，不能与新的已应用回执同时显示')
+  assert.equal(state.solve.rollbackFailure, null, 'T453：重新应用后上一轮回滚失败必须清掉')
 })
 
 test('rollback failure keeps the daemon code/message verbatim and does not pretend it rolled back', async () => {
