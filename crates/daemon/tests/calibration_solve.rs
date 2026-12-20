@@ -4765,6 +4765,126 @@ async fn concurrent_merged_apply_and_aes67_input_sync_serialize_without_losing_e
     assert_eq!(job_after["job"]["applied"], json!(false), "{job_after}");
 }
 
+// T476：旧的两阶段控制面写入（/api/prepare /api/commit /api/abort /api/surface /api/format /api/rollback）
+// 也直接改 rt-host 草稿；必须与合并 apply/rollback 共用 FLOW_LOCK。否则在合并 apply 持有草稿到 commit 的窗口里，
+// 这些请求可以覆盖或消费掉合并流程的草稿（commit/abort 甚至会让合并的 commit 拿到 token_invalid）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_merged_apply_blocks_legacy_control_draft_endpoints() {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+
+    let state = support::TempStateDir::new("solve-merged-legacy-draft-flow-lock");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let seeded = serde_json::to_vec_pretty(&merged_rollback_model()).expect("model json");
+    fs::write(state.path().join("model.json"), &seeded).expect("seed model");
+
+    let mut rt_status = support::host_link_fake::rt_status_document();
+    rt_status["actual_version"] = json!(7);
+    let transport = support::host_link_fake::FakeTransport::with_rt_status_and_channels(
+        rt_status,
+        merged_rollback_channels_status(),
+    );
+    let server = spawn_solve_apply_daemon(&state, std::sync::Arc::clone(&transport)).await;
+    let job_id = run_solve_job(&server, &curve).await;
+
+    let gate = support::host_link_fake::OpGate::new();
+    transport.gate_next_op("commit", std::sync::Arc::clone(&gate));
+    let merged_body = json!({ "job": job_id }).to_string();
+    let merged_fut = support::request_json(&server, "POST", "/api/model/calibration", &merged_body);
+    tokio::pin!(merged_fut);
+    let polled = tokio::time::timeout(Duration::from_millis(80), &mut merged_fut).await;
+    assert!(
+        polled.is_err(),
+        "T476: merged apply unexpectedly completed before the commit gate: {:?}",
+        polled.map(|response| (response.status, response.body_text()))
+    );
+    let waiter = std::sync::Arc::clone(&gate);
+    tokio::task::spawn_blocking(move || waiter.wait_until_reached())
+        .await
+        .expect("gate waiter must not panic");
+
+    // 合并 apply 正卡在持有 FLOW_LOCK 的 commit 上；六个旧控制面写入必须全部等锁。
+    let legacy: Vec<(&str, &str, &str, &str)> = vec![
+        (
+            "surface",
+            "POST",
+            "/api/surface",
+            r#"{"surface":"format","data":{}}"#,
+        ),
+        ("format", "POST", "/api/format", r#"{"sample_rate":48000}"#),
+        ("rollback", "POST", "/api/rollback", r#"{"target":1}"#),
+        (
+            "prepare",
+            "POST",
+            "/api/prepare",
+            r#"{"plan_path":"/tmp/khaen-t476-legacy.plan","plan_sha256":"deadbeef"}"#,
+        ),
+        (
+            "commit",
+            "POST",
+            "/api/commit",
+            r#"{"engine_token":"legacy-token"}"#,
+        ),
+        (
+            "abort",
+            "POST",
+            "/api/abort",
+            r#"{"engine_token":"legacy-token"}"#,
+        ),
+    ];
+    let server_ref = &server;
+    let mut pending = FuturesUnordered::new();
+    for (name, method, path, body) in legacy {
+        pending.push(async move {
+            let response = support::request_json(server_ref, method, path, body).await;
+            (name, response)
+        });
+    }
+    let mut early = Vec::new();
+    while let Ok(Some((name, response))) =
+        tokio::time::timeout(Duration::from_millis(300), pending.next()).await
+    {
+        early.push((name, response.status, response.body_text()));
+    }
+    // 无论红绿都先放行闸门，避免断言失败时把合并 apply 永远留在 commit 闸门上。
+    gate.release();
+    assert!(
+        early.is_empty(),
+        "T476: legacy control draft endpoint(s) completed while merged apply still held FLOW_LOCK: {early:?}"
+    );
+    let merged = merged_fut.await;
+    assert_eq!(
+        merged.status,
+        200,
+        "T476: merged apply failed after gate release: {}",
+        merged.body_text()
+    );
+    let mut completed = Vec::new();
+    while let Some((name, response)) = pending.next().await {
+        assert_eq!(
+            response.status,
+            200,
+            "T476: legacy {name} failed after FLOW_LOCK was released: {}",
+            response.body_text()
+        );
+        completed.push(name);
+    }
+    completed.sort_unstable();
+    assert_eq!(
+        completed,
+        vec!["abort", "commit", "format", "prepare", "rollback", "surface"],
+        "T476: every locked legacy control draft endpoint must complete after merged apply"
+    );
+    let after: Value =
+        serde_json::from_slice(&fs::read(state.path().join("model.json")).expect("model after"))
+            .expect("model after JSON");
+    assert_eq!(
+        after["version"],
+        json!(4),
+        "T476: merged apply result must survive: {after}"
+    );
+    assert_eq!(after["cells"].as_array().map(Vec::len), Some(4), "{after}");
+}
+
 // T473：总音量/静音意图与通道编辑一样直接写 model（不涨 version）；必须与合并 apply 共用
 // FLOW_LOCK。无锁时 volume/mute 在合并持锁窗口内完成，随后被合并基于旧快照的 save 覆盖。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

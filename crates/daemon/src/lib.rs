@@ -1413,6 +1413,9 @@ async fn format_prepare(
         Some(object) => object,
         None => return bad_request("request body must be a json object"),
     };
+    // T476：format 只是控制面执行器格式草稿；与合并 apply/rollback 共用 FLOW_LOCK，
+    // 避免在合并 prepare→commit 窗口里被别的草稿覆盖/消费（Process 与 rt-host 分支都一样）。
+    let _flow = crate::calibration::merged_rollback::lock_flow().await;
     if state.host_link().target() == Target::Process {
         return match state.control().prepare_format_json(object) {
             Ok(body) => (StatusCode::OK, Json(process_marker(body))),
@@ -1576,6 +1579,10 @@ async fn prepare(
         (Some(Value::String(path)), Some(Value::String(sha))) => (path.clone(), sha.clone()),
         _ => return bad_request("fields plan_path and plan_sha256 must be strings"),
     };
+    // T476：/api/prepare、/api/commit、/api/abort、/api/surface、/api/format、/api/rollback
+    // 都是直接读写控制面草稿的两阶段入口；与合并 apply/rollback 共用 FLOW_LOCK，
+    // 否则它们能在合并持有草稿的窗口内完成（或消费掉合并的 engine_token）。
+    let _flow = crate::calibration::merged_rollback::lock_flow().await;
     if state.host_link().target() == Target::Process {
         // prepare 会读文件、解码、编译图：非实时路径。这里串行化控制面（音频线程不碰这把锁）。
         let result = state.control().prepare_json(&plan_path, &plan_sha256);
@@ -1621,6 +1628,8 @@ async fn commit(
         Some(Value::String(token)) => token.clone(),
         _ => return bad_request("field engine_token must be a string"),
     };
+    // T476：commit 直接提交控制面草稿；等 FLOW_LOCK，不抢合并流程的草稿/token。
+    let _flow = crate::calibration::merged_rollback::lock_flow().await;
     if state.host_link().target() == Target::Process {
         let result = state.control().commit_json(&engine_token);
         return match result {
@@ -1651,6 +1660,8 @@ async fn abort(
         Some(Value::String(token)) => token.clone(),
         _ => return bad_request("field engine_token must be a string"),
     };
+    // T476：abort 会消费控制面草稿；等 FLOW_LOCK，避免在合并窗口里中止合并的草稿。
+    let _flow = crate::calibration::merged_rollback::lock_flow().await;
     if state.host_link().target() == Target::Process {
         return match state.control().abort_json(&engine_token) {
             Ok(body) => (StatusCode::OK, Json(process_marker(body))),
@@ -1678,6 +1689,8 @@ async fn surface(
         .get("data")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
+    // T476：surface 也是控制面草稿（volume/mode/format 等）；等 FLOW_LOCK 再写。
+    let _flow = crate::calibration::merged_rollback::lock_flow().await;
     if state.host_link().target() == Target::Process {
         return match state.control().prepare_surface_json(&surface, &data) {
             Ok(body) => (StatusCode::OK, Json(process_marker(body))),
@@ -1704,6 +1717,8 @@ async fn rollback(
         Some(Value::Null) | None => None,
         Some(_) => return bad_request("field target must be a non-negative integer version"),
     };
+    // T476：旧版回滚只准备草稿（commit 另走 /api/commit）；与合并流程共用 FLOW_LOCK。
+    let _flow = crate::calibration::merged_rollback::lock_flow().await;
     if state.host_link().target() == Target::Process {
         return match state.control().rollback_json(target) {
             Ok(body) => (StatusCode::OK, Json(process_marker(body))),
