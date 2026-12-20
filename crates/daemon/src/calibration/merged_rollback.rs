@@ -403,6 +403,7 @@ pub(crate) fn discard(state: &DaemonState, job_id: &str) {
 /// T477：系统页 `POST /api/system/engine`（start/stop）与 `POST /api/system/restart` 也持此锁，
 /// 避免在合并流程的读-改-写/引擎下发窗口内通过 systemctl 启停或重启 rt-host。
 /// 同轮把 `PUT /api/aes67/input`（apply=true）的 FLOW_LOCK guard 生命周期修正为覆盖同步后的重启。
+/// T478：`POST /api/speaker-test` 起测试音也持此锁到转发回执返回（`/stop` 不取锁、保持即时）。
 /// 边界：仍不经此锁的只有一次性初始化/迁移/测试写入；任何新的 HTTP/后台 model 写入口都必须
 /// 先持此锁，并补并发测试。
 static FLOW_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

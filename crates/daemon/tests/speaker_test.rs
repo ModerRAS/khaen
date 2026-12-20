@@ -552,3 +552,84 @@ fn test_clock_is_injected_not_ambient() {
         .as_secs();
     assert!(now > 0);
 }
+
+// T478：起测试音（`POST /api/speaker-test`）从转发 `test_tone` 起必须持有 FLOW_LOCK，
+// 直至 rt-host 回执返回；音量等 model 写入口必须等测试音结束。/stop 不取锁，仍即时。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn speaker_test_tone_start_serializes_with_flow_lock_while_stop_stays_immediate() {
+    let transport = FakeTransport::new();
+    let gate = support::host_link_fake::OpGate::new();
+    transport.gate_next_op("test_tone", Arc::clone(&gate));
+    let server = support::spawn_with_speaker_test(
+        support::injected_link(Arc::clone(&transport)),
+        enabled_runtime(),
+    )
+    .await;
+
+    let tone_body = tone_request();
+    let tone_fut = post(&server, SPEAKER_TEST, &tone_body);
+    tokio::pin!(tone_fut);
+    let gate_waiter = Arc::clone(&gate);
+    let reached = tokio::select! {
+        response = &mut tone_fut => {
+            panic!(
+                "T478: speaker test finished before reaching the fake transport gate: {} {}",
+                response.status,
+                response.body_text()
+            );
+        }
+        result = async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                tokio::task::spawn_blocking(move || gate_waiter.wait_until_reached()),
+            )
+            .await
+        } => match result {
+            Ok(joined) => {
+                joined.expect("gate waiter must not panic");
+                true
+            }
+            Err(_) => false,
+        },
+    };
+    assert!(
+        reached,
+        "T478: test_tone did not reach the fake transport gate"
+    );
+
+    // 停止不受 FLOW_LOCK / 测试音转发阻塞影响：起音仍卡在闸门上时也必须立即 200。
+    let stop = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        post(&server, SPEAKER_TEST_STOP, &json!({})),
+    )
+    .await
+    .expect("T478: /api/speaker-test/stop must not wait behind the speaker test flow lock");
+    assert_eq!(stop.status, 200, "{}", stop.body_text());
+
+    // 测试音请求还卡在假传输 `test_tone`（真机上就是正在播放测试音的窗口）；此时音量写必须等锁。
+    let volume_fut = support::request_json(&server, "PUT", "/api/volume", r#"{"db":-12.0}"#);
+    tokio::pin!(volume_fut);
+    let volume_early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut volume_fut)
+        .await
+        .ok()
+        .map(|response| (response.status, response.body_text()));
+
+    gate.release();
+    let tone = tone_fut.await;
+    assert_eq!(tone.status, 200, "{}", tone.body_text());
+    let volume = if volume_early.is_some() {
+        None
+    } else {
+        Some(volume_fut.await)
+    };
+    assert!(
+        volume_early.is_none(),
+        "T478: volume write finished while the speaker test tone was still held at test_tone: {volume_early:?}"
+    );
+    let volume = volume.expect("volume future must remain pending until tone reply");
+    assert_eq!(volume.status, 200, "{}", volume.body_text());
+    assert_eq!(volume.json()["db"], json!(-12.0), "{}", volume.body_text());
+    assert_eq!(transport.op_count("test_tone"), 1);
+    assert_eq!(transport.op_count("test_tone_stop"), 1);
+    assert_eq!(transport.op_count("master_volume"), 1);
+}

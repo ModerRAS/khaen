@@ -1084,6 +1084,10 @@ pub(crate) async fn speaker_test(State(state): State<Arc<DaemonState>>, body: Bo
     if state.host_link().target() == Target::Process {
         return ApiError::not_wired("not_wired", PROCESS_TARGET_REASON).into_response();
     }
+    // T478：实际起测试音前取 FLOW_LOCK，并持有到转发回执返回——合并校准 apply/rollback 与
+    // 其他 model 写入口不能在测试音求证/播放窗口内改走流程。门禁/忙/Process 校验都在取锁前，
+    // 被拒绝的请求不排队；`/api/speaker-test/stop` 不取锁，任何时刻都能即时停。
+    let _flow = crate::calibration::merged_rollback::lock_flow().await;
     let mut payload = json!({
         "op": "test_tone",
         "dac": request.dac,
