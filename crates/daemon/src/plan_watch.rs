@@ -2297,4 +2297,42 @@ mod tests {
         assert_eq!(engine.count_op("prepare"), prepare_before + 1);
         assert_eq!(engine.engine_graph().as_deref(), Some(desired.as_str()));
     }
+
+    /// T474：看门狗重推 plan 必须与合并/回滚 FLOW_LOCK 串行，不能在持锁的 HTTP merged apply
+    /// prepare 与 commit 之间抢走 engine_token 草稿；被持锁阻塞期间不得发出任何 prepare。
+    #[test]
+    fn plan_watch_repush_waits_for_the_calibration_flow_lock_before_preparing() {
+        let engine = FakeEngine::new();
+        let (_dir, state) = state_with_engine("repush-flow-lock", &engine, true);
+        let desired = apply_model_at_start(&state);
+        let record = state
+            .plans()
+            .plan_by_graph_id(&desired)
+            .expect("the startup plan must be recorded in the plan store");
+        let prepare_before = engine.count_op("prepare");
+        let commit_before = engine.count_op("commit");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let guard = runtime.block_on(crate::calibration::merged_rollback::lock_flow());
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| crate::model::repush_plan(&state, &record));
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(
+                engine.count_op("prepare"),
+                prepare_before,
+                "T474: plan_watch repush must wait for FLOW_LOCK before preparing"
+            );
+            drop(guard);
+            let repushed = handle
+                .join()
+                .expect("repush thread")
+                .expect("repush_plan must succeed after FLOW_LOCK is released");
+            assert_eq!(repushed.graph_id, desired);
+        });
+        assert_eq!(engine.count_op("prepare"), prepare_before + 1);
+        assert_eq!(engine.count_op("commit"), commit_before + 1);
+        assert_eq!(engine.engine_graph().as_deref(), Some(desired.as_str()));
+    }
 }

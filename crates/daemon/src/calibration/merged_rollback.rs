@@ -397,10 +397,20 @@ pub(crate) fn discard(state: &DaemonState, job_id: &str) {
 /// T471：直接改 model 的四个 HTTP 写入口（`PUT /api/channels/{id}`、`PUT /api/routing`、
 /// `POST /api/routing:preset`、`PUT /api/bass`）也持有同一把锁，避免这些编辑插进合并 apply 的
 /// 读-改-写窗口造成 version 覆盖；之后才到达的编辑仍会让旧快照因 model 版本不符而被 409 拒绝。
-/// 边界：仍有其他不持此锁的 model/状态写入（启动下发、plan_watch、静音/音量等），未在本任务
-/// 逐一覆盖；`calibration_solve` 并发测试覆盖合并 apply 与 `PUT /api/channels/{id}` 的交叉。
+/// T472：AES67 内容对齐与合并回滚的 `model_after_sha256` 也在这把锁内；T473：volume/mute/
+/// audio-profile 三段写路径的提交分支同样持锁。T474：启动下发与 plan_watch 的后台重编译/重推
+/// 用 [`lock_flow_blocking`] 等待此锁，避免在 HTTP prepare 与 commit 之间抢草稿或绕过 CAS 窗口。
+/// 边界：仍不经此锁的只有一次性初始化/迁移/测试写入；任何新的 HTTP/后台 model 写入口都必须
+/// 先持此锁，并补并发测试。
 static FLOW_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(crate) async fn lock_flow() -> tokio::sync::MutexGuard<'static, ()> {
     FLOW_LOCK.lock().await
+}
+
+/// T474：给 **同步 std::thread 后台路径**（启动下发、plan_watch tick/重推）使用的阻塞版锁。
+/// 调用方必须不在 tokio runtime 线程中（生产里是 main / `std::thread::spawn`，单测是 `#[test]`）；
+/// `blocking_lock` 会等待 HTTP handler 持有的 async guard 释放，再读 model 快照并编译下发。
+pub(crate) fn lock_flow_blocking() -> tokio::sync::MutexGuard<'static, ()> {
+    FLOW_LOCK.blocking_lock()
 }

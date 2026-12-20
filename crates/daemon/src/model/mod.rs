@@ -1561,6 +1561,9 @@ pub fn repush_plan(
     state: &DaemonState,
     record: &crate::plan_store::PlanRecord,
 ) -> Result<Repushed, ApiError> {
+    // T474：看门狗重推走控制面 prepare+commit；必须与合并/回滚的 FLOW_LOCK 串行，否则它可能在
+    // HTTP merged apply 的 prepare 与 commit 之间抢走 engine_token 草稿，或与回滚 commit 交错。
+    let _flow = crate::calibration::merged_rollback::lock_flow_blocking();
     let Some(path) = record.path.clone() else {
         return Err(ApiError::new(
             StatusCode::CONFLICT,

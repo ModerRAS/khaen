@@ -317,6 +317,10 @@ pub(crate) fn apply_current_model(
     state: &DaemonState,
     options: StartupApplyOptions,
 ) -> Result<model::Applied, ApplyFailure> {
+    // T474：与 HTTP apply/rollback 及 HTTP model 写入共用 FLOW_LOCK。启动下发与看门狗重编译都在
+    // std::thread 里运行，用 blocking_lock 等 handler 的 async guard 释放后再读快照/编译/CAS；
+    // 否则可能在 merged apply 持锁期间读到旧快照并在其落盘后覆盖它。
+    let _flow = crate::calibration::merged_rollback::lock_flow_blocking();
     let snapshot = state.model().snapshot();
     if let Some(error) = &snapshot.error {
         // fail-closed：读不懂的 model.json 绝不覆盖，也不拿它编方案（与写路径同一条防线）。
@@ -968,5 +972,42 @@ mod tests {
             .as_str()
             .expect("not-run must be explained");
         assert!(reason.contains("not produced an outcome"), "{reason}");
+    }
+
+    /// T474：启动下发在 FLOW_LOCK 被（模拟 HTTP 合并/回滚 handler）持有时，必须等锁释放后才读
+    /// 快照/编译/发 prepare；否则它会在合并持锁窗口里读到旧 model 并在其后覆盖落盘。
+    #[test]
+    fn startup_apply_waits_for_the_calibration_flow_lock_before_preparing() {
+        let fake = FakeRtHost::new();
+        let (_dir, state) = state_with_fake("flow-lock", &fake, true);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let guard = runtime.block_on(crate::calibration::merged_rollback::lock_flow());
+        let prepare_before = fake.ops().iter().filter(|op| *op == "prepare").count();
+        std::thread::scope(|scope| {
+            let handle =
+                scope.spawn(|| run_with(&state, ApplyOnStartConfig::enabled(), quick_options()));
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(
+                fake.ops().iter().filter(|op| *op == "prepare").count(),
+                prepare_before,
+                "T474: startup apply must wait for FLOW_LOCK before compiling/preparing"
+            );
+            drop(guard);
+            let outcome = handle.join().expect("startup apply thread");
+            match outcome {
+                StartupApplyOutcome::Applied { version, graph_id } => {
+                    assert_eq!(version, 1);
+                    assert!(!graph_id.is_empty());
+                }
+                other => panic!("expected an applied startup apply, got {other:?}"),
+            }
+        });
+        assert_eq!(
+            fake.ops().iter().filter(|op| *op == "prepare").count(),
+            prepare_before + 1
+        );
     }
 }
