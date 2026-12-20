@@ -177,8 +177,8 @@ test('T481: aborted sweep wait is resumed only by confirmed stop or unmount', ()
   assert.match(card, /let sweepWaitResolve: \(\(\) => void\) \| null = null/)
   assert.match(
     card,
-    /if \(stopped === null\) \{\s*inline\.value = errorText\(\)\s*return false\s*\}\s*activeDac\.value = null\s*inline\.value = null\s*[^]*?const resumeSweep = sweepWaitResolve\s*sweepWaitResolve = null\s*resumeSweep\?\.\(\)/,
-    'stop() must resume an aborted sweep only after stop was confirmed'
+    /if \(stopped === null\) \{\s*inline\.value = errorText\(\)\s*return false\s*\}\s*activeDac\.value = null\s*inline\.value = null\s*\/\/[^\n]*\n\s*if \(cancelled\) \{\s*const resumeSweep = sweepWaitResolve\s*sweepWaitResolve = null\s*resumeSweep\?\.\(\)\s*\}/,
+    'stop() must resume an aborted sweep only after stop was confirmed and only when cancelled'
   )
   assert.match(
     card,
@@ -189,5 +189,15 @@ test('T481: aborted sweep wait is resumed only by confirmed stop or unmount', ()
     card,
     /onBeforeUnmount\(\(\) => \{\s*cancelled = true\s*clearTimer\(\)\s*const resumeSweep = sweepWaitResolve\s*sweepWaitResolve = null\s*resumeSweep\?\.\(\)/,
     'unmount must resume the pending sweep wait'
+  )
+  assert.match(
+    card,
+    /if \(activeDac\.value === dac\) \{\s*\/\/ T484[^]*?if \(runningAll\.value\) void stopAll\(\)\s*else void stopRow\(\)\s*return\s*\}/,
+    'stopping the active lane during a sweep must cancel the whole sweep (not just clear its timer)'
+  )
+  assert.match(
+    card,
+    /if \(runningAll\.value\) return\s*const role =/,
+    'starting another single lane while a sweep runs must wait until the sweep is stopped'
   )
 })

@@ -132,10 +132,12 @@ async function stop(): Promise<boolean> {
   }
   activeDac.value = null
   inline.value = null
-  // T481：停止确认成功后才唤醒被中止的依次测循环（失败时保留停止态，等重试成功再唤醒）。
-  const resumeSweep = sweepWaitResolve
-  sweepWaitResolve = null
-  resumeSweep?.()
+  // T481/T484：只有因停止/卸载中止的依次测才唤醒；切换单音或单击停止一只时不能把旧循环放回来抢状态。
+  if (cancelled) {
+    const resumeSweep = sweepWaitResolve
+    sweepWaitResolve = null
+    resumeSweep?.()
+  }
   return true
 }
 
@@ -166,9 +168,13 @@ async function play(dac: number): Promise<boolean> {
 function onRow(dac: number): void {
   if (busy.value) return
   if (activeDac.value === dac) {
-    void stopRow()
+    // T484：依次测进行中点当前正在响的那只「停止」= 停止整轮，不能只清 timer 让循环停摆或被放回。
+    if (runningAll.value) void stopAll()
+    else void stopRow()
     return
   }
+  // T484：依次测进行中不能另起单只（会与当前循环/间隔 timer 抢 activeDac）；先停整轮。
+  if (runningAll.value) return
   const role = testableRows.value.find((row) => row.dac === dac)?.role ?? t('speakerTestUi.unassigned')
   askConfirm(speakerTestConfirm(t, { role, ms: props.singleMs }), { kind: 'single', dac })
 }
