@@ -119,17 +119,25 @@ function errorText(): string {
   return t('speakerTestUi.failedReason', { reason: errorReasonWithCode(error) })
 }
 
-async function stop(): Promise<void> {
+// T480：只有确认停止成功（含幂等「没有测试音在响」）才清本地 activeDac 与提示；
+// 失败/未取到执行权时保留「停止」状态并显示 daemon 原文，用户可以立刻重试。
+async function stop(): Promise<boolean> {
   clearTimer()
-  await stopSpeakerTest()
+  const stopped = await stopSpeakerTest()
+  if (stopped === null) {
+    inline.value = errorText()
+    return false
+  }
   activeDac.value = null
+  inline.value = null
+  return true
 }
 
 async function play(dac: number): Promise<boolean> {
   inline.value = null
   if (activeDac.value !== null) {
-    await stopSpeakerTest()
-    activeDac.value = null
+    const stopped = await stop()
+    if (!stopped) return false
   }
   const ack = await startSpeakerTest({
     dac,
@@ -200,8 +208,9 @@ function runAll(): void {
 /** 停止「全部依次测」（安全方向，不需要确认）。 */
 async function stopAll(): Promise<void> {
   cancelled = true
-  await stop()
-  runningAll.value = false
+  const stopped = await stop()
+  // 停止失败时保留「全部停止」可重试状态，不能把正在响的状态伪装成已停。
+  if (stopped) runningAll.value = false
 }
 
 /** 用户在确认框里点了确认之后，才真正开始逐只播放；每只 1.2 s、间隔 0.4 s；随时可停。 */

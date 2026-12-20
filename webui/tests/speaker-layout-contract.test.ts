@@ -137,3 +137,31 @@ test('T479: speaker-test 409 busy feedback keeps the daemon code and message in 
     assert.match(block, /busy: '[^']*\{reason\}[^']*'/, `${locale} speakerTestUi.busy must interpolate {reason}`)
   }
 })
+
+// T480：停止测试音失败（503/409/网络等）不能把本地 activeDac 清掉冒充已停；
+// 必须保留停止按钮/「全部停止」可重试，并把 daemon 原文显示在卡片 inline 提示。
+test('T480: speaker-test stop failure keeps the tone active until a confirmed stop and shows daemon feedback', () => {
+  const card = readFileSync(
+    resolve(HERE, '..', 'src', 'components', 'channelAttrs', 'SpeakerTestCard.vue'),
+    'utf8'
+  )
+  assert.match(card, /const stopped = await stopSpeakerTest\(\)/)
+  assert.match(
+    card,
+    /if \(stopped === null\) \{\s*inline\.value = errorText\(\)\s*return false\s*\}/,
+    'a failed/idle stop must show the daemon error and return false without clearing activeDac'
+  )
+  assert.match(
+    card,
+    /if \(activeDac\.value !== null\) \{\s*const stopped = await stop\(\)\s*if \(!stopped\) return false\s*\}/,
+    'starting another tone must abort if stopping the previous one failed'
+  )
+  assert.match(card, /if \(stopped\) runningAll\.value = false/, 'failed stopAll must keep the retryable stop state')
+  const store = readFileSync(resolve(HERE, '..', 'src', 'stores', 'audioProfile.ts'), 'utf8')
+  assert.match(store, /stopTest\(\): Promise<boolean \| null>/, 'stopTest must distinguish failure (null) from idempotent stopped=false')
+  assert.match(
+    store,
+    /catch \(error\) \{\s*fail\(error\)\s*return null\s*\}/,
+    'stopTest failures must return null and keep the classified daemon error'
+  )
+})
