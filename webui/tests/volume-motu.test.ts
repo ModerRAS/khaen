@@ -168,3 +168,22 @@ test('MOTU error handling shows the stable codes / details / completed channels 
   assert.ok(store.includes("info.category === 'token_invalid' || info.draftConsumed === true"))
   assert.ok(store.includes('state.lastCommit = ack'), 'lastCommit only set on success')
 })
+// T483：MOTU 音量 prepare/commit 失败 toast 不能只显示固定本地文案；必须附 daemon 原始 code + detail。
+// MotuErrorNotice 仍保留完整 details/设备码，本契约只防“toast 吞掉错误详情”回退。
+test('T483: MOTU volume prepare/commit failure toasts keep daemon code and detail', () => {
+  const control = read('src/components/motu/MotuVolumeControl.vue')
+  assert.match(control, /function failureToast\(error: MotuErrorInfo \| null, fallbackKey: string\): string/)
+  assert.ok(control.includes('return `\${t(fallbackKey)} [\${error.code}\${detail}]`'), 'toast must append [code: detail] to the localized action message')
+  assert.ok(control.includes(': `: \${error.detail.trim()}`'))
+  assert.equal(
+    (control.match(/ElMessage\.error\(failureToast\(motuVolumeState\.error, 'motu\.control\.prepareFailed'\)\)/g) ?? []).length,
+    2,
+    'both one-step apply and explicit prepare must keep the daemon failure in the toast'
+  )
+  assert.equal(
+    (control.match(/ElMessage\.error\(failureToast\(motuVolumeState\.error, 'motu\.control\.commitFailed'\)\)/g) ?? []).length,
+    1,
+    'commit failure toast must keep the daemon failure'
+  )
+  assert.doesNotMatch(control, /ElMessage\.error\(t\('motu\.control\.(prepareFailed|commitFailed)'\)\)/)
+})

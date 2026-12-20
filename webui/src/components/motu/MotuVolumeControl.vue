@@ -28,7 +28,7 @@ import {
   validateMotuChannelSelection,
   validateMotuVolumeDb
 } from '@/api/motu'
-import type { MotuChannelSelection, MotuStatus } from '@/api/motu'
+import type { MotuChannelSelection, MotuErrorInfo, MotuStatus } from '@/api/motu'
 import {
   commitMotuVolume,
   cancelMotuVolumeDraft,
@@ -181,13 +181,24 @@ function historyTime(at: number): string {
 }
 
 /** 一步应用：内部 prepare→commit；用户不需要先点「准备草稿」。 */
+// T483：操作失败的用户提示（toast）也必须保留 daemon 原始 code + detail，不只给固定本地文案；
+// 页面下方 MotuErrorNotice 仍继续显示完整 details/设备码，不因 toast 精简而丢信息。
+function failureToast(error: MotuErrorInfo | null, fallbackKey: string): string {
+  if (error === null) return t(fallbackKey)
+  const detail =
+    error.detail === undefined || error.detail === null || error.detail.trim() === ''
+      ? ''
+      : `: ${error.detail.trim()}`
+  return `${t(fallbackKey)} [${error.code}${detail}]`
+}
+
 async function onApply(): Promise<void> {
   if (!canPrepare.value) {
     return
   }
   const prepared = await prepareMotuVolume(selection.value, db.value)
   if (prepared === null) {
-    ElMessage.error(t('motu.control.prepareFailed'))
+    ElMessage.error(failureToast(motuVolumeState.error, 'motu.control.prepareFailed'))
     return
   }
   await onCommit()
@@ -199,7 +210,7 @@ async function onPrepare(): Promise<void> {
   }
   const prepared = await prepareMotuVolume(selection.value, db.value)
   if (prepared === null) {
-    ElMessage.error(t('motu.control.prepareFailed'))
+    ElMessage.error(failureToast(motuVolumeState.error, 'motu.control.prepareFailed'))
     return
   }
   ElMessage.success(t('motu.control.prepared'))
@@ -208,7 +219,7 @@ async function onPrepare(): Promise<void> {
 async function onCommit(): Promise<void> {
   const ack = await commitMotuVolume()
   if (ack === null) {
-    ElMessage.error(t('motu.control.commitFailed'))
+    ElMessage.error(failureToast(motuVolumeState.error, 'motu.control.commitFailed'))
     return
   }
   if (ack.applied === true && ack.writes_device === true) {
