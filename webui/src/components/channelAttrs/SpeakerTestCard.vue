@@ -107,7 +107,8 @@ function errorReasonWithCode(error: AudioProfileErrorInfo): string {
 function errorText(): string {
   const error = audioProfileState.error
   if (error === null) return t('speakerTestUi.failed')
-  if (error.status === 409) return t('speakerTestUi.busy')
+  // T479：409 可能是校准忙、流程锁等待失败等；保留本地化提示，同时附 daemon 原始 code+message。
+  if (error.status === 409) return t('speakerTestUi.busy', { reason: errorReasonWithCode(error) })
   // 出声门禁由 daemon 执行（khaen-sound gate）；403 的 reason 原样显示，不改写
   if (error.status === 403 || error.code === 'sound_window_closed') {
     return t('speakerTestUi.gateDenied', { reason: errorReasonWithCode(error) })

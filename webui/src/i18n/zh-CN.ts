@@ -18,7 +18,7 @@ const messages = {
     play: '播放',
     stop: '停止',
     unassigned: '未分配',
-    busy: '正在校准，稍后再试',
+    busy: '正在校准或流程忙，稍后再试（{reason}）',
     notWired: '后端未接入喇叭测试：{reason}',
     noReason: '后台没有给出原因',
     capabilityUnknown: '能力快照里没有测试音状态：能不能播只能发一次请求才知道，失败会显示后台原文。',

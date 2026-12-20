@@ -16,7 +16,7 @@ const messages: Messages = {
     play: 'Play',
     stop: 'Stop',
     unassigned: 'unassigned',
-    busy: 'calibration is running; try again later',
+    busy: 'calibration or another flow is busy; try again later ({reason})',
     notWired: 'speaker test is not wired: {reason}',
     noReason: 'The background service gave no reason',
     capabilityUnknown: 'The capability snapshot has no speaker-test state: whether a tone can play is only known after one request, and a failure shows the raw backend message.',

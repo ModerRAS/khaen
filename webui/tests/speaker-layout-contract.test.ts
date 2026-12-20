@@ -118,3 +118,22 @@ test('profile writes carry CSRF and the exact two-phase bodies', async () => {
   assert.deepEqual(bodies[1], { stage: 'commit', token: 't1' })
   assert.deepEqual(bodies[2], { stage: 'abort', token: 't1' })
 })
+
+// T479：409 可能是校准忙或流程锁等待失败；卡片的错误提示必须保留 daemon 原始 code+message，
+// 不能只显示旧的本地位“正在校准”。（与 403/503 分支的 errorReasonWithCode 同口径。）
+test('T479: speaker-test 409 busy feedback keeps the daemon code and message in both locales', () => {
+  const card = readFileSync(
+    resolve(HERE, '..', 'src', 'components', 'channelAttrs', 'SpeakerTestCard.vue'),
+    'utf8'
+  )
+  assert.match(
+    card,
+    /error\.status === 409\) return t\('speakerTestUi\.busy', \{ reason: errorReasonWithCode\(error\) \}\)/,
+    '409 busy branch must pass the formatted daemon error as {reason}'
+  )
+  for (const locale of ['zh-CN', 'en-US']) {
+    const source = readFileSync(resolve(HERE, '..', 'src', 'i18n', `${locale}.ts`), 'utf8')
+    const block = source.match(/speakerTestUi: \{[\s\S]*?\n  \},/)?.[0] ?? ''
+    assert.match(block, /busy: '[^']*\{reason\}[^']*'/, `${locale} speakerTestUi.busy must interpolate {reason}`)
+  }
+})
