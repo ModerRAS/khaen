@@ -1462,6 +1462,11 @@ pub(crate) async fn put_channels(State(state): State<Arc<DaemonState>>, body: Bo
         )
         .into_response();
     }
+    // T475：热重配三阶段（prepare/commit/abort）会读写 rt-host 运行期与通道草稿；与校准
+    // merged apply/rollback 及其他 model 写入口共用 FLOW_LOCK，避免合并持锁窗口里
+    // channels_commit 改了运行期格式/通道而方案仍按旧格式提交，或并发 prepare 基于将被合并
+    // 替换的镜像签发 token。锁覆盖整个三阶段处理，参数校验也在锁内（与 T473 的 handler 一致）。
+    let _flow = crate::calibration::merged_rollback::lock_flow().await;
     let object = object.clone();
     let worker = Arc::clone(&state);
     let result = tokio::task::spawn_blocking(move || match operation {
@@ -3075,5 +3080,101 @@ mod tests {
         assert!(section["reason"]
             .as_str()
             .is_some_and(|reason| reason.contains("plan graph")));
+    }
+
+    /// T475：PUT /api/channels 的 prepare/commit/abort 共用一个 handler；FLOW_LOCK 被合并
+    /// apply/回滚持有时，prepare 必须等锁释放后才能向 rt-host channels_prepare 签发草稿 token。
+    #[derive(Debug)]
+    struct CountingChannelsHost {
+        prepare_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::host_link::Transport for CountingChannelsHost {
+        fn exchange(
+            &self,
+            request: &Value,
+            _timeout: std::time::Duration,
+        ) -> Result<WireReply, crate::host_link::TransportError> {
+            match request.get("op").and_then(Value::as_str) {
+                Some("channels_prepare") => {
+                    self.prepare_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(WireReply::Success(json!({
+                        "ok": true,
+                        "engine_token": "channels-token-1",
+                        "planned_generation": 2,
+                    })))
+                }
+                Some("channels_status") => Ok(WireReply::Success(json!({
+                    "ok": true,
+                    "input_mode": "aes67",
+                    "current": {
+                        "content_channels": 3,
+                        "channels": 3,
+                        "sample_rate": 48_000,
+                        "block_frames": 128,
+                        "plan_rate": 48_000,
+                    },
+                    "format": { "sample_rate": 48_000, "block_frames": 128 },
+                    "device": { "name": "MOTU UltraLite-mk5", "state": "present" },
+                }))),
+                Some("status") => Ok(WireReply::Success(json!({ "ok": true, "graph_id": null }))),
+                other => Ok(WireReply::Failure {
+                    code: "unsupported".to_string(),
+                    message: format!("op {other:?} is not served by this test rt-host"),
+                    body: json!({ "ok": false, "error": "unsupported" }),
+                }),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hot_reconfig_prepare_waits_for_calibration_flow_lock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = ContractTempDir::new("channels-flow-lock");
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new(
+            DaemonState::new_with_auth(
+                khaen_host::EngineConfig {
+                    block_frames: 128,
+                    sample_rate: 48_000,
+                    input_channels: 3,
+                    output_channels: 3,
+                },
+                crate::auth::AuthConfig::for_tests(&dir.0),
+            )
+            .expect("daemon state")
+            .with_host_link(crate::host_link::HostLink::with_transport(
+                crate::host_link::HostLinkConfig::rt_host("/nonexistent/channels-flow-lock.sock"),
+                Arc::new(CountingChannelsHost {
+                    prepare_calls: Arc::clone(&prepare_calls),
+                }),
+            )),
+        );
+        let guard = crate::calibration::merged_rollback::lock_flow().await;
+        let worker = Arc::clone(&state);
+        let body = json!({ "stage": "prepare", "channels": 4 }).to_string();
+        let call = tokio::spawn(async move { put_channels(State(worker), Body::from(body)).await });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            prepare_calls.load(Ordering::SeqCst),
+            0,
+            "T475: PUT /api/channels prepare must wait for FLOW_LOCK before calling rt-host channels_prepare"
+        );
+        drop(guard);
+        let response = call.await.expect("join hot reconfig prepare");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("read prepare body");
+        let body: Value = serde_json::from_slice(&bytes).expect("prepare JSON");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            prepare_calls.load(Ordering::SeqCst),
+            1,
+            "after FLOW_LOCK is released, prepare must call rt-host exactly once"
+        );
+        assert_eq!(body["stage"], json!("prepare"), "{body}");
+        assert_eq!(body["engine_token"], json!("channels-token-1"), "{body}");
     }
 }
