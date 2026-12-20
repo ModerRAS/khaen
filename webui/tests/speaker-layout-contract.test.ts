@@ -165,3 +165,29 @@ test('T480: speaker-test stop failure keeps the tone active until a confirmed st
     'stopTest failures must return null and keep the classified daemon error'
   )
 })
+
+
+// T481：依次测在间隔等待时被停止；停止成功必须唤醒 sweepWaitResolve，失败则保留等待与停止态由重试成功继续唤醒。
+// 否则 startAll 的 Promise 永久悬挂（卸载/成功停止后循环仍挂起）。
+test('T481: aborted sweep wait is resumed only by confirmed stop or unmount', () => {
+  const card = readFileSync(
+    resolve(HERE, '..', 'src', 'components', 'channelAttrs', 'SpeakerTestCard.vue'),
+    'utf8'
+  )
+  assert.match(card, /let sweepWaitResolve: \(\(\) => void\) \| null = null/)
+  assert.match(
+    card,
+    /if \(stopped === null\) \{\s*inline\.value = errorText\(\)\s*return false\s*\}\s*activeDac\.value = null\s*inline\.value = null\s*[^]*?const resumeSweep = sweepWaitResolve\s*sweepWaitResolve = null\s*resumeSweep\?\.\(\)/,
+    'stop() must resume an aborted sweep only after stop was confirmed'
+  )
+  assert.match(
+    card,
+    /sweepWaitResolve = resolve\s*timer = window\.setTimeout\(\(\) => \{\s*timer = null\s*sweepWaitResolve = null\s*resolve\(\)/,
+    'natural sweep timeout must clear its resolver'
+  )
+  assert.match(
+    card,
+    /onBeforeUnmount\(\(\) => \{\s*cancelled = true\s*clearTimer\(\)\s*const resumeSweep = sweepWaitResolve\s*sweepWaitResolve = null\s*resumeSweep\?\.\(\)/,
+    'unmount must resume the pending sweep wait'
+  )
+})

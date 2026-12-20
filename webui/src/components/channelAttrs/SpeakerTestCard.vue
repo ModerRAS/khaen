@@ -61,6 +61,8 @@ const busy = ref(false)
 const inline = ref<string | null>(null)
 const runningAll = ref(false)
 let timer: number | null = null
+// T481：依次测的间隔等待；取消/停止成功时必须唤醒它，否则 startAll 的 Promise 会永久悬挂。
+let sweepWaitResolve: (() => void) | null = null
 let cancelled = false
 
 const testableRows = computed(() =>
@@ -130,6 +132,10 @@ async function stop(): Promise<boolean> {
   }
   activeDac.value = null
   inline.value = null
+  // T481：停止确认成功后才唤醒被中止的依次测循环（失败时保留停止态，等重试成功再唤醒）。
+  const resumeSweep = sweepWaitResolve
+  sweepWaitResolve = null
+  resumeSweep?.()
   return true
 }
 
@@ -222,8 +228,10 @@ async function startAll(): Promise<void> {
     const ok = await play(row.dac)
     if (!ok) break
     await new Promise<void>((resolve) => {
+      sweepWaitResolve = resolve
       timer = window.setTimeout(() => {
         timer = null
+        sweepWaitResolve = null
         resolve()
       }, props.sweepMs + 100)
     })
@@ -237,6 +245,9 @@ async function startAll(): Promise<void> {
 onBeforeUnmount(() => {
   cancelled = true
   clearTimer()
+  const resumeSweep = sweepWaitResolve
+  sweepWaitResolve = null
+  resumeSweep?.()
 })
 </script>
 
