@@ -414,11 +414,11 @@ pub(crate) async fn put_input(State(state): State<Arc<DaemonState>>, body: Bytes
     // 拿不到或模型不可用时只如实说明原因，绝不编造通道（见 ContentSync::skipped 的各条原因）。
     // T472：与合并 apply/回滚/其他 model 写入共用 FLOW_LOCK——sync 读快照→探测运行期→落盘
     // 的“读-改-写”若不在锁内，可能与合并 apply 交叉并把新通道对齐结果覆盖丢失。
+    // T477：guard 留在 handler 作用域，覆盖同步之后的 apply=true `restart_rt_host`；
+    // 之前把它 move 进同步闭包，闭包返回即释放，重启会落在合并流程的窗口里。
     let _flow = crate::calibration::merged_rollback::lock_flow().await;
     let sync_state = Arc::clone(&state);
     let content_sync = match tokio::task::spawn_blocking(move || {
-        // 锁随闭包持有到同步完成；drop 后再继续响应。
-        let _flow = _flow;
         crate::model::sync_content_from_runtime(&sync_state)
     })
     .await

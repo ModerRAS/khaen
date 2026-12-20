@@ -4765,6 +4765,385 @@ async fn concurrent_merged_apply_and_aes67_input_sync_serialize_without_losing_e
     assert_eq!(job_after["job"]["applied"], json!(false), "{job_after}");
 }
 
+use std::sync::{Condvar, Mutex};
+
+use khaen_daemon::system::{DeviceInfo, ServiceSnapshot, SystemProbe};
+
+/// T477：可卡住 `restart_service` 的闸门；用来证明 AES67 apply 在重启期间仍持有 FLOW_LOCK。
+#[derive(Debug, Default)]
+struct RestartGate {
+    state: Mutex<RestartGateState>,
+    cv: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct RestartGateState {
+    entered: bool,
+    released: bool,
+}
+
+impl RestartGate {
+    fn enter_and_wait(&self) {
+        let mut state = self.state.lock().expect("restart gate lock");
+        state.entered = true;
+        self.cv.notify_all();
+        while !state.released {
+            state = self.cv.wait(state).expect("restart gate wait");
+        }
+    }
+
+    fn wait_until_entered(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = self.state.lock().expect("restart gate lock");
+        loop {
+            if state.entered {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, wait) = self
+                .cv
+                .wait_timeout(state, remaining)
+                .expect("restart gate wait");
+            state = next;
+            if wait.timed_out() {
+                return state.entered;
+            }
+        }
+    }
+
+    fn release(&self) {
+        self.state.lock().expect("restart gate lock").released = true;
+        self.cv.notify_all();
+    }
+}
+
+/// T477：只记录 systemctl 动作的假系统探针；不碰本机真实服务。
+#[derive(Debug)]
+struct RecordingSystemProbe {
+    calls: Arc<Mutex<Vec<String>>>,
+    restart_gate: Option<Arc<RestartGate>>,
+}
+
+impl RecordingSystemProbe {
+    fn new() -> (Self, Arc<Mutex<Vec<String>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                calls: Arc::clone(&calls),
+                restart_gate: None,
+            },
+            calls,
+        )
+    }
+
+    fn with_restart_gate(restart_gate: Arc<RestartGate>) -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            restart_gate: Some(restart_gate),
+        }
+    }
+
+    fn recorded(&self) -> Vec<String> {
+        self.calls.lock().expect("probe calls lock").clone()
+    }
+}
+
+impl SystemProbe for RecordingSystemProbe {
+    fn hostname(&self) -> Result<String, String> {
+        Ok("test-host".into())
+    }
+    fn kernel(&self) -> Result<String, String> {
+        Ok("test-kernel".into())
+    }
+    fn os(&self) -> Result<String, String> {
+        Ok("test-os".into())
+    }
+    fn devices(&self) -> Result<Vec<DeviceInfo>, String> {
+        Ok(Vec::new())
+    }
+    fn service(&self, _unit: &str) -> ServiceSnapshot {
+        ServiceSnapshot::default()
+    }
+    fn logs(&self, _unit: &str, _lines: usize) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    fn restart_service(&self, unit: &str) -> Result<(), String> {
+        self.calls
+            .lock()
+            .expect("probe calls lock")
+            .push(format!("restart:{unit}"));
+        if let Some(gate) = &self.restart_gate {
+            gate.enter_and_wait();
+        }
+        Ok(())
+    }
+    fn start_service(&self, unit: &str) -> Result<(), String> {
+        self.calls
+            .lock()
+            .expect("probe calls lock")
+            .push(format!("start:{unit}"));
+        Ok(())
+    }
+    fn stop_service(&self, unit: &str) -> Result<(), String> {
+        self.calls
+            .lock()
+            .expect("probe calls lock")
+            .push(format!("stop:{unit}"));
+        Ok(())
+    }
+}
+
+// T477：`POST /api/system/engine`（启停 rt-host）与 `POST /api/system/restart`（重启 rt-host）
+// 会替换/中止 rt-host 进程；必须与合并校准 apply/rollback 共用 FLOW_LOCK，不能在合并持锁的
+// prepare→commit 窗口内执行 systemctl。无锁时两个端点会提前 200 并调用假探针。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_merged_apply_blocks_system_lifecycle_endpoints() {
+    let state = support::TempStateDir::new("solve-merged-system-flow-lock");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let seeded = serde_json::to_vec_pretty(&merged_rollback_model()).expect("model json");
+    fs::write(state.path().join("model.json"), &seeded).expect("seed model");
+
+    let mut rt_status = support::host_link_fake::rt_status_document();
+    rt_status["actual_version"] = json!(7);
+    let transport = support::host_link_fake::FakeTransport::with_rt_status_and_channels(
+        rt_status,
+        merged_rollback_channels_status(),
+    );
+    let (probe, _calls) = RecordingSystemProbe::new();
+    let probe = Arc::new(probe);
+    let probe_dyn: Arc<dyn SystemProbe> = probe.clone();
+    let backend = JobManagerCalibration::new(state.path()).expect("calibration backend");
+    let link: Arc<HostLink> = support::injected_link(Arc::clone(&transport));
+    let mut server = support::spawn_at_with_service_link_and_system(
+        state.path(),
+        Arc::new(backend),
+        link,
+        probe_dyn,
+        khaen_daemon::system::RestartPolicy::enabled(),
+        khaen_daemon::system::engine_policy_from_value(Some("1")),
+    )
+    .await;
+    server.sign_in().await;
+    let job_id = run_solve_job(&server, &curve).await;
+
+    let gate = support::host_link_fake::OpGate::new();
+    transport.gate_next_op("commit", Arc::clone(&gate));
+    let merged_body = json!({ "job": job_id }).to_string();
+    let merged_fut = support::request_json(&server, "POST", "/api/model/calibration", &merged_body);
+    tokio::pin!(merged_fut);
+    let polled = tokio::time::timeout(Duration::from_millis(80), &mut merged_fut).await;
+    assert!(
+        polled.is_err(),
+        "T477: merged apply unexpectedly completed before the commit gate: {:?}",
+        polled.map(|response| (response.status, response.body_text()))
+    );
+    let waiter = Arc::clone(&gate);
+    tokio::task::spawn_blocking(move || waiter.wait_until_reached())
+        .await
+        .expect("gate waiter must not panic");
+
+    // 合并 apply 正卡在持有 FLOW_LOCK 的 commit 上；system 生命周期端点必须等锁。
+    let engine_fut = support::request_json(
+        &server,
+        "POST",
+        "/api/system/engine",
+        r#"{"action":"stop"}"#,
+    );
+    tokio::pin!(engine_fut);
+    let engine_early = tokio::time::timeout(Duration::from_millis(300), &mut engine_fut)
+        .await
+        .ok()
+        .map(|response| (response.status, response.body_text()));
+    let restart_fut = support::request_json(
+        &server,
+        "POST",
+        "/api/system/restart",
+        r#"{"target":"rt-host"}"#,
+    );
+    tokio::pin!(restart_fut);
+    let restart_early = tokio::time::timeout(Duration::from_millis(300), &mut restart_fut)
+        .await
+        .ok()
+        .map(|response| (response.status, response.body_text()));
+    let early_calls = probe.recorded();
+    // 无论红绿都先放行闸门，避免断言失败时把合并 apply 永远留在 commit 闸门上。
+    gate.release();
+    let merged = merged_fut.await;
+    assert_eq!(
+        merged.status,
+        200,
+        "T477: merged apply failed after gate release: {}",
+        merged.body_text()
+    );
+    assert!(
+        engine_early.is_none() && restart_early.is_none() && early_calls.is_empty(),
+        "T477: system endpoint(s) executed inside merged apply FLOW_LOCK: engine={engine_early:?} restart={restart_early:?} calls={early_calls:?}"
+    );
+    let engine = engine_fut.await;
+    assert_eq!(
+        engine.status,
+        200,
+        "T477: engine control failed after FLOW_LOCK was released: {}",
+        engine.body_text()
+    );
+    let restart = restart_fut.await;
+    assert_eq!(
+        restart.status,
+        200,
+        "T477: restart failed after FLOW_LOCK was released: {}",
+        restart.body_text()
+    );
+    let mut final_calls = probe.recorded();
+    final_calls.sort_unstable();
+    assert_eq!(
+        final_calls,
+        vec![
+            "restart:khaen-rt-host".to_string(),
+            "stop:khaen-rt-host".to_string()
+        ],
+        "T477: both system operations must run once after the merged apply completes"
+    );
+    let after: Value =
+        serde_json::from_slice(&fs::read(state.path().join("model.json")).expect("model after"))
+            .expect("model after JSON");
+    assert_eq!(after["version"], json!(4), "T477: {after}");
+    assert_eq!(after["cells"].as_array().map(Vec::len), Some(4), "{after}");
+}
+
+// T477：AES67 `PUT /api/aes67/input` 的 `apply=true` 会在内容对齐后 `systemctl restart`；
+// 该重启必须仍在 FLOW_LOCK 内。无锁时（旧实现把 guard move 进同步闭包，闭包结束即释放），
+// 合并 apply 可以在重启尚未返回时完成并改写 model。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aes67_apply_restart_holds_flow_lock_against_merged_apply() {
+    let state = support::TempStateDir::new("solve-merged-aes67-apply-restart-lock");
+    let (_layout, curve) = prepare_solve_project(state.path(), "demo");
+    let seeded = serde_json::to_vec_pretty(&merged_rollback_model()).expect("model json");
+    fs::write(state.path().join("model.json"), &seeded).expect("seed model");
+
+    let mut rt_status = support::host_link_fake::rt_status_document();
+    rt_status["actual_version"] = json!(7);
+    let transport = support::host_link_fake::FakeTransport::with_rt_status_and_channels(
+        rt_status,
+        merged_rollback_channels_status(),
+    );
+    let restart_gate = Arc::new(RestartGate::default());
+    let probe = Arc::new(RecordingSystemProbe::with_restart_gate(Arc::clone(
+        &restart_gate,
+    )));
+    let probe_dyn: Arc<dyn SystemProbe> = probe.clone();
+    let backend = JobManagerCalibration::new(state.path()).expect("calibration backend");
+    let link: Arc<HostLink> = support::injected_link(Arc::clone(&transport));
+    let mut server = support::spawn_at_with_service_link_and_system(
+        state.path(),
+        Arc::new(backend),
+        link,
+        probe_dyn,
+        khaen_daemon::system::RestartPolicy::enabled(),
+        khaen_daemon::system::engine_policy_from_value(None),
+    )
+    .await;
+    server.sign_in().await;
+    let job_id = run_solve_job(&server, &curve).await;
+
+    let aes67_body = json!({
+        "config": {
+            "schema": "khaen-aes67-input/v1",
+            "streams": [
+                {"group": "239.69.1.1", "port": 5004, "payload_type": 96, "channels": 2, "map": [0, 1]}
+            ]
+        },
+        "apply": true
+    })
+    .to_string();
+    let put_fut = support::request_json(&server, "PUT", "/api/aes67/input", &aes67_body);
+    tokio::pin!(put_fut);
+    let gate_waiter = Arc::clone(&restart_gate);
+    let waiter =
+        tokio::task::spawn_blocking(move || gate_waiter.wait_until_entered(Duration::from_secs(8)));
+    let entered = tokio::select! {
+        response = &mut put_fut => {
+            panic!(
+                "T477: AES67 PUT completed before its restart gate: {} {}",
+                response.status,
+                response.body_text()
+            );
+        }
+        entered = waiter => entered.expect("restart gate waiter must not panic"),
+    };
+    assert!(
+        entered,
+        "T477: AES67 apply did not reach restart while gate held"
+    );
+    let after_sync_model: Value = serde_json::from_slice(
+        &fs::read(state.path().join("model.json")).expect("model after sync"),
+    )
+    .expect("model after sync JSON");
+    let version_after_sync = after_sync_model["version"]
+        .as_u64()
+        .expect("model version after AES67 sync");
+
+    // PUT 正卡在 restart_rt_host（同步闭包已完成）；若锁已释放，合并 apply 可抢先完成。
+    let merged_body = json!({ "job": job_id }).to_string();
+    let merged_fut = support::request_json(&server, "POST", "/api/model/calibration", &merged_body);
+    tokio::pin!(merged_fut);
+    let merged_early = tokio::time::timeout(Duration::from_millis(300), &mut merged_fut)
+        .await
+        .ok()
+        .map(|response| (response.status, response.body_text()));
+    // 无论红绿都先放行重启闸门，避免把 AES67 PUT 永远卡在重启里。
+    restart_gate.release();
+    let put = put_fut.await;
+    assert_eq!(
+        put.status,
+        200,
+        "T477: AES67 apply failed after restart gate release: {}",
+        put.body_text()
+    );
+    let merged = if merged_early.is_some() {
+        None
+    } else {
+        Some(merged_fut.await)
+    };
+    assert!(
+        merged_early.is_none(),
+        "T477: merged apply finished while AES67 apply restart still held FLOW_LOCK: {merged_early:?}"
+    );
+    let merged = merged.expect("merged future must remain pending until gate release");
+    assert_eq!(
+        merged.status,
+        422,
+        "T477: stale merged plan must be rejected only after AES67 apply (incl. restart) finishes: {}",
+        merged.body_text()
+    );
+    assert_eq!(
+        merged.json()["error"]["code"],
+        json!("invalid_range"),
+        "{}",
+        merged.body_text()
+    );
+    let final_model: Value =
+        serde_json::from_slice(&fs::read(state.path().join("model.json")).expect("final model"))
+            .expect("final model JSON");
+    assert_eq!(
+        final_model["version"].as_u64(),
+        Some(version_after_sync),
+        "T477: refused merged apply must not overwrite the AES67 sync result: {final_model}"
+    );
+    assert_eq!(
+        final_model["cells"].as_array().map(Vec::len),
+        Some(4),
+        "T477: AES67 sync result must keep its four model cells: {final_model}"
+    );
+    assert_eq!(
+        probe.recorded(),
+        vec!["restart:khaen-rt-host".to_string()],
+        "T477: AES67 apply must restart rt-host exactly once"
+    );
+}
+
 // T476：旧的两阶段控制面写入（/api/prepare /api/commit /api/abort /api/surface /api/format /api/rollback）
 // 也直接改 rt-host 草稿；必须与合并 apply/rollback 共用 FLOW_LOCK。否则在合并 apply 持有草稿到 commit 的窗口里，
 // 这些请求可以覆盖或消费掉合并流程的草稿（commit/abort 甚至会让合并的 commit 拿到 token_invalid）。

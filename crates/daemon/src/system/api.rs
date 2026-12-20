@@ -716,6 +716,9 @@ pub(crate) async fn password(
 /// （它独占 ALSA 声卡，所以"停引擎"=释放声卡）。只有 KHAEN_ALLOW_ENGINE_CONTROL=1 才启用。
 ///
 /// 注意：**启动引擎不等于可以出声**——出声仍受操作窗口约束，本端点只管进程状态。
+///
+/// T477：启停 rt-host 的 systemctl 动作与合并校准 apply/rollback 共用 `FLOW_LOCK`；
+/// 等锁放在策略校验之后、调用探针之前，避免请求落在合并流程的 prepare→commit 窗口里。
 pub(crate) async fn engine(
     State(state): State<Arc<DaemonState>>,
     body: axum::body::Bytes,
@@ -762,6 +765,7 @@ pub(crate) async fn engine(
             }),
         );
     }
+    let _flow = crate::calibration::merged_rollback::lock_flow().await;
     let probe = Arc::clone(state.system_probe());
     let unit = RT_HOST_UNIT;
     let start = action == "start";
@@ -805,6 +809,7 @@ pub(crate) async fn engine(
 // ---------------------------------------------------------------------------
 
 /// POST /api/system/restart：{target:"rt-host"}；只有 KHAEN_ALLOW_RESTART=1 才启用。
+/// T477：与合并校准 apply/rollback 共用 `FLOW_LOCK`，重启不能插进合并流程的写-推窗口。
 pub(crate) async fn restart(
     State(state): State<Arc<DaemonState>>,
     body: axum::body::Bytes,
@@ -866,6 +871,7 @@ pub(crate) async fn restart(
             }),
         );
     }
+    let _flow = crate::calibration::merged_rollback::lock_flow().await;
     let probe = Arc::clone(state.system_probe());
     let unit = RT_HOST_UNIT;
     match tokio::task::spawn_blocking(move || probe.restart_service(unit)).await {

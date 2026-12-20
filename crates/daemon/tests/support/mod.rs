@@ -352,6 +352,45 @@ pub async fn spawn_at_with_service_and_link(
     .await
 }
 
+/// T477：同 [`spawn_at_with_service_and_link`]，但注入系统采集/重启/引擎策略（默认值会碰本机 systemctl）。
+/// 用于把 `/api/system/engine`、`/api/system/restart` 与合并校准流程放在同一个真实 router 上验并发。
+pub async fn spawn_at_with_service_link_and_system(
+    state_dir: &Path,
+    service: Arc<dyn CalibrationService>,
+    link: Arc<HostLink>,
+    probe: Arc<dyn SystemProbe>,
+    restart: RestartPolicy,
+    engine: RestartPolicy,
+) -> TestServer {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let state = DaemonState::new_with_auth(
+        EngineConfig::default(),
+        AuthConfig::for_tests(state_dir.to_path_buf()),
+    )
+    .expect("daemon state")
+    .with_bind(addr)
+    .with_calibration(service)
+    .with_host_link(link)
+    .with_motu(default_test_motu())
+    .with_system_probe(probe)
+    .with_restart_policy(restart)
+    .with_engine_policy(engine)
+    .with_sound_gate(Arc::new(khaen_daemon::speaker_test::AlwaysAllowGate));
+    let state = Arc::new(state);
+    let app = router(Arc::clone(&state)).into_make_service_with_connect_info::<SocketAddr>();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    TestServer {
+        addr: addr.to_string(),
+        state,
+        state_dir: state_dir.to_path_buf(),
+        session: None,
+        handle,
+        owned_dir: None,
+    }
+}
 /// 用临时状态目录 + 注入校准 job 服务启动服务（自动 setup/login）。
 pub async fn spawn_with_calibration(service: Arc<dyn CalibrationService>) -> TestServer {
     let dir = Arc::new(TempStateDir::new("calibration"));

@@ -400,6 +400,9 @@ pub(crate) fn discard(state: &DaemonState, job_id: &str) {
 /// T472：AES67 内容对齐与合并回滚的 `model_after_sha256` 也在这把锁内；T473：volume/mute/
 /// audio-profile 三段写路径的提交分支同样持锁。T474：启动下发与 plan_watch 的后台重编译/重推
 /// 用 [`lock_flow_blocking`] 等待此锁，避免在 HTTP prepare 与 commit 之间抢草稿或绕过 CAS 窗口。
+/// T477：系统页 `POST /api/system/engine`（start/stop）与 `POST /api/system/restart` 也持此锁，
+/// 避免在合并流程的读-改-写/引擎下发窗口内通过 systemctl 启停或重启 rt-host。
+/// 同轮把 `PUT /api/aes67/input`（apply=true）的 FLOW_LOCK guard 生命周期修正为覆盖同步后的重启。
 /// 边界：仍不经此锁的只有一次性初始化/迁移/测试写入；任何新的 HTTP/后台 model 写入口都必须
 /// 先持此锁，并补并发测试。
 static FLOW_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
