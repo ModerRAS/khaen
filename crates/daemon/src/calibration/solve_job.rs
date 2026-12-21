@@ -3981,4 +3981,238 @@ mod tests {
         let error = classify_ir_positions(&mixed_weight).expect_err("role conflict must fail");
         assert!(error.contains("conflicting metadata"), "{error}");
     }
+
+    // ---- multipoint fit_group numerical integration (real fit_peq, not just request shape) ----
+
+    fn multipoint_e2e_bump(freq_hz: f64, center_hz: f64, width_octaves: f64, gain_db: f64) -> f64 {
+        let octaves = (freq_hz / center_hz).log2();
+        gain_db * (-0.5 * (octaves / width_octaves).powi(2)).exp()
+    }
+
+    fn multipoint_e2e_curve(case_name: &str) -> MeasuredCurve {
+        let grid = log_grid(20.0, 20_000.0, 1.0 / 12.0);
+        let shape = |freq_hz: f64| match case_name {
+            "design_a" => {
+                multipoint_e2e_bump(freq_hz, 120.0, 0.45, 7.0)
+                    + multipoint_e2e_bump(freq_hz, 2_500.0, 0.5, -4.0)
+            }
+            "design_b" => {
+                multipoint_e2e_bump(freq_hz, 300.0, 0.35, 8.0)
+                    + multipoint_e2e_bump(freq_hz, 4_000.0, 0.5, -5.0)
+            }
+            "holdout_a" => {
+                multipoint_e2e_bump(freq_hz, 180.0, 0.5, 5.0)
+                    + multipoint_e2e_bump(freq_hz, 1_600.0, 0.45, -3.0)
+            }
+            "holdout_b" => {
+                multipoint_e2e_bump(freq_hz, 900.0, 0.4, 12.0)
+                    + multipoint_e2e_bump(freq_hz, 350.0, 0.3, -8.0)
+            }
+            other => panic!("unknown synthetic curve {other:?}"),
+        };
+        let reference = shape(1_000.0);
+        let values_db: Vec<f64> = grid
+            .iter()
+            .map(|freq_hz| shape(*freq_hz) - reference)
+            .collect();
+        assert!(grid.len() >= 2);
+        assert!(grid.windows(2).all(|pair| pair[1] > pair[0]));
+        assert!(values_db.iter().all(|value| value.is_finite()));
+        let sha256 = sha256_hex(format!("multipoint-e2e:{case_name}").as_bytes());
+        MeasuredCurve {
+            grid,
+            values_db,
+            sha256,
+        }
+    }
+
+    fn multipoint_e2e_position(
+        position_id: &str,
+        label: &str,
+        role: &'static str,
+        weight: f64,
+    ) -> ResolvedPosition {
+        ResolvedPosition {
+            position_id: position_id.to_string(),
+            label: label.to_string(),
+            role,
+            weight,
+        }
+    }
+
+    fn multipoint_e2e_measured(positions: &[(ResolvedPosition, &str)]) -> MeasuredByPosition {
+        let mut measured = BTreeMap::new();
+        for (position, case_name) in positions {
+            let mut channels = BTreeMap::new();
+            channels.insert(0_u16, multipoint_e2e_curve(case_name));
+            measured.insert(position.position_id.clone(), channels);
+        }
+        measured
+    }
+
+    fn multipoint_e2e_target(sample_rate_hz: u32) -> LoadedTarget {
+        let target = khaen_designer::targets::builtin_flat(
+            &khaen_designer::targets::BuiltinOptions::new(f64::from(sample_rate_hz)),
+        )
+        .expect("flat builtin target at solve sample rate");
+        let target_sha256 = target.target_sha256().to_string();
+        LoadedTarget {
+            curve_id: "multipoint-e2e-flat".to_string(),
+            curve_sha256: target_sha256.clone(),
+            points_sha256: target_sha256.clone(),
+            target,
+            target_sha256,
+        }
+    }
+
+    fn multipoint_e2e_fit_group(
+        target: &LoadedTarget,
+        channels: &[ChannelTarget],
+        positions: &[ResolvedPosition],
+        measured: &MeasuredByPosition,
+    ) -> GroupFit {
+        fit_group(
+            "multipoint-e2e",
+            "stereo",
+            48_000,
+            target,
+            channels,
+            &FitMeasurement::Multipoint {
+                positions,
+                measured,
+            },
+        )
+        .expect("multipoint fit_group must succeed with valid synthetic curves")
+    }
+
+    #[test]
+    fn multipoint_fit_group_uses_design_curves_and_keeps_holdout_read_only() {
+        let target = multipoint_e2e_target(48_000);
+        let channels = vec![ChannelTarget {
+            dac: 0,
+            group: "all".to_string(),
+            curve: "multipoint-e2e-flat".to_string(),
+        }];
+        let design = multipoint_e2e_position("pos-design", "Design", "design", 1.0);
+        let holdout = multipoint_e2e_position("pos-holdout", "Holdout", "validation", 1.0);
+        let positions = vec![design.clone(), holdout.clone()];
+
+        let baseline_measured = multipoint_e2e_measured(&[
+            (design.clone(), "design_a"),
+            (holdout.clone(), "holdout_a"),
+        ]);
+        let baseline = multipoint_e2e_fit_group(&target, &channels, &positions, &baseline_measured);
+        assert_eq!(
+            baseline.design.channels.len(),
+            1,
+            "one real channel was fitted"
+        );
+        assert_eq!(baseline.design.channels[0].name, "CH0");
+        let baseline_bands = baseline.design.channels[0].bands.clone();
+        assert!(
+            !baseline_bands.is_empty(),
+            "the fitted PEQ must contain real bands"
+        );
+        let baseline_stats = baseline.stats.get(&0).expect("CH0 fit stats present");
+        assert!(
+            baseline_stats["band_count"].as_u64().unwrap_or(0) > 0,
+            "fit report must carry a positive band count: {baseline_stats}"
+        );
+        // fit_group maps the validation position into the PEQ fit plan (otherwise fit_peq's
+        // pre-declared design/validation gate would reject the plan).
+
+        // Only the validation-position measured curve changes. The fitted PEQ, its
+        // design-side stats, and the design/holdout split must be byte-for-byte equal.
+        let holdout_measured = multipoint_e2e_measured(&[
+            (design.clone(), "design_a"),
+            (holdout.clone(), "holdout_b"),
+        ]);
+        let holdout_changed =
+            multipoint_e2e_fit_group(&target, &channels, &positions, &holdout_measured);
+        // The fitted coefficients must be identical. PeqDesign.source.measurement_sha256
+        // is an input-provenance hash over all positions (including holdout), so the whole
+        // PeqDesign struct is expected to differ there; the EQ result must not.
+        assert_eq!(
+            holdout_changed.design.channels, baseline.design.channels,
+            "changing only validation measured curve must not move fitted PEQ bands",
+        );
+        assert_eq!(holdout_changed.design.fs, baseline.design.fs);
+        assert_eq!(holdout_changed.design.mode, baseline.design.mode);
+        assert_eq!(
+            holdout_changed.design.allow_boost,
+            baseline.design.allow_boost
+        );
+        assert_eq!(holdout_changed.design.band_hz, baseline.design.band_hz);
+        assert_ne!(
+            holdout_changed.design.source.measurement_sha256,
+            baseline.design.source.measurement_sha256,
+            "the changed holdout curve must reach the fit provenance hash (real input, not aliased)",
+        );
+        assert_eq!(
+            holdout_changed.stats, baseline.stats,
+            "changing only validation measured curve must not move design fit stats"
+        );
+
+        // Now change only the design-position measured curve. The fit must follow it.
+        let design_measured = multipoint_e2e_measured(&[
+            (design.clone(), "design_b"),
+            (holdout.clone(), "holdout_a"),
+        ]);
+        let design_changed =
+            multipoint_e2e_fit_group(&target, &channels, &positions, &design_measured);
+        assert_ne!(
+            design_changed.design, baseline.design,
+            "changing the design measured curve must change the fitted PEQ"
+        );
+        assert_ne!(
+            design_changed.design.channels[0].bands, baseline_bands,
+            "design-position curve change must reach the fitted bands"
+        );
+    }
+
+    #[test]
+    #[ignore = "optional slow weight regression (~58s for two 2-design-position fits); run explicitly with --ignored"]
+    fn multipoint_fit_group_weights_multiple_design_positions() {
+        let target = multipoint_e2e_target(48_000);
+        let channels = vec![ChannelTarget {
+            dac: 0,
+            group: "all".to_string(),
+            curve: "multipoint-e2e-flat".to_string(),
+        }];
+        let front = multipoint_e2e_position("pos-front", "Front", "design", 4.0);
+        let rear = multipoint_e2e_position("pos-rear", "Rear", "design", 1.0);
+        let holdout = multipoint_e2e_position("pos-holdout", "Holdout", "validation", 1.0);
+        let front_heavy_positions = vec![front.clone(), rear.clone(), holdout.clone()];
+        let front_heavy_measured = multipoint_e2e_measured(&[
+            (front.clone(), "design_a"),
+            (rear.clone(), "design_b"),
+            (holdout.clone(), "holdout_a"),
+        ]);
+        let front_heavy = multipoint_e2e_fit_group(
+            &target,
+            &channels,
+            &front_heavy_positions,
+            &front_heavy_measured,
+        );
+
+        let rear_heavy = multipoint_e2e_position("pos-rear", "Rear", "design", 4.0);
+        let front_light = multipoint_e2e_position("pos-front", "Front", "design", 1.0);
+        let rear_heavy_positions = vec![rear_heavy.clone(), front_light.clone(), holdout.clone()];
+        let rear_heavy_measured = multipoint_e2e_measured(&[
+            (front_light, "design_a"),
+            (rear_heavy, "design_b"),
+            (holdout, "holdout_a"),
+        ]);
+        let rear_heavy = multipoint_e2e_fit_group(
+            &target,
+            &channels,
+            &rear_heavy_positions,
+            &rear_heavy_measured,
+        );
+
+        assert_ne!(
+            front_heavy.design.channels[0].bands, rear_heavy.design.channels[0].bands,
+            "swapping 4:1 design-position weights must change the weighted fitted PEQ"
+        );
+    }
 }
