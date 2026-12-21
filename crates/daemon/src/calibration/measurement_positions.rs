@@ -1,0 +1,798 @@
+//! `GET /api/calibration/measurement/positions?project=<id>`：已保存测量位置的只读视图。
+//!
+//! # 背景与选择
+//!
+//! WebUI 刷新后只能看到当前 job 的报告，而工程已保存的测量索引在
+//! `projects/<id>/measurement/measurement.json`。这个端点让前端随时能列出工程里已保存的测点。
+//!
+//! - 为什么不让前端继续读 job report：job 会轮转/过期，不是工程级真源；
+//!   `measurement.json` 才是持久来源。
+//! - 为什么不暴露文件路径或新增缓存/写接口：工程目录在 daemon 状态目录下，浏览器不应拿任意
+//!   路径；新增缓存文件会制造第二份真源，刷新后仍要读盘。
+//! - 选择：daemon 复用 [`parse_measurement_index`] 校验后，按 `position_id` 分组返回 JSON。
+//! - 备选（否）：把畸形/缺失索引当 200 空列表——会静默吞掉坏数据，违背「不冒充成功」。
+//!
+//! 代价/边界：只反映已持久化索引的元数据，不做求解合法性判断；混合（部分带 `position_id`、
+//! 部分不带）索引也如实返回两部分，求解阶段仍会拒绝混合索引。同一 `position_id` 的各条采集
+//! 应写一致的元数据；本端点按索引顺序取每个字段的首个非 null 值，不合并冲突、不写回、不编造默认值。
+//!
+//! 违背信号：端点写盘/触发求解/碰设备；绕过 [`is_valid_project_id`] 直接拼路径；把缺失元数据
+//! 编成默认值；把缺失/畸形索引伪装成 200 空列表；绕过 `api::routes()` 独立注册路由。
+//!
+//! # 响应（200）
+//!
+//! ```json
+//! {
+//!   "ok": true,
+//!   "schema": "khaen-calibration-measure-positions/v1",
+//!   "project": "demo",
+//!   "mode": "legacy" | "multipoint",
+//!   "positions": [{
+//!     "position_id": "front",
+//!     "label": "Front" | null,
+//!     "role": "design" | "validation" | null,
+//!     "weight": 1.0 | null,
+//!     "channels": [0, 1],
+//!     "capture_count": 2
+//!   }],
+//!   "unpositioned_channels": [2]
+//! }
+//! ```
+//!
+//! - `mode = "legacy"`：所有采集都没有 `position_id`（`positions = []`，
+//!   `unpositioned_channels` 列出全部去重通道）；`mode = "multipoint"`：至少一条采集带
+//!   `position_id`（正常应全部带；混合索引也如实列出已定位与未定位通道）。
+//! - `positions` 按 `position_id` 字节序升序；每个位置的 `channels` 升序去重；`capture_count`
+//!   是该 `position_id` 的采集条数。`label`/`role`/`weight` 原样反映索引中**已存储**的可选
+//!   元数据，未存储为 `null`（不编造）：求解时 `role = null` 等效 `"design"`、`weight = null`
+//!   等效 `1.0`；`label = null` 表示未存标签，UI 可显示未指定或 `position_id`。
+//! - `unpositioned_channels` 是未带 `position_id` 的采集通道，升序去重。
+//!
+//! # 状态码与错误体
+//!
+//! 全部沿用既有 `{"error":{"code","message","details":{}}}` 形状：
+//!
+//! - `400 invalid_request`：缺少/空白/非法 `project`（[`is_valid_project_id`]）、未知 query 参数；
+//! - `404 E_MEASURE_POSITIONS_PROJECT_NOT_FOUND`：`projects/<id>/` 不存在；
+//! - `404 E_MEASURE_POSITIONS_NOT_FOUND`：工程存在但 `measurement/measurement.json` 不存在；
+//! - `422 E_ANALYSIS_MEASUREMENT`：JSON 解析失败 / [`parse_measurement_index`] 校验失败 /
+//!   索引里的 `project` 与请求的工程不一致（复用分析侧稳定码，坏数据不静默修正）；
+//! - `500 internal_error`：其它读取文件错误。
+//!
+//! 路由注册在 [`crate::calibration::api::routes`]，因此落在 `/api` 既有鉴权中间件之后。
+//! 全部逻辑只读 `measurement.json` 与内存，不写文件、不碰设备状态。
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::{json, Value};
+
+use crate::calibration::analysis::{
+    parse_measurement_index, MeasurementIndex, E_ANALYSIS_MEASUREMENT,
+};
+use crate::calibration::measure_job::{
+    is_valid_project_id, PROJECT_MEASUREMENT_DIR, PROJECT_MEASUREMENT_INDEX,
+};
+use crate::calibration::service::{code, CalibrationError};
+use crate::calibration::targets::project_root;
+use crate::DaemonState;
+
+/// 响应 schema 常量。
+pub const MEASURE_POSITIONS_SCHEMA: &str = "khaen-calibration-measure-positions/v1";
+
+/// 工程目录不存在（404）。
+pub const E_MEASURE_POSITIONS_PROJECT_NOT_FOUND: &str = "E_MEASURE_POSITIONS_PROJECT_NOT_FOUND";
+/// 工程存在但没有已保存的测量索引（404）。
+pub const E_MEASURE_POSITIONS_NOT_FOUND: &str = "E_MEASURE_POSITIONS_NOT_FOUND";
+
+/// 一个测点的汇总（仅来自索引里已持久化的字段）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PositionSummary {
+    /// 测点 id。
+    pub position_id: String,
+    /// 索引中存储的显示标签；未存储为 None。
+    pub label: Option<String>,
+    /// 索引中存储的角色；未存储为 None（求解时默认 design）。
+    pub role: Option<String>,
+    /// 索引中存储的权重；未存储为 None（求解时默认 1.0）。
+    pub weight: Option<f64>,
+    /// 该测点覆盖的去重通道（升序）。
+    pub channels: Vec<u32>,
+    /// 该测点的采集条数。
+    pub capture_count: usize,
+}
+
+/// 解析后索引的只读列表视图。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PositionsListing {
+    /// 索引里的工程 id。
+    pub project: String,
+    /// `legacy`（全部未定位）或 `multipoint`（至少一条已定位）。
+    pub mode: &'static str,
+    /// 已定位测点（按 position_id 升序）。
+    pub positions: Vec<PositionSummary>,
+    /// 未定位采集的通道（升序去重）。
+    pub unpositioned_channels: Vec<u32>,
+}
+
+#[derive(Default)]
+struct PositionAccumulator {
+    label: Option<String>,
+    role: Option<String>,
+    weight: Option<f64>,
+    channels: BTreeSet<u32>,
+    capture_count: usize,
+}
+
+/// 纯函数：把已解析的测量索引汇总成位置列表（不读盘、不写盘）。
+///
+/// - 带 `position_id` 的采集按 id 分组（`BTreeMap`，结果按 id 字节序升序）；
+/// - 每组 `channels` 用 `BTreeSet` 去重升序，`capture_count` 按采集条数累计；
+/// - `label`/`role`/`weight` 取该组在索引顺序中的首个非 null 值（原样，不补默认值）；
+/// - 未带 `position_id` 的采集进入 `unpositioned_channels`（升序去重）；
+/// - 没有任何已定位采集时 `mode = "legacy"`，否则 `mode = "multipoint"`（混合索引如实列出两部分）。
+pub fn summarize_positions(index: &MeasurementIndex) -> PositionsListing {
+    let mut grouped: BTreeMap<String, PositionAccumulator> = BTreeMap::new();
+    let mut unpositioned: BTreeSet<u32> = BTreeSet::new();
+    for capture in &index.captures {
+        let Some(position_id) = capture.position_id.as_deref() else {
+            unpositioned.insert(capture.channel);
+            continue;
+        };
+        let entry = grouped.entry(position_id.to_string()).or_default();
+        entry.capture_count += 1;
+        entry.channels.insert(capture.channel);
+        if entry.label.is_none() {
+            entry.label = capture.position_label.clone();
+        }
+        if entry.role.is_none() {
+            entry.role = capture.position_role.clone();
+        }
+        if entry.weight.is_none() {
+            entry.weight = capture.position_weight;
+        }
+    }
+    let mode = if grouped.is_empty() {
+        "legacy"
+    } else {
+        "multipoint"
+    };
+    let positions = grouped
+        .into_iter()
+        .map(|(position_id, entry)| PositionSummary {
+            position_id,
+            label: entry.label,
+            role: entry.role,
+            weight: entry.weight,
+            channels: entry.channels.into_iter().collect(),
+            capture_count: entry.capture_count,
+        })
+        .collect();
+    PositionsListing {
+        project: index.project.clone(),
+        mode,
+        positions,
+        unpositioned_channels: unpositioned.into_iter().collect(),
+    }
+}
+
+/// 纯函数：把已解析索引构造成响应 JSON（不含 handler 追加的 `ok: true`）。
+pub fn build_positions_body(index: &MeasurementIndex) -> Value {
+    let listing = summarize_positions(index);
+    let positions: Vec<Value> = listing
+        .positions
+        .iter()
+        .map(|position| {
+            json!({
+                "position_id": position.position_id,
+                "label": position.label,
+                "role": position.role,
+                "weight": position.weight,
+                "channels": position.channels,
+                "capture_count": position.capture_count,
+            })
+        })
+        .collect();
+    json!({
+        "schema": MEASURE_POSITIONS_SCHEMA,
+        "project": listing.project,
+        "mode": listing.mode,
+        "positions": positions,
+        "unpositioned_channels": listing.unpositioned_channels,
+    })
+}
+
+/// `GET /api/calibration/measurement/positions?project=<id>`：只读列出已保存测点。
+pub(crate) async fn get_measurement_positions(
+    State(state): State<Arc<DaemonState>>,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Response {
+    match build_positions_response(state.state_dir(), query) {
+        Ok(value) => ok_json(value),
+        Err(error) => error.into_response(),
+    }
+}
+
+fn ok_json(mut value: Value) -> Response {
+    if let Some(object) = value.as_object_mut() {
+        // docs/API.md §1：成功体推荐 ok:true；新端点带上，不替代 schema。
+        object.insert("ok".to_string(), Value::Bool(true));
+    }
+    (StatusCode::OK, Json(value)).into_response()
+}
+
+fn query_params(
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Result<HashMap<String, String>, CalibrationError> {
+    match query {
+        Ok(Query(params)) => Ok(params),
+        Err(error) => Err(CalibrationError::invalid_request(
+            "<query>",
+            error.body_text(),
+        )),
+    }
+}
+
+fn reject_unknown_query(params: &HashMap<String, String>) -> Result<(), CalibrationError> {
+    for key in params.keys() {
+        if key != "project" {
+            return Err(CalibrationError::invalid_request(
+                key,
+                format!("unknown query parameter {key:?}: allowed parameters are project"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn required_project(params: &HashMap<String, String>) -> Result<String, CalibrationError> {
+    let Some(raw) = params.get("project") else {
+        return Err(CalibrationError::invalid_request(
+            "project",
+            "missing required query parameter \"project\"",
+        ));
+    };
+    if !is_valid_project_id(raw) {
+        return Err(CalibrationError::invalid_request(
+            "project",
+            format!(
+                "project must be 1..=64 ASCII letters/digits/-/_ (no path separators), got {raw:?}"
+            ),
+        ));
+    }
+    Ok(raw.clone())
+}
+
+fn project_not_found(project: &str, project_dir: &Path) -> CalibrationError {
+    CalibrationError::new(
+        StatusCode::NOT_FOUND,
+        E_MEASURE_POSITIONS_PROJECT_NOT_FOUND,
+        format!(
+            "the project {project:?} does not exist under the daemon state directory ({} is not a directory)",
+            project_dir.display()
+        ),
+    )
+    .with_detail("project", json!(project))
+}
+
+fn measurement_not_found(project: &str, index_path: &Path) -> CalibrationError {
+    CalibrationError::new(
+        StatusCode::NOT_FOUND,
+        E_MEASURE_POSITIONS_NOT_FOUND,
+        format!(
+            "the project {project:?} has no saved measurement index at {}: run the measure-only job first",
+            index_path.display()
+        ),
+    )
+    .with_detail("project", json!(project))
+}
+
+fn invalid_index(project: &str, index_path: &Path, message: impl Into<String>) -> CalibrationError {
+    CalibrationError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        E_ANALYSIS_MEASUREMENT,
+        message.into(),
+    )
+    .with_detail("project", json!(project))
+    .with_detail("index", json!(index_path.display().to_string()))
+}
+
+fn build_positions_response(
+    state_dir: &Path,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Result<Value, CalibrationError> {
+    let params = query_params(query)?;
+    reject_unknown_query(&params)?;
+    let project = required_project(&params)?;
+
+    let project_dir = project_root(state_dir, &project);
+    if !project_dir.is_dir() {
+        return Err(project_not_found(&project, &project_dir));
+    }
+    let index_path = project_dir
+        .join(PROJECT_MEASUREMENT_DIR)
+        .join(PROJECT_MEASUREMENT_INDEX);
+    if !index_path.is_file() {
+        return Err(measurement_not_found(&project, &index_path));
+    }
+    let bytes = fs::read(&index_path).map_err(|error| {
+        CalibrationError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            code::INTERNAL_ERROR,
+            format!(
+                "cannot read measurement index {}: {error}",
+                index_path.display()
+            ),
+        )
+        .with_detail("project", json!(project))
+    })?;
+    let raw: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        invalid_index(
+            &project,
+            &index_path,
+            format!(
+                "the measurement index at {} is not valid JSON: {error}",
+                index_path.display()
+            ),
+        )
+    })?;
+    let index = parse_measurement_index(&raw).map_err(|error| {
+        invalid_index(
+            &project,
+            &index_path,
+            format!(
+                "the measurement index at {} is invalid: {}",
+                index_path.display(),
+                error.message()
+            ),
+        )
+    })?;
+    if index.project != project {
+        return Err(
+            invalid_index(
+                &project,
+                &index_path,
+                format!(
+                    "the measurement index belongs to project {:?}, but the request is for project {:?}",
+                    index.project, project
+                ),
+            )
+            .with_detail("index_project", json!(index.project)),
+        );
+    }
+    Ok(build_positions_body(&index))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use khaen_host::EngineConfig;
+
+    use crate::auth::AuthConfig;
+    use crate::calibration::measure_job::CAPTURE_INDEX_SCHEMA;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU32 = AtomicU32::new(0);
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "khaen-daemon-measure-positions-{}-{tag}-{unique}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_state(state_dir: &Path) -> Arc<DaemonState> {
+        Arc::new(
+            DaemonState::new_with_auth(
+                EngineConfig {
+                    block_frames: 128,
+                    sample_rate: 48_000,
+                    input_channels: 2,
+                    output_channels: 2,
+                },
+                AuthConfig::for_tests(state_dir),
+            )
+            .expect("daemon state"),
+        )
+    }
+
+    fn write_index(state_dir: &Path, project: &str, value: &Value) {
+        let dir = project_root(state_dir, project).join(PROJECT_MEASUREMENT_DIR);
+        fs::create_dir_all(&dir).expect("create measurement dir");
+        fs::write(
+            dir.join(PROJECT_MEASUREMENT_INDEX),
+            serde_json::to_vec_pretty(value).expect("index json"),
+        )
+        .expect("write measurement index");
+    }
+
+    fn capture(channel: u32) -> Value {
+        json!({
+            "channel": channel,
+            "artifact": format!("captures/ch{channel}.wav"),
+            "sha256": "a".repeat(64),
+            "bytes": 16,
+            "sample_rate_hz": 48_000,
+            "channels": 1,
+            "frames": 16,
+        })
+    }
+
+    fn with_position(
+        mut capture: Value,
+        position_id: &str,
+        label: Option<&str>,
+        role: Option<&str>,
+        weight: Option<f64>,
+    ) -> Value {
+        let object = capture.as_object_mut().expect("capture object");
+        object.insert("position_id".to_string(), json!(position_id));
+        if let Some(label) = label {
+            object.insert("position_label".to_string(), json!(label));
+        }
+        if let Some(role) = role {
+            object.insert("position_role".to_string(), json!(role));
+        }
+        if let Some(weight) = weight {
+            object.insert("position_weight".to_string(), json!(weight));
+        }
+        capture
+    }
+
+    fn index(project: &str, captures: Vec<Value>) -> Value {
+        json!({
+            "schema": CAPTURE_INDEX_SCHEMA,
+            "project": project,
+            "captures": captures,
+        })
+    }
+
+    fn parsed(project: &str, captures: Vec<Value>) -> MeasurementIndex {
+        parse_measurement_index(&index(project, captures)).expect("valid measurement index")
+    }
+
+    async fn get_positions(
+        state: &Arc<DaemonState>,
+        params: &[(&str, &str)],
+    ) -> (StatusCode, Value) {
+        let mut query = HashMap::new();
+        for (key, value) in params {
+            query.insert((*key).to_string(), (*value).to_string());
+        }
+        let response = get_measurement_positions(State(Arc::clone(state)), Ok(Query(query))).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+            .await
+            .expect("response body");
+        let body = serde_json::from_slice(&bytes).expect("response json");
+        (status, body)
+    }
+
+    #[test]
+    fn schema_is_stable() {
+        assert_eq!(
+            MEASURE_POSITIONS_SCHEMA,
+            "khaen-calibration-measure-positions/v1"
+        );
+        assert_ne!(
+            E_MEASURE_POSITIONS_PROJECT_NOT_FOUND,
+            E_MEASURE_POSITIONS_NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn legacy_index_lists_all_channels_as_unpositioned() {
+        // 分析索引拒绝重复的 legacy 通道；三条不同通道验证升序去重输出。
+        let index = parsed("demo", vec![capture(2), capture(0), capture(1)]);
+        let listing = summarize_positions(&index);
+        assert_eq!(listing.project, "demo");
+        assert_eq!(listing.mode, "legacy");
+        assert!(listing.positions.is_empty());
+        assert_eq!(listing.unpositioned_channels, vec![0, 1, 2]);
+        assert_eq!(
+            build_positions_body(&index),
+            json!({
+                "schema": MEASURE_POSITIONS_SCHEMA,
+                "project": "demo",
+                "mode": "legacy",
+                "positions": [],
+                "unpositioned_channels": [0, 1, 2],
+            })
+        );
+    }
+
+    #[test]
+    fn multipoint_groups_positions_sorted_with_raw_metadata() {
+        // 索引顺序故意把 rear 放前面；输出必须按 position_id 排序（front < rear）。
+        let index = parsed(
+            "demo",
+            vec![
+                with_position(
+                    capture(3),
+                    "rear",
+                    Some("Rear"),
+                    Some("validation"),
+                    Some(0.5),
+                ),
+                with_position(capture(1), "front", None, Some("design"), Some(2.0)),
+                with_position(capture(0), "front", Some("Front"), None, None),
+                with_position(
+                    capture(2),
+                    "front",
+                    Some("Front"),
+                    Some("design"),
+                    Some(2.0),
+                ),
+            ],
+        );
+        let listing = summarize_positions(&index);
+        assert_eq!(listing.mode, "multipoint");
+        assert!(listing.unpositioned_channels.is_empty());
+        assert_eq!(
+            listing
+                .positions
+                .iter()
+                .map(|position| position.position_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["front", "rear"]
+        );
+        let front = &listing.positions[0];
+        assert_eq!(front.label.as_deref(), Some("Front"));
+        assert_eq!(front.role.as_deref(), Some("design"));
+        assert_eq!(front.weight, Some(2.0));
+        assert_eq!(front.channels, vec![0, 1, 2]);
+        assert_eq!(front.capture_count, 3);
+        let rear = &listing.positions[1];
+        assert_eq!(rear.label.as_deref(), Some("Rear"));
+        assert_eq!(rear.role.as_deref(), Some("validation"));
+        assert_eq!(rear.weight, Some(0.5));
+        assert_eq!(rear.channels, vec![3]);
+        assert_eq!(rear.capture_count, 1);
+        let body = build_positions_body(&index);
+        assert_eq!(body["schema"], json!(MEASURE_POSITIONS_SCHEMA));
+        assert_eq!(body["mode"], json!("multipoint"));
+        assert_eq!(body["positions"][0]["channels"], json!([0, 1, 2]));
+        assert_eq!(body["positions"][0]["capture_count"], json!(3));
+        assert_eq!(body["positions"][0]["weight"], json!(2.0));
+        assert_eq!(body["positions"][1]["position_id"], json!("rear"));
+    }
+
+    #[test]
+    fn missing_metadata_is_reported_as_null_not_invented() {
+        let index = parsed(
+            "demo",
+            vec![with_position(capture(0), "front", None, None, None)],
+        );
+        let body = build_positions_body(&index);
+        let position = &body["positions"][0];
+        assert_eq!(position["position_id"], json!("front"));
+        assert!(position["label"].is_null());
+        assert!(position["role"].is_null());
+        assert!(position["weight"].is_null());
+        assert_eq!(position["channels"], json!([0]));
+        assert_eq!(position["capture_count"], json!(1));
+    }
+
+    #[test]
+    fn same_channel_at_distinct_positions_is_listed_for_each_position() {
+        let index = parsed(
+            "demo",
+            vec![
+                with_position(capture(0), "b", None, None, None),
+                with_position(capture(0), "a", None, None, None),
+            ],
+        );
+        let listing = summarize_positions(&index);
+        assert_eq!(listing.mode, "multipoint");
+        assert_eq!(listing.positions.len(), 2);
+        assert_eq!(listing.positions[0].position_id, "a");
+        assert_eq!(listing.positions[0].channels, vec![0]);
+        assert_eq!(listing.positions[1].position_id, "b");
+        assert_eq!(listing.positions[1].channels, vec![0]);
+        assert_eq!(listing.positions[0].capture_count, 1);
+        assert_eq!(listing.positions[1].capture_count, 1);
+        assert!(listing.unpositioned_channels.is_empty());
+    }
+
+    #[test]
+    fn mixed_index_reports_positions_and_unpositioned_channels_truthfully() {
+        let index = parsed(
+            "demo",
+            vec![
+                with_position(
+                    capture(0),
+                    "front",
+                    Some("Front"),
+                    Some("design"),
+                    Some(1.0),
+                ),
+                capture(1),
+                capture(3),
+            ],
+        );
+        let body = build_positions_body(&index);
+        assert_eq!(body["mode"], json!("multipoint"));
+        assert_eq!(body["positions"].as_array().expect("positions").len(), 1);
+        assert_eq!(body["positions"][0]["position_id"], json!("front"));
+        assert_eq!(body["positions"][0]["capture_count"], json!(1));
+        assert_eq!(body["unpositioned_channels"], json!([1, 3]));
+    }
+
+    #[tokio::test]
+    async fn handler_requires_valid_project_query_with_400() {
+        let temp = TempDir::new("query");
+        let state = test_state(temp.path());
+        for params in [
+            vec![],
+            vec![("project", "")],
+            vec![("project", "  ")],
+            vec![("project", "../escape")],
+            vec![("project", "a/b")],
+            vec![("project", "a\\b")],
+        ] {
+            let (status, body) = get_positions(&state, &params).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "params: {params:?}");
+            assert_eq!(body["error"]["code"], json!(code::INVALID_REQUEST));
+            assert_eq!(body["error"]["details"]["field"], json!("project"));
+            assert!(body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty()));
+        }
+        let (status, body) = get_positions(&state, &[("project", "demo"), ("extra", "1")]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], json!(code::INVALID_REQUEST));
+        assert_eq!(body["error"]["details"]["field"], json!("extra"));
+    }
+
+    #[tokio::test]
+    async fn handler_reports_missing_project_and_missing_index_as_404() {
+        let temp = TempDir::new("notfound");
+        let state = test_state(temp.path());
+        let (status, body) = get_positions(&state, &[("project", "ghost")]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            body["error"]["code"],
+            json!(E_MEASURE_POSITIONS_PROJECT_NOT_FOUND)
+        );
+        assert_eq!(body["error"]["details"]["project"], json!("ghost"));
+
+        fs::create_dir_all(project_root(temp.path(), "empty")).expect("project dir");
+        let (status, body) = get_positions(&state, &[("project", "empty")]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], json!(E_MEASURE_POSITIONS_NOT_FOUND));
+        assert_eq!(body["error"]["details"]["project"], json!("empty"));
+    }
+
+    #[tokio::test]
+    async fn handler_maps_malformed_index_to_structured_analysis_error() {
+        let temp = TempDir::new("malformed");
+        let state = test_state(temp.path());
+        let dir = project_root(temp.path(), "broken").join(PROJECT_MEASUREMENT_DIR);
+        fs::create_dir_all(&dir).expect("measurement dir");
+        let index_path = dir.join(PROJECT_MEASUREMENT_INDEX);
+
+        // 非法 JSON。
+        fs::write(&index_path, b"{not json").expect("write malformed json");
+        let (status, body) = get_positions(&state, &[("project", "broken")]).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"]["code"], json!(E_ANALYSIS_MEASUREMENT));
+        assert_eq!(body["error"]["details"]["project"], json!("broken"));
+
+        // 合法 JSON 但索引校验失败（未知 schema）。
+        fs::write(
+            &index_path,
+            serde_json::to_vec(&json!({
+                "schema": "not-a-capture-index",
+                "project": "broken",
+                "captures": [],
+            }))
+            .expect("bad schema json"),
+        )
+        .expect("write bad schema");
+        let (status, body) = get_positions(&state, &[("project", "broken")]).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"]["code"], json!(E_ANALYSIS_MEASUREMENT));
+        assert!(body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("is not")));
+    }
+
+    #[tokio::test]
+    async fn handler_returns_saved_positions_after_refresh() {
+        let temp = TempDir::new("ok");
+        let state = test_state(temp.path());
+        write_index(
+            temp.path(),
+            "demo",
+            &index(
+                "demo",
+                vec![
+                    with_position(
+                        capture(3),
+                        "rear",
+                        Some("Rear"),
+                        Some("validation"),
+                        Some(0.5),
+                    ),
+                    with_position(
+                        capture(0),
+                        "front",
+                        Some("Front"),
+                        Some("design"),
+                        Some(2.0),
+                    ),
+                    with_position(
+                        capture(1),
+                        "front",
+                        Some("Front"),
+                        Some("design"),
+                        Some(2.0),
+                    ),
+                ],
+            ),
+        );
+        let (status, body) = get_positions(&state, &[("project", "demo")]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["schema"], json!(MEASURE_POSITIONS_SCHEMA));
+        assert_eq!(body["project"], json!("demo"));
+        assert_eq!(body["mode"], json!("multipoint"));
+        assert_eq!(body["positions"].as_array().expect("positions").len(), 2);
+        assert_eq!(body["positions"][0]["position_id"], json!("front"));
+        assert_eq!(body["positions"][0]["channels"], json!([0, 1]));
+        assert_eq!(body["positions"][0]["capture_count"], json!(2));
+        assert_eq!(body["positions"][1]["position_id"], json!("rear"));
+        assert_eq!(body["positions"][1]["role"], json!("validation"));
+        assert_eq!(body["positions"][1]["weight"], json!(0.5));
+        assert_eq!(body["unpositioned_channels"], json!([]));
+
+        // 第二次调用结果相同：再次读盘得到同一份列表（幂等只读）。
+        let (status2, body2) = get_positions(&state, &[("project", "demo")]).await;
+        assert_eq!(status2, StatusCode::OK);
+        assert_eq!(body2, body);
+    }
+
+    #[tokio::test]
+    async fn handler_rejects_index_belonging_to_another_project() {
+        let temp = TempDir::new("mismatch");
+        let state = test_state(temp.path());
+        write_index(
+            temp.path(),
+            "demo",
+            &index(
+                "other",
+                vec![with_position(capture(0), "front", None, None, None)],
+            ),
+        );
+        let (status, body) = get_positions(&state, &[("project", "demo")]).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"]["code"], json!(E_ANALYSIS_MEASUREMENT));
+        assert_eq!(body["error"]["details"]["project"], json!("demo"));
+        assert_eq!(body["error"]["details"]["index_project"], json!("other"));
+    }
+}
