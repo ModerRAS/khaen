@@ -20,7 +20,10 @@ const messages = {
     engineStopOk: '停止引擎',
     retryReadbackTitle: '让设备监督器立刻重试回读？',
     retryReadbackMessage: '会让设备监督器立刻重读设备速率/状态，可能短暂中断音频；不会修改配置。确认吗？',
-    retryReadbackOk: '重试回读'
+    retryReadbackOk: '重试回读',
+    planRollbackTitle: '回滚到方案 v{version}？',
+    planRollbackMessage: '将把当前生效方案切回历史版本 v{version}（daemon 会新建一个回滚版本，历史不删除）；引擎按新方案重配，音频可能短暂中断。确认吗？',
+    planRollbackOk: '回滚方案'
   }
 }
 

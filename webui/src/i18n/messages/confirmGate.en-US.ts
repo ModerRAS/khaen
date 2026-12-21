@@ -20,7 +20,10 @@ const messages = {
     engineStopOk: 'Stop engine',
     retryReadbackTitle: 'Ask the device supervisor to retry the readback now?',
     retryReadbackMessage: 'The device supervisor will immediately re-read the device rate/state; audio may be interrupted briefly. No configuration is changed. Continue?',
-    retryReadbackOk: 'Retry readback'
+    retryReadbackOk: 'Retry readback',
+    planRollbackTitle: 'Roll back to plan v{version}?',
+    planRollbackMessage: 'The active plan will switch back to historical version v{version} (the daemon records a new rollback version; history is kept). The engine will reconfigure to the new plan and audio may be interrupted briefly. Continue?',
+    planRollbackOk: 'Roll back plan'
   }
 }
 

@@ -20,6 +20,9 @@ import { formatDaemonError } from '@/api/daemonError'
 import { apiClient } from '@/stores/session'
 import { ElMessage } from 'element-plus'
 import { refreshStatus, statusState } from '@/stores/status'
+import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import { useConfirmGate } from '@/components/common/useConfirmGate'
+import { planRollbackConfirm } from '@/components/common/confirmGate'
 
 const { t } = useI18n({ useScope: 'global' })
 const route = useRoute()
@@ -144,6 +147,27 @@ async function onPlanFile(event: Event): Promise<void> {
   } finally {
     busy.value = false
   }
+}
+
+/**
+ * 方案历史回滚的确认门（T486）：单击只摆确认框（不创建草稿、不 commit）；
+ * 确认后才走 rollbackTo() 的 POST /api/rollback + POST /api/commit 两阶段。
+ * 背景：回滚会切回旧方案并让引擎按新方案重配（可能短暂中断音频），与 T378/T402 的统一确认门一致。
+ */
+const {
+  prompt: rollbackConfirm,
+  running: rollbackConfirmRunning,
+  ask: askRollbackConfirm,
+  approve: approveRollbackConfirm,
+  cancel: cancelRollbackConfirm
+} = useConfirmGate<PlanHistoryEntry>(async (entry) => {
+  await rollbackTo(entry)
+})
+
+/** 单击历史行的「回滚」：只摆确认框，不直接发写请求。 */
+function requestRollback(entry: PlanHistoryEntry): void {
+  if (busy.value || rollbackConfirmRunning.value) return
+  askRollbackConfirm(planRollbackConfirm(t, { version: entry.version }), entry)
 }
 
 /** 回滚 = daemon 创建一个新版本（历史不删）；草稿签发 token，commit 才生效。 */
@@ -336,9 +360,9 @@ onMounted(() => {
                 v-else
                 class="k-btn k-btn--sm ghost"
                 type="button"
-                :disabled="busy"
+                :disabled="busy || rollbackConfirmRunning"
                 :title="t('planV2.rollbackHint')"
-                @click="rollbackTo(entry)"
+                @click="requestRollback(entry)"
               >
                 {{ t('planV2.rollback') }}
               </button>
@@ -441,6 +465,17 @@ onMounted(() => {
       <ChannelAttrsEditor />
     </section>
 
+    <!-- 二次确认（T486）：回滚会切回旧方案并让引擎按新方案重配，可能短暂中断音频；历史不删除。 -->
+    <ConfirmDialog
+      :open="rollbackConfirm !== null"
+      :title="rollbackConfirm?.title ?? ''"
+      :message="rollbackConfirm?.message ?? ''"
+      :ok-label="rollbackConfirm?.ok ?? ''"
+      :cancel-label="t('confirmGate.cancel')"
+      :busy="rollbackConfirmRunning"
+      @confirm="approveRollbackConfirm"
+      @cancel="cancelRollbackConfirm"
+    />
   </div>
 </template>
 

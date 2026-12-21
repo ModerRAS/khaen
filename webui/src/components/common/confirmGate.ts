@@ -140,3 +140,15 @@ export function retryReadbackConfirm(t: ConfirmTranslate): ConfirmPrompt {
     ok: t('confirmGate.retryReadbackOk')
   }
 }
+
+/**
+ * 「方案历史回滚」确认（T486）：回滚会切回旧方案并 commit，引擎按新方案重配（可能短暂中断音频）；
+ * 历史不删除（daemon 新建一个回滚版本）。沿用 T378/T402 的统一二次确认门。
+ */
+export function planRollbackConfirm(t: ConfirmTranslate, input: { version: number }): ConfirmPrompt {
+  return {
+    title: t('confirmGate.planRollbackTitle', { version: input.version }),
+    message: t('confirmGate.planRollbackMessage', { version: input.version }),
+    ok: t('confirmGate.planRollbackOk')
+  }
+}
