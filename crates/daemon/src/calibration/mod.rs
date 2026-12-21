@@ -70,13 +70,13 @@ pub(crate) mod merged_rollback;
 pub mod mic;
 pub mod model_artifact;
 pub mod not_wired;
+pub mod post_fir;
 pub mod rt_host_backend;
 pub mod service;
 pub mod solve_apply;
 pub mod solve_backend;
 pub mod solve_job;
 pub mod store;
-pub mod t403_fir;
 pub mod targets;
 pub mod wizard;
 

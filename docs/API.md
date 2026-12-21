@@ -599,7 +599,7 @@ reason}, applied:false, notes}`。写盘失败不掩盖真实错误（`error.cod
 
 ### 7.3 求解 job（`calibration_solve`，T28：工程测量 + 按组曲线 -> 求解结果 + 编译好的方案）
 
-四步链的第 3 步（D-037/D-038）。它**不测量、不开设备、不出声**：吃工程目录里前两步已经落盘的测量（`projects/<id>/measurement/`）与分析产物，按"当前布局派生出的组 -> 用户目标曲线"做 PEQ 拟合，把结果编译成 ABI v3 方案字节并过 host 准入预算。请求显式给 `inputs.fir` 时还调用 `design_t403_fir_lanes` 做 T403 每 lane 混合相位 FIR（单 lane 门失败回退 δ@D），把 `fir_lanes` 写进 `solution.json` 并把方案编译为 **ABI v4**（`post_fir`）；不给 `inputs.fir` 时行为/字节与旧链路相同（ABI v3）。判定恒 **`PREDICTED_ONLY`**（拟合残差 + 准入），没有 remeasure/holdout，**不是测量 PASS**。**job 本身永不 apply**；第 4 步"应用"是用户显式调用的两阶段控制面操作，T38 起对本 kind 生效（plan 在工程目录，apply 前先对账，见本节 apply 条）。
+四步链的第 3 步（D-037/D-038）。它**不测量、不开设备、不出声**：吃工程目录里前两步已经落盘的测量（`projects/<id>/measurement/`）与分析产物，按"当前布局派生出的组 -> 用户目标曲线"做 PEQ 拟合，把结果编译成 ABI v3 方案字节并过 host 准入预算。请求显式给 `inputs.fir` 时还调用 `design_post_fir_lanes` 做 T403 每 lane 混合相位 FIR（单 lane 门失败回退 δ@D），把 `fir_lanes` 写进 `solution.json` 并把方案编译为 **ABI v4**（`post_fir`）；不给 `inputs.fir` 时行为/字节与旧链路相同（ABI v3）。判定恒 **`PREDICTED_ONLY`**（拟合残差 + 准入），没有 remeasure/holdout，**不是测量 PASS**。**job 本身永不 apply**；第 4 步"应用"是用户显式调用的两阶段控制面操作，T38 起对本 kind 生效（plan 在工程目录，apply 前先对账，见本节 apply 条）。
 
 | 方法 | 路径 | 请求 | 成功响应 |
 |---|---|---|---|

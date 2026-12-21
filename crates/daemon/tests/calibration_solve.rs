@@ -2039,7 +2039,7 @@ async fn solve_apply_missing_plan_file_keeps_plan_unavailable() {
 // 8) T403b：可选 inputs.fir -> ABI v4 plan + solution.fir_lanes -> artifact
 // ---------------------------------------------------------------------------
 
-fn t403_fir_request() -> khaen_daemon::calibration::solve_job::SolveFirInputs {
+fn post_fir_request() -> khaen_daemon::calibration::solve_job::SolveFirInputs {
     khaen_daemon::calibration::solve_job::SolveFirInputs {
         taps: 1024,
         band_hz: [500.0, 8000.0],
@@ -2053,7 +2053,7 @@ fn t403_fir_request() -> khaen_daemon::calibration::solve_job::SolveFirInputs {
         band_cap: None,
         // Loose gate for this synthetic 240-sample delta fixture: this test is about
         // wiring/serialization/compile, not about the T403 quality thresholds (the real
-        // IR gate replay is t403_fir::tests::real_t403_project_irs_through_gate_match_the_measured_gate_table).
+        // IR gate replay is post_fir::tests::real_t403_project_irs_through_gate_match_the_measured_gate_table).
         limits: Some([100.0, 1000.0, 100.0]),
     }
 }
@@ -2066,7 +2066,7 @@ fn solve_with_explicit_fir_writes_abi_v4_plan_and_solution_carries_fir_lanes() {
     let layout = group.layout.clone().expect("derived layout");
     let curve = default_curve_group(project.path(), "front", &layout);
     let mut request = request("demo", curves(&[("front", &curve)]));
-    request.fir = Some(t403_fir_request());
+    request.fir = Some(post_fir_request());
 
     let solved = solve_project(project.path(), &request, &group).expect("FIR solve");
     let solution = &solved.solution;
@@ -2196,7 +2196,7 @@ fn solve_with_fir_rejects_an_unmeasured_lane_and_touches_no_artifacts() {
     let curve = default_curve_group(project.path(), "front", &layout);
     let mut request = request("demo", curves(&[("front", &curve)]));
     request.channels = Some(4); // lanes 0/1 are measured; lane 3 exists in the plan but has no IR
-    let mut fir = t403_fir_request();
+    let mut fir = post_fir_request();
     fir.lanes = vec![0, 3];
     request.fir = Some(fir);
     let error = solve_project(project.path(), &request, &group).expect_err("unmeasured FIR lane");
@@ -2219,7 +2219,7 @@ fn solve_input_validation_covers_fir_shape() {
         stimulus: None,
         block_size: None,
         channels: None,
-        fir: Some(t403_fir_request()),
+        fir: Some(post_fir_request()),
     };
     validate_solve_inputs(&base()).expect("the test FIR request is valid");
     let mut empty = base();
@@ -2287,7 +2287,7 @@ async fn solve_job_accepts_optional_fir_inputs_and_writes_a_v4_plan() {
     let (_layout, curve) = prepare_solve_project(state.path(), "demo");
     let server = spawn_solve_daemon(&state).await;
     let mut body = solve_body("demo", "front", &curve);
-    body["inputs"]["fir"] = json!(t403_fir_request());
+    body["inputs"]["fir"] = json!(post_fir_request());
     let created = create_solve_job(&server, &body).await;
     assert_eq!(created.status, 202, "{}", created.body_text());
     let created = created.json();

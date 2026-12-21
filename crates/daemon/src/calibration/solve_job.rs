@@ -113,8 +113,8 @@ use khaen_calibration::plan_compile::{
 };
 use khaen_calibration::positions::{MultipointPlan, MultipointPosition};
 use khaen_core::plan::{PostFirSection, MAX_POST_FIR_TAPS};
+use khaen_designer::mixed_phase::{MixedPhaseSpec, PhasePolicy, TargetPoint as T403TargetPoint};
 use khaen_designer::modal_peq::{ChannelPeq, CurvePoint, PeqDesign};
-use khaen_designer::mixed_phase::{PhasePolicy, MixedPhaseSpec, TargetPoint as T403TargetPoint};
 use khaen_designer::targets::TargetCurve;
 use khaen_host::admission::{admit, AdmissionLimits, DEFAULT_MAX_DAC_CHANNELS};
 
@@ -125,8 +125,8 @@ use crate::calibration::measure_job::{
     is_valid_project_id, PROJECT_MANIFEST_FILE, PROJECT_MEASUREMENT_DIR, PROJECT_MEASUREMENT_INDEX,
 };
 use crate::calibration::measure_tool::TOOL_RECEIPT_FILE;
-use crate::calibration::t403_fir::{
-    design_t403_fir_lanes, post_fir_section_from_outcomes, T403FirLaneInput, T403FirLaneOutcome,
+use crate::calibration::post_fir::{
+    design_post_fir_lanes, post_fir_section_from_outcomes, PostFirLaneInput, PostFirLaneOutcome,
 };
 use crate::calibration::targets::{
     is_curve_id, read_curve_file, CurveReadError, GroupsDerivation, GROUP_ALL, GROUP_CUSTOM,
@@ -1385,15 +1385,15 @@ pub fn settle_plan_channels(
 /// 一次求解里 T403 FIR 的设计结果（plan 的 post_fir 段与 solution 的审计块共用同一份 outcomes）。
 struct FirSolveData {
     spec: MixedPhaseSpec,
-    outcomes: Vec<T403FirLaneOutcome>,
+    outcomes: Vec<PostFirLaneOutcome>,
     section: PostFirSection,
 }
 
-/// 为显式请求的 lane 跑 `design_t403_fir_lanes`，并把结果装配成覆盖全部 plan lane 的 post_fir 段。
+/// 为显式请求的 lane 跑 `design_post_fir_lanes`，并把结果装配成覆盖全部 plan lane 的 post_fir 段。
 ///
 /// 单 lane 门失败/设计错误是回退（未通过 lane 不产生 FIR，由 `post_fir_section_from_outcomes` 写 δ@D）；
 /// 只有配置/输入错误（lane 未测/无目标、参数非法、重复 lane）才让整个求解结构化失败。
-fn solve_t403_fir(
+fn solve_post_fir(
     fir: &SolveFirInputs,
     sample_rate_hz: u32,
     plan_channels: u16,
@@ -1439,16 +1439,16 @@ fn solve_t403_fir(
             ));
         }
     }
-    let inputs: Vec<T403FirLaneInput<'_>> = ordered_lanes
+    let inputs: Vec<PostFirLaneInput<'_>> = ordered_lanes
         .iter()
-        .map(|lane| T403FirLaneInput {
+        .map(|lane| PostFirLaneInput {
             lane: *lane,
             ir: ir_samples.get(lane).map_or(&[][..], Vec::as_slice),
             target: targets.get(lane).map_or(&[][..], Vec::as_slice),
             spec: &spec,
         })
         .collect();
-    let outcomes = design_t403_fir_lanes(&inputs).map_err(|error| {
+    let outcomes = design_post_fir_lanes(&inputs).map_err(|error| {
         SolveError::new(
             E_SOLVE_FIR,
             STAGE_SOLVE_G,
@@ -1492,7 +1492,7 @@ fn fir_lanes_solution_json(section: &PostFirSection) -> Value {
 }
 
 /// 一条 T403 lane 的审计记录（Applied 带系数 sha/长度；回退带门诊断或错误码）。
-fn fir_outcome_json(outcome: &T403FirLaneOutcome) -> Value {
+fn fir_outcome_json(outcome: &PostFirLaneOutcome) -> Value {
     let mut value = json!({
         "lane": outcome.lane,
         "status": outcome.status.as_str(),
@@ -1536,7 +1536,7 @@ fn fir_diagnostics_json(fir: &FirSolveData, plan_channels: u16) -> Value {
     json!({
         "schema": FIR_SOLUTION_SCHEMA,
         "in_plan": true,
-        "route": "T403 per-lane FIR designed by design_t403_fir_lanes; non-applied lanes are delta@D",
+        "route": "T403 per-lane FIR designed by design_post_fir_lanes; non-applied lanes are delta@D",
         "spec": {
             "taps": fir.spec.taps,
             "band_hz": fir.spec.band_hz,
@@ -2562,7 +2562,7 @@ pub fn solve_project_with_stimulus(
     };
     // T403 FIR 只在显式请求 inputs.fir 时设计；未请求时下面的输出与旧路径逐字节相同。
     let fir_plan = match &request.fir {
-        Some(fir) => Some(solve_t403_fir(
+        Some(fir) => Some(solve_post_fir(
             fir,
             sample_rate_hz,
             plan_channels,
