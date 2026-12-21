@@ -279,8 +279,9 @@ pub struct HfMixedPhaseBudgetMode {
     pub pre_ringing_threshold_db: f64,
     /// Dirac 角色时间窗（Main 2ms/Support 5ms/Sub 15ms）。
     pub role: ChannelRole,
-    /// 分频后的 HF 支路校正频带（Hz）。
-    pub band_hz: [f64; 2],
+    /// 可选覆盖 HF 支路校正频带（Hz）；`None`（默认）沿用 `HfMixedPhaseOptions.spec.band_hz`，
+    /// 避免预算模式与固定/CLI 配置各自持有固定起点的第二份真值。
+    pub band_hz: Option<[f64; 2]>,
 }
 
 impl HfMixedPhaseBudgetMode {
@@ -293,7 +294,7 @@ impl HfMixedPhaseBudgetMode {
             phase_budget_fractions: vec![1.0, 0.75, 0.5, 0.25],
             pre_ringing_threshold_db: -40.0,
             role: ChannelRole::Main,
-            band_hz: [20.0, 20_000.0],
+            band_hz: None,
         }
     }
 }
@@ -443,7 +444,7 @@ pub fn design_hf_mixed_phase(
         let mut request = BudgetMixedPhaseRequest::new(
             budget.total_delay_ms,
             budget.taps_candidates.clone(),
-            budget.band_hz,
+            budget.band_hz.unwrap_or(opts.spec.band_hz),
             budget.role,
         );
         request.other_stages_delay_ms = other;
@@ -792,7 +793,10 @@ mod tests {
         // 本用例只验证共同 D 接线与真实系数改写，显式放宽到 −35 dB（不放宽任何生产默认）。
         b.pre_ringing_threshold_db = -35.0;
         b.role = ChannelRole::Main;
-        b.band_hz = [500.0, 20_000.0];
+        assert_eq!(
+            b.band_hz, None,
+            "预算模式默认沿用 opts.spec 的可配置 HF 支路频带"
+        );
         o.budget = Some(b);
         let result = match design_hf_mixed_phase(&plants, &cfg, &xover, &o) {
             Ok(r) => r,
@@ -852,7 +856,6 @@ mod tests {
         b.taps_candidates = vec![2048];
         b.delay_fractions = vec![0.5];
         b.phase_budget_fractions = vec![0.5];
-        b.band_hz = [500.0, 20_000.0];
         b.role = ChannelRole::Main;
         assert_eq!(b.pre_ringing_threshold_db, -40.0);
         o.budget = Some(b);
