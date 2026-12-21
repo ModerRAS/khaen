@@ -16,7 +16,7 @@
 //!
 //! ## 为什么不能直接复用 tests/objectives_v2.rs 的合成夹具
 //! 那个夹具的 H 在座位之间是秩 1 的（证明见
-//! t96_objectives_v2_fixture_is_spatially_rank_one）：所有座位看到的空间图样完全相同，
+//! objectives_v2_fixture_is_spatially_rank_one）：所有座位看到的空间图样完全相同，
 //! 任何 MIMO 滤波都退化成全局标量，声源数在物理上没有自由度可言。因此本扫描另建
 //! 模态房间模型（刚性壁矩形房间的模态求和 Green 函数），使 H 在座位之间有真实的
 //! 干涉/秩结构。
@@ -479,7 +479,7 @@ fn fixture_like_objectives_v2_h() -> Vec<Vec<Vec<Cx>>> {
 }
 
 #[test]
-fn t96_objectives_v2_fixture_is_spatially_rank_one() {
+fn objectives_v2_fixture_is_spatially_rank_one() {
     // 该夹具每频点只有 2 个声源、5 个座位；H 的每行都是同一 2-向量乘一个复数标量，
     // 因此"座位之间的空间关系"与声源配比无关 → MIMO 无空间自由度，声源数无法被扫描。
     // 这正是本扫描必须另建模态房间模型的原因。
@@ -515,7 +515,7 @@ fn per_bin_seat_std(input: &SceneInput) -> Vec<f64> {
 }
 
 #[test]
-fn t96_modal_scene_has_spatial_degrees_of_freedom() {
+fn modal_scene_has_spatial_degrees_of_freedom() {
     // 模态房间模型必须在座位之间有真实的空间差异，否则 N 扫描没有意义。
     let input = scene(8, 5, &dense_bins());
     let n_bins = input.freqs_hz.len();
@@ -722,7 +722,7 @@ fn print_compact(rows: &[Row]) {
 ///       -- --ignored --nocapture
 #[test]
 #[ignore = "T96 声源数扫描：分钟级；按 SCALING.md 手工运行 --ignored --nocapture"]
-fn t96_source_count_scaling() {
+fn source_count_scaling() {
     let dense = dense_bins();
     let sparse = log_bins();
 

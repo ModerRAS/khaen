@@ -606,7 +606,7 @@ fn art_delay_off_vs_on_n8_n22() {
 /// 小合成场景端到端：验证延迟层默认关闭不改报告形状、开启时报告块完整、
 /// 搜索不变量成立（不追求数值结论——数值结论在 #[ignore] 的 T97 实验里）。
 #[test]
-fn t97_delay_layer_end_to_end_smoke() {
+fn delay_layer_end_to_end_smoke() {
     let n_bins = 6usize;
     let freqs: Vec<f64> = (0..n_bins)
         .map(|i| (7 + 2 * i) as f64 * FS / 8192.0)
@@ -698,7 +698,7 @@ fn t97_delay_layer_end_to_end_smoke() {
 /// （2048 → 512 → 128）时它才可能有可测空间。N=8 单场景，单跑对照。
 #[test]
 #[ignore = "T97 抽头敏感性：分钟级；手工运行 --ignored --nocapture"]
-fn t97_delay_effect_vs_tap_budget_n8() {
+fn delay_effect_vs_tap_budget_n8() {
     let input = scene(8, 5, &dense_bins());
     println!("\n### 抽头预算敏感性（N=8，dense 247 bin；延迟上限随 taps 收紧）");
     for (taps, delay_samples, max_delay_ms) in [
@@ -744,7 +744,7 @@ fn t97_delay_effect_vs_tap_budget_n8() {
 /// 经 2048-tap 频域采样 FIR 实现后的逐源响应误差。
 #[test]
 #[ignore = "T97 目标的实现误差诊断：手工运行 --ignored --nocapture"]
-fn t97_target_attainment_diagnostic_n8() {
+fn target_attainment_diagnostic_n8() {
     let input = scene(8, 5, &dense_bins());
     let run_off = run_scene(&input, &RunConfig::default()).expect("off");
     let plan = BandPlan::from_centers(&input.band_centers_hz, &input.freqs_hz);
@@ -887,7 +887,7 @@ fn t97_target_attainment_diagnostic_n8() {
 /// 用坐标下降在 delta ∈ {0,120,240,480,720,960} 上最小化 TA（含 FIR 响应 + 物理压力）。
 #[test]
 #[ignore = "T97 实现层延迟探针：手工运行 --ignored --nocapture"]
-fn t97_realization_aware_delay_probe_n8() {
+fn realization_aware_delay_probe_n8() {
     let input = scene(8, 5, &dense_bins());
     let plan = BandPlan::from_centers(&input.band_centers_hz, &input.freqs_hz);
     let g_b0 = baseline::b0_gains(input.source_ids.len(), input.freqs_hz.len());

@@ -651,7 +651,7 @@ fn smoke_scene() -> SceneInput {
 /// 门禁快测：默认关闭时报告形状逐字节不变（无 impl_aware 字段）；打开时给出实现感知块与
 /// 可实现在性建议，且不劣化目标达成度。
 #[test]
-fn t99_impl_aware_smoke() {
+fn impl_aware_smoke() {
     let input = smoke_scene();
     let plan = BandPlan::from_centers(&input.band_centers_hz, &input.freqs_hz);
     assert!(
@@ -742,7 +742,7 @@ const TAP_LADDER: [usize; 8] = [256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
 /// 「达到 ≤1.0 dB / ≤0.5 dB 各需要多少 tap」。
 #[test]
 #[ignore = "T99 抽头预算曲线：分钟级；按 FIR-IMPL.md 手工运行 --ignored --nocapture"]
-fn t99_tap_budget_curve_n8() {
+fn tap_budget_curve_n8() {
     let input = scene(8, 5, &dense_bins());
     println!(
         "\n=== T99 tap budget curve: N=8, 5 design + 2 holdout seats, K={} bins {:.1}-{:.1} Hz ===",
@@ -808,7 +808,7 @@ fn t99_tap_budget_curve_n8() {
 // 能不能把 TA 拉下来。这就是「目标不可实现时换设计网格」而不是硬截断。
 #[test]
 #[ignore = "T99 设计网格抽稀：手工运行 --ignored --nocapture"]
-fn t99_fit_grid_coarsening_n8() {
+fn fit_grid_coarsening_n8() {
     let input = scene(8, 5, &dense_bins());
     println!(
         "\n=== T99 fit-grid coarsening (N=8, K={}) ===",
@@ -877,7 +877,7 @@ fn main_compare(n_src: usize, taps_list: &[usize]) {
 
 #[test]
 #[ignore = "T99 主对比 N=8：分钟级；手工运行 --ignored --nocapture"]
-fn t99_main_compare_n8() {
+fn main_compare_n8() {
     main_compare(8, &[2048, 4096, 8192, 16384]);
 }
 
@@ -885,7 +885,7 @@ fn t99_main_compare_n8() {
 /// 带外直通之间的取舍。
 #[test]
 #[ignore = "T99 锚点权重扫描：手工运行 --ignored --nocapture"]
-fn t99_anchor_weight_sweep_n8() {
+fn anchor_weight_sweep_n8() {
     let input = scene(8, 5, &dense_bins());
     println!("\n=== T99 anchor weight / density sweep (N=8) ===");
     print_header();
@@ -926,7 +926,7 @@ fn t99_anchor_weight_sweep_n8() {
 
 #[test]
 #[ignore = "T99 主对比 N=22：分钟级；手工运行 --ignored --nocapture"]
-fn t99_main_compare_n22() {
+fn main_compare_n22() {
     main_compare(22, &[2048, 4096, 8192, 16384]);
 }
 
@@ -937,7 +937,7 @@ fn t99_main_compare_n22() {
 // 四个格子上用默认值再跑一遍，保证报告里的数字与出厂默认一致。
 #[test]
 #[ignore = "T99 调优默认值确认：手工运行 --ignored --nocapture"]
-fn t99_tuned_default_confirm() {
+fn tuned_default_confirm() {
     println!("\n=== T99 tuned default (gram_load_rel=1e-4) confirmation ===");
     print_header();
     for n_src in [8usize, 22] {
@@ -961,7 +961,7 @@ fn t99_tuned_default_confirm() {
 // ---------------------------------------------------------------- 实验：方案 B（交替优化）
 #[test]
 #[ignore = "T99 方案 B 交替优化对比：手工运行 --ignored --nocapture"]
-fn t99_mode_b_n8() {
+fn mode_b_n8() {
     let input = scene(8, 5, &dense_bins());
     println!("\n=== T99 mode A vs mode B (alternating), N=8 ===");
     print_header();
@@ -989,7 +989,7 @@ fn t99_mode_b_n8() {
 
 #[test]
 #[ignore = "T99 可实现在性与降级建议：手工运行 --ignored --nocapture"]
-fn t99_realizability_advice_n8() {
+fn realizability_advice_n8() {
     let input = scene(8, 5, &dense_bins());
     println!(
         "\n=== T99 realizability advice (N=8, K={}) ===",
@@ -1023,7 +1023,7 @@ fn t99_realizability_advice_n8() {
 
 #[test]
 #[ignore = "T99 Tikhonov 加载敏感性：手工运行 --ignored --nocapture"]
-fn t99_gram_load_sweep_n8() {
+fn gram_load_sweep_n8() {
     let input = scene(8, 5, &dense_bins());
     println!("\n=== T99 gram_load_rel sweep (N=8) ===");
     print_header();

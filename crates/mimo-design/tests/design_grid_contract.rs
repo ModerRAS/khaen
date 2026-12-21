@@ -62,7 +62,7 @@ fn assert_flat_at(h: &[f64], freqs: &[f64], expected_db: f64, tolerance_db: f64)
 }
 
 #[test]
-fn t94_off_grid_design_frequencies_are_rejected_not_snapped() {
+fn off_grid_design_frequencies_are_rejected_not_snapped() {
     // T49 式整数 Hz 网格（20/40/80/160 Hz）在 65536 点网格上不是 bin：
     // 20 Hz -> 27.3067 bin，40 Hz -> 54.6133 bin。
     let off_grid = [20.0, 40.0, 80.0, 160.0];
@@ -83,7 +83,7 @@ fn t94_off_grid_design_frequencies_are_rejected_not_snapped() {
 }
 
 #[test]
-fn t94_identity_target_on_contiguous_grid_is_exact_delay() {
+fn identity_target_on_contiguous_grid_is_exact_delay() {
     // 每 bin 都是控制点 -> 无需插值；整条链必须精确是 δ_D。
     let bins: Vec<usize> = (30..=341).collect();
     let freqs = freqs_of(&bins);
@@ -110,7 +110,7 @@ fn t94_identity_target_on_contiguous_grid_is_exact_delay() {
 }
 
 #[test]
-fn t94_band_boost_on_contiguous_grid_is_realized_with_bounded_taps() {
+fn band_boost_on_contiguous_grid_is_realized_with_bounded_taps() {
     let bins: Vec<usize> = (30..=341).collect();
     let freqs = freqs_of(&bins);
     let h = design(&bins, 2.0, DELAY);
@@ -147,7 +147,7 @@ fn t94_band_boost_on_contiguous_grid_is_realized_with_bounded_taps() {
 /// （undelay/rot 两处符号与注释相反），控制点之间残留多余相位，于是"恒等目标"
 /// 被实现成控制点 -1.16…-2.77 dB、Σ|h|=1.58。T95 成对修正后恒等目标精确为 δ_D。
 #[test]
-fn t94_identity_target_on_sparse_log_grid_must_be_flat() {
+fn identity_target_on_sparse_log_grid_must_be_flat() {
     let bins: Vec<usize> = (30..=341).step_by(10).collect();
     let freqs = freqs_of(&bins);
     let h = design(&bins, 1.0, DELAY);
