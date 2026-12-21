@@ -219,7 +219,7 @@ fn csv_rt60_for_band(csv: &str, label: &str, center_hz: f64) -> Option<(Option<f
 }
 
 #[test]
-fn t75_rt60_artifacts_are_written_by_default_and_do_not_block_pipeline() {
+fn rt60_artifacts_are_written_by_default_and_do_not_block_pipeline() {
     let (root, snapshot) = run_job(acoustic_config(), Rt60StageConfig::default());
     // RT60 后处理不得改变 stage 结果：fake 引擎测量段通过，FitP 仍如实 NOT_WIRED 失败。
     assert_eq!(snapshot.state, JobState::Failed);
@@ -254,7 +254,7 @@ fn t75_rt60_artifacts_are_written_by_default_and_do_not_block_pipeline() {
 }
 
 #[test]
-fn t75_no_rt60_disables_postprocessing_but_records_status() {
+fn no_rt60_disables_postprocessing_but_records_status() {
     let (root, snapshot) = run_job(acoustic_config(), Rt60StageConfig::disabled());
     let kind_list = kinds(&snapshot);
     assert!(kind_list.contains(&"rt60_status"), "kinds: {kind_list:?}");
@@ -270,7 +270,7 @@ fn t75_no_rt60_disables_postprocessing_but_records_status() {
 }
 
 #[test]
-fn t75_external_real_ir_produces_valid_rt60_and_csd_artifacts() {
+fn external_real_ir_produces_valid_rt60_and_csd_artifacts() {
     let dir = temp_path("ir-input");
     std::fs::create_dir_all(&dir).expect("mkdir");
     let ir_path = dir.join("ir-FL.wav");
@@ -300,7 +300,7 @@ fn t75_external_real_ir_produces_valid_rt60_and_csd_artifacts() {
 }
 
 #[test]
-fn t75_rt60_failure_is_nonblocking_and_records_warning() {
+fn rt60_failure_is_nonblocking_and_records_warning() {
     let dir = temp_path("bad-ir");
     std::fs::create_dir_all(&dir).expect("mkdir");
     let bad = dir.join("bad.wav");

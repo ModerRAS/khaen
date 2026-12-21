@@ -226,7 +226,7 @@ fn approx(a: f64, b: f64, tolerance: f64) {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t64_peq_fit_flat_modal_detection_and_cut_only() {
+fn peq_fit_flat_modal_detection_and_cut_only() {
     let fs = 48_000;
     let plan = plan_6_3(fs);
     let quality = quality_pass(&plan, 6);
@@ -306,7 +306,7 @@ fn t64_peq_fit_flat_modal_detection_and_cut_only() {
 }
 
 #[test]
-fn t64_peq_fit_flat_residual_meets_wide_band_goal() {
+fn peq_fit_flat_residual_meets_wide_band_goal() {
     let fs = 48_000;
     let plan = plan_6_3(fs);
     let quality = quality_pass(&plan, 6);
@@ -346,7 +346,7 @@ fn t64_peq_fit_flat_residual_meets_wide_band_goal() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t64_peq_fit_tilt10_target_is_bound_and_reported() {
+fn peq_fit_tilt10_target_is_bound_and_reported() {
     let fs = 48_000;
     let plan = plan_6_3(fs);
     let quality = quality_pass(&plan, 6);
@@ -396,7 +396,7 @@ fn t64_peq_fit_tilt10_target_is_bound_and_reported() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t64_peq_fit_boost_cap_is_clamped_and_dips_are_reported() {
+fn peq_fit_boost_cap_is_clamped_and_dips_are_reported() {
     let fs = 48_000;
     let plan = plan_6_3(fs);
     let quality = quality_pass(&plan, 6);
@@ -440,7 +440,7 @@ fn t64_peq_fit_boost_cap_is_clamped_and_dips_are_reported() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t64_peq_fit_trim_reaches_headroom_floor() {
+fn peq_fit_trim_reaches_headroom_floor() {
     let fs = 48_000;
     let plan = plan_6_3(fs);
     let quality = quality_pass(&plan, 6);
@@ -465,7 +465,7 @@ fn t64_peq_fit_trim_reaches_headroom_floor() {
 }
 
 #[test]
-fn t64_peq_fit_headroom_infeasible_is_rejected() {
+fn peq_fit_headroom_infeasible_is_rejected() {
     let fs = 48_000;
     let plan = plan_6_3(fs);
     let quality = quality_pass(&plan, 6);
@@ -485,7 +485,7 @@ fn t64_peq_fit_headroom_infeasible_is_rejected() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t64_peq_fit_target_fir_is_linear_phase_and_reported() {
+fn peq_fit_target_fir_is_linear_phase_and_reported() {
     let fs = 48_000;
     let plan = plan_6_3(fs);
     let quality = quality_pass(&plan, 6);
@@ -526,7 +526,7 @@ fn t64_peq_fit_target_fir_is_linear_phase_and_reported() {
 }
 
 #[test]
-fn t64_peq_fit_target_fir_can_be_disabled() {
+fn peq_fit_target_fir_can_be_disabled() {
     let fs = 48_000;
     let plan = plan_6_3(fs);
     let quality = quality_pass(&plan, 6);
@@ -544,7 +544,7 @@ fn t64_peq_fit_target_fir_can_be_disabled() {
 }
 
 #[test]
-fn t64_peq_fit_target_fir_group_delay_is_taps_minus_one_over_two() {
+fn peq_fit_target_fir_group_delay_is_taps_minus_one_over_two() {
     // F-16 唯一延迟定义：线性相位 target FIR 的固有群延迟 GD=(taps-1)/2，只由系数承载；
     // 奇 taps -> 整数，偶 taps -> 半整数（半整数同样不能被忽略/四舍五入）。
     let fs = 48_000;
@@ -581,7 +581,7 @@ fn t64_peq_fit_target_fir_group_delay_is_taps_minus_one_over_two() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t64_peq_fit_holdout_does_not_change_baseline_p() {
+fn peq_fit_holdout_does_not_change_baseline_p() {
     let fs = 48_000;
     let plan = plan_6_3(fs);
     let quality = quality_pass(&plan, 6);
@@ -640,7 +640,7 @@ fn t64_peq_fit_holdout_does_not_change_baseline_p() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t64_peq_fit_quality_gates_are_enforced() {
+fn peq_fit_quality_gates_are_enforced() {
     let fs = 48_000;
     let plan = plan_6_3(fs);
     let target = flat_target(fs);
@@ -676,7 +676,7 @@ fn t64_peq_fit_quality_gates_are_enforced() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t64_peq_fit_rejects_invalid_inputs() {
+fn peq_fit_rejects_invalid_inputs() {
     let fs = 48_000;
     let plan = plan_6_3(fs);
     let quality = quality_pass(&plan, 6);
@@ -755,7 +755,7 @@ fn t64_peq_fit_rejects_invalid_inputs() {
 }
 
 #[test]
-fn t64_peq_fit_rejects_custom_target_and_allows_only_flat_tilt10() {
+fn peq_fit_rejects_custom_target_and_allows_only_flat_tilt10() {
     // F-15（用户裁决）：现行目标只有 flat 与 tilt10。其它 sha256 不再降级为 `custom`
     // 继续拟合，而是稳定返回 E_FIT_TARGET（prepare_target 单元级 + fit 入口集成级）。
     let fs = 48_000;
@@ -790,7 +790,7 @@ fn t64_peq_fit_rejects_custom_target_and_allows_only_flat_tilt10() {
 }
 
 #[test]
-fn t64_peq_fit_options_validation_rules() {
+fn peq_fit_options_validation_rules() {
     let mut options = PeqFitOptions::default();
     options.target_fir.taps = 8_192; // > 4096
     assert_eq!(
@@ -817,7 +817,7 @@ fn t64_peq_fit_options_validation_rules() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t64_peq_fit_is_deterministic_and_artifacts_bind_report_hash() {
+fn peq_fit_is_deterministic_and_artifacts_bind_report_hash() {
     let fs = 48_000;
     let plan = plan_6_3(fs);
     let quality = quality_pass(&plan, 6);
@@ -889,7 +889,7 @@ fn t64_peq_fit_is_deterministic_and_artifacts_bind_report_hash() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t64_peq_fit_respects_contract_limits_and_shelf_quota() {
+fn peq_fit_respects_contract_limits_and_shelf_quota() {
     let fs = 48_000;
     let plan = plan_6_3(fs);
     let quality = quality_pass(&plan, 6);
@@ -918,7 +918,7 @@ fn t64_peq_fit_respects_contract_limits_and_shelf_quota() {
 }
 
 #[test]
-fn t64_peq_fit_low_band_trusted_off_skips_below_60hz() {
+fn peq_fit_low_band_trusted_off_skips_below_60hz() {
     let fs = 48_000;
     let plan = plan_6_3(fs);
     let quality = quality_pass(&plan, 6);
@@ -946,7 +946,7 @@ fn t64_peq_fit_low_band_trusted_off_skips_below_60hz() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t64_peq_fit_channel_work_band_limits_modal_and_wide_bands() {
+fn peq_fit_channel_work_band_limits_modal_and_wide_bands() {
     let fs = 48_000;
     let plan = plan_6_3(fs);
     let quality = quality_pass(&plan, 6);
@@ -978,7 +978,7 @@ fn t64_peq_fit_channel_work_band_limits_modal_and_wide_bands() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t64_peq_fit_rule_2a_failure_is_reported_honestly() {
+fn peq_fit_rule_2a_failure_is_reported_honestly() {
     let fs = 48_000;
     let plan = plan_6_3(fs);
     let quality = quality_pass(&plan, 6);
@@ -1069,7 +1069,7 @@ fn rule_fixture(fs: u32, design_bad: bool, holdout_bad: bool) -> (FitContext, Ch
 }
 
 #[test]
-fn t64_peq_fit_rule_pass_bits_are_design_only_and_holdout_is_separate() {
+fn peq_fit_rule_pass_bits_are_design_only_and_holdout_is_separate() {
     // design pass + holdout 差：design pass 位不受 holdout 影响，holdout 单列 false。
     let (context, input, channel) = rule_fixture(48_000, false, true);
     let mut warnings = Vec::new();
@@ -1097,7 +1097,7 @@ fn t64_peq_fit_rule_pass_bits_are_design_only_and_holdout_is_separate() {
 }
 
 #[test]
-fn t64_peq_fit_report_keeps_holdout_rules_separate_from_design_pass() {
+fn peq_fit_report_keeps_holdout_rules_separate_from_design_pass() {
     let fs = 48_000;
     let plan = plan_6_3(fs);
     let quality = quality_pass(&plan, 6);
@@ -1143,7 +1143,7 @@ fn t64_peq_fit_report_keeps_holdout_rules_separate_from_design_pass() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t64_peq_fit_writes_evidence_examples_when_requested() {
+fn peq_fit_writes_evidence_examples_when_requested() {
     let Ok(dir) = std::env::var("KHAEN_T64_EVIDENCE_DIR") else {
         return;
     };

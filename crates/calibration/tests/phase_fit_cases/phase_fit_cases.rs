@@ -301,7 +301,7 @@ fn t65_assert_ok(output: &PhaseFitOutput) {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t65_phase_fit_estimates_relative_delays_and_integer_contract() {
+fn phase_fit_estimates_relative_delays_and_integer_contract() {
     let plan = t65_plan(1, 1);
     let label = t65_design_label(&plan, 0);
     let taus = [100.0, 90.0, 120.0, 110.0, 130.0];
@@ -348,7 +348,7 @@ fn t65_phase_fit_estimates_relative_delays_and_integer_contract() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t65_phase_fit_polarity_detects_invert_and_compensates() {
+fn phase_fit_polarity_detects_invert_and_compensates() {
     let plan = t65_plan(1, 1);
     let label = t65_design_label(&plan, 0);
     let taus = [50.0, 60.0, 70.0, 80.0, 90.0];
@@ -387,7 +387,7 @@ fn t65_phase_fit_polarity_detects_invert_and_compensates() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t65_phase_fit_unknown_polarity_never_guessed() {
+fn phase_fit_unknown_polarity_never_guessed() {
     let plan = t65_plan(1, 1);
     let label = t65_design_label(&plan, 0);
     let taus = [40.0, 50.0, 60.0, 70.0, 80.0];
@@ -426,7 +426,7 @@ fn t65_phase_fit_unknown_polarity_never_guessed() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t65_phase_fit_design_quality_gate() {
+fn phase_fit_design_quality_gate() {
     let plan = t65_plan(1, 1);
     let label = t65_design_label(&plan, 0);
     let taus = [10.0, 20.0, 30.0, 40.0, 50.0];
@@ -465,7 +465,7 @@ fn t65_phase_fit_design_quality_gate() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t65_phase_fit_rejects_holdout_and_unknown_responses() {
+fn phase_fit_rejects_holdout_and_unknown_responses() {
     let plan = t65_plan(1, 1);
     let label = t65_design_label(&plan, 0);
     let taus = [10.0, 20.0, 30.0, 40.0, 50.0];
@@ -503,7 +503,7 @@ fn t65_phase_fit_rejects_holdout_and_unknown_responses() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t65_phase_fit_reference_position_must_be_explicit_and_relative_delays_invariant() {
+fn phase_fit_reference_position_must_be_explicit_and_relative_delays_invariant() {
     let plan = t65_plan(2, 1);
     let label0 = t65_design_label(&plan, 0);
     let label1 = t65_design_label(&plan, 1);
@@ -553,7 +553,7 @@ fn t65_phase_fit_reference_position_must_be_explicit_and_relative_delays_invaria
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t65_phase_fit_channel_bands_override_and_validation() {
+fn phase_fit_channel_bands_override_and_validation() {
     let plan = t65_plan(1, 1);
     let label = t65_design_label(&plan, 0);
     let taus = [100.0, 100.0, 60.0, 60.0, 80.0];
@@ -627,7 +627,7 @@ fn t65_phase_fit_channel_bands_override_and_validation() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t65_phase_fit_common_d0_removed_exactly_once() {
+fn phase_fit_common_d0_removed_exactly_once() {
     // aligned_segment：raw 相位 = ω(d0+τ)，去相位一次后残余相位 = ωτ。
     let simple_grid = vec![
         100.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 12_000.0, 16_000.0,
@@ -751,7 +751,7 @@ fn t65_phase_fit_common_d0_removed_exactly_once() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t65_phase_fit_contract_rejects_over_200ms_delay() {
+fn phase_fit_contract_rejects_over_200ms_delay() {
     let plan = t65_plan(1, 1);
     let label = t65_design_label(&plan, 0);
     // FL 比最晚通道早 9800 samples -> D=9800 > 9600@48k（200 ms）。
@@ -770,7 +770,7 @@ fn t65_phase_fit_contract_rejects_over_200ms_delay() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t65_phase_fit_search_boundary_rejects_instead_of_guessing() {
+fn phase_fit_search_boundary_rejects_instead_of_guessing() {
     let plan = t65_plan(1, 1);
     let label = t65_design_label(&plan, 0);
     // 默认搜索 ±50 ms = ±2400 samples；真值 -2403 恰在窗口外但主瓣仍触及边界 -> 峰落边界。
@@ -814,7 +814,7 @@ fn t65_residual_delay(points: &[PhaseFitPoint], options: &PhaseFitOptions) -> f6
 }
 
 #[test]
-fn t65_phase_fit_fir_execution_direction_is_correct() {
+fn phase_fit_fir_execution_direction_is_correct() {
     let plan = t65_plan(1, 1);
     let label = t65_design_label(&plan, 0);
     let taus = [100.0, 120.0, 90.0, 130.0, 110.0];
@@ -885,7 +885,7 @@ fn t65_phase_fit_fir_execution_direction_is_correct() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t65_phase_fit_fractional_residual_and_sign_convention() {
+fn phase_fit_fractional_residual_and_sign_convention() {
     let plan = t65_plan(1, 1);
     let label = t65_design_label(&plan, 0);
     let taus = [100.4, 100.0, 100.6, 100.2, 100.8];
@@ -937,7 +937,7 @@ fn t65_phase_fit_fractional_residual_and_sign_convention() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t65_phase_fit_deterministic_json_and_artifact_write() {
+fn phase_fit_deterministic_json_and_artifact_write() {
     let plan = t65_plan(1, 1);
     let label = t65_design_label(&plan, 0);
     let taus = [100.0, 90.0, 120.0, 110.0, 130.0];
@@ -980,7 +980,7 @@ fn t65_phase_fit_deterministic_json_and_artifact_write() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t65_phase_fit_rejects_bad_options_and_points() {
+fn phase_fit_rejects_bad_options_and_points() {
     let plan = t65_plan(1, 1);
     let label = t65_design_label(&plan, 0);
     let responses = t65_responses(
@@ -1055,7 +1055,7 @@ fn t65_phase_fit_rejects_bad_options_and_points() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t65_phase_fit_band_insufficient_rejects() {
+fn phase_fit_band_insufficient_rejects() {
     let plan = t65_plan(1, 1);
     let label = t65_design_label(&plan, 0);
     let mut responses = t65_responses(
@@ -1129,7 +1129,7 @@ fn t65_quality_with_polarity(
 }
 
 #[test]
-fn t65_phase_fit_t63_polarity_cross_check() {
+fn phase_fit_t63_polarity_cross_check() {
     let plan = t65_plan(1, 1);
     let label = t65_design_label(&plan, 0);
     let taus = [10.0, 20.0, 30.0, 40.0, 50.0];
@@ -1159,7 +1159,7 @@ fn t65_phase_fit_t63_polarity_cross_check() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t65_phase_fit_single_channel_plan() {
+fn phase_fit_single_channel_plan() {
     let plan = t65_plan_with(1, 1, T65_D0, T65_PHASE_REF, vec!["FL".to_string()]);
     let label = t65_design_label(&plan, 0);
     let responses = t65_responses(&plan, &label, &[120.0], &[1]);
@@ -1180,7 +1180,7 @@ fn t65_phase_fit_single_channel_plan() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t65_phase_fit_channel_index_mapping() {
+fn phase_fit_channel_index_mapping() {
     let plan = t65_plan(1, 1);
     let label = t65_design_label(&plan, 0);
     let taus = [100.0, 90.0, 120.0, 110.0, 130.0];
@@ -1224,7 +1224,7 @@ fn t65_phase_fit_channel_index_mapping() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t65_phase_fit_writes_evidence_examples_when_requested() {
+fn phase_fit_writes_evidence_examples_when_requested() {
     let evidence_dir = match std::env::var("KHAEN_T65_EVIDENCE_DIR") {
         Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
         _ => return,
@@ -1314,7 +1314,7 @@ fn t65_shifted(signal: &[f64], delay: usize) -> Vec<f64> {
 }
 
 #[test]
-fn t65_phase_fit_time_domain_convolution_matches_measured_domain_conj() {
+fn phase_fit_time_domain_convolution_matches_measured_domain_conj() {
     // 确定性宽带白噪激励 + 整数样本延迟 + 反相：物理信号级夹具。
     let mut state = 0x5eed_1234_5678_9abc_u64;
     let mut excitation = vec![0.0_f64; 1024];

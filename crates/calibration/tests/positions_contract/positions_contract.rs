@@ -183,7 +183,7 @@ fn t63_first_repeat_mut(input: &mut MultipointQualityInput) -> &mut RepeatQualit
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t63_positions_plan_requires_label_role_weight_but_not_xyz() {
+fn positions_plan_requires_label_role_weight_but_not_xyz() {
     // 坐标可选（P1 只要求 label/role/weight），但听音位朝向必须是 90deg。
     let plan = t63_plan(T6_MIN_DESIGN_POINTS, T6_MIN_HOLDOUT_POINTS);
     assert_eq!(plan.total_count(), T6_RECOMMENDED_POINTS);
@@ -236,7 +236,7 @@ fn t63_positions_plan_requires_label_role_weight_but_not_xyz() {
 }
 
 #[test]
-fn t63_positions_plan_rejects_invalid_fields_and_duplicate_labels() {
+fn positions_plan_rejects_invalid_fields_and_duplicate_labels() {
     let positions = vec![
         MultipointPosition::design("P1", 1.0)
             .unwrap()
@@ -326,7 +326,7 @@ fn t63_positions_plan_rejects_invalid_fields_and_duplicate_labels() {
 }
 
 #[test]
-fn t63_positions_plan_groups_design_and_validation_without_overlap() {
+fn positions_plan_groups_design_and_validation_without_overlap() {
     let mut positions: Vec<MultipointPosition> = (0..7)
         .map(|index| {
             MultipointPosition::design(format!("D{index}"), 0.5)
@@ -363,7 +363,7 @@ fn t63_positions_plan_groups_design_and_validation_without_overlap() {
 }
 
 #[test]
-fn t63_positions_listening_session_requires_90deg_mic_orientation() {
+fn positions_listening_session_requires_90deg_mic_orientation() {
     // T62/T63 共用同一朝向字面值（ACCEPTANCE §0.1.2）。
     assert_eq!(
         T63_MIC_ORIENTATION,
@@ -417,7 +417,7 @@ fn t63_positions_listening_session_requires_90deg_mic_orientation() {
 }
 
 #[test]
-fn t63_positions_plan_requires_t6_minimums() {
+fn positions_plan_requires_t6_minimums() {
     let pilot = t63_plan(5, 3);
     assert_eq!(
         pilot.require_t6_minimums().unwrap_err().code(),
@@ -433,7 +433,7 @@ fn t63_positions_plan_requires_t6_minimums() {
 }
 
 #[test]
-fn t63_positions_plan_json_roundtrip_is_deterministic_and_hash_bound() {
+fn positions_plan_json_roundtrip_is_deterministic_and_hash_bound() {
     let plan = t63_plan(6, 3);
     let json_a = plan.to_json();
     let json_b = plan.to_json();
@@ -489,7 +489,7 @@ fn t63_positions_plan_json_roundtrip_is_deterministic_and_hash_bound() {
 }
 
 #[test]
-fn t63_positions_plan_artifact_is_idempotent_for_job_resume() {
+fn positions_plan_artifact_is_idempotent_for_job_resume() {
     let plan = t63_plan(6, 3);
     let (path_a, bytes_a, version_a) = plan_stage_artifact(&plan).unwrap();
     let (path_b, bytes_b, version_b) = plan_stage_artifact(&plan).unwrap();
@@ -515,7 +515,7 @@ fn t63_positions_plan_artifact_is_idempotent_for_job_resume() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t63_positions_quality_design_scope_passes_with_full_metrics() {
+fn positions_quality_design_scope_passes_with_full_metrics() {
     let plan = t63_plan(6, 3);
     let report = t63_design_report(&plan);
     assert_eq!(report.scope, QualityScope::Design);
@@ -548,7 +548,7 @@ fn t63_positions_quality_design_scope_passes_with_full_metrics() {
 }
 
 #[test]
-fn t63_positions_quality_validation_scope_passes_three_holdout_points() {
+fn positions_quality_validation_scope_passes_three_holdout_points() {
     let plan = t63_plan(6, 3);
     let report = t63_validation_report(&plan);
     assert_eq!(report.scope, QualityScope::Validation);
@@ -575,7 +575,7 @@ fn t63_positions_quality_validation_scope_passes_three_holdout_points() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t63_positions_quality_missing_snr_stops() {
+fn positions_quality_missing_snr_stops() {
     let plan = t63_plan(6, 3);
     let mut input = t63_design_input(&plan);
     t63_first_repeat_mut(&mut input).snr_db = None;
@@ -596,7 +596,7 @@ fn t63_positions_quality_missing_snr_stops() {
 }
 
 #[test]
-fn t63_positions_quality_missing_clock_stops() {
+fn positions_quality_missing_clock_stops() {
     let plan = t63_plan(6, 3);
     for edit in [
         (|repeat: &mut RepeatQualityInput| repeat.clock_ppm = None) as fn(&mut RepeatQualityInput),
@@ -618,7 +618,7 @@ fn t63_positions_quality_missing_clock_stops() {
 }
 
 #[test]
-fn t63_positions_quality_missing_phase_stops() {
+fn positions_quality_missing_phase_stops() {
     let plan = t63_plan(6, 3);
     for edit in [
         (|repeat: &mut RepeatQualityInput| repeat.phase_ref = None) as fn(&mut RepeatQualityInput),
@@ -656,7 +656,7 @@ fn t63_positions_quality_missing_phase_stops() {
 }
 
 #[test]
-fn t63_positions_quality_unknown_polarity_never_guessed() {
+fn positions_quality_unknown_polarity_never_guessed() {
     let plan = t63_plan(6, 3);
     let mut input = t63_design_input(&plan);
     t63_first_repeat_mut(&mut input).polarity = Some(0);
@@ -673,7 +673,7 @@ fn t63_positions_quality_unknown_polarity_never_guessed() {
 }
 
 #[test]
-fn t63_positions_quality_repeat_count_and_duplicate_repeat_are_rejected() {
+fn positions_quality_repeat_count_and_duplicate_repeat_are_rejected() {
     let plan = t63_plan(6, 3);
     // design/off 要求 >=3：2 遍直接停。
     let input = t63_quality_input(
@@ -720,7 +720,7 @@ fn t63_positions_quality_repeat_count_and_duplicate_repeat_are_rejected() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t63_positions_quality_repeat_spread_and_snr_thresholds_flag_unusable_points() {
+fn positions_quality_repeat_spread_and_snr_thresholds_flag_unusable_points() {
     let plan = t63_plan(6, 3);
     let mut input = t63_design_input(&plan);
     input.positions[0].measurements[0].repeats[1].delay_samples = Some(124.0);
@@ -794,7 +794,7 @@ fn t63_positions_quality_repeat_spread_and_snr_thresholds_flag_unusable_points()
 }
 
 #[test]
-fn t63_positions_quality_clock_drift_requires_declared_correction() {
+fn positions_quality_clock_drift_requires_declared_correction() {
     let plan = t63_plan(6, 3);
     // |5.0 ppm| > 2 * 0.1 ppm，未声明校正 -> 不可用。
     let mut input = t63_design_input(&plan);
@@ -821,7 +821,7 @@ fn t63_positions_quality_clock_drift_requires_declared_correction() {
 }
 
 #[test]
-fn t63_positions_quality_residual_phase_window_and_coherence_rules() {
+fn positions_quality_residual_phase_window_and_coherence_rules() {
     let plan = t63_plan(6, 3);
     // 3 遍、5 s、sigma 0.5 ppm：不满足 10.4s/sigma<=0.4、也不满足 >=5 遍或 >=60s -> 窗口不足。
     let mut input = t63_design_input(&plan);
@@ -865,7 +865,7 @@ fn t63_positions_quality_residual_phase_window_and_coherence_rules() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t63_positions_quality_design_scope_rejects_holdout_inputs() {
+fn positions_quality_design_scope_rejects_holdout_inputs() {
     let plan = t63_plan(6, 3);
     // 把 validation 测点塞进 design scope：即使指标全好也必须拒收。
     let mut input = t63_design_input(&plan);
@@ -890,7 +890,7 @@ fn t63_positions_quality_design_scope_rejects_holdout_inputs() {
 }
 
 #[test]
-fn t63_positions_quality_rejects_unknown_or_missing_positions_and_participants() {
+fn positions_quality_rejects_unknown_or_missing_positions_and_participants() {
     let plan = t63_plan(6, 3);
     // 缺测点。
     let mut input = t63_design_input(&plan);
@@ -940,7 +940,7 @@ fn t63_positions_quality_rejects_unknown_or_missing_positions_and_participants()
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t63_positions_quality_json_is_deterministic_and_stale_plan_rejected() {
+fn positions_quality_json_is_deterministic_and_stale_plan_rejected() {
     let plan = t63_plan(6, 3);
     let report = t63_design_report(&plan);
     let json_a = report.to_json();
@@ -1007,7 +1007,7 @@ fn t63_positions_quality_json_is_deterministic_and_stale_plan_rejected() {
 }
 
 #[test]
-fn t63_positions_resume_state_loads_artifacts_after_restart() {
+fn positions_resume_state_loads_artifacts_after_restart() {
     let plan = t63_plan(6, 3);
     let design = t63_design_report(&plan);
     let validation = t63_validation_report(&plan);
@@ -1182,7 +1182,7 @@ fn t63_full_request() -> JobRequest {
 }
 
 #[test]
-fn t63_positions_job_stage_writes_artifacts_and_restart_resume() {
+fn positions_job_stage_writes_artifacts_and_restart_resume() {
     let plan = t63_plan(6, 3);
     let design = t63_design_report(&plan);
     let validation = t63_validation_report(&plan);
@@ -1246,7 +1246,7 @@ fn t63_positions_job_stage_writes_artifacts_and_restart_resume() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t63_positions_writes_evidence_examples_when_requested() {
+fn positions_writes_evidence_examples_when_requested() {
     let Some(directory) = std::env::var_os("KHAEN_T63_EVIDENCE_DIR").map(PathBuf::from) else {
         return;
     };

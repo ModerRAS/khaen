@@ -92,7 +92,7 @@ fn find(levels: &[BandLevel], center_hz: f64) -> &BandLevel {
 }
 
 #[test]
-fn t94_identity_plan_passes_with_zero_delta() {
+fn identity_plan_passes_with_zero_delta() {
     let centers = [100.0, 1_000.0, 4_000.0];
     let predicted = predicted_levels(&identity_plan(), &centers).expect("predicted levels");
     let observed = observed_levels(&baseline(), &centers);
@@ -108,7 +108,7 @@ fn t94_identity_plan_passes_with_zero_delta() {
 }
 
 #[test]
-fn t94_single_band_boost_fails_and_only_that_band_is_flagged() {
+fn single_band_boost_fails_and_only_that_band_is_flagged() {
     // 1 kHz 幅度 0.10 -> 0.20（再叠一条 0.10）：该带功率 ×4 = +6.0206 dB，其余带不变。
     let centers = [100.0, 1_000.0, 4_000.0];
     let mut applied = baseline();
@@ -147,7 +147,7 @@ fn t94_single_band_boost_fails_and_only_that_band_is_flagged() {
 }
 
 #[test]
-fn t94_too_few_comparable_bands_is_incomplete_not_pass() {
+fn too_few_comparable_bands_is_incomplete_not_pass() {
     let centers = [1_000.0];
     let predicted = predicted_levels(&identity_plan(), &centers).expect("predicted levels");
     let observed = observed_levels(&baseline(), &centers);
@@ -157,7 +157,7 @@ fn t94_too_few_comparable_bands_is_incomplete_not_pass() {
 }
 
 #[test]
-fn t94_missing_band_comparison_is_never_a_pass() {
+fn missing_band_comparison_is_never_a_pass() {
     // 只有 20 Hz 没有音：两段录音的 20 Hz 带功率都为 0 -> 该带记 None（不是 0 dB）。
     let centers = [20.0, 1_000.0, 4_000.0];
     let predicted = predicted_levels(&identity_plan(), &centers).expect("predicted levels");

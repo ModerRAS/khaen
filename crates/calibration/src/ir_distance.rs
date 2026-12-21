@@ -590,7 +590,7 @@ mod tests {
     }
 
     #[test]
-    fn t229_synthetic_ir_with_common_timebase_yields_distance() {
+    fn synthetic_ir_with_common_timebase_yields_distance() {
         let ir = synthetic_ir(96.0, 4096, 1.0);
         let onset = find_direct_onset(&ir, 0.0, FS, Some(0.0))
             .expect("detect onset")
@@ -611,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn t229_synthetic_ir_without_t0_refuses_distance() {
+    fn synthetic_ir_without_t0_refuses_distance() {
         let ir = synthetic_ir(96.0, 4096, 1.0);
         let onset = find_direct_onset(&ir, 0.0, FS, Some(12_345.0))
             .expect("detect onset")
@@ -644,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn t229_room_mic_zero_delay_flags_suspect_not_valid() {
+    fn room_mic_zero_delay_flags_suspect_not_valid() {
         let ir = synthetic_ir(4.0, 4096, 1.0);
         let onset = find_direct_onset(&ir, 0.0, FS, Some(0.0))
             .expect("detect onset")
@@ -672,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn t229_fractional_delay_and_segment_start_offset() {
+    fn fractional_delay_and_segment_start_offset() {
         let onset = IrDirectOnset::new(96, Some(0.4), Some(1000.0), FS).expect("onset");
         let timebase = CommonTimebase::known(TimebaseSource::KnownPlaybackStart, 1000.0, FS)
             .expect("timebase");
@@ -690,7 +690,7 @@ mod tests {
     }
 
     #[test]
-    fn t229_rejects_bad_timebase_and_negative_delay() {
+    fn rejects_bad_timebase_and_negative_delay() {
         let onset = IrDirectOnset::new(96, None, Some(1000.0), FS).expect("onset");
         let mismatch =
             CommonTimebase::known(TimebaseSource::Loopback, 0.0, 44_100.0).expect("timebase");
@@ -712,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn t229_rejects_unit_error_speed_of_sound() {
+    fn rejects_unit_error_speed_of_sound() {
         let onset = IrDirectOnset::new(96, None, Some(0.0), FS).expect("onset");
         let timebase = CommonTimebase::known(TimebaseSource::Loopback, 0.0, FS).expect("timebase");
         for bad in [0.343f64, 343_000.0, f64::NAN, -343.0] {
@@ -728,7 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn t229_constructors_validate_inputs() {
+    fn constructors_validate_inputs() {
         assert_eq!(
             IrDirectOnset::new(0, Some(0.51), Some(0.0), FS).unwrap_err(),
             GeometryError::InvalidFractionalOffset
@@ -753,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn t229_find_direct_onset_handles_empty_and_bad_ir() {
+    fn find_direct_onset_handles_empty_and_bad_ir() {
         assert_eq!(
             find_direct_onset(&[], 0.0, FS, Some(0.0)).expect("ok"),
             None

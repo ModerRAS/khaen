@@ -176,7 +176,7 @@ fn expect_invalid(error: &PeqFitError, needle: &str) {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t99_user_curve_is_accepted_by_solver() {
+fn user_curve_is_accepted_by_solver() {
     let curve = legal_user_curve();
     let source = TargetSource::UserCurve;
 
@@ -219,7 +219,7 @@ fn t99_user_curve_is_accepted_by_solver() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t99_user_curve_rejects_point_count_coverage_and_boost() {
+fn user_curve_rejects_point_count_coverage_and_boost() {
     // (a) 点数不足：4 点仍覆盖 20 Hz–20 kHz（导入期合法），求解器新门拒收。
     let sparse: Vec<(f64, f64)> = vec![(20.0, 0.0), (200.0, 0.0), (2_000.0, 0.0), (20_000.0, 0.0)];
     let curve = import(&sparse, "hold");
@@ -302,7 +302,7 @@ fn t99_user_curve_rejects_point_count_coverage_and_boost() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t99_user_curve_point_gate_rejects_non_finite_and_unsorted_grid() {
+fn user_curve_point_gate_rejects_non_finite_and_unsorted_grid() {
     let grid = log_frequency_grid(USER_CURVE_COVER_LO_HZ, USER_CURVE_COVER_HI_HZ, 1.0 / 12.0);
     let good: Vec<CurvePoint> = grid
         .into_iter()
@@ -360,7 +360,7 @@ fn t99_user_curve_point_gate_rejects_non_finite_and_unsorted_grid() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t99_builtin_flat_tilt10_sha256_lookup_unchanged() {
+fn builtin_flat_tilt10_sha256_lookup_unchanged() {
     let flat = flat_builtin();
     let tilt10 = tilt10_builtin();
 
@@ -422,7 +422,7 @@ fn t99_builtin_flat_tilt10_sha256_lookup_unchanged() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t99_user_curve_boost_cap_is_single_source_of_truth() {
+fn user_curve_boost_cap_is_single_source_of_truth() {
     // 校验门放行的最大 boost 必须正好等于 producer 的 D7 硬帽：否则"校验通过 → 进 producer
     // 被 clamp 到 +3 dB 执行"就是静默修正用户曲线。将来改硬帽而忘改门，这条立刻红。
     //
@@ -442,7 +442,7 @@ fn t99_user_curve_boost_cap_is_single_source_of_truth() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t99_user_curve_at_max_boost_never_hits_producer_clamp() {
+fn user_curve_at_max_boost_never_hits_producer_clamp() {
     let cap = USER_CURVE_MAX_BOOST_DB;
     // 一条"用满上限"的用户曲线：20–300 Hz 抬到 cap，1 kHz 起归零（log-f 过渡）。
     let points: Vec<(f64, f64)> = decade_grid(61, 20.0, 20_000.0)

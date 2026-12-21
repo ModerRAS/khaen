@@ -255,7 +255,7 @@ impl CalibrationJobBackend for SlowBackend {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t70h_offline_job_full_pipeline_completes_with_evidence() {
+fn offline_job_full_pipeline_completes_with_evidence() {
     let root = temp_root("full");
     let config = offline_config(&root, 0.0);
     let request = offline_request(SAMPLE_RATE);
@@ -333,7 +333,7 @@ fn t70h_offline_job_full_pipeline_completes_with_evidence() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t70h_offline_job_reports_fail_verdict_without_failing_stage() {
+fn offline_job_reports_fail_verdict_without_failing_stage() {
     let root = temp_root("fail-verdict");
     let config = offline_config(&root, 6.0);
     let snapshot = run_to_terminal(&root, config, offline_request(SAMPLE_RATE));
@@ -367,7 +367,7 @@ fn first_level_db(levels_json: &str) -> Option<f64> {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t70h_offline_job_reports_incomplete_when_reference_is_silent() {
+fn offline_job_reports_incomplete_when_reference_is_silent() {
     let root = temp_root("incomplete");
     let (baseline, applied) = write_inputs(&root, 0.0);
     fs::write(&baseline, write_wav_bytes(&vec![0.0; 48_000], SAMPLE_RATE)).unwrap();
@@ -390,7 +390,7 @@ fn t70h_offline_job_reports_incomplete_when_reference_is_silent() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t70h_offline_job_is_byte_deterministic_across_runs() {
+fn offline_job_is_byte_deterministic_across_runs() {
     let first_root = temp_root("determinism-a");
     let second_root = temp_root("determinism-b");
     let first = run_to_terminal(
@@ -428,7 +428,7 @@ fn t70h_offline_job_is_byte_deterministic_across_runs() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t70h_offline_job_invalid_wav_fails_validate_with_stable_code() {
+fn offline_job_invalid_wav_fails_validate_with_stable_code() {
     let root = temp_root("invalid-wav");
     let (baseline, applied) = write_inputs(&root, 0.0);
     fs::write(&applied, b"not a wav file").unwrap();
@@ -443,7 +443,7 @@ fn t70h_offline_job_invalid_wav_fails_validate_with_stable_code() {
 }
 
 #[test]
-fn t70h_offline_job_stale_input_sha_is_rejected() {
+fn offline_job_stale_input_sha_is_rejected() {
     let root = temp_root("stale");
     let config = offline_config(&root, 0.0);
     let mut request = offline_request(SAMPLE_RATE);
@@ -456,7 +456,7 @@ fn t70h_offline_job_stale_input_sha_is_rejected() {
 }
 
 #[test]
-fn t70h_offline_job_sample_rate_mismatch_has_alignment_code() {
+fn offline_job_sample_rate_mismatch_has_alignment_code() {
     let root = temp_root("alignment");
     let baseline_samples = tone(0.5, SAMPLE_RATE, 0.5);
     let applied_samples = tone(0.5, 44_100, 0.5);
@@ -475,7 +475,7 @@ fn t70h_offline_job_sample_rate_mismatch_has_alignment_code() {
 }
 
 #[test]
-fn t70h_offline_job_without_plan_or_design_is_rejected() {
+fn offline_job_without_plan_or_design_is_rejected() {
     let root = temp_root("no-plan");
     let (baseline, applied) = write_inputs(&root, 0.0);
     let config = OfflineJobConfig::new(baseline, applied);
@@ -489,7 +489,7 @@ fn t70h_offline_job_without_plan_or_design_is_rejected() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t70h_offline_job_design_json_compiles_plan() {
+fn offline_job_design_json_compiles_plan() {
     let root = temp_root("design-json");
     let (baseline, applied) = write_inputs(&root, 0.0);
     let mut design = PeqDesign::new(SAMPLE_RATE, DesignMode::ModalOnly).expect("design");
@@ -530,7 +530,7 @@ fn t70h_offline_job_design_json_compiles_plan() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t70h_offline_job_cancel_maps_to_cancelled_terminal_state() {
+fn offline_job_cancel_maps_to_cancelled_terminal_state() {
     let root = temp_root("cancel");
     let manager = JobManager::new(manager_config(&root), TestSafety::new()).expect("manager");
     let backend = SlowBackend {
@@ -604,7 +604,7 @@ fn checkpoint_at(
 }
 
 #[test]
-fn t70h_offline_job_resumes_from_checkpoint_and_completes() {
+fn offline_job_resumes_from_checkpoint_and_completes() {
     let root = temp_root("resume");
     let config = offline_config(&root, 0.0);
     let request = offline_request(SAMPLE_RATE);
@@ -637,7 +637,7 @@ fn t70h_offline_job_resumes_from_checkpoint_and_completes() {
 }
 
 #[test]
-fn t70h_offline_job_resume_does_not_skip_missing_artifact_stage() {
+fn offline_job_resume_does_not_skip_missing_artifact_stage() {
     let root = temp_root("resume-no-skip");
     // checkpoint 停在 levels：plan.bin 不存在，必须按 E_OFFLINE_JOB_ARTIFACT 失败而不是重编/跳步。
     let config = offline_config(&root, 0.0);
@@ -669,7 +669,7 @@ fn t70h_offline_job_resume_does_not_skip_missing_artifact_stage() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t70h_single_point_offline_plan_and_names_are_frozen() {
+fn single_point_offline_plan_and_names_are_frozen() {
     assert_eq!(JobKind::SinglePointOffline.as_str(), "single_point_offline");
     assert_eq!(
         JobKind::parse("single_point_offline"),

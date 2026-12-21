@@ -124,7 +124,7 @@ fn t19_runtime_locked(
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t19_time_domain_names_are_stable() {
+fn time_domain_names_are_stable() {
     assert_eq!(TimeDomain::Mono.as_str(), "mono");
     assert_eq!(TimeDomain::MotuFrame.as_str(), "motu_frame");
     assert_eq!(TimeDomain::Ptp.as_str(), "ptp");
@@ -141,7 +141,7 @@ fn t19_time_domain_names_are_stable() {
 }
 
 #[test]
-fn t19_error_codes_map_to_frozen_rt_status() {
+fn error_codes_map_to_frozen_rt_status() {
     let table = [
         (ClockError::InvalidSampleRate, RtStatus::ERR_RATE),
         (ClockError::TimestampOverflow, RtStatus::ERR_BAD_LAYOUT),
@@ -185,7 +185,7 @@ fn t19_error_codes_map_to_frozen_rt_status() {
 }
 
 #[test]
-fn t19_tick_budget_spec_limit_is_three() {
+fn tick_budget_spec_limit_is_three() {
     assert_eq!(SPEC_TICK_READS_PER_BLOCK_MAX, 3);
     assert_eq!(MIN_FIT_SAMPLES, 4);
     assert_eq!(ESTIMATOR_CAPACITY, 64);
@@ -196,7 +196,7 @@ fn t19_tick_budget_spec_limit_is_three() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t19_mono_now_is_monotonic_and_progresses() {
+fn mono_now_is_monotonic_and_progresses() {
     let first = mono_now_ns();
     let mut previous = first;
     for _ in 0..10_000 {
@@ -214,7 +214,7 @@ fn t19_mono_now_is_monotonic_and_progresses() {
 }
 
 #[test]
-fn t19_rt_tick_is_monotonic() {
+fn rt_tick_is_monotonic() {
     let first = rt_tick();
     let mut saw_change = false;
     for _ in 0..10_000 {
@@ -232,7 +232,7 @@ fn t19_rt_tick_is_monotonic() {
 }
 
 #[test]
-fn t19_tick_budget_enforces_three_reads() {
+fn tick_budget_enforces_three_reads() {
     let ctl = KhaenRtControlV1::new();
     let mut budget = TickBudget::from_control(&ctl);
     assert_eq!(budget.max_reads(), 3);
@@ -253,7 +253,7 @@ fn t19_tick_budget_enforces_three_reads() {
 }
 
 #[test]
-fn t19_rt_tick_budgeted_reads_ctl_budget() {
+fn rt_tick_budgeted_reads_ctl_budget() {
     let mut ctl = KhaenRtControlV1::new();
     assert_eq!(tick_read_budget(&ctl), 3);
     ctl.tick_read_budget = 2;
@@ -266,7 +266,7 @@ fn t19_rt_tick_budgeted_reads_ctl_budget() {
 }
 
 #[test]
-fn t19_ticks_to_ns_with_freq_known_vectors() {
+fn ticks_to_ns_with_freq_known_vectors() {
     assert_eq!(
         ticks_to_ns_with_freq(24_000, 24_000_000).unwrap(),
         1_000_000
@@ -297,7 +297,7 @@ fn t19_ticks_to_ns_with_freq_known_vectors() {
 }
 
 #[test]
-fn t19_calibrate_tick_source_installs_global_frequency() {
+fn calibrate_tick_source_installs_global_frequency() {
     let calibration =
         calibrate_tick_source(MIN_CALIBRATION_WINDOW_NS).expect("calibrate tick source");
     assert!(calibration.freq_hz >= MIN_TICK_FREQ_HZ);
@@ -331,7 +331,7 @@ fn t19_calibrate_tick_source_installs_global_frequency() {
 }
 
 #[test]
-fn t19_probe_clock_support_reports_mono_and_tick() {
+fn probe_clock_support_reports_mono_and_tick() {
     let support = probe_clock_support();
     assert!(support.mono_clock_ok, "mono clock probe failed");
     assert!(support.raw_tick_ok, "raw tick probe failed");
@@ -350,7 +350,7 @@ fn t19_probe_clock_support_reports_mono_and_tick() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t19_map_no_drift_known_vectors() {
+fn map_no_drift_known_vectors() {
     let map = ClockMap::new(1, FS, M0, P0)
         .expect("map")
         .with_ptp_locked(true);
@@ -367,7 +367,7 @@ fn t19_map_no_drift_known_vectors() {
 }
 
 #[test]
-fn t19_map_frame_rate_sign_is_explicit() {
+fn map_frame_rate_sign_is_explicit() {
     // ppm > 0 = frame 钟快于 mono => 每帧更短 => 同一时刻 mono 更早。
     let fast = ClockMap::new(1, FS, M0, 0)
         .unwrap()
@@ -385,7 +385,7 @@ fn t19_map_frame_rate_sign_is_explicit() {
 }
 
 #[test]
-fn t19_map_frame_mono_roundtrip_many_points() {
+fn map_frame_mono_roundtrip_many_points() {
     for (frame_rate, sample_rate) in [
         (0i64, 48_000u32),
         (12_500, 48_000),
@@ -425,7 +425,7 @@ fn t19_map_frame_mono_roundtrip_many_points() {
 }
 
 #[test]
-fn t19_map_ptp_known_vectors_and_roundtrips() {
+fn map_ptp_known_vectors_and_roundtrips() {
     let map = ClockMap::new(2, FS, M0, P0)
         .unwrap()
         .with_rates(12_500, 25_000)
@@ -463,7 +463,7 @@ fn t19_map_ptp_known_vectors_and_roundtrips() {
 }
 
 #[test]
-fn t19_map_ptp_unlocked_queries_error() {
+fn map_ptp_unlocked_queries_error() {
     let map = ClockMap::new(3, FS, M0, P0).unwrap();
     assert!(!map.ptp_locked());
     for result in [
@@ -479,7 +479,7 @@ fn t19_map_ptp_unlocked_queries_error() {
 }
 
 #[test]
-fn t19_map_invalid_sample_rate_rejected() {
+fn map_invalid_sample_rate_rejected() {
     assert_eq!(
         ClockMap::new(1, 44_100, M0, P0),
         Err(ClockError::InvalidSampleRate)
@@ -492,7 +492,7 @@ fn t19_map_invalid_sample_rate_rejected() {
 }
 
 #[test]
-fn t19_map_rates_and_uncertainty_sanity_gates() {
+fn map_rates_and_uncertainty_sanity_gates() {
     let map = ClockMap::new(1, FS, M0, P0).unwrap();
     assert_eq!(
         map.with_rates(PPM_SANITY_LIMIT_PPB + 1, 0),
@@ -518,7 +518,7 @@ fn t19_map_rates_and_uncertainty_sanity_gates() {
 }
 
 #[test]
-fn t19_map_uncertainty_grows_with_span() {
+fn map_uncertainty_grows_with_span() {
     let map = ClockMap::new(1, FS, M0, P0)
         .unwrap()
         .with_rates(0, 0)
@@ -546,7 +546,7 @@ fn t19_map_uncertainty_grows_with_span() {
 }
 
 #[test]
-fn t19_map_timestamp_before_epoch_rejected() {
+fn map_timestamp_before_epoch_rejected() {
     let map = ClockMap::new(1, FS, M0, P0).unwrap().with_ptp_locked(true);
     assert_eq!(
         map.frame_of_mono(M0 - 1),
@@ -567,7 +567,7 @@ fn t19_map_timestamp_before_epoch_rejected() {
 }
 
 #[test]
-fn t19_map_timestamp_overflow_rejected() {
+fn map_timestamp_overflow_rejected() {
     let map = ClockMap::new(1, FS, M0, P0).unwrap().with_ptp_locked(true);
     assert_eq!(
         map.mono_of_frame(u64::MAX),
@@ -586,7 +586,7 @@ fn t19_map_timestamp_overflow_rejected() {
 }
 
 #[test]
-fn t19_map_no_accumulated_rounding_drift() {
+fn map_no_accumulated_rounding_drift() {
     // 1e9 帧 = 5.79 h @48k；每块先 floor 再累加的写法会累积误差，有理数映射不许。
     let frame_ppm = 12_500i64;
     let map = ClockMap::new(1, FS, M0, P0)
@@ -608,7 +608,7 @@ fn t19_map_no_accumulated_rounding_drift() {
 }
 
 #[test]
-fn t19_epoch_info_flags_and_layout() {
+fn epoch_info_flags_and_layout() {
     let map = ClockMap::new(9, FS, M0, P0).unwrap().with_ptp_locked(true);
     let info = map.epoch_info(3, 128, 20, 22, 0, true);
     assert_eq!(info.epoch_id, 9);
@@ -640,7 +640,7 @@ fn t19_fill_estimator(frame_ppm_ppb: i64, ptp_ppm_ppb: i64, count: u64) -> PpmEs
 }
 
 #[test]
-fn t19_estimator_recovers_positive_drift() {
+fn estimator_recovers_positive_drift() {
     let estimator = t19_fill_estimator(12_500, 25_000, 16);
     let fit = estimator.fit(FS).expect("fit");
     assert!(
@@ -666,7 +666,7 @@ fn t19_estimator_recovers_positive_drift() {
 }
 
 #[test]
-fn t19_estimator_recovers_negative_drift() {
+fn estimator_recovers_negative_drift() {
     let estimator = t19_fill_estimator(-7_500, -2_500, 16);
     let fit = estimator.fit(FS).expect("fit");
     assert!(
@@ -684,7 +684,7 @@ fn t19_estimator_recovers_negative_drift() {
 }
 
 #[test]
-fn t19_estimator_flat_clock_is_not_significant() {
+fn estimator_flat_clock_is_not_significant() {
     let estimator = t19_fill_estimator(0, 0, 16);
     let fit = estimator.fit(FS).expect("fit");
     assert!(
@@ -697,7 +697,7 @@ fn t19_estimator_flat_clock_is_not_significant() {
 }
 
 #[test]
-fn t19_estimator_insufficient_samples_returns_none() {
+fn estimator_insufficient_samples_returns_none() {
     let mut estimator = PpmEstimator::new();
     for index in 0..(MIN_FIT_SAMPLES as u64 - 1) {
         estimator.push(t19_obs(FS, M0, P0, 1_000, 0, index));
@@ -711,7 +711,7 @@ fn t19_estimator_insufficient_samples_returns_none() {
 }
 
 #[test]
-fn t19_estimator_window_capacity_and_dropped() {
+fn estimator_window_capacity_and_dropped() {
     let mut estimator = PpmEstimator::new();
     for index in 0..(ESTIMATOR_CAPACITY as u64 + 6) {
         estimator.push(t19_obs(FS, M0, P0, 0, 0, index));
@@ -726,7 +726,7 @@ fn t19_estimator_window_capacity_and_dropped() {
 }
 
 #[test]
-fn t19_estimator_rejects_out_of_sanity_drift() {
+fn estimator_rejects_out_of_sanity_drift() {
     // 实际 ns/frame = 0.4 * 标称 => frame 快 1.5e6 ppm，远超 1000 ppm 上限。
     let mut estimator = PpmEstimator::new();
     for index in 0..16u64 {
@@ -741,7 +741,7 @@ fn t19_estimator_rejects_out_of_sanity_drift() {
 }
 
 #[test]
-fn t19_estimator_noise_increases_uncertainty() {
+fn estimator_noise_increases_uncertainty() {
     let clean = t19_fill_estimator(5_000, 0, 24);
     let clean_fit = clean.fit(FS).expect("clean fit");
     let mut noisy = PpmEstimator::new();
@@ -767,7 +767,7 @@ fn t19_estimator_noise_increases_uncertainty() {
 }
 
 #[test]
-fn t19_estimator_requires_ptp_valid_for_ptp_fit() {
+fn estimator_requires_ptp_valid_for_ptp_fit() {
     let mut estimator = PpmEstimator::new();
     for index in 0..16u64 {
         estimator.push(ClockObservation::motu(
@@ -786,7 +786,7 @@ fn t19_estimator_requires_ptp_valid_for_ptp_fit() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t19_epoch_begin_monotonic_ids() {
+fn epoch_begin_monotonic_ids() {
     let mut epoch = EpochClock::new();
     assert_eq!(epoch.current(), None);
     assert_eq!(epoch.epochs_started(), 0);
@@ -812,7 +812,7 @@ fn t19_epoch_begin_monotonic_ids() {
 }
 
 #[test]
-fn t19_epoch_ids_never_reused() {
+fn epoch_ids_never_reused() {
     let mut epoch = EpochClock::new();
     epoch.begin(0).expect("begin");
     let mut previous = 1;
@@ -828,7 +828,7 @@ fn t19_epoch_ids_never_reused() {
 }
 
 #[test]
-fn t19_epoch_discontinuity_before_begin_rejected() {
+fn epoch_discontinuity_before_begin_rejected() {
     let mut epoch = EpochClock::new();
     assert_eq!(
         epoch.on_discontinuity(DiscontinuityReason::Explicit, 0, None, None),
@@ -842,7 +842,7 @@ fn t19_epoch_discontinuity_before_begin_rejected() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t19_servo_second_claim_rejected() {
+fn servo_second_claim_rejected() {
     let mut servo = ClockServo::new(t19_clean_config(), FS);
     let grant = servo.claim(ServoOwner::MotuFrame).expect("claim");
     assert_eq!(servo.owner(), Some(ServoOwner::MotuFrame));
@@ -863,7 +863,7 @@ fn t19_servo_second_claim_rejected() {
 }
 
 #[test]
-fn t19_servo_observe_requires_grant() {
+fn servo_observe_requires_grant() {
     let mut servo = ClockServo::new(t19_clean_config(), FS);
     let obs = t19_obs(FS, M0, P0, 0, 0, 0);
     assert_eq!(
@@ -893,7 +893,7 @@ fn t19_servo_observe_requires_grant() {
 }
 
 #[test]
-fn t19_servo_stale_grant_after_reclaim() {
+fn servo_stale_grant_after_reclaim() {
     let mut servo = ClockServo::new(t19_clean_config(), FS);
     let first = servo.claim(ServoOwner::MotuFrame).expect("claim");
     servo.release(first).expect("release");
@@ -905,7 +905,7 @@ fn t19_servo_stale_grant_after_reclaim() {
 }
 
 #[test]
-fn t19_servo_locks_after_configured_samples() {
+fn servo_locks_after_configured_samples() {
     let mut servo = ClockServo::new(t19_clean_config(), FS);
     let grant = servo.claim(ServoOwner::MotuFrame).expect("claim");
     assert_eq!(servo.lock_state(), LockState::Unlocked);
@@ -927,7 +927,7 @@ fn t19_servo_locks_after_configured_samples() {
 }
 
 #[test]
-fn t19_servo_holdover_then_timeout_lock_loss() {
+fn servo_holdover_then_timeout_lock_loss() {
     let (mut servo, grant, last) = t19_locked_servo(ServoOwner::MotuFrame, 0, 0);
     let samples = 8u64;
     let last_obs = t19_obs(FS, M0, P0, 0, 0, samples - 1);
@@ -950,7 +950,7 @@ fn t19_servo_holdover_then_timeout_lock_loss() {
 }
 
 #[test]
-fn t19_servo_holdover_recovers_without_discontinuity() {
+fn servo_holdover_recovers_without_discontinuity() {
     let (mut servo, grant, _) = t19_locked_servo(ServoOwner::MotuFrame, 0, 0);
     let last_obs = t19_obs(FS, M0, P0, 0, 0, 7);
     let holdover = servo
@@ -967,7 +967,7 @@ fn t19_servo_holdover_recovers_without_discontinuity() {
 }
 
 #[test]
-fn t19_servo_quality_streak_lock_loss() {
+fn servo_quality_streak_lock_loss() {
     let mut config = t19_clean_config();
     config.lock_ppm_limit_ppb = 100; // 100 ppb 以上视为质量不合格
     let mut servo = ClockServo::new(config, FS);
@@ -995,7 +995,7 @@ fn t19_servo_quality_streak_lock_loss() {
 }
 
 #[test]
-fn t19_servo_step_detection_lock_loss() {
+fn servo_step_detection_lock_loss() {
     let (mut servo, grant, _) = t19_locked_servo(ServoOwner::Ptp, 0, 0);
     // 锁定后注入 +5 ms PTP step（单样本即 > step_limit=1 ms）。
     let step_obs = t19_obs_with_ptp_offset(FS, M0, P0, 0, 0, 8, 5_000_000);
@@ -1006,7 +1006,7 @@ fn t19_servo_step_detection_lock_loss() {
 }
 
 #[test]
-fn t19_servo_lock_uncertainty_gate() {
+fn servo_lock_uncertainty_gate() {
     let mut config = t19_clean_config();
     config.lock_uncertainty_ppb = 10; // 低于 sigma 下限 50 ppb => 永不锁定
     let mut servo = ClockServo::new(config, FS);
@@ -1022,7 +1022,7 @@ fn t19_servo_lock_uncertainty_gate() {
 }
 
 #[test]
-fn t19_servo_owner_measurement_domain_only() {
+fn servo_owner_measurement_domain_only() {
     // 同一批观测：MOTU 12.5 ppm、PTP 25 ppm。owner 决定采用哪个域的 ppm。
     let (motu_servo, _, motu_update) = t19_locked_servo(ServoOwner::MotuFrame, 12_500, 25_000);
     assert!(motu_update.ppm_ppb.abs_diff(12_500) <= 100);
@@ -1043,7 +1043,7 @@ fn t19_servo_owner_measurement_domain_only() {
 }
 
 #[test]
-fn t19_servo_deterministic_replay() {
+fn servo_deterministic_replay() {
     let mut first_servo = ClockServo::new(t19_clean_config(), FS);
     let first_grant = first_servo.claim(ServoOwner::MotuFrame).expect("claim");
     let mut second_servo = ClockServo::new(t19_clean_config(), FS);
@@ -1063,7 +1063,7 @@ fn t19_servo_deterministic_replay() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t19_runtime_start_epoch_and_epoch_info() {
+fn runtime_start_epoch_and_epoch_info() {
     let mut runtime = ClockRuntime::new(FS, t19_clean_config()).expect("runtime");
     assert_eq!(runtime.epoch(), None);
     assert_eq!(runtime.map(), None);
@@ -1085,7 +1085,7 @@ fn t19_runtime_start_epoch_and_epoch_info() {
 }
 
 #[test]
-fn t19_runtime_unique_servo_and_stale_grant() {
+fn runtime_unique_servo_and_stale_grant() {
     let mut runtime = ClockRuntime::new(FS, t19_clean_config()).expect("runtime");
     runtime.start_stream(M0, P0, false).expect("start");
     let grant = runtime.claim_servo(ServoOwner::MotuFrame).expect("claim");
@@ -1104,7 +1104,7 @@ fn t19_runtime_unique_servo_and_stale_grant() {
 }
 
 #[test]
-fn t19_runtime_lock_applies_owner_rate_only() {
+fn runtime_lock_applies_owner_rate_only() {
     // owner = MotuFrame：只把 frame 域 ppm 写回 mapping；PTP 域测得 25 ppm 但不被第二个闭环调整。
     let (runtime, _grant, _update) = t19_runtime_locked(ServoOwner::MotuFrame, 12_500, 25_000);
     let map = runtime.required_map().expect("map");
@@ -1123,7 +1123,7 @@ fn t19_runtime_lock_applies_owner_rate_only() {
 }
 
 #[test]
-fn t19_runtime_ptp_owner_updates_ptp_domain_only() {
+fn runtime_ptp_owner_updates_ptp_domain_only() {
     let (runtime, _grant, _update) = t19_runtime_locked(ServoOwner::Ptp, 12_500, 25_000);
     let map = runtime.required_map().expect("map");
     assert!(
@@ -1135,7 +1135,7 @@ fn t19_runtime_ptp_owner_updates_ptp_domain_only() {
 }
 
 #[test]
-fn t19_runtime_timeout_discontinuity_new_epoch_and_reanchor() {
+fn runtime_timeout_discontinuity_new_epoch_and_reanchor() {
     let (mut runtime, grant, _update) = t19_runtime_locked(ServoOwner::MotuFrame, 0, 0);
     let old_map = *runtime.required_map().expect("map");
     let last_mono = t19_obs(FS, M0, P0, 0, 0, 7).mono_ns;
@@ -1180,7 +1180,7 @@ fn t19_runtime_timeout_discontinuity_new_epoch_and_reanchor() {
 }
 
 #[test]
-fn t19_runtime_step_discontinuity_new_epoch() {
+fn runtime_step_discontinuity_new_epoch() {
     let (mut runtime, grant, _update) = t19_runtime_locked(ServoOwner::Ptp, 0, 0);
     let step = t19_obs_with_ptp_offset(FS, M0, P0, 0, 0, 8, 5_000_000);
     let update = runtime.observe(grant, step).expect("observe");
@@ -1193,7 +1193,7 @@ fn t19_runtime_step_discontinuity_new_epoch() {
 }
 
 #[test]
-fn t19_runtime_observe_before_reanchor_does_not_apply() {
+fn runtime_observe_before_reanchor_does_not_apply() {
     let (mut runtime, grant, _update) = t19_runtime_locked(ServoOwner::Ptp, 0, 0);
     let step = t19_obs_with_ptp_offset(FS, M0, P0, 0, 0, 8, 5_000_000);
     let _ = runtime.observe(grant, step).expect("observe");
@@ -1216,7 +1216,7 @@ fn t19_runtime_observe_before_reanchor_does_not_apply() {
 }
 
 #[test]
-fn t19_runtime_explicit_device_reopen_discontinuity() {
+fn runtime_explicit_device_reopen_discontinuity() {
     let mut runtime = ClockRuntime::new(FS, t19_clean_config()).expect("runtime");
     let map = runtime.start_stream(M0, P0, true).expect("start");
     let discontinuity = runtime
@@ -1241,7 +1241,7 @@ fn t19_runtime_explicit_device_reopen_discontinuity() {
 }
 
 #[test]
-fn t19_runtime_request_discontinuity_before_start_rejected() {
+fn runtime_request_discontinuity_before_start_rejected() {
     let mut runtime = ClockRuntime::new(FS, t19_clean_config()).expect("runtime");
     assert_eq!(
         runtime.request_discontinuity(DiscontinuityReason::Explicit, 0),
@@ -1250,7 +1250,7 @@ fn t19_runtime_request_discontinuity_before_start_rejected() {
 }
 
 #[test]
-fn t19_runtime_epoch_mismatch_rejected() {
+fn runtime_epoch_mismatch_rejected() {
     let mut runtime = ClockRuntime::new(FS, t19_clean_config()).expect("runtime");
     let map = runtime.start_stream(M0, P0, true).expect("start");
     assert!(runtime.map_for_epoch(1).is_ok());
@@ -1273,7 +1273,7 @@ fn t19_runtime_epoch_mismatch_rejected() {
 }
 
 #[test]
-fn t19_runtime_no_cross_epoch_mapping_mix() {
+fn runtime_no_cross_epoch_mapping_mix() {
     let mut runtime = ClockRuntime::new(FS, t19_clean_config()).expect("runtime");
     let old_map = runtime.start_stream(M0, P0, true).expect("start");
     let _ = runtime
@@ -1293,7 +1293,7 @@ fn t19_runtime_no_cross_epoch_mapping_mix() {
 }
 
 #[test]
-fn t19_runtime_invalid_transitions_rejected() {
+fn runtime_invalid_transitions_rejected() {
     let mut runtime = ClockRuntime::new(FS, t19_clean_config()).expect("runtime");
     assert_eq!(
         runtime.reanchor_after_discontinuity(M0, P0, false),
@@ -1312,7 +1312,7 @@ fn t19_runtime_invalid_transitions_rejected() {
 }
 
 #[test]
-fn t19_runtime_counters_accounting() {
+fn runtime_counters_accounting() {
     let (mut runtime, grant, _update) = t19_runtime_locked(ServoOwner::MotuFrame, 0, 0);
     let last_mono = t19_obs(FS, M0, P0, 0, 0, 7).mono_ns;
     let _ = runtime.poll(grant, last_mono + 10_000_001).expect("poll");
@@ -1326,7 +1326,7 @@ fn t19_runtime_counters_accounting() {
 }
 
 #[test]
-fn t19_runtime_mapping_roundtrip_after_lock() {
+fn runtime_mapping_roundtrip_after_lock() {
     let (runtime, _grant, _update) = t19_runtime_locked(ServoOwner::MotuFrame, 12_500, 0);
     let map = runtime.required_map().expect("map");
     for frame in [0u64, 1, 128, 48_000, 1_000_000] {
@@ -1338,7 +1338,7 @@ fn t19_runtime_mapping_roundtrip_after_lock() {
 }
 
 #[test]
-fn t19_runtime_servo_release_clears_ownership() {
+fn runtime_servo_release_clears_ownership() {
     let mut runtime = ClockRuntime::new(FS, t19_clean_config()).expect("runtime");
     runtime.start_stream(M0, P0, false).expect("start");
     let grant = runtime.claim_servo(ServoOwner::Ptp).expect("claim");

@@ -95,7 +95,7 @@ fn peak_to_valley(levels: &[khaen_calibration::closed_loop::BandLevel]) -> Optio
 }
 
 #[test]
-fn t94_20hz_band_has_no_fft_bin_at_default_window() {
+fn band_20hz_band_has_no_fft_bin_at_default_window() {
     let signal = multitone();
     let centers = [PEAK_HZ, 100.0, 160.0, 200.0];
     let default = BandLevelsConfig::default();
@@ -115,7 +115,7 @@ fn t94_20hz_band_has_no_fft_bin_at_default_window() {
 }
 
 #[test]
-fn t94_32768_window_makes_20hz_measurable_and_preserves_peak_to_valley() {
+fn band_32768_window_makes_20hz_measurable_and_preserves_peak_to_valley() {
     let signal = multitone();
     let centers = [PEAK_HZ, 100.0, 160.0, 200.0];
     let config = BandLevelsConfig { window_len: 32_768 };
@@ -134,7 +134,7 @@ fn t94_32768_window_makes_20hz_measurable_and_preserves_peak_to_valley() {
 }
 
 #[test]
-fn t94_default_window_loses_the_20hz_peak_in_peak_to_valley() {
+fn default_window_loses_the_20hz_peak_in_peak_to_valley() {
     // 用"施加方案后 / 基线"的同一口径：基线把 20 Hz 峰削掉 20 dB，于是相对电平
     // 在 20 Hz 应读 -20 dB、其余带 0 dB -> 理论峰谷差 20 dB。
     let samples = (RATE * SECONDS) as usize;
@@ -186,7 +186,7 @@ fn t94_default_window_loses_the_20hz_peak_in_peak_to_valley() {
 }
 
 #[test]
-fn t94_closed_loop_passes_when_the_20hz_band_is_unmeasurable() {
+fn closed_loop_passes_when_the_20hz_band_is_unmeasurable() {
     // 同一份"20 Hz 被 +6 dB"的差异：默认窗长量不到 20 Hz，闭环仍可能 PASS。
     let samples = (RATE * SECONDS) as usize;
     let reference = multitone();

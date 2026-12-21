@@ -126,7 +126,7 @@ fn fast_clean_engine() -> FakeEngine {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t67_default_level_is_minus_50_and_hot_levels_need_authorization() {
+fn default_level_is_minus_50_and_hot_levels_need_authorization() {
     assert_eq!(STAGE_DEFAULT_DRIVE_LEVEL_DBFS, -50.0);
     let level = StageLevelConfig::default();
     assert_eq!(level.default_level(), -50.0);
@@ -149,7 +149,7 @@ fn t67_default_level_is_minus_50_and_hot_levels_need_authorization() {
 }
 
 #[test]
-fn t67_rate_rules_forbid_192k_and_keep_umik_to_48k() {
+fn rate_rules_forbid_192k_and_keep_umik_to_48k() {
     let acoustic = acoustic_config();
     assert_eq!(
         acoustic.validate_rate(192_000).unwrap_err().code,
@@ -179,7 +179,7 @@ fn t67_rate_rules_forbid_192k_and_keep_umik_to_48k() {
 }
 
 #[test]
-fn t67_config_validation_rejects_bad_geometry_and_mic_declaration() {
+fn config_validation_rejects_bad_geometry_and_mic_declaration() {
     let mut config = acoustic_config();
     config.outputs = Vec::new();
     assert_eq!(config.validate().unwrap_err().code, E_CONFIG_INVALID);
@@ -232,7 +232,7 @@ fn t67_config_validation_rejects_bad_geometry_and_mic_declaration() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t67_fake_acoustic_measurement_passes_protection_and_produces_evidence() {
+fn fake_acoustic_measurement_passes_protection_and_produces_evidence() {
     let config = acoustic_config();
     let mut engine = fast_clean_engine();
     let cancel = CancelToken::new();
@@ -265,7 +265,7 @@ fn t67_fake_acoustic_measurement_passes_protection_and_produces_evidence() {
 }
 
 #[test]
-fn t67_fake_loopback_measurement_uses_motu_reference_channel() {
+fn fake_loopback_measurement_uses_motu_reference_channel() {
     let config = loopback_config();
     let mut engine = fast_clean_engine();
     let cancel = CancelToken::new();
@@ -290,7 +290,7 @@ fn t67_fake_loopback_measurement_uses_motu_reference_channel() {
 }
 
 #[test]
-fn t67_clip_xrun_snr_timeout_and_unavailable_map_to_stable_codes() {
+fn clip_xrun_snr_timeout_and_unavailable_map_to_stable_codes() {
     let config = acoustic_config();
     let cancel = CancelToken::new();
 
@@ -358,7 +358,7 @@ fn t67_clip_xrun_snr_timeout_and_unavailable_map_to_stable_codes() {
 }
 
 #[test]
-fn t67_cancel_before_playback_maps_to_cancelled_stage_failure() {
+fn cancel_before_playback_maps_to_cancelled_stage_failure() {
     let config = acoustic_config();
     let mut engine = fast_clean_engine();
     let cancel = CancelToken::new();
@@ -381,7 +381,7 @@ fn t67_cancel_before_playback_maps_to_cancelled_stage_failure() {
 }
 
 #[test]
-fn t67_hot_level_unverified_is_rejected_before_any_device_access() {
+fn hot_level_unverified_is_rejected_before_any_device_access() {
     let config = acoustic_config();
     let mut engine = fast_clean_engine();
     let cancel = CancelToken::new();
@@ -399,7 +399,7 @@ fn t67_hot_level_unverified_is_rejected_before_any_device_access() {
 }
 
 #[test]
-fn t67_snr_estimate_uses_pre_silence_noise_floor() {
+fn snr_estimate_uses_pre_silence_noise_floor() {
     let config = acoustic_config();
     let mut engine = fast_clean_engine();
     let cancel = CancelToken::new();
@@ -420,7 +420,7 @@ fn t67_snr_estimate_uses_pre_silence_noise_floor() {
 }
 
 #[test]
-fn t67_protection_gates_are_explicit_and_ordered() {
+fn protection_gates_are_explicit_and_ordered() {
     let config = acoustic_config();
     let summary = MeasurementSummary {
         schema: STAGE_BACKEND_SCHEMA,
@@ -466,7 +466,7 @@ fn t67_protection_gates_are_explicit_and_ordered() {
 }
 
 #[test]
-fn t67_retry_path_keeps_extension() {
+fn retry_path_keeps_extension() {
     assert_eq!(retry_path("capture/umik.raw", 2), "capture/umik.r2.raw");
     assert_eq!(retry_path("summary", 3), "summary.r3");
 }
@@ -477,7 +477,7 @@ fn t67_retry_path_keeps_extension() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t67_onset_failure_verdict_separates_silence_from_detector_failure() {
+fn onset_failure_verdict_separates_silence_from_detector_failure() {
     // 真实 N150 会话数字（2026-11-30 job-0008）：正常声道 peak −18.0 dBFS / noise −72.0 dBFS。
     let verdict = onset_failure_verdict(-18.0, Some(-72.0));
     assert!(
@@ -516,7 +516,7 @@ fn t67_onset_failure_verdict_separates_silence_from_detector_failure() {
 }
 
 #[test]
-fn t67_onset_gate_detail_carries_levels_and_setup() {
+fn onset_gate_detail_carries_levels_and_setup() {
     let config = acoustic_config();
     let summary = MeasurementSummary {
         schema: STAGE_BACKEND_SCHEMA,
@@ -575,7 +575,7 @@ fn t67_onset_gate_detail_carries_levels_and_setup() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t67_board_measurement_writes_hashed_evidence_and_marks_simulated() {
+fn board_measurement_writes_hashed_evidence_and_marks_simulated() {
     let mut config = acoustic_config();
     config.engine = EngineKind::Fake;
     let out_dir = temp_path("board-evidence");
@@ -600,7 +600,7 @@ fn t67_board_measurement_writes_hashed_evidence_and_marks_simulated() {
 }
 
 #[test]
-fn t67_board_measurement_failure_keeps_evidence_and_returns_gate_code() {
+fn board_measurement_failure_keeps_evidence_and_returns_gate_code() {
     let mut config = acoustic_config();
     config.engine = EngineKind::Fake;
     // 注入“强制削波”引擎：走 run_board_measurement_with_engine。
@@ -624,7 +624,7 @@ fn t67_board_measurement_failure_keeps_evidence_and_returns_gate_code() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t67_job_manager_runs_measurement_stages_then_reports_not_wired_fit() {
+fn job_manager_runs_measurement_stages_then_reports_not_wired_fit() {
     let artifacts_root = temp_path("job-artifacts");
     let manager = JobManager::new(
         JobManagerConfig {
@@ -671,7 +671,7 @@ fn t67_job_manager_runs_measurement_stages_then_reports_not_wired_fit() {
 }
 
 #[test]
-fn t67_job_manager_sweep_failure_reports_gate_code_at_sweep_stage() {
+fn job_manager_sweep_failure_reports_gate_code_at_sweep_stage() {
     let artifacts_root = temp_path("job-artifacts-fail");
     let manager = JobManager::new(
         JobManagerConfig {
