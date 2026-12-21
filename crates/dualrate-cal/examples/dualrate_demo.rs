@@ -701,9 +701,18 @@ fn main() -> Result<()> {
                     Some(v) => format!("{v:.3}"),
                     None => "无".to_string(),
                 };
+                let ir_peak = budget
+                    .selected
+                    .system_target_delay_samples
+                    .saturating_sub(lane.fir_delay_samples) as usize;
+                let actual_fir_peak = lane.design.ringing.peak_index;
+                let actual_system_peak = ir_peak.saturating_add(actual_fir_peak);
                 println!(
-                    "  lane {}：taps {}，FIR D {} samples，前振铃窗外 {outside_db} dB，最早显著预响应 {earliest_ms} ms，feasible={}",
-                    lane.lane, lane.taps, lane.fir_delay_samples, lane.feasible
+                    "  lane {}：taps {}，FIR D {} samples，支路 IR 峰 {ir_peak}，实际 FIR 峰 {actual_fir_peak}，实际系统峰 {actual_system_peak}（声明 D_sys={}，超出 {}），前振铃窗外 {outside_db} dB，最早显著预响应 {earliest_ms} ms，feasible={}",
+                    lane.lane, lane.taps, lane.fir_delay_samples,
+                    budget.selected.system_target_delay_samples,
+                    actual_system_peak.saturating_sub(budget.selected.system_target_delay_samples as usize),
+                    lane.feasible
                 );
             }
         }

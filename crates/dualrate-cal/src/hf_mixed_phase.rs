@@ -955,7 +955,10 @@ mod tests {
                 lane.design.ringing.peak_index
             );
             let actual_system_output = branch_peak + lane.design.ringing.peak_index;
-            assert!(actual_system_output <= sol.available_for_fir_samples);
+            assert_eq!(
+                actual_system_output, sol.selected.system_target_delay_samples as usize,
+                "预算共同 D 成功路径的实际系统输出峰必须落在声明的 D_sys 上，不能仅不超过可用预算"
+            );
             worst_actual = worst_actual.max(actual_system_output);
         }
         assert_eq!(sol.selected.system_target_delay_samples, 1200);
