@@ -52,7 +52,7 @@ ch7 平直目标也过门但按 T403a-5 建议由调用方省略）已加；**so
 `design_t403_fir_lanes` 并产出 `solution.fir_lanes` + `solution.fir`、编译 ABI v4 plan（无 `inputs.fir` 仍逐字节 v3）；
 `artifact_from_solution` 把 `solution.fir_lanes` 原样带进校准产物并 fail-closed 重解析；合并 apply（`POST /api/model/calibration`
 的 artifact 或 `{"job":...}`）据此把 FIR 编进 machine model v4。`inputs.fir` 必填 `taps`/`band_hz`/`latency_samples`/`lanes`
-（明确列哪些 DAC lane 设计，其余 lane 一律 δ@D），可选平滑/boost/cut/band_cap/limits/phase_policy（缺省按 T403Spec）；
+（明确列哪些 DAC lane 设计，其余 lane 一律 δ@D），可选平滑/boost/cut/band_cap/limits/phase_policy（缺省按 MixedPhaseSpec）；
 不是默认路线。
 **未接**：model v2（未采用，走校准产物加法字段）、离线工程产物流水线/WebUI 的 FIR 显示、设备加载 v4/声学验证。
 生产默认仍 v3（无 `inputs.fir` 的请求不设 post_fir、不产出 v4）；待 T403 语义路线拍板。引擎支持 v4 不等于生产启用 v4。

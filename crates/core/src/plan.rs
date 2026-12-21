@@ -459,7 +459,7 @@ pub struct LaneFir {
 impl LaneFir {
     /// 冲激峰位置：`|coeff|` 最大的抽头下标（并列取最早；空/全零/全非有限返回 0）。
     ///
-    /// 与 `pass::find_peak` / `matrix::dominant_tap` / 设计器 `t403::find_peak` 同一口径；
+    /// 与 `pass::find_peak` / `matrix::dominant_tap` / 设计器 `mixed_phase::find_peak` 同一口径；
     /// 准入对齐检查与 post_fir 延迟预算都调用它，避免各写一份“峰在哪”的判定。
     pub fn peak_index(&self) -> usize {
         fir_peak_index(&self.coeffs)

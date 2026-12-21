@@ -1,4 +1,4 @@
-//! 把 T403 `t403_design --coeffs` 的每 lane 系数 CSV 组装成 ABI v4 `.plan` 文件。
+//! 把 T403 `mixed_phase_design --coeffs` 的每 lane 系数 CSV 组装成 ABI v4 `.plan` 文件。
 //!
 //! 用法：
 //!   cargo run -p khaen-plan-builder --example t403_plan -- \
@@ -21,7 +21,7 @@
 //!
 //! 只用于离线装配/验证（不碰设备）：生成的 `.plan` 可直接交给 `khaen-host` 的
 //! `plan_admit` / `plan_probe` 做准入与过引擎冲激检查。
-//! 每份 CSV 用 `t403_design --coeffs` 的输出格式（`n,coeff`，跳过表头）；
+//! 每份 CSV 用 `mixed_phase_design --coeffs` 的输出格式（`n,coeff`，跳过表头）；
 //! 可选 `--phase-family N` 写入每个 lane（默认 0）。
 
 use std::path::Path;

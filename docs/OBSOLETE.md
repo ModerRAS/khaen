@@ -49,7 +49,7 @@
 | `crates/designer/src/report.rs` | 4573 | T55 家族独立报告器（数值 oracle），零生产调用方 | 报告产物已不被 calibration/daemon 消费；只有 T55 自注册测试 | 确认设计器家族不再需要独立 oracle（数值对照） | 2026-12-12 |
 
 > `crates/designer/src/corrected.rs` **不在上表**：2026-12-16 用户裁定解除废弃，恢复为在用设计核
-> （`t403::design_t403` 直接调用；2026-12-17 起 dualrate-cal 的 `t403_hf` 可选 HF 支路也经 `design_t403` 接入 corrected，默认 HF 仍用自身 `hf_cal`）；
+> （`mixed_phase::design_mixed_phase` 直接调用；2026-12-17 起 dualrate-cal 的 `t403_hf` 可选 HF 支路也经 `design_mixed_phase` 接入 corrected，默认 HF 仍用自身 `hf_cal`）；
 > 原因、现状、验证与边界见 §8。
 >
 > `crates/rt-check/` **不在上表**：2026-12-12（T321）已接入 CI，废弃解除；
@@ -104,7 +104,7 @@ F-/D- 规则因此重新有了自动门禁。旧文本「forbid/drop-audit 从�
   `listen` / `mdns` / `rtsp` / `sap` / `sdp` / `sdp_write`（控制面与 host 在用的数据面配置）。
 - `crates/designer`：`crossover` / `modal_peq` / `targets` / `phase`——**这四个绝对不要标废弃**，
   calibration / cal-tools / daemon / modal-design 都在用。`corrected` 亦为在用模块（2026-12-16 解除
-  废弃，见 §8；`t403::design_t403` 直接调用），**同样不要标废弃**。
+  废弃，见 §8；`mixed_phase::design_mixed_phase` 直接调用），**同样不要标废弃**。
 
 ## 6. 边界
 
@@ -162,7 +162,7 @@ cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-aud
 ## 8. corrected 设计器解除废弃（2026-12-16）
 
 > 决定：用户 2026-12-16 裁定——`corrected` 当年（0.2.12）被标 OBSOLETE 只是「看着没人用就这么标了」，
-> 不是「不应再用」；要求去掉 OBSOLETE 并把模块完善到可用。T403（`khaen_designer::t403::design_t403`）
+> 不是「不应再用」；要求去掉 OBSOLETE 并把模块完善到可用。T403（`khaen_designer::mixed_phase::design_mixed_phase`）
 > 已直接把它作为生产设计核使用；它是可复用的显式幅相 FIR 设计核（T37 当时 dualrate-cal 的 HF 设计仍用自身
 > `hf_cal`，该轮未接入 corrected；2026-12-17 已由 `t403_hf` 可选接入，见 §8.5）。
 > **其余 7 个 designer 废弃模块与 `aoip-aes67` 的 5 个废弃模块均未动。**
@@ -173,7 +173,7 @@ cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-aud
   零生产调用方」；「外部唯一提及是 `crates/host/tests/mixed_phase_fir.rs:183` 的一行注释
   （`#[ignore]` 测试内说明文字，未编译引用）」；删除条件「确认 host 混合相位 FIR 不需要『显式复数目标』
   参考实现」。
-- 事实变化：T403 设计核 `khaen_designer::t403::design_t403` 从 2026-12-16（`66c79ee`；带边 taper 修复
+- 事实变化：T403 设计核 `khaen_designer::mixed_phase::design_mixed_phase` 从 2026-12-16（`66c79ee`；带边 taper 修复
   `787f519`）起把 `corrected::design` 作为混合相位 FIR 设计核直接使用——先由实测 IR + 幅度目标生成
   `phase_ref=delay_removed` 的显式复目标，再调用 `corrected` 做加权 LS 设计与质量门；`t403` 是
   `corrected` 当前唯一已编译的直接调用方。
@@ -197,7 +197,7 @@ cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-aud
   2026-12-16 解除废弃）；原 spec/fir-toolbox 设计、算法与 A1–A4 裁决说明保留原样；源码中不再含
   `OBSOLETE`/`不要在这里继续开发`/`删除条件` 字样（grep 复验见 §8.3）。数值路径未改。
 - `crates/designer/src/t403.rs`：头部把「corrected（OBSOLETE 参考实现）」「尚未接入生产计划/ABI v4」
-  更新为：corrected 已解除废弃并作为设计核在用、`design_t403` 为当前唯一已编译直接调用方、T403 设计核
+  更新为：corrected 已解除废弃并作为设计核在用、`design_mixed_phase` 为当前唯一已编译直接调用方、T403 设计核
   已接入 plan v4 `post_fir`（T403b 提交）；dualrate-cal 当时未接入（仍用自身 `hf_cal`；2026-12-17 起已由 `t403_hf` 接入，见 §8.5）；语义说明保留。
 - `crates/designer/src/corrected.rs`（`design`/`design_strict`/`CorrectedSpec::corrected` 文档）：
   给 `design` 补完整文档与可运行 doctest（显式幅相目标 → T11 `import_json_bytes` → `design`/
@@ -251,7 +251,7 @@ cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-aud
 ### 8.5 后续更新（2026-12-17）：dualrate-cal 已接入 corrected/T403，作为可选实验 HF 支路
 
 - `crates/dualrate-cal/Cargo.toml` 已加 `khaen-designer = { path = "../designer" }`；新增 `src/t403_hf.rs`：
-  用 `khaen_designer::t403::design_t403` 设计 HF 支路 `W_HF`（输入为分频后 `C_HP·H` 的支路响应），输出直接进
+  用 `khaen_designer::mixed_phase::design_mixed_phase` 设计 HF 支路 `W_HF`（输入为分频后 `C_HP·H` 的支路响应），输出直接进
   `HfSolution.fir`（即 ABI v3 plan 的 HF lane fold FIR）；**不产生 `post_fir`、不要求 ABI v4**。
 - `crates/dualrate-cal/examples/dualrate_demo.rs` 新增 `--hf-t403` 及实验选项（`--hf-t403-profile low|standard|high`、
   `--hf-t403-robust`、`--hf-t403-multi`/`--hf-t403-multi-align`、`--hf-t403-band-lo`、`--hf-t403-low-cap-db`、

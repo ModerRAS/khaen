@@ -2,7 +2,7 @@
 //!
 //! 用户 2026-12-16 裁定：不做分频合并后的 per-lane FIR；LR4 分频后 LF/HF 两条支路
 //! 各自 FIR 再相加。因此 T403 的输入不是全带测量 IR，而是**分频后的 HF 支路响应**
-//! `C_HP(f)·H[p][s](f)`。本模块把该支路频响逆 FFT 回 IR，交给 `khaen_designer::t403`
+//! `C_HP(f)·H[p][s](f)`。本模块把该支路频响逆 FFT 回 IR，交给 `khaen_designer::mixed_phase`
 //! 设计因果混合相位 FIR，产出可直接放进 `HfSolution.fir`（即 ABI v3 plan 的 HF lane
 //! fold FIR）的系数；不产生 `post_fir`，不要求 ABI v4。
 //!
@@ -21,9 +21,9 @@ use crate::model::{
     eval_lf_filters, DualRateConfig, HfMode, HfSolution, LfSolution, PhaseMode, PlantSet,
     TargetCurve,
 };
-use khaen_designer::t403::{design_t403, find_peak, T403Design, T403Spec, TargetPoint};
+use khaen_designer::mixed_phase::{design_mixed_phase, find_peak, MixedPhaseDesign, MixedPhaseSpec, TargetPoint};
 
-pub use khaen_designer::t403::PhasePolicy;
+pub use khaen_designer::mixed_phase::PhasePolicy;
 
 /// T403 HF 支路质量档（低/标准/高；只改变 500 Hz–20 kHz FIR 抽头数，不是系统延迟）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,11 +48,11 @@ impl T403QualityProfile {
 
     /// 该档的 T403 设计参数（500 Hz–20 kHz 平直目标、零相位）；
     /// `delay_samples` 只在没有 `target_delay_samples` 的独立支路实验里直接使用。
-    pub fn spec(self) -> T403Spec {
+    pub fn spec(self) -> MixedPhaseSpec {
         let mut spec = match self {
-            Self::Low => T403Spec::new(1024, [500.0, 20_000.0], 240),
-            Self::Standard => T403Spec::new(2048, [500.0, 20_000.0], 480),
-            Self::High => T403Spec::new(4096, [500.0, 20_000.0], 960),
+            Self::Low => MixedPhaseSpec::new(1024, [500.0, 20_000.0], 240),
+            Self::Standard => MixedPhaseSpec::new(2048, [500.0, 20_000.0], 480),
+            Self::High => MixedPhaseSpec::new(4096, [500.0, 20_000.0], 960),
         };
         // HF 支路默认 +18/−18 dB 的幅度上限：与联合 HF 求解器的 18 dB 增益上限对齐。
         // 真实 IR 扫描表明，旧的 +6/−12 dB 会把“校正目标拟合”做得很漂亮，却让最终
@@ -68,7 +68,7 @@ impl T403QualityProfile {
 #[derive(Clone, Debug)]
 pub struct T403HfOptions {
     /// T403 设计参数（taps / 校正带 / 延迟 / 相位策略 / 质量门）。
-    pub spec: T403Spec,
+    pub spec: MixedPhaseSpec,
     /// 若给出：把 `spec.delay_samples` 解释为**系统目标延迟**，逐卫星按
     /// `目标延迟 − 该卫星 HF 支路 IR 峰` 计算 T403 的 D（设计核会先对齐 IR 峰）。
     /// 不给出时按 `spec.delay_samples` 原样（独立 HF 支路实验）。
@@ -258,7 +258,7 @@ pub struct T403HfLane {
     /// 卫星/内容输入下标（0..n_hf_speakers）。
     pub speaker: usize,
     /// T403 完整设计结果（系数、质量门、预测、前振铃统计）。
-    pub design: T403Design,
+    pub design: MixedPhaseDesign,
 }
 
 /// 整条 HF 支路的 T403 设计结果。
@@ -380,7 +380,7 @@ pub fn design_t403_hf(
             })?;
         }
         let target = opts.lane_targets.get(s).unwrap_or(&opts.target);
-        let mut design = design_t403(&ir, peak, target, &lane_spec).with_context(|| {
+        let mut design = design_mixed_phase(&ir, peak, target, &lane_spec).with_context(|| {
             format!(
                 "T403 HF lane {s} (position {}) design failed",
                 opts.position
@@ -545,7 +545,7 @@ mod tests {
         }
         let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
         let single = T403HfOptions {
-            spec: T403Spec::new(512, [500.0, 8_000.0], 120),
+            spec: MixedPhaseSpec::new(512, [500.0, 8_000.0], 120),
             ..T403HfOptions::default()
         };
         let multi = T403HfOptions {

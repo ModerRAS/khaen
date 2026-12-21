@@ -1,10 +1,10 @@
-//! t403_design —— T403a 离线设计核 CLI：测量 IR + 幅度目标 → 因果混合相位校正 FIR。
+//! mixed_phase_design —— T403a 离线设计核 CLI：测量 IR + 幅度目标 → 因果混合相位校正 FIR。
 //!
-//! 核心算法在 `khaen_designer::t403`（库 API，便于后续 ABI v4/求解器复用）；本文件只做参数解析、
+//! 核心算法在 `khaen_designer::mixed_phase`（库 API，便于后续 ABI v4/求解器复用）；本文件只做参数解析、
 //! 文件读写与 JSON/CSV/系数输出。不接生产计划、不碰设备。
 //!
 //! 用法：
-//!   t403_design --ir ch0.f32 --target target.csv --taps 2048 --band 200,16000 --delay-ms 10
+//!   mixed_phase_design --ir ch0.f32 --target target.csv --taps 2048 --band 200,16000 --delay-ms 10
 //!               [--phase-policy zero|budget] [--budget-frac 1.0] [--budget-frac-lo X]
 //!               [--smooth-oct 0.333] [--eval-smooth-oct X] [--boost-db 6] [--cut-db 12]
 //!               [--band-cap 45,180,3] [--limits max_mag,max_phase,rms]
@@ -12,9 +12,9 @@
 //! --target：CSV，`freq_hz,mag_db`（表头可选；按 log-f 线性插值；自动在 1 kHz 归零）。
 //! 输出：一行 JSON（参数、设计器验证、预测室内响应残差、预振铃、错误码）。
 
-use khaen_designer::t403::{
-    build_target_json, design_t403, find_peak, PhasePolicy, T403Error, T403Spec, TargetPoint,
-    FS_48K,
+use khaen_designer::mixed_phase::{
+    build_target_json, design_mixed_phase, find_peak, MixedPhaseError, MixedPhaseSpec, PhasePolicy,
+    TargetPoint, FS_48K,
 };
 
 const FS: f64 = FS_48K;
@@ -42,7 +42,7 @@ struct Args {
 }
 
 fn usage() -> String {
-    "用法: t403_design --ir <ir.f32> --target <target.csv> --taps N --band lo,hi --delay-ms X [--phase-policy zero|budget] [--budget-frac 1.0] [--budget-frac-lo X] [--smooth-oct 0.333] [--eval-smooth-oct X] [--boost-db 6] [--cut-db 12] [--band-cap lo,hi,db] [--limits max_mag,max_phase,rms] [--coeffs out.csv] [--pred-csv pred.csv] [--dump-target target.json] [--out out.json]".to_string()
+    "用法: mixed_phase_design --ir <ir.f32> --target <target.csv> --taps N --band lo,hi --delay-ms X [--phase-policy zero|budget] [--budget-frac 1.0] [--budget-frac-lo X] [--smooth-oct 0.333] [--eval-smooth-oct X] [--boost-db 6] [--cut-db 12] [--band-cap lo,hi,db] [--limits max_mag,max_phase,rms] [--coeffs out.csv] [--pred-csv pred.csv] [--dump-target target.json] [--out out.json]".to_string()
 }
 
 fn parse_f64(s: &str, what: &str) -> Result<f64, String> {
@@ -268,7 +268,7 @@ fn run() -> Result<i32, String> {
     } else {
         PhasePolicy::Zero
     };
-    let spec = T403Spec {
+    let spec = MixedPhaseSpec {
         fs: FS,
         taps: args.taps,
         band_hz: [args.band_lo, args.band_hi],
@@ -286,8 +286,8 @@ fn run() -> Result<i32, String> {
             .map_err(|e| format!("{}: {}", e.code(), e.message()))?;
         std::fs::write(path, &json).map_err(|e| format!("写目标 JSON 失败 {path}: {e}"))?;
     }
-    match design_t403(&ir, peak, &target_pts, &spec) {
-        Err(T403Error::TargetImport { code, message }) => {
+    match design_mixed_phase(&ir, peak, &target_pts, &spec) {
+        Err(MixedPhaseError::TargetImport { code, message }) => {
             let out = format!(
                 "{{\"ok\":false,\"stage\":\"target_import\",\"error\":\"{}\",\"message\":\"{}\"}}",
                 escape(&code),
@@ -296,7 +296,7 @@ fn run() -> Result<i32, String> {
             emit(&out, &args.out)?;
             Ok(1)
         }
-        Err(T403Error::Design { code, message }) => {
+        Err(MixedPhaseError::Design { code, message }) => {
             let out = format!(
                 "{{\"ok\":false,\"stage\":\"design\",\"error\":\"{}\",\"message\":\"{}\"}}",
                 escape(&code),
@@ -332,7 +332,7 @@ fn run() -> Result<i32, String> {
                     b.budget_lo_samples,
                     b.frac_hi,
                     b.frac_lo,
-                    khaen_designer::t403::PHASE_BUDGET_SAFETY,
+                    khaen_designer::mixed_phase::PHASE_BUDGET_SAFETY,
                     b.clamped_points,
                     b.max_uncorrected_gd_samples,
                     b.min_fir_gd_samples

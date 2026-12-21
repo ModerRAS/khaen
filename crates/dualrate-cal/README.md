@@ -84,7 +84,7 @@ J_spatial= Σ_{p,i,k} wp·ws[k]·|H_total[p,i,k] − ȳ_i[k]|² / Σ_{i,k} wj[k]
 | `lf_mimo` | 7×7 LF MIMO：逐输入列 CGLS、位置/频率权重、空间项、增益 cap IRLS |
 | `hf_cal` | 仅前 n_hf 只卫星：Mixed/Linear/MinPhase FIR 与 PEQ；维度要求 targets 路数 == n_hf_speakers |
 | `joint` | 四阶段联合优化、稳健 HF 目标、统一 J、分支指标 `branch_metrics`（逐输入目标） |
-| `t403_hf` | **实验** HF 设计核：把 `khaen_designer::t403` 混合相位核用于 HF 支路（输入 `C_HP·H`，输出 `HfSolution.fir` → ABI v3 fold FIR，无 post_fir）；质量档 Low/Standard/High、多位置稳健目标/绝对缩放等诊断；**默认不走此路径** |
+| `t403_hf` | **实验** HF 设计核：把 `khaen_designer::mixed_phase` 混合相位核用于 HF 支路（输入 `C_HP·H`，输出 `HfSolution.fir` → ABI v3 fold FIR，无 post_fir）；质量档 Low/Standard/High、多位置稳健目标/绝对缩放等诊断；**默认不走此路径** |
 | `metrics` | 四频带指标；逐输入目标（Sub T_sub）；Sub 只在 ≤250 Hz 进入指标，相位/群延迟仅卫星 |
 | `sim` | 可复现 4.1.2 合成 plant（默认 7 扬声器×5 位置，seed=20261216）；Sub 250 Hz 低通 LF plant；旧 5 声道兼容 |
 | `verify` | Test 1 LR4 验证（频域 + 真实 `RationalResampler` 时域抗混叠） |

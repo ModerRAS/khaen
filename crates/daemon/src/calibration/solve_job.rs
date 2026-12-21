@@ -114,7 +114,7 @@ use khaen_calibration::plan_compile::{
 use khaen_calibration::positions::{MultipointPlan, MultipointPosition};
 use khaen_core::plan::{PostFirSection, MAX_POST_FIR_TAPS};
 use khaen_designer::modal_peq::{ChannelPeq, CurvePoint, PeqDesign};
-use khaen_designer::t403::{PhasePolicy, T403Spec, TargetPoint as T403TargetPoint};
+use khaen_designer::mixed_phase::{PhasePolicy, MixedPhaseSpec, TargetPoint as T403TargetPoint};
 use khaen_designer::targets::TargetCurve;
 use khaen_host::admission::{admit, AdmissionLimits, DEFAULT_MAX_DAC_CHANNELS};
 
@@ -1054,8 +1054,8 @@ pub struct SolveFirPhaseInput {
 
 /// 求解 job 的可选 T403 FIR 设计请求（`inputs.fir`；缺省整个求解仍只产出 PEQ/ABI v3）。
 ///
-/// 字段口径与 `khaen_designer::t403::T403Spec` 同名同义；`taps`/`band_hz`/`latency_samples`/`lanes`
-/// 必填，其余缺省按 T403Spec::default（1/3 oct 平滑、+6/−12 dB、Zero、默认 1/5/0.5 dB 门）。
+/// 字段口径与 `khaen_designer::mixed_phase::MixedPhaseSpec` 同名同义；`taps`/`band_hz`/`latency_samples`/`lanes`
+/// 必填，其余缺省按 MixedPhaseSpec::default（1/3 oct 平滑、+6/−12 dB、Zero、默认 1/5/0.5 dB 门）。
 /// `lanes` 是**明确要求设计 FIR 的 DAC lane 列表**（由调用方决定，例如是否排除 sub）；不在列表里的
 /// lane 全部由 `post_fir`/拼装桥写 δ@D。本模块不替调用方选路线或 sub 策略。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1093,8 +1093,8 @@ pub struct SolveFirInputs {
 }
 
 impl SolveFirInputs {
-    /// 把 REST 输入解析成 T403Spec（先做 ABI/设计核边界校验；错误是给人读的原因）。
-    pub fn to_spec(&self, sample_rate_hz: u32) -> Result<T403Spec, String> {
+    /// 把 REST 输入解析成 MixedPhaseSpec（先做 ABI/设计核边界校验；错误是给人读的原因）。
+    pub fn to_spec(&self, sample_rate_hz: u32) -> Result<MixedPhaseSpec, String> {
         if self.taps < 8 || self.taps > MAX_POST_FIR_TAPS {
             return Err(format!(
                 "fir.taps {} is outside 8..={MAX_POST_FIR_TAPS} (ABI v4 post_fir limit)",
@@ -1107,7 +1107,7 @@ impl SolveFirInputs {
                 self.latency_samples
             ));
         }
-        let mut spec = T403Spec::new(self.taps as usize, self.band_hz, self.latency_samples);
+        let mut spec = MixedPhaseSpec::new(self.taps as usize, self.band_hz, self.latency_samples);
         spec.fs = f64::from(sample_rate_hz);
         if let Some(value) = self.smoothing_oct {
             spec.smooth_oct = value;
@@ -1384,7 +1384,7 @@ pub fn settle_plan_channels(
 
 /// 一次求解里 T403 FIR 的设计结果（plan 的 post_fir 段与 solution 的审计块共用同一份 outcomes）。
 struct FirSolveData {
-    spec: T403Spec,
+    spec: MixedPhaseSpec,
     outcomes: Vec<T403FirLaneOutcome>,
     section: PostFirSection,
 }
@@ -2411,7 +2411,7 @@ pub fn solve_project_with_stimulus(
     // ---- solve_g：读 IR -> 幅度曲线 -> 按组取曲线 -> PEQ fit ----
     let sample_rate_hz = stimulus.spec.sample_rate_hz;
     let mut measured: BTreeMap<u16, MeasuredCurve> = BTreeMap::new();
-    // T403 FIR 用原始 f32 IR（design_t403 的输入必须是 f32 量化后的样本，不能拿 dB 曲线倒推）。
+    // T403 FIR 用原始 f32 IR（design_mixed_phase 的输入必须是 f32 量化后的样本，不能拿 dB 曲线倒推）。
     let mut ir_samples_f32: BTreeMap<u16, Vec<f32>> = BTreeMap::new();
     let mut ir_entries: Vec<Value> = Vec::with_capacity(analysis.irs.len());
     for ir in &analysis.irs {

@@ -537,7 +537,7 @@ async fn calibration_apply_with_fir_lanes_is_refused_before_prepare_on_old_rt_ho
     );
 }
 
-/// T403 `t403_design --coeffs` 的 CSV 解析（`n,coeff`，跳过表头；与 plan-builder 示例同口径）。
+/// T403 `mixed_phase_design --coeffs` 的 CSV 解析（`n,coeff`，跳过表头；与 plan-builder 示例同口径）。
 fn parse_fir_coeff_csv(text: &str) -> Vec<f32> {
     let mut coeffs: Vec<f32> = Vec::new();
     for (line_index, line) in text.lines().enumerate() {

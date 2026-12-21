@@ -6,14 +6,16 @@
 //! 边界（首版，勿夸大）：
 //! - 只处理纯数字延迟：总预算 = 其他阶段延迟 + 本 FIR 主峰位置；不含空气传播/声学距离。
 //! - other_stages_delay_ms 由整链路分配器传入；首版不做跨阶段联合优化。
-//! - 混合相位策略复用现有 design_t403 的 Budget 相位限幅；通过枚举 D/taps/相位预算比例找折中，
+//! - 混合相位策略复用现有 design_mixed_phase 的 Budget 相位限幅；通过枚举 D/taps/相位预算比例找折中，
 //!   不是闭式全局最优。质量门、预测残差、前振铃如实报告；不可行时返回最低分候选并标 feasible=false。
 //! - Dirac 前振铃时间窗暂作约束：主箱约 2 ms、支援约 5 ms、超低约 15 ms；峰前窗口之外最大旁瓣
 //!   相对主峰必须不超过 threshold_db（默认 -40 dB）。这是本项目首版量化，后续可替换为更精确口径。
 
 use std::fmt;
 
-use crate::t403::{design_t403, T403Design, T403Error, T403Spec, TargetPoint};
+use crate::mixed_phase::{
+    design_mixed_phase, MixedPhaseDesign, MixedPhaseError, MixedPhaseSpec, TargetPoint,
+};
 
 /// 通道角色，决定暂用的 Dirac 前振铃时间窗。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,7 +155,7 @@ pub struct BudgetCandidate {
     pub feasible: bool,
     /// 仅用于候选排序的标量分数（越小越好）：幅度 RMS(dB) + 相位 RMS(deg)/5。
     pub score: f64,
-    pub design: T403Design,
+    pub design: MixedPhaseDesign,
 }
 
 /// 预算优化的结果。
@@ -253,7 +255,7 @@ pub fn design_with_delay_budget(
     let available_for_fir_samples = total_budget_samples - other_stages_samples;
     let window_ms = request.channel_role.dirac_pre_ringing_window_ms();
     let mut candidates: Vec<BudgetCandidate> = Vec::new();
-    let mut last_error: Option<T403Error> = None;
+    let mut last_error: Option<MixedPhaseError> = None;
     for &taps in &request.taps_candidates {
         for &delay_fraction in &request.delay_fractions {
             let delay = ((available_for_fir_samples as f64) * delay_fraction).floor() as usize;
@@ -261,12 +263,12 @@ pub fn design_with_delay_budget(
                 continue;
             }
             for &phase_fraction in &request.phase_budget_fractions {
-                let mut spec = T403Spec::new(taps, request.band_hz, delay as u32)
+                let mut spec = MixedPhaseSpec::new(taps, request.band_hz, delay as u32)
                     .with_budget(phase_fraction, Some(phase_fraction));
                 spec.fs = request.fs;
                 spec.smooth_oct = request.smooth_oct;
                 spec.eval_smooth_oct = request.eval_smooth_oct;
-                match design_t403(ir, peak, target, &spec) {
+                match design_mixed_phase(ir, peak, target, &spec) {
                     Ok(design) => {
                         let pre_ringing = measure_pre_ringing(
                             &design.coeffs,
@@ -336,7 +338,7 @@ pub fn design_with_delay_budget(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::t403::find_peak;
+    use crate::mixed_phase::find_peak;
 
     fn flat_target() -> Vec<TargetPoint> {
         vec![TargetPoint::new(20.0, 0.0), TargetPoint::new(20_000.0, 0.0)]

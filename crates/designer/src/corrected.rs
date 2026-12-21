@@ -9,7 +9,7 @@
 //! - `verify` / `verify_with` 独立复核任意系数；`CorrectedDesign` 携带系数与全部报告。
 //!
 //! 使用方（2026-12-16 起）：
-//! - `khaen_designer::t403::design_t403` 直接调用本模块（当前唯一已编译调用）：由实测 IR +
+//! - `khaen_designer::mixed_phase::design_mixed_phase` 直接调用本模块（当前唯一已编译调用）：由实测 IR +
 //!   幅度目标先生成 `phase_ref=delay_removed` 的显式复目标，再交给 `design` 设计；
 //! - dualrate-cal 的 HF 支路 FIR/PEQ 目前仍由自身 `src/hf_cal.rs`（CGLS）设计，未接入本模块
 //!   （2026-12-16 `0073de9` 重做后仍如此）。
@@ -2963,7 +2963,7 @@ fn build_delay_scan(
 /// `E_FIR_*` / `E_TGT_*`。**未达误差门时仍返回 `Ok(design)` 且 `accepted()==false`**；需要
 /// fail-closed 时改用 [`design_strict`]。同一输入/版本两次设计系数逐位一致（无随机数/时间戳）。
 ///
-/// 当前直接调用方是 `crate::t403::design_t403`：它先从实测 IR 与幅度目标构造 `delay_removed`
+/// 当前直接调用方是 `crate::mixed_phase::design_mixed_phase`：它先从实测 IR 与幅度目标构造 `delay_removed`
 /// 显式复目标，再把 `TargetCurve` 交给本函数。其他调用方（例如未来若 dualrate-cal 改用本设计核）
 /// 走同一条路：构造 `khaen-target-draft/v1` JSON（幅度 + 显式相位），
 /// `import_json_bytes` 后调用 `design` / `design_strict`。

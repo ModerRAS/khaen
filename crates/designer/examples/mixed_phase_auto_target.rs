@@ -1,15 +1,15 @@
 //! 由实测 IR 生成 T403 的「测量保持 / 带限 trim」目标 CSV（T403a-5 sub 分析用）。
 //!
 //! 用法：
-//!   cargo run -p khaen-designer --release --example t403_auto_target -- \
+//!   cargo run -p khaen-designer --release --example mixed_phase_auto_target -- \
 //!     --ir ch7.f32 --band 45,200 --trim-db 0 --out target_measured_45_200.csv
 //!
 //! 语义：目标幅度 = 20log10(|H_m(f)|) + trim_db（仅带内，带外不加 trim）；H_m 与 T403 设计器同源
-//! （480 点 log 网格、`smooth_oct` 复数平滑、去峰值延迟、1 kHz 归零）。产物交给 `t403_design --target`：
+//! （480 点 log 网格、`smooth_oct` 复数平滑、去峰值延迟、1 kHz 归零）。产物交给 `mixed_phase_design --target`：
 //! 带内目标 ≈ 现有测量幅度（零 trim 时即「只修相位/不动幅度」），带外目标 = 测量幅度 → 设计器
 //! wb taper 把它平滑过渡到 1；适合评估 sub（ch7）/'带限目标' 与 trim 的效果。
 
-use khaen_designer::t403::{find_peak, log_grid, measured_response};
+use khaen_designer::mixed_phase::{find_peak, log_grid, measured_response};
 
 const FS: f64 = 48_000.0;
 
@@ -64,7 +64,7 @@ fn parse_args() -> Result<Args, String> {
         i += 1;
     }
     let (Some(ir), Some(out), Some(band_lo), Some(band_hi)) = (ir, out, band_lo, band_hi) else {
-        return Err("用法: t403_auto_target --ir <ir.f32> --band lo,hi --out target.csv [--trim-db X] [--smooth-oct 0.333]".to_string());
+        return Err("用法: mixed_phase_auto_target --ir <ir.f32> --band lo,hi --out target.csv [--trim-db X] [--smooth-oct 0.333]".to_string());
     };
     if !(band_lo.is_finite() && band_hi.is_finite() && band_lo > 0.0 && band_hi > band_lo) {
         return Err(format!("--band 非法: {band_lo},{band_hi}"));

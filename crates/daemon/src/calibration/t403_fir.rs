@@ -2,7 +2,7 @@
 //!
 //! 背景：daemon 的消费侧已经闭环——校准产物可选 `fir_lanes`（`57c87d8`）、合并 apply/重放/
 //! GET 延迟（`57c87d8`）、产物拼装桥 `attach_fir_lanes_to_artifact`（`230ee86`）。本模块补上
-//! 拼装桥之前那一步：把 `khaen_designer::t403::design_t403` 的逐 lane 结果按**每 lane 门策略**
+//! 拼装桥之前那一步：把 `khaen_designer::mixed_phase::design_mixed_phase` 的逐 lane 结果按**每 lane 门策略**
 //! 变成 `FirLaneDesign`，没过门的 lane 明确省略（由拼装桥写 δ@D 占位）。
 //!
 //! 为什么这样切：
@@ -24,7 +24,7 @@
 //! 拼装桥之外再写一份 δ@D；或本模块偷偷决定/写死路线参数。
 
 use khaen_core::plan::{LaneFir, PostFirSection, MAX_POST_FIR_TAPS};
-use khaen_designer::t403::{design_t403, find_peak, PhasePolicy, T403Error, T403Spec, TargetPoint};
+use khaen_designer::mixed_phase::{design_mixed_phase, find_peak, PhasePolicy, MixedPhaseError, MixedPhaseSpec, TargetPoint};
 
 use super::model_artifact::FirLaneDesign;
 
@@ -38,7 +38,7 @@ pub struct T403FirLaneInput<'a> {
     /// 该 lane 的幅度目标点（Hz、dB；1 kHz 归零由设计核完成）。
     pub target: &'a [TargetPoint],
     /// T403 设计参数（taps/band/D/平滑/boost/cut/phase policy/limits）。
-    pub spec: &'a T403Spec,
+    pub spec: &'a MixedPhaseSpec,
 }
 
 /// 单 lane 结果：是否产出 FIR；未产出时为什么（门失败 vs 设计错误）。
@@ -161,12 +161,12 @@ pub fn design_t403_fir_lane(
     if let Err(error) = input.spec.validate() {
         return Err(config_error(input.lane, error));
     }
-    let config_failure = |error: T403Error| -> Result<T403FirLaneOutcome, T403FirError> {
+    let config_failure = |error: MixedPhaseError| -> Result<T403FirLaneOutcome, T403FirError> {
         match error {
-            T403Error::InvalidSpec(_)
-            | T403Error::InvalidTarget(_)
-            | T403Error::TargetImport { .. } => Err(config_error(input.lane, error)),
-            other @ T403Error::Design { .. } => Ok(T403FirLaneOutcome {
+            MixedPhaseError::InvalidSpec(_)
+            | MixedPhaseError::InvalidTarget(_)
+            | MixedPhaseError::TargetImport { .. } => Err(config_error(input.lane, error)),
+            other @ MixedPhaseError::Design { .. } => Ok(T403FirLaneOutcome {
                 lane: input.lane,
                 status: T403FirLaneStatus::FallbackDesignError,
                 fir: None,
@@ -207,7 +207,7 @@ pub fn design_t403_fir_lane(
     }
     let ir: Vec<f64> = input.ir.iter().map(|&value| f64::from(value)).collect();
     let peak = find_peak(&ir);
-    let design = match design_t403(&ir, peak, input.target, input.spec) {
+    let design = match design_mixed_phase(&ir, peak, input.target, input.spec) {
         Ok(design) => design,
         Err(error) => return config_failure(error),
     };
@@ -268,7 +268,7 @@ pub fn design_t403_fir_lane(
     Ok(outcome)
 }
 
-fn config_error(lane: u16, error: T403Error) -> T403FirError {
+fn config_error(lane: u16, error: MixedPhaseError) -> T403FirError {
     T403FirError::InvalidConfig {
         lane,
         code: error.code().to_string(),
@@ -424,7 +424,7 @@ mod tests {
     fn accepted_lane_becomes_a_f32_fir_design() {
         let ir = impulse(32, 64);
         let target = flat();
-        let spec = T403Spec::new(256, [500.0, 8000.0], 64);
+        let spec = MixedPhaseSpec::new(256, [500.0, 8000.0], 64);
         let outcome = design_t403_fir_lane(&T403FirLaneInput {
             lane: 5,
             ir: &ir,
@@ -462,7 +462,7 @@ mod tests {
     fn gate_failure_falls_back_without_a_fir_and_keeps_diagnostics() {
         let ir = impulse(32, 64);
         let target = flat();
-        let mut spec = T403Spec::new(256, [500.0, 8000.0], 64);
+        let mut spec = MixedPhaseSpec::new(256, [500.0, 8000.0], 64);
         spec.limits = Some((0.0001, 0.0001, 0.0001));
         let outcome = design_t403_fir_lane(&T403FirLaneInput {
             lane: 2,
@@ -486,7 +486,7 @@ mod tests {
     #[test]
     fn empty_and_nonfinite_ir_are_lane_fallbacks_not_a_whole_plan_failure() {
         let target = flat();
-        let spec = T403Spec::new(256, [500.0, 8000.0], 64);
+        let spec = MixedPhaseSpec::new(256, [500.0, 8000.0], 64);
         let empty = design_t403_fir_lane(&T403FirLaneInput {
             lane: 1,
             ir: &[],
@@ -513,7 +513,7 @@ mod tests {
     fn duplicate_lanes_and_invalid_spec_are_fatal_config_errors() {
         let ir = impulse(32, 64);
         let target = flat();
-        let spec = T403Spec::new(256, [500.0, 8000.0], 64);
+        let spec = MixedPhaseSpec::new(256, [500.0, 8000.0], 64);
         let duplicate = design_t403_fir_lanes(&[
             T403FirLaneInput {
                 lane: 4,
@@ -529,7 +529,7 @@ mod tests {
             },
         ]);
         assert_eq!(duplicate, Err(T403FirError::DuplicateLane(4)));
-        let bad = T403Spec::new(256, [8000.0, 500.0], 64);
+        let bad = MixedPhaseSpec::new(256, [8000.0, 500.0], 64);
         let error = design_t403_fir_lane(&T403FirLaneInput {
             lane: 0,
             ir: &ir,
@@ -547,7 +547,7 @@ mod tests {
         let good = impulse(32, 64);
         let bad = vec![0.0f32; 64];
         let target = flat();
-        let spec = T403Spec::new(256, [500.0, 8000.0], 64);
+        let spec = MixedPhaseSpec::new(256, [500.0, 8000.0], 64);
         let outcomes = design_t403_fir_lanes(&[
             T403FirLaneInput {
                 lane: 0,
@@ -579,9 +579,9 @@ mod tests {
         assert_eq!(outcomes[1].error_code.as_deref(), Some("E_T403_IR_ZERO"));
         assert_eq!(outcomes[2].status, T403FirLaneStatus::Applied);
         assert_eq!(outcomes[2].fir.as_ref().unwrap().lane, 7);
-        let budget = T403Spec::new(256, [500.0, 8000.0], 64).with_budget(0.5, None);
+        let budget = MixedPhaseSpec::new(256, [500.0, 8000.0], 64).with_budget(0.5, None);
         assert_eq!(t403_phase_family(budget.phase_policy), 1);
-        let minphase = T403Spec::new(256, [500.0, 8000.0], 64).with_min_phase();
+        let minphase = MixedPhaseSpec::new(256, [500.0, 8000.0], 64).with_min_phase();
         assert_eq!(t403_phase_family(minphase.phase_policy), 2);
         // Budget with an impulse should remain accepted; its phase_family must be 1.
         let outcome = design_t403_fir_lane(&T403FirLaneInput {
@@ -641,7 +641,7 @@ mod tests {
                 .collect();
             storage.push((lane, ir));
         }
-        let mut spec = T403Spec::new(2048, [500.0, 16_000.0], 480);
+        let mut spec = MixedPhaseSpec::new(2048, [500.0, 16_000.0], 480);
         // The gate table was produced by the CLI with `--smooth-oct 0.333` (three decimals), not 1/3 exact.
         spec.smooth_oct = 0.333;
         spec.eval_smooth_oct = 0.333;
@@ -734,7 +734,7 @@ mod tests {
 
     #[test]
     fn post_fir_section_keeps_applied_fir_and_fills_every_other_lane_with_delta_at_d() {
-        let spec = T403Spec::new(64, [500.0, 8000.0], 32);
+        let spec = MixedPhaseSpec::new(64, [500.0, 8000.0], 32);
         let ir = impulse(32, 64);
         let target = flat();
         let applied = design_t403_fir_lane(&T403FirLaneInput {
@@ -769,7 +769,7 @@ mod tests {
 
     #[test]
     fn post_fir_section_rejects_inconsistent_outcomes_and_oversized_d() {
-        let spec = T403Spec::new(64, [500.0, 8000.0], 32);
+        let spec = MixedPhaseSpec::new(64, [500.0, 8000.0], 32);
         let ir = impulse(32, 64);
         let target = flat();
         let applied = design_t403_fir_lane(&T403FirLaneInput {

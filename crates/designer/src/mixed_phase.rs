@@ -1,9 +1,9 @@
 //! T403 离线设计核：实测 IR + 幅度目标 → 因果混合相位校正 FIR。
 //!
 //! 背景：T403（每输出声道混合相位 FIR 校准）需要把「测量 IR → 复频响 → 与目标配平 → 因果 FIR
-//! （含质量门/预测残差）」做成可复用设计核，而不是一次性 CLI。本模块从 `examples/t403_design.rs`
+//! （含质量门/预测残差）」做成可复用设计核，而不是一次性 CLI。本模块从 `examples/mixed_phase_design.rs`
 //! 收敛出的库 API；当前实现复用 `crate::corrected`——corrected 已于 2026-12-16 解除废弃，作为
-//! 混合相位 FIR 设计核在用（见 `docs/OBSOLETE.md` §8）；`design_t403` 是它当前唯一已编译的直接
+//! 混合相位 FIR 设计核在用（见 `docs/OBSOLETE.md` §8）；`design_mixed_phase` 是它当前唯一已编译的直接
 //! 调用方。T403b 的 plan v4 `post_fir`（matrix 后每 lane FIR）是**实验能力**：2026-12-16 D-60
 //! 按用户原话纠正为生产走**分频支路 FIR**（LF `W_LF` 放 `matrix.bands`、HF `W_HF` 放 HF lane，
 //! ABI v3、`post_fir=None`）；`post_fir` 不再扩展、不作为默认。dualrate-cal 的 HF 支路混合相位
@@ -97,7 +97,7 @@ impl TargetPoint {
 
 /// T403 设计参数。
 #[derive(Clone, Debug, PartialEq)]
-pub struct T403Spec {
+pub struct MixedPhaseSpec {
     /// 采样率（目前只支持 48000）。
     pub fs: f64,
     /// FIR taps（8..=16384；corrected 上限）。
@@ -122,7 +122,7 @@ pub struct T403Spec {
     pub limits: Option<(f64, f64, f64)>,
 }
 
-impl Default for T403Spec {
+impl Default for MixedPhaseSpec {
     fn default() -> Self {
         Self {
             fs: FS_48K,
@@ -140,7 +140,7 @@ impl Default for T403Spec {
     }
 }
 
-impl T403Spec {
+impl MixedPhaseSpec {
     /// 最小构造：taps、校正带、延迟；其余用默认值（1/3 oct 平滑、+6/−12 dB、Zero）。
     pub fn new(taps: usize, band_hz: [f64; 2], delay_samples: u32) -> Self {
         Self {
@@ -170,9 +170,9 @@ impl T403Spec {
         self
     }
 
-    /// 校验参数（`design_t403` 入口会再次调用）。
-    pub fn validate(&self) -> Result<(), T403Error> {
-        let bad = |m: &str| Err(T403Error::InvalidSpec(m.to_string()));
+    /// 校验参数（`design_mixed_phase` 入口会再次调用）。
+    pub fn validate(&self) -> Result<(), MixedPhaseError> {
+        let bad = |m: &str| Err(MixedPhaseError::InvalidSpec(m.to_string()));
         if (self.fs - FS_48K).abs() > 1e-9 {
             return bad("fs 目前只支持 48000 Hz");
         }
@@ -195,7 +195,9 @@ impl T403Spec {
             ("eval_smooth_oct", self.eval_smooth_oct),
         ] {
             if !v.is_finite() || !(MIN_SMOOTH_OCT..=MAX_SMOOTH_OCT).contains(&v) {
-                return Err(T403Error::InvalidSpec(format!("{name} 必须在 0.05..=2")));
+                return Err(MixedPhaseError::InvalidSpec(format!(
+                    "{name} 必须在 0.05..=2"
+                )));
             }
         }
         if !self.boost_db.is_finite() || self.boost_db <= 0.0 || self.boost_db > 60.0 {
@@ -239,7 +241,7 @@ impl T403Spec {
 
 /// T403 设计错误（带阶段与错误码，可直接映射到离线工具 JSON）。
 #[derive(Clone, Debug, PartialEq)]
-pub enum T403Error {
+pub enum MixedPhaseError {
     /// 参数非法。
     InvalidSpec(String),
     /// 目标点非法（过少/非递增/非有限）。
@@ -250,7 +252,7 @@ pub enum T403Error {
     Design { code: String, message: String },
 }
 
-impl T403Error {
+impl MixedPhaseError {
     /// 阶段标签：`spec` / `target` / `target_import` / `design`。
     pub fn stage(&self) -> &'static str {
         match self {
@@ -277,13 +279,13 @@ impl T403Error {
     }
 }
 
-impl fmt::Display for T403Error {
+impl fmt::Display for MixedPhaseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.code(), self.message())
     }
 }
 
-impl std::error::Error for T403Error {}
+impl std::error::Error for MixedPhaseError {}
 
 /// budget 策略统计（仅 `PhasePolicy::Budget` 时存在）。
 #[derive(Clone, Debug, PartialEq)]
@@ -351,9 +353,9 @@ pub struct Ringing {
 
 /// T403 设计结果（含 FIR 系数、质量门、预测残差与 budget 统计）。
 #[derive(Clone, Debug, PartialEq)]
-pub struct T403Design {
+pub struct MixedPhaseDesign {
     /// 实际使用的参数。
-    pub spec: T403Spec,
+    pub spec: MixedPhaseSpec,
     /// 实际应用延迟（samples）。
     pub applied_delay_samples: u32,
     /// 实际应用延迟（ms）。
@@ -558,15 +560,15 @@ struct TargetBuild {
     budget: Option<BudgetStats>,
 }
 
-fn sort_and_validate_target(target: &[TargetPoint]) -> Result<Vec<TargetPoint>, T403Error> {
+fn sort_and_validate_target(target: &[TargetPoint]) -> Result<Vec<TargetPoint>, MixedPhaseError> {
     if target.len() < 2 || target.len() > 20_000 {
-        return Err(T403Error::InvalidTarget(
+        return Err(MixedPhaseError::InvalidTarget(
             "目标至少 2 点、至多 20000 点".to_string(),
         ));
     }
     for p in target {
         if !p.freq_hz.is_finite() || p.freq_hz <= 0.0 || !p.mag_db.is_finite() {
-            return Err(T403Error::InvalidTarget(format!(
+            return Err(MixedPhaseError::InvalidTarget(format!(
                 "目标点非法（freq={}, mag={}）",
                 p.freq_hz, p.mag_db
             )));
@@ -581,7 +583,7 @@ fn sort_and_validate_target(target: &[TargetPoint]) -> Result<Vec<TargetPoint>, 
     // 重复频率按 T11 的 drop_duplicates? 这里直接拒绝，避免静默改变语义。
     for w in pts.windows(2) {
         if (w[1].freq_hz - w[0].freq_hz).abs() <= f64::EPSILON * w[0].freq_hz.max(1.0) {
-            return Err(T403Error::InvalidTarget(format!(
+            return Err(MixedPhaseError::InvalidTarget(format!(
                 "目标频率重复：{} Hz",
                 w[0].freq_hz
             )));
@@ -594,14 +596,14 @@ fn build_internal(
     ir: &[f64],
     peak: usize,
     target: &[TargetPoint],
-    spec: &T403Spec,
-) -> Result<TargetBuild, T403Error> {
+    spec: &MixedPhaseSpec,
+) -> Result<TargetBuild, MixedPhaseError> {
     spec.validate()?;
     if ir.is_empty() {
-        return Err(T403Error::InvalidSpec("IR 为空".to_string()));
+        return Err(MixedPhaseError::InvalidSpec("IR 为空".to_string()));
     }
     if peak >= ir.len() {
-        return Err(T403Error::InvalidSpec(format!(
+        return Err(MixedPhaseError::InvalidSpec(format!(
             "peak_index {} 超出 IR 长度 {}",
             peak,
             ir.len()
@@ -694,7 +696,7 @@ fn build_internal(
             .map(|m| 20.0 * m.max(1e-12).log10())
             .collect();
         let coeffs = min_phase_from_magnitude_table(&grid, &mag_db, spec.fs, spec.taps, n_fft)
-            .map_err(|e| T403Error::Design {
+            .map_err(|e| MixedPhaseError::Design {
                 code: e.code.to_string(),
                 message: e.message,
             })?;
@@ -760,7 +762,7 @@ fn build_internal(
     }
     points.push(']');
     let target_json = format!(
-        "{{\"schema\":\"khaen-target-draft/v1\",\"frequency_unit\":\"Hz\",\"magnitude_unit\":\"dB\",\"phase_unit\":\"deg\",\"phase_ref\":\"delay_removed\",\"target_delay_samples\":{delay_samples},\"unwrap_policy\":\"auto\",\"runtime_rate\":{rate},\"normalization\":\"none\",\"reference_gain_db\":0,\"interpolation\":\"log_frequency_linear\",\"edge_policy\":\"hold\",\"note\":\"t403_design measured-derived correction target\",\"points\":{points}}}",
+        "{{\"schema\":\"khaen-target-draft/v1\",\"frequency_unit\":\"Hz\",\"magnitude_unit\":\"dB\",\"phase_unit\":\"deg\",\"phase_ref\":\"delay_removed\",\"target_delay_samples\":{delay_samples},\"unwrap_policy\":\"auto\",\"runtime_rate\":{rate},\"normalization\":\"none\",\"reference_gain_db\":0,\"interpolation\":\"log_frequency_linear\",\"edge_policy\":\"hold\",\"note\":\"mixed_phase_design measured-derived correction target\",\"points\":{points}}}",
         delay_samples = spec.delay_samples,
         rate = spec.fs as u32,
     );
@@ -773,31 +775,31 @@ fn build_internal(
     })
 }
 
-/// 只构造校正目标 JSON（等价于 `design_t403` 的中间产物；`--dump-target` 等调试用）。
+/// 只构造校正目标 JSON（等价于 `design_mixed_phase` 的中间产物；`--dump-target` 等调试用）。
 pub fn build_target_json(
     ir: &[f64],
     peak: usize,
     target: &[TargetPoint],
-    spec: &T403Spec,
-) -> Result<String, T403Error> {
+    spec: &MixedPhaseSpec,
+) -> Result<String, MixedPhaseError> {
     Ok(build_internal(ir, peak, target, spec)?.target_json)
 }
 
 /// T403 设计入口：测量 IR + 幅度目标 → 因果混合相位 FIR + 质量门 + 预测残差。
 ///
 /// `peak` 是对齐峰样本位置（`find_peak` 可给）；目标点可未排序（内部按频率排序）。
-pub fn design_t403(
+pub fn design_mixed_phase(
     ir: &[f64],
     peak: usize,
     target: &[TargetPoint],
-    spec: &T403Spec,
-) -> Result<T403Design, T403Error> {
+    spec: &MixedPhaseSpec,
+) -> Result<MixedPhaseDesign, MixedPhaseError> {
     let build = build_internal(ir, peak, target, spec)?;
     let target_curve = import_json_bytes(
         build.target_json.as_bytes(),
         &ImportOptions::new(spec.fs).with_allow_boost(spec.boost_db > 12.0),
     )
-    .map_err(|e| T403Error::TargetImport {
+    .map_err(|e| MixedPhaseError::TargetImport {
         code: e.code_str().to_string(),
         message: e.detail.clone(),
     })?;
@@ -810,7 +812,7 @@ pub fn design_t403(
     if let Some((m, p, r)) = spec.limits {
         cspec = cspec.with_limits(m, p, r);
     }
-    let d = design(&cspec, &target_curve).map_err(|e| T403Error::Design {
+    let d = design(&cspec, &target_curve).map_err(|e| MixedPhaseError::Design {
         code: e.code().to_string(),
         message: e.message().to_string(),
     })?;
@@ -861,7 +863,7 @@ pub fn design_t403(
         points: mag_err.len(),
         rows,
     };
-    Ok(T403Design {
+    Ok(MixedPhaseDesign {
         spec: spec.clone(),
         applied_delay_samples: d.applied_delay_samples,
         delay_ms: d.delay_ms(),
@@ -917,29 +919,29 @@ mod tests {
 
     #[test]
     fn spec_validation_rejects_bad_parameters() {
-        let mut s = T403Spec::default();
+        let mut s = MixedPhaseSpec::default();
         assert!(s.validate().is_ok());
         s.band_hz = [500.0, 300.0];
-        assert!(matches!(s.validate(), Err(T403Error::InvalidSpec(_))));
-        let mut s = T403Spec::default();
+        assert!(matches!(s.validate(), Err(MixedPhaseError::InvalidSpec(_))));
+        let mut s = MixedPhaseSpec::default();
         s.smooth_oct = 0.0;
-        assert!(matches!(s.validate(), Err(T403Error::InvalidSpec(_))));
-        let mut s = T403Spec::default();
+        assert!(matches!(s.validate(), Err(MixedPhaseError::InvalidSpec(_))));
+        let mut s = MixedPhaseSpec::default();
         s.phase_policy = PhasePolicy::Budget {
             frac: 1.5,
             frac_lo: None,
         };
-        assert!(matches!(s.validate(), Err(T403Error::InvalidSpec(_))));
+        assert!(matches!(s.validate(), Err(MixedPhaseError::InvalidSpec(_))));
     }
 
     #[test]
     fn min_phase_policy_builds_and_labels_minphase() {
-        let spec = T403Spec::new(1024, [200.0, 16_000.0], 240).with_min_phase();
+        let spec = MixedPhaseSpec::new(1024, [200.0, 16_000.0], 240).with_min_phase();
         assert_eq!(spec.phase_policy.label(), "minphase");
         assert!(spec.validate().is_ok());
         let mut ir = vec![0.0f64; 4096];
         ir[512] = 1.0;
-        let d = design_t403(&ir, 512, &flat_target(), &spec).expect("min-phase design");
+        let d = design_mixed_phase(&ir, 512, &flat_target(), &spec).expect("min-phase design");
         assert_eq!(d.spec.phase_policy, PhasePolicy::MinPhase);
         assert_eq!(d.coeffs.len(), 1024);
     }
@@ -950,8 +952,8 @@ mod tests {
         ir[32] = 1.0;
         let peak = find_peak(&ir);
         assert_eq!(peak, 32);
-        let spec = T403Spec::new(256, [500.0, 8000.0], 64);
-        let d = design_t403(&ir, peak, &flat_target(), &spec).expect("design must succeed");
+        let spec = MixedPhaseSpec::new(256, [500.0, 8000.0], 64);
+        let d = design_mixed_phase(&ir, peak, &flat_target(), &spec).expect("design must succeed");
         assert_eq!(d.coeffs.len(), 256);
         assert!(d.predicted.points > 0);
         assert!(d.budget.is_none());
@@ -980,8 +982,8 @@ mod tests {
         ir[0] = 1.0;
         ir[96] = 0.9;
         let peak = find_peak(&ir);
-        let spec = T403Spec::new(256, [500.0, 16_000.0], 24);
-        let err = design_t403(&ir, peak, &flat_target(), &spec).expect_err("D=24 应非因果");
+        let spec = MixedPhaseSpec::new(256, [500.0, 16_000.0], 24);
+        let err = design_mixed_phase(&ir, peak, &flat_target(), &spec).expect_err("D=24 应非因果");
         assert_eq!(err.code(), "E_FIR_NONCAUSAL", "got {err}");
         assert_eq!(err.stage(), "design");
     }
@@ -994,8 +996,8 @@ mod tests {
         ir[0] = 1.0;
         ir[96] = 0.9;
         let peak = find_peak(&ir);
-        let spec = T403Spec::new(256, [100.0, 16_000.0], 24).with_budget(1.0, None);
-        let d = design_t403(&ir, peak, &flat_target(), &spec).expect("budget 带边必须因果");
+        let spec = MixedPhaseSpec::new(256, [100.0, 16_000.0], 24).with_budget(1.0, None);
+        let d = design_mixed_phase(&ir, peak, &flat_target(), &spec).expect("budget 带边必须因果");
         let b = d.budget.as_ref().expect("budget stats");
         assert!(b.clamped_points > 0, "应有限幅段: {b:?}");
         assert!(b.min_fir_gd_samples > 0.0, "FIR 最小 GD 应 >0: {b:?}");
@@ -1007,8 +1009,8 @@ mod tests {
         ir[0] = 1.0;
         ir[96] = 0.9;
         let peak = find_peak(&ir);
-        let spec = T403Spec::new(256, [500.0, 16_000.0], 24).with_budget(1.0, None);
-        let d = design_t403(&ir, peak, &flat_target(), &spec).expect("budget 必须因果");
+        let spec = MixedPhaseSpec::new(256, [500.0, 16_000.0], 24).with_budget(1.0, None);
+        let d = design_mixed_phase(&ir, peak, &flat_target(), &spec).expect("budget 必须因果");
         let b = d.budget.as_ref().expect("budget stats");
         assert!(b.clamped_points > 0, "应有限幅段: {b:?}");
         assert!(b.min_fir_gd_samples > 0.0, "FIR 最小 GD 应 >0: {b:?}");
