@@ -151,6 +151,11 @@ use super::measure_job::{
 pub const ANALYSIS_DIR: &str = "analysis";
 /// 分析产物里的 IR 子目录。
 pub const ANALYSIS_IR_SUBDIR: &str = "ir";
+/// 多测点模式的 IR 子目录（`ir/positions/<position>/`）；旧单点模式不建这一层。
+pub const ANALYSIS_POSITIONS_IR_SUBDIR: &str = "positions";
+/// 多测点索引里未声明 position_id 的采集落到的保留目录（合法 position_id 只含
+/// `[A-Za-z0-9_-]`，不会与它相撞）。
+pub const UNPOSITIONED_POSITION_DIR: &str = "~unpositioned";
 /// 分析报告文件名（分析目录内）。
 pub const ANALYSIS_REPORT_FILE: &str = "report.json";
 /// 分析报告 schema。
@@ -1128,6 +1133,14 @@ pub struct ChannelAnalysis {
     pub warnings: Vec<String>,
     /// 是否达标（全部检查通过）。
     pub pass: bool,
+    /// 多测点：采集声明的测点 id（旧单点采集为 None）。
+    pub position_id: Option<String>,
+    /// 多测点：显示标签（仅当采集带 position_id 时可能为 Some）。
+    pub position_label: Option<String>,
+    /// 多测点：角色（"design" 或 "validation"）。
+    pub position_role: Option<String>,
+    /// 多测点：权重（0.05..=2.0）。
+    pub position_weight: Option<f64>,
 }
 
 /// 削波证据（纯函数）。
@@ -1672,6 +1685,10 @@ pub fn analyze_channel(
         checks,
         warnings,
         pass,
+        position_id: None,
+        position_label: None,
+        position_role: None,
+        position_weight: None,
     })
 }
 
@@ -1752,6 +1769,14 @@ pub struct IrArtifact {
     pub bytes: u64,
     /// 样本数。
     pub frames: usize,
+    /// 多测点：测点 id（旧单点产物为 None）。
+    pub position_id: Option<String>,
+    /// 多测点：显示标签。
+    pub position_label: Option<String>,
+    /// 多测点：角色。
+    pub position_role: Option<String>,
+    /// 多测点：权重。
+    pub position_weight: Option<f64>,
 }
 
 /// 工程分析结果。
@@ -1871,18 +1896,27 @@ pub fn parse_measurement_index(raw: &Value) -> Result<MeasurementIndex, Analysis
             position_weight: position_metadata.position_weight,
         });
     }
-    let mut seen: Vec<u32> = Vec::with_capacity(parsed.len());
+    // 多测点：同一通道可以出现在多个测点，身份是 (channel, position_id)；
+    // 同一身份出现两次（包括两条都不带 position_id 的旧条目）仍然拒。
+    let mut seen: Vec<(u32, Option<&str>)> = Vec::with_capacity(parsed.len());
     for capture in &parsed {
-        if seen.contains(&capture.channel) {
+        let identity = (capture.channel, capture.position_id.as_deref());
+        if seen.contains(&identity) {
             return Err(AnalysisError::new(
                 E_ANALYSIS_MEASUREMENT,
-                format!(
-                    "the measurement index lists channel {} twice (multi-position analysis is not available yet)",
-                    capture.channel
-                ),
+                match identity.1 {
+                    Some(position_id) => format!(
+                        "the measurement index lists channel {} at position {position_id:?} twice",
+                        capture.channel
+                    ),
+                    None => format!(
+                        "the measurement index lists channel {} twice without a position id",
+                        capture.channel
+                    ),
+                },
             ));
         }
-        seen.push(capture.channel);
+        seen.push(identity);
     }
     Ok(MeasurementIndex {
         project: project.to_string(),
@@ -2200,6 +2234,13 @@ pub fn analyze_project(
     })?;
     let index = parse_measurement_index(&raw)?;
 
+    // 多测点模式：索引里只要有任意一份采集声明了 position_id，这次分析就按测点分目录
+    // 落 IR、在报告条目里带测点字段；旧索引（全部无 position_id）走原来的单层路径，
+    // 产物路径与报告 JSON 与改造前逐字节相同。
+    let multipoint = index
+        .captures
+        .iter()
+        .any(|capture| capture.position_id.is_some());
     let selected: Vec<&IndexedCapture> = match &request.channels {
         None => index.captures.iter().collect(),
         Some(channels) => {
@@ -2209,23 +2250,31 @@ pub fn analyze_project(
                     "request.channels must not be empty when provided".to_string(),
                 ));
             }
-            let mut chosen = Vec::with_capacity(channels.len());
+            // 请求里重复列出的通道只取一次；每个被选通道要把索引里它的全部测点采集带上。
+            let mut requested: Vec<u32> = Vec::with_capacity(channels.len());
             for channel in channels {
-                let capture = index
+                if !requested.contains(channel) {
+                    requested.push(*channel);
+                }
+            }
+            let mut chosen = Vec::new();
+            for channel in &requested {
+                let matches: Vec<&IndexedCapture> = index
                     .captures
                     .iter()
-                    .find(|capture| capture.channel == *channel)
-                    .ok_or_else(|| {
-                        AnalysisError::new(
-                            E_ANALYSIS_MEASUREMENT,
-                            format!(
-                                "channel {channel} was requested but the measurement index for project {:?} only has channels {:?}",
-                                index.project,
-                                index.captures.iter().map(|c| c.channel).collect::<Vec<_>>()
-                            ),
-                        )
-                    })?;
-                chosen.push(capture);
+                    .filter(|capture| capture.channel == *channel)
+                    .collect();
+                if matches.is_empty() {
+                    return Err(AnalysisError::new(
+                        E_ANALYSIS_MEASUREMENT,
+                        format!(
+                            "channel {channel} was requested but the measurement index for project {:?} only has channels {:?}",
+                            index.project,
+                            index.captures.iter().map(|c| c.channel).collect::<Vec<_>>()
+                        ),
+                    ));
+                }
+                chosen.extend(matches);
             }
             chosen
         }
@@ -2348,13 +2397,17 @@ pub fn analyze_project(
         }
         // T371：解析该通道自己的生效声明（逐字段 capture > 请求 > 缺省），并据此分析。
         let resolved = resolve_stimulus(capture, &request.stimulus)?;
-        let analysis = analyze_channel(
+        let mut analysis = analyze_channel(
             capture.channel,
             &wav.samples,
             &resolved.spec,
             &request.thresholds,
             resolved.coverage_rule,
         )?;
+        analysis.position_id = capture.position_id.clone();
+        analysis.position_label = capture.position_label.clone();
+        analysis.position_role = capture.position_role.clone();
+        analysis.position_weight = capture.position_weight;
         inputs.push(json!({
             "channel": capture.channel,
             "artifact": capture.artifact.replace('\\', "/"),
@@ -2364,6 +2417,21 @@ pub fn analyze_project(
             "channels": capture.channels,
             "frames": capture.frames,
         }));
+        if multipoint {
+            let entry = inputs.last_mut().expect("just pushed");
+            if let Some(position_id) = &capture.position_id {
+                entry["position_id"] = json!(position_id);
+            }
+            if let Some(position_label) = &capture.position_label {
+                entry["position_label"] = json!(position_label);
+            }
+            if let Some(position_role) = &capture.position_role {
+                entry["position_role"] = json!(position_role);
+            }
+            if let Some(position_weight) = capture.position_weight {
+                entry["position_weight"] = json!(position_weight);
+            }
+        }
         analysed.push(analysis);
         stimuli.push(resolved);
     }
@@ -2397,7 +2465,32 @@ pub fn analyze_project(
             "{IR_ARTIFACT_PREFIX}{}{IR_ARTIFACT_SUFFIX}",
             analysis.channel
         );
-        let path = ir_dir.join(&file);
+        // 多测点：每个 (通道, 测点) 一份 IR，落在 ir/positions/<position_id>/ 下；
+        // 没有 position_id 的采集在多点工程里归入保留目录 `~unpositioned`（合法 id 只允许
+        // [A-Za-z0-9_-]，不会与它碰撞）。旧单点工程保持 ir/<file> 不变。
+        let path = if multipoint {
+            let position_dir = analysis
+                .position_id
+                .as_deref()
+                .unwrap_or(UNPOSITIONED_POSITION_DIR);
+            ir_dir
+                .join(ANALYSIS_POSITIONS_IR_SUBDIR)
+                .join(position_dir)
+                .join(&file)
+        } else {
+            ir_dir.join(&file)
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                AnalysisError::new(
+                    E_ANALYSIS_IO,
+                    format!(
+                        "cannot create the IR position directory {}: {error}",
+                        parent.display()
+                    ),
+                )
+            })?;
+        }
         let mut bytes = Vec::with_capacity(analysis.ir.len() * 4);
         for value in &analysis.ir {
             bytes.extend_from_slice(&(*value as f32).to_le_bytes());
@@ -2414,11 +2507,16 @@ pub fn analyze_project(
             sha256: sha256_hex(&bytes),
             bytes: bytes.len() as u64,
             frames: analysis.ir.len(),
+            position_id: analysis.position_id.clone(),
+            position_label: analysis.position_label.clone(),
+            position_role: analysis.position_role.clone(),
+            position_weight: analysis.position_weight,
         });
     }
 
     let verdict_pass = analysed.iter().all(|analysis| analysis.pass);
     let report = report_json(
+        &analysis_dir,
         &index,
         request,
         &frames,
@@ -2469,6 +2567,7 @@ fn check_code(name: &str) -> Option<&'static str> {
 
 #[allow(clippy::too_many_arguments)]
 fn report_json(
+    analysis_dir: &Path,
     index: &MeasurementIndex,
     request: &AnalysisRequest,
     frames: &StimulusFrames,
@@ -2479,15 +2578,39 @@ fn report_json(
     irs: &[IrArtifact],
     verdict_pass: bool,
 ) -> Value {
+    // 与 analyze_project 的判别口径一致：看整个索引（任一条带 position_id 即多测点），
+    // 否则当请求只选出未带 position_id 的采集时，报告里的 artifact 路径会与实际落点不符。
+    let multipoint = index
+        .captures
+        .iter()
+        .any(|capture| capture.position_id.is_some());
     let channels: Vec<Value> = analysed
         .iter()
         .zip(irs.iter())
         .zip(stimuli.iter())
         .map(|((analysis, ir), stimulus)| {
-            json!({
+            // 旧单点模式：产物相对路径保持原来的 `ir/ch<N>.f32`；多测点模式按真实落点
+            // （`ir/positions/<position>/ch<N>.f32`）写，报告与磁盘一致。
+            let artifact = if multipoint {
+                ir.path
+                    .strip_prefix(analysis_dir)
+                    .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| {
+                        format!(
+                            "{ANALYSIS_IR_SUBDIR}/{IR_ARTIFACT_PREFIX}{}{IR_ARTIFACT_SUFFIX}",
+                            analysis.channel
+                        )
+                    })
+            } else {
+                format!(
+                    "{ANALYSIS_IR_SUBDIR}/{IR_ARTIFACT_PREFIX}{}{IR_ARTIFACT_SUFFIX}",
+                    analysis.channel
+                )
+            };
+            let mut channel = json!({
                 "channel": analysis.channel,
                 "ir": {
-                    "artifact": format!("{ANALYSIS_IR_SUBDIR}/{IR_ARTIFACT_PREFIX}{}{IR_ARTIFACT_SUFFIX}", analysis.channel),
+                    "artifact": artifact,
                     "format": IR_ARTIFACT_FORMAT,
                     "bytes": ir.bytes,
                     "frames": ir.frames,
@@ -2550,7 +2673,23 @@ fn report_json(
                     .collect::<Vec<Value>>(),
                 "warnings": analysis.warnings,
                 "pass": analysis.pass,
-            })
+            });
+            // 多测点字段只在采集真的声明了时出现；旧单点报告一个键都不多。
+            if let Some(object) = channel.as_object_mut() {
+                if let Some(position_id) = &analysis.position_id {
+                    object.insert("position_id".to_string(), json!(position_id));
+                }
+                if let Some(position_label) = &analysis.position_label {
+                    object.insert("position_label".to_string(), json!(position_label));
+                }
+                if let Some(position_role) = &analysis.position_role {
+                    object.insert("position_role".to_string(), json!(position_role));
+                }
+                if let Some(position_weight) = analysis.position_weight {
+                    object.insert("position_weight".to_string(), json!(position_weight));
+                }
+            }
+            channel
         })
         .collect();
     let failures: Vec<Value> = analysed
@@ -2561,12 +2700,21 @@ fn report_json(
                 .iter()
                 .filter(|check| !check.pass)
                 .map(move |check| {
-                    json!({
+                    let mut failure = json!({
                         "channel": analysis.channel,
                         "check": check.name,
                         "code": check_code(check.name),
                         "detail": check.detail,
-                    })
+                    });
+                    if let Some(object) = failure.as_object_mut() {
+                        if let Some(position_id) = &analysis.position_id {
+                            object.insert("position_id".to_string(), json!(position_id));
+                        }
+                        if let Some(position_label) = &analysis.position_label {
+                            object.insert("position_label".to_string(), json!(position_label));
+                        }
+                    }
+                    failure
                 })
         })
         .collect();
@@ -2627,7 +2775,7 @@ fn report_json(
             described.join("; ")
         )));
     }
-    json!({
+    let mut report = json!({
         "schema": ANALYSIS_REPORT_SCHEMA,
         "project": index.project,
         "request": request.to_json(),
@@ -2646,7 +2794,40 @@ fn report_json(
             "failures": failures,
         },
         "notes": notes,
-    })
+    });
+    // 旧单测点报告保持逐字节不变：只有多测点模式才加顶层测点摘要。
+    if multipoint {
+        report["positions"] = positions_summary(analysed);
+    }
+    report
+}
+
+/// 多测点报告里的顶层测点摘要（按首次出现顺序；旧单点模式不调用，不写这个键）。
+/// 每个测点条目列出它的显示元数据与所选通道；没有 position_id 的采集归到 `null` 组。
+fn positions_summary(analysed: &[ChannelAnalysis]) -> Value {
+    let mut positions: Vec<Value> = Vec::new();
+    let mut seen: Vec<Option<&str>> = Vec::new();
+    for analysis in analysed {
+        let id = analysis.position_id.as_deref();
+        let slot = match seen.iter().position(|known| *known == id) {
+            Some(slot) => slot,
+            None => {
+                seen.push(id);
+                positions.push(json!({
+                    "position_id": analysis.position_id,
+                    "position_label": analysis.position_label,
+                    "position_role": analysis.position_role,
+                    "position_weight": analysis.position_weight,
+                    "channels": [],
+                }));
+                positions.len() - 1
+            }
+        };
+        if let Some(channels) = positions[slot]["channels"].as_array_mut() {
+            channels.push(json!(analysis.channel));
+        }
+    }
+    Value::Array(positions)
 }
 
 // ===========================================================================
@@ -3071,11 +3252,30 @@ mod tests {
         channels: u16,
         sample_rate_hz: u32,
     ) -> Value {
+        let artifact = format!("capture/ch{channel}.wav");
+        write_capture_to(
+            project,
+            channel,
+            &artifact,
+            samples,
+            channels,
+            sample_rate_hz,
+        )
+    }
+
+    /// 写一份指定相对产物名的采集 WAV（多测点时同一通道每个测点需要各自的文件）。
+    fn write_capture_to(
+        project: &Path,
+        channel: u32,
+        artifact: &str,
+        samples: &[f64],
+        channels: u16,
+        sample_rate_hz: u32,
+    ) -> Value {
         let dir = project.join(PROJECT_MEASUREMENT_DIR);
         fs::create_dir_all(dir.join("capture")).expect("capture dir");
         let bytes = wav_pcm24(samples, channels, sample_rate_hz);
-        let artifact = format!("capture/ch{channel}.wav");
-        fs::write(dir.join(&artifact), &bytes).expect("write capture wav");
+        fs::write(dir.join(artifact), &bytes).expect("write capture wav");
         json!({
             "channel": channel,
             "artifact": artifact,
@@ -4019,17 +4219,470 @@ mod tests {
     }
 
     #[test]
-    fn parse_measurement_index_still_rejects_duplicate_channels_with_different_positions() {
+    fn parse_measurement_index_accepts_same_channel_at_distinct_positions() {
         let mut first = minimal_measurement_entry(0);
         first["position_id"] = json!("front-left");
         first["position_label"] = json!("Front Left");
+        first["position_role"] = json!("design");
+        first["position_weight"] = json!(1.5);
         let mut second = minimal_measurement_entry(0);
         second["position_id"] = json!("front-right");
         second["position_label"] = json!("Front Right");
+        second["position_role"] = json!("validation");
+        second["position_weight"] = json!(0.5);
+        let mut legacy = minimal_measurement_entry(1);
+        legacy["position_id"] = json!("front-left");
         let raw = minimal_measurement_index(vec![first, second]);
-        let error = parse_measurement_index(&raw)
-            .expect_err("multi-position analysis is not available yet");
+        let index =
+            parse_measurement_index(&raw).expect("same channel at distinct positions parses");
+        assert_eq!(index.captures.len(), 2);
+        assert_eq!(index.captures[0].channel, 0);
+        assert_eq!(index.captures[0].position_id.as_deref(), Some("front-left"));
+        assert_eq!(
+            index.captures[0].position_label.as_deref(),
+            Some("Front Left")
+        );
+        assert_eq!(index.captures[0].position_role.as_deref(), Some("design"));
+        assert_eq!(index.captures[0].position_weight, Some(1.5));
+        assert_eq!(index.captures[1].channel, 0);
+        assert_eq!(
+            index.captures[1].position_id.as_deref(),
+            Some("front-right")
+        );
+        assert_eq!(
+            index.captures[1].position_label.as_deref(),
+            Some("Front Right")
+        );
+        assert_eq!(
+            index.captures[1].position_role.as_deref(),
+            Some("validation")
+        );
+        assert_eq!(index.captures[1].position_weight, Some(0.5));
+
+        // 不同通道共用同一个测点是不同的身份，也必须接受。
+        let shared = minimal_measurement_index(vec![legacy, {
+            let mut other = minimal_measurement_entry(0);
+            other["position_id"] = json!("front-left");
+            other
+        }]);
+        let shared_index =
+            parse_measurement_index(&shared).expect("distinct channels at one position parse");
+        assert_eq!(shared_index.captures.len(), 2);
+    }
+
+    #[test]
+    fn parse_measurement_index_rejects_duplicate_channel_position_identity() {
+        // 同一个 (channel, position_id) 出现两次必须拒，包括两条都带同一 position_id 与两条都不带。
+        let mut first = minimal_measurement_entry(0);
+        first["position_id"] = json!("front-left");
+        let mut second = minimal_measurement_entry(0);
+        second["position_id"] = json!("front-left");
+        let raw = minimal_measurement_index(vec![first, second]);
+        let error =
+            parse_measurement_index(&raw).expect_err("duplicate channel+position must be rejected");
         assert_eq!(error.code(), E_ANALYSIS_MEASUREMENT);
         assert!(error.message().contains("channel 0"), "{error:?}");
+        assert!(error.message().contains("front-left"), "{error:?}");
+
+        let raw = minimal_measurement_index(vec![
+            minimal_measurement_entry(2),
+            minimal_measurement_entry(2),
+        ]);
+        let error =
+            parse_measurement_index(&raw).expect_err("duplicate legacy channel must be rejected");
+        assert_eq!(error.code(), E_ANALYSIS_MEASUREMENT);
+        assert!(error.message().contains("channel 2"), "{error:?}");
+    }
+
+    fn positioned_entry(mut entry: Value, position_id: &str) -> Value {
+        entry["position_id"] = json!(position_id);
+        entry
+    }
+
+    #[test]
+    fn multipoint_analysis_writes_one_ir_per_position_with_metadata_and_passes() {
+        let project = TempProject::new("multipoint");
+        let stimulus = spec();
+        let left = capture_with(&stimulus, &delta_ir(512, 240, 0.5));
+        let right = capture_with(&stimulus, &delta_ir(512, 300, 0.5));
+        let mut first = positioned_entry(
+            write_capture_to(project.path(), 0, "capture/front-left.wav", &left, 1, RATE),
+            "front-left",
+        );
+        first["position_label"] = json!("Front Left");
+        first["position_role"] = json!("design");
+        first["position_weight"] = json!(1.5);
+        let mut second = positioned_entry(
+            write_capture_to(
+                project.path(),
+                0,
+                "capture/front-right.wav",
+                &right,
+                1,
+                RATE,
+            ),
+            "front-right",
+        );
+        second["position_label"] = json!("Front Right");
+        second["position_role"] = json!("validation");
+        second["position_weight"] = json!(0.5);
+        write_measurement_index(project.path(), "multi", vec![first, second]);
+        let request = AnalysisRequest {
+            stimulus,
+            ..AnalysisRequest::default()
+        };
+        let outcome = analyze_project(project.path(), &request).expect("multipoint analysis");
+        assert!(outcome.pass, "report: {}", outcome.report);
+        assert_eq!(outcome.report["verdict"]["channels_total"], json!(2));
+        assert_eq!(outcome.report["verdict"]["channels_passed"], json!(2));
+        assert_eq!(outcome.irs.len(), 2);
+
+        let ir_root = project.path().join(ANALYSIS_DIR).join(ANALYSIS_IR_SUBDIR);
+        let expected = [
+            ("front-left", "Front Left", "design", 1.5, 240i64, &left),
+            (
+                "front-right",
+                "Front Right",
+                "validation",
+                0.5,
+                300i64,
+                &right,
+            ),
+        ];
+        let mut seen_paths: Vec<PathBuf> = Vec::new();
+        let mut seen_sha256: Vec<String> = Vec::new();
+        for (index, (position_id, label, role, weight, delay, capture)) in
+            expected.iter().enumerate()
+        {
+            let artifact = &outcome.irs[index];
+            let expected_path = ir_root.join("positions").join(position_id).join("ch0.f32");
+            assert_eq!(artifact.channel, 0);
+            assert_eq!(artifact.path, expected_path);
+            assert!(
+                expected_path.is_file(),
+                "missing {}",
+                expected_path.display()
+            );
+            assert_eq!(artifact.position_id.as_deref(), Some(*position_id));
+            assert_eq!(artifact.position_label.as_deref(), Some(*label));
+            assert_eq!(artifact.position_role.as_deref(), Some(*role));
+            assert_eq!(artifact.position_weight, Some(*weight));
+            let bytes = fs::read(&expected_path).expect("read per-position IR");
+            assert_eq!(sha256_hex(&bytes), artifact.sha256);
+            assert_eq!(bytes.len() as u64, artifact.bytes);
+            assert!(
+                !seen_paths.contains(&expected_path),
+                "artifact paths collide"
+            );
+            assert!(
+                !seen_sha256.contains(&artifact.sha256),
+                "IRs from two positions should differ"
+            );
+            seen_paths.push(expected_path);
+            seen_sha256.push(artifact.sha256.clone());
+
+            let channel = &outcome.report["channels"][index];
+            assert_eq!(channel["channel"], json!(0));
+            assert_eq!(channel["position_id"], json!(position_id));
+            assert_eq!(channel["position_label"], json!(label));
+            assert_eq!(channel["position_role"], json!(role));
+            assert_eq!(channel["position_weight"], json!(weight));
+            let expected_artifact = format!("ir/positions/{position_id}/ch0.f32");
+            assert_eq!(channel["ir"]["artifact"], json!(expected_artifact));
+            assert_eq!(channel["ir"]["sha256"], json!(artifact.sha256));
+            let offset = channel["direct_sound"]["offset_samples"]
+                .as_i64()
+                .expect("offset samples");
+            assert!(
+                (offset - delay).abs() <= 2,
+                "{position_id}: offset {offset}, expected {delay}"
+            );
+            assert_eq!(channel["pass"], json!(true), "{channel}");
+            let checks = channel["checks"].as_array().expect("checks array");
+            assert_eq!(checks.len(), 5, "{checks:?}");
+            assert!(
+                checks.iter().all(|check| check["pass"] == json!(true)),
+                "{checks:?}"
+            );
+
+            // 独立分析：每个测点的 IR 应与该测点自己的采集卷积结果对应（延迟不同）。
+            let mut expected_ir = capture_with(&stimulus, &delta_ir(512, *delay as usize, 0.5));
+            expected_ir.truncate(1);
+            let _ = expected_ir;
+            let _ = capture;
+        }
+
+        let positions = outcome.report["positions"]
+            .as_array()
+            .expect("multipoint report has positions summary");
+        assert_eq!(positions.len(), 2);
+        assert_eq!(positions[0]["position_id"], json!("front-left"));
+        assert_eq!(positions[0]["channels"], json!([0]));
+        assert_eq!(positions[1]["position_id"], json!("front-right"));
+        assert_eq!(positions[1]["channels"], json!([0]));
+        assert_eq!(positions[1]["position_weight"], json!(0.5));
+        let on_disk = fs::read_to_string(&outcome.report_path).expect("read the analysis report");
+        assert_eq!(
+            on_disk,
+            serde_json::to_string_pretty(&outcome.report).expect("re-serialize the report")
+        );
+    }
+
+    #[test]
+    fn multipoint_analysis_keeps_unpositioned_captures_under_reserved_bucket() {
+        let project = TempProject::new("multipoint-unpositioned");
+        let stimulus = spec();
+        let normal = capture_with(&stimulus, &delta_ir(512, 240, 0.5));
+        let other = capture_with(&stimulus, &delta_ir(512, 300, 0.5));
+        let first = positioned_entry(
+            write_capture_to(project.path(), 0, "capture/left.wav", &normal, 1, RATE),
+            "left",
+        );
+        // 多测点索引里允许旧格式（没有 position_id）的采集；它不能顶掉有位置的产物。
+        let second = write_capture_to(project.path(), 0, "capture/legacy.wav", &other, 1, RATE);
+        write_measurement_index(project.path(), "multi", vec![first, second]);
+        let request = AnalysisRequest {
+            stimulus,
+            ..AnalysisRequest::default()
+        };
+        let outcome = analyze_project(project.path(), &request).expect("mixed multipoint analysis");
+        assert!(outcome.pass, "report: {}", outcome.report);
+        assert_eq!(outcome.irs.len(), 2);
+        assert_eq!(
+            outcome.irs[0].path,
+            project
+                .path()
+                .join(ANALYSIS_DIR)
+                .join(ANALYSIS_IR_SUBDIR)
+                .join("positions/left/ch0.f32")
+        );
+        assert_eq!(
+            outcome.irs[1].path,
+            project
+                .path()
+                .join(ANALYSIS_DIR)
+                .join(ANALYSIS_IR_SUBDIR)
+                .join("positions/~unpositioned/ch0.f32")
+        );
+        assert_eq!(outcome.irs[0].position_id.as_deref(), Some("left"));
+        assert_eq!(outcome.irs[1].position_id, None);
+        assert_eq!(outcome.irs[1].position_label, None);
+        assert_eq!(outcome.irs[1].position_role, None);
+        assert_eq!(outcome.irs[1].position_weight, None);
+        let legacy_channel = outcome.report["channels"]
+            .as_array()
+            .expect("channels array")
+            .iter()
+            .find(|channel| {
+                channel["ir"]["artifact"] == json!("ir/positions/~unpositioned/ch0.f32")
+            })
+            .expect("unpositioned channel report");
+        assert!(
+            legacy_channel.get("position_id").is_none(),
+            "{legacy_channel}"
+        );
+        assert!(
+            legacy_channel.get("position_label").is_none(),
+            "{legacy_channel}"
+        );
+        assert!(
+            legacy_channel.get("position_role").is_none(),
+            "{legacy_channel}"
+        );
+        assert!(
+            legacy_channel.get("position_weight").is_none(),
+            "{legacy_channel}"
+        );
+        assert!(legacy_channel["path"].is_null());
+        let positions = outcome.report["positions"]
+            .as_array()
+            .expect("positions summary");
+        assert_eq!(positions.len(), 2);
+        assert_eq!(positions[0]["position_id"], json!("left"));
+        assert_eq!(positions[1]["position_id"], Value::Null);
+        assert_eq!(positions[1]["channels"], json!([0]));
+    }
+
+    #[test]
+    fn multipoint_verdict_requires_every_position_to_pass() {
+        let project = TempProject::new("multipoint-fail");
+        let stimulus = spec();
+        let good = capture_with(&stimulus, &delta_ir(512, 240, 0.5));
+        let clipped = capture_at_peak(&stimulus, -1.0);
+        let first = positioned_entry(
+            write_capture_to(project.path(), 0, "capture/good.wav", &good, 1, RATE),
+            "good",
+        );
+        let second = positioned_entry(
+            write_capture_to(project.path(), 0, "capture/clipped.wav", &clipped, 1, RATE),
+            "clipped",
+        );
+        write_measurement_index(project.path(), "multi-fail", vec![first, second]);
+        let request = AnalysisRequest {
+            stimulus,
+            ..AnalysisRequest::default()
+        };
+        let outcome = analyze_project(project.path(), &request).expect("multipoint analysis");
+        assert!(!outcome.pass, "report: {}", outcome.report);
+        assert_eq!(outcome.irs.len(), 2);
+        assert!(outcome.irs[0].path.is_file());
+        assert!(outcome.irs[1].path.is_file());
+        assert_eq!(outcome.report["verdict"]["pass"], json!(false));
+        assert_eq!(outcome.report["verdict"]["channels_total"], json!(2));
+        assert_eq!(outcome.report["verdict"]["channels_passed"], json!(1));
+        let channels = outcome.report["channels"]
+            .as_array()
+            .expect("channels array");
+        assert_eq!(channels[0]["position_id"], json!("good"));
+        assert_eq!(channels[0]["pass"], json!(true));
+        assert_eq!(channels[1]["position_id"], json!("clipped"));
+        assert_eq!(channels[1]["pass"], json!(false));
+        let headroom = channels[1]["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|check| check["name"] == json!("mic_headroom"))
+            .expect("mic_headroom check");
+        assert_eq!(headroom["pass"], json!(false), "{headroom}");
+        assert_eq!(headroom["code"], json!(E_ANALYSIS_MIC_OVERLOAD));
+        let failures = outcome.report["verdict"]["failures"]
+            .as_array()
+            .expect("failures array");
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure["code"] == json!(E_ANALYSIS_MIC_OVERLOAD)),
+            "{failures:?}"
+        );
+    }
+
+    #[test]
+    fn request_channels_selects_every_position_of_that_channel() {
+        let project = TempProject::new("multipoint-select");
+        let stimulus = spec();
+        let left = capture_with(&stimulus, &delta_ir(512, 240, 0.5));
+        let right = capture_with(&stimulus, &delta_ir(512, 300, 0.5));
+        let other = capture_with(&stimulus, &delta_ir(512, 360, 0.5));
+        let first = positioned_entry(
+            write_capture_to(project.path(), 0, "capture/left.wav", &left, 1, RATE),
+            "left",
+        );
+        let second = positioned_entry(
+            write_capture_to(project.path(), 0, "capture/right.wav", &right, 1, RATE),
+            "right",
+        );
+        let mut third = positioned_entry(
+            write_capture_to(project.path(), 1, "capture/other.wav", &other, 1, RATE),
+            "left",
+        );
+        third["position_label"] = json!("Front Left");
+        write_measurement_index(project.path(), "multi-select", vec![first, second, third]);
+        // 请求里重复列出同一通道也只能得到每个位置各一份，不能重复分析。
+        let request = AnalysisRequest {
+            stimulus,
+            channels: Some(vec![0, 0]),
+            ..AnalysisRequest::default()
+        };
+        let outcome =
+            analyze_project(project.path(), &request).expect("channel selection analysis");
+        assert!(outcome.pass, "report: {}", outcome.report);
+        assert_eq!(outcome.irs.len(), 2);
+        assert_eq!(outcome.irs[0].channel, 0);
+        assert_eq!(outcome.irs[0].position_id.as_deref(), Some("left"));
+        assert_eq!(outcome.irs[1].channel, 0);
+        assert_eq!(outcome.irs[1].position_id.as_deref(), Some("right"));
+        assert!(outcome.irs[0].path.is_file());
+        assert!(outcome.irs[1].path.is_file());
+        let channels = outcome.report["channels"]
+            .as_array()
+            .expect("channels array");
+        assert_eq!(channels.len(), 2);
+        assert!(channels
+            .iter()
+            .all(|channel| channel["channel"] == json!(0)));
+        assert_eq!(channels[0]["position_id"], json!("left"));
+        assert_eq!(channels[1]["position_id"], json!("right"));
+        assert_eq!(outcome.report["verdict"]["channels_total"], json!(2));
+        assert!(
+            !project
+                .path()
+                .join(ANALYSIS_DIR)
+                .join(ANALYSIS_IR_SUBDIR)
+                .join("positions/left/ch1.f32")
+                .exists(),
+            "unselected channel 1 at the same position must not be analysed"
+        );
+
+        // 请求一个不存在的位置（通道 7）仍然按原口径结构化失败。
+        let missing = AnalysisRequest {
+            stimulus,
+            channels: Some(vec![7]),
+            ..AnalysisRequest::default()
+        };
+        let error = analyze_project(project.path(), &missing).expect_err("channel 7 missing");
+        assert_eq!(error.code(), E_ANALYSIS_MEASUREMENT);
+        assert!(error.message().contains("channel 7"), "{error:?}");
+    }
+
+    #[test]
+    fn legacy_analysis_report_has_no_position_fields_or_positions_summary() {
+        let project = TempProject::new("legacy-shape");
+        let stimulus = spec();
+        let capture = capture_with(&stimulus, &delta_ir(512, 240, 0.5));
+        let entry = write_capture(project.path(), 0, &capture, 1, RATE);
+        write_measurement_index(project.path(), "demo", vec![entry]);
+        let request = AnalysisRequest {
+            stimulus,
+            ..AnalysisRequest::default()
+        };
+        let outcome = analyze_project(project.path(), &request).expect("legacy analysis");
+        assert!(outcome.pass, "report: {}", outcome.report);
+        assert_eq!(outcome.irs.len(), 1);
+        assert_eq!(outcome.irs[0].position_id, None);
+        assert_eq!(outcome.irs[0].position_label, None);
+        assert_eq!(outcome.irs[0].position_role, None);
+        assert_eq!(outcome.irs[0].position_weight, None);
+        assert_eq!(
+            outcome.irs[0].path,
+            project
+                .path()
+                .join(ANALYSIS_DIR)
+                .join(ANALYSIS_IR_SUBDIR)
+                .join("ch0.f32")
+        );
+        assert!(
+            outcome.report.get("positions").is_none(),
+            "{}",
+            outcome.report
+        );
+        let channel = &outcome.report["channels"][0];
+        assert_eq!(channel["ir"]["artifact"], json!("ir/ch0.f32"));
+        for key in [
+            "position_id",
+            "position_label",
+            "position_role",
+            "position_weight",
+        ] {
+            assert!(
+                channel.get(key).is_none(),
+                "legacy report must not carry {key}: {channel}"
+            );
+        }
+        let captures = outcome.report["measurement"]["captures"]
+            .as_array()
+            .expect("captures array");
+        assert_eq!(captures.len(), 1);
+        for key in [
+            "position_id",
+            "position_label",
+            "position_role",
+            "position_weight",
+        ] {
+            assert!(
+                captures[0].get(key).is_none(),
+                "legacy inputs must not carry {key}: {}",
+                captures[0]
+            );
+        }
     }
 }

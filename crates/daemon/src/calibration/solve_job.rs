@@ -95,7 +95,7 @@
 //! 也就是说：本模块产出的是**可被 backend 直接调用的完整流水线**（solve_project），job
 //! 状态机接线是下一步；接线前它只能由测试/后续 backend 显式调用，不会从 REST 被意外触发。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -119,7 +119,7 @@ use khaen_designer::targets::TargetCurve;
 use khaen_host::admission::{admit, AdmissionLimits, DEFAULT_MAX_DAC_CHANNELS};
 
 use crate::calibration::analysis::{
-    analyze_project, AnalysisRequest, QualityThresholds, StimulusSpec,
+    analyze_project, AnalysisRequest, IrArtifact, QualityThresholds, StimulusSpec,
 };
 use crate::calibration::measure_job::{
     is_valid_project_id, PROJECT_MANIFEST_FILE, PROJECT_MEASUREMENT_DIR, PROJECT_MEASUREMENT_INDEX,
@@ -2330,6 +2330,60 @@ fn stimulus_json(spec: &StimulusSpec) -> Value {
 // 主流水线：validate -> quality_check -> solve_g -> compile -> bundle
 // ---------------------------------------------------------------------------
 
+/// 对账分析产物：目前求解器只吃「单测点、每通道一条 IR」。
+///
+/// 多测点分析会给同一通道产出多条 IR（`ir/positions/<position>/ch<N>.f32`）；下游的
+/// `BTreeMap<channel, _>` 会静默覆盖先写的那条。多点加权合入求解器之前，这里先把它挡成
+/// 结构化失败，绝不丢数据。纯函数，错误文本只描述输入本身。
+pub(crate) fn ensure_one_ir_per_channel(irs: &[IrArtifact]) -> Result<(), String> {
+    let mut seen: BTreeMap<u32, &IrArtifact> = BTreeMap::new();
+    for ir in irs {
+        if let Some(previous) = seen.insert(ir.channel, ir) {
+            return Err(format!(
+                "multiple positions detected for channel {} ({} at {} and {} at {}): multi-position solve is not wired yet; refusing to overwrite the per-channel IR map",
+                ir.channel,
+                previous.position_id.as_deref().unwrap_or("<unpositioned>"),
+                previous.path.display(),
+                ir.position_id.as_deref().unwrap_or("<unpositioned>"),
+                ir.path.display(),
+            ));
+        }
+        // 任何没有 position_id 的 position_* 字段都说明元数据自相矛盾；不猜它属于哪个测点。
+        if ir.position_id.is_none()
+            && (ir.position_label.is_some()
+                || ir.position_role.is_some()
+                || ir.position_weight.is_some())
+        {
+            return Err(format!(
+                "ambiguous position metadata for channel {} at {}: position label/role/weight present without position_id; multi-position solve is not wired yet; refusing to solve",
+                ir.channel,
+                ir.path.display(),
+            ));
+        }
+    }
+    let mut positioned: BTreeSet<&str> = BTreeSet::new();
+    let mut unpositioned = false;
+    for ir in irs {
+        match ir.position_id.as_deref() {
+            Some(position_id) => {
+                positioned.insert(position_id);
+            }
+            None => unpositioned = true,
+        }
+    }
+    if positioned.len() > 1 || (positioned.len() == 1 && unpositioned) {
+        let mut described: Vec<String> = positioned.iter().map(|id| (*id).to_string()).collect();
+        if unpositioned {
+            described.push("<unpositioned>".to_string());
+        }
+        return Err(format!(
+            "multiple positions detected in the analysis IRs ({}): multi-position solve is not wired yet; refusing to solve a single-position plan",
+            described.join(", "),
+        ));
+    }
+    Ok(())
+}
+
 /// 求解一个工程（声明式入口）：request.stimulus 就是本次测量的完整声明。
 ///
 /// 调用方（REST/backend）负责提供当前布局派生出的组
@@ -2341,6 +2395,8 @@ fn stimulus_json(spec: &StimulusSpec) -> Value {
 ///
 /// 幂等：同输入（同测量字节、同曲线、同 stimulus/block_size/channels）反复调用得到逐字节
 /// 相同的 plan.bin 与 solution.json。
+///
+/// 多测点产物（同一通道多条 IR）在这里就挡成 E_SOLVE_MEASUREMENT / solve_g，不静默覆盖。
 pub fn solve_project(
     project_dir: &Path,
     request: &SolveRequest,
@@ -2456,6 +2512,9 @@ pub fn solve_project_with_stimulus(
     }
 
     // ---- solve_g：读 IR -> 幅度曲线 -> 按组取曲线 -> PEQ fit ----
+    // 多点求解尚未接线：同通道多条 IR 不得被 BTreeMap 静默覆盖。
+    ensure_one_ir_per_channel(&analysis.irs)
+        .map_err(|message| SolveError::new(E_SOLVE_MEASUREMENT, STAGE_SOLVE_G, message))?;
     let sample_rate_hz = stimulus.spec.sample_rate_hz;
     let mut measured: BTreeMap<u16, MeasuredCurve> = BTreeMap::new();
     // T403 FIR 用原始 f32 IR（design_mixed_phase 的输入必须是 f32 量化后的样本，不能拿 dB 曲线倒推）。
@@ -3248,5 +3307,66 @@ mod tests {
         assert_eq!(resolution.receipt_status(), ReceiptStatus::Skipped);
         assert_eq!(resolution.spec, input.to_spec());
         assert!(resolution.notes().is_empty(), "{:?}", resolution.notes());
+    }
+
+    fn ir_at(channel: u32, position_id: Option<&str>) -> IrArtifact {
+        IrArtifact {
+            channel,
+            path: PathBuf::from(format!(
+                "analysis/ir/{}/ch{channel}.f32",
+                position_id.unwrap_or("legacy")
+            )),
+            frames: 64,
+            bytes: 256,
+            sha256: "0".repeat(64),
+            position_id: position_id.map(str::to_string),
+            position_label: None,
+            position_role: None,
+            position_weight: None,
+        }
+    }
+
+    #[test]
+    fn ensure_one_ir_per_channel_accepts_unique_channels_and_legacy_irs() {
+        let legacy = vec![ir_at(0, None), ir_at(1, None)];
+        assert!(ensure_one_ir_per_channel(&legacy).is_ok());
+        assert!(ensure_one_ir_per_channel(&[]).is_ok());
+        // 全部通道都来自同一个测点：仍是单测点求解。
+        let same_position = vec![ir_at(0, Some("front")), ir_at(1, Some("front"))];
+        assert!(ensure_one_ir_per_channel(&same_position).is_ok());
+    }
+
+    #[test]
+    fn ensure_one_ir_per_channel_rejects_duplicate_channel_irs() {
+        let multi = vec![ir_at(0, Some("front")), ir_at(0, Some("rear"))];
+        let error =
+            ensure_one_ir_per_channel(&multi).expect_err("duplicate channel must fail closed");
+        assert!(error.contains("channel 0"), "{error}");
+        assert!(error.contains("multiple positions detected"), "{error}");
+        assert!(
+            error.contains("multi-position solve is not wired"),
+            "{error}"
+        );
+        // 即便是同身份的重复（解析器已拒）或没有测点的重复，也不能被覆盖。
+        let duplicate_legacy = vec![ir_at(0, None), ir_at(0, None)];
+        assert!(ensure_one_ir_per_channel(&duplicate_legacy).is_err());
+    }
+
+    #[test]
+    fn ensure_one_ir_per_channel_rejects_mixed_or_multiple_positions() {
+        let mixed = vec![ir_at(0, Some("front")), ir_at(1, None)];
+        let error =
+            ensure_one_ir_per_channel(&mixed).expect_err("mixed positions must fail closed");
+        assert!(error.contains("multiple positions detected"), "{error}");
+        assert!(error.contains("front"), "{error}");
+        let split = vec![ir_at(0, Some("front")), ir_at(1, Some("rear"))];
+        let error = ensure_one_ir_per_channel(&split).expect_err("two positions must fail closed");
+        assert!(error.contains("front"), "{error}");
+        assert!(error.contains("rear"), "{error}");
+        let mut ambiguous = ir_at(0, None);
+        ambiguous.position_weight = Some(1.0);
+        let error =
+            ensure_one_ir_per_channel(&[ambiguous]).expect_err("orphan metadata must fail closed");
+        assert!(error.contains("ambiguous position metadata"), "{error}");
     }
 }
