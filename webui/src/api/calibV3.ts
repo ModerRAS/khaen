@@ -373,6 +373,8 @@ export interface CalibV3SolveInputs {
   block_size?: number
   /** 方案 DAC 宽度（缺省 = 最大被处理通道 + 1）。 */
   channels?: number
+  /** 用户可配置总延迟预算（ms；整条链路数字延迟合计，不含声传播）；缺省不发送。 */
+  total_latency_budget_ms?: number
 }
 
 export interface CalibV3SolveJobRequest {
@@ -387,6 +389,7 @@ export interface CalibV3SolveInputsEcho {
   stimulus: Record<string, unknown> | null
   block_size: number | null
   channels: number | null
+  total_latency_budget_ms?: number | null
 }
 
 /** solve 摘要里的 solution 身份（工程目录文件）。 */
@@ -1118,7 +1121,8 @@ function parseSolveInputsEcho(value: unknown): CalibV3SolveInputsEcho | null {
     group_curves: parseGroupCurves(record.group_curves, endpoint, 'inputs_solve.group_curves'),
     stimulus: optionalObject(record.stimulus, endpoint, 'inputs_solve.stimulus'),
     block_size: readNumber(record, 'block_size', endpoint, 'inputs_solve'),
-    channels: readNumber(record, 'channels', endpoint, 'inputs_solve')
+    channels: readNumber(record, 'channels', endpoint, 'inputs_solve'),
+    total_latency_budget_ms: readNumber(record, 'total_latency_budget_ms', endpoint, 'inputs_solve')
   }
 }
 

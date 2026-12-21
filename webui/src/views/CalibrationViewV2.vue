@@ -518,7 +518,12 @@ function clearSolveFeedback(): void {
 }
 
 const solveCheck = computed(() =>
-  buildSolveRequest({ group: state.solve.group, curveId: state.solve.curveId, project: state.project })
+  buildSolveRequest({
+    group: state.solve.group,
+    curveId: state.solve.curveId,
+    project: state.project,
+    totalLatencyBudgetText: state.solve.totalLatencyBudgetText
+  })
 )
 const solveGroupOptions = computed(() => groups.value)
 const solveCurveOptions = computed(() => solveCurvesForGroup(state.curves?.curves ?? [], state.solve.group))
@@ -579,8 +584,16 @@ function onSolveCurveChange(event: Event): void {
   calibV3Controller.setSolveCurve((event.target as HTMLSelectElement).value)
 }
 
+function onSolveBudgetInput(event: Event): void {
+  clearSolveFeedback()
+  calibV3Controller.setSolveBudgetText((event.target as HTMLInputElement).value)
+}
+
 // store 自动同步选择（例如从第 2 步新建/读取曲线回来）或换工程时也清掉旧错误。
 watch([() => state.solve.group, () => state.solve.curveId, () => state.project], () => {
+  clearSolveFeedback()
+})
+watch(() => state.solve.totalLatencyBudgetText, () => {
   clearSolveFeedback()
 })
 
@@ -1483,9 +1496,26 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
             <div class="c3-facts__t">{{ t('calibV3.step3.project') }}</div>
             <div class="c3-facts__v k-mono">{{ state.project.trim().length === 0 ? t('calibV3.unknown') : state.project }}</div>
           </div>
+          <div>
+            <div class="c3-facts__t">{{ t('calibV3.step3.budget') }}</div>
+            <div class="c3-facts__v">
+              <input
+                class="c3-solve-budget"
+                type="text"
+                inputmode="decimal"
+                :value="state.solve.totalLatencyBudgetText"
+                :disabled="solveActive"
+                :placeholder="t('calibV3.step3.budgetPlaceholder')"
+                :aria-label="t('calibV3.step3.budget')"
+                @input="onSolveBudgetInput"
+              />
+            </div>
+          </div>
         </div>
         <p class="k-small k-dim">{{ t('calibV3.step3.curveHint') }}</p>
         <p class="k-small k-dim">{{ t('calibV3.step3.projectHint') }}</p>
+        <p class="k-small k-dim c3-solve-budget-hint">{{ t('calibV3.step3.budgetHint') }}</p>
+        <p v-if="state.solve.totalLatencyBudgetText.trim().length > 0 && !solveCheck.ok" class="c3-error" role="alert">{{ t(solveCheck.reasonKey) }}</p>
 
         <div v-if="solveCurveOptions.length === 0" class="c3-warn c3-solve-empty" role="alert">
           <strong>{{ t('calibV3.step3.curveEmptyTitle') }}</strong>

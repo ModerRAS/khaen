@@ -141,6 +141,8 @@ export interface CalibV3SolveState {
   group: string
   /** 当前选择的目标曲线 id（必须是该组的当前版本）。 */
   curveId: string
+  /** 求解总延迟预算草稿文本（ms；空=不发送，使用默认/已保存设置）。 */
+  totalLatencyBudgetText: string
   phase: CalibV3SolvePhase
   job: CalibrationJob | null
   /** 创建/轮询/刷新失败（HTTP 层）；job 内失败看 job.error。 */
@@ -305,6 +307,7 @@ export function createInitialSolveState(): CalibV3SolveState {
   return {
     group: '',
     curveId: '',
+    totalLatencyBudgetText: '',
     phase: 'idle',
     job: null,
     jobError: null,
@@ -744,6 +747,7 @@ export function buildSolveRequest(input: {
   group: string
   curveId: string
   project: string
+  totalLatencyBudgetText?: string
 }): SolveInputCheck {
   const project = normalizeProject(input.project)
   if (input.project.trim().length > 0 && project === null) {
@@ -754,8 +758,21 @@ export function buildSolveRequest(input: {
   if (!/^[0-9a-f]{64}$/.test(input.curveId)) {
     return { ok: false, reasonKey: 'calibV3.step3.curveIdInvalid' }
   }
+  const budgetRaw = (input.totalLatencyBudgetText ?? '').trim()
+  let budgetMs: number | null = null
+  if (budgetRaw.length > 0) {
+    if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(budgetRaw)) {
+      return { ok: false, reasonKey: 'calibV3.step3.budgetInvalid' }
+    }
+    const parsed = Number(budgetRaw)
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      return { ok: false, reasonKey: 'calibV3.step3.budgetInvalid' }
+    }
+    budgetMs = parsed
+  }
   const inputs: CalibV3SolveJobRequest['inputs'] = { group_curves: { [input.group]: input.curveId } }
   if (project !== null) inputs.project = project
+  if (budgetMs !== null) inputs.total_latency_budget_ms = budgetMs
   return { ok: true, request: { kind: CALIB_V3_SOLVE_JOB_KIND, inputs } }
 }
 
@@ -812,6 +829,8 @@ export interface CalibV3Controller {
   clearMeasureError(): void
   setSolveGroup(groupId: string): void
   setSolveCurve(curveId: string): void
+  /** 更新求解总延迟预算草稿文本（空=不发字段）。 */
+  setSolveBudgetText(text: string): void
   syncSolveSelection(): void
   startSolve(): Promise<CalibV3Result<{ job_id: string }>>
   cancelSolve(): Promise<CalibV3Result<null>>
@@ -1234,6 +1253,10 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     clearSolveOutcomeForDraftChange(previousGroup, previousCurveId)
   }
 
+  function setSolveBudgetText(text: string): void {
+    state.solve.totalLatencyBudgetText = text
+  }
+
   function readbackVersion(readback: Record<string, unknown> | null): number | null {
     if (readback === null) return null
     const value = readback['version']
@@ -1421,7 +1444,8 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     const check = buildSolveRequest({
       group: state.solve.group,
       curveId: state.solve.curveId,
-      project: state.project
+      project: state.project,
+      totalLatencyBudgetText: state.solve.totalLatencyBudgetText
     })
     if (!check.ok) {
       return { ok: false, error: localError('invalid_solve_inputs', check.reasonKey) }
@@ -1753,6 +1777,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     clearMeasureError,
     setSolveGroup,
     setSolveCurve,
+    setSolveBudgetText,
     syncSolveSelection,
     startSolve,
     cancelSolve,
