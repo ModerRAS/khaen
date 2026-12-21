@@ -555,11 +555,13 @@ pub fn design_hf_mixed_phase(
                         lane_candidate.taps
                     );
                 }
-                if design.ringing.peak_index < lane_candidate.fir_delay_samples as usize {
+                if design.ringing.peak_index != lane_candidate.fir_delay_samples as usize {
                     bail!(
-                        "HF 预算支援退出模式 lane {s} FIR 峰 {} 早于声明 D={}",
+                        "HF 预算支援退出模式 lane {s} FIR 实际峰 {} 与声明 D={} 不一致（晚 {} / 早 {} samples）；会破坏共同系统延迟对齐，拒绝产出 FIR",
                         design.ringing.peak_index,
-                        lane_candidate.fir_delay_samples
+                        lane_candidate.fir_delay_samples,
+                        design.ringing.peak_index.saturating_sub(lane_candidate.fir_delay_samples as usize),
+                        (lane_candidate.fir_delay_samples as usize).saturating_sub(design.ringing.peak_index)
                     );
                 }
                 if let Some(&scale) = opts.lane_scales.get(s) {
@@ -625,11 +627,13 @@ pub fn design_hf_mixed_phase(
                     lane_candidate.taps
                 );
             }
-            if design.ringing.peak_index < lane_candidate.fir_delay_samples as usize {
+            if design.ringing.peak_index != lane_candidate.fir_delay_samples as usize {
                 bail!(
-                    "HF 预算模式 lane {s} FIR 峰 {} 早于声明 D={}",
+                    "HF 预算模式 lane {s} FIR 实际峰 {} 与声明 D={} 不一致（晚 {} / 早 {} samples）；会破坏共同系统延迟对齐，拒绝产出 FIR",
                     design.ringing.peak_index,
-                    lane_candidate.fir_delay_samples
+                    lane_candidate.fir_delay_samples,
+                    design.ringing.peak_index.saturating_sub(lane_candidate.fir_delay_samples as usize),
+                    (lane_candidate.fir_delay_samples as usize).saturating_sub(design.ringing.peak_index)
                 );
             }
             if let Some(&scale) = opts.lane_scales.get(s) {
