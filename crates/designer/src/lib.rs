@@ -66,6 +66,7 @@ pub mod min_fast;
     note = "设计期工具，零生产调用方（0.2.12 前已无引用）；仅作参考实现，见 docs/OBSOLETE.md"
 )]
 pub mod min_slow;
+pub mod mixed_phase_budget;
 pub mod modal_peq;
 #[deprecated(
     since = "0.2.12",
