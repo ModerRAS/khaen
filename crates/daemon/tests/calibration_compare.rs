@@ -299,6 +299,7 @@ fn prepare_solved_project(state_dir: &Path) -> String {
         block_size: u32::from(khaen_core::rt::DEFAULT_BLOCK_SIZE),
         channels: None,
         fir: None,
+        total_latency_budget_ms: None,
     };
     solve_project(&project_dir, &request, &derivation).expect("solve the fixture project");
     curve

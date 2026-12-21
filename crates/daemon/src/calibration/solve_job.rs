@@ -1206,6 +1206,9 @@ pub struct SolveJobInputs {
     /// 可选 T403 混合相位 FIR 设计（None = 只求 PEQ，输出 ABI v3 与旧行为逐字节相同）。
     #[serde(default)]
     pub fir: Option<SolveFirInputs>,
+    /// 用户可配置总延迟预算（ms；整条链路数字延迟合计）。None = host 默认上限。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_latency_budget_ms: Option<f64>,
 }
 
 /// 解析后的求解请求（组 id 之外的全部参数都已落成强类型值）。
@@ -1223,6 +1226,8 @@ pub struct SolveRequest {
     pub channels: Option<u16>,
     /// 可选 T403 FIR 设计请求（已通过 validate_solve_inputs；求解时解析成 spec）。
     pub fir: Option<SolveFirInputs>,
+    /// 可选总延迟预算（ms；求解准入按它收紧，None = host 默认上限）。
+    pub total_latency_budget_ms: Option<f64>,
 }
 
 /// 输入形状校验（API 层已校验；服务层/backend 不信任调用方）。
@@ -1285,7 +1290,48 @@ pub fn validate_solve_inputs(inputs: &SolveJobInputs) -> Result<(), (String, Str
             .unwrap_or(48_000);
         fir.validate_input(sample_rate_hz)?;
     }
+    let sample_rate_hz = inputs
+        .stimulus
+        .as_ref()
+        .and_then(|stimulus| stimulus.sample_rate_hz)
+        .unwrap_or(48_000);
+    budget_samples_from_ms(inputs.total_latency_budget_ms, sample_rate_hz)?;
     Ok(())
+}
+
+/// 把可选的用户总延迟预算（ms）换算成 samples；非法/超 host 硬上限显式报 (字段, 原因)。
+pub fn budget_samples_from_ms(
+    total_latency_budget_ms: Option<f64>,
+    sample_rate_hz: u32,
+) -> Result<Option<u64>, (String, String)> {
+    let Some(ms) = total_latency_budget_ms else {
+        return Ok(None);
+    };
+    let field = "inputs.total_latency_budget_ms".to_string();
+    if !ms.is_finite() || ms <= 0.0 {
+        return Err((
+            field,
+            format!("total_latency_budget_ms must be finite and > 0, got {ms}"),
+        ));
+    }
+    if sample_rate_hz == 0 {
+        return Err((
+            field,
+            "cannot convert total_latency_budget_ms without a sample rate".to_string(),
+        ));
+    }
+    let hard = AdmissionLimits::default().max_latency_samples;
+    let samples = (ms * f64::from(sample_rate_hz) / 1000.0).floor();
+    if !samples.is_finite() || samples < 1.0 {
+        return Err((
+            field,
+            format!("total_latency_budget_ms {ms} ms is below one sample at {sample_rate_hz} Hz"),
+        ));
+    }
+    if samples > hard as f64 {
+        return Err((field, format!("total latency budget {ms} ms = {samples} samples at {sample_rate_hz} Hz exceeds the host hard limit of {hard} samples")));
+    }
+    Ok(Some(samples as u64))
 }
 
 /// 把输入解析成请求（先做形状校验；工程 id 用与测量 job 同一套规则解析）。
@@ -1336,6 +1382,7 @@ pub fn resolve_solve_request(
             .unwrap_or(u32::from(khaen_core::rt::DEFAULT_BLOCK_SIZE)),
         channels: inputs.channels,
         fir: inputs.fir.clone(),
+        total_latency_budget_ms: inputs.total_latency_budget_ms,
     })
 }
 
@@ -2594,7 +2641,17 @@ pub fn solve_project_with_stimulus(
             ),
         )
     })?;
-    let admission = admit(&compiled.plan, &AdmissionLimits::default());
+    let mut limits = AdmissionLimits::default();
+    if let Some(budget_samples) =
+        budget_samples_from_ms(request.total_latency_budget_ms, sample_rate_hz).map_err(
+            |(field, reason)| {
+                SolveError::new(E_SOLVE_INPUT, STAGE_COMPILE, format!("{field}: {reason}"))
+            },
+        )?
+    {
+        limits.max_latency_samples = budget_samples;
+    }
+    let admission = admit(&compiled.plan, &limits);
     if !admission.accepted {
         return Err(SolveError::new(
             E_SOLVE_ADMISSION,
@@ -2966,6 +3023,49 @@ mod tests {
             (actual - expected).abs() < 1e-12,
             "expected {expected}, got {actual}"
         );
+    }
+
+    #[test]
+    fn total_latency_budget_converts_validates_and_resolves_for_solve_jobs() {
+        assert_eq!(budget_samples_from_ms(None, 48_000).unwrap(), None);
+        assert_eq!(
+            budget_samples_from_ms(Some(200.0), 48_000).unwrap(),
+            Some(9600)
+        );
+        assert!(budget_samples_from_ms(Some(0.0), 48_000).is_err());
+        assert!(budget_samples_from_ms(Some(f64::NAN), 48_000).is_err());
+        assert!(budget_samples_from_ms(Some(200.0), 96_000).is_err()); // 19200 > host hard 16384
+        let mut inputs = SolveJobInputs {
+            project: None,
+            group_curves: BTreeMap::from([("front".to_string(), "c".repeat(64))]),
+            stimulus: None,
+            block_size: None,
+            channels: None,
+            fir: None,
+            total_latency_budget_ms: None,
+        };
+        validate_solve_inputs(&inputs).expect("budget None is valid");
+        let old_json = serde_json::to_value(&inputs).unwrap();
+        assert!(
+            old_json.get("total_latency_budget_ms").is_none(),
+            "None must not add a key to old-shaped JSON"
+        );
+        inputs.total_latency_budget_ms = Some(200.0);
+        validate_solve_inputs(&inputs).expect("200ms at 48k is within host hard limit");
+        let resolved = resolve_solve_request(&inputs, "default").unwrap();
+        assert_eq!(resolved.total_latency_budget_ms, Some(200.0));
+        inputs.total_latency_budget_ms = Some(-1.0);
+        let (field, reason) = validate_solve_inputs(&inputs).unwrap_err();
+        assert!(
+            field.contains("total_latency_budget_ms"),
+            "{field}: {reason}"
+        );
+        let old_inputs: SolveJobInputs = serde_json::from_value(json!({
+            "project": null, "group_curves": {"front": "c".repeat(64)},
+            "stimulus": null, "block_size": null, "channels": null, "fir": null
+        }))
+        .unwrap();
+        assert_eq!(old_inputs.total_latency_budget_ms, None);
     }
 
     /// 回执 pre 1.5 + settle 1200 -> 推导出的 pre_seconds = 2.7；其它字段与回执一致。

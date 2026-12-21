@@ -3218,6 +3218,7 @@ mod tests {
             block_size: None,
             channels,
             fir: None,
+            total_latency_budget_ms: None,
         }
     }
 

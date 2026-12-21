@@ -392,6 +392,7 @@ fn request(project: &str, group_curves: BTreeMap<String, String>) -> SolveReques
         block_size: u32::from(khaen_core::rt::DEFAULT_BLOCK_SIZE),
         channels: None,
         fir: None,
+        total_latency_budget_ms: None,
     }
 }
 
@@ -772,6 +773,7 @@ fn solve_inputs_are_validated_with_stable_field_reasons() {
         block_size: None,
         channels: None,
         fir: None,
+        total_latency_budget_ms: None,
     };
     let error = resolve_solve_request(&inputs, "default").expect_err("bad curve id");
     assert_eq!(error.code(), E_SOLVE_INPUT);
@@ -785,6 +787,7 @@ fn solve_inputs_are_validated_with_stable_field_reasons() {
         block_size: Some(100),
         channels: None,
         fir: None,
+        total_latency_budget_ms: None,
     };
     let error = resolve_solve_request(&inputs, "default").expect_err("bad block size");
     assert_eq!(error.code(), E_SOLVE_INPUT);
@@ -798,6 +801,7 @@ fn solve_inputs_are_validated_with_stable_field_reasons() {
         block_size: None,
         channels: Some(0),
         fir: None,
+        total_latency_budget_ms: None,
     };
     let error = resolve_solve_request(&inputs, "default").expect_err("zero channels");
     assert_eq!(error.code(), E_SOLVE_INPUT);
@@ -2220,6 +2224,7 @@ fn solve_input_validation_covers_fir_shape() {
         block_size: None,
         channels: None,
         fir: Some(post_fir_request()),
+        total_latency_budget_ms: None,
     };
     validate_solve_inputs(&base()).expect("the test FIR request is valid");
     let mut empty = base();
@@ -2411,6 +2416,7 @@ fn real_full_1215_1004_solve_with_explicit_fir_writes_v4_and_gate_table() {
             band_cap: None,
             limits: None,
         }),
+        total_latency_budget_ms: None,
     };
     let request = resolve_solve_request(&inputs, project).expect("resolve real solve request");
     let request =
