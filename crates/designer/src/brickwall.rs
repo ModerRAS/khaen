@@ -1737,5 +1737,5 @@ pub fn criteria_to_error(v: &BrickwallVerification) -> BrickwallError {
 mod brickwall_tests {
     use super::*;
 
-    include!("../tests/T36/brickwall_cases.rs");
+    include!("../tests/brickwall_cases/brickwall_cases.rs");
 }

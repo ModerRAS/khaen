@@ -2702,5 +2702,5 @@ pub fn ringing_stats(coeffs: &[f64], fs: f64) -> RingingStats {
 mod phase_tests {
     use super::*;
 
-    include!("../tests/T40/phase_cases.rs");
+    include!("../tests/phase_cases/phase_cases.rs");
 }

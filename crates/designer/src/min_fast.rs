@@ -1921,5 +1921,5 @@ pub fn design_strict(params: &MinFastParams) -> Result<MinFastDesign, MinFastErr
 mod min_fast_tests {
     use super::*;
 
-    include!("../tests/T33/min_fast_cases.rs");
+    include!("../tests/min_fast_cases/min_fast_cases.rs");
 }

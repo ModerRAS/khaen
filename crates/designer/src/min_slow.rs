@@ -2063,5 +2063,5 @@ pub fn design_strict(params: &MinSlowParams) -> Result<MinSlowDesign, MinSlowErr
 mod min_slow_tests {
     use super::*;
 
-    include!("../tests/T34/min_slow_cases.rs");
+    include!("../tests/min_slow_cases/min_slow_cases.rs");
 }

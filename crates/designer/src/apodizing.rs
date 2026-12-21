@@ -2092,5 +2092,5 @@ fn linear_grid(lo: f64, hi: f64, n: usize) -> Vec<f64> {
 #[cfg(test)]
 mod apodizing_tests {
     use super::*;
-    include!("../tests/T35/apodizing_cases.rs");
+    include!("../tests/apodizing_cases/apodizing_cases.rs");
 }

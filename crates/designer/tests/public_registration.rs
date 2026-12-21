@@ -16,9 +16,9 @@
 // 本文件注册的 tests/T10/* 调用 khaen_designer::linear（0.2.12 起标废弃，属于参考实现的冻结数值回归）。
 // 这里显式静默是**有意**的：不是新路径，不要再往 T10 里加用例。总表见 docs/OBSOLETE.md。
 #![allow(deprecated)]
-#[path = "T10/linear_contract.rs"]
-mod t10_linear_contract;
-#[path = "T10/linear_dod.rs"]
-mod t10_linear_dod;
-#[path = "T10/linear_vectors.rs"]
-mod t10_linear_vectors;
+#[path = "linear_contract/linear_contract.rs"]
+mod linear_contract;
+#[path = "linear_contract/linear_dod.rs"]
+mod linear_dod;
+#[path = "linear_contract/linear_vectors.rs"]
+mod linear_vectors;

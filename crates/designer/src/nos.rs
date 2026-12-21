@@ -1576,5 +1576,5 @@ pub fn design_checked(spec: &NosSpec) -> Result<NosDesign, NosError> {
 mod nos_tests {
     use super::*;
 
-    include!("../tests/T38/nos_cases.rs");
+    include!("../tests/nos_cases/nos_cases.rs");
 }

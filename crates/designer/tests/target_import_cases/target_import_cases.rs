@@ -158,10 +158,10 @@ fn json_doc(points: &str, extra: &[(&str, &str)]) -> String {
 }
 
 fn temp_case_dir(tag: &str) -> std::path::PathBuf {
-    // 不用 %TEMP%：本机 TEMP 指向内存盘 R:\Temp，测试进程无写权限；用 crate 内 tests/T11 临时子目录。
+    // 不用 %TEMP%：本机 TEMP 指向内存盘 R:\Temp，测试进程无写权限；用 crate 内 tests/target_import_cases 临时子目录。
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
-        .join("T11")
+        .join("target_import_cases")
         .join(format!("tmp-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("创建临时目录");

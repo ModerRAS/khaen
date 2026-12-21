@@ -4578,5 +4578,5 @@ fn band_hz_of(params: &FamilyParams) -> Option<[f64; 2]> {
 mod report_tests {
     use super::*;
 
-    include!("../tests/T55/report_cases.rs");
+    include!("../tests/report_cases/report_cases.rs");
 }

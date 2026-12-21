@@ -2090,5 +2090,5 @@ pub fn design_from_curve(
 mod modal_peq_tests {
     use super::*;
 
-    include!("../tests/T41/modal_peq_cases.rs");
+    include!("../tests/modal_peq_cases/modal_peq_cases.rs");
 }

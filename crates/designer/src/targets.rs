@@ -4002,5 +4002,5 @@ fn push_json_number(out: &mut String, first: &mut bool, key: &str, value: f64) {
 mod targets_tests {
     use super::*;
 
-    include!("../tests/T11/target_import_cases.rs");
+    include!("../tests/target_import_cases/target_import_cases.rs");
 }

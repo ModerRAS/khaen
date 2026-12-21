@@ -3174,5 +3174,5 @@ pub fn design_strict_with(
 #[cfg(test)]
 mod corrected_tests {
     use super::*;
-    include!("../tests/T37/corrected_cases.rs");
+    include!("../tests/corrected_cases/corrected_cases.rs");
 }
