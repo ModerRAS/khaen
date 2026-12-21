@@ -335,6 +335,217 @@ pub fn design_with_delay_budget(
     })
 }
 
+/// 共同系统目标延迟约束下的一条 lane 输入。
+#[derive(Clone, Copy, Debug)]
+pub struct CommonDelayLaneInput<'a> {
+    pub ir: &'a [f64],
+    pub peak: usize,
+    pub target: &'a [TargetPoint],
+    pub role: ChannelRole,
+}
+
+/// 共同系统目标延迟候选下单条 lane 的最优设计。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommonDelayLaneCandidate {
+    pub lane: usize,
+    pub taps: usize,
+    /// 该 lane FIR 自身的设计延迟 = 共同系统目标延迟 − 该 lane IR 峰。
+    pub fir_delay_samples: u32,
+    pub pre_ringing: PreRingingReport,
+    pub feasible: bool,
+    pub score: f64,
+    pub design: MixedPhaseDesign,
+}
+
+/// 一个共同系统目标延迟下的所有 lane 结果。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommonDelayCandidate {
+    /// 所有 lane 共用的系统目标延迟（samples，不含 other_stages）。
+    pub system_target_delay_samples: u32,
+    /// 最坏 lane 的实际输出位置 + other_stages 换算（ms）。
+    pub actual_total_delay_ms: f64,
+    pub lanes: Vec<CommonDelayLaneCandidate>,
+    pub feasible: bool,
+    pub worst_lane_score: f64,
+    pub score_sum: f64,
+}
+
+/// 共同系统目标延迟搜索结果。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommonDelaySolution {
+    pub total_delay_budget_ms: f64,
+    pub total_budget_samples: usize,
+    pub other_stages_samples: usize,
+    pub available_for_fir_samples: usize,
+    pub feasible: bool,
+    pub selected: CommonDelayCandidate,
+    pub candidates: Vec<CommonDelayCandidate>,
+}
+
+/// 共同系统目标延迟搜索：所有 lane 必须共享同一个系统目标延迟，不能各 lane 各选最优 D。
+///
+/// 对每个系统目标延迟候选 D_sys，逐 lane 用 D_lane = D_sys − IR 峰 枚举 taps/相位预算比例；
+/// lane 以可行优先、分数次优；一个 D_sys 只有全部 lane 可行且实际输出位置+other_stages ≤ 总预算才可行。
+/// 选择可行 D_sys 中 worst_lane_score 最低者；无可行候选时返回最低 worst_lane_score 的候选并 feasible=false。
+pub fn design_with_common_delay_budget(
+    lanes: &[CommonDelayLaneInput<'_>],
+    request: &BudgetMixedPhaseRequest,
+) -> Result<CommonDelaySolution, BudgetOptimizerError> {
+    validate(request)?;
+    if lanes.is_empty() {
+        return Err(BudgetOptimizerError::InvalidRequest(
+            "lanes 不能为空".to_string(),
+        ));
+    }
+    let total_budget_samples =
+        (request.total_delay_budget_ms / 1000.0 * request.fs).floor() as usize;
+    let other_stages_samples =
+        (request.other_stages_delay_ms / 1000.0 * request.fs).ceil() as usize;
+    if total_budget_samples <= other_stages_samples {
+        return Err(BudgetOptimizerError::InvalidRequest(
+            "总预算不足以覆盖其他阶段".to_string(),
+        ));
+    }
+    let available_for_fir_samples = total_budget_samples - other_stages_samples;
+    let mut candidates: Vec<CommonDelayCandidate> = Vec::new();
+    let mut last_error: Option<MixedPhaseError> = None;
+    for &delay_fraction in &request.delay_fractions {
+        let system_delay = ((available_for_fir_samples as f64) * delay_fraction).floor() as usize;
+        if system_delay == 0 || system_delay > u32::MAX as usize {
+            continue;
+        }
+        let mut lane_results: Vec<CommonDelayLaneCandidate> = Vec::new();
+        let mut all_lanes_designed = true;
+        for (lane_index, lane) in lanes.iter().enumerate() {
+            let Some(fir_delay) = system_delay.checked_sub(lane.peak) else {
+                all_lanes_designed = false;
+                break;
+            };
+            if fir_delay == 0 || fir_delay > u32::MAX as usize {
+                all_lanes_designed = false;
+                break;
+            }
+            let mut best: Option<CommonDelayLaneCandidate> = None;
+            for &taps in &request.taps_candidates {
+                if fir_delay >= taps {
+                    continue;
+                }
+                for &phase_fraction in &request.phase_budget_fractions {
+                    let mut spec = MixedPhaseSpec::new(taps, request.band_hz, fir_delay as u32)
+                        .with_budget(phase_fraction, Some(phase_fraction));
+                    spec.fs = request.fs;
+                    spec.smooth_oct = request.smooth_oct;
+                    spec.eval_smooth_oct = request.eval_smooth_oct;
+                    match design_mixed_phase(lane.ir, lane.peak, lane.target, &spec) {
+                        Ok(design) => {
+                            let pre_ringing = measure_pre_ringing(
+                                &design.coeffs,
+                                request.fs,
+                                lane.role.dirac_pre_ringing_window_ms(),
+                                request.pre_ringing_threshold_db,
+                            );
+                            let actual_output = lane.peak.saturating_add(design.ringing.peak_index);
+                            let budget_ok = other_stages_samples.saturating_add(actual_output)
+                                <= total_budget_samples;
+                            let feasible =
+                                budget_ok && design.accepted && design.passed && pre_ringing.passed;
+                            let score = design.predicted.band_mag_rms_db
+                                + design.predicted.band_phase_rms_deg / 5.0;
+                            let candidate = CommonDelayLaneCandidate {
+                                lane: lane_index,
+                                taps,
+                                fir_delay_samples: fir_delay as u32,
+                                pre_ringing,
+                                feasible,
+                                score,
+                                design,
+                            };
+                            let better = match &best {
+                                None => true,
+                                Some(b) => {
+                                    if candidate.feasible != b.feasible {
+                                        candidate.feasible
+                                    } else if (candidate.score - b.score).abs() > 1e-12 {
+                                        candidate.score < b.score
+                                    } else {
+                                        candidate.taps < b.taps
+                                    }
+                                }
+                            };
+                            if better {
+                                best = Some(candidate);
+                            }
+                        }
+                        Err(err) => last_error = Some(err),
+                    }
+                }
+            }
+            match best {
+                Some(c) => lane_results.push(c),
+                None => {
+                    all_lanes_designed = false;
+                    break;
+                }
+            }
+        }
+        if !all_lanes_designed || lane_results.is_empty() {
+            continue;
+        }
+        let worst_lane_score = lane_results.iter().map(|c| c.score).fold(0.0f64, f64::max);
+        let score_sum: f64 = lane_results.iter().map(|c| c.score).sum();
+        let worst_actual = lane_results
+            .iter()
+            .map(|c| lanes[c.lane].peak + c.design.ringing.peak_index)
+            .max()
+            .unwrap_or(0);
+        let actual_total_delay_ms =
+            (other_stages_samples + worst_actual) as f64 / request.fs * 1000.0;
+        let feasible = lane_results.iter().all(|c| c.feasible);
+        candidates.push(CommonDelayCandidate {
+            system_target_delay_samples: system_delay as u32,
+            actual_total_delay_ms,
+            lanes: lane_results,
+            feasible,
+            worst_lane_score,
+            score_sum,
+        });
+    }
+    if candidates.is_empty() {
+        return Err(BudgetOptimizerError::NoDesign(match last_error {
+            Some(e) => format!("没有共同系统延迟候选成功：{e}"),
+            None => "共同系统延迟候选不足以覆盖各 lane IR 峰或 taps".to_string(),
+        }));
+    }
+    let mut best_index = 0usize;
+    for i in 1..candidates.len() {
+        let a = &candidates[i];
+        let b = &candidates[best_index];
+        let better = if a.feasible != b.feasible {
+            a.feasible
+        } else if (a.worst_lane_score - b.worst_lane_score).abs() > 1e-12 {
+            a.worst_lane_score < b.worst_lane_score
+        } else if (a.score_sum - b.score_sum).abs() > 1e-12 {
+            a.score_sum < b.score_sum
+        } else {
+            a.system_target_delay_samples < b.system_target_delay_samples
+        };
+        if better {
+            best_index = i;
+        }
+    }
+    let feasible = candidates[best_index].feasible;
+    let selected = candidates[best_index].clone();
+    Ok(CommonDelaySolution {
+        total_delay_budget_ms: request.total_delay_budget_ms,
+        total_budget_samples,
+        other_stages_samples,
+        available_for_fir_samples,
+        feasible,
+        selected,
+        candidates,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,5 +655,80 @@ mod tests {
         assert_eq!(sol.total_budget_samples, 9600);
         assert!(sol.selected.total_delay_ms <= 200.0 + 1e-9);
         assert!(sol.selected.design.ringing.peak_index <= sol.total_budget_samples);
+    }
+    #[test]
+    fn common_delay_candidates_share_one_system_target_across_lanes() {
+        let mut a = vec![0.0; 4096];
+        a[100] = 1.0;
+        let mut b = vec![0.0; 4096];
+        b[200] = 1.0;
+        let target = flat_target();
+        let mut req =
+            BudgetMixedPhaseRequest::new(60.0, vec![2048], [200.0, 16_000.0], ChannelRole::Main);
+        req.delay_fractions = vec![0.75, 0.5];
+        req.phase_budget_fractions = vec![0.75];
+        let lanes = [
+            CommonDelayLaneInput {
+                ir: &a,
+                peak: 100,
+                target: &target,
+                role: ChannelRole::Main,
+            },
+            CommonDelayLaneInput {
+                ir: &b,
+                peak: 200,
+                target: &target,
+                role: ChannelRole::Main,
+            },
+        ];
+        let sol = design_with_common_delay_budget(&lanes, &req).expect("common delay design");
+        assert!(!sol.candidates.is_empty());
+        for candidate in &sol.candidates {
+            assert_eq!(candidate.lanes.len(), 2);
+            for lane in &candidate.lanes {
+                assert_eq!(
+                    lane.fir_delay_samples as usize + lanes[lane.lane].peak,
+                    candidate.system_target_delay_samples as usize,
+                    "每 lane 的 FIR D 必须由同一系统目标延迟减去各自 IR 峰得到"
+                );
+            }
+        }
+        assert!(sol.selected.system_target_delay_samples > 0);
+        assert!(
+            sol.feasible,
+            "synthetic impulse common-D should be feasible: {:?}",
+            sol.selected
+                .lanes
+                .iter()
+                .map(|l| (&l.pre_ringing, l.design.accepted, l.design.passed, l.score))
+                .collect::<Vec<_>>()
+        );
+        assert!(sol.selected.actual_total_delay_ms <= 60.0 + 1e-6);
+    }
+
+    #[test]
+    fn common_delay_reports_no_design_when_target_cannot_cover_lane_peaks() {
+        let a = impulse_response();
+        let b = impulse_response();
+        let target = flat_target();
+        let mut req =
+            BudgetMixedPhaseRequest::new(60.0, vec![2048], [200.0, 16_000.0], ChannelRole::Main);
+        req.delay_fractions = vec![0.01];
+        let lanes = [
+            CommonDelayLaneInput {
+                ir: &a,
+                peak: 512,
+                target: &target,
+                role: ChannelRole::Main,
+            },
+            CommonDelayLaneInput {
+                ir: &b,
+                peak: 512,
+                target: &target,
+                role: ChannelRole::Main,
+            },
+        ];
+        let result = design_with_common_delay_budget(&lanes, &req);
+        assert!(matches!(result, Err(BudgetOptimizerError::NoDesign(_))));
     }
 }
