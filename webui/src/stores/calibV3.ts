@@ -224,6 +224,14 @@ export interface CalibV3State {
   probeSecondsText: string
   /** 探针重复遍数草稿；空 = daemon 缺省 1 遍。 */
   probeRepeatsText: string
+  /**
+   * 可选测量位置草稿（多点测量用）：全部留空 = 不发任何 position_* 字段，单点请求与旧版一致。
+   * 填了 positionIdText 才把 label/role/weight 一起发出去（role 默认 design）。
+   */
+  positionIdText: string
+  positionLabelText: string
+  positionRole: 'design' | 'validation'
+  positionWeightText: string
   /** null = 由测量工具决定。 */
   sampleRate: number | null
   groups: CalibV3GroupsResponse | null
@@ -254,6 +262,10 @@ export function createInitialCalibV3State(): CalibV3State {
     channelLevelsText: {},
     probeSecondsText: '',
     probeRepeatsText: '',
+    positionIdText: '',
+    positionLabelText: '',
+    positionRole: 'design',
+    positionWeightText: '',
     sampleRate: null,
     groups: null,
     groupsPhase: 'loading',
@@ -348,6 +360,77 @@ export type MeasureInputCheck =
   | { ok: true; request: CalibV3MeasureJobRequest }
   | { ok: false; reasonKey: string }
 
+/** 校验通过的测量位置元数据（只含用户实际提供的字段；role 有 id 时按选择发送）。 */
+export interface CalibV3PositionMetadata {
+  position_id: string
+  position_label?: string
+  position_role?: 'design' | 'validation'
+  position_weight?: number
+}
+
+export type PositionDraftCheck =
+  | { ok: true; metadata: CalibV3PositionMetadata | null }
+  | { ok: false; reasonKey: string }
+
+/** 测量位置草稿的局部更新（页面输入控件通过 setMeasurePositionDraft 写回 store）。 */
+export interface CalibV3PositionDraftPatch {
+  positionIdText?: string
+  positionLabelText?: string
+  positionRole?: 'design' | 'validation'
+  positionWeightText?: string
+}
+
+const POSITION_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
+/** 十进制/科学计数文本（weight 输入框是 text + inputmode=decimal，不用 type=number）。 */
+const DECIMAL_TEXT_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
+export const CALIB_V3_POSITION_WEIGHT_MIN = 0.05
+export const CALIB_V3_POSITION_WEIGHT_MAX = 2.0
+
+/**
+ * 校验测量位置草稿（与后端单点测量 inputs 的 position_* 规则同口径）：
+ * - 所有位置字段留空（role 为空或仍为默认 design、无 label/weight）=> metadata=null，不发任何位置字段；
+ * - 没有（去空白后的）position_id 却给了 label / role / weight => 无效（孤立元数据）；
+ * - position_id：去空白后 ASCII [A-Za-z0-9_-]，长度 1..64；
+ * - position_label：去空白后非空时长度 1..128，否则不发该字段；
+ * - position_role：只接受 design|validation；有 id 且未选时按 design；
+ * - position_weight：空白不发；否则必须是 0.05..=2.0 的有限数。
+ */
+export function parsePositionDraft(
+  idText = '',
+  labelText = '',
+  roleText = '',
+  weightText = ''
+): PositionDraftCheck {
+  const id = idText.trim()
+  const label = labelText.trim()
+  const role = roleText.trim()
+  const weight = weightText.trim()
+  if (id.length === 0) {
+    const roleIsDefaultOrBlank = role.length === 0 || role === 'design'
+    if (label.length > 0 || weight.length > 0 || !roleIsDefaultOrBlank) {
+      return { ok: false, reasonKey: 'calibV3.step1.positionNeedsId' }
+    }
+    return { ok: true, metadata: null }
+  }
+  if (!POSITION_ID_RE.test(id)) return { ok: false, reasonKey: 'calibV3.step1.positionIdInvalid' }
+  if (label.length > 128) return { ok: false, reasonKey: 'calibV3.step1.positionLabelInvalid' }
+  const resolvedRole = role.length === 0 ? 'design' : role
+  if (resolvedRole !== 'design' && resolvedRole !== 'validation') {
+    return { ok: false, reasonKey: 'calibV3.step1.positionRoleInvalid' }
+  }
+  const metadata: CalibV3PositionMetadata = { position_id: id, position_role: resolvedRole }
+  if (label.length > 0) metadata.position_label = label
+  if (weight.length > 0) {
+    if (!DECIMAL_TEXT_RE.test(weight)) return { ok: false, reasonKey: 'calibV3.step1.positionWeightInvalid' }
+    const value = Number(weight)
+    if (!Number.isFinite(value) || value < CALIB_V3_POSITION_WEIGHT_MIN || value > CALIB_V3_POSITION_WEIGHT_MAX) {
+      return { ok: false, reasonKey: 'calibV3.step1.positionWeightInvalid' }
+    }
+    metadata.position_weight = value
+  }
+  return { ok: true, metadata }
+}
+
 /** 测量请求的输入（T377 的字段全部可选：都不给时请求与旧版逐字一致）。 */
 export interface MeasureRequestInput {
   audible: boolean
@@ -369,6 +452,11 @@ export interface MeasureRequestInput {
   probeSecondsText?: string
   /** 探针重复遍数草稿；空 = daemon 缺省。 */
   probeRepeatsText?: string
+  /** 可选测量位置草稿：全空 = 不发任何 position_* 字段（旧单点请求不变）。 */
+  positionIdText?: string
+  positionLabelText?: string
+  positionRole?: string
+  positionWeightText?: string
 }
 
 /** 目标声压输入：空/非法 = null；合法 = 数值（60..=95）。 */
@@ -514,6 +602,15 @@ export function buildMeasureRequest(input: MeasureRequestInput): MeasureInputChe
     if (parsed.seconds !== undefined || parsed.repeats !== undefined) probe = parsed
   }
 
+  // 可选测量位置：全部留空 => 不加任何 position_* 键（旧请求保持逐字一致）。
+  const position = parsePositionDraft(
+    input.positionIdText ?? '',
+    input.positionLabelText ?? '',
+    input.positionRole ?? '',
+    input.positionWeightText ?? ''
+  )
+  if (!position.ok) return { ok: false, reasonKey: position.reasonKey }
+
   const inputs: CalibV3MeasureJobRequest['inputs'] = { audible: true }
   if (project !== null) inputs.project = project
   if (channels.channels !== undefined) inputs.channels = channels.channels
@@ -523,6 +620,12 @@ export function buildMeasureRequest(input: MeasureRequestInput): MeasureInputChe
   if (levels.levels !== undefined) inputs.levels = levels.levels
   if (bands.length > 0) inputs.bands = bands
   if (probe !== undefined) inputs.probe = probe
+  if (position.metadata !== null) {
+    inputs.position_id = position.metadata.position_id
+    if (position.metadata.position_label !== undefined) inputs.position_label = position.metadata.position_label
+    if (position.metadata.position_role !== undefined) inputs.position_role = position.metadata.position_role
+    if (position.metadata.position_weight !== undefined) inputs.position_weight = position.metadata.position_weight
+  }
   return { ok: true, request: { kind: 'single_point_measure', inputs } }
 }
 
@@ -827,6 +930,8 @@ export interface CalibV3Controller {
   clearMeasurement(): void
   /** T452：只清测量请求/轮询错误（保留当前 job/报告）；草稿变化且无活动 job 时由视图调用。 */
   clearMeasureError(): void
+  /** 更新可选测量位置草稿（只覆盖传入字段；全部留空 = 不发 position_*）。 */
+  setMeasurePositionDraft(patch: CalibV3PositionDraftPatch): void
   setSolveGroup(groupId: string): void
   setSolveCurve(curveId: string): void
   /** 更新求解总延迟预算草稿文本（空=不发字段）。 */
@@ -1193,6 +1298,15 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   /** T452：只清测量的请求/轮询错误，不动当前 job、进度与报告（草稿变化且无活动 job 时用）。 */
   function clearMeasureError(): void {
     state.measure.jobError = null
+  }
+
+  function setMeasurePositionDraft(patch: CalibV3PositionDraftPatch): void {
+    if (patch.positionIdText !== undefined) state.positionIdText = patch.positionIdText
+    if (patch.positionLabelText !== undefined) state.positionLabelText = patch.positionLabelText
+    if (patch.positionRole === 'design' || patch.positionRole === 'validation') {
+      state.positionRole = patch.positionRole
+    }
+    if (patch.positionWeightText !== undefined) state.positionWeightText = patch.positionWeightText
   }
 
 
@@ -1775,6 +1889,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     stopPolling,
     clearMeasurement,
     clearMeasureError,
+    setMeasurePositionDraft,
     setSolveGroup,
     setSolveCurve,
     setSolveBudgetText,

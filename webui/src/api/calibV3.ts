@@ -239,6 +239,17 @@ export interface CalibV3MeasureInputs {
   /** 必须显式 true：真实测量会出声，daemon 拒绝静默请求。 */
   audible: true
   project?: string
+  /**
+   * 可选测量位置 ID（去首尾空白后 ASCII [A-Za-z0-9_-]，1..64）：
+   * 同一次校准里用不同 position_id 重复测量即可留下多个测点；缺省 = 旧单点行为。
+   */
+  position_id?: string
+  /** 可选测量位置显示名（去首尾空白后 1..128）；不能脱离 position_id 单独提供。 */
+  position_label?: string
+  /** 可选位置角色：design（设计位）或 validation（验证位）；缺省按 design。 */
+  position_role?: 'design' | 'validation'
+  /** 可选位置权重（0.05..=2.0，有限数）；不填 = 不发字段，由后端缺省。 */
+  position_weight?: number
   /** 闭环/逐通道电平/带限都要求它非空（缺省会被后端 400 拒绝）。 */
   channels?: number[]
   level_dbfs?: number

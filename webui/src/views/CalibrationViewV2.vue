@@ -135,7 +135,11 @@ const measureCheck = computed(() =>
     subChannels: subChannels.value,
     channelLevels: state.channelLevelsText,
     probeSecondsText: state.probeSecondsText,
-    probeRepeatsText: state.probeRepeatsText
+    probeRepeatsText: state.probeRepeatsText,
+    positionIdText: state.positionIdText,
+    positionLabelText: state.positionLabelText,
+    positionRole: state.positionRole,
+    positionWeightText: state.positionWeightText
   })
 )
 const measureActive = computed(() => {
@@ -261,7 +265,11 @@ watch(
     state.subBandEnabled,
     Object.values(state.channelLevelsText).join('|'),
     state.probeSecondsText,
-    state.probeRepeatsText
+    state.probeRepeatsText,
+    state.positionIdText,
+    state.positionLabelText,
+    state.positionRole,
+    state.positionWeightText
   ],
   () => {
     localMeasureError.value = null
@@ -990,6 +998,51 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
       </div>
       <p class="k-small k-dim c3-target-hint">{{ t('calibV3.step1.targetHint') }}</p>
       <p v-if="!projectValid" class="c3-error" role="alert">{{ t('calibV3.step1.projectInvalid') }}</p>
+
+      <div class="c3-position">
+        <h4>{{ t('calibV3.step1.positionTitle') }}</h4>
+        <p class="k-small k-dim">{{ t('calibV3.step1.positionHint') }}</p>
+        <div class="c3-fields">
+          <label class="c3-field">
+            <span>{{ t('calibV3.step1.positionId') }}</span>
+            <input
+              v-model="state.positionIdText"
+              class="c3-position-id"
+              type="text"
+              maxlength="64"
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </label>
+          <label class="c3-field">
+            <span>{{ t('calibV3.step1.positionLabel') }}</span>
+            <input
+              v-model="state.positionLabelText"
+              class="c3-position-label"
+              type="text"
+              maxlength="128"
+              autocomplete="off"
+            />
+          </label>
+          <label class="c3-field">
+            <span>{{ t('calibV3.step1.positionRole') }}</span>
+            <select v-model="state.positionRole" class="c3-position-role">
+              <option value="design">{{ t('calibV3.step1.positionRoleDesign') }}</option>
+              <option value="validation">{{ t('calibV3.step1.positionRoleValidation') }}</option>
+            </select>
+          </label>
+          <label class="c3-field">
+            <span>{{ t('calibV3.step1.positionWeight') }}</span>
+            <input
+              v-model="state.positionWeightText"
+              class="c3-position-weight"
+              type="text"
+              inputmode="decimal"
+              autocomplete="off"
+            />
+          </label>
+        </div>
+      </div>
       <p v-if="measureInputError" class="c3-error" role="alert">{{ measureInputError }}</p>
 
       <div class="k-row actions c3-measure-actions">
