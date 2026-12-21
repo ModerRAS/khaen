@@ -327,6 +327,24 @@ pub struct HfMixedPhaseResult {
     pub support_fallback: Option<SupportFallbackSolution>,
 }
 
+/// 预算模式必须保证实际 FIR 主峰精确等于声明 FIR 延迟，否则系统峰与共同 D_sys 脱节。
+fn ensure_budget_lane_peak_matches_declared(
+    mode_label: &str,
+    lane: usize,
+    actual_peak: usize,
+    declared_delay: u32,
+) -> Result<()> {
+    let declared = declared_delay as usize;
+    if actual_peak != declared {
+        bail!(
+            "HF 预算{mode_label} lane {lane} FIR 实际峰 {actual_peak} 与声明 D={declared_delay} 不一致（晚 {} / 早 {} samples）；会破坏共同系统延迟对齐，拒绝产出 FIR",
+            actual_peak.saturating_sub(declared),
+            declared.saturating_sub(actual_peak)
+        );
+    }
+    Ok(())
+}
+
 /// 按 4.1.2 HF 支路设计 `W_HF[0..n_hf]`。不读取/修改任何设备状态。
 pub fn design_hf_mixed_phase(
     plants: &PlantSet,
@@ -555,15 +573,12 @@ pub fn design_hf_mixed_phase(
                         lane_candidate.taps
                     );
                 }
-                if design.ringing.peak_index != lane_candidate.fir_delay_samples as usize {
-                    bail!(
-                        "HF 预算支援退出模式 lane {s} FIR 实际峰 {} 与声明 D={} 不一致（晚 {} / 早 {} samples）；会破坏共同系统延迟对齐，拒绝产出 FIR",
-                        design.ringing.peak_index,
-                        lane_candidate.fir_delay_samples,
-                        design.ringing.peak_index.saturating_sub(lane_candidate.fir_delay_samples as usize),
-                        (lane_candidate.fir_delay_samples as usize).saturating_sub(design.ringing.peak_index)
-                    );
-                }
+                ensure_budget_lane_peak_matches_declared(
+                    "支援退出模式",
+                    s,
+                    design.ringing.peak_index,
+                    lane_candidate.fir_delay_samples,
+                )?;
                 if let Some(&scale) = opts.lane_scales.get(s) {
                     for c in design.coeffs.iter_mut() {
                         *c *= scale;
@@ -627,15 +642,12 @@ pub fn design_hf_mixed_phase(
                     lane_candidate.taps
                 );
             }
-            if design.ringing.peak_index != lane_candidate.fir_delay_samples as usize {
-                bail!(
-                    "HF 预算模式 lane {s} FIR 实际峰 {} 与声明 D={} 不一致（晚 {} / 早 {} samples）；会破坏共同系统延迟对齐，拒绝产出 FIR",
-                    design.ringing.peak_index,
-                    lane_candidate.fir_delay_samples,
-                    design.ringing.peak_index.saturating_sub(lane_candidate.fir_delay_samples as usize),
-                    (lane_candidate.fir_delay_samples as usize).saturating_sub(design.ringing.peak_index)
-                );
-            }
+            ensure_budget_lane_peak_matches_declared(
+                "模式",
+                s,
+                design.ringing.peak_index,
+                lane_candidate.fir_delay_samples,
+            )?;
             if let Some(&scale) = opts.lane_scales.get(s) {
                 for c in design.coeffs.iter_mut() {
                     *c *= scale;
@@ -1112,5 +1124,23 @@ mod tests {
             design_hf_mixed_phase(&plants, &cfg, &xover, &o).unwrap_err()
         );
         assert!(err.contains("role 不能是 Support"), "{err}");
+    }
+    #[test]
+    fn budget_lane_peak_mismatch_is_rejected_in_both_directions() {
+        assert!(ensure_budget_lane_peak_matches_declared("模式", 2, 510, 510).is_ok());
+        let late = ensure_budget_lane_peak_matches_declared("模式", 2, 511, 510)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            late.contains("晚 1") && late.contains("声明 D=510") && late.contains("拒绝产出 FIR"),
+            "{late}"
+        );
+        let early = ensure_budget_lane_peak_matches_declared("支援退出模式", 1, 509, 510)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            early.contains("早 1") && early.contains("lane 1") && early.contains("拒绝产出 FIR"),
+            "{early}"
+        );
     }
 }
