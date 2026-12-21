@@ -1,14 +1,14 @@
 //! 把 T403 `mixed_phase_design --coeffs` 的每 lane 系数 CSV 组装成 ABI v4 `.plan` 文件。
 //!
 //! 用法：
-//!   cargo run -p khaen-plan-builder --example t403_plan -- \
-//!     --lanes 2 --latency 480 --out /tmp/t403.plan \
+//!   cargo run -p khaen-plan-builder --example mixed_phase_plan -- \
+//!     --lanes 2 --latency 480 --out /tmp/mixed_phase.plan \
 //!     --lane 0:lane0.csv --lane 1:lane1.csv
 //!
 //! 旧 7-lane 夹具的显式拓扑示例（22 输入 / 22 DAC / 7 输出 lane，lane6 -> DAC7）：
 //! 注意：真实 T403 项目基线是 **22 lanes / 22 DAC**（CH0–CH5→lane0–5，CH7 sub→lane7）；
 //! 设备形状见下方 `--base` 示例。
-//!   t403_plan --lanes 7 --latency 480 --out /tmp/dev.plan \
+//!   mixed_phase_plan --lanes 7 --latency 480 --out /tmp/dev.plan \
 //!     --input-channels 22 --dac-channels 22 --dac-map 0,1,2,3,4,5,7 \
 //!     --delta-lanes 1,3,4,6 --lane 0:ch0.csv --lane 2:ch2.csv --lane 5:ch5.csv
 //!
@@ -16,7 +16,7 @@
 //!
 //! 在**已有 v3 方案**上追加 post_fir（保留 content/crossover/matrix/protection/routing，
 //! 例如设备真实 22-lane 基线 / T403 合并 apply 的离线验证）：
-//!   t403_plan --base base.plan --lanes 22 --latency 480 --out out.plan \
+//!   mixed_phase_plan --base base.plan --lanes 22 --latency 480 --out out.plan \
 //!     --delta-lanes 1,3,4,6,7,8,... --lane 0:ch0.csv --lane 2:ch2.csv --lane 5:ch5.csv
 //!
 //! 只用于离线装配/验证（不碰设备）：生成的 `.plan` 可直接交给 `khaen-host` 的
@@ -165,13 +165,13 @@ fn main() -> std::process::ExitCode {
         };
         if let Err(message) = parsed {
             eprintln!("{message}");
-            eprintln!("用法: t403_plan --lanes N --latency SAMPLES --out out.plan --lane INDEX:CSV [--lane ...]");
+            eprintln!("用法: mixed_phase_plan --lanes N --latency SAMPLES --out out.plan --lane INDEX:CSV [--lane ...]");
             return std::process::ExitCode::from(2);
         }
         index += 1;
     }
     let (Some(lanes), Some(latency), Some(out)) = (lanes, latency, out) else {
-        eprintln!("用法: t403_plan --lanes N --latency SAMPLES --out out.plan --lane INDEX:CSV [--lane ...]");
+        eprintln!("用法: mixed_phase_plan --lanes N --latency SAMPLES --out out.plan --lane INDEX:CSV [--lane ...]");
         return std::process::ExitCode::from(2);
     };
     if lanes == 0 {
