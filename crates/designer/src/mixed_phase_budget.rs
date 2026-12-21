@@ -114,6 +114,10 @@ pub struct BudgetMixedPhaseRequest {
     /// 相位修正群延迟预算比例候选（0,1]；默认 [1.0,0.75,0.5,0.25]。
     pub phase_budget_fractions: Vec<f64>,
     pub band_hz: [f64; 2],
+    /// 幅度提升上限（dB）；默认 6.0（HF 生产分支会传入 18.0）。
+    pub boost_db: f64,
+    /// 幅度衰减上限（dB）；默认 12.0（HF 生产分支会传入 18.0）。
+    pub cut_db: f64,
     pub smooth_oct: f64,
     pub eval_smooth_oct: f64,
     pub channel_role: ChannelRole,
@@ -136,6 +140,8 @@ impl BudgetMixedPhaseRequest {
             delay_fractions: vec![1.0, 0.75, 0.5, 0.25],
             phase_budget_fractions: vec![1.0, 0.75, 0.5, 0.25],
             band_hz,
+            boost_db: 6.0,
+            cut_db: 12.0,
             smooth_oct: 1.0 / 3.0,
             eval_smooth_oct: 1.0 / 3.0,
             channel_role,
@@ -265,6 +271,8 @@ pub fn design_with_delay_budget(
             for &phase_fraction in &request.phase_budget_fractions {
                 let mut spec = MixedPhaseSpec::new(taps, request.band_hz, delay as u32)
                     .with_budget(phase_fraction, Some(phase_fraction));
+                spec.boost_db = request.boost_db;
+                spec.cut_db = request.cut_db;
                 spec.fs = request.fs;
                 spec.smooth_oct = request.smooth_oct;
                 spec.eval_smooth_oct = request.eval_smooth_oct;
@@ -433,6 +441,8 @@ pub fn design_with_common_delay_budget(
                 for &phase_fraction in &request.phase_budget_fractions {
                     let mut spec = MixedPhaseSpec::new(taps, request.band_hz, fir_delay as u32)
                         .with_budget(phase_fraction, Some(phase_fraction));
+                    spec.boost_db = request.boost_db;
+                    spec.cut_db = request.cut_db;
                     spec.fs = request.fs;
                     spec.smooth_oct = request.smooth_oct;
                     spec.eval_smooth_oct = request.eval_smooth_oct;
@@ -447,8 +457,12 @@ pub fn design_with_common_delay_budget(
                             let actual_output = lane.peak.saturating_add(design.ringing.peak_index);
                             let budget_ok = other_stages_samples.saturating_add(actual_output)
                                 <= total_budget_samples;
-                            let feasible =
-                                budget_ok && design.accepted && design.passed && pre_ringing.passed;
+                            let peak_ok = design.ringing.peak_index >= fir_delay;
+                            let feasible = budget_ok
+                                && peak_ok
+                                && design.accepted
+                                && design.passed
+                                && pre_ringing.passed;
                             let score = design.predicted.band_mag_rms_db
                                 + design.predicted.band_phase_rms_deg / 5.0;
                             let candidate = CommonDelayLaneCandidate {

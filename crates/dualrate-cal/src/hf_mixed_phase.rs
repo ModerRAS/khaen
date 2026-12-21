@@ -25,6 +25,11 @@ use khaen_designer::mixed_phase::{
     design_mixed_phase, find_peak, MixedPhaseDesign, MixedPhaseSpec, TargetPoint,
 };
 
+use khaen_designer::mixed_phase_budget::{
+    design_with_common_delay_budget, BudgetMixedPhaseRequest, ChannelRole, CommonDelayLaneInput,
+    CommonDelaySolution,
+};
+
 pub use khaen_designer::mixed_phase::PhasePolicy;
 
 /// HF 混合相位支路质量档（低/标准/高；只改变 500 Hz–20 kHz FIR 抽头数，不是系统延迟）。
@@ -92,6 +97,8 @@ pub struct HfMixedPhaseOptions {
     /// 混合相位设计核内部把目标在 1 kHz 归零；给定缩放后，实际 |W_HF| 回到目标绝对值。
     /// 空表示按混合相位设计核原始相对口径（1 kHz 增益 0 dB，即不缩放）。
     pub lane_scales: Vec<f64>,
+    /// 可选预算模式：Some 时用共同系统目标延迟枚举并改写 HF 支路 FIR；None 保持旧固定路径。
+    pub budget: Option<HfMixedPhaseBudgetMode>,
 }
 
 impl HfMixedPhaseOptions {
@@ -250,6 +257,43 @@ impl Default for HfMixedPhaseOptions {
             ],
             lane_targets: Vec::new(),
             lane_scales: Vec::new(),
+            budget: None,
+        }
+    }
+}
+
+/// HF 支路预算模式参数（opt-in；默认 None 走原有固定档位/固定 target_delay 路径）。
+#[derive(Clone, Debug)]
+pub struct HfMixedPhaseBudgetMode {
+    /// 用户可配置总数字延迟预算（ms，含分频 FIR 与其他数字阶段）。
+    pub total_delay_ms: f64,
+    /// 调用方给出的其他阶段延迟（ms）；缺值必须 fail-closed，不默认 0。
+    pub other_stages_delay_ms: Option<f64>,
+    /// 各 lane 的 taps 候选（共同 D 下逐 lane 枚举；实际峰须 >= 声明的 FIR D 且 < taps）。
+    pub taps_candidates: Vec<usize>,
+    /// 系统目标延迟占可用预算的比例候选。
+    pub delay_fractions: Vec<f64>,
+    /// 相位预算比例候选。
+    pub phase_budget_fractions: Vec<f64>,
+    /// 峰前时间窗之外的最大旁瓣门限（dB，负值）。
+    pub pre_ringing_threshold_db: f64,
+    /// Dirac 角色时间窗（Main 2ms/Support 5ms/Sub 15ms）。
+    pub role: ChannelRole,
+    /// 分频后的 HF 支路校正频带（Hz）。
+    pub band_hz: [f64; 2],
+}
+
+impl HfMixedPhaseBudgetMode {
+    pub fn new(total_delay_ms: f64, other_stages_delay_ms: Option<f64>) -> Self {
+        Self {
+            total_delay_ms,
+            other_stages_delay_ms,
+            taps_candidates: vec![1024, 2048, 4096],
+            delay_fractions: vec![1.0, 0.75, 0.5, 0.25],
+            phase_budget_fractions: vec![1.0, 0.75, 0.5, 0.25],
+            pre_ringing_threshold_db: -40.0,
+            role: ChannelRole::Main,
+            band_hz: [20.0, 20_000.0],
         }
     }
 }
@@ -270,6 +314,8 @@ pub struct HfMixedPhaseResult {
     pub solution: HfSolution,
     /// 逐卫星设计明细（顺序 = speaker 0..n_hf）。
     pub lanes: Vec<HfMixedPhaseLane>,
+    /// 预算模式下的共同 D 候选/所选/可行性明细；固定模式为 None。
+    pub budget: Option<CommonDelaySolution>,
 }
 
 /// 按 4.1.2 HF 支路设计 `W_HF[0..n_hf]`。不读取/修改任何设备状态。
@@ -325,8 +371,7 @@ pub fn design_hf_mixed_phase(
             bail!("lane_scales 必须全为有限正数");
         }
     }
-    let mut fir = Vec::with_capacity(n_hf);
-    let mut lanes = Vec::with_capacity(n_hf);
+    let mut branch_irs: Vec<(Vec<f64>, usize)> = Vec::with_capacity(n_hf);
     for s in 0..n_hf {
         // HF 支路（identity W_HF）：C_HP·H[p][s]。多位置模式下幅度取全位置 RMS 平均，
         // 相位保持参考位置（一个 FIR 无法同时对齐所有座位的绝对到达时间）。
@@ -375,6 +420,124 @@ pub fn design_hf_mixed_phase(
         };
         let ir = fft.irfft(&branch);
         let peak = find_peak(&ir);
+        branch_irs.push((ir, peak));
+    }
+
+    let make_solution =
+        |phase: PhaseMode, fir: Vec<Vec<f64>>, peq: Vec<Vec<crate::model::PeqBand>>| HfSolution {
+            mode: HfMode::Fir,
+            phase,
+            fir,
+            peq,
+        };
+
+    if let Some(budget) = &opts.budget {
+        if opts.target_delay_samples.is_some() {
+            bail!("HF 预算模式不能同时指定 target_delay_samples（共同系统目标延迟由预算搜索决定，避免两个延迟口径）");
+        }
+        let other = budget.other_stages_delay_ms.ok_or_else(|| {
+            anyhow::anyhow!(
+                "HF 预算模式必须由调用方给出 other_stages_delay_ms（分频器/LF 重采样/缓冲保护等其他数字阶段延迟）；缺值 fail-closed，不默认 0"
+            )
+        })?;
+        let mut request = BudgetMixedPhaseRequest::new(
+            budget.total_delay_ms,
+            budget.taps_candidates.clone(),
+            budget.band_hz,
+            budget.role,
+        );
+        request.other_stages_delay_ms = other;
+        request.fs = cfg.fs;
+        request.delay_fractions = budget.delay_fractions.clone();
+        request.phase_budget_fractions = budget.phase_budget_fractions.clone();
+        request.pre_ringing_threshold_db = budget.pre_ringing_threshold_db;
+        request.boost_db = opts.spec.boost_db;
+        request.cut_db = opts.spec.cut_db;
+        request.smooth_oct = opts.spec.smooth_oct;
+        request.eval_smooth_oct = opts.spec.eval_smooth_oct;
+        let lane_inputs: Vec<CommonDelayLaneInput<'_>> = branch_irs
+            .iter()
+            .enumerate()
+            .map(|(s, (ir, peak))| CommonDelayLaneInput {
+                ir,
+                peak: *peak,
+                target: opts.lane_targets.get(s).unwrap_or(&opts.target),
+                role: budget.role,
+            })
+            .collect();
+        let solution =
+            design_with_common_delay_budget(&lane_inputs, &request).with_context(|| {
+                format!(
+                    "HF 预算模式 lane 数 {}，总预算 {:.3} ms，其他阶段 {:.3} ms",
+                    n_hf, budget.total_delay_ms, other
+                )
+            })?;
+        if !solution.feasible {
+            let reasons: Vec<String> = solution
+                .selected
+                .lanes
+                .iter()
+                .map(|l| {
+                    format!(
+                        "lane{} taps={} D_fir={} accepted={} passed={} pre_pass={} pre_db={:?} earliest={:?}ms feasible={} score={:.4}",
+                        l.lane, l.taps, l.fir_delay_samples, l.design.accepted, l.design.passed,
+                        l.pre_ringing.passed, l.pre_ringing.outside_window_peak_db,
+                        l.pre_ringing.earliest_significant_ms, l.feasible, l.score
+                    )
+                })
+                .collect();
+            bail!(
+                "HF 预算模式没有可行的共同系统目标延迟：总预算 {:.3} ms，其他阶段 {:.3} ms，所选 D_sys={} samples worst_lane_score={:.3}；{}；未产出 FIR（不做伪成功）",
+                budget.total_delay_ms,
+                other,
+                solution.selected.system_target_delay_samples,
+                solution.selected.worst_lane_score,
+                reasons.join(" | ")
+            );
+        }
+        let mut fir = Vec::with_capacity(n_hf);
+        let mut lanes = Vec::with_capacity(n_hf);
+        for (s, lane_candidate) in solution.selected.lanes.iter().enumerate() {
+            let mut design = lane_candidate.design.clone();
+            if design.coeffs.len() != lane_candidate.taps {
+                bail!(
+                    "HF 预算模式 lane {s} 返回 {} taps，期望 {}",
+                    design.coeffs.len(),
+                    lane_candidate.taps
+                );
+            }
+            if design.ringing.peak_index < lane_candidate.fir_delay_samples as usize {
+                bail!(
+                    "HF 预算模式 lane {s} FIR 峰 {} 早于声明 D={}",
+                    design.ringing.peak_index,
+                    lane_candidate.fir_delay_samples
+                );
+            }
+            if let Some(&scale) = opts.lane_scales.get(s) {
+                for c in design.coeffs.iter_mut() {
+                    *c *= scale;
+                }
+                design.peak_abs *= scale;
+                design.sum_coeffs *= scale;
+                design.ringing.peak_abs *= scale;
+            }
+            fir.push(design.coeffs.clone());
+            lanes.push(HfMixedPhaseLane { speaker: s, design });
+        }
+        let phase = match opts.spec.phase_policy {
+            PhasePolicy::MinPhase => PhaseMode::MinPhase,
+            PhasePolicy::Zero | PhasePolicy::Budget { .. } => PhaseMode::Mixed,
+        };
+        return Ok(HfMixedPhaseResult {
+            solution: make_solution(phase, fir, vec![Vec::new(); n_hf]),
+            lanes,
+            budget: Some(solution),
+        });
+    }
+
+    let mut fir = Vec::with_capacity(n_hf);
+    let mut lanes = Vec::with_capacity(n_hf);
+    for (s, (ir, peak)) in branch_irs.into_iter().enumerate() {
         let mut lane_spec = opts.spec.clone();
         if let Some(total) = opts.target_delay_samples {
             lane_spec.delay_samples = total.checked_sub(peak as u32).ok_or_else(|| {
@@ -415,23 +578,21 @@ pub fn design_hf_mixed_phase(
         fir.push(design.coeffs.clone());
         lanes.push(HfMixedPhaseLane { speaker: s, design });
     }
+    let phase = match opts.spec.phase_policy {
+        PhasePolicy::MinPhase => PhaseMode::MinPhase,
+        PhasePolicy::Zero | PhasePolicy::Budget { .. } => PhaseMode::Mixed,
+    };
     Ok(HfMixedPhaseResult {
-        solution: HfSolution {
-            mode: HfMode::Fir,
-            phase: match opts.spec.phase_policy {
-                PhasePolicy::MinPhase => PhaseMode::MinPhase,
-                PhasePolicy::Zero | PhasePolicy::Budget { .. } => PhaseMode::Mixed,
-            },
-            fir,
-            peq: vec![Vec::new(); n_hf],
-        },
+        solution: make_solution(phase, fir, vec![Vec::new(); n_hf]),
         lanes,
+        budget: None,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linalg::{Cx, Fft};
     use crate::sim::{synthetic_plants, SimSpec};
 
     #[test]
@@ -569,5 +730,141 @@ mod tests {
         assert_eq!(c.solution.fir.len(), 1);
         assert_eq!(a.solution.fir[0], b.solution.fir[0]);
         assert_eq!(a.solution.fir[0], c.solution.fir[0]);
+    }
+    #[test]
+    fn budget_mode_fail_closed_without_other_stages_or_with_fixed_target_delay() {
+        let cfg = DualRateConfig::default();
+        let spec = SimSpec {
+            n_speakers: 2,
+            n_hf_speakers: 2,
+            n_positions: 1,
+            ..SimSpec::default()
+        };
+        let (plants, _) = synthetic_plants(&cfg, &spec).unwrap();
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let mut o = HfMixedPhaseOptions::default();
+        let mut b = HfMixedPhaseBudgetMode::new(60.0, None);
+        b.taps_candidates = vec![1024];
+        o.budget = Some(b.clone());
+        let err = design_hf_mixed_phase(&plants, &cfg, &xover, &o)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("other_stages_delay_ms"),
+            "缺少其他阶段延迟必须报错: {err}"
+        );
+        b.other_stages_delay_ms = Some(10.0);
+        o.budget = Some(b);
+        o.target_delay_samples = Some(1024);
+        let err = design_hf_mixed_phase(&plants, &cfg, &xover, &o)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("target_delay_samples"),
+            "共同 D 与固定 target_delay 不得同时给: {err}"
+        );
+    }
+
+    fn budget_test_fixture() -> (DualRateConfig, PlantSet, Crossover) {
+        let cfg = DualRateConfig::default();
+        let spec = SimSpec {
+            n_speakers: 2,
+            n_hf_speakers: 2,
+            n_positions: 1,
+            ..SimSpec::default()
+        };
+        let (plants, _) = synthetic_plants(&cfg, &spec).unwrap();
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        (cfg, plants, xover)
+    }
+
+    #[test]
+    fn budget_mode_selects_one_shared_system_target_delay_and_rewrites_hf_fir() {
+        let (cfg, plants, xover) = budget_test_fixture();
+        let mut fixed = HfMixedPhaseOptions::default();
+        fixed.spec = HfMixedPhaseProfile::High.spec();
+        let mut o = fixed.clone();
+        let mut b = HfMixedPhaseBudgetMode::new(60.0, Some(10.0));
+        b.taps_candidates = vec![2048];
+        b.delay_fractions = vec![0.5];
+        b.phase_budget_fractions = vec![0.5, 0.25];
+        // 该合成夹具在默认 −40 dB/2ms 下两 lane 实测约 −38.7/−37.3 dB，会且应被默认门拒绝；
+        // 本用例只验证共同 D 接线与真实系数改写，显式放宽到 −35 dB（不放宽任何生产默认）。
+        b.pre_ringing_threshold_db = -35.0;
+        b.role = ChannelRole::Main;
+        b.band_hz = [500.0, 20_000.0];
+        o.budget = Some(b);
+        let result = match design_hf_mixed_phase(&plants, &cfg, &xover, &o) {
+            Ok(r) => r,
+            Err(e) => panic!("budget design failed: {e:#}"),
+        };
+        let sol = result.budget.as_ref().expect("budget solution report");
+        assert!(sol.feasible, "selected {:?}", sol.selected);
+        assert_eq!(sol.total_budget_samples, 2880);
+        assert_eq!(sol.other_stages_samples, 480);
+        assert_eq!(sol.available_for_fir_samples, 2400);
+        assert_eq!(result.lanes.len(), 2);
+        assert_eq!(result.solution.fir.len(), 2);
+        let freqs = cfg.freqs();
+        let (_c_lp, c_hp) = xover.responses(&freqs);
+        let fft = Fft::new(cfg.nfft);
+        let mut worst_actual = 0usize;
+        for (s, lane) in sol.selected.lanes.iter().enumerate() {
+            let branch: Vec<Cx> = (0..freqs.len())
+                .map(|k| c_hp[k] * plants.positions[0].h[s][k])
+                .collect();
+            let ir = fft.irfft(&branch);
+            let branch_peak = find_peak(&ir);
+            assert_eq!(
+                lane.fir_delay_samples as usize + branch_peak,
+                sol.selected.system_target_delay_samples as usize,
+                "每 lane FIR D 必须 = 同一 D_sys − 实测支路 IR 峰"
+            );
+            assert_eq!(lane.lane, s);
+            assert!(lane.feasible);
+            assert!(lane.design.ringing.peak_index >= lane.fir_delay_samples as usize);
+            assert_eq!(lane.taps, 2048);
+            assert_eq!(result.lanes[s].design.coeffs.len(), 2048);
+            assert_eq!(result.solution.fir[s], result.lanes[s].design.coeffs);
+            assert_eq!(
+                result.lanes[s].design.ringing.peak_index,
+                lane.design.ringing.peak_index
+            );
+            let actual_system_output = branch_peak + lane.design.ringing.peak_index;
+            assert!(actual_system_output <= sol.available_for_fir_samples);
+            worst_actual = worst_actual.max(actual_system_output);
+        }
+        assert_eq!(sol.selected.system_target_delay_samples, 1200);
+        assert!(worst_actual + sol.other_stages_samples <= sol.total_budget_samples);
+        let fixed_res = design_hf_mixed_phase(&plants, &cfg, &xover, &fixed).unwrap();
+        assert_ne!(
+            result.solution.fir, fixed_res.solution.fir,
+            "预算模式应实际改变 HF 支路 FIR 系数"
+        );
+    }
+
+    #[test]
+    fn budget_mode_default_pre_ringing_gate_rejects_instead_of_faking_success() {
+        let (cfg, plants, xover) = budget_test_fixture();
+        let mut o = HfMixedPhaseOptions::default();
+        o.spec = HfMixedPhaseProfile::High.spec();
+        let mut b = HfMixedPhaseBudgetMode::new(60.0, Some(10.0));
+        b.taps_candidates = vec![2048];
+        b.delay_fractions = vec![0.5];
+        b.phase_budget_fractions = vec![0.5];
+        b.band_hz = [500.0, 20_000.0];
+        b.role = ChannelRole::Main;
+        assert_eq!(b.pre_ringing_threshold_db, -40.0);
+        o.budget = Some(b);
+        let err = format!(
+            "{:#}",
+            design_hf_mixed_phase(&plants, &cfg, &xover, &o).unwrap_err()
+        );
+        assert!(err.contains("没有可行的共同系统目标延迟"), "{err}");
+        assert!(
+            err.contains("pre_pass=false"),
+            "必须是默认前振铃门导致不可行: {err}"
+        );
+        assert!(err.contains("未产出 FIR"), "失败不得返回伪成功 FIR: {err}");
     }
 }
