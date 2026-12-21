@@ -359,6 +359,8 @@ pub struct CommonDelayLaneCandidate {
     pub taps: usize,
     /// 该 lane FIR 自身的设计延迟 = 共同系统目标延迟 − 该 lane IR 峰。
     pub fir_delay_samples: u32,
+    /// 该 lane 最终选中的相位预算比例（构造时传给 `with_budget(frac, Some(frac))`）。
+    pub phase_budget_fraction: f64,
     pub pre_ringing: PreRingingReport,
     pub feasible: bool,
     pub score: f64,
@@ -479,6 +481,7 @@ pub fn design_with_common_delay_budget(
                                 lane: lane_index,
                                 taps,
                                 fir_delay_samples: fir_delay as u32,
+                                phase_budget_fraction: phase_fraction,
                                 pre_ringing,
                                 feasible,
                                 score,
@@ -736,6 +739,7 @@ mod tests {
                     candidate.system_target_delay_samples as usize,
                     "每 lane 的 FIR D 必须由同一系统目标延迟减去各自 IR 峰得到"
                 );
+                assert_eq!(lane.phase_budget_fraction, 0.75);
             }
         }
         assert!(sol.selected.system_target_delay_samples > 0);

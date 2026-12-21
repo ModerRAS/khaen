@@ -504,6 +504,7 @@ fn main() -> Result<()> {
     // 实验：先按总数字延迟预算求出 HF 共同系统目标延迟 D_sys，再把联合标定的系统
     // target_delay 对齐到同一个 D_sys，避免 LF 仍停在旧固定延迟而与 HF 脱节。
     let mut pre_budget_hf: Option<HfMixedPhaseResult> = None;
+    let mut pre_budget_hf_ms: Option<f64> = None;
     if let Some(mode) = budget_mode_from_args(&args)? {
         let total_delay_ms = mode.total_delay_ms;
         let opts = HfMixedPhaseOptions {
@@ -514,8 +515,10 @@ fn main() -> Result<()> {
             budget: Some(mode),
             ..HfMixedPhaseOptions::default()
         };
+        let t_budget_design = Instant::now();
         let designed = design_hf_mixed_phase(&plants, &cfg, &xover, &opts)
             .context("HF 预算共同延迟设计失败（若前振铃门不通过会如实拒绝，不会放宽默认门）")?;
+        pre_budget_hf_ms = Some(t_budget_design.elapsed().as_secs_f64() * 1000.0);
         let solution = designed.budget.as_ref().context("预算模式缺少预算明细")?;
         let d_sys = solution.selected.system_target_delay_samples as usize;
         if d_sys == 0 || d_sys >= cfg.nfft {
@@ -658,7 +661,8 @@ fn main() -> Result<()> {
             None => design_hf_mixed_phase(&plants, &cfg, &xover, &mixed_phase_opts)
                 .context("HF 混合相位支路设计失败")?,
         };
-        let mixed_phase_ms = t_mixed_phase.elapsed().as_secs_f64() * 1000.0;
+        let mixed_phase_ms =
+            pre_budget_hf_ms.unwrap_or_else(|| t_mixed_phase.elapsed().as_secs_f64() * 1000.0);
         let lanes = designed.solution.fir.len();
         let max_phase = designed
             .lanes
@@ -734,7 +738,22 @@ fn main() -> Result<()> {
         } else {
             args.hf_mixed_phase_profile.label()
         };
-        let mixed_phase_taps = mixed_phase_opts.spec.taps;
+        let mixed_phase_taps = if budget_summary.is_some() {
+            let actual: Vec<usize> = designed
+                .lanes
+                .iter()
+                .map(|l| l.design.coeffs.len())
+                .collect();
+            let lo = actual.iter().copied().min().unwrap_or(0);
+            let hi = actual.iter().copied().max().unwrap_or(0);
+            if lo == hi {
+                format!("{lo} taps（预算模式实际系数长度）")
+            } else {
+                format!("{lo}..{hi} taps（预算模式实际逐 lane 系数长度）")
+            }
+        } else {
+            format!("{} taps", mixed_phase_opts.spec.taps)
+        };
         let mixed_phase_band = mixed_phase_opts.spec.band_hz;
         // 注意：demo 把系统 target_delay 固定给联合设计；混合相位设计核的 D 会按“系统目标 − 支路峰”
         // 逐卫星折算，所以固定 target_delay 时“低/标准/高”只改变抽头数，不是 5/10/20 ms 延迟。
@@ -764,11 +783,25 @@ fn main() -> Result<()> {
                 "预算相位 frac={:.2}/frac_lo={:.2}",
                 args.hf_mixed_phase_budget_frac, args.hf_mixed_phase_budget_frac_lo
             )
+        } else if let Some(budget) = designed.budget.as_ref() {
+            let fracs: Vec<f64> = budget
+                .selected
+                .lanes
+                .iter()
+                .map(|l| l.phase_budget_fraction)
+                .collect();
+            let lo = fracs.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = fracs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if (lo - hi).abs() < 1e-12 {
+                format!("预算相位 frac=frac_lo={lo:.2}（各 lane 实际选择）")
+            } else {
+                format!("预算相位 frac={lo:.2}..{hi:.2}（frac_lo 同值，各 lane 实际选择）")
+            }
         } else {
             "零相位".to_string()
         };
         mixed_phase_note = Some(format!(
-            "HF 混合相位支路（实验，{mixed_phase_profile} 质量档）：{lanes} 只卫星，{}，{:.0} Hz–{:.0} Hz / {mixed_phase_taps} taps 混合相位，{mixed_phase_policy_text}，{mixed_phase_delay_text}，最大相位门误差 {max_phase:.2}°；全系统四频带复数误差 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB；500–16k 复误差 {:.2} dB。plan 仍 ABI v3、post_fir=None。混合相位设计耗时 {mixed_phase_ms:.0} ms。注意：质量档只改变抽头数，不是系统延迟档（D-61）；独立支路实验的 5/10/20 ms D 不等价于系统延迟。这是{}、平直分支目标的实验接线，不等价于多位置联合 HF；生产不要用此档替代联合解。",
+            "HF 混合相位支路（实验，{mixed_phase_profile} 质量档）：{lanes} 只卫星，{}，{:.0} Hz–{:.0} Hz / {mixed_phase_taps} 混合相位，{mixed_phase_policy_text}，{mixed_phase_delay_text}，最大相位门误差 {max_phase:.2}°；全系统四频带复数误差 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB；500–16k 复误差 {:.2} dB。plan 仍 ABI v3、post_fir=None。混合相位设计耗时 {mixed_phase_ms:.0} ms。注意：质量档只改变抽头数，不是系统延迟档（D-61）；独立支路实验的 5/10/20 ms D 不等价于系统延迟。这是{}、平直分支目标的实验接线，不等价于多位置联合 HF；生产不要用此档替代联合解。",
             if args.hf_mixed_phase_robust {
                 "全位置功率平均理想滤波器（参考位相位），目标 = T_full − LF 贡献"
             } else if args.hf_mixed_phase_multi_align {
