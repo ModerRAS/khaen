@@ -647,7 +647,7 @@ fn build_reduced_target(baseline: &FrozenPostBaseline, plant: &EffectivePlant) -
 // ===========================================================================
 
 #[test]
-fn t52_regularize_fixed_whitelists_structural() {
+fn regularize_fixed_whitelists_structural() {
     let roles: Vec<String> = role_pool()[..5].iter().map(|r| r.to_string()).collect();
     let counts: Vec<usize> = WhitelistKind::ALL
         .iter()
@@ -724,7 +724,7 @@ fn t52_regularize_fixed_whitelists_structural() {
 // ===========================================================================
 
 #[test]
-fn t52_regularize_cv_selects_full_whitelist() {
+fn regularize_cv_selects_full_whitelist() {
     let grid = bass_grid();
     let gt = gt_matrix(3, 0.2);
     let problem = make_problem(3, 4, &grid, &gt);
@@ -811,7 +811,7 @@ fn t52_regularize_cv_selects_full_whitelist() {
 }
 
 #[test]
-fn t52_regularize_cv_folds_balance_and_explicit_k() {
+fn regularize_cv_folds_balance_and_explicit_k() {
     let grid = bass_grid();
     let gt = gt_matrix(3, 0.2);
     let problem = make_problem(3, 7, &grid, &gt);
@@ -860,7 +860,7 @@ fn t52_regularize_cv_folds_balance_and_explicit_k() {
 // ===========================================================================
 
 #[test]
-fn t52_regularize_lambda_scan_and_l_curve() {
+fn regularize_lambda_scan_and_l_curve() {
     let grid = bass_grid();
     let gt = gt_matrix(3, 0.2);
     let problem = make_problem(3, 4, &grid, &gt);
@@ -916,7 +916,7 @@ fn t52_regularize_lambda_scan_and_l_curve() {
 }
 
 #[test]
-fn t52_regularize_l_curve_unavailable_single_lambda() {
+fn regularize_l_curve_unavailable_single_lambda() {
     let grid = bass_grid();
     let gt = gt_matrix(3, 0.2);
     let problem = make_problem(3, 4, &grid, &gt);
@@ -931,7 +931,7 @@ fn t52_regularize_l_curve_unavailable_single_lambda() {
 }
 
 #[test]
-fn t52_regularize_lambda_scale_normalization() {
+fn regularize_lambda_scale_normalization() {
     let grid = bass_grid();
     let gt = gt_matrix(3, 0.2);
     let problem = make_problem_with_scale(3, 4, &grid, &gt, 1.0);
@@ -966,7 +966,7 @@ fn t52_regularize_lambda_scale_normalization() {
 // ===========================================================================
 
 #[test]
-fn t52_regularize_headroom_fallback_to_simple_whitelist() {
+fn regularize_headroom_fallback_to_simple_whitelist() {
     let grid = bass_grid();
     let hot = gt_matrix(3, 0.9);
     let problem = make_problem(3, 4, &grid, &hot);
@@ -1001,7 +1001,7 @@ fn t52_regularize_headroom_fallback_to_simple_whitelist() {
 }
 
 #[test]
-fn t52_regularize_headroom_violation_best_effort() {
+fn regularize_headroom_violation_best_effort() {
     let grid = bass_grid();
     let hot = gt_matrix(3, 0.9);
     let problem = make_problem(3, 4, &grid, &hot);
@@ -1033,7 +1033,7 @@ fn t52_regularize_headroom_violation_best_effort() {
 }
 
 #[test]
-fn t52_regularize_headroom_path_table_math() {
+fn regularize_headroom_path_table_math() {
     let grid = bass_grid();
     let gt = gt_matrix(3, 0.2);
     let problem = make_problem(3, 4, &grid, &gt);
@@ -1087,7 +1087,7 @@ fn t52_regularize_headroom_path_table_math() {
 // ===========================================================================
 
 #[test]
-fn t52_regularize_prior_frozen_shrinks_toward_prior() {
+fn regularize_prior_frozen_shrinks_toward_prior() {
     let grid = bass_grid();
     let gt = gt_matrix(3, 0.2);
     let problem = make_problem(3, 4, &grid, &gt);
@@ -1158,7 +1158,7 @@ fn t52_regularize_prior_frozen_shrinks_toward_prior() {
 }
 
 #[test]
-fn t52_regularize_prior_from_solution_roundtrip() {
+fn regularize_prior_from_solution_roundtrip() {
     let grid = bass_grid();
     let gt = gt_matrix(3, 0.2);
     let problem = make_problem(3, 4, &grid, &gt);
@@ -1193,7 +1193,7 @@ fn t52_regularize_prior_from_solution_roundtrip() {
 }
 
 #[test]
-fn t52_regularize_prior_rejected_in_preserve() {
+fn regularize_prior_rejected_in_preserve() {
     let grid = bass_grid();
     let problem = make_preserve_problem(3, 4, &grid);
     let mut options = base_options(1);
@@ -1213,7 +1213,7 @@ fn t52_regularize_prior_rejected_in_preserve() {
 // ===========================================================================
 
 #[test]
-fn t52_regularize_p_below_m_boundary() {
+fn regularize_p_below_m_boundary() {
     let grid = bass_grid();
     let gt = gt_matrix(5, 0.2);
     let problem = make_problem(5, 3, &grid, &gt);
@@ -1236,7 +1236,7 @@ fn t52_regularize_p_below_m_boundary() {
 }
 
 #[test]
-fn t52_regularize_p_equals_m_boundary() {
+fn regularize_p_equals_m_boundary() {
     let grid = bass_grid();
     let gt = gt_matrix(3, 0.2);
     let problem = make_problem(3, 3, &grid, &gt);
@@ -1267,7 +1267,7 @@ fn status_usable(status: &str) -> bool {
 // ===========================================================================
 
 #[test]
-fn t52_regularize_holdout_labels_rejected() {
+fn regularize_holdout_labels_rejected() {
     let grid = bass_grid();
     let gt = gt_matrix(3, 0.2);
     let problem = make_problem(3, 4, &grid, &gt);
@@ -1296,7 +1296,7 @@ fn t52_regularize_holdout_labels_rejected() {
 // ===========================================================================
 
 #[test]
-fn t52_regularize_preserve_baseline() {
+fn regularize_preserve_baseline() {
     let grid = bass_grid();
     let problem = make_preserve_problem(3, 4, &grid);
     let options = base_options(1);
@@ -1337,7 +1337,7 @@ fn t52_regularize_preserve_baseline() {
 // ===========================================================================
 
 #[test]
-fn t52_regularize_from_target_plant_aligns_with_t50() {
+fn regularize_from_target_plant_aligns_with_target_module() {
     let grid = bass_grid();
     let participants = ModalParticipants::p1_4_1_2();
     let baseline = make_baseline(&grid, participants.clone());
@@ -1419,7 +1419,7 @@ fn t52_regularize_from_target_plant_aligns_with_t50() {
 // ===========================================================================
 
 #[test]
-fn t52_regularize_options_rejected() {
+fn regularize_options_rejected() {
     let grid = bass_grid();
     let gt = gt_matrix(3, 0.2);
     let problem = make_problem(3, 4, &grid, &gt);
@@ -1508,7 +1508,7 @@ fn t52_regularize_options_rejected() {
 // ===========================================================================
 
 #[test]
-fn t52_regularize_deterministic_hashes() {
+fn regularize_deterministic_hashes() {
     let grid = bass_grid();
     let gt = gt_matrix(3, 0.2);
     let problem = make_problem(3, 4, &grid, &gt);
@@ -1547,7 +1547,7 @@ fn t52_regularize_deterministic_hashes() {
 }
 
 #[test]
-fn t52_regularize_evidence_json_contract() {
+fn regularize_evidence_json_contract() {
     let grid = bass_grid();
     let gt = gt_matrix(3, 0.2);
     let problem = make_problem(3, 4, &grid, &gt);
@@ -1580,7 +1580,7 @@ fn t52_regularize_evidence_json_contract() {
 }
 
 #[test]
-fn t52_regularize_zero_plant_degenerate() {
+fn regularize_zero_plant_degenerate() {
     let grid = bass_grid();
     let gt = gt_matrix(3, 0.2);
     let problem = make_problem_with_scale(3, 4, &grid, &gt, 0.0);
@@ -1603,7 +1603,7 @@ fn t52_regularize_zero_plant_degenerate() {
 // ===========================================================================
 
 #[test]
-fn t52_regularize_static_guards() {
+fn regularize_static_guards() {
     let source = khaen_modal_design::regularize::regularize_source_text_for_guards();
     for required in [
         "khaen-modal-regularize/v1",
@@ -1664,7 +1664,7 @@ fn t52_regularize_static_guards() {
 }
 
 #[test]
-fn t52_regularize_error_codes_stable() {
+fn regularize_error_codes_stable() {
     let codes: Vec<&'static str> = RegularizeErrorKind::ALL
         .iter()
         .map(|kind| kind.code())
@@ -1731,7 +1731,7 @@ fn json_bool(value: bool) -> &'static str {
 }
 
 #[test]
-fn t52_regularize_known_fixture_dump() {
+fn regularize_known_fixture_dump() {
     let grid = bass_grid();
     let gt = gt_matrix(3, 0.2);
     let problem = make_problem(3, 4, &grid, &gt);
@@ -2036,7 +2036,7 @@ fn t52_regularize_known_fixture_dump() {
 // ===========================================================================
 
 #[test]
-fn t52_regularize_cv_tie_break_selects_simpler_candidate_first() {
+fn regularize_cv_tie_break_selects_simpler_candidate_first() {
     let grid = bass_grid();
     // 构造：GT 近对角 + 1e-12 级相邻 off-diagonal。full 白名单可精确拟合（CV 残差落在数值底），
     // diag_only 因缺相邻路径略差数 dB；selection_tolerance_db=6 dB 让二者落入同一容差带。
@@ -2101,7 +2101,7 @@ fn t52_regularize_cv_tie_break_selects_simpler_candidate_first() {
 // ===========================================================================
 
 #[test]
-fn t52_regularize_underdetermined_taps_fallback_not_deliverable() {
+fn regularize_underdetermined_taps_fallback_not_deliverable() {
     let grid = bass_grid();
     let gt = gt_matrix(5, 0.2);
     // T6 正式 P=6 > M=5，默认 taps=256（T51 DEFAULT_TAPS）。full 每 input 5*256=1280 未知量，

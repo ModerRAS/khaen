@@ -580,7 +580,7 @@ fn reference_analysis(spec: &Spec) -> SourceAnalysis {
 // ===========================================================================
 
 #[test]
-fn t49_timebase_known_fixture_137_25_delay_ppm_polarity() {
+fn timebase_known_fixture_137_25_delay_ppm_polarity() {
     let spec = Spec::known();
     let session = make_session(&spec);
     let position = make_position(&spec);
@@ -807,7 +807,7 @@ fn t49_timebase_known_fixture_137_25_delay_ppm_polarity() {
 // ===========================================================================
 
 #[test]
-fn t49_timebase_fractional_delay_linearity_and_sign() {
+fn timebase_fractional_delay_linearity_and_sign() {
     for delay in [0.0_f64, 137.0, 411.0, KNOWN_DELAY] {
         let mut spec = Spec::known();
         spec.delay = delay;
@@ -858,7 +858,7 @@ fn t49_timebase_fractional_delay_linearity_and_sign() {
 // ===========================================================================
 
 #[test]
-fn t49_timebase_absolute_basis_never_double_dephases() {
+fn timebase_absolute_basis_never_double_dephases() {
     // (a) 标签 absolute + 数据不含延迟：模块必须不扣（扣了就是双去相位）。
     //     声明 D0=120 仍不得扣：absolute 基准下 D0 只作 provenance。
     let mut spec = Spec::known();
@@ -987,7 +987,7 @@ fn t49_timebase_absolute_basis_never_double_dephases() {
 // ===========================================================================
 
 #[test]
-fn t49_timebase_rejects_unknown_phase_ref() {
+fn timebase_rejects_unknown_phase_ref() {
     let mut spec = Spec::known();
     spec.basis = BasisKind::Unknown;
     let session = make_session(&spec);
@@ -1006,7 +1006,7 @@ fn t49_timebase_rejects_unknown_phase_ref() {
 }
 
 #[test]
-fn t49_timebase_rejects_delay_removed_without_declared_delay() {
+fn timebase_rejects_delay_removed_without_declared_delay() {
     assert_eq!(
         PhaseBasis::parse(BasisKind::DelayRemoved.text()).expect("parse"),
         PhaseBasis::DelayRemoved
@@ -1036,7 +1036,7 @@ fn t49_timebase_rejects_delay_removed_without_declared_delay() {
 // ===========================================================================
 
 #[test]
-fn t49_timebase_rejects_inconsistent_declared_clock_across_slots() {
+fn timebase_rejects_inconsistent_declared_clock_across_slots() {
     let mut spec = Spec::known();
     spec.ppm = 0.0;
     spec.declared_ppm = 50.0;
@@ -1054,7 +1054,7 @@ fn t49_timebase_rejects_inconsistent_declared_clock_across_slots() {
 }
 
 #[test]
-fn t49_timebase_rejects_declared_clock_conflict() {
+fn timebase_rejects_declared_clock_conflict() {
     let mut spec = Spec::known();
     spec.declared_ppm = -3.0;
     spec.declared_sigma = 2.0; // |-3| <= 2*2 -> 不显著，correction=none 合法
@@ -1068,7 +1068,7 @@ fn t49_timebase_rejects_declared_clock_conflict() {
 }
 
 #[test]
-fn t49_timebase_rejects_onset_vs_grid_clock_conflict() {
+fn timebase_rejects_onset_vs_grid_clock_conflict() {
     let spec = Spec::known();
     let session = make_session(&spec);
     let mut position = make_position(&spec);
@@ -1084,7 +1084,7 @@ fn t49_timebase_rejects_onset_vs_grid_clock_conflict() {
 }
 
 #[test]
-fn t49_timebase_rejects_repeat_interval_clock_conflict() {
+fn timebase_rejects_repeat_interval_clock_conflict() {
     let spec = Spec::known();
     let session = make_session(&spec);
     let mut position = make_position(&spec);
@@ -1097,7 +1097,7 @@ fn t49_timebase_rejects_repeat_interval_clock_conflict() {
 }
 
 #[test]
-fn t49_timebase_rejects_significant_drift_without_correction() {
+fn timebase_rejects_significant_drift_without_correction() {
     let mut spec = Spec::known();
     spec.declared_ppm = 50.0;
     spec.declared_sigma = 1.0;
@@ -1112,7 +1112,7 @@ fn t49_timebase_rejects_significant_drift_without_correction() {
 }
 
 #[test]
-fn t49_timebase_resample_clears_residual_ppm() {
+fn timebase_resample_clears_residual_ppm() {
     let mut spec = Spec::known();
     // 声明 phys 漂移 50 ppm 且已校正 -> 记录坐标不应再漂移。
     spec.ppm = 0.0;
@@ -1140,7 +1140,7 @@ fn t49_timebase_resample_clears_residual_ppm() {
 }
 
 #[test]
-fn t49_timebase_rejects_residual_ppm_after_resample() {
+fn timebase_rejects_residual_ppm_after_resample() {
     let mut spec = Spec::known();
     spec.ppm = 30.0; // 坐标里仍残留 30 ppm，但声明已 resample -> 拒
     spec.declared_ppm = 50.0;
@@ -1156,7 +1156,7 @@ fn t49_timebase_rejects_residual_ppm_after_resample() {
 }
 
 #[test]
-fn t49_timebase_declared_only_clock_warns() {
+fn timebase_declared_only_clock_warns() {
     let mut spec = Spec::known();
     spec.repeats = 1; // 单遍 -> 无 repeat 估计
     let session = make_session(&spec);
@@ -1187,7 +1187,7 @@ fn t49_timebase_declared_only_clock_warns() {
 // ===========================================================================
 
 #[test]
-fn t49_timebase_rejects_delay_origin_inconsistency() {
+fn timebase_rejects_delay_origin_inconsistency() {
     let spec = Spec::known();
     let session = make_session(&spec);
     let mut position = make_position(&spec);
@@ -1205,7 +1205,7 @@ fn t49_timebase_rejects_delay_origin_inconsistency() {
 }
 
 #[test]
-fn t49_timebase_rejects_unknown_polarity() {
+fn timebase_rejects_unknown_polarity() {
     let mut spec = Spec::known();
     spec.polarity = 0;
     let session = make_session(&spec);
@@ -1222,7 +1222,7 @@ fn t49_timebase_rejects_unknown_polarity() {
 }
 
 #[test]
-fn t49_timebase_rejects_invalid_session_shape() {
+fn timebase_rejects_invalid_session_shape() {
     let spec = Spec::known();
     let session = make_session(&spec);
     let position = make_position(&spec);
@@ -1243,7 +1243,7 @@ fn t49_timebase_rejects_invalid_session_shape() {
 }
 
 #[test]
-fn t49_timebase_delay_split_semantics() {
+fn timebase_delay_split_semantics() {
     let split = DelaySplit::new(KNOWN_DELAY).expect("split");
     assert_eq!(split.coarse_samples, 137);
     assert_close(split.frac_samples, 0.25, 1.0e-12, "frac");
@@ -1258,7 +1258,7 @@ fn t49_timebase_delay_split_semantics() {
 // ===========================================================================
 
 #[test]
-fn t49_timebase_reference_channel_and_relative_phase() {
+fn timebase_reference_channel_and_relative_phase() {
     let mut spec = Spec::known();
     spec.reference = true;
     spec.d0 = 120; // 非零公共 D0：reference 与 participant 都只扣这一个值。
@@ -1351,7 +1351,7 @@ fn t49_timebase_reference_channel_and_relative_phase() {
 }
 
 #[test]
-fn t49_timebase_reference_rejections() {
+fn timebase_reference_rejections() {
     let mut spec = Spec::known();
     spec.reference = true;
     let session = make_session(&spec);
@@ -1421,7 +1421,7 @@ fn t49_timebase_reference_rejections() {
 // ===========================================================================
 
 #[test]
-fn t49_timebase_common_d0_nonzero_137_25_no_double_subtraction() {
+fn timebase_common_d0_nonzero_137_25_no_double_subtraction() {
     // 同一输入（measured delay = 137.25）在 D0=0 与 D0=120 下：只扣 D0 一次，
     // residual = measured − D0；绝不把 measured delay 再扣一次（双扣）。
     let spec = Spec::known();
@@ -1525,7 +1525,7 @@ fn wrap_deg(deg: f64) -> f64 {
 }
 
 #[test]
-fn t49_timebase_common_d0_declaration_bounds() {
+fn timebase_common_d0_declaration_bounds() {
     assert_eq!(CommonD0::zero().samples(), 0);
     assert_eq!(CommonD0::default().samples(), 0);
     assert_eq!(CommonD0::new(120).expect("ok").as_f64(), 120.0);
@@ -1566,7 +1566,7 @@ fn t49_timebase_common_d0_declaration_bounds() {
 }
 
 #[test]
-fn t49_timebase_rejects_inconsistent_delay_fields() {
+fn timebase_rejects_inconsistent_delay_fields() {
     let spec = Spec::known();
     let session = make_session(&spec);
 
@@ -1628,7 +1628,7 @@ fn t49_timebase_rejects_inconsistent_delay_fields() {
 // ===========================================================================
 
 #[test]
-fn t49_timebase_slot_diagnostics_warn_without_failing() {
+fn timebase_slot_diagnostics_warn_without_failing() {
     // slot 间隔 = 单遍间隔 -> 相邻 slot 的 repeat 窗重叠且 slot 间隔 != 顺序预期。
     let mut spec = Spec::known();
     spec.slot_interval_frames = Some((SWEEP_SECONDS + GAP_SECONDS) * FS as f64);
@@ -1662,7 +1662,7 @@ fn t49_timebase_slot_diagnostics_warn_without_failing() {
 // ===========================================================================
 
 #[test]
-fn t49_timebase_bundle_common_basis_and_participants() {
+fn timebase_bundle_common_basis_and_participants() {
     let spec_a = Spec::known();
     let mut spec_b = Spec::known();
     spec_b.ppm = -3.0;
@@ -1736,7 +1736,7 @@ fn t49_timebase_bundle_common_basis_and_participants() {
 }
 
 #[test]
-fn t49_timebase_rejects_slot_order_violations() {
+fn timebase_rejects_slot_order_violations() {
     let spec = Spec::known();
     let session = make_session(&spec);
 
@@ -1776,7 +1776,7 @@ fn t49_timebase_rejects_slot_order_violations() {
 // ===========================================================================
 
 #[test]
-fn t49_timebase_known_fixture_json_evidence() {
+fn timebase_known_fixture_json_evidence() {
     let spec = Spec::known();
     let session = make_session(&spec);
     let position = make_position(&spec);
@@ -1849,7 +1849,7 @@ fn t49_timebase_known_fixture_json_evidence() {
 }
 
 #[test]
-fn t49_timebase_static_guards_no_io_and_single_dephase_site() {
+fn timebase_static_guards_no_io_and_single_dephase_site() {
     let source = khaen_modal_design::timebase::timebase_source_text_for_guards();
     for forbidden in [
         "std::fs",
@@ -2119,7 +2119,7 @@ fn materialize_bundle(
 }
 
 #[test]
-fn t49_timebase_end_to_end_ingest_bundle() {
+fn timebase_end_to_end_ingest_bundle() {
     let spec = Spec::known();
     let session = make_session(&spec);
     let mut spec_b = Spec::known();

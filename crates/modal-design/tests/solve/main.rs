@@ -443,7 +443,7 @@ fn assert_close(actual: f64, expected: f64, tolerance: f64, context: &str) {
 // ===========================================================================
 
 #[test]
-fn t51_solve_adapter_preserve_identity_baseline() {
+fn solve_adapter_preserve_identity_baseline() {
     let grid = grid();
     let participants = ModalParticipants::p1_4_1_2();
     let baseline = make_baseline(&grid, participants.clone());
@@ -500,7 +500,7 @@ fn t51_solve_adapter_preserve_identity_baseline() {
 }
 
 #[test]
-fn t51_solve_adapter_preserve_rejects_nonzero_delay() {
+fn solve_adapter_preserve_rejects_nonzero_delay() {
     let grid = grid();
     let participants = ModalParticipants::p1_4_1_2();
     let baseline = make_baseline(&grid, participants.clone());
@@ -535,7 +535,7 @@ fn t51_solve_adapter_preserve_rejects_nonzero_delay() {
 // ===========================================================================
 
 #[test]
-fn t51_solve_adapter_reduced_exact_recoverable_full_rank() {
+fn solve_adapter_reduced_exact_recoverable_full_rank() {
     let grid = grid();
     let participants = ModalParticipants::p1_4_1_2();
     let baseline = make_baseline(&grid, participants.clone());
@@ -612,7 +612,7 @@ fn t51_solve_adapter_reduced_exact_recoverable_full_rank() {
 }
 
 #[test]
-fn t51_solve_adapter_reduced_position_deficit_underdetermined() {
+fn solve_adapter_reduced_position_deficit_underdetermined() {
     let grid = grid();
     let participants = ModalParticipants::p1_4_1_2();
     let baseline = make_baseline(&grid, participants.clone());
@@ -677,7 +677,7 @@ fn f1_problem() -> SolveProblem {
 }
 
 #[test]
-fn t51_solve_custom_full_rank_recovers_known_operator() {
+fn solve_custom_full_rank_recovers_known_operator() {
     let problem = f1_problem();
     let outcome = solve(&problem, &options(4)).unwrap();
     assert_eq!(outcome.report.status, SolveStatus::Converged);
@@ -781,7 +781,7 @@ fn t51_solve_custom_full_rank_recovers_known_operator() {
 }
 
 #[test]
-fn t51_solve_custom_delay_aligned_operator() {
+fn solve_custom_delay_aligned_operator() {
     let grid = f1_grid();
     let matrix = F1_MATRIX;
     let delays = F1_DELAYS;
@@ -851,7 +851,7 @@ fn t51_solve_custom_delay_aligned_operator() {
 // ===========================================================================
 
 #[test]
-fn t51_solve_non_converged_reports_iterations() {
+fn solve_non_converged_reports_iterations() {
     let grid = octave_grid(20.0, 400.0);
     let m = 2usize;
     let problem = custom_problem(
@@ -894,7 +894,7 @@ fn t51_solve_non_converged_reports_iterations() {
 }
 
 #[test]
-fn t51_solve_resource_bound_reports_without_solution() {
+fn solve_resource_bound_reports_without_solution() {
     let problem = f1_problem();
     // 未知量超界。
     let mut too_many = options(4);
@@ -933,7 +933,7 @@ fn t51_solve_resource_bound_reports_without_solution() {
 // ===========================================================================
 
 #[test]
-fn t51_solve_options_rejections() {
+fn solve_options_rejections() {
     let problem = f1_problem();
     let base = options(4);
 
@@ -1125,7 +1125,7 @@ fn t51_solve_options_rejections() {
 }
 
 #[test]
-fn t51_solve_problem_rejections() {
+fn solve_problem_rejections() {
     let base = f1_problem();
     // 空 roles。
     let mut empty_roles = base.clone();
@@ -1215,7 +1215,7 @@ fn t51_solve_problem_rejections() {
 // ===========================================================================
 
 #[test]
-fn t51_solve_path_mask_whitelist_zero_offdiag() {
+fn solve_path_mask_whitelist_zero_offdiag() {
     let grid = grid();
     let participants = ModalParticipants::p1_4_1_2();
     let baseline = make_baseline(&grid, participants.clone());
@@ -1265,7 +1265,7 @@ fn t51_solve_path_mask_whitelist_zero_offdiag() {
 }
 
 #[test]
-fn t51_solve_ridge_biases_and_reports() {
+fn solve_ridge_biases_and_reports() {
     let problem = f1_problem();
     let plain = solve(&problem, &options(4)).unwrap();
     let plain_solution = plain.solution.unwrap();
@@ -1296,7 +1296,7 @@ fn t51_solve_ridge_biases_and_reports() {
 }
 
 #[test]
-fn t51_solve_deterministic_hash_and_options() {
+fn solve_deterministic_hash_and_options() {
     let problem = f1_problem();
     let first = solve(&problem, &options(4)).unwrap();
     let second = solve(&problem, &options(4)).unwrap();
@@ -1323,7 +1323,7 @@ fn t51_solve_deterministic_hash_and_options() {
 }
 
 #[test]
-fn t51_solve_coeff_layout_and_f32() {
+fn solve_coeff_layout_and_f32() {
     // 宽带良态夹具（1-8 kHz，2 taps）：频域基条件数小，最小范数解即稀疏已知解，
     // 可独立核对 kernel 布局 g[out][in][tap] 与 f32 降位（而不是只核对频响）。
     let grid = octave_grid(1_000.0, 8_000.0);
@@ -1397,7 +1397,7 @@ fn t51_solve_coeff_layout_and_f32() {
 // ===========================================================================
 
 #[test]
-fn t51_solve_evidence_json_honest() {
+fn solve_evidence_json_honest() {
     let grid = grid();
     let participants = ModalParticipants::p1_4_1_2();
     let baseline = make_baseline(&grid, participants.clone());
@@ -1436,7 +1436,7 @@ fn t51_solve_evidence_json_honest() {
 }
 
 #[test]
-fn t51_solve_static_guard_no_io_and_claim() {
+fn solve_static_guard_no_io_and_claim() {
     let source = khaen_modal_design::solve::solve_source_text_for_guards();
     for forbidden in [
         "std::fs",
@@ -1489,7 +1489,7 @@ fn t51_solve_static_guard_no_io_and_claim() {
 }
 
 #[test]
-fn t51_solve_error_codes_stable() {
+fn solve_error_codes_stable() {
     let codes: Vec<&'static str> = SolveErrorKind::ALL.iter().map(|kind| kind.code()).collect();
     assert_eq!(codes.len(), 11);
     let unique: std::collections::BTreeSet<&str> = codes.iter().copied().collect();
@@ -1516,7 +1516,7 @@ fn t51_solve_error_codes_stable() {
 // ===========================================================================
 
 #[test]
-fn t51_solve_adapter_reduced_target_delay_matches_baseline_delay() {
+fn solve_adapter_reduced_target_delay_matches_baseline_delay() {
     // 宽带夹具（2-8 kHz、8 taps）：FIR 延迟基条件数小，可独立核对"声明 target delay 由
     // G 基线 delta_D 承担"，同时避免窄带多 tap 的近似稀疏问题。
     let grid = octave_grid(2_000.0, 8_000.0);
@@ -1611,7 +1611,7 @@ fn t51_solve_adapter_reduced_target_delay_matches_baseline_delay() {
 }
 
 #[test]
-fn t51_solve_zero_rhs_is_identity_and_still_reports() {
+fn solve_zero_rhs_is_identity_and_still_reports() {
     let grid = vec![40.0, 80.0, 125.0, 200.0, 260.0];
     let m = 2usize;
     let gains = [[1.0, 0.3], [0.4, 1.2]];
@@ -1636,7 +1636,7 @@ fn t51_solve_zero_rhs_is_identity_and_still_reports() {
 }
 
 #[test]
-fn t51_solve_stereo_strict_profile() {
+fn solve_stereo_strict_profile() {
     let grid = grid();
     let participants = ModalParticipants::stereo_strict();
     let baseline = make_baseline(&grid, participants.clone());
@@ -1670,7 +1670,7 @@ fn t51_solve_stereo_strict_profile() {
 }
 
 #[test]
-fn t51_solve_adapter_requires_matching_baseline() {
+fn solve_adapter_requires_matching_baseline() {
     let grid = grid();
     let participants = ModalParticipants::p1_4_1_2();
     let baseline_a = make_baseline(&grid, participants.clone());
@@ -1728,7 +1728,7 @@ fn t51_solve_adapter_requires_matching_baseline() {
 // ===========================================================================
 
 #[test]
-fn t51_solve_constants_and_shapes() {
+fn solve_constants_and_shapes() {
     assert_eq!(MAX_SOLVE_TAPS, 4096);
     assert_eq!(SolveProblem::SCHEMA, "khaen-modal-solve/v1");
     let problem = f1_problem();

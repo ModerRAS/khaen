@@ -586,7 +586,7 @@ impl<'a> JsonSyntax<'a> {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_fixture_smoke() {
+fn holdout_fixture_smoke() {
     let grid = bass_grid();
     let participants = ModalParticipants::p1_4_1_2();
     let baseline = make_baseline(&grid, participants.clone(), "t53-baseline", b"t53-fixture");
@@ -694,7 +694,7 @@ fn point_by_role<'a>(
 // ===========================================================================
 
 #[test]
-fn t53_holdout_gates_are_fixed_and_predeclared() {
+fn holdout_gates_are_fixed_and_predeclared() {
     assert_eq!(DECLARED_GATES.improvement_gate_db, 3.0);
     assert_eq!(IMPROVEMENT_GATE_DB, 3.0);
     assert_eq!(DECLARED_GATES.t20_reduction_gate_ratio, 0.85);
@@ -727,7 +727,7 @@ fn t53_holdout_gates_are_fixed_and_predeclared() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_predicted_pass_with_independent_holdout() {
+fn holdout_predicted_pass_with_independent_holdout() {
     let fixture = pass_fixture();
     let repeats = make_repeats(
         &fixture.participants,
@@ -838,7 +838,7 @@ fn t53_holdout_predicted_pass_with_independent_holdout() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_identity_negative_control_fails() {
+fn holdout_identity_negative_control_fails() {
     let fixture = pass_fixture();
     let roles: Vec<String> = fixture
         .participants
@@ -881,7 +881,7 @@ fn t53_holdout_identity_negative_control_fails() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_worst_point_reported() {
+fn holdout_worst_point_reported() {
     let fixture = pass_fixture();
     let bad_rows: [[f64; 5]; 3] = [HOLDOUT_ROWS[0], HOLDOUT_ROWS[1], [2.4, 3.0, 1.8, 3.0, 1.8]];
     let holdout_plant = make_holdout_plant(
@@ -932,7 +932,7 @@ fn t53_holdout_worst_point_reported() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_near_zero_na_rule() {
+fn holdout_near_zero_na_rule() {
     let fixture = pass_fixture();
     // holdout 测点的 H_i 恰等于目标 D_i ⇒ G=I 基线误差为 0 ⇒ 全部 N/A。
     let mut target_magnitudes = [0.0f64; 5];
@@ -985,7 +985,7 @@ fn t53_holdout_near_zero_na_rule() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_tuning_pollution_fails() {
+fn holdout_tuning_pollution_fails() {
     let fixture = pass_fixture();
     let repeats = make_repeats(
         &fixture.participants,
@@ -1027,7 +1027,7 @@ fn t53_holdout_tuning_pollution_fails() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_seal_not_provable_incomplete() {
+fn holdout_seal_not_provable_incomplete() {
     let fixture = pass_fixture();
     let repeats = make_repeats(
         &fixture.participants,
@@ -1064,7 +1064,7 @@ fn t53_holdout_seal_not_provable_incomplete() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_hash_mismatch_fails() {
+fn holdout_hash_mismatch_fails() {
     let fixture = pass_fixture();
     let repeats = make_repeats(
         &fixture.participants,
@@ -1101,7 +1101,7 @@ fn t53_holdout_hash_mismatch_fails() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_missing_noise_incomplete() {
+fn holdout_missing_noise_incomplete() {
     let fixture = pass_fixture();
     let irs = make_band_ir(&HOLDOUT_LABELS, 0.40, 0.32, SECONDS_IR);
     let request = full_request(&fixture.design_plant, Vec::new(), irs);
@@ -1130,7 +1130,7 @@ fn t53_holdout_missing_noise_incomplete() {
 }
 
 #[test]
-fn t53_holdout_missing_ir_incomplete() {
+fn holdout_missing_ir_incomplete() {
     let fixture = pass_fixture();
     let repeats = make_repeats(
         &fixture.participants,
@@ -1154,7 +1154,7 @@ fn t53_holdout_missing_ir_incomplete() {
 }
 
 #[test]
-fn t53_holdout_both_missing_not_run() {
+fn holdout_both_missing_not_run() {
     let fixture = pass_fixture();
     let request = full_request(&fixture.design_plant, Vec::new(), Vec::new());
     let report = validate_holdout(
@@ -1176,7 +1176,7 @@ fn t53_holdout_both_missing_not_run() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_sigma_definition_and_monotonic() {
+fn holdout_sigma_definition_and_monotonic() {
     let fixture = pass_fixture();
     let irs = make_band_ir(&HOLDOUT_LABELS, 0.40, 0.32, SECONDS_IR);
     let run = |delta: f64| -> khaen_modal_design::validate::HoldoutReport {
@@ -1218,7 +1218,7 @@ fn t53_holdout_sigma_definition_and_monotonic() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_too_few_positions_incomplete() {
+fn holdout_too_few_positions_incomplete() {
     let fixture = pass_fixture();
     let rows = [HOLDOUT_ROWS[0], HOLDOUT_ROWS[1]];
     let holdout_plant = make_holdout_plant(
@@ -1258,7 +1258,7 @@ fn t53_holdout_too_few_positions_incomplete() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_preserve_target_incomplete() {
+fn holdout_preserve_target_incomplete() {
     let fixture = pass_fixture();
     let preserve_target = build_target(&fixture.baseline, &fixture.design_plant, preserve_decay());
     let repeat_plant = make_design_plant(&fixture.baseline, &fixture.participants, &fixture.grid);
@@ -1300,7 +1300,7 @@ fn t53_holdout_preserve_target_incomplete() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_t20_window_accuracy() {
+fn holdout_t20_window_accuracy() {
     let ir = exponential_decay(0.40, SECONDS_IR);
     let fit = estimate_t20_window(&ir, FS, 63.0).unwrap();
     assert!(fit.valid, "window must be valid, reasons {:?}", fit.reasons);
@@ -1322,7 +1322,7 @@ fn t53_holdout_t20_window_accuracy() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_t20_window_short_record() {
+fn holdout_t20_window_short_record() {
     // 截断到 0.1 s 的 0.4 s 指数衰减：ECDC 尾部还没到噪声底、采集时长不足 V2；
     // 这样的窗口必须 N/A，不得把截断斜率当有效 T20。
     let short = exponential_decay(0.40, 0.10);
@@ -1355,7 +1355,7 @@ fn t53_holdout_t20_window_short_record() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_t20_window_noise_floor() {
+fn holdout_t20_window_noise_floor() {
     let mut noisy = exponential_decay(0.40, SECONDS_IR);
     let sigma = 4.4e-3;
     for (index, sample) in noisy.iter_mut().enumerate() {
@@ -1381,7 +1381,7 @@ fn t53_holdout_t20_window_noise_floor() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_t20_window_out_of_range() {
+fn holdout_t20_window_out_of_range() {
     let slow = exponential_decay(3.0, 2.5);
     let fit = estimate_t20_window(&slow, FS, 63.0).unwrap();
     assert!(!fit.valid, "T20=3 s must be invalid: {:?}", fit.reasons);
@@ -1398,7 +1398,7 @@ fn t53_holdout_t20_window_out_of_range() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_t20_gate_fail() {
+fn holdout_t20_gate_fail() {
     let fixture = pass_fixture();
     let repeats = make_repeats(
         &fixture.participants,
@@ -1432,7 +1432,7 @@ fn t53_holdout_t20_gate_fail() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_t20_incomplete_positions() {
+fn holdout_t20_incomplete_positions() {
     let fixture = pass_fixture();
     let repeats = make_repeats(
         &fixture.participants,
@@ -1463,7 +1463,7 @@ fn t53_holdout_t20_incomplete_positions() {
 }
 
 #[test]
-fn t53_holdout_t20_snr_below_min_incomplete() {
+fn holdout_t20_snr_below_min_incomplete() {
     let fixture = pass_fixture();
     let repeats = make_repeats(
         &fixture.participants,
@@ -1504,7 +1504,7 @@ fn t53_holdout_t20_snr_below_min_incomplete() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_band_filter() {
+fn holdout_band_filter() {
     let tone = |freq_hz: f64| -> Vec<f64> {
         (0..FS as usize / 2)
             .map(|index| (2.0 * std::f64::consts::PI * freq_hz * index as f64 / FS as f64).sin())
@@ -1552,7 +1552,7 @@ fn expect_error_with_code(
 }
 
 #[test]
-fn t53_holdout_plant_binding_errors() {
+fn holdout_plant_binding_errors() {
     let fixture = pass_fixture();
     let request = full_request(&fixture.design_plant, Vec::new(), Vec::new());
     // design plant 不是构建 target 的那一份 ⇒ E_VAL_BASELINE。
@@ -1612,7 +1612,7 @@ fn t53_holdout_plant_binding_errors() {
 }
 
 #[test]
-fn t53_holdout_bad_request_inputs() {
+fn holdout_bad_request_inputs() {
     let fixture = pass_fixture();
     let good_repeats = make_repeats(
         &fixture.participants,
@@ -1694,7 +1694,7 @@ fn t53_holdout_bad_request_inputs() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_hash_deterministic_and_json_contract() {
+fn holdout_hash_deterministic_and_json_contract() {
     let fixture = pass_fixture();
     let build = |delta: f64| {
         let repeats = make_repeats(&fixture.participants, &fixture.grid, &HOLDOUT_LABELS, delta);
@@ -1747,7 +1747,7 @@ fn t53_holdout_hash_deterministic_and_json_contract() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_static_guards() {
+fn holdout_static_guards() {
     let source = khaen_modal_design::validate::validate_source_text_for_guards();
     assert!(source.contains("pub fn validate_holdout"));
     assert!(source.contains("DECLARED_GATES"));
@@ -1779,7 +1779,7 @@ fn t53_holdout_static_guards() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_known_fixture_dump() {
+fn holdout_known_fixture_dump() {
     let fixture = pass_fixture();
     let repeats = make_repeats(
         &fixture.participants,
@@ -1912,7 +1912,7 @@ fn t53_holdout_known_fixture_dump() {
 // ===========================================================================
 
 #[test]
-fn t53_validate_holdout_manifest_contract() {
+fn validate_holdout_manifest_contract() {
     let fixture = pass_fixture();
     let repeats = make_repeats(
         &fixture.participants,
@@ -1971,7 +1971,7 @@ fn t53_validate_holdout_manifest_contract() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_i_raw_report_cap_truncation() {
+fn holdout_i_raw_report_cap_truncation() {
     let fixture = pass_fixture();
     let irs = make_band_ir(&HOLDOUT_LABELS, 0.40, 0.32, SECONDS_IR);
     let run = |delta: f64| -> khaen_modal_design::validate::HoldoutReport {
@@ -2027,7 +2027,7 @@ fn t53_holdout_i_raw_report_cap_truncation() {
 // ===========================================================================
 
 #[test]
-fn t53_holdout_t20_band_incomplete_without_valid_windows() {
+fn holdout_t20_band_incomplete_without_valid_windows() {
     let fixture = pass_fixture();
     let repeats = make_repeats(
         &fixture.participants,

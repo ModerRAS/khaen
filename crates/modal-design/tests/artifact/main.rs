@@ -788,7 +788,7 @@ impl<'a> JsonSyntax<'a> {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_fixture_smoke() {
+fn artifact_fixture_smoke() {
     let fx = fixture();
     assert_eq!(fx.target.m(), 5);
     assert_eq!(fx.target.sample_rate_hz(), FS);
@@ -812,7 +812,7 @@ fn t54_artifact_fixture_smoke() {
 }
 
 #[test]
-fn t54_artifact_ready_manifest_contract() {
+fn artifact_ready_manifest_contract() {
     let fx = fixture();
     let bundle = regularized_artifact(&fx);
     assert_eq!(bundle.schema, ARTIFACT_SCHEMA);
@@ -871,7 +871,7 @@ fn t54_artifact_ready_manifest_contract() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_wav_per_path_roundtrip() {
+fn artifact_wav_per_path_roundtrip() {
     let fx = fixture();
     let bundle = regularized_artifact(&fx);
     let solution = fx
@@ -935,7 +935,7 @@ fn t54_artifact_wav_per_path_roundtrip() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_fs_precision_and_quantization() {
+fn artifact_fs_precision_and_quantization() {
     let fx = fixture();
     let bundle = regularized_artifact(&fx);
     let solution = fx.regularize.solution.as_ref().expect("solution");
@@ -983,7 +983,7 @@ fn t54_artifact_fs_precision_and_quantization() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_role_hash_and_overlay_dac() {
+fn artifact_role_hash_and_overlay_dac() {
     let fx = fixture();
     let bundle = regularized_artifact(&fx);
     assert_eq!(bundle.scope.participants.len(), 5);
@@ -1033,7 +1033,7 @@ fn t54_artifact_role_hash_and_overlay_dac() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_manifest_required_bindings() {
+fn artifact_manifest_required_bindings() {
     let fx = fixture();
     let bundle = regularized_artifact(&fx);
     let solution = fx.regularize.solution.as_ref().expect("solution");
@@ -1120,7 +1120,7 @@ fn t54_artifact_manifest_required_bindings() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_deterministic_bytes() {
+fn artifact_deterministic_bytes() {
     let fx = fixture();
     let first = regularized_artifact(&fx);
     let second = regularized_artifact(&fx);
@@ -1148,7 +1148,7 @@ fn t54_artifact_deterministic_bytes() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_created_unix_not_hashed() {
+fn artifact_created_unix_not_hashed() {
     let fx = fixture();
     let base = ArtifactInput::new(
         &fx.target,
@@ -1196,7 +1196,7 @@ fn t54_artifact_created_unix_not_hashed() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_solve_and_regularized_variants() {
+fn artifact_solve_and_regularized_variants() {
     let fx = fixture();
     let solved = solved_artifact(&fx);
     let solve_solution = fx.solve.solution.as_ref().expect("solve solution");
@@ -1255,7 +1255,7 @@ fn t54_artifact_solve_and_regularized_variants() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_incomplete_missing_post_and_holdout() {
+fn artifact_incomplete_missing_post_and_holdout() {
     let fx = fixture();
     let input = input_without_post_holdout(&fx);
     let bundle = build_artifact(&input).expect("incomplete artifact must still build");
@@ -1280,7 +1280,7 @@ fn t54_artifact_incomplete_missing_post_and_holdout() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_incomplete_missing_solution() {
+fn artifact_incomplete_missing_solution() {
     let mut fx = fixture();
     fx.solve.solution = None;
     let bundle = solved_artifact(&fx);
@@ -1296,7 +1296,7 @@ fn t54_artifact_incomplete_missing_solution() {
 }
 
 #[test]
-fn t54_artifact_incomplete_not_deliverable() {
+fn artifact_incomplete_not_deliverable() {
     let mut fx = fixture();
     fx.solve.report.status = SolveStatus::NonConverged;
     let bundle = solved_artifact(&fx);
@@ -1313,7 +1313,7 @@ fn t54_artifact_incomplete_not_deliverable() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_incomplete_missing_provenance() {
+fn artifact_incomplete_missing_provenance() {
     let fx = fixture();
     let bare = ArtifactProvenance::new(sha256_hex(b"t54-profile-binding"), None, None);
     let input = ArtifactInput::new(
@@ -1346,7 +1346,7 @@ fn t54_artifact_incomplete_missing_provenance() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_holdout_verdict_codes() {
+fn artifact_holdout_verdict_codes() {
     let fx = fixture();
     let mut failed = fx.holdout.clone();
     failed.verdict = HoldoutVerdict::PredictedFail;
@@ -1385,7 +1385,7 @@ fn t54_artifact_holdout_verdict_codes() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_holdout_binding_mismatch_rejected() {
+fn artifact_holdout_binding_mismatch_rejected() {
     let fx = fixture();
     let mut wrong_target = fx.holdout.clone();
     wrong_target.identity.target_sha256 = "0".repeat(64);
@@ -1418,7 +1418,7 @@ fn t54_artifact_holdout_binding_mismatch_rejected() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_solution_tamper_rejected() {
+fn artifact_solution_tamper_rejected() {
     // f32 coefficient is not the canonical cast of f64 -> hash error.
     let mut fx = fixture();
     fx.solve.solution.as_mut().expect("solution").coeffs_f32[0] += 1.0;
@@ -1503,7 +1503,7 @@ fn t54_artifact_solution_tamper_rejected() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_overlay_mismatch_rejected() {
+fn artifact_overlay_mismatch_rejected() {
     let fx = fixture();
 
     // missing SUB1.
@@ -1602,7 +1602,7 @@ fn t54_artifact_overlay_mismatch_rejected() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_provenance_invalid_rejected() {
+fn artifact_provenance_invalid_rejected() {
     let fx = fixture();
     let bad_profile = ArtifactProvenance::new("bad", None, None);
     let error = build_artifact(&ArtifactInput::new(
@@ -1633,7 +1633,7 @@ fn t54_artifact_provenance_invalid_rejected() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_stale_reasons() {
+fn artifact_stale_reasons() {
     let fx = fixture();
     let bundle = regularized_artifact(&fx);
     let current = bundle.current_binding();
@@ -1757,7 +1757,7 @@ fn t54_artifact_stale_reasons() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_write_to_dir() {
+fn artifact_write_to_dir() {
     let fx = fixture();
     let bundle = regularized_artifact(&fx);
     // R:\Temp may be read-only in this workspace; fall back to the build tree when the system
@@ -1814,7 +1814,7 @@ fn t54_artifact_write_to_dir() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_verify_negative_controls() {
+fn artifact_verify_negative_controls() {
     let fx = fixture();
     let bundle = regularized_artifact(&fx);
     bundle.verify().expect("baseline verify");
@@ -1865,7 +1865,7 @@ fn t54_artifact_verify_negative_controls() {
 // ===========================================================================
 
 #[test]
-fn t54_wav_codec_contract() {
+fn wav_codec_contract() {
     let samples = vec![1.0f32, -0.5, 0.0, 0.25];
     let bytes = encode_wav_f32_mono(48_000, &samples).expect("encode");
     assert_eq!(bytes.len(), 44 + 16);
@@ -1991,7 +1991,7 @@ fn stereo_fixture() -> StereoFixture {
 }
 
 #[test]
-fn t54_artifact_stereo_strict_mask() {
+fn artifact_stereo_strict_mask() {
     let fx = stereo_fixture();
     assert_eq!(fx.target.m(), 2);
     assert!(fx.target.participants().is_stereo_strict());
@@ -2038,7 +2038,7 @@ fn t54_artifact_stereo_strict_mask() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_static_guards() {
+fn artifact_static_guards() {
     let source = include_str!("../../src/artifact.rs");
     for required in [
         "pub fn build_artifact",
@@ -2091,7 +2091,7 @@ fn t54_artifact_static_guards() {
 // ===========================================================================
 
 #[test]
-fn t54_artifact_known_fixture_dump() {
+fn artifact_known_fixture_dump() {
     let fx = fixture();
     let bundle = regularized_artifact(&fx);
     let solved = solved_artifact(&fx);

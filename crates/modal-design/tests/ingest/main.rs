@@ -641,7 +641,7 @@ fn expect_err(root: &Path, kind: IngestErrorKind) -> IngestError {
 // ===========================================================================
 
 #[test]
-fn t48_ingest_reads_valid_bundle() {
+fn ingest_reads_valid_bundle() {
     let mut fixture = Fixture::new("happy");
     let root = fixture.materialize();
     let bundle = expect_ok(&root);
@@ -724,7 +724,7 @@ fn t48_ingest_reads_valid_bundle() {
 }
 
 #[test]
-fn t48_ingest_reads_bundle_with_independent_reference() {
+fn ingest_reads_bundle_with_independent_reference() {
     let mut fixture = Fixture::new("reference");
     fixture.enable_reference();
     let root = fixture.materialize();
@@ -751,7 +751,7 @@ fn t48_ingest_reads_bundle_with_independent_reference() {
 // ===========================================================================
 
 #[test]
-fn t48_ingest_rejects_missing_sha256sums() {
+fn ingest_rejects_missing_sha256sums() {
     let mut fixture = Fixture::new("no-sums");
     let root = fixture.materialize();
     fs::remove_file(root.join(SHA256SUMS_FILE)).expect("remove sums");
@@ -760,7 +760,7 @@ fn t48_ingest_rejects_missing_sha256sums() {
 }
 
 #[test]
-fn t48_ingest_rejects_session_schema_mismatch() {
+fn ingest_rejects_session_schema_mismatch() {
     let mut fixture = Fixture::new("schema");
     fixture
         .session
@@ -771,7 +771,7 @@ fn t48_ingest_rejects_session_schema_mismatch() {
 }
 
 #[test]
-fn t48_ingest_rejects_malformed_json() {
+fn ingest_rejects_malformed_json() {
     let mut fixture = Fixture::new("bad-json");
     fixture.override_file(SESSION_FILE, "{");
     let root = fixture.materialize();
@@ -779,7 +779,7 @@ fn t48_ingest_rejects_malformed_json() {
 }
 
 #[test]
-fn t48_ingest_rejects_duplicate_json_keys() {
+fn ingest_rejects_duplicate_json_keys() {
     let mut fixture = Fixture::new("dup-key");
     fixture.override_file(SESSION_FILE, "{\"schema\":\"a\",\"schema\":\"b\"}");
     let root = fixture.materialize();
@@ -787,7 +787,7 @@ fn t48_ingest_rejects_duplicate_json_keys() {
 }
 
 #[test]
-fn t48_ingest_rejects_placeholder_graph_id() {
+fn ingest_rejects_placeholder_graph_id() {
     let mut fixture = Fixture::new("graph-id");
     fixture.positions[0].measurements[0]
         .diag
@@ -797,7 +797,7 @@ fn t48_ingest_rejects_placeholder_graph_id() {
 }
 
 #[test]
-fn t48_ingest_rejects_duplicate_participant() {
+fn ingest_rejects_duplicate_participant() {
     let mut fixture = Fixture::new("dup-participant");
     fixture.session.set(
         "participants",
@@ -808,7 +808,7 @@ fn t48_ingest_rejects_duplicate_participant() {
 }
 
 #[test]
-fn t48_ingest_rejects_participant_missing_speaker() {
+fn ingest_rejects_participant_missing_speaker() {
     let mut fixture = Fixture::new("unknown-participant");
     fixture.session.set(
         "participants",
@@ -819,7 +819,7 @@ fn t48_ingest_rejects_participant_missing_speaker() {
 }
 
 #[test]
-fn t48_ingest_rejects_unsupported_sample_rate() {
+fn ingest_rejects_unsupported_sample_rate() {
     let mut fixture = Fixture::new("rate");
     fixture.session.set("sample_rate_hz", J::n(44_100.0));
     let root = fixture.materialize();
@@ -828,7 +828,7 @@ fn t48_ingest_rejects_unsupported_sample_rate() {
 }
 
 #[test]
-fn t48_ingest_rejects_capture_channels_not_one() {
+fn ingest_rejects_capture_channels_not_one() {
     let mut fixture = Fixture::new("capture-channels");
     set_path(&mut fixture.session, &["capture", "channels"], J::n(2.0));
     let root = fixture.materialize();
@@ -836,7 +836,7 @@ fn t48_ingest_rejects_capture_channels_not_one() {
 }
 
 #[test]
-fn t48_ingest_rejects_reference_sharing_capture_device() {
+fn ingest_rejects_reference_sharing_capture_device() {
     let mut fixture = Fixture::new("reference-device");
     fixture.session.set(
         "reference",
@@ -856,7 +856,7 @@ fn t48_ingest_rejects_reference_sharing_capture_device() {
 // ===========================================================================
 
 #[test]
-fn t48_ingest_rejects_missing_time_axis_field() {
+fn ingest_rejects_missing_time_axis_field() {
     let mut fixture = Fixture::new("missing-timebase");
     fixture.positions[0].measurements[0]
         .diag
@@ -867,7 +867,7 @@ fn t48_ingest_rejects_missing_time_axis_field() {
 }
 
 #[test]
-fn t48_ingest_rejects_missing_clock_block() {
+fn ingest_rejects_missing_clock_block() {
     let mut fixture = Fixture::new("missing-clock");
     fixture.positions[0].measurements[0].diag.remove("clock");
     let root = fixture.materialize();
@@ -875,7 +875,7 @@ fn t48_ingest_rejects_missing_clock_block() {
 }
 
 #[test]
-fn t48_ingest_rejects_diag_session_id_mismatch() {
+fn ingest_rejects_diag_session_id_mismatch() {
     let mut fixture = Fixture::new("diag-session");
     fixture.positions[0].measurements[0]
         .diag
@@ -885,7 +885,7 @@ fn t48_ingest_rejects_diag_session_id_mismatch() {
 }
 
 #[test]
-fn t48_ingest_rejects_epoch_mismatch_across_positions() {
+fn ingest_rejects_epoch_mismatch_across_positions() {
     let mut fixture = Fixture::new("epoch");
     fixture.positions[1].measurements[0]
         .diag
@@ -895,7 +895,7 @@ fn t48_ingest_rejects_epoch_mismatch_across_positions() {
 }
 
 #[test]
-fn t48_ingest_rejects_slot_coverage_gap() {
+fn ingest_rejects_slot_coverage_gap() {
     let mut fixture = Fixture::new("slot-gap");
     fixture.positions[0].measurements[1]
         .diag
@@ -905,7 +905,7 @@ fn t48_ingest_rejects_slot_coverage_gap() {
 }
 
 #[test]
-fn t48_ingest_rejects_non_increasing_render_frames() {
+fn ingest_rejects_non_increasing_render_frames() {
     let mut fixture = Fixture::new("render-order");
     fixture.positions[0].measurements[1]
         .diag
@@ -915,7 +915,7 @@ fn t48_ingest_rejects_non_increasing_render_frames() {
 }
 
 #[test]
-fn t48_ingest_rejects_clock_significance_contradiction() {
+fn ingest_rejects_clock_significance_contradiction() {
     let mut fixture = Fixture::new("clock-2sigma");
     set_path(
         &mut fixture.positions[0].measurements[0].diag,
@@ -927,7 +927,7 @@ fn t48_ingest_rejects_clock_significance_contradiction() {
 }
 
 #[test]
-fn t48_ingest_rejects_significant_drift_without_correction() {
+fn ingest_rejects_significant_drift_without_correction() {
     let mut fixture = Fixture::new("clock-correction");
     set_path(
         &mut fixture.positions[0].measurements[0].diag,
@@ -944,7 +944,7 @@ fn t48_ingest_rejects_significant_drift_without_correction() {
 }
 
 #[test]
-fn t48_ingest_rejects_invalid_onset_flag() {
+fn ingest_rejects_invalid_onset_flag() {
     let mut fixture = Fixture::new("onset");
     fixture.positions[0].measurements[0]
         .diag
@@ -954,7 +954,7 @@ fn t48_ingest_rejects_invalid_onset_flag() {
 }
 
 #[test]
-fn t48_ingest_rejects_repeat_starts_length_mismatch() {
+fn ingest_rejects_repeat_starts_length_mismatch() {
     let mut fixture = Fixture::new("repeat-length");
     fixture.positions[0].measurements[0].diag.set(
         "repeat_starts",
@@ -968,7 +968,7 @@ fn t48_ingest_rejects_repeat_starts_length_mismatch() {
 }
 
 #[test]
-fn t48_ingest_rejects_capture_shorter_than_sweep_window() {
+fn ingest_rejects_capture_shorter_than_sweep_window() {
     let mut fixture = Fixture::new("short-capture");
     fixture.positions[0].capture = vec![0u8; 6_000 * 3];
     let root = fixture.materialize();
@@ -980,7 +980,7 @@ fn t48_ingest_rejects_capture_shorter_than_sweep_window() {
 // ===========================================================================
 
 #[test]
-fn t48_ingest_rejects_missing_analysis_file() {
+fn ingest_rejects_missing_analysis_file() {
     let mut fixture = Fixture::new("missing-analysis");
     fixture.skip_file("positions/p01-mlp/FL-ch00.analysis.json");
     let root = fixture.materialize();
@@ -988,7 +988,7 @@ fn t48_ingest_rejects_missing_analysis_file() {
 }
 
 #[test]
-fn t48_ingest_rejects_missing_diag_file() {
+fn ingest_rejects_missing_diag_file() {
     let mut fixture = Fixture::new("missing-diag");
     fixture.skip_file("positions/p01-mlp/FR-ch01.diag.json");
     let root = fixture.materialize();
@@ -996,7 +996,7 @@ fn t48_ingest_rejects_missing_diag_file() {
 }
 
 #[test]
-fn t48_ingest_rejects_file_missing_from_manifest() {
+fn ingest_rejects_file_missing_from_manifest() {
     let mut fixture = Fixture::new("not-covered");
     fixture.exclude_from_manifest("positions/p01-mlp/capture.raw");
     let root = fixture.materialize();
@@ -1004,7 +1004,7 @@ fn t48_ingest_rejects_file_missing_from_manifest() {
 }
 
 #[test]
-fn t48_ingest_rejects_listed_missing_file() {
+fn ingest_rejects_listed_missing_file() {
     let mut fixture = Fixture::new("listed-missing");
     fixture.add_manifest_line(&format!("{}  notes/missing.txt", sha256_hex(b"missing")));
     let root = fixture.materialize();
@@ -1012,7 +1012,7 @@ fn t48_ingest_rejects_listed_missing_file() {
 }
 
 #[test]
-fn t48_ingest_rejects_unsafe_manifest_path() {
+fn ingest_rejects_unsafe_manifest_path() {
     let mut fixture = Fixture::new("unsafe-path");
     fixture.add_manifest_line(&format!("{}  ../escape.raw", sha256_hex(b"escape")));
     let root = fixture.materialize();
@@ -1021,7 +1021,7 @@ fn t48_ingest_rejects_unsafe_manifest_path() {
 }
 
 #[test]
-fn t48_ingest_rejects_hash_mismatch() {
+fn ingest_rejects_hash_mismatch() {
     let mut fixture = Fixture::new("hash-mismatch");
     let root = fixture.materialize();
     fs::write(
@@ -1034,7 +1034,7 @@ fn t48_ingest_rejects_hash_mismatch() {
 }
 
 #[test]
-fn t48_ingest_rejects_capture_not_frame_aligned() {
+fn ingest_rejects_capture_not_frame_aligned() {
     let mut fixture = Fixture::new("frame-aligned");
     fixture.positions[0].capture.push(0);
     let root = fixture.materialize();
@@ -1043,7 +1043,7 @@ fn t48_ingest_rejects_capture_not_frame_aligned() {
 }
 
 #[test]
-fn t48_ingest_rejects_analysis_sample_rate_mismatch() {
+fn ingest_rejects_analysis_sample_rate_mismatch() {
     let mut fixture = Fixture::new("analysis-rate");
     set_path(
         &mut fixture.positions[0].measurements[0].analysis,
@@ -1055,7 +1055,7 @@ fn t48_ingest_rejects_analysis_sample_rate_mismatch() {
 }
 
 #[test]
-fn t48_ingest_rejects_analysis_channel_mismatch() {
+fn ingest_rejects_analysis_channel_mismatch() {
     let mut fixture = Fixture::new("analysis-channel");
     fixture.positions[0].measurements[0]
         .analysis
@@ -1065,7 +1065,7 @@ fn t48_ingest_rejects_analysis_channel_mismatch() {
 }
 
 #[test]
-fn t48_ingest_rejects_analysis_position_label_mismatch() {
+fn ingest_rejects_analysis_position_label_mismatch() {
     let mut fixture = Fixture::new("analysis-position");
     set_path(
         &mut fixture.positions[0].measurements[0].analysis,
@@ -1077,7 +1077,7 @@ fn t48_ingest_rejects_analysis_position_label_mismatch() {
 }
 
 #[test]
-fn t48_ingest_rejects_analysis_invalid_clock() {
+fn ingest_rejects_analysis_invalid_clock() {
     let mut fixture = Fixture::new("analysis-clock");
     fixture.positions[0].measurements[0]
         .analysis
@@ -1087,7 +1087,7 @@ fn t48_ingest_rejects_analysis_invalid_clock() {
 }
 
 #[test]
-fn t48_ingest_rejects_analysis_measurement_role_reference() {
+fn ingest_rejects_analysis_measurement_role_reference() {
     let mut fixture = Fixture::new("analysis-reference");
     fixture.positions[0].measurements[0]
         .analysis
@@ -1097,7 +1097,7 @@ fn t48_ingest_rejects_analysis_measurement_role_reference() {
 }
 
 #[test]
-fn t48_ingest_rejects_position_weight_zero() {
+fn ingest_rejects_position_weight_zero() {
     let mut fixture = Fixture::new("weight");
     fixture.positions[0].meta.set("weight", J::n(0.0));
     let root = fixture.materialize();
@@ -1106,7 +1106,7 @@ fn t48_ingest_rejects_position_weight_zero() {
 }
 
 #[test]
-fn t48_ingest_rejects_invalid_position_role() {
+fn ingest_rejects_invalid_position_role() {
     let mut fixture = Fixture::new("role");
     fixture.positions[0].meta.set("role", J::s("pilot"));
     let root = fixture.materialize();
@@ -1115,7 +1115,7 @@ fn t48_ingest_rejects_invalid_position_role() {
 }
 
 #[test]
-fn t48_ingest_rejects_duplicate_position_label() {
+fn ingest_rejects_duplicate_position_label() {
     let mut fixture = Fixture::new("dup-label");
     fixture.positions[1].meta.set("name", J::s("P01"));
     let root = fixture.materialize();
@@ -1124,7 +1124,7 @@ fn t48_ingest_rejects_duplicate_position_label() {
 }
 
 #[test]
-fn t48_ingest_rejects_bundle_without_design_position() {
+fn ingest_rejects_bundle_without_design_position() {
     let mut fixture = Fixture::new("no-design");
     fixture.positions[0].meta.set("role", J::s("validation"));
     fixture.positions[1].meta.set("role", J::s("validation"));
@@ -1133,7 +1133,7 @@ fn t48_ingest_rejects_bundle_without_design_position() {
 }
 
 #[test]
-fn t48_ingest_rejects_missing_positions_dir() {
+fn ingest_rejects_missing_positions_dir() {
     let mut fixture = Fixture::new("no-positions-dir");
     let root = fixture.materialize();
     fs::remove_dir_all(root.join("positions")).expect("remove positions");
@@ -1145,7 +1145,7 @@ fn t48_ingest_rejects_missing_positions_dir() {
 // ===========================================================================
 
 #[test]
-fn t48_ingest_warns_low_repeats_and_unknown_fields() {
+fn ingest_warns_low_repeats_and_unknown_fields() {
     let mut fixture = Fixture::new("warnings");
     fixture
         .session
