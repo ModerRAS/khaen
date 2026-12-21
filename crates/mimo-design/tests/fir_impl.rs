@@ -15,8 +15,8 @@
 //! 运行（快测进门禁；实验是 #[ignore]）：
 //!
 //! `text
-//! cargo test -p khaen-mimo-design --offline --test t99_fir_impl
-//! cargo test -p khaen-mimo-design --release --offline --test t99_fir_impl -- --ignored --nocapture --test-threads=1
+//! cargo test -p khaen-mimo-design --offline --test fir_impl
+//! cargo test -p khaen-mimo-design --release --offline --test fir_impl -- --ignored --nocapture --test-threads=1
 //! `
 
 use khaen_mimo_design::baseline;

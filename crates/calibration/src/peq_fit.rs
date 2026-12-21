@@ -17,7 +17,7 @@
 //! （flat/tilt10/target 读取）、T63 positions（多点 plan 与质量门）、T49 timebase（phase basis）、
 //! T60 job（StageCtx artifact 发布）。
 //!
-//! 写域：本文件 + crates/calibration/tests/T64/ + crates/calibration/tests/t99_user_target.rs
+//! 写域：本文件 + crates/calibration/tests/T64/ + crates/calibration/tests/user_target.rs
 //! + rt-stack/evidence/T64/。未改公共 lib.rs/mod.rs/CLI。
 
 use std::fmt;

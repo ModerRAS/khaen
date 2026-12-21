@@ -20,7 +20,7 @@
 //!
 //! 运行（慢，默认 #[ignore]，不进 CI）：
 //!
-//!     cargo test -p khaen-mimo-design --release --offline --test t97_art_delay \
+//!     cargo test -p khaen-mimo-design --release --offline --test art_delay \
 //!         -- --ignored --nocapture
 //!
 //! 产出手工抄进 HANDOFF/20261203-khaen-cal-mimo-validation/ART-DELAY.md。
@@ -564,11 +564,11 @@ fn run_pair(n_src: usize) -> (Row, Row) {
 
 /// 完整对比：N=8 与 N=22，无延迟 vs 有延迟。
 ///
-/// 运行：cargo test -p khaen-mimo-design --release --offline --test t97_art_delay \
+/// 运行：cargo test -p khaen-mimo-design --release --offline --test art_delay \
 ///       -- --ignored --nocapture
 #[test]
 #[ignore = "T97 延迟自由度对比：分钟级；按 ART-DELAY.md 手工运行 --ignored --nocapture"]
-fn t97_art_delay_off_vs_on_n8_n22() {
+fn art_delay_off_vs_on_n8_n22() {
     let mut rows = Vec::new();
     for n_src in [8usize, 22] {
         println!("\n### N={n_src}（5 design 座 + 2 holdout 座，dense 247 bin，RunConfig 默认）");

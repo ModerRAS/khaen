@@ -9,7 +9,7 @@
 //!
 //! 运行（慢，默认 #[ignore]，不进 CI）：
 //!
-//!     cargo test -p khaen-mimo-design --release --offline --test t96_source_scaling \
+//!     cargo test -p khaen-mimo-design --release --offline --test source_scaling \
 //!         -- --ignored --nocapture
 //!
 //! 产出手工抄进 HANDOFF/20261203-khaen-cal-mimo-validation/SCALING.md。
@@ -718,7 +718,7 @@ fn print_compact(rows: &[Row]) {
 /// peak_bound、headroom_ok）、空间表（seat_std / 逐带空间 std / p90-p10 / r_max /
 /// 选中 λ）、细扫（定位饱和膝点）、以及 control-point 数敏感性（5 → 9 个 design 座）。
 ///
-/// 运行：cargo test -p khaen-mimo-design --release --offline --test t96_source_scaling
+/// 运行：cargo test -p khaen-mimo-design --release --offline --test source_scaling
 ///       -- --ignored --nocapture
 #[test]
 #[ignore = "T96 声源数扫描：分钟级；按 SCALING.md 手工运行 --ignored --nocapture"]
