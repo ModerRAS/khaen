@@ -2048,6 +2048,263 @@ fn fit_stat_json(report: &khaen_calibration::peq_fit::ChannelFitReport) -> Value
     })
 }
 
+/// 一个真实多点测点的已解析声明（position_id 是分析产物的身份，label 是 positions/PEQ 的身份）。
+#[derive(Clone, Debug, PartialEq)]
+struct ResolvedPosition {
+    position_id: String,
+    label: String,
+    role: &'static str,
+    weight: f64,
+}
+
+impl ResolvedPosition {
+    fn is_holdout(&self) -> bool {
+        self.role == "validation"
+    }
+}
+
+/// 分析产物的测点形态：旧单点（全部没有 position_id）或全部带 position_id 的多点。
+#[derive(Clone, Debug, PartialEq)]
+enum IrPositioning {
+    Legacy,
+    Multipoint(Vec<ResolvedPosition>),
+}
+
+/// 多点实测曲线：position_id -> (DAC -> 该测点该通道自己的幅度曲线)。
+type MeasuredByPosition = BTreeMap<String, BTreeMap<u16, MeasuredCurve>>;
+
+/// fit_group 的实测输入：旧单点继续吃一张按通道的曲线表；多点吃真实测点 x 通道。
+enum FitMeasurement<'a> {
+    Legacy(&'a BTreeMap<u16, MeasuredCurve>),
+    Multipoint {
+        positions: &'a [ResolvedPosition],
+        measured: &'a MeasuredByPosition,
+    },
+}
+
+/// 判定分析 IR 的测点形态，并把多点元数据解析成真实测点（按 position_id 排序）。
+///
+/// 只接受两种完整形态：
+/// - 旧单点：所有 IR 都没有 position_id，也没有任何其它 position_* 字段；
+/// - 多点：所有 IR 都有 position_id，同 (channel, position_id) 唯一，同一测点跨通道元数据一致。
+///
+/// 混合、孤儿元数据、重复身份、非法角色/权重/标签都是结构化输入错误，绝不静默覆盖。
+fn classify_ir_positions(irs: &[IrArtifact]) -> Result<IrPositioning, String> {
+    let mut saw_legacy = false;
+    let mut positions: BTreeMap<String, ResolvedPosition> = BTreeMap::new();
+    let mut seen_pairs: BTreeSet<(u32, String)> = BTreeSet::new();
+    for ir in irs {
+        if ir.position_id.is_none()
+            && (ir.position_label.is_some()
+                || ir.position_role.is_some()
+                || ir.position_weight.is_some())
+        {
+            return Err(format!(
+                "ambiguous position metadata: channel {} has no position_id but carries position_* fields ({}); orphan metadata is rejected",
+                ir.channel,
+                ir.path.display()
+            ));
+        }
+        let Some(position_id) = ir.position_id.as_deref() else {
+            if !positions.is_empty() {
+                return Err(format!(
+                    "mixed position metadata: channel {} at {} has no position_id while other IRs carry position metadata; single-point and multipoint captures cannot be mixed",
+                    ir.channel,
+                    ir.path.display()
+                ));
+            }
+            saw_legacy = true;
+            continue;
+        };
+        if saw_legacy {
+            return Err(format!(
+                "mixed position metadata: channel {} at {} carries position_id {position_id:?} while other IRs have no position metadata; single-point and multipoint captures cannot be mixed",
+                ir.channel,
+                ir.path.display()
+            ));
+        }
+        if !seen_pairs.insert((ir.channel, position_id.to_string())) {
+            return Err(format!(
+                "duplicate (channel {}, position {:?}) IR in the analysis output; refusing to overwrite {}",
+                ir.channel,
+                position_id,
+                ir.path.display()
+            ));
+        }
+        let role = match ir.position_role.as_deref() {
+            None | Some("design") => "design",
+            Some("validation") => "validation",
+            Some(other) => {
+                return Err(format!(
+                    "multipoint position {position_id:?} has unknown role {other:?}; expected \"design\" or \"validation\""
+                ))
+            }
+        };
+        let weight = ir.position_weight.unwrap_or(1.0);
+        let label = ir
+            .position_label
+            .clone()
+            .unwrap_or_else(|| position_id.to_string());
+        let declared = if role == "validation" {
+            MultipointPosition::validation(&label, weight)
+        } else {
+            MultipointPosition::design(&label, weight)
+        };
+        if let Err(error) = declared {
+            return Err(format!(
+                "multipoint position {position_id:?} (label {label:?}, role {role:?}, weight {weight}) is invalid: {error}"
+            ));
+        }
+        let resolved = ResolvedPosition {
+            position_id: position_id.to_string(),
+            label,
+            role,
+            weight,
+        };
+        if let Some(previous) = positions.get(position_id) {
+            if previous != &resolved {
+                return Err(format!(
+                    "multipoint position {position_id:?} has conflicting metadata across its IRs: label/role/weight must be identical on every channel"
+                ));
+            }
+        } else {
+            positions.insert(position_id.to_string(), resolved);
+        }
+    }
+    if positions.is_empty() {
+        Ok(IrPositioning::Legacy)
+    } else {
+        Ok(IrPositioning::Multipoint(positions.into_values().collect()))
+    }
+}
+
+/// 用真实测点声明 + 每测点每通道自己的实测曲线构造 PEQ fit 输入。
+///
+/// 返回的 plan.positions 与返回的 PositionCurve 都来自同一批真实测点；validation 曲线只作
+/// holdout（由 fit_peq 依据 plan 角色拆分，不在这里重实现），不会拿 design 曲线去别名顶替。
+fn build_multipoint_fit_inputs(
+    project: &str,
+    layout: &str,
+    sample_rate_hz: u32,
+    channels: &[ChannelTarget],
+    positions: &[ResolvedPosition],
+    measured: &MeasuredByPosition,
+) -> Result<(MultipointPlan, Vec<PositionCurve>), SolveError> {
+    let names: Vec<String> = channels
+        .iter()
+        .map(|channel| channel_name(channel.dac))
+        .collect();
+    let mut plan_positions = Vec::with_capacity(positions.len());
+    for position in positions {
+        let declared = if position.is_holdout() {
+            MultipointPosition::validation(&position.label, position.weight)
+        } else {
+            MultipointPosition::design(&position.label, position.weight)
+        }
+        .map_err(|error| {
+            SolveError::new(
+                E_SOLVE_MEASUREMENT,
+                STAGE_SOLVE_G,
+                format!(
+                    "multipoint position {:?} cannot be declared: {error}",
+                    position.position_id
+                ),
+            )
+        })?;
+        plan_positions.push(declared.with_mic_orientation(MIC_ORIENTATION));
+    }
+    let plan = MultipointPlan {
+        session_id: project.to_string(),
+        layout: layout.to_string(),
+        sample_rate_hz,
+        participants: names
+            .first()
+            .cloned()
+            .map(|name| vec![name])
+            .unwrap_or_default(),
+        common_d0: Default::default(),
+        phase_ref: PHASE_REF.to_string(),
+        positions: plan_positions,
+    };
+    plan.validate().map_err(|error| {
+        SolveError::new(
+            E_SOLVE_MEASUREMENT,
+            STAGE_SOLVE_G,
+            format!("the multipoint plan derived from the measurement is not valid: {error}"),
+        )
+    })?;
+    let mut curves = Vec::with_capacity(positions.len() * channels.len());
+    for position in positions {
+        let Some(at_position) = measured.get(&position.position_id) else {
+            return Err(SolveError::new(
+                E_SOLVE_MEASUREMENT,
+                STAGE_SOLVE_G,
+                format!(
+                    "multipoint position {:?} has no measured curve at all",
+                    position.position_id
+                ),
+            ));
+        };
+        for (channel, name) in channels.iter().zip(names.iter()) {
+            let Some(curve) = at_position.get(&channel.dac) else {
+                return Err(SolveError::new(
+                    E_SOLVE_MEASUREMENT,
+                    STAGE_SOLVE_G,
+                    format!(
+                        "channel {} has no measured curve at multipoint position {:?} (label {:?}); every requested channel needs its own measurement at every real position",
+                        channel.dac, position.position_id, position.label
+                    ),
+                ));
+            };
+            let points: Vec<CurvePoint> = curve
+                .grid
+                .iter()
+                .zip(curve.values_db.iter())
+                .map(|(freq, db)| CurvePoint::new(*freq, *db))
+                .collect();
+            curves.push(PositionCurve::new(
+                position.label.clone(),
+                name.clone(),
+                points,
+            ));
+        }
+    }
+    Ok((plan, curves))
+}
+
+/// 每个被求解通道在每个真实多点测点都必须有实测曲线；缺一即结构化失败，不补造、不别名。
+fn ensure_multipoint_coverage(
+    assignments: &[ChannelTarget],
+    positions: &[ResolvedPosition],
+    measured: &MeasuredByPosition,
+) -> Result<(), SolveError> {
+    for position in positions {
+        let Some(at_position) = measured.get(&position.position_id) else {
+            return Err(SolveError::new(
+                E_SOLVE_MEASUREMENT,
+                STAGE_SOLVE_G,
+                format!(
+                    "multipoint position {:?} has no measured curve at all",
+                    position.position_id
+                ),
+            ));
+        };
+        for assignment in assignments {
+            if !at_position.contains_key(&assignment.dac) {
+                return Err(SolveError::new(
+                    E_SOLVE_MEASUREMENT,
+                    STAGE_SOLVE_G,
+                    format!(
+                        "channel {} has no measured curve at multipoint position {:?} (label {:?}); every requested channel needs its own measurement at every real position",
+                        assignment.dac, position.position_id, position.label
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 对一个组的通道做一次 PEQ fit（目标 = 该组用户曲线；来源 = UserCurve）。
 fn fit_group(
     project: &str,
@@ -2055,75 +2312,95 @@ fn fit_group(
     sample_rate_hz: u32,
     target: &LoadedTarget,
     channels: &[ChannelTarget],
-    measured: &BTreeMap<u16, MeasuredCurve>,
+    measured: &FitMeasurement<'_>,
 ) -> Result<GroupFit, SolveError> {
-    let Some(first) = channels.first() else {
+    if channels.is_empty() {
         return Err(SolveError::new(
             E_SOLVE_NO_CHANNELS,
             STAGE_SOLVE_G,
             "a group without channels cannot be fitted",
         ));
-    };
-    let design_position = MultipointPosition::design(DESIGN_POSITION, 1.0)
-        .map(|position| position.with_mic_orientation(MIC_ORIENTATION))
-        .map_err(|error| {
-            SolveError::new(
-                E_SOLVE_FIT,
-                STAGE_SOLVE_G,
-                format!("cannot declare the design position {DESIGN_POSITION:?}: {error}"),
-            )
-        })?;
-    let hold_position = MultipointPosition::validation(HOLD_POSITION, 1.0)
-        .map(|position| position.with_mic_orientation(MIC_ORIENTATION))
-        .map_err(|error| {
-            SolveError::new(
-                E_SOLVE_FIT,
-                STAGE_SOLVE_G,
-                format!("cannot declare the validation position {HOLD_POSITION:?}: {error}"),
-            )
-        })?;
+    }
+    let first = &channels[0];
     let names: Vec<String> = channels
         .iter()
         .map(|channel| channel_name(channel.dac))
         .collect();
-    let plan = MultipointPlan {
-        session_id: project.to_string(),
-        layout: layout.to_string(),
-        sample_rate_hz,
-        participants: vec![names[0].clone()],
-        common_d0: Default::default(),
-        phase_ref: PHASE_REF.to_string(),
-        positions: vec![design_position, hold_position],
+    let (plan, curves) = match measured {
+        FitMeasurement::Legacy(measured) => {
+            let design_position = MultipointPosition::design(DESIGN_POSITION, 1.0)
+                .map(|position| position.with_mic_orientation(MIC_ORIENTATION))
+                .map_err(|error| {
+                    SolveError::new(
+                        E_SOLVE_FIT,
+                        STAGE_SOLVE_G,
+                        format!("cannot declare the design position {DESIGN_POSITION:?}: {error}"),
+                    )
+                })?;
+            let hold_position = MultipointPosition::validation(HOLD_POSITION, 1.0)
+                .map(|position| position.with_mic_orientation(MIC_ORIENTATION))
+                .map_err(|error| {
+                    SolveError::new(
+                        E_SOLVE_FIT,
+                        STAGE_SOLVE_G,
+                        format!(
+                            "cannot declare the validation position {HOLD_POSITION:?}: {error}"
+                        ),
+                    )
+                })?;
+            let plan = MultipointPlan {
+                session_id: project.to_string(),
+                layout: layout.to_string(),
+                sample_rate_hz,
+                participants: vec![names[0].clone()],
+                common_d0: Default::default(),
+                phase_ref: PHASE_REF.to_string(),
+                positions: vec![design_position, hold_position],
+            };
+            plan.validate().map_err(|error| {
+                SolveError::new(
+                    E_SOLVE_FIT,
+                    STAGE_SOLVE_G,
+                    format!("the PEQ fit plan is not valid: {error}"),
+                )
+            })?;
+            // 旧单点：D1 / H1 是同一张实测曲线的两个 plan 别名（保持旧行为不变）。
+            let mut curves = Vec::with_capacity(channels.len() * 2);
+            for (channel, name) in channels.iter().zip(names.iter()) {
+                let Some(curve) = measured.get(&channel.dac) else {
+                    return Err(SolveError::new(
+                        E_SOLVE_MEASUREMENT,
+                        STAGE_SOLVE_G,
+                        format!("channel {} has no measured curve", channel.dac),
+                    ));
+                };
+                let points: Vec<CurvePoint> = curve
+                    .grid
+                    .iter()
+                    .zip(curve.values_db.iter())
+                    .map(|(freq, db)| CurvePoint::new(*freq, *db))
+                    .collect();
+                curves.push(PositionCurve::new(
+                    DESIGN_POSITION,
+                    name.clone(),
+                    points.clone(),
+                ));
+                curves.push(PositionCurve::new(HOLD_POSITION, name.clone(), points));
+            }
+            (plan, curves)
+        }
+        FitMeasurement::Multipoint {
+            positions,
+            measured,
+        } => build_multipoint_fit_inputs(
+            project,
+            layout,
+            sample_rate_hz,
+            channels,
+            positions,
+            measured,
+        )?,
     };
-    plan.validate().map_err(|error| {
-        SolveError::new(
-            E_SOLVE_FIT,
-            STAGE_SOLVE_G,
-            format!("the PEQ fit plan is not valid: {error}"),
-        )
-    })?;
-    let mut curves = Vec::with_capacity(channels.len() * 2);
-    for (channel, name) in channels.iter().zip(names.iter()) {
-        let Some(curve) = measured.get(&channel.dac) else {
-            return Err(SolveError::new(
-                E_SOLVE_MEASUREMENT,
-                STAGE_SOLVE_G,
-                format!("channel {} has no measured curve", channel.dac),
-            ));
-        };
-        let points: Vec<CurvePoint> = curve
-            .grid
-            .iter()
-            .zip(curve.values_db.iter())
-            .map(|(freq, db)| CurvePoint::new(*freq, *db))
-            .collect();
-        curves.push(PositionCurve::new(
-            DESIGN_POSITION,
-            name.clone(),
-            points.clone(),
-        ));
-        curves.push(PositionCurve::new(HOLD_POSITION, name.clone(), points));
-    }
     let options = PeqFitOptions {
         // 声明：measure-only 链路还没有 T63 的 design scope 质量报告，代之以第 2 步的质量门。
         require_design_quality: false,
@@ -2512,11 +2789,25 @@ pub fn solve_project_with_stimulus(
     }
 
     // ---- solve_g：读 IR -> 幅度曲线 -> 按组取曲线 -> PEQ fit ----
-    // 多点求解尚未接线：同通道多条 IR 不得被 BTreeMap 静默覆盖。
-    ensure_one_ir_per_channel(&analysis.irs)
+    // 两种完整形态：旧单点（没有 position_id，所有 position_* 都要没有）或真实多点
+    // （所有 IR 都带 position_id）。混合/孤儿元数据/重复身份由 classify_ir_positions 拒绝。
+    let positioning = classify_ir_positions(&analysis.irs)
         .map_err(|message| SolveError::new(E_SOLVE_MEASUREMENT, STAGE_SOLVE_G, message))?;
+    if request.fir.is_some() && matches!(positioning, IrPositioning::Multipoint(_)) {
+        return Err(SolveError::new(
+            E_SOLVE_MEASUREMENT,
+            STAGE_SOLVE_G,
+            "post-FIR multipoint solve is not supported yet: inputs.fir (post per-lane T403 FIR) is single-point only; remove inputs.fir or solve a single-point measurement. Nothing was fitted",
+        ));
+    }
+    if matches!(positioning, IrPositioning::Legacy) {
+        // 旧单点保持原有 fail-closed 对账（同通道多条无测点 IR 不静默覆盖）。
+        ensure_one_ir_per_channel(&analysis.irs)
+            .map_err(|message| SolveError::new(E_SOLVE_MEASUREMENT, STAGE_SOLVE_G, message))?;
+    }
     let sample_rate_hz = stimulus.spec.sample_rate_hz;
     let mut measured: BTreeMap<u16, MeasuredCurve> = BTreeMap::new();
+    let mut measured_by_position: MeasuredByPosition = BTreeMap::new();
     // T403 FIR 用原始 f32 IR（design_mixed_phase 的输入必须是 f32 量化后的样本，不能拿 dB 曲线倒推）。
     let mut ir_samples_f32: BTreeMap<u16, Vec<f32>> = BTreeMap::new();
     let mut ir_entries: Vec<Value> = Vec::with_capacity(analysis.irs.len());
@@ -2534,7 +2825,7 @@ pub fn solve_project_with_stimulus(
         let samples = read_ir_f32le(&ir.path, &ir.sha256)?;
         let raw_f32: Vec<f32> = samples.iter().map(|&value| value as f32).collect();
         let curve = measured_curve(&samples, sample_rate_hz)?;
-        ir_entries.push(json!({
+        let mut entry = json!({
             "channel": ir.channel,
             "artifact": relative_to(project_dir, &ir.path),
             "sha256": ir.sha256,
@@ -2542,11 +2833,37 @@ pub fn solve_project_with_stimulus(
             "frames": ir.frames,
             "measured_curve_sha256": curve.sha256,
             "measured_curve_points": curve.grid.len(),
-        }));
-        measured.insert(dac, curve);
-        ir_samples_f32.insert(dac, raw_f32);
+        });
+        if let Some(position_id) = &ir.position_id {
+            entry["position_id"] = json!(position_id);
+        }
+        if let Some(position_label) = &ir.position_label {
+            entry["position_label"] = json!(position_label);
+        }
+        if let Some(position_role) = &ir.position_role {
+            entry["position_role"] = json!(position_role);
+        }
+        if let Some(position_weight) = ir.position_weight {
+            entry["position_weight"] = json!(position_weight);
+        }
+        ir_entries.push(entry);
+        match &positioning {
+            IrPositioning::Legacy => {
+                measured.insert(dac, curve);
+                ir_samples_f32.insert(dac, raw_f32);
+            }
+            IrPositioning::Multipoint(_) => {
+                let position_id = ir.position_id.clone().expect(
+                    "classify_ir_positions accepts Multipoint only when every IR has position_id",
+                );
+                measured_by_position
+                    .entry(position_id)
+                    .or_default()
+                    .insert(dac, curve);
+            }
+        }
     }
-    if measured.is_empty() {
+    if measured.is_empty() && measured_by_position.is_empty() {
         return Err(SolveError::new(
             E_SOLVE_NO_CHANNELS,
             STAGE_SOLVE_G,
@@ -2556,6 +2873,8 @@ pub fn solve_project_with_stimulus(
     let measured_channels: Vec<u32> = {
         let mut channels: Vec<u32> = analysis.irs.iter().map(|ir| ir.channel).collect();
         channels.sort_unstable();
+        // 多点分析里同一通道会在多个测点各有一条 IR；通道只分一次组，绝不能按 IR 条目重复。
+        channels.dedup();
         channels
     };
     let assignments = assign_group_curves(derivation, &request.group_curves, &measured_channels)?;
@@ -2571,6 +2890,16 @@ pub fn solve_project_with_stimulus(
         ));
     }
     let layout = derivation.layout.clone().unwrap_or_default();
+    let fit_measurement = match &positioning {
+        IrPositioning::Legacy => FitMeasurement::Legacy(&measured),
+        IrPositioning::Multipoint(positions) => {
+            ensure_multipoint_coverage(&assignments, positions, &measured_by_position)?;
+            FitMeasurement::Multipoint {
+                positions,
+                measured: &measured_by_position,
+            }
+        }
+    };
     let mut target_points_by_dac: BTreeMap<u16, Vec<T403TargetPoint>> = BTreeMap::new();
     let mut by_group: BTreeMap<String, Vec<ChannelTarget>> = BTreeMap::new();
     for assignment in &assignments {
@@ -2601,7 +2930,7 @@ pub fn solve_project_with_stimulus(
             sample_rate_hz,
             &loaded,
             channels,
-            &measured,
+            &fit_measurement,
         )?;
         match &mut design {
             None => design = Some(fit.design),
@@ -2810,6 +3139,36 @@ pub fn solve_project_with_stimulus(
     let budget = &admission.budget;
     // 求解说明 + stimulus 的逐字段来源备注：缺省值被替换/退回的原因必须能从产物里看出来
     // （T368：pre_seconds 是否叠加了 settle、为什么叠加，都在这里）。
+    let positions_json = match &positioning {
+        IrPositioning::Legacy => json!({
+            "design": DESIGN_POSITION,
+            "validation": HOLD_POSITION,
+            "mic_orientation": MIC_ORIENTATION,
+            "phase_ref": PHASE_REF,
+            "note": "the measure-only job records one microphone position; D1 and H1 alias the same measured curve, so this is a single-position fit (the validation position carries no independent data and is not a holdout)",
+        }),
+        IrPositioning::Multipoint(positions) => {
+            let declared: Vec<Value> = positions
+                .iter()
+                .map(|position| {
+                    json!({
+                        "position_id": position.position_id,
+                        "label": position.label,
+                        "role": position.role,
+                        "weight": position.weight,
+                        "holdout": position.is_holdout(),
+                    })
+                })
+                .collect();
+            json!({
+                "mode": "multipoint",
+                "mic_orientation": MIC_ORIENTATION,
+                "phase_ref": PHASE_REF,
+                "positions": declared,
+                "note": "multipoint fit consumes the real measured positions listed here: weighted design positions feed the PEQ fit, validation positions are independent holdout measurements (never fit inputs and never part of the design pass bits); order is deterministic by position_id",
+            })
+        }
+    };
     let mut solution_notes: Vec<Value> = vec![
         json!("the solve step reads the project measurement + analysis outputs and the per-group user target curves; it opens no device, plays nothing and applies nothing"),
         json!("the analysis quality gate runs again inside this step (same function as the analysis step): a failing gate is a structured failure and nothing is fitted"),
@@ -2882,13 +3241,7 @@ pub fn solve_project_with_stimulus(
             "quality": analysis.report["verdict"].clone(),
             "irs": ir_entries,
         },
-        "positions": {
-            "design": DESIGN_POSITION,
-            "validation": HOLD_POSITION,
-            "mic_orientation": MIC_ORIENTATION,
-            "phase_ref": PHASE_REF,
-            "note": "the measure-only job records one microphone position; D1 and H1 alias the same measured curve, so this is a single-position fit (the validation position carries no independent data and is not a holdout)",
-        },
+        "positions": positions_json,
         "targets": target_blocks,
         "channels": channel_blocks,
         "plan": {
@@ -3368,5 +3721,264 @@ mod tests {
         let error =
             ensure_one_ir_per_channel(&[ambiguous]).expect_err("orphan metadata must fail closed");
         assert!(error.contains("ambiguous position metadata"), "{error}");
+    }
+
+    fn positioned_ir(
+        channel: u32,
+        position_id: Option<&str>,
+        label: Option<&str>,
+        role: Option<&str>,
+        weight: Option<f64>,
+    ) -> IrArtifact {
+        let mut ir = ir_at(channel, position_id);
+        ir.position_label = label.map(str::to_string);
+        ir.position_role = role.map(str::to_string);
+        ir.position_weight = weight;
+        ir
+    }
+
+    fn measured_curve_at(marker: f64) -> MeasuredCurve {
+        MeasuredCurve {
+            grid: vec![100.0, 1_000.0, 10_000.0],
+            values_db: vec![marker, 0.0, marker - 3.0],
+            sha256: format!("{marker:.1}"),
+        }
+    }
+
+    fn channel_target(dac: u16) -> ChannelTarget {
+        ChannelTarget {
+            dac,
+            group: "all".to_string(),
+            curve: "curve".to_string(),
+        }
+    }
+
+    #[test]
+    fn classify_ir_positions_preserves_real_roles_weights_and_labels() {
+        let irs = vec![
+            positioned_ir(0, Some("front"), Some("Front"), Some("design"), Some(0.5)),
+            positioned_ir(1, Some("front"), Some("Front"), Some("design"), Some(0.5)),
+            positioned_ir(0, Some("mid"), None, None, Some(2.0)),
+            positioned_ir(1, Some("mid"), None, None, Some(2.0)),
+            positioned_ir(0, Some("rear"), Some("Rear"), Some("validation"), None),
+            positioned_ir(1, Some("rear"), Some("Rear"), Some("validation"), None),
+        ];
+        let IrPositioning::Multipoint(positions) = classify_ir_positions(&irs).expect("valid")
+        else {
+            panic!("positioned IRs must classify as multipoint");
+        };
+        assert_eq!(positions.len(), 3);
+        assert_eq!(positions[0].position_id, "front");
+        assert_eq!(positions[0].label, "Front");
+        assert_eq!(positions[0].role, "design");
+        assert_eq!(positions[0].weight, 0.5);
+        // 缺省 role 必须是 design，缺省 weight 必须是 1.0；label 缺省回退到 position_id。
+        assert_eq!(positions[1].position_id, "mid");
+        assert_eq!(positions[1].label, "mid");
+        assert_eq!(positions[1].role, "design");
+        assert_eq!(positions[1].weight, 2.0);
+        assert_eq!(positions[2].role, "validation");
+        assert_eq!(positions[2].weight, 1.0);
+        assert!(positions[2].is_holdout());
+        // 旧单点（没有 position_*）保持 Legacy。
+        assert!(matches!(
+            classify_ir_positions(&[ir_at(0, None), ir_at(1, None)]),
+            Ok(IrPositioning::Legacy)
+        ));
+    }
+
+    #[test]
+    fn build_multipoint_fit_inputs_uses_each_real_position_curve() {
+        let positions = vec![
+            ResolvedPosition {
+                position_id: "front".to_string(),
+                label: "Front".to_string(),
+                role: "design",
+                weight: 0.5,
+            },
+            ResolvedPosition {
+                position_id: "mid".to_string(),
+                label: "Mid".to_string(),
+                role: "design",
+                weight: 2.0,
+            },
+            ResolvedPosition {
+                position_id: "rear".to_string(),
+                label: "Rear".to_string(),
+                role: "validation",
+                weight: 1.0,
+            },
+        ];
+        let channels = vec![channel_target(0), channel_target(1)];
+        let mut measured: MeasuredByPosition = BTreeMap::new();
+        for (p_index, position) in positions.iter().enumerate() {
+            let mut per_channel = BTreeMap::new();
+            for channel in &channels {
+                // 每个测点/通道都有不同的曲线，任何别名/覆盖都会被抓到。
+                let marker = 10.0 * (p_index as f64 + 1.0) + f64::from(channel.dac);
+                per_channel.insert(channel.dac, measured_curve_at(marker));
+            }
+            measured.insert(position.position_id.clone(), per_channel);
+        }
+        let (plan, curves) =
+            build_multipoint_fit_inputs("demo", "stereo", 48_000, &channels, &positions, &measured)
+                .expect("valid multipoint fit inputs");
+        assert_eq!(plan.positions.len(), 3);
+        assert_eq!(plan.design_positions().count(), 2);
+        assert_eq!(plan.validation_positions().count(), 1);
+        assert_eq!(plan.positions[0].label, "Front");
+        assert_eq!(plan.positions[0].weight, 0.5);
+        assert_eq!(plan.positions[1].weight, 2.0);
+        assert_eq!(plan.positions[2].role_str(), "validation");
+        assert!(plan
+            .positions
+            .iter()
+            .all(|p| p.mic_orientation.as_deref() == Some(MIC_ORIENTATION)));
+        assert_eq!(curves.len(), 6);
+        for (p_index, position) in positions.iter().enumerate() {
+            for channel in &channels {
+                let name = channel_name(channel.dac);
+                let curve = curves
+                    .iter()
+                    .find(|curve| curve.position == position.label && curve.channel == name)
+                    .expect("real position x channel curve");
+                let marker = 10.0 * (p_index as f64 + 1.0) + f64::from(channel.dac);
+                assert_eq!(curve.points[0].mag_db, marker);
+                assert_eq!(curve.points[2].mag_db, marker - 3.0);
+            }
+        }
+    }
+
+    #[test]
+    fn build_multipoint_fit_inputs_rejects_invalid_plans_and_missing_coverage() {
+        let channels = vec![channel_target(0)];
+        let design_only = vec![ResolvedPosition {
+            position_id: "front".to_string(),
+            label: "Front".to_string(),
+            role: "design",
+            weight: 1.0,
+        }];
+        let mut measured: MeasuredByPosition = BTreeMap::new();
+        measured.insert("front".to_string(), {
+            let mut m = BTreeMap::new();
+            m.insert(0, measured_curve_at(1.0));
+            m
+        });
+        let error = build_multipoint_fit_inputs(
+            "demo",
+            "stereo",
+            48_000,
+            &channels,
+            &design_only,
+            &measured,
+        )
+        .expect_err("missing validation must fail");
+        assert_eq!(error.code, E_SOLVE_MEASUREMENT);
+        assert!(error.message.contains("validation"), "{}", error.message);
+
+        // 两个不同 position_id 用了同一个 label：positions 校验必须拒绝，不能静默合并。
+        let duplicate_labels = vec![
+            ResolvedPosition {
+                position_id: "front".to_string(),
+                label: "Same".to_string(),
+                role: "design",
+                weight: 1.0,
+            },
+            ResolvedPosition {
+                position_id: "rear".to_string(),
+                label: "Same".to_string(),
+                role: "validation",
+                weight: 1.0,
+            },
+        ];
+        measured.insert("rear".to_string(), {
+            let mut m = BTreeMap::new();
+            m.insert(0, measured_curve_at(2.0));
+            m
+        });
+        let error = build_multipoint_fit_inputs(
+            "demo",
+            "stereo",
+            48_000,
+            &channels,
+            &duplicate_labels,
+            &measured,
+        )
+        .expect_err("duplicate labels must fail");
+        assert_eq!(error.code, E_SOLVE_MEASUREMENT);
+
+        // 任一真实测点缺该通道的曲线：结构化失败，不拿别的测点顶替。
+        let valid = vec![
+            ResolvedPosition {
+                position_id: "front".to_string(),
+                label: "Front".to_string(),
+                role: "design",
+                weight: 1.0,
+            },
+            ResolvedPosition {
+                position_id: "rear".to_string(),
+                label: "Rear".to_string(),
+                role: "validation",
+                weight: 1.0,
+            },
+        ];
+        let mut partial = measured.clone();
+        partial.insert("rear".to_string(), BTreeMap::new());
+        let error =
+            build_multipoint_fit_inputs("demo", "stereo", 48_000, &channels, &valid, &partial)
+                .expect_err("missing channel at a position must fail");
+        assert_eq!(error.code, E_SOLVE_MEASUREMENT);
+        assert!(error.message.contains("channel 0"), "{}", error.message);
+        assert!(error.message.contains("rear"), "{}", error.message);
+    }
+
+    #[test]
+    fn classify_ir_positions_rejects_mixed_orphan_duplicate_and_invalid_metadata() {
+        let mixed = vec![
+            ir_at(0, None),
+            positioned_ir(1, Some("front"), None, None, None),
+        ];
+        let error = classify_ir_positions(&mixed).expect_err("mixed must fail");
+        assert!(error.contains("mixed position metadata"), "{error}");
+
+        let mut orphan = ir_at(0, None);
+        orphan.position_role = Some("design".to_string());
+        let error = classify_ir_positions(&[orphan]).expect_err("orphan must fail");
+        assert!(error.contains("ambiguous position metadata"), "{error}");
+
+        let duplicate = vec![
+            positioned_ir(0, Some("front"), None, None, None),
+            positioned_ir(0, Some("front"), None, None, None),
+        ];
+        let error = classify_ir_positions(&duplicate).expect_err("duplicate pair must fail");
+        assert!(error.contains("duplicate (channel 0"), "{error}");
+
+        let conflicting = vec![
+            positioned_ir(0, Some("front"), Some("Front"), Some("design"), Some(1.0)),
+            positioned_ir(1, Some("front"), Some("Front"), Some("design"), Some(2.0)),
+        ];
+        let error = classify_ir_positions(&conflicting).expect_err("conflicting weights fail");
+        assert!(error.contains("conflicting metadata"), "{error}");
+
+        let unknown_role = vec![positioned_ir(0, Some("front"), None, Some("holdout"), None)];
+        let error = classify_ir_positions(&unknown_role).expect_err("unknown role must fail");
+        assert!(error.contains("unknown role"), "{error}");
+
+        let invalid_weight = vec![positioned_ir(
+            0,
+            Some("front"),
+            None,
+            Some("design"),
+            Some(0.0),
+        )];
+        let error = classify_ir_positions(&invalid_weight).expect_err("zero weight must fail");
+        assert!(error.contains("weight"), "{error}");
+
+        let mixed_weight = vec![
+            positioned_ir(0, Some("front"), None, Some("design"), Some(1.0)),
+            positioned_ir(1, Some("front"), None, Some("validation"), Some(1.0)),
+        ];
+        let error = classify_ir_positions(&mixed_weight).expect_err("role conflict must fail");
+        assert!(error.contains("conflicting metadata"), "{error}");
     }
 }
