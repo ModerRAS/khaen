@@ -1780,16 +1780,7 @@ impl MeasureJobBackend {
             total_frames = total_frames
                 .saturating_add(capture.get("frames").and_then(Value::as_u64).unwrap_or(0));
             total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-            entries.push(json!({
-                "channel": capture.get("channel").cloned().unwrap_or(Value::Null),
-                "sample_rate_hz": capture.get("sample_rate_hz").cloned().unwrap_or(Value::Null),
-                "channels": capture.get("channels").cloned().unwrap_or(Value::Null),
-                "frames": capture.get("frames").cloned().unwrap_or(Value::Null),
-                "recorded_unix": capture.get("recorded_unix").cloned().unwrap_or(Value::Null),
-                "bytes": bytes.len(),
-                "sha256": actual,
-                "artifact": artifact,
-            }));
+            entries.push(measure_report_capture_entry(capture, bytes.len(), &actual));
         }
         ctx.report_progress(0.5);
         let (manifest_text, manifest_sha256) = verify_project_manifest(&project_dir)?;
@@ -3617,6 +3608,31 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
+}
+
+/// report.json 的单条 capture 摘要：保留索引中可选的多测点元数据（存在才带，旧报告形状不变）。
+fn measure_report_capture_entry(capture: &Value, bytes_len: usize, actual: &str) -> Value {
+    let mut entry = json!({
+        "channel": capture.get("channel").cloned().unwrap_or(Value::Null),
+        "sample_rate_hz": capture.get("sample_rate_hz").cloned().unwrap_or(Value::Null),
+        "channels": capture.get("channels").cloned().unwrap_or(Value::Null),
+        "frames": capture.get("frames").cloned().unwrap_or(Value::Null),
+        "recorded_unix": capture.get("recorded_unix").cloned().unwrap_or(Value::Null),
+        "bytes": bytes_len,
+        "sha256": actual,
+        "artifact": capture.get("artifact").cloned().unwrap_or(Value::Null),
+    });
+    for key in [
+        "position_id",
+        "position_label",
+        "position_role",
+        "position_weight",
+    ] {
+        if let Some(value) = capture.get(key) {
+            entry[key] = value.clone();
+        }
+    }
+    entry
 }
 
 #[cfg(test)]
@@ -6125,5 +6141,38 @@ mod tests {
         assert!(reason.contains("captures[0]"), "{index}");
         assert!(reason.contains("position_label"), "{index}");
         let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn measure_report_capture_entry_preserves_position_metadata_only_when_present() {
+        let mut capture = json!({
+            "channel": 0,
+            "artifact": "captures/ch0.wav",
+            "sha256": "old",
+            "bytes": 10,
+            "frames": 5,
+            "sample_rate_hz": 48000,
+            "channels": 1,
+            "recorded_unix": 123,
+        });
+        let plain = measure_report_capture_entry(&capture, 10, "old");
+        assert!(plain.get("position_id").is_none());
+        assert!(plain.get("position_label").is_none());
+        assert!(plain.get("position_role").is_none());
+        assert!(plain.get("position_weight").is_none());
+        assert_eq!(plain["channel"], json!(0));
+        assert_eq!(plain["artifact"], json!("captures/ch0.wav"));
+
+        capture["position_id"] = json!("seat-left");
+        capture["position_label"] = json!("Left seat");
+        capture["position_role"] = json!("validation");
+        capture["position_weight"] = json!(0.5);
+        let positioned = measure_report_capture_entry(&capture, 12, "new-sha");
+        assert_eq!(positioned["position_id"], json!("seat-left"));
+        assert_eq!(positioned["position_label"], json!("Left seat"));
+        assert_eq!(positioned["position_role"], json!("validation"));
+        assert_eq!(positioned["position_weight"], json!(0.5));
+        assert_eq!(positioned["bytes"], json!(12));
+        assert_eq!(positioned["sha256"], json!("new-sha"));
+        assert_eq!(positioned["artifact"], json!("captures/ch0.wav"));
     }
 }

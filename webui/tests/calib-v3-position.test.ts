@@ -11,6 +11,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
+import { parseMeasureReport } from '../src/api/calibV3.ts'
 import type { CalibV3Api, CalibV3MeasureJobRequest } from '../src/api/calibV3.ts'
 import type { CalibrationJobResponse } from '../src/api/calibration.ts'
 import {
@@ -242,4 +243,41 @@ test('页面与中英文案包含可选测点输入和说明', () => {
   assert.ok(zh.includes('不同的测点 ID'), '中文必须说明换测点 ID 重复测量')
   assert.ok(en.includes('Leave everything blank to keep the original single-point measurement'), '英文必须说明全空保持单点行为')
   assert.ok(en.includes('different position ID'), '英文必须说明换测点 ID 重复测量')
+})
+
+function reportWithCapture(captureExtra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    schema: 'khaen-calibration-measure-report/v1',
+    job_id: 'job-1',
+    kind: 'single_point_measure',
+    project: 'default',
+    captures: [{
+      channel: 0, sample_rate_hz: 48000, channels: 1, frames: 48000, recorded_unix: 1,
+      bytes: 100, sha256: 'a'.repeat(64), artifact: 'captures/ch0.wav',
+      ...captureExtra
+    }]
+  }
+}
+
+test('测量报告解析保留新版测点元数据，并兼容旧报告缺失字段', () => {
+  const legacy = parseMeasureReport(reportWithCapture())
+  assert.equal(legacy.captures[0].position_id, null)
+  assert.equal(legacy.captures[0].position_label, null)
+  assert.equal(legacy.captures[0].position_role, null)
+  assert.equal(legacy.captures[0].position_weight, null)
+  const positioned = parseMeasureReport(reportWithCapture({ position_id: 'seat_left', position_label: 'Left seat', position_role: 'validation', position_weight: 0.75 }))
+  assert.equal(positioned.captures[0].position_id, 'seat_left')
+  assert.equal(positioned.captures[0].position_label, 'Left seat')
+  assert.equal(positioned.captures[0].position_role, 'validation')
+  assert.equal(positioned.captures[0].position_weight, 0.75)
+})
+
+test('测量摘要页面包含已登记测点汇总与中英文案', () => {
+  const view = readFileSync(join(ROOT, 'src/views/CalibrationViewV2.vue'), 'utf8')
+  assert.match(view, /data-testid="measured-positions"/)
+  assert.match(view, /measuredPositions/)
+  const zh = readFileSync(join(ROOT, 'src/i18n/messages/calibV3.zh-CN.ts'), 'utf8')
+  const en = readFileSync(join(ROOT, 'src/i18n/messages/calibV3.en-US.ts'), 'utf8')
+  assert.match(zh, /已登记的测量位置/)
+  assert.match(en, /Registered measurement positions/)
 })

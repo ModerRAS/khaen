@@ -166,6 +166,28 @@ const measureSteps = computed(() => state.measure.job?.steps ?? [])
 
 const report = computed(() => state.measure.report)
 
+/** 最新测量报告中登记的测点（项目索引累积；旧单点报告没有 position_id，自然为空）。 */
+const measuredPositions = computed(() => {
+  const grouped = new Map<string, { id: string; label: string | null; role: string; weight: number | null; channels: number[] }>()
+  for (const capture of report.value?.captures ?? []) {
+    const id = typeof capture.position_id === 'string' && capture.position_id.length > 0 ? capture.position_id : null
+    if (id === null) continue
+    let item = grouped.get(id)
+    if (item === undefined) {
+      item = {
+        id,
+        label: typeof capture.position_label === 'string' && capture.position_label.length > 0 ? capture.position_label : null,
+        role: capture.position_role === 'validation' ? 'validation' : 'design',
+        weight: typeof capture.position_weight === 'number' ? capture.position_weight : null,
+        channels: []
+      }
+      grouped.set(id, item)
+    }
+    if (typeof capture.channel === 'number' && !item.channels.includes(capture.channel)) item.channels.push(capture.channel)
+  }
+  return Array.from(grouped.values())
+})
+
 /** 纯函数的翻译入口（store 里的文案函数不依赖 Vue/i18n 实例，便于单测）。 */
 const translate = (key: string, params?: Record<string, unknown>): string =>
   params === undefined ? t(key) : t(key, params)
@@ -1225,6 +1247,19 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
                 <div class="c3-facts__t">{{ t('calibV3.step1.summaryBytes') }}</div>
                 <div class="c3-facts__v k-mono">{{ capNumber(report.total_bytes) }}</div>
               </div>
+            </div>
+            <div v-if="measuredPositions.length > 0" class="c3-position-summary" data-testid="measured-positions">
+              <div class="c3-facts__t">{{ t('calibV3.step1.positionRecordedTitle') }}</div>
+              <p class="k-small k-dim">{{ t('calibV3.step1.positionRecordedHint') }}</p>
+              <ul class="c3-position-list">
+                <li v-for="position in measuredPositions" :key="position.id">
+                  <span class="k-mono">{{ position.id }}</span>
+                  <span v-if="position.label !== null">{{ position.label }}</span>
+                  <span>{{ t(position.role === 'validation' ? 'calibV3.step1.positionRoleValidation' : 'calibV3.step1.positionRoleDesign') }}</span>
+                  <span v-if="position.weight !== null">{{ t('calibV3.step1.positionRecordedWeight', { value: position.weight }) }}</span>
+                  <span class="k-mono">{{ t('calibV3.step1.positionRecordedChannels', { channels: position.channels.join(', ') }) }}</span>
+                </li>
+              </ul>
             </div>
             <p v-if="report.captures.length === 0" class="k-small k-dim">{{ t('calibV3.step1.summaryEmpty') }}</p>
             <div v-else class="k-scroll-x">

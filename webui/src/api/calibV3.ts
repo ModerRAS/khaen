@@ -283,6 +283,11 @@ export interface CalibV3MeasureCapture {
   bytes: number
   sha256: string
   artifact: string
+  /** 可选测量位置元数据（仅新版 daemon 的多测点 capture 带；旧报告为 null）。 */
+  position_id?: string | null
+  position_label?: string | null
+  position_role?: string | null
+  position_weight?: number | null
 }
 
 /** 一轮探针里某通道的实测（`level_search.rounds[].probes[]`）。 */
@@ -1093,7 +1098,11 @@ export function parseMeasureReport(body: unknown): CalibV3MeasureReport {
         recorded_unix: readNumber(record, 'recorded_unix', endpoint, 'captures[' + index + ']'),
         bytes: requireNumber(record, 'bytes', endpoint, 'captures[' + index + ']'),
         sha256: requireString(record, 'sha256', endpoint, 'captures[' + index + ']'),
-        artifact: requireString(record, 'artifact', endpoint, 'captures[' + index + ']')
+        artifact: requireString(record, 'artifact', endpoint, 'captures[' + index + ']'),
+        position_id: readString(record, 'position_id', endpoint, 'captures[' + index + ']'),
+        position_label: readString(record, 'position_label', endpoint, 'captures[' + index + ']'),
+        position_role: readString(record, 'position_role', endpoint, 'captures[' + index + ']'),
+        position_weight: readNumber(record, 'position_weight', endpoint, 'captures[' + index + ']')
       }
     }),
     verdict: readString(root, 'verdict', endpoint, 'body'),
