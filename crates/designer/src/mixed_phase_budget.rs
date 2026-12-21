@@ -417,6 +417,7 @@ pub fn design_with_common_delay_budget(
     let available_for_fir_samples = total_budget_samples - other_stages_samples;
     let mut candidates: Vec<CommonDelayCandidate> = Vec::new();
     let mut last_error: Option<MixedPhaseError> = None;
+    let mut attempt_log: Vec<String> = Vec::new();
     for &delay_fraction in &request.delay_fractions {
         let system_delay = ((available_for_fir_samples as f64) * delay_fraction).floor() as usize;
         if system_delay == 0 || system_delay > u32::MAX as usize {
@@ -426,13 +427,21 @@ pub fn design_with_common_delay_budget(
         let mut all_lanes_designed = true;
         for (lane_index, lane) in lanes.iter().enumerate() {
             let Some(fir_delay) = system_delay.checked_sub(lane.peak) else {
+                attempt_log.push(format!(
+                    "D_sys={system_delay} lane{lane_index}: 系统目标延迟不足以覆盖 IR 峰 {}",
+                    lane.peak
+                ));
                 all_lanes_designed = false;
                 break;
             };
             if fir_delay == 0 || fir_delay > u32::MAX as usize {
+                attempt_log.push(format!(
+                    "D_sys={system_delay} lane{lane_index}: FIR D={fir_delay} 非法"
+                ));
                 all_lanes_designed = false;
                 break;
             }
+            let mut lane_error: Option<MixedPhaseError> = None;
             let mut best: Option<CommonDelayLaneCandidate> = None;
             for &taps in &request.taps_candidates {
                 if fir_delay >= taps {
@@ -490,13 +499,23 @@ pub fn design_with_common_delay_budget(
                                 best = Some(candidate);
                             }
                         }
-                        Err(err) => last_error = Some(err),
+                        Err(err) => {
+                            last_error = Some(err.clone());
+                            lane_error = Some(err);
+                        }
                     }
                 }
             }
             match best {
                 Some(c) => lane_results.push(c),
                 None => {
+                    let why = match &lane_error {
+                        Some(err) => format!("所有 taps/相位候选设计失败，最后错误：{err}"),
+                        None => "没有 taps 候选 > FIR D".to_string(),
+                    };
+                    attempt_log.push(format!(
+                        "D_sys={system_delay} lane{lane_index} FIR D={fir_delay}: {why}"
+                    ));
                     all_lanes_designed = false;
                     break;
                 }
@@ -525,10 +544,18 @@ pub fn design_with_common_delay_budget(
         });
     }
     if candidates.is_empty() {
-        return Err(BudgetOptimizerError::NoDesign(match last_error {
-            Some(e) => format!("没有共同系统延迟候选成功：{e}"),
-            None => "共同系统延迟候选不足以覆盖各 lane IR 峰或 taps".to_string(),
-        }));
+        let detail = if attempt_log.is_empty() {
+            "所有 D_sys 候选均为 0 或超出 u32".to_string()
+        } else {
+            attempt_log.join("；")
+        };
+        let suffix = match last_error {
+            Some(e) => format!("；最后错误：{e}"),
+            None => String::new(),
+        };
+        return Err(BudgetOptimizerError::NoDesign(format!(
+            "没有共同系统延迟候选成功：{detail}{suffix}"
+        )));
     }
     let mut best_index = 0usize;
     for i in 1..candidates.len() {
