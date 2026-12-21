@@ -9,9 +9,9 @@
 //! host 侧模块（capture/stage_backend/compile_apply/fit_wiring），见迁移报告。
 
 // WBS T60（校准 job 公共契约）集成测试（5 tests）。
-#[path = "T60/job_contract.rs"]
-mod t60_job_contract;
+#[path = "job_contract/job_contract.rs"]
+mod job_contract;
 
 // WBS T61（逐输出扫频 / 渲染时间轴公共契约）集成测试。
-#[path = "T61/sweep_contract.rs"]
-mod t61_sweep_contract;
+#[path = "sweep_contract/sweep_contract.rs"]
+mod sweep_contract;

@@ -3095,6 +3095,6 @@ pub fn load_resume_state(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod t63_tests {
-    include!("../tests/T63/positions_contract.rs");
+mod positions_contract_tests {
+    include!("../tests/positions_contract/positions_contract.rs");
 }

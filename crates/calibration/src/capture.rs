@@ -3772,8 +3772,8 @@ pub fn finalize_electrical_loopback(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod t62_tests {
-    include!("../tests/T62/umik_capture.rs");
+mod umik_capture_tests {
+    include!("../tests/umik_capture/umik_capture.rs");
 }
 
 #[cfg(test)]

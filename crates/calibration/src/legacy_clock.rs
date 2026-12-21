@@ -2141,5 +2141,5 @@ const _: () = {
 
 #[cfg(test)]
 mod clock_tests {
-    include!("../tests/T19/clock_models.rs");
+    include!("../tests/clock_models/clock_models.rs");
 }

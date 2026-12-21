@@ -2546,8 +2546,8 @@ impl PhaseFitArtifacts {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod t65_tests {
+mod phase_fit_tests {
     use super::*;
 
-    include!("../tests/T65/phase_fit_cases.rs");
+    include!("../tests/phase_fit_cases/phase_fit_cases.rs");
 }

@@ -1377,6 +1377,6 @@ impl<'a> JsonParser<'a> {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod t70h_tests {
-    include!("../tests/T70h/offline_job.rs");
+mod offline_job_tests {
+    include!("../tests/offline_job/offline_job.rs");
 }

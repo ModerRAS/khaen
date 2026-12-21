@@ -4592,5 +4592,5 @@ mod emperor_target_fir {
 
 #[cfg(test)]
 mod peq_fit_tests {
-    include!("../tests/T64/peq_fit_cases.rs");
+    include!("../tests/peq_fit_cases/peq_fit_cases.rs");
 }

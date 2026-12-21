@@ -5407,18 +5407,18 @@ pub fn run_board_measurement_with_engine(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod t67_tests {
+mod stage_backend_tests {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/T67/stage_backend.rs"
+        "/tests/stage_backend/stage_backend.rs"
     ));
 }
 
 #[cfg(test)]
-mod t75_rt60_tests {
+mod rt60_integration_tests {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/T75/rt60_integration.rs"
+        "/tests/rt60_integration/rt60_integration.rs"
     ));
 }
 
