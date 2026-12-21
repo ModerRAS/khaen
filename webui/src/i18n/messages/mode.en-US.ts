@@ -76,7 +76,8 @@ const messages = {
       statusUnknown: 'Runtime status is unreadable: the safe/faulted write lock is unknown (writes are disabled only when safe/faulted is actually reported).',
       foreignDraft: 'The control plane already holds a draft for another surface (surface={surface}): this prepare will replace it (single pending slot).',
       noopCommit: 'This commit was a no-op (changed=false, applied_block not reported).',
-      lockedDraft: 'Safe/faulted state: the staged draft cannot be committed (read-only); it can still be discarded (abort).'
+      lockedDraft: 'Safe/faulted state: the staged draft cannot be committed (read-only); it can still be discarded (abort).',
+      statusReadbackFailed: 'Reading runtime status failed ({code} · {detail}): "Current mode" above may still show the last successful value, not the just-committed result.'
     },
     receipt: {
       title: 'Mode commit receipt',

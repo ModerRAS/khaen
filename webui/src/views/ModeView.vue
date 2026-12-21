@@ -60,7 +60,7 @@ interface KvRow {
 }
 
 const { t, locale } = useI18n({ useScope: 'global' })
-const { state: statusState } = useStatusPolling()
+const { state: statusState, refresh: refreshStatus } = useStatusPolling()
 
 /** 目标模式（本地选择；未 prepare/commit 前不代表任何运行态）。 */
 const target = ref<RunMode | null>(null)
@@ -208,6 +208,16 @@ const notices = computed<Array<{ tone: 'warn' | 'danger' | 'info'; text: string 
   if (statusData.value === null) {
     banners.push({ tone: 'info', text: t('mode.notice.statusUnknown') })
   }
+  if (statusState.error !== null) {
+    const error = statusState.error
+    banners.push({
+      tone: 'warn',
+      text: t('mode.notice.statusReadbackFailed', {
+        code: error.code,
+        detail: error.detail ?? t(error.i18nKey)
+      })
+    })
+  }
   if (safe.value) {
     banners.push({
       tone: 'warn',
@@ -319,6 +329,9 @@ async function onCommit(): Promise<void> {
   }
   lastCommit.value = ack
   lastCommitAt.value = controlState.lastCommitAt
+  // T485: 回执不是设备回读。「当前模式」只认 /api/status 的 mode，成功后立即刷新，
+  // 不等下一次 5s 轮询（否则成功瞬间仍显示旧模式，且读取失败没有任何提示）。
+  await refreshStatus()
   ElMessage.success(t('control.toast.committed'))
 }
 

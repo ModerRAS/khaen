@@ -76,7 +76,8 @@ const messages = {
       statusUnknown: '运行状态不可读：安全/故障写锁状态未知（只在读到 safe/faulted 时禁用写入）。',
       foreignDraft: '控制面已有其它界面的草稿（surface={surface}）：本次 prepare 会替换它（后端单 pending 槽）。',
       noopCommit: '本次提交为空操作（changed=false，applied_block 未上报）。',
-      lockedDraft: '安全态/故障态：已准备的草稿禁止提交（只读）；仍可丢弃（abort）。'
+      lockedDraft: '安全态/故障态：已准备的草稿禁止提交（只读）；仍可丢弃（abort）。',
+      statusReadbackFailed: '运行状态读取失败（{code} · {detail}）：上方「当前模式」可能仍是最后一次成功值，不代表刚刚提交的结果。'
     },
     receipt: {
       title: '模式提交回执',
