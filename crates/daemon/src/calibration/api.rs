@@ -613,6 +613,11 @@ pub(crate) async fn create_job(
                     "levels",
                     "bands",
                     "probe",
+                    // 多测点位置元数据（可选；语义校验在 validate_measure_inputs）。
+                    "position_id",
+                    "position_label",
+                    "position_role",
+                    "position_weight",
                 ],
                 "inputs",
             ) {
@@ -912,6 +917,10 @@ fn parse_measure_inputs(object: &Map<String, Value>) -> Result<MeasureJobInputs,
     let levels = parse_measure_levels(object)?;
     let bands = parse_measure_bands(object)?;
     let probe = parse_measure_probe(object)?;
+    let position_id = optional_string(object, "position_id", "inputs.position_id")?;
+    let position_label = optional_string(object, "position_label", "inputs.position_label")?;
+    let position_role = optional_string(object, "position_role", "inputs.position_role")?;
+    let position_weight = optional_number(object, "position_weight", "inputs.position_weight")?;
     Ok(MeasureJobInputs {
         project,
         channels,
@@ -921,6 +930,10 @@ fn parse_measure_inputs(object: &Map<String, Value>) -> Result<MeasureJobInputs,
         levels,
         bands,
         probe,
+        position_id,
+        position_label,
+        position_role,
+        position_weight,
     })
 }
 
@@ -936,6 +949,22 @@ fn optional_number(
         Some(_) => Err(CalibrationError::invalid_request(
             field,
             format!("{field} must be a number"),
+        )),
+    }
+}
+
+/// 可选字符串字段（缺省/`null` = None；不是字符串 -> 400，字段名带完整路径）。
+fn optional_string(
+    object: &Map<String, Value>,
+    key: &str,
+    field: &str,
+) -> Result<Option<String>, CalibrationError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(CalibrationError::invalid_request(
+            field,
+            format!("{field} must be a string"),
         )),
     }
 }
@@ -3416,7 +3445,20 @@ mod tests {
         );
         // probe 只给 seconds：repeats 必须落到缺省 1 遍（不是 0）。
         object.insert("probe".into(), json!({ "seconds": 0.5 }));
+        // 多测点位置元数据：REST 只做类型转发，语义校验交给 validate_measure_inputs。
+        object.insert("position_id".into(), json!("H03"));
+        object.insert("position_label".into(), json!("Main"));
+        object.insert("position_role".into(), json!("design"));
+        object.insert("position_weight".into(), json!(1.25));
         let inputs = parse_measure_inputs(&object).expect("合法形状");
+        assert_eq!(inputs.position_id.as_deref(), Some("H03"), "{inputs:?}");
+        assert_eq!(inputs.position_label.as_deref(), Some("Main"), "{inputs:?}");
+        assert_eq!(
+            inputs.position_role.as_deref(),
+            Some("design"),
+            "{inputs:?}"
+        );
+        assert_eq!(inputs.position_weight, Some(1.25), "{inputs:?}");
         assert_eq!(inputs.target_spl_db, Some(80.0), "{inputs:?}");
         assert_eq!(
             inputs.levels,
@@ -3444,11 +3486,31 @@ mod tests {
             "{inputs:?}"
         );
 
-        // 省略全部新字段 = 与 T371 逐字一致的空集合。
+        // 省略全部新字段 = 与 T371 逐字一致的空集合（位置字段也全为 None）。
         let mut plain = Map::new();
         plain.insert("audible".into(), json!(true));
         let inputs = parse_measure_inputs(&plain).expect("老形状");
         assert!(inputs.level_inputs().is_empty(), "{inputs:?}");
+        assert_eq!(inputs.position_id, None, "{inputs:?}");
+        assert_eq!(inputs.position_label, None, "{inputs:?}");
+        assert_eq!(inputs.position_role, None, "{inputs:?}");
+        assert_eq!(inputs.position_weight, None, "{inputs:?}");
+        // 显式 null 与省略等价（None），不会误报类型错。
+        for key in [
+            "position_id",
+            "position_label",
+            "position_role",
+            "position_weight",
+        ] {
+            let mut with_null = Map::new();
+            with_null.insert("audible".into(), json!(true));
+            with_null.insert(key.into(), Value::Null);
+            let inputs = parse_measure_inputs(&with_null).expect("null = 缺省");
+            assert_eq!(inputs.position_id, None, "{key}");
+            assert_eq!(inputs.position_label, None, "{key}");
+            assert_eq!(inputs.position_role, None, "{key}");
+            assert_eq!(inputs.position_weight, None, "{key}");
+        }
 
         // 形状错：400 + details.field 指到具体字段（稳定码是 invalid_request）。
         for (key, value, field) in [
@@ -3475,6 +3537,10 @@ mod tests {
                 json!({ "seconds": 1.0, "loops": 2 }),
                 "inputs.probe.loops",
             ),
+            ("position_id", json!(7), "inputs.position_id"),
+            ("position_label", json!([]), "inputs.position_label"),
+            ("position_role", json!(false), "inputs.position_role"),
+            ("position_weight", json!("heavy"), "inputs.position_weight"),
         ] {
             let mut bad = Map::new();
             bad.insert("audible".into(), json!(true));

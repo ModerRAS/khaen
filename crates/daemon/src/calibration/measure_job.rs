@@ -877,6 +877,18 @@ pub struct MeasureJobInputs {
     /// 探针扫频形状（T372b：只在闭环里用；None = 短扫频 1 s × 1 遍）。
     #[serde(default)]
     pub probe: Option<MeasureProbeSpec>,
+    /// 多测点位置 id（None = 旧版单点采集，索引条目不带任何 position_* 字段）。
+    #[serde(default)]
+    pub position_id: Option<String>,
+    /// 测点显示标签（只在给 position_id 时允许；trim 后非空且 <=128 字符）。
+    #[serde(default)]
+    pub position_label: Option<String>,
+    /// 测点角色（只在给 position_id 时允许；恰好 "design" 或 "validation"）。
+    #[serde(default)]
+    pub position_role: Option<String>,
+    /// 测点权重（只在给 position_id 时允许；有限数且在 0.05..=2.0）。
+    #[serde(default)]
+    pub position_weight: Option<f64>,
 }
 
 impl MeasureJobInputs {
@@ -1010,8 +1022,98 @@ pub fn resolve_project_id(
     Ok(default_project.to_string())
 }
 
+/// 多测点 position_id 的最大字节数（ASCII）。
+const POSITION_ID_MAX_BYTES: usize = 64;
+/// 多测点 position_label trim 后的最大字符数。
+const POSITION_LABEL_MAX_CHARS: usize = 128;
+/// 多测点 position_weight 允许区间。
+const POSITION_WEIGHT_MIN: f64 = 0.05;
+const POSITION_WEIGHT_MAX: f64 = 2.0;
+
+/// position_id：1..=64 字节 ASCII [A-Za-z0-9_-]。
+fn is_valid_position_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= POSITION_ID_MAX_BYTES
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// position_label：trim 后非空且 <=128 字符。
+fn is_valid_position_label(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty() && trimmed.chars().count() <= POSITION_LABEL_MAX_CHARS
+}
+
+/// position_role：恰好 "design" 或 "validation"。
+fn is_valid_position_role(value: &str) -> bool {
+    value == "design" || value == "validation"
+}
+
+/// position_weight：有限数且在 0.05..=2.0。
+fn is_valid_position_weight(value: f64) -> bool {
+    value.is_finite() && (POSITION_WEIGHT_MIN..=POSITION_WEIGHT_MAX).contains(&value)
+}
+
+/// 校验本 job 的多测点元数据；任何 position_* 都不给时是空操作（旧行为逐字不变）。
+fn validate_measure_position_inputs(inputs: &MeasureJobInputs) -> Result<(), (String, String)> {
+    let Some(position_id) = inputs.position_id.as_deref() else {
+        for (field, present) in [
+            ("position_label", inputs.position_label.is_some()),
+            ("position_role", inputs.position_role.is_some()),
+            ("position_weight", inputs.position_weight.is_some()),
+        ] {
+            if present {
+                return Err((
+                    format!("inputs.{field}"),
+                    format!("inputs.{field} requires inputs.position_id"),
+                ));
+            }
+        }
+        return Ok(());
+    };
+    if !is_valid_position_id(position_id) {
+        return Err((
+            "inputs.position_id".to_string(),
+            format!(
+                "inputs.position_id must be 1..={POSITION_ID_MAX_BYTES} bytes of ASCII [A-Za-z0-9_-], got {position_id:?}"
+            ),
+        ));
+    }
+    if let Some(label) = inputs.position_label.as_deref() {
+        if !is_valid_position_label(label) {
+            return Err((
+                "inputs.position_label".to_string(),
+                format!(
+                    "inputs.position_label must be non-empty after trimming and at most {POSITION_LABEL_MAX_CHARS} characters"
+                ),
+            ));
+        }
+    }
+    if let Some(role) = inputs.position_role.as_deref() {
+        if !is_valid_position_role(role) {
+            return Err((
+                "inputs.position_role".to_string(),
+                "inputs.position_role must be exactly \"design\" or \"validation\"".to_string(),
+            ));
+        }
+    }
+    if let Some(weight) = inputs.position_weight {
+        if !is_valid_position_weight(weight) {
+            return Err((
+                "inputs.position_weight".to_string(),
+                format!(
+                    "inputs.position_weight must be a finite number in [{POSITION_WEIGHT_MIN}, {POSITION_WEIGHT_MAX}]"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 服务层/backend 共用的输入校验（返回 `(字段, 原因)`）。
 pub fn validate_measure_inputs(inputs: &MeasureJobInputs) -> Result<(), (String, String)> {
+    validate_measure_position_inputs(inputs)?;
     if let Some(channels) = &inputs.channels {
         if channels.is_empty() {
             return Err((
@@ -1545,6 +1647,7 @@ impl MeasureJobBackend {
             &receipt_bytes,
             &verified,
             &declarations,
+            &self.inputs,
             previous_index,
         );
         let index_bytes = serde_json::to_vec_pretty(&index).map_err(|error| {
@@ -2623,7 +2726,11 @@ fn receipt_levels(
 ///
 /// 逐采集声明按**声道**挂到对应条目上：合并时每条 capture 各带自己那一份电平/频段，
 /// 不同 job 之间互不覆盖。
-fn captured_entries(verified: &[VerifiedCapture], declarations: &[CaptureStimulus]) -> Vec<Value> {
+fn captured_entries(
+    verified: &[VerifiedCapture],
+    declarations: &[CaptureStimulus],
+    position: &MeasureJobInputs,
+) -> Vec<Value> {
     verified
         .iter()
         .map(|capture| {
@@ -2653,6 +2760,19 @@ fn captured_entries(verified: &[VerifiedCapture], declarations: &[CaptureStimulu
                     entry["stimulus_source"] = Value::Object(declaration.source.clone());
                 }
             }
+            // 多测点元数据：只在给了 position_id 时落盘；缺省时条目的键与旧版逐字一致。
+            if let Some(position_id) = position.position_id.as_deref() {
+                entry["position_id"] = json!(position_id);
+                if let Some(label) = &position.position_label {
+                    entry["position_label"] = json!(label);
+                }
+                if let Some(role) = &position.position_role {
+                    entry["position_role"] = json!(role);
+                }
+                if let Some(weight) = position.position_weight {
+                    entry["position_weight"] = json!(weight);
+                }
+            }
             entry
         })
         .collect()
@@ -2667,6 +2787,7 @@ enum PreviousIndex {
 }
 
 /// 可合并的上一份索引：旧捕获条目 + 写入历史（都按时间序，供累加）。
+#[derive(Debug)]
 struct MergeSource {
     /// 规范化后的旧捕获条目（本次没测的声道原样保留）。
     captures: Vec<Value>,
@@ -2748,15 +2869,21 @@ fn parse_previous_index(raw: &Value, project: &str) -> Result<MergeSource, Strin
         .and_then(Value::as_array)
         .ok_or_else(|| "the previous measurement index has no captures array".to_string())?;
     let mut normalized = Vec::with_capacity(captures.len());
-    let mut seen: Vec<u32> = Vec::with_capacity(captures.len());
+    let mut seen: Vec<(u32, String)> = Vec::with_capacity(captures.len());
     for (position, capture) in captures.iter().enumerate() {
-        let (channel, entry) = normalize_previous_capture(capture, position)?;
-        if seen.contains(&channel) {
+        let (channel, position_id, entry) = normalize_previous_capture(capture, position)?;
+        let identity = (channel, position_id.clone());
+        if seen.contains(&identity) {
+            let detail = if position_id.is_empty() {
+                "without position_id".to_string()
+            } else {
+                format!("with position_id {position_id:?}")
+            };
             return Err(format!(
-                "the previous measurement index lists channel {channel} twice (captures[{position}]): a merged index must keep exactly one capture per channel"
+                "the previous measurement index lists channel {channel} twice {detail} (captures[{position}]): a merged index must keep exactly one capture per (channel, position_id)"
             ));
         }
-        seen.push(channel);
+        seen.push(identity);
         normalized.push(entry);
     }
     let jobs = previous_jobs(object, &job_id)?;
@@ -2769,7 +2896,11 @@ fn parse_previous_index(raw: &Value, project: &str) -> Result<MergeSource, Strin
 }
 
 /// 规范化一条旧捕获条目（只认本索引自己写的字段；值原样保留，畸形整条拒绝）。
-fn normalize_previous_capture(capture: &Value, position: usize) -> Result<(u32, Value), String> {
+/// 返回 `(channel, position_id, 条目)`；无 position_id 的旧条目返回空串（与旧行为同一身份键）。
+fn normalize_previous_capture(
+    capture: &Value,
+    position: usize,
+) -> Result<(u32, String, Value), String> {
     let context = format!("the previous measurement index captures[{position}]");
     let object = capture
         .as_object()
@@ -2842,7 +2973,74 @@ fn normalize_previous_capture(capture: &Value, position: usize) -> Result<(u32, 
         }
         entry["stimulus_source"] = raw.clone();
     }
-    Ok((channel, entry))
+    let position_id = normalize_previous_position(object, &context, &mut entry)?;
+    Ok((channel, position_id, entry))
+}
+
+/// 规范化旧条目的多测点元数据：无 position_id 时禁止任何 position_* 键；
+/// 有则按与输入校验同一套规则校验，原值写回条目。返回身份用的 position_id（缺省空串）。
+fn normalize_previous_position(
+    object: &serde_json::Map<String, Value>,
+    context: &str,
+    entry: &mut Value,
+) -> Result<String, String> {
+    const POSITION_KEYS: [&str; 4] = [
+        "position_id",
+        "position_label",
+        "position_role",
+        "position_weight",
+    ];
+    let Some(raw_id) = object.get("position_id") else {
+        for key in POSITION_KEYS.iter().skip(1) {
+            if object.contains_key(*key) {
+                return Err(format!("{context} has {key} without position_id"));
+            }
+        }
+        return Ok(String::new());
+    };
+    let position_id = raw_id
+        .as_str()
+        .ok_or_else(|| format!("{context} position_id is not a JSON string ({raw_id})"))?;
+    if !is_valid_position_id(position_id) {
+        return Err(format!(
+            "{context} position_id {position_id:?} must be 1..={POSITION_ID_MAX_BYTES} bytes of ASCII [A-Za-z0-9_-]"
+        ));
+    }
+    entry["position_id"] = json!(position_id);
+    if let Some(raw) = object.get("position_label") {
+        let label = raw
+            .as_str()
+            .ok_or_else(|| format!("{context} position_label is not a JSON string ({raw})"))?;
+        if !is_valid_position_label(label) {
+            return Err(format!(
+                "{context} position_label must be non-empty after trimming and at most {POSITION_LABEL_MAX_CHARS} characters"
+            ));
+        }
+        entry["position_label"] = json!(label);
+    }
+    if let Some(raw) = object.get("position_role") {
+        let role = raw
+            .as_str()
+            .ok_or_else(|| format!("{context} position_role is not a JSON string ({raw})"))?;
+        if !is_valid_position_role(role) {
+            return Err(format!(
+                "{context} position_role must be exactly \"design\" or \"validation\", got {role:?}"
+            ));
+        }
+        entry["position_role"] = json!(role);
+    }
+    if let Some(raw) = object.get("position_weight") {
+        let weight = raw
+            .as_f64()
+            .filter(|weight| is_valid_position_weight(*weight))
+            .ok_or_else(|| {
+                format!(
+                    "{context} position_weight must be a finite number in [{POSITION_WEIGHT_MIN}, {POSITION_WEIGHT_MAX}] ({raw})"
+                )
+            })?;
+        entry["position_weight"] = json!(weight);
+    }
+    Ok(position_id.to_string())
 }
 
 /// 只允许普通相对路径组件（无盘符/绝对路径/`..`），与 `verify_captures` 同一判据。
@@ -2981,19 +3179,39 @@ fn normalize_receipt_entry(entry: &Value) -> Result<Value, String> {
     Ok(receipt_history_entry(job_id, artifact, &sha256, bytes))
 }
 
-/// 合并捕获条目：同声道用本次 job 的条目替换旧条目，本次没测的声道原样保留；按声道升序。
+/// 合并捕获条目：同 `(channel, position_id)` 用本次 job 的条目替换旧条目，
+/// 其他声道/位置原样保留；按声道、position_id 升序（稳定排序保留同键先序）。
 fn merge_capture_entries(previous: Vec<Value>, current: &[Value]) -> Vec<Value> {
-    let measured: Vec<u32> = current.iter().filter_map(entry_channel).collect();
+    let measured: Vec<(u32, &str)> = current
+        .iter()
+        .filter_map(|entry| entry_channel(entry).map(|channel| (channel, entry_position_id(entry))))
+        .collect();
     let mut merged: Vec<Value> = previous
         .into_iter()
         .filter(|entry| match entry_channel(entry) {
-            Some(channel) => !measured.contains(&channel),
+            Some(channel) => !measured.contains(&(channel, entry_position_id(entry))),
             None => true,
         })
         .collect();
     merged.extend(current.iter().cloned());
-    merged.sort_by_key(|entry| entry_channel(entry).unwrap_or(u32::MAX));
+    merged.sort_by(|a, b| {
+        let key = |entry: &Value| {
+            (
+                entry_channel(entry).unwrap_or(u32::MAX),
+                entry_position_id(entry).to_string(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
     merged
+}
+
+/// 索引条目的 position_id（缺失 = 空串，与旧条目同一身份键）。
+fn entry_position_id(entry: &Value) -> &str {
+    entry
+        .get("position_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
 }
 
 /// 索引条目的声道（`None` = 条目里没有可用的 channel）。
@@ -3083,6 +3301,7 @@ fn merge_previous_index(
 ///
 /// T365：`previous` 可用时把旧索引里本次没测的声道并进来（同一工程分批测量 = 累加）。
 /// T371：`declarations` 是回执里逐采集的生效声明（电平/扫频形状），按声道写进 capture 条目。
+#[allow(clippy::too_many_arguments)]
 fn capture_index_json(
     job_id: &str,
     project: &str,
@@ -3090,11 +3309,12 @@ fn capture_index_json(
     receipt_bytes: &[u8],
     verified: &[VerifiedCapture],
     declarations: &[CaptureStimulus],
+    position: &MeasureJobInputs,
     previous: PreviousIndex,
 ) -> Value {
     let merged = merge_previous_index(
         previous,
-        captured_entries(verified, declarations),
+        captured_entries(verified, declarations, position),
         job_id,
         receipt_bytes,
     );
@@ -3740,6 +3960,19 @@ mod tests {
         })
     }
 
+    fn position_capture(
+        channel: u32,
+        position_id: Option<&str>,
+        sha_seed: u8,
+        bytes: u64,
+    ) -> Value {
+        let mut entry = capture_entry(channel, sha_seed, bytes);
+        if let Some(position_id) = position_id {
+            entry["position_id"] = json!(position_id);
+        }
+        entry
+    }
+
     fn previous_index_json(job_id: &str, project: &str, captures: Vec<Value>) -> Value {
         json!({
             "schema": CAPTURE_INDEX_SCHEMA,
@@ -3824,6 +4057,30 @@ mod tests {
             receipt_bytes,
             measured,
             &declarations,
+            &MeasureJobInputs::default(),
+            read_previous_index(&measurement_dir.join(PROJECT_MEASUREMENT_INDEX), "demo"),
+        )
+    }
+
+    /// 同上，但带本 job 的多测点位置元数据（旧调用走 `MeasureJobInputs::default()` 完全不变）。
+    fn next_batch_with_position(
+        measurement_dir: &Path,
+        job_id: &str,
+        receipt_bytes: &[u8],
+        measured: &[VerifiedCapture],
+        position: &MeasureJobInputs,
+    ) -> Value {
+        let receipt = receipt_stub();
+        let declarations =
+            receipt_stimulus_declarations(&receipt).expect("per-capture stimulus declarations");
+        capture_index_json(
+            job_id,
+            "demo",
+            &receipt,
+            receipt_bytes,
+            measured,
+            &declarations,
+            position,
             read_previous_index(&measurement_dir.join(PROJECT_MEASUREMENT_INDEX), "demo"),
         )
     }
@@ -5438,6 +5695,435 @@ mod tests {
         );
         let details = failure.details.as_ref().expect("探针失败也要 details");
         assert_eq!(details.get("exit_code"), Some(&FailureDetail::Integer(4)));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // -----------------------------------------------------------------
+    // 多测点位置元数据：输入校验 / 落盘 / 跨批次合并
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn measure_inputs_validate_position_metadata() {
+        let mut inputs = MeasureJobInputs {
+            position_id: Some("H03_s-W".to_string()),
+            position_label: Some("  Main  ".to_string()),
+            position_role: Some("design".to_string()),
+            position_weight: Some(0.05),
+            ..MeasureJobInputs::default()
+        };
+        validate_measure_inputs(&inputs).expect("valid design position");
+        inputs.position_role = Some("validation".to_string());
+        inputs.position_weight = Some(2.0);
+        inputs.position_id = Some("a".repeat(64));
+        inputs.position_label = Some("x".repeat(128));
+        validate_measure_inputs(&inputs).expect("boundary values are valid");
+
+        let cases: Vec<(&str, MeasureJobInputs, &str)> = vec![
+            (
+                "label without id",
+                MeasureJobInputs {
+                    position_label: Some("L".to_string()),
+                    ..MeasureJobInputs::default()
+                },
+                "inputs.position_label",
+            ),
+            (
+                "role without id",
+                MeasureJobInputs {
+                    position_role: Some("design".to_string()),
+                    ..MeasureJobInputs::default()
+                },
+                "inputs.position_role",
+            ),
+            (
+                "weight without id",
+                MeasureJobInputs {
+                    position_weight: Some(1.0),
+                    ..MeasureJobInputs::default()
+                },
+                "inputs.position_weight",
+            ),
+            (
+                "empty id",
+                MeasureJobInputs {
+                    position_id: Some(String::new()),
+                    ..MeasureJobInputs::default()
+                },
+                "inputs.position_id",
+            ),
+            (
+                "too long id",
+                MeasureJobInputs {
+                    position_id: Some("a".repeat(65)),
+                    ..MeasureJobInputs::default()
+                },
+                "inputs.position_id",
+            ),
+            (
+                "bad character in id",
+                MeasureJobInputs {
+                    position_id: Some("H 03".to_string()),
+                    ..MeasureJobInputs::default()
+                },
+                "inputs.position_id",
+            ),
+            (
+                "non-ascii id",
+                MeasureJobInputs {
+                    position_id: Some("位置".to_string()),
+                    ..MeasureJobInputs::default()
+                },
+                "inputs.position_id",
+            ),
+            (
+                "blank label",
+                MeasureJobInputs {
+                    position_id: Some("H03".to_string()),
+                    position_label: Some("   ".to_string()),
+                    ..MeasureJobInputs::default()
+                },
+                "inputs.position_label",
+            ),
+            (
+                "too long label",
+                MeasureJobInputs {
+                    position_id: Some("H03".to_string()),
+                    position_label: Some("x".repeat(129)),
+                    ..MeasureJobInputs::default()
+                },
+                "inputs.position_label",
+            ),
+            (
+                "unknown role",
+                MeasureJobInputs {
+                    position_id: Some("H03".to_string()),
+                    position_role: Some("Design".to_string()),
+                    ..MeasureJobInputs::default()
+                },
+                "inputs.position_role",
+            ),
+            (
+                "nan weight",
+                MeasureJobInputs {
+                    position_id: Some("H03".to_string()),
+                    position_weight: Some(f64::NAN),
+                    ..MeasureJobInputs::default()
+                },
+                "inputs.position_weight",
+            ),
+            (
+                "infinite weight",
+                MeasureJobInputs {
+                    position_id: Some("H03".to_string()),
+                    position_weight: Some(f64::INFINITY),
+                    ..MeasureJobInputs::default()
+                },
+                "inputs.position_weight",
+            ),
+            (
+                "weight below minimum",
+                MeasureJobInputs {
+                    position_id: Some("H03".to_string()),
+                    position_weight: Some(0.049),
+                    ..MeasureJobInputs::default()
+                },
+                "inputs.position_weight",
+            ),
+            (
+                "weight above maximum",
+                MeasureJobInputs {
+                    position_id: Some("H03".to_string()),
+                    position_weight: Some(2.001),
+                    ..MeasureJobInputs::default()
+                },
+                "inputs.position_weight",
+            ),
+        ];
+        for (name, inputs, field) in cases {
+            let (reported, reason) = validate_measure_inputs(&inputs).expect_err(name);
+            assert_eq!(reported, field, "{name}: {reason}");
+            assert!(!reason.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn capture_entries_persist_position_metadata_only_when_given() {
+        let verified = [
+            verified_capture(0, 0xa0, 1_234),
+            verified_capture(1, 0xb0, 2_345),
+        ];
+        // 旧输入：没有 position 字段 -> 条目与旧版逐键逐值一致（不出现任何 position_* 键）。
+        let legacy = captured_entries(&verified, &[], &MeasureJobInputs::default());
+        assert_eq!(
+            legacy[0],
+            json!({
+                "channel": 0,
+                "artifact": "capture/ch0.wav",
+                "bytes": 1_234,
+                "sha256": hex(0xa0),
+                "sample_rate_hz": 48_000,
+                "channels": 2,
+                "frames": 4_096,
+                "recorded_unix": 1_700_000_500u64,
+            })
+        );
+        for entry in &legacy {
+            let object = entry.as_object().expect("entry object");
+            assert!(object.keys().all(|key| !key.starts_with("position_")));
+            assert_eq!(object.len(), 8);
+        }
+
+        // 只给 position_id：只落 position_id，其余可选键不出现。
+        let id_only = MeasureJobInputs {
+            position_id: Some("H03".to_string()),
+            ..MeasureJobInputs::default()
+        };
+        let entries = captured_entries(&verified, &[], &id_only);
+        assert_eq!(entries[0]["position_id"], json!("H03"));
+        assert_eq!(entries[1]["position_id"], json!("H03"));
+        for entry in &entries {
+            let object = entry.as_object().expect("entry object");
+            assert!(!object.contains_key("position_label"));
+            assert!(!object.contains_key("position_role"));
+            assert!(!object.contains_key("position_weight"));
+        }
+
+        // 给全四个字段：只在该 job 的每个采集条目上加四个键。
+        let full = MeasureJobInputs {
+            position_id: Some("H03".to_string()),
+            position_label: Some("Main".to_string()),
+            position_role: Some("validation".to_string()),
+            position_weight: Some(1.25),
+            ..MeasureJobInputs::default()
+        };
+        let entries = captured_entries(&verified, &[], &full);
+        for entry in &entries {
+            assert_eq!(entry["position_id"], json!("H03"));
+            assert_eq!(entry["position_label"], json!("Main"));
+            assert_eq!(entry["position_role"], json!("validation"));
+            assert_eq!(entry["position_weight"], json!(1.25));
+        }
+
+        // 没有 position_id 时，即便绕过校验给了其它 position_* 字段也一个都不写。
+        let orphan = MeasureJobInputs {
+            position_label: Some("Main".to_string()),
+            position_role: Some("design".to_string()),
+            position_weight: Some(1.0),
+            ..MeasureJobInputs::default()
+        };
+        let entries = captured_entries(&verified, &[], &orphan);
+        for entry in &entries {
+            assert!(entry
+                .as_object()
+                .expect("entry object")
+                .keys()
+                .all(|key| !key.starts_with("position_")));
+        }
+    }
+
+    #[test]
+    fn merge_retains_positions_per_channel_and_replaces_same_position() {
+        let root = temp_project("merge-multi-position");
+        let measurement_dir = root.join("measurement");
+        let mut design_a = position_capture(0, Some("A"), 0xa0, 111);
+        design_a["position_label"] = json!("Old A");
+        design_a["position_role"] = json!("design");
+        design_a["position_weight"] = json!(0.75);
+        let previous = previous_index_json(
+            "job-old",
+            "demo",
+            vec![
+                capture_entry(0, 0x90, 100),
+                design_a,
+                position_capture(0, Some("B"), 0xb0, 222),
+                position_capture(1, Some("A"), 0xc0, 333),
+                capture_entry(1, 0xd0, 444),
+            ],
+        );
+        write_index(&measurement_dir, &previous);
+
+        let position = MeasureJobInputs {
+            position_id: Some("B".to_string()),
+            position_label: Some("New B".to_string()),
+            ..MeasureJobInputs::default()
+        };
+        let index = next_batch_with_position(
+            &measurement_dir,
+            "job-new",
+            b"receipt-new",
+            &[verified_capture(0, 0xbb, 555)],
+            &position,
+        );
+        assert_eq!(index["merged"], json!(true), "{index}");
+        assert_eq!(index["points"], json!(5), "{index}");
+        let captures = index["captures"].as_array().expect("captures array");
+        let identities: Vec<(u64, &str)> = captures
+            .iter()
+            .map(|entry| {
+                (
+                    entry["channel"].as_u64().expect("channel"),
+                    entry["position_id"].as_str().unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(
+            identities,
+            vec![(0, ""), (0, "A"), (0, "B"), (1, ""), (1, "A")]
+        );
+        assert_eq!(captures[0]["sha256"], json!(hex(0x90)));
+        assert_eq!(captures[1]["sha256"], json!(hex(0xa0)));
+        assert_eq!(captures[1]["position_label"], json!("Old A"));
+        assert_eq!(captures[1]["position_role"], json!("design"));
+        assert_eq!(captures[1]["position_weight"], json!(0.75));
+        assert_eq!(captures[2]["sha256"], json!(hex(0xbb)));
+        assert_eq!(captures[2]["bytes"], json!(555));
+        assert_eq!(captures[2]["position_label"], json!("New B"));
+        assert_eq!(captures[3]["sha256"], json!(hex(0xd0)));
+        assert_eq!(captures[4]["sha256"], json!(hex(0xc0)));
+
+        // 直接合并：同一通道不同 position_id 全保留，且按 (channel, position_id) 稳定排序。
+        let merged = merge_capture_entries(
+            vec![
+                position_capture(0, Some("Z"), 0x01, 10),
+                position_capture(0, Some("B"), 0x02, 20),
+            ],
+            &[position_capture(0, Some("A"), 0x03, 30)],
+        );
+        let ordered: Vec<&str> = merged
+            .iter()
+            .map(|entry| entry["position_id"].as_str().expect("position id"))
+            .collect();
+        assert_eq!(ordered, vec!["A", "B", "Z"]);
+        assert_eq!(merged[0]["sha256"], json!(hex(0x03)));
+        assert_eq!(merged[1]["sha256"], json!(hex(0x02)));
+        assert_eq!(merged[2]["sha256"], json!(hex(0x01)));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn merge_rejects_duplicate_identity_and_malformed_position_metadata() {
+        let duplicate_legacy = previous_index_json(
+            "job-old",
+            "demo",
+            vec![capture_entry(0, 0xa0, 100), capture_entry(0, 0xb0, 100)],
+        );
+        let error = parse_previous_index(&duplicate_legacy, "demo").expect_err("legacy duplicate");
+        assert!(error.contains("channel 0 twice"), "{error}");
+
+        let duplicate_same_position = previous_index_json(
+            "job-old",
+            "demo",
+            vec![
+                position_capture(0, Some("A"), 0xa0, 100),
+                position_capture(0, Some("A"), 0xb0, 100),
+            ],
+        );
+        let error =
+            parse_previous_index(&duplicate_same_position, "demo").expect_err("same position");
+        assert!(error.contains("channel 0"), "{error}");
+        assert!(error.contains("position"), "{error}");
+
+        let distinct_positions = previous_index_json(
+            "job-old",
+            "demo",
+            vec![
+                position_capture(0, Some("A"), 0xa0, 100),
+                position_capture(0, Some("B"), 0xb0, 100),
+            ],
+        );
+        let source = parse_previous_index(&distinct_positions, "demo").expect("two positions");
+        assert_eq!(source.captures.len(), 2);
+
+        let cases: Vec<(&str, Value)> = vec![
+            (
+                "position_label without id",
+                json!({ "position_label": "L" }),
+            ),
+            (
+                "position_role without id",
+                json!({ "position_role": "design" }),
+            ),
+            (
+                "position_weight without id",
+                json!({ "position_weight": 1.0 }),
+            ),
+            ("null position_id", json!({ "position_id": null })),
+            ("empty position_id", json!({ "position_id": "" })),
+            ("unsafe position_id", json!({ "position_id": "bad/id" })),
+            ("non-ascii position_id", json!({ "position_id": "位置" })),
+            ("long position_id", json!({ "position_id": "a".repeat(65) })),
+            (
+                "blank label",
+                json!({ "position_id": "A", "position_label": "   " }),
+            ),
+            (
+                "long label",
+                json!({ "position_id": "A", "position_label": "x".repeat(129) }),
+            ),
+            (
+                "label wrong type",
+                json!({ "position_id": "A", "position_label": 7 }),
+            ),
+            (
+                "bad role",
+                json!({ "position_id": "A", "position_role": "other" }),
+            ),
+            (
+                "role wrong type",
+                json!({ "position_id": "A", "position_role": true }),
+            ),
+            (
+                "weight too small",
+                json!({ "position_id": "A", "position_weight": 0.01 }),
+            ),
+            (
+                "weight too large",
+                json!({ "position_id": "A", "position_weight": 2.1 }),
+            ),
+            (
+                "weight wrong type",
+                json!({ "position_id": "A", "position_weight": "heavy" }),
+            ),
+        ];
+        for (name, patch) in cases {
+            let mut index =
+                previous_index_json("job-old", "demo", vec![capture_entry(1, 0xa0, 1_234)]);
+            let target = index["captures"][0]
+                .as_object_mut()
+                .expect("capture object");
+            for (key, value) in patch.as_object().expect("patch object") {
+                target.insert(key.clone(), value.clone());
+            }
+            let error = parse_previous_index(&index, "demo").expect_err(name);
+            assert!(error.contains("captures[0]"), "{name}: {error}");
+        }
+
+        // 落盘流程：上一份索引带畸形位置元数据 -> 整份不合并（不半份采用），原因写进索引。
+        let root = temp_project("merge-malformed-position");
+        let measurement_dir = root.join("measurement");
+        let mut broken = previous_index_json(
+            "job-old",
+            "demo",
+            vec![position_capture(0, Some("A"), 0xa0, 100)],
+        );
+        broken["captures"][0]["position_label"] = json!("orphan label without id");
+        broken["captures"][0]
+            .as_object_mut()
+            .expect("capture object")
+            .remove("position_id");
+        write_index(&measurement_dir, &broken);
+        let index = next_batch_with_position(
+            &measurement_dir,
+            "job-new",
+            b"receipt-new",
+            &[verified_capture(1, 0xb0, 200)],
+            &MeasureJobInputs::default(),
+        );
+        assert_eq!(index["merged"], json!(false), "{index}");
+        assert_eq!(index["points"], json!(1), "{index}");
+        let reason = index["merge_skipped_reason"].as_str().unwrap_or("");
+        assert!(reason.contains("captures[0]"), "{index}");
+        assert!(reason.contains("position_label"), "{index}");
         let _ = fs::remove_dir_all(root);
     }
 }

@@ -1720,6 +1720,14 @@ pub struct IndexedCapture {
     pub frames: u64,
     /// 该采集自己的测量声明（T371；索引没写就是空的 -> 回落请求/缺省）。
     pub stimulus: CaptureStimulusDeclaration,
+    /// 多测点位置 id（可选；索引没写 = None）。
+    pub position_id: Option<String>,
+    /// 多测点显示标签（可选，仅当有 position_id 时允许）。
+    pub position_label: Option<String>,
+    /// 多测点角色（可选，仅当有 position_id 时允许；"design" 或 "validation"）。
+    pub position_role: Option<String>,
+    /// 多测点权重（可选，仅当有 position_id 时允许；0.05..=2.0）。
+    pub position_weight: Option<f64>,
 }
 
 /// 解析后的测量索引。
@@ -1847,6 +1855,7 @@ pub fn parse_measurement_index(raw: &Value) -> Result<MeasurementIndex, Analysis
                 format!("captures[{position}].frames is 0"),
             ));
         }
+        let position_metadata = parse_position_metadata(entry, position)?;
         parsed.push(IndexedCapture {
             channel,
             artifact: artifact.to_string(),
@@ -1856,6 +1865,10 @@ pub fn parse_measurement_index(raw: &Value) -> Result<MeasurementIndex, Analysis
             channels: channels as u16,
             frames,
             stimulus: parse_capture_stimulus(entry, position)?,
+            position_id: position_metadata.position_id,
+            position_label: position_metadata.position_label,
+            position_role: position_metadata.position_role,
+            position_weight: position_metadata.position_weight,
         });
     }
     let mut seen: Vec<u32> = Vec::with_capacity(parsed.len());
@@ -1864,7 +1877,7 @@ pub fn parse_measurement_index(raw: &Value) -> Result<MeasurementIndex, Analysis
             return Err(AnalysisError::new(
                 E_ANALYSIS_MEASUREMENT,
                 format!(
-                    "the measurement index lists channel {} twice",
+                    "the measurement index lists channel {} twice (multi-position analysis is not available yet)",
                     capture.channel
                 ),
             ));
@@ -1874,6 +1887,121 @@ pub fn parse_measurement_index(raw: &Value) -> Result<MeasurementIndex, Analysis
     Ok(MeasurementIndex {
         project: project.to_string(),
         captures: parsed,
+    })
+}
+
+/// 一条捕获条目里解析出的可选多测点元数据。
+struct ParsedPositionMetadata {
+    position_id: Option<String>,
+    position_label: Option<String>,
+    position_role: Option<String>,
+    position_weight: Option<f64>,
+}
+
+/// 解析可选的多测点元数据：与写入端同一套规则；任何 position_* 都需要 position_id。
+fn parse_position_metadata(
+    entry: &serde_json::Map<String, Value>,
+    position: usize,
+) -> Result<ParsedPositionMetadata, AnalysisError> {
+    let context = format!("captures[{position}]");
+    let Some(raw_id) = entry.get("position_id") else {
+        for key in ["position_label", "position_role", "position_weight"] {
+            if entry.contains_key(key) {
+                return Err(AnalysisError::new(
+                    E_ANALYSIS_MEASUREMENT,
+                    format!("{context} has {key} without position_id"),
+                ));
+            }
+        }
+        return Ok(ParsedPositionMetadata {
+            position_id: None,
+            position_label: None,
+            position_role: None,
+            position_weight: None,
+        });
+    };
+    let position_id = raw_id.as_str().ok_or_else(|| {
+        AnalysisError::new(
+            E_ANALYSIS_MEASUREMENT,
+            format!("{context}.position_id must be a string ({raw_id})"),
+        )
+    })?;
+    if position_id.is_empty()
+        || position_id.len() > 64
+        || !position_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return Err(AnalysisError::new(
+            E_ANALYSIS_MEASUREMENT,
+            format!(
+                "{context}.position_id {position_id:?} must be 1..=64 bytes of ASCII [A-Za-z0-9_-]"
+            ),
+        ));
+    }
+    let position_label = match entry.get("position_label") {
+        None => None,
+        Some(raw) => {
+            let label = raw.as_str().ok_or_else(|| {
+                AnalysisError::new(
+                    E_ANALYSIS_MEASUREMENT,
+                    format!("{context}.position_label must be a string ({raw})"),
+                )
+            })?;
+            let trimmed = label.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 128 {
+                return Err(AnalysisError::new(
+                    E_ANALYSIS_MEASUREMENT,
+                    format!(
+                        "{context}.position_label must be non-empty after trimming and at most 128 characters"
+                    ),
+                ));
+            }
+            Some(label.to_string())
+        }
+    };
+    let position_role = match entry.get("position_role") {
+        None => None,
+        Some(raw) => {
+            let role = raw.as_str().ok_or_else(|| {
+                AnalysisError::new(
+                    E_ANALYSIS_MEASUREMENT,
+                    format!("{context}.position_role must be a string ({raw})"),
+                )
+            })?;
+            if role != "design" && role != "validation" {
+                return Err(AnalysisError::new(
+                    E_ANALYSIS_MEASUREMENT,
+                    format!(
+                        "{context}.position_role must be exactly \"design\" or \"validation\", got {role:?}"
+                    ),
+                ));
+            }
+            Some(role.to_string())
+        }
+    };
+    let position_weight = match entry.get("position_weight") {
+        None => None,
+        Some(raw) => {
+            let weight = raw
+                .as_f64()
+                .filter(|weight| weight.is_finite() && (0.05..=2.0).contains(weight))
+                .ok_or_else(|| {
+                    AnalysisError::new(
+                        E_ANALYSIS_MEASUREMENT,
+                        format!(
+                            "{context}.position_weight must be a finite number in [0.05, 2] ({raw})"
+                        ),
+                    )
+                })?;
+            Some(weight)
+        }
+    };
+    Ok(ParsedPositionMetadata {
+        position_id: Some(position_id.to_string()),
+        position_label,
+        position_role,
+        position_weight,
     })
 }
 
@@ -3802,5 +3930,106 @@ mod tests {
         assert!(detail.contains("25.0"), "{detail}");
         assert!(detail.contains("180.0"), "{detail}");
         assert!(outcome.pass, "report: {}", outcome.report);
+    }
+
+    /// 单条可解析的采集索引条目（最小合法形状；不碰磁盘）。
+    fn minimal_measurement_entry(channel: u32) -> Value {
+        json!({
+            "channel": channel,
+            "artifact": format!("capture/ch{channel}.wav"),
+            "sha256": "00".repeat(32),
+            "bytes": 128,
+            "sample_rate_hz": 48_000,
+            "channels": 1,
+            "frames": 16,
+        })
+    }
+
+    fn minimal_measurement_index(captures: Vec<Value>) -> Value {
+        json!({
+            "schema": CAPTURE_INDEX_SCHEMA,
+            "project": "demo",
+            "captures": captures,
+        })
+    }
+
+    #[test]
+    fn parse_measurement_index_keeps_optional_position_metadata() {
+        let mut first = minimal_measurement_entry(0);
+        first["position_id"] = json!("front-left");
+        first["position_label"] = json!("Front Left");
+        first["position_role"] = json!("design");
+        first["position_weight"] = json!(1.25);
+        let second = minimal_measurement_entry(1);
+        let raw = minimal_measurement_index(vec![first, second]);
+        let index = parse_measurement_index(&raw).expect("metadata entries parse");
+        assert_eq!(index.captures.len(), 2);
+        assert_eq!(index.captures[0].position_id.as_deref(), Some("front-left"));
+        assert_eq!(
+            index.captures[0].position_label.as_deref(),
+            Some("Front Left")
+        );
+        assert_eq!(index.captures[0].position_role.as_deref(), Some("design"));
+        assert_eq!(index.captures[0].position_weight, Some(1.25));
+        // 旧条目没有 position_* 键 -> 四个字段全 None（不猜）。
+        assert_eq!(index.captures[1].position_id, None);
+        assert_eq!(index.captures[1].position_label, None);
+        assert_eq!(index.captures[1].position_role, None);
+        assert_eq!(index.captures[1].position_weight, None);
+    }
+
+    #[test]
+    fn parse_measurement_index_rejects_invalid_position_metadata() {
+        let cases: [(&str, Value); 7] = [
+            ("empty position_id", json!("")),
+            ("non-ascii position_id", json!("前左")),
+            ("space in position_id", json!("front left")),
+            ("too long position_id", json!("a".repeat(65))),
+            ("blank position_label", json!("   ")),
+            ("unknown position_role", json!("reference")),
+            ("out-of-range position_weight", json!(2.5)),
+        ];
+        for (name, bad_value) in cases {
+            let mut entry = minimal_measurement_entry(0);
+            let key = if name.contains("label") {
+                "position_label"
+            } else if name.contains("role") {
+                "position_role"
+            } else if name.contains("weight") {
+                "position_weight"
+            } else {
+                "position_id"
+            };
+            entry[key] = bad_value;
+            if key != "position_id" {
+                entry["position_id"] = json!("front-left");
+            }
+            let raw = minimal_measurement_index(vec![entry]);
+            let error = parse_measurement_index(&raw).expect_err(name);
+            assert_eq!(error.code(), E_ANALYSIS_MEASUREMENT, "{name}: {error:?}");
+        }
+        // 没有 position_id 却带任何 position_* 键（包括显式 null）必须拒，不静默丢。
+        for key in ["position_label", "position_role", "position_weight"] {
+            let mut entry = minimal_measurement_entry(0);
+            entry[key] = Value::Null;
+            let raw = minimal_measurement_index(vec![entry]);
+            let error = parse_measurement_index(&raw).expect_err(key);
+            assert_eq!(error.code(), E_ANALYSIS_MEASUREMENT, "{key}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn parse_measurement_index_still_rejects_duplicate_channels_with_different_positions() {
+        let mut first = minimal_measurement_entry(0);
+        first["position_id"] = json!("front-left");
+        first["position_label"] = json!("Front Left");
+        let mut second = minimal_measurement_entry(0);
+        second["position_id"] = json!("front-right");
+        second["position_label"] = json!("Front Right");
+        let raw = minimal_measurement_index(vec![first, second]);
+        let error = parse_measurement_index(&raw)
+            .expect_err("multi-position analysis is not available yet");
+        assert_eq!(error.code(), E_ANALYSIS_MEASUREMENT);
+        assert!(error.message().contains("channel 0"), "{error:?}");
     }
 }
