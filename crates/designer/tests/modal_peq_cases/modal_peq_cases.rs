@@ -339,7 +339,7 @@ fn wrap_deg(d: f64) -> f64 {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t41_peaking_invariants_v5() {
+fn peaking_invariants_v5() {
     let cases = [(1000.0_f64, 1.0, 6.0), (80.0, 1.2, -4.5)];
     for (f0, q, g) in cases {
         let bq = Biquad::from_params(BandType::Peaking, f0, q, g, 48000.0).unwrap();
@@ -359,7 +359,7 @@ fn t41_peaking_invariants_v5() {
 }
 
 #[test]
-fn t41_shelf_invariants_v6() {
+fn shelf_invariants_v6() {
     // 100 Hz / −3 dB / S=0.7 low shelf：f0 半增益，DC=g，Nyquist=0
     let low = Biquad::from_params(BandType::LowShelf, 100.0, 0.7, -3.0, 48000.0).unwrap();
     assert_approx(
@@ -400,7 +400,7 @@ fn t41_shelf_invariants_v6() {
 }
 
 #[test]
-fn t41_shelf_slope_semantics() {
+fn shelf_slope_semantics() {
     // CONTRACT v1.1：shelf 的 q 字段是 RBJ slope S；CamillaDSP 映射 slope=12*S
     for s in [0.1, 0.5, 0.7, 1.0] {
         let band = ModalBand::from_params(BandType::LowShelf, 100.0, s, -3.0, 48000.0).unwrap();
@@ -419,7 +419,7 @@ fn t41_shelf_slope_semantics() {
 }
 
 #[test]
-fn t41_peaking_bandwidth_informative_v7() {
+fn peaking_bandwidth_informative_v7() {
     fn half_gain_ratio(f0: f64, q: f64, gain_db: f64) -> f64 {
         let fs = 48000.0;
         let bq = Biquad::from_params(BandType::Peaking, f0, q, gain_db, fs).unwrap();
@@ -463,7 +463,7 @@ fn t41_peaking_bandwidth_informative_v7() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t41_band_type_parse_rejects_unknown() {
+fn band_type_parse_rejects_unknown() {
     use BandType::*;
     assert_eq!(BandType::parse("peaking").unwrap(), Peaking);
     assert_eq!(BandType::parse("low_shelf").unwrap(), LowShelf);
@@ -480,7 +480,7 @@ fn t41_band_type_parse_rejects_unknown() {
 }
 
 #[test]
-fn t41_numeric_bounds_reject() {
+fn numeric_bounds_reject() {
     expect_code(
         Biquad::from_params(BandType::Peaking, 19.9, 5.0, 0.0, 48000.0),
         E_PEQ_FREQ,
@@ -517,7 +517,7 @@ fn t41_numeric_bounds_reject() {
 }
 
 #[test]
-fn t41_fs_and_channel_name_validation() {
+fn fs_and_channel_name_validation() {
     for fs in [44100u32, 48000, 88200, 96000] {
         assert!(validate_sample_rate(fs).is_ok(), "fs {fs} 应合法");
         assert!(ChannelPeq::new("FL", 0).is_ok());
@@ -538,7 +538,7 @@ fn t41_fs_and_channel_name_validation() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t41_prediction_dc_nyquist_and_stability() {
+fn prediction_dc_nyquist_and_stability() {
     let mut ch = ChannelPeq::new("FL", 0).unwrap();
     ch.push_band(ModalBand::from_params(BandType::LowShelf, 100.0, 0.7, -3.0, 48000.0).unwrap());
     ch.push_band(ModalBand::from_params(BandType::HighShelf, 8000.0, 0.5, 2.0, 48000.0).unwrap());
@@ -559,7 +559,7 @@ fn t41_prediction_dc_nyquist_and_stability() {
 }
 
 #[test]
-fn t41_pole_radius_v15() {
+fn pole_radius_v15() {
     // V15：30 Hz / −12 dB / Q=20 → 极点半径 0.999804
     let band = ModalBand::from_params(BandType::Peaking, 30.0, 20.0, -12.0, 48000.0).unwrap();
     assert_approx(
@@ -572,7 +572,7 @@ fn t41_pole_radius_v15() {
 }
 
 #[test]
-fn t41_f32_requires_f64_v15() {
+fn f32_requires_f64_v15() {
     // V15 固定网格（2001 点）f32 量化后最大偏差：30 Hz/−12/Q20 → 0.19646（>0.1 → 必须 f64）
     // 40 Hz/−10/Q16 → 0.03974（f32 可）；25 Hz/−8/Q12 → 0.12813（>0.1）。容差 0.01 dB（本实现独立复算）。
     let cases = [
@@ -613,7 +613,7 @@ fn sample_design() -> PeqDesign {
 }
 
 #[test]
-fn t41_export_schema_and_determinism() {
+fn export_schema_and_determinism() {
     let design = sample_design();
     let json = design.to_json();
     assert_eq!(json, design.to_json(), "to_json 必须确定性");
@@ -698,7 +698,7 @@ fn t41_export_schema_and_determinism() {
 }
 
 #[test]
-fn t41_self_consistency_export_vs_fields() {
+fn self_consistency_export_vs_fields() {
     // §5.6.1：由 band 字段解析计算的级联响应 vs 由导出 b/a 系数计算的响应，
     // 20 Hz–20 kHz、1/48 oct 网格：差 ≤0.1 dB / 1°。
     let design = sample_design();
@@ -766,7 +766,7 @@ fn t41_self_consistency_export_vs_fields() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t41_limits_modal_peakings_and_shelves() {
+fn limits_modal_peakings_and_shelves() {
     let fs = 48000u32;
     let limits = PeqLimits::producer(DesignMode::ModalOnly, false, [20.0, 250.0]);
     let mut ch = ChannelPeq::new("FL", 0).unwrap();
@@ -791,7 +791,7 @@ fn t41_limits_modal_peakings_and_shelves() {
 }
 
 #[test]
-fn t41_modal_only_cut_policy() {
+fn modal_only_cut_policy() {
     let fs = 48000u32;
     let limits = PeqLimits::producer(DesignMode::ModalOnly, false, [20.0, 250.0]);
     // 模态带内 peaking 正增益 → 只切策略拒绝（allow_boost 对模态段无效）
@@ -817,7 +817,7 @@ fn t41_modal_only_cut_policy() {
 }
 
 #[test]
-fn t41_wideband_boost_policy() {
+fn wideband_boost_policy() {
     let fs = 48000u32;
     // 非模态 peaking 正增益：默认 cap 0 → 拒绝
     let ch = channel_with("FL", vec![peaking_band(1000.0, 1.0, 2.0)]);
@@ -847,7 +847,7 @@ fn t41_wideband_boost_policy() {
 }
 
 #[test]
-fn t41_design_validation() {
+fn design_validation() {
     expect_code(PeqDesign::new(12345, DesignMode::ModalOnly), E_PEQ_FS);
     let mut design = PeqDesign::new(48000, DesignMode::ModalOnly).unwrap();
     expect_code(design.validate().map(|_| ()), E_PEQ_CHANNELS);
@@ -879,7 +879,7 @@ fn t41_design_validation() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t41_fir_tail_required_len_examples() {
+fn fir_tail_required_len_examples() {
     // spec §5.7 例子：r=0.999 → 11508 samples（239.75 ms @48k）；r=0.9995 → 23021
     assert_eq!(fir_required_len(0.999), 11508);
     assert_eq!(fir_required_len(0.9995), 23021);
@@ -889,7 +889,7 @@ fn t41_fir_tail_required_len_examples() {
 }
 
 #[test]
-fn t41_fir_tail_rejects_extreme_modal_band() {
+fn fir_tail_rejects_extreme_modal_band() {
     // 30 Hz/−12/Q20（V15）极点半径 0.999804：4096 常规 FIR 远不够，必须拒绝并给出所需长度
     let ch = channel_with(
         "FL",
@@ -914,7 +914,7 @@ fn t41_fir_tail_rejects_extreme_modal_band() {
 }
 
 #[test]
-fn t41_fir_tail_mild_band_passes() {
+fn fir_tail_mild_band_passes() {
     // 1 kHz/−6/Q1 的温和段：4096 taps 尾长满足 → 允许 FIR 近似
     let ch = channel_with("FL", vec![peaking_band(1000.0, 1.0, -6.0)]);
     let report = ch.check_iir_to_fir(4096).unwrap();
@@ -947,7 +947,7 @@ fn flat_target(lo: f64, hi: f64) -> Vec<CurvePoint> {
 }
 
 #[test]
-fn t41_compare_flat_original_passes() {
+fn compare_flat_original_passes() {
     let original = flat_curve(20.0, 20000.0, 1000, 0.0);
     let target = flat_target(20.0, 20000.0);
     let ch = ChannelPeq::new("FL", 0).unwrap();
@@ -972,7 +972,7 @@ fn t41_compare_flat_original_passes() {
 }
 
 #[test]
-fn t41_compare_detected_design_improves_and_passes() {
+fn compare_detected_design_improves_and_passes() {
     let fs = 48000.0;
     let curve = synth_modal_curve(fs, &[(80.0, 8.0, 6.0)], false, 0.0, 1200, 20.0, 2000.0, 7);
     let mut cfg = ModalDetectConfig::default();
@@ -1022,7 +1022,7 @@ fn t41_compare_detected_design_improves_and_passes() {
 }
 
 #[test]
-fn t41_compare_overcut_fails_2a() {
+fn compare_overcut_fails_2a() {
     let original = synth_modal_curve(
         48000.0,
         &[(80.0, 8.0, 6.0)],
@@ -1042,7 +1042,7 @@ fn t41_compare_overcut_fails_2a() {
 }
 
 #[test]
-fn t41_compare_boost_band_fails_2a() {
+fn compare_boost_band_fails_2a() {
     let original = flat_curve(20.0, 20000.0, 1000, 0.0);
     let target = flat_target(20.0, 20000.0);
     // 平直原始曲线上加正增益段 → 模态带内峰高出目标 >+3 dB → 2a FAIL
@@ -1053,7 +1053,7 @@ fn t41_compare_boost_band_fails_2a() {
 }
 
 #[test]
-fn t41_compare_new_narrow_notch_fails_2b() {
+fn compare_new_narrow_notch_fails_2b() {
     let original = flat_curve(20.0, 20000.0, 1000, 0.0);
     let target = flat_target(20.0, 20000.0);
     // 模态带外（1 kHz）加 −8 dB 窄缺口：2a 只看模态带 → 通过；2b 新增 >6 dB 窄带缺口 → FAIL
@@ -1069,7 +1069,7 @@ fn t41_compare_new_narrow_notch_fails_2b() {
 }
 
 #[test]
-fn t41_compare_reports_raw_1_24_oct() {
+fn compare_reports_raw_1_24_oct() {
     // 1/3 oct 平滑会掩盖窄事件：必须另报 1/24 oct 原始分辨率最大偏差（§5.6.2b 第 5 条）
     let mut original = flat_curve(20.0, 20000.0, 4000, 0.0);
     let spike = Biquad::from_params(BandType::Peaking, 1000.0, 15.0, 8.0, 48000.0).unwrap();
@@ -1095,7 +1095,7 @@ fn t41_compare_reports_raw_1_24_oct() {
 }
 
 #[test]
-fn t41_compare_partial_coverage_warns() {
+fn compare_partial_coverage_warns() {
     let original = flat_curve(20.0, 1000.0, 400, 0.0);
     let target = flat_target(20.0, 1000.0);
     let ch = ChannelPeq::new("FL", 0).unwrap();
@@ -1105,7 +1105,7 @@ fn t41_compare_partial_coverage_warns() {
 }
 
 #[test]
-fn t41_compare_invalid_curve() {
+fn compare_invalid_curve() {
     let unsorted = vec![CurvePoint::new(100.0, 0.0), CurvePoint::new(50.0, 0.0)];
     let target = flat_target(20.0, 20000.0);
     let ch = ChannelPeq::new("FL", 0).unwrap();
@@ -1140,7 +1140,7 @@ fn fixture_modes() -> Vec<(f64, f64, f64)> {
 }
 
 #[test]
-fn t41_detect_eight_modes_synthetic_fixture() {
+fn detect_eight_modes_synthetic_fixture() {
     // 8 个已知模态 + 宽带倾斜 + 噪声；至少两个真实 Q>10（12/18/14/15/20）
     let fs = 48000.0;
     let modes = fixture_modes();
@@ -1200,7 +1200,7 @@ fn t41_detect_eight_modes_synthetic_fixture() {
 }
 
 #[test]
-fn t41_detect_flat_and_valley_produce_no_bands() {
+fn detect_flat_and_valley_produce_no_bands() {
     let flat = flat_curve(20.0, 500.0, 600, 0.0);
     let cfg = ModalDetectConfig::default();
     assert!(
@@ -1220,7 +1220,7 @@ fn t41_detect_flat_and_valley_produce_no_bands() {
 }
 
 #[test]
-fn t41_detect_q_unresolved_on_coarse_grid() {
+fn detect_q_unresolved_on_coarse_grid() {
     // 粗网格（1/3 oct 中心频率）+ 窄模态 Q=30 → 网格不可分辨 → q_unresolved，Q 取网格最细值
     let fs = 48000.0;
     let freqs = [
@@ -1267,7 +1267,7 @@ fn t41_detect_q_unresolved_on_coarse_grid() {
 }
 
 #[test]
-fn t41_detect_merge_and_max_bands() {
+fn detect_merge_and_max_bands() {
     let fs = 48000.0;
     // 两个峰相距 < 1/6 oct → 合并为一段（requirements 5 AC6）
     let curve = synth_modal_curve(
@@ -1297,7 +1297,7 @@ fn config_max_bands(cfg: &mut ModalDetectConfig, max_bands: usize) {
 }
 
 #[test]
-fn t41_design_from_curve_json_evidence() {
+fn design_from_curve_json_evidence() {
     // 证据用样例：curve → 检测 → khaen-modal-peq/v1 JSON（--nocapture 日志写入 evidence/T41）
     let fs = 48000.0;
     let curve = synth_modal_curve(

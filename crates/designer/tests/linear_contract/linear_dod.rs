@@ -33,7 +33,7 @@ fn print_verification(tag: &str, v: &khaen_designer::linear::LinearVerification)
 }
 
 #[test]
-fn t10_dod_lowpass_511_normative_grid() {
+fn dod_lowpass_511_normative_grid() {
     let spec = LinearSpec::lowpass(48_000.0, 511, 18_000.0, 20_000.0);
     let d = design(&spec).expect("LP design");
     let v = verify_linear(&spec, &d.coeffs).expect("LP verify");
@@ -70,7 +70,7 @@ fn t10_dod_lowpass_511_normative_grid() {
 }
 
 #[test]
-fn t10_dod_highpass_symmetric_513_normative_grid() {
+fn dod_highpass_symmetric_513_normative_grid() {
     // A_s=60 有余量：整段阻带峰值严格 < −A_s（Lead 裁决 A 要求）。
     let spec = LinearSpec::highpass(48_000.0, 513, 5_000.0, 5_500.0).with_attenuation(60.0);
     let d = design(&spec).expect("HP design");
@@ -100,7 +100,7 @@ fn t10_dod_highpass_symmetric_513_normative_grid() {
 }
 
 #[test]
-fn t10_dod_highpass_antisymmetric_512_normative_grid() {
+fn dod_highpass_antisymmetric_512_normative_grid() {
     let spec = LinearSpec::highpass(48_000.0, 512, 5_000.0, 5_500.0)
         .with_attenuation(60.0)
         .with_symmetry(Symmetry::Antisymmetric);
@@ -115,7 +115,7 @@ fn t10_dod_highpass_antisymmetric_512_normative_grid() {
 }
 
 #[test]
-fn t10_dod_highpass_to_nyquist_type_iv() {
+fn dod_highpass_to_nyquist_type_iv() {
     // 判据 9：antisymmetric 偶数 taps（Type IV）允许通带到 0.5fs（H(π)!=0）。
     let spec = LinearSpec::highpass_to_nyquist(48_000.0, 512, 5_000.0, 5_500.0)
         .with_attenuation(60.0)
@@ -133,7 +133,7 @@ fn t10_dod_highpass_to_nyquist_type_iv() {
 }
 
 #[test]
-fn t10_dod_blackman_harris_window_compact() {
+fn dod_blackman_harris_window_compact() {
     let spec = LinearSpec::lowpass(48_000.0, 511, 18_000.0, 20_000.0)
         .with_window(WindowKind::BlackmanHarris);
     let d = design_checked_with(&spec, &AnalysisOptions::compact(spec.taps)).expect("BH design");
@@ -145,7 +145,7 @@ fn t10_dod_blackman_harris_window_compact() {
 }
 
 #[test]
-fn t10_dod_96k_lowpass_compact() {
+fn dod_96k_lowpass_compact() {
     let spec = LinearSpec::lowpass(96_000.0, 1023, 20_000.0, 22_000.0);
     let d = design(&spec).expect("96k design");
     let v = verify_linear_with(&spec, &d.coeffs, &AnalysisOptions::compact(spec.taps))

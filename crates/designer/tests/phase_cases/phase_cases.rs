@@ -51,7 +51,7 @@ fn impl_approx(a: &[f64], b: &[f64], tol: f64, what: &str) {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t40_constants_and_error_table() {
+fn constants_and_error_table() {
     assert_eq!(TOOL_KIND, "phase-delay-polarity");
     assert_eq!(TOOL_VERSION, "0.1.0");
     assert_eq!(MIN_WINDOW_TAPS, 63);
@@ -119,7 +119,7 @@ fn t40_constants_and_error_table() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t40_integer_delay_analytic_vector() {
+fn integer_delay_analytic_vector() {
     let fs = 48_000.0;
     let d = integer(fs, 7);
     assert_eq!(d.taps, 8, "最小支撑 L=D+1");
@@ -151,7 +151,7 @@ fn t40_integer_delay_analytic_vector() {
 }
 
 #[test]
-fn t40_integer_zero_identity() {
+fn integer_zero_identity() {
     let d = integer(48_000.0, 0);
     assert_eq!(d.taps, 1);
     assert_eq!(d.coefficients, vec![1.0]);
@@ -171,7 +171,7 @@ fn t40_integer_zero_identity() {
 }
 
 #[test]
-fn t40_integer_padded_taps_support() {
+fn integer_padded_taps_support() {
     let fs = 48_000.0;
     let d = design_integer(&IntegerDelaySpec::new(fs, 7).with_taps(64)).unwrap();
     assert_eq!(d.taps, 64);
@@ -191,7 +191,7 @@ fn t40_integer_padded_taps_support() {
 }
 
 #[test]
-fn t40_integer_delay_rejections() {
+fn integer_delay_rejections() {
     // taps < D+1。
     let e = expect_code(
         design_integer(&IntegerDelaySpec::new(48_000.0, 7).with_taps(7)),
@@ -247,7 +247,7 @@ fn t40_integer_delay_rejections() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t40_fractional_v11_kaiser_vector() {
+fn fractional_v11_kaiser_vector() {
     let fs = 48_000.0;
     let d = v11(fs);
     assert_eq!(d.taps, 63);
@@ -320,7 +320,7 @@ fn t40_fractional_v11_kaiser_vector() {
 }
 
 #[test]
-fn t40_fractional_support_shift_and_taps() {
+fn fractional_support_shift_and_taps() {
     let fs = 48_000.0;
     // D=100.5, Lw=63 => c=31, shift=69, support L=132。
     let d = design_fractional(&FractionalDelaySpec::windowed_sinc(fs, 100.5)).unwrap();
@@ -346,7 +346,7 @@ fn t40_fractional_support_shift_and_taps() {
 }
 
 #[test]
-fn t40_fractional_hann_and_blackman_harris() {
+fn fractional_hann_and_blackman_harris() {
     let fs = 48_000.0;
     // Hann 63-tap 在 0.9·fs/2 的 GD 偏差约 0.045 samples > 0.02：全带判据 FAIL（不静默放行）。
     let hann63 = FractionalDelaySpec::windowed_sinc(fs, 31.25)
@@ -380,7 +380,7 @@ fn t40_fractional_hann_and_blackman_harris() {
 }
 
 #[test]
-fn t40_fractional_lagrange_coeffs() {
+fn fractional_lagrange_coeffs() {
     let fs = 48_000.0;
     // order1, frac=0.25 => D=0.75, h=[0.25,0.75]（解析）。
     let s1 = FractionalDelaySpec::lagrange(fs, 0.75, 1);
@@ -417,7 +417,7 @@ fn t40_fractional_lagrange_coeffs() {
 }
 
 #[test]
-fn t40_fractional_lagrange_band_declaration() {
+fn fractional_lagrange_band_declaration() {
     let fs = 48_000.0;
     let full = FractionalDelaySpec::lagrange(fs, 1.75, 3);
     let dfull = design_fractional(&full).unwrap();
@@ -449,7 +449,7 @@ fn t40_fractional_lagrange_band_declaration() {
 }
 
 #[test]
-fn t40_fractional_rejections() {
+fn fractional_rejections() {
     let fs = 48_000.0;
     // 窗长 <63 / 偶数。
     expect_code(
@@ -543,7 +543,7 @@ fn t40_fractional_rejections() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t40_polarity_exact_invert() {
+fn polarity_exact_invert() {
     for (name, normal) in [
         ("integer", integer(48_000.0, 7)),
         ("fractional", v11(48_000.0)),
@@ -604,7 +604,7 @@ fn t40_polarity_exact_invert() {
 }
 
 #[test]
-fn t40_polarity_xor_with_calibration() {
+fn polarity_xor_with_calibration() {
     let truth = [
         (Polarity::Normal, Polarity::Normal, Polarity::Normal),
         (Polarity::Normal, Polarity::Invert, Polarity::Invert),
@@ -638,7 +638,7 @@ fn t40_polarity_xor_with_calibration() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t40_direction_statements_and_defaults() {
+fn direction_statements_and_defaults() {
     let d = integer(48_000.0, 7);
     assert_eq!(d.side, ApplySide::OutputRows);
     let text = d.report_text();
@@ -661,7 +661,7 @@ fn t40_direction_statements_and_defaults() {
 }
 
 #[test]
-fn t40_direction_identity_analytic() {
+fn direction_identity_analytic() {
     let fs = 48_000.0;
     // 2x2 恒等路由矩阵（零路由用空 vec）。
     let matrix = vec![
@@ -695,7 +695,7 @@ fn t40_direction_identity_analytic() {
 }
 
 #[test]
-fn t40_direction_noncommutative_asymmetric() {
+fn direction_noncommutative_asymmetric() {
     let fs = 48_000.0;
     // 非对称矩阵：各路由 IR 不同。
     let matrix = vec![
@@ -771,7 +771,7 @@ fn t40_direction_noncommutative_asymmetric() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t40_causal_delay_absorption() {
+fn causal_delay_absorption() {
     let fs = 48_000.0;
     let plan = plan_causal_delay(fs, -3.0, 10.0).unwrap();
     assert_approx(plan.total_delay_samples, 7.0, 1e-12, "total");
@@ -818,7 +818,7 @@ fn t40_causal_delay_absorption() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t40_design_determinism() {
+fn design_determinism() {
     let fs = 48_000.0;
     let a = integer(fs, 7);
     let b = integer(fs, 7);
@@ -844,7 +844,7 @@ fn t40_design_determinism() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t40_budget_facts_and_delay_budget() {
+fn budget_facts_and_delay_budget() {
     let fs = 48_000.0;
     // 整数延迟 D=512/1024/2048 samples => 10.6667/21.3333/42.6667 ms（D 就是 FIR 体延迟；
     // V12 的 10.65625 ms 是 linear family D=(L-1)/2 的口径，不能与整数 delay D=L 混写）。
@@ -887,7 +887,7 @@ fn t40_budget_facts_and_delay_budget() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t40_ringing_and_endpoints() {
+fn ringing_and_endpoints() {
     let fs = 48_000.0;
     // V11 振铃：W=16，主峰 p=31，前/后振铃可测且受 Kaiser 窗抑制。
     let d = v11(fs);
@@ -945,7 +945,7 @@ fn t40_ringing_and_endpoints() {
 }
 
 #[test]
-fn t40_measurement_grid_and_band_guard() {
+fn measurement_grid_and_band_guard() {
     let fs = 48_000.0;
     let d = integer(fs, 7);
     let v = d.verify();
@@ -981,7 +981,7 @@ fn t40_measurement_grid_and_band_guard() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t40_report_and_manifest_declaration() {
+fn report_and_manifest_declaration() {
     let fs = 48_000.0;
     let d = v11(fs);
     let text = d.report_text();
@@ -1035,7 +1035,7 @@ fn t40_report_and_manifest_declaration() {
 }
 
 #[test]
-fn t40_unified_design_and_checked() {
+fn unified_design_and_checked() {
     let fs = 48_000.0;
     // 整数 design_checked 通过且全带合规。
     let int_spec = PhaseSpec::Integer(IntegerDelaySpec::new(fs, 7));
@@ -1065,7 +1065,7 @@ fn t40_unified_design_and_checked() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t40_phase_evidence_vectors_print() {
+fn phase_evidence_vectors_print() {
     let fs = 48_000.0;
     let d = v11(fs);
     let v11_full = d.verify();

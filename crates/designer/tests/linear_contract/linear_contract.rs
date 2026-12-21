@@ -9,7 +9,7 @@ use khaen_designer::linear::{
 };
 
 #[test]
-fn t10_contract_min_taps_design_ok_and_delay() {
+fn contract_min_taps_design_ok_and_delay() {
     let spec = LinearSpec::lowpass(48_000.0, MIN_TAPS, 2_000.0, 5_000.0).with_attenuation(20.0);
     assert!(validate(&spec).is_ok());
     let d = design(&spec).expect("8-tap design must construct");
@@ -20,7 +20,7 @@ fn t10_contract_min_taps_design_ok_and_delay() {
 }
 
 #[test]
-fn t10_contract_max_taps_design_ok() {
+fn contract_max_taps_design_ok() {
     let spec = LinearSpec::lowpass(48_000.0, MAX_TAPS, 18_000.0, 20_000.0);
     let d = design(&spec).expect("16384-tap design must construct");
     assert_eq!(d.taps(), MAX_TAPS);
@@ -29,7 +29,7 @@ fn t10_contract_max_taps_design_ok() {
 }
 
 #[test]
-fn t10_contract_taps_out_of_range_rejected() {
+fn contract_taps_out_of_range_rejected() {
     for taps in [MIN_TAPS - 1, MAX_TAPS + 1] {
         let spec = LinearSpec::lowpass(48_000.0, taps, 18_000.0, 20_000.0);
         let err = validate(&spec).expect_err("taps out of range must fail");
@@ -38,7 +38,7 @@ fn t10_contract_taps_out_of_range_rejected() {
 }
 
 #[test]
-fn t10_contract_band_and_transition_validation_codes() {
+fn contract_band_and_transition_validation_codes() {
     let mut spec = LinearSpec::lowpass(48_000.0, 511, 18_000.0, 20_000.0);
     spec.passband_hz[1] = 20_100.0;
     assert_eq!(validate(&spec).unwrap_err().code(), "E_FIR_BAND");
@@ -62,7 +62,7 @@ fn t10_contract_band_and_transition_validation_codes() {
 }
 
 #[test]
-fn t10_contract_declared_delay_code() {
+fn contract_declared_delay_code() {
     let bad = LinearSpec::lowpass(48_000.0, 511, 18_000.0, 20_000.0).with_declared_delay(256.0);
     assert_eq!(validate(&bad).unwrap_err().code(), "E_FIR_DELAY");
     let ok = LinearSpec::lowpass(48_000.0, 512, 18_000.0, 20_000.0).with_declared_delay(255.5);
@@ -70,7 +70,7 @@ fn t10_contract_declared_delay_code() {
 }
 
 #[test]
-fn t10_contract_budget_code() {
+fn contract_budget_code() {
     // Kaiser V13：A=80/Δf=2000 要求 taps >= 122。
     let too_few = LinearSpec::lowpass(48_000.0, 120, 18_000.0, 20_000.0);
     let err = design(&too_few).unwrap_err();
@@ -84,7 +84,7 @@ fn t10_contract_budget_code() {
 }
 
 #[test]
-fn t10_contract_hp_nyquist_parity_code() {
+fn contract_hp_nyquist_parity_code() {
     let sym_even = LinearSpec::highpass_to_nyquist(48_000.0, 512, 5_000.0, 5_500.0);
     assert_eq!(validate(&sym_even).unwrap_err().code(), "E_FIR_HP_NYQ");
     let anti_odd = LinearSpec::highpass_to_nyquist(48_000.0, 513, 5_000.0, 5_500.0)
@@ -99,7 +99,7 @@ fn t10_contract_hp_nyquist_parity_code() {
 }
 
 #[test]
-fn t10_contract_verify_taps_and_numeric_codes() {
+fn contract_verify_taps_and_numeric_codes() {
     let spec = LinearSpec::lowpass(48_000.0, 511, 18_000.0, 20_000.0);
     let d = design(&spec).expect("design");
     let short = &d.coeffs[..510];
@@ -117,7 +117,7 @@ fn t10_contract_verify_taps_and_numeric_codes() {
 }
 
 #[test]
-fn t10_contract_verify_detects_bad_symmetry_and_reference() {
+fn contract_verify_detects_bad_symmetry_and_reference() {
     let spec = LinearSpec::lowpass(48_000.0, 511, 18_000.0, 20_000.0);
     let d = design(&spec).expect("design");
     // 非对称（脉冲在 n=0）→ 判据 1 失败。
@@ -135,7 +135,7 @@ fn t10_contract_verify_detects_bad_symmetry_and_reference() {
 }
 
 #[test]
-fn t10_contract_design_checked_rejects_infeasible_bad_gain() {
+fn contract_design_checked_rejects_infeasible_bad_gain() {
     let spec = LinearSpec::lowpass(48_000.0, 32, 18_000.0, 20_000.0).with_attenuation(30.0);
     let err = design_checked_with(&spec, &AnalysisOptions::compact(spec.taps)).unwrap_err();
     assert!(
@@ -146,7 +146,7 @@ fn t10_contract_design_checked_rejects_infeasible_bad_gain() {
 }
 
 #[test]
-fn t10_contract_design_checked_accepts_feasible() {
+fn contract_design_checked_accepts_feasible() {
     let spec = LinearSpec::highpass(48_000.0, 513, 5_000.0, 5_500.0).with_attenuation(60.0);
     let d = design_checked_with(&spec, &AnalysisOptions::compact(spec.taps)).expect("feasible HP");
     let v =
@@ -155,7 +155,7 @@ fn t10_contract_design_checked_accepts_feasible() {
 }
 
 #[test]
-fn t10_contract_deterministic_byte_identical() {
+fn contract_deterministic_byte_identical() {
     let spec = LinearSpec::lowpass(48_000.0, 511, 18_000.0, 20_000.0);
     let a = design(&spec).expect("a");
     let b = design(&spec).expect("b");
@@ -165,7 +165,7 @@ fn t10_contract_deterministic_byte_identical() {
 }
 
 #[test]
-fn t10_contract_f32_quantization() {
+fn contract_f32_quantization() {
     let spec = LinearSpec::lowpass(48_000.0, 511, 18_000.0, 20_000.0);
     let d = design(&spec).expect("design");
     let f32s = d.coeffs_f32();
@@ -178,7 +178,7 @@ fn t10_contract_f32_quantization() {
 }
 
 #[test]
-fn t10_contract_effective_support_and_dc() {
+fn contract_effective_support_and_dc() {
     let spec = LinearSpec::lowpass(48_000.0, 511, 18_000.0, 20_000.0);
     let d = design(&spec).expect("design");
     assert!((d.sum_coeffs - 1.0).abs() < 1e-12, "LP DC 归一必须是 1");
@@ -205,7 +205,7 @@ fn t10_contract_effective_support_and_dc() {
 }
 
 #[test]
-fn t10_contract_error_codes_are_spec_codes() {
+fn contract_error_codes_are_spec_codes() {
     let codes = [
         "E_FIR_BAND",
         "E_FIR_DELAY",
@@ -229,7 +229,7 @@ fn t10_contract_error_codes_are_spec_codes() {
 }
 
 #[test]
-fn t10_contract_design_checked_normative_small() {
+fn contract_design_checked_normative_small() {
     // normative 网格设计可接受（taps=255 → N=8192，验证成本可接受）。
     let spec = LinearSpec::lowpass(48_000.0, 255, 18_000.0, 20_000.0).with_attenuation(60.0);
     let d = design_checked(&spec).expect("normative design_checked must accept feasible design");

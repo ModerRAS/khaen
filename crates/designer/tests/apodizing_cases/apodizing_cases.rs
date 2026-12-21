@@ -80,7 +80,7 @@ fn ref_design() -> ApodizingDesign {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t35_reference_preset_matches_v16_parameters() {
+fn reference_preset_matches_v16_parameters() {
     let spec = ref_spec();
     assert_eq!(spec.fs, 48_000.0);
     assert_eq!(spec.taps, 1_024);
@@ -100,7 +100,7 @@ fn t35_reference_preset_matches_v16_parameters() {
 }
 
 #[test]
-fn t35_reference_design_reproduces_v16_metrics() {
+fn reference_design_reproduces_v16_metrics() {
     let spec = ref_spec();
     let d = ref_design();
     assert_eq!(d.taps(), 1_024);
@@ -149,7 +149,7 @@ fn t35_reference_design_reproduces_v16_metrics() {
 }
 
 #[test]
-fn t35_synthesis_reproduces_v16_and_direct_formula() {
+fn synthesis_reproduces_v16_and_direct_formula() {
     let target = ApodizingTarget::new(48_000.0, 18_000.0);
     let window = apodizing_window_values(ApodizingWindowKind::Kaiser, 64, None).unwrap();
     let fft = synthesize_apodizing(&target, 64, &window, 1_024).expect("fft synthesis");
@@ -166,7 +166,7 @@ fn t35_synthesis_reproduces_v16_and_direct_formula() {
 }
 
 #[test]
-fn t35_v16_pre_ring_boundary_fp_085_and_090_nyquist() {
+fn v16_pre_ring_boundary_fp_085_and_090_nyquist() {
     let window = apodizing_window_values(ApodizingWindowKind::Kaiser, 1_024, None).unwrap();
     let mut pre = Vec::new();
     for fp in [20_400.0, 21_600.0] {
@@ -193,7 +193,7 @@ fn t35_v16_pre_ring_boundary_fp_085_and_090_nyquist() {
 }
 
 #[test]
-fn t35_brickwall_proxy_is_rejected_by_family_checks() {
+fn brickwall_proxy_is_rejected_by_family_checks() {
     let spec = ref_spec();
     let coeffs = kaiser_sinc_lowpass(1_024, 19_750.0, 48_000.0, 8.96);
     let v = verify_apodizing_with(&spec, &coeffs, &AnalysisOptions::compact(spec.taps))
@@ -228,7 +228,7 @@ fn t35_brickwall_proxy_is_rejected_by_family_checks() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t35_validate_accepts_fp_at_085_nyquist_and_rejects_above() {
+fn validate_accepts_fp_at_085_nyquist_and_rejects_above() {
     let ok = ApodizingSpec::new(48_000.0, 1_024, 20_400.0);
     assert!(validate(&ok).is_ok(), "f_p = 0.85*Nyq 必须接受");
     for fp in [20_400.001, 20_401.0, 21_600.0] {
@@ -238,7 +238,7 @@ fn t35_validate_accepts_fp_at_085_nyquist_and_rejects_above() {
 }
 
 #[test]
-fn t35_validate_rejects_bad_parameters() {
+fn validate_rejects_bad_parameters() {
     let base = ref_spec();
     let mut s = base.clone();
     s.fs = f64::NAN;
@@ -281,7 +281,7 @@ fn t35_validate_rejects_bad_parameters() {
 }
 
 #[test]
-fn t35_taps_bounds_and_engineering_fs_range() {
+fn taps_bounds_and_engineering_fs_range() {
     // 规范公共支撑边界 [8, 16384] + 工程 fs 范围 [8000, 384000]。
     assert!(validate(&ApodizingSpec::new(48_000.0, 8, 18_000.0)).is_ok());
     assert!(validate(&ApodizingSpec::new(48_000.0, 16_384, 18_000.0)).is_ok());
@@ -297,7 +297,7 @@ fn t35_taps_bounds_and_engineering_fs_range() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t35_window_definitions_are_computable_and_symmetric() {
+fn window_definitions_are_computable_and_symmetric() {
     let k = kaiser_window_values(1_024, 8.96);
     assert_eq!(k[0], k[1_023]);
     assert_eq!(k[511], k[512]);
@@ -333,7 +333,7 @@ fn t35_window_definitions_are_computable_and_symmetric() {
 }
 
 #[test]
-fn t35_window_kind_schema_roundtrip() {
+fn window_kind_schema_roundtrip() {
     assert_eq!(ApodizingWindowKind::Kaiser.schema_name(), "kaiser");
     assert_eq!(
         ApodizingWindowKind::HannSquared.schema_name(),
@@ -351,7 +351,7 @@ fn t35_window_kind_schema_roundtrip() {
 }
 
 #[test]
-fn t35_target_is_magnitude_only_and_fs2_allowed_by_ruling() {
+fn target_is_magnitude_only_and_fs2_allowed_by_ruling() {
     let target = ApodizingTarget::new(48_000.0, 18_000.0);
     assert_eq!(target.amplitude_at(0.0), 1.0);
     assert_eq!(target.amplitude_at(18_000.0), 1.0);
@@ -383,7 +383,7 @@ fn t35_target_is_magnitude_only_and_fs2_allowed_by_ruling() {
 }
 
 #[test]
-fn t35_synthesis_rejects_bad_options_and_targets() {
+fn synthesis_rejects_bad_options_and_targets() {
     let target = ApodizingTarget::new(48_000.0, 18_000.0);
     let window = kaiser_window_values(1_024, 8.96);
     expect_code(
@@ -414,7 +414,7 @@ fn t35_synthesis_rejects_bad_options_and_targets() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t35_reference_design_passes_compact_and_normative_checks() {
+fn reference_design_passes_compact_and_normative_checks() {
     let spec = ref_spec();
     let d = design_checked_with(&spec, &AnalysisOptions::compact(spec.taps)).expect("checked");
     let v = verify_apodizing(&spec, &d.coeffs).expect("normative verify");
@@ -436,7 +436,7 @@ fn t35_reference_design_passes_compact_and_normative_checks() {
 }
 
 #[test]
-fn t35_normative_analysis_options_grid_counts() {
+fn normative_analysis_options_grid_counts() {
     let spec = ref_spec();
     let opt = AnalysisOptions::normative(&spec);
     assert_eq!(opt.passband_points, 8_192);
@@ -454,7 +454,7 @@ fn t35_normative_analysis_options_grid_counts() {
 }
 
 #[test]
-fn t35_design_is_deterministic_and_f32_quantization_is_reported() {
+fn design_is_deterministic_and_f32_quantization_is_reported() {
     let a = ref_design();
     let b = ref_design();
     assert_eq!(a.coeffs, b.coeffs);
@@ -476,7 +476,7 @@ fn t35_design_is_deterministic_and_f32_quantization_is_reported() {
 }
 
 #[test]
-fn t35_phase_quantization_report_uses_linear_phase_model() {
+fn phase_quantization_report_uses_linear_phase_model() {
     let spec = ref_spec();
     let d = ref_design();
     let v = verify_apodizing_with(&spec, &d.coeffs, &AnalysisOptions::compact(spec.taps)).unwrap();
@@ -497,7 +497,7 @@ fn t35_phase_quantization_report_uses_linear_phase_model() {
 }
 
 #[test]
-fn t35_hann_squared_design_passes_family_gate() {
+fn hann_squared_design_passes_family_gate() {
     let spec = ref_spec().with_window(ApodizingWindowKind::HannSquared);
     let d = design_checked_with(&spec, &AnalysisOptions::compact(spec.taps)).expect("hann2");
     assert_eq!(d.window, ApodizingWindowKind::HannSquared);
@@ -516,7 +516,7 @@ fn t35_hann_squared_design_passes_family_gate() {
 }
 
 #[test]
-fn t35_design_96k_reference_preset() {
+fn design_96k_reference_preset() {
     let spec = ApodizingSpec::reference_preset(96_000.0, 1_024);
     assert_eq!(spec.passband_hz[1], 36_000.0);
     let d = design_checked_with(&spec, &AnalysisOptions::compact(spec.taps)).expect("96k");
@@ -530,7 +530,7 @@ fn t35_design_96k_reference_preset() {
 }
 
 #[test]
-fn t35_design_32k_endpoint_not_applicable() {
+fn design_32k_endpoint_not_applicable() {
     let spec = ApodizingSpec::new(32_000.0, 512, 12_000.0);
     let d = design_checked_with(&spec, &AnalysisOptions::compact(spec.taps)).expect("32k");
     let v = verify_apodizing_with(&spec, &d.coeffs, &AnalysisOptions::compact(spec.taps)).unwrap();
@@ -542,7 +542,7 @@ fn t35_design_32k_endpoint_not_applicable() {
 }
 
 #[test]
-fn t35_short_taps_rejected_as_budget_not_silently_shortened() {
+fn short_taps_rejected_as_budget_not_silently_shortened() {
     let spec = ApodizingSpec::new(48_000.0, 64, 18_000.0);
     let d = design(&spec).expect("construction ok");
     assert_eq!(d.taps(), 64);
@@ -559,7 +559,7 @@ fn t35_short_taps_rejected_as_budget_not_silently_shortened() {
 }
 
 #[test]
-fn t35_ringing_not_applicable_for_too_short_support() {
+fn ringing_not_applicable_for_too_short_support() {
     let spec = ApodizingSpec::new(48_000.0, 32, 18_000.0);
     let d = design(&spec).expect("construction ok");
     let ring = ring_metrics(&d.coeffs, 48_000.0);
@@ -586,7 +586,7 @@ fn t35_ringing_not_applicable_for_too_short_support() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t35_nyquist_attenuation_requirement_rejected_when_infeasible() {
+fn nyquist_attenuation_requirement_rejected_when_infeasible() {
     // 参考构造的 Nyquist 带实测约 -36 dB；声明 40 dB 属支撑/目标不可达（不静默放宽）。
     let spec = ref_spec().with_nyquist_attenuation(40.0);
     expect_code(
@@ -596,7 +596,7 @@ fn t35_nyquist_attenuation_requirement_rejected_when_infeasible() {
 }
 
 #[test]
-fn t35_stricter_pre_ring_bound_is_enforced() {
+fn stricter_pre_ring_bound_is_enforced() {
     let passes = ref_spec().with_pre_ring_bound(-50.0);
     assert!(design_checked_with(&passes, &AnalysisOptions::compact(passes.taps)).is_ok());
     let fails = ref_spec().with_pre_ring_bound(-56.0);
@@ -607,7 +607,7 @@ fn t35_stricter_pre_ring_bound_is_enforced() {
 }
 
 #[test]
-fn t35_fp_at_boundary_passes_pre_ring_but_stopband_is_budget() {
+fn fp_at_boundary_passes_pre_ring_but_stopband_is_budget() {
     let spec = ApodizingSpec::new(48_000.0, 1_024, 20_400.0);
     let d = design(&spec).expect("boundary design");
     let v = verify_apodizing_with(&spec, &d.coeffs, &AnalysisOptions::compact(spec.taps)).unwrap();
@@ -634,7 +634,7 @@ fn t35_fp_at_boundary_passes_pre_ring_but_stopband_is_budget() {
 }
 
 #[test]
-fn t35_aggressive_target_pre_ring_above_bound_rejected_as_family() {
+fn aggressive_target_pre_ring_above_bound_rejected_as_family() {
     // 用 0.90*Nyq 的“过度激进”目标合成系数，再按参考 spec 报告 → 前振铃 -37.87 dB 不达 -45。
     let target = ApodizingTarget::new(48_000.0, 21_600.0);
     let window = apodizing_window_values(ApodizingWindowKind::Kaiser, 1_024, None).unwrap();
@@ -654,7 +654,7 @@ fn t35_aggressive_target_pre_ring_above_bound_rejected_as_family() {
 }
 
 #[test]
-fn t35_verify_rejects_wrong_length_and_nonfinite_coefficients() {
+fn verify_rejects_wrong_length_and_nonfinite_coefficients() {
     let spec = ref_spec();
     let d = ref_design();
     let short = &d.coeffs[..1_023];
@@ -670,7 +670,7 @@ fn t35_verify_rejects_wrong_length_and_nonfinite_coefficients() {
 }
 
 #[test]
-fn t35_asymmetric_coefficients_rejected_as_phase_class() {
+fn asymmetric_coefficients_rejected_as_phase_class() {
     let spec = ApodizingSpec::new(48_000.0, 64, 18_000.0);
     let mut coeffs = vec![0.0_f64; 64];
     coeffs[0] = 1.0;
@@ -690,7 +690,7 @@ fn t35_asymmetric_coefficients_rejected_as_phase_class() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t35_ring_metrics_exclusion_window_and_symmetry() {
+fn ring_metrics_exclusion_window_and_symmetry() {
     let d = ref_design();
     let ring = ring_metrics(&d.coeffs, 48_000.0);
     assert_eq!(ring.exclusion_samples, 16);
@@ -708,7 +708,7 @@ fn t35_ring_metrics_exclusion_window_and_symmetry() {
 }
 
 #[test]
-fn t35_effective_support_and_delay_report() {
+fn effective_support_and_delay_report() {
     let d = ref_design();
     let (first, last, eff) = d.effective_support();
     assert!(first > 0 && last < 1_023);
@@ -728,7 +728,7 @@ fn t35_effective_support_and_delay_report() {
 }
 
 #[test]
-fn t35_endpoints_20hz_20khz_reported() {
+fn endpoints_20hz_20khz_reported() {
     let spec = ref_spec();
     let d = ref_design();
     let v = verify_apodizing_with(&spec, &d.coeffs, &AnalysisOptions::compact(spec.taps)).unwrap();
@@ -756,7 +756,7 @@ fn t35_endpoints_20hz_20khz_reported() {
 }
 
 #[test]
-fn t35_family_probe_and_statement() {
+fn family_probe_and_statement() {
     let spec = ref_spec();
     let d = ref_design();
     let v = verify_apodizing_with(&spec, &d.coeffs, &AnalysisOptions::compact(spec.taps)).unwrap();
@@ -776,7 +776,7 @@ fn t35_family_probe_and_statement() {
 }
 
 #[test]
-fn t35_passband_and_transition_stats_sane() {
+fn passband_and_transition_stats_sane() {
     let spec = ref_spec();
     let d = ref_design();
     let v = verify_apodizing_with(&spec, &d.coeffs, &AnalysisOptions::compact(spec.taps)).unwrap();
@@ -808,7 +808,7 @@ fn t35_passband_and_transition_stats_sane() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t35_constants_match_spec() {
+fn constants_match_spec() {
     assert_eq!(MIN_TAPS, 8);
     assert_eq!(MAX_TAPS, 16_384);
     assert_eq!(MEASUREMENT_LO_HZ, 20.0);
@@ -842,7 +842,7 @@ fn t35_constants_match_spec() {
 }
 
 #[test]
-fn t35_reference_preset_generic_and_spec_getters() {
+fn reference_preset_generic_and_spec_getters() {
     let s = ApodizingSpec::reference_preset(48_000.0, 1_024);
     assert_eq!(s, ApodizingSpec::reference_preset_48k());
     let s = ApodizingSpec::reference_preset(96_000.0, 2_048);
@@ -858,7 +858,7 @@ fn t35_reference_preset_generic_and_spec_getters() {
 }
 
 #[test]
-fn t35_response_helpers_on_identity_delta() {
+fn response_helpers_on_identity_delta() {
     let h = [1.0_f64];
     for f in [0.0, 20.0, 1_000.0, 20_000.0] {
         let r = response_at(&h, 48_000.0, f);
@@ -874,7 +874,7 @@ fn t35_response_helpers_on_identity_delta() {
 }
 
 #[test]
-fn t35_design_options_custom_synthesis_points() {
+fn design_options_custom_synthesis_points() {
     let spec = ref_spec();
     let d = design_with_options(&spec, &DesignOptions::with_synthesis_points(8_192)).expect("8192");
     assert_eq!(d.synthesis_points, 8_192);
@@ -888,7 +888,7 @@ fn t35_design_options_custom_synthesis_points() {
 }
 
 #[test]
-fn t35_verify_apodizing_checked_accepts_reference_design() {
+fn verify_apodizing_checked_accepts_reference_design() {
     let spec = ref_spec();
     let d = ref_design();
     let v = verify_apodizing_checked(&spec, &d.coeffs).expect("checked path");
@@ -898,7 +898,7 @@ fn t35_verify_apodizing_checked_accepts_reference_design() {
 }
 
 #[test]
-fn t35_verify_checked_classifies_reference_failure() {
+fn verify_checked_classifies_reference_failure() {
     // 直接把参考系数按“更严参考增益”不可能触发；改用冲激系数（对称但幅频全 0 dB）：
     // 通带通过、Nyquist 带不满足 30 dB（0 dB > -29）→ E_FIR_BUDGET（非 PhaseClass/Family）。
     let spec = ApodizingSpec::new(48_000.0, 1_023, 18_000.0); // 奇长 Type I：Nyquist 处可非零
@@ -923,7 +923,7 @@ fn t35_verify_checked_classifies_reference_failure() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t35_apodizing_diagnostics_v16_numbers() {
+fn apodizing_diagnostics_v16_numbers() {
     let spec = ref_spec();
     let d = ref_design();
     let v = verify_apodizing_with(&spec, &d.coeffs, &AnalysisOptions::compact(spec.taps)).unwrap();

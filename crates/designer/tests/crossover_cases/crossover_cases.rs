@@ -15,14 +15,14 @@
 // - 无默认角色 HP：显式赋值编译、未赋值 = bypass、重复/越界拒收；
 // - 参数边界（fc/taps/fs/attenuation）、线性相位方法奇数 taps 约束、确定性、96 kHz。
 //
-// 独立性说明：本文件的 t39_direct_* 用最朴素的逐点 sin/cos 直接 DFT 与解析群延迟，不调用
+// 独立性说明：本文件的 direct_* 用最朴素的逐点 sin/cos 直接 DFT 与解析群延迟，不调用
 // crossover 模块的 FFT/谱/报告路径；解析目标手算用闭合公式独立复算。
 
 // ---------------------------------------------------------------------------
 // 独立复算工具（不调用被测 FFT/响应报告路径）
 // ---------------------------------------------------------------------------
 
-fn t39_dtft(h: &[f64], fs: f64, f: f64) -> (f64, f64) {
+fn dtft(h: &[f64], fs: f64, f: f64) -> (f64, f64) {
     let mut re = 0.0f64;
     let mut im = 0.0f64;
     for (n, &hn) in h.iter().enumerate() {
@@ -34,12 +34,12 @@ fn t39_dtft(h: &[f64], fs: f64, f: f64) -> (f64, f64) {
     (re, im)
 }
 
-fn t39_mag_db(h: &[f64], fs: f64, f: f64) -> f64 {
-    let (re, im) = t39_dtft(h, fs, f);
+fn mag_db(h: &[f64], fs: f64, f: f64) -> f64 {
+    let (re, im) = dtft(h, fs, f);
     20.0 * (re.hypot(im)).max(1e-12).log10()
 }
 
-fn t39_gd(h: &[f64], fs: f64, f: f64) -> f64 {
+fn group_delay(h: &[f64], fs: f64, f: f64) -> f64 {
     let w = -2.0 * std::f64::consts::PI * f / fs;
     let mut hr = 0.0f64;
     let mut hi = 0.0f64;
@@ -58,20 +58,20 @@ fn t39_gd(h: &[f64], fs: f64, f: f64) -> f64 {
     (gr * hr + gi * hi) / den
 }
 
-fn t39_lin_grid(lo: f64, hi: f64, points: usize) -> Vec<f64> {
+fn lin_grid(lo: f64, hi: f64, points: usize) -> Vec<f64> {
     (0..points)
         .map(|i| lo + (hi - lo) * i as f64 / (points - 1) as f64)
         .collect()
 }
 
-fn t39_log_grid(lo: f64, hi: f64, points: usize) -> Vec<f64> {
+fn log_grid(lo: f64, hi: f64, points: usize) -> Vec<f64> {
     let ratio = hi / lo;
     (0..points)
         .map(|i| lo * ratio.powf(i as f64 / (points - 1) as f64))
         .collect()
 }
 
-fn t39_wrap_deg(d: f64) -> f64 {
+fn wrap_deg(d: f64) -> f64 {
     let mut x = d % 360.0;
     if x <= -180.0 {
         x += 360.0;
@@ -82,14 +82,14 @@ fn t39_wrap_deg(d: f64) -> f64 {
 }
 
 /// 独立复算 |S| = |H_LP + H_HP| 在 [fc/2, 2fc] 内相对 max 偏差（dB）。
-fn t39_independent_sum_dev(lp: &[f64], hp: &[f64], fc: f64, fs: f64, points: usize) -> f64 {
+fn independent_sum_dev(lp: &[f64], hp: &[f64], fc: f64, fs: f64, points: usize) -> f64 {
     let lo = (fc / 2.0).max(20.0);
     let hi = (2.0 * fc).min(0.499 * fs);
-    let grid = t39_lin_grid(lo, hi, points);
+    let grid = lin_grid(lo, hi, points);
     let mut vals = Vec::with_capacity(grid.len());
     for &f in &grid {
-        let (lr, li) = t39_dtft(lp, fs, f);
-        let (hr, hii) = t39_dtft(hp, fs, f);
+        let (lr, li) = dtft(lp, fs, f);
+        let (hr, hii) = dtft(hp, fs, f);
         let mag = (lr + hr).hypot(li + hii);
         vals.push(20.0 * mag.max(1e-12).log10());
     }
@@ -98,7 +98,7 @@ fn t39_independent_sum_dev(lp: &[f64], hp: &[f64], fc: f64, fs: f64, points: usi
 }
 
 /// 独立解析 LR/BW 幅度（闭合公式；不调用被测解析函数）。
-fn t39_analytic_mag(kind: CrossoverType, branch: Branch, f: f64, fc: f64) -> f64 {
+fn analytic_mag(kind: CrossoverType, branch: Branch, f: f64, fc: f64) -> f64 {
     let x = f / fc;
     let n = kind.order() as i32;
     let xp = x.powi(n);
@@ -116,11 +116,11 @@ fn t39_analytic_mag(kind: CrossoverType, branch: Branch, f: f64, fc: f64) -> f64
     }
 }
 
-fn t39_spec(kind: CrossoverType, fc: f64, taps: usize) -> CrossoverSpec {
+fn crossover_spec(kind: CrossoverType, fc: f64, taps: usize) -> CrossoverSpec {
     CrossoverSpec::new(48_000.0, kind, fc, taps)
 }
 
-fn t39_print(tag: &str, d: &CrossoverDesign) {
+fn print_report(tag: &str, d: &CrossoverDesign) {
     println!("[T39 {tag}] ---- report ----");
     for line in d.summary_lines() {
         println!("[T39 {tag}] {line}");
@@ -138,7 +138,7 @@ fn t39_print(tag: &str, d: &CrossoverDesign) {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t39_type_parse_rejects_unknown() {
+fn type_parse_rejects_unknown() {
     for kind in CrossoverType::ALL {
         assert_eq!(CrossoverType::parse(kind.as_str()).unwrap(), kind);
         assert_eq!(
@@ -164,7 +164,7 @@ fn t39_type_parse_rejects_unknown() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t39_analytic_model_hand_vectors() {
+fn analytic_model_hand_vectors() {
     let fs = 48_000.0;
     let fc = 1_000.0;
     for kind in CrossoverType::ALL {
@@ -182,7 +182,7 @@ fn t39_analytic_model_hand_vectors() {
             );
             // 与闭合公式独立对照（fc、fc/2、2fc 三点）
             for f in [fc / 2.0, fc, 2.0 * fc] {
-                let expect = 20.0 * t39_analytic_mag(kind, branch, f, fc).log10();
+                let expect = 20.0 * analytic_mag(kind, branch, f, fc).log10();
                 let got = analytic_response(kind, branch, fc, f).magnitude_db();
                 assert!(
                     (got - expect).abs() < 1e-9,
@@ -216,9 +216,9 @@ fn t39_analytic_model_hand_vectors() {
             "{} family polarity",
             kind.as_str()
         );
-        let raw = t39_wrap_deg(90.0 * kind.order() as f64);
+        let raw = wrap_deg(90.0 * kind.order() as f64);
         let expected_rel = if pol.highpass == Polarity::Inverted {
-            t39_wrap_deg(raw + 180.0)
+            wrap_deg(raw + 180.0)
         } else {
             raw
         };
@@ -255,7 +255,7 @@ fn t39_analytic_model_hand_vectors() {
     }
 
     // 解析复数和：全通类在多个频点 |S|=1；BW 偶数阶 @fc = √2（+3.0103 dB）
-    let grid = t39_log_grid(20.0, 20_000.0, 300);
+    let grid = log_grid(20.0, 20_000.0, 300);
     for kind in CrossoverType::ALL {
         let pol = kind.analytic_polarity();
         for &f in &grid {
@@ -307,10 +307,10 @@ fn t39_analytic_model_hand_vectors() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t39_lr4_design_flat_sum_same_polarity() {
-    let spec = t39_spec(CrossoverType::Lr4, 80.0, 2_048);
+fn lr4_design_flat_sum_same_polarity() {
+    let spec = crossover_spec(CrossoverType::Lr4, 80.0, 2_048);
     let d = design(&spec).expect("LR4 design");
-    t39_print("LR4", &d);
+    print_report("LR4", &d);
     assert!(d.accepted(), "LR4 failures: {:?}", d.failed_criteria());
     assert_eq!(d.kind, CrossoverType::Lr4);
     assert_eq!(d.method, CrossoverMethod::AnalyticPhase);
@@ -338,7 +338,7 @@ fn t39_lr4_design_flat_sum_same_polarity() {
     );
     assert!(d.merge.flat_pass);
     // 独立 naive DFT 复算同一带的 |S| 偏差
-    let indep = t39_independent_sum_dev(
+    let indep = independent_sum_dev(
         d.coeffs(Branch::Lowpass),
         d.coeffs(Branch::Highpass),
         80.0,
@@ -390,7 +390,7 @@ fn t39_lr4_design_flat_sum_same_polarity() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t39_lr_orders_polarity_and_flat_sum() {
+fn lr_orders_polarity_and_flat_sum() {
     for kind in [
         CrossoverType::Lr2,
         CrossoverType::Lr4,
@@ -402,7 +402,7 @@ fn t39_lr_orders_polarity_and_flat_sum() {
             CrossoverType::Lr2 | CrossoverType::Lr4 => 2_048usize,
             _ => 8_192usize,
         };
-        let spec = t39_spec(kind, 80.0, taps);
+        let spec = crossover_spec(kind, 80.0, taps);
         let d = design(&spec).expect("LR design");
         println!(
             "[T39 LR] {} accepted={} pol=hp:{} dev={:.6} phase_err={:.6}",
@@ -438,7 +438,7 @@ fn t39_lr_orders_polarity_and_flat_sum() {
             d.merge.relative_phase_error_deg
         );
         assert!(d.merge.analytic_sum_flat);
-        let indep = t39_independent_sum_dev(
+        let indep = independent_sum_dev(
             d.coeffs(Branch::Lowpass),
             d.coeffs(Branch::Highpass),
             80.0,
@@ -472,14 +472,14 @@ fn t39_lr_orders_polarity_and_flat_sum() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t39_bw_odd_design_allpass_sum() {
+fn bw_odd_design_allpass_sum() {
     for (kind, taps) in [
         (CrossoverType::Bw1, 2_560usize),
         (CrossoverType::Bw3, 2_560usize),
         (CrossoverType::Bw5, 4_096usize),
         (CrossoverType::Bw7, 8_192usize),
     ] {
-        let spec = t39_spec(kind, 100.0, taps);
+        let spec = crossover_spec(kind, 100.0, taps);
         let d = design(&spec).expect("BW odd design");
         println!(
             "[T39 BWodd] {} accepted={} dev={:.6} phase={:.6} target={:.6}",
@@ -538,7 +538,7 @@ fn t39_bw_odd_design_allpass_sum() {
             kind.as_str(),
             d.merge.measured_relative_phase_at_fc_deg
         );
-        let indep = t39_independent_sum_dev(
+        let indep = independent_sum_dev(
             d.coeffs(Branch::Lowpass),
             d.coeffs(Branch::Highpass),
             100.0,
@@ -561,14 +561,14 @@ fn t39_bw_odd_design_allpass_sum() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t39_bw_even_honest_infeasible() {
+fn bw_even_honest_infeasible() {
     for (kind, taps) in [
         (CrossoverType::Bw2, 2_560usize),
         (CrossoverType::Bw4, 2_560usize),
         (CrossoverType::Bw6, 4_096usize),
         (CrossoverType::Bw8, 8_192usize),
     ] {
-        let spec = t39_spec(kind, 100.0, taps);
+        let spec = crossover_spec(kind, 100.0, taps);
         let d = design(&spec).expect("BW even design must still report");
         println!(
             "[T39 BWeven] {} accepted={} flat_dev={:.6} analytic_dev={:.6} flat_pass={}",
@@ -664,13 +664,13 @@ fn t39_bw_even_honest_infeasible() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t39_linear_phase_method_conflict() {
+fn linear_phase_method_conflict() {
     // RULED 2026-11-17：§4.1 规范构造选 AnalyticPhase；LinearPhaseMagnitude 仅对照，
     // 判据 xover_normative_construction 失败 → 即使 LR4 幅相性质通过也不得 accepted。
-    let lr4 = t39_spec(CrossoverType::Lr4, 80.0, 2_049)
+    let lr4 = crossover_spec(CrossoverType::Lr4, 80.0, 2_049)
         .with_method(CrossoverMethod::LinearPhaseMagnitude);
     let d4 = design(&lr4).expect("LR4 linear-phase design");
-    t39_print("LR4-LP", &d4);
+    print_report("LR4-LP", &d4);
     assert!(!d4.accepted(), "LinearPhaseMagnitude 不得被验收");
     assert!(d4
         .failed_criteria()
@@ -693,10 +693,10 @@ fn t39_linear_phase_method_conflict() {
     assert!(sym_err <= 1e-7 * max_abs, "LR4 LP symmetry err {sym_err}");
 
     // BW3：线性相位同 L/同 D 只能给 0°/180°，无法复现 −90° 解析相位 → §4.1 矛盾
-    let bw3 = t39_spec(CrossoverType::Bw3, 100.0, 2_049)
+    let bw3 = crossover_spec(CrossoverType::Bw3, 100.0, 2_049)
         .with_method(CrossoverMethod::LinearPhaseMagnitude);
     let d3 = design(&bw3).expect("BW3 linear-phase design");
-    t39_print("BW3-LP", &d3);
+    print_report("BW3-LP", &d3);
     assert!(!d3.accepted());
     assert!(d3.failed_criteria().contains(&"xover_phase_at_fc"));
     assert!(d3.failed_criteria().contains(&"xover_sum_flat"));
@@ -717,10 +717,10 @@ fn t39_linear_phase_method_conflict() {
         .any(|w| w.contains("LinearPhaseMagnitude")));
 
     // LR2：解析极性要求 HP 反相（已应用），线性相位构造下合并凹陷 → 失败；默认方法可用
-    let lr2_lp = t39_spec(CrossoverType::Lr2, 80.0, 2_049)
+    let lr2_lp = crossover_spec(CrossoverType::Lr2, 80.0, 2_049)
         .with_method(CrossoverMethod::LinearPhaseMagnitude);
     let d2 = design(&lr2_lp).expect("LR2 linear-phase design");
-    t39_print("LR2-LP", &d2);
+    print_report("LR2-LP", &d2);
     assert!(!d2.accepted());
     assert!(d2.merge.flat_max_deviation_db > SUM_DEVIATION_LIMIT_DB);
     assert!(d2
@@ -730,14 +730,14 @@ fn t39_linear_phase_method_conflict() {
         .warnings
         .iter()
         .any(|w| w.contains("LinearPhaseMagnitude")));
-    let lr2 = design(&t39_spec(CrossoverType::Lr2, 80.0, 2_048)).expect("LR2 analytic design");
+    let lr2 = design(&crossover_spec(CrossoverType::Lr2, 80.0, 2_048)).expect("LR2 analytic design");
     assert!(
         lr2.accepted(),
         "LR2 analytic failures: {:?}",
         lr2.failed_criteria()
     );
     // 偶数 taps 在 LinearPhaseMagnitude 下被拒（Type II 无法承载 HP Nyquist 增益）
-    let mut even = t39_spec(CrossoverType::Lr4, 80.0, 2_048)
+    let mut even = crossover_spec(CrossoverType::Lr4, 80.0, 2_048)
         .with_method(CrossoverMethod::LinearPhaseMagnitude);
     even.taps = 2_048;
     let e = design(&even).expect_err("even taps linear-phase must Err");
@@ -749,8 +749,8 @@ fn t39_linear_phase_method_conflict() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t39_no_default_role_hp() {
-    let d = design(&t39_spec(CrossoverType::Lr4, 80.0, 2_048)).expect("design");
+fn no_default_role_hp() {
+    let d = design(&crossover_spec(CrossoverType::Lr4, 80.0, 2_048)).expect("design");
     // 空赋值：全部直通 —— 绝不默认 HP（高度默认全频）
     let empty = plan_outputs(&d, 8, &[]).expect("empty plan");
     assert_eq!(empty.assigned_outputs().len(), 0);
@@ -787,9 +787,9 @@ fn t39_no_default_role_hp() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t39_relative_delay_and_parameters() {
+fn relative_delay_and_parameters() {
     // AnalyticPhase：D=(taps−1)/2（可为半整数），两支同 L/同 D，相对 D=0
-    let d = design(&t39_spec(CrossoverType::Lr4, 80.0, 1_024)).expect("design");
+    let d = design(&crossover_spec(CrossoverType::Lr4, 80.0, 1_024)).expect("design");
     assert_eq!(d.declared_delay_samples(), 511.5);
     assert_eq!(
         d.lowpass.declared_delay_samples,
@@ -810,7 +810,7 @@ fn t39_relative_delay_and_parameters() {
     );
     // LinearPhaseMagnitude：D=(taps−1)/2，两支相同且相对 D 整数
     let lpd = design(
-        &t39_spec(CrossoverType::Lr4, 80.0, 1_025)
+        &crossover_spec(CrossoverType::Lr4, 80.0, 1_025)
             .with_method(CrossoverMethod::LinearPhaseMagnitude),
     )
     .expect("linear-phase design");
@@ -819,17 +819,17 @@ fn t39_relative_delay_and_parameters() {
     assert_eq!(lpd.merge.relative_delay_samples, 0.0);
     assert!((lpd.lowpass.declared_delay_ms - 512.0 / 48_000.0 * 1000.0).abs() < 1e-12);
     // 参数/可设计边界（RULED：生产 ≤0.2fs；实验 ≤0.225fs；>0.225fs INFEASIBLE；spec 参数域 ≤0.45fs）
-    assert!(design(&t39_spec(CrossoverType::Lr4, 20.0, 4_096)).is_ok());
-    assert!(design(&t39_spec(CrossoverType::Lr4, 0.2 * 48_000.0, 2_048)).is_ok());
-    let e = design(&t39_spec(CrossoverType::Lr4, 19.99, 1_024)).expect_err("fc < 20");
+    assert!(design(&crossover_spec(CrossoverType::Lr4, 20.0, 4_096)).is_ok());
+    assert!(design(&crossover_spec(CrossoverType::Lr4, 0.2 * 48_000.0, 2_048)).is_ok());
+    let e = design(&crossover_spec(CrossoverType::Lr4, 19.99, 1_024)).expect_err("fc < 20");
     assert_eq!(e.code(), E_FIR_BAND);
     let e =
-        design(&t39_spec(CrossoverType::Lr4, 0.45 * 48_000.0, 1_024)).expect_err("fc > 0.225fs");
+        design(&crossover_spec(CrossoverType::Lr4, 0.45 * 48_000.0, 1_024)).expect_err("fc > 0.225fs");
     assert_eq!(e.code(), E_FIR_XOVER_FC_INFEASIBLE);
-    let e = design(&t39_spec(CrossoverType::Lr4, 0.45 * 48_000.0 + 1.0, 1_024))
+    let e = design(&crossover_spec(CrossoverType::Lr4, 0.45 * 48_000.0 + 1.0, 1_024))
         .expect_err("fc > 0.45fs");
     assert_eq!(e.code(), E_FIR_BAND);
-    let mut bad = t39_spec(CrossoverType::Lr4, 80.0, 1_024);
+    let mut bad = crossover_spec(CrossoverType::Lr4, 80.0, 1_024);
     bad.taps = 7;
     assert_eq!(design(&bad).expect_err("taps too small").code(), E_FIR_TAPS);
     bad.taps = 16_385;
@@ -855,13 +855,13 @@ fn t39_relative_delay_and_parameters() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t39_insufficient_taps_infeasible() {
+fn insufficient_taps_infeasible() {
     for (kind, fc, taps) in [
         (CrossoverType::Lr4, 80.0, 64usize),
         (CrossoverType::Bw3, 80.0, 64usize),
         (CrossoverType::Lr2, 20.0, 256usize),
     ] {
-        let spec = t39_spec(kind, fc, taps);
+        let spec = crossover_spec(kind, fc, taps);
         let d = design(&spec).expect("design must return full report even if infeasible");
         println!(
             "[T39 INFEASIBLE] {} taps={taps} accepted={} failed={:?} mag_err={:.4} sum_dev={:.4}",
@@ -897,8 +897,8 @@ fn t39_insufficient_taps_infeasible() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t39_group_delay_ringing_support_reported() {
-    let spec = t39_spec(CrossoverType::Lr4, 80.0, 2_048);
+fn group_delay_ringing_support_reported() {
+    let spec = crossover_spec(CrossoverType::Lr4, 80.0, 2_048);
     let d = design(&spec).expect("design");
     for b in [&d.lowpass, &d.highpass] {
         println!(
@@ -945,7 +945,7 @@ fn t39_group_delay_ringing_support_reported() {
         d.highpass.dc_gain
     );
     // 独立解析 GD 对照（naive 复指数求和 vs 解析中心差分）在 crossover 带
-    let gd_indep = t39_gd(d.coeffs(Branch::Lowpass), 48_000.0, 80.0);
+    let gd_indep = group_delay(d.coeffs(Branch::Lowpass), 48_000.0, 80.0);
     assert!((gd_indep - d.lowpass.group_delay.at_fc_samples).abs() < 1e-6);
     assert!(
         (d.lowpass.group_delay.physical_at_fc_samples
@@ -965,8 +965,8 @@ fn t39_group_delay_ringing_support_reported() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t39_determinism_summary_and_finite() {
-    let spec = t39_spec(CrossoverType::Lr4, 300.0, 2_048);
+fn determinism_summary_and_finite() {
+    let spec = crossover_spec(CrossoverType::Lr4, 300.0, 2_048);
     let a = design(&spec).expect("design a");
     let b = design(&spec).expect("design b");
     assert_eq!(a, b, "同一输入两次设计必须逐值一致");
@@ -1006,9 +1006,9 @@ fn t39_determinism_summary_and_finite() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t39_96k_and_window_variants() {
+fn rate_96k_and_window_variants() {
     // 同 fc 下 96k 的 GD samples ≈ 48k 的一半（物理延迟相同）
-    let spec48 = t39_spec(CrossoverType::Lr4, 2_000.0, 2_048);
+    let spec48 = crossover_spec(CrossoverType::Lr4, 2_000.0, 2_048);
     let d48 = design(&spec48).expect("48k design");
     let spec96 = CrossoverSpec::new(96_000.0, CrossoverType::Lr4, 2_000.0, 2_048);
     let d96 = design(&spec96).expect("96k design");
@@ -1024,7 +1024,7 @@ fn t39_96k_and_window_variants() {
     assert_eq!(d96.merge.relative_delay_samples, 0.0);
 
     // Blackman-Harris 窗（旁瓣固定）——可用且报告 warning
-    let bh = t39_spec(CrossoverType::Lr4, 200.0, 2_048)
+    let bh = crossover_spec(CrossoverType::Lr4, 200.0, 2_048)
         .with_window(crate::linear::WindowKind::BlackmanHarris);
     let d_bh = design(&bh).expect("BlackmanHarris design");
     assert!(
@@ -1034,7 +1034,7 @@ fn t39_96k_and_window_variants() {
     assert!(d_bh.coeffs(Branch::Lowpass).iter().all(|h| h.is_finite()));
 
     // attenuation 60 dB Kinger beta 变体：构造成功且系数有限
-    let a60 = t39_spec(CrossoverType::Lr4, 200.0, 2_048).with_attenuation(60.0);
+    let a60 = crossover_spec(CrossoverType::Lr4, 200.0, 2_048).with_attenuation(60.0);
     let d_a60 = design(&a60).expect("attenuation 60 design");
     assert!(d_a60.coeffs(Branch::Lowpass).iter().all(|h| h.is_finite()));
     assert!(d_a60.coeffs(Branch::Highpass).iter().all(|h| h.is_finite()));
@@ -1045,8 +1045,8 @@ fn t39_96k_and_window_variants() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t39_phase_approximation_analytic_vs_linear_phase() {
-    let spec = t39_spec(CrossoverType::Lr4, 200.0, 2_048);
+fn phase_approximation_analytic_vs_linear_phase() {
+    let spec = crossover_spec(CrossoverType::Lr4, 200.0, 2_048);
     let d = design(&spec).expect("analytic design");
     println!(
         "[T39 phase] analytic LP max={:.6} HP max={:.6} considered={}",
@@ -1060,7 +1060,7 @@ fn t39_phase_approximation_analytic_vs_linear_phase() {
     assert!(d.highpass.phase.considered_points > 100);
 
     let lp = design(
-        &t39_spec(CrossoverType::Lr4, 200.0, 2_049)
+        &crossover_spec(CrossoverType::Lr4, 200.0, 2_049)
             .with_method(CrossoverMethod::LinearPhaseMagnitude),
     )
     .expect("linear-phase design");
@@ -1084,9 +1084,9 @@ fn t39_phase_approximation_analytic_vs_linear_phase() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t39_fir_approximation_and_endpoints() {
+fn fir_approximation_and_endpoints() {
     for kind in [CrossoverType::Lr4, CrossoverType::Bw3] {
-        let spec = t39_spec(kind, 200.0, 2_048);
+        let spec = crossover_spec(kind, 200.0, 2_048);
         let d = design(&spec).expect("design");
         for b in [&d.lowpass, &d.highpass] {
             println!(
@@ -1108,20 +1108,20 @@ fn t39_fir_approximation_and_endpoints() {
         }
     }
     // 20 Hz / 20 kHz 端点可测（全带报告覆盖 [20, min(20k, 0.499fs)]）
-    let d = design(&t39_spec(CrossoverType::Lr4, 200.0, 2_048)).expect("design");
+    let d = design(&crossover_spec(CrossoverType::Lr4, 200.0, 2_048)).expect("design");
     for f in [20.0f64, 20_000.0] {
-        let _ = t39_mag_db(d.coeffs(Branch::Lowpass), 48_000.0, f);
-        let _ = t39_mag_db(d.coeffs(Branch::Highpass), 48_000.0, f);
+        let _ = mag_db(d.coeffs(Branch::Lowpass), 48_000.0, f);
+        let _ = mag_db(d.coeffs(Branch::Highpass), 48_000.0, f);
     }
     // RULED：生产上限内的高 fc 设计仍应满足判据（fc=0.2fs，band 上界 0.4fs < fade 0.45fs）
-    let d9k6 = design(&t39_spec(CrossoverType::Lr4, 0.2 * 48_000.0, 2_048)).expect("9.6k design");
+    let d9k6 = design(&crossover_spec(CrossoverType::Lr4, 0.2 * 48_000.0, 2_048)).expect("9.6k design");
     assert!(
         d9k6.accepted(),
         "fc=0.2fs failures: {:?}",
         d9k6.failed_criteria()
     );
     // 0.2083fs（10 kHz）不再生产接受（Lead 裁决；详见 test 16 三档）
-    let e10k = design(&t39_spec(CrossoverType::Lr4, 10_000.0, 2_048)).expect_err("10k reject");
+    let e10k = design(&crossover_spec(CrossoverType::Lr4, 10_000.0, 2_048)).expect_err("10k reject");
     assert_eq!(e10k.code(), E_FIR_XOVER_FC_LIMIT);
 }
 
@@ -1130,22 +1130,22 @@ fn t39_fir_approximation_and_endpoints() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t39_fc_production_experimental_infeasible_tiers() {
+fn fc_production_experimental_infeasible_tiers() {
     let fs = 48_000.0;
     // 档1 生产：fc ≤ 0.2·fs（=0.2fs 允许，判据 pass 且 accepted）
     let d =
-        design(&t39_spec(CrossoverType::Lr4, 0.2 * fs, 2_048)).expect("0.2fs production design");
+        design(&crossover_spec(CrossoverType::Lr4, 0.2 * fs, 2_048)).expect("0.2fs production design");
     assert_eq!(d.fc_tier, "production");
     assert!(!d.spec.experimental);
     assert!(d.accepted(), "0.2fs failures: {:?}", d.failed_criteria());
     assert!(d.criteria.get("xover_production_cap").unwrap().pass);
     // 0.2fs 之上（默认）直接拒绝：E_FIR_XOVER_FC_LIMIT
-    let mut over = t39_spec(CrossoverType::Lr4, 0.2 * fs + 1.0, 2_048);
+    let mut over = crossover_spec(CrossoverType::Lr4, 0.2 * fs + 1.0, 2_048);
     let e = design(&over).expect_err("fc>0.2fs default reject");
     assert_eq!(e.code(), E_FIR_XOVER_FC_LIMIT);
     assert!(e.detail().contains("0.2"));
     // 档2 实验：0.2083fs（10 kHz）默认拒绝；显式 flag 后可设计但不得生产接受
-    let e10k = design(&t39_spec(CrossoverType::Lr4, 10_000.0, 2_048))
+    let e10k = design(&crossover_spec(CrossoverType::Lr4, 10_000.0, 2_048))
         .expect_err("10k=0.2083fs default reject");
     assert_eq!(e10k.code(), E_FIR_XOVER_FC_LIMIT);
     over.experimental = true;
@@ -1159,16 +1159,16 @@ fn t39_fc_production_experimental_infeasible_tiers() {
     assert!(d_exp.failed_criteria().contains(&"xover_production_cap"));
     assert!(d_exp.warnings.iter().any(|w| w.contains("EXPERIMENTAL")));
     // 实验上限 0.225fs：显式 flag 允许设计（仍非生产接受）；>0.225fs INFEASIBLE
-    let boundary = t39_spec(CrossoverType::Lr4, 0.225 * fs, 2_048).with_experimental(true);
+    let boundary = crossover_spec(CrossoverType::Lr4, 0.225 * fs, 2_048).with_experimental(true);
     let d_b = design(&boundary).expect("0.225fs experimental design");
     assert_eq!(d_b.fc_tier, "experimental");
     assert!(!d_b.accepted());
     let e =
-        design(&t39_spec(CrossoverType::Lr4, 0.225 * fs + 1.0, 2_048)).expect_err("fc > 0.225fs");
+        design(&crossover_spec(CrossoverType::Lr4, 0.225 * fs + 1.0, 2_048)).expect_err("fc > 0.225fs");
     assert_eq!(e.code(), E_FIR_XOVER_FC_INFEASIBLE);
     assert!(e.detail().contains("INFEASIBLE"));
     // spec §4.1 参数域内的 0.45fs 同样 INFEASIBLE（不再有设计报告）
-    let e = design(&t39_spec(CrossoverType::Lr4, 0.45 * fs, 1_024)).expect_err("fc=0.45fs");
+    let e = design(&crossover_spec(CrossoverType::Lr4, 0.45 * fs, 1_024)).expect_err("fc=0.45fs");
     assert_eq!(e.code(), E_FIR_XOVER_FC_INFEASIBLE);
     // strict 对实验设计报生产上限（E_FIR_XOVER_FC_LIMIT + INFEASIBLE）
     let e = design_strict(&over).expect_err("experimental strict must Err");
@@ -1181,16 +1181,16 @@ fn t39_fc_production_experimental_infeasible_tiers() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t39_family_polarity_lr_in_phase_bw_odd_inverted() {
+fn family_polarity_lr_in_phase_bw_odd_inverted() {
     // LR2：HP 反相（家族极性关系 180°），但 fc 相对相位 = 0°（同相和）→ 平坦
-    let lr2 = design(&t39_spec(CrossoverType::Lr2, 80.0, 2_048)).expect("LR2 design");
+    let lr2 = design(&crossover_spec(CrossoverType::Lr2, 80.0, 2_048)).expect("LR2 design");
     assert_eq!(lr2.merge.family_relative_polarity_deg, 180.0);
     assert_eq!(lr2.merge.polarity.highpass, Polarity::Inverted);
     assert!(lr2.merge.measured_relative_phase_at_fc_deg.abs() <= LR_PHASE_FC_LIMIT_DEG);
     assert!(lr2.criteria.get("xover_family_polarity").unwrap().pass);
     assert!(lr2.accepted(), "LR2 failures: {:?}", lr2.failed_criteria());
     // LR4：两支同极性（0°）
-    let lr4 = design(&t39_spec(CrossoverType::Lr4, 80.0, 2_048)).expect("LR4 design");
+    let lr4 = design(&crossover_spec(CrossoverType::Lr4, 80.0, 2_048)).expect("LR4 design");
     assert_eq!(lr4.merge.family_relative_polarity_deg, 0.0);
     assert!(lr4.criteria.get("xover_family_polarity").unwrap().pass);
 
@@ -1202,7 +1202,7 @@ fn t39_family_polarity_lr_in_phase_bw_odd_inverted() {
         (CrossoverType::Bw5, 4_096usize),
         (CrossoverType::Bw7, 8_192usize),
     ] {
-        let d = design(&t39_spec(kind, 100.0, taps)).expect("BW odd design");
+        let d = design(&crossover_spec(kind, 100.0, taps)).expect("BW odd design");
         assert_eq!(
             d.merge.polarity.highpass,
             Polarity::Inverted,
@@ -1231,7 +1231,7 @@ fn t39_family_polarity_lr_in_phase_bw_odd_inverted() {
 
     // LinearPhaseMagnitude（线性相位只约束支路 FIR 自身）：normative 判据失败，不得验收
     let lp = design(
-        &t39_spec(CrossoverType::Lr4, 80.0, 2_049)
+        &crossover_spec(CrossoverType::Lr4, 80.0, 2_049)
             .with_method(CrossoverMethod::LinearPhaseMagnitude),
     )
     .expect("linear-phase design");
@@ -1246,23 +1246,23 @@ fn t39_family_polarity_lr_in_phase_bw_odd_inverted() {
 // ---------------------------------------------------------------------------
 
 /// spec 路径（rt-stack/spec/fir-toolbox.md；以 crate 根 CARGO_MANIFEST_DIR 相对定位）。
-fn t39_spec_path() -> std::path::PathBuf {
+fn spec_path() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/fir-toolbox.md")
 }
 
 #[test]
 #[ignore = "requires repo-external evidence; not shipped"]
-fn t39_xover_error_codes_align_spec() {
+fn xover_error_codes_align_spec() {
     // F-22（Cursor v0.9 终审；Lead 裁决 as-built 为准，2026-11-17）：
     //   参数域错误唯一码 = E_FIR_BAND；历史 E_FIR_XOVER_BAND 撤销（alias→E_FIR_BAND，不得再输出）；
     //   布局/拓扑码 E_FIR_XOVER_LAYOUT 正式登记进 spec §2.5（触发域＝布局非法，不属参数域）。
     let fs = 48_000.0;
     // 代码侧：参数域四类触发全部只输出 E_FIR_BAND（一个参数域错误只对应一个码）。
     for (label, spec) in [
-        ("fc<20", t39_spec(CrossoverType::Lr4, 19.99, 1_024)),
+        ("fc<20", crossover_spec(CrossoverType::Lr4, 19.99, 1_024)),
         (
             "fc>0.45fs",
-            t39_spec(CrossoverType::Lr4, 0.45 * fs + 1.0, 1_024),
+            crossover_spec(CrossoverType::Lr4, 0.45 * fs + 1.0, 1_024),
         ),
         (
             "fs<8k",
@@ -1270,7 +1270,7 @@ fn t39_xover_error_codes_align_spec() {
         ),
         (
             "attenuation",
-            t39_spec(CrossoverType::Lr4, 80.0, 1_024).with_attenuation(20.0),
+            crossover_spec(CrossoverType::Lr4, 80.0, 1_024).with_attenuation(20.0),
         ),
     ] {
         let e = design(&spec).expect_err(label);
@@ -1280,12 +1280,12 @@ fn t39_xover_error_codes_align_spec() {
     assert_eq!(E_FIR_BAND, "E_FIR_BAND");
     // 布局码是独立码（不是参数域码），T39 在测且 spec 已登记。
     assert_eq!(E_FIR_XOVER_LAYOUT, "E_FIR_XOVER_LAYOUT");
-    let d = design(&t39_spec(CrossoverType::Lr4, 80.0, 2_048)).expect("design");
+    let d = design(&crossover_spec(CrossoverType::Lr4, 80.0, 2_048)).expect("design");
     let e = plan_outputs(&d, 8, &[OutputAssignment::lowpass(8)]).expect_err("layout");
     assert_eq!(e.code(), E_FIR_XOVER_LAYOUT);
 
     // spec 侧：E_FIR_XOVER_BAND 不得再作为独立错误码行出现；LAYOUT 必须有登记行与触发域说明。
-    let text = std::fs::read_to_string(t39_spec_path()).expect("读取 spec/fir-toolbox.md");
+    let text = std::fs::read_to_string(spec_path()).expect("读取 spec/fir-toolbox.md");
     assert!(
         !text
             .lines()

@@ -168,7 +168,7 @@ fn fractional_delay_h() -> Vec<f64> {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t55_oracle_hand_vectors_v1_v3_v4_v11() {
+fn oracle_hand_vectors_v1_v3_v4_v11() {
     // V3: h=[0.25,0.5,0.25]，L=3、Type I 对称、D=1。
     let h3 = [0.25, 0.5, 0.25];
     let p_dc = oracle_at(&h3, 48_000.0, 0.0);
@@ -239,7 +239,7 @@ fn t55_oracle_hand_vectors_v1_v3_v4_v11() {
 }
 
 #[test]
-fn t55_oracle_fft_roundtrip_and_min_phase_consistency() {
+fn oracle_fft_roundtrip_and_min_phase_consistency() {
     // 自带 FFT：delta / 逆变换往返 / Parseval。
     let n = 1024usize;
     let mut re: Vec<f64> = (0..n).map(|i| ((i * 37) as f64 * 0.01).sin()).collect();
@@ -302,7 +302,7 @@ fn t55_oracle_fft_roundtrip_and_min_phase_consistency() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t55_report_linear_family_end_to_end() {
+fn report_linear_family_end_to_end() {
     let spec = linear::LinearSpec::lowpass(48_000.0, 511, 18_000.0, 20_000.0);
     let design = linear::design_checked(&spec).expect("linear design");
     let declared = declared_linear(&spec, &design);
@@ -395,7 +395,7 @@ fn t55_report_linear_family_end_to_end() {
 }
 
 #[test]
-fn t55_report_linear_highpass_lead_ruling_a() {
+fn report_linear_highpass_lead_ruling_a() {
     let spec = linear::LinearSpec::highpass(48_000.0, 513, 2_000.0, 2_500.0);
     // 用 design() 构造（该 513-tap 702 设计在 T10 的 HP 严格判据下差 0.4 dB，本测试关注报告器
     // 的独立判定）；报告声明 A_s=78 dB（低于设计 80 dB，合法：实测优于声明）。
@@ -437,7 +437,7 @@ fn t55_report_linear_highpass_lead_ruling_a() {
 }
 
 #[test]
-fn t55_report_min_fast_m2_and_frequency_varying_gd() {
+fn report_min_fast_m2_and_frequency_varying_gd() {
     // §9 V17 参考构造（L=2048、f_p=16 kHz、f_s=19 kHz），模块自身判据全过。
     let p = min_fast::MinFastParams::v17_reference();
     let design = min_fast::design(&p).expect("min_fast design");
@@ -490,7 +490,7 @@ fn t55_report_min_fast_m2_and_frequency_varying_gd() {
 }
 
 #[test]
-fn t55_report_min_slow_family_distinction() {
+fn report_min_slow_family_distinction() {
     let mut p = min_slow::MinSlowParams::default();
     p.taps = 1_024;
     p.prototype.taps = 8_192;
@@ -516,7 +516,7 @@ fn t55_report_min_slow_family_distinction() {
 }
 
 #[test]
-fn t55_report_apodizing_pre_ring_and_statement() {
+fn report_apodizing_pre_ring_and_statement() {
     let spec = apodizing::ApodizingSpec::reference_preset_48k();
     let design = apodizing::design_checked(&spec).expect("apodizing design");
     let declared = declared_apodizing(&spec, &design);
@@ -561,7 +561,7 @@ fn t55_report_apodizing_pre_ring_and_statement() {
 }
 
 #[test]
-fn t55_report_brickwall_feasibility_and_ringing_duration() {
+fn report_brickwall_feasibility_and_ringing_duration() {
     let spec = brickwall::BrickwallSpec::lowpass(48_000.0, 1_024, 19_000.0, 20_500.0)
         .with_attenuation(80.0)
         .with_method(brickwall::BrickwallMethod::KaiserWindowedSinc);
@@ -605,7 +605,7 @@ fn t55_report_brickwall_feasibility_and_ringing_duration() {
 }
 
 #[test]
-fn t55_report_nos_identity_and_endpoints() {
+fn report_nos_identity_and_endpoints() {
     let design = nos::design_checked(&nos::NosSpec::reference_preset_48k()).expect("nos design");
     let declared = declared_nos(&design);
     let report = build_report(&ReportRequest::new(&declared, &design.coeffs)).expect("report");
@@ -652,7 +652,7 @@ fn t55_report_nos_identity_and_endpoints() {
 }
 
 #[test]
-fn t55_report_corrected_complex_target_equivalence_and_delay() {
+fn report_corrected_complex_target_equivalence_and_delay() {
     let fs = 48_000.0_f64;
     let taps = 64usize;
     let d = 8usize;
@@ -810,7 +810,7 @@ fn t55_report_corrected_complex_target_equivalence_and_delay() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t55_unsupported_family_and_spec_rejections() {
+fn unsupported_family_and_spec_rejections() {
     for valid in [
         "linear",
         "min_fast",
@@ -931,7 +931,7 @@ fn t55_unsupported_family_and_spec_rejections() {
 }
 
 #[test]
-fn t55_family_mutual_exclusion_checks() {
+fn family_mutual_exclusion_checks() {
     // (a) 砖墙设计冒充 apodizing：0.45fs 处 <= -60 dB -> E_FIR_FAMILY（§3.8）。
     let bspec = brickwall::BrickwallSpec::lowpass(48_000.0, 1_024, 19_000.0, 20_500.0)
         .with_attenuation(80.0)
@@ -984,7 +984,7 @@ fn t55_family_mutual_exclusion_checks() {
 }
 
 #[test]
-fn t55_report_hp_nyquist_even_length_rejected() {
+fn report_hp_nyquist_even_length_rejected() {
     // 512（偶数）对称 HP：H(0.5fs)=0；若声明 passband 上界含 0.5fs -> E_FIR_HP_NYQ（§3.1 判据 9）。
     let spec = linear::LinearSpec::highpass(48_000.0, 512, 2_000.0, 2_500.0);
     let design = linear::design(&spec).expect("linear HP even design");
@@ -1004,7 +1004,7 @@ fn t55_report_hp_nyquist_even_length_rejected() {
 }
 
 #[test]
-fn t55_report_keeps_full_evidence_on_failed_criteria() {
+fn report_keeps_full_evidence_on_failed_criteria() {
     // 非对称 h（最小相位 min_fast 设计）冒充 linear：对称性/常数 GD 判据失败，但报告完整返回、
     // 保留全部实测证据（WBS §6：失败保原始证据，不静默清零）。
     let mut p = min_fast::MinFastParams::default();
@@ -1055,7 +1055,7 @@ fn t55_report_keeps_full_evidence_on_failed_criteria() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t55_budget_kaiser_delay_ram_cost() {
+fn budget_kaiser_delay_ram_cost() {
     // §9 V13 Kaiser 可行性表。
     let table = [
         (60.0_f64, 48_000.0_f64, 1_000.0_f64, 176u64),
@@ -1170,7 +1170,7 @@ fn t55_budget_kaiser_delay_ram_cost() {
 }
 
 #[test]
-fn t55_report_consistency_with_declared_response() {
+fn report_consistency_with_declared_response() {
     let spec = linear::LinearSpec::lowpass(48_000.0, 511, 18_000.0, 20_000.0);
     let design = linear::design_checked(&spec).expect("linear design");
     let declared = declared_linear(&spec, &design);
@@ -1233,7 +1233,7 @@ fn t55_report_consistency_with_declared_response() {
 }
 
 #[test]
-fn t55_grid_endpoint_and_manifest_face_fields() {
+fn grid_endpoint_and_manifest_face_fields() {
     let spec = linear::LinearSpec::lowpass(48_000.0, 511, 18_000.0, 20_000.0);
     let design = linear::design_checked(&spec).expect("linear design");
     let declared = declared_linear(&spec, &design);
@@ -1279,7 +1279,7 @@ fn t55_grid_endpoint_and_manifest_face_fields() {
 }
 
 #[test]
-fn t55_determinism_and_no_hidden_gain() {
+fn determinism_and_no_hidden_gain() {
     let spec = linear::LinearSpec::lowpass(48_000.0, 511, 18_000.0, 20_000.0);
     let design = linear::design_checked(&spec).expect("linear design");
     let declared = declared_linear(&spec, &design);
@@ -1303,7 +1303,7 @@ fn t55_determinism_and_no_hidden_gain() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t55_emit_sample_report_summary() {
+fn emit_sample_report_summary() {
     // 七族各出一条真实报告摘要，作为 evidence/T55/report-sample.txt 的可复算来源。
     let lspec = linear::LinearSpec::lowpass(48_000.0, 511, 18_000.0, 20_000.0);
     let ldesign = linear::design_checked(&lspec).expect("linear design");

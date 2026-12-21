@@ -173,7 +173,7 @@ fn temp_case_dir(tag: &str) -> std::path::PathBuf {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t11_targets_error_code_table_is_28_unique() {
+fn targets_error_code_table_is_28_unique() {
     assert_eq!(TargetErrorCode::ALL.len(), 28);
     let mut codes: Vec<&str> = Vec::new();
     for (index, code) in TargetErrorCode::ALL.iter().enumerate() {
@@ -191,7 +191,7 @@ fn t11_targets_error_code_table_is_28_unique() {
 }
 
 #[test]
-fn t11_targets_sha256_known_vectors() {
+fn targets_sha256_known_vectors() {
     // FIPS 180-4 已知向量（由 Node.js crypto 独立复算，见 MANIFEST §5）。
     assert_eq!(
         sha256_hex(b""),
@@ -223,7 +223,7 @@ fn t11_targets_sha256_known_vectors() {
 }
 
 #[test]
-fn t11_targets_canonical_number_format() {
+fn targets_canonical_number_format() {
     assert_eq!(canonical_number(20.0).as_deref(), Some("20"));
     assert_eq!(canonical_number(-10.0).as_deref(), Some("-10"));
     assert_eq!(canonical_number(0.0).as_deref(), Some("0"));
@@ -244,7 +244,7 @@ fn t11_targets_canonical_number_format() {
 }
 
 #[test]
-fn t11_targets_canonical_points_json_exact() {
+fn targets_canonical_points_json_exact() {
     let points = [
         TargetPoint::new(20.0, 0.0),
         TargetPoint::new(20_000.0, -10.0),
@@ -268,7 +268,7 @@ fn t11_targets_canonical_points_json_exact() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t11_targets_csv_mag_minimal_accepts() {
+fn targets_csv_mag_minimal_accepts() {
     let csv = csv_mag(&[(20.0, 0.0), (1000.0, 0.0), (20_000.0, -10.0)]);
     let curve = import_csv_ok(&csv, &[]);
     let report = curve.report();
@@ -292,7 +292,7 @@ fn t11_targets_csv_mag_minimal_accepts() {
 }
 
 #[test]
-fn t11_targets_csv_with_phase_absolute_accepts() {
+fn targets_csv_with_phase_absolute_accepts() {
     let csv = csv_phase(&[
         (20.0, 0.0, 0.0),
         (1000.0, 0.0, -45.0),
@@ -320,7 +320,7 @@ fn t11_targets_csv_with_phase_absolute_accepts() {
 }
 
 #[test]
-fn t11_targets_csv_header_must_be_exact() {
+fn targets_csv_header_must_be_exact() {
     let csv = "frequency,magnitude\n20,0\n20000,-10\n";
     let error = expect_code(
         import_csv_bytes(csv.as_bytes(), &sidecar(&[]), &opts()),
@@ -330,7 +330,7 @@ fn t11_targets_csv_header_must_be_exact() {
 }
 
 #[test]
-fn t11_targets_csv_field_count_mismatch_rejected() {
+fn targets_csv_field_count_mismatch_rejected() {
     let csv = "freq_hz,mag_db\n20,0,extra\n20000,-10\n";
     expect_code(
         import_csv_bytes(csv.as_bytes(), &sidecar(&[]), &opts()),
@@ -339,7 +339,7 @@ fn t11_targets_csv_field_count_mismatch_rejected() {
 }
 
 #[test]
-fn t11_targets_csv_comment_line_rejected() {
+fn targets_csv_comment_line_rejected() {
     let csv = "freq_hz,mag_db\n# comment\n20,0\n20000,-10\n";
     let error = expect_code(
         import_csv_bytes(csv.as_bytes(), &sidecar(&[]), &opts()),
@@ -349,7 +349,7 @@ fn t11_targets_csv_comment_line_rejected() {
 }
 
 #[test]
-fn t11_targets_csv_empty_field_rejected() {
+fn targets_csv_empty_field_rejected() {
     let csv = "freq_hz,mag_db\n20,\n20000,-10\n";
     expect_code(
         import_csv_bytes(csv.as_bytes(), &sidecar(&[]), &opts()),
@@ -358,7 +358,7 @@ fn t11_targets_csv_empty_field_rejected() {
 }
 
 #[test]
-fn t11_targets_csv_invalid_number_rejected() {
+fn targets_csv_invalid_number_rejected() {
     let csv = "freq_hz,mag_db\n20,abc\n20000,-10\n";
     expect_code(
         import_csv_bytes(csv.as_bytes(), &sidecar(&[]), &opts()),
@@ -367,7 +367,7 @@ fn t11_targets_csv_invalid_number_rejected() {
 }
 
 #[test]
-fn t11_targets_csv_crlf_and_spaces_accepted() {
+fn targets_csv_crlf_and_spaces_accepted() {
     let csv = "freq_hz,mag_db\r\n 20 , 0 \r\n20000, -10\r\n";
     let curve = import_csv_ok(csv, &[]);
     assert_eq!(curve.report().point_count, 2);
@@ -375,7 +375,7 @@ fn t11_targets_csv_crlf_and_spaces_accepted() {
 }
 
 #[test]
-fn t11_targets_csv_point_count_bounds() {
+fn targets_csv_point_count_bounds() {
     let csv = csv_mag(&[(20.0, 0.0)]);
     expect_code(
         import_csv_bytes(csv.as_bytes(), &sidecar_csv(&csv, &[]), &opts()),
@@ -393,7 +393,7 @@ fn t11_targets_csv_point_count_bounds() {
 }
 
 #[test]
-fn t11_targets_csv_missing_sidecar_file_is_missing_field() {
+fn targets_csv_missing_sidecar_file_is_missing_field() {
     let dir = temp_case_dir("csv-missing-sidecar");
     let csv_path = dir.join("target.csv");
     std::fs::write(&csv_path, csv_mag(&[(20.0, 0.0), (20_000.0, 0.0)])).expect("写 CSV");
@@ -406,7 +406,7 @@ fn t11_targets_csv_missing_sidecar_file_is_missing_field() {
 }
 
 #[test]
-fn t11_targets_csv_load_from_file_auto_sidecar() {
+fn targets_csv_load_from_file_auto_sidecar() {
     let dir = temp_case_dir("csv-load");
     let csv = csv_mag(&[(20.0, 0.0), (20_000.0, -10.0)]);
     let csv_path = dir.join("target.csv");
@@ -425,7 +425,7 @@ fn t11_targets_csv_load_from_file_auto_sidecar() {
 }
 
 #[test]
-fn t11_targets_csv_hash_missing_and_mismatch() {
+fn targets_csv_hash_missing_and_mismatch() {
     // 缺 source_hash → E_TGT_HASH（§6.9.1 矩阵：source_hash 缺失 → E_TGT_HASH）。
     let csv = csv_mag(&[(20.0, 0.0), (20_000.0, 0.0)]);
     expect_code(
@@ -461,7 +461,7 @@ fn t11_targets_csv_hash_missing_and_mismatch() {
 }
 
 #[test]
-fn t11_targets_csv_source_file_hash_verified() {
+fn targets_csv_source_file_hash_verified() {
     let csv = csv_mag(&[(20.0, 0.0), (20_000.0, 0.0)]);
     let mut text = sidecar_csv(&csv, &[]);
     text.pop();
@@ -474,7 +474,7 @@ fn t11_targets_csv_source_file_hash_verified() {
 }
 
 #[test]
-fn t11_targets_csv_sidecar_points_is_mix_error() {
+fn targets_csv_sidecar_points_is_mix_error() {
     let csv = csv_mag(&[(20.0, 0.0), (20_000.0, 0.0)]);
     let mut text = sidecar_csv(&csv, &[]);
     text.pop();
@@ -490,7 +490,7 @@ fn t11_targets_csv_sidecar_points_is_mix_error() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t11_targets_json_minimal_accepts() {
+fn targets_json_minimal_accepts() {
     let doc = json_doc(&json_points_mag(&[(20.0, 0.0), (20_000.0, -10.0)]), &[]);
     let curve = import_json_obj(&doc).expect("JSON 导入");
     let report = curve.report();
@@ -503,7 +503,7 @@ fn t11_targets_json_minimal_accepts() {
 }
 
 #[test]
-fn t11_targets_json_schema_missing_or_wrong() {
+fn targets_json_schema_missing_or_wrong() {
     let points = json_points_mag(&[(20.0, 0.0), (20_000.0, 0.0)]);
     // 缺 schema。
     let doc = format!(
@@ -519,7 +519,7 @@ fn t11_targets_json_schema_missing_or_wrong() {
 }
 
 #[test]
-fn t11_targets_json_missing_required_field() {
+fn targets_json_missing_required_field() {
     // 缺 runtime_rate → E_TGT_RATE（§6.9.1 矩阵：runtime_rate 缺失/不等于 fs → RATE）。
     let doc = format!(
         "{{\"schema\":\"khaen-target-draft/v1\",\"frequency_unit\":\"Hz\",\"magnitude_unit\":\"dB\",\"normalization\":\"none\",\"interpolation\":\"log_frequency_linear\",\"edge_policy\":\"hold\",\"points\":{}}}",
@@ -538,7 +538,7 @@ fn t11_targets_json_missing_required_field() {
 }
 
 #[test]
-fn t11_targets_json_unknown_fields_and_x_prefix() {
+fn targets_json_unknown_fields_and_x_prefix() {
     let points = json_points_mag(&[(20.0, 0.0), (20_000.0, 0.0)]);
     // 顶层未知非 x_ 字段 → E_TGT_FIELD_UNKNOWN。
     let doc = json_doc(&points, &[("unknown_thing", "1")]);
@@ -554,7 +554,7 @@ fn t11_targets_json_unknown_fields_and_x_prefix() {
 }
 
 #[test]
-fn t11_targets_json_point_unknown_field() {
+fn targets_json_point_unknown_field() {
     let points = "[{\"freq_hz\":20,\"mag_db\":0,\"foo\":1},{\"freq_hz\":20000,\"mag_db\":0}]";
     let doc = json_doc(points, &[]);
     expect_code(import_json_obj(&doc), TargetErrorCode::PointField);
@@ -569,7 +569,7 @@ fn t11_targets_json_point_unknown_field() {
 }
 
 #[test]
-fn t11_targets_json_units_enforced() {
+fn targets_json_units_enforced() {
     let points = json_points_mag(&[(20.0, 0.0), (20_000.0, 0.0)]);
     // 单位不是 Hz → E_TGT_UNIT（不猜 kHz）。
     let doc =
@@ -587,7 +587,7 @@ fn t11_targets_json_units_enforced() {
 }
 
 #[test]
-fn t11_targets_json_rate_must_equal_profile() {
+fn targets_json_rate_must_equal_profile() {
     let points = json_points_mag(&[(20.0, 0.0), (20_000.0, 0.0)]);
     let doc = json_doc(&points, &[]).replace("\"runtime_rate\":48000", "\"runtime_rate\":44100");
     expect_code(import_json_obj(&doc), TargetErrorCode::Rate);
@@ -601,7 +601,7 @@ fn t11_targets_json_rate_must_equal_profile() {
 }
 
 #[test]
-fn t11_targets_json_source_hash_canonical() {
+fn targets_json_source_hash_canonical() {
     // 规范点序列 [{"freq_hz":20,"mag_db":0},{"freq_hz":20000,"mag_db":-10}]
     // sha256 = bbc46542...（Node.js crypto 独立复算）。
     let points = json_points_mag(&[(20.0, 0.0), (20_000.0, -10.0)]);
@@ -619,7 +619,7 @@ fn t11_targets_json_source_hash_canonical() {
 }
 
 #[test]
-fn t11_targets_json_source_file_sha256() {
+fn targets_json_source_file_sha256() {
     // 单文件 JSON 无法自引用校验自身字节（写入后哈希变化）：合法 hex 只登记，verified=false + warning。
     let points = json_points_mag(&[(20.0, 0.0), (20_000.0, 0.0)]);
     let doc = json_doc(
@@ -639,7 +639,7 @@ fn t11_targets_json_source_file_sha256() {
 }
 
 #[test]
-fn t11_targets_json_interp_and_norm_values() {
+fn targets_json_interp_and_norm_values() {
     let points = json_points_mag(&[(20.0, 0.0), (20_000.0, 0.0)]);
     let doc = json_doc(&points, &[]).replace("log_frequency_linear", "linear");
     expect_code(import_json_obj(&doc), TargetErrorCode::Interp);
@@ -651,7 +651,7 @@ fn t11_targets_json_interp_and_norm_values() {
 }
 
 #[test]
-fn t11_targets_normalization_ref1k_and_peak() {
+fn targets_normalization_ref1k_and_peak() {
     // ref_1k：1 kHz 处插值为 0 dB（曲线 20 Hz +6、1 kHz 0、20 kHz 0）。
     let rows = [(20.0, 6.0), (1_000.0, 3.0), (20_000.0, -3.0)];
     let csv = csv_mag(&rows);
@@ -678,7 +678,7 @@ fn t11_targets_normalization_ref1k_and_peak() {
 }
 
 #[test]
-fn t11_targets_reference_gain_range_and_effect() {
+fn targets_reference_gain_range_and_effect() {
     let csv = csv_mag(&[(20.0, 0.0), (1_000.0, 0.0), (20_000.0, 0.0)]);
     // 独立 reference gain：形状不变、整体 +3 dB。
     let curve = import_csv_ok(&csv, &[("reference_gain_db", "3")]);
@@ -714,7 +714,7 @@ fn t11_targets_reference_gain_range_and_effect() {
 }
 
 #[test]
-fn t11_targets_boost_levels() {
+fn targets_boost_levels() {
     // 1 kHz 为 0，20 Hz +8 dB → max_boost=8 → warning。
     let rows = [(20.0, 8.0), (1_000.0, 0.0), (20_000.0, 0.0)];
     let csv = csv_mag(&rows);
@@ -755,7 +755,7 @@ fn t11_targets_boost_levels() {
 }
 
 #[test]
-fn t11_targets_edge_policy_and_coverage() {
+fn targets_edge_policy_and_coverage() {
     let csv = csv_mag(&[(20.0, 0.0), (20_000.0, 0.0)]);
     // 非法值 → E_TGT_EDGE。
     expect_code(
@@ -790,7 +790,7 @@ fn t11_targets_edge_policy_and_coverage() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t11_targets_phase_unit_missing_or_extra() {
+fn targets_phase_unit_missing_or_extra() {
     // 有 phase 却缺 phase_unit → E_TGT_PHASE_UNIT（§6.9.1 矩阵优先于 MISSING_FIELD）。
     let csv = csv_phase(&[(20.0, 0.0, 0.0), (20_000.0, 0.0, -10.0)]);
     let text = sidecar_csv(
@@ -827,7 +827,7 @@ fn t11_targets_phase_unit_missing_or_extra() {
 }
 
 #[test]
-fn t11_targets_phase_ref_missing_or_conflict() {
+fn targets_phase_ref_missing_or_conflict() {
     let csv = csv_phase(&[(20.0, 0.0, 0.0), (20_000.0, 0.0, -10.0)]);
     // 有 phase 但缺 phase_ref → E_TGT_PHASE_REF。
     let text = sidecar_csv(
@@ -877,7 +877,7 @@ fn t11_targets_phase_ref_missing_or_conflict() {
 }
 
 #[test]
-fn t11_targets_phase_unwrap_policies() {
+fn targets_phase_unwrap_policies() {
     // unwrapped 且相邻 |Δφ| > 180 → E_TGT_PHASE_JUMP。
     let csv = csv_phase(&[(20.0, 0.0, 0.0), (20_000.0, 0.0, -270.0)]);
     let mut text = sidecar_csv(
@@ -915,7 +915,7 @@ fn t11_targets_phase_unwrap_policies() {
 }
 
 #[test]
-fn t11_targets_phase_fs2_ruling() {
+fn targets_phase_fs2_ruling() {
     // magnitude-only：freq == fs/2 (24000) 允许（Lead 裁决）。
     let csv = csv_mag(&[(20.0, 0.0), (24_000.0, -6.0)]);
     let curve = import_csv_ok(&csv, &[]);
@@ -949,7 +949,7 @@ fn t11_targets_phase_fs2_ruling() {
 
 #[test]
 #[ignore = "requires repo-external evidence; not shipped"]
-fn t11_targets_phase_real_ownership() {
+fn targets_phase_real_ownership() {
     // F-23(b)：E_TGT_PHASE_REAL 的后半句「相位无法由实系数因果 FIR 表示」静态层不可判，
     // 责任层见 spec §6.6/§6.9 #19/§6.9.1（T37 设计层 + T55 报告层），本静态层只判 fs/2 子条件。
     //
@@ -996,7 +996,7 @@ fn t11_targets_phase_real_ownership() {
 }
 
 #[test]
-fn t11_targets_phase_absolute_no_delay_overlay() {
+fn targets_phase_absolute_no_delay_overlay() {
     // absolute 相位即总相位；采样不额外叠加延迟。
     let csv = csv_phase(&[
         (20.0, 0.0, 0.0),
@@ -1028,7 +1028,7 @@ fn t11_targets_phase_absolute_no_delay_overlay() {
 }
 
 #[test]
-fn t11_targets_phase_delay_removed_transform() {
+fn targets_phase_delay_removed_transform() {
     // φ_tot(f) = φ_ex(f) − 360·f·D/fs；D=48 samples @48k → 1 kHz 扣 36°。
     let csv = csv_phase(&[
         (20.0, 0.0, 0.0),
@@ -1070,7 +1070,7 @@ fn t11_targets_phase_delay_removed_transform() {
 }
 
 #[test]
-fn t11_targets_delay_samples_validation() {
+fn targets_delay_samples_validation() {
     let csv = csv_phase(&[(20.0, 0.0, 0.0), (20_000.0, 0.0, -10.0)]);
     let phase_fields = [
         ("phase_unit", "\"deg\""),
@@ -1114,7 +1114,7 @@ fn t11_targets_delay_samples_validation() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t11_targets_freq_invalid_and_nan() {
+fn targets_freq_invalid_and_nan() {
     let csv = csv_mag(&[(0.0, 0.0), (20_000.0, 0.0)]);
     expect_code(
         import_csv_bytes(csv.as_bytes(), &sidecar_csv(&csv, &[]), &opts()),
@@ -1133,7 +1133,7 @@ fn t11_targets_freq_invalid_and_nan() {
 }
 
 #[test]
-fn t11_targets_freq_order_and_duplicate() {
+fn targets_freq_order_and_duplicate() {
     let csv = csv_mag(&[(20.0, 0.0), (20.0, -1.0)]);
     expect_code(
         import_csv_bytes(csv.as_bytes(), &sidecar_csv(&csv, &[]), &opts()),
@@ -1147,7 +1147,7 @@ fn t11_targets_freq_order_and_duplicate() {
 }
 
 #[test]
-fn t11_targets_freq_range_above_nyquist() {
+fn targets_freq_range_above_nyquist() {
     let csv = csv_mag(&[(20.0, 0.0), (25_000.0, 0.0)]);
     expect_code(
         import_csv_bytes(csv.as_bytes(), &sidecar_csv(&csv, &[]), &opts()),
@@ -1156,7 +1156,7 @@ fn t11_targets_freq_range_above_nyquist() {
 }
 
 #[test]
-fn t11_targets_mag_phase_nan() {
+fn targets_mag_phase_nan() {
     let csv = "freq_hz,mag_db\n20,NaN\n20000,0\n";
     expect_code(
         import_csv_bytes(csv.as_bytes(), &sidecar_csv(csv, &[]), &opts()),
@@ -1176,7 +1176,7 @@ fn t11_targets_mag_phase_nan() {
 }
 
 #[test]
-fn t11_targets_mag_missing_and_phase_mixed() {
+fn targets_mag_missing_and_phase_mixed() {
     // 缺 mag → E_TGT_MAG_MISSING。
     let points = "[{\"freq_hz\":20},{\"freq_hz\":20000,\"mag_db\":0}]";
     expect_code(
@@ -1201,7 +1201,7 @@ fn t11_targets_mag_missing_and_phase_mixed() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t11_targets_family_phase_policy() {
+fn targets_family_phase_policy() {
     let csv = csv_phase(&[(20.0, 0.0, 0.0), (20_000.0, 0.0, -10.0)]);
     let phase_fields = [
         ("phase_unit", "\"deg\""),
@@ -1235,7 +1235,7 @@ fn t11_targets_family_phase_policy() {
 }
 
 #[test]
-fn t11_targets_budget_checks() {
+fn targets_budget_checks() {
     let csv = csv_mag(&[(20.0, 0.0), (20_000.0, 0.0)]);
     let text = sidecar_csv(&csv, &[]);
     // 点数预算。
@@ -1285,7 +1285,7 @@ fn t11_targets_budget_checks() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t11_targets_log_interpolation_values() {
+fn targets_log_interpolation_values() {
     // 2 点：20 Hz 0 dB、20 kHz −10 dB；log-f 线性。
     let csv = csv_mag(&[(20.0, 0.0), (20_000.0, -10.0)]);
     let curve = import_csv_ok(&csv, &[]);
@@ -1314,7 +1314,7 @@ fn t11_targets_log_interpolation_values() {
 }
 
 #[test]
-fn t11_targets_edge_hold_sampling_and_report() {
+fn targets_edge_hold_sampling_and_report() {
     // 30–16000 Hz + hold：20 Hz/20 kHz 取端点并报告来源。
     let csv = csv_mag(&[(30.0, 1.0), (16_000.0, -1.0)]);
     let curve = import_csv_ok(&csv, &[]);
@@ -1339,7 +1339,7 @@ fn t11_targets_edge_hold_sampling_and_report() {
 }
 
 #[test]
-fn t11_targets_phase_interpolation_and_sample_sources() {
+fn targets_phase_interpolation_and_sample_sources() {
     let csv = csv_phase(&[(20.0, 0.0, 0.0), (20_000.0, 0.0, -180.0)]);
     let curve = import_csv_ok(
         &csv,
@@ -1374,7 +1374,7 @@ fn t11_targets_phase_interpolation_and_sample_sources() {
 }
 
 #[test]
-fn t11_targets_grid_resolution_warnings() {
+fn targets_grid_resolution_warnings() {
     // 2 点整段 20–20 kHz：低频段与中高频段都粗于建议值 → 两条 warning（不拒收）。
     let csv = csv_mag(&[(20.0, 0.0), (25.0, 0.0), (20_000.0, 0.0)]);
     let curve = import_csv_ok(&csv, &[]);
@@ -1395,7 +1395,7 @@ fn t11_targets_grid_resolution_warnings() {
 }
 
 #[test]
-fn t11_targets_note_and_duplicate_field_warnings() {
+fn targets_note_and_duplicate_field_warnings() {
     let csv = csv_mag(&[(20.0, 0.0), (20_000.0, 0.0)]);
     let long_note = "x".repeat(501);
     let text = sidecar_csv(&csv, &[("note", &format!("\"{long_note}\""))]);
@@ -1431,7 +1431,7 @@ fn t11_targets_note_and_duplicate_field_warnings() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t11_targets_flat_builtin() {
+fn targets_flat_builtin() {
     let flat = builtin_flat(&BuiltinOptions::new(48_000.0)).expect("flat");
     let report = flat.report();
     assert_eq!(report.form, TargetForm::Builtin);
@@ -1461,7 +1461,7 @@ fn t11_targets_flat_builtin() {
 }
 
 #[test]
-fn t11_targets_tilt10_reference_values() {
+fn targets_tilt10_reference_values() {
     let tilt = builtin_tilt10(&BuiltinOptions::new(48_000.0)).expect("tilt10");
     let at = |freq: f64| tilt.mag_db_at(freq).expect("采样");
     // §6.8 参考值（20 Hz 0；100 Hz −2.329900；1 kHz −5.663233；10 kHz −8.996567；20 kHz −10）。
@@ -1490,7 +1490,7 @@ fn t11_targets_tilt10_reference_values() {
 }
 
 #[test]
-fn t11_targets_builtin_fs_and_reference_gain() {
+fn targets_builtin_fs_and_reference_gain() {
     // 44.1 kHz：20 kHz < fs/2=22050 → 通过。
     builtin_tilt10(&BuiltinOptions::new(44_100.0)).expect("44.1k");
     // 32 kHz：20 kHz > fs/2=16000 → E_TGT_FREQ_RANGE。
@@ -1526,7 +1526,7 @@ fn t11_targets_builtin_fs_and_reference_gain() {
 }
 
 #[test]
-fn t11_targets_builtin_default_and_superseded() {
+fn targets_builtin_default_and_superseded() {
     assert_eq!(BuiltinTarget::DEFAULT, BuiltinTarget::Flat);
     assert_eq!(BuiltinTarget::ALL[0].id(), "flat");
     assert_eq!(BuiltinTarget::ALL[1].id(), "tilt10");
@@ -1558,7 +1558,7 @@ fn t11_targets_builtin_default_and_superseded() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t11_targets_nonmodal_solver_interface() {
+fn targets_nonmodal_solver_interface() {
     let tilt = builtin_tilt10(&BuiltinOptions::new(48_000.0)).expect("tilt10");
     let source: &dyn NonModalTargetSource = &tilt;
     assert_eq!(source.target_fs(), 48_000.0);
@@ -1601,7 +1601,7 @@ fn t11_targets_nonmodal_solver_interface() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t11_targets_report_json_deterministic() {
+fn targets_report_json_deterministic() {
     let csv = csv_phase(&[
         (20.0, 0.0, 0.0),
         (1_000.0, 0.0, -45.0),
@@ -1637,7 +1637,7 @@ fn t11_targets_report_json_deterministic() {
 }
 
 #[test]
-fn t11_targets_json_load_from_file() {
+fn targets_json_load_from_file() {
     let dir = temp_case_dir("json-load");
     let doc = json_doc(&json_points_mag(&[(20.0, 0.0), (20_000.0, -10.0)]), &[]);
     let path = dir.join("target.json");
@@ -1652,7 +1652,7 @@ fn t11_targets_json_load_from_file() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t11_targets_evidence_samples() {
+fn targets_evidence_samples() {
     let flat = builtin_flat(&BuiltinOptions::new(48_000.0)).expect("flat");
     println!("## T11-SAMPLE flat-report begin");
     println!("{}", flat.to_json_report());

@@ -63,7 +63,7 @@ fn verify_compact(spec: &BrickwallSpec, coeffs: &[f64]) -> BrickwallVerification
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t36_spec_defaults_contract() {
+fn spec_defaults_contract() {
     let s = BrickwallSpec::lowpass(48_000.0, 1024, 19_000.0, 20_500.0);
     assert_eq!(s.passband_hz, [20.0, 19_000.0]);
     assert_approx(
@@ -83,7 +83,7 @@ fn t36_spec_defaults_contract() {
 }
 
 #[test]
-fn t36_rejects_zero_or_negative_transition() {
+fn rejects_zero_or_negative_transition() {
     // 过渡带 = 0（f_s == f_p）。
     let s = BrickwallSpec::lowpass(48_000.0, 256, 1_000.0, 1_000.0);
     let e = expect_code(design(&s), "E_FIR_BAND");
@@ -94,14 +94,14 @@ fn t36_rejects_zero_or_negative_transition() {
 }
 
 #[test]
-fn t36_rejects_transition_below_20hz() {
+fn rejects_transition_below_20hz() {
     let s = BrickwallSpec::lowpass(48_000.0, 256, 10_000.0, 10_019.0);
     let e = expect_code(design(&s), "E_FIR_BAND");
     assert!(e.detail().contains("20"), "detail: {}", e.detail());
 }
 
 #[test]
-fn t36_rejects_attenuation_out_of_range() {
+fn rejects_attenuation_out_of_range() {
     // §3.5 判据 7：A_s ∈ [60,120]。
     for bad in [59.9_f64, 120.1, 0.0, -80.0] {
         let s = positive_spec().with_attenuation(bad);
@@ -113,7 +113,7 @@ fn t36_rejects_attenuation_out_of_range() {
 }
 
 #[test]
-fn t36_rejects_taps_bounds_and_offline_only() {
+fn rejects_taps_bounds_and_offline_only() {
     // 下界：<8 → E_FIR_BAND。
     let s = positive_spec();
     let mut low = s.clone();
@@ -137,7 +137,7 @@ fn t36_rejects_taps_bounds_and_offline_only() {
 }
 
 #[test]
-fn t36_rejects_bad_passband_or_stopband_structure() {
+fn rejects_bad_passband_or_stopband_structure() {
     // passband_hz[0] 必须=20 Hz（§1.2 测量网格下界）。
     let mut s = positive_spec();
     s.passband_hz[0] = 19.0;
@@ -153,7 +153,7 @@ fn t36_rejects_bad_passband_or_stopband_structure() {
 }
 
 #[test]
-fn t36_rejects_declared_delay_mismatch() {
+fn rejects_declared_delay_mismatch() {
     let s = v16_spec().with_declared_delay(511.0); // 正确 D=(1024−1)/2=511.5
     let e = expect_code(design(&s), "E_FIR_DELAY");
     assert!(e.detail().contains("511.5"), "detail: {}", e.detail());
@@ -162,7 +162,7 @@ fn t36_rejects_declared_delay_mismatch() {
 }
 
 #[test]
-fn t36_rejects_unimplemented_methods() {
+fn rejects_unimplemented_methods() {
     // §3.5 允许声明 least_squares/remez，但本 leaf 只交付 kaiser_windowed_sinc：
     // 显式 E_FIR_FAMILY 拒绝（不冒充等波纹/最小二乘）。
     for method in [BrickwallMethod::LeastSquares, BrickwallMethod::Remez] {
@@ -175,7 +175,7 @@ fn t36_rejects_unimplemented_methods() {
 }
 
 #[test]
-fn t36_rejects_nonfinite_or_invalid_parameters() {
+fn rejects_nonfinite_or_invalid_parameters() {
     let mut s = positive_spec();
     s.fs = f64::NAN;
     expect_code(design(&s), "E_FIR_BAND");
@@ -195,7 +195,7 @@ fn t36_rejects_nonfinite_or_invalid_parameters() {
 }
 
 #[test]
-fn t36_kaiser_beta_default_formula() {
+fn kaiser_beta_default_formula() {
     // §3.1 标准公式：A=80 → 0.1102*(80−8.7)=7.85726；A=60 → 5.6045...
     let v80 = match validate(&positive_spec().with_attenuation(80.0)) {
         Ok(v) => v,
@@ -214,7 +214,7 @@ fn t36_kaiser_beta_default_formula() {
 }
 
 #[test]
-fn t36_kaiser_required_taps_v13_table() {
+fn kaiser_required_taps_v13_table() {
     // §9 V13 七组复算值（14.357078 = 2.285*2π，评审 I11）。
     let cases = [
         (60.0, 1_000.0, 48_000.0, 176_u64),
@@ -235,7 +235,7 @@ fn t36_kaiser_required_taps_v13_table() {
 }
 
 #[test]
-fn t36_budget_rejects_insufficient_taps() {
+fn budget_rejects_insufficient_taps() {
     // A=100、Δf=100 Hz @48k → L_req=3079；taps=1024 不足 → E_FIR_BUDGET。
     let s = BrickwallSpec::lowpass(48_000.0, 1024, 9_000.0, 9_100.0).with_attenuation(100.0);
     let v = validate(&s).expect("validate");
@@ -253,7 +253,7 @@ fn t36_budget_rejects_insufficient_taps() {
 }
 
 #[test]
-fn t36_budget_profiles_and_memory() {
+fn budget_profiles_and_memory() {
     // §7.2：常规 <=4096；extended 8192/16384；>16384 offline only。
     let b = BrickwallBudget::for_taps(4096);
     assert_eq!(b.profile, BrickwallProfile::Regular);
@@ -285,7 +285,7 @@ fn t36_budget_profiles_and_memory() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t36_design_v16_linear_phase_and_delay() {
+fn design_v16_linear_phase_and_delay() {
     let spec = v16_spec();
     let d = design_of(&spec);
     println!(
@@ -320,7 +320,7 @@ fn t36_design_v16_linear_phase_and_delay() {
 }
 
 #[test]
-fn t36_design_deterministic_and_effective_support() {
+fn design_deterministic_and_effective_support() {
     let spec = v16_spec();
     let a = design_of(&spec);
     let b = design_of(&spec);
@@ -339,7 +339,7 @@ fn t36_design_deterministic_and_effective_support() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t36_verify_positive_compact_all_checks() {
+fn verify_positive_compact_all_checks() {
     let spec = v16_spec();
     let d = design_of(&spec);
     let v = verify_compact(&spec, &d.coeffs);
@@ -367,7 +367,7 @@ fn t36_verify_positive_compact_all_checks() {
 }
 
 #[test]
-fn t36_verify_normative_grid_positive_small() {
+fn verify_normative_grid_positive_small() {
     // taps=256 → §1.2 规范网格 N=max(8192, 8L)=8192（可负担的 normative 正例）。
     let spec = positive_spec();
     let d = design_of(&spec);
@@ -399,7 +399,7 @@ fn t36_verify_normative_grid_positive_small() {
 }
 
 #[test]
-fn t36_group_delay_constant_stats() {
+fn group_delay_constant_stats() {
     let spec = positive_spec();
     let d = design_of(&spec);
     let v = verify_compact(&spec, &d.coeffs);
@@ -412,7 +412,7 @@ fn t36_group_delay_constant_stats() {
 }
 
 #[test]
-fn t36_reference_and_endpoints_measured_at_48k() {
+fn reference_and_endpoints_measured_at_48k() {
     let spec = positive_spec();
     let d = design_of(&spec);
     let v = verify_compact(&spec, &d.coeffs);
@@ -446,7 +446,7 @@ fn t36_reference_and_endpoints_measured_at_48k() {
 }
 
 #[test]
-fn t36_endpoints_not_applicable_at_low_fs() {
+fn endpoints_not_applicable_at_low_fs() {
     // fs=32000 → 0.499fs=15968 < 20000：20 kHz 端点必须 not_applicable_at_fs（§2.4，禁止省略/裸字符串）。
     let spec = BrickwallSpec::lowpass(32_000.0, 256, 8_000.0, 9_000.0).with_attenuation(60.0);
     let d = design_of(&spec);
@@ -463,7 +463,7 @@ fn t36_endpoints_not_applicable_at_low_fs() {
 }
 
 #[test]
-fn t36_ringing_v16_matches_t04_reference() {
+fn ringing_v16_matches_t04_reference() {
     // T04 V16 参考构造：L=1024、fc=19750、beta=8.96、DC 归一：
     // pre_ring=−30.33 dB、pre_energy=−24.61 dB（spec §3.5/§9 V16；评审复算差 1–2 dB 内）。
     let spec = v16_spec();
@@ -497,7 +497,7 @@ fn t36_ringing_v16_matches_t04_reference() {
 }
 
 #[test]
-fn t36_ringing_not_applicable_for_short_support() {
+fn ringing_not_applicable_for_short_support() {
     // 支撑过短（taps=8、W=16）：§1.4 要求两侧写 n/a，不得硬算。
     let spec = BrickwallSpec::lowpass(48_000.0, 8, 1_000.0, 20_000.0).with_attenuation(60.0);
     let mut coeffs = vec![0.0_f64; 8];
@@ -515,7 +515,7 @@ fn t36_ringing_not_applicable_for_short_support() {
 }
 
 #[test]
-fn t36_family_boundary_045fs_brickwall() {
+fn family_boundary_045fs_brickwall() {
     // §3.8：brickwall 必须有非零过渡带与 >=60 dB 阻带；0.45fs 处 <= −60 dB（与 apodizing 区分）。
     let spec = v16_spec();
     let d = design_of(&spec);
@@ -524,7 +524,7 @@ fn t36_family_boundary_045fs_brickwall() {
 }
 
 #[test]
-fn t36_fs96k_design_and_endpoints() {
+fn fs96k_design_and_endpoints() {
     let spec = BrickwallSpec::lowpass(96_000.0, 512, 20_000.0, 22_000.0).with_attenuation(80.0);
     let d = design_of(&spec);
     assert_approx(d.delay_samples, 255.5, 0.0, "D");
@@ -546,7 +546,7 @@ fn t36_fs96k_design_and_endpoints() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t36_verify_detects_stopband_and_transition_failure() {
+fn verify_detects_stopband_and_transition_failure() {
     // 纯 1.5 sample 平滑（h[127]=h[128]=0.5）：通带近 0 dB，但阻带只有 −12 dB，达不到 −80。
     let spec = BrickwallSpec::lowpass(48_000.0, 256, 1_000.0, 20_000.0).with_attenuation(80.0);
     let mut coeffs = vec![0.0_f64; 256];
@@ -564,7 +564,7 @@ fn t36_verify_detects_stopband_and_transition_failure() {
 }
 
 #[test]
-fn t36_verify_detects_reference_failure() {
+fn verify_detects_reference_failure() {
     // 整体系数 ×1.01（+0.086 dB）：仅参考归一化越界（±0.01 dB），其它判据保持通过。
     let spec = positive_spec();
     let d = design_of(&spec);
@@ -578,7 +578,7 @@ fn t36_verify_detects_reference_failure() {
 }
 
 #[test]
-fn t36_verify_detects_symmetry_failure() {
+fn verify_detects_symmetry_failure() {
     let spec = positive_spec();
     let d = design_of(&spec);
     let mut coeffs = d.coeffs.clone();
@@ -590,7 +590,7 @@ fn t36_verify_detects_symmetry_failure() {
 }
 
 #[test]
-fn t36_verify_detects_ripple_failure() {
+fn verify_detects_ripple_failure() {
     // 矩形窗 sinc（非本 leaf 构造）：通带 Gibbs 纹波 ~0.8 dB > 0.2+0.05 → 判据 2 FAIL。
     let spec = BrickwallSpec::lowpass(48_000.0, 1742, 10_000.0, 10_100.0).with_attenuation(60.0);
     let fc = 10_050.0;
@@ -611,7 +611,7 @@ fn t36_verify_detects_ripple_failure() {
 }
 
 #[test]
-fn t36_verify_rejects_taps_mismatch_and_nonfinite() {
+fn verify_rejects_taps_mismatch_and_nonfinite() {
     let spec = positive_spec();
     let d = design_of(&spec);
     let short = &d.coeffs[..255];
@@ -636,7 +636,7 @@ fn t36_verify_rejects_taps_mismatch_and_nonfinite() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t36_design_checked_pass_and_reject() {
+fn design_checked_pass_and_reject() {
     // 可行正例：compact 网格闭环通过。
     let spec = positive_spec();
     let opts = BrickwallAnalysisOptions::compact(spec.taps);
@@ -658,7 +658,7 @@ fn t36_design_checked_pass_and_reject() {
 }
 
 #[test]
-fn t36_error_codes_and_display() {
+fn error_codes_and_display() {
     // 每个错误码字符串与 Display 稳定（§2.5 消费方按 code 分支）。
     let cases = [
         (BrickwallError::Band("b".into()), "E_FIR_BAND"),

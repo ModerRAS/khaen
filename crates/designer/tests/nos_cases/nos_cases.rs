@@ -43,7 +43,7 @@ fn full_protection() -> PostOutputProtection {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t38_constants_contract() {
+fn constants_contract() {
     assert_eq!(FAMILY, "nos");
     assert_eq!(NOS_TAPS, 1);
     assert_eq!(NOS_COEFFICIENT, 1.0);
@@ -66,7 +66,7 @@ fn t38_constants_contract() {
 }
 
 #[test]
-fn t38_spec_delta_defaults() {
+fn spec_delta_defaults() {
     let spec = NosSpec::delta(48_000.0);
     assert_eq!(spec.fs, 48_000.0);
     assert!(spec.bypass, "NOS 必须是显式 bypass");
@@ -85,7 +85,7 @@ fn t38_spec_delta_defaults() {
 }
 
 #[test]
-fn t38_rejects_taps_not_one() {
+fn rejects_taps_not_one() {
     for taps in [0_usize, 2, 63, 1024, 16_384] {
         let e = expect_code(validate(&delta_spec().with_taps(taps)), "E_FIR_NOS");
         assert!(
@@ -99,13 +99,13 @@ fn t38_rejects_taps_not_one() {
 }
 
 #[test]
-fn t38_rejects_implicit_bypass() {
+fn rejects_implicit_bypass() {
     let e = expect_code(validate(&delta_spec().with_bypass(false)), "E_FIR_NOS");
     assert!(e.detail().contains("显式 bypass"), "detail: {}", e.detail());
 }
 
 #[test]
-fn t38_rejects_band_params() {
+fn rejects_band_params() {
     let band = NosBandParams::new([20.0, 19_000.0], [20_500.0, 23_952.0], 0.2, 80.0);
     let e = expect_code(
         validate(&delta_spec().with_band_params(band.clone())),
@@ -125,7 +125,7 @@ fn t38_rejects_band_params() {
 }
 
 #[test]
-fn t38_rejects_window_params() {
+fn rejects_window_params() {
     for window in [
         NosRequestedWindow::Kaiser,
         NosRequestedWindow::Hann,
@@ -143,7 +143,7 @@ fn t38_rejects_window_params() {
 }
 
 #[test]
-fn t38_rejects_nonzero_delay() {
+fn rejects_nonzero_delay() {
     // §2.2 家族规则 nos=0：任何 delay（正/负/分数）都 E_FIR_DELAY，delay 归 T40。
     for delay in [0.5_f64, 1.0, -1.0, 1024.0] {
         let e = expect_code(
@@ -171,7 +171,7 @@ fn t38_rejects_nonzero_delay() {
 }
 
 #[test]
-fn t38_rejects_bad_fs() {
+fn rejects_bad_fs() {
     for fs in [
         0.0_f64,
         -48_000.0,
@@ -188,7 +188,7 @@ fn t38_rejects_bad_fs() {
 }
 
 #[test]
-fn t38_accepts_recorded_target_only() {
+fn accepts_recorded_target_only() {
     // §6.10：nos 的目标「可选（仅记录）」，允许提交，但不参与设计。
     let spec = delta_spec().with_recorded_target(NosTargetRecord::new("target.json", true, false));
     let validated = validate(&spec).expect("记录目标不应导致拒收");
@@ -203,7 +203,7 @@ fn t38_accepts_recorded_target_only() {
 }
 
 #[test]
-fn t38_validated_derived_values() {
+fn validated_derived_values() {
     let validated = validate(&delta_spec()).expect("delta 应通过 validate");
     assert_eq!(validated.taps, 1);
     assert_eq!(validated.delay_samples, 0.0);
@@ -226,7 +226,7 @@ fn t38_validated_derived_values() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t38_design_v18_identity() {
+fn design_v18_identity() {
     let d = design(&delta_spec()).expect("NOS delta 设计应成功");
     assert_eq!(d.coeffs, vec![1.0], "§9 V18: h=[1.0]");
     assert_eq!(d.taps(), 1);
@@ -256,7 +256,7 @@ fn t38_design_v18_identity() {
 }
 
 #[test]
-fn t38_design_deterministic() {
+fn design_deterministic() {
     // §1.6 确定性：同输入同版本两次 design 逐位一致（无随机数/时间戳）。
     let a = design(&delta_spec()).expect("第一次");
     let b = design(&delta_spec()).expect("第二次");
@@ -268,7 +268,7 @@ fn t38_design_deterministic() {
 }
 
 #[test]
-fn t38_design_response_flat() {
+fn design_response_flat() {
     let d = design(&delta_spec()).expect("设计");
     for f in [20.0_f64, 100.0, 1_000.0, 10_000.0, 20_000.0, 23_952.0] {
         let r = response_at(&d.coeffs, 48_000.0, f);
@@ -289,7 +289,7 @@ fn t38_design_response_flat() {
 }
 
 #[test]
-fn t38_design_endpoints_48k() {
+fn design_endpoints_48k() {
     let d = design(&delta_spec()).expect("设计");
     let eps = &d.verification.endpoints;
     assert_eq!(eps.f20.status(), "measured");
@@ -305,7 +305,7 @@ fn t38_design_endpoints_48k() {
 }
 
 #[test]
-fn t38_design_endpoints_low_fs() {
+fn design_endpoints_low_fs() {
     // fs=32000：0.499·fs=15968 < 20000 → f20k 必须如实标 not_applicable_at_fs。
     let d32 = design(&NosSpec::delta(32_000.0)).expect("32k 设计");
     assert_eq!(d32.verification.endpoints.f20.status(), "measured");
@@ -326,7 +326,7 @@ fn t38_design_endpoints_low_fs() {
 }
 
 #[test]
-fn t38_design_ringing_not_applicable() {
+fn design_ringing_not_applicable() {
     // §1.4：L=1 时主峰两侧排除窗（48k 下 W=16）都越界 → n/a，不得硬算。
     let r = ringing_stats(&[1.0], 48_000.0);
     assert_eq!(r.exclusion_samples, 16);
@@ -357,7 +357,7 @@ fn t38_design_ringing_not_applicable() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t38_verify_positive_passes() {
+fn verify_positive_passes() {
     let v = verify_nos(&delta_spec(), &[1.0]).expect("合法 delta 应通过 verify");
     assert!(v.passed());
     assert!(v.failures.is_empty());
@@ -380,7 +380,7 @@ fn t38_verify_positive_passes() {
 }
 
 #[test]
-fn t38_verify_rejects_wrong_length() {
+fn verify_rejects_wrong_length() {
     // 系数文件样本数与声明 taps=1 不符 → E_FIR_TAPS（硬错误）。
     let e = expect_code(verify_nos(&delta_spec(), &[1.0, 0.0]), "E_FIR_TAPS");
     assert!(
@@ -392,7 +392,7 @@ fn t38_verify_rejects_wrong_length() {
 }
 
 #[test]
-fn t38_verify_rejects_nan_inf() {
+fn verify_rejects_nan_inf() {
     expect_code(verify_nos(&delta_spec(), &[f64::NAN]), "E_FIR_NUMERIC");
     expect_code(verify_nos(&delta_spec(), &[f64::INFINITY]), "E_FIR_NUMERIC");
     expect_code(
@@ -402,7 +402,7 @@ fn t38_verify_rejects_nan_inf() {
 }
 
 #[test]
-fn t38_verify_rejects_non_identity() {
+fn verify_rejects_non_identity() {
     // 长度 1 但非 1.0：结构合法 → 报告 checks 失败，criteria_to_error 映射 E_FIR_NOS。
     for bad in [0.0_f64, -1.0, 1.000_000_1, 1.1] {
         let v = verify_nos(&delta_spec(), &[bad]).expect("长度/finite 合法，应返回报告");
@@ -419,7 +419,7 @@ fn t38_verify_rejects_non_identity() {
 }
 
 #[test]
-fn t38_identity_tolerance_boundary() {
+fn identity_tolerance_boundary() {
     // 1e-12 容差边界：用可精确表达的差值验证（f64 无法精确表达 1+1e-12）。
     let pass = verify_nos(&delta_spec(), &[1.0 + 5e-13]).expect("报告");
     assert!(pass.checks.identity);
@@ -433,7 +433,7 @@ fn t38_identity_tolerance_boundary() {
 }
 
 #[test]
-fn t38_verify_target_recorded_but_not_designed() {
+fn verify_target_recorded_but_not_designed() {
     let with_target =
         delta_spec().with_recorded_target(NosTargetRecord::new("room-target.csv", true, true));
     let without_target = delta_spec();
@@ -460,7 +460,7 @@ fn t38_verify_target_recorded_but_not_designed() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t38_protection_fully_enabled_plan() {
+fn protection_fully_enabled_plan() {
     let plan = plan_bypass(48_000.0, full_protection()).expect("全保护应可旁路");
     assert_eq!(plan.fs, 48_000.0);
     assert_eq!(plan.scope, BypassScope::output_target_fir_only());
@@ -502,7 +502,7 @@ fn t38_protection_fully_enabled_plan() {
 }
 
 #[test]
-fn t38_protection_rejects_disabled_kinds() {
+fn protection_rejects_disabled_kinds() {
     let cases = [
         (
             PostOutputProtection {
@@ -559,7 +559,7 @@ fn t38_protection_rejects_disabled_kinds() {
 }
 
 #[test]
-fn t38_protection_rejects_missing_protection_stage() {
+fn protection_rejects_missing_protection_stage() {
     let chain = [
         OutputStage::InputSelect,
         OutputStage::LowBandMatrix,
@@ -575,7 +575,7 @@ fn t38_protection_rejects_missing_protection_stage() {
 }
 
 #[test]
-fn t38_protection_rejects_order_violation() {
+fn protection_rejects_order_violation() {
     // 保护被挪到目标 FIR 之前（旁路会把保护甩在旁路级之前/之后不一致）。
     let chain = [
         OutputStage::InputSelect,
@@ -604,7 +604,7 @@ fn t38_protection_rejects_order_violation() {
 }
 
 #[test]
-fn t38_protection_rejects_missing_target_fir_or_scatter() {
+fn protection_rejects_missing_target_fir_or_scatter() {
     let no_target = [
         OutputStage::InputSelect,
         OutputStage::Protection,
@@ -632,7 +632,7 @@ fn t38_protection_rejects_missing_target_fir_or_scatter() {
 }
 
 #[test]
-fn t38_protection_rejects_duplicate_stages() {
+fn protection_rejects_duplicate_stages() {
     let dup_target = [
         OutputStage::TargetFir,
         OutputStage::Gain,
@@ -658,7 +658,7 @@ fn t38_protection_rejects_duplicate_stages() {
 }
 
 #[test]
-fn t38_canonical_output_chain_contract() {
+fn canonical_output_chain_contract() {
     // §5.1 规范链序（只取相关节点子序列）。
     let chain = OutputStage::canonical_order();
     assert_eq!(chain.len(), 10);
@@ -694,7 +694,7 @@ fn t38_canonical_output_chain_contract() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t38_manifest_declaration_fields() {
+fn manifest_declaration_fields() {
     let d = design(&delta_spec()).expect("设计");
     let m = d.manifest_declaration();
     assert_eq!(
@@ -721,7 +721,7 @@ fn t38_manifest_declaration_fields() {
 }
 
 #[test]
-fn t38_no_dac_replication_record() {
+fn no_dac_replication_record() {
     let rec = DacReplicationRecord::software_bypass_only();
     assert_eq!(rec.claim, DacReplicationClaim::None);
     assert_eq!(rec.claim.schema_name(), "none");
@@ -737,7 +737,7 @@ fn t38_no_dac_replication_record() {
 }
 
 #[test]
-fn t38_report_text_contains_required_statements() {
+fn report_text_contains_required_statements() {
     let d = design(&delta_spec()).expect("设计");
     let text = d.report_text();
     assert!(text.contains("family=nos"), "text: {text}");
@@ -759,7 +759,7 @@ fn t38_report_text_contains_required_statements() {
 }
 
 #[test]
-fn t38_error_codes_and_display() {
+fn error_codes_and_display() {
     let cases: [(NosError, &str); 5] = [
         (NosError::Taps("x".to_string()), "E_FIR_TAPS"),
         (NosError::Numeric("x".to_string()), "E_FIR_NUMERIC"),
@@ -778,7 +778,7 @@ fn t38_error_codes_and_display() {
 }
 
 #[test]
-fn t38_criteria_to_error_mapping() {
+fn criteria_to_error_mapping() {
     let base = verify_nos(&delta_spec(), &[1.0]).expect("基础报告");
     assert!(base.passed());
     // 全过时 criteria_to_error 是兜底（不用于成功路径），仍是 E_FIR_NOS。
@@ -804,7 +804,7 @@ fn t38_criteria_to_error_mapping() {
 }
 
 #[test]
-fn t38_budget_and_design_checked() {
+fn budget_and_design_checked() {
     let budget = NosBudget::identity();
     assert_eq!(budget.profile.schema_name(), "regular");
     assert_eq!(budget.route_taps_cap, REGULAR_PROFILE_TAPS_CAP);

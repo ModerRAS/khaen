@@ -26,7 +26,7 @@
 // 独立复算工具（不调用被测模块的 FFT/谱/报告路径）
 // ---------------------------------------------------------------------------
 
-fn t34_direct_resp(h: &[f64], fs: f64, f: f64) -> (f64, f64) {
+fn direct_resp(h: &[f64], fs: f64, f: f64) -> (f64, f64) {
     let mut re = 0.0f64;
     let mut im = 0.0f64;
     for (n, &hn) in h.iter().enumerate() {
@@ -38,13 +38,13 @@ fn t34_direct_resp(h: &[f64], fs: f64, f: f64) -> (f64, f64) {
     (re, im)
 }
 
-fn t34_direct_mag_db(h: &[f64], fs: f64, f: f64) -> f64 {
-    let (re, im) = t34_direct_resp(h, fs, f);
+fn direct_mag_db(h: &[f64], fs: f64, f: f64) -> f64 {
+    let (re, im) = direct_resp(h, fs, f);
     10.0 * ((re * re + im * im).max(1e-24)).log10()
 }
 
 /// 解析群延迟（独立实现：逐点 sin/cos 求和，Re(G/H)）。
-fn t34_direct_gd(h: &[f64], fs: f64, f: f64) -> f64 {
+fn direct_gd(h: &[f64], fs: f64, f: f64) -> f64 {
     let w = -2.0 * std::f64::consts::PI * f / fs;
     let mut hr = 0.0f64;
     let mut hi = 0.0f64;
@@ -63,7 +63,7 @@ fn t34_direct_gd(h: &[f64], fs: f64, f: f64) -> f64 {
     (gr * hr + gi * hi) / den
 }
 
-fn t34_log_grid(lo: f64, hi: f64, points: usize) -> Vec<f64> {
+fn log_grid(lo: f64, hi: f64, points: usize) -> Vec<f64> {
     let ratio = hi / lo;
     (0..points)
         .map(|i| lo * ratio.powf(i as f64 / (points - 1) as f64))
@@ -71,17 +71,17 @@ fn t34_log_grid(lo: f64, hi: f64, points: usize) -> Vec<f64> {
 }
 
 /// 独立搜索 −A 首次穿越点（粗扫 + 二分，全部用直接 DFT）。
-fn t34_direct_crossing(h: &[f64], fs: f64, f_from: f64, f_to: f64, target_db: f64) -> Option<f64> {
-    let scan = t34_log_grid(f_from, f_to, 400);
-    let mut prev = (scan[0], t34_direct_mag_db(h, fs, scan[0]));
+fn direct_crossing(h: &[f64], fs: f64, f_from: f64, f_to: f64, target_db: f64) -> Option<f64> {
+    let scan = log_grid(f_from, f_to, 400);
+    let mut prev = (scan[0], direct_mag_db(h, fs, scan[0]));
     for &f in scan.iter().skip(1) {
-        let v = t34_direct_mag_db(h, fs, f);
+        let v = direct_mag_db(h, fs, f);
         if v <= target_db && prev.1 > target_db {
             let mut a = prev.0;
             let mut b = f;
             for _ in 0..50 {
                 let m = 0.5 * (a + b);
-                if t34_direct_mag_db(h, fs, m) > target_db {
+                if direct_mag_db(h, fs, m) > target_db {
                     a = m;
                 } else {
                     b = m;
@@ -94,7 +94,7 @@ fn t34_direct_crossing(h: &[f64], fs: f64, f_from: f64, f_to: f64, target_db: f6
     None
 }
 
-fn t34_support(h: &[f64]) -> (usize, usize, usize) {
+fn support(h: &[f64]) -> (usize, usize, usize) {
     let mut max_abs = 0.0f64;
     for &v in h {
         max_abs = max_abs.max(v.abs());
@@ -105,7 +105,7 @@ fn t34_support(h: &[f64]) -> (usize, usize, usize) {
     (first, last, last - first + 1)
 }
 
-fn t34_peak_index(h: &[f64]) -> usize {
+fn peak_index(h: &[f64]) -> usize {
     let mut best = 0usize;
     let mut best_v = 0.0f64;
     for (i, &v) in h.iter().enumerate() {
@@ -117,18 +117,18 @@ fn t34_peak_index(h: &[f64]) -> usize {
     best
 }
 
-fn t34_band_max_db(h: &[f64], fs: f64, lo: f64, hi: f64, points: usize) -> f64 {
+fn band_max_db(h: &[f64], fs: f64, lo: f64, hi: f64, points: usize) -> f64 {
     let mut mx = f64::NEG_INFINITY;
     for i in 0..=points {
         let f = lo + (hi - lo) * i as f64 / points as f64;
-        mx = mx.max(t34_direct_mag_db(h, fs, f));
+        mx = mx.max(direct_mag_db(h, fs, f));
     }
     mx
 }
 
 /// fast 风格对照构造（spec §3.2 的 raised_cosine→f_s 构造）：用同一 min_slow 原型合成器
 /// 换幅度 law，再做同态最小相位分解；用于证明 slow/fast 数值边界（spec §3.3 判据 6 / §3.8）。
-fn t34_fast_style_coefficients() -> (MinSlowParams, Vec<f64>) {
+fn fast_style_coefficients() -> (MinSlowParams, Vec<f64>) {
     let p = MinSlowParams::default();
     let floor = 10f64.powf(p.mag_floor_db / 20.0);
     let mag_fast = move |f: f64| -> f64 {
@@ -148,7 +148,7 @@ fn t34_fast_style_coefficients() -> (MinSlowParams, Vec<f64>) {
     (p, coeffs)
 }
 
-fn t34_find_char(d: &MinSlowDesign, f: f64) -> f64 {
+fn find_char(d: &MinSlowDesign, f: f64) -> f64 {
     let (_, g) = d
         .delay
         .characteristic_hz_samples
@@ -163,7 +163,7 @@ fn t34_find_char(d: &MinSlowDesign, f: f64) -> f64 {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t34_fft_bessel_kaiser_primitives() {
+fn fft_bessel_kaiser_primitives() {
     // FFT：delta -> 全 1
     let n = 64usize;
     let fft = Fft::new(n).expect("fft plan");
@@ -217,7 +217,7 @@ fn t34_fft_bessel_kaiser_primitives() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t34_v17_min_slow_reference_reproduction() {
+fn v17_min_slow_reference_reproduction() {
     let p = MinSlowParams::v17_reference();
     // V17 构造参数（spec §3.3 判据 7 / evidence/T04/recompute-vectors.mjs V17）
     assert_eq!(p.fs, 48_000.0);
@@ -259,8 +259,8 @@ fn t34_v17_min_slow_reference_reproduction() {
         (22_000.0, 2.203_670_102_422_337_5),
     ];
     for &(f, expected) in &published_gd {
-        let reported = t34_find_char(&d, f);
-        let direct = t34_direct_gd(&d.coefficients, p.fs, f);
+        let reported = find_char(&d, f);
+        let direct = direct_gd(&d.coefficients, p.fs, f);
         println!(
             "[V17] GD({f:8.0} Hz) reported={reported:.9} direct={direct:.9} published={expected:.9} d_rep={:+.3e} d_dir={:+.3e}",
             reported - expected,
@@ -302,10 +302,10 @@ fn t34_v17_min_slow_reference_reproduction() {
 
     // 原型↔最小相位幅度守恒（V17 发布值 8.954e-9 dB）
     let mut mag_diff = 0.0f64;
-    for f in t34_log_grid(20.0, 15_500.0, 1_000) {
+    for f in log_grid(20.0, 15_500.0, 1_000) {
         mag_diff = mag_diff.max(
-            (t34_direct_mag_db(&d.prototype, p.fs, f)
-                - t34_direct_mag_db(&d.coefficients, p.fs, f))
+            (direct_mag_db(&d.prototype, p.fs, f)
+                - direct_mag_db(&d.coefficients, p.fs, f))
             .abs(),
         );
     }
@@ -318,7 +318,7 @@ fn t34_v17_min_slow_reference_reproduction() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t34_normative_criteria_all_pass_default() {
+fn normative_criteria_all_pass_default() {
     let p = MinSlowParams::default();
     let d = design(&p).expect("默认设计应成功");
     assert!(d.accepted(), "默认设计未通过: {:?}", d.failed_criteria());
@@ -361,7 +361,7 @@ fn t34_normative_criteria_all_pass_default() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t34_independent_response_passband_nyquist_monotonic() {
+fn independent_response_passband_nyquist_monotonic() {
     let p = MinSlowParams::default();
     let d = design(&p).expect("默认设计应成功");
     let h = &d.coefficients;
@@ -369,8 +369,8 @@ fn t34_independent_response_passband_nyquist_monotonic() {
     // 通带 p-p（独立直接 DFT，20 Hz–f_p 对数 2001 点）
     let mut pb_min = f64::INFINITY;
     let mut pb_max = f64::NEG_INFINITY;
-    for f in t34_log_grid(20.0, p.passband_hz[1], 2_001) {
-        let v = t34_direct_mag_db(h, p.fs, f);
+    for f in log_grid(20.0, p.passband_hz[1], 2_001) {
+        let v = direct_mag_db(h, p.fs, f);
         pb_min = pb_min.min(v);
         pb_max = pb_max.max(v);
     }
@@ -388,7 +388,7 @@ fn t34_independent_response_passband_nyquist_monotonic() {
     assert!(direct_ripple <= p.ripple_db + RIPPLE_TOL_DB);
 
     // Nyquist 带 max（独立直接 DFT，[0.49fs, 0.499fs] 257 点）
-    let direct_nyq = t34_band_max_db(h, p.fs, 0.49 * p.fs, 0.499 * p.fs, 256);
+    let direct_nyq = band_max_db(h, p.fs, 0.49 * p.fs, 0.499 * p.fs, 256);
     println!(
         "[independent] nyquist max reported={:.9} direct={:.9}",
         d.response.nyquist_band.max_db, direct_nyq
@@ -402,10 +402,10 @@ fn t34_independent_response_passband_nyquist_monotonic() {
     assert!(direct_nyq <= -(p.nyquist_attenuation_db - NYQUIST_ATTENUATION_TOL_DB));
 
     // 慢滚降单调性（独立直接 DFT，f_p..0.499fs 8192 点，运行最小值上翘）
-    let mut run_min = t34_direct_mag_db(h, p.fs, p.passband_hz[1]);
+    let mut run_min = direct_mag_db(h, p.fs, p.passband_hz[1]);
     let mut direct_rise = 0.0f64;
-    for f in t34_log_grid(p.passband_hz[1], 0.499 * p.fs, 8_192) {
-        let v = t34_direct_mag_db(h, p.fs, f);
+    for f in log_grid(p.passband_hz[1], 0.499 * p.fs, 8_192) {
+        let v = direct_mag_db(h, p.fs, f);
         direct_rise = direct_rise.max(v - run_min);
         run_min = run_min.min(v);
     }
@@ -425,9 +425,9 @@ fn t34_independent_response_passband_nyquist_monotonic() {
     );
 
     // “慢滚降”语义：f_p 处仍 0 dB 附近，滚降一路延续到 Nyquist（不是 fast 的 f_s 陡降）
-    assert!(t34_direct_mag_db(h, p.fs, p.passband_hz[1]).abs() <= 0.01);
-    assert!(t34_direct_mag_db(h, p.fs, 20_000.0) > -7.0);
-    assert!(t34_direct_mag_db(h, p.fs, 20_000.0) <= -5.0);
+    assert!(direct_mag_db(h, p.fs, p.passband_hz[1]).abs() <= 0.01);
+    assert!(direct_mag_db(h, p.fs, 20_000.0) > -7.0);
+    assert!(direct_mag_db(h, p.fs, 20_000.0) <= -5.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -435,7 +435,7 @@ fn t34_independent_response_passband_nyquist_monotonic() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t34_min_phase_energy_frontloaded_and_magnitude_preserved() {
+fn min_phase_energy_frontloaded_and_magnitude_preserved() {
     let p = MinSlowParams::default();
     let d = design(&p).expect("默认设计应成功");
     let h = &d.coefficients;
@@ -465,9 +465,9 @@ fn t34_min_phase_energy_frontloaded_and_magnitude_preserved() {
 
     // 原型↔最小相位幅度守恒（直接 DFT）
     let mut mag_diff = 0.0f64;
-    for f in t34_log_grid(20.0, 15_500.0, 1_000) {
+    for f in log_grid(20.0, 15_500.0, 1_000) {
         mag_diff =
-            mag_diff.max((t34_direct_mag_db(proto, p.fs, f) - t34_direct_mag_db(h, p.fs, f)).abs());
+            mag_diff.max((direct_mag_db(proto, p.fs, f) - direct_mag_db(h, p.fs, f)).abs());
     }
     println!("[min_phase] prototype<->minphase max |Δmag| = {mag_diff:.3e} dB");
     assert!(mag_diff <= 1e-6, "幅度守恒失败: {mag_diff} dB");
@@ -498,12 +498,12 @@ fn t34_min_phase_energy_frontloaded_and_magnitude_preserved() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t34_delay_frequency_varying_not_zero_delay() {
+fn delay_frequency_varying_not_zero_delay() {
     let p = MinSlowParams::default();
     let d = design(&p).expect("默认设计应成功");
     // 特征频点报告与独立解析 GD 一致（极小容差：解析 GD 无插值误差）
     for (f, gd) in &d.delay.characteristic_hz_samples {
-        let direct = t34_direct_gd(&d.coefficients, p.fs, *f);
+        let direct = direct_gd(&d.coefficients, p.fs, *f);
         println!("[delay] GD({f:8.1} Hz) reported={gd:.9} direct={direct:.9}");
         let tol = 0.5 + 0.05 * gd.abs().max(direct.abs());
         assert!(
@@ -517,7 +517,7 @@ fn t34_delay_frequency_varying_not_zero_delay() {
     assert!(d.delay.passband_min_samples <= 0.3);
     assert!((d.delay.at_1khz_samples - 0.2346).abs() <= 0.01);
     // 过渡带内显著上升（22 kHz 处 GD ≈ V17 2.2037 > 5x 低频）
-    let gd_22k = t34_direct_gd(&d.coefficients, p.fs, 22_000.0);
+    let gd_22k = direct_gd(&d.coefficients, p.fs, 22_000.0);
     assert!(
         gd_22k > 5.0 * d.delay.at_1khz_samples,
         "22 kHz GD {gd_22k} 未显著高于 1 kHz GD {}",
@@ -526,7 +526,7 @@ fn t34_delay_frequency_varying_not_zero_delay() {
     // gd_max / onset / latency 定义
     assert!(d.delay.band_max_samples > d.delay.at_1khz_samples);
     assert!((d.delay.gd_max_ms - d.delay.band_max_samples / p.fs * 1000.0).abs() <= 1e-12);
-    let (first, _, _) = t34_support(&d.coefficients);
+    let (first, _, _) = support(&d.coefficients);
     assert_eq!(d.delay.onset_samples, first);
     assert!((d.delay.onset_ms - first as f64 / p.fs * 1000.0).abs() <= 1e-12);
     assert!((d.delay.latency_ms_1khz - d.delay.at_1khz_samples / p.fs * 1000.0).abs() <= 1e-12);
@@ -550,7 +550,7 @@ fn t34_delay_frequency_varying_not_zero_delay() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t34_slow_vs_fast_family_distinction() {
+fn slow_vs_fast_family_distinction() {
     let p = MinSlowParams::default();
     let slow = design(&p).expect("slow 设计应成功");
 
@@ -578,7 +578,7 @@ fn t34_slow_vs_fast_family_distinction() {
         "slow −60 dB 穿越点 {slow_cross} 偏离 V17 构造预期"
     );
     // 独立直接 DFT 复算穿越点（不调用被测模块的 family_boundary_metrics）
-    let independent_cross = t34_direct_crossing(
+    let independent_cross = direct_crossing(
         &slow.coefficients,
         p.fs,
         p.passband_hz[1],
@@ -611,7 +611,7 @@ fn t34_slow_vs_fast_family_distinction() {
     );
 
     // fast 风格对照（raised_cosine 16k→19k，同一原型合成器/分解器）
-    let (_, fast) = t34_fast_style_coefficients();
+    let (_, fast) = fast_style_coefficients();
     let fast_boundary = family_boundary_metrics(&fast, p.fs).expect("fast 边界指标");
     println!(
         "[family] fast M(0.45fs)={:.6} dB crossing={:?} Hz slow_like={} passes={}",
@@ -631,7 +631,7 @@ fn t34_slow_vs_fast_family_distinction() {
         (fast_cross - 19_000.0).abs() <= 100.0,
         "fast 穿越点 {fast_cross} 应贴近 19 kHz"
     );
-    let fast_independent = t34_direct_crossing(&fast, p.fs, p.passband_hz[1], 0.499 * p.fs, -60.0)
+    let fast_independent = direct_crossing(&fast, p.fs, p.passband_hz[1], 0.499 * p.fs, -60.0)
         .expect("独立复算 fast −60 dB 穿越点");
     assert!(
         (fast_independent - fast_cross).abs() <= 1.0,
@@ -645,8 +645,8 @@ fn t34_slow_vs_fast_family_distinction() {
     assert!(slow_20k > -7.0 && slow_20k < -5.0);
     assert!(fast_20k <= -100.0);
     assert!(slow_20k - fast_20k > 80.0);
-    let slow_nyq = t34_band_max_db(&slow.coefficients, p.fs, 0.49 * p.fs, 0.499 * p.fs, 256);
-    let fast_nyq = t34_band_max_db(&fast, p.fs, 0.49 * p.fs, 0.499 * p.fs, 256);
+    let slow_nyq = band_max_db(&slow.coefficients, p.fs, 0.49 * p.fs, 0.499 * p.fs, 256);
+    let fast_nyq = band_max_db(&fast, p.fs, 0.49 * p.fs, 0.499 * p.fs, 256);
     println!("[family] nyquist_band_max slow={slow_nyq:.3} fast={fast_nyq:.3} dB");
     assert!(slow_nyq > -45.0 && slow_nyq <= -29.0);
     assert!(fast_nyq <= -100.0);
@@ -657,7 +657,7 @@ fn t34_slow_vs_fast_family_distinction() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t34_slow_rolloff_independent_params_semantics() {
+fn slow_rolloff_independent_params_semantics() {
     let p = MinSlowParams::default();
     // 独立参数：f_p + nyquist_attenuation_db（不是 fast 的 stopband_hz/attenuation_db）
     assert_eq!(p.passband_hz, [20.0, 16_000.0]);
@@ -684,7 +684,7 @@ fn t34_slow_rolloff_independent_params_semantics() {
     assert_eq!(prototype_target_magnitude(&p, p.passband_hz[1]), 1.0);
     assert!((prototype_target_magnitude(&p, p.fs / 2.0) - floor).abs() <= 1e-15);
     // 严格单调下降（f_p..Nyquist 采样）
-    let grid = t34_log_grid(p.passband_hz[1] * 1.0001, p.fs / 2.0 * 0.9999, 2_000);
+    let grid = log_grid(p.passband_hz[1] * 1.0001, p.fs / 2.0 * 0.9999, 2_000);
     let mut prev = prototype_target_magnitude(&p, p.passband_hz[1]);
     for f in grid {
         let m = prototype_target_magnitude(&p, f);
@@ -716,7 +716,7 @@ fn t34_slow_rolloff_independent_params_semantics() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t34_family_boundary_accepts_edge_rejects_beyond() {
+fn family_boundary_accepts_edge_rejects_beyond() {
     // 精确边界 0.42*fs 参数合法
     let mut edge = MinSlowParams::default();
     edge.passband_hz[1] = FAMILY_EDGE_FP_RATIO * DEFAULT_FS;
@@ -755,7 +755,7 @@ fn t34_family_boundary_accepts_edge_rejects_beyond() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t34_param_rejections_codes() {
+fn param_rejections_codes() {
     let base = MinSlowParams::default();
     let expect = |mutate: fn(&mut MinSlowParams), code: &'static str, what: &str| {
         let mut p = base.clone();
@@ -852,7 +852,7 @@ fn t34_param_rejections_codes() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t34_determinism_and_no_hidden_gain() {
+fn determinism_and_no_hidden_gain() {
     let params = MinSlowParams::default();
     let a = design(&params).expect("design a");
     let b = design(&params).expect("design b");
@@ -877,7 +877,7 @@ fn t34_determinism_and_no_hidden_gain() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t34_endpoints_20hz_20khz_and_not_applicable() {
+fn endpoints_20hz_20khz_and_not_applicable() {
     // 48 kHz：20 kHz 可测（0.499fs=23952），且 slow rolloff 下应约 −6.02 dB（不是 fast 的 floor）
     let d = design(&MinSlowParams::default()).expect("48k design");
     match &d.response.endpoints.f20 {
@@ -932,7 +932,7 @@ fn t34_endpoints_20hz_20khz_and_not_applicable() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t34_48k_96k_design_and_delay_scaling() {
+fn rate_48k_96k_design_and_delay_scaling() {
     let d48 = design(&MinSlowParams::default()).expect("48k design");
     let mut p96 = MinSlowParams::default();
     p96.fs = 96_000.0;
@@ -944,12 +944,12 @@ fn t34_48k_96k_design_and_delay_scaling() {
     );
     assert!(d96.response.endpoints.f20k.is_measured());
     // 96 kHz 下 20 kHz 处于更低相对频率 → 约 −0.34 dB（更平）
-    let m96_20k = t34_direct_mag_db(&d96.coefficients, 96_000.0, 20_000.0);
+    let m96_20k = direct_mag_db(&d96.coefficients, 96_000.0, 20_000.0);
     println!(
         "[fs] GD(1k) 48k={:.6} 96k={:.6} samples; M(20k) 48k={:.6} 96k={:.6} dB; nyq_max 96k={:.3} dB",
         d48.delay.at_1khz_samples,
         d96.delay.at_1khz_samples,
-        t34_direct_mag_db(&d48.coefficients, 48_000.0, 20_000.0),
+        direct_mag_db(&d48.coefficients, 48_000.0, 20_000.0),
         m96_20k,
         d96.response.nyquist_band.max_db
     );
@@ -968,7 +968,7 @@ fn t34_48k_96k_design_and_delay_scaling() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t34_nyquist_declaration_honesty_not_silent_pass() {
+fn nyquist_declaration_honesty_not_silent_pass() {
     // 声明 60 dB：参数合法但升余弦→Nyquist 构造不可达 → 报告 FAIL，accepted=false
     let mut p60 = MinSlowParams::default();
     p60.nyquist_attenuation_db = 60.0;
@@ -1002,7 +1002,7 @@ fn t34_nyquist_declaration_honesty_not_silent_pass() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t34_low_taps_infeasible_reports_honestly() {
+fn low_taps_infeasible_reports_honestly() {
     // 8 taps：参数合法但通带纹波/Nyquist 衰减不可达 → design() 给完整报告，accepted=false
     let mut small = MinSlowParams::default();
     small.taps = 8;
@@ -1035,16 +1035,16 @@ fn t34_low_taps_infeasible_reports_honestly() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t34_finite_support_and_ringing() {
+fn finite_support_and_ringing() {
     let p = MinSlowParams::default();
     let d = design(&p).expect("设计成功");
     let h = &d.coefficients;
-    let (first, last, eff) = t34_support(h);
+    let (first, last, eff) = support(h);
     assert_eq!(d.support.first_effective, first);
     assert_eq!(d.support.last_effective, last);
     assert_eq!(d.support.effective_taps, eff);
     assert!(last < p.taps, "有效支撑 last={last} 超出 taps");
-    assert_eq!(d.support.peak_index, t34_peak_index(h));
+    assert_eq!(d.support.peak_index, peak_index(h));
     // 振铃口径（spec §1.4：W=ceil(0.000333*fs)=16 @48k）
     let w = (RING_WINDOW_SEC * p.fs).ceil() as usize;
     assert_eq!(w, 16);
@@ -1078,7 +1078,7 @@ fn t34_finite_support_and_ringing() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t34_stability_boundary_fir_poles_at_origin() {
+fn stability_boundary_fir_poles_at_origin() {
     let p = MinSlowParams::default();
     let d = design(&p).expect("设计成功");
     assert_eq!(d.stability.filter_class, "fir");
@@ -1108,7 +1108,7 @@ fn t34_stability_boundary_fir_poles_at_origin() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t34_design_strict_and_summary_lines() {
+fn design_strict_and_summary_lines() {
     let params = MinSlowParams::default();
     let d = design_strict(&params).expect("默认参数应严格通过");
     let lines = d.summary_lines();

@@ -147,7 +147,7 @@ fn complex_target_delay_removed(
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t37_rejects_magnitude_only_target_by_default() {
+fn rejects_magnitude_only_target_by_default() {
     let json = build_target_json(FS, &flat, None, None, None);
     let target = import_target(&json, FS);
     let spec = CorrectedSpec::corrected(FS, 128, 64, [20.0, 20_000.0]);
@@ -161,7 +161,7 @@ fn t37_rejects_magnitude_only_target_by_default() {
 }
 
 #[test]
-fn t37_magnitude_only_allowed_reports_not_equivalent() {
+fn magnitude_only_allowed_reports_not_equivalent() {
     let json = build_target_json(FS, &flat, None, None, None);
     let target = import_target(&json, FS);
     let spec =
@@ -194,7 +194,7 @@ fn t37_magnitude_only_allowed_reports_not_equivalent() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t37_absolute_phase_pure_delay_design_meets_limits() {
+fn absolute_phase_pure_delay_design_meets_limits() {
     let phase: &dyn Fn(f64) -> f64 = &|f: f64| -360.0 * f * 64.0 / FS;
     let json = build_target_json(FS, &flat, Some("absolute"), None, Some(phase));
     let target = import_target(&json, FS);
@@ -225,7 +225,7 @@ fn t37_absolute_phase_pure_delay_design_meets_limits() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t37_delay_removed_requires_exact_d() {
+fn delay_removed_requires_exact_d() {
     let target = delay_removed_flat_target(64);
     let mismatch = CorrectedSpec::corrected(FS, 128, 32, [20.0, 20_000.0]);
     let error = design_compact(&mismatch, &target).unwrap_err();
@@ -251,7 +251,7 @@ fn t37_delay_removed_requires_exact_d() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t37_non_causal_target_rejected() {
+fn non_causal_target_rejected() {
     // absolute 目标：φ = +360·f·K/fs，GD = −K samples，无法因果。
     let phase: &dyn Fn(f64) -> f64 = &|f: f64| 360.0 * f * 10.0 / FS;
     let json = build_target_json(FS, &flat, Some("absolute"), None, Some(phase));
@@ -275,7 +275,7 @@ fn t37_non_causal_target_rejected() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t37_equivalence_claims_rejected() {
+fn equivalence_claims_rejected() {
     let target = delay_removed_flat_target(64);
     for claim in [
         EquivalenceClaim::LinearPhase,
@@ -292,7 +292,7 @@ fn t37_equivalence_claims_rejected() {
 }
 
 #[test]
-fn t37_min_phase_substitution_fails_phase_where_corrected_passes() {
+fn min_phase_substitution_fails_phase_where_corrected_passes() {
     let target = delay_removed_flat_target(64);
     let spec = CorrectedSpec::corrected(FS, 128, 64, [20.0, 20_000.0]);
     let design = design_compact(&spec, &target).expect("corrected design");
@@ -340,7 +340,7 @@ fn t37_min_phase_substitution_fails_phase_where_corrected_passes() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t37_group_delay_reported_frequency_varying() {
+fn group_delay_reported_frequency_varying() {
     let target = complex_target_delay_removed(&shelf, &wave10, 64);
     let spec = CorrectedSpec::corrected(FS, 256, 64, [20.0, 20_000.0]);
     let design = design_compact(&spec, &target).expect("design");
@@ -362,7 +362,7 @@ fn t37_group_delay_reported_frequency_varying() {
 }
 
 #[test]
-fn t37_ringing_support_and_out_of_band() {
+fn ringing_support_and_out_of_band() {
     let target = delay_removed_flat_target(64);
     let spec = CorrectedSpec::corrected(FS, 128, 64, [200.0, 18_000.0]);
     let design = design_compact(&spec, &target).expect("design");
@@ -399,7 +399,7 @@ fn t37_ringing_support_and_out_of_band() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t37_lowdelay_scan_reports_tradeoff() {
+fn lowdelay_scan_reports_tradeoff() {
     let target = complex_target_delay_removed(&shelf, &wave100, 64);
     let spec = CorrectedSpec::lowdelay(FS, 256, 64, [20.0, 20_000.0]);
     let design = design_compact(&spec, &target).expect("lowdelay design");
@@ -448,7 +448,7 @@ fn t37_lowdelay_scan_reports_tradeoff() {
 }
 
 #[test]
-fn t37_lowdelay_applied_d_over_max_rejected() {
+fn lowdelay_applied_d_over_max_rejected() {
     let spec = CorrectedSpec::lowdelay(FS, 256, 32, [20.0, 20_000.0]).with_delay(64);
     let error = validate_spec(&spec).unwrap_err();
     assert_eq!(error.code, "E_FIR_DELAY", "{}", error);
@@ -465,7 +465,7 @@ fn t37_lowdelay_applied_d_over_max_rejected() {
 }
 
 #[test]
-fn t37_lowdelay_infeasible_reports_best_achieved() {
+fn lowdelay_infeasible_reports_best_achieved() {
     let target = complex_target_delay_removed(&shelf, &wave25, 64);
     let spec = CorrectedSpec::lowdelay(FS, 64, 64, [20.0, 20_000.0]);
     let design = design_compact(&spec, &target).expect("design returns honest report");
@@ -495,7 +495,7 @@ fn t37_lowdelay_infeasible_reports_best_achieved() {
 }
 
 #[test]
-fn t37_corrected_infeasible_reports_best_achieved() {
+fn corrected_infeasible_reports_best_achieved() {
     let target = complex_target_delay_removed(&shelf, &wave25, 64);
     let spec = CorrectedSpec::corrected(FS, 64, 64, [20.0, 20_000.0]);
     let design = design_compact(&spec, &target).expect("design returns honest report");
@@ -517,7 +517,7 @@ fn t37_corrected_infeasible_reports_best_achieved() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t37_determinism_and_no_hidden_gain() {
+fn determinism_and_no_hidden_gain() {
     let target = complex_target_delay_removed(&shelf, &wave10, 64);
     let spec = CorrectedSpec::corrected(FS, 128, 64, [20.0, 20_000.0]);
     let first = design_compact(&spec, &target).expect("design 1");
@@ -535,7 +535,7 @@ fn t37_determinism_and_no_hidden_gain() {
 }
 
 #[test]
-fn t37_reference_and_endpoints() {
+fn reference_and_endpoints() {
     let target = delay_removed_flat_target(64);
     let spec = CorrectedSpec::corrected(FS, 128, 64, [20.0, 20_000.0]);
     let design = design_compact(&spec, &target).expect("design");
@@ -553,7 +553,7 @@ fn t37_reference_and_endpoints() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t37_param_rejections_codes() {
+fn param_rejections_codes() {
     let expected = |result: Result<ValidatedCorrectedSpec, CorrectedError>, code: &str| {
         let error = result.unwrap_err();
         assert_eq!(error.code, code, "{}", error);
@@ -663,7 +663,7 @@ fn t37_param_rejections_codes() {
 }
 
 #[test]
-fn t37_target_rate_mismatch_rejected() {
+fn target_rate_mismatch_rejected() {
     let phase: &dyn Fn(f64) -> f64 = &|_f: f64| 0.0;
     let json = build_target_json(
         96_000.0,
@@ -683,7 +683,7 @@ fn t37_target_rate_mismatch_rejected() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t37_96k_delay_scaling() {
+fn rate_96k_delay_scaling() {
     let phase: &dyn Fn(f64) -> f64 = &|f: f64| -360.0 * f * 64.0 / 96_000.0;
     let json_96 = build_target_json(96_000.0, &flat, Some("absolute"), None, Some(phase));
     let target_96 = import_target(&json_96, 96_000.0);
@@ -712,7 +712,7 @@ fn t37_96k_delay_scaling() {
 }
 
 #[test]
-fn t37_phase_wrap_handling() {
+fn phase_wrap_handling() {
     // 20 kHz 处目标总相位约 −9600 deg：必须按连续相位拟合，wrap 到 (−180,180] 比较。
     let phase: &dyn Fn(f64) -> f64 = &|f: f64| -360.0 * f * 64.0 / FS;
     let json = build_target_json(FS, &flat, Some("absolute"), None, Some(phase));
@@ -734,7 +734,7 @@ fn t37_phase_wrap_handling() {
 }
 
 #[test]
-fn t37_fft_and_cg_report() {
+fn fft_and_cg_report() {
     let target = delay_removed_flat_target(64);
     let spec = CorrectedSpec::corrected(FS, 128, 64, [20.0, 20_000.0]);
     let design = design_compact(&spec, &target).expect("design");
@@ -748,7 +748,7 @@ fn t37_fft_and_cg_report() {
 }
 
 #[test]
-fn t37_normative_grid_verification() {
+fn normative_grid_verification() {
     let target = delay_removed_flat_target(64);
     let spec = CorrectedSpec::corrected(FS, 128, 64, [20.0, 20_000.0]);
     let design = design(&spec, &target).expect("normative design");
@@ -762,7 +762,7 @@ fn t37_normative_grid_verification() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t37_budget_facts_profile_caps() {
+fn budget_facts_profile_caps() {
     let regular = budget_facts(&CorrectedSpec::corrected(FS, 1_024, 64, [20.0, 20_000.0]))
         .expect("regular budget");
     assert_eq!(regular.profile, "regular");
@@ -784,7 +784,7 @@ fn t37_budget_facts_profile_caps() {
 }
 
 #[test]
-fn t37_narrow_band_grid_infeasible() {
+fn narrow_band_grid_infeasible() {
     let target = delay_removed_flat_target(64);
     let spec = CorrectedSpec::corrected(FS, 512, 64, [1_000.0, 1_010.0]);
     let error = design_compact(&spec, &target).unwrap_err();
@@ -794,7 +794,7 @@ fn t37_narrow_band_grid_infeasible() {
 }
 
 #[test]
-fn t37_summary_lines_contain_required_facts() {
+fn summary_lines_contain_required_facts() {
     let target = complex_target_delay_removed(&shelf, &wave10, 64);
     let spec = CorrectedSpec::corrected(FS, 128, 64, [20.0, 20_000.0]);
     let design = design_compact(&spec, &target).expect("design");
@@ -834,7 +834,7 @@ fn t37_summary_lines_contain_required_facts() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t37_explicit_complex_target_design_path_accepted_finite_deterministic() {
+fn explicit_complex_target_design_path_accepted_finite_deterministic() {
     // 调用方（T403 / dualrate-cal HF 设计）的路径：构造 phase_ref=absolute 的显式复目标
     // （幅度 shelf + 期望总相位 = −360·f·D/fs + wave10），T11 导入后直接调用
     // corrected::design / design_strict / verify。

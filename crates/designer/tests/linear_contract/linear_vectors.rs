@@ -159,7 +159,7 @@ fn max_abs_diff(a: &[f64], b: &[f64]) -> f64 {
 }
 
 #[test]
-fn t10_v2_delay_table_matches_spec() {
+fn v2_delay_table_matches_spec() {
     assert_eq!(delay_samples(1024), 511.5);
     assert!((delay_ms(1024, 48_000.0) - 10.656_25).abs() < 1e-12);
     assert!((delay_ms(2048, 48_000.0) - 21.322_916_666_666_66).abs() < 1e-9);
@@ -170,7 +170,7 @@ fn t10_v2_delay_table_matches_spec() {
 }
 
 #[test]
-fn t10_v3_three_tap_hand_vector() {
+fn v3_three_tap_hand_vector() {
     let h = [0.25_f64, 0.5, 0.25];
     let fs = 48_000.0;
     let (re, im) = naive_dft(&h, fs, 0.25 * fs);
@@ -185,7 +185,7 @@ fn t10_v3_three_tap_hand_vector() {
 }
 
 #[test]
-fn t10_v4_five_tap_hand_vector() {
+fn v4_five_tap_hand_vector() {
     let h = [1.0_f64 / 9.0, 2.0 / 9.0, 3.0 / 9.0, 2.0 / 9.0, 1.0 / 9.0];
     let fs = 48_000.0;
     let nyq = response_at(&h, fs, 0.5 * fs);
@@ -196,7 +196,7 @@ fn t10_v4_five_tap_hand_vector() {
 }
 
 #[test]
-fn t10_v1_even_symmetric_nyquist_zero() {
+fn v1_even_symmetric_nyquist_zero() {
     let spec = LinearSpec::lowpass(48_000.0, 512, 18_000.0, 20_000.0);
     let d = design(&spec).expect("design");
     let (re, im) = naive_dft(&d.coeffs, spec.fs, 0.5 * spec.fs);
@@ -205,7 +205,7 @@ fn t10_v1_even_symmetric_nyquist_zero() {
 }
 
 #[test]
-fn t10_v13_kaiser_required_taps_table() {
+fn v13_kaiser_required_taps_table() {
     let cases = [
         (60.0, 1_000.0, 48_000.0, 176_u64),
         (80.0, 1_000.0, 48_000.0, 242),
@@ -225,7 +225,7 @@ fn t10_v13_kaiser_required_taps_table() {
 }
 
 #[test]
-fn t10_coefficients_match_independent_lowpass_oracle() {
+fn coefficients_match_independent_lowpass_oracle() {
     let spec = LinearSpec::lowpass(48_000.0, 511, 18_000.0, 20_000.0);
     let d = design(&spec).expect("design");
     let oracle = oracle_lowpass(48_000.0, 511, 18_000.0, 20_000.0, 80.0);
@@ -233,7 +233,7 @@ fn t10_coefficients_match_independent_lowpass_oracle() {
 }
 
 #[test]
-fn t10_coefficients_match_independent_highpass_oracle() {
+fn coefficients_match_independent_highpass_oracle() {
     let spec = LinearSpec::highpass(48_000.0, 513, 5_000.0, 5_500.0).with_attenuation(60.0);
     let d = design(&spec).expect("design");
     let oracle = oracle_highpass(48_000.0, 513, 5_500.0, 5_000.0, 60.0);
@@ -241,7 +241,7 @@ fn t10_coefficients_match_independent_highpass_oracle() {
 }
 
 #[test]
-fn t10_coefficients_match_independent_antisymmetric_oracle() {
+fn coefficients_match_independent_antisymmetric_oracle() {
     let spec = LinearSpec::highpass(48_000.0, 512, 5_000.0, 5_500.0)
         .with_attenuation(60.0)
         .with_symmetry(Symmetry::Antisymmetric);
@@ -251,7 +251,7 @@ fn t10_coefficients_match_independent_antisymmetric_oracle() {
 }
 
 #[test]
-fn t10_response_matches_naive_dft_across_band() {
+fn response_matches_naive_dft_across_band() {
     let spec = LinearSpec::lowpass(48_000.0, 511, 18_000.0, 20_000.0);
     let d = design(&spec).expect("design");
     // 紧容差只用于 |H| 足够的频点（深阻带时 dB 对绝对误差敏感）。
@@ -282,7 +282,7 @@ fn t10_response_matches_naive_dft_across_band() {
 }
 
 #[test]
-fn t10_group_delay_matches_independent_formula() {
+fn group_delay_matches_independent_formula() {
     let spec = LinearSpec::highpass(48_000.0, 512, 8_000.0, 9_000.0)
         .with_attenuation(60.0)
         .with_symmetry(Symmetry::Antisymmetric);
@@ -300,7 +300,7 @@ fn t10_group_delay_matches_independent_formula() {
 }
 
 #[test]
-fn t10_normative_grid_point_count() {
+fn normative_grid_point_count() {
     let spec = LinearSpec::lowpass(48_000.0, 1024, 18_000.0, 20_000.0);
     let opts = AnalysisOptions::normative(&spec);
     assert_eq!(opts.mag_points, 8192);
@@ -310,7 +310,7 @@ fn t10_normative_grid_point_count() {
 }
 
 #[test]
-fn t10_blackman_harris_matches_independent_oracle_shape() {
+fn blackman_harris_matches_independent_oracle_shape() {
     let spec = LinearSpec::lowpass(48_000.0, 511, 18_000.0, 20_000.0)
         .with_window(WindowKind::BlackmanHarris);
     let d = design(&spec).expect("design");

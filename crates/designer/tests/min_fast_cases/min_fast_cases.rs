@@ -23,7 +23,7 @@
 // 独立复算工具（不调用被测模块的 FFT/谱/报告路径）
 // ---------------------------------------------------------------------------
 
-fn t33_direct_resp(h: &[f64], fs: f64, f: f64) -> (f64, f64) {
+fn direct_resp(h: &[f64], fs: f64, f: f64) -> (f64, f64) {
     let mut re = 0.0f64;
     let mut im = 0.0f64;
     for (n, &hn) in h.iter().enumerate() {
@@ -35,13 +35,13 @@ fn t33_direct_resp(h: &[f64], fs: f64, f: f64) -> (f64, f64) {
     (re, im)
 }
 
-fn t33_direct_mag_db(h: &[f64], fs: f64, f: f64) -> f64 {
-    let (re, im) = t33_direct_resp(h, fs, f);
+fn direct_mag_db(h: &[f64], fs: f64, f: f64) -> f64 {
+    let (re, im) = direct_resp(h, fs, f);
     10.0 * ((re * re + im * im).max(1e-24)).log10()
 }
 
 /// 解析群延迟（独立实现：逐点 sin/cos 求和，Re(G/H)）。
-fn t33_direct_gd(h: &[f64], fs: f64, f: f64) -> f64 {
+fn direct_gd(h: &[f64], fs: f64, f: f64) -> f64 {
     let w = -2.0 * std::f64::consts::PI * f / fs;
     let mut hr = 0.0f64;
     let mut hi = 0.0f64;
@@ -60,7 +60,7 @@ fn t33_direct_gd(h: &[f64], fs: f64, f: f64) -> f64 {
     (gr * hr + gi * hi) / den
 }
 
-fn t33_log_grid(lo: f64, hi: f64, points: usize) -> Vec<f64> {
+fn log_grid(lo: f64, hi: f64, points: usize) -> Vec<f64> {
     let ratio = hi / lo;
     (0..points)
         .map(|i| lo * ratio.powf(i as f64 / (points - 1) as f64))
@@ -68,17 +68,17 @@ fn t33_log_grid(lo: f64, hi: f64, points: usize) -> Vec<f64> {
 }
 
 /// 独立搜索 −A_s 首次穿越点（粗扫 + 二分，全部用直接 DFT）。
-fn t33_direct_crossing(h: &[f64], fs: f64, f_from: f64, f_to: f64, target_db: f64) -> Option<f64> {
-    let scan = t33_log_grid(f_from, f_to, 400);
-    let mut prev = (scan[0], t33_direct_mag_db(h, fs, scan[0]));
+fn direct_crossing(h: &[f64], fs: f64, f_from: f64, f_to: f64, target_db: f64) -> Option<f64> {
+    let scan = log_grid(f_from, f_to, 400);
+    let mut prev = (scan[0], direct_mag_db(h, fs, scan[0]));
     for &f in scan.iter().skip(1) {
-        let v = t33_direct_mag_db(h, fs, f);
+        let v = direct_mag_db(h, fs, f);
         if v <= target_db && prev.1 > target_db {
             let mut a = prev.0;
             let mut b = f;
             for _ in 0..50 {
                 let m = 0.5 * (a + b);
-                if t33_direct_mag_db(h, fs, m) > target_db {
+                if direct_mag_db(h, fs, m) > target_db {
                     a = m;
                 } else {
                     b = m;
@@ -91,7 +91,7 @@ fn t33_direct_crossing(h: &[f64], fs: f64, f_from: f64, f_to: f64, target_db: f6
     None
 }
 
-fn t33_support(h: &[f64]) -> (usize, usize, usize) {
+fn support(h: &[f64]) -> (usize, usize, usize) {
     let mut max_abs = 0.0f64;
     for &v in h {
         max_abs = max_abs.max(v.abs());
@@ -102,7 +102,7 @@ fn t33_support(h: &[f64]) -> (usize, usize, usize) {
     (first, last, last - first + 1)
 }
 
-fn t33_peak_index(h: &[f64]) -> usize {
+fn peak_index(h: &[f64]) -> usize {
     let mut best = 0usize;
     let mut best_v = 0.0f64;
     for (i, &v) in h.iter().enumerate() {
@@ -119,7 +119,7 @@ fn t33_peak_index(h: &[f64]) -> usize {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t33_fft_bessel_kaiser_primitives() {
+fn fft_bessel_kaiser_primitives() {
     // FFT：delta -> 全 1
     let n = 64usize;
     let fft = Fft::new(n).expect("fft plan");
@@ -173,7 +173,7 @@ fn t33_fft_bessel_kaiser_primitives() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t33_v17_min_fast_reference_reproduction() {
+fn v17_min_fast_reference_reproduction() {
     let params = MinFastParams::v17_reference();
     let d = design(&params).expect("V17 参考构造应成功");
     assert_eq!(d.family(), "min_fast");
@@ -195,9 +195,9 @@ fn t33_v17_min_fast_reference_reproduction() {
 
     // 2b) 幅度守恒：|H_proto| 与 |H_minphase| 在 20–15.5 kHz 的最大差（V17 发布 2.3e-11 dB）
     let mut max_mag_diff = 0.0f64;
-    for f in t33_log_grid(20.0, 15_500.0, 120) {
-        let a = t33_direct_mag_db(&d.prototype, params.fs, f);
-        let b = t33_direct_mag_db(&d.coefficients, params.fs, f);
+    for f in log_grid(20.0, 15_500.0, 120) {
+        let a = direct_mag_db(&d.prototype, params.fs, f);
+        let b = direct_mag_db(&d.coefficients, params.fs, f);
         max_mag_diff = max_mag_diff.max((a - b).abs());
     }
     println!("[V17] passband_max_mag_diff_db: published=2.29e-11 measured={max_mag_diff:.3e}");
@@ -217,7 +217,7 @@ fn t33_v17_min_fast_reference_reproduction() {
         (18000.0, 31.376_999_749_692_214),
     ];
     for (f, expected) in published {
-        let got_gd = t33_direct_gd(&d.coefficients, params.fs, f);
+        let got_gd = direct_gd(&d.coefficients, params.fs, f);
         let tol = 0.02 + 1e-3 * expected.abs();
         println!("[V17] GD({f:6.0} Hz): published={expected:.6} measured={got_gd:.6} delta={:+.3e} tol={tol:.4}", got_gd - expected);
         assert!(
@@ -241,7 +241,7 @@ fn t33_v17_min_fast_reference_reproduction() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t33_normative_criteria_all_pass_default() {
+fn normative_criteria_all_pass_default() {
     let params = MinFastParams::default();
     let d = design(&params).expect("默认参数应设计成功");
     for line in d.summary_lines() {
@@ -318,7 +318,7 @@ fn t33_normative_criteria_all_pass_default() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t33_independent_response_passband_stopband_transition() {
+fn independent_response_passband_stopband_transition() {
     let params = MinFastParams::default();
     let d = design(&params).expect("设计成功");
     let h = &d.coefficients;
@@ -326,8 +326,8 @@ fn t33_independent_response_passband_stopband_transition() {
     // 通带 p-p（独立 256 点 log 网格 + 两端）
     let mut pb_min = f64::INFINITY;
     let mut pb_max = f64::NEG_INFINITY;
-    for f in t33_log_grid(params.passband_hz[0], params.passband_hz[1], 256) {
-        let v = t33_direct_mag_db(h, fs, f);
+    for f in log_grid(params.passband_hz[0], params.passband_hz[1], 256) {
+        let v = direct_mag_db(h, fs, f);
         pb_min = pb_min.min(v);
         pb_max = pb_max.max(v);
     }
@@ -339,11 +339,11 @@ fn t33_independent_response_passband_stopband_transition() {
     assert!(ripple <= params.ripple_db + RIPPLE_TOL_DB);
     // 阻带 max（独立 256 点 log 网格 + 两端；只用直接 DFT）
     let mut sb_max = f64::NEG_INFINITY;
-    for f in t33_log_grid(params.stopband_hz[0], params.stopband_hz[1], 256) {
-        sb_max = sb_max.max(t33_direct_mag_db(h, fs, f));
+    for f in log_grid(params.stopband_hz[0], params.stopband_hz[1], 256) {
+        sb_max = sb_max.max(direct_mag_db(h, fs, f));
     }
     for f in [params.stopband_hz[0], params.stopband_hz[1]] {
-        sb_max = sb_max.max(t33_direct_mag_db(h, fs, f));
+        sb_max = sb_max.max(direct_mag_db(h, fs, f));
     }
     println!(
         "[independent] stopband max = {sb_max:.3} dB (limit {:.3})",
@@ -354,7 +354,7 @@ fn t33_independent_response_passband_stopband_transition() {
         "独立复算阻带超标: {sb_max}"
     );
     // 过渡带：独立直接 DFT 二分求 −A_s 首次穿越
-    let cross = t33_direct_crossing(
+    let cross = direct_crossing(
         h,
         fs,
         params.passband_hz[1],
@@ -379,7 +379,7 @@ fn t33_independent_response_passband_stopband_transition() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t33_min_phase_energy_frontloaded_and_magnitude_preserved() {
+fn min_phase_energy_frontloaded_and_magnitude_preserved() {
     let params = MinFastParams::default();
     let d = design(&params).expect("设计成功");
     let h = &d.coefficients;
@@ -398,9 +398,9 @@ fn t33_min_phase_energy_frontloaded_and_magnitude_preserved() {
     );
     // 与原型幅度一致（同态分解只改相位）
     let mut max_diff = 0.0f64;
-    for f in t33_log_grid(20.0, 18_000.0, 100) {
-        let a = t33_direct_mag_db(&d.prototype, params.fs, f);
-        let b = t33_direct_mag_db(h, params.fs, f);
+    for f in log_grid(20.0, 18_000.0, 100) {
+        let a = direct_mag_db(&d.prototype, params.fs, f);
+        let b = direct_mag_db(h, params.fs, f);
         max_diff = max_diff.max((a - b).abs());
     }
     println!("[minphase] max |mag_proto - mag_minphase| = {max_diff:.3e} dB");
@@ -433,12 +433,12 @@ fn t33_min_phase_energy_frontloaded_and_magnitude_preserved() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t33_delay_frequency_varying_not_zero_delay() {
+fn delay_frequency_varying_not_zero_delay() {
     let params = MinFastParams::default();
     let d = design(&params).expect("设计成功");
     // 报告特征频点与独立直接解析 GD 一致（±0.05 samples）
     for (f, gd) in &d.delay.characteristic_hz_samples {
-        let direct = t33_direct_gd(&d.coefficients, params.fs, *f);
+        let direct = direct_gd(&d.coefficients, params.fs, *f);
         // spec §3.2 判据 3 复算一致容差：±0.5 sample / ±5%（过渡带内 GD 陡变，插值误差在此容差内）
         let tol = 0.5 + 0.05 * gd.abs();
         println!("[delay] GD({f:8.1} Hz) reported={gd:.6} direct={direct:.6} tol={tol:.4}");
@@ -455,7 +455,7 @@ fn t33_delay_frequency_varying_not_zero_delay() {
         "GD(1k)={} 超出预期区间",
         d.delay.at_1khz_samples
     );
-    let gd_16k = t33_direct_gd(&d.coefficients, params.fs, params.passband_hz[1]);
+    let gd_16k = direct_gd(&d.coefficients, params.fs, params.passband_hz[1]);
     assert!(
         gd_16k > 5.0 * d.delay.at_1khz_samples,
         "16 kHz GD {gd_16k} 未显著高于 1 kHz GD {}",
@@ -465,7 +465,7 @@ fn t33_delay_frequency_varying_not_zero_delay() {
     assert!(d.delay.band_max_samples > 100.0);
     assert!(d.delay.gd_max_ms > 1.0);
     // onset（精确样本，独立复算）+ 不冒称零延迟
-    let (first, _, _) = t33_support(&d.coefficients);
+    let (first, _, _) = support(&d.coefficients);
     assert_eq!(d.delay.onset_samples, first);
     assert_eq!(d.delay.passband_min_samples, d.delay.passband_min_samples); // 有限性
     assert!(!d.delay.zero_delay_claim, "min_fast 禁止 zero_delay_claim");
@@ -488,17 +488,17 @@ fn t33_delay_frequency_varying_not_zero_delay() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t33_finite_support_and_ringing() {
+fn finite_support_and_ringing() {
     let params = MinFastParams::default();
     let d = design(&params).expect("设计成功");
     let h = &d.coefficients;
-    let (first, last, eff) = t33_support(h);
+    let (first, last, eff) = support(h);
     assert_eq!(d.support.first_effective, first);
     assert_eq!(d.support.last_effective, last);
     assert_eq!(d.support.effective_taps, eff);
     assert!(last < params.taps, "有效支撑 last={last} 超出 taps");
     // 峰值位置（振铃排除窗中心）
-    assert_eq!(d.support.peak_index, t33_peak_index(h));
+    assert_eq!(d.support.peak_index, peak_index(h));
     // 振铃口径（spec §1.4：W=ceil(0.000333*fs)=16 @48k）
     let w = (RING_WINDOW_SEC * params.fs).ceil() as usize;
     assert_eq!(w, 16);
@@ -534,7 +534,7 @@ fn t33_finite_support_and_ringing() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t33_stability_boundary_fir_poles_at_origin() {
+fn stability_boundary_fir_poles_at_origin() {
     let params = MinFastParams::default();
     let d = design(&params).expect("设计成功");
     assert_eq!(d.stability.filter_class, "fir");
@@ -571,7 +571,7 @@ fn t33_stability_boundary_fir_poles_at_origin() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t33_family_boundary_accepts_edge_rejects_beyond() {
+fn family_boundary_accepts_edge_rejects_beyond() {
     // 边界内：f_s/f_p = 1.5 且 f_s = 0.4375fs（<=0.45fs）→ 应通过（且设计可用）
     let mut edge = MinFastParams {
         taps: 1024,
@@ -614,7 +614,7 @@ fn t33_family_boundary_accepts_edge_rejects_beyond() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t33_param_rejections_codes() {
+fn param_rejections_codes() {
     let base = MinFastParams::default();
     let expect = |mutate: fn(&mut MinFastParams), code: &'static str, what: &str| {
         let mut p = base.clone();
@@ -707,7 +707,7 @@ fn t33_param_rejections_codes() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t33_determinism_and_no_hidden_gain() {
+fn determinism_and_no_hidden_gain() {
     let params = MinFastParams::default();
     let a = design(&params).expect("design a");
     let b = design(&params).expect("design b");
@@ -738,7 +738,7 @@ fn t33_determinism_and_no_hidden_gain() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t33_endpoints_20hz_20khz_and_not_applicable() {
+fn endpoints_20hz_20khz_and_not_applicable() {
     // 48 kHz：20 kHz 可测（0.499fs=23952）
     let d = design(&MinFastParams::default()).expect("48k design");
     match &d.response.endpoints.f20 {
@@ -790,7 +790,7 @@ fn t33_endpoints_20hz_20khz_and_not_applicable() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t33_linear_prototype_variant_designs_and_reports() {
+fn linear_prototype_variant_designs_and_reports() {
     let mut params = MinFastParams {
         taps: 4_096,
         passband_hz: [20.0, 14_000.0],
@@ -825,7 +825,7 @@ fn t33_linear_prototype_variant_designs_and_reports() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t33_infeasible_reports_honestly_not_silent_pass() {
+fn infeasible_reports_honestly_not_silent_pass() {
     // 64 taps 无法达到 80 dB 阻带/过渡带：design() 返回报告，accepted()=false，
     // design_strict() 以 E_FIR_BUDGET 拒绝（INFEASIBLE，不静默截断/放行）。
     let mut small = MinFastParams::default();
@@ -861,7 +861,7 @@ fn t33_infeasible_reports_honestly_not_silent_pass() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t33_48k_96k_design_and_delay_scaling() {
+fn rate_48k_96k_design_and_delay_scaling() {
     let mut p96 = MinFastParams {
         fs: 96_000.0,
         taps: 2_048,
@@ -897,7 +897,7 @@ fn t33_48k_96k_design_and_delay_scaling() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn t33_design_strict_and_summary_lines() {
+fn design_strict_and_summary_lines() {
     let params = MinFastParams::default();
     let d = design_strict(&params).expect("默认参数应严格通过");
     let lines = d.summary_lines();
