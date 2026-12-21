@@ -3098,7 +3098,7 @@ fn compute_clock_fit(
     fit
 }
 
-fn t19_cross_check_observations(
+fn clock_cross_check_observations(
     onsets: &[RepeatOnset],
     epoch_start_mono_ns: u64,
     sample_rate_hz: u32,
@@ -3306,7 +3306,7 @@ pub fn estimate_capture_timebase(
 
     let mut clock = compute_clock_fit(&onsets, grid, stream.sample_rate_hz, config);
     if let Some(observations) =
-        t19_cross_check_observations(&onsets, stream.epoch_start_mono_ns, stream.sample_rate_hz)
+        clock_cross_check_observations(&onsets, stream.epoch_start_mono_ns, stream.sample_rate_hz)
     {
         let mut estimator = PpmEstimator::new();
         for observation in observations {

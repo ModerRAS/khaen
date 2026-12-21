@@ -33,14 +33,14 @@ const T63_PHASE_REF: &str =
 // 夹具
 // ---------------------------------------------------------------------------
 
-fn t63_participants() -> Vec<String> {
+fn positions_participants() -> Vec<String> {
     ["FL", "FR", "SL", "SR", "SUB1"]
         .iter()
         .map(|name| name.to_string())
         .collect()
 }
 
-fn t63_plan(design: usize, holdout: usize) -> MultipointPlan {
+fn positions_plan(design: usize, holdout: usize) -> MultipointPlan {
     let mut positions = Vec::new();
     for index in 0..design {
         positions.push(
@@ -60,7 +60,7 @@ fn t63_plan(design: usize, holdout: usize) -> MultipointPlan {
         T63_SESSION,
         "4.1.2",
         48_000,
-        t63_participants(),
+        positions_participants(),
         CommonD0::new(137).unwrap(),
         T63_PHASE_REF,
         positions,
@@ -68,20 +68,20 @@ fn t63_plan(design: usize, holdout: usize) -> MultipointPlan {
     .unwrap()
 }
 
-fn t63_grid() -> Vec<f64> {
+fn positions_grid() -> Vec<f64> {
     vec![
         100.0, 125.0, 160.0, 200.0, 250.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0,
     ]
 }
 
-fn t63_magnitude_base() -> Vec<f64> {
-    t63_grid()
+fn positions_magnitude_base() -> Vec<f64> {
+    positions_grid()
         .iter()
         .map(|frequency| -6.0 - (frequency / 1_000.0).log10())
         .collect()
 }
 
-fn t63_good_repeat(repeat: u32) -> RepeatQualityInput {
+fn positions_good_repeat(repeat: u32) -> RepeatQualityInput {
     RepeatQualityInput {
         repeat,
         snr_db: Some(32.0),
@@ -99,17 +99,17 @@ fn t63_good_repeat(repeat: u32) -> RepeatQualityInput {
         residual_phase_sigma_ppm: Some(0.2),
         common_d_residual_samples: Some(0.12),
         polarity: Some(1),
-        magnitude_db: Some(t63_magnitude_base()),
+        magnitude_db: Some(positions_magnitude_base()),
         coherence: Some(0.96),
         onset_invalid: Some(false),
     }
 }
 
-fn t63_good_repeats(count: u32) -> Vec<RepeatQualityInput> {
-    (0..count).map(t63_good_repeat).collect()
+fn positions_good_repeats(count: u32) -> Vec<RepeatQualityInput> {
+    (0..count).map(positions_good_repeat).collect()
 }
 
-fn t63_quality_input(
+fn positions_quality_input(
     plan: &MultipointPlan,
     scope: QualityScope,
     repeats: Vec<RepeatQualityInput>,
@@ -125,7 +125,7 @@ fn t63_quality_input(
     for label in labels {
         let mut position = PositionQualityInput::new(label);
         for speaker in &plan.participants {
-            let mut measurement = MeasurementQualityInput::new(speaker.clone(), t63_grid());
+            let mut measurement = MeasurementQualityInput::new(speaker.clone(), positions_grid());
             for repeat in &repeats {
                 measurement.push_repeat(repeat.clone());
             }
@@ -136,37 +136,37 @@ fn t63_quality_input(
     input
 }
 
-fn t63_design_input(plan: &MultipointPlan) -> MultipointQualityInput {
-    t63_quality_input(
+fn positions_design_input(plan: &MultipointPlan) -> MultipointQualityInput {
+    positions_quality_input(
         plan,
         QualityScope::Design,
-        t63_good_repeats(MIN_DESIGN_REPEATS),
+        positions_good_repeats(MIN_DESIGN_REPEATS),
         RepeatPolicy::DesignOff,
     )
 }
 
-fn t63_validation_input(plan: &MultipointPlan) -> MultipointQualityInput {
-    t63_quality_input(
+fn positions_validation_input(plan: &MultipointPlan) -> MultipointQualityInput {
+    positions_quality_input(
         plan,
         QualityScope::Validation,
-        t63_good_repeats(MIN_DESIGN_REPEATS),
+        positions_good_repeats(MIN_DESIGN_REPEATS),
         RepeatPolicy::DesignOff,
     )
 }
 
-fn t63_design_report(plan: &MultipointPlan) -> PositionQualityReport {
-    evaluate_quality(plan, &t63_design_input(plan)).unwrap()
+fn positions_design_report(plan: &MultipointPlan) -> PositionQualityReport {
+    evaluate_quality(plan, &positions_design_input(plan)).unwrap()
 }
 
-fn t63_validation_report(plan: &MultipointPlan) -> PositionQualityReport {
-    evaluate_quality(plan, &t63_validation_input(plan)).unwrap()
+fn positions_validation_report(plan: &MultipointPlan) -> PositionQualityReport {
+    evaluate_quality(plan, &positions_validation_input(plan)).unwrap()
 }
 
-fn t63_report_has(report: &PositionQualityReport, code: &str) -> bool {
+fn positions_report_has(report: &PositionQualityReport, code: &str) -> bool {
     report.reasons.iter().any(|reason| reason == code)
 }
 
-fn t63_point<'a>(report: &'a PositionQualityReport, label: &str) -> &'a PositionQuality {
+fn positions_point<'a>(report: &'a PositionQualityReport, label: &str) -> &'a PositionQuality {
     report
         .points
         .iter()
@@ -174,7 +174,7 @@ fn t63_point<'a>(report: &'a PositionQualityReport, label: &str) -> &'a Position
         .unwrap()
 }
 
-fn t63_first_repeat_mut(input: &mut MultipointQualityInput) -> &mut RepeatQualityInput {
+fn positions_first_repeat_mut(input: &mut MultipointQualityInput) -> &mut RepeatQualityInput {
     &mut input.positions[0].measurements[0].repeats[0]
 }
 
@@ -185,7 +185,7 @@ fn t63_first_repeat_mut(input: &mut MultipointQualityInput) -> &mut RepeatQualit
 #[test]
 fn positions_plan_requires_label_role_weight_but_not_xyz() {
     // 坐标可选（P1 只要求 label/role/weight），但听音位朝向必须是 90deg。
-    let plan = t63_plan(T6_MIN_DESIGN_POINTS, T6_MIN_HOLDOUT_POINTS);
+    let plan = positions_plan(T6_MIN_DESIGN_POINTS, T6_MIN_HOLDOUT_POINTS);
     assert_eq!(plan.total_count(), T6_RECOMMENDED_POINTS);
     assert_eq!(plan.design_count(), T6_MIN_DESIGN_POINTS);
     assert_eq!(plan.validation_count(), T6_MIN_HOLDOUT_POINTS);
@@ -249,7 +249,7 @@ fn positions_plan_rejects_invalid_fields_and_duplicate_labels() {
         T63_SESSION,
         "4.1.2",
         48_000,
-        t63_participants(),
+        positions_participants(),
         CommonD0::new(0).unwrap(),
         T63_PHASE_REF,
         positions,
@@ -261,7 +261,7 @@ fn positions_plan_rejects_invalid_fields_and_duplicate_labels() {
         T63_SESSION,
         "4.1.2",
         44_100,
-        t63_participants(),
+        positions_participants(),
         CommonD0::new(0).unwrap(),
         T63_PHASE_REF,
         vec![
@@ -298,7 +298,7 @@ fn positions_plan_rejects_invalid_fields_and_duplicate_labels() {
             T63_SESSION,
             "4.1.2",
             48_000,
-            t63_participants(),
+            positions_participants(),
             CommonD0::new(0).unwrap(),
             phase_ref,
             vec![
@@ -314,7 +314,7 @@ fn positions_plan_rejects_invalid_fields_and_duplicate_labels() {
         T63_SESSION,
         "4.1.2",
         48_000,
-        t63_participants(),
+        positions_participants(),
         CommonD0::new(0).unwrap(),
         T63_PHASE_REF,
         vec![MultipointPosition::design("D0", 1.0)
@@ -343,7 +343,7 @@ fn positions_plan_groups_design_and_validation_without_overlap() {
         T63_SESSION,
         "5.3.2",
         96_000,
-        t63_participants(),
+        positions_participants(),
         CommonD0::new(-41).unwrap(),
         "absolute_phase_deg = phase_deg (total phase)",
         positions,
@@ -370,7 +370,7 @@ fn positions_listening_session_requires_90deg_mic_orientation() {
         crate::capture::UMIK_ORIENTATION_VERTICAL
     );
     // 全部 90deg -> plan 通过，JSON 记录 90deg。
-    let plan = t63_plan(6, 3);
+    let plan = positions_plan(6, 3);
     assert!(plan
         .positions
         .iter()
@@ -395,7 +395,7 @@ fn positions_listening_session_requires_90deg_mic_orientation() {
             T63_SESSION,
             "4.1.2",
             48_000,
-            t63_participants(),
+            positions_participants(),
             CommonD0::new(137).unwrap(),
             T63_PHASE_REF,
             positions,
@@ -405,7 +405,7 @@ fn positions_listening_session_requires_90deg_mic_orientation() {
         assert!(error.to_string().contains("90deg"));
     }
     // artifact 解析路径同样拒收（篡改 90deg -> 0deg；先于 plan hash 校验）。
-    let json = t63_plan(6, 3).to_json();
+    let json = positions_plan(6, 3).to_json();
     let tampered = json.replacen(
         "\"mic_orientation\":\"90deg\"",
         "\"mic_orientation\":\"0deg\"",
@@ -418,23 +418,23 @@ fn positions_listening_session_requires_90deg_mic_orientation() {
 
 #[test]
 fn positions_plan_requires_t6_minimums() {
-    let pilot = t63_plan(5, 3);
+    let pilot = positions_plan(5, 3);
     assert_eq!(
         pilot.require_t6_minimums().unwrap_err().code(),
         "E_POS_PLAN_DESIGN_POINTS"
     );
-    let few_holdout = t63_plan(6, 2);
+    let few_holdout = positions_plan(6, 2);
     assert_eq!(
         few_holdout.require_t6_minimums().unwrap_err().code(),
         "E_POS_PLAN_HOLDOUT_POINTS"
     );
-    t63_plan(6, 3).require_t6_minimums().unwrap();
-    t63_plan(9, 5).require_t6_minimums().unwrap();
+    positions_plan(6, 3).require_t6_minimums().unwrap();
+    positions_plan(9, 5).require_t6_minimums().unwrap();
 }
 
 #[test]
 fn positions_plan_json_roundtrip_is_deterministic_and_hash_bound() {
-    let plan = t63_plan(6, 3);
+    let plan = positions_plan(6, 3);
     let json_a = plan.to_json();
     let json_b = plan.to_json();
     assert_eq!(json_a, json_b);
@@ -469,7 +469,7 @@ fn positions_plan_json_roundtrip_is_deterministic_and_hash_bound() {
         T63_SESSION,
         "4.1.2",
         48_000,
-        t63_participants(),
+        positions_participants(),
         CommonD0::new(137).unwrap(),
         T63_PHASE_REF,
         vec![
@@ -490,7 +490,7 @@ fn positions_plan_json_roundtrip_is_deterministic_and_hash_bound() {
 
 #[test]
 fn positions_plan_artifact_is_idempotent_for_job_resume() {
-    let plan = t63_plan(6, 3);
+    let plan = positions_plan(6, 3);
     let (path_a, bytes_a, version_a) = plan_stage_artifact(&plan).unwrap();
     let (path_b, bytes_b, version_b) = plan_stage_artifact(&plan).unwrap();
     assert_eq!(path_a, PLAN_ARTIFACT_PATH);
@@ -499,7 +499,7 @@ fn positions_plan_artifact_is_idempotent_for_job_resume() {
     assert_eq!(version_a, version_b);
     assert_eq!(version_a, plan.plan_sha256());
     assert_eq!(sha256_hex(&bytes_a), sha256_hex(&bytes_b));
-    let report = t63_design_report(&plan);
+    let report = positions_design_report(&plan);
     let (quality_path, quality_bytes, quality_version) = quality_stage_artifact(&report).unwrap();
     assert_eq!(quality_path, QUALITY_DESIGN_ARTIFACT_PATH);
     assert!(quality_version.starts_with("design-"));
@@ -516,8 +516,8 @@ fn positions_plan_artifact_is_idempotent_for_job_resume() {
 
 #[test]
 fn positions_quality_design_scope_passes_with_full_metrics() {
-    let plan = t63_plan(6, 3);
-    let report = t63_design_report(&plan);
+    let plan = positions_plan(6, 3);
+    let report = positions_design_report(&plan);
     assert_eq!(report.scope, QualityScope::Design);
     assert_eq!(report.repeat_policy, RepeatPolicy::DesignOff);
     assert_eq!(report.min_repeats, MIN_DESIGN_REPEATS);
@@ -530,7 +530,7 @@ fn positions_quality_design_scope_passes_with_full_metrics() {
     assert_eq!(report.required_usable_points(), T6_MIN_DESIGN_POINTS);
     assert!(report.reasons.is_empty());
     assert_eq!(quality_stage_failure(&report), None);
-    let point = t63_point(&report, "D0");
+    let point = positions_point(&report, "D0");
     assert!(point.usable);
     assert_eq!(point.role, PositionRole::Design);
     assert_eq!(point.measurements.len(), plan.participants.len());
@@ -549,8 +549,8 @@ fn positions_quality_design_scope_passes_with_full_metrics() {
 
 #[test]
 fn positions_quality_validation_scope_passes_three_holdout_points() {
-    let plan = t63_plan(6, 3);
-    let report = t63_validation_report(&plan);
+    let plan = positions_plan(6, 3);
+    let report = positions_validation_report(&plan);
     assert_eq!(report.scope, QualityScope::Validation);
     assert_eq!(report.points_total, T6_MIN_HOLDOUT_POINTS);
     assert_eq!(report.points_usable, T6_MIN_HOLDOUT_POINTS);
@@ -576,19 +576,19 @@ fn positions_quality_validation_scope_passes_three_holdout_points() {
 
 #[test]
 fn positions_quality_missing_snr_stops() {
-    let plan = t63_plan(6, 3);
-    let mut input = t63_design_input(&plan);
-    t63_first_repeat_mut(&mut input).snr_db = None;
+    let plan = positions_plan(6, 3);
+    let mut input = positions_design_input(&plan);
+    positions_first_repeat_mut(&mut input).snr_db = None;
     let error = evaluate_quality(&plan, &input).unwrap_err();
     assert_eq!(error.code(), E_SNR_MISSING);
     assert!(error.to_string().contains("snr_db"));
-    let mut input = t63_design_input(&plan);
-    t63_first_repeat_mut(&mut input).snr_lowband_db = None;
+    let mut input = positions_design_input(&plan);
+    positions_first_repeat_mut(&mut input).snr_lowband_db = None;
     let error = evaluate_quality(&plan, &input).unwrap_err();
     assert_eq!(error.code(), E_SNR_LOWBAND_MISSING);
     // 有值但非有限同样拒绝（不猜）。
-    let mut input = t63_design_input(&plan);
-    t63_first_repeat_mut(&mut input).snr_db = Some(f64::NAN);
+    let mut input = positions_design_input(&plan);
+    positions_first_repeat_mut(&mut input).snr_db = Some(f64::NAN);
     assert_eq!(
         evaluate_quality(&plan, &input).unwrap_err().code(),
         E_SNR_MISSING
@@ -597,20 +597,20 @@ fn positions_quality_missing_snr_stops() {
 
 #[test]
 fn positions_quality_missing_clock_stops() {
-    let plan = t63_plan(6, 3);
+    let plan = positions_plan(6, 3);
     for edit in [
         (|repeat: &mut RepeatQualityInput| repeat.clock_ppm = None) as fn(&mut RepeatQualityInput),
         |repeat: &mut RepeatQualityInput| repeat.clock_ppm_uncertainty_ppm = None,
         |repeat: &mut RepeatQualityInput| repeat.clock_ppm_ok = None,
     ] {
-        let mut input = t63_design_input(&plan);
-        edit(t63_first_repeat_mut(&mut input));
+        let mut input = positions_design_input(&plan);
+        edit(positions_first_repeat_mut(&mut input));
         let error = evaluate_quality(&plan, &input).unwrap_err();
         assert_eq!(error.code(), E_CLOCK_MISSING);
     }
     // 非正的 uncertainty 是非法度量（不是可继续的 0）。
-    let mut input = t63_design_input(&plan);
-    t63_first_repeat_mut(&mut input).clock_ppm_uncertainty_ppm = Some(0.0);
+    let mut input = positions_design_input(&plan);
+    positions_first_repeat_mut(&mut input).clock_ppm_uncertainty_ppm = Some(0.0);
     assert_eq!(
         evaluate_quality(&plan, &input).unwrap_err().code(),
         E_CLOCK_MISSING
@@ -619,7 +619,7 @@ fn positions_quality_missing_clock_stops() {
 
 #[test]
 fn positions_quality_missing_phase_stops() {
-    let plan = t63_plan(6, 3);
+    let plan = positions_plan(6, 3);
     for edit in [
         (|repeat: &mut RepeatQualityInput| repeat.phase_ref = None) as fn(&mut RepeatQualityInput),
         |repeat: &mut RepeatQualityInput| repeat.phase_deg = None,
@@ -630,8 +630,8 @@ fn positions_quality_missing_phase_stops() {
         |repeat: &mut RepeatQualityInput| repeat.common_d_residual_samples = None,
         |repeat: &mut RepeatQualityInput| repeat.polarity = None,
     ] {
-        let mut input = t63_design_input(&plan);
-        edit(t63_first_repeat_mut(&mut input));
+        let mut input = positions_design_input(&plan);
+        edit(positions_first_repeat_mut(&mut input));
         let error = evaluate_quality(&plan, &input).unwrap_err();
         assert!(
             matches!(
@@ -647,8 +647,8 @@ fn positions_quality_missing_phase_stops() {
         );
     }
     // 不支持的 phase_ref 语义拒绝（delay_removed 无可机读延迟）。
-    let mut input = t63_design_input(&plan);
-    t63_first_repeat_mut(&mut input).phase_ref = Some("delay_removed(2.5ms)".to_string());
+    let mut input = positions_design_input(&plan);
+    positions_first_repeat_mut(&mut input).phase_ref = Some("delay_removed(2.5ms)".to_string());
     assert_eq!(
         evaluate_quality(&plan, &input).unwrap_err().code(),
         E_PHASE_REF_INVALID
@@ -657,15 +657,15 @@ fn positions_quality_missing_phase_stops() {
 
 #[test]
 fn positions_quality_unknown_polarity_never_guessed() {
-    let plan = t63_plan(6, 3);
-    let mut input = t63_design_input(&plan);
-    t63_first_repeat_mut(&mut input).polarity = Some(0);
+    let plan = positions_plan(6, 3);
+    let mut input = positions_design_input(&plan);
+    positions_first_repeat_mut(&mut input).polarity = Some(0);
     assert_eq!(
         evaluate_quality(&plan, &input).unwrap_err().code(),
         E_POLARITY_UNKNOWN
     );
-    let mut input = t63_design_input(&plan);
-    t63_first_repeat_mut(&mut input).polarity = Some(2);
+    let mut input = positions_design_input(&plan);
+    positions_first_repeat_mut(&mut input).polarity = Some(2);
     assert_eq!(
         evaluate_quality(&plan, &input).unwrap_err().code(),
         E_POLARITY_MISSING
@@ -674,12 +674,12 @@ fn positions_quality_unknown_polarity_never_guessed() {
 
 #[test]
 fn positions_quality_repeat_count_and_duplicate_repeat_are_rejected() {
-    let plan = t63_plan(6, 3);
+    let plan = positions_plan(6, 3);
     // design/off 要求 >=3：2 遍直接停。
-    let input = t63_quality_input(
+    let input = positions_quality_input(
         &plan,
         QualityScope::Design,
-        t63_good_repeats(2),
+        positions_good_repeats(2),
         RepeatPolicy::DesignOff,
     );
     assert_eq!(
@@ -689,10 +689,10 @@ fn positions_quality_repeat_count_and_duplicate_repeat_are_rejected() {
     // on 政策允许 2 遍（但仍需 6 个可用 design 点）。
     let on_report = evaluate_quality(
         &plan,
-        &t63_quality_input(
+        &positions_quality_input(
             &plan,
             QualityScope::Design,
-            t63_good_repeats(2),
+            positions_good_repeats(2),
             RepeatPolicy::On,
         ),
     )
@@ -700,14 +700,14 @@ fn positions_quality_repeat_count_and_duplicate_repeat_are_rejected() {
     assert_eq!(on_report.min_repeats, MIN_ON_REPEATS);
     assert!(on_report.continue_allowed());
     // 重复序号重复 -> 拒绝。
-    let mut input = t63_design_input(&plan);
+    let mut input = positions_design_input(&plan);
     input.positions[0].measurements[0].repeats[2].repeat = 1;
     assert_eq!(
         evaluate_quality(&plan, &input).unwrap_err().code(),
         "E_POS_REPEATS_DUPLICATE"
     );
     // 重复序号不连续（0,2,3）-> 拒绝。
-    let mut input = t63_design_input(&plan);
+    let mut input = positions_design_input(&plan);
     input.positions[0].measurements[0].repeats[1].repeat = 5;
     assert_eq!(
         evaluate_quality(&plan, &input).unwrap_err().code(),
@@ -721,16 +721,16 @@ fn positions_quality_repeat_count_and_duplicate_repeat_are_rejected() {
 
 #[test]
 fn positions_quality_repeat_spread_and_snr_thresholds_flag_unusable_points() {
-    let plan = t63_plan(6, 3);
-    let mut input = t63_design_input(&plan);
+    let plan = positions_plan(6, 3);
+    let mut input = positions_design_input(&plan);
     input.positions[0].measurements[0].repeats[1].delay_samples = Some(124.0);
     let report = evaluate_quality(&plan, &input).unwrap();
     assert!(!report.continue_allowed());
     assert_eq!(report.points_usable, 5);
-    assert!(t63_report_has(&report, Q_DELAY_SPREAD));
-    assert!(t63_report_has(&report, Q_DESIGN_POINTS_USABLE));
-    assert!(!t63_point(&report, "D0").usable);
-    assert!(t63_point(&report, "D0").measurements[0]
+    assert!(positions_report_has(&report, Q_DELAY_SPREAD));
+    assert!(positions_report_has(&report, Q_DESIGN_POINTS_USABLE));
+    assert!(!positions_point(&report, "D0").usable);
+    assert!(positions_point(&report, "D0").measurements[0]
         .reasons
         .iter()
         .any(|reason| reason == Q_DELAY_SPREAD));
@@ -740,24 +740,24 @@ fn positions_quality_repeat_spread_and_snr_thresholds_flag_unusable_points() {
     );
 
     // 幅频极差 0.5 dB > 0.4 dB。
-    let mut input = t63_design_input(&plan);
-    let mut magnitude = t63_magnitude_base();
+    let mut input = positions_design_input(&plan);
+    let mut magnitude = positions_magnitude_base();
     magnitude[3] += 0.5;
     input.positions[1].measurements[2].repeats[1].magnitude_db = Some(magnitude);
     let report = evaluate_quality(&plan, &input).unwrap();
     assert!(!report.continue_allowed());
-    assert!(t63_report_has(&report, Q_MAGNITUDE_SPREAD));
+    assert!(positions_report_has(&report, Q_MAGNITUDE_SPREAD));
 
     // 全带 SNR / 低带 SNR 低于 25 dB。
-    let mut input = t63_design_input(&plan);
-    t63_first_repeat_mut(&mut input).snr_db = Some(20.0);
+    let mut input = positions_design_input(&plan);
+    positions_first_repeat_mut(&mut input).snr_db = Some(20.0);
     let report = evaluate_quality(&plan, &input).unwrap();
     assert!(!report.continue_allowed());
-    assert!(t63_report_has(&report, Q_SNR_LOW));
-    let mut input = t63_design_input(&plan);
-    t63_first_repeat_mut(&mut input).snr_lowband_db = Some(18.0);
+    assert!(positions_report_has(&report, Q_SNR_LOW));
+    let mut input = positions_design_input(&plan);
+    positions_first_repeat_mut(&mut input).snr_lowband_db = Some(18.0);
     let report = evaluate_quality(&plan, &input).unwrap();
-    assert!(t63_report_has(&report, Q_SNR_LOWBAND_LOW));
+    assert!(positions_report_has(&report, Q_SNR_LOWBAND_LOW));
 
     // 残余相位 >15°、公共 D 残差 >0.5、相干性 <0.9、onset 无效。
     for (edit, code) in [
@@ -779,85 +779,85 @@ fn positions_quality_repeat_spread_and_snr_thresholds_flag_unusable_points() {
             Q_ONSET_INVALID,
         ),
     ] {
-        let mut input = t63_design_input(&plan);
-        edit(t63_first_repeat_mut(&mut input));
+        let mut input = positions_design_input(&plan);
+        edit(positions_first_repeat_mut(&mut input));
         let report = evaluate_quality(&plan, &input).unwrap();
-        assert!(t63_report_has(&report, code), "missing {code}");
+        assert!(positions_report_has(&report, code), "missing {code}");
         assert!(!report.continue_allowed());
     }
 
     // 重复间极性不一致。
-    let mut input = t63_design_input(&plan);
+    let mut input = positions_design_input(&plan);
     input.positions[2].measurements[0].repeats[1].polarity = Some(-1);
     let report = evaluate_quality(&plan, &input).unwrap();
-    assert!(t63_report_has(&report, Q_POLARITY_INCONSISTENT));
+    assert!(positions_report_has(&report, Q_POLARITY_INCONSISTENT));
 }
 
 #[test]
 fn positions_quality_clock_drift_requires_declared_correction() {
-    let plan = t63_plan(6, 3);
+    let plan = positions_plan(6, 3);
     // |5.0 ppm| > 2 * 0.1 ppm，未声明校正 -> 不可用。
-    let mut input = t63_design_input(&plan);
-    let repeat = t63_first_repeat_mut(&mut input);
+    let mut input = positions_design_input(&plan);
+    let repeat = positions_first_repeat_mut(&mut input);
     repeat.clock_ppm = Some(5.0);
     repeat.clock_ppm_uncertainty_ppm = Some(0.1);
     repeat.clock_drift_corrected = None;
     let report = evaluate_quality(&plan, &input).unwrap();
-    assert!(t63_report_has(&report, Q_CLOCK_DRIFT_UNCORRECTED));
+    assert!(positions_report_has(&report, Q_CLOCK_DRIFT_UNCORRECTED));
     assert!(!report.continue_allowed());
     // 声明已校正 -> 通过。
-    let mut input = t63_design_input(&plan);
-    let repeat = t63_first_repeat_mut(&mut input);
+    let mut input = positions_design_input(&plan);
+    let repeat = positions_first_repeat_mut(&mut input);
     repeat.clock_ppm = Some(5.0);
     repeat.clock_ppm_uncertainty_ppm = Some(0.1);
     repeat.clock_drift_corrected = Some(true);
     let report = evaluate_quality(&plan, &input).unwrap();
     assert!(report.continue_allowed());
     // clock_ppm_ok=false -> clock 无效，不可用。
-    let mut input = t63_design_input(&plan);
-    t63_first_repeat_mut(&mut input).clock_ppm_ok = Some(false);
+    let mut input = positions_design_input(&plan);
+    positions_first_repeat_mut(&mut input).clock_ppm_ok = Some(false);
     let report = evaluate_quality(&plan, &input).unwrap();
-    assert!(t63_report_has(&report, Q_CLOCK_INVALID));
+    assert!(positions_report_has(&report, Q_CLOCK_INVALID));
 }
 
 #[test]
 fn positions_quality_residual_phase_window_and_coherence_rules() {
-    let plan = t63_plan(6, 3);
+    let plan = positions_plan(6, 3);
     // 3 遍、5 s、sigma 0.5 ppm：不满足 10.4s/sigma<=0.4、也不满足 >=5 遍或 >=60s -> 窗口不足。
-    let mut input = t63_design_input(&plan);
-    let repeat = t63_first_repeat_mut(&mut input);
+    let mut input = positions_design_input(&plan);
+    let repeat = positions_first_repeat_mut(&mut input);
     repeat.residual_phase_span_seconds = Some(5.0);
     repeat.residual_phase_sigma_ppm = Some(0.5);
     let report = evaluate_quality(&plan, &input).unwrap();
-    assert!(t63_report_has(&report, Q_RESIDUAL_PHASE_WINDOW));
+    assert!(positions_report_has(&report, Q_RESIDUAL_PHASE_WINDOW));
     // 同样 5 s 但 0.2 ppm（<=0.4）仍不足 10.4 s 跨度，除非 5 遍。
-    let mut input = t63_design_input(&plan);
-    let repeat = t63_first_repeat_mut(&mut input);
+    let mut input = positions_design_input(&plan);
+    let repeat = positions_first_repeat_mut(&mut input);
     repeat.residual_phase_span_seconds = Some(5.0);
     repeat.residual_phase_sigma_ppm = Some(0.2);
     let report = evaluate_quality(&plan, &input).unwrap();
-    assert!(t63_report_has(&report, Q_RESIDUAL_PHASE_WINDOW));
+    assert!(positions_report_has(&report, Q_RESIDUAL_PHASE_WINDOW));
     // 5 遍（policy On 允许）时 5 s 跨度可接受。
-    let mut repeats = t63_good_repeats(5);
+    let mut repeats = positions_good_repeats(5);
     for repeat in &mut repeats {
         repeat.residual_phase_span_seconds = Some(5.0);
         repeat.residual_phase_sigma_ppm = Some(0.2);
     }
     let report = evaluate_quality(
         &plan,
-        &t63_quality_input(&plan, QualityScope::Design, repeats, RepeatPolicy::On),
+        &positions_quality_input(&plan, QualityScope::Design, repeats, RepeatPolicy::On),
     )
     .unwrap();
     assert!(report.continue_allowed());
-    assert!(!t63_report_has(&report, Q_RESIDUAL_PHASE_WINDOW));
+    assert!(!positions_report_has(&report, Q_RESIDUAL_PHASE_WINDOW));
     // 相干性可选：缺省不算门失败，提供且 <0.9 才算。
-    let mut input = t63_design_input(&plan);
+    let mut input = positions_design_input(&plan);
     for repeat in &mut input.positions[0].measurements[0].repeats {
         repeat.coherence = None;
     }
     let report = evaluate_quality(&plan, &input).unwrap();
     assert!(report.continue_allowed());
-    assert!(!t63_point(&report, "D0").measurements[0].coherence_available);
+    assert!(!positions_point(&report, "D0").measurements[0].coherence_available);
 }
 
 // ---------------------------------------------------------------------------
@@ -866,22 +866,22 @@ fn positions_quality_residual_phase_window_and_coherence_rules() {
 
 #[test]
 fn positions_quality_design_scope_rejects_holdout_inputs() {
-    let plan = t63_plan(6, 3);
+    let plan = positions_plan(6, 3);
     // 把 validation 测点塞进 design scope：即使指标全好也必须拒收。
-    let mut input = t63_design_input(&plan);
+    let mut input = positions_design_input(&plan);
     input.positions[0].label = "V0".to_string();
     let error = evaluate_quality(&plan, &input).unwrap_err();
     assert_eq!(error.code(), "E_POS_GROUP_LEAK");
     assert!(error.to_string().contains("holdout contamination"));
     // 反向：design 测点进 validation scope 同样拒收。
-    let mut input = t63_validation_input(&plan);
+    let mut input = positions_validation_input(&plan);
     input.positions[0].label = "D0".to_string();
     assert_eq!(
         evaluate_quality(&plan, &input).unwrap_err().code(),
         "E_POS_GROUP_LEAK"
     );
     // 不存在的 label 单独报 unknown（不是 group leak）。
-    let mut input = t63_design_input(&plan);
+    let mut input = positions_design_input(&plan);
     input.positions[0].label = "X9".to_string();
     assert_eq!(
         evaluate_quality(&plan, &input).unwrap_err().code(),
@@ -891,16 +891,16 @@ fn positions_quality_design_scope_rejects_holdout_inputs() {
 
 #[test]
 fn positions_quality_rejects_unknown_or_missing_positions_and_participants() {
-    let plan = t63_plan(6, 3);
+    let plan = positions_plan(6, 3);
     // 缺测点。
-    let mut input = t63_design_input(&plan);
+    let mut input = positions_design_input(&plan);
     input.positions.pop();
     assert_eq!(
         evaluate_quality(&plan, &input).unwrap_err().code(),
         "E_POS_POSITION_MISSING"
     );
     // 重复测点。
-    let mut input = t63_design_input(&plan);
+    let mut input = positions_design_input(&plan);
     let duplicate = input.positions[0].clone();
     input.positions.push(duplicate);
     assert_eq!(
@@ -908,16 +908,16 @@ fn positions_quality_rejects_unknown_or_missing_positions_and_participants() {
         "E_POS_POSITION_DUPLICATE"
     );
     // 缺 participant measurement。
-    let mut input = t63_design_input(&plan);
+    let mut input = positions_design_input(&plan);
     input.positions[0].measurements.pop();
     assert_eq!(
         evaluate_quality(&plan, &input).unwrap_err().code(),
         "E_POS_PARTICIPANT_MISSING"
     );
     // 未知 participant。
-    let mut input = t63_design_input(&plan);
-    let mut measurement = MeasurementQualityInput::new("XX", t63_grid());
-    for repeat in t63_good_repeats(MIN_DESIGN_REPEATS) {
+    let mut input = positions_design_input(&plan);
+    let mut measurement = MeasurementQualityInput::new("XX", positions_grid());
+    for repeat in positions_good_repeats(MIN_DESIGN_REPEATS) {
         measurement.push_repeat(repeat);
     }
     input.positions[0].measurements.push(measurement);
@@ -926,7 +926,7 @@ fn positions_quality_rejects_unknown_or_missing_positions_and_participants() {
         "E_POS_PARTICIPANT_UNKNOWN"
     );
     // 重复 participant。
-    let mut input = t63_design_input(&plan);
+    let mut input = positions_design_input(&plan);
     let duplicate = input.positions[0].measurements[0].clone();
     input.positions[0].measurements.push(duplicate);
     assert_eq!(
@@ -941,8 +941,8 @@ fn positions_quality_rejects_unknown_or_missing_positions_and_participants() {
 
 #[test]
 fn positions_quality_json_is_deterministic_and_stale_plan_rejected() {
-    let plan = t63_plan(6, 3);
-    let report = t63_design_report(&plan);
+    let plan = positions_plan(6, 3);
+    let report = positions_design_report(&plan);
     let json_a = report.to_json();
     let json_b = report.to_json();
     assert_eq!(json_a, json_b);
@@ -975,7 +975,7 @@ fn positions_quality_json_is_deterministic_and_stale_plan_rejected() {
         T63_SESSION,
         "4.1.2",
         48_000,
-        t63_participants(),
+        positions_participants(),
         CommonD0::new(137).unwrap(),
         T63_PHASE_REF,
         positions,
@@ -1008,9 +1008,9 @@ fn positions_quality_json_is_deterministic_and_stale_plan_rejected() {
 
 #[test]
 fn positions_resume_state_loads_artifacts_after_restart() {
-    let plan = t63_plan(6, 3);
-    let design = t63_design_report(&plan);
-    let validation = t63_validation_report(&plan);
+    let plan = positions_plan(6, 3);
+    let design = positions_design_report(&plan);
+    let validation = positions_validation_report(&plan);
     let plan_json = plan.to_json();
     let design_json = design.to_json();
     let validation_json = validation.to_json();
@@ -1071,7 +1071,7 @@ fn positions_resume_state_loads_artifacts_after_restart() {
             T63_SESSION,
             "4.1.2",
             48_000,
-            t63_participants(),
+            positions_participants(),
             CommonD0::new(137).unwrap(),
             T63_PHASE_REF,
             positions,
@@ -1143,7 +1143,7 @@ impl CalibrationJobBackend for T63Backend {
     }
 }
 
-fn t63_job_root(tag: &str) -> PathBuf {
+fn positions_job_root(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let number = COUNTER.fetch_add(1, Ordering::SeqCst);
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1154,7 +1154,7 @@ fn t63_job_root(tag: &str) -> PathBuf {
     root
 }
 
-fn t63_job_config(root: &Path) -> JobManagerConfig {
+fn positions_job_config(root: &Path) -> JobManagerConfig {
     let state_dir = root.join("state");
     fs::create_dir_all(&state_dir).unwrap();
     JobManagerConfig {
@@ -1164,7 +1164,7 @@ fn t63_job_config(root: &Path) -> JobManagerConfig {
     }
 }
 
-fn t63_full_request() -> JobRequest {
+fn positions_full_request() -> JobRequest {
     JobRequest {
         kind: JobKind::Full,
         label: "T63 multipoint".to_string(),
@@ -1183,15 +1183,15 @@ fn t63_full_request() -> JobRequest {
 
 #[test]
 fn positions_job_stage_writes_artifacts_and_restart_resume() {
-    let plan = t63_plan(6, 3);
-    let design = t63_design_report(&plan);
-    let validation = t63_validation_report(&plan);
-    let root = t63_job_root("job");
+    let plan = positions_plan(6, 3);
+    let design = positions_design_report(&plan);
+    let validation = positions_validation_report(&plan);
+    let root = positions_job_root("job");
     let safety: Arc<T63Safety> = Arc::new(T63Safety);
-    let manager = JobManager::new(t63_job_config(&root), safety.clone()).unwrap();
+    let manager = JobManager::new(positions_job_config(&root), safety.clone()).unwrap();
     let job_id = manager
         .start(
-            t63_full_request(),
+            positions_full_request(),
             Box::new(T63Backend {
                 plan: plan.clone(),
                 design,
@@ -1224,7 +1224,7 @@ fn positions_job_stage_writes_artifacts_and_restart_resume() {
     let design_bytes = fs::read(artifacts_dir.join(QUALITY_DESIGN_ARTIFACT_PATH)).unwrap();
     let validation_bytes = fs::read(artifacts_dir.join(QUALITY_VALIDATION_ARTIFACT_PATH)).unwrap();
     manager.shutdown(Duration::from_secs(5)).unwrap();
-    let restarted = JobManager::new(t63_job_config(&root), safety).unwrap();
+    let restarted = JobManager::new(positions_job_config(&root), safety).unwrap();
     assert!(restarted.pending_resume().is_none());
     assert_eq!(
         restarted.last_finished().map(|snapshot| snapshot.state),
@@ -1251,9 +1251,9 @@ fn positions_writes_evidence_examples_when_requested() {
         return;
     };
     fs::create_dir_all(&directory).unwrap();
-    let plan = t63_plan(6, 3);
-    let design = t63_design_report(&plan);
-    let validation = t63_validation_report(&plan);
+    let plan = positions_plan(6, 3);
+    let design = positions_design_report(&plan);
+    let validation = positions_validation_report(&plan);
     let plan_json = plan.to_json();
     let design_json = design.to_json();
     let validation_json = validation.to_json();

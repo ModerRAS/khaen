@@ -16,19 +16,19 @@ const M0: u64 = 1_000_000_000;
 const P0: u64 = 5_000_000_000;
 const FRAME_STEP: u64 = 4_096;
 
-fn t19_mono_for_frame(fs: u32, m0: u64, frame_ppm_ppb: i64, frame: u64) -> u64 {
+fn clock_mono_for_frame(fs: u32, m0: u64, frame_ppm_ppb: i64, frame: u64) -> u64 {
     let numerator = (NS_PER_SEC as i128 - frame_ppm_ppb as i128) as u128;
     let delta = (frame as u128) * numerator / fs as u128;
     m0 + delta as u64
 }
 
-fn t19_ptp_for_mono(m0: u64, p0: u64, mono_ns: u64, ptp_ppm_ppb: i64) -> u64 {
+fn clock_ptp_for_mono(m0: u64, p0: u64, mono_ns: u64, ptp_ppm_ppb: i64) -> u64 {
     let numerator = (NS_PER_SEC as i128 + ptp_ppm_ppb as i128) as u128;
     let delta = (mono_ns - m0) as u128 * numerator / NS_PER_SEC as u128;
     p0 + delta as u64
 }
 
-fn t19_obs(
+fn clock_obs(
     fs: u32,
     m0: u64,
     p0: u64,
@@ -37,12 +37,12 @@ fn t19_obs(
     index: u64,
 ) -> ClockObservation {
     let frame = index.saturating_mul(FRAME_STEP);
-    let mono = t19_mono_for_frame(fs, m0, frame_ppm_ppb, frame);
-    let ptp = t19_ptp_for_mono(m0, p0, mono, ptp_ppm_ppb);
+    let mono = clock_mono_for_frame(fs, m0, frame_ppm_ppb, frame);
+    let ptp = clock_ptp_for_mono(m0, p0, mono, ptp_ppm_ppb);
     ClockObservation::three_domain(frame, mono, ptp)
 }
 
-fn t19_obs_with_ptp_offset(
+fn clock_obs_with_ptp_offset(
     fs: u32,
     m0: u64,
     p0: u64,
@@ -51,12 +51,12 @@ fn t19_obs_with_ptp_offset(
     index: u64,
     ptp_offset_ns: i64,
 ) -> ClockObservation {
-    let mut obs = t19_obs(fs, m0, p0, frame_ppm_ppb, ptp_ppm_ppb, index);
+    let mut obs = clock_obs(fs, m0, p0, frame_ppm_ppb, ptp_ppm_ppb, index);
     obs.ptp_ns = (obs.ptp_ns as i128 + ptp_offset_ns as i128) as u64;
     obs
 }
 
-fn t19_clean_config() -> ServoConfig {
+fn clock_clean_config() -> ServoConfig {
     ServoConfig {
         lock_samples: 4,
         unlock_samples: 3,
@@ -69,7 +69,7 @@ fn t19_clean_config() -> ServoConfig {
     }
 }
 
-fn t19_feed_servo(
+fn clock_feed_servo(
     servo: &mut ClockServo,
     grant: ServoGrant,
     count: u64,
@@ -78,20 +78,20 @@ fn t19_feed_servo(
 ) -> Option<ServoUpdate> {
     let mut last = None;
     for index in 0..count {
-        let obs = t19_obs(FS, M0, P0, frame_ppm_ppb, ptp_ppm_ppb, index);
+        let obs = clock_obs(FS, M0, P0, frame_ppm_ppb, ptp_ppm_ppb, index);
         last = Some(servo.observe(grant, obs).expect("observe"));
     }
     last
 }
 
-fn t19_locked_servo(
+fn clock_locked_servo(
     owner: ServoOwner,
     frame_ppm_ppb: i64,
     ptp_ppm_ppb: i64,
 ) -> (ClockServo, ServoGrant, ServoUpdate) {
-    let mut servo = ClockServo::new(t19_clean_config(), FS);
+    let mut servo = ClockServo::new(clock_clean_config(), FS);
     let grant = servo.claim(owner).expect("claim");
-    let update = t19_feed_servo(&mut servo, grant, 8, frame_ppm_ppb, ptp_ppm_ppb).expect("update");
+    let update = clock_feed_servo(&mut servo, grant, 8, frame_ppm_ppb, ptp_ppm_ppb).expect("update");
     assert_eq!(
         update.state,
         LockState::Locked,
@@ -100,18 +100,18 @@ fn t19_locked_servo(
     (servo, grant, update)
 }
 
-fn t19_runtime_locked(
+fn clock_runtime_locked(
     owner: ServoOwner,
     frame_ppm_ppb: i64,
     ptp_ppm_ppb: i64,
 ) -> (ClockRuntime, ServoGrant, ClockUpdate) {
-    let mut runtime = ClockRuntime::new(FS, t19_clean_config()).expect("runtime");
+    let mut runtime = ClockRuntime::new(FS, clock_clean_config()).expect("runtime");
     let map = runtime.start_stream(M0, P0, true).expect("start");
     assert_eq!(map.epoch_id(), 1);
     let grant = runtime.claim_servo(owner).expect("claim");
     let mut last = None;
     for index in 0..8 {
-        let obs = t19_obs(FS, M0, P0, frame_ppm_ppb, ptp_ppm_ppb, index);
+        let obs = clock_obs(FS, M0, P0, frame_ppm_ppb, ptp_ppm_ppb, index);
         last = Some(runtime.observe(grant, obs).expect("observe"));
     }
     let update = last.expect("update");
@@ -631,17 +631,17 @@ fn epoch_info_flags_and_layout() {
 // ppm 估计器（合成漂移）
 // ---------------------------------------------------------------------------
 
-fn t19_fill_estimator(frame_ppm_ppb: i64, ptp_ppm_ppb: i64, count: u64) -> PpmEstimator {
+fn clock_fill_estimator(frame_ppm_ppb: i64, ptp_ppm_ppb: i64, count: u64) -> PpmEstimator {
     let mut estimator = PpmEstimator::new();
     for index in 0..count {
-        estimator.push(t19_obs(FS, M0, P0, frame_ppm_ppb, ptp_ppm_ppb, index));
+        estimator.push(clock_obs(FS, M0, P0, frame_ppm_ppb, ptp_ppm_ppb, index));
     }
     estimator
 }
 
 #[test]
 fn estimator_recovers_positive_drift() {
-    let estimator = t19_fill_estimator(12_500, 25_000, 16);
+    let estimator = clock_fill_estimator(12_500, 25_000, 16);
     let fit = estimator.fit(FS).expect("fit");
     assert!(
         fit.frame_ppm_ppb.abs_diff(12_500) <= 100,
@@ -667,7 +667,7 @@ fn estimator_recovers_positive_drift() {
 
 #[test]
 fn estimator_recovers_negative_drift() {
-    let estimator = t19_fill_estimator(-7_500, -2_500, 16);
+    let estimator = clock_fill_estimator(-7_500, -2_500, 16);
     let fit = estimator.fit(FS).expect("fit");
     assert!(
         fit.frame_ppm_ppb.abs_diff(-7_500) <= 100,
@@ -685,7 +685,7 @@ fn estimator_recovers_negative_drift() {
 
 #[test]
 fn estimator_flat_clock_is_not_significant() {
-    let estimator = t19_fill_estimator(0, 0, 16);
+    let estimator = clock_fill_estimator(0, 0, 16);
     let fit = estimator.fit(FS).expect("fit");
     assert!(
         fit.frame_ppm_ppb.abs_diff(0) <= 100,
@@ -700,11 +700,11 @@ fn estimator_flat_clock_is_not_significant() {
 fn estimator_insufficient_samples_returns_none() {
     let mut estimator = PpmEstimator::new();
     for index in 0..(MIN_FIT_SAMPLES as u64 - 1) {
-        estimator.push(t19_obs(FS, M0, P0, 1_000, 0, index));
+        estimator.push(clock_obs(FS, M0, P0, 1_000, 0, index));
     }
     assert_eq!(estimator.len(), MIN_FIT_SAMPLES - 1);
     assert!(estimator.fit(FS).is_none());
-    estimator.push(t19_obs(FS, M0, P0, 1_000, 0, MIN_FIT_SAMPLES as u64 - 1));
+    estimator.push(clock_obs(FS, M0, P0, 1_000, 0, MIN_FIT_SAMPLES as u64 - 1));
     assert!(estimator.fit(FS).is_some());
     assert_eq!(PpmEstimator::new().fit(FS), None);
     assert!(PpmEstimator::new().is_empty());
@@ -714,7 +714,7 @@ fn estimator_insufficient_samples_returns_none() {
 fn estimator_window_capacity_and_dropped() {
     let mut estimator = PpmEstimator::new();
     for index in 0..(ESTIMATOR_CAPACITY as u64 + 6) {
-        estimator.push(t19_obs(FS, M0, P0, 0, 0, index));
+        estimator.push(clock_obs(FS, M0, P0, 0, 0, index));
     }
     assert_eq!(estimator.len(), ESTIMATOR_CAPACITY);
     assert_eq!(estimator.dropped(), 6);
@@ -742,12 +742,12 @@ fn estimator_rejects_out_of_sanity_drift() {
 
 #[test]
 fn estimator_noise_increases_uncertainty() {
-    let clean = t19_fill_estimator(5_000, 0, 24);
+    let clean = clock_fill_estimator(5_000, 0, 24);
     let clean_fit = clean.fit(FS).expect("clean fit");
     let mut noisy = PpmEstimator::new();
     let mut seed = 0x1234_5678_9abc_def0u64;
     for index in 0..24u64 {
-        let mut obs = t19_obs(FS, M0, P0, 5_000, 0, index);
+        let mut obs = clock_obs(FS, M0, P0, 5_000, 0, index);
         seed = seed
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
@@ -772,7 +772,7 @@ fn estimator_requires_ptp_valid_for_ptp_fit() {
     for index in 0..16u64 {
         estimator.push(ClockObservation::motu(
             index * FRAME_STEP,
-            t19_mono_for_frame(FS, M0, 0, index * FRAME_STEP),
+            clock_mono_for_frame(FS, M0, 0, index * FRAME_STEP),
         ));
     }
     let fit = estimator.fit(FS).expect("fit");
@@ -843,7 +843,7 @@ fn epoch_discontinuity_before_begin_rejected() {
 
 #[test]
 fn servo_second_claim_rejected() {
-    let mut servo = ClockServo::new(t19_clean_config(), FS);
+    let mut servo = ClockServo::new(clock_clean_config(), FS);
     let grant = servo.claim(ServoOwner::MotuFrame).expect("claim");
     assert_eq!(servo.owner(), Some(ServoOwner::MotuFrame));
     assert_eq!(
@@ -864,8 +864,8 @@ fn servo_second_claim_rejected() {
 
 #[test]
 fn servo_observe_requires_grant() {
-    let mut servo = ClockServo::new(t19_clean_config(), FS);
-    let obs = t19_obs(FS, M0, P0, 0, 0, 0);
+    let mut servo = ClockServo::new(clock_clean_config(), FS);
+    let obs = clock_obs(FS, M0, P0, 0, 0, 0);
     assert_eq!(
         servo.observe(
             ServoGrant {
@@ -894,24 +894,24 @@ fn servo_observe_requires_grant() {
 
 #[test]
 fn servo_stale_grant_after_reclaim() {
-    let mut servo = ClockServo::new(t19_clean_config(), FS);
+    let mut servo = ClockServo::new(clock_clean_config(), FS);
     let first = servo.claim(ServoOwner::MotuFrame).expect("claim");
     servo.release(first).expect("release");
     let second = servo.claim(ServoOwner::Ptp).expect("claim");
     assert_ne!(first.generation, second.generation);
-    let obs = t19_obs(FS, M0, P0, 0, 0, 0);
+    let obs = clock_obs(FS, M0, P0, 0, 0, 0);
     assert_eq!(servo.observe(first, obs), Err(ClockError::StaleServoToken));
     assert!(servo.observe(second, obs).is_ok());
 }
 
 #[test]
 fn servo_locks_after_configured_samples() {
-    let mut servo = ClockServo::new(t19_clean_config(), FS);
+    let mut servo = ClockServo::new(clock_clean_config(), FS);
     let grant = servo.claim(ServoOwner::MotuFrame).expect("claim");
     assert_eq!(servo.lock_state(), LockState::Unlocked);
     let mut acquired_at = None;
     for index in 0..12u64 {
-        let obs = t19_obs(FS, M0, P0, 12_500, 0, index);
+        let obs = clock_obs(FS, M0, P0, 12_500, 0, index);
         let update = servo.observe(grant, obs).expect("observe");
         if update.lock_acquired {
             acquired_at = Some(index);
@@ -928,9 +928,9 @@ fn servo_locks_after_configured_samples() {
 
 #[test]
 fn servo_holdover_then_timeout_lock_loss() {
-    let (mut servo, grant, last) = t19_locked_servo(ServoOwner::MotuFrame, 0, 0);
+    let (mut servo, grant, last) = clock_locked_servo(ServoOwner::MotuFrame, 0, 0);
     let samples = 8u64;
-    let last_obs = t19_obs(FS, M0, P0, 0, 0, samples - 1);
+    let last_obs = clock_obs(FS, M0, P0, 0, 0, samples - 1);
     let last_mono = last_obs.mono_ns;
     assert_eq!(last.state, LockState::Locked);
     let holdover = servo
@@ -951,14 +951,14 @@ fn servo_holdover_then_timeout_lock_loss() {
 
 #[test]
 fn servo_holdover_recovers_without_discontinuity() {
-    let (mut servo, grant, _) = t19_locked_servo(ServoOwner::MotuFrame, 0, 0);
-    let last_obs = t19_obs(FS, M0, P0, 0, 0, 7);
+    let (mut servo, grant, _) = clock_locked_servo(ServoOwner::MotuFrame, 0, 0);
+    let last_obs = clock_obs(FS, M0, P0, 0, 0, 7);
     let holdover = servo
         .poll(grant, last_obs.mono_ns + 10_000_001)
         .expect("poll")
         .expect("holdover");
     assert_eq!(holdover.state, LockState::Holdover);
-    let obs = t19_obs(FS, M0, P0, 0, 0, 8);
+    let obs = clock_obs(FS, M0, P0, 0, 0, 8);
     let recovered = servo.observe(grant, obs).expect("observe");
     assert_eq!(recovered.state, LockState::Locked);
     assert!(recovered.lock_acquired);
@@ -968,14 +968,14 @@ fn servo_holdover_recovers_without_discontinuity() {
 
 #[test]
 fn servo_quality_streak_lock_loss() {
-    let mut config = t19_clean_config();
+    let mut config = clock_clean_config();
     config.lock_ppm_limit_ppb = 100; // 100 ppb 以上视为质量不合格
     let mut servo = ClockServo::new(config, FS);
     let grant = servo.claim(ServoOwner::MotuFrame).expect("claim");
     let mut locked = false;
     for index in 0..8u64 {
         let update = servo
-            .observe(grant, t19_obs(FS, M0, P0, 0, 0, index))
+            .observe(grant, clock_obs(FS, M0, P0, 0, 0, index))
             .expect("observe");
         locked |= update.state == LockState::Locked;
     }
@@ -983,7 +983,7 @@ fn servo_quality_streak_lock_loss() {
     let mut lost = None;
     for index in 8..16u64 {
         let update = servo
-            .observe(grant, t19_obs(FS, M0, P0, 2_000, 0, index))
+            .observe(grant, clock_obs(FS, M0, P0, 2_000, 0, index))
             .expect("observe");
         if update.lock_lost.is_some() {
             lost = update.lock_lost;
@@ -996,9 +996,9 @@ fn servo_quality_streak_lock_loss() {
 
 #[test]
 fn servo_step_detection_lock_loss() {
-    let (mut servo, grant, _) = t19_locked_servo(ServoOwner::Ptp, 0, 0);
+    let (mut servo, grant, _) = clock_locked_servo(ServoOwner::Ptp, 0, 0);
     // 锁定后注入 +5 ms PTP step（单样本即 > step_limit=1 ms）。
-    let step_obs = t19_obs_with_ptp_offset(FS, M0, P0, 0, 0, 8, 5_000_000);
+    let step_obs = clock_obs_with_ptp_offset(FS, M0, P0, 0, 0, 8, 5_000_000);
     let update = servo.observe(grant, step_obs).expect("observe");
     assert_eq!(update.lock_lost, Some(DiscontinuityReason::PtpStep));
     assert_eq!(update.state, LockState::Unlocked);
@@ -1007,13 +1007,13 @@ fn servo_step_detection_lock_loss() {
 
 #[test]
 fn servo_lock_uncertainty_gate() {
-    let mut config = t19_clean_config();
+    let mut config = clock_clean_config();
     config.lock_uncertainty_ppb = 10; // 低于 sigma 下限 50 ppb => 永不锁定
     let mut servo = ClockServo::new(config, FS);
     let grant = servo.claim(ServoOwner::MotuFrame).expect("claim");
     for index in 0..16u64 {
         let update = servo
-            .observe(grant, t19_obs(FS, M0, P0, 0, 0, index))
+            .observe(grant, clock_obs(FS, M0, P0, 0, 0, index))
             .expect("observe");
         assert_ne!(update.state, LockState::Locked);
         assert!(!update.lock_acquired);
@@ -1024,7 +1024,7 @@ fn servo_lock_uncertainty_gate() {
 #[test]
 fn servo_owner_measurement_domain_only() {
     // 同一批观测：MOTU 12.5 ppm、PTP 25 ppm。owner 决定采用哪个域的 ppm。
-    let (motu_servo, _, motu_update) = t19_locked_servo(ServoOwner::MotuFrame, 12_500, 25_000);
+    let (motu_servo, _, motu_update) = clock_locked_servo(ServoOwner::MotuFrame, 12_500, 25_000);
     assert!(motu_update.ppm_ppb.abs_diff(12_500) <= 100);
     let estimate = motu_servo.last_estimate().expect("estimate");
     assert!(
@@ -1032,7 +1032,7 @@ fn servo_owner_measurement_domain_only() {
         "ptp measured={}",
         estimate.ptp_ppm_ppb
     );
-    let (ptp_servo, _, ptp_update) = t19_locked_servo(ServoOwner::Ptp, 12_500, 25_000);
+    let (ptp_servo, _, ptp_update) = clock_locked_servo(ServoOwner::Ptp, 12_500, 25_000);
     assert!(
         ptp_update.ppm_ppb.abs_diff(25_000) <= 200,
         "owner=Ptp ppm={}",
@@ -1044,12 +1044,12 @@ fn servo_owner_measurement_domain_only() {
 
 #[test]
 fn servo_deterministic_replay() {
-    let mut first_servo = ClockServo::new(t19_clean_config(), FS);
+    let mut first_servo = ClockServo::new(clock_clean_config(), FS);
     let first_grant = first_servo.claim(ServoOwner::MotuFrame).expect("claim");
-    let mut second_servo = ClockServo::new(t19_clean_config(), FS);
+    let mut second_servo = ClockServo::new(clock_clean_config(), FS);
     let second_grant = second_servo.claim(ServoOwner::MotuFrame).expect("claim");
     for index in 0..16u64 {
-        let obs = t19_obs(FS, M0, P0, 3_000, -1_000, index);
+        let obs = clock_obs(FS, M0, P0, 3_000, -1_000, index);
         let a = first_servo.observe(first_grant, obs).expect("observe");
         let b = second_servo.observe(second_grant, obs).expect("observe");
         assert_eq!(a, b);
@@ -1064,7 +1064,7 @@ fn servo_deterministic_replay() {
 
 #[test]
 fn runtime_start_epoch_and_epoch_info() {
-    let mut runtime = ClockRuntime::new(FS, t19_clean_config()).expect("runtime");
+    let mut runtime = ClockRuntime::new(FS, clock_clean_config()).expect("runtime");
     assert_eq!(runtime.epoch(), None);
     assert_eq!(runtime.map(), None);
     assert_eq!(runtime.required_map(), Err(ClockError::NotStarted));
@@ -1086,7 +1086,7 @@ fn runtime_start_epoch_and_epoch_info() {
 
 #[test]
 fn runtime_unique_servo_and_stale_grant() {
-    let mut runtime = ClockRuntime::new(FS, t19_clean_config()).expect("runtime");
+    let mut runtime = ClockRuntime::new(FS, clock_clean_config()).expect("runtime");
     runtime.start_stream(M0, P0, false).expect("start");
     let grant = runtime.claim_servo(ServoOwner::MotuFrame).expect("claim");
     assert_eq!(
@@ -1095,7 +1095,7 @@ fn runtime_unique_servo_and_stale_grant() {
     );
     runtime.release_servo(grant).expect("release");
     let second = runtime.claim_servo(ServoOwner::Ptp).expect("reclaim");
-    let obs = t19_obs(FS, M0, P0, 0, 0, 0);
+    let obs = clock_obs(FS, M0, P0, 0, 0, 0);
     assert_eq!(
         runtime.observe(grant, obs),
         Err(ClockError::StaleServoToken)
@@ -1106,7 +1106,7 @@ fn runtime_unique_servo_and_stale_grant() {
 #[test]
 fn runtime_lock_applies_owner_rate_only() {
     // owner = MotuFrame：只把 frame 域 ppm 写回 mapping；PTP 域测得 25 ppm 但不被第二个闭环调整。
-    let (runtime, _grant, _update) = t19_runtime_locked(ServoOwner::MotuFrame, 12_500, 25_000);
+    let (runtime, _grant, _update) = clock_runtime_locked(ServoOwner::MotuFrame, 12_500, 25_000);
     let map = runtime.required_map().expect("map");
     assert!(
         map.frame_ppm_ppb().abs_diff(12_500) <= 100,
@@ -1124,7 +1124,7 @@ fn runtime_lock_applies_owner_rate_only() {
 
 #[test]
 fn runtime_ptp_owner_updates_ptp_domain_only() {
-    let (runtime, _grant, _update) = t19_runtime_locked(ServoOwner::Ptp, 12_500, 25_000);
+    let (runtime, _grant, _update) = clock_runtime_locked(ServoOwner::Ptp, 12_500, 25_000);
     let map = runtime.required_map().expect("map");
     assert!(
         map.ptp_ppm_ppb().abs_diff(25_000) <= 200,
@@ -1136,9 +1136,9 @@ fn runtime_ptp_owner_updates_ptp_domain_only() {
 
 #[test]
 fn runtime_timeout_discontinuity_new_epoch_and_reanchor() {
-    let (mut runtime, grant, _update) = t19_runtime_locked(ServoOwner::MotuFrame, 0, 0);
+    let (mut runtime, grant, _update) = clock_runtime_locked(ServoOwner::MotuFrame, 0, 0);
     let old_map = *runtime.required_map().expect("map");
-    let last_mono = t19_obs(FS, M0, P0, 0, 0, 7).mono_ns;
+    let last_mono = clock_obs(FS, M0, P0, 0, 0, 7).mono_ns;
     let holdover = runtime
         .poll(grant, last_mono + 10_000_001)
         .expect("poll")
@@ -1181,8 +1181,8 @@ fn runtime_timeout_discontinuity_new_epoch_and_reanchor() {
 
 #[test]
 fn runtime_step_discontinuity_new_epoch() {
-    let (mut runtime, grant, _update) = t19_runtime_locked(ServoOwner::Ptp, 0, 0);
-    let step = t19_obs_with_ptp_offset(FS, M0, P0, 0, 0, 8, 5_000_000);
+    let (mut runtime, grant, _update) = clock_runtime_locked(ServoOwner::Ptp, 0, 0);
+    let step = clock_obs_with_ptp_offset(FS, M0, P0, 0, 0, 8, 5_000_000);
     let update = runtime.observe(grant, step).expect("observe");
     assert_eq!(update.servo.lock_lost, Some(DiscontinuityReason::PtpStep));
     let discontinuity = update.discontinuity.expect("discontinuity");
@@ -1194,15 +1194,15 @@ fn runtime_step_discontinuity_new_epoch() {
 
 #[test]
 fn runtime_observe_before_reanchor_does_not_apply() {
-    let (mut runtime, grant, _update) = t19_runtime_locked(ServoOwner::Ptp, 0, 0);
-    let step = t19_obs_with_ptp_offset(FS, M0, P0, 0, 0, 8, 5_000_000);
+    let (mut runtime, grant, _update) = clock_runtime_locked(ServoOwner::Ptp, 0, 0);
+    let step = clock_obs_with_ptp_offset(FS, M0, P0, 0, 0, 8, 5_000_000);
     let _ = runtime.observe(grant, step).expect("observe");
     assert_eq!(runtime.map(), None);
     assert_eq!(runtime.required_map(), Err(ClockError::NotStarted));
     let mut observed = 0;
     for index in 9..16u64 {
         let update = runtime
-            .observe(grant, t19_obs(FS, M0, P0, 0, 0, index))
+            .observe(grant, clock_obs(FS, M0, P0, 0, 0, index))
             .expect("observe");
         assert!(update.applied_ppm_ppb.is_none(), "no mapping => no apply");
         observed += 1;
@@ -1217,7 +1217,7 @@ fn runtime_observe_before_reanchor_does_not_apply() {
 
 #[test]
 fn runtime_explicit_device_reopen_discontinuity() {
-    let mut runtime = ClockRuntime::new(FS, t19_clean_config()).expect("runtime");
+    let mut runtime = ClockRuntime::new(FS, clock_clean_config()).expect("runtime");
     let map = runtime.start_stream(M0, P0, true).expect("start");
     let discontinuity = runtime
         .request_discontinuity(DiscontinuityReason::DeviceReopen, 10)
@@ -1242,7 +1242,7 @@ fn runtime_explicit_device_reopen_discontinuity() {
 
 #[test]
 fn runtime_request_discontinuity_before_start_rejected() {
-    let mut runtime = ClockRuntime::new(FS, t19_clean_config()).expect("runtime");
+    let mut runtime = ClockRuntime::new(FS, clock_clean_config()).expect("runtime");
     assert_eq!(
         runtime.request_discontinuity(DiscontinuityReason::Explicit, 0),
         Err(ClockError::NotStarted)
@@ -1251,7 +1251,7 @@ fn runtime_request_discontinuity_before_start_rejected() {
 
 #[test]
 fn runtime_epoch_mismatch_rejected() {
-    let mut runtime = ClockRuntime::new(FS, t19_clean_config()).expect("runtime");
+    let mut runtime = ClockRuntime::new(FS, clock_clean_config()).expect("runtime");
     let map = runtime.start_stream(M0, P0, true).expect("start");
     assert!(runtime.map_for_epoch(1).is_ok());
     assert_eq!(runtime.map_for_epoch(2), Err(ClockError::EpochMismatch));
@@ -1274,7 +1274,7 @@ fn runtime_epoch_mismatch_rejected() {
 
 #[test]
 fn runtime_no_cross_epoch_mapping_mix() {
-    let mut runtime = ClockRuntime::new(FS, t19_clean_config()).expect("runtime");
+    let mut runtime = ClockRuntime::new(FS, clock_clean_config()).expect("runtime");
     let old_map = runtime.start_stream(M0, P0, true).expect("start");
     let _ = runtime
         .request_discontinuity(DiscontinuityReason::Explicit, M0 + 1_000_000)
@@ -1294,7 +1294,7 @@ fn runtime_no_cross_epoch_mapping_mix() {
 
 #[test]
 fn runtime_invalid_transitions_rejected() {
-    let mut runtime = ClockRuntime::new(FS, t19_clean_config()).expect("runtime");
+    let mut runtime = ClockRuntime::new(FS, clock_clean_config()).expect("runtime");
     assert_eq!(
         runtime.reanchor_after_discontinuity(M0, P0, false),
         Err(ClockError::NotStarted)
@@ -1313,8 +1313,8 @@ fn runtime_invalid_transitions_rejected() {
 
 #[test]
 fn runtime_counters_accounting() {
-    let (mut runtime, grant, _update) = t19_runtime_locked(ServoOwner::MotuFrame, 0, 0);
-    let last_mono = t19_obs(FS, M0, P0, 0, 0, 7).mono_ns;
+    let (mut runtime, grant, _update) = clock_runtime_locked(ServoOwner::MotuFrame, 0, 0);
+    let last_mono = clock_obs(FS, M0, P0, 0, 0, 7).mono_ns;
     let _ = runtime.poll(grant, last_mono + 10_000_001).expect("poll");
     let _ = runtime.poll(grant, last_mono + 20_000_001).expect("poll");
     let counters = runtime.counters();
@@ -1327,7 +1327,7 @@ fn runtime_counters_accounting() {
 
 #[test]
 fn runtime_mapping_roundtrip_after_lock() {
-    let (runtime, _grant, _update) = t19_runtime_locked(ServoOwner::MotuFrame, 12_500, 0);
+    let (runtime, _grant, _update) = clock_runtime_locked(ServoOwner::MotuFrame, 12_500, 0);
     let map = runtime.required_map().expect("map");
     for frame in [0u64, 1, 128, 48_000, 1_000_000] {
         let mono = map.mono_of_frame(frame).unwrap();
@@ -1339,12 +1339,12 @@ fn runtime_mapping_roundtrip_after_lock() {
 
 #[test]
 fn runtime_servo_release_clears_ownership() {
-    let mut runtime = ClockRuntime::new(FS, t19_clean_config()).expect("runtime");
+    let mut runtime = ClockRuntime::new(FS, clock_clean_config()).expect("runtime");
     runtime.start_stream(M0, P0, false).expect("start");
     let grant = runtime.claim_servo(ServoOwner::Ptp).expect("claim");
     assert_eq!(runtime.servo().owner(), Some(ServoOwner::Ptp));
     runtime.release_servo(grant).expect("release");
     assert_eq!(runtime.servo().owner(), None);
-    let obs = t19_obs(FS, M0, P0, 0, 0, 0);
+    let obs = clock_obs(FS, M0, P0, 0, 0, 0);
     assert_eq!(runtime.observe(grant, obs), Err(ClockError::ServoNotOwned));
 }
