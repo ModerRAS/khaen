@@ -392,6 +392,105 @@ pub struct CommonDelaySolution {
     pub candidates: Vec<CommonDelayCandidate>,
 }
 
+/// 在给定共同系统目标延迟下为单条 lane 选最优设计；失败时返回含原因的说明。
+fn best_lane_for_common_delay(
+    lane_index: usize,
+    lane: &CommonDelayLaneInput<'_>,
+    system_delay: usize,
+    request: &BudgetMixedPhaseRequest,
+    total_budget_samples: usize,
+    other_stages_samples: usize,
+) -> std::result::Result<CommonDelayLaneCandidate, String> {
+    let Some(fir_delay) = system_delay.checked_sub(lane.peak) else {
+        return Err(format!(
+            "系统目标延迟 D_sys={system_delay} 不足以覆盖 IR 峰 {}",
+            lane.peak
+        ));
+    };
+    if fir_delay == 0 || fir_delay > u32::MAX as usize {
+        return Err(format!("FIR D={fir_delay} 非法"));
+    }
+    let mut any_taps_for_lane = false;
+    let mut best: Option<CommonDelayLaneCandidate> = None;
+    let mut last_error: Option<String> = None;
+    for &taps in &request.taps_candidates {
+        if fir_delay >= taps {
+            continue;
+        }
+        any_taps_for_lane = true;
+        for &phase_fraction in &request.phase_budget_fractions {
+            let mut spec = MixedPhaseSpec::new(taps, request.band_hz, fir_delay as u32)
+                .with_budget(phase_fraction, Some(phase_fraction));
+            spec.boost_db = request.boost_db;
+            spec.cut_db = request.cut_db;
+            spec.fs = request.fs;
+            spec.smooth_oct = request.smooth_oct;
+            spec.eval_smooth_oct = request.eval_smooth_oct;
+            match design_mixed_phase(lane.ir, lane.peak, lane.target, &spec) {
+                Ok(design) => {
+                    let pre_ringing = measure_pre_ringing(
+                        &design.coeffs,
+                        request.fs,
+                        lane.role.dirac_pre_ringing_window_ms(),
+                        request.pre_ringing_threshold_db,
+                    );
+                    let actual_output = lane.peak.saturating_add(design.ringing.peak_index);
+                    let budget_ok =
+                        other_stages_samples.saturating_add(actual_output) <= total_budget_samples;
+                    let peak_ok = design.ringing.peak_index >= fir_delay;
+                    let feasible = budget_ok
+                        && peak_ok
+                        && design.accepted
+                        && design.passed
+                        && pre_ringing.passed;
+                    let score = design.predicted.band_mag_rms_db
+                        + design.predicted.band_phase_rms_deg / 5.0;
+                    let candidate = CommonDelayLaneCandidate {
+                        lane: lane_index,
+                        taps,
+                        fir_delay_samples: fir_delay as u32,
+                        phase_budget_fraction: phase_fraction,
+                        pre_ringing,
+                        feasible,
+                        score,
+                        design,
+                    };
+                    let better = match &best {
+                        None => true,
+                        Some(b) => {
+                            if candidate.feasible != b.feasible {
+                                candidate.feasible
+                            } else if (candidate.score - b.score).abs() > 1e-12 {
+                                candidate.score < b.score
+                            } else {
+                                candidate.taps < b.taps
+                            }
+                        }
+                    };
+                    if better {
+                        best = Some(candidate);
+                    }
+                }
+                Err(err) => last_error = Some(err.to_string()),
+            }
+        }
+    }
+    match best {
+        Some(c) => Ok(c),
+        None => {
+            let why = if any_taps_for_lane {
+                match last_error {
+                    Some(err) => format!("所有 taps/相位候选设计失败，最后错误：{err}"),
+                    None => "所有 taps/相位候选设计失败但无错误记录".to_string(),
+                }
+            } else {
+                format!("FIR D={fir_delay} 没有 taps 候选 > FIR D")
+            };
+            Err(format!("D_sys={system_delay} FIR D={fir_delay}: {why}"))
+        }
+    }
+}
+
 /// 共同系统目标延迟搜索：所有 lane 必须共享同一个系统目标延迟，不能各 lane 各选最优 D。
 ///
 /// 对每个系统目标延迟候选 D_sys，逐 lane 用 D_lane = D_sys − IR 峰 枚举 taps/相位预算比例；
@@ -418,7 +517,6 @@ pub fn design_with_common_delay_budget(
     }
     let available_for_fir_samples = total_budget_samples - other_stages_samples;
     let mut candidates: Vec<CommonDelayCandidate> = Vec::new();
-    let mut last_error: Option<MixedPhaseError> = None;
     let mut attempt_log: Vec<String> = Vec::new();
     for &delay_fraction in &request.delay_fractions {
         let system_delay = ((available_for_fir_samples as f64) * delay_fraction).floor() as usize;
@@ -428,101 +526,17 @@ pub fn design_with_common_delay_budget(
         let mut lane_results: Vec<CommonDelayLaneCandidate> = Vec::new();
         let mut all_lanes_designed = true;
         for (lane_index, lane) in lanes.iter().enumerate() {
-            let Some(fir_delay) = system_delay.checked_sub(lane.peak) else {
-                attempt_log.push(format!(
-                    "D_sys={system_delay} lane{lane_index}: 系统目标延迟不足以覆盖 IR 峰 {}",
-                    lane.peak
-                ));
-                all_lanes_designed = false;
-                break;
-            };
-            if fir_delay == 0 || fir_delay > u32::MAX as usize {
-                attempt_log.push(format!(
-                    "D_sys={system_delay} lane{lane_index}: FIR D={fir_delay} 非法"
-                ));
-                all_lanes_designed = false;
-                break;
-            }
-            let mut any_taps_for_lane = false;
-            let mut best: Option<CommonDelayLaneCandidate> = None;
-            for &taps in &request.taps_candidates {
-                if fir_delay >= taps {
-                    continue;
-                }
-                any_taps_for_lane = true;
-                for &phase_fraction in &request.phase_budget_fractions {
-                    let mut spec = MixedPhaseSpec::new(taps, request.band_hz, fir_delay as u32)
-                        .with_budget(phase_fraction, Some(phase_fraction));
-                    spec.boost_db = request.boost_db;
-                    spec.cut_db = request.cut_db;
-                    spec.fs = request.fs;
-                    spec.smooth_oct = request.smooth_oct;
-                    spec.eval_smooth_oct = request.eval_smooth_oct;
-                    match design_mixed_phase(lane.ir, lane.peak, lane.target, &spec) {
-                        Ok(design) => {
-                            let pre_ringing = measure_pre_ringing(
-                                &design.coeffs,
-                                request.fs,
-                                lane.role.dirac_pre_ringing_window_ms(),
-                                request.pre_ringing_threshold_db,
-                            );
-                            let actual_output = lane.peak.saturating_add(design.ringing.peak_index);
-                            let budget_ok = other_stages_samples.saturating_add(actual_output)
-                                <= total_budget_samples;
-                            let peak_ok = design.ringing.peak_index >= fir_delay;
-                            let feasible = budget_ok
-                                && peak_ok
-                                && design.accepted
-                                && design.passed
-                                && pre_ringing.passed;
-                            let score = design.predicted.band_mag_rms_db
-                                + design.predicted.band_phase_rms_deg / 5.0;
-                            let candidate = CommonDelayLaneCandidate {
-                                lane: lane_index,
-                                taps,
-                                fir_delay_samples: fir_delay as u32,
-                                phase_budget_fraction: phase_fraction,
-                                pre_ringing,
-                                feasible,
-                                score,
-                                design,
-                            };
-                            let better = match &best {
-                                None => true,
-                                Some(b) => {
-                                    if candidate.feasible != b.feasible {
-                                        candidate.feasible
-                                    } else if (candidate.score - b.score).abs() > 1e-12 {
-                                        candidate.score < b.score
-                                    } else {
-                                        candidate.taps < b.taps
-                                    }
-                                }
-                            };
-                            if better {
-                                best = Some(candidate);
-                            }
-                        }
-                        Err(err) => {
-                            last_error = Some(err);
-                        }
-                    }
-                }
-            }
-            match best {
-                Some(c) => lane_results.push(c),
-                None => {
-                    let why = if any_taps_for_lane {
-                        match &last_error {
-                            Some(err) => format!("所有 taps/相位候选设计失败，最后错误：{err}"),
-                            None => "所有 taps/相位候选设计失败但无错误记录".to_string(),
-                        }
-                    } else {
-                        "没有 taps 候选 > FIR D".to_string()
-                    };
-                    attempt_log.push(format!(
-                        "D_sys={system_delay} lane{lane_index} FIR D={fir_delay}: {why}"
-                    ));
+            match best_lane_for_common_delay(
+                lane_index,
+                lane,
+                system_delay,
+                request,
+                total_budget_samples,
+                other_stages_samples,
+            ) {
+                Ok(c) => lane_results.push(c),
+                Err(why) => {
+                    attempt_log.push(format!("D_sys={system_delay} lane{lane_index}: {why}"));
                     all_lanes_designed = false;
                     break;
                 }
@@ -556,12 +570,8 @@ pub fn design_with_common_delay_budget(
         } else {
             attempt_log.join("；")
         };
-        let suffix = match last_error {
-            Some(e) => format!("；最后错误：{e}"),
-            None => String::new(),
-        };
         return Err(BudgetOptimizerError::NoDesign(format!(
-            "没有共同系统延迟候选成功：{detail}{suffix}"
+            "没有共同系统延迟候选成功：{detail}"
         )));
     }
     let mut best_index = 0usize;
@@ -584,6 +594,228 @@ pub fn design_with_common_delay_budget(
     let feasible = candidates[best_index].feasible;
     let selected = candidates[best_index].clone();
     Ok(CommonDelaySolution {
+        total_delay_budget_ms: request.total_delay_budget_ms,
+        total_budget_samples,
+        other_stages_samples,
+        available_for_fir_samples,
+        feasible,
+        selected,
+        candidates,
+    })
+}
+
+/// 一条因共同 D 设计不可行而退出支援的声道。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SupportWithdrawal {
+    pub lane: usize,
+    pub role: ChannelRole,
+    /// 退出原因：设计核错误，或最终候选的可行性/前振铃字段。
+    pub reason: String,
+}
+
+/// 允许支援声道退让的一个共同系统目标延迟候选。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SupportFallbackCandidate {
+    /// 所有保留 lane 共用的系统目标延迟（samples，不含 other_stages）。
+    pub system_target_delay_samples: u32,
+    /// 保留参与设计的 lane 的最坏实际输出位置 + other_stages 换算（ms）。
+    pub actual_total_delay_ms: f64,
+    /// 保留的必需 lane（Main/Sub）与仍可行且参与支援的 lane。
+    pub lanes: Vec<CommonDelayLaneCandidate>,
+    pub withdrawn_supports: Vec<SupportWithdrawal>,
+    pub required_lane_failures: usize,
+    pub retained_support_count: usize,
+    pub total_support_count: usize,
+    pub support_retention_fraction: f64,
+    pub feasible: bool,
+    pub worst_lane_score: f64,
+    pub score_sum: f64,
+}
+
+/// 支援声道退让的共同系统目标延迟搜索结果。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SupportFallbackSolution {
+    pub total_delay_budget_ms: f64,
+    pub total_budget_samples: usize,
+    pub other_stages_samples: usize,
+    pub available_for_fir_samples: usize,
+    pub feasible: bool,
+    pub selected: SupportFallbackCandidate,
+    pub candidates: Vec<SupportFallbackCandidate>,
+}
+
+/// 共同系统目标延迟下的支援声道退让原型。
+///
+/// 必需 lane（Main/Sub）必须取得可行设计；Support lane 若在该 D_sys 下没有设计或不可行，
+/// 则以结构化原因退出该候选，不阻塞其余 lane。对所有候选重新按“可行优先→必需失败更少→
+/// 保留支援更多→最差分数更低→总分更低→共同 D 更小”选择。
+///
+/// 边界：这里只做“退出参与设计的声道集合后重选共同 D_sys”，**没有**计算增益/声压重分配、
+/// 没有改变其他 lane 的目标或幅度上限，也没有为退出支援的声道生成替代 FIR；退出声道在真实
+/// 系统中如何静音/衰减必须由上层另行决策并报告。全部支援都不可行时返回 feasible=false
+///（容量不足/残余），不会伪称成功。至少需要一条 Main/Sub 必需 lane。
+pub fn design_with_common_delay_and_support_fallback(
+    lanes: &[CommonDelayLaneInput<'_>],
+    request: &BudgetMixedPhaseRequest,
+) -> Result<SupportFallbackSolution, BudgetOptimizerError> {
+    validate(request)?;
+    if lanes.is_empty() {
+        return Err(BudgetOptimizerError::InvalidRequest(
+            "lanes 不能为空".to_string(),
+        ));
+    }
+    let total_support_count = lanes
+        .iter()
+        .filter(|lane| lane.role == ChannelRole::Support)
+        .count();
+    if total_support_count == lanes.len() {
+        return Err(BudgetOptimizerError::InvalidRequest(
+            "支援退让至少需要一条必需 Main/Sub lane 作为必需覆盖".to_string(),
+        ));
+    }
+    let total_budget_samples =
+        (request.total_delay_budget_ms / 1000.0 * request.fs).floor() as usize;
+    let other_stages_samples =
+        (request.other_stages_delay_ms / 1000.0 * request.fs).ceil() as usize;
+    if total_budget_samples <= other_stages_samples {
+        return Err(BudgetOptimizerError::InvalidRequest(
+            "总预算不足以覆盖其他阶段".to_string(),
+        ));
+    }
+    let available_for_fir_samples = total_budget_samples - other_stages_samples;
+    let mut candidates: Vec<SupportFallbackCandidate> = Vec::new();
+    let mut attempt_log: Vec<String> = Vec::new();
+    for &delay_fraction in &request.delay_fractions {
+        let system_delay = ((available_for_fir_samples as f64) * delay_fraction).floor() as usize;
+        if system_delay == 0 || system_delay > u32::MAX as usize {
+            continue;
+        }
+        let mut retained: Vec<CommonDelayLaneCandidate> = Vec::new();
+        let mut withdrawn: Vec<SupportWithdrawal> = Vec::new();
+        let mut required_failures = 0usize;
+        let mut skip_candidate = false;
+        for (lane_index, lane) in lanes.iter().enumerate() {
+            let outcome = best_lane_for_common_delay(
+                lane_index,
+                lane,
+                system_delay,
+                request,
+                total_budget_samples,
+                other_stages_samples,
+            );
+            if lane.role == ChannelRole::Support {
+                match outcome {
+                    Ok(candidate) if candidate.feasible => retained.push(candidate),
+                    Ok(candidate) => withdrawn.push(SupportWithdrawal {
+                        lane: lane_index,
+                        role: lane.role,
+                        reason: format!(
+                            "taps={} FIR D={} feasible=false: accepted={} passed={} pre_ringing_passed={} outside_window_peak_db={:?} outside_window_energy_db={:?} earliest_significant_ms={:?} score={:.3}",
+                            candidate.taps,
+                            candidate.fir_delay_samples,
+                            candidate.design.accepted,
+                            candidate.design.passed,
+                            candidate.pre_ringing.passed,
+                            candidate.pre_ringing.outside_window_peak_db,
+                            candidate.pre_ringing.outside_window_energy_db,
+                            candidate.pre_ringing.earliest_significant_ms,
+                            candidate.score,
+                        ),
+                    }),
+                    Err(why) => withdrawn.push(SupportWithdrawal {
+                        lane: lane_index,
+                        role: lane.role,
+                        reason: why,
+                    }),
+                }
+            } else {
+                match outcome {
+                    Ok(candidate) => {
+                        if !candidate.feasible {
+                            required_failures += 1;
+                        }
+                        retained.push(candidate);
+                    }
+                    Err(why) => {
+                        attempt_log
+                            .push(format!("必需 lane{lane_index} D_sys={system_delay}: {why}"));
+                        skip_candidate = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if skip_candidate || retained.is_empty() {
+            continue;
+        }
+        let retained_support_count = retained
+            .iter()
+            .filter(|candidate| lanes[candidate.lane].role == ChannelRole::Support)
+            .count();
+        let capacity_ok = total_support_count == 0 || retained_support_count > 0;
+        let feasible = required_failures == 0 && capacity_ok;
+        let support_retention_fraction = if total_support_count == 0 {
+            1.0
+        } else {
+            retained_support_count as f64 / total_support_count as f64
+        };
+        let worst_lane_score = retained.iter().map(|c| c.score).fold(0.0f64, f64::max);
+        let score_sum: f64 = retained.iter().map(|c| c.score).sum();
+        let worst_actual = retained
+            .iter()
+            .map(|c| lanes[c.lane].peak + c.design.ringing.peak_index)
+            .max()
+            .unwrap_or(0);
+        let actual_total_delay_ms =
+            (other_stages_samples + worst_actual) as f64 / request.fs * 1000.0;
+        candidates.push(SupportFallbackCandidate {
+            system_target_delay_samples: system_delay as u32,
+            actual_total_delay_ms,
+            lanes: retained,
+            withdrawn_supports: withdrawn,
+            required_lane_failures: required_failures,
+            retained_support_count,
+            total_support_count,
+            support_retention_fraction,
+            feasible,
+            worst_lane_score,
+            score_sum,
+        });
+    }
+    if candidates.is_empty() {
+        let detail = if attempt_log.is_empty() {
+            "所有 D_sys 候选均为 0 或超出 u32".to_string()
+        } else {
+            attempt_log.join("；")
+        };
+        return Err(BudgetOptimizerError::NoDesign(format!(
+            "没有必需的 Main/Sub lane 共同延迟候选成功：{detail}"
+        )));
+    }
+    let mut best_index = 0usize;
+    for i in 1..candidates.len() {
+        let a = &candidates[i];
+        let b = &candidates[best_index];
+        let better = if a.feasible != b.feasible {
+            a.feasible
+        } else if a.required_lane_failures != b.required_lane_failures {
+            a.required_lane_failures < b.required_lane_failures
+        } else if a.retained_support_count != b.retained_support_count {
+            a.retained_support_count > b.retained_support_count
+        } else if (a.worst_lane_score - b.worst_lane_score).abs() > 1e-12 {
+            a.worst_lane_score < b.worst_lane_score
+        } else if (a.score_sum - b.score_sum).abs() > 1e-12 {
+            a.score_sum < b.score_sum
+        } else {
+            a.system_target_delay_samples < b.system_target_delay_samples
+        };
+        if better {
+            best_index = i;
+        }
+    }
+    let feasible = candidates[best_index].feasible;
+    let selected = candidates[best_index].clone();
+    Ok(SupportFallbackSolution {
         total_delay_budget_ms: request.total_delay_budget_ms,
         total_budget_samples,
         other_stages_samples,
@@ -779,5 +1011,119 @@ mod tests {
         ];
         let result = design_with_common_delay_budget(&lanes, &req);
         assert!(matches!(result, Err(BudgetOptimizerError::NoDesign(_))));
+    }
+    #[test]
+    fn support_fallback_retains_feasible_supports_and_withdraws_blocked_support() {
+        let mut main_ir = vec![0.0; 4096];
+        main_ir[100] = 1.0;
+        let mut good_support = vec![0.0; 4096];
+        good_support[200] = 1.0;
+        let mut blocked_support = vec![0.0; 4096];
+        blocked_support[1439] = 1.0;
+        let target = flat_target();
+        let mut req =
+            BudgetMixedPhaseRequest::new(60.0, vec![2048], [200.0, 16_000.0], ChannelRole::Main);
+        req.delay_fractions = vec![0.5];
+        req.phase_budget_fractions = vec![0.75];
+        let lanes = [
+            CommonDelayLaneInput {
+                ir: &main_ir,
+                peak: 100,
+                target: &target,
+                role: ChannelRole::Main,
+            },
+            CommonDelayLaneInput {
+                ir: &good_support,
+                peak: 200,
+                target: &target,
+                role: ChannelRole::Support,
+            },
+            CommonDelayLaneInput {
+                ir: &blocked_support,
+                peak: 1000,
+                target: &target,
+                role: ChannelRole::Support,
+            },
+        ];
+        let sol =
+            design_with_common_delay_and_support_fallback(&lanes, &req).expect("fallback solution");
+        assert!(
+            sol.feasible,
+            "main + one feasible support should be feasible"
+        );
+        assert_eq!(sol.selected.required_lane_failures, 0);
+        assert_eq!(sol.selected.total_support_count, 2);
+        assert_eq!(sol.selected.retained_support_count, 1);
+        assert!((sol.selected.support_retention_fraction - 0.5).abs() < 1e-12);
+        let kept: Vec<usize> = sol.selected.lanes.iter().map(|c| c.lane).collect();
+        assert_eq!(kept, vec![0, 1]);
+        for lane in &sol.selected.lanes {
+            assert_eq!(
+                lane.fir_delay_samples as usize + lanes[lane.lane].peak,
+                sol.selected.system_target_delay_samples as usize
+            );
+        }
+        assert_eq!(sol.selected.withdrawn_supports.len(), 1);
+        let withdrawn = &sol.selected.withdrawn_supports[0];
+        assert_eq!(withdrawn.lane, 2);
+        assert_eq!(withdrawn.role, ChannelRole::Support);
+        assert!(!withdrawn.reason.is_empty());
+    }
+
+    #[test]
+    fn support_fallback_reports_infeasible_when_no_support_can_remain() {
+        let mut main_ir = vec![0.0; 4096];
+        main_ir[100] = 1.0;
+        let mut blocked_support = vec![0.0; 4096];
+        blocked_support[1439] = 1.0;
+        let target = flat_target();
+        let mut req =
+            BudgetMixedPhaseRequest::new(60.0, vec![2048], [200.0, 16_000.0], ChannelRole::Main);
+        req.delay_fractions = vec![0.5];
+        req.phase_budget_fractions = vec![0.75];
+        let lanes = [
+            CommonDelayLaneInput {
+                ir: &main_ir,
+                peak: 100,
+                target: &target,
+                role: ChannelRole::Main,
+            },
+            CommonDelayLaneInput {
+                ir: &blocked_support,
+                peak: 1000,
+                target: &target,
+                role: ChannelRole::Support,
+            },
+        ];
+        let sol =
+            design_with_common_delay_and_support_fallback(&lanes, &req).expect("residual solution");
+        assert!(
+            !sol.feasible,
+            "main feasible but no support remains must be infeasible, not success"
+        );
+        assert_eq!(sol.selected.required_lane_failures, 0);
+        assert_eq!(sol.selected.retained_support_count, 0);
+        assert_eq!(sol.selected.total_support_count, 1);
+        assert_eq!(sol.selected.withdrawn_supports.len(), 1);
+        assert_eq!(sol.selected.lanes.len(), 1);
+    }
+
+    #[test]
+    fn support_fallback_requires_a_required_lane() {
+        let ir = impulse_response();
+        let target = flat_target();
+        let req =
+            BudgetMixedPhaseRequest::new(60.0, vec![2048], [200.0, 16_000.0], ChannelRole::Support);
+        let lanes = [CommonDelayLaneInput {
+            ir: &ir,
+            peak: 512,
+            target: &target,
+            role: ChannelRole::Support,
+        }];
+        let result = design_with_common_delay_and_support_fallback(&lanes, &req);
+        assert!(matches!(
+            result,
+            Err(BudgetOptimizerError::InvalidRequest(_))
+        ));
     }
 }
