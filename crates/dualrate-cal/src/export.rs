@@ -229,7 +229,7 @@ pub fn alignment_and_cost(
     };
 
     let lf_mac = n_s as f64 * n_i as f64 * lf.taps as f64 * fs_lf; // 7×7 LF MIMO @3 kHz
-                                                                   // 用实际系数长度而不是 cfg.hf_taps：T403 HF 支路可用 4096 taps（D-59 高档），
+                                                                   // 用实际系数长度而不是 cfg.hf_taps：HF 混合相位支路可用 4096 taps（D-59 高档），
                                                                    // 而 cfg.hf_taps 默认 1536；用固定值会低估算力/状态内存。
     let hf_fir_taps_total: usize = hf.fir.iter().map(Vec::len).sum();
     let hf_fir_state: usize = hf.fir.iter().map(|t| t.len().saturating_sub(1)).sum();

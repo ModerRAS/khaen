@@ -1,4 +1,4 @@
-//! T403 设计核 → 分频后 HF 支路：真实入口 `t403_hf::design_t403_hf` 的接线探针。
+//! HF 混合相位设计核 → 分频后 HF 支路：真实入口 `hf_mixed_phase::design_hf_mixed_phase` 的接线探针。
 //!
 //! 用 `dualrate-cal` 的合成 plant 取 `C_HP·H[p][s]`，逆 FFT 回 IR，再按 500–20k /
 //! 20 ms / 4096 taps 设计；验证 6 只卫星都产出可放进 `HfSolution.fir` 的系数，
@@ -7,19 +7,22 @@
 use khaen_core::plan::FoldFilterMode;
 use khaen_dualrate_cal::crossover::Crossover;
 use khaen_dualrate_cal::export::{build_plan, PlanExportOptions};
+use khaen_dualrate_cal::hf_mixed_phase::{
+    design_hf_mixed_phase, HfMixedPhaseOptions, HfMixedPhaseProfile,
+};
 use khaen_dualrate_cal::linalg::Fft;
 use khaen_dualrate_cal::model::{DualRateConfig, LfSolution};
 use khaen_dualrate_cal::model::{PlantSet, PositionPlant};
 use khaen_dualrate_cal::sim::{synthetic_plants, SimSpec};
-use khaen_dualrate_cal::t403_hf::{design_t403_hf, T403HfOptions, T403QualityProfile};
 
 #[test]
-fn t403_designs_all_six_hf_branches_with_500_to_20k_20ms_spec() {
+fn designs_all_six_hf_branches_with_500_to_20k_20ms_spec() {
     let cfg = DualRateConfig::default();
     let (plants, _truth) = synthetic_plants(&cfg, &SimSpec::default()).expect("synthetic plants");
     let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
-    let opts = T403HfOptions::default();
-    let result = design_t403_hf(&plants, &cfg, &xover, &opts).expect("T403 HF design");
+    let opts = HfMixedPhaseOptions::default();
+    let result =
+        design_hf_mixed_phase(&plants, &cfg, &xover, &opts).expect("HF mixed-phase design");
     assert_eq!(result.lanes.len(), plants.n_hf_speakers);
     assert_eq!(result.solution.fir.len(), plants.n_hf_speakers);
     assert_eq!(result.solution.peq.len(), plants.n_hf_speakers);
@@ -48,17 +51,17 @@ fn t403_designs_all_six_hf_branches_with_500_to_20k_20ms_spec() {
             .lanes
             .iter()
             .all(|l| l.design.accepted && l.design.passed),
-        "synthetic branch T403 should pass the default 1 dB/5 deg gate"
+        "synthetic branch hf_mixed_phase should pass the default 1 dB/5 deg gate"
     );
 }
 
 #[test]
-fn t403_hf_goes_into_abi_v3_hf_fold_fir_without_post_fir() {
+fn hf_mixed_phase_goes_into_abi_v3_hf_fold_fir_without_post_fir() {
     let cfg = DualRateConfig::default();
     let (plants, _truth) = synthetic_plants(&cfg, &SimSpec::default()).expect("synthetic plants");
     let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
-    let result =
-        design_t403_hf(&plants, &cfg, &xover, &T403HfOptions::default()).expect("T403 HF design");
+    let result = design_hf_mixed_phase(&plants, &cfg, &xover, &HfMixedPhaseOptions::default())
+        .expect("HF mixed-phase design");
     let lf = LfSolution::identity(&cfg, plants.n_speakers, plants.n_inputs);
     let plan = build_plan(
         &cfg,
@@ -70,7 +73,7 @@ fn t403_hf_goes_into_abi_v3_hf_fold_fir_without_post_fir() {
     .expect("build ABI v3 plan");
     assert!(
         plan.post_fir.is_none(),
-        "T403 branch FIR must not use post_fir"
+        "hf_mixed_phase branch FIR must not use post_fir"
     );
     let bytes = plan.encode_checked().expect("encode plan");
     assert_eq!(
@@ -106,11 +109,11 @@ fn t403_hf_goes_into_abi_v3_hf_fold_fir_without_post_fir() {
 }
 
 #[test]
-#[ignore = "real data: set KHAEN_T403_IR_DIR to analysis/ir (ch0..ch5.f32)"]
+#[ignore = "real data: set KHAEN_HF_MIXED_PHASE_IR_DIR to analysis/ir (ch0..ch5.f32)"]
 #[allow(clippy::chunks_exact_to_as_chunks)]
-fn real_t403_ir_hf_branches_design_with_t403() {
-    let dir = std::env::var("KHAEN_T403_IR_DIR")
-        .expect("set KHAEN_T403_IR_DIR to the real analysis/ir directory");
+fn real_ir_hf_branches_design_with_hf_mixed_phase() {
+    let dir = std::env::var("KHAEN_HF_MIXED_PHASE_IR_DIR")
+        .expect("set KHAEN_HF_MIXED_PHASE_IR_DIR to the real analysis/ir directory");
     let cfg = DualRateConfig::default();
     let fft = Fft::new(cfg.nfft);
     let mut hs = Vec::new();
@@ -135,7 +138,7 @@ fn real_t403_ir_hf_branches_design_with_t403() {
     ]);
     let plants = PlantSet {
         positions: vec![PositionPlant {
-            name: "real-t403-reference".to_string(),
+            name: "real-hf-mixed-phase-reference".to_string(),
             weight: 1.0,
             h: hs.clone(),
         }],
@@ -147,37 +150,37 @@ fn real_t403_ir_hf_branches_design_with_t403() {
     };
     let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
     // 三档都跑：D-59 的低/标准/高；真实 IR 上低/标准可能过不了门，只打印不强制。
-    let only_profile = std::env::var("KHAEN_T403_PROFILE").ok();
+    let only_profile = std::env::var("KHAEN_HF_MIXED_PHASE_PROFILE").ok();
     for profile in [
-        T403QualityProfile::Low,
-        T403QualityProfile::Standard,
-        T403QualityProfile::High,
+        HfMixedPhaseProfile::Low,
+        HfMixedPhaseProfile::Standard,
+        HfMixedPhaseProfile::High,
     ] {
         if let Some(want) = only_profile.as_deref() {
             if profile.label() != want {
                 continue;
             }
         }
-        let mut opts = T403HfOptions::for_profile(profile);
-        let t403_boost = std::env::var("KHAEN_T403_BOOST_DB")
+        let mut opts = HfMixedPhaseOptions::for_profile(profile);
+        let mixed_phase_boost = std::env::var("KHAEN_HF_MIXED_PHASE_BOOST_DB")
             .ok()
             .map(|v| v.parse::<f64>().expect("boost"));
-        let t403_cut = std::env::var("KHAEN_T403_CUT_DB")
+        let mixed_phase_cut = std::env::var("KHAEN_HF_MIXED_PHASE_CUT_DB")
             .ok()
             .map(|v| v.parse::<f64>().expect("cut"));
-        if let Some(v) = t403_boost {
+        if let Some(v) = mixed_phase_boost {
             opts.spec.boost_db = v;
         }
-        if let Some(v) = t403_cut {
+        if let Some(v) = mixed_phase_cut {
             opts.spec.cut_db = v;
         }
         // 诊断旋钮：真实 IR 上试设计平滑宽度（默认 0.333 oct）；只影响本 ignored 探针。
-        if let Ok(v) = std::env::var("KHAEN_T403_SMOOTH_OCT") {
+        if let Ok(v) = std::env::var("KHAEN_HF_MIXED_PHASE_SMOOTH_OCT") {
             let v: f64 = v.parse().expect("smooth oct");
             opts.spec.smooth_oct = v;
             opts.spec.eval_smooth_oct = v;
         }
-        let result = match design_t403_hf(&plants, &cfg, &xover, &opts) {
+        let result = match design_hf_mixed_phase(&plants, &cfg, &xover, &opts) {
             Ok(result) => result,
             Err(e) => {
                 // 低档在真实 IR 上会因非因果被拒（整组 fail-closed），这里如实打印。
@@ -200,7 +203,7 @@ fn real_t403_ir_hf_branches_design_with_t403() {
                 taps[i] = *v;
             }
             let w = fft.rfft(&taps);
-            // T403 目标按 1 kHz 平滑幅度归一化；真实原始频响在 1 kHz 可能是深谷，
+            // 混合相位目标按 1 kHz 平滑幅度归一化；真实原始频响在 1 kHz 可能是深谷，
             // 直接按 1 kHz 电平归一化会放大误差。这里只比较 500–16k 的**形状**：
             // 先减去带内平均 dB 偏移，再算起伏 RMS/最大绝对值。
             let mut dbs = Vec::new();

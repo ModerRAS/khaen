@@ -84,7 +84,7 @@ J_spatial= Σ_{p,i,k} wp·ws[k]·|H_total[p,i,k] − ȳ_i[k]|² / Σ_{i,k} wj[k]
 | `lf_mimo` | 7×7 LF MIMO：逐输入列 CGLS、位置/频率权重、空间项、增益 cap IRLS |
 | `hf_cal` | 仅前 n_hf 只卫星：Mixed/Linear/MinPhase FIR 与 PEQ；维度要求 targets 路数 == n_hf_speakers |
 | `joint` | 四阶段联合优化、稳健 HF 目标、统一 J、分支指标 `branch_metrics`（逐输入目标） |
-| `t403_hf` | **实验** HF 设计核：把 `khaen_designer::mixed_phase` 混合相位核用于 HF 支路（输入 `C_HP·H`，输出 `HfSolution.fir` → ABI v3 fold FIR，无 post_fir）；质量档 Low/Standard/High、多位置稳健目标/绝对缩放等诊断；**默认不走此路径** |
+| `hf_mixed_phase` | **实验** HF 混合相位设计核：把 `khaen_designer::mixed_phase` 混合相位核用于 HF 支路（输入 `C_HP·H`，输出 `HfSolution.fir` → ABI v3 fold FIR，无 post_fir）；质量档 Low/Standard/High、多位置稳健目标/绝对缩放等诊断；**默认不走此路径** |
 | `metrics` | 四频带指标；逐输入目标（Sub T_sub）；Sub 只在 ≤250 Hz 进入指标，相位/群延迟仅卫星 |
 | `sim` | 可复现 4.1.2 合成 plant（默认 7 扬声器×5 位置，seed=20261216）；Sub 250 Hz 低通 LF plant；旧 5 声道兼容 |
 | `verify` | Test 1 LR4 验证（频域 + 真实 `RationalResampler` 时域抗混叠） |
@@ -145,7 +145,7 @@ post_fir:  None；编码头 ABI 版本 = 3。
 | joint_rounds / CGLS | 2 轮；LF ≤120 迭代，HF ≤100 迭代；容差 1e-4；增益外圈 4 轮 |
 | 模拟 | 7 扬声器（6 卫星 + Sub）× 5 位置，seed=20261216 |
 
-## 8. 测试映射（69 passed + 1 ignored = 61 lib + 6 pipeline 集成 + 2 T403 分支集成）
+## 8. 测试映射（69 passed + 1 ignored = 61 lib + 6 pipeline 集成 + 2 HF 混合相位分支集成）
 
 | 测试 | 位置 | 覆盖 |
 |---|---|---|
@@ -160,7 +160,7 @@ post_fir:  None；编码头 ABI 版本 = 3。
 | sim 4.1.2 可复现 | `src/sim.rs` 单测 | 默认 7ch/6HF/5pos；相同 seed 逐 bit 一致；不同 seed 小幅扰动；Sub 高频低通；旧 5 声道兼容；坏维度报错 |
 | 时域多速率链 | `tests/pipeline_tests.rs::test_time_domain_multirate_chain_alignment_and_reconstruction` | 真实 `RationalResampler` 48k→3k→W_LF→48k 与 HF 支路（含 255 对齐）→ plant IR；总峰 1279±4；带内重建误差 |
 | 指标/目标/权重 | `src/metrics.rs`、`src/model.rs`、`tests/pipeline_tests.rs::test_config_weights_and_target_split` | 权重软过渡/交越 ×2；目标分摊和=T；基线指标合理；Sub 只进 ≤250 Hz 指标 |
-| T403 HF 支路（实验） | `tests/t403_hf_branch.rs`（2 passed, 1 ignored）+ `src/t403_hf.rs` 单测 | 质量档/相位策略、系统目标延迟对齐、与 ABI v3 fold FIR 的衔接；ignored 为真实 IR/耗时实验，默认不进快速门禁 |
+| HF 混合相位支路（实验） | `tests/hf_mixed_phase_branch.rs`（2 passed, 1 ignored）+ `src/hf_mixed_phase.rs` 单测 | 质量档/相位策略、系统目标延迟对齐、与 ABI v3 fold FIR 的衔接；ignored 为真实 IR/耗时实验，默认不进快速门禁 |
 
 ## 9. 复现与 demo
 
@@ -175,7 +175,7 @@ cargo run -p khaen-dualrate-cal --offline --example dualrate_demo -- --out <dir>
 
 demo 默认：4.1.2 7 声道/5 位置；保留参数 `--hf-mode fir|peq`、`--hf-phase mixed|linear|minphase`、`--joint-rounds`、`--no-phase-compare`、`--plan/--no-plan`、`--in-channels`、`--fold-src`、`--block-size`、`--out`、`--seed`；输出 `report.md`、`result.json`、`filters.json`、`dualrate.plan`（ABI v3）与 8 张 SVG。报告区分 6 只卫星 HF（6 路）与 Sub 只 LF（T_sub=T·C_LP，无 HF 目标），并注明 `post_fir=None`、13 lane、`content.in_channels`/`fold_src`。
 
-**T403 实验入口（可选，默认关闭）**：`--hf-t403` 用 `t403_hf` 设计核替换 HF 支路；相关实验参数 `--hf-t403-profile low|standard|high`（1024/2048/4096 taps，质量档不是系统延迟档）、`--hf-t403-robust`（多位置稳健目标 + 绝对增益缩放）、`--hf-t403-multi`/`--hf-t403-multi-align`（旧的多位置平均实验，默认关）、`--hf-t403-band-lo`、`--hf-t403-low-cap-db`、`--hf-t403-phase zero|budget|minphase`（诊断，默认 zero）、`--hf-t403-budget-frac`/`--hf-t403-budget-frac-lo`。**默认/生产候选仍是联合 HF（`hf_cal`）**：T403 稳健高档仅在合成 5 位置把 HF/Full 追到接近联合解；单点平直/多位置平均仍明显不足，真实多位置与真实 LF 解联合 NOT_RUN；旧 `budget`/`minphase` 诊断不改善交越，不要当默认。详见 HANDOFF `20261216-khaen-t403-branch-fir/`、`20261217-khaen-t403-robust-target/`。
+**HF 混合相位实验入口（可选，默认关闭）**：`--hf-mixed-phase` 用 `hf_mixed_phase` 设计核替换 HF 支路；相关实验参数 `--hf-mixed-phase-profile low|standard|high`（1024/2048/4096 taps，质量档不是系统延迟档）、`--hf-mixed-phase-robust`（多位置稳健目标 + 绝对增益缩放）、`--hf-mixed-phase-multi`/`--hf-mixed-phase-multi-align`（旧的多位置平均实验，默认关）、`--hf-mixed-phase-band-lo`、`--hf-mixed-phase-low-cap-db`、`--hf-mixed-phase-policy zero|budget|minphase`（诊断，默认 zero）、`--hf-mixed-phase-budget-frac`/`--hf-mixed-phase-budget-frac-lo`。**默认/生产候选仍是联合 HF（`hf_cal`）**：HF 混合相位稳健高档仅在合成 5 位置把 HF/Full 追到接近联合解；单点平直/多位置平均仍明显不足，真实多位置与真实 LF 解联合 NOT_RUN；旧 `budget`/`minphase` 诊断不改善交越，不要当默认。详见 HANDOFF `20261216-khaen-t403-branch-fir/`、`20261217-khaen-t403-robust-target/`。
 
 设备槽位示例（仅示意传参，槽位由部署侧决定）：
 ```powershell
@@ -188,14 +188,14 @@ cargo run -p khaen-dualrate-cal --offline --example dualrate_demo -- --out <dir>
 - 合成 Sub plant 仅为 2 阶 250 Hz 低通 + 模态/直达的简化模型，不代表真实低音炮与房间耦合；真实房间需实测 plant。
 - Linear 相位族的目标延迟与 `target_delay=1024` 有固定失配（线性相位峰在 (taps−1)/2）；Mixed 相位族同时满足幅度/相位/延迟，默认推荐。
 - plan 的 `estimated_latency_samples` 不含 HF fold FIR 延迟（A/V 对齐以模型 target_delay+255 为准，设备端需实测确认）。
-- 本 crate 不改引擎、不改 host/core/plan-builder、不引入 ABI v4/post_fir、不使用固定设备槽位映射；自 2026-12-17 起依赖 `khaen-designer::t403` 作为**可选实验** HF 设计核（默认关，默认仍联合 HF `hf_cal`），不改 designer 算法。
-- **T403 HF 实验支路（`--hf-t403`）的边界**：只接 demo/CLI；daemon model/apply 未接；真实多位置、真实 LF 解联合 NOT_RUN；稳健档是合成 5 位置预测，不能当实测；单参考/旧多位置平均/`budget`/`minphase` 模式有明确退化，不能替代默认联合 HF。
+- 本 crate 不改引擎、不改 host/core/plan-builder、不引入 ABI v4/post_fir、不使用固定设备槽位映射；自 2026-12-17 起依赖 `khaen-designer::mixed_phase` 作为**可选实验** HF 设计核（默认关，默认仍联合 HF `hf_cal`），不改 designer 算法。
+- **HF 混合相位实验支路（`--hf-mixed-phase`）的边界**：只接 demo/CLI；daemon model/apply 未接；真实多位置、真实 LF 解联合 NOT_RUN；稳健档是合成 5 位置预测，不能当实测；单参考/旧多位置平均/`budget`/`minphase` 模式有明确退化，不能替代默认联合 HF。
 - **HF 模式算力/精度离线对照（合成仿真 + Windows `plan_bench`，非 N150 实测）**：`--hf-mode peq`（10 段/卫星）b128 plan 281,774 B / p50 179.7 µs（6.7% 块预算）vs 默认 Mixed FIR 317,438 B / 916.5 µs（34.4%，PEQ ≈1/5.1 算力）；但 PEQ 仿真最终 HF 参考位 +3.39 dB、相位误差 103.9°、J=2.1364，远差于 Mixed FIR（−20.76 dB / 0.9° / 0.0124），**不能替代默认**。N150 PEQ 实测、缩短 FIR taps / PEQ+FIR / 多核均 NOT_RUN/待拍板（见 HANDOFF REPORT §16、`evidence/demo-412-peq-b128/`）。
 
 ## 11. NOT_RUN（未验证项）
 
 - **真实房间/UMIK 声学测量**：NOT_RUN（无真实 4.1.2 测量数据；本 crate 仅有合成 plant 离线仿真）。
-- **T403 实验 HF 支路（`--hf-t403`）**：demo/CLI 与单测/集成/ignored 真实 IR 测试已接；但真实多位置测量、真实 LF MIMO 解联合、daemon/model/apply 均 NOT_RUN；默认仍联合 HF（`hf_cal`）。
+- **HF 混合相位实验支路（`--hf-mixed-phase`）**：demo/CLI 与单测/集成/ignored 真实 IR 测试已接；但真实多位置测量、真实 LF MIMO 解联合、daemon/model/apply 均 NOT_RUN；默认仍联合 HF（`hf_cal`）。
 - **真实设备端到端播放/录制 SINAD/THD/延迟实测**：NOT_RUN（不接触设备声学测量）。
 - **设备侧 rt-host 准入与运行**：**已实测（lead，2026-12-16 15:07–15:08，N150 standalone muted，block 128，24 s）**。22in 测试 plan（`--in-channels 22 --fold-src 3,4,5,6,7,8,9`；fold 3..9 仅作 8ch 合成流的负载夹具，不是 4.1.2 生产槽位映射）sha256 `5077DEEE…`、graph `8666762c…`、延迟 1071；preflight OK 后 applied v1：**374.98–375.03 blocks/s、mean 2666.0–2666.3 µs、max 3069–3079 µs、over4ms=0、xruns=0、underrun=0、stall=0、realerr=0、muted=True**；CPU **79.5% 单核**（旧 5ch b128 为 64.5%，+15pt；单线程余量约 20%）。测后生产已恢复（active、muted=True、xruns=0、graph 6435004b…）。详见 HANDOFF `20261216-dualrate-cal/REPORT.md` §14 与 `evidence/demo-412-device22/`。本机 host `plan_admit` / `plan_probe` 对 **block 256** 与 **block 128** 均通过（7×13、317438 B、4 段、ABI v3、准入通过、延迟 1071）；本机 release `plan_bench`：block 256 p50 1898.5 µs（35.6%）/ block 128 p50 927.6 µs（34.8%，max 1564.9 µs = 58.7%），为 Windows 离线估计。**长期 soak 已补（2026-12-17 0.2.56，见本节末更新）**。
 - **生产 daemon `/api/plan/upload` 与项目 apply 链路**：NOT_RUN（daemon :80 API 返回 401；部署环境缺登录口令，未绕过；本轮仅 standalone muted，未改生产配置）。

@@ -4,7 +4,7 @@
 //!   cargo run -p khaen-dualrate-cal --example dualrate_demo -- \
 //!       [--out <目录>] [--seed 20261216] [--joint-rounds 2] [--hf-mode fir|peq]
 //!       [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan] [--no-plan]
-//!       [--in-channels 7] [--fold-src 0,1,2,3,4,5,6] [--block-size 256] [--hf-t403]
+//!       [--in-channels 7] [--fold-src 0,1,2,3,4,5,6] [--block-size 256] [--hf-mixed-phase]
 //!
 //! 默认案例：4.1.2 = 7 内容输入/7 扬声器（L,R,SL,SR,TopL,TopR,Sub）× 5 位置；
 //! LF 7×7 MIMO（Sub 只 LF）+ HF 仅 6 只卫星。设备输入槽位由部署侧通过 --in-channels/--fold-src 传入。
@@ -23,6 +23,10 @@ use khaen_dualrate_cal::crossover::Crossover;
 use khaen_dualrate_cal::export::{
     build_filter_package, build_plan, write_filter_package, write_plan, PlanExportOptions,
 };
+use khaen_dualrate_cal::hf_mixed_phase::{
+    design_hf_mixed_phase, robust_hf_target_points, HfMixedPhaseOptions, HfMixedPhaseProfile,
+    PhasePolicy,
+};
 use khaen_dualrate_cal::joint::{
     branch_metrics, run_joint_calibration, solve_hf_only, JointOptions, JointResult, StageReport,
 };
@@ -34,9 +38,6 @@ use khaen_dualrate_cal::model::{
 };
 use khaen_dualrate_cal::plot::{line_plot_svg, write_svg, PlotOptions, Series};
 use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
-use khaen_dualrate_cal::t403_hf::{
-    design_t403_hf, robust_hf_target_points, PhasePolicy, T403HfOptions, T403QualityProfile,
-};
 use khaen_dualrate_cal::verify::lr4_report;
 
 #[derive(Clone, Debug)]
@@ -51,17 +52,17 @@ struct Args {
     in_channels: u16,
     fold_src: Vec<u16>,
     block_size: u32,
-    hf_t403: bool,
-    hf_t403_multi: bool,
-    hf_t403_multi_align: bool,
-    hf_t403_robust: bool,
-    hf_t403_profile: T403QualityProfile,
-    hf_t403_band_lo: Option<f64>,
-    hf_t403_low_cap_db: Option<f64>,
-    hf_t403_budget: bool,
-    hf_t403_min_phase: bool,
-    hf_t403_budget_frac: f64,
-    hf_t403_budget_frac_lo: f64,
+    hf_mixed_phase: bool,
+    hf_mixed_phase_multi: bool,
+    hf_mixed_phase_multi_align: bool,
+    hf_mixed_phase_robust: bool,
+    hf_mixed_phase_profile: HfMixedPhaseProfile,
+    hf_mixed_phase_band_lo: Option<f64>,
+    hf_mixed_phase_low_cap_db: Option<f64>,
+    hf_mixed_phase_budget: bool,
+    hf_mixed_phase_min_phase: bool,
+    hf_mixed_phase_budget_frac: f64,
+    hf_mixed_phase_budget_frac_lo: f64,
 }
 
 fn parse_args() -> Result<Args> {
@@ -76,17 +77,17 @@ fn parse_args() -> Result<Args> {
         in_channels: 7,
         fold_src: Vec::new(),
         block_size: 256,
-        hf_t403: false,
-        hf_t403_multi: false,
-        hf_t403_multi_align: false,
-        hf_t403_robust: false,
-        hf_t403_profile: T403QualityProfile::High,
-        hf_t403_band_lo: None,
-        hf_t403_low_cap_db: None,
-        hf_t403_budget: false,
-        hf_t403_min_phase: false,
-        hf_t403_budget_frac: 0.5,
-        hf_t403_budget_frac_lo: 0.1,
+        hf_mixed_phase: false,
+        hf_mixed_phase_multi: false,
+        hf_mixed_phase_multi_align: false,
+        hf_mixed_phase_robust: false,
+        hf_mixed_phase_profile: HfMixedPhaseProfile::High,
+        hf_mixed_phase_band_lo: None,
+        hf_mixed_phase_low_cap_db: None,
+        hf_mixed_phase_budget: false,
+        hf_mixed_phase_min_phase: false,
+        hf_mixed_phase_budget_frac: 0.5,
+        hf_mixed_phase_budget_frac_lo: 0.1,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -132,85 +133,87 @@ fn parse_args() -> Result<Args> {
             }
             "--plan" => a.emit_plan = true,
             "--no-plan" => a.emit_plan = false,
-            "--hf-t403" => a.hf_t403 = true,
-            "--hf-t403-profile" => {
-                a.hf_t403 = true;
-                a.hf_t403_profile = match next(&mut i)?.as_str() {
-                    "low" => T403QualityProfile::Low,
-                    "standard" | "std" => T403QualityProfile::Standard,
-                    "high" => T403QualityProfile::High,
-                    other => bail!("未知 --hf-t403-profile {other}"),
+            "--hf-mixed-phase" => a.hf_mixed_phase = true,
+            "--hf-mixed-phase-profile" => {
+                a.hf_mixed_phase = true;
+                a.hf_mixed_phase_profile = match next(&mut i)?.as_str() {
+                    "low" => HfMixedPhaseProfile::Low,
+                    "standard" | "std" => HfMixedPhaseProfile::Standard,
+                    "high" => HfMixedPhaseProfile::High,
+                    other => bail!("未知 --hf-mixed-phase-profile {other}"),
                 };
             }
-            "--hf-t403-multi" => {
-                a.hf_t403 = true;
-                a.hf_t403_multi = true;
+            "--hf-mixed-phase-multi" => {
+                a.hf_mixed_phase = true;
+                a.hf_mixed_phase_multi = true;
             }
-            "--hf-t403-multi-align" => {
-                a.hf_t403 = true;
-                a.hf_t403_multi = true;
-                a.hf_t403_multi_align = true;
+            "--hf-mixed-phase-multi-align" => {
+                a.hf_mixed_phase = true;
+                a.hf_mixed_phase_multi = true;
+                a.hf_mixed_phase_multi_align = true;
             }
-            "--hf-t403-robust" => {
-                a.hf_t403 = true;
-                a.hf_t403_robust = true;
+            "--hf-mixed-phase-robust" => {
+                a.hf_mixed_phase = true;
+                a.hf_mixed_phase_robust = true;
             }
-            "--hf-t403-band-lo" => {
-                a.hf_t403 = true;
+            "--hf-mixed-phase-band-lo" => {
+                a.hf_mixed_phase = true;
                 let v: f64 = next(&mut i)?.parse()?;
                 if !v.is_finite() || v <= 0.0 || v >= 20000.0 {
-                    bail!("--hf-t403-band-lo 必须在 (0, 20000) 内");
+                    bail!("--hf-mixed-phase-band-lo 必须在 (0, 20000) 内");
                 }
-                a.hf_t403_band_lo = Some(v);
+                a.hf_mixed_phase_band_lo = Some(v);
             }
-            "--hf-t403-low-cap-db" => {
-                a.hf_t403 = true;
+            "--hf-mixed-phase-low-cap-db" => {
+                a.hf_mixed_phase = true;
                 let v: f64 = next(&mut i)?.parse()?;
                 if !v.is_finite() || v <= 0.0 {
-                    bail!("--hf-t403-low-cap-db 必须 > 0");
+                    bail!("--hf-mixed-phase-low-cap-db 必须 > 0");
                 }
-                a.hf_t403_low_cap_db = Some(v);
+                a.hf_mixed_phase_low_cap_db = Some(v);
             }
-            "--hf-t403-phase" => {
-                a.hf_t403 = true;
+            "--hf-mixed-phase-policy" => {
+                a.hf_mixed_phase = true;
                 match next(&mut i)?.as_str() {
                     "zero" => {
-                        a.hf_t403_budget = false;
-                        a.hf_t403_min_phase = false;
+                        a.hf_mixed_phase_budget = false;
+                        a.hf_mixed_phase_min_phase = false;
                     }
                     "budget" => {
-                        a.hf_t403_budget = true;
-                        a.hf_t403_min_phase = false;
+                        a.hf_mixed_phase_budget = true;
+                        a.hf_mixed_phase_min_phase = false;
                     }
                     "minphase" => {
-                        a.hf_t403_budget = false;
-                        a.hf_t403_min_phase = true;
+                        a.hf_mixed_phase_budget = false;
+                        a.hf_mixed_phase_min_phase = true;
                     }
-                    other => bail!("未知 --hf-t403-phase {other}（支持 zero|budget|minphase）"),
+                    other => {
+                        bail!("未知 --hf-mixed-phase-policy {other}（支持 zero|budget|minphase）")
+                    }
                 }
             }
-            "--hf-t403-budget-frac" => {
-                a.hf_t403 = true;
-                a.hf_t403_budget = true;
-                a.hf_t403_min_phase = false;
+            "--hf-mixed-phase-budget-frac" => {
+                a.hf_mixed_phase = true;
+                a.hf_mixed_phase_budget = true;
+                a.hf_mixed_phase_min_phase = false;
                 let v: f64 = next(&mut i)?.parse()?;
                 if !(v.is_finite() && (0.0..=1.0).contains(&v)) {
-                    bail!("--hf-t403-budget-frac 必须在 0..=1");
+                    bail!("--hf-mixed-phase-budget-frac 必须在 0..=1");
                 }
-                a.hf_t403_budget_frac = v;
+                a.hf_mixed_phase_budget_frac = v;
             }
-            "--hf-t403-budget-frac-lo" => {
-                a.hf_t403 = true;
-                a.hf_t403_budget = true;
-                a.hf_t403_min_phase = false;
+            "--hf-mixed-phase-budget-frac-lo" => {
+                a.hf_mixed_phase = true;
+                a.hf_mixed_phase_budget = true;
+                a.hf_mixed_phase_min_phase = false;
                 let v: f64 = next(&mut i)?.parse()?;
                 if !(v.is_finite() && (0.0..=1.0).contains(&v)) {
-                    bail!("--hf-t403-budget-frac-lo 必须在 0..=1");
+                    bail!("--hf-mixed-phase-budget-frac-lo 必须在 0..=1");
                 }
-                a.hf_t403_budget_frac_lo = v;
+                a.hf_mixed_phase_budget_frac_lo = v;
             }
             "-h" | "--help" => {
-                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 0,1,2,3,4,5,6] [--block-size N] [--hf-t403] [--hf-t403-profile low|standard|high] [--hf-t403-multi] [--hf-t403-multi-align] [--hf-t403-robust] [--hf-t403-band-lo Hz] [--hf-t403-low-cap-db dB] [--hf-t403-phase zero|budget|minphase] [--hf-t403-budget-frac F] [--hf-t403-budget-frac-lo F]");
+                println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 0,1,2,3,4,5,6] [--block-size N] [--hf-mixed-phase] [--hf-mixed-phase-profile low|standard|high] [--hf-mixed-phase-multi] [--hf-mixed-phase-multi-align] [--hf-mixed-phase-robust] [--hf-mixed-phase-band-lo Hz] [--hf-mixed-phase-low-cap-db dB] [--hf-mixed-phase-policy zero|budget|minphase] [--hf-mixed-phase-budget-frac F] [--hf-mixed-phase-budget-frac-lo F]");
                 std::process::exit(0);
             }
             other => bail!("未知参数 {other}"),
@@ -417,68 +420,70 @@ fn main() -> Result<()> {
         );
     }
 
-    // ---- 可选：用 T403 设计核替换 HF 支路（仍 ABI v3，post_fir=None）----
+    // ---- 可选：用 HF 混合相位设计核替换 HF 支路（仍 ABI v3，post_fir=None）----
     // 用户 2026-12-16 裁定：不做分频合并后的 per-lane FIR；W_HF 放 HF lane 的 fold FIR。
-    let mut t403_note = None;
-    let mut t403_metrics = None;
-    if args.hf_t403 {
-        let t_t403 = Instant::now();
-        // 系统目标延迟是 target_delay；T403 设计核会先按支路 IR 峰对齐，因此给系统总延迟，
-        // 由 design_t403_hf 逐卫星折算 D = target_delay − 支路峰。
-        let mut t403_opts = T403HfOptions {
-            spec: args.hf_t403_profile.spec(),
+    let mut mixed_phase_note = None;
+    let mut mixed_phase_metrics = None;
+    if args.hf_mixed_phase {
+        let t_mixed_phase = Instant::now();
+        // 系统目标延迟是 target_delay；混合相位设计核会先按支路 IR 峰对齐，因此给系统总延迟，
+        // 由 design_hf_mixed_phase 逐卫星折算 D = target_delay − 支路峰。
+        let mut mixed_phase_opts = HfMixedPhaseOptions {
+            spec: args.hf_mixed_phase_profile.spec(),
             target_delay_samples: Some(cfg.target_delay as u32),
-            average_positions: args.hf_t403_multi,
-            align_positions: args.hf_t403_multi_align,
-            ..T403HfOptions::default()
+            average_positions: args.hf_mixed_phase_multi,
+            align_positions: args.hf_mixed_phase_multi_align,
+            ..HfMixedPhaseOptions::default()
         };
-        if args.hf_t403_robust {
+        if args.hf_mixed_phase_robust {
             // 多位置稳健目标：与联合 HF 同口径（功率平均理想滤波器幅度 + 参考位相位），
-            // 目标是 T_full − 最终 LF 分支贡献；最终仍由 T403 输出零相位 FIR。
-            t403_opts.average_positions = false;
-            t403_opts.align_positions = false;
+            // 目标是 T_full − 最终 LF 分支贡献；最终仍由混合相位设计核输出零相位 FIR。
+            mixed_phase_opts.average_positions = false;
+            mixed_phase_opts.align_positions = false;
             // 参考位必须与联合 HF 的目标参考位一致（主听位）；否则零相位 FIR 会在
             // 其他位置引入参考位之间的固有传播相位差，复误差会大幅变差。
-            t403_opts.position = khaen_dualrate_cal::metrics::reference_position(&plants);
+            mixed_phase_opts.position = khaen_dualrate_cal::metrics::reference_position(&plants);
             // 稳健目标含房间细纹；1/3 oct 平滑会把它抹平，预测门虽过但真实残差大。
             // 先试 0.1 oct 平滑，保留低频模态细节（设计核允许下限 0.05）。
-            t403_opts.spec.smooth_oct = 0.1;
-            t403_opts.spec.eval_smooth_oct = 0.1;
+            mixed_phase_opts.spec.smooth_oct = 0.1;
+            mixed_phase_opts.spec.eval_smooth_oct = 0.1;
             // 交越区 250–500 Hz 也要由 HF 支路补齐（与联合 HF 同口径）。
             // 默认 200 Hz：实测 150 Hz 起点 LF 全系统最大偏差 4.48 dB，200 Hz 降到 1.21 dB，
             // 同时 Full/HF 仍约 −13.9/−13.87 dB；250 Hz 起点会让交越 150–250 变差（9.99 dB）。
-            t403_opts.spec.band_hz = [args.hf_t403_band_lo.unwrap_or(200.0), 20_000.0];
-            if let Some(cap_db) = args.hf_t403_low_cap_db {
+            mixed_phase_opts.spec.band_hz =
+                [args.hf_mixed_phase_band_lo.unwrap_or(200.0), 20_000.0];
+            if let Some(cap_db) = args.hf_mixed_phase_low_cap_db {
                 // 只约束交越低频段的绝对增益，压住 HF 支路向 LF 区的泄漏。
-                t403_opts.spec.band_cap = Some((t403_opts.spec.band_hz[0], 500.0, cap_db));
+                mixed_phase_opts.spec.band_cap =
+                    Some((mixed_phase_opts.spec.band_hz[0], 500.0, cap_db));
             }
             // 低频交越区目标需要比 1 kHz 低很多才能压住 HF 泄漏；联合 HF 无 18 dB 衰减上限。
-            t403_opts.spec.cut_db = 48.0;
+            mixed_phase_opts.spec.cut_db = 48.0;
             let (lane_targets, lane_scales) = robust_hf_target_points(
                 &plants,
                 &cfg,
                 &xover,
                 &res.lf,
                 &target,
-                t403_opts.position,
+                mixed_phase_opts.position,
                 weights.hf_max_gain_db,
-                t403_opts.spec.band_hz,
+                mixed_phase_opts.spec.band_hz,
             )
-            .context("T403 多位置稳健目标构造失败")?;
-            t403_opts.lane_targets = lane_targets;
-            t403_opts.lane_scales = lane_scales;
+            .context("HF 混合相位多位置稳健目标构造失败")?;
+            mixed_phase_opts.lane_targets = lane_targets;
+            mixed_phase_opts.lane_scales = lane_scales;
         }
-        if args.hf_t403_min_phase {
-            t403_opts.spec.phase_policy = PhasePolicy::MinPhase;
-        } else if args.hf_t403_budget {
-            t403_opts.spec.phase_policy = PhasePolicy::Budget {
-                frac: args.hf_t403_budget_frac,
-                frac_lo: Some(args.hf_t403_budget_frac_lo),
+        if args.hf_mixed_phase_min_phase {
+            mixed_phase_opts.spec.phase_policy = PhasePolicy::MinPhase;
+        } else if args.hf_mixed_phase_budget {
+            mixed_phase_opts.spec.phase_policy = PhasePolicy::Budget {
+                frac: args.hf_mixed_phase_budget_frac,
+                frac_lo: Some(args.hf_mixed_phase_budget_frac_lo),
             };
         }
-        let designed =
-            design_t403_hf(&plants, &cfg, &xover, &t403_opts).context("T403 HF 支路设计失败")?;
-        let t403_ms = t_t403.elapsed().as_secs_f64() * 1000.0;
+        let designed = design_hf_mixed_phase(&plants, &cfg, &xover, &mixed_phase_opts)
+            .context("HF 混合相位支路设计失败")?;
+        let mixed_phase_ms = t_mixed_phase.elapsed().as_secs_f64() * 1000.0;
         let lanes = designed.solution.fir.len();
         let max_phase = designed
             .lanes
@@ -497,7 +502,7 @@ fn main() -> Result<()> {
             .map(|l| l.design.predicted.band_mag_max_abs_db)
             .fold(0.0f64, f64::max);
         println!(
-            "T403 设计门：passed {n_passed}/{lanes}, maxM={max_mag:.3} dB, maxP={max_phase:.3}°, predicted maxMag={pred_mag:.3} dB"
+            "HF 混合相位设计门：passed {n_passed}/{lanes}, maxM={max_mag:.3} dB, maxP={max_phase:.3}°, predicted maxMag={pred_mag:.3} dB"
         );
         res.hf = designed.solution;
         res.total =
@@ -509,7 +514,7 @@ fn main() -> Result<()> {
             &res.total,
             &target,
             (500.0, 16_000.0),
-            "T403 HF 500-16k",
+            "HF 混合相位 500-16k",
         );
         let (lf_db, xo_db, hf_db, full_db) = (
             metrics[0].rms_complex_err_db,
@@ -517,12 +522,12 @@ fn main() -> Result<()> {
             metrics[2].rms_complex_err_db,
             metrics[3].rms_complex_err_db,
         );
-        let t403_profile = args.hf_t403_profile.label();
-        let t403_taps = t403_opts.spec.taps;
-        let t403_band = t403_opts.spec.band_hz;
-        // 注意：demo 把系统 target_delay 固定给联合设计；T403 的 D 会按“系统目标 − 支路峰”
+        let mixed_phase_profile = args.hf_mixed_phase_profile.label();
+        let mixed_phase_taps = mixed_phase_opts.spec.taps;
+        let mixed_phase_band = mixed_phase_opts.spec.band_hz;
+        // 注意：demo 把系统 target_delay 固定给联合设计；混合相位设计核的 D 会按“系统目标 − 支路峰”
         // 逐卫星折算，所以固定 target_delay 时“低/标准/高”只改变抽头数，不是 5/10/20 ms 延迟。
-        // 真正的 5/10/20 ms 档位在无 target_delay 的支路测试（tests/t403_hf_branch.rs）里验证。
+        // 真正的 5/10/20 ms 档位在无 target_delay 的支路测试（tests/hf_mixed_phase_branch.rs）里验证。
         let d_min = designed
             .lanes
             .iter()
@@ -535,54 +540,54 @@ fn main() -> Result<()> {
             .map(|l| l.design.applied_delay_samples)
             .max()
             .unwrap_or(0);
-        let t403_delay_text = match t403_opts.target_delay_samples {
+        let mixed_phase_delay_text = match mixed_phase_opts.target_delay_samples {
             Some(total) => {
                 format!("固定系统 target_delay={total} 样本（逐卫星支路 D={d_min}..{d_max}）")
             }
             None => format!("支路 D={d_min}..{d_max} 样本"),
         };
-        let t403_phase_text = if args.hf_t403_min_phase {
+        let mixed_phase_policy_text = if args.hf_mixed_phase_min_phase {
             "最小相位（只修幅度、保留自然相位）".to_string()
-        } else if args.hf_t403_budget {
+        } else if args.hf_mixed_phase_budget {
             format!(
                 "预算相位 frac={:.2}/frac_lo={:.2}",
-                args.hf_t403_budget_frac, args.hf_t403_budget_frac_lo
+                args.hf_mixed_phase_budget_frac, args.hf_mixed_phase_budget_frac_lo
             )
         } else {
             "零相位".to_string()
         };
-        t403_note = Some(format!(
-            "T403 HF 支路（实验，{t403_profile} 质量档）：{lanes} 只卫星，{}，{:.0} Hz–{:.0} Hz / {t403_taps} taps 混合相位，{t403_phase_text}，{t403_delay_text}，最大相位门误差 {max_phase:.2}°；全系统四频带复数误差 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB；500–16k 复误差 {:.2} dB。plan 仍 ABI v3、post_fir=None。T403 设计耗时 {t403_ms:.0} ms。注意：质量档只改变抽头数，不是系统延迟档（D-61）；独立支路实验的 5/10/20 ms D 不等价于系统延迟。这是{}、平直分支目标的实验接线，不等价于多位置联合 HF；生产不要用此档替代联合解。",
-            if args.hf_t403_robust {
+        mixed_phase_note = Some(format!(
+            "HF 混合相位支路（实验，{mixed_phase_profile} 质量档）：{lanes} 只卫星，{}，{:.0} Hz–{:.0} Hz / {mixed_phase_taps} taps 混合相位，{mixed_phase_policy_text}，{mixed_phase_delay_text}，最大相位门误差 {max_phase:.2}°；全系统四频带复数误差 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB；500–16k 复误差 {:.2} dB。plan 仍 ABI v3、post_fir=None。混合相位设计耗时 {mixed_phase_ms:.0} ms。注意：质量档只改变抽头数，不是系统延迟档（D-61）；独立支路实验的 5/10/20 ms D 不等价于系统延迟。这是{}、平直分支目标的实验接线，不等价于多位置联合 HF；生产不要用此档替代联合解。",
+            if args.hf_mixed_phase_robust {
                 "全位置功率平均理想滤波器（参考位相位），目标 = T_full − LF 贡献"
-            } else if args.hf_t403_multi_align {
+            } else if args.hf_mixed_phase_multi_align {
                 "全位置按 IR 峰对齐后复数平均"
-            } else if args.hf_t403_multi {
+            } else if args.hf_mixed_phase_multi {
                 "全位置 RMS 平均幅度 + 参考位置相位"
             } else {
                 "单参考位置"
             },
-            t403_band[0],
-            t403_band[1],
+            mixed_phase_band[0],
+            mixed_phase_band[1],
             hf_500_16k.rms_complex_err_db,
-            if args.hf_t403_robust {
+            if args.hf_mixed_phase_robust {
                 "多位置稳健目标（Robust HF target）"
-            } else if args.hf_t403_multi_align {
+            } else if args.hf_mixed_phase_multi_align {
                 "多位置复平均（峰对齐）"
-            } else if args.hf_t403_multi {
+            } else if args.hf_mixed_phase_multi {
                 "多位置幅度平均"
             } else {
                 "单参考位置"
             },
         ));
-        t403_metrics = Some((metrics, hf_500_16k));
+        mixed_phase_metrics = Some((metrics, hf_500_16k));
         println!(
-            "T403 HF 支路：{lanes} 只卫星（{}），最大相位门误差 {max_phase:.2}°，全系统 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB，{t403_ms:.0} ms",
-            if args.hf_t403_robust {
+            "HF 混合相位支路：{lanes} 只卫星（{}），最大相位门误差 {max_phase:.2}°，全系统 LF {lf_db:.2} / Xover {xo_db:.2} / HF {hf_db:.2} / Full {full_db:.2} dB，{mixed_phase_ms:.0} ms",
+            if args.hf_mixed_phase_robust {
                 "多位置稳健目标"
-            } else if args.hf_t403_multi_align {
+            } else if args.hf_mixed_phase_multi_align {
                 "多位置复平均"
-            } else if args.hf_t403_multi {
+            } else if args.hf_mixed_phase_multi {
                 "多位置平均"
             } else {
                 "单位置"
@@ -692,7 +697,7 @@ fn main() -> Result<()> {
         "ABI v3 plan：13 lane = 7 LF lane(0..6) + 6 HF lane(7..12)；W_HF 放在 HF lane 的 fold FIR/PEQ，post_fir=None，仍编码 v3。".to_string(),
     ];
     let mut notes = notes;
-    if let Some(n) = &t403_note {
+    if let Some(n) = &mixed_phase_note {
         notes.push(n.clone());
     }
     let pkg = build_filter_package(&cfg, &xover, &res.lf, &res.hf, &target, &weights, notes)?;
@@ -1036,13 +1041,13 @@ fn main() -> Result<()> {
     let mut md = String::new();
     md.push_str("# 双采样率低频 MIMO + 全频段联合校准：离线演示报告\n\n");
     md.push_str("> 本报告由 `examples/dualrate_demo.rs` 自动生成；**全部为离线仿真预测**（合成 plant），不含任何实测数据。\n\n");
-    md.push_str(&format!("生成参数：seed={}，joint_rounds={}，hf_mode={:?}，hf_phase={:?}，hf_t403={}，设计总耗时 {:.0} ms。\n\n", args.seed, args.joint_rounds, args.hf_mode, args.hf_phase, args.hf_t403, design_ms));
-    if let Some(n) = &t403_note {
+    md.push_str(&format!("生成参数：seed={}，joint_rounds={}，hf_mode={:?}，hf_phase={:?}，hf_mixed_phase={}，设计总耗时 {:.0} ms。\n\n", args.seed, args.joint_rounds, args.hf_mode, args.hf_phase, args.hf_mixed_phase, design_ms));
+    if let Some(n) = &mixed_phase_note {
         md.push_str(&format!("> {n}\n\n"));
     }
     md.push_str("## 1. 系统与统一模型\n\n");
     md.push_str("- 4.1.2 拓扑：7 内容输入 / 7 扬声器，索引 0..6 = L, R, SL, SR, TopL, TopR, Sub（输入 i ↔ 扬声器 i）。前 6 只为卫星（带 HF 支路）；Sub 只走 LF，无 HF 校准、无 HF 目标。\n");
-    md.push_str("- 输入 48 kHz；LR4@200 Hz 分频；LF 支路 48k → LR4 LP → 16× 抽取至 3 kHz → **7×7 全 MIMO FIR W_LF**（512 tap/格，含 Sub 行/列与交叉项）→ 16× 插值 → 48k；HF 支路 48k → LR4 HP → 校准 FIR/PEQ W_HF（默认 1536 tap；T403 模式 4096 tap，**仅 6 只卫星**）→ 48k；输出 y = y_LF + y_HF（Sub 的 y_HF = 0）。\n");
+    md.push_str("- 输入 48 kHz；LR4@200 Hz 分频；LF 支路 48k → LR4 LP → 16× 抽取至 3 kHz → **7×7 全 MIMO FIR W_LF**（512 tap/格，含 Sub 行/列与交叉项）→ 16× 插值 → 48k；HF 支路 48k → LR4 HP → 校准 FIR/PEQ W_HF（默认 1536 tap；HF 混合相位模式 4096 tap，**仅 6 只卫星**）→ 48k；输出 y = y_LF + y_HF（Sub 的 y_HF = 0）。\n");
     md.push_str("- 统一复数模型：`H_total,m,i(f) = Σ_s H_m,s(f)·[C_LP(f)·W_LF[s,i](f) + C_HP(f)·W_HF[s,i](f)]`，W_HF 仅卫星对角。卫星目标分摊：`T_LF = T·C_LP/(C_LP+C_HP)`，`T_HF = T·C_HP/(C_LP+C_HP)`，和为 T；Sub 系统目标 `T_sub = T·C_LP`（HF 目标 0，不进入 HF 求解）。LR4 全通相位由两分支滤波器吸收。\n");
     md.push_str("- 联合目标：`J = J_target + μ·J_spatial`；`J_target = J_mag + J_phase`：`J_mag`=全位置功率平均幅度目标误差（目标曲线），`J_phase`=参考位（主听位）复误差（相位/延迟/交越），权重用联合权重（150–250 Hz ×2）；`J_spatial`=跨位置复方差（LF 权重，>300 Hz 为 0）；μ = joint_spatial_weight。正则化 λ 在各分支求解器内。\n");
     md.push_str("- 阶段：0 基线 → 1 LF MIMO（HF 直通）→ 2 HF 校准（稳健多位置目标：功率平均幅度 + 参考位相位，由 T − LF 贡献构造）→ 3 全系统评估 → 4 块坐标下降联合调整（交越优先；线搜索混合）。\n");
@@ -1190,9 +1195,9 @@ fn main() -> Result<()> {
         "sim": truth,
         "config": cfg,
         "target_delay": cfg.target_delay,
-        "joint_options": { "hf_mode": format!("{:?}", args.hf_mode), "hf_phase": format!("{:?}", args.hf_phase), "joint_rounds": args.joint_rounds, "lf_taps": opts.lf_taps, "hf_taps": opts.hf_taps, "hf_t403": args.hf_t403, "hf_t403_multi": args.hf_t403_multi, "hf_t403_multi_align": args.hf_t403_multi_align },
-        "t403_note": t403_note,
-        "t403_metrics": t403_metrics.as_ref().map(|(m, h)| json!({ "system": m, "hf_500_16k": h })),
+        "joint_options": { "hf_mode": format!("{:?}", args.hf_mode), "hf_phase": format!("{:?}", args.hf_phase), "joint_rounds": args.joint_rounds, "lf_taps": opts.lf_taps, "hf_taps": opts.hf_taps, "hf_mixed_phase": args.hf_mixed_phase, "hf_mixed_phase_multi": args.hf_mixed_phase_multi, "hf_mixed_phase_multi_align": args.hf_mixed_phase_multi_align },
+        "mixed_phase_note": mixed_phase_note,
+        "mixed_phase_metrics": mixed_phase_metrics.as_ref().map(|(m, h)| json!({ "system": m, "hf_500_16k": h })),
         "design_ms": design_ms,
         "stages": res.stages,
         "hf_only": hf_only_stage,

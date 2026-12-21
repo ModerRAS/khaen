@@ -49,7 +49,7 @@
 | `crates/designer/src/report.rs` | 4573 | T55 家族独立报告器（数值 oracle），零生产调用方 | 报告产物已不被 calibration/daemon 消费；只有 T55 自注册测试 | 确认设计器家族不再需要独立 oracle（数值对照） | 2026-12-12 |
 
 > `crates/designer/src/corrected.rs` **不在上表**：2026-12-16 用户裁定解除废弃，恢复为在用设计核
-> （`mixed_phase::design_mixed_phase` 直接调用；2026-12-17 起 dualrate-cal 的 `t403_hf` 可选 HF 支路也经 `design_mixed_phase` 接入 corrected，默认 HF 仍用自身 `hf_cal`）；
+> （`mixed_phase::design_mixed_phase` 直接调用；2026-12-17 起 dualrate-cal 的 `hf_mixed_phase` 可选 HF 支路也经 `design_mixed_phase` 接入 corrected，默认 HF 仍用自身 `hf_cal`）；
 > 原因、现状、验证与边界见 §8。
 >
 > `crates/rt-check/` **不在上表**：2026-12-12（T321）已接入 CI，废弃解除；
@@ -164,7 +164,7 @@ cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-aud
 > 决定：用户 2026-12-16 裁定——`corrected` 当年（0.2.12）被标 OBSOLETE 只是「看着没人用就这么标了」，
 > 不是「不应再用」；要求去掉 OBSOLETE 并把模块完善到可用。T403（`khaen_designer::mixed_phase::design_mixed_phase`）
 > 已直接把它作为生产设计核使用；它是可复用的显式幅相 FIR 设计核（T37 当时 dualrate-cal 的 HF 设计仍用自身
-> `hf_cal`，该轮未接入 corrected；2026-12-17 已由 `t403_hf` 可选接入，见 §8.5）。
+> `hf_cal`，该轮未接入 corrected；2026-12-17 已由 `hf_mixed_phase` 可选接入，见 §8.5）。
 > **其余 7 个 designer 废弃模块与 `aoip-aes67` 的 5 个废弃模块均未动。**
 
 ### 8.1 为什么解除（原废弃理由与事实变化）
@@ -181,7 +181,7 @@ cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-aud
   控制面 inspect/readback 验收，真实 7 通道 T403 系数离线过 plan v4 准入与图）。此外 dualrate-cal 已于
   `0073de9`（2026-12-16）按真实 4.1.2 重做求解器与 ABI v3 导出；**T37 记录时（2026-12-16）** dualrate-cal 的
   `Cargo.toml` 仍不依赖 `khaen-designer`，HF 支路 FIR/PEQ 仍由自有 `src/hf_cal.rs`（CGLS）设计，
-  未接入 `corrected`/`t403`。**2026-12-17 已接入**：`t403_hf` 作为可选实验 HF 支路（`--hf-t403`，默认关），
+  未接入 `corrected`/`t403`。**2026-12-17 已接入**：`hf_mixed_phase` 作为可选实验 HF 支路（`--hf-mixed-phase`，默认关），
   默认仍联合 `hf_cal`，见 §8.5。
 - 所以原删除条件不成立：不是「不需要显式复数目标参考实现」，而是正要把它生产化。按 D-029「不预判删码，
   标状态可逆」恢复为在用模块，而不是继续留在废弃表。
@@ -198,7 +198,7 @@ cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-aud
   `OBSOLETE`/`不要在这里继续开发`/`删除条件` 字样（grep 复验见 §8.3）。数值路径未改。
 - `crates/designer/src/t403.rs`：头部把「corrected（OBSOLETE 参考实现）」「尚未接入生产计划/ABI v4」
   更新为：corrected 已解除废弃并作为设计核在用、`design_mixed_phase` 为当前唯一已编译直接调用方、T403 设计核
-  已接入 plan v4 `post_fir`（T403b 提交）；dualrate-cal 当时未接入（仍用自身 `hf_cal`；2026-12-17 起已由 `t403_hf` 接入，见 §8.5）；语义说明保留。
+  已接入 plan v4 `post_fir`（T403b 提交）；dualrate-cal 当时未接入（仍用自身 `hf_cal`；2026-12-17 起已由 `hf_mixed_phase` 接入，见 §8.5）；语义说明保留。
 - `crates/designer/src/corrected.rs`（`design`/`design_strict`/`CorrectedSpec::corrected` 文档）：
   给 `design` 补完整文档与可运行 doctest（显式幅相目标 → T11 `import_json_bytes` → `design`/
   `design_strict`/`verify`），写明输入须显式相位、未达门 `design` 仍 `Ok` 而 `design_strict` fail-closed。
@@ -244,18 +244,18 @@ cargo run -q -p khaen-rt-check -- drop-audit --root crates/core  # PASS drop-aud
   引用 `linear` 的 5 个测量项（§3），其余 7 个被标模块的自注册测试也在同一 crate；外部消费者若使用那 7 个
   模块仍会收到 deprecation warning（`corrected` 不会再产生）。
 - 截至 2026-12-16 本次 T37 任务时，dualrate-cal 的接入（加 `khaen-designer` 依赖、HF 支路设计改走 `corrected`/`t403`）尚未发生：
-  当时 dualrate-cal 仍用自身 `hf_cal`（`0073de9`）。**2026-12-17 已接入**（`t403_hf` 可选 HF 支路，默认关；见 §8.5）。
+  当时 dualrate-cal 仍用自身 `hf_cal`（`0073de9`）。**2026-12-17 已接入**（`hf_mixed_phase` 可选 HF 支路，默认关；见 §8.5）。
   本任务（T37）未改 dualrate-cal 任何文件、未改 Cargo.toml/Cargo.lock。
 
 
 ### 8.5 后续更新（2026-12-17）：dualrate-cal 已接入 corrected/T403，作为可选实验 HF 支路
 
-- `crates/dualrate-cal/Cargo.toml` 已加 `khaen-designer = { path = "../designer" }`；新增 `src/t403_hf.rs`：
+- `crates/dualrate-cal/Cargo.toml` 已加 `khaen-designer = { path = "../designer" }`；新增 `src/hf_mixed_phase.rs`：
   用 `khaen_designer::mixed_phase::design_mixed_phase` 设计 HF 支路 `W_HF`（输入为分频后 `C_HP·H` 的支路响应），输出直接进
   `HfSolution.fir`（即 ABI v3 plan 的 HF lane fold FIR）；**不产生 `post_fir`、不要求 ABI v4**。
-- `crates/dualrate-cal/examples/dualrate_demo.rs` 新增 `--hf-t403` 及实验选项（`--hf-t403-profile low|standard|high`、
-  `--hf-t403-robust`、`--hf-t403-multi`/`--hf-t403-multi-align`、`--hf-t403-band-lo`、`--hf-t403-low-cap-db`、
-  `--hf-t403-phase zero|budget|minphase`、`--hf-t403-budget-frac`/`-lo`）；**默认关**，默认 HF 仍为联合校准 `hf_cal`。
+- `crates/dualrate-cal/examples/dualrate_demo.rs` 新增 `--hf-mixed-phase` 及实验选项（`--hf-mixed-phase-profile low|standard|high`、
+  `--hf-mixed-phase-robust`、`--hf-mixed-phase-multi`/`--hf-mixed-phase-multi-align`、`--hf-mixed-phase-band-lo`、`--hf-mixed-phase-low-cap-db`、
+  `--hf-mixed-phase-policy zero|budget|minphase`、`--hf-mixed-phase-budget-frac`/`-lo`）；**默认关**，默认 HF 仍为联合校准 `hf_cal`。
 - 相关提交：`43c8ec1`（demo 可选 HF 支路）、`39fba7a`/`2b19dac`（三档/真实 IR）、`4ec0362`/`7efec43`（boost/诊断）、
   `664656e`（多位置稳健目标）、`d2903af`/`d984d28`（budget/minphase 诊断）等；详见
   `HANDOFF/20261216-khaen-t403-branch-fir/`、`HANDOFF/20261217-khaen-t403-robust-target/`。

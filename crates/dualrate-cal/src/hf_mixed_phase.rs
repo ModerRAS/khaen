@@ -1,7 +1,7 @@
-//! T403 混合相位设计核 → `dualrate-cal` 的 HF 支路 `W_HF`。
+//! HF 混合相位设计核 → `dualrate-cal` 的 HF 支路 `W_HF`。
 //!
 //! 用户 2026-12-16 裁定：不做分频合并后的 per-lane FIR；LR4 分频后 LF/HF 两条支路
-//! 各自 FIR 再相加。因此 T403 的输入不是全带测量 IR，而是**分频后的 HF 支路响应**
+//! 各自 FIR 再相加。因此混合相位设计核的输入不是全带测量 IR，而是**分频后的 HF 支路响应**
 //! `C_HP(f)·H[p][s](f)`。本模块把该支路频响逆 FFT 回 IR，交给 `khaen_designer::mixed_phase`
 //! 设计因果混合相位 FIR，产出可直接放进 `HfSolution.fir`（即 ABI v3 plan 的 HF lane
 //! fold FIR）的系数；不产生 `post_fir`，不要求 ABI v4。
@@ -10,7 +10,7 @@
 //! 时用全位置平均幅度 + 参考位置相位（多座位折中，不是逐位置最优）。目标默认
 //! 500 Hz–20 kHz 平直，低频交给 LF/BC/PEQ。
 //!
-//! **档位语义（D-61）**：`T403QualityProfile` 只表示 HF 支路的抽头数/质量，不是系统延迟档；
+//! **档位语义（D-61）**：`HfMixedPhaseProfile` 只表示 HF 支路的抽头数/质量，不是系统延迟档；
 //! 分频支路架构没有每 lane 独立 FIR 延迟，系统延迟由 `target_delay_samples` + LF 重采样器/W_LF 决定。
 
 use anyhow::{bail, Context, Result};
@@ -21,13 +21,15 @@ use crate::model::{
     eval_lf_filters, DualRateConfig, HfMode, HfSolution, LfSolution, PhaseMode, PlantSet,
     TargetCurve,
 };
-use khaen_designer::mixed_phase::{design_mixed_phase, find_peak, MixedPhaseDesign, MixedPhaseSpec, TargetPoint};
+use khaen_designer::mixed_phase::{
+    design_mixed_phase, find_peak, MixedPhaseDesign, MixedPhaseSpec, TargetPoint,
+};
 
 pub use khaen_designer::mixed_phase::PhasePolicy;
 
-/// T403 HF 支路质量档（低/标准/高；只改变 500 Hz–20 kHz FIR 抽头数，不是系统延迟）。
+/// HF 混合相位支路质量档（低/标准/高；只改变 500 Hz–20 kHz FIR 抽头数，不是系统延迟）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum T403QualityProfile {
+pub enum HfMixedPhaseProfile {
     /// 1024 taps：最低成本，只适合容许多 lane 回退的场景。
     Low,
     /// 2048 taps：中等成本（真实单点 500–20k 约 4/6 过门）。
@@ -36,7 +38,7 @@ pub enum T403QualityProfile {
     High,
 }
 
-impl T403QualityProfile {
+impl HfMixedPhaseProfile {
     /// 档位标签（用于报告/CLI）。
     pub fn label(self) -> &'static str {
         match self {
@@ -46,7 +48,7 @@ impl T403QualityProfile {
         }
     }
 
-    /// 该档的 T403 设计参数（500 Hz–20 kHz 平直目标、零相位）；
+    /// 该档的混合相位设计参数（500 Hz–20 kHz 平直目标、零相位）；
     /// `delay_samples` 只在没有 `target_delay_samples` 的独立支路实验里直接使用。
     pub fn spec(self) -> MixedPhaseSpec {
         let mut spec = match self {
@@ -57,20 +59,20 @@ impl T403QualityProfile {
         // HF 支路默认 +18/−18 dB 的幅度上限：与联合 HF 求解器的 18 dB 增益上限对齐。
         // 真实 IR 扫描表明，旧的 +6/−12 dB 会把“校正目标拟合”做得很漂亮，却让最终
         // 预测残差最大到 6.7 dB（例如 ch0 的深谷无法提升）；放到 +18 dB 后高档预测
-        // 最大幅度误差降到 0.58 dB 以内。>+12 dB 由 t403 显式 allow_boost 放开。
+        // 最大幅度误差降到 0.58 dB 以内。>+12 dB 由混合相位设计核显式 allow_boost 放开。
         spec.boost_db = 18.0;
         spec.cut_db = 18.0;
         spec
     }
 }
 
-/// T403 → HF 支路的设计选项。
+/// HF 混合相位设计核 → HF 支路的设计选项。
 #[derive(Clone, Debug)]
-pub struct T403HfOptions {
-    /// T403 设计参数（taps / 校正带 / 延迟 / 相位策略 / 质量门）。
+pub struct HfMixedPhaseOptions {
+    /// 混合相位设计参数（taps / 校正带 / 延迟 / 相位策略 / 质量门）。
     pub spec: MixedPhaseSpec,
     /// 若给出：把 `spec.delay_samples` 解释为**系统目标延迟**，逐卫星按
-    /// `目标延迟 − 该卫星 HF 支路 IR 峰` 计算 T403 的 D（设计核会先对齐 IR 峰）。
+    /// `目标延迟 − 该卫星 HF 支路 IR 峰` 计算混合相位设计核的 D（设计核会先对齐 IR 峰）。
     /// 不给出时按 `spec.delay_samples` 原样（独立 HF 支路实验）。
     pub target_delay_samples: Option<u32>,
     /// 使用哪个测量位置的 HF 支路响应（0..P；默认 0）作为设计输入。
@@ -87,14 +89,14 @@ pub struct T403HfOptions {
     /// 长度必须等于 `n_hf_speakers`。空表示所有卫星共用 `target`。
     pub lane_targets: Vec<Vec<TargetPoint>>,
     /// 可选：逐卫星绝对幅度缩放（`robust_hf_target_points` 返回的 |W_t(1 kHz)|）。
-    /// T403 内部把目标在 1 kHz 归零；给定缩放后，实际 |W_HF| 回到目标绝对值。
-    /// 空表示按 T403 原始相对口径（1 kHz 增益 0 dB，即不缩放）。
+    /// 混合相位设计核内部把目标在 1 kHz 归零；给定缩放后，实际 |W_HF| 回到目标绝对值。
+    /// 空表示按混合相位设计核原始相对口径（1 kHz 增益 0 dB，即不缩放）。
     pub lane_scales: Vec<f64>,
 }
 
-impl T403HfOptions {
+impl HfMixedPhaseOptions {
     /// 按质量档构造选项（保留默认目标/多位置开关）。
-    pub fn for_profile(profile: T403QualityProfile) -> Self {
+    pub fn for_profile(profile: HfMixedPhaseProfile) -> Self {
         Self {
             spec: profile.spec(),
             ..Self::default()
@@ -108,7 +110,7 @@ impl T403HfOptions {
 /// - 各位置理想 HF 滤波器 `W_ideal_p = (T_full − LF_contrib_p,s) / (C_HP·H_p,s)`；
 /// - 幅度目标 `|W_t| = sqrt(Σ wp·|W_ideal_p|² / Σ wp)`，上限 `cap_db`；
 /// - 参考位输出目标 `|a_ref·W_t|`，按 1 kHz 归零并夹到 ±`cap_db`；
-/// - 返回 `band_hz` 内的 `TargetPoint`（升序）。相位由 T403 的 Zero 策略统一为线性相位，
+/// - 返回 `band_hz` 内的 `TargetPoint`（升序）。相位由混合相位设计核的 Zero 策略统一为线性相位，
 ///   这里只提供幅度目标，因此它和联合 HF 的“参考位相位 + 功率平均幅度”目标同向。
 ///
 /// 必须传入最终 LF 解 `lf`：HF 分支要补的是 `T_full − C_LP·H·W_LF`，不是裸目标 `T_full`。
@@ -213,7 +215,7 @@ pub fn robust_hf_target_points(
         }
         let ref_db = raw_db[k1k];
         if !(ref_db.is_finite() && wt_1k.is_finite() && wt_1k > 0.0) {
-            bail!("T403 robust target lane {s}: 1 kHz 参考目标无效");
+            bail!("HF 混合相位 robust target lane {s}: 1 kHz 参考目标无效");
         }
         all_scales.push(wt_1k);
         let mut lane_points = Vec::with_capacity(band.len());
@@ -227,17 +229,17 @@ pub fn robust_hf_target_points(
             ));
         }
         if lane_points.len() < 2 {
-            bail!("T403 robust target lane {s}: 带内有效点不足 2 个");
+            bail!("HF 混合相位 robust target lane {s}: 带内有效点不足 2 个");
         }
         all_points.push(lane_points);
     }
     Ok((all_points, all_scales))
 }
 
-impl Default for T403HfOptions {
+impl Default for HfMixedPhaseOptions {
     fn default() -> Self {
         Self {
-            spec: T403QualityProfile::High.spec(),
+            spec: HfMixedPhaseProfile::High.spec(),
             target_delay_samples: None,
             position: 0,
             average_positions: false,
@@ -252,31 +254,31 @@ impl Default for T403HfOptions {
     }
 }
 
-/// 单只卫星的 HF 支路 T403 设计结果。
+/// 单只卫星的 HF 混合相位支路设计结果。
 #[derive(Clone, Debug)]
-pub struct T403HfLane {
+pub struct HfMixedPhaseLane {
     /// 卫星/内容输入下标（0..n_hf_speakers）。
     pub speaker: usize,
-    /// T403 完整设计结果（系数、质量门、预测、前振铃统计）。
+    /// 混合相位完整设计结果（系数、质量门、预测、前振铃统计）。
     pub design: MixedPhaseDesign,
 }
 
-/// 整条 HF 支路的 T403 设计结果。
+/// 整条 HF 混合相位支路的设计结果。
 #[derive(Clone, Debug)]
-pub struct T403HfResult {
+pub struct HfMixedPhaseResult {
     /// 可直接交给 `build_plan` / `build_filter_package` 的 HF 解（Fir/Mixed）。
     pub solution: HfSolution,
     /// 逐卫星设计明细（顺序 = speaker 0..n_hf）。
-    pub lanes: Vec<T403HfLane>,
+    pub lanes: Vec<HfMixedPhaseLane>,
 }
 
 /// 按 4.1.2 HF 支路设计 `W_HF[0..n_hf]`。不读取/修改任何设备状态。
-pub fn design_t403_hf(
+pub fn design_hf_mixed_phase(
     plants: &PlantSet,
     cfg: &DualRateConfig,
     xover: &Crossover,
-    opts: &T403HfOptions,
-) -> Result<T403HfResult> {
+    opts: &HfMixedPhaseOptions,
+) -> Result<HfMixedPhaseResult> {
     plants.validate(cfg)?;
     let n_hf = plants.n_hf_speakers;
     if n_hf == 0 || n_hf > plants.n_speakers {
@@ -376,19 +378,21 @@ pub fn design_t403_hf(
         let mut lane_spec = opts.spec.clone();
         if let Some(total) = opts.target_delay_samples {
             lane_spec.delay_samples = total.checked_sub(peak as u32).ok_or_else(|| {
-                anyhow::anyhow!("T403 HF lane {s}: 目标延迟 {total} < 支路峰 {peak}，无法用 D 对齐")
+                anyhow::anyhow!(
+                    "HF 混合相位 lane {s}: 目标延迟 {total} < 支路峰 {peak}，无法用 D 对齐"
+                )
             })?;
         }
         let target = opts.lane_targets.get(s).unwrap_or(&opts.target);
         let mut design = design_mixed_phase(&ir, peak, target, &lane_spec).with_context(|| {
             format!(
-                "T403 HF lane {s} (position {}) design failed",
+                "HF 混合相位 lane {s} (position {}) design failed",
                 opts.position
             )
         })?;
         if design.coeffs.len() != lane_spec.taps {
             bail!(
-                "T403 HF lane {s} returned {} taps, expected {}",
+                "HF 混合相位 lane {s} returned {} taps, expected {}",
                 design.coeffs.len(),
                 lane_spec.taps
             );
@@ -403,15 +407,15 @@ pub fn design_t403_hf(
         }
         if design.ringing.peak_index < lane_spec.delay_samples as usize {
             bail!(
-                "T403 HF lane {s} peak {} is earlier than declared D={}",
+                "HF 混合相位 lane {s} peak {} is earlier than declared D={}",
                 design.ringing.peak_index,
                 lane_spec.delay_samples
             );
         }
         fir.push(design.coeffs.clone());
-        lanes.push(T403HfLane { speaker: s, design });
+        lanes.push(HfMixedPhaseLane { speaker: s, design });
     }
-    Ok(T403HfResult {
+    Ok(HfMixedPhaseResult {
         solution: HfSolution {
             mode: HfMode::Fir,
             phase: match opts.spec.phase_policy {
@@ -431,8 +435,8 @@ mod tests {
     use crate::sim::{synthetic_plants, SimSpec};
 
     #[test]
-    fn t403_hf_options_default_is_500_to_20k_20ms_4096() {
-        let o = T403HfOptions::default();
+    fn hf_mixed_phase_options_default_is_500_to_20k_20ms_4096() {
+        let o = HfMixedPhaseOptions::default();
         assert_eq!(o.spec.taps, 4096);
         assert_eq!(o.spec.band_hz, [500.0, 20_000.0]);
         assert_eq!(o.spec.delay_samples, 960);
@@ -441,9 +445,9 @@ mod tests {
     #[test]
     fn latency_profiles_are_5_10_20_ms_and_500_to_20k() {
         for (profile, taps, delay) in [
-            (T403QualityProfile::Low, 1024, 240),
-            (T403QualityProfile::Standard, 2048, 480),
-            (T403QualityProfile::High, 4096, 960),
+            (HfMixedPhaseProfile::Low, 1024, 240),
+            (HfMixedPhaseProfile::Standard, 2048, 480),
+            (HfMixedPhaseProfile::High, 4096, 960),
         ] {
             let spec = profile.spec();
             assert_eq!(spec.taps, taps, "{}", profile.label());
@@ -465,12 +469,12 @@ mod tests {
         let cfg = DualRateConfig::default();
         let (mut plants, _) = synthetic_plants(&cfg, &SimSpec::default()).unwrap();
         let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
-        let mut o = T403HfOptions::default();
+        let mut o = HfMixedPhaseOptions::default();
         o.position = plants.n_positions();
-        assert!(design_t403_hf(&plants, &cfg, &xover, &o).is_err());
+        assert!(design_hf_mixed_phase(&plants, &cfg, &xover, &o).is_err());
         plants.n_hf_speakers = 0;
         o.position = 0;
-        assert!(design_t403_hf(&plants, &cfg, &xover, &o).is_err());
+        assert!(design_hf_mixed_phase(&plants, &cfg, &xover, &o).is_err());
     }
 
     #[test]
@@ -544,22 +548,22 @@ mod tests {
             plants.positions[p] = first.clone();
         }
         let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
-        let single = T403HfOptions {
+        let single = HfMixedPhaseOptions {
             spec: MixedPhaseSpec::new(512, [500.0, 8_000.0], 120),
-            ..T403HfOptions::default()
+            ..HfMixedPhaseOptions::default()
         };
-        let multi = T403HfOptions {
+        let multi = HfMixedPhaseOptions {
             average_positions: true,
             ..single.clone()
         };
-        let aligned = T403HfOptions {
+        let aligned = HfMixedPhaseOptions {
             average_positions: true,
             align_positions: true,
             ..single.clone()
         };
-        let a = design_t403_hf(&plants, &cfg, &xover, &single).unwrap();
-        let b = design_t403_hf(&plants, &cfg, &xover, &multi).unwrap();
-        let c = design_t403_hf(&plants, &cfg, &xover, &aligned).unwrap();
+        let a = design_hf_mixed_phase(&plants, &cfg, &xover, &single).unwrap();
+        let b = design_hf_mixed_phase(&plants, &cfg, &xover, &multi).unwrap();
+        let c = design_hf_mixed_phase(&plants, &cfg, &xover, &aligned).unwrap();
         assert_eq!(a.solution.fir.len(), 1);
         assert_eq!(b.solution.fir.len(), 1);
         assert_eq!(c.solution.fir.len(), 1);
