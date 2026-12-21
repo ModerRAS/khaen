@@ -68,6 +68,8 @@ struct Args {
     hf_other_stages_delay_ms: Option<f64>,
     hf_budget_taps: Vec<usize>,
     hf_budget_pre_ringing_threshold_db: f64,
+    hf_budget_delay_fractions: Vec<f64>,
+    hf_budget_phase_fractions: Vec<f64>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -97,6 +99,8 @@ fn parse_args() -> Result<Args> {
         hf_other_stages_delay_ms: None,
         hf_budget_taps: Vec::new(),
         hf_budget_pre_ringing_threshold_db: -40.0,
+        hf_budget_delay_fractions: Vec::new(),
+        hf_budget_phase_fractions: Vec::new(),
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -263,6 +267,44 @@ fn parse_args() -> Result<Args> {
                     bail!("--hf-budget-pre-ringing-threshold-db 必须有限且 < 0 dB");
                 }
                 a.hf_budget_pre_ringing_threshold_db = v;
+            }
+            "--hf-budget-delay-fractions" => {
+                a.hf_mixed_phase = true;
+                let raw = next(&mut i)?;
+                let mut values = Vec::new();
+                for part in raw.split(',') {
+                    let v: f64 = part
+                        .trim()
+                        .parse()
+                        .context("--hf-budget-delay-fractions 需逗号分隔 (0,1] 小数")?;
+                    if !(v.is_finite() && v > 0.0 && v <= 1.0) {
+                        bail!("--hf-budget-delay-fractions 每项必须在 (0,1]");
+                    }
+                    values.push(v);
+                }
+                if values.is_empty() {
+                    bail!("--hf-budget-delay-fractions 至少一个候选");
+                }
+                a.hf_budget_delay_fractions = values;
+            }
+            "--hf-budget-phase-fractions" => {
+                a.hf_mixed_phase = true;
+                let raw = next(&mut i)?;
+                let mut values = Vec::new();
+                for part in raw.split(',') {
+                    let v: f64 = part
+                        .trim()
+                        .parse()
+                        .context("--hf-budget-phase-fractions 需逗号分隔 (0,1] 小数")?;
+                    if !(v.is_finite() && v > 0.0 && v <= 1.0) {
+                        bail!("--hf-budget-phase-fractions 每项必须在 (0,1]");
+                    }
+                    values.push(v);
+                }
+                if values.is_empty() {
+                    bail!("--hf-budget-phase-fractions 至少一个候选");
+                }
+                a.hf_budget_phase_fractions = values;
             }
             "-h" | "--help" => {
                 println!("用法: dualrate_demo [--out 目录] [--seed N] [--joint-rounds N] [--hf-mode fir|peq] [--hf-phase mixed|linear|minphase] [--no-phase-compare] [--plan|--no-plan] [--in-channels N] [--fold-src 0,1,2,3,4,5,6] [--block-size N] [--hf-mixed-phase] [--hf-mixed-phase-profile low|standard|high] [--hf-mixed-phase-multi] [--hf-mixed-phase-multi-align] [--hf-mixed-phase-robust] [--hf-mixed-phase-band-lo Hz] [--hf-mixed-phase-low-cap-db dB] [--hf-mixed-phase-policy zero|budget|minphase] [--hf-mixed-phase-budget-frac F] [--hf-mixed-phase-budget-frac-lo F]");
@@ -432,6 +474,12 @@ fn budget_mode_from_args(args: &Args) -> Result<Option<HfMixedPhaseBudgetMode>> 
     let mut mode = HfMixedPhaseBudgetMode::new(total, Some(other));
     if !args.hf_budget_taps.is_empty() {
         mode.taps_candidates = args.hf_budget_taps.clone();
+    }
+    if !args.hf_budget_delay_fractions.is_empty() {
+        mode.delay_fractions = args.hf_budget_delay_fractions.clone();
+    }
+    if !args.hf_budget_phase_fractions.is_empty() {
+        mode.phase_budget_fractions = args.hf_budget_phase_fractions.clone();
     }
     mode.pre_ringing_threshold_db = args.hf_budget_pre_ringing_threshold_db;
     Ok(Some(mode))

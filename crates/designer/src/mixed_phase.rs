@@ -36,7 +36,7 @@ use std::fmt;
 
 use crate::corrected::{design, min_phase_from_magnitude_table, CorrectedSpec};
 use crate::report::fft_in_place;
-use crate::targets::{import_json_bytes, ImportOptions};
+use crate::targets::{import_json_bytes, ImportOptions, BOOST_HARD_LIMIT_DB, REFERENCE_FREQ_HZ};
 
 /// T403 原型固定 48 kHz。
 pub const FS_48K: f64 = 48_000.0;
@@ -744,6 +744,30 @@ fn build_internal(
             base_phase[i]
         };
     }
+    // 目标导入按相对 1 kHz 的幅度定义 boost 硬上限（§6.5），而上面的 m_blend 是绝对钳位。
+    // 当平滑后的 |H(1k)| 略小于 1 时，绝对钳位会产生极小的相对越界（如 18.00984 dB），
+    // 被自身的导入硬上限拒绝。这里以网格在 1 kHz 的线性插值与绝对目标一致地再钳位一次，
+    // 只影响本会越界的最高峰（不改变 spec.boost_db 上限，也不放宽导入校验）。
+    let raw_mag_db: Vec<f64> = m_blend_grid
+        .iter()
+        .map(|&m| 20.0 * m.max(1e-30).log10())
+        .collect();
+    let ref_l = REFERENCE_FREQ_HZ.log10();
+    let mut ref_db = *raw_mag_db.last().unwrap_or(&0.0);
+    for w in 0..grid.len().saturating_sub(1) {
+        let l0 = grid[w].log10();
+        let l1 = grid[w + 1].log10();
+        if ref_l <= l1 {
+            let t = if l1 > l0 {
+                (ref_l - l0) / (l1 - l0)
+            } else {
+                0.0
+            };
+            ref_db = raw_mag_db[w] + (raw_mag_db[w + 1] - raw_mag_db[w]) * t;
+            break;
+        }
+    }
+    let relative_ceiling_db = ref_db + BOOST_HARD_LIMIT_DB - 1e-6;
     let mut points = String::from("[");
     for (i, &f) in grid.iter().enumerate() {
         // delay_removed 目标：phase_ex 是 FIR 扣掉线性延迟 ωD 后的剩余相位；带外相位为带边常值。
@@ -751,7 +775,7 @@ fn build_internal(
         let m_blend = m_blend_grid[i];
         let (sr, cr) = phase_ex.sin_cos();
         let (er, ei) = (m_blend * cr, m_blend * sr);
-        let mag_db = 20.0 * (er * er + ei * ei).sqrt().max(1e-30).log10();
+        let mag_db = raw_mag_db[i].min(relative_ceiling_db);
         let phase_deg = wrap180(ei.atan2(er).to_degrees());
         if i > 0 {
             points.push(',');
@@ -1015,5 +1039,40 @@ mod tests {
         assert!(b.clamped_points > 0, "应有限幅段: {b:?}");
         assert!(b.min_fir_gd_samples > 0.0, "FIR 最小 GD 应 >0: {b:?}");
         assert!(d.predicted.points > 0);
+    }
+    #[test]
+    fn budget_target_boost_ceiling_is_clamped_relative_to_interpolated_1khz_reference() {
+        // 8 样本移动平均 IR 在高频远端形成超过 +18 dB 的深谷，混合目标会触及硬上限。
+        // 绝对钳位后按 1 kHz 插值参考再限一次，避免旧缺陷约 18.01 dB 被导入器以 E_TGT_BOOST 拒绝。
+        let mut ir = vec![0.0f64; 2048];
+        for tap in &mut ir[300..308] {
+            *tap = 1.0 / 8.0;
+        }
+        let mut spec =
+            MixedPhaseSpec::new(2048, [20.0, 20_000.0], 480).with_budget(0.75, Some(0.75));
+        spec.boost_db = 18.0;
+        spec.cut_db = 18.0;
+        let json = build_target_json(&ir, 300, &flat_target(), &spec).expect("budget target build");
+        let mut max_mag = f64::NEG_INFINITY;
+        for seg in json.split("\"mag_db\":").skip(1) {
+            let num = seg
+                .split([',', '}'])
+                .next()
+                .unwrap()
+                .parse::<f64>()
+                .unwrap();
+            max_mag = max_mag.max(num);
+        }
+        assert!(
+            max_mag >= 17.99,
+            "夹具应触及 boost 上限，实际 max_mag_db={max_mag}"
+        );
+        assert!(
+            max_mag <= 18.0 + 2e-6,
+            "相对 1 kHz 参考的 boost 不得超过 18 dB，实际 {max_mag}"
+        );
+        let built =
+            build_internal(&ir, 300, &flat_target(), &spec).expect("clamped target must build");
+        assert!(built.target_json.contains("\"target_delay_samples\":480"));
     }
 }

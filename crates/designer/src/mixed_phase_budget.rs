@@ -441,12 +441,13 @@ pub fn design_with_common_delay_budget(
                 all_lanes_designed = false;
                 break;
             }
-            let mut lane_error: Option<MixedPhaseError> = None;
+            let mut any_taps_for_lane = false;
             let mut best: Option<CommonDelayLaneCandidate> = None;
             for &taps in &request.taps_candidates {
                 if fir_delay >= taps {
                     continue;
                 }
+                any_taps_for_lane = true;
                 for &phase_fraction in &request.phase_budget_fractions {
                     let mut spec = MixedPhaseSpec::new(taps, request.band_hz, fir_delay as u32)
                         .with_budget(phase_fraction, Some(phase_fraction));
@@ -500,8 +501,7 @@ pub fn design_with_common_delay_budget(
                             }
                         }
                         Err(err) => {
-                            last_error = Some(err.clone());
-                            lane_error = Some(err);
+                            last_error = Some(err);
                         }
                     }
                 }
@@ -509,9 +509,13 @@ pub fn design_with_common_delay_budget(
             match best {
                 Some(c) => lane_results.push(c),
                 None => {
-                    let why = match &lane_error {
-                        Some(err) => format!("所有 taps/相位候选设计失败，最后错误：{err}"),
-                        None => "没有 taps 候选 > FIR D".to_string(),
+                    let why = if any_taps_for_lane {
+                        match &last_error {
+                            Some(err) => format!("所有 taps/相位候选设计失败，最后错误：{err}"),
+                            None => "所有 taps/相位候选设计失败但无错误记录".to_string(),
+                        }
+                    } else {
+                        "没有 taps 候选 > FIR D".to_string()
                     };
                     attempt_log.push(format!(
                         "D_sys={system_delay} lane{lane_index} FIR D={fir_delay}: {why}"
