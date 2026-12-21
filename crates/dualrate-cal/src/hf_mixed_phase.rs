@@ -26,8 +26,9 @@ use khaen_designer::mixed_phase::{
 };
 
 use khaen_designer::mixed_phase_budget::{
-    design_with_common_delay_budget, BudgetMixedPhaseRequest, ChannelRole, CommonDelayLaneInput,
-    CommonDelaySolution,
+    design_with_common_delay_and_support_fallback, design_with_common_delay_budget,
+    BudgetMixedPhaseRequest, ChannelRole, CommonDelayLaneInput, CommonDelaySolution,
+    SupportFallbackSolution,
 };
 
 pub use khaen_designer::mixed_phase::PhasePolicy;
@@ -282,6 +283,10 @@ pub struct HfMixedPhaseBudgetMode {
     /// 可选覆盖 HF 支路校正频带（Hz）；`None`（默认）沿用 `HfMixedPhaseOptions.spec.band_hz`，
     /// 避免预算模式与固定/CLI 配置各自持有固定起点的第二份真值。
     pub band_hz: Option<[f64; 2]>,
+    /// 实验 opt-in：这些 HF lane 作为**可选支援**（角色强制 Support）；若共同 D 下没有
+    /// 可行设计则退出支援，其 HF FIR 输出全零，其他必需 lane 继续设计。空（默认）= 不退让。
+    /// 注意：本层不做增益/声压压力重分配，也不是生产默认。
+    pub withdrawable_support_lanes: Vec<usize>,
 }
 
 impl HfMixedPhaseBudgetMode {
@@ -295,6 +300,7 @@ impl HfMixedPhaseBudgetMode {
             pre_ringing_threshold_db: -40.0,
             role: ChannelRole::Main,
             band_hz: None,
+            withdrawable_support_lanes: Vec::new(),
         }
     }
 }
@@ -315,8 +321,10 @@ pub struct HfMixedPhaseResult {
     pub solution: HfSolution,
     /// 逐卫星设计明细（顺序 = speaker 0..n_hf）。
     pub lanes: Vec<HfMixedPhaseLane>,
-    /// 预算模式下的共同 D 候选/所选/可行性明细；固定模式为 None。
+    /// 预算模式下的共同 D 候选/所选/可行性明细；固定模式或启用支援退出模式为 None。
     pub budget: Option<CommonDelaySolution>,
+    /// opt-in 支援退出模式下的逐候选/退出原因/保留支援统计；未启用为 None。
+    pub support_fallback: Option<SupportFallbackSolution>,
 }
 
 /// 按 4.1.2 HF 支路设计 `W_HF[0..n_hf]`。不读取/修改任何设备状态。
@@ -456,6 +464,22 @@ pub fn design_hf_mixed_phase(
         request.cut_db = opts.spec.cut_db;
         request.smooth_oct = opts.spec.smooth_oct;
         request.eval_smooth_oct = opts.spec.eval_smooth_oct;
+        let withdrawable = &budget.withdrawable_support_lanes;
+        if !withdrawable.is_empty() {
+            if budget.role == ChannelRole::Support {
+                bail!("HF 预算支援退出模式：必需 lane 的 role 不能是 Support（须为 Main/Sub），可选 Support 请列在 withdrawable_support_lanes");
+            }
+            let mut seen = vec![false; n_hf];
+            for &s in withdrawable {
+                if s >= n_hf {
+                    bail!("HF 预算支援退出模式：withdrawable_support_lanes 含越界 lane {s}（n_hf={n_hf}）");
+                }
+                if seen[s] {
+                    bail!("HF 预算支援退出模式：withdrawable_support_lanes 重复 lane {s}");
+                }
+                seen[s] = true;
+            }
+        }
         let lane_inputs: Vec<CommonDelayLaneInput<'_>> = branch_irs
             .iter()
             .enumerate()
@@ -463,9 +487,103 @@ pub fn design_hf_mixed_phase(
                 ir,
                 peak: *peak,
                 target: opts.lane_targets.get(s).unwrap_or(&opts.target),
-                role: budget.role,
+                role: if withdrawable.contains(&s) {
+                    ChannelRole::Support
+                } else {
+                    budget.role
+                },
             })
             .collect();
+        if !withdrawable.is_empty() {
+            let fallback = design_with_common_delay_and_support_fallback(&lane_inputs, &request)
+                .with_context(|| {
+                    format!(
+                        "HF 预算支援退出模式 lane 数 {}，总预算 {:.3} ms，其他阶段 {:.3} ms",
+                        n_hf, budget.total_delay_ms, other
+                    )
+                })?;
+            if !fallback.feasible {
+                let reasons: Vec<String> = fallback
+                    .selected
+                    .lanes
+                    .iter()
+                    .map(|l| {
+                        format!(
+                            "lane{} role={:?} taps={} D_fir={} accepted={} passed={} pre_pass={} feasible={} score={:.4}",
+                            l.lane,
+                            lane_inputs[l.lane].role,
+                            l.taps,
+                            l.fir_delay_samples,
+                            l.design.accepted,
+                            l.design.passed,
+                            l.pre_ringing.passed,
+                            l.feasible,
+                            l.score
+                        )
+                    })
+                    .collect();
+                let withdrawn: Vec<String> = fallback
+                    .selected
+                    .withdrawn_supports
+                    .iter()
+                    .map(|w| format!("lane{} role={:?}: {}", w.lane, w.role, w.reason))
+                    .collect();
+                bail!(
+                    "HF 预算支援退出模式仍不可行：总预算 {:.3} ms，其他阶段 {:.3} ms，所选 D_sys={} samples，必需失败 {:?}，保留支援 {}/{}，最差分数 {:.3}；保留 lane [{}]；退出支援 [{}]；未产出 FIR（不做伪成功）",
+                    budget.total_delay_ms,
+                    other,
+                    fallback.selected.system_target_delay_samples,
+                    fallback.selected.required_lane_failures,
+                    fallback.selected.retained_support_count,
+                    fallback.selected.total_support_count,
+                    fallback.selected.worst_lane_score,
+                    reasons.join(" | "),
+                    withdrawn.join(" | ")
+                );
+            }
+            // 上层安全降级：退出支援的 HF lane 输出全零（从 HF 支路退出），不代表已做声压压力重分配。
+            let zero_taps = budget.taps_candidates.iter().copied().min().unwrap_or(2);
+            let mut fir = vec![vec![0.0; zero_taps]; n_hf];
+            let mut lanes = Vec::with_capacity(fallback.selected.lanes.len());
+            for lane_candidate in &fallback.selected.lanes {
+                let s = lane_candidate.lane;
+                let mut design = lane_candidate.design.clone();
+                if design.coeffs.len() != lane_candidate.taps {
+                    bail!(
+                        "HF 预算支援退出模式 lane {s} 返回 {} taps，期望 {}",
+                        design.coeffs.len(),
+                        lane_candidate.taps
+                    );
+                }
+                if design.ringing.peak_index < lane_candidate.fir_delay_samples as usize {
+                    bail!(
+                        "HF 预算支援退出模式 lane {s} FIR 峰 {} 早于声明 D={}",
+                        design.ringing.peak_index,
+                        lane_candidate.fir_delay_samples
+                    );
+                }
+                if let Some(&scale) = opts.lane_scales.get(s) {
+                    for c in design.coeffs.iter_mut() {
+                        *c *= scale;
+                    }
+                    design.peak_abs *= scale;
+                    design.sum_coeffs *= scale;
+                    design.ringing.peak_abs *= scale;
+                }
+                fir[s] = design.coeffs.clone();
+                lanes.push(HfMixedPhaseLane { speaker: s, design });
+            }
+            let phase = match opts.spec.phase_policy {
+                PhasePolicy::MinPhase => PhaseMode::MinPhase,
+                PhasePolicy::Zero | PhasePolicy::Budget { .. } => PhaseMode::Mixed,
+            };
+            return Ok(HfMixedPhaseResult {
+                solution: make_solution(phase, fir, vec![Vec::new(); n_hf]),
+                lanes,
+                budget: None,
+                support_fallback: Some(fallback),
+            });
+        }
         let solution =
             design_with_common_delay_budget(&lane_inputs, &request).with_context(|| {
                 format!(
@@ -533,6 +651,7 @@ pub fn design_hf_mixed_phase(
             solution: make_solution(phase, fir, vec![Vec::new(); n_hf]),
             lanes,
             budget: Some(solution),
+            support_fallback: None,
         });
     }
 
@@ -587,6 +706,7 @@ pub fn design_hf_mixed_phase(
         solution: make_solution(phase, fir, vec![Vec::new(); n_hf]),
         lanes,
         budget: None,
+        support_fallback: None,
     })
 }
 
@@ -869,5 +989,121 @@ mod tests {
             "必须是默认前振铃门导致不可行: {err}"
         );
         assert!(err.contains("未产出 FIR"), "失败不得返回伪成功 FIR: {err}");
+    }
+    #[test]
+    fn budget_support_withdrawal_is_opt_in_and_zeroes_only_withdrawn_lane_fir() {
+        let cfg = DualRateConfig::default();
+        let spec = SimSpec {
+            n_speakers: 3,
+            n_hf_speakers: 3,
+            n_positions: 1,
+            ..SimSpec::default()
+        };
+        let (plants, _) = synthetic_plants(&cfg, &spec).unwrap();
+        let xover = Crossover::lr4(cfg.fc_hz, cfg.fs);
+        let mut o = HfMixedPhaseOptions::default();
+        o.spec = HfMixedPhaseProfile::High.spec();
+        // lane0 是必需主箱；lane1 是正常支援；lane2 给非法目标（重复频点）模拟需退出的支援。
+        o.lane_targets = vec![
+            o.target.clone(),
+            o.target.clone(),
+            vec![TargetPoint::new(1000.0, 0.0), TargetPoint::new(1000.0, 0.0)],
+        ];
+        let mut b = HfMixedPhaseBudgetMode::new(60.0, Some(10.0));
+        b.taps_candidates = vec![2048];
+        b.delay_fractions = vec![0.5];
+        b.phase_budget_fractions = vec![0.5, 0.25];
+        b.pre_ringing_threshold_db = -35.0;
+        b.role = ChannelRole::Main;
+        b.withdrawable_support_lanes = vec![1, 2];
+        let mut disabled = o.clone();
+        disabled.budget = Some({
+            let mut d = b.clone();
+            d.withdrawable_support_lanes.clear();
+            d
+        });
+        let err = format!(
+            "{:#}",
+            design_hf_mixed_phase(&plants, &cfg, &xover, &disabled).unwrap_err()
+        );
+        assert!(
+            err.contains("lane2") && err.contains("目标频率重复"),
+            "默认不允许退出时 lane2 无法设计必须整体失败: {err}"
+        );
+
+        o.budget = Some(b);
+        let result = match design_hf_mixed_phase(&plants, &cfg, &xover, &o) {
+            Ok(r) => r,
+            Err(e) => panic!("support withdrawal design failed: {e:#}"),
+        };
+        assert!(result.budget.is_none());
+        let fallback = result
+            .support_fallback
+            .as_ref()
+            .expect("support fallback report");
+        assert!(fallback.feasible, "selected {:?}", fallback.selected);
+        assert_eq!(fallback.selected.lanes.len(), 2);
+        assert_eq!(fallback.selected.lanes[0].lane, 0);
+        assert_eq!(fallback.selected.lanes[1].lane, 1);
+        assert_eq!(fallback.selected.withdrawn_supports.len(), 1);
+        assert_eq!(fallback.selected.withdrawn_supports[0].lane, 2);
+        assert_eq!(
+            fallback.selected.withdrawn_supports[0].role,
+            ChannelRole::Support
+        );
+        assert!(!fallback.selected.withdrawn_supports[0].reason.is_empty());
+        assert_eq!(fallback.selected.retained_support_count, 1);
+        assert_eq!(fallback.selected.total_support_count, 2);
+        assert_eq!(result.lanes.len(), 2);
+        assert_eq!(result.lanes[0].speaker, 0);
+        assert_eq!(result.lanes[1].speaker, 1);
+        assert_eq!(result.solution.fir.len(), 3);
+        assert_eq!(result.solution.fir[0], result.lanes[0].design.coeffs);
+        assert_eq!(result.solution.fir[1], result.lanes[1].design.coeffs);
+        assert!(result.solution.fir[0].iter().any(|c| *c != 0.0));
+        assert!(result.solution.fir[1].iter().any(|c| *c != 0.0));
+        assert_eq!(result.solution.fir[2].len(), 2048);
+        assert!(
+            result.solution.fir[2].iter().all(|c| *c == 0.0),
+            "退出的 HF lane 只能输出全零安全占位"
+        );
+    }
+
+    #[test]
+    fn budget_support_withdrawal_validates_indices_uniqueness_and_required_role() {
+        let (cfg, plants, xover) = budget_test_fixture();
+        let mut o = HfMixedPhaseOptions::default();
+        let mut base = HfMixedPhaseBudgetMode::new(60.0, Some(10.0));
+        base.taps_candidates = vec![2048];
+        base.delay_fractions = vec![0.5];
+        base.phase_budget_fractions = vec![0.5];
+
+        let mut out_of_range = base.clone();
+        out_of_range.withdrawable_support_lanes = vec![2];
+        o.budget = Some(out_of_range);
+        let err = format!(
+            "{:#}",
+            design_hf_mixed_phase(&plants, &cfg, &xover, &o).unwrap_err()
+        );
+        assert!(err.contains("越界 lane 2"), "{err}");
+
+        let mut duplicate = base.clone();
+        duplicate.withdrawable_support_lanes = vec![1, 1];
+        o.budget = Some(duplicate);
+        let err = format!(
+            "{:#}",
+            design_hf_mixed_phase(&plants, &cfg, &xover, &o).unwrap_err()
+        );
+        assert!(err.contains("重复 lane 1"), "{err}");
+
+        let mut wrong_role = base;
+        wrong_role.role = ChannelRole::Support;
+        wrong_role.withdrawable_support_lanes = vec![1];
+        o.budget = Some(wrong_role);
+        let err = format!(
+            "{:#}",
+            design_hf_mixed_phase(&plants, &cfg, &xover, &o).unwrap_err()
+        );
+        assert!(err.contains("role 不能是 Support"), "{err}");
     }
 }
