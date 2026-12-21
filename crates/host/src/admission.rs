@@ -18,7 +18,8 @@ pub const DEFAULT_MAX_MATRIX_CELLS: u64 = 65_536;
 /// 每格矩阵抽头上限。
 pub const DEFAULT_MAX_MATRIX_TAPS_PER_CELL: u32 = 4096;
 /// 端到端延迟估算上限（全采样率样本数）。
-pub const DEFAULT_MAX_LATENCY_SAMPLES: u64 = 8192;
+/// 用户可配置总延迟预算在 daemon 编译期另做收紧；这里是 host 的硬安全上限。
+pub const DEFAULT_MAX_LATENCY_SAMPLES: u64 = 16384;
 /// lane 数上限。
 pub const DEFAULT_MAX_LANES: u16 = 32;
 /// 输入通道数上限（2 输入 / 22 输出时只有 2）。

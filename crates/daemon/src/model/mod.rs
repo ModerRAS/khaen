@@ -772,6 +772,12 @@ pub struct Model {
     /// ——两者语义不同（见 crate::mute_restore）；不参与方案编译（不改 graph_id / config_version）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_mute: Option<bool>,
+    /// 用户可配置总延迟预算（ms；整条链路全部数字处理延迟合计，不含声传播）。
+    ///
+    /// 加法字段：老 model.json 没有它 → None（沿用 host 默认上限，旧编译字节不变）；
+    /// Some 时由编译/准入与求解按用户预算收紧或重优化，不得静默截断。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_latency_budget_ms: Option<f64>,
 }
 
 fn default_schema() -> String {
@@ -808,6 +814,7 @@ impl Model {
             seeded_from: None,
             master_volume_db: None,
             desired_mute: None,
+            total_latency_budget_ms: None,
         };
         model.ensure_channels();
         model
@@ -1219,6 +1226,7 @@ fn apply_model_inner(
     }
     let runtime = require_runtime(state)?;
     let mut config = runtime.compile_config();
+    config.total_latency_budget_ms = candidate.total_latency_budget_ms;
     // 编译时读校准产物：读不到/读不懂 -> 模态 EQ 关闭 + notes 里写原因（不报错、不编数据）。
     // 指纹/采样率不符 -> 同样关闭（不静默套旧 EQ）；产物自相矛盾 -> 编译报错（fail-closed）。
     let store = calibration::CalibrationStore::new(state.state_dir());
@@ -1297,6 +1305,7 @@ pub fn apply_calibration_artifact(state: &DaemonState, bytes: &[u8]) -> Result<A
     );
     let mut config = runtime.compile_config();
     config.calibration = Some(outcome);
+    config.total_latency_budget_ms = candidate.total_latency_budget_ms;
     config.post_fir = calibration::resolve_post_fir_artifact(
         &artifact,
         &candidate,
@@ -1657,6 +1666,7 @@ impl Runtime {
             // 探测运行期格式的地方不该顺带读状态目录。
             calibration: None,
             post_fir: None,
+            total_latency_budget_ms: None,
         }
     }
 }

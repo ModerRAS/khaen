@@ -58,7 +58,7 @@ export const DEFAULT_LIMITS: DaemonLimits = {
   max_coefficients: 1_000_000,
   max_matrix_cells: 65536,
   max_matrix_taps_per_cell: 4096,
-  max_latency_samples: 8192,
+  max_latency_samples: 16384,
   max_lanes: 32,
   max_input_channels: 256,
   max_dac_channels: 64,

@@ -1951,6 +1951,7 @@ mod tests {
             streams: Vec::new(),
             calibration,
             post_fir: None,
+            total_latency_budget_ms: model.total_latency_budget_ms,
         }
     }
 

@@ -91,12 +91,52 @@ pub struct CompileConfig {
     /// T403b：可选 post_fir（matrix 后 per-lane FIR）。Some 时方案编码 ABI v4；None 仍编码 ABI v3。
     /// 由上层从校准产物构造（编译只校验形状并举进 plan，不改 v3 字节）。
     pub post_fir: Option<PostFirSection>,
+    /// 用户可配置总延迟预算（ms；整条链路数字延迟合计，不含声传播）。None = 使用 host 默认上限。
+    pub total_latency_budget_ms: Option<f64>,
 }
 
 impl CompileConfig {
     /// 延迟预算（样本）——来自后端 AdmissionLimits，不写死。
     pub fn latency_budget_samples() -> u64 {
         AdmissionLimits::default().max_latency_samples
+    }
+
+    /// 本次编译实际生效的总延迟预算（samples）。
+    ///
+    /// - None：沿用 host 默认安全上限；
+    /// - Some(ms)：有限且 > 0；按当前采样率向下取整，至少 1 样本，且不得超过 host 硬上限；
+    ///   超限/非法显式报错，不静默截断。
+    pub fn effective_latency_budget_samples(&self) -> Result<u64, CompileError> {
+        let hard = AdmissionLimits::default().max_latency_samples;
+        let Some(ms) = self.total_latency_budget_ms else {
+            return Ok(hard);
+        };
+        if !ms.is_finite() || ms <= 0.0 {
+            return Err(CompileError::range(
+                "total_latency_budget_ms",
+                "total_latency_budget_ms must be finite and > 0",
+            ));
+        }
+        if self.sample_rate == 0 {
+            return Err(CompileError::range(
+                "total_latency_budget_ms",
+                "cannot convert latency budget without a sample rate",
+            ));
+        }
+        let samples = (ms * f64::from(self.sample_rate) / 1000.0).floor();
+        if !samples.is_finite() || samples < 1.0 {
+            return Err(CompileError::range(
+                "total_latency_budget_ms",
+                format!(
+                    "total_latency_budget_ms {ms} ms is below one sample at {} Hz",
+                    self.sample_rate
+                ),
+            ));
+        }
+        if samples > hard as f64 {
+            return Err(CompileError::range("total_latency_budget_ms", format!("total latency budget {ms} ms = {samples} samples at {} Hz exceeds the host hard limit of {hard} samples", self.sample_rate)));
+        }
+        Ok(samples as u64)
     }
 }
 
@@ -276,6 +316,7 @@ struct LanePlan {
 pub fn compile(model: &Model, config: &CompileConfig) -> Result<Compiled, CompileError> {
     validate_config(config)?;
     validate_post_fir(config)?;
+    let budget_samples = config.effective_latency_budget_samples()?;
     // 校准产物自相矛盾（例如 modal index 越界）必须**编译失败**：挑一半用等于把段挂到
     // 错误的通道上。读不到/读不懂产物不在这里报错（那只是“没有模态 EQ”，见 calibration::resolve）。
     if let Some(CalibrationEq::Invalid { reason, .. }) = config.calibration.as_ref() {
@@ -342,7 +383,13 @@ pub fn compile(model: &Model, config: &CompileConfig) -> Result<Compiled, Compil
             ),
         ));
     }
-    let latency = latency_of(&plan, &lane_plans, protection_max_delay, config);
+    let latency = latency_of(
+        &plan,
+        &lane_plans,
+        protection_max_delay,
+        config,
+        budget_samples,
+    );
     // 预算判定用 admission 口径（跨级相加），不是物理延迟。
     if latency.admission_samples > latency.budget_samples {
         return Err(CompileError::range(
@@ -996,7 +1043,7 @@ fn compile_protection(
     lane_plans: &[LanePlan],
     notes: &mut Vec<Note>,
 ) -> Result<(ProtectionSection, u64), CompileError> {
-    let budget = CompileConfig::latency_budget_samples();
+    let budget = config.effective_latency_budget_samples()?;
     let mut entries = Vec::with_capacity(usize::from(lanes));
     let mut max_delay = 0u64;
     for lane in 0..lanes {
@@ -1518,6 +1565,7 @@ fn latency_of(
     lane_plans: &[LanePlan],
     protection_samples: u64,
     config: &CompileConfig,
+    budget_samples: u64,
 ) -> Latency {
     let crossover_samples = plan
         .crossover
@@ -1560,7 +1608,7 @@ fn latency_of(
             + matrix_samples
             + post_fir_samples
             + protection_samples,
-        budget_samples: CompileConfig::latency_budget_samples(),
+        budget_samples,
         sample_rate: config.sample_rate,
         user_delay_ms,
         align_samples: crossover_samples,
@@ -1587,6 +1635,22 @@ pub fn fir_lane_length(design: &Design) -> Option<usize> {
         None
     } else {
         Some(length)
+    }
+}
+
+/// 只读延迟展示用预算：有效用户预算优先，非法/缺省回退 host 默认；编译路径严格校验拒绝。
+fn model_budget_samples(model: &Model, sample_rate: u32) -> u64 {
+    let hard = AdmissionLimits::default().max_latency_samples;
+    match model.total_latency_budget_ms {
+        Some(ms) if ms.is_finite() && ms > 0.0 && sample_rate > 0 => {
+            let samples = (ms * f64::from(sample_rate) / 1000.0).floor();
+            if samples >= 1.0 && samples <= hard as f64 {
+                samples as u64
+            } else {
+                hard
+            }
+        }
+        _ => hard,
     }
 }
 
@@ -1650,7 +1714,7 @@ pub fn latency_of_model(model: &Model, lanes: u16, sample_rate: u32) -> Latency 
         total_samples: d_max + user_samples_max,
         // admission 口径：cross_max + matrix + protection_max（跨级相加）。
         admission_samples: d_max + matrix_samples + protection_samples,
-        budget_samples: CompileConfig::latency_budget_samples(),
+        budget_samples: model_budget_samples(model, sample_rate),
         sample_rate,
         user_delay_ms,
         align_samples: d_max,
@@ -1863,6 +1927,78 @@ mod tests {
         assert_eq!(json["delay_parts"]["total_samples"], json!(991));
     }
 
+    #[test]
+    fn total_latency_budget_optional_field_roundtrips_and_old_json_stays_none() {
+        let mut model = Model::empty(1);
+        let old = serde_json::to_value(&model).expect("serialize old model");
+        assert!(old.get("total_latency_budget_ms").is_none());
+        let from_old: Model = serde_json::from_value(old).expect("deserialize old model");
+        assert_eq!(from_old.total_latency_budget_ms, None);
+        model.total_latency_budget_ms = Some(200.0);
+        let new = serde_json::to_value(&model).expect("serialize budget model");
+        assert_eq!(new.get("total_latency_budget_ms"), Some(&json!(200.0)));
+        let back: Model = serde_json::from_value(new).expect("deserialize budget model");
+        assert_eq!(back.total_latency_budget_ms, Some(200.0));
+    }
+
+    #[test]
+    fn effective_budget_is_user_configurable_bounded_and_rejects_bad_values() {
+        let mut config = post_fir_config(2);
+        assert_eq!(config.total_latency_budget_ms, None);
+        assert_eq!(
+            config.effective_latency_budget_samples().unwrap(),
+            AdmissionLimits::default().max_latency_samples
+        );
+        config.total_latency_budget_ms = Some(200.0);
+        assert_eq!(config.effective_latency_budget_samples().unwrap(), 9600);
+        config.total_latency_budget_ms = Some(0.0);
+        assert_eq!(
+            config.effective_latency_budget_samples().unwrap_err().code,
+            "invalid_range"
+        );
+        config.total_latency_budget_ms = Some(f64::NAN);
+        assert_eq!(
+            config.effective_latency_budget_samples().unwrap_err().code,
+            "invalid_range"
+        );
+        config.total_latency_budget_ms = Some(100_000.0);
+        assert_eq!(
+            config.effective_latency_budget_samples().unwrap_err().code,
+            "invalid_range"
+        );
+        config.total_latency_budget_ms = Some(200.0);
+        config.sample_rate = 96_000;
+        assert_eq!(
+            config.effective_latency_budget_samples().unwrap_err().code,
+            "invalid_range"
+        );
+    }
+
+    #[test]
+    fn compile_and_latency_readback_enforce_the_configured_budget() {
+        let mut model = Model::empty(2);
+        model.channels[0].hot.delay_ms = 50.0; // 2400 samples at 48 kHz (within per-lane MAX_DELAY_MS)
+        let base = post_fir_config(2);
+        let compiled = compile(&model, &base).expect("default budget covers 2400 samples");
+        assert_eq!(
+            compiled.latency.budget_samples,
+            AdmissionLimits::default().max_latency_samples
+        );
+        let mut tight = base.clone();
+        tight.total_latency_budget_ms = Some(40.0);
+        let err = compile(&model, &tight)
+            .expect_err("40 ms = 1920 samples must reject 2400-sample delay");
+        assert_eq!(err.code, "invalid_range");
+        let mut exact = base.clone();
+        exact.total_latency_budget_ms = Some(50.0);
+        let ok = compile(&model, &exact).expect("50 ms exactly covers 2400 samples");
+        assert_eq!(ok.latency.budget_samples, 2400);
+        model.total_latency_budget_ms = Some(50.0);
+        assert_eq!(latency_of_model(&model, 2, 48_000).budget_samples, 2400);
+        model.total_latency_budget_ms = Some(200.0);
+        assert_eq!(latency_of_model(&model, 2, 48_000).budget_samples, 9600);
+    }
+
     fn post_fir_config(dac_channels: u16) -> CompileConfig {
         CompileConfig {
             block_frames: 128,
@@ -1872,6 +2008,7 @@ mod tests {
             streams: Vec::new(),
             calibration: None,
             post_fir: None,
+            total_latency_budget_ms: None,
         }
     }
 
@@ -2046,6 +2183,7 @@ mod tests {
             streams: Vec::new(),
             calibration: None,
             post_fir: None,
+            total_latency_budget_ms: None,
         };
         let compiled = compile(&model, &config).expect("an empty routing table must still compile");
         assert_eq!(compiled.folds, 0);
@@ -2147,6 +2285,7 @@ mod tests {
             dac_channels: 2,
             calibration: None,
             post_fir: None,
+            total_latency_budget_ms: None,
             streams: vec![StreamInfo {
                 id: "aes67-1".to_string(),
                 group: "239.69.1.1".to_string(),
@@ -2178,6 +2317,7 @@ mod tests {
             streams: Vec::new(),
             calibration: None,
             post_fir: None,
+            total_latency_budget_ms: None,
         };
         let mut lanes: BTreeMap<u16, Vec<PeqSection>> = BTreeMap::new();
         lanes.insert(
@@ -2250,6 +2390,7 @@ mod tests {
             }],
             calibration: None,
             post_fir: None,
+            total_latency_budget_ms: None,
         };
         (model, config)
     }
