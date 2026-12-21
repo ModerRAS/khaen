@@ -12,6 +12,7 @@
 import { reactive } from 'vue'
 import { apiClient } from './session.ts'
 import { classifyCalibrationError, type CalibrationErrorInfo } from '../api/calibration.ts'
+import { ApiError } from '../api/client.ts'
 import {
   CALIB_V3_LEVEL_MAX_DBFS,
   CALIB_V3_LEVEL_MIN_DBFS,
@@ -48,6 +49,7 @@ import {
   type CalibV3MeasureJobRequest,
   type CalibV3MeasureProbe,
   type CalibV3MeasureReport,
+  type CalibV3MeasurementPositionsResponse,
   type CalibV3MergedApplyReceipt,
   type CalibV3Solution,
   type CalibV3SolveApplyError,
@@ -104,6 +106,15 @@ export interface CalibV3MeasureState {
   polling: boolean
   starting: boolean
   cancelling: boolean
+}
+
+export type CalibV3SavedPositionsPhase = 'idle' | 'loading' | 'ready' | 'error'
+
+/** 工程已保存测点（GET /api/calibration/measurement/positions，只读）：data 仅在 ready 时非空。 */
+export interface CalibV3SavedPositionsState {
+  phase: CalibV3SavedPositionsPhase
+  data: CalibV3MeasurementPositionsResponse | null
+  error: CalibrationErrorInfo | null
 }
 
 export type CalibV3SolvePhase = 'idle' | 'creating' | 'running' | 'succeeded' | 'failed' | 'cancelled'
@@ -244,6 +255,8 @@ export interface CalibV3State {
   curvesIncludeSuperseded: boolean
   curve: CalibV3CurveDraftState
   measure: CalibV3MeasureState
+  /** 工程保存的测点列表（刷新/换工程/测量成功后读取；不依赖最新报告）。 */
+  savedPositions: CalibV3SavedPositionsState
   solve: CalibV3SolveState
   compare: CalibV3CompareState
 }
@@ -298,6 +311,7 @@ export function createInitialCalibV3State(): CalibV3State {
       starting: false,
       cancelling: false
     },
+    savedPositions: { phase: 'idle', data: null, error: null },
     solve: createInitialSolveState(),
     compare: createInitialCompareState()
   }
@@ -927,6 +941,8 @@ export interface CalibV3Controller {
   cancelMeasurement(): Promise<CalibV3Result<null>>
   pollOnce(jobId: string): Promise<void>
   stopPolling(): void
+  /** 读取当前工程已保存的测点（只读）。工程为空/非法时不发请求并清为 idle。 */
+  loadSavedPositions(): Promise<CalibV3Result<CalibV3MeasurementPositionsResponse | null>>
   clearMeasurement(): void
   /** T452：只清测量请求/轮询错误（保留当前 job/报告）；草稿变化且无活动 job 时由视图调用。 */
   clearMeasureError(): void
@@ -968,6 +984,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   let groupsRequestSeq = 0
   let curvesRequestSeq = 0
   let curveDetailRequestSeq = 0
+  let savedPositionsRequestSeq = 0
 
   function clearTimer(): void {
     if (timer !== null) {
@@ -1031,6 +1048,49 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
       state.curvesPhase = 'error'
       state.curvesError = classifyCalibrationError(error)
       return failure(error)
+    }
+  }
+
+  /**
+   * 读取当前工程已保存的测点（只读，GET /api/calibration/measurement/positions）。
+   * - 工程为空/非法：不发请求，清回 idle（避免把旧工程的测点留在页面上）。
+   * - 响应只在请求序号最新且工程未变时应用；晚到的旧响应返回 superseded，不碰 state。
+   * - 任何失败只写 savedPositions（error 分类 + data=null），不编造测点；不影响测量结果。
+   */
+  async function loadSavedPositions(): Promise<CalibV3Result<CalibV3MeasurementPositionsResponse | null>> {
+    const project = normalizeProject(state.project)
+    if (project === null) {
+      savedPositionsRequestSeq += 1
+      state.savedPositions.phase = 'idle'
+      state.savedPositions.data = null
+      state.savedPositions.error = null
+      return { ok: true, value: null }
+    }
+    const seq = ++savedPositionsRequestSeq
+    state.savedPositions.phase = 'loading'
+    state.savedPositions.data = null
+    state.savedPositions.error = null
+    try {
+      const response = await deps.api.getMeasurementPositions({ project })
+      if (seq !== savedPositionsRequestSeq || normalizeProject(state.project) !== project) {
+        return { ok: false, error: localError('positions_superseded', 'a newer saved-positions read replaced this one') }
+      }
+      if (response.project !== project) {
+        // 后端回的是别的工程：宁可报错也不把不属于当前工程的测点挂上来。
+        throw new ApiError({ status: 200, code: 'invalid_response', message: 'measurement positions response project mismatch' })
+      }
+      state.savedPositions.data = response
+      state.savedPositions.phase = 'ready'
+      state.savedPositions.error = null
+      return { ok: true, value: response }
+    } catch (error) {
+      if (seq !== savedPositionsRequestSeq || normalizeProject(state.project) !== project) {
+        return { ok: false, error: localError('positions_superseded', 'a newer saved-positions read replaced this one') }
+      }
+      state.savedPositions.phase = 'error'
+      state.savedPositions.data = null
+      state.savedPositions.error = classifyCalibrationError(error)
+      return { ok: false, error: state.savedPositions.error }
     }
   }
 
@@ -1212,6 +1272,8 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
       if (status === 'succeeded') {
         state.measure.phase = 'succeeded'
         await loadReport(jobId)
+        // 测量成功 = 项目索引可能新增/更新了测点：立刻重读（失败只记在 savedPositions，不影响测量结果展示）。
+        await loadSavedPositions()
       } else if (status === 'cancelled') {
         state.measure.phase = 'cancelled'
       } else {
@@ -1876,6 +1938,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   return {
     loadGroups,
     loadCurves,
+    loadSavedPositions,
     setCurveListIncludeSuperseded,
     loadCurve,
     newCurve,

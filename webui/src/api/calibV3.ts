@@ -43,6 +43,8 @@ export const CALIB_V3_CURVE_SCHEMA = 'khaen-calibration-target-curve/v1'
 export const CALIB_V3_MEASURE_JOB_KIND = 'single_point_measure'
 /** 测量报告 schema。 */
 export const CALIB_V3_MEASURE_REPORT_SCHEMA = 'khaen-calibration-measure-report/v1'
+/** 工程已保存测点列表 schema。 */
+export const CALIB_V3_MEASURE_POSITIONS_SCHEMA = 'khaen-calibration-measure-positions/v1'
 /** 后端曲线语义错误码（details.reason 原样展示）。 */
 export const E_TARGET_CURVE_INVALID = 'E_TARGET_CURVE_INVALID'
 /** 曲线读/写请求超时（毫秒）。 */
@@ -358,6 +360,29 @@ export interface CalibV3MeasureReport {
   level_search: CalibV3LevelSearch | null
   /** `level_search` 为 null 时的后台说明（原文，不翻译）。 */
   level_search_note: string | null
+}
+
+/* ------------------------------------------------- 已保存测量位置（只读） */
+
+export type CalibV3SavedPositionMode = 'legacy' | 'multipoint'
+export type CalibV3SavedPositionRole = 'design' | 'validation'
+
+export interface CalibV3SavedPosition {
+  position_id: string
+  label: string | null
+  role: CalibV3SavedPositionRole | null
+  weight: number | null
+  channels: number[]
+  capture_count: number
+}
+
+export interface CalibV3MeasurementPositionsResponse {
+  ok: true
+  schema: typeof CALIB_V3_MEASURE_POSITIONS_SCHEMA
+  project: string
+  mode: CalibV3SavedPositionMode
+  positions: CalibV3SavedPosition[]
+  unpositioned_channels: number[]
 }
 
 /* --------------------------------------------------------------- 求解 job */
@@ -1112,6 +1137,68 @@ export function parseMeasureReport(body: unknown): CalibV3MeasureReport {
   }
 }
 
+function requireChannelNumber(record: Record<string, unknown>, field: string, endpoint: string, path: string): number[] {
+  // 这两个字段是响应契约的必填数组：缺失/null 不算空数组（readNumberArray 的缺省 [] 是给可选字段的）。
+  if (!Array.isArray(record[field])) throw invalid(endpoint, path + '.' + field + ' must be an array of numbers')
+  const value = readNumberArray(record, field, endpoint, path)
+  for (const channel of value) {
+    if (!Number.isInteger(channel) || channel < 0) {
+      throw invalid(endpoint, path + '.' + field + ' must contain non-negative integers')
+    }
+  }
+  return value
+}
+
+function readPositionRole(record: Record<string, unknown>, endpoint: string, path: string): CalibV3SavedPositionRole | null {
+  const value = readString(record, 'role', endpoint, path)
+  if (value === null || value === 'design' || value === 'validation') return value
+  throw invalid(endpoint, path + '.role must be one of "design", "validation" or null')
+}
+
+function readNonNegativeInteger(record: Record<string, unknown>, field: string, endpoint: string, path: string): number {
+  const value = requireNumber(record, field, endpoint, path)
+  if (!Number.isInteger(value) || value < 0) {
+    throw invalid(endpoint, path + '.' + field + ' must be a non-negative integer')
+  }
+  return value
+}
+
+/** 解析工程已保存测点（GET /api/calibration/measurement/positions）；null 元数据原样保留，不补默认。 */
+export function parseMeasurementPositionsResponse(body: unknown): CalibV3MeasurementPositionsResponse {
+  const endpoint = '/api/calibration/measurement/positions'
+  const root = asRecord(body, endpoint, 'body')
+  if (root.ok !== true) throw invalid(endpoint, 'ok must be true')
+  if (root.schema !== CALIB_V3_MEASURE_POSITIONS_SCHEMA) {
+    throw invalid(endpoint, 'schema must be "' + CALIB_V3_MEASURE_POSITIONS_SCHEMA + '"')
+  }
+  const mode = root.mode
+  if (mode !== 'legacy' && mode !== 'multipoint') {
+    throw invalid(endpoint, 'mode must be one of "legacy", "multipoint"')
+  }
+  const positionsRaw = root.positions
+  if (!Array.isArray(positionsRaw)) throw invalid(endpoint, 'positions must be an array')
+  const positions = positionsRaw.map((item, index): CalibV3SavedPosition => {
+    const path = 'positions[' + index + ']'
+    const record = asRecord(item, endpoint, path)
+    return {
+      position_id: requireString(record, 'position_id', endpoint, path),
+      label: readString(record, 'label', endpoint, path),
+      role: readPositionRole(record, endpoint, path),
+      weight: readNumber(record, 'weight', endpoint, path),
+      channels: requireChannelNumber(record, 'channels', endpoint, path),
+      capture_count: readNonNegativeInteger(record, 'capture_count', endpoint, path)
+    }
+  })
+  return {
+    ok: true,
+    schema: CALIB_V3_MEASURE_POSITIONS_SCHEMA,
+    project: requireString(root, 'project', endpoint, 'body'),
+    mode,
+    positions,
+    unpositioned_channels: requireChannelNumber(root, 'unpositioned_channels', endpoint, 'body')
+  }
+}
+
 /* ------------------------------------------------------------ 求解解析辅助 */
 
 function optionalObject(value: unknown, endpoint: string, path: string): Record<string, unknown> | null {
@@ -1555,6 +1642,8 @@ export interface CalibV3Api {
   rollbackJob(jobId: string, options?: CalibV3RequestOptions): Promise<CalibrationRollbackOutcome>
   cancelJob(jobId: string, options?: CalibV3RequestOptions): Promise<{ job_id: string | null; status: CalibrationJobStatus | null }>
   downloadArtifact(jobId: string, name: string, options?: CalibV3RequestOptions): Promise<CalibrationArtifactDownload>
+  /** 工程已保存的测量测点（只读；刷新/换工程后仍可列出，不依赖最新 measure job 报告）。 */
+  getMeasurementPositions(params: { project: string }, options?: CalibV3RequestOptions): Promise<CalibV3MeasurementPositionsResponse>
   /** 第 4 步对比：三条曲线（measured / target / predicted）+ 每项稳定原因码（只读）。 */
   getCompare(params: CalibV3CompareParams, options?: CalibV3RequestOptions): Promise<CalibV3CompareResponse>
 }
@@ -1688,6 +1777,15 @@ export function createCalibV3Api(client: ApiClient): CalibV3Api {
 
     async downloadArtifact(jobId, name, options = {}) {
       return await jobs.downloadArtifact(jobId, name, options)
+    },
+
+    async getMeasurementPositions(params, options = {}) {
+      const body = await client.get<unknown>('/api/calibration/measurement/positions', {
+        timeoutMs: CALIB_V3_TIMEOUT_MS,
+        query: { project: params.project },
+        ...(options.signal ? { signal: options.signal } : {})
+      })
+      return parseMeasurementPositionsResponse(body)
     },
 
     async getCompare(params, options = {}) {

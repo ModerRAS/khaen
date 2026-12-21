@@ -103,13 +103,20 @@ let loadedProject: string | null = null
 
 function onProjectChange(): void {
   const project = normalizeProject(state.project)
-  if (state.project.trim().length > 0 && project === null) return
+  if (state.project.trim().length > 0 && project === null) {
+    // 非法工程：已保存测点不能继续挂在页面上（store 清回 idle 且不发请求）；修正后需要重新装载。
+    loadedProject = null
+    void calibV3Controller.loadSavedPositions()
+    return
+  }
   if (project === loadedProject) return
   loadedProject = project
   // T450：换工程 = 换数据来源；旧工程的求解 job/错误不能继续挂在新工程下（活动 job 仍由 store 轮询，不在这里掐断）。
   // T457：轮询因致命读取错误停掉后，旧 detail 的 running 不再算活动 job；此时换工程应清掉旧求解状态。
   if (!solveActive.value) calibV3Controller.clearSolve()
   void calibV3Controller.loadCurves()
+  // 工程已保存测点同样按当前工程重读；空/非法工程由 store 清回 idle 且不发请求。
+  void calibV3Controller.loadSavedPositions()
   // 换工程 = 换数据来源：清掉对比响应，避免把上一个工程的三条线当成本工程的。
   calibV3Controller.setCompareGroup('')
   if (state.step === 4) void calibV3Controller.loadCompare()
@@ -187,6 +194,9 @@ const measuredPositions = computed(() => {
   }
   return Array.from(grouped.values())
 })
+
+/** 工程已保存测点（GET /api/calibration/measurement/positions）：仅来自 savedPositions.data，不本地拼造。 */
+const savedPositions = computed(() => state.savedPositions.data)
 
 /** 纯函数的翻译入口（store 里的文案函数不依赖 Vue/i18n 实例，便于单测）。 */
 const translate = (key: string, params?: Record<string, unknown>): string =>
@@ -427,8 +437,12 @@ function dateText(value: string | null): string {
   return value === null ? '—' : value.replace('T', ' ').slice(0, 16)
 }
 
+async function refreshSavedPositions(): Promise<void> {
+  await calibV3Controller.loadSavedPositions()
+}
+
 async function refreshGroupsAndCurves(): Promise<void> {
-  await loadCalibV3Page()
+  await Promise.all([loadCalibV3Page(), calibV3Controller.loadSavedPositions()])
 }
 
 async function loadCurve(id: string): Promise<void> {
@@ -903,6 +917,7 @@ function onCompareGroupChange(groupId: string): void {
 onMounted(() => {
   loadedProject = normalizeProject(state.project)
   void loadCalibV3Page()
+  void calibV3Controller.loadSavedPositions()
 })
 
 onBeforeUnmount(() => {
@@ -918,7 +933,7 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
         <span class="k-own" :class="{ 'k-own--readonly': !measureActive }">
           {{ measureActive ? t('calibV3.header.running') : t('calibV3.header.idle') }}
         </span>
-        <RefreshButton :busy="state.groupsPhase === 'loading' || state.curvesPhase === 'loading'" @click="refreshGroupsAndCurves" />
+        <RefreshButton :busy="state.groupsPhase === 'loading' || state.curvesPhase === 'loading' || state.savedPositions.phase === 'loading'" @click="refreshGroupsAndCurves" />
       </template>
     </PageHeader>
 
@@ -1219,6 +1234,37 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
         </p>
         <p v-if="levelSearchFailureHint !== null" class="k-small k-dim">{{ levelSearchFailureHint }}</p>
         <p v-if="state.measure.phase === 'failed'" class="k-small k-dim">{{ t('calibV3.step1.failedHint') }}</p>
+
+        <div class="c3-position-summary" data-testid="saved-measure-positions">
+          <div class="k-between">
+            <div class="c3-facts__t">{{ t('calibV3.step1.savedPositionsTitle') }}</div>
+            <button type="button" class="k-btn ghost c3-saved-positions-refresh" :disabled="state.savedPositions.phase === 'loading'" @click="refreshSavedPositions">
+              {{ t('calibV3.step1.savedPositionsRefresh') }}
+            </button>
+          </div>
+          <p v-if="state.savedPositions.phase === 'idle'" class="k-small k-dim">{{ t('calibV3.step1.savedPositionsIdle') }}</p>
+          <p v-else-if="state.savedPositions.phase === 'loading'" class="k-small k-dim">{{ t('calibV3.step1.savedPositionsLoading') }}</p>
+          <div v-else-if="state.savedPositions.phase === 'error'" class="c3-error" role="alert">
+            <CalibV3ErrorText :error="state.savedPositions.error" testid="saved-positions-error" />
+          </div>
+          <template v-else-if="savedPositions !== null">
+            <p class="k-small k-dim">
+              {{ t(savedPositions.mode === 'multipoint' ? 'calibV3.step1.savedPositionsMultipointHint' : 'calibV3.step1.savedPositionsSingleHint') }}
+            </p>
+            <ul v-if="savedPositions.positions.length > 0" class="c3-position-list">
+              <li v-for="position in savedPositions.positions" :key="position.position_id">
+                <span class="k-mono">{{ position.position_id }}</span>
+                <span v-if="position.label !== null">{{ position.label }}</span>
+                <span>{{ t('calibV3.step1.savedPositionsRole', { role: t(position.role === 'validation' ? 'calibV3.step1.positionRoleValidation' : position.role === 'design' ? 'calibV3.step1.positionRoleDesign' : 'calibV3.step1.savedPositionsRoleUnspecified') }) }}</span>
+                <span v-if="position.weight !== null">{{ t('calibV3.step1.positionRecordedWeight', { value: position.weight }) }}</span>
+                <span class="k-mono">{{ t('calibV3.step1.positionRecordedChannels', { channels: position.channels.join(', ') }) }}</span>
+                <span>{{ t('calibV3.step1.savedPositionsCaptureCount', { count: position.capture_count }) }}</span>
+              </li>
+            </ul>
+            <p v-else class="k-small k-dim">{{ t(savedPositions.mode === 'multipoint' ? 'calibV3.step1.savedPositionsMultipointEmpty' : 'calibV3.step1.savedPositionsSingleEmpty') }}</p>
+            <p v-if="savedPositions.unpositioned_channels.length > 0" class="k-small k-dim k-mono">{{ t('calibV3.step1.savedPositionsUnpositioned', { channels: savedPositions.unpositioned_channels.join(', ') }) }}</p>
+          </template>
+        </div>
 
         <div v-if="state.measure.phase === 'succeeded'" class="c3-summary">
           <div class="k-between">
