@@ -3889,7 +3889,7 @@ pub fn read_bundle(root: impl AsRef<Path>) -> Result<IngestBundle, IngestError> 
 }
 
 // ===========================================================================
-// 单测（primitives/JSON/hash/静态守卫；文件系统场景在 tests/T48/main.rs）
+// 单测（primitives/JSON/hash/静态守卫；文件系统场景在 tests/ingest/main.rs）
 // ===========================================================================
 
 #[cfg(test)]

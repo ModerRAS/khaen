@@ -1,8 +1,8 @@
 //! T54 private integration tests -- per-path modal artifact (WAV/manifest/hash/role/stale) --
 //! crate khaen-modal-design (WBS T54; task-150; owner rt-artifact2).
 //!
-//! Run (from rt-stack/): cargo test -p khaen-modal-design artifact
-//! Location: crates/modal-design/tests/T54/main.rs (leaf private tests; public_registration.rs untouched).
+//! Run (from rt-stack/): cargo test -p khaen-modal-design --test artifact
+//! Location: crates/modal-design/tests/artifact/main.rs (leaf private tests; Cargo auto-discovers integration test target `artifact`; public_registration.rs untouched).
 //!
 //! Coverage (WBS T54 DoD):
 //! - per-path WAV: mono IEEE float32, fs = design fs, length = taps, no normalization, byte-reproducible;

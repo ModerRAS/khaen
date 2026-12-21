@@ -1,8 +1,8 @@
 //! T49 private integration tests — 公共时基/相位/ppm 重建（crate khaen-modal-design）.
 //!
-//! 运行（在 rt-stack/ 下）：cargo test -p khaen-modal-design timebase
-//! 文件位置：crates/modal-design/tests/T49/main.rs（leaf 私有测试；Cargo 自动发现为
-//! integration test target T49；由 integrator 决定是否在 public_registration.rs 另注册）。
+//! 运行（在 rt-stack/ 下）：cargo test -p khaen-modal-design --test timebase
+//! 文件位置：crates/modal-design/tests/timebase/main.rs（leaf 私有测试；Cargo 自动发现为
+//! integration test target `timebase`；由 integrator 决定是否在 public_registration.rs 另注册）。
 //!
 //! 覆盖（T49 DoD）：
 //! - 已知夹具（delay=137.25 samples、ppm=+7.5、polarity=-1）独立解析：输入只有 T48

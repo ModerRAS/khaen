@@ -1,7 +1,7 @@
 //! T53 private integration tests — 模态 holdout 预测校验 + T20 质量窗（crate khaen-modal-design）。
 //!
-//! 运行（在 rt-stack/ 下）：cargo test -p khaen-modal-design holdout
-//! 文件位置：crates/modal-design/tests/T53/main.rs（leaf 私有测试；不写 public_registration.rs）。
+//! 运行（在 rt-stack/ 下）：cargo test -p khaen-modal-design --test validate
+//! 文件位置：crates/modal-design/tests/validate/main.rs（leaf 私有测试；Cargo 自动发现为 integration test target `validate`；不写 public_registration.rs）。
 //!
 //! 覆盖（WBS T53 DoD）：
 //! - 设计内与未见 holdout 分开：只评估 independent holdout plant 的 validation 测点；

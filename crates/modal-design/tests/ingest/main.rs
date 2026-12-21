@@ -1,7 +1,7 @@
 //! T48 private integration tests — solver ingest（raw/source/diag/position）.
 //!
-//! 运行（在 rt-stack/ 下）：cargo test -p khaen-modal-design ingest
-//! 文件位置约定：crates/modal-design/tests/T48/main.rs（leaf 私有测试；由 integrator 决定公共注册）。
+//! 运行（在 rt-stack/ 下）：cargo test -p khaen-modal-design --test ingest
+//! 文件位置：crates/modal-design/tests/ingest/main.rs（leaf 私有测试；Cargo 自动发现为 integration test target `ingest`；由 integrator 决定公共注册）。
 //!
 //! 覆盖：合法 session 全链路、reference 可选通道、以及 session/position/diag/analysis/raw/hash
 //! 六层拒收路径（schema、坏 JSON、重复 key、缺时轴、跨 position epoch 不一致、slot 覆盖/单调、

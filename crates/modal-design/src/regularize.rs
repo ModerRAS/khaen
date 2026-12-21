@@ -17,7 +17,7 @@
 //!   design 内做留出/CV 子集重解；ridge>0 时报告 lambda 有偏与 W_SOLVE_RIDGE_USED。
 //! - crate::target（T50）：TargetMatrix/EffectivePlant/ModalMatrix/validate_solution；T50 §9 接口
 //!   约定：只用 design positions/目标矩阵，不按 position 单独最佳对齐（T6 FC-04）。
-//! - rt-stack/README.md（T06）：leaf 只写本文件 + tests/T52 + evidence/T52；不写 Cargo.toml /
+//! - rt-stack/README.md（T06）：leaf 只写本文件 + tests/regularize + evidence/T52；不写 Cargo.toml /
 //!   lib.rs / public_registration.rs / CLI；不新增第三方依赖。
 //!
 //! ## 本文件做什么（T52 DoD）

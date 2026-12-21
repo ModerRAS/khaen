@@ -1,7 +1,7 @@
 //! T52 private integration tests — 模态正则（crate khaen-modal-design）。
 //!
-//! 运行（在 rt-stack/ 下）：cargo test -p khaen-modal-design regularize
-//! 文件位置：crates/modal-design/tests/T52/main.rs（leaf 私有测试；不写 public_registration.rs）。
+//! 运行（在 rt-stack/ 下）：cargo test -p khaen-modal-design --test regularize
+//! 文件位置：crates/modal-design/tests/regularize/main.rs（leaf 私有测试；Cargo 自动发现为 integration test target `regularize`；不写 public_registration.rs）。
 //!
 //! 覆盖（WBS T52 DoD）：
 //! - design 内 CV：LOO/k 折只使用 design positions，留出 design position 上预测残差；

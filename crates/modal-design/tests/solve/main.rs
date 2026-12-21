@@ -1,7 +1,7 @@
 //! T51 private integration tests — 因果有限 FIR 模态 solver（crate khaen-modal-design）。
 //!
-//! 运行（在 rt-stack/ 下）：cargo test -p khaen-modal-design solve
-//! 文件位置：crates/modal-design/tests/T51/main.rs（leaf 私有测试；不写 public_registration.rs）。
+//! 运行（在 rt-stack/ 下）：cargo test -p khaen-modal-design --test solve
+//! 文件位置：crates/modal-design/tests/solve/main.rs（leaf 私有测试；Cargo 自动发现为 integration test target `solve`；不写 public_registration.rs）。
 //!
 //! 覆盖（WBS T51 DoD）：
 //! - 因果有限 FIR 最小算子：系数只有 t in [0,L_G)，完整 G=deltaD·I+g；自定义合成夹具
