@@ -1,5 +1,9 @@
 /target/
 **/target/
+# crates/modal-design/tests/target 是测试源码目录（不是 Cargo 构建产物），此前误被 **/target/ 吞掉
+# 导致 25 个测试从未入库；只放行这个目录。
+!crates/modal-design/tests/target/
+!crates/modal-design/tests/target/**
 node_modules/
 dist/
 # webui/dist 不再入库（2026-12-10）：它是 vite 的构建产物，daemon 在编译期
