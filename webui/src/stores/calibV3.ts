@@ -94,6 +94,8 @@ export interface CalibV3CurveDraftState {
   rejection: CalibV3CurveRejection | null
 }
 
+export type CalibV3MeasureQueueStatus = 'idle' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+
 export interface CalibV3MeasureState {
   phase: CalibV3MeasurePhase
   job: CalibrationJob | null
@@ -106,6 +108,13 @@ export interface CalibV3MeasureState {
   polling: boolean
   starting: boolean
   cancelling: boolean
+  /** 可选测点队列（加入时校验后的快照）。非空时「开始测量」按顺序逐个执行。 */
+  positionQueue: CalibV3PositionMetadata[]
+  /** 队列当前（或最后停在）的 0 基下标；-1 = 尚未运行或已清空。 */
+  queueIndex: number
+  /** 队列中已经成功完成的测点数。 */
+  queueCompleted: number
+  queueStatus: CalibV3MeasureQueueStatus
 }
 
 export type CalibV3SavedPositionsPhase = 'idle' | 'loading' | 'ready' | 'error'
@@ -309,7 +318,11 @@ export function createInitialCalibV3State(): CalibV3State {
       reportNote: null,
       polling: false,
       starting: false,
-      cancelling: false
+      cancelling: false,
+      positionQueue: [],
+      queueIndex: -1,
+      queueCompleted: 0,
+      queueStatus: 'idle'
     },
     savedPositions: { phase: 'idle', data: null, error: null },
     solve: createInitialSolveState(),
@@ -948,6 +961,10 @@ export interface CalibV3Controller {
   clearMeasureError(): void
   /** 更新可选测量位置草稿（只覆盖传入字段；全部留空 = 不发 position_*）。 */
   setMeasurePositionDraft(patch: CalibV3PositionDraftPatch): void
+  /** 把当前测点草稿加入测点队列（必须有效且带测点 ID；存为快照，之后改草稿不影响已加入项）。 */
+  addMeasurementPosition(): CalibV3Result<CalibV3PositionMetadata>
+  /** 从测点队列移除一项（测量进行中不允许修改队列）。 */
+  removeMeasurementPosition(index: number): CalibV3Result<CalibV3PositionMetadata>
   setSolveGroup(groupId: string): void
   setSolveCurve(curveId: string): void
   /** 更新求解总延迟预算草稿文本（空=不发字段）。 */
@@ -976,6 +993,8 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   const intervalMs = deps.intervalMs ?? 1000
   let timer: TimerHandle | null = null
   let pollingJobId: string | null = null
+  /** 队列运行中当前已创建并等待终态的 job id；创建/转场间隙为 null。 */
+  let activeQueueJobId: string | null = null
   let solveTimer: TimerHandle | null = null
   let solvePollingJobId: string | null = null
   /** T458：对比读取的单调请求序号；只有最新一次请求可以写 state（切组/换工程/重读都作废旧在飞响应）。 */
@@ -1259,30 +1278,61 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   }
 
   async function pollOnce(jobId: string): Promise<void> {
+    if (pollingJobId !== null && pollingJobId !== jobId) return
+    if (state.measure.queueStatus === 'running' && activeQueueJobId !== jobId) return
     try {
       const response = await deps.api.getJob(jobId)
+      if (pollingJobId !== null && pollingJobId !== jobId) return
+      if (state.measure.queueStatus === 'running' && activeQueueJobId !== jobId) return
       state.measure.job = response.job
       const status = response.job.status
       if (status === 'queued' || status === 'running') {
+        if (state.measure.queueStatus === 'cancelled' && activeQueueJobId === jobId) {
+          activeQueueJobId = null
+          stopPolling()
+          state.measure.phase = 'cancelled'
+          return
+        }
         state.measure.phase = 'running'
         scheduleNext(jobId)
         return
       }
       stopPolling()
       if (status === 'succeeded') {
+        if (state.measure.queueStatus === 'cancelled' && activeQueueJobId === jobId) {
+          activeQueueJobId = null
+          state.measure.phase = 'cancelled'
+          return
+        }
+        // 先摘掉队列对当前 job 的引用：报告/已保存测点读取期间重复的 pollOnce 或取消失败不能重入续跑。
+        const queuedRun = state.measure.queueStatus === 'running' && activeQueueJobId === jobId
+        if (queuedRun) activeQueueJobId = null
         state.measure.phase = 'succeeded'
         await loadReport(jobId)
         // 测量成功 = 项目索引可能新增/更新了测点：立刻重读（失败只记在 savedPositions，不影响测量结果展示）。
         await loadSavedPositions()
+        if (queuedRun) await continuePositionQueue()
       } else if (status === 'cancelled') {
         state.measure.phase = 'cancelled'
+        if (state.measure.queueStatus === 'running' && activeQueueJobId === jobId) {
+          activeQueueJobId = null
+          state.measure.queueStatus = 'cancelled'
+        }
       } else {
         state.measure.phase = 'failed'
+        if (state.measure.queueStatus === 'running' && activeQueueJobId === jobId) {
+          activeQueueJobId = null
+          state.measure.queueStatus = 'failed'
+        }
       }
     } catch (error) {
       state.measure.jobError = classifyCalibrationError(error)
       state.measure.phase = 'failed'
       stopPolling()
+      if (state.measure.queueStatus === 'running' && activeQueueJobId === jobId) {
+        activeQueueJobId = null
+        state.measure.queueStatus = 'failed'
+      }
     }
   }
 
@@ -1293,6 +1343,111 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     scheduleNext(jobId)
   }
 
+  function buildCurrentMeasureCheck(): MeasureInputCheck {
+    // sub 组通道来自后端派生结果（组派生不出来时为空 → 不发 bands，不写死通道号）。
+    return buildMeasureRequest({ ...state, subChannels: subGroupChannels(state.groups) })
+  }
+
+  function applyPositionMetadataToDraft(metadata: CalibV3PositionMetadata): void {
+    state.positionIdText = metadata.position_id
+    state.positionLabelText = metadata.position_label ?? ''
+    state.positionRole = metadata.position_role === 'validation' ? 'validation' : 'design'
+    state.positionWeightText = metadata.position_weight === undefined ? '' : String(metadata.position_weight)
+  }
+
+  function queueBusy(): boolean {
+    return state.measure.starting || state.measure.polling || state.measure.queueStatus === 'running' || state.measure.cancelling
+  }
+
+  function addMeasurementPosition(): CalibV3Result<CalibV3PositionMetadata> {
+    if (queueBusy()) {
+      return { ok: false, error: localError('measure_queue_busy', 'calibV3.step1.queueBusy') }
+    }
+    const parsed = parsePositionDraft(
+      state.positionIdText,
+      state.positionLabelText,
+      state.positionRole,
+      state.positionWeightText
+    )
+    if (!parsed.ok) return { ok: false, error: localError('invalid_measure_position', parsed.reasonKey) }
+    if (parsed.metadata === null) {
+      return { ok: false, error: localError('invalid_measure_position', 'calibV3.step1.queueNeedsId') }
+    }
+    state.measure.positionQueue.push(parsed.metadata)
+    return { ok: true, value: parsed.metadata }
+  }
+
+  function removeMeasurementPosition(index: number): CalibV3Result<CalibV3PositionMetadata> {
+    if (queueBusy()) {
+      return { ok: false, error: localError('measure_queue_busy', 'calibV3.step1.queueBusy') }
+    }
+    if (!Number.isInteger(index) || index < 0 || index >= state.measure.positionQueue.length) {
+      return { ok: false, error: localError('measure_queue_item_missing', 'calibV3.step1.queueItemMissing') }
+    }
+    const [removed] = state.measure.positionQueue.splice(index, 1)
+    return { ok: true, value: removed }
+  }
+
+  /** 创建当前测点的一次 single_point_measure 任务。调用方负责已设 starting=true 并通过请求校验。 */
+  async function createMeasureJobForRun(
+    request: CalibV3MeasureJobRequest,
+    queued: boolean
+  ): Promise<CalibV3Result<{ job_id: string }>> {
+    state.measure.report = null
+    state.measure.reportError = null
+    state.measure.reportNote = null
+    try {
+      const created = await deps.api.createMeasureJob(request)
+      state.measure.phase = 'running'
+      state.measure.job = null
+      if (queued) activeQueueJobId = created.job_id
+      startJobPolling(created.job_id)
+      return { ok: true, value: { job_id: created.job_id } }
+    } catch (error) {
+      state.measure.phase = 'failed'
+      state.measure.jobError = classifyCalibrationError(error)
+      if (queued) {
+        activeQueueJobId = null
+        state.measure.queueStatus = 'failed'
+      }
+      return failure(error)
+    } finally {
+      state.measure.starting = false
+    }
+  }
+
+  /** 上一测点确实 succeeded 后才进入下一项；失败/取消/超界都不创建新 job。 */
+  async function continuePositionQueue(): Promise<void> {
+    if (state.measure.queueStatus !== 'running') return
+    if (state.measure.cancelling) {
+      state.measure.queueStatus = 'cancelled'
+      return
+    }
+    const queue = state.measure.positionQueue
+    const currentIndex = state.measure.queueIndex
+    if (currentIndex < 0 || currentIndex >= queue.length) {
+      state.measure.queueStatus = 'failed'
+      return
+    }
+    state.measure.queueCompleted = currentIndex + 1
+    const nextIndex = currentIndex + 1
+    if (nextIndex >= queue.length) {
+      state.measure.queueStatus = 'succeeded'
+      return
+    }
+    state.measure.queueIndex = nextIndex
+    applyPositionMetadataToDraft(queue[nextIndex])
+    const check = buildCurrentMeasureCheck()
+    if (!check.ok) {
+      state.measure.phase = 'failed'
+      state.measure.jobError = localError('invalid_measure_inputs', check.reasonKey)
+      state.measure.queueStatus = 'failed'
+      return
+    }
+    state.measure.starting = true
+    await createMeasureJobForRun(check.request, true)
+  }
+
   async function startMeasurement(): Promise<CalibV3Result<{ job_id: string }>> {
     // T452：任何一次新尝试都先清上一轮请求错误——包含随后被本地守卫拦下、根本没发请求的路径；
     // 否则旧的 409/500 原文会和新一次本地校验提示一起留在页面上（或单独残留）。
@@ -1300,8 +1455,34 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     // detail 必须是 i18n 键：本地守卫错误的 status=0，页面拿不到后端 code，只能翻 detail
     // （英文内部说明会被丢掉，用户读到的会是「校准请求不合法」——与事实不符）。
     if (state.measure.starting) return { ok: false, error: localError('measure_start_in_progress', 'calibV3.step1.measureStarting') }
-    // sub 组通道来自后端派生结果（组派生不出来时为空 → 不发 bands，不写死通道号）。
-    const check = buildMeasureRequest({ ...state, subChannels: subGroupChannels(state.groups) })
+    if (state.measure.queueStatus === 'running' || activeQueueJobId !== null) {
+      return { ok: false, error: localError('measure_start_in_progress', 'calibV3.step1.measureStarting') }
+    }
+    if (state.measure.positionQueue.length > 0) {
+      const first = state.measure.positionQueue[0]
+      applyPositionMetadataToDraft(first)
+      const check = buildCurrentMeasureCheck()
+      if (!check.ok) {
+        // A local validation rejection is not a job result: clear any old queue result and stay idle.
+        state.measure.queueIndex = 0
+        state.measure.queueCompleted = 0
+        state.measure.queueStatus = 'idle'
+        state.measure.phase = 'failed'
+        const error = localError('invalid_measure_inputs', check.reasonKey)
+        state.measure.jobError = error
+        return { ok: false, error }
+      }
+      state.measure.starting = true
+      state.measure.queueIndex = 0
+      state.measure.queueCompleted = 0
+      state.measure.queueStatus = 'running'
+      return createMeasureJobForRun(check.request, true)
+    }
+    // 队列为空：与旧版单点行为一致（直接使用当前草稿的 position_* 字段，全空则不发）。
+    state.measure.queueIndex = -1
+    state.measure.queueCompleted = 0
+    state.measure.queueStatus = 'idle'
+    const check = buildCurrentMeasureCheck()
     if (!check.ok) return { ok: false, error: localError('invalid_measure_inputs', check.reasonKey) }
     state.measure.starting = true
     state.measure.report = null
@@ -1329,9 +1510,15 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     if (jobId === null || state.measure.cancelling) {
       return { ok: false, error: localError('no_active_job', 'calibV3.step1.measureNothingToCancel') }
     }
+    if (state.measure.queueStatus === 'running' && activeQueueJobId === null) {
+      return { ok: false, error: localError('no_active_job', 'calibV3.step1.measureNothingToCancel') }
+    }
     state.measure.cancelling = true
     try {
       await deps.api.cancelJob(jobId)
+      // Once cancellation is accepted for a queued run, a later succeeded poll (race with the worker)
+      // must not move on to the next position or claim the remaining queue succeeded.
+      if (state.measure.queueStatus === 'running') state.measure.queueStatus = 'cancelled'
       await pollOnce(jobId)
       return { ok: true, value: null }
     } catch (error) {
@@ -1344,6 +1531,9 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
 
   function clearMeasurement(): void {
     stopPolling()
+    activeQueueJobId = null
+    // 保留用户编排好的测点列表，只把本轮运行进度归零；空队列单点行为不变。
+    const keptQueue = state.measure.positionQueue
     state.measure = {
       phase: 'idle',
       job: null,
@@ -1353,7 +1543,11 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
       reportNote: null,
       polling: false,
       starting: false,
-      cancelling: false
+      cancelling: false,
+      positionQueue: keptQueue,
+      queueIndex: -1,
+      queueCompleted: 0,
+      queueStatus: 'idle'
     }
   }
 
@@ -1953,6 +2147,8 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     clearMeasurement,
     clearMeasureError,
     setMeasurePositionDraft,
+    addMeasurementPosition,
+    removeMeasurementPosition,
     setSolveGroup,
     setSolveCurve,
     setSolveBudgetText,

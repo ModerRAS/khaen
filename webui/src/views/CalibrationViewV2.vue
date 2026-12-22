@@ -153,8 +153,46 @@ const measureActive = computed(() => {
   const status = state.measure.job?.status
   return state.measure.polling || status === 'queued' || status === 'running' || state.measure.starting
 })
+/** 测点队列非空时，开始按钮按队列首项的元数据校验；其余输入仍来自当前草稿。 */
+const queueStartCheck = computed(() => {
+  const first = state.measure.positionQueue[0]
+  if (first === undefined) return measureCheck.value
+  return buildMeasureRequest({
+    audible: state.audible,
+    project: state.project,
+    channelsText: state.channelsText,
+    levelText: state.levelText,
+    sampleRate: state.sampleRate,
+    targetSplEnabled: state.targetSplEnabled,
+    targetSplText: state.targetSplText,
+    subBandEnabled: state.subBandEnabled,
+    subChannels: subChannels.value,
+    channelLevels: state.channelLevelsText,
+    probeSecondsText: state.probeSecondsText,
+    probeRepeatsText: state.probeRepeatsText,
+    positionIdText: first.position_id,
+    positionLabelText: first.position_label ?? '',
+    positionRole: first.position_role,
+    positionWeightText: first.position_weight === undefined ? '' : String(first.position_weight)
+  })
+})
+const queueLocked = computed(
+  () => state.measure.starting || state.measure.polling || state.measure.queueStatus === 'running' || state.measure.cancelling
+)
+const queueCurrent = computed(() => {
+  const index = state.measure.queueIndex
+  return index >= 0 && index < state.measure.positionQueue.length ? state.measure.positionQueue[index] : null
+})
+const queueRemaining = computed(() => {
+  const status = state.measure.queueStatus
+  if (status !== 'running' && status !== 'failed' && status !== 'cancelled') return []
+  return state.measure.queueIndex >= 0 ? state.measure.positionQueue.slice(state.measure.queueIndex + 1) : []
+})
+const queueRemainingText = computed(() =>
+  queueRemaining.value.map((item) => item.position_label ? `${item.position_id} (${item.position_label})` : item.position_id).join(', ')
+)
 const canStartMeasure = computed(
-  () => state.audible && projectValid.value && measureCheck.value.ok && !measureActive.value && !state.measure.cancelling
+  () => state.audible && projectValid.value && (state.measure.positionQueue.length > 0 ? queueStartCheck.value.ok : measureCheck.value.ok) && !measureActive.value && !state.measure.cancelling
 )
 
 const jobStatusLabel = computed(() => {
@@ -281,6 +319,18 @@ async function cancelMeasure(): Promise<void> {
 function clearMeasure(): void {
   localMeasureError.value = null
   calibV3Controller.clearMeasurement()
+}
+
+function addQueuedPosition(): void {
+  localMeasureError.value = null
+  const result = calibV3Controller.addMeasurementPosition()
+  if (!result.ok) localMeasureError.value = localGuardText(result.error)
+}
+
+function removeQueuedPosition(index: number): void {
+  localMeasureError.value = null
+  const result = calibV3Controller.removeMeasurementPosition(index)
+  if (!result.ok) localMeasureError.value = localGuardText(result.error)
 }
 
 /** T452：改测量草稿（通道/授权/目标声压/电平/采样率/探针）后，上一轮创建失败的旧提示不能粘着；
@@ -1078,6 +1128,70 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
               autocomplete="off"
             />
           </label>
+        </div>
+        <div class="c3-position-queue" data-testid="measure-position-queue">
+          <div class="k-between">
+            <div>
+              <h5>{{ t('calibV3.step1.queueTitle') }}</h5>
+              <p class="k-small k-dim">{{ t('calibV3.step1.queueHint') }}</p>
+            </div>
+            <button
+              class="k-btn ghost c3-queue-add"
+              data-testid="measure-position-queue-add"
+              type="button"
+              :disabled="queueLocked"
+              @click="addQueuedPosition"
+            >
+              {{ t('calibV3.step1.queueAdd') }}
+            </button>
+          </div>
+          <p v-if="state.measure.positionQueue.length === 0" class="k-small k-dim" data-testid="measure-position-queue-empty">
+            {{ t('calibV3.step1.queueEmpty') }}
+          </p>
+          <ol v-else class="c3-position-queue-list">
+            <li
+              v-for="(item, index) in state.measure.positionQueue"
+              :key="`${item.position_id}-${index}`"
+              class="c3-position-queue-item"
+              data-testid="measure-position-queue-item"
+            >
+              <span class="k-mono">{{ item.position_id }}</span>
+              <span v-if="item.position_label"> · {{ item.position_label }}</span>
+              <span> · {{ t(item.position_role === 'validation' ? 'calibV3.step1.positionRoleValidation' : 'calibV3.step1.positionRoleDesign') }}</span>
+              <span v-if="item.position_weight !== undefined"> · {{ t('calibV3.step1.queueWeight', { weight: item.position_weight }) }}</span>
+              <button
+                class="k-btn ghost c3-queue-remove"
+                data-testid="measure-position-queue-remove"
+                type="button"
+                :disabled="queueLocked"
+                @click="removeQueuedPosition(index)"
+              >
+                {{ t('calibV3.step1.queueRemove') }}
+              </button>
+            </li>
+          </ol>
+          <template v-if="state.measure.positionQueue.length > 0">
+            <p
+              v-if="state.measure.queueStatus === 'running' && queueCurrent"
+              class="k-small c3-position-queue-status"
+              data-testid="measure-position-queue-status"
+              role="status"
+            >
+              {{ t('calibV3.step1.queueProgress', { current: state.measure.queueIndex + 1, total: state.measure.positionQueue.length, id: queueCurrent.position_id }) }}
+            </p>
+            <p v-else-if="state.measure.queueStatus === 'succeeded'" class="k-small c3-position-queue-status" data-testid="measure-position-queue-status" role="status">
+              {{ t('calibV3.step1.queueAllSucceeded', { total: state.measure.positionQueue.length }) }}
+            </p>
+            <p v-else-if="state.measure.queueStatus === 'failed'" class="k-small warn c3-position-queue-status" data-testid="measure-position-queue-status" role="status">
+              {{ t('calibV3.step1.queueFailed', { current: state.measure.queueIndex + 1, total: state.measure.positionQueue.length, id: queueCurrent?.position_id ?? '' }) }}
+            </p>
+            <p v-else-if="state.measure.queueStatus === 'cancelled'" class="k-small warn c3-position-queue-status" data-testid="measure-position-queue-status" role="status">
+              {{ t('calibV3.step1.queueCancelled', { current: state.measure.queueIndex + 1, total: state.measure.positionQueue.length, id: queueCurrent?.position_id ?? '' }) }}
+            </p>
+            <p v-if="queueRemaining.length > 0" class="k-small k-dim" data-testid="measure-position-queue-remaining">
+              {{ t('calibV3.step1.queueRemaining', { count: queueRemaining.length, ids: queueRemainingText }) }}
+            </p>
+          </template>
         </div>
       </div>
       <p v-if="measureInputError" class="c3-error" role="alert">{{ measureInputError }}</p>
