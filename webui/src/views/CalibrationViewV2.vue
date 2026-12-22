@@ -1086,114 +1086,6 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
       <p class="k-small k-dim c3-target-hint">{{ t('calibV3.step1.targetHint') }}</p>
       <p v-if="!projectValid" class="c3-error" role="alert">{{ t('calibV3.step1.projectInvalid') }}</p>
 
-      <div class="c3-position">
-        <h4>{{ t('calibV3.step1.positionTitle') }}</h4>
-        <p class="k-small k-dim">{{ t('calibV3.step1.positionHint') }}</p>
-        <div class="c3-fields">
-          <label class="c3-field">
-            <span>{{ t('calibV3.step1.positionId') }}</span>
-            <input
-              v-model="state.positionIdText"
-              class="c3-position-id"
-              type="text"
-              maxlength="64"
-              autocomplete="off"
-              spellcheck="false"
-            />
-          </label>
-          <label class="c3-field">
-            <span>{{ t('calibV3.step1.positionLabel') }}</span>
-            <input
-              v-model="state.positionLabelText"
-              class="c3-position-label"
-              type="text"
-              maxlength="128"
-              autocomplete="off"
-            />
-          </label>
-          <label class="c3-field">
-            <span>{{ t('calibV3.step1.positionRole') }}</span>
-            <select v-model="state.positionRole" class="c3-position-role">
-              <option value="design">{{ t('calibV3.step1.positionRoleDesign') }}</option>
-              <option value="validation">{{ t('calibV3.step1.positionRoleValidation') }}</option>
-            </select>
-          </label>
-          <label class="c3-field">
-            <span>{{ t('calibV3.step1.positionWeight') }}</span>
-            <input
-              v-model="state.positionWeightText"
-              class="c3-position-weight"
-              type="text"
-              inputmode="decimal"
-              autocomplete="off"
-            />
-          </label>
-        </div>
-        <div class="c3-position-queue" data-testid="measure-position-queue">
-          <div class="k-between">
-            <div>
-              <h5>{{ t('calibV3.step1.queueTitle') }}</h5>
-              <p class="k-small k-dim">{{ t('calibV3.step1.queueHint') }}</p>
-            </div>
-            <button
-              class="k-btn ghost c3-queue-add"
-              data-testid="measure-position-queue-add"
-              type="button"
-              :disabled="queueLocked"
-              @click="addQueuedPosition"
-            >
-              {{ t('calibV3.step1.queueAdd') }}
-            </button>
-          </div>
-          <p v-if="state.measure.positionQueue.length === 0" class="k-small k-dim" data-testid="measure-position-queue-empty">
-            {{ t('calibV3.step1.queueEmpty') }}
-          </p>
-          <ol v-else class="c3-position-queue-list">
-            <li
-              v-for="(item, index) in state.measure.positionQueue"
-              :key="`${item.position_id}-${index}`"
-              class="c3-position-queue-item"
-              data-testid="measure-position-queue-item"
-            >
-              <span class="k-mono">{{ item.position_id }}</span>
-              <span v-if="item.position_label"> · {{ item.position_label }}</span>
-              <span> · {{ t(item.position_role === 'validation' ? 'calibV3.step1.positionRoleValidation' : 'calibV3.step1.positionRoleDesign') }}</span>
-              <span v-if="item.position_weight !== undefined"> · {{ t('calibV3.step1.queueWeight', { weight: item.position_weight }) }}</span>
-              <button
-                class="k-btn ghost c3-queue-remove"
-                data-testid="measure-position-queue-remove"
-                type="button"
-                :disabled="queueLocked"
-                @click="removeQueuedPosition(index)"
-              >
-                {{ t('calibV3.step1.queueRemove') }}
-              </button>
-            </li>
-          </ol>
-          <template v-if="state.measure.positionQueue.length > 0">
-            <p
-              v-if="state.measure.queueStatus === 'running' && queueCurrent"
-              class="k-small c3-position-queue-status"
-              data-testid="measure-position-queue-status"
-              role="status"
-            >
-              {{ t('calibV3.step1.queueProgress', { current: state.measure.queueIndex + 1, total: state.measure.positionQueue.length, id: queueCurrent.position_id }) }}
-            </p>
-            <p v-else-if="state.measure.queueStatus === 'succeeded'" class="k-small c3-position-queue-status" data-testid="measure-position-queue-status" role="status">
-              {{ t('calibV3.step1.queueAllSucceeded', { total: state.measure.positionQueue.length }) }}
-            </p>
-            <p v-else-if="state.measure.queueStatus === 'failed'" class="k-small warn c3-position-queue-status" data-testid="measure-position-queue-status" role="status">
-              {{ t('calibV3.step1.queueFailed', { current: state.measure.queueIndex + 1, total: state.measure.positionQueue.length, id: queueCurrent?.position_id ?? '' }) }}
-            </p>
-            <p v-else-if="state.measure.queueStatus === 'cancelled'" class="k-small warn c3-position-queue-status" data-testid="measure-position-queue-status" role="status">
-              {{ t('calibV3.step1.queueCancelled', { current: state.measure.queueIndex + 1, total: state.measure.positionQueue.length, id: queueCurrent?.position_id ?? '' }) }}
-            </p>
-            <p v-if="queueRemaining.length > 0" class="k-small k-dim" data-testid="measure-position-queue-remaining">
-              {{ t('calibV3.step1.queueRemaining', { count: queueRemaining.length, ids: queueRemainingText }) }}
-            </p>
-          </template>
-        </div>
-      </div>
       <p v-if="measureInputError" class="c3-error" role="alert">{{ measureInputError }}</p>
 
       <div class="k-row actions c3-measure-actions">
@@ -1221,6 +1113,119 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
         <p class="k-small k-dim">{{ t('calibV3.step1.projectHint') }}</p>
         <p class="k-small k-dim">{{ t('calibV3.step1.channelsHint') }} {{ t('calibV3.step1.levelHint') }}</p>
         <p class="k-small k-dim">{{ t('calibV3.step1.pointUnavailableWhy') }}</p>
+      </details>
+
+      <!-- 可选/高级：默认折叠，避免把手机上的「开始测量」挤出首屏或撑高页面。 -->
+      <details class="c3-more c3-position-details" data-testid="measure-position-more">
+        <summary>{{ t('calibV3.step1.positionMore') }}</summary>
+        <div class="c3-position">
+          <h4>{{ t('calibV3.step1.positionTitle') }}</h4>
+          <p class="k-small k-dim">{{ t('calibV3.step1.positionHint') }}</p>
+          <div class="c3-fields">
+            <label class="c3-field">
+              <span>{{ t('calibV3.step1.positionId') }}</span>
+              <input
+                v-model="state.positionIdText"
+                class="c3-position-id"
+                type="text"
+                maxlength="64"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </label>
+            <label class="c3-field">
+              <span>{{ t('calibV3.step1.positionLabel') }}</span>
+              <input
+                v-model="state.positionLabelText"
+                class="c3-position-label"
+                type="text"
+                maxlength="128"
+                autocomplete="off"
+              />
+            </label>
+            <label class="c3-field">
+              <span>{{ t('calibV3.step1.positionRole') }}</span>
+              <select v-model="state.positionRole" class="c3-position-role">
+                <option value="design">{{ t('calibV3.step1.positionRoleDesign') }}</option>
+                <option value="validation">{{ t('calibV3.step1.positionRoleValidation') }}</option>
+              </select>
+            </label>
+            <label class="c3-field">
+              <span>{{ t('calibV3.step1.positionWeight') }}</span>
+              <input
+                v-model="state.positionWeightText"
+                class="c3-position-weight"
+                type="text"
+                inputmode="decimal"
+                autocomplete="off"
+              />
+            </label>
+          </div>
+          <div class="c3-position-queue" data-testid="measure-position-queue">
+            <div class="k-between">
+              <div>
+                <h5>{{ t('calibV3.step1.queueTitle') }}</h5>
+                <p class="k-small k-dim">{{ t('calibV3.step1.queueHint') }}</p>
+              </div>
+              <button
+                class="k-btn ghost c3-queue-add"
+                data-testid="measure-position-queue-add"
+                type="button"
+                :disabled="queueLocked"
+                @click="addQueuedPosition"
+              >
+                {{ t('calibV3.step1.queueAdd') }}
+              </button>
+            </div>
+            <p v-if="state.measure.positionQueue.length === 0" class="k-small k-dim" data-testid="measure-position-queue-empty">
+              {{ t('calibV3.step1.queueEmpty') }}
+            </p>
+            <ol v-else class="c3-position-queue-list">
+              <li
+                v-for="(item, index) in state.measure.positionQueue"
+                :key="`${item.position_id}-${index}`"
+                class="c3-position-queue-item"
+                data-testid="measure-position-queue-item"
+              >
+                <span class="k-mono">{{ item.position_id }}</span>
+                <span v-if="item.position_label"> · {{ item.position_label }}</span>
+                <span> · {{ t(item.position_role === 'validation' ? 'calibV3.step1.positionRoleValidation' : 'calibV3.step1.positionRoleDesign') }}</span>
+                <span v-if="item.position_weight !== undefined"> · {{ t('calibV3.step1.queueWeight', { weight: item.position_weight }) }}</span>
+                <button
+                  class="k-btn ghost c3-queue-remove"
+                  data-testid="measure-position-queue-remove"
+                  type="button"
+                  :disabled="queueLocked"
+                  @click="removeQueuedPosition(index)"
+                >
+                  {{ t('calibV3.step1.queueRemove') }}
+                </button>
+              </li>
+            </ol>
+            <template v-if="state.measure.positionQueue.length > 0">
+              <p
+                v-if="state.measure.queueStatus === 'running' && queueCurrent"
+                class="k-small c3-position-queue-status"
+                data-testid="measure-position-queue-status"
+                role="status"
+              >
+                {{ t('calibV3.step1.queueProgress', { current: state.measure.queueIndex + 1, total: state.measure.positionQueue.length, id: queueCurrent.position_id }) }}
+              </p>
+              <p v-else-if="state.measure.queueStatus === 'succeeded'" class="k-small c3-position-queue-status" data-testid="measure-position-queue-status" role="status">
+                {{ t('calibV3.step1.queueAllSucceeded', { total: state.measure.positionQueue.length }) }}
+              </p>
+              <p v-else-if="state.measure.queueStatus === 'failed'" class="k-small warn c3-position-queue-status" data-testid="measure-position-queue-status" role="status">
+                {{ t('calibV3.step1.queueFailed', { current: state.measure.queueIndex + 1, total: state.measure.positionQueue.length, id: queueCurrent?.position_id ?? '' }) }}
+              </p>
+              <p v-else-if="state.measure.queueStatus === 'cancelled'" class="k-small warn c3-position-queue-status" data-testid="measure-position-queue-status" role="status">
+                {{ t('calibV3.step1.queueCancelled', { current: state.measure.queueIndex + 1, total: state.measure.positionQueue.length, id: queueCurrent?.position_id ?? '' }) }}
+              </p>
+              <p v-if="queueRemaining.length > 0" class="k-small k-dim" data-testid="measure-position-queue-remaining">
+                {{ t('calibV3.step1.queueRemaining', { count: queueRemaining.length, ids: queueRemainingText }) }}
+              </p>
+            </template>
+          </div>
+        </div>
       </details>
 
       <!-- 高级（折叠）：逐通道电平 + 探针。手机首屏只留「开始测量」，细节按需展开。 -->

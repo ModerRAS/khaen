@@ -90,6 +90,7 @@ export default {
       probeHint: '只影响闭环探针（0.25–5 秒、1–8 遍）；留空用后台缺省的 1 秒 1 遍。',
       probeInvalid: '探针参数不合法：时长 0.25–5 秒、遍数 1–8，或留空。',
       positionTitle: '测量位置（可选）',
+  positionMore: '多点测量与测点队列（可选）',
       positionHint: '全部留空 = 保持原来的单点测量不变。要测多个位置：测点 ID 填一个位置，换一个不同的测点 ID 再点「开始测量」即可重复测量，后台会按位置分别记录。',
       positionId: '测点 ID（可选）',
       positionLabel: '测点名称（可选）',

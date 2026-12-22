@@ -88,6 +88,7 @@ export default {
       probeHint: 'Only affects the closed-loop probe (0.25–5 seconds, 1–8 repeats); empty uses the backend default of 1 second × 1 repeat.',
       probeInvalid: 'Probe settings are invalid: 0.25–5 seconds, 1–8 repeats, or leave them empty.',
       positionTitle: 'Measurement position (optional)',
+  positionMore: 'Multi-position measurement and position queue (optional)',
       positionHint: 'Leave everything blank to keep the original single-point measurement. To measure multiple positions, enter a position ID, and repeat "Start measurement" with a different position ID each time; the backend stores each position separately.',
       positionId: 'Position ID (optional)',
       positionLabel: 'Position name (optional)',

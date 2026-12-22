@@ -281,3 +281,14 @@ test('测量摘要页面包含已登记测点汇总与中英文案', () => {
   assert.match(zh, /已登记的测量位置/)
   assert.match(en, /Registered measurement positions/)
 })
+
+
+test('多点测点区默认折叠在后面，不挤占手机首屏的开始测量', () => {
+  const view = readFileSync(join(ROOT, 'src/views/CalibrationViewV2.vue'), 'utf8')
+  const start = view.indexOf('class="k-btn primary c3-start"')
+  const details = view.indexOf('data-testid="measure-position-more"')
+  const role = view.indexOf('class="c3-position-role"')
+  assert.ok(start >= 0 && details > start && role > details, '折叠测点区必须位于开始测量按钮之后')
+  assert.ok(view.includes('data-testid="measure-position-more"') && /<details[^>]*measure-position-more[\s\S]*?<summary>/.test(view), '测点区必须是带摘要的默认折叠 details')
+  assert.ok(!/<details[^>]*measure-position-more[^>]*\bopen\b/.test(view), '测点区不能默认展开')
+})
