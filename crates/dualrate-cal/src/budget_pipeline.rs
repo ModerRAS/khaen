@@ -64,6 +64,13 @@ pub struct BudgetCouplingSummary {
     pub accepted_refinements: usize,
     /// 最终收敛轮内每次找到更优候选时的 J 值（严格下降；均来自真实重算，不是估计）。
     pub objective_history: Vec<f64>,
+    /// 同一共同 D 上、未替换HF的既有标准联合结果 J_total；用于判断预算替换是否真的改善整体目标。
+    pub standard_joint_objective_j_total: Option<f64>,
+    /// 本预算候选（预算HF替换后重算）的统一目标 J_total。
+    pub budget_objective_j_total: Option<f64>,
+    /// true=预算候选整体J严格低于同D标准联合；false=预算替换反而退步；None=基线不可用。
+    /// 仅统一目标比较，不替代系统质量门/真实试听或 Dirac 验收。
+    pub beats_standard_joint_baseline: Option<bool>,
     /// 收敛定义的边界说明（非全局最优证明）。
     pub note: String,
 }
@@ -336,6 +343,8 @@ pub fn calibrate_with_hf_delay_budget(
     let best = final_best.context("内部错误：收敛后缺少候选组合")?;
     let designed = best.designed;
     let mut joint = final_joint.context("内部错误：收敛后缺少联合结果")?;
+    let standard_baseline_j_total =
+        Some(joint.final_stage().objective.j_total).filter(|value| value.is_finite());
     // budget_report 是最终 HF 的纯投影；重新绑定 D 字段由设计结果本身携带。
     let selected_d = designed
         .budget
@@ -359,6 +368,11 @@ pub fn calibrate_with_hf_delay_budget(
     }
     let objective = best.objective;
     let final_objective_for_note = objective.j_total;
+    let budget_j_total = Some(objective.j_total).filter(|value| value.is_finite());
+    let beats_standard_joint_baseline = match (standard_baseline_j_total, budget_j_total) {
+        (Some(baseline), Some(candidate)) => Some(candidate < baseline),
+        _ => None,
+    };
     let lf_max_gain_db = best.lf_max_gain_db;
     joint.stages.push(StageReport {
         name: "5 预算 HF/LF 固定分支交替与预算约束组合选择".to_string(),
@@ -389,6 +403,9 @@ pub fn calibrate_with_hf_delay_budget(
         evaluated_combinations: total_evaluated,
         accepted_refinements: final_accepted_refinements,
         objective_history: final_objective_history,
+        standard_joint_objective_j_total: standard_baseline_j_total,
+        budget_objective_j_total: budget_j_total,
+        beats_standard_joint_baseline,
         note: "收敛指共同 D 稳定且固定预算 HF 下的 LF 更新与再次 HF 重设计完成；候选按统一目标 J 选最优。块坐标下降非全局最优，未覆盖 MIMO/重采样/保护等跨阶段延迟分配，也不是 Dirac 验收。".to_string(),
     };
 
@@ -480,6 +497,19 @@ mod tests {
             Some(out.joint.final_stage().objective.j_total)
         );
         assert!(out.coupling.note.contains("块坐标下降"));
+        assert!(out
+            .coupling
+            .standard_joint_objective_j_total
+            .is_some_and(f64::is_finite));
+        assert_eq!(
+            out.coupling.budget_objective_j_total,
+            Some(out.joint.final_stage().objective.j_total)
+        );
+        assert_eq!(
+            out.coupling.beats_standard_joint_baseline,
+            Some(false),
+            "当前合成夹具预算替换是退步：相对种子J改善不等于超过同D标准联合"
+        );
         assert_eq!(
             out.budget_report["schema"],
             serde_json::json!(HF_BUDGET_REPORT_SCHEMA)
