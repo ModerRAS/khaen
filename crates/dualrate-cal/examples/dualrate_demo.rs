@@ -593,6 +593,7 @@ fn main() -> Result<()> {
     // 用户 2026-12-16 裁定：不做分频合并后的 per-lane FIR；W_HF 放 HF lane 的 fold FIR。
     let mut mixed_phase_note = None;
     let mut mixed_phase_metrics = None;
+    let mut hf_budget_report = None;
     if args.hf_mixed_phase {
         let t_mixed_phase = Instant::now();
         let budget_mode = budget_mode_from_args(&args)?;
@@ -663,6 +664,7 @@ fn main() -> Result<()> {
         };
         let mixed_phase_ms =
             pre_budget_hf_ms.unwrap_or_else(|| t_mixed_phase.elapsed().as_secs_f64() * 1000.0);
+        hf_budget_report = khaen_dualrate_cal::budget_report::hf_budget_report(&designed)?;
         let lanes = designed.solution.fir.len();
         let max_phase = designed
             .lanes
@@ -1451,6 +1453,7 @@ fn main() -> Result<()> {
         "joint_options": { "hf_mode": format!("{:?}", args.hf_mode), "hf_phase": format!("{:?}", args.hf_phase), "joint_rounds": args.joint_rounds, "lf_taps": opts.lf_taps, "hf_taps": opts.hf_taps, "hf_mixed_phase": args.hf_mixed_phase, "hf_mixed_phase_multi": args.hf_mixed_phase_multi, "hf_mixed_phase_multi_align": args.hf_mixed_phase_multi_align },
         "mixed_phase_note": mixed_phase_note,
         "mixed_phase_metrics": mixed_phase_metrics.as_ref().map(|(m, h)| json!({ "system": m, "hf_500_16k": h })),
+        "hf_budget_report": hf_budget_report,
         "design_ms": design_ms,
         "stages": res.stages,
         "hf_only": hf_only_stage,

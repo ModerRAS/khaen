@@ -1084,6 +1084,27 @@ mod tests {
         assert_eq!(result.lanes.len(), 2);
         assert_eq!(result.lanes[0].speaker, 0);
         assert_eq!(result.lanes[1].speaker, 1);
+        let report = crate::budget_report::hf_budget_report(&result)
+            .unwrap()
+            .expect("fallback result must yield a diagnostic report");
+        assert_eq!(report["mode"], "support_fallback");
+        assert_eq!(report["feasible"], true);
+        assert_eq!(report["selected"]["lanes"].as_array().unwrap().len(), 2);
+        assert_eq!(report["selected"]["retained_support_count"], 1);
+        assert_eq!(report["selected"]["total_support_count"], 2);
+        assert_eq!(report["selected"]["withdrawn_supports"][0]["lane"], 2);
+        assert_eq!(
+            report["selected"]["withdrawn_supports"][0]["role"],
+            "Support"
+        );
+        assert!(!report["selected"]["withdrawn_supports"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .is_empty());
+        assert!(!report["candidates"][0]["withdrawn_lanes"]
+            .as_array()
+            .unwrap()
+            .is_empty());
         assert_eq!(result.solution.fir.len(), 3);
         assert_eq!(result.solution.fir[0], result.lanes[0].design.coeffs);
         assert_eq!(result.solution.fir[1], result.lanes[1].design.coeffs);
@@ -1179,6 +1200,51 @@ mod tests {
         assert!(sol.feasible);
         assert_eq!(sol.selected.system_target_delay_samples, 1200);
         assert_eq!(sol.selected.lanes.len(), 2);
+        let report = crate::budget_report::hf_budget_report(&result)
+            .unwrap()
+            .expect("budget result must yield a diagnostic report");
+        assert_eq!(
+            report["schema"],
+            crate::budget_report::HF_BUDGET_REPORT_SCHEMA
+        );
+        assert_eq!(report["mode"], "common_delay");
+        assert_eq!(report["feasible"], true);
+        assert_eq!(report["budget"]["total_delay_ms"], 60.0);
+        assert_eq!(report["budget"]["total_budget_samples"], 2880);
+        assert_eq!(report["budget"]["other_stages_samples"], 480);
+        assert_eq!(report["budget"]["available_for_fir_samples"], 2400);
+        assert_eq!(report["selected"]["system_target_delay_samples"], 1200);
+        let lanes = report["selected"]["lanes"].as_array().unwrap();
+        assert_eq!(lanes.len(), 2);
+        for lane in lanes {
+            assert_eq!(lane["feasible"], true);
+            assert_eq!(lane["quality_gates"]["accepted"], true);
+            assert_eq!(lane["quality_gates"]["passed"], true);
+            assert_eq!(
+                lane["quality_gates"]["failures"].as_array().unwrap().len(),
+                0
+            );
+            assert_eq!(lane["pre_ringing"]["window_ms"], 2.0);
+            assert_eq!(lane["pre_ringing"]["passed"], true);
+            let gd = &lane["predicted"]["estimated_group_delay"];
+            assert_eq!(gd["model_only"], true);
+            let min = gd["min_samples"].as_f64().unwrap();
+            let max = gd["max_samples"].as_f64().unwrap();
+            let mean = gd["mean_samples"].as_f64().unwrap();
+            assert!(min.is_finite() && mean.is_finite() && max.is_finite());
+            assert!(min <= mean + 1e-12 && mean <= max + 1e-12);
+            assert!(lane["phase_policy"].is_object());
+        }
+        assert!(!report["candidates"].as_array().unwrap().is_empty());
+        assert!(report["candidates"][0]["lanes"][0]
+            .get("predicted")
+            .is_none());
+        let mut without_budget = result.clone();
+        without_budget.budget = None;
+        without_budget.support_fallback = None;
+        assert!(crate::budget_report::hf_budget_report(&without_budget)
+            .unwrap()
+            .is_none());
         b.system_delay_candidates_samples = vec![0];
         o.budget = Some(b);
         let err = format!(
