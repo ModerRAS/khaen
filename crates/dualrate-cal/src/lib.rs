@@ -46,11 +46,14 @@ pub mod hf_mixed_phase;
 pub mod joint;
 pub mod lf_mimo;
 pub mod linalg;
+pub mod measured_plant;
 pub mod metrics;
 pub mod model;
 pub mod plot;
 pub mod sim;
 pub mod verify;
+
+pub use measured_plant::{plant_from_measured_irs, MeasuredPositionIrs};
 
 pub use model::{
     DualRateConfig, HfMode, HfSolution, LfSolution, PhaseMode, PlantSet, TargetCurve, Weights,
