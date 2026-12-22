@@ -234,7 +234,7 @@ export interface AudioProfileController {
   applyChain(profile: AudioProfile): Promise<ProfileChainOutcome>
   abortApply(): Promise<boolean>
   startTest(request: SpeakerTestRequest): Promise<SpeakerTestAck | null>
-  /** T480：成功返回 `ack.stopped`（幂等 false = 没有测试音在响）；失败或未取到执行权返回 null。 */
+  /** 成功返回 `ack.stopped`（幂等 false = 没有测试音在响）；失败或未取到执行权返回 null。 */
   stopTest(): Promise<boolean | null>
   /** 清理测试音本地状态（页面倒计时归零后调用；不请求后端）。 */
   clearTest(): void

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 音频格式页（M3 / 任务 T53）——接真实控制面两阶段接口（T70f-b 转发 rt-host）。
+ * 音频格式页（M3）——接真实控制面两阶段接口（经 daemon 转发 rt-host）。
  *
  * 数据来源：
  * - GET /api/status（5s 轮询）：format.plan_rate / device_rate / rate_asserted / block_frames /
@@ -9,7 +9,7 @@
  *   （不读 /api/status 里恒为 null 的 format.aes67）；
  * - POST /api/format {sample_rate?, chunksize?} → POST /api/commit {engine_token}：两阶段；
  * - POST /api/device/retry：rate_asserted=false 时请求设备监督器立即重试一次并回读
- *   （T402：单击先弹二次确认，确认后才发请求；它会改设备监督器的重试节奏，可能短暂中断音频）；
+ *   （单击先弹二次确认，确认后才发请求；它会改设备监督器的重试节奏，可能短暂中断音频）；
  * - abort：POST /api/abort 丢弃草稿。
  *
  * 诚实边界（不把"控制面已切换"说成"设备已生效"）：
@@ -397,7 +397,7 @@ async function applyFormatPatch(): Promise<void> {
   const draft = await prepareFormat(patch)
   if (draft === null) {
     // store 的 prepare/commit 失败不抛异常，原因在 controlState.error；直接用通用
-    // 「后台没有返回草稿」会吞掉 daemon 的 code/message（T407：toast 与顶栏「应用全部」都丢）。
+    // 「后台没有返回草稿」会吞掉 daemon 的 code/message。
     throw new Error(controlErrorMessage(controlState.error) ?? t('formatPage.apply.prepareFailed'))
   }
   const ack = await commitControlDraft()
@@ -460,7 +460,7 @@ async function onAbort(): Promise<void> {
   }
 }
 
-/* ---------------------------------------------- 重试回读的二次确认门（T402） */
+/* ---------------------------------------------- 重试回读的二次确认门 */
 
 /** 「重试回读」的确认门：单击只摆确认框（不碰设备监督器），确认后才发一次请求。 */
 const {
@@ -791,7 +791,7 @@ function onRefresh(): void {
       {{ t('common.loading') }}
     </div>
 
-    <!-- 二次确认（T402）：重试回读会让设备监督器立刻重读设备速率/状态，可能短暂中断音频，但不改配置。 -->
+    <!-- 二次确认：重试回读会让设备监督器立刻重读设备速率/状态，可能短暂中断音频，但不改配置。 -->
     <ConfirmDialog
       :open="retryConfirm !== null"
       :title="retryConfirm?.title ?? ''"

@@ -1,10 +1,10 @@
 /**
  * M3 控制面契约 fixture（DEV / TEST ONLY；scripts/ 不进 dist）。
  *
- * 与真实 daemon/rt-host 控制面的字段一致（T70f-b 转发；语义见 crates/host/src/control/mod.rs）：
+ * 与真实 daemon/rt-host 控制面的字段一致（经 daemon 转发；语义见 crates/host/src/control/mod.rs）：
  * - mute / mode / format / version / base plan；
  * - fixture 'wired'：控制通道可用（mute/surface/commit 都真实生效，模拟 rt-host 在线）；
- * - fixture 'unavailable'：T70f-b 链路不可用（写操作 503 host_link_unavailable），
+ * - fixture 'unavailable'：链路不可用（写操作 503 host_link_unavailable），
  *   页面应如实显示「控制通道不可用」而不是假成功。
  *
  * 历史版本/时间戳固定，保证 mock 可复现（不依赖当前时间）。

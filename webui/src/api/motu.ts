@@ -1,5 +1,5 @@
 /**
- * MOTU 设备 REST 客户端（T57 后端实际实现；docs/API.md v1.1 §3 / §4.1）。
+ * MOTU 设备 REST 客户端（后端实际实现；docs/API.md v1.1 §3 / §4.1）。
  *
  * 端点（以后端 crates/daemon/src/motu/api.rs 为准，不靠猜）：
  * - GET  /api/motu          只读设备快照（恒 200；拿不到的字段 null + reasons，不编数值）；

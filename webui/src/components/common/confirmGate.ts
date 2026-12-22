@@ -1,12 +1,12 @@
 /**
- * 「会出声 / 会中断音频 / 会换版本 / 会动设备」动作的统一二次确认文案（T378 / T402）。
+ * 「会出声 / 会中断音频 / 会换版本 / 会动设备」动作的统一二次确认文案。
  *
  * 背景（2026-12-14 真机只读巡检 HANDOFF/20261214-khaen-webui-e2e/REPORT.md §3/§4 的 F1/F2/F3/F8）：
  * 三处「一单击就动设备」——逐喇叭测试音（22 个通道 + 全部依次测）、音量页解除静音、
  * 系统页引擎启停 chip——单击即发写请求、没有二次确认；而工作区规则要求出声必须落在
  * 允许的时间窗内且用户当轮明确许可（C:\\WorkSpace\\Audio\\AGENTS.md §5.1）。
- * 先例：路由预设已在 T367 改成「总是先确认」（components/routing/presetConfirm.ts）。
- * T402 补齐静态审计（HANDOFF/20261215-khaen-webui-e2e/STATIC-DIFF.md §6.2/§7 的 F4/F5/F8 遗留）：
+ * 先例：路由预设已改成「总是先确认」（components/routing/presetConfirm.ts）。
+ * 补齐静态审计（HANDOFF/20261215-khaen-webui-e2e/STATIC-DIFF.md §6.2/§7 的 F4/F5/F8 遗留）：
  * 系统页「一键更新 / 回滚」（会下载校验、切版本并重启服务，音频中断若干秒）与
  * 格式页「重试回读」（会让设备监督器立刻重读设备速率/状态，可能短暂中断，不改配置）。
  * 只读的「检查更新」不在此列：它不改任何状态，不弹确认。
@@ -142,8 +142,8 @@ export function retryReadbackConfirm(t: ConfirmTranslate): ConfirmPrompt {
 }
 
 /**
- * 「方案历史回滚」确认（T486）：回滚会切回旧方案并 commit，引擎按新方案重配（可能短暂中断音频）；
- * 历史不删除（daemon 新建一个回滚版本）。沿用 T378/T402 的统一二次确认门。
+ * 「方案历史回滚」确认：回滚会切回旧方案并 commit，引擎按新方案重配（可能短暂中断音频）；
+ * 历史不删除（daemon 新建一个回滚版本）。沿用统一的二次确认门。
  */
 export function planRollbackConfirm(t: ConfirmTranslate, input: { version: number }): ConfirmPrompt {
   return {

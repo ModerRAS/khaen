@@ -1,5 +1,5 @@
 /**
- * 校准 store（PLAN §4.7 / §10；任务 T37）。
+ * 校准 store（PLAN §4.7 / §10）。
  *
  * 职责：
  * - 向导数据：GET /api/calibration/wizard（配置+默认值）与 GET /api/calibration/wizard/state（每步 gate）；

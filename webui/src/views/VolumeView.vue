@@ -14,7 +14,7 @@
  * - 失败显示 daemon 原始 code + message（不写“未知错误”）；
  * - 当前值不可读时显示 daemon 给的具体原因，不拿 0 dB 冒充（D-008）。
  *
- * 静音恢复状态（T44，docs/API.md §14）：rt-host 重启后 daemon 按用户上次的静音意图恢复，
+ * 静音恢复状态（docs/API.md §14）：rt-host 重启后 daemon 按用户上次的静音意图恢复，
  * 本页显示事实（状态 / 原因 / 期望与实测是否一致），**不加警告样式、不加感叹号**
  * （D-026：显示状态而不是警告）；字段全部来自 /api/status，缺字段显示「未上报」。
  */
@@ -86,7 +86,7 @@ const sliderMin = VOLUME_DB_MIN
 const sliderMax = VOLUME_DB_MAX
 const sliderStep = VOLUME_DB_STEP
 
-/* ---------------------------------------------------------- 静音恢复状态（T44） */
+/* ---------------------------------------------------------- 静音恢复状态 */
 
 const restoreState = computed<string | null>(() => restore.value?.restoreState ?? null)
 const attemptsText = computed<string | null>(() => {
@@ -264,7 +264,7 @@ async function commitDb(): Promise<void> {
 async function toggleMute(value?: string | number | boolean): Promise<void> {
   if (busy.value || muted.value === null) return
   const next = typeof value === 'boolean' ? value : !muted.value
-  // T378：打开静音（true）只会变安静，直接下发；解除静音（false）会让声音立刻出来，必须先确认。
+  // 打开静音（true）只会变安静，直接下发；解除静音（false）会让声音立刻出来，必须先确认。
   const prompt = muteConfirm(t, { nextMuted: next })
   if (prompt === null) {
     await commitMute(next)
@@ -274,7 +274,7 @@ async function toggleMute(value?: string | number | boolean): Promise<void> {
 }
 
 /**
- * 解除静音的确认门（T378）：2026-12-14 巡检 F2 —— 旧实现单击开关就 PUT {muted:false}，
+ * 解除静音的确认门：2026-12-14 巡检 F2 —— 旧实现单击开关就 PUT {muted:false}，
  * 等于把「是否出声」的总闸直接打开。确认框文案写清「声音会立刻出来」。
  */
 const {
@@ -447,7 +447,7 @@ onBeforeUnmount(() => {
       </PanelCard>
     </div>
 
-    <!-- 解除静音的二次确认（T378）：静音方向直接下发，只有「解除静音」走这里。 -->
+    <!-- 解除静音的二次确认：静音方向直接下发，只有「解除静音」走这里。 -->
     <ConfirmDialog
       :open="confirmMuteRequest !== null"
       :title="confirmMuteRequest?.title ?? ''"

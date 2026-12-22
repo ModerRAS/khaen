@@ -5,7 +5,7 @@
  *
  * 契约来源（以后端代码为准，不靠猜测）：
  * - `crates/daemon/src/lib.rs` 的 REST 路由：POST /api/mute、POST /api/surface、POST /api/commit、
- *   POST /api/abort、POST /api/format、POST /api/device/retry（T70f-b 转发到 rt-host 控制通道）；
+ *   POST /api/abort、POST /api/format、POST /api/device/retry（由 daemon 转发到 rt-host 控制通道）；
  * - `crates/host/src/control/mod.rs` 的 op 语义：surface=volume 时 `data.gains_db = [{lane, gain_db}]`，
  *   以"最近一次 commit 生效的方案"为基线只改列出的 lane；surface=mode 时 `data.mode` ∈ off/on/aes67；
  *   format 准备返回 engine_token / planned_version / format / changed / device_restart_required；
@@ -61,7 +61,7 @@ export type ControlSurface = 'volume' | 'routing' | 'layout' | 'mode' | 'format'
 /** 运行模式：控制面真正接通的只有 off / aes67（"on" 是 aes67 的别名）。 */
 export type RunMode = 'off' | 'aes67'
 
-/** 前端候选模式；analog 是产品意向，但控制面没有接通（T70f/T70g 未实现模拟输入源）。 */
+/** 前端候选模式；analog 是产品意向，但控制面没有接通（控制面尚未实现模拟输入源）。 */
 export type ModeOption = RunMode | 'analog'
 
 /** 逐 lane 增益补丁项（与后端 data.gains_db 的元素一致）。 */

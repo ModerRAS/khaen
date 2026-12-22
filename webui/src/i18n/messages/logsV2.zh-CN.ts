@@ -14,7 +14,7 @@ const messages = {
     empty: '没有日志行（journalctl 可能需要权限，或该单元没有输出）',
     unavailable: '日志不可用',
     count: '显示 {count} / {total} 行',
-    // T49：AES67 页的「查看日志」会带 ?q=khaen-aes67-adapt 进来，这里做最小关键字过滤。
+    // AES67 页的「查看日志」会带 ?q=khaen-aes67-adapt 进来，这里做最小关键字过滤。
     queryLabel: '关键字',
     queryPlaceholder: '按关键字过滤（例：khaen-aes67-adapt）',
     queryClear: '清空',

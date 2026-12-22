@@ -37,7 +37,7 @@ const ADJUST_REASON_KEYS: Record<string, string> = {
 }
 
 /**
- * 已知的控制器 cause（host `AdaptiveCause`；T311d 起 rt-host 状态文件会落这个字段）。
+ * 已知的控制器 cause（host `AdaptiveCause`；rt-host 状态文件会落这个字段）。
  *
  * 未知 cause（上游加了新枚举）原样显示机读字符串，不猜文案、不吞掉。
  */
@@ -182,7 +182,7 @@ export interface BufferRow {
 }
 
 /**
- * 设置文件没写 `mode` 时 rt-host 采用的缺省缓冲模式（T311e：默认开自适应，初始目标 4 ms）。
+ * 设置文件没写 `mode` 时 rt-host 采用的缺省缓冲模式（默认开自适应，初始目标 4 ms）。
  *
  * 单一事实来源是 rt-host 的 `app::DEFAULT_BUFFER_MODE`（crates/rt-host/src/main.rs）；
  * 前端与它不同 crate，只能按同一契约各留一份常量，两边都有测试锁住。

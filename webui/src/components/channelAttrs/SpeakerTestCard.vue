@@ -61,7 +61,7 @@ const busy = ref(false)
 const inline = ref<string | null>(null)
 const runningAll = ref(false)
 let timer: number | null = null
-// T481：依次测的间隔等待；取消/停止成功时必须唤醒它，否则 startAll 的 Promise 会永久悬挂。
+// 依次测的间隔等待；取消/停止成功时必须唤醒它，否则 startAll 的 Promise 会永久悬挂。
 let sweepWaitResolve: (() => void) | null = null
 let cancelled = false
 
@@ -74,7 +74,7 @@ const testableRows = computed(() =>
 
 /**
  * 测试音会立刻让房间出声（工作区规则：出声必须落在允许的时间窗内且用户当轮明确许可），
- * 所以「播放」与「全部依次测」都先走统一确认门（T378）：单击只摆确认框、一个请求都不发；
+ * 所以「播放」与「全部依次测」都先走统一确认门：单击只摆确认框、一个请求都不发；
  * 用户点确认后才执行，执行期间重复点击也不会发第二次。
  */
 type SpeakerTestAction = { kind: 'single'; dac: number } | { kind: 'all' }
@@ -109,7 +109,7 @@ function errorReasonWithCode(error: AudioProfileErrorInfo): string {
 function errorText(): string {
   const error = audioProfileState.error
   if (error === null) return t('speakerTestUi.failed')
-  // T479：409 可能是校准忙、流程锁等待失败等；保留本地化提示，同时附 daemon 原始 code+message。
+  // 409 可能是校准忙、流程锁等待失败等；保留本地化提示，同时附 daemon 原始 code+message。
   if (error.status === 409) return t('speakerTestUi.busy', { reason: errorReasonWithCode(error) })
   // 出声门禁由 daemon 执行（khaen-sound gate）；403 的 reason 原样显示，不改写
   if (error.status === 403 || error.code === 'sound_window_closed') {
@@ -121,7 +121,7 @@ function errorText(): string {
   return t('speakerTestUi.failedReason', { reason: errorReasonWithCode(error) })
 }
 
-// T480：只有确认停止成功（含幂等「没有测试音在响」）才清本地 activeDac 与提示；
+// 只有确认停止成功（含幂等「没有测试音在响」）才清本地 activeDac 与提示；
 // 失败/未取到执行权时保留「停止」状态并显示 daemon 原文，用户可以立刻重试。
 async function stop(): Promise<boolean> {
   clearTimer()
@@ -132,7 +132,7 @@ async function stop(): Promise<boolean> {
   }
   activeDac.value = null
   inline.value = null
-  // T481/T484：只有因停止/卸载中止的依次测才唤醒；切换单音或单击停止一只时不能把旧循环放回来抢状态。
+  // 只有因停止/卸载中止的依次测才唤醒；切换单音或单击停止一只时不能把旧循环放回来抢状态。
   if (cancelled) {
     const resumeSweep = sweepWaitResolve
     sweepWaitResolve = null
@@ -168,12 +168,12 @@ async function play(dac: number): Promise<boolean> {
 function onRow(dac: number): void {
   if (busy.value) return
   if (activeDac.value === dac) {
-    // T484：依次测进行中点当前正在响的那只「停止」= 停止整轮，不能只清 timer 让循环停摆或被放回。
+    // 依次测进行中点当前正在响的那只「停止」= 停止整轮，不能只清 timer 让循环停摆或被放回。
     if (runningAll.value) void stopAll()
     else void stopRow()
     return
   }
-  // T484：依次测进行中不能另起单只（会与当前循环/间隔 timer 抢 activeDac）；先停整轮。
+  // 依次测进行中不能另起单只（会与当前循环/间隔 timer 抢 activeDac）；先停整轮。
   if (runningAll.value) return
   const role = testableRows.value.find((row) => row.dac === dac)?.role ?? t('speakerTestUi.unassigned')
   askConfirm(speakerTestConfirm(t, { role, ms: props.singleMs }), { kind: 'single', dac })
@@ -298,7 +298,7 @@ onBeforeUnmount(() => {
       </li>
     </ul>
 
-    <!-- 出声动作的二次确认（T378）：焦点默认在取消，回车不会直接开始播放。 -->
+    <!-- 出声动作的二次确认：焦点默认在取消，回车不会直接开始播放。 -->
     <ConfirmDialog
       :open="confirmRequest !== null"
       :title="confirmRequest?.title ?? ''"

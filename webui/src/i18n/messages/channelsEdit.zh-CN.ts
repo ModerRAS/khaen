@@ -6,7 +6,7 @@
  * - zh-CN / en-US 两个分片必须键集完全对等（成对提交）；
  * - 顶层命名空间由本区域独占：channelsEdit.*（其它分片/基础文件不得再定义该顶层键）。
  *
- * 说明：基础文件 channels.* 里的过期里程碑文案（M3b/T52/T55）不在本页引用；本文件提供
+ * 说明：基础文件 channels.* 里的过期里程碑文案不在本页引用；本文件提供
  * 「PUT /api/channels 两阶段热重配」的真实文案，错误类别也重映射到 channelsEdit.error.*。
  */
 const messages = {

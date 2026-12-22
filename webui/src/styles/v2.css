@@ -617,7 +617,7 @@ html[data-theme='light'] .k-btn.primary { color: var(--khaen-ok-text); }
   height: 100vh;
   overflow-y: auto;
   /* 侧栏是栅格轨道里的固定宽盒子：不给 min-width:0/上限，折叠时会撑破 64px 轨道并盖住主内容
-   * （E2E 实测 5 视口 × 11 页 = 55 组合全中，主内容被盖 168px 宽）。T323。 */
+   * （E2E 实测 5 视口 × 11 页 = 55 组合全中，主内容被盖 168px 宽）。 */
   min-width: 0;
   max-width: 100%;
   overflow-x: hidden;

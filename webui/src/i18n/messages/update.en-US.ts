@@ -1,5 +1,5 @@
 /**
- * One-click update (T48) messages. Key set must match update.zh-CN.ts exactly.
+ * One-click update messages. Key set must match update.zh-CN.ts exactly.
  * Step names are translations of the daemon's stable step codes; the backend step_label is
  * displayed verbatim as the backend explanation.
  */

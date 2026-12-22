@@ -5,7 +5,7 @@
  * - /api/channels 含 `plan` 段（source/version/graph_id/routing_known），dac_map 允许 null 项，
  *   routing 未知时 mapping 为 null；
  * - /api/plan/history 用 daemon 的 `{current:{version,graph_id}, entries:[{recorded_at,...}]}` 形态；
- * 同时提供 T54 mock 契约形态（current_version/versions）做兼容断言。
+ * 同时提供旧 mock 契约形态（current_version/versions）做兼容断言。
  * 状态文档复用 scripts/status-fixtures.mjs（present/stale/missing），不重复维护。
  */
 
@@ -121,7 +121,7 @@ export function buildRealHistoryDocument() {
   }
 }
 
-/** T54 mock 契约形态的 GET /api/plan/history 文档（current_version + versions + applied_at）。 */
+/** mock 契约形态的 GET /api/plan/history 文档（current_version + versions + applied_at）。 */
 export function buildMockHistoryDocument() {
   return {
     schema: 'khaen-plan-history/v1',

@@ -14,18 +14,18 @@ export const ROUTING_PATH = '/api/routing'
 export const ROUTING_PRESET_PATH = '/api/routing:preset'
 
 export interface RoutingInput {
-  /** 稳定 id（T318：`s:<stream_key>/<ch>`）；矩阵行列 key 只用它，不用下标或槽位。 */
+  /** 稳定 id（`s:<stream_key>/<ch>`）；矩阵行列 key 只用它，不用下标或槽位。 */
   id: string
   /** 祖先兼容字段：`<stream_id>:<channel>`（旧 daemon）或总线名；可能为空串。 */
   source: string
   label: string
-  /** T318 稳定流键（`stream_key`）；后端未提供为 null（此时从 id/source 派生只读展示值）。 */
+  /** 稳定流键（`stream_key`）；后端未提供为 null（此时从 id/source 派生只读展示值）。 */
   stream_key: string | null
-  /** T318 流内通道号（`channel_in_stream`）；未提供为 null。 */
+  /** 流内通道号（`channel_in_stream`）；未提供为 null。 */
   channel_in_stream: number | null
-  /** T318 运行时总线槽位（`slot`）；孤儿/未上报为 null。**只用于显示，不参与任何判断**。 */
+  /** 运行时总线槽位（`slot`）；孤儿/未上报为 null。**只用于显示，不参与任何判断**。 */
   slot: number | null
-  /** T318 后端标记的孤儿输入；字段缺失按 false（孤儿主要由"cell 引用了不存在的 id"判定）。 */
+  /** 后端标记的孤儿输入；字段缺失按 false（孤儿主要由"cell 引用了不存在的 id"判定）。 */
   orphaned: boolean
 }
 
@@ -45,9 +45,9 @@ export interface RoutingCell {
   connected: boolean
   /** 只有 daemon 真的下发/回显 filter 时才带这个键（缺键 = 老方案无滤波）。 */
   filter?: RoutingFilter | null
-  /** T318：通道已从配置中消失但接线仍被保留（孤儿）；缺键 = 老 daemon 没这个字段。 */
+  /** 通道已从配置中消失但接线仍被保留（孤儿）；缺键 = 老 daemon 没这个字段。 */
   orphaned?: boolean
-  /** T318：该接线当时占用的槽位；孤儿为 null。**只用于显示，不参与任何判断**。 */
+  /** 该接线当时占用的槽位；孤儿为 null。**只用于显示，不参与任何判断**。 */
   slot?: number | null
 }
 
@@ -67,7 +67,7 @@ export function parseRoutingFilter(raw: unknown): RoutingFilter | null {
 
 export type GraphIdStatus = 'active' | 'stale' | 'unknown'
 
-/** latency.parts：分段延迟。crossover/matrix/protection 是旧三项；align/user 是上一批加法字段；post_fir 是 T403b 加法字段（无 FIR 的旧 daemon / v3 方案不返回，按 null）。 */
+/** latency.parts：分段延迟。crossover/matrix/protection 是旧三项；align/user 是上一批加法字段；post_fir 是 ABI v4 的加法字段（无 FIR 的旧 daemon / v3 方案不返回，按 null）。 */
 export interface LatencyParts {
   crossover_samples: number | null
   matrix_samples: number | null
@@ -76,7 +76,7 @@ export interface LatencyParts {
   align_samples: number | null
   /** 最大用户 delay 换算成样本。 */
   user_samples: number | null
-  /** T403b：ABI v4 post_fir 的实际延迟（max(声明 D, 各 lane 峰)）；旧 daemon 可能不返回该键。 */
+  /** ABI v4 post_fir 的实际延迟（max(声明 D, 各 lane 峰)）；旧 daemon 可能不返回该键。 */
   post_fir_samples: number | null
 }
 
@@ -164,7 +164,7 @@ function parseCells(raw: unknown): RoutingCell[] {
       connected: item.connected === true,
       // 保留键的存在性：回读比对要靠它判断「daemon 是否回显了 filter」
       ...(hasFilter ? { filter: parseRoutingFilter(item.filter) } : {}),
-      // T318 加法字段：缺键 = 后端还没上线，不补 false 冒充
+      // 稳定通道身份加法字段：缺键 = 后端还没上线，不补 false 冒充
       ...(hasOrphaned ? { orphaned: item.orphaned === true } : {}),
       ...(Object.prototype.hasOwnProperty.call(item, 'slot')
         ? { slot: slot !== null && Number.isInteger(slot) && slot >= 0 ? slot : null }
@@ -254,7 +254,7 @@ function splitStableInputId(rest: string, at: number): StableInputId {
 /**
  * 解析后端稳定 id。
  *
- * **斜杠是规范形式**：`s:<stream_key>/<ch>`（T318c 起 daemon 只产这种）。`stream_key` 自身含
+ * **斜杠是规范形式**：`s:<stream_key>/<ch>`（daemon 只产这种）。`stream_key` 自身含
  * 冒号（`group:port`），所以只能用斜杠从**右侧**切一次——用冒号分隔时无法判断最后一段哪部分是
  * 端口，切法是约定而不是语法。
  *

@@ -74,7 +74,7 @@ test('B5c: views 不得用 instanceof Error ? x.message 吞掉 ApiError 的 code
   assert.deepEqual(hits, [], '这些位置是 ApiError 的子类 Error，只取 message 会吞掉 daemon code/details，应改用 formatDaemonError():\n' + hits.join('\n'))
 })
 
-test('B5d: FormatView 的 prepare/commit 失败必须用 controlErrorMessage 保留 daemon code/message（T407）', () => {
+test('B5d: FormatView 的 prepare/commit 失败必须用 controlErrorMessage 保留 daemon code/message', () => {
   const source = readFileSync(join(srcDir, 'views', 'FormatView.vue'), 'utf8')
   // store 的 prepare/commit 失败只把原因放进 controlState.error 并返回 null；若此处再 throw
   // 一句通用文案，toast 与顶栏「应用全部」都会丢掉 daemon 的 code+message。
@@ -84,7 +84,7 @@ test('B5d: FormatView 的 prepare/commit 失败必须用 controlErrorMessage 保
   assert.equal(source.includes("throw new Error(t('formatPage.apply.commitFailed'))"), false, '不得再 throw 通用 commitFailed')
 })
 
-test('B5e: DevicesView 顶栏「应用全部」必须复用 applyPreset 的 daemon 原始失败原因（T408）', () => {
+test('B5e: DevicesView 顶栏「应用全部」必须复用 applyPreset 的 daemon 原始失败原因', () => {
   const source = readFileSync(join(srcDir, 'views', 'DevicesView.vue'), 'utf8')
   // applyPreset() 失败时把详细原因放进 lastPresetFailure；pending 层的 apply 若仍 throw 通用
   // 「草稿未生效」，顶栏失败面板就只剩人话，丢掉步骤 + code · message。
@@ -94,7 +94,7 @@ test('B5e: DevicesView 顶栏「应用全部」必须复用 applyPreset 的 daem
   assert.match(source, /lastPresetFailure\.value = readbackFailure/)
 })
 
-test('B5f: SystemView 切模式的配置阶段失败必须用 controlErrorMessage 保留 code/details（T409）', () => {
+test('B5f: SystemView 切模式的配置阶段失败必须用 controlErrorMessage 保留 code/details', () => {
   const source = readFileSync(join(srcDir, 'views', 'SystemView.vue'), 'utf8')
   // controlState.error.detail 只有 daemon message，没有 code/details；旧写法把配置失败
   // 说成只剩人话（或裸 code），顶栏「最近一次应用」也一起丢 daemon 原文。
@@ -103,7 +103,7 @@ test('B5f: SystemView 切模式的配置阶段失败必须用 controlErrorMessag
   assert.equal(source.includes('controlState.error?.detail ?? controlState.error?.code'), false, '不得再只取 detail 或裸 code')
 })
 
-test('B5g: 旧校准页 / 系统加载失败 / 扬声器测试错误提示必须保留 daemon code（T410）', () => {
+test('B5g: 旧校准页 / 系统加载失败 / 扬声器测试错误提示必须保留 daemon code', () => {
   const legacy = readFileSync(join(srcDir, 'views', 'CalibrationView.vue'), 'utf8')
   assert.equal(legacy.includes('result.error.detail ?? result.error.code'), false, '旧校准页不得用 detail ?? code 吞 code')
   assert.equal(legacy.includes('save.error.detail ?? save.error.code'), false, '旧校准页不得用 detail ?? code 吞 code')
@@ -120,7 +120,7 @@ test('B5g: 旧校准页 / 系统加载失败 / 扬声器测试错误提示必须
   assert.equal(speaker.includes('error.detail ?? error.code'), false, '扬声器测试不得用 detail ?? code 吞 code')
 })
 
-test('B5h: 系统日志/重启/改密错误提示必须保留 daemon code（T411）', () => {
+test('B5h: 系统日志/重启/改密错误提示必须保留 daemon code', () => {
   const logsView = readFileSync(join(srcDir, 'views', 'SystemLogsView.vue'), 'utf8')
   assert.match(logsView, /formatSystemErrorText\(state\.error\)/)
   assert.equal(logsView.includes('state.error?.reason ?? state.error?.detail'), false, '日志页不得只取 reason/detail 吞 code')

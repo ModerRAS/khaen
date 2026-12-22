@@ -42,12 +42,12 @@ test('D-09: the conflict path confirms before load() (which clears the draft)', 
   )
 })
 
-test('D-09/T367: clicking a preset always asks first (draft count picks the wording)', () => {
+test('D-09: clicking a preset always asks first (draft count picks the wording)', () => {
   const presetBody = sliceBetween(ROUTING_SOURCE, 'async function applyPreset(', 'const readonly = computed')
   const texts = presetBody.indexOf('presetConfirmTexts(')
   const confirm = presetBody.indexOf('ElMessageBox.confirm(')
   const request = presetBody.indexOf('applyRoutingPreset(')
-  assert.ok(texts > 0, 'the confirmation wording must be picked by the draft count (T367)')
+  assert.ok(texts > 0, 'the confirmation wording must be picked by the draft count')
   assert.ok(confirm > texts, 'the user must be asked before anything is written')
   assert.ok(request > confirm, 'no preset request may be sent before the confirmation')
   assert.ok(
@@ -56,7 +56,7 @@ test('D-09/T367: clicking a preset always asks first (draft count picks the word
   )
 })
 
-test('T367: the "writes immediately" wording exists in both languages', () => {
+test('the "writes immediately" wording exists in both languages', () => {
   for (const messages of [zhRouting.routingV2, enRouting.routingV2]) {
     for (const key of ['presetConfirmTitle', 'presetConfirm', 'presetConfirmOk'] as const) {
       assert.ok(

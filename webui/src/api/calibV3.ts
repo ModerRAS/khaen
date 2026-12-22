@@ -52,7 +52,7 @@ export const CALIB_V3_TIMEOUT_MS = 12000
 /** 测量 job 轮询间隔（毫秒）。 */
 export const CALIB_V3_JOB_POLL_INTERVAL_MS = 1000
 
-/* ------------------------------------------- T377 测量电平（目标声压/逐通道/带限） */
+/* ------------------------------------------- 测量电平（目标声压/逐通道/带限） */
 
 /**
  * 目标声压允许范围（dB SPL）：与 daemon §7.2.1.1 的 60..=95 同口径。
@@ -463,7 +463,7 @@ export interface CalibV3SolveSummary {
   verdict: string
   /** warnings 条数（具体文本在 solution.json 的 fit.warnings 里）。 */
   fit_warnings: number
-  /** apply 段是否已生效（daemon 事实，T38 起如实）。 */
+  /** apply 段是否已生效（daemon 事实，如实回传）。 */
   applied: boolean
   note: string
 }
@@ -672,7 +672,7 @@ export interface CalibV3CompareCurveSummary {
  * GET /api/calibration/compare 的响应：三条曲线各自可能为 null（缺失项见 reasons）。
  *
  * 缺失态一律是 200 + `available:false` + reasons（**不是 404**）：包括"工程还没测过"
- * （`reasons.project = 'project_missing'`，T379 之前这里是 404 E_COMPARE_PROJECT_NOT_FOUND）。
+ * （`reasons.project = 'project_missing'`；旧 daemon 在这里返回 404 E_COMPARE_PROJECT_NOT_FOUND）。
  * 真正的请求错误（缺 group / 非法 project / 组不在布局里）仍由 ApiError 抛出，本类型不覆盖。
  */
 export interface CalibV3CompareResponse {
@@ -708,7 +708,7 @@ export interface CalibV3DaemonError {
   details: Record<string, unknown> | null
 }
 
-/* ------------------------------------------- 第 4 步合并 apply（T374 / T401） */
+/* ------------------------------------------- 第 4 步合并 apply */
 
 /** 合并 apply 写请求的超时（毫秒）：daemon 要现编译 model 再提交，比只读超时宽松。 */
 export const CALIB_V3_MERGED_APPLY_TIMEOUT_MS = 30000
@@ -1025,7 +1025,7 @@ export function parseCurvesResponse(body: unknown): CalibV3CurvesResponse {
   }
 }
 
-/* ------------------------------------------------- 闭环电平搜索解析（T377） */
+/* ------------------------------------------------- 闭环电平搜索解析 */
 
 function parseLevelLevel(value: unknown, endpoint: string, path: string): CalibV3LevelLevel {
   const record = asRecord(value, endpoint, path)
@@ -1530,7 +1530,7 @@ function parseCompareCurveSummary(value: unknown, endpoint: string, path: string
  * 缺失项（缺数据）是**正常的**：曲线为 null、原因码在 reasons 里；这里只做形状校验，
  * 不把 null 补成默认曲线、不把缺字段当空数组。
  *
- * `reasons` 原样保留（含 T379 新增的 `project = 'project_missing'`：工程还没测过时 daemon 给
+ * `reasons` 原样保留（含 `project = 'project_missing'`：工程还没测过时 daemon 给
  * 200 + `available:false`，不再是 404，所以这里也没有 404 的特殊分支）。
  */
 export function parseCompareResponse(body: unknown): CalibV3CompareResponse {
@@ -1636,7 +1636,7 @@ export interface CalibV3Api {
   getSolveJob(jobId: string, options?: CalibV3RequestOptions): Promise<CalibV3SolveJobDetail>
   /** POST /jobs/{id}/apply 旧单发（body {}）：prepare+commit 一次完成，成功才回 applied:true。 */
   applyJob(jobId: string, options?: CalibV3RequestOptions): Promise<CalibrationApplyOutcome>
-  /** POST /api/model/calibration {job}：T374 合并 apply（保留路由/分频/低音管理，只合并模态 EQ）。 */
+  /** POST /api/model/calibration {job}：合并 apply（保留路由/分频/低音管理，只合并模态 EQ）。 */
   applyMergedSolve(jobId: string, options?: CalibV3RequestOptions): Promise<CalibV3MergedApplyReceipt>
   /** POST /jobs/{id}/rollback 旧单发（body {}）：回滚到应用前的版本。 */
   rollbackJob(jobId: string, options?: CalibV3RequestOptions): Promise<CalibrationRollbackOutcome>

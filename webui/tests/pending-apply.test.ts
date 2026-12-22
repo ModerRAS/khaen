@@ -53,7 +53,7 @@ test('applyAllPending: batch path reuses the same implementation and records eac
   assert.equal(appliedRecords.value.length, 2)
 })
 
-test('applyAllPending: failure reason keeps daemon code, message and details (T406)', async () => {
+test('applyAllPending: failure reason keeps daemon code, message and details', async () => {
   resetPendingLayers()
   layer('routing', 'routing', async () => {})
   layer('attrs', 'attrs', async () => {

@@ -243,7 +243,7 @@ export interface ProfileReadbackInfo {
 }
 
 /**
- * D-13：GET /api/audio-profile 没有已存 profile 时，daemon 用**模型派生**（model.json，T314）
+ * D-13：GET /api/audio-profile 没有已存 profile 时，daemon 用**模型派生**（model.json）
  * 或**首次运行 2.0 默认**兜底，并写进 reasons.profile。前端过去完全不渲染 reasons，
  * 于是「从未保存过 profile 的机器」上的一套 2.0 布局被当成「设备已应用状态」。
  *

@@ -1,5 +1,5 @@
 /**
- * 第 2 步目标曲线的读取并发顺序（T459）：
+ * 第 2 步目标曲线的读取并发顺序：
  * - 组 / 曲线列表 / 单条详情各自用单调请求序号，只允许最新一次请求写 state；
  * - 换工程 / 勾选「显示被取代版本」时旧列表的慢成功或慢失败都不得覆盖新列表；
  * - 新建 / 重置 / 保存 / 删除是比在飞详情读取更新的用户意图，旧详情响应不得把草案改回去。
@@ -139,7 +139,7 @@ const ID_A = 'a'.repeat(64)
 const ID_B = 'b'.repeat(64)
 const ID_SAVED = 'c'.repeat(64)
 
-test('T459: a slow older project curve list cannot overwrite the newer project list', async () => {
+test('a slow older project curve list cannot overwrite the newer project list', async () => {
   const state = stateWith({ project: 'project-a' })
   const listA = deferred<CalibV3CurvesResponse>()
   const listB = deferred<CalibV3CurvesResponse>()
@@ -169,7 +169,7 @@ test('T459: a slow older project curve list cannot overwrite the newer project l
   assert.deepEqual(requested, ['project-a', 'project-b'])
 })
 
-test('T459: a slow older project list failure cannot turn the newer project list into an error', async () => {
+test('a slow older project list failure cannot turn the newer project list into an error', async () => {
   const state = stateWith({ project: 'project-a' })
   const listA = deferred<CalibV3CurvesResponse>()
   const listB = deferred<CalibV3CurvesResponse>()
@@ -191,7 +191,7 @@ test('T459: a slow older project list failure cannot turn the newer project list
   assert.equal(state.curvesError, null)
 })
 
-test('T459: toggling include-superseded quickly keeps the list from the latest toggle', async () => {
+test('toggling include-superseded quickly keeps the list from the latest toggle', async () => {
   const state = stateWith({ project: 'project-b' })
   const firstList = deferred<CalibV3CurvesResponse>()
   const secondList = deferred<CalibV3CurvesResponse>()
@@ -212,7 +212,7 @@ test('T459: toggling include-superseded quickly keeps the list from the latest t
   assert.equal(state.curvesPhase, 'ready')
 })
 
-test('T459: a slow older groups read cannot overwrite newer derived groups', async () => {
+test('a slow older groups read cannot overwrite newer derived groups', async () => {
   const state = stateWith()
   const firstGroups = deferred<CalibV3GroupsResponse>()
   const secondGroups = deferred<CalibV3GroupsResponse>()
@@ -233,7 +233,7 @@ test('T459: a slow older groups read cannot overwrite newer derived groups', asy
   assert.equal(state.groupsError, null)
 })
 
-test('T459: a slow older groups failure cannot mark the newer groups as failed', async () => {
+test('a slow older groups failure cannot mark the newer groups as failed', async () => {
   const state = stateWith()
   const firstGroups = deferred<CalibV3GroupsResponse>()
   const secondGroups = deferred<CalibV3GroupsResponse>()
@@ -254,7 +254,7 @@ test('T459: a slow older groups failure cannot mark the newer groups as failed',
   assert.equal(state.groupsError, null)
 })
 
-test('T459: a slow older curve detail cannot overwrite the newer selected curve', async () => {
+test('a slow older curve detail cannot overwrite the newer selected curve', async () => {
   const state = stateWith({ project: 'project-b' })
   const readA = deferred<CalibV3CurveDetail>()
   const readB = deferred<CalibV3CurveDetail>()
@@ -275,7 +275,7 @@ test('T459: a slow older curve detail cannot overwrite the newer selected curve'
   assert.equal(state.curve.points[0]?.db, 6)
 })
 
-test('T459: a slow older curve detail failure cannot overwrite the newer detail or set its error', async () => {
+test('a slow older curve detail failure cannot overwrite the newer detail or set its error', async () => {
   const state = stateWith()
   const readA = deferred<CalibV3CurveDetail>()
   const readB = deferred<CalibV3CurveDetail>()
@@ -295,7 +295,7 @@ test('T459: a slow older curve detail failure cannot overwrite the newer detail 
   assert.equal(state.curve.error, null)
 })
 
-test('T459: a pending curve detail read from the old project cannot apply after the project changes', async () => {
+test('a pending curve detail read from the old project cannot apply after the project changes', async () => {
   const state = stateWith({ project: 'project-a' })
   const pending = deferred<CalibV3CurveDetail>()
   const controller = make(state, { getCurve: async () => pending.promise })
@@ -310,7 +310,7 @@ test('T459: a pending curve detail read from the old project cannot apply after 
   assert.equal(state.curve.name, '')
 })
 
-test('T459: a pending old-project detail failure cannot set an error under the new project', async () => {
+test('a pending old-project detail failure cannot set an error under the new project', async () => {
   const state = stateWith({ project: 'project-a' })
   const pending = deferred<CalibV3CurveDetail>()
   const controller = make(state, { getCurve: async () => pending.promise })
@@ -323,7 +323,7 @@ test('T459: a pending old-project detail failure cannot set an error under the n
   assert.equal(state.curve.error, null)
 })
 
-test('T459: newCurve invalidates a pending detail read so it cannot resurrect the old draft', async () => {
+test('newCurve invalidates a pending detail read so it cannot resurrect the old draft', async () => {
   const state = stateWith()
   const pending = deferred<CalibV3CurveDetail>()
   const controller = make(state, { getCurve: async () => pending.promise })
@@ -338,7 +338,7 @@ test('T459: newCurve invalidates a pending detail read so it cannot resurrect th
   assert.equal(state.curve.name, '')
 })
 
-test('T459: resetToFlat invalidates a pending detail read so it cannot undo the flat reset', async () => {
+test('resetToFlat invalidates a pending detail read so it cannot undo the flat reset', async () => {
   const state = stateWith()
   const pending = deferred<CalibV3CurveDetail>()
   const controller = make(state, { getCurve: async () => pending.promise })
@@ -351,7 +351,7 @@ test('T459: resetToFlat invalidates a pending detail read so it cannot undo the 
   assert.ok(state.curve.points.every((point) => point.db === 0), "重置为平坦后旧详情不得把非零增益写回来")
 })
 
-test('T459: saveCurve invalidates a pending detail read so the saved receipt remains current', async () => {
+test('saveCurve invalidates a pending detail read so the saved receipt remains current', async () => {
   const base = createInitialCalibV3State()
   const state = stateWith({ project: 'project-b', curve: { ...base.curve, group: 'front' } })
   const pending = deferred<CalibV3CurveDetail>()
@@ -377,7 +377,7 @@ test('T459: saveCurve invalidates a pending detail read so the saved receipt rem
   assert.equal(state.curve.points[0]?.db, 3)
 })
 
-test('T459: read-order guards cover groups, curves and detail; local draft actions invalidate pending reads', () => {
+test('read-order guards cover groups, curves and detail; local draft actions invalidate pending reads', () => {
   const store = read('src/stores/calibV3.ts')
   assert.ok(store.includes('let groupsRequestSeq = 0'))
   assert.ok(store.includes('let curvesRequestSeq = 0'))
@@ -410,7 +410,7 @@ test('T459: read-order guards cover groups, curves and detail; local draft actio
   }
 })
 
-test('T459: no new visible error is introduced for superseded reads (view ignores superseded ok:false)', () => {
+test('no new visible error is introduced for superseded reads (view ignores superseded ok:false)', () => {
   const store = read('src/stores/calibV3.ts')
   assert.ok(store.includes("localError('curves_superseded', 'a newer target-curve list request replaced this one')"))
   const view = read('src/views/CalibrationViewV2.vue')

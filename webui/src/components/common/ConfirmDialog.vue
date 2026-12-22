@@ -1,9 +1,9 @@
 <script setup lang="ts">
 /**
- * 统一二次确认框（T378）：出声 / 解除静音 / 引擎启停这类「一下就把设备动起来」的动作，
+ * 统一二次确认框：出声 / 解除静音 / 引擎启停这类「一下就把设备动起来」的动作，
  * 必须先经过它（视图侧用 components/common/useConfirmGate.ts 的 ask/approve）。
  *
- * 为什么不用 ElMessageBox（路由预设 T367 用的那个）：
+ * 为什么不用 ElMessageBox（路由预设用的那个）：
  * 1. Element Plus 的 MessageBox 默认 autofocus 落在**确认**按钮上（已核对 node_modules 源码：
  *    focusStartRef.value = confirmRef.value?.$el），回车就等于确认 —— 与本任务的硬性要求相反；
  * 2. 它的按钮不在本仓库的移动端 44px 触控层里（那层只覆盖 .app-main 与 .k-sheet），

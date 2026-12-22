@@ -1,15 +1,15 @@
 <script setup lang="ts">
 /**
- * 重启 rt-host 卡片（任务 T47）：二次确认（输入确认词）后才提交。
+ * 重启 rt-host 卡片：二次确认（输入确认词）后才提交。
  *
- * 契约（T46）：
+ * 契约：
  * - POST /api/system/restart {target:"rt-host"}；仅在 daemon 以 KHAEN_ALLOW_RESTART=1 启动时允许，
  *   未启用返回 403/501 + reason；
  * - 前端只在 info.restart.allowed=true 时显示操作按钮（能力未允许 -> NOT_AVAILABLE + 原因），
  *   二次确认由前端负责（输入确认词），不把危险操作做成一次点击；
  *   确认词取自 i18n（中文界面「重启」、英文界面 restart），校验只有 lib/confirmWord.ts 一处实现
  *   —— 2026-12-13 验收 §5.2：原先中文界面要求用户输入英文 restart，属可用性缺陷。
- * - daemon 自身重启不实现（T46 返回 501）：本卡始终以 NOT_AVAILABLE 明示，并给出 systemd 手动方式。
+ * - daemon 自身重启不实现（后端返回 501）：本卡始终以 NOT_AVAILABLE 明示，并给出 systemd 手动方式。
  */
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'

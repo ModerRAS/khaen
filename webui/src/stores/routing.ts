@@ -1,5 +1,5 @@
 /**
- * 路由矩阵页 store（M3b / 任务 T58）。
+ * 路由矩阵页 store（M3b）。
  *
  * 只读控制器：并行拉取 /api/channels（lane -> DAC 映射 / 输出声道 / plan 段）与
  * /api/plan/history（当前版本 / latency 回退来源）。/api/status 由共享轮询 store

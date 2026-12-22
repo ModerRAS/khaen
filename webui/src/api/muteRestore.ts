@@ -1,5 +1,5 @@
 /**
- * 静音恢复状态（T44）：读 `/api/status` 的 §14 加法字段（后端见 docs/API.md §14，T42）。
+ * 静音恢复状态：读 `/api/status` 的 §14 加法字段（后端见 docs/API.md §14）。
  *
  * 为什么单独一个模块而不是并进 api/status.ts：
  * - api/status.ts 是「概览页唯一数据源」，按 khaen-status/v1 全字段严格校验，任一字段畸形就整体

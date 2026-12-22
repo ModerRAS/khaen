@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 校准页四步重写（D-034，T39 起四步全部接真后端）：
+ * 校准页四步重写（D-034，四步全部接真后端）：
  *   第 1 步 测量（只录，single_point_measure job，真实后端状态 + report.json 产物摘要）
  *   第 2 步 按组目标曲线（组来自 GET /groups，画板可拖动 + 键盘，保存/读取/新版本走 target-curves CRUD）
  *   第 3 步 求解（calibration_solve job：选组 + 该组当前目标曲线 -> 轮询真实 job -> solution 摘要/每通道）
@@ -111,8 +111,8 @@ function onProjectChange(): void {
   }
   if (project === loadedProject) return
   loadedProject = project
-  // T450：换工程 = 换数据来源；旧工程的求解 job/错误不能继续挂在新工程下（活动 job 仍由 store 轮询，不在这里掐断）。
-  // T457：轮询因致命读取错误停掉后，旧 detail 的 running 不再算活动 job；此时换工程应清掉旧求解状态。
+  // 换工程 = 换数据来源；旧工程的求解 job/错误不能继续挂在新工程下（活动 job 仍由 store 轮询，不在这里掐断）。
+  // 轮询因致命读取错误停掉后，旧 detail 的 running 不再算活动 job；此时换工程应清掉旧求解状态。
   if (!solveActive.value) calibV3Controller.clearSolve()
   void calibV3Controller.loadCurves()
   // 工程已保存测点同样按当前工程重读；空/非法工程由 store 清回 idle 且不发请求。
@@ -299,7 +299,7 @@ function jobErrorInfo(job: CalibrationJob | null): CalibrationErrorInfo | null {
 
 async function startMeasure(): Promise<void> {
   localMeasureError.value = null
-  // T452：输入校验统一交给 store（startMeasurement 会在任何守卫之前清掉旧 jobError）；
+  // 输入校验统一交给 store（startMeasurement 会在任何守卫之前清掉旧 jobError）；
   // 服务端/网络失败由 state.measure.jobError 经统一 CalibV3ErrorText 显示「主句 + code · message」，
   // 这里只在 store 没记录 jobError（本地守卫错误）时兜底，绝不重复显示第二份本地主句。
   const result = await calibV3Controller.startMeasurement()
@@ -333,7 +333,7 @@ function removeQueuedPosition(index: number): void {
   if (!result.ok) localMeasureError.value = localGuardText(result.error)
 }
 
-/** T452：改测量草稿（通道/授权/目标声压/电平/采样率/探针）后，上一轮创建失败的旧提示不能粘着；
+/** 改测量草稿（通道/授权/目标声压/电平/采样率/探针）后，上一轮创建失败的旧提示不能粘着；
  *  非活动 job 时连 store.jobError 一起清；活动 job 仍轮询时保留其错误（取消失败仍关乎正在跑的 job）。 */
 watch(
   () => [
@@ -378,7 +378,7 @@ function onSampleRateChange(event: Event): void {
   state.sampleRate = value === '' ? null : Number(value)
 }
 
-/* ------------------------------------ 第 1 步新控件（T377：目标声压/带限/逐通道） */
+/* ------------------------------------ 第 1 步新控件（目标声压/带限/逐通道） */
 
 /** 电平（dBFS）当前归谁管：手填 / 由目标声压配平 / 由逐通道电平决定。 */
 const levelMode = computed(() =>
@@ -400,7 +400,7 @@ const subBandNote = computed(() => {
 
 /**
  * 「先填通道」类原因（闭环/带限/逐通道电平都需要通道）：
- * T380 起闭环与低音炮带限**默认开**，而通道框默认是空的 —— 这时按钮本来就该禁用
+ * 闭环与低音炮带限**默认开**，而通道框默认是空的 —— 这时按钮本来就该禁用
  * （后台不接受没有通道的闭环），但用户一格都还没填就先红一行错误没有意义，也会把
  * 「开始测量」挤出手机首屏。所以通道框还空着时不出错，改用下面的 targetHint 一句说明。
  */
@@ -498,14 +498,14 @@ async function refreshGroupsAndCurves(): Promise<void> {
 async function loadCurve(id: string): Promise<void> {
   const result = await calibV3Controller.loadCurve(id)
   if (result.ok) {
-    // T448：读回的 maxBoostDb 可能与当前模型相同（例如都是默认 6），watcher 不会触发；
+    // 读回的 maxBoostDb 可能与当前模型相同（例如都是默认 6），watcher 不会触发；
     // 必须按回执显式回填字面草稿并清掉本地校验错误，否则上次非法输入/错误提示会粘在新草稿上。
     adoptMaxBoostText(result.value.max_boost_db)
     ElMessage.success(t('calibV3.step2.loaded', { id: shortId(result.value.id) }))
   }
 }
 
-/** T444：勾选/取消「显示被取代版本」时带 include_superseded=true/false 重读列表。 */
+/** 勾选/取消「显示被取代版本」时带 include_superseded=true/false 重读列表。 */
 function onIncludeSupersededChange(event: Event): void {
   const checked = (event.target as HTMLInputElement).checked
   void calibV3Controller.setCurveListIncludeSuperseded(checked)
@@ -546,7 +546,7 @@ function onMaxBoostInput(event: Event): void {
   if (draft.commit !== undefined) state.curve.maxBoostDb = draft.commit
 }
 
-/** T448：模型侧换草稿（新建/读取/删除后重置）时，字面草稿与本地错误一起按新模型对齐。 */
+/** 模型侧换草稿（新建/读取/删除后重置）时，字面草稿与本地错误一起按新模型对齐。 */
 function adoptMaxBoostText(value: number): void {
   maxBoostText.value = formatNumericText(value, 2)
   curveLocalError.value = null
@@ -593,7 +593,7 @@ async function deleteCurve(): Promise<void> {
 
 function newCurve(): void {
   calibV3Controller.newCurve()
-  // T448：newCurve() 把模型设回默认 6 dB；若此前模型也是 6（非法输入 25 不会提交模型），
+  // newCurve() 把模型设回默认 6 dB；若此前模型也是 6（非法输入 25 不会提交模型），
   // watcher 不会触发，字面文本会停在 25、inline 错误停着不走 —— 这里显式复位字面草稿并清错。
   adoptMaxBoostText(DEFAULT_MAX_BOOST_DB)
 }
@@ -627,7 +627,7 @@ const solvePlanBytes = computed<number | null>(() => state.solve.solution?.plan.
 const solveApplied = computed(() => solveIsApplied(state.solve))
 const solveLiveStatus = (): boolean => {
   const status = state.solve.job?.status
-  // T457：只有 running/creating 阶段里的 queued/running job 才算活；轮询因致命读取错误停掉后
+  // 只有 running/creating 阶段里的 queued/running job 才算活；轮询因致命读取错误停掉后
   // phase=failed，旧 detail 的 running 只是陈旧快照，不能再锁住「求解」或让取消按钮去取消一个不存在的 job。
   return (status === 'queued' || status === 'running') && (state.solve.phase === 'running' || state.solve.phase === 'creating')
 }
@@ -668,7 +668,7 @@ function solveCurveLabel(curve: { id: string; name: string | null; point_count: 
 }
 
 function onSolveGroupChange(event: Event): void {
-  // T450：换组/换曲线是换了一次求解草稿，上一次的本地/服务端失败提示不能粘在新选择上。
+  // 换组/换曲线是换了一次求解草稿，上一次的本地/服务端失败提示不能粘在新选择上。
   clearSolveFeedback()
   calibV3Controller.setSolveGroup((event.target as HTMLSelectElement).value)
 }
@@ -726,7 +726,7 @@ async function startSolve(): Promise<void> {
   if (detail.startsWith('calibV3.')) {
     solveLocalError.value = t(detail)
   } else if (state.solve.jobError === null) {
-    // T450：服务端/网络失败已由 store 写入 jobError，并由页面统一 CalibV3ErrorText 显示主句 + code·message 原文；
+    // 服务端/网络失败已由 store 写入 jobError，并由页面统一 CalibV3ErrorText 显示主句 + code·message 原文；
     // 这里原来又写一条只有主句的 solveLocalError，导致同一失败显示两遍。只有 store 没记录错误（本地早退）才由本地兜底。
     solveLocalError.value = errorLine(result.error)
   }
@@ -900,7 +900,7 @@ async function applyMergedSolve(): Promise<void> {
   if (applyFailure.value === null) ElMessage.error(errorLine(result.error))
 }
 
-/* ------------------------------------------------ 第 4 步：raw apply / 回滚 确认门（T401） */
+/* ------------------------------------------------ 第 4 步：raw apply / 回滚 确认门 */
 
 /** raw apply 的确认门：单击只摆确认框（不写），用户确认后才执行一次。 */
 const {
@@ -952,7 +952,7 @@ async function refreshSolve(): Promise<void> {
 /** 面板里的「重新读取」：失败时弹出 daemon 原文（面板里同时保留 code/message）。 */
 async function reloadCompare(): Promise<void> {
   const result = await calibV3Controller.loadCompare()
-  // T458：已被更新选择取代的旧对比读取不弹错误（新请求的结果/错误由它自己落地）。
+  // 已被更新选择取代的旧对比读取不弹错误（新请求的结果/错误由它自己落地）。
   if (!result.ok && result.error.code !== 'compare_superseded') ElMessage.error(errorLine(result.error))
 }
 
@@ -1068,7 +1068,7 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
             :disabled="levelMode !== 'manual'"
             @input="onLevelInput"
           />
-          <!-- T380: with the closed loop on by default this note is always rendered, and on a
+          <!-- with the closed loop on by default this note is always rendered, and on a
                phone it pushes the "start measurement" button out of the first screen (the hard
                acceptance-v2 [accept-calib-mobile] criterion), so it is hidden on narrow screens
                and kept on wide ones; the phone-equivalent note lives in targetHint below. -->
@@ -2063,7 +2063,7 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
         <p class="k-small k-dim c3-apply-merged-hint">{{ t('calibV3.step4.mergedHint') }}</p>
         <p v-if="solveApplied" class="k-small k-dim">{{ t('calibV3.step4.rollbackHint') }}</p>
 
-        <!-- 高级/排障（折叠）：raw apply 会覆盖设计路由/低音管理，必须二次确认（T401）。 -->
+        <!-- 高级/排障（折叠）：raw apply 会覆盖设计路由/低音管理，必须二次确认。 -->
         <details class="c3-more c3-advanced c3-raw-apply" data-testid="calib-apply-raw-advanced">
           <summary>{{ t('calibV3.step4.rawAdvanced') }}</summary>
           <div class="c3-warn c3-raw-apply-warn" role="alert">
@@ -2276,7 +2276,7 @@ const gridLabel = computed(() => CURVE_GRID_HZ[0] + '…' + CURVE_GRID_HZ[CURVE_
       </template>
     </section>
 
-    <!-- 二次确认（T401）：raw apply 会覆盖设计路由/低音管理；回滚会换方案/版本。 -->
+    <!-- 二次确认：raw apply 会覆盖设计路由/低音管理；回滚会换方案/版本。 -->
     <ConfirmDialog
       :open="rawConfirmRequest !== null"
       :title="rawConfirmRequest?.title ?? ''"

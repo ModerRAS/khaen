@@ -182,7 +182,7 @@ test('daemon error text keeps code, message and details', () => {
 })
 
 test('layout-quality: volume daemon English diagnostics live only inside collapsed details', () => {
-  // T418：volume 页正文不得出现 daemon 的长英文原文（layout-quality 硬判据），
+  // volume 页正文不得出现 daemon 的长英文原文（layout-quality 硬判据），
   // 但原文不能丢（D-11）：可见文案用本地化提示，英文原文只进 <details>。
   const levelStart = VOLUME_SOURCE.indexOf('<p v-if="!available" class="aux-text level__reason"')
   assert.notEqual(levelStart, -1, 'unavailable reason block must exist')

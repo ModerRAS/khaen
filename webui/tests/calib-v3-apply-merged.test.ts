@@ -1,9 +1,9 @@
 /**
- * T401：WebUI 校准第 4 步「安全的一步到位」回归。
+ * WebUI 校准第 4 步「安全的一步到位」回归。
  *
  * 背景：旧主按钮调 raw apply（POST /jobs/{id}/apply），会把 plan.bin 的 identity 路由推给引擎，
  * 覆盖 model 的设计路由/低音管理（2026-12-14 真机 apply 后只能立刻 rollback）。
- * 正确路径是 T374 的合并 apply：POST /api/model/calibration {job}，只把模态 EQ 合并进 model
+ * 正确路径是合并 apply：POST /api/model/calibration {job}，只把模态 EQ 合并进 model
  * 每 lane PEQ 并立即生效，路由/分频/低音管理保留。
  *
  * 本文件钉住：

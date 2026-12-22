@@ -29,7 +29,7 @@ type Filter = 'all' | 'warn' | 'error'
 const filter = ref<Filter>('all')
 
 /**
- * 自由关键字过滤（T49）：AES67 页的「查看日志」带 ?q=khaen-aes67-adapt 进来，
+ * 自由关键字过滤：AES67 页的「查看日志」带 ?q=khaen-aes67-adapt 进来，
  * 这里预填过滤框，用户落地就能看到那条 daemon 日志。查询参数只是预填，不锁死。
  */
 function routeQuery(): string {

@@ -862,7 +862,7 @@ test('classifyCalibrationError maps stable codes to UI categories', () => {
   assert.equal(unknown.detail, 'code bug')
 })
 
-test('E_TARGET_CURVE_IN_USE maps to its own human main line (T443)', () => {
+test('E_TARGET_CURVE_IN_USE maps to its own human main line', () => {
   const inUse = classifyCalibrationError(
     new ApiError({ status: 409, code: 'E_TARGET_CURVE_IN_USE', message: 'target curve abc is referenced by 1 other curve(s)' })
   )

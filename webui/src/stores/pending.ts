@@ -162,7 +162,7 @@ export async function applyAllPending(onProgress?: (group: string, index: number
       applied.push(layer.group)
     } catch (cause) {
       pendingApplying.value = false
-      // 失败原因必须原样带出 daemon 的 code · message · details（T406）；只取 Error.message
+      // 失败原因必须原样带出 daemon 的 code · message · details；只取 Error.message
       // 会把 ApiError.code/details 吞掉，顶栏「应用全部」的失败提示只剩一句人话。
       const text = formatDaemonError(cause)
       return { appliedGroups: applied, failedGroup: layer.group, reason: text.length > 0 ? text : String(cause) }

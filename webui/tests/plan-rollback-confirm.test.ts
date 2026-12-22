@@ -1,8 +1,8 @@
 /**
- * T486 回归：方案页历史「回滚」单击只摆确认框，确认后才 POST /api/rollback + /api/commit。
+ * 方案回滚确认回归：方案页历史「回滚」单击只摆确认框，确认后才 POST /api/rollback + /api/commit。
  *
  * 背景：PlanView 的回滚会切回旧方案、引擎按新方案重配（可能短暂中断音频），
- * 旧实现 @click="rollbackTo(entry)" 一次点击直接创建草稿并 commit；而 T378/T402 的
+ * 旧实现 @click="rollbackTo(entry)" 一次点击直接创建草稿并 commit；统一的
  * 统一二次确认门已覆盖出声/解静音/引擎启停/更新回滚/重试回读。这里补上方案回滚。
  */
 import { test } from 'node:test'
@@ -53,7 +53,7 @@ function functionBody(source: string, signature: string): string {
   return assert.fail(signature + ' 函数体未闭合') as never
 }
 
-test('T486: 方案回滚确认文案写清版本、切回旧方案、历史保留与音频可能短暂中断（zh/en）', () => {
+test('方案回滚确认文案写清版本、切回旧方案、历史保留与音频可能短暂中断（zh/en）', () => {
   const zh = planRollbackConfirm(tZh, { version: 3 })
   assert.match(zh.title, /v3/)
   assert.match(zh.message, /v3/)
@@ -67,7 +67,7 @@ test('T486: 方案回滚确认文案写清版本、切回旧方案、历史保�
   assert.match(en.message, /interrupt/i)
 })
 
-test('T486: PlanView 回滚单击只摆确认框，确认回调才执行 rollbackTo', () => {
+test('PlanView 回滚单击只摆确认框，确认回调才执行 rollbackTo', () => {
   assert.match(PLAN, /import ConfirmDialog from '@\/components\/common\/ConfirmDialog\.vue'/)
   assert.match(PLAN, /import \{ useConfirmGate \} from '@\/components\/common\/useConfirmGate'/)
   assert.match(PLAN, /import \{[^}]*planRollbackConfirm[^}]*\} from '@\/components\/common\/confirmGate'/)

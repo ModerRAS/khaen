@@ -95,7 +95,7 @@ test('校准页：数值输入不能用 v-model + type="number"（模型会被 V
 })
 
 test('校准页：换草稿（读取/新建/删除）必须同步复位「最大提升」字面草稿并清掉本地校验错误', () => {
-  // T448 实测缺陷：非法输入 25 被保存前校验拦住后点「新建曲线」，模型 6→6 不触发 watcher，
+  // 实测缺陷：非法输入 25 被保存前校验拦住后点「新建曲线」，模型 6→6 不触发 watcher，
   // 输入框停在 25、inline 错误与本地 error 块都残留；点「读取」另一条回执 12 dB 时输入框更新了，
   // 但本地 error 块仍显示旧错误。三条换草稿路径都必须显式按新模型回填文本并清 error。
   const view = read('src/views/CalibrationViewV2.vue')
@@ -204,7 +204,7 @@ test('测量页：服务端失败只在 store 无 jobError 时本地兜底；新
   assert.ok(/return \{[\s\S]*?clearMeasureError,/.test(store), 'controller 必须导出 clearMeasureError 供视图调用')
 })
 
-test('第 4 步：重新应用/回滚后旧 apply/rollback 回执与旧回滚失败必须清掉（T453）', () => {
+test('第 4 步：重新应用/回滚后旧 apply/rollback 回执与旧回滚失败必须清掉', () => {
   const store = read('src/stores/calibV3.ts')
   const applySolve = store.slice(store.indexOf('async function applySolve('), store.indexOf('async function applyRawSolve('))
   const rawApply = store.slice(store.indexOf('async function applyRawSolve('), store.indexOf('async function rollbackSolve('))
@@ -218,18 +218,18 @@ test('第 4 步：重新应用/回滚后旧 apply/rollback 回执与旧回滚失
   assert.ok(rollback.indexOf('state.solve.mergedReceipt = null') < rollback.indexOf('return { ok: true, value: receipt }'), '清 mergedReceipt 必须在回滚成功返回前')
 })
 
-test('第 4 步：raw apply 失败不得抹掉仍在生效的合并应用（T454）', () => {
+test('第 4 步：raw apply 失败不得抹掉仍在生效的合并应用', () => {
   const store = read('src/stores/calibV3.ts')
   const rawApply = store.slice(store.indexOf('async function applyRawSolve('), store.indexOf('async function rollbackSolve('))
   const requestAt = rawApply.indexOf('await deps.api.applyJob(job.id)')
   const clearMergedAt = rawApply.indexOf('state.solve.mergedReceipt = null')
   assert.ok(requestAt >= 0, 'raw apply 必须调用 deps.api.applyJob')
-  assert.ok(clearMergedAt > requestAt, 'T454：mergedReceipt 只能在 raw apply 成功拿到回执后清，请求前/失败路径不得清')
-  assert.ok(!rawApply.includes('state.solve.applied = false'), 'T454：raw 失败不得把仍生效的合并应用写成未应用（否则回滚入口被误关）')
+  assert.ok(clearMergedAt > requestAt, 'mergedReceipt 只能在 raw apply 成功拿到回执后清，请求前/失败路径不得清')
+  assert.ok(!rawApply.includes('state.solve.applied = false'), 'raw 失败不得把仍生效的合并应用写成未应用（否则回滚入口被误关）')
   assert.ok(rawApply.includes('state.solve.applied = true'), 'raw apply 成功仍必须标为已应用')
 })
 
-test('第 3 步：收到 daemon detail 必须清掉上一轮读取失败的旧 solve.jobError（T456）', () => {
+test('第 3 步：收到 daemon detail 必须清掉上一轮读取失败的旧 solve.jobError', () => {
   const store = read('src/stores/calibV3.ts')
   const sync = store.slice(store.indexOf('function applySolveDetail('), store.indexOf('function stopSolvePolling('))
   const clearAt = sync.indexOf('state.solve.jobError = null')
@@ -242,7 +242,7 @@ test('第 3 步：收到 daemon detail 必须清掉上一轮读取失败的旧 s
   }
 })
 
-test('第 3 步：轮询读失败只有致命错误才停，其余保持 running 并继续重试（T457）', () => {
+test('第 3 步：轮询读失败只有致命错误才停，其余保持 running 并继续重试', () => {
   const store = read('src/stores/calibV3.ts')
   const poll = store.slice(store.indexOf('async function pollSolveOnce('), store.indexOf('function startSolvePolling('))
   const catchAt = poll.indexOf('} catch (error) {')

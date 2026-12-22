@@ -4,14 +4,14 @@ khaen DSP 引擎的 Web 控制台：Vue 3 + TypeScript + Element Plus + Vite + v
 由 khaen-daemon 同源托管（编译期 `include_bytes!` 内嵌 `webui/dist`），运行期不需要 Node / Python / 反代。
 
 > 规划：`HANDOFF/20261126-khaen-webui-plan/PLAN.md`（仓库外）§4 API、§5 路由、§6.1 登录、§6.2 概览、§11 UI 布局、§12 主题与 i18n。
-> 当前里程碑：**T62（前端工程补齐，2026-11-26）**——五个语义界面真实两阶段可编辑、MOTU 控制面、校准 UI 按 §7 实际形状接线、
+> 当前里程碑：**前端工程补齐（2026-11-26）**——五个语义界面真实两阶段可编辑、MOTU 控制面、校准 UI 按 §7 实际形状接线、
 > 声道热重配两阶段、新增「工作模式 / 内容布局 / 音频映射（Speaker Layout）」页、i18n 分片机制与过期文案清理、契约测试。
 > API 合同唯一来源：`docs/API.md`（v1.2，lead 维护，含 §11 裁决记录与 §12 音频 channel profile）；设计：`docs/SPEAKER-MAPPING.md`。
 > 真实 Rust 后端联调、真机出声/热切换、MOTU 实机写入由 lead 在合并后执行（本任务 NOT_RUN 清单见文末；前端用契约 mock + 单测 + vite build 验证）。
 
-## T62：前端工程补齐（当前实现基线，2026-11-26）
+## 前端工程补齐（当前实现基线，2026-11-26）
 
-> M1–M6 各节保留为历史记录（记录当时的实现细节）；T62 之后的页面/契约以本节与 `docs/API.md` 为准。
+> M1–M6 各节保留为历史记录（记录当时的实现细节）；前端工程补齐之后的页面/契约以本节与 `docs/API.md` 为准。
 
 ### 页面（13 个路由）
 
@@ -63,7 +63,7 @@ khaen DSP 引擎的 Web 控制台：Vue 3 + TypeScript + Element Plus + Vite + v
 - 登录 / 初始化页（`src/views/LoginView.vue`）两态 + 401/429/409/不可达文案 + 回车提交 + aria-live；
 - AppShell 登出。
 
-### M2：概览页接 `GET /api/status`（本任务 T35b）
+### M2：概览页接 `GET /api/status`
 
 数据链路（**页面唯一数据源**，不读假数据）：
 
@@ -90,7 +90,7 @@ src/utils/format.ts      Intl 数字/时间格式化、id 中间省略、字节/
 - `not_wired` 列表在卡片下方如实展示（后端上报的未接入能力），不展示假数据；
 - 深/浅主题、390x844 / 1440x900 无横向溢出（浏览器实测，见"视觉验收"）。
 
-### M3：音量/静音、音频格式、工作模式（本任务 T53）
+### M3：音量/静音、音频格式、工作模式
 
 页面与路由：
 
@@ -111,7 +111,7 @@ src/views/FormatView.vue  当前格式、重试回读、两阶段格式变更、
 src/components/control/ControlErrorNotice.vue  错误条（稳定码 + 本地化主文案 + 详情 + 重试）
 ```
 
-契约（`crates/daemon/src/lib.rs` + `crates/host/src/control/mod.rs` 的**真实实现**；T70f-b 转发 rt-host）：
+契约（`crates/daemon/src/lib.rs` + `crates/host/src/control/mod.rs` 的**真实实现**；控制面转发 rt-host）：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -125,17 +125,17 @@ src/components/control/ControlErrorNotice.vue  错误条（稳定码 + 本地化
 
 诚实边界（页面逐条明示）：
 
-- **主音量 NOT_AVAILABLE**：控制协议（T70f-a/b）没有 master volume op，`/api/surface volume` 只接受 per-lane 增益；
-  页面不把「写所有 lane」伪装成主音量（会覆盖逐 lane 修剪），改为逐 lane 草稿并标注任务号；
+- **主音量 NOT_AVAILABLE**：控制协议没有 master volume op，`/api/surface volume` 只接受 per-lane 增益；
+  页面不把「写所有 lane」伪装成主音量（会覆盖逐 lane 修剪），改为逐 lane 草稿并标明未接入能力；
 - **当前 per-lane 增益不可读**：没有读取保护段增益的 op，草稿从 0 dB 中性值开始，当前值标「未接入」，不编 0 dB；
 - **模式当前值不可读**：`/api/status` 不含 mode，页面只显示最近一次 commit 回执里的 mode（并注明来源）；
 - **format commit 不是设备生效**：响应显式 `device_restart_required`，页面把「控制面回执」与「设备回读 device_rate」分栏显示，
   重启 rt-host 前不声称设备已按新速率运行；`encoding` 无数据源时显示「未接入」；
 - **safe/faulted 只读规则**：音量/模式/格式写入被禁用（避免故障下继续写），但**静音开关保留**——设备安全锁存的恢复路径
   就是显式 `/api/mute false`（`crates/daemon/src/device.rs`），不能把恢复入口一起关掉；
-- 未接通/不可用返回 501/503 + 稳定码：页面显示 NOT_AVAILABLE + 原因 + 任务号，不假成功。
+- 未接通/不可用返回 501/503 + 稳定码：页面显示 NOT_AVAILABLE + 原因，不假成功。
 
-### M4：方案与声道（本任务 T54）
+### M4：方案与声道
 
 页面与路由：
 
@@ -146,28 +146,28 @@ src/components/control/ControlErrorNotice.vue  错误条（稳定码 + 本地化
 数据链路：
 
 ```
-src/api/channels.ts        khaen-channels/v1 校验 + 方案上传/历史/预览解析（T60：daemon 真实形态 segments 数组/
-                          current 对象/recorded_at/可空 dac_map + 旧 T54 mock 兼容；inspect 是 POST plan_path）+ MOTU 标签纯函数
+src/api/channels.ts        khaen-channels/v1 校验 + 方案上传/历史/预览解析（daemon 真实形态 segments 数组/
+                          current 对象/recorded_at/可空 dac_map + 旧 mock 兼容；inspect 是 POST plan_path）+ MOTU 标签纯函数
                           + 客户端 WebCrypto sha256 + 声道补丁校验 + 错误归类
 src/stores/channels.ts     声道读取控制器 + 方案上传/预览/两阶段（prepare→commit/abort）+ 回滚草稿 + 历史；单写操作互斥
                           （inspect/prepare 用上传回执的 stored_path；没有时如实 NOT_AVAILABLE plan_path_unavailable）
 src/views/ChannelsView.vue 方案摘要 / 输出映射表 / AES67 输入 / 上传卡 / 历史回滚表 / 热重配卡 / 两阶段草稿回执
 ```
 
-契约（**T60 已按 `crates/daemon/src` 真实实现对齐**；旧 T54 mock 契约仍在解析层保留宽松兼容）：
+契约（**已按 `crates/daemon/src` 真实实现对齐**；旧 mock 契约仍在解析层保留宽松兼容）：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/channels` | `khaen-channels/v1`：`{output:{channels,dac_map}, input:{channels,map,source,sdp_sha256}, mapping, plan:{source,version,graph_id,routing_known}, reasons, not_wired}`；`dac_map` 允许 null 项（该 DAC 无 lane 喂入，**合法**），`mapping:null` = 当前方案 routing 段未知（≠「已知 0 条路由」）；缺失字段 null + reason |
-| PUT | `/api/channels` | **T60 未对齐（未做项）**：真实 daemon 是 `{stage:"prepare"\|"commit", mapping:[{lane,dac}]}`（commit 在 M3b 前 501 `host_link_unsupported`），与 T54 的 `{output:{channels,dac_map},input:{...}}` 补丁形态不同；页面把该写入口明示为 NOT_AVAILABLE（T52/T55），不假成功 |
+| PUT | `/api/channels` | **未对齐（未做项）**：真实 daemon 是 `{stage:"prepare"\|"commit", mapping:[{lane,dac}]}`（commit 在热重配提交实现前返回 501 `host_link_unsupported`），与旧 mock 的 `{output:{channels,dac_map},input:{...}}` 补丁形态不同；页面把该写入口明示为 NOT_AVAILABLE，不假成功 |
 | POST | `/api/plan/upload` | 原始 plan 字节（≤ 4 MiB）→ daemon 真实回执 `{ok,schema,sha256,graph_id,segments:[区段名],segment_count,latency_samples,stored_path,...}`（首次 201 / 同 sha 200 幂等；**无 upload_id/version**） |
 | POST | `/api/prepare` | `{plan_path,plan_sha256}` → 方案草稿（engine_token/planned_version/graph_id；plan_path 来自上传回执的 `stored_path`） |
 | GET | `/api/plan/history` | daemon 真实形态 `{schema,source,current:{version,graph_id},entries:[{version,graph_id,applied_block,recorded_at,source,sha256,latency_samples,observed}],pagination,reasons}`；前端兼容旧 `{current_version,versions}`/数组形态，页面把 `recorded_at` 归一化为应用时间 |
 | POST | `/api/plan/inspect` | **POST** `{plan_path,plan_sha256?}`（不是 GET/query；plan_path = 上传回执的 stored_path）→ 只读预览（plan + admission + compile）；no path 时页面如实 NOT_AVAILABLE（`plan_path_unavailable`） |
 | POST | `/api/rollback` | `{target?}` → 回滚草稿（rolled_back_to；版本号递增，历史不改写），仍需 commit |
-| POST | `/api/commit` / `/api/abort` | 共享两阶段提交/丢弃（channels 草稿在 M3b/T52 完成前 commit 返回 501 `host_link_unsupported`） |
+| POST | `/api/commit` / `/api/abort` | 共享两阶段提交/丢弃（channels 草稿在热重配提交实现前 commit 返回 501 `host_link_unsupported`） |
 
-T60 契约对齐要点（前端解析层，单测覆盖真实形态 + 旧 mock 兼容）：
+契约对齐要点（前端解析层，单测覆盖真实形态 + 旧 mock 兼容）：
 
 1. `/api/plan/history`：接受 daemon 的 `current:{version,graph_id}` + `entries[]`（`recorded_at`）与旧 `current_version/versions`；
    daemon 显式上报 `current.version=null` 时**不拿条目最大版本冒充**当前版本，原因来自 `reasons['history.current']`；
@@ -179,22 +179,22 @@ T60 契约对齐要点（前端解析层，单测覆盖真实形态 + 旧 mock �
 
 诚实边界（页面逐条明示）：
 
-- **M4 后端未接入（T55）**：/api/channels 与 plan upload/history/inspect/rollback 返回 501 `not_wired` 时，页面整块
-  NOT_AVAILABLE + 稳定码 + 原因 + 任务号（T55），不编造映射/历史；
-- **热重配未完成（M3b/T52）**：PUT prepare 可返回 preview/warnings/blockers，但 commit 会被后端以 501
-  `host_link_unsupported` 拒绝；页面如实显示错误并写明任务号，绝不显示成功；变更前警告「会中断出声」（预计 1–2 s）；
+- **M4 后端未接入**：/api/channels 与 plan upload/history/inspect/rollback 返回 501 `not_wired` 时，页面整块
+  NOT_AVAILABLE + 稳定码 + 原因，不编造映射/历史；
+- **热重配未完成**：PUT prepare 可返回 preview/warnings/blockers，但 commit 会被后端以 501
+  `host_link_unsupported` 拒绝；页面如实显示错误并说明尚未接入，绝不显示成功；变更前警告「会中断出声」（预计 1–2 s）；
 - **sha256 双侧校验**：上传前浏览器 WebCrypto 计算，上传后与服务端返回比对；不一致即拒绝 prepare（不信任任何一侧）；
 - **MOTU 标签只标已知位置**：1-2 L/R、3-4 SL/SR、5-6 TF/TFR、8 LFE；未知位置显示 `OUT n`，不猜；
 - **历史/预览不编造**：/api/plan/history 不可用时清空历史并显示原因；inspect 不可用时只显示上传摘要；
 - 回滚 = 版本号递增的新提交（历史保留），必须 commit 才生效；提交/回滚均有二次确认。
 
-### M3b：路由矩阵只读页（本任务 T58）
+### M3b：路由矩阵只读页
 
 页面与路由：
 
 | 路由 | 名称 | 页面 |
 |---|---|---|
-| `/routing` | routing | 输入 → 22 lane 矩阵域 → DAC 物理输出的只读诊断：路由链 3 节点、lane → DAC 映射表（与 /channels 同口径 + 跳转）、计划内 routing 段摘要、编辑/重排 NOT_AVAILABLE（T59）、降级/未接线诚实展示 |
+| `/routing` | routing | 输入 → 22 lane 矩阵域 → DAC 物理输出的只读诊断：路由链 3 节点、lane → DAC 映射表（与 /channels 同口径 + 跳转）、计划内 routing 段摘要、编辑/重排 NOT_AVAILABLE、降级/未接线诚实展示 |
 
 数据链路（**不新增后端端点**，只组合现有只读接口）：
 
@@ -222,11 +222,11 @@ src/views/RoutingView.vue 路由链 / lane→DAC 表 / 计划摘要 / 编辑 NOT
 - **segments（区段数）没有只读数据源**：daemon 只在 `POST /api/plan/upload` 回执里报告 `segments/segment_count`，
   `/api/status` 与 `/api/plan/history` 都不含它；页面如实 NOT_AVAILABLE + 原因，绝不拿路由条目数冒充区段数
   （上传/查看入口在 `/channels`）；
-- **路由编辑/重排 NOT_AVAILABLE（T59）**：需要 PlanGraph 编辑器/designer（交叉点编辑、lane 重排、Plan 区段编译）；
+- **路由编辑/重排 NOT_AVAILABLE**：需要 PlanGraph 编辑器/designer（交叉点编辑、lane 重排、Plan 区段编译）；
   三个写按钮禁用 + 原因；控制面低层 `POST /api/surface {surface:"routing"}` 片段补丁不暴露
-  （不是图形编辑器，且提交依赖块边界换图/热重配 M3b/T52），不假成功；
+  （不是图形编辑器，且提交依赖块边界换图/热重配尚未实现），不假成功；
 - **降级诚实**：rt-host 不可达 / `host_link` 断开或状态过期 → 警示条 + 只显示最后成功快照；
-  `/api/channels` 501 `not_wired` → 整块 NOT_AVAILABLE + 稳定码 + 任务号 T55；历史不可用 → 清空历史并提示；
+  `/api/channels` 501 `not_wired` → 整块 NOT_AVAILABLE + 稳定码；历史不可用 → 清空历史并提示；
 - 与 `/channels` 页映射口径一致（lane / 0-based DAC / 1-based MOTU 物理输出 + 已知位置 L/R/SL/SR/TF/TFR/LFE，
   未知位置显示 OUT n）；编辑入口不重复，页面提供跳转。
 
@@ -236,9 +236,9 @@ src/views/RoutingView.vue 路由链 / lane→DAC 表 / 计划摘要 / 编辑 NOT
   （wired | degraded | unavailable）+ `/api/plan/history`；浏览器 QA 用 `POST /__mock/status-fixture` 与
   `POST /__mock/channels-fixture` 组出正常/降级/未接线三态（`artifacts/qa/qa-routing.mjs`，DEV-ONLY）；
 - mock 的 degraded 声道 fixture 把 `mapping` 上报为 `null`（与真实 daemon 同形）、`reasons.mapping` 带原因；
-  history 保持 T54 mock 契约形态；路由页解析同时覆盖真实 daemon history 形状（单测双向断言）。
+  history 保持旧 mock 契约形态；路由页解析同时覆盖真实 daemon history 形状（单测双向断言）。
 
-### M5：校准页 + 8 步向导（本任务 T37，P1 离线闭环）
+### M5：校准页 + 8 步向导（P1 离线闭环）
 
 页面与路由：
 
@@ -271,7 +271,7 @@ src/views/CalibrationView.vue / CalibrationWizardView.vue / CalibrationJobView.v
 | 2 | 布局与声道 | `/api/status` 只读 + 后端 gate | 只读展示格式/声道；**NOT_AVAILABLE + M4**，不伪造映射 | 灰态（M4） |
 | 3 | 麦克风与校准设置 | `GET/PUT /api/calibration/wizard` | 校准文件上传（服务端 SHA-256）、朝向、目标曲线、centers/tolerance/min_bands；保存后由后端 gate 判定 | 真 |
 | 4 | 测点 | 后端 gate | 单点（皇帝位）为唯一方案；**多点/ART 灰态 NOT_AVAILABLE + P3** | 单点真；多点/ART 灰态 |
-| 5 | 测量 | `POST /uploads` + 本地 WAV 校验 | 离线两段 WAV（48k/16-24bit/1-2ch/对齐校验）；**实时测量灰态 NOT_AVAILABLE + T42/P2** | 离线真；实时灰态 |
+| 5 | 测量 | `POST /uploads` + 本地 WAV 校验 | 离线两段 WAV（48k/16-24bit/1-2ch/对齐校验）；**实时测量灰态 NOT_AVAILABLE + P2** | 离线真；实时灰态 |
 | 6 | 分析 | `POST /jobs` + `GET /jobs/{id}` 轮询 | 创建 job → 真实步骤时间线 → verdict/指标/频段表/产物；失败显示稳定 code + 重试/取消 | 真（后端 job 未接时 503 not_wired） |
 | 7 | 设计 | job `result.design/plan` | design 残留 FULL/PARTIAL/NONE + 准入结果 + plan 摘要；无产物被 gate 阻止 | 真 |
 | 8 | 回顾/应用/回滚 | `/jobs/{id}/apply|rollback` 或 `/wizard/apply` | before/after + 快照 + **二次确认弹窗** + 回读（版本/graph_id/sha/ack actual|synthetic）+ 导出配置 JSON | 真 |
@@ -288,7 +288,7 @@ src/views/CalibrationView.vue / CalibrationWizardView.vue / CalibrationJobView.v
   第 5 步两段上传通过 `PUT /wizard` 的可选 `measurement` 草稿持久化（刷新后可恢复）；
 - 401 交给共享 ApiClient（会话 store 清态跳登录）；后端未接入（503 not_wired / available=false）如实显示「未接入」。
 
-### 系统信息页 + 日志页（本任务 T47，M6 提前）
+### 系统信息页 + 日志页（M6 提前）
 
 背景（必须在页面上如实区分）：当前 N150 部署 release **v0.1.2**，但 /healthz 曾上报 `version=0.1.0`（crate 版本）。
 系统页把 **crate_version（编译进二进制的 Cargo 版本）/ release_version（部署发布版本）/ commit** 分开展示，
@@ -329,21 +329,21 @@ src/views/SystemView.vue / SystemLogsView.vue
 - **修改密码**：旧/新/确认本地校验 -> `POST /api/system/password`；成功后强制重探会话、登出清 Cookie 并回登录页
   （登录页提示「密码已修改」），避免浏览器仍持新会话导致"假在线"；
 - **重启 rt-host**：仅在 `info.restart.allowed=true` 时显示按钮；弹窗要求输入确认词 `restart` 才提交
-  （二次确认由前端负责）；未启用显示 NOT_AVAILABLE + 原因；daemon 自身重启不实现（T46 返回 501），页面明示；
+  （二次确认由前端负责）；未启用显示 NOT_AVAILABLE + 原因；daemon 自身重启不实现（返回 501），页面明示；
 - 401 交给共享 ApiClient（会话 store 清态跳登录）；错误保留最后一次成功数据并提示；
 - 顶栏「修改密码」菜单从 M6 占位改为直达 `/system#password`；概览/全局骨架提示条更新为当前真实接入状态。
 
 ### 明确未接入（不展示假数据）
 
-- **路由编辑/重排** -> 只读路由矩阵页已接入（T58：`/routing`，输入 → 矩阵域 → DAC 输出诊断）；
-  写操作（交叉点编辑/lane 重排/应用路由）需要 PlanGraph 编辑器/designer（T59），页面 NOT_AVAILABLE + 原因；
+- **路由编辑/重排** -> 只读路由矩阵页已接入（`/routing`，输入 → 矩阵域 → DAC 输出诊断）；
+  写操作（交叉点编辑/lane 重排/应用路由）需要 PlanGraph 编辑器/designer，页面 NOT_AVAILABLE + 原因；
   控制面低层 `POST /api/surface {surface:"routing"}` 片段补丁不是图形编辑器，本页不暴露（不假成功）；
-- **主音量 / 当前逐 lane 增益回读** -> 控制协议无对应 op（T70f-a/b），音量页 NOT_AVAILABLE + 原因 + 任务号；
-- **工作模式 analog（模拟/本地输入）** -> 控制面只接通 off/aes67（analog/toslink/dante 未实现），页面禁用并标注 T70f/T70g；
-- **声道热重配 commit** -> M3b 热重配状态机（T52）与 daemon M4 接口（T55）未完成，页面 prepare 保留、commit 501 如实显示；
-- **M4 后端（/api/channels、/api/plan/*）** -> T55 并行实现；前端用契约 mock + 单测开发，未接通时整块 NOT_AVAILABLE；
-- daemon 自身重启、实时测量、多点/ART -> 后端能力缺口（T46 / T42 / P3），页面/向导内明示 NOT_AVAILABLE + 原因；
-- 真实 Rust 后端联调（T70f-b/T55/T52 合并后）-> 由 lead 执行；本任务用契约 mock + 单测 + 浏览器断言验证前端行为。
+- **主音量 / 当前逐 lane 增益回读** -> 控制协议无对应 op，音量页 NOT_AVAILABLE + 原因；
+- **工作模式 analog（模拟/本地输入）** -> 控制面只接通 off/aes67（analog/toslink/dante 未实现），页面禁用并标明未实现；
+- **声道热重配 commit** -> 热重配状态机与 daemon M4 接口未完成，页面 prepare 保留、commit 501 如实显示；
+- **M4 后端（/api/channels、/api/plan/*）** -> 页面按契约 mock + 单测开发，后端未接通时整块 NOT_AVAILABLE；
+- daemon 自身重启、实时测量、多点/ART -> 后端能力缺口（P3），页面/向导内明示 NOT_AVAILABLE + 原因；
+- 真实 Rust 后端联调 -> 由 lead 在集成后执行；前端用契约 mock + 单测 + 浏览器断言验证行为。
 
 ## `GET /api/status` 契约（PLAN §4.4，khaen-status/v1）
 
@@ -375,10 +375,10 @@ src/views/SystemView.vue / SystemLogsView.vue
 - 过期判定：`host_link.connected === false` 或 `status_age_ms > 2000`；
 - 未知的 `state.value` 原样显示（不翻译、不猜测），已知值映射为本地化文案。
 
-## 校准 REST 契约（PLAN §4.7 / §10.4，任务 T37 前端消费）
+## 校准 REST 契约（PLAN §4.7 / §10.4，前端消费）
 
-后端由并行任务 T36 实现（本仓库 crates/daemon）；下列形状是前端 mock/校验所依据的契约
-（T36 已确认大部分字段；集成时若有差异由 lead 对齐）。所有端点需要会话，写操作带 `X-KHAEN-CSRF`；
+后端由 `crates/daemon` 实现；下列形状是前端 mock/校验所依据的契约
+（字段以真实后端为准，集成时若有差异由 lead 对齐）。所有端点需要会话，写操作带 `X-KHAEN-CSRF`；
 错误体固定 `{"error":{"code","message","details"}}`；时间 RFC3339。
 
 | 方法 | 路径 | 说明 |
@@ -401,10 +401,10 @@ src/views/SystemView.vue / SystemLogsView.vue
 `job_not_succeeded`(409) / `plan_unavailable`(409) / `rollback_unavailable`(409) /
 `artifact_sha_mismatch`(409) / `wizard_not_saved`(409)。
 
-## 系统信息 REST 契约（任务 T47 前端消费；后端 T46 并行实现）
+## 系统信息 REST 契约（前端消费；后端实现）
 
 需要登录（401 走统一会话处理）；写操作带 `X-KHAEN-CSRF`；错误体固定 `{"error":{"code","message","details"}}`。
-T46 契约里 **/healthz 的 version 改为 release 版本**（crate 版本只出现在 `/api/system/info.crate_version`）。
+契约里 **/healthz 的 version 是 release 版本**（crate 版本只出现在 `/api/system/info.crate_version`）。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -420,7 +420,7 @@ T46 契约里 **/healthz 的 version 改为 release 版本**（crate 版本只�
 - 缺失值一律 `null`，原因放 `reasons`（字段路径 -> 原因，兼容末段扁平键）；
 - 服务/设备字段的采集失败（systemctl / /proc 不可用）如实 `null` + reason，**不 500、不编造**；
 - `restart.allowed` 缺失/未知一律按 false 处理（fail closed：不显示危险操作）；
-- schema 字段可选（T46 可后补），存在但不是 `khaen-system-info/v1` / `khaen-system-logs/v1` 时前端按 invalid_response 拒绝；
+- schema 字段可选（可后补），存在但不是 `khaen-system-info/v1` / `khaen-system-logs/v1` 时前端按 invalid_response 拒绝；
 - 版本判定：`normalizeVersion` 去尾部空白与前导 v 后严格相等 -> consistent，否则 mismatch；任一缺失 -> unknown
   （页面不再编造「一致」）。
 
@@ -428,13 +428,13 @@ T46 契约里 **/healthz 的 version 改为 release 版本**（crate 版本只�
 `logs_unavailable`(503) / `restart_disabled`(403) / `invalid_request`(400) / `invalid_password`(400) /
 `invalid_credentials`(401) / `not_wired`(503) / `not_implemented`(501) / `csrf_invalid`(403)。
 
-## M3/M4 控制面契约要点（T53/T54 前端消费）
+## M3/M4 控制面契约要点（前端消费）
 
 - **两阶段**：所有写操作 prepare → commit/abort；prepare 只返回草稿（`engine_token`/planned version/预览），commit 才生效；
 - **错误体**：`{"error":{"code","message","details"}}`；`host_link_unavailable`(503) / `unsupported`(501) / `not_wired`(501/503)
   / `engine_token_invalid`(409) / `no_base_plan`(409) / `admission_rejected`(409) / `sha_mismatch`(409) /
   `upload_too_large`(413) / `invalid_plan`(400) / `channel_layout_unavailable`(409) / `host_link_unsupported`(501)；
-- **不假成功**：未接通的 op 返回 501/503 + reason，页面显示 NOT_AVAILABLE + 原因 + 任务号（T55 / T52 / T70f）；
+- **不假成功**：未接通的 op 返回 501/503 + reason，页面显示 NOT_AVAILABLE + 原因；
   控制面回执与设备回读分开显示（format commit 需要重启 rt-host，页面不把控制面回执当设备已生效）。
 
 ## 认证契约（PLAN §4.2）
@@ -522,10 +522,10 @@ mock 的 `/healthz` 返回 **release 版本**（mismatch/consistent 为 v0.1.2�
 
 | fixture | 形态 | 用途 |
 |---|---|---|
-| `wired`（默认） | `khaen-channels/v1` 22 输入/22 输出 + MOTU 映射 + AES67 输入 + 真实 `plan` 段（routing_known=true）；plan upload/history/inspect/prepare 可用；**channels commit 返回 501 `host_link_unsupported`**（M3b/T52 未完成，与真实后端同形） | 方案摘要/映射表/上传/历史回滚/热重配 prepare + 诚实 501 |
-| `partial` | **真实部分路由形态**（T60）：4 DAC，lane0→dac0、lane1→dac2，`dac_map=[0,null,1,null]`；mapping 非空 | 覆盖 `dac_map` 的 null 项（该 DAC 静音/无 lane）不被误判 invalid_response |
+| `wired`（默认） | `khaen-channels/v1` 22 输入/22 输出 + MOTU 映射 + AES67 输入 + 真实 `plan` 段（routing_known=true）；plan upload/history/inspect/prepare 可用；**channels commit 返回 501 `host_link_unsupported`**（热重配提交未完成，与真实后端同形） | 方案摘要/映射表/上传/历史回滚/热重配 prepare + 诚实 501 |
+| `partial` | **真实部分路由形态**：4 DAC，lane0→dac0、lane1→dac2，`dac_map=[0,null,1,null]`；mapping 非空 | 覆盖 `dac_map` 的 null 项（该 DAC 静音/无 lane）不被误判 invalid_response |
 | `degraded` | 部分字段 null + reasons（dac_map/input.sdp_sha256 缺失、`mapping:null`=routing 未知、plan.routing_known=false） | 逐字段「未接入」+ 不编映射/history |
-| `unavailable` | 全部 503 `not_wired`（T55 未实现形态） | 整块 NOT_AVAILABLE + 任务号 |
+| `unavailable` | 全部 503 `not_wired`（后端未实现形态） | 整块 NOT_AVAILABLE + 原因 |
 
 运行时切换：`GET /__mock/channels` / `POST /__mock/channels-fixture {fixture}`（dev-only）。
 方案上传使用真实字节流（`POST /api/plan/upload` 原始 body，≤ 4 MiB），mock 返回 daemon 真实回执形态
@@ -536,7 +536,7 @@ mock 的 `/healthz` 返回 **release 版本**（mismatch/consistent 为 v0.1.2�
 `rollback` 生成新版本草稿（需 commit，mock 会验证）。
 /dev-only 端点 `GET /__mock/control`、`/__mock/channels` 返回当前 fixture 与服务端状态，便于 QA 断言与 fixture 切换。
 
-mock 只实现 PLAN §4.1/§4.2/§4.4 与 M3/M4 控制面契约（M3b/T58 路由页不新增端点：复用上述 status/channels/history fixture 组合），
+mock 只实现 PLAN §4.1/§4.2/§4.4 与 M3/M4 控制面契约（路由页不新增端点：复用上述 status/channels/history fixture 组合），
 用于前端自测，**不能替代真实 Rust/axum 后端**。
 
 ## 构建与 dist（不入库）
@@ -593,7 +593,7 @@ tests/api-contract.test.ts        中央合同：解析 docs/API.md 端点表，
 tests/navigation.test.ts          导航/路由：侧栏项↔route record↔双语言标题↔requiresAuth 一致性
 tests/meta-api.test.ts           能力快照：/api/meta 解析（数组/对象 surfaces、not_wired op/surface、三态）
 tests/meta-store.test.ts          能力 store：缓存/并发去重/失败保留旧快照/unknown 降级
-tests/control-api.test.ts         （T62 扩展）surface routing/layout 请求体、changed/diff 可选字段、validators
+tests/control-api.test.ts         surface routing/layout 请求体、changed/diff 可选字段、validators
 tests/mode-api.test.ts / mode-store.test.ts       Mode 页：surface mode 两阶段 body/commit/abort、401/503/409、别名与写门禁
 tests/layout-api.test.ts / layout-draft.test.ts   Layout 页：surface layout 两阶段 body、行增删/校验/草稿 patch
 tests/motu-api.test.ts / motu-store.test.ts / motu-mock.test.ts / volume-motu.test.ts  MOTU：GET/PUT 契约、轮询、prepare/commit、错误码、无 abort 本地取消

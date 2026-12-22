@@ -1,7 +1,7 @@
 /**
- * GET /api/status —— 概览页唯一数据源（PLAN §4.4 `khaen-status/v1`；任务 T35b）。
+ * GET /api/status —— 概览页唯一数据源（PLAN §4.4 `khaen-status/v1`）。
  *
- * 契约（后端由 T35a 并行实现，前端按此契约 + mock 开发）：
+ * 契约（前端按此契约 + mock 开发）：
  *   daemon{version,uptime_s,bind}
  *   host_link{connected,since,socket,status_age_ms}
  *   state{value,muted,safe,last_error}
@@ -33,7 +33,7 @@ export const STATUS_SCHEMA = 'khaen-status/v1'
 /** 单次状态请求超时（毫秒）：轮询 5s，超时需明显短于间隔避免堆积。 */
 export const STATUS_FETCH_TIMEOUT_MS = 8000
 
-/** host_link.status_age_ms 超过该值视为「状态过期」（任务 T35b：> 2000ms 黄色 stale）。 */
+/** host_link.status_age_ms 超过该值视为「状态过期」（> 2000ms 黄色 stale）。 */
 export const STALE_STATUS_AGE_MS = 2000
 
 /** 欠载率分级阈值（欠载次数 / 输出块数）：<= 0.01% 正常，<= 0.1% 警告，更高危险。 */

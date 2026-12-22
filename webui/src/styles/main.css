@@ -134,7 +134,7 @@ a:hover {
   top: var(--khaen-header-h);
   bottom: 0;
   left: 0;
-  /* T440: v2.css gives .app-sidebar height:100vh; with top:56px (and bottom:0) that over-constrains the box,
+  /* v2.css gives .app-sidebar height:100vh; with top:56px (and bottom:0) that over-constrains the box,
      pushing the sidebar bottom to y=900 on a 844-high phone — the footer buttons (refresh/theme/user menu)
      sit at y=832..876, clipped by the viewport and unreachable (scrollHeight==clientHeight, cannot scroll).
      top+bottom already size the drawer exactly; height:auto lets them win on mobile. */
@@ -656,7 +656,7 @@ a:hover {
   }
 }
 
-/* ------------------------------------------------- 小屏横向溢出防御（T323）
+/* ------------------------------------------------- 小屏横向溢出防御
  *
  * 背景：2026-12-12 用户在 412×915 真机（DPR 3.5）上看到校准页的逗号列表输入框撑到屏幕外、
  *      卡片/按钮行被裁切；桌面视口看不出来。

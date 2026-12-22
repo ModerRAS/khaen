@@ -185,7 +185,7 @@ async function onPasswordChanged(): Promise<void> {
 }
 
 /**
- * 点引擎 chip：先确认，再动设备（T378）。
+ * 点引擎 chip：先确认，再动设备。
  *
  * 2026-12-14 巡检 F3：旧实现单击 chip 就 POST /api/system/engine —— 停/起 khaen-rt-host，
  * 音频链立刻中断几秒。现在单击只摆确认框（文案写清会中断几秒），确认后才走 runSwitchMode。
@@ -202,7 +202,7 @@ function switchMode(target: RunMode): void {
   askEngineConfirm(engineConfirm(t, { action }), target)
 }
 
-/** 引擎启停的确认门（T378）：确认后才执行，执行期间重复点击不会发第二次。 */
+/** 引擎启停的确认门：确认后才执行，执行期间重复点击不会发第二次。 */
 const {
   prompt: engineConfirmRequest,
   running: engineConfirmRunning,
@@ -331,7 +331,7 @@ async function downloadDiagnostics(): Promise<void> {
 }
 
 /**
- * T439：改密卡片（#system-password）在「高级」折叠 details 里。只把 hash 改成 #system-password 不会展开 details，
+ * 改密卡片（#system-password）在「高级」折叠 details 里。只把 hash 改成 #system-password 不会展开 details，
  * 用户从菜单点「修改密码」会落在折叠的卡片上（看起来点了没反应）。路由 hash 到位、或 AppShell 广播打开事件时：
  * 展开 details 并在 nextTick 后把卡片滚进视口（只展开这一个卡片，不改其它布局）。
  */
@@ -511,7 +511,7 @@ onBeforeUnmount(() => {
       <p class="k-small k-dim">{{ t('sysV2.engineAudibleNote') }}</p>
     </section>
 
-    <!-- T48 一键自动更新：检查 / 一键更新 / 回滚；进度与错误全部来自 daemon。 -->
+    <!-- 一键自动更新：检查 / 一键更新 / 回滚；进度与错误全部来自 daemon。 -->
     <UpdateCard />
 
     <section class="k-card">
@@ -533,7 +533,7 @@ onBeforeUnmount(() => {
       </details>
     </section>
 
-    <!-- 引擎启停的二次确认（T378）：焦点默认在取消，回车不会直接停/起引擎。 -->
+    <!-- 引擎启停的二次确认：焦点默认在取消，回车不会直接停/起引擎。 -->
     <ConfirmDialog
       :open="engineConfirmRequest !== null"
       :title="engineConfirmRequest?.title ?? ''"

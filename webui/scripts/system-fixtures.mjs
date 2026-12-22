@@ -2,7 +2,7 @@
 /**
  * /api/system/* contract fixtures for the DEV/TEST mock only (scripts/ is never bundled into dist).
  *
- * Honest shapes（T46 后端契约；T47 前端按此 mock 开发）：
+ * Honest shapes（后端契约；前端按此 mock 开发）：
  *  - mismatch:   **缺陷实例**——deployed release v0.1.2，但 /healthz 报 crate version 0.1.0，
  *                前端必须醒目区分 crate_version / release_version / commit（并给出不一致警示）；
  *                daemon 运行中、rt-host 未启动（pid=null + reason），MOTU + 板载卡各一张；

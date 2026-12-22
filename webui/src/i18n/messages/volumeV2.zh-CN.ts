@@ -1,4 +1,4 @@
-/** i18n 分片：volumeV2（zh-CN）—— D-030 软件总音量页（一个滑块 + 静音开关）+ T44 静音恢复状态。 */
+/** i18n 分片：volumeV2（zh-CN）—— D-030 软件总音量页（一个滑块 + 静音开关）+ 静音恢复状态。 */
 
 const messages = {
   volumeV2: {

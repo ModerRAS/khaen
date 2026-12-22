@@ -284,7 +284,7 @@ test('createCalibV3Api uses documented query/verbs for groups and curves', async
   assert.equal(seen[4].method, 'DELETE')
 })
 
-/* ------------------------------------------------------------ 求解 job（T39） */
+/* ------------------------------------------------------------ 求解 job */
 
 const PLAN_SHA = '1'.repeat(64)
 const SOLUTION_SHA = '2'.repeat(64)
@@ -354,7 +354,7 @@ function solveDetailBody(overrides: Record<string, unknown> = {}): Record<string
   }
 }
 
-/** 工程目录 solution.json 的实际形状（T28 写盘、T38 只读视图下载）。 */
+/** 工程目录 solution.json 的实际形状（求解任务写盘、只读视图下载）。 */
 function solutionBody(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     schema: CALIB_V3_SOLUTION_SCHEMA,
@@ -566,4 +566,3 @@ test('createCalibV3Api getSolveJob returns the job plus solve extras from one GE
   assert.ok(seen[1].url.endsWith('/api/calibration/jobs/job-solve-1/apply'))
   assert.deepEqual(JSON.parse(seen[1].body ?? '{}'), {})
 })
-

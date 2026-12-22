@@ -10,7 +10,7 @@ const ZH = readFileSync(join(ROOT, 'src', 'i18n', 'messages', 'mode.zh-CN.ts'), 
 const EN = readFileSync(join(ROOT, 'src', 'i18n', 'messages', 'mode.en-US.ts'), 'utf8')
 
 /**
- * T485 回归：工作模式页提交成功后必须立即回读 /api/status。
+ * 回归：工作模式页提交成功后必须立即回读 /api/status。
  *
  * 旧实现 onCommit 只记录 commit 回执并弹成功 toast；「当前模式」只认 status.mode，
  * 要等下一次 5s 轮询才更新 → 成功瞬间当前模式展示旧值，且回读失败没有任何提示。
@@ -18,7 +18,7 @@ const EN = readFileSync(join(ROOT, 'src', 'i18n', 'messages', 'mode.en-US.ts'), 
  * daemon 原始 code + detail，不把读取失败静默掉。
  */
 
-test('T485: 模式提交成功后先回读 status，再报成功', () => {
+test('模式提交成功后先回读 status，再报成功', () => {
   assert.match(MODE, /const \{ state: statusState, refresh: refreshStatus \} = useStatusPolling\(\)/)
   const start = MODE.indexOf('async function onCommit()')
   const end = MODE.indexOf('async function onAbort()')
@@ -32,7 +32,7 @@ test('T485: 模式提交成功后先回读 status，再报成功', () => {
   assert.ok(toast > refresh, '回读发起后再弹成功 toast')
 })
 
-test('T485: status 回读失败在横幅显示 daemon 原始 code+detail', () => {
+test('status 回读失败在横幅显示 daemon 原始 code+detail', () => {
   assert.match(MODE, /if \(statusState\.error !== null\) \{/)
   assert.match(MODE, /code: error\.code,[\s\S]*detail: error\.detail \?\? t\(error\.i18nKey\)/)
   assert.match(MODE, /t\('mode\.notice\.statusReadbackFailed', \{\s*code: error\.code,\s*detail:/)

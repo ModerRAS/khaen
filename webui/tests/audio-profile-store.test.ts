@@ -243,8 +243,8 @@ test('speaker test requires explicit confirm/audible and stores a local countdow
   assert.deepEqual(calls.order, ['test', 'stop'])
 })
 
-// T480：停止失败不能被当成「没有测试音在响」的成功 ack；控制器必须返回 null 并保留 daemon 错误。
-test('T480: stopTest returns null on failure (not idempotent false) and keeps the daemon error', async () => {
+// 停止失败不能被当成「没有测试音在响」的成功 ack；控制器必须返回 null 并保留 daemon 错误。
+test('stopTest returns null on failure (not idempotent false) and keeps the daemon error', async () => {
   const calls: Calls = { order: [] }
   const state = createInitialAudioProfileState()
   const controller = createAudioProfileController(state, {
@@ -263,7 +263,7 @@ test('T480: stopTest returns null on failure (not idempotent false) and keeps th
   assert.equal(state.test?.active, true, 'a failed stop must not pretend the tone state is cleared')
 })
 
-test('T480: stopTest keeps false for a confirmed idempotent stop with no active tone', async () => {
+test('stopTest keeps false for a confirmed idempotent stop with no active tone', async () => {
   const calls: Calls = { order: [] }
   const state = createInitialAudioProfileState()
   const controller = createAudioProfileController(state, {

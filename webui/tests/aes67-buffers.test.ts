@@ -213,7 +213,7 @@ test('adjustment rows carry reason, before/after frames + ms, cause, deficit/flo
         after_frames: 288,
         reason: 'raise',
         at_ns: 3_000_000_000,
-        // 旧 rt-host（T311d 之前）没落这三列：null + 后端原因原文，UI 原样显示。
+        // 旧 rt-host 没落这三列：null + 后端原因原文，UI 原样显示。
         cause: null,
         cause_reason: 'the running rt-host predates the T311d adjustment-record fields',
         deficit_frames: null,
@@ -278,7 +278,7 @@ test('adjustment rows carry reason, before/after frames + ms, cause, deficit/flo
     key: 'aes67Page.' + 'bufferCauseUnderrunRaise'
   })
 
-  // T311d：deficit/floor 是后端真值 -> 帧 + 毫秒（采样率由这一路 192 帧 / 4 ms 反解）。
+  // deficit/floor 是后端真值 -> 帧 + 毫秒（采样率由这一路 192 帧 / 4 ms 反解）。
   assert.deepEqual(row.adjustments[1].deficit, { kind: 'value', text: '384 frames (8.00 ms)' })
   assert.deepEqual(row.adjustments[1].floor, { kind: 'value', text: '320 frames (6.67 ms)' })
   // 上游没有这两列：missing + 后端原因（绝不填 0）。
@@ -391,7 +391,7 @@ test('applyBufferEdit only touches the edited stream and keeps the rest byte-ide
   assert.equal(editDirty(settings, 1, { latencyMs: 8 }), true)
 
   // 缺省（没写 mode）的流：生效模式就是 adaptive，所以"草稿 adaptive"不是改动；
-  // 只有真的切到 fixed 才算（T311e：缺省从 fixed 改成 adaptive）。
+  // 只有真的切到 fixed 才算（缺省从 fixed 改成 adaptive）。
   const defaulted = settingsOf([undefined])
   assert.equal(editDirty(defaulted, 0, { mode: 'adaptive' }), false)
   assert.equal(editDirty(defaulted, 0, { mode: 'fixed' }), true)

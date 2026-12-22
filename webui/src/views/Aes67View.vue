@@ -106,7 +106,7 @@ function cloneStream(stream: Aes67StreamSettings): Aes67StreamSettings {
     ...(stream.map === undefined ? {} : { map: [...stream.map] }),
     jitter_frames: stream.jitter_frames ?? null,
     // 缓冲设置（mode/latency_ms）也是设置文件字段：编辑流表时原样带走，
-    // 否则"保存流表"会把用户显式写的 fixed 悄悄改回缺省（T311e 缺省是 adaptive）。
+    // 否则"保存流表"会把用户显式写的 fixed 悄悄改回缺省（缺省是 adaptive）。
     mode: stream.mode ?? null,
     latency_ms: stream.latency_ms ?? null,
     name: stream.name ?? null
@@ -171,7 +171,7 @@ async function loadSap(): Promise<void> {
   }
 }
 
-/* ------------------------------------------------- 输入缓冲 / 自适应（T311） */
+/* ------------------------------------------------- 输入缓冲 / 自适应 */
 
 /** 实时缓冲快照：拿不到时后端给 available=false + 原因，界面照原因显示，不补 0。 */
 async function loadBuffers(): Promise<void> {
@@ -396,7 +396,7 @@ const bufferSaveBlocked = computed(
     bufferDrafts.value.some((draft) => !latencyValid(draft.latencyMs))
 )
 
-/* ------------------------------------------------- T49：正文只放人话 */
+/* ------------------------------------------------- 正文只放人话 */
 // 纪律：正文里任何「原因」类文字都必须来自 display.ts 的 humanizeReason()（短句 key），
 // 后端英文原文只允许出现在「诊断」折叠里（<code>）或 title 属性上。
 
@@ -1209,7 +1209,7 @@ const applyDisabledReason = computed<string | null>(() => {
       {{ validationErrors.join('; ') }}
     </p>
 
-    <!-- T49：一个流 = 一块（手机）/ 一行（桌面）；正文最多三行短文本，长句一律进「诊断」。 -->
+    <!-- 一个流 = 一块（手机）/ 一行（桌面）；正文最多三行短文本，长句一律进「诊断」。 -->
     <section class="k-card stream-status" data-testid="stream-status">
       <div class="k-between">
         <h3>
@@ -1725,7 +1725,7 @@ const applyDisabledReason = computed<string | null>(() => {
   color: var(--khaen-text-secondary);
 }
 
-/* ---------------------------------------------------------------- T49：瘦身布局 */
+/* ---------------------------------------------------------------- 瘦身布局 */
 /* 一个流 = 一块：桌面是 6 列紧凑表格（每列 >= 96px，列不够就减列不缩列），
  * 手机（<768px）折叠成卡片，字段名: 值竖排；两种形态共用同一份 DOM，
  * 不靠 display:none 藏一整张表（隐藏的表格行会被几何审计误判成 0 高）。 */

@@ -1,4 +1,4 @@
-/** i18n fragment: confirmGate (en-US) — second-confirmation texts for audible / unmute / engine control / retry readback (T378 / T402). */
+/** i18n fragment: confirmGate (en-US) — second-confirmation texts for audible / unmute / engine control / retry readback. */
 
 const messages = {
   confirmGate: {

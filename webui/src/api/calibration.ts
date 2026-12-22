@@ -1,5 +1,5 @@
 /**
- * 校准 REST 客户端（PLAN §4.7 job 列表/详情/uploads/artifacts + §10.4 wizard 端点；任务 T37）。
+ * 校准 REST 客户端（PLAN §4.7 job 列表/详情/uploads/artifacts + §10.4 wizard 端点）。
  *
  * 契约：docs/API.md v1.1 §7「实际形状 + 加法目标」（以实际形状为准；【加法】字段容忍但不依赖）：
  *   POST /api/calibration/uploads                 -> 原始字节 {schema?,upload_id,sha256,bytes,created?}（同 sha 200 幂等）
@@ -522,7 +522,7 @@ export interface WizardStepGate {
   key: WizardStepKey
   status: WizardGateStatus
   reason: string | null
-  /** 缺失能力对应的后续任务/里程碑（如 M4 / P3 / T42），无则为 null。 */
+  /** 缺失能力对应的后续任务/里程碑（如 M4 / P3），无则为 null。 */
   task: string | null
 }
 
@@ -1981,7 +1981,7 @@ const CODE_CATEGORY: Record<string, CalibrationErrorCategory> = {
   invalid_response: 'invalid_response'
 }
 
-/** T443：有专门人话主句的 daemon 稳定码；未列出的仍回落到类别主句。 */
+/** 有专门人话主句的 daemon 稳定码；未列出的仍回落到类别主句。 */
 const CODE_I18N_KEYS: Record<string, string> = {
   E_TARGET_CURVE_IN_USE: 'error.calibration.targetCurveInUse'
 }

@@ -1,4 +1,4 @@
-/** i18n 分片：confirmGate（zh-CN）—— 出声 / 解除静音 / 引擎启停 / 重试回读的二次确认框文案（T378 / T402）。 */
+/** i18n 分片：confirmGate（zh-CN）—— 出声 / 解除静音 / 引擎启停 / 重试回读的二次确认框文案。 */
 
 const messages = {
   confirmGate: {

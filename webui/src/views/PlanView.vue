@@ -5,7 +5,7 @@
  * 只回答「用哪一套方案」，不展示声道结构（那是「设备与映射 / 通道属性」的事）。
  * 数据：GET /api/status.plan（当前生效方案）+ GET /api/plan/history（历史版本）。
  * 写入：上传（POST /api/plan/upload）与回滚（POST /api/rollback + POST /api/commit 两阶段）已接入；
- * 下载走 GET /api/plan/{sha256}（T284：字节原样落盘，不改后缀/mime）；只有拿不到 sha 时按钮才禁用。
+ * 下载走 GET /api/plan/{sha256}（字节原样落盘，不改后缀/mime）；只有拿不到 sha 时按钮才禁用。
  * 每次写完都回读 /api/status.plan 与 /api/plan/history，界面只渲染回读值。
  */
 import { computed, onMounted, ref } from 'vue'
@@ -150,9 +150,9 @@ async function onPlanFile(event: Event): Promise<void> {
 }
 
 /**
- * 方案历史回滚的确认门（T486）：单击只摆确认框（不创建草稿、不 commit）；
+ * 方案历史回滚的确认门：单击只摆确认框（不创建草稿、不 commit）；
  * 确认后才走 rollbackTo() 的 POST /api/rollback + POST /api/commit 两阶段。
- * 背景：回滚会切回旧方案并让引擎按新方案重配（可能短暂中断音频），与 T378/T402 的统一确认门一致。
+ * 背景：回滚会切回旧方案并让引擎按新方案重配（可能短暂中断音频），与统一确认门一致。
  */
 const {
   prompt: rollbackConfirm,
@@ -187,7 +187,7 @@ async function rollbackTo(entry: PlanHistoryEntry): Promise<void> {
   }
 }
 
-/** 方案字节下载（T284）：只认 64 位小写十六进制 sha；字节原样落盘，不改后缀/mime。 */
+/** 方案字节下载：只认 64 位小写十六进制 sha；字节原样落盘，不改后缀/mime。 */
 const planSha = computed<string | null>(() => {
   const sha = plan.value?.sha256 ?? null
   return sha !== null && /^[0-9a-f]{64}$/.test(sha) ? sha : null
@@ -465,7 +465,7 @@ onMounted(() => {
       <ChannelAttrsEditor />
     </section>
 
-    <!-- 二次确认（T486）：回滚会切回旧方案并让引擎按新方案重配，可能短暂中断音频；历史不删除。 -->
+    <!-- 二次确认：回滚会切回旧方案并让引擎按新方案重配，可能短暂中断音频；历史不删除。 -->
     <ConfirmDialog
       :open="rollbackConfirm !== null"
       :title="rollbackConfirm?.title ?? ''"

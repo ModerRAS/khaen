@@ -1,5 +1,5 @@
 /**
- * 校准第 4 步「合并应用（POST /api/model/calibration）」与 raw apply 的纯逻辑（T401）。
+ * 校准第 4 步「合并应用（POST /api/model/calibration）」与 raw apply 的纯逻辑。
  *
  * 为什么单独一层：
  *  - 合并回执要把 daemon 原文映射成页面能展示的事实（版本 / 图号 / 模态频带 / 路由格子），

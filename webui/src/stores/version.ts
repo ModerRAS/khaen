@@ -1,8 +1,8 @@
 /**
- * release 版本 store（任务 T47：顶栏 / 侧栏 / 登录页页脚统一显示 **release 版本**）。
+ * release 版本 store（顶栏 / 侧栏 / 登录页页脚统一显示 **release 版本**）。
  *
  * 背景：当前部署 v0.1.2，而 /healthz 曾上报 version=0.1.0（crate 版本）——版本展示必须区分
- * crate/release/commit（详见 api/system.ts 与系统信息页）。T46 起 /healthz 的 version 改为 release 版本，
+ * crate/release/commit（详见 api/system.ts 与系统信息页）。/healthz 的 version 现为 release 版本，
  * 且该端点匿名可用，所以登录前后都能统一显示。
  *
  * 数据源：GET /healthz（匿名）。纪律：

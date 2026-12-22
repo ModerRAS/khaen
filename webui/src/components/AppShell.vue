@@ -161,7 +161,7 @@ async function signOut(): Promise<void> {
 
 /**
  * 打开系统页的「修改密码」卡片（用户菜单里的 system:password 命令）。
- * T439：卡片在系统页「高级」折叠 <details> 里——只改 hash 浏览器不会展开它，重复点同一个 hash 也不会触发路由变化；
+ * 卡片在系统页「高级」折叠 <details> 里——只改 hash 浏览器不会展开它，重复点同一个 hash 也不会触发路由变化；
  * 所以路由到位后再广播窗口事件，由 SystemView 负责展开 details 并滚到卡片（真展开逻辑只在那里）。
  */
 async function gotoPassword(): Promise<void> {
@@ -393,7 +393,7 @@ async function discardAll(): Promise<void> {
                   <span>{{ t('theme.light') }}</span>
                 </span>
               </el-dropdown-item>
-              <!-- T439: menuCommands already dispatches locale:* and system:password, but these entries were missing here.
+              <!-- menuCommands already dispatches locale:* and system:password, but these entries were missing here.
                    Locale items check the active locale; change-password jumps to /system#system-password. -->
               <el-dropdown-item command="locale:zh-CN" divided>
                 <span class="menu-line">

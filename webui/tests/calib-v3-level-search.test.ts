@@ -1,5 +1,5 @@
 /**
- * 第 1 步「目标声压 / 低音炮带限 / 逐通道电平 / 闭环进度」（T377）的测试。
+ * 第 1 步「目标声压 / 低音炮带限 / 逐通道电平 / 闭环进度」的测试。
  *
  * 背景（2026-12-14 真机实测）：同一条 -24 dBFS 扫频下各声道峰值声压是 前置 93 / 顶置 98–101 /
  * 低音炮 107.9 dB SPL —— 同一数字电平在声道之间差 13 dB 以上，用户要求峰值不得超过 80 dB SPL，
@@ -102,7 +102,7 @@ test('buildMeasureRequest: 新字段一个都不填时，请求与旧版逐字�
       inputs: { audible: true, project: 'default', channels: [0, 1], level_dbfs: -24, sample_rate_hz: 48000 }
     }
   })
-  // 显式传空的新字段 = 同一条旧请求（T380 后页面上要显式**取消勾选**两个开关才回到这条路）。
+  // 显式传空的新字段 = 同一条旧请求（页面上要显式**取消勾选**两个开关才回到这条路）。
   const explicitEmpty = buildMeasureRequest({
     audible: true,
     project: '',

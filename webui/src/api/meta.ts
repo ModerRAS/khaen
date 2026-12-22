@@ -63,7 +63,7 @@ export interface MetaCapabilities {
   calibration: { wired: boolean | null; reason: string | null }
   /** daemon→rt-host 控制通道能力（形状由 daemon 维护，前端只展示）。 */
   hostLink: Record<string, unknown> | null
-  /** 测试音能力块（T71；老 daemon 缺失为 null，不冒充可用）。 */
+  /** 测试音能力块（老 daemon 缺失为 null，不冒充可用）。 */
   speakerTest: MetaSpeakerTestCapability | null
   /** 未接通能力清单（op/surface 二选一）。 */
   notWired: MetaNotWiredEntry[]

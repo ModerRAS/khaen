@@ -1,5 +1,5 @@
 /**
- * 概览状态 store（PLAN §6.2 / §11.4；任务 T35b）。
+ * 概览状态 store（PLAN §6.2 / §11.4）。
  *
  * 职责：
  * - 持有最近一次成功的 `/api/status` 快照（data）+ 请求相位（loading/ready/error）+ 错误归类 + loadedAt；
@@ -21,7 +21,7 @@ import {
 } from '../api/status.ts'
 import { apiClient } from './session.ts'
 
-/** 概览轮询间隔（任务 T35b：5 秒；PLAN §6 通用规范为 2s，本里程碑按任务契约取 5s）。 */
+/** 概览轮询间隔（5 秒；PLAN §6 通用规范为 2s，本里程碑按任务契约取 5s）。 */
 export const STATUS_POLL_INTERVAL_MS = 5000
 
 export type StatusPhase = 'loading' | 'ready' | 'error'

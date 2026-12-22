@@ -1,5 +1,5 @@
 /**
- * Test fixtures for the one-click update UI (T48). 测试专用；不参与 dist 打包。
+ * Test fixtures for the one-click update UI. 测试专用；不参与 dist 打包。
  *
  * 这些夹具与 daemon 的 GET /api/update/status 形状逐字段一致（schema khaen-update/v1）；
  * 测试用它验「解析不丢字段 / 门禁只看真实证据 / 进度不造假」。

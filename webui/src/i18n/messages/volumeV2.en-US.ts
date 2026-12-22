@@ -1,4 +1,4 @@
-/** i18n fragment: volumeV2 (en-US) — D-030 software master volume page + T44 mute restore status. */
+/** i18n fragment: volumeV2 (en-US) — D-030 software master volume page + mute restore status. */
 
 const messages = {
   volumeV2: {

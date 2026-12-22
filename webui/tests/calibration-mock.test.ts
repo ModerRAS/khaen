@@ -598,7 +598,7 @@ test('mock calibration fixtures: unavailable reports available=false and 503 not
     const getError = await expectApiError(() => h.calibration.getJob('job-1'))
     assert.equal(getError.code, 'not_wired')
 
-    // wizard 的真实部分仍可用（与 T36 的默认 NotWired 实现一致）。
+    // wizard 的真实部分仍可用（与默认 NotWired 实现一致）。
     const wizard = await h.calibration.getWizard()
     assert.equal(wizard.saved, false)
     const state = await h.calibration.getWizardState()

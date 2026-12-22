@@ -136,7 +136,7 @@ test('routing: parseRoutingPlanHistory accepts the real daemon shape (current ob
   assert.deepEqual(history.reasons, {})
 })
 
-test('routing: parseRoutingPlanHistory accepts the T54 mock shape and plain arrays', () => {
+test('routing: parseRoutingPlanHistory accepts the legacy mock shape and plain arrays', () => {
   const mock = parseRoutingPlanHistory(clone(buildMockHistoryDocument()))
   assert.equal(mock.current_version, 7)
   assert.deepEqual(mock.entries.map((entry) => entry.version), [5, 7])

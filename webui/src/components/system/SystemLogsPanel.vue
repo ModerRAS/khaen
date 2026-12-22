@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 日志查看器（任务 T47）：unit 切换 / 行数选择 / 自动刷新 / 复制。
+ * 日志查看器：unit 切换 / 行数选择 / 自动刷新 / 复制。
  *
  * 数据来自 GET /api/system/logs（journalctl 最近 N 行，只读）。纪律：
  * - 缺失/不可用如实显示「未接入」+ 后端原因（503 logs_unavailable），不伪造日志行；

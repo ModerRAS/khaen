@@ -99,7 +99,7 @@ const openStreams = ref(new Set<string>())
 /** 已经出现过的流 id（判断「新出现的流」用；只增不减，见 openStreams.ts 文件头注释）。 */
 const knownStreams = ref(new Set<string>())
 
-/* NOTE(T323): 曾经把行标题用「滚动监听 + 位移变量」顶到左边，实际效果是往右滑时标题被
+/* NOTE: 曾经把行标题用「滚动监听 + 位移变量」顶到左边，实际效果是往右滑时标题被
  * 推到格子上、盖住内容（2026-12-12 真机）。现在改成真 sticky
  * （styles/v2.css: .k-mx th.corner / .k-mx td.rh），这里不再需要滚动监听。 */
 
@@ -460,7 +460,7 @@ function slotMeta(input: RoutingInput): string {
 const streams = computed<StreamGroup[]>(() => {
   const groups = new Map<string, StreamGroup>()
   for (const input of matrix.value?.inputs ?? []) {
-    // 流键优先用后端的 stream_key（T318）；旧 daemon 退回 source 前缀。
+    // 流键优先用后端的 stream_key；旧 daemon 退回 source 前缀。
     // 分组只影响折叠显示——cell 与输入的对应关系永远按 input.id。
     const id = inputStreamKey(input) ?? 'content'
     const existing = groups.get(id)
@@ -1364,7 +1364,7 @@ async function apply(): Promise<boolean> {
 async function applyPreset(name: RoutingPresetName): Promise<void> {
   const current = matrix.value
   if (current === null || current.version === null) return
-  // T367：预设是立刻写入并生效的动作（不是草稿），所以**总是**先确认：
+  // 预设是立刻写入并生效的动作（不是草稿），所以**总是**先确认：
   // 有草稿时告诉用户会丢几项，没草稿时告诉用户会立刻写入并生效。取消就一句话都不发。
   const draftCount = pending.value.size
   const texts = presetConfirmTexts(draftCount)
@@ -1424,9 +1424,9 @@ onBeforeUnmount(() => {
       </span>
     </header>
 
-    <!-- 手机：预设入口（桌面工具条在手机上整条隐藏，T48 起的手机版布局）。 -->
+    <!-- 手机：预设入口（桌面工具条在手机上整条隐藏）。 -->
     <!-- 但「预设」在手机上一度没有任何入口（用户 2026-12-14 反馈「功能变少了」）。 -->
-    <!-- 这里只补预设三键，撤销/提交仍在底部提交卡，确认框与桌面同一条路径（T367）。 -->
+    <!-- 这里只补预设三键，撤销/提交仍在底部提交卡，确认框与桌面同一条路径。 -->
     <div v-if="isMobile" class="k-row toolbar mob-preset" data-testid="mob-presets">
       <span class="k-small k-dim">{{ t('routingV2.preset') }}</span>
       <button

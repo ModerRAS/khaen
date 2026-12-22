@@ -355,7 +355,7 @@ const server = createServer(async (request, response) => {
     response.on('error', stop)
     return
   }
-  // GET /api/plan/{sha256}（T284）：只认 64 位小写十六进制，字节原样返回
+  // GET /api/plan/{sha256}：只认 64 位小写十六进制，字节原样返回
   const planMatch = /^\/api\/plan\/([0-9a-f]{64})$/.exec(url.pathname)
   if (planMatch && request.method === 'GET') {
     const bytes = Buffer.from('KHAENPLN\u0000preview-plan-bytes', 'utf8')

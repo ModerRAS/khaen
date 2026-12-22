@@ -11,7 +11,7 @@ const outputs = []
 for (let i = 0; i < 22; i += 1) outputs.push('motu:' + i)
 
 /**
- * T318 稳定通道身份：input.id = `s:<stream_key>/<ch>`。
+ * 稳定通道身份：input.id = `s:<stream_key>/<ch>`。
  * slot 只是运行时摆放位置（可以随后续流变宽/删除而移动），**不参与任何匹配**。
  */
 const streamDefs = [
@@ -57,7 +57,7 @@ const cells = connected.map(([inChannel, outChannel], index) => ({
   connected: true
 }))
 
-// 孤儿接线：输入已不存在，但接线保留（后端 T318 标 orphaned:true + slot:null）
+// 孤儿接线：输入已不存在，但接线保留（后端标 orphaned:true + slot:null）
 cells.push({
   in_channel: ORPHAN_ID,
   out_channel: 'motu:21',

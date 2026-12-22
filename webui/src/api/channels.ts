@@ -1,7 +1,7 @@
 /**
  * M4 REST 客户端：声道热重配两阶段（PUT /api/channels）+ 方案上传/历史/回滚 + 控制面两阶段。
  *
- * 契约来源：docs/API.md v1.1 §5（唯一合同）+ crates/daemon/src/channels.rs（T61 实现）。
+ * 契约来源：docs/API.md v1.1 §5（唯一合同）+ crates/daemon/src/channels.rs（真实实现）。
  * - GET  /api/channels -> 恒 200 khaen-channels/v1：current/device/format/generation/busy/pending/
  *   last_gap_ms/last_result/input/output/mapping/plan/hot_reconfigure/not_wired/reasons 等；
  *   mapping=null = 当前方案 routing 段未知（不是「已知 0 条路由」），页面必须显示「当前值未知」+ 原因；
@@ -930,7 +930,7 @@ export function parseChannelsInfo(body: unknown): ChannelsInfo {
 /**
  * 校验并归一化 POST /api/plan/upload 响应（sha256 必须是 64 位小写十六进制）。
  *
- * 真实 daemon 的 segments 是区段名数组且另有 segment_count；旧 T54 mock 的 segments 是数字（段数）。
+ * 真实 daemon 的 segments 是区段名数组且另有 segment_count；旧 mock 的 segments 是数字（段数）。
  * 两者都接受：数字归一化到 segment_count，区段名保留在 segments（旧形态没有名字时如实 null，
  * 不拿数字伪造名字列表）。
  */
@@ -1008,7 +1008,7 @@ function parsePlanHistoryEntry(item: unknown, index: number): PlanHistoryEntry {
  * 接受三种形态（以 daemon 真实形态为主，旧 mock 契约保留兼容）：
  * - daemon 真实形态：`{schema, source, current:{version,graph_id}, entries:[{version,graph_id,
  *   applied_block,recorded_at,source,sha256,latency_samples,observed}], pagination, reasons}`；
- * - 旧 T54 mock 契约：`{current_version, versions:[{version,graph_id,sha256,applied_at,source}]}`；
+ * - 旧 mock 契约：`{current_version, versions:[{version,graph_id,sha256,applied_at,source}]}`；
  * - 纯数组：`[{version,...}]`（更旧兼容）。
  *
  * current_version 只在**接口没有明确上报**时才从条目推导（旧兼容）；daemon 显式上报
@@ -1634,7 +1634,7 @@ export function createChannelsApi(client: ApiClient): ChannelsApi {
       return parsePlanUploadAck(body)
     },
     async preparePlan(input: { plan_path: string; sha256: string }): Promise<ControlDraft> {
-      // 真实 daemon 的 /api/prepare 只接受 plan_path + plan_sha256（两个字符串；upload_id 是 T54 旧契约）。
+      // 真实 daemon 的 /api/prepare 只接受 plan_path + plan_sha256（两个字符串；upload_id 是旧 mock 契约）。
       if (typeof input.plan_path !== 'string' || input.plan_path.trim().length === 0) {
         throw new ApiError({
           status: 400,
@@ -1830,7 +1830,7 @@ export function classifyChannelsError(error: unknown): ChannelsErrorInfo {
   }
 }
 
-/** 方案字节下载（T284）：GET /api/plan/{sha256}，只认 64 位小写十六进制，字节原样返回。 */
+/** 方案字节下载：GET /api/plan/{sha256}，只认 64 位小写十六进制，字节原样返回。 */
 export async function fetchPlanBytes(client: ApiClient, sha256: string): Promise<ArrayBuffer> {
   const raw = await client.getRawBytes('/api/plan/' + encodeURIComponent(sha256))
   return raw.bytes

@@ -2,7 +2,7 @@
 /**
  * /api/status contract fixtures for the DEV/TEST mock only (scripts/ is never bundled into dist).
  *
- * Three honest shapes (PLAN §4.4 khaen-status/v1；任务 T35b)：
+ * Three honest shapes (PLAN §4.4 khaen-status/v1)：
  *  - present: 全字段真实值，host_link 新鲜（connected=true, status_age_ms=120）；
  *  - stale:   host_link 断开 + status_age_ms=15000 + state=faulted（前端黄色 stale 标识）；
  *  - missing: 每个叶子字段都有理由的 null + reasons + not_wired（前端逐字段「未接入」TruthTag）。

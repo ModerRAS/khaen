@@ -2,13 +2,13 @@
 /**
  * 校准 REST 契约 fixture（DEV/TEST ONLY；scripts/ 不参与 vite 打包，绝不进 dist）。
  *
- * 四种诚实形态（PLAN §4.7 / §10；任务 T37）：
+ * 四种诚实形态（PLAN §4.7 / §10）：
  *  - empty:       无向导配置、无 job、无上传（全新状态；向导从第 1 步开始）；
  *  - success:     向导配置已保存 + 两段测量上传 + 一个 succeeded/PASS 的离线 job（第 6/7 步可演示；
  *                 第 8 步 apply 未做，所以 gate=blocked，等待用户在页面里真实 apply）；
  *  - failed:      配置已保存 + 一个 failed job（稳定错误码，verdict=null；演示失败态/重试）；
  *  - unavailable: 模拟 daemon 的 NotWired 后端（GET /jobs → available:false；job/apply/artifact → 503 not_wired），
- *                 wizard 配置与 state 的真实部分照常可用（与 T36 的默认实现一致）。
+ *                 wizard 配置与 state 的真实部分照常可用（与默认实现一致）。
  *
  * 所有时间戳固定、artifact 内容固定、sha256 由内容计算：测试断言与截图可复现。
  * 这些是**mock 数据**：job 的 engine 字段固定为 "synthetic"，前端据此打「示意」TruthTag，绝不冒充实测。

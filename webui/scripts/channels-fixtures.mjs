@@ -1,7 +1,7 @@
 /**
  * M4 声道/方案契约 fixture（DEV / TEST ONLY；scripts/ 不进 dist）。
  *
- * 契约来源：docs/API.md v1.1 §5 + crates/daemon/src/channels.rs（T61 真实实现）+ crates/rt-host/src/control/reconfigure.rs。
+ * 契约来源：docs/API.md v1.1 §5 + crates/daemon/src/channels.rs（真实实现）+ crates/rt-host/src/control/reconfigure.rs。
  *
  * - GET /api/channels（恒 200 khaen-channels/v1）：
  *   target / runtime_mode / output{channels,dac_map,channels_source} /

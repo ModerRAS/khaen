@@ -31,7 +31,7 @@ test('daemon error: Chinese main sentence + verbatim code/detail', () => {
   assert.equal(text.original, 'E_SOLVE_PLAN_MISMATCH · expected sha 1, actual sha 2')
 })
 
-test('T443: curve-in-use 409 keeps its specific main line and still shows raw code/message', () => {
+test('curve-in-use 409 keeps its specific main line and still shows raw code/message', () => {
   const main = '这条目标曲线仍被引用。请先解除引用或先删除旧版本，再删除它。'
   const text = calibrationErrorText(
     info({

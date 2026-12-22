@@ -119,9 +119,9 @@ test('profile writes carry CSRF and the exact two-phase bodies', async () => {
   assert.deepEqual(bodies[2], { stage: 'abort', token: 't1' })
 })
 
-// T479：409 可能是校准忙或流程锁等待失败；卡片的错误提示必须保留 daemon 原始 code+message，
+// 409 可能是校准忙或流程锁等待失败；卡片的错误提示必须保留 daemon 原始 code+message，
 // 不能只显示旧的本地位“正在校准”。（与 403/503 分支的 errorReasonWithCode 同口径。）
-test('T479: speaker-test 409 busy feedback keeps the daemon code and message in both locales', () => {
+test('speaker-test 409 busy feedback keeps the daemon code and message in both locales', () => {
   const card = readFileSync(
     resolve(HERE, '..', 'src', 'components', 'channelAttrs', 'SpeakerTestCard.vue'),
     'utf8'
@@ -138,9 +138,9 @@ test('T479: speaker-test 409 busy feedback keeps the daemon code and message in 
   }
 })
 
-// T480：停止测试音失败（503/409/网络等）不能把本地 activeDac 清掉冒充已停；
+// 停止测试音失败（503/409/网络等）不能把本地 activeDac 清掉冒充已停；
 // 必须保留停止按钮/「全部停止」可重试，并把 daemon 原文显示在卡片 inline 提示。
-test('T480: speaker-test stop failure keeps the tone active until a confirmed stop and shows daemon feedback', () => {
+test('speaker-test stop failure keeps the tone active until a confirmed stop and shows daemon feedback', () => {
   const card = readFileSync(
     resolve(HERE, '..', 'src', 'components', 'channelAttrs', 'SpeakerTestCard.vue'),
     'utf8'
@@ -167,9 +167,9 @@ test('T480: speaker-test stop failure keeps the tone active until a confirmed st
 })
 
 
-// T481：依次测在间隔等待时被停止；停止成功必须唤醒 sweepWaitResolve，失败则保留等待与停止态由重试成功继续唤醒。
+// 依次测在间隔等待时被停止；停止成功必须唤醒 sweepWaitResolve，失败则保留等待与停止态由重试成功继续唤醒。
 // 否则 startAll 的 Promise 永久悬挂（卸载/成功停止后循环仍挂起）。
-test('T481: aborted sweep wait is resumed only by confirmed stop or unmount', () => {
+test('aborted sweep wait is resumed only by confirmed stop or unmount', () => {
   const card = readFileSync(
     resolve(HERE, '..', 'src', 'components', 'channelAttrs', 'SpeakerTestCard.vue'),
     'utf8'
@@ -192,7 +192,7 @@ test('T481: aborted sweep wait is resumed only by confirmed stop or unmount', ()
   )
   assert.match(
     card,
-    /if \(activeDac\.value === dac\) \{\s*\/\/ T484[^]*?if \(runningAll\.value\) void stopAll\(\)\s*else void stopRow\(\)\s*return\s*\}/,
+    /if \(activeDac\.value === dac\) \{\s*\/\/[^\n]*\n\s*if \(runningAll\.value\) void stopAll\(\)\s*else void stopRow\(\)\s*return\s*\}/,
     'stopping the active lane during a sweep must cancel the whole sweep (not just clear its timer)'
   )
   assert.match(

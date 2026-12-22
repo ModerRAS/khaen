@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 修改密码卡片（任务 T47）：旧 / 新 / 确认；成功后所有会话失效，父组件负责跳回登录页。
+ * 修改密码卡片：旧 / 新 / 确认；成功后所有会话失效，父组件负责跳回登录页。
  *
  * 端点：POST /api/system/password {old,new}（登录 + CSRF，复用 auth password 语义）。
  * 错误：401 在改密语境下是「当前密码错误」，用 classifyAuthError(context='changePassword') 映射，

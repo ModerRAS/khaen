@@ -131,7 +131,7 @@ export type CalibV3SolvePhase = 'idle' | 'creating' | 'running' | 'succeeded' | 
 /** apply 成功回执（只用 daemon 回执里的字段；缺失为 null，不补值）。 */
 export interface CalibV3ApplyReceipt {
   /**
-   * merged = 合并 apply（POST /api/model/calibration，保留路由/分频/低音管理，T401 主路径）；
+   * merged = 合并 apply（POST /api/model/calibration，保留路由/分频/低音管理，主路径）；
    * single = raw apply 旧单发（prepare+commit 一次完成）；commit = 两阶段 commit。
    */
   stage: 'merged' | 'single' | 'commit'
@@ -184,7 +184,7 @@ export interface CalibV3SolveState {
   rollingBack: boolean
   /** 本次 apply 的成功回执。 */
   applyReceipt: CalibV3ApplyReceipt | null
-  /** 本次合并 apply 的完整回执（T374：版本/图号/模态频带/路由格子/产物落盘；raw apply 时为 null）。 */
+  /** 本次合并 apply 的完整回执（版本/图号/模态频带/路由格子/产物落盘；raw apply 时为 null）。 */
   mergedReceipt: CalibV3MergedApplyReceipt | null
   /** 本次 rollback 的成功回执（daemon 事实：回滚后用它的 restored_version）。 */
   rollbackReceipt: CalibV3RollbackReceipt | null
@@ -224,7 +224,7 @@ export interface CalibV3State {
   channelsText: string
   levelText: string
   /**
-   * 按目标声压自动配平（T377）。**默认开**（T380）：
+   * 按目标声压自动配平。**默认开**：
    * 2026-12-14 真机实测同一 -24 dBFS 扫频的峰值是 93 / 98–101 / 107.9 dB SPL，而用户要求的
    * 校准声压不得超过 80 dB SPL —— 默认按 -24 dBFS 放就是直接违反该要求，所以默认从很低的
    * 探针电平逐轮往上调；用户显式取消勾选才回到旧的固定电平路径。
@@ -234,7 +234,7 @@ export interface CalibV3State {
   targetSplText: string
   /**
    * 低音炮用低频扫频（只对后端派生出的 sub 组通道生效，其它组不默认带限）。
-   * **默认开**（T380）：真机上低音炮用全带宽扫频几乎测不到（20–200 Hz 之外全是噪声/invalid 样本），
+   * **默认开**：真机上低音炮用全带宽扫频几乎测不到（20–200 Hz 之外全是噪声/invalid 样本），
    * 默认开才符合实际；sub 组没派生出来或通道不含 sub 时不发 `bands`（页面会说明）。
    */
   subBandEnabled: boolean
@@ -260,7 +260,7 @@ export interface CalibV3State {
   curves: CalibV3CurvesResponse | null
   curvesPhase: CalibV3Phase
   curvesError: CalibrationErrorInfo | null
-  /** T444：是否在已保存曲线列表里显示被取代的旧版本（GET include_superseded=true）。 */
+  /** 是否在已保存曲线列表里显示被取代的旧版本（GET include_superseded=true）。 */
   curvesIncludeSuperseded: boolean
   curve: CalibV3CurveDraftState
   measure: CalibV3MeasureState
@@ -277,7 +277,7 @@ export function createInitialCalibV3State(): CalibV3State {
     audible: false,
     channelsText: '',
     levelText: '',
-    // T380：默认闭环（目标 80 dB SPL）+ 低音炮默认低频扫频；其余字段保持原默认（探针/逐通道电平留空）。
+    // 默认闭环（目标 80 dB SPL）+ 低音炮默认低频扫频；其余字段保持原默认（探针/逐通道电平留空）。
     targetSplEnabled: true,
     targetSplText: String(CALIB_V3_TARGET_SPL_DEFAULT_DB),
     subBandEnabled: true,
@@ -458,7 +458,7 @@ export function parsePositionDraft(
   return { ok: true, metadata }
 }
 
-/** 测量请求的输入（T377 的字段全部可选：都不给时请求与旧版逐字一致）。 */
+/** 测量请求的输入（字段全部可选：都不给时请求与旧版逐字一致）。 */
 export interface MeasureRequestInput {
   audible: boolean
   project: string
@@ -577,10 +577,10 @@ export function subBandEntries(
 /**
  * 校验并构造测量请求（audible 必须显式 true；空输入 = 不传该字段）。
  *
- * T377 的加法字段之间有一条优先级，与 daemon 同口径：
+ * 加法字段之间有一条优先级，与 daemon 同口径：
  *   逐通道电平 `levels`（给了就不再搜索） > 目标声压 `target_spl_db`（闭环） > 旧 `level_dbfs`。
  *
- * T380 起页面**默认勾上**闭环与低音炮带限，所以不动的默认请求就是
+ * 页面**默认勾上**闭环与低音炮带限，所以不动的默认请求就是
  * `{audible, target_spl_db: 80, channels, bands}`（不带 `level_dbfs`）；
  * 三者都不给 + 没勾带限仍是旧版**逐字一致**的请求，保留为显式取消勾选时的回归路径。
  */
@@ -826,7 +826,7 @@ export function draftIsVersionOfCurrent(draft: CalibV3CurveDraftState): boolean 
 }
 
 /**
- * T445：选中/读取的是已被取代的旧版本。
+ * 选中/读取的是已被取代的旧版本。
  * 这种草案不能走 PUT 新版本（不能修改旧版本）；保存会另存为一条新的当前曲线（POST 新建），
  * 界面必须把按钮文案与保存后果明确告知用户，不能显示成普通的「保存」。
  */
@@ -909,7 +909,7 @@ export function buildSolveRequest(input: {
 /**
  * 方案是否已应用：只认 daemon 事实 / 成功回执，不乐观推断。
  *
- * T460：job.apply_state='rolled_back' 是 daemon 对 raw apply 的终态事实，必须压过之前成功留下的粘性
+ * job.apply_state='rolled_back' 是 daemon 对 raw apply 的终态事实，必须压过之前成功留下的粘性
  * state.solve.applied —— 否则别的客户端回滚、或 rollback 请求在 commit 后响应丢失时，页面会永久停在
  * 「已应用」，apply 被本地 solve_already_applied 挡住。唯一例外：当前生效的是合并 apply
  * （mergedReceipt !== null）—— 合并路径有意不回写 job.apply_state，从更早 raw apply 遗留的 rolled_back
@@ -942,7 +942,7 @@ export interface CalibV3ControllerDeps {
 export interface CalibV3Controller {
   loadGroups(): Promise<CalibV3Result<CalibV3GroupsResponse>>
   loadCurves(): Promise<CalibV3Result<CalibV3CurvesResponse>>
-  /** T444：切换「显示被取代版本」并重读列表（默认 false：只含当前版本）。 */
+  /** 切换「显示被取代版本」并重读列表（默认 false：只含当前版本）。 */
   setCurveListIncludeSuperseded(value: boolean): Promise<CalibV3Result<CalibV3CurvesResponse>>
   loadCurve(id: string): Promise<CalibV3Result<CalibV3CurveDetail>>
   newCurve(): void
@@ -957,7 +957,7 @@ export interface CalibV3Controller {
   /** 读取当前工程已保存的测点（只读）。工程为空/非法时不发请求并清为 idle。 */
   loadSavedPositions(): Promise<CalibV3Result<CalibV3MeasurementPositionsResponse | null>>
   clearMeasurement(): void
-  /** T452：只清测量请求/轮询错误（保留当前 job/报告）；草稿变化且无活动 job 时由视图调用。 */
+  /** 只清测量请求/轮询错误（保留当前 job/报告）；草稿变化且无活动 job 时由视图调用。 */
   clearMeasureError(): void
   /** 更新可选测量位置草稿（只覆盖传入字段；全部留空 = 不发 position_*）。 */
   setMeasurePositionDraft(patch: CalibV3PositionDraftPatch): void
@@ -997,9 +997,9 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   let activeQueueJobId: string | null = null
   let solveTimer: TimerHandle | null = null
   let solvePollingJobId: string | null = null
-  /** T458：对比读取的单调请求序号；只有最新一次请求可以写 state（切组/换工程/重读都作废旧在飞响应）。 */
+  /** 对比读取的单调请求序号；只有最新一次请求可以写 state（切组/换工程/重读都作废旧在飞响应）。 */
   let compareRequestSeq = 0
-  /** T459：第 2 步列表/详情读取的单调请求序号；只有最新一次请求或更新的本地动作可以写 state。 */
+  /** 第 2 步列表/详情读取的单调请求序号；只有最新一次请求或更新的本地动作可以写 state。 */
   let groupsRequestSeq = 0
   let curvesRequestSeq = 0
   let curveDetailRequestSeq = 0
@@ -1128,7 +1128,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     state.curve.maxBoostDb = detail.max_boost_db
     state.curve.rejection = null
     state.curve.error = null
-    // T447：用户刚读取/刚保存了一条当前版本 —— 这是 T446「求解默认跟随第 2 步当前草案」的触发点。
+    // 用户刚读取/刚保存了一条当前版本 —— 这是「求解默认跟随第 2 步当前草案」的触发点。
     // 只在这里清空旧的求解选择，让随后 loadCurves()/setStep(3) 的 sync 采纳新草案；
     // 普通步骤切换（setStep）不得反复重跑这条覆盖逻辑，否则会吞掉用户在第 3 步的显式选择。
     // 读取被取代的旧版不清空：旧版不是求解候选，用户原来的显式选择应保留（若仍有效）。
@@ -1142,7 +1142,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     state.curve.rejection = null
     try {
       const detail = await deps.api.getCurve(id, project === null ? {} : { project })
-      // T459：换工程也是更新的用户意图 —— 旧工程在飞的详情读取即使晚到，也不能把旧曲线写进新工程。
+      // 换工程也是更新的用户意图 —— 旧工程在飞的详情读取即使晚到，也不能把旧曲线写进新工程。
       if (seq !== curveDetailRequestSeq || normalizeProject(state.project) !== project) {
         return { ok: false, error: localError('curve_superseded', 'a newer target-curve action replaced this read') }
       }
@@ -1158,7 +1158,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   }
 
   function newCurve(): void {
-    // T459：新建/删除/重置/保存都是比在飞详情读取更新的用户意图，旧响应不得把草案改回去。
+    // 新建/删除/重置/保存都是比在飞详情读取更新的用户意图，旧响应不得把草案改回去。
     curveDetailRequestSeq += 1
     state.curve.selectedId = null
     state.curve.detail = null
@@ -1449,7 +1449,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   }
 
   async function startMeasurement(): Promise<CalibV3Result<{ job_id: string }>> {
-    // T452：任何一次新尝试都先清上一轮请求错误——包含随后被本地守卫拦下、根本没发请求的路径；
+    // 任何一次新尝试都先清上一轮请求错误——包含随后被本地守卫拦下、根本没发请求的路径；
     // 否则旧的 409/500 原文会和新一次本地校验提示一起留在页面上（或单独残留）。
     state.measure.jobError = null
     // detail 必须是 i18n 键：本地守卫错误的 status=0，页面拿不到后端 code，只能翻 detail
@@ -1504,7 +1504,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   }
 
   async function cancelMeasurement(): Promise<CalibV3Result<null>> {
-    // T452：新一次取消尝试先清旧错误；若仍无活动 job 或取消失败，本地/服务端各自重新给出当前失败。
+    // 新一次取消尝试先清旧错误；若仍无活动 job 或取消失败，本地/服务端各自重新给出当前失败。
     state.measure.jobError = null
     const jobId = pollingJobId ?? state.measure.job?.id ?? null
     if (jobId === null || state.measure.cancelling) {
@@ -1551,7 +1551,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     }
   }
 
-  /** T452：只清测量的请求/轮询错误，不动当前 job、进度与报告（草稿变化且无活动 job 时用）。 */
+  /** 只清测量的请求/轮询错误，不动当前 job、进度与报告（草稿变化且无活动 job 时用）。 */
   function clearMeasureError(): void {
     state.measure.jobError = null
   }
@@ -1568,7 +1568,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
 
   /* -------------------------------------------------------- 第 3/4 步求解/应用 */
 
-  /** T450：换求解草稿（组/曲线）或工程换了数据来源时，旧 job 的结果/错误不能粘在新选择上。 */
+  /** 换求解草稿（组/曲线）或工程换了数据来源时，旧 job 的结果/错误不能粘在新选择上。 */
   function clearSolveOutcomeForDraftChange(previousGroup: string, previousCurveId: string): void {
     if (state.solve.group === previousGroup && state.solve.curveId === previousCurveId) return
     // 正在跑的 job 仍归服务端管，不能因为页面换下拉就丢掉轮询/结果；等终态后用户改选再清。
@@ -1587,7 +1587,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     if (state.solve.curveId.length > 0 && !options.some((curve) => curve.id === state.solve.curveId)) {
       state.solve.curveId = ''
     }
-    // T446/T447：只有当前没有求解选择时，才用第 2 步刚读取/刚保存的当前版本补默认——否则保存前只有一条当前曲线时
+    // 只有当前没有求解选择时，才用第 2 步刚读取/刚保存的当前版本补默认——否则保存前只有一条当前曲线时
     // 自动补上的旧当前版本会在「另存为新曲线」后继续占着下拉，用户以为在求解新副本实际却用了旧版。
     // 用户在第 3 步显式选的曲线（仍属于当前组且仍是当前版本）必须优先保留；setStep(3|4) 只是导航，不能覆盖它。
     if (state.solve.curveId.length === 0) {
@@ -1671,14 +1671,14 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   /** 把 detail 的 daemon 事实写进 state（job / 输入回显 / solve 摘要 / apply 段）。 */
   function applySolveDetail(detail: CalibV3SolveJobDetail): void {
     const job = detail.response.job
-    // T456：拿到真实 detail 即证明这次读取成功 —— 清掉上一轮轮询/刷新失败留下的旧 jobError；
+    // 拿到真实 detail 即证明这次读取成功 —— 清掉上一轮轮询/刷新失败留下的旧 jobError；
     // 否则刷新成功后第 3 步仍挂着旧读取错误，主按钮和旧错误同时出现。
     state.solve.jobError = null
     state.solve.job = job
     state.solve.inputs = detail.extras.inputs_solve
     state.solve.summary = detail.extras.solve
     state.solve.applyErrorPersisted = detail.extras.apply_error
-    // T460：daemon 回读是 raw apply 的终态事实 —— rolled_back 时清掉本地粘性 applied / 旧时刻 / 旧 apply 回执，
+    // daemon 回读是 raw apply 的终态事实 —— rolled_back 时清掉本地粘性 applied / 旧时刻 / 旧 apply 回执，
     // 让「已回滚」的 job 可以重新应用；mergedReceipt 非空（合并应用仍生效）时不走这条：合并路径
     // 有意不回写 job.apply_state，更早 raw apply 遗留的 rolled_back 不能清掉刚成功的合并应用。
     if (job.apply_state === 'rolled_back' && state.solve.mergedReceipt === null) {
@@ -1757,7 +1757,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
     } catch (error) {
       const info = classifyCalibrationError(error)
       state.solve.jobError = info
-      // T457：轮询读失败 ≠ 后台 job 失败。只有 404/401/not_wired 这类再读也不会好的错误才停；
+      // 轮询读失败 ≠ 后台 job 失败。只有 404/401/not_wired 这类再读也不会好的错误才停；
       // 其它（网络中断、超时、5xx、响应不合法…）保持 running 并继续按 interval 读取，
       // 这样首次读取就失败时刚创建的 job id 也不会丢，页面还能取消，后续读成功由 applySolveDetail 清旧错。
       if (info.category === 'not_found' || info.category === 'unauthorized' || info.category === 'not_wired') {
@@ -1798,7 +1798,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
 
   function solveIsActive(): boolean {
     const status = state.solve.job?.status
-    // T457：只有仍在轮询/创建中，或处于 running 阶段的 queued/running job 才挡新求解。
+    // 只有仍在轮询/创建中，或处于 running 阶段的 queued/running job 才挡新求解。
     // 轮询因致命读取错误停掉后（phase=failed），旧 job detail 的 running 只是陈旧事实，不能把新求解也锁死。
     const jobLive = (status === 'queued' || status === 'running') && (state.solve.phase === 'running' || state.solve.phase === 'creating')
     return state.solve.polling || state.solve.starting || jobLive
@@ -1881,7 +1881,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   }
 
   /**
-   * 应用方案（主路径，T401）：POST /api/model/calibration {job} —— T374 合并 apply。
+   * 应用方案（主路径）：POST /api/model/calibration {job} —— 合并 apply。
    *
    * 一步到位：daemon 从该 solve job 读 solution.json、按当前 model 现算指纹生成产物，
    * 只把模态 EQ 合并进 model 每 lane PEQ 并立即生效；路由/分频/低音管理保留。
@@ -1903,7 +1903,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
       return { ok: false, error: localError('solve_already_applied', 'this solve job is already applied') }
     }
     state.solve.applying = true
-    // T453：开始新一轮应用即清掉上一轮回滚的回执/失败；成功后不能同时显示旧的「已回滚」回执。
+    // 开始新一轮应用即清掉上一轮回滚的回执/失败；成功后不能同时显示旧的「已回滚」回执。
     state.solve.rollbackReceipt = null
     state.solve.rollbackFailure = null
     state.solve.applyFailure = null
@@ -1939,7 +1939,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   }
 
   /**
-   * 直接应用原始方案（高级/排障入口，T401）：POST /jobs/{id}/apply 旧单发（{}）。
+   * 直接应用原始方案（高级/排障入口）：POST /jobs/{id}/apply 旧单发（{}）。
    *
    * 警告：raw plan 的 content/crossover/matrix/routing 是 identity，会把设计路由/低音管理覆盖掉；
    * 视图侧必须经二次确认（useConfirmGate + ConfirmDialog）才允许调用本函数。
@@ -1962,18 +1962,18 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
       return { ok: false, error: localError('solve_already_applied', 'this solve job has already been applied directly') }
     }
     state.solve.applying = true
-    // T453：raw apply 同样是一轮新应用 —— 清掉上一轮回滚回执/失败，避免成功回执旁挂着旧回滚状态。
+    // raw apply 同样是一轮新应用 —— 清掉上一轮回滚回执/失败，避免成功回执旁挂着旧回滚状态。
     state.solve.rollbackReceipt = null
     state.solve.rollbackFailure = null
     state.solve.applyFailure = null
     state.solve.applyFailureMode = null
-    // T454：不要在请求前清 mergedReceipt/applied —— 合并已应用时 raw 是排障覆盖入口，
+    // 不要在请求前清 mergedReceipt/applied —— 合并已应用时 raw 是排障覆盖入口，
     // 若 raw 失败，上一轮合并应用仍在生效，必须保留其回执与回滚入口；只有 raw 成功才替换。
     try {
       const outcome = await deps.api.applyJob(job.id)
       const receipt = receiptFromOutcome(outcome)
       state.solve.applyReceipt = receipt
-      // T454：raw 成功才作废旧的合并回执（raw 的 identity 路由已经覆盖了合并结果）。
+      // raw 成功才作废旧的合并回执（raw 的 identity 路由已经覆盖了合并结果）。
       state.solve.mergedReceipt = null
       state.solve.applied = true
       state.solve.appliedAt = receipt.applied_at
@@ -1990,7 +1990,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
           details: null
         }
       state.solve.applyFailureMode = 'raw'
-      // T454：失败不伪造「未应用」。raw 守卫保证此时不可能有 raw-applied job；
+      // 失败不伪造「未应用」。raw 守卫保证此时不可能有 raw-applied job；
       // 但合并应用可能仍然生效（且没有 raw apply 记录），保留原 applied/appliedAt/回执，回滚入口才不会被误关。
       await refreshSolveJob()
       return failure(error)
@@ -2027,9 +2027,9 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
       state.solve.applied = false
       state.solve.appliedAt = null
       state.solve.applyReceipt = null
-      // T453：回滚成功即旧应用回执作废；不保留 mergedReceipt，否则页面同时显示「已应用」旧回执与「已回滚」。
+      // 回滚成功即旧应用回执作废；不保留 mergedReceipt，否则页面同时显示「已应用」旧回执与「已回滚」。
       state.solve.mergedReceipt = null
-      // T455：回滚成功也表示那一轮应用（含其中的 raw 失败尝试）已结束；旧 applyFailure 不能与新回滚回执同屏。
+      // 回滚成功也表示那一轮应用（含其中的 raw 失败尝试）已结束；旧 applyFailure 不能与新回滚回执同屏。
       state.solve.applyFailure = null
       state.solve.applyFailureMode = null
       state.solve.applyErrorPersisted = null
@@ -2062,7 +2062,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
   }
 
   function setCompareGroup(groupId: string): void {
-    // T458：换组即作废所有旧在飞读取，旧 loading 归新选择接管（下一次 loadCompare 会重新置 true）。
+    // 换组即作废所有旧在飞读取，旧 loading 归新选择接管（下一次 loadCompare 会重新置 true）。
     compareRequestSeq += 1
     state.compare.group = groupId
     state.compare.response = null
@@ -2078,7 +2078,7 @@ export function createCalibV3Controller(state: CalibV3State, deps: CalibV3Contro
    * code/message（页面原样展示），响应置 null（不拿上一次的旧数据冒充这一次）。
    */
   async function loadCompare(): Promise<CalibV3Result<CalibV3CompareResponse>> {
-    // T458：每次读取取新序号；成功/失败落地前都验seq。切组后旧组响应再回来既不能覆盖新组曲线，
+    // 每次读取取新序号；成功/失败落地前都验seq。切组后旧组响应再回来既不能覆盖新组曲线，
     // 也不能把新组的 ready 打成 error 或把 loading 关掉。旧请求返回 compare_superseded，由调用方静默丢弃。
     const seq = ++compareRequestSeq
     const superseded = (): CalibV3Result<CalibV3CompareResponse> => ({

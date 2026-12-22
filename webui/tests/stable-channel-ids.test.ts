@@ -1,5 +1,5 @@
 /**
- * 稳定通道身份（T318 前端接线）单测。
+ * 稳定通道身份（前端接线）单测。
  *
  * 覆盖四条硬要求：
  * 1. 矩阵行 key 只用稳定 id（改流宽后 cell 仍指向同一 id，不是下标/槽位）；
@@ -137,7 +137,7 @@ test('孤儿 cell 保留可见、按 id 归组，且不会被同 slot 的其它�
     cells: [
       // 已有接线：正常连接
       { in_channel: idA(0), out_channel: 'motu:0', gain_db: 0, connected: true },
-      // 孤儿接线：A/2 已不存在，接线保留（后端 T318 标 orphaned + slot:null）
+      // 孤儿接线：A/2 已不存在，接线保留（后端标 orphaned + slot:null）
       { in_channel: idA(2), out_channel: 'motu:2', gain_db: -6, connected: true, orphaned: true, slot: null }
     ]
   })

@@ -192,7 +192,7 @@ const presetTouched = ref(initialDraft.touched)
 const applying = ref(false)
 /**
  * 最近一次预设应用失败的原因（步骤 + daemon 原始 code · message，或回读字段差异）。
- * 顶栏「应用全部」复用 applyPreset()，必须拿到这份原始原因（T408）；否则失败面板只剩
+ * 顶栏「应用全部」复用 applyPreset()，必须拿到这份原始原因；否则失败面板只剩
  * 「草稿未生效」，daemon code/message 被吞掉。
  */
 const lastPresetFailure = ref<string | null>(null)
@@ -308,7 +308,7 @@ const mappingGroupSummary = computed<string>(() =>
 
 /**
  * 首次拿到 daemon 真值：只恢复用户自己存过的草稿。
- * **不**预计算任何布局预设 —— 用户没点预设时表格必须原样显示 daemon 的角色（T323）。
+ * **不**预计算任何布局预设 —— 用户没点预设时表格必须原样显示 daemon 的角色。
  */
 watch(baseProfile, (profile) => {
   if (profile === null || presetSeeded.value) return
@@ -599,7 +599,7 @@ function onRefresh(): void {
         </button>
       </div>
 
-      <!-- daemon 没上报 profile 时如实显示「未知」，不拿前端默认布局填（T323）。 -->
+      <!-- daemon 没上报 profile 时如实显示「未知」，不拿前端默认布局填。 -->
       <p v-if="profileRows.length === 0" class="k-empty">{{ t('devicesPage.v2.mapping.noProfile') }}</p>
       <div v-else class="k-scroll-x">
         <table class="k-table pool">

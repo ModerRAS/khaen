@@ -1,6 +1,6 @@
 /**
- * T402 回归：「一键更新 / 回滚 / 重试回读」三个会换版本、会中断音频、会动设备的按钮
- * 统一二次确认门（沿用 T378 的 ConfirmDialog + useConfirmGate 先例）。
+ * 回归：「一键更新 / 回滚 / 重试回读」三个会换版本、会中断音频、会动设备的按钮
+ * 统一二次确认门（沿用 ConfirmDialog + useConfirmGate 先例）。
  *
  * 背景（HANDOFF/20261215-khaen-webui-e2e/STATIC-DIFF.md §6.2/§7 的 F4/F5/F8 遗留）：
  * 1) /system 更新卡「一键更新」（POST /api/update/apply）与「回滚」（POST /api/update/rollback）

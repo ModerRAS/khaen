@@ -1,5 +1,5 @@
 /**
- * 设备与映射页（/devices）的初始值 —— 纯函数，可在 Node 单测里验证（T323）。
+ * 设备与映射页（/devices）的初始值 —— 纯函数，可在 Node 单测里验证。
  *
  * 纪律（2026-12-12 真机缺陷）：用户没点预设时，页面必须显示 **daemon 真值**
  * （GET /api/audio-profile 的 profile：已存或模型派生）。不许用前端 createDefaultProfile()

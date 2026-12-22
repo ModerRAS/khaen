@@ -127,7 +127,7 @@ test('mock routing: wired fixture composes the 22-lane chain, DAC map, plan summ
 
     assert.equal(channels.output.channels, 22)
     assert.equal(channels.mapping?.length, 22)
-    // T60 起 mock 也按真实 daemon 形态给出 plan 段（routing_known=true：routing 段已关联）。
+    // mock 也按真实 daemon 形态给出 plan 段（routing_known=true：routing 段已关联）。
     assert.equal(channels.plan.routing_known, true)
     assert.equal(channels.plan.version, 7)
     assert.equal(channels.plan.graph_id, mock.control.history.at(-1)?.graph_id)
@@ -222,7 +222,7 @@ test('mock routing: degraded channels fixture yields nulls + reasons and never i
     assert.equal(summary.version, 3)
     assert.equal(summary.dacChannels, null)
     assert.equal(summary.routes, null)
-    // T60 起 mock 也上报真实 plan 段：routingKnown=false（daemon 明确说不认识 routing），不是猜测。
+    // mock 也上报真实 plan 段：routingKnown=false（daemon 明确说不认识 routing），不是猜测。
     assert.equal(summary.routingKnown, false)
     assert.equal(summary.routingKnownReason, null)
   })
@@ -278,7 +278,7 @@ test('mock routing: missing status fixture degrades input/matrix while history k
 
     const summary = buildPlanSummary(status, channels, history)
     assert.equal(summary.version, 7)
-    // status 缺 plan.version 时回退 /api/channels.plan（T60 起 mock 有真实 plan 段），再回退 history。
+    // status 缺 plan.version 时回退 /api/channels.plan（mock 有真实 plan 段），再回退 history。
     assert.equal(summary.versionSource, 'channels')
     // status 缺 latency 时回退当前历史条目的 latency_samples（daemon entries 会带该字段）。
     assert.equal(summary.latencySamples, 1023)

@@ -24,7 +24,7 @@
  *                              scripts/channels-fixtures.mjs）+ §12.2 加法 speaker_roles/input_roles
  *   GET  /api/device/inputs -> 声卡输入能力（模拟 + 光口；scripts/audio-profile-fixtures.mjs）
  *   GET  /api/audio-profile -> 音频通道 profile 快照（fixtures: wired | not-wired，scripts/audio-profile-fixtures.mjs）
- *   GET  /api/plan/history、POST /api/plan/upload|inspect   （T60 起按 daemon 真实形态：
+ *   GET  /api/plan/history、POST /api/plan/upload|inspect   （按 daemon 真实形态：
  *                              upload 回执带 segments:[区段名]/segment_count/stored_path；inspect 是
  *                              POST {plan_path, plan_sha256?}（plan_path = 上传回执的 stored_path）；
  *                              history 是 {current:{version,graph_id}, entries:[{recorded_at,...}]}）
@@ -223,7 +223,7 @@ export function createMockAuthServer(options = {}) {
   let systemRestartState = { restartedAt: null, rtHostStarted: false }
 
   /* ------------------------------------------------------- 校准 REST mock 状态 */
-  // DEV/TEST ONLY：内存态校准后端，用于前端联调（真实实现是 daemon + calibration backend，T36/T70h-b）。
+  // DEV/TEST ONLY：内存态校准后端，用于前端联调（真实实现是 daemon + calibration backend）。
   const mockNow = typeof options.now === 'function' ? options.now : () => Date.now()
   const maxUploadBytes = typeof options.maxUploadBytes === 'number' ? options.maxUploadBytes : 64 * 1024 * 1024
   let calibrationFixture = isCalibrationFixture(options.calibrationFixture)
@@ -273,7 +273,7 @@ export function createMockAuthServer(options = {}) {
 
   /* ------------------------------------------------------- M3 控制面 mock 状态 */
   // DEV/TEST ONLY：内存态控制面（mute / surface volume|mode|format / commit / abort / device retry），
-  // 语义镜像 crates/host/src/control/mod.rs（T70f-b 之后 daemon 转发 rt-host 的同一套 op）。
+  // 语义镜像 crates/host/src/control/mod.rs（经 daemon 转发到 rt-host 的同一套 op）。
   // wired=false 时所有写操作返回 503 host_link_unavailable（页面必须如实显示，不得假成功）。
   let controlFixture = isControlFixture(options.controlFixture) ? options.controlFixture : DEFAULT_CONTROL_FIXTURE
   let control = buildControlSeed(controlFixture)
@@ -2144,7 +2144,7 @@ export function createMockAuthServer(options = {}) {
     sendError(res, 405, 'method_not_allowed', 'unsupported method/path: ' + method + ' ' + path)
   }
 
-  /* ------------------------------------------------------- MOTU handler（T57） */
+  /* ------------------------------------------------------- MOTU handler */
 
   function motuFlattenedChannels() {
     return motuMainChannels()
@@ -3010,7 +3010,7 @@ export function createMockAuthServer(options = {}) {
     return { step, key, status, reason, task }
   }
 
-  /** 由 status / wizard 配置 / uploads / 最近 job 推导 8 步 gate（与 T36 的推导口径一致）。 */
+  /** 由 status / wizard 配置 / uploads / 最近 job 推导 8 步 gate（与默认实现的推导口径一致）。 */
   function buildWizardState() {
     const status = calibrationStatus()
     const plan = status.plan ?? {}
@@ -3070,7 +3070,7 @@ export function createMockAuthServer(options = {}) {
       ? calibrationGate(4, 'positions', 'passed')
       : calibrationGate(4, 'positions', 'blocked', 'single listening position not confirmed')
 
-    // 5. 测量（离线）：两段 WAV 已上传；实时测量在本版本 NOT_AVAILABLE（无采集服务，T42）。
+    // 5. 测量（离线）：两段 WAV 已上传；实时测量在本版本 NOT_AVAILABLE（无采集服务）。
     const step5 = measurementReady
       ? calibrationGate(5, 'measurement', 'passed')
       : calibrationGate(5, 'measurement', 'blocked', 'baseline/applied WAV not uploaded yet')
@@ -3516,7 +3516,7 @@ export function createMockAuthServer(options = {}) {
     const rest = path.slice(prefix.length)
     const segments = rest.split('/').filter((part) => part.length > 0).map((part) => decodeURIComponent(part))
 
-    // 与 T36 的 NotWired 默认实现一致：GET /jobs 返回 200 {available:false,jobs:[],reason}，
+    // 与 NotWired 默认实现一致：GET /jobs 返回 200 {available:false,jobs:[],reason}，
     // 其它 job/apply/artifact 接口 503 not_wired（向导配置与 state 的真实部分照常可用）。
     const isJobListGet = segments.length === 1 && segments[0] === 'jobs' && method === 'GET'
     if (calibrationUnavailable && segments[0] === 'jobs' && !isJobListGet) {
@@ -4036,7 +4036,7 @@ export function createMockAuthServer(options = {}) {
     const method = req.method || 'GET'
 
     if (method === 'GET' && path === '/healthz') {
-      // 匿名健康检查：version = release 版本（缺失时如实回退 crate 版本；T46 契约）。
+      // 匿名健康检查：version = release 版本（缺失时如实回退 crate 版本；契约）。
       const info = buildSystemInfoFixture(systemFixture)
       sendJson(res, 200, {
         ok: true,
@@ -4408,7 +4408,7 @@ export function createMockAuthServer(options = {}) {
     }
 
     // M4 方案/声道（/api/channels、/api/plan/*、/api/prepare、/api/rollback）：同样要求会话 + CSRF；
-    // fixture unavailable 时 handler 内 501 not_wired（T55 未实现）。
+    // fixture unavailable 时 handler 内 501 not_wired（功能未实现）。
     if (
       path === '/api/channels' ||
       path === '/api/plan/upload' ||
@@ -4460,7 +4460,7 @@ export function createMockAuthServer(options = {}) {
 
     // SSE 实时状态流（GET /api/events）：真实 daemon 每秒推 event: status；mock 不编数据，
     // 先回一帧空 status {}（applyLiveFrame 对空帧无操作，仅让 EventSource 进入 open），
-    // 之后每 15s 写注释保活。没有它 Firefox 会把 EventSource 连接失败报成 JS 异常（T425 实测）。
+    // 之后每 15s 写注释保活。没有它 Firefox 会把 EventSource 连接失败报成 JS 异常（实测）。
     // 默认关闭（未实现，回原有 404）：只有需要三引擎验收的 acceptance 配置显式打开。
     // 常开会让 control-tour 的 HTTP 监视器把长连接的 /api/events 当在飞请求，单次巡检 1.5m → 4.3m。
     if (method === 'GET' && path === '/api/events' && process.env.KHAEN_MOCK_EVENTS_SSE === '1') {

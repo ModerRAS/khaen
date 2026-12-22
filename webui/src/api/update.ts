@@ -1,5 +1,5 @@
 /**
- * /api/update/* —— 一键自动更新（T48）。
+ * /api/update/* —— 一键自动更新。
  *
  * 端点（全部需要会话；写接口由共享 ApiClient 自动带 X-KHAEN-CSRF）：
  * - GET  /api/update/status   当前版本 / 最近检查 / 最新版本 / job / 可回滚版本 / 能力

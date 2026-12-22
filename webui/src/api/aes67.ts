@@ -42,7 +42,7 @@ export interface Aes67StreamSettings {
   map?: number[]
   jitter_frames?: number | null
   /**
-   * 缓冲模式；缺省（不写 / null）= 后端缺省 **adaptive**（T311e：默认开自适应）。
+   * 缓冲模式；缺省（不写 / null）= 后端缺省 **adaptive**（默认开自适应）。
    *
    * 单个流字段：`mode_source` 的 `default` 就是这个含义（跑缺省值，不是用户配的）。
    */
@@ -612,7 +612,7 @@ export interface Aes67BufferProbe {
  * 一次自适应调整。
  *
  * before/after/reason 是方向；cause（控制器原因）、deficit_frames（决策依据的缺口）、
- * floor_frames（失败记忆下限）是 rt-host 状态文件里的真值（T311d 起落盘）。只有旧
+ * floor_frames（失败记忆下限）是 rt-host 状态文件里的真值（持久化在状态文件中）。只有旧
  * rt-host（升级前写入的状态文件）没落那三列时才是 null，并配 *_reason 说明为什么没有
  * （不许从 reason 反推 cause）。
  * at_ns 是**单调钟**时刻，不是墙钟：只能用来算两条记录之间的先后/间隔。

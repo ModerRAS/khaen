@@ -17,7 +17,7 @@ const DEVICES_SOURCE = readFileSync(join(ROOT, 'src', 'views', 'DevicesView.vue'
 /**
  * D-13 回归：设备与映射页的回读可能是 daemon 的默认 / 模型派生 profile，页面不显示原因。
  *
- * 现场：daemon GET /api/audio-profile 在没有已存 profile 时用 model.json 派生（T314）或
+ * 现场：daemon GET /api/audio-profile 在没有已存 profile 时用 model.json 派生或
  * 首次运行 2.0 默认兜底，并在 reasons.profile 里说明；前端从不渲染 reasons，于是
  * 「从未保存过 profile 的机器」上的一套 2.0 布局被当成「设备已应用状态」。
  */

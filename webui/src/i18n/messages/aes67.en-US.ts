@@ -172,7 +172,7 @@ export default {
     bufferDirty: 'unsaved buffer changes',
     bufferLatency: 'Target latency (ms)',
     bufferLatencyPlaceholder: 'empty = default',
-    // NOTE(T323): a bare `@` is vue-i18n's linked-message prefix and throws SyntaxError: 10 at runtime
+    // NOTE: a bare `@` is vue-i18n's linked-message prefix and throws SyntaxError: 10 at runtime
     // (pre-existing defect found by the real-browser run). Escape it as {'@'} so it renders as text.
     bufferLatencyHint: '1–50 ms; leave empty for the default 4 ms (192 frames)',
     bufferLatencyRange: 'target latency must be within {min}-{max} ms',
@@ -188,7 +188,7 @@ export default {
     bufferHistoryUnknown: 'adjustment records are unavailable',
     bufferNoRows: 'neither the settings file nor the live snapshot has a stream to show',
     bufferWhyUnknown: 'The background service did not say why this stream is unrecognised',
-    // T49: page slim-down - body text is short human phrases only; backend English
+    // page slim-down - body text is short human phrases only; backend English
     // originals are confined to the collapsed Diagnostics section.
     streamStatusTitle: 'Input stream status',
     statusFlowing: 'receiving',

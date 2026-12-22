@@ -24,7 +24,7 @@
  *
  * 解析纪律（对真实 daemon 形态更宽容，仍拒绝结构漂移）：
  * - 真实 daemon 的 `dac_map` 允许 null（该 DAC 没有 lane 喂入/静音），旧契约是纯 number[]；
- * - `/api/plan/history` 同时接受 daemon 的 `{current:{version},entries:[]}` 与 T54 mock 契约的
+ * - `/api/plan/history` 同时接受 daemon 的 `{current:{version},entries:[]}` 与旧 mock 契约的
  *   `{current_version,versions:[]}`（也接受 history/items 别名），条目 applied_at 兼容 recorded_at；
  * - 缺字段是合法缺失形态（null + reasons），类型漂移/结构非法才抛 invalid_response；
  * - 纯函数，不依赖 Vue/DOM，Node 单测直接覆盖；组件只消费派生结果。
@@ -349,7 +349,7 @@ function parseHistoryEntry(item: unknown, index: number): RoutingHistoryEntry {
     version,
     graph_id: readString(record, 'graph_id', path),
     sha256: readString(record, 'sha256', path),
-    // daemon 的 commit 记录用 recorded_at；T54 mock 契约与 /channels 页用 applied_at。
+    // daemon 的 commit 记录用 recorded_at；旧 mock 契约与 /channels 页用 applied_at。
     applied_at: readString(record, 'applied_at', path) ?? readString(record, 'recorded_at', path),
     source: readString(record, 'source', path),
     latency_samples: readNumber(record, 'latency_samples', path)
@@ -361,7 +361,7 @@ function parseHistoryEntry(item: unknown, index: number): RoutingHistoryEntry {
  *
  * 接受三种形态：
  * - daemon 真实形态：`{schema, current:{version,graph_id}, entries:[{version,graph_id,recorded_at,...}], reasons}`；
- * - T54 mock 契约：`{current_version, versions:[{version,graph_id,sha256,applied_at,source}]}`；
+ * - 旧 mock 契约：`{current_version, versions:[{version,graph_id,sha256,applied_at,source}]}`；
  * - 纯数组：`[{version,...}]`（旧兼容）。
  */
 export function parseRoutingPlanHistory(body: unknown): RoutingPlanHistory {

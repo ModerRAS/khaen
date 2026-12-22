@@ -1,5 +1,5 @@
 /**
- * /api/system/* —— 系统信息页唯一数据源（任务 T47；后端 T46 并行实现，本模块按契约 + 契约 mock 开发）。
+ * /api/system/* —— 系统信息页唯一数据源（本模块按后端契约 + 契约 mock 开发）。
  *
  * 端点（全部需要会话；写操作由共享 ApiClient 自动带 X-KHAEN-CSRF）：
  * - GET  /api/system/info      版本/构建、主机、服务（active/enabled/pid）、设备、控制通道、重启能力
@@ -24,7 +24,7 @@ import { ApiError } from './client.ts'
 import type { ApiClient } from './client.ts'
 import { formatDaemonErrorInfo } from './daemonError.ts'
 
-/** 系统信息端点 schema（T46 若暂未带 schema，前端按字段校验并容忍缺省）。 */
+/** 系统信息端点 schema（schema 暂未提供时前端按字段校验并容忍缺省）。 */
 export const SYSTEM_INFO_SCHEMA = 'khaen-system-info/v1'
 /** 日志端点 schema。 */
 export const SYSTEM_LOGS_SCHEMA = 'khaen-system-logs/v1'
@@ -257,7 +257,7 @@ function group(value: unknown, path: string): Record<string, unknown> {
   return asRecord(value, path) ?? {}
 }
 
-/** schema 可选（T46 尚可补），存在时必须匹配；不匹配视为契约漂移。 */
+/** schema 可选（后续可补），存在时必须匹配；不匹配视为契约漂移。 */
 function checkSchema(record: Record<string, unknown>, expected: string): void {
   const value = record.schema
   if (value === null || value === undefined) {
@@ -547,7 +547,7 @@ export function versionConsistency(
 const MOTU_PATTERN = /motu|ultralite|ultra[\s_-]*lite/i
 
 /**
- * 是否 MOTU 设备（任务 T47：设备列表标出 MOTU）。
+ * 是否 MOTU 设备（设备列表标出 MOTU）。
  * 只做标签判定（card_id/model/driver 任一命中），不代表设备已就绪——就绪状态看 host_link/服务。
  */
 export function isMotuDevice(device: Pick<SystemDevice, 'card_id' | 'model' | 'driver'>): boolean {

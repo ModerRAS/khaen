@@ -257,7 +257,7 @@ test('buildMeasureRequest refuses silent measurements and invalid inputs locally
 })
 
 /**
- * T380：默认改为闭环。
+ * 默认按闭环方式配平。
  *
  * 背景（2026-12-14 真机实测）：同一 -24 dBFS 扫频各声道峰值 93 / 98–101 / 107.9 dB SPL，
  * 用户要求校准声压不得超过 80 dB SPL —— 默认按固定 -24 dBFS 放就违反要求，所以页面默认
@@ -325,11 +325,11 @@ test('loadGroups stores backend groups and picks the all group; unavailable stay
 })
 
 /**
- * T444：「显示被取代版本」开关。
+ * 「显示被取代版本」开关。
  * 默认请求必须仍只带 project（不改变既有行为）；打开后带 includeSuperseded=true 重读旧版本 + 当前版本，
  * 关闭后恢复不带该参数。历史旧版可见/可清理依赖这条 GET 参数真正发出去。
  */
-test('T444: include-superseded toggle sends include_superseded=true only when enabled and reloads history', async () => {
+test('include-superseded toggle sends include_superseded=true only when enabled and reloads history', async () => {
   const state = createInitialCalibV3State()
   assert.equal(state.curvesIncludeSuperseded, false, '默认不显示被取代旧版本')
   const oldCurve = curveSummary({ id: 'a'.repeat(64), name: 'old version', superseded_by: 'b'.repeat(64) })
@@ -364,7 +364,7 @@ test('T444: include-superseded toggle sends include_superseded=true only when en
   assert.equal(state.curves?.total, 1)
 })
 
-test('T444: include-superseded reload failure shows curves error and does not drop the previous list', async () => {
+test('include-superseded reload failure shows curves error and does not drop the previous list', async () => {
   const state = createInitialCalibV3State()
   const current = curveSummary({ id: 'b'.repeat(64), name: 'current version', superseded_by: null })
   let calls = 0
@@ -479,10 +479,10 @@ test('saving a loaded superseded curve creates a new current curve via POST with
 })
 
 /**
- * T446：同组出现两条当前版本时，求解选择必须跟随第 2 步刚保存的当前版本（新副本），
+ * 同组出现两条当前版本时，求解选择必须跟随第 2 步刚保存的当前版本（新副本），
  * 不能停留在保存前只有一条当前曲线时自动补上的旧当前版本；没有选中当前版本时不得替用户猜。
  */
-test('T446: solve selection follows the just-saved current copy and does not guess between two currents', async () => {
+test('solve selection follows the just-saved current copy and does not guess between two currents', async () => {
   const state = createInitialCalibV3State()
   state.project = 'default'
   state.groups = groups()
@@ -507,7 +507,7 @@ test('T446: solve selection follows the just-saved current copy and does not gue
   const result = await controller.saveCurve()
   assert.ok(result.ok)
   assert.equal(state.curve.selectedId, copy.id, '保存后第 2 步选中的是新副本')
-  assert.equal(state.solve.curveId, copy.id, 'T446：第 3 步求解选择必须跟随刚保存的当前副本，而不是旧当前版本')
+  assert.equal(state.solve.curveId, copy.id, '第 3 步求解选择必须跟随刚保存的当前副本，而不是旧当前版本')
   assert.equal(solveCurvesForGroup(state.curves?.curves ?? [], 'front').length, 2, '同组现在有两条当前版本')
   // 没有「选中的当前草案」且有多条当前版本时，加载列表不得替用户猜（保持未选，由 UI 禁用求解并提示选择）。
   state.curve.selectedId = null
@@ -519,10 +519,10 @@ test('T446: solve selection follows the just-saved current copy and does not gue
 })
 
 /**
- * T447：用户在第 3 步显式选了另一条当前曲线后，切到第 4 步看对比再回第 3 步，
+ * 用户在第 3 步显式选了另一条当前曲线后，切到第 4 步看对比再回第 3 步，
  * 选择必须保持原样；不得因为第 2 步仍选中着一条当前草案，就在每次 setStep(3|4) 时被覆盖回去。
  */
-test('T447: explicit solve curve choice survives step 3→4→3 navigation', async () => {
+test('explicit solve curve choice survives step 3→4→3 navigation', async () => {
   const state = createInitialCalibV3State()
   state.project = 'default'
   state.groups = groups()
@@ -537,14 +537,14 @@ test('T447: explicit solve curve choice survives step 3→4→3 navigation', asy
   state.curve.detail = detail({ id: copy.id, group: 'front', name: 'saved copy', superseded_by: null })
   const { controller } = makeController(state, {})
   controller.syncSolveSelection()
-  assert.equal(state.solve.curveId, copy.id, 'T446：默认仍跟随第 2 步选中的当前副本')
+  assert.equal(state.solve.curveId, copy.id, '默认仍跟随第 2 步选中的当前副本')
   controller.setStep(3)
   controller.setSolveCurve(current.id)
-  assert.equal(state.solve.curveId, current.id, 'T447：第 3 步显式选择原当前曲线')
+  assert.equal(state.solve.curveId, current.id, '第 3 步显式选择原当前曲线')
   controller.setStep(4)
-  assert.equal(state.solve.curveId, current.id, 'T447：切到第 4 步不得把显式选择重置回第 2 步当前草案')
+  assert.equal(state.solve.curveId, current.id, '切到第 4 步不得把显式选择重置回第 2 步当前草案')
   controller.setStep(3)
-  assert.equal(state.solve.curveId, current.id, 'T447：回到第 3 步后显式选择必须仍在')
+  assert.equal(state.solve.curveId, current.id, '回到第 3 步后显式选择必须仍在')
   // 若之后再明确切回副本，选择仍按用户操作生效。
   controller.setSolveCurve(copy.id)
   assert.equal(state.solve.curveId, copy.id)
@@ -597,7 +597,7 @@ test('measurement polling shows real backend progress and loads report.json on s
 test('measurement failure keeps daemon code/message and create not_wired is surfaced', async () => {
   const state = createInitialCalibV3State()
   state.audible = true
-  // T380 默认闭环，闭环按通道逐个配平：不填通道本地就拦住了（走不到 daemon 失败路径）。
+  // 默认闭环：按通道逐个配平；不填通道本地就拦住了（走不到 daemon 失败路径）。
   state.channelsText = '0,1'
   const failed = job({ status: 'failed', progress: 1, error: { code: 'E_MEASURE_TOOL', message: 'systemctl stop khaen-rt-host cannot be executed: program not found' } })
   const { controller } = makeController(state, {
@@ -630,7 +630,7 @@ test('measurement failure keeps daemon code/message and create not_wired is surf
   assert.match(blocked.measure.jobError?.detail ?? '', /not wired/)
 })
 
-test('T452：测量新尝试先清旧 jobError；cancel 失败/重试清旧错且 clearMeasureError 不清 job/报告', async () => {
+test('测量新尝试先清旧 jobError；cancel 失败/重试清旧错且 clearMeasureError 不清 job/报告', async () => {
   const state = createInitialCalibV3State()
   state.audible = true
   state.channelsText = '0,1'
@@ -657,8 +657,8 @@ test('T452：测量新尝试先清旧 jobError；cancel 失败/重试清旧错�
   state.channelsText = ''
   const blocked = await controller.startMeasurement()
   assert.equal(blocked.ok, false)
-  assert.equal(state.measure.jobError, null, 'T452：被本地守卫拦下的新尝试也必须先清旧 jobError')
-  assert.equal(blocked.ok ? -1 : blocked.error.status, 0, 'T452：本地守卫错误 status=0（由视图本地兜底显示）')
+  assert.equal(state.measure.jobError, null, '被本地守卫拦下的新尝试也必须先清旧 jobError')
+  assert.equal(blocked.ok ? -1 : blocked.error.status, 0, '本地守卫错误 status=0（由视图本地兜底显示）')
   // 合法草稿重试成功 → 正在轮询；第一次取消失败写 jobError，第二次取消成功必须清掉上次取消失败。
   state.channelsText = '0,1'
   const created = await controller.startMeasurement()
@@ -669,8 +669,8 @@ test('T452：测量新尝试先清旧 jobError；cancel 失败/重试清旧错�
   assert.equal(state.measure.jobError?.code, 'E_MEASURE_TOOL')
   assert.match(state.measure.jobError?.detail ?? '', /cancel failed: simulated/)
   const cancelOk = await controller.cancelMeasurement()
-  assert.equal(cancelOk.ok, true, 'T452：cancel 重试成功（成功前先清掉旧取消失败）')
-  assert.equal(state.measure.jobError, null, 'T452：取消成功不得再残留上次 jobError')
+  assert.equal(cancelOk.ok, true, 'cancel 重试成功（成功前先清掉旧取消失败）')
+  assert.equal(state.measure.jobError, null, '取消成功不得再残留上次 jobError')
   assert.equal(state.measure.phase, 'cancelled')
   assert.equal(state.measure.polling, false)
   // clearMeasureError 只清请求错误，不动当前 job 事实。
@@ -678,8 +678,8 @@ test('T452：测量新尝试先清旧 jobError；cancel 失败/重试清旧错�
   state.measure.jobError = { category: 'server', status: 500, code: 'E_MEASURE_TOOL', i18nKey: 'error.calibration.invalidRequest', detail: 'old', retryable: false }
   controller.clearMeasureError()
   assert.equal(state.measure.jobError, null)
-  assert.equal(state.measure.job, keptJob, 'T452：clearMeasureError 必须保留当前 job')
-  assert.equal(state.measure.phase, 'cancelled', 'T452：clearMeasureError 不得重置 phase/报告')
+  assert.equal(state.measure.job, keptJob, 'clearMeasureError 必须保留当前 job')
+  assert.equal(state.measure.phase, 'cancelled', 'clearMeasureError 不得重置 phase/报告')
 })
 
 /* ------------------------------------------------------ 第 3/4 步求解/应用 */
@@ -788,7 +788,7 @@ function selectSolve(state: CalibV3State): void {
   state.project = 'default'
 }
 
-/** T401：POST /api/model/calibration 的 200 合并回执（与 docs/API.md §7.6 同形）。 */
+/** POST /api/model/calibration 的 200 合并回执（与 docs/API.md §7.6 同形）。 */
 function mergedReceipt(overrides: Partial<CalibV3MergedApplyReceipt> = {}): CalibV3MergedApplyReceipt {
   return {
     ok: true,
@@ -955,7 +955,7 @@ test('a failed solve keeps the daemon code/message and reports the missing plan 
   assert.equal(solveHasApplicablePlan(state.solve), false)
 })
 
-test('T450: changing solve curve/group clears a finished job error/result but keeps an active job', () => {
+test('changing solve curve/group clears a finished job error/result but keeps an active job', () => {
   const state = createInitialCalibV3State()
   state.groups = groups()
   state.groupsPhase = 'ready'
@@ -968,26 +968,26 @@ test('T450: changing solve curve/group clears a finished job error/result but ke
   state.solve.job = solveJob({ status: 'failed', error: { code: 'switch_busy', message: 'another calibration job is active' } })
   controller.setSolveCurve('b'.repeat(64))
   assert.equal(state.solve.curveId, 'b'.repeat(64))
-  assert.equal(state.solve.jobError, null, 'T450：换曲线后旧 job 错误必须清掉')
-  assert.equal(state.solve.job, null, 'T450：换曲线后旧 job 面板数据必须清掉')
-  assert.equal(state.solve.phase, 'idle', 'T450：换曲线后求解阶段回到 idle')
+  assert.equal(state.solve.jobError, null, '换曲线后旧 job 错误必须清掉')
+  assert.equal(state.solve.job, null, '换曲线后旧 job 面板数据必须清掉')
+  assert.equal(state.solve.phase, 'idle', '换曲线后求解阶段回到 idle')
   state.solve.phase = 'failed'
   state.solve.jobError = { category: 'conflict', status: 409, code: 'switch_busy', i18nKey: 'error.calibration.invalidRequest', detail: 'another calibration job is active', retryable: true }
   controller.setSolveGroup('all')
   assert.equal(state.solve.group, 'all')
-  assert.equal(state.solve.jobError, null, 'T450：换组后旧 job 错误必须清掉')
+  assert.equal(state.solve.jobError, null, '换组后旧 job 错误必须清掉')
   state.solve.polling = true
   state.solve.phase = 'running'
   state.solve.jobError = { category: 'conflict', status: 409, code: 'switch_busy', i18nKey: 'error.calibration.invalidRequest', detail: 'another calibration job is active', retryable: true }
   state.solve.job = solveJob({ status: 'running' })
   controller.setSolveCurve('b'.repeat(64))
   assert.equal(state.solve.curveId, 'b'.repeat(64))
-  assert.notEqual(state.solve.jobError, null, 'T450：活动 job 期间换下拉不得清掉正在轮询的结果/错误')
-  assert.notEqual(state.solve.job, null, 'T450：活动 job 期间保留 job 面板')
+  assert.notEqual(state.solve.jobError, null, '活动 job 期间换下拉不得清掉正在轮询的结果/错误')
+  assert.notEqual(state.solve.job, null, '活动 job 期间保留 job 面板')
   state.solve.polling = false
 })
 
-test('applySolve (T401) sends the merged apply and maps its receipt', async () => {
+test('applySolve sends the merged apply and maps its receipt', async () => {
   const state = createInitialCalibV3State()
   selectSolve(state)
   state.solve.phase = 'succeeded'
@@ -1028,7 +1028,7 @@ test('applySolve (T401) sends the merged apply and maps its receipt', async () =
   assert.equal(state.solve.job?.apply_state, null, '合并 apply 不回写 job.apply_state（daemon 事实）')
 })
 
-test('T456: a successful refresh clears the stale solve.jobError left by a failed read', async () => {
+test('a successful refresh clears the stale solve.jobError left by a failed read', async () => {
   const state = createInitialCalibV3State()
   selectSolve(state)
   state.solve.phase = 'succeeded'
@@ -1049,11 +1049,11 @@ test('T456: a successful refresh clears the stale solve.jobError left by a faile
   assert.equal(state.solve.jobError?.code, 'overloaded')
   const recovered = await controller.refreshSolveJob()
   assert.equal(recovered.ok, true)
-  assert.equal(state.solve.jobError, null, 'T456：刷新成功必须清掉上一轮读取失败留下的旧 jobError')
+  assert.equal(state.solve.jobError, null, '刷新成功必须清掉上一轮读取失败留下的旧 jobError')
   assert.equal(state.solve.phase, 'succeeded')
 })
 
-test('T456: a successful poll clears the stale solve.jobError left by a failed read', async () => {
+test('a successful poll clears the stale solve.jobError left by a failed read', async () => {
   const state = createInitialCalibV3State()
   selectSolve(state)
   state.solve.phase = 'failed'
@@ -1070,11 +1070,11 @@ test('T456: a successful poll clears the stale solve.jobError left by a failed r
     getSolveJob: async () => solveDetail(solveJob({ status: 'running' }))
   })
   await controller.pollSolveOnce('job-solve-1')
-  assert.equal(state.solve.jobError, null, 'T456：轮询成功必须清掉上一轮读取失败留下的旧 jobError')
+  assert.equal(state.solve.jobError, null, '轮询成功必须清掉上一轮读取失败留下的旧 jobError')
   assert.equal(state.solve.phase, 'running', '轮询读到 running 应恢复为 running（不能停在旧 failed）')
 })
 
-test('T457: a transient solve poll failure keeps polling and self-heals on the next read', async () => {
+test('a transient solve poll failure keeps polling and self-heals on the next read', async () => {
   const state = createInitialCalibV3State()
   selectSolve(state)
   let reads = 0
@@ -1101,11 +1101,11 @@ test('T457: a transient solve poll failure keeps polling and self-heals on the n
   assert.equal(scheduler.pending(), 1)
   await controller.pollSolveOnce('job-solve-1')
   assert.equal(state.solve.jobError?.code, 'overloaded')
-  assert.equal(state.solve.polling, true, 'T457：瞬时读取失败不得停止轮询')
-  assert.equal(state.solve.phase, 'running', 'T457：读取失败不能把仍在运行的求解标成 failed')
-  assert.equal(scheduler.pending(), 1, 'T457：失败后必须继续排下一次读取')
+  assert.equal(state.solve.polling, true, '瞬时读取失败不得停止轮询')
+  assert.equal(state.solve.phase, 'running', '读取失败不能把仍在运行的求解标成 failed')
+  assert.equal(scheduler.pending(), 1, '失败后必须继续排下一次读取')
   await controller.pollSolveOnce('job-solve-1')
-  assert.equal(state.solve.jobError, null, 'T457：下一次读取成功必须清掉旧读取错误')
+  assert.equal(state.solve.jobError, null, '下一次读取成功必须清掉旧读取错误')
   assert.equal(state.solve.job?.status, 'running')
   assert.equal(state.solve.phase, 'running')
   assert.equal(scheduler.pending(), 1)
@@ -1117,7 +1117,7 @@ test('T457: a transient solve poll failure keeps polling and self-heals on the n
   assert.equal(state.solve.solution?.channels.length, 1)
 })
 
-test('T457: a first-poll network failure keeps the job id so cancel still works', async () => {
+test('a first-poll network failure keeps the job id so cancel still works', async () => {
   const state = createInitialCalibV3State()
   selectSolve(state)
   let reads = 0
@@ -1137,17 +1137,17 @@ test('T457: a first-poll network failure keeps the job id so cancel still works'
   assert.ok(started.ok)
   await controller.pollSolveOnce('job-solve-1')
   assert.equal(state.solve.job, null, '首次读取失败时还没有 job detail')
-  assert.equal(state.solve.polling, true, 'T457：首次读取瞬时失败仍必须保持轮询（不能丢掉刚创建的 job id）')
+  assert.equal(state.solve.polling, true, '首次读取瞬时失败仍必须保持轮询（不能丢掉刚创建的 job id）')
   assert.equal(state.solve.phase, 'running')
   assert.equal(scheduler.pending(), 1)
   const cancel = await controller.cancelSolve()
   assert.ok(cancel.ok)
-  assert.deepEqual(cancelled, ['job-solve-1'], 'T457：轮询仍在，取消必须还能找到 job id')
+  assert.deepEqual(cancelled, ['job-solve-1'], '轮询仍在，取消必须还能找到 job id')
   assert.equal(state.solve.phase, 'cancelled')
   assert.equal(state.solve.polling, false)
 })
 
-test('T457: a fatal solve read error stops polling instead of retrying forever', async () => {
+test('a fatal solve read error stops polling instead of retrying forever', async () => {
   const state = createInitialCalibV3State()
   selectSolve(state)
   const { controller, scheduler } = makeController(state, {
@@ -1160,7 +1160,7 @@ test('T457: a fatal solve read error stops polling instead of retrying forever',
   assert.ok(started.ok)
   await controller.pollSolveOnce('job-solve-1')
   assert.equal(state.solve.jobError?.category, 'not_found')
-  assert.equal(state.solve.polling, false, 'T457：not_found 读取失败必须停止轮询')
+  assert.equal(state.solve.polling, false, 'not_found 读取失败必须停止轮询')
   assert.equal(state.solve.phase, 'failed')
   assert.equal(scheduler.pending(), 0)
 })
@@ -1243,9 +1243,9 @@ test('a prepare receipt is never treated as an applied plan', async () => {
   assert.equal(state.solve.applyFailureMode, 'raw')
 })
 
-/* ------------------------------------------- T454：合并已应用后 raw 失败不得抹掉回执/回滚 */
+/* ------------------------------------------- 合并已应用后 raw 失败不得抹掉回执/回滚 */
 
-test('T454: raw apply failure after a merged apply keeps the merged receipt, applied state and rollback', async () => {
+test('raw apply failure after a merged apply keeps the merged receipt, applied state and rollback', async () => {
   const state = createInitialCalibV3State()
   selectSolve(state)
   state.solve.phase = 'succeeded'
@@ -1300,14 +1300,14 @@ test('T454: raw apply failure after a merged apply keeps the merged receipt, app
   assert.equal(state.solve.applyFailureMode, 'raw')
   assert.equal(state.solve.applyFailure?.code, 'E_SOLVE_PLAN_MISMATCH')
   assert.equal(state.solve.applyFailure?.details?.step, 'plan_sha256')
-  assert.equal(state.solve.mergedReceipt, mergedBefore, 'T454：raw 失败不得清掉仍在生效的合并回执')
-  assert.equal(state.solve.applyReceipt, receiptBefore, 'T454：raw 失败不得丢失原合并应用回执')
-  assert.equal(state.solve.applied, true, 'T454：raw 失败后仍为已应用（模型未被覆盖/回退）')
+  assert.equal(state.solve.mergedReceipt, mergedBefore, 'raw 失败不得清掉仍在生效的合并回执')
+  assert.equal(state.solve.applyReceipt, receiptBefore, 'raw 失败不得丢失原合并应用回执')
+  assert.equal(state.solve.applied, true, 'raw 失败后仍为已应用（模型未被覆盖/回退）')
   assert.equal(state.solve.appliedAt, appliedAtBefore)
-  assert.equal(solveIsApplied(state.solve), true, 'T454：回滚入口的条件必须保持为真')
+  assert.equal(solveIsApplied(state.solve), true, '回滚入口的条件必须保持为真')
 
   const rolled = await controller.rollbackSolve()
-  assert.ok(rolled.ok, 'T454：raw 失败后用户仍能回滚上一次合并应用')
+  assert.ok(rolled.ok, 'raw 失败后用户仍能回滚上一次合并应用')
   assert.equal(rollbackCalls, 1)
   assert.equal(state.solve.applied, false)
   assert.equal(state.solve.mergedReceipt, null)
@@ -1315,7 +1315,7 @@ test('T454: raw apply failure after a merged apply keeps the merged receipt, app
   assert.notEqual(state.solve.rollbackReceipt, null)
 })
 
-/** T455：合并已应用 → raw 失败留下 applyFailure → 回滚成功；旧 raw 失败必须随回滚清掉。 */
+/** 合并已应用 → raw 失败留下 applyFailure → 回滚成功；旧 raw 失败必须随回滚清掉。 */
 function mergedAppliedThenRawFailed(): { state: CalibV3State; controller: ReturnType<typeof makeController>['controller'] } {
   const state = createInitialCalibV3State()
   selectSolve(state)
@@ -1351,7 +1351,7 @@ function mergedAppliedThenRawFailed(): { state: CalibV3State; controller: Return
   return { state, controller }
 }
 
-test('T455: rollback success after a failed raw apply clears the old raw applyFailure', async () => {
+test('rollback success after a failed raw apply clears the old raw applyFailure', async () => {
   const { state, controller } = mergedAppliedThenRawFailed()
   const first = await controller.applySolve()
   assert.ok(first.ok)
@@ -1363,15 +1363,15 @@ test('T455: rollback success after a failed raw apply clears the old raw applyFa
   const rolled = await controller.rollbackSolve()
   assert.ok(rolled.ok, 'raw 失败后仍可回滚前一轮合并应用')
   assert.notEqual(state.solve.rollbackReceipt, null)
-  assert.equal(state.solve.applyFailure, null, 'T455：回滚成功必须清掉旧 raw applyFailure')
-  assert.equal(state.solve.applyFailureMode, null, 'T455：回滚成功必须清掉旧 applyFailureMode')
-  assert.equal(state.solve.applyErrorPersisted, null, 'T455：回滚成功必须清掉旧持久 apply 错误')
+  assert.equal(state.solve.applyFailure, null, '回滚成功必须清掉旧 raw applyFailure')
+  assert.equal(state.solve.applyFailureMode, null, '回滚成功必须清掉旧 applyFailureMode')
+  assert.equal(state.solve.applyErrorPersisted, null, '回滚成功必须清掉旧持久 apply 错误')
   assert.equal(state.solve.mergedReceipt, null)
   assert.equal(state.solve.applyReceipt, null)
   assert.equal(state.solve.applied, false)
 })
 
-test('T454: raw apply success after a merged apply replaces the merged receipt with the raw one', async () => {
+test('raw apply success after a merged apply replaces the merged receipt with the raw one', async () => {
   const state = createInitialCalibV3State()
   selectSolve(state)
   state.solve.phase = 'succeeded'
@@ -1408,7 +1408,7 @@ test('T454: raw apply success after a merged apply replaces the merged receipt w
   const raw = await controller.applyRawSolve()
   assert.ok(raw.ok)
   assert.equal(rawCalls, 1)
-  assert.equal(state.solve.mergedReceipt, null, 'T454：raw 成功后旧的合并回执必须消失')
+  assert.equal(state.solve.mergedReceipt, null, 'raw 成功后旧的合并回执必须消失')
   assert.equal(state.solve.applyReceipt?.stage, 'single')
   assert.equal(state.solve.applyReceipt?.applied_version, 5)
   assert.equal(state.solve.appliedAt, '2026-12-19T02:12:00Z')
@@ -1466,12 +1466,12 @@ test('rollbackSolve rolls back a committed apply and keeps the daemon receipt', 
   assert.equal(state.solve.applied, false)
   assert.equal(state.solve.appliedAt, null)
   assert.equal(state.solve.applyReceipt, null)
-  assert.equal(state.solve.mergedReceipt, null, 'T453：回滚成功后旧合并应用回执必须清掉，不能同时显示已应用与已回滚')
+  assert.equal(state.solve.mergedReceipt, null, '回滚成功后旧合并应用回执必须清掉，不能同时显示已应用与已回滚')
   assert.equal(solveIsApplied(state.solve), false)
   assert.equal(state.solve.rollbackFailure, null)
 })
 
-test('T453：回滚后重新应用必须清掉上一轮回滚回执/失败，不能与新的已应用回执同时显示', async () => {
+test('回滚后重新应用必须清掉上一轮回滚回执/失败，不能与新的已应用回执同时显示', async () => {
   const state = appliedState()
   state.solve.mergedReceipt = mergedReceipt()
   const { controller } = makeController(state, {
@@ -1495,8 +1495,8 @@ test('T453：回滚后重新应用必须清掉上一轮回滚回执/失败，不
   })
   const rollback = await controller.rollbackSolve()
   assert.ok(rollback.ok)
-  assert.equal(state.solve.mergedReceipt, null, 'T453：回滚成功后旧合并回执必须清掉')
-  assert.equal(state.solve.applyReceipt, null, 'T453：回滚成功后旧 applyReceipt 必须清掉')
+  assert.equal(state.solve.mergedReceipt, null, '回滚成功后旧合并回执必须清掉')
+  assert.equal(state.solve.applyReceipt, null, '回滚成功后旧 applyReceipt 必须清掉')
   assert.notEqual(state.solve.rollbackReceipt, null)
   // 模拟上一轮残留的回滚失败（例如 raw apply 挽救前）；新一轮应用开始/成功后旧失败必须消失。
   state.solve.rollbackFailure = {
@@ -1507,10 +1507,10 @@ test('T453：回滚后重新应用必须清掉上一轮回滚回执/失败，不
   }
   const reapply = await controller.applySolve()
   assert.ok(reapply.ok)
-  assert.notEqual(state.solve.applyReceipt, null, 'T453：重新应用成功必须有新的 daemon 回执')
-  assert.notEqual(state.solve.mergedReceipt, null, 'T453：重新应用成功必须保留新的合并回执')
-  assert.equal(state.solve.rollbackReceipt, null, 'T453：重新应用后上一轮回滚回执必须清掉，不能与新的已应用回执同时显示')
-  assert.equal(state.solve.rollbackFailure, null, 'T453：重新应用后上一轮回滚失败必须清掉')
+  assert.notEqual(state.solve.applyReceipt, null, '重新应用成功必须有新的 daemon 回执')
+  assert.notEqual(state.solve.mergedReceipt, null, '重新应用成功必须保留新的合并回执')
+  assert.equal(state.solve.rollbackReceipt, null, '重新应用后上一轮回滚回执必须清掉，不能与新的已应用回执同时显示')
+  assert.equal(state.solve.rollbackFailure, null, '重新应用后上一轮回滚失败必须清掉')
 })
 
 test('rollback failure keeps the daemon code/message verbatim and does not pretend it rolled back', async () => {
@@ -1540,9 +1540,9 @@ test('rollback failure keeps the daemon code/message verbatim and does not prete
   assert.equal(solveIsApplied(state.solve), true)
 })
 
-// T465：daemon 的 rollback commit 被拒绝（500 commit_rejected）时，合并应用仍在生效：
+// daemon 的 rollback commit 被拒绝（500 commit_rejected）时，合并应用仍在生效：
 // 页面必须保留 mergedReceipt/已应用状态、不得伪造回滚回执，并原样显示 daemon code/message/status。
-test('T465: merged rollback commit rejection keeps merged receipt and surfaces daemon code/message verbatim', async () => {
+test('merged rollback commit rejection keeps merged receipt and surfaces daemon code/message verbatim', async () => {
   const state = appliedState()
   state.solve.mergedReceipt = mergedReceipt()
   let rollbackCalls = 0
@@ -1621,7 +1621,7 @@ test('a prepare rollback receipt is never treated as rolled back', async () => {
 })
 
 
-/* ------------------------------------------- T460：daemon 回读对 applied 事实的纠正 */
+/* ------------------------------------------- daemon 回读对 applied 事实的纠正 */
 
 /** raw 已应用：job.apply_state=applied、summary.applied=true、本地 applied 与 raw 回执齐全。 */
 function rawAppliedState(): CalibV3State {
@@ -1646,19 +1646,19 @@ function rolledBackDetail(): CalibV3SolveJobDetail {
   })
 }
 
-test('T460: refreshing a raw-applied job that daemon reports rolled_back clears applied state and stale receipt', async () => {
+test('refreshing a raw-applied job that daemon reports rolled_back clears applied state and stale receipt', async () => {
   const state = rawAppliedState()
   const { controller } = makeController(state, { getSolveJob: async () => rolledBackDetail() })
   const result = await controller.refreshSolveJob()
   assert.equal(result.ok, true)
   assert.equal(state.solve.job?.apply_state, 'rolled_back')
-  assert.equal(state.solve.applied, false, "T460：daemon 已回滚时本地 applied 不得靠粘性 flag 继续为真")
-  assert.equal(solveIsApplied(state.solve), false, "T460：solveIsApplied 必须跟随 daemon 的 rolled_back")
-  assert.equal(state.solve.appliedAt, null, "T460：回滚后旧应用时刻必须清掉")
-  assert.equal(state.solve.applyReceipt, null, "T460：回滚后旧 apply 回执不得继续展示")
+  assert.equal(state.solve.applied, false, "daemon 已回滚时本地 applied 不得靠粘性 flag 继续为真")
+  assert.equal(solveIsApplied(state.solve), false, "solveIsApplied 必须跟随 daemon 的 rolled_back")
+  assert.equal(state.solve.appliedAt, null, "回滚后旧应用时刻必须清掉")
+  assert.equal(state.solve.applyReceipt, null, "回滚后旧 apply 回执不得继续展示")
 })
 
-test('T460: after daemon-side rollback is reconciled, the same job can be applied again and the merged result survives a stale rolled_back record', async () => {
+test('after daemon-side rollback is reconciled, the same job can be applied again and the merged result survives a stale rolled_back record', async () => {
   const state = rawAppliedState()
   const { controller } = makeController(state, {
     applyMergedSolve: async () => mergedReceipt(),
@@ -1667,14 +1667,14 @@ test('T460: after daemon-side rollback is reconciled, the same job can be applie
   assert.equal((await controller.refreshSolveJob()).ok, true)
   assert.equal(solveIsApplied(state.solve), false)
   const again = await controller.applySolve()
-  assert.equal(again.ok, true, "T460：daemon 已回滚后同一 job 必须可重新应用，而不能被本地粘性 applied 永久挡住")
+  assert.equal(again.ok, true, "daemon 已回滚后同一 job 必须可重新应用，而不能被本地粘性 applied 永久挡住")
   assert.equal(state.solve.applied, true)
   assert.equal(solveIsApplied(state.solve), true)
   assert.notEqual(state.solve.mergedReceipt, null)
   assert.notEqual(state.solve.applyReceipt, null)
 })
 
-test('T460: a merged apply is not cleared by a stale rolled_back job record from an earlier raw apply', async () => {
+test('a merged apply is not cleared by a stale rolled_back job record from an earlier raw apply', async () => {
   const state = createInitialCalibV3State()
   selectSolve(state)
   state.solve.phase = 'succeeded'
@@ -1686,13 +1686,13 @@ test('T460: a merged apply is not cleared by a stale rolled_back job record from
   })
   const applied = await controller.applySolve()
   assert.equal(applied.ok, true)
-  assert.notEqual(state.solve.mergedReceipt, null, "T460：合并应用成功必须保留 mergedReceipt")
-  assert.equal(state.solve.applied, true, "T460：合并 apply 不回写 job.apply_state，旧的 rolled_back 记录不得清掉刚成功的合并应用")
+  assert.notEqual(state.solve.mergedReceipt, null, "合并应用成功必须保留 mergedReceipt")
+  assert.equal(state.solve.applied, true, "合并 apply 不回写 job.apply_state，旧的 rolled_back 记录不得清掉刚成功的合并应用")
   assert.equal(solveIsApplied(state.solve), true)
   assert.equal(state.solve.job?.apply_state, 'rolled_back')
 })
 
-test('T460: rollback failure reconciles to daemon rolled_back when the commit actually completed', async () => {
+test('rollback failure reconciles to daemon rolled_back when the commit actually completed', async () => {
   const state = rawAppliedState()
   const { controller } = makeController(state, {
     rollbackJob: async () => {
@@ -1703,15 +1703,15 @@ test('T460: rollback failure reconciles to daemon rolled_back when the commit ac
   const result = await controller.rollbackSolve()
   assert.equal(result.ok, false)
   assert.equal(state.solve.rollbackReceipt, null)
-  assert.equal(state.solve.rollbackFailure?.code, 'E_TEST_ROLLBACK_TIMEOUT', 'T460：回执失败原文仍原样保留')
+  assert.equal(state.solve.rollbackFailure?.code, 'E_TEST_ROLLBACK_TIMEOUT', '回执失败原文仍原样保留')
   assert.equal(state.solve.job?.apply_state, 'rolled_back')
-  assert.equal(state.solve.applied, false, "T460：回滚请求失败但 daemon 已回滚时，applied 必须被回读纠正")
+  assert.equal(state.solve.applied, false, "回滚请求失败但 daemon 已回滚时，applied 必须被回读纠正")
   assert.equal(solveIsApplied(state.solve), false)
   assert.equal(state.solve.appliedAt, null)
   assert.equal(state.solve.applyReceipt, null)
 })
 
-test('T460: rollback failure while daemon still reports applied keeps the raw receipt and applied state', async () => {
+test('rollback failure while daemon still reports applied keeps the raw receipt and applied state', async () => {
   const state = rawAppliedState()
   const { controller } = makeController(state, {
     rollbackJob: async () => {
@@ -1724,13 +1724,13 @@ test('T460: rollback failure while daemon still reports applied keeps the raw re
   })
   const result = await controller.rollbackSolve()
   assert.equal(result.ok, false)
-  assert.equal(state.solve.applied, true, "T460：daemon 仍报 applied 时不得误清 applied")
+  assert.equal(state.solve.applied, true, "daemon 仍报 applied 时不得误清 applied")
   assert.equal(solveIsApplied(state.solve), true)
-  assert.notEqual(state.solve.applyReceipt, null, "T460：仍生效时 raw 回执保留")
+  assert.notEqual(state.solve.applyReceipt, null, "仍生效时 raw 回执保留")
   assert.equal(state.solve.appliedAt, '2026-12-19T02:00:00Z')
 })
 
-test('T460: merged apply stays applied across a failed rollback refresh carrying a stale rolled_back record', async () => {
+test('merged apply stays applied across a failed rollback refresh carrying a stale rolled_back record', async () => {
   const state = createInitialCalibV3State()
   selectSolve(state)
   state.solve.phase = 'succeeded'
@@ -1746,7 +1746,7 @@ test('T460: merged apply stays applied across a failed rollback refresh carrying
   assert.equal((await controller.applySolve()).ok, true)
   const rolled = await controller.rollbackSolve()
   assert.equal(rolled.ok, false)
-  assert.equal(state.solve.applied, true, "T460：合并应用仍在生效（mergedReceipt 未作废），失败的 rollback 回读不得清掉它")
+  assert.equal(state.solve.applied, true, "合并应用仍在生效（mergedReceipt 未作废），失败的 rollback 回读不得清掉它")
   assert.equal(solveIsApplied(state.solve), true)
   assert.notEqual(state.solve.mergedReceipt, null)
   assert.equal(state.solve.rollbackFailure?.code, 'E_TEST_ROLLBACK_TIMEOUT')

@@ -1,5 +1,5 @@
 /**
- * /api/auth/* 端点封装（PLAN §4.2；前端 T34b 契约）。
+ * /api/auth/* 端点封装（PLAN §4.2；前端契约）。
  *
  * 端点：
  * - GET  /api/auth/status       匿名，{configured, authenticated}
