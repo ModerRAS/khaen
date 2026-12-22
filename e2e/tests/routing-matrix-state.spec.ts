@@ -21,7 +21,7 @@ import { collectConsole, gotoPage, newContext, shot, writeResult } from '../lib/
 
 const BASE_URL = process.env.KHAEN_E2E_BASE_URL ?? 'http://127.0.0.1:' + (process.env.KHAEN_E2E_PORT ?? 8799)
 
-/** T422：三引擎都跑；非 chromium 的截图/JSON 加引擎后缀，避免并行互相覆盖（chromium 文件名不变）。 */
+/** 三引擎都跑；非 chromium 的截图/JSON 加引擎后缀，避免并行互相覆盖（chromium 文件名不变）。 */
 function engineSuffix(testInfo: TestInfo): string {
   return testInfo.project.name === 'chromium' ? '' : '-' + testInfo.project.name
 }
@@ -168,7 +168,7 @@ async function matrixGeometry(page: Page): Promise<{
 }
 
 test('[routing-matrix] 首屏全部展开；折叠后改一格并应用，展开状态不被 load() 重置', async ({ browser }, testInfo) => {
-  // T422：Playwright 的 Firefox（Windows）把 (pointer: coarse) 报成 true（fine=false、touch=0），
+  // Playwright 的 Firefox（Windows）把 (pointer: coarse) 报成 true（fine=false、touch=0），
   // 页面按触屏语义故意忽略滚轮改增益（onWheel: if isMobile || isTouch return），改走点开面板；
   // 这条桌面「滚轮改一格」判据在 Firefox 不成立，只跑 chromium/webkit；其余矩阵判据仍跑 Firefox。
   test.skip(testInfo.project.name === 'firefox', 'Playwright Firefox 报 pointer:coarse，应用的触屏守卫故意忽略滚轮')

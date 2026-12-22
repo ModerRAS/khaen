@@ -1,5 +1,5 @@
 /**
- * T407：格式页「应用（立即生效）」失败时，toast 与顶栏「应用全部」都要保留 daemon 原始 code+message。
+ * 格式页「应用（立即生效）」失败时，toast 与顶栏「应用全部」都要保留 daemon 原始 code+message。
  *
  * 根因（2026-12-17 实测）：control store 的 prepare/commit 失败不抛异常，只把原因放进
  * controlState.error 并返回 null；FormatView.applyFormatPatch 当时直接 throw 通用文案
@@ -44,8 +44,8 @@ async function pick96k(page: import('@playwright/test').Page): Promise<void> {
   await expect(page.locator('.pending-chip')).toBeVisible()
 }
 
-test('[format] 主按钮应用失败：toast 保留 daemon 原始 code+message（T407）', async ({ page }, testInfo) => {
-  // T421：三引擎都跑；非 chromium 的证据文件名加引擎后缀，避免并行互相覆盖。
+test('[format] 主按钮应用失败：toast 保留 daemon 原始 code+message', async ({ page }, testInfo) => {
+  // 三引擎都跑；非 chromium 的证据文件名加引擎后缀，避免并行互相覆盖。
   const engineSuffix = testInfo.project.name === 'chromium' ? '' : '-' + testInfo.project.name
   await pick96k(page)
   const responsePromise = page.waitForResponse(
@@ -77,7 +77,7 @@ test('[format] 主按钮应用失败：toast 保留 daemon 原始 code+message�
   expect(noticeText).toContain('rt-host control socket')
 })
 
-test('[format] 顶栏「应用全部」失败：面板保留 daemon 原始 code+message（T407）', async ({ page }, testInfo) => {
+test('[format] 顶栏「应用全部」失败：面板保留 daemon 原始 code+message', async ({ page }, testInfo) => {
   const engineSuffix = testInfo.project.name === 'chromium' ? '' : '-' + testInfo.project.name
   await pick96k(page)
   await page.locator('.pending-chip').click()

@@ -1,10 +1,10 @@
 /**
- * 布局质量测量（T49 升级为判据：原来只打印 document 高度，而外壳是「固定高 + main 自己滚」，
+ * 布局质量测量（升级为判据：原来只打印 document 高度，而外壳是「固定高 + main 自己滚」，
  * document.scrollHeight 恒等于视口高度 → 永远打印 1.0 屏，等于没测）。
  *
  * 现在用 e2e/lib/checks.ts 的 auditLayoutQuality（量真正的滚动容器）：
  * - 三个视口（412×915、360×880、1440×960）× 三个页面（aes67/volume/routing）；
- * - T419 起不再锁 chromium：webkit / firefox（Phase 2）跑同一套 DOM 判据；
+ * - 不再锁 chromium：webkit / firefox（Phase 2）跑同一套 DOM 判据；
  * - 通用判据（所有页面都断言）：无横向滚动、无一字一行、正文无长英文段落；
  * - 页面高度只对 AES67 断言（用户这次骂的就是它；其它页面的高度还没定产品预算，只报数）。
  *
@@ -31,7 +31,7 @@ const PAGES = [
 for (const vp of VPS) {
   for (const pageSpec of PAGES) {
     test('[layout] ' + vp.id + ' ' + pageSpec.id, async ({ browser }) => {
-      // T419：布局判据不锁 chromium，Phase 2（webkit/firefox）同样跑（同一套 DOM 判据，多引擎验证）。
+      // 布局判据不锁 chromium，Phase 2（webkit/firefox）同样跑（同一套 DOM 判据，多引擎验证）。
       const context = await newContext(browser, vp.w, vp.h, vp.dpr, vp.touch)
       const page = await context.newPage()
       try {
@@ -52,7 +52,7 @@ for (const vp of VPS) {
             ' minCell=' + String(quality.minCellTextWidth)
         )
         // 页面高度预算只对 AES67 生效（用户这次骂的是它）；横向滚动 / 一字一行 / 正文长英文段落
-        // 对所有页面都是硬判据（volume 的 daemon 英文原文已收进「后台原文」折叠详情，T418）。
+        // 对所有页面都是硬判据（volume 的 daemon 英文原文已收进「后台原文」折叠详情）。
         const budget = pageSpec.id === 'aes67' ? { maxScreens: vp.maxScreens } : { maxScreens: 1000 }
         const failures = layoutQualityFailures(quality, budget)
         expect(failures, '[' + vp.id + ' ' + pageSpec.id + ']\n' + failures.join('\n')).toEqual([])

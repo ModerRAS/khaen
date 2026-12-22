@@ -173,7 +173,7 @@ async function visibleBodies(page: Page): Promise<boolean[]> {
 }
 
 test('[mobile-height] /devices 与 /attrs 在 412×915、360×740 的页高（改前 → 改后）', async ({ browser }, testInfo) => {
-  // T420：三引擎都跑；非 chromium 证据文件名加引擎后缀，避免并行写同一个文件。
+  // 三引擎都跑；非 chromium 证据文件名加引擎后缀，避免并行写同一个文件。
   const stage = testInfo.project.name === 'chromium' ? STAGE : STAGE + '-' + testInfo.project.name
   test.setTimeout(300_000)
   const samples: Array<{
@@ -281,7 +281,7 @@ test('[mobile-height] /devices 与 /attrs 在 412×915、360×740 的页高（�
 })
 
 test('[mobile-height-groups] 折叠分组：默认最多开一组 / 点标题展开 / 刷新保持 / 触控 ≥44 / 桌面不变', async ({ browser }, testInfo) => {
-  // T420：三引擎都跑；非 chromium 截图加引擎后缀，不覆盖 chromium 证据。
+  // 三引擎都跑；非 chromium 截图加引擎后缀，不覆盖 chromium 证据。
   const stage = testInfo.project.name === 'chromium' ? STAGE : STAGE + '-' + testInfo.project.name
   test.setTimeout(300_000)
 

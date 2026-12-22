@@ -1,5 +1,5 @@
 /**
- * 路由页手机（<768px）连接编辑器 + 桌面矩阵可读性：**硬判据 E2E**（T50）。
+ * 路由页手机（<768px）连接编辑器 + 桌面矩阵可读性：**硬判据 E2E**。
  *
  * 背景：用户 412x915 真机实测——矩阵行标题占 60% 宽度，右边只露出一列输出且只有一个数字，
  * 格子在屏幕外，只能在一条约 2cm 宽的缝里点；页面顶部那句「左右滑动看更多输出」等于承认
@@ -30,7 +30,7 @@ import { collectConsole, gotoPage, newContext, shot, writeResult } from '../lib/
 
 const BASE_URL = process.env.KHAEN_E2E_BASE_URL ?? 'http://127.0.0.1:' + (process.env.KHAEN_E2E_PORT ?? 8799)
 
-/** T422：三引擎都跑；非 chromium 的截图/JSON 加引擎后缀，避免并行互相覆盖（chromium 文件名不变）。 */
+/** 三引擎都跑；非 chromium 的截图/JSON 加引擎后缀，避免并行互相覆盖（chromium 文件名不变）。 */
 function engineSuffix(testInfo: TestInfo): string {
   return testInfo.project.name === 'chromium' ? '' : '-' + testInfo.project.name
 }

@@ -80,7 +80,7 @@ for (const viewportId of VIEWPORT_IDS) {
       const startDisabledBefore = await startButton.isDisabled()
       if (!startDisabledBefore) failures.push('[step1] 开始按钮在未勾选出声授权时未禁用（会发出静默测量请求）')
       await page.locator('.c3-audible').check()
-      // T380：第 1 步默认闭环（目标 80 dB SPL + 低音炮带限）。闭环要逐通道配平，
+      // 第 1 步默认闭环（目标 80 dB SPL + 低音炮带限）。闭环要逐通道配平，
       // 没有「通道」后台一定 400，所以按钮这时必须仍禁用 —— 这是如实禁用，不是接线断了。
       if (!(await startButton.isDisabled())) {
         failures.push('[step1] 默认闭环下没填「通道」时开始按钮不该可点（会发一个注定 400 的请求）')

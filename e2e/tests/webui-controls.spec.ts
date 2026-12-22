@@ -409,7 +409,7 @@ async function dismissOverlays(page: Page): Promise<void> {
         '.el-select-dropdown',
         '.el-overlay-dialog',
         '.pending-mask',
-        // T378：出声 / 解除静音 / 引擎启停改成本仓库自己的二次确认框（ConfirmDialog）。
+        // 出声 / 解除静音 / 引擎启停改成本仓库自己的二次确认框（ConfirmDialog）。
         // 它的纪律是「焦点默认在取消、Esc 等于取消、绝不把回车当确认」——
         // 所以这里只按 Esc（或点遮罩），**绝不点确认按钮**（那会把设备动起来）。
         '.k-confirm',

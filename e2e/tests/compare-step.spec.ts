@@ -1,5 +1,5 @@
 /**
- * 四步校准第 4 步「对比」的浏览器 E2E（T68：GET /api/calibration/compare + CalibV3ComparePanel /
+ * 四步校准第 4 步「对比」的浏览器 E2E（GET /api/calibration/compare + CalibV3ComparePanel /
  * CalibV3CompareChart）。
  *
  * 为什么用路由 mock：真 daemon 栈（e2e/playwright.config.ts）里凑不出「三曲线齐全 / 只有 measured /

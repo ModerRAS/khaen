@@ -1,5 +1,5 @@
 /**
- * 一键更新（T48）写路径 E2E：真实前端 + 假更新后端（page.route 拦截 /api/update/*）。
+ * 一键更新写路径 E2E：真实前端 + 假更新后端（page.route 拦截 /api/update/*）。
  *
  * 判据：
  * 1. 点「一键更新」真的发出 POST /api/update/apply（带 X-KHAEN-CSRF），响应非 403 且为 202；
@@ -7,7 +7,7 @@
  * 3. 后端把任务推进到 succeeded 后，页面出现「已更新到 0.3.0 + 刷新页面」提示。
  *
  * 为什么用假后端：真更新会 systemctl restart，本地栈没有设备/端口/权限；本用例只验前端写路径与
- * 渲染纪律。T422 起三引擎都跑（此前只锁 chromium）；纯 page.route 假后端，不写真实设置/设备。
+ * 渲染纪律。三引擎都跑（此前只锁 chromium）；纯 page.route 假后端，不写真实设置/设备。
  */
 import { expect, test } from '@playwright/test'
 
@@ -136,7 +136,7 @@ test('one-click update: 202 -> backend progress -> succeeded prompt (no fake pro
 
   const responsePromise = page.waitForResponse((response) => response.url().includes('/api/update/apply'))
   await applyButton.click()
-  // T402：一键更新现在先弹二次确认（ConfirmDialog，.k-confirm）；确认前不得发出写请求。
+  // 一键更新现在先弹二次确认（ConfirmDialog，.k-confirm）；确认前不得发出写请求。
   const applyConfirm = page.locator('.k-confirm[role="alertdialog"]')
   await expect(applyConfirm).toBeVisible({ timeout: 5000 })
   expect(applyRequests).toBe(0)

@@ -157,7 +157,7 @@ function summarizeSizes(report: TouchReport): Record<string, SizeSummary> {
   return out
 }
 
-/** 证据名按引擎隔离：chromium 原名不变，webkit/firefox 加 -<engine> 后缀（T425 三引擎并行前）。 */
+/** 证据名按引擎隔离：chromium 原名不变，webkit/firefox 加 -<engine> 后缀（三引擎并行前）。 */
 function evidenceFile(name: string): string {
   const engine = test.info().project.name
   const suffix = engine === 'chromium' ? '' : '-' + engine

@@ -6,7 +6,7 @@
 建立这个工程的原因：旧的 728 个逻辑单测 + `vue-tsc` 类型检查都**查不出「被挡住」**。
 路由矩阵左侧行标题被推到格子上、文字盖住格子这种事，在旧判据下全绿，最后是用户自己发现的。
 
-> 状态（2026-12-18）：本地可跑的 E2E 全套已接入 CI（T412–T429）。日常全量看 §2.4；单跑看 §2.2。
+> 状态（2026-12-18）：本地可跑的 E2E 全套已接入 CI。日常全量看 §2.4；单跑看 §2.2。
 
 ---
 
@@ -61,7 +61,7 @@ PHASE=2 bash scripts/e2e.sh         # 只跑 webkit/firefox（matrix + 各专项
 SKIP_PHASE2=1 bash scripts/e2e.sh   # 本地缺 webkit/firefox 时只跑 chromium
 ```
 
-Windows 请在 Git Bash 里运行脚本；PowerShell 下裸 `bash` 可能是不可解析的占位，语法校验请用显式 Git bash 路径（T421 教训）。
+Windows 请在 Git Bash 里运行脚本；PowerShell 下裸 `bash` 可能是不可解析的占位，语法校验请用显式 Git bash 路径（Windows 实测教训）。
 
 **mock 后端配置**（各自起 mock-auth-server + vite dev，纯内存不碰设备；见 §2.4）：
 ```bash
@@ -99,7 +99,7 @@ KHAEN_AUDIT_EVIDENCE=test-results/audit-evidence-firefox npx playwright test --c
 2. `Run E2E (calibration compare step, mock backend)` → `playwright.compare.config.ts`，5 条 × 3 引擎 = 15。
 3. `Run E2E (prototype-v2 acceptance, mock backend)` → `playwright.acceptance.config.ts`，8 条 × 3 引擎 = 24（`KHAEN_MOCK_EVENTS_SSE=1`）。
 4. `Run E2E (WebUI control tour, mock backend)` → `playwright.mock.config.ts`，chromium 与 webkit 各 1 条**分别调用**（同一 mock 进程不能先后跑两引擎的初始化登录）。
-5. `Run E2E (real-daemon WebUI audit, local temp stack)` → `playwright.audit.config.ts`，chromium / webkit / firefox 各 9 passed + 1 skipped（含 T440 的 390×844 移动抽屉只读巡检；volume 在 process 目标下按设计 skip），**逐引擎独立调用**、各自新栈与证据目录。
+5. `Run E2E (real-daemon WebUI audit, local temp stack)` → `playwright.audit.config.ts`，chromium / webkit / firefox 各 9 passed + 1 skipped（含 390×844 移动抽屉只读巡检；volume 在 process 目标下按设计 skip），**逐引擎独立调用**、各自新栈与证据目录。
 
 ---
 
@@ -161,9 +161,9 @@ Phase 3 = `/routing` × 全 13 视口 × 3 个滚动位置；DPR = 1280×800 固
 - **engine/设备相关页面**在本地大量显示"未知"，这是宿主能力缺失，不是前端 bug；
 - **`matrix` 的 webkit/firefox 只在 4 个代表视口跑**（全 13 视口 × 3 引擎 = 462 次，太慢）；其余专项按各自 spec；
 - **真实设备写路径/声学仍未自动化**：`write-path` 走真实 client + 真 daemon（本地临时栈，rt-host 目标为 process，多处 503 是宿主缺失）；mock 配置覆盖契约；N150 真写回读与 `device-smoke` 需要 `KHAEN_DEPLOY_PASSWORD`/`KHAEN_AUDIT_PASSWORD`，没凭据时 5 条 device-smoke 全 skip（不是通过）；
-- **按设计跳过的项**（出现 skipped 不等于失败）：Firefox 上 `write-path` 的 T406 整条与写接口全覆盖的 `routing-apply` 一格（Playwright Firefox 报 pointer:coarse，触屏守卫忽略滚轮）、`routing-matrix-state` 的「桌面滚轮改一格」一条（另有 Firefox `routing-mobile-edit` 覆盖路由写）；`audit` 的 volume 写用例（process 目标无软件总音量，真实写由 write-path/device-smoke 覆盖）；`device-smoke` 无凭据 5 条跳过；
+- **按设计跳过的项**（出现 skipped 不等于失败）：Firefox 上 `write-path` 的顶栏「应用全部」失败保留 daemon code+message 整条与写接口全覆盖的 `routing-apply` 一格（Playwright Firefox 报 pointer:coarse，触屏守卫忽略滚轮）、`routing-matrix-state` 的「桌面滚轮改一格」一条（另有 Firefox `routing-mobile-edit` 覆盖路由写）；`audit` 的 volume 写用例（process 目标无软件总音量，真实写由 write-path/device-smoke 覆盖）；`device-smoke` 无凭据 5 条跳过；
 - **`dpr.spec.ts` 故意只跑 chromium**（8 档 DPR 全页扫描太慢）；三引擎 DPR 行为另案；
-- 审计栈的 `KHAEN_MEASURE_BACKEND=fake` 不出声；`/api/system/logs` 在无 journalctl 的机器上 503 属环境能力缺失（T411 已验错误展示；CI runner 上正常 200）。
+- 审计栈的 `KHAEN_MEASURE_BACKEND=fake` 不出声；`/api/system/logs` 在无 journalctl 的机器上 503 属环境能力缺失（错误展示已实测；CI runner 上正常 200）。
 
 ---
 

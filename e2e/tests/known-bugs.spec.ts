@@ -12,7 +12,7 @@ import { collectConsole, gotoPage, newContext, shot, writeResult } from '../lib/
 
 const BASE_URL = process.env.KHAEN_E2E_BASE_URL ?? 'http://127.0.0.1:' + (process.env.KHAEN_E2E_PORT ?? 8799)
 
-/** T422：三引擎都跑；非 chromium 的截图/JSON 加引擎后缀，避免并行互相覆盖（chromium 文件名不变）。 */
+/** 三引擎都跑；非 chromium 的截图/JSON 加引擎后缀，避免并行互相覆盖（chromium 文件名不变）。 */
 function engineSuffix(testInfo: TestInfo): string {
   return testInfo.project.name === 'chromium' ? '' : '-' + testInfo.project.name
 }
@@ -58,7 +58,7 @@ for (const vp of VIEWPORTS) {
       })
 
       // 回读里的角色中文名（"后台：左环绕" → "左环绕"）。
-      // 2026-12-13 T357 把界面文案里的 daemon 换成了「后台服务/后台」，前缀不再是固定词，
+      // 2026-12-13 把界面文案里的 daemon 换成了「后台服务/后台」，前缀不再是固定词，
       // 所以这里剥掉「任意短前缀 + 冒号」，不再写死 daemon：否则文案一改测试就假红。
       const mismatches = data.rows.filter((row) => {
         const readback = row.readbackText.replace(/^[^:：]{1,12}[:：]\s*/, '').trim()
@@ -162,7 +162,7 @@ for (const vp of VIEWPORTS) {
           id: 'no-input-buffers',
           mutate: async () => {
             await page.route('**/api/aes67/input-buffers', async (route) => {
-              // T49：按 khaen-aes67-input-buffers/v1 的真实退化形状造（页面只显示中文短句，
+              // 按 khaen-aes67-input-buffers/v1 的真实退化形状造（页面只显示中文短句，
               // 后端原文进「诊断」折叠；旧的 {ok,available,buffers} 形状会让解析器报 schema 错误）。
               await route.fulfill({
                 status: 200,

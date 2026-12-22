@@ -39,7 +39,7 @@ const VIEWPORTS = [
 
 test('[accept-daemon-layout] 真 daemon 数据下 11 页 × 3 视口布局判据 + 截图', async ({ page }, testInfo) => {
   test.setTimeout(600_000)
-  // T420：三引擎都跑；非 chromium 的截图/JSON 加引擎后缀，避免并行互相覆盖（chromium 名称不变）。
+  // 三引擎都跑；非 chromium 的截图/JSON 加引擎后缀，避免并行互相覆盖（chromium 名称不变）。
   const engineSuffix = testInfo.project.name === 'chromium' ? '' : '-' + testInfo.project.name
   const records: Array<Record<string, unknown>> = []
   const jsErrors: string[] = []

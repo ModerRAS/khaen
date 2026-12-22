@@ -18,7 +18,7 @@
  *
  * 安全边界（本 spec 只做这些写操作）：
  *   - /volume 的软件总音量（D-030，数字域，不出声），写完**还原**；
- *   - 校准第 ②步目标曲线（T437 起）：保存/新版本会写 POST/PUT /api/calibration/target-curves，
+ *   - 校准第 ②步目标曲线：保存/新版本会写 POST/PUT /api/calibration/target-curves，
  *     **只允许跑在本地临时审计栈**（写临时 state 的 project=default，不碰真实设备工程）；
  *   - 校准第 ①步测量 / ③步求解 / ④步对比（VM 里是 fake 后端，不会真出声）；
  *   - 其余写操作（静音开关、角色/路由/方案/格式/引擎启停、重启）**不执行**，
@@ -29,7 +29,7 @@
  *   BASE_URL=http://127.0.0.1:18730 KHAEN_AUDIT_PASSWORD=... \
  *     npx playwright test --config=.tmp/vm-audit.config.ts tests/webui-audit-vm.spec.ts
  *
- * 本地 / CI（T428 起）：
+ * 本地 / CI：
  *   npx playwright test --config=playwright.audit.config.ts tests/webui-audit-vm.spec.ts
  *   栈由 global-setup-audit.ts 起：本地临时真 daemon（KHAEN_RT_TARGET=process、KHAEN_MEASURE_BACKEND=fake 不出声、
  *   KHAEN_SPEAKER_TEST=off、允许重启/引擎对话框但本 spec 只打开对话框、确认词填错不发写请求）；
@@ -102,7 +102,7 @@ interface ErrorSink {
   consoleErrors: string[]
   /** 浏览器为 HTTP 4xx/5xx 资源自动打的那条（不是前端代码）：单独统计，不当前端 bug。 */
   resourceErrors: string[]
-  /** Firefox 在整页 goto/导航时把 /api/events 长连接中断/拒绝报成的浏览器 JS 级噪声（T425 同口径），单列。 */
+  /** Firefox 在整页 goto/导航时把 /api/events 长连接中断/拒绝报成的浏览器 JS 级噪声（同口径），单列。 */
   eventSourceNoise: string[]
   pageErrors: string[]
   requestFailures: string[]
@@ -150,10 +150,10 @@ function watchErrors(page: Page): ErrorSink {
       sink.resourceErrors.push(text)
       return
     }
-    // T429：Firefox 的 EventSource（/api/events 是应用自己的 SSE）在整页导航时会由浏览器
+    // Firefox 的 EventSource（/api/events 是应用自己的 SSE）在整页导航时会由浏览器
     // 报两条 JS 异常：「...was interrupted while the page was loading」/「cannot establish a
     // connection...」。这是浏览器内置 EventSource 的导航噪声，不是前端代码 console.error；
-    // 仅在文本同时命中 /api/events 与这两句时单列，其余 JS 异常仍判红（T425 acceptance 同口径）。
+    // 仅在文本同时命中 /api/events 与这两句时单列，其余 JS 异常仍判红（acceptance 同口径）。
     if (
       /\/api\/events/.test(text) &&
       (/The connection to .*\/api\/events was interrupted while the page was loading/.test(text) ||
@@ -236,7 +236,7 @@ test.beforeAll(() => {
 
 test.describe.configure({ mode: 'serial' })
 
-// T429：串行每条各自 newContext，却不关闭；WebKit 跑到第 8 条 calibration 时
+// 串行每条各自 newContext，却不关闭；WebKit 跑到第 8 条 calibration 时
 // page.goto('/calibration') 卡满 30s（单独跑 9.4s 通过），Firefox 同样需防连接/上下文累积。
 // 每条结束统一关闭本浏览器打开的全部 context，确保下一引擎/下一条都是干净连接。
 test.afterEach(async ({ browser }) => {
@@ -257,7 +257,7 @@ test('login: 表单登录一步到位 + 会话自述一致 + 登录页语言切�
   await page.goto(BASE_URL + '/login', { waitUntil: 'domcontentloaded' })
   await page.waitForSelector('.login-card__form', { timeout: 15_000 })
 
-  // T438/T439：未登录时语言切换在登录页（.login-card__locale）；登录后用户菜单也补齐 locale:zh-CN / locale:en-US（T439）。
+  // 未登录时语言切换在登录页（.login-card__locale）；登录后用户菜单也补齐 locale:zh-CN / locale:en-US。
   // 必须真的切到英文、写入 localStorage / <html lang>，整页刷新后仍保持英文，再切回中文登录。
   const localeButton = page.locator('.login-card__locale').first()
   const readLocale = async (): Promise<Record<string, unknown>> => ({
@@ -367,7 +367,7 @@ test('tour: 12 个路由页面都能渲染，且没有前端错误', async ({ br
   const resourceErrorRoutes = rows.filter((row) => (row.resourceErrors as string[]).length > 0)
   console.log('[tour] 资源层 4xx/5xx（浏览器 console 的 "Failed to load resource"，单列，不判失败）：' + JSON.stringify(resourceErrorRoutes.map((row) => ({ route: row.route, count: (row.resourceErrors as string[]).length, api: row.apiFailures }))))
   // 环境能力不可用：本地开发机/无 systemd 的 runner 上 journalctl 不可用，/api/system/logs 会如实回
-  // 503 logs_unavailable（页面据此显示错误，T411 已验）。它不是 daemon 崩溃；单列，不算 5xx 失败。
+  // 503 logs_unavailable（页面据此显示错误，已验）。它不是 daemon 崩溃；单列，不算 5xx 失败。
   // 其它任何 5xx 仍判红。
   const isLogsUnavailable = (entry: { path: string; status: number; body?: string }): boolean =>
     entry.status === 503 && entry.path === '/api/system/logs' && (entry.body ?? '').includes('"code":"logs_unavailable"')
@@ -488,7 +488,7 @@ test('shell: 侧栏 11 项逐个点击导航 + 主题/折叠/刷新/语言/改�
   const failed = rows.filter((row) => row.navigated === false)
   expect(failed, '侧栏每个菜单项点下去都必须真的切到对应路由').toEqual([])
 
-  // T438：旧用例标题写了主题/折叠/刷新，实际只点了导航。现在真正点这些壳层控件并硬断言效果。
+  // 旧用例标题写了主题/折叠/刷新，实际只点了导航。现在真正点这些壳层控件并硬断言效果。
   // (a) 折叠：点 brand__collapse → 壳层 collapsed / 标签消失 / aria 反转 / localStorage 持久化 → reload 保持 → 再点展开。
   const appShell = page.locator('.app-shell').first()
   const collapseBtn = page.locator('.app-sidebar .brand__collapse').first()
@@ -599,9 +599,9 @@ test('shell: 侧栏 11 项逐个点击导航 + 主题/折叠/刷新/语言/改�
   expect(menuText, '用户菜单必须列出三条主题命令、两种语言、修改密码与退出登录').toContain('跟随系统')
   expect(menuText).toContain('深色')
   expect(menuText).toContain('浅色')
-  expect(menuText, 'T439：登录后用户菜单必须补上「简体中文」语言入口').toContain('简体中文')
-  expect(menuText, 'T439：登录后用户菜单必须补上 English 语言入口').toContain('English')
-  expect(menuText, 'T439：用户菜单必须补上「修改密码」入口（menuCommands 已有 system:password 分发）').toContain('修改密码')
+  expect(menuText, '登录后用户菜单必须补上「简体中文」语言入口').toContain('简体中文')
+  expect(menuText, '登录后用户菜单必须补上 English 语言入口').toContain('English')
+  expect(menuText, '用户菜单必须补上「修改密码」入口（menuCommands 已有 system:password 分发）').toContain('修改密码')
   expect(menuText).toContain('退出登录')
   expect(th.afterMenuSystem?.mode, '菜单「跟随系统」必须把 data-theme-mode 设为 system').toBe('system')
   expect(th.afterMenuSystem?.stored).toBe('system')
@@ -652,7 +652,7 @@ test('shell: 侧栏 11 项逐个点击导航 + 主题/折叠/刷新/语言/改�
   expect(rf.statusDotCount ?? 0, '刷新后侧栏状态点仍必须渲染').toBeGreaterThan(0)
   expect(rf.disabledAfter, '刷新完成后按钮必须恢复可用').toBe(false)
 
-  // (d) T439：登录后的用户菜单补齐语言切换（locale:zh-CN / locale:en-US）。切 English 必须让壳层文案立即变英文
+  // (d) 登录后的用户菜单补齐语言切换（locale:zh-CN / locale:en-US）。切 English 必须让壳层文案立即变英文
   // 并写 localStorage / <html lang>；再切回简体中文恢复。用结构选择器打开菜单，因为按钮 aria 本身会随语言变。
   const dropdownBtn = page.locator('.app-sidebar .sidebar-footer .el-dropdown button').first()
   const readShellLocale = async (): Promise<Record<string, unknown>> => ({
@@ -696,7 +696,7 @@ test('shell: 侧栏 11 项逐个点击导航 + 主题/折叠/刷新/语言/改�
   expect(zhNav[0], '切回中文后侧栏首项应是「概览」').toBe('概览')
   expect(ml.afterZh?.userMenuAria).toBe('用户菜单')
 
-  // (e) T439：菜单「修改密码」（system:password）必须跳到 /system#system-password 并且**真的看得到改密卡片**。
+  // (e) 菜单「修改密码」（system:password）必须跳到 /system#system-password 并且**真的看得到改密卡片**。
   // card 在系统页 <details> 高级区里；若只改 hash 不展开，用户会以为点了没反应。只看不填、不发 POST。
   await dropdownBtn.click()
   await page.waitForTimeout(300)
@@ -746,7 +746,7 @@ test('shell: 侧栏 11 项逐个点击导航 + 主题/折叠/刷新/语言/改�
 })
 
 // ---------------------------------------------------------------------------
-// 4b. 移动端抽屉（T440）：此前所有真 daemon 审计都在 1440 桌面视口，<768 的头部「打开导航」按钮、
+// 4b. 移动端抽屉：此前所有真 daemon 审计都在 1440 桌面视口，<768 的头部「打开导航」按钮、
 //     抽屉、遮罩、Escape、导航后自动收起在真浏览器里从未被点过（acceptance 手机用例只验布局/触控尺寸）。
 // ---------------------------------------------------------------------------
 test('mobile-drawer: 390×844 抽屉打开/关闭 + footer 三按钮真实点击 + 导航后自动收起（只读）', async ({ browser }) => {
@@ -797,7 +797,7 @@ test('mobile-drawer: 390×844 抽屉打开/关闭 + footer 三按钮真实点击
       .locator('.app-sidebar .sidebar-footer button')
       .evaluateAll((nodes) => nodes.filter((node) => { const rect = node.getBoundingClientRect(); return rect.width > 0 && rect.height > 0 }).length)
       .catch(() => 0)
-    // T440：不仅要有尺寸——抽屉底部三个按钮必须真的落在 390×844 视口里。v2.css 的 height:100vh 叠在
+    // 不仅要有尺寸——抽屉底部三个按钮必须真的落在 390×844 视口里。v2.css 的 height:100vh 叠在
     // main.css 移动抽屉 top:56px 上会把侧栏底边推到 y=900（屏外 56px），footer 按钮就点不到了。
     record.footerButtons = await page
       .locator('.app-sidebar .sidebar-footer button')
@@ -854,7 +854,7 @@ test('mobile-drawer: 390×844 抽屉打开/关闭 + footer 三按钮真实点击
       record.afterNavClick = await readDrawerState()
       record.formatHeading = (await page.locator('.app-main').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 200)
       await shot(page, 'mobile-drawer-after-nav')
-      // T441：T440 只验证了 footer 三按钮在视口里可见；本轮在移动抽屉打开态下真的逐个点击：
+      // 只验证了 footer 三按钮在视口里可见；本轮在移动抽屉打开态下真的逐个点击：
       // 主题（亮→暗→亮）、刷新（新发 GET /api/status 200）、用户菜单（切 English → Change password）。
       const afterNavState = record.afterNavClick as DrawerState
       if (afterNavState.menuButtonCount === 1) {
@@ -1146,7 +1146,7 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
   const record: Record<string, unknown> = {}
 
   // (a) /devices 预设 chip：点一个与当前不同的预设 → 出现草稿回执（不改角色、不提交）→ 放弃还原
-  // T432：旧审计固定点 5.1.2（当前就是它 → presetChanges=0，没有回执），且用 .preset .summary 旧结构；
+  // 旧审计固定点 5.1.2（当前就是它 → presetChanges=0，没有回执），且用 .preset .summary 旧结构；
   // 改为先读当前高亮预设、点另一个预设、硬断言选中/摘要/放弃；同时记录是否发出写请求。
   await goto(page, '/devices')
   const presetChips = page.locator('.preset .k-chips .k-chip')
@@ -1294,7 +1294,7 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
     const body = await response.json()
     return { available: body.available, rowsInDom: document.querySelectorAll('[data-testid="buffer-setting-row"]').length }
   })
-  // T433：只改草稿验证「保存缓冲设置 / 保存并重启引擎」按钮的出现与消失（不点保存，零写请求）
+  // 只改草稿验证「保存缓冲设置 / 保存并重启引擎」按钮的出现与消失（不点保存，零写请求）
   const bufferRows = fold.locator('[data-testid="buffer-setting-row"]')
   if ((await bufferRows.count()) > 0) {
     const firstRow = bufferRows.first()
@@ -1346,7 +1346,7 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
   await shot(page, 'overlay-aes67-buffers')
 
   // (f) /format 采样率/块大小 chip 只改草稿（不点「应用」，那是写操作）
-  // T432：旧选择器 `.app-content button` + hasText '48000' 命中 0 个——页面按 zh-CN 显示 "48,000"（带千分位），
+  // 旧选择器 `.app-content button` + hasText '48000' 命中 0 个——页面按 zh-CN 显示 "48,000"（带千分位），
   // 不是页面没有 chip；改为按 .k-chip 文本规律识别（rate 为千分位数字，block 带 帧/frames），并硬断言选中/待应用/还原。
   await goto(page, '/format')
   const formatChips = page.locator('.app-content .pick .chips .k-chip')
@@ -1410,7 +1410,7 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
   await shot(page, 'overlay-format-chips')
 
   // (g) /system/logs 过滤下拉（GET /api/system/logs）
-  // T433：切到 rt-host 必须真的重发日志请求；503（无 journalctl）必须把 daemon code 原文显示出来，200 时不能是空白。
+  // 切到 rt-host 必须真的重发日志请求；503（无 journalctl）必须把 daemon code 原文显示出来，200 时不能是空白。
   await goto(page, '/system/logs')
   const selects = page.locator('.app-content select')
   const logs: Record<string, unknown> = { selectCount: await selects.count() }
@@ -1424,7 +1424,7 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
       logs.logsCalls = api.filter((entry) => entry.path === '/api/system/logs').map((entry) => entry.status)
       logs.alertText = (await page.locator('.logs-v2 [role="alert"]').allInnerTexts().catch(() => [] as string[])).join(' | ').replace(/\s+/g, ' ').trim()
       logs.alertVisible = await page.locator('.logs-v2 [role="alert"]').first().isVisible().catch(() => false)
-      // T433：日志不可用走 role="status"（不是 alert）：503 时页面显示「日志不可用 — logs_unavailable · ...」
+      // 日志不可用走 role="status"（不是 alert）：503 时页面显示「日志不可用 — logs_unavailable · ...」
       logs.statusText = (await page.locator('.logs-v2 [role="status"]').allInnerTexts().catch(() => [] as string[])).join(' | ').replace(/\s+/g, ' ').trim()
       logs.statusVisible = await page.locator('.logs-v2 [role="status"]').first().isVisible().catch(() => false)
       logs.logLineCount = await page.locator('.logs-v2 .log-lines li').count()
@@ -1441,7 +1441,7 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
   expect(record.routing, '路由矩阵必须先渲染出格点').toMatchObject({ cellCount: expect.any(Number) })
   expect((record.routing as { cellCount: number }).cellCount, '路由矩阵格点数为 0 = 页面没数据').toBeGreaterThan(0)
   expect((record.routing as { menuVisible: boolean }).menuVisible, '格点右键必须弹出上下文菜单（点了没反应就是这里）').toBe(true)
-  // T436：点菜单里的「设置滤波器」后编辑器必须真的出现（不再只记录 filterEditorVisible / filterRowCount）。
+  // 点菜单里的「设置滤波器」后编辑器必须真的出现（不再只记录 filterEditorVisible / filterRowCount）。
   const routingOverlay = record.routing as { filterEditorVisible?: boolean; filterRowCount?: number }
   expect(routingOverlay.filterEditorVisible, '右键菜单点「设置滤波器」必须真的打开滤波编辑器（不能点了没反应）').toBe(true)
   expect(routingOverlay.filterRowCount ?? 0, '滤波编辑器必须渲染滤波开关行').toBeGreaterThan(0)
@@ -1450,7 +1450,7 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
   expect(restart.errorShown, '确认词错时必须显示 daemon 的确认词错误（不是静默）').toBeTruthy()
   expect(restart.wroteRestart, '确认词错时绝不能发出 POST /api/system/restart').toBe(false)
 
-  // T432：/devices 预设 chip 必须真的进入草稿态（旧审计固定点当前已选中的 5.1.2，看不到草稿回执）
+  // /devices 预设 chip 必须真的进入草稿态（旧审计固定点当前已选中的 5.1.2，看不到草稿回执）
   const devicesChipRecord = record.devices as {
     chipCount: number
     clicked?: string
@@ -1475,7 +1475,7 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
   expect(devicesChipRecord.summaryVisibleAfterDiscard, '点「放弃」后草稿摘要必须消失').toBe(false)
   expect(devicesChipRecord.writesAfterDiscard, '「放弃」只清草稿，绝不能发出写请求').toBe(0)
 
-  // T432：/format 的采样率/块大小 chip 必须真的能选（旧审计选择器按无千分位的 48000 查，命中 0 个 = 审计盲区）
+  // /format 的采样率/块大小 chip 必须真的能选（旧审计选择器按无千分位的 48000 查，命中 0 个 = 审计盲区）
   const formatRecord = record.format as {
     rateChipCount: number
     blockChipCount: number
@@ -1516,7 +1516,7 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
   }
   expect(formatRecord.writeCallsAfterRevert, '还原实际值只清草稿，绝不能发出写请求').toBe(0)
 
-  // T433：/plan 空态必须写明原因，禁用下载按钮要带 title；上传/打开历史是真可用按钮
+  // /plan 空态必须写明原因，禁用下载按钮要带 title；上传/打开历史是真可用按钮
   const planRecord = record.plan as {
     noPlanVisible: boolean
     noPlanText: string
@@ -1540,7 +1540,7 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
   expect(planRecord.openHistoryDisabled, '/plan「在新标签打开历史」必须可用').toBe(false)
   expect(planRecord.writeCalls, '/plan 只读巡检不能发出写请求').toBe(0)
 
-  // T433：/aes67 缓冲草稿按钮：无草稿时隐藏，切模式后出现且可点，切回后消失（不点保存、零写请求）
+  // /aes67 缓冲草稿按钮：无草稿时隐藏，切模式后出现且可点，切回后消失（不点保存、零写请求）
   const aes67Record = record.aes67 as {
     foldCount: number
     rowCount?: number
@@ -1571,7 +1571,7 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
   expect(aes67Record.bufferUnavailable?.available, 'process 目标下实时缓冲快照应为 available=false（审计按真实值走）').toBe(false)
   expect(aes67Record.bufferUnavailable?.rowsInDom, '不可用时也必须显示设置文件派生的两路缓冲行').toBe(2)
   const bufferDraft = aes67Record.bufferDraft ?? {}
-  expect(bufferDraft.saveVisible, '没有缓冲草稿时「保存缓冲设置」按钮不应出现（与 T49 契约一致）').toBe(false)
+  expect(bufferDraft.saveVisible, '没有缓冲草稿时「保存缓冲设置」按钮不应出现').toBe(false)
   expect(bufferDraft.dirtyBadgeVisible, '没有缓冲草稿时不应出现「未保存」badge').toBe(false)
   expect(bufferDraft.modeAfterClick, '切换缓冲模式 radio 后活动模式必须变化').not.toBe(bufferDraft.activeMode)
   expect(bufferDraft.saveVisibleAfterClick, '有缓冲草稿后「保存缓冲设置」必须出现').toBe(true)
@@ -1586,7 +1586,7 @@ test('overlays: 预设 chip / 矩阵右键菜单 / 滤波编辑器 / 历史 / �
   expect(bufferDraft.dirtyBadgeVisibleAfterRestore, '切回原模式后「未保存」badge 必须消失').toBe(false)
   expect(bufferDraft.writeCallsAfterRestore, '切回原模式只清草稿，绝不能发出写请求').toBe(0)
 
-  // T433：/logs 切到 rt-host 必须重发请求；503 时显示 daemon 的 code；200 时不能是空白
+  // /logs 切到 rt-host 必须重发请求；503 时显示 daemon 的 code；200 时不能是空白
   const logsRecord = record.logs as {
     selectCount: number
     optionValues?: string[]
@@ -1663,7 +1663,7 @@ test('drafts: 通道属性数值输入 + 设备角色下拉 + 矩阵格点点选
     }
   }
   // 逐喇叭测试：VM 未开 KHAEN_SPEAKER_TEST，按钮必须禁用并给出 daemon 原文原因
-  // T436：这是 /attrs 唯一发声入口——能力门禁必须预先禁用「全部依次测」与每行「播放」，
+  // 这是 /attrs 唯一发声入口——能力门禁必须预先禁用「全部依次测」与每行「播放」，
   // 并把 daemon 原文原因显示出来；全程不点任何测试音按钮。
   const speakerCard = page.locator('.speaker-test').first()
   const speakerStatus = speakerCard.locator('[role="status"]').first()
@@ -1744,7 +1744,7 @@ test('drafts: 通道属性数值输入 + 设备角色下拉 + 矩阵格点点选
     }
     // 无草稿时工具条「应用」「还原实际」必须禁用（有接线也不许凭空可点）。
     // 草稿路径由下面右键滤波编辑器真正走一遍：旧注释写「本 VM /api/routing 0 条接线、无法造草稿」
-    // 是 2026-12-14 旧 VM 的状态；现在本地临时栈实测有 4 条接线，必须把这条路径跑起来（T431）。
+    // 那是 2026-12-14 旧 VM 的状态；现在本地临时栈实测有 4 条接线，必须把这条路径跑起来。
     routing.applyWithNoDraft = await toolbarApply.isDisabled().catch(() => null)
     routing.revertWithNoDraft = await toolbarRevert.isDisabled().catch(() => null)
   }
@@ -1857,7 +1857,7 @@ test('drafts: 通道属性数值输入 + 设备角色下拉 + 矩阵格点点选
 // 7. 校准四步：步骤导航 / 对比重读 / 测量（fake 后端，允许）
 // ---------------------------------------------------------------------------
 test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + 测量 job + 对比重读（仅本地临时栈）', async ({ browser }) => {
-  // T448 起该用例继续追加「最大提升本地错误重置」交互与截图；原 180 s 余量不足，放宽到 420 s（Windows 本地修复后实测 4.3 m，CI 约 1.1–1.3 m）。
+  // 该用例继续追加「最大提升本地错误重置」交互与截图；原 180 s 余量不足，放宽到 420 s（修复后实测 4.3 m，CI 约 1.1–1.3 m）。
   test.setTimeout(420_000)
   const page = await newLoggedInPage(browser)
   const api = watchApi(page)
@@ -1882,7 +1882,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   }
   record.steps = steps
 
-  // T437：第 2 步目标曲线 —— 不再只点导航。真实 daemon + 真浏览器下走：
+  // 第 2 步目标曲线 —— 不再只点导航。真实 daemon + 真浏览器下走：
   // 键盘改圆点 → 超上限被 daemon 原样拒绝（E_TARGET_CURVE_INVALID，不静默降级）→ 重置平直 →
   // 保存（POST 201）→ 独立 GET 回读 points/name/id 一致 → 再编辑保存新版本（PUT 200 新 id，旧 id 写 superseded_by）→
   // 新建曲线清草稿 → 「读取」当前版本回读。只写本地临时栈的 project=default 目标曲线，不发声。
@@ -2126,7 +2126,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   }
   record.curve = curve
 
-  // T437：第 3 步求解 —— 不再只点导航。用刚保存的当前目标曲线真的点一次「求解」：
+  // 第 3 步求解 —— 不再只点导航。用刚保存的当前目标曲线真的点一次「求解」：
   // 断言 POST /api/calibration/jobs（kind=calibration_solve、group_curves 指向该曲线 id、CSRF、202）、
   // 页面出现 job 面板并轮询到终态。本轮此前**没有完成有效测量**（测量 job 放在最后），所以 daemon 必然
   // 以 E_SOLVE_MEASUREMENT 失败（页面原样显示，不伪造方案/摘要）；求解成功/应用路径由 acceptance/calibration-v3/真机覆盖。
@@ -2215,7 +2215,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   }
   record.solve = solve
 
-  // 第 4 步：T437 的交互结束后先点回第 4 步；随后对比「重新读取」必须真的再发 GET /api/calibration/compare（T435 硬断言）
+  // 第 4 步：目标曲线的交互结束后先点回第 4 步；随后对比「重新读取」必须真的再发 GET /api/calibration/compare（硬断言）
   const step4Button = page.locator('.c3-step[data-step="4"]').first()
   if ((await step4Button.count()) > 0) {
     await step4Button.click()
@@ -2252,7 +2252,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
       await audible.check()
       await page.waitForTimeout(300)
       measure.startDisabledAfterAuth = await start.isDisabled()
-      // T435：默认闭环，通道为空时开始按钮必须仍禁用（不能发注定 400 的请求）；从后台 /groups
+      // 默认闭环，通道为空时开始按钮必须仍禁用（不能发注定 400 的请求）；从后台 /groups
       // 派生通道填入后必须可点，并真的点到出现后端 job —— 不再因为通道空而整段跳过。
       const groupChannels = await page.evaluate(async () => {
         const response = await fetch('/api/calibration/groups', { credentials: 'include' })
@@ -2295,7 +2295,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     record.measure = measure
   }
 
-  // T442：第 2 步「删除选中曲线」不再只验禁用/启用 —— 把新版本真的删掉。PUT 新版本后旧版本记录里
+  // 第 2 步「删除选中曲线」不再只验禁用/启用 —— 把新版本真的删掉。PUT 新版本后旧版本记录里
   // superseded_by 指向当前版本；后端把这种前向指针当引用，DELETE 当前版本会 409 E_TARGET_CURVE_IN_USE，
   // 而默认列表只列当前版本，界面上看不到也删不掉旧版本 → 用户永远删不掉更新过的目标曲线。
   // 期望：删当前版本 204，旧版本被提升回「当前」（superseded_by 清空）；再读取并删掉旧版本 204，列表清空。
@@ -2410,7 +2410,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   }
   record.targetDelete = targetDelete
 
-  // T443：删除被 base_id 引用的目标曲线 —— 真 daemon 的 409 端到端 UI 反馈。
+  // 删除被 base_id 引用的目标曲线 —— 真 daemon 的 409 端到端 UI 反馈。
   // 原缺陷：E_TARGET_CURVE_IN_USE 归到通用 conflict，toast/内联主句说「当前状态不允许该操作（可能已应用/已回滚…）」，
   // 与「被别的曲线当作 base_id」无关。修复后主句说明「仍被引用」，mono 原文行仍保留 daemon code/message。
   // 前置条件：当前 WebUI 没有「派生曲线」入口，无法从按钮造出 base_id 引用；fixture 用同一登录会话的 API 建两条
@@ -2528,12 +2528,12 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   record.baseIdConflict = baseIdConflict
 
 
-  // T444：被取代旧版本可见性。产品改动：第 2 步「已保存曲线」新增「显示被取代版本」开关（GET include_superseded=true）。
-  // 原缺口：默认列表只显示当前版本，UI 没有入口查看/清理旧版（T442/T443 均记为盲区）。
+  // 被取代旧版本可见性。产品改动：第 2 步「已保存曲线」新增「显示被取代版本」开关（GET include_superseded=true）。
+  // 原缺口：默认列表只显示当前版本，UI 没有入口查看/清理旧版（均记为盲区）。
   // 历史链 fixture（本地临时栈 project=default）用同一登录会话 API 建 v1 → PUT v2 → PUT v3；
   // 之后全程 UI：重载第 2 步默认 1 行 → 勾选开关（GET 带 include_superseded=true）3 行 → 读取中间版本 v2 →
   // 删除仍有前驱 v1 指向的 v2 → 409 不删数据 → 依次用 UI 删 v1（最旧，204）、v2（不再有前驱，204）、v3（当前，204）→ 空。
-  // 不声称 UI 能创建版本链（PUT 新版本由 T437 覆盖；本轮验证历史可见性与清理/409 反馈）。
+  // 不声称 UI 能创建版本链（PUT 新版本由目标曲线用例覆盖；本轮验证历史可见性与清理/409 反馈）。
   const supersededHistory: Record<string, unknown> = {}
   const historyIds = { v1: '', v2: '', v3: '' }
   const historyFixture: Record<string, unknown> = { csrfPresent: calibCsrf.length > 0 }
@@ -2673,11 +2673,11 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   }
   record.supersededHistory = supersededHistory
 
-  // T445：读取被取代旧版本后保存 —— 不能显示成普通「保存」后悄悄另建一条曲线。
+  // 读取被取代旧版本后保存 —— 不能显示成普通「保存」后悄悄另建一条曲线。
   // 预期产品行为：选中已被取代的旧版本时保存按钮改「另存为新曲线」并显示明确提示；
   // 点击后页面发 POST /api/calibration/target-curves（201，带 CSRF）新建一条当前曲线，
   // 不 PUT 旧版本/当前版本、不恢复版本链；旧版链 v1(superseded_by=v2)→v2 保持不变。
-  // fixture 用同一登录会话 API 建新链（旧名 T445 draft source → PUT 生成 T445 draft current）；
+  // fixture 用同一登录会话 API 建新链（旧名 draft source → PUT 生成 draft current）；
   // 全程 UI 读取旧版、改名、点保存；清理走 API。
   const supersededSave: Record<string, unknown> = {}
   const branchIds = { old: '', current: '', copy: '' }
@@ -2775,7 +2775,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
         currentGet: await getCurve(branchIds.current),
         copyGet: await getCurve(branchIds.copy)
       }
-      // T446：同组出现两条当前版本后，第 3 步的求解曲线选择必须跟随"刚保存的当前曲线"（新副本），
+      // 同组出现两条当前版本后，第 3 步的求解曲线选择必须跟随"刚保存的当前曲线"（新副本），
       // 不能停留在保存前自动补上的旧当前版本；下拉必须同时列出两条当前版本且绝不包含被取代旧版。
       // 切换下拉只是本地选择（不发写请求）；只有用户明确选择后才让求解按钮可用。
       const multiCurrent: Record<string, unknown> = {}
@@ -2805,7 +2805,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
           buttonDisabled: await solveBtn.isDisabled().catch(() => null),
           warningVisible: await warning.isVisible().catch(() => false)
         }
-        // T447：用户显式选了另一条当前曲线后，去第 4 步看对比再回第 3 步；选择必须保持原样，
+        // 用户显式选了另一条当前曲线后，去第 4 步看对比再回第 3 步；选择必须保持原样，
         // 不得因第 2 步仍选着当前草案就被 setStep(3|4) 的 sync 重置回草案。
         const step4T447 = page.locator('.c3-step[data-step="4"]').first()
         if ((await step4T447.count()) > 0) {
@@ -2840,7 +2840,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
       }
       supersededSave.multiCurrentSolve = multiCurrent
 
-      // T446：T444/T445 新控件在 390×844 英文界面下可用且不横向溢出（默认 2 行当前 → 勾选 3 行含旧版 → 读旧版）。
+      // 新控件在 390×844 英文界面下可用且不横向溢出（默认 2 行当前 → 勾选 3 行含旧版 → 读旧版）。
       const mobileEnglish: Record<string, unknown> = {}
       const mobile = await newLoggedInPage(browser, { width: 390, height: 844 })
       const mobileErrors = watchErrors(mobile)
@@ -2937,7 +2937,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   }
   record.supersededSave = supersededSave
 
-    // T448：最大提升「本地校验错误」在新建/读取替换草稿后必须消失。
+    // 最大提升「本地校验错误」在新建/读取替换草稿后必须消失。
     // 缺陷路径：输入 25 → 点保存被本地校验拦住（curveLocalError 显示）→ 点新建（模型回默认 6.00）
     // 或读另一条合法曲线（模型回 12.00）：maxBoost 文本已恢复合法、inline 错误已消失，但 curveLocalError 仍残留旧提示。
     const curveDraftReset: Record<string, unknown> = {}
@@ -3031,7 +3031,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     }
     record.curveDraftReset = curveDraftReset
 
-    // T450：第 3 步求解创建失败时，页面必须显示 daemon 的原始 code+message（不能只剩一句主句）。
+    // 第 3 步求解创建失败时，页面必须显示 daemon 的原始 code+message（不能只剩一句主句）。
     // 失败响应用一次性 page.route 注入 409 switch_busy（POST 仍由真实页面带 CSRF 发出；真实 daemon 契约已由上面求解 job 验证）；
     // 随后换一条曲线，旧错误必须立即消失、不能粘在新草稿上，也不能产生额外 POST。
     const solveFeedback: Record<string, unknown> = {}
@@ -3125,7 +3125,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     }
     record.solveFeedback = solveFeedback
 
-    // T452：第 1 步测量的服务端失败同样只能显示一份统一错误块（主句 + 原始 code·message），
+    // 第 1 步测量的服务端失败同样只能显示一份统一错误块（主句 + 原始 code·message），
     // 不能既写 localMeasureError 又保留 jobError；改草稿后旧请求错误必须消失；再次开始测量必须清旧错。
     const measureFeedback: Record<string, unknown> = {}
     if (calibCsrf.length > 0) {
@@ -3229,7 +3229,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(missing, '四步都必须能点开').toEqual([])
   const shortPanel = steps.filter((entry) => (entry.textLength as number) < 100)
   expect(shortPanel, '每步点开后必须有正文内容').toEqual([])
-  // T435：对比「重新读取」与第 1 步「开始测量」不再只记录 —— 必须真的发请求并走到底。
+  // 对比「重新读取」与第 1 步「开始测量」不再只记录 —— 必须真的发请求并走到底。
   const compare = record.compare as { buttonCount?: number; disabled?: boolean | null; calls?: number[]; panelText?: string }
   expect(compare.buttonCount, '第 4 步必须有「重新读取对比」按钮').toBe(1)
   expect(compare.disabled, '「重新读取对比」按钮必须可用').toBe(false)
@@ -3268,7 +3268,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
     expect(call.csrf, '测量写请求必须带 X-KHAEN-CSRF').toBe(true)
   }
 
-  // T437：第 2 步目标曲线硬断言（用户手画 → daemon 拒绝非法 → 保存回读 → 新版本不覆盖旧版本 → 新建/读取）
+  // 第 2 步目标曲线硬断言（用户手画 → daemon 拒绝非法 → 保存回读 → 新版本不覆盖旧版本 → 新建/读取）
   const curveRec = (record.curve ?? {}) as Record<string, any>
   const inv = curveRec.invalid ?? {}
   expect(curveRec.handleCount, '第 2 步画板必须有 17 个可键盘/指针操作的目标曲线圆点').toBe(17)
@@ -3348,7 +3348,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(loaded.handleCount, '读取后画板仍渲染 17 个圆点').toBe(17)
   expect((loaded.nonZeroHandleValues ?? []).length, '读取后画板必须恢复非零用户点（不能读回成平直）').toBeGreaterThan(0)
 
-  // T437：第 3 步求解硬断言（真发 POST → 202 + CSRF → job 面板 → 终态 E_SOLVE_MEASUREMENT 原文）
+  // 第 3 步求解硬断言（真发 POST → 202 + CSRF → job 面板 → 终态 E_SOLVE_MEASUREMENT 原文）
   const solveRec = (record.solve ?? {}) as Record<string, any>
   expect(solveRec.panelVisible, '第 3 步求解面板必须可见').toBe(true)
   expect(String(solveRec.group ?? ''), '求解组必须由后端派生（非空）').not.toBe('')
@@ -3371,7 +3371,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   const solveCalls = (solveRec.calls ?? []) as Array<{ method: string; path: string; status: number; csrf: boolean }>
   expect(solveCalls.some((call) => call.method === 'POST' && call.path === '/api/calibration/jobs' && call.status === 202 && call.csrf === true), '求解写请求必须带 CSRF、非 401/403 且 202').toBe(true)
 
-  // T442：第 2 步删除当前版本 + 旧版本被提升 + 再删旧版本至空列表。
+  // 第 2 步删除当前版本 + 旧版本被提升 + 再删旧版本至空列表。
   // 旧版本记录里的 superseded_by 指向当前版本；后端若把它当作删除阻碍，DELETE 当前版本会 409 E_TARGET_CURVE_IN_USE，
   // 但默认列表又不展示被取代的旧版本，用户永远无法从界面删除更新过的目标曲线。期望删除当前版本时把旧版本提升回当前。
   const targetDeleteRec = (record.targetDelete ?? {}) as Record<string, any>
@@ -3392,7 +3392,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(delFirst.requestPath, 'DELETE 路径必须指向当前版本 id').toBe('/api/calibration/target-curves/' + v2Resp.id)
   expect(String(delFirst.requestQuery ?? ''), 'DELETE 必须带 project=default').toContain('project=default')
   expect(delFirst.csrf, '删除写请求必须带 X-KHAEN-CSRF').toBe(true)
-  expect(delFirst.status, 'T442：删除有旧版本的目标曲线当前版本必须 204 并提升旧版本，不能 409 E_TARGET_CURVE_IN_USE 把界面卡死').toBe(204)
+  expect(delFirst.status, '删除有旧版本的目标曲线当前版本必须 204 并提升旧版本，不能 409 E_TARGET_CURVE_IN_USE 把界面卡死').toBe(204)
   expect(delFirst.responseErrorCode, '删除当前版本不得返回错误码').toBeNull()
   expect(delFirst.calls, '删除当前版本必须恰好发出一次带 CSRF 的 DELETE 并 204').toEqual([{ method: 'DELETE', path: '/api/calibration/target-curves/' + v2Resp.id, status: 204, csrf: true }])
   expect(delFirst.rows, '删除当前版本后旧版本必须提升为当前：列表仍有 1 行（不能空了或保留已删版本）').toBe(1)
@@ -3437,7 +3437,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(delSecond.oldGet?.status, '被删的旧版本必须 404').toBe(404)
   expect(delSecond.v2Get?.status, '已删的当前版本必须仍为 404').toBe(404)
 
-  // T443：base_id 引用 409 的 UI 反馈（具体主句 + 原文保留 + 不删数据 + 清理）
+  // base_id 引用 409 的 UI 反馈（具体主句 + 原文保留 + 不删数据 + 清理）
   const conflictRec = (record.baseIdConflict ?? {}) as Record<string, any>
   const conflictFixture = conflictRec.fixture ?? {}
   expect(conflictFixture.csrfPresent, 'fixture 必须能从同一登录会话拿到 CSRF').toBe(true)
@@ -3461,10 +3461,10 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(String(conflictAttempt.responseMessage ?? ''), 'daemon 原文必须说明被其他曲线引用').toMatch(/referenced by 1 other curve\(\)?/i)
   expect(conflictAttempt.referencedBy, 'details.referenced_by 必须只列 derived 引用者').toEqual([conflictFixture.derivedId])
   expect(conflictAttempt.calls, '点删除必须恰好发出一次带 CSRF 的 DELETE 并 409').toEqual([{ method: 'DELETE', path: '/api/calibration/target-curves/' + conflictFixture.baseId, status: 409, csrf: true }])
-  expect(String(conflictAttempt.toastText ?? ''), 'T443：toast 主句必须直接说明这条目标曲线仍被引用').toContain('仍被引用')
-  expect(String(conflictAttempt.toastText ?? ''), 'T443：toast 不得再显示不适用于 base_id 引用的通用「当前状态不允许该操作」').not.toContain('当前状态不允许该操作')
-  expect(String(conflictAttempt.errorMain ?? ''), 'T443：内联 .c3-error 主句必须说明仍被引用').toContain('仍被引用')
-  expect(String(conflictAttempt.errorMain ?? ''), 'T443：内联主句不得是通用冲突文案').not.toContain('当前状态不允许该操作')
+  expect(String(conflictAttempt.toastText ?? ''), 'toast 主句必须直接说明这条目标曲线仍被引用').toContain('仍被引用')
+  expect(String(conflictAttempt.toastText ?? ''), 'toast 不得再显示不适用于 base_id 引用的通用「当前状态不允许该操作」').not.toContain('当前状态不允许该操作')
+  expect(String(conflictAttempt.errorMain ?? ''), '内联 .c3-error 主句必须说明仍被引用').toContain('仍被引用')
+  expect(String(conflictAttempt.errorMain ?? ''), '内联主句不得是通用冲突文案').not.toContain('当前状态不允许该操作')
   expect(String(conflictAttempt.errorOriginal ?? ''), '原文行必须保留 daemon code E_TARGET_CURVE_IN_USE').toContain('E_TARGET_CURVE_IN_USE')
   expect(String(conflictAttempt.errorOriginal ?? ''), '原文行必须保留 daemon message（referenced by…）').toMatch(/referenced by 1 other curve/i)
   expect(conflictAttempt.errorVisible, '409 必须显示 .c3-error 错误块（不能静默失败）').toBe(true)
@@ -3487,20 +3487,20 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(conflictAfterCleanup.rows, '清理后重载第 2 步必须 0 行').toBe(0)
   expect(String(conflictAfterCleanup.curvesText ?? ''), '清理后重载第 2 步必须显示空列表提示').toContain('该工程还没有目标曲线。')
 
-  // T444：被取代旧版本可见性 + 历史版本清理/前向指针 409 硬断言。
+  // 被取代旧版本可见性 + 历史版本清理/前向指针 409 硬断言。
   const historyRec = (record.supersededHistory ?? {}) as Record<string, any>
   const histFixture = historyRec.fixture ?? {}
-  expect(histFixture.csrfPresent, 'T444 fixture 必须能从同一登录会话拿到 CSRF').toBe(true)
-  expect(histFixture.v1Status, 'T444 fixture v1 POST 必须 201').toBe(201)
-  expect(histFixture.v1Id, 'T444 fixture v1 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
-  expect(histFixture.v2Status, 'T444 fixture PUT v2 必须 200').toBe(200)
-  expect(histFixture.v2Id, 'T444 fixture v2 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
-  expect(histFixture.v2Id, 'T444 fixture v2 id 不能等于 v1').not.toBe(histFixture.v1Id)
-  expect(histFixture.v2SupersededFrom, 'T444 fixture PUT v2 回执 superseded_from 必须为 v1').toBe(histFixture.v1Id)
-  expect(histFixture.v3Status, 'T444 fixture PUT v3 必须 200').toBe(200)
-  expect(histFixture.v3Id, 'T444 fixture v3 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
-  expect(histFixture.v3Id, 'T444 fixture v3 id 不能等于 v2').not.toBe(histFixture.v2Id)
-  expect(histFixture.v3SupersededFrom, 'T444 fixture PUT v3 回执 superseded_from 必须为 v2').toBe(histFixture.v2Id)
+  expect(histFixture.csrfPresent, 'fixture 必须能从同一登录会话拿到 CSRF').toBe(true)
+  expect(histFixture.v1Status, 'fixture v1 POST 必须 201').toBe(201)
+  expect(histFixture.v1Id, 'fixture v1 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
+  expect(histFixture.v2Status, 'fixture PUT v2 必须 200').toBe(200)
+  expect(histFixture.v2Id, 'fixture v2 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
+  expect(histFixture.v2Id, 'fixture v2 id 不能等于 v1').not.toBe(histFixture.v1Id)
+  expect(histFixture.v2SupersededFrom, 'fixture PUT v2 回执 superseded_from 必须为 v1').toBe(histFixture.v1Id)
+  expect(histFixture.v3Status, 'fixture PUT v3 必须 200').toBe(200)
+  expect(histFixture.v3Id, 'fixture v3 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
+  expect(histFixture.v3Id, 'fixture v3 id 不能等于 v2').not.toBe(histFixture.v2Id)
+  expect(histFixture.v3SupersededFrom, 'fixture PUT v3 回执 superseded_from 必须为 v2').toBe(histFixture.v2Id)
   const histBefore = historyRec.beforeToggle ?? {}
   expect(histBefore.toggleCount, '第 2 步曲线列表必须有「显示被取代版本」开关').toBe(1)
   expect(histBefore.toggleLabel, '开关文案必须是「显示被取代版本」').toBe('显示被取代版本')
@@ -3604,63 +3604,63 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(histDelTip.readbackVisible, '删空后回读区必须隐藏').toBe(false)
   expect(histDelTip.deleteDisabled, '删空后删除按钮必须禁用').toBe(true)
 
-  // T445：读取被取代旧版后保存 —— 专用按钮/提示 + POST 新建（不是 PUT）硬断言。
+  // 读取被取代旧版后保存 —— 专用按钮/提示 + POST 新建（不是 PUT）硬断言。
   const saveRec = (record.supersededSave ?? {}) as Record<string, any>
   const saveFix = saveRec.fixture ?? {}
-  expect(saveFix.csrfPresent, 'T445 fixture 必须能从同一登录会话拿到 CSRF').toBe(true)
-  expect(saveFix.oldStatus, 'T445 fixture 旧版 POST 必须 201').toBe(201)
-  expect(saveFix.oldId, 'T445 fixture 旧版 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
-  expect(saveFix.currentStatus, 'T445 fixture PUT 当前版本必须 200').toBe(200)
-  expect(saveFix.currentId, 'T445 fixture 当前版本 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
-  expect(saveFix.currentId, 'T445 fixture 当前版本 id 不能等于旧版').not.toBe(saveFix.oldId)
-  expect(saveFix.currentSupersededFrom, 'T445 fixture 当前版本 superseded_from 必须为旧版').toBe(saveFix.oldId)
+  expect(saveFix.csrfPresent, 'fixture 必须能从同一登录会话拿到 CSRF').toBe(true)
+  expect(saveFix.oldStatus, 'fixture 旧版 POST 必须 201').toBe(201)
+  expect(saveFix.oldId, 'fixture 旧版 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
+  expect(saveFix.currentStatus, 'fixture PUT 当前版本必须 200').toBe(200)
+  expect(saveFix.currentId, 'fixture 当前版本 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
+  expect(saveFix.currentId, 'fixture 当前版本 id 不能等于旧版').not.toBe(saveFix.oldId)
+  expect(saveFix.currentSupersededFrom, 'fixture 当前版本 superseded_from 必须为旧版').toBe(saveFix.oldId)
   const saveBefore = saveRec.before ?? {}
   expect(String(saveBefore.beforeSelectSaveLabel ?? ''), '未读取旧版前保存按钮仍应是普通「保存」').toBe('保存')
   expect(saveBefore.beforeSelectNoticeVisible, '未读取旧版前不应显示旧版提示').toBe(false)
   expect(String(saveBefore.readbackText ?? ''), '读取旧版后回读区必须显示旧版完整 id').toContain(saveFix.oldId)
   expect(String(saveBefore.nameValue ?? ''), '读取旧版后名称输入必须回填旧版名称').toBe('T445 draft source')
-  expect(String(saveBefore.saveLabel ?? ''), 'T445：读取已被取代旧版后保存按钮必须改为「另存为新曲线」').toContain('另存为新曲线')
-  expect(saveBefore.noticeVisible, 'T445：读取已被取代旧版后必须显示明确提示（不能静默当普通保存）').toBe(true)
+  expect(String(saveBefore.saveLabel ?? ''), '读取已被取代旧版后保存按钮必须改为「另存为新曲线」').toContain('另存为新曲线')
+  expect(saveBefore.noticeVisible, '读取已被取代旧版后必须显示明确提示（不能静默当普通保存）').toBe(true)
   expect(String(saveBefore.noticeText ?? ''), '提示必须说明正在查看旧版本、保存会创建新当前曲线且不修改当前版本/不恢复链').toMatch(/已被取代的旧版本[\s\S]*创建一条新的当前曲线[\s\S]*不会修改当前版本[\s\S]*不会恢复版本链/)
   const saveAttempt = saveRec.attempt ?? {}
-  expect(saveAttempt.requestMethod, 'T445：读取旧版后点保存必须发 POST（新建），不能发 PUT').toBe('POST')
-  expect(saveAttempt.requestPath, 'T445：保存必须 POST 到 /api/calibration/target-curves').toBe('/api/calibration/target-curves')
-  expect(String(saveAttempt.requestQuery ?? ''), 'T445：保存 POST 不应把旧版 id 塞进 query').toBe('')
-  expect(saveAttempt.csrf, 'T445：保存 POST 必须带 X-KHAEN-CSRF').toBe(true)
-  expect(saveAttempt.status, 'T445：保存唯一新当前曲线必须 201').toBe(201)
-  expect(String(saveAttempt.requestName ?? ''), 'T445：改名必须进入 POST 请求体').toBe('T445 draft saved copy')
-  expect(saveAttempt.requestProject, 'T445：POST 请求必须带 project=default').toBe('default')
-  expect(saveAttempt.requestPoints, 'T445：POST 请求必须带原始 17 个点（读旧版不重采样/不丢点）').toBe(17)
-  expect(saveAttempt.responseId, 'T445：POST 回执必须给出新的 64 位 hex id').toMatch(/^[0-9a-f]{64}$/)
-  expect(saveAttempt.responseId, 'T445：新曲线 id 不能等于旧版 id').not.toBe(saveFix.oldId)
-  expect(saveAttempt.responseId, 'T445：新曲线 id 不能等于原当前版本 id').not.toBe(saveFix.currentId)
-  expect(saveAttempt.responseName, 'T445：回执 name 必须为改名后的新名字').toBe('T445 draft saved copy')
-  expect(saveAttempt.responseSupersededBy, 'T445：新曲线自身 superseded_by 必须为 null（是一条新的当前曲线）').toBeNull()
-  expect(saveAttempt.calls, 'T445：点保存只能发出一次带 CSRF 的 POST 201；不得 PUT/PATCH').toEqual([{ method: 'POST', path: '/api/calibration/target-curves', status: 201, csrf: true }])
-  expect(String(saveAttempt.toastText ?? ''), 'T445：保存成功提示应显示新曲线 id/17 点').toMatch(/已保存曲线[\s\S]*17/)
-  expect(saveAttempt.noticeVisible, 'T445：保存为新当前曲线后旧版提示必须消失').toBe(false)
-  expect(String(saveAttempt.saveLabel ?? ''), 'T445：保存后选中的是新当前版本，按钮应变为「保存新版本」').toContain('保存新版本')
-  expect(String(saveAttempt.readbackText ?? ''), 'T445：保存后回读区必须显示新曲线 id').toContain(String(saveAttempt.responseId ?? ''))
-  expect(saveAttempt.rows, 'T445：保存后（开关仍勾选）列表应为 3 行：旧版 v1、原当前 v2、新当前副本').toBe(3)
-  expect((saveAttempt.rowTexts ?? []).join(' '), 'T445：列表中旧版 v1 必须仍在且仍标「已被取代」').toMatch(/T445 draft source[\s\S]*已被取代/)
-  expect((saveAttempt.rowTexts ?? []).join(' '), 'T445：原当前 v2 必须仍在且仍为「当前版本」').toMatch(/T445 draft current[\s\S]*当前版本/)
-  expect((saveAttempt.rowTexts ?? []).join(' '), 'T445：新副本必须出现在列表且为「当前版本」').toMatch(/T445 draft saved copy[\s\S]*当前版本/)
-  expect(saveAttempt.allList?.total, 'T445：独立 include_superseded=true 列表必须 total=3').toBe(3)
-  expect(saveAttempt.allList?.ids, 'T445：含 superseded 列表必须同时含 v1、v2、新副本').toEqual(expect.arrayContaining([saveFix.oldId, saveFix.currentId, saveAttempt.responseId]))
-  expect(saveAttempt.defaultList?.total, 'T445：独立默认列表（不含旧版）必须 total=2（原当前 + 新当前副本）').toBe(2)
-  expect(saveAttempt.defaultList?.ids, 'T445：默认列表 id 必须为原当前 v2 + 新副本').toEqual(expect.arrayContaining([saveFix.currentId, saveAttempt.responseId]))
+  expect(saveAttempt.requestMethod, '读取旧版后点保存必须发 POST（新建），不能发 PUT').toBe('POST')
+  expect(saveAttempt.requestPath, '保存必须 POST 到 /api/calibration/target-curves').toBe('/api/calibration/target-curves')
+  expect(String(saveAttempt.requestQuery ?? ''), '保存 POST 不应把旧版 id 塞进 query').toBe('')
+  expect(saveAttempt.csrf, '保存 POST 必须带 X-KHAEN-CSRF').toBe(true)
+  expect(saveAttempt.status, '保存唯一新当前曲线必须 201').toBe(201)
+  expect(String(saveAttempt.requestName ?? ''), '改名必须进入 POST 请求体').toBe('T445 draft saved copy')
+  expect(saveAttempt.requestProject, 'POST 请求必须带 project=default').toBe('default')
+  expect(saveAttempt.requestPoints, 'POST 请求必须带原始 17 个点（读旧版不重采样/不丢点）').toBe(17)
+  expect(saveAttempt.responseId, 'POST 回执必须给出新的 64 位 hex id').toMatch(/^[0-9a-f]{64}$/)
+  expect(saveAttempt.responseId, '新曲线 id 不能等于旧版 id').not.toBe(saveFix.oldId)
+  expect(saveAttempt.responseId, '新曲线 id 不能等于原当前版本 id').not.toBe(saveFix.currentId)
+  expect(saveAttempt.responseName, '回执 name 必须为改名后的新名字').toBe('T445 draft saved copy')
+  expect(saveAttempt.responseSupersededBy, '新曲线自身 superseded_by 必须为 null（是一条新的当前曲线）').toBeNull()
+  expect(saveAttempt.calls, '点保存只能发出一次带 CSRF 的 POST 201；不得 PUT/PATCH').toEqual([{ method: 'POST', path: '/api/calibration/target-curves', status: 201, csrf: true }])
+  expect(String(saveAttempt.toastText ?? ''), '保存成功提示应显示新曲线 id/17 点').toMatch(/已保存曲线[\s\S]*17/)
+  expect(saveAttempt.noticeVisible, '保存为新当前曲线后旧版提示必须消失').toBe(false)
+  expect(String(saveAttempt.saveLabel ?? ''), '保存后选中的是新当前版本，按钮应变为「保存新版本」').toContain('保存新版本')
+  expect(String(saveAttempt.readbackText ?? ''), '保存后回读区必须显示新曲线 id').toContain(String(saveAttempt.responseId ?? ''))
+  expect(saveAttempt.rows, '保存后（开关仍勾选）列表应为 3 行：旧版 v1、原当前 v2、新当前副本').toBe(3)
+  expect((saveAttempt.rowTexts ?? []).join(' '), '列表中旧版 v1 必须仍在且仍标「已被取代」').toMatch(/T445 draft source[\s\S]*已被取代/)
+  expect((saveAttempt.rowTexts ?? []).join(' '), '原当前 v2 必须仍在且仍为「当前版本」').toMatch(/T445 draft current[\s\S]*当前版本/)
+  expect((saveAttempt.rowTexts ?? []).join(' '), '新副本必须出现在列表且为「当前版本」').toMatch(/T445 draft saved copy[\s\S]*当前版本/)
+  expect(saveAttempt.allList?.total, '独立 include_superseded=true 列表必须 total=3').toBe(3)
+  expect(saveAttempt.allList?.ids, '含 superseded 列表必须同时含 v1、v2、新副本').toEqual(expect.arrayContaining([saveFix.oldId, saveFix.currentId, saveAttempt.responseId]))
+  expect(saveAttempt.defaultList?.total, '独立默认列表（不含旧版）必须 total=2（原当前 + 新当前副本）').toBe(2)
+  expect(saveAttempt.defaultList?.ids, '默认列表 id 必须为原当前 v2 + 新副本').toEqual(expect.arrayContaining([saveFix.currentId, saveAttempt.responseId]))
   const saveAfter = saveRec.after ?? {}
-  expect(saveAfter.oldGet?.status, 'T445：保存后独立 GET 旧版 v1 必须仍 200（没被修改/删除）').toBe(200)
-  expect(saveAfter.oldGet?.name, 'T445：保存后旧版 v1 名称必须保持原值（没被 PUT 改名）').toBe('T445 draft source')
-  expect(saveAfter.oldGet?.superseded_by, 'T445：保存后旧版 v1 仍指向原当前 v2（版本链不恢复）').toBe(saveFix.currentId)
-  expect(saveAfter.currentGet?.status, 'T445：保存后独立 GET 原当前 v2 必须仍 200').toBe(200)
-  expect(saveAfter.currentGet?.name, 'T445：原当前 v2 名称必须保持「T445 draft current」（没被覆盖）').toBe('T445 draft current')
-  expect(saveAfter.currentGet?.superseded_by, 'T445：原当前 v2 仍为当前版本').toBeNull()
-  expect(saveAfter.copyGet?.status, 'T445：保存后独立 GET 新副本必须 200').toBe(200)
-  expect(saveAfter.copyGet?.name, 'T445：新副本 name 必须为改名后的值').toBe('T445 draft saved copy')
-  expect(saveAfter.copyGet?.superseded_by, 'T445：新副本 detail 的 superseded_by 必须为 null').toBeNull()
-  expect(saveAfter.copyGet?.base_id, 'T445：另存新曲线不得悄悄写 base_id 改动请求').toBeNull()
-  // T446：同组两条当前曲线时的第 3 步求解选择 + T444/T445 新控件英文/390×844 移动端。
+  expect(saveAfter.oldGet?.status, '保存后独立 GET 旧版 v1 必须仍 200（没被修改/删除）').toBe(200)
+  expect(saveAfter.oldGet?.name, '保存后旧版 v1 名称必须保持原值（没被 PUT 改名）').toBe('T445 draft source')
+  expect(saveAfter.oldGet?.superseded_by, '保存后旧版 v1 仍指向原当前 v2（版本链不恢复）').toBe(saveFix.currentId)
+  expect(saveAfter.currentGet?.status, '保存后独立 GET 原当前 v2 必须仍 200').toBe(200)
+  expect(saveAfter.currentGet?.name, '原当前 v2 名称必须保持「T445 draft current」（没被覆盖）').toBe('T445 draft current')
+  expect(saveAfter.currentGet?.superseded_by, '原当前 v2 仍为当前版本').toBeNull()
+  expect(saveAfter.copyGet?.status, '保存后独立 GET 新副本必须 200').toBe(200)
+  expect(saveAfter.copyGet?.name, '新副本 name 必须为改名后的值').toBe('T445 draft saved copy')
+  expect(saveAfter.copyGet?.superseded_by, '新副本 detail 的 superseded_by 必须为 null').toBeNull()
+  expect(saveAfter.copyGet?.base_id, '另存新曲线不得悄悄写 base_id 改动请求').toBeNull()
+  // 同组两条当前曲线时的第 3 步求解选择 + 新控件英文/390×844 移动端。
   const multiRec = (saveRec.multiCurrentSolve ?? {}) as Record<string, any>
   const multiOptions = (multiRec.options ?? []) as Array<{ value: string; text: string }>
   expect(multiOptions.length, '求解曲线下拉必须是一个占位 option + 两条当前版本').toBe(3)
@@ -3672,30 +3672,30 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(multiOptionTexts, '求解下拉文案必须含原当前版本名').toContain('T445 draft current')
   expect(multiOptionTexts, '求解下拉文案必须含另存的新副本名').toContain('T445 draft saved copy')
   expect(String(multiRec.group ?? ''), '求解组必须与第 2 步曲线组一致').toBe(curveRec.group)
-  expect(multiRec.initialValue, 'T446：保存新当前副本后第 3 步必须默认选中刚保存的新副本（不能停留在保存前自动补上的旧当前版本）').toBe(saveAttempt.responseId)
+  expect(multiRec.initialValue, '保存新当前副本后第 3 步必须默认选中刚保存的新副本（不能停留在保存前自动补上的旧当前版本）').toBe(saveAttempt.responseId)
   expect(multiRec.initialButtonDisabled, '默认已选中刚保存的当前曲线时求解按钮必须可用').toBe(false)
   expect(multiRec.initialWarningVisible, '已选中曲线时不应显示「先选择目标曲线」警告').toBe(false)
   const selOriginal = multiRec.afterSelectOriginal ?? {}
-  expect(selOriginal.value, 'T446：下拉显式切到原当前版本后选择值必须随之改变').toBe(saveFix.currentId)
+  expect(selOriginal.value, '下拉显式切到原当前版本后选择值必须随之改变').toBe(saveFix.currentId)
   expect(selOriginal.buttonDisabled, '选择原当前版本后求解按钮必须可用').toBe(false)
   expect(selOriginal.warningVisible, '选择原当前版本后不应显示未选警告').toBe(false)
-  // T447：第 3 步显式选原当前 → 去第 4 步看对比 → 回第 3 步，选择不得被重置成第 2 步的当前草案（新副本）。
+  // 第 3 步显式选原当前 → 去第 4 步看对比 → 回第 3 步，选择不得被重置成第 2 步的当前草案（新副本）。
   const rt447 = multiRec.afterStepRoundtrip ?? {}
-  expect(rt447.value, 'T447：第 3 步显式选原当前后，切到第 4 步再回第 3 步，求解选择必须仍是原当前（不得被重置回第 2 步当前草案）').toBe(saveFix.currentId)
-  expect(rt447.buttonDisabled, 'T447：往返后所选原当前仍是有效候选，求解按钮必须可用').toBe(false)
-  expect(rt447.warningVisible, 'T447：往返后已有有效选择，不应显示未选警告').toBe(false)
-  expect(rt447.panelVisible, 'T447：回到第 3 步后求解面板必须可见').toBe(true)
+  expect(rt447.value, '第 3 步显式选原当前后，切到第 4 步再回第 3 步，求解选择必须仍是原当前（不得被重置回第 2 步当前草案）').toBe(saveFix.currentId)
+  expect(rt447.buttonDisabled, '往返后所选原当前仍是有效候选，求解按钮必须可用').toBe(false)
+  expect(rt447.warningVisible, '往返后已有有效选择，不应显示未选警告').toBe(false)
+  expect(rt447.panelVisible, '回到第 3 步后求解面板必须可见').toBe(true)
   const rtOptions = (rt447.options ?? []) as Array<{ value: string; text: string }>
-  expect(rtOptions.length, 'T447：往返后求解下拉仍是占位 + 两条当前版本').toBe(3)
-  expect(rtOptions.map((option) => option.value), 'T447：往返后求解下拉仍含原当前与副本、不含旧版').toEqual(expect.arrayContaining([saveFix.currentId, saveAttempt.responseId]))
-  expect(rtOptions.some((option) => option.value === saveFix.oldId), 'T447：往返后下拉仍不得出现被取代旧版').toBe(false)
-  expect(rt447.writes, 'T447：步骤往返只允许读 compare，不得发任何写请求').toEqual([])
+  expect(rtOptions.length, '往返后求解下拉仍是占位 + 两条当前版本').toBe(3)
+  expect(rtOptions.map((option) => option.value), '往返后求解下拉仍含原当前与副本、不含旧版').toEqual(expect.arrayContaining([saveFix.currentId, saveAttempt.responseId]))
+  expect(rtOptions.some((option) => option.value === saveFix.oldId), '往返后下拉仍不得出现被取代旧版').toBe(false)
+  expect(rt447.writes, '步骤往返只允许读 compare，不得发任何写请求').toEqual([])
   const selCopy = multiRec.afterSelectCopy ?? {}
-  expect(selCopy.value, 'T446：再切回新副本后选择值必须为副本 id').toBe(saveAttempt.responseId)
+  expect(selCopy.value, '再切回新副本后选择值必须为副本 id').toBe(saveAttempt.responseId)
   expect(selCopy.buttonDisabled, '选择新副本后求解按钮必须可用').toBe(false)
   expect(selCopy.warningVisible, '选择新副本后不应显示未选警告').toBe(false)
-  expect(multiRec.finalValue, 'T446：最终选择必须保持新副本').toBe(saveAttempt.responseId)
-  expect(multiRec.writes, 'T446：第 3 步只切换求解下拉/查看，不得发任何写请求（不替用户触发求解）').toEqual([])
+  expect(multiRec.finalValue, '最终选择必须保持新副本').toBe(saveAttempt.responseId)
+  expect(multiRec.writes, '第 3 步只切换求解下拉/查看，不得发任何写请求（不替用户触发求解）').toEqual([])
   const mob = (saveRec.mobileEnglish ?? {}) as Record<string, any>
   expect(mob.htmlLang, '移动端英文页 <html lang> 必须为 en-US').toBe('en-US')
   expect(mob.stored, '移动端英文页 localStorage[khaen.locale] 必须为 en-US').toBe('en-US')
@@ -3709,126 +3709,126 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
   expect(String(mob.noticeText ?? ''), '英文提示必须说明查看旧版、保存创建新当前曲线、不改当前版本/不恢复链').toMatch(/superseded version[\s\S]*creates a new current curve[\s\S]*does not modify the current version[\s\S]*restore the version chain/i)
   expect(String(mob.saveLabel ?? ''), '英文移动端读取旧版后保存按钮必须是 Save as new curve').toBe('Save as new curve')
   const mobLayout = (mob.layout ?? {}) as Record<string, any>
-  expect(mobLayout.scrollWidth, 'T446：390×844 英文下文档不得横向溢出').toBeLessThanOrEqual(Number(mobLayout.clientWidth ?? 0))
-  expect(mobLayout.offenders, 'T446：T444/T445 新控件不得被水平裁到视口外').toEqual([])
-  expect(Number(mobLayout.tableScroller?.scrollWidth ?? 0), 'T446：宽曲线表必须在自身横向滚动容器内可滚（不撑破文档）').toBeGreaterThan(Number(mobLayout.tableScroller?.clientWidth ?? 0))
-  expect(mobLayout.noticeInViewport, 'T446：滚动到旧版提示后提示必须完整落在 390×844 视口内').toBe(true)
+  expect(mobLayout.scrollWidth, '390×844 英文下文档不得横向溢出').toBeLessThanOrEqual(Number(mobLayout.clientWidth ?? 0))
+  expect(mobLayout.offenders, '新控件不得被水平裁到视口外').toEqual([])
+  expect(Number(mobLayout.tableScroller?.scrollWidth ?? 0), '宽曲线表必须在自身横向滚动容器内可滚（不撑破文档）').toBeGreaterThan(Number(mobLayout.tableScroller?.clientWidth ?? 0))
+  expect(mobLayout.noticeInViewport, '滚动到旧版提示后提示必须完整落在 390×844 视口内').toBe(true)
   expect(mob.errors?.pageErrors, '英文移动端页面 pageerror 必须为 0').toEqual([])
   expect(mob.errors?.consoleErrors, '英文移动端页面 console.error 必须为 0').toEqual([])
   const saveCleanup = saveRec.cleanup ?? {}
-  expect(saveCleanup.statuses, 'T445 清理：按副本、旧版、原当前顺序 API 删除必须均 204').toEqual({ copy: 204, old: 204, current: 204 })
+  expect(saveCleanup.statuses, '清理：按副本、旧版、原当前顺序 API 删除必须均 204').toEqual({ copy: 204, old: 204, current: 204 })
   const saveCleanupAfter = saveCleanup.afterReload ?? {}
-  expect(saveCleanupAfter.rows, 'T445 清理后重载第 2 步必须 0 行').toBe(0)
-  expect(saveCleanupAfter.defaultList?.total, 'T445 清理后默认列表必须 total=0').toBe(0)
-  expect(saveCleanupAfter.allList?.total, 'T445 清理后含 superseded 列表必须 total=0').toBe(0)
+  expect(saveCleanupAfter.rows, '清理后重载第 2 步必须 0 行').toBe(0)
+  expect(saveCleanupAfter.defaultList?.total, '清理后默认列表必须 total=0').toBe(0)
+  expect(saveCleanupAfter.allList?.total, '清理后含 superseded 列表必须 total=0').toBe(0)
 
-    // T448：最大提升本地校验错误在新建/读取替换草稿后必须清除（不能把旧错误留在新草稿上）。
+    // 最大提升本地校验错误在新建/读取替换草稿后必须清除（不能把旧错误留在新草稿上）。
     const resetRec = (record.curveDraftReset ?? {}) as Record<string, any>
     const resetFix = resetRec.fixture ?? {}
-    expect(resetFix.status, 'T448 fixture 曲线必须能通过 API 创建（201）').toBe(201)
-    expect(resetFix.id, 'T448 fixture 曲线 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
-    expect(resetFix.maxBoostDb, 'T448 fixture 曲线最大提升必须是 12 dB').toBe(12)
+    expect(resetFix.status, 'fixture 曲线必须能通过 API 创建（201）').toBe(201)
+    expect(resetFix.id, 'fixture 曲线 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
+    expect(resetFix.maxBoostDb, 'fixture 曲线最大提升必须是 12 dB').toBe(12)
     const rBefore = resetRec.before ?? {}
-    expect(rBefore.localErrorVisible, 'T448：初始状态不应有本地校验错误块').toBe(false)
-    expect(rBefore.inlineInvalidVisible, 'T448：初始状态不应有 inline 最大提升错误').toBe(false)
+    expect(rBefore.localErrorVisible, '初始状态不应有本地校验错误块').toBe(false)
+    expect(rBefore.inlineInvalidVisible, '初始状态不应有 inline 最大提升错误').toBe(false)
     const rInvalidInput = resetRec.afterInvalidInput ?? {}
-    expect(rInvalidInput.maxBoostText, 'T448：输入 25 后最大提升输入框必须保留用户字面值').toBe('25')
-    expect(rInvalidInput.ariaInvalid, 'T448：超范围时最大提升输入必须 aria-invalid=true').toBe('true')
-    expect(rInvalidInput.inlineInvalidVisible, 'T448：输入 25 后 inline 最大提升错误必须可见').toBe(true)
-    expect(String(rInvalidInput.inlineInvalidText ?? ''), 'T448：inline 错误必须给出 25 与 0…18 范围（不静默裁剪）').toMatch(/最大提升 25(?:\.00)? dB 超出 0…18/)
-    expect(rInvalidInput.localErrorVisible, 'T448：只输入非法值还没点保存时，不应显示保存错误块 curve-local-error').toBe(false)
+    expect(rInvalidInput.maxBoostText, '输入 25 后最大提升输入框必须保留用户字面值').toBe('25')
+    expect(rInvalidInput.ariaInvalid, '超范围时最大提升输入必须 aria-invalid=true').toBe('true')
+    expect(rInvalidInput.inlineInvalidVisible, '输入 25 后 inline 最大提升错误必须可见').toBe(true)
+    expect(String(rInvalidInput.inlineInvalidText ?? ''), 'inline 错误必须给出 25 与 0…18 范围（不静默裁剪）').toMatch(/最大提升 25(?:\.00)? dB 超出 0…18/)
+    expect(rInvalidInput.localErrorVisible, '只输入非法值还没点保存时，不应显示保存错误块 curve-local-error').toBe(false)
     const rBlocked = resetRec.afterBlockedSave ?? {}
-    expect(rBlocked.localErrorVisible, 'T448：点保存被本地校验拦住后必须显示 curve-local-error（不能静默）').toBe(true)
-    expect(String(rBlocked.localErrorText ?? ''), 'T448：curve-local-error 必须显示超范围原文').toMatch(/最大提升 25(?:\.00)? dB 超出 0…18/)
-    expect(rBlocked.writes, 'T448：本地校验拦住保存时不得发出任何写请求').toEqual([])
-    expect((rBlocked.toastTexts ?? []).some((text: string) => text.includes('最大提升')), 'T448：被本地校验拦住时 toast 必须提示最大提升错误').toBe(true)
+    expect(rBlocked.localErrorVisible, '点保存被本地校验拦住后必须显示 curve-local-error（不能静默）').toBe(true)
+    expect(String(rBlocked.localErrorText ?? ''), 'curve-local-error 必须显示超范围原文').toMatch(/最大提升 25(?:\.00)? dB 超出 0…18/)
+    expect(rBlocked.writes, '本地校验拦住保存时不得发出任何写请求').toEqual([])
+    expect((rBlocked.toastTexts ?? []).some((text: string) => text.includes('最大提升')), '被本地校验拦住时 toast 必须提示最大提升错误').toBe(true)
     const rNew = resetRec.afterNewCurve ?? {}
-    expect(rNew.maxBoostText, 'T448：点「新建曲线」后最大提升输入必须回到默认 6').toBe('6')
-    expect(rNew.inlineInvalidVisible, 'T448：新建曲线后 inline 最大提升错误必须消失').toBe(false)
-    expect(rNew.localErrorVisible, 'T448：点「新建曲线」替换草稿后，旧的本地校验错误提示必须消失（不能残留）').toBe(false)
-    expect(rNew.errorBlocks, 'T448：新建曲线后页面上不应残留任何 .c3-error').toBe(0)
-    expect(rNew.writes, 'T448：点「新建曲线」不得发写请求').toEqual([])
+    expect(rNew.maxBoostText, '点「新建曲线」后最大提升输入必须回到默认 6').toBe('6')
+    expect(rNew.inlineInvalidVisible, '新建曲线后 inline 最大提升错误必须消失').toBe(false)
+    expect(rNew.localErrorVisible, '点「新建曲线」替换草稿后，旧的本地校验错误提示必须消失（不能残留）').toBe(false)
+    expect(rNew.errorBlocks, '新建曲线后页面上不应残留任何 .c3-error').toBe(0)
+    expect(rNew.writes, '点「新建曲线」不得发写请求').toEqual([])
     const rBad = resetRec.afterInvalidTextSave ?? {}
-    expect(rBad.localErrorVisible, 'T448：输入非数字 abc 保存被拦住后必须显示 curve-local-error').toBe(true)
-    expect(String(rBad.localErrorText ?? ''), 'T448：非数字错误主句必须是「最大提升必须是 0…18 之间的数字」').toContain('最大提升必须是 0…18 之间的数字')
-    expect(rBad.writes, 'T448：非数字最大提升被本地校验拦住时不得发写请求').toEqual([])
+    expect(rBad.localErrorVisible, '输入非数字 abc 保存被拦住后必须显示 curve-local-error').toBe(true)
+    expect(String(rBad.localErrorText ?? ''), '非数字错误主句必须是「最大提升必须是 0…18 之间的数字」').toContain('最大提升必须是 0…18 之间的数字')
+    expect(rBad.writes, '非数字最大提升被本地校验拦住时不得发写请求').toEqual([])
     const rLoad = resetRec.afterLoadSaved ?? {}
-    expect(rLoad.maxBoostText, 'T448：读取已保存曲线后最大提升必须回填服务端值 12').toBe('12')
-    expect(rLoad.nameValue, 'T448：读取已保存曲线后名称必须回填 T448 saved curve').toBe('T448 saved curve')
-    expect(rLoad.inlineInvalidVisible, 'T448：读取合法曲线后 inline 最大提升错误必须消失').toBe(false)
-    expect(rLoad.localErrorVisible, 'T448：点「读取」已保存曲线替换草稿后，旧的本地校验错误提示必须消失（不能残留）').toBe(false)
-    expect(rLoad.errorBlocks, 'T448：读取合法曲线后页面上不应残留任何 .c3-error').toBe(0)
-    expect(rLoad.writes, 'T448：读取曲线只应 GET/本地更新，不得发写请求').toEqual([])
-    expect(String(rLoad.readbackText ?? ''), 'T448：读取后回读区必须显示 T448 fixture 完整 id').toContain(resetFix.id)
+    expect(rLoad.maxBoostText, '读取已保存曲线后最大提升必须回填服务端值 12').toBe('12')
+    expect(rLoad.nameValue, '读取已保存曲线后名称必须回填 T448 saved curve').toBe('T448 saved curve')
+    expect(rLoad.inlineInvalidVisible, '读取合法曲线后 inline 最大提升错误必须消失').toBe(false)
+    expect(rLoad.localErrorVisible, '点「读取」已保存曲线替换草稿后，旧的本地校验错误提示必须消失（不能残留）').toBe(false)
+    expect(rLoad.errorBlocks, '读取合法曲线后页面上不应残留任何 .c3-error').toBe(0)
+    expect(rLoad.writes, '读取曲线只应 GET/本地更新，不得发写请求').toEqual([])
+    expect(String(rLoad.readbackText ?? ''), '读取后回读区必须显示 fixture 完整 id').toContain(resetFix.id)
     const rFix = resetRec.afterManualFix ?? {}
-    expect(rFix.maxBoostText, 'T448：手动改回合法值 9 后输入框保持 9').toBe('9')
-    expect(rFix.inlineInvalidVisible, 'T448：手动改回合法值后 inline 错误必须消失').toBe(false)
-    expect(rFix.localErrorVisible, 'T448：手动改回合法值后 curve-local-error 也必须消失（既有 onMaxBoostInput 行为）').toBe(false)
-    expect(rFix.errorBlocks, 'T448：手动改回合法值后不应残留 .c3-error').toBe(0)
-    expect(rFix.writes, 'T448：手动修改最大提升本身不得发写请求').toEqual([])
+    expect(rFix.maxBoostText, '手动改回合法值 9 后输入框保持 9').toBe('9')
+    expect(rFix.inlineInvalidVisible, '手动改回合法值后 inline 错误必须消失').toBe(false)
+    expect(rFix.localErrorVisible, '手动改回合法值后 curve-local-error 也必须消失（既有 onMaxBoostInput 行为）').toBe(false)
+    expect(rFix.errorBlocks, '手动改回合法值后不应残留 .c3-error').toBe(0)
+    expect(rFix.writes, '手动修改最大提升本身不得发写请求').toEqual([])
     const resetCleanup = resetRec.cleanup ?? {}
-    expect(resetCleanup.status, 'T448 清理：API 删除 fixture 曲线必须 204').toBe(204)
-    expect(resetCleanup.afterReload?.rows, 'T448 清理：重载第 2 步必须 0 行').toBe(0)
+    expect(resetCleanup.status, '清理：API 删除 fixture 曲线必须 204').toBe(204)
+    expect(resetCleanup.afterReload?.rows, '清理：重载第 2 步必须 0 行').toBe(0)
 
-    // T450：求解创建失败保留 daemon 原始 code+message；换曲线后旧错误消失且不发额外请求。
+    // 求解创建失败保留 daemon 原始 code+message；换曲线后旧错误消失且不发额外请求。
     const sfRec = (record.solveFeedback ?? {}) as Record<string, any>
     const sfFix = sfRec.fixtures ?? []
-    expect(sfFix.length, 'T450：两条求解 fixture 曲线都必须通过 API 创建').toBe(2)
+    expect(sfFix.length, '两条求解 fixture 曲线都必须通过 API 创建').toBe(2)
     for (const f of sfFix) {
-      expect(f.status, 'T450：fixture 曲线创建必须 201').toBe(201)
-      expect(f.id, 'T450：fixture 曲线 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
+      expect(f.status, 'fixture 曲线创建必须 201').toBe(201)
+      expect(f.id, 'fixture 曲线 id 必须是 64 位 hex').toMatch(/^[0-9a-f]{64}$/)
     }
-    expect(sfRec.buttonDisabled, 'T450：已选曲线且无活动 job 时求解按钮必须可用').toBe(false)
-    expect(sfRec.request?.method, 'T450：点求解必须发出 POST').toBe('POST')
-    expect(sfRec.request?.path, 'T450：求解 POST 路径必须是 /api/calibration/jobs').toBe('/api/calibration/jobs')
-    expect(sfRec.request?.csrf, 'T450：求解 POST 必须带 X-KHAEN-CSRF').toBe(true)
-    expect(String(sfRec.request?.body ?? ''), 'T450：求解 POST 仍必须是真实 calibration_solve 请求体').toContain('"kind":"calibration_solve"')
-    expect(sfRec.response?.status, 'T450：页面必须走 409 失败分支（响应由一次性路由注入）').toBe(409)
-    expect(sfRec.errorVisible, 'T450：求解创建失败后必须显示可见错误块').toBe(true)
-    expect(sfRec.errorBlocks, 'T450：同一次 409 失败只能显示一个错误块（原先本地主句 + jobError 原文重复两遍）').toBe(1)
-    expect(sfRec.errorRoleAlert, 'T450：求解创建失败错误块必须 role=alert').toBe(1)
-    expect(String(sfRec.errorText ?? ''), 'T450：错误块必须显示 daemon 原始 code（switch_busy）').toContain('switch_busy')
-    expect(String(sfRec.errorText ?? ''), 'T450：错误块必须显示 daemon 原始 message（不能只剩泛化主句）').toContain('another calibration job is active: job-t450-fixture')
-    expect(String(sfRec.originalText ?? ''), 'T450：第二条原文行必须是 code · message 原样').toMatch(/switch_busy\s*·\s*another calibration job is active: job-t450-fixture/)
-    expect(sfRec.jobPanelBeforeSwitch, 'T450：同步 409 失败不应生成假求解 job 面板').toBe(0)
-    expect(sfRec.postCount, 'T450：整个失败场景只应点击求解并发出一次 POST').toBe(1)
-    expect(sfRec.afterSwitch?.curveId, 'T450：换曲线后下拉必须真的切到第二条 fixture').toBe(sfFix[1]?.id)
-    expect(sfRec.afterSwitch?.errorCount, 'T450：换曲线后旧求解错误（本地主句与 jobError 原文）必须全部消失，不能残留').toBe(0)
-    expect(sfRec.afterSwitch?.errorTexts, 'T450：换曲线后页面上不应残留任何 role=alert 错误块').toEqual([])
-    expect(sfRec.afterSwitch?.jobPanel, 'T450：换曲线后旧 job 面板/结果也不能残留').toBe(0)
-    expect(sfRec.afterSwitch?.postCount, 'T450：换曲线只改本地选择，不应自动再发求解 POST').toBe(sfRec.afterSwitch?.postBeforeSwitch)
-    expect(sfRec.cleanup?.statuses, 'T450 清理：两条 fixture 曲线 API 删除必须均 204').toEqual({ a: 204, b: 204 })
-    expect(sfRec.cleanup?.afterReloadRows, 'T450 清理：重载第 2 步必须 0 行').toBe(0)
-    // T452：第 1 步测量创建 409 失败只显示一份统一错误块；改草稿清旧错；再次开始进入新 job 后旧错消失。
+    expect(sfRec.buttonDisabled, '已选曲线且无活动 job 时求解按钮必须可用').toBe(false)
+    expect(sfRec.request?.method, '点求解必须发出 POST').toBe('POST')
+    expect(sfRec.request?.path, '求解 POST 路径必须是 /api/calibration/jobs').toBe('/api/calibration/jobs')
+    expect(sfRec.request?.csrf, '求解 POST 必须带 X-KHAEN-CSRF').toBe(true)
+    expect(String(sfRec.request?.body ?? ''), '求解 POST 仍必须是真实 calibration_solve 请求体').toContain('"kind":"calibration_solve"')
+    expect(sfRec.response?.status, '页面必须走 409 失败分支（响应由一次性路由注入）').toBe(409)
+    expect(sfRec.errorVisible, '求解创建失败后必须显示可见错误块').toBe(true)
+    expect(sfRec.errorBlocks, '同一次 409 失败只能显示一个错误块（原先本地主句 + jobError 原文重复两遍）').toBe(1)
+    expect(sfRec.errorRoleAlert, '求解创建失败错误块必须 role=alert').toBe(1)
+    expect(String(sfRec.errorText ?? ''), '错误块必须显示 daemon 原始 code（switch_busy）').toContain('switch_busy')
+    expect(String(sfRec.errorText ?? ''), '错误块必须显示 daemon 原始 message（不能只剩泛化主句）').toContain('another calibration job is active: job-t450-fixture')
+    expect(String(sfRec.originalText ?? ''), '第二条原文行必须是 code · message 原样').toMatch(/switch_busy\s*·\s*another calibration job is active: job-t450-fixture/)
+    expect(sfRec.jobPanelBeforeSwitch, '同步 409 失败不应生成假求解 job 面板').toBe(0)
+    expect(sfRec.postCount, '整个失败场景只应点击求解并发出一次 POST').toBe(1)
+    expect(sfRec.afterSwitch?.curveId, '换曲线后下拉必须真的切到第二条 fixture').toBe(sfFix[1]?.id)
+    expect(sfRec.afterSwitch?.errorCount, '换曲线后旧求解错误（本地主句与 jobError 原文）必须全部消失，不能残留').toBe(0)
+    expect(sfRec.afterSwitch?.errorTexts, '换曲线后页面上不应残留任何 role=alert 错误块').toEqual([])
+    expect(sfRec.afterSwitch?.jobPanel, '换曲线后旧 job 面板/结果也不能残留').toBe(0)
+    expect(sfRec.afterSwitch?.postCount, '换曲线只改本地选择，不应自动再发求解 POST').toBe(sfRec.afterSwitch?.postBeforeSwitch)
+    expect(sfRec.cleanup?.statuses, '清理：两条 fixture 曲线 API 删除必须均 204').toEqual({ a: 204, b: 204 })
+    expect(sfRec.cleanup?.afterReloadRows, '清理：重载第 2 步必须 0 行').toBe(0)
+    // 第 1 步测量创建 409 失败只显示一份统一错误块；改草稿清旧错；再次开始进入新 job 后旧错消失。
     const mfRec = (record.measureFeedback ?? {}) as Record<string, any>
-    expect(mfRec.before?.errorBlocks, 'T452：初始第 1 步不应有错误块').toBe(0)
-    expect(mfRec.request?.method, 'T452：点开始测量必须发出 POST').toBe('POST')
-    expect(mfRec.request?.path, 'T452：测量创建 POST 路径必须是 /api/calibration/jobs').toBe('/api/calibration/jobs')
-    expect(mfRec.request?.csrf, 'T452：测量创建 POST 必须带 X-KHAEN-CSRF').toBe(true)
-    expect(String(mfRec.request?.body ?? ''), 'T452：测量创建请求仍必须是真实 single_point_measure 体').toContain('"kind":"single_point_measure"')
-    expect(mfRec.response?.status, 'T452：首次测量创建失败由一次性 409 注入').toBe(409)
-    expect(mfRec.afterServerError?.errorBlocks, 'T452：测量创建 409 只能显示一个错误块（原先本地主句 + jobError 原文重复两遍）').toBe(1)
-    expect(mfRec.afterServerError?.localErrorVisible, 'T452：服务端已记录 jobError 时不得再显示本地主句').toBe(false)
-    expect(mfRec.afterServerError?.measureErrorVisible, 'T452：测量创建失败必须显示统一 measure-error 块').toBe(true)
-    expect(String(mfRec.afterServerError?.measureErrorText ?? ''), 'T452：measure-error 必须显示 daemon 原始 code（switch_busy）').toContain('switch_busy')
-    expect(String(mfRec.afterServerError?.measureErrorText ?? ''), 'T452：measure-error 必须显示 daemon 原始 message（不能只剩泛化主句）').toContain('another calibration job is active: job-t452-fixture')
-    expect(String(mfRec.afterServerError?.measureErrorText ?? ''), 'T452：错误原文必须保持 code · message 一行').toMatch(/switch_busy\s*·\s*another calibration job is active: job-t452-fixture/)
-    expect(mfRec.afterDraftEdit?.errorBlocks, 'T452：改草稿（取消出声授权）后旧的测量创建错误必须立即消失').toBe(0)
-    expect(mfRec.afterDraftEdit?.localErrorVisible, 'T452：改草稿后本地错误也不得残留').toBe(false)
-    expect(mfRec.afterDraftEdit?.measureErrorVisible, 'T452：改草稿后旧 measure-error 必须消失').toBe(false)
-    expect(mfRec.afterDraftEdit?.startDisabled, 'T452：取消出声授权后开始按钮必须禁用').toBe(true)
-    expect(mfRec.retryRequest?.method, 'T452：重试测量创建必须发出 POST').toBe('POST')
-    expect(mfRec.retryRequest?.csrf, 'T452：重试测量创建 POST 必须仍带 X-KHAEN-CSRF').toBe(true)
-    expect(String(mfRec.retryRequest?.body ?? ''), 'T452：重试测量创建仍必须是真实 single_point_measure 请求').toContain('"kind":"single_point_measure"')
-    expect(mfRec.retry?.status, 'T452：重试测量创建必须走真实 daemon 并 202').toBe(202)
-    expect(String(mfRec.retry?.jobId ?? ''), 'T452：重试必须返回 job id').toMatch(/^job-/)
-    expect(mfRec.afterRetry?.topMeasureBlocks, 'T452：再次开始测量进入新 job 后旧 measure-error 顶层块必须为 0').toBe(0)
-    expect(mfRec.afterRetry?.measureErrorVisible, 'T452：重试后旧 409 错误不得继续可见').toBe(false)
-    expect(mfRec.afterRetry?.localErrorVisible, 'T452：重试后本地错误不得残留').toBe(false)
-    expect(mfRec.afterRetry?.pageHasSwitchBusy, 'T452：重试后页面任何位置不得残留旧 switch_busy 文案').toBe(false)
-    expect(mfRec.postCount, 'T452：首次注入 409 + 重试真实 POST，共应发出 2 次 POST').toBe(2)
-    expect(mfRec.afterClear?.errorBlocks, 'T452：点清空测量结果后不得残留错误块').toBe(0)
-    expect(mfRec.afterClear?.measureErrorVisible, 'T452：点清空测量结果后 measure-error 必须消失').toBe(false)
+    expect(mfRec.before?.errorBlocks, '初始第 1 步不应有错误块').toBe(0)
+    expect(mfRec.request?.method, '点开始测量必须发出 POST').toBe('POST')
+    expect(mfRec.request?.path, '测量创建 POST 路径必须是 /api/calibration/jobs').toBe('/api/calibration/jobs')
+    expect(mfRec.request?.csrf, '测量创建 POST 必须带 X-KHAEN-CSRF').toBe(true)
+    expect(String(mfRec.request?.body ?? ''), '测量创建请求仍必须是真实 single_point_measure 体').toContain('"kind":"single_point_measure"')
+    expect(mfRec.response?.status, '首次测量创建失败由一次性 409 注入').toBe(409)
+    expect(mfRec.afterServerError?.errorBlocks, '测量创建 409 只能显示一个错误块（原先本地主句 + jobError 原文重复两遍）').toBe(1)
+    expect(mfRec.afterServerError?.localErrorVisible, '服务端已记录 jobError 时不得再显示本地主句').toBe(false)
+    expect(mfRec.afterServerError?.measureErrorVisible, '测量创建失败必须显示统一 measure-error 块').toBe(true)
+    expect(String(mfRec.afterServerError?.measureErrorText ?? ''), 'measure-error 必须显示 daemon 原始 code（switch_busy）').toContain('switch_busy')
+    expect(String(mfRec.afterServerError?.measureErrorText ?? ''), 'measure-error 必须显示 daemon 原始 message（不能只剩泛化主句）').toContain('another calibration job is active: job-t452-fixture')
+    expect(String(mfRec.afterServerError?.measureErrorText ?? ''), '错误原文必须保持 code · message 一行').toMatch(/switch_busy\s*·\s*another calibration job is active: job-t452-fixture/)
+    expect(mfRec.afterDraftEdit?.errorBlocks, '改草稿（取消出声授权）后旧的测量创建错误必须立即消失').toBe(0)
+    expect(mfRec.afterDraftEdit?.localErrorVisible, '改草稿后本地错误也不得残留').toBe(false)
+    expect(mfRec.afterDraftEdit?.measureErrorVisible, '改草稿后旧 measure-error 必须消失').toBe(false)
+    expect(mfRec.afterDraftEdit?.startDisabled, '取消出声授权后开始按钮必须禁用').toBe(true)
+    expect(mfRec.retryRequest?.method, '重试测量创建必须发出 POST').toBe('POST')
+    expect(mfRec.retryRequest?.csrf, '重试测量创建 POST 必须仍带 X-KHAEN-CSRF').toBe(true)
+    expect(String(mfRec.retryRequest?.body ?? ''), '重试测量创建仍必须是真实 single_point_measure 请求').toContain('"kind":"single_point_measure"')
+    expect(mfRec.retry?.status, '重试测量创建必须走真实 daemon 并 202').toBe(202)
+    expect(String(mfRec.retry?.jobId ?? ''), '重试必须返回 job id').toMatch(/^job-/)
+    expect(mfRec.afterRetry?.topMeasureBlocks, '再次开始测量进入新 job 后旧 measure-error 顶层块必须为 0').toBe(0)
+    expect(mfRec.afterRetry?.measureErrorVisible, '重试后旧 409 错误不得继续可见').toBe(false)
+    expect(mfRec.afterRetry?.localErrorVisible, '重试后本地错误不得残留').toBe(false)
+    expect(mfRec.afterRetry?.pageHasSwitchBusy, '重试后页面任何位置不得残留旧 switch_busy 文案').toBe(false)
+    expect(mfRec.postCount, '首次注入 409 + 重试真实 POST，共应发出 2 次 POST').toBe(2)
+    expect(mfRec.afterClear?.errorBlocks, '点清空测量结果后不得残留错误块').toBe(0)
+    expect(mfRec.afterClear?.measureErrorVisible, '点清空测量结果后 measure-error 必须消失').toBe(false)
 
 
 })
@@ -3836,7 +3836,7 @@ test('calibration: 四步导航 + 目标曲线保存/新版本 + 求解 job + �
 // ---------------------------------------------------------------------------
 // 8. 下载类 GET：诊断包 / 系数（client.getRaw / getRawBytes 路径）
 // ---------------------------------------------------------------------------
-test('downloads: 诊断包与系数导出必须真的拿到正确内容（T434 补硬断言）', async ({ browser }) => {
+test('downloads: 诊断包与系数导出必须真的拿到正确内容（补硬断言）', async ({ browser }) => {
   const page = await newLoggedInPage(browser)
   const errors = watchErrors(page)
   await goto(page, '/system')
@@ -3944,7 +3944,7 @@ test('downloads: 诊断包与系数导出必须真的拿到正确内容（T434 �
   await shot(page, 'downloads-system')
   writeResult('downloads', record)
 
-  // 硬断言（T434）：两个下载入口都必须一步到位给出正确内容
+  // 硬断言：两个下载入口都必须一步到位给出正确内容
   expect(record.diagnosticsButton, '诊断包按钮必须存在').toBe(1)
   expect(record.coeffButton, '导出当前系数按钮必须存在').toBe(1)
   const diag = record.diagnostics as Record<string, unknown>

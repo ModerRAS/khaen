@@ -57,7 +57,7 @@ interface PageRecord {
   networkErrors?: string[]
 }
 
-/** 证据名按引擎隔离：chromium 原名不变，webkit/firefox 加 -<engine> 后缀（T425 三引擎并行前）。 */
+/** 证据名按引擎隔离：chromium 原名不变，webkit/firefox 加 -<engine> 后缀（三引擎并行前）。 */
 function evidenceFile(name: string): string {
   const engine = test.info().project.name
   const suffix = engine === 'chromium' ? '' : '-' + engine
@@ -160,7 +160,7 @@ interface ConsoleCapture {
  * Firefox 的 EventSource 怪癖：测试用 page.goto 整页切路由时，上一页的 /api/events SSE 被中断，
  * Firefox 会把「连接中断/无法建立」打成 JS Error（Chromium/WebKit 不报）；四个步骤用 SPA 内部切换时不会出现。
  * 这是测试导航方式 + Firefox 的组合，不是页面运行期缺陷；只在 firefox project 里把这类消息归到 network 记录，
- * 其余任何 JS 异常仍照常判红（不放宽判据）。T425 实测：mock 没有 /api/events 时是 can’t establish，补了 SSE 后是 interrupted。
+ * 其余任何 JS 异常仍照常判红（不放宽判据）。实测：mock 没有 /api/events 时是 can’t establish，补了 SSE 后是 interrupted。
  */
 function isFirefoxEventSourceNavNoise(message: string): boolean {
   if (!/\/api\/events/.test(message)) return false
@@ -260,7 +260,7 @@ test('[accept-layout] 11 页 × 3 视口：布局判据 + 截图', async ({ page
 async function openCalibrationWithMock(page: Page, options: Parameters<typeof installCalibV3Mock>[1] = {}) {
   // running 阶段多留几轮轮询：否则「进度条 40%」这类断言会和 succeeded 抢时间（实测第一版就撞了）。
   const mock = await installCalibV3Mock(page, { runningPolls: 3, ...options })
-  // T415：第 4 步的「三条曲线对比」走单独端点（GET /api/calibration/compare）；以前没装它，
+  // 第 4 步的「三条曲线对比」走单独端点（GET /api/calibration/compare）；以前没装它，
   // 成功链路的第 4 步一直挂着「读取对比失败 · unmocked」。装复用 mock，让验收走完整成功路径。
   const compare = await installCompareMock(page)
   await page.goto('/calibration', { waitUntil: 'domcontentloaded' })
@@ -297,7 +297,7 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
   const capture: ConsoleCapture = { js: [], network: [] }
   attachConsole(page, capture)
   await login(page)
-  // T454/T455：合并 apply 仍正常；只让旧 raw apply（排障入口）失败，验证失败不抹掉已生效的合并回执。
+  // 合并 apply 仍正常；只让旧 raw apply（排障入口）失败，验证失败不抹掉已生效的合并回执。
   const mock = await openCalibrationWithMock(page, { rawApplyOutcome: 'mismatch' })
 
   // ---------- 第 1 步：测量（只录） ----------
@@ -306,7 +306,7 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
   // 未勾可闻授权时开始按钮必须禁用（不出声的硬门）
   const startButton = page.locator('.c3-start')
   await expect(startButton).toBeDisabled()
-  // T380：第 1 步默认就是闭环 —— 目标声压 80 dB SPL（用户要求峰值不超过 80）+ 低音炮低频扫频。
+  // 第 1 步默认就是闭环 —— 目标声压 80 dB SPL（用户要求峰值不超过 80）+ 低音炮低频扫频。
   await expect(page.locator('.c3-target-toggle'), '默认必须勾上「自动配平」').toBeChecked()
   await expect(page.locator('.c3-target-spl')).toHaveValue('80')
   await page.locator('.c3-audible').check()
@@ -340,7 +340,7 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
   expect(createBody.kind).toBe('single_point_measure')
   const measureInputs = createBody.inputs ?? {}
   expect(measureInputs.audible, '测量必须是显式 audible:true（不出声的静默测量不收）').toBe(true)
-  // T380 默认闭环：发目标声压，绝不能再发旧的固定电平（两个来源同时给会打架）。
+  // 默认闭环：发目标声压，绝不能再发旧的固定电平（两个来源同时给会打架）。
   expect(measureInputs.target_spl_db, '默认闭环：目标 80 dB SPL').toBe(80)
   expect('level_dbfs' in measureInputs, '闭环时不许再带旧的 level_dbfs').toBe(false)
   expect(measureInputs.channels, '闭环要对本次每个通道逐个配平').toEqual(measuredChannels)
@@ -412,7 +412,7 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
   await expect(page.locator('[data-testid="compare-error"]')).toHaveCount(0)
   await expect(page.locator('.c3-apply-plan')).toContainText(SOLVE_PLAN_SHA)
   await expect(page.locator('.c3-apply')).toBeEnabled()
-  // T456：第 4 步「刷新」读取求解 job 失败一次（503）后再点一次成功；读取成功必须清掉旧 jobError，
+  // 第 4 步「刷新」读取求解 job 失败一次（503）后再点一次成功；读取成功必须清掉旧 jobError，
   // 切回第 3 步不得再挂着上一轮读取失败，同时当前方案仍可继续应用。
   let failSolveRead = true
   const solveReadPattern = '**/api/calibration/jobs/job-acc-solve-1'
@@ -434,16 +434,16 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
     page.waitForResponse(isSolveRead),
     page.locator('.c3-apply-refresh').click()
   ])
-  expect(failedRefresh.status(), 'T456：第一次刷新应命中注入的 503').toBe(503)
+  expect(failedRefresh.status(), '第一次刷新应命中注入的 503').toBe(503)
   const [okRefresh] = await Promise.all([
     page.waitForResponse(isSolveRead),
     page.locator('.c3-apply-refresh').click()
   ])
-  expect(okRefresh.status(), 'T456：第二次刷新应重新读到 200').toBe(200)
+  expect(okRefresh.status(), '第二次刷新应重新读到 200').toBe(200)
   await page.unroute(solveReadPattern)
   await page.locator('.c3-step[data-step="3"]').click()
   await expect(page.locator('[data-testid=solve-panel]')).toBeVisible()
-  await expect(page.locator('.c3-solve-error'), 'T456：刷新成功后上一轮读取失败提示必须消失').toHaveCount(0)
+  await expect(page.locator('.c3-solve-error'), '刷新成功后上一轮读取失败提示必须消失').toHaveCount(0)
   await page.locator('.c3-step[data-step="4"]').click()
   await expect(page.locator('[data-testid=apply-panel]')).toBeVisible()
   await expect(page.locator('.c3-apply')).toBeEnabled()
@@ -453,13 +453,13 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
   await expect(page.locator('.c3-apply-receipt')).toContainText('graph-acc-1')
   // 应用后按钮不得再可点（不许重复应用）
   await expect(page.locator('.c3-apply')).toBeDisabled()
-  // T401：主按钮走合并 apply（POST /api/model/calibration，body 恰一个 job），不再走旧 raw apply。
+  // 主按钮走合并 apply（POST /api/model/calibration，body 恰一个 job），不再走旧 raw apply。
   const mergedApply = mock.callsTo('/api/model/calibration').find((call) => call.method === 'POST')
   expect(mergedApply, '应用主按钮应 POST /api/model/calibration').toBeTruthy()
   expect(JSON.parse(mergedApply?.body ?? '{}')).toEqual({ job: 'job-acc-solve-1' })
   expect(mock.calls.filter((call) => call.method === 'POST' && call.path.endsWith('/apply')), '主路径不应再调用旧 raw apply').toHaveLength(0)
 
-  // T454：合并已应用后，排障入口 raw apply 失败 —— 页面必须原样显示 daemon 的 code/message，
+  // 合并已应用后，排障入口 raw apply 失败 —— 页面必须原样显示 daemon 的 code/message，
   // 且上一轮合并回执与回滚入口仍在（raw 失败并没有覆盖/回退正在生效的合并方案）。
   await page.locator('.c3-raw-apply summary').click()
   await page.locator('.c3-apply-raw').click()
@@ -473,8 +473,8 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
   await expect(page.locator('.c3-apply-error')).toContainText('E_SOLVE_PLAN_MISMATCH')
   await expect(page.locator('.c3-apply-error')).toContainText('plan on disk does not match the solved plan')
   await expect(page.locator('.c3-apply-error')).toContainText('actual_sha256')
-  await expect(page.locator('.c3-apply-receipt'), 'T454：raw 失败后上一轮合并回执必须仍在').toContainText('graph-acc-1')
-  await expect(page.locator('.c3-rollback'), 'T454：raw 失败后仍必须能回滚上一轮合并应用').toBeVisible()
+  await expect(page.locator('.c3-apply-receipt'), 'raw 失败后上一轮合并回执必须仍在').toContainText('graph-acc-1')
+  await expect(page.locator('.c3-rollback'), 'raw 失败后仍必须能回滚上一轮合并应用').toBeVisible()
   await expect(page.locator('.c3-rollback')).toBeEnabled()
   await expect(page.locator('.c3-apply'), '合并方案仍生效，主按钮不得重新变成可应用').toBeDisabled()
   const rawFailed = mock.callsTo('/api/calibration/jobs/job-acc-solve-1/apply').filter((call) => call.method === 'POST')
@@ -484,7 +484,7 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
   // ---------- 第 4 步：回滚（应用后觉得不对要能退回） ----------
   await expect(page.locator('.c3-rollback'), '应用后必须提供回滚入口').toBeVisible()
   await page.locator('.c3-rollback').click()
-  // T401：回滚会换方案/版本，必须先过二次确认；未确认前不得发 rollback 请求。
+  // 回滚会换方案/版本，必须先过二次确认；未确认前不得发 rollback 请求。
   const rollbackConfirm = page.locator('.k-confirm__btn--ok').first()
   await expect(rollbackConfirm, '点回滚应弹出确认框').toBeVisible()
   expect(mock.calls.filter((call) => call.method === 'POST' && call.path.endsWith('/rollback')), '确认前不应发 rollback 请求').toHaveLength(0)
@@ -496,15 +496,15 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
   // 回滚后回到"可应用"状态，回滚按钮消失
   await expect(page.locator('.c3-rollback')).toHaveCount(0)
   await expect(page.locator('.c3-apply')).toBeEnabled()
-  // T453：回滚成功即旧应用回执作废 —— 不能同时显示「已应用」的旧合并回执与「已回滚」新回执。
-  await expect(page.locator('.c3-apply-receipt'), 'T453：回滚成功后上一轮「已应用」回执必须消失').toHaveCount(0)
-  await expect(page.locator('.c3-apply-error'), 'T455：回滚成功后上一轮 raw apply 失败提示必须消失').toHaveCount(0)
-  // T453：再应用一次；上一轮「已回滚」回执必须清掉，不能挂在新「已应用」回执旁。
+  // 回滚成功即旧应用回执作废 —— 不能同时显示「已应用」的旧合并回执与「已回滚」新回执。
+  await expect(page.locator('.c3-apply-receipt'), '回滚成功后上一轮「已应用」回执必须消失').toHaveCount(0)
+  await expect(page.locator('.c3-apply-error'), '回滚成功后上一轮 raw apply 失败提示必须消失').toHaveCount(0)
+  // 再应用一次；上一轮「已回滚」回执必须清掉，不能挂在新「已应用」回执旁。
   await page.locator('.c3-apply').click()
   await expect(page.locator('.c3-apply-receipt')).toBeVisible({ timeout: 30_000 })
   await expect(page.locator('.c3-apply-receipt')).toContainText('7')
-  await expect(page.locator('.c3-rollback-receipt'), 'T453：重新应用成功后上一轮「已回滚」回执必须消失').toHaveCount(0)
-  await expect(page.locator('.c3-rollback'), 'T453：重新应用后回滚入口必须再次出现').toBeVisible()
+  await expect(page.locator('.c3-rollback-receipt'), '重新应用成功后上一轮「已回滚」回执必须消失').toHaveCount(0)
+  await expect(page.locator('.c3-rollback'), '重新应用后回滚入口必须再次出现').toBeVisible()
 
   writeJson('calib-four-step.json', {
     generatedAt: new Date().toISOString(),
@@ -515,7 +515,7 @@ test('[accept-calib-four-step] 四步主链路：测量只录 → 按组曲线 �
 })
 
 /**
- * T457：求解轮询第一次读取遇到瞬时 503 —— 不能把仍在运行的求解标成失败或停掉轮询。
+ * 求解轮询第一次读取遇到瞬时 503 —— 不能把仍在运行的求解标成失败或停掉轮询。
  * 页面必须原样显示 daemon 错误，但任务卡仍在、取消仍可用、不出现「求解失败」提示；
  * 下一轮读取成功后错误自动消失、摘要出现，第 4 步可应用（不需要用户先点清空再重开）。
  */
@@ -545,23 +545,23 @@ test('[accept-calib-poll-retry] 求解轮询首次读取 503 后自动恢复，�
     await route.fallback()
   })
   await page.locator('.c3-solve').click()
-  await expect(page.locator('.c3-solve-error'), 'T457：第一次轮询 503 必须原样显示 daemon 错误').toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('.c3-solve-error'), '第一次轮询 503 必须原样显示 daemon 错误').toBeVisible({ timeout: 30_000 })
   await expect(page.locator('.c3-solve-error')).toContainText('overloaded')
-  await expect(page.locator('.c3-solve'), 'T457：仍在轮询时不得允许重复发起求解').toBeDisabled()
-  await expect(page.locator('.c3-solve-cancel'), 'T457：瞬时读取失败后仍必须能取消正在跑的任务').toBeVisible()
-  await expect(page.getByText('求解失败：下面保留后台返回的原始错误码和说明', { exact: false }), 'T457：读取失败不得显示成后台求解失败').toHaveCount(0)
+  await expect(page.locator('.c3-solve'), '仍在轮询时不得允许重复发起求解').toBeDisabled()
+  await expect(page.locator('.c3-solve-cancel'), '瞬时读取失败后仍必须能取消正在跑的任务').toBeVisible()
+  await expect(page.getByText('求解失败：下面保留后台返回的原始错误码和说明', { exact: false }), '读取失败不得显示成后台求解失败').toHaveCount(0)
   // 自动重试（下一轮）成功后：旧读取错误消失、摘要出现、job 卡显示已成功。
-  await expect(page.locator('.c3-solve-error'), 'T457：自动重试成功后旧读取错误必须消失').toHaveCount(0, { timeout: 60_000 })
-  await expect(page.locator('.c3-solve-summary'), 'T457：自动重试成功后应拿到 solve 摘要').toBeVisible({ timeout: 60_000 })
+  await expect(page.locator('.c3-solve-error'), '自动重试成功后旧读取错误必须消失').toHaveCount(0, { timeout: 60_000 })
+  await expect(page.locator('.c3-solve-summary'), '自动重试成功后应拿到 solve 摘要').toBeVisible({ timeout: 60_000 })
   await expect(page.locator('.c3-solve-job')).toContainText('已成功')
   await page.locator('.c3-step[data-step="4"]').click()
   await expect(page.locator('[data-testid=apply-panel]')).toBeVisible()
-  await expect(page.locator('.c3-apply'), 'T457：自愈后第 4 步应可直接应用').toBeEnabled()
-  expect(capture.js, 'T457 求解轮询自愈 JS 异常').toEqual([])
+  await expect(page.locator('.c3-apply'), '自愈后第 4 步应可直接应用').toBeEnabled()
+  expect(capture.js, '求解轮询自愈 JS 异常').toEqual([])
 })
 
 /**
- * T458：对比读取并发顺序 —— 初始组 all 的响应被闸门扣住，用户切到 sub 并先拿到 sub 数据后，
+ * 对比读取并发顺序 —— 初始组 all 的响应被闸门扣住，用户切到 sub 并先拿到 sub 数据后，
  * 才放行旧 all 响应。旧响应不得覆盖当前 sub 的对比，也不得让页面出现 error。
  */
 test('[accept-calib-compare-race] 快速切换对比组时旧组慢响应不得覆盖新组', async ({ page }) => {
@@ -632,18 +632,18 @@ test('[accept-calib-compare-race] 快速切换对比组时旧组慢响应不得�
   releaseAll()
   await allResponse
   await page.waitForTimeout(300)
-  await expect(page.locator('[data-testid=compare-notes]'), 'T458：旧组 all 的慢响应不得覆盖当前 sub 的对比').toContainText('compare-group:sub')
+  await expect(page.locator('[data-testid=compare-notes]'), '旧组 all 的慢响应不得覆盖当前 sub 的对比').toContainText('compare-group:sub')
   await expect(page.locator('[data-testid=compare-notes]')).not.toContainText('compare-group:all')
-  await expect(page.locator('[data-testid=compare-error]'), 'T458：旧组响应到达后不得把页面打成错误态').toHaveCount(0)
-  await expect(page.locator('[data-testid=compare-group]'), 'T458：对比组下拉必须保持用户选择的 sub').toHaveValue('sub')
+  await expect(page.locator('[data-testid=compare-error]'), '旧组响应到达后不得把页面打成错误态').toHaveCount(0)
+  await expect(page.locator('[data-testid=compare-group]'), '对比组下拉必须保持用户选择的 sub').toHaveValue('sub')
   expect(hits.filter((group) => group === 'all')).toHaveLength(1)
   expect(hits.filter((group) => group === 'sub')).toHaveLength(1)
   await page.unroute('**/api/calibration/compare**', compareHandler)
-  expect(capture.js, 'T458 对比切组并发 JS 异常').toEqual([])
+  expect(capture.js, '对比切组并发 JS 异常').toEqual([])
 })
 
 /**
- * T459：目标曲线列表并发顺序 —— 连续把工程从 project-a 改到 project-b；a 的列表响应被闸门扣住，
+ * 目标曲线列表并发顺序 —— 连续把工程从 project-a 改到 project-b；a 的列表响应被闸门扣住，
  * b 先返回并显示。此后放行旧 a 响应，列表必须仍显示 b 工程的曲线，不能被旧响应改回去，也不能出现错误。
  */
 test('[accept-calib-curve-list-race] 切换工程时旧工程的慢曲线列表不得覆盖新工程', async ({ page }) => {
@@ -707,21 +707,21 @@ test('[accept-calib-curve-list-race] 切换工程时旧工程的慢曲线列表�
   await projectInput.blur()
   await seenB
   await page.locator('.c3-step[data-step="2"]').click()
-  await expect(page.locator('.c3-curve-table'), 'T459：先落地的 project-b 列表必须显示').toContainText('B工程目标曲线')
+  await expect(page.locator('.c3-curve-table'), '先落地的 project-b 列表必须显示').toContainText('B工程目标曲线')
   // 此时 b 的列表已落地且是当前列表，才放行旧 a 的响应。
   releaseA()
   await page.waitForTimeout(400)
-  await expect(page.locator('.c3-curve-table'), 'T459：旧工程 project-a 的慢响应不得覆盖当前 project-b 的列表').toContainText('B工程目标曲线')
+  await expect(page.locator('.c3-curve-table'), '旧工程 project-a 的慢响应不得覆盖当前 project-b 的列表').toContainText('B工程目标曲线')
   await expect(page.locator('.c3-curve-table')).not.toContainText('A工程目标曲线')
-  await expect(page.locator('[data-testid=curves-error]'), 'T459：被取代的旧列表响应不得把页面打成错误态').toHaveCount(0)
+  await expect(page.locator('[data-testid=curves-error]'), '被取代的旧列表响应不得把页面打成错误态').toHaveCount(0)
   expect(hits.filter((project) => project === 'project-a')).toHaveLength(1)
   expect(hits.filter((project) => project === 'project-b')).toHaveLength(1)
   await page.unroute('**/api/calibration/target-curves**', curveListHandler)
-  expect(capture.js, 'T459 曲线列表并发 JS 异常').toEqual([])
+  expect(capture.js, '曲线列表并发 JS 异常').toEqual([])
 })
 
 /**
- * T460：daemon 回读的终态必须纠正本地粘性「已应用」——先 raw apply 成功，再让 GET job 返回
+ * daemon 回读的终态必须纠正本地粘性「已应用」——先 raw apply 成功，再让 GET job 返回
  * apply_state=rolled_back（模拟另一客户端回滚 / rollback 响应丢失但 daemon 已提交）。点「刷新」后
  * 必须收起回滚入口、撤掉旧 apply 回执、重新允许应用；再应用合并方案也必须成功保留回执。
  */
@@ -770,23 +770,23 @@ test('[accept-calib-apply-rolled-back] 刷新读到 rolled_back 后必须解除�
   }
   await page.route('**/api/calibration/jobs/job-acc-solve-1', rolledHandler)
   await page.locator('.c3-apply-refresh').click()
-  await expect(page.locator('.c3-rollback'), 'T460：daemon 回读 rolled_back 后刷新必须收起回滚入口').toHaveCount(0)
-  await expect(page.locator('.c3-apply'), 'T460：daemon 已回滚后主按钮必须重新可点，不能被粘性 applied 挡住').toBeEnabled()
-  await expect(page.locator('.c3-apply-receipt'), 'T460：回滚后旧 raw apply 回执不得继续展示').toHaveCount(0)
+  await expect(page.locator('.c3-rollback'), 'daemon 回读 rolled_back 后刷新必须收起回滚入口').toHaveCount(0)
+  await expect(page.locator('.c3-apply'), 'daemon 已回滚后主按钮必须重新可点，不能被粘性 applied 挡住').toBeEnabled()
+  await expect(page.locator('.c3-apply-receipt'), '回滚后旧 raw apply 回执不得继续展示').toHaveCount(0)
   // 回滚对账后重新应用（主路径走合并 apply）；回读仍是旧 rolled_back 记录，但合并回执必须保留为已应用。
   const mergedResponse = page.waitForResponse((response) => response.request().method() === 'POST' && response.url().includes('/api/model/calibration'))
   await page.locator('.c3-apply').click()
   await mergedResponse
   await expect(page.locator('[data-testid=calib-apply-merged-receipt]')).toBeVisible({ timeout: 30_000 })
-  await expect(page.locator('.c3-rollback'), 'T460：合并应用成功后回滚入口必须再次出现').toBeVisible()
+  await expect(page.locator('.c3-rollback'), '合并应用成功后回滚入口必须再次出现').toBeVisible()
   await page.unroute('**/api/calibration/jobs/job-acc-solve-1', rolledHandler)
-  expect(capture.js, 'T460 回滚回读对账 JS 异常').toEqual([])
+  expect(capture.js, '回滚回读对账 JS 异常').toEqual([])
 })
 
 /**
  * 回归：显式**取消**默认勾上的「自动配平」后，必须回到旧的固定电平路径（level_dbfs，不带 target_spl_db）。
  *
- * 为什么留这条：默认闭环是 T380 的新默认，但旧路径不能被拆掉 —— 已经有电平预算/手动校准习惯的
+ * 为什么留这条：默认闭环是新的默认，但旧路径不能被拆掉 —— 已经有电平预算/手动校准习惯的
  * 用户要能显式退回；这条用例保证「取消勾选」这条路真的还通（而不是默认改了、旧路径悄悄死掉）。
  */
 test('[accept-calib-legacy-level] 取消「自动配平」后回到旧的固定电平请求（带 level_dbfs）', async ({ page }) => {
@@ -840,7 +840,7 @@ test('[accept-calib-failure] 失败路径显示 daemon 的 code + message 原文
   // ---- 测量 job 失败：E_CAL_TIMEOUT
   const failed = await openCalibrationWithMock(page, { measureOutcome: 'failed' })
   await page.locator('.c3-audible').check()
-  // T380 默认闭环：没有「通道」时开始按钮禁用，先按后台 /groups 派生出的通道填上。
+  // 默认闭环：没有「通道」时开始按钮禁用，先按后台 /groups 派生出的通道填上。
   const failedSubChannels = await backendGroupChannels(page, 'sub')
   const failedFrontChannels = await backendGroupChannels(page, 'front')
   const failedChannels = [...new Set([...failedFrontChannels, ...failedSubChannels])].sort((left, right) => left - right)
@@ -888,7 +888,7 @@ test('[accept-calib-failure] 失败路径显示 daemon 的 code + message 原文
  await page.locator('.c3-step[data-step="4"]').click()
  await page.locator('.c3-apply').click()
  await expect(page.locator('.c3-apply-error')).toBeVisible({ timeout: 30_000 })
-  // T401：合并 apply 对账失败回 409 calibration_fingerprint_mismatch，页面原样展示 code + details + 人话。
+  // 合并 apply 对账失败回 409 calibration_fingerprint_mismatch，页面原样展示 code + details + 人话。
   await expect(page.locator('.c3-apply-error')).toContainText('calibration_fingerprint_mismatch')
   await expect(page.locator('.c3-apply-error')).toContainText('config_fingerprint')
   await expect(page.locator('.c3-apply-error')).toContainText('fnv1a64:mock-model')
@@ -934,7 +934,7 @@ test('[accept-calib-mobile] 校准四步在 412×915 / 360×880 可用', async (
     await settle(page)
     const startBox = await page.locator('.c3-start').boundingBox()
     expect(startBox, '开始测量按钮必须可见').not.toBeNull()
-    // 量化证据：默认闭环（T380）后首屏还剩多少余量（写进日志，便于下次改动对比）。
+    // 量化证据：默认闭环后首屏还剩多少余量（写进日志，便于下次改动对比）。
     console.log('[accept-calib-mobile] ' + viewport.id + ' start.y=' + Math.round(startBox!.y) + ' viewport.h=' + viewport.height)
     expect(startBox!.y, '开始测量按钮不能掉出首屏（' + viewport.id + '）').toBeLessThan(viewport.height)
     await mock.close()

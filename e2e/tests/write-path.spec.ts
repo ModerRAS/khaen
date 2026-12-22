@@ -23,7 +23,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { collectConsole, gotoPage, newContext, shot, writeResult } from '../lib/run'
 
 /**
- * T367：路由预设现在**总是**先弹确认框（有草稿说会丢几项，没草稿说会立刻写入并生效）。
+ * 路由预设现在**总是**先弹确认框（有草稿说会丢几项，没草稿说会立刻写入并生效）。
  * E2E 要像用户一样把确认框点掉，否则「没发出写请求」会被判成写路径没接线。
  * 返回是否真的弹出了确认框（没弹 = 契约变了，调用方应当报错）。
  */
@@ -40,7 +40,7 @@ async function acceptPresetConfirm(page: Page): Promise<boolean> {
 
 
 const BASE_URL = process.env.KHAEN_E2E_BASE_URL ?? 'http://127.0.0.1:' + (process.env.KHAEN_E2E_PORT ?? 8799)
-/** 非 chromium 的引擎在证据名后加后缀，避免三引擎共用证据目录时互相覆盖（T423）。 */
+/** 非 chromium 的引擎在证据名后加后缀，避免三引擎共用证据目录时互相覆盖。 */
 function engineSuffix(projectName: string): string {
   return projectName === 'chromium' ? '' : '-' + projectName
 }
@@ -218,7 +218,7 @@ const CASES: CaseSpec[] = [
     control: '「保存缓冲设置」按钮',
     required: true,
     run: async (page) => {
-      // T49：缓冲设置进了折叠面板，且只有改动后才出现「保存缓冲设置」按钮。
+      // 缓冲设置进了折叠面板，且只有改动后才出现「保存缓冲设置」按钮。
       const fold = page.locator('details[data-testid="buffer-settings"]')
       if ((await fold.count()) === 0) throw new Error('CONTROL_DISABLED: 页面没有「缓冲设置」折叠面板')
       await fold.locator('summary').first().click({ timeout: 5000 })
@@ -243,9 +243,9 @@ const CASES: CaseSpec[] = [
     run: async (page) => {
       const button = page.locator('.app-content button', { hasText: '中置并入' }).first()
       await button.click({ timeout: 5000 })
-      // T367：预设总是先确认（这也是判据的一部分：不能一点就改整机路由）
+      // 预设总是先确认（这也是判据的一部分：不能一点就改整机路由）
       const confirmed = await acceptPresetConfirm(page)
-      if (!confirmed) throw new Error('CONTROL_DISABLED: 点预设没有弹出确认框（T367 契约变了）')
+      if (!confirmed) throw new Error('CONTROL_DISABLED: 点预设没有弹出确认框（契约变了）')
     }
   },
   {
@@ -354,7 +354,7 @@ const CASES: CaseSpec[] = [
       const audible = page.locator('.c3-audible')
       if ((await audible.count()) === 0) throw new Error('CONTROL_DISABLED: 新校准页没有出声授权勾选项')
       await audible.check({ timeout: 5000 })
-      // T380：第 1 步默认闭环（目标 80 dB SPL），闭环按通道逐个配平 —— 没有「通道」按钮就该禁用
+      // 第 1 步默认闭环（目标 80 dB SPL），闭环按通道逐个配平 —— 没有「通道」按钮就该禁用
       // （那是新默认的正确行为，不是接线断了）。通道从后台 /groups 派生结果取，不写死通道号。
       const groupsResponse = await page.request.get(BASE_URL + '/api/calibration/groups')
       if (!groupsResponse.ok()) {
@@ -431,7 +431,7 @@ test('[write-path] 写接口全覆盖：无 403/401 + 结构化错误 + 2xx 回�
   try {
     for (const spec of CASES) {
       // Firefox 在 Playwright 下 matchMedia('(pointer: coarse)')=true；路由矩阵的滚轮改格会被
-      // 应用自身触屏守卫忽略（T422 同因）。只跳过这一格，其余写路径照跑；路由写由 Firefox
+      // 应用自身触屏守卫忽略（同因）。只跳过这一格，其余写路径照跑；路由写由 Firefox
       // 的 routing-mobile-edit 用例覆盖。
       if (testInfo.project.name === 'firefox' && spec.id === 'routing-apply') {
         skipped.push({ page: spec.page, control: spec.control, reason: 'Firefox 在 Playwright 下 pointer:coarse：滚轮改格被触屏守卫忽略（路由写路径由 routing-mobile-edit 的 Firefox 用例覆盖）' })
@@ -552,12 +552,12 @@ test('[write-path] 写接口全覆盖：无 403/401 + 结构化错误 + 2xx 回�
 
 /**
  * 顶栏「未应用的改动 → 应用全部」是跨页批量提交的主入口；失败原因以前只取 Error.message，
- * 把 ApiError 的 code/details 吞掉（T406）。这里用真实 daemon 造一个 routing 草稿，
+ * 把 ApiError 的 code/details 吞掉。这里用真实 daemon 造一个 routing 草稿，
  * 从顶栏面板应用（不是页面工具条），确认：① 请求仍由页面 client 带 CSRF 发出；
  * ② 失败面板显示 daemon 原始 `device_offline · 人话`，不是只剩人话或「未知错误」。
  */
-test('[write-path] 顶栏「应用全部」失败保留 daemon code+message（T406）', async ({ browser }, testInfo) => {
-  test.skip(testInfo.project.name === 'firefox', 'Firefox 在 Playwright 下 pointer:coarse：滚轮建路由草稿被触屏守卫忽略；T406 在 chromium/webkit 跑，路由写路径另有 routing-mobile-edit Firefox 用例')
+test('[write-path] 顶栏「应用全部」失败保留 daemon code+message', async ({ browser }, testInfo) => {
+  test.skip(testInfo.project.name === 'firefox', 'Firefox 在 Playwright 下 pointer:coarse：滚轮建路由草稿被触屏守卫忽略；该用例在 chromium/webkit 跑，路由写路径另有 routing-mobile-edit Firefox 用例')
   const suffix = engineSuffix(testInfo.project.name)
   const context = await newContext(browser, 1440, 960, 1)
   const page = await context.newPage()
@@ -600,10 +600,10 @@ test('[write-path] 顶栏「应用全部」失败保留 daemon code+message（T4
 /**
  * 设备与映射页的预设也走顶栏「未应用的改动 → 应用全部」。它的 applyPreset() 以前失败时只 toast
  * 详细原因、返回 false，pending 层再 throw 一句通用「应用失败：草稿未生效」；于是顶栏失败面板
- * 把链路的步骤 + code · message 吞掉（T408，和 T406/T407 同一类缺陷）。这里从顶栏发起，
+ * 把链路的步骤 + code · message 吞掉（和同类失败回执属于同一类缺陷）。这里从顶栏发起，
  * 让链路停在 POST /api/plan/inspect 的 503，断言面板保留 daemon 原始 code。
  */
-test('[write-path] 设备预设经顶栏「应用全部」失败保留 daemon code+message（T408）', async ({ browser }, testInfo) => {
+test('[write-path] 设备预设经顶栏「应用全部」失败保留 daemon code+message', async ({ browser }, testInfo) => {
   const suffix = engineSuffix(testInfo.project.name)
   const context = await newContext(browser, 1440, 960, 1)
   const page = await context.newPage()
@@ -643,11 +643,11 @@ test('[write-path] 设备预设经顶栏「应用全部」失败保留 daemon co
 
 
 /**
- * T410：系统信息加载失败（GET /api/system/info 非 2xx）旧代码只显示 `detail ?? code`，
+ * 系统信息加载失败（GET /api/system/info 非 2xx）旧代码只显示 `detail ?? code`，
  * 有 message 时就丢掉 daemon code。这里用假后端返回结构化 503（带 details），真实浏览器里
  * 断言页面「加载失败」行保留 `code · message · details` 三段。
  */
-test('[write-path] 系统信息加载失败保留 daemon code/message/details（T410）', async ({ browser }, testInfo) => {
+test('[write-path] 系统信息加载失败保留 daemon code/message/details', async ({ browser }, testInfo) => {
   const suffix = engineSuffix(testInfo.project.name)
   const context = await newContext(browser, 1280, 800, 1)
   const page = await context.newPage()
@@ -684,12 +684,12 @@ test('[write-path] 系统信息加载失败保留 daemon code/message/details（
 
 
 /**
- * T411：日志加载失败（GET /api/system/logs 非 2xx 且不是 logs_unavailable）。旧日志页只处理
+ * 日志加载失败（GET /api/system/logs 非 2xx 且不是 logs_unavailable）。旧日志页只处理
  * unavailable，其它错误落到「没有日志行」= 静默失败；系统页内嵌面板只显示 detail（丢 code）。
  * 这里用假后端返回结构化 500（带 details），真浏览器断言日志页与系统页面板都显示
  * `code · message · details`。
  */
-test('[write-path] 日志加载失败保留 daemon code/message/details（T411）', async ({ browser }, testInfo) => {
+test('[write-path] 日志加载失败保留 daemon code/message/details', async ({ browser }, testInfo) => {
   const suffix = engineSuffix(testInfo.project.name)
   const context = await newContext(browser, 1440, 960, 1)
   const page = await context.newPage()
@@ -1043,7 +1043,7 @@ async function mockSolveBackend(
     }
     await route.continue()
   })
-  // T401：第 4 步「应用」主按钮现在走合并 apply（POST /api/model/calibration {job}）。
+  // 第 4 步「应用」主按钮现在走合并 apply（POST /api/model/calibration {job}）。
   // 这里按 daemon 契约（docs/API.md §7.6）回执：success 回 mode:"merged" 的完整回执；
   // mismatch 回 409 calibration_fingerprint_mismatch（带 config_fingerprint 详情）。
   await page.route('**/api/model/calibration**', async (route) => {
@@ -1224,7 +1224,7 @@ test('[write-path] 校准求解/应用（假后端：真按钮 + 摘要 + 应用
     }
     const applyPost = backend.mutations.find((entry) => entry.method === 'POST' && entry.path === '/api/model/calibration')
     if (applyPost === undefined) {
-      failures.push('[apply] 页面上没有发出合并 apply POST /api/model/calibration（T401 没接线）')
+      failures.push('[apply] 页面上没有发出合并 apply POST /api/model/calibration（没接线）')
     } else {
       if (applyPost.csrf === null || applyPost.csrf.length === 0) failures.push('[apply] 应用 POST 没有带 X-KHAEN-CSRF')
       const mergedBody = JSON.parse(applyPost.bodyText || '{}') as Record<string, unknown>
@@ -1246,7 +1246,7 @@ test('[write-path] 校准求解/应用（假后端：真按钮 + 摘要 + 应用
   }
 })
 
-test('[write-path] 校准合并应用失败：calibration_fingerprint_mismatch 的 code/详情/人话原样显示（T401）', async ({ browser }, testInfo) => {
+test('[write-path] 校准合并应用失败：calibration_fingerprint_mismatch 的 code/详情/人话原样显示', async ({ browser }, testInfo) => {
   const suffix = engineSuffix(testInfo.project.name)
   const context = await newContext(browser, 1440, 960, 1)
   const page = await context.newPage()
@@ -1282,7 +1282,7 @@ test('[write-path] 校准合并应用失败：calibration_fingerprint_mismatch �
 })
 
 /**
- * T409：引擎启停成功后才准备模式配置；prepare 失败时旧代码只把 controlState.error.detail
+ * 引擎启停成功后才准备模式配置；prepare 失败时旧代码只把 controlState.error.detail
  * （daemon message，没有 code/details）塞进失败行，顶栏「最近一次应用」也一起丢掉 daemon 原文。
  * 本地栈默认关闭引擎控制（KHAEN_ALLOW_ENGINE_CONTROL 未设）→ 本用例只把 system/info 的
  * engine.allowed 与 POST /api/system/engine 回执 stub 成成功（写请求仍由页面自己的 client 发），
@@ -1291,7 +1291,7 @@ test('[write-path] 校准合并应用失败：calibration_fingerprint_mismatch �
  * 真实 daemon 这个 503 响应体是扁平的 {error,message,ok}（没有 details）；`details` 的保留由
  * controlErrorMessage 单测与 B5f 静态守卫覆盖。
  */
-test('[write-path] 切模式配置失败保留 daemon code/message（T409）', async ({ browser }, testInfo) => {
+test('[write-path] 切模式配置失败保留 daemon code/message', async ({ browser }, testInfo) => {
   const suffix = engineSuffix(testInfo.project.name)
   const context = await newContext(browser, 1440, 960, 1)
   const page = await context.newPage()

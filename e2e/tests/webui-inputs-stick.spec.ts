@@ -212,7 +212,7 @@ test('校准向导（旧页）任务名：打字后刷新仍在（本机备忘�
   await expect(labelInput).toBeVisible()
   const note = page.locator('[data-testid="calibv2-label-note"]')
   await expect(note).toBeVisible()
-  // 文案在 T406 附近改为「只存在这台浏览器里，不会上传；刷新后还在。」；旧断言还找「本机」。
+  // 文案后来改为「只存在这台浏览器里，不会上传；刷新后还在。」；旧断言还找「本机」。
   await expect(note).toContainText('只存在这台浏览器里')
   await labelInput.click()
   await labelInput.press('ControlOrMeta+a')
@@ -224,7 +224,7 @@ test('校准向导（旧页）任务名：打字后刷新仍在（本机备忘�
 })
 
 
-/** T412：通道属性真点击「应用」——假后端 2xx + 回读一致（PUT 必须带 CSRF，草稿清空）。 */
+/** 通道属性真点击「应用」——假后端 2xx + 回读一致（PUT 必须带 CSRF，草稿清空）。 */
 test('通道属性页：应用成功 → PUT 带 CSRF → 回读一致并清空草稿（假后端 2xx）', async ({ page }) => {
   await pinChinese(page)
   let level = 0
@@ -271,7 +271,7 @@ test('通道属性页：应用成功 → PUT 带 CSRF → 回读一致并清空�
   expect(puts[0]?.id).toBe('out-0')
 })
 
-/** T412：写被接受（2xx）但回读仍是旧值 → 必须报「回读与预期不一致」，不假成功、保留草稿可重试。 */
+/** 写被接受（2xx）但回读仍是旧值 → 必须报「回读与预期不一致」，不假成功、保留草稿可重试。 */
 test('通道属性页：写入 2xx 但回读不一致 → 报回读不一致并保留草稿（假后端）', async ({ page }) => {
   await pinChinese(page)
   let putSeen = false

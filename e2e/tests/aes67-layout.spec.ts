@@ -1,5 +1,5 @@
 /**
- * AES67 页的布局质量判据（T49，用户三条反馈的验收）。
+ * AES67 页的布局质量判据（用户三条反馈的验收）。
  *
  * 用户原话：
  * - 「这个页面设计的是不是有点抽象了 为什么这么长」——手机上整页太长，表被压成一字一行；
@@ -21,7 +21,7 @@ import { gotoPage, newContext, shot, writeResult } from '../lib/run'
 
 const BASE_URL = process.env.KHAEN_E2E_BASE_URL ?? 'http://127.0.0.1:' + (process.env.KHAEN_E2E_PORT ?? 8799)
 
-/** T422：三引擎都跑；非 chromium 的截图/JSON 加引擎后缀，避免并行互相覆盖（chromium 文件名不变）。 */
+/** 三引擎都跑；非 chromium 的截图/JSON 加引擎后缀，避免并行互相覆盖（chromium 文件名不变）。 */
 function engineSuffix(testInfo: TestInfo): string {
   return testInfo.project.name === 'chromium' ? '' : '-' + testInfo.project.name
 }
