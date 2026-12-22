@@ -1,4 +1,4 @@
-//! daemon 离线分析：测量 WAV -> 每通道 IR + 质量门（D-037 / D-041，T24a）。
+//! daemon 离线分析：测量 WAV -> 每通道 IR + 质量门（D-037 / D-041）。
 //!
 //! # 为什么在这里
 //!
@@ -18,7 +18,7 @@
 //!   支持的 PCM 16/24/32 或 IEEE float 32；多声道按该函数的既有口径**算术平均**成单声道
 //!   （报告里如实记录源声道数）。
 //! - **扫频参数是逐通道的显式声明**（[`StimulusSpec`]），不从采集里猜：每个通道取
-//!   `captures[].level_dbfs` / `captures[].sweep`（T371），没有就回落到请求里的
+//!   `captures[].level_dbfs` / `captures[].sweep`（逐采集声明），没有就回落到请求里的
 //!   `stimulus`，再没有才用 `StimulusSpec::default()`——来源逐字段写进报告的
 //!   `channels[].stimulus_source`（见「逐采集生效声明」一节）。声明与实际不一致会被质量门
 //!   如实判为不达标（direct_sound 检查给出实测峰位与声明起点的差），绝不静默对齐。
@@ -57,7 +57,7 @@
 //! 样本数 / 峰位）。绝不重采样、不补零、不静默修正、不猜扫频。质量门不达标**不是错误**：
 //! 那是"分析成功、数据不合格"，写在 report.json 的 verdict 与逐通道 checks 里。
 //!
-//! # 声压与麦克风余量（T370a）
+//! # 声压与麦克风余量（声压余量）
 //!
 //! 采集 WAV 就是麦克风的数字信号，所以"数字上没到满量程"不等于"没有过载"：2026-12-14
 //! N150 + MOTU + UMIK-1（18 dB 增益版）真机实测，驱动电平 -24 dBFS、质量门
@@ -79,14 +79,14 @@
 //! 逐通道质量检查：余量不足即该通道 fail -> 工程 verdict fail（fail-closed，稳定码
 //! [`E_ANALYSIS_MIC_OVERLOAD`]），绝不因为"数字上还没削波"就放行。
 //!
-//! # 逐采集生效声明（T371）
+//! # 逐采集生效声明（逐采集声明）
 //!
 //! 2026-12-14 N150 + MOTU + UMIK-1 真机实测：同一 -24 dBFS 扫频下各声道链路增益差约 **13 dB**
 //! （前置峰值 93 dB SPL、顶置 98–101、低音炮 107.9），而且低音炮必须**带限**扫频（全带宽
 //! 扫过去几乎全静音、只剩一个瞬态，能量门直接报 [`E_ANALYSIS_ONSET`]）。所以"整个工程一个
 //! 项目级 stimulus"不成立：同一工程里不同电平/不同频段测出来的通道必须能一起分析。
 //!
-//! 测量 job（T371）现在把**每个 capture 自己的**声明写进索引（`level_dbfs` 与 `sweep`，
+//! 测量 job（逐采集声明）现在把**每个 capture 自己的**声明写进索引（`level_dbfs` 与 `sweep`，
 //! 其中 `sweep.pre_seconds` **已经包含设备 settle**）。本模块逐通道解析生效声明，优先级：
 //!
 //! 1. `captures[].level_dbfs` / `captures[].sweep`（该通道自己的声明）；
@@ -98,7 +98,7 @@
 //! 回落了、为什么。**不静默**：一条通道只要有一个字段不是来自逐采集声明，报告里就有对应的
 //! 说明。`pre_seconds` 用的是测量时记下的值（settle 已在里面），分析侧**不再加 settle**。
 //!
-//! # 覆盖率判定口径（T371）
+//! # 覆盖率判定口径（逐采集声明）
 //!
 //! 覆盖率检查按**该通道自己的扫频带**要求（文案写清要求来自哪条声明）：
 //!
@@ -110,7 +110,7 @@
 //!   [20, 20000] Hz。1/3 oct 网格最低带是 25 Hz，所以下界要求再抬到 25 Hz：20 Hz 起点的
 //!   低音炮扫频不可能在 25 Hz 以下有可判定的带，否则这条规则永远过不了（正是要它过的那条）。
 //!
-//! 声压 / 麦克风余量（T370a）继续按**实际采集**算，绝不用声明电平去推。
+//! 声压 / 麦克风余量（声压余量）继续按**实际采集**算，绝不用声明电平去推。
 //!
 //! # RT 边界
 //!
@@ -254,7 +254,7 @@ impl std::error::Error for AnalysisError {}
 /// 一次测量用的扫频声明（daemon -> worker 的同一份参数）。
 ///
 /// 全部字段是**声明**而不是推断：分析侧不从采集波形反推扫频形状。字段口径与
-/// khaen_calibration::sweep::SweepStimulus / SweepConfig 一致（T61 时间轴）。
+/// khaen_calibration::sweep::SweepStimulus / SweepConfig 一致（原定 时间轴）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StimulusSpec {
     /// 采集采样率（Hz；必须是 [`ALLOWED_SAMPLE_RATES`] 之一）。
@@ -282,7 +282,7 @@ pub struct StimulusSpec {
 }
 
 impl Default for StimulusSpec {
-    /// T61/T62 声学口径（20 Hz–20 kHz / 5 s / -30 dBFS / 10 ms fade / 3 遍 / 0.5 s gap）
+    /// 原定 声学口径（20 Hz–20 kHz / 5 s / -30 dBFS / 10 ms fade / 3 遍 / 0.5 s gap）
     /// + 旧 rt-host cal_control.rs 的 pre/post 1.5 s 与 0.9 s 尾部。
     fn default() -> Self {
         let stimulus = SweepStimulus::acoustic_default();
@@ -413,7 +413,7 @@ impl StimulusSpec {
         }
         // 上限与 measure worker 的带限 fade 同一口径：带限扫频的 fade 按带内最低频率的 5 个周期加长
         // （20 Hz -> 250 ms，见 crates/measure-tool/src/measure.rs 的 BAND_FADE_CYCLES 与 500 ms 上限）。
-        // 分析侧若继续用 T61 全带宽的 100 ms 上限，带限低音炮采集会被判「stimulus 不可用」
+        // 分析侧若继续用 原定 全带宽的 100 ms 上限，带限低音炮采集会被判「stimulus 不可用」
         // （2026-12-15 真机：ch7 20-200 Hz 带限，fade_ms 250 被拒）。
         if !self.fade_ms.is_finite() || !(0.0..=500.0).contains(&self.fade_ms) {
             return Err(AnalysisError::new(
@@ -517,7 +517,7 @@ fn secs_to_frames(seconds: f64, rate: f64) -> usize {
 }
 
 // ===========================================================================
-// 逐采集生效声明（T371）：capture > request > default
+// 逐采集生效声明（逐采集声明）：capture > request > default
 // ===========================================================================
 
 /// StimulusSpec 的字段名（报告 `stimulus_source.fields` 的键，顺序与 spec 一致）。
@@ -549,7 +549,7 @@ const LOWEST_CENTER_HZ: f64 = DEFAULT_CENTERS_HZ[0];
 /// 一个 stimulus 字段的来源（报告 `stimulus_source.fields` 的值）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StimulusOrigin {
-    /// 测量索引里该通道自己的声明（T371）。
+    /// 测量索引里该通道自己的声明（逐采集声明）。
     Capture,
     /// 请求里的 `stimulus`。
     Request,
@@ -568,7 +568,7 @@ impl StimulusOrigin {
     }
 }
 
-/// 覆盖率判定口径（T371）。
+/// 覆盖率判定口径（逐采集声明）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CoverageRule {
     /// 今天的口径：`valid_low <= min_coverage_hz`（50）且 `valid_high >= max_coverage_hz`（16000）。
@@ -659,7 +659,7 @@ impl CoverageRule {
     }
 }
 
-/// 测量索引里一份采集的扫频声明（T371；索引的 `captures[].sweep`）。
+/// 测量索引里一份采集的扫频声明（逐采集声明；索引的 `captures[].sweep`）。
 ///
 /// 字段全部 `Option`：索引没写就是没声明（回落请求/缺省），不是错误。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -696,7 +696,7 @@ impl CaptureSweepDeclaration {
     }
 }
 
-/// 测量索引里一份采集自己的测量声明（T371）。
+/// 测量索引里一份采集自己的测量声明（逐采集声明）。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CaptureStimulusDeclaration {
     /// 该通道实际驱动电平（dBFS）。
@@ -720,7 +720,7 @@ impl CaptureStimulusDeclaration {
     }
 }
 
-/// 一个通道的生效声明 + 逐字段来源（T371）。
+/// 一个通道的生效声明 + 逐字段来源（逐采集声明）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedStimulus {
     /// 通道（文案里要写）。
@@ -780,7 +780,7 @@ fn pick_field<T: Copy + PartialEq>(
     }
 }
 
-/// 解析一个通道的生效声明（T371）。
+/// 解析一个通道的生效声明（逐采集声明）。
 ///
 /// 优先级见模块文档「逐采集生效声明」；任何字段都不编：上游没给就回落，来源逐字段记录。
 fn resolve_stimulus(
@@ -821,7 +821,7 @@ fn resolve_stimulus(
     spec.repeat_gap_seconds = value;
     fields.insert("repeat_gap_seconds", origin);
     // pre_seconds 的逐采集值**已含设备 settle**（测量 job 写的就是生效值），这里直接用，
-    // 不再叠加 devices.settle_ms/1000（T368 那个坑的成因就是只算了 sweep.pre_seconds）。
+    // 不再叠加 devices.settle_ms/1000（旧实现 那个坑的成因就是只算了 sweep.pre_seconds）。
     let (value, origin) = pick_field(
         declared.sweep.pre_seconds,
         request.pre_seconds,
@@ -1430,7 +1430,7 @@ fn argmax_abs(values: &[f64]) -> usize {
 /// 8. 5 项质量检查（SNR / 峰值余量 / 直达声位置 / 覆盖频段 / 麦克风数字余量）合成 pass；
 ///    声压（`spl_peak_db` / `spl_rms_db`）如实上报但不单独设门，过载由 `mic_headroom` 判。
 ///
-/// 覆盖频段的判定口径由 `coverage_rule` 显式给出（T371）：全带宽通道仍是今天的 50/16000
+/// 覆盖频段的判定口径由 `coverage_rule` 显式给出（逐采集声明）：全带宽通道仍是今天的 50/16000
 /// 口径，带限扫频的通道按它自己声明的频带相对判——见 [`CoverageRule`]。这里不猜"该用哪条"，
 /// 由调用方（[`analyze_project`]）从逐采集声明推出后传进来。
 pub fn analyze_channel(
@@ -1488,7 +1488,7 @@ pub fn analyze_channel(
         ));
     }
 
-    // 声压与麦克风余量（T370a）：采集就是麦克风的数字信号，"数字上没削波"不等于"没超压"。
+    // 声压与麦克风余量（声压余量）：采集就是麦克风的数字信号，"数字上没削波"不等于"没超压"。
     // 峰值取整个采集（与报告里的 capture.peak_dbfs 同源），RMS 取分析窗里的"有声部分"。
     let spl_peak_db = spl_from_dbfs(clip.peak_dbfs, UMIK_SENS_FACTOR_DB);
     let spl_rms_db = spl_summary(&capture[..window_frames], UMIK_SENS_FACTOR_DB).active_rms_spl_db;
@@ -1735,7 +1735,7 @@ pub struct IndexedCapture {
     pub channels: u16,
     /// 采集帧数。
     pub frames: u64,
-    /// 该采集自己的测量声明（T371；索引没写就是空的 -> 回落请求/缺省）。
+    /// 该采集自己的测量声明（逐采集声明；索引没写就是空的 -> 回落请求/缺省）。
     pub stimulus: CaptureStimulusDeclaration,
     /// 多测点位置 id（可选；索引没写 = None）。
     pub position_id: Option<String>,
@@ -2084,7 +2084,7 @@ fn index_string<'a>(
     Ok(text)
 }
 
-/// 解析一份采集的 T371 声明（索引里的 `captures[].level_dbfs` / `captures[].sweep`）。
+/// 解析一份采集的 逐采集声明 声明（索引里的 `captures[].level_dbfs` / `captures[].sweep`）。
 ///
 /// 缺失或 `null` = 没声明（不是错误，回落请求/缺省）；类型不对/非有限 = 索引畸形（带字段名与
 /// 实值报错，不猜）。未知键忽略（将来加字段不至于让旧 daemon 读不动）。
@@ -2282,7 +2282,7 @@ pub fn analyze_project(
 
     let mut analysed: Vec<ChannelAnalysis> = Vec::with_capacity(selected.len());
     let mut inputs: Vec<Value> = Vec::with_capacity(selected.len());
-    // T371：逐通道的生效声明与来源（capture > request > default）。
+    // 逐采集声明：逐通道的生效声明与来源（capture > request > default）。
     let mut stimuli: Vec<ResolvedStimulus> = Vec::with_capacity(selected.len());
     for capture in &selected {
         let path = safe_measurement_path(&measurement_dir, &capture.artifact)?;
@@ -2395,7 +2395,7 @@ pub fn analyze_project(
                 ),
             ));
         }
-        // T371：解析该通道自己的生效声明（逐字段 capture > 请求 > 缺省），并据此分析。
+        // 逐采集声明：解析该通道自己的生效声明（逐字段 capture > 请求 > 缺省），并据此分析。
         let resolved = resolve_stimulus(capture, &request.stimulus)?;
         let mut analysis = analyze_channel(
             capture.channel,
@@ -2630,11 +2630,11 @@ fn report_json(
                     "clipped_samples": analysis.clip.clipped_samples,
                     "clip_longest_run": analysis.clip.longest_run,
                 },
-                // 声压与麦克风余量（T370a）：数字上没削波不代表绝对声压不超标。
+                // 声压与麦克风余量（声压余量）：数字上没削波不代表绝对声压不超标。
                 "spl_peak_db": analysis.spl_peak_db,
                 "spl_rms_db": analysis.spl_rms_db,
                 "mic_headroom_db": analysis.mic_headroom_db,
-                // 逐采集生效声明（T371）：这个通道真正用的刺激 + 逐字段来源（不静默）。
+                // 逐采集生效声明（逐采集声明）：这个通道真正用的刺激 + 逐字段来源（不静默）。
                 "stimulus": stimulus.spec.to_json(),
                 "stimulus_source": stimulus.to_source_json(&request.thresholds),
                 "direct_sound": {
@@ -2725,7 +2725,7 @@ fn report_json(
         json!("A failing quality gate is not an error: the analysis succeeded and the report says why the data is not good enough."),
         json!("Sound pressure uses the UMIK convention SPL = dBFS + 112.2 + SensFactor (SensFactor = -0.011) from khaen_calibration::measure; the daemon reuses that single copy of the constants. spl_rms_db is the active-part rms of the analysed window, not the whole-segment rms, which the leading silence pulls down by about 10 dB."),
     ];
-    // 声压提示（T370a）：只写 notes，**不改变 verdict**——提示不是失败。
+    // 声压提示（声压余量）：只写 notes，**不改变 verdict**——提示不是失败。
     let loudest_spl_db = analysed
         .iter()
         .map(|analysis| analysis.spl_peak_db)
@@ -2736,7 +2736,7 @@ fn report_json(
             SPL_DOMESTIC_NOTE_DB, request.stimulus.level_dbfs
         )));
     }
-    // 逐采集声明（T371）：回落、settle 与覆盖率口径也在全局 notes 里说清（不静默）。
+    // 逐采集声明（逐采集声明）：回落、settle 与覆盖率口径也在全局 notes 里说清（不静默）。
     let fallback_channels: Vec<u32> = stimuli
         .iter()
         .filter(|stimulus| !stimulus.capture_declared)
@@ -3483,7 +3483,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // 声压 / 麦克风余量（T370a）
+    // 声压 / 麦克风余量（声压余量）
     // -----------------------------------------------------------------
 
     /// 把合成采集整体归一到指定峰值（dBFS）：只改增益、不改形状，电平可以精确表达。
@@ -3742,7 +3742,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // 逐采集生效声明与覆盖率口径（T371）
+    // 逐采集生效声明与覆盖率口径（逐采集声明）
     // -----------------------------------------------------------------
 
     /// 请求/声明用的一份扫频声明：pre 可调（其余沿用测试口径 0.2 s / 尾部 0.3 s）。
@@ -3786,7 +3786,7 @@ mod tests {
             .unwrap_or_else(|| panic!("no {name} check in the channel report: {channel}"))
     }
 
-    /// T371 验收 ②：capture 的 sweep 覆盖请求声明——direct_sound 用的是 capture 的 pre，
+    /// 逐采集声明 验收 ②：capture 的 sweep 覆盖请求声明——direct_sound 用的是 capture 的 pre，
     /// 而不是请求里那一份（两者差 0.3 s = 14400 个样本，用错了必然判不过）。
     #[test]
     fn a_capture_declaration_overrides_the_request_stimulus() {
@@ -3869,7 +3869,7 @@ mod tests {
         assert!(outcome.pass, "report: {}", outcome.report);
     }
 
-    /// T371 验收 ③：capture 没有逐采集字段 -> 回落到请求的 stimulus（并写清来源）。
+    /// 逐采集声明 验收 ③：capture 没有逐采集字段 -> 回落到请求的 stimulus（并写清来源）。
     #[test]
     fn a_capture_without_declarations_falls_back_to_the_request() {
         let project = TempProject::new("fallback-request");
@@ -3933,7 +3933,7 @@ mod tests {
         );
     }
 
-    /// T371 验收 ④：capture 与请求都没有声明 -> 缺省（来源写 default，不静默）。
+    /// 逐采集声明 验收 ④：capture 与请求都没有声明 -> 缺省（来源写 default，不静默）。
     #[test]
     fn a_capture_and_request_without_declarations_use_the_default_and_say_so() {
         let project = TempProject::new("fallback-default");
@@ -3991,7 +3991,7 @@ mod tests {
         assert!(outcome.pass, "report: {}", outcome.report);
     }
 
-    /// T371 验收 ⑤（回归）：全带宽 / 没有逐采集声明的通道仍是今天的 50/16000 口径。
+    /// 逐采集声明 验收 ⑤（回归）：全带宽 / 没有逐采集声明的通道仍是今天的 50/16000 口径。
     #[test]
     fn full_band_channels_keep_the_fifty_and_sixteen_kilohertz_coverage_rule() {
         let thresholds = QualityThresholds::default();
@@ -4039,7 +4039,7 @@ mod tests {
         assert!(outcome.pass, "report: {}", outcome.report);
     }
 
-    /// T371 验收 ⑥：带限 20–200 Hz 的通道按它自己的频带相对判。
+    /// 逐采集声明 验收 ⑥：带限 20–200 Hz 的通道按它自己的频带相对判。
     #[test]
     fn band_limited_channels_are_judged_against_their_own_band() {
         let thresholds = QualityThresholds::default();
