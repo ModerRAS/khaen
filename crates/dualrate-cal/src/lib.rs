@@ -39,6 +39,7 @@
     clippy::single_match
 )]
 
+pub mod budget_pipeline;
 pub mod budget_report;
 pub mod crossover;
 pub mod export;
