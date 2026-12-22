@@ -20,7 +20,7 @@
 | `not_found` | 404 | 资源/端点不存在 |
 | `engine_token_invalid` / `no_base_plan` / `no_history` / `busy` | 409 | 两阶段/历史/并发冲突 |
 | `admission_rejected` | 409 | 方案准入拒绝 |
-| `plan_abi_unsupported` | 409 | plan 需要 ABI v4（`post_fir`），但当前 rt-host 不支持（旧 rt-host 无 `plan_abi_max`/值 < 4，或控制 status 不可得）；daemon 在转发 prepare 前拒绝，当前方案不变（T403b 版本门） |
+| `plan_abi_unsupported` | 409 | plan 需要 ABI v4（`post_fir`），但当前 rt-host 不支持（旧 rt-host 无 `plan_abi_max`/值 < 4，或控制 status 不可得）；daemon 在转发 prepare 前拒绝，当前方案不变（ABI v4 版本门） |
 | `model_structure_mismatch` | 409 | 请求的方案需要通道模型里不存在的 DAC 行（audio-profile commit 拒绝，且**不写任何东西**） |
 | `unsupported` | 501 | op 存在但未实现（不假成功） |
 | `not_wired` | 503 | 后端能力未接线（不假成功） |
@@ -69,7 +69,7 @@
 | GET | `/api/system/logs?unit=&lines=` | `unit` ∈ `daemon`/`rt-host`（也接受 `rt_host`；其它值 400 `invalid_request`，details 给 `allowed`）；`lines` ∈ 1..=500（默认 200）。200 → `{ok, schema:"khaen-system-logs/v1", unit, unit_name, requested_lines, lines:[...], truncated, source:"journalctl", reason:null}`；journalctl 不可用 → 503 `logs_unavailable` + details{reason,unit}（不展示假数据） |
 | GET | `/api/system/diagnostics` | **附件下载**：`Content-Disposition: attachment; filename=...`，正文为诊断包（非内联 JSON）；前端用带认证的 blob 下载，不走 JSON 解析 |
 
-### 3.1 采样率回读字段（T392：rt-host 只读 `/proc/asound` 补 `device_rate`）
+### 3.1 采样率回读字段（rt-host 只读 `/proc/asound` 补 `device_rate`）
 
 `/api/status` 的 `format.device_rate` / `format.rate_asserted` 是**设备此刻实际播放速率**的回读
 结论，不再是“rt-host 没配速率监督器就永远 `null`”。数据来源按优先级取：
@@ -102,7 +102,7 @@
 ## 4. 控制面（两阶段）
 | 方法 | 路径 | 请求 | 说明 |
 |---|---|---|---|
-| POST | `/api/mute` | `{mute:bool}`（旧名 `muted` 作为别名接受） | 静音立即生效，响应带真实回执（mute/muted 均回传）+ `persisted` / `persist_reason`（用户意图是否写进 `model.json`；见 §14）+ `latch_cleared`（T47：这次解除静音顺带清掉的陈旧安全锁存说明；null = 没清）。解除静音要先过设备健康门：不健康 → **409 `E_MUTE_BLOCKED_BY_DEVICE`** 且不发请求（§4.2） |
+| POST | `/api/mute` | `{mute:bool}`（旧名 `muted` 作为别名接受） | 静音立即生效，响应带真实回执（mute/muted 均回传）+ `persisted` / `persist_reason`（用户意图是否写进 `model.json`；见 §14）+ `latch_cleared`（这次解除静音顺带清掉的陈旧安全锁存说明；null = 没清）。解除静音要先过设备健康门：不健康 → **409 `E_MUTE_BLOCKED_BY_DEVICE`** 且不发请求（§4.2） |
 | POST | `/api/prepare` | `{plan_path, plan_sha256}`（**必填**，缺省视为 400） | 方案草稿 -> `{ok, engine_token, graph_id, action, budget}`；v4 方案在旧 rt-host 上 409 `plan_abi_unsupported`（不转发 prepare，当前方案不变） |
 | POST | `/api/commit` | `{engine_token}` | 生效 -> `{ok, version, graph_id, applied_block}` |
 | POST | `/api/abort` | `{engine_token}` | 丢弃草稿 -> `{ok, aborted}` |
@@ -118,7 +118,7 @@
 - mode（走 `/api/surface {surface:"mode", data:{mode:"off"|"on"|"aes67"}}`）
 - format（走 `/api/surface {surface:"format", data:{sample_rate?,chunksize?,channels?}}` 或 `/api/format`）
 
-### 4.1 MOTU 设备控制（T57 实际实现）
+### 4.1 MOTU 设备控制（实际实现）
 | 方法 | 路径 | 请求 | 成功响应 |
 |---|---|---|---|
 | GET | `/api/motu` | — | 见 §3（只读设备快照） |
@@ -129,7 +129,7 @@
 - `writes_device` 必须如实：prepare=false、commit 成功=true；失败时不得显示成已写入。
 - **`/api/mute` 是应用输出软件静音，不写 MOTU/CueMix**：成功 200 只返回控制面回执 + `muted` 别名；没有 `motu` 字段，也不因 mute/unmute 改变任何 CueMix 状态。MOTU 控制是同一项目内的独立可选模块，只由 `/api/motu*` 的显式设备操作驱动。
 
-### 4.2 解除静音的设备健康门（T47，2026-12-13 现场修复）
+### 4.2 解除静音的设备健康门（2026-12-13 现场修复）
 
 **现场**：用户点网页「保存并重启」后没声音；此后在网页解除静音也像没反应——手动给 rt-host 发
 `{"op":"mute","mute":false}` 返回 `ok:true, mute:false`，但 1 s 后 `status` 又变回 `mute=true`，
@@ -148,7 +148,7 @@
 
 | 步骤 | 行为 |
 |---|---|
-| 1 设备健康判据 | `device_health()` 当场判定：daemon 监督器生命周期 `absent` → 不健康；rt-host 自报 `device_state=absent`/`absent_since!=null`/`fault!=null`/`runtime_state=faulted`/`silent=true&&mute=false` → 不健康。**速率判据只看真实的 `device_rate` 与 `plan_rate` 是否不一致**（两者都是正整数且不等才判故障，文案点名两个数值）；`device_rate=null`（没配速率断言/老设备/监督器未接线）**不产生故障**，嵌套 `device.rate_asserted` 只在监督器接线时作为故障文案的补充说明、从不单独触发。未知 ≠ 不匹配（T72：旧实现把 `rate_asserted=false` 当故障，导致 Web UI 解除静音被 409 假拒）。**锁存本身不算"此刻坏着"**（否则判据变成死结） |
+| 1 设备健康判据 | `device_health()` 当场判定：daemon 监督器生命周期 `absent` → 不健康；rt-host 自报 `device_state=absent`/`absent_since!=null`/`fault!=null`/`runtime_state=faulted`/`silent=true&&mute=false` → 不健康。**速率判据只看真实的 `device_rate` 与 `plan_rate` 是否不一致**（两者都是正整数且不等才判故障，文案点名两个数值）；`device_rate=null`（没配速率断言/老设备/监督器未接线）**不产生故障**，嵌套 `device.rate_asserted` 只在监督器接线时作为故障文案的补充说明、从不单独触发。未知 ≠ 不匹配（旧实现曾把 `rate_asserted=false` 当故障，导致 Web UI 解除静音被 409 假拒）。**锁存本身不算"此刻坏着"**（否则判据变成死结） |
 | 2 健康 | 先 `clear_fault()` 清掉陈旧锁存，再下发 `mute=false`；响应带 `latch_cleared`（人读说明），审计里一条 `outcome=latch_cleared` |
 | 3 不健康 | **不发任何 mute 请求**，返回 409 `E_MUTE_BLOCKED_BY_DEVICE`（`details.device` = 监督器 + rt-host 相关字段，`details.fault` = 逐条原因，`details.retry` = 恢复后重试）。`desired_mute` 也不写（不留假成功），消息里说明"设备恢复后再试" |
 | 4 `mute:true` | 与以前一样：加静音永远安全，不过健康门 |
@@ -189,7 +189,7 @@
 - SAP：daemon 懒启动 RFC 2974 监听（224.2.127.254:9875，KHAEN_SAP_INTERFACE 可指定接口），只做发现，不自动改配置；profile 是 khaen_aoip_aes67::input_profile 的确定性 JSON（destination/port/payload_type/channels/channel_order/...），无法解析时 profile=null + profile_error 稳定码。
 - 兼容：旧的 KHAEN_AES67_GROUP/KHAEN_AES67_ADDITIONAL_STREAMS 启动配置仍可用；rt-host 检测到 KHAEN_AES67_INPUT_FILE 时以设置文件为准（与 KHAEN_AES67_SDP/KHAEN_AES67_ADDITIONAL_STREAMS 同时给出会 fail-closed，标量 KHAEN_AES67_GROUP 等被忽略并打印警告）。
 
-### 5.6.1 输入缓冲 / 自适应抖动（T311/T311b 的状态出口，T311c 接进 WebUI）
+### 5.6.1 输入缓冲 / 自适应抖动（状态出口，已接入 WebUI）
 
 **数据来源只有一处**：rt-host 状态文件（默认 `/var/lib/khaen/rt-host-status.json`，`KHAEN_RT_STATUS_FILE` 可改）的 `input_buffers[]`。rt-host 控制通道的 `channels_status.input_streams[].mode/mode_source` 是**启动配置推导值**（mode 由 `config.adaptive` 算出，mode_source 由启动时的每流 mode 来源给出），不是运行中的实时状态，daemon 不拿它填本端点的 mode/target。
 
@@ -215,7 +215,7 @@
 | 字段 | 语义 / null 原因 |
 |---|---|
 | `stream_id` | 稳定流标识 `group:port`（与设置文件同格式）；`stream_id_reason` 说明为 null 的原因 |
-| `mode` | `fixed` / `adaptive`（实时值）；**不从配置推导**。缺省流的实时值是 `adaptive`（T311e 起缺省即自适应）。非法字符串 → `null` + `mode_reason`（不猜 fixed） |
+| `mode` | `fixed` / `adaptive`（实时值）；**不从配置推导**。缺省流的实时值是 `adaptive`（缺省即自适应）。非法字符串 → `null` + `mode_reason`（不猜 fixed） |
 | `mode_source` | `default`（设置文件**没写**该流 mode = 跑缺省值，现在等于 adaptive）/ `config`（设置文件显式写了 fixed 或 adaptive）；`mode_source_reason` 同上。**它回答的是「这个 mode 是配的还是缺省给的」，不是「mode 是什么」** |
 | `target_ms` | 当前目标缓冲延迟（毫秒；rt-host 用 `latency_frames * 1000 / plan_rate` 算出）；`target_ms_reason` |
 | `latency_frames` | 当前目标延迟（帧）；`latency_frames_reason` |
@@ -227,7 +227,7 @@
 | `counters` | 见下 |
 | `reasons` | 该流逐字段缺失原因（路径 → 原因）；正常为空对象 |
 
-`adjustments[]` 每项（T311d 起 rt-host 落盘全部字段）：
+`adjustments[]` 每项（rt-host 落盘全部字段）：
 
 - `before_frames` / `after_frames`：调整前后的目标帧数。
 - `reason`：方向（`startup` / `raise` / `lower`）。
@@ -235,7 +235,7 @@
 - `deficit_frames`：本次决策依据的缺口估计（帧）。抬升 = 迟到峰值推出的 needed；下调 = 最近窗口的 needed。
 - `floor_frames`：本次决策时的失败记忆下限（帧；0 = 还没有欠载证据）。= 最近一次欠载证据时的目标 + margin。
 - `at_ns`：决策时刻（**单调钟 ns，不是墙钟**；只能用于记录之间的先后/间隔）。
-- `cause_reason` / `deficit_frames_reason` / `floor_frames_reason`：只有对应值为 `null` 时才给稳定原因。当前 rt-host 会落这三列，**正常是「有值 + reason 为 null」**；`null` 只可能来自旧 rt-host（T311d 之前写入的状态文件）或一条被截断的记录——这时 daemon 既不会从 `reason` 反推 cause，也不会把缺口/下限算出来，并在 `streams[].reasons` 里同时给出逐字段原因（键 `cause` / `deficit_frames` / `floor_frames`）。
+- `cause_reason` / `deficit_frames_reason` / `floor_frames_reason`：只有对应值为 `null` 时才给稳定原因。当前 rt-host 会落这三列，**正常是「有值 + reason 为 null」**；`null` 只可能来自旧 rt-host（旧版写入的状态文件）或一条被截断的记录——这时 daemon 既不会从 `reason` 反推 cause，也不会把缺口/下限算出来，并在 `streams[].reasons` 里同时给出逐字段原因（键 `cause` / `deficit_frames` / `floor_frames`）。
 
 `counters`：`underruns`（累计欠载，真值）、`underruns_after_decrease`（最近一次下调后的欠载块数；没有自适应快照时 `null` + 原因）、`not_due`/`skips`（这条链上**不存在**的计数：host 生产环没有 NotDue/Skips 状态）→ `null` + 各自 `*_reason`，**不填 0**（0 在这些字段上等于「健康」，会被误读）。
 
@@ -272,7 +272,7 @@
 
 WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / target_ms / latency_frames / probe min…max / 调整次数 / 最近调整（原因 + 前后帧与 ms + 相对最新一条的间隔）/ underruns，并提供 fixed/adaptive 与 latency_ms 的编辑（保存后显示「等 rt-host 重启后生效」，不显示已生效）。没写 mode 的流按**生效模式**显示 adaptive，并在编辑区标注「这是默认值」（`mode_source=default`）；切换控件保持可用，只把真正改过的字段写进 PUT。
 
-### 5.6.2 缺省：自适应默认开启 + 初始 4 ms（T311e，2026-12-12）
+### 5.6.2 缺省：自适应默认开启 + 初始 4 ms（2026-12-12）
 
 | 项 | 缺省 | 说明 |
 | --- | --- | --- |
@@ -293,7 +293,7 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
 | POST | `/api/plan/upload` | 二进制 plan 与 sha 校验头（见 daemon 实现） | 201 首次、200 已存在（dedup）、400 sha 不符；响应 `{ok, stored_path, sha256, dedup}` |
 
 ## 7. 校准（calibration）——实际形状（backend 已实现并被测试锁定，本表即 canonical）
-现状：uploads/wizard/jobs/artifacts 已可用；生产后端为 JobManager + OfflineJobBackend（`KHAEN_CAL_BACKEND=off` 可关；初始化失败 → not_wired + 真实 reason）。C3b1 起同一 JobManager 也能驱动 **rt-host 真实测量 job**（kind `single_point_rt_host`，见 §7.2）；C3b2a 起测量成功后会调用 rt-host `cal_solve` 产出 predicted-only 的 `design.json`；C3b2b 起 job 还会执行 `compile`：把 rt-host 写出的 plan 字节**读回来自己校验**（sha256/KHAENPLN/ABI v3/graph_id）并落 `plan/plan.bin` + `compile/compile-report.json`。plan 的**应用**仍由用户显式两阶段控制面操作（prepare → commit）完成，job 不自动 apply。T28 起同一 JobManager 还能跑**求解 job**（kind `calibration_solve`，见 §7.3）：**不测量、不开设备**，吃工程目录里已落盘的测量/分析产物 + 按组目标曲线，产出 `projects/<id>/solution/solution.json` + `projects/<id>/plan/plan.bin`（判定恒 `PREDICTED_ONLY`）。**下表是前端必须适配的实际形状**；标【加法】的字段是已落地的增量。
+现状：uploads/wizard/jobs/artifacts 已可用；生产后端为 JobManager + OfflineJobBackend（`KHAEN_CAL_BACKEND=off` 可关；初始化失败 → not_wired + 真实 reason）。C3b1 起同一 JobManager 也能驱动 **rt-host 真实测量 job**（kind `single_point_rt_host`，见 §7.2）；C3b2a 起测量成功后会调用 rt-host `cal_solve` 产出 predicted-only 的 `design.json`；C3b2b 起 job 还会执行 `compile`：把 rt-host 写出的 plan 字节**读回来自己校验**（sha256/KHAENPLN/ABI v3/graph_id）并落 `plan/plan.bin` + `compile/compile-report.json`。plan 的**应用**仍由用户显式两阶段控制面操作（prepare → commit）完成，job 不自动 apply。同一 JobManager 还能跑**求解 job**（kind `calibration_solve`，见 §7.3）：**不测量、不开设备**，吃工程目录里已落盘的测量/分析产物 + 按组目标曲线，产出 `projects/<id>/solution/solution.json` + `projects/<id>/plan/plan.bin`（判定恒 `PREDICTED_ONLY`）。**下表是前端必须适配的实际形状**；标【加法】的字段是已落地的增量。
 
 **字段命名（2026-11-26 裁决 H）**：job 对象用 `id`/`status`（crates/daemon tests 已锁定）；只有创建响应与 cancel 回执用 `job_id`，cancel 同时回 `status` 和 `state` 两字段（同源别名）。前端解析可对 job_id|id、state|status 双接受做防御，但契约测试必须断言本表的实际 canonical 形状。
 
@@ -302,9 +302,9 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
 | POST | `/api/calibration/uploads` | 原始字节 body（不是 multipart；Content-Type 只接受 `application/octet-stream` / `audio/wav`；≤64 MiB）。**上传不解析内容**：plan 字节与 WAV 都走这里，内容格式在使用它的 job 阶段校验 | `{upload_id, sha256, bytes, created}`（201 首次 / 200 已存在去重；`upload_id` = 内容 sha256；**无 schema 字段**）；不支持的 Content-Type 400 M1 |
 | GET | `/api/calibration/jobs` | `?limit=&offset=`（1..=200） | `{ok, schema, available, reason?, engine?, active_job_id?, total, limit, offset, jobs:[{id, kind, status, verdict?, created_at, created_unix, started_at?, finished_at?, updated_unix, progress, duration_ms?, error?:{code,message}, reason?}], reasons}` |
 | POST | `/api/calibration/jobs` | `{kind:"single_point_offline", inputs:{plan_sha, baseline_upload_id, applied_upload_id, centers_hz:[...], tolerance_db, min_bands}}`（同刻只允许一个 active job，冲突 409 `switch_busy`；`plan_sha` = plan 字节上传到 `/api/calibration/uploads` 得到的 upload_id，不是文件路径）。同一路由也接受 `kind:"single_point_rt_host"`（§7.2）、`kind:"single_point_measure"`（只录测量，不求解）与 `kind:"calibration_solve"`（§7.3 求解） | 202 `{ok, job_id, state, location}` |
-| GET | `/api/calibration/jobs/{id}` | — | `{ok, schema, job:{id, kind, status, step?, verdict?, created_at, created_unix, started_at?, finished_at?, updated_unix, progress, duration_ms?, engine?, steps:[{name,status,started_at?,finished_at?,sha256?,detail?}], artifacts:[{name,sha256,bytes,content_type,downloadable}], inputs?, result?, error?:{code,message}, reason?, apply_state, applied_version?, applied, apply:{state, applied_version?, previous_version?, applied_at?, plan_sha256?, error?:{code,message}}}, result, artifacts, error, reasons}`（顶层 result/artifacts/error 与 job 内同源【加法】；`applied` 与 `apply.error` 是 T38【加法】：`applied = (apply_state == "applied")`，`apply.error` 是最近一次 apply **对账**失败（daemon 侧稳定码，如 `E_SOLVE_PLAN_MISMATCH`/`plan_unavailable`）+ 人读消息，成功 commit 后为 null；控制面 prepare/commit 自己的业务错误仍只在当次响应的 M1 错误体里，不写进 job） |
+| GET | `/api/calibration/jobs/{id}` | — | `{ok, schema, job:{id, kind, status, step?, verdict?, created_at, created_unix, started_at?, finished_at?, updated_unix, progress, duration_ms?, engine?, steps:[{name,status,started_at?,finished_at?,sha256?,detail?}], artifacts:[{name,sha256,bytes,content_type,downloadable}], inputs?, result?, error?:{code,message}, reason?, apply_state, applied_version?, applied, apply:{state, applied_version?, previous_version?, applied_at?, plan_sha256?, error?:{code,message}}}, result, artifacts, error, reasons}`（顶层 result/artifacts/error 与 job 内同源【加法】；`applied` 与 `apply.error` 是【加法】：`applied = (apply_state == "applied")`，`apply.error` 是最近一次 apply **对账**失败（daemon 侧稳定码，如 `E_SOLVE_PLAN_MISMATCH`/`plan_unavailable`）+ 人读消息，成功 commit 后为 null；控制面 prepare/commit 自己的业务错误仍只在当次响应的 M1 错误体里，不写进 job） |
 | POST | `/api/calibration/jobs/{id}/cancel` | — | `{ok, job_id, status, state}`（状态字符串 `cancelled`；status/state 同源别名） |
-| POST | `/api/calibration/jobs/{id}/apply` | 旧单发 `{}` / 两阶段 `{stage:"prepare"}`、`{stage:"commit" 或 "abort", engine_token}`（stage 缺省 = 旧单发；未知字段 400；token 只能消费一次） | prepare 200 = 控制面 prepare 体 + 【加法】`{stage:"prepare", job_id, plan_sha256, previous_version, engine_token}`；commit 200 = `{stage:"commit", applied:true, job_id, applied_version, applied_block, graph_id, sha256, previous_version, readback, job, reasons}`；abort 200 = `{stage:"abort", aborted:true, job_id, plan_sha256, control}`；未知/已消费 token 409 `engine_token_invalid`；**kind `calibration_solve` 自 T38 起同一端点可用**（plan 在工程目录；下发前先与 `solution.json` / 工程 `manifest.sha256` / job 报告四方对账，不符 409 `E_SOLVE_PLAN_MISMATCH`，见 §7.3）；同一 job 已有应用回执再 apply → 409 `apply_already_applied`（details.receipt 给既有回执，不重复下发） |
+| POST | `/api/calibration/jobs/{id}/apply` | 旧单发 `{}` / 两阶段 `{stage:"prepare"}`、`{stage:"commit" 或 "abort", engine_token}`（stage 缺省 = 旧单发；未知字段 400；token 只能消费一次） | prepare 200 = 控制面 prepare 体 + 【加法】`{stage:"prepare", job_id, plan_sha256, previous_version, engine_token}`；commit 200 = `{stage:"commit", applied:true, job_id, applied_version, applied_block, graph_id, sha256, previous_version, readback, job, reasons}`；abort 200 = `{stage:"abort", aborted:true, job_id, plan_sha256, control}`；未知/已消费 token 409 `engine_token_invalid`；**kind `calibration_solve` 同一端点可用**（plan 在工程目录；下发前先与 `solution.json` / 工程 `manifest.sha256` / job 报告四方对账，不符 409 `E_SOLVE_PLAN_MISMATCH`，见 §7.3）；同一 job 已有应用回执再 apply → 409 `apply_already_applied`（details.receipt 给既有回执，不重复下发） |
 | POST | `/api/calibration/jobs/{id}/rollback` | 同 apply | 同 apply |
 | POST | `/api/model/calibration` | 产物 JSON（`khaen-delay-proposal/v1`，body 直接是产物本身）**或** `{"job":"job-00xx"}`（daemon 自己从该求解 job 的工程目录生成产物，推荐）；≤4 MiB | 200 `{ok:true, mode:"merged", graph_id, model_written:true, applied:{version, config_version, dac_channels, apply_at, latency, calibration, modal_eq, artifact}, model_before, model_routing, source?}`；详见 §7.6。**默认行为不变**：raw 的 `/jobs/{id}/apply` 一个字节都不动 |
 | GET | `/api/calibration/jobs/{id}/artifacts/{name}` | — | 二进制/JSON 产物（白名单 + manifest sha 重算，校验失败 400/404） |

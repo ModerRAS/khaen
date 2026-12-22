@@ -27,11 +27,11 @@
 
 ### 3.1 post_fir（ABI v4，可选；引擎已支持，daemon 默认仍走 v3）
 
-**背景**：T403a 的混合相位/零相位 per-lane FIR 设计核要修的是「MIMO 矩阵合并之后的每只喇叭」
+**背景**：混合相位/零相位 per-lane FIR 设计核要修的是「MIMO 矩阵合并之后的每只喇叭」
 （含低音炮、折叠之后）；ABI v3 在 matrix 之后只有 protection 的延迟/极性/增益/PEQ，没有 FIR 槽位。
 
 **备选与否掉的理由**：① 路线 A「pre-matrix 复用 crossover 槽」不动 ABI，但只能修内容声道、修不到矩阵/
-低音炮之后（T403a 报告中的 ch7/sub 残差）；② 扩展 protection 塞 FIR 会让既有 PEQ/合并 apply 全部
+低音炮之后（此前实验报告中的 ch7/sub 残差）；② 扩展 protection 塞 FIR 会让既有 PEQ/合并 apply 全部
 理解新字段；③ 新开 `PlanV4` 包装则 host/rt-host/admission 都要版本分发，代码重复。
 
 **选择**：新增可选区段 `SectionKind::PostFir = 6`（`matrix → post_fir → protection`），复用 crossover
@@ -39,23 +39,23 @@
 （graph_id 用 `khaen-plan/v4` 域）；老 rt-host 收到 v4 `UnsupportedAbi(4)` fail-closed。
 
 **延迟口径**：`post_fir` 统一声明 `latency_samples`（对齐目标，不是 `(taps−1)/2`）；每 lane 冲激峰
-不得早于声明值，允许更晚（T403 实测 budget +1..2、低频/超低 +68..123）。准入/图延迟预算按
+不得早于声明值，允许更晚（实测 budget +1..2、低频/超低 +68..123）。准入/图延迟预算按
 `max(声明, 各 lane 峰)` = worst-lane 峰位计；`PlanGraph::estimated_latency_samples()` 报 matrix + post_fir。
 
 **边界（2026-12-16 更新）**：ABI v4 已落到 core / plan-builder / admission / host 图，并接到
 daemon 的 model 编译（`eb5ee55`，仅当传入 `CompileConfig.post_fir`）、prepare 前 ABI 版本门（`9f1810b`）、
 校准产物可选 `fir_lanes` → 编译/合并 apply/启动重放/GET 延迟（`57c87d8`）；FIR 产出方的拼装桥
-`attach_fir_lanes_to_artifact` 已加（真实 22-lane 工程离线验证见 T403b real-artifact 报告）；每 lane 质量门/回退决策
+`attach_fir_lanes_to_artifact` 已加（真实 22-lane 工程离线验证见验证报告）；每 lane 质量门/回退决策
 `calibration::post_fir`（`design_post_fir_lanes`：`accepted && passed` + f32 有限 + taps 对齐才出 `FirLaneDesign`，
-门失败/设计错误的 lane 省略、由拼装桥补 δ@D；真实 full-1215-1004 IR 回放复现 T403a-6 门表：主通道 0/2/5 过、1/3/4 不过，
-ch7 平直目标也过门但按 T403a-5 建议由调用方省略）已加；**solve job 现在只在请求显式给 `inputs.fir` 时**调用
+门失败/设计错误的 lane 省略、由拼装桥补 δ@D；真实 full-1215-1004 IR 回放复现此前实验的门表：主通道 0/2/5 过、1/3/4 不过，
+ch7 平直目标也过门但按此前实验建议由调用方省略）已加；**solve job 现在只在请求显式给 `inputs.fir` 时**调用
 `design_post_fir_lanes` 并产出 `solution.fir_lanes` + `solution.fir`、编译 ABI v4 plan（无 `inputs.fir` 仍逐字节 v3）；
 `artifact_from_solution` 把 `solution.fir_lanes` 原样带进校准产物并 fail-closed 重解析；合并 apply（`POST /api/model/calibration`
 的 artifact 或 `{"job":...}`）据此把 FIR 编进 machine model v4。`inputs.fir` 必填 `taps`/`band_hz`/`latency_samples`/`lanes`
 （明确列哪些 DAC lane 设计，其余 lane 一律 δ@D），可选平滑/boost/cut/band_cap/limits/phase_policy（缺省按 MixedPhaseSpec）；
 不是默认路线。
 **未接**：model v2（未采用，走校准产物加法字段）、离线工程产物流水线/WebUI 的 FIR 显示、设备加载 v4/声学验证。
-生产默认仍 v3（无 `inputs.fir` 的请求不设 post_fir、不产出 v4）；待 T403 语义路线拍板。引擎支持 v4 不等于生产启用 v4。
+生产默认仍 v3（无 `inputs.fir` 的请求不设 post_fir、不产出 v4）；待 post_fir 语义路线拍板。引擎支持 v4 不等于生产启用 v4。
 
 **违背信号**：v4 文件被旧 rt-host 接受并照跑（忽略 FIR）；准入/图用 `(taps−1)/2` 报 post_fir 延迟；
 无 post_fir 的 v3 方案字节或 graph_id 变化；daemon 在未拍板前默认产出 v4。
@@ -65,7 +65,7 @@ ch7 平直目标也过门但按 T403a-5 建议由调用方省略）已加；**so
 | 模块 | 处置 | 说明 |
 | --- | --- | --- |
 | designer（FIR 工具箱） | 迁入 | 纯数学，测试充分 |
-| calibration 数学（去卷积、PEQ 拟合、T64/T65/T66） | 迁入 | 校准核心 |
+| calibration 数学（去卷积、PEQ 拟合等） | 迁入 | 校准核心 |
 | mimo-design（solve/quality/authority/limits/objective） | 迁入 | v2 新写的求解能力 |
 | modal-design / room-sim | 迁入 | 离线设计工具 |
 | aoip-aes67（SDP/RTP/抖动缓冲） | 迁入 | 协议细节已踩过坑 |
@@ -80,69 +80,69 @@ ch7 平直目标也过门但按 T403a-5 建议由调用方省略）已加；**so
 
 三份契约见 `CONTRACTS.md`：方案文件 ABI v3/v4、主机控制协议、校准产物 manifest。
 
-## 6. 工作分解（WBS）
+## 6. 工作分解（按交付波次）
 
-依赖标记：→ 表示前置。估时单位为人日。
+依赖列列出前置里程碑。估时单位为人日。
 
 ### 波次 0：仓库与契约（M0/M1，2 天）
 
-| ID | 任务 | 依赖 | 验收 |
-| --- | --- | --- | --- |
-| T00 | 分支整理：历史留在 `legacy/pre-rewrite`，`main` 从骨架重开 | — | 两条分支都可拉取；main 无旧历史 |
-| T01 | 设计说明（本文件）+ 三份契约 | — | 评审通过，契约含字段级定义 |
-| T02 | cargo workspace 骨架（空 crate 可编译） | T01 | `cargo check --workspace` 通过 |
-| T03 | CI：fmt / clippy(D) / test / 门禁 | T02 | CI 绿；未过则合并被挡 |
-| T04 | 证据外置规则 + .gitignore | T01 | 仓库内无 evidence/artifacts |
+| 任务 | 依赖 | 验收 |
+| --- | --- | --- |
+| 分支整理：历史留在 `legacy/pre-rewrite`，`main` 从骨架重开 | — | 两条分支都可拉取；main 无旧历史 |
+| 设计说明（本文件）+ 三份契约 | — | 评审通过，契约含字段级定义 |
+| cargo workspace 骨架（空 crate 可编译） | 设计与契约 | `cargo check --workspace` 通过 |
+| CI：fmt / clippy(D) / test / 门禁 | 工作区骨架 | CI 绿；未过则合并被挡 |
+| 证据外置规则 + .gitignore | 设计与契约 | 仓库内无 evidence/artifacts |
 
 ### 波次 1：数学库迁入（M2，4 天）
 
-| ID | 任务 | 依赖 | 验收 |
-| --- | --- | --- | --- |
-| T10 | core：方案文件 v3 + 卷积内核 + RT 类型 | T02 | 解析/序列化往返一致；内核与旧实现逐样本一致（对拍） |
-| T11 | designer 迁入 | T02 | 原测试全绿 |
-| T12 | calibration 数学迁入（去掉仓库外证据依赖） | T02 | 原测试全绿；无外部路径引用 |
-| T13 | mimo-design 迁入（含 quality/authority/limits） | T02 | 2699 基线对应用例全绿 |
-| T14 | modal-design / room-sim 迁入 | T02 | 原测试全绿 |
-| T15 | aoip-aes67 迁入 | T02 | 原测试全绿 |
-| T16 | rt-check 迁入 + 接 CI | T03 | 门禁可跑；故意违规能红 |
+| 任务 | 依赖 | 验收 |
+| --- | --- | --- |
+| core：方案文件 v3 + 卷积内核 + RT 类型 | 工作区骨架 | 解析/序列化往返一致；内核与旧实现逐样本一致（对拍） |
+| designer 迁入 | 工作区骨架 | 原测试全绿 |
+| calibration 数学迁入（去掉仓库外证据依赖） | 工作区骨架 | 原测试全绿；无外部路径引用 |
+| mimo-design 迁入（含 quality/authority/limits） | 工作区骨架 | 2699 基线对应用例全绿 |
+| modal-design / room-sim 迁入 | 工作区骨架 | 原测试全绿 |
+| aoip-aes67 迁入 | 工作区骨架 | 原测试全绿 |
+| rt-check 迁入 + 接 CI | CI 门禁 | 门禁可跑；故意违规能红 |
 
 ### 波次 2：新 host 引擎（M3，6 天）
 
-| ID | 任务 | 依赖 | 验收 |
-| --- | --- | --- | --- |
-| T20 | 块引擎骨架：单设备 owner、128 帧、SPSC、零分配门禁 | T03 | 假后端跑通；RT 路径零分配/零锁有测试 |
-| T21 | 图执行器：content → crossover → matrix → protection | T10,T20 | identity 系数下逐样本等价于直通 |
-| T22 | 矩阵级：3 kHz 域、卷积方式可选（直接/分区）、块边界切换 | T21 | 频响与离线参考一致；延迟实测上报 |
-| T23 | 准入：内存/延迟/系数预算 | T22 | 超预算 fail-closed |
-| T24 | 故障隔离：last-good / safe-mute / xrun 处理 | T20 | 故障注入后进安全态，不崩 |
-| T25 | 主机控制 socket：status/mute/prepare/commit/abort/coeff | T20 | 协议一致性测试；未知 op 拒绝 |
-| T26 | 性能与 RT 门禁：延迟、CPU、xrun 长稳 | T22,T25 | 8 小时无 xrun；延迟在预算内 |
+| 任务 | 依赖 | 验收 |
+| --- | --- | --- |
+| 块引擎骨架：单设备 owner、128 帧、SPSC、零分配门禁 | CI 门禁 | 假后端跑通；RT 路径零分配/零锁有测试 |
+| 图执行器：content → crossover → matrix → protection | 方案格式与核心内核、块引擎骨架 | identity 系数下逐样本等价于直通 |
+| 矩阵级：3 kHz 域、卷积方式可选（直接/分区）、块边界切换 | 图执行器 | 频响与离线参考一致；延迟实测上报 |
+| 准入：内存/延迟/系数预算 | 矩阵级 | 超预算 fail-closed |
+| 故障隔离：last-good / safe-mute / xrun 处理 | 块引擎骨架 | 故障注入后进安全态，不崩 |
+| 主机控制 socket：status/mute/prepare/commit/abort/coeff | 块引擎骨架 | 协议一致性测试；未知 op 拒绝 |
+| 性能与 RT 门禁：延迟、CPU、xrun 长稳 | 矩阵级、主机控制 socket | 8 小时无 xrun；延迟在预算内 |
 
 ### 波次 3：daemon 与界面（M4/M5，5 天）
 
-| ID | 任务 | 依赖 | 验收 |
-| --- | --- | --- | --- |
-| T30 | daemon 骨架 + HostEngine（唯一后端） | T25 | 无 MemoryEngine；能力上报真实 |
-| T31 | REST 契约实现（null + 原因规则） | T30 | 每个字段有来源；假值零容忍 |
-| T32 | 单点校准作业编排（测量→设计→编译→apply） | T13,T31 | 端到端跑通；产物带 manifest |
-| T66（v2 部分） | 设计产物 → plan ABI v3 编译：`khaen_calibration::plan_compile` 把 `PeqDesign` 的模态 PEQ 链编译成保护段 + 身份 lane 链，输出**确定性** bytes/sha256/graph_id，测试证明往返、可复现、host 准入与图编译接受 | T32 | 测量→设计→编译一段已接通；capture/apply/remeasure 仍是 v1 遗留，标 NOT_RUN |
-| T66v3 | 单点可复现 artifact 包（`single_point_bundle`）：params/report/plan/manifest + 整包 sha256，不可变写入与磁盘校验 | T66（v2） | 同输入同字节/同摘要；删改可检测；包内方案被 host 接受 |
-| T66v4 | artifact 包进校准 job 证据链（`single_point_job`）：类别映射、幂等、不可变、Prepared 阶段磁盘复核 | T66v3 | job 终态 manifest 含四类 artifact；篡改在 Prepared 被稳定码抓住 |
-| T66v5 | 单点场景作业桥（`single_point_scene`）：`khaen-mimo-design` 场景级单点求解（质量门 4.1 / 权威加权 4.4 / 安全钳位三态 4.4）→ report/metrics/FIR artifact 登记进 job | T66v4 | 三态与 `measured/applied=false` 原样透传；同输入逐字节复现；job 证据链可复核 |
-| T66v5a | CLI 入口 `khaen-cal-tools::khaen-single-point`：场景 JSON → `report/metrics/fir + manifest + summary`，三态映射退出码（0/3/4），输入/运行错误稳定码 | T66v5 | 同输入逐字节相同；manifest 可独立复核；坏输入 2、运行错误 1 |
-| T33 | webui 适配 + 单点向导 | T31 | 向导可点完；无 not_wired 假徽标 |
-| T34 | 认证与会话（沿用 v1 契约） | T30 | 登录/重启持久/错密码拒绝 |
+| 任务 | 依赖 | 验收 |
+| --- | --- | --- |
+| daemon 骨架 + HostEngine（唯一后端） | 主机控制 socket | 无 MemoryEngine；能力上报真实 |
+| REST 契约实现（null + 原因规则） | daemon 骨架 + HostEngine | 每个字段有来源；假值零容忍 |
+| 单点校准作业编排（测量→设计→编译→apply） | MIMO 设计迁入、REST 契约 | 端到端跑通；产物带 manifest |
+| 设计产物 → plan ABI v3 编译：`khaen_calibration::plan_compile` 把 `PeqDesign` 的模态 PEQ 链编译成保护段 + 身份 lane 链，输出**确定性** bytes/sha256/graph_id，测试证明往返、可复现、host 准入与图编译接受 | 单点校准编排 | 测量→设计→编译一段已接通；capture/apply/remeasure 仍是 v1 遗留，标 NOT_RUN |
+| 单点可复现 artifact 包（`single_point_bundle`）：params/report/plan/manifest + 整包 sha256，不可变写入与磁盘校验 | 方案编译（ABI v3） | 同输入同字节/同摘要；删改可检测；包内方案被 host 接受 |
+| artifact 包进校准 job 证据链（`single_point_job`）：类别映射、幂等、不可变、Prepared 阶段磁盘复核 | 可复现产物包 | job 终态 manifest 含四类 artifact；篡改在 Prepared 被稳定码抓住 |
+| 单点场景作业桥（`single_point_scene`）：`khaen-mimo-design` 场景级单点求解（质量门 4.1 / 权威加权 4.4 / 安全钳位三态 4.4）→ report/metrics/FIR artifact 登记进 job | 作业证据链 | 三态与 `measured/applied=false` 原样透传；同输入逐字节复现；job 证据链可复核 |
+| CLI 入口 `khaen-cal-tools::khaen-single-point`：场景 JSON → `report/metrics/fir + manifest + summary`，三态映射退出码（0/3/4），输入/运行错误稳定码 | 单点场景作业桥 | 同输入逐字节相同；manifest 可独立复核；坏输入 2、运行错误 1 |
+| webui 适配 + 单点向导 | REST 契约 | 向导可点完；无 not_wired 假徽标 |
+| 认证与会话（沿用 v1 契约） | daemon 骨架 + HostEngine | 登录/重启持久/错密码拒绝 |
 
-**T66v5 的依赖与诚实边界**：`khaen-calibration` 现在依赖 `khaen-mimo-design`，后者是**合成场景沙盒**（其 lib 文档与报告都写 SIMULATED / UNPROVEN）。桥只做"场景结论 → 证据链文件"，不把 predicted 写成 measured（`judgement.measured/applied` 透传，恒 false），也不自己判定 FULL/PARTIAL/NONE。真实测量输入、apply 到设备、闭环复测仍属 T42/v1 遗留，标 **NOT_RUN**，需要出声窗口。
+**单点场景作业桥的依赖与诚实边界**：`khaen-calibration` 现在依赖 `khaen-mimo-design`，后者是**合成场景沙盒**（其 lib 文档与报告都写 SIMULATED / UNPROVEN）。桥只做"场景结论 → 证据链文件"，不把 predicted 写成 measured（`judgement.measured/applied` 透传，恒 false），也不自己判定 FULL/PARTIAL/NONE。真实测量输入、apply 到设备、闭环复测仍是 v1 遗留，标 **NOT_RUN**，需要出声窗口。
 
 ### 波次 4：部署与闭环（M6，4 天）
 
-| ID | 任务 | 依赖 | 验收 |
-| --- | --- | --- | --- |
-| T40 | 构建流水线：CI → release 目录 + manifest + sha256 | T03 | 产物可从提交重建；manifest 可校验 |
-| T41 | 设备安装/回滚脚本（原子切换） | T40 | 安装与回滚各演练一次 |
-| T42 | 单点闭环复测（需出声窗口） | T32,T33 | 预测 vs 实测 ≤2 dB；失败如实记录 |
-| T43 | 交接与文档 | 全部 | HANDOFF 完整；CHANGE-LOG 追加 |
+| 任务 | 依赖 | 验收 |
+| --- | --- | --- |
+| 构建流水线：CI → release 目录 + manifest + sha256 | CI 门禁 | 产物可从提交重建；manifest 可校验 |
+| 设备安装/回滚脚本（原子切换） | 构建流水线 | 安装与回滚各演练一次 |
+| 单点闭环复测（需出声窗口） | 单点校准编排、webui 适配 + 单点向导 | 预测 vs 实测 ≤2 dB；失败如实记录 |
+| 交接与文档 | 全部 | HANDOFF 完整；CHANGE-LOG 追加 |
 
 ## 7. 里程碑
 
@@ -162,11 +162,11 @@ ch7 平直目标也过门但按 T403a-5 建议由调用方省略）已加；**so
 | --- | --- | --- |
 | 数学库迁移带入旧依赖（外部证据路径） | 新仓不可独立构建 | 迁移时逐个 crate 断外部依赖，测试用合成夹具 |
 | 3 kHz 矩阵域重解算 | 系数不兼容 | 重新求解，不复用 12 kHz 库 |
-| 真实闭环依赖出声窗口 | 排期不确定 | 离线部分先行，窗口只用于 T42 |
+| 真实闭环依赖出声窗口 | 排期不确定 | 离线部分先行，窗口只用于闭环复测 |
 | 未来源码与部署再次漂移 | 回到今天的困境 | 约束 2 用 CI + manifest 强制 |
 
 
-## 设备生命周期与采样率归属（T70，系统级，不靠补丁）
+## 设备生命周期与采样率归属（系统级，不靠补丁）
 
 ### 为什么定这一节
 
@@ -199,20 +199,20 @@ MOTU UltraLite-mk5 的采样率是**设备自身保存的状态**：空闲或 US
 
 v1 的 `tspi-motu-48k-keeper` 与 `tspi-motu-net.service` 在 v2 里被**监督器取代**，不再是独立服务；迁移期保留它们作为只读诊断（`WRITE_BACK=0`），不再靠它们保证正确性。
 
-### T70 子项进度（如实）
+### 设备生命周期子项进度（如实）
 
 | 子项 | 内容 | 状态 |
 | --- | --- | --- |
-| T70a | ALSA 输出后端（真实 PCM 播放 + xrun 恢复），平台无关逻辑 + 可注入 PCM | 已提交 `9b0604d`；真实 ALSA 播放 **NOT_RUN**（Linux 上待设备窗口） |
-| T70b | AES67 输入后端（RTP/L24 收包 + jitter + SSRC 切换） | 已提交 `ae825e1`；真实 UDP 收包在 `Runtime` 里接线（T70d） |
-| T70c | 设备监督器状态机（枚举→控制通道→速率断言→流式 + 插拔自恢复） | 已提交 `291a263` |
-| T70d | 单进程运行时：AES67 收包线程 → SPSC → SlotEngine → ALSA 输出 | 已提交 `af72fff`（13 个运行时测试，含零分配块路径）；真实 UDP/ALSA 出声 **NOT_RUN** |
-| T70f | `khaen-rt-host` 进程：把 T70d 的 `Runtime` 做成可执行文件（环境变量配置、方案文件加载、统计输出） | 已提交；Windows 只能编译（stub），Linux 真机运行 **NOT_RUN** |
-| T70e | daemon 接线：`/api/device`、`/api/device/retry`、安全锁存 fail-closed 静音、`Box<dyn>` 组件注入 | 已提交 `22cc206` |
+| ALSA 输出后端 | 真实 PCM 播放 + xrun 恢复，平台无关逻辑 + 可注入 PCM | 已提交 `9b0604d`；真实 ALSA 播放 **NOT_RUN**（Linux 上待设备窗口） |
+| AES67 输入后端 | RTP/L24 收包 + jitter + SSRC 切换 | 已提交 `ae825e1`；真实 UDP 收包在 `Runtime` 里接线（见单进程运行时） |
+| 设备监督器状态机 | 枚举→控制通道→速率断言→流式 + 插拔自恢复 | 已提交 `291a263` |
+| 单进程运行时 | AES67 收包线程 → SPSC → SlotEngine → ALSA 输出 | 已提交 `af72fff`（13 个运行时测试，含零分配块路径）；真实 UDP/ALSA 出声 **NOT_RUN** |
+| `khaen-rt-host` 进程 | 把单进程运行时的 `Runtime` 做成可执行文件（环境变量配置、方案文件加载、统计输出） | 已提交；Windows 只能编译（stub），Linux 真机运行 **NOT_RUN** |
+| daemon 接线 | `/api/device`、`/api/device/retry`、安全锁存 fail-closed 静音、`Box<dyn>` 组件注入 | 已提交 `22cc206` |
 
 ## 进程与线程模型
 
-当前形态（T70d 交付的最小可运行单元）：**一个 `Runtime` 对象**把三段串起来，线程布局如下。
+当前形态（最小可运行单元）：**一个 `Runtime` 对象**把三段串起来，线程布局如下。
 
 | 线程 | 职责 | 实时约束 |
 | --- | --- | --- |
@@ -223,7 +223,7 @@ v1 的 `tspi-motu-48k-keeper` 与 `tspi-motu-net.service` 在 v2 里被**监督�
 约束与未决：
 
 1. **设备单一 owner**：设备监督器在 daemon 里（`/api/device` 是其快照）；实时侧打开 PCM 之前，必须由监督器把设备推进到 `Streaming` 且速率已回读断言——否则 fail-closed。
-2. **进程边界（T70f）**：`Runtime` 与 daemon 同机分进程；方案切换通道已由 T70f-b/T70f-c 以 **UNIX socket 控制通道**落地（rt-host 默认 `KHAEN_CONTROL=on`，daemon `KHAEN_RT_TARGET=rt-host` 时转发 prepare/commit/abort/mute 到 rt-host；socket 不可用时如实 503 + reason，不宣称已生效）。共享内存 ring 方案未采用；`KHAEN_RT_TARGET=process` 只作用于 daemon 进程内 `SlotEngine`，`/api/status` 会按真实目标如实标注，不把进程内状态报成已影响出声的 `Runtime`。
+2. **进程边界**：`Runtime` 与 daemon 同机分进程；方案切换通道已以 **UNIX socket 控制通道**落地（rt-host 默认 `KHAEN_CONTROL=on`，daemon `KHAEN_RT_TARGET=rt-host` 时转发 prepare/commit/abort/mute 到 rt-host；socket 不可用时如实 503 + reason，不宣称已生效）。共享内存 ring 方案未采用；`KHAEN_RT_TARGET=process` 只作用于 daemon 进程内 `SlotEngine`，`/api/status` 会按真实目标如实标注，不把进程内状态报成已影响出声的 `Runtime`。
 3. **单进程模式可行**：若短期先要一处出声，可把 `Runtime` 跑在独占设备的进程里、daemon 只做只读观测；这条路径不需要 IPC，但方案切换要重启该进程（UX 上明确标注）。
 
 ## 五个语义界面（surface）进度（如实）
@@ -234,7 +234,7 @@ v1 的 `tspi-motu-48k-keeper` 与 `tspi-motu-net.service` 在 v2 里被**监督�
 | 路由 | **两阶段接通**（`surface=routing`） | patch lane→DAC 路由与 dac_channels |
 | 内容布局 | **两阶段接通**（`surface=layout`） | patch content 的 in_channels / out_lanes / folds |
 | 格式 | **两阶段接通**（`format` op，`surface=format` 委托同一实现） | 校验 sample_rate/chunksize ∈ 运行时集合 → 草稿；commit 重建控制面执行器、丢弃旧图并清空回滚历史；`device_restart_required=true` 如实上报（真实声卡需重开 PCM 流；本控制面不碰设备） |
-| 模式 | **两阶段接通**（`surface=mode`） | `off` = 块边界静音整链；`on`/`aes67` = 解除静音（当前唯一实现的输入源是 aes67）。`toslink`/`dante` 等采集源未实现，显式拒绝；真实采集源切换属数据面/设备监督层（T70g 未实现） |
+| 模式 | **两阶段接通**（`surface=mode`） | `off` = 块边界静音整链；`on`/`aes67` = 解除静音（当前唯一实现的输入源是 aes67）。`toslink`/`dante` 等采集源未实现，显式拒绝；真实采集源切换属数据面/设备监督层（尚未实现） |
 
 `status` 的 `surfaces` / `surface_reasons` 逐项如实上报；未接通的界面不得返回假成功。
 
@@ -261,12 +261,11 @@ AES67/采集输入 -> 输入总线 -> DSP 图（content/crossover/matrix/protect
 
 MOTU/CueMix 是同一项目内的**独立可选控制模块**，不是输出链路的一部分：OutputStage/校准/输入暂停路径没有任何 MOTU 调用；`/api/mute` 也不写 CueMix。MOTU 页面只通过 `/api/motu*` 的显式设备操作驱动，遵守既有单通道/单飞/回读约束。两者只共享物理设备的使用时间，不共享软件状态。
 
-## 输入缓冲缺省：自适应默认开启（T311e，2026-12-12）
+## 输入缓冲缺省：自适应默认开启（2026-12-12）
 
 ### 为什么改
 
-自适应抖动控制器（`crates/host/src/input_latency.rs`，T340/T311 起）已经接到 Daemon API + WebUI
-（T311c），每次调整的控制器原因也能落盘（T311d）。但它的开关默认关闭：不写 `mode` 的流跑
+自适应抖动控制器（`crates/host/src/input_latency.rs`）已经接到 Daemon API + WebUI，每次调整的控制器原因也能落盘。但它的开关默认关闭：不写 `mode` 的流跑
 **fixed**（每路自锚、目标恒定）。用户 2026-12-12 明确要求「默认就开自适应」——现场只有自适应
 能在实测到达偏差变化时把目标调到「刚好够」，固定值等于把抖动裕量押在一个拍脑袋的数上。
 
