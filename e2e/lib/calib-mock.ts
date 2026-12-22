@@ -15,7 +15,7 @@
  *   GET  /api/calibration/jobs/{id}                    khaen-calibration-job/v1 + inputs_solve/solve
  *   POST /api/calibration/jobs/{id}/cancel
  *   POST /api/calibration/jobs/{id}/apply | rollback
- *   POST /api/model/calibration                 合并 apply 主路径（T401；返回 mode:"merged" 回执）
+ *   POST /api/model/calibration                 合并 apply 主路径（返回 mode:"merged" 回执）
  *   GET  /api/calibration/jobs/{id}/artifacts/{name}   report.json / solution.json
  *
  * 纪律：纯内存，不出声、不碰设备。
@@ -62,7 +62,7 @@ export interface CalibMock {
     solvedCurveId: string
     /** 运行态当前是否已应用（merged/raw 成功都会置 true；rollback 置 false）。 */
     applied: boolean
-    /** T455：仅旧 raw apply 的 job 事实；merged apply 不回写 job.apply_state（daemon 事实）。 */
+    /** 仅旧 raw apply 的 job 事实；merged apply 不回写 job.apply_state（daemon 事实）。 */
     rawApplied: boolean
     appliedVersion: number
     curves: Array<Record<string, unknown>>
@@ -588,7 +588,7 @@ export async function installCalibV3Mock(page: Page, options: CalibMockOptions =
           return
         }
         const solve = solveSummary()
-        // T455：只有 raw apply 才写 job.apply_state / summary.applied（与 daemon 的 apply_committed 一致）；
+        // 只有 raw apply 才写 job.apply_state / summary.applied（与 daemon 的 apply_committed 一致）；
         // merged apply 只改运行态，不能把排障入口 raw apply 判成「已直接应用」而禁用。
         if (state.rawApplied) solve.applied = true
         await json(200, jobDetail({
@@ -613,7 +613,7 @@ export async function installCalibV3Mock(page: Page, options: CalibMockOptions =
 
  await page.route('**/api/calibration/**', handler)
 
-  // T415：T401 起第 4 步主按钮走「合并 apply」POST /api/model/calibration {job}；
+  // 第 4 步主按钮走「合并 apply」POST /api/model/calibration {job}；
   // 旧 raw apply（/jobs/{id}/apply）只留给高级/排障入口。这里补齐 daemon 契约（docs/API.md §7.6），
   // 否则 acceptance-v2 的 apply/rollback 用例会拿到 unmocked 404 —— 那是测试夹具过期，不是页面回归。
   const mergedApplyHandler = async (route: Route): Promise<void> => {

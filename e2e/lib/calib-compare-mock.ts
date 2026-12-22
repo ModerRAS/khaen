@@ -3,7 +3,7 @@
  *
  * 为什么单独一个文件、且只拦 compare：
  *   - 已有的 e2e/lib/calib-mock.ts 覆盖 /api/calibration/** 的组/曲线/job（那份 mock 对本端点回
- *     404 unmocked）。本轮要验的是 T68 新增的对比视图，三曲线齐全 / 只有 measured / 失败响应这三种
+ *     404 unmocked）。这里要验的是新增的对比视图，三曲线齐全 / 只有 measured / 失败响应这三种
  *     状态在真 daemon 上没法按需造出来，所以用 page.route 精确替换**这一个**端点；
  *   - 匹配模式是 '/api/calibration/compare' 前缀（比 calib-mock 的 '/api/calibration/' 前缀更具体），
  *     两套 mock 注册顺序无关、互不覆盖。

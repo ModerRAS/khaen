@@ -28,7 +28,7 @@ case "$PHASE" in
     npx playwright test --project=webkit --project=firefox tests/matrix.spec.ts tests/layout-quality.spec.ts tests/calibration-v3.spec.ts tests/mobile-page-height.spec.ts tests/acceptance-v2-daemon.spec.ts tests/format-apply-error.spec.ts tests/webui-inputs-stick.spec.ts
     npx playwright test --project=webkit --project=firefox tests/aes67-layout.spec.ts tests/routing-mobile-edit.spec.ts tests/routing-matrix-state.spec.ts tests/routing-pin.spec.ts tests/update.spec.ts tests/known-bugs.spec.ts
     npx playwright test --project=webkit --project=firefox --workers=1 tests/webui-aes67-buffer-latency.spec.ts
-    # T423：写路径（真实 client + CSRF）扩到 webkit/firefox；写接口全覆盖断言新栈曲线 total=1 / jobs total=1，
+    # 写路径（真实 client + CSRF）扩到 webkit/firefox；写接口全覆盖断言新栈曲线 total=1 / jobs total=1，
     # 必须每个引擎各自起一份全新栈（单独 npx 调用、顺序执行），不能把两引擎并进同一次多 project 运行。
     npx playwright test --project=webkit tests/write-path.spec.ts
     npx playwright test --project=firefox tests/write-path.spec.ts
@@ -48,50 +48,50 @@ case "$PHASE" in
     npx playwright test --project=chromium tests/known-bugs.spec.ts || rc=1
     # Phase 4：写路径（真实 client + 真实 CSRF）。0.2.13 的 403 就是只读 E2E 漏掉的。
     npx playwright test --project=chromium tests/write-path.spec.ts || rc=1
-    # 四步校准页真 daemon 验收（三视口；关键控件/键盘/后端拒收 E_TARGET_CURVE_INVALID+E_TGT_*/保存回读/求解/应用；T417 起进 CI）。
+    # 四步校准页真 daemon 验收（三视口；关键控件/键盘/后端拒收 E_TARGET_CURVE_INVALID+E_TGT_*/保存回读/求解/应用）。
     npx playwright test --project=chromium tests/calibration-v3.spec.ts || rc=1
-    # 属性页输入/应用/回读：T412 起进 CI（2xx 回读一致 + 回读不一致报错），同时钉住旧页本机任务名。
+    # 属性页输入/应用/回读：2xx 回读一致 + 回读不一致报错，同时钉住旧页本机任务名。
     npx playwright test --project=chromium tests/webui-inputs-stick.spec.ts || rc=1
-    # 路由矩阵展开/铺满/显式滤波回归（T405；T413 起进 CI——此前只在本地跑，CI 漏回归）。
+    # 路由矩阵展开/铺满/显式滤波回归（此前只在本地跑、CI 漏回归，现已进 CI）。
     npx playwright test --project=chromium tests/routing-matrix-state.spec.ts || rc=1
-    # 格式页「应用」失败 toast/顶栏保留 daemon 原文（T407；T413 起进 CI）。
+    # 格式页「应用」失败 toast/顶栏保留 daemon 原文。
     npx playwright test --project=chromium tests/format-apply-error.spec.ts || rc=1
-    # AES67 页布局回归（三视口审计 + 列宽/结构/日志链接；T414 起进 CI）。
+    # AES67 页布局回归（三视口审计 + 列宽/结构/日志链接）。
     npx playwright test --project=chromium tests/aes67-layout.spec.ts || rc=1
-    # AES67 缓冲目标延迟：逐字输入 12.5 真回读（真 daemon 写设置文件；T414 起进 CI）。
+    # AES67 缓冲目标延迟：逐字输入 12.5 真回读（真 daemon 写设置文件）。
     npx playwright test --project=chromium tests/webui-aes67-buffer-latency.spec.ts || rc=1
-    # 路由页手机列表式编辑器 + 桌面矩阵可读性（2xx 回读 + CSRF 负向；T414 起进 CI）。
+    # 路由页手机列表式编辑器 + 桌面矩阵可读性（2xx 回读 + CSRF 负向）。
     npx playwright test --project=chromium tests/routing-mobile-edit.spec.ts || rc=1
-    # 手机页高收敛/折叠组（/devices、/attrs；T414 起进 CI）。
+    # 手机页高收敛/折叠组（/devices、/attrs）。
     npx playwright test --project=chromium tests/mobile-page-height.spec.ts || rc=1
-    # 一键更新写路径（假后端 202→进度→succeeded；T414 起进 CI）。
+    # 一键更新写路径（假后端 202→进度→succeeded）。
     npx playwright test --project=chromium tests/update.spec.ts || rc=1
-    # 布局质量判据（三视口 × aes67/volume/routing；AES67 页高预算 + 正文英文/纵向判据；T415 起进 CI）。
+    # 布局质量判据（三视口 × aes67/volume/routing；AES67 页高预算 + 正文英文/纵向判据）。
     npx playwright test --project=chromium tests/layout-quality.spec.ts || rc=1
-    # 真 daemon 数据下 11 页 × 3 视口逐页布局走查（T415 起进 CI；证据路径可用 KHAEN_ACCEPT_EVIDENCE 改）。
+    # 真 daemon 数据下 11 页 × 3 视口逐页布局走查（证据路径可用 KHAEN_ACCEPT_EVIDENCE 改）。
     npx playwright test --project=chromium tests/acceptance-v2-daemon.spec.ts || rc=1
     # 判据自检放最后：它证明遮挡检测本身还活着（防"为了跑绿放宽判据"）
     npx playwright test --project=chromium tests/criteria-selfcheck.spec.ts || rc=1
     if [ "${SKIP_PHASE2:-0}" != "1" ]; then
       npx playwright test --project=webkit --project=firefox tests/matrix.spec.ts || rc=1
-      # Phase 2 也跑布局质量判据与真 daemon 四步校准（T419 起；此前只锁 chromium，多引擎只覆盖 matrix）。
+      # Phase 2 也跑布局质量判据与真 daemon 四步校准（此前只锁 chromium，多引擎只覆盖 matrix）。
       npx playwright test --project=webkit --project=firefox tests/layout-quality.spec.ts || rc=1
       npx playwright test --project=webkit --project=firefox tests/calibration-v3.spec.ts || rc=1
-      # T420：手机页高/折叠分组 + 真 daemon 11 页 × 3 视口也扩到 webkit/firefox（证据文件名按引擎隔离）。
+      # 手机页高/折叠分组 + 真 daemon 11 页 × 3 视口也扩到 webkit/firefox（证据文件名按引擎隔离）。
       npx playwright test --project=webkit --project=firefox tests/mobile-page-height.spec.ts || rc=1
       npx playwright test --project=webkit --project=firefox tests/acceptance-v2-daemon.spec.ts || rc=1
-      # T421：格式页失败原文（证据按引擎隔离）+ 输入框/应用回读也扩到 webkit/firefox。
+      # 格式页失败原文（证据按引擎隔离）+ 输入框/应用回读也扩到 webkit/firefox。
       npx playwright test --project=webkit --project=firefox tests/format-apply-error.spec.ts tests/webui-inputs-stick.spec.ts || rc=1
       # AES67 缓冲目标延迟会写本地临时 daemon 的设置文件：两引擎 --workers=1 串行，避免并发写同一份设置。
       npx playwright test --project=webkit --project=firefox --workers=1 tests/webui-aes67-buffer-latency.spec.ts || rc=1
-      # T422：AES67 布局、路由手机编辑/矩阵状态、路由钉列、一键更新、已知 bug 取证也扩到 webkit/firefox。
+      # AES67 布局、路由手机编辑/矩阵状态、路由钉列、一键更新、已知 bug 取证也扩到 webkit/firefox。
       # 证据都按引擎命名；routing-matrix-state 的「滚轮改一格」在 Firefox 因 Playwright 报 pointer:coarse 而按设计跳过（其余判据仍跑）。
       npx playwright test --project=webkit --project=firefox tests/aes67-layout.spec.ts tests/routing-mobile-edit.spec.ts tests/routing-matrix-state.spec.ts tests/routing-pin.spec.ts tests/update.spec.ts tests/known-bugs.spec.ts || rc=1
-      # T423：写路径也扩到 webkit/firefox。写接口全覆盖依赖全新 daemon 状态（目标曲线/job total=1），
+      # 写路径也扩到 webkit/firefox。写接口全覆盖依赖全新 daemon 状态（目标曲线/job total=1），
       # 每个引擎单独起栈、顺序执行（证据名已按引擎后缀隔离）。
       npx playwright test --project=webkit tests/write-path.spec.ts || rc=1
       npx playwright test --project=firefox tests/write-path.spec.ts || rc=1
-      # T424：判据自检（遮挡/误报/一字一行/长英文段落）也扩到 webkit/firefox，证明判据在三引擎都活着。
+      # 判据自检（遮挡/误报/一字一行/长英文段落）也扩到 webkit/firefox，证明判据在三引擎都活着。
       npx playwright test --project=webkit --project=firefox tests/criteria-selfcheck.spec.ts || rc=1
     fi
     exit "$rc"

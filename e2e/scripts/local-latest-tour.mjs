@@ -3,7 +3,7 @@
  *
  * 与 e2e/tests/write-path.spec.ts 的区别：那边打的是 daemon 内嵌 dist（发版时的旧前端），
  * 这边打的是 npm run build 出来的当前 webui/src（vite preview + /api 代理转给同一个真 daemon），
- * 因此能验证「本轮改的前端 + T48/T49/T50 新页面」在真 CSRF 下也成立。
+ * 因此能验证「本轮改的前端 + 新增页面」在真 CSRF 下也成立。
  *
  * 判据（每条写请求）：
  *   1. 请求头必须带 X-KHAEN-CSRF（由页面自己的 ApiClient 加，测试不自建 client）；

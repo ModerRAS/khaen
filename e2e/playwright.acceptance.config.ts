@@ -1,7 +1,7 @@
 /**
  * WebUI prototype-v2 验收（逐页走查 + 四步校准）的 Playwright 配置：**三引擎（chromium / webkit / firefox）**。
  *
- * T425 起扩到三引擎：mock-auth-server 补 GET /api/events（SSE 先回空 status 帧再保活），
+ * 三引擎都覆盖：mock-auth-server 补 GET /api/events（SSE 先回空 status 帧再保活），
  * 否则 Firefox 会把缺失的 /api/events 连接失败报成 JS 异常（acceptance-v2 5 条全红）；
  * 证据文件按引擎加后缀（chromium 原名不变）。workers=1 串行，mock 只初始化一次管理员密码。
  *
@@ -78,7 +78,7 @@ export default defineConfig({
       name: 'mock',
       command: 'node scripts/mock-auth-server.mjs --port ' + MOCK_PORT,
       cwd: WEBUI_DIR,
-      // Firefox 需要 /api/events 的 SSE 才不把 EventSource 连接失败报成 JS 异常（T425）。
+      // Firefox 需要 /api/events 的 SSE 才不把 EventSource 连接失败报成 JS 异常。
       env: { KHAEN_MOCK_EVENTS_SSE: '1' },
       url: MOCK_ORIGIN + '/healthz',
       timeout: 120_000,

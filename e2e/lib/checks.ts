@@ -343,7 +343,7 @@ export async function auditPage(page: Page, keyElements: KeyElementSpec[], path:
           const truncatedX = clipsX && node.scrollWidth > node.clientWidth + 1 && node.clientWidth > 0
           const truncatedY = clipsY && node.scrollHeight > node.clientHeight + 1 && node.clientHeight > 0
           const hasContent = (node.textContent ?? '').trim().length > 0 || style.borderTopWidth !== '0px'
-          // T49：折叠 <details> 里的内容不参与布局（rect 全 0），那不是"被压成 0 高"。
+          // 折叠 <details> 里的内容不参与布局（rect 全 0），那不是"被压成 0 高"。
           // 判据只对"真的被渲染出来、宽度有占位但高度为 0"的元素生效，否则折叠面板里的表格行会被误报。
           const zeroHeight = hasContent && r.width > 0 && r.height === 0 && visible
 
@@ -643,7 +643,7 @@ export function summarizeAudit(audit: PageAudit): string {
 }
 /* ------------------------------------------------------------------ 布局质量门禁 */
 /**
- * 布局质量的通用判据（T49 用户复盘后固化，所有页面都能用，不只 AES67）。
+ * 布局质量的通用判据（用户复盘后固化，所有页面都能用，不只 AES67）。
  *
  * 背景：用户手机上看到 AES67 页被压成"一字一行"、一屏只看到半张表，而旧 E2E 判据
  * （元素存在 / 无 console error / 不横向溢出）**一条都抓不到**——因为旧栈里那页根本没数据，

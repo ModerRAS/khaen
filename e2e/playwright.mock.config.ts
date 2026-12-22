@@ -16,7 +16,7 @@
  * reuseExistingServer: false —— 巡检断言「mock 默认未配置密码 → 走初始化流程」，
  * 复用一个旧 mock 进程（已配置过密码）会让登录用例假红，所以这里宁可端口被占时**直接报错**。
  *
- * project：chromium + webkit（T426 起 webkit 也跑巡检，证 Safari 内核下按钮/保存链路同样工作；
+ * project：chromium + webkit（webkit 也跑巡检，证 Safari 内核下按钮/保存链路同样工作；
  *   firefox 暂不纳入——巡检是功能级点击，不做跨引擎渲染对比，Firefox 的 pointer:coarse 差异在 e2e.sh 的专项里已覆盖）。
  * 不挂 globalSetup / storageState：每个用例自己通过页面登录，避免把会话塞进 context 里掩盖认证缺陷。
  */

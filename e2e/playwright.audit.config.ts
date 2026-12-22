@@ -1,5 +1,5 @@
 /**
- * WebUI 全页真实 daemon 审计的 Playwright 配置（T428）：**真 daemon + 真前端 + 真浏览器、零 page.route mock**。
+ * WebUI 全页真实 daemon 审计的 Playwright 配置：**真 daemon + 真前端 + 真浏览器、零 page.route mock**。
  *
  * 与其它配置的分工：
  *   - playwright.config.ts：本地临时栈，跑布局/写路径/Phase2 等常规 E2E（mock 读接口让控件可达）；
@@ -7,7 +7,7 @@
  *     栈由 global-setup-audit.ts 起：本地临时状态、KHAEN_RT_TARGET=process、KHAEN_MEASURE_BACKEND=fake（不出声）、
  *     KHAEN_SPEAKER_TEST=off、允许重启/引擎对话框（只打开，不发写请求）；一次性口令只进进程环境。
  *
- * 本地/CI（T429 起三引擎）：**逐引擎单独调用**，每次 globalSetup 起一份全新临时栈，证据目录也按引擎分开；
+ * 本地/CI（三引擎）：**逐引擎单独调用**，每次 globalSetup 起一份全新临时栈，证据目录也按引擎分开；
  * 不要一次跑三个 project 共用栈/证据（校准用例会写测量/求解状态，截图/JSON 同名会互相覆盖）：
  *   npx playwright test --config=playwright.audit.config.ts --project=chromium tests/webui-audit-vm.spec.ts
  *   npx playwright test --config=playwright.audit.config.ts --project=webkit  tests/webui-audit-vm.spec.ts

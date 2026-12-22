@@ -1,5 +1,5 @@
 /**
- * AES67 页的**真实形态**夹具（T49）。
+ * AES67 页的**真实形态**夹具。
  *
  * 为什么必须 route 拦截：本地 E2E 栈里没有 rt-host 状态文件，/api/aes67/input-buffers 恒
  * "不可用、0 路流"，于是 AES67 页只剩空状态——用户看到的那些长英文原因、多列挤压、一字一行
@@ -29,7 +29,7 @@ export const MISSING_PROBE_REASON =
 export const MISSING_ADJUSTMENTS_REASON =
   'the snapshot keeps the most recent <=16 adjustment records and can drop one while it is being overwritten; with adjustments_count > 0 and no records in this snapshot the list cannot be reconstructed, so it is null instead of being synthesized'
 
-/** 一条自适应调整记录（T311d 字段形状）。 */
+/** 一条自适应调整记录（字段形状与 rt-host 快照一致）。 */
 export interface AdjustmentFixture {
   before_frames: number | null
   after_frames: number | null
