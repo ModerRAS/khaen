@@ -73,7 +73,7 @@
 //! - 判定是 **PREDICTED_ONLY**（拟合残差 + 准入预算），不是测量 PASS：没有复测/holdout。
 //! - 单点测量：D1/H1 两个"测点"别名同一份测量曲线（测量 job 只测一个麦位）；这一点写进
 //!   solution 的 positions 块，不假装有两点。
-//! - PeqFitOptions::require_design_quality 置 false：T63 的 design scope 质量报告在
+//! - PeqFitOptions::require_design_quality 置 false：测量链的 design scope 质量报告在
 //!   measure-only 链路上还不存在（第 1/2 步没有产它），代之以第 2 步的质量门（门不过会在
 //!   solve 之前失败）。这是**声明**而不是静默降级，写进 solution 的 notes。
 //! - 目标曲线若不是合法用户曲线（点数/覆盖 20 Hz-20 kHz/相对 1 kHz 的 boost > +3 dB），
@@ -154,7 +154,7 @@ pub const PLAN_FILE: &str = "plan.bin";
 pub const PLAN_SCHEMA: &str = "khaen-plan/v3";
 /// 带 `post_fir` 的 ABI v4 方案报告 schema。
 pub const PLAN_SCHEMA_V4: &str = "khaen-plan/v4";
-/// 求解结果里 T403 FIR 诊断块的 schema。
+/// 求解结果里 per-lane post FIR 诊断块的 schema。
 pub const FIR_SOLUTION_SCHEMA: &str = "khaen-t403-solve-fir/v1";
 /// 求解判定：**预测**（拟合残差 + 准入），不是测量 PASS。
 pub const VERDICT_PREDICTED_ONLY: &str = "PREDICTED_ONLY";
@@ -220,10 +220,10 @@ pub const DESIGN_POSITION: &str = "D1";
 pub const HOLD_POSITION: &str = "H1";
 /// 麦朝向声明（听音位 session 必须是 90deg，见 MultipointPlan::validate）。
 pub const MIC_ORIENTATION: &str = "90deg";
-/// 相位基准语义（幅度拟合不消费相位，用 T49 的 aligned_segment 契约值）。
+/// 相位基准语义（幅度拟合不消费相位，用 aligned_segment 契约值）。
 pub const PHASE_REF: &str = "aligned_segment";
 
-/// T403 FIR 设计/装配失败（单 lane 门失败是回退，不是错误）。
+/// per-lane post FIR 设计/装配失败（单 lane 门失败是回退，不是错误）。
 pub const E_SOLVE_FIR: &str = "E_SOLVE_FIR";
 
 /// 求解失败：稳定错误码 + 失败步骤 + 人读说明。
@@ -287,7 +287,7 @@ impl std::error::Error for SolveError {}
 /// - 没给的字段取 projects/<id>/measurement/tool-receipt.json（worker 自报的扫频形状与设备参数），
 ///   其中 `pre_seconds` = 回执 `sweep.pre_seconds` + 回执 `devices.settle_ms`/1000——采集文件里
 ///   扫频起点在 settle+pre，不叠加 settle 的话质量门的 direct_sound 检查会把整段 settle 算成
-///   "扫频提前了"（T368：2026-12-14 N150 真机实测 E_SOLVE_QUALITY 12 条）；
+//   "扫频提前了"（2026-12-14 N150 真机实测 E_SOLVE_QUALITY 12 条）；
 /// - 回执不存在/坏/字段缺失时该字段退回 StimulusSpec::default，原因写进 solution 的
 ///   stimulus_source 与 notes（不猜、不静默）。
 ///
@@ -389,7 +389,7 @@ impl StimulusInput {
 }
 
 // ---------------------------------------------------------------------------
-// stimulus 的来源：请求声明 > 测量回执 > 分析缺省（T368）
+// stimulus 的来源：请求声明 > 测量回执 > 分析缺省
 // ---------------------------------------------------------------------------
 
 /// solution.json 的 stimulus_source.receipt.status：回执读到了（且是 JSON 对象）。
@@ -755,7 +755,7 @@ fn override_value<T: Copy>(
     );
 }
 
-/// 从工程目录的测量回执推导 stimulus 的缺省值（T368）。
+/// 从工程目录的测量回执推导 stimulus 的缺省值。
 ///
 /// 优先级（从高到低）：
 ///
@@ -1038,7 +1038,7 @@ pub fn resolve_stimulus(input: Option<&StimulusInput>, project_dir: &Path) -> St
     }
 }
 
-/// T403 混合相位 FIR 的相位策略（REST 输入；缺省 = zero）。
+/// post-FIR 混合相位 FIR 的相位策略（REST 输入；缺省 = zero）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SolveFirPhaseInput {
@@ -1052,7 +1052,7 @@ pub struct SolveFirPhaseInput {
     pub frac_lo: Option<f64>,
 }
 
-/// 求解 job 的可选 T403 FIR 设计请求（`inputs.fir`；缺省整个求解仍只产出 PEQ/ABI v3）。
+/// 求解 job 的可选 post-FIR 设计请求（`inputs.fir`；缺省整个求解仍只产出 PEQ/ABI v3）。
 ///
 /// 字段口径与 `khaen_designer::mixed_phase::MixedPhaseSpec` 同名同义；`taps`/`band_hz`/`latency_samples`/`lanes`
 /// 必填，其余缺省按 MixedPhaseSpec::default（1/3 oct 平滑、+6/−12 dB、Zero、默认 1/5/0.5 dB 门）。
@@ -1157,7 +1157,7 @@ impl SolveFirInputs {
     }
 
     /// 求解输入校验（validate 阶段；错误码 E_SOLVE_INPUT/字段路径与其它 inputs 校验同形）。
-    /// `sample_rate_hz` 是生效扫频采样率（显式值或默认 48 kHz；T403 只支持 48 kHz）。
+    /// `sample_rate_hz` 是生效扫频采样率（显式值或默认 48 kHz；per-lane post FIR 只支持 48 kHz）。
     pub fn validate_input(&self, sample_rate_hz: u32) -> Result<(), (String, String)> {
         let bad = |reason: String| Err(("inputs.fir".to_string(), reason));
         if self.lanes.is_empty() {
@@ -1203,7 +1203,7 @@ pub struct SolveJobInputs {
     /// 方案 DAC 宽度（None = 最大被处理通道号 + 1）。
     #[serde(default)]
     pub channels: Option<u16>,
-    /// 可选 T403 混合相位 FIR 设计（None = 只求 PEQ，输出 ABI v3 与旧行为逐字节相同）。
+    /// 可选 post-FIR 混合相位 FIR 设计（None = 只求 PEQ，输出 ABI v3 与旧行为逐字节相同）。
     #[serde(default)]
     pub fir: Option<SolveFirInputs>,
     /// 用户可配置总延迟预算（ms；整条链路数字延迟合计）。None = host 默认上限。
@@ -1224,7 +1224,7 @@ pub struct SolveRequest {
     pub block_size: u32,
     /// 方案 DAC 宽度（None = 从被处理通道推导）。
     pub channels: Option<u16>,
-    /// 可选 T403 FIR 设计请求（已通过 validate_solve_inputs；求解时解析成 spec）。
+    /// 可选 post-FIR 设计请求（已通过 validate_solve_inputs；求解时解析成 spec）。
     pub fir: Option<SolveFirInputs>,
     /// 可选总延迟预算（ms；求解准入按它收紧，None = host 默认上限）。
     pub total_latency_budget_ms: Option<f64>,
@@ -1426,10 +1426,10 @@ pub fn settle_plan_channels(
 }
 
 // ---------------------------------------------------------------------------
-// T403 混合相位 FIR（可选 inputs.fir）：设计 -> post_fir/json 诊断
+// 混合相位 FIR（可选 inputs.fir）：设计 -> post_fir/json 诊断
 // ---------------------------------------------------------------------------
 
-/// 一次求解里 T403 FIR 的设计结果（plan 的 post_fir 段与 solution 的审计块共用同一份 outcomes）。
+/// 一次求解里 post-FIR 的设计结果（plan 的 post_fir 段与 solution 的审计块共用同一份 outcomes）。
 struct FirSolveData {
     spec: MixedPhaseSpec,
     outcomes: Vec<PostFirLaneOutcome>,
@@ -1538,7 +1538,7 @@ fn fir_lanes_solution_json(section: &PostFirSection) -> Value {
     })
 }
 
-/// 一条 T403 lane 的审计记录（Applied 带系数 sha/长度；回退带门诊断或错误码）。
+/// 一条 post-FIR lane 的审计记录（Applied 带系数 sha/长度；回退带门诊断或错误码）。
 fn fir_outcome_json(outcome: &PostFirLaneOutcome) -> Value {
     let mut value = json!({
         "lane": outcome.lane,
@@ -1562,7 +1562,7 @@ fn fir_outcome_json(outcome: &PostFirLaneOutcome) -> Value {
     value
 }
 
-/// `solution.fir`：T403 配置与逐 lane 结论的审计块（不是 apply 输入；apply 读 `fir_lanes`）。
+/// `solution.fir`：post-FIR 配置与逐 lane 结论的审计块（不是 apply 输入；apply 读 `fir_lanes`）。
 fn fir_diagnostics_json(fir: &FirSolveData, plan_channels: u16) -> Value {
     let outcomes: Vec<Value> = fir.outcomes.iter().map(fir_outcome_json).collect();
     let applied_lanes: Vec<u16> = fir
@@ -2402,7 +2402,7 @@ fn fit_group(
         )?,
     };
     let options = PeqFitOptions {
-        // 声明：measure-only 链路还没有 T63 的 design scope 质量报告，代之以第 2 步的质量门。
+        // 声明：measure-only 链路还没有 design scope 质量报告，代之以第 2 步的质量门。
         require_design_quality: false,
         require_t6_minimums: false,
         ..PeqFitOptions::default()
@@ -2668,7 +2668,7 @@ pub(crate) fn ensure_one_ir_per_channel(irs: &[IrArtifact]) -> Result<(), String
 /// 分配与求解，不读 daemon 状态、不开设备、不出声。
 ///
 /// 这个入口**不读**测量回执：SolveRequest 里的 stimulus 是调用方给的声明。需要"缺省字段从
-/// 回执推导"的 job 路径走 solve_project_with_stimulus（T368）。
+/// 回执推导的 job 路径走 solve_project_with_stimulus。
 ///
 /// 幂等：同输入（同测量字节、同曲线、同 stimulus/block_size/channels）反复调用得到逐字节
 /// 相同的 plan.bin 与 solution.json。
@@ -2808,7 +2808,7 @@ pub fn solve_project_with_stimulus(
     let sample_rate_hz = stimulus.spec.sample_rate_hz;
     let mut measured: BTreeMap<u16, MeasuredCurve> = BTreeMap::new();
     let mut measured_by_position: MeasuredByPosition = BTreeMap::new();
-    // T403 FIR 用原始 f32 IR（design_mixed_phase 的输入必须是 f32 量化后的样本，不能拿 dB 曲线倒推）。
+    // post-FIR 用原始 f32 IR（design_mixed_phase 的输入必须是 f32 量化后的样本，不能拿 dB 曲线倒推）。
     let mut ir_samples_f32: BTreeMap<u16, Vec<f32>> = BTreeMap::new();
     let mut ir_entries: Vec<Value> = Vec::with_capacity(analysis.irs.len());
     for ir in &analysis.irs {
@@ -2995,7 +2995,7 @@ pub fn solve_project_with_stimulus(
             )
         })?,
     };
-    // T403 FIR 只在显式请求 inputs.fir 时设计；未请求时下面的输出与旧路径逐字节相同。
+    // post-FIR 只在显式请求 inputs.fir 时设计；未请求时下面的输出与旧路径逐字节相同。
     let fir_plan = match &request.fir {
         Some(fir) => Some(solve_post_fir(
             fir,
@@ -3138,7 +3138,7 @@ pub fn solve_project_with_stimulus(
         .collect();
     let budget = &admission.budget;
     // 求解说明 + stimulus 的逐字段来源备注：缺省值被替换/退回的原因必须能从产物里看出来
-    // （T368：pre_seconds 是否叠加了 settle、为什么叠加，都在这里）。
+    // （pre_seconds 是否叠加了 settle、为什么叠加，都在这里）。
     let positions_json = match &positioning {
         IrPositioning::Legacy => json!({
             "design": DESIGN_POSITION,
@@ -3378,7 +3378,7 @@ fn relative_to(project_dir: &Path, path: &Path) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 单测：stimulus 缺省从测量回执推导（T368）
+// 单测：stimulus 缺省从测量回执推导。
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -3605,7 +3605,7 @@ mod tests {
 
         let resolution = resolve_stimulus(None, &project);
 
-        // 只用 sweep.pre_seconds 会少算整段 settle（正是 T368 那个坑）：退回分析缺省。
+        // 只用 sweep.pre_seconds 会少算整段 settle：退回分析缺省。
         assert_close(
             resolution.spec.pre_seconds,
             StimulusSpec::default().pre_seconds,
