@@ -1,19 +1,23 @@
 //! 可复用的总数字延迟预算混合相位校准管线。
 //!
-//! 本模块把已通过验证的组件串成一次库调用：先由 HF 混合相位设计核按总预算选出共同系统目标
-//! 延迟 D_sys，再把联合标定的 target_delay 对齐到同一个 D_sys；完成 LF MIMO/HF/联合轮次后，
-//! 用预算设计的各 HF 支路 FIR 替换 HF 解并重算全系统响应与标准频带指标。
+//! 本模块把已通过验证的组件串成一次库调用，并在 LF 与预算 HF 之间做外层交替：初始预算 HF
+//! 给出共同 D_sys 种子；每一轮在相同 target_delay 上运行 LF/联合校准，用该轮 LF 解推导 HF
+//! 稳健残差目标 `T_full − C_LP·H·W_LF`，再按总预算重设计 HF FR/选 D_sys。只有重选出的 D_sys
+//! 与当前 LF 使用的 D_sys 一致才返回；否则在新 D 上重跑，发生振荡或超过轮数上限 fail-closed。
+//! 成功后用最终预算 HF FIR 替换并重算全系统指标。
 //!
-//! 边界：这里的联合阶段仍使用既有四阶段联合优化器，其他数字阶段延迟由调用方显式给出；本函数
-//! 不把它宣称为跨阶段全局最优，也不做 Dirac 合格判定。预算不满足内部预响应门或必需 lane
-//! 不可行时直接失败，不返回半成品。支援退出候选虽在低层可搜索，本管线在压力重新分配和真实
-//! 过载约束实现前拒绝已退出的结果，避免把缺 lane 的响应当成完整系统。
+//! 边界：这是固定架构与候选集上的坐标式交替求解，不是跨阶段全局最优证明；其他数字阶段延迟
+//! 由调用方显式给出，本管线不做 Dirac 合格判定。预算不满足内部预响应门或必需 lane 不可行时
+//! 直接失败，不返回半成品。支援退出候选虽在低层可搜索，本管线在压力重新分配和真实过载约束
+//! 实现前拒绝已退出的结果，避免把缺 lane 的响应当成完整系统。
 
 use anyhow::{bail, Context, Result};
 
 use crate::budget_report::hf_budget_report;
 use crate::crossover::Crossover;
-use crate::hf_mixed_phase::{design_hf_mixed_phase, HfMixedPhaseOptions, HfMixedPhaseResult};
+use crate::hf_mixed_phase::{
+    design_hf_mixed_phase, robust_hf_target_points, HfMixedPhaseOptions, HfMixedPhaseResult,
+};
 use crate::joint::{
     objective_from_total, run_joint_calibration, JointOptions, JointResult, StageReport,
 };
@@ -35,6 +39,55 @@ pub struct BudgetCalibrationOutcome {
     pub budget_report: serde_json::Value,
     /// 替换 HF 后重新评估的 LF/Xover/HF/Full 四频带指标（模型预测）。
     pub system_metrics: Vec<BandMetrics>,
+    /// HF 目标与 LF 解的交替明细；用于区分“联合耦合已收敛”与“仅替换后重评估”。
+    pub coupling: BudgetCouplingSummary,
+}
+
+/// LF/HF 交替预算校准的收敛记录。
+#[derive(Clone, Debug)]
+pub struct BudgetCouplingSummary {
+    /// 最多允许的 LF 联合 + 预算 HF 重设计轮次。
+    pub max_outer_rounds: usize,
+    /// 实际执行的联合轮次。
+    pub outer_rounds: usize,
+    /// 预算 HF 重设计选出的 D_sys 是否与当前 LF 联合使用的 D_sys 一致。
+    pub converged: bool,
+    /// 初始 D（仅按调用方给定目标设计）及每一轮由 LF 耦合目标重选出的 D_sys。
+    pub delay_history_samples: Vec<usize>,
+    /// true=HF 幅度目标由最终 LF 解逐轮重推；false=调用方显式给出 lane_targets，保持原目标。
+    pub hf_targets_from_lf: bool,
+    /// 收敛定义的边界说明（非全局最优证明）。
+    pub note: String,
+}
+
+/// 交替预算校准的最大外层次数；达到仍不收敛即失败，不返回未对齐的 LF/HF。
+pub const MAX_BUDGET_COUPLING_ROUNDS: usize = 3;
+
+fn require_feasible_selected_d(
+    designed: &HfMixedPhaseResult,
+    cfg: &DualRateConfig,
+    context: &str,
+) -> Result<usize> {
+    let solution = designed
+        .budget
+        .as_ref()
+        .with_context(|| format!("{context}：返回成功但缺少预算明细"))?;
+    if !solution.feasible {
+        bail!(
+            "{context}：预算下没有完整可行解，D_sys={} samples，worst lane score {:.6}，候选 {} 个",
+            solution.selected.system_target_delay_samples,
+            solution.selected.worst_lane_score,
+            solution.candidates.len()
+        );
+    }
+    let d_sys = solution.selected.system_target_delay_samples as usize;
+    if d_sys == 0 || d_sys >= cfg.nfft {
+        bail!(
+            "{context}：所选共同系统目标延迟 D_sys={d_sys} samples 必须在 1..nfft({}) 内",
+            cfg.nfft
+        );
+    }
+    Ok(d_sys)
 }
 
 /// 在给定总数字延迟预算下校准整套分频支路 FIR 系统。
@@ -70,43 +123,113 @@ pub fn calibrate_with_hf_delay_budget(
     if !budget.withdrawable_support_lanes.is_empty() {
         bail!("预算管线暂不接受 withdrawable_support_lanes：支援退出后的压力分配与过载约束尚未接线，拒绝把缺 lane 的结果当成完整系统");
     }
+    if target.gain_db.len() != cfg.bins() {
+        bail!(
+            "目标曲线长度 {} != bins {}",
+            target.gain_db.len(),
+            cfg.bins()
+        );
+    }
 
-    let designed = design_hf_mixed_phase(plants, cfg, xover, hf_options)
-        .context("预算 HF 混合相位设计失败；不会绕过内部预响应或相位质量门")?;
-    let solution = designed
+    // 初始 D 只用于确定第一轮 LF 联合的目标延迟。默认由调用方的目标搜索给出；
+    // 随后每一轮都用当前联合 LF 解重推 HF 稳健目标，再按预算重新选 D。只有重选出的 D
+    // 与当前 LF 实际使用的 D 一致才返回，否则继续外层迭代；周期振荡/超轮数 fail-closed。
+    let targets_from_lf = hf_options.lane_targets.is_empty();
+    let initial = design_hf_mixed_phase(plants, cfg, xover, hf_options)
+        .context("预算 HF 初始目标设计失败；不会绕过内部预响应或相位质量门")?;
+    let mut requested_d = require_feasible_selected_d(&initial, cfg, "预算 HF 初始目标设计")?;
+    let mut history = vec![requested_d];
+    let mut seen = vec![requested_d];
+    let mut outer_rounds = 0usize;
+    let mut converged = false;
+    let mut final_joint: Option<JointResult> = None;
+    let mut final_hf: Option<HfMixedPhaseResult> = None;
+    let mut final_adjusted: Option<DualRateConfig> = None;
+
+    for round in 1..=MAX_BUDGET_COUPLING_ROUNDS {
+        outer_rounds = round;
+        let mut adjusted = cfg.clone();
+        adjusted.target_delay = requested_d;
+        plants
+            .validate(&adjusted)
+            .with_context(|| format!("校验第 {round} 轮对齐 D_sys={requested_d} 后的配置"))?;
+        let joint = run_joint_calibration(plants, &adjusted, xover, target, weights, joint_options)
+            .with_context(|| format!("第 {round} 轮四阶段联合校准失败（D_sys={requested_d}）"))?;
+        let mut stage_opts = hf_options.clone();
+        if targets_from_lf {
+            // 目标必须补 T_full − C_LP·H·W_LF 的残差，而不是裸 T_full。参考位/上限与联合
+            // HF 同口径；因此这一阶段确实消费当前 LF 解，而不是独立支路目标。
+            let band = stage_opts
+                .budget
+                .as_ref()
+                .and_then(|b| b.band_hz)
+                .unwrap_or(stage_opts.spec.band_hz);
+            let position = crate::metrics::reference_position(plants);
+            let (lane_targets, lane_scales) = robust_hf_target_points(
+                plants,
+                &adjusted,
+                xover,
+                &joint.lf,
+                target,
+                position,
+                weights.hf_max_gain_db,
+                band,
+            )
+            .with_context(|| format!("第 {round} 轮由 LF 解推导稳健 HF 目标失败"))?;
+            stage_opts.position = position;
+            stage_opts.lane_targets = lane_targets;
+            stage_opts.lane_scales = lane_scales;
+        }
+        let designed = design_hf_mixed_phase(plants, &adjusted, xover, &stage_opts)
+            .with_context(|| {
+                format!(
+                    "第 {round} 轮预算 HF 混合相位设计失败（当前 LF D_sys={requested_d}）；不会绕过内部预响应或相位质量门"
+                )
+            })?;
+        let chosen_d = require_feasible_selected_d(
+            &designed,
+            &adjusted,
+            &format!("第 {round} 轮预算 HF 设计"),
+        )?;
+        history.push(chosen_d);
+        if chosen_d == requested_d {
+            converged = true;
+            final_joint = Some(joint);
+            final_hf = Some(designed);
+            final_adjusted = Some(adjusted);
+            break;
+        }
+        if seen.contains(&chosen_d) {
+            bail!(
+                "预算 HF 与 LF 残差目标交替出现延迟振荡：历史 {:?}；拒绝返回 LF 与 HF 使用不同 D_sys 的结果",
+                history
+            );
+        }
+        seen.push(chosen_d);
+        requested_d = chosen_d;
+    }
+    if !converged {
+        bail!(
+            "预算 HF/LF 交替在 {MAX_BUDGET_COUPLING_ROUNDS} 轮内未收敛，D 历史 {:?}；拒绝返回半成品或把最后一次替换称为联合最优",
+            history
+        );
+    }
+    let mut adjusted = final_adjusted.context("内部错误：收敛后缺少对齐配置")?;
+    let designed = final_hf.context("内部错误：收敛后缺少预算 HF 结果")?;
+    let mut joint = final_joint.context("内部错误：收敛后缺少联合结果")?;
+    // budget_report 是最终 HF 的纯投影；重新绑定 D 字段由设计结果本身携带。
+    adjusted.target_delay = designed
         .budget
         .as_ref()
-        .context("HF 预算设计返回成功但缺少预算明细")?;
-    if !solution.feasible {
-        bail!(
-            "预算下没有完整可行解：D_sys={} samples，worst lane score {:.6}，候选 {} 个",
-            solution.selected.system_target_delay_samples,
-            solution.selected.worst_lane_score,
-            solution.candidates.len()
-        );
-    }
-    let d_sys = solution.selected.system_target_delay_samples as usize;
-    if d_sys == 0 || d_sys >= cfg.nfft {
-        bail!(
-            "所选共同系统目标延迟 D_sys={d_sys} samples 必须在 1..nfft({}) 内",
-            cfg.nfft
-        );
-    }
-    let mut adjusted = cfg.clone();
-    adjusted.target_delay = d_sys;
-    plants
-        .validate(&adjusted)
-        .context("校验对齐 D_sys 后的配置")?;
-
-    let mut joint = run_joint_calibration(plants, &adjusted, xover, target, weights, joint_options)
-        .context("四阶段联合校准失败")?;
+        .context("HF 预算设计返回成功但缺少预算明细")?
+        .selected
+        .system_target_delay_samples as usize;
     joint.hf = designed.solution.clone();
     joint.total = total_response(plants, &joint.lf, &joint.hf, xover, &adjusted)
         .context("用预算 HF FIR 重算全系统响应失败")?;
     let system_metrics = evaluate_system(&adjusted, plants, &joint.total, target);
-    // 联合阶段的最后一条记录属于替换前的普通 HF 解，不能把它当成预算 FIR 的最终指标。
-    // 追加一条明确的“替换后重评估”阶段，保证 joint.final_metrics() 与 outcome.system_metrics 一致；
-    // 历史阶段仍原样保留，且此阶段不会伪装成已针对新 HF 重新优化过 LF。
+    // 联合阶段最后一条记录仍是该轮替换前普通 HF 解的指标；替换后追加明确阶段，
+    // 保证 joint.final_metrics() 与 outcome.system_metrics 一致，同时不伪装成全局最优。
     let hf_eval = eval_hf_filters(&joint.hf, &adjusted).context("评估预算 HF 支路增益")?;
     let hf_max_gain_db = hf_eval
         .iter()
@@ -125,11 +248,22 @@ pub fn calibrate_with_hf_delay_budget(
         lf_max_gain_db,
         hf_max_gain_db,
         elapsed_ms: 0.0,
-        notes: "把联合阶段最终 HF 替换为预算共同 D 的混合相位支路 FIR 后重算总响应与四频带指标。LF/前级沿用阶段4结果，未针对替换后的 HF 再次联合优化；本阶段是预算结果的系统重评估，不是跨阶段全局最优或 Dirac 合格结论。".to_string(),
+        notes: format!(
+            "预算混合相位 HF 与 LF 交替 {} 轮后共同 D_sys={} 对齐；上游轮次的 HF 目标由对应 LF 解重推。最终一轮 LF 使用对齐配置重新求解后替换为预算 HF FIR并重算四频带指标。这是固定架构/候选集上的坐标式交替结果，不是跨阶段全局最优证明，也不是 Dirac 合格结论。",
+            outer_rounds, adjusted.target_delay
+        ),
     });
     let report = hf_budget_report(&designed)
         .context("生成 HF 预算结构化诊断失败")?
         .context("预算模式缺少结构化诊断")?;
+    let coupling = BudgetCouplingSummary {
+        max_outer_rounds: MAX_BUDGET_COUPLING_ROUNDS,
+        outer_rounds,
+        converged,
+        delay_history_samples: history,
+        hf_targets_from_lf: targets_from_lf,
+        note: "D 收敛指预算 HF 重选出的共同目标延迟与当前 LF 联合采用的 target_delay 一致；每轮 HF 幅度目标由当前联合 LF 解计算。未证明全局最优，未覆盖 MIMO/重采样/保护等跨阶段延迟分配，也不是 Dirac 验收。".to_string(),
+    };
 
     Ok(BudgetCalibrationOutcome {
         config: adjusted,
@@ -137,6 +271,7 @@ pub fn calibrate_with_hf_delay_budget(
         hf: designed,
         budget_report: report,
         system_metrics,
+        coupling,
     })
 }
 
@@ -189,6 +324,12 @@ mod tests {
         );
         assert_ne!(out.config.target_delay, cfg.target_delay);
         assert_eq!(selected.system_target_delay_samples, 960);
+        // 本次默认入口没有显式 lane_targets：必须实际走 LF 残差目标路径并锁定同一 D。
+        assert!(out.coupling.hf_targets_from_lf);
+        assert!(out.coupling.converged);
+        assert_eq!(out.coupling.outer_rounds, 1);
+        assert_eq!(out.coupling.delay_history_samples, vec![960, 960]);
+        assert_eq!(out.coupling.max_outer_rounds, MAX_BUDGET_COUPLING_ROUNDS);
         assert_eq!(
             out.budget_report["schema"],
             serde_json::json!(HF_BUDGET_REPORT_SCHEMA)
