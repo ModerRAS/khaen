@@ -121,6 +121,13 @@ impl HfMixedPhaseOptions {
 /// - 返回 `band_hz` 内的 `TargetPoint`（升序）。相位由混合相位设计核的 Zero 策略统一为线性相位，
 ///   这里只提供幅度目标，因此它和联合 HF 的“参考位相位 + 功率平均幅度”目标同向。
 ///
+/// **已知限制（2026-12-23 实测）**：目标点只有幅度，没有残差的逐频点相位；
+/// `design_hf_mixed_phase` 的预算路径会把相位统一拉向线性相位，并不能保证
+/// `C_LP·H·W_LF + C_HP·H·W_HF` 的复残差相位。强串扰合成夹具因此可出现
+/// 系统级 HF 复误差 RMS +3.29 dB、相位 RMS 103.6°（即使单 lane 内部门通过）。
+/// 不要把这些内部通过当成系统级或 Dirac 达标；需要多卫星系统级复目标/相位
+/// 联合求解，并继续由 `budget_design` 的系统级质量闸门拒绝不可用产物。
+///
 /// 必须传入最终 LF 解 `lf`：HF 分支要补的是 `T_full − C_LP·H·W_LF`，不是裸目标 `T_full`。
 pub fn robust_hf_target_points(
     plants: &PlantSet,
