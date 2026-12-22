@@ -111,6 +111,9 @@ pub struct BudgetMixedPhaseRequest {
     pub taps_candidates: Vec<usize>,
     /// 把可用预算分配给声明 D 的比例候选（0,1]；默认 [1.0,0.75,0.5,0.25]。
     pub delay_fractions: Vec<f64>,
+    /// 与总预算无关的绝对系统目标延迟候选（samples）。与 delay_fractions 的并集参与搜索；
+    /// 上层可用它建立随预算单调扩张的固定搜索网格，避免各预算各自取比例导致候选错位。
+    pub system_delay_candidates_samples: Vec<usize>,
     /// 相位修正群延迟预算比例候选（0,1]；默认 [1.0,0.75,0.5,0.25]。
     pub phase_budget_fractions: Vec<f64>,
     pub band_hz: [f64; 2],
@@ -138,6 +141,7 @@ impl BudgetMixedPhaseRequest {
             fs: 48_000.0,
             taps_candidates,
             delay_fractions: vec![1.0, 0.75, 0.5, 0.25],
+            system_delay_candidates_samples: Vec::new(),
             phase_budget_fractions: vec![1.0, 0.75, 0.5, 0.25],
             band_hz,
             boost_db: 6.0,
@@ -209,7 +213,10 @@ fn validate(request: &BudgetMixedPhaseRequest) -> Result<(), BudgetOptimizerErro
     if request.taps_candidates.is_empty() {
         return bad("taps_candidates 不能为空");
     }
-    if request.delay_fractions.is_empty() || request.phase_budget_fractions.is_empty() {
+    if request.delay_fractions.is_empty() && request.system_delay_candidates_samples.is_empty() {
+        return bad("延迟候选不能为空（delay_fractions 或 system_delay_candidates_samples）");
+    }
+    if request.phase_budget_fractions.is_empty() {
         return bad("候选比例不能为空");
     }
     if request
@@ -218,6 +225,13 @@ fn validate(request: &BudgetMixedPhaseRequest) -> Result<(), BudgetOptimizerErro
         .any(|v| !(*v > 0.0 && *v <= 1.0))
     {
         return bad("delay_fractions 必须在 (0,1]");
+    }
+    if request
+        .system_delay_candidates_samples
+        .iter()
+        .any(|d| *d == 0 || *d > u32::MAX as usize)
+    {
+        return bad("system_delay_candidates_samples 必须在 1..=u32::MAX");
     }
     if request
         .phase_budget_fractions
@@ -241,6 +255,36 @@ fn validate(request: &BudgetMixedPhaseRequest) -> Result<(), BudgetOptimizerErro
     Ok(())
 }
 
+/// 解析相对比例与绝对样本候选，按首次出现顺序去重；不把用户候选静默截断。
+fn system_delay_candidates(
+    request: &BudgetMixedPhaseRequest,
+    available_for_fir_samples: usize,
+) -> Result<Vec<usize>, BudgetOptimizerError> {
+    let mut delays = Vec::new();
+    for &delay_fraction in &request.delay_fractions {
+        let delay = ((available_for_fir_samples as f64) * delay_fraction).floor() as usize;
+        if delay != 0 && delay <= u32::MAX as usize && !delays.contains(&delay) {
+            delays.push(delay);
+        }
+    }
+    for &delay in &request.system_delay_candidates_samples {
+        if delay == 0 || delay > u32::MAX as usize {
+            return Err(BudgetOptimizerError::InvalidRequest(
+                "system_delay_candidates_samples 必须在 1..=u32::MAX".to_string(),
+            ));
+        }
+        if delay > available_for_fir_samples {
+            // 固定绝对候选网格在预算较小时可能超出可用 FIR 预算；与相对比例向下取整后为 0 一样，
+            // 这些锚点不参与当前预算，而不是让自动搜索整体 InvalidRequest。
+            continue;
+        }
+        if !delays.contains(&delay) {
+            delays.push(delay);
+        }
+    }
+    Ok(delays)
+}
+
 /// 在用户给定总延迟预算内，为单通道搜索混合相位 FIR 候选并选出预算内最优可行点。
 pub fn design_with_delay_budget(
     ir: &[f64],
@@ -262,9 +306,9 @@ pub fn design_with_delay_budget(
     let window_ms = request.channel_role.dirac_pre_ringing_window_ms();
     let mut candidates: Vec<BudgetCandidate> = Vec::new();
     let mut last_error: Option<MixedPhaseError> = None;
+    let system_delays = system_delay_candidates(request, available_for_fir_samples)?;
     for &taps in &request.taps_candidates {
-        for &delay_fraction in &request.delay_fractions {
-            let delay = ((available_for_fir_samples as f64) * delay_fraction).floor() as usize;
+        for &delay in &system_delays {
             if delay == 0 || delay >= taps || delay > u32::MAX as usize {
                 continue;
             }
@@ -541,8 +585,8 @@ pub fn design_with_common_delay_budget(
     let available_for_fir_samples = total_budget_samples - other_stages_samples;
     let mut candidates: Vec<CommonDelayCandidate> = Vec::new();
     let mut attempt_log: Vec<String> = Vec::new();
-    for &delay_fraction in &request.delay_fractions {
-        let system_delay = ((available_for_fir_samples as f64) * delay_fraction).floor() as usize;
+    let system_delays = system_delay_candidates(request, available_for_fir_samples)?;
+    for &system_delay in &system_delays {
         if system_delay == 0 || system_delay > u32::MAX as usize {
             continue;
         }
@@ -727,8 +771,8 @@ pub fn design_with_common_delay_and_support_fallback(
     let available_for_fir_samples = total_budget_samples - other_stages_samples;
     let mut candidates: Vec<SupportFallbackCandidate> = Vec::new();
     let mut attempt_log: Vec<String> = Vec::new();
-    for &delay_fraction in &request.delay_fractions {
-        let system_delay = ((available_for_fir_samples as f64) * delay_fraction).floor() as usize;
+    let system_delays = system_delay_candidates(request, available_for_fir_samples)?;
+    for &system_delay in &system_delays {
         if system_delay == 0 || system_delay > u32::MAX as usize {
             continue;
         }
@@ -1186,5 +1230,71 @@ mod tests {
             result,
             Err(BudgetOptimizerError::InvalidRequest(_))
         ));
+    }
+
+    #[test]
+    fn absolute_system_delay_candidates_can_replace_ratio_grid() {
+        let mut a = vec![0.0; 4096];
+        a[100] = 1.0;
+        let mut b = vec![0.0; 4096];
+        b[200] = 1.0;
+        let target = flat_target();
+        let mut req =
+            BudgetMixedPhaseRequest::new(60.0, vec![2048], [200.0, 16_000.0], ChannelRole::Main);
+        req.delay_fractions.clear();
+        req.system_delay_candidates_samples = vec![700];
+        req.phase_budget_fractions = vec![0.75];
+        let lanes = vec![
+            CommonDelayLaneInput {
+                ir: &a,
+                peak: 100,
+                target: &target,
+                role: ChannelRole::Main,
+            },
+            CommonDelayLaneInput {
+                ir: &b,
+                peak: 200,
+                target: &target,
+                role: ChannelRole::Support,
+            },
+        ];
+        let sol =
+            design_with_common_delay_budget(&lanes, &req).expect("absolute candidate designs");
+        assert_eq!(sol.selected.system_target_delay_samples, 700);
+        assert!(sol.feasible);
+        assert_eq!(sol.candidates.len(), 1);
+        for lane in &sol.selected.lanes {
+            let branch_peak = lanes[lane.lane].peak;
+            assert_eq!(lane.fir_delay_samples as usize + branch_peak, 700);
+            assert_eq!(branch_peak + lane.design.ringing.peak_index, 700);
+        }
+    }
+
+    #[test]
+    fn invalid_absolute_system_delay_candidates_are_rejected() {
+        let ir = impulse_response();
+        let target = flat_target();
+        for invalid in [0usize, (u32::MAX as usize).checked_add(1).unwrap()] {
+            let mut req = BudgetMixedPhaseRequest::new(
+                60.0,
+                vec![2048],
+                [200.0, 16_000.0],
+                ChannelRole::Main,
+            );
+            req.delay_fractions.clear();
+            req.system_delay_candidates_samples = vec![invalid];
+            let err = design_with_delay_budget(&ir, find_peak(&ir), &target, &req)
+                .expect_err("invalid absolute candidate must fail closed");
+            assert!(
+                matches!(err, BudgetOptimizerError::InvalidRequest(_)),
+                "invalid candidate {invalid} must be invalid_request, got {err:?}"
+            );
+        }
+        let mut empty =
+            BudgetMixedPhaseRequest::new(60.0, vec![2048], [200.0, 16_000.0], ChannelRole::Main);
+        empty.delay_fractions.clear();
+        let err = design_with_delay_budget(&ir, find_peak(&ir), &target, &empty)
+            .expect_err("empty delay candidate set must fail closed");
+        assert!(matches!(err, BudgetOptimizerError::InvalidRequest(_)));
     }
 }

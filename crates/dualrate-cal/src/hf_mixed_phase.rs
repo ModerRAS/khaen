@@ -274,6 +274,11 @@ pub struct HfMixedPhaseBudgetMode {
     pub taps_candidates: Vec<usize>,
     /// 系统目标延迟占可用预算的比例候选。
     pub delay_fractions: Vec<f64>,
+    /// 可选的绝对系统目标延迟候选（samples），与相对比例候选取并集；空（默认）= 沿用原比例网格。
+    /// 上层若需要跨预算不漂移的搜索锚点，可填入如 340 samples（48 kHz 约 7.083 ms）步进的网格；
+    /// 超过当前可用 FIR 预算的锚点被忽略，0 或超过 u32::MAX 的值拒绝。仅约束 FIR/系统目标，
+    /// 仍需加上调用方的 `other_stages_delay_ms` 后不超过总预算。
+    pub system_delay_candidates_samples: Vec<usize>,
     /// 相位预算比例候选。
     pub phase_budget_fractions: Vec<f64>,
     /// 峰前时间窗之外的最大旁瓣门限（dB，负值）。
@@ -296,6 +301,7 @@ impl HfMixedPhaseBudgetMode {
             other_stages_delay_ms,
             taps_candidates: vec![1024, 2048, 4096],
             delay_fractions: vec![1.0, 0.75, 0.5, 0.25, 0.125, 0.0625, 0.03125],
+            system_delay_candidates_samples: Vec::new(),
             phase_budget_fractions: vec![1.0, 0.75, 0.5, 0.25],
             pre_ringing_threshold_db: -40.0,
             role: ChannelRole::Main,
@@ -476,6 +482,7 @@ pub fn design_hf_mixed_phase(
         request.other_stages_delay_ms = other;
         request.fs = cfg.fs;
         request.delay_fractions = budget.delay_fractions.clone();
+        request.system_delay_candidates_samples = budget.system_delay_candidates_samples.clone();
         request.phase_budget_fractions = budget.phase_budget_fractions.clone();
         request.pre_ringing_threshold_db = budget.pre_ringing_threshold_db;
         request.boost_db = opts.spec.boost_db;
@@ -924,6 +931,7 @@ mod tests {
         let mut b = HfMixedPhaseBudgetMode::new(60.0, Some(10.0));
         b.taps_candidates = vec![2048];
         b.delay_fractions = vec![0.5];
+        b.system_delay_candidates_samples.clear();
         b.phase_budget_fractions = vec![0.5, 0.25];
         // 该合成夹具在默认 −40 dB/2ms 下两 lane 实测约 −38.7/−37.3 dB，会且应被默认门拒绝；
         // 本用例只验证共同 D 接线与真实系数改写，显式放宽到 −35 dB（不放宽任何生产默认）。
@@ -1142,5 +1150,41 @@ mod tests {
             early.contains("早 1") && early.contains("lane 1") && early.contains("拒绝产出 FIR"),
             "{early}"
         );
+    }
+
+    #[test]
+    fn budget_mode_absolute_delay_candidates_survive_wrapper_and_override_ratio_grid() {
+        let (cfg, plants, xover) = budget_test_fixture();
+        let mut o = HfMixedPhaseOptions::default();
+        o.spec = HfMixedPhaseProfile::High.spec();
+        let defaults = HfMixedPhaseBudgetMode::new(60.0, Some(10.0));
+        assert!(defaults.system_delay_candidates_samples.is_empty());
+        assert_eq!(
+            defaults.delay_fractions,
+            vec![1.0, 0.75, 0.5, 0.25, 0.125, 0.0625, 0.03125]
+        );
+        let mut b = HfMixedPhaseBudgetMode::new(60.0, Some(10.0));
+        b.taps_candidates = vec![2048];
+        b.delay_fractions.clear();
+        b.system_delay_candidates_samples = vec![1200];
+        b.phase_budget_fractions = vec![0.5, 0.25];
+        b.pre_ringing_threshold_db = -35.0;
+        b.role = ChannelRole::Main;
+        o.budget = Some(b.clone());
+        let result = match design_hf_mixed_phase(&plants, &cfg, &xover, &o) {
+            Ok(r) => r,
+            Err(e) => panic!("absolute candidate budget design failed: {e:#}"),
+        };
+        let sol = result.budget.as_ref().expect("budget solution report");
+        assert!(sol.feasible);
+        assert_eq!(sol.selected.system_target_delay_samples, 1200);
+        assert_eq!(sol.selected.lanes.len(), 2);
+        b.system_delay_candidates_samples = vec![0];
+        o.budget = Some(b);
+        let err = format!(
+            "{:#}",
+            design_hf_mixed_phase(&plants, &cfg, &xover, &o).unwrap_err()
+        );
+        assert!(err.contains("1..=u32::MAX"), "{err}");
     }
 }
