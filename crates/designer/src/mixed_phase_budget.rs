@@ -410,81 +410,104 @@ fn best_lane_for_common_delay(
     if fir_delay == 0 || fir_delay > u32::MAX as usize {
         return Err(format!("FIR D={fir_delay} 非法"));
     }
-    let mut any_taps_for_lane = false;
-    let mut best: Option<CommonDelayLaneCandidate> = None;
-    let mut last_error: Option<String> = None;
+    let mut tasks: Vec<(usize, f64)> = Vec::new();
     for &taps in &request.taps_candidates {
         if fir_delay >= taps {
             continue;
         }
-        any_taps_for_lane = true;
         for &phase_fraction in &request.phase_budget_fractions {
-            let mut spec = MixedPhaseSpec::new(taps, request.band_hz, fir_delay as u32)
-                .with_budget(phase_fraction, Some(phase_fraction));
-            spec.boost_db = request.boost_db;
-            spec.cut_db = request.cut_db;
-            spec.fs = request.fs;
-            spec.smooth_oct = request.smooth_oct;
-            spec.eval_smooth_oct = request.eval_smooth_oct;
-            match design_mixed_phase(lane.ir, lane.peak, lane.target, &spec) {
-                Ok(design) => {
-                    let pre_ringing = measure_pre_ringing(
-                        &design.coeffs,
-                        request.fs,
-                        lane.role.dirac_pre_ringing_window_ms(),
-                        request.pre_ringing_threshold_db,
-                    );
-                    let actual_output = lane.peak.saturating_add(design.ringing.peak_index);
-                    let budget_ok =
-                        other_stages_samples.saturating_add(actual_output) <= total_budget_samples;
-                    let peak_ok = design.ringing.peak_index >= fir_delay;
-                    let feasible = budget_ok
-                        && peak_ok
-                        && design.accepted
-                        && design.passed
-                        && pre_ringing.passed;
-                    let score = design.predicted.band_mag_rms_db
-                        + design.predicted.band_phase_rms_deg / 5.0;
-                    let candidate = CommonDelayLaneCandidate {
-                        lane: lane_index,
-                        taps,
-                        fir_delay_samples: fir_delay as u32,
-                        phase_budget_fraction: phase_fraction,
-                        pre_ringing,
-                        feasible,
-                        score,
-                        design,
-                    };
-                    let better = match &best {
-                        None => true,
-                        Some(b) => {
-                            if candidate.feasible != b.feasible {
-                                candidate.feasible
-                            } else if (candidate.score - b.score).abs() > 1e-12 {
-                                candidate.score < b.score
-                            } else {
-                                candidate.taps < b.taps
-                            }
+            tasks.push((taps, phase_fraction));
+        }
+    }
+    if tasks.is_empty() {
+        return Err(format!(
+            "D_sys={system_delay} FIR D={fir_delay}: FIR D={fir_delay} 没有 taps 候选 > FIR D"
+        ));
+    }
+    let outcomes: Vec<std::result::Result<CommonDelayLaneCandidate, String>> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = tasks
+                .iter()
+                .map(|&(taps, phase_fraction)| {
+                    scope.spawn(move || {
+                        let mut spec = MixedPhaseSpec::new(taps, request.band_hz, fir_delay as u32)
+                            .with_budget(phase_fraction, Some(phase_fraction));
+                        spec.boost_db = request.boost_db;
+                        spec.cut_db = request.cut_db;
+                        spec.fs = request.fs;
+                        spec.smooth_oct = request.smooth_oct;
+                        spec.eval_smooth_oct = request.eval_smooth_oct;
+                        let design = design_mixed_phase(lane.ir, lane.peak, lane.target, &spec)
+                            .map_err(|err| err.to_string())?;
+                        let pre_ringing = measure_pre_ringing(
+                            &design.coeffs,
+                            request.fs,
+                            lane.role.dirac_pre_ringing_window_ms(),
+                            request.pre_ringing_threshold_db,
+                        );
+                        let actual_output = lane.peak.saturating_add(design.ringing.peak_index);
+                        let budget_ok = other_stages_samples.saturating_add(actual_output)
+                            <= total_budget_samples;
+                        let peak_ok = design.ringing.peak_index >= fir_delay;
+                        let feasible = budget_ok
+                            && peak_ok
+                            && design.accepted
+                            && design.passed
+                            && pre_ringing.passed;
+                        let score = design.predicted.band_mag_rms_db
+                            + design.predicted.band_phase_rms_deg / 5.0;
+                        Ok(CommonDelayLaneCandidate {
+                            lane: lane_index,
+                            taps,
+                            fir_delay_samples: fir_delay as u32,
+                            phase_budget_fraction: phase_fraction,
+                            pre_ringing,
+                            feasible,
+                            score,
+                            design,
+                        })
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err("候选设计线程异常终止".to_string()))
+                })
+                .collect()
+        });
+    let mut best: Option<CommonDelayLaneCandidate> = None;
+    let mut last_error: Option<String> = None;
+    for outcome in outcomes {
+        match outcome {
+            Ok(candidate) => {
+                let better = match &best {
+                    None => true,
+                    Some(b) => {
+                        if candidate.feasible != b.feasible {
+                            candidate.feasible
+                        } else if (candidate.score - b.score).abs() > 1e-12 {
+                            candidate.score < b.score
+                        } else {
+                            candidate.taps < b.taps
                         }
-                    };
-                    if better {
-                        best = Some(candidate);
                     }
+                };
+                if better {
+                    best = Some(candidate);
                 }
-                Err(err) => last_error = Some(err.to_string()),
             }
+            Err(err) => last_error = Some(err),
         }
     }
     match best {
         Some(c) => Ok(c),
         None => {
-            let why = if any_taps_for_lane {
-                match last_error {
-                    Some(err) => format!("所有 taps/相位候选设计失败，最后错误：{err}"),
-                    None => "所有 taps/相位候选设计失败但无错误记录".to_string(),
-                }
-            } else {
-                format!("FIR D={fir_delay} 没有 taps 候选 > FIR D")
+            let why = match last_error {
+                Some(err) => format!("所有 taps/相位候选设计失败，最后错误：{err}"),
+                None => "所有 taps/相位候选设计失败但无错误记录".to_string(),
             };
             Err(format!("D_sys={system_delay} FIR D={fir_delay}: {why}"))
         }
@@ -523,22 +546,41 @@ pub fn design_with_common_delay_budget(
         if system_delay == 0 || system_delay > u32::MAX as usize {
             continue;
         }
-        let mut lane_results: Vec<CommonDelayLaneCandidate> = Vec::new();
+        let lane_outcomes: Vec<std::result::Result<CommonDelayLaneCandidate, String>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = lanes
+                    .iter()
+                    .enumerate()
+                    .map(|(lane_index, lane)| {
+                        scope.spawn(move || {
+                            best_lane_for_common_delay(
+                                lane_index,
+                                lane,
+                                system_delay,
+                                request,
+                                total_budget_samples,
+                                other_stages_samples,
+                            )
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err("lane 设计线程异常终止".to_string()))
+                    })
+                    .collect()
+            });
+        let mut lane_results: Vec<CommonDelayLaneCandidate> = Vec::with_capacity(lanes.len());
         let mut all_lanes_designed = true;
-        for (lane_index, lane) in lanes.iter().enumerate() {
-            match best_lane_for_common_delay(
-                lane_index,
-                lane,
-                system_delay,
-                request,
-                total_budget_samples,
-                other_stages_samples,
-            ) {
+        for (lane_index, outcome) in lane_outcomes.into_iter().enumerate() {
+            match outcome {
                 Ok(c) => lane_results.push(c),
                 Err(why) => {
                     attempt_log.push(format!("D_sys={system_delay} lane{lane_index}: {why}"));
                     all_lanes_designed = false;
-                    break;
                 }
             }
         }
@@ -690,19 +732,38 @@ pub fn design_with_common_delay_and_support_fallback(
         if system_delay == 0 || system_delay > u32::MAX as usize {
             continue;
         }
+        let lane_outcomes: Vec<std::result::Result<CommonDelayLaneCandidate, String>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = lanes
+                    .iter()
+                    .enumerate()
+                    .map(|(lane_index, lane)| {
+                        scope.spawn(move || {
+                            best_lane_for_common_delay(
+                                lane_index,
+                                lane,
+                                system_delay,
+                                request,
+                                total_budget_samples,
+                                other_stages_samples,
+                            )
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err("lane 设计线程异常终止".to_string()))
+                    })
+                    .collect()
+            });
         let mut retained: Vec<CommonDelayLaneCandidate> = Vec::new();
         let mut withdrawn: Vec<SupportWithdrawal> = Vec::new();
         let mut required_failures = 0usize;
         let mut skip_candidate = false;
-        for (lane_index, lane) in lanes.iter().enumerate() {
-            let outcome = best_lane_for_common_delay(
-                lane_index,
-                lane,
-                system_delay,
-                request,
-                total_budget_samples,
-                other_stages_samples,
-            );
+        for (lane_index, (lane, outcome)) in lanes.iter().zip(lane_outcomes).enumerate() {
             if lane.role == ChannelRole::Support {
                 match outcome {
                     Ok(candidate) if candidate.feasible => retained.push(candidate),

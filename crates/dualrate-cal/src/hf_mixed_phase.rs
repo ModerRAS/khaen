@@ -295,7 +295,7 @@ impl HfMixedPhaseBudgetMode {
             total_delay_ms,
             other_stages_delay_ms,
             taps_candidates: vec![1024, 2048, 4096],
-            delay_fractions: vec![1.0, 0.75, 0.5, 0.25],
+            delay_fractions: vec![1.0, 0.75, 0.5, 0.25, 0.125, 0.0625, 0.03125],
             phase_budget_fractions: vec![1.0, 0.75, 0.5, 0.25],
             pre_ringing_threshold_db: -40.0,
             role: ChannelRole::Main,
