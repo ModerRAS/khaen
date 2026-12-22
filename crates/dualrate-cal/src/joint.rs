@@ -598,6 +598,80 @@ pub fn branch_metrics(
     (rms, mag_sum / mag_w.max(1e-30), spatial)
 }
 
+/// 固定 HF 解，重新优化 LF MIMO 分支（用于让 LF 适配预算约束的混合相位 HF FIR）。
+///
+/// 与大联合的阶段 4 使用同一套联合目标与权重：当前固定 HF 的总响应先从逐输入系统目标中
+/// 扣除，再以联合权重解 LF；新解与原 LF 在当前固定 HF 下做线搜索，不保证单步使 J 严格下降。
+/// 返回的 total/objective 对应线搜索后的 LF 与传入的固定 HF，可直接与该组合的 J 比较。
+pub fn optimize_lf_with_fixed_hf(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    weights: &Weights,
+    opts: &JointOptions,
+    lf_current: &LfSolution,
+    fixed_hf: &HfSolution,
+) -> Result<FixedHfLfOptimization> {
+    cfg.validate()?;
+    plants.validate(cfg)?;
+    weights.validate(cfg)?;
+    if target.gain_db.len() != cfg.bins() {
+        bail!(
+            "目标曲线长度 {} != bins {}",
+            target.gain_db.len(),
+            cfg.bins()
+        );
+    }
+    let bins = cfg.bins();
+    let n_p = plants.n_positions();
+    let n_i = plants.n_inputs;
+    let t_sys = input_targets(plants, cfg, xover, target);
+    let current_total = total_response(plants, lf_current, fixed_hf, xover, cfg)?;
+    let targets_lf = residual_targets(&t_sys, &current_total.hf, n_i, n_p, bins);
+    let joint_weights = lf_joint_weights(cfg);
+    let solve_opts = lf_opts(
+        weights,
+        cfg,
+        plants,
+        opts,
+        &joint_weights,
+        weights.lf_spatial_weight,
+        &weights.lf_spatial_freq,
+    );
+    let solved = solve_lf_mimo(plants, cfg, xover, &targets_lf, &solve_opts)?;
+    let (lf, alpha, objective) = line_search_lf(
+        plants,
+        cfg,
+        xover,
+        target,
+        weights,
+        lf_current,
+        &solved.solution,
+        fixed_hf,
+    )?;
+    let total = total_response(plants, &lf, fixed_hf, xover, cfg)?;
+    Ok(FixedHfLfOptimization {
+        lf,
+        total,
+        objective,
+        alpha,
+        max_gain_db: solved.max_gain_db,
+        iterations: solved.per_input.iter().map(|c| c.iterations).sum(),
+    })
+}
+
+/// 固定 HF 解下的 LF 重优化结果。
+#[derive(Clone, Debug)]
+pub struct FixedHfLfOptimization {
+    pub lf: LfSolution,
+    pub total: TotalResponse,
+    pub objective: Objective,
+    pub alpha: f64,
+    pub max_gain_db: f64,
+    pub iterations: usize,
+}
+
 /// 运行四阶段联合校准。
 pub fn run_joint_calibration(
     plants: &PlantSet,
