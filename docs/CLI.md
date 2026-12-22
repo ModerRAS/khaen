@@ -109,10 +109,10 @@ khaen dev —— 开发期工具（开发期工具，不用于用户环境；不
 
 工作区 `AGENTS.md` 的出声四步按这些名字写死，所以**不许改名、不许加新参数**。
 
-**「逐字一致」的边界（2026-12-14 T385 审计口径）**：
+**「逐字一致」的边界（2026-12-14 审计口径）**：
 - **必须逐字一致**：17 个子命令名、位置参数、flag 名与默认值、退出码语义（0 允许 / 3 拒绝 / 2 用法错 / 4 未迁移 / 6 声压上限拒绝）、`inspect`/`status`/`gate` 的**机器可解析输出行**、审计行格式；
 - **允许不同（不算违背）**：`-h/--help` 与裸调用的**排版文案**、未知子命令的**提示措辞**、以及**新增的能力**（例如 `--allow-loud`，它增加的是越权开关而不是改名）；
-- 实测基线（T385，2026-12-14）：17/17 名字、31 项默认值、12 个子命令 usage 逐字一致；差异只有 `--allow-loud` 与 3 条文案（`-h`、裸调用、未知子命令）。核对脚本与证据见 `HANDOFF/20261214-khaen-cli-surface/`。
+- 实测基线（2026-12-14）：17/17 名字、31 项默认值、12 个子命令 usage 逐字一致；差异只有 `--allow-loud` 与 3 条文案（`-h`、裸调用、未知子命令）。核对脚本与证据见 `HANDOFF/20261214-khaen-cli-surface/`。
 
 **实现（2026-12-13 起）**：命令行实现本体在库 `khaen_sound::cli`（`crates/sound-tool/src/cli.rs`），
 `khaen-sound` 那个 bin 只是它的薄壳（`src/main.rs`）。`khaen dev sound …` 把 argv **逐字**交给这份
@@ -151,9 +151,9 @@ khaen dev —— 开发期工具（开发期工具，不用于用户环境；不
 > `khaen dev sound` 走同一份库代码，因此以**代码**为准。
 
 退出码与审计：`gate` 0=允许 / 3=拒绝；其余子命令沿用旧工具的退出码（0=成功、1=运行失败如 `aplay`/文件读写失败、2=用法错误、3=策略闸门拒绝），
-外加 T379b 的 **6 = 声压上限拒绝**（`measure` / `play` 预测峰值超过 80 dB SPL）。
+外加 **6 = 声压上限拒绝**（`measure` / `play` 预测峰值超过 80 dB SPL）。
 
-**声压上限（2026-12-14，T379 / T379b）**：`measure` / `play`（含 `khaen dev sound` 的同一条库实现）
+**声压上限（2026-12-14）**：`measure` / `play`（含 `khaen dev sound` 的同一条库实现）
 在**打开设备之前**按 `predict_spl(峰值 + --gain-db)` 算预测麦克风峰值；超过 **80.0 dB SPL** 即拒绝执行、
 退出码 **6**，stderr 同时给出预测值、上限、把预测压回 80.0 所需的 `--gain-db`（例：`--gain-db -27.4`）
 与越权开关。为什么不是 3：3 是时段/时长/配额这类**策略**拒绝（等一等就行），6 是**声压安全**拒绝
@@ -341,7 +341,7 @@ daemon 的 measure-only report 也仍然是 `verdict: null`（它本来就不判
 **NOT_RUN**：真机出声测量（要授权窗口，还要先停 rt-host 让出设备）。本机只验证了 fake 后端的
 整条产物链（WAV + 回执 + daemon 口径的 sha256/RIFF 校验）与「没有 ALSA 时如实失败」的负向用例。
 
-**出声出口（2026-12-14 T385 审计澄清）**：`measure-worker` 的出声与采集走
+**出声出口（2026-12-14 审计澄清）**：`measure-worker` 的出声与采集走
 `khaen_calibration::stage_backend::ToolsEngine`（直接 arecord/aplay 驱动 `hw:` 设备，含独占与
 period/buffer 参数），**不经过 `khaen-sound`、也不经过 `khaen dev`**。仓库里另一处会 spawn
 `khaen-sound` 的是 `crates/measure-tool/src/emit.rs`，它属于旧 `khaen-measure` 工具（dev-only，
@@ -358,10 +358,10 @@ period/buffer 参数），**不经过 `khaen-sound`、也不经过 `khaen dev`**
 | 1 | 运行失败（连不上控制通道、契约不符、自检有失败项） |
 | 2 | 用法错误（未知子命令、参数不认识、`volume set` 越界、`dev sound` 裸调用） |
 | 3 | 策略闸门拒绝（`khaen dev sound gate`：时段 / 连续时长 / 日配额；与 `khaen-sound gate` 一致） |
-| 6 | **声压上限拒绝**（`khaen dev sound measure` / `play` 预测峰值 > 80 dB SPL；T379b。与 3 分开：3 等一等就行，6 只能降 `--gain-db` / 重新渲染，或显式 `--allow-loud` 越权） |
+| 6 | **声压上限拒绝**（`khaen dev sound measure` / `play` 预测峰值 > 80 dB SPL。与 3 分开：3 等一等就行，6 只能降 `--gain-db` / 重新渲染，或显式 `--allow-loud` 越权） |
 | 4 | 未实现（产品占位命令；`khaen dev` 的 7 个工具全部已接入口，`dev sound` 只有「库不认识该子命令且找不到外部 `khaen-sound`」才会 4——17 个名字都已在库里实现） |
 
-`dev sound` 的退出码来自库实现（0/1/2/3 与旧 `khaen-sound` 逐字一致；T379b 起多一个 **6 = 声压上限拒绝**），CLI 原样返回、不改写；
+`dev sound` 的退出码来自库实现（0/1/2/3 与旧 `khaen-sound` 逐字一致；现多一个 **6 = 声压上限拒绝**），CLI 原样返回、不改写；
 只有退回外部二进制那条路（库不认识该子命令）才换成旧工具的退出码。
 
 隐藏子命令 `khaen measure-worker` 同样**不改写**退出码：原样返回 `khaen-measure` 的取值。

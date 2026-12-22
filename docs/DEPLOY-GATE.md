@@ -97,10 +97,10 @@ bash deploy/install-and-verify.sh \
 | 1 预检 | tar 可读；有 `<tar>.sha256` 先校验；解包到临时目录（幂等：先清旧的同名目录）；读 manifest；断言 `deploy/install.sh` 与三个可执行都在 | 手工装机踩过「没解包就调 install.sh」（路径不存在）和「解包目录与 tar 包路径混用」（2026-12-13） |
 | 2 上传 | 一次 `scp` 把包 + sha 传到设备 `/tmp` | 设备 sshd 短时间多次连接会瞬时断连，远程命令必须合并 |
 | 3 设备校验 | 设备上 `sha256sum -c`，不符即停 | 半传/传错包不许继续 |
-| 4 安装 | `bash <设备解包目录>/deploy/install.sh <设备 /tmp 下的 tar>` | install.sh 自己再校验 manifest/BUILD/三可执行，失败在切换 `current` 前中止；T47 起它还会 `systemctl enable khaen-rt-host`（只启用开机自启，**不**现在启动进程——出声仍需窗口与许可） |
+| 4 安装 | `bash <设备解包目录>/deploy/install.sh <设备 /tmp 下的 tar>` | install.sh 自己再校验 manifest/BUILD/三可执行，失败在切换 `current` 前中止；它还会 `systemctl enable khaen-rt-host`（只启用开机自启，**不**现在启动进程——出声仍需窗口与许可） |
 | 5 重启 rt-host | `systemctl restart khaen-rt-host`（除非 `--no-restart-rt-host`） | install.sh 只重启 khaen-daemon，**数据面换版后仍是旧进程**（2026-11-26 踩过；`verify-deploy.sh` 第 3 项就是抓这个） |
 | 6 等就绪 | 轮询 `/healthz` 到 2xx 且 `version` == 期望（超时 60 s） | 「装了新 daemon、HTTP 还是旧版本」不靠猜 |
-| 7 等静音恢复 | 读 `GET /api/status`（要密码）等 `restore_state` 到终态，或设备侧 `python3` 读控制 socket 等 `mute=false`（超时 30 s）；`blocked` 打印 `blocked_reason` 并如实说「引擎是安全的、但没恢复出声」 | rt-host 每次启动都 fail-closed 静音；0.2.18+ 的 T42 看门狗要等方案重推完成才按用户持久意图恢复，**不等就会以为装机坏了**（2026-12-13 手工装机两次） |
+| 7 等静音恢复 | 读 `GET /api/status`（要密码）等 `restore_state` 到终态，或设备侧 `python3` 读控制 socket 等 `mute=false`（超时 30 s）；`blocked` 打印 `blocked_reason` 并如实说「引擎是安全的、但没恢复出声」 | rt-host 每次启动都 fail-closed 静音；0.2.18+ 的静音恢复看门狗要等方案重推完成才按用户持久意图恢复，**不等就会以为装机坏了**（2026-12-13 手工装机两次） |
 | 8 门禁 | 调同目录 `verify-deploy.sh`，透传退出码 | 装机后验收就是第 2 段门禁，不许跳过 |
 
 纪律与开关：
@@ -130,7 +130,7 @@ bash deploy/install-and-verify.sh \
 | 5b | **二进制内嵌 asset ↔ 服务端 asset**（2026-12-13 新增） | 走 ssh 在**设备侧**跑 `strings <exe>`（设备没有 `strings` 时回退 `grep -a -o -E`）取二进制里内嵌的 `index-<hash>.js` 名，要求服务端 `/` 引用的那个 asset 名在其中。检查对象优先取**运行中 khaen-daemon 的 `/proc/<pid>/exe`**（第 3 项已证明它是本版本目录里的二进制、且启动晚于安装）；拿不到 exe 才退回 `current/bin/khaen-daemon` 并打印「弱一档」。不依赖本机 dist | 「旧 bundle 被打进二进制」的**硬判据**：daemon 的 `build.rs` 把 `webui/dist` 每个文件 `include_bytes!` 进二进制、URL 就是二进制里的字符串常量，所以这条链（进程 → exe → 内嵌表 → 服务端 asset）自证，且不受工作树状态影响 |
 | 6 | 控制面 | 对 `/run/khaen/rt-host.sock` 发 `{"op":"status"}`，要求 `runtime_state` == running、`mute` 存在、`master_volume_db` **存在且不为 null**；三者**打印实测值**，不猜。读法回退 **socat → nc -U → python3**（设备自带），三种都不可用才 SKIP 并列出设备上有什么；有工具却读不到 = 控制面没响应，判 FAIL | 数据面没接线 / 编数值；**设备没有 socat、nc 是 netcat-traditional（不支持 `-U`）时不许直接 SKIP**（2026-12-13 踩过） |
 | 7 | 写路径 | 登录拿会话 → 取 CSRF → `PUT /api/volume {db: 非默认值}` → **任何 403 立即 FAIL** → `GET` 回读一致 → 还原原值并回读确认 | D-033：用户一点就 403 正是这条漏的 |
-| 8 | **rt-host 开机自启**（T47） | `systemctl show -p LoadState khaen-rt-host` == `loaded`，且 `systemctl is-enabled khaen-rt-host` == **`enabled`**（`enabled-runtime` 只到本次关机 → FAIL；空/读不到 → FAIL）。判据归类由 `unit_enable_verdict` 做，取值表由 `--self-test` 8 条样本覆盖 | 装了不 enable 的现场：真实断电/重启后**数据面根本不会启动**——控制面在跑、网页能开、用户听到的是静音（2026-12-13 用户实测，只能人工 `systemctl start` 救回来）。`deploy/install.sh` 现在会 `systemctl enable`（仍**不** start：出声要窗口与许可） |
+| 8 | **rt-host 开机自启** | `systemctl show -p LoadState khaen-rt-host` == `loaded`，且 `systemctl is-enabled khaen-rt-host` == **`enabled`**（`enabled-runtime` 只到本次关机 → FAIL；空/读不到 → FAIL）。判据归类由 `unit_enable_verdict` 做，取值表由 `--self-test` 8 条样本覆盖 | 装了不 enable 的现场：真实断电/重启后**数据面根本不会启动**——控制面在跑、网页能开、用户听到的是静音（2026-12-13 用户实测，只能人工 `systemctl start` 救回来）。`deploy/install.sh` 现在会 `systemctl enable`（仍**不** start：出声要窗口与许可） |
 
 #### 4.1.1 第 5 项为什么降级、5b 为什么是硬判据（2026-12-13 决策）
 
@@ -219,7 +219,7 @@ bash deploy/install-and-verify.sh \
 | `deploy/smoke-test.sh` | 对 `/opt/khaen/current/bin` 做集合比对（`KHAEN_REQUIRE_RELEASE=1` 时目录不存在也算失败） |
 | `deploy/verify-deploy.sh` | 第 1 项顺带断言设备上 `current/bin` 的集合 |
 
-> 依赖说明：这三处断言由 **T98-01（D-040，入口统一）**落地，已在 HEAD。
+> 依赖说明：这三处断言由**入口统一方案（D-040）**落地，已在 HEAD。
 > 本文档只登记「谁在哪断言」，不重复实现；改发布件配方时四处一起看。
 
 ## 7. 判据纪律（违反即视为门禁失效）
@@ -237,7 +237,7 @@ bash deploy/install-and-verify.sh \
 | 项 | 状态 |
 | --- | --- |
 | `deploy/verify-deploy.sh` 语法（`bash -n`） | **实测** 通过 |
-| `verify-deploy.sh --self-test` 的 T47 新增 8 条（`systemctl is-enabled` 归类：enabled / 带换行空格 / enabled-runtime / disabled / static / masked / 空串 / 未知取值） | **实测** 通过（`自检: 0 项失败`，本机 Git Bash） |
+| `verify-deploy.sh --self-test` 的 rt-host 开机自启新增 8 条（`systemctl is-enabled` 归类：enabled / 带换行空格 / enabled-runtime / disabled / static / masked / 空串 / 未知取值） | **实测** 通过（`自检: 0 项失败`，本机 Git Bash） |
 | 第 8 项「rt-host 开机自启」对真机 N150 的判定 | **NOT_RUN**：本机没有 systemd/设备；归属逻辑由 `--self-test` 覆盖，真实取值等下一次部署门禁跑 |
 | `deploy/install.sh` 在设备上真的 `systemctl enable khaen-rt-host`、断电重启后引擎自起 | **NOT_RUN**：需要用户在部署窗口执行（本任务不连设备、不动设备状态） |
 | `verify-deploy.sh --self-test`（JSON 标量提取 / `/proc/<pid>/stat` starttime / 版本归一 / 数值归一 / JSON 转义 / **多行 manifest 的 `files[]` 条目解析** / **游离进程过滤（MainPID 除外）** / ssh 重试计划 / **参考件来源归类（clean / explicit / no_git / dirty / commit_mismatch 与优先级）** / **二进制内嵌 asset 名解析与比对（match / missing / empty / no_served）**，共 **63** 条断言） | **实测** 通过（`自检: 0 项失败`，本机 Git Bash；改前 46 条 → 新增 17 条） |

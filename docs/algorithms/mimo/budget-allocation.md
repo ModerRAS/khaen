@@ -105,7 +105,7 @@ budget_db 与 cap_db 都是复合增益上限，基准是数字顶 0 dBFS：内�
 | 目标激励过低 | 目标 -55.8 dBFS、抵消 -25..-28 dBFS，低音炮不出力 | lab stim --mode seq 默认 solo（目标 -24.5 dBFS，文件峰值=目标峰值，可播不夹断） |
 | 低音炮自动待机 | 无前导时 lane4 只测到 56.7 dB SPL | KH 750 需 >5 s 持续信号；唤醒前导默认 6 s（45 Hz、-30 dB、只送目标通道） |
 | 前导被当测量段 | 切段从 0 s 起 | measure/plant 读 stim.json 的 measure_offset_s（测试相关峰 1.000000） |
-| plant 绝对标度带激励电平 | 两批 plant 幅度差 = 当次激励电平差，看着像"路径变了"（12-12 的 7 dB 假缺口） | 反卷积只除掉扫频的**形状**、不除驱动**电平** ⇒ plant ∝ 10^(target_peak_dbfs/20)·10^(play_gain_db/20)·真实路径。跨会话比幅度**必须先归一**：plant_norm = plant × 10^(−(target_peak_dbfs − REF)/20)（REF 任取，建议 -24.5），并要求 play --gain-db=0、录音链增益不变、stim 的 mode/系数集相同（joint 解还含对角 FIR）。T351 之前的 plant（逐文件按整文件峰值归一、g_k 从未落盘）与任何新集**不可比**，只能重测。账本见 measure.json 的 stim.target_peak_dbfs / stim.measure_offset_s（2026-12-14 T378 起写入） |
+| plant 绝对标度带激励电平 | 两批 plant 幅度差 = 当次激励电平差，看着像"路径变了"（12-12 的 7 dB 假缺口） | 反卷积只除掉扫频的**形状**、不除驱动**电平** ⇒ plant ∝ 10^(target_peak_dbfs/20)·10^(play_gain_db/20)·真实路径。跨会话比幅度**必须先归一**：plant_norm = plant × 10^(−(target_peak_dbfs − REF)/20)（REF 任取，建议 -24.5），并要求 play --gain-db=0、录音链增益不变、stim 的 mode/系数集相同（joint 解还含对角 FIR）。按 `stim.target_peak_dbfs` 归一之前的 plant（逐文件按整文件峰值归一、g_k 从未落盘）与任何新集**不可比**，只能重测。账本见 measure.json 的 stim.target_peak_dbfs / stim.measure_offset_s（2026-12-14 起写入） |
 | 管道截断让 CI 误判 | exit 101 + panic | 全 CLI 输出走 outln!/out!（BrokenPipe -> exit 0） |
 
 ## 11. 当前状态与数据来源（按 docs/algorithms 规则补齐）
@@ -116,8 +116,8 @@ budget_db 与 cap_db 都是复合增益上限，基准是数字顶 0 dBFS：内�
 |---|---|---|
 | 12-12 七方案实测 EDC50/EDT | HANDOFF/20261212-mimo-budget-schemes/MEASURED-20261212.md | 设备 /var/lib/khaen/lab/mimo5-20261212/{rec,rec80} |
 | 离线预测表（-27.69 / 0.12 dB / +2.57 dB） | HANDOFF/20261214-stim-solo/BENCH-OFFLINE.md | lab bench --plan mimo5-budget（main 上 3fa416c 之后） |
-| 判据回归测试 | crates/mimo-joint/tests/matrix_design.rs | 3fa416c（T373） |
-| 逐频段预算 CLI | crates/sound-lab/src/cli.rs | d9178e4（T375） |
+| 判据回归测试 | crates/mimo-joint/tests/matrix_design.rs | 3fa416c |
+| 逐频段预算 CLI | crates/sound-lab/src/cli.rs | d9178e4 |
 | 激励/切段/唤醒三坑 | HANDOFF/20261214-stim-solo/{READY-1500,PREFLIGHT-1500-V2}.md | main（d9178e4 之后） |
 
 **未验证项**：见第 8 节 NOT_RUN 三条。
@@ -141,7 +141,7 @@ budget_db 与 cap_db 都是复合增益上限，基准是数字顶 0 dBFS：内�
 - 本次 `joint-pl-100` 绝对值 −16.97：麦克风峰值 −51.4 dBFS ≈ 60.8 dB SPL，房间底噪 40.9–44.8 dB SPL ⇒ **SNR ≈ 16 dB**；EDC50 需 50 dB 动态范围，衰减尾被噪声抬高，绝对值偏悲观。故「pl 比 global 差 0.87 dB」不成立。
 
 ### 实测（作废）
-- 12-14 15:05/15:10 两轮 7 方案：`--gain-db -66` 使 −24.5 dBFS 播成 **−90.5 dBFS**（预测 41.4 dB SPL 低于底噪），只录到底噪；`bench-compare` 把噪声当冲激响应，EDC50 ≈ −1.8 dB 且**全程无报错**。已加闸门：T381 信噪比（`stimulus_snr_db ≥ 12`）、T379 声压上限 80 dB SPL（退出码 6）。
+- 12-14 15:05/15:10 两轮 7 方案：`--gain-db -66` 使 −24.5 dBFS 播成 **−90.5 dBFS**（预测 41.4 dB SPL 低于底噪），只录到底噪；`bench-compare` 把噪声当冲激响应，EDC50 ≈ −1.8 dB 且**全程无报错**。已加闸门：信噪比（`stimulus_snr_db ≥ 12`）、声压上限 80 dB SPL（退出码 6）。
 
 ### 预测（本次 plant 集）
 joint-pl-200 EDC50 **−27.68 dB** / EDT 4 ms / 起伏 0.09 dB；逐路比全局 **+2.89 dB**；lane4 顶满 38 dB、余量 0.00。

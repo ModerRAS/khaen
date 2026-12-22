@@ -92,7 +92,7 @@ post_fir 位于 **matrix 之后、protection 之前**（matrix 输出 lane = pos
   准入拒绝 >3（`post_fir_phase_family`）。
 - `latency_samples`：**全 lane 统一的对齐目标延迟（samples）**，进入总延迟预算；**绝不**用 `(taps−1)/2` 推算。
   每 lane 冲激峰位置（`argmax |coeff|`）不得早于声明值（`post_fir_latency`）；允许晚于声明值
-  （T403 实测：零相位主通道峰 = D、budget 峰 = D+1..2、低频/超低 lane 峰 = D+68..123）。
+  （每 lane 混合相位 FIR 实测：零相位主通道峰 = D、budget 峰 = D+1..2、低频/超低 lane 峰 = D+68..123）。
   **延迟预算口径**：`post_fir 延迟 = max(声明 latency_samples, 各 lane 峰位置)`，即 worst-lane 实际峰位；
   准入总延迟 = `crossover + matrix + post_fir + protection`；`PlanGraph::estimated_latency_samples()`
   仍只报 `matrix + post_fir`（crossover/protection 不在内，v3 口径不变）。
@@ -281,7 +281,7 @@ v4 在 5 之后追加 6 post_fir）排列，每个 kind 至多一次；这是规
 
 ### B.1.5 模式（mode）
 
-模式是**输入使能**，不是方案补丁；真实采集源切换属于数据面/设备监督层（跨进程控制通道已由 T70f-b/T70f-c 以 UNIX socket 落地；采集源切换 T70g 未实现）。
+模式是**输入使能**，不是方案补丁；真实采集源切换属于数据面/设备监督层（跨进程控制通道已以 UNIX socket 落地；采集源切换尚未实现）。
 
 - 支持值：`off`（整链静音）、`on` / `aes67`（解除静音；当前唯一实现的输入源固定为 aes67）。其它值 `bad_request`，消息里写明 "not wired"，不返回假成功。
 - 两阶段与其它界面一致：`surface=mode` 只准备草稿（`engine_token` / `planned_version` / `mode` / `changed` / `applies_to="control-plane engine (output enable)"`）；`commit` 才在下一块边界调用引擎静音（`off`）或解除静音（`aes67`），响应带 `applied_block`。同值请求 `changed=false`，commit 为空操作。

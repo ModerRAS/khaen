@@ -57,7 +57,7 @@ CI（`.github/workflows/release.yml`，打 `v*` 标签触发）产出：
 
 `khaen-daemon.service`：绑定 `127.0.0.1:8730`（`KHAEN_PORT` 可改），只服务本机；公网暴露由前置代理负责。配置走 `/etc/khaen/daemon.env`（`EnvironmentFile`，模板见 `deploy/daemon.env.example`），状态走 `/var/lib/khaen`。
 
-### 4.1 设备监督器（T70c / T70e）
+### 4.1 设备监督器
 
 daemon 进程是设备生命周期状态机的**唯一 owner**（`Absent → Enumerated → ControlReady → RateAsserted → Streaming`）；采样率的事实来源是方案（`KHAEN_SAMPLE_RATE`），设备只是被断言 + 回读的对象。
 
@@ -88,7 +88,7 @@ daemon 进程是设备生命周期状态机的**唯一 owner**（`Absent → Enu
 
 脚本先匿名 GET `/healthz` 与 `/api/auth/status`；认证未初始化时提示去 WebUI 走 setup 并以 0 退出。随后用 `KHAEN_SMOKE_PASSWORD` 登录（只建会话）或用 `KHAEN_SMOKE_TOKEN`，再带会话 GET `/api/meta` / `/api/status`（`khaen-status/v1`）/ `/api/device` / `/api/coeff`，校验结构与 API 版本。**不做任何设备写入、不 prepare/commit、不出声**；`device.wired=false` 或 rt-host 未连接属合法状态，只打印原因。
 
-### 4.3 实时主机进程 `khaen-rt-host`（T70f）
+### 4.3 实时主机进程 `khaen-rt-host`
 
 与 daemon 分属两个进程：daemon 是控制面（REST + 设备监督器），`khaen-rt-host` 是数据面（AES67 收包 → 方案图 → ALSA PCM）。前者不打开音频流，后者不做 REST。
 
@@ -108,7 +108,7 @@ daemon 进程是设备生命周期状态机的**唯一 owner**（`Absent → Enu
 - **AES67 设置文件（运行时设置）**：`KHAEN_AES67_INPUT_FILE=/var/lib/khaen/aes67-input.json` 可选；文件 schema `khaen-aes67-input/v1`，`streams` 数组第一项是主流、其余是额外流（`group/port/payload_type/channels/map/jitter_frames?/name?`）。设置由 daemon 的 `GET/PUT /api/aes67/input` 读写（Web UI「AES67 输入」页），`PUT apply=true` 在 `KHAEN_ALLOW_RESTART=1` 时重启 `khaen-rt-host` 生效；当前运行期多流热重配未实现，改流表必须重启数据面。设置文件存在时优先于标量 `KHAEN_AES67_*` env；与 `KHAEN_AES67_SDP`/`KHAEN_AES67_ADDITIONAL_STREAMS` 同时设置会 fail-closed。daemon 的 SAP 发现（`GET /api/aes67/sap`）只做发现，不自动应用。
 - **ALSA 采集输入（IO I4b）**：`KHAEN_ALSA_CAPTURE=hw:CARD=...,DEV=0` 可选；设置后用本机 PCM capture 代替 AES67 收包（两者互斥，与 `KHAEN_AES67_SDP`/`KHAEN_AES67_ADDITIONAL_STREAMS` 同时设置按配置错误拒绝）。`KHAEN_ALSA_CAPTURE_CHANNELS` 默认等于 `KHAEN_INPUT_CHANNELS`（采集设备通道数），`KHAEN_ALSA_CAPTURE_MAP` 描述设备通道 → 输入 slot（默认 `i -> i`，长度必须等于采集通道数），`KHAEN_ALSA_CAPTURE_PENDING_BLOCKS` 默认 4。采集格式固定 S24_3LE，采样率/块长/输入宽度继承方案；采集线程独立于块线程，块队列积压时只交付最新块（旧块计 `blocks_skipped`），无块计 `underruns`；采集模式没有真实 UDP 收包，status 文件 `receiver` 恒 0 且 `input_mode="alsa_capture"`。**采集输入热重配未实现**（channels prepare/commit fail-closed，改配置需重启）；真实 ALSA capture 打开/长稳仍 NOT_RUN。
 - **独占设备**：运行前确认没有 keeper / `prod_bridge.py` / aplay 占着 PCM；运行中不要从别的进程打开同一设备。
-- **方案**：手工直启时启动读一次 `KHAEN_PLAN`（ABI v3，`prepare` 的准入与图编译在这里复用）。运行期换图**已实现**（T70f-b/T70f-c）：rt-host 默认 `KHAEN_CONTROL=on` 开控制 socket（`/run/khaen/rt-host.sock`），daemon 在 `KHAEN_RT_TARGET=rt-host`（默认）时经 `KHAEN_RT_SOCKET` 把 `prepare/commit/abort/mute` 真实下发到 rt-host；若手工直启时设了 `KHAEN_CONTROL=off`，就没有运行期换图入口，脚本不要假设。
+- **方案**：手工直启时启动读一次 `KHAEN_PLAN`（ABI v3，`prepare` 的准入与图编译在这里复用）。运行期换图**已实现**：rt-host 默认 `KHAEN_CONTROL=on` 开控制 socket（`/run/khaen/rt-host.sock`），daemon 在 `KHAEN_RT_TARGET=rt-host`（默认）时经 `KHAEN_RT_SOCKET` 把 `prepare/commit/abort/mute` 真实下发到 rt-host；若手工直启时设了 `KHAEN_CONTROL=off`，就没有运行期换图入口，脚本不要假设。
 - **未加载方案**时默认 `KHAEN_UNLOADED=silence`（fail-closed）；联调链路可用 `passthrough`。
 - **启动静音**：`KHAEN_START_MUTED` 默认 `1`（1/true/on），rt-host 启动后、设备/块循环开始前立即登记应用软件静音；这是部署/重启的安全默认，避免 AES67 热流一到就出声。只有确认安全且需要开机即输出时才显式设 `0`（0/false/off）；非法值启动 fail-closed。静音是 OutputStage 的 program mute，不写 MOTU/CueMix。
 - 设备监督器默认不装配（`SupervisorOptions::enabled=false`，状态如实 `absent`）；给齐 `KHAEN_DEVICE_ID`/`KHAEN_RATE_READ`/`KHAEN_RATE_ASSERT` 才装配真实监督器。
@@ -120,7 +120,7 @@ daemon 进程是设备生命周期状态机的**唯一 owner**（`Absent → Enu
  - **`/run/khaen` 由 unit 自己创建**（2026-12-15 N150 重启实测）：`/run` 是 tmpfs，重启后目录不存在，缺它时 `ProtectSystem=strict` + `ReadWritePaths=/run/khaen` 会让 rt-host 以 `226/NAMESPACE` 起不来。unit 已带 `RuntimeDirectory=khaen` + `RuntimeDirectoryPreserve=yes`，不依赖设备上的 drop-in。
  - **legacy keeper 让位**（2026-12-15 N150 重启实测）：`Conflicts=` 只在 keeper 正在运行时挡住 rt-host；v1 的 udev 规则会在 MOTU USB add 时 `systemctl --no-block restart tspi-motu-48k-keeper.service`，开机时 keeper 先起，rt-host 就被跳过（journal 里可能一行都没有，daemon 报 startup apply FAILED）。`deploy/install.sh` 收敛状态时会 `systemctl disable --now` legacy keeper 的 service/timer、把 `/etc/udev/rules.d/*tspi-motu-48k-keeper*.rules` 改名为 `*.disabled-by-khaen`（保留原文件）并 `udevadm control --reload-rules`；`tspi-motu-net.service` 与其 udev 规则不动（MOTU CueMix 控制需要）。恢复 v1：把规则改回原名并 `systemctl enable --now tspi-motu-48k-keeper.timer`。
 - **实时调度（opt-in，尚未真机认证）**：代码通过 `KHAEN_RT_PRIORITY`/`KHAEN_RX_RT_PRIORITY`/`KHAEN_MLOCK` 设置块线程/收包线程 `SCHED_FIFO` 与内存锁；unit 提供 `LimitRTPRIO=95`/`LimitMEMLOCK=infinity`。默认不启用，真机 RT 调度与 xrun 长稳仍是 **NOT_RUN**；状态写盘/控制轮询移出块线程也未完成。
-- **静音**：`Runtime::request_mute(bool)` 是块边界生效的用户静音；它与安全静音相互独立——用户解除静音不会清除安全故障，锁存期间 `run_block` 仍整块清零（fail-closed）。跨进程静音**已实现**（T70f-b）：daemon 的 `/api/mute` 在 `target=rt-host` 时经控制 socket 下发 `mute` op；`target=process` 只作用于 daemon 进程内引擎（离线测试），不会伪装成已作用于 rt-host。
+- **静音**：`Runtime::request_mute(bool)` 是块边界生效的用户静音；它与安全静音相互独立——用户解除静音不会清除安全故障，锁存期间 `run_block` 仍整块清零（fail-closed）。跨进程静音**已实现**：daemon 的 `/api/mute` 在 `target=rt-host` 时经控制 socket 下发 `mute` op；`target=process` 只作用于 daemon 进程内引擎（离线测试），不会伪装成已作用于 rt-host。
 - **无人值守取证**：设置 `KHAEN_STATUS_FILE=/var/lib/khaen/rt-status.json` 后每统计周期原子写一行 JSON（schema `khaen-rt-status/v1`：blocks/state/muted/safe/plan_rate/device_rate/rate_asserted/input/output/receiver/graph_id/last_error/input_streams/input_mode/capture/speaker_test），soak 结束直接拷文件即可，不需要人盯控制台。
 
 ### 4.4 v1.2 运行时开关（daemon / rt-host）
@@ -137,7 +137,7 @@ daemon 进程是设备生命周期状态机的**唯一 owner**（`Absent → Enu
 | `KHAEN_CAL` | rt-host | 进程内校准播放/采集开关；`off/0` 关闭 | 开 |
 | `KHAEN_START_MUTED` | rt-host | 启动后立即请求应用软件静音（`1/true/on`）；`0/false/off` 才允许启动即输出 | `1`（安全默认） |
 | `KHAEN_BUFFER_PERIODS` | rt-host | ALSA 缓冲 period 数（2..=8）：`buffer_frames = periods × block_frames`；2 = 双缓冲低延迟档，设备接受度需实测（以 hw_params 回读为准，不接受则 fail-closed） | `4` |
-| `KHAEN_CONTENT_WORKERS` | rt-host | **实验**：content 段 HF FIR 的 worker 线程数；只有 `1` 启用，其他/非法值 → 0（单线程）。默认关。**启动 `KHAEN_PLAN` 与运行期控制面 prepare/commit 共用同一份进程级配置**（启动不再落到单线程）。worker 每块后短自旋约 0.5 ms 即 park（连续流也如此），下一块由主线程 unpark；无块调用时 500 ms 实测进程 CPU 增量 0.000 ms（打印 0.00%）。**T404b 起单线程 content 长 FIR 复用 crossover 的 SIMD/UPOLS 内核**：Windows host 真实 plan 整图 p50 从 932 µs→196 µs（dualrate b128，4.8×）、4399 µs→403 µs（T403 b256，10.9×），无需 worker；在此之上 worker 只再快约 1.04–1.09×（逐位相同）。N150 0.2.56 muted 真实流启动 plan 实测（2026-12-17）：worker 能按启动配置生成并绑 CPU2，但单线程 fast-FIR 下 worker 只增开销——block 线程 CPU 26.2%→30.8%，worker 另占 46.7% CPU2（合计约 2×），块时序/wall 无改善；**不建议启用**，同核 PTP/IRQ 仍无结论；换图/停止在控制路径 join | `0`（单线程） |
+| `KHAEN_CONTENT_WORKERS` | rt-host | **实验**：content 段 HF FIR 的 worker 线程数；只有 `1` 启用，其他/非法值 → 0（单线程）。默认关。**启动 `KHAEN_PLAN` 与运行期控制面 prepare/commit 共用同一份进程级配置**（启动不再落到单线程）。worker 每块后短自旋约 0.5 ms 即 park（连续流也如此），下一块由主线程 unpark；无块调用时 500 ms 实测进程 CPU 增量 0.000 ms（打印 0.00%）。**单线程 content 长 FIR 复用 crossover 的 SIMD/UPOLS 内核**：Windows host 真实 plan 整图 p50 从 932 µs→196 µs（dualrate b128，4.8×）、4399 µs→403 µs（b256，10.9×），无需 worker；在此之上 worker 只再快约 1.04–1.09×（逐位相同）。N150 0.2.56 muted 真实流启动 plan 实测（2026-12-17）：worker 能按启动配置生成并绑 CPU2，但单线程 fast-FIR 下 worker 只增开销——block 线程 CPU 26.2%→30.8%，worker 另占 46.7% CPU2（合计约 2×），块时序/wall 无改善；**不建议启用**，同核 PTP/IRQ 仍无结论；换图/停止在控制路径 join | `0`（单线程） |
 | `KHAEN_CONTENT_WORKER_CPU` | rt-host | **实验**：workers=1 时 worker 绑定的 CPU（`sched_setaffinity`）；缺省/空 = 2（与 PTP 同核，影响未测）；非法值 → 关闭 workers；绑核失败 → 编译失败（不静默未绑运行） | `2` |
 | `KHAEN_JITTER_FRAMES` | rt-host | 自适应输入缓冲初始目标/固定模式延迟（媒体帧；0 = 不预填） | `192`（4 ms @48k） |
 | `KHAEN_JITTER_MIN_FRAMES` | rt-host | 自适应目标**下限**（媒体帧）：目标不会被下调到该值以下，初始目标低于它会被夹到它；0 = 不设（按一块）；合法 0 或 `block_frames..=1536`，实际还会被该流环上限 `max_frames` 夹取（见状态 `input_buffers`） | `0` |

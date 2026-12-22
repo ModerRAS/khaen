@@ -113,7 +113,7 @@
 - 把单点房间合成曲线当消声室/自由场，或外推到其它座位、其它通道、MIMO 开启状态；
 - 未恢复软件静音/未清 inuse 锁就结束窗口（本次 10:44:49 已恢复并 11:02 复核 `muted=true, safe=true, xruns=0`）。
 
-## 8. 后续修复（2026-12-18 12:xx，离线；T38）
+## 8. 后续修复（2026-12-18 12:xx，离线）
 
 - **问题**：`measure` 录音后只要实测峰值比 nominal 预测低 >15 dB 就判 `没出声`（`ok=false`/审计 `failed`），把「真实链路比固定 131.9 dB 标定低 15–17 dB 但实测 95.9 dB SPL 的有效录音」（本次 L/R final2）误判。
 - **修复**（`crates/sound-tool/src/cli.rs`）：`raw_stats` 增返回前导噪声峰值；新增纯函数 `classify_stimulus_presence`：在「实测比 nominal 预测低 >15 dB」时再看整段峰值相对前导噪声峰值 ≥6 dB → 只打 WARN「链路增益偏离标定（不是没出声）」，`ok=true`；<6 dB 才判没出声。SNR 判据（nominal 预测 − 前导 RMS ≥12 dB）与 80 dB 声压上限/`--allow-loud` 均未放宽。JSON 增 `mic_noise_peak_spl`、`signal_over_noise_peak_db`。

@@ -326,14 +326,14 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
 
 - 状态枚举（canonical）：`queued|running|succeeded|failed|cancelled`（双 l，与实现/现有测试一致；旧文档的 `canceled` 作废）。
 - job 审计字段：`job_id, kind, state, created_at/started_at/finished_at`（RFC3339）、`duration_ms, steps, apply, error`；【加法】`created_unix, updated_unix, progress`。
-- **`step` 字段语义（T390，与 `steps[].name` 同一套阶段名）**：`step` 是「当前 / 最近一个进入过的阶段」，取值只来自该 job 种类的冻结阶段表（离线 5 步、rt-host 6 步、measure `validate|measure|bundle`、solve `validate|solve_g|bundle`），**不新造名字**。① 运行中 = 正在跑的阶段；② 终态（`succeeded|failed|cancelled`）= **最后一个进入过的阶段**——成功即最后一步，失败/取消即失败/取消所在阶段，job 结束时**不会**被清成 `null`（因此不会出现 `step=null` 却 `steps` 全绿的自相矛盾）；③ 还没进入任何阶段（`queued`）或索引里没有可信的阶段记录（失败阶段下标越界）→ `null`，不编。**边界**：daemon 重启后从 checkpoint 恢复/重建的 job，若索引里没有阶段记录，`step` 允许为 `null`（如实不补）。
+- **`step` 字段语义（与 `steps[].name` 同一套阶段名）**：`step` 是「当前 / 最近一个进入过的阶段」，取值只来自该 job 种类的冻结阶段表（离线 5 步、rt-host 6 步、measure `validate|measure|bundle`、solve `validate|solve_g|bundle`），**不新造名字**。① 运行中 = 正在跑的阶段；② 终态（`succeeded|failed|cancelled`）= **最后一个进入过的阶段**——成功即最后一步，失败/取消即失败/取消所在阶段，job 结束时**不会**被清成 `null`（因此不会出现 `step=null` 却 `steps` 全绿的自相矛盾）；③ 还没进入任何阶段（`queued`）或索引里没有可信的阶段记录（失败阶段下标越界）→ `null`，不编。**边界**：daemon 重启后从 checkpoint 恢复/重建的 job，若索引里没有阶段记录，`step` 允许为 `null`（如实不补）。
 - `measured`/`simulated` 必须如实标记；**模拟结果不得写成实测**。
 - 离线 job（`single_point_offline`）不开设备、不出声：JobRequest 对它的 `audible_sweep_authorized` 要求为 false（诚实标注）；真实 UMIK 采集 job 是 §7.2 的 `single_point_rt_host`（daemon 侧已接线；真机窗口实测 NOT_RUN）。
 - 离线 job 输入校验（2026-11-27 真 daemon 实测）：plan 的 `sample_rate` 必须等于两段 WAV 的采样率，否则 job failed + 稳定码 `E_OFFLINE_JOB_ALIGNMENT`；WAV 接受 PCM16/24/32 或 float32、1–8 通道（多通道按均值折单声道）、任意非零采样率。
 - 预测电平范围：只覆盖 **identity content/matrix/routing + protection PEQ**；plan 带 folds/非恒等段时 job failed + `E_OFFLINE_JOB_LEVELS`（detail 内是 `E_PLAN_LEVELS_*` 稳定码），不静默少算——所以校准 job 的 plan 必须用 identity 方案，不能直接拿 22 通道 audio-profile 生成的折叠方案。
 - succeeded job artifacts 至少含 `plan.bin / predicted.json / observed.json / report.json / artifacts.manifest.json`；下载响应头 `x-khaen-artifact-sha256` == 列表 sha == body sha（report schema `khaen-closed-loop-report/v1`，manifest schema `khaen-calibration-artifacts/v1`）。
 - apply/rollback 必须按 `host_link.target` 路由（process=进程内、rt-host=控制通道），不得固定打到 daemon 进程内引擎。
-- **求解 job 的 apply（T38，复用同一条两阶段控制面）**：kind `calibration_solve` 的方案在工程目录（`projects/<id>/plan/plan.bin`），apply 前 daemon 先做**四方对账**：① `solution/solution.json` 的 `plan.{sha256,bytes,graph_id}`；② 工程根 `manifest.sha256` 里 `plan/plan.bin` 与 `solution/solution.json` 两行；③ 磁盘字节的 sha256/字节数；④ job 报告记录的 solution/plan/manifest sha256 与 graph_id。全部一致才把该路径 + 已复核 sha256 交给控制面 `prepare`（控制面会再校验一次 sha256），随后照旧 `commit`。任一项不符 → **409 `E_SOLVE_PLAN_MISMATCH`**，`details` 带 `step`（`solution`/`manifest`/`plan_bytes`/`plan_sha256`/`plan_decode`/`graph_id`/`plan_geometry`/`job_record`）与期望/实际 sha256、字节数，消息里同样写明；文件缺失/不可读仍是 409 `plan_unavailable`（"没有方案"与"方案对不上账"不混码）。对账失败**一次都不发** `prepare`，并把失败码写进 job 的 `apply.error`（GET 详情可见）。同一 job 已有回执时重复 apply → 409 `apply_already_applied` + `details.receipt`，不重复下发。
+- **求解 job 的 apply（复用同一条两阶段控制面）**：kind `calibration_solve` 的方案在工程目录（`projects/<id>/plan/plan.bin`），apply 前 daemon 先做**四方对账**：① `solution/solution.json` 的 `plan.{sha256,bytes,graph_id}`；② 工程根 `manifest.sha256` 里 `plan/plan.bin` 与 `solution/solution.json` 两行；③ 磁盘字节的 sha256/字节数；④ job 报告记录的 solution/plan/manifest sha256 与 graph_id。全部一致才把该路径 + 已复核 sha256 交给控制面 `prepare`（控制面会再校验一次 sha256），随后照旧 `commit`。任一项不符 → **409 `E_SOLVE_PLAN_MISMATCH`**，`details` 带 `step`（`solution`/`manifest`/`plan_bytes`/`plan_sha256`/`plan_decode`/`graph_id`/`plan_geometry`/`job_record`）与期望/实际 sha256、字节数，消息里同样写明；文件缺失/不可读仍是 409 `plan_unavailable`（"没有方案"与"方案对不上账"不混码）。对账失败**一次都不发** `prepare`，并把失败码写进 job 的 `apply.error`（GET 详情可见）。同一 job 已有回执时重复 apply → 409 `apply_already_applied` + `details.receipt`，不重复下发。
 - 错误体：成功 2xx + 上述字段；失败 M1 错误体（见 §1）。
 
 ### 7.1 麦克风 profile 与 UMIK 校准文件（真实校准桥接 C1/C3a，2026-11-28 更新）
@@ -388,29 +388,29 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
 
 | 方法 | 路径 | 请求 | 成功响应 |
 |---|---|---|---|
-| POST | `/api/calibration/jobs` | `{kind:"single_point_measure", inputs:{audible:true, project?, channels?:[u32], level_dbfs?:f64, sample_rate_hz?, target_spl_db?:f64, levels?:[{channel,level_dbfs}], bands?:[{channel,start_hz,end_hz}], probe?:{seconds?,repeats?}}}`（后四个是 T372b 的加法字段，见 §7.2.1.1） | 202 `{ok, job_id, state, location}` |
+| POST | `/api/calibration/jobs` | `{kind:"single_point_measure", inputs:{audible:true, project?, channels?:[u32], level_dbfs?:f64, sample_rate_hz?, target_spl_db?:f64, levels?:[{channel,level_dbfs}], bands?:[{channel,start_hz,end_hz}], probe?:{seconds?,repeats?}}}`（后四个是面向闭环逐通道配平的加法字段，见 §7.2.1.1） | 202 `{ok, job_id, state, location}` |
 
 - **它做什么**：daemon 先停 `khaen-rt-host`（独占声卡），调用隐藏的 `khaen measure-worker measure …` 在 `projects/<id>/measurement/capture/ch<N>.wav` 写扫频回采，再起 rt-host 并重推当前方案。这一步**只录**：不算 IR、不拟合、不出方案（第 3 步才求解）。rt-host 是否真的被停/起由 job steps 如实记录。
-- **设备（T366）**：daemon **显式**把播放设备（自己的 `KHAEN_ALSA_DEVICE`）与采集设备（已保存的 `MicProfile.device`）作为 `--playback-device`/`--capture-device` 传给 worker，**不依赖** worker 的 `hw:0,0` 缺省（新装机器上 daemon 的 env 里没有 `KHAEN_UMIK_DEVICE`，那样采到的是 MOTU 自己的输入）；没有可用 profile 时不传采集参数，worker 退回自己的缺省。
-- **产物**：`measurement/capture/ch<N>.wav`、`measurement/measurement.json`（采集索引）、`measurement/tool-receipt.json`（测量工具回执，含 `backend`：真实 ALSA 时不是 `fake`；`fake` 只出现在测试后端，必须如实标注）、工程根 `manifest.sha256`（覆盖 `measurement/` 下全部文件）。**T382 加法**：测量 stage 失败时 job 目录里也会写一份**失败版 `report.json`**（schema `khaen-calibration-measure-failure/v1`，含 worker 退出码/pid/是否回收/输出尾部；成功版由 bundle stage 写），见 §7.2.1.2。
-- **采集索引字段**：`schema/job_id/kind/project/tool/tool_version/recorded_unix/imported_unix/sample_rates_hz/points/frames/total_bytes/captures[{channel,artifact,bytes,sha256,sample_rate_hz,channels,frames,recorded_unix,level_dbfs?,sweep?,stimulus_source?}]/tool_receipt{artifact,sha256,bytes}`。daemon 对每个 WAV 重算 sha256 并核 RIFF/WAVE 头与回执一致后才写索引（不信任回执本身）。`level_dbfs`/`sweep`/`stimulus_source` 是 T371 的加法字段（见下一条）。
-- **逐采集测量声明（T371，纯加法）**：`captures[]` 的每个条目可以带
+- **设备（显式透传）**：daemon **显式**把播放设备（自己的 `KHAEN_ALSA_DEVICE`）与采集设备（已保存的 `MicProfile.device`）作为 `--playback-device`/`--capture-device` 传给 worker，**不依赖** worker 的 `hw:0,0` 缺省（新装机器上 daemon 的 env 里没有 `KHAEN_UMIK_DEVICE`，那样采到的是 MOTU 自己的输入）；没有可用 profile 时不传采集参数，worker 退回自己的缺省。
+- **产物**：`measurement/capture/ch<N>.wav`、`measurement/measurement.json`（采集索引）、`measurement/tool-receipt.json`（测量工具回执，含 `backend`：真实 ALSA 时不是 `fake`；`fake` 只出现在测试后端，必须如实标注）、工程根 `manifest.sha256`（覆盖 `measurement/` 下全部文件）。**失败诊断**：测量 stage 失败时 job 目录里也会写一份**失败版 `report.json`**（schema `khaen-calibration-measure-failure/v1`，含 worker 退出码/pid/是否回收/输出尾部；成功版由 bundle stage 写），见 §7.2.1.2。
+- **采集索引字段**：`schema/job_id/kind/project/tool/tool_version/recorded_unix/imported_unix/sample_rates_hz/points/frames/total_bytes/captures[{channel,artifact,bytes,sha256,sample_rate_hz,channels,frames,recorded_unix,level_dbfs?,sweep?,stimulus_source?}]/tool_receipt{artifact,sha256,bytes}`。daemon 对每个 WAV 重算 sha256 并核 RIFF/WAVE 头与回执一致后才写索引（不信任回执本身）。`level_dbfs`/`sweep`/`stimulus_source` 是逐采集测量声明的加法字段（见下一条）。
+- **逐采集测量声明（纯加法）**：`captures[]` 的每个条目可以带
   - `level_dbfs`：该通道**实际**驱动电平（dBFS）；
   - `sweep`：该通道**生效**的扫频声明，字段 `start_hz/end_hz/seconds/fade_ms/repeats/repeat_gap_seconds/pre_seconds/post_seconds`；
   - `stimulus_source`：逐字段的人读来源（哪个回执键、pre 的两半怎么相加），只供排障，消费方可忽略。
 
-  **`sweep.pre_seconds` 已经包含设备 settle**：测量 job 写的是 `回执 sweep.pre_seconds + 回执 devices.settle_ms/1000`（µs 取整），口径与求解侧 T368 推导缺省 stimulus **完全一致**（`154ce43`）——采集文件里扫频起点在 settle+pre，所以分析侧读到这个值就直接当播放起点用，**绝不再叠加 settle**（否则少算/多算整段 settle，质量门的 `direct_sound` 会按错误起点判）。
+  **`sweep.pre_seconds` 已经包含设备 settle**：测量 job 写的是 `回执 sweep.pre_seconds + 回执 devices.settle_ms/1000`（µs 取整），口径与求解侧从回执推导缺省 stimulus **完全一致**（`154ce43`）——采集文件里扫频起点在 settle+pre，所以分析侧读到这个值就直接当播放起点用，**绝不再叠加 settle**（否则少算/多算整段 settle，质量门的 `direct_sound` 会按错误起点判）。
   
-  **取值优先级（回执内部）**：逐采集键（T369 的 `captures[].level_dbfs`/`.sweep`）> 回执根键（T370b 的 `levels[channel].level_dbfs`、根 `sweep`）> **不写**。上游没给的字段不写进索引（缺字段不编）；读侧再回落到请求的 `stimulus`，最后才用分析缺省。`pre_seconds` 尤其严格：回执有 `sweep.pre_seconds` 但**没有** `devices.settle_ms` 时**不写**（只写 pre 会少算整段 settle，正是 T368 踩到的坑），原因原文写进 `stimulus_source.pre_seconds`。
+  **取值优先级（回执内部）**：逐采集键（逐采集声明的 `captures[].level_dbfs`/`.sweep`）> 回执根键（根级的 `levels[channel].level_dbfs`、根 `sweep`）> **不写**。上游没给的字段不写进索引（缺字段不编）；读侧再回落到请求的 `stimulus`，最后才用分析缺省。`pre_seconds` 尤其严格：回执有 `sweep.pre_seconds` 但**没有** `devices.settle_ms` 时**不写**（只写 pre 会少算整段 settle，正是推导缺省时踩到的坑），原因原文写进 `stimulus_source.pre_seconds`。
   
-  **合并（T365）时逐采集字段跟着条目走**：两个不同电平/频段的 job 合并后，每个 capture 保留自己那一份 `level_dbfs`/`sweep`，互不覆盖；旧索引里这些字段畸形 -> 整份不合并（与既有"不猜、不平半份"同一判据，原因写进 `merge_skipped_reason`）。
+  **合并时逐采集字段跟着条目走**：两个不同电平/频段的 job 合并后，每个 capture 保留自己那一份 `level_dbfs`/`sweep`，互不覆盖；旧索引里这些字段畸形 -> 整份不合并（与既有"不猜、不平半份"同一判据，原因写进 `merge_skipped_reason`）。
   
   **为什么（2026-12-14 N150 + MOTU + UMIK-1 真机实测）**：同一条 -24 dBFS 扫频下各声道链路增益差约 **13 dB**（前置峰值 93 dB SPL、顶置 98–101、低音炮 107.9），所以驱动电平必须**逐通道**给；低音炮必须**带限**扫频（全带宽扫过炮后几乎全静音、只剩一个瞬态，分析直接报 `E_ANALYSIS_ONSET`）。在这之前索引里只有一个项目级刺激声明，同一工程里用不同电平/不同频段测出来的通道没法一起求解，只能拆成两个工程（真机上的做法）。
-- **跨批次合并（T365）**：同一工程多次测量时，索引**累加**而不是整份覆盖——本次测到的声道用新捕获替换旧条目，本次没测的声道**保留**旧条目（artifact/sha256/bytes/frames/recorded_unix 原样），`points/frames/total_bytes/sample_rates_hz` 按合并结果重算，`job_id` 为最后写入者。加法字段：`tool_receipts:[{job_id,artifact,sha256,bytes}]`（时间序，≤32，丢最旧）、`merged:bool`、`merged_from_jobs:[...]`（≤32）。
+- **跨批次合并**：同一工程多次测量时，索引**累加**而不是整份覆盖——本次测到的声道用新捕获替换旧条目，本次没测的声道**保留**旧条目（artifact/sha256/bytes/frames/recorded_unix 原样），`points/frames/total_bytes/sample_rates_hz` 按合并结果重算，`job_id` 为最后写入者。加法字段：`tool_receipts:[{job_id,artifact,sha256,bytes}]`（时间序，≤32，丢最旧）、`merged:bool`、`merged_from_jobs:[...]`（≤32）。
 - **不合并的边界（不猜、不平半份）**：索引不存在/非 JSON/schema 或 `project` 不符/缺 `job_id`/captures 条目畸形时，整份退回「只用本次捕获」，原因原文写进 `merge_skipped_reason`。旧版索引（只有单条 `tool_receipt`）由 `job_id` 推导历史，不算猜。
-- **为什么重要**：0.2.35 之前分批测量会让前一批声道从索引里消失（真机 job-0035/0036 实测：先测 `[0,1]` 再测 `[2,3,4,5,7]`，索引只剩 `[2,3,4,5,7]`，front 组求解直接 `E_SOLVE_NO_CHANNELS`）。T365 之后分批测量才有意义；合并后 `bundle` 仍按磁盘真实字节复算，旧 WAV 被删/改会如实失败（`E_MEASURE_CAPTURE`）。
+- **为什么重要**：0.2.35 之前分批测量会让前一批声道从索引里消失（真机 job-0035/0036 实测：先测 `[0,1]` 再测 `[2,3,4,5,7]`，索引只剩 `[2,3,4,5,7]`，front 组求解直接 `E_SOLVE_NO_CHANNELS`）。有了跨批次合并，分批测量才有意义；合并后 `bundle` 仍按磁盘真实字节复算，旧 WAV 被删/改会如实失败（`E_MEASURE_CAPTURE`）。
 
-#### 7.2.1.1 按目标声压的闭环逐通道配平（T372b，D-050）
+#### 7.2.1.1 按目标声压的闭环逐通道配平（D-050）
 
 **为什么不能预测声压**：2026-12-14 在 N150 + MOTU UltraLite-mk5 + UMIK-1 上，用**同一个** -24 dBFS
 扫频逐通道回采，峰值声压是 前置 **93** / 顶置 **98–101** / 低音炮 **107.9** dB SPL——同一个数字电平
@@ -418,13 +418,13 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
 122.4/124.9 dB，降到 -44.9 dBFS 时变成 130.0/131.0 dB）。喇叭灵敏度 + 功放增益 + 房间位置共同决定，
 没有可靠先验。用户要求「不许超过 80 dB SPL」，并明确 **D-050：不许预测声压，要用闭环从低电平往上调**。
 
-**请求（`kind:"single_point_measure"` 的 `inputs`，四个都是加法字段；都不给时行为与 T371 逐字一致）**
+**请求（`kind:"single_point_measure"` 的 `inputs`，四个都是加法字段；都不给时行为与逐采集声明版逐字一致）**
 
 | 字段 | 类型 | 含义与约束 |
 |---|---|---|
 | `target_spl_db` | 可选数字 | 目标峰值声压（dB SPL），**60..=95**；给了就走闭环。必须先给 `channels`（闭环要按通道逐个配平，不能退回 worker 默认单通道）。 |
 | `levels` | 可选数组 | `[{channel:u32, level_dbfs:f64}]`，显式逐通道驱动电平（-60..=-1 dBFS）。**给了就不再搜索**（`target_spl_db` 同时给也不再搜索——电平优先）。通道不得重复，且必须是本次 `channels` 的子集。 |
-| `bands` | 可选数组 | `[{channel:u32, start_hz:f64, end_hz:f64}]`，逐通道带限（对应 worker 的 `--channel-band`，T369）。范围 `20..=20000` Hz 且 `start_hz < end_hz`；通道不得重复且必须是 `channels` 的子集。与闭环**相互独立**：只给 bands 时行为同 T369。 |
+| `bands` | 可选数组 | `[{channel:u32, start_hz:f64, end_hz:f64}]`，逐通道带限（对应 worker 的 `--channel-band`）。范围 `20..=20000` Hz 且 `start_hz < end_hz`；通道不得重复且必须是 `channels` 的子集。与闭环**相互独立**：只给 bands 时就是纯逐通道带限。 |
 | `probe` | 可选对象 | `{seconds?:f64, repeats?:u32}`，探针扫频形状。`seconds` 默认 **1.0**（0.25..=5）、`repeats` 默认 **1**（1..=8）。只有闭环用；正式测量固定用 worker 缺省的 **5 s × 3 遍**。 |
 
 **闭环怎么做（daemon 侧编排，不碰设备代码）**
@@ -443,7 +443,7 @@ WebUI：`/aes67` 页的「输入缓冲 / 自适应」区块逐流显示 mode / t
    收敛判据只看**本轮实测**（`|target - 实测| <= 1.0 dB`），不按轮次推断。最多 **6 轮**。
 4. **收敛后才正式测量**：用**收敛后的逐通道电平** + 逐通道带限跑一次正式测量（`--sweep-seconds`/
    `--repeats` 都不传 = worker 缺省的 5 s × 3 遍），产物进工程索引与 `manifest.sha256`；索引里每个
-   capture 自带 `level_dbfs`（T371），所以"这个采集是用多少 dBFS 测的"有唯一答案。
+   capture 自带 `level_dbfs`（逐采集声明），所以"这个采集是用多少 dBFS 测的"有唯一答案。
 5. **采集不到声音就停**：探针峰值低于 **-70 dBFS** 时判 `E_LEVEL_SEARCH_IMPOSSIBLE`——绝不把
    "没测到"当成"还差 20 dB"去抬电平（麦克风/路由/静音断了会被一路推到上限）。
 
@@ -507,7 +507,7 @@ HTTP **400** `invalid_request`，`error.message` 首段是 **`E_MEASURE_CHANNEL`
 **时长安全**：`validate` stage 在**碰设备之前**按「通道数 × 6 轮 × (每通道 6 s 固定开销 +
 `probe.seconds` × `probe.repeats`)」核对 **600 s** 探针预算，超出即以 `E_MEASURE_INPUT` 失败
 （不让 job 超时把一轮扫频打断）。默认 8 通道 = 336 s，落在预算内。
-#### 7.2.1.2 设备独占守卫与失败诊断（T382）
+#### 7.2.1.2 设备独占守卫与失败诊断
 
 **真机依据（2026-12-14 下午，N150 + MOTU UltraLite-mk5 + UMIK-1，三次测量失败）**
 
@@ -547,7 +547,7 @@ HTTP **400** `invalid_request`，`error.message` 首段是 **`E_MEASURE_CHANNEL`
 | 测量失败 + rt-host 也启不回来 | 原错误码 | 第一现场优先（例如 `E_MEASURE_DEVICE_BUSY`/`E_MEASURE_TOOL`），message 追加恢复失败，同样带 `details.rt_host_restart_failed=true` + `details.rt_host_error`。 |
 | worker 退出非 0 / 超时 / 观察不了 | `E_MEASURE_TOOL` | `error.message` 是**人话**（退出码、pid、是否回收、耗时），完整排障信息在 `details`（`exit_code`/`worker_output`/…）。绝不再出现只有 "exit status: 4" 的哑错误。 |
 
-**job 失败体的形状（T382 加法）**
+**job 失败体的形状（含失败诊断）**
 
 `GET /api/calibration/jobs/{id}`、列表行与 `apply.error` 里的失败体是
 `{code, message}`，**只有当 backend 真的提供了细节时**才多一个 `details` 键（对象）：
@@ -598,9 +598,9 @@ reason}, applied:false, notes}`。写盘失败不掩盖真实错误（`error.cod
   不假装成功）。**父进程死亡后子进程的自动回收不在本任务范围**（需 systemd KillMode / pdeathsig，
   另派任务）。
 
-### 7.3 求解 job（`calibration_solve`，T28：工程测量 + 按组曲线 -> 求解结果 + 编译好的方案）
+### 7.3 求解 job（`calibration_solve`：工程测量 + 按组曲线 -> 求解结果 + 编译好的方案）
 
-四步链的第 3 步（D-037/D-038）。它**不测量、不开设备、不出声**：吃工程目录里前两步已经落盘的测量（`projects/<id>/measurement/`）与分析产物，按"当前布局派生出的组 -> 用户目标曲线"做 PEQ 拟合，把结果编译成 ABI v3 方案字节并过 host 准入预算。请求显式给 `inputs.fir` 时还调用 `design_post_fir_lanes` 做 T403 每 lane 混合相位 FIR（单 lane 门失败回退 δ@D），把 `fir_lanes` 写进 `solution.json` 并把方案编译为 **ABI v4**（`post_fir`）；不给 `inputs.fir` 时行为/字节与旧链路相同（ABI v3）。判定恒 **`PREDICTED_ONLY`**（拟合残差 + 准入），没有 remeasure/holdout，**不是测量 PASS**。**job 本身永不 apply**；第 4 步"应用"是用户显式调用的两阶段控制面操作，T38 起对本 kind 生效（plan 在工程目录，apply 前先对账，见本节 apply 条）。
+四步链的第 3 步（D-037/D-038）。它**不测量、不开设备、不出声**：吃工程目录里前两步已经落盘的测量（`projects/<id>/measurement/`）与分析产物，按"当前布局派生出的组 -> 用户目标曲线"做 PEQ 拟合，把结果编译成 ABI v3 方案字节并过 host 准入预算。请求显式给 `inputs.fir` 时还调用 `design_post_fir_lanes` 做每 lane 混合相位 FIR（单 lane 门失败回退 δ@D），把 `fir_lanes` 写进 `solution.json` 并把方案编译为 **ABI v4**（`post_fir`）；不给 `inputs.fir` 时行为/字节与旧链路相同（ABI v3）。判定恒 **`PREDICTED_ONLY`**（拟合残差 + 准入），没有 remeasure/holdout，**不是测量 PASS**。**job 本身永不 apply**；第 4 步"应用"是用户显式调用的两阶段控制面操作，现已对本 kind 生效（plan 在工程目录，apply 前先对账，见本节 apply 条）。
 
 | 方法 | 路径 | 请求 | 成功响应 |
 |---|---|---|---|
@@ -609,22 +609,22 @@ reason}, applied:false, notes}`。写盘失败不掩盖真实错误（`error.cod
 - **inputs 形状**：
   - `project`（可选字符串）：工程 id，1..=64 个 ASCII 字母/数字/`-`/`_`；缺省取 `KHAEN_CAL_MEASURE_PROJECT`，再缺省 `default`（与 measure-only job 同一解析）。
   - `group_curves`（**必填对象**）：至少一条 `{组 id: 曲线 id}`。组 id ∈ `all|front|surround|height|sub|custom`（必须是当前布局**真的派生出来**的组）；曲线 id 是 `projects/<id>/targets/<id>.json` 的内容 sha256（`POST /api/calibration/target-curves` 返回的 `id`）。
-  - `stimulus`（可选对象）：本次测量的扫频声明，字段 `sample_rate_hz/start_hz/end_hz/seconds/level_dbfs/fade_ms/repeats/repeat_gap_seconds/pre_seconds/post_seconds/tail_s` 全部可选。**缺省的字段从测量回执推导，不是硬编码缺省**（T368）：`sample_rate_hz`/`level_dbfs` 取 `projects/<id>/measurement/tool-receipt.json` 的同名根键，`start_hz/end_hz/seconds/fade_ms/repeats/repeat_gap_seconds/post_seconds` 取回执 `sweep.*`，**`pre_seconds` = 回执 `sweep.pre_seconds` + 回执 `devices.settle_ms`/1000**（采集文件里扫频起点在 settle+pre：2026-12-14 N150 真机实测，回执 `sweep.pre_seconds=1.5` + `devices.settle_ms=1200` 时采集里起点是 2.7 s，只按 1.5 声明会让质量门的 `direct_sound` 检查报 `+1221.75 ms from the declared playback start` 并以 `E_SOLVE_QUALITY` 失败；同一份测量声明 2.7 后全过，重算不重测）。请求里**显式给了的字段永远优先**（显式 `pre_seconds` 不会再叠加 settle）。回执不存在/JSON 坏/字段缺失或类型不对时该字段**退回分析默认**（48 kHz 口径），原因写进 `projects/<id>/solution/solution.json` 的 `stimulus_source.fields.<字段>.reason` 与 `notes`（不猜、不静默，`stimulus_source.receipt.status` 取 `read|missing|unreadable|invalid_json|skipped`）。
+  - `stimulus`（可选对象）：本次测量的扫频声明，字段 `sample_rate_hz/start_hz/end_hz/seconds/level_dbfs/fade_ms/repeats/repeat_gap_seconds/pre_seconds/post_seconds/tail_s` 全部可选。**缺省的字段从测量回执推导，不是硬编码缺省**：`sample_rate_hz`/`level_dbfs` 取 `projects/<id>/measurement/tool-receipt.json` 的同名根键，`start_hz/end_hz/seconds/fade_ms/repeats/repeat_gap_seconds/post_seconds` 取回执 `sweep.*`，**`pre_seconds` = 回执 `sweep.pre_seconds` + 回执 `devices.settle_ms`/1000**（采集文件里扫频起点在 settle+pre：2026-12-14 N150 真机实测，回执 `sweep.pre_seconds=1.5` + `devices.settle_ms=1200` 时采集里起点是 2.7 s，只按 1.5 声明会让质量门的 `direct_sound` 检查报 `+1221.75 ms from the declared playback start` 并以 `E_SOLVE_QUALITY` 失败；同一份测量声明 2.7 后全过，重算不重测）。请求里**显式给了的字段永远优先**（显式 `pre_seconds` 不会再叠加 settle）。回执不存在/JSON 坏/字段缺失或类型不对时该字段**退回分析默认**（48 kHz 口径），原因写进 `projects/<id>/solution/solution.json` 的 `stimulus_source.fields.<字段>.reason` 与 `notes`（不猜、不静默，`stimulus_source.receipt.status` 取 `read|missing|unreadable|invalid_json|skipped`）。
   - `block_size`（可选整数）：方案块长，必须是 ABI 支持的块长（缺省 `khaen_core::rt::DEFAULT_BLOCK_SIZE`）。
   - `channels`（可选整数）：方案 DAC 宽度 1..=64。**缺省 = 运行期引擎通道数**（读 `<state_dir>/model.json` 的 `dac_channels`；读不到时才退回「最大被处理通道号 + 1」）；给了但与运行期通道数不一致 → 创建期 400 `invalid_request`（`details.field=inputs`，message 同时给出两个宽度）。为什么必须相等：方案是给**正在跑的那个引擎**加载的，控制面在 prepare 编译期校验 `plan.channels == config.channels`，不等就 `{stage} channel mismatch`——只测一组（例如 front 两路）时按「最大被处理通道号 + 1」编译出来的窄方案永远 apply 不了（2026-12-13 真机彩排实测，见 HANDOFF/20261214-khaen-real-measure-window/）。比被处理通道还窄同样拒收（不静默截断）。
-  - `fir`（可选对象；**缺省不设计 FIR，输出仍 ABI v3**）：T403 每 lane 混合相位 FIR。字段：必填 `taps`（整数 8..=4096）、`band_hz`（`[lo_hz, hi_hz]`，20..=20000 且 lo<hi）、`latency_samples`（声明的对齐延迟 D，整数，`D+1 <= 4096`）、`lanes`（要设计 FIR 的 DAC lane 数组，非空、不可重复；**显式列 lane**——是否排除 sub 由调用方决定；未列/未过门的 lane 一律 δ@D 占位；要求每个列出的 lane 都是已测通道且有按组目标曲线，否则 `solve_g` 结构化失败 `E_SOLVE_FIR`）。可选 `smoothing_oct`/`eval_smoothing_oct`（缺省均 1/3，只给 `smoothing_oct` 时 eval 同值）、`boost_db`（缺省 6）、`cut_db`（缺省 12）、`band_cap`（`[lo,hi,cap_db]`）、`limits`（`[max_mag_db,max_phase_deg,rms_db]`，缺省 1/5/0.5）、`phase_policy`（`{mode:"zero"}` 缺省，或 `{mode:"budget", frac, frac_lo?}`；`zero` 不接受 frac/frac_lo，`budget` 必填 frac∈[0,1]，frac_lo∈[0,1]）。未知字段 400。
-    输出：`solution/solution.json` 顶层加 `fir_lanes`（schema `khaen-fir-lanes/v1`，与校准产物同形，含每 lane `coeffs`/`phase_family`/`coeff_sha256`）、`fir`（schema `khaen-t403-solve-fir/v1`：解析后的 spec、`requested_lanes`/`applied_lanes`/`fallback_lanes`/`delta_lanes`、每 lane `outcomes` 诊断）、`inputs.fir`、`plan.post_fir`，且 `plan.schema` 为 `khaen-plan/v4`。真实 22-lane 基线需在 `lanes` 显式列出要设计的 lane（如 `[0,1,2,3,4,5]`；sub lane7 按 T403a-5 建议是否排除由调用方选，其余 lane 自动 δ@D）。
+  - `fir`（可选对象；**缺省不设计 FIR，输出仍 ABI v3**）：每 lane 混合相位 FIR。字段：必填 `taps`（整数 8..=4096）、`band_hz`（`[lo_hz, hi_hz]`，20..=20000 且 lo<hi）、`latency_samples`（声明的对齐延迟 D，整数，`D+1 <= 4096`）、`lanes`（要设计 FIR 的 DAC lane 数组，非空、不可重复；**显式列 lane**——是否排除 sub 由调用方决定；未列/未过门的 lane 一律 δ@D 占位；要求每个列出的 lane 都是已测通道且有按组目标曲线，否则 `solve_g` 结构化失败 `E_SOLVE_FIR`）。可选 `smoothing_oct`/`eval_smoothing_oct`（缺省均 1/3，只给 `smoothing_oct` 时 eval 同值）、`boost_db`（缺省 6）、`cut_db`（缺省 12）、`band_cap`（`[lo,hi,cap_db]`）、`limits`（`[max_mag_db,max_phase_deg,rms_db]`，缺省 1/5/0.5）、`phase_policy`（`{mode:"zero"}` 缺省，或 `{mode:"budget", frac, frac_lo?}`；`zero` 不接受 frac/frac_lo，`budget` 必填 frac∈[0,1]，frac_lo∈[0,1]）。未知字段 400。
+    输出：`solution/solution.json` 顶层加 `fir_lanes`（schema `khaen-fir-lanes/v1`，与校准产物同形，含每 lane `coeffs`/`phase_family`/`coeff_sha256`）、`fir`（schema `khaen-t403-solve-fir/v1`：解析后的 spec、`requested_lanes`/`applied_lanes`/`fallback_lanes`/`delta_lanes`、每 lane `outcomes` 诊断）、`inputs.fir`、`plan.post_fir`，且 `plan.schema` 为 `khaen-plan/v4`。真实 22-lane 基线需在 `lanes` 显式列出要设计的 lane（如 `[0,1,2,3,4,5]`；sub lane7 是否按设计建议排除由调用方决定，其余 lane 自动 δ@D）。
   - 未知字段一律 400（不静默忽略）。
 - **创建期校验（400 `invalid_request`，`details.field` 指向字段）**：空 `group_curves` -> `inputs.group_curves`；坏组 id / 坏曲线 id（不是 64 位小写 hex）-> `inputs.group_curves.<组>`；坏块长 -> `inputs.block_size`；`channels` 越界 -> `inputs.channels`；`stimulus.sample_rate_hz` 不在 `[44100,48000,88200,96000]` -> `inputs.stimulus.sample_rate_hz`；非法 `fir`（空/重复 lanes、taps 越界、D 过大、band 非法、budget 缺 frac、zero 带 frac、采样率非 48 kHz 等）-> `inputs.fir`；未知字段 -> `inputs.<字段>`。输入非法不排队假 job。
 - **job steps（3 步，顺序固定）**：`validate` → `solve_g` → `bundle`。没有 `sweep_capture`/`measure`/`quality_check`/`compile` 独立步骤：
   - `validate`：输入形状/工程 id/块长/通道 + 工程目录与 `measurement/measurement.json` 存在性 + 声明组在当前布局里可派生。失败码：`E_SOLVE_INPUT` / `E_SOLVE_PROJECT` / `E_SOLVE_MEASUREMENT` / `E_SOLVE_GROUP_UNKNOWN`。
-  - `solve_g`：一次确定性的求解通过——重跑质量门（与第 2 步同一分析函数）-> 按组回读并核对曲线（内容 sha256/组归属）-> PEQ 拟合（`target_source=user_curve`）-> 若给 `inputs.fir` 则读分析 IR 的原始 f32 样本按 lane 跑 T403 设计（`applied && passed` 才出 FIR；门失败/设计错误单 lane 回退 δ@D，不阻断其它 lane；未测/无目标 lane、重复/非法配置 -> `E_SOLVE_FIR`）-> plan 编译（无 FIR 为 v3；有 `post_fir` 为 v4）-> 准入预算（v4 含 worst-lane 峰延迟）。失败时把**求解器自己的细粒度步骤与稳定码**原样写进 `error.code`/`error.message`（message 形如 `calibration_solve step quality_check: ...`），不改码、不降级。
+  - `solve_g`：一次确定性的求解通过——重跑质量门（与第 2 步同一分析函数）-> 按组回读并核对曲线（内容 sha256/组归属）-> PEQ 拟合（`target_source=user_curve`）-> 若给 `inputs.fir` 则读分析 IR 的原始 f32 样本，逐 lane 跑混合相位 FIR 设计（`applied && passed` 才出 FIR；门失败/设计错误单 lane 回退 δ@D，不阻断其它 lane；未测/无目标 lane、重复/非法配置 -> `E_SOLVE_FIR`）-> plan 编译（无 FIR 为 v3；有 `post_fir` 为 v4）-> 准入预算（v4 含 worst-lane 峰延迟）。失败时把**求解器自己的细粒度步骤与稳定码**原样写进 `error.code`/`error.message`（message 形如 `calibration_solve step quality_check: ...`），不改码、不降级。
   - `bundle`：**只从磁盘复核**（solution/plan 的 sha256 与工程根 `manifest.sha256` 逐行相符；plan 重新解码为 khaen plan（无 FIR 为 ABI v3，带 `post_fir` 为 v4）且 graph_id/采样率/块长/通道数与 solution 记录一致），然后写 job 目录里的 `report.json`。
-- **产物（工程目录是唯一真相，job 目录只有报告）**：`projects/<id>/solution/solution.json`（schema `khaen-calibration-solution/v1`：每通道 PEQ 系数/拟合统计/输入 sha256/方案身份/准入预算/判定，**无墙钟时间戳**所以同输入可逐字节复现；`inputs.stimulus` 是**有效声明**（回执推导后的值），`stimulus_source` 逐字段记录来源 `request|receipt|default` + 原因，job 侧 `report.json` 也带这一块；`verdict` 只含 `status`（恒 `PREDICTED_ONLY`）、`applied`、`reason`——测量质量门是否通过看 `analysis.pass`，**没有**任何「实测 PASS」字段，勿把质量门读成声学实测）、`projects/<id>/plan/plan.bin`（无 `inputs.fir` 为 ABI v3 方案字节，带 `inputs.fir` 为含 `post_fir` 的 ABI v4 方案字节）、工程根 `manifest.sha256`（sha256sum 格式：测量行由 measure job 写，solution/plan 行由本步追加/刷新并复核其余行）。**job 目录不复制 plan/solution**（避免"两份同名字节、哪份是真的"）；REST 下载 `solution.json`/`plan.bin` 是**只读视图**，daemon 每次请求都从工程目录读字节并重算 sha256。带 `inputs.fir` 时 `solution.json` 额外含 `fir_lanes`/`fir`/`inputs.fir`/`plan.post_fir`，`plan.bin` 为 ABI v4；`artifact_from_solution` 把 `fir_lanes` 原样带进校准产物（并 fail-closed 重解析），因此 `POST /api/model/calibration` 的 artifact 或 `{"job":"job-00xx"}` 会把 T403 FIR 合并进 model 编译（raw plan apply 则原样下发 v4）。
+- **产物（工程目录是唯一真相，job 目录只有报告）**：`projects/<id>/solution/solution.json`（schema `khaen-calibration-solution/v1`：每通道 PEQ 系数/拟合统计/输入 sha256/方案身份/准入预算/判定，**无墙钟时间戳**所以同输入可逐字节复现；`inputs.stimulus` 是**有效声明**（回执推导后的值），`stimulus_source` 逐字段记录来源 `request|receipt|default` + 原因，job 侧 `report.json` 也带这一块；`verdict` 只含 `status`（恒 `PREDICTED_ONLY`）、`applied`、`reason`——测量质量门是否通过看 `analysis.pass`，**没有**任何「实测 PASS」字段，勿把质量门读成声学实测）、`projects/<id>/plan/plan.bin`（无 `inputs.fir` 为 ABI v3 方案字节，带 `inputs.fir` 为含 `post_fir` 的 ABI v4 方案字节）、工程根 `manifest.sha256`（sha256sum 格式：测量行由 measure job 写，solution/plan 行由本步追加/刷新并复核其余行）。**job 目录不复制 plan/solution**（避免"两份同名字节、哪份是真的"）；REST 下载 `solution.json`/`plan.bin` 是**只读视图**，daemon 每次请求都从工程目录读字节并重算 sha256。带 `inputs.fir` 时 `solution.json` 额外含 `fir_lanes`/`fir`/`inputs.fir`/`plan.post_fir`，`plan.bin` 为 ABI v4；`artifact_from_solution` 把 `fir_lanes` 原样带进校准产物（并 fail-closed 重解析），因此 `POST /api/model/calibration` 的 artifact 或 `{"job":"job-00xx"}` 会把每 lane 混合相位 FIR 合并进 model 编译（raw plan apply 则原样下发 v4）。
 - **artifacts（可下载）**：`solution.json`、`plan.bin`（工程目录文件的只读视图；`sha256` 与 `report.json`/`solution.json`/`manifest.sha256` 对账，字节被改过 -> 409 `artifact_sha_mismatch`）、`report.json`（job 目录；schema `khaen-calibration-solve-report/v1`，含 solution/plan/manifest 的真实 sha256、graph_id、样本率/块长/通道、targets、admission、fit warnings、verdict）、`artifacts.manifest.json`（JobManager 终态写）。列表 `downloadable=true` 的四个名字都可下载。
-- **失败语义**：`error.code` 是稳定码，M1 错误体只用于创建期 4xx；job 失败时 `error.code`/`error.message` 直接取自求解器：`E_SOLVE_INPUT`（输入形状/块长/通道）、`E_SOLVE_PROJECT`（工程目录不存在/工程 id 与测量记录不一致）、`E_SOLVE_MEASUREMENT`（测量索引/IR 缺失或 sha256 不符/格式不对）、`E_SOLVE_QUALITY`（质量门不过，不硬算）、`E_SOLVE_GROUP_UNKNOWN`（组不在布局里/布局不可派生）、`E_SOLVE_CURVE_MISSING`（曲线文件不存在）、`E_SOLVE_CURVE_STORE`（曲线文件不可信）、`E_SOLVE_CURVE_GROUP_MISMATCH`（曲线属于别的组）、`E_SOLVE_NO_CHANNELS`、`E_SOLVE_FIT`、`E_TARGET_CURVE_INVALID`（求解器对用户曲线的门，**原样透传**）、`E_SOLVE_FIR`（T403 FIR 设计/装配失败：未测/无目标 lane、非法参数/配置错误）、`E_SOLVE_PLAN`（plan 编译/复核失败）、`E_SOLVE_ADMISSION`（准入预算不过）、`E_SOLVE_MANIFEST`（工程清单不符）、`E_SOLVE_IO`（产物写盘/读回失败）。失败不落 solution/plan（绝不写"看起来像"的产物）。
-- **详情加法字段**：`inputs_solve:{project, group_curves, stimulus, block_size, channels, fir}`（原始请求形状，不补默认值）与 `solve:{project, solution:{name, artifact, sha256}, plan:{name, artifact, sha256, graph_id}, manifest_sha256, channels, admission_accepted, verdict, fit_warnings, applied, note}`（求解完成后才有；`verdict` 恒 `PREDICTED_ONLY`；`applied` 如实反映 apply 段——T38 起为 `(job.apply_state == "applied")`，此前恒 false）。顶层 `verdict`/`result` 为 `null` + `reasons` 说明"没有实测 PASS"。
-- **apply（T38 已接线，仍是用户显式两阶段操作）**：`POST /api/calibration/jobs/{id}/apply`（旧单发 `{}` 或 `stage:"prepare"` → `stage:"commit"`）对本 kind 生效，走的是**同一条**既有控制面 prepare -> commit（按 `host_link.target` 路由），**不另写一套 apply**。下发前先对账（顺序固定，任一步失败即 409 `E_SOLVE_PLAN_MISMATCH`，消息与 `details` 都带期望/实际 sha256 与字节数）：
+- **失败语义**：`error.code` 是稳定码，M1 错误体只用于创建期 4xx；job 失败时 `error.code`/`error.message` 直接取自求解器：`E_SOLVE_INPUT`（输入形状/块长/通道）、`E_SOLVE_PROJECT`（工程目录不存在/工程 id 与测量记录不一致）、`E_SOLVE_MEASUREMENT`（测量索引/IR 缺失或 sha256 不符/格式不对）、`E_SOLVE_QUALITY`（质量门不过，不硬算）、`E_SOLVE_GROUP_UNKNOWN`（组不在布局里/布局不可派生）、`E_SOLVE_CURVE_MISSING`（曲线文件不存在）、`E_SOLVE_CURVE_STORE`（曲线文件不可信）、`E_SOLVE_CURVE_GROUP_MISMATCH`（曲线属于别的组）、`E_SOLVE_NO_CHANNELS`、`E_SOLVE_FIT`、`E_TARGET_CURVE_INVALID`（求解器对用户曲线的门，**原样透传**）、`E_SOLVE_FIR`（每 lane 混合相位 FIR 设计/装配失败：未测/无目标 lane、非法参数/配置错误）、`E_SOLVE_PLAN`（plan 编译/复核失败）、`E_SOLVE_ADMISSION`（准入预算不过）、`E_SOLVE_MANIFEST`（工程清单不符）、`E_SOLVE_IO`（产物写盘/读回失败）。失败不落 solution/plan（绝不写"看起来像"的产物）。
+- **详情加法字段**：`inputs_solve:{project, group_curves, stimulus, block_size, channels, fir}`（原始请求形状，不补默认值）与 `solve:{project, solution:{name, artifact, sha256}, plan:{name, artifact, sha256, graph_id}, manifest_sha256, channels, admission_accepted, verdict, fit_warnings, applied, note}`（求解完成后才有；`verdict` 恒 `PREDICTED_ONLY`；`applied` 如实反映 apply 段——当前为 `(job.apply_state == "applied")`，此前恒 false）。顶层 `verdict`/`result` 为 `null` + `reasons` 说明"没有实测 PASS"。
+- **apply（已接线，仍是用户显式两阶段操作）**：`POST /api/calibration/jobs/{id}/apply`（旧单发 `{}` 或 `stage:"prepare"` → `stage:"commit"`）对本 kind 生效，走的是**同一条**既有控制面 prepare -> commit（按 `host_link.target` 路由），**不另写一套 apply**。下发前先对账（顺序固定，任一步失败即 409 `E_SOLVE_PLAN_MISMATCH`，消息与 `details` 都带期望/实际 sha256 与字节数）：
   1. `solution/solution.json` 可读、schema=`khaen-calibration-solution/v1`、声明了 `plan.{sha256,bytes,graph_id}`（`details.step=solution`）；
   2. 工程根 `manifest.sha256` 可读、格式正确、含 `solution/solution.json` 与 `plan/plan.bin` 两行（`step=manifest`）；
   3. solution 字节的 sha256 == manifest 行 == job 报告记录（`step=manifest` / `solution_sha256`）；
@@ -667,7 +667,7 @@ solve job 只给摘要）。本端点是**只读视图**：不测量、不求解
 
 | 键 | 稳定码 | 含义 |
 |---|---|---|
-| `project` | `project_missing` | 工程目录不存在（第 1 步测量还没跑过；工程目录由测量 job 创建）。**T379：这是 200 的缺失态，不是 404** |
+| `project` | `project_missing` | 工程目录不存在（第 1 步测量还没跑过；工程目录由测量 job 创建）。**这是 200 的缺失态，不是 404** |
 | `layout` | `layout_unavailable` | 当前布局不可派生（无 audio profile / 通道模型），组→通道未知 |
 | `measured` | `measurement_missing` / `analysis_missing` / `analysis_unreadable` / `ir_missing` / `ir_untrustworthy` / `measured_unavailable` | 没有测量索引 / 有测量但没有分析 / 分析报告畸形 / IR 文件缺失 / IR 与报告 sha256 不符 / 算不出幅度曲线 |
 | `target` | `target_missing` / `target_unreadable` | 该组没有当前版本曲线 / 有文件但内容与 id 不符 |
@@ -683,11 +683,11 @@ solve job 只给摘要）。本端点是**只读视图**：不测量、不求解
 |---|---|---|
 | 成功 | 200 | 三条齐全或部分缺失（缺失走 `available:false` + `reasons`，**不是** 404/409/500） |
 | 未知 query 参数 / 缺 `group` / 空 `group` / 非法 `project` | 400 `invalid_request` | `details.field` 指向字段（全局 M1 错误体，见 §1） |
-| 工程目录不存在 / 还没测过（T379） | **200**（`reasons.project = project_missing`） | 先跑第 1 步测量；**不是 404**，理由见下一条 |
+| 工程目录不存在 / 还没测过 | **200**（`reasons.project = project_missing`） | 先跑第 1 步测量；**不是 404**，理由见下一条 |
 | 布局可派生但没有这个组 | 404 `E_COMPARE_GROUP_NOT_FOUND` | 请求写错（该组不在当前布局里），不是缺数据；`details.groups` 给当前可派生的组 |
 | 目标曲线 / solution 文件损坏 | 200（`target_unreadable` / `solution_unreadable`） | 只读视图不修复、不 500；磁盘原文件不动 |
 
-- **为什么「工程还没测过」是 200 而不是 404（2026-12-14，T379）**：本端点的其它缺失态（没有测量、
+- **为什么「工程还没测过」是 200 而不是 404（2026-12-14）**：本端点的其它缺失态（没有测量、
   没有目标曲线、没有 solution、布局不可派生）都是 200 + `available:false` + 稳定原因码；「工程没测过」
   是同一类"数据还没有"。用 404 有两处代价：① 浏览器每次打开对比页都会记一条 404（前端只能把它当
   "请求失败"，任何"零 console error"的验收都会被误红）；② 404 与"端点不存在"无法区分，前端也拿不到
@@ -698,7 +698,7 @@ solve job 只给摘要）。本端点是**只读视图**：不测量、不求解
 
 - 只读纪律：端点不写任何文件（集成测试断言调用前后工程目录逐字节不变），也不读设备状态。
 
-### 7.5 分析报告的质量码与声压字段（`projects/<id>/analysis/report.json`，T370a）
+### 7.5 分析报告的质量码与声压字段（`projects/<id>/analysis/report.json`）
 
 第 1 步（measure-only）之后、求解之前，daemon 离线跑一次分析：产物是
 `projects/<id>/analysis/report.json`（schema `khaen-calibration-analysis-report/v1`）与
@@ -713,9 +713,9 @@ solve job 只给摘要）。本端点是**只读视图**：不测量、不求解
 | `headroom` | 采集峰值 ≤ `peak_ceiling_dbfs - clip_headroom_db`（默认 ≤ -7 dBFS） |
 | `direct_sound` | 直达声相对声明播放起点的偏移在允许窗内 |
 | `coverage` | 有效 1/3 oct 覆盖频段满足该通道**自己的**扫频带要求：**全带宽**或**没有逐采集声明**-> `min_coverage_hz..max_coverage_hz`（**50..16000 Hz**，今天的口径不变）；**带限扫频** -> 按带相对判（见 §7.5.1） |
-| `mic_headroom`（T370a 新增） | 峰值离**数字满量程**的余量 ≥ `min_mic_headroom_db`（**2 dB**，即峰值 ≤ -2 dBFS） |
+| `mic_headroom`（新增） | 峰值离**数字满量程**的余量 ≥ `min_mic_headroom_db`（**2 dB**，即峰值 ≤ -2 dBFS） |
 
-**稳定码 `E_ANALYSIS_MIC_OVERLOAD`（T370a）**：`mic_headroom` 不通过时的稳定码，判定为
+**稳定码 `E_ANALYSIS_MIC_OVERLOAD`**：`mic_headroom` 不通过时的稳定码，判定为
 `mic_headroom_db < min_mic_headroom_db`（`mic_headroom_db = 0 - capture.peak_dbfs`，所以
 默认要求峰值 ≤ -2 dBFS）。它写在报告的 `channels[].checks[].code` 与
 `verdict.failures[].code`（其余检查的 `code` 是 `null`，按名取即可）。**它是质量门失败，
@@ -729,7 +729,7 @@ solve job 只给摘要）。本端点是**只读视图**：不测量、不求解
 ≤ 80 dB SPL"的目标。数字没削波 ≠ 没有过载：采集 WAV 就是麦克风的数字信号，所以既要报出声压，
 也要在余量不足时拒收该采集（提示"降低驱动电平重测"）。
 
-**三个新字段（`channels[]`，T370a 加法字段；既有字段不变）**
+**三个新字段（`channels[]`，加法字段；既有字段不变）**
 
 | 字段 | 含义 |
 |---|---|
@@ -746,12 +746,12 @@ solve job 只给摘要）。本端点是**只读视图**：不测量、不求解
   建议降低驱动电平"。90 dB SPL 只是"已经明显偏响"的提示线，用户要求的实际目标是
   ≤ 80 dB SPL，所以不要因为 `verdict.pass:true` 就认为声压达标。
 
-### 7.5.1 逐采集生效声明与覆盖率口径（T371）
+### 7.5.1 逐采集生效声明与覆盖率口径
 
 2026-12-14 N150 + MOTU + UMIK-1 真机实测：同一条 -24 dBFS 扫频下各声道链路增益差约 **13 dB**
 （前置峰值 93 dB SPL、顶置 98–101、低音炮 107.9），低音炮还必须**带限**扫频（全带宽扫过去几乎
 全静音、只剩一个瞬态，分析报 `E_ANALYSIS_ONSET`）。所以"整个工程一个项目级 stimulus"不成立：
-同一工程里不同电平/不同频段测出来的通道必须能一起分析。测量 job 从 T371 起把**每个 capture
+同一工程里不同电平/不同频段测出来的通道必须能一起分析。测量 job 把**每个 capture
 自己的**声明写进 `measurement/measurement.json`（见 §7.2.1），分析逐通道使用它。
 
 **逐通道优先级（逐字段独立回落，全部写进报告，不静默）**
@@ -790,10 +790,10 @@ solve job 只给摘要）。本端点是**只读视图**：不测量、不求解
   `captures[channel=3].sweep 20.0..200.0 Hz ... valid_low_hz <= 25.0 Hz ... valid_high_hz >= 180.0 Hz`）。
 
 **声压/麦克风余量不变**：`spl_peak_db`/`spl_rms_db`/`mic_headroom_db` 与 `mic_headroom` 门
-（T370a）继续按**实际采集**算，绝不用声明电平去推（声明电平只影响参考扫频的幅度，IR 峰值归一化后
+继续按**实际采集**算，绝不用声明电平去推（声明电平只影响参考扫频的幅度，IR 峰值归一化后
 被约掉，不参与过载判定）。
 
-### 7.6 第 4 步 apply 的**合并**路径（`POST /api/model/calibration`，T374，2026-12-14）
+### 7.6 第 4 步 apply 的**合并**路径（`POST /api/model/calibration`，2026-12-14）
 
 #### 为什么需要它（真机实测缺口）
 
@@ -920,20 +920,20 @@ apply 前后各编译一次 model，比较 `plan.content.folds`（逐条相等�
 编译/下发成功后才 rename）。daemon 重启的 `startup_apply` 读 model.json 编译时会**再把它合并进去**，
 所以重启不会丢模态 EQ、也不会改变路由。
 
-想撤销合并（T461）：对 `{"job":...}` 合并调用 legacy `POST /api/calibration/jobs/{id}/rollback {}`。
+想撤销合并：对 `{"job":...}` 合并调用 legacy `POST /api/calibration/jobs/{id}/rollback {}`。
 合并成功前 daemon 把旧 `model.json`、旧 `calibration/apply-plan.json`（或“当时不存在”的标记）与旧控制面
 `actual_version` 保存在 `<state_dir>/calibration/merged-rollback/<job_id>/`；回滚时先把控制面切回旧版本，
 再恢复旧模型/产物的原始字节，成功后删掉快照，响应形状与 raw rollback 相同（`rolled_back:true`，
 `restored_version` 是控制面旧版本，`job` 为 `rolled_back`）。job 的 `apply_state` 仍是 `not_applied`，
 所以 raw 排障入口依旧可用；一旦 raw apply 成功，或当前 `model.json` 的版本/落盘字节已不等于那次合并的结果
-（T472：版本号不涨的 AES67 内容对齐、mute 等写入也会用合并后的 sha256 识别），旧快照不再可用
+（版本号不涨的 AES67 内容对齐、mute 等写入也会用合并后的 sha256 识别），旧快照不再可用
 （返回 409 `rollback_unavailable`，绝不覆盖之后改过的模型）。
 
-并发（T470–T472）：合并 apply/回滚、直接写 model 的 HTTP 入口（通道属性 / 路由 / 预设 / 低音）与
+并发：合并 apply/回滚、直接写 model 的 HTTP 入口（通道属性 / 路由 / 预设 / 低音）与
 `PUT /api/aes67/input` 保存后的内容通道对齐共用同一把流程锁；合并的“读旧快照→合并→落盘”不会与这些写入
-互相覆盖（T471/T472 用 FakeTransport commit 闸门做确定性并发测试）。
+互相覆盖（用 FakeTransport commit 闸门做确定性并发测试）。
 
-两阶段回滚（T462）：`POST .../rollback {"stage":"prepare"}` 对 merged apply 返回 `stage:"prepare"`、`target_version`（旧控制面版本）、`merged_rollback:true` 与 `engine_token`；prepare 只签发控制面草稿，**不改 model/产物/job**。随后 `{"stage":"commit","engine_token":"..."}` 在提交引擎前恢复快照中的旧 model/产物，成功后与 legacy 一样回到 `rolled_back` 并删快照；commit 时若快照已失效/缺失，返回 409 `rollback_unavailable` 并 abort 已取走的草稿 token，不覆盖当前状态。
+两阶段回滚：`POST .../rollback {"stage":"prepare"}` 对 merged apply 返回 `stage:"prepare"`、`target_version`（旧控制面版本）、`merged_rollback:true` 与 `engine_token`；prepare 只签发控制面草稿，**不改 model/产物/job**。随后 `{"stage":"commit","engine_token":"..."}` 在提交引擎前恢复快照中的旧 model/产物，成功后与 legacy 一样回到 `rolled_back` 并删快照；commit 时若快照已失效/缺失，返回 409 `rollback_unavailable` 并 abort 已取走的草稿 token，不覆盖当前状态。
 直接 POST artifact body（不带 `job`）的合并没有 job 回执，也没有快照，仍可用重新合并或删产物后重启来撤销。
 
 #### 7.6.3 产物逐字字段（算法侧产出方必须照这个形状）
@@ -968,7 +968,7 @@ apply 前后各编译一次 model，比较 `plan.content.folds`（逐条相等�
   `crates/daemon/src/model/calibration.rs` 的 `live_config_fingerprints`）；本 daemon 生成时用主口径
   `daemon-id + effective-polarity`。配置一变四个候选一起变，所以"指纹不符"这条判据不会被削弱。
 
-**T403b 加法字段：`fir_lanes`（可选，每 lane 混合相位 FIR → ABI v4 `post_fir`）**
+**加法字段：`fir_lanes`（可选，每 lane 混合相位 FIR → ABI v4 `post_fir`）**
 
 ```json
 "fir_lanes": {
@@ -981,7 +981,7 @@ apply 前后各编译一次 model，比较 `plan.content.folds`（逐条相等�
 ```
 
 - `entries` 必须覆盖 `0..lanes-1` 每条 lane 恰好一次；`lanes = entries.len()` 必须等于运行期 DAC/lane 数
-  （真实 T403 基线是 22 lane：CH0–CH5 → lane 0–5、CH7(sub) → lane 7，其余 lane 用 δ@D 占位；见
+  （真实 22-lane 基线：CH0–CH5 → lane 0–5、CH7(sub) → lane 7，其余 lane 用 δ@D 占位；见
   `HANDOFF/20261216-khaen-t403b-device-plan/REPORT.md`）。
 - 每条 `coeffs` 为 1..=4096 个有限 f32（JSON 数字按 f32 量化）；`phase_family` ∈ 0..=3；每 lane 冲激峰位必须
   ≥ `latency_samples`（声明对齐延迟 D；否则 422）。`coeff_sha256` 可选；若给出必须等于系数按 ABI 顺序编码为
@@ -1079,7 +1079,7 @@ apply 前后各编译一次 model，比较 `plan.content.folds`（逐条相等�
 
 - 错误语义：`bad_request` 400（结构错误/参数越界/未带 `audible`+`confirm`）、`busy` 409（校准或热重配中）、`sound_window_closed` 403（配置了 `KHAEN_SOUND_WINDOW` 且在窗口外）、`not_wired` 503（后端/rt-host 未接线）。
 
-- **profile ↔ 通道模型的单一真相（T330）**：`stage:"commit"` 不再只写 `audio-profile.json`——它**先把 profile 的角色写进 `model.json`，再落 profile**；profile 写失败会把 model 回滚到操作前，回滚也失败时用 `details.stage:"rollback"` + `model_rolled_back:false` 明说「model 持新角色、profile 是旧内容」。因此 `startup_apply` 下次启动按最后一次 commit 的角色下发，不会出现「保存成功但重启后布局退回」。
+- **profile ↔ 通道模型的单一真相**：`stage:"commit"` 不再只写 `audio-profile.json`——它**先把 profile 的角色写进 `model.json`，再落 profile**；profile 写失败会把 model 回滚到操作前，回滚也失败时用 `details.stage:"rollback"` + `model_rolled_back:false` 明说「model 持新角色、profile 是旧内容」。因此 `startup_apply` 下次启动按最后一次 commit 的角色下发，不会出现「保存成功但重启后布局退回」。
 - 失败回执 `details` 新增：`stage(model|validation|profile|rollback)`、`step(model_read|model_write|model_roles|profile_write|model_rollback)`、`model_written`、`profile_saved`、`model_rolled_back`、`model_code`、`model_sync`。
 - `reasons.profile_model_drift` 语义收窄为**兜底告警**：正常流程后应为空；判据不再比较设备通道数（模型宽度跟随运行期设备，profile 宽度是方案声明）。
 - 反方向：`PUT /api/channels/{id}` 改角色成功后会**写回已存 profile**（只改 `outputs[].role/enabled/custom_label`，不动输入角色/下混/fan-out/方案宽度），回执给 `profile_sync`；写回失败**不回滚**已下发的模型（回滚只会造新分叉），靠 `profile_sync.state:"failed"` + 下次 GET 的 drift 告警暴露。
@@ -1134,9 +1134,9 @@ CueMix/控制面写入只允许 4 类用途：①切采样率；②切光口模�
 - **静音开关复用既有 `program_mute`**（等价 `POST /api/mute`，不另造状态）：`{muted:true|false}` 走
   同一 `mute` op（rt-host 侧仍会立即打断测试音）。rt-host 的启动静音策略
   （`KHAEN_START_MUTED`，默认静音）仍是重启后的**唯一 fail-closed 基线**；
-  `mute` **开关本身**（T47 起，配置里只有一个字段）写进 `model.json` 的 `desired_mute`，
+  `mute` **开关本身**（配置里只有一个字段）写进 `model.json` 的 `desired_mute`，
   由 §14 的看门狗在方案重推完成后按它恢复（设备缺失/安全故障时保持静音）。
-- **解除静音的设备健康门（T47）**：`{muted:false}` 与 `POST /api/mute {mute:false}` 是**同一份实现**
+- **解除静音的设备健康门**：`{muted:false}` 与 `POST /api/mute {mute:false}` 是**同一份实现**
   （`send_user_mute`）：设备不健康 → **409 `E_MUTE_BLOCKED_BY_DEVICE`** 且不发请求；健康 → 先清陈旧
   锁存再下发，响应多一个 `latch_cleared` 字段。详见 §4.2。
 - **持久化**：`db` 下发成功后写进既有设置文件 `model.json` 的加法字段 `master_volume_db`
@@ -1149,7 +1149,7 @@ CueMix/控制面写入只允许 4 类用途：①切采样率；②切光口模�
   非空 `reason` 与 `reasons.*`。`persisted_db` 是 daemon 侧持久设置（显式分开，别和回读混成一个数）。
 - `PUT` 在 `KHAEN_RT_TARGET=process` 下 **503 `host_link_unsupported`** + 具体原因（不假成功）；
   控制通道不可用 **503 `host_link_unavailable`**；rt-host 业务错误原样转发（稳定码 + message）。
-- **`db` 是「当前生效值」，不是「上一块发布的快照值」**（T59）：rt-host 的 `status` 读的是块线程
+- **`db` 是「当前生效值」，不是「上一块发布的快照值」**：rt-host 的 `status` 读的是块线程
   发布的快照，而控制命令的「立即发布」发生在块边界 apply **之前**，所以命令刚受理时快照还停在上一块
   （`master_volume_db` 旧值、`master_volume_requested_db` 已是本次值）。daemon 回读规则：两字段都报且
   不同 → 取 `requested` 并标 `db_source="acknowledged"`；相同或只有快照字段 → 取快照并标
@@ -1170,13 +1170,13 @@ daemon 的**方案看门狗**：每 `KHAEN_PLAN_WATCH_MS`（默认 1000 ms）用
 - `engine_online`：控制 socket 是否可用；
 - `desired_graph_id` / `engine_graph_id`：期望与实测的 graph id（十六进制）；
 - `pushes` / `failures`：本进程成功重下发次数 / 连续失败次数；
-- `engine_restarts` / `restart_pushes`（T384 加法字段）：本进程检测到的**引擎重启**次数 / 其中「graph 相同、为引擎重启强制重推同一份方案」的次数（见下）；
+- `engine_restarts` / `restart_pushes`（加法字段）：本进程检测到的**引擎重启**次数 / 其中「graph 相同、为引擎重启强制重推同一份方案」的次数（见下）；
 - `last_push_at` / `next_attempt_in_ms`：上次成功时刻、退避剩余时间；
 - `last_error` / `detail`：失败原因与人类可读说明。
 
 行为边界：用户 prepare/commit 事务在途、channels 热重配在飞、校准测量或测试音播放中一律**让位**；失败指数退避 1→2→4…上限 30 s 且每轮打日志；引擎离线退避 1→…→15 s 且不下发不编译；成功后 5 s 冷却（rt-host 状态按块发布，防连推两次）；旧运行期格式（采样率/块长变了）的方案报 `stale_plan` 不推。开关：`KHAEN_PLAN_WATCH=0` 关闭，`KHAEN_PLAN_WATCH_MS=<ms>` 调周期，**非法值启动即失败（退出码 2）**。
 
-### 引擎重启检测与强制重推（T384，2026-12-14 真机）
+### 引擎重启检测与强制重推（2026-12-14 真机实测）
 
 **背景/前因（实测）**：2026-12-14 N150 上单独 `systemctl restart khaen-rt-host` 之后，rt-host 从 `KHAEN_PLAN` 载入的方案 **graph_id 与之前完全相同**（现场 `17eca95b…`），但引擎停在 fail-closed 的 `RuntimeState::Muted`（`state=muted, safe=true`，日志每 5 s 打 "safety requires mute"），要等控制面再 prepare+commit 一次才进 `running`。看门狗只比 `graph_id` ⇒ 判 `in_sync` ⇒ 不再下发 ⇒ 引擎一直静音，直到 daemon 重启（启动下发才推一次）。对用户表现为「重启引擎后没声，得再重启一次 daemon」。
 
@@ -1198,13 +1198,13 @@ daemon 的**方案看门狗**：每 `KHAEN_PLAN_WATCH_MS`（默认 1000 ms）用
 
 **验证**：单元测试（假引擎，Windows 可跑，见 `crates/daemon/src/plan_watch.rs` 的 `mod tests`）覆盖 graph 相同+块数回退只推一次、块数单调增长不推、引擎刚起（blocks=0）推一次、强制重推失败退避后仍重试、`mute=true` 不跳过、不报 `blocks` 的旧引擎按链路断过 2 轮判重启。**Linux 真机（N150）复验「restart khaen-rt-host 后不再需要重启 daemon」为 NOT_RUN**（设备只读，任务禁止重启服务，由 lead 安排窗口复验）。
 
-## 14. 用户静音意图恢复（T42，`/api/status` 的加法字段）
+## 14. 用户静音意图恢复（`/api/status` 的加法字段）
 
 **痛点**：rt-host 每次（重新）启动都按 `KHAEN_START_MUTED=1` fail-closed 静音（安全设计，不变）。
 方案看门狗（`plan_watch`）1 s 内把方案推回去，但**没人恢复静音开关**——用户装新版 /
 `systemctl restart khaen-rt-host` 之后听到的是静音，要自己去网页点“取消静音”。
 
-**做法（T47 按用户原话定稿：「直接把是否静音写到配置里，到下一次启动的时候直接读」）**：
+**做法（按用户原话定稿：「直接把是否静音写到配置里，到下一次启动的时候直接读」）**：
 
 - 配置里就**一个**开关：`model.json` 的 `desired_mute`（`true`=静音，`false`=出声，
   缺省=从没写过）。**没有第二份"上次观测状态"**，也不把运行态（保护静音/校准静音/
@@ -1245,24 +1245,24 @@ daemon 的**方案看门狗**：每 `KHAEN_PLAN_WATCH_MS`（默认 1000 ms）用
 | `desired_mute` | `bool`/`null` | 配置里的静音开关（`null` = 从没写过 → 按默认"有声音"处理，**不**等于"重启后保持静音"） |
 | `actual_mute` | `bool`/`null` | rt-host 自报的 `mute`（与顶层 `muted` 同源；拿不到为 null） |
 | `restore_state` | string | `restored`（无待恢复）/ `pending`（等条件）/ `blocked`（安全边界，不会解除静音）/ `failed`（发过但未确认，已退避）/ `disabled`（看门狗关闭） |
-| `restore_basis` | string/`null` | 这一轮恢复的依据（T47）：`config`（配置里真的存着开关）/ `default`（缺失 → 默认有声音）/ `null`（看门狗还没跑出结论） |
+| `restore_basis` | string/`null` | 这一轮恢复的依据：`config`（配置里真的存着开关）/ `default`（缺失 → 默认有声音）/ `null`（看门狗还没跑出结论） |
 | `blocked_reason` | `string`/`null` | `blocked` / `failed` 的真实原因 |
 | `mute_restore` | object | 同一份数据 + `restore_basis` / `attempts` / `last_attempt_at` / `restored_at` / `enabled` / `interval_ms` / `detail`（`detail` 里写明依据与依据值） |
-| `mute_audit` | object | **静音状态审计**（T47，加法字段）：`{total, limit, events:[{at, source, target, observed, outcome, detail}]}`，最近 `limit` 条。`source` 是稳定机器码：`user:/api/mute` / `user:/api/volume` / `mute_restore` / `poll_device:requires_mute` / `poll_device:intent_priority`；`outcome`：`applied` / `idempotent` / `failed` / `blocked` / `latch_cleared` |
+| `mute_audit` | object | **静音状态审计**（加法字段）：`{total, limit, events:[{at, source, target, observed, outcome, detail}]}`，最近 `limit` 条。`source` 是稳定机器码：`user:/api/mute` / `user:/api/volume` / `mute_restore` / `poll_device:requires_mute` / `poll_device:intent_priority`；`outcome`：`applied` / `idempotent` / `failed` / `blocked` / `latch_cleared` |
 
 **开关**：`KHAEN_MUTE_RESTORE=0` 关闭（`restore_state=disabled`），`KHAEN_MUTE_RESTORE_MS=<200..60000>`
 调周期；非法值**启动即失败（退出码 2）**。`KHAEN_RT_TARGET=process`（进程内引擎）不参与恢复：
 没有独立的 rt-host 重启可对照；配置里有开关时 `restore_state=blocked` + 原因，没有开关时
 `restored` + 说明（进程内引擎保持它当前的静音状态，不自动解除）。
 
-**静音审计（T47）**：daemon 侧每次真的改了静音都记一条——stdout 一行
+**静音审计**：daemon 侧每次真的改了静音都记一条——stdout 一行
 `khaen-daemon mute-audit at=... source=... target=... observed=... outcome=...`
 （`journalctl -u khaen-daemon | grep mute-audit` 直接定案），同一份数据也在
 `/api/status.mute_audit`。rt-host 侧对应 `journalctl -u khaen-rt-host | grep mute-audit`，`source` ∈
 `startup` / `control:mute` / `commit_mode` / `calibration` / `channels_commit` / `safety:fault` / `safety:recover`。
 **只在状态真的变化时记**（回执幂等/同值重压不记），避免刷屏。
 
-**plan prepare/commit 不动静音**（T47 取证）：`prepare_json`/`store_plan_draft`/`commit_json`
+**plan prepare/commit 不动静音**（取证）：`prepare_json`/`store_plan_draft`/`commit_json`
 （`crates/rt-host/src/control/core.rs`）里没有 `ControlCommand::Mute`、没有 `request_mute`、也不写
 `status.muted`。**会**改静音的是：`commit_mode`（surface=mode，`target==Off` → 静音、`aes67/on` →
 解除；既有语义，现留痕 `source=commit_mode`）、校准 enter/leave、`channels_commit` 的临时静音。
@@ -1270,7 +1270,7 @@ daemon 的**方案看门狗**：每 `KHAEN_PLAN_WATCH_MS`（默认 1000 ms）用
 **NOT_RUN**：N150 真机验证（重启 rt-host 后自动回到配置里的状态且无声音泄漏、journal 里的
 `mute-audit` 行与页面/接口一致）需在真机上做；本轮只有假 rt-host 传输的自动化测试。
 
-## 15. 一键自动更新 /api/update/*（T48）
+## 15. 一键自动更新 /api/update/*
 
 **背景**：用户要求「在后台点一下按钮，能够全都自动更新」。设备上装一个版本要：拉 tar.gz → 校验
 sha256 → 解包 → 逐文件校验 manifest → 安装到 /opt/khaen/releases/<ver> → 原子切 current → 重启
@@ -1305,7 +1305,7 @@ daemon 的直接子进程与 daemon 在同一个 systemd cgroup 里，restart �
 | `installing` | 已交棒 `systemd-run ... <stage>/deploy/install.sh <archive>`；daemon 即将被脚本重启 | 0.90 |
 | `rolling_back` | 安装失败后的自动回滚 / 手动回滚正在执行（同样是脱离生命周期执行） | 0.90 |
 | `succeeded` | 新 daemon 的 `/healthz` 版本 == 目标版本（**重启后对账**写入） | 1.0 |
-| `failed` | 任一步失败（`job.error.code/message` 原样给前端；失败时进度停在失败那一刻，不补到 100%）。**T382 加法**：backend 提供细节时 `job.error` 还会带 `details`（扁平标量对象；**没有细节时该键省略**，见 §7.2.1.2） | 失败时的值 |
+| `failed` | 任一步失败（`job.error.code/message` 原样给前端；失败时进度停在失败那一刻，不补到 100%）。**失败细节**：backend 提供细节时 `job.error` 还会带 `details`（扁平标量对象；**没有细节时该键省略**，见 §7.2.1.2） | 失败时的值 |
 | `rolled_back` | 回滚后 daemon 的版本 == 回滚目标 | 1.0 |
 
 **安装结果如何判定（重启后对账 + 超时）**：交棒前 daemon 先把状态写成 `step=installing` +
