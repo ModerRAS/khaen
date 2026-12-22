@@ -46,7 +46,7 @@ pub struct BudgetCalibrationOutcome {
 }
 
 /// LF/HF 交替预算校准的收敛记录。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct BudgetCouplingSummary {
     /// 最多允许的 LF 联合 + 预算 HF 重设计轮次。
     pub max_outer_rounds: usize,

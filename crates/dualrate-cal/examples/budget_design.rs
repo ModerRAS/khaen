@@ -2,8 +2,9 @@
 //!
 //! 用法（仓库根）：
 //!   cargo run -p khaen-dualrate-cal --release --example budget_design -- \
-//!     --out <目录> --total-delay-ms 200 --other-stages-ms 20 [--joint-rounds 1]
+//!     --out <目录> --total-delay-ms 200 --other-stages-ms 20 [--diagnostics-json <文件>] [--joint-rounds 1]
 //!     [--taps 1024,4096] [--delay-fractions 0.5] [--phase-fractions 1.0,0.5]
+//!     [`--diagnostics-json` 单独写JSON诊断；即使质量门拒绝也不会写 plan/filters。]
 //!
 //! 产出一份 ABI v3 分频支路 FIR 方案、滤波包、JSON 诊断。总预算包含调用方给出的
 //! other_stages_ms，但该值不会被本工具自动推算；支持退让/压力重分配与跨阶段联合未启用。
@@ -23,7 +24,7 @@ use khaen_dualrate_cal::sim::{synthetic_plants, synthetic_target, SimSpec};
 use khaen_dualrate_cal::{DualRateConfig, Weights};
 use serde_json::json;
 
-const USAGE: &str = "用法: budget_design --out <目录> --total-delay-ms <ms> --other-stages-ms <ms> [--joint-rounds N] [--taps a,b] [--delay-fractions f,g] [--phase-fractions f,g]";
+const USAGE: &str = "用法: budget_design --out <目录> --total-delay-ms <ms> --other-stages-ms <ms> [--diagnostics-json <文件>] [--joint-rounds N] [--taps a,b] [--delay-fractions f,g] [--phase-fractions f,g]";
 
 fn csv<T: std::str::FromStr>(raw: &str, name: &str) -> Result<Vec<T>> {
     let parsed: std::result::Result<Vec<T>, _> = raw.split(',').map(|s| s.trim().parse()).collect();
@@ -33,6 +34,7 @@ fn csv<T: std::str::FromStr>(raw: &str, name: &str) -> Result<Vec<T>> {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut out = PathBuf::from("dualrate-budget-out");
+    let mut diagnostics_json: Option<PathBuf> = None;
     let mut total_delay_ms: Option<f64> = None;
     let mut other_stages_ms: Option<f64> = None;
     let mut joint_rounds: Option<usize> = None;
@@ -63,6 +65,7 @@ fn main() -> Result<()> {
             "--taps" => taps = csv(value, "taps")?,
             "--delay-fractions" => delay_fractions = csv(value, "delay-fractions")?,
             "--phase-fractions" => phase_fractions = csv(value, "phase-fractions")?,
+            "--diagnostics-json" => diagnostics_json = Some(PathBuf::from(value)),
             _ => bail!("未知参数 {flag}；{USAGE}"),
         }
         i += 2;
@@ -102,7 +105,36 @@ fn main() -> Result<()> {
     let outcome =
         calibrate_with_hf_delay_budget(&plants, &cfg, &xover, &target, &weights, &joint, &hf)
             .context("预算耦合设计失败（不会回退到旧固定档/仅替换结果）")?;
-    check_export_quality(&outcome.system_metrics)?;
+    let quality_gate = check_export_quality(&outcome.system_metrics);
+    let gate_passed = quality_gate.is_ok();
+    if let Some(path) = &diagnostics_json {
+        let diagnostic = json!({
+            "schema": "khaen-budget-design-diagnostics/v1",
+            "evidence_kind": "synthetic_single_reference_demo_not_measured",
+            "total_delay_budget_ms": total,
+            "other_stages_delay_ms": other,
+            "quality_gate_passed": gate_passed,
+            "quality_gate_note": "internal conservative export gate, not a Dirac qualification",
+            "quality_gate_error": quality_gate.as_ref().err().map(|e| format!("{e:#}")),
+            "target_delay_samples": outcome.config.target_delay,
+            "coupling": outcome.coupling,
+            "hf_budget_report": outcome.budget_report,
+            "system_metrics": outcome.system_metrics,
+            "limitations": [
+                "single-reference synthetic fixture, not real-room/multipoint validation",
+                "other_stages_delay_ms is caller input; full-chain digital latency accounting is not automatic",
+                "block-coordinate descent over discrete candidates, not global optimum or Dirac qualification",
+                "support withdrawal/pressure redistribution is not enabled in this CLI",
+            ],
+        });
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("无法创建诊断目录 {}", parent.display()))?;
+        }
+        std::fs::write(path, serde_json::to_string_pretty(&diagnostic)?)
+            .with_context(|| format!("无法写诊断JSON {}", path.display()))?;
+    }
+    quality_gate?;
     std::fs::create_dir_all(&out).with_context(|| format!("无法创建输出目录 {}", out.display()))?;
     let plan = build_plan(
         &outcome.config,
