@@ -72,6 +72,7 @@ fn main() -> Result<()> {
             "schema": "khaen-system-hf-budget-probe/v1",
             "config": {"nfft": cfg.nfft, "hf_taps": cfg.hf_taps, "target_delay": cfg.target_delay},
             "baseline_j_total": base.j_total,
+            "feasible_baseline_j_total": out.feasible_before.j_total,
             "baseline_peak_indices": base_peaks,
             "after_j_total": out.objective.j_total,
             "improved": out.improved,

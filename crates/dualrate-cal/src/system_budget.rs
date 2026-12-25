@@ -14,7 +14,7 @@
 use anyhow::{bail, Result};
 
 use crate::crossover::Crossover;
-use crate::joint::{objective_from_total, Objective};
+use crate::joint::{objective_from_total, JointOptions, Objective};
 use crate::linalg::{Cx, Fft};
 use crate::metrics::reference_position;
 use crate::model::{
@@ -34,6 +34,7 @@ pub struct SystemHfOptions {
     /// 超过 `weights.hf_max_gain_db` 时的软约束惩罚权重。
     pub gain_penalty: f64,
     /// 各 lane 声明 FIR 主峰之前允许保留的峰前时间窗（48 kHz samples）；更早系数严格为零。
+    /// 默认 96 samples 对应主扬声器 2 ms 的 Dirac 前振铃时间窗；不是总延迟档位。
     pub pre_window_samples: usize,
 }
 
@@ -44,7 +45,7 @@ impl Default for SystemHfOptions {
             tolerance: 1e-5,
             regularization: 1e-9,
             gain_penalty: 8.0,
-            pre_window_samples: 0,
+            pre_window_samples: 96,
         }
     }
 }
@@ -60,9 +61,12 @@ pub struct SystemHfOptimization {
     pub objective: Objective,
     /// 逐 lane 声明的 HF FIR 主峰 index（`D − 支路 IR 峰`）。
     pub lane_anchors: Vec<usize>,
-    /// 初始 HF 的统一目标。
+    /// 未被锚点/保护窗投影的初始 HF 统一目标（仅诊断；不是可行基线）。
     pub before: Objective,
-    /// 返回 HF 相对初始是否严格改善。
+    /// 初始 HF 经共同 D 锚点、2ms 等调用方保护窗投影后的可行基线统一目标；
+    /// 优化候选只与此基线比较，避免把单纯删除峰前能量误算为算法收益。
+    pub feasible_before: Objective,
+    /// 返回 HF 相对可行基线是否严格改善。
     pub improved: bool,
     /// 各 HF lane 实际迭代数。
     pub lane_iterations: Vec<usize>,
@@ -343,6 +347,16 @@ pub fn optimize_hf_system_response(
             x
         })
         .collect();
+    // 可行基线 = 同一锚点/保护窗投影后的初始解，作为公平对照；后续候选必须严格优于它。
+    let feasible_baseline_hf = HfSolution {
+        mode: HfMode::Fir,
+        phase: initial_hf.phase,
+        fir: candidate_fir.clone(),
+        peq: initial_hf.peq.clone(),
+    };
+    let feasible_baseline_total = total_response(plants, lf, &feasible_baseline_hf, xover, cfg)?;
+    let feasible_before =
+        objective_from_total(plants, cfg, target, weights, &feasible_baseline_total);
     let mut lane_iterations = vec![0usize; n_hf];
     let mut lane_converged = vec![false; n_hf];
     let mut finite = true;
@@ -484,8 +498,8 @@ pub fn optimize_hf_system_response(
         && candidate_anchored
         && candidate_obj.as_ref().is_some_and(|o| {
             o.j_total.is_finite()
-                && before.j_total.is_finite()
-                && o.j_total < before.j_total - 1e-12
+                && feasible_before.j_total.is_finite()
+                && o.j_total < feasible_before.j_total - 1e-12
         });
     let (solution, total, objective) = if improved {
         (
@@ -496,7 +510,11 @@ pub fn optimize_hf_system_response(
                 .expect("improved candidate has objective"),
         )
     } else {
-        (initial_hf.clone(), base_total, before.clone())
+        (
+            feasible_baseline_hf,
+            feasible_baseline_total,
+            feasible_before.clone(),
+        )
     };
     let mut max_mag = 0.0f64;
     for fir in solution.fir.iter().take(n_hf) {
@@ -510,6 +528,7 @@ pub fn optimize_hf_system_response(
         objective,
         lane_anchors,
         before,
+        feasible_before,
         improved,
         lane_iterations,
         lane_converged,
@@ -517,6 +536,129 @@ pub fn optimize_hf_system_response(
         candidate_peak_indices,
         candidate_anchored,
         max_gain_db: 20.0 * max_mag.max(1e-30).log10(),
+    })
+}
+
+/// 系统级 HF 块与固定 HF 的 LF 块交替优化的结果。
+#[derive(Clone, Debug)]
+pub struct SystemJointOptimization {
+    /// 最后接受的 LF 解。
+    pub lf: LfSolution,
+    /// 最后接受的 HF 解。
+    pub hf: HfSolution,
+    /// 最终解回代完整模型的总响应。
+    pub total: TotalResponse,
+    /// 最终解的统一目标。
+    pub objective: Objective,
+    /// 进入交替优化前的统一目标（由同一模型重算）。
+    pub baseline_objective: Objective,
+    /// 实际完成的交替轮数（每轮分别尝试一次 HF 块与一次 LF 块）。
+    pub rounds: usize,
+    /// HF 系统块被接受的次数。
+    pub hf_updates: usize,
+    /// LF 固定 HF 块被接受的次数。
+    pub lf_updates: usize,
+    /// 每轮后重新回代得到的统一 J；索引 0 为初始解。
+    pub objective_history: Vec<f64>,
+}
+
+impl SystemJointOptimization {
+    /// 最终统一 J 是否严格低于进入交替前的统一 J。
+    pub fn improved(&self) -> bool {
+        self.objective.j_total < self.baseline_objective.j_total - 1e-12
+    }
+}
+
+/// 对固定共同总延迟 D_sys 的 LF/HF 做块坐标交替：先用系统级多位置复数 HF 块
+/// 优化整套 HF FIR，再用固定 HF 的 LF 块重解 LF；每块先回代完整系统、重算统一 J，
+/// 只有有限且严格更低才接受。HF 保持调用方给出的 FIR 抽头数与目标延迟不变。
+///
+/// 边界：这是两个坐标块的局部下降，不是全网全局最优或 Dirac 合格证明；
+/// 不扩展共同 D 或抽头候选，不做全链路数字预算合计。
+pub fn optimize_system_hf_lf_alternating(
+    plants: &PlantSet,
+    cfg: &DualRateConfig,
+    xover: &Crossover,
+    target: &TargetCurve,
+    weights: &Weights,
+    initial_lf: &LfSolution,
+    initial_hf: &HfSolution,
+    hf_options: &SystemHfOptions,
+    lf_options: &JointOptions,
+    max_outer_rounds: usize,
+) -> Result<SystemJointOptimization> {
+    plants.validate(cfg)?;
+    weights.validate(cfg)?;
+    if max_outer_rounds == 0 {
+        bail!("max_outer_rounds 必须 > 0");
+    }
+    if initial_hf.mode != HfMode::Fir || lf_options.hf_mode != HfMode::Fir {
+        bail!("系统联合交替只接受 FIR HF 解与 HfMode::Fir");
+    }
+    let baseline_total = total_response(plants, initial_lf, initial_hf, xover, cfg)?;
+    let baseline_objective = objective_from_total(plants, cfg, target, weights, &baseline_total);
+    if !baseline_objective.j_total.is_finite() {
+        bail!("初始解统一目标非有限，不能启动系统联合交替");
+    }
+    let mut lf = initial_lf.clone();
+    let mut hf = initial_hf.clone();
+    let mut objective = baseline_objective.clone();
+    let mut history = vec![objective.j_total];
+    let mut rounds = 0usize;
+    let mut hf_updates = 0usize;
+    let mut lf_updates = 0usize;
+    let mut current_j = objective.j_total;
+    for _ in 0..max_outer_rounds {
+        let mut changed = false;
+        let before_hf =
+            optimize_hf_system_response(plants, cfg, xover, target, weights, &lf, &hf, hf_options)?;
+        if before_hf.improved {
+            let candidate_total = total_response(plants, &lf, &before_hf.solution, xover, cfg)?;
+            let candidate_obj =
+                objective_from_total(plants, cfg, target, weights, &candidate_total);
+            if candidate_obj.j_total.is_finite() && candidate_obj.j_total < current_j - 1e-12 {
+                hf = before_hf.solution;
+                objective = candidate_obj;
+                current_j = objective.j_total;
+                hf_updates += 1;
+                history.push(current_j);
+                changed = true;
+            }
+        }
+        let lf_candidate = crate::joint::optimize_lf_with_fixed_hf(
+            plants, cfg, xover, target, weights, lf_options, &lf, &hf,
+        )?;
+        let candidate_total = total_response(plants, &lf_candidate.lf, &hf, xover, cfg)?;
+        let candidate_obj = objective_from_total(plants, cfg, target, weights, &candidate_total);
+        if candidate_obj.j_total.is_finite() && candidate_obj.j_total < current_j - 1e-12 {
+            lf = lf_candidate.lf;
+            objective = candidate_obj;
+            current_j = objective.j_total;
+            lf_updates += 1;
+            history.push(current_j);
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+        rounds += 1;
+    }
+    // 返回前最后回代，防止块内报告与权威 full-model 评估不一致。
+    let final_total = total_response(plants, &lf, &hf, xover, cfg)?;
+    let final_obj = objective_from_total(plants, cfg, target, weights, &final_total);
+    if !final_obj.j_total.is_finite() || final_obj.j_total > baseline_objective.j_total + 1e-12 {
+        bail!("系统联合交替最终统一目标退化或非有限，拒绝返回");
+    }
+    Ok(SystemJointOptimization {
+        lf,
+        hf,
+        total: final_total,
+        objective: final_obj,
+        baseline_objective,
+        rounds,
+        hf_updates,
+        lf_updates,
+        objective_history: history,
     })
 }
 
@@ -686,5 +828,53 @@ mod tests {
             &SystemHfOptions::default()
         )
         .is_err());
+    }
+
+    #[test]
+    fn alternating_system_blocks_strictly_lower_unified_objective() {
+        let (cfg, plants, xover, target, weights) = flat_cfg(1, 3);
+        let initial_lf = zero_lf(&cfg, 1);
+        let initial_hf = delayed_hf(&cfg, 1, 0.5);
+        let hf_options = SystemHfOptions {
+            max_iterations: 160,
+            tolerance: 1e-8,
+            regularization: 1e-10,
+            gain_penalty: 10.0,
+            pre_window_samples: 0,
+        };
+        let joint_opts = JointOptions {
+            lf_taps: cfg.lf_taps,
+            hf_taps: cfg.hf_taps,
+            hf_mode: HfMode::Fir,
+            hf_phase: PhaseMode::Mixed,
+            lf_max_iterations: 20,
+            lf_tolerance: 1e-6,
+            joint_rounds: 1,
+            ..JointOptions::from_config(&cfg)
+        };
+        let out = optimize_system_hf_lf_alternating(
+            &plants,
+            &cfg,
+            &xover,
+            &target,
+            &weights,
+            &initial_lf,
+            &initial_hf,
+            &hf_options,
+            &joint_opts,
+            2,
+        )
+        .unwrap();
+        assert!(out.improved(), "交替后统一 J 必须低于初始解");
+        assert!(out.hf_updates >= 1, "至少应接受一次系统级 HF 块更新");
+        assert!(out.lf_updates >= 1, "固定 HF 的 LF 块也应严格降低统一 J");
+        assert_eq!(
+            out.objective_history.len(),
+            out.hf_updates + out.lf_updates + 1
+        );
+        assert_eq!(out.objective_history[0], out.baseline_objective.j_total);
+        let final_total = total_response(&plants, &out.lf, &out.hf, &xover, &cfg).unwrap();
+        let final_obj = objective_from_total(&plants, &cfg, &target, &weights, &final_total);
+        assert_eq!(out.objective.j_total, final_obj.j_total);
     }
 }
